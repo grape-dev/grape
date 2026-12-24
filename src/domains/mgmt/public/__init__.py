@@ -2410,7 +2410,7 @@ _ANY_QUERIES: dict[str, str] = {
     # 原语，不再各自用 ORM 直连自己的库（拆库后那是另一份空/陈旧副本）。
     # 凭据列（bot_token_enc / client_*_enc）一律不出域。
     "repo_platform_cards": (
-        "SELECT provider, name, dialect, host, api_base, api_auth, webhook_path, event_header, "
+        "SELECT provider, name, dialect, host, scheme, pr_web_path, api_base, api_auth, webhook_path, event_header, "
         "webhook_verify, webhook_dialect, pr_head_filter, clone_auth, issue_write_form, "
         "branch_create_form, create_repo_options, issue_search, git_tree_family, "
         "pr_comment_endpoint, "
@@ -2421,7 +2421,7 @@ _ANY_QUERIES: dict[str, str] = {
         "webhook_redact_keys, webhook_object_family_paths "
         "FROM grape_t_repo_platforms WHERE enabled=1 ORDER BY provider"),
     "repo_platform_cards_all": (
-        "SELECT provider, name, dialect, host, api_base, api_auth, webhook_path, event_header, "
+        "SELECT provider, name, dialect, host, scheme, pr_web_path, api_base, api_auth, webhook_path, event_header, "
         "webhook_verify, webhook_dialect, pr_head_filter, clone_auth, issue_write_form, "
         "branch_create_form, create_repo_options, issue_search, git_tree_family, "
         "pr_comment_endpoint, "
@@ -3356,7 +3356,7 @@ def exec_any(name: str, params: tuple = (), commit: bool = True) -> int:
 
 
 _PLATFORM_CARD_COLUMNS = (
-    "provider", "name", "dialect", "host", "api_base", "api_auth", "webhook_path",
+    "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
     "event_header", "webhook_verify", "webhook_dialect", "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",
@@ -11126,3 +11126,43 @@ def grape_context_configured_repo_keys():
     from src.domains.mgmt.grape_context_store import grape_context_configured_repo_keys as _impl
 
     return _impl()
+
+
+def managed_repo_bare_paths() -> tuple[frozenset[str], bool]:
+    """mgmt 归属的仓库路径投影（provider 前缀剥离）；返回 (paths, lookup_ok)。
+
+    仅供 kernel 子组路由消歧通过安装的 loader 读取（A11：查询留在 mgmt 域）。
+    """
+    import logging as _logging
+    try:
+        from src.kernel.owner_db import owner_db as _owner_db, owner_lock as _owner_lock
+        with _owner_lock("mgmt"):
+            cursor = _owner_db("mgmt").cursor()
+            rows = cursor.execute("SELECT repo_key FROM managed_repos").fetchall()
+        paths = set()
+        for row in rows:
+            key = str(row[0] or "").strip()
+            if ":" in key:
+                key = key.split(":", 1)[1]
+            key = key.strip("/").lower()
+            if key:
+                paths.add(key)
+        return frozenset(paths), True
+    except Exception:
+        _logging.getLogger(__name__).warning(
+            "managed_repo_bare_paths projection query failed", exc_info=True)
+        return frozenset(), False
+
+
+def _load_managed_repo_bare_paths():
+    paths, ok = managed_repo_bare_paths()
+    if not ok:
+        raise RuntimeError("mgmt managed_repos projection lookup failed")
+    return paths
+
+
+try:
+    from src.kernel.subgroup_routing import install_managed_repo_paths_loader as _install_loader
+    _install_loader(_load_managed_repo_bare_paths)
+except Exception:
+    pass

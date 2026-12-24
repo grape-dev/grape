@@ -1165,8 +1165,10 @@ def _provider(request: Request,
               user: dict = Depends(get_current_user_or_api_key)) -> str:
     """Git provider（gitcode/github/...）：由仓库上下文解析，不接受调用方参数。
 
-    解析顺序：请求路径仓库 + 上下文/repo_key/仓库登记（多级命名空间真实 provider）
-    → 会话 token 携带的 repo_key 前缀 → gitcode（存量兜底）。
+    解析顺序：会话 token 携带的 repo_key 前缀（权威来源，优先）
+    → 请求路径仓库 + 上下文/repo_key hint/仓库登记（多级命名空间真实 provider）
+    → gitcode（存量兜底）。请求参数/头中的 repo_key 仅作无 token 时的消歧提示，
+    不能覆盖会话 token 已绑定的跨平台仓库身份。
     """
     from src.kernel.repo_key import parse_repo_key, provider_for_repo
     p = ""

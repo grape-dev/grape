@@ -18,6 +18,7 @@
   },
   "name": "Gitee",
   "dialect": "github",
+  "pr_web_path": "pulls",
   "host": "gitee.com",
   "webhook_path": "/webhook/gitee",
   "event_header": "X-Gitee-Event",

@@ -479,7 +479,7 @@ def test_platform_descriptors_table_pat_fallback_uses_scheme(monkeypatch):
     assert rows is not None
     assert rows[0]["scheme"] == "http"
     assert rows[0]["pat_create_url"] == (
-        "http://127.0.0.1:18080/profile/personal_access_tokens"
+        "http://127.0.0.1:18080/-/user_settings/personal_access_tokens"
     )
 
 
@@ -558,3 +558,131 @@ def test_subgroup_route_db_error_still_prefers_issue_list(monkeypatch):
         "get_issue_detail",
         {"owner": "imom/public/imom-code", "repo": "test-grape", "number": "7"},
     )
+    # 详情 URL 在 DB 不可用时也不能被贪婪列表路由当成 repo=7 抢走。
+    scope = {
+        "type": "http", "method": "GET",
+        "path": "/api/issues/imom/public/imom-code/test-grape/7",
+        "root_path": "", "scheme": "http", "query_string": b"", "headers": [],
+    }
+    full = []
+    for route in issues.router.routes:
+        match, child = route.matches(scope)
+        if match.name == "FULL":
+            full.append((
+                getattr(getattr(route, "endpoint", None), "__name__", None),
+                child.get("path_params"),
+            ))
+    assert full == [(
+        "get_issue_detail",
+        {"owner": "imom/public/imom-code", "repo": "test-grape", "number": "7"},
+    )]
+
+
+def test_custom_card_http_endpoint_host_port_mismatch_rejected():
+    card = dict(PRIVATE_CARD)
+    card["host"] = "127.0.0.1:18080"
+    card["api_base"] = "http://127.0.0.1:19000/api/v4"
+    with pytest.raises(PlatformCardError, match="同主机同端口"):
+        build_platform_card("gitlab-imom", card)
+
+
+def test_custom_card_https_endpoint_port_mismatch_warns_allowed(caplog):
+    import logging
+    card = {
+        "name": "GitLab proxy",
+        "dialect": "gitlab",
+        "host": "gitlab.example.com:8443",
+        "webhook_path": "/webhook/custom-gitlab-proxy",
+        "event_header": "X-Gitlab-Event",
+        "api_base": "https://gitlab.example.com:9443/api/v4",
+        "download_base": "https://gitlab.example.com:8443",
+        "api_auth": "private_token",
+        "webhook_verify": "token_compare",
+        "clone_auth": "oauth2",
+        "webhook_dialect": "gitlab_v4",
+    }
+    with caplog.at_level(logging.WARNING):
+        built = build_platform_card("custom-gitlab-proxy", card)
+    assert built.host == "gitlab.example.com:8443"
+    assert any(
+        "api_base" in rec.message and "differs from card host" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_provider_http_route_token_authority_blocks_cross_provider_slippage(
+    private_card, monkeypatch
+):
+    from src.api.main import app
+    from src.api import git_repo_api
+
+    monkeypatch.setattr(
+        git_repo_api, "_repo_token",
+        lambda owner, repo, user, p="": "test-token",
+    )
+    seen = []
+
+    def fake_vcs_req(p, method, url, token=None):
+        seen.append(p)
+        return {"ok": True}
+
+    monkeypatch.setattr(git_repo_api, "_vcs_req", fake_vcs_req)
+    app.dependency_overrides[git_repo_api.get_current_user_or_api_key] = (
+        lambda: {"repo_key": "gitcode:imom/public/imom-code/test-grape"}
+    )
+    try:
+        r = TestClient(app).get(
+            "/api/git-repo/imom/public/imom-code/test-grape"
+            "?repo_key=gitlab-imom:imom/public/imom-code/test-grape"
+        )
+        assert r.status_code == 200, r.text
+        assert seen[-1] == "gitcode"
+        app.dependency_overrides[git_repo_api.get_current_user_or_api_key] = (
+            lambda: {"repo_key": "gitlab-imom:imom/public/imom-code/test-grape"}
+        )
+        r = TestClient(app).get(
+            "/api/git-repo/imom/public/imom-code/test-grape"
+            "?repo_key=gitcode:imom/public/imom-code/test-grape"
+        )
+        assert r.status_code == 200, r.text
+        assert seen[-1] == "gitlab-imom"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_scheme_config_field_is_valid_and_pat_download_follow_scheme(tmp_path):
+    import src.domains.runtime.vcs.platform_card as pc
+    from src.kernel.persistence.models_platform_object import RepoPlatformModel
+
+    assert "scheme" in {c.name for c in RepoPlatformModel.__table__.columns}
+    cfg = {
+        "name": "GitLab http",
+        "dialect": "gitlab",
+        "host": "127.0.0.1:18080",
+        "scheme": "http",
+        "api_base": "http://127.0.0.1:18080/api/v4",
+        "webhook_path": "/webhook/gitlab-http-cfg",
+        "event_header": "X-Gitlab-Event",
+        "webhook_dialect": "gitlab_v4",
+        "webhook_verify": "token_compare",
+    }
+    (tmp_path / "gitlab-http-cfg.json").write_text(json.dumps(cfg), encoding="utf-8")
+    raws = pc._builtin_raws_from_dir(str(tmp_path))
+    assert "gitlab-http-cfg" in raws, raws
+    card = pc.build_platform_card("gitlab-http-cfg", cfg)
+    assert card.scheme == "http"
+    assert card.download_base == "http://127.0.0.1:18080"
+    assert card.pat_create_url == (
+        "http://127.0.0.1:18080/-/user_settings/personal_access_tokens"
+    )
+
+
+def test_private_http_clone_and_env_urls_follow_card_scheme(private_card):
+    from src.domains.runtime.vcs.clone_endpoint import clone_params, clone_url
+    from src.domains.runtime.pipeline.dispatch_env_declaration import _repo_git_url
+
+    rk = "gitlab-imom:imom/public/imom-code/test-grape"
+    expected = "http://127.0.0.1:18080/imom/public/imom-code/test-grape.git"
+    assert clone_url(rk) == expected
+    assert clone_params(rk, "test-token")["clone_url"] == expected
+    assert _repo_git_url(rk) == expected

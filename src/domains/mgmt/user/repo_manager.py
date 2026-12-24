@@ -153,7 +153,10 @@ def _probe_source_repo(source_platform: str, source_repo: str) -> str:
         if not host:
             raise TemplateSourceUnavailable(
                 f"模板源平台 '{source_platform}' 未配置平台卡 host，无法预检源仓 {source_repo}")
-        url = f"https://{host}/{source_repo}.git"
+        scheme = str(getattr(card, "scheme", "") or "").strip().lower()
+        if scheme not in ("http", "https"):
+            scheme = "https"
+        url = f"{scheme}://{host}/{source_repo}.git"
 
     import subprocess
     import time as _time

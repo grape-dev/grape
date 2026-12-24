@@ -8,20 +8,32 @@ are registered, sorted by path length so longer routes win, with
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
 import time
 
+logger = logging.getLogger(__name__)
+
 from fastapi.routing import APIRoute
 from starlette.routing import Match
 
-_MANAGED_PATHS_CACHE: dict[str, object] = {"at": 0.0, "paths": frozenset()}
+_MANAGED_PATHS_CACHE: dict[str, object] = {
+    "at": 0.0, "paths": frozenset(), "lookup_ok": False,
+}
 _MANAGED_PATHS_LOCK = threading.Lock()
 _MANAGED_PATHS_TTL_ENV = "GRAPE_SUBGROUP_ROUTING_CACHE_TTL"
 # <undecided: 子组路由消歧可接受陈旧窗口与请求路径 managed_repos 查询频次测量>
 _MANAGED_PATHS_TTL_FALLBACK = 5.0
 _ISSUE_LIKE_IDENT_RE = re.compile(r"^#?(?:[0-9]+|[A-Za-z]{1,10}[-_]?[0-9]+)$")
+# 仓库路径投影由 mgmt.public 注册（A11：kernel 不直读 mgmt 归属表）。
+_MANAGED_REPO_PATHS_LOADER = None
+
+
+def install_managed_repo_paths_loader(loader) -> None:
+    global _MANAGED_REPO_PATHS_LOADER
+    _MANAGED_REPO_PATHS_LOADER = loader
 
 
 def _managed_paths_ttl() -> float:
@@ -46,26 +58,36 @@ def _managed_repo_bare_paths() -> frozenset[str]:
     cached = _MANAGED_PATHS_CACHE["paths"]
     paths: set[str] = set()
     failed = False
-    try:
-        from src.kernel.owner_db import owner_db, owner_lock
-
-        with owner_lock("mgmt"):
-            cursor = owner_db("mgmt").cursor()
-            rows = cursor.execute("SELECT repo_key FROM managed_repos").fetchall()
-        for row in rows:
-            key = str(row[0] or "").strip()
-            if ":" in key:
-                key = key.split(":", 1)[1]
-            key = key.strip("/").lower()
-            if key:
-                paths.add(key)
-    except Exception:
+    loader = _MANAGED_REPO_PATHS_LOADER
+    if loader is None:
+        logger.warning("subgroup routing repo-path projection unavailable: loader not installed")
         failed = True
+    else:
+        try:
+            for item in loader() or ():
+                key = str(item or "").strip()
+                if ":" in key:
+                    key = key.split(":", 1)[1]
+                key = key.strip("/").lower()
+                if key:
+                    paths.add(key)
+        except Exception:
+            logger.warning(
+                "subgroup routing repo-path projection query failed; keeping cached paths",
+                exc_info=True,
+            )
+            failed = True
     with _MANAGED_PATHS_LOCK:
         _MANAGED_PATHS_CACHE["at"] = now
+        _MANAGED_PATHS_CACHE["lookup_ok"] = not failed
         if not failed:
             _MANAGED_PATHS_CACHE["paths"] = frozenset(paths)
         return _MANAGED_PATHS_CACHE["paths"] if not failed else cached  # type: ignore[return-value]
+
+
+def _managed_paths_lookup_ok() -> bool:
+    with _MANAGED_PATHS_LOCK:
+        return bool(_MANAGED_PATHS_CACHE.get("lookup_ok"))
 
 
 def _repo_hint_bare(scope: dict) -> str:
@@ -111,6 +133,27 @@ def _route_tail_issue_ident_ok(route_path: str, params: dict) -> bool:
     return True
 
 
+def _route_tail_repo_is_issue_like(scope: dict, route_path: str) -> bool:
+    """DB 不可用且无 hint 时，末尾像 issue 号的段优先给详情路由而不是仓库列表。"""
+    if "{owner:path}" not in str(route_path or ""):
+        return False
+    if not (route_path.endswith("/{repo}") or route_path.endswith("/{repo_name}")):
+        return False
+    raw_path = str(scope.get("path") or "").strip("/")
+    last = raw_path.rsplit("/", 1)[-1] if raw_path else ""
+    return bool(last and _ISSUE_LIKE_IDENT_RE.match(last))
+
+
+def _route_has_param_after_repo(route_path: str) -> bool:
+    p = str(route_path or "")
+    for seg in ("repo", "repo_name"):
+        token = f"/{{owner}}/{{{seg}}}"
+        idx = p.find(token)
+        if idx >= 0:
+            return bool(re.search(r"\{[^}/]+\}", p[idx + len(token):]))
+    return False
+
+
 def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool:
     """Disambiguate greedy ``{owner:path}`` matches by the real repository path.
 
@@ -118,6 +161,10 @@ def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool
     a known repository path (or the request's X-Repo-Key/repo_key hint) identifies
     which candidate is the repository itself rather than a prefix/suffix segment.
     """
+    route_path = str(route_path or "")
+    if "{owner:path}" not in route_path and not _route_has_param_after_repo(route_path):
+        # 两段原始路由（及其固定后缀路由）没有 owner 跨段/尾参歧义，跳过 managed_repos 查询。
+        return True
     params = child.get("path_params") or {}
     owner = params.get("owner")
     repo = params.get("repo")
@@ -134,13 +181,16 @@ def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool
     candidate = f"{owner}/{repo}".strip("/").lower()
     if not candidate or ":" in candidate:
         return True
-    if str(scope.get("method") or "GET").upper() in ("GET", "HEAD") \
-            and not _route_tail_issue_ident_ok(route_path, params):
+    is_read = str(scope.get("method") or "GET").upper() in ("GET", "HEAD")
+    if is_read and not _route_tail_issue_ident_ok(route_path, params):
         return False
+    lookup_failed = False
     try:
         paths = _managed_repo_bare_paths()
+        lookup_failed = not _managed_paths_lookup_ok()
     except Exception:
         paths = frozenset()
+        lookup_failed = True
     if paths:
         if candidate in paths:
             return True
@@ -158,6 +208,8 @@ def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool
         if hint.startswith(candidate + "/") or candidate.startswith(hint + "/"):
             return False
         return True
+    if is_read and lookup_failed and _route_tail_repo_is_issue_like(scope, route_path):
+        return False
     return True
 
 

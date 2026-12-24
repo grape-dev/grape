@@ -73,6 +73,10 @@ class PlatformCard:
     bot_username: str = ""
     user_images_base: str = ""
     download_base: str = ""
+    # Web/API 协议（http/https）；空=按 api_base/download_base 派生（保留旧行为）。
+    scheme: str = ""
+    # PR/MR 网页路径段（如 merge_requests / pulls / -/merge_requests）；空按方言派生。
+    pr_web_path: str = ""
     ca_bundle: str = ""
     # =存量 github 语义；bare_ref=裸分支名——gitcode 实弹实测：owner:ref 形态返回空
     # 列表、裸 ref 命中，gitee v5 同家族口径）。发错形态=服务端过滤成空→branch_guard
@@ -131,9 +135,6 @@ class PlatformCard:
     def user_token_env_name(self) -> str:
         return f"USER_{self.provider.upper()}_TOKEN"
 
-    @property
-    def scheme(self) -> str:
-        return scheme_from_endpoints(self.api_base, self.download_base)
 
 
 class PlatformCardError(ValueError):
@@ -222,6 +223,42 @@ def _hostname_only(value: str) -> str:
         return (parsed.hostname or "").lower()
     except Exception:
         return ""
+
+
+def _host_port_parts(value: str) -> tuple[str, "int | None", "int | None"]:
+    """返回 (hostname, 显式端口, scheme 默认端口)。"""
+    import urllib.parse as _up
+
+    raw = str(value or "").strip()
+    if not raw:
+        return "", None, None
+    try:
+        if "://" in raw:
+            parsed = _up.urlsplit(raw)
+            scheme = (parsed.scheme or "").lower()
+        else:
+            parsed = _up.urlsplit(f"//{raw}")
+            scheme = ""
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+        default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+        return host, port, default_port
+    except Exception:
+        return "", None, None
+
+
+def _endpoint_host_mismatch(host: str, endpoint_url: str) -> bool:
+    """自定义平台: 端点与卡片 host 的主机/端口是否不一致（HTTP 端点强校验）。"""
+    card_host, card_port, _ = _host_port_parts(host)
+    ep_host, ep_port, ep_default = _host_port_parts(endpoint_url)
+    if not card_host or not ep_host:
+        return False
+    if card_host != ep_host:
+        return True
+    effective_ep = ep_port if ep_port is not None else ep_default
+    if card_port is None:
+        return ep_port is not None and ep_default is not None and ep_port != ep_default
+    return effective_ep != card_port
 
 
 # 内置平台按上游形态使用独立 API/CDN 域名（api.github.com / raw.gitcode.com），
@@ -620,16 +657,21 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         raise PlatformCardError(
             f"{provider}: 存在 http 端点时 host 必须为私网/本机地址: {host!r}")
     if provider not in _BUILTIN_SPLIT_HOST_PROVIDERS:
-        card_host = _hostname_only(host)
         for field_name, field_url in (("api_base", api_base),
                                       ("download_base", download_base)):
-            if not field_url:
+            if not field_url or not _endpoint_host_mismatch(host, field_url):
                 continue
-            endpoint_host = _hostname_only(field_url)
-            if card_host and endpoint_host and endpoint_host != card_host:
-                log.warning(
-                    "platform card %s: %s host %r differs from card host %r",
-                    provider, field_name, endpoint_host, card_host)
+            endpoint_host, _, _ = _host_port_parts(field_url)
+            if _scheme_of(field_url) == "http":
+                # HTTP 明文边界必须同主机同端口，避免 Web 指 A、API 指 B。
+                raise PlatformCardError(
+                    f"{provider}: {field_name} 与 card host 不一致"
+                    f"（http 端点必须同主机同端口）: host={host!r} "
+                    f"endpoint_host={endpoint_host!r}")
+            # HTTPS 反向代理/CDN 分域显式允许，仅记录告警（策略见 docs/issue-7910/spec.md）。
+            log.warning(
+                "platform card %s: %s host %r differs from card host %r",
+                provider, field_name, endpoint_host, _hostname_only(host))
     # PAT/凭证创建页跟随最终端点实际协议（没有显式 scheme 时也要继承 api_base=http）。
     url_scheme = scheme_from_endpoints(api_base, download_base)
     api_auth = (raw.get("api_auth") or _dialect_default(dialect, "api_auth", host)
@@ -692,12 +734,18 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
     git_tree_family = str(raw.get("git_tree_family") or "v5")
     if git_tree_family not in ("github_api", "v5"):
         raise PlatformCardError(f"{provider}: git_tree_family 必须是 github_api/v5: {git_tree_family!r}")
+    pr_web_path = str(raw.get("pr_web_path") or "").strip().strip("/")
+    if not pr_web_path:
+        pr_web_path = ("-/merge_requests"
+                       if str(dialect or "").lower() == "gitlab" else "pull")
     _res_built = _build_resources(provider, raw)
     return PlatformCard(
         provider=provider,
         name=str(raw.get("name") or provider.capitalize()),
         dialect=dialect,
         host=host,
+        scheme=url_scheme,
+        pr_web_path=pr_web_path,
         webhook_path=webhook_path,
         event_header=str(raw.get("event_header")
                          or _dialect_default(dialect, "event_header", host)
@@ -797,6 +845,14 @@ def _scheme_default(value: str, scheme: str) -> str:
 def _dialect_default(dialect: str, key: str, host: str) -> str:
     tpl = str((_DIALECT_DEFAULTS.get(dialect) or {}).get(key) or "")
     return tpl.replace("{host}", host) if tpl else ""
+
+
+def default_pat_create_url(dialect: str, host: str, scheme: str = "https") -> str:
+    """平台未显式配置 pat_create_url 时按方言/协议派生，不写死 provider。"""
+    tpl = _dialect_default(str(dialect or ""), "pat_create_url", str(host or ""))
+    if not tpl and host:
+        tpl = f"https://{host}/profile/personal_access_tokens"
+    return _scheme_default(tpl, scheme if scheme in ("http", "https") else "https")
 
 
 _DEFAULT_CARDS_RAW: dict[str, dict] = {
@@ -979,7 +1035,7 @@ _TABLE_SKIP = {"id", "provider", "source", "config_hash", "created_at", "updated
 # 提供（避免第二份投影漂移）；此常量只作为静态锚点，供
 # tests/runtime/test_platform_config_keys_accepted.py 校验两侧清单不漂移。
 _PLATFORM_CARD_COLUMNS = (
-    "provider", "name", "dialect", "host", "api_base", "api_auth", "webhook_path",
+"provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
     "event_header", "webhook_verify", "webhook_dialect", "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",

@@ -19,7 +19,7 @@ import logging
 
 log = logging.getLogger(__name__)
 
-_DEFAULT_PAT_PATH = "/profile/personal_access_tokens"
+
 
 
 def _descriptors_from_tables() -> "list[dict] | None":
@@ -56,8 +56,15 @@ def _descriptors_from_tables() -> "list[dict] | None":
             str(getattr(r, "api_base", "") or ""),
             str(getattr(r, "download_base", "") or ""),
         )
+        if not (str(getattr(r, "api_base", "") or "")
+                or str(getattr(r, "download_base", "") or "")):
+            row_scheme = str(getattr(r, "scheme", "") or "").strip().lower()
+            if row_scheme in ("http", "https"):
+                scheme = row_scheme
         if not pat_url and host:
-            pat_url = f"{scheme}://{host}{_DEFAULT_PAT_PATH}"
+            from src.domains.runtime.public import default_pat_create_url
+            pat_url = default_pat_create_url(
+                str(getattr(r, "dialect", "") or ""), host, scheme)
         out.append({
             "provider": provider,
             "name": str(getattr(r, "name", "") or provider),
@@ -71,7 +78,9 @@ def _descriptors_from_tables() -> "list[dict] | None":
 
 
 def _descriptors_from_cards() -> "list[dict]":
-    from src.domains.runtime.public import get_platform_card, list_vcs_platforms
+    from src.domains.runtime.public import (
+        default_pat_create_url, get_platform_card, list_vcs_platforms,
+    )
 
     out = []
     for provider in list_vcs_platforms():
@@ -86,7 +95,7 @@ def _descriptors_from_cards() -> "list[dict]":
             "dialect": card.dialect,
             "brand_color": card.brand_color,
             "pat_create_url": card.pat_create_url or (
-                f"{card.scheme}://{card.host}{_DEFAULT_PAT_PATH}"),
+                default_pat_create_url(card.dialect, card.host, card.scheme)),
         })
     return out
 

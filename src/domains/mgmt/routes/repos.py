@@ -7824,8 +7824,9 @@ def get_repo_workspace(owner: str, repo: str,
     from src.kernel.repo_key import to_repo_key as _to_repo_key
     _check_repo_read(user, _to_repo_key(f"{_o}/{repo}", p))
     ws = os.path.join(WORKSPACE_DIR, _o, repo)
-    _gh = _clone_host(p)
-    resp = {"workspace": ws, "clone_url": f"https://{_gh}/{_o}/{repo}.git"}
+    _clone_base = _repo_web_url(_to_repo_key(f"{_o}/{repo}", p))
+    _clone_url = f"{_clone_base}.git" if _clone_base else ""
+    resp = {"workspace": ws, "clone_url": _clone_url}
     if task_id:
         from src.domains.runtime import public as _rt_public
         from src.kernel.repo_key import to_repo_key

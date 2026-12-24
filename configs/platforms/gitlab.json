@@ -19,6 +19,7 @@
   },
   "name": "GitLab",
   "dialect": "gitlab",
+  "pr_web_path": "-/merge_requests",
   "create_repo_options": true,
   "host": "gitlab.com",
   "webhook_path": "/webhook/gitlab",

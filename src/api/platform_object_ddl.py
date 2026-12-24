@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS grape_t_repo_platforms (
     name                TEXT NOT NULL DEFAULT '',      -- 平台显示名（前端按钮/文案）
     dialect             TEXT NOT NULL DEFAULT '',      -- API 方言族：github | gitlab（无 gitee；Gitee 走 github 方言）
     host                TEXT NOT NULL DEFAULT '',      -- 平台主域名（clone URL / 展示 / 探活基准）
+    scheme              TEXT NOT NULL DEFAULT '',      -- Web/API 协议：http | https（空=按 api_base/download_base 派生）
+    pr_web_path         TEXT NOT NULL DEFAULT '',      -- PR/MR 网页路径段（如 merge_requests/pulls/-/merge_requests）
     api_base            TEXT NOT NULL DEFAULT '',      -- REST API 根（端点 = api_base + 模块派生路径）
     api_auth            TEXT NOT NULL DEFAULT '',      -- 令牌传递形态：query_token | token_header | private_token | bearer_header
     webhook_path        TEXT NOT NULL DEFAULT '',      -- webhook 接收路径（全局唯一，如 /webhook/gitee）

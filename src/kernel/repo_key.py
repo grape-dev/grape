@@ -968,10 +968,18 @@ def issue_web_url(repo_key: str, issue_number) -> str:
 
 
 def pr_web_url(repo_key: str, pr_number) -> str:
-    """PR 的平台 web 链接（D16/S26）：host 从平台卡派生；gitlab 方言用 merge_requests 路径。"""
+    """PR 的平台 web 链接：host/scheme/路径均从平台卡派生（不按 provider 写死）。"""
     provider, owner, repo = parse_repo_key(repo_key)
     host = _host_for_provider(provider)
-    path = "merge_requests" if _dialect_of(provider) == "gitlab" else "pulls"
+    path = ""
+    try:
+        card = _vcs_cards.get_platform_card(provider)
+        if card is not None:
+            path = str(getattr(card, "pr_web_path", "") or "").strip().strip("/")
+    except Exception:
+        pass
+    if not path:
+        path = ("-/merge_requests" if _dialect_of(provider) == "gitlab" else "pull")
     return f"{_scheme_for_provider(provider)}://{host}/{owner}/{repo}/{path}/{pr_number}"
 
 
