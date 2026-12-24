@@ -2346,7 +2346,7 @@ def _pipeline_from_archive(repo_keys: list[str], number: str) -> dict | None:
                 _fi = seg.get("failure_info")
                 if _fi is None:
                     _fi = op.get("failure_info")
-                if isinstance(_fi, str):
+                if isinstance(_fi, (str, dict)):
                     _fi = failure_info_for_status(
                         seg.get("status", ""), _fi)
                 _exit_code = seg.get("exit_code")

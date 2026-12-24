@@ -194,3 +194,19 @@ class TestCandidateSql:
             svc._claim_candidates_fifo(db.cursor(), "all", "global", "", "",
                                        "", 10)
         assert "COALESCE(t.runtime_id,0)=0" in captured["where"], captured["where"]
+
+    def test_missing_runtime_fails_closed(self):
+        with db_lock:
+            block = engine_claim_block(db.cursor(), 987654321)
+        assert block.allowed is False, block
+        assert block.reason == "runtime_missing", block
+
+    def test_state_read_error_fails_closed(self):
+        class _BadCursor:
+            def execute(self, *a, **k):
+                raise RuntimeError("db read failed")
+
+        block = engine_claim_block(_BadCursor(), 1)
+        assert block.allowed is False, block
+        assert block.reason == "runtime_read_error", block
+

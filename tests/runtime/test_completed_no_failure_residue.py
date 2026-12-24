@@ -172,3 +172,16 @@ class TestStatsReadRule:
         fields = terminal_fields(status="failed", exit_code=1, result="engine failed",
                                  failure_info=info)
         assert fields["finish_reason"] == "failed", fields
+
+def test_pending_recheck_survives_parse_and_completed_filter():
+    """completed 行保留 pending_recheck 完成证据标记（不能读侧丢弃）。"""
+    from src.domains.runtime.agents.failure_info import (
+        failure_info_for_status, parse_failure_info)
+
+    raw = {"pending_recheck": True, "message": "old failure",
+           "completion_evidence": "verified"}
+    assert parse_failure_info(raw).get("pending_recheck") is True
+    info = failure_info_for_status("completed", raw)
+    assert info.get("pending_recheck") is True, info
+    assert "message" not in info, info
+

@@ -1219,7 +1219,8 @@ def parse_failure_info(raw) -> dict:
         out["completion_evidence"] = _clip(data.get("completion_evidence"), MAX_PHASE)
     if isinstance(data.get("evidence"), list):
         out["evidence"] = [str(e) for e in data.get("evidence")][:16]
-    for _flag in ("exit_code_ignored_with_completion_evidence", "awaiting_verify"):
+    for _flag in ("exit_code_ignored_with_completion_evidence", "awaiting_verify",
+                  "pending_recheck"):
         if _flag in data:
             _v = _coerce_bool(data.get(_flag))
             if _v is not None:

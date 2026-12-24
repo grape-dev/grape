@@ -49,7 +49,8 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
     """一次取回引擎判定所需字段（缺列的老库按缺省值降级，不抛异常）。"""
     out = {"probe_status": "", "credential_id": 0, "installed": False,
            "healthy": None, "backend_status": "", "worker_version": "",
-           "circuit_open_until": "", "circuit_half_open": 0}
+           "circuit_open_until": "", "circuit_half_open": 0,
+           "row_found": False, "read_error": False}
     try:
         row = cursor.execute(
             "SELECT probe_status, credential_id, installed, healthy, "
@@ -61,9 +62,11 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
                 "SELECT probe_status, credential_id, installed, healthy "
                 "FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
         except Exception:
+            out["read_error"] = True
             row = None
     if not row:
         return out
+    out["row_found"] = True
     out.update(probe_status=(row[0] or ""), credential_id=(row[1] or 0),
                installed=bool(row[2]), healthy=bool(row[3]))
     if len(row) > 4:
@@ -115,10 +118,15 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
     Lock contract：调用方已持有 db_lock（或只读游标）。
     """
     state = _runtime_probe_state(cursor, runtime_id)
-    if not state.get("backend_status") and not state.get("probe_status") \
-            and not state.get("credential_id"):
-        # 行不存在/读失败：保持既有 fail-open（不因观测缺失误杀认领）。
-        return _allow()
+    if state.get("read_error"):
+        log.warning(f"claim gate: runtime state read failed for {runtime_id}; fail-closed")
+        return _block("runtime_read_error",
+                      detail="read agent_runtimes failed; claim denied (fail-closed)")
+    if not state.get("row_found"):
+        # 行不存在：候选 runtime 已被删或 id 非法，fail-closed 拒绝（旧定向 claim 读取
+        # 失败即拒绝；缺观测不是可认领凭据）。
+        return _block("runtime_missing",
+                      detail=f"runtime {runtime_id} not found; claim denied (fail-closed)")
     _probe = half_open_probe_pending(state, now)
     if not check_executor:
         # 定向认领由 worker 自己按 runtime_id 取活，身份/存活已由这次调用证明；
