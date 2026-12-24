@@ -10,7 +10,12 @@ from __future__ import annotations
 from urllib.parse import quote
 
 from src.kernel.issue_ident import native_issue_number
-from src.kernel.repo_key import normalize_scheme, parse_repo_key
+from src.kernel.repo_key import (
+    issue_path_segment as _kernel_issue_path_segment,
+    normalize_scheme,
+    parse_repo_key,
+    pr_path_segment as _kernel_pr_path_segment,
+)
 
 
 def _platform_card(provider: str):
@@ -47,9 +52,9 @@ def repo_url(repo_key: str) -> str:
 
 
 def issue_path_segment(repo_key: str) -> str:
-    """Issue 路径段：GitLab 方言带 `/-/`，其余平台为 `issues`。"""
+    """Issue 路径段：复用 kernel 单一真源（GitLab `-/issues`，其余 `issues`）。"""
     provider, _owner, _name = parse_repo_key(str(repo_key or ""))
-    return "-/issues" if _is_gitlab(provider) else "issues"
+    return _kernel_issue_path_segment(provider)
 
 
 def issue_url(repo_key: str, issue_number) -> str:
@@ -64,17 +69,8 @@ def issue_url(repo_key: str, issue_number) -> str:
 
 
 def pr_path_segment(provider: str) -> str:
-    """PR/MR 网页路径段：平台卡能力位/方言统一派生（无 provider 固定值）。"""
-    try:
-        from src.domains.runtime.public import pr_web_path
-        path = pr_web_path(str(provider or ""))
-        if path:
-            return path
-    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
-        import logging as _logging
-        _logging.getLogger(__name__).warning(
-            "PR web path lookup degraded provider=%s: %s", provider, exc)
-    return "-/merge_requests" if _is_gitlab(provider) else "pull"
+    """PR/MR 网页路径段：复用 kernel 单一真源（卡能力位 + 方言缺省）。"""
+    return _kernel_pr_path_segment(str(provider or ""))
 
 
 def pr_url(repo_key: str, pr_number) -> str:

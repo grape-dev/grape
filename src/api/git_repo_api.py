@@ -140,6 +140,7 @@ from src.domains.runtime.vcs.git_repo_support import (
 from src.domains.mgmt.idempotency import (MSG_IDEMPOTENCY_IN_FLIGHT,
                                            MSG_IDEMPOTENCY_KEY_CONFLICT,
                                            IdempotentAPIRoute)
+from src.kernel.subgroup_routing import add_subgroup_routes as _add_subgroup_routes  # noqa: E402
 
 _TAKEOVER_ALLOWED_MUTATIONS = (
     # 干活动作：建 PR / 评论。动作级 scope 决定 agent 是否有这一步。
@@ -8192,6 +8193,5 @@ def collect_review_materials_endpoint(owner: str, repo: str, body: ReviewMateria
 # 寻址（owner 段自身含 `/`）。统一 helper 在既有两段式路由全部注册之后追加同名端点
 # 的 `{owner:path}` 变体：后注册、按路径长度降序，include_in_schema=False；
 # 两种形态：斜杠直连 与 GitLab 风格 `/-/` 分隔。
-from src.kernel.subgroup_routing import add_subgroup_routes as _add_subgroup_routes  # noqa: E402
 
 _add_subgroup_routes(router, variants=(("/-", "_separated_namespace"), ("", "_namespace")))

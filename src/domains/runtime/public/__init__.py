@@ -11220,20 +11220,9 @@ def module_for(provider: str):
 
 
 def pr_web_path(provider: str) -> str:
-    """PR 网页路径段：平台卡能力位优先，其次 provider 模块，最后按方言派生。"""
-    try:
-        from src.domains.runtime.vcs.platform_card import get_platform_card
-        card = get_platform_card(provider)
-        path = str(getattr(card, "pr_web_path", "") or "").strip().strip("/")
-        if path:
-            return path
-        if str(getattr(card, "dialect", "") or "").lower() == "gitlab":
-            return "-/merge_requests"
-    except Exception:
-        pass
-    from src.domains.runtime.vcs.providers import _MODULES as _mods
-
-    return getattr(_mods.get(provider), "PR_WEB_PATH", "pull") or "pull"
+    """PR 网页路径段：复用 kernel 单一真源（卡能力位 + 方言缺省）。"""
+    from src.kernel.repo_key import pr_path_segment
+    return pr_path_segment(provider)
 
 
 def hosting_full_flow_providers() -> list[str]:

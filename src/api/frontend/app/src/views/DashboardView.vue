@@ -5948,13 +5948,13 @@ function pipeIssueUrl(p) {
   const data = dashData.value || {}
   const repo = data.repo || ''
   const prov = providerFromRepoKey(repo)
-  const base =
-    data.web_url ||
-    (typeof window.platformRepoUrl === 'function'
-      ? window.platformRepoUrl(prov, stripRepoPrefix(repo))
-      : '')
-  const segment = data.web_issue_segment || 'issues'
-  return num && base ? base.replace(/\/+$/, '') + '/' + segment + '/' + num : '#'
+  const repoPath = stripRepoPrefix(repo)
+  if (!num || !repoPath) return '#'
+  if (typeof window.platformVcsUrl === 'function') {
+    const url = window.platformVcsUrl(prov, repoPath, '/issues/' + num)
+    if (url) return url
+  }
+  return '#'
 }
 function pipeAgentStyle(p, j) {
   const hasAgent = p.statuses && p.statuses[j] > 0

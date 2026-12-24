@@ -2452,7 +2452,7 @@ function shortRepo(rk) {
   const i = s.indexOf(':')
   return i >= 0 ? s.slice(i + 1) : s
 }
-function vcsIssueUrl(repoKey, issueRef, webUrl) {
+function vcsIssueUrl(repoKey, issueRef) {
   const num = String(issueRef || '').replace(/^#/, '')
   if (!num) return ''
   const rk = String(repoKey || '')
@@ -2460,19 +2460,8 @@ function vcsIssueUrl(repoKey, issueRef, webUrl) {
   const prov = ci > 0 ? rk.slice(0, ci) : 'gitcode'
   const repoPath = (ci > 0 ? rk.slice(ci + 1) : rk).replace(/^\/+/, '')
   if (!repoPath) return ''
-  if (webUrl) {
-    const dialect =
-      typeof window.platformDialect === 'function' ? window.platformDialect(prov) : ''
-    const segment = dialect === 'gitlab' ? '/-/issues/' : '/issues/'
-    return String(webUrl).replace(/\/+$/, '') + segment + num
-  }
   if (typeof window.platformVcsUrl === 'function') {
-    const url = window.platformVcsUrl(prov, repoPath, '/issues/' + num)
-    if (url) return url
-  }
-  if (typeof window.platformRepoUrl === 'function') {
-    const base = window.platformRepoUrl(prov, repoPath)
-    if (base) return base + '/issues/' + num
+    return window.platformVcsUrl(prov, repoPath, '/issues/' + num) || ''
   }
   return ''
 }
@@ -3726,7 +3715,7 @@ function totalDurStr(iss) {
   return Math.floor(s / 3600) + 'h' + Math.floor((s % 3600) / 60) + 'm'
 }
 function issueUrl(iss) {
-  return vcsIssueUrl(iss.repoKey || '', iss.issueId || '', iss.web_url || '')
+  return vcsIssueUrl(iss.repoKey || '', iss.issueId || '')
 }
 function engineWithIp(engine) {
   if (!engine) return '-'
@@ -4032,7 +4021,7 @@ function eventActions(e) {
     (e.target || {}).device_id ||
     (String(e.dim_key || '').indexOf('runtime:') === 0 ? String(e.dim_key).slice(8) : '')
   const num = String(e.issue_id || '').replace(/^#/, '')
-  const url = vcsIssueUrl(e.repo_key || '', num, e.web_url || '')
+  const url = vcsIssueUrl(e.repo_key || '', num)
   const btns = []
   steps.forEach(function (s) {
     if (s === 'timeline' && tid)

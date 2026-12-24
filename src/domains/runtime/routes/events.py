@@ -14,6 +14,7 @@ from src.kernel.issue_ident import (
 )
 from src.kernel.event_scope import LEDGER_EVENT_TYPES as _LEDGER_EVENT_TYPES
 from src.domains.runtime.vcs.event_types import resolve_event_title
+from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 
 def _task_pr_number(task) -> str:
@@ -3796,7 +3797,6 @@ def _register_ops_routes() -> None:
 
 _register_ops_routes()
 
-from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
 
 add_subgroup_routes(router)
 add_subgroup_routes(ops_router)
