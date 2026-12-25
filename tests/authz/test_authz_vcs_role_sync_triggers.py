@@ -37,6 +37,17 @@ def test_authz_db_target_uses_mgmt_dsn_in_lib_topology(monkeypatch):
     assert azdb.target() == "mysql://u:p@db/grape_mgmt"
 
 
+def test_authz_db_target_fails_closed_when_lib_topology_missing_mgmt_dsn(monkeypatch):
+    from src.domains.authz import db as azdb
+
+    monkeypatch.delenv("GRAPE_AUTHZ_DSN", raising=False)
+    monkeypatch.delenv("GRAPE_AUTHZ_DB", raising=False)
+    monkeypatch.setenv("GRAPE_DOMAIN_LIB", "1")
+    monkeypatch.delenv("GRAPE_DSN_MGMT", raising=False)
+    with pytest.raises(RuntimeError, match="GRAPE_DSN_MGMT"):
+        azdb.target()
+
+
 def test_webhook_inbox_member_event_delegates_to_mgmt_service(monkeypatch):
     from src.domains.runtime import webhook_inbox as wi
     from src.kernel.gsb import provider

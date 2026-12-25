@@ -51,15 +51,18 @@ def target() -> str:
                 or os.environ.get("GRAPE_AUTHZ_DB", "").strip())
     if explicit:
         return explicit
-    try:
-        from src.kernel import db_registry
+    from src.kernel import db_registry
 
-        if db_registry.lib_enabled():
-            mgmt_dsn = db_registry.dsn_of("mgmt")
-            if mgmt_dsn:
-                return mgmt_dsn
-    except Exception:  # noqa: BLE001
-        pass
+    if db_registry.lib_enabled():
+        mgmt_dsn = db_registry.dsn_of("mgmt")
+        if mgmt_dsn:
+            return mgmt_dsn
+        from src.kernel.config import log
+
+        message = ("authz db target unresolved: lib 三库拓扑已启用但 GRAPE_DSN_MGMT 未配置，"
+                   "禁止回落本地 sqlite 写影子库")
+        log.error(message)
+        raise RuntimeError(message)
     return "grape_authz.sqlite"
 
 
