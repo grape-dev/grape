@@ -1,10 +1,15 @@
 /**
  * Pure helpers for the Loop skill picker modal (Issue #8021).
  * Keeps scope normalization, single-pass filtering/counting,
- * bounded preview cache lifecycle, and 503 fallback mapping testable.
+ * bounded preview cache lifecycle, sequence-guarded loading,
+ * and 503 fallback mapping testable.
  */
 
 export const SKILL_SCOPES = ['official', 'repo', 'user']
+
+// Matches the existing skill list request cap (`?page_size=100` in DashboardView.vue)
+// so one modal session can cache every fetched skill without unbounded growth.
+export const SKILL_PREVIEW_CACHE_MAX_ENTRIES = 100
 
 export function normalizedSkillScope(skill) {
   const raw = skill && typeof skill.scope === 'string' ? skill.scope.trim() : ''
@@ -17,7 +22,6 @@ export function buildSkillPickerView(skills, query, scopeFilter) {
     .trim()
   const sf = scopeFilter || 'all'
   const source = Array.isArray(skills) ? skills : []
-  const matched = []
   const counts = { all: 0, official: 0, repo: 0, user: 0 }
   const bucket = { official: [], repo: [], user: [] }
 
@@ -29,7 +33,6 @@ export function buildSkillPickerView(skills, query, scopeFilter) {
       if (!hay.includes(q)) continue
     }
     const scope = normalizedSkillScope(s)
-    matched.push(s)
     counts.all += 1
     if (counts[scope] !== undefined) counts[scope] += 1
     if (bucket[scope] && (sf === 'all' || sf === scope)) {
@@ -43,7 +46,7 @@ export function buildSkillPickerView(skills, query, scopeFilter) {
     items: bucket[key],
   }))
 
-  return { matched, counts, filteredCount, groups }
+  return { counts, filteredCount, groups }
 }
 
 export function skillPreviewCacheKey(skill, repoFullName) {
@@ -53,8 +56,11 @@ export function skillPreviewCacheKey(skill, repoFullName) {
   return repo + ':' + id
 }
 
-export function createSkillPreviewCache(maxEntries = 30) {
-  const limit = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : 30
+export function createSkillPreviewCache(maxEntries = SKILL_PREVIEW_CACHE_MAX_ENTRIES) {
+  const limit =
+    Number.isFinite(maxEntries) && maxEntries > 0
+      ? Math.floor(maxEntries)
+      : SKILL_PREVIEW_CACHE_MAX_ENTRIES
   const store = new Map()
   return {
     get(key) {
@@ -86,4 +92,43 @@ export function createSkillPreviewCache(maxEntries = 30) {
 export function resolvePreviewErrorKey(err) {
   const status = err && (err.status || (err.response && err.response.status))
   return status === 503 ? 'dv2.skill_preview_error_obs' : 'dv2.skill_preview_error'
+}
+
+export function createSkillPreviewLoader({ cache, fetchDetail }) {
+  const store = cache || createSkillPreviewCache()
+  let seq = 0
+
+  return {
+    async load(skill, repoFullName, handlers = {}) {
+      const mySeq = ++seq
+      const onState = typeof handlers.onState === 'function' ? handlers.onState : () => {}
+      const key = skillPreviewCacheKey(skill, repoFullName)
+      if (!key) {
+        onState({ loading: false, detail: null, errorKey: '' })
+        return { applied: true, source: 'empty' }
+      }
+      const cached = store.get(key)
+      if (cached !== undefined) {
+        onState({ loading: false, detail: cached, errorKey: '' })
+        return { applied: true, source: 'cache', detail: cached }
+      }
+      onState({ loading: true, detail: null, errorKey: '' })
+      try {
+        const detail = (await fetchDetail(skill, repoFullName)) || null
+        if (mySeq !== seq) return { applied: false, source: 'stale' }
+        store.set(key, detail)
+        onState({ loading: false, detail, errorKey: '' })
+        return { applied: true, source: 'network', detail }
+      } catch (err) {
+        if (mySeq !== seq) return { applied: false, source: 'stale' }
+        const errorKey = resolvePreviewErrorKey(err)
+        onState({ loading: false, detail: null, errorKey })
+        return { applied: true, source: 'error', errorKey }
+      }
+    },
+    reset() {
+      seq += 1
+      store.clear()
+    },
+  }
 }

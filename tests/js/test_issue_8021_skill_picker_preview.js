@@ -8,12 +8,16 @@ async function run() {
     path.resolve(__dirname, '../../src/api/frontend/app/src/lib/skillPicker.js')
   ).href
   const {
+    SKILL_PREVIEW_CACHE_MAX_ENTRIES,
     normalizedSkillScope,
     buildSkillPickerView,
     skillPreviewCacheKey,
     createSkillPreviewCache,
+    createSkillPreviewLoader,
     resolvePreviewErrorKey,
   } = await import(modUrl)
+
+  assert.strictEqual(SKILL_PREVIEW_CACHE_MAX_ENTRIES, 100)
 
   // 1. Scope normalization defaults empty/missing scope to 'official'
   assert.strictEqual(normalizedSkillScope({}), 'official')
@@ -21,7 +25,7 @@ async function run() {
   assert.strictEqual(normalizedSkillScope({ scope: '  repo  ' }), 'repo')
   assert.strictEqual(normalizedSkillScope({ scope: 'user' }), 'user')
 
-  // 2. Single-pass filtering, tab counts, filteredCount, and groups
+  // 2. Single-pass filtering, tab counts, filteredCount, and groups (no dead matched field)
   const sample = [
     { skill_id: 1, skill_name: 'vod-cli', display_name: 'VOD CLI', scope: '', description: 'cli tool' },
     { skill_id: 2, skill_name: 'vod-repo', display_name: 'VOD Repo', scope: 'repo', description: 'repo custom' },
@@ -29,6 +33,7 @@ async function run() {
     { skill_id: 4, skill_name: 'qa-check', display_name: 'QA Check', scope: 'official', description: 'verify' },
   ]
   const allView = buildSkillPickerView(sample, 'vod', 'all')
+  assert.strictEqual('matched' in allView, false)
   assert.deepStrictEqual(allView.counts, { all: 3, official: 1, repo: 1, user: 1 })
   assert.strictEqual(allView.filteredCount, 3)
   assert.deepStrictEqual(
@@ -51,7 +56,7 @@ async function run() {
   const cache = createSkillPreviewCache(2)
   cache.set('r:1', { content: 'a' })
   cache.set('r:2', { content: 'b' })
-  assert.deepStrictEqual(cache.get('r:1'), { content: 'a' }) // touch r:1 -> r:2 becomes oldest
+  assert.deepStrictEqual(cache.get('r:1'), { content: 'a' })
   cache.set('r:3', { content: 'c' })
   assert.strictEqual(cache.size(), 2)
   assert.strictEqual(cache.get('r:2'), undefined)
@@ -69,23 +74,83 @@ async function run() {
   assert.strictEqual(resolvePreviewErrorKey({ status: 500 }), 'dv2.skill_preview_error')
   assert.strictEqual(resolvePreviewErrorKey(new Error('network')), 'dv2.skill_preview_error')
 
-  // 6. Stale-response sequence discard semantics
-  let seq = 0
-  let applied = null
-  async function simulatePreview(id, delayMs) {
-    const mySeq = ++seq
-    await new Promise((r) => setTimeout(r, delayMs))
-    if (mySeq !== seq) return false
-    applied = id
-    return true
-  }
-  const [firstWon, secondWon] = await Promise.all([
-    simulatePreview('old-slow', 25),
-    simulatePreview('new-fast', 5),
-  ])
-  assert.strictEqual(firstWon, false)
-  assert.strictEqual(secondWon, true)
-  assert.strictEqual(applied, 'new-fast')
+  // 6. Real createSkillPreviewLoader discards stale slow responses, caches hits, resets, and handles 503
+  let calls = 0
+  let lastState = null
+  const resolvers = {}
+  const loader = createSkillPreviewLoader({
+    cache: createSkillPreviewCache(2),
+    fetchDetail(skill) {
+      calls += 1
+      return new Promise((resolve, reject) => {
+        resolvers[skill.skill_id] = { resolve, reject }
+      })
+    },
+  })
+
+  const pSlow = loader.load({ skill_id: 101 }, 'org/a', {
+    onState: (st) => {
+      lastState = st
+    },
+  })
+  const pFast = loader.load({ skill_id: 102 }, 'org/a', {
+    onState: (st) => {
+      lastState = st
+    },
+  })
+  resolvers[102].resolve({ content: 'fast-content' })
+  const rFast = await pFast
+  resolvers[101].resolve({ content: 'slow-stale-content' })
+  const rSlow = await pSlow
+
+  assert.strictEqual(rFast.applied, true)
+  assert.strictEqual(rFast.source, 'network')
+  assert.strictEqual(rSlow.applied, false)
+  assert.strictEqual(rSlow.source, 'stale')
+  assert.deepStrictEqual(lastState, {
+    loading: false,
+    detail: { content: 'fast-content' },
+    errorKey: '',
+  })
+
+  // Cache hit does not invoke fetchDetail again
+  const callsBeforeHit = calls
+  const rHit = await loader.load({ skill_id: 102 }, 'org/a', {
+    onState: (st) => {
+      lastState = st
+    },
+  })
+  assert.strictEqual(rHit.source, 'cache')
+  assert.strictEqual(calls, callsBeforeHit)
+
+  // Reset invalidates in-flight request and clears cache
+  const pInflight = loader.load({ skill_id: 103 }, 'org/a', {
+    onState: (st) => {
+      lastState = st
+    },
+  })
+  loader.reset()
+  resolvers[103].resolve({ content: 'after-close' })
+  const rInflight = await pInflight
+  assert.strictEqual(rInflight.applied, false)
+  assert.strictEqual(rInflight.source, 'stale')
+
+  // 503 error maps to dedicated OBS-unavailable i18n key
+  const pErr = loader.load({ skill_id: 104 }, 'org/a', {
+    onState: (st) => {
+      lastState = st
+    },
+  })
+  resolvers[104].reject({ status: 503 })
+  const rErr = await pErr
+  assert.strictEqual(rErr.applied, true)
+  assert.strictEqual(rErr.source, 'error')
+  assert.strictEqual(rErr.errorKey, 'dv2.skill_preview_error_obs')
+  assert.deepStrictEqual(lastState, {
+    loading: false,
+    detail: null,
+    errorKey: 'dv2.skill_preview_error_obs',
+  })
 
   console.log('PASS: test_issue_8021_skill_picker_preview')
 }

@@ -1918,11 +1918,11 @@
 <script setup>
 import { providerFromRepoKey } from '../lib/repo-provider.js'
 import {
+  SKILL_PREVIEW_CACHE_MAX_ENTRIES,
   buildSkillPickerView,
   createSkillPreviewCache,
+  createSkillPreviewLoader,
   normalizedSkillScope,
-  resolvePreviewErrorKey,
-  skillPreviewCacheKey,
 } from '../lib/skillPicker.js'
 import { RING_ARCS, taperedArcPath } from '../lib/ringArc.js'
 import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
@@ -2437,8 +2437,13 @@ const skillPanel = reactive({
   previewDetail: null,
 })
 const skillPickCache = {}
-const skillDetailCache = createSkillPreviewCache(30)
-let skillPreviewSeq = 0
+const skillPreviewLoader = createSkillPreviewLoader({
+  cache: createSkillPreviewCache(SKILL_PREVIEW_CACHE_MAX_ENTRIES),
+  fetchDetail(skill, repoName) {
+    const qs = repoName ? '?repo=' + encodeURIComponent(repoName) : ''
+    return API().get('/skills/by-id/' + encodeURIComponent(String(skill.skill_id)) + qs)
+  },
+})
 function skillScopeLabel(scope) {
   const s = normalizedSkillScope({ scope })
   if (s === 'repo') return t('dv2.skill_scope_repo_short')
@@ -4766,7 +4771,7 @@ function openSkillModal(agentType, initialMode) {
   skillPanel.previewLoading = false
   skillPanel.previewError = ''
   skillPanel.previewDetail = null
-  skillDetailCache.clear()
+  skillPreviewLoader.reset()
   skillPanel.skills = []
   skillPanel.open = true
   // 加载技能
@@ -4826,39 +4831,15 @@ const activePreviewSkill = computed(() => {
   return null
 })
 function loadSkillPreview(skill) {
-  const seq = ++skillPreviewSeq
-  skillPanel.previewError = ''
   const repo = currentRepo()
   const repoName = repo && repo.fullName ? repo.fullName : ''
-  const cacheKey = skillPreviewCacheKey(skill, repoName)
-  if (!cacheKey) {
-    skillPanel.previewLoading = false
-    skillPanel.previewDetail = null
-    return
-  }
-  const cached = skillDetailCache.get(cacheKey)
-  if (cached !== undefined) {
-    skillPanel.previewLoading = false
-    skillPanel.previewDetail = cached
-    return
-  }
-  skillPanel.previewLoading = true
-  skillPanel.previewDetail = null
-  const qs = repoName ? '?repo=' + encodeURIComponent(repoName) : ''
-  API()
-    .get('/skills/by-id/' + encodeURIComponent(String(skill.skill_id)) + qs)
-    .then(function (d) {
-      if (seq !== skillPreviewSeq) return
-      skillDetailCache.set(cacheKey, d || null)
-      skillPanel.previewDetail = d || null
-      skillPanel.previewLoading = false
-    })
-    .catch(function (err) {
-      if (seq !== skillPreviewSeq) return
-      skillPanel.previewLoading = false
-      skillPanel.previewDetail = null
-      skillPanel.previewError = t(resolvePreviewErrorKey(err))
-    })
+  return skillPreviewLoader.load(skill, repoName, {
+    onState({ loading, detail, errorKey }) {
+      skillPanel.previewLoading = loading
+      skillPanel.previewDetail = detail
+      skillPanel.previewError = errorKey ? t(errorKey) : ''
+    },
+  })
 }
 const skillPickerView = computed(() =>
   buildSkillPickerView(skillPanel.skills, skillPanel.q, skillPanel.scopeFilter)
@@ -4973,11 +4954,10 @@ function cancelPersonalSkill() {
 }
 function closeSkillModal() {
   skillPanel.open = false
-  skillPreviewSeq += 1
   skillPanel.previewLoading = false
   skillPanel.previewDetail = null
   skillPanel.previewError = ''
-  skillDetailCache.clear()
+  skillPreviewLoader.reset()
 }
 
 function closePluginModal() {
@@ -8010,9 +7990,9 @@ onBeforeUnmount(function () {
   border-color: color-mix(in srgb, var(--a) 30%, transparent);
 }
 .skm-scope-pill--user {
-  color: #b45309;
-  background: rgba(245, 158, 11, 0.12);
-  border-color: rgba(245, 158, 11, 0.35);
+  color: var(--chart-warn);
+  background: var(--chart-warn-soft);
+  border-color: color-mix(in srgb, var(--chart-warn) 35%, transparent);
 }
 @media (max-width: 820px) {
   .skm-well.skm-split {
