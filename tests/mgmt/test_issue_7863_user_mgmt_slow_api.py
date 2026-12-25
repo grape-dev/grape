@@ -102,6 +102,96 @@ def test_bot_credential_bulk_matches_single_lookup():
         _cleanup()
 
 
+def test_bot_credential_bulk_matches_single_lookup_for_rc_only_key():
+    """Issue #7863：不在 managed_repos 但在 rc 有 bot 行的 key，bulk 与单条同口径。"""
+    from src.domains.mgmt.user import db as user_db
+
+    rk_rc_only = "gitcode:i7863/rconly"
+    rk_host = "gitcode:i7863/rchost"
+    try:
+        with db_lock:
+            c = db.cursor()
+            for rk in (rk_rc_only, rk_host):
+                c.execute("DELETE FROM managed_repos WHERE repo_key=?", (rk,))
+                c.execute("DELETE FROM grape_t_repo_credentials WHERE repo_key=?", (rk,))
+            from src.domains.mgmt.user.db import (
+                _upsert_repo_credential, add_managed_repo)
+            _upsert_repo_credential(c, rk_rc_only, "bot", "tok-rc-only")
+            _upsert_repo_credential(c, rk_host, "bot", "tok-host-rc")
+            add_managed_repo(rk_host, "i7863", "rchost", webhook_id=0,
+                             host_user_id="u-i7863-rchost")
+            db.commit()
+
+        keys = [rk_rc_only, rk_host]
+        single = {rk: user_db.repo_has_bot_credential(rk) for rk in keys}
+        bulk = user_db.repo_has_bot_credential_bulk(keys)
+
+        assert single[rk_rc_only] is True
+        assert bulk[rk_rc_only] is True
+        assert bulk[rk_rc_only] == single[rk_rc_only]
+        # 路径 B 仓库无仓库级 bot token：即使 rc 有行也跳过（同单条口径）
+        assert single[rk_host] is False
+        assert bulk[rk_host] is False
+        assert bulk[rk_host] == single[rk_host]
+    finally:
+        with db_lock:
+            c = db.cursor()
+            for rk in (rk_rc_only, rk_host):
+                c.execute("DELETE FROM managed_repos WHERE repo_key=?", (rk,))
+                c.execute("DELETE FROM grape_t_repo_credentials WHERE repo_key=?", (rk,))
+            db.commit()
+
+
+class _TrackingCursor:
+    def __init__(self, inner):
+        self._inner = inner
+        self.closed = False
+        self.queries = []
+
+    def execute(self, *args, **kwargs):
+        self.queries.append(str(args[0]) if args else "")
+        return self._inner.execute(*args, **kwargs)
+
+    def fetchone(self):
+        return self._inner.fetchone()
+
+    def fetchall(self):
+        return self._inner.fetchall()
+
+    def close(self):
+        self.closed = True
+        return self._inner.close()
+
+    def __getattr__(self, item):
+        return getattr(self._inner, item)
+
+
+def test_get_credential_closes_cursor_on_non_read_only_path(monkeypatch):
+    """Issue #7863：非 read_only 分支走 db_lock 后必须显式关闭 cursor。"""
+    from src.domains.mgmt.user import db as user_db
+
+    uid = "u-i7863-cur"
+    tracked = []
+
+    def _make_tracked_cursor():
+        tc = _TrackingCursor(db.cursor())
+        tracked.append(tc)
+        return tc
+
+    assert user_db.set_credential(uid, "gitcode", {"token": "tok-cur"}, kind="pat") is True
+    try:
+        monkeypatch.setattr(user_db._mg_db, "cursor", _make_tracked_cursor)
+        got = user_db.get_credential(uid, "gitcode", kind="pat", read_only=False)
+        assert got == {"token": "tok-cur"}
+        cred_cursors = [t for t in tracked if any(
+            "FROM user_credentials" in q for q in t.queries)]
+        assert cred_cursors, "non read_only path must read user_credentials via a cursor"
+        assert all(t.closed for t in cred_cursors), "credential cursor must be closed"
+    finally:
+        monkeypatch.undo()
+        user_db.delete_credential(uid, "gitcode", kind="pat")
+
+
 def test_push_credential_health_bulk_prefetches_targets_once(monkeypatch):
     from src.domains.mgmt.routes import repos as repos_route
     from src.domains.mgmt.user import credential_health

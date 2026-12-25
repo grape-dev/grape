@@ -492,15 +492,18 @@ def get_credential(user_id: "int | str", provider: str, kind: str = "",
     else:
         with db_lock:
             c = _mg_db.cursor()
-            for prov, k, prio in cands:
-                c.execute("SELECT config_json, COALESCE(updated_at,'') FROM user_credentials "
-                          "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?",
-                          (user_id, prov, k))
-                row = c.fetchone()
-                if row and row[0]:
-                    cand = (str(row[1] or ""), -prio, row[0])
-                    if pick is None or cand[:2] > pick[:2]:
-                        pick = cand
+            try:
+                for prov, k, prio in cands:
+                    c.execute("SELECT config_json, COALESCE(updated_at,'') FROM user_credentials "
+                              "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?",
+                              (user_id, prov, k))
+                    row = c.fetchone()
+                    if row and row[0]:
+                        cand = (str(row[1] or ""), -prio, row[0])
+                        if pick is None or cand[:2] > pick[:2]:
+                            pick = cand
+            finally:
+                c.close()
     if pick is None:
         return None
     _err: dict = {}
@@ -2694,7 +2697,8 @@ def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
         p = parse_repo_key(k)[0] or "gitcode"
         if p not in providers:
             providers[p] = _safe_token_column(p)
-    non_host = []
+    non_host = set()
+    host_keys = set()
     with reader("mgmt") as c:
         have = set(_ddl.table_columns(c, "managed_repos") or [])
         col_for = {p: col for p, col in providers.items() if col and col in have}
@@ -2716,6 +2720,7 @@ def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
                     continue
                 if r[1] and str(r[1]) not in ("", "0"):
                     out[rk] = False
+                    host_keys.add(rk)
                     continue
                 p = parse_repo_key(rk)[0] or "gitcode"
                 idx = provider_col.get(p)
@@ -2724,17 +2729,23 @@ def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
                     if decrypt_field_or_empty(str(r[idx] or ""), field="bot_token", repo_key=rk):
                         out[rk] = True
                         continue
-                non_host.append(rk)
-    if non_host:
+                non_host.add(rk)
+    # 与单条 _repo_bot_token_value 同口径：凡卡列未命中（含 managed_repos 无行的
+    # key，以及卡列去密失败）且非路径 B 的 key，一律回落 rc 查询；路径 B 跳过。
+    rc_keys = sorted(non_host | {
+        k for k in keys if k not in host_keys and not out.get(k)})
+    if rc_keys:
         try:
             from src.domains.insight.public import repo_credential_values_map
-            vals = repo_credential_values_map(non_host, "bot")
             from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
-            for rk, raw in (vals or {}).items():
-                if not raw:
-                    continue
-                if decrypt_field_or_empty(str(raw), field="bot_token", repo_key=rk):
-                    out[rk] = True
+            for _start in range(0, len(rc_keys), SQL_IN_TERMS):
+                _chunk = rc_keys[_start:_start + SQL_IN_TERMS]
+                vals = repo_credential_values_map(_chunk, "bot")
+                for rk, raw in (vals or {}).items():
+                    if not raw or out.get(rk):
+                        continue
+                    if decrypt_field_or_empty(str(raw), field="bot_token", repo_key=rk):
+                        out[rk] = True
         except Exception as e:  # noqa: BLE001 - 读失败按无凭据，不阻断列表
             log.warning(f"repo_has_bot_credential_bulk: rc lookup failed: {e}")
     return out
