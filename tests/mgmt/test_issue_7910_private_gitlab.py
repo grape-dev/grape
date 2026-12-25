@@ -324,7 +324,7 @@ def test_provider_token_authority_overrides_repo_key_hint(private_card):
 
 
 # 钉住子组写端点的路由变体总数：新增/删除写路由时需同步确认，防路由缺失被静默放过。
-EXPECTED_SUBGROUP_WRITE_VARIANTS = 60
+EXPECTED_SUBGROUP_WRITE_VARIANTS = 61  # + 7867 合入的 /repos/{owner}/{repo}/vcs-role/refresh
 
 
 def test_all_subgroup_write_route_variants_match():
