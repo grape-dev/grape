@@ -848,7 +848,7 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
     uid = norm_uid(user_id or 0)
     if not uid:
         return {"skipped": "no_user", "sent": [], "failed": []}
-    if pref_denied(uid, repo_key, kind):
+    if await asyncio.to_thread(pref_denied, uid, repo_key, kind):
         return {"skipped": "pref_off", "sent": [], "failed": []}
     key = f"{uid}:{kind}:{repo_key}:{issue_number}:{event_key}"
     if dedupe:

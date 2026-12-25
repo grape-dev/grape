@@ -2098,7 +2098,8 @@ def _aggregate_text(g: Dict[str, Any]) -> str:
 
 async def send_test_notification(user: Dict[str, Any]) -> Dict[str, Any]:
     """给调用者本人发一条测试告警（验证飞书通道是否真的通）。"""
-    uid = int(user.get("id") or 0)
+    from src.kernel.user_ids import norm_uid
+    uid = norm_uid(user.get("id") or 0)
     from src.domains.runtime.issues_center import _get_feishu_open_id_by_user_id, _resolve_user_chat_bot
     open_id = ""
     try:

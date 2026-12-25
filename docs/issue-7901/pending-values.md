@@ -18,3 +18,11 @@ The new user-facing API endpoints (`GET/PUT /api/im/notify-prefs` and
 through the `grape` CLI (`grape-dev/grape-cli` is a separate repository).
 Adding `grape im notify-prefs ...` commands that consume this PR's OpenAPI
 contract is tracked as a cross-repo follow-up for maintainer confirmation.
+
+## MySQL migration real-database run
+
+`tests/runtime/im/test_notify_prefs.py` verifies migration `013_notify_preferences.py`
+idempotence on SQLite and asserts the MySQL translation path through
+`translate_sql` strings. Running the migration against a real MySQL instance is
+deferred to the deployment verification environment (no MySQL service is
+available in the unit-test sandbox).

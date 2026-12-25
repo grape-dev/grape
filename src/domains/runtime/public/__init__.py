@@ -11848,6 +11848,13 @@ def notify_pref_delete_repo(user_id, repo_key: str) -> bool:
     return notify_pref.delete_repo_pref(user_id, repo_key)
 
 
+def notify_pref_normalize_repo_key(repo_key: str) -> str:
+    """校验并规范化仓库覆盖键（空/超长/路径非法抛 ValueError）。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.normalize_repo_key(repo_key)
+
+
 def channel_health_rows() -> list:
     """渠道健康快照（Issue #3799）：paused / last_pause_at / next_retry_at / 告警态。
 

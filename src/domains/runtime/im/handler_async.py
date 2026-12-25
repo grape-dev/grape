@@ -661,11 +661,29 @@ def _notify_pref_render(view: dict, *, repo_key: str = "", note: str = "") -> st
     return "\n".join(lines)
 
 
+
+
+def _notify_pref_audit(uid, action: str, *, repo_key: str = "", fields=None, deleted=None) -> None:
+    from src.domains.mgmt.public import log_audit
+    try:
+        detail = {"source": "im_bot"}
+        if repo_key:
+            detail["repo_key"] = repo_key
+        if fields is not None:
+            detail["fields"] = sorted(fields.keys())
+        if deleted is not None:
+            detail["deleted"] = bool(deleted)
+        log_audit(action, user_id=uid, operator_id=uid, detail=detail)
+    except Exception as _au:
+        log.warning(f"notify pref bot audit failed ({action}): {_au}")
+
+
 def _notify_pref_reply(uid, args: list) -> str:
     from src.domains.runtime.public import (
         notify_pref_delete_repo,
         notify_pref_get,
         notify_pref_get_repo,
+        notify_pref_normalize_repo_key,
         notify_pref_put,
     )
 
@@ -675,7 +693,9 @@ def _notify_pref_reply(uid, args: list) -> str:
     sub = str(args[0]).lower()
     if sub in ("reset", "default", "重置"):
         fields = {name: None for name in _NOTIFY_PREF_FIELDS}
-        return _notify_pref_render(notify_pref_put(uid, fields))
+        view = notify_pref_put(uid, fields)
+        _notify_pref_audit(uid, "notify_pref_update", fields=fields)
+        return _notify_pref_render(view)
 
     if sub in ("on", "enable", "开", "开启", "off", "disable", "关", "关闭"):
         enabled = sub in ("on", "enable", "开", "开启")
@@ -683,18 +703,23 @@ def _notify_pref_reply(uid, args: list) -> str:
         if len(args) > 1 and not kind:
             return _NOTIFY_HELP
         field = f"kind_{kind}" if kind else "master"
-        return _notify_pref_render(notify_pref_put(uid, {field: enabled}))
+        view = notify_pref_put(uid, {field: enabled})
+        _notify_pref_audit(uid, "notify_pref_update", fields={field: enabled})
+        return _notify_pref_render(view)
 
     if sub == "repo":
         if len(args) < 2:
             return _NOTIFY_HELP
-        from src.kernel.repo_key import to_repo_key
-        repo_key = to_repo_key(str(args[1]))
+        try:
+            repo_key = notify_pref_normalize_repo_key(str(args[1]))
+        except ValueError:
+            return "❌ 仓库标识无效（示例：org/repo 或 gitcode:org/repo）"
         if len(args) == 2:
             return _notify_pref_render(notify_pref_get_repo(uid, repo_key), repo_key=repo_key)
         action = str(args[2]).lower()
         if action in ("clear", "delete", "reset", "移除", "删除"):
             deleted = notify_pref_delete_repo(uid, repo_key)
+            _notify_pref_audit(uid, "notify_pref_repo_delete", repo_key=repo_key, deleted=deleted)
             note = "已移除仓库覆盖" if deleted else "该仓库无覆盖设置"
             return _notify_pref_render(notify_pref_get_repo(uid, repo_key),
                                        repo_key=repo_key, note=note)
@@ -713,8 +738,9 @@ def _notify_pref_reply(uid, args: list) -> str:
         if enabled is None:
             return _NOTIFY_HELP
         field = f"kind_{kind}" if kind else "master"
-        return _notify_pref_render(notify_pref_put(uid, {field: enabled}, repo_key),
-                                   repo_key=repo_key)
+        view = notify_pref_put(uid, {field: enabled}, repo_key)
+        _notify_pref_audit(uid, "notify_pref_repo_update", repo_key=repo_key, fields={field: enabled})
+        return _notify_pref_render(view, repo_key=repo_key)
 
     return _NOTIFY_HELP
 
@@ -764,6 +790,8 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
 
     _notify_ctl = _notify_pref_command(text)
     if _notify_ctl:
+        if str(chat_type or "").strip().lower() not in ("", "p2p"):
+            return "🔒 通知偏好指令仅支持私聊使用，请在私聊中发送 /notify。"
         if not uid:
             return f"❌ 未找到关联平台用户（{_unbound_hint}）"
         _reply = _notify_pref_reply(uid, _notify_ctl.split()[1:])
@@ -1329,6 +1357,10 @@ _HELP_CARD = (
     "/cancel — 取消选择\n"
     "/clean — 清除会话缓存\n"
     "/notify — 通知偏好（私聊指令）\n"
+    "  /notify | /notify off|on [类别]\n"
+    "  /notify repo <仓库> off|on [类别] | clear\n"
+    "  /notify reset — 清空全局设置\n"
+    "  中文别名：通知状态 / 通知关全部 / 通知开启 <类别> / 通知仓库 <仓库> 查看\n"
     "/help — 本帮助\n\n"
     "回复数字选择 · `0` 取消"
 )

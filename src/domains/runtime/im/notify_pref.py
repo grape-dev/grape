@@ -69,6 +69,27 @@ def _norm_repo_key(repo_key: Any) -> str:
     return to_repo_key(str(repo_key or "").strip())
 
 
+REPO_KEY_MAX_LEN = 191
+
+
+def normalize_repo_key(repo_key: Any) -> str:
+    rk = _norm_repo_key(repo_key)
+    if not rk:
+        raise ValueError("repo_key 不能为空")
+    if len(rk) > REPO_KEY_MAX_LEN:
+        raise ValueError(f"repo_key 过长（>{REPO_KEY_MAX_LEN}）")
+    provider, sep, bare = rk.partition(":")
+    if not sep or not provider or any(
+            not (ch.isalnum() or ch in "-_.") for ch in provider):
+        raise ValueError("repo_key 平台前缀无效")
+    from src.kernel.repo_path import RepoPathError, validate_repo_path
+    try:
+        validate_repo_path(bare)
+    except RepoPathError as exc:
+        raise ValueError(str(exc)) from exc
+    return rk
+
+
 def _rows_for_pair(rows: list[dict] | None, repo_key: str = "") -> tuple[dict, dict]:
     rk = _norm_repo_key(repo_key)
     global_row: dict = {}
@@ -138,16 +159,6 @@ def _merge_pair(global_row: dict, repo_row: dict) -> dict:
         "layers": layers,
         "effective": effective,
     }
-
-
-def resolve(user_id: Any, repo_key: str = "") -> dict:
-    uid = norm_uid(user_id or 0)
-    if not uid:
-        merged = _merge_pair(_empty_row(), _empty_row())
-        return {**merged, "global_row": _empty_row(), "repo_row": None}
-    global_row, repo_row = _load_two_rows(uid, repo_key)
-    merged = _merge_pair(global_row, repo_row)
-    return {**merged, "global_row": global_row, "repo_row": repo_row or None}
 
 
 def _decide_pair(global_row: dict, repo_row: dict, kind: str) -> tuple[bool, str]:
@@ -291,7 +302,7 @@ def put_prefs(user_id: Any, fields: dict, repo_key: str = "") -> dict:
     from src.domains.mgmt import public as mgmt_public
 
     uid = norm_uid(user_id or 0)
-    rk = _norm_repo_key(repo_key)
+    rk = normalize_repo_key(repo_key) if str(repo_key or "").strip() else ""
     cleaned = _clean_fields(fields)
     if uid and cleaned:
         mgmt_public.notify_pref_save_any(uid, rk, cleaned)
@@ -302,7 +313,7 @@ def delete_repo_pref(user_id: Any, repo_key: str) -> bool:
     from src.domains.mgmt import public as mgmt_public
 
     uid = norm_uid(user_id or 0)
-    rk = _norm_repo_key(repo_key)
-    if not uid or not rk:
+    rk = normalize_repo_key(repo_key)
+    if not uid:
         return False
     return mgmt_public.notify_pref_delete_repo_any(uid, rk) > 0

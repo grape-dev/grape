@@ -29,8 +29,10 @@
           <div v-for="f in PREF_FIELD_DEFS" :key="f.key" class="srow">
             <label>{{ t(f.labelKey) }}</label>
             <select
+              :disabled="prefSaving || (f.key !== 'master' && masterMuted)"
+              :class="{ 'sv__pref-mute': f.key !== 'master' && masterMuted }"
               :value="triToSelect(globalPref[f.key])"
-              @change="globalPref[f.key] = selectToTri($event.target ? $event.target.value : '')"
+              @change="onGlobalPrefChange(f.key, $event)"
             >
               <option value="">{{ t('settings.notify_pref.inherit') }}</option>
               <option value="1">{{ t('settings.notify_pref.on') }}</option>
@@ -38,9 +40,6 @@
             </select>
             <span class="ts sv__pref-eff">{{ effectiveLabel(prefData && prefData.effective, f.key) }}</span>
           </div>
-          <button class="bt bt-p mt8" :disabled="prefSaving" @click="saveGlobalPrefs">
-            {{ t('settings.notify_pref.save') }}
-          </button>
         </div>
         <div class="sv__pref-block mt16">
           <h3 class="sv__bot-title">{{ t('settings.notify_pref.repos_title') }}</h3>
@@ -48,6 +47,7 @@
             <input
               v-model="newRepoKey"
               type="text"
+              :disabled="prefSaving"
               :placeholder="t('settings.notify_pref.repo_placeholder')"
             />
             <button class="bt bt-p" :disabled="prefSaving" @click="addRepoOverride">
@@ -58,15 +58,16 @@
           <div v-for="row in repoOverrides" :key="row.repo_key" class="sv__pref-repo">
             <div class="sv__pref-repo-head">
               <strong>{{ row.repo_key }}</strong>
-              <button class="bt bt-r" @click="removeRepoOverride(row.repo_key)">
+              <button class="bt bt-r" :disabled="prefSaving" @click="removeRepoOverride(row.repo_key)">
                 {{ t('settings.notify_pref.remove') }}
               </button>
             </div>
             <div v-for="f in PREF_FIELD_DEFS" :key="f.key" class="srow">
               <label>{{ t(f.labelKey) }}</label>
               <select
+                :disabled="prefSaving"
                 :value="triToSelect(row[f.key])"
-                @change="row[f.key] = selectToTri($event.target ? $event.target.value : '')"
+                @change="onRepoPrefChange(row, f.key, $event)"
               >
                 <option value="">{{ t('settings.notify_pref.inherit') }}</option>
                 <option value="1">{{ t('settings.notify_pref.on') }}</option>
@@ -74,9 +75,6 @@
               </select>
               <span class="ts sv__pref-eff">{{ effectiveLabel(row.effective, f.key) }}</span>
             </div>
-            <button class="bt bt-p mt8" :disabled="prefSaving" @click="saveRepoOverride(row)">
-              {{ t('settings.notify_pref.save') }}
-            </button>
           </div>
         </div>
       </template>
@@ -267,6 +265,8 @@ function triToSelect(v) {
   if (v === null || v === undefined) return ''
   return v ? '1' : '0'
 }
+// 总开关静音时细类不可操作（置灰禁用）——防止「改了细类却不见效」的疑问（2026-12-25 用户拍板）
+const masterMuted = computed(() => globalPref.value.master === false)
 function selectToTri(v) {
   if (v === '') return null
   return v === '1'
@@ -312,10 +312,19 @@ function saveGlobalPrefs() {
       applyPrefData(d)
       G.app.showToast(t('settings.notify_pref.saved'))
     })
-    .catch(() => G.app.showToast(t('settings.notify_pref.save_failed'), 'warning'))
+    .catch(() => {
+      G.app.showToast(t('settings.notify_pref.save_failed'), 'warning')
+      loadNotifyPrefs()
+    })
     .then(() => {
       prefSaving.value = false
     })
+}
+// 2026-12-25 用户拍板：切换即生效（免保存按钮）——每次下拉变更立即 PUT 全量字段，
+// 后端响应带 effective 同步刷新；失败回显 + 重载，防止 UI 与库内不一致。
+function onGlobalPrefChange(field, ev) {
+  globalPref.value[field] = selectToTri(ev && ev.target ? ev.target.value : '')
+  saveGlobalPrefs()
 }
 function bareRepoKey(value) {
   const s = String(value || '').trim()
@@ -351,7 +360,10 @@ function addRepoOverride() {
       repoOverrides.value = repoOverrides.value.concat([row])
       G.app.showToast(t('settings.notify_pref.saved'))
     })
-    .catch(() => G.app.showToast(t('settings.notify_pref.save_failed'), 'warning'))
+    .catch(() => {
+      G.app.showToast(t('settings.notify_pref.save_failed'), 'warning')
+      loadNotifyPrefs()
+    })
     .then(() => {
       prefSaving.value = false
     })
@@ -378,10 +390,18 @@ function saveRepoOverride(row) {
       }
       G.app.showToast(t('settings.notify_pref.saved'))
     })
-    .catch(() => G.app.showToast(t('settings.notify_pref.save_failed'), 'warning'))
+    .catch(() => {
+      G.app.showToast(t('settings.notify_pref.save_failed'), 'warning')
+      loadNotifyPrefs()
+    })
     .then(() => {
       prefSaving.value = false
     })
+}
+// 2026-12-25 用户拍板：仓库覆盖行同样切换即生效（免保存按钮）。
+function onRepoPrefChange(row, field, ev) {
+  row[field] = selectToTri(ev && ev.target ? ev.target.value : '')
+  saveRepoOverride(row)
 }
 function removeRepoOverride(repoKey) {
   if (prefSaving.value) return
@@ -391,7 +411,10 @@ function removeRepoOverride(repoKey) {
       repoOverrides.value = repoOverrides.value.filter((r) => r.repo_key !== repoKey)
       G.app.showToast(t('settings.notify_pref.saved'))
     })
-    .catch(() => G.app.showToast(t('settings.notify_pref.remove_failed'), 'warning'))
+    .catch(() => {
+      G.app.showToast(t('settings.notify_pref.remove_failed'), 'warning')
+      loadNotifyPrefs()
+    })
     .then(() => {
       prefSaving.value = false
     })
@@ -976,5 +999,10 @@ onMounted(() => {
 }
 .sv__pref-eff {
   white-space: nowrap;
+}
+/* 总开关静音时细类置灰（2026-12-25 用户拍板） */
+select.sv__pref-mute {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 </style>

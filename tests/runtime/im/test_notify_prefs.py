@@ -29,7 +29,10 @@ def pref_db(tmp_path, monkeypatch):
     probe = sqlite3.connect(path, check_same_thread=False)
     probe.execute("PRAGMA busy_timeout=5000")
     from src.domains.mgmt.migrations.notify_preferences_table import ensure_notify_preferences_table
+    from src.domains.mgmt.schema_ddl import _AUDIT_LOGS_DDL
     ensure_notify_preferences_table(probe)
+    probe.execute(_AUDIT_LOGS_DDL)
+    probe.commit()
     monkeypatch.setattr(sm, "db", probe, raising=False)
     yield path
     probe.close()
@@ -271,8 +274,73 @@ def test_bot_notify_commands(pref_db, monkeypatch):
     assert H._notify_pref_command("/notify-pref off task") == ""
 
     assert "/notify" in H._HELP_CARD
+    assert "/notify repo" in H._HELP_CARD
+    assert "/notify reset" in H._HELP_CARD
     from src.domains.runtime.im.engine import egress as EG
     assert "/notify" in EG._QUICK_CMD_HELP
+    assert "/notify repo" in EG._QUICK_CMD_HELP
+
+
+def test_bot_notify_audit_persists_and_registered(pref_db, monkeypatch):
+    from unittest.mock import AsyncMock
+    from src.domains.mgmt.auth.audit import EVENT_TYPES
+    from src.domains.runtime.im import handler_async as H
+
+    assert {"notify_pref_update", "notify_pref_repo_update",
+            "notify_pref_repo_delete"} <= EVENT_TYPES
+    monkeypatch.setattr(H, "get_user_id_by_app_id", lambda *a, **k: 601)
+    egress = AsyncMock()
+
+    async def _cmd(text):
+        await H.process_command_async(object(), egress, text, "oc_1", "sender",
+                                      H.db, account="app", msg_id="m1")
+
+    _run(_cmd("/notify off task"))
+    _run(_cmd("/notify repo gitcode:o/r off done"))
+    _run(_cmd("/notify repo gitcode:o/r clear"))
+    con = sqlite3.connect(pref_db)
+    rows = con.execute(
+        "SELECT event_type, detail FROM audit_logs "
+        "WHERE event_type LIKE 'notify_pref_%' ORDER BY seq").fetchall()
+    con.close()
+    assert [r[0] for r in rows] == [
+        "notify_pref_update", "notify_pref_repo_update", "notify_pref_repo_delete"]
+    for _, detail in rows:
+        assert '"source": "im_bot"' in (detail or "")
+
+
+def test_bot_notify_audit_only_after_write_succeeds(pref_db, monkeypatch):
+    from unittest.mock import AsyncMock
+    from src.domains.runtime.im import handler_async as H
+    from src.domains.runtime import public as RT
+
+    monkeypatch.setattr(H, "get_user_id_by_app_id", lambda *a, **k: 602)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(RT, "notify_pref_put", _boom)
+    egress = AsyncMock()
+    with pytest.raises(RuntimeError):
+        _run(H.process_command_async(object(), egress, "/notify off task", "oc_1",
+                                     "sender", H.db, account="app", msg_id="m1"))
+    con = sqlite3.connect(pref_db)
+    count = con.execute(
+        "SELECT COUNT(*) FROM audit_logs WHERE user_id='602'").fetchone()[0]
+    con.close()
+    assert count == 0
+
+
+def test_repo_pref_rejects_invalid_repo_key(pref_db):
+    from fastapi import HTTPException
+    from src.domains.mgmt.routes import im as IM
+
+    for bad in ("   ", "o", "gitcode:o/r extra", "gitcode:" + "a" * 200):
+        with pytest.raises(HTTPException) as ei:
+            IM.im_notify_pref_repo_put(bad, IM.NotifyPrefBody(master=False),
+                                       _Req(), user=_user(402))
+        assert ei.value.status_code == 400
+    assert IM.im_notify_prefs_get(user=_user(402))["master"] is None
 
 
 def _load_migration_013():

@@ -1,4 +1,4 @@
-"""User-level IM notification preference table (migration 202612240004, Issue #7901).
+"""User-level IM notification preference table (migration 202612250002, Issue #7901).
 
 The table is owned by ``mgmt`` and holds one global row per user
 (``repo_key = ''``) plus optional per-repository override rows keyed by
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from src.domains.mgmt.schema_ddl import _NOTIFY_PREF_DDL
 
-VERSION = "202612240004"
+VERSION = "202612250002"
 NAME = "create-notify-preference-table"
 TABLE = "grape_t_notify_pref"
 

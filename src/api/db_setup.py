@@ -16208,7 +16208,7 @@ register_migration(
 # 每次缓存未命中整仓扫事件与 payload；写路径经 dirty 队列增量重建单 PR。
 from src.domains.runtime.pr_subscription_summary import MIGRATION as _M_PR_SUB_SUMMARY  # noqa: E402
 register_migration(**_M_PR_SUB_SUMMARY)
-# ===== IM 通知用户级偏好表（202612240004）=====
+# ===== IM 通知用户级偏好表（202612250002，原 202612240004 与 #7799 撞号 renumber）=====
 # 偏好表归 mgmt，新装库由 _NEW_TABLES 建出；存量库靠本登记式迁移补建（幂等）。
 from src.domains.mgmt.migrations.notify_preferences_table import (  # noqa: E402
     MIGRATION as _M_NOTIFY_PREFERENCES,
