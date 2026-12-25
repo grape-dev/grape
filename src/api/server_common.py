@@ -664,17 +664,20 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             _readiness_cache["expires_at"] = now + _READINESS_CACHE_TTL
             return resp
 
-        from src.kernel.session_manager import db, db_lock
+        from src.kernel.bulk_read import reader
         checks = {"db": "ok", "tables": "ok"}
         if drain_file:
             checks["draining"] = "false"
         status = "ok"
         http_status = 200
-        try:
-            with db_lock:
-                c = db.cursor()
+
+        def _probe_db():
+            with reader() as c:
                 c.execute("SELECT 1")
                 c.fetchone()
+
+        try:
+            await _asyncio.to_thread(_probe_db)
         except Exception as e:
             checks["db"] = f"error: {e}"
             checks["tables"] = "unknown"
