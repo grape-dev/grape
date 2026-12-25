@@ -59,6 +59,7 @@ ADMIN_CONFIG_LEGACY_EVENT_TYPES = frozenset({"admin_config_saved"}) | ADMIN_ACTI
 EVENT_TYPES = frozenset({
     "authz_grant",
     "authz_revoke",
+    "authz_binding_migrated",
     "authz_bundle_created",
     "authz_legacy_api_key_backfill",
     "authz_subject_created",

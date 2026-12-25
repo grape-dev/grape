@@ -748,6 +748,9 @@ def test_rename_webhook_migrates_scope_and_enqueues_sync(env, monkeypatch):
     service.upsert_subject("grape:u1", "human")
     service.grant("grape:u1", "repo-developer", old_scope, granted_by="vcs-role-sync")
     sync.save_snapshot("u1", old_rk, {"state": "ok", "vcs_role": "developer"})
+    audits = []
+    monkeypatch.setattr(service, "_audit_change",
+                        lambda event_type, detail: audits.append((event_type, detail)))
     calls = []
     monkeypatch.setattr(sync, "enqueue_repo_users",
                         lambda rk, *, trigger="", extra_users=(): calls.append(
@@ -770,6 +773,17 @@ def test_rename_webhook_migrates_scope_and_enqueues_sync(env, monkeypatch):
         "repo-developer": "vcs-role-sync"}
     assert sync.get_snapshot("u1", old_rk) is None
     assert sync.get_snapshot("u1", new_rk)["vcs_role"] == "developer"
+    migrated = [d for et, d in audits if et == "authz_binding_migrated"]
+    assert migrated == [{
+        "repo_key": new_rk, "old_repo_key": old_rk,
+        "old_scope": old_scope, "new_scope": new_scope,
+        "snapshots": 1, "bindings": 1, "conflicts": 0,
+        "operator_id": "system", "operator_type": "system",
+        "operator_source": "system:vcs_role_sync",
+    }]
+    from src.domains.mgmt.auth.audit import EVENT_TYPES
+
+    assert "authz_binding_migrated" in EVENT_TYPES
 
 
 def test_candidate_scan_failure_fails_closed(env, monkeypatch):

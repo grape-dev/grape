@@ -1007,6 +1007,15 @@ def migrate_repo_authz(old_repo_key: str, new_repo_key: str, *,
         c.commit()
         if out["bindings"] or out["conflicts"]:
             service._bump()
+        if out["snapshots"] or out["bindings"] or out["conflicts"]:
+            service._audit_change("authz_binding_migrated", {
+                "repo_key": new_rk, "old_repo_key": old_rk,
+                "old_scope": old_scope, "new_scope": new_scope,
+                "snapshots": out["snapshots"], "bindings": out["bindings"],
+                "conflicts": out["conflicts"], "operator_id": "system",
+                "operator_type": "system",
+                "operator_source": "system:vcs_role_sync",
+            })
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] migrate repo authz failed {old_rk}->{new_rk}: {exc}")
         raise
@@ -1061,6 +1070,12 @@ def migrate_scope_authz(old_scope: str, new_scope: str) -> dict:
         c.commit()
         if out["bindings"] or out["conflicts"]:
             service._bump()
+            service._audit_change("authz_binding_migrated", {
+                "old_scope": old_s, "new_scope": new_s,
+                "bindings": out["bindings"], "conflicts": out["conflicts"],
+                "operator_id": "system", "operator_type": "system",
+                "operator_source": "system:vcs_role_sync",
+            })
     except Exception as exc:  # noqa: BLE001
         log.warning(f"[VCS_ROLE_SYNC] migrate scope authz failed {old_s}->{new_s}: {exc}")
         raise
