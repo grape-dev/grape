@@ -61,6 +61,26 @@ def test_scan_skips_non_matching_rows_and_advances_cursor():
     assert third["cursor"] == second["cursor"]
 
 
+def test_scan_cursor_query_plan_seeks_created_id_index():
+    _seed_rows()
+    conn = wi.db
+    traced: list[str] = []
+    conn.set_trace_callback(traced.append)
+    try:
+        wi.scan_inbox_events_after(
+            after_created_at="2026-12-25T08:00:03+00:00", after_id="scan-4",
+            tokens=_TOKENS, limit=10)
+    finally:
+        conn.set_trace_callback(None)
+    queries = [s for s in traced
+               if "FROM grape_t_webhook_inbox" in s and "SELECT id, repo_key" in s]
+    assert queries, "scan did not issue inbox SELECT"
+    plan = " ".join(str(row[-1]) for row in conn.execute(
+        "EXPLAIN QUERY PLAN " + queries[-1]).fetchall())
+    assert "SEARCH grape_t_webhook_inbox USING INDEX idx_webhook_inbox_created_id" in plan
+    assert "SCAN " not in plan
+
+
 def test_scan_returns_empty_cursor_advance_when_tail_has_no_match():
     _seed_rows()
     scan = wi.scan_inbox_events_after(

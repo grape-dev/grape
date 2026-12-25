@@ -707,8 +707,8 @@ def scan_inbox_events_after(*, after_created_at: str = "", after_id: str = "",
             where = ""
             params: list = []
             if last_at or last_id:
-                where = "WHERE (created_at > ? OR (created_at = ? AND id > ?)) "
-                params.extend([last_at, last_at, str(last_id or "")])
+                where = "WHERE (created_at, id) > (?, ?) "
+                params.extend([last_at, str(last_id or "")])
             c.execute(
                 "SELECT id, repo_key, provider, event_header, payload, created_at "
                 f"FROM grape_t_webhook_inbox {where}"
