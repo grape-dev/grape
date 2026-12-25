@@ -5321,10 +5321,11 @@ def schedule_sandbox_template_probe_jobs(provider_id: str, *, scope: str | None 
     for tpl_db_id, tpl_ref in candidates:
         try:
             with db_registry.cursor_for("mgmt", write=True) as c:
-                c.execute("SELECT 1 FROM grape_t_sandbox_worker_jobs "
+                c.execute("SELECT status FROM grape_t_sandbox_worker_jobs "
                           "WHERE provider_id=? AND template_db_id=? AND job_type='probe' "
-                          "AND status IN ('dead_letter','failed') LIMIT 1", (pid, tpl_db_id))
-                if c.fetchone():
+                          "ORDER BY created_at DESC, id DESC LIMIT 1", (pid, tpl_db_id))
+                _latest = c.fetchone()
+                if _latest and str(_latest[0] or "").lower() in ("dead_letter", "failed"):
                     continue
                 if _gp._probe_active_job_id(c, pid, tpl_db_id):
                     continue
@@ -5358,7 +5359,7 @@ def count_manual_sandbox_bindings(provider_id: str, engine_type: str) -> int:
 
 def _binding_suppressed_with(c, provider_id: str, engine_type: str, template_db_id) -> bool:
     c.execute("SELECT 1 FROM grape_t_engine_template_binding_suppressions "
-              "WHERE provider_id=%s AND engine_type=%s AND template_id=%s LIMIT 1",
+              "WHERE provider_id=? AND engine_type=? AND template_id=? LIMIT 1",
               (provider_id, engine_type, template_db_id))
     return bool(c.fetchone())
 
@@ -5369,19 +5370,19 @@ def _upsert_sandbox_binding_with(c, provider_id: str, engine_type: str, template
     if _binding_suppressed_with(c, provider_id, engine_type, template_db_id):
         return "suppressed"
     c.execute("SELECT id, status FROM grape_t_engine_template_binding "
-              "WHERE provider_id=%s AND engine_type=%s AND template_id=%s",
+              "WHERE provider_id=? AND engine_type=? AND template_id=?",
               (provider_id, engine_type, template_db_id))
     row = c.fetchone()
     if row:
         if str(row[1] or "").lower() == "manual":
             return "manual"
         c.execute("UPDATE grape_t_engine_template_binding SET status='detected', "
-                  "engine_version=%s, updated_at=%s WHERE id=%s",
+                  "engine_version=?, updated_at=? WHERE id=?",
                   (engine_version, now_iso, row[0]))
         return "updated"
     from src.kernel.sandbox_uid import new_row_uid as _nru
     c.execute("INSERT INTO grape_t_engine_template_binding (id, provider_id, engine_type, template_id, "
-              "status, engine_version, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+              "status, engine_version, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
               (new_row_id or _nru(), provider_id, engine_type, template_db_id, "detected",
                engine_version, now_iso, now_iso))
     return "inserted"
@@ -5406,19 +5407,19 @@ def bind_manual_sandbox_template_binding(provider_id: str, engine_type: str, tem
     with db_registry.cursor_for("mgmt", write=True) as c:
         if clear_suppression:
             c.execute("DELETE FROM grape_t_engine_template_binding_suppressions "
-                      "WHERE provider_id=%s AND engine_type=%s AND template_id=%s",
+                      "WHERE provider_id=? AND engine_type=? AND template_id=?",
                       (provider_id, engine_type, template_db_id))
         c.execute("SELECT id FROM grape_t_engine_template_binding "
-                  "WHERE provider_id=%s AND engine_type=%s AND template_id=%s",
+                  "WHERE provider_id=? AND engine_type=? AND template_id=?",
                   (provider_id, engine_type, template_db_id))
         row = c.fetchone()
         if row:
             c.execute("UPDATE grape_t_engine_template_binding SET status='manual', "
-                      "updated_at=%s WHERE id=%s", (now_iso, row[0]))
+                      "updated_at=? WHERE id=?", (now_iso, row[0]))
             return "updated"
         from src.kernel.sandbox_uid import new_row_uid as _nru
         c.execute("INSERT INTO grape_t_engine_template_binding (id, provider_id, engine_type, template_id, "
-                  "status, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                  "status, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
                   (_nru(), provider_id, engine_type, template_db_id, "manual", now_iso, now_iso))
         return "inserted"
 
@@ -5428,7 +5429,7 @@ def unbind_sandbox_template_binding(provider_id: str, engine_type: str, template
     from src.kernel.sandbox_uid import new_row_uid as _nru
     with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("DELETE FROM grape_t_engine_template_binding "
-                  "WHERE provider_id=%s AND engine_type=%s AND template_id=%s",
+                  "WHERE provider_id=? AND engine_type=? AND template_id=?",
                   (provider_id, engine_type, template_db_id))
         removed = int(c.rowcount or 0)
         _exec_ignore(
@@ -10253,8 +10254,8 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                               "worker_version": (_worker_version
                                                  if (_ledger_missing and _worker_version) else ""),
                               "_trace_id": _trace_id})
-        # Probe succeeded even with zero engines: the template is probed,
-        # it simply has no usable engine and therefore must not be published.
+        # Probe succeeded even with zero engines: the probe result is ok;
+        # the template remains governed by its existing review/enable state.
         probe_result = {"engines": names, "probe_status": "ok",
                         "_trace_id": _trace_id}
         c.execute(
@@ -10369,12 +10370,12 @@ def _finish_worker_job_failure(c, job_id, provider_id, job_type, worker_name, er
                       "error": _err[:200], "trace_id": trace_id})
     if job_type == "probe":
         _not_found = ("not found" in _err.lower() or "404" in _err.lower())
+        # Probe failures only update probe metadata; governance state
+        # (review_status/enabled) stays untouched so the owner can see and retry.
         c.execute(
             "UPDATE grape_t_sandbox_templates SET probe_status='failed', probe_error=?, "
             "source_status=CASE WHEN ? THEN 'missing' ELSE source_status END, "
-            "last_probe_at=?, updated_at=?, updated_by=?, "
-            "review_status=CASE WHEN review_status='published' THEN 'draft' ELSE review_status END, "
-            "enabled=CASE WHEN review_status='published' THEN 0 ELSE enabled END WHERE id=?",
+            "last_probe_at=?, updated_at=?, updated_by=? WHERE id=?",
             (_err or "worker probe failed", 1 if _not_found else 0,
              now, now, f"worker:{worker_name or '-'}", template_db_id))
     if job_type == "validate_cred":
