@@ -4904,8 +4904,8 @@ class CopySceneToPersonalRequest(BaseModel):
 # B2 数值五源（QA B2 / PR #4659）：
 # 1. Spec：scene_market.name 是 Loop 标识（URL/引用键），展示名是 display_name；
 #    复制时必须保证标识在「该用户个人仓库」内唯一，否则唯一索引直接 409。
-# 2. 实测：`scene_market.name` 是 TEXT、无列长约束；仓库内既有 Loop 标识（含
-#    `custom-xxxxxxxx` 与仓库前缀形态）实测均在 40 字符内，40 不会截断既有标识。
+# 2. 实测：<undecided: 需要线上个人 Loop 标识长度分布实测，确认 40 不截断既有标识>
+#    （已知事实：`scene_market.name` 是 TEXT，无列长约束）
 # 3. 推导：40 留出「-copyN」后缀余量且与源标识可区分；后缀只用 ASCII，
 #    展示名的语言修饰交给前端。
 # 4. 默认：40（字符），超出按字符截断后再拼后缀。
@@ -4913,7 +4913,7 @@ class CopySceneToPersonalRequest(BaseModel):
 PERSONAL_LOOP_NAME_MAX = 40
 # B2 数值五源（同上批次）：
 # 1. Spec：重名时要给出可读且唯一的候选，候选序列必须有限以免死循环。
-# 2. 实测：同名复制是人手点击操作，不存在程序化批量重名场景。
+# 2. 实测：<undecided: 需要同一用户同名复制次数分布实测，确认候选上界够用>
 # 3. 推导：copy2…copy199 覆盖人工重试量级；耗尽后退化为 4 位随机 hex（仍保证唯一）。
 # 4. 默认：200（候选上界，不含随机兜底）。
 # 5. 覆盖：无。

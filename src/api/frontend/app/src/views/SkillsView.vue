@@ -517,7 +517,7 @@
                     <span v-if="v.is_latest" class="skd-badge">Latest</span>
                   </td>
                   <td>{{ formatDate(v.uploaded_at) }}</td>
-                  <td>{{ v.change_note || '—' }}</td>
+                  <td>{{ versionNote(v.change_note) }}</td>
                 </tr>
                 <tr v-if="!skdVersions.length"><td colspan="3" class="skd-empty">{{ tt('no_versions') }}</td></tr>
               </tbody>
@@ -1063,6 +1063,13 @@ function tt(key, params) {
     })
   }
   return out
+}
+function versionNote(note) {
+  // 后端写语言无关 token（copied_from_repo / copied_from_user），这里按语言渲染
+  if (!note) return '—'
+  if (note === 'copied_from_repo') return tt('version_note_copied_from_repo')
+  if (note === 'copied_from_user') return tt('version_note_copied_from_user')
+  return note  // 历史自由文本（用户上传填写的说明）原样显示
 }
 function tt2(key) {
   const full = 'skills.' + key
@@ -3290,7 +3297,12 @@ function confirmConvert() {
   G.API.post(_url, _body)
     .then(function (r) {
       convertCtx.open = false
-      G.app.showToast((r && r.message) || tt2('toast.convert_success'))
+      // 复制到个人技能：后端只给 message_key + 参数，文案按当前语言渲染（QA D1）
+      if (target !== 'repo' && r && r.message_key) {
+        G.app.showToast(G.I18N.t(r.message_key, r.message_params || {}) || r.message || '')
+      } else {
+        G.app.showToast((r && r.message) || tt2('toast.convert_success'))
+      }
       loadAll()
       if (detail.value && String(detail.value.id) === String(convertCtx.skill.id)) {
         openDetail(convertCtx.skill.id, skdTab.value)
@@ -3298,7 +3310,12 @@ function confirmConvert() {
     })
     .catch(function (e) {
       convertCtx.busy = false
-      G.app.showToast(tt2('toast.convert_failed').replace('{{msg}}', (e && e.message) || ''))
+      // 只弹一次：后端有 message_key 就按语言渲染，否则回落到通用失败文案
+      if (target !== 'repo' && e && e.message_key) {
+        G.app.showToast(G.I18N.t(e.message_key, e.message_params || {}) || e.message || '')
+      } else {
+        G.app.showToast(tt2('toast.convert_failed').replace('{{msg}}', (e && e.message) || ''))
+      }
     })
 }
 

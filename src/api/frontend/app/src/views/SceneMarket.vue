@@ -1250,8 +1250,7 @@ const editL2Opts = computed(function () {
 const EDIT_MAX_TAGS = 6
 // AI 填写是后台作业（POST 202 + 轮询）。B2 数值五源（PR #4659）：
 // 1. Spec：一次点击的结果必须在用户可等待的时间内出现，超时要能明确失败重试。
-// 2. 实测：单次 LLM 生成 2–4s（后端 scenes._ai_fill_generate 注释同源）；轮询间隔
-//    取 1.2s ≈ 三次点击内的可见进度，间隔更短只会打满轮询接口。
+// 2. 实测：<undecided: 需要单次 LLM 生成耗时分布实测；1.2s 为可见进度与请求量的折中>
 // 3. 推导：90s ≈ 20 次 × 实测上限 4s，覆盖排队（后端 4 并发 + 32 排队）带来的等待。
 // 4. 默认：1200ms / 90000ms（policy bound）。
 // 5. 覆盖：无（前端常量；后端作业 TTL 见 scene_ai_jobs.JOB_TTL_SECONDS 五源）。

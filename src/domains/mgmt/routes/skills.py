@@ -2915,17 +2915,27 @@ def copy_skill_to_user(skill_id: int, user: dict = Depends(require_no_session_to
     res = skill_personal.ensure_personal_skill(int(skill_id), user)
     if not res.get("skill_id"):
         reason = res.get("reason") or "copy_failed"
-        raise HTTPException(status_code=502 if reason != "conflict" else 409, detail={
-            "code": 502 if reason != "conflict" else 409,
-            "message": f"复制到个人技能失败（{reason}）"})
+        # 语言无关返回：「message」给 API/CLI，前端按 message_key 走语言包（QA D1）
+        _code = 502 if reason != "conflict" else 409
+        raise HTTPException(status_code=_code, detail={
+            "code": _code, "reason": reason,
+            "message_key": "skills.toast.copy_to_user_failed",
+            "message_params": {"msg": reason},
+            "message": f"copy to the personal skill repo failed ({reason})"})
     from src.domains.mgmt.auth import audit as _skill_audit
     _skill_audit.log_audit("skill_copied_to_user", user_id=user_id, operator_id=user_id,
                            detail={"source_skill_id": int(skill_id),
                                    "target_skill_id": int(res["skill_id"]),
                                    "skill_name": skill_name})
-    msg = (f"技能 {skill_name} 已复制到个人技能，仓库技能保留" if res.get("copied")
-           else f"个人技能里已有同名技能 {skill_name}，无需复制")
-    return {"message": msg, "skill_id": int(skill_id),
+    # 语言无关返回：「message」是给 API/CLI 的英文文本，界面文案由 message_key + 语言包渲染
+    msg = (f"skill {skill_name} copied to the personal skill repo (repo skill kept)"
+           if res.get("copied")
+           else f"a personal skill named {skill_name} already exists; nothing to copy")
+    return {"message": msg,
+            "message_key": ("skills.toast.copy_to_user_ok" if res.get("copied")
+                            else "skills.toast.copy_to_user_exists"),
+            "message_params": {"name": skill_name},
+            "skill_id": int(skill_id),
             "target_skill_id": int(res["skill_id"]), "copied": bool(res.get("copied")),
             "scope": "user"}
 

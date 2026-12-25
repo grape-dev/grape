@@ -100,6 +100,23 @@ class PersonalSkillTest(unittest.TestCase):
         self.assertEqual(res["reason"], "missing_skill")
 
 
+class DstKeyTest(unittest.TestCase):
+    """N3 回归守卫：目标对象键必须是合法非空字符串（曾经只剩 docstring，返回 None）。"""
+
+    def test_dst_key_is_valid_string_per_scope(self):
+        import src.domains.mgmt.skill_personal as sp
+
+        uid = "d19c6643-d7db-41cd-84b1-07d59ccae889"
+        user_key = sp._dst_key_for("user", uid, "regression-gate")
+        repo_key = sp._dst_key_for("repo", "gitcode:qa/loop-repo", "regression-gate")
+        for key in (user_key, repo_key):
+            self.assertIsInstance(key, str)
+            self.assertTrue(key.strip(), "对象键不能为空（否则 storage 直接拒绝并 500）")
+            self.assertTrue(key.endswith(".zip"), key)
+        self.assertIn("/skills/custom/", user_key)
+        self.assertIn("/skills/repo/", repo_key)
+
+
 class LocalSkillSnapshotTest(unittest.TestCase):
     """官方技能没有对象键时，从 .grape/skills 快照打包（市场技能才能被冻结成仓库技能）。"""
 

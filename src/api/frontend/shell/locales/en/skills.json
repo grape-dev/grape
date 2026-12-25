@@ -62,7 +62,10 @@
     "like_failed": "Like failed",
     "like_success": "Done",
     "update_success": "Updated successfully",
-    "update_failed": "Update failed"
+    "update_failed": "Update failed",
+    "copy_to_user_ok": "Skill \"{{name}}\" copied to the personal skill repo; the repo skill is kept",
+    "copy_to_user_exists": "A personal skill named \"{{name}}\" already exists; nothing to copy",
+    "copy_to_user_failed": "Copy to the personal skill repo failed: {{msg}}"
   },
   "empty": {
     "no_repo_selected": "No repo selected. Please select a current repo on the Repos page.",
@@ -552,5 +555,7 @@
   "loop_ai_prompt_ph": "Tell AI what this Loop emphasises (optional)",
   "loop_apply_synced": " (synced {n} skills into repo skills)",
   "loop_ai_timeout": "AI generation timed out, please retry",
-  "loop_ai_job_failed": "Failed to start the AI job, please retry"
+  "loop_ai_job_failed": "Failed to start the AI job, please retry",
+  "version_note_copied_from_repo": "copied from a repo skill",
+  "version_note_copied_from_user": "copied from a personal skill"
 }

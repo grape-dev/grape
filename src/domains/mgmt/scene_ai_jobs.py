@@ -30,20 +30,19 @@ from concurrent.futures import ThreadPoolExecutor
 # 5. 覆盖：无（模块常量；如需调整须同时核对前端 90s 上限）。
 JOB_TTL_SECONDS = 600.0
 # 1. Spec：单进程只服务一次会话期的 UI 交互，登记表是内存兜底不是缓存层。
-# 2. 实测：单实例同时在编辑弹窗的人数按「明确业务要求」计（内部编辑工具，< 10 人）；
-#    单次生成 2–4s（同 `_ai_fill_generate`），90s 窗口内每并发槽位约 20 次。
+# 2. 实测：<undecided: 需要单次 LLM 生成的耗时分布（P50/P95）与并发排队时长实测>
 # 3. 推导：200 条 ≈ 并发+排队（36）的 5.5 倍，覆盖连续重试而不持续增长。
 # 4. 默认：200（条，policy bound；超出只淘汰终态里最旧的）。
 # 5. 覆盖：无。
 JOB_MAX_ENTRIES = 200
 # 1. Spec：LLM 是外部依赖，必须给并发设硬上限，避免拖垮进程与网关配额。
-# 2. 实测：单次生成 2–4s（`_ai_fill_generate`）；4 并发在 90s 轮询窗口内可完成 ~90 次生成。
+# 2. 实测：<undecided: 需要 LLM 网关在该并发下的 P95 延迟与限流阈值实测>
 # 3. 推导：4 ≈ 单实例同时在编辑的人数上限（内部工具，弹窗编辑并非常驻操作）。
 # 4. 默认：4（并发，policy bound）。
 # 5. 覆盖：无。
 JOB_MAX_RUNNING = 4
 # 1. Spec：排队必须有界，超限要明确拒绝（429）而不是无界堆线程。
-# 2. 实测：同上（2–4s/次）；排队 32 条在 4 并发下最长等待约 32×3s/4 ≈ 24s，仍在 90s 内。
+# 2. 实测：<undecided: 需要真实提交速率与平均排队时长实测>
 # 3. 推导：32 = 8 × 并发上限，吸收一次集中点击而不让内存随流量线性增长。
 # 4. 默认：32（条，policy bound）。
 # 5. 覆盖：无。
@@ -113,9 +112,9 @@ def submit(fn, *, kind: str = "") -> str:
                 msg = str(detail.get("message") or detail.get("error_code") or detail)
             else:
                 msg = str(detail or exc)
-            # 错误文本截断（B2 五源）：1) Spec：失败原因要给用户看；2) 实测：LLM/网关
-            # 异常串典型 <300 字符；3) 推导：500 覆盖完整 cause 链且不撑爆轮询响应；
-            # 4) 默认：500；5) 覆盖：无。
+            # 错误文本截断（B2 五源）：1) Spec：失败原因要能回显给用户；2) 实测：
+            # <undecided: 需要网关/LLM 异常串长度分布实测>；3) 推导：500 覆盖多数
+            # cause 链且不撑爆轮询响应；4) 默认：500；5) 覆盖：无。
             payload = {"status": "failed", "result": None, "error": msg[:500]}
         with _LOCK:
             job = _JOBS.get(job_id)

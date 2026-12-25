@@ -188,13 +188,16 @@ def _read_source_payload(skill_id: int, row: dict, storage, *, allow_snapshot: b
 def _dst_key_for(target_scope: str, target_owner: str, skill_name: str) -> str:
     """目标对象键：个人技能 scope 段是 custom（owner 段放用户 id），仓库档是 repo。
 
-    注意 ``skill_key`` 的 ``rand8`` 参数目前**未参与**键名（恒为确定性键
-    ``…/skills/<scope>/<owner>/<name>/<name>.zip``），所以同名复制共用同一个对象键——
-    并发安全靠两件事（QA CS7-10）：
-    1. 进程内同名锁：同一实例内的复制串行；
-    2. 失败回滚前先看目标作用域里是否已有同名技能行（`:func:_rollback_object`），
+    键是**确定性键**（`skill_key` 的 `rand8` 参数当前不参与键名），同名复制共用同一个
+    对象键，因此并发安全靠两层：
+    1. 进程内同名锁 `_copy_lock(scope|owner|name)`：同一实例内的复制串行；
+    2. 失败回滚前先看目标作用域里是否已有同名技能行（`_rollback_object`），
        行已存在就不删对象，避免删掉并发进程刚写/正在使用的包。
     """
+    from src.domains.runtime.public import skill_key
+
+    return (skill_key("custom", target_owner, skill_name) if target_scope == "user"
+            else skill_key("repo", target_owner, skill_name))
 
 
 def _write_package(skill_id: int, row: dict, skill_name: str, payload: bytes, dst_key: str,
@@ -202,7 +205,8 @@ def _write_package(skill_id: int, row: dict, skill_name: str, payload: bytes, ds
                    storage) -> "tuple[int, str]":
     """写目标对象并落归属行，返回 ``(new_id, reason)``；失败时 new_id=0。
 
-    对象键含随机段：失败回滚只会删本请求写的那一份，不会误删并发的同名复制。
+    对象键是确定性键：失败回滚前由 `_rollback_object` 确认目标作用域仍无同名行，
+    有主则保留（避免删掉并发方/既有技能正在用的包）。
     """
     from src.domains.mgmt.user.db import upsert_skill_obs
 
@@ -255,7 +259,8 @@ def _write_skill_detail(new_id: int, payload: bytes, target_scope: str, user: di
             return  # 并发/重试已写过版本行，重复插入会产生重复元数据
         exec_any("skill_version_insert", (
             uuid7_str(), int(new_id), VERSION_INITIAL,
-            "从仓库技能复制到个人技能" if target_scope == "user" else "从个人技能复制到仓库技能",
+            # 语言无关 token：前端按当前语言渲染（skills.version_note_*）
+            ("copied_from_repo" if target_scope == "user" else "copied_from_user"),
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             str(user.get("username") or user.get("id") or "")[:120]))
         for path, size in _zip_entries(payload):

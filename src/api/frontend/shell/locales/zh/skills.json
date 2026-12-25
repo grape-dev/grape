@@ -62,7 +62,10 @@
     "like_failed": "点赞失败",
     "like_success": "操作成功",
     "update_success": "更新成功",
-    "update_failed": "更新失败"
+    "update_failed": "更新失败",
+    "copy_to_user_ok": "技能「{{name}}」已复制到个人技能，仓库技能保留",
+    "copy_to_user_exists": "个人技能里已有同名技能「{{name}}」，无需复制",
+    "copy_to_user_failed": "复制到个人技能失败: {{msg}}"
   },
   "empty": {
     "no_repo_selected": "未选择仓库，请先在仓库页面选择当前仓库。",
@@ -552,5 +555,7 @@
   "loop_ai_prompt_ph": "告诉 AI 这个 Loop 的侧重（可留空）",
   "loop_apply_synced": "（已同步 {n} 个技能到仓库技能）",
   "loop_ai_timeout": "AI 生成超时，请稍后重试",
-  "loop_ai_job_failed": "AI 作业创建失败，请稍后重试"
+  "loop_ai_job_failed": "AI 作业创建失败，请稍后重试",
+  "version_note_copied_from_repo": "从仓库技能复制",
+  "version_note_copied_from_user": "从个人技能复制"
 }
