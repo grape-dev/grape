@@ -4536,18 +4536,15 @@ async def runtime_traces_relay(request: Request,
 def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
     with _domain_cursor("runtime") as c:
         c.execute(
-            "SELECT name, cred_type, platform, credential_uid FROM runtime_credentials WHERE id=? AND status='active'",
+            "SELECT name, cred_type, platform, credential_uid, last_seen_at FROM runtime_credentials WHERE id=? AND status='active'",
             (cred.id,))
         row = c.fetchone()
         _cred_max = _credential_max_concurrent(c, cred.id)
     if not row:
         raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
     name, cred_type, platform = row[0] or "", (row[1] or "worker").lower(), (row[2] or "").lower()
-    _cred_uid = ""
-    try:
-        _cred_uid = row[3] or ""
-    except IndexError:
-        _cred_uid = ""
+    _cred_uid = (row[3] if len(row) > 3 else "") or ""
+    _last_seen = (row[4] if len(row) > 4 else "") or ""
     return {
         "credential_id": cred.id,
         "name": name,
@@ -4556,6 +4553,7 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
         "scope": cred.scope,
         "credential_uid": _cred_uid,
         "max_concurrent": _cred_max,
+        "last_seen_at": _last_seen,
     }
 
 

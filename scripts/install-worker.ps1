@@ -104,6 +104,78 @@ function Test-GrapeAgentProcess {
     return ($cl -like "*src.domains.runtime.engine.agent*") -or ($cl -like "*src.runtime.agent*")
 }
 
+# 本安装目录 daemon 进程判定（单一来源：停止 daemon、存活检查、agent 进程树归属共用）。
+function Test-InstallDaemonProcess {
+    param($Proc, [string]$StartScript, [string]$InstallDir)
+    if (-not $Proc -or -not $Proc.CommandLine) { return $false }
+    $cl = [string]$Proc.CommandLine
+    if ($StartScript -and ($cl -notlike "*$StartScript*")) { return $false }
+    if ($InstallDir -and ($cl -notlike "*$InstallDir*")) { return $false }
+    return $true
+}
+
+# 纯进程树过滤：输入一份进程快照，返回归属本安装目录 daemon 的 agent 进程；不发起任何查询。
+# 本安装目录的 agent 进程按进程树归属判定（daemon 的 cmdline 含本目录 start-worker.ps1，其子孙里的 agent 即本实例），
+# 不按 python 可执行路径：系统 Python / anaconda / 自定义 -Dir 的路径可以完全不含 grape 或目录名。
+function Select-InstallAgentProcesses {
+    param($Snapshot, [string]$StartScript, [string]$InstallDir)
+    $snapshot = @($Snapshot | Where-Object { $_ })
+    if (-not $snapshot) { return @() }
+    $candidates = @($snapshot | Where-Object {
+        ($_.Name -ieq "python.exe") -and (Test-GrapeAgentProcess $_)
+    })
+    if (-not $candidates) { return @() }
+    $roots = @($snapshot | Where-Object {
+        Test-InstallDaemonProcess $_ $StartScript $InstallDir
+    } | ForEach-Object { [int]$_.ProcessId })
+    if (-not $roots) { return @() }
+    $children = @{}
+    foreach ($p in $snapshot) {
+        $pp = 0
+        try { $pp = [int]$p.ParentProcessId } catch { continue }
+        if (-not $children.ContainsKey($pp)) { $children[$pp] = New-Object System.Collections.ArrayList }
+        [void]$children[$pp].Add([int]$p.ProcessId)
+    }
+    $descendants = New-Object 'System.Collections.Generic.HashSet[int]'
+    $queue = New-Object System.Collections.Queue
+    foreach ($r in $roots) { $queue.Enqueue($r) }
+    while ($queue.Count -gt 0) {
+        $cur = [int]$queue.Dequeue()
+        if (-not $descendants.Add($cur)) { continue }
+        if ($children.ContainsKey($cur)) {
+            foreach ($ch in $children[$cur]) {
+                if (-not $descendants.Contains($ch)) { $queue.Enqueue($ch) }
+            }
+        }
+    }
+    return @($candidates | Where-Object { $descendants.Contains([int]$_.ProcessId) })
+}
+
+# 单次调用只取一份全量进程快照（避免每条轮询触发多次 WMI 查询）；
+# 快照不可用（异常/为空）时 fail-closed：告警并返回空，绝不回退为「全部候选进程」。
+function Get-InstallAgentProcesses {
+    param([string]$InstallDir = $Dir, $Snapshot = $null)
+    if ($null -eq $Snapshot) {
+        $Snapshot = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    }
+    $snapshot = @($Snapshot | Where-Object { $_ })
+    if (-not $snapshot) {
+        Log "WARN: Win32_Process snapshot unavailable; no install-scoped agent assumed"
+        return @()
+    }
+    return @(Select-InstallAgentProcesses -Snapshot $snapshot -StartScript $startScript -InstallDir $InstallDir)
+}
+
+
+# 归属本安装目录的 daemon 进程（ping 一次快照；停止旧 daemon / 存活检查共用同一判定）。
+function Get-InstallDaemonProcesses {
+    param([string]$InstallDir = $Dir, $Snapshot = $null)
+    if ($null -eq $Snapshot) {
+        $Snapshot = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue)
+    }
+    return @(@($Snapshot) | Where-Object { Test-InstallDaemonProcess $_ $startScript $InstallDir })
+}
+
 
 # 启动失败时把日志尾部打出来（否则用户只拿到一个路径，无法判断是 import 崩还是注册失败）
 function Show-WorkerLogTail {
@@ -396,9 +468,7 @@ function restore_upgrade_backup {
     if (-not $IsDefaultWorkerDir) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
     Start-WorkerLauncher $startScript
     Start-Sleep -Seconds 5
-    $restoredProc = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object {
-        Test-GrapeAgentProcess $_
-    } | Select-Object -First 1
+    $restoredProc = @(Get-InstallAgentProcesses) | Select-Object -First 1
     if ($restoredProc) {
         Log "Rollback OK: old agent restored and running"
         return $true
@@ -937,16 +1007,13 @@ Log "Pre-check OK: $($precheckOut | Select-Object -First 1)"
 
 # 停掉旧 daemon（start-worker.ps1 的 powershell 进程），防止旧 daemon 重启被杀的 worker → 双 daemon 循环竞争
 # 按本安装目录的 start-worker.ps1 完整路径匹配，避免误杀同机其他 grape 安装的 daemon
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
-    $_.CommandLine -like "*$startScript*"
-} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-
-Start-Sleep -Seconds 1
-
-# 停掉旧 worker（按 grape 目录路径匹配 python 进程）
-Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object {
-    $_.ExecutablePath -like "*grape*" -and (Test-GrapeAgentProcess $_)
-} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+$oldAgents = @(Get-InstallAgentProcesses)
+foreach ($oldDaemon in @(Get-InstallDaemonProcesses)) {
+    Stop-Process -Id $oldDaemon.ProcessId -Force -ErrorAction SilentlyContinue
+}
+foreach ($oldAgent in $oldAgents) {
+    Stop-Process -Id $oldAgent.ProcessId -Force -ErrorAction SilentlyContinue
+}
 
 Start-Sleep -Seconds 1
 
@@ -989,14 +1056,10 @@ for ($i = 1; $i -le 30; $i++) {
     Start-Sleep -Seconds 1
     if ($i -eq 3) {
         # 第 3 秒起先看 daemon 是否还活着：daemon 已退出说明是硬失败，不必等满 30s
-        $daemonAlive = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
-            $_.CommandLine -like "*$startScript*"
-        } | Select-Object -First 1
+        $daemonAlive = Get-InstallDaemonProcesses | Select-Object -First 1
         if (-not $daemonAlive) { Log "Worker daemon exited early (no powershell holding $startScript)" }
     }
-    $workerProc = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object {
-        Test-GrapeAgentProcess $_
-    } | Select-Object -First 1
+    $workerProc = @(Get-InstallAgentProcesses) | Select-Object -First 1
     if ($workerProc) { break }
 }
 
@@ -1082,9 +1145,7 @@ function Test-NewAgentProcessAlive {
 }
 
 function Test-WorkerDaemonAlive {
-    $daemon = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
-        $_.CommandLine -like "*$startScript*"
-    } | Select-Object -First 1
+    $daemon = Get-InstallDaemonProcesses | Select-Object -First 1
     return [bool]$daemon
 }
 
@@ -1153,6 +1214,7 @@ function Get-RegistrationStateFromLog {
     param([string[]]$NewLog = @())
     $newText = @($NewLog) -join "`n"
     if ($newText -match "RuntimeAgent registered") { return "registered" }
+    if ($newText -match "re-registered successfully") { return "registered" }
     if ($newText -match $regFailedPattern) { return "hard_failed" }
     return "none"
 }

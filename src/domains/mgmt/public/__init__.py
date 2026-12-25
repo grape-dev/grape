@@ -3705,8 +3705,8 @@ def purge_task_proxy_tokens(task_id: str) -> int:
 
 
 def active_account_id_by_username(username: str) -> str:
-    with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT id FROM grape_accounts WHERE username=%s AND status=1 LIMIT 1", (username,))
+    with _any_cursor() as c:
+        c.execute("SELECT id FROM grape_accounts WHERE username=? AND status=1 LIMIT 1", (username,))
         row = c.fetchone()
         _id = (row or [None])[0]
         return str(_id) if _id not in (None, "") else ""
