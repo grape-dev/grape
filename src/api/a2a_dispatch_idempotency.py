@@ -77,6 +77,7 @@ def _metrics_fingerprint_inc(operation: str, outcome: str) -> None:
 __all__ = [
     "A2A_FINGERPRINT_WINDOW_SECONDS",
     "A2A_FINGERPRINT_DUPLICATE_REASON",
+    "A2A_ACTIVE_FINGERPRINT_STATUSES",
     "COMMENT_DISPATCH_NAMESPACE",
     "COMMENT_DISPATCH_DUPLICATE_REASON",
     "resolve_comment_dispatch_scope",
@@ -191,6 +192,9 @@ _VOLATILE_KEYS = frozenset({
 
 # 命中即跳过的任务状态；failed/cancelled/timeout 允许立即重派（与 #1770 口径一致）。
 _HIT_STATUSES = ("pending", "queued", "dispatched", "running", "completed")
+# Issue #4553：A2A 派发指纹只在途拦截，completed 等终态放行重派。
+# 评论派发 / 同源派发仍沿用 _HIT_STATUSES（同一评论/同一源事件完成后重投仍去重）。
+A2A_ACTIVE_FINGERPRINT_STATUSES = ("pending", "queued", "dispatched", "running")
 
 A2A_FINGERPRINT_TABLE = "grape_t_a2a_dispatch_fingerprint"
 
@@ -521,7 +525,8 @@ def _row_id(repo_key: str, fingerprint: str) -> str:
 def claim_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
                                fingerprint: str, window_seconds: int | None = None,
                                bind_event_seq: int = 0,
-                               claim_timeout_seconds: int | None = None) -> tuple:
+                               claim_timeout_seconds: int | None = None,
+                               hit_statuses=None) -> tuple:
     """尝试占位 fingerprint（A13：结果单点埋点）。
 
     返回 ``("claimed", 0)`` 表示本路派发获得执行权；
@@ -540,7 +545,8 @@ def claim_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
     out = _claim_dispatch_fingerprint_impl(repo_key, issue_number, agent,
                                            fingerprint, window_seconds,
                                            bind_event_seq=bind_event_seq,
-                                           claim_timeout_seconds=claim_timeout_seconds)
+                                           claim_timeout_seconds=claim_timeout_seconds,
+                                           hit_statuses=hit_statuses)
     _metrics_fingerprint_inc("claim", str(out[0] or "unknown"))
     return out
 
@@ -548,9 +554,11 @@ def claim_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
 def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
                                      fingerprint: str, window_seconds: int | None = None,
                                      bind_event_seq: int = 0,
-                                     claim_timeout_seconds: int | None = None) -> tuple:
+                                     claim_timeout_seconds: int | None = None,
+                                     hit_statuses=None) -> tuple:
     if not (repo_key and fingerprint):
         return "claimed", 0
+    _hit_statuses = tuple(hit_statuses) if hit_statuses else _HIT_STATUSES
     window = fingerprint_window_seconds() if window_seconds is None else int(window_seconds)
     _ensure_table()
     now = _now_iso()
@@ -638,7 +646,7 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
                     _event_status = str(_er[0] or "")
             except Exception as _ee:  # noqa: BLE001
                 log.warning(f"a2a fingerprint: read bound event state failed seq={_seq}: {_ee}")
-            if _event_status in _HIT_STATUSES:
+            if _event_status in _hit_statuses:
                 db, lock = _rt_pair()
                 with lock:
                     _c = db.cursor()

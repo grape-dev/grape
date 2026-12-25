@@ -174,6 +174,9 @@ EVENT_TYPES = frozenset({
     "webhook.rebuild",              # 托管/修复路径删旧重建 hook 或重建失败（Issue #5374 C3：detail 记 repo_key/provider/hook_id/action/reason，不落密钥值）
     "webhook.stale_clear",          # 路径 A 残留验签密钥清理（同 detail 形状，action=secret_cleared/secret_clear_failed）
     "im_installation_change",       # IM 渠道安装变更（凭证保存/解绑/引擎启停/卡片配置；detail 只记动作与标识，不含 secret）
+    "notify_pref_update",           # 用户级通知偏好全局变更（bot 私聊 /notify 写操作；detail 只记字段名，不含内容）
+    "notify_pref_repo_update",      # 用户级通知偏好仓库覆盖变更（bot 私聊 /notify repo 写操作）
+    "notify_pref_repo_delete",      # 用户级通知偏好仓库覆盖删除（bot 私聊 /notify repo clear）
     "org_repo_bind",                # 组织关联托管仓库
     "org_repo_bind_reclaim",        # 组织升级回收归属残留（清归属/失效 hook；detail 含前归属方）
     "knowledge_entry_create",        # 任务会话登记知识条目（Issue #5974 C3：tk_ 凭据新增非查询写通道必须可审计）

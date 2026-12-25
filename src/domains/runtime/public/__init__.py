@@ -9320,6 +9320,47 @@ def alerts_sandbox_resource_metrics(cutoff: str,
     return [(k[0], k[1], k[2], v[0], v[1], v[2]) for k, v in out.items()]
 
 
+#: 声明容量 > 真实池容量审计条目（Issue #6924）：与 engine.sandbox_setup_retry 同字面量。
+SANDBOX_CAPACITY_INCONSISTENT_CODE = "SANDBOX_CAPACITY_INCONSISTENT"
+
+
+def alerts_sandbox_capacity_inconsistent(cutoff: str,
+                                         signature: str = SANDBOX_CAPACITY_INCONSISTENT_CODE
+                                         ) -> list[tuple]:
+    """窗口内「声明 max_sandboxes > 真实池容量」不一致指标，按 (仓库, provider) 聚合。
+
+    返回 `[(repo_key, provider, inconsistent_count)]`。数据源：`agent_tasks.errors`
+    的审计条目 `SANDBOX_CAPACITY_INCONSISTENT`（由
+    `sandbox_setup_retry.note_capacity_inconsistency` 写入）。
+    """
+    like = f"%{signature}%"
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key, errors FROM agent_tasks"
+            " WHERE repo_key IS NOT NULL AND repo_key != ''"
+            "   AND errors IS NOT NULL AND errors != '' AND errors LIKE ?"
+            "   AND ((completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?)"
+            "        OR (created_at IS NOT NULL AND created_at != '' AND created_at >= ?))",
+            (like, cutoff, cutoff))
+        rows = [tuple(r) for r in (c.fetchall() or [])]
+    out: dict[tuple, int] = {}
+    for repo_key, raw in rows:
+        try:
+            entries = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        except Exception:
+            continue
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("error_code") != signature:
+                continue
+            if str(entry.get("last_seen_at") or "") < cutoff:
+                continue
+            key = (str(repo_key), str(entry.get("provider") or ""))
+            out[key] = out.get(key, 0) + int(entry.get("inconsistent_count") or 0)
+    return [(k[0], k[1], v) for k, v in out.items()]
+
+
 def sandbox_provider_ids_visible_to_org(org_id) -> list:
     """org 圈定的启用 provider id 列表（Issue #4888 obs 看板越权修复 F1）。
 
@@ -11811,6 +11852,48 @@ def outbox_requeue_for_retry(out_track_id: str) -> bool:
     from src.domains.runtime.im.outbox import requeue_for_retry as _impl
 
     return _impl(out_track_id)
+
+
+def notify_pref_allow(user_id, repo_key: str = "", kind: str = "task") -> tuple[bool, str]:
+    """偏好判定（单一收口函数）：返回 (allowed, deciding_layer)。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.allow(user_id, repo_key, kind)
+
+
+def notify_pref_get(user_id) -> dict:
+    """读取用户全局偏好与仓库覆盖列表。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.get_prefs(user_id)
+
+
+def notify_pref_get_repo(user_id, repo_key: str) -> dict:
+    """读取指定仓库的覆盖行与合并后生效状态。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.get_repo_pref(user_id, repo_key)
+
+
+def notify_pref_put(user_id, fields: dict, repo_key: str = "") -> dict:
+    """写入显式指定字段（未传字段保持未指定/NULL）。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.put_prefs(user_id, fields, repo_key)
+
+
+def notify_pref_delete_repo(user_id, repo_key: str) -> bool:
+    """删除仓库覆盖行，回落到全局偏好。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.delete_repo_pref(user_id, repo_key)
+
+
+def notify_pref_normalize_repo_key(repo_key: str) -> str:
+    """校验并规范化仓库覆盖键（空/超长/路径非法抛 ValueError）。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.normalize_repo_key(repo_key)
 
 
 def channel_health_rows() -> list:

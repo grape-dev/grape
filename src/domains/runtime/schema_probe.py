@@ -269,3 +269,20 @@ def relation_kind(cursor, table: str) -> str | None:
         return "view" if str(row[0]).lower() == "view" else "table"
     except Exception:
         return None
+
+
+def distributed_locks_present() -> bool | None:
+    """runtime 库是否有 ``distributed_locks``（Issue #6380）。
+
+    启动自检与健康检查共用：表归 runtime 域，连接走 ``db_pair("runtime")``，
+    与建表迁移（202612250003）同源。``True``/``False`` 为明确在场/缺失，
+    ``None`` 为探测不可用（域不可路由/连接异常）——调用方按「未知」处理，
+    不据此误报缺失。
+    """
+    try:
+        from src.kernel.owner_db import db_pair
+        db, lock = db_pair("runtime")
+        with lock:
+            return relation_kind(db.cursor(), "distributed_locks") is not None
+    except Exception:
+        return None

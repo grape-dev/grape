@@ -160,6 +160,7 @@
   "fail_type": "Error type",
   "fail_engine": "Runtime",
   "fail_legacy_hint": "This is a legacy event without structured failure attribution; check the processing record and logs below.",
+  "fail_detail_load_failed": "Failed to load failure details, so the failure reason cannot be parsed; check the processing record and logs below.",
   "fail_actions": "Suggested actions",
   "btn_contact_human": "One-click feedback",
   "back_to_requirement": "Back to Requirement",

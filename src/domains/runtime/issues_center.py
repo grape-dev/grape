@@ -3580,11 +3580,12 @@ def _get_issue_parent(repo_key: str, issue_number: int):
     return parent_num
 
 def _get_issue_title(repo_key: str, issue_number: int) -> str:
-    """取该 issue 的真实标题（零 API 调用）。
+    """从 events 表取该 issue 最新 Issue 内容事件的标题（零 API 调用）。
 
-    依次来自 events 表最新事件、issue_opened 事件 payload、本地 issue 表。
-    跳过 title 为事件类型名（如 issue_opened/issue_updated）或 A2A 占位标题的行，
-    这些不是 Issue 真实标题。本地建档但没有 events 行的需求由 issue 表兜底。
+    只取 Issue 内容事件（issue_opened/issue_updated/issue_comment 等）的标题；
+    运行时/派发事件（runtime_blocked、skill_resolve_failed、a2a_event 等）的
+    文案不属于 Issue 标题，按类型整体排除。标题为事件类型名或 A2A 占位符的行
+    同样跳过，最后回退到 issue_opened 事件的 payload 中提取标题。
     """
     _EVENT_TYPE_NAMES = {
         "issue_opened", "issue_updated", "issue_comment", "issue_labeled",
@@ -3595,9 +3596,14 @@ def _get_issue_title(repo_key: str, issue_number: int) -> str:
     }
     def _is_placeholder(t):
         return not t or t in _EVENT_TYPE_NAMES or t.startswith("A2A:") or t.startswith("A2A (订阅):")
+    # 标题来源只认 Issue 内容事件；运行时/派发事件（runtime_blocked、
+    # skill_resolve_failed 等）的文案不是 Issue 标题，读取时按类型整体排除，
+    # 避免失败回执被冒用为后续 a2a_event 标题（Issue #7072/#3871）。
+    from src.domains.runtime.vcs.event_types import ALL_ISSUE_EVENTS
     with runtime_read(_rt_db) as c:
         try:
-            row = _issue_repo.select_latest_event_title(c, repo_key, f"#{issue_number}")
+            row = _issue_repo.select_latest_event_title(
+                c, repo_key, f"#{issue_number}", tuple(ALL_ISSUE_EVENTS))
             if row:
                 t = row[0] or ""
                 if not _is_placeholder(t):
