@@ -3013,6 +3013,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
             log.warning(f"A2A #4887: assembly failure trace write failed: {_asm_te}")
         return JSONResponse(status_code=503, content={
             "code": 503,
+            "dispatched": False,
             "error_code": "A2A_ASSEMBLY_UNAVAILABLE",
             "message": "A2A 未派发：本进程装配能力不可用（端口未绑定或关键模块缺失）",
             "missing_ports": _missing_ports,
@@ -3078,8 +3079,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
     _fingerprint = _hashlib.sha256(
         f"{repo_key}|{issue_number_early}|{agent_name}".encode()).hexdigest()[:16]
     from src.api.a2a_dispatch_idempotency import (
-        compute_dispatch_fingerprint, find_fingerprint_duplicate,
-        A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
+        compute_dispatch_fingerprint, A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
     _dispatch_fp = compute_dispatch_fingerprint(
         repository, issue_number_early, agent_name, payload)
     from src.api.a2a_handoff_anchor import resolve_issue_sync_anchor
@@ -3707,16 +3707,15 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                              f"'{repository}' (repo_key={repo_key}): "
                              f"跨仓转交请先在目标仓完成建单，再用真实落地单号发起 A2A"))
 
-        _fp_dup = None
-        if issue_number and not _force and not _idem_key:
-            _fp_dup = find_fingerprint_duplicate(
-                repo_key, issue_number, agent_name, _dispatch_fp,
-                exclude_seq=_a2a_ref_seq, statuses=("completed",))
-            if _fp_dup and not _queue and not _issue_sync_anchor:
-                return _a2a_stamp_degraded(_a2a_guard_skip_response(
-                    repo_key, issue_number, agent_name, "",
-                    "duplicate_key", _fp_dup), _a2a_degraded)
-
+        # Issue #4553：completed 终态不再做 fingerprint 预检短路；在途同 payload
+        # 仍由 append_guarded_a2a_event 的指纹台账拦截。
+        # Issue #5034：QA verdict/PR head 对齐门禁（鉴权与目标仓校验之后、
+        # 幂等命中之前）。qa 派发落被审 head sha 供后续比对；coding 派发读取最新
+        # 一轮 verdict + 实时 PR head，命中「pass 且 head 一致」阻断，fail 同轮幂等。
+        # Issue #5379：QA 复审被下游 coding 占用且显式 queue=true 时，延后到
+        # 场景/技能解析完成后统一入队（阻塞前序=全部活跃 coding seq）。
+        # Issue #6749：coding 即使 pr 缺失/"0"/"" 也进入守卫，由守卫统一归一并
+        # 以 skipped=no_pr 留痕；issue 级派发因此不再触碰 PR 对齐门禁。
         _qa_review_delay_blockers = []
         if agent_name == "coding" or (pr_number and agent_name == "qa"):
             from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
@@ -3795,6 +3794,9 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                 _existing_status = str(_existing.get("status") or "")
                 _existing_seq = int(_existing.get("seq") or 0)
                 if _existing_status in _A2A_REPLAYABLE_STATUSES:
+                    # Issue #2741 / #4553：failed/cancelled/superseded 不再
+                    # 永久占用幂等键；派生新键（唯一索引不变）并重派，queue=true 走排队重派。
+                    # completed 默认不重派（A14 兼容），仅 force=true 时放行。
                     _req_idem_key = _idem_key
                     _idem_key = _force_round_idempotency_key(
                         repo_key, _req_idem_key, _existing_seq)
@@ -3817,6 +3819,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     _req_idem_key = _idem_key
                     _idem_key = _force_round_idempotency_key(
                         repo_key, _req_idem_key, _existing_seq)
+                    _replay_supersede_seq = _existing_seq
                     log.info(f"A2A #2248: force=true bypass idempotency terminal hit "
                              f"key={_req_idem_key} seq={_existing_seq} "
                              f"status={_existing_status} → round key={_idem_key}")
@@ -4083,6 +4086,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                                 return _a2a_stamp_degraded(JSONResponse(
                                     status_code=400,
                                     content={"code": 400, "status": "failed",
+                                             "dispatched": False,
                                              "seq": _fr.get("seq", 0),
                                              "agent": agent_name,
                                              "skill": _pipe_skill,
@@ -4292,6 +4296,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     return _a2a_stamp_degraded(
                         JSONResponse(status_code=500 if _fold_failed else 200, content={
                             **_fold_body,
+                            "dispatched": False,
                             "handoff_result": (HANDOFF_RESULT_FAILED if _fold_failed
                                                else HANDOFF_RESULT_REJECTED),
                             "source_seq": int(_source_seq or 0),
@@ -4335,6 +4340,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                 _terminal_reason = _terminal.get("reason") or "needs_human_terminal"
                 _terminal_content = {
                     "status": "ok", "seq": 0, "agent": agent_name,
+                    "dispatched": False,
                     "skipped": _terminal_reason, "queued": False,
                     "scene": _guard_scene,
                     "reason": f"{_terminal_reason}:{_terminal.get('detail') or ''}",
@@ -4654,7 +4660,8 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
                         _queued_a2a_response(
                             agent_name, issue_number, reason="terminal_replay",
-                            existing_seq=_queue_replay_old_seq, queue_seq=_reused_seq,
+                            existing_seq=_queue_replay_old_seq,
+                            existing_status=_existing_status, queue_seq=_reused_seq,
                             idempotent=True, source_seq=_source_seq,
                             message="terminal idempotency key replay already queued; "
                                     "existing queued event returned"),
@@ -4683,7 +4690,8 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                 return _a2a_stamp_degraded(_a2a_attach_compensation_notice(
                     _queued_a2a_response(
                         agent_name, issue_number, reason="terminal_replay",
-                        existing_seq=_queue_replay_old_seq, queue_seq=_rqseq,
+                        existing_seq=_queue_replay_old_seq,
+                        existing_status=_existing_status, queue_seq=_rqseq,
                         source_seq=_source_seq,
                         message="terminal idempotency key hit; replay is queued and will be "
                                 "dispatched automatically after the old event is superseded"),
@@ -4986,7 +4994,8 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
             _a2a_supersede_old_event(
                 repo_key, _replay_supersede_seq, seq,
                 "force replay terminal idempotency key" if _force
-                else "default replay terminal idempotency key")
+                else "default replay terminal idempotency key",
+                force=_force)
 
         if _skipped_nodes and not _legal_skip:
             await _notify_skipped_nodes(
@@ -5069,5 +5078,6 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
          "handoff_seq": int(seq or 0),
          "reused": False,
          "superseded_old": [int(s) for s in (_a2a_payload.get("superseded_old") or [])],
+         "dispatched": True,
          "handoff_result": _handoff_result_of("ok", seq)}, _compensation_info),
         _a2a_degraded)

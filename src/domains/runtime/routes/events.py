@@ -670,11 +670,26 @@ class EventEngineAttribution:
             return self._scene_engine[key]
         rid = 0
         try:
-            from src.domains.mgmt.pipeline_config import get_scene_engine_ids
-            ids = get_scene_engine_ids(sid, ev.get("agent_type") or "",
-                                       repo_key=ev.get("repo_key") or "")
-            if ids:
-                rid = int(ids[0])
+            from src.domains.mgmt.pipeline_config import get_scene_engine_binding
+            from src.domains.runtime.engine import engine_select as _es
+            binding = get_scene_engine_binding(
+                sid, ev.get("agent_type") or "",
+                repo_key=ev.get("repo_key") or "")
+            # engine_ids 优先（显式 id 绑定先于 uid 解析）
+            _ids = binding.get("engine_ids") or []
+            if _ids:
+                rid = int(_ids[0])
+            else:
+                _uids = binding.get("engine_uids") or []
+                if _uids:
+                    _resolved = _es.resolve_engine_uids_to_ids(
+                        _uids, repo_key=ev.get("repo_key") or "",
+                        healthy_only=False)
+                    if _resolved:
+                        import json as _json
+                        _parsed = _json.loads(_resolved)
+                        if _parsed:
+                            rid = int(_parsed[0])
         except Exception:
             rid = 0
         self._scene_engine[key] = rid

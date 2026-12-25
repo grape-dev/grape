@@ -29,6 +29,12 @@ RETRYABLE_REASONS = (REASON_NO_MORE_RESOURCE, REASON_QUOTA_EXCEEDED,
 
 STATS_CODE = "SANDBOX_SETUP_STATS"
 EXHAUSTED_CODE = "SANDBOX_SETUP_RETRY_EXHAUSTED"
+#: 容量预检排队状态条目（与 ``sandbox_queue.QUEUE_STATE_CODE`` 同字面量；此处只读，
+#: 不反向 import 以避免 sandbox_setup_retry ↔ sandbox_queue 循环）。
+QUEUE_STATE_CODE = "SANDBOX_QUEUE_STATE"
+#: 容量口径不一致审计条目（Issue #6924）：provider 声明 max_sandboxes 尚有余量，但池
+#: 侧仍以 no_more_resource 拒绝建箱 → 声明值大于真实池容量。
+INCONSISTENT_CODE = "SANDBOX_CAPACITY_INCONSISTENT"
 
 METRIC_LOG_TAG = "[SANDBOX_SETUP_METRIC]"
 ALERT_LOG_TAG = "[SANDBOX_SETUP_ALERT]"
@@ -240,6 +246,98 @@ def retries_used(task: Optional[dict]) -> int:
         return int((entry or {}).get("retry_count") or 0)
     except Exception:
         return 0
+
+
+def capacity_wait_reason(task: Optional[dict], now: Optional[datetime] = None) -> str:
+    """当前任务因容量不足而等待的原因码，无等待返回 ``""``。
+
+    ``running`` 任务在退避重试占位有效期内（``retry_pending`` 且未过期）不是「静默卡死」，
+    而是等沙箱槽位；STALL 观测据此豁免。``queued`` 任务的连续 throttle 状态同样是
+    容量排队。占位过期后不再豁免——那是退避 Timer 未兑现的异常，需按停摆暴露。
+    """
+    entries = parse_task_errors((task or {}).get("errors"))
+    _now = now or datetime.now(timezone.utc)
+    now_iso = _now.isoformat()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        code = entry.get("error_code")
+        if code == STATS_CODE:
+            reason = str(entry.get("reason") or "")
+            if reason not in RETRYABLE_REASONS or not entry.get("retry_pending"):
+                continue
+            until = str(entry.get("retry_pending_until") or "")
+            if until and until <= now_iso:
+                continue
+            return reason
+        if code == QUEUE_STATE_CODE:
+            try:
+                streak = int(entry.get("throttle_streak") or 0)
+            except (TypeError, ValueError):
+                streak = 0
+            if streak > 0:
+                return str(entry.get("reason") or "")
+    return ""
+
+
+def note_capacity_inconsistency(task_id: str, *, provider: str, active: Any,
+                                max_sandboxes: Any, error: str = "") -> bool:
+    """记录「声明容量与实际池容量不一致」（Issue #6924）。
+
+    provider 声明 ``max_sandboxes`` 尚有槽位（``active < max_sandboxes``），池侧却仍以
+    ``no_more_resource`` 拒绝建箱 → 声明值大于真实容量。返回是否命中不一致。
+    """
+    try:
+        _active = int(active or 0)
+        _max = int(max_sandboxes or 0)
+    except (TypeError, ValueError):
+        return False
+    if _max <= 0 or _active >= _max:
+        return False
+    from src.kernel import sandbox_status_metrics as _metrics
+    try:
+        _metrics.record_capacity_inconsistent(provider=provider)
+    except Exception:  # noqa: BLE001 - 指标不得影响主路径
+        log.warning(f"{ALERT_LOG_TAG} failed to record capacity inconsistency "
+                    f"for provider {provider or '-'}", exc_info=True)
+    log.warning(f"{ALERT_LOG_TAG} provider {provider or '-'} declared max_sandboxes={_max} "
+                f"but only active={_active} and pool still returned no_more_resource "
+                f"(task {task_id}) — declared capacity exceeds real pool capacity; "
+                f"verify max_sandboxes or expand the pool")
+    if not task_id:
+        return True
+    from src.kernel.session_manager import db, db_lock
+
+    now = _now_iso()
+    try:
+        with db_lock:
+            c = db.cursor()
+            row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            entries = parse_task_errors(row[0] if row else None)
+            prior: Dict[str, Any] = {}
+            kept: List[Any] = []
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("error_code") == INCONSISTENT_CODE:
+                    prior = entry
+                else:
+                    kept.append(entry)
+            kept.append({
+                "error_code": INCONSISTENT_CODE,
+                "provider": provider or "",
+                "active_count": _active,
+                "max_sandboxes": _max,
+                "inconsistent_count": int(prior.get("inconsistent_count") or 0) + 1,
+                "first_seen_at": prior.get("first_seen_at") or now,
+                "last_seen_at": now,
+                "last_error": str(error or "")[:300],
+            })
+            c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                      (json.dumps(kept[-5:], ensure_ascii=False), task_id))
+            db.commit()
+    except Exception as e:  # noqa: BLE001 - 审计条目失败不得阻断重试主路径
+        log.warning(f"sandbox_setup_retry: record capacity inconsistency failed "
+                    f"for {task_id}: {e}")
+    return True
 
 
 def record_setup_failure(task_id: str, *, reason: str, provider: str, error: str = "",
@@ -480,7 +578,8 @@ def _requeue_for_retry(task_id: str, reason: str, attempt: int,
                             "UPDATE events SET status='pending', result=? "
                             "WHERE seq=? AND status IN ('running','pending')",
                             (f"云沙箱建箱容量不足（{reason}），正在自动重试"
-                             f"（第 {attempt}/{max_retries()} 次）", event_seq))
+                             f"（第 {attempt}/{max_retries()} 次）[queue_reason={reason}]",
+                             event_seq))
                     except Exception as e:
                         log.warning(f"sandbox_setup_retry: sync event pending failed {task_id}: {e}")
             db.commit()
@@ -611,6 +710,19 @@ def handle_task_failure(task_id: str, task: Optional[dict], error: Any,
     #provider_unavailable 也在名单内：fail-closed 的 provider 不可用按退避回队换引擎，
     #绝不能落到下面「不可重试 → 判死」分支（provider 作用域不得判死任务）。
     retryable = reason in RETRYABLE_REASONS
+    if retryable and reason == REASON_NO_MORE_RESOURCE and _provider:
+        # Issue #6924：no_more_resource 属容量类——若声明容量尚有槽位却仍被拒，说明
+        # max_sandboxes 与真实池容量不一致，留审计条目 + 告警，供运维扩容/下调。
+        try:
+            from src.domains.runtime.engine import sandbox_capacity as _cap
+            note_capacity_inconsistency(
+                task_id, provider=_provider,
+                active=_cap.provider_active_count(_provider),
+                max_sandboxes=_cap.provider_max_sandboxes(_provider),
+                error=str(error))
+        except Exception as _ce:  # noqa: BLE001 - 一致性审计失败不得阻断重试
+            log.warning(f"sandbox_setup_retry: capacity consistency check failed "
+                        f"for {task_id}: {_ce}")
     if not retryable:
         stats = record_setup_failure(task_id, reason=reason, provider=_provider,
                                      error=str(error), retryable=False)

@@ -18,6 +18,7 @@ import tempfile
 import zipfile
 
 import httpx
+from src.kernel.agent_roles import ROLES, role_to_legacy
 from src.kernel.category import canonical_category_slug
 from src.kernel.config import log
 from src.kernel.owner_db import db_pair as _db_pair
@@ -83,7 +84,7 @@ def _parse_repo_host_path(repo_url: str) -> tuple:
 
 _DL_BASE, _OWNER_REPO = _parse_repo_host_path(_REPO_URL)
 
-_VALID_TAGS = {"vod", "issue", "coding", "qa", "sre", "chat"}
+_VALID_TAGS = set(role_to_legacy(r) for r in ROLES) | {"chat"}
 _VALID_MODES = {"emit"}
 
 # category slug → id 缓存（每次同步刷新）

@@ -82,6 +82,14 @@ class _SensitivePatterns:
     OPENAI_KEY: re.Pattern = re.compile(r'sk-[a-zA-Z0-9]{20,}')
     # GitCode PAT（已知前缀格式兜底，精确值 redact 为主）
     GITCODE_PAT: re.Pattern = re.compile(r'\b[A-Z]{4}_\d_[A-Za-z0-9_]{18,}_[A-Za-z0-9_]{16,}\b')
+    # GitHub / Slack / Google 常见 token 形态（上游/工具回显兜底）
+    GITHUB_PAT: re.Pattern = re.compile(r'\b(?:ghp|gho|ghs|ghr|ghu)_[A-Za-z0-9]{20,}\b')
+    GITHUB_FINE_PAT: re.Pattern = re.compile(r'\bgithub_pat_[A-Za-z0-9_]{20,}\b')
+    SLACK_TOKEN: re.Pattern = re.compile(r'\bxox[abprs]-[A-Za-z0-9-]{10,}\b')
+    GOOGLE_API_KEY: re.Pattern = re.compile(r'\bAIza[0-9A-Za-z_\-]{16,}\b')
+    # grape 自签票据形态（sk-grape- 随机串 / 历史 rbt_、tkh1）——平台 sk- 规则
+    # 因连字符不命中 sk-grape-，必须单列，防票据明文进任务日志/错误摘要。
+    GRAPE_TICKET: re.Pattern = re.compile(r'\b(?:sk-grape-|rbt_|tkh1)[A-Za-z0-9_.\-]{8,}\b')
     AWS_AK: re.Pattern = re.compile(r'\bAKIA[0-9A-Z]{16}\b')
     AWS_SK: re.Pattern = re.compile(
         r'(?i)aws_secret(?:_access)?_key["\s:=]+([A-Za-z0-9/+=]{40})')
@@ -133,6 +141,11 @@ _PATTERN_MAP: list[tuple[re.Pattern, str, str]] = [
     (_SensitivePatterns.HUAWEI_AK, "huawei_ak", "high"),
     (_SensitivePatterns.AKSK, "aksk", "high"),
     (_SensitivePatterns.GITCODE_PAT, "gitcode_pat", "high"),
+    (_SensitivePatterns.GITHUB_PAT, "github_pat", "high"),
+    (_SensitivePatterns.GITHUB_FINE_PAT, "github_fine_pat", "high"),
+    (_SensitivePatterns.SLACK_TOKEN, "slack_token", "high"),
+    (_SensitivePatterns.GOOGLE_API_KEY, "google_api_key", "high"),
+    (_SensitivePatterns.GRAPE_TICKET, "grape_ticket", "high"),
     (_SensitivePatterns.JWT, "jwt", "medium"),
     (_SensitivePatterns.DB_CONN, "db_connection", "high"),
     (_SensitivePatterns.PASSWORD, "password", "medium"),

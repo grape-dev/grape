@@ -197,9 +197,9 @@ def _cleanup_login_failures():
         log.warning(f"Cooldown: cleanup login_failures failed: {e}")
 
 def _cleanup_audit_logs():
-    """清理过期审计日志（需求 16：保留期限至少 180 天）。
+    """清理过期审计日志（默认保留 90 天）。
 
-    审计日志保留 180 天，到期后删除。
+    审计日志默认保留 90 天，到期后删除。
     哈希链完整性由 prev_hash/curr_hash 保证，删除旧日志不影响新日志的链式校验
     （新日志的 prev_hash 指向删除前最后一条的 curr_hash，删除后 prev_hash 仍可追溯）。
     """
@@ -221,10 +221,11 @@ def _cleanup_audit_logs():
                          f"cutoff={result['cutoff']}")
             return
         except Exception as e:
-            log.warning(f"Cooldown: audit retention unavailable, fallback 180d: {e}")
+            log.warning(f"Cooldown: audit retention unavailable, fallback to direct cleanup: {e}")
 
-    import time
-    cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 15552000))  # 180 天
+    from src.domains.mgmt.audit.retention import cutoff_local, retention_days
+    days = retention_days()
+    cutoff = cutoff_local(days)
     try:
         with db_lock:
             c = db.cursor()
@@ -235,7 +236,7 @@ def _cleanup_audit_logs():
             db.commit()
             deleted = c.rowcount
         if deleted:
-            log.info(f"Cooldown: cleaned {deleted} expired audit_logs records (>180 days)")
+            log.info(f"Cooldown: cleaned {deleted} expired audit_logs records (>{days} days)")
     except Exception as e:
         log.warning(f"Cooldown: cleanup audit_logs failed: {e}")
 
@@ -256,7 +257,7 @@ def run_cooldown_cleanup():
     try:
         # 清理过期的 login_failures 记录
         _cleanup_login_failures()
-        # 清理过期的 audit_logs 记录（180 天）
+        # 清理过期的 audit_logs 记录（默认 90 天）
         _cleanup_audit_logs()
 
         expired = _get_expired_accounts()

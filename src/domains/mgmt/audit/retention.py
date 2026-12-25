@@ -1,9 +1,9 @@
-"""保留期：归档优先 + 分批 DELETE（默认 180 天，对齐等保 2.0 最低要求）。
+"""保留期：归档优先 + 分批 DELETE（默认 90 天）。
 
 - 只删旧行，不改链：被删段之前的 prev_hash 指向已删末行，保留段仍可逐行自校验；
 - 删除前先把整批行（含哈希链）写入冷归档 JSONL；归档写失败则不删，避免数据丢失；
 - 分批 DELETE（默认 200/批），避免一次大删除长时间持锁；
-- 天数是运营口径，用 `GRAPE_AUDIT_RETENTION_DAYS` 覆盖，缺省 180。
+- 天数是运营口径，用 `GRAPE_AUDIT_RETENTION_DAYS` 覆盖，缺省 90。
 """
 from __future__ import annotations
 
@@ -18,8 +18,8 @@ from src.kernel.audit.config import (
 )
 
 RETENTION_ENV = "GRAPE_AUDIT_RETENTION_DAYS"
-RETENTION_RATIONALE = "requirement: 等保 2.0 最低 6 个月保留要求"
-DEFAULT_RETENTION_DAYS = 180
+RETENTION_RATIONALE = "requirement: 2026-12-24 产品运营口径，审计日志默认保留 90 天，可用 GRAPE_AUDIT_RETENTION_DAYS 覆盖"
+DEFAULT_RETENTION_DAYS = 90
 
 
 def retention_days(default: int = DEFAULT_RETENTION_DAYS) -> int:

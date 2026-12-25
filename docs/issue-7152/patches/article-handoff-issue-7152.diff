@@ -1,0 +1,838 @@
+diff --git a/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py b/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py
+index d749abfd..a705e9d6 100644
+--- a/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py
+@@ -22,8 +22,13 @@ snapshot 是 HEAD 的**严格祖先**（重派 + 上游推进的正常现场）
+ 旧快照另存 `base_declared` / `base_degraded=True` 并继续归档；无祖先关系、HEAD 落后快照前移失败、
+ HEAD==快照但远端前进仍判 `base_sha_mismatch`（不放宽真实基线漂移）。`resolve_base_snapshot()`
+ 新增显式 `base_sha`（`done --base-sha`，`base_source=explicit`）优先于 prep/环境快照。
++
++Issue #7152（标准 worker 无 BOT_* 凭据）：bootstrap bare 候选纳入平台同级 `../../codebase`
++缓存；克隆/推送失败时回落 `grape repos git credential` 一次性凭据（仅经 env / GIT_ASKPASS
++传递，不落盘、不打日志）；duplicate 检查排除 `completed` 段，避免已完成段被误判重复。
+ """
+ 
++import json
+ import os
+ import re
+ import shutil
+@@ -311,27 +316,14 @@ def git_root(start=None, git=None):
+ #      凭据经 GIT_ASKPASS 一次性注入（token 取白名单环境变量，值只进子进程 env）。
+ # ---------------------------------------------------------------------------
+ BOOTSTRAP_REPO_DIR = ".grape-repo"
+-BOOTSTRAP_BARE_CANDIDATES = (".grape-repo.git", ".grape/bare-cache")
++BOOTSTRAP_BARE_CANDIDATES = (".grape-repo.git", ".grape/bare-cache", "../../codebase")
+ REMOTE_URL_ENVS = ("GRAPE_REPO_URL", "REPO_REMOTE_URL")
+ ASKPASS_TOKEN_ENVS = ("BOT_GITCODE_TOKEN", "USER_GITCODE_TOKEN",
+                       "BOT_TOKEN", "BOT_GITHUB_TOKEN")
+ 
+ 
+-def bootstrap_askpass_env():
+-    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
+-
+-    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
+-    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
+-    """
+-    token = ""
+-    token_env = ""
+-    for key in ASKPASS_TOKEN_ENVS:
+-        value = os.environ.get(key, "").strip()
+-        if value:
+-            token, token_env = value, key
+-            break
+-    if not token:
+-        return None, ""
++def _askpass_env(token, username="oauth2"):
++    """把一次性 token 包成 (临时目录, env)；token 只进子进程 env，不落盘、不返回。"""
+     tdir = tempfile.mkdtemp(prefix="grape-askpass-")
+     script = Path(tdir) / "askpass.sh"
+     script.write_text(
+@@ -347,9 +339,60 @@ def bootstrap_askpass_env():
+     env.update({
+         "GIT_ASKPASS": str(script),
+         "GIT_TERMINAL_PROMPT": "0",
++        "GRAPE_GIT_USER": str(username or "oauth2"),
+         "GRAPE_GIT_PASS": token,
+     })
+-    return (tdir, env), token_env
++    return tdir, env
++
++
++def bootstrap_askpass_env():
++    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++
++    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
++    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    """
++    token = ""
++    token_env = ""
++    for key in ASKPASS_TOKEN_ENVS:
++        value = os.environ.get(key, "").strip()
++        if value:
++            token, token_env = value, key
++            break
++    if not token:
++        return None, ""
++    return _askpass_env(token), token_env
++
++
++def platform_credential_env():
++    """标准 worker 无 BOT_* token 时的一次性凭据通道（Issue #7152）。
++
++    经 `grape repos git credential` 向平台换取 repo 级一次性凭据，token 只经
++    env / GIT_ASKPASS 传给 git 子进程，用完即删临时目录；不写文件、不进日志/明细。
++    返回 ((临时目录, env), "") 或 (None, 非敏感原因)。
++    """
++    owner = os.environ.get("REPO_OWNER", "").strip()
++    repo = os.environ.get("REPO_NAME", "").strip()
++    if not (owner and repo):
++        return None, "REPO_OWNER/REPO_NAME 未注入，无法派生一次性凭据"
++    try:
++        proc = subprocess.run(
++            ["grape", "repos", "git", "credential", "--owner", owner,
++             "--repo", repo, "--json-out"],
++            capture_output=True, text=True, encoding="utf-8",
++            errors="replace", timeout=60)
++    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
++        return None, f"grape repos git credential 不可用（{exc.__class__.__name__}）"
++    if proc.returncode != 0:
++        return None, f"grape repos git credential 退出码 {proc.returncode}"
++    try:
++        data = json.loads(proc.stdout or "{}").get("data") or {}
++    except ValueError:
++        return None, "grape repos git credential 输出不是 JSON"
++    password = str(data.get("password") or "").strip()
++    if not password:
++        return None, "grape repos git credential 未返回 password"
++    username = str(data.get("username") or "oauth2").strip() or "oauth2"
++    return _askpass_env(password, username), ""
+ 
+ 
+ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+@@ -392,6 +435,12 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+             bare = workdir / cand
+             if not (bare / "HEAD").is_file():
+                 continue
++            # Issue #7152：候选必须自证是 bare 仓库，避免把同名普通目录当缓存物化。
++            code, out = run(["-C", str(bare), "rev-parse", "--is-bare-repository"],
++                            cwd=workdir)
++            if code != 0 or out.strip().lower() != "true":
++                probes.append(f"bare 缓存 {cand} 不是 bare 仓库，跳过")
++                continue
+             code, out = run(["worktree", "add", str(repo), target], cwd=bare)
+             if code != 0:
+                 code, out = run(["worktree", "add", "-b", target, str(repo)], cwd=bare)
+@@ -423,6 +472,16 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+                 shutil.rmtree(repo, ignore_errors=True)
+                 code, out = run(["clone", url, str(repo)], cwd=workdir, env=clone_env)
+                 auth_note = f"；平台凭据通道（GIT_ASKPASS，token 取 {token_env}）已再试一次"
++            if code != 0 and clone_env is None:
++                # Issue #7152：无 BOT_* token 的标准 worker 走平台一次性凭据。
++                cred, cred_detail = platform_credential_env()
++                if cred is not None:
++                    shutil.rmtree(repo, ignore_errors=True)
++                    code, out = run(["clone", url, str(repo)], cwd=workdir, env=cred[1])
++                    shutil.rmtree(cred[0], ignore_errors=True)
++                    auth_note = "；平台一次性凭据通道（grape repos git credential）已再试一次"
++                else:
++                    auth_note = f"；一次性凭据不可用：{cred_detail}"
+             if askpass is not None:
+                 shutil.rmtree(askpass[0], ignore_errors=True)
+             if code == 0:
+@@ -598,9 +657,21 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+         code, out = run(["push", "origin", "HEAD"], cwd=repo)
+         if code != 0:
+             code, out = run(["push"], cwd=repo)
++        cred_detail = ""
++        if code != 0:
++            # Issue #7152：无 BOT_* token 的标准 worker 回落平台一次性凭据；
++            # 只在 push 失败后派生，成功路径不额外签发。
++            cred, cred_detail = platform_credential_env()
++            if cred is not None:
++                try:
++                    code, out = run(["push", "origin", "HEAD"], cwd=repo,
++                                    env=cred[1])
++                finally:
++                    shutil.rmtree(cred[0], ignore_errors=True)
+         pushed = code == 0
+         if not pushed:
+-            push_detail = out[:400]
++            push_detail = (out[:400]
++                           + (f"；一次性凭据回落失败：{cred_detail}" if cred_detail else ""))[:400]
+ 
+     if pushed:
+         remote_sha = readback_remote_sha(repo, branch, run)
+diff --git a/skills/coding/content-generation/article-coding/grape/scripts/grape_handoff.py b/skills/coding/content-generation/article-coding/grape/scripts/grape_handoff.py
+index 95f86ee4..46e4c0db 100644
+--- a/skills/coding/content-generation/article-coding/grape/scripts/grape_handoff.py
++++ b/skills/coding/content-generation/article-coding/grape/scripts/grape_handoff.py
+@@ -673,7 +673,22 @@ def duplicate_handoff_exists(binary: str, facts: dict, agent: str) -> tuple[bool
+     if not res["ok"]:
+         return False, f"pipeline 查询失败（{res['code']}），不阻断交棒"
+     needle = f"{agent}:a2a_event"
+-    hit = needle in (res["stdout"] or "")
++    try:
++        data = json.loads(res["stdout"] or "{}")
++    except json.JSONDecodeError:
++        return needle in (res["stdout"] or ""), f"{needle}（子串回退）"
++    segments = data.get("segments") if isinstance(data, dict) else None
++    if not isinstance(segments, list):
++        return needle in (res["stdout"] or ""), f"{needle}（子串回退）"
++    target = str(agent or "").strip().lower()
++    hit = any(
++        isinstance(seg, dict)
++        and str(seg.get("agent") or "").strip().lower() == target
++        and str(seg.get("event_type") or "").strip() == "a2a_event"
++        # Issue #7152：已完结的一棒不算重复，否则重派/重跑会被历史 completed 段挡住。
++        and str(seg.get("status") or "").strip().lower() != "completed"
++        for seg in segments
++    )
+     return hit, needle
+ 
+ 
+diff --git a/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py b/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py
+index d749abfd..a705e9d6 100644
+--- a/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py
+@@ -22,8 +22,13 @@ snapshot 是 HEAD 的**严格祖先**（重派 + 上游推进的正常现场）
+ 旧快照另存 `base_declared` / `base_degraded=True` 并继续归档；无祖先关系、HEAD 落后快照前移失败、
+ HEAD==快照但远端前进仍判 `base_sha_mismatch`（不放宽真实基线漂移）。`resolve_base_snapshot()`
+ 新增显式 `base_sha`（`done --base-sha`，`base_source=explicit`）优先于 prep/环境快照。
++
++Issue #7152（标准 worker 无 BOT_* 凭据）：bootstrap bare 候选纳入平台同级 `../../codebase`
++缓存；克隆/推送失败时回落 `grape repos git credential` 一次性凭据（仅经 env / GIT_ASKPASS
++传递，不落盘、不打日志）；duplicate 检查排除 `completed` 段，避免已完成段被误判重复。
+ """
+ 
++import json
+ import os
+ import re
+ import shutil
+@@ -311,27 +316,14 @@ def git_root(start=None, git=None):
+ #      凭据经 GIT_ASKPASS 一次性注入（token 取白名单环境变量，值只进子进程 env）。
+ # ---------------------------------------------------------------------------
+ BOOTSTRAP_REPO_DIR = ".grape-repo"
+-BOOTSTRAP_BARE_CANDIDATES = (".grape-repo.git", ".grape/bare-cache")
++BOOTSTRAP_BARE_CANDIDATES = (".grape-repo.git", ".grape/bare-cache", "../../codebase")
+ REMOTE_URL_ENVS = ("GRAPE_REPO_URL", "REPO_REMOTE_URL")
+ ASKPASS_TOKEN_ENVS = ("BOT_GITCODE_TOKEN", "USER_GITCODE_TOKEN",
+                       "BOT_TOKEN", "BOT_GITHUB_TOKEN")
+ 
+ 
+-def bootstrap_askpass_env():
+-    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
+-
+-    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
+-    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
+-    """
+-    token = ""
+-    token_env = ""
+-    for key in ASKPASS_TOKEN_ENVS:
+-        value = os.environ.get(key, "").strip()
+-        if value:
+-            token, token_env = value, key
+-            break
+-    if not token:
+-        return None, ""
++def _askpass_env(token, username="oauth2"):
++    """把一次性 token 包成 (临时目录, env)；token 只进子进程 env，不落盘、不返回。"""
+     tdir = tempfile.mkdtemp(prefix="grape-askpass-")
+     script = Path(tdir) / "askpass.sh"
+     script.write_text(
+@@ -347,9 +339,60 @@ def bootstrap_askpass_env():
+     env.update({
+         "GIT_ASKPASS": str(script),
+         "GIT_TERMINAL_PROMPT": "0",
++        "GRAPE_GIT_USER": str(username or "oauth2"),
+         "GRAPE_GIT_PASS": token,
+     })
+-    return (tdir, env), token_env
++    return tdir, env
++
++
++def bootstrap_askpass_env():
++    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++
++    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
++    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    """
++    token = ""
++    token_env = ""
++    for key in ASKPASS_TOKEN_ENVS:
++        value = os.environ.get(key, "").strip()
++        if value:
++            token, token_env = value, key
++            break
++    if not token:
++        return None, ""
++    return _askpass_env(token), token_env
++
++
++def platform_credential_env():
++    """标准 worker 无 BOT_* token 时的一次性凭据通道（Issue #7152）。
++
++    经 `grape repos git credential` 向平台换取 repo 级一次性凭据，token 只经
++    env / GIT_ASKPASS 传给 git 子进程，用完即删临时目录；不写文件、不进日志/明细。
++    返回 ((临时目录, env), "") 或 (None, 非敏感原因)。
++    """
++    owner = os.environ.get("REPO_OWNER", "").strip()
++    repo = os.environ.get("REPO_NAME", "").strip()
++    if not (owner and repo):
++        return None, "REPO_OWNER/REPO_NAME 未注入，无法派生一次性凭据"
++    try:
++        proc = subprocess.run(
++            ["grape", "repos", "git", "credential", "--owner", owner,
++             "--repo", repo, "--json-out"],
++            capture_output=True, text=True, encoding="utf-8",
++            errors="replace", timeout=60)
++    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
++        return None, f"grape repos git credential 不可用（{exc.__class__.__name__}）"
++    if proc.returncode != 0:
++        return None, f"grape repos git credential 退出码 {proc.returncode}"
++    try:
++        data = json.loads(proc.stdout or "{}").get("data") or {}
++    except ValueError:
++        return None, "grape repos git credential 输出不是 JSON"
++    password = str(data.get("password") or "").strip()
++    if not password:
++        return None, "grape repos git credential 未返回 password"
++    username = str(data.get("username") or "oauth2").strip() or "oauth2"
++    return _askpass_env(password, username), ""
+ 
+ 
+ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+@@ -392,6 +435,12 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+             bare = workdir / cand
+             if not (bare / "HEAD").is_file():
+                 continue
++            # Issue #7152：候选必须自证是 bare 仓库，避免把同名普通目录当缓存物化。
++            code, out = run(["-C", str(bare), "rev-parse", "--is-bare-repository"],
++                            cwd=workdir)
++            if code != 0 or out.strip().lower() != "true":
++                probes.append(f"bare 缓存 {cand} 不是 bare 仓库，跳过")
++                continue
+             code, out = run(["worktree", "add", str(repo), target], cwd=bare)
+             if code != 0:
+                 code, out = run(["worktree", "add", "-b", target, str(repo)], cwd=bare)
+@@ -423,6 +472,16 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+                 shutil.rmtree(repo, ignore_errors=True)
+                 code, out = run(["clone", url, str(repo)], cwd=workdir, env=clone_env)
+                 auth_note = f"；平台凭据通道（GIT_ASKPASS，token 取 {token_env}）已再试一次"
++            if code != 0 and clone_env is None:
++                # Issue #7152：无 BOT_* token 的标准 worker 走平台一次性凭据。
++                cred, cred_detail = platform_credential_env()
++                if cred is not None:
++                    shutil.rmtree(repo, ignore_errors=True)
++                    code, out = run(["clone", url, str(repo)], cwd=workdir, env=cred[1])
++                    shutil.rmtree(cred[0], ignore_errors=True)
++                    auth_note = "；平台一次性凭据通道（grape repos git credential）已再试一次"
++                else:
++                    auth_note = f"；一次性凭据不可用：{cred_detail}"
+             if askpass is not None:
+                 shutil.rmtree(askpass[0], ignore_errors=True)
+             if code == 0:
+@@ -598,9 +657,21 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+         code, out = run(["push", "origin", "HEAD"], cwd=repo)
+         if code != 0:
+             code, out = run(["push"], cwd=repo)
++        cred_detail = ""
++        if code != 0:
++            # Issue #7152：无 BOT_* token 的标准 worker 回落平台一次性凭据；
++            # 只在 push 失败后派生，成功路径不额外签发。
++            cred, cred_detail = platform_credential_env()
++            if cred is not None:
++                try:
++                    code, out = run(["push", "origin", "HEAD"], cwd=repo,
++                                    env=cred[1])
++                finally:
++                    shutil.rmtree(cred[0], ignore_errors=True)
+         pushed = code == 0
+         if not pushed:
+-            push_detail = out[:400]
++            push_detail = (out[:400]
++                           + (f"；一次性凭据回落失败：{cred_detail}" if cred_detail else ""))[:400]
+ 
+     if pushed:
+         remote_sha = readback_remote_sha(repo, branch, run)
+diff --git a/skills/issue/feedback-loop/article-issue/grape/scripts/grape_handoff.py b/skills/issue/feedback-loop/article-issue/grape/scripts/grape_handoff.py
+index d9e00717..77e4f003 100644
+--- a/skills/issue/feedback-loop/article-issue/grape/scripts/grape_handoff.py
++++ b/skills/issue/feedback-loop/article-issue/grape/scripts/grape_handoff.py
+@@ -602,7 +602,22 @@ def duplicate_handoff_exists(binary: str, facts: dict, agent: str) -> tuple[bool
+     if not res["ok"]:
+         return False, f"pipeline 查询失败（{res['code']}），不阻断交棒"
+     needle = f"{agent}:a2a_event"
+-    hit = needle in (res["stdout"] or "")
++    try:
++        data = json.loads(res["stdout"] or "{}")
++    except json.JSONDecodeError:
++        return needle in (res["stdout"] or ""), f"{needle}（子串回退）"
++    segments = data.get("segments") if isinstance(data, dict) else None
++    if not isinstance(segments, list):
++        return needle in (res["stdout"] or ""), f"{needle}（子串回退）"
++    target = str(agent or "").strip().lower()
++    hit = any(
++        isinstance(seg, dict)
++        and str(seg.get("agent") or "").strip().lower() == target
++        and str(seg.get("event_type") or "").strip() == "a2a_event"
++        # Issue #7152：已完结的一棒不算重复，否则重派/重跑会被历史 completed 段挡住。
++        and str(seg.get("status") or "").strip().lower() != "completed"
++        for seg in segments
++    )
+     return hit, needle
+ 
+ 
+diff --git a/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py b/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py
+index d749abfd..a705e9d6 100644
+--- a/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py
+@@ -22,8 +22,13 @@ snapshot 是 HEAD 的**严格祖先**（重派 + 上游推进的正常现场）
+ 旧快照另存 `base_declared` / `base_degraded=True` 并继续归档；无祖先关系、HEAD 落后快照前移失败、
+ HEAD==快照但远端前进仍判 `base_sha_mismatch`（不放宽真实基线漂移）。`resolve_base_snapshot()`
+ 新增显式 `base_sha`（`done --base-sha`，`base_source=explicit`）优先于 prep/环境快照。
++
++Issue #7152（标准 worker 无 BOT_* 凭据）：bootstrap bare 候选纳入平台同级 `../../codebase`
++缓存；克隆/推送失败时回落 `grape repos git credential` 一次性凭据（仅经 env / GIT_ASKPASS
++传递，不落盘、不打日志）；duplicate 检查排除 `completed` 段，避免已完成段被误判重复。
+ """
+ 
++import json
+ import os
+ import re
+ import shutil
+@@ -311,27 +316,14 @@ def git_root(start=None, git=None):
+ #      凭据经 GIT_ASKPASS 一次性注入（token 取白名单环境变量，值只进子进程 env）。
+ # ---------------------------------------------------------------------------
+ BOOTSTRAP_REPO_DIR = ".grape-repo"
+-BOOTSTRAP_BARE_CANDIDATES = (".grape-repo.git", ".grape/bare-cache")
++BOOTSTRAP_BARE_CANDIDATES = (".grape-repo.git", ".grape/bare-cache", "../../codebase")
+ REMOTE_URL_ENVS = ("GRAPE_REPO_URL", "REPO_REMOTE_URL")
+ ASKPASS_TOKEN_ENVS = ("BOT_GITCODE_TOKEN", "USER_GITCODE_TOKEN",
+                       "BOT_TOKEN", "BOT_GITHUB_TOKEN")
+ 
+ 
+-def bootstrap_askpass_env():
+-    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
+-
+-    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
+-    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
+-    """
+-    token = ""
+-    token_env = ""
+-    for key in ASKPASS_TOKEN_ENVS:
+-        value = os.environ.get(key, "").strip()
+-        if value:
+-            token, token_env = value, key
+-            break
+-    if not token:
+-        return None, ""
++def _askpass_env(token, username="oauth2"):
++    """把一次性 token 包成 (临时目录, env)；token 只进子进程 env，不落盘、不返回。"""
+     tdir = tempfile.mkdtemp(prefix="grape-askpass-")
+     script = Path(tdir) / "askpass.sh"
+     script.write_text(
+@@ -347,9 +339,60 @@ def bootstrap_askpass_env():
+     env.update({
+         "GIT_ASKPASS": str(script),
+         "GIT_TERMINAL_PROMPT": "0",
++        "GRAPE_GIT_USER": str(username or "oauth2"),
+         "GRAPE_GIT_PASS": token,
+     })
+-    return (tdir, env), token_env
++    return tdir, env
++
++
++def bootstrap_askpass_env():
++    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++
++    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
++    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    """
++    token = ""
++    token_env = ""
++    for key in ASKPASS_TOKEN_ENVS:
++        value = os.environ.get(key, "").strip()
++        if value:
++            token, token_env = value, key
++            break
++    if not token:
++        return None, ""
++    return _askpass_env(token), token_env
++
++
++def platform_credential_env():
++    """标准 worker 无 BOT_* token 时的一次性凭据通道（Issue #7152）。
++
++    经 `grape repos git credential` 向平台换取 repo 级一次性凭据，token 只经
++    env / GIT_ASKPASS 传给 git 子进程，用完即删临时目录；不写文件、不进日志/明细。
++    返回 ((临时目录, env), "") 或 (None, 非敏感原因)。
++    """
++    owner = os.environ.get("REPO_OWNER", "").strip()
++    repo = os.environ.get("REPO_NAME", "").strip()
++    if not (owner and repo):
++        return None, "REPO_OWNER/REPO_NAME 未注入，无法派生一次性凭据"
++    try:
++        proc = subprocess.run(
++            ["grape", "repos", "git", "credential", "--owner", owner,
++             "--repo", repo, "--json-out"],
++            capture_output=True, text=True, encoding="utf-8",
++            errors="replace", timeout=60)
++    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
++        return None, f"grape repos git credential 不可用（{exc.__class__.__name__}）"
++    if proc.returncode != 0:
++        return None, f"grape repos git credential 退出码 {proc.returncode}"
++    try:
++        data = json.loads(proc.stdout or "{}").get("data") or {}
++    except ValueError:
++        return None, "grape repos git credential 输出不是 JSON"
++    password = str(data.get("password") or "").strip()
++    if not password:
++        return None, "grape repos git credential 未返回 password"
++    username = str(data.get("username") or "oauth2").strip() or "oauth2"
++    return _askpass_env(password, username), ""
+ 
+ 
+ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+@@ -392,6 +435,12 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+             bare = workdir / cand
+             if not (bare / "HEAD").is_file():
+                 continue
++            # Issue #7152：候选必须自证是 bare 仓库，避免把同名普通目录当缓存物化。
++            code, out = run(["-C", str(bare), "rev-parse", "--is-bare-repository"],
++                            cwd=workdir)
++            if code != 0 or out.strip().lower() != "true":
++                probes.append(f"bare 缓存 {cand} 不是 bare 仓库，跳过")
++                continue
+             code, out = run(["worktree", "add", str(repo), target], cwd=bare)
+             if code != 0:
+                 code, out = run(["worktree", "add", "-b", target, str(repo)], cwd=bare)
+@@ -423,6 +472,16 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+                 shutil.rmtree(repo, ignore_errors=True)
+                 code, out = run(["clone", url, str(repo)], cwd=workdir, env=clone_env)
+                 auth_note = f"；平台凭据通道（GIT_ASKPASS，token 取 {token_env}）已再试一次"
++            if code != 0 and clone_env is None:
++                # Issue #7152：无 BOT_* token 的标准 worker 走平台一次性凭据。
++                cred, cred_detail = platform_credential_env()
++                if cred is not None:
++                    shutil.rmtree(repo, ignore_errors=True)
++                    code, out = run(["clone", url, str(repo)], cwd=workdir, env=cred[1])
++                    shutil.rmtree(cred[0], ignore_errors=True)
++                    auth_note = "；平台一次性凭据通道（grape repos git credential）已再试一次"
++                else:
++                    auth_note = f"；一次性凭据不可用：{cred_detail}"
+             if askpass is not None:
+                 shutil.rmtree(askpass[0], ignore_errors=True)
+             if code == 0:
+@@ -598,9 +657,21 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+         code, out = run(["push", "origin", "HEAD"], cwd=repo)
+         if code != 0:
+             code, out = run(["push"], cwd=repo)
++        cred_detail = ""
++        if code != 0:
++            # Issue #7152：无 BOT_* token 的标准 worker 回落平台一次性凭据；
++            # 只在 push 失败后派生，成功路径不额外签发。
++            cred, cred_detail = platform_credential_env()
++            if cred is not None:
++                try:
++                    code, out = run(["push", "origin", "HEAD"], cwd=repo,
++                                    env=cred[1])
++                finally:
++                    shutil.rmtree(cred[0], ignore_errors=True)
+         pushed = code == 0
+         if not pushed:
+-            push_detail = out[:400]
++            push_detail = (out[:400]
++                           + (f"；一次性凭据回落失败：{cred_detail}" if cred_detail else ""))[:400]
+ 
+     if pushed:
+         remote_sha = readback_remote_sha(repo, branch, run)
+diff --git a/skills/sre/app-release/article-sre/grape/scripts/grape_handoff.py b/skills/sre/app-release/article-sre/grape/scripts/grape_handoff.py
+index 5d8b92c7..47cb4f1e 100644
+--- a/skills/sre/app-release/article-sre/grape/scripts/grape_handoff.py
++++ b/skills/sre/app-release/article-sre/grape/scripts/grape_handoff.py
+@@ -654,6 +654,8 @@ def duplicate_handoff_exists(
+         if isinstance(seg, dict)
+         and str(seg.get("agent") or "") == agent
+         and str(seg.get("event_type") or "") == "a2a_event"
++        # Issue #7152：已完结的一棒不算重复，否则重派/重跑会被历史 completed 段挡住。
++        and str(seg.get("status") or "").strip().lower() != "completed"
+     ]
+     if not matches:
+         return False, f"{agent}:a2a_event 无命中"
+diff --git a/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py b/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py
+index d749abfd..a705e9d6 100644
+--- a/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py
+@@ -22,8 +22,13 @@ snapshot 是 HEAD 的**严格祖先**（重派 + 上游推进的正常现场）
+ 旧快照另存 `base_declared` / `base_degraded=True` 并继续归档；无祖先关系、HEAD 落后快照前移失败、
+ HEAD==快照但远端前进仍判 `base_sha_mismatch`（不放宽真实基线漂移）。`resolve_base_snapshot()`
+ 新增显式 `base_sha`（`done --base-sha`，`base_source=explicit`）优先于 prep/环境快照。
++
++Issue #7152（标准 worker 无 BOT_* 凭据）：bootstrap bare 候选纳入平台同级 `../../codebase`
++缓存；克隆/推送失败时回落 `grape repos git credential` 一次性凭据（仅经 env / GIT_ASKPASS
++传递，不落盘、不打日志）；duplicate 检查排除 `completed` 段，避免已完成段被误判重复。
+ """
+ 
++import json
+ import os
+ import re
+ import shutil
+@@ -311,27 +316,14 @@ def git_root(start=None, git=None):
+ #      凭据经 GIT_ASKPASS 一次性注入（token 取白名单环境变量，值只进子进程 env）。
+ # ---------------------------------------------------------------------------
+ BOOTSTRAP_REPO_DIR = ".grape-repo"
+-BOOTSTRAP_BARE_CANDIDATES = (".grape-repo.git", ".grape/bare-cache")
++BOOTSTRAP_BARE_CANDIDATES = (".grape-repo.git", ".grape/bare-cache", "../../codebase")
+ REMOTE_URL_ENVS = ("GRAPE_REPO_URL", "REPO_REMOTE_URL")
+ ASKPASS_TOKEN_ENVS = ("BOT_GITCODE_TOKEN", "USER_GITCODE_TOKEN",
+                       "BOT_TOKEN", "BOT_GITHUB_TOKEN")
+ 
+ 
+-def bootstrap_askpass_env():
+-    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
+-
+-    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
+-    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
+-    """
+-    token = ""
+-    token_env = ""
+-    for key in ASKPASS_TOKEN_ENVS:
+-        value = os.environ.get(key, "").strip()
+-        if value:
+-            token, token_env = value, key
+-            break
+-    if not token:
+-        return None, ""
++def _askpass_env(token, username="oauth2"):
++    """把一次性 token 包成 (临时目录, env)；token 只进子进程 env，不落盘、不返回。"""
+     tdir = tempfile.mkdtemp(prefix="grape-askpass-")
+     script = Path(tdir) / "askpass.sh"
+     script.write_text(
+@@ -347,9 +339,60 @@ def bootstrap_askpass_env():
+     env.update({
+         "GIT_ASKPASS": str(script),
+         "GIT_TERMINAL_PROMPT": "0",
++        "GRAPE_GIT_USER": str(username or "oauth2"),
+         "GRAPE_GIT_PASS": token,
+     })
+-    return (tdir, env), token_env
++    return tdir, env
++
++
++def bootstrap_askpass_env():
++    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++
++    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
++    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    """
++    token = ""
++    token_env = ""
++    for key in ASKPASS_TOKEN_ENVS:
++        value = os.environ.get(key, "").strip()
++        if value:
++            token, token_env = value, key
++            break
++    if not token:
++        return None, ""
++    return _askpass_env(token), token_env
++
++
++def platform_credential_env():
++    """标准 worker 无 BOT_* token 时的一次性凭据通道（Issue #7152）。
++
++    经 `grape repos git credential` 向平台换取 repo 级一次性凭据，token 只经
++    env / GIT_ASKPASS 传给 git 子进程，用完即删临时目录；不写文件、不进日志/明细。
++    返回 ((临时目录, env), "") 或 (None, 非敏感原因)。
++    """
++    owner = os.environ.get("REPO_OWNER", "").strip()
++    repo = os.environ.get("REPO_NAME", "").strip()
++    if not (owner and repo):
++        return None, "REPO_OWNER/REPO_NAME 未注入，无法派生一次性凭据"
++    try:
++        proc = subprocess.run(
++            ["grape", "repos", "git", "credential", "--owner", owner,
++             "--repo", repo, "--json-out"],
++            capture_output=True, text=True, encoding="utf-8",
++            errors="replace", timeout=60)
++    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
++        return None, f"grape repos git credential 不可用（{exc.__class__.__name__}）"
++    if proc.returncode != 0:
++        return None, f"grape repos git credential 退出码 {proc.returncode}"
++    try:
++        data = json.loads(proc.stdout or "{}").get("data") or {}
++    except ValueError:
++        return None, "grape repos git credential 输出不是 JSON"
++    password = str(data.get("password") or "").strip()
++    if not password:
++        return None, "grape repos git credential 未返回 password"
++    username = str(data.get("username") or "oauth2").strip() or "oauth2"
++    return _askpass_env(password, username), ""
+ 
+ 
+ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+@@ -392,6 +435,12 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+             bare = workdir / cand
+             if not (bare / "HEAD").is_file():
+                 continue
++            # Issue #7152：候选必须自证是 bare 仓库，避免把同名普通目录当缓存物化。
++            code, out = run(["-C", str(bare), "rev-parse", "--is-bare-repository"],
++                            cwd=workdir)
++            if code != 0 or out.strip().lower() != "true":
++                probes.append(f"bare 缓存 {cand} 不是 bare 仓库，跳过")
++                continue
+             code, out = run(["worktree", "add", str(repo), target], cwd=bare)
+             if code != 0:
+                 code, out = run(["worktree", "add", "-b", target, str(repo)], cwd=bare)
+@@ -423,6 +472,16 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+                 shutil.rmtree(repo, ignore_errors=True)
+                 code, out = run(["clone", url, str(repo)], cwd=workdir, env=clone_env)
+                 auth_note = f"；平台凭据通道（GIT_ASKPASS，token 取 {token_env}）已再试一次"
++            if code != 0 and clone_env is None:
++                # Issue #7152：无 BOT_* token 的标准 worker 走平台一次性凭据。
++                cred, cred_detail = platform_credential_env()
++                if cred is not None:
++                    shutil.rmtree(repo, ignore_errors=True)
++                    code, out = run(["clone", url, str(repo)], cwd=workdir, env=cred[1])
++                    shutil.rmtree(cred[0], ignore_errors=True)
++                    auth_note = "；平台一次性凭据通道（grape repos git credential）已再试一次"
++                else:
++                    auth_note = f"；一次性凭据不可用：{cred_detail}"
+             if askpass is not None:
+                 shutil.rmtree(askpass[0], ignore_errors=True)
+             if code == 0:
+@@ -598,9 +657,21 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+         code, out = run(["push", "origin", "HEAD"], cwd=repo)
+         if code != 0:
+             code, out = run(["push"], cwd=repo)
++        cred_detail = ""
++        if code != 0:
++            # Issue #7152：无 BOT_* token 的标准 worker 回落平台一次性凭据；
++            # 只在 push 失败后派生，成功路径不额外签发。
++            cred, cred_detail = platform_credential_env()
++            if cred is not None:
++                try:
++                    code, out = run(["push", "origin", "HEAD"], cwd=repo,
++                                    env=cred[1])
++                finally:
++                    shutil.rmtree(cred[0], ignore_errors=True)
+         pushed = code == 0
+         if not pushed:
+-            push_detail = out[:400]
++            push_detail = (out[:400]
++                           + (f"；一次性凭据回落失败：{cred_detail}" if cred_detail else ""))[:400]
+ 
+     if pushed:
+         remote_sha = readback_remote_sha(repo, branch, run)
+diff --git a/skills/vod/feedback-loop/article-vod/grape/scripts/grape_handoff.py b/skills/vod/feedback-loop/article-vod/grape/scripts/grape_handoff.py
+index b5189cab..556a7be5 100644
+--- a/skills/vod/feedback-loop/article-vod/grape/scripts/grape_handoff.py
++++ b/skills/vod/feedback-loop/article-vod/grape/scripts/grape_handoff.py
+@@ -596,6 +596,8 @@ def duplicate_handoff_exists(binary: str, facts: dict, agent: str) -> tuple[bool
+         isinstance(seg, dict)
+         and str(seg.get("agent") or "").strip().lower() == target
+         and str(seg.get("event_type") or "").strip() == "a2a_event"
++        # Issue #7152：已完结的一棒不算重复，否则重派/重跑会被历史 completed 段挡住。
++        and str(seg.get("status") or "").strip().lower() != "completed"
+         for seg in segments
+     )
+     return hit, label
+diff --git a/skills/vod/feedback-loop/article-vod/scripts/selftest_handoff_body.py b/skills/vod/feedback-loop/article-vod/scripts/selftest_handoff_body.py
+index 9e2d28ee..fedbf121 100644
+--- a/skills/vod/feedback-loop/article-vod/scripts/selftest_handoff_body.py
++++ b/skills/vod/feedback-loop/article-vod/scripts/selftest_handoff_body.py
+@@ -132,16 +132,84 @@ def t_git_archive_push_failed() -> None:
+         return 0, "ok"
+ 
+     C.run_git = fake
++    kern = C._shared_kernel().git_archive
++    real_cred = kern.platform_credential_env
++    kern.platform_credential_env = lambda: (None, "selftest")
+     try:
+         info = C.git_archive(tdir, "issue", {"ok": True, "repo": str(tdir),
+                                              "branch": "feat/issue-83"})
+     finally:
+         C.run_git = real
++        kern.platform_credential_env = real_cred
+     arch = info.get("archive") or {}
+     check("push 失败不再 ok=true", info.get("ok") is False)
+     check("push 失败 reason=push_failed", arch.get("reason") == "push_failed")
+ 
+ 
++def t_git_archive_credential_fallback() -> None:
++    """Issue #7152：无 token 时 push 失败回落一次性凭据，凭据只经子进程 env。"""
++    tdir = topic_dir()
++    (tdir / "issue").mkdir()
++    (tdir / "issue" / "spec.json").write_text("{}", encoding="utf-8")
++    real = C.run_git
++    seen_env = []
++    fake_tmp = tempfile.mkdtemp(prefix="cred-")
++
++    def fake(args, cwd=None, timeout=None, env=None):
++        if args[0] == "rev-parse":
++            return 0, "abc1234\n"
++        if args[0] == "push":
++            seen_env.append(env)
++            return (0 if env else 1), ("ok" if env else "remote: denied")
++        return 0, "ok"
++
++    kern = C._shared_kernel().git_archive
++    real_cred = kern.platform_credential_env
++    C.run_git = fake
++    kern.platform_credential_env = lambda: ((fake_tmp, {"GIT_ASKPASS": "/tmp/x"}), "")
++    try:
++        info = C.git_archive(tdir, "issue", {"ok": True, "repo": str(tdir),
++                                             "branch": "feat/issue-83"})
++    finally:
++        C.run_git = real
++        kern.platform_credential_env = real_cred
++    check("push 失败后回落凭据成功", info.get("pushed") is True)
++    check("凭据只经 push 子进程 env 传递", any(e and "GIT_ASKPASS" in e for e in seen_env))
++    check("凭据临时目录用后即删", not os.path.exists(fake_tmp))
++
++
++def t_bootstrap_codebase_candidate() -> None:
++    """Issue #7152：bootstrap bare 候选纳入平台同级 codebase 缓存。"""
++    kern = C._shared_kernel().git_archive
++    check("bare 候选含 ../../codebase",
++          "../../codebase" in kern.BOOTSTRAP_BARE_CANDIDATES)
++
++
++def t_duplicate_excludes_completed() -> None:
++    """Issue #7152：completed 段不算重复，in-flight 段仍算。"""
++    real = H.run_grape
++    payload = {"segments": [
++        {"agent": "coding", "event_type": "a2a_event", "status": "completed"},
++    ]}
++    H.run_grape = lambda binary, args: {"ok": True, "code": 0,
++                                        "stdout": json.dumps(payload), "stderr": ""}
++    try:
++        hit, _ = H.duplicate_handoff_exists(
++            "grape", {"repo_owner": "o", "repo_name": "r", "issue_number": "1"}, "coding")
++    finally:
++        H.run_grape = real
++    check("completed 段不算重复", hit is False)
++    payload["segments"][0]["status"] = "running"
++    H.run_grape = lambda binary, args: {"ok": True, "code": 0,
++                                        "stdout": json.dumps(payload), "stderr": ""}
++    try:
++        hit, _ = H.duplicate_handoff_exists(
++            "grape", {"repo_owner": "o", "repo_name": "r", "issue_number": "1"}, "coding")
++    finally:
++        H.run_grape = real
++    check("running 段仍算重复", hit is True)
++
++
+ 
+ def t_generated_copies() -> None:
+     """Issue #84：包内生成副本（契约 / 交接内核）与共享库真源逐字节相等。
+@@ -171,7 +239,9 @@ def t_generated_copies() -> None:
+ def main() -> int:
+     for fn in (t_complete_body_marker, t_complete_body_unbound, t_contract_fields,
+                t_single_complete_call, t_archive_status, t_git_archive_prep_failed,
+-               t_git_archive_push_failed, t_generated_copies):
++               t_git_archive_push_failed, t_git_archive_credential_fallback,
++               t_bootstrap_codebase_candidate, t_duplicate_excludes_completed,
++               t_generated_copies):
+         print("[" + fn.__name__ + "]")
+         fn()
+     failed = [n for n, ok in RESULTS if not ok]

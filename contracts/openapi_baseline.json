@@ -44,6 +44,6 @@
     "track",
     "version"
   ],
-  "change_reason": "PR #7901 notify-prefs 5 operations; refresh contract copies on current tree for x-token-scope consistency",
-  "source_commit": "3ea9fa83b8"
+  "change_reason": "merge #4547 llm-broker admin/control/dataplane endpoints and node fingerprint fields with #7901 notify-prefs 5 operations",
+  "source_commit": "f55d3465033aee57c7955ec52fd8774b5c7f8f66"
 }

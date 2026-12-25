@@ -6107,6 +6107,9 @@ def init_database():
     _check_index_creation()
     # P2-9：别域 BASE TABLE 影子表自检（只发现不删；空影表裸读返回 0 行、不报错）。
     _check_foreign_table_shadowing()
+    # Issue #6380：启动期自检 runtime 域分布式锁表。缺表时租约无法建立、分支守卫
+    # fail-closed 阻断 push；把漂移在启动那一刻变成可 grep 的 ERROR，并供健康检查降级。
+    _check_distributed_locks()
 
 
 #启动自检覆盖的跨域身份关系（owner=mgmt；非 owner 库形态为跨域视图）。
@@ -6221,6 +6224,41 @@ def _check_index_creation() -> list[str]:
             "remediation: 按同进程 'Create index failed' 日志定位 SQL 并手工重建缺失索引",
             len(failed), ",".join(failed))
     return failed
+
+_DISTRIBUTED_LOCKS_REMEDIATION = (
+    "在 worker/主控进程执行启动迁移 "
+    "python3 -c \"from src.api.db_setup import init_database; init_database()\" "
+    "（迁移 202612250003 幂等补建），或重装/升级 worker 发行包使启动迁移自动执行")
+
+
+def _check_distributed_locks(present=None) -> list[str]:
+    """启动期自检 runtime 域分布式锁表（Issue #6380）。
+
+    表只在 ``_NEW_TABLES`` 登记过，存量 worker 库启动不跑建表 → 缺表时
+    ``branch_guard`` 租约抢锁抛 ``no such table``。本自检把漂移提前成一条可 grep 的
+    ERROR（含修复命令），readiness 据此把 ``distributed_locks`` 标缺失并降级。
+
+    ``present`` 供测试注入探针。返回缺失表名列表；探测不可用（``None``）只 WARN，
+    不误报缺失、绝不抛。
+    """
+    try:
+        if present is None:
+            from src.domains.runtime.schema_probe import distributed_locks_present as present
+        result = present()
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"schema self-check (distributed_locks) skipped: {_e}")
+        return []
+    if result is None:
+        log.warning("schema self-check: distributed_locks presence unknown "
+                    "（runtime 域不可路由或探测失败）")
+        return []
+    if not result:
+        log.error("schema self-check: distributed_locks missing in runtime db "
+                  "（分支守卫租约将 fail-closed 阻断 push）; remediation: %s",
+                  _DISTRIBUTED_LOCKS_REMEDIATION)
+        return ["distributed_locks"]
+    log.info("schema self-check: distributed_locks present in runtime db")
+    return []
 
 
 def _migrate_event_status_pending():
@@ -10130,7 +10168,14 @@ from src.domains.runtime.migrations.ensure_pr_review_dedupe_keys_table import (
     MIGRATION as _M_PR_REVIEW_DEDUPE_KEYS,
 )
 register_migration(**_M_PR_REVIEW_DEDUPE_KEYS)
-# agent_runtimes.desired_plugins 纳入新装库结构 + 缺件安装队列
+# Issue #6380：runtime 域分布式锁表。同 #4385 判例——只进冻结老轨 _NEW_TABLES
+# 对存量 worker 库无效，缺表时 branch_guard 租约抢锁抛 no such table 后 fail-open。
+# 注册式幂等补建，消除库间漂移。
+from src.domains.runtime.migrations.ensure_distributed_locks_table import (
+    MIGRATION as _M_DISTRIBUTED_LOCKS,
+)
+register_migration(**_M_DISTRIBUTED_LOCKS)
+# Issue #5490：agent_runtimes.desired_plugins 纳入新装库结构 + 缺件安装队列
 # plugin_install_requests 建表（存量库此前无该表，入队异常被吞 → 队列恒不可用）。
 from src.domains.runtime.migrations.plugin_desired_plugins_and_install_queue import (
     _ensure_desired_plugins_and_queue as _fn_issue5490_plugin_queue,
@@ -15983,6 +16028,123 @@ _NEW_TABLES.extend([
 ])
 from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL  # noqa: E402
 _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
+# ===== 随机串票据映射表（random-token spec §C S1）=====
+# 沙箱票据从 tkh1 HMAC 换为不透明随机串：表只存 token_hash(SHA-256)，映射到
+# (task_id, backend, exp)。吊销=删行即时；过期行由 obs_rollup 巡检 purge。
+from src.domains.runtime.llm_broker_tokens import (  # noqa: E402
+    ensure_table_migration as _fn_llm_broker_tokens_ensure,
+    verify_table_migration as _post_llm_broker_tokens_verify,
+    DDL as _LLM_BROKER_TOKENS_DDL,
+    TABLE as _LLM_BROKER_TOKENS_TABLE,
+)
+register_migration(
+    version="202612210002",
+    name="llm-broker-random-token-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_llm_broker_tokens_ensure,
+    post_check=_post_llm_broker_tokens_verify,
+)
+_NEW_TABLES.append((_LLM_BROKER_TOKENS_TABLE, _LLM_BROKER_TOKENS_DDL))
+# ===== 每节点通道凭据表（random-token spec §C2/C3）=====
+# external 数据面节点身份：bearer key（库存 sha256，show-once）+ 机器指纹绑定
+# （mismatch 需管理员确认）。管理台/CLI 签发，控制面 require_node_auth 验读。
+from src.domains.runtime.llm_broker_nodes import (  # noqa: E402
+    ensure_table_migration as _fn_llm_broker_nodes_ensure,
+    verify_table_migration as _post_llm_broker_nodes_verify,
+    ensure_pending_fp_column as _fn_llm_broker_nodes_pending_fp,
+    DDL as _LLM_BROKER_NODES_DDL,
+    TABLE as _LLM_BROKER_NODES_TABLE,
+)
+def ensure_endpoints_column_migration() -> None:
+    from src.api import db_setup as ds
+    from src.kernel.session_manager import db, db_lock
+    from src.domains.runtime import llm_broker_settings as _s
+
+    conn = ds._migration_conn("runtime", default=db)
+    from src.kernel.owner_db import owner_lock
+    with (db_lock if conn is db else owner_lock("runtime")):
+        c = conn.cursor()
+        _s.ensure_endpoints_column(conn)
+        conn.commit()
+
+
+def verify_endpoints_column_migration() -> None:
+    from src.api import db_setup as ds
+    from src.kernel.session_manager import db, db_lock
+
+    conn = ds._migration_conn("runtime", default=db)
+    from src.kernel.owner_db import owner_lock
+    with (db_lock if conn is db else owner_lock("runtime")):
+        c = conn.cursor()
+        c.execute("PRAGMA table_info(grape_t_llm_broker_settings)")
+        cols = {r[1] for r in c.fetchall()}
+        if "allowed_endpoints" not in cols:
+            raise RuntimeError("202612240005 post_check 未收敛："
+                               "grape_t_llm_broker_settings.allowed_endpoints 缺列")
+
+
+register_migration(
+    version="202612240005",
+    name="llm-broker-settings-allowed-endpoints",
+    kind="safe",
+    domains=("runtime",),
+    fn=ensure_endpoints_column_migration,
+    post_check=verify_endpoints_column_migration,
+)
+
+register_migration(
+    version="202612250006",
+    name="llm-broker-nodes-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_llm_broker_nodes_ensure,
+    post_check=_post_llm_broker_nodes_verify,
+)
+_NEW_TABLES.append((_LLM_BROKER_NODES_TABLE, _LLM_BROKER_NODES_DDL))
+
+
+# ===== 节点表补 pending_fp_sha256 列（候选指纹：首报→管理台一键采纳）=====
+def ensure_node_pending_fp_column_migration() -> None:
+    from src.api import db_setup as ds
+    from src.kernel.session_manager import db, db_lock
+
+    conn = ds._migration_conn("runtime", default=db)
+    from src.kernel.owner_db import owner_lock
+    with (db_lock if conn is db else owner_lock("runtime")):
+        _fn_llm_broker_nodes_pending_fp(conn)
+        conn.commit()
+
+
+def verify_node_pending_fp_column_migration() -> None:
+    from src.api import db_setup as ds
+    from src.kernel.session_manager import db, db_lock
+
+    conn = ds._migration_conn("runtime", default=db)
+    from src.kernel.owner_db import owner_lock
+    with (db_lock if conn is db else owner_lock("runtime")):
+        c = conn.cursor()
+        from src.kernel import ddl_safety as _ddl_safety2
+        cols = set(_ddl_safety2.table_columns(c, _LLM_BROKER_NODES_TABLE))
+        if "pending_fp_sha256" not in cols:
+            raise RuntimeError(
+                "202612250007 post_check 未收敛："
+                f"{_LLM_BROKER_NODES_TABLE}.pending_fp_sha256 缺列")
+
+
+register_migration(
+    # 202612240006 早于建表迁移会打乱依赖顺序；202612250002 已由 dev #7901 notify
+    # preference 表占用，202612250003 已被并行分支（#3394 distributed_locks 迁移）
+    # 占用；dev 91c8f58463 又把 mgmt audit 列宽迁移登记到 202612250004/202612250005
+    # → 建表顺延取 202612250006，本列迁移再顺延取 202612250007（保持列迁移排在
+    # 建表之后）。
+    version="202612250007",
+    name="llm-broker-nodes-pending-fingerprint-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=ensure_node_pending_fp_column_migration,
+    post_check=verify_node_pending_fp_column_migration,
+)
 # ===== 存量组织场景补齐缺失的标准模板节点（202612210003）=====
 # 4 节点组织模板上线后，旧迁移 202611260001 只认「旧 3 节点 id+skill 完全相等」的
 # 场景；节点集合形状有漂移的 3 节点存量场景不会被它命中，节点数永久停在 3。
@@ -16214,3 +16376,24 @@ from src.domains.mgmt.migrations.notify_preferences_table import (  # noqa: E402
     MIGRATION as _M_NOTIFY_PREFERENCES,
 )
 register_migration(**_M_NOTIFY_PREFERENCES)
+
+from src.domains.mgmt.migrations.audit_sensitive_width import (  # noqa: E402
+    AuditOperatorWidthMigration,
+    AuditSensitiveWidthMigration,
+    migrate_audit_operator_width,
+    migrate_audit_sensitive_width,
+)
+register_migration(
+    version="202612250004",
+    name=AuditSensitiveWidthMigration.NAME,
+    kind="safe",
+    domains=("mgmt",),
+    fn=migrate_audit_sensitive_width,
+)
+register_migration(
+    version="202612250005",
+    name=AuditOperatorWidthMigration.NAME,
+    kind="safe",
+    domains=("mgmt",),
+    fn=migrate_audit_operator_width,
+)

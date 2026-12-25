@@ -6,7 +6,7 @@
 - 服务端换票 target 选择：external → 票面 base_url 指独立进程入口；
   embedded → 指本服务 server_url（既有行为不变）
 - scripts/grape-broker-run.py：可导入构建 app（挂同一 router + healthz）；
-  config 轮换池或 GRAPE_LLM_TOKEN_SECRET 二选一，两者都缺拒启（embedded keyring 回退跨进程不可用）
+  节点凭据（GRAPE_BROKER_NODE_ID + GRAPE_BROKER_NODE_SECRET）必备，缺拒启（ctr1 票已退役）
 """
 import os
 import subprocess
@@ -28,8 +28,8 @@ def test_broker_mode_default_and_variants(monkeypatch):
 
 def test_target_base_external_uses_url(monkeypatch):
     monkeypatch.setenv("GRAPE_LLM_BROKER_MODE", "external")
-    monkeypatch.setenv("GRAPE_LLM_BROKER_URL", "http://127.0.0.1:8095/")
-    assert lb.broker_target_base("https://g.example.com") == "http://127.0.0.1:8095/"
+    monkeypatch.setenv("GRAPE_LLM_BROKER_URL", "http://127.0.0.1:8085/")
+    assert lb.broker_target_base("https://g.example.com") == "http://127.0.0.1:8085/"
 
 
 def test_target_base_external_missing_url_is_empty_not_fallback(monkeypatch):
@@ -52,13 +52,15 @@ def test_server_side_swap_points_at_external_url(monkeypatch):
     """
     from src.domains.runtime.routes import runtime as rt
     from src.domains.runtime import llm_broker_settings as lbs
+    from src.domains.runtime import llm_broker_nodes as nodes
 
+    monkeypatch.setattr(nodes, "has_ready_node", lambda: True)  # 签票闸门已通过
     monkeypatch.setenv("GRAPE_LLM_BROKER", "on")
     monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "unit-secret")
     # 故意把 env 设成 embedded：证明「表是权威」（若代码又去看 env 会露馅）
     monkeypatch.setenv("GRAPE_LLM_BROKER_MODE", "embedded")
     lbs.ensure_table()
-    lbs.update_settings("external", "http://127.0.0.1:8095", "test")
+    lbs.update_settings("external", "http://127.0.0.1:8085", "test")
     rows = {}
 
     def _upsert(row_id, task_id, token_hash, backend_name, expires_at):
@@ -74,13 +76,13 @@ def test_server_side_swap_points_at_external_url(monkeypatch):
         assert rt._apply_broker_token_server_side(env, "task-X1", "hermes") is True
         # 入口按**任务自己的 server_url**派生（公网/私网/回环各自可达的地址），
         # 全局 broker_url 只在任务没带 server_url 时兜底——见 settings.resolve_target
-        assert env["_LLM_BASE_URL"] == "https://g.example.com/llm-gw/api/llm-proxy/t1/task-X1"
+        assert env["_LLM_BASE_URL"] == "https://g.example.com/llm-gw/api/llm-proxy/t1/task-X1/v1"
 
         # 任务没有 server_url → 回落全局入口
         env2 = {"_LLM_API_KEY": "sk-REAL", "_LLM_BASE_URL": "https://api.deepseek.com/v1"}
         assert rt._apply_broker_token_server_side(env2, "task-X2", "hermes") is True
         # 兜底入口 = origin + 前缀（broker_url 存 origin，前缀由 settings 拼）
-        assert env2["_LLM_BASE_URL"] == "http://127.0.0.1:8095/llm-gw/api/llm-proxy/t1/task-X2"
+        assert env2["_LLM_BASE_URL"] == "http://127.0.0.1:8085/llm-gw/api/llm-proxy/t1/task-X2/v1"
     finally:
         lbs.update_settings("embedded", "", "test-cleanup")
 
@@ -114,41 +116,36 @@ def test_broker_run_script_builds_app():
     assert "APP_OK" in out.stdout, out.stderr[-400:]
 
 
-def test_broker_run_script_requires_secret():
+def test_broker_run_script_requires_node_credentials():
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    env = {k: v for k, v in os.environ.items() if k != "GRAPE_LLM_TOKEN_SECRET"}
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GRAPE_BROKER_NODE_ID", "GRAPE_BROKER_NODE_SECRET",
+                        "GRAPE_BROKER_NODE_FINGERPRINT")}
     out = subprocess.run(
         [sys.executable, os.path.join(repo_root, "scripts", "grape-broker-run.py")],
         capture_output=True, text=True, timeout=60, env=env)
     assert out.returncode == 2, (out.returncode, out.stderr[-200:])
-    assert "GRAPE_LLM_TOKEN_SECRET" in out.stderr
+    assert "GRAPE_BROKER_NODE_ID" in out.stderr
 
 
-def test_broker_run_script_accepts_config_secret_pool(monkeypatch):
-    """独立数据面允许只配 security.json llm_broker 轮换池（无需 env 回退）。"""
+def test_broker_run_script_node_credential_guard(monkeypatch):
+    """节点凭据守卫（spec §C2）：缺 id/secret 拒起，两者齐备即通过。"""
     import importlib.util
-
-    from src.kernel import security_config as sc
 
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     spec = importlib.util.spec_from_file_location(
-        "grape_broker_run_secret_test", os.path.join(repo_root, "scripts", "grape-broker-run.py"))
+        "grape_broker_run_node_test", os.path.join(repo_root, "scripts", "grape-broker-run.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    monkeypatch.delenv("GRAPE_LLM_TOKEN_SECRET", raising=False)
-    monkeypatch.setattr(sc, "_load", lambda: {
-        "llm_broker": {"secret_keys": "bk1:" + "s" * 40, "kid_current": "bk1"}})
-    assert mod._secret_config_error() == ""
+    monkeypatch.delenv("GRAPE_BROKER_NODE_ID", raising=False)
+    monkeypatch.delenv("GRAPE_BROKER_NODE_SECRET", raising=False)
+    assert "GRAPE_BROKER_NODE_ID" in mod._node_credential_config_error()
 
-    monkeypatch.setattr(sc, "_load", lambda: {
-        "llm_broker": {"secret_keys": "bk1:" + "s" * 40}})
-    assert "kid_current" in mod._secret_config_error()
-
-    monkeypatch.setattr(sc, "_load", lambda: {})
-    assert "GRAPE_LLM_TOKEN_SECRET" in mod._secret_config_error()
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "x" * 40)
-    assert mod._secret_config_error() == ""
+    monkeypatch.setenv("GRAPE_BROKER_NODE_ID", "node-x")
+    assert "GRAPE_BROKER_NODE_SECRET" in mod._node_credential_config_error()
+    monkeypatch.setenv("GRAPE_BROKER_NODE_SECRET", "s" * 40)
+    assert mod._node_credential_config_error() == ""
 
 
 
@@ -171,3 +168,32 @@ def test_off_mode_keeps_real_key_direct(monkeypatch):
     assert env["_LLM_API_KEY"] == "sk-real-key", "off 不得改写 key"
     assert env["_LLM_BASE_URL"] == "https://upstream.example/v1", "off 不得改写 base"
     assert "GRAPE_LLM_BROKER_ENABLED" not in env
+
+
+def test_broker_run_forces_dataplane_role_and_external_mode(monkeypatch):
+    """启动入口强制注入角色/形态：部署 env 无需写 DATAPLANE / MODE。"""
+    import importlib.util
+    import sys
+    import types
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    spec = importlib.util.spec_from_file_location(
+        "grape_broker_run_force_test",
+        os.path.join(repo_root, "scripts", "grape-broker-run.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setenv("GRAPE_BROKER_NODE_ID", "node-x")
+    monkeypatch.setenv("GRAPE_BROKER_NODE_SECRET", "s" * 40)
+    monkeypatch.setenv("GRAPE_LLM_BROKER_MODE", "embedded")  # 错值也要被覆盖
+    monkeypatch.setenv("GRAPE_LLM_BROKER_DATAPLANE", "0")
+    monkeypatch.setattr(mod, "build_app", lambda: object())
+    ran = {}
+    stub = types.SimpleNamespace(run=lambda app, host, port, log_level: ran.update(
+        app=app, host=host, port=port))
+    monkeypatch.setitem(sys.modules, "uvicorn", stub)
+    monkeypatch.setenv("GRAPE_LLM_BROKER_CONTROL_URL", "http://127.0.0.1:38083")
+    assert mod.main() == 0
+    assert os.environ["GRAPE_LLM_BROKER_DATAPLANE"] == "1"
+    assert os.environ["GRAPE_LLM_BROKER_MODE"] == "external"
+    assert ran["host"] == "127.0.0.1" and ran["port"] == 8085

@@ -1,0 +1,49 @@
+# Issue #7152 verification (grape-skills working copy)
+
+## vod selftest
+[t_complete_body_marker]
+  PASS  body.issue_number 为整数 81
+  PASS  body.repository 为仓库全名
+  PASS  result_text 首部带 Issue #81
+  PASS  issue_summary 首部带 Issue #81
+  PASS  branch 随文本携带（契约外字段不外发）
+[t_complete_body_unbound]
+  PASS  取不到号写「未绑定 Issue」
+  PASS  未绑定时不发 issue_number 空串
+[t_contract_fields]
+  PASS  契约外字段被剔除
+  PASS  body 不含 branch 字段（CLI 会拒绝）
+[t_single_complete_call]
+  PASS  tasks complete 只调用一处（实际 1）
+[t_archive_status]
+  PASS  no_issue → no_issue_number
+  PASS  checkout_failed → branch_missing
+  PASS  target_branch_missing 原样兼容
+  PASS  无 reason 也不静默
+[t_git_archive_prep_failed]
+  PASS  归档前置失败 ok=false
+  PASS  归档前置失败带 reason
+[t_git_archive_push_failed]
+  PASS  push 失败不再 ok=true
+  PASS  push 失败 reason=push_failed
+[t_git_archive_credential_fallback]
+  PASS  push 失败后回落凭据成功
+  PASS  凭据只经 push 子进程 env 传递
+  PASS  凭据临时目录用后即删
+[t_bootstrap_codebase_candidate]
+  PASS  bare 候选含 ../../codebase
+[t_duplicate_excludes_completed]
+  PASS  completed 段不算重复
+  PASS  running 段仍算重复
+[t_generated_copies]
+  SKIP 共享库不在仓内，跳过生成副本比对
+
+SUMMARY 24/24 passed
+
+## sre pytest
+........................................................................ [ 86%]
+...........                                                              [100%]
+83 passed in 36.31s
+
+## py_compile
+all changed .py files compiled OK

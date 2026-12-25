@@ -145,48 +145,48 @@ def test_issue_writes_no_ticket_rows(monkeypatch):
 
 # ===== 阶段 3 c 方案（2026-12-16 spec C1/C3）=====
 
-async def test_ctrl_cache_ttl_hit_and_sent_ticket_fp(monkeypatch):
-    """C1 重铸（2026-12-17 QA CS4-06）：命中判据只有 TTL——单次性 ctrl 票指纹
-    天然互异，「新签票指纹当命中条件」恒假（缓存退化为每请求都打控制面）。
-    钉住：①TTL 内第二次 resolve 直接吃缓存（不发 HTTP）；②条目存的是实际
-    发出的那张票的指纹（诊断位）；③401/403 显式失效缓存。"""
+async def test_token_cache_ttl_hit_and_sent_ticket_fp(monkeypatch):
+    """凭据缓存命中判据只有 TTL（随机串票据形态多请求复用同一票据）：
+    ①TTL 内第二次 resolve 直接吃缓存（不发 HTTP）；②条目存实际票据指纹（诊断位）；
+    ③过期后 miss 重拉。"""
     import time as _time
+    import hashlib as _hashlib
     import httpx as _hx
     import src.domains.runtime.routes.llm_proxy as lp
-    from src.domains.runtime.routes import llm_broker_control as ctl
 
     lp._CTRL_CACHE.clear()
     monkeypatch.setattr(lp, "_dataplane_is_external", lambda: True)
     monkeypatch.setenv("GRAPE_LLM_BROKER_CONTROL_URL", "http://ctrl-c1")
-    monkeypatch.setattr(ctl, "issue_ctrl_ticket", lambda t: f"ctr1.{t}.99.sig")
 
     calls = {"n": 0}
 
     class _Resp:
         status_code = 200
         def json(self):
-            return {"ok": True, "_LLM_API_KEY": "sk-x", "_LLM_BASE_URL": "http://u"}
+            return {"ok": True, "task_id": "task-c1", "_LLM_API_KEY": "sk-x",
+                    "_LLM_BASE_URL": "http://u", "llm_cred_meta": {}}
 
     class _Client:
         def __init__(self, *a, **k): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *a): return False
-        async def get(self, *a, **k):
+        async def post(self, *a, **k):
             calls["n"] += 1
             return _Resp()
 
     monkeypatch.setattr(_hx, "AsyncClient", _Client)
-    out1 = await lp._resolve_task_llm_via_control_plane("task-c1")
+    out1 = await lp._resolve_token_via_control_plane("tok-c1")
     assert out1["_LLM_API_KEY"] == "sk-x" and calls["n"] == 1
-    # TTL 内第二次：吃缓存，不再打控制面（旧实现恒 miss 的缺陷钉面）
-    out2 = await lp._resolve_task_llm_via_control_plane("task-c1")
+    # TTL 内第二次：吃缓存，不再打控制面
+    out2 = await lp._resolve_token_via_control_plane("tok-c1")
     assert out2["_LLM_API_KEY"] == "sk-x" and calls["n"] == 1
-    # 条目带「实际发出的那张票」的指纹
-    hit = lp._CTRL_CACHE.get("task-c1")
-    assert hit[2] == ctl._ticket_fp("ctr1.task-c1.99.sig")
+    # 条目带实际票据指纹（sha256[:16]）
+    th = _hashlib.sha256(b"tok-c1").hexdigest()
+    hit = lp._CTRL_CACHE.get(th)
+    assert hit and hit[2] == th[:16]
     # 过期 → miss 重拉
-    lp._CTRL_CACHE["task-c1"] = (_time.time() - lp._CTRL_CACHE_TTL - 1,) + hit[1:]
-    await lp._resolve_task_llm_via_control_plane("task-c1")
+    lp._CTRL_CACHE[th] = (_time.time() - lp._CTRL_CACHE_TTL - 1,) + hit[1:]
+    await lp._resolve_token_via_control_plane("tok-c1")
     assert calls["n"] == 2
     lp._CTRL_CACHE.clear()
 
@@ -222,21 +222,3 @@ def test_revocations_module_roundtrip():
         # 清理共享库里的测试行（不残留给其他用例）
         rev.clear_task("task-r1")
     _ = _sdb  # session_manager 主库即本用例的落点（单库拓扑 route=local）
-
-
-def test_ctrl_secret_is_derived_from_single_authority(monkeypatch):
-    """同源守卫：控制面 ctrl 票签发密钥必须由 token.shared_secret() 单点派生。
-
-    数据面自签 ctrl 票与用户票据共用同一当前签发密钥（config 轮换池 kid_current >
-    env GRAPE_LLM_TOKEN_SECRET > 开发 keyring 派生）；两侧公式一旦漂移，数据面
-    自签的 ctrl 票恒验签失败（401 风暴，症状伪装成凭据故障）。本用例行为级钉住：
-    同一 env 下两函数派生结果逐字节一致。"""
-    from src.domains.runtime.agents.sandbox import token as tk
-    from src.domains.runtime.routes import llm_broker_control as ctrl
-
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "kx-local-qa-single-authority")
-    assert tk.shared_secret() == ctrl._ctrl_secret()
-
-    monkeypatch.delenv("GRAPE_LLM_TOKEN_SECRET", raising=False)
-    # 无 env 时走凭据签名钥派生路径——两侧仍须同派生（单点实现保证）
-    assert tk.shared_secret() == ctrl._ctrl_secret()

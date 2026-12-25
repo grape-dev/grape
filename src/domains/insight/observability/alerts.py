@@ -119,6 +119,17 @@ SEED_RULES: List[Dict[str, Any]] = [
         "description": "近 5 分钟有任务因云沙箱容量不足排队 >900s（只告警不判死，任务留在池中）；"
                        "持续出现说明 provider 容量缺口或泄漏沙箱，需扩容排查",
     },
+    # Issue #6924：声明容量 > 真实池容量——provider 声明 max_sandboxes 尚有余量，池侧
+    # 仍以 no_more_resource 拒绝建箱。数据源：sandbox_setup_retry.note_capacity_inconsistency
+    # 写入的审计条目 SANDBOX_CAPACITY_INCONSISTENT。修法是下调 max_sandboxes 或扩容。
+    {
+        "name": "sandbox_capacity_inconsistent", "kind": "metric", "level": "user",
+        "metric": "sandbox_capacity_inconsistent",
+        "comparator": "gt", "threshold": 0, "window_sec": SANDBOX_SETUP_WINDOW_SEC, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeSandboxCapacityInconsistent",
+        "description": "近 5 分钟 provider 声明 max_sandboxes 与实际池容量不一致（声明有余量却"
+                       "仍 no_more_resource），需核对 max_sandboxes 或扩容 CubeMaster 池",
+    },
     # Issue #6274 问题 3：coding 同段在途 PR 阻塞告警——同仓库存在「opened 且超过
     # GRAPE_SERIAL_PR_BLOCK_HOURS（默认 4h）未合入/未关闭」的 PR 即告警。值 = 阻塞 PR 数；
     # 开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 后超时不再计阻塞（指标归 0 → 自动 resolved）。
@@ -796,6 +807,19 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                     m.get("sandbox_resource_requeued", 0.0) + float(_rq or 0))
         except Exception as _e:
             log.warning(f"obs sandbox resource metrics skipped: {_e}")
+        # ②f Issue #6924：声明容量 > 真实池容量不一致（按仓库取和；查询失败只丢本项）。
+        try:
+            _ci_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
+            for (repo_key, _provider, _n) in \
+                    _rt_alerts.alerts_sandbox_capacity_inconsistent(_ci_cutoff):
+                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                              "_done": 0.0, "_bad": 0.0,
+                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m["sandbox_capacity_inconsistent"] = (
+                    m.get("sandbox_capacity_inconsistent", 0.0) + float(_n or 0))
+        except Exception as _e:
+            log.warning(f"obs sandbox capacity inconsistent metrics skipped: {_e}")
         # ③ 突变检测的两个相邻窗口（本窗口 / 上一窗口），同样 SQL 侧计数
         for repo_key, status, n0, n1 in _rt_alerts.alerts_task_mutation(mut0_cutoff, mut1_cutoff):
             m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,

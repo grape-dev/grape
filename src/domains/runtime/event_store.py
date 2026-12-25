@@ -38,12 +38,21 @@ from src.domains.runtime.agents.tasks_complete_check import (
 
 _EVENTS_COLUMNS_CACHE = None
 
+# Issue #2741 / #4553：命中这些终态的事件不再占用幂等键——同键可派生新键重派。
+# running / dispatched / queued / timeout 维持既有幂等语义。
+# A14 兼容：completed 默认不纳入可重派（保持旧调用方幂等语义）；仅 force=true 时放行。
 REPLAYABLE_EVENT_STATUSES = ("failed", "cancelled", "superseded")
+FORCE_REPLAYABLE_STATUSES = ("completed", "failed", "cancelled", "superseded")
 
 
-def is_replayable_status(status: str) -> bool:
-    """Issue #2741：终态事件是否允许同键重派（failed/cancelled/superseded）。"""
-    return str(status or "").strip() in REPLAYABLE_EVENT_STATUSES
+def is_replayable_status(status: str, *, force: bool = False) -> bool:
+    """Issue #2741 / #4553：终态事件是否允许同键重派。
+
+    ``force=False``（默认）：completed 不可重派，保持既有幂等兼容。
+    ``force=True``：completed 也可重派（显式重派语义）。
+    """
+    statuses = FORCE_REPLAYABLE_STATUSES if force else REPLAYABLE_EVENT_STATUSES
+    return str(status or "").strip() in statuses
 
 
 _LIKE_ESCAPE = "|"
@@ -407,10 +416,11 @@ def read_event_failure(repo_key: str, seq: int) -> dict:
 
 
 def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = "",
-                          allow_active: bool = False) -> bool:
+                          allow_active: bool = False, force: bool = False) -> bool:
     """Issue #2741：把旧事件标记为 superseded，并记录取代去向留痕。
 
-    - 默认仅在当前 status 为 failed / cancelled / superseded 时迁移，避免覆盖成功事件；
+    - 默认仅在当前 status 为终态（failed / cancelled / superseded；completed 仅 force=true 时）时迁移，避免覆盖成功事件；
+    - ``force=True``（A14 兼容）允许 completed 终态事件被标记 superseded；
     - ``allow_active=True``（Issue #7178）额外允许 running/dispatched/queued：同轮
       新派发需要取代仍在途的旧事件时，禁止两条 active 事件并存；
     - payload 写入 `superseded_by_seq` / `superseded_at` / `superseded_reason`；
@@ -427,7 +437,7 @@ def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = ""
             row = c.fetchone()
             if not row:
                 return False
-            if not is_replayable_status(row[0]) and not (
+            if not is_replayable_status(row[0], force=force) and not (
                     allow_active and str(row[0] or "") in A2A_ACTIVE_EVENT_STATUSES):
                 log.info(f"Event {seq}: status={row[0]} not replayable, skip superseded")
                 return False
@@ -3567,7 +3577,7 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                 c.execute("SELECT status, result FROM events WHERE seq=?", (seq,))
                 row = c.fetchone()
                 if row and row[0] in _TERMINAL and row[0] != status \
-                        and not (status == "superseded" and is_replayable_status(row[0])):
+                        and not (status == "superseded" and is_replayable_status(row[0], force=True)):
                     if (result or "").strip():
                         _cur = (row[1] or "").strip()
                         _late = result.strip()

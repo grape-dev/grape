@@ -2937,7 +2937,7 @@ def abort_active_takeover_for_task(task_id: str, *, reason: str = "task_cancelle
                         "target_event_seq": sess_ctx.get("event_seq"),
                     },
                 )
-                # S-3：除事件流外，再落 mgmt audit_logs（哈希链、180 天），便于安全审计按 session/task 检索。
+                # S-3：除事件流外，再落 mgmt audit_logs（哈希链、默认 90 天），便于安全审计按 session/task 检索。
                 from src.domains.mgmt.public import log_audit as _log_audit
                 _log_audit(
                     "takeover_aborted", user_id=0, operator_id=0,
