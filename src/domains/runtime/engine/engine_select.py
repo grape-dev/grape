@@ -1932,13 +1932,11 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
     return out
 
 _ENGINE_DETACH_SUGGESTED_SECONDS = 8 * 3600
-_ENGINE_DETACH_MAX_SECONDS = 30 * 24 * 3600
 
 
 def engine_detach_after_seconds() -> int:
     from src.kernel.config import env_int
     return env_int("ENGINE_DETACH_AFTER_SECONDS", 0, minimum=0,
-                   maximum=_ENGINE_DETACH_MAX_SECONDS,
                    why="失联引擎软归档阈值（秒）；0 表示禁用，建议 28800（8h）；"
                        "8h 建议值来源 docs/weekly-06/engine-binding-truth-sync-design.md")
 

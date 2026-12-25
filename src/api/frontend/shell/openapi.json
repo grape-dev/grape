@@ -12211,6 +12211,16 @@
               "default": "",
               "title": "Tag"
             }
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Include Archived"
+            }
           }
         ],
         "responses": {
@@ -12340,6 +12350,16 @@
               "type": "string",
               "default": "",
               "title": "Sandbox Type"
+            }
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Include Archived"
             }
           }
         ],
@@ -49614,6 +49634,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "035c1ddbe6cc1c3f4d729ae396c7404718554b04",
-  "x-generated-at": "2026-12-25T10:25:46.577756+00:00"
+  "x-source-commit": "8302fd0fad",
+  "x-generated-at": "2026-12-25T12:41:03.897619+00:00"
 }

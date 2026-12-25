@@ -44,6 +44,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync latest dev into #7991 branch",
-  "source_commit": "035c1ddbe6cc1c3f4d729ae396c7404718554b04"
+  "change_reason": "settings agent-runtimes and runtime-devices add optional include_archived query parameter",
+  "source_commit": "8302fd0fad"
 }

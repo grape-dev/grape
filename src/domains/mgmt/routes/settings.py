@@ -4122,9 +4122,10 @@ def _sb_cred_report_owner(cred_id: int, user) -> bool:
         return False
 
 
-_TPL_BINDING_ROWS_SQL = (
-    "SELECT provider_id, engine_type, template_id, status "
-    "FROM grape_t_engine_template_binding")
+def _tpl_binding_rows_sql(n: int) -> str:
+    return ("SELECT provider_id, engine_type, template_id, status "
+            "FROM grape_t_engine_template_binding WHERE template_id IN ("
+            + ",".join("?" * max(0, int(n))) + ")")
 
 
 def _tpl_provider_creds_sql(n: int) -> str:
@@ -4157,19 +4158,16 @@ def _template_engine_visibility(user: dict, is_admin: bool, is_cloud_worker: boo
         cinfo.get("owner_id", ""), cinfo.get("repo_key", ""), ()))
 
 
-def _build_template_bound_engines(rows: list, user: dict, is_admin: bool,
-                                  is_cloud_worker: bool, rt_cred_id) -> None:
+def _collect_template_binding_context(rows: list, user: dict, is_admin: bool,
+                                      is_cloud_worker: bool):
     from src.kernel.bulk_read import reader
-    from src.domains.runtime.engine.instances import (
-        canonical_engine_of_runtime, engine_display_name)
+    from src.domains.runtime.engine.instances import canonical_engine_of_runtime
     from src.domains.runtime.public import derive_runtime_health, parse_dt
     _tpl_provider_pids = sorted({
         str(r.get("provider_id")) for r in rows if r.get("provider_id")
     })
     if not _tpl_provider_pids:
-        for r in rows:
-            r["bound_engines"] = []
-        return
+        return None
     _tpl_prov_cred = _sb_provider_credential_ids(_tpl_provider_pids)
     _tpl_pid_cred = {
         str(pid): _sb_cred_id_int(_tpl_prov_cred.get(str(pid), 0))
@@ -4179,6 +4177,8 @@ def _build_template_bound_engines(rows: list, user: dict, is_admin: bool,
     for pid, cid in _tpl_pid_cred.items():
         if cid:
             _tpl_pid_creds.setdefault(pid, set()).add(cid)
+    _tpl_ids = sorted({r.get("id") for r in rows if r.get("id") is not None})
+    _bind_rows = []
     with reader() as c:
         c.execute(_tpl_provider_creds_sql(len(_tpl_provider_pids)),
                   tuple(_tpl_provider_pids))
@@ -4192,10 +4192,20 @@ def _build_template_bound_engines(rows: list, user: dict, is_admin: bool,
             _cid_i = _sb_cred_id_int(_cid0)
             if _cid_i:
                 _tpl_pid_creds.setdefault(str(_pid0), set()).add(_cid_i)
-        c.execute(_TPL_BINDING_ROWS_SQL)
-        _bind_rows = c.fetchall()
-    _cred_rows = _rt.read_all_any("template_engine_credential_rows")
-    _rt_rows = _rt.read_all_any("template_engine_runtime_rows")
+        if _tpl_ids:
+            c.execute(_tpl_binding_rows_sql(len(_tpl_ids)), tuple(_tpl_ids))
+            _bind_rows = c.fetchall() or []
+    _allowed_cred_ids = sorted({
+        int(cid) for creds in _tpl_pid_creds.values() for cid in creds
+    })
+    _binding_engine_names = sorted({
+        str(_et).strip() for _pid, _et, _tid, _bst in _bind_rows
+        if str(_et or "").strip()
+    })
+    _cred_rows = _rt.template_engine_credentials_by_ids(_allowed_cred_ids)
+    _rt_rows = (_rt.template_engine_runtimes_by_credentials(
+        _allowed_cred_ids, _binding_engine_names)
+        if _binding_engine_names else [])
     _tpl_cred_info = {}
     for r in _cred_rows:
         _tpl_cred_info[int(r[0])] = {
@@ -4230,13 +4240,32 @@ def _build_template_bound_engines(rows: list, user: dict, is_admin: bool,
             "last_seen_at": _rlast or "",
             "_ts": parse_dt(_rlast) or 0.0,
         })
-    _tpl_ids = set(r.get("id", 0) for r in rows)
+    _tpl_id_set = set(_tpl_ids)
     _bind_map = {}
     for _pid, _et, _tid, _bst in _bind_rows:
-        if _tid in _tpl_ids:
+        if _tid in _tpl_id_set:
             _bind_map.setdefault(_tid, []).append(
                 {"provider_id": str(_pid or ""), "engine_type": _et or "",
                  "status": _bst or ""})
+    return {
+        "pid_cred": _tpl_pid_cred,
+        "pid_creds": _tpl_pid_creds,
+        "cred_info": _tpl_cred_info,
+        "engine_rts": _tpl_engine_rts,
+        "bind_map": _bind_map,
+        "cred_visible": _cred_visible,
+    }
+
+
+def _build_bound_engine_summaries(rows: list, ctx: dict) -> None:
+    from src.domains.runtime.engine.instances import (
+        canonical_engine_of_runtime, engine_display_name)
+    _tpl_pid_cred = ctx["pid_cred"]
+    _tpl_pid_creds = ctx["pid_creds"]
+    _tpl_cred_info = ctx["cred_info"]
+    _tpl_engine_rts = ctx["engine_rts"]
+    _bind_map = ctx["bind_map"]
+    _cred_visible = ctx["cred_visible"]
     for r in rows:
         _tpl_pid = str(r.get("provider_id") or "")
         _allowed_creds = _tpl_pid_creds.get(_tpl_pid, set())
@@ -4274,6 +4303,18 @@ def _build_template_bound_engines(rows: list, user: dict, is_admin: bool,
                           ("offline" if _pick else "unbound")),
             })
         r["bound_engines"] = _summaries
+
+
+def _build_template_bound_engines(rows: list, user: dict, is_admin: bool,
+                                  is_cloud_worker: bool) -> None:
+    if not rows:
+        return
+    _ctx = _collect_template_binding_context(rows, user, is_admin, is_cloud_worker)
+    if _ctx is None:
+        for r in rows:
+            r["bound_engines"] = []
+        return
+    _build_bound_engine_summaries(rows, _ctx)
 
 
 @router.get("/sandbox-templates", operation_id="settings_sandbox_templates_list", summary="List sandbox templates")
@@ -4448,8 +4489,7 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
                 r["provider_name"] = _pc.get("provider_name", "")
                 r["scope"] = _pc.get("scope", "system")
                 r["provider_uid"] = _pc.get("provider_uid", "")
-        _build_template_bound_engines(rows, _user, _is_admin, _is_cloud_worker,
-                                       _rt_cred_id)
+        _build_template_bound_engines(rows, _user, _is_admin, _is_cloud_worker)
     from src.domains.mgmt.sandbox_template_model import apply_template_model as _apply_tpl_model
     rows = [_apply_tpl_model(r) for r in rows]
     for r in rows:

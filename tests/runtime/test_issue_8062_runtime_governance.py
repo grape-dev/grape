@@ -25,19 +25,20 @@ def _clean():
         c.execute("DELETE FROM grape_t_cloud_sandboxes WHERE id LIKE 't8062-%'")
         c.execute("DELETE FROM grape_t_runtime_credential_repos WHERE credential_id IN "
                   "(SELECT id FROM runtime_credentials WHERE name LIKE 't8062-%')")
+        c.execute("DELETE FROM grape_accounts WHERE username LIKE 't8062-%'")
         db.commit()
 
 
 def _cred(name, device, *, status="active", cred_type="worker", owner="t8062",
-          last_seen=None):
+          last_seen=None, scope="global", owner_id=""):
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO runtime_credentials (token_hash, name, device_name, scope, "
-            "owner_name, status, cred_type, platform, last_seen_at, credential_uid) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (hashlib.sha256(name.encode()).hexdigest(), name, device, "global", owner,
-             status, cred_type, "", last_seen or _ts(), f"uid-{name}"))
+            "owner_name, owner_id, status, cred_type, platform, last_seen_at, "
+            "credential_uid) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (hashlib.sha256(name.encode()).hexdigest(), name, device, scope, owner,
+             owner_id, status, cred_type, "", last_seen or _ts(), f"uid-{name}"))
         cid = int(c.lastrowid)
         db.commit()
         return cid
@@ -331,8 +332,11 @@ def test_duplicate_worker_credential_reuse_and_merge():
         assert res["deleted_repo_links"] == 1
         with db_lock:
             c = db.cursor()
-            c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?", (rid,))
-            assert c.fetchone()[0] == keeper
+            c.execute("SELECT credential_id, scope, owner_id FROM agent_runtimes WHERE id=?",
+                      (rid,))
+            kept_row = c.fetchone()
+            assert kept_row[0] == keeper
+            assert kept_row[1] == "global" and kept_row[2] == ""
             c.execute("SELECT status FROM runtime_credentials WHERE id=?", (dup,))
             assert c.fetchone() is None
             c.execute("SELECT status FROM runtime_credentials WHERE id=?", (sandbox,))
@@ -345,6 +349,45 @@ def test_duplicate_worker_credential_reuse_and_merge():
                       "(SELECT id FROM runtime_credentials WHERE name='t8062-host')")
             c.execute("DELETE FROM runtime_credentials WHERE name='t8062-host'")
             db.commit()
+
+
+def test_merge_duplicate_worker_credentials_owner_id_semantics():
+    from src.domains.runtime import public as rt_pub
+    _clean()
+    acct_id = "t8062-account-1"
+    uname = "t8062-merge-user"
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("INSERT OR REPLACE INTO grape_accounts (id, username) VALUES (?,?)",
+                      (acct_id, uname))
+            db.commit()
+        g_dup = _cred("t8062-g-dup", "t8062-g-dev", scope="global")
+        g_keep = _cred("t8062-g-keep", "t8062-g-dev", scope="global")
+        g_rid = _runtime(g_dup, "t8062-hermes-g")
+        _runtime(g_keep, "t8062-codex-g")
+        _runtime(g_keep, "t8062-opencode-g")
+        u_dup = _cred("t8062-u-dup", "t8062-u-dev", scope="user", owner=uname)
+        u_keep = _cred("t8062-u-keep", "t8062-u-dev", scope="user", owner=uname)
+        u_rid = _runtime(u_dup, "t8062-hermes-u")
+        _runtime(u_keep, "t8062-codex-u")
+        _runtime(u_keep, "t8062-opencode-u")
+
+        res = rt_pub.merge_duplicate_worker_credentials(dry_run=False)
+        assert res["duplicate_groups"] >= 2
+        assert res["deleted_credentials"] >= 2
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT credential_id, scope, owner_id FROM agent_runtimes WHERE id=?",
+                      (g_rid,))
+            grow = c.fetchone()
+            assert (int(grow[0]), grow[1], grow[2]) == (g_keep, "global", "")
+            c.execute("SELECT credential_id, scope, owner_id FROM agent_runtimes WHERE id=?",
+                      (u_rid,))
+            urow = c.fetchone()
+            assert (int(urow[0]), urow[1], str(urow[2])) == (u_keep, "user", acct_id)
+    finally:
+        _clean()
 
 
 def test_purge_terminal_sandboxes_covers_expired_kill_failed():
@@ -455,8 +498,6 @@ def test_new_raw_sql_translates_for_sqlite_and_mysql():
         "runtime_credential_register_device",
         "runtime_credentials_worker_active",
         "runtime_counts_by_credential",
-        "template_engine_credential_rows",
-        "template_engine_runtime_rows",
         "runtime_credential_merge_reassign",
         "runtime_credential_merge_drop_links",
         "runtime_credential_merge_drop_worker",
@@ -467,7 +508,7 @@ def test_new_raw_sql_translates_for_sqlite_and_mysql():
     sqls.extend([
         st._tpl_provider_creds_sql(2),
         st._tpl_provider_cfg_creds_sql(2),
-        st._TPL_BINDING_ROWS_SQL,
+        st._tpl_binding_rows_sql(2),
     ])
     for sql in sqls:
         translated = translate_sql(sql)

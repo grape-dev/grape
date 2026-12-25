@@ -2021,6 +2021,21 @@ def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
         from src.domains.runtime.public import parse_dt
         return parse_dt(value) or 0.0
 
+    def _credential_owner_id(scope: str, owner_id: str, owner_name: str) -> str:
+        if scope != "user":
+            return ""
+        _oid = str(owner_id or "").strip()
+        _uname = str(owner_name or "").strip()
+        if _uname:
+            try:
+                from src.domains.mgmt.public import account_id_by_username_first_any
+                _aid = account_id_by_username_first_any(_uname)
+                if _aid:
+                    return str(_aid)
+            except Exception as exc:
+                log.debug(f"merge_duplicate_worker_credentials owner_id resolve skipped: {exc}")
+        return _oid
+
     rows = read_all_any("runtime_credentials_worker_active")
     counts = {int(r[0]): int(r[1] or 0)
               for r in read_all_any("runtime_counts_by_credential")}
@@ -2043,6 +2058,7 @@ def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
         groups[(device, scope, str(r[4] or "").strip())].append({
             "id": cid, "name": r[1] or "", "device_name": r[2] or "",
             "scope": scope, "owner_name": r[4] or "",
+            "owner_id": (r[10] if len(r) > 10 else "") or "",
             "last_seen_at": r[8] or "", "credential_uid": r[9] or "",
             "runtime_count": counts.get(cid, 0),
         })
@@ -2062,7 +2078,11 @@ def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
         dropped = [it for it in ordered[1:]]
         plan.append({"device_name": key[0], "scope": key[1], "owner": key[2],
                      "keeper": keeper["id"], "dropped": [it["id"] for it in dropped],
-                     "keeper_name": keeper["name"], "runtimes": sum(
+                     "keeper_name": keeper["name"],
+                     "keeper_owner_id": _credential_owner_id(
+                         keeper["scope"], keeper.get("owner_id", ""),
+                         keeper.get("owner_name", "")),
+                     "runtimes": sum(
                          it["runtime_count"] for it in items)})
 
     out = {"dry_run": bool(dry_run), "groups": plan,
@@ -2080,14 +2100,14 @@ def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
             keeper_id = int(p["keeper"])
             keeper_row = next((it for it in rows if int(it[0]) == keeper_id), None)
             keeper_uid = str(keeper_row[9] or "") if keeper_row else ""
-            keeper_scope = str(keeper_row[3] or "") if keeper_row else ""
-            keeper_owner = str(keeper_row[4] or "") if keeper_row else ""
+            keeper_scope = str(keeper_row[3] or "").strip().lower() if keeper_row else ""
+            keeper_owner_id = str(p.get("keeper_owner_id") or "")
             group_deleted_credentials = 0
             group_deleted_repo_links = 0
             for did in dropped_ids:
                 cur = c.execute(
                     _any_sql("runtime_credential_merge_reassign"),
-                    (keeper_id, keeper_scope, keeper_owner, keeper_uid, int(did)))
+                    (keeper_id, keeper_scope, keeper_owner_id, keeper_uid, int(did)))
                 out["reassigned_runtimes"] += int(getattr(cur, "rowcount", 0) or 0)
                 cur = c.execute(_any_sql("runtime_credential_merge_drop_links"), (str(did),))
                 deleted_links = int(getattr(cur, "rowcount", 0) or 0)
@@ -3756,18 +3776,11 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_owner_name": "SELECT owner_name FROM runtime_credentials WHERE id=?",
     "runtime_credentials_worker_active": (
         "SELECT id, name, device_name, scope, owner_name, status, cred_type, platform, "
-        "last_seen_at, COALESCE(credential_uid,'') FROM runtime_credentials "
-        "WHERE status='active' ORDER BY id"),
+        "last_seen_at, COALESCE(credential_uid,''), COALESCE(owner_id,'') "
+        "FROM runtime_credentials WHERE status='active' ORDER BY id"),
     "runtime_counts_by_credential": (
         "SELECT credential_id, COUNT(*) FROM agent_runtimes "
         "WHERE credential_id IS NOT NULL AND credential_id > 0 GROUP BY credential_id"),
-    "template_engine_credential_rows": (
-        "SELECT id, name, device_name, status, cred_type, COALESCE(scope,''), "
-        "COALESCE(owner_name,''), COALESCE(owner_id,''), COALESCE(repo_key,'') "
-        "FROM runtime_credentials"),
-    "template_engine_runtime_rows": (
-        "SELECT id, name, credential_id, status, healthy, installed, last_seen_at, "
-        "detached_from_scenes_at FROM agent_runtimes"),
     "runtime_credential_merge_reassign": (
         "UPDATE agent_runtimes SET credential_id=?, scope=?, owner_id=?, "
         "credential_uid=? WHERE credential_id=?"),
@@ -4421,6 +4434,67 @@ def read_all_any(name: str, params: tuple = ()) -> list[Any]:
 
 def named_query_sql(name: str) -> str:
     return _any_sql(name)
+
+
+def template_engine_credentials_by_ids(credential_ids: list) -> list[tuple]:
+    ids = sorted({int(x) for x in (credential_ids or []) if x})
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT id, name, device_name, status, cred_type, COALESCE(scope,''), "
+            "COALESCE(owner_name,''), COALESCE(owner_id,''), COALESCE(repo_key,'') "
+            f"FROM runtime_credentials WHERE id IN ({ph})",
+            tuple(ids))
+        return list(c.fetchall() or [])
+
+
+def template_engine_runtimes_by_credentials(credential_ids: list,
+                                            engine_names: list | None = None) -> list[tuple]:
+    ids = sorted({int(x) for x in (credential_ids or []) if x})
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    where = [f"credential_id IN ({ph})"]
+    params: list = list(ids)
+    if engine_names is not None:
+        from src.domains.runtime.engine.descriptor import get_registry
+        from src.domains.runtime.engine.instances import normalize_engine_name
+        _reg = get_registry()
+        _tokens: set = set()
+        _prefixes: set = set()
+        for _name in engine_names:
+            _raw = str(_name or "").strip().lower()
+            if not _raw:
+                continue
+            _tokens.add(_raw)
+            _norm = str(normalize_engine_name(_raw) or _raw).strip().lower()
+            _tokens.add(_norm)
+            _canon = _reg.resolve(_norm.split(":", 1)[0]) or _norm.split(":", 1)[0]
+            if _canon:
+                _tokens.add(_canon)
+                _prefixes.add(_canon)
+                for _alias in (_reg.get(_canon) or {}).get("aliases") or []:
+                    _ak = str(_alias or "").strip().lower()
+                    if _ak:
+                        _tokens.add(_ak)
+                        _prefixes.add(_ak)
+        if not _tokens:
+            return []
+        _toks = sorted(_tokens)
+        _pfxs = sorted(_prefixes)
+        _clauses = ["LOWER(name) IN (" + ",".join("?" * len(_toks)) + ")"]
+        _clauses.extend(["LOWER(name) LIKE ?"] * len(_pfxs))
+        where.append("(" + " OR ".join(_clauses) + ")")
+        params.extend(_toks)
+        params.extend(f"{p}:%" for p in _pfxs)
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT id, name, credential_id, status, healthy, installed, last_seen_at, "
+            "detached_from_scenes_at FROM agent_runtimes WHERE " + " AND ".join(where),
+            tuple(params))
+        return list(c.fetchall() or [])
 
 
 def explain_named_query(name: str, params: tuple = ()) -> list[tuple]:
