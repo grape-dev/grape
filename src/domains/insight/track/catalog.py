@@ -4,9 +4,10 @@
 新增事件只改本文件 + 重启进程（会重新播种），不改表结构。
 
 每条都带 description（一句话说明用途，不含内网地址/设备名/用户正文），
-seed 时写入 grape_t_obs_track_event_catalog.description，并对已存在的老行回填同步——
-INSERT OR IGNORE 命中不了老行，光加文案不重启不更新也看不出变化。
+seed 时写入 grape_t_obs_track_event_catalog 全部字段，并对已存在的老行回填同步——
+INSERT OR IGNORE 命中不了老行，光加文案/扩展 props 不重启不更新也看不出变化。
 """
+import json
 import logging
 
 from . import ddl as _ddl
@@ -203,15 +204,16 @@ def seed(conn) -> int:
 
     未注册的事件在收数时只计数不入库——所以"忘了注册"是可观测的，而不是静默丢弃。
 
-    description 以本文件为准：新行随 INSERT 写入；老行（INSERT OR IGNORE 命中不了）
-    另跑一条 UPDATE 同步，值不同才写——改文案只需改本文件 + 重启，不必手改库。
+    目录以本文件为准：新行随 INSERT 写入；老行（INSERT OR IGNORE 命中不了）另跑一条
+    UPDATE 同步 schema_json / type / owner / status / since / description，值不同才写——
+    改目录（新增事件、扩展既有事件 props、改文案）只需改本文件 + 重启，不必手改库。
     """
     added = 0
     failed = 0
     for e in EVENT_CATALOG:
+        name = e["name"]
         schema_json = "{}"
         if e.get("props"):
-            import json
             schema_json = json.dumps(e["props"], ensure_ascii=False, sort_keys=True)
         desc = str(e.get("description") or "")
         try:
@@ -219,17 +221,25 @@ def seed(conn) -> int:
                 f"INSERT OR IGNORE INTO {_ddl.TABLE_CATALOG} "
                 "(name, type, owner, schema_json, status, since, description) "
                 "VALUES (?, ?, ?, ?, 'active', ?, ?)",
-                (e["name"], e["type"], OWNER, schema_json, CATALOG_VERSION, desc),
+                (name, e["type"], OWNER, schema_json, CATALOG_VERSION, desc),
             )
             added += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
             conn.execute(
-                f"UPDATE {_ddl.TABLE_CATALOG} SET description=? "
-                "WHERE name=? AND (description IS NULL OR description <> ?)",
-                (desc, e["name"], desc),
+                f"UPDATE {_ddl.TABLE_CATALOG} "
+                "SET type=?, owner=?, schema_json=?, status='active', since=?, description=? "
+                "WHERE name=? AND ("
+                "type IS NULL OR type <> ? OR "
+                "owner IS NULL OR owner <> ? OR "
+                "schema_json IS NULL OR schema_json <> ? OR "
+                "status IS NULL OR status <> 'active' OR "
+                "since IS NULL OR since <> ? OR "
+                "description IS NULL OR description <> ?)",
+                (e["type"], OWNER, schema_json, CATALOG_VERSION, desc, name,
+                 e["type"], OWNER, schema_json, CATALOG_VERSION, desc),
             )
-        except Exception as e:  # noqa: BLE001 - 播种失败不该阻断启动，但必须留痕
+        except Exception as exc:  # noqa: BLE001 - 播种失败不该阻断启动，但必须留痕
             failed += 1
-            log.warning(f"obs-track catalog: 播种事件 {e.get('name')} 失败: {e!r}")
+            log.warning(f"obs-track catalog: 播种事件 {name} 失败: {exc!r}")
     if failed:
         # 目录为空会让所有事件被判 unknown_event 整批拒收，静默失败会把故障藏起来
         log.warning(f"obs-track catalog: 播种失败 {failed} 条（成功新增 {added} 条）")
