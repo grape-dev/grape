@@ -42,11 +42,9 @@ from src.domains.mgmt.sandbox_templates import (  # noqa: E402
 )
 
 def is_write_repo_agent(agent_name: str) -> bool:
-    from src.domains.mgmt.user.repo_credential_guard import (
-        WRITE_REPO_AGENTS as _WRITE_REPO_AGENTS,
-    )
+    from src.domains.mgmt.user.repo_credential_guard import is_write_repo_agent as _impl
 
-    return str(agent_name or "") in _WRITE_REPO_AGENTS
+    return _impl(agent_name)
 
 
 def repo_credential_incomplete(repo_key: str) -> dict | None:

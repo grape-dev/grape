@@ -6,6 +6,7 @@ import os
 import uuid
 
 from src.kernel.config import CONFIG_DIR, log
+from src.kernel.agent_roles import DEPLOY_TARGET, to_role
 
 REASON_CODES = (
     "engine_missing",
@@ -574,7 +575,9 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
             last = nodes[-1] if isinstance(nodes[-1], dict) else {}
             _tokens = " ".join(str(last.get(k) or "").lower()
                                for k in ("id", "tag", "skill", "name"))
-            if "sre" in _tokens or "deploy" in _tokens:
+            if ("sre" in _tokens or "deploy" in _tokens
+                    or any(to_role(str(last.get(k) or "").strip().lower()) in DEPLOY_TARGET
+                           for k in ("id", "tag", "skill", "name"))):
                 _sre_keys = {str(last.get("id") or "").strip(),
                              str(last.get("tag") or "").strip(), "sre"}
                 _sre_keys.discard("")

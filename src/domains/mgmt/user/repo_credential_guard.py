@@ -1,11 +1,16 @@
 
 from fastapi import HTTPException
 
+from src.kernel.agent_roles import REPO_WRITERS, to_role
 from src.kernel.config import log
 
 REPO_CREDENTIAL_INCOMPLETE = "REPO_CREDENTIAL_INCOMPLETE"
 
 WRITE_REPO_AGENTS = frozenset({"coding", "sre"})
+
+
+def is_write_repo_agent(agent_name: str) -> bool:
+    return to_role(str(agent_name or "").strip().lower()) in REPO_WRITERS
 
 _MISSING_LABELS = {
     "webhook": "webhook",

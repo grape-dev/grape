@@ -3,6 +3,10 @@ from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
 from src.kernel.config import log, WORKSPACE_DIR, env_int
+from src.kernel.agent_roles import (
+    CONTEXT_CONSUMERS, ENTRY_ROLE, RELEASE_EVIDENCE, REVIEW_OWNERS,
+    role_to_legacy, to_role,
+)
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.kernel.log_dedupe import alert_once, alert_state
 try:
@@ -3580,15 +3584,21 @@ def resolve_merged_issue_id(payload: dict, repo_key: str = "",
 
 
 _STAGE_EVENT_AGENT_MAP = {
-    "issue_opened":        {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
-    "issue_comment":       {"vod": "vod", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "issue", "done": ""},
-    "issue_updated":       {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
-    "issue_labeled":       {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
-    "pull_request_opened": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
-    "pull_request_updated": {"vod": "issue", "issue": "issue", "coding": "qa", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
-    "pull_request_merged": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "sre", "sre": "sre", "pending_review": "", "done": ""},
-    "note_hook_pr":        {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
-    "pull_request_review": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
+    event_type: {
+        stage: (to_role(agent) if agent else "")
+        for stage, agent in row.items()
+    }
+    for event_type, row in {
+        "issue_opened":        {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
+        "issue_comment":       {"vod": "vod", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "issue", "done": ""},
+        "issue_updated":       {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
+        "issue_labeled":       {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
+        "pull_request_opened": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
+        "pull_request_updated": {"vod": "issue", "issue": "issue", "coding": "qa", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
+        "pull_request_merged": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "sre", "sre": "sre", "pending_review": "", "done": ""},
+        "note_hook_pr":        {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
+        "pull_request_review": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
+    }.items()
 }
 
 
@@ -3597,7 +3607,7 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
     from src.api.session_store import get_issue_stage_read
 
     if event_type == "issue_opened":
-        return "vod"
+        return role_to_legacy(ENTRY_ROLE)
 
     if event_type not in ISSUE_EVENT_TYPES and event_type not in PR_EVENT_TYPES:
         return default_agent
@@ -3613,7 +3623,7 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
     if not st:
         if event_type in _COMMENT_EVENT_TYPES and not _stage_read_failed:
             return ""
-        return "vod" if event_type in ISSUE_EVENT_TYPES else default_agent
+        return role_to_legacy(ENTRY_ROLE) if event_type in ISSUE_EVENT_TYPES else default_agent
     stage = st["stage"]
 
     from src.kernel.session_manager import db as _ck_db, db_lock as _ck_lock
@@ -3635,26 +3645,26 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
 
     if stage == "pending_review":
         _owner = (st.get("owner_agent") or "")
-        _review_owner_agents = ("vod", "issue", "coding", "qa", "sre")
+        _owner_role = to_role(_owner)
         if event_type == "note_hook_pr":
-            if _owner in _review_owner_agents:
+            if _owner_role in REVIEW_OWNERS:
                 _agent = _owner
             elif not _owner:
                 _agent = "qa"
             else:
                 _agent = ""
-        elif _agent and _owner in _review_owner_agents:
+        elif _agent and _owner_role in REVIEW_OWNERS:
             _agent = _owner
-        elif event_type in _COMMENT_EVENT_TYPES and _owner and _owner not in _review_owner_agents:
+        elif event_type in _COMMENT_EVENT_TYPES and _owner and _owner_role not in REVIEW_OWNERS:
             _agent = ""
 
     if event_type == "pull_request_merged" and _merged_release_pending(repo_key, issue_id, st):
-        if stage == "coding" and _agent == "coding":
-            _agent = "sre"
+        if stage == "coding" and to_role(_agent) == to_role("coding"):
+            _agent = to_role("sre")
             log.info(f"Pipeline: PR merged at coding stage + release pending "
                      f"→ route sre (issue={issue_id})")
         elif not _agent and stage == "pending_review":
-            _agent = "sre"
+            _agent = to_role("sre")
             log.info(f"Pipeline: PR merged + auto-closed issue still pending release "
                      f"→ route sre (issue={issue_id})")
 
@@ -3672,8 +3682,7 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
         except Exception as _sem_e:
             log.warning(f"Pipeline: comment semantic route failed issue={issue_id}: {_sem_e}")
 
-
-    return _agent
+    return role_to_legacy(to_role(_agent))
 
 
 def _merged_release_pending(repo_key: str, issue_id: str, stage_info: dict | None) -> bool:
@@ -5447,11 +5456,11 @@ def _stage_route(state):
                                                 pre_issue_id=state._pre_issue_id)
         if state.evt.get("_sre_merge_exempt"):
             state._scene_route_agent = state.agent_type
-            state.agent_type = "sre"
+            state.agent_type = role_to_legacy(RELEASE_EVIDENCE)
             log.info(f"Pipeline: sre exempt-after-close routing override "
                      f"'{state._scene_route_agent}' -> 'sre' (repo={state.repo_key})")
         log.info(f"Pipeline: routing result -> agent_type='{state.agent_type}'")
-    if (state.event_type == "pull_request_merged" and state.agent_type == "sre"
+    if (state.event_type == "pull_request_merged" and to_role(state.agent_type) == RELEASE_EVIDENCE
             and state.evt.get("_sre_exempt_reason") in ("sre_already_ran", "release_done")):
         log.info(f"Pipeline: merge replay for {state._pre_issue_id or ''} -> skip sre dispatch "
                  f"(reason={state.evt.get('_sre_exempt_reason')})")
@@ -5582,7 +5591,7 @@ def _stage_route(state):
         if state._rid2 and not get_issue_stage(state.repo_key, state._rid2):
             set_issue_stage(state.repo_key, state._rid2, "vod", "vod")
             log.info(f"Pipeline: issue_state init vod for {state._rid2}")
-    if state.event_type == "pull_request_merged" and state.agent_type == "sre":
+    if state.event_type == "pull_request_merged" and to_role(state.agent_type) == RELEASE_EVIDENCE:
         try:
             from src.domains.mgmt.public import get_repo_token_with_refresh
             state._sre_api_token = get_repo_token_with_refresh(state.repo_key) or ""
@@ -6597,7 +6606,7 @@ def _stage_dispatch_3(state):
             log.warning(f"Pipeline: dispatch detail build failed (Issue #5208): {_e5208}")
         if state._scene_missing:
             state._reason_offline = _scene_missing_failure_reason(state._issue_scene, state.agent_type, state.repo_key)
-        if state.event_type == "pull_request_merged" and state.agent_type == "sre":
+        if state.event_type == "pull_request_merged" and to_role(state.agent_type) == RELEASE_EVIDENCE:
             state._retry_scheduled = False
             try:
                 from src.domains.runtime.pr_merged_sre_retry import schedule_pr_merged_sre_retry
@@ -9251,7 +9260,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
             apply_attachment_prompt, materialize_attachments, parse_attachments,
         )
         _atts = parse_attachments(evt.get("attachments"))
-        if agent_type not in ("vod", "issue", "coding"):
+        if to_role(agent_type) not in CONTEXT_CONSUMERS:
             _atts = []
         if not _atts:
             from src.domains.runtime.issues_center import collect_task_attachments

@@ -11,6 +11,7 @@ from src.kernel.a2a_redispatch_fields import (
     STALE_FIELD,
 )
 from src.kernel.config import SKILLS_DIR, resolve_official_skill_path
+from src.kernel.agent_roles import CONTEXT_CONSUMERS, to_role
 from src.kernel.issue_ident import native_issue_number
 from src.kernel.ports import engines as _engines
 from src.kernel.ports import tokens as _tokens
@@ -1089,7 +1090,7 @@ def _is_comment_auto_attachment(name: str) -> bool:
 def _collect_comment_files_for_injection(repo_key: str, owner: str, repo: str, issue_num: str,
                                          agent_type: str) -> str:
     import time as _time
-    if agent_type not in ("vod", "issue", "coding"):
+    if to_role(agent_type) not in CONTEXT_CONSUMERS:
         return ""
     if not repo_key or not str(issue_num or "").strip():
         return ""
@@ -1155,7 +1156,7 @@ def _attachment_url_suffix(att) -> str:
 
 
 def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_id=0, evt=None):
-    if agent_type not in ("vod", "issue", "coding"):
+    if to_role(agent_type) not in CONTEXT_CONSUMERS:
         return
 
     if not repo_key or not issue_id:
