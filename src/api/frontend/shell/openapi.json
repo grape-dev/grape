@@ -31923,6 +31923,110 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/orgs/{org_id}/personal-owner": {
+      "get": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Get personal space owner status",
+        "operationId": "orgs_personal_owner_get",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      }
+    },
+    "/api/orgs/{org_id}/personal-owner/restore": {
+      "post": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Restore personal space owner",
+        "operationId": "orgs_personal_owner_restore",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      }
+    },
     "/api/orgs/{org_id}/provision": {
       "get": {
         "tags": [
@@ -48969,6 +49073,8 @@
       "/api/obs/sandbox-resource",
       "/api/obs/sandbox-setup",
       "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
+      "/api/orgs/{org_id}/personal-owner",
+      "/api/orgs/{org_id}/personal-owner/restore",
       "/api/orgs/{org_id}/provision/upgrade",
       "/api/orgs/{org_id}/transfer-owner",
       "/api/plugin-market/convert",
@@ -49227,7 +49333,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 511,
+  "x-endpoint-count": 513,
   "x-groups": [
     "a2a",
     "agents",
@@ -49269,6 +49375,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "7a4e11c429",
-  "x-generated-at": "2026-12-25T01:16:45.030533+00:00"
+  "x-source-commit": "fc642c05dd",
+  "x-generated-at": "2026-12-25T01:21:45.823371+00:00"
 }
