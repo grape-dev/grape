@@ -19,7 +19,6 @@
 
 模块只依赖标准库，避免给场景路由带额外的 DB/异步框架依赖。
 """
-import os
 import threading
 import time
 import uuid
@@ -37,23 +36,14 @@ from concurrent.futures import ThreadPoolExecutor
 #
 # 需要测量才能定的仍是同一件事：<undecided: 需要单次 LLM 生成耗时分布（P50/P95）、
 # 并发提交速率与 LLM 网关限流阈值实测>。
-def _env_number(name: str) -> "float | None":
-    """读非负数值配置；缺省/非法一律返回 None（= 未配置，走保守语义）。"""
-    raw = str(os.environ.get(name, "")).strip()
-    if not raw:
-        return None
-    try:
-        value = float(raw)
-    except ValueError:
-        return None
-    return value if value >= 0 else None
+from src.domains.mgmt.env_knobs import non_negative_int, non_negative_number
 
-
-JOB_TTL_SECONDS: "float | None" = _env_number("GRAPE_SCENE_AI_JOB_TTL_SECONDS")
-JOB_MAX_ENTRIES: "int | None" = None if (v := _env_number("GRAPE_SCENE_AI_JOB_MAX_ENTRIES")) is None else int(v)
-JOB_MAX_RUNNING: "int | None" = None if (v := _env_number("GRAPE_SCENE_AI_JOB_MAX_RUNNING")) is None else max(1, int(v))
-JOB_MAX_PENDING: "int | None" = None if (v := _env_number("GRAPE_SCENE_AI_JOB_MAX_PENDING")) is None else int(v)
-ERROR_MAX_CHARS: "int | None" = None if (v := _env_number("GRAPE_SCENE_AI_ERROR_MAX_CHARS")) is None else int(v)
+JOB_TTL_SECONDS: "float | None" = non_negative_number("GRAPE_SCENE_AI_JOB_TTL_SECONDS")
+JOB_MAX_ENTRIES: "int | None" = non_negative_int("GRAPE_SCENE_AI_JOB_MAX_ENTRIES")
+_RUNNING_RAW: "int | None" = non_negative_int("GRAPE_SCENE_AI_JOB_MAX_RUNNING")
+JOB_MAX_RUNNING: "int | None" = None if _RUNNING_RAW is None else max(1, _RUNNING_RAW)
+JOB_MAX_PENDING: "int | None" = non_negative_int("GRAPE_SCENE_AI_JOB_MAX_PENDING")
+ERROR_MAX_CHARS: "int | None" = non_negative_int("GRAPE_SCENE_AI_ERROR_MAX_CHARS")
 
 
 def _running_limit() -> int:

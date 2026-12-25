@@ -31,6 +31,7 @@ from src.domains.runtime import public as _rt_scenes
 # Issue #4169：上游错误统一分流（404/401/403/502 语义对齐 repos.py，兜底 502 不回吐上游原文）
 from src.domains.mgmt.routes import _vcs_error_map
 from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
+from src.domains.mgmt import env_knobs
 
 router = APIRouter(prefix="/api/scenes", tags=["scenes"])
 #: 新增的 Loop 个人仓库相关端点定位为前端 UI 内部通道（QA A2/PR #4659）：
@@ -4908,20 +4909,9 @@ class CopySceneToPersonalRequest(BaseModel):
 #   GRAPE_PERSONAL_LOOP_NAME_MAX      未配置 → 不截断（源标识原样保留，唯一性由后缀/唯一索引兜底）
 #   GRAPE_PERSONAL_LOOP_NAME_TRY_MAX  未配置 → 不试确定性后缀，直接给随机后缀
 # 待测量：<undecided: 需要线上个人 Loop 标识长度分布与同名复制次数分布实测>
-def _env_optional_int(name: str) -> "int | None":
-    """读非负整数配置；缺省/非法返回 None（= 未配置）。"""
-    raw = str(os.environ.get(name, "")).strip()
-    if not raw:
-        return None
-    try:
-        value = int(raw)
-    except ValueError:
-        return None
-    return value if value >= 0 else None
-
-
-PERSONAL_LOOP_NAME_MAX: "int | None" = _env_optional_int("GRAPE_PERSONAL_LOOP_NAME_MAX")
-PERSONAL_LOOP_NAME_TRY_MAX: "int | None" = _env_optional_int("GRAPE_PERSONAL_LOOP_NAME_TRY_MAX")
+PERSONAL_LOOP_NAME_MAX: "int | None" = env_knobs.non_negative_int("GRAPE_PERSONAL_LOOP_NAME_MAX")
+PERSONAL_LOOP_NAME_TRY_MAX: "int | None" = env_knobs.non_negative_int(
+    "GRAPE_PERSONAL_LOOP_NAME_TRY_MAX")
 
 
 def _personal_scene_names(user_id: str) -> set[str]:
@@ -4991,6 +4981,30 @@ def _loop_source_meta(scene_id: str, repo_key: str) -> "tuple[str, int]":
     return "", 0
 
 
+def _may_copy_skill(scope: str, owner_id: str, repo_key: str, uid: str,
+                    user: dict) -> bool:
+    """调用者是否有权把该来源技能复制进自己的个人技能仓库（A9）。
+
+    与技能写入口 `skills._require_skill_write_access` 同一口径：
+    - `user`：只有本人；
+    - `repo`：源仓库就是本次来源仓库（调用方已通过 check_repo_access）→ 允许；
+      跨仓库引用则再校验对那个仓库的读权限，失败即拒绝；
+    - 其它 / 未知 scope：拒绝（fail-closed）。
+    """
+    if scope == "user":
+        return owner_id == uid
+    if scope == "repo":
+        if not owner_id or owner_id == repo_key:
+            return True
+        from src.api.deps import check_repo_access
+        try:
+            check_repo_access(user, owner_id)
+        except Exception:  # noqa: BLE001 - 无权限或校验异常一律拒绝复制
+            return False
+        return True
+    return False
+
+
 def _loop_copy_skills(nodes: list, repo_key: str, uid: str, user: dict,
                       copy_skills: bool) -> dict:
     """按技能来源把节点技能复制成个人技能，返回分类结果并就地回写 node.skill_id。
@@ -5013,15 +5027,23 @@ def _loop_copy_skills(nodes: list, repo_key: str, uid: str, user: dict,
             resolved = resolve_skill_id(name, repo_key=repo_key, user_id=uid, allow_user=True)
             row = get_skill_by_id(resolved) if resolved else None
         scope = str((row or {}).get("scope") or "")
+        owner_id = str((row or {}).get("owner_id") or "")
         if scope == "official":
             if row:
                 node["skill_id"] = int(row.get("id") or 0)
             out["official"].append(name)
             continue
-        if scope == "user" and str((row or {}).get("owner_id") or "") == uid:
+        if scope == "user" and owner_id == uid:
             if row:
                 node["skill_id"] = int(row.get("id") or 0)
             out["skipped"].append(name)
+            continue
+        if row and not _may_copy_skill(scope, owner_id, repo_key, uid, user):
+            # A9（Gate 2）：他人的个人技能、或调用者无权读取的仓库技能，不得整包复制进
+            # 自己的个人技能仓库。剥离 id 保持按名引用（应用后落 skill_pending），
+            # 与 `_require_skill_write_access` 的归属口径一致。
+            node["skill_id"] = 0
+            out["failed"].append({"skill": name, "reason": "no_access"})
             continue
         if not row or not copy_skills:
             # 内置包 / 未登记技能 / 明确不复制：保持按名引用
