@@ -8,6 +8,7 @@ import time
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
 from pydantic import BaseModel, ConfigDict, Field
 from src.kernel.config import log, WORKSPACE_DIR
+from src.kernel.db_lock_metrics import LockAcquireTimeout
 from src.domains.mgmt.user import db as user_db
 from src.domains.mgmt.user.repo_manager import (
     fetch_repos_with_role, setup_webhook, find_existing_webhook, create_repo,
@@ -718,6 +719,8 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             })
             managed_org_display.setdefault(_rk, _row["org_id"])
             managed_org_name_display.setdefault(_rk, _row["org_name"])
+    except LockAcquireTimeout:
+        raise
     except Exception as e:  # noqa: BLE001 - 兜底分支必须显式 fail-closed
         log.warning(f"_filter_repos managed lookup failed, failing closed: {e}")
         for r in user_db.get_all_managed_repos():
@@ -851,6 +854,8 @@ def _member_org_ids(user_id) -> set:
         with cursor_for("mgmt") as _c2:
             _c2.execute("SELECT org_id FROM org_member WHERE user_id=?", (str(user_id),))
             return {str(_row[0]) for _row in _c2.fetchall()}
+    except LockAcquireTimeout:
+        raise
     except Exception as exc:  # noqa: BLE001 - 组织成员查询失败只降级（不跨租户），但必须留痕
         # 失败时下面的 org_id/org_name/is_org_repo 会被置空（前端组织徽标/置顶消失），
         # 隔离判定仍按原始 org_id 生效，所以不构成越权；此前静默吞错，排障无痕。

@@ -63,6 +63,12 @@ def _p95(values: List[float]) -> Optional[float]:
     idx = max(0, min(len(vs) - 1, int(round(0.95 * (len(vs) - 1)))))
     return round(vs[idx], 1)
 
+def _raise_lock_timeout(exc: BaseException) -> None:
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
+    if isinstance(exc, LockAcquireTimeout):
+        raise exc
+
+
 def is_personal_scope(org_id: str) -> bool:
     """组织上下文是否按「个人空间」口径 —— 本页仓库/设备两条可见性共用这一个判据。
 
@@ -77,6 +83,7 @@ def is_personal_scope(org_id: str) -> bool:
         from src.domains.mgmt.public import is_org_personal
         return bool(is_org_personal(_org))
     except Exception as e:  # noqa: BLE001
+        _raise_lock_timeout(e)
         log.warning(f"obs is_personal_scope({_org!r}) failed, fall back to team scope: {e}")
         return False
 
@@ -93,30 +100,49 @@ def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
     try:
         from src.domains.mgmt.public import get_user_repos
         from src.domains.mgmt.public import _filter_repos     # 口径同源，勿另写一套
+        from src.domains.mgmt.public import org_managed_repos
+        from src.domains.mgmt.public import list_owned_managed_repos
     except Exception:
         return []
     org_id = str(user.get("org_id") or "")
     # 个人/团队口径集中一处（仓库维度与设备维度共用，防止两条可见性分叉）
     _is_personal = is_personal_scope(org_id)
     _filt_org = 0 if _is_personal else org_id
+    keys: set[str] = set()
+    _managed_fallback = True
     try:
-        cached = get_user_repos(uid)
-        if not cached:
-            rows = []
+        cached = get_user_repos(uid) or []
+    except Exception as e:
+        _raise_lock_timeout(e)
+        log.warning(f"obs visible_repo_keys cache read failed user={uid}: {e}")
+        cached = []
+    if cached:
+        if _is_personal:
+            keys |= {str((r or {}).get("repo_key") or "") for r in cached}
         else:
-            rows = _filter_repos(uid, cached, org_id=_filt_org)
-    except Exception:
-        rows = []
-    keys = {(r or {}).get("repo_key") or "" for r in rows}
+            try:
+                rows = _filter_repos(uid, cached, org_id=_filt_org)
+                keys |= {str((r or {}).get("repo_key") or "") for r in rows}
+                _managed_fallback = False
+            except Exception as e:
+                _raise_lock_timeout(e)
+                log.warning(f"obs visible_repo_keys org filter failed user={uid}: {e}")
     # user_repos 是同步缓存：本人名下已托管但没进缓存的仓库，用托管关系兜底，
     # 否则这些仓库上的告警/可观测数据对本人永远不可见（repo 视图直接 404）。
+    if _managed_fallback:
+        try:
+            _scope_org = "" if _is_personal else org_id
+            keys |= {str((r or {}).get("repo_key") or "") for r in org_managed_repos(uid, _scope_org)}
+        except Exception as e:
+            _raise_lock_timeout(e)
+            log.warning(f"obs visible_repo_keys org managed fallback failed user={uid}: {e}")
     if _is_personal:
         try:
-            from src.domains.mgmt.public import list_owned_managed_repos
             _names = [user.get("username") or "", user.get("gitcode_id") or ""]
             keys |= set(list_owned_managed_repos([n for n in _names if n]))
-        except Exception as e:  # noqa: BLE001
-            _ = e
+        except Exception as e:
+            _raise_lock_timeout(e)
+            log.warning(f"obs visible_repo_keys owned fallback failed user={uid}: {e}")
     return sorted({k for k in keys if k})
 
 def _scope_keys(user: Dict[str, Any], repo: str) -> List[str]:

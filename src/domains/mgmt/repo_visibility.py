@@ -12,6 +12,7 @@ fail-closed：返回空集/False，不因一次读异常把别组织仓库放进
 from __future__ import annotations
 
 from src.kernel.config import log
+from src.kernel.db_lock_metrics import LockAcquireTimeout
 
 
 def _mgmt_cursor():
@@ -29,6 +30,8 @@ def member_org_ids(user_id) -> set[str]:
         with _mgmt_cursor() as c:
             c.execute("SELECT org_id FROM org_member WHERE user_id=?", (uid,))
             return {str(r[0]) for r in c.fetchall() if r and r[0]}
+    except LockAcquireTimeout:
+        raise
     except Exception as exc:  # noqa: BLE001 - 成员判定失败不得放行
         log.warning(f"repo_visibility: org member lookup failed for user {uid}: {exc}")
         return set()
@@ -63,6 +66,8 @@ def org_managed_repos(user_id, org_id: str = "") -> list[dict]:
         with _mgmt_cursor() as c:
             c.execute(sql, tuple(params))
             rows = c.fetchall()
+    except LockAcquireTimeout:
+        raise
     except Exception as exc:  # noqa: BLE001 - 列表失败按空集（不越权）
         log.warning(f"repo_visibility: org managed repos lookup failed for user {uid}: {exc}")
         return []
@@ -115,6 +120,8 @@ def repo_readable_by_membership(user_id, repo_key: str) -> bool:
         with _mgmt_cursor() as c:
             c.execute(sql, (uid, *folded))
             return bool(c.fetchone())
+    except LockAcquireTimeout:
+        raise
     except Exception as exc:  # noqa: BLE001 - 判定失败 fail-closed
         log.warning(f"repo_visibility: membership read check failed ({repo_key}): {exc}")
         return False
@@ -143,6 +150,8 @@ def has_user_repo_relation(user_id, repo_key: str) -> bool:
         with _mgmt_cursor() as c:
             c.execute(sql, (uid, *folded))
             return bool(c.fetchone())
+    except LockAcquireTimeout:
+        raise
     except Exception as exc:  # noqa: BLE001 - 判定失败 fail-closed
         log.warning(f"repo_visibility: user_repos relation check failed ({repo_key}): {exc}")
         return False
@@ -158,6 +167,8 @@ def visible_repo_keys(user_id, org_id: str = "") -> list[str]:
         from src.domains.mgmt.user.db import get_user_repos
 
         keys |= {str(r.get("repo_key") or "") for r in (get_user_repos(uid) or [])}
+    except LockAcquireTimeout:
+        raise
     except Exception as exc:  # noqa: BLE001 - 缓存读失败只降级为组织集合
         log.warning(f"repo_visibility: user_repos cache read failed for user {uid}: {exc}")
     keys |= {r["repo_key"] for r in org_managed_repos(uid, org_id)}
