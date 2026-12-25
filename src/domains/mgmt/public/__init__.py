@@ -4639,7 +4639,7 @@ def sandbox_provider_scope(provider_id: str, cursor=None) -> str:
     try:
         info = credential_scope_owner(int(cid))
     except Exception as _e:  # noqa: BLE001
-        log.debug(f"sandbox provider scope lookup failed provider={provider_id}: {_e}")
+        log.warning(f"sandbox provider scope lookup failed provider={provider_id}: {_e}")
         return "global"
     return str((info or ("",))[0] or "").strip().lower() or "global"
 
@@ -4665,10 +4665,8 @@ def sandbox_template_tombstone_ids(provider_id: str) -> set[str]:
 
 
 def _exec_ignore(c, table: str, cols: str, args) -> int:
-    from src.kernel.mysql_compat import get_db_backend
-    verb = "INSERT IGNORE" if get_db_backend() == "mysql" else "INSERT OR IGNORE"
     ph = ",".join("?" * len(args))
-    c.execute(f"{verb} INTO {table} ({cols}) VALUES ({ph})", args)
+    c.execute(f"{_ignore_verb()} INTO {table} ({cols}) VALUES ({ph})", args)
     return int(c.rowcount or 0)
 
 
@@ -5277,6 +5275,41 @@ def disable_sandbox_template_bindings(provider_id: str, template_db_id, now_iso:
         return int(c.rowcount or 0)
 
 
+def enqueue_sandbox_template_probe_job(cursor, provider_id: str, template_db_id,
+                                       template_ref: str, created_by: str, now: str,
+                                       *, skip_terminal_failed: bool = False) -> dict:
+    """在既有写事务内入队一条 probe job，统一 active/失败终态/并发门/去重口径。
+
+    返回 ``{"job_id", "inserted", "status"}``；``status`` 为
+    queued/reused/skipped_failed/conflict。并发门满时原样抛出 429。
+    """
+    from src.domains.mgmt.admin import global_workers_probe as _gp
+    from src.kernel.sandbox_uid import new_row_uid
+
+    if skip_terminal_failed:
+        cursor.execute(
+            "SELECT status FROM grape_t_sandbox_worker_jobs "
+            "WHERE provider_id=? AND template_db_id=? AND job_type='probe' "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (provider_id, template_db_id))
+        _latest = cursor.fetchone()
+        if _latest and str(_latest[0] or "").lower() in ("dead_letter", "failed"):
+            return {"job_id": "", "inserted": 0, "status": "skipped_failed"}
+    active = _gp._probe_active_job_id(cursor, provider_id, template_db_id)
+    if active:
+        return {"job_id": active, "inserted": 0, "status": "reused"}
+    _gp._probe_concurrency_guard(cursor, provider_id)
+    job_id = new_row_uid()
+    inserted = _gp._insert_probe_job_if_absent(
+        cursor, job_id, provider_id, template_db_id, template_ref,
+        str(created_by or "")[:64], now, "worker")
+    if int(inserted or 0) > 0:
+        return {"job_id": job_id, "inserted": 1, "status": "queued"}
+    active = _gp._probe_active_job_id(cursor, provider_id, template_db_id)
+    if active:
+        return {"job_id": active, "inserted": 0, "status": "reused"}
+    return {"job_id": "", "inserted": 0, "status": "conflict"}
+
+
 def schedule_sandbox_template_probe_jobs(provider_id: str, *, scope: str | None = None,
                                          created_by: str = "template-probe-scheduler") -> dict:
     """服务端自动排程 Probe job：pending/stale/failed 的已发布启用模板。
@@ -5285,8 +5318,6 @@ def schedule_sandbox_template_probe_jobs(provider_id: str, *, scope: str | None 
     体系的容量门、并发门、去重与失败次数上限：最近一次 probe job 已终态失败/
     死信的模板不再自动重排，由用户面 Probe 入口显式触发。
     """
-    from datetime import datetime, timezone
-    from src.kernel.sandbox_uid import new_row_uid
     from src.domains.mgmt.admin import global_workers_probe as _gp
 
     pid = str(provider_id or "").strip()
@@ -5315,33 +5346,25 @@ def schedule_sandbox_template_probe_jobs(provider_id: str, *, scope: str | None 
     try:
         _gp._probe_capacity_admission(pid)
     except Exception as _cap_err:  # noqa: BLE001 - 容量不足/读取失败都不阻断已有排程判定
-        log.info(f"template probe auto schedule skipped provider={pid}: {_cap_err}")
+        log.warning(f"template probe auto schedule skipped provider={pid}: {_cap_err}")
         return {"scheduled": 0, "job_ids": [], "skipped": "capacity"}
     scheduled: list[str] = []
-    for tpl_db_id, tpl_ref in candidates:
-        try:
-            with db_registry.cursor_for("mgmt", write=True) as c:
-                c.execute("SELECT status FROM grape_t_sandbox_worker_jobs "
-                          "WHERE provider_id=? AND template_db_id=? AND job_type='probe' "
-                          "ORDER BY created_at DESC, id DESC LIMIT 1", (pid, tpl_db_id))
-                _latest = c.fetchone()
-                if _latest and str(_latest[0] or "").lower() in ("dead_letter", "failed"):
-                    continue
-                if _gp._probe_active_job_id(c, pid, tpl_db_id):
-                    continue
-                _gp._probe_concurrency_guard(c, pid)
-                job_id = new_row_uid()
-                now = datetime.now(timezone.utc).isoformat()
-                inserted = _gp._insert_probe_job_if_absent(
-                    c, job_id, pid, tpl_db_id, tpl_ref,
-                    str(created_by or "template-probe-scheduler")[:64], now, "worker")
-                if int(inserted or 0) > 0:
-                    scheduled.append(job_id)
-                else:
-                    break
-        except Exception as _e:  # noqa: BLE001 - 并发门/容量门满即停止，下轮再推进
-            log.info(f"template probe auto schedule stopped provider={pid}: {_e}")
-            break
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        for tpl_db_id, tpl_ref in candidates:
+            try:
+                res = enqueue_sandbox_template_probe_job(
+                    c, pid, tpl_db_id, tpl_ref,
+                    str(created_by or "template-probe-scheduler")[:64],
+                    datetime.now(timezone.utc).isoformat(), skip_terminal_failed=True)
+            except Exception as _e:  # noqa: BLE001 - 并发门满/写失败即停止，下轮再推进
+                log.warning(f"template probe auto schedule stopped provider={pid}: {_e}")
+                break
+            if res["status"] == "queued":
+                scheduled.append(res["job_id"])
+            elif res["status"] in ("reused", "skipped_failed"):
+                continue
+            else:
+                break
     if scheduled:
         log.info(f"template probe auto scheduled provider={pid} jobs={len(scheduled)}")
     return {"scheduled": len(scheduled), "job_ids": scheduled, "skipped": ""}
@@ -5402,42 +5425,64 @@ def upsert_sandbox_template_binding(provider_id: str, engine_type: str, template
             engine_version, new_row_id)
 
 
-def bind_manual_sandbox_template_binding(provider_id: str, engine_type: str, template_db_id,
-                                         now_iso: str, *, clear_suppression: bool = True) -> str:
-    with db_registry.cursor_for("mgmt", write=True) as c:
-        if clear_suppression:
-            c.execute("DELETE FROM grape_t_engine_template_binding_suppressions "
-                      "WHERE provider_id=? AND engine_type=? AND template_id=?",
-                      (provider_id, engine_type, template_db_id))
-        c.execute("SELECT id FROM grape_t_engine_template_binding "
+def _bind_manual_sandbox_template_binding_with(c, provider_id: str, engine_type: str,
+                                               template_db_id, now_iso: str,
+                                               clear_suppression: bool) -> str:
+    if clear_suppression:
+        c.execute("DELETE FROM grape_t_engine_template_binding_suppressions "
                   "WHERE provider_id=? AND engine_type=? AND template_id=?",
                   (provider_id, engine_type, template_db_id))
-        row = c.fetchone()
-        if row:
-            c.execute("UPDATE grape_t_engine_template_binding SET status='manual', "
-                      "updated_at=? WHERE id=?", (now_iso, row[0]))
-            return "updated"
-        from src.kernel.sandbox_uid import new_row_uid as _nru
-        c.execute("INSERT INTO grape_t_engine_template_binding (id, provider_id, engine_type, template_id, "
-                  "status, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
-                  (_nru(), provider_id, engine_type, template_db_id, "manual", now_iso, now_iso))
-        return "inserted"
+    c.execute("SELECT id FROM grape_t_engine_template_binding "
+              "WHERE provider_id=? AND engine_type=? AND template_id=?",
+              (provider_id, engine_type, template_db_id))
+    row = c.fetchone()
+    if row:
+        c.execute("UPDATE grape_t_engine_template_binding SET status='manual', "
+                  "updated_at=? WHERE id=?", (now_iso, row[0]))
+        return "updated"
+    from src.kernel.sandbox_uid import new_row_uid as _nru
+    c.execute("INSERT INTO grape_t_engine_template_binding (id, provider_id, engine_type, template_id, "
+              "status, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+              (_nru(), provider_id, engine_type, template_db_id, "manual", now_iso, now_iso))
+    return "inserted"
+
+
+def bind_manual_sandbox_template_binding(provider_id: str, engine_type: str, template_db_id,
+                                         now_iso: str, *, clear_suppression: bool = True,
+                                         cursor=None) -> str:
+    if cursor is not None:
+        return _bind_manual_sandbox_template_binding_with(
+            cursor, provider_id, engine_type, template_db_id, now_iso, clear_suppression)
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        return _bind_manual_sandbox_template_binding_with(
+            c, provider_id, engine_type, template_db_id, now_iso, clear_suppression)
+
+
+def _unbind_sandbox_template_binding_with(c, provider_id: str, engine_type: str,
+                                          template_db_id, now_iso: str,
+                                          created_by: str) -> int:
+    from src.kernel.sandbox_uid import new_row_uid as _nru
+    c.execute("DELETE FROM grape_t_engine_template_binding "
+              "WHERE provider_id=? AND engine_type=? AND template_id=?",
+              (provider_id, engine_type, template_db_id))
+    removed = int(c.rowcount or 0)
+    _exec_ignore(
+        c, "grape_t_engine_template_binding_suppressions",
+        "id, provider_id, engine_type, template_id, created_at, created_by",
+        (_nru(), provider_id, engine_type, template_db_id, now_iso,
+         str(created_by or "")[:64]))
+    return removed
 
 
 def unbind_sandbox_template_binding(provider_id: str, engine_type: str, template_db_id,
-                                    now_iso: str, *, created_by: str = "") -> int:
-    from src.kernel.sandbox_uid import new_row_uid as _nru
+                                    now_iso: str, *, created_by: str = "",
+                                    cursor=None) -> int:
+    if cursor is not None:
+        return _unbind_sandbox_template_binding_with(
+            cursor, provider_id, engine_type, template_db_id, now_iso, created_by)
     with db_registry.cursor_for("mgmt", write=True) as c:
-        c.execute("DELETE FROM grape_t_engine_template_binding "
-                  "WHERE provider_id=? AND engine_type=? AND template_id=?",
-                  (provider_id, engine_type, template_db_id))
-        removed = int(c.rowcount or 0)
-        _exec_ignore(
-            c, "grape_t_engine_template_binding_suppressions",
-            "id, provider_id, engine_type, template_id, created_at, created_by",
-            (_nru(), provider_id, engine_type, template_db_id, now_iso,
-             str(created_by or "")[:64]))
-        return removed
+        return _unbind_sandbox_template_binding_with(
+            c, provider_id, engine_type, template_db_id, now_iso, created_by)
 
 
 def reassign_runtime_binding(ids, keep_id: str) -> int:
@@ -11220,12 +11265,7 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
             if tid in _existing_ids or tid in _tombstones:
                 continue
             c.execute(
-                "INSERT OR IGNORE INTO grape_t_sandbox_templates "
-                "(id, name, provider_id, template_id, alias, description, preinstalled, "
-                "disk_size_mb, enabled, source, review_status, visibility, template_uid, "
-                "source_status, last_seen_at, source_checked_at, created_at, updated_at, created_by) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)" if get_db_backend() != "mysql" else
-                "INSERT IGNORE INTO grape_t_sandbox_templates "
+                f"{_ignore_verb()} INTO grape_t_sandbox_templates "
                 "(id, name, provider_id, template_id, alias, description, preinstalled, "
                 "disk_size_mb, enabled, source, review_status, visibility, template_uid, "
                 "source_status, last_seen_at, source_checked_at, created_at, updated_at, created_by) "
@@ -11238,7 +11278,7 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
                 added += int(c.rowcount or 0)
                 added_ids.append(tid)
                 _existing_ids.add(tid)
-    if added and _scope in ("user", "repo"):
+    if _scope in ("user", "repo"):
         try:
             schedule_sandbox_template_probe_jobs(provider_id, scope=_scope)
         except Exception as _se:  # noqa: BLE001 - 排程失败不阻断 scan 结果落库

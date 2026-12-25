@@ -2855,11 +2855,6 @@ def _is_platform_admin(user: dict) -> bool:
             or bool(_u.get("is_platform_admin")))
 
 
-def _sb_ignore_verb() -> str:
-    from src.kernel.mysql_compat import get_db_backend
-    return "INSERT IGNORE" if get_db_backend() == "mysql" else "INSERT OR IGNORE"
-
-
 def _sb_cred_id_int(value) -> int:
     """凭据 id 归一为整数；非法/缺失返回 0（单条脏行不得让鉴权 500）。"""
     try:
@@ -5435,7 +5430,7 @@ def create_sandbox_template(body: SandboxTemplateBody, user: dict = Depends(requ
         try:
             _mg_pub_del.clear_sandbox_template_tombstone(body.provider_id, body.template_id, cursor=c)
         except Exception as _cte:  # noqa: BLE001 - 旧库无墓碑表时保持可建
-            log.debug(f"create template tombstone clear skipped: {_cte}")
+            log.warning(f"create template tombstone clear skipped: {_cte}")
         c.execute(
             # [删 provider 列] INSERT 去掉该列
             "INSERT INTO grape_t_sandbox_templates (id, name, provider_id, template_id, alias, description, "
@@ -5922,25 +5917,10 @@ def bind_engine(tpl_id: str, body: dict, user: dict = Depends(require_no_session
         # [删系统类别] 权限单一条件：凭据 owner
         if not (_bind_cred and _sb_cred_report_owner(_bind_cred, user)):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
-        # [多模板共用引擎] 同 Provider 下同一引擎可绑多个模板（四段式引擎名区分）——
-        # R5 一引擎一模板的 409 冲突检测废除；UNIQUE(provider_id,engine_type,template_id)
-        # 保证同模板重复绑定幂等
-        from src.kernel.sandbox_uid import new_row_uid as _nru_bd
-        c.execute("SELECT id FROM grape_t_engine_template_binding "
-                  "WHERE provider_id=? AND engine_type=? AND template_id=?",
-                  (provider_id, engine_type, tpl_id))
-        _bind_row = c.fetchone()
-        if _bind_row:
-            c.execute("UPDATE grape_t_engine_template_binding SET status='manual', "
-                      "updated_at=? WHERE id=?", (_now, _bind_row[0]))
-        else:
-            c.execute("INSERT INTO grape_t_engine_template_binding "
-                      "(id, provider_id, engine_type, template_id, status, created_at, updated_at) "
-                      "VALUES (?,?,?,?,?,?,?)",
-                      (_nru_bd(), provider_id, engine_type, tpl_id, "manual", _now, _now))
-        c.execute("DELETE FROM grape_t_engine_template_binding_suppressions "
-                  "WHERE provider_id=? AND engine_type=? AND template_id=?",
-                  (provider_id, engine_type, tpl_id))
+        from src.domains.mgmt import public as _mg_pub_bind
+        _mg_pub_bind.bind_manual_sandbox_template_binding(
+            provider_id, engine_type, tpl_id, _now,
+            clear_suppression=True, cursor=c)
         db.commit()
     return {"message": "引擎已绑定"}
 
@@ -5950,6 +5930,7 @@ def bind_engine(tpl_id: str, body: dict, user: dict = Depends(require_no_session
 @audited
 def unbind_engine(tpl_id: str, engine_type: str, user: dict = Depends(require_no_session_token)):
     """v3 §3.2.5：解绑引擎。"""
+    from datetime import datetime, timezone
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -5964,14 +5945,11 @@ def unbind_engine(tpl_id: str, engine_type: str, user: dict = Depends(require_no
         if not (_unbind_cred and _sb_cred_report_owner(_unbind_cred, user)):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
         # [多模板共用引擎] 精确解绑该 (引擎,模板)——不误删同引擎在其他模板上的绑定
-        c.execute("DELETE FROM grape_t_engine_template_binding WHERE provider_id=? AND engine_type=? AND template_id=?", (provider_id, engine_type, tpl_id))
-        from src.kernel.sandbox_uid import new_row_uid as _nru_sup
-        _now_unbind = datetime.now(timezone.utc).isoformat()
-        c.execute(f"{_sb_ignore_verb()} INTO grape_t_engine_template_binding_suppressions "
-                  "(id, provider_id, engine_type, template_id, created_at, created_by) "
-                  "VALUES (?,?,?,?,?,?)",
-                  (_nru_sup(), provider_id, engine_type, tpl_id, _now_unbind,
-                   str(user.get("username") or "")[:64]))
+        from src.domains.mgmt import public as _mg_pub_unbind
+        _mg_pub_unbind.unbind_sandbox_template_binding(
+            provider_id, engine_type, tpl_id,
+            datetime.now(timezone.utc).isoformat(),
+            created_by=str(user.get("username") or ""), cursor=c)
         db.commit()
     return {"message": "引擎已解绑"}
 
@@ -5982,7 +5960,6 @@ def probe_sandbox_template(tpl_id: str, body: dict | None = None,
                            user: dict = Depends(require_no_session_token)):
     from src.kernel.session_manager import db, db_lock
     from datetime import datetime, timezone
-    from src.kernel.sandbox_uid import new_row_uid
     with db_lock:
         c = db.cursor()
         c.execute("SELECT provider_id, template_id FROM grape_t_sandbox_templates WHERE id=?",
@@ -6003,28 +5980,24 @@ def probe_sandbox_template(tpl_id: str, body: dict | None = None,
     try:
         _gp._recover_stale_probe_jobs(provider_id)
     except Exception as _rec_e:  # noqa: BLE001 - 恢复陈旧租约失败不阻断入队
-        log.debug(f"owner probe stale recovery skipped provider={provider_id}: {_rec_e}")
+        log.warning(f"owner probe stale recovery skipped provider={provider_id}: {_rec_e}")
     _gp._probe_capacity_admission(provider_id)
+    from src.domains.mgmt import public as _mg_pub_probe
     with db_lock:
         c = db.cursor()
-        active = _gp._probe_active_job_id(c, provider_id, tpl_id)
-        if active:
-            return {"job_id": active, "provider_id": provider_id, "template_id": tpl_id,
-                    "template_ref": tpl_ref, "status": "queued", "reused": True}
-        _gp._probe_concurrency_guard(c, provider_id)
-        job_id = new_row_uid()
-        now = datetime.now(timezone.utc).isoformat()
-        inserted = _gp._insert_probe_job_if_absent(
-            c, job_id, provider_id, tpl_id, tpl_ref,
-            str(user.get("username") or "owner")[:64], now, "worker")
-        if not inserted:
-            active = _gp._probe_active_job_id(c, provider_id, tpl_id)
-            if active:
-                return {"job_id": active, "provider_id": provider_id, "template_id": tpl_id,
-                        "template_ref": tpl_ref, "status": "queued", "reused": True}
+        res = _mg_pub_probe.enqueue_sandbox_template_probe_job(
+            c, provider_id, tpl_id, tpl_ref,
+            str(user.get("username") or "owner")[:64],
+            datetime.now(timezone.utc).isoformat())
+        if res["status"] == "conflict":
+            db.rollback()
+            raise HTTPException(status_code=409, detail={
+                "code": 409, "error_code": "PROBE_ENQUEUE_CONFLICT",
+                "message": "probe job was not created; retry"})
         db.commit()
-    return {"job_id": job_id, "provider_id": provider_id, "template_id": tpl_id,
-            "template_ref": tpl_ref, "status": "queued", "reused": False}
+    return {"job_id": res["job_id"], "provider_id": provider_id, "template_id": tpl_id,
+            "template_ref": tpl_ref, "status": "queued",
+            "reused": res["status"] == "reused"}
 
 
 @router.post("/sandbox-providers/{provider_id}/scan-templates", operation_id="settings_sandbox_provider_scan_templates",

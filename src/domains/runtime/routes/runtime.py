@@ -8408,13 +8408,17 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             from src.domains.runtime.public import credential_scope_owner
             _scope_info = credential_scope_owner(int(credential_id))
             _cred_scope = str((_scope_info or ("", ""))[0] or "").lower()
-        except Exception:
+        except Exception as _scope_e:
+            log.warning(f"sandbox report credential scope lookup failed: {_scope_e}")
             _cred_scope = ""
-        from src.domains.mgmt.public import template_policy_for_scope
+        from src.domains.mgmt.public import (
+            sandbox_template_visibility_for_scope,
+            template_policy_for_scope,
+        )
         _tpl_policy = template_policy_for_scope(_cred_scope)
         _user_provisioning = _tpl_policy.auto_probe
         _tpl_source = "worker-report"
-        _tpl_visibility = _cred_scope if _cred_scope in ("user", "repo") else "global"
+        _tpl_visibility = sandbox_template_visibility_for_scope(_cred_scope)
         _tpl_upserted = 0
         _tpl_added = 0
         _tpl_updated = 0

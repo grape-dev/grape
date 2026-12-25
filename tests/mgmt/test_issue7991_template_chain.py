@@ -278,6 +278,114 @@ def test_scan_report_does_not_change_governance_state():
         _cleanup(pid, cid)
 
 
+def test_scan_existing_pending_template_still_schedules_probe():
+    from src.domains.mgmt import public
+    from src.kernel.sandbox_uid import new_row_uid
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+    try:
+        tpl_db = new_row_uid()
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO grape_t_sandbox_templates "
+                "(id, name, provider_id, template_id, enabled, source, review_status, "
+                "visibility, probe_status, source_status, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tpl_db, "t-existing", pid, "ref-existing", 1, "worker-scan", "published",
+                 "user", "pending", "ready", NOW, NOW))
+            db.commit()
+        out = public.reconcile_sandbox_scan_result(
+            pid, [{"template_id": "ref-existing", "name": "t-existing", "status": "ready"}],
+            actor="t")
+        assert out["added"] == 0
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT COUNT(*) FROM grape_t_sandbox_worker_jobs "
+                      "WHERE provider_id=? AND template_db_id=? AND job_type='probe'",
+                      (pid, tpl_db))
+            assert int(c.fetchone()[0] or 0) == 1
+    finally:
+        _cleanup(pid, cid)
+
+
+def test_owner_probe_conflict_returns_409(monkeypatch):
+    from fastapi import HTTPException
+
+    from src.domains.mgmt import public
+    from src.domains.mgmt.routes import settings as st
+    from src.kernel.sandbox_uid import new_row_uid
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+    try:
+        tpl_db = new_row_uid()
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO grape_t_sandbox_templates "
+                "(id, name, provider_id, template_id, enabled, source, review_status, "
+                "visibility, probe_status, source_status, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tpl_db, "tpl-conflict", pid, "ref-conflict", 1, "worker-scan", "published",
+                 "user", "pending", "ready", NOW, NOW))
+            db.commit()
+        monkeypatch.setattr(st, "_sb_cred_report_owner", lambda cid_, user: True)
+        monkeypatch.setattr(
+            "src.domains.mgmt.admin.global_workers_probe._probe_capacity_admission",
+            lambda pid_: None)
+        monkeypatch.setattr(
+            "src.domains.mgmt.admin.global_workers_probe._recover_stale_probe_jobs",
+            lambda pid_: None)
+        monkeypatch.setattr(
+            public, "enqueue_sandbox_template_probe_job",
+            lambda *args, **kwargs: {"job_id": "", "inserted": 0, "status": "conflict"})
+        try:
+            st.probe_sandbox_template(
+                tpl_db, body=None, user={"id": 1, "username": "owner-7991", "is_admin": 0})
+            raise AssertionError("expected HTTPException")
+        except HTTPException as exc:
+            assert exc.status_code == 409
+            assert exc.detail.get("error_code") == "PROBE_ENQUEUE_CONFLICT"
+    finally:
+        _cleanup(pid, cid)
+
+
+def test_settings_bind_unbind_routes_use_public_helpers(monkeypatch):
+    from src.domains.mgmt import public
+    from src.domains.mgmt.routes import settings as st
+    from src.kernel.sandbox_uid import new_row_uid
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+    try:
+        tpl_db = new_row_uid()
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO grape_t_sandbox_templates "
+                "(id, name, provider_id, template_id, enabled, source, review_status, "
+                "visibility, probe_status, source_status, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tpl_db, "tpl-bind-route", pid, "ref-bind-route", 1, "worker-scan",
+                 "published", "user", "pending", "ready", NOW, NOW))
+            db.commit()
+        monkeypatch.setattr(st, "_sb_cred_report_owner", lambda cid_, user: True)
+        user = {"id": 1, "username": "owner-7991", "is_admin": 0}
+        st.bind_engine(tpl_db, {"engine_type": "hermes"}, user=user)
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT status FROM grape_t_engine_template_binding "
+                      "WHERE provider_id=? AND engine_type='hermes' AND template_id=?",
+                      (pid, tpl_db))
+            assert c.fetchone() == ("manual",)
+        st.unbind_engine(tpl_db, "hermes", user=user)
+        assert public.sandbox_binding_suppressed(pid, "hermes", tpl_db)
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT COUNT(*) FROM grape_t_engine_template_binding "
+                      "WHERE provider_id=? AND engine_type='hermes' AND template_id=?",
+                      (pid, tpl_db))
+            assert int(c.fetchone()[0] or 0) == 0
+    finally:
+        _cleanup(pid, cid)
+
+
 def test_migration_adds_columns_and_tables_to_legacy_schema():
     import sqlite3
 
