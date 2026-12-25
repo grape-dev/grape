@@ -1178,9 +1178,12 @@
       </template>
     </template>
 
-    <!-- ═══ 技能选择弹窗（2026-11-18 · 保时捷/香奈儿式排版：结构细线 + 字距 + 单一强调色） ═══ -->
+    <!-- ═══ 技能选择弹窗（2026-11-18 · 保时捷/香奈儿式排版：结构细线 + 字距 + 单一强调色；含来源筛选与右侧 SKILL.md 预览） ═══ -->
     <div v-if="skillPanel.open" class="rtv-modal-ov" @click.self="closeSkillModal()">
-      <div class="dbv-skillmodal">
+      <div
+        class="dbv-skillmodal"
+        :class="{ 'dbv-skillmodal--wide': skillPanel.mode === 'skills' }"
+      >
         <div class="skm-head">
           <div class="skm-kicker">{{ t('skill_kicker') }}</div>
           <h3 class="skm-title">{{ t('select_skill') }}</h3>
@@ -1188,19 +1191,36 @@
             <span class="skm-agent">{{ agentLabel(skillPanel.agentType) }}</span>
             <template v-if="skillPanel.mode === 'skills'">
               <span class="skm-dash">—</span>
-              <span class="skm-count">{{ skillPanel.skills.length }}</span>
+              <span class="skm-count">{{ skillFilteredCount }}</span>
               <span class="skm-unit">{{ t('skill_unit') }}</span>
             </template>
           </div>
         </div>
 
-        <div v-if="skillPanel.mode === 'skills'" class="skm-search">
-          <input
-            v-model="skillPanel.q"
-            class="skm-input"
-            :placeholder="t('skill_search_placeholder')"
-          />
-          <span v-if="skillPanel.q" class="skm-qclear" @click="skillPanel.q = ''">✕</span>
+        <div v-if="skillPanel.mode === 'skills'" class="skm-toolbar">
+          <div class="skm-search">
+            <input
+              v-model="skillPanel.q"
+              class="skm-input"
+              :placeholder="t('skill_search_placeholder')"
+            />
+            <span v-if="skillPanel.q" class="skm-qclear" @click="skillPanel.q = ''">✕</span>
+          </div>
+          <div class="skm-tabs" role="tablist" aria-label="技能来源筛选">
+            <button
+              v-for="tab in skillScopeTabs"
+              :key="tab.key"
+              type="button"
+              role="tab"
+              class="skm-tab"
+              :class="{ on: skillPanel.scopeFilter === tab.key }"
+              :aria-selected="skillPanel.scopeFilter === tab.key"
+              @click="skillPanel.scopeFilter = tab.key"
+            >
+              <span>{{ tab.label }}</span>
+              <span class="skm-tab-count">{{ tab.count }}</span>
+            </button>
+          </div>
         </div>
 
         <div v-if="skillPanel.mode === 'soul'" class="skm-soul-editor">
@@ -1218,7 +1238,7 @@
           </div>
         </div>
 
-        <div v-if="skillPanel.mode === 'skills'" class="skm-well">
+        <div v-if="skillPanel.mode === 'skills'" class="skm-well skm-split">
           <div class="skm-list">
             <!-- Issue #6525 终版口径（2026-12-10）：「不绑定技能」与「自定义 Soul」
                  合并为一个选项；点击后弹窗内容区原地变输入框（可编辑可拖高）。 -->
@@ -1260,7 +1280,12 @@
                         class="skm-alias"
                         >{{ s.skill_name }}</span
                       >
-                      <span v-if="s.scope === 'user'" class="skm-badge">{{
+                      <span
+                        class="skm-scope-pill"
+                        :class="'skm-scope-pill--' + (s.scope || 'official')"
+                        >{{ skillScopeLabel(s.scope) }}</span
+                      >
+                      <span v-if="s.scope === 'user' && s.owner_id" class="skm-badge">{{
                         t('dv2.skill_user_badge', { owner: s.owner_id || '-' })
                       }}</span>
                     </span>
@@ -1272,6 +1297,66 @@
             </template>
             <div v-else class="skm-empty">{{ t('skill_no_match') }}</div>
           </div>
+
+          <aside class="skm-preview" aria-label="技能详情预览">
+            <template v-if="activePreviewSkill">
+              <div class="skm-pv-head">
+                <div class="skm-pv-title-row">
+                  <span class="skm-pv-title">{{
+                    activePreviewSkill.display_name || activePreviewSkill.skill_name
+                  }}</span>
+                  <span
+                    class="skm-scope-pill"
+                    :class="'skm-scope-pill--' + (activePreviewSkill.scope || 'official')"
+                    >{{ skillScopeLabel(activePreviewSkill.scope) }}</span
+                  >
+                </div>
+                <div class="skm-pv-id">{{ activePreviewSkill.skill_name }}</div>
+                <div class="skm-pv-meta">
+                  <span v-if="activePreviewSkill.agent_type" class="skm-pv-chip"
+                    >{{ activePreviewSkill.agent_type }}</span
+                  >
+                  <span
+                    v-if="skillPanel.previewDetail && skillPanel.previewDetail.version"
+                    class="skm-pv-chip"
+                    >v{{ skillPanel.previewDetail.version }}</span
+                  >
+                  <span
+                    v-if="
+                      skillPanel.previewDetail &&
+                      Array.isArray(skillPanel.previewDetail.scenes) &&
+                      skillPanel.previewDetail.scenes.length
+                    "
+                    class="skm-pv-chip"
+                    >{{ skillPanel.previewDetail.scenes.length }} 场景引用</span
+                  >
+                  <span
+                    v-if="activePreviewSkill.scope === 'user' && activePreviewSkill.owner_id"
+                    class="skm-pv-chip"
+                    >所有者: {{ activePreviewSkill.owner_id }}</span
+                  >
+                </div>
+                <p v-if="activePreviewSkill.description" class="skm-pv-desc">
+                  {{ activePreviewSkill.description }}
+                </p>
+              </div>
+              <div class="skm-pv-body">
+                <div class="skm-pv-section-label">SKILL.md 预览</div>
+                <div v-if="skillPanel.previewLoading" class="skm-pv-state">加载中…</div>
+                <div v-else-if="skillPanel.previewDetail && skillPanel.previewDetail.content" class="skm-pv-md-wrap">
+                  <pre class="skm-pv-md">{{ skillPanel.previewDetail.content }}</pre>
+                </div>
+                <div v-else-if="skillPanel.previewError" class="skm-pv-state skm-pv-state--muted">
+                  {{ skillPanel.previewError }}
+                </div>
+                <div v-else class="skm-pv-state skm-pv-state--muted">暂无 SKILL.md 正文</div>
+              </div>
+            </template>
+            <div v-else class="skm-pv-empty">
+              <div class="skm-pv-empty-icon">✦</div>
+              <div class="skm-pv-empty-text">点击左侧任意技能，在这里预览 SKILL.md 与归属信息</div>
+            </div>
+          </aside>
         </div>
 
         <div class="skm-foot">
@@ -2328,9 +2413,21 @@ const skillPanel = reactive({
   currentKey: '',
   nameCounts: {},
   q: '',
+  scopeFilter: 'all',
   skills: [],
+  previewLoading: false,
+  previewError: '',
+  previewDetail: null,
 })
 const skillPickCache = {}
+const skillDetailCache = {}
+let skillPreviewSeq = 0
+function skillScopeLabel(scope) {
+  const s = scope || 'official'
+  if (s === 'repo') return '仓库共享'
+  if (s === 'user') return '仅我可用'
+  return '官方'
+}
 // Issue #978：下拉选择以唯一键（skill_id 优先，回退 scope:skill_name）为标识，
 // 官方/仓库/个人三档可同名，裸 skill_name 会互相覆盖显示名与勾选态
 function skillKeyOf(s) {
@@ -4648,6 +4745,10 @@ function openSkillModal(agentType, initialMode) {
   skillPanel.currentId = node ? node.skill_id || 0 : 0
   skillPanel.currentKey = ''
   skillPanel.q = ''
+  skillPanel.scopeFilter = 'all'
+  skillPanel.previewLoading = false
+  skillPanel.previewError = ''
+  skillPanel.previewDetail = null
   skillPanel.skills = []
   skillPanel.open = true
   // 加载技能
@@ -4687,19 +4788,95 @@ function openSkillModal(agentType, initialMode) {
         picked = hits.length === 1 ? hits[0] : null
       }
       skillPanel.currentKey = picked ? skillKeyOf(picked) : ''
+      if (picked) loadSkillPreview(picked)
     })
     .catch(function () {
       skillPanel.skills = []
       app().showToast(t('skill_load_failed') || '技能列表加载失败')
     })
 }
-const skillGroups = computed(() => {
+const activePreviewSkill = computed(() => {
+  if (!skillPanel.skills.length) return null
+  if (skillPanel.currentKey) {
+    const exact = skillPanel.skills.find((s) => skillKeyOf(s) === skillPanel.currentKey)
+    if (exact) return exact
+  }
+  if (skillPanel.current) {
+    const hits = skillPanel.skills.filter((s) => s.skill_name === skillPanel.current)
+    if (hits.length === 1) return hits[0]
+  }
+  return null
+})
+function loadSkillPreview(skill) {
+  const seq = ++skillPreviewSeq
+  skillPanel.previewError = ''
+  if (!skill || !skill.skill_id) {
+    skillPanel.previewLoading = false
+    skillPanel.previewDetail = null
+    return
+  }
+  const cacheKey = String(skill.skill_id)
+  if (skillDetailCache[cacheKey]) {
+    skillPanel.previewLoading = false
+    skillPanel.previewDetail = skillDetailCache[cacheKey]
+    return
+  }
+  skillPanel.previewLoading = true
+  skillPanel.previewDetail = null
+  const repo = currentRepo()
+  const qs = repo && repo.fullName ? '?repo=' + encodeURIComponent(repo.fullName) : ''
+  API()
+    .get('/skills/by-id/' + encodeURIComponent(cacheKey) + qs)
+    .then(function (d) {
+      if (seq !== skillPreviewSeq) return
+      skillDetailCache[cacheKey] = d || null
+      skillPanel.previewDetail = d || null
+      skillPanel.previewLoading = false
+    })
+    .catch(function (err) {
+      if (seq !== skillPreviewSeq) return
+      skillPanel.previewLoading = false
+      skillPanel.previewDetail = null
+      const status = err && (err.status || (err.response && err.response.status))
+      skillPanel.previewError =
+        status === 503
+          ? '暂无法加载 SKILL.md 正文（本地未启用 OBS 存储）'
+          : '暂无法加载 SKILL.md 正文，请稍后重试'
+    })
+}
+const skillMatchedList = computed(() => {
   const q = skillPanel.q.toLowerCase().trim()
-  const list = q
+  return q
     ? skillPanel.skills.filter((s) =>
         [s.skill_name, s.display_name, s.description].join(' ').toLowerCase().includes(q)
       )
     : skillPanel.skills.slice()
+})
+const skillScopeTabs = computed(() => {
+  const list = skillMatchedList.value
+  const counts = { all: list.length, official: 0, repo: 0, user: 0 }
+  list.forEach((s) => {
+    const k = s.scope || 'official'
+    if (counts[k] !== undefined) counts[k] += 1
+  })
+  return [
+    { key: 'all', label: '全部', count: counts.all },
+    { key: 'official', label: '官方', count: counts.official },
+    { key: 'repo', label: '仓库共享', count: counts.repo },
+    { key: 'user', label: '仅我可用', count: counts.user },
+  ]
+})
+const skillFilteredCount = computed(() => {
+  const sf = skillPanel.scopeFilter || 'all'
+  if (sf === 'all') return skillMatchedList.value.length
+  return skillMatchedList.value.filter((s) => (s.scope || 'official') === sf).length
+})
+const skillGroups = computed(() => {
+  const sf = skillPanel.scopeFilter || 'all'
+  const list =
+    sf === 'all'
+      ? skillMatchedList.value
+      : skillMatchedList.value.filter((s) => (s.scope || 'official') === sf)
   const groups = [
     { key: 'official', label: t('dv2.skill_official') },
     { key: 'repo', label: t('dv2.skill_repo') },
@@ -4774,6 +4951,8 @@ function selectSkill(skillName, skillKey) {
   skillPanel.currentKey = skillKey || ''
   // 手工改选后旧 id 不再可信，交由 pickSkill 按唯一键从缓存重新解析
   skillPanel.currentId = 0
+  const hit = skillPanel.skills.find((s) => skillKeyOf(s) === skillKey) || null
+  loadSkillPreview(hit)
 }
 function confirmSkillPick() {
   // Issue #4041：选中个人（user 档）技能时先二次确认「全仓共享个人资产」风险。
@@ -7640,6 +7819,213 @@ onBeforeUnmount(function () {
     0 2px 10px rgba(0, 0, 0, 0.14);
   overflow: hidden;
 }
+.dbv-skillmodal--wide {
+  width: min(980px, calc(100vw - 32px));
+}
+.skm-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.skm-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 32px;
+  flex-wrap: wrap;
+}
+.skm-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--t3);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.skm-tab:hover {
+  color: var(--t);
+  border-color: color-mix(in srgb, var(--a) 35%, var(--hairline));
+}
+.skm-tab.on {
+  color: var(--a-text);
+  border-color: color-mix(in srgb, var(--a) 55%, transparent);
+  background: color-mix(in srgb, var(--a) 10%, var(--c));
+  font-weight: 600;
+}
+.skm-tab-count {
+  font-size: 10.5px;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+.skm-well.skm-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 0;
+  min-height: 0;
+}
+.skm-well.skm-split > .skm-list,
+.skm-well.skm-split > .skm-preview {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  box-sizing: border-box;
+}
+.skm-preview {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--t) 2.5%, var(--c));
+  padding: 18px 22px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.skm-pv-head {
+  flex-shrink: 0;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--hairline);
+}
+.skm-pv-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.skm-pv-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--t);
+}
+.skm-pv-id {
+  margin-top: 3px;
+  font-size: 11.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--t3);
+}
+.skm-pv-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.skm-pv-chip {
+  font-size: 10.5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--t) 6%, transparent);
+  color: var(--t2, var(--t));
+}
+.skm-pv-desc {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--t2, var(--t));
+}
+.skm-pv-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  margin-top: 12px;
+}
+.skm-pv-section-label {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--t3);
+  margin-bottom: 8px;
+}
+.skm-pv-md-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--c);
+  padding: 12px;
+}
+.skm-pv-md {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--t);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.skm-pv-state {
+  font-size: 12px;
+  color: var(--t3);
+  padding: 16px 0;
+}
+.skm-pv-state--muted {
+  opacity: 0.85;
+}
+.skm-pv-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--t3);
+  text-align: center;
+  padding: 20px;
+}
+.skm-pv-empty-icon {
+  font-size: 20px;
+  opacity: 0.45;
+}
+.skm-pv-empty-text {
+  font-size: 12px;
+  line-height: 1.5;
+  max-width: 220px;
+}
+.skm-scope-pill {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+.skm-scope-pill--official {
+  color: var(--t2, var(--t));
+  background: color-mix(in srgb, var(--t) 6%, transparent);
+  border-color: var(--hairline);
+}
+.skm-scope-pill--repo {
+  color: var(--a-text);
+  background: color-mix(in srgb, var(--a) 10%, transparent);
+  border-color: color-mix(in srgb, var(--a) 30%, transparent);
+}
+.skm-scope-pill--user {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+@media (max-width: 820px) {
+  .skm-well.skm-split {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) minmax(180px, 38%);
+  }
+  .skm-preview {
+    border-left: none;
+    border-top: 1px solid var(--hairline);
+  }
+}
 .skm-head {
   padding: 30px 32px 0;
   flex-shrink: 0;
@@ -7831,8 +8217,9 @@ onBeforeUnmount(function () {
 }
 .skm-line1 {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   min-width: 0;
 }
 .skm-name {
