@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 from src.kernel.audit.chain import compute_hash
 from src.kernel.audit.config import WRITE_RETRIES
-from src.kernel.audit.mask import mask_payload, subject_ref
+from src.kernel.audit.mask import mask_detail_payload, subject_ref
 from src.kernel.audit.metrics import inc as _inc, observe as _observe
 from src.kernel.audit.model import AuditEvent
 
@@ -36,7 +36,7 @@ _V2_COLUMNS = {
     "actor_id": "TEXT DEFAULT ''",
     "subject_id": "TEXT DEFAULT ''",
     "target_type": "VARCHAR(32) DEFAULT ''",
-    "target_id": "VARCHAR(191) DEFAULT ''",
+    "target_id": "VARCHAR(512) DEFAULT ''",
     "repo_key": "VARCHAR(191) DEFAULT ''",
     "error_code": "VARCHAR(64) DEFAULT ''",
     "source": "VARCHAR(32) DEFAULT ''",
@@ -45,8 +45,18 @@ _V2_COLUMNS = {
     "domain": "VARCHAR(16) DEFAULT ''",
     "op_type": "VARCHAR(16) DEFAULT ''",
     "hash_version": "SMALLINT DEFAULT 1",
-    "ip_hash": "VARCHAR(64) DEFAULT ''",
 }
+
+_ADMIN_VIEW = "audit_logs_admin_v"
+_ADMIN_VIEW_SQL = """
+SELECT
+    id, seq, event_uid, event_type, domain, actor_id, actor_type,
+    operator_id, subject_id, op_type, target_type, target_id, repo_key,
+    ip, method, route, operation_id, status, result, duration_ms,
+    error_code, source, user_agent, trace_id, span_id, request_id,
+    ts_utc, created_at, hash_version, detail, prev_hash, curr_hash
+FROM audit_logs
+"""
 
 
 def _columns(conn, dialect: str = "sqlite") -> set[str]:
@@ -73,8 +83,8 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
                 seq BIGINT NOT NULL UNIQUE,
                 event_type VARCHAR(64) NOT NULL,
                 user_id TEXT,
-                operator_id TEXT,
-                ip VARCHAR(64) DEFAULT '',
+                operator_id VARCHAR(512) NOT NULL DEFAULT '0',
+                ip VARCHAR(255) DEFAULT '',
                 detail TEXT,
                 prev_hash VARCHAR(64) DEFAULT '',
                 curr_hash VARCHAR(64) DEFAULT '',
@@ -88,8 +98,8 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
                 seq          INTEGER NOT NULL UNIQUE,
                 event_type   VARCHAR(64) NOT NULL,
                 user_id      TEXT DEFAULT 0,
-                operator_id  TEXT DEFAULT '0',
-                ip           VARCHAR(64) DEFAULT '',
+                operator_id  VARCHAR(512) NOT NULL DEFAULT '0',
+                ip           VARCHAR(255) DEFAULT '',
                 detail       TEXT DEFAULT '{{}}',
                 prev_hash    VARCHAR(64) DEFAULT '',
                 curr_hash    VARCHAR(64) DEFAULT '',
@@ -120,7 +130,7 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
                   "target": ("target_type", "target_id"),
                   "domain": ("domain", created_at_col),
                   "event_type": ("event_type",), "operation_id": ("operation_id",),
-                  "route": ("route",), "ip_hash": ("ip_hash",)}
+                  "route": ("route",)}
         for suffix, cols in wanted.items():
             name = f"idx_{TABLE}_{suffix}"
             if name in indexes:
@@ -130,6 +140,10 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
             except Exception as exc:
                 if not _is_duplicate(exc):
                     raise
+        if dialect == "mysql":
+            cur.execute(f"CREATE OR REPLACE VIEW {_ADMIN_VIEW} AS {_ADMIN_VIEW_SQL}")
+        else:
+            cur.execute(f"CREATE VIEW IF NOT EXISTS {_ADMIN_VIEW} AS {_ADMIN_VIEW_SQL}")
         conn.commit()
         return added
     finally:
@@ -196,7 +210,7 @@ class AuditStore(_BaseStore):
         self._hmac_secret = hmac_secret
         self._spool_dir = spool_dir
         self._on_error = on_error
-        self._mask = mask or (lambda payload: mask_payload(payload, hmac_secret=self._hmac_secret))
+        self._mask = mask or (lambda payload: mask_detail_payload(payload, hmac_secret=self._hmac_secret))
         self._seq = 0
         self._last_hash = ""
         self._written = 0

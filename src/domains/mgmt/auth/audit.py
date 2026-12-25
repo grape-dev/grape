@@ -622,6 +622,7 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
 
     matched_total = 0
     page: list = []
+    from src.kernel.audit.privacy import unprotect_row
     with db_lock:
         c = db.cursor()
         c.execute(sql, params)
@@ -639,10 +640,7 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
                 # 先切片后脱敏：窗口外的行只计数，不构造记录、不做递归脱敏
                 if matched_total <= offset or len(page) >= limit:
                     continue
-                rec = dict(zip(cols, row))
-                from src.kernel.audit.privacy import unprotect_row
-
-                rec = unprotect_row(rec)
+                rec = unprotect_row(dict(zip(cols, row)))
                 rec["detail"] = mask_detail(detail)
                 page.append(rec)
 

@@ -3451,10 +3451,9 @@ def audit_recent_rows(limit: int, like: str = "") -> list[Any]:
     n = int(limit)
     rows = read_all_any("audit_recent_rows_q", (like, like, n)) if like \
         else read_all_any("audit_recent_rows", (n,))
-    from src.kernel.audit.privacy import unprotect_row
-
     cols = ("id", "event_type", "user_id", "operator_id", "ip", "created_at", "detail")
     out: list[Any] = []
+    from src.kernel.audit.privacy import unprotect_row
     for row in rows:
         rec = unprotect_row(dict(zip(cols, row)))
         out.append(tuple(rec.get(c) for c in cols))

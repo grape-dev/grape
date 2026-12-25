@@ -16302,3 +16302,24 @@ from src.domains.mgmt.migrations.notify_preferences_table import (  # noqa: E402
     MIGRATION as _M_NOTIFY_PREFERENCES,
 )
 register_migration(**_M_NOTIFY_PREFERENCES)
+
+from src.domains.mgmt.migrations.audit_sensitive_width import (  # noqa: E402
+    AuditOperatorWidthMigration,
+    AuditSensitiveWidthMigration,
+    migrate_audit_operator_width,
+    migrate_audit_sensitive_width,
+)
+register_migration(
+    version="202612250004",
+    name=AuditSensitiveWidthMigration.NAME,
+    kind="safe",
+    domains=("mgmt",),
+    fn=migrate_audit_sensitive_width,
+)
+register_migration(
+    version="202612250005",
+    name=AuditOperatorWidthMigration.NAME,
+    kind="safe",
+    domains=("mgmt",),
+    fn=migrate_audit_operator_width,
+)

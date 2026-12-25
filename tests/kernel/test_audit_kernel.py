@@ -6,7 +6,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from src.kernel.audit.kinds import classify
-from src.kernel.audit.mask import mask_body, mask_payload, mask_text, subject_ref
+from src.kernel.audit.mask import (
+    mask_payload, mask_request_body, mask_request_payload, mask_text, subject_ref,
+)
 from src.kernel.audit.middleware import AuditMiddleware, build_route_map
 from src.kernel.audit.model import Actor
 from src.kernel.audit.skip import resolve, resolve_operation
@@ -109,22 +111,20 @@ def test_mask_payload_redacts_secrets_and_pii():
     assert "tk_hidden" not in str(masked["msg"])
     assert "alice@example.com" not in str(masked["props"])
     assert "dev-secret-123" not in str(masked["device_id"])
-    assert masked["user_id"].startswith("enc:v2:")
+    assert masked["user_id"] == "u***3"
     assert "u-123" not in str(masked["user_id"])
-    assert masked["client_ip"].startswith("enc:v2:")
-    assert "203.0.113.9" not in str(masked["client_ip"])
+    assert masked["client_ip"] == "203.0.113.9"
 
 
-def test_ip_mask_and_pseudonym_ref():
-    from src.kernel.audit.privacy import ip_ref, mask_ip
+def test_ip_mask_uses_configured_prefix(monkeypatch):
+    from src.kernel.audit import privacy
 
-    assert mask_ip("203.0.113.9") == "203.0.113.*"
-    assert mask_ip("2001:db8:abcd:1234::1") == "2001:0db8:abcd::/48"
-    assert mask_ip("203.0.113.*") == "203.0.113.*"
-    ref = ip_ref("203.0.113.9")
-    assert ref and len(ref) == 32
-    assert ref == ip_ref("203.0.113.9")
-    assert "203.0.113.9" not in ref
+    assert privacy.mask_ip("203.0.113.9") == "203.0.113.9"
+    assert privacy.mask_ip("2001:db8:abcd:1234::1") == "2001:db8:abcd:1234::1"
+    monkeypatch.setattr(privacy, "IPV4_MASK_PREFIX", 24)
+    monkeypatch.setattr(privacy, "IPV6_MASK_PREFIX", 48)
+    assert privacy.mask_ip("203.0.113.9") == "203.0.113.*"
+    assert privacy.mask_ip("2001:db8:abcd:1234::1") == "2001:0db8:abcd::/48"
 
 
 def test_ip_mask_derives_groups_from_prefix(monkeypatch):
@@ -139,8 +139,61 @@ def test_ip_mask_derives_groups_from_prefix(monkeypatch):
 def test_mask_text_and_body_redact_free_text_ip():
     text = mask_text("client 203.0.113.9 called /api")
     assert "203.0.113.9" not in text
-    body = mask_body("client 198.51.100.8 called /api")
+    body = mask_request_body("client 198.51.100.8 called /api")
     assert "198.51.100.8" not in str(body)
+    extra = mask_text("client 2001:db8::1 phone 13800138000 called /api")
+    assert "2001:db8::1" not in extra
+    assert "13800138000" not in extra
+
+
+def test_request_mask_keeps_inputs_and_redacts_only_secrets():
+    import json
+    from src.kernel.audit.mask import mask_detail_payload, mask_request_body
+
+    payload = {
+        "username": "alice",
+        "password": "secret",
+        "email": "alice@example.com",
+        "phone": "13800138000",
+        "ip": "203.0.113.9",
+        "api_key": "ak-123",
+        "client_key": "ck-123",
+        "repo_key": "gitcode:miumiu_020523/grape",
+        "content": "这段正文应只保留摘要",
+        "note": "contact alice@example.com or call 13800138000",
+        "nested": {"note": "hello", "token": "tk_123", "items": [{"name": "x"}]},
+    }
+    masked = mask_request_body(json.dumps(payload))
+    assert masked["username"] == "alice"
+    assert masked["password"] == "***"
+    assert masked["email"] == "***"
+    assert masked["phone"] == "***"
+    assert masked["ip"] == "***"
+    assert masked["api_key"] == "***"
+    assert masked["client_key"] == "***"
+    assert masked["repo_key"] == "gitcode:miumiu_020523/grape"
+    assert set(masked["content"]) == {"len", "sha256_12"}
+    assert "alice@example.com" not in masked["note"]
+    assert "13800138000" not in masked["note"]
+    assert masked["nested"]["note"] == "hello"
+    assert masked["nested"]["token"] == "***"
+    assert masked["nested"]["items"][0]["name"] == "x"
+    masked_response = mask_request_body(json.dumps({"email": "alice@example.com",
+                                                    "phone": "13800138000",
+                                                    "ip": "203.0.113.9"}))
+    assert masked_response == {"email": "***", "phone": "***", "ip": "***"}
+    assert mask_request_payload(masked)["content"] == masked["content"]
+    detail = mask_detail_payload({
+        "path_params": {"user_id": "user-123"},
+        "req": masked,
+        "resp": {"message": "ok", "token": "[REDACTED]"},
+        "password": "secret",
+    })
+    assert detail["path_params"]["user_id"] == "***"
+    assert detail["req"]["username"] == "alice"
+    assert detail["resp"]["message"] == "ok"
+    assert detail["resp"]["token"] == "[REDACTED]"
+    assert detail["password"] == "[REDACTED]"
 
 
 def test_subject_ref_is_deterministic_hmac():
@@ -155,3 +208,30 @@ def test_bad_numeric_env_falls_back_without_import_error(monkeypatch):
     monkeypatch.setenv("GRAPE_AUDIT_REQUEST_CAPTURE_BYTES", "8192bytes")
     reloaded = importlib.reload(config)
     assert reloaded.REQUEST_CAPTURE_BYTES == 8192
+
+
+def test_audit_field_encryption_roundtrip_and_missing_key(monkeypatch):
+    import base64
+    import pytest
+    from src.kernel.audit import privacy
+
+    monkeypatch.setenv(
+        "GRAPE_AUDIT_ENCRYPTION_KEY",
+        base64.urlsafe_b64encode(b"0123456789abcdef0123456789abcdef").decode(),
+    )
+    privacy._KEY_CACHE = None
+    token = privacy.encrypt_field("user-123")
+    assert token.startswith("enc:v2:")
+    assert token == privacy.encrypt_field("user-123")
+    assert privacy.decrypt_field(token) == "user-123"
+    protected = privacy.protect_row({"actor_id": token, "user_id": "0", "ip": "203.0.113.7"})
+    assert protected["actor_id"] == token
+    assert protected["user_id"] == "0"
+    assert protected["ip"].startswith("enc:v2:")
+    assert privacy.unprotect_row(protected)["ip"] == "203.0.113.7"
+    monkeypatch.delenv("GRAPE_AUDIT_ENCRYPTION_KEY")
+    privacy._KEY_CACHE = None
+    with pytest.raises(RuntimeError):
+        privacy.encrypt_field("alice")
+    assert privacy.decrypt_field(token) == token
+    privacy._KEY_CACHE = None

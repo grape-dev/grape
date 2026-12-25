@@ -382,8 +382,7 @@ CREATE TABLE IF NOT EXISTS login_whitelist (
 | GET | `/api/admin/notices` | `notices.manage` | 公告列表 |
 | POST | `/api/admin/notices` | `notices.manage` | 发布公告 |
 | PUT | `/api/admin/notices/{id}` | `notices.manage` | 更新/下线 |
-| GET | `/api/admin/audit` | `audit.read` | 审计日志（分页/筛选） |
-| GET | `/api/admin/audit/export` | `audit.read` | 审计 CSV 导出 |
+| 管理台平台审计页 | `grape-admin` 直读 mgmt 数据源 | `audit.read` | 查询 `audit_logs_admin_v`（分页/筛选） |
 | GET | `/api/admin/settings` | `settings.read` | 系统设置 |
 | PUT | `/api/admin/settings` | `settings.manage` | 修改系统设置 |
 | GET | `/api/notices/active` | 业务面公开 | 公告 banner（登录页/SPA） |

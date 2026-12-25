@@ -1,10 +1,11 @@
 """mgmt 审计存储/查询/清理/队列消费回归。"""
+import base64
+import os
 import sqlite3
 import threading
 import time
 import uuid
 
-from src.domains.mgmt.audit.query import query
 from src.domains.mgmt.audit import queue as audit_queue
 from src.domains.mgmt.audit.queue import drain_once
 from src.domains.mgmt.audit.retention import cleanup
@@ -13,6 +14,11 @@ from src.kernel.audit.chain import verify_chain
 from src.kernel.audit.model import AuditEvent
 from src.kernel.audit.model import Actor, Target
 from src.kernel.audit.queue import enqueue_row, queue_path
+
+os.environ.setdefault(
+    "GRAPE_AUDIT_ENCRYPTION_KEY",
+    base64.urlsafe_b64encode(b"0123456789abcdef0123456789abcdef").decode(),
+)
 
 
 def _store(tmp_path):
@@ -49,14 +55,11 @@ def test_audit_store_concurrent_chain(tmp_path):
     assert result["ok"], result
 
 
-def test_audit_query_and_retention(tmp_path):
+def test_audit_retention_archives_and_cleans(tmp_path):
     conn, store = _store(tmp_path)
     store.write(AuditEvent(event_type="login_success", route="/api/auth/login",
                            method="POST", domain="mgmt", event_uid=uuid.uuid4().hex))
-    page = query(conn, limit=10, domain="mgmt")
-    assert page["items"] and page["items"][0]["event_type"] == "login_success"
-    page_prefix = query(conn, limit=10, q="login")
-    assert page_prefix["items"]
+    assert conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] == 1
 
     conn.execute("UPDATE audit_logs SET created_at='2000-01-01 00:00:00'")
     conn.commit()
@@ -66,7 +69,7 @@ def test_audit_query_and_retention(tmp_path):
     assert result["deleted"] == 1
     assert result["archived"] == 1
     assert list(archive_dir.glob("audit_archive_*.jsonl"))
-    assert query(conn, limit=10)["items"] == []
+    assert conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] == 0
 
 
 def test_queue_drain_is_idempotent(tmp_path):
@@ -235,6 +238,8 @@ def test_queue_retry_write_failure_keeps_processing(tmp_path, monkeypatch):
 
 
 def test_privacy_fields_encrypted_in_store_and_queue(tmp_path):
+    from src.kernel.audit.privacy import decrypt_field
+
     conn, store = _store(tmp_path)
     event = AuditEvent(
         event_type="http_write", route="/api/privacy", method="POST", domain="mgmt",
@@ -245,20 +250,14 @@ def test_privacy_fields_encrypted_in_store_and_queue(tmp_path):
     )
     store.write(event)
     raw = conn.execute(
-        "SELECT actor_id, subject_id, ip, ip_hash, operator_id, user_id, target_id, detail "
-        "FROM audit_logs"
+        "SELECT actor_id, subject_id, ip, operator_id, user_id, target_id, detail FROM audit_logs"
     ).fetchone()
-    assert all(str(value).startswith("enc:v2:") for value in (raw[0], raw[1], raw[2], raw[4], raw[5], raw[6]))
-    assert raw[3] and len(str(raw[3])) == 32
-    assert "203.0.113.7" not in " ".join(map(str, raw))
-    assert "user-123" not in str(raw[7])
-    item = query(conn, limit=10)["items"][0]
-    assert item["ip"] == "203.0.113.7"
-    assert item["actor_id"] == "user-123"
-    assert item["target_id"] == "user-123"
-    assert "user-123" not in str(item["detail"])
-    assert query(conn, limit=10, target_id="user-123")["items"][0]["id"] == item["id"]
-    assert query(conn, limit=10, actor="user-123")["items"][0]["id"] == item["id"]
+    assert all(str(value).startswith("enc:v2:") for value in raw[:6])
+    assert [decrypt_field(value) for value in raw[:6]] == [
+        "user-123", "subject-456", "203.0.113.7",
+        "user-123", "subject-456", "user-123",
+    ]
+    assert '"user_id": "***"' in str(raw[6])
 
     spool = tmp_path / "spool"
     queued = AuditEvent(
@@ -269,16 +268,15 @@ def test_privacy_fields_encrypted_in_store_and_queue(tmp_path):
     )
     assert enqueue_row(str(spool), "event", queued.to_row())
     queue_text = next(spool.glob("audit_queue_*.jsonl")).read_text(encoding="utf-8")
+    assert "enc:v2:" in queue_text
     assert "queue-user" not in queue_text
     assert "198.51.100.8" not in queue_text
     assert drain_once(store, str(spool))["applied"] == 1
-    row = conn.execute(
-        "SELECT ip, ip_hash FROM audit_logs WHERE route='/api/privacy-queue' "
-        "ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    assert row[0].startswith("enc:v2:")
-    from src.kernel.audit.privacy import ip_ref
-    assert row[1] == ip_ref("198.51.100.8")
+    view_rows = conn.execute(
+        "SELECT actor_id, subject_id, ip FROM audit_logs_admin_v"
+    ).fetchall()
+    decoded = [tuple(decrypt_field(value) for value in row) for row in view_rows]
+    assert ("queue-user", "queue-subject", "198.51.100.8") in decoded
 
 
 def test_head_refresh_failure_fails_closed_and_spools(tmp_path, monkeypatch):
@@ -295,3 +293,79 @@ def test_head_refresh_failure_fails_closed_and_spools(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "_refresh_head", original)
     assert store.replay_spool() >= 1
     assert conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] == 1
+
+
+def test_actor_from_scope_classifies_tokens(monkeypatch):
+    from src.domains.mgmt.audit import bridge
+    from src.kernel.auth_sdk import auth_token, jwt_utils
+
+    monkeypatch.setattr(auth_token, "verify_api_token",
+                        lambda token: {"user_id": "user-1"} if token == "grape_test" else None)
+    monkeypatch.setattr(auth_token, "verify_session_token",
+                        lambda token: {"user_id": "user-2"} if token == "tk_test" else None)
+    monkeypatch.setattr(auth_token, "verify_takeover_token",
+                        lambda token: {"user_id": "user-3"} if token == "tko_test" else None)
+    monkeypatch.setattr(jwt_utils, "verify_access_token",
+                        lambda token: {"sub": "admin-1", "username": "admin", "role": "admin"}
+                        if token == "jwt_admin" else {})
+
+    scope = lambda token: {"headers": [(b"authorization", ("Bearer " + token).encode())]}
+    assert bridge._actor_from_scope(scope("grape_test")).type == "api_key"
+    assert bridge._actor_from_scope(scope("tk_test")).type == "session"
+    assert bridge._actor_from_scope(scope("tko_test")).type == "session"
+    assert bridge._actor_from_scope(scope("jwt_admin")).type == "admin"
+    assert bridge._actor_from_scope({"headers": []}).type == "system"
+
+
+def test_retention_defaults_to_90_days(monkeypatch):
+    import time
+    from src.domains.mgmt.audit import retention
+
+    monkeypatch.delenv(retention.RETENTION_ENV, raising=False)
+    cutoff = retention.cutoff_local(retention.retention_days())
+    age = time.time() - time.mktime(time.strptime(cutoff, "%Y-%m-%d %H:%M:%S"))
+    assert abs(age - 90 * 86400) < 5
+
+
+def test_encrypted_fields_fit_widened_column_types(tmp_path):
+    from src.kernel.audit.privacy import encrypt_field
+    from src.domains.mgmt.audit import store as audit_store
+    from src.domains.mgmt import schema_ddl
+
+    ipv6 = "0000:0000:0000:0000:0000:ffff:cb00:7100"
+    assert len(encrypt_field(ipv6)) <= 255
+    assert len(encrypt_field("t" * 191)) <= 512
+    assert len(encrypt_field("u" * 191)) <= 512
+    assert "VARCHAR(512)" in audit_store._V2_COLUMNS["target_id"]
+    assert "VARCHAR(255)" in schema_ddl._AUDIT_LOGS_DDL
+    assert "operator_id  VARCHAR(512) NOT NULL DEFAULT '0'" in schema_ddl._AUDIT_LOGS_DDL
+    conn = sqlite3.connect(str(tmp_path / "cols.db"))
+    ensure_schema(conn, "sqlite")
+    cols = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(audit_logs)")}
+    assert cols["ip"].upper() == "VARCHAR(255)"
+    assert cols["target_id"].upper() == "VARCHAR(512)"
+    assert cols["operator_id"].upper() == "VARCHAR(512)"
+
+
+def test_audit_sensitive_width_migration_sqlite(monkeypatch):
+    from src.api import db_setup
+    from src.domains.mgmt.migrations.audit_sensitive_width import migrate_audit_sensitive_width
+
+    monkeypatch.setattr(db_setup, "_mysql_backend", lambda: False)
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE audit_logs (ip TEXT, target_id TEXT)")
+    stats = migrate_audit_sensitive_width(conn)
+    assert stats["engine"] == "sqlite"
+    assert stats["after"] == {"ip": 255, "target_id": 512}
+
+
+def test_audit_operator_width_migration_sqlite(monkeypatch):
+    from src.api import db_setup
+    from src.domains.mgmt.migrations.audit_sensitive_width import migrate_audit_operator_width
+
+    monkeypatch.setattr(db_setup, "_mysql_backend", lambda: False)
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE audit_logs (operator_id VARCHAR(36) DEFAULT '0')")
+    stats = migrate_audit_operator_width(conn)
+    assert stats["engine"] == "sqlite"
+    assert stats["after"] == {"operator_id": 512}
