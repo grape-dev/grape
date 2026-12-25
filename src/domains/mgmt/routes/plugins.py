@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from src.api.deps import (get_current_user_or_api_key, require_admin,
                           require_no_session_token, require_org_member)
+from src.kernel.archive_limits import PLUGIN_MAX_EXTRACT_BYTES
 from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
 from src.kernel.plugin_scope import MARKET_SCOPE_BY_INSTALL
@@ -23,7 +24,7 @@ from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/plugins", tags=["plugins"])
 
-MAX_EXTRACT_BYTES = int(os.environ.get("PLUGIN_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))
+MAX_EXTRACT_BYTES = PLUGIN_MAX_EXTRACT_BYTES
 MAX_UPLOAD_BYTES = int(os.environ.get("PLUGIN_MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
 
 _RE_KEY_SEG = re.compile(r"^[A-Za-z0-9._-]+$")

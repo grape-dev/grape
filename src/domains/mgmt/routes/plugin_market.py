@@ -12,6 +12,10 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from src.api.deps import get_current_user_or_api_key
+from src.kernel.archive_limits import (
+    PLUGIN_MAX_EXTRACT_BYTES,
+    PLUGIN_MAX_PACKAGE_ENTRIES,
+)
 from src.domains.mgmt.plugin_market.manifest import (
     DEFAULT_CATEGORY,
     ManifestValidationError,
@@ -32,11 +36,10 @@ from src.domains.mgmt.plugin_market.validator import (
 router = APIRouter(prefix="/api/plugin-market", tags=["plugin-market"])
 
 MAX_PACKAGE_BYTES = int(os.environ.get("PLUGIN_MAX_PACKAGE_BYTES", str(50 * 1024 * 1024)))
-MAX_EXTRACT_BYTES = int(os.environ.get("PLUGIN_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))
+MAX_EXTRACT_BYTES = PLUGIN_MAX_EXTRACT_BYTES
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
-MAX_PACKAGE_ENTRIES = int(os.environ.get("PLUGIN_MAX_PACKAGE_ENTRIES", "10000"))
-MAX_COMPRESSION_RATIO = float(os.environ.get("PLUGIN_MAX_COMPRESSION_RATIO", "100"))
-_ZIP_RATIO_MIN_BYTES = 1024 * 1024
+MAX_PACKAGE_ENTRIES = PLUGIN_MAX_PACKAGE_ENTRIES
+# 流式解压块大小（字节）：沿用 plugin_market.source_fetch._READ_CHUNK_BYTES 64KB 流式口径
 _ZIP_READ_CHUNK_BYTES = 64 * 1024
 _ZIP_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _ZIP_ALLOWED_TYPE_BITS = (0, 0o100000, 0o040000)
@@ -139,17 +142,6 @@ def _validate_zip_entries(infos: list[zipfile.ZipInfo]) -> None:
                 "code": 400, "message": "非法 zip 包：包含符号链接或特殊文件条目"})
 
 
-def _check_zip_compression_ratio(infos: list[zipfile.ZipInfo]) -> None:
-    for info in infos:
-        size = int(info.file_size or 0)
-        compressed = int(info.compress_size or 0)
-        if size < _ZIP_RATIO_MIN_BYTES:
-            continue
-        if compressed <= 0 or size / compressed > MAX_COMPRESSION_RATIO:
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "非法 zip 包：压缩比异常"})
-
-
 def _extract_zip_checked(zf: zipfile.ZipFile, infos: list[zipfile.ZipInfo],
                          dest_dir: str) -> None:
     real_root = os.path.realpath(dest_dir)
@@ -202,7 +194,6 @@ def validate_plugin_package(
             raise HTTPException(status_code=400, detail={
                 "code": 400,
                 "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
-        _check_zip_compression_ratio(infos)
         try:
             if zf.testzip() is not None:
                 raise zipfile.BadZipFile("zip 内存在损坏条目")

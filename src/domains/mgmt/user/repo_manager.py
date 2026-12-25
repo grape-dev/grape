@@ -4,6 +4,12 @@ import gzip, http.client, json, math, random, re, time, urllib.request, urllib.e
 import requests as _requests
 
 from src.kernel import endpoint_guard
+from src.kernel.archive_limits import (
+    TARBALL_MAX_DOWNLOAD_BYTES,
+    TARBALL_MAX_EXTRACT_BYTES,
+    TARBALL_MAX_MEMBERS,
+    TARBALL_MAX_REDIRECTS,
+)
 from src.kernel.config import log
 
 
@@ -1254,10 +1260,10 @@ def _run_git(args: list[str], cwd: str, timeout: int = 120) -> str:
         raise RuntimeError(f"git {' '.join(args[:2])} 失败: {err}")
     return (p.stdout or "").strip()
 
-_MAX_TARBALL_BYTES = 100 * 1024 * 1024
-_MAX_TAR_EXTRACT_BYTES = 100 * 1024 * 1024
-_MAX_TAR_MEMBERS = 10000
-_MAX_TARBALL_REDIRECTS = 5
+_MAX_TARBALL_BYTES = TARBALL_MAX_DOWNLOAD_BYTES
+_MAX_TAR_EXTRACT_BYTES = TARBALL_MAX_EXTRACT_BYTES
+_MAX_TAR_MEMBERS = TARBALL_MAX_MEMBERS
+_MAX_TARBALL_REDIRECTS = TARBALL_MAX_REDIRECTS
 _TARBALL_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 _TARBALL_SENSITIVE_HEADERS = ("private-token", "authorization")
 _DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:")

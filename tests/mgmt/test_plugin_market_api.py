@@ -200,17 +200,17 @@ class TestPackageGate:
         assert r.status_code == 400
         assert "条目数" in r.json()["detail"]["message"]
 
-    def test_compression_ratio_rejected(self):
+    def test_high_compression_text_package_accepted(self):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("plugin.json", json.dumps(self._manifest_factory()))
-            zf.writestr("blob.txt", b"0" * (2 * 1024 * 1024))
+            zf.writestr("big.txt", b"0" * (2 * 1024 * 1024))
         r = client.post(
             "/api/plugin-market/validate-package",
             files={"file": ("plugin.zip", buf.getvalue(), "application/zip")},
             headers={"Authorization": f"Bearer {_token()}"})
-        assert r.status_code == 400
-        assert "压缩比" in r.json()["detail"]["message"]
+        assert r.status_code == 200
+        assert r.json()["valid"] is True
 
 
 class TestRouteContract:
