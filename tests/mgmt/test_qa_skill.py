@@ -82,34 +82,34 @@ class TestQaSkillConfig:
 
     def test_agent_description_qa_subscribes_pr_with_stage_gate(self):
         cfg = _load_json("agent-description.json")
-        assert cfg["qa"]["subscribe_events"] == []
+        assert cfg["validator"]["subscribe_events"] == []
 
     def test_agent_description_enable_defaults(self):
         cfg = _load_json("agent-description.json")
-        for at in ("vod", "issue", "coding", "qa", "sre"):
+        for at in ("aligner", "planner", "generator", "validator", "releaser"):
             assert cfg[at].get("enable", True) is True, f"{at} enable should be true"
 
     def test_coding_agent_does_not_subscribe_pr(self):
         cfg = _load_json("agent-description.json")
-        assert cfg["coding"]["subscribe_events"] == []
+        assert cfg["generator"]["subscribe_events"] == []
 
     def test_all_subscribe_events_cleared(self):
         cfg = _load_json("agent-description.json")
-        for at in ("vod", "issue", "coding", "qa", "sre"):
+        for at in ("aligner", "planner", "generator", "validator", "releaser"):
             assert cfg[at].get("subscribe_events", []) == [], f"{at} subscribe_events should be empty"
 
     def test_issue_opened_only_vod_subscribes(self):
         cfg = _load_json("agent-description.json")
-        assert cfg["vod"]["subscribe_events"] == []
-        assert cfg["issue"]["subscribe_events"] == []
+        assert cfg["aligner"]["subscribe_events"] == []
+        assert cfg["planner"]["subscribe_events"] == []
 
     def test_issue_subscribes_issue_events_not_pr(self):
         cfg = _load_json("agent-description.json")
-        assert cfg["issue"]["subscribe_events"] == []
+        assert cfg["planner"]["subscribe_events"] == []
 
     def test_vod_subscribes_issue_events(self):
         cfg = _load_json("agent-description.json")
-        assert cfg["vod"]["subscribe_events"] == []
+        assert cfg["aligner"]["subscribe_events"] == []
 
     def test_pr_events_only_qa_subscribed_stage_gated(self):
         cfg = _load_json("agent-description.json")

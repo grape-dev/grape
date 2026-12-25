@@ -40,10 +40,10 @@ def test_org_scene_reachability_via_real_port(bound_ports, org_scene):
         "issue", "gitcode:org/repo", "1")
     rows = {ln.split("|")[1].strip().split("(")[0]: ln
             for ln in section.split("\n") if ln.startswith("| ")}
-    assert "dispatchable" in rows["vod"]
-    assert "dispatchable" in rows["qa"]
-    assert "not configured in this scene" in rows["coding"]
-    assert "this node" in rows["issue"]
+    assert "dispatchable" in rows["aligner"]
+    assert "dispatchable" in rows["validator"]
+    assert "not configured in this scene" in rows["generator"]
+    assert "this node" in rows["planner"]
 
 
 def test_scene_nodes_include_both_id_and_tag(bound_ports, org_scene):

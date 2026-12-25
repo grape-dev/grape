@@ -53,8 +53,8 @@ class TestVodSkill:
 
     def test_skill_description_synced(self):
         cfg = json.load(open(os.path.join(ROOT, "configs", "skill-description.json"), encoding="utf-8"))
-        assert "知识基线" in cfg["vod"]["description"] or "引导" in cfg["vod"]["description"]
+        assert "知识基线" in cfg["aligner"]["description"] or "引导" in cfg["aligner"]["description"]
 
     def test_agent_description_vod_subscribes_issue_opened(self):
         cfg = json.load(open(os.path.join(ROOT, "configs", "agent-description.json"), encoding="utf-8"))
-        assert cfg["vod"].get("subscribe_events", []) == []
+        assert cfg["aligner"].get("subscribe_events", []) == []

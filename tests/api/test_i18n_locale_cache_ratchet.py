@@ -89,7 +89,7 @@ LOCALE_FINGERPRINT = '7177459b6d6c3ca3'
 # （admin 已在同 PR 抬至 20261224-13），指纹不变。
 CACHE_VER = {
     'index.html': ('292', '53'),
-    'admin.html': ('20261225-1', '20261114-23'),
+'admin.html': ('20261225-1', '20261114-23'),
     'register.html': ('245', '45'),
     'forgot.html': ('245', '45'),
 }
