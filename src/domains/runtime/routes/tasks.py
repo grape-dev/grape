@@ -503,15 +503,15 @@ def _resolve_issue_task_id(repo_key: str, issue_number: str | int,
     `ensure_issue_task` 对终态 Issue 会另起一条 active 任务、等于把已收尾的单
     重新打开。这里先做只读解析：有行就复用（不写状态），无行才交给
     `ensure_issue_task` 幂等建档。
+
+    Issue #3944：统一复用 `resolve_issue_card_ids`（ORDER BY id 最小 id 权威口径），
+    消除旧 `ORDER BY id DESC`（最大 id）与 detail / status get 权威行口径相反的问题。
     """
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT id FROM issue WHERE repo_key=? AND issue_number=? "
-                      "ORDER BY id DESC LIMIT 1", (repo_key, issue_number))
-            row = c.fetchone()
-        if row and row[0]:
-            return int(row[0])
+        from src.domains.runtime.issues_center import resolve_issue_card_ids
+        _info = resolve_issue_card_ids(repo_key, issue_number)
+        if _info.get("issue_id") is not None and _info["issue_id"]:
+            return int(_info["issue_id"])
     except Exception as e:
         log.warning(f"external complete #2792: issue task lookup failed "
                     f"repo={repo_key} issue=#{issue_number}: {e}")

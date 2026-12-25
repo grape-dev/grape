@@ -75,6 +75,14 @@
 > `vcs_check=unavailable`。传 `include_deleted=1` 可返回被隐藏卡片并标 `is_vcs_deleted=true`。
 > **Issue #6550：合成订阅卡过滤**——默认排除 `is_synthetic=true` 的合成卡（如 `issue_number` 为 0/空的 assignee 订阅卡；`pr_*` 载体行本就不在列表）；过滤进同一 WHERE，分页 `total`/`has_more` 与过滤后集合同口径。传 `include_synthetic=1` 返回并标记 `is_synthetic`/`synthetic_kind`。PR 订阅伪卡片（`is_pr_event`）不受影响。
 
+>
+> **Issue #3944：视图口径——「平台建档卡片视图」，非 VCS 全量。** 本接口枚举的是 `issue` 表的
+> 台账卡片（平台已建档集合），不是 GitCode/GitHub 仓库的 Issue 全量：未经平台建档（无 webhook 事件、
+> 也未走过 detail 兜底补建）的 VCS Issue 不会出现，因此 `total` ≤ VCS 全量数。需要判定「VCS 有而平台
+> 未建档」的差异时，用 `grape git-repo issues list --state all` 对照。同仓多数据域/多部署
+> （`GRAPE_DATA_DOMAIN` 不同）时，本视图只覆盖当前会话所连数据域的建档集合；跨域卡片互不可见属预期，
+> 判定依据见 detail / status get 出参的 `data_scope` 字段（不是靠 id 猜）。
+
 Issue 对象字段：
 
 | 字段 | 类型 | 说明 |
@@ -155,9 +163,7 @@ Issue 对象字段：
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` / `{number}` 仓库 + Issue 编号 |
 
-| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?, events_read_error?}` |
-
-| 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
+| 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, synced_by_fallback?, events_read_error?, data_scope?, duplicate_card_count?, duplicate_card_ids?}` |
 | 返回 | 200 成功；403 仓库未托管/未关联（`error_code=REPO_NOT_MANAGED`，见下）；404 Issue 不存在（含语义区分，见下）；401 未认证 |
 
 > **未托管仓库前置校验（Issue #5413）**：解析出仓库后、读取平台台账聚合与 VCS 兜底之前，
@@ -210,6 +216,14 @@ Issue 对象字段：
 > （不做二次归一）——单次 `issues detail` 即可复核 Issue 状态与标签，不必再补 1-2 次
 > `git-repo issues get`。VCS 通道不可用/无可用 token 时降级为 `state=""`、`labels=[]`
 > （字段恒在场，详情主链路不失败）；本地未命中转 VCS 兜底出口同样带 `labels`。
+
+> **`data_scope` 与重复行诊断（Issue #3944）**：detail 出参带 `data_scope{data_domain, deployment_id}`
+> 标注当前数据域/部署（`GRAPE_DATA_DOMAIN` > server_base_url host > `default`；`GRAPE_DEPLOYMENT_ID` >
+> engine_host > `unknown`），VCS 纯透传（`source=vcs`）与兜底补建分支同覆盖——跨域 id 互不可验时
+> 据此显式判定，不再靠裸 404 互猜。重复卡片行存在时（唯一行生产常态不输出）附带诊断字段：
+> `duplicate_card_count` = 除权威（最小 id）行外的重复行数，`duplicate_card_ids` = 重复行 id
+> （不含权威行，`len == duplicate_card_count`）。所有读点（detail / status get / event_pipeline /
+> tasks / `issue_id_by_repo_number`）统一 `ORDER BY id` 最小 id 权威口径。
 
 `events` 结构（seq 升序）：
 
@@ -361,7 +375,7 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
-| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status", "source", "fallback_reason", "task_status", "task_issue_id", "status_source", "status_updated_at", "status_conflict"}` |
+| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status", "source", "fallback_reason", "task_status", "task_issue_id", "status_source", "status_updated_at", "status_conflict", "data_scope"}` |
 | 返回 | 200；404 需求不存在；401 |
 
 > **缺台账回退（Issue #7048 AC-4）**：`issue` 无该卡片行时，PR 订阅伪 id 先按
@@ -376,6 +390,15 @@ Issue 对象字段：
 > 无任务态可回退亦 404。正常台账命中时 `source=""`、`task_status=null`、`task_issue_id=""`。
 
 > 供轮询至终态（completed/cancelled）：调用 `grape issues status --issue_id {issue_id}`（GET 无 body 分支）或 `grape issues detail` 查看。
+>
+> **Issue #3944：404/403 语义细分与作用域标注**——
+> - 出参带 `data_scope{data_domain, deployment_id}`（口径同 detail）。
+> - 缺行 → 404 detail 保留原 `code=404` / `message="需求不存在"`（向后兼容），增量附结构化
+>   `reason=issue_id_not_found`、`issue_id` 与 `suggestion`（提示该 id 可能来自其它数据域/部署，
+>   优先用 `issues detail --owner/--repo/--number` 重新解析本域 id）。
+> - `tk_` 会话 token 跨仓库访问命中行 → 403 `reason=session_scope_denied`（与 detail 复用同一
+>   `_enforce_session_repo_scope` 判定；行 repo_key 经 `to_repo_key` + `repo_key_candidates` 归一，
+>   裸键/带前缀差异不误判；文案不回显仓库标识），与「id 不存在」的 404 可区分。
 
 ### PUT /api/issues/{issue_id}/status — 状态迁移
 
@@ -761,6 +784,14 @@ s）
 > `vcs_check=unavailable`。传 `include_deleted=1` 可返回被隐藏卡片并标 `is_vcs_deleted=true`。
 > **Issue #6550：合成订阅卡过滤**——默认排除 `is_synthetic=true` 的合成卡（如 `issue_number` 为 0/空的 assignee 订阅卡；`pr_*` 载体行本就不在列表）；过滤进同一 WHERE，分页 `total`/`has_more` 与过滤后集合同口径。传 `include_synthetic=1` 返回并标记 `is_synthetic`/`synthetic_kind`。PR 订阅伪卡片（`is_pr_event`）不受影响。
 
+>
+> **Issue #3944：视图口径——「平台建档卡片视图」，非 VCS 全量。** 本接口枚举的是 `issue` 表的
+> 台账卡片（平台已建档集合），不是 GitCode/GitHub 仓库的 Issue 全量：未经平台建档（无 webhook 事件、
+> 也未走过 detail 兜底补建）的 VCS Issue 不会出现，因此 `total` ≤ VCS 全量数。需要判定「VCS 有而平台
+> 未建档」的差异时，用 `grape git-repo issues list --state all` 对照。同仓多数据域/多部署
+> （`GRAPE_DATA_DOMAIN` 不同）时，本视图只覆盖当前会话所连数据域的建档集合；跨域卡片互不可见属预期，
+> 判定依据见 detail / status get 出参的 `data_scope` 字段（不是靠 id 猜）。
+
 Issue 对象字段：
 
 | 字段 | 类型 | 说明 |
@@ -840,9 +871,7 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{owner}` / `{repo}` / `{number}` 仓库 + Issue 编号 |
-| 出参 | `{...Issue 字段, events: Event[], pipeline: Pipeline, synced_by_fallback?, events_read_error?}` |
-
-| 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, synced_by_fallback?}` |
+| 出参 | `{...Issue 字段, state, labels, events: Event[], pipeline: Pipeline, synced_by_fallback?, events_read_error?, data_scope?, duplicate_card_count?, duplicate_card_ids?}` |
 | 返回 | 200 成功；403 仓库未托管/未关联（`error_code=REPO_NOT_MANAGED`，见下）；404 Issue 不存在（含语义区分，见下）；401 未认证 |
 
 > **未托管仓库前置校验（Issue #5413）**：解析出仓库后、读取平台台账聚合与 VCS 兜底之前，
@@ -895,6 +924,14 @@ Issue 对象字段：
 > （不做二次归一）——单次 `issues detail` 即可复核 Issue 状态与标签，不必再补 1-2 次
 > `git-repo issues get`。VCS 通道不可用/无可用 token 时降级为 `state=""`、`labels=[]`
 > （字段恒在场，详情主链路不失败）；本地未命中转 VCS 兜底出口同样带 `labels`。
+
+> **`data_scope` 与重复行诊断（Issue #3944）**：detail 出参带 `data_scope{data_domain, deployment_id}`
+> 标注当前数据域/部署（`GRAPE_DATA_DOMAIN` > server_base_url host > `default`；`GRAPE_DEPLOYMENT_ID` >
+> engine_host > `unknown`），VCS 纯透传（`source=vcs`）与兜底补建分支同覆盖——跨域 id 互不可验时
+> 据此显式判定，不再靠裸 404 互猜。重复卡片行存在时（唯一行生产常态不输出）附带诊断字段：
+> `duplicate_card_count` = 除权威（最小 id）行外的重复行数，`duplicate_card_ids` = 重复行 id
+> （不含权威行，`len == duplicate_card_count`）。所有读点（detail / status get / event_pipeline /
+> tasks / `issue_id_by_repo_number`）统一 `ORDER BY id` 最小 id 权威口径。
 
 `events` 结构（seq 升序）：
 
@@ -1046,7 +1083,7 @@ Issue 对象字段：
 |----|-----|
 | scope（x-token-scope） | **dual**（三通道） |
 | Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
-| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status", "source", "fallback_reason", "task_status", "task_issue_id", "status_source", "status_updated_at", "status_conflict"}` |
+| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status", "source", "fallback_reason", "task_status", "task_issue_id", "status_source", "status_updated_at", "status_conflict", "data_scope"}` |
 | 返回 | 200；404 需求不存在；401 |
 
 > **缺台账回退（Issue #7048 AC-4）**：`issue` 无该卡片行时，PR 订阅伪 id 先按
@@ -1061,6 +1098,15 @@ Issue 对象字段：
 > 无任务态可回退亦 404。正常台账命中时 `source=""`、`task_status=null`、`task_issue_id=""`。
 
 > 供轮询至终态（completed/cancelled）：调用 `grape issues status --issue_id {issue_id}`（GET 无 body 分支）或 `grape issues detail` 查看。
+>
+> **Issue #3944：404/403 语义细分与作用域标注**——
+> - 出参带 `data_scope{data_domain, deployment_id}`（口径同 detail）。
+> - 缺行 → 404 detail 保留原 `code=404` / `message="需求不存在"`（向后兼容），增量附结构化
+>   `reason=issue_id_not_found`、`issue_id` 与 `suggestion`（提示该 id 可能来自其它数据域/部署，
+>   优先用 `issues detail --owner/--repo/--number` 重新解析本域 id）。
+> - `tk_` 会话 token 跨仓库访问命中行 → 403 `reason=session_scope_denied`（与 detail 复用同一
+>   `_enforce_session_repo_scope` 判定；行 repo_key 经 `to_repo_key` + `repo_key_candidates` 归一，
+>   裸键/带前缀差异不误判；文案不回显仓库标识），与「id 不存在」的 404 可区分。
 
 ### PUT /api/issues/{issue_id}/status — 状态迁移
 

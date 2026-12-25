@@ -2728,6 +2728,10 @@ def reassign_repo_org_id(repo_key: str, org_id: str) -> dict[str, int]:
 # ---------- 命名查询白名单（P4 读路径：删视图后跨域读走 lib） ----------
 # 为什么不是"任意 SQL 直通"：跨域读也要有边界。这里只登记**用到的具体查询**，
 # 调用方传查询名 + 参数，未知查询名直接 KeyError —— 不给远端开任意读口子。
+_ISSUE_ID_BY_REPO_NUMBER_SQL_S = (
+    "SELECT id FROM issue WHERE repo_key=%s AND issue_number=%s ORDER BY id LIMIT 1")
+_ISSUE_ID_BY_REPO_NUMBER_SQL_Q = _ISSUE_ID_BY_REPO_NUMBER_SQL_S.replace("%s", "?")
+
 _READ_QUERIES: dict[str, str] = {
     "runtime_name_cred": "SELECT name, credential_id FROM agent_runtimes WHERE id=%s",
     "runtime_host_name": "SELECT host_name FROM agent_runtimes WHERE id=%s",
@@ -2798,7 +2802,8 @@ _READ_QUERIES: dict[str, str] = {
     "agent_tasks_b6b789": "SELECT event_seq, agent_type, skill, runtime_id, repo_key FROM agent_tasks WHERE id=%s LIMIT 1",
     "agent_tasks_6e9804": "SELECT issue_id, repo_key FROM agent_tasks WHERE id=%s LIMIT 1",
     "engine_capabilities_440c87": "SELECT id, tag, priority, enabled, created_at, updated_at FROM engine_capabilities WHERE runtime_id=%s ORDER BY tag",
-    "issue_id_by_repo_number": "SELECT id FROM issue WHERE repo_key=%s AND issue_number=%s LIMIT 1",
+    # issue 查 id（mgmt feedback 上下文；ORDER BY id 最小 id 权威口径，Issue #3944）
+    "issue_id_by_repo_number": _ISSUE_ID_BY_REPO_NUMBER_SQL_S,
     "repo_im_flags_latest": (
         "SELECT auto_impl_enabled, notify_enabled FROM repo_im_group_binding "
         "ORDER BY id DESC LIMIT 1"),
@@ -4182,8 +4187,7 @@ _ANY_QUERIES: dict[str, str] = {
     "event_feedback_row": (
         "SELECT seq, repo_key, issue_id, agent_type, status, runtime, result "
         "FROM events WHERE seq=?"),
-    "issue_id_by_repo_number": (
-        "SELECT id FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1"),
+    "issue_id_by_repo_number": _ISSUE_ID_BY_REPO_NUMBER_SQL_Q,
     "task_latest_by_event": (
         "SELECT id, status, runtime_id, exit_code, started_at, completed_at, "
         "result_text, skill FROM agent_tasks WHERE event_seq=? "

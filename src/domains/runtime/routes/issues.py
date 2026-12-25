@@ -458,6 +458,9 @@ def _normalize_issue_number(number) -> str:
         num = norm
     return str(int(num)) if num.isdigit() else num
 
+_SESSION_SCOPE_DENIED_DETAIL = {"code": 403, "message": "会话 token 无权访问该仓库事件"}
+
+
 def _session_scope_denied(repo_keys: list[str]) -> HTTPException:
     """会话作用域 403 的唯一出口（#7405：reason 由单一原语 ``deny_fields`` 派生）。
 
@@ -470,14 +473,23 @@ def _session_scope_denied(repo_keys: list[str]) -> HTTPException:
     return HTTPException(status_code=403, detail=deny_fields(_target))
 
 
-def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
+def _enforce_session_repo_scope(user: dict, repo_keys: list[str], *, detail: dict | None = None):
     """repo 作用域会话（tk_/tko_）限定其绑定仓库：请求 repo_keys 含该仓才放行。
+
+    Issue #3944：status get 复用本函数作为唯一作用域判定（repo_keys 传行 repo_key 的
+    `repo_key_candidates` 归一候选集）；文案经 detail 参数化，显式传 detail 的调用方
+    （status get）用 `_SESSION_SCOPE_DENIED_DETAIL`（不回显任何仓库标识），缺省走
+    #7405 reason 原语。
 
     读侧口径必须与 git-repo 写侧一致：任务场景配置了关联仓库时，agent 在关联仓建的
     单要能回来读，所以 worker 会话复用 session_repo_scope 的允许集（会话仓 ∪ 场景关联仓），
     同受 GRAPE_SESSION_REPO_SCOPE 开关控制：off/shadow 下允许集为空、行为完全不变，
     仅 enforce 放宽。接管 tko_ 不依赖 allowed_repo_keys（该机制排除 TAKEOVER），
     只认其绑定仓；空绑定 fail-closed。关联仓解析失败 → 空集 → 仍只认会话仓（fail-closed）。
+
+    Issue #3944：status get 复用本函数作为唯一作用域判定（repo_keys 传行 repo_key 的
+    `repo_key_candidates` 归一候选集）；文案经 detail 参数化，缺省用
+    `_SESSION_SCOPE_DENIED_DETAIL`（不回显任何仓库标识）。
     """
     if not is_repo_session(user):
         return
@@ -507,6 +519,8 @@ def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
                 _allowed = []
             if _allowed and any(same_repo_key(_t, k) for k in repo_keys for _t in _allowed):
                 return
+            if detail is not None:
+                raise HTTPException(status_code=403, detail=detail)
             raise _session_scope_denied(repo_keys)
 def _pr_card_review_map(rows: list) -> dict:
     """Issue #5246：PR 订阅伪卡片 → 审核点态（载体行 `issue_number=pr_*`）。
@@ -2929,10 +2943,23 @@ def get_issue_status(issue_id: str,
                     _fb_out["state_consistency"] = check_issue_state_consistency(
                         _fb_repo, _pr_info["issue_number"])
                 return _fb_out
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
+        # Issue #3944：404 detail 保留原 code/message（向后兼容），增量附结构化
+        # reason/issue_id/suggestion（跨域 id 指引）。
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "reason": "issue_id_not_found",
+            "issue_id": issue_id,
+            "message": "需求不存在",
+            "suggestion": "该 id 可能来自其它数据域/部署（跨域 id 互不可见）；"
+                          "请用 issues detail --owner/--repo/--number 重新解析当前域的 id，"
+                          "不要用跨域 id 轮询"})
     # Issue #7405：status 与 detail/events/pipeline 共用同一会话作用域出口；目标仓来自
     # 台账行（路径参数是内部 id），同一 (token, target) 必须得到同一 decision/reason。
-    _enforce_session_repo_scope(user, [row[2]])
+    # Issue #3944：repo_keys 传行 repo_key 的 repo_key_candidates 归一候选集。
+    from src.kernel.repo_key import to_repo_key, repo_key_candidates
+    _scope_keys = repo_key_candidates(to_repo_key(row[2] or ""))
+    _enforce_session_repo_scope(user, _scope_keys, detail={
+        "code": 403, "reason": "session_scope_denied",
+        "message": "会话 token 无权访问该需求（issue 不属于会话绑定的仓库）"})
     # Issue #4024：审核点态读回与置位/详情聚合同源（单一事实源 = 本行 status + stage）
     from src.domains.runtime.pipeline_status import derive_review_status
     _status = (row[1] or "")
@@ -2952,6 +2979,9 @@ def get_issue_status(issue_id: str,
         review_point=_review_point_from_row(row[1], row[7], row[9]),
         review_status=derive_review_status(_stage, _status),
     )
+    # Issue #3944：出参带 data_scope（口径同 detail；跨域部署判定依据）。
+    from src.kernel.data_scope import data_scope
+    _out["data_scope"] = data_scope()
     if include_consistency:
         from src.api.a2a_dispatch_idempotency import check_issue_state_consistency
         _out["state_consistency"] = check_issue_state_consistency(
@@ -6920,6 +6950,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
     # D105 字符串 ident（gitee IK*）：路径参数改 str——纯数字归一去前导零语义不变，
     # 非数字（IK*/#IK*）原样透传给 ledger 查找（number: int 会 422 拒掉 gitee ident）。
     num = _normalize_issue_number(number)
+    from src.kernel.data_scope import data_scope
     # 20261127 性能修复：详情只服务**一个** issue，四个聚合 map 必须按编号收窄。
     # 原实现 `_issue_stage_map(repo_keys)` / `_group_events_by_issue(repo_keys)` /
     # `_issue_title_map(repo_keys)`（后者内部又全量扫一遍 events）把整仓数据读进内存：
@@ -7017,6 +7048,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
             # 顶层 state/labels 与 git-repo issues get 同源同口径；缺键即违约）。
             "labels": _state_labels_from_issue(_vi)[1] if _vi else [],
             "review_point": {"status": "", "references": ""},
+            "data_scope": data_scope(),
         }
         _attach_detail_readout(_fb_out, _fb_pipeline, _fb_latest)
         _attach_person_nicknames(_fb_out)
@@ -7163,10 +7195,21 @@ def get_issue_detail(owner: str, repo: str, number: str,
     _out = {**base, "state": _state, "labels": _labels,
             "priority": _vcs_readback["priority"],
             "issue_type": _vcs_readback["issue_type"],
-            "events": events, "pipeline": pipeline}
+            "events": events, "pipeline": pipeline,
+            "data_scope": data_scope()}
     # Issue #6336：补挂行在场时 detail 透出 external_sync（synced 亦透出，便于对账）。
     if _external_sync is not None:
         _out["external_sync"] = _external_sync
+    # Issue #3944：detail 透出重复卡片信号（权威行 + 重复行 id，判定依据见
+    # resolve_issue_card_ids；仅多行时出现，唯一行不增键）。
+    if base.get("issue_id") is not None:
+        from src.domains.runtime.issues_center import resolve_issue_card_ids
+        for _rk in repo_keys:
+            _dup = resolve_issue_card_ids(_rk, num)
+            if _dup["issue_id"] == base["issue_id"] and _dup["duplicate_card_count"] > 0:
+                _out["duplicate_card_count"] = _dup["duplicate_card_count"]
+                _out["duplicate_card_ids"] = _dup["duplicate_card_ids"]
+                break
     # Issue #5378：顶层读数域/时点（live 域 + pipeline 参与域/mismatch 同步透出）。
     _attach_detail_readout(_out, pipeline, events[-1] if events else None)
     _attach_issue_visible_skipped(_out, repo_keys, num)
