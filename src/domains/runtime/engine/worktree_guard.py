@@ -45,6 +45,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -891,7 +892,155 @@ def _archive_max_bytes(archive_root: str) -> int:
     return max(0, cap)
 
 
-def _archive_dir_bytes(path: str) -> int:
+# ===========================================================================
+# Issue #5263：worktree archive 跨 issue 整目录回收（TTL + 容量兜底）
+# ===========================================================================
+# 背景：per-issue 快照淘汰（_prune_archive_snapshots）只在单个 issue 目录内保留
+# 最新 N 份，跨 issue 无任何回收——每个历史 issue 目录恒留至少一份 bundle，总量 =
+# 单份体积 × 历史 issue 数单调增长至盘满（实测 98 个目录约 4GB，30 天写满 78G 盘）。
+# 本段补 issue 目录级回收：超 TTL 整目录删除 + 容量兜底按 mtime 由旧到新淘汰。
+
+# issue 目录级 TTL（天）：超期且无活跃任务、未被 /proc/*/cwd 引用 → 删除整个 issue
+# 目录。7 天 = 归档排查窗口（#2041 机器可读记录只告知一次，bundle 恢复排查集中
+# 在任务后短期内）；调整走 GRAPE_WORKTREE_ARCHIVE_TTL_DAYS（env 覆盖优先，<=0 关闭）。
+_ARCHIVE_TTL_DAYS_DEFAULT = 7
+# 容量兜底比例：archive 总量占 shutil.disk_usage().total 超过该比例 → 按 issue
+# 目录 mtime 由旧到新整目录淘汰直至回落。比例而非绝对值适配 40G/78G 等不同盘型；
+# 调整走 GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO（env 覆盖优先，<=0 关闭）。
+_ARCHIVE_CAPACITY_RATIO_DEFAULT = 0.05
+# 活跃任务状态集合：kernel 词表 ACTIVE_TASK_STATUSES 派生（含 queued/dispatched/
+# running/pending_self_report）——手抄集合会漏掉 pending_self_report（在跑等自报），
+# 把活跃任务的归档目录当过期回收；cleanup 侧同口径（Issue #6887 词表棘轮）。
+def _archive_active_task_statuses() -> tuple:
+    from src.kernel.task_states import ACTIVE_TASK_STATUSES
+    return tuple(ACTIVE_TASK_STATUSES)
+
+
+def _archive_ttl_days() -> float:
+    raw = (os.environ.get("GRAPE_WORKTREE_ARCHIVE_TTL_DAYS") or "").strip()
+    if not raw:
+        return float(_ARCHIVE_TTL_DAYS_DEFAULT)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(_ARCHIVE_TTL_DAYS_DEFAULT)
+
+
+def _archive_capacity_ratio() -> float:
+    """容量兜底比例；非法/非有限值回落默认，``<=0`` 按 env 契约关闭容量段。
+
+    Issue #5263 QA：负值不得回落默认 0.05（会把关闭写成开启），必须原样返回负值
+    交由调用方 ``_ratio <= 0`` 关闭，与 ``GRAPE_WORKTREE_ARCHIVE_TTL_DAYS`` 同语义。
+    """
+    raw = (os.environ.get("GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO") or "").strip()
+    if not raw:
+        return _ARCHIVE_CAPACITY_RATIO_DEFAULT
+    try:
+        v = float(raw)
+    except ValueError:
+        return _ARCHIVE_CAPACITY_RATIO_DEFAULT
+    if not math.isfinite(v):
+        return _ARCHIVE_CAPACITY_RATIO_DEFAULT
+    return v
+
+
+_ACTIVE_TASK_COLUMNS = ("id", "issue_id")
+
+
+def query_active_task_column(column: str) -> tuple:
+    """(探测是否成功, 活跃（kernel 词表口径）任务指定列的去重值集合)。
+
+    canonical 共用原语（Issue #5263 QA Dedupe）：worktree_guard 归档回收（issue_id）
+    与 cleanup janitor（id）共用，口径一致。读侧走免锁通道 ``bulk_read.reader()``
+    （持 db_lock 会让心跳/claim 路径排队）。两类失败分开：
+
+    - **缺表/缺列**（``missing_schema``）：worker 本地库无 agent_tasks 表 = 本机
+      没有活跃任务概念（非故障）→ ``(True, set())``，继续回收；
+    - **其它异常**（连接/权限/锁超时）：真故障 → ``(False, set())``，调用方本轮
+      不删任何目录（fail-closed，绝不把「查不到」当「没有活跃任务」）。
+    """
+    if column not in _ACTIVE_TASK_COLUMNS:
+        raise ValueError(f"unsupported active-task column: {column!r}")
+    values: set = set()
+    try:
+        from src.kernel.bulk_read import reader
+        statuses = _archive_active_task_statuses()
+        with reader() as c:
+            ph = ",".join("?" * len(statuses))
+            if column == "id":
+                c.execute(f"SELECT id FROM agent_tasks WHERE status IN ({ph})",
+                          statuses)
+            else:
+                c.execute(f"SELECT DISTINCT issue_id FROM agent_tasks "
+                          f"WHERE status IN ({ph})", statuses)
+            values = {str(r[0]) for r in c.fetchall() if r and r[0]}
+        return True, values
+    except Exception as e:  # noqa: BLE001 - 探测失败按真故障 fail-closed
+        from src.kernel.db_errors import missing_schema
+        if missing_schema(e):
+            log.debug("worktree reset guard: local agent_tasks unavailable, "
+                      f"treating as 'no active tasks': {e}")
+            return True, values
+        log.warning(f"worktree reset guard: active-task lookup failed: {e}")
+        return False, values
+
+
+def _active_issue_keys() -> tuple:
+    """(探测是否成功, 活跃 issue key 集合)。
+
+    实现委托共用原语 ``query_active_task_column("issue_id")``（与 cleanup
+    janitor 的 ``id`` 查询同一套 bulk_read/missing_schema/fail-closed 口径，
+    Issue #5263 QA Dedupe）；key 归一 ``#5`` → ``5``（``lstrip('#')``）。
+    """
+    ok, keys = query_active_task_column("issue_id")
+    return ok, {str(k).lstrip("#") for k in keys}
+
+
+def _archive_dir_in_use(path: str) -> bool:
+    """目录是否被任何进程的 cwd 引用（realpath 位于其下，含等于）。
+
+    扫描异常（/proc 不可读、权限拒绝）**必须按「在用」返回**：把探测失败当
+    「无引用」会在回收窗口内删掉正在使用的目录，保守跳过才是安全姿态。
+    仅当 ``/proc`` 本身不存在（非 Linux）→ 无引用概念，返回 False。
+    单进程 cwd 只有「进程已退出/僵尸」（``ProcessLookupError`` / ``FileNotFoundError``）
+    才视为无 cwd 可判；权限拒绝或其它未知异常一律保守返回 True。
+    """
+    if not os.path.isdir("/proc"):
+        return False
+    try:
+        entries = os.listdir("/proc")
+    except Exception as e:  # noqa: BLE001 - 无法枚举进程 → 保守按在用
+        log.warning(f"worktree reset guard: /proc scan failed, treating archive "
+                    f"dir as in-use: {e}")
+        return True
+    target = os.path.realpath(path)
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            cwd = os.path.realpath(os.readlink(f"/proc/{name}/cwd"))
+        except (ProcessLookupError, FileNotFoundError):
+            continue    # 进程已退出/僵尸，无 cwd 可判
+        except Exception as e:  # noqa: BLE001 - 权限拒绝/未知 → 保守按在用
+            log.debug(f"worktree reset guard: /proc/{name}/cwd unreadable, "
+                      f"treating archive dir as in-use: {e}")
+            return True
+        if cwd == target or cwd.startswith(target.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def path_size_bytes(path: str) -> int:
+    """目录/文件体积（best-effort；读不了的条目按 0 计，不阻断回收/清理）。
+
+    canonical 共用原语（Issue #5263 QA Dedupe）：worktree_guard 归档回收与
+    cleanup sweeper 共用同一实现，不得各写一份。
+    """
+    try:
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+    except OSError:
+        return 0
     total = 0
     for dirpath, _dirnames, filenames in os.walk(path):
         for name in filenames:
@@ -901,6 +1050,10 @@ def _archive_dir_bytes(path: str) -> int:
                 continue
     return total
 
+
+def _archive_dir_bytes(path: str) -> int:
+    """单目录体积：委托 canonical ``path_size_bytes``（#5263 QA Dedupe，两侧不再各写一份）。"""
+    return path_size_bytes(path)
 
 def _safe_mtime(path: str) -> float:
     try:
@@ -961,8 +1114,259 @@ def _prune_archive_to_watermark(archive_root: str) -> tuple:
                     f"{total}B / {max_bytes}B")
     return pruned, failed, total
 
+def _iter_issue_archive_dirs(archive_root: str) -> list:
+    """archive 根下一层 issue 目录 [(name, path, mtime)]（mtime 升序）。
+
+    issue 目录名口径与归档写入侧（``reset_record_path``）一致：数字 issue 号、
+    ``pr_<num>_<uuid>``（PR 订阅伪 issue_id 形态）都可能出现；文件与其它名目录
+    （含任意 ``pr-`` 前缀运维手工物）一律不碰——Spec 只要求数字 issue 号与
+    ``pr_<num>_<uuid>``（Issue #5263 QA 越界项）。mtime 读失败 → 跳过该目录
+    （无法判过期就不删，保守）。
+    """
+    out: list = []
+    try:
+        names = os.listdir(archive_root)
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(archive_root, name)
+        if not os.path.isdir(path):
+            continue
+        if not (name.isdigit() or name.startswith("pr_")):
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError as e:
+            log.debug(f"worktree reset guard: archive dir mtime unreadable, "
+                      f"skip {path}: {e}")
+            continue
+        out.append((name, path, mtime))
+    out.sort(key=lambda t: t[2])   # 旧 → 新
+    return out
+
+
+def _archive_segment_stats() -> dict:
+    """单个回收段的统计骨架（dirs/bytes + 跳过/失败计数）。"""
+    return {"dirs": 0, "bytes": 0, "skipped_active": 0, "skipped_in_use": 0,
+            "skipped_touched": 0, "failed": 0}
+
+
+def _archive_skip_summary(stats: dict) -> dict:
+    """日志用：只列非零的跳过/失败计数。"""
+    return {k: stats.get(k, 0) for k in
+            ("skipped_active", "skipped_in_use", "skipped_touched", "failed")
+            if stats.get(k)}
+
+
+def _archive_dir_deletable(name: str, path: str, mtime_seen: float,
+                           active_keys: set) -> tuple:
+    """删除前三重活性校验（TTL/容量两路共用），返回 (可删, 跳过原因)。
+
+    ① 该 issue 无 queued/dispatched/running 任务（目录名即 issue key，active_keys
+       已含 ``#`` 归一）；② 目录未被任何 /proc/*/cwd 引用；③ 删除前重读 mtime 与
+       首读一致——窗口期内新归档写入 / reset record 落盘都会刷新目录 mtime，
+       首读值过期说明有活跃回写，跳过等下一轮。
+    """
+    if name in active_keys:
+        return False, "skipped_active"
+    if _archive_dir_in_use(path):
+        return False, "skipped_in_use"
+    try:
+        if os.path.getmtime(path) != mtime_seen:
+            return False, "skipped_touched"
+    except OSError:
+        return False, "skipped_touched"
+    return True, ""
+
+
+def _prune_expired_issue_archives(archive_root: str, ttl_days: float | None = None,
+                                  active: tuple | None = None,
+                                  now: float | None = None) -> dict:
+    """超 TTL 的 issue 归档目录整目录删除。
+
+    返回分段统计 dict：``{"dirs", "bytes", "skipped_active", "skipped_in_use",
+    "skipped_touched", "failed"}``（跳过/失败计数真实回传，供调用方汇总）。
+
+    - ``ttl_days`` 缺省读 ``GRAPE_WORKTREE_ARCHIVE_TTL_DAYS``（默认 7）；<=0 关闭；
+    - 目录 mtime 作 last-touch（新快照 / reset record 写入都会刷新，回写活跃即
+      自动续期）；超期目录逐个过三重活性校验，任一不满足跳过并计数（原因入日志）；
+    - 活跃探测失败（``_active_issue_keys`` 返回 ok=False）→ 本轮 0 删除。
+    """
+    stats = _archive_segment_stats()
+    if not archive_root or not os.path.isdir(archive_root):
+        return stats
+    _ttl = _archive_ttl_days() if ttl_days is None else float(ttl_days)
+    if _ttl <= 0:
+        return stats
+    if active is None:
+        active = _active_issue_keys()
+    ok, active_keys = active
+    if not ok:
+        return stats
+    if now is None:
+        import time
+        now = time.time()
+    for name, path, mtime in _iter_issue_archive_dirs(archive_root):
+        if now - mtime <= _ttl * 86400.0:
+            continue
+        deletable, reason = _archive_dir_deletable(name, path, mtime, active_keys)
+        if not deletable:
+            stats[reason] = stats.get(reason, 0) + 1
+            continue
+        size = path_size_bytes(path)
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+        except Exception as e:  # noqa: BLE001 - 单目录失败不阻断其余回收
+            log.warning(f"worktree reset guard: archive TTL rmtree failed "
+                        f"{path}: {e}")
+            stats["failed"] += 1
+            continue
+        stats["dirs"] += 1
+        stats["bytes"] += size
+    skipped = _archive_skip_summary(stats)
+    if stats["dirs"] or skipped:
+        log.info(f"worktree reset guard: archive TTL pruned {stats['dirs']} issue "
+                 f"dir(s) ({stats['bytes']}B, ttl={_ttl}d) under {archive_root}"
+                 + (f" skipped={skipped}" if skipped else ""))
+    return stats
+
+
+def _enforce_archive_capacity(archive_roots, ratio: float | None = None,
+                              active: tuple | None = None) -> dict:
+    """容量兜底：合并 archive 总量超 ``ratio × disk total`` 按 mtime 由旧到新整目录淘汰。
+
+    ``archive_roots`` 可为单个 root（str）或**同一文件系统上的多个 root**列表：
+    ``shutil.disk_usage(roots[0])`` 取所在文件系统 total；总量按组内全部 root 的
+    issue 目录合计（Issue #5263 QA：按单 root 各自对照 total 时，多仓共享盘各自
+    <5% 但合计可远超 5% 而不触发兜底）。淘汰顺序为组内全部 issue 目录按 mtime
+    全局升序；逐目录过三重活性校验后 rmtree，直到回落阈值以下或无可删目录。
+    活跃/引用目录被跳过后继续淘汰次旧目录（floor 只保护「不可删」，不是「必须
+    保留最新」）。探测失败 → 本轮 0 删除（fail-closed 同 TTL 段）。
+
+    返回分段统计 dict（同 ``_prune_expired_issue_archives``）。
+    """
+    stats = _archive_segment_stats()
+    roots = ([archive_roots] if isinstance(archive_roots, str)
+             else list(archive_roots or []))
+    roots = [r for r in roots if r and os.path.isdir(r)]
+    if not roots:
+        return stats
+    _ratio = _archive_capacity_ratio() if ratio is None else float(ratio)
+    if _ratio <= 0:
+        return stats
+    try:
+        usage = shutil.disk_usage(roots[0])
+    except OSError as e:
+        log.warning(f"worktree reset guard: archive disk_usage failed "
+                    f"{roots[0]}: {e}")
+        return stats
+    entries: list = []
+    total_bytes = 0
+    for root in roots:
+        for name, path, mtime in _iter_issue_archive_dirs(root):
+            size = path_size_bytes(path)
+            entries.append((mtime, name, path, size))
+            total_bytes += size
+    cap = usage.total * _ratio
+    if total_bytes <= cap:
+        return stats
+    if active is None:
+        active = _active_issue_keys()
+    ok, active_keys = active
+    if not ok:
+        return stats
+    entries.sort(key=lambda t: (t[0], t[2]))   # 组内全局：mtime 旧 → 新
+    for mtime, name, path, size in entries:
+        if total_bytes <= cap:
+            break
+        deletable, reason = _archive_dir_deletable(name, path, mtime, active_keys)
+        if not deletable:
+            stats[reason] = stats.get(reason, 0) + 1
+            continue
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+        except Exception as e:  # noqa: BLE001 - 单目录失败不阻断其余回收
+            log.warning(f"worktree reset guard: archive capacity rmtree failed "
+                        f"{path}: {e}")
+            stats["failed"] += 1
+            continue
+        stats["dirs"] += 1
+        stats["bytes"] += size
+        total_bytes -= size
+    skipped = _archive_skip_summary(stats)
+    if stats["dirs"] or skipped:
+        log.info(f"worktree reset guard: archive capacity pruned {stats['dirs']} "
+                 f"issue dir(s) ({stats['bytes']}B, {total_bytes}B > "
+                 f"{cap:.0f}B cap) across {len(roots)} root(s) "
+                 f"(first={roots[0]})"
+                 + (f" skipped={skipped}" if skipped else ""))
+    return stats
+
+
+def _archive_recycle_stats(active_ok: bool) -> dict:
+    return {"ttl_dirs": 0, "ttl_bytes": 0, "cap_dirs": 0, "cap_bytes": 0,
+            "skipped_active": 0, "skipped_in_use": 0, "skipped_touched": 0,
+            "failed": 0, "active_probe_ok": active_ok}
+
+
+def archive_recycle_roots(archive_roots, now: float | None = None) -> dict:
+    """多个 archive root 的统一回收入口（容量段按文件系统汇总口径）。
+
+    - TTL 段逐 root 独立（过期与容量无关），超期/跳过/失败计数累加；
+    - 容量段先按 ``os.stat(root).st_dev`` 分组（同一文件系统），再以组内全部
+      root 的 archive 合计占用对照 ``disk_usage().total × ratio``；单 root 便捷
+      入口 ``archive_recycle_once`` 即只传一个 root 的本函数。
+    """
+    roots = sorted({r for r in (archive_roots or []) if r and os.path.isdir(r)})
+    active = _active_issue_keys()
+    stats = _archive_recycle_stats(active[0])
+    if not active[0]:
+        # 活跃探测真故障：本轮不删任何目录（fail-closed），不重复探测第二段
+        log.warning("worktree reset guard: archive recycle skipped this round "
+                    "(active-issue probe failed)")
+        return stats
+    for root in roots:
+        ttl = _prune_expired_issue_archives(root, active=active, now=now)
+        stats["ttl_dirs"] += ttl.get("dirs", 0)
+        stats["ttl_bytes"] += ttl.get("bytes", 0)
+        for key in ("skipped_active", "skipped_in_use", "skipped_touched",
+                    "failed"):
+            stats[key] += ttl.get(key, 0)
+    groups: dict = {}
+    for root in roots:
+        try:
+            dev = ("dev", os.stat(root).st_dev)
+        except OSError as e:
+            log.warning(f"worktree reset guard: archive stat failed {root}: {e}")
+            dev = ("root", root)
+        groups.setdefault(dev, []).append(root)
+    for group_roots in groups.values():
+        cap = _enforce_archive_capacity(group_roots, active=active)
+        stats["cap_dirs"] += cap.get("dirs", 0)
+        stats["cap_bytes"] += cap.get("bytes", 0)
+        for key in ("skipped_active", "skipped_in_use", "skipped_touched",
+                    "failed"):
+            stats[key] += cap.get(key, 0)
+    return stats
+
+
+def archive_recycle_once(archive_root: str, now: float | None = None) -> dict:
+    """issue 目录级回收公开入口（单 root；sweeper / worker housekeeping 共用）。
+
+    先 TTL 后容量兜底（串联：TTL 先删明显过期项，容量段只需处理剩余超额），
+    活跃探测两段共用同一次结果。返回分段统计供调用方两段打印（跳过/失败与
+    探活结果真实回传，不再恒 0）：
+
+    ``{"ttl_dirs", "ttl_bytes", "cap_dirs", "cap_bytes", "skipped_active",
+    "skipped_in_use", "skipped_touched", "failed", "active_probe_ok"}``
+
+    多仓库共享盘需汇总容量口径时用 ``archive_recycle_roots(roots)``。
+    """
+    return archive_recycle_roots([archive_root], now=now)
+
 
 _REMOTE_PROBE_TIMEOUT = 60       # `ls-remote` 远端事实探测上限（网络抖动不影响保守判定）
+
 
 
 def _is_reset_ignored_path(rel_path: str) -> bool:
@@ -1479,6 +1883,28 @@ def _prune_archive_snapshots(issue_archive_dir: str) -> int:
         archive_snapshot_dirs(issue_archive_dir), _archive_keep_limit(),
         issue_archive_dir=issue_archive_dir, label="worktree reset guard",
         ignore_errors=True)
+
+def _prune_archive_snapshots_stats(issue_archive_dir: str) -> dict:
+    """per-issue 快照淘汰的带体积版本（Issue #5263：sweeper 需回传 per_issue_bytes）。
+
+    返回 ``{"dirs": 删除份数, "bytes": 回收字节数, "failed": 失败数}``。
+    """
+    snapshots = archive_snapshot_dirs(issue_archive_dir)
+    keep = _archive_keep_limit()
+    stats = {"dirs": 0, "bytes": 0, "failed": 0}
+    for path in snapshots[:-keep]:
+        size = path_size_bytes(path)
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+            stats["dirs"] += 1
+            stats["bytes"] += size
+        except Exception as e:  # noqa: BLE001 - 清理失败不影响归档主流程
+            stats["failed"] += 1
+            log.warning(f"worktree reset guard: prune snapshot failed {path}: {e}")
+    if stats["dirs"]:
+        log.info(f"worktree reset guard: pruned {stats['dirs']} old snapshot(s) "
+                 f"({stats['bytes']}B) under {issue_archive_dir} (keep={keep})")
+    return stats
 
 
 def _snapshot_untracked(wt_dir: str, archive_dir: str, untracked: list,
@@ -2519,7 +2945,7 @@ def _dirty_patch_files(patch_path: str) -> list:
     return files
 
 
-def _iter_issue_archive_dirs(repo_key: str, issue_num) -> list:
+def _iter_repo_issue_archive_dirs(repo_key: str, issue_num) -> list:
     """该 Issue 归档根下的候选归档目录绝对路径（不保证含 manifest）。"""
     root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
     try:
@@ -2546,7 +2972,7 @@ def latest_archived_dirty_patch(repo_key: str, issue_num, agent_type: str = "") 
             if os.path.isfile(p):
                 return p
         cands = []
-        for ad in _iter_issue_archive_dirs(repo_key, issue_num):
+        for ad in _iter_repo_issue_archive_dirs(repo_key, issue_num):
             p = os.path.join(ad, DIRTY_PATCH_NAME)
             if os.path.isfile(p):
                 cands.append((os.path.getmtime(p), p))
@@ -2847,7 +3273,7 @@ def _record_archive_dir(rec: dict, repo_key: str, issue_num, agent_type: str = "
                 return _d
     cands = []
     try:
-        for ad in _iter_issue_archive_dirs(repo_key, issue_num):
+        for ad in _iter_repo_issue_archive_dirs(repo_key, issue_num):
             mp = os.path.join(ad, MANIFEST_NAME)
             if not os.path.isfile(mp):
                 continue

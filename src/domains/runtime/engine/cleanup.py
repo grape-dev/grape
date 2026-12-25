@@ -1602,19 +1602,12 @@ def _sweeper_env_int(name: str, default: int, minimum: int = 0) -> int:
 
 
 def _path_size_bytes(path: str) -> int:
-    try:
-        if os.path.isfile(path):
-            return os.path.getsize(path)
-    except OSError:
-        return 0
-    total = 0
-    for dirpath, _dirnames, filenames in os.walk(path):
-        for name in filenames:
-            try:
-                total += os.path.getsize(os.path.join(dirpath, name))
-            except OSError:
-                continue
-    return total
+    """目录/文件体积（canonical 实现在 ``worktree_guard.path_size_bytes``）。
+
+    Issue #5263 QA Dedupe：与归档回收侧共用同一实现，不再各写一份。
+    """
+    from src.domains.runtime.engine import worktree_guard
+    return worktree_guard.path_size_bytes(path)
 
 
 def _iter_reset_archives(workspace: str | None = None):
@@ -1703,6 +1696,78 @@ def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
         log.info(f"sweeper bundle retention cleaned {cleaned} archive snapshot(s) "
                  f"(max={max_bytes}B)")
     return cleaned, failed
+
+
+def _prune_issue_archive_retention(workspace: str | None = None,
+                                   now: float | None = None) -> dict:
+    """worktree 归档跨 issue 回收（Issue #5263）：per-issue 段 + 整目录段两段统计。
+
+    复用 canonical 实现（``worktree_guard``），sweeper 不另立口径：
+
+    - **per-issue 段**：``_prune_archive_snapshots``（每 issue 保留最新 N 份，
+      ``GRAPE_WORKTREE_ARCHIVE_KEEP``，语义不变）；
+    - **整目录段**：``archive_recycle_once``（超 TTL 整目录删除 +
+      ``shutil.disk_usage`` 比例容量兜底，删除前三重活性校验——无活跃任务 /
+      未被 /proc/*/cwd 引用 / mtime 未回写）。
+
+    返回 ``{"per_issue_dirs", "per_issue_bytes", "issue_dirs", "issue_bytes",
+    "ttl_dirs", "ttl_bytes", "cap_dirs", "cap_bytes", "skipped_active",
+    "skipped_in_use", "skipped_touched", "failed", "active_probe_ok"}``：两段字节数
+    真实回传（不再手算/漏赋），跳过/失败计数与活跃探测结果同样回传，调用方按两段
+    打印回收量（不再恒输出 0MB）。
+    """
+    res = {"per_issue_dirs": 0, "per_issue_bytes": 0, "issue_dirs": 0,
+           "issue_bytes": 0, "ttl_dirs": 0, "ttl_bytes": 0, "cap_dirs": 0,
+           "cap_bytes": 0, "skipped_active": 0, "skipped_in_use": 0,
+           "skipped_touched": 0, "failed": 0, "active_probe_ok": True}
+    from src.domains.runtime.engine import worktree_guard
+    roots: set = set()
+    for issue_dir, _dirs in _iter_reset_archives(workspace):
+        roots.add(os.path.dirname(issue_dir))   # archive root（多 issue 去重）
+        try:
+            snap = worktree_guard._prune_archive_snapshots_stats(issue_dir)
+        except Exception as e:  # noqa: BLE001 - 单目录失败不阻断其余回收
+            res["failed"] += 1
+            log.warning(f"sweeper archive keep prune failed {issue_dir}: {e}")
+            continue
+        res["per_issue_dirs"] += snap.get("dirs", 0)
+        res["per_issue_bytes"] += snap.get("bytes", 0)
+        res["failed"] += snap.get("failed", 0)
+    if roots:
+        # 整目录段一次传入全部 root：容量兜底按文件系统汇总（多仓共享盘合计口径）
+        try:
+            stats = worktree_guard.archive_recycle_roots(sorted(roots), now=now)
+        except Exception as e:  # noqa: BLE001 - 失败不阻断其余回收
+            res["failed"] += 1
+            res["active_probe_ok"] = False
+            log.warning(f"sweeper archive recycle failed "
+                        f"roots={len(roots)}: {e}")
+        else:
+            res["ttl_dirs"] += stats.get("ttl_dirs", 0)
+            res["ttl_bytes"] += stats.get("ttl_bytes", 0)
+            res["cap_dirs"] += stats.get("cap_dirs", 0)
+            res["cap_bytes"] += stats.get("cap_bytes", 0)
+            for key in ("skipped_active", "skipped_in_use", "skipped_touched",
+                        "failed"):
+                res[key] += stats.get(key, 0)
+            res["active_probe_ok"] = bool(
+                res["active_probe_ok"] and stats.get("active_probe_ok", True))
+    res["issue_dirs"] = res["ttl_dirs"] + res["cap_dirs"]
+    res["issue_bytes"] = res["ttl_bytes"] + res["cap_bytes"]
+    if res["per_issue_dirs"] or res["per_issue_bytes"]:
+        log.info(f"sweeper archive per-issue snapshots pruned "
+                 f"{res['per_issue_dirs']} snapshot(s) "
+                 f"{res['per_issue_bytes']}B")
+    if res["issue_dirs"] or not res["active_probe_ok"] or res["failed"]:
+        log.info(f"sweeper archive issue dirs pruned {res['issue_dirs']} "
+                 f"dir(s) {res['issue_bytes']}B "
+                 f"(ttl={res['ttl_dirs']} capacity={res['cap_dirs']}) "
+                 f"skipped_active={res['skipped_active']} "
+                 f"skipped_in_use={res['skipped_in_use']} "
+                 f"skipped_touched={res['skipped_touched']} "
+                 f"failed={res['failed']} "
+                 f"active_probe_ok={res['active_probe_ok']}")
+    return res
 
 
 def _build_cache_root() -> str:
@@ -1887,6 +1952,12 @@ def _sweep_opencode_state_db() -> dict:
             "freed_bytes": result.freed_bytes}
 
 
+def _archive_retention_counts() -> tuple:
+    """``_prune_issue_archive_retention`` 的 dict 结果折算成 (cleaned, failed)。"""
+    res = _prune_issue_archive_retention()
+    cleaned = int(res.get("per_issue_dirs", 0)) + int(res.get("issue_dirs", 0))
+    return cleaned, int(res.get("failed", 0))
+
 def _worker_log_files() -> list[str]:
     """待 copytruncate 的重定向日志（无进程内 handler 持有）。
 
@@ -1925,7 +1996,8 @@ def _sweep_worker_logs() -> None:
 def sweep_disk_retention_once() -> dict:
     cleaned = failed = 0
     for name, fn in (("bundle", _prune_bundle_retention),
-                     ("build_cache", _prune_build_cache_retention)):
+                     ("build_cache", _prune_build_cache_retention),
+                     ("issue_archive", _archive_retention_counts)):
         try:
             _c, _f = fn()
             cleaned += _c
@@ -2198,25 +2270,19 @@ def _active_task_status_sql() -> tuple[str, tuple]:
 
 
 def _query_active_task_ids() -> tuple[bool, set]:
-    ids: set = set()
-    try:
-        # G-01/A7 棘轮正解：读侧走免锁通道 bulk_read.reader()，不持 db_lock
-        # （持锁 fetchall 会让心跳/claim 路径排队，check_async_blocking 拦截）。
-        from src.kernel.bulk_read import reader
-        placeholders, statuses = _active_task_status_sql()
-        with reader() as c:
-            c.execute(f"SELECT id FROM agent_tasks WHERE status IN ({placeholders})", statuses)
-            ids = {str(r[0]) for r in c.fetchall() if r and r[0]}
-        return True, ids
-    except Exception as e:
-        from src.kernel.db_errors import missing_schema
-        if missing_schema(e):
-            # 缺表 = 本机无活跃任务概念（不是故障）：照 口径继续按 TTL 清理。
-            log.debug("sweeper: local agent_tasks unavailable, treating this round as "
-                      f"'no active tasks': {e}")
-            return True, ids
-        log.warning(f"sweeper active-task lookup failed: {e}")
-        return False, ids
+    """(探测是否成功, queued/dispatched/running 的 task_id 集合)。
+
+    实现委托 canonical 共用原语 ``worktree_guard.query_active_task_column("id")``
+    （Issue #5263 QA Dedupe：与归档回收侧 issue_id 查询同一套 bulk_read/
+    missing_schema/fail-closed 口径）：
+
+    - **缺表/缺列**（``missing_schema``）：worker 本地库无 agent_tasks 表 = 本机
+      没有活跃任务概念（非故障）→ ``(True, set())``，继续按 TTL 清理；
+    - **其它异常**（连接/权限/锁超时）：真故障 → ``(False, set())``，调用方本轮
+      不删任何东西（fail-closed）。
+    """
+    from src.domains.runtime.engine import worktree_guard
+    return worktree_guard.query_active_task_column("id")
 
 
 def _sweep_opencode_tmpdirs(now: float, roots=None, probe=None) -> int:
