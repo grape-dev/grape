@@ -343,9 +343,9 @@ def get_grape_account_by_id_read(user_id: str) -> "dict | None":
         from src.kernel.bulk_read import reader as _reader
         with _reader("mgmt") as c:
             c.execute(
-                "SELECT id, username, email, password_hash, nickname, avatar_url, "
+                "SELECT id, username, NULL, password_hash, nickname, avatar_url, "
                 "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
-                "email_is_placeholder, created_by_oauth "
+                "email_is_placeholder, created_by_oauth, email_enc, email_bi "
                 "FROM grape_accounts WHERE id=?",
                 (user_id,),
             )
