@@ -5519,7 +5519,13 @@ def _write_kill_failed_runtime_only(sandbox_id: str, now_iso: str, error: str = 
 
 def _is_platform_admin_user(user: dict) -> bool:
     u = user or {}
-    return str(u.get("token_type") or "") == "admin" or bool(u.get("is_admin"))
+    if str(u.get("token_type") or "") == "admin" or bool(u.get("is_admin")):
+        return True
+    try:
+        from src.domains.mgmt import public as _mg_pa
+        return _mg_pa.is_platform_admin_user(u)
+    except Exception:
+        return False
 
 
 def _cloud_sandbox_visible_repo_keys(user: dict):
@@ -6319,7 +6325,7 @@ def runtime_skill_egress(skill_name: str = "", skill_id: int = 0,
 
 @router.get("/admin/sandbox/engines", operation_id="runtime_sandbox_engines",
             summary="查询引擎维度沙箱开关")
-def get_engine_sandbox_config(user: dict = Depends(require_no_session_token)):
+def get_engine_sandbox_config(user: dict = Depends(require_no_session_token_or_admin)):
     if not _is_platform_admin_user(user):
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": "ADMIN_ONLY",

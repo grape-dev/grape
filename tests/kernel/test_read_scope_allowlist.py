@@ -29,7 +29,6 @@ FROZEN: dict[str, str] = {
     "settings_sandbox_platforms": "/api/settings/sandbox-platforms",
     "settings_provider_configs": "/api/settings/sandbox-provider-configs",
     "settings_sandbox_providers": "/api/settings/sandbox-providers",
-    "runtime_sandbox_engines": "/api/runtime/admin/sandbox/engines",
     "runtime_cloud_sandboxes": "/api/runtime/cloud-sandboxes",
     "runtime_credential_tasks": "/api/runtime/credentials/{cid}/tasks",
     "runtime_credential_worker_instances": "/api/runtime/credentials/{cid}/worker-instances",

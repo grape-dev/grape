@@ -8563,6 +8563,11 @@ def managed_repo_keys_lookup(keys) -> frozenset[str] | None:
         return None
 
 
+def is_platform_admin_user(user: dict) -> bool:
+    from src.domains.mgmt.auth.platform_admin import is_platform_admin_user as _impl
+    return _impl(user)
+
+
 try:
     from src.kernel.subgroup_routing import install_managed_repo_keys_loader as _install_loader
     _install_loader(managed_repo_keys_lookup)

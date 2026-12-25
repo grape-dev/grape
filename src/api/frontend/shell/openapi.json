@@ -27746,7 +27746,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/runtime/pr-review-anchor": {
@@ -49634,6 +49634,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "fd43cf675e",
+  "x-source-commit": "4e2f03c6f",
   "x-generated-at": "2026-12-25T14:41:31.177018+00:00"
 }
