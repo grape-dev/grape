@@ -109,6 +109,7 @@ def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
     _is_personal = is_personal_scope(org_id)
     _filt_org = 0 if _is_personal else org_id
     keys: set[str] = set()
+    _managed_fallback = True
     try:
         cached = get_user_repos(uid) or []
     except Exception as e:
@@ -121,19 +122,20 @@ def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
         else:
             try:
                 rows = _filter_repos(uid, cached, org_id=_filt_org)
+                keys |= {str((r or {}).get("repo_key") or "") for r in rows}
+                _managed_fallback = False
             except Exception as e:
                 _raise_lock_timeout(e)
                 log.warning(f"obs visible_repo_keys org filter failed user={uid}: {e}")
-                rows = []
-            keys |= {str((r or {}).get("repo_key") or "") for r in rows}
     # user_repos 是同步缓存：本人名下已托管但没进缓存的仓库，用托管关系兜底，
     # 否则这些仓库上的告警/可观测数据对本人永远不可见（repo 视图直接 404）。
-    try:
-        _scope_org = "" if _is_personal else org_id
-        keys |= {str((r or {}).get("repo_key") or "") for r in org_managed_repos(uid, _scope_org)}
-    except Exception as e:
-        _raise_lock_timeout(e)
-        log.warning(f"obs visible_repo_keys org managed fallback failed user={uid}: {e}")
+    if _managed_fallback:
+        try:
+            _scope_org = "" if _is_personal else org_id
+            keys |= {str((r or {}).get("repo_key") or "") for r in org_managed_repos(uid, _scope_org)}
+        except Exception as e:
+            _raise_lock_timeout(e)
+            log.warning(f"obs visible_repo_keys org managed fallback failed user={uid}: {e}")
     if _is_personal:
         try:
             _names = [user.get("username") or "", user.get("gitcode_id") or ""]
