@@ -27,7 +27,7 @@
 ### 2. 编辑定位与高亮
 
 `editKey(id)` 打开编辑区、选中 Key、清空行内详情后，递增 `keyEditSeq` 并置
-`keyEditorHighlight = true`（1.8 秒后自动清除；再次点击会重置计时并再次定位）。
+`keyEditorHighlight = true`（具名常量 `KEY_EDITOR_HIGHLIGHT_MS = 1800`，`<undecided>` 登记见 `docs/issue-8031/pending-values.md`，自动清除；再次点击会重置计时并再次定位）。
 视图通过 `watch(keyEditSeq)` 在 `nextTick` 后对 `ref="keyEditorEl"` 调用
 `scrollIntoView({ block: 'start' })`，并在 `prefers-reduced-motion` 下使用即时滚动；
 随后将焦点移到编辑区容器（`tabindex="-1"`），屏幕阅读器与键盘用户可直接进入。

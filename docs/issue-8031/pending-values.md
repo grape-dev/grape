@@ -9,6 +9,8 @@
 
 ## 待决策数值
 
-| 环境变量 | 位置 | 当前默认值 | 状态 | 缺的证据 |
+| 环境变量 / 常量 | 位置 | 当前默认值 | 状态 | 缺的证据 |
 |---|---|---|---|---|
 | `GRAPE_AUTHZ_SYNC_ASYNC_WORKERS` | `src/domains/authz/vcs_role_sync_executor.py::_ASYNC_WORKERS_DEFAULT` | `4` | `<undecided>` | vcs 角色同步触发面（webhook 成员事件 / 登录回灌 / 组织绑定）的并发在途量与上游探测 p95 时延实测，以及线程池排队与上游限流边界；定值前无法判断 4 路是否打满上游或长期闲置 |
+| `GRAPE_AUTHZ_WEBHOOK_BATCH_SIZE` | `src/domains/authz/vcs_role_sync_webhook.py::_WEBHOOK_EVENT_BATCH_DEFAULT` | `200` | `<undecided>` | mgmt 侧 webhook 事件消费的单轮批量大小需按生产事件峰值、单条处理耗时与对账周期内可消费积压实测确定；当前为工程占位值 |
+| `KEY_EDITOR_HIGHLIGHT_MS`（前端常量，非环境变量） | `src/api/frontend/app/src/views/permissions/useKeyAdmin.js` | `1800` | `<undecided>` | 编辑区临时高亮反馈时长缺少五源依据，需要产品/UX 时长要求或前端实测（含减弱动效与可访问性审阅）确认 |

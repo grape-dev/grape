@@ -16,6 +16,10 @@ import {
 // 未做目标浏览器加载实测：<undecided: 需要 /authz/effective 扇出规模与耗时实测以收敛并发上限>。
 const MAX_EFFECTIVE_CONCURRENCY = 6
 
+// 数值五源（架构守护 B2，Issue #8031，docs/issue-8031/pending-values.md）：编辑区临时高亮反馈时长；
+// <undecided: 需要产品/UX 高亮反馈时长要求或前端实测>。
+const KEY_EDITOR_HIGHLIGHT_MS = 1800
+
 /** 个人 API Key 授权编辑：加载绑定/范围、切换详情、保存/撤销授权。 */
 export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, scopeLabel, setTab }) {
   const keyId = ref('')
@@ -73,7 +77,7 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     keyEditorTimer = setTimeout(() => {
       keyEditorHighlight.value = false
       keyEditorTimer = null
-    }, 1800)
+    }, KEY_EDITOR_HIGHLIGHT_MS)
   }
   async function fetchKeyBindings() {
     const r = await call('GET', '/authz/key-bindings')
