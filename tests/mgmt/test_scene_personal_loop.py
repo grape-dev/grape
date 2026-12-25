@@ -359,6 +359,40 @@ class CopyConcurrencyTest(unittest.TestCase):
         self.assertEqual(deletes, [], "命中 exists 的分支不应删除对象")
         self.assertEqual(sp._LOCKS, {}, "锁条目用后必须清理（不留累积）")
 
+    def test_copy_writes_through_real_local_storage(self):
+        """真存储闭环（N3 回归）：对象键必须能被 LocalStorage 接受并落盘。
+
+        上一轮的 fake storage 不校验键，才让「_dst_key_for 返回 None」溜过去；
+        这里用真实 LocalStorage 写一次，键非法会直接抛 ValueError。
+        """
+        import tempfile
+
+        from src.domains.runtime.storage.local import LocalStorage
+        import src.domains.mgmt.skill_personal as sp
+
+        uid = "d19c6643-d7db-41cd-84b1-07d59ccae889"
+        row = {"skill_name": "regression-gate", "agent_type": "agent",
+               "description": "d", "category_id": 3}
+        payload = b"PK\x03\x04fake-zip-bytes"
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = LocalStorage(tmp)
+            with mock.patch.object(sp, "find_personal_skill", return_value=0), \
+                    mock.patch("src.domains.mgmt.user.db.get_skill_by_id", return_value=dict(row)), \
+                    mock.patch("src.domains.runtime.public.get_skill_storage",
+                               return_value=storage), \
+                    mock.patch.object(sp, "_read_source_payload", return_value=payload), \
+                    mock.patch("src.domains.mgmt.user.db.upsert_skill_obs", return_value=108), \
+                    mock.patch.object(sp, "_write_skill_detail"), \
+                    mock.patch.object(sp, "_announce_copy"), \
+                    mock.patch("src.domains.runtime.public.read_one_any", return_value=(None,)):
+                res = sp._ensure_skill_in_scope(7, "user", uid, {"id": uid})
+            self.assertTrue(res["copied"], res)
+            key = sp._dst_key_for("user", uid, "regression-gate")
+            on_disk = os.path.join(tmp, *key.split("/"))
+            self.assertTrue(os.path.isfile(on_disk), f"包未落盘: {on_disk}")
+            with open(on_disk, "rb") as f:
+                self.assertEqual(f.read(), payload)
+
     def test_rollback_keeps_object_when_row_exists(self):
         """回滚前发现目标作用域已有同名行 → 保留对象（并发方/既有技能正在用这个键）。"""
         import src.domains.mgmt.skill_personal as sp
