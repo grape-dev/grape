@@ -12,6 +12,10 @@ from pathlib import Path
 
 ISSUE_RE = re.compile(r'\b(?:Issue|issue|PR|QA)\s*#?\s*\d+|(?<![\w#])#\d{2,}(?!\d)')
 UNDECIDED_RE = re.compile(r'<\s*undecided\b[^>]*>', re.I)
+REGISTERED_UNDECIDED_RE = re.compile(r'来源\s*=?\s*五源登记.*<\s*undecided\b[^>]*>', re.I)
+PENDING_SECTION_RE = re.compile(r'pending|待决策|待定', re.I)
+NON_PENDING_SECTION_RE = re.compile(
+    r'source[\s-]*backed|not\s+pending|已定案|非待决策|非退避', re.I)
 LONG_BLOCK_MIN = 10
 
 GOVERNED_FILES = (
@@ -70,6 +74,7 @@ def analyze_text(text: str) -> dict:
     comments = [t for t in tokens if t.type == tokenize.COMMENT]
     issue_refs = []
     undecided = []
+    undecided_registered = []
     comment_only_rows = set()
     for t in comments:
         row = t.start[0]
@@ -77,6 +82,8 @@ def analyze_text(text: str) -> dict:
             issue_refs.append(row)
         if UNDECIDED_RE.search(t.string):
             undecided.append(row)
+            if REGISTERED_UNDECIDED_RE.search(t.string):
+                undecided_registered.append(row)
         if lines[row - 1].strip().startswith("#"):
             comment_only_rows.add(row)
     long_blocks = []
@@ -92,7 +99,8 @@ def analyze_text(text: str) -> dict:
             i = j + 1
         else:
             i += 1
-    return {"issue_refs": issue_refs, "undecided": undecided, "long_blocks": long_blocks}
+    return {"issue_refs": issue_refs, "undecided": undecided,
+            "undecided_registered": undecided_registered, "long_blocks": long_blocks}
 
 
 def _norm_path(path: str) -> str:
@@ -106,12 +114,34 @@ PENDING_LEDGER_GLOB = "docs/issue-*/pending-values.md"
 LEDGER_PATH_RE = re.compile(r"`((?:src|scripts|configs)/[^`\s]+)`")
 
 
+def _pending_table_text(text: str) -> str:
+    """Keep only markdown table rows under pending-value headings of a ledger."""
+    rows: list[str] = []
+    headings: list[tuple[int, str]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            level = len(stripped) - len(stripped.lstrip("#"))
+            headings = [h for h in headings if h[0] < level]
+            headings.append((level, stripped))
+            continue
+        if not stripped.startswith("|") or not headings:
+            continue
+        chain = " ".join(h for _, h in headings)
+        if NON_PENDING_SECTION_RE.search(chain):
+            continue
+        if not PENDING_SECTION_RE.search(chain):
+            continue
+        rows.append(line)
+    return "\n".join(rows)
+
+
 def registered_undecided_paths(root: str | Path = ".") -> set[str]:
     """Paths whose <undecided> line comments are registered in a pending-values ledger."""
     root = Path(root)
     paths: set[str] = set()
     for ledger in sorted(root.glob(PENDING_LEDGER_GLOB)):
-        for match in LEDGER_PATH_RE.finditer(_read(ledger)):
+        for match in LEDGER_PATH_RE.finditer(_pending_table_text(_read(ledger))):
             paths.add(_norm_path(match.group(1)))
     return paths
 
@@ -119,9 +149,12 @@ def registered_undecided_paths(root: str | Path = ".") -> set[str]:
 def counts(text: str, registered_undecided: bool = False) -> dict:
     a = analyze_text(text)
     undecided = a["undecided"]
-    registered = len(undecided) if registered_undecided else 0
+    registered_rows = a.get("undecided_registered", [])
     if registered_undecided:
-        undecided = []
+        undecided = [row for row in undecided if row not in registered_rows]
+        registered = len(registered_rows)
+    else:
+        registered = 0
     result = {
         "issue_refs": len(a["issue_refs"]),
         "undecided": len(undecided),
@@ -201,11 +234,12 @@ def collect(base: str = "", head: str = "HEAD") -> dict:
     files = changed_python_files(base, head)
     current = {}
     baseline = {}
+    registered_paths = registered_undecided_paths(".")
     for f in files:
         p = Path(f)
         if not p.exists():
             continue
-        registered = _norm_path(f) in registered_undecided_paths(".")
+        registered = _norm_path(f) in registered_paths
         current[f] = counts(_read(p), registered)
         old = _git("show", f"{base}:{f}")
         if old:
