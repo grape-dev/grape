@@ -6,7 +6,7 @@ from src.kernel.config import log, WORKSPACE_DIR, env_int
 from src.kernel.agent_roles import (
     CONTEXT_CONSUMERS, ENTRY_ROLE, RELEASE_EVIDENCE, REVIEW_OWNERS,
     ROLE_ALIGNER, ROLE_GENERATOR, ROLE_PLANNER, ROLE_VALIDATOR,
-    role_to_legacy, to_role,
+    resolve_agent_meta, role_to_legacy, to_role,
 )
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.kernel.log_dedupe import alert_once, alert_state
@@ -2080,12 +2080,9 @@ def get_agent_display_name(agent_type: str) -> str:
         if os.path.exists(_path):
             with open(_path, "r", encoding="utf-8") as _f:
                 _data = json.load(_f)
-            from src.kernel.agent_roles import role_to_legacy, to_role
-            _role = to_role(agent_type)
-            for _key in (agent_type, _role, role_to_legacy(_role)):
-                _meta = _data.get(_key)
-                if isinstance(_meta, dict):
-                    return _meta.get("name", "") or agent_type
+            _meta = resolve_agent_meta(_data, agent_type)
+            if _meta:
+                return _meta.get("name", "") or agent_type
     except Exception as e:
         log.warning(f"get_agent_display_name failed for {agent_type}: {e}")
     return agent_type

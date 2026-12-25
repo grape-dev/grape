@@ -7,29 +7,29 @@
 version: 2
 agents:
   aligner:
-    duty: 需求收集、澄清与收敛
+    duty: 收集需求、引导澄清并收敛为清晰目标
     seek: 新需求 / 需求描述不清需要澄清引导
-    duty_en: requirement intake, clarification and convergence
+    duty_en: collect requirements, guide clarification, and converge them into clear goals
     seek_en: new requirements / unclear requirements needing clarification
   planner:
-    duty: 方案设计与任务拆解
+    duty: 设计实现方案并拆解任务
     seek: 需求已明确，需要制定方案并拆解任务
-    duty_en: solution design and task breakdown
+    duty_en: design implementation plans and break down tasks
     seek_en: requirements are clear and need a plan and task breakdown
   generator:
-    duty: 编写代码、修改配置、运行构建与测试
-    seek: 需要动手实现的工作——写代码、修问题、改配置、写脚本
-    duty_en: write code, modify configs, run builds and tests
-    seek_en: hands-on work — coding, fixing issues, changing configs, writing scripts
+    duty: 编写代码、修改文件、运行构建与测试
+    seek: 需要动手实现的工作——写代码、修问题、改文件、写脚本
+    duty_en: write code, edit files, run builds and tests
+    seek_en: hands-on work — coding, fixing issues, changing files, writing scripts
   validator:
-    duty: 审查交付物与核对验收标准
+    duty: 审查代码与交付物，核对验收标准
     seek: 代码或交付物需要审查、验收标准需要核对
-    duty_en: review deliverables and verify acceptance criteria
+    duty_en: review code and deliverables, verify acceptance criteria
     seek_en: code or deliverables to review, acceptance criteria to verify
   releaser:
-    duty: 构建部署、发布与运维收尾
+    duty: 构建部署、发布管理、回滚与故障排查
     seek: 构建、部署、发布、回滚与故障排查
-    duty_en: build, deployment, release and operations wrap-up
+    duty_en: build and deploy, manage releases, roll back, and troubleshoot
     seek_en: builds, deployments, releases, rollbacks and troubleshooting
 routing_rule: >-
   交办统一走平台 A2A 路由(命令与校验脚本见对应 runbook),必带 issue_number;
