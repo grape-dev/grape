@@ -39,6 +39,7 @@ def _clean():
         except Exception:
             pass
         db.commit()
+    al._short_cache_clear("firing")
 
 def _grant(repo_key):
     from src.kernel.session_manager import db, db_lock
@@ -87,6 +88,7 @@ def _set_rule(name, **fields):
         c = db.cursor()
         c.execute(f"UPDATE obs_alert_rules SET {sets} WHERE name=?", (*fields.values(), name))
         db.commit()
+        al._short_cache_clear("rules")
 
 @pytest.fixture(autouse=True)
 def _setup():
@@ -792,18 +794,32 @@ def test_admin_api_lists_global_rules_and_writes_policy():
     finally:
         app.dependency_overrides.pop(require_admin, None)
 
-def test_evaluate_escalates_long_running_event_once():
+def test_evaluate_escalates_long_running_event_once(monkeypatch):
     """开放事件持续超过 escalate_json.after_sec → 产生升级候选并把级别抬高（只升一次）。"""
+    import asyncio
     rid = _rules_by_name()["task_stuck"]["id"]
-    al.set_rule_policy(rid, {"escalate_json": '{"after_sec":60,"severity":"critical"}'})
+    al.set_rule_policy(rid, {"escalate_json": '{"after_sec":60,"severity":"critical"}',
+                             "notify_channels": "feishu"})
     old = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
     _insert_event(rid, "task_stuck", REPO, first_iso=old)
     r = al.evaluate_rules()
     esc = [e for e in r["new_events"] if e.get("escalated")]
     assert len(esc) == 1, r["new_events"]
     assert esc[0]["severity"] == "critical" and esc[0]["repo_key"] == REPO
+    assert not (_events(rule_id=rid)[0]["escalated_at"] or "").strip()
+
+    async def _fake_send(rule, ev, text, stats):
+        stats["sent"] += 1
+        return True
+
+    monkeypatch.setattr(al, "_send_event_text", _fake_send)
+    loop = asyncio.new_event_loop()
+    try:
+        s = loop.run_until_complete(al.notify_fired_events(esc))
+    finally:
+        loop.close()
+    assert s["sent"] == 1, s
     assert _events(rule_id=rid)[0]["escalated_at"], "escalated_at 未落库"
-    # 已升级过 → 不再重复产生升级候选
     r2 = al.evaluate_rules()
     assert [e for e in r2["new_events"] if e.get("escalated")] == []
 

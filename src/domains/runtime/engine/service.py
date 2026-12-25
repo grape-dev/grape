@@ -13023,6 +13023,8 @@ def heartbeat_consolidated(credential_id: int, runtime_ids: list[int], client_ip
             "UPDATE runtime_credentials SET last_seen_at=?, last_ip=? WHERE id=? AND status='active'",
             (now, client_ip, credential_id)
         )
+        from src.domains.runtime.public import restore_device_state_by_id_cursor
+        restore_device_state_by_id_cursor(c, credential_id, now)
         if runtime_ids:
             ph = ",".join("?" for _ in runtime_ids)
             c.execute(

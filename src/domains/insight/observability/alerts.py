@@ -285,6 +285,8 @@ SEED_RULES: List[Dict[str, Any]] = [
         "name": "runtime_silent", "kind": "gap", "level": "user", "metric": "gap_runtime",
         "comparator": "gt", "threshold": 900, "window_sec": 0, "for_sec": 0,
         "severity": "warning", "seed_source": "GrapeGapRuntimeSilent",
+        "notify_channels": "feishu",
+        "escalate_json": '{"after_sec": 86400, "severity": "critical", "channels": "feishu"}',
         "description": "引擎/设备超过 15 分钟没有心跳上报（可能是 worker 掉线或网络被挡）；"
                        "从未上报过的凭证不算缺失，超过 7 天没上报视为已退役不再报",
     },
@@ -624,6 +626,21 @@ def seed_rules() -> int:
                     n += 1
         except Exception as e:
             log.warning(f"obs seed rule completed_no_handoff migrate failed: {e}")
+        try:
+            c.execute("SELECT id, notify_channels, escalate_json FROM obs_alert_rules"
+                      " WHERE seed_source='GrapeGapRuntimeSilent'")
+            _seed = next((r for r in SEED_RULES if r["name"] == "runtime_silent"), {})
+            for _rid, _chans, _esc in c.fetchall():
+                _new_chans = (_chans or "").strip() or (_seed.get("notify_channels") or "")
+                _new_esc = (_esc or "").strip() or (_seed.get("escalate_json") or "")
+                if _new_chans != (_chans or "") or _new_esc != (_esc or ""):
+                    c.execute("UPDATE obs_alert_rules SET notify_channels=?, escalate_json=?"
+                              " WHERE id=?", (_new_chans, _new_esc, _rid))
+                    if c.rowcount:
+                        log.warning("obs alert rule runtime_silent notify/escalation backfilled")
+                        n += 1
+        except Exception as e:
+            log.warning(f"obs seed rule runtime_silent backfill failed: {e}")
         for r in SEED_RULES:
             try:
                 c.execute("SELECT id FROM obs_alert_rules WHERE name=?", (r["name"],))
@@ -632,10 +649,13 @@ def seed_rules() -> int:
                 c.execute(
                     "INSERT INTO obs_alert_rules (name, kind, level, metric, comparator, threshold,"
                     " window_sec, for_sec, severity, dim_filter, enabled, notify_channels,"
-                    " description, seed_source) VALUES (?,?,?,?,?,?,?,?,?,'',?,'',?,?)",
+                    " description, seed_source, escalate_json)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,'',?,?,?,?,?)",
                     (r["name"], r.get("kind") or "metric", r["level"], r["metric"],
                      r["comparator"], r["threshold"], r["window_sec"], r["for_sec"],
-                     r["severity"], int(r.get("enabled", 1)), r["description"], r["seed_source"]))
+                     r["severity"], int(r.get("enabled", 1)),
+                     r.get("notify_channels") or "", r["description"], r["seed_source"],
+                     r.get("escalate_json") or ""))
                 n += 1
             except Exception as e:
                 log.warning(f"obs seed rule {r['name']} failed: {e}")
@@ -1449,6 +1469,45 @@ def _resolve_open(c, rule_id: int, dim_key: str, now: datetime,
     return True
 
 
+def _scan_open_event_policy(rule: Dict[str, Any], open_evs: Dict[str, Dict[str, Any]],
+                            new_events: List[Dict[str, Any]], seen_ids: set,
+                            now: datetime, detail_fn=None) -> None:
+    name = rule["name"]
+    metric = rule["metric"]
+    thr = float(rule["threshold"])
+    for _cached in list(open_evs.values()):
+        open_ev = dict(_cached)
+        open_ev.update({"rule_name": name, "level": rule.get("level") or "user",
+                        "metric": metric, "threshold": thr,
+                        "severity": rule.get("severity") or "warning"})
+        if int(open_ev["id"]) in seen_ids:
+            continue
+        esc = _policy.escalation_due(rule, open_ev, now)
+        if esc:
+            open_ev["escalated"] = True
+            open_ev["severity"] = esc["severity"]
+            open_ev["_escalate_channels"] = esc.get("channels") or ""
+            if detail_fn:
+                open_ev["detail"] = detail_fn(open_ev.get("repo_key") or "")
+            seen_ids.add(int(open_ev["id"]))
+            new_events.append(open_ev)
+            log.info(f"obs alert escalated: rule={name} dim={open_ev['dim_key']} "
+                     f"after={esc['after_sec']}s → {esc['severity']}")
+            continue
+        renominate = False
+        if int(open_ev.get("notify_deferred") or 0) == 1:
+            renominate = (not open_ev.get("last_notified_at")) and \
+                _policy.in_notify_window(
+                    _policy.parse_notify_window(rule.get("notify_window_json")), now)
+        elif _policy.repeat_due(rule, open_ev, now):
+            renominate = True
+        if renominate:
+            if detail_fn:
+                open_ev["detail"] = detail_fn(open_ev.get("repo_key") or "")
+            seen_ids.add(int(open_ev["id"]))
+            new_events.append(open_ev)
+
+
 
 def _joint_rule_row() -> Optional[Dict[str, Any]]:
     """联合规则的启用行（未 seed / 被停用 → None，本段整体跳过）。"""
@@ -1782,6 +1841,20 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
     return out
 
 
+def _scan_gap_open_events(rules: List[Dict[str, Any]],
+                          open_cache: Dict[Tuple[int, str], Dict[str, Any]],
+                          new_events: List[Dict[str, Any]], seen_ids: set,
+                          now: datetime) -> None:
+    by_rule: Dict[int, Dict[str, Dict[str, Any]]] = {}
+    for (_rid, _dim), _ev in open_cache.items():
+        by_rule.setdefault(_rid, {})[_dim] = _ev
+    for r in rules:
+        if (r.get("kind") or "metric") != "gap":
+            continue
+        _scan_open_event_policy(
+            r, by_rule.get(int(r["id"]), {}), new_events, seen_ids, now)
+
+
 def evaluate_rules() -> Dict[str, Any]:
     """求值一轮：返回 {fired, resolved, evaluated, skipped}。由进程内定时器每 30s 调用。"""
     global _joint_fallback_last_hour
@@ -1953,43 +2026,11 @@ def evaluate_rules() -> Dict[str, Any]:
             try:
                 # 走整轮预取缓存（等价于原"逐规则查一次 status='firing'"，但不再发查询）：
                 # 缓存里同时含本轮新建的开放事件（新建时已写入），已收口的条目已移除。
-                for _cached in list(_open_by_rule.get(rule_id, {}).values()):
-                    open_ev = dict(_cached)
-                    open_ev.update({"rule_name": name, "level": r.get("level") or "user",
-                                    "metric": metric, "threshold": thr,
-                                    "severity": r.get("severity") or "warning"})
-                    if int(open_ev["id"]) in _seen_ids:
-                        continue
-                    esc = _policy.escalation_due(r, open_ev, now)
-                    if esc:
-                        c.execute("UPDATE obs_alert_events SET escalated_at=?, updated_at=?"
-                                  " WHERE id=?", (now_iso, now_iso, int(open_ev["id"])))
-                        open_ev["escalated"] = True
-                        open_ev["severity"] = esc["severity"]
-                        open_ev["_escalate_channels"] = esc.get("channels") or ""
-                        if metric == "serial_pr_blocked":
-                            open_ev["detail"] = _serial_pr_detail_text(
-                                repo_m, open_ev.get("repo_key") or "")
-                        _seen_ids.add(int(open_ev["id"]))
-                        new_events.append(open_ev)
-                        log.info(f"obs alert escalated: rule={name} dim={open_ev['dim_key']} "
-                                 f"after={esc['after_sec']}s → {esc['severity']}")
-                        continue
-                    # 之前因通知时段只记录（notify_deferred=1）→ 窗口内补推一次；
-                    # 或 repeat_sec 到期 / 从未通知过 → 重新提名（"还在告警"）
-                    renominate = False
-                    if int(open_ev.get("notify_deferred") or 0) == 1:
-                        renominate = (not open_ev.get("last_notified_at")) and \
-                            _policy.in_notify_window(
-                                _policy.parse_notify_window(r.get("notify_window_json")), now)
-                    elif _policy.repeat_due(r, open_ev, now):
-                        renominate = True
-                    if renominate:
-                        if metric == "serial_pr_blocked":
-                            open_ev["detail"] = _serial_pr_detail_text(
-                                repo_m, open_ev.get("repo_key") or "")
-                        _seen_ids.add(int(open_ev["id"]))
-                        new_events.append(open_ev)
+                _scan_open_event_policy(
+                    r, _open_by_rule.get(rule_id, {}), new_events, _seen_ids,
+                    now,
+                    detail_fn=((lambda rk: _serial_pr_detail_text(repo_m, rk))
+                               if metric == "serial_pr_blocked" else None))
             except Exception as e:
                 log.warning(f"obs alert policy scan failed (rule={name}): {e}")
         db.commit()
@@ -1998,12 +2039,21 @@ def evaluate_rules() -> Dict[str, Any]:
         log.info(f"obs alerts: evaluated={evaluated} fired={fired} resolved={resolved}")
 
     # 数据缺失探测（P1-3）：独立于指标阈值，走 gap.py（'该报数却没报'）
-    gap_stats = {"gap_fired": 0, "gap_resolved": 0, "gap_evaluated": 0}
+    gap_stats = {"gap_fired": 0, "gap_resolved": 0, "gap_evaluated": 0, "events": []}
     try:
         from src.domains.insight.observability import gap as _gap
         gap_stats = _gap.probe_all(_open_cache)
     except Exception as e:
         log.warning(f"obs gap probe failed: {e}")
+    _gap_events = gap_stats.get("events") or []
+    for _ge in _gap_events:
+        if int(_ge.get("id") or 0):
+            _seen_ids.add(int(_ge["id"]))
+    new_events.extend(_gap_events)
+    try:
+        _scan_gap_open_events(rules, _open_cache, new_events, _seen_ids, now)
+    except Exception as e:
+        log.warning(f"obs alert policy scan failed (gap): {e}")
 
     joint_stats: Dict[str, Any] = {"bucket": "", "http_5xx": 0, "lock_over": 0, "hit": False,
                                     "alert_new": 0, "ledger_new": 0, "replay": 0}
@@ -2047,7 +2097,7 @@ def _rule_by_name(name: str) -> Dict[str, Any]:
     return {}
 
 
-def _recipients_for_event(event: Dict[str, Any]) -> List[tuple]:
+def _recipients_for_event(event: Dict[str, Any]) -> tuple:
     """事件的飞书收件人 [(user_id, open_id)]。
 
     - 仓库维度事件 → 该仓库的成员（user_repos）；全局维度（平台级）→ 所有已绑定飞书身份的用户
@@ -2082,16 +2132,19 @@ def _recipients_for_event(event: Dict[str, Any]) -> List[tuple]:
                     uids = _mgmt_alerts.mapped_feishu_user_ids()
     except Exception as e:
         log.warning(f"obs alert recipients lookup failed: {e}")
-        return []
+        return [], True
     out: List[tuple] = []
+    lookup_failed = False
     for uid in uids[:20]:
         try:
             oid = _get_feishu_open_id_by_user_id(uid)
-        except Exception:
-            oid = ""
+        except Exception as e:
+            lookup_failed = True
+            log.warning(f"obs alert feishu open_id lookup failed for user={uid}: {e}")
+            continue
         if oid:
             out.append((uid, oid))
-    return out
+    return out, lookup_failed
 
 
 def _mark_notified(event_ids: List[int], now_iso: str) -> None:
@@ -2112,6 +2165,22 @@ def _mark_notified(event_ids: List[int], now_iso: str) -> None:
         log.warning(f"obs mark notified failed: {e}")
 
 
+def _mark_escalated(event_ids: List[int], now_iso: str) -> None:
+    if not event_ids:
+        return
+    from src.kernel.owner_db import db_pair
+    db, db_lock = db_pair("insight")
+    try:
+        with db_lock:
+            c = db.cursor()
+            for eid in event_ids:
+                c.execute("UPDATE obs_alert_events SET escalated_at=?, updated_at=? WHERE id=?",
+                          (now_iso, now_iso, int(eid)))
+            db.commit()
+    except Exception as e:
+        log.warning(f"obs mark escalated failed: {e}")
+
+
 def _mark_deferred(event_id: int, now_iso: str) -> None:
     """通知时段外：只记录，等窗口内再补推一次。"""
     from src.kernel.owner_db import db_pair
@@ -2126,17 +2195,30 @@ def _mark_deferred(event_id: int, now_iso: str) -> None:
         log.warning(f"obs mark deferred failed: {e}")
 
 
+def _mark_escalation_undeliverable(event_ids: List[int], rule_name: Any,
+                                   dim_key: Any, now_iso: str) -> None:
+    _mark_escalated(event_ids, now_iso)
+    log.info(f"obs alert escalation undeliverable: {rule_name} {dim_key}")
+
+
+def escalation_pending(rule: Dict[str, Any], ev: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    return _policy.escalation_pending(rule, ev, now)
+
+
 async def _send_event_text(rule: Dict[str, Any], ev: Dict[str, Any], text: str,
                            stats: Dict[str, int]) -> bool:
     """按渠道投递一条文本；返回是否至少成功一次（stats 原地累加）。"""
     chans = (rule.get("notify_channels") or "").strip()
     did_send = False
     if "feishu" in chans:
-        recipients = _recipients_for_event(ev)
+        recipients, lookup_failed = _recipients_for_event(ev)
+        if lookup_failed:
+            stats["failed"] += 1
         if not recipients:
-            stats["no_recipient"] += 1
-            log.info(f"obs alert feishu: 无可用收件人（仓库 {ev.get('repo_key') or 'global'} "
-                     f"无成员绑定飞书），仅记录: {text}")
+            if not lookup_failed:
+                stats["no_recipient"] += 1
+                log.info(f"obs alert feishu: 无可用收件人（仓库 {ev.get('repo_key') or 'global'} "
+                         f"无成员绑定飞书），仅记录: {text}")
         for uid, open_id in recipients:
             try:
                 from src.domains.runtime.issues_center import _resolve_user_chat_bot
@@ -2204,6 +2286,9 @@ async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
                         _db.commit()
                 except Exception:
                     pass
+                if ev.get("escalated"):
+                    _mark_escalation_undeliverable([int(ev["id"])], ev.get("rule_name"),
+                                                    ev.get("dim_key"), now_iso)
             continue
         if action == "defer":
             stats["deferred"] += 1
@@ -2218,11 +2303,18 @@ async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
             continue
 
         text = _event_text(ev, rule)
+        before_failed = int(stats.get("failed") or 0)
         did_send = await _send_event_text(rule, ev, text, stats)
         if did_send:
             log.info(f"obs alert notified: {text}")
             if int(ev.get("id") or 0):
                 _mark_notified([int(ev["id"])], now_iso)
+                if ev.get("escalated"):
+                    _mark_escalated([int(ev["id"])], now_iso)
+        elif (ev.get("escalated") and int(ev.get("id") or 0)
+              and int(stats.get("failed") or 0) <= before_failed):
+            _mark_escalation_undeliverable([int(ev["id"])], ev.get("rule_name"),
+                                            ev.get("dim_key"), now_iso)
     return stats
 
 
@@ -2239,19 +2331,31 @@ async def flush_aggregates() -> Dict[str, int]:
     now_iso = _iso(_now())
     for g in due:
         rule = _rule_by_name(g.get("rule_name") or "") or {}
+        if g.get("escalated") and g.get("escalate_channels"):
+            rule = {**rule, "notify_channels": g["escalate_channels"]}
         if not (rule.get("notify_channels") or "").strip():
-            stats["failed"] += 0
             log.info(f"obs aggregate summary (无渠道，仅记录): {_aggregate_text(g)}")
+            _mark_notified([int(x) for x in (g.get("event_ids") or [])], now_iso)
+            if g.get("escalated_ids"):
+                _mark_escalation_undeliverable([int(x) for x in g["escalated_ids"]],
+                                                g.get("rule_name"), "", now_iso)
             continue
         text = _aggregate_text(g)
         # 汇总涉及多个仓库 → 收件人取并集
         ev_like = {"repo_key": "", "repo_keys": g.get("repos") or [],
                    "rule_name": g.get("rule_name"), "level": g.get("level")}
+        before_failed = int(stats.get("failed") or 0)
         did_send = await _send_event_text(rule, ev_like, text, stats)
         stats["summaries"] += 1
         if did_send:
             log.info(f"obs aggregate notified: {text}")
         _mark_notified([int(x) for x in (g.get("event_ids") or [])], now_iso)
+        if g.get("escalated_ids"):
+            if did_send:
+                _mark_escalated([int(x) for x in g["escalated_ids"]], now_iso)
+            elif int(stats.get("failed") or 0) <= before_failed:
+                _mark_escalation_undeliverable([int(x) for x in g["escalated_ids"]],
+                                                g.get("rule_name"), "", now_iso)
     return stats
 
 

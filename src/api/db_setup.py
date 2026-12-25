@@ -16322,6 +16322,19 @@ from src.domains.runtime.migrations.events_lookup_indexes import (  # noqa: E402
 register_migration(**_M_EVENTS_AGENT_STATUS_IDX)
 register_migration(**_M_EVENTS_CREATED_AT_IDX)
 
+from src.domains.runtime.migrations.runtime_credentials_device_state import (  # noqa: E402
+    add_runtime_credentials_device_state as _fn_runtime_credentials_device_state,
+    verify_runtime_credentials_device_state as _post_runtime_credentials_device_state,
+)
+register_migration(
+    version="202612240010",
+    name="issue7160-runtime-credentials-device-state",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_runtime_credentials_device_state,
+    post_check=_post_runtime_credentials_device_state,
+)
+
 # ===== agent_tasks 会话冲突回炉计数（202612150003，原 PR 取号 202612150001 与 issue6864-zero-delivery-column 同号冲突，顺延）=====
 from src.domains.runtime.migrations.session_conflict_retry_count import (
     add_session_conflict_retry_count as _fn_session_conflict_retry_count,

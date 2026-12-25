@@ -1365,6 +1365,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _dev_to_write = _new_dev or _existing_dev
         c.execute("UPDATE runtime_credentials SET device_name=?, last_seen_at=?, last_ip=? WHERE id=?",
                   (_dev_to_write, _now_iso, client_ip, credential_id))
+        from src.domains.runtime.public import restore_device_state_by_id_cursor
+        restore_device_state_by_id_cursor(c, credential_id, _now_iso)
         # 凭据作用域决定 runtime 归属：user scope 的个人 worker 注册为 user scope + owner_id；
         # repo scope 用凭据行 owner_id（仓库全名），否则 set_chat_config / Engines 视图的
         # scope 判定失效（个人/仓库级引擎永远选不中，见 engine-selection §7.1）
@@ -1978,6 +1980,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                 _vals.append(_vc_val)
         c.execute(f"UPDATE runtime_credentials SET {', '.join(_set)} WHERE id=?",
                   _vals + [credential_id])
+        from src.domains.runtime.public import restore_device_state_by_id_cursor
+        restore_device_state_by_id_cursor(c, credential_id, now)
         # Prompt policy counters live in the dedicated node metrics table (not
         # runtime_credentials): None = not carried => keep old value.
         # Observability write must be isolated from the heartbeat path: a

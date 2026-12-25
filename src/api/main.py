@@ -349,6 +349,13 @@ def _start_obs_alert_task():
                 _a = await _obs_alerts.flush_aggregates()
                 if _a.get("summaries"):
                     log.info(f"Observability alert aggregates: {_a}")
+                if _tick % 10 == 0:
+                    try:
+                        from src.domains.runtime import public as _rt_public
+                        await asyncio.to_thread(_rt_public.mark_silent_devices)
+                    except Exception as e:
+                        _obs_loops.fail("obs_alert", e)
+                        log.warning(f"Observability device lifecycle migrate failed: {e}")
                 if _tick % 120 == 0:
                     _n2 = await asyncio.to_thread(_obs_alerts.cleanup_events)
                     if _n2:

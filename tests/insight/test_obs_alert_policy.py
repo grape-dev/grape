@@ -91,6 +91,10 @@ def test_escalation_due_only_after_threshold_and_once():
     assert p.escalation_due(rule, old, now) is not None
     assert p.escalation_due(rule, done, now) is None       # 已升级过不重复
     assert p.escalation_due({}, old, now) is None          # 未配置不升级
+    silenced = {**old, "silenced_until": (now + timedelta(hours=1)).isoformat()}
+    expired = {**old, "silenced_until": (now - timedelta(minutes=1)).isoformat()}
+    assert p.escalation_due(rule, silenced, now) is None
+    assert p.escalation_due(rule, expired, now) is not None
 
 
 # ---------------------------------------------------------------- 策略归一化
@@ -141,6 +145,17 @@ def test_decide_notify_basic_paths():
     assert p.decide_notify(_rule(), {"silenced_until": fut}, now)[1] == "silenced"
     # 正常 → send
     assert p.decide_notify(_rule(), {"silenced_until": ""}, now) == ("send", "ok")
+
+
+def test_decide_notify_silence_expires():
+    now = datetime.now(UTC)
+    past = (now - timedelta(minutes=5)).isoformat()
+    fut = (now + timedelta(minutes=5)).isoformat()
+    assert p.decide_notify(_rule(), {"silenced_until": past}, now) == ("send", "ok")
+    assert p.decide_notify(_rule(), {"silenced_until": fut}, now) == ("skip", "silenced")
+    assert p.silenced_active({"silenced_until": fut}, now) is True
+    assert p.silenced_active({"silenced_until": past}, now) is False
+    assert p.silenced_active({"silenced_until": "garbage"}, now) is True
 
 
 def test_decide_notify_repeat_semantics():

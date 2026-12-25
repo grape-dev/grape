@@ -34,6 +34,22 @@ from src.kernel.task_states import TERMINAL_TASK_STATUSES
 # PR #2865 QA round-8 O3（常量下沉）：用户面共享文案从 routes/chat.py 下沉到
 # runtime 域公共层——routes 与 im 两侧同源引用，消除「IM handler 反向依赖路由模块」。
 # 页名对齐导航实际标签（O1：现词表为「Workers 设备」，「Agent Runtimes」已不在导航）。
+def restore_device_state_by_id_cursor(c, credential_id: int, now: str) -> int:
+    c.execute("UPDATE runtime_credentials SET device_state='active', device_state_at=?"
+              " WHERE id=? AND status='active' AND device_state!='active'",
+              (now, int(credential_id)))
+    return int(getattr(c, "rowcount", 0) or 0)
+
+
+def restore_device_state_by_device_cursor(c, hostname: str, now: str,
+                                          placeholder: str = "?") -> int:
+    c.execute("UPDATE runtime_credentials SET device_state='active', device_state_at="
+              + placeholder + " WHERE device_name=" + placeholder
+              + " AND scope='global' AND status='active' AND device_state!='active'",
+              (now, hostname))
+    return int(getattr(c, "rowcount", 0) or 0)
+
+
 CHAT_ENGINE_UNAVAILABLE_REPLY = (
     "⚠️ 引擎查询失败或无可用引擎，请重试，或在「Workers 设备」页检查引擎接入"
 )
@@ -2034,7 +2050,9 @@ def touch_credential_metrics(hostname: str, last_seen_at: str, last_ip: str = ""
                   "bandwidth_mbps=%s, load_avg=%s WHERE device_name=%s AND scope='global'",
                   (last_seen_at, last_ip, cpu_percent, memory_percent, disk_percent, tmp_percent,
                    bandwidth_percent, bandwidth_mbps, load_avg, hostname))
-        return int(c.rowcount or 0)
+        n = int(c.rowcount or 0)
+        restore_device_state_by_device_cursor(c, hostname, last_seen_at, "%s")
+        return n
 
 
 # ---------- 本机指标上报的任意拓扑原语（insight 进程 15s 心跳） ----------
@@ -2098,7 +2116,9 @@ def touch_device_credential_any(hostname: str, last_seen_at: str, last_ip: str =
         c.execute(_any_sql("runtime_credential_touch_device"),
                   (last_seen_at, last_ip, cpu_percent, memory_percent, disk_percent,
                    tmp_percent, bandwidth_percent, bandwidth_mbps, load_avg, hostname))
-        return int(getattr(c, "rowcount", 0) or 0)
+        n = int(getattr(c, "rowcount", 0) or 0)
+        restore_device_state_by_device_cursor(c, hostname, last_seen_at)
+        return n
 
 
 # ---------- 引擎行写原语（P3-5f-2：mgmt 进程写 runtime 基表 agent_runtimes） ----------
@@ -3067,6 +3087,8 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "a2a_active_event_rows", "a2a_active_dup_rows", "a2a_window_dedup_rows",
            "a2a_storm_event_times", "a2a_storm_skip_rows",
            "runtime_credentials_gap_rows_any", "runtime_credentials_silent_rows_any",
+           "mark_silent_devices", "restore_device_state_by_id_cursor",
+           "restore_device_state_by_device_cursor",
            "agent_task_activity_rows_any", "runtime_credentials_gap_rows",
            "runtime_credentials_silent_rows", "agent_task_activity_rows",
            # 免鉴权健康端点就绪快照（insight/routes/health.py；任意拓扑）
@@ -4040,6 +4062,13 @@ _ANY_QUERIES: dict[str, str] = {
         "UPDATE runtime_credentials SET last_seen_at=?, last_ip=?, cpu_percent=?, "
         "memory_percent=?, disk_percent=?, tmp_percent=?, bandwidth_percent=?, "
         "bandwidth_mbps=?, load_avg=? WHERE device_name=? AND scope='global'"),
+    "runtime_credential_lifecycle_rows": (
+        "SELECT id, last_seen_at, device_state FROM runtime_credentials"
+        " WHERE status != 'revoked' AND last_seen_at IS NOT NULL AND last_seen_at != ''"),
+    "runtime_credential_set_device_state": (
+        "UPDATE runtime_credentials SET device_state=?, device_state_at=?"
+        " WHERE id=? AND COALESCE(device_state, 'active')=? AND last_seen_at=?"
+        " AND status != 'revoked'"),
     "runtime_credential_owner_status": (
         "SELECT owner_name, status FROM runtime_credentials WHERE id=?"),
     # [架构守护 3.0 · #4348 A11] mgmt 审计旧值取数收敛为 runtime 具名查询，
@@ -4631,11 +4660,11 @@ _ANY_QUERIES: dict[str, str] = {
     # 列序/谓词逐字照抄（调用方按下标解包）；两处 runtime_credentials 列集不同，
     # 各自保留一条（不并成超集，避免改动调用方解包顺序）。
     "runtime_credentials_gap_rows": (
-        "SELECT id, device_name, name, last_seen_at, repo_key, org_id, scope"
+        "SELECT id, device_name, name, last_seen_at, repo_key, org_id, scope, device_state"
         " FROM runtime_credentials WHERE status != 'revoked'"),
     "runtime_credentials_silent_rows": (
         "SELECT id, name, device_name, scope, owner_name, org_id, last_seen_at,"
-        " status, repo_key FROM runtime_credentials WHERE status != 'revoked'"),
+        " status, repo_key, device_state FROM runtime_credentials WHERE status != 'revoked'"),
     # ── ACP state.db 体积治理指标（insight/observability 采样；Issue #3773）──
     # worker 心跳把本机 state.db 体积/清理计数写入 runtime_credentials，/metrics
     # 采样时按 host 暴露 grape_acp_state_db_bytes 等指标。
@@ -5005,13 +5034,56 @@ def takeover_touch_updated_at_any(session_id: str, updated_at: str) -> int:
 # 事件生命周期仍留调用方（那是 insight 的口径，不属于本域）。
 
 def runtime_credentials_gap_rows_any() -> list[tuple]:
-    """未注销凭据的静默探测基集（7 列，列序与 insight 原 SQL 逐字一致）。"""
     return [tuple(r) for r in read_all_any("runtime_credentials_gap_rows")]
 
 
 def runtime_credentials_silent_rows_any() -> list[tuple]:
-    """未注销凭据的 L2 静默名单基集（9 列，含 status / owner_name / scope）。"""
     return [tuple(r) for r in read_all_any("runtime_credentials_silent_rows")]
+
+
+def mark_silent_devices(offline_pending_sec: float = 24 * 3600,
+                        retired_sec: float = 7 * 24 * 3600,
+                        now: str = "") -> dict[str, int]:
+    from datetime import datetime, timezone
+
+    now_dt = datetime.now(timezone.utc)
+    if now:
+        try:
+            parsed = datetime.fromisoformat(str(now).strip().replace("Z", "+00:00"))
+            now_dt = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except Exception:
+            log.warning(f"mark_silent_devices: 非法 now={now!r}，回退当前时间")
+    now_iso = now_dt.isoformat()
+    out = {"checked": 0, "offline_pending": 0, "retired": 0}
+    with _any_cursor(write=True) as c:
+        c.execute(_any_sql("runtime_credential_lifecycle_rows"))
+        rows = list(c.fetchall() or [])
+        for rid, last_seen, state in rows:
+            out["checked"] += 1
+            raw = str(last_seen or "").strip().replace("Z", "+00:00")
+            if not raw:
+                continue
+            try:
+                ls = datetime.fromisoformat(raw)
+            except Exception:
+                log.warning(f"mark_silent_devices: 设备 {rid} 非法 last_seen_at={last_seen!r}，跳过")
+                continue
+            if not ls.tzinfo:
+                ls = ls.replace(tzinfo=timezone.utc)
+            silent = (now_dt - ls).total_seconds()
+            cur = str(state or "active")
+            target = ""
+            if silent > float(retired_sec) and cur in ("active", "offline_pending"):
+                target = "retired"
+            elif silent > float(offline_pending_sec) and cur == "active":
+                target = "offline_pending"
+            if not target:
+                continue
+            c.execute(_any_sql("runtime_credential_set_device_state"),
+                      (target, now_iso, rid, cur, last_seen))
+            if int(getattr(c, "rowcount", 0) or 0):
+                out[target] += 1
+    return out
 
 
 def agent_task_activity_rows_any() -> list[tuple]:

@@ -463,6 +463,8 @@ CREATE TABLE IF NOT EXISTS runtime_credentials (
     -- running/dispatched 合计达到本值即拒绝新认领（worker_saturated）。0=不限额，
     -- 存量未配置行为不变。老库由迁移 202612210004 补列，新库建表即带。
     max_concurrent INTEGER DEFAULT 0,
+    device_state VARCHAR(24) DEFAULT 'active',
+    device_state_at VARCHAR(64) DEFAULT '',
     status       TEXT DEFAULT 'active',     -- active / revoked
     last_seen_at TEXT DEFAULT NULL,
     last_ip      TEXT DEFAULT '',           -- 最近注册/心跳来源 IP(展示用,不入唯一键)
