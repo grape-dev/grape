@@ -3254,7 +3254,7 @@ def usernames_by_ids(user_ids) -> dict:
     keys = [str(x) for x in (user_ids or []) if str(x or "").strip()]
     if not keys:
         return {}
-    ph = ",".join(["%s"] * len(keys))
+    ph = ",".join(["?"] * len(keys))
     with db_registry.cursor_for("mgmt") as c:
         c.execute(f"SELECT id, username FROM grape_accounts WHERE id IN ({ph})", tuple(keys))
         return {str(r[0]): (r[1] or "") for r in c.fetchall()}
@@ -3292,7 +3292,7 @@ def sandbox_provider_credential_ids(provider_ids) -> dict:
     keys = [str(x) for x in (provider_ids or []) if x]
     if not keys:
         return {}
-    ph = ",".join(["%s"] * len(keys))
+    ph = ",".join(["?"] * len(keys))
     with db_registry.cursor_for("mgmt") as c:
         c.execute(f"SELECT id, runtime_credential_id FROM grape_t_sandbox_provider_config "
                   f"WHERE id IN ({ph})", tuple(keys))
@@ -3317,7 +3317,7 @@ def sandbox_provider_id_by_platform(platform: str) -> str:
 
 def sandbox_provider_platform(provider_id: str) -> str:
     with db_registry.cursor_for("mgmt") as c:
-        c.execute("SELECT platform FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+        c.execute("SELECT platform FROM grape_t_sandbox_provider_config WHERE id=?", (provider_id,))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 
@@ -3326,7 +3326,7 @@ def sandbox_provider_uid(provider_id: str) -> str:
     with db_registry.cursor_for("mgmt") as c:
         try:
             c.execute("SELECT provider_uid FROM grape_t_sandbox_provider_config "
-                      "WHERE id=%s", (provider_id,))
+                      "WHERE id=?", (provider_id,))
         except Exception as e:
             _msg = str(e).lower()
             if "unknown column" in _msg or "no such column" in _msg:
@@ -3339,7 +3339,7 @@ def sandbox_provider_uid(provider_id: str) -> str:
 
 def sandbox_provider_credential_id(provider_id: str) -> int:
     with db_registry.cursor_for("mgmt") as c:
-        c.execute("SELECT runtime_credential_id FROM grape_t_sandbox_provider_config WHERE id=%s",
+        c.execute("SELECT runtime_credential_id FROM grape_t_sandbox_provider_config WHERE id=?",
                   (provider_id,))
         row = c.fetchone()
         return int((row or [0])[0] or 0)
@@ -3357,7 +3357,7 @@ def sandbox_provider_kill_config(provider_id: str) -> dict:
 
     with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT platform, endpoint, api_key_enc, extra_config, id, max_sandboxes "
-                  "FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
+                  "FROM grape_t_sandbox_provider_config WHERE id=?", (provider_id,))
         row = c.fetchone()
     if not row:
         return {}

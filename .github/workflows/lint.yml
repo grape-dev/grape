@@ -175,7 +175,8 @@ jobs:
       - name: "Issue #7991 sandbox template probe chain regression (pytest)"
         run: |
           python -m pytest -q tests/mgmt/test_runtime_display_truth_convergence.py \
-                            tests/mgmt/test_issue7991_template_chain.py
+                            tests/mgmt/test_issue7991_template_chain.py \
+                            tests/mgmt/test_sandbox_public_sql_compat.py
       - name: "Issue #7374 chat conversation soft-delete regression (pytest)"
         # 守卫不变式：软删留痕/列表隐藏/消息保留、ensure-issue 不复活、IM 指针与
         # issue 引用断开、已删会话读写统一 404；任一退化即变红。

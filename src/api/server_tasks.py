@@ -4,8 +4,11 @@ import io
 import os
 from typing import TYPE_CHECKING
 
+from fastapi import HTTPException
+
 from src.kernel.host_identity import engine_host
 from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS
 
 if TYPE_CHECKING:
     from src.api.openapi_merge import ContractDumpResult
@@ -457,7 +460,7 @@ async def start_mgmt_tasks(app) -> dict:
                                             log.info(
                                                 "Template probe sweep provider=%s scheduled=%s"
                                                 % (_pid, _pjob.get("scheduled")))
-                                    except Exception as _pje:
+                                    except (HTTPException, *DB_ERRORS) as _pje:
                                         log.warning(
                                             "Template probe sweep provider=%s failed: %s"
                                             % (_pid, _pje))

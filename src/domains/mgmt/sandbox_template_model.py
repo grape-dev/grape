@@ -12,7 +12,7 @@ def _engine_names(row: Mapping[str, Any]) -> list[str]:
     if isinstance(raw, str) and raw.strip():
         try:
             parsed = json.loads(raw)
-        except Exception:  # noqa: BLE001 - 脏数据按未绑定处理，不阻断列表
+        except (json.JSONDecodeError, TypeError):
             return []
         if isinstance(parsed, (list, tuple)):
             return [str(x) for x in parsed if str(x or "").strip()]
