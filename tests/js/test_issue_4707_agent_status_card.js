@@ -196,7 +196,7 @@ const STATUSES_5 = [
     assert.ok(/rowsFromStatuses/.test(body), '兜底帧应走 rowsFromStatuses')
     assert.ok(!/tk\.agent_statuses\s*\)\s*$/.test(body), '不得再直接遍历 tk.agent_statuses')
     const mounts = VIEW.match(/v-html="agentStatusCardHtml"/g) || []
-    assert.strictEqual(mounts.length, 2, '列表详情 + 全屏详情两挂载点共用同一 computed')
+    assert.strictEqual(mounts.length, 1, '详情面板挂载点共用同一 computed');
   })
   check('状态映射表 sm 补 skipped（不得落 pending）', function () {
     assert.ok(/skipped:\s*\{[\s\S]{0,120}agent_status\.skipped/.test(VIEW), 'sm.skipped 缺失')

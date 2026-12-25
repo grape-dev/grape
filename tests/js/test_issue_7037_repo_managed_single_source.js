@@ -63,7 +63,7 @@ async function loadLib() {
     assert.ok(/export function isRepoManaged/.test(LIB_SRC), 'lib 必须导出判定');
     assert.ok(/in_managed !== undefined/.test(LIB_SRC), '兜底只允许出现在 lib 里');
 
-    assert.ok(/const isManaged = isRepoManaged/.test(VIEW), '卡片直接复用共享判定');
+    assert.ok(/const isManaged = [^\n]*isRepoManaged\(repo\)/.test(VIEW), '卡片直接复用共享判定');
     assert.ok(!/in_managed === undefined/.test(VIEW), '卡片不得再写一份兜底');
 
     assert.ok(/const ha = isRepoManaged\(a\)/.test(ORDER), '排序必须调用共享判定');

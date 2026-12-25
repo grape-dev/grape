@@ -119,7 +119,7 @@ check('正文与会话头标题共用 linkifyIssueNumbers', function () {
     'renderMsg 应调用 linkifyIssueNumbers'
   );
   assert.ok(
-    /linkifyIssueNumbers\(safeTitle,\s*conv\.repo_key/.test(VIEW),
+    /linkifyIssueNumbers\(esc\((?:name|stripped\.title \|\| titleBase)\), conv\.repo_key \|\| ''\)/.test(VIEW),
     '会话头标题应调用 linkifyIssueNumbers'
   );
 });

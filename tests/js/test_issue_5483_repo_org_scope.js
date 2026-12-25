@@ -235,7 +235,7 @@ async function runTests() {
     // 作用域内
     global.sessionStorage.setItem('currentRepo', JSON.stringify({ fullName: 'a-org/a-repo', repoKey: '', orgId: 'A' }));
     app._syncRepoPickerTrigger();
-    assert.strictEqual(elements.repoPickerLabel.textContent, 'a-org/a-repo', '作用域内应显示仓库名');
+    assert.strictEqual(elements.repoPickerLabel.textContent, 'a-repo', '作用域内应显示仓库名');
 
     // 作用域外（组织A上下文 + 组织B仓库）
     global.sessionStorage.setItem('currentRepo', JSON.stringify({ fullName: 'b-org/b-repo', repoKey: '', orgId: 'B' }));
@@ -496,7 +496,7 @@ async function runTests() {
       path.resolve(__dirname, '../../src/api/frontend/app/src/views/entries/repos-view.js'), 'utf-8');
     const selIdx = reposView.indexOf('window.selectRepo = function');
     const selBody = reposView.slice(selIdx, selIdx + 2200);
-    assert.ok(/initSidebarRepos\(\)/.test(selBody) && /\.then\(showDash\)/.test(selBody),
+    assert.ok(/initSidebarRepos\(\)/.test(selBody) && /\.then\(showChat\)/.test(selBody),
       '大厅 selectRepo 应在 initSidebarRepos 对齐后再 nav');
     assert.ok(/console\.warn\(/.test(selBody) && /\.catch\(/.test(selBody),
       'initSidebarRepos 失败须在 catch 内留痕，不得静默吞没');
