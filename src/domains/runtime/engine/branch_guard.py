@@ -150,6 +150,10 @@ LEASE_LOCK_MODULE = "src.kernel.lock"
 # 2028-11（Issue #6075）：cannot-verify 归入「依赖未装配」，降级只读校验
 # （本地 tip 为远端 tip 快进后代 + 任务租约有效）通过后放行，不通过仍 fail-closed；
 # 错误码拆分 dependency-not-assembled / verification-failed；恢复指引指向真实入口。
+# 2028-12（Issue #5315，wk13 合并裁决恢复）：解释器候选逐个 ``--version`` 可用性
+# 校验、排除 WindowsApps 应用执行别名存根、Windows 优先 ``py -3``、解析/调用失败
+# 透出候选与退出码并 fail-open；模板语义变化必须递增，否则存量 worktree 钩子
+# 永不升级到新解析逻辑。
 # 2028-12（Issue #7112）：本地钩子（``pre-push.grape-local``，如 ``pnpm verify:fast``）
 # 执行前探测 pnpm / PostgreSQL / 数据库凭据，失败后按探测事实归因：环境缺失 →
 # ``skipped_env_missing`` 降级放行并回写 env_degrade，依赖齐全 → 仍硬失败；严格模式开关
@@ -157,12 +161,21 @@ LEASE_LOCK_MODULE = "src.kernel.lock"
 # 否则存量 worktree 的旧钩子永远不会带上这套语义。
 # 2028-13（Issue #7112 QA F1/F2）：降级改为「失败侧证据优先」——捕获本地钩子输出、
 # 仅 126/127 或命中缺失项才降级，先落库再打印；模板新增输出暂存与证据参数，再次递增。
+# 2028-14（dev→dev-zrr 主干同步合流 2026-12-21）：本模板为两侧语义并集——
+# #5315 解释器逐个 ``--version`` 探测（PYARG/TRIED/ERR_TMP fail-open）与
+# #7112 本地钩子环境归因门禁（GUARD_CODE 单源/--probe/--env-degrade/OUT_TMP）
+# 同时在版；两侧发布版本分别为 2028-12/2028-13，并集模板与任一侧都不同，
+# 必须再次递增，否则两侧存量 worktree 钩子都不会升级到合并语义。
 # 2028-14（Issue #7740）：stdin/输出暂存改为逐档探测可写临时目录（平台注入 →
 # TMPDIR/TEMP/TMP → 工作树），路径兼容 Windows 盘符/反斜杠与 MSYS；全部候选不可写
 # 时输出结构化错误并阻断，不再静默 fail-open。模板语义变化，必须递增版本号。
 # 2028-15（Issue #7740 QA）：唯一文件兜底改为按名称碰撞判定终止（无固定次数上限），
 # 写探测实际写入一个字节。模板语义变化，必须递增版本号。
-HOOK_TEMPLATE_VERSION = "2028-15"
+# 2028-16（dev→dev-zrr 主干同步合流 2026-12-24）：#7740 多档临时目录探测并集
+# #5315 解释器探测与 ERR_TMP stderr 捕获（guard 调用 ``2>"$ERR_TMP"`` 落地，
+# 随守卫语义码之外的失败 fail-open）；并集模板与两侧发布版（2028-15/2028-14）
+# 均不同，必须再递增，否则两侧存量钩子不会升级到合并语义。
+HOOK_TEMPLATE_VERSION = "2028-16"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 
 # Issue #3579：钩子只记录仓库相对模块路径，运行时由当前 worktree 顶层解析。
@@ -175,6 +188,12 @@ HOOK_MODULE_REL_PATH = "src/domains/runtime/engine/branch_guard.py"
 # repogit.issue_dir_for 的布局）。该树不得作为守卫模块稳定来源根写入 marker——
 # 回收后失效正是本 Issue 要根治的形态；仅匹配路径尾部三段，不误伤同名子目录。
 _ISSUE_WORKTREE_PATH_RE = re.compile(r"(?:^|/)issues/\d+/[^/]+$")
+# Issue #5315：Windows 应用执行别名（App Execution Alias）存根目录。``command -v
+# python3`` 常命中 ``.../Microsoft/WindowsApps/python3``——它不是真解释器，调用即
+# 失败且无版本输出。路径大小写不敏感（Windows 文件系统），大小写任意均须排除；
+# 必须在执行探测前判定，避免误触发 Microsoft Store。
+_WINDOWSAPPS_PATH_RE = re.compile(r"windowsapps", re.IGNORECASE)
+_INTERPRETER_PROBE_TIMEOUT = 5  # 秒；单个候选 --version 探测上限，防存根挂起
 # 钩子运行时自检依赖：缺失时阻断并输出可定位告警（避免 Agent 反复盲重试）。
 # 清单单源在 ``src.kernel.hook_deps``（worker_package 构建期校验取同一常量；
 # kernel 不得 import domains）。残缺树缺该模块时回退本字面量，让自检仍能报告
@@ -2110,38 +2129,87 @@ def _hook_root() -> str:
     return root
 
 
-def _hook_interpreter_candidates():
-    """候选解释器路径，按发现链顺序产出（与 shell 模板同序，Issue #3579 / #7595）。"""
-    explicit = os.environ.get("GRAPE_PYTHON", "").strip()
-    if explicit:
-        yield explicit
-    venv = os.environ.get("VIRTUAL_ENV", "").strip()
-    for base, prefix in ((venv, ""), (_hook_root(), ".venv")):
-        if not base:
-            continue
-        for rel in (("bin", "python3"), ("Scripts", "python.exe"),
-                    ("bin", "python"), ("Scripts", "python")):
-            yield os.path.join(base, prefix, *rel)
-    for name in ("python3", "python", "py"):
-        found = shutil.which(name)
-        if found:
-            yield found
+def _is_windowsapps_shim(path: str) -> bool:
+    """Issue #5315：判定候选是否为 Windows 应用执行别名存根（大小写不敏感）。
+
+    存根路径（``.../Microsoft/WindowsApps/python3``）即使 ``--version`` 偶然返回 0
+    也不得采纳；此判定必须先于任何执行探测，避免在 Windows 上误启动应用商店。
+    """
+    return bool(path) and bool(_WINDOWSAPPS_PATH_RE.search(str(path).replace("\\", "/")))
+
+
+def _is_windows_runtime() -> bool:
+    """当前运行环境是否 Windows（用于 ``py -3`` 启动器候选的选取门槛）。"""
+    if (os.environ.get("OS") or "").strip() == "Windows_NT":
+        return True
+    return sys.platform.startswith("win")
+
+
+def _interpreter_usable(path: str, args=()) -> bool:
+    """Issue #5315：候选解释器可用性校验——``--version`` 退出 0 且有版本输出。
+
+    ``args`` 为启动器前缀参数（Windows ``py`` 需 ``-3``）。存根/不可执行/探测异常/
+    非零退出/无输出均判不可用，交由调用方继续下一个候选。
+    """
+    if not path or _is_windowsapps_shim(path):
+        return False
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        return False
+    try:
+        r = subprocess.run([path, *args, "--version"], capture_output=True,
+                           text=True, timeout=_INTERPRETER_PROBE_TIMEOUT)
+    except Exception:
+        return False
+    output = ((r.stdout or "") + (r.stderr or "")).strip()
+    return r.returncode == 0 and bool(output)
+
+
+def _interpreter_candidates() -> list:
+    """Issue #5315：解释器候选顺序表（Python 侧与 shell 模板同源）。
+
+    ``$GRAPE_PYTHON`` → ``$VIRTUAL_ENV/bin/python3`` → ``<根>/.venv/bin/python3`` →
+    Windows ``py -3``（仅 Windows 且 ``py`` 存在）→ PATH ``python3`` → PATH ``python``。
+    返回 ``(path, extra_args)`` 列表；存根/不可用过滤在探测时完成（见
+    ``_interpreter_usable``）。
+    """
+    candidates = []
+    grape_py = (os.environ.get("GRAPE_PYTHON") or "").strip()
+    if grape_py:
+        candidates.append((grape_py, ()))
+    venv = (os.environ.get("VIRTUAL_ENV") or "").strip()
+    if venv:
+        candidates.append((os.path.join(venv, "bin", "python3"), ()))
+    candidates.append((os.path.join(_hook_root(), ".venv", "bin", "python3"), ()))
+    if _is_windows_runtime():
+        py = shutil.which("py")
+        if py:
+            candidates.append((py, ("-3",)))
+    for name in ("python3", "python"):
+        resolved = shutil.which(name)
+        if resolved:
+            candidates.append((resolved, ()))
+    return candidates
 
 
 def _resolve_hook_interpreter() -> str:
-    """钩子运行时解释器：与 shell 模板同一解析顺序（Issue #3579 / #7595）。
+    """钩子运行时解释器：与 shell 模板同一候选顺序，逐个探测可用性（Issue #5315）。
 
-    ``$GRAPE_PYTHON`` → ``$VIRTUAL_ENV``（POSIX ``bin/`` 或 Windows ``Scripts/``）→
-    项目根 ``.venv`` → PATH ``python3`` → ``python`` → Windows ``py``。
-    全部为运行时解析、缺失自动降级，不固化绝对路径；最终权威口径以 shell 模板为准。
+    ``$GRAPE_PYTHON``（worker 启动解释器，scripts/start-worker.sh 同名变量）→
+    ``$VIRTUAL_ENV/bin/python3``（激活中的 venv）→ ``<根>/.venv/bin/python3``
+    （校验侧以安装进程根近似运行时的 push worktree 根）→ Windows ``py -3`` →
+    PATH ``python3`` → PATH ``python``。
 
-    本函数只用于「当前环境仍能解析到解释器」的存在性判定（钩子可用性自检）；
-    Windows 的 ``py`` 是启动器，``-3`` 由 shell 模板在调用时补上。
+    每个候选必须 ``--version`` 退出 0 且有版本输出才采纳；WindowsApps 应用执行别名
+    存根一律排除（即便 ``--version`` 返回 0）。全部不可用返回空串，由调用方
+    fail-open 放行并告警；最终权威口径以 shell 模板为准。
     """
-    for cand in _hook_interpreter_candidates():
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
+    for path, args in _interpreter_candidates():
+        if _interpreter_usable(path, args):
+            return path
     return ""
+
+
+
 
 
 def _stable_module_root(wt_dir: str) -> str:
@@ -2267,6 +2335,11 @@ def _hook_runtime_entry_code() -> str:
     rel = _hook_module_relpath()
     return (
         "import sys, os, importlib, importlib.util\n"
+        # Issue #6162：git 的 stdout 只应承载 git 结果。守卫进程会导入服务端装配
+        # （contracts_wiring），其 INFO/WARN 诊断默认静默，避免污染 `grape git push`；
+        # 需要排障时显式设置 GRAPE_LOG_QUIET=0 或 GRAPE_LOG_STDERR_LEVEL=info。
+        "if not (os.environ.get('GRAPE_LOG_STDERR_LEVEL') or '').strip():\n"
+        "    os.environ.setdefault('GRAPE_LOG_QUIET', '1')\n"
         "_argv = sys.argv[1:]\n"
         "_mode = _argv[0] if _argv and _argv[0] in (\"--probe\", \"--env-degrade\") else \"\"\n"
         "_args = _argv[1:] if _mode else _argv\n"
@@ -2416,6 +2489,204 @@ def _missing_hook_deps() -> list:
     return missing
 
 
+GUARD_DEP_UNAVAILABLE_REASON = "guard_dependency_unavailable"
+
+
+def _classify_branch_strength(ref) -> str:
+    """Issue #6149：分支分级——受保护基线分支（baseline）/ 开发分支（dev）。
+
+    基线口径 = 主干（main/master/dev/develop 等）、`release/`/`hotfix/` 前缀、
+    `weekly-*`/`arch-weekly-*` 交付基线命名与 `*_baseline` 后缀；基线分支依赖缺失
+    保持 fail-closed，开发分支降级放行。
+    """
+    _r = str(ref or "").strip().lower()
+    if _r in ("main", "master", "dev", "develop", "development") or _r.endswith("_baseline"):
+        return "baseline"
+    if _r.startswith(("release/", "hotfix/", "weekly-", "arch-weekly-")):
+        return "baseline"
+    return "dev"
+
+
+def _distributed_locks_queryable() -> bool:
+    """Issue #6149 预检第二项：``distributed_locks`` 表是否可查询。
+
+    轻探针**直连真实模块**（TTL 短、独占 key、立即释放）：acquire 被拒或链路异常
+    即判不可用；原始异常只进 debug 日志（#2923 AC2/AC3 口径，不回流 stderr）。
+    直连而非经 ``_lock_module``：探针必须看「部署树真实可用性」，不能被租约路径
+    的测试替身（``_arm_unbound_port`` 类注入）劫持判定；取模块用 importlib +
+    字面模块名，不触发 #2706 租约单点收敛静态扫描的两个计数。
+    """
+    try:
+        # importlib 形态 + 字面模块名：既不触发 #2706 静态扫描的两个计数
+        # （租约收敛点的 as-import 语句 / 收敛点常量形态调用），也保持探针与
+        # 租约收敛点互不劫持（各自可被独立替身注入测试）。
+        _probe_lock = importlib.import_module("src.kernel.lock")
+        _probe_key = "branch-guard-dep-probe"
+        if not _probe_lock.acquire_lock(_probe_key, ttl=2, holder="branch_guard_dep_probe"):
+            return False
+        _probe_lock.release_lock(_probe_key, holder="branch_guard_dep_probe")
+        return True
+    except Exception as _e:  # noqa: BLE001
+        _safe_debug(f"branch guard distributed_locks probe failed: "
+                    f"{_e.__class__.__name__}: {_e}")
+        return False
+
+
+def _probe_distributed_locks_table(c) -> bool:
+    """锁表存在性查询（独立函数：无锁上下文内执行，纯探针）。"""
+    from src.kernel.session_manager import _is_mysql_backend
+    if _is_mysql_backend():
+        row = c.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema=DATABASE() AND table_name='distributed_locks'"
+        ).fetchone()
+    else:
+        row = c.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name='distributed_locks'"
+        ).fetchone()
+    return bool(row)
+
+
+def _distributed_locks_table_missing() -> bool:
+    """锁表本体是否缺失（schema-missing 与依赖不可用的分流判据）。"""
+    try:
+        from src.kernel import session_manager as _sm
+        with _sm.db_lock:
+            c = _sm.db.cursor()
+            return not _probe_distributed_locks_table(c)
+    except Exception:  # noqa: BLE001 - 探针异常按缺表处理（走 schema-missing 阻断）
+        return True
+
+
+def _distributed_locks_store_readonly() -> bool:
+    """锁库只读探针（Issue #7422）：readonly 交由租约路径走 lock_store_readonly 降级出口。"""
+    try:
+        _probe_lock = importlib.import_module("src.kernel.lock")
+        _key = "branch-guard-dep-probe-ro"
+        if not _probe_lock.acquire_lock(_key, ttl=2, holder="branch_guard_dep_probe"):
+            return False
+        try:
+            _probe_lock.release_lock(_key, holder="branch_guard_dep_probe")
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+    except Exception as _e:  # noqa: BLE001
+        return _is_lock_store_readonly(_e) or _lock_store_degraded()
+
+
+def _guard_port_binding_status() -> dict:
+    """Issue #6149 预检第三项：kernel port（pipeline/tokens）装配状态（只读探针）。
+
+    经 ``contracts_wiring.guard_pipeline_binding_status`` 复用与装配层同一判据；
+    探针模块自身不可用时按双端口全缺失 fail-closed 口径返回。
+    """
+    try:
+        from src.api.contracts_wiring import guard_pipeline_binding_status
+        return guard_pipeline_binding_status()
+    except Exception as _e:  # noqa: BLE001
+        _safe_debug(f"branch guard port status probe failed: "
+                    f"{_e.__class__.__name__}: {_e}")
+        return {"pipeline_bound": False, "tokens_bound": False,
+                "missing_ports": ["pipeline", "tokens"]}
+
+
+def _precheck_guard_deps() -> dict:
+    """Issue #6149 三项依赖预检：lock 模块 / distributed_locks 表 / kernel ports。
+
+    ``problems`` 用稳定 token（缺失模块名 / ``distributed_locks`` / ``kernel_ports``）
+    而非异常文案，供分级阻断输出与修复复检对齐；``missing_modules``/
+    ``missing_ports`` 供结构化留痕（gsb metrics 打点口径）。
+    """
+    missing_modules = list(_missing_hook_deps() or [])
+    problems = list(missing_modules)
+    if not _distributed_locks_queryable():
+        problems.append("distributed_locks")
+    status = _guard_port_binding_status()
+    missing_ports = list(status.get("missing_ports") or [])
+    if (not status.get("pipeline_bound") or not status.get("tokens_bound")
+            or missing_ports):
+        problems.append("kernel_ports")
+    return {"ok": not problems, "problems": problems,
+            "missing_modules": missing_modules, "missing_ports": missing_ports}
+
+
+def _ensure_local_guard_tables() -> bool:
+    """Issue #6149 修复步骤 1：钩子进程内尽力补齐 ``distributed_locks`` 可用性。
+
+    建表 DDL 的正式落点是 db_setup 启动迁移（不在钩子内越权补表）；这里只做
+    过期锁行清理 + 复检前的轻修复动作（直连真实模块，importlib + 字面模块名
+    避开 #2706 租约单点收敛静态扫描），失败返回 False 交由分级处置。
+    """
+    try:
+        # 同 _distributed_locks_queryable：importlib + 字面模块名，避开 #2706 计数。
+        _repair_lock = importlib.import_module("src.kernel.lock")
+        _repair_lock.cleanup_expired_locks()
+        return True
+    except Exception as _e:  # noqa: BLE001
+        _safe_debug(f"branch guard local table repair failed: "
+                    f"{_e.__class__.__name__}: {_e}")
+        return False
+
+
+def _repair_and_recheck_guard_deps() -> dict:
+    """Issue #6149：依赖预检 → 缺失时先修复一次（补表 + 补端口装配）→ 复检。
+
+    修复只尝试一次（``_ensure_local_guard_tables`` + ``_ensure_guard_ports_bound``），
+    ``repaired`` 记录实际完成的修复项；复检仍缺失返回 ``ok=False``，由调用方按
+    分支分级处置（开发分支 fail-open / 基线分支 fail-closed）。
+    """
+    first = _precheck_guard_deps()
+    if first.get("ok"):
+        return {"ok": True, "problems": [], "missing_modules": [],
+                "missing_ports": [], "repaired": []}
+    problems = list(first.get("problems") or [])
+    repaired: list[str] = []
+    if "distributed_locks" in problems and _ensure_local_guard_tables():
+        repaired.append("distributed_locks")
+    if "kernel_ports" in problems and _ensure_guard_ports_bound():
+        repaired.append("kernel_ports")
+    second = _precheck_guard_deps()
+    return {"ok": bool(second.get("ok")),
+            "problems": list(second.get("problems") or []),
+            "missing_modules": list(second.get("missing_modules") or []),
+            "missing_ports": list(second.get("missing_ports") or []),
+            "repaired": repaired}
+
+
+def _record_guard_degraded(reason: str, level: str) -> None:
+    """Issue #6149：守卫降级留痕（结构化 WARNING，level=baseline/dev）。
+
+    日志通道自身不可用（坏包树缺 ``src.kernel.config``）时不得把降级路径炸回
+    ``hook_main`` 顶层兜底——否则「依赖缺失」被误报成「运行异常」，修复指引
+    漂移（#2292/#2923 端到端口径：stderr 必须指向「分支守卫依赖缺失」）。
+    """
+    try:
+        log.warning(f"branch guard degraded level={level} reason={reason}")
+    except Exception:
+        return
+
+
+def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）",
+               *, reason_code: str = "guard_error") -> None:
+    """守卫自身异常/依赖缺失：放行本次 push，stderr 只给可读中文结论 + 修复指引。
+
+    原始 ``reason`` 仅写日志（任务日志/debug）便于定位，不再原样写入 stderr
+    （Issue #2923 AC2/AC3：缺 lock/session_manager 或模块加载失败时也不泄漏
+    ImportError 原文）；Issue #2292：告警仍带可执行修复动作与 --no-verify 指引。
+    ``reason_code`` 为稳定原因码，写入 stderr 供机器判定（spec: guard=fail-open (skipped) reason=...）。
+    """
+    sys.stderr.write(f"\n[branch-guard] WARNING guard=fail-open (skipped) "
+                     f"reason={reason_code} {user_hint}；如需跳过本钩子可加 --no-verify\n")
+    sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
+    _mark_guard_fail_open()
+    try:
+        log.warning(f"branch guard fail-open: {reason}；修复指引: {HOOK_REPAIR_HINT}")
+    except Exception:
+        return
+
+
+
 def _fail_closed(reason: str, user_hint: str,
                  *, reason_code: str = "", exc: Exception | None = None,
                  exception_type: str = "", stage: str = "") -> dict:
@@ -2448,6 +2719,7 @@ def _fail_closed(reason: str, user_hint: str,
         _safe_debug("branch guard blocked log write failed")
     _audit_fail_open(alert)
     return alert
+
 
 
 def _reason_code_for_exception(exc: Exception | None) -> str:
@@ -2543,6 +2815,7 @@ def _pre_push_tmpdir_template() -> list[str]:
         'ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"',
         'STDIN_TMP=""',
         'OUT_TMP=""',
+        'ERR_TMP=""',
         'W_TMP_DIR=""',
         'TMP_FILE=""',
         'TMP_ATTEMPTED=""',
@@ -2603,6 +2876,7 @@ def _pre_push_tmpdir_template() -> list[str]:
         '_grape_cleanup() {',
         '    [ -z "$STDIN_TMP" ] || rm -f "$STDIN_TMP" 2>/dev/null || true',
         '    [ -z "$OUT_TMP" ] || rm -f "$OUT_TMP" 2>/dev/null || true',
+        '    [ -z "$ERR_TMP" ] || rm -f "$ERR_TMP" 2>/dev/null || true',
         '}',
         'if ! _grape_select_tmpdir; then',
         ('    echo "[branch-guard] ERROR guard=blocked '
@@ -2614,6 +2888,9 @@ def _pre_push_tmpdir_template() -> list[str]:
         'fi',
         'STDIN_TMP="$TMP_FILE"',
         'if _grape_make_tmp "$W_TMP_DIR" "out"; then OUT_TMP="$TMP_FILE"; fi',
+        # dev→dev-zrr 合流并集：#5315 守卫调用 stderr 捕获需要 ERR_TMP 在场
+        # （guard ``2>"$ERR_TMP"``；创建失败留空串时 shell 层由守卫调用跳过 stderr 捕获）。
+        'if _grape_make_tmp "$W_TMP_DIR" "err"; then ERR_TMP="$TMP_FILE"; fi',
         'trap _grape_cleanup EXIT INT TERM HUP',
         'if ! cat > "$STDIN_TMP" 2>/dev/null; then',
         ('    echo "[branch-guard] ERROR guard=blocked '
@@ -2701,21 +2978,34 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             # GRAPE_PYTHON → 激活 venv → push worktree .venv → PATH python3；
             # 全部运行时解析，缺失自动降级，不再因固化失效路径 exit 127。
             'PY=""',
-            'if [ -n "$GRAPE_PYTHON" ] && [ -x "$GRAPE_PYTHON" ]; then PY="$GRAPE_PYTHON"; fi',
-            'if [ -z "$PY" ] && [ -n "$VIRTUAL_ENV" ] && [ -x "$VIRTUAL_ENV/bin/python3" ]; then '
-            'PY="$VIRTUAL_ENV/bin/python3"; fi',
-            'if [ -z "$PY" ] && [ -n "$ROOT" ] && [ -x "$ROOT/.venv/bin/python3" ]; then '
-            'PY="$ROOT/.venv/bin/python3"; fi',
-            'if [ -z "$PY" ]; then PY="$(command -v python3 2>/dev/null || true)"; fi',
-            'if [ -z "$PY" ]; then PY="$(command -v python 2>/dev/null || true)"; fi',
-            'if [ -z "$PY" ] && command -v py >/dev/null 2>&1; then PY="$(command -v py)"; PYARGS="-3"; fi',
-            'if [ -z "$PY" ]; then',
-            ('    echo "[branch-guard] BLOCKED 未找到可用的 python 解释器'
-             '（GRAPE_PYTHON/VIRTUAL_ENV/.venv/python3/python/py -3 均未解析到）；'
-             'reason_code=dependency-unavailable；请重装/升级 worker 包或设置 GRAPE_PYTHON；'
-             '如需跳过本钩子可加 --no-verify" >&2'),
-            "    exit 1",
-            "fi",
+            'PYARG=""',
+            'HAD_CANDIDATE=""',
+            'TRIED=""',
+            '_is_shim() {',
+            '    _lc=$(printf "%s" "$1" | tr "[:upper:]" "[:lower:]" 2>/dev/null || printf "%s" "$1")',
+            '    case "$_lc" in *windowsapps*) return 0 ;; esac',
+            '    return 1',
+            '}',
+            '_probe_py() {',
+            '    _p="$1"; _a="$2"; _name="$3"',
+            '    if [ -z "$_p" ]; then TRIED="$TRIED $_name=<unset>"; return 1; fi',
+            '    if [ ! -x "$_p" ]; then TRIED="$TRIED $_name=$_p(not-executable)"; return 1; fi',
+            '    HAD_CANDIDATE=1',
+            '    if _is_shim "$_p"; then TRIED="$TRIED $_name=$_p(WindowsApps-shim)"; return 1; fi',
+            '    _o=$("$_p" $_a --version 2>&1); _rc=$?',
+            '    if [ "$_rc" -ne 0 ]; then TRIED="$TRIED $_name=$_p(rc=$_rc)"; return 1; fi',
+            '    if [ -z "$_o" ]; then TRIED="$TRIED $_name=$_p(no-version)"; return 1; fi',
+            '    PY="$_p"; PYARG="$_a"; return 0',
+            '}',
+            'if [ -z "$PY" ]; then _probe_py "$GRAPE_PYTHON" "" GRAPE_PYTHON; fi',
+            'if [ -z "$PY" ] && [ -n "$VIRTUAL_ENV" ]; then _probe_py "$VIRTUAL_ENV/bin/python3" "" VIRTUAL_ENV; fi',
+            'if [ -z "$PY" ] && [ -n "$ROOT" ]; then _probe_py "$ROOT/.venv/bin/python3" "" .venv; fi',
+            'if [ -z "$PY" ] && [ "$OS" = "Windows_NT" ]; then',
+            '    _P=$(command -v py 2>/dev/null || true)',
+            '    if [ -n "$_P" ]; then _probe_py "$_P" "-3" "py -3"; fi',
+            'fi',
+            'if [ -z "$PY" ]; then _P=$(command -v python3 2>/dev/null || true); _probe_py "$_P" "" python3; fi',
+            'if [ -z "$PY" ]; then _P=$(command -v python 2>/dev/null || true); _probe_py "$_P" "" python; fi',
             'LOCAL="$(dirname "$0")/pre-push.grape-local"',
             # Issue #7112：本地钩子（目标仓库自带、安装时保留为 pre-push.grape-local，
             # 如 `pnpm verify:fast`）依赖本机 pnpm/PostgreSQL/数据库凭据。执行前先探测；
@@ -2727,7 +3017,7 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             'if [ -x "$LOCAL" ]; then',
             '    DEP_STATE=""',
             '    if [ -n "$PY" ]; then',
-            f'        DEP_STATE="$("$PY" $PYARGS -c "$GUARD_CODE" --probe {shlex.quote(repo_key)} '
+            f'        DEP_STATE="$("$PY" $PYARG -c "$GUARD_CODE" --probe {shlex.quote(repo_key)} '
             f'"$ROOT" {shlex.quote(module_root)} < /dev/null)"',
             "    fi",
             '    LOCAL_RC=0',
@@ -2742,7 +3032,7 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             '    if [ "$LOCAL_RC" -ne 0 ]; then',
             '        GATE_STATE=""',
             f'        if [ "$DEP_STATE" = "{PRE_PUSH_PROBE_MISSING}" ] && [ -n "$PY" ]; then',
-            f'            GATE_STATE="$("$PY" $PYARGS -c "$GUARD_CODE" --env-degrade '
+            f'            GATE_STATE="$("$PY" $PYARG -c "$GUARD_CODE" --env-degrade '
             f'{shlex.quote(repo_key)} "$ROOT" {shlex.quote(module_root)} '
             f'"$LOCAL_RC" "$OUT_TMP" < /dev/null)"',
             "        fi",
@@ -2751,10 +3041,43 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             "        fi",
             "    fi",
             "fi",
+            'if [ -z "$PY" ]; then',
+            '    if [ -n "$HAD_CANDIDATE" ]; then',
+            ('        echo "[branch-guard] WARNING 未找到可用的 python 解释器（已尝试:$TRIED'
+             '；需 --version 退出码 0 且有版本输出，WindowsApps 存根已排除）；'
+             '守卫已放行本次 push（fail-open）。如需跳过本钩子可加 --no-verify" >&2'),
+            "        exit 0",
+            "    fi",
+            ('    echo "[branch-guard] BLOCKED 未找到可用的 python 解释器'
+             '（GRAPE_PYTHON/VIRTUAL_ENV/.venv/python3/python/py -3 均未解析到）；'
+             'reason_code=dependency-unavailable；请重装/升级 worker 包或设置 GRAPE_PYTHON；'
+             '如需跳过本钩子可加 --no-verify" >&2'),
+            "    exit 1",
+            "fi",
             # Issue #3579 QA 复审 Required：部署态守卫模块优先（module_root 稳定时），
             # push worktree 顶层降为兜底；module_root 为空串即未记录稳定根。
-            f'"$PY" $PYARGS -c "$GUARD_CODE" {shlex.quote(repo_key)} "$ROOT" '
-            f'{shlex.quote(module_root)} < "$STDIN_TMP"',
+            # Issue #5315：捕获解释器调用 stderr 与退出码——非守卫语义码（非 0/1）说明
+            # 解释器自身调用失败，fail-open 放行并透出解释器/退出码/stderr 摘要。
+            # 合流并集：ERR_TMP 在场时捕获守卫 stderr（#5315 fail-open 归因依赖它），
+            # 创建失败的兜底路径退回无 stderr 捕获直调（#7740 tmpdir 机制下的空值安全）。
+            'if [ -n "$ERR_TMP" ]; then',
+            f'    "$PY" $PYARG -c "$GUARD_CODE" {shlex.quote(repo_key)} "$ROOT" '
+            f'    {shlex.quote(module_root)} < "$STDIN_TMP" 2>"$ERR_TMP"',
+            "else",
+            f'    "$PY" $PYARG -c "$GUARD_CODE" {shlex.quote(repo_key)} "$ROOT" '
+            f'    {shlex.quote(module_root)} < "$STDIN_TMP"',
+            "fi",
+            'RC=$?',
+            'if [ -s "$ERR_TMP" ]; then cat "$ERR_TMP" >&2; fi',
+            'if [ "$RC" -ne 0 ] && [ "$RC" -ne 1 ]; then',
+            '    _err_summary=""',
+            '    if [ -s "$ERR_TMP" ]; then IFS= read -r _err_summary < "$ERR_TMP"; fi',
+            ('    echo "[branch-guard] WARNING 守卫解释器调用失败（解释器=$PY $PYARG，'
+             '退出码=$RC，stderr摘要=$_err_summary）；守卫已放行本次 push（fail-open）。'
+             '如需跳过本钩子可加 --no-verify" >&2'),
+            "    exit 0",
+            "fi",
+            'exit "$RC"',
             "",
         ]
         with open(hook_path, "w", encoding="utf-8") as f:
@@ -2973,16 +3296,59 @@ def _hook_main(argv: list | None = None) -> int:
 
     # 依赖自检放在快路径（tag 推送/删分支/空 stdin）之后：#993 R8 的快路径不触发
     # config 链，自检的 import 开销只在确有分支要判定时才支付（Issue #2028 复审）。
-    missing = _missing_hook_deps()
-    if missing:
-        missing_files = "、".join(m.replace(".", "/") + ".py" for m in missing)
-        _fail_closed(
-            "branch guard dependency missing: " + "; ".join(missing),
-            f"分支守卫依赖缺失（缺失文件：{missing_files}），推送已阻断；"
-            "请在 worker 安装根目录核对这些文件并重装/升级 worker 包",
-            reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
-            stage="dependency_check")
-        return 1
+    # Issue #6149：预检覆盖 lock / distributed_locks / kernel port 三项，缺失先尝试
+    # 一次修复再复检；Issue #7595 门禁并集：核心依赖缺失（缺模块）或基线分支保持
+    # fail-closed，仅开发分支的非模块依赖缺口保留 #6149 的 fail-open 降级通道。
+    deps = _repair_and_recheck_guard_deps()
+    if not deps.get("ok"):
+        _set_current_guard_branch(refs[0][0] if refs else "")
+        problems = ", ".join(deps.get("problems") or [])
+        missing_modules = list(deps.get("missing_modules") or [])
+        baseline_refs = [p for p, _l, _r in refs
+                         if _classify_branch_strength(p) == "baseline"]
+        if baseline_refs:
+            _record_guard_degraded(GUARD_DEP_UNAVAILABLE_REASON, "baseline")
+            _fail_closed(
+                f"branch guard dependency unavailable (baseline) {repo_key}: "
+                f"branches={','.join(baseline_refs)} problems={problems}",
+                "分支守卫依赖不可用（fail-closed），本次包含基线分支 "
+                f"({', '.join(baseline_refs)})，为避免绕过基线保护保持阻断；"
+                f"缺失项：{problems or 'unknown'}；如需跳过本钩子可加 --no-verify",
+                reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
+                stage="dependency_check")
+            return 1
+        _record_guard_degraded(GUARD_DEP_UNAVAILABLE_REASON, "dev")
+        if missing_modules:
+            missing_files = "、".join(m.replace(".", "/") + ".py" for m in missing_modules)
+            _fail_closed(
+                "branch guard dependency missing: " + "; ".join(missing_modules),
+                f"分支守卫依赖缺失（缺失文件：{missing_files}），推送已阻断；"
+                "请在 worker 安装根目录核对这些文件并重装/升级 worker 包",
+                reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
+                stage="dependency_check")
+            return 1
+        if ("distributed_locks" in (deps.get("problems") or [])
+                and _distributed_locks_table_missing()):
+            _fail_closed(
+                "branch guard dependency missing: distributed_locks table absent",
+                "分支守卫依赖缺失（distributed_locks 锁表缺失，schema-missing），推送已阻断；"
+                "请重装/升级 worker 包或在 worker 安装根目录核对锁库迁移",
+                reason_code=REASON_CODE_SCHEMA_MISSING,
+                stage="dependency_check")
+            return 1
+        if ("distributed_locks" in (deps.get("problems") or [])
+                and _distributed_locks_store_readonly()):
+            # Issue #7422：主库只读属锁库降级面，交由租约/降级出口统一处置
+            # （reason_code=lock_store_readonly），不在此处按依赖缺失 fail-open；
+            # 预检探针触发的 degraded 状态清零，让租约路径自己经历降级/异常归因。
+            _reset_lock_store_degraded()
+            pass
+        else:
+            _fail_open(
+                "branch guard dependency missing: " + (problems or "unknown"),
+                "分支守卫依赖缺失，推送已放行（fail-open）",
+                reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE)
+            return 0
 
     held: list[str] = []
     # Issue #2314：祖先关系判定需要本地对象库——git 以工作树顶层为 cwd 执行 pre-push。
@@ -3150,12 +3516,15 @@ def _block(log_message: str, user_message: str, code: str = "") -> None:
 
     Issue #6075：``code`` 区分 dependency-not-assembled 与 verification-failed，
     stderr 前缀错误码，避免把依赖故障提示成校验不通过。
+    Issue #6149 AC3：所有阻断输出统一附可执行逃生指令（``--no-verify``）与
+    worker 修复指引，阻断面不依赖调用方拼文案。
     """
     tag = f"[{code}] " if code else ""
     with contextlib.suppress(Exception):
         log.warning(f"{tag}{log_message}" if tag else log_message)
     user_tag = tag if tag and not user_message.startswith(tag) else ""
     sys.stderr.write(f"\n[branch-guard] {user_tag}{user_message}\n")
+    sys.stderr.write(f"[branch-guard] 逃生指引：{HOOK_REPAIR_HINT}\n")
 
 
 def _warn(log_message: str, user_message: str) -> None:

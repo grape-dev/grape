@@ -4784,7 +4784,9 @@ def _probe_remote_delivery_pr_head(repo_key: str, issue_num, token: str = "") ->
         log.warning(f"issue6211: pr head probe imports failed repo={repo_key}: {e}")
         return None
     try:
-        prs, error = find_delivery_prs(repo_key, n)
+        # 批量巡检按 Issue 串行探测：失败即按「不可核实」回退口径一，不做重试——
+        # 交付核实的重试是为单次收尾争取恢复机会，在这里只会成倍放大巡检耗时。
+        prs, error = find_delivery_prs(repo_key, n, max_attempts=1)
     except Exception as e:  # noqa: BLE001 - 查询失败不据此判未交付
         log.warning(f"issue6211: pr list for head probe failed repo={repo_key}: {e}")
         return None
@@ -11230,6 +11232,48 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     return None
                 if _guard.get("branch_delivered_hint"):
                     _branch_delivered_hint = _guard["branch_delivered_hint"]
+                # （合并裁决保留）：闸门通过后走 tracking ref 建
+                # 立 + SHA 解析式检出；只读 gitdir 兜底（见内联）与
+                # WORKTREE_STAGE_BUILD_EXCEPTION 留痕见下方内联分支。
+                _ref_err = _ensure_baseline_tracking_ref(
+                    issue_dir, base, base_branch, token=token)
+                if _ref_err:
+                    log.warning(f"issue5139: baseline tracking ref unavailable "
+                                f"issue={issue_num} agent={agent_type} "
+                                f"path={issue_dir}: {_ref_err[:200]}")
+                # 先解析为确定 SHA 再传 --detach；ref 不可解析时显式
+                # 失败（原因写明基线 ref 不可解析），不把 git 的 pathspec 报错当结论。
+                _reuse_sha, _reuse_err = _resolve_baseline_commit(
+                    base, base_branch, token=token, repo_key=repo_key)
+                if _reuse_sha:
+                    with _repo_lock_released(base):
+                        _co = _run_git(["-C", issue_dir, "checkout", "--detach",
+                                        _reuse_sha], token=token)
+                    _co_err = ((_co.stderr if _co is not None else "git exec failed")
+                               or "").strip()
+                else:
+                    _co = None
+                    _co_err = _reuse_err
+                if _co is None or _co.returncode != 0:
+                    log.warning(f"issue5139: reused inspector baseline checkout failed "
+                                f"issue={issue_num} agent={agent_type} path={issue_dir}: "
+                                f"{_co_err[:300]}")
+                    if not readonly_errno_reason(issue_dir, base):
+                        _record_worktree_failure(
+                            repo_key, WORKTREE_STAGE_BUILD_EXCEPTION,
+                            f"ensure_issue_worktree baseline checkout failed: {_co_err}",
+                            issue_num=issue_num, agent_type=agent_type)
+                        return None
+                    # 只读 gitdir 无法改写 HEAD：不谎报「已检出基线」，提示与真实 HEAD 一致。
+                    _branch_delivered_hint = (
+                        f"远端目标分支 {_delivery_branch} 不存在；工作区 gitdir 只读，"
+                        f"未能检出基线分支 {base_branch}，HEAD 保持原样，请勿视为已交付。")
+                    if isinstance(delivery_info, dict):
+                        delivery_info["branch_delivered"] = False
+                        delivery_info["branch_delivered_hint"] = _branch_delivered_hint
+                else:
+                    log.info(f"issue5139: reused inspector checked out baseline "
+                             f"issue={issue_num} agent={agent_type} baseline={base_branch}")
             _write_askpass(issue_dir, repo_key)
             _askpass_script = _configure_worktree_askpass(issue_dir, repo_key)
             if agent_type == "coding":
@@ -11529,22 +11573,86 @@ _REV_PARSE_TIMEOUT = 15
 _LS_REMOTE_TIMEOUT = 30
 
 
-def bundle_create(wt_dir: str, bundle_path: str, token: str = "") -> tuple:
-    """Issue #2041：`git bundle create <path> HEAD` 封装（提交链归档）。
+# 增量 bundle 的 base ref 候选链——`@{upstream}` 优先（worktree
+# 分支建树时即指向基线），缺失回落 origin 默认分支口径（origin/HEAD 解析出的
+# origin/<default>，再兜底 origin/main / origin/master）。全部不可解析 → ""，
+# 调用方回落全量 HEAD（full-fallback，保全语义不退化）。
+_BUNDLE_BASE_REF_CANDIDATES = ("@{upstream}", "refs/remotes/origin/HEAD",
+                               "refs/remotes/origin/main", "refs/remotes/origin/master")
 
-    只打包 HEAD 可达提交：linked worktree 与主仓共享 refs，`--all` 会把其它 issue
-    分支与基线一并打包（归档体积≈整仓、sweeper 长时间阻塞），而恢复路径只需要
-    `git fetch <bundle> && git reset --hard FETCH_HEAD` 对应的 HEAD 链。
 
-    返回 (ok, err)；token 经 `-c http.extraheader` 内联注入（不落盘、不进日志）。
+def bundle_base_ref(wt_dir: str, token: str = "") -> str:
+    """Issue #5517：增量 bundle 的对比基线 ref（未推送区间的 base）。
+
+    候选链见 ``_BUNDLE_BASE_REF_CANDIDATES``；``refs/remotes/origin/HEAD`` 命中时
+    解析 symbolic ref 返回其指向（如 ``origin/main``），保证 ``bundle create
+    <base>..HEAD`` 的 prerequisite 在恢复仓库可达。全部不可解析返回 ""。
     """
-    r = _run_git(["-C", wt_dir, "bundle", "create", bundle_path, "HEAD"],
+    for ref in _BUNDLE_BASE_REF_CANDIDATES:
+        r = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
+                      f"{ref}^{{commit}}"], token=token)
+        if r is None or r.returncode != 0:
+            continue
+        if ref == "refs/remotes/origin/HEAD":
+            s = _run_git(["-C", wt_dir, "symbolic-ref", "--quiet",
+                          "refs/remotes/origin/HEAD"], token=token)
+            if s is not None and s.returncode == 0 and (s.stdout or "").strip():
+                pointed = (s.stdout or "").strip()
+                if pointed.startswith("refs/remotes/"):
+                    return pointed[len("refs/remotes/"):]  # 如 origin/main
+        return ref
+    return ""
+
+
+def bundle_create(wt_dir: str, bundle_path: str, token: str = "") -> tuple:
+    """Issue #2041/#5517：提交链归档 bundle（增量口径）。
+
+    Issue #5517 前只打整条 HEAD 链（大仓实测 108MB/次，无未推送提交同样产全量
+    bundle → worker 盘 0.6G/h 线性涨满）。现改为：
+    - base ref 可解析（``bundle_base_ref``）且 `rev-list --count <base>..HEAD` 为 0
+      → **不落 bundle 文件**，返回 skipped（常规已推送任务归档增量≈0）；
+    - count > 0 → `git bundle create <path> <base>..HEAD`（prerequisite=base，
+      恢复路径 `git fetch <bundle>` + `git reset --hard FETCH_HEAD` 不变）；
+    - base 不可解析 / 计数失败 → 回落全量 `HEAD` 并记 mode=full-fallback
+      （宁可大、不可丢，保全语义不退化）。
+
+    返回 (ok, err, info)；info = {"status": "created|skipped", "mode":
+    "incremental|full-fallback", "bytes": int, "unpushed": int, "base_ref": str}。
+    token 经 `-c http.extraheader` 内联注入（不落盘、不进日志）。
+    """
+    info = {"status": "created", "mode": "incremental", "bytes": 0,
+            "unpushed": 0, "base_ref": ""}
+    base = bundle_base_ref(wt_dir, token=token)
+    info["base_ref"] = base
+    rev_args = None
+    if base:
+        cnt = _run_git(["-C", wt_dir, "rev-list", "--count", f"{base}..HEAD"],
+                       token=token)
+        if cnt is not None and cnt.returncode == 0:
+            try:
+                n = int((cnt.stdout or "0").strip() or 0)
+            except ValueError:
+                n = -1
+            if n == 0:
+                info["status"] = "skipped"
+                return True, "", info
+            if n > 0:
+                info["unpushed"] = n
+                rev_args = [f"{base}..HEAD"]
+    if rev_args is None:
+        info["mode"] = "full-fallback"
+        rev_args = ["HEAD"]
+    r = _run_git(["-C", wt_dir, "bundle", "create", bundle_path] + rev_args,
                  token=token, timeout=_BUNDLE_CREATE_TIMEOUT)
     if r is None:
-        return False, "git exec failed"
+        return False, "git exec failed", info
     if r.returncode != 0:
-        return False, (r.stderr or "")[:300]
-    return True, ""
+        return False, (r.stderr or "")[:300], info
+    try:
+        info["bytes"] = os.path.getsize(bundle_path)
+    except Exception:
+        info["bytes"] = 0
+    return True, "", info
 
 
 def bundle_verify(wt_dir: str, bundle_path: str, token: str = "") -> bool:
@@ -12863,7 +12971,7 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
             """
             if os.path.realpath(agent_dir) in _active_real:
                 return {"action": "keep"}
-            # Issue #5044：执行态保护——租约有效或有 dispatched/running 任务 → 跳过。
+            # 执行态保护——租约有效或有 dispatched/running 任务 → 跳过。
             # 执行期工作区绝不能因 mtime 超 TTL 被巡检删除。
             if workspace_in_flight(agent_dir, repo_key, num, agent,
                                    active=_inflight(), now=now,
@@ -12892,7 +13000,7 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
             _owner_pr = str(marker.get("pr_number") or "").strip()
             if _owner_pr != str(pr_number or "").strip():
                 return {"action": "keep"}
-            # Issue #6447：超期但工作区有未提交/未跟踪改动 → 跳过回收并告警，
+            # 超期但工作区有未提交/未跟踪改动 → 跳过回收并告警，
             # 交由任务正常收尾或人工显式释放，避免在途改动随目录删除丢失。
             from src.domains.runtime.engine.worktree_guard import (
                 reclaim_issue_workdir, workspace_reclaim_guard)
@@ -12902,7 +13010,7 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
             if not _decision["allow"]:
                 return {"action": "keep"}
             # 有独有提交（工位创建基线之外的新提交）→ 保留现场，避免回收丢码。
-            # 仅对 PR 工位生效：issue 级工位沿用 #6875 的「归档 bundle 后回收」
+            # 仅对 PR 工位生效：issue 级工位沿用「归档 bundle 后回收」
             # 语义（两层语义各自保留，互不覆盖）。
             if pr_number and _has_commits_since_marker(agent_dir, marker):
                 return {"action": "keep"}
@@ -12919,7 +13027,7 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
             # 超期目录不得都落到 workspace-unknown-patrol.patch 互相覆盖。
             label = _archive_workspace_label(
                 num, agent, marker.get("task_id"), pr_number=pr_number)
-            # Issue #5044：.skills 等物化目录被 .gitignore 忽略，git diff 证据链
+            # 平台物化目录（.skills 等）被 .gitignore 忽略，git diff 证据链
             # 看不到；删除前做文件系统级快照，归档不完整即拒绝删除。
             _snap = archive_workspace_platform_assets(
                 agent_dir, repo_key, task_id=label, suffix="-patrol")
@@ -12950,7 +13058,7 @@ def patrol_workspaces(active_dirs=None, ttl_hours=None, now=None) -> dict:
             shutil.rmtree(agent_dir, ignore_errors=True)
             _drop_fidelity_baseline(agent_dir)
             if os.path.isdir(agent_dir):
-                stats["kept"] += 1  # 移除失败（#1891 只读卷）→ 保留计数
+                stats["kept"] += 1  # 移除失败（只读卷）→ 保留计数
                 return
             stats["removed"] += 1
             _clear_deferred_reset_for_removed_workdir(agent_dir)
