@@ -15,10 +15,15 @@ Contract:
 """
 from __future__ import annotations
 
+import http.client
 import ipaddress
+import os
 import socket
+import ssl
+import threading
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from src.kernel.env_values import env_float
@@ -211,6 +216,93 @@ def assert_public_host(host: str, port: int | None = None) -> list[str]:
         raise EndpointGuardError(
             CODE_DNS, f"endpoint host {name!r} did not resolve")
     return answers
+
+
+@dataclass(frozen=True)
+class PinnedTarget:
+    """Validated outbound target whose connection is pinned to a resolved IP."""
+
+    url: str
+    scheme: str
+    host: str
+    port: int
+    netloc: str
+    pinned_ip: str
+    request_path: str
+
+
+_SSL_CONTEXT_CACHE: dict[str, ssl.SSLContext] = {}
+_SSL_CONTEXT_LOCK = threading.Lock()
+
+
+def default_ssl_context() -> ssl.SSLContext:
+    ca = (os.environ.get("REQUESTS_CA_BUNDLE")
+          or os.environ.get("CURL_CA_BUNDLE") or "")
+    key = ca if ca and os.path.isfile(ca) else ""
+    with _SSL_CONTEXT_LOCK:
+        ctx = _SSL_CONTEXT_CACHE.get(key)
+        if ctx is None:
+            ctx = ssl.create_default_context(cafile=key) if key else ssl.create_default_context()
+            _SSL_CONTEXT_CACHE[key] = ctx
+        return ctx
+
+
+def _resolve_host_answers(host: str, port: int) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise EndpointGuardError(
+            CODE_DNS, f"endpoint host {host!r} did not resolve") from exc
+    answers: list[str] = []
+    for info in infos or []:
+        sockaddr = info[4] if len(info) > 4 else ()
+        raw_ip = str((sockaddr or ("",))[0] or "").split("%", 1)[0]
+        if raw_ip:
+            answers.append(raw_ip)
+    if not answers:
+        raise EndpointGuardError(CODE_DNS, f"endpoint host {host!r} did not resolve")
+    return answers
+
+
+def resolve_pinned_target(url: str, *, allow_http: bool = True,
+                          allow_private: bool = False) -> PinnedTarget:
+    raw = validate_endpoint_url(
+        url, allow_http=allow_http, require_public=not allow_private)
+    parts = urlsplit(raw)
+    scheme = str(parts.scheme or "").lower()
+    host = parts.hostname or ""
+    port = parts.port or (443 if scheme == "https" else 80)
+    if allow_private:
+        pinned_ip = _resolve_host_answers(host, port)[0]
+    else:
+        pinned_ip = assert_public_host(host, port)[0]
+    request_path = parts.path or "/"
+    if parts.query:
+        request_path += "?" + parts.query
+    return PinnedTarget(
+        url=raw, scheme=scheme, host=host, port=int(port),
+        netloc=parts.netloc, pinned_ip=pinned_ip, request_path=request_path)
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """TCP connect to the pinned IP; TLS SNI and cert checks keep the hostname."""
+
+    def __init__(self, pinned_ip: str, hostname: str, **kwargs):
+        super().__init__(pinned_ip, **kwargs)
+        self._pinned_ip = pinned_ip
+        self._pinned_hostname = hostname
+
+    def connect(self):
+        sock = socket.create_connection((self._pinned_ip, self.port), timeout=self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._pinned_hostname)
+
+
+def open_pinned_connection(target: PinnedTarget, timeout: float | None = None):
+    if target.scheme == "https":
+        return PinnedHTTPSConnection(
+            target.pinned_ip, target.host, port=target.port, timeout=timeout,
+            context=default_ssl_context())
+    return http.client.HTTPConnection(target.pinned_ip, port=target.port, timeout=timeout)
 
 
 def clamp_timeout(timeout: float | None) -> float:

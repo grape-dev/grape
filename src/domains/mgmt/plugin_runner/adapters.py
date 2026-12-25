@@ -4,6 +4,7 @@
 本模块同时提供通道调度层（try_call_with_fallback）与通道健康管理（ChannelHealth）：
 同命令多通道按优先级降序逐通道 try，超时/401/5xx 触发回落（Issue #1311，补录 #1083）。
 """
+import http.client
 import json
 import os
 import re
@@ -14,9 +15,20 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlencode
+
+from src.kernel.endpoint_guard import (
+    EndpointGuardError,
+    PinnedTarget,
+    open_pinned_connection,
+    resolve_pinned_target,
+)
+from src.kernel.env_values import env_flag_on
 
 from .credentials import redact
 from .errors import CallTimeout, TransportError
+
+_ALLOW_PRIVATE_ENV = "PLUGIN_RUNNER_ALLOW_PRIVATE_ENDPOINT"
 
 # 通道连续失败摘除阈值（连续 N 次回落型失败即摘除，摘除后半开被动探测回接）
 FALLBACK_REMOVAL_THRESHOLD = 3
@@ -103,6 +115,72 @@ def _extract_text(result: dict) -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
+def _allow_private_endpoint() -> bool:
+    return env_flag_on(os.environ.get(_ALLOW_PRIVATE_ENV))
+
+
+def _plugin_target(url: str) -> PinnedTarget:
+    try:
+        return resolve_pinned_target(url, allow_private=_allow_private_endpoint())
+    except EndpointGuardError as e:
+        raise TransportError(f"插件端点被拒绝: {e.code}") from e
+
+
+def _encode_query(params) -> str:
+    pairs = []
+    for key, value in (params or {}).items():
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                if item is not None:
+                    pairs.append((str(key), str(item)))
+        else:
+            pairs.append((str(key), str(value)))
+    return urlencode(pairs)
+
+
+def _with_query(path: str, params) -> str:
+    encoded = _encode_query(params)
+    if not encoded:
+        return path
+    if path.endswith("?") or path.endswith("&"):
+        sep = ""
+    elif "?" in path:
+        sep = "&"
+    else:
+        sep = "?"
+    return path + sep + encoded
+
+
+def _pinned_request(target: PinnedTarget, method: str, *, path: str,
+                    headers=None, body=None, timeout=None):
+    conn = open_pinned_connection(target, timeout=timeout)
+    try:
+        hdrs = {str(k): v for k, v in (headers or {}).items()
+                if str(k).lower() != "host"}
+        hdrs["Host"] = target.netloc
+        hdrs.setdefault("Connection", "close")
+        conn.request(method, path or target.request_path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, resp.headers, raw
+    finally:
+        conn.close()
+
+
+def _decode_response_text(headers, raw: bytes) -> str:
+    charset = ""
+    try:
+        charset = headers.get_content_charset() or ""
+    except AttributeError:
+        charset = ""
+    try:
+        return raw.decode(charset or "utf-8", errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
 def call_cli(adapter, params, *, inject_env=None, inject_argv=None, timeout_seconds=None,
              workdir=None, venv_dir=None):
     """cli adapter：子进程执行，返回 (exit_code, stdout, stderr)。
@@ -137,39 +215,34 @@ def call_http(adapter, params, *, inject_headers=None, inject_query=None,
 
     GET（缺省）：params 并入 query——与历史行为完全一致。
     非 GET：params 作为 JSON body 发送（REST 写端点），query 仍并入注入位。
-    返回 (status, body_text, error)。
+    返回 (status, body_text, error)。不跟随 3xx 重定向。
 
     仅 Timeout 归一为 CallTimeout；其余网络失败归一 TransportError，
-    不允许裸 requests 异常绕过 Runner 的审计与掩码出口。
+    不允许裸传输异常绕过 Runner 的审计与掩码出口。
     """
-    import requests
-
     method = str((adapter.get("method") or "GET")).upper()
+    target = _plugin_target(adapter["url"])
+    headers = dict(inject_headers or {})
     query = {**(inject_query or {})}
+    body = None
     try:
         if method == "GET":
             query.update(params or {})
-            resp = requests.get(
-                adapter["url"],
-                params=query,
-                headers=inject_headers or {},
-                timeout=timeout_seconds,
-            )
+            path = _with_query(target.request_path, query)
         else:
-            resp = requests.request(
-                method,
-                adapter["url"],
-                params=query,
-                json=params or {},
-                headers=inject_headers or {},
-                timeout=timeout_seconds,
-            )
-    except requests.Timeout as e:
+            body = json.dumps(params or {}).encode("utf-8")
+            if not any(str(k).lower() == "content-type" for k in headers):
+                headers["Content-Type"] = "application/json"
+            path = _with_query(target.request_path, query)
+        status, resp_headers, raw = _pinned_request(
+            target, method, path=path, headers=headers, body=body,
+            timeout=timeout_seconds)
+    except TimeoutError as e:
         raise CallTimeout(str(e)) from e
-    except requests.RequestException as e:
+    except (OSError, http.client.HTTPException, ValueError, TypeError) as e:
         raise TransportError(f"HTTP 请求失败: {e}") from e
-    err = None if resp.ok else f"HTTP {resp.status_code}"
-    return resp.status_code, resp.text, err
+    err = None if 200 <= status < 300 else f"HTTP {status}"
+    return status, _decode_response_text(resp_headers, raw), err
 
 
 def call_mcp_stdio(adapter, params, *, command_name, inject_env=None, timeout_seconds=None,
@@ -281,11 +354,9 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
     - inject_headers：凭据经 header 注入位送达远端（与 http 同语义）。
     - timeout_seconds 是两段 POST 共享的墙钟预算：tools/call 只用 initialize
       之后的剩余预算，总耗时不超 timeout_seconds；initialize 非 2xx 不继续。
-    - 仅 Timeout 归一为 CallTimeout；其余网络/协议失败归一为 TransportError。
+    - 不跟随 3xx 重定向；仅 Timeout 归一为 CallTimeout；其余网络/协议失败归一 TransportError。
     """
-    import requests
-
-    url = adapter["url"]
+    target = _plugin_target(adapter["url"])
     headers = {"Accept": "application/json", "Content-Type": "application/json",
                **(inject_headers or {})}
     deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
@@ -296,43 +367,40 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
         left = deadline - time.monotonic()
         return left if left > 0 else 0.001
 
-    with requests.Session() as session:
+    try:
+        status, resp_headers, raw = _pinned_request(
+            target, "POST", path=target.request_path, headers=headers,
+            body=json.dumps(_initialize_request()).encode("utf-8"),
+            timeout=remaining())
+        if not 200 <= status < 300:
+            raise TransportError(
+                f"mcp-remote initialize 失败: HTTP {status}"
+            )
+        sid = resp_headers.get("Mcp-Session-Id")
+        if sid:
+            headers["Mcp-Session-Id"] = sid
+        payload = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": command_name,
+            "arguments": params or {},
+        }}
+        status2, _resp_headers2, raw2 = _pinned_request(
+            target, "POST", path=target.request_path, headers=headers,
+            body=json.dumps(payload).encode("utf-8"), timeout=remaining())
+        if 300 <= status2 < 400:
+            raise TransportError(f"mcp-remote 重定向被拦截: HTTP {status2}")
         try:
-            resp = session.post(
-                url,
-                json=_initialize_request(),
-                headers=headers,
-                timeout=remaining(),
-            )
-            if not resp.ok:
-                raise TransportError(
-                    f"mcp-remote initialize 失败: HTTP {resp.status_code}"
-                )
-            sid = resp.headers.get("Mcp-Session-Id")
-            if sid:
-                headers["Mcp-Session-Id"] = sid
-            resp2 = session.post(
-                url,
-                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                    "name": command_name,
-                    "arguments": params or {},
-                }},
-                headers=headers,
-                timeout=remaining(),
-            )
-            try:
-                body = resp2.json()
-            except ValueError as e:
-                raise TransportError(
-                    f"mcp-remote 响应非法 JSON: HTTP {resp2.status_code}: {e}"
-                ) from e
-        except requests.Timeout as e:
-            raise CallTimeout(f"mcp-remote 调用超时终止（>{timeout_seconds}s 墙钟）") from e
-        except requests.RequestException as e:
-            raise TransportError(f"mcp-remote 请求失败: {e}") from e
-        if "error" in body:
-            return resp2.status_code, None, f"MCP error: {body['error'].get('message')}"
-        return resp2.status_code, _extract_text(body.get("result") or {}), None
+            body = json.loads(raw2.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as e:
+            raise TransportError(
+                f"mcp-remote 响应非法 JSON: HTTP {status2}: {e}"
+            ) from e
+    except TimeoutError as e:
+        raise CallTimeout(f"mcp-remote 调用超时终止（>{timeout_seconds}s 墙钟）") from e
+    except (OSError, http.client.HTTPException, ValueError, TypeError) as e:
+        raise TransportError(f"mcp-remote 请求失败: {e}") from e
+    if "error" in body:
+        return status2, None, f"MCP error: {body['error'].get('message')}"
+    return status2, _extract_text(body.get("result") or {}), None
 
 
 # ============================== 第五型：script（签名脚本通道） ==============================

@@ -17,12 +17,12 @@ import json
 import os
 import re
 import socket
-import ssl
 import subprocess
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 from src.domains.mgmt.plugin_market.schema import load_plugin_schema
+from src.kernel.endpoint_guard import PinnedHTTPSConnection, default_ssl_context
 
 CHECK_SCHEMA = "schema"
 SEVERITY_ERROR = "error"
@@ -548,23 +548,6 @@ def probe_mcp_stdio(command: str, args: list | None = None, cwd: str | None = No
         hint="确认 MCP server 能启动并响应 tools/list（连接失败/无响应/非 JSON-RPC 输出视为命令无效）")
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """TCP 直连已解析 IP，TLS SNI/证书校验仍用原始主机名（防 DNS 重绑定 TOCTOU）。"""
-
-    def __init__(self, pinned_ip: str, hostname: str, **kwargs):
-        super().__init__(pinned_ip, **kwargs)
-        self._pinned_ip = pinned_ip
-        self._pinned_hostname = hostname
-
-    def connect(self):
-        sock = socket.create_connection((self._pinned_ip, self.port), timeout=self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self._pinned_hostname)
-
-
-# 公开别名（Issue #5518）：插件生成向导的远程源抓取复用同一钉定连接实现
-PinnedHTTPSConnection = _PinnedHTTPSConnection
-
-
 @dataclass
 class RemoteTarget:
     """已解析并钉定的远端目标：连接用 pinned_ip，Host/TLS SNI 用原主机名。"""
@@ -646,24 +629,8 @@ def _resolve_probe_target(url: str, allow_private: bool) -> RemoteTarget | Probe
         return ProbeResult(PROBE_INVALID, reason=e.error.reason, hint=e.error.hint)
 
 
-_SSL_CTX_CACHE = None
-
-
-def _probe_ssl_context():
-    """钉定 IP 探测用的 TLS 上下文，进程内只建一次。
-
-    原来每次探测都 ssl.create_default_context()，会同步解析/加载系统 CA
-    证书链（py-spy 实测卡在 ssl.load_default_certs，几百毫秒级），
-    而探测发生在异步路由里 → 直接阻塞事件循环。
-    """
-    global _SSL_CTX_CACHE
-    if _SSL_CTX_CACHE is None:
-        _SSL_CTX_CACHE = ssl.create_default_context()
-    return _SSL_CTX_CACHE
-
-
 # 公开别名（Issue #5518）：生成向导的远程源抓取复用同一 TLS 上下文（含进程内缓存）
-probe_ssl_context = _probe_ssl_context
+probe_ssl_context = default_ssl_context
 
 
 def _probe_request_once(target: _ProbeTarget, method: str,
@@ -671,9 +638,9 @@ def _probe_request_once(target: _ProbeTarget, method: str,
     """单方法探测请求：http.client 直连已钉定 IP，不跟随重定向；返回 (status, error)。"""
     try:
         if target.scheme == "https":
-            conn = _PinnedHTTPSConnection(
+            conn = PinnedHTTPSConnection(
                 target.pinned_ip, target.host, port=target.port, timeout=timeout,
-                context=_probe_ssl_context())
+                context=probe_ssl_context())
         else:
             conn = http.client.HTTPConnection(target.pinned_ip, port=target.port, timeout=timeout)
         try:

@@ -5,12 +5,26 @@ import os
 import re
 import tempfile
 import urllib.request
+from urllib.parse import urlsplit
 
 from src.kernel.attachment_refs import safe_filename as _safe_filename
 from src.kernel.attachment_refs import url_fallback_text as _url_fallback_text
 from src.kernel.config import log
+from src.kernel.endpoint_guard import (
+    EndpointGuardError,
+    assert_public_host,
+    open_no_redirect,
+    validate_endpoint_url,
+)
+from src.kernel.env_values import env_flag_on
 
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_ALLOW_PRIVATE_ENV = "ATTACHMENT_ALLOW_PRIVATE_ENDPOINT"
+
+
+class _AttachmentTooLarge(ValueError):
+    pass
 
 
 def _max_bytes() -> int:
@@ -57,10 +71,39 @@ def _download_timeout() -> float:
     return value if value > 0 else DEFAULT_DOWNLOAD_TIMEOUT
 
 
-def _download_url(url: str):
+def _allow_private_endpoints() -> bool:
+    return env_flag_on(os.environ.get(_ALLOW_PRIVATE_ENV))
+
+
+def _download_url(url: str, *, max_bytes: int | None = None):
+    limit = _max_bytes() if max_bytes is None else int(max_bytes)
     try:
-        with urllib.request.urlopen(url, timeout=_download_timeout()) as resp:
-            return resp.read()
+        safe_url = validate_endpoint_url(url)
+        if not _allow_private_endpoints():
+            parts = urlsplit(safe_url)
+            port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+            assert_public_host(parts.hostname or "", port)
+        request = urllib.request.Request(
+            safe_url, method="GET",
+            headers={"User-Agent": "grape-attachment-materialize/1.0"})
+        with open_no_redirect(request, timeout=_download_timeout()) as resp:
+            chunks = []
+            total = 0
+            while True:
+                chunk = resp.read(_DOWNLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise _AttachmentTooLarge(
+                        f"exceeds size limit ({total}>{limit} bytes)")
+                chunks.append(chunk)
+            return b"".join(chunks)
+    except _AttachmentTooLarge:
+        raise
+    except EndpointGuardError as e:
+        log.debug(f"attachment materialize: url rejected code={e.code}")
+        return None
     except Exception as e:  # noqa: BLE001 - 下载失败降级记录
         log.debug(f"attachment materialize: url download failed: {type(e).__name__}")
         return None
@@ -123,7 +166,11 @@ def materialize_attachments(attachments, dest_dir: str, *,
                     log.debug(f"attachment materialize: local copy failed {local_path}: {e}")
                     data = None
         if data is None and url:
-            data = _download_url(url)
+            try:
+                data = _download_url(url, max_bytes=limit)
+            except _AttachmentTooLarge as e:
+                _degrade(str(e))
+                continue
         if data is None:
             _degrade("download failed (storage/local/url all unavailable)")
             continue

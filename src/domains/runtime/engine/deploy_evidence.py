@@ -1,5 +1,3 @@
-import ipaddress
-import json
 import os
 import re
 import urllib.error
@@ -8,6 +6,15 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from src.kernel.config import log
+from src.kernel.endpoint_guard import (
+    EndpointGuardError,
+    assert_public_host,
+    open_no_redirect,
+    validate_endpoint_url,
+)
+from src.kernel.env_values import env_flag_on
+
+_ALLOW_PRIVATE_ENV = "EVIDENCE_ALLOW_PRIVATE_ENDPOINT"
 
 _DEPLOY_KEYWORDS = (
     "deploy", "upgrade", "升级", "部署", "发布", "停双主", "双主", "重启 master",
@@ -73,21 +80,21 @@ def _fetch_worker_version(runtime_id) -> str:
         return ""
 
 
+def _allow_private_target() -> bool:
+    return env_flag_on(os.environ.get(_ALLOW_PRIVATE_ENV))
+
+
 def _is_blocked_target(url: str) -> bool:
     try:
-        _p = urlparse(url)
-        if _p.scheme not in ("http", "https"):
-            return True
-        _host = _p.hostname
-        if not _host:
-            return True
-        try:
-            _addr = ipaddress.ip_address(_host)
-            return (_addr.is_loopback or _addr.is_private or _addr.is_link_local
-                    or _addr.is_reserved or _addr.is_multicast or _addr.is_unspecified)
-        except ValueError:
-            # 非 IP 主机名：拦截已知本机别名，其余域名放行（不做 DNS 解析）
-            return _host.lower() in ("localhost", "localhost.localdomain") or _host.lower().endswith(".local")
+        safe_url = validate_endpoint_url(url)
+        if _allow_private_target():
+            return False
+        parts = urlparse(safe_url)
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+        assert_public_host(parts.hostname or "", port)
+        return False
+    except EndpointGuardError:
+        return True
     except Exception:
         return True
 
@@ -98,12 +105,11 @@ def _check_health(url: str) -> Optional[bool]:
     try:
         req = urllib.request.Request(url, method="GET",
                                      headers={"User-Agent": "grape-evidence/1.0"})
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
+        with open_no_redirect(req, timeout=_HTTP_TIMEOUT) as resp:
             return 200 <= resp.status < 300
     except urllib.error.HTTPError as e:
         return 200 <= e.code < 300
     except Exception:
-        # 不可达/超时/解析失败：外部依赖问题 → skip（不阻断）
         return None
 
 
