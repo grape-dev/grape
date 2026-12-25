@@ -46,10 +46,30 @@ def template_available_for_task(row: Mapping[str, Any]) -> bool:
             and _has_engine_binding(row))
 
 
+def _bound_engine_summaries(row: Mapping[str, Any]) -> list[dict]:
+    raw = row.get("bound_engines")
+    if isinstance(raw, (list, tuple)):
+        out = []
+        for item in raw:
+            if isinstance(item, Mapping):
+                out.append(dict(item))
+            elif str(item or "").strip():
+                out.append({"engine": str(item), "engine_name": str(item),
+                            "source_device": "", "source_credential": "",
+                            "effective": None, "probe_status": "", "state": ""})
+        return out
+    probe = str(row.get("probe_status") or "")
+    return [{"engine": name, "engine_name": name, "source_device": "",
+             "source_credential": "", "effective": None, "probe_status": probe,
+             "state": ""} for name in _engine_names(row)]
+
+
 def apply_template_model(row: Mapping[str, Any]) -> dict:
     out = dict(row)
     status = effective_template_status(out)
-    engine_count = len(_engine_names(out))
+    bound = _bound_engine_summaries(out)
+    engine_count = len(bound) if "bound_engines" in out else len(_engine_names(out))
+    out["bound_engines"] = bound
     out["effective_status"] = status
     out["engine_count"] = engine_count
     out["engines_bound"] = _has_engine_binding(out)

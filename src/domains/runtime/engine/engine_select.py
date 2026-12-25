@@ -1931,7 +1931,27 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
         })
     return out
 
-_ENGINE_DETACH_AFTER_SECONDS = int(os.environ.get("ENGINE_DETACH_AFTER_SECONDS", "0"))
+_ENGINE_DETACH_SUGGESTED_SECONDS = 8 * 3600
+_ENGINE_DETACH_MAX_SECONDS = 30 * 24 * 3600
+
+
+def engine_detach_after_seconds() -> int:
+    from src.kernel.config import env_int
+    return env_int("ENGINE_DETACH_AFTER_SECONDS", 0, minimum=0,
+                   maximum=_ENGINE_DETACH_MAX_SECONDS,
+                   why="失联引擎软归档阈值（秒）；0 表示禁用，建议 28800（8h）")
+
+
+def engine_archive_policy() -> dict:
+    from src.kernel.config import env_int
+    _after = engine_detach_after_seconds()
+    return {
+        "enabled": _after > 0,
+        "after_seconds": _after,
+        "suggested_after_seconds": _ENGINE_DETACH_SUGGESTED_SECONDS,
+        "retention_days": env_int("ENGINE_ARCHIVE_RETENTION_DAYS", 30, minimum=1,
+                                  why="软归档引擎审计保留期（天）"),
+    }
 
 def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:
     if not rid_list:
@@ -2154,11 +2174,12 @@ def _detach_dead_engine_bindings() -> dict:
     from src.domains.runtime.engine.health import parse_dt
     from src.kernel.session_manager import db, db_lock
 
-    if _ENGINE_DETACH_AFTER_SECONDS <= 0:
-        return {"detached": 0, "disabled": True}
+    _detach_after = engine_detach_after_seconds()
+    if _detach_after <= 0:
+        return {"detached": 0, "disabled": True, "threshold_seconds": 0}
 
     now = _time.time()
-    cutoff_ts = now - _ENGINE_DETACH_AFTER_SECONDS
+    cutoff_ts = now - _detach_after
     stats = {"detached": 0, "scenes_cleaned": 0, "audit_rows": 0}
 
     with db_lock:
@@ -2213,7 +2234,7 @@ def _detach_dead_engine_bindings() -> dict:
         db.commit()
 
     if stats["detached"]:
-        log.info(f"_detach_dead_engine_bindings: {stats} (threshold={_ENGINE_DETACH_AFTER_SECONDS}s)")
+        log.info(f"_detach_dead_engine_bindings: {stats} (threshold={_detach_after}s)")
     return stats
 
 def _candidate_reject_reasons(m: dict, cfg: dict, agent_type: str = "",

@@ -10,7 +10,7 @@
 <link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=10">
 <link rel="stylesheet" href="/static-vue/assets/css/app.css?v=27">
 <!-- view 级样式合并产物：阻塞加载，避免首帧无样式（见 vite closeBundle）-->
-<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=482">
+<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=483">
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
 <link rel="stylesheet" href="/static/workbench.css?v=49">
@@ -24,7 +24,7 @@
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
 // Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
 // Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='291';})();
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='292';})();
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
 </script>
@@ -471,8 +471,8 @@ function _toggleAppLang(){
 <script type="module" src="/static-vue/viewjs/skills-view.js?v=2239d34d"></script>
 <script type="module" src="/static-vue/viewjs/plugins.js?v=ef01a769"></script>
 <script type="module" src="/static-vue/viewjs/knowledge-view.js?v=180f5f56"></script>
-<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=e2030aaa"></script>
-<script type="module" src="/static-vue/viewjs/observability-view.js?v=ccde73ae"></script>
+<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=7657a089"></script>
+<script type="module" src="/static-vue/viewjs/observability-view.js?v=532ed41d"></script>
 <script type="module" src="/static-vue/viewjs/organizations.js?v=f145b2bc"></script>
 <script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=889fca0c"></script>
 <script type="module" src="/static-vue/viewjs/my-feedback.js?v=ab1be5a4"></script>

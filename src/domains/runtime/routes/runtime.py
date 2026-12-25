@@ -1069,7 +1069,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 try:
                     apply_runtime_state(c, rid, "online", datetime.now(timezone.utc).isoformat())
                     _model_name = str(rt.get("model") or "").strip()[:120]
-                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, engine_uid=?, credential_uid=?, runtime_info=?, provider=?, runtime_type=?"
+                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, engine_uid=?, credential_uid=?, runtime_info=?, provider=?, runtime_type=?, detached_from_scenes_at=''"
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
@@ -1084,7 +1084,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 except Exception:
                     apply_runtime_state(c, rid, "online", datetime.now(timezone.utc).isoformat())
                     _model_name = str(rt.get("model") or "").strip()[:120]
-                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?"
+                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, detached_from_scenes_at=''"
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
@@ -1419,8 +1419,9 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             f"credential={credential_id}: {_wi_hb_e}")
         if body.runtime_ids:
             ph = ",".join("?" for _ in body.runtime_ids)
-            c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=? "
-                      f"WHERE id IN ({ph}) AND credential_id=? AND COALESCE(installed,1)!=0",
+            c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=?, "
+                      f"detached_from_scenes_at='' WHERE id IN ({ph}) AND credential_id=? "
+                      f"AND COALESCE(installed,1)!=0",
                       [now] + body.runtime_ids + [credential_id])
             if body.probe_results:
                 for _pname, _pdata in body.probe_results.items():

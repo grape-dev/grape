@@ -1940,11 +1940,17 @@ def clear_repo_credential(repo_key: str, cred_type: str, updated_at: str) -> int
 
 def ensure_device_credential(hostname: str, token_hash: str, last_ip: str) -> dict[str, Any]:
     with db_registry.cursor("runtime") as c:
-        c.execute("SELECT id FROM runtime_credentials WHERE device_name=%s AND scope='global' LIMIT 1",
-                  (hostname,))
+        c.execute("SELECT id, status FROM runtime_credentials WHERE device_name=%s "
+                  "AND scope='global' ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, "
+                  "id LIMIT 1", (hostname,))
         row = c.fetchone()
         if row:
-            return {"action": "exists", "id": int(row[0])}
+            if (row[1] or "") == "active":
+                return {"action": "exists", "id": int(row[0])}
+            c.execute("UPDATE runtime_credentials SET status='active', token_hash=%s, "
+                      "last_ip=%s, name=%s WHERE id=%s",
+                      (token_hash, last_ip, hostname, row[0]))
+            return {"action": "reactivated", "id": int(row[0])}
         try:
             c.execute("INSERT INTO runtime_credentials (token_hash, name, device_name, scope, status, last_ip) "
                       "VALUES (%s,%s,%s,'global','active',%s)",
@@ -1979,10 +1985,14 @@ def device_credential_id_any(hostname: str) -> int | None:
 
 def register_device_credential_any(hostname: str, token_hash: str, last_ip: str) -> dict[str, Any]:
     with _any_tx() as c:
-        c.execute(_any_sql("runtime_credential_device_id"), (hostname,))
+        c.execute(_any_sql("runtime_credential_device_any_row"), (hostname,))
         row = c.fetchone()
         if row:
-            return {"action": "exists", "id": int(row[0])}
+            if (row[1] or "") == "active":
+                return {"action": "exists", "id": int(row[0])}
+            c.execute(_any_sql("runtime_credential_reactivate_device"),
+                      (token_hash, last_ip, hostname, row[0]))
+            return {"action": "reactivated", "id": int(row[0])}
         try:
             c.execute(_any_sql("runtime_credential_register_device"),
                       (token_hash, hostname, hostname, last_ip))
@@ -2005,6 +2015,89 @@ def touch_device_credential_any(hostname: str, last_seen_at: str, last_ip: str =
                   (last_seen_at, last_ip, cpu_percent, memory_percent, disk_percent,
                    tmp_percent, bandwidth_percent, bandwidth_mbps, load_avg, hostname))
         return int(getattr(c, "rowcount", 0) or 0)
+
+
+def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
+    from collections import defaultdict
+
+    def _ts(value) -> float:
+        from src.domains.runtime.public import parse_dt
+        return parse_dt(value) or 0.0
+
+    rows = read_all_any("runtime_credentials_worker_active")
+    counts = {int(r[0]): int(r[1] or 0)
+              for r in read_all_any("runtime_counts_by_credential")}
+    provider_refs: set = set()
+    try:
+        from src.domains.mgmt import public as _mgmt_pub
+        _pids = _mgmt_pub.sandbox_provider_ids_all()
+        _idmap = _mgmt_pub.sandbox_provider_credential_ids(_pids) or {}
+        provider_refs = {int(v) for v in _idmap.values()
+                         if str(v or "").isdigit()}
+    except Exception as exc:
+        log.debug(f"merge_duplicate_worker_credentials: provider refs skipped: {exc}")
+
+    groups: dict = defaultdict(list)
+    for r in rows:
+        cid = int(r[0])
+        ctype = str(r[6] or "worker").strip().lower()
+        platform = str(r[7] or "").strip()
+        scope = str(r[3] or "").strip().lower()
+        device = str(r[2] or "").strip().lower()
+        if not device or ctype not in ("worker", "") or platform or scope == "repo":
+            continue
+        groups[(device, scope, str(r[4] or "").strip())].append({
+            "id": cid, "name": r[1] or "", "device_name": r[2] or "",
+            "scope": scope, "owner_name": r[4] or "",
+            "last_seen_at": r[8] or "", "credential_uid": r[9] or "",
+            "runtime_count": counts.get(cid, 0),
+        })
+
+    plan = []
+    for key, items in groups.items():
+        if len(items) < 2:
+            continue
+        if any(it["id"] in provider_refs for it in items):
+            plan.append({"device_name": key[0], "scope": key[1], "owner": key[2],
+                         "keeper": items[0]["id"], "dropped": [],
+                         "skipped": "sandbox_provider_ref"})
+            continue
+        ordered = sorted(items, key=lambda it: (-it["runtime_count"],
+                                                -_ts(it["last_seen_at"]), it["id"]))
+        keeper = ordered[0]
+        dropped = [it for it in ordered[1:]]
+        plan.append({"device_name": key[0], "scope": key[1], "owner": key[2],
+                     "keeper": keeper["id"], "dropped": [it["id"] for it in dropped],
+                     "keeper_name": keeper["name"], "runtimes": sum(
+                         it["runtime_count"] for it in items)})
+
+    out = {"dry_run": bool(dry_run), "groups": plan,
+           "duplicate_groups": len([p for p in plan if p.get("dropped")]),
+           "reassigned_runtimes": 0, "deleted_credentials": 0}
+    if dry_run:
+        return out
+    with _any_tx() as c:
+        for p in plan:
+            dropped_ids = p.get("dropped") or []
+            if not dropped_ids:
+                continue
+            keeper_id = int(p["keeper"])
+            keeper_row = next((it for it in rows if int(it[0]) == keeper_id), None)
+            keeper_uid = str(keeper_row[9] or "") if keeper_row else ""
+            keeper_scope = str(keeper_row[3] or "") if keeper_row else ""
+            keeper_owner = str(keeper_row[4] or "") if keeper_row else ""
+            for did in dropped_ids:
+                cur = c.execute(
+                    "UPDATE agent_runtimes SET credential_id=?, scope=?, owner_id=?, "
+                    "credential_uid=? WHERE credential_id=?",
+                    (keeper_id, keeper_scope, keeper_owner, keeper_uid, int(did)))
+                out["reassigned_runtimes"] += int(getattr(cur, "rowcount", 0) or 0)
+                for tbl_sql in (
+                        "DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?",
+                        "DELETE FROM runtime_credentials WHERE id=? AND COALESCE(cred_type,'worker')='worker'"):
+                    cur = c.execute(tbl_sql, (str(did),))
+                    out["deleted_credentials"] += int(getattr(cur, "rowcount", 0) or 0)
+    return out
 
 
 
@@ -2497,7 +2590,7 @@ _READ_QUERIES: dict[str, str] = {
     "runtime_exists": "SELECT 1 FROM agent_runtimes WHERE id=%s LIMIT 1",
     "runtimes_by_credential": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version, scene_tags, alias "
+        "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at "
         "FROM agent_runtimes WHERE credential_id=%s"),
     "runtime_ids_by_credential": "SELECT id FROM agent_runtimes WHERE credential_id=%s",
     "runtime_ages": "SELECT id, last_seen_at, updated_at FROM agent_runtimes",
@@ -2761,6 +2854,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "upsert_repo_credential", "clear_repo_credential",
            "ensure_device_credential", "touch_credential_metrics",
            "device_credential_id_any", "register_device_credential_any",
+           "merge_duplicate_worker_credentials", "engine_archive_policy",
            "touch_device_credential_any",
            "upsert_local_runtimes", "ensure_default_runtime", "set_agent_tags", "set_desired_plugins",
            "purge_runtime_credential", "change_credential_scope", "reassign_repo_org_id",
@@ -3627,10 +3721,15 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_exists": "SELECT id FROM runtime_credentials WHERE id=?",
     "runtime_credential_name_status": "SELECT name, status FROM runtime_credentials WHERE id=?",
     "runtime_credential_device_id": (
-        "SELECT id FROM runtime_credentials WHERE device_name=? AND scope='global'"),
+        "SELECT id FROM runtime_credentials WHERE device_name=? AND scope='global' AND status='active' ORDER BY id LIMIT 1"),
+    "runtime_credential_device_any_row": (
+        "SELECT id, status FROM runtime_credentials WHERE device_name=? AND scope='global' "
+        "ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, id LIMIT 1"),
     "runtime_credential_register_device": (
         "INSERT INTO runtime_credentials (token_hash, name, device_name, scope, status, last_ip) "
         "VALUES (?, ?, ?, 'global', 'active', ?)"),
+    "runtime_credential_reactivate_device": (
+        "UPDATE runtime_credentials SET status='active', token_hash=?, last_ip=?, name=? WHERE id=?"),
     "runtime_credential_touch_device": (
         "UPDATE runtime_credentials SET last_seen_at=?, last_ip=?, cpu_percent=?, "
         "memory_percent=?, disk_percent=?, tmp_percent=?, bandwidth_percent=?, "
@@ -3642,9 +3741,21 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_scope_owner_status": (
         "SELECT scope, owner_name, status FROM runtime_credentials WHERE id=?"),
     "runtime_credential_owner_name": "SELECT owner_name FROM runtime_credentials WHERE id=?",
+    "runtime_credentials_worker_active": (
+        "SELECT id, name, device_name, scope, owner_name, status, cred_type, platform, "
+        "last_seen_at, COALESCE(credential_uid,'') FROM runtime_credentials "
+        "WHERE status='active' ORDER BY id"),
+    "runtime_counts_by_credential": (
+        "SELECT credential_id, COUNT(*) FROM agent_runtimes "
+        "WHERE credential_id IS NOT NULL AND credential_id > 0 GROUP BY credential_id"),
+    "template_engine_credential_rows": (
+        "SELECT id, name, device_name, status, cred_type FROM runtime_credentials"),
+    "template_engine_runtime_rows": (
+        "SELECT id, name, credential_id, status, healthy, installed, last_seen_at, "
+        "detached_from_scenes_at FROM agent_runtimes"),
     "runtimes_by_credential_full": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version, scene_tags, alias "
+        "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at "
         "FROM agent_runtimes WHERE credential_id=?"),
     "runtime_exists_any": "SELECT 1 FROM agent_runtimes WHERE id=?",
     "runtime_credential_ref_any": "SELECT credential_id FROM agent_runtimes WHERE id=?",
@@ -8864,7 +8975,13 @@ def aggregate_skill_consistency(days: int = 7) -> dict:
 def recover_engine(runtime_id: int, trigger: str = "manual", force: bool = False) -> dict:
     from src.domains.runtime.engine.recovery import recover_engine as _impl
 
-    return _impl(runtime_id, trigger, force)
+    return _impl(runtime_id, trigger=trigger, force=force)
+
+
+def engine_archive_policy() -> dict:
+    from src.domains.runtime.engine.engine_select import engine_archive_policy as _impl
+
+    return _impl()
 
 
 def probe_local_engines(engines: list | None = None) -> list[dict]:
@@ -9707,8 +9824,12 @@ def admin_purge_terminal_sandboxes(retention_days: int = 30) -> int:
     from datetime import datetime, timedelta, timezone
     _cut = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retention_days)))).isoformat()
     with _any_cursor(write=True) as c:
+        c.execute("UPDATE grape_t_cloud_sandboxes SET state='lost' "
+                  "WHERE state='kill_failed' AND "
+                  "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?",
+                  (_cut,))
         c.execute("DELETE FROM grape_t_cloud_sandboxes WHERE state IN "
-                  "('killed','lost','stale','orphaned','setup_failed') AND "
+                  "('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
                   "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?",
                   (_cut,))
         return int(c.rowcount or 0)

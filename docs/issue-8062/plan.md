@@ -1,0 +1,30 @@
+# Issue #8062 — 方案设计与任务拆解
+
+## 方案
+1. `src/domains/runtime/engine/engine_select.py`：`engine_detach_after_seconds()` 用 `env_int` 动态读取 `ENGINE_DETACH_AFTER_SECONDS`（0 禁用），新增 `engine_archive_policy()` 输出启用状态/阈值/建议阈值/保留期；`_detach_dead_engine_bindings` 按动态阈值执行软归档。
+2. `src/domains/runtime/routes/runtime.py`：注册与心跳写 online 时清空 `detached_from_scenes_at`，恢复归档引擎。
+3. `src/domains/runtime/public/__init__.py`：runtime 查询补 `detached_from_scenes_at`；`ensure_device_credential`/`register_device_credential_any` 复用或重新激活同设备 global 凭据；新增 `merge_duplicate_worker_credentials(dry_run)` 合并重复 active worker 凭据（跳过 sandbox/repo 与 provider 引用）；`admin_purge_terminal_sandboxes` 将超期 kill_failed 收敛为 lost 并纳入清理；新增 `engine_archive_policy` 导出。
+4. `src/domains/mgmt/routes/settings.py`：设备/引擎出口统一去重键（归一化设备名 + 归一化引擎名），保留主行并附 `sources`；默认过滤归档行与 disabled 凭据 runtime，`include_archived` 可选查看；两条读接口响应补 `archive_policy`；模板列表补充 `bound_engines` 摘要（来源设备/凭据、effective、probe/state）。
+5. `src/domains/mgmt/sandbox_template_model.py`：`apply_template_model` 输出 `bound_engines`，`engine_count` 与清单一致。
+6. 前端：`TemplatePanel.vue` 展示绑定引擎清单/计数/无引擎与 source_status 中文映射；`ObservabilityView.vue` 沙箱状态列与筛选选项走中文 label；`RuntimesView.vue` 展示归档策略与可展开 `sources` 来源。
+7. `src/domains/runtime/engine/sandbox_orphan_sweep.py`：旧 kill_failed 也纳入重扫路径。
+8. 测试：`tests/runtime/test_issue_8062_runtime_governance.py` 覆盖 A/B/C/D/E/G；`tests/js/test_issue_8062_status_i18n.js` 覆盖 F 与模板清单文案；同步前端/语言包缓存版本棘轮。
+
+## 关键决策
+| 决策 | 选择 | 理由 |
+|------|------|------|
+| 去重出口 | 后端统一去重，前端消费并展开 sources | 纯前端无法修正计数与接口一致性 |
+| 去重键 | 设备归并键 + 归一化引擎名 | 避免不同物理设备同名误合并 |
+| 归档默认 | 阈值默认 0 禁用，响应显式返回策略 | 不静默改变存量行为且可观测 |
+| 存量凭据合并 | 默认 dry-run，仅 worker/非 repo，跳过 provider 引用 | 避免误删 sandbox/repo 凭据 |
+| kill_failed 清理 | 超期先转 lost 再删除，保留期内保留 | 对齐 orphan sweep 终态语义 |
+
+## 任务拆解
+- [x] A 设备/引擎去重与 sources 展开
+- [x] B 软归档动态阈值、默认过滤、恢复与策略可见
+- [x] C 模板绑定引擎摘要字段与页面展示
+- [x] D 凭据复用/重激活与存量合并 helper
+- [x] E disabled 凭据与归档口径统一
+- [x] F 管理台/观测页中文状态映射
+- [x] G 云沙箱 kill_failed 清理覆盖
+- [x] 回归测试与前端/契约/语言包棘轮
