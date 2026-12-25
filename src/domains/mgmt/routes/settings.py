@@ -2855,6 +2855,11 @@ def _is_platform_admin(user: dict) -> bool:
             or bool(_u.get("is_platform_admin")))
 
 
+def _sb_ignore_verb() -> str:
+    from src.kernel.mysql_compat import get_db_backend
+    return "INSERT IGNORE" if get_db_backend() == "mysql" else "INSERT OR IGNORE"
+
+
 def _sb_cred_id_int(value) -> int:
     """凭据 id 归一为整数；非法/缺失返回 0（单条脏行不得让鉴权 500）。"""
     try:
@@ -5240,12 +5245,12 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
     total = 0
     # P1-5：用户面只暴露模板必要字段，不把内部列（别名/磁盘/预装等）整行下发。
     _USER_TPL_COLS = ("id, template_id, provider_id, name, description, review_status, "
-                      "source_status, probe_status, enabled, created_at, updated_at")
+                      "source_status, probe_status, probe_error, enabled, created_at, updated_at")
     # cloud_worker：同样显式列（不用 t.*）——内部列不下发，schema 漂移也不会放大成
     # 整行外泄；列表必须覆盖 Worker 注册消费的字段（engines/preinstalled/disk/uid）。
     _WORKER_TPL_COLS = ("t.id, t.template_id, t.provider_id, t.name, t.description, "
                         "t.engines, t.preinstalled, t.disk_size_mb, t.enabled, "
-                        "t.review_status, t.source_status, t.probe_status, "
+                        "t.review_status, t.source_status, t.probe_status, t.probe_error, "
                         "t.template_uid, t.created_at, t.updated_at")
     
     from src.kernel.bulk_read import reader
@@ -5426,6 +5431,11 @@ def create_sandbox_template(body: SandboxTemplateBody, user: dict = Depends(requ
         _provider_name = (_brief.get(int(_provider_cred), ("",))[0] if _provider_cred else "") or body.provider or ""
         from src.kernel.sandbox_uid import new_row_uid as _nru_tpl
         tpl_id = _nru_tpl()
+        from src.domains.mgmt import public as _mg_pub_del
+        try:
+            _mg_pub_del.clear_sandbox_template_tombstone(body.provider_id, body.template_id, cursor=c)
+        except Exception as _cte:  # noqa: BLE001 - 旧库无墓碑表时保持可建
+            log.debug(f"create template tombstone clear skipped: {_cte}")
         c.execute(
             # [删 provider 列] INSERT 去掉该列
             "INSERT INTO grape_t_sandbox_templates (id, name, provider_id, template_id, alias, description, "
@@ -5496,7 +5506,7 @@ def delete_sandbox_template(tpl_id: str, user: dict = Depends(require_no_session
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
-        c.execute("SELECT provider_id FROM grape_t_sandbox_templates WHERE id=?", (tpl_id,))
+        c.execute("SELECT provider_id, template_id FROM grape_t_sandbox_templates WHERE id=?", (tpl_id,))
         tpl_row = c.fetchone()
         if not tpl_row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "模板不存在"})
@@ -5505,6 +5515,15 @@ def delete_sandbox_template(tpl_id: str, user: dict = Depends(require_no_session
         # [删系统类别] 权限单一条件：凭据 owner
         if not (_provider_cred and _sb_cred_report_owner(_provider_cred, user)):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
+        from src.domains.mgmt import public as _mg_pub_del
+        from datetime import datetime as _dt, timezone as _tz
+        _now_del = _dt.now(_tz.utc).isoformat()
+        try:
+            _mg_pub_del.record_sandbox_template_tombstone(
+                str(tpl_row[0] or ""), str(tpl_row[1] or ""),
+                created_by=str(user.get("username") or ""), now=_now_del, cursor=c)
+        except Exception as _tomb_e:  # noqa: BLE001 - 墓碑写失败不阻断删除
+            log.warning(f"delete template tombstone write failed tpl={tpl_id}: {_tomb_e}")
         c.execute("DELETE FROM grape_t_engine_template_binding WHERE template_id=?", (tpl_id,))
         c.execute("DELETE FROM grape_t_sandbox_templates WHERE id=?", (tpl_id,))
         db.commit()
@@ -5907,8 +5926,21 @@ def bind_engine(tpl_id: str, body: dict, user: dict = Depends(require_no_session
         # R5 一引擎一模板的 409 冲突检测废除；UNIQUE(provider_id,engine_type,template_id)
         # 保证同模板重复绑定幂等
         from src.kernel.sandbox_uid import new_row_uid as _nru_bd
-        c.execute("INSERT OR IGNORE INTO grape_t_engine_template_binding (id, provider_id, engine_type, template_id, created_at, updated_at) VALUES (?,?,?,?,?,?)",
-                  (_nru_bd(), provider_id, engine_type, tpl_id, _now, _now))
+        c.execute("SELECT id FROM grape_t_engine_template_binding "
+                  "WHERE provider_id=? AND engine_type=? AND template_id=?",
+                  (provider_id, engine_type, tpl_id))
+        _bind_row = c.fetchone()
+        if _bind_row:
+            c.execute("UPDATE grape_t_engine_template_binding SET status='manual', "
+                      "updated_at=? WHERE id=?", (_now, _bind_row[0]))
+        else:
+            c.execute("INSERT INTO grape_t_engine_template_binding "
+                      "(id, provider_id, engine_type, template_id, status, created_at, updated_at) "
+                      "VALUES (?,?,?,?,?,?,?)",
+                      (_nru_bd(), provider_id, engine_type, tpl_id, "manual", _now, _now))
+        c.execute("DELETE FROM grape_t_engine_template_binding_suppressions "
+                  "WHERE provider_id=? AND engine_type=? AND template_id=?",
+                  (provider_id, engine_type, tpl_id))
         db.commit()
     return {"message": "引擎已绑定"}
 
@@ -5933,8 +5965,67 @@ def unbind_engine(tpl_id: str, engine_type: str, user: dict = Depends(require_no
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
         # [多模板共用引擎] 精确解绑该 (引擎,模板)——不误删同引擎在其他模板上的绑定
         c.execute("DELETE FROM grape_t_engine_template_binding WHERE provider_id=? AND engine_type=? AND template_id=?", (provider_id, engine_type, tpl_id))
+        from src.kernel.sandbox_uid import new_row_uid as _nru_sup
+        _now_unbind = datetime.now(timezone.utc).isoformat()
+        c.execute(f"{_sb_ignore_verb()} INTO grape_t_engine_template_binding_suppressions "
+                  "(id, provider_id, engine_type, template_id, created_at, created_by) "
+                  "VALUES (?,?,?,?,?,?)",
+                  (_nru_sup(), provider_id, engine_type, tpl_id, _now_unbind,
+                   str(user.get("username") or "")[:64]))
         db.commit()
     return {"message": "引擎已解绑"}
+
+@router.post("/sandbox-templates/{tpl_id}/probe", operation_id="settings_sandbox_template_probe",
+             summary="Queue an owner probe job for a sandbox template")
+@audited
+def probe_sandbox_template(tpl_id: str, body: dict | None = None,
+                           user: dict = Depends(require_no_session_token)):
+    from src.kernel.session_manager import db, db_lock
+    from datetime import datetime, timezone
+    from src.kernel.sandbox_uid import new_row_uid
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT provider_id, template_id FROM grape_t_sandbox_templates WHERE id=?",
+                  (tpl_id,))
+        row = c.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail={"code": 404, "message": "模板不存在"})
+        provider_id = str(row[0] or "")
+        tpl_ref = str(row[1] or "").strip()
+        _probe_cred = _sb_provider_credential_id(provider_id, cursor=c)
+        if not (_probe_cred and _sb_cred_report_owner(_probe_cred, user)):
+            raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
+    if not tpl_ref:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "TEMPLATE_REQUIRED",
+            "message": "template has no platform template_id; probe job not created"})
+    from src.domains.mgmt.admin import global_workers_probe as _gp
+    try:
+        _gp._recover_stale_probe_jobs(provider_id)
+    except Exception as _rec_e:  # noqa: BLE001 - 恢复陈旧租约失败不阻断入队
+        log.debug(f"owner probe stale recovery skipped provider={provider_id}: {_rec_e}")
+    _gp._probe_capacity_admission(provider_id)
+    with db_lock:
+        c = db.cursor()
+        active = _gp._probe_active_job_id(c, provider_id, tpl_id)
+        if active:
+            return {"job_id": active, "provider_id": provider_id, "template_id": tpl_id,
+                    "template_ref": tpl_ref, "status": "queued", "reused": True}
+        _gp._probe_concurrency_guard(c, provider_id)
+        job_id = new_row_uid()
+        now = datetime.now(timezone.utc).isoformat()
+        inserted = _gp._insert_probe_job_if_absent(
+            c, job_id, provider_id, tpl_id, tpl_ref,
+            str(user.get("username") or "owner")[:64], now, "worker")
+        if not inserted:
+            active = _gp._probe_active_job_id(c, provider_id, tpl_id)
+            if active:
+                return {"job_id": active, "provider_id": provider_id, "template_id": tpl_id,
+                        "template_ref": tpl_ref, "status": "queued", "reused": True}
+        db.commit()
+    return {"job_id": job_id, "provider_id": provider_id, "template_id": tpl_id,
+            "template_ref": tpl_ref, "status": "queued", "reused": False}
+
 
 @router.post("/sandbox-providers/{provider_id}/scan-templates", operation_id="settings_sandbox_provider_scan_templates",
              summary="Scan platform templates and import new ones")

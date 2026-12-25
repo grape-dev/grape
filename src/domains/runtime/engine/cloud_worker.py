@@ -3747,25 +3747,6 @@ def main():
                         template_engines=_tpl_engines,
                     )
                     if _rep and _rep.get("status", "ok") == "ok":
-                        # user/repo scope：服务端要求首次自助探测；global 不自动探测。
-                        # [P0 2026-12-18] 服务端 auto_probe 只代表「允许自助探测」，
-                        # 不得覆盖本机 env 闸：此前这条分支绕过开关，重启后仍全量建探针箱。
-                        if _auto_probe and _rep.get("auto_probe") and not _tpl_engines:
-                            try:
-                                _tpl_engines, _auto_failed = await _probe_templates_engines(
-                                    _adapter, _pcfg, _tpl_list, device)
-                                _failed += _auto_failed
-                                if _tpl_engines:
-                                    await client.sandbox_provider_report(
-                                        platform=_pcfg.get("platform", ""),
-                                        device_name=device,
-                                        templates=[],
-                                        template_engines=_tpl_engines,
-                                    )
-                                    log.info(f"user provisioning probe reported: "
-                                             f"engines={len(_tpl_engines)}")
-                            except Exception as _upe:
-                                log.warning(f"user provisioning probe failed: {_upe}")
                         log.info(f"sandbox provider reported: provider_id={_rep.get('provider_id', '')} "
                                  f"templates={_rep.get('templates_upserted', 0)} "
                                  f"engines_detected={_rep.get('engines_detected', 0)}")

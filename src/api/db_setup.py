@@ -11142,6 +11142,36 @@ CREATE TABLE IF NOT EXISTS grape_t_egress_admin_exception (
     is_active     INTEGER NOT NULL DEFAULT 1,
     UNIQUE(host, host_type, ports, scope, scope_target)
 )"""),
+    ("grape_t_system_llm_credentials", """CREATE TABLE IF NOT EXISTS grape_t_system_llm_credentials (
+    id TEXT PRIMARY KEY,
+    engine_type VARCHAR(64) NOT NULL DEFAULT 'common',
+    provider VARCHAR(64) NOT NULL,
+    api_key_enc TEXT NOT NULL,
+    base_url VARCHAR(512) DEFAULT '',
+    model VARCHAR(128) DEFAULT '',
+    enabled INTEGER DEFAULT 1,
+    created_by VARCHAR(64) DEFAULT '',
+    updated_by VARCHAR(64) DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT DEFAULT (datetime('now')),
+    UNIQUE(engine_type))"""),
+    ("grape_t_sandbox_template_tombstones", """CREATE TABLE IF NOT EXISTS grape_t_sandbox_template_tombstones (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    template_id VARCHAR(255) NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    created_by VARCHAR(64) DEFAULT '',
+    UNIQUE(provider_id, template_id)
+)"""),
+    ("grape_t_engine_template_binding_suppressions", """CREATE TABLE IF NOT EXISTS grape_t_engine_template_binding_suppressions (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    engine_type VARCHAR(64) NOT NULL,
+    template_id TEXT NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    created_by VARCHAR(64) DEFAULT '',
+    UNIQUE(provider_id, engine_type, template_id)
+)"""),
 ]
 
 
@@ -15709,6 +15739,19 @@ register_migration(
     domains=("mgmt",),
     fn=_fn_bindings_backfill,
     post_check=_post_bindings_backfill,
+)
+
+from src.domains.mgmt.migrations.sandbox_template_columns import (  # noqa: E402
+    ensure_sandbox_template_columns as _fn_sandbox_template_columns,
+    verify_sandbox_template_columns as _post_sandbox_template_columns,
+)
+register_migration(
+    version="202612250002",
+    name="sandbox-template-governance-columns-and-guards",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_sandbox_template_columns,
+    post_check=_post_sandbox_template_columns,
 )
 from src.domains.mgmt.migrations.template_governance import (  # noqa: E402
     ensure_template_governance as _fn_template_governance,

@@ -8413,6 +8413,8 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
         from src.domains.mgmt.public import template_policy_for_scope
         _tpl_policy = template_policy_for_scope(_cred_scope)
         _user_provisioning = _tpl_policy.auto_probe
+        _tpl_source = "worker-report"
+        _tpl_visibility = _cred_scope if _cred_scope in ("user", "repo") else "global"
         _tpl_upserted = 0
         _tpl_added = 0
         _tpl_updated = 0
@@ -8443,6 +8445,8 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             from src.domains.mgmt import public as _mg_pub_tpl
             _exists = _mg_pub_tpl.sandbox_template_id(pid, _tid)
             if not _exists:
+                if _mg_pub_tpl.sandbox_template_tombstoned(pid, _tid):
+                    continue
                 from src.kernel.sandbox_uid import new_row_uid as _nru_tp
                 _mg_pub_tpl.insert_sandbox_template(
                     _nru_tp(), t.get("alias") or _tid, pid, _tid,
@@ -8450,7 +8454,8 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                     _tpl_policy.initial_enabled,
                     _owner_name or "sandbox-worker", _now_tpl,
                     review_status=_tpl_policy.initial_review_status,
-                    source_status="ready")
+                    source_status="ready", source=_tpl_source,
+                    visibility=_tpl_visibility)
                 _tpl_added += 1
             else:
                 _tpl_updated += 1
@@ -8458,8 +8463,9 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             _mg_pub_tpl.update_sandbox_template_scan(
                 pid, _tid, name=t.get("alias") or "",
                 description=t.get("description") or "", now=_now_tpl,
-                probe_done=_probe_done, probe_ok=bool(_eng_map.get(_tid)),
-                engines=_eng_map.get(_tid) or [])
+                probe_done=_probe_done, probe_ok=_probe_done,
+                engines=_eng_map.get(_tid) or [],
+                source=_tpl_source, visibility=_tpl_visibility)
             _tpl_upserted += 1
         # Probe evidence is engine/provider-scoped. A user provider may not
         # have a template row for every scanned template yet, but a successful
@@ -8489,7 +8495,7 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
         # detected 直接 enabled=1 参与调度（用户裁定 2026-11-02：无需前端勾选）。
         # 引擎类型校验 = ENGINE_REGISTRY（白名单边界与探测侧一致）。
         _engines_bound = 0
-        if _user_provisioning:
+        if _user_provisioning and _probe_engines_seen:
             # User provisioning probe results are enough to make the newly
             # registered runtime claimable. Template binding can lag when the
             # user provider has no local template row yet; do not leave the
@@ -8552,9 +8558,10 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                 # hermes 只落 1 行 binding）。manual 路径（bind-engine API）本就按
                 # 三元组，仅探测上报这条窄了。
                 from src.domains.mgmt import public as _mg_pub_up
-                _mg_pub_up.upsert_sandbox_template_binding(
+                _ups_res = _mg_pub_up.upsert_sandbox_template_binding(
                     pid, _et, _tpl_db_id, (eng.get("version") or "")[:64], _now_iso)
-                _engines_bound += 1
+                if _ups_res in ("inserted", "updated"):
+                    _engines_bound += 1
                 # 模板探测成功（建箱 + 引擎 --version）是云端沙箱引擎的
                 # 可执行证据——写入对应 cloud runtime 的 probe 证据，health_scorer
                 # 据此在平台恢复后 10 分钟窗口内消除 consecutive_failures（仅靠心跳
@@ -8578,6 +8585,14 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                 except Exception as _pe:
                     log.debug(f"sandbox provider report probe evidence update failed: {_pe}")
         db.commit()
+    _probe_jobs_scheduled = 0
+    try:
+        from src.domains.mgmt.public import schedule_sandbox_template_probe_jobs
+        _probe_jobs_scheduled = int(
+            (schedule_sandbox_template_probe_jobs(pid, scope=_cred_scope) or {})
+            .get("scheduled") or 0)
+    except Exception as _sch_e:  # noqa: BLE001 - 自动排程失败不阻断上报响应
+        log.warning(f"sandbox provider report probe schedule failed provider={pid}: {_sch_e}")
     log.info(f"sandbox provider report: cred={credential_id} platform={platform} provider_id={pid} "
              f"templates={_tpl_upserted} engines_detected={_engines_bound} owner={_owner_name}")
     # scan 计数口径（文档 §10.22.6）：Worker scan 回填真实 added/updated，
@@ -8585,7 +8600,8 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
     return {"provider_id": pid, "templates_upserted": _tpl_upserted,
             "added": _tpl_added, "updated": _tpl_updated, "disabled": 0,
             "engines_detected": _engines_bound, "status": "ok",
-            "auto_probe": bool(_tpl_policy.auto_probe)}
+            "auto_probe": bool(_tpl_policy.auto_probe),
+            "probe_jobs_scheduled": _probe_jobs_scheduled}
 
 
 class ContractGuardSignalBody(BaseModel):

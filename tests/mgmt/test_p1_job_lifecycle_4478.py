@@ -270,9 +270,8 @@ def test_truncated_scan_does_not_disable_unlisted_templates():
 
     out2 = mg.reconcile_sandbox_scan_result(
         PID2, [{"template_id": "p1-tpl-seen", "status": "ready"}], truncated=False)
-    assert int(out2["disabled"]) == 1
-    assert _template_row("p1-tpl-unlisted") == (0, "disabled"), \
-        "完整快照仍按原口径把消失模板禁用"
+    assert int(out2["disabled"]) == 0, "scan 只刷新源状态，不改治理态"
+    assert _template_row("p1-tpl-unlisted") == (1, "published")
 
 
 # ---------------------------------------------------------------------------

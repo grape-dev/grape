@@ -360,8 +360,12 @@ def admin_publish_template(provider_id: str, tpl_id: str, body: TemplatePublishB
             # disable→publish 必须恢复运行面：幂等插入不会更新已存在行。
             c.executemany(
                 "UPDATE grape_t_engine_template_binding SET status='active', updated_at=? "
-                "WHERE provider_id=? AND engine_type=? AND template_id=?",
+                "WHERE provider_id=? AND engine_type=? AND template_id=? AND status!='manual'",
                 [(now, provider_id, e, tpl_id) for e in engines])
+            c.executemany(
+                "DELETE FROM grape_t_engine_template_binding_suppressions "
+                "WHERE provider_id=? AND engine_type=? AND template_id=?",
+                [(provider_id, e, tpl_id) for e in engines])
         db.commit()
     return {"template_id": tpl_id, "review_status": "published", "engines": engines}
 
@@ -387,7 +391,8 @@ def admin_disable_template(provider_id: str, tpl_id: str, admin: dict = Depends(
                   "updated_at=?, updated_by=? WHERE id=?",
                   (now, admin.get("username") or "", tpl_id))
         c.execute("UPDATE grape_t_engine_template_binding SET status='disabled', updated_at=? "
-                  "WHERE provider_id=? AND template_id=?", (now, provider_id, tpl_id))
+                  "WHERE provider_id=? AND template_id=? AND status!='manual'",
+                  (now, provider_id, tpl_id))
         db.commit()
     # runtime 域归属，不得由 mgmt 直写 agent_runtimes
     try:
@@ -440,6 +445,14 @@ def admin_delete_template(provider_id: str, tpl_id: str,
                 "message": "published template still exists on the platform; disable it first"})
         c.execute("DELETE FROM grape_t_engine_template_binding "
                   "WHERE provider_id=? AND template_id=?", (provider_id, tpl_id))
+        from src.domains.mgmt.public import record_sandbox_template_tombstone
+        try:
+            record_sandbox_template_tombstone(
+                provider_id, str(row[1] or ""),
+                created_by=str(admin.get("username") or "admin"),
+                now=now, cursor=c)
+        except Exception as _tomb_e:  # noqa: BLE001 - 旧库无墓碑表时保持删除
+            log.warning(f"admin delete template tombstone failed: {_tomb_e}")
         c.execute("DELETE FROM grape_t_sandbox_templates WHERE id=? AND provider_id=?",
                   (tpl_id, provider_id))
         db.commit()
@@ -477,9 +490,22 @@ def _delete_templates_bulk(c, provider_id: str, tpl_ids: list) -> None:
     """
     _ids = [x for x in (tpl_ids or []) if x]
     _chunk_size = template_delete_chunk()
+    from src.domains.mgmt.public import record_sandbox_template_tombstone
+    from datetime import datetime, timezone
+    _now_tomb = datetime.now(timezone.utc).isoformat()
     for _start in range(0, len(_ids), _chunk_size):
         _chunk = _ids[_start:_start + _chunk_size]
         _ph = ",".join("?" * len(_chunk))
+        c.execute("SELECT id, template_id FROM grape_t_sandbox_templates "
+                  "WHERE provider_id=? AND id IN (" + _ph + ")",
+                  (provider_id, *_chunk))
+        for _probe_row in (c.fetchall() or []):
+            try:
+                record_sandbox_template_tombstone(
+                    provider_id, str(_probe_row[1] or ""),
+                    created_by="admin", now=_now_tomb, cursor=c)
+            except Exception as _tomb_e:  # noqa: BLE001 - 旧库无墓碑表时保持删除
+                log.warning(f"bulk delete tombstone failed: {_tomb_e}")
         c.execute("DELETE FROM grape_t_engine_template_binding "
                   "WHERE provider_id=? AND template_id IN (" + _ph + ")",
                   (provider_id, *_chunk))

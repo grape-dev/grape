@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+
+from src.kernel import db_registry
+
+NOW = datetime.now(timezone.utc).isoformat()
+
+
+def _mk_cred_provider(scope="user"):
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO runtime_credentials "
+            "(token_hash, name, cred_type, platform, status, scope, owner_name, "
+            "credential_uid, last_seen_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (f"sha-{uuid.uuid4().hex}", f"p-{uuid.uuid4().hex[:8]}", "sandbox",
+             "cubesandbox", "active", scope, "owner-7991", str(uuid.uuid4()), NOW))
+        cid = int(c.lastrowid)
+        pid = f"prv-{uuid.uuid4().hex[:12]}"
+        c.execute(
+            "INSERT INTO grape_t_sandbox_provider_config "
+            "(id, name, platform, endpoint, api_key_enc, extra_config, enabled, "
+            "max_sandboxes, runtime_credential_id, provider_uid, template_governance, "
+            "created_at, updated_at, updated_by, validation_status, validation_error, "
+            "validated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (pid, "p7991", "cubesandbox", "https://cube.test", "enc:key", "{}", 1, 10,
+             cid, str(uuid.uuid4()), "review", NOW, NOW, "tester", "", "", ""))
+        c.execute(
+            "INSERT INTO grape_t_sandbox_provider_workers "
+            "(provider_id, credential_id, role, created_by, created_at) VALUES (?,?,?,?,?)",
+            (pid, cid, "primary", "tester", NOW))
+        db.commit()
+    return cid, pid
+
+
+def _cleanup(pid, cid):
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        for t in ("grape_t_engine_template_binding_suppressions",
+                  "grape_t_engine_template_binding",
+                  "grape_t_sandbox_template_tombstones",
+                  "grape_t_sandbox_worker_jobs",
+                  "grape_t_sandbox_templates",
+                  "grape_t_sandbox_provider_workers"):
+            c.execute(f"DELETE FROM {t} WHERE provider_id=?", (pid,))
+        c.execute("DELETE FROM grape_t_sandbox_provider_config WHERE id=?", (pid,))
+        c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid,))
+        db.commit()
+
+
+def test_scan_new_user_template_policy_and_tombstone():
+    from src.domains.mgmt import public
+    cid, pid = _mk_cred_provider("user")
+    try:
+        out = public.reconcile_sandbox_scan_result(
+            pid, [{"template_id": "t1", "name": "n1", "status": "ready"}], actor="t")
+        assert out["added"] == 1
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT review_status, enabled, source, visibility, source_status, probe_status "
+                      "FROM grape_t_sandbox_templates WHERE provider_id=? AND template_id='t1'", (pid,))
+            row = c.fetchone()
+        assert row[:5] == ("published", 1, "worker-scan", "user", "ready"), row
+        assert row[5] == "pending"
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT COUNT(*) FROM grape_t_sandbox_worker_jobs WHERE provider_id=? AND job_type='probe'", (pid,))
+            assert int(c.fetchone()[0] or 0) == 1
+        public.record_sandbox_template_tombstone(pid, "t2", now=NOW)
+        out2 = public.reconcile_sandbox_scan_result(
+            pid, [{"template_id": "t1", "name": "n1", "status": "ready"},
+                  {"template_id": "t2", "name": "n2", "status": "ready"}], actor="t")
+        assert out2["added"] == 0
+        assert not public.sandbox_template_id(pid, "t2")
+    finally:
+        _cleanup(pid, cid)
+
+
+def test_manual_binding_preserved_and_unbind_suppressed(monkeypatch):
+    from src.domains.mgmt import public
+    from src.kernel.session_manager import db, db_lock
+    from src.kernel.sandbox_uid import new_row_uid
+    cid, pid = _mk_cred_provider("user")
+    try:
+        tpl_db = new_row_uid()
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO grape_t_sandbox_templates "
+                "(id, name, provider_id, template_id, enabled, source, review_status, "
+                "visibility, probe_status, source_status, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tpl_db, "tpl1", pid, "ref1", 1, "worker-scan", "published", "user",
+                 "pending", "ready", NOW, NOW))
+            c.execute(
+                "INSERT INTO grape_t_engine_template_binding "
+                "(id, provider_id, engine_type, template_id, status, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (new_row_uid(), pid, "hermes", tpl_db, "manual", NOW, NOW))
+            db.commit()
+        out = public.update_sandbox_template_scan(
+            pid, "ref1", name="tpl1", now=NOW, probe_done=True, probe_ok=True,
+            engines=[], source="worker-report", visibility="user")
+        assert out == tpl_db
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT probe_status, engines FROM grape_t_sandbox_templates WHERE id=?", (tpl_db,))
+            assert c.fetchone() == ("ok", "[]")
+            c.execute("SELECT status, engine_version FROM grape_t_engine_template_binding "
+                      "WHERE provider_id=? AND engine_type='hermes' AND template_id=?", (pid, tpl_db))
+            assert c.fetchone() == ("manual", "")
+        public.record_sandbox_binding_suppression(pid, "hermes", tpl_db, now=NOW)
+        assert public.sandbox_binding_suppressed(pid, "hermes", tpl_db)
+        assert public.clear_sandbox_binding_suppression(pid, "hermes", tpl_db) == 1
+        assert not public.sandbox_binding_suppressed(pid, "hermes", tpl_db)
+    finally:
+        _cleanup(pid, cid)
+
+
+def test_runtime_report_aligns_scope_tombstone_and_schedules():
+    from src.domains.runtime.routes import runtime as rr
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+
+    class _Req:
+        class _C:
+            host = "127.0.0.1"
+        client = _C()
+        headers = {}
+
+    try:
+        from src.domains.mgmt import public
+        public.record_sandbox_template_tombstone(pid, "tpl-deleted", now=NOW)
+        body = rr.SandboxProviderReportBody(
+            platform="cubesandbox",
+            templates=[{"template_id": "tpl-a", "name": "A", "status": "ready"},
+                       {"template_id": "tpl-deleted", "name": "D", "status": "ready"}],
+            template_engines=[])
+        out = rr.sandbox_provider_report(body, request=_Req(), credential_id=cid)
+        assert out["probe_jobs_scheduled"] == 1, out
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT template_id, source, visibility, review_status, enabled, "
+                      "probe_status, source_status FROM grape_t_sandbox_templates "
+                      "WHERE provider_id=? ORDER BY template_id", (pid,))
+            rows = c.fetchall()
+        assert len(rows) == 1 and rows[0][0] == "tpl-a"
+        assert rows[0][1:3] == ("worker-report", "user")
+        assert rows[0][3:6] == ("published", 1, "pending")
+        assert rows[0][6] == "ready"
+    finally:
+        _cleanup(pid, cid)
+
+
+def test_owner_probe_route_and_delete_tombstone(monkeypatch):
+    from src.domains.mgmt.routes import settings as st
+    from src.kernel.session_manager import db, db_lock
+    from src.kernel.sandbox_uid import new_row_uid
+    cid, pid = _mk_cred_provider("user")
+    try:
+        tpl_db = new_row_uid()
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO grape_t_sandbox_templates "
+                "(id, name, provider_id, template_id, enabled, source, review_status, "
+                "visibility, probe_status, source_status, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tpl_db, "tpl-probe", pid, "ref-probe", 1, "worker-scan", "published",
+                 "user", "pending", "ready", NOW, NOW))
+            db.commit()
+        monkeypatch.setattr(st, "_sb_cred_report_owner", lambda cid_, user: True)
+        monkeypatch.setattr(
+            "src.domains.mgmt.admin.global_workers_probe._probe_capacity_admission",
+            lambda pid_: None)
+        monkeypatch.setattr(
+            "src.domains.mgmt.admin.global_workers_probe._recover_stale_probe_jobs",
+            lambda pid_: None)
+        user = {"id": 1, "username": "owner-7991", "is_admin": 0}
+        out = st.probe_sandbox_template(tpl_db, body=None, user=user)
+        assert out["status"] == "queued" and out["job_id"]
+        out2 = st.probe_sandbox_template(tpl_db, body=None, user=user)
+        assert out2["reused"] is True and out2["job_id"] == out["job_id"]
+        st.delete_sandbox_template(tpl_db, user=user)
+        from src.domains.mgmt import public
+        assert public.sandbox_template_tombstoned(pid, "ref-probe")
+    finally:
+        _cleanup(pid, cid)

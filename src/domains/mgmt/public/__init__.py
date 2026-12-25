@@ -4155,7 +4155,7 @@ def sandbox_provider_by_credential(credential_id: int) -> tuple:
     优先 provider_workers mapping（一个 Provider 多 Worker）；
     旧库/旧 Provider 回退 runtime_credential_id 一对一列。
     """
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         try:
             c.execute("SELECT provider_id FROM grape_t_sandbox_provider_workers "
                       "WHERE credential_id=? LIMIT 1", (credential_id,))
@@ -4175,7 +4175,7 @@ def sandbox_provider_by_credential(credential_id: int) -> tuple:
 
 def sandbox_provider_ids_by_credential(credential_id: int) -> list[str]:
     """该凭据关联的 provider id 列表（吊销前的在制动静检查用）。"""
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         try:
             c.execute("SELECT provider_id FROM grape_t_sandbox_provider_workers "
                       "WHERE credential_id=?", (credential_id,))
@@ -4210,7 +4210,7 @@ def sandbox_provider_owner_context(provider_id: str) -> dict:
     those legacy rows. ``{}`` when the provider does not exist (callers must
     fail closed).
     """
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT runtime_credential_id, updated_by FROM "
                   "grape_t_sandbox_provider_config WHERE id=?", (str(provider_id),))
         row = c.fetchone()
@@ -4229,7 +4229,7 @@ def sandbox_provider_owner_contexts(provider_ids) -> dict:
     if not _ids:
         return {}
     _ph = ",".join("?" * len(_ids))
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         c.execute(f"SELECT id, runtime_credential_id, updated_by FROM "
                   f"grape_t_sandbox_provider_config WHERE id IN ({_ph})", tuple(_ids))
         rows = c.fetchall()
@@ -4249,7 +4249,7 @@ def sandbox_providers_by_credential(credential_id: int) -> list[tuple]:
 
     mapping 优先；旧 runtime_credential_id 回退，保证存量 Worker 不受影响。
     """
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         try:
             c.execute(
                 "SELECT id, platform, endpoint, api_key_enc, extra_config, max_sandboxes "
@@ -4277,7 +4277,7 @@ def usernames_by_ids(user_ids) -> dict:
     if not keys:
         return {}
     ph = ",".join(["%s"] * len(keys))
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         c.execute(f"SELECT id, username FROM grape_accounts WHERE id IN ({ph})", tuple(keys))
         return {str(r[0]): (r[1] or "") for r in c.fetchall()}
 
@@ -4324,7 +4324,7 @@ def sandbox_provider_credential_ids(provider_ids) -> dict:
     if not keys:
         return {}
     ph = ",".join(["%s"] * len(keys))
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         c.execute(f"SELECT id, runtime_credential_id FROM grape_t_sandbox_provider_config "
                   f"WHERE id IN ({ph})", tuple(keys))
         return {r[0]: (r[1] or 0) for r in c.fetchall()}
@@ -4332,7 +4332,7 @@ def sandbox_provider_credential_ids(provider_ids) -> dict:
 
 def sandbox_providers_all() -> list[tuple]:
     """(id, platform, max_sandboxes) —— 全部启用 Provider（看板展示 active/max）。"""
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
                   "WHERE enabled=1")
         return [tuple(r) for r in c.fetchall()]
@@ -4354,7 +4354,7 @@ def sandbox_provider_id_by_platform(platform: str) -> str:
 
 def sandbox_provider_platform(provider_id: str) -> str:
     """provider 的 platform 键（沙箱杀灭时用来查后端工厂）。"""
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT platform FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
@@ -4367,7 +4367,7 @@ def sandbox_provider_uid(provider_id: str) -> str:
     （UUIDv4 创建时一次性生成、终身不变）。旧库缺 provider_uid 列时回退空串——
     调用侧按空 uid 落库，不阻断事件采集。
     """
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         try:
             c.execute("SELECT provider_uid FROM grape_t_sandbox_provider_config "
                       "WHERE id=%s", (provider_id,))
@@ -4386,7 +4386,7 @@ def sandbox_provider_credential_id(provider_id: str) -> int:
 
     LLM 凭据路由要按 provider 的凭据 scope 决定走仓库级还是用户级凭据。
     """
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT runtime_credential_id FROM grape_t_sandbox_provider_config WHERE id=%s",
                   (provider_id,))
         row = c.fetchone()
@@ -4395,7 +4395,7 @@ def sandbox_provider_credential_id(provider_id: str) -> int:
 
 def sandbox_provider_endpoint(provider_id: str) -> str:
     """provider 当前 endpoint（空值不覆盖语义要用它）。"""
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT endpoint FROM grape_t_sandbox_provider_config WHERE id=?", (provider_id,))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
@@ -4412,7 +4412,7 @@ def sandbox_provider_kill_config(provider_id: str) -> dict:
     """
     import json as _json
 
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT platform, endpoint, api_key_enc, extra_config, id, max_sandboxes "
                   "FROM grape_t_sandbox_provider_config WHERE id=%s", (provider_id,))
         row = c.fetchone()
@@ -4454,7 +4454,7 @@ def update_sandbox_provider(provider_id: str, endpoint: str, api_key_enc: str,
     """
     _revalidate = False
     _cred_id = 0
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("SELECT platform, endpoint, api_key_enc, runtime_credential_id "
                   "FROM grape_t_sandbox_provider_config WHERE id=?", (provider_id,))
         _old = c.fetchone()
@@ -4544,7 +4544,7 @@ def requeue_provider_validation(provider_id: str, credential_id: int = 0,
 def insert_sandbox_provider(provider_id: str, platform: str, endpoint: str, api_key_enc: str,
                             extra_config: str, enabled: int, max_sandboxes: int,
                             updated_by: str, runtime_credential_id: int) -> int:
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("INSERT INTO grape_t_sandbox_provider_config (id, platform, endpoint, api_key_enc, "
                   "extra_config, enabled, max_sandboxes, updated_by, runtime_credential_id) "
                   "VALUES (?,?,?,?,?,?,?,?,?)",
@@ -4555,7 +4555,7 @@ def insert_sandbox_provider(provider_id: str, platform: str, endpoint: str, api_
 
 def sandbox_template_id(provider_id: str, template_id: str) -> str:
     """(provider, template_id) 对应的行 id；不存在返回空串。"""
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT id FROM grape_t_sandbox_templates WHERE provider_id=? AND template_id=?",
                   (provider_id, template_id))
         row = c.fetchone()
@@ -4566,23 +4566,28 @@ def insert_sandbox_template(row_id: str, name: str, provider_id: str, template_i
                             alias: str, description: str, enabled: int,
                             created_by: str, now_iso: str, template_uid: str = "",
                             review_status: str = "draft",
-                            source_status: str = "unknown") -> int:
+                            source_status: str = "unknown",
+                            source: str = "manual",
+                            visibility: str = "global") -> int:
     if not template_uid:
         from src.kernel.sandbox_uid import new_row_uid
         template_uid = new_row_uid()
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("INSERT INTO grape_t_sandbox_templates (id, name, provider_id, template_id, alias, "
-                  "description, enabled, review_status, source_status, template_uid, created_by, created_at, updated_at) "
-                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  "description, enabled, source, review_status, visibility, source_status, "
+                  "template_uid, created_by, created_at, updated_at) "
+                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (row_id, name, provider_id, template_id, alias, description, enabled,
-                   review_status, source_status, template_uid, created_by, now_iso, now_iso))
+                   source, review_status, visibility, source_status, template_uid,
+                   created_by, now_iso, now_iso))
         return int(c.rowcount or 0)
 
 
 def update_sandbox_template_scan(provider_id: str, template_id: str, *, name: str = "",
                                  description: str = "", now: str = "",
                                  probe_done: bool = False, probe_ok: bool = False,
-                                 engines=None, source_error: str = "") -> str:
+                                 engines=None, source_error: str = "",
+                                 source: str = "", visibility: str = "") -> str:
     """UPSERT metadata for an already-registered template after Worker report."""
     import json
     with db_registry.cursor_for("mgmt", write=True) as c:
@@ -4597,10 +4602,14 @@ def update_sandbox_template_scan(provider_id: str, template_id: str, *, name: st
             "name=CASE WHEN name='' THEN ? ELSE name END, "
             "alias=CASE WHEN alias='' THEN ? ELSE alias END, "
             "description=CASE WHEN ?!='' THEN ? ELSE description END, "
+            "source=CASE WHEN ?!='' THEN ? ELSE source END, "
+            "visibility=CASE WHEN ?!='' THEN ? ELSE visibility END, "
             "source_status='ready', last_seen_at=?, source_checked_at=?, missing_since='', "
             "last_check_at=?, last_check_status=?, last_check_error=?, updated_at=? "
             "WHERE id=?",
-            (name or template_id, name or "", description, description, now, now, now,
+            (name or template_id, name or "", description, description,
+             source, source, visibility, visibility,
+             now, now, now,
              "failed" if source_error else "ok", (source_error or "")[:500], now, rid))
         if probe_done:
             c.execute(
@@ -4613,11 +4622,134 @@ def update_sandbox_template_scan(provider_id: str, template_id: str, *, name: st
 
 def sandbox_template_row(provider_id: str, template_id: str) -> tuple:
     """(id, enabled) —— 探测上报要按启用态决定 binding 走向。"""
-    with db_registry.cursor("mgmt") as c:
+    with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT id, enabled FROM grape_t_sandbox_templates "
                   "WHERE provider_id=%s AND template_id=%s", (provider_id, template_id))
         row = c.fetchone()
         return tuple(row) if row else ()
+
+
+def sandbox_provider_scope(provider_id: str, cursor=None) -> str:
+    from src.domains.mgmt.provider_credential_ref import resolve_provider_credential_id
+    from src.domains.contracts.runtime_credentials_contract import credential_scope_owner
+
+    cid = resolve_provider_credential_id(str(provider_id or ""), cursor=cursor)
+    if not cid:
+        return "global"
+    try:
+        info = credential_scope_owner(int(cid))
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"sandbox provider scope lookup failed provider={provider_id}: {_e}")
+        return "global"
+    return str((info or ("",))[0] or "").strip().lower() or "global"
+
+
+def sandbox_template_visibility_for_scope(scope: str) -> str:
+    s = str(scope or "").strip().lower()
+    return s if s in ("user", "repo") else "global"
+
+
+def sandbox_template_tombstoned(provider_id: str, template_id: str) -> bool:
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT 1 FROM grape_t_sandbox_template_tombstones "
+                  "WHERE provider_id=? AND template_id=? LIMIT 1",
+                  (str(provider_id or ""), str(template_id or "")))
+        return bool(c.fetchone())
+
+
+def sandbox_template_tombstone_ids(provider_id: str) -> set[str]:
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT template_id FROM grape_t_sandbox_template_tombstones "
+                  "WHERE provider_id=?", (str(provider_id or ""),))
+        return {str(r[0]) for r in (c.fetchall() or []) if str(r[0] or "")}
+
+
+def _exec_ignore(c, table: str, cols: str, args) -> int:
+    from src.kernel.mysql_compat import get_db_backend
+    verb = "INSERT IGNORE" if get_db_backend() == "mysql" else "INSERT OR IGNORE"
+    ph = ",".join("?" * len(args))
+    c.execute(f"{verb} INTO {table} ({cols}) VALUES ({ph})", args)
+    return int(c.rowcount or 0)
+
+
+def record_sandbox_template_tombstone(provider_id: str, template_id: str, *,
+                                      created_by: str = "", now: str = "",
+                                      cursor=None) -> int:
+    from datetime import datetime, timezone
+    from src.kernel.sandbox_uid import new_row_uid
+
+    _now = now or datetime.now(timezone.utc).isoformat()
+    _pid, _tid = str(provider_id or ""), str(template_id or "")
+    if not _pid or not _tid:
+        return 0
+    _args = (new_row_uid(), _pid, _tid, _now, str(created_by or "")[:64])
+    if cursor is not None:
+        return _exec_ignore(
+            cursor, "grape_t_sandbox_template_tombstones",
+            "id, provider_id, template_id, created_at, created_by", _args)
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        return _exec_ignore(
+            c, "grape_t_sandbox_template_tombstones",
+            "id, provider_id, template_id, created_at, created_by", _args)
+
+
+def _ignore_verb() -> str:
+    from src.kernel.mysql_compat import get_db_backend
+    return "INSERT IGNORE" if get_db_backend() == "mysql" else "INSERT OR IGNORE"
+
+
+def clear_sandbox_template_tombstone(provider_id: str, template_id: str, *,
+                                     cursor=None) -> int:
+    _sql = ("DELETE FROM grape_t_sandbox_template_tombstones "
+            "WHERE provider_id=? AND template_id=?")
+    _args = (str(provider_id or ""), str(template_id or ""))
+    if cursor is not None:
+        cursor.execute(_sql, _args)
+        return int(cursor.rowcount or 0)
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute(_sql, _args)
+        return int(c.rowcount or 0)
+
+
+def sandbox_binding_suppressed(provider_id: str, engine_type: str,
+                               template_db_id) -> bool:
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT 1 FROM grape_t_engine_template_binding_suppressions "
+                  "WHERE provider_id=? AND engine_type=? AND template_id=? LIMIT 1",
+                  (str(provider_id or ""), str(engine_type or ""), str(template_db_id or "")))
+        return bool(c.fetchone())
+
+
+def record_sandbox_binding_suppression(provider_id: str, engine_type: str,
+                                       template_db_id, *, created_by: str = "",
+                                       now: str = "", cursor=None) -> int:
+    from datetime import datetime, timezone
+    from src.kernel.sandbox_uid import new_row_uid
+
+    _now = now or datetime.now(timezone.utc).isoformat()
+    _args = (new_row_uid(), str(provider_id or ""), str(engine_type or ""),
+             str(template_db_id or ""), _now, str(created_by or "")[:64])
+    if cursor is not None:
+        return _exec_ignore(
+            cursor, "grape_t_engine_template_binding_suppressions",
+            "id, provider_id, engine_type, template_id, created_at, created_by", _args)
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        return _exec_ignore(
+            c, "grape_t_engine_template_binding_suppressions",
+            "id, provider_id, engine_type, template_id, created_at, created_by", _args)
+
+
+def clear_sandbox_binding_suppression(provider_id: str, engine_type: str,
+                                      template_db_id, *, cursor=None) -> int:
+    _sql = ("DELETE FROM grape_t_engine_template_binding_suppressions "
+            "WHERE provider_id=? AND engine_type=? AND template_id=?")
+    _args = (str(provider_id or ""), str(engine_type or ""), str(template_db_id or ""))
+    if cursor is not None:
+        cursor.execute(_sql, _args)
+        return int(cursor.rowcount or 0)
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute(_sql, _args)
+        return int(c.rowcount or 0)
 
 
 # ── 沙箱配置读侧（runtime 执行链读管理面配置）────────────────────────────
@@ -5138,41 +5270,173 @@ def count_engine_sandbox_whitelist() -> int:
 
 def disable_sandbox_template_bindings(provider_id: str, template_db_id, now_iso: str) -> int:
     """模板被禁用时把 detected/空态 binding 降级为 disabled。返回影响行数。"""
-    with db_registry.cursor("mgmt") as c:
-        c.execute("UPDATE grape_t_engine_template_binding SET status='disabled', updated_at=%s "
-                  "WHERE provider_id=%s AND template_id=%s AND status IN ('detected', '')",
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute("UPDATE grape_t_engine_template_binding SET status='disabled', updated_at=? "
+                  "WHERE provider_id=? AND template_id=? AND status IN ('detected', '')",
                   (now_iso, provider_id, template_db_id))
         return int(c.rowcount or 0)
 
 
+def schedule_sandbox_template_probe_jobs(provider_id: str, *, scope: str | None = None,
+                                         created_by: str = "template-probe-scheduler") -> dict:
+    """服务端自动排程 Probe job：pending/stale/failed 的已发布启用模板。
+
+    只对 user/repo scope 生效（global 管理台既有流程不变）。复用 worker job
+    体系的容量门、并发门、去重与失败次数上限：最近一次 probe job 已终态失败/
+    死信的模板不再自动重排，由用户面 Probe 入口显式触发。
+    """
+    from datetime import datetime, timezone
+    from src.kernel.sandbox_uid import new_row_uid
+    from src.domains.mgmt.admin import global_workers_probe as _gp
+
+    pid = str(provider_id or "").strip()
+    if not pid:
+        return {"scheduled": 0, "job_ids": [], "skipped": "no_provider"}
+    _scope = str(scope or sandbox_provider_scope(pid)).strip().lower()
+    if _scope not in ("user", "repo"):
+        return {"scheduled": 0, "job_ids": [], "skipped": "scope"}
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT enabled FROM grape_t_sandbox_provider_config WHERE id=?", (pid,))
+        prow = c.fetchone()
+        if not prow:
+            return {"scheduled": 0, "job_ids": [], "skipped": "provider_missing"}
+        if not int(prow[0] or 0):
+            return {"scheduled": 0, "job_ids": [], "skipped": "provider_disabled"}
+        c.execute(
+            "SELECT t.id, t.template_id FROM grape_t_sandbox_templates t "
+            "WHERE t.provider_id=? AND COALESCE(t.review_status,'')='published' "
+            "AND COALESCE(t.enabled,0)=1 AND COALESCE(t.source_status,'')='ready' "
+            "AND COALESCE(t.probe_status,'pending') IN ('pending','stale','failed') "
+            "AND COALESCE(t.template_id,'')<>'' ORDER BY t.id", (pid,))
+        candidates = [(str(r[0] or ""), str(r[1] or "")) for r in (c.fetchall() or [])
+                      if str(r[0] or "") and str(r[1] or "")]
+    if not candidates:
+        return {"scheduled": 0, "job_ids": [], "skipped": "no_candidates"}
+    try:
+        _gp._probe_capacity_admission(pid)
+    except Exception as _cap_err:  # noqa: BLE001 - 容量不足/读取失败都不阻断已有排程判定
+        log.info(f"template probe auto schedule skipped provider={pid}: {_cap_err}")
+        return {"scheduled": 0, "job_ids": [], "skipped": "capacity"}
+    scheduled: list[str] = []
+    for tpl_db_id, tpl_ref in candidates:
+        try:
+            with db_registry.cursor_for("mgmt", write=True) as c:
+                c.execute("SELECT 1 FROM grape_t_sandbox_worker_jobs "
+                          "WHERE provider_id=? AND template_db_id=? AND job_type='probe' "
+                          "AND status IN ('dead_letter','failed') LIMIT 1", (pid, tpl_db_id))
+                if c.fetchone():
+                    continue
+                if _gp._probe_active_job_id(c, pid, tpl_db_id):
+                    continue
+                _gp._probe_concurrency_guard(c, pid)
+                job_id = new_row_uid()
+                now = datetime.now(timezone.utc).isoformat()
+                inserted = _gp._insert_probe_job_if_absent(
+                    c, job_id, pid, tpl_db_id, tpl_ref,
+                    str(created_by or "template-probe-scheduler")[:64], now, "worker")
+                if int(inserted or 0) > 0:
+                    scheduled.append(job_id)
+                else:
+                    break
+        except Exception as _e:  # noqa: BLE001 - 并发门/容量门满即停止，下轮再推进
+            log.info(f"template probe auto schedule stopped provider={pid}: {_e}")
+            break
+    if scheduled:
+        log.info(f"template probe auto scheduled provider={pid} jobs={len(scheduled)}")
+    return {"scheduled": len(scheduled), "job_ids": scheduled, "skipped": ""}
+
+
 def count_manual_sandbox_bindings(provider_id: str, engine_type: str) -> int:
-    """(provider, engine) 上非 detected 的 binding 数 —— manual 恒赢判定。"""
-    with db_registry.cursor("mgmt") as c:
+    """(provider, engine) 上手工/存量 manual binding 数 —— manual 恒赢判定。"""
+    with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT COUNT(*) FROM grape_t_engine_template_binding "
-                  "WHERE provider_id=%s AND engine_type=%s AND status NOT IN ('detected', '')",
+                  "WHERE provider_id=? AND engine_type=? "
+                  "AND status NOT IN ('detected', '', 'disabled')",
                   (provider_id, engine_type))
         return int((c.fetchone() or [0])[0] or 0)
 
 
+def _binding_suppressed_with(c, provider_id: str, engine_type: str, template_db_id) -> bool:
+    c.execute("SELECT 1 FROM grape_t_engine_template_binding_suppressions "
+              "WHERE provider_id=%s AND engine_type=%s AND template_id=%s LIMIT 1",
+              (provider_id, engine_type, template_db_id))
+    return bool(c.fetchone())
+
+
+def _upsert_sandbox_binding_with(c, provider_id: str, engine_type: str, template_db_id,
+                                 now_iso: str, engine_version: str = "",
+                                 new_row_id: str = "") -> str:
+    if _binding_suppressed_with(c, provider_id, engine_type, template_db_id):
+        return "suppressed"
+    c.execute("SELECT id, status FROM grape_t_engine_template_binding "
+              "WHERE provider_id=%s AND engine_type=%s AND template_id=%s",
+              (provider_id, engine_type, template_db_id))
+    row = c.fetchone()
+    if row:
+        if str(row[1] or "").lower() == "manual":
+            return "manual"
+        c.execute("UPDATE grape_t_engine_template_binding SET status='detected', "
+                  "engine_version=%s, updated_at=%s WHERE id=%s",
+                  (engine_version, now_iso, row[0]))
+        return "updated"
+    from src.kernel.sandbox_uid import new_row_uid as _nru
+    c.execute("INSERT INTO grape_t_engine_template_binding (id, provider_id, engine_type, template_id, "
+              "status, engine_version, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+              (new_row_id or _nru(), provider_id, engine_type, template_db_id, "detected",
+               engine_version, now_iso, now_iso))
+    return "inserted"
+
+
 def upsert_sandbox_template_binding(provider_id: str, engine_type: str, template_db_id,
-                                    engine_version: str, now_iso: str, new_row_id: str = "") -> str:
-    """按 (provider, engine, template) 三元组 upsert binding，返回 'updated' / 'inserted'。"""
-    with db_registry.cursor("mgmt") as c:
+                                    engine_version: str, now_iso: str, new_row_id: str = "",
+                                    cursor=None) -> str:
+    """按 (provider, engine, template) 三元组 upsert binding，返回 updated/inserted/manual/suppressed。"""
+    if cursor is not None:
+        return _upsert_sandbox_binding_with(
+            cursor, provider_id, engine_type, template_db_id, now_iso,
+            engine_version, new_row_id)
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        return _upsert_sandbox_binding_with(
+            c, provider_id, engine_type, template_db_id, now_iso,
+            engine_version, new_row_id)
+
+
+def bind_manual_sandbox_template_binding(provider_id: str, engine_type: str, template_db_id,
+                                         now_iso: str, *, clear_suppression: bool = True) -> str:
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        if clear_suppression:
+            c.execute("DELETE FROM grape_t_engine_template_binding_suppressions "
+                      "WHERE provider_id=%s AND engine_type=%s AND template_id=%s",
+                      (provider_id, engine_type, template_db_id))
         c.execute("SELECT id FROM grape_t_engine_template_binding "
                   "WHERE provider_id=%s AND engine_type=%s AND template_id=%s",
                   (provider_id, engine_type, template_db_id))
         row = c.fetchone()
         if row:
-            c.execute("UPDATE grape_t_engine_template_binding SET status='detected', "
-                      "engine_version=%s, updated_at=%s WHERE id=%s",
-                      (engine_version, now_iso, row[0]))
+            c.execute("UPDATE grape_t_engine_template_binding SET status='manual', "
+                      "updated_at=%s WHERE id=%s", (now_iso, row[0]))
             return "updated"
         from src.kernel.sandbox_uid import new_row_uid as _nru
         c.execute("INSERT INTO grape_t_engine_template_binding (id, provider_id, engine_type, template_id, "
-                  "status, engine_version, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-                  (new_row_id or _nru(), provider_id, engine_type, template_db_id, "detected",
-                   engine_version, now_iso, now_iso))
+                  "status, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                  (_nru(), provider_id, engine_type, template_db_id, "manual", now_iso, now_iso))
         return "inserted"
+
+
+def unbind_sandbox_template_binding(provider_id: str, engine_type: str, template_db_id,
+                                    now_iso: str, *, created_by: str = "") -> int:
+    from src.kernel.sandbox_uid import new_row_uid as _nru
+    with db_registry.cursor_for("mgmt", write=True) as c:
+        c.execute("DELETE FROM grape_t_engine_template_binding "
+                  "WHERE provider_id=%s AND engine_type=%s AND template_id=%s",
+                  (provider_id, engine_type, template_db_id))
+        removed = int(c.rowcount or 0)
+        _exec_ignore(
+            c, "grape_t_engine_template_binding_suppressions",
+            "id, provider_id, engine_type, template_id, created_at, created_by",
+            (_nru(), provider_id, engine_type, template_db_id, now_iso,
+             str(created_by or "")[:64]))
+        return removed
 
 
 def reassign_runtime_binding(ids, keep_id: str) -> int:
@@ -9738,6 +10002,14 @@ def report_sandbox_probe_job(job_id: str, *, worker_name: str, status: str,
                     _span.set_attribute("ignored", True)
         except Exception as _e:  # noqa: BLE001
             logging.getLogger(__name__).debug("span finalize failed: %s", _e)
+        try:
+            if (isinstance(_out, dict) and _out.get("provider_id")
+                    and str(_out.get("job_type") or "") in ("probe", "scan")
+                    and str(_out.get("status") or "") in ("succeeded", "failed", "dead_letter")):
+                schedule_sandbox_template_probe_jobs(str(_out.get("provider_id") or ""))
+        except Exception as _sch:  # noqa: BLE001 - 自动排程失败不影响本次回报结果
+            logging.getLogger(__name__).warning(
+                f"probe job post-report schedule failed: {_sch}")
         return _out
 
 
@@ -10006,9 +10278,21 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
             "probe_error='', last_probe_at=?, updated_at=?, updated_by=? WHERE id=?",
             (json.dumps(names, ensure_ascii=False), probe_status, now, now,
              f"worker:{worker_name or '-'}", template_db_id))
-        return {"job_id": job_id, "provider_id": provider_id,
+        _bound_names = []
+        if names:
+            c.execute("SELECT enabled FROM grape_t_sandbox_templates WHERE id=? AND provider_id=?",
+                      (template_db_id, provider_id))
+            _tpl = c.fetchone()
+            if _tpl and int(_tpl[0] or 0):
+                for _et in names:
+                    _ups = _upsert_sandbox_binding_with(
+                        c, str(provider_id), _et, template_db_id, now)
+                    if _ups in ("inserted", "updated"):
+                        _bound_names.append(_et)
+        return {"job_id": job_id, "provider_id": provider_id, "job_type": "probe",
                 "template_db_id": template_db_id, "status": "succeeded",
-                "probe_status": probe_status, "engines": names}
+                "probe_status": probe_status, "engines": names,
+                "engines_bound": _bound_names}
 
 
 def _finish_worker_job_failure(c, job_id, provider_id, job_type, worker_name, error,
@@ -10856,29 +11140,22 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
                                   truncated: bool = False) -> dict:
     """把 Worker scan 快照应用到模板台账（纯 DB 写，不触平台 API）。
 
-    与旧 mgmt 直连 scan 同一口径：
-    - 新模板 INSERT（draft/enabled=0；INSERT IGNORE 幂等）；
-    - 消失/失败模板 enabled=0 + review_status=disabled + missing_since 二次确认；
-    - description 指纹变化 → 回到 draft 并要求重新 probe（计入 disabled）。
-
-    [P1-3] ``truncated=True`` = 快照只含前 N 条（平台模板 >N）。此时 **不得**把
-    未出现在快照里的模板判为 missing/禁用——那会把后半段模板每轮 scan 全部误
-    禁用；只对快照内可见的模板做新增/更新。
+    scan 只刷新源状态与新增登记，不改治理态（review_status/enabled/probe_status）。
+    新增模板按凭据 scope 走 ``template_policy_for_scope``：user/repo 直接
+    published/enabled=1，global 保持 draft/enabled=0；已删除墓碑命中的模板不再登记。
+    ``truncated=True`` 时未出现在快照中的模板不做 missing 判定。
     返回 {scanned, valid, added, updated, disabled, truncated}，供 scan job 与 API 回填。
     """
-    import json
     from datetime import datetime, timezone
     from src.kernel.mysql_compat import get_db_backend
     from src.kernel.sandbox_uid import new_row_uid
 
     _now = now or datetime.now(timezone.utc).isoformat()
     _actor = actor or "worker-scan"
-    _verb = "INSERT IGNORE" if get_db_backend() == "mysql" else "INSERT OR IGNORE"
     scanned = [t for t in (live_templates or []) if isinstance(t, dict)]
     valid = [t for t in scanned if t.get("template_id")
              and str(t.get("status", "")).lower() in ("ready", "ok")]
     if not valid:
-        # 空/全失败结果不能作为「全部模板已删除」的依据（平台抖动/权限问题）。
         return {"scanned": len(scanned), "valid": 0, "added": 0,
                 "updated": 0, "disabled": 0, "skipped": "empty scan",
                 "truncated": bool(truncated)}
@@ -10889,6 +11166,10 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
             _live[_tid] = t
     _status_map = {str(t.get("template_id") or ""): str(t.get("status") or "").lower()
                    for t in scanned}
+    _scope = sandbox_provider_scope(provider_id)
+    _policy = template_policy_for_scope(_scope)
+    _visibility = sandbox_template_visibility_for_scope(_scope)
+    _tombstones = sandbox_template_tombstone_ids(provider_id)
     added = updated = disabled = 0
     added_ids: list[str] = []
     existing_ids: list[str] = []
@@ -10896,25 +11177,19 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
                   for t in valid}
     _name_map = {str(t.get("template_id") or ""): str(t.get("name") or t.get("alias") or "")
                  for t in valid}
-    with db_registry.cursor_for("mgmt", write=True) as _rc:
-        _rc.execute("SELECT id, template_id, review_status, probe_status, description, "
-                    "missing_since, name FROM grape_t_sandbox_templates WHERE provider_id=?",
-                    (provider_id,))
-        _existing = list(_rc.fetchall() or [])
     with db_registry.cursor_for("mgmt", write=True) as c:
-        for _row_id, _tid, _review, _probe, _desc, _missing, _row_name in _existing:
+        c.execute("SELECT id, template_id, description, missing_since, name "
+                  "FROM grape_t_sandbox_templates WHERE provider_id=?", (provider_id,))
+        _existing = list(c.fetchall() or [])
+        for _row_id, _tid, _desc, _missing, _row_name in _existing:
             _tid = str(_tid)
-            _review = str(_review or "draft")
-            _probe = str(_probe or "")
             _desc = str(_desc or "")
             _name_map[_tid] = str(_row_name or _alias_map.get(_tid) or "")
             if _tid not in _live:
                 if truncated:
-                    # 快照被截断：没出现 ≠ 平台已删除，跳过 missing/禁用判定。
                     continue
                 _source_status = _status_map.get(_tid) or ""
                 if _source_status and _source_status not in ("failed", "missing", "deleted"):
-                    # 平台仍返回该模板但状态非 ready/ok：不是 missing，不能误下线。
                     c.execute(
                         "UPDATE grape_t_sandbox_templates SET source_status=?, "
                         "source_checked_at=?, missing_since='', updated_at=?, updated_by=? "
@@ -10922,61 +11197,51 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
                         (_source_status, _now, _now, _actor, _row_id))
                     continue
                 _src = "failed" if _source_status == "failed" else "missing"
-                _err = f"source template {_tid} is {_src} in provider scan"
                 c.execute(
-                    "UPDATE grape_t_sandbox_templates SET enabled=0, review_status='disabled', "
-                    "source_status=?, source_checked_at=?, "
+                    "UPDATE grape_t_sandbox_templates SET source_status=?, "
+                    "source_checked_at=?, "
                     "missing_since=CASE WHEN missing_since='' THEN ? ELSE missing_since END, "
-                    "probe_status=CASE WHEN probe_status='ok' THEN 'stale' ELSE probe_status END, "
-                    "probe_error=?, updated_at=?, updated_by=? WHERE id=?",
-                    (_src, _now, _now, _err[:500], _now, _actor, _row_id))
-                disabled += 1
+                    "updated_at=?, updated_by=? WHERE id=?",
+                    (_src, _now, _now, _now, _actor, _row_id))
                 continue
             _new_desc = str(_live[_tid].get("description") or "")
-            if _desc and _new_desc and _desc != _new_desc:
-                c.execute(
-                    "UPDATE grape_t_sandbox_templates SET description=?, review_status='draft', "
-                    "probe_status='stale', enabled=0, source_status='ready', last_seen_at=?, "
-                    "source_checked_at=?, missing_since='', probe_error=?, updated_at=?, "
-                    "updated_by=? WHERE id=?",
-                    (_new_desc, _now, _now, "template revision changed; re-probe required",
-                     _now, _actor, _row_id))
-                disabled += 1
-                existing_ids.append(_tid)
-                continue
-            _next_review = _review
-            _demote = 0
-            if _review == "published" and _probe != "ok":
-                _next_review = "draft"
-                _demote = 1
-            if _review in ("offline", "offline_pending", "needs_reprobe", "unknown", ""):
-                _next_review = "draft"
             c.execute(
                 "UPDATE grape_t_sandbox_templates SET source_status='ready', last_seen_at=?, "
-                "source_checked_at=?, missing_since='', review_status=?, "
-                "enabled=CASE WHEN ?=1 THEN 0 ELSE enabled END, "
-                "description=CASE WHEN ?!='' THEN ? ELSE description END, updated_at=? WHERE id=?",
-                (_now, _now, _next_review, _demote, _new_desc, _new_desc, _now, _row_id))
+                "source_checked_at=?, missing_since='', "
+                "description=CASE WHEN ?!='' THEN ? ELSE description END, "
+                "updated_at=? WHERE id=?",
+                (_now, _now, _new_desc, _new_desc, _now, _row_id))
             updated += 1
             existing_ids.append(_tid)
         _existing_ids = {str(_r[1]) for _r in _existing}
         for t in valid:
             tid = str(t["template_id"])
-            if tid in _existing_ids:
+            if tid in _existing_ids or tid in _tombstones:
                 continue
             c.execute(
-                f"{_verb} INTO grape_t_sandbox_templates "
+                "INSERT OR IGNORE INTO grape_t_sandbox_templates "
+                "(id, name, provider_id, template_id, alias, description, preinstalled, "
+                "disk_size_mb, enabled, source, review_status, visibility, template_uid, "
+                "source_status, last_seen_at, source_checked_at, created_at, updated_at, created_by) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)" if get_db_backend() != "mysql" else
+                "INSERT IGNORE INTO grape_t_sandbox_templates "
                 "(id, name, provider_id, template_id, alias, description, preinstalled, "
                 "disk_size_mb, enabled, source, review_status, visibility, template_uid, "
                 "source_status, last_seen_at, source_checked_at, created_at, updated_at, created_by) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (new_row_uid(), t.get("name") or t.get("alias") or tid, provider_id, tid, "",
-                 t.get("description", ""), "{}", 0, 0, "worker-scan", "draft", "global",
+                 t.get("description", ""), "{}", 0, int(_policy.initial_enabled or 0),
+                 "worker-scan", _policy.initial_review_status, _visibility,
                  new_row_uid(), "ready", _now, _now, _now, _now, _actor))
             if int(c.rowcount or 0):
                 added += int(c.rowcount or 0)
                 added_ids.append(tid)
                 _existing_ids.add(tid)
+    if added and _scope in ("user", "repo"):
+        try:
+            schedule_sandbox_template_probe_jobs(provider_id, scope=_scope)
+        except Exception as _se:  # noqa: BLE001 - 排程失败不阻断 scan 结果落库
+            log.warning(f"sandbox scan probe schedule failed provider={provider_id}: {_se}")
 
     def _brief(ids):
         return [{"template_id": i, "name": _name_map.get(i, ""),
