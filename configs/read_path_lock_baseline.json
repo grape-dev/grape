@@ -1,12 +1,8 @@
 {
-  "total": 243,
+  "total": 239,
   "items": {
     "src/domains/runtime/a2a_dispatch.py::_a2a_session_route": 1,
     "src/domains/runtime/a2a_dispatch.py::_a2a_sre_subscribed": 1,
-    "src/domains/runtime/agents/sandbox/lifecycle_events.py::query_sandbox_lifecycle_events": 1,
-    "src/domains/runtime/agents/sandbox/repository.py::query_runtime_info": 1,
-    "src/domains/runtime/agents/sandbox/repository.py::query_task_context": 1,
-    "src/domains/runtime/agents/sandbox/schema.py::verify_sandbox_tables": 1,
     "src/domains/runtime/engine/a2a_dispatch_compensate.py::_load_event": 1,
     "src/domains/runtime/engine/branch_guard.py::_peek_holder": 1,
     "src/domains/runtime/engine/delivery_verify.py::verify_task_delivery": 1,

@@ -131,21 +131,14 @@ def query_sandbox_lifecycle_events(*, sandbox_id: str = "", task_id: str = "",
         _limit = max(1, min(int(limit or _LIFECYCLE_READ_DEFAULT), _LIFECYCLE_READ_MAX))
     except (TypeError, ValueError):
         _limit = _LIFECYCLE_READ_DEFAULT
-    from src.kernel.owner_db import db_pair
-    db, db_lock = db_pair("runtime")
-    with db_lock:
-        cur = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("runtime") as cur:
         cur.execute(
             f"SELECT id, sandbox_id, provider_uid, event_type, task_id, event_seq, "
             f"detail, created_at FROM {TABLE}{where} "
             "ORDER BY created_at DESC LIMIT ?",
             tuple(params + [_limit]))
-        rows = []
-        while True:
-            _r = cur.fetchone()
-            if _r is None:
-                break
-            rows.append(_r)
+        rows = cur.fetchall()
     return [_row_to_dict(r) for r in rows]
 
 
