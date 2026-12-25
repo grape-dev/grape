@@ -27,8 +27,6 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
     ``truncated=True`` 时未出现在快照中的模板不做 missing 判定。
     返回 {scanned, valid, added, updated, disabled, truncated}，供 scan job 与 API 回填。
     """
-    from datetime import datetime, timezone
-
     from src.domains.mgmt.public import template_policy_for_scope
     from src.kernel.sandbox_uid import new_row_uid
 

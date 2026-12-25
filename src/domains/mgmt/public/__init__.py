@@ -34,14 +34,6 @@ from typing import Any
 from src.kernel import db_registry
 
 from src.domains.mgmt.sandbox_templates import (  # noqa: E402
-    _bind_manual_sandbox_template_binding_with,
-    _binding_suppressed_with,
-    _exec_ignore,
-    _ignore_verb,
-    _suppression_clear_with,
-    _suppression_query_with,
-    _unbind_sandbox_template_binding_with,
-    _upsert_sandbox_binding_with,
     bind_manual_sandbox_template_binding,
     clear_sandbox_binding_suppression,
     clear_sandbox_template_tombstone,
@@ -10162,6 +10154,7 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
             "probe_error='', last_probe_at=?, updated_at=?, updated_by=? WHERE id=?",
             (json.dumps(names, ensure_ascii=False), probe_status, now, now,
              f"worker:{worker_name or '-'}", template_db_id))
+        from src.domains.mgmt.sandbox_templates.bindings import _upsert_sandbox_binding_with
         _bound_names = []
         if names:
             c.execute("SELECT enabled FROM grape_t_sandbox_templates WHERE id=? AND provider_id=?",

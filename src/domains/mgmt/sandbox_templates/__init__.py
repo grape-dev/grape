@@ -5,63 +5,48 @@ Submodules:
 - probe_jobs: probe enqueue and automatic scheduling
 - bindings: binding lifecycle helpers
 - scan_reconcile: scan result reconciliation
+
+Only public lifecycle APIs are re-exported here; underscore-prefixed helpers are
+internal to their submodule.
 """
 from __future__ import annotations
 
+from .bindings import (
+    bind_manual_sandbox_template_binding,
+    unbind_sandbox_template_binding,
+    upsert_sandbox_template_binding,
+)
 from .governance import (
-    sandbox_provider_scope,
-    sandbox_template_visibility_for_scope,
-    sandbox_template_tombstoned,
-    sandbox_template_tombstone_ids,
-    _exec_ignore,
-    record_sandbox_template_tombstone,
-    _ignore_verb,
-    clear_sandbox_template_tombstone,
-    _suppression_query_with,
-    _suppression_clear_with,
-    sandbox_binding_suppressed,
-    record_sandbox_binding_suppression,
     clear_sandbox_binding_suppression,
+    clear_sandbox_template_tombstone,
+    record_sandbox_binding_suppression,
+    record_sandbox_template_tombstone,
+    sandbox_binding_suppressed,
+    sandbox_provider_scope,
+    sandbox_template_tombstone_ids,
+    sandbox_template_tombstoned,
+    sandbox_template_visibility_for_scope,
 )
 from .probe_jobs import (
     enqueue_sandbox_template_probe_job,
     schedule_sandbox_template_probe_jobs,
 )
-from .bindings import (
-    _binding_suppressed_with,
-    _upsert_sandbox_binding_with,
-    upsert_sandbox_template_binding,
-    _bind_manual_sandbox_template_binding_with,
-    bind_manual_sandbox_template_binding,
-    _unbind_sandbox_template_binding_with,
-    unbind_sandbox_template_binding,
-)
-from .scan_reconcile import (
-    reconcile_sandbox_scan_result,
-)
+from .scan_reconcile import reconcile_sandbox_scan_result
 
 __all__ = [
-    "sandbox_provider_scope",
-    "sandbox_template_visibility_for_scope",
-    "sandbox_template_tombstoned",
-    "sandbox_template_tombstone_ids",
-    "_exec_ignore",
-    "record_sandbox_template_tombstone",
-    "_ignore_verb",
-    "clear_sandbox_template_tombstone",
-    "_suppression_query_with",
-    "_suppression_clear_with",
-    "sandbox_binding_suppressed",
-    "record_sandbox_binding_suppression",
-    "clear_sandbox_binding_suppression",
-    "enqueue_sandbox_template_probe_job",
-    "schedule_sandbox_template_probe_jobs",
-    "_binding_suppressed_with",
-    "_upsert_sandbox_binding_with",
-    "upsert_sandbox_template_binding",
-    "_bind_manual_sandbox_template_binding_with",
     "bind_manual_sandbox_template_binding",
-    "_unbind_sandbox_template_binding_with",
-    "unbind_sandbox_template_binding",
+    "clear_sandbox_binding_suppression",
+    "clear_sandbox_template_tombstone",
+    "enqueue_sandbox_template_probe_job",
+    "record_sandbox_binding_suppression",
+    "record_sandbox_template_tombstone",
     "reconcile_sandbox_scan_result",
+    "sandbox_binding_suppressed",
+    "sandbox_provider_scope",
+    "sandbox_template_tombstone_ids",
+    "sandbox_template_tombstoned",
+    "sandbox_template_visibility_for_scope",
+    "schedule_sandbox_template_probe_jobs",
+    "unbind_sandbox_template_binding",
+    "upsert_sandbox_template_binding",
 ]
