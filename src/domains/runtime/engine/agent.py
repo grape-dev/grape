@@ -3734,7 +3734,7 @@ def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
         from src.domains.runtime.engine.transient_retry import _append_task_error
         _append_task_error(_task_id, {
             "error_code": "SKILL_REPULL",
-            "ts": _datetime.datetime.utcnow().isoformat(),
+            "ts": _datetime.datetime.now(_datetime.timezone.utc).isoformat(),
             "skill": _name,
             "skill_id": int(_out.get("skill_id") or 0),
             "scope": _out.get("scope") or "",
