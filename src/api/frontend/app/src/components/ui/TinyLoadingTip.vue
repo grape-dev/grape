@@ -7,7 +7,16 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { TinyLoading } from '@opentiny/vue'
 
 const props = defineProps({
-  text: { type: String, default: '加载中' },
+  text: {
+    type: String,
+    default: () => {
+      try {
+        const v = window.I18N && window.I18N.t('common.loading')
+        if (v && v !== 'common.loading') return v
+      } catch (e) { /* ignore */ }
+      return '加载中'
+    },
+  },
   size: { type: String, default: 'medium' },
   height: { type: String, default: '88px' },
 })

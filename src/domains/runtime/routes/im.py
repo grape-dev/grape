@@ -45,9 +45,10 @@ def _audit_im(user: dict, request: Request | None, action: str, *,
                   "channel_type": channel_type, "scope": scope}
         if extra:
             detail.update({k: v for k, v in extra.items() if v is not None})
+        from src.kernel.user_ids import norm_uid
         auth_audit("im_installation_change",
-                             user_id=int(user.get("id") or 0),
-                             operator_id=int(user.get("id") or 0),
+                             user_id=norm_uid(user.get("id") or 0),
+                             operator_id=norm_uid(user.get("id") or 0),
                              ip=ip, detail=detail)
     except Exception as e:
         log.warning(f"IM audit log failed (action={action}): {e}")
@@ -236,8 +237,9 @@ async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_
     走与线上完全相同的 notify_user 路径（不去重，方便重复点）。
     """
     from src.domains.runtime.im.notify import notify_user, stats
+    from src.kernel.user_ids import norm_uid
     kind = body.kind if body.kind in ("task", "awaiting", "pending_review", "done", "error") else "task"
-    res = await notify_user(int(user.get("id") or 0), kind,
+    res = await notify_user(norm_uid(user.get("id") or 0), kind,
                             (body.text or "这是一条多渠道通知测试。"),
                             repo_key=body.repo_key, issue_number=body.issue_number,
                             dedupe=False)

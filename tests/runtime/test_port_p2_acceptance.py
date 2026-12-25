@@ -64,10 +64,10 @@ class TestReverseDispatchAndWindow:
                                        exclude_seq=qa_seq) == {}
 
     def test_window_and_payload_exclusion(self):
-        """#1962：120s 窗内拦、排除源事件后放行、2h 前出窗。"""
+        """Issue #4553：completed 终态不再被时间窗拦截；排除参数保留兼容。"""
         from src.api.a2a_dispatch_guard import find_window_duplicate
         recent = _seed("coding", status="completed", offset=60)
-        assert find_window_duplicate(REPO, NUM, "coding", SCENE).get("seq") == recent
+        assert find_window_duplicate(REPO, NUM, "coding", SCENE) == {}
         assert find_window_duplicate(REPO, NUM, "coding", SCENE, exclude_seq=recent) == {}
         _seed("coding", status="completed", offset=7200)
 

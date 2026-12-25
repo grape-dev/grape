@@ -26,7 +26,13 @@ LOCALES = SHELL / "locales"
 # 2026-12-23（复审）：locales/{zh,en}/admin.json 新增 system_llm.*（64 键
 # ×2 语言）与 error.FORBIDDEN，语言包指纹变化，四页 cacheVer 同步抬档。
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧 runtimes 词条与 PR 侧 events 词条并集，四页 cacheVer 再抬一档（index 277→278 / admin 20261224-3→-4 / register,forgot 230→231），重算指纹。
-LOCALE_FINGERPRINT = '03940168567aa06d'
+# 2026-12-24（同步 dev 65786e0183）：dev 侧语言包改动与本次 admin 词条并集成一棵树，
+# 四页 cacheVer 再抬一档（index 283→284 / admin -9→-10 / register,forgot 236→237），重算指纹。
+# 2026-12-25 rebase onto dev f55d346503 (union of dev #7901 settings/delivery
+# keys and PR #4547 llm-broker admin keys): both sides bumped the four page
+# cacheVers independently -> union bumps one more step
+# (index 289 / admin 20261224-15 / register,forgot 242), fingerprint recomputed.
+LOCALE_FINGERPRINT = '94053f6a82c531d8'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -71,14 +77,21 @@ LOCALE_FINGERPRINT = '03940168567aa06d'
 # （index 273→274 / admin -9→-10 / register,forgot 226→227），重算指纹。
 # 2026-12-24：管理台 system_llm/global_workers 面板残留硬编码文案迁入语言包，四页再抬一档
 # （index 274→275 / admin -10→-11 / register,forgot 227→228），重算指纹。
-# 2026-12-25：#4659 复制到个人技能的失败文案按 reason 分键入库（skills.toast.copy_to_user_failed_*，
-# zh/en 各 7 条；顺带把内部 reason token 从界面文案里摘掉）——四页同步抬档：
-# index 284→285 / admin 20261224-10→-11 / register,forgot 237→238，并重算指纹。
+# 2026-12-24：英文项目卡片无托管权限文案缩短，四页再抬一档
+# （index 280→281 / admin -6→-7 / register,forgot 233→234），重算指纹。
+# 2026-12-24：英文模板分类改为简洁筛选名并补「云原生开发 / IaC 开发」词条，
+# 四页再抬一档（index 281→282 / admin -7→-8 / register,forgot 234→235），重算指纹。
+# 2026-12-24（rebase dev-cdd-protal 到 dev 并集）：语言包内容与父提交合并后变化，四页 cacheVer 再抬一档
+# （index 282→283 / admin 20261224-8→-9 / register,forgot 235→236），指纹不变。
+# 2026-12-25：管理台 401/403 语义分离，admin.json 修正 auth_expired_hint 文案，四页再抬一档
+# （index 285→286 / admin 20261224-11→-12 / register,forgot 238→239），重算指纹。
+# 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
+# （admin 已在同 PR 抬至 20261224-13），指纹不变。
 CACHE_VER = {
-    'index.html': ('285', '53'),
-    'admin.html': ('20261224-11', '20261114-23'),
-    'register.html': ('238', '45'),
-    'forgot.html': ('238', '45'),
+    'index.html': ('290', '53'),
+    'admin.html': ('20261224-16', '20261114-23'),
+    'register.html': ('243', '45'),
+    'forgot.html': ('243', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

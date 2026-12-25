@@ -76,6 +76,7 @@
     "grape_t_channel_installation": "mgmt",
     "grape_t_channel_lease": "mgmt",
     "grape_t_channel_outbound_card": "mgmt",
+    "grape_t_notify_pref": "mgmt",
     "grape_t_channel_repo_link": "mgmt",
     "grape_t_channel_sender_identity": "mgmt",
     "grape_t_credential_reveal_log": "mgmt",
@@ -226,7 +227,11 @@
     "grape_t_sandbox_lifecycle_events": "runtime",
     "grape_t_issue_external_sync": "runtime",
     "grape_t_worker_instances": "runtime",
-    "grape_t_node_metrics": "runtime"
+    "grape_t_node_metrics": "runtime",
+    "grape_t_llm_broker_settings": "runtime",
+    "grape_t_llm_broker_revocations": "runtime",
+    "grape_t_llm_broker_tokens": "runtime",
+    "grape_t_llm_broker_nodes": "runtime"
   },
   "views": {
     "admin_accounts": [

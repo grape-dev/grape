@@ -1162,6 +1162,7 @@
 
 <script setup>
 import { providerFromRepoKey, repoKeyOf } from '../lib/repo-provider.js'
+import { uiConfig } from '../lib/features.js'
 import { stripRepoPrefix } from '../lib/repo-key.js'
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
@@ -1172,60 +1173,55 @@ import { createSessionPoller, DEGRADE_FACTOR } from '../lib/pollGuard.js'
 
 const G = globalThis
 
-// ═══ 模板（与老 _AP_TEMPLATES 等价，instruction 原文不翻译） ═══
+// ═══ 模板 ═══
 const TEMPLATES = [
   {
     id: 'issue_patrol',
     icon: '📋',
     title_key: 'tpl_issue_patrol_t',
     desc_key: 'tpl_issue_patrol_d',
+    inst_key: 'tpl_issue_patrol_i',
     cron: '0 9 * * *',
-    instruction:
-      '1. 列出所有打开的 Issue\n2. 找出超过 7 天无更新的 stale issue\n3. 检查是否有阻塞的 Issue 及其阻塞原因\n4. 汇总巡检报告，包含：stale 数量、阻塞数量、建议关闭列表',
   },
   {
     id: 'pr_review',
     icon: '🔀',
     title_key: 'tpl_pr_review_t',
     desc_key: 'tpl_pr_review_d',
+    inst_key: 'tpl_pr_review_i',
     cron: '0 10 * * 1-5',
-    instruction:
-      '1. 列出所有打开的 PR\n2. 找出超过 24 小时未审查的 PR\n3. 为每个标记作者和摘要\n4. 提醒团队审查',
   },
   {
     id: 'bug_triage',
     icon: '🐛',
     title_key: 'tpl_bug_triage_t',
     desc_key: 'tpl_bug_triage_d',
+    inst_key: 'tpl_bug_triage_i',
     cron: '0 9 * * 1-5',
-    instruction:
-      '1. 列出所有未优先排序的 backlog Issue\n2. 评估每个的严重程度\n3. 设置优先级标签\n4. 添加评估说明',
   },
   {
     id: 'weekly_report',
     icon: '📊',
     title_key: 'tpl_weekly_report_t',
     desc_key: 'tpl_weekly_report_d',
+    inst_key: 'tpl_weekly_report_i',
     cron: '0 17 * * 1',
-    instruction:
-      '1. 收集过去 7 天完成的 Issue\n2. 收集进行中的 Issue\n3. 识别阻塞的 Issue\n4. 编写结构化周报',
   },
   {
     id: 'dep_audit',
     icon: '🛡',
     title_key: 'tpl_dep_audit_t',
     desc_key: 'tpl_dep_audit_d',
+    inst_key: 'tpl_dep_audit_i',
     cron: '0 8 * * 1',
-    instruction: '1. 运行依赖审计工具\n2. 识别有安全漏洞的包\n3. 列出过期的依赖\n4. 输出修复建议',
   },
   {
     id: 'doc_check',
     icon: '🔍',
     title_key: 'tpl_doc_check_t',
     desc_key: 'tpl_doc_check_d',
+    inst_key: 'tpl_doc_check_i',
     cron: '0 14 * * 1',
-    instruction:
-      '1. 列出过去 7 天的代码变更\n2. 检查相关文档是否更新\n3. 识别缺失文档的新功能\n4. 输出文档补全清单',
   },
 ]
 const DAY_KEYS = ['day_sun', 'day_mon', 'day_tue', 'day_wed', 'day_thu', 'day_fri', 'day_sat']
@@ -1482,7 +1478,11 @@ const filtered = computed(() => {
   return list
 })
 // ═══ 分页（卡片 / 表格共用，客户端切片；每页条数与页码挂 window 与 LOOP 同口径） ═══
-const PAGE_SIZES = [10, 20, 50, 100]
+// B2 待定数值：分页档位只读服务端下发的 window.__FEATURES__.ui（src/api/frontend_flags.py），
+// 未配置时为 <undecided: ...> 占位，前端不写入默认值/边界，此时不分页展示全部；登记见
+// docs/10-design/grape-context/pending-values.md。
+const _UI = uiConfig()
+const PAGE_SIZES = _UI.pageSizes
 const PAGER_FALLBACK = {
   nav: '分页',
   total: '总条数：',
@@ -1504,13 +1504,19 @@ function pt(key, params) {
   })
 }
 const initialApPageSize = Number(G.window._autopilotPageSize)
-const apPageSize = ref(PAGE_SIZES.includes(initialApPageSize) ? initialApPageSize : 10)
+const apPageSize = ref(PAGE_SIZES.includes(initialApPageSize) ? initialApPageSize : _UI.pageSizeDefault)
 const initialApPage = Math.floor(Number(G.window._autopilotPage))
 const apPage = ref(initialApPage > 0 ? initialApPage : 1)
 const apGotoDraft = ref(String(apPage.value))
 const apTotal = computed(() => filtered.value.length)
-const apPagerVisible = computed(() => loaded.value && !loadError.value && apTotal.value > 0)
-const apTotalPages = computed(() => Math.max(1, Math.ceil(apTotal.value / apPageSize.value)))
+const apPagerVisible = computed(
+  () => loaded.value && !loadError.value && apTotal.value > 0
+    && PAGE_SIZES.length > 0 && apPageSize.value != null
+)
+const apTotalPages = computed(() => {
+  if (!apPageSize.value) return 1
+  return Math.max(1, Math.ceil(apTotal.value / apPageSize.value))
+})
 const apPageNums = computed(() => {
   const tp = apTotalPages.value
   const cur = apPage.value
@@ -1533,6 +1539,7 @@ const apPageNums = computed(() => {
   return nums
 })
 const apPagedTasks = computed(() => {
+  if (!apPageSize.value) return filtered.value
   const cur = Math.min(apPage.value, apTotalPages.value)
   const start = (cur - 1) * apPageSize.value
   return filtered.value.slice(start, start + apPageSize.value)
@@ -2067,19 +2074,17 @@ const engineDetachedHtml = computed(() => {
   if (!hasHints) {
     return (
       '<div class="apv-detach">' +
-      esc(tt('detail.engine_detached_unavailable') ||
-        '解绑信息暂不可用（引擎解绑记录查询失败），请稍后重试。') +
+      esc(tt('detail.engine_detached_unavailable')) +
       '</div>'
     )
   }
   return (
     '<div class="apv-detach">' +
-    (tt('detail.engine_detached_hint') || '绑定的引擎 ') +
+    (tt('detail.engine_detached_hint')) +
     '<b>' +
-    esc(t.engine_detached.engines.join('、')) +
+    esc(t.engine_detached.engines.join(G.I18N.getLang && G.I18N.getLang() === 'en' ? ', ' : '、')) +
     '</b>' +
-    (tt('detail.engine_detached_rebind') ||
-      ' 已离线（超 8 小时）被系统从 Loop 移除，任务绑定仍保留，请自行调整或重新绑定。') +
+    (tt('detail.engine_detached_rebind')) +
     '</div>'
   )
 })
@@ -2730,7 +2735,7 @@ function showCreate(templateId) {
   dlg.editingId = null
   dlg.repoKey = ''
   dlg.name = tpl ? tt(tpl.title_key) : ''
-  dlg.instruction = tpl ? tpl.instruction : ''
+  dlg.instruction = tpl ? tt(tpl.inst_key) : ''
   dlg.maxRetry = 3
   dlg.workBranch = ''
   dlg.wbOn = false
@@ -2849,9 +2854,7 @@ function submitForm() {
   const _rk = (repo && (repo.repoKey || repoKeyOf({ full_name: repo.fullName || '', provider: repo.provider }))) || ''
   if (!_rk || _rk.indexOf(':') <= 0) {
     const _msg = tt('form.repo_required')
-    app().showToast(
-      _msg && _msg !== 'form.repo_required' ? _msg : '请先在左上角选择要操作的具体仓库（需区分 GitHub / GitCode）'
-    )
+    app().showToast(_msg)
     return
   }
   const body = {

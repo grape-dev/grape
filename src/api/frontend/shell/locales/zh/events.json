@@ -160,6 +160,7 @@
   "fail_type": "异常类型",
   "fail_engine": "执行引擎",
   "fail_legacy_hint": "该事件为历史事件，未记录结构化失败原因；可查看下方处理记录与日志排查。",
+  "fail_detail_load_failed": "失败详情加载失败，无法解析失败原因；可查看下方处理记录与日志排查。",
   "fail_actions": "建议操作",
   "btn_contact_human": "一键反馈",
   "back_to_requirement": "返回需求详情",
@@ -169,5 +170,16 @@
   "pipeline_entry": "→ 流水线",
   "non_pipeline_event": "非流水线事件",
   "cross_repo_unresolved": "无法定位事件所属仓库，已中止跳转",
-  "stage_progress_title": "阶段进度"
+  "stage_progress_title": "阶段进度",
+  "a2a_redo_title": "A2A 重新派发",
+  "a2a_redo_desc": "该任务已完成但未交办下游 Agent。选择目标 Agent 补发一次 A2A 交办（不影响原任务结果）：",
+  "a2a_not_in_loop": "不在 Loop",
+  "a2a_already_ran_warn": "⚠ 已执行过，补发将重跑",
+  "a2a_selected_count": "已选",
+  "a2a_redo_submit": "补发",
+  "engine_health_lost": " · 失联",
+  "engine_health_score": "健康分 ",
+  "engine_health_failures": "连续失败 ",
+  "chars_suffix": "字)",
+  "clear_failed": "清空失败"
 }

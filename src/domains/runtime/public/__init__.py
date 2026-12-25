@@ -8045,29 +8045,40 @@ _DASH_WORKER_COLS = (
     "AND last_seen_at IS NOT NULL AND last_seen_at >= ?")
 
 
+def _personal_visibility_clause(uname: str, repo: str = "", *, scope_col: str,
+                                owner_col: str, repo_col: str,
+                                local_col: str = "") -> tuple[str, list]:
+    """个人空间下的凭据可见性 SQL：global + 本人 user +（可选）当前仓库 repo。"""
+    parts = []
+    params: list = []
+    if local_col:
+        parts.append(f"COALESCE({local_col}, 0)=0")
+    parts.append(f"{scope_col}='global'")
+    parts.append(f"({scope_col}='user' AND {owner_col}=?)")
+    params.append(uname)
+    if repo:
+        from src.kernel.repo_key import repo_key_candidates
+        base = repo.split(":", 1)[1] if ":" in repo else repo
+        cands = repo_key_candidates(base)
+        ph = ",".join("?" * len(cands))
+        parts.append(f"{repo_col} IN ({ph})")
+        params.extend(cands)
+    return " OR ".join(parts), params
+
+
 def dashboard_worker_rows(stale_cutoff: str, org_id=None, uname: str = "",
                           repo_key: str = "", repo: str = "") -> list[tuple]:
     """看板 worker 行（三种可见性口径：组织隔离 / 仓库级 / 个人组织全局）。"""
     with _any_cursor() as c:
         if org_id:
             c.execute(_DASH_WORKER_COLS + " AND org_id=? ORDER BY id", (stale_cutoff, org_id))
-        elif repo:
-            # 仓库级看板：global + 自己的 user + 该 repo 的 worker。
-            # repo_key 在库里存的是带平台前缀的键（gitcode:owner/repo），
-            # 而 UI/URL 传的是裸 owner/repo；必须按候选集比对，否则仓库级
-            # worker 永远不可见（Worker 卡片缺设备 / 设备管理页却能看到的根因）。
-            from src.kernel.repo_key import repo_key_candidates
-            _base = repo.split(":", 1)[1] if ":" in repo else repo
-            _cands = repo_key_candidates(_base)
-            _ph = ",".join("?" * len(_cands))
-            c.execute(_DASH_WORKER_COLS +
-                      f" AND (scope='global' OR (scope='user' AND owner_name=?) "
-                      f"OR repo_key IN ({_ph})) ORDER BY id",
-                      [stale_cutoff, uname] + list(_cands))
         else:
-            c.execute(_DASH_WORKER_COLS +
-                      " AND (scope='global' OR (scope='user' AND owner_name=?)) ORDER BY id",
-                      (stale_cutoff, uname))
+            # repo_key 在库里存的是带平台前缀的键（gitcode:owner/repo），
+            # 而 UI/URL 传的是裸 owner/repo；按候选集比对（仓库级看板另加当前仓库）。
+            clause, vis_params = _personal_visibility_clause(
+                uname, repo, scope_col="scope", owner_col="owner_name", repo_col="repo_key")
+            c.execute(_DASH_WORKER_COLS + f" AND ({clause}) ORDER BY id",
+                      [stale_cutoff, *vis_params])
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
@@ -8127,7 +8138,7 @@ def dashboard_avg_durations(org_id=None) -> list[tuple]:
             return [tuple(r) for r in (c.fetchall() or [])]
 
 
-def dashboard_runtime_rows(org_id=None) -> list[tuple]:
+def dashboard_runtime_rows(org_id=None, uname=None, repo="") -> list[tuple]:
     """引擎行 + 绑定凭据（LEFT JOIN runtime_credentials，含探测字段与 org_id）。
 
     末列 `installed`（Issue #4228）：本机直连引擎的可用性判据以
@@ -8147,6 +8158,11 @@ def dashboard_runtime_rows(org_id=None) -> list[tuple]:
     if org_id:
         sql += " WHERE ar.org_id=?"
         params.append(org_id)
+    elif uname is not None:
+        clause, params = _personal_visibility_clause(
+            uname, repo, scope_col="rc.scope", owner_col="rc.owner_name",
+            repo_col="rc.repo_key", local_col="ar.credential_id")
+        sql += f" WHERE ({clause})"
     sql += " ORDER BY ar.id"
     with _any_cursor() as c:
         c.execute(sql, params)
@@ -9302,6 +9318,47 @@ def alerts_sandbox_resource_metrics(cutoff: str,
             acc[1] += int(entry.get("throttled_count") or 0)
             acc[2] += int(entry.get("resource_count") or 0)
     return [(k[0], k[1], k[2], v[0], v[1], v[2]) for k, v in out.items()]
+
+
+#: 声明容量 > 真实池容量审计条目（Issue #6924）：与 engine.sandbox_setup_retry 同字面量。
+SANDBOX_CAPACITY_INCONSISTENT_CODE = "SANDBOX_CAPACITY_INCONSISTENT"
+
+
+def alerts_sandbox_capacity_inconsistent(cutoff: str,
+                                         signature: str = SANDBOX_CAPACITY_INCONSISTENT_CODE
+                                         ) -> list[tuple]:
+    """窗口内「声明 max_sandboxes > 真实池容量」不一致指标，按 (仓库, provider) 聚合。
+
+    返回 `[(repo_key, provider, inconsistent_count)]`。数据源：`agent_tasks.errors`
+    的审计条目 `SANDBOX_CAPACITY_INCONSISTENT`（由
+    `sandbox_setup_retry.note_capacity_inconsistency` 写入）。
+    """
+    like = f"%{signature}%"
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key, errors FROM agent_tasks"
+            " WHERE repo_key IS NOT NULL AND repo_key != ''"
+            "   AND errors IS NOT NULL AND errors != '' AND errors LIKE ?"
+            "   AND ((completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?)"
+            "        OR (created_at IS NOT NULL AND created_at != '' AND created_at >= ?))",
+            (like, cutoff, cutoff))
+        rows = [tuple(r) for r in (c.fetchall() or [])]
+    out: dict[tuple, int] = {}
+    for repo_key, raw in rows:
+        try:
+            entries = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        except Exception:
+            continue
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("error_code") != signature:
+                continue
+            if str(entry.get("last_seen_at") or "") < cutoff:
+                continue
+            key = (str(repo_key), str(entry.get("provider") or ""))
+            out[key] = out.get(key, 0) + int(entry.get("inconsistent_count") or 0)
+    return [(k[0], k[1], v) for k, v in out.items()]
 
 
 def sandbox_provider_ids_visible_to_org(org_id) -> list:
@@ -11795,6 +11852,48 @@ def outbox_requeue_for_retry(out_track_id: str) -> bool:
     from src.domains.runtime.im.outbox import requeue_for_retry as _impl
 
     return _impl(out_track_id)
+
+
+def notify_pref_allow(user_id, repo_key: str = "", kind: str = "task") -> tuple[bool, str]:
+    """偏好判定（单一收口函数）：返回 (allowed, deciding_layer)。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.allow(user_id, repo_key, kind)
+
+
+def notify_pref_get(user_id) -> dict:
+    """读取用户全局偏好与仓库覆盖列表。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.get_prefs(user_id)
+
+
+def notify_pref_get_repo(user_id, repo_key: str) -> dict:
+    """读取指定仓库的覆盖行与合并后生效状态。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.get_repo_pref(user_id, repo_key)
+
+
+def notify_pref_put(user_id, fields: dict, repo_key: str = "") -> dict:
+    """写入显式指定字段（未传字段保持未指定/NULL）。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.put_prefs(user_id, fields, repo_key)
+
+
+def notify_pref_delete_repo(user_id, repo_key: str) -> bool:
+    """删除仓库覆盖行，回落到全局偏好。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.delete_repo_pref(user_id, repo_key)
+
+
+def notify_pref_normalize_repo_key(repo_key: str) -> str:
+    """校验并规范化仓库覆盖键（空/超长/路径非法抛 ValueError）。"""
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.normalize_repo_key(repo_key)
 
 
 def channel_health_rows() -> list:

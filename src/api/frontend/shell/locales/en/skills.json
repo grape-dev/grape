@@ -29,7 +29,10 @@
     "update_skill": "Upload Update",
     "confirm_update": "Confirm Overwrite Update",
     "convert_to_user_desc": "Copy as a personal skill: the source stays, the copy is editable",
-    "convert_to_repo_desc": "Copy as a repo skill: the source stays, the copy is editable"
+    "convert_to_repo_desc": "Copy as a repo skill: the source stays, the copy is editable",
+    "edit_meta": "Edit info",
+    "save": "Save",
+    "saving": "Saving..."
   },
   "update": {
     "title": "Upload Skill Update",
@@ -72,7 +75,11 @@
     "copy_to_user_failed_source_object_missing": "Copy to the personal skill repo failed: the source package is missing (upload it again, then retry)",
     "copy_to_user_failed_upsert_failed": "Copy to the personal skill repo failed: could not register the skill, please retry later",
     "copy_to_user_failed_conflict": "Copy to the personal skill repo failed: a skill with the same name but different content already exists",
-    "copy_to_user_failed_unknown": "Copy to the personal skill repo failed, please retry later"
+    "copy_to_user_failed_unknown": "Copy to the personal skill repo failed, please retry later",
+    "comment_failed": "Failed to post comment",
+    "upload_failed_plain": "Upload failed",
+    "experience_started": "Experience started",
+    "scene_applied": "Loop applied"
   },
   "empty": {
     "no_repo_selected": "No repo selected. Please select a current repo on the Repos page.",
@@ -126,7 +133,8 @@
     "no_detail": "(No detail content)",
     "no_sub_skill": "(No sub-skills)",
     "no_content": "(No content)",
-    "reference_docs": "Reference Documents"
+    "reference_docs": "Reference Documents",
+    "view_skill_md": "View SKILL.md"
   },
   "label": {
     "reference_docs": "📎 Reference Docs"
@@ -564,5 +572,11 @@
   "loop_ai_timeout": "AI generation timed out, please retry",
   "loop_ai_job_failed": "Failed to start the AI job, please retry",
   "version_note_copied_from_repo": "copied from a repo skill",
-  "version_note_copied_from_user": "copied from a personal skill"
+  "version_note_copied_from_user": "copied from a personal skill",
+  "slot_steps": "Steps",
+  "slot_nodes": "Node Responsibilities",
+  "default_user": "User",
+  "scene_hw_hint": "Huawei Cloud Loops require AK/SK credentials. Configured values are filled in automatically, or enter them here.",
+  "scene_line_error": "{{msg}} (line {{line}})",
+  "scene_adv_save_failed": " (Failed to save advanced options)"
 }

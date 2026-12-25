@@ -39,13 +39,9 @@ OLD_MIGRATION_MODULES = (
     "admin_worker_job_perf_indexes", "probe_claim_legacy",
     "admin_worker_job_convergence",
 )
-# dev 存量撞号基线（两组各 2 条，来自 dev 侧两条并行 PR 抢号；renumber 由
-# weekly-10 注册表另案处理）。守卫口径：相对基线不得新增撞号，任何未登记版本
-# 出现第 2 条即红；本分支收敛迁移 202612230004..008 必须各唯一。
-KNOWN_BASELINE_COLLISIONS = {
-    "202612210003": 2,
-    "202612210004": 2,
-}
+# 存量撞号基线已清零（Issue #7929 renumber）：任何版本出现第 2 条即红；
+# 本分支收敛迁移 202612230004..008 必须各唯一。
+KNOWN_BASELINE_COLLISIONS = {}
 
 NEW_MIGRATIONS = {
     "202612230004": "worker-core-unified-queue",

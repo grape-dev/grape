@@ -224,7 +224,17 @@
     "empty": "尚未派发",
     "no_records": "暂无派发记录",
     "personal_hint": "个人空间无组织派发",
-    "sre_failed": "SRE 节点状态 {state}，不影响父需求收口"
+    "sre_failed": "SRE 节点状态 {state}，不影响父需求收口",
+    "status_planning": "计划中",
+    "status_dispatching": "派发中",
+    "status_running": "执行中",
+    "status_completed": "已完成",
+    "status_partial_failed": "部分失败",
+    "status_failed": "失败",
+    "status_needs_review": "待审核",
+    "status_cancelled": "已取消",
+    "status_pending": "待派发",
+    "status_creating": "创建中"
   },
   "retry_badge": "已重派",
   "stalled_badge": "停滞留痕",

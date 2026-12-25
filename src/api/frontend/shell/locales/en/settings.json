@@ -156,7 +156,8 @@
     "action_ok": "Done",
     "action_still_missing": "Submitted, but items are still missing. Re-host with a repository administrator account.",
     "action_failed": "Operation did not complete, please retry later",
-    "half_hosted_hint": "Credential incomplete; open Repository access in Settings"
+    "half_hosted_hint": "Credential incomplete; open Repository access in Settings",
+    "llm_tab": "LLM Credentials"
   },
   "scene": {
     "select_first": "Please select a Loop",
@@ -170,5 +171,34 @@
     "build_failures": "Build failures",
     "release_events": "Release events",
     "vod_signals": "VOD signals"
+  },
+  "notify_pref": {
+    "tab": "Notifications",
+    "title": "Notification Preferences",
+    "scope_global": "Global Settings",
+    "master": "Receive notifications (master)",
+    "kind_task": "Task assigned",
+    "kind_awaiting": "Needs input",
+    "kind_pending_review": "Pending review",
+    "kind_done": "Completed",
+    "kind_error": "Failed",
+    "kind_handoff_alert": "Action required",
+    "kind_pipeline_failed": "Pipeline failed",
+    "inherit": "Unspecified",
+    "on": "Receive",
+    "off": "Muted",
+    "effective_on": "Effective: on",
+    "effective_off": "Effective: muted",
+    "repos_title": "Repository Overrides",
+    "repo_placeholder": "Repository key, e.g. org/repo",
+    "add_repo": "Add override",
+    "remove": "Remove",
+    "saved": "Saved",
+    "save_failed": "Save failed",
+    "remove_failed": "Remove failed",
+    "load_failed": "Load failed",
+    "empty_repos": "No repository overrides",
+    "repo_exists": "This repository override already exists",
+    "repo_invalid": "Enter a repository key"
   }
 }

@@ -268,7 +268,7 @@ def put_config(body: ConfigBody, admin: dict = Depends(require_admin)):
                if v is not None and v != "" and v != [] and v != 0}
     result = save_config(cleaned)
     from src.domains.mgmt.auth.audit import log_audit
-    log_audit("admin_config_saved", operator_id=admin["id"],
+    log_audit("admin_config_updated", operator_id=admin["id"],
               detail={"fields": sorted(cleaned.keys())})
     return {"message": "Config saved", "config": result}
 
@@ -1130,40 +1130,6 @@ def auth_channels_put(body: AuthChannelsBody, admin: dict = Depends(require_admi
               detail={"providers": sorted(protocol_cards.keys())})
     return {"message": "Login channel cards saved (merge, cache invalidated)",
             "providers": sorted(merged.keys())}
-
-
-@router.get("/audit", operation_id="admin_audit_query", summary="Audit log query (L2)")
-def query_audit_logs(
-    domain: str = "", actor: str = "", event_type: str = "", operation_id: str = "",
-    result: str = "", target_type: str = "", target_id: str = "", trace_id: str = "",
-    q: str = "", since: str = "", until: str = "", after_id: str = "", limit: int = 50,
-    admin: dict = Depends(require_admin),
-):
-    """审计流水查询（仅管理台）。时间窗 + 域/主体/事件/对象/trace 过滤 + id 键集分页。"""
-    try:
-        from src.domains.mgmt.audit.query import query as _query
-    except Exception:
-        raise HTTPException(status_code=503, detail={
-            "code": 503, "error_code": "AUDIT_UNAVAILABLE",
-            "message": "audit query unavailable (audit layer not installed)"})
-    from src.domains.mgmt.auth import audit as _audit
-
-    try:
-        with _audit.db_lock:
-            return _query(
-                _audit.db, limit=limit, after_id=after_id, since=since, until=until,
-                domain=domain, actor=actor, event_type=event_type,
-                operation_id=operation_id, result=result, target_type=target_type,
-                target_id=target_id, trace_id=trace_id, q=q,
-            )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "error_code": "INVALID_AUDIT_QUERY", "message": str(exc)})
-    except Exception as exc:
-        log.warning(f"admin audit query failed: {exc}")
-        raise HTTPException(status_code=503, detail={
-            "code": 503, "error_code": "AUDIT_QUERY_FAILED",
-            "message": "audit query failed"})
 
 
 # D109 平台对象式管理 API（与旧扁平 PUT /config 并存）

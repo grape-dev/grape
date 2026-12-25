@@ -144,5 +144,22 @@
   "ref_failed_refresh": "Operation failed, refreshing latest state",
   "refresh_failed": "Refresh failed, please reload the page",
   "save_timeout": "Save timed out, please reload to verify",
-  "create_timeout": "Create timed out, please reload to verify"
+  "create_timeout": "Create timed out, please reload to verify",
+  "pager": {
+    "nav": "Pagination",
+    "total": "Total:",
+    "size": "Items per page",
+    "prev": "Previous page",
+    "next": "Next page",
+    "goto": "Go to",
+    "goto_page": "Jump to page",
+    "unit": "page"
+  },
+  "agent_all": "All Agents",
+  "agent_desc_vod": "Requirement analysis, issue breakdown, development planning",
+  "agent_desc_issue": "Requirement breakdown, task planning, issue management",
+  "agent_desc_coding": "Code implementation, bug fixes, PR creation",
+  "agent_desc_qa": "Code review, testing, quality assurance",
+  "agent_desc_sre": "Deployment, monitoring, incident response",
+  "agent_desc_chat": "Conversations, knowledge capture, workflow control"
 }

@@ -29,7 +29,10 @@
     "update_skill": "上传更新",
     "confirm_update": "确认覆盖更新",
     "convert_to_user_desc": "复制为个人技能：源技能保留，个人技能单独一份，可继续编辑",
-    "convert_to_repo_desc": "复制为仓库技能：源技能保留，仓库技能单独一份，可继续编辑"
+    "convert_to_repo_desc": "复制为仓库技能：源技能保留，仓库技能单独一份，可继续编辑",
+    "edit_meta": "编辑信息",
+    "save": "保存",
+    "saving": "保存中..."
   },
   "update": {
     "title": "上传更新技能",
@@ -72,7 +75,11 @@
     "copy_to_user_failed_source_object_missing": "复制到个人技能失败，源技能包缺失（重新上传技能包后再试）",
     "copy_to_user_failed_upsert_failed": "复制到个人技能失败，技能登记写入失败，请稍后重试",
     "copy_to_user_failed_conflict": "复制到个人技能失败，个人技能里已有同名但内容不同的技能",
-    "copy_to_user_failed_unknown": "复制到个人技能失败，请稍后重试"
+    "copy_to_user_failed_unknown": "复制到个人技能失败，请稍后重试",
+    "comment_failed": "评论发表失败",
+    "upload_failed_plain": "上传失败",
+    "experience_started": "体验已启动",
+    "scene_applied": "Loop 已应用"
   },
   "empty": {
     "no_repo_selected": "未选择仓库，请先在仓库页面选择当前仓库。",
@@ -126,7 +133,8 @@
     "no_detail": "(无详细内容)",
     "no_sub_skill": "（无子技能）",
     "no_content": "(无内容)",
-    "reference_docs": "参考文档"
+    "reference_docs": "参考文档",
+    "view_skill_md": "查看 SKILL.md"
   },
   "label": {
     "reference_docs": "📎 参考文档"
@@ -564,5 +572,11 @@
   "loop_ai_timeout": "AI 生成超时，请稍后重试",
   "loop_ai_job_failed": "AI 作业创建失败，请稍后重试",
   "version_note_copied_from_repo": "从仓库技能复制",
-  "version_note_copied_from_user": "从个人技能复制"
+  "version_note_copied_from_user": "从个人技能复制",
+  "slot_steps": "使用方法",
+  "slot_nodes": "节点职责说明",
+  "default_user": "用户",
+  "scene_hw_hint": "华为云 Loop 需要 AK/SK 凭证。如已配置将自动填入，也可在此直接填写。",
+  "scene_line_error": "{{msg}}（第 {{line}} 行）",
+  "scene_adv_save_failed": "（高级选项保存失败）"
 }

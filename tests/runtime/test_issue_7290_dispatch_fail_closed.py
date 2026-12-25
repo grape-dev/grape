@@ -93,6 +93,27 @@ class TestBaseShaGate:
         assert res.get("status") == "ok", res
         assert enqueued == [1], "未声明基线的卡片不应被基线闸阻断"
 
+    def test_undeclared_branch_resolved_card_is_not_blocked(self, patch_dispatch):
+        enqueued = []
+        patch_dispatch(enqueued=enqueued)
+        from src.domains.runtime.engine.a2a_sha_authority import (
+            build_sha_authority_payload,
+        )
+
+        fields = build_sha_authority_payload(
+            "coding card", "", "gitcode:issue7290/nobase2", "coding",
+            capture_base=True, target_branch="",
+            open_pr_resolver=lambda repo_key, issue_number: {},
+            default_branch_resolver=lambda repo_key: "main")
+        assert fields["target_base_sha_error"] == "target_branch_unresolved"
+        payload = {"issue_number": "7290", **fields}
+        repo = _repo("nobase2")
+        seq = _seed_event(repo, payload=payload)
+
+        res = _dispatch(repo, seq, payload)
+        assert res.get("status") == "ok", res
+        assert enqueued == [1], "未声明基线的解析结果不应被基线闸阻断"
+
     def test_non_coding_agent_is_not_blocked_by_base_gate(self, patch_dispatch):
         """qa 等非建 PR 卡不因 base 解析失败被拦（避免误伤正常移交）。"""
         enqueued = []

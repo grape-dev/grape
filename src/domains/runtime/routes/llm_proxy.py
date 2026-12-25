@@ -17,7 +17,9 @@ from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
 import asyncio
+import hashlib
 import os
+import re
 import threading
 import queue
 import time
@@ -29,14 +31,175 @@ from starlette.background import BackgroundTask
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from src.kernel.config import log
+from src.kernel.config import env_int, log
 from src.domains.runtime.agents.sandbox.llm_broker import LLM_DOMAINS
+from src.domains.runtime.llm_broker_tokens import (
+    TokenError as _TicketTokenError,
+    TokenStoreError as _TicketTokenStoreError,
+)
+from src.domains.runtime.agents.sandbox.llm_cred_selector import cred_tag
+from src.domains.runtime.agents.sandbox.redact import mask_secret_value
+from src.domains.runtime.engine.log_redaction import log_redact_engine, redact_text
 
 # 契约 §2「白名单由控制面下发」的配置化起点：部署可追加（如自建网关域名）；
 # 测试回环用它注入本地桩域名。核心四域（llm_broker.LLM_DOMAINS）不可经此收窄。
 _EXTRA = (os.environ.get("GRAPE_LLM_PROXY_EXTRA_DOMAINS", "") or "")
 _ALLOWED_DOMAINS = frozenset(LLM_DOMAINS) | frozenset(
     d.strip() for d in _EXTRA.split(",") if d.strip())
+
+# ===== 路径白名单（random-token spec：非 LLM 接口一律拦截）=====
+# 原则：数据面只放行「沙箱 agent 调 LLM 必需」的端点；其余全部 404——
+# 防 agent（或其装载的包）拿真 key 探测 provider 的非 LLM 面：列 bucket、
+# 管账、读文件、看模型归属等。白名单按「前缀 + 方法」匹配，跨三家 provider：
+#   OpenAI：/chat/completions /responses /completions /embeddings /models
+#           /models/{id}（查模型详情）
+#   Anthropic：/v1/messages /v1/models /v1/models/{id} /v1/complete（legacy）
+# 说明：
+# - /models 系列=查询模型清单/详情，agent 选型需要；只读 GET；
+# - embeddings/completions 属 LLM 推理面（agent 生态常调），保留；
+# - files/uploads/batches/finetuning/admin/audit/vector_stores/containers 等
+#   平台管理面**不在此列** → 一律拦，provider 侧这些调用本就不该发生。
+# 命中判定用「剥掉 /v1 或 /vN 前缀后的端点段」，三家 URL 形态统一化。
+_LLM_API_ENDPOINTS = frozenset({
+    "chat/completions",
+    "responses",
+    "completions",
+    "embeddings",
+    "models",
+    "messages",                      # anthropic
+    "complete",                      # anthropic legacy
+})
+_LLM_API_PREFIXES = ("models/",)     # /models/{id}、/models/{id}/*——前缀族
+_LLM_API_GET_PREFIXES = ("responses/",)  # /responses/{id} 取回——只读前缀族
+_VERSION_SEG = ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8")
+
+
+def _collapse_duplicate_version_segments(segs: "list[str]") -> "list[str]":
+    """折叠连续同名版本段（/v1/v1/... → /v1/...）：客户端自行补 /v1 时
+    会叠在 broker base_url 已带的 /v1 之后，白名单与拼接层都须收敛。"""
+    out: "list[str]" = []
+    for s in segs:
+        if out and s in _VERSION_SEG and out[-1] == s:
+            continue
+        out.append(s)
+    return out
+
+
+def _safe_path_segments(path: str) -> "list[str] | None":
+    """单一来源在 llm_broker_settings.safe_path_segments（CS1-14：写入口与
+    转发判定共用一份，防止再漂移）；此处薄别名保留本模块既有调用点。"""
+    from src.domains.runtime.llm_broker_settings import safe_path_segments
+    return safe_path_segments(path)
+
+
+def _llm_api_endpoint_allowed(path: str, method: str,
+                             extra: "list | None" = None) -> bool:
+    """判定转发路径是否为 LLM 必需接口。path 已含 /v1 等版本段也可能不含。
+
+    只读端点（models/responses 查询）限 GET；推理端点 POST。其余一切 → False（404）。
+    extra：DB 白名单追加项 [(method, endpoint), ...]（spec §C4.5 演进项）——
+    写入与判定共用显式首段允许集 `extra_endpoint_allowed`，**不能收缩底座**：
+    底座命中即放行，底座未命中才查 extra。
+    """
+    segs = _safe_path_segments(path)
+    if segs is None:
+        return False
+    segs = _collapse_duplicate_version_segments(segs)
+    # 剥版本段（provider base_url 可能已带 /v1，path 里再出现一次）
+    if segs and segs[0] in _VERSION_SEG:
+        segs = segs[1:]
+    if not segs:
+        return False
+    seg = "/".join(segs)
+    if seg in _LLM_API_ENDPOINTS:
+        # responses：POST=创建/流式、GET=列表（取回 /responses/{id} 走前缀族）
+        if seg == "responses":
+            return method in ("GET", "POST")
+        # models 清单=只读；其余推理端点只收 POST
+        return method == "GET" if seg == "models" else method == "POST"
+    for pfx in _LLM_API_PREFIXES:
+        if seg.startswith(pfx):
+            # /models/{id} 及其子路径：只读
+            return method == "GET"
+    for pfx in _LLM_API_GET_PREFIXES:
+        if seg.startswith(pfx):
+            return method == "GET"
+    # DB 追加白名单（底座未命中才查；空=仅底座）
+    if extra:
+        from src.domains.runtime.llm_broker_settings import extra_endpoint_allowed
+        for m, e in extra:
+            e_norm = (e or "").strip("/") if isinstance(e, str) else ""
+            if (e_norm and (seg == e_norm or seg.startswith(e_norm + "/"))
+                    and method == m and extra_endpoint_allowed(m, e_norm)):
+                return True
+    return False
+
+
+# 每任务白名单快照（spec §C4.5：任务首请求时取一次，任务期内不重取——
+# 变更对新任务生效，进行中任务不中途变规则）。task_id → [(m, e), ...]；
+# 生命周期按任务快照 TTL 管理（不随单次响应/流结束清理）。
+_ENDPOINT_SNAPSHOT_TTL_S = env_int(
+    "GRAPE_LLM_PROXY_ENDPOINT_SNAPSHOT_TTL_S", 3900, minimum=60, maximum=86400)
+_TASK_ENDPOINTS: "dict[str, list]" = {}
+_TASK_ENDPOINTS_EXP: "dict[str, float]" = {}
+_TASK_ENDPOINTS_LOCK = threading.Lock()
+
+
+def _pin_task_endpoints(task_id: str, extra: list) -> list:
+    """钉住任务白名单快照（任务生命周期内复用；TTL 到期后重建）。"""
+    if not task_id:
+        return list(extra or [])
+    now = time.time()
+    with _TASK_ENDPOINTS_LOCK:
+        if task_id in _TASK_ENDPOINTS and _TASK_ENDPOINTS_EXP.get(task_id, 0) > now:
+            return _TASK_ENDPOINTS[task_id]
+        for t, exp in list(_TASK_ENDPOINTS_EXP.items()):
+            if exp <= now:
+                _TASK_ENDPOINTS.pop(t, None)
+                _TASK_ENDPOINTS_EXP.pop(t, None)
+        val = list(extra or [])
+        _TASK_ENDPOINTS[task_id] = val
+        _TASK_ENDPOINTS_EXP[task_id] = now + _ENDPOINT_SNAPSHOT_TTL_S
+        return val
+
+
+async def _task_endpoint_extra(task_id: str) -> list:
+    """该任务的 DB 追加白名单（快照语义，spec §C4.5）。
+
+    embedded：任务首请求时随 settings 一次读取（settings 本身有 5s TTL 缓存，
+    此处再按任务钉住）；external：随 /resolve-token 响应下发（控制面带出，
+    见 _resolve_token_via_control_plane），数据面不读设置 DB。
+    快照按任务 TTL 保留；命中期内不刷新（任务期内规则不变，spec §C4.5），
+    过期后首个请求重建（embedded 重读 settings，external 重走 resolve）。
+    不随顺序请求/流结束清理。
+    """
+    now = time.time()
+    with _TASK_ENDPOINTS_LOCK:
+        if task_id in _TASK_ENDPOINTS:
+            if _TASK_ENDPOINTS_EXP.get(task_id, 0) > now:
+                return _TASK_ENDPOINTS[task_id]
+            _TASK_ENDPOINTS.pop(task_id, None)
+            _TASK_ENDPOINTS_EXP.pop(task_id, None)
+    if _dataplane_is_external():
+        log.warning(f"llm-proxy: external endpoint snapshot missing task={task_id}, "
+                    f"code floor only")
+        return []
+    from src.domains.runtime import llm_broker_settings as _s
+    try:
+        extra = await asyncio.to_thread(
+            lambda: _s.allowed_endpoints_list(_s.get_settings()))
+    except Exception as e:
+        log.warning(f"llm-proxy: endpoint extra read failed, code floor only: {e}")
+        extra = []
+    return _pin_task_endpoints(task_id, extra)
+
+
+def _release_task_endpoints(task_id: str) -> None:
+    with _TASK_ENDPOINTS_LOCK:
+        _TASK_ENDPOINTS.pop(task_id, None)
+        _TASK_ENDPOINTS_EXP.pop(task_id, None)
+
+
 from src.domains.runtime.agents.sandbox.token import (
     TokenError,
     TokenExpiredError,
@@ -100,14 +263,13 @@ def _bearer_token(request: Request) -> str:
 
 
 def _resolve_task_llm(task_id: str) -> dict:
-    """token→task→user 凭据解析。形态分叉（契约 §6）：
+    """token→task→user 凭据解析（embedded 形态：DB 直查，单机零新依赖）。
 
-    - embedded（默认）：DB 直查（单机形态零新依赖）——原有路径；
-    - external：控制面拉取 /api/runtime/llm-broker/resolve（数据面零 DB），
-      带 TTL 缓存（缓存 TTL=GRAPE_LLM_BROKER_CACHE_TTL，默认 60s——吊销/凭据
-      变更延迟有界）。
+    external 形态不走这里：数据面凭据经控制面 /resolve-token 一次往返取得
+    （见 _resolve_token_via_control_plane），零 DB。
 
     返回含 _LLM_API_KEY/_LLM_BASE_URL 的 env dict；失败返回 {"error": ...}。
+    成功时额外带 llm_cred_meta（凭据归属，仅日志归因用，不进沙箱）。
     """
     from src.domains.runtime.routes.runtime import _assemble_llm_credentials, _runtime_cursor
     with _runtime_cursor() as c:
@@ -117,10 +279,57 @@ def _resolve_task_llm(task_id: str) -> dict:
         return {"error": f"task {task_id} not found"}
     user_id, task_repo_key = row[0] or 0, row[1] or ""
     env: dict = {}
-    payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key)
+    _meta: dict = {}
+    payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key, meta=_meta)
     if payload:  # llm_cred_missing / env_error
         return {"error": str(payload.get("llm_cred_hint") or payload.get("error_code") or "llm credential unavailable")}
+    if _meta:
+        env["llm_cred_meta"] = _meta
     return env
+
+
+def _key_fp(real_key: str) -> str:
+    """真实 key 指纹（前 8 位 hex，与 broker_ctrl_audit.fingerprint_key 同口径）。"""
+    if not real_key:
+        return ""
+    return hashlib.sha256(real_key.encode()).hexdigest()[:8]
+
+
+_ERR_BODY_MAX = 300
+# 来源：运维约定——单行日志摘要预算（task_logs 同口径），超长截断保 tail 可读
+_ERR_BODY_RAW_MAX = 4000
+# 来源：运维约定——错误体原文上限（RedactEngine 全量处理前的采样窗）
+# 无前缀长随机串兜底（规则表未覆盖的形态）：40+ 位字母数字/._- 连续串按长度保留掩码
+# 40 来源：厂商文档——OpenAI/Antropic key 明文长度下界（sk- 前缀 + 32+ 位随机段）
+_BARE_TOKEN_MIN_LEN = 40
+_BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-\.]{%d,}" % _BARE_TOKEN_MIN_LEN)
+
+
+def _sanitize_upstream_body(content: bytes, real_key: str = "") -> str:
+    """上游错误体 → 单行摘要（打码 + 截断），只进日志、不回给调用方。
+
+    打码规则表单一来源：复用 ``sandbox.redact.RedactEngine``（同 task_logs /
+    service / payload_guard），并把本次真实 key 作为精确值优先消耗——上游无论
+    以什么形态回显 key 都会被掩码；规则表外再叠一层无前缀长随机串兜底。
+    """
+    try:
+        text = content.decode("utf-8", "replace")
+    except Exception:
+        return ""
+    text = " ".join(text.split())
+    if len(text) > _ERR_BODY_RAW_MAX:
+        text = text[:_ERR_BODY_RAW_MAX]
+    try:
+        text = redact_text(text, log_redact_engine([real_key] if real_key else None))
+    except Exception as _re:  # noqa: BLE001 — 脱敏链异常不得让错误日志本身炸掉
+        # 保守兜底（CS3-01）：脱敏失败时整段丢弃，绝不输出未脱敏原文——
+        # 规则表外的短/特殊形态真 key 可能藏在里面；丢弃比带 key 进日志安全。
+        log.warning(f"llm-proxy: upstream body redact failed, body dropped: {_re}")
+        return "[redact-unavailable: body dropped]"
+    text = _BARE_TOKEN_RE.sub(lambda m: mask_secret_value(m.group(0)), text)
+    if len(text) > _ERR_BODY_MAX:
+        text = text[:_ERR_BODY_MAX] + "..."
+    return text
 
 
 # ===== external 形态：控制面拉取 + TTL 缓存（契约 §6 数据面零 DB）=====
@@ -134,7 +343,27 @@ def _dataplane_is_external() -> bool:
 
 _CTRL_CACHE: "OrderedDict[str, tuple[float, dict, str]]" = OrderedDict()
 _CTRL_CACHE_TTL = float(os.environ.get("GRAPE_LLM_BROKER_CACHE_TTL", "60"))
-# ↑ 语义来源：吊销/凭据变更感知上界（见 _resolve_task_llm_via_control_plane docstring）
+# ↑ 语义来源：吊销/凭据变更感知上界（见 _resolve_token_via_control_plane docstring）
+_NODE_RETIRED = False
+_NODE_RETIRED_REASON = ""
+
+
+def _retire_dataplane_node(reason: str = "") -> None:
+    """节点凭据被控制面拒绝（吊销/指纹不符）：清凭据缓存并停止继续转发。"""
+    global _NODE_RETIRED, _NODE_RETIRED_REASON
+    _NODE_RETIRED = True
+    _NODE_RETIRED_REASON = str(reason or "node credential rejected")
+    _CTRL_CACHE.clear()
+    log.warning(f"llm-proxy: dataplane node retired — {_NODE_RETIRED_REASON}")
+
+
+def _reinstate_dataplane_node() -> None:
+    """心跳/自报恢复通过：解除退役态（管理员恢复节点或采纳新指纹后自愈）。"""
+    global _NODE_RETIRED, _NODE_RETIRED_REASON
+    if _NODE_RETIRED:
+        log.info("llm-proxy: dataplane node reinstated after control-plane acceptance")
+    _NODE_RETIRED = False
+    _NODE_RETIRED_REASON = ""
 # 缓存上限：`_CTRL_CACHE` 存的是**真实 key 明文副本**，只增不删 = 按任务数累积凭据
 # 驻留 + 内存增长（spec §5.3 加固清单）。超上限淘汰最旧，且插入时清过期项。
 _CTRL_CACHE_MAX = int(os.environ.get("GRAPE_LLM_BROKER_CACHE_MAX", "1024") or 1024)
@@ -159,69 +388,77 @@ def _cache_put(task_id: str, value: dict, ticket_fp: str = "") -> None:
         _CTRL_CACHE.popitem(last=False)
 
 
-async def _resolve_task_llm_via_control_plane(task_id: str) -> dict:
-    """external 数据面凭据/吊销拉取（零 DB）：控制面 /resolve + 本地 TTL 缓存。
+async def _resolve_token_via_control_plane(token: str) -> dict:
+    """external 数据面随机串验票+换 key（零 DB）：控制面 /resolve-token + TTL 缓存。
 
-    命中判据只有 TTL：ctrl 票是一次性的（控制面 _mark_used 拒重放），每张票
-    指纹天然互异，拿「新签一张票的指纹」当命中条件恒为假——缓存会退化成每
-    请求都打控制面。吊销/凭据变更的感知上界因此就是缓存 TTL（60s 默认），
-    这是有意暴露的窗口，不是缺陷：要收紧就调小 GRAPE_LLM_BROKER_CACHE_TTL。
-    存储条目仍带「实际发出的那张票」的指纹（诊断用，并对 401/403 显式失效）。
+    一次往返同时完成「验票（返回 task_id）」与「凭据解析（真 key）」；结果按
+    票据哈希入 _CTRL_CACHE 供同票后续请求命中（命中判据=TTL；TTL 上界=有意
+    暴露的吊销/凭据变更窗口；401/403 即时清缓存）。本函数直接返回本次请求
+    所需凭据，不再有第二段 /resolve 往返。
     """
+    if _NODE_RETIRED:
+        return {"error": f"dataplane node retired: {_NODE_RETIRED_REASON or 'credential rejected'}",
+                "error_code": "NODE_RETIRED", "status": 401}
     now = time.time()
-    hit = _CTRL_CACHE.get(task_id)
+    th = hashlib.sha256(token.encode()).hexdigest()
+    hit = _CTRL_CACHE.get(th)
     if hit and now - hit[0] < _CTRL_CACHE_TTL and "error" not in hit[1]:
+        _pin_task_endpoints(hit[1].get("task_id") or "",
+                            hit[1].get("_allowed_endpoints") or [])
         return hit[1]
-    from src.domains.runtime.routes.llm_broker_control import (
-        _ticket_fp,
-        issue_ctrl_ticket,
-    )
     ctrl_base = (os.environ.get("GRAPE_LLM_BROKER_CONTROL_URL", "") or "").strip()
     if not ctrl_base:
         log.error("llm-proxy: external mode but GRAPE_LLM_BROKER_CONTROL_URL unset")
         return {"error": "control-plane url not configured", "status": 503}
-    # 异步客户端：这个调用在事件循环里执行，同步客户端会把整个进程的并发流
-    # 卡在一次控制面往返上（timeout 10s = 全体请求停摆 10s）。
     try:
-        _ticket = issue_ctrl_ticket(task_id)
-    except RuntimeError as e:
-        # 签名密钥配置错误（生产判据下缺/弱密钥）不是上游不可达：
-        # 按配置故障 503 返回可操作提示，不能让它穿成 500。
-        log.error(f"llm-proxy: control-plane ticket issue failed task={task_id}: {e}")
-        return {"error": "control-plane ticket unavailable: configure "
-                         "security.json llm_broker.secret_keys (kid_current) or "
-                         "GRAPE_LLM_TOKEN_SECRET (>=32 chars, distinct from JWT_SECRET)",
-                "status": 503}
-    try:
+        # 票据走 POST body（CS2-05：不透明随机串即钥匙，进 URL query 会被
+        # 控制面访问日志/中间代理记录明文；Authorization 头已被节点 Bearer 占用）
         async with httpx.AsyncClient(timeout=10.0) as _client:  # <undecided: 需控制面 resolve p95 往返实测>
-            _resp = await _client.get(
-                f"{ctrl_base.rstrip('/')}/api/runtime/llm-broker/resolve",
-                params={"task_id": task_id},
-                headers={"Authorization": f"Bearer {_ticket}",
-                         **_broker_node_header()},
-            )
+            _resp = await _client.post(
+                f"{ctrl_base.rstrip('/')}/api/runtime/llm-broker/resolve-token",
+                json={"token": token},
+                headers={**_node_auth_headers()})
+        if _resp.status_code in (401, 403):
+            # 节点凭据被拒（吊销/指纹不符）：整批缓存失效，避免 TTL 内旧凭据继续放行
+            _CTRL_CACHE.clear()
+            return {"error": f"token rejected ({_resp.status_code})",
+                    "error_code": "NODE_AUTH_FAILED",
+                    "status": _resp.status_code}
         if _resp.status_code != 200:
-            # 鉴权失败必须原样透传（401 票无效 / 403 对象不符），不能一律包成 502——
-            # 否则运维看到「上游不可达」会去查上游，而真正原因是票（spec §5.3 P0.5-3）。
-            # 票被拒=信任链换新，旧缓存立即失效（否则 60s 内持续 401 还带旧凭据）。
-            if _resp.status_code in (401, 403):
-                _CTRL_CACHE.pop(task_id, None)
-            return {"error": f"control-plane resolve http {_resp.status_code}",
-                    "status": _resp.status_code if _resp.status_code in (401, 403) else 502}
+            return {"error": f"control-plane resolve-token http {_resp.status_code}",
+                    "status": 502}
         data = _resp.json()
     except Exception as e:
-        log.warning(f"llm-proxy control-plane resolve failed: {e}")
+        log.warning(f"llm-proxy control-plane resolve-token failed: {e}")
         return {"error": "control-plane unreachable", "status": 502}
     if not data.get("ok"):
-        # 吊销/凭据失败不缓存（重试即新判）——只缓存成功结果
-        return {"error": str(data.get("reason") or "resolve rejected"), "status": 502}
-    out = {"_LLM_API_KEY": data.get("_LLM_API_KEY", ""),
-           "_LLM_BASE_URL": data.get("_LLM_BASE_URL", "")}
-    _cache_put(task_id, out, _ticket_fp(_ticket))
+        # 吊销/凭据失败不缓存（重试即新判）
+        _code = str(data.get("error_code") or "")
+        _revoked = bool(data.get("revoked"))
+        _reason = str(data.get("reason") or "resolve rejected")
+        _auth_codes = {"TOKEN_EXPIRED", "TOKEN_INVALID", "TOKEN_UNKNOWN",
+                       "TASK_REVOKED", "TASK_NOT_FOUND"}
+        _status = 401 if (_revoked or _code in _auth_codes
+                          or _reason == "token expired") else 502
+        return {"error": _reason, "revoked": _revoked, "error_code": _code,
+                "status": _status}
+    try:
+        _ae = data.get("allowed_endpoints") or []
+        extra = [(str(m).upper(), str(e).strip("/")) for m, e in _ae]
+    except Exception:
+        extra = []
+    out = {"task_id": data.get("task_id", ""),
+           "_LLM_API_KEY": data.get("_LLM_API_KEY", ""),
+           "_LLM_BASE_URL": data.get("_LLM_BASE_URL", ""),
+           "llm_cred_meta": data.get("llm_cred_meta") or {},
+           "_allowed_endpoints": extra}
+    _cache_put(th, out, th[:16])
+    # DB 追加白名单快照钉任务（spec §C4.5）：控制面随凭据下发，任务期内不重取
+    _pin_task_endpoints(out["task_id"], extra)
     return out
 
 
-# ===== 契约 §7 v1：数据面 meter（2026-12-06）=====
+# ===== 契约 §7 v1：数据面 meter（2026-12-06）=====#
 # 网络事实采样：domain/status/upstream_ms/stream_bytes/client_aborted。
 # 观测数据非关键路径——采集与投递的一切异常只记日志，绝不影响转发。
 _USAGE_BATCH = int(os.environ.get("GRAPE_LLM_BROKER_USAGE_BATCH", "20") or 20)
@@ -344,10 +581,9 @@ def _meter_deliver(task_id: str, events) -> int:
             if not ctrl:
                 log.warning(f"llm-proxy meter: no control URL, dropped {len(events)} events")
                 return 0
-            from src.domains.runtime.routes.llm_broker_control import issue_ctrl_ticket
+            # 节点凭据鉴权（spec §C2；ctr1 票已退役）
             r = _hx.post(f"{ctrl}/api/runtime/llm-broker/usage", timeout=10,  # <undecided: 同上>
-                         headers={"Authorization": f"Bearer {issue_ctrl_ticket(task_id)}",
-                                  **_broker_node_header()},
+                         headers={**_node_auth_headers()},
                          json={"task_id": task_id, "events": events})
             if r.status_code != 200:
                 log.warning(f"llm-proxy meter flush rejected: {r.status_code} "
@@ -426,6 +662,29 @@ def _broker_node_header() -> dict:
     return {"X-Broker-Node": node} if node else {}
 
 
+def _node_auth_headers() -> dict:
+    """节点通道凭据头（spec §C2）：数据面进程调控制面 /resolve-token 时带上。
+
+    来源=进程 env（`/etc/grape/llm_broker.env` 600 文件注入）：node_id、
+    show-once secret、机器指纹（sha256(/etc/machine-id)，由 compute_fingerprint
+    算或 env 直给）。三项任缺→只带审计头（迁移期：控制面 /resolve 旧票通道
+    仍可用；/resolve-token 会拒——fail-closed 让漏配在部署时暴露，不静默）。
+    """
+    h = _broker_node_header()
+    node_id = (os.environ.get("GRAPE_BROKER_NODE_ID", "") or "").strip()
+    secret = (os.environ.get("GRAPE_BROKER_NODE_SECRET", "") or "").strip()
+    if node_id and secret:
+        h["X-Broker-Node-Id"] = node_id
+        h["Authorization"] = f"Bearer {secret}"
+        fp = (os.environ.get("GRAPE_BROKER_NODE_FINGERPRINT", "") or "").strip()
+        if not fp:
+            from src.domains.runtime import llm_broker_nodes as _nodes
+            fp = _nodes.compute_fingerprint()
+        if fp:
+            h["X-Broker-Node-Fp"] = fp
+    return h
+
+
 def _upstream_base_override() -> str:
     """测试用的上游基址覆盖（生产为空）。
 
@@ -443,11 +702,39 @@ def _upstream_base_override() -> str:
     return ""
 
 
+def _join_upstream_url(base: str, path: str) -> str:
+    """转发 URL 拼接：base（凭据 base_url，可能带 /v1）+ path（沙箱原始 path，可能也带 v1/）。
+
+    base 尾部版本段与 path 头部版本段同名时只保留 base 的那份——OpenAI 系
+    客户端发 /v1/models、凭据 base_url 又填 https://host/v1，直拼会变成
+    /v1/v1/models（实测 opengw 凭据 301）。base 不带版本段时 path 原样保留
+    （那 v1 是唯一版本来源，剥了就 404）。
+    """
+    _b = base.rstrip("/")
+    segs = _safe_path_segments(path)
+    if segs is None:
+        raise ValueError("unsafe upstream path")
+    segs = _collapse_duplicate_version_segments(segs)
+    _parts = urlparse(_b)
+    _bp = _parts.path.rstrip("/")
+    if _bp:
+        _base_segs = _collapse_duplicate_version_segments(_bp.lstrip("/").split("/"))
+        _bp = "/" + "/".join(_base_segs) if _base_segs else ""
+        _b = f"{_parts.scheme}://{_parts.netloc}{_bp}" if _parts.scheme else _b
+    if _bp and segs[0] in _VERSION_SEG and _bp.rsplit("/", 1)[-1] == segs[0]:
+        segs = segs[1:]
+    if not segs:
+        raise ValueError("empty upstream path")
+    return f"{_b}/" + "/".join(segs)
+
+
 async def _stream_upstream(request: Request, domain: str, path: str,
                            real_key: str, task_id: str = "",
-                           upstream_base: str = "") -> StreamingResponse | JSONResponse:
+                           upstream_base: str = "",
+                           cred: str = "", model: str = "") -> StreamingResponse | JSONResponse:
     """domain 仅供 meter 归因；转发地址 = upstream_base（凭据的 base_url）+ path。
 
+    cred/model 仅用于成功后失败时的上游错误行归因（成功转发不落日志）。
     测试回环可经 _upstream_base_override 把上游指到本地桩（需显式开关，
     见其注释）；生产 upstream_base 即凭据真实 base_url。
     """
@@ -459,7 +746,7 @@ async def _stream_upstream(request: Request, domain: str, path: str,
         _base = _base_override + _bp
     else:
         _base = upstream_base
-    url = f"{_base.rstrip('/')}/{path}"
+    url = _join_upstream_url(_base, path)
     if request.url.query:
         url += f"?{request.url.query}"
     headers = {
@@ -509,6 +796,14 @@ async def _stream_upstream(request: Request, domain: str, path: str,
         content = await upstream.aread()
         await upstream.aclose()
         await client.aclose()
+        # 上游回绝必须落日志：只打进 meter 时主控侧看不到 body（「api key not
+        # found」这类上游原文只有沙箱里的引擎看得到），排障会被迫去猜「票错还是
+        # key 错」——这里带 key 指纹 + 打码后的 body 摘要，一次定位到失效凭据。
+        log.warning(
+            f"llm-proxy upstream error: task={task_id} cred={cred or 'unknown'} "
+            f"model={model} domain={domain} upstream={upstream.status_code} "
+            f"ms={_up_ms} bytes={len(content)} key_fp={_key_fp(real_key)} "
+            f"body={_sanitize_upstream_body(content, real_key)!r}")
         _meter_emit(task_id, {"seq": _meter_next_seq(), "domain": domain, "method": request.method,
                               "status": upstream.status_code, "upstream_ms": _up_ms,
                               "stream_bytes": len(content), "client_aborted": 0, "ts": _now_iso()})
@@ -599,45 +894,73 @@ async def llm_proxy_forward(task_id: str, path: str, request: Request):
     """t1 制式：路径只带 task_id，上游域名/base_path 由凭据解析给出（真实 url 不进沙箱）。"""
     token = _bearer_token(request)
     if not token:
+        log.warning(f"llm-proxy reject: task={task_id} reason=missing_token "
+                    f"{request.method} /{path}")
         return JSONResponse(status_code=401, content={"detail": "missing bearer token"})
     if not _dataplane_process():
         # 严格形态：external 时 embedded 门不兜底（2026-12-13 真机静默走错门后定）
         try:
             from src.domains.runtime import llm_broker_settings as _lbs
-            _mode = str((_lbs.get_settings() or {}).get("mode") or "")
+            _lbs_settings = await asyncio.to_thread(_lbs.get_settings)
+            _mode = str((_lbs_settings or {}).get("mode") or "")
         except Exception as _e:  # noqa: BLE001 — 读不到形态时不得误伤 embedded 形态
             log.warning(f"llm-proxy wrong-door check skipped: settings read failed: {_e}")
             _mode = ""
         if _mode == "external":
             return _wrong_door_response(token, request)
+    _ext_env = None
     try:
         if _dataplane_is_external():
-            # external（契约 §6）：数据面零 DB——verify 只走本地段（格式/exp/HMAC）；
-            # 吊销权威在控制面 resolve（revoked 字段，_resolve_task_llm 拉取时判）。
-            from src.domains.runtime.agents.sandbox.token import _verify_local
-            ticket_task, _backend = _verify_local(token)
+            # external（零 DB，random-token spec §C S3）：控制面 /resolve-token
+            # 一次往返完成验票+凭据解析（节点凭据鉴权；ctr1 票已退役）。返回的
+            # task_id 与 URL 段的一致性由下方统一校验；凭据直接供本请求使用。
+            _tok = await _resolve_token_via_control_plane(token)
+            if _tok.get("error"):
+                _status = int(_tok.get("status") or 502)
+                _reason = "token_rejected" if _status in (401, 403) else "resolve_failed"
+                log.warning(f"llm-proxy reject: task={task_id} reason={_reason} "
+                            f"status={_status} code={_tok.get('error_code', '')} "
+                            f"detail={_tok['error']}")
+                _body = {"detail": _tok["error"]}
+                if _tok.get("error_code"):
+                    _body["error_code"] = _tok["error_code"]
+                return JSONResponse(status_code=_status, content=_body)
+            ticket_task, _backend = _tok.get("task_id", ""), "external"
+            _ext_env = _tok
         else:
-            ticket_task, _backend = verify_proxy_token(token)
-    except TokenExpiredError as e:
-        return JSONResponse(status_code=401, content={"detail": str(e)})
-    except TokenError as e:
-        return JSONResponse(status_code=401, content={"detail": str(e)})
-    except RuntimeError as e:
-        # external 分支直接调 _verify_local（未经 verify_proxy_token 包装）：
-        # _token_secret 的配置错误按 503 返回可操作提示，不能落成 500；embedded
-        # 仍由 verify_proxy_token 转 TokenError → 401（既有行为不变）。
-        log.error(f"llm-proxy: token secret unavailable task={task_id}: {e}")
+            # embedded：直接查本地映射表（随机串验票，HMAC 本地验签退役）
+            from src.domains.runtime import llm_broker_tokens
+            ticket_task, _backend = await asyncio.to_thread(
+                llm_broker_tokens.lookup_token, token)
+    except _TicketTokenStoreError as e:
+        # 查库故障（权限/连接）与非票据原因区分记日志便于排障；
+        # 对外只回固定文案（CS3-04：str(e) 可能带 DB 异常细节，不回给沙箱）。
+        log.error(f"llm-proxy: token lookup backend error task={task_id}: {e}")
+        _meter_inc("REQUESTS", "unresolved", "503")
         return JSONResponse(status_code=503, content={
-            "detail": "llm proxy token secret unavailable: configure "
-                      "security.json llm_broker.secret_keys (kid_current) or "
-                      "GRAPE_LLM_TOKEN_SECRET (>=32 chars, distinct from JWT_SECRET)",
-            "error_code": "LLM_TOKEN_SECRET_UNAVAILABLE"})
+            "detail": "token lookup failed (store unavailable)"})
+    except _TicketTokenError as e:
+        # 未命中/过期统一 401（fail-closed，绝不回退放行）
+        log.warning(f"llm-proxy reject: task={task_id} reason=token_miss detail={e}")
+        return JSONResponse(status_code=401, content={
+            "detail": "invalid or expired token"})
 
     # 路径里的 task_id 必须与票面一致：URL 段只是定位键，票才是信任来源
     if ticket_task != task_id:
+        log.warning(f"llm-proxy reject: task={task_id} reason=task_mismatch "
+                    f"ticket_task={ticket_task} {request.method} /{path}")
         return JSONResponse(status_code=403, content={
             "detail": "path task_id does not match ticket",
             "task_id": task_id})
+
+    # 路径白名单（random-token spec：非 LLM 接口一律拦截）——验票之后、并发
+    # 准入与上游请求之前：404 不消耗并发名额，也不把真 key 发往任何地方。
+    if not _llm_api_endpoint_allowed(path, request.method,
+                                    extra=await _task_endpoint_extra(task_id)):
+        log.warning(f"llm-proxy reject: task={task_id} reason=endpoint_not_allowed "
+                    f"{request.method} /{path}")
+        return JSONResponse(status_code=404, content={
+            "detail": "endpoint not allowed (LLM inference & model listing only)"})
 
     # 并发上限必须 try-acquire 原子完成（契约 §5 fast-fail）：先判后抢在洪峰下
     # 会放大量请求进 acquire 排队——fd/连接被占住，429 形同虚设。
@@ -648,6 +971,8 @@ async def llm_proxy_forward(task_id: str, path: str, request: Request):
     if _acq not in _done:
         _acq.cancel()
         _meter_inc("REQUESTS", "unresolved", "429")
+        log.info(f"llm-proxy reject: task={task_id} reason=global_concurrency_limit "
+                 f"limit={_MAX_CONCURRENT}")
         return JSONResponse(status_code=429, content={"detail": "llm proxy concurrency limit"})
     _gauge = _metrics()
     if _gauge is not None:
@@ -666,6 +991,8 @@ async def llm_proxy_forward(task_id: str, path: str, request: Request):
             except Exception:  # pragma: no cover
                 pass
         _SEMAPHORE.release()
+        log.info(f"llm-proxy reject: task={task_id} reason=task_concurrency_limit "
+                 f"limit={_PER_TASK_STREAMS}")
         return JSONResponse(status_code=429,
                             content={"detail": "too many concurrent streams for task",
                                      "task_id": task_id,
@@ -701,14 +1028,17 @@ async def llm_proxy_forward(task_id: str, path: str, request: Request):
 
     try:
         if _dataplane_is_external():
-            llm_env = await _resolve_task_llm_via_control_plane(task_id)
+            llm_env = _ext_env or {"error": "credential resolve unavailable"}
         else:
             # DB/凭据装配是同步调用；在同一事件循环上直接跑等于全体并发流停摆
             llm_env = await asyncio.to_thread(_resolve_task_llm, task_id)
         if "error" in llm_env:
             # 鉴权类失败原样透传（401/403），其余按 502（不让鉴权故障伪装成上游故障）
+            _st = int(llm_env.get("status", 502))
+            log.warning(f"llm-proxy reject: task={task_id} reason=credential_resolve_failed "
+                        f"status={_st} detail={llm_env['error']}")
             return _with_release(JSONResponse(
-                status_code=int(llm_env.get("status", 502)),
+                status_code=_st,
                 content={"detail": llm_env["error"]}))
         real_key = llm_env.get("_LLM_API_KEY", "")
         real_base = (llm_env.get("_LLM_BASE_URL") or "").strip()
@@ -721,17 +1051,26 @@ async def llm_proxy_forward(task_id: str, path: str, request: Request):
             # 凭据可能只写 host(/path)，补 scheme 后同值既取域又作转发基址
             upstream_base = real_base if "//" in real_base else "https://" + real_base
             domain = urlparse(upstream_base).hostname or ""
+        _cred = cred_tag(llm_env.get("llm_cred_meta"))
+        _model = str((llm_env.get("llm_cred_meta") or {}).get("model")
+                     or llm_env.get("_LLM_MODEL") or "")
+        _fp = _key_fp(real_key)
         if domain not in _ALLOWED_DOMAINS:
+            log.warning(f"llm-proxy reject: task={task_id} reason=domain_blocked "
+                        f"domain={domain} cred={_cred} model={_model} key_fp={_fp}")
             return _with_release(JSONResponse(
                 status_code=403,
                 content={"detail": f"domain {domain} not allowed"}))
         if not real_key:
+            log.warning(f"llm-proxy reject: task={task_id} reason=no_credential "
+                        f"domain={domain} cred={_cred} model={_model}")
             return _with_release(JSONResponse(
                 status_code=502, content={"detail": "no llm credential for task"}))
-        log.info(f"llm-proxy: task={task_id} domain={domain} {request.method} /{path}")
+        # 成功转发不落日志（每请求一条会随消息轮次刷屏）；只有上游回绝、proxy 自拒
+        # 才留痕——失败日志带 cred/model/key_fp/body 摘要，一次定位到失效凭据。
         return _with_release(await _stream_upstream(
             request, domain, path, real_key, task_id=task_id,
-            upstream_base=upstream_base))
+            upstream_base=upstream_base, cred=_cred, model=_model))
     except BaseException:
         _release_slot()
         raise

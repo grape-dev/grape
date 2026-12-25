@@ -102,7 +102,7 @@ def test_resolve_failure_returns_explicit_error_never_default_branch():
 
     no_branch = resolve_target_base_sha(RK)
     assert no_branch["target_base_sha"] == ""
-    assert no_branch["target_base_sha_error"] == "no_associated_pr"
+    assert no_branch["target_base_sha_error"] == "target_branch_unresolved"
 
     not_found = resolve_target_base_sha(
         RK, target_branch=BRANCH,

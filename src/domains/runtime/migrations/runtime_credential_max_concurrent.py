@@ -1,4 +1,4 @@
-"""runtime_credentials 的 worker 总并发上限列（迁移 202612210004）。
+"""runtime_credentials 的 worker 总并发上限列（迁移 202612240011）。
 
 Issue #6734：引擎维度并发上限已由 ``agent_runtimes.max_concurrent`` 提供，但一个
 worker（凭据）可托管多个引擎，合计并发不受 worker 维度约束，容易耗尽内存 OOM。
@@ -63,12 +63,12 @@ def verify_runtime_credential_max_concurrent(conn=None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in _columns_of(c)]
     if missing:
         raise RuntimeError(
-            f"202612210004 post_check 未收敛：{TABLE} 缺列 {missing}"
+            f"202612240011 post_check 未收敛：{TABLE} 缺列 {missing}"
             f"（不盖章，下次启动重试）")
 
 
 MIGRATION = {
-    "version": "202612210004",
+    "version": "202612240011",
     "name": "issue6734-runtime-credential-max-concurrent",
     "kind": "safe",
     "fn": add_runtime_credential_max_concurrent,

@@ -25,7 +25,7 @@
             <span v-if="appliedWorkerQ" class="gw-filter-chip">{{ tr('filter_search_chip', { q: appliedWorkerQ }) }}</span>
             <button class="gw-clear-filters" @click="clearWorkerFilters">{{ tr('clear_all') }}</button>
           </div>
-          <div v-if="loadError && !loading" class="gw-error-state" role="alert" data-testid="workers-error">
+          <div v-if="loadError && !loading && !authError" class="gw-error-state" role="alert" data-testid="workers-error">
             <b>{{ tr('list_error_title') }}</b>
             <p>{{ loadError }}</p>
             <button class="btn btn-o btn-sm" @click="retryList">{{ tr('retry') }}</button>
@@ -50,7 +50,7 @@
             </div>
           </div>
           </div>
-          <div v-if="!loadError && !loading && !filteredWorkers.length" class="gw-empty">
+          <div v-if="!loadError && !authError && !loading && !filteredWorkers.length" class="gw-empty">
             <b>{{ tr((appliedWorkerQ || workerFilters.length) ? 'empty_worker_filter' : 'empty_worker') }}</b>
             <p>{{ tr((appliedWorkerQ || workerFilters.length) ? 'empty_worker_filter_hint' : 'empty_worker_hint') }}</p>
           </div>
@@ -62,6 +62,7 @@ import WorkerTable from '../WorkerTable.vue'
 defineProps([
   'appliedWorkerQ',
   'applyWorkerSearch',
+  'authError',
   'busy',
   'clearWorkerFilters',
   'filteredWorkers',

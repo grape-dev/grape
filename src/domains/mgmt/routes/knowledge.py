@@ -16,6 +16,7 @@ from src.api.deps import (get_current_user_or_api_key, require_knowledge_entry_w
                           require_no_session_token)
 from src.domains.mgmt.knowledge import read_entry_content
 from src.domains.mgmt.auth.audit import log_audit
+from src.kernel.agent_roles import ROLES, role_to_legacy
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.localfs import write_text as _atomic_write
 from src.kernel.time_utils import normalize_event_time
@@ -338,7 +339,7 @@ def _format_content_limit(limit_bytes: int) -> str:
     return f"{max(1, limit_bytes // 1024)}KB"
 
 
-VALID_AGENT_TYPES = {'vod', 'issue', 'coding', 'qa', 'sre', 'chat'}
+VALID_AGENT_TYPES = set(role_to_legacy(r) for r in ROLES) | {"chat"}
 
 # name 是展示名，不强制唯一——用 id 做唯一标识
 # 如需重名警告，前端可查列表对比提示，后端不拦截

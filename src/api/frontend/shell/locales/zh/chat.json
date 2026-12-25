@@ -290,6 +290,9 @@
   "file_unnamed": "文件",
   "analyze_files_prompt": "请帮我分析这些文件",
   "analyze_images_prompt": "请帮我分析这些图片",
+"direct": "直连",
+  "request_failed": "请求失败",
+  "image_fallback": "图片",
   "chat_unavailable_guide": "Chat 当前不可用。若这是待澄清的 Issue 任务，可直接在任务会话中回复，或前往[任务中心](#tasks)继续。",
   "chat_unavailable_guide_issue_label": "Issue #{{number}}",
   "clarified_sent": "已作为澄清答复发送，Issue 已恢复处理。"

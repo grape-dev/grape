@@ -16,6 +16,7 @@ from datetime import datetime, timezone, timedelta
 
 from src.domains.insight.observability.bounded_writer import BoundedRowWriter
 from src.domains.insight.track import ddl, privacy
+from src.kernel.agent_roles import _ROLE_ALIASES, role_to_legacy
 from src.kernel.config import log
 from src.kernel.db_registry import cursor_for
 
@@ -57,11 +58,7 @@ _cache_lock = threading.Lock()
 
 #: 场景节点原始标识 → 标准枚举；未命中归 other
 _NODE_KIND_ALIASES = {
-    "vod": "vod", "sync": "vod",
-    "issue": "issue", "plan": "issue",
-    "coding": "coding", "code": "coding",
-    "qa": "qa", "test": "qa", "qa_gate": "qa",
-    "sre": "sre", "deploy": "sre", "release": "sre",
+    alias: role_to_legacy(role) for alias, role in _ROLE_ALIASES.items()
 }
 
 #: 换码失败计数（health 暴露；写失败不能只吞在日志里）

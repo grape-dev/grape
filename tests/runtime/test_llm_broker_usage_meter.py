@@ -4,7 +4,7 @@
 - 采集语义：转发（4xx/成功流/上游不可达）各路径都产生 UsageEvent 且字段正确
   （domain/status/upstream_ms/stream_bytes/seq 单调）；
 - flush 双档：embedded 走 insight public 跨域（进程内直调 record_broker_usage），
-  external 打控制面 /usage 端点（ctr1 票）；批量阈值触发；
+  external 打控制面 /usage 端点（节点凭据鉴权）；批量阈值触发；
 - 失败语义：flush 失败丢弃计数不上抛（观测数据不拖垮转发/不堆积无界内存）；
 - 定时兜底：单事件低流量也必须在 _USAGE_FLUSH_S 后落库（真库冒烟实测缺陷）；
 - 落库幂等：dedup_key={task_id}:b{seq}，重复 flush 同批不翻倍。
@@ -142,9 +142,12 @@ def test_flush_embedded_calls_public_record(monkeypatch):
 
 
 def test_flush_external_posts_to_control_plane(monkeypatch):
-    """external flush → POST /api/runtime/llm-broker/usage（ctr1 票头）。"""
+    """external flush → POST /api/runtime/llm-broker/usage（节点凭据头）。"""
     monkeypatch.setattr(llm_proxy, "_dataplane_is_external", lambda: True)
     monkeypatch.setenv("GRAPE_LLM_BROKER_CONTROL_URL", "http://ctrl-test")
+    monkeypatch.setenv("GRAPE_BROKER_NODE_ID", "node-1")
+    monkeypatch.setenv("GRAPE_BROKER_NODE_SECRET", "node-secret-xyz")
+    monkeypatch.setenv("GRAPE_BROKER_NODE_FINGERPRINT", "fp" * 32)
     sent = {}
 
     class _Resp:
@@ -158,11 +161,11 @@ def test_flush_external_posts_to_control_plane(monkeypatch):
 
     import httpx as _hx
     monkeypatch.setattr(_hx, "post", fake_post)
-    from src.domains.runtime.routes import llm_broker_control
-    monkeypatch.setattr(llm_broker_control, "issue_ctrl_ticket", lambda task_id: "ctr1.1.x")
     assert llm_proxy._meter_deliver("t_m4", [{"seq": 1}]) == 1
     assert sent["url"].endswith("/api/runtime/llm-broker/usage")
-    assert sent["headers"]["Authorization"] == "Bearer ctr1.1.x"
+    assert sent["headers"]["Authorization"] == "Bearer node-secret-xyz"
+    assert sent["headers"]["X-Broker-Node-Id"] == "node-1"
+    assert sent["headers"]["X-Broker-Node-Fp"] == "fp" * 32
     assert sent["json"]["task_id"] == "t_m4"
 
 
@@ -176,49 +179,38 @@ def test_flush_external_no_control_url_drops(monkeypatch):
 # ===== 控制面端点鉴权与落库 =====
 
 async def test_ctrl_usage_endpoint_auth_and_write(monkeypatch):
-    """/usage：无票 401；好票落 record_broker_usage（经 insight public 跨域）。"""
+    """/usage：无节点凭据 401；有效节点凭据落 record_broker_usage（经 insight public）。"""
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
     from src.domains.runtime.routes import llm_broker_control as ctl
     import src.domains.insight.public as insight_pub
 
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "meter-secret")
     app = FastAPI()
     app.include_router(ctl.control_router)
+    nh = {"X-Broker-Node-Id": "node-1", "Authorization": "Bearer node-secret-xyz"}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
         r = await c.post("/api/runtime/llm-broker/usage", json={"task_id": "t", "events": []})
-        assert r.status_code == 401, "无票拒"
+        assert r.status_code == 401, "无节点凭据拒"
 
         got = {}
         monkeypatch.setattr(insight_pub, "record_broker_usage",
                             lambda task, events: got.update(task=task, n=len(events)) or 2)
-        # 2026-12-09 加固：票绑 task + 一次性——每次上报都要现签一张
-        ticket = ctl.issue_ctrl_ticket("t_m6")
+        import src.domains.runtime.llm_broker_nodes as _nodes
+        monkeypatch.setattr(_nodes, "require_node_auth", lambda nid, sec, fp="": (True, ""))
+
         r = await c.post("/api/runtime/llm-broker/usage",
-                         headers={"Authorization": f"Bearer {ticket}"},
+                         headers=nh,
                          json={"task_id": "t_m6", "events": [{"seq": 1}, {"seq": 2}]})
         assert r.status_code == 200
         assert r.json() == {"ok": True, "written": 2}
         assert got == {"task": "t_m6", "n": 2}, "控制面经 public 跨域落账"
 
-        # 同一张票重放 → 一次性拦下（不能再落到 body 校验）
+        # 缺 task_id → 422（鉴权先过，再判参数）
         r = await c.post("/api/runtime/llm-broker/usage",
-                         headers={"Authorization": f"Bearer {ticket}"},
-                         json={"task_id": "t_m6", "events": [{"seq": 3}]})
-        assert r.status_code == 401 and "used" in r.json()["detail"], "同票二次必须拒"
-
-        # 新票 + 缺 task_id → 422（鉴权先过，再判参数）
-        r = await c.post("/api/runtime/llm-broker/usage",
-                         headers={"Authorization": f"Bearer {ctl.issue_ctrl_ticket('t_m6')}"},
+                         headers=nh,
                          json={"events": []})
         assert r.status_code == 422, "缺 task_id 拒"
-
-        # 票绑 A，body 报 B → 403 object_mismatch（usage 通道不能成为枚举面）
-        r = await c.post("/api/runtime/llm-broker/usage",
-                         headers={"Authorization": f"Bearer {ctl.issue_ctrl_ticket('t_a')}"},
-                         json={"task_id": "t_b", "events": [{"seq": 1}]})
-        assert r.status_code == 403, "对象不符拒"
 
 
 # ===== 迁移幂等与 post_check =====

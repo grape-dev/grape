@@ -34,7 +34,7 @@
             <span>{{ tOr('context_title', '任务上下文（自动搜集，只读）') }}</span>
           </div>
           <div class="fb-ctx-row">
-            <span class="fb-ctx-label">仓库</span
+            <span class="fb-ctx-label">{{ tOr('field_repo', '仓库') }}</span
             ><span class="fb-ctx-val">{{ context.repo_key || '—' }}</span>
           </div>
           <div v-if="context.issue_number" class="fb-ctx-row">
@@ -46,14 +46,14 @@
             ><span class="fb-ctx-val">{{ context.agent_type }}</span>
           </div>
           <div class="fb-ctx-row">
-            <span class="fb-ctx-label">任务</span><span class="fb-ctx-val">{{ taskLine }}</span>
+            <span class="fb-ctx-label">{{ tOr('field_task', '任务') }}</span><span class="fb-ctx-val">{{ taskLine }}</span>
           </div>
           <div class="fb-ctx-row">
-            <span class="fb-ctx-label">引擎</span
+            <span class="fb-ctx-label">{{ tOr('field_engine', '引擎') }}</span
             ><span class="fb-ctx-val" v-html="engineLine"></span>
           </div>
           <div v-if="context.fail_summary" class="fb-ctx-summary">
-            <b>{{ tOr('context_fail_summary', '失败摘要') }}：</b>
+            <b>{{ tOr('context_fail_summary_colon', '失败摘要：') }}</b>
             <span v-if="!summaryExpanded" class="fb-ctx-sum-short"
               >{{ context.fail_summary.substring(0, 200)
               }}{{ context.fail_summary.length > 200 ? '… ' : '' }}</span
@@ -210,6 +210,13 @@ function tOr(key, fallback) {
   const v = t(key)
   return v === 'app.feedback.' + key || !v ? fallback : v
 }
+function isEnUI() {
+  try {
+    return G.I18N.getLang() === 'en'
+  } catch (e) {
+    return false
+  }
+}
 // category labels are dynamic i18n — resolve at open time via method
 function catLabel(c) {
   if (c.key === 'bug') return tOr('category_bug', 'Bug 缺陷')
@@ -218,8 +225,9 @@ function catLabel(c) {
   return tOr('category_other', '其他')
 }
 
-const taskLine = ref('未派发')
-const engineLine = ref('未派发')
+const taskLine = ref('')
+const engineLine = ref('')
+const emptyContextLine = () => esc(tOr('not_dispatched', '未派发'))
 
 function esc(s) {
   return String(s == null ? '' : s)
@@ -263,19 +271,22 @@ function show(opts) {
         contextState.value = 'ok'
         const task = ctx.task || null
         const engine = ctx.engine || null
+        const separators = isEnUI()
+          ? { open: ' (', exit: ', exit ', close: ')' }
+          : { open: '（', exit: '，exit ', close: '）' }
         taskLine.value = task
           ? esc(
               (task.task_id || '—') +
                 (task.task_status
-                  ? '（' +
+                  ? separators.open +
                     task.task_status +
                     (task.exit_code !== null && task.exit_code !== undefined
-                      ? '，exit ' + task.exit_code
+                      ? separators.exit + task.exit_code
                       : '') +
-                    '）'
+                    separators.close
                   : '')
             )
-          : '未派发'
+          : emptyContextLine()
         engineLine.value = engine
           ? '<b>' +
             esc(engine.runtime || '—') +
@@ -283,9 +294,9 @@ function show(opts) {
             (engine.engine_instance ? ' · ' + esc(engine.engine_instance) : '') +
             (engine.engine_ip ? ' · ' + esc(engine.engine_ip) : '') +
             (engine.health_score !== null && engine.health_score !== undefined
-              ? ' · 健康分 ' + engine.health_score
+              ? esc(tOr('context_health_score', ' · 健康分 ')) + esc(engine.health_score)
               : '')
-          : '未派发'
+          : emptyContextLine()
       })
       .catch(() => {
         contextState.value = 'error'
@@ -318,12 +329,14 @@ function onFileChange(e) {
   const file = e.target.files[0]
   if (!file) return
   if (file.size > 5 * 1024 * 1024) {
-    if (G.app && G.app.showToast)
-      G.app.showToast('附件不能超过 5MB（当前 ' + Math.round(file.size / 1024) + 'KB）')
+    if (G.app && G.app.showToast) {
+      const msg = G.I18N.t('app.feedback.file_too_large', { max: 5, size: Math.round(file.size / 1024) })
+      G.app.showToast(msg || 'Attachment cannot exceed 5MB')
+    }
     e.target.value = ''
     return
   }
-  fileName.value = file.name + '（上传中...）'
+  fileName.value = file.name + tOr('uploading_suffix', '（上传中...）')
   const fd = new FormData()
   fd.append('file', file)
   G.API.upload('/feedback/upload', fd)
@@ -331,7 +344,7 @@ function onFileChange(e) {
       if (resp && resp.error) {
         attachmentUrl.value = ''
         fileName.value = ''
-        if (G.app && G.app.showToast) G.app.showToast('上传失败: ' + resp.error)
+        if (G.app && G.app.showToast) G.app.showToast(tOr('upload_failed_colon', '上传失败: ') + resp.error)
       } else {
         attachmentUrl.value = resp.url || ''
         attachmentName.value = resp.original_name || file.name || ''
@@ -340,8 +353,9 @@ function onFileChange(e) {
     })
     .catch((err) => {
       attachmentUrl.value = ''
-      let msg = '上传失败'
-      if (err && err.message) msg = '上传失败(' + err.message + ')'
+      let msg = tOr('upload_failed', '上传失败')
+      if (err && err.message)
+        msg = G.I18N.t('app.feedback.upload_failed_detail', { msg: err.message }) || tOr('upload_failed', '上传失败')
       fileName.value = msg
       if (G.app && G.app.showToast) G.app.showToast(msg)
     })

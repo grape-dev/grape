@@ -24,6 +24,7 @@ import threading
 from datetime import datetime, timezone
 
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
+from src.kernel.agent_roles import ROLES, role_to_legacy, to_role
 from src.kernel.config import CONFIG_DIR, log
 from src.kernel.session_manager import db
 from src.kernel.repo_key import repo_key_in_params, repo_key_claim_fold
@@ -58,7 +59,7 @@ _DEFAULT_ENGINE_ROLE_TAGS: dict = {}
 # 已知节点角色全集（认领侧守卫仅对角色类 pool_tag 生效；自定义路由 tag 如 "b520tag"
 # 不是角色，不受角色硬过滤约束）。Issue #955：节点 id 即角色名（agent_type），
 # 场景写侧/读侧统一引用该公开常量做枚举校验与 id 优先匹配（避免各模块重复定义漂移）。
-KNOWN_AGENT_ROLES = {"coding", "issue", "qa", "vod", "chat", "sre"}
+KNOWN_AGENT_ROLES = set(role_to_legacy(r) for r in ROLES) | {"chat"}
 
 # 兼容别名（既有内部引用保留；外部模块请使用 KNOWN_AGENT_ROLES）
 _KNOWN_AGENT_ROLES = KNOWN_AGENT_ROLES
@@ -77,7 +78,8 @@ def node_matches_agent_role(node, role) -> bool:
     """Issue #955：节点是否匹配指定角色——id 优先、tag 兜底（存量兼容）。"""
     if not isinstance(node, dict) or not role:
         return False
-    return node.get("id") == role or node.get("tag") == role
+    target = to_role(role)
+    return to_role(node.get("id")) == target or to_role(node.get("tag")) == target
 
 # Issue #1208：engine: 维度值域（引擎类型名）。v2 审查整改：不再硬编码固定集合，
 # 动态查 agent_runtimes DISTINCT name（已注册引擎类型即为合法值域，扩容免改代码）；
@@ -1160,6 +1162,26 @@ def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> l
             "broadcast_enabled": r[13] if len(r) > 13 else 1,
         })
     return members
+
+
+def resolve_engine_uids_to_ids(engine_uids: list, repo_key: str = "",
+                               healthy_only: bool = True) -> str:
+    """Issue #6903：将 engine_uid 列表解析为 runtime_id JSON 数组字符串。
+
+    归因读侧调用——与派发/认领不同，``healthy_only=False`` 时保留离线绑定
+    （归因只读不调度，离线引擎仍需标出陈旧 id）。
+
+    返回 ``"[id1,id2,...]"`` 或空串（无可解析 uid）。
+    """
+    if not engine_uids:
+        return ""
+    members = _engines_by_uids(engine_uids, repo_key)
+    if healthy_only:
+        members = [m for m in members if _health_ok(m)]
+    if not members:
+        return ""
+    import json as _json
+    return _json.dumps([m["runtime_id"] for m in members])
 
 
 def _filter_by_tags(members: list[dict], agent_type: str) -> list[dict]:

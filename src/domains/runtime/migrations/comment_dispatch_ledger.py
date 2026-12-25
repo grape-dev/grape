@@ -1,4 +1,4 @@
-"""issue_comment 派发账本建表（迁移 202612230003，Issue #4133）。
+"""issue_comment 派发账本建表（迁移 202612240013，Issue #4133）。
 
 存量库（已盖 legacy stamp）启动只跑登记迁移，``_NEW_TABLES`` 不再执行；台账只进
 老轨会让 ``claim_comment_dispatch`` 撞 ``no such table`` 后 fail-open，幂等静默失效
@@ -16,7 +16,7 @@ def ensure_comment_dispatch_ledger_table() -> None:
     from src.kernel.config import log
 
     ensure_table(DDL)
-    log.info(f"202612230003: ensured {TABLE} (CREATE TABLE IF NOT EXISTS)")
+    log.info(f"202612240013: ensured {TABLE} (CREATE TABLE IF NOT EXISTS)")
 
 
 def verify_comment_dispatch_ledger_table() -> None:
@@ -34,6 +34,6 @@ def verify_comment_dispatch_ledger_table() -> None:
     missing = needed - cols
     if missing:
         raise RuntimeError(
-            f"202612230003 post_check 未收敛：{TABLE} 缺列 {sorted(missing)}"
+            f"202612240013 post_check 未收敛：{TABLE} 缺列 {sorted(missing)}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202612230003 post_check 通过：{TABLE} 在位")
+    log.info(f"202612240013 post_check 通过：{TABLE} 在位")

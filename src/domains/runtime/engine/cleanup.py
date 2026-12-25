@@ -1,6 +1,7 @@
 import asyncio, contextlib, fnmatch, json, os, re, shutil, tempfile, time
 
 from src.kernel import config, db_registry
+from src.kernel.agent_roles import ROLES, role_to_legacy
 from src.kernel.config import log, CHAT_CWD_BASE
 
 from src.kernel.session_manager import db, db_lock
@@ -212,7 +213,7 @@ def _restart_grace_minutes() -> float:
 # （tasks/complete 504、主控重启等）。这不是中断，必须收敛成 completed。
 _DUAL_SIGNAL_OK_TXT = "已完成：agent 自报成功（stream_ended+self_reported，sweeper 补偿收敛）"
 
-_GIT_AGENTS = ("vod", "issue", "coding", "qa", "sre")
+_GIT_AGENTS = tuple(role_to_legacy(r) for r in ROLES)
 
 # 任务终态集合——工作区回收的**唯一**放行条件（）。dispatched/running/
 # pending_self_report 与 NULL/空串 status 都说明任务仍占用工作区，一律保留，且不进
@@ -1705,6 +1706,39 @@ def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
     return cleaned, failed
 
 
+def _archive_gc_retention(workspace: str | None = None) -> tuple[int, int]:
+    """Issue #5517：仓库级归档 GC 挂载（sweep_disk_retention_once 每轮调用）。
+
+    canonical 实现在 ``worktree_guard.archive_gc``（整 issue 目录 LRU/TTL 回收，
+    ``GRAPE_ARCHIVE_MAX_BYTES``/``GRAPE_ARCHIVE_MAX_AGE_DAYS`` 阈值，3 天内目录
+    强制保留）；本函数只做 archive root 枚举去重（复用 ``_iter_reset_archives``
+    的固定三层布局，无全递归），逐仓调用，幂等可重入。
+
+    返回 ``(cleaned_issue_dirs, failed_repos)``。
+    """
+    from src.domains.runtime.engine import worktree_guard
+    roots: list[str] = []
+    seen: set[str] = set()
+    cleaned = failed = 0
+    for issue_dir, _dirs in _iter_reset_archives(workspace):
+        root = os.path.dirname(issue_dir)
+        if root in seen:
+            continue
+        seen.add(root)
+        roots.append(root)
+    for root in roots:
+        try:
+            stats = worktree_guard.archive_gc(root)
+            cleaned += int(stats.get("removed", 0))
+        except Exception as e:  # noqa: BLE001 - 单仓失败不阻断其它仓 GC
+            failed += 1
+            log.warning(f"sweeper archive gc failed {root}: {e}")
+    if cleaned:
+        log.info(f"sweeper archive gc removed {cleaned} issue dir(s) "
+                 f"across {len(roots)} repo archive root(s)")
+    return cleaned, failed
+
+
 def _build_cache_root() -> str:
     env = (os.environ.get("SWEEPER_BUILD_CACHE_ROOT") or "").strip()
     if env:
@@ -1925,7 +1959,8 @@ def _sweep_worker_logs() -> None:
 def sweep_disk_retention_once() -> dict:
     cleaned = failed = 0
     for name, fn in (("bundle", _prune_bundle_retention),
-                     ("build_cache", _prune_build_cache_retention)):
+                      ("build_cache", _prune_build_cache_retention),
+                      ("archive_gc", _archive_gc_retention)):
         try:
             _c, _f = fn()
             cleaned += _c

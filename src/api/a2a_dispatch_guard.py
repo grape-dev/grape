@@ -42,8 +42,9 @@ _CODING_AGENT = "coding"
 
 # running/dispatched 视为活跃；queued 走 #1667 排队语义，不计入下游 running 判定。
 _ACTIVE_STATUS = ("running", "dispatched")
-# 仅 completed 计入时间窗去重；failed/cancelled/timeout 属失败/取消，应允许立即重试。
-_WINDOW_DEDUP_STATUS = ("completed",)
+# Issue #4553：completed 等终态不再计入时间窗去重（终态即放行新派发）；
+# 在途重复由活跃门禁与 #1667 排队语义拦截。
+_WINDOW_DEDUP_STATUS = ()
 
 
 def _parse_ts(value):
@@ -223,11 +224,11 @@ def find_window_duplicate(repo_key: str, issue_number, target_agent: str,
                           scene_id: str, window_seconds: int | None = None,
                           exclude_seq: int = 0,
                           idempotency_key: str = "") -> dict:
-    """同 Issue + 同场景 + 同目标 agent 在时间窗内已有 completed 派发时返回该记录。
+    """同 Issue + 同场景 + 同目标 agent 时间窗去重判定。
 
-    仅 ``completed`` 计入窗口去重：``failed`` / ``cancelled`` / ``timeout`` 属失败或
-    取消，应允许立即重试（Issue #1770 审查 P2）。running/dispatched/queued 由活跃
-    门禁与 #1667 排队语义处理，不在此重复拦截。
+    Issue #4553：completed 等终态不再计入窗口去重，终态后新派发直接放行；
+    running/dispatched/queued 由活跃门禁与 #1667 排队语义处理，不在此重复拦截。
+    （保留函数签名供既有调用方复用，当前无状态命中，恒返回 ``{}``。）
 
     ``exclude_seq`` 指定一行的 seq 精确跳过（手动补发排除源事件自身，默认 0 不过滤；
     异源候选仍照常拦截）。
@@ -523,7 +524,7 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
     返回 ``(kind, value)``：
 
     - ``("ok", seq)``：已落库；
-    - ``("duplicate_key", {...})``：时间窗内已有 completed 或同上下文活跃事件；
+    - ``("duplicate_key", {...})``：同上下文已有活跃事件或并发同键复查命中；
     - ``("active_dispatch", {...})``：短窗内已有不同上下文的活跃事件；
     - ``("duplicate_fingerprint", {...})``：Issue #4909 同 payload fingerprint
       在窗口内已派发（含并发同键只有一路落库）；
@@ -688,9 +689,13 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
         # 不应阻断本轮，故该路径不占位。
         _fp_kind, _fp_info = "claimed", 0
         if fingerprint and not _supersede_seqs:
-            from src.api.a2a_dispatch_idempotency import claim_dispatch_fingerprint
+            from src.api.a2a_dispatch_idempotency import (
+                A2A_ACTIVE_FINGERPRINT_STATUSES,
+                claim_dispatch_fingerprint,
+            )
             _fp_kind, _fp_info = claim_dispatch_fingerprint(
-                repo_key, issue_number, target_agent, fingerprint)
+                repo_key, issue_number, target_agent, fingerprint,
+                hit_statuses=A2A_ACTIVE_FINGERPRINT_STATUSES)
             if _fp_kind == "duplicate":
                 if _guard_claimed:
                     from src.domains.runtime.event_store import release_event_guard

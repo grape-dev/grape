@@ -34,8 +34,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 # ===== 配置 =====
 GRAPE_URL = os.environ.get("GRAPE_URL", "http://localhost:3000")
-GRAPE_USER = os.environ.get("GRAPE_USER", "xiaowu2119")
-GRAPE_PASS = os.environ.get("GRAPE_PASS", "xiaowu2119")
+GRAPE_USER = os.environ.get("GRAPE_USER", "")
+GRAPE_PASS = os.environ.get("GRAPE_PASS", "")  # 必须由环境变量注入，不留默认口令
 AUDIT_LOG = os.environ.get("SANDBOX_AUDIT_LOG", "/var/log/grape/sandbox-audit.jsonl")
 CODEARTS_RID = int(os.environ.get("CODEARTS_RID", "0"))  # 0 = 自动解析
 REPO_KEY = os.environ.get("SMOKE_REPO_KEY", "gitcode:signway/fluxgate")
@@ -115,6 +115,8 @@ class CodeArtsBwrapSmokeTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        if not GRAPE_USER or not GRAPE_PASS:
+            raise unittest.SkipTest("GRAPE_USER/GRAPE_PASS 未配置，跳过 smoke test")
         cls.token = _login()
         cls.codearts_rid = _resolve_codearts_rid(cls.token)
         if not cls.codearts_rid:

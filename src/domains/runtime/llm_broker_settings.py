@@ -31,9 +31,10 @@ MODES = ("off", "embedded", "external")
 DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_llm_broker_settings (
     id          TEXT PRIMARY KEY,
-    mode        TEXT NOT NULL DEFAULT 'embedded',
+    mode        TEXT NOT NULL DEFAULT 'off',
     broker_url  TEXT NOT NULL DEFAULT '',
     dataplane_path TEXT NOT NULL DEFAULT '',
+    allowed_endpoints TEXT NOT NULL DEFAULT '',
     updated_by  TEXT NOT NULL DEFAULT '',
     updated_at  TEXT NOT NULL DEFAULT '',
     version     INTEGER NOT NULL DEFAULT 1
@@ -43,7 +44,7 @@ CREATE TABLE IF NOT EXISTS grape_t_llm_broker_settings (
 SEED_SQL = (
     "INSERT OR IGNORE INTO " + TABLE +
     " (id, mode, broker_url, dataplane_path, updated_by, updated_at, version) "
-    "VALUES (?, 'embedded', '', '', 'migration-202612170005', datetime('now'), 1)"
+    "VALUES (?, 'off', '', '', 'migration-202612170005', datetime('now'), 1)"
 )
 
 # 前缀合法形态：以 / 开头、段内仅 [A-Za-z0-9-]，长度 ≥2（如 /llm-gw、/llm-gw-r）。
@@ -85,6 +86,128 @@ def ensure_path_column(conn=None) -> bool:
     c = conn.cursor()
     return ds._ensure_column(c, TABLE, "dataplane_path",
                              "TEXT NOT NULL DEFAULT ''", strict=True)
+
+
+def ensure_endpoints_column(conn=None) -> bool:
+    """给存量表补 allowed_endpoints 列（幂等；迁移 202612240005 用）。
+
+    白名单 DB 面（random-token spec §C4.5 演进项）：JSON 数组文本，空=只用
+    代码底座。**只能追加只读查询类端点，不能放行管理面**——校验在写入口。
+    """
+    from src.api import db_setup as ds
+
+    if conn is None:
+        conn, lock = _conn()
+        with lock:
+            c = conn.cursor()
+            return ds._ensure_column(c, TABLE, "allowed_endpoints",
+                                     "TEXT NOT NULL DEFAULT ''", strict=True)
+    c = conn.cursor()
+    return ds._ensure_column(c, TABLE, "allowed_endpoints",
+                             "TEXT NOT NULL DEFAULT ''", strict=True)
+
+
+def safe_path_segments(path: str) -> "list[str] | None":
+    """切段并拒绝点段/空段/反斜杠/NUL/控制字符（含重复 URL 解码的穿越形态）。
+
+    写入口（validate_allowed_endpoints）与转发判定（llm_proxy）共用——
+    两份实现已经漂移过一次（settings 漏拒 \x00、黑名单用未解码串），单一
+    来源杜绝再漂移（CS1-14）。
+    """
+    from urllib.parse import unquote as _unquote
+    dec = path or ""
+    for _ in range(3):
+        nxt = _unquote(dec)
+        if nxt == dec:
+            break
+        dec = nxt
+    if "\\" in dec or "\x00" in dec or any(ord(ch) < 0x20 for ch in dec):
+        return None
+    trimmed = dec.strip("/")
+    if not trimmed:
+        return None
+    segs = trimmed.split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        return None
+    return segs
+
+
+_EXTRA_ALLOWED_FIRST = {
+    "GET": frozenset({"models", "responses"}),
+    "POST": frozenset({"chat", "responses", "completions", "embeddings",
+                       "messages", "complete"}),
+}
+
+
+def extra_endpoint_allowed(method: str, endpoint: str) -> bool:
+    """DB extra / 转发判定共用：首段显式允许集（只读查询族 + 推理族）。"""
+    allowed = _EXTRA_ALLOWED_FIRST.get((method or "").strip().upper())
+    if not allowed:
+        return False
+    segs = safe_path_segments(endpoint)
+    if segs is None:
+        return False
+    return segs[0] in allowed
+
+
+def validate_allowed_endpoints(raw) -> "str | None":
+    """白名单写入口校验（管理台唯一入口）。
+
+    raw：None=未提交（保留现值）；""=清空（回落代码底座）；否则 JSON 数组，
+    每项形如 "GET models"、"POST chat/completions"（METHOD 空格 endpoint，
+    endpoint 可含 `/` 与 `{}` 段）。**仅接受显式首段允许集**（GET 只读族
+    models/responses；POST 推理族 chat/responses/completions/embeddings/
+    messages/complete），未登记首段与管理面一律 400。
+    """
+    import json as _json
+    if raw is None:
+        return None
+    if raw == "" or raw == []:
+        return ""
+    try:
+        items = _json.loads(raw) if isinstance(raw, str) else list(raw)
+    except Exception:
+        raise ValueError("allowed_endpoints must be a JSON array")
+    if not isinstance(items, list):
+        raise ValueError("allowed_endpoints must be a JSON array")
+    out = []
+    for it in items:
+        if not isinstance(it, str) or " " not in it:
+            raise ValueError(f"allowed_endpoints item must be 'METHOD endpoint': {it!r}")
+        method, endpoint = (it.strip().split(" ", 1) + [""])[:2]
+        method = method.strip().upper()
+        endpoint = endpoint.strip().strip("/")
+        if method not in ("GET", "POST"):
+            raise ValueError(f"only GET/POST may be allowlisted: {method} {endpoint}")
+        if not endpoint:
+            raise ValueError("endpoint must not be empty")
+        segs = safe_path_segments(endpoint)
+        if segs is None:
+            raise ValueError(f"endpoint contains unsafe path segments: {endpoint}")
+        if not extra_endpoint_allowed(method, endpoint):
+            raise ValueError(f"endpoint is not in the allowlisted LLM inference/"
+                             f"read-only families: {method} {endpoint}")
+        out.append(f"{method} {endpoint}")
+    return _json.dumps(sorted(set(out)))
+
+
+def allowed_endpoints_list(s_: dict) -> list:
+    """读取侧：settings dict → [(method, endpoint), ...]；空=代码底座 only。"""
+    import json as _json
+    raw = (s_.get("allowed_endpoints") or "").strip()
+    if not raw:
+        return []
+    try:
+        items = _json.loads(raw)
+        out = []
+        for it in items if isinstance(items, list) else []:
+            if isinstance(it, str) and " " in it:
+                m, e = it.split(" ", 1)
+                out.append((m.strip().upper(), e.strip("/")))
+        return out
+    except Exception:
+        log.warning("llm-broker settings: allowed_endpoints unreadable — code floor only")
+        return []
 
 
 def drop_probe_column(conn=None) -> bool:
@@ -237,12 +360,14 @@ def get_settings(force: bool = False) -> dict:
                            "updated_by": "", "updated_at": "", "version": 0}
                     _cache = (now, out)
                     return out
-                c.execute(f"SELECT mode, broker_url, dataplane_path, updated_by, updated_at, version "
+                c.execute(f"SELECT mode, broker_url, dataplane_path, allowed_endpoints, "
+                          f"updated_by, updated_at, version "
                           f"FROM {TABLE} WHERE id=?", (ROW_ID,))
                 row = c.fetchone()
         else:
             c = conn.cursor()
-            c.execute(f"SELECT mode, broker_url, dataplane_path, updated_by, updated_at, version "
+            c.execute(f"SELECT mode, broker_url, dataplane_path, allowed_endpoints, "
+                      f"updated_by, updated_at, version "
                       f"FROM {TABLE} WHERE id=?", (ROW_ID,))
             row = c.fetchone()
     except Exception:
@@ -258,18 +383,21 @@ def get_settings(force: bool = False) -> dict:
             except Exception as _e:
                 log.error(f"llm-broker settings: seed failed: {_e}")
         c = conn.cursor()
-        c.execute(f"SELECT mode, broker_url, dataplane_path, updated_by, updated_at, version "
+        c.execute(f"SELECT mode, broker_url, dataplane_path, allowed_endpoints, "
+                  f"updated_by, updated_at, version "
                   f"FROM {TABLE} WHERE id=?", (ROW_ID,))
         row = c.fetchone()
     if not row:
         out = {"mode": "", "broker_url": "", "dataplane_path": "",
+               "allowed_endpoints": "",
                "missing_row": True,
                "updated_by": "", "updated_at": "", "version": 0}
     else:
         out = {"mode": (row[0] or "").strip().lower(), "broker_url": (row[1] or "").strip(),
                "dataplane_path": (row[2] or "").strip(),
-               "updated_by": row[3] or "", "updated_at": row[4] or "",
-               "version": int(row[5] or 1),
+               "allowed_endpoints": (row[3] or "").strip(),
+               "updated_by": row[4] or "", "updated_at": row[5] or "",
+               "version": int(row[6] or 1),
                "missing_table": False, "missing_row": False}
     _cache = (now, out)
     return out
@@ -295,7 +423,8 @@ def _strip_trailing_gateway(url: str) -> str:
 
 
 def update_settings(mode: str, broker_url: str, actor: str,
-                    dataplane_path: "str | None" = None) -> dict:
+                    dataplane_path: "str | None" = None,
+                    allowed_endpoints=None) -> dict:
     """管理台写入口。校验：mode 枚举合法；external 必须带 http(s) origin。
 
     dataplane_path：None=调用方未提交，保留现值；空串=清空回落默认 /llm-gw；
@@ -320,14 +449,16 @@ def update_settings(mode: str, broker_url: str, actor: str,
         # 往返切换不丢 origin——前端切档保存传现值，验票据形态时清空回 ''
         broker_url = _strip_trailing_gateway(broker_url) if broker_url else ""
     dataplane_path = validate_dataplane_path(dataplane_path)
+    ae = validate_allowed_endpoints(allowed_endpoints)  # None=未提交保留现值
     ensure_table()
     conn, lock = _conn()
     # COALESCE：None → 保留现值（PUT 不带该字段时不被清空）
     sql = (f"UPDATE {TABLE} SET mode=?, broker_url=?, "
            f"dataplane_path=COALESCE(?, dataplane_path), "
+           f"allowed_endpoints=COALESCE(?, allowed_endpoints), "
            f"updated_by=?, updated_at=datetime('now'), "
            f"version=version+1 WHERE id=?")
-    args = (mode, broker_url, dataplane_path, actor or "", ROW_ID)
+    args = (mode, broker_url, dataplane_path, ae, actor or "", ROW_ID)
     if lock is not None:
         with lock:
             c = conn.cursor()
@@ -344,7 +475,7 @@ def update_settings(mode: str, broker_url: str, actor: str,
 def resolve_target(server_url: str) -> "tuple[str, str, str]":
     """签票链用：返回 (mode, target_base, reason)。
 
-    reason ∈ {"", "missing_row", "missing_table", "external_no_url", "off"}。
+    reason ∈ {"", "missing_row", "missing_table", "external_no_url", "external_node_unconfirmed", "off"}。
     非空 reason 表示**不得签票**（fail-closed）；调用方负责记日志并拒绝下发。
     """
     s = get_settings()
@@ -375,13 +506,29 @@ def resolve_target(server_url: str) -> "tuple[str, str, str]":
         # 上请求打到沙箱自己的 loopback 而失败。全局 broker_url 仅作兜底。
         base = (server_url or "").strip().rstrip("/")
         if base.startswith(("http://", "https://")):
-            return mode, base + resolve_dataplane_path(s), ""
-        # 兜底分支同样拼前缀：broker_url 只存 origin，前缀永远单一来源
-        # （dataplane_path），两字段不可能脱钩。存量值若带旧尾前缀（如
-        # https://main/llm-gw），剥掉再拼当前前缀——旧值自动跟随前缀切换。
-        origin = _strip_trailing_gateway(s["broker_url"])
-        return mode, origin + resolve_dataplane_path(s), \
-            ("" if origin else "external_no_url")
+            target = base + resolve_dataplane_path(s)
+            reason = ""
+        else:
+            # 兜底分支同样拼前缀：broker_url 只存 origin，前缀永远单一来源
+            # （dataplane_path），两字段不可能脱钩。存量值若带旧尾前缀（如
+            # https://main/llm-gw），剥掉再拼当前前缀——旧值自动跟随前缀切换。
+            origin = _strip_trailing_gateway(s["broker_url"])
+            target = origin + resolve_dataplane_path(s)
+            reason = "" if origin else "external_no_url"
+        if reason:
+            return mode, target, reason
+        # 签票前闸门（2026-12-22）：外置数据面必须至少有一个「就绪」节点
+        # （启用 + 指纹已确认/免检）。否则沙箱会先拿到 URL、流量先飘到未确认
+        # 机器才在控制面 403——这里直接拒签，根本不下发中转 URL。
+        try:
+            from src.domains.runtime import llm_broker_nodes as _nodes
+            _ready = _nodes.has_ready_node()
+        except Exception as _e:
+            log.warning(f"llm-broker signing gate: node readiness check failed: {_e}")
+            _ready = False
+        if not _ready:
+            return mode, "", "external_node_unconfirmed"
+        return mode, target, ""
     return mode, server_url or "", ""
 
 
