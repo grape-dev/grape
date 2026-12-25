@@ -101,20 +101,25 @@ def test_reset_alias_hits_recounts_from_one():
 
 
 def test_alias_hit_logs_structured_json_info_then_debug(caplog):
+    from src.kernel.config import _JsonFormatter, _RequestIdFilter
+
     caplog.set_level(logging.DEBUG)
     to_role("vod")
     to_role("vod")
     records = [r for r in caplog.records if r.name == "src.kernel.agent_roles"]
     assert [r.levelname for r in records] == ["INFO", "DEBUG"]
-    first = json.loads(records[0].getMessage())
+    lines = []
+    for record in records:
+        _RequestIdFilter().filter(record)
+        lines.append(json.loads(_JsonFormatter().format(record)))
+    first, second = lines
     assert first["level"] == "INFO"
-    assert first["component"] == "agent_roles"
+    assert first["component"] == "src.kernel.agent_roles"
     assert first["alias"] == "vod"
     assert first["role"] == "aligner"
     assert first["hit_count"] == 1
     assert first["ts"].endswith("Z")
-    assert first["message"]
-    second = json.loads(records[1].getMessage())
+    assert first["message"] == "agent_roles alias hit: vod -> aligner"
     assert second["level"] == "DEBUG"
     assert second["alias"] == "vod"
     assert second["role"] == "aligner"

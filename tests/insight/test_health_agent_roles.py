@@ -32,3 +32,13 @@ def test_health_reports_empty_agent_role_alias_hits(client):
     payload = client.get("/api/health").json()
     assert payload["agent_roles_alias_hits"] == {}
     assert payload["agent_roles_alias_total"] == 0
+
+
+def test_metrics_exposes_agent_role_alias_hits(client):
+    from prometheus_client import generate_latest
+
+    from src.domains.insight import observability as obs
+
+    to_role("sre")
+    body = generate_latest(obs.registry).decode("utf-8", "replace")
+    assert 'grape_agent_roles_alias_hits_total{alias="sre",role="releaser"}' in body

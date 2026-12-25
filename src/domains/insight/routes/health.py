@@ -72,7 +72,9 @@ def health():
     capabilities（Issue #4358）：只列**已实现**能力名（`list[str]`，不出现即不支持），
     真值由注册表谓词判定；未实现能力不出现，禁止硬编码 true。
     """
-    from src.kernel.agent_roles import alias_hit_snapshot, alias_hit_total
+    from src.kernel.agent_roles import alias_hit_snapshot
+
+    alias_hits = alias_hit_snapshot()
 
     base = ""
     base_configured = True
@@ -192,8 +194,8 @@ def health():
         "version": CONTRACT_VERSION,
         "code_version": current_code_version(),
         "capabilities": resolve_capabilities(),
-        "agent_roles_alias_hits": alias_hit_snapshot(),
-        "agent_roles_alias_total": alias_hit_total(),
+        "agent_roles_alias_hits": alias_hits,
+        "agent_roles_alias_total": sum(alias_hits.values()),
 
         # 托管镜像的引擎状态（非托管/未写过状态文件时为 None/空，向后兼容）
         **engine,

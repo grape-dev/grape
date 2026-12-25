@@ -239,6 +239,11 @@ _install_policy_metrics(registry)
 from src.kernel.a2a_round_metrics import install as _install_a2a_round_metrics
 
 _install_a2a_round_metrics(registry)
+# Issue #7965：to_role 别名命中计数（grape_agent_roles_alias_hits_total{alias,role}）。
+# 收集器定义在 kernel（kernel 不依赖 domains），这里注册进本模块 registry。
+from src.kernel.agent_role_metrics import install as _install_agent_role_metrics
+
+_install_agent_role_metrics(registry)
 # Issue #6445：provider 空响应观测指标（grape_provider_empty_response_total{engine,outcome}）。
 # 此前只有进程内计数器 + ERROR 日志，/metrics 上看不到该失败类别；收集器定义在 kernel，
 # 这里注册进本模块 registry，/metrics 才能带出。

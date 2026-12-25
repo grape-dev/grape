@@ -1,8 +1,9 @@
 """流水线角色注册表：全系统角色唯一权威。"""
 
-import json
 import logging
-from datetime import datetime, timezone
+import threading
+
+from src.kernel.agent_role_metrics import alias_hit_inc
 
 log = logging.getLogger(__name__)
 
@@ -37,37 +38,37 @@ RELEASE_EVIDENCE = ROLE_RELEASER
 NON_ROLE_AGENTS = ("chat", "auto", "org")
 
 _alias_hit_counts: dict[str, int] = {}
+_alias_hits_lock = threading.Lock()
 
 
 def alias_hit_snapshot() -> dict[str, int]:
-    return dict(_alias_hit_counts)
+    with _alias_hits_lock:
+        return dict(_alias_hit_counts)
 
 
 def alias_hit_total() -> int:
-    return sum(_alias_hit_counts.values())
+    with _alias_hits_lock:
+        return sum(_alias_hit_counts.values())
 
 
 def reset_alias_hits() -> None:
-    _alias_hit_counts.clear()
+    with _alias_hits_lock:
+        _alias_hit_counts.clear()
 
 
 def _record_alias_hit(value: str, role: str) -> None:
-    count = _alias_hit_counts.get(value, 0) + 1
-    _alias_hit_counts[value] = count
-    level = "INFO" if count == 1 else "DEBUG"
-    entry = json.dumps({
-        "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-        "level": level,
-        "component": "agent_roles",
-        "alias": value,
-        "role": role,
-        "hit_count": count,
-        "message": f"agent_roles alias hit: {value} -> {role}",
-    }, ensure_ascii=False)
-    if count == 1:
-        log.info(entry)
+    with _alias_hits_lock:
+        count = _alias_hit_counts.get(value, 0) + 1
+        _alias_hit_counts[value] = count
+    alias_hit_inc(value, role)
+    first = count == 1
+    if not first and not log.isEnabledFor(logging.DEBUG):
+        return
+    extra = {"alias": value, "role": role, "hit_count": count}
+    if first:
+        log.info("agent_roles alias hit: %s -> %s", value, role, extra=extra)
     else:
-        log.debug(entry)
+        log.debug("agent_roles alias hit: %s -> %s", value, role, extra=extra)
 
 
 def to_role(value):
