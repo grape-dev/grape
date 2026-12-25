@@ -209,6 +209,9 @@ def test_hook_entry_code_fail_closed_on_tree_missing_kernel_lock(tmp_path):
     (tree / "src" / "kernel" / "__init__.py").write_text("", encoding="utf-8")
     with open(os.path.abspath(bg.__file__), encoding="utf-8") as f:
         (engine / "branch_guard.py").write_text(f.read(), encoding="utf-8")
+    deps_path = os.path.join(os.path.dirname(bg.__file__), "branch_guard_deps.py")
+    with open(deps_path, encoding="utf-8") as f:
+        (engine / "branch_guard_deps.py").write_text(f.read(), encoding="utf-8")
 
     code = bg._hook_entry_code(str(tree), str(engine / "branch_guard.py"))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],

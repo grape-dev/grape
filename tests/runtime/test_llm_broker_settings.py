@@ -18,6 +18,13 @@ from httpx import ASGITransport, AsyncClient
 from src.domains.runtime import llm_broker_settings as s
 
 
+@pytest.fixture(autouse=True)
+def _ready_node(monkeypatch):
+    """默认放行签票闸门（节点就绪）；闸门自身用例里再覆盖为 False。"""
+    import src.domains.runtime.llm_broker_nodes as nodes
+    monkeypatch.setattr(nodes, "has_ready_node", lambda: True)
+
+
 @pytest.fixture()
 def memdb(monkeypatch):
     conn = sqlite3.connect(":memory:", check_same_thread=False)
@@ -30,12 +37,13 @@ def memdb(monkeypatch):
     s.invalidate_cache()
 
 
-def test_ensure_seeds_embedded_default(memdb):
+def test_ensure_seeds_off_default(memdb):
+    """P1 默认 off（spec §A2-2）：合码零行为翻转，直连透传；P2 另提单翻 embedded。"""
     assert s.ensure_table() is True
     cur = s.get_settings(force=True)
-    assert cur["mode"] == "embedded" and cur["broker_url"] == ""
+    assert cur["mode"] == "off" and cur["broker_url"] == ""
     mode, target, reason = s.resolve_target("https://main.example.com")
-    assert (mode, target, reason) == ("embedded", "https://main.example.com", "")
+    assert (mode, target, reason) == ("off", "", "off")
 
 
 def test_switch_to_external_takes_effect(memdb):
@@ -62,6 +70,17 @@ def test_external_requires_url(memdb):
         s.update_settings("bogus", "", "admin")
 
 
+def test_external_refuses_signing_without_confirmed_node(memdb, monkeypatch):
+    """external 签票前闸门：没有就绪节点（启用+指纹确认/免检）→ 拒签，
+    连中转 URL 都不下发（沙箱不会先发请求到未确认机器）。"""
+    import src.domains.runtime.llm_broker_nodes as nodes
+    s.ensure_table()
+    s.update_settings("external", "https://main.example.com", "admin")
+    monkeypatch.setattr(nodes, "has_ready_node", lambda: False)
+    mode, target, reason = s.resolve_target("https://main.example.com")
+    assert mode == "external" and target == "" and reason == "external_node_unconfirmed"
+
+
 def test_off_mode_refuses(memdb):
     s.ensure_table()
     s.update_settings("off", "", "admin")
@@ -77,7 +96,7 @@ def test_missing_row_is_fail_closed(memdb):
     # 行缺失后会自动补种一次（全新库路径），补种成功即回到 embedded；
     # 若要构造「补种也失败」，直接删表并把补种失败注入。
     cur = s.get_settings(force=True)
-    assert cur["mode"] == "embedded", "空表应自动补种默认行，而不是拒签全站"
+    assert cur["mode"] == "off", "空表应自动补种默认行（P1 seed=off），而不是拒签全站"
 
     s.invalidate_cache()
     s._seed_attempted = True  # 关掉补种，模拟补种失败
@@ -101,13 +120,13 @@ def test_missing_table_falls_back_to_env(memdb, monkeypatch):
 
 
 def test_cache_is_used_until_invalidated(memdb):
-    s.ensure_table()
+    s.ensure_table()  # seed=off（P1）
     s.get_settings(force=True)
     # 直接改库（绕过 update_settings 的 invalidate）→ 缓存期内读不到
-    memdb.execute(f"UPDATE {s.TABLE} SET mode='off' WHERE id=?", (s.ROW_ID,))
+    memdb.execute(f"UPDATE {s.TABLE} SET mode='embedded' WHERE id=?", (s.ROW_ID,))
     memdb.commit()
-    assert s.get_settings()["mode"] == "embedded"
-    assert s.get_settings(force=True)["mode"] == "off"
+    assert s.get_settings()["mode"] == "off"
+    assert s.get_settings(force=True)["mode"] == "embedded"
 
 
 # ===== 管理 API =====

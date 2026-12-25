@@ -14464,6 +14464,7 @@
     "/api/settings/sandbox-templates/{tpl_id}/probe": {
       "post": {
         "tags": [
+          "settings",
           "settings"
         ],
         "summary": "Queue an owner probe job for a sandbox template",
@@ -44583,6 +44584,66 @@
         "type": "object",
         "title": "NewConversationBody"
       },
+      "NodeCreateIn": {
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 2,
+            "title": "Node Id"
+          },
+          "group_label": {
+            "type": "string",
+            "title": "Group Label",
+            "default": ""
+          },
+          "fp_sha256": {
+            "type": "string",
+            "title": "Fp Sha256",
+            "default": ""
+          },
+          "fp_exempt": {
+            "type": "boolean",
+            "title": "Fp Exempt",
+            "default": false
+          },
+          "note": {
+            "type": "string",
+            "title": "Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "node_id"
+        ],
+        "title": "NodeCreateIn"
+      },
+      "NodeFpBindIn": {
+        "properties": {
+          "fp_sha256": {
+            "type": "string",
+            "minLength": 16,
+            "title": "Fp Sha256"
+          }
+        },
+        "type": "object",
+        "required": [
+          "fp_sha256"
+        ],
+        "title": "NodeFpBindIn"
+      },
+      "NodeOpIn": {
+        "properties": {
+          "actor_note": {
+            "type": "string",
+            "title": "Actor Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "NodeOpIn"
+      },
       "NotificationPrefs": {
         "properties": {
           "issues": {
@@ -47040,6 +47101,17 @@
               }
             ],
             "title": "Dataplane Path"
+          },
+          "allowed_endpoints": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Endpoints"
           }
         },
         "type": "object",
@@ -49692,6 +49764,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "3dccc85dccca9bd647c0c286f044c381e6dee2b6",
-  "x-generated-at": "2026-12-25T06:22:22.148537+00:00"
+  "x-source-commit": "unknown",
+  "x-generated-at": "2026-12-25T08:40:03.274259+00:00"
 }

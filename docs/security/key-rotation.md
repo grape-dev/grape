@@ -716,6 +716,6 @@ python scripts/rotate_security_keys.py --run-due --dry-run --now 2026-01-31T00:0
 * 管理端密钥池、用户 JWT 池严格校验与 `kid` 验签：`docs/security/admin-auth-and-xff-hardening.md`
 * 凭据信封密钥（`credential_keys`）、011 未登记扫描/派生读开关与启动门禁 checklist：
   `docs/security/credential-key-separation.md`
-* LLM broker 票据契约与轮换：`docs/llm-broker-dataplane-contract-v1.md`
+* LLM broker 票据契约与轮换：`docs/design/llm-broker-random-token-spec.md`
 * 部署与开启步骤：`SETUP.HUMAN.zh.md`「生产与安全配置」
 - [轮换模块拆分设计（CS1-01）](rotation-module-design.md)
