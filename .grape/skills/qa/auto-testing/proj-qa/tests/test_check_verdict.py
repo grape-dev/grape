@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Tests for scripts/check_verdict.py (deliverable coverage, worst-case total, result enum)."""
 import json
 import os
 import subprocess

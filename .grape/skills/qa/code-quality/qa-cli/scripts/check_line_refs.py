@@ -1,4 +1,43 @@
 #!/usr/bin/env python3
+"""文档行号引用校验（qa-cli 内置，Issue #4183）。
+
+批量提取 Markdown 中的行号引用（`path:L123` / `path L123` / `[..](path#L123)`），
+与目标 ref 下被引文件的**实际总行数**逐条比对，产出越界 / 悬空 / 降级 / 待人工核语义清单，
+替代「QA 自写正则 + 手工抽查」的做法，统一判定口径与退出码。
+
+用法（纯文档 PR 固定步骤，见 references/qa-runbook.md「Step 1b」）：
+
+    # 主路径：以 PR head 的 ref 为基准（越界判定最权威，QA 无需本地检出）
+    python3 skills/qa/code-quality/qa-cli/scripts/check_line_refs.py \
+      --repo "$REPO_FULL_NAME" --ref "<PR head.sha>" \
+      --md path/to/changed.md [--md path/to/other.md ...]
+
+    # 本地自查：改完文档、push 之前
+    python3 skills/qa/code-quality/qa-cli/scripts/check_line_refs.py \
+      --repo-root . --md path/to/changed.md
+
+判定口径（与 runbook Step 1b / Step 5 / Step 6 及 SKILL.md 硬规则一致）：
+
+    Critical   行号 > 该文件实际总行数，或行号 <= 0（引用已越界，文档描述必然失真）
+    Required   被引文件在目标 ref 不存在（悬空引用）
+    Info       行号在范围内 —— 输出该行原文，供人工核对语义漂移（脚本不自动判语义）
+    Downgrade  引用目标不在本仓范围内（外部 URL / 跨仓限定 / 相对路径越出仓根），降级标注、不计缺陷
+    Unbound    无路径的裸 `L123`，仅计数，不判缺陷
+
+行数基准（与 runbook Step 1b 同一公式，**禁用 `--raw | wc -l`**）：
+
+    lines = content.count("\\n") + (1 if content and not content.endswith("\\n") else 0)
+
+即取 `grape git-repo contents --json-out` 解 base64 后的内容计数。`wc -l` 数的是换行符，
+末行无换行的文件会**少算 1 行**；而 `--raw` 在部分版本会在返回体末尾追加换行造成**多算 1 行**
+（#4182 观测），两个方向的偏差都不可信，因此统一以 `--json-out` 内容计数为唯一基准。
+
+豁免口径：围栏代码块的 info 串含 `line-refs-ignore` 的整段跳过（用于在文档里演示校验输出，
+避免示例路径被自身命中）。
+
+退出码：0 = 全部通过；1 = 存在 Critical / Required；2 = 输入或环境错误。
+环境：python3 单文件、零第三方依赖；`jq` 非必需。
+"""
 
 import argparse
 import base64
@@ -12,9 +51,12 @@ EXIT_OK = 0
 EXIT_DEFECT = 1
 EXIT_ERROR = 2
 
+# 引用原文在表格中的截断上限（保证表格可读）
 SNIPPET_MAX = 60
+# 语义抽查时展示的被引行原文长度
 LINE_TEXT_MAX = 100
 
+# 1) `path:L123`（可带跨仓限定 `owner/repo:path:L123`）
 RE_COLON = re.compile(
     r"(?<![\w/.\-])"
     r"(?:(?P<qual>[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+):)?"
@@ -22,6 +64,7 @@ RE_COLON = re.compile(
     r":L(?P<start>\d+)(?:-L?(?P<end>\d+))?"
     r"(?![\w])"
 )
+# 2) `path L123`
 RE_SPACE = re.compile(
     r"(?<![\w/.\-])"
     r"(?:(?P<qual>[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+):)?"
@@ -29,13 +72,16 @@ RE_SPACE = re.compile(
     r" L(?P<start>\d+)(?:-L?(?P<end>\d+))?"
     r"(?![\w])"
 )
+# 3) `[..](path#L123)`（含纯锚点 `[..](#L123)`）
 RE_LINK = re.compile(
     r"\]\(\s*(?P<path>[^)\s]+?)"
     r"#L(?P<start>\d+)(?:-L?(?P<end>\d+))?"
     r"\s*\)"
 )
+# 4) 裸 `L123`（无路径，仅计数）
 RE_BARE = re.compile(r"(?<![\w.:/\-])L(?P<num>\d+)(?![\w])")
 
+# 示例块豁免：围栏 info 串含 `line-refs-ignore` 的代码块整段跳过
 RE_IGNORE_FENCE = re.compile(
     r"^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*line-refs-ignore[^\n]*\n[\s\S]*?^[ \t]*(?P=fence)[ \t]*$",
     re.MULTILINE,
@@ -45,10 +91,11 @@ DEFAULT_REPO_ROOT = "."
 
 
 class EnvError(Exception):
-    pass
+    """输入或运行环境错误 → 退出码 2。"""
 
 
 def count_lines(text):
+    """行数基准（与 #4182 观测互斥的口径）：不使用 `--raw | wc -l`。"""
     if not text:
         return 0
     return text.count("\n") + (0 if text.endswith("\n") else 1)
@@ -61,6 +108,7 @@ def split_lines(text):
 
 
 def is_path_like(path):
+    """路径白名单：必须像文件路径（含 `/` 或带扩展名），排除纯数字 / 裸单词误匹配。"""
     if not path or path in (".", ".."):
         return False
     if path.startswith(("http://", "https://")):
@@ -75,12 +123,14 @@ def is_external_url(path):
 
 
 def normalize_path(path):
+    """清洗引用路径文本（保留 `./` / `../` 前缀，供按文档目录解析）。"""
     p = path.strip().strip("`'\"")
     p = p.rstrip(".,;:)")
     return p
 
 
 def mask_ignored_blocks(markdown_text):
+    """移除标注 `line-refs-ignore` 的围栏块（示例输出豁免）。"""
     return RE_IGNORE_FENCE.sub("", markdown_text)
 
 
@@ -90,6 +140,7 @@ def snippet(text):
 
 
 class SourceResolver:
+    """按目标 ref 读取被引文件内容：远程走 grape CLI，本地走工作区。"""
 
     def __init__(self, repo_root, repo=None, ref=None, grape_bin="grape"):
         self.repo_root = repo_root
@@ -131,7 +182,7 @@ class SourceResolver:
             err = (proc.stderr or proc.stdout or "").strip()
             low = err.lower()
             if "404" in low or "not_found" in low or "not found" in low or "no such file" in low:
-                return None
+                return None  # 悬空引用
             raise EnvError(
                 "读取 %s@%s 失败（grape git-repo contents 退出码 %d）：%s"
                 % (rel_path, self.ref, proc.returncode, err.splitlines()[0] if err else "无输出")
@@ -141,7 +192,7 @@ class SourceResolver:
         except ValueError:
             raise EnvError("grape git-repo contents 返回非 JSON：%s" % proc.stdout[:200])
         if not isinstance(payload, dict) or "content" not in payload:
-            return None
+            return None  # 目录或空响应 → 按悬空处理（行号引用不可能指向目录）
         if payload.get("encoding") == "base64":
             return base64.b64decode(payload["content"]).decode("utf-8", "replace")
         return payload.get("content") or ""
@@ -167,6 +218,10 @@ class SourceResolver:
         return text
 
     def resolve_path(self, path, md_dir):
+        """`./x` / `../x` 按 Markdown 所在目录解析成仓库内相对路径。
+
+        返回 (repo_relative_path | None, escaped)；escaped=True 表示落在仓库之外。
+        """
         if not path or not (path.startswith("./") or path.startswith("../")):
             return path, False
         base = os.path.abspath(self.repo_root)
@@ -190,6 +245,7 @@ class SourceResolver:
 
 
 def extract_refs(markdown_text, md_path=""):
+    """返回 (带路径引用列表, 裸行号列表)。"""
     md_dir = os.path.dirname(md_path) if md_path else ""
     found = []
 
@@ -219,6 +275,7 @@ def extract_refs(markdown_text, md_path=""):
     for match in RE_LINK.finditer(markdown_text):
         raw_path = match.group("path").strip()
         end_raw = match.group("end")
+        # 外部 URL 保留为引用并降级标注（不计缺陷）；其余不像路径的片段丢弃
         if not is_path_like(raw_path) and not is_external_url(raw_path):
             continue
         found.append(
@@ -234,6 +291,7 @@ def extract_refs(markdown_text, md_path=""):
             }
         )
 
+    # 同一跨度内多类正则命中时去重（保留先命中的具体引用），避免重复计数
     found.sort(key=lambda item: (item["span"][0], item["span"][1]))
     refs = []
     occupied = []
@@ -248,7 +306,7 @@ def extract_refs(markdown_text, md_path=""):
     for match in RE_BARE.finditer(markdown_text):
         s0, e0 = match.span()
         if any(s0 >= a and e0 <= b for a, b in occupied):
-            continue
+            continue  # 已包含在带路径引用内（如 `x.py:L10` / `x.py#L10`）
         bare.append(
             {
                 "kind": "bare",
@@ -265,6 +323,7 @@ def extract_refs(markdown_text, md_path=""):
 
 
 def evaluate(refs, resolver, our_repo):
+    """逐条判定，返回 (rows, counters)。"""
     rows = []
     counters = {"Critical": 0, "Required": 0, "Downgrade": 0, "Info": 0, "Unbound": 0}
 
@@ -274,6 +333,7 @@ def evaluate(refs, resolver, our_repo):
 
     for ref in refs:
         qual = ref.get("qual")
+        # 跨仓限定：owner/repo 与本仓不同 → 降级
         if qual and qual != our_repo:
             add(
                 {
@@ -284,6 +344,7 @@ def evaluate(refs, resolver, our_repo):
                 "Downgrade",
             )
             continue
+        # 外部 URL → 降级
         if is_external_url(ref["path"]) or "://" in ref["path"]:
             add(
                 {
@@ -319,6 +380,8 @@ def evaluate(refs, resolver, our_repo):
             )
             continue
 
+        # 普通相对链接（如 `[x](same.md#L5)`，无 `./` 前缀）：先按仓库根解析；
+        # 未命中时回退到 Markdown 所在目录（符合链接语义，避免同目录文件误报悬空）。
         candidates = [path]
         if (
             ref.get("kind") == "link"

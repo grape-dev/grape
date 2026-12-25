@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Doc guard: the station keeps the Agent feedback review right before handoff / tasks complete."""
 import os
 import unittest
 

@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+"""scene.json 静态校验 S1-S4（阻断）+ S5 提示。用法: check_scene_json.py {scene.json}
+
+S5（nodes[].skill_id 为空）只作提示，不计入 findings：仓库既有 scene.json 一律不写该字段，
+回填发生在 sre 发布阶段，静态门不能据此把按仓约定产出的资产判不通过。
+"""
 import json
 import re
 import sys
