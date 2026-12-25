@@ -1,8 +1,3 @@
-"""Issue #246 场景预置自定义参数测试。
-
-覆盖：merge 合并（仅追加不覆盖）、get 返回 preset 标记、save preset 保护
-（不可删/不可改名/scope 锁定/仅值可更新）、空值沿用 default 或旧值。
-"""
 import json
 import pytest
 
@@ -63,7 +58,7 @@ _PRESET_JSON = json.dumps([
 
 def test_merge_preset_appends_missing_only():
     from src.domains.mgmt.routes.scenes import _merge_preset_custom_fields
-    _seed_scene("s1")  # 初始 advanced_options={}
+    _seed_scene("s1")
     _merge_preset_custom_fields("s1", RK, _PRESET_JSON)
     ao = _read_ao()
     names = {f["name"] for f in ao["custom_fields"]}
@@ -80,8 +75,8 @@ def test_merge_preset_does_not_overwrite_user_config():
     _merge_preset_custom_fields("s1", RK, _PRESET_JSON)
     ao = _read_ao()
     by_name = {f["name"]: f for f in ao["custom_fields"]}
-    assert by_name["AI_MODEL"]["value"] == "user-chosen"  # 不覆盖
-    assert "AI_API_KEY" in by_name                          # 缺失项被追加
+    assert by_name["AI_MODEL"]["value"] == "user-chosen"
+    assert "AI_API_KEY" in by_name
 
 
 def test_get_advanced_options_returns_preset_flag():
@@ -107,7 +102,6 @@ def test_save_preset_protected_fields():
         ],
         "preset_custom_fields": json.loads(_PRESET_JSON),
     }))
-    # 前端提交：preset 项只带 value 变化；试图改名/改 scope 应被后端锁定为声明值
     save_advanced_options(
         "s1",
         _Body("main", [
@@ -116,17 +110,14 @@ def test_save_preset_protected_fields():
         ]),
         user={"user_id": 0}, repo="org/presetenv")
 
-    # 保存后重新 GET：
     d = get_advanced_options("s1", user={"user_id": 0}, repo="org/presetenv")
     names = {x["name"] for x in d["custom_fields"]}
     by_name = {x["name"]: x for x in d["custom_fields"]}
-    # preset 项保留；改名不生效（仍为 AI_MODEL，无改名后的 key）
     assert "AI_MODEL" in names and "AI_API_KEY" in names and "HACKED" in names
     preset_names = {x["name"] for x in d["custom_fields"] if x["preset"]}
     assert preset_names == {"AI_MODEL", "AI_API_KEY"}
-    assert by_name["AI_MODEL"]["value"] == "gpt4"       # 值更新生效
-    assert by_name["AI_MODEL"]["scope"] == ["all"]      # scope 被锁回声明
-    # AI_API_KEY 未被提交仍保留旧值（Issue #885：GET 占位返回，库内保留明文）
+    assert by_name["AI_MODEL"]["value"] == "gpt4"
+    assert by_name["AI_MODEL"]["scope"] == ["all"]
     assert by_name["AI_API_KEY"]["value"] == ""
     assert by_name["AI_API_KEY"]["has_value"] is True
 
@@ -139,14 +130,13 @@ def test_save_preset_cannot_be_deleted():
         ],
         "preset_custom_fields": json.loads(_PRESET_JSON),
     }))
-    # 前端只提交一个自定义项，未带 AI_API_KEY（试图删除）
     save_advanced_options(
         "s1",
         _Body("main", [{"name": "NEW_VAR", "value": "n", "is_secret": False, "scope": ["all"], "preset": False}]),
         user={"user_id": 0}, repo="org/presetenv")
     d = get_advanced_options("s1", user={"user_id": 0}, repo="org/presetenv")
     names = {x["name"] for x in d["custom_fields"]}
-    assert "AI_API_KEY" in names      # preset 不可删
+    assert "AI_API_KEY" in names
     assert names >= {"AI_API_KEY", "NEW_VAR"}
 
 
@@ -163,18 +153,15 @@ def test_merge_preset_default_value_applied():
 
 
 def test_description_persisted_and_locked():
-    """description 透传：merge 入库、get 返回、save 以声明锁定（忽略前端篡改）。"""
     from src.domains.mgmt.routes.scenes import _merge_preset_custom_fields, get_advanced_options, save_advanced_options
     preset = json.dumps([
         {"name": "AI_MODEL", "is_secret": False, "scope": ["all"], "default_value": "", "description": "模型名称，如 gpt-4o"},
     ])
     _seed_scene("s1")
     _merge_preset_custom_fields("s1", RK, preset)
-    # merge 后 GET 返回 description
     d1 = get_advanced_options("s1", user={"user_id": 0}, repo="org/presetenv")
     item1 = [x for x in d1["custom_fields"] if x["name"] == "AI_MODEL"][0]
     assert item1["description"] == "模型名称，如 gpt-4o"
-    # save 时前端传入篡改 description → 后端以声明锁定为原值
     save_advanced_options(
         "s1",
         _Body("main", [{"name": "AI_MODEL", "value": "gpt-4o", "is_secret": False, "scope": ["all"], "preset": True, "description": "HACKED"}]),

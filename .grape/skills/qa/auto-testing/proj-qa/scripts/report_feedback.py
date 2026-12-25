@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Write a [call_feedback] issue when a skill run fails (skill-level defect only).
-
-Usage:
-  report_feedback.py --scene {name} --skill {skill} --severity stability \
-      --phenomenon "…" --repro "…" --expected "…" --actual "…" \
-      [--repo owner/repo] [--dry-run]
-
-Rules (from the scene spec):
-- title prefix [call_feedback]; body names scene + skill + phenomenon + repro + expected vs actual;
-- only blocking / severe / stability / authenticity; suggestions are NOT filed;
-- one open feedback per (skill, phenomenon-prefix); duplicates are skipped;
-- label 场景自进化 is applied via the git-repo API (session token); if that is 403 the body
-  carries `标签：场景自进化` and the script reports label_pending.
-
-Exit 0 = created or duplicate; 2 = error; 3 = dry-run.
-"""
 import argparse
 import json
 import os
@@ -114,7 +98,6 @@ def main():
         return 0
     print("CREATED #%s" % num)
 
-    # 标签（session-only）；失败不阻断，正文已带标签说明
     rc2, out2, err2 = grape(["git-repo", "issues", "update", "--owner", owner,
                              "--repo", name, "--number", str(num),
                              "--json", '{"labels":"场景自进化"}', "--json-out"])

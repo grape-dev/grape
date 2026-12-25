@@ -1,10 +1,3 @@
-"""Issue #4766：QA pending-review 指引与 PR 订阅场景注入的载体变量一致。
-
-PR 无关联 Issue 场景运行时只注入 `GRAPE_PR_TICKET_ID` 与 `PR_NUMBER`，不注入
-`GRAPE_ISSUE_ID`/`ISSUE_NUMBER`（Issue #528/#3593）。置审核点必须按
-`GRAPE_PR_TICKET_ID` 是否存在分派：PR-only 用 `$PR_NUMBER`，真实 Issue 用卡片 id。
-守卫覆盖三份 runbook 与两个技能主入口，断言的是承载契约的置点行，不是散文措辞。
-"""
 import os
 import re
 
@@ -75,8 +68,6 @@ def test_skill_main_entries_dispatch_pending_review_on_pr_ticket_carrier():
 
 
 def test_continuations_carry_issue_id_and_resolve_next_round():
-    """review-pass/review-reject 必带 --issue_id；下一轮不继承 PLACED_ISSUE_ID，
-    须先按载体（status get 伪 id / 真实 Issue 卡片 id）重新解析续接 id。"""
     for rel in _CONTINUATION_DOCS:
         text = _read(rel)
         assert 'status get --issue_id "$GRAPE_PR_TICKET_ID"' in text, (

@@ -1,11 +1,3 @@
-"""Issue #574: 事件信息中 Skill 展示改为场景选择时的显示名称。
-
-覆盖：
-- GET /api/events/detail/{seq} 返回 skill_display_name（skill 表 display_name，条件与场景选择处一致）
-- skill 表无记录 / display_name 为空 → skill_display_name 为空串（前端回退 Skill ID）
-- GET /api/autopilot/tasks/{id} 与 GET /api/autopilot/tasks 返回 display_name
-- events.js / autopilot.js 源码优先使用 display_name 回退 skill_name（含 JS 语法校验）
-"""
 import os
 import subprocess
 
@@ -80,7 +72,6 @@ def _detail_client(seq):
 def _ap_client():
     uid = _make_user()
     token = _jwt(uid["id"], uid["username"])
-    # 用户需为仓库托管成员（list_tasks 按 managed_repos 过滤）
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (RK,))
@@ -105,7 +96,6 @@ def _seed_task(task_id, skill):
         db.commit()
 
 
-# ── 事件详情 skill_display_name ──
 
 class TestEventDetailSkillDisplayName:
     def test_returns_skill_display_name_from_skill_table(self):
@@ -154,7 +144,6 @@ class TestEventDetailSkillDisplayName:
             _clean_skill("qa-cli")
 
 
-# ── Autopilot 任务 display_name ──
 
 class TestAutopilotTaskDisplayName:
     def test_task_detail_returns_display_name(self):
@@ -210,7 +199,6 @@ class TestAutopilotTaskDisplayName:
                 db.commit()
 
 
-# ── 前端源码断言 ──
 
 BASE_SRC = os.path.join(ROOT, "src", "api", "frontend", "shell", "js", "pages")
 

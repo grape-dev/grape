@@ -1,16 +1,3 @@
-"""Issue #7401 / PR !1929 验收：/api/issues/mine 并发 8 次 < 0.7 × 串行。
-
-mine 的组织个人标记判定原先走 ``is_org_personal``（进程级 ``db_lock``）：长事务
-持锁时请求线程在该点上排队，8 个并发请求退化成串行。请求读路径改走
-``is_org_personal_read`` 的免锁只读通道后，同一读点应能重叠。
-
-用例把组织判定读点替换为固定耗时：串行基线为 N × 耗时；并发若仍持进程级锁，耗时会
-重新逼近串行，比值 ≥ 0.7 即红色。
-
-身份/凭据关联读（``_get_gitcode_user_by_user_id``）在用例中保持真实调用——它是
-另一处曾取进程级 ``db_lock`` 的串行点，下面用「锁被他人持有」的确定性用例单独
-守住该调用不触锁。
-"""
 import os
 import sys
 import threading
@@ -30,7 +17,6 @@ _MINE_DEFAULTS = dict(status="", repo_key="", sort_order="desc", mode="default",
 
 
 def _stub_reads(monkeypatch):
-    """分离出组织判定读点：其余查询返回空集，耗时只由读点决定。"""
     import src.domains.runtime.issues_center as ic
 
     monkeypatch.setattr(ic, "_query_tasks", lambda *a, **k: [])
@@ -68,7 +54,7 @@ def test_mine_parallel_beats_serial_without_db_lock(monkeypatch):
     def _request():
         try:
             _call_mine()
-        except BaseException as e:  # noqa: BLE001 - 线程内失败回主线程断言
+        except BaseException as e:
             errors.append(e)
 
     threads = [threading.Thread(target=_request) for _ in range(_READERS)]
@@ -86,7 +72,6 @@ def test_mine_parallel_beats_serial_without_db_lock(monkeypatch):
         f">= {_PARALLEL_RATIO:.1f}")
 
 def test_identity_read_skips_process_db_lock():
-    """身份/凭据关联读不得触碰进程级 db_lock：锁被他人持有时仍能快速返回。"""
     import src.domains.runtime.issues_center as ic
     from src.kernel.session_manager import db_lock
 

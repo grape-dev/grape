@@ -1,10 +1,3 @@
-"""Issue #5182 B2：域兼容游标执行 CREATE INDEX IF NOT EXISTS（判存 + 建索引）。
-
-MySQL 不支持 `CREATE INDEX IF NOT EXISTS`（1064）。`mysql_compat` 的会话游标
-`Cursor.execute` 一直有特判，但三库分域拓扑走 `db_registry._CompatCursor` →
-`run_virtual_sql`，此前不含该语句 → 原样透传 MySQL，迁移 202611260012 永不盖章。
-本用例钉住抽出的公共 helper 在 `run_virtual_sql` 路径上的行为。
-"""
 from __future__ import annotations
 
 import pytest
@@ -79,7 +72,6 @@ def test_unrelated_sql_not_claimed():
     assert run_virtual_sql(raw, "SELECT 1") is False
 
 def test_virtual_sql_leading_whitespace_plain_index_stays_plain():
-    """前导空白 + 列名含 unique 不得被误判为 UNIQUE（Issue #5182 Nit）。"""
     raw = _FakeRawCursor(exists=False)
     run_virtual_sql(raw, "  CREATE INDEX IF NOT EXISTS idx_run ON t(unique_flag)")
     created = raw.created()[0]

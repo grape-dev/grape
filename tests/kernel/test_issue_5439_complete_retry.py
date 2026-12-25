@@ -1,9 +1,3 @@
-"""Issue #5439：complete 收口路径锁等待退避重试的单元回归。
-
-重点看护 QA 指出的两点：
-- 退避梯度 1s→2s→4s→8s→16s 在默认预算下**每一档都可达**（预算只计等锁时长）；
-- 预算耗尽的 ERROR 日志带上本次已重试次数（``retries`` / ``extra.db_lock_retries``）。
-"""
 from __future__ import annotations
 
 import threading
@@ -18,22 +12,21 @@ class _FakeLog:
     def __init__(self) -> None:
         self.records: list[tuple[str, dict]] = []
 
-    def error(self, msg, *args, **kwargs):  # noqa: A003 - 模拟 logger.error
+    def error(self, msg, *args, **kwargs):
         self.records.append((msg % args if args else str(msg),
                              kwargs.get("extra") or {}))
 
-    def warning(self, msg, *args, **kwargs):  # noqa: A003
+    def warning(self, msg, *args, **kwargs):
         self.records.append((msg % args if args else str(msg),
                              kwargs.get("extra") or {}))
 
 
 class _NeverAcquire:
-    """底层锁永远拿不到（模拟持续拥塞），用于稳定复现整条退避梯度。"""
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         return False
 
-    def release(self) -> None:  # pragma: no cover - 不会进入临界区
+    def release(self) -> None:
         pass
 
 
@@ -89,11 +82,6 @@ def test_budget_reads_override_set_by_context_not_env_on_each_call(monkeypatch):
 
 
 def test_request_budget_is_shared_across_sequential_acquires(monkeypatch):
-    """Issue #5439 S1：预算按**单请求**计——同一次 complete 内多段 acquire 共享剩余额度。
-
-    第一段耗尽 0.12s 预算后，第二段不得重置出新的 30s/0.12s（否则多段叠加逼近网关
-    超时）。用真实持锁 + 缩短单次预算复现；断言第二段没有任何退避重试。
-    """
     retries: list[int] = []
     monkeypatch.setattr(dlm.time, "sleep", lambda s: None)
     monkeypatch.setenv(dlm.ACQUIRE_TIMEOUT_ENV, "0.05")

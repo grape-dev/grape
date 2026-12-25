@@ -1,31 +1,3 @@
-"""守卫：迁移的执行域必须与「4 进程 × 3 域 × 表属主」的真实拓扑对齐。
-
-背景（2026-11-20 审计 F2/F3，主人补充「架构是 4 进程形态」）
-
-真源是 `scripts/grape-systemd-run.sh`：
-    mgmt    → grape_mgmt_db      → GRAPE_MIGRATION_OWNER=mgmt     （走 init_database）
-    event   → grape_runtime_db   → GRAPE_MIGRATION_OWNER=runtime  （run_domain_migrations）
-    worker  → grape_runtime_db   → GRAPE_MIGRATION_OWNER=""       （与 event 共库，不跑迁移）
-    insight → grape_insight_db   → GRAPE_MIGRATION_OWNER=insight
-
-两处缺省语义**不对称**，这是假绿的根：
-- 执行器 `_migration_domain_allows`：`m.domains or ("mgmt",)` → 不写 domains 等价「只在 mgmt 跑」；
-- `run_domain_migrations`：`m.domains or ()` → 不写 domains 的迁移在 runtime/insight **永不执行**。
-所以「属主不是 mgmt 的迁移」若不显式声明属主域，就会：mgmt 里被 `_owned_skip` 跳过
-（`_ensure_column` 默认静默返回 False）却照样盖章，属主域又压根不跑 → 台账有、列没有。
-
-按 4 进程映射逐条判四类违规：
-- V1 属主域（非 mgmt）未显式出现在 `m.domains`
-- V2 属主域没有对应的「跑迁移的进程」（该迁移永远不会被执行）
-- V3 会在非属主进程执行，但 fn 里没有任何存在性/类型探针（缺表即 1146/1347 空转）
-- V4 在非属主进程执行且调 `_ensure_column`，却没开 `raise_on_guard=True`（跳过仍盖章）
-
-跨库感知迁移（fn 含 `uses_own_dsn(` / `db_registry.transaction(` / `_migration_conn(`）
-**不豁免 V1**（声明域仍要正确），V3/V4 由它们自己的类型探针兑现。
-
-`EXCEPTIONS` 是存量例外登记（不是白名单树洞）：每条写明违规类别与原因，集合必须与实测
-违规**逐条相等** —— 修掉一条要同步删一行，新增未登记的一律判红。
-"""
 import inspect
 import json
 import os
@@ -52,7 +24,6 @@ WRITE_DDL = [
 PROBE_MARKERS = ("_base_table_present(", "_table_present(", "information_schema",
                  "PRAGMA table_info", "IF NOT EXISTS")
 
-# 存量例外：version → (违规类别, 原因)。修好一条就删一行（集合必须精确相等）。
 EXCEPTIONS = {
     "202611060002": ("V1,V3,V4",
                      "branch_guard_state 由 runtime/schema_ddl.py 建表（owner=runtime），"
@@ -71,7 +42,6 @@ EXCEPTIONS = {
 
 
 def _processes() -> dict:
-    """从 systemd 启动器解析 4 进程真相：module / db / domain / 谁跑本域迁移。"""
     script = open(SYSTEMD_SCRIPT, encoding="utf-8").read()
     modules = dict(re.findall(
         r"^\s+(mgmt|event|worker|insight)\)\s+module=\"([^\"]+)\"", script, re.M))
@@ -119,7 +89,7 @@ def _violations() -> dict:
             continue
         try:
             src = inspect.getsource(m.fn)
-        except Exception:  # pragma: no cover - 动态/C 扩展函数
+        except Exception:
             continue
         tables = _write_ddl_tables(src, ownership)
         if not tables:
@@ -145,7 +115,6 @@ def _violations() -> dict:
 
 
 def test_process_map_matches_four_process_topology():
-    """4 进程 × 3 域 × 每域恰好一个迁移执行者（worker 与 event 共库且不跑迁移）。"""
     procs = _processes()
     assert set(procs) == {"mgmt", "event", "worker", "insight"}
     for role, p in procs.items():
@@ -184,12 +153,10 @@ def test_no_new_migration_violates_the_process_domain_contract():
 
 
 def test_default_domain_asymmetry_is_the_known_trap():
-    """本守卫 V1 的依据：缺省域只等于 mgmt（执行器），runtime/insight 只见显式声明。"""
     from src.api import db_setup
 
     assert "m.domains or ()" in inspect.getsource(db_setup.run_domain_migrations), (
         "run_domain_migrations 的缺省应是「谁都不跑」；若改成 or ('mgmt',)，本守卫的 V1 判据要同步")
-    # dataclass 已把「未声明」归一成 ("mgmt",)：静态判据据此认缺省域=mgmt
     mgmt_only = next(m for m in db_setup._MIGRATIONS if tuple(m.domains) == ("mgmt",) and m.fn)
     assert db_setup._migration_domain_allows(mgmt_only, "mgmt") is True, "缺省域只在 mgmt 跑"
     assert db_setup._migration_domain_allows(mgmt_only, "runtime") is False, (
@@ -199,7 +166,6 @@ def test_default_domain_asymmetry_is_the_known_trap():
 
 
 def test_issue_org_snapshot_migration_runs_in_the_owner_domain():
-    """F3 回归：issue 属主 runtime → 登记在 runtime，且被跳过时必须显式失败不盖章。"""
     from src.api import db_setup
 
     mig = next(m for m in db_setup._MIGRATIONS if m.version == "202611183010")
@@ -208,7 +174,6 @@ def test_issue_org_snapshot_migration_runs_in_the_owner_domain():
 
 
 def test_org_table_rename_migration_skips_tables_missing_in_this_domain():
-    """F2 回归：跨域迁移（6 表=mgmt、issue=runtime）逐表探基表，缺表跳过。"""
     from src.api import db_setup
 
     mig = next(m for m in db_setup._MIGRATIONS if m.version == "202611191000")
@@ -218,7 +183,6 @@ def test_org_table_rename_migration_skips_tables_missing_in_this_domain():
 
 
 def test_base_table_present_probe_on_sqlite():
-    """探针语义（SQLite）：有表 True / 缺表 False / 探针异常按存在处理。"""
     import sqlite3
 
     from src.api.db_setup import _base_table_present
@@ -237,7 +201,6 @@ def test_base_table_present_probe_on_sqlite():
 
 
 def test_issue_snapshot_migration_fails_loudly_when_run_outside_owner_domain(monkeypatch):
-    """行为自证：非属主进程执行 F3 那条迁移必须抛错（不盖章），不能静默返回。"""
     from src.api import db_setup
     from src.kernel import table_ownership
 

@@ -1,8 +1,3 @@
-"""Issue #7677：claim 候选批量化后的并发正确性。
-
-锁内仍保留「状态/路由/池/会话串行槽」的批量复核 + `status='queued'` 条件 UPDATE，
-因此并发争抢、同会话串行、停放期与 bound fail-closed 的行为不得放宽。
-"""
 import threading
 
 import pytest
@@ -112,12 +107,6 @@ def test_bound_claim_fails_closed_without_claiming_other(monkeypatch):
 
 
 def test_lock_in_recheck_blocks_empty_issue_candidate_on_agent_holder(monkeypatch):
-    """锁内复核按 agent_session_id 兜住锁外枚举后才出现的占槽者（竞态）。
-
-    活跃行 issue_session_id 非空、agent_session_id=X，候选 issue_session_id 为空、
-    agent_session_id=X。锁外枚举时占槽者尚未 active，锁内复核必须按 agent 会话拦住
-    候选，否则同一 agent 会话被两个任务并发执行。
-    """
     cand = _enqueue(1)
     with db_lock:
         db.cursor().execute(
@@ -130,7 +119,6 @@ def test_lock_in_recheck_blocks_empty_issue_candidate_on_agent_holder(monkeypatc
             "UPDATE agent_tasks SET status='running' WHERE id=?", (holder,))
         db.commit()
 
-    # 模拟竞态：锁外枚举/预筛发生在占槽者进入 running 之前，快照里没有它。
     monkeypatch.setattr(svc, "_recover_stale_dispatched", lambda: None)
     monkeypatch.setattr(svc, "_claim_runtime_candidates", lambda *a, **k: [cand])
     monkeypatch.setattr(

@@ -1,11 +1,3 @@
-"""Issue #6075：分支守卫 cannot-verify（依赖未装配）的错误码与恢复指引。
-
-覆盖：
-- 依赖未装配（kernel port 未绑定）归入 dependency-not-assembled 错误码；
-- Issue #7595 起该路径不放行：无租约降级校验一律非成功态，并给会话内自检清单；
-- 真实校验不通过（PR merged）使用 verification-failed 错误码，与依赖故障可区分；
-- 恢复指引不再指向不存在的 /opt/grape/scripts/install-worker.sh，路径真实存在。
-"""
 import json
 import os
 import subprocess
@@ -38,7 +30,6 @@ def _isolate_guard_state(monkeypatch):
         pass
 
 
-# ===================== git 夹具 =====================
 
 def _git(*args, cwd=None):
     env = os.environ.copy()
@@ -76,7 +67,6 @@ def _write_workspace_lease(repo, ttl=3600):
 
 
 class _UnboundPortLock:
-    """租约 lock 桩：抢锁抛 PortNotBound（模拟钩子进程未装配 kernel port）。"""
 
     def __init__(self, holder="fake-lock-holder"):
         self._holder = holder
@@ -105,7 +95,6 @@ def _ref_line(local, remote, branch=BRANCH):
     return f"refs/heads/{branch} {local} refs/heads/{branch} {remote}\n"
 
 
-# ===================== 错误码拆分 =====================
 
 def test_dependency_not_assembled_code_in_blocked_lease(monkeypatch):
     monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: _UnboundPortLock())
@@ -119,7 +108,6 @@ def test_dependency_not_assembled_code_in_blocked_lease(monkeypatch):
     msg = lease["message"]
     assert "dependency-not-assembled" in msg
     assert "会话内自检清单" in msg
-    # 真实可执行入口：不能指向部署后不存在的 /opt/grape/scripts/install-worker.sh
     assert "/scripts/install-worker.sh" not in msg
     assert "install-worker.sh" in msg
 
@@ -137,14 +125,11 @@ def test_verification_failed_code_distinct():
 def test_repair_hints_point_to_existing_installer():
     for hint in (bg.UNVERIFIED_REPAIR_HINT, bg.HOOK_REPAIR_HINT):
         assert "install-worker.sh" in hint
-        # 用户按 /opt/grape/scripts/install-worker.sh 找不到脚本——不得再指向 scripts/ 子目录
         assert "/scripts/install-worker.sh" not in hint
-    # 仓库内真实安装脚本源存在（由 GET /api/runtime/install 下发）
     root = bg._hook_root()
     assert os.path.isfile(os.path.join(root, bg.WORKER_INSTALL_SCRIPT_SOURCE_REL))
 
 
-# ===================== 依赖未装配：钩子一律阻断 =====================
 
 def test_hook_blocks_fast_forward_when_port_unbound_even_with_lease(
         tmp_path, monkeypatch, capsys):

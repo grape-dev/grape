@@ -1,16 +1,3 @@
-"""Issue #6230 端点级回归：dsh 不续接外部 session id——gate 结果真正下传引擎。
-
-QA 复审指出的缺口：dsh 分支只落在 `_engine_aware_session_gate`，但 /send、/send/stream
-把 `_build_chat_prompt_for` 返回值丢弃（`prompt, _ =`）后，再用非引擎感知的
-`startswith("ses_")` 重新派生 runtime_session_id，导致 ses_ 仍被下传 dsh。
-
-本文件覆盖真正下传 session_id 的链路：
-- /send direct：stream_chat_agent(session_id=...)
-- /send/stream direct：stream_chat_agent(session_id=...)
-- /send 队列（_enqueue_chat）：enqueue_task(runtime_session_id=...)
-- /send/stream 队列：enqueue_task(runtime_session_id=...)
-含 opencode 正控（ses_ 应保留），确保 dsh 门未误清其它引擎会话。
-"""
 import pytest
 from unittest.mock import AsyncMock, patch
 

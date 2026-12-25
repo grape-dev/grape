@@ -1,4 +1,3 @@
-"""A14: legacy API Key backfill must accept main-DB tuple rows and freeze cutoff."""
 
 from __future__ import annotations
 
@@ -17,7 +16,6 @@ class _FakeCursor:
 
 
 class _FakeMainDB:
-    """sqlite/MySQL default cursors return tuples, not sqlite3.Row."""
 
     def __init__(self, max_id=42, keys=((42, "u1"),)):
         self.max_id = max_id

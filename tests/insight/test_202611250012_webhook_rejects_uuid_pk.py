@@ -1,9 +1,3 @@
-"""迁移 202611250012（grape_t_obs_webhook_rejects UUID 主键）回归。
-
-PR #2245 复审 SUP-1：迁移在「DROP 被清理门槛拦截 → raise 不盖章 → 下次启动重试」
-路径上必须幂等——主键由旧行确定性派生，重试只能落回同一 PK，不能把台账行搬成两倍。
-本文件把四条不变量固定下来：建新表、确定性搬行、被拦时不盖章、重试不重复。
-"""
 import os
 import sys
 
@@ -11,14 +5,13 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.migrations import webhook_rejects_uuid_pk as mig  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.insight.migrations import webhook_rejects_uuid_pk as mig
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:issue2245/sup1"
 
 
 def _reset_tables():
-    """清场：只动本用例的旧表/新表与测试行（repo_key 前缀 issue2245 之外一律不碰）。"""
     with db_lock:
         c = db.cursor()
         c.execute(f"DROP TABLE IF EXISTS {mig.NEW_TABLE}")
@@ -77,7 +70,6 @@ def test_creates_new_table_and_moves_rows_deterministically():
     assert mig.NEW_TABLE in present
     assert mig.OLD_TABLE not in present, "搬完必须删掉旧表"
 
-    # 主键由 (旧 id, 固定命名空间) 确定性派生
     import uuid
     expected = {uuid.uuid5(mig._ID_NAMESPACE, f"{mig.OLD_TABLE}:{i}").hex for i in (1, 2, 3)}
     assert set(_ids(mig.NEW_TABLE)) == expected
@@ -99,14 +91,12 @@ def test_drop_blocked_raises_and_retry_does_not_duplicate(monkeypatch):
     monkeypatch.setattr(ds, "_destructive_ddl", lambda *a, **k: False)
     with pytest.raises(RuntimeError):
         mig.migrate()
-    # 被拦时新表已有行，但旧表仍在（不盖章 → 下次启动重试）
     assert _count(mig.NEW_TABLE) == 3
     with db_lock:
         present = {r[0] for r in db.cursor().execute(
             "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     assert mig.OLD_TABLE in present
 
-    # 重试（门槛放行）→ 同一批行落回同一主键，行数不翻倍，旧表被删
     monkeypatch.undo()
     moved = mig.migrate()
     assert _count(mig.NEW_TABLE) == 3, "重试不得产生重复台账行（SUP-1）"
@@ -128,7 +118,6 @@ def test_converged_reports_missing_objects():
 
 
 def test_converged_rejects_wrong_primary_key_shape():
-    """I1（PR #2245 复审）：新表存在但主键形态不对时 post_check 必须 raise，不能盖章。"""
     mig.migrate()
     with db_lock:
         c = db.cursor()

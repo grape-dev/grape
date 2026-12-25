@@ -1,22 +1,3 @@
-"""Provider report / task-env failure signalling anchors.
-
-Two silent-failure paths are pinned here, both of which used to report success
-while nothing had been stored or had no diagnostics at all:
-
-- ``cloud_worker._report_providers_once``: the API client folds 5xx/timeout into
-  an empty dict, so an empty report response was logged as
-  ``sandbox provider reported: provider_id= templates=0 engines_detected=0`` and
-  never counted as a failure. The probe retry loop therefore exited after the
-  first round and the platform kept zero templates/engine bindings.
-- ``runtime_task_env``: a credential read failure only logged a WARNING and
-  returned an empty env, which the worker reported as "no LLM credentials,
-  config skipped" and the engine finally turned into "No LLM provider
-  configured" -- unreadable for a user who did configure credentials.
-
-Both are source anchors: the code lives inside a long-lived coroutine and a
-FastAPI route respectively, and the assertions below pin the exact branch shape
-that must survive future refactors.
-"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -35,7 +16,6 @@ def _routes_src() -> str:
 
 
 def _report_branch(src: str) -> str:
-    """The slice from the report call to the end of its except branch."""
     start = src.find("_rep = await client.sandbox_provider_report(")
     assert start != -1, "cloud_worker 不再调用 sandbox_provider_report"
     end = src.find("return _failed", start)
@@ -48,8 +28,6 @@ def test_empty_report_response_is_counted_as_pending():
     assert 'if _rep and _rep.get("status", "ok") == "ok":' in seg, \
         "成功判据须看 status（仅判非空会把降级 200 体当成功）"
     assert "did not succeed" in seg, "失败响应缺少显式 WARNING"
-    # 切片必须收窄到 else 分支自身：segment 后面紧跟的 except 分支也含
-    # `_failed += 1`，切到段尾会让断言命中 except 的计数而恒过（变异测试会暴露）。
     else_start = seg.find("else:")
     except_start = seg.find("except Exception as _re:")
     assert else_start != -1 and except_start > else_start, "空响应分支或其后 except 分支缺失"
@@ -75,8 +53,6 @@ def test_task_env_failure_returns_explicit_missing_marker():
     assert '"llm_cred_source": "env_error"' in branch, \
         "失败来源需与「用户确实没配凭据」区分（env_error，而非 user/repo/error）"
     assert "任务环境准备失败" in branch, "提示需中性描述（本块涵盖取任务/场景/凭据多步）"
-    # 泄漏断言按 hint 整行判定：不只拦 {_e} 这类紧邻形态，"+ str(_e)" / "% (_e,)"
-    # 等拼接同样属于回显原始异常。
     hint_lines = [ln for ln in branch.splitlines() if "llm_cred_hint" in ln]
     assert hint_lines, "异常分支缺少 llm_cred_hint"
     for ln in hint_lines:

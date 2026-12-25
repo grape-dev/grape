@@ -1,10 +1,3 @@
-"""direct 模式 chat 会话 token 注入回归测试（chat-direct-session-token-injection-design.md）。
-
-任务会话（绑定真实仓库）的 Chat Agent 在 direct 执行时须注入 GRAPE_SESSION_TOKEN，
-否则无法调用仓库作用域内部端点（如 git-repo issue comment 回写澄清结论）。queue 模式已由
-enqueue_task 注入；本文件覆盖公共 helper `chat_session_env_extra`（Web 侧迁移后）与三条
-direct 调用点透传（chat.py 经公共 helper 注入，见 feishu-task-chat-direct-session-token-injection-design.md）。
-"""
 import pytest
 from unittest.mock import patch
 
@@ -15,7 +8,6 @@ from src.kernel.session_manager import db, db_lock, create_conversation
 
 
 def _seed_local_engine():
-    """本机直连引擎（credential_id=0）→ auto 语义下 chat 走 direct（与既有 direct 用例同款）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_runtimes WHERE credential_id=0 AND lower(name) != 'opencode'")
@@ -27,7 +19,6 @@ def _seed_local_engine():
             c.execute("INSERT INTO agent_runtimes (name, display_name, credential_id, installed, healthy, status, scope, owner_id) "
                       "VALUES ('opencode','test-local',0,1,1,'online','global','')")
         db.commit()
-    # resolve_local_engine 有 30s 模块级缓存（engine_select.py:19/435），清掉避免吃到被其他测试清理的幽灵 runtime id
     from src.domains.runtime.engine import engine_select
     engine_select._resolve_local_cache.clear()
 
@@ -52,7 +43,6 @@ def client():
 
 class TestChatSessionEnvExtra:
     def test_real_repo_injects_session_token(self):
-        """真仓库 → 注入 tk_ 会话 token + GRAPE_CLI_MODE=WORKER，且作用域校验通过。"""
         from src.api.chat_session_env import chat_session_env_extra
         from src.kernel.auth_sdk.auth_token import verify_session_token, verify_session_token_for_repo
         env = chat_session_env_extra(99902, "test-conv", "gitcode:owner/repo")
@@ -67,7 +57,6 @@ class TestChatSessionEnvExtra:
         assert verify_session_token_for_repo(tok, "github:other/repo") is None
 
     def test_pseudo_or_empty_repo_no_token(self):
-        """伪仓库 / 空仓库 → 不注入 token 与 WORKER（一般对话行为不变）。"""
         from src.api.chat_session_env import chat_session_env_extra
         for repo_key in ("", "chat:99902"):
             env = chat_session_env_extra(99902, "conv-x", repo_key)
@@ -78,7 +67,6 @@ class TestChatSessionEnvExtra:
 
 class TestDirectChatInjectsToken:
     def test_send_task_conv_injects_token(self, client, monkeypatch):
-        """/chat/send direct + 任务会话 → stream_chat_agent 收到含 GRAPE_SESSION_TOKEN 的 env_extra。"""
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         _seed_local_engine()
         cid = create_conversation(99902, "gitcode:owner/repo", title="Issue #2",
@@ -101,7 +89,6 @@ class TestDirectChatInjectsToken:
         assert verify_session_token_for_repo(tok, "gitcode:owner/repo")
 
     def test_send_general_conv_no_token(self, client, monkeypatch):
-        """/chat/send direct + 一般对话 → 不注入 token（行为不变）。"""
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         _seed_local_engine()
         cid = create_conversation(99902, "", title="一般对话")

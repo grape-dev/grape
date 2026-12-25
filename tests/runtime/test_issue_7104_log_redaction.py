@@ -1,11 +1,3 @@
-"""Issue #7104：日志回显面收口。
-
-验证：
-- 写侧 report_messages 落库与 fanout 共用同一掩码副本（原始凭据不入库、不出实时通道）；
-- 读侧 messages/stream/info 对存量未脱敏行同一规则兜底；
-- 平台凭据精确值层与 configs 不可达时的降级；
-- redact 键名/JSON 值形态扩展（长度保留掩码，既有敏感模式语义不变）。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -20,12 +12,12 @@ from httpx import ASGITransport
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import src.domains.runtime.engine.registry  # noqa: E402,F401 先触发（绕开循环导入）
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.agents.sandbox.redact import RedactEngine, mask_secret_value  # noqa: E402
-from src.domains.runtime.engine import log_redaction as lr  # noqa: E402
-from src.domains.runtime.engine import service  # noqa: E402
-from src.domains.runtime.routes import task_logs as tl  # noqa: E402
+import src.domains.runtime.engine.registry
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.agents.sandbox.redact import RedactEngine, mask_secret_value
+from src.domains.runtime.engine import log_redaction as lr
+from src.domains.runtime.engine import service
+from src.domains.runtime.routes import task_logs as tl
 
 
 TASK_ID = "t_issue_7104"
@@ -92,11 +84,6 @@ def _auth_headers(token):
 
 
 async def _stream_first_frame(token, task_id=TASK_ID, since=0):
-    """读端点级 SSE 的首个 data 帧后立即断开。
-
-    端点的初始存量帧发送完就进入无限 live 循环；读到首帧即关闭响应，
-    生成器在 finally 中退订，不会等待 app 结束。
-    """
     app = __import__("src.api.main", fromlist=["app"]).app
     transport = _StreamingASGITransport(app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
@@ -130,9 +117,6 @@ class _ChunkStream(httpx.AsyncByteStream):
 
 
 class _StreamingASGITransport(httpx.AsyncBaseTransport):
-    """httpx 内置 ASGITransport 会等 app 协程结束后才返回且缓冲整段响应，
-    无限 SSE 生成器因此拿不到帧；这里按 ASGI 协议边发边读。
-    """
 
     def __init__(self, app):
         self.app = app
@@ -253,7 +237,6 @@ def test_read_side_masks_legacy_rows_same_entry_as_stream():
     assert masked_input["token_url"] == mask_secret_value(TOKEN_URL)
     assert SECRET not in json.dumps(msgs, ensure_ascii=False)
 
-    # SSE 的存量/尾随与 live 分支都走 tl._mask_messages / tl._read_engine，与这里同源
     assert tl._mask_messages(service.list_task_messages(TASK_ID),
                              tl._read_engine(service.get_task(TASK_ID))) == msgs
 
@@ -371,14 +354,12 @@ def test_keyname_rules_mask_value_keep_length(text, secret):
 
 
 def test_keyname_rule_floor_matches_legacy_payload_guard():
-    """键值规则值下限与旧 payload_guard 一致：裸值 ≥3 位起掩，2 位不误伤。"""
     engine = RedactEngine(mask=True)
     assert engine.redact("secret=ab").text == "secret=ab"
     assert engine.redact("secret=abc").text == "secret=" + "*" * 3
 
 
 def test_info_endpoint_masks_short_values_and_lowercase_private_key():
-    """H1：/info 提示词回显不得漏掉 3–7 位值、任意长度引号值与小写私钥块。"""
     u, token = _create_reader_token()
     prompt = ("token=abc123 pw=abc123 client_secret=\"ab\"\n"
               "-----begin rsa private key-----\n"
@@ -396,7 +377,6 @@ def test_info_endpoint_masks_short_values_and_lowercase_private_key():
 
 
 def test_unmatched_json_text_keeps_original_format():
-    """M1：无凭据命中的 JSON 文本不重排，缩进/长度不变。"""
     text = json.dumps({"steps": ["a", "b"], "note": "中文说明"},
                       indent=2, ensure_ascii=False)
     out = lr.redact_message({"type": "text", "data": text}, RedactEngine(mask=True))
@@ -404,14 +384,12 @@ def test_unmatched_json_text_keeps_original_format():
 
 
 def test_deeply_nested_json_message_is_not_dropped():
-    """CS3-08：1200 层嵌套 JSON 触顶 RecursionError 时回退整串正则，消息保留。"""
     deep = "[" * 1200 + "]" * 1200
     out = lr.redact_message({"type": "text", "data": deep}, RedactEngine(mask=True))
     assert out["data"] == deep
 
 
 def test_write_side_keeps_batch_when_json_is_deeply_nested():
-    """CS3-08：单条深嵌套消息不得让写侧整批丢失。"""
     _make_task()
     deep = "[" * 1200 + "]" * 1200
     service.report_messages(TASK_ID, [

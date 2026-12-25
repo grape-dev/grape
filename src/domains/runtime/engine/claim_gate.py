@@ -1,27 +1,3 @@
-"""可认领判定的单一真源（引擎可用性 → 容量 → 任务路由 → selector/pool → 磁盘）。
-
-三个入口此前各写一套判定：claim_by_tag（池认领）走
-``backend_health.claim_allowed`` + ``_has_verified_executor`` + 容量闸；定向 claim
-只走 ``claim_allowed``（不看执行器可信度）；重派选引擎则是一条
-``status='online' AND healthy=1`` 的 SQL，完全不过 half-open/容量。结果同一引擎
-在一个入口可认领、在另一个入口被拒（devbox 链上 runtime_id=NULL 与 claim 拒认领
-两套行为即由此而来）。
-
-本模块把判定收敛为固定顺序，命中即返回稳定 reason：
-
-1. 引擎后端可用性：``backend_status`` 熔断 + 冷却 + half-open。冷却已过即放行
-   一次半开试探，此时不再用该行 stale 的 ``healthy=0`` 二次拒绝——否则
-   ``backend_status=unavailable`` 的引擎永远无法用一次真实执行自证恢复；
-2. session 通道闸（session/new 熔断与 backend 熔断同尺）；
-3. 执行器可信度：``probe_status`` / ``worker_version`` / ``installed``；
-4. 容量：provider 容量满；worker（凭据）并发满；
-5. 任务路由：``runtime_id`` 绑定；``COALESCE(runtime_id,0)=0`` 视为回池，按池认领；
-6. ``pool_selector`` 圈池与 ``pool_engine_ids`` 名单；
-7. 磁盘：worktree 空间不足/清理失败，reason 明确为 ``disk``。
-
-新增闸门只改这里，三个调用点只翻译 reason。判定本身不写库；需要指标的调用点
-沿用既有 ``_note_disk_decision`` / claim_metrics 口径。
-"""
 from __future__ import annotations
 
 import json
@@ -52,11 +28,6 @@ _CAPACITY_SELECT_COLUMNS = _SESSION_CAPACITY_COLUMNS + ("runtime_type", "runtime
 
 
 def _is_missing_column_error(exc: Exception, columns) -> bool:
-    """只匹配「缺列」SQL 错误；其它 SQL/连接错误不得借老库降级掩盖。
-
-    按方言精确匹配报错里的列名：SQLite ``no such column: x``、
-    MySQL ``Unknown column 'x'``、PostgreSQL ``column "x" does not exist``。
-    """
     text = str(exc or "").lower()
     for col in columns:
         name = re.escape(str(col).lower())
@@ -70,17 +41,10 @@ def _is_missing_column_error(exc: Exception, columns) -> bool:
 
 
 def _capacity_compat_defaults(rid) -> tuple:
-    """老库缺 session/容量列时的安全默认行：无熔断、llm 可用、容量字段空缺省。"""
     return (rid, "", "{}", "", 0, 1)
 
 
 def _read_capacity_compat_rows(cursor, runtime_ids: list[int]):
-    """缺列时批量取仍存在的 runtime_type/runtime_info；二者也不存在则用默认值。
-
-    仅「缺列」错误可降级；锁/连接等其它读取失败返回 read_error，调用方按
-    fail-closed 拒绝认领，不能伪装成老库安全默认值。返回 (rows, read_error)，
-    rows 形态与 _SESSION_CAPACITY_SELECT 一致；缺行（runtime 不存在）不出现在 rows。
-    """
     ids = [int(x) for x in runtime_ids]
     if not ids:
         return [], False
@@ -106,7 +70,6 @@ def _read_capacity_compat_rows(cursor, runtime_ids: list[int]):
 
 
 def _read_capacity_compat_row(cursor, runtime_id: int):
-    """单条路径（老调用方/测试）复用批量实现，保证降级口径一致。"""
     rows, read_error = _read_capacity_compat_rows(cursor, [runtime_id])
     if read_error:
         return None, True
@@ -150,7 +113,6 @@ def _apply_session_capacity_row(state: dict, row) -> None:
 
 
 def _runtime_probe_state(cursor, runtime_id: int) -> dict:
-    """一次取回引擎判定所需字段（缺列的老库按缺省值降级，不抛异常）。"""
     out = _empty_probe_state()
     try:
         row = cursor.execute(
@@ -197,8 +159,6 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
             _SESSION_CAPACITY_SELECT + " FROM agent_runtimes WHERE id=?",
             (runtime_id,)).fetchone()
     except Exception as _sexc:
-        # 老库缺 session/容量列：安全默认值降级（不因缺列全量拒领）；
-        # 其它 SQL/连接错误必须 fail-closed，不能当「无 session 状态」放行。
         if _is_missing_column_error(_sexc, _CAPACITY_SELECT_COLUMNS):
             erow, _compat_read_error = _read_capacity_compat_row(cursor, runtime_id)
             if _compat_read_error:
@@ -214,7 +174,6 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
 
 
 def runtime_probe_states(cursor, runtime_ids) -> dict:
-    """批量取多个引擎的判定状态（两条查询覆盖全部候选，不逐候选往返）。"""
     ids = [int(x) for x in (runtime_ids or []) if int(x or 0) > 0]
     if not ids:
         return {}
@@ -279,8 +238,6 @@ def runtime_probe_states(cursor, runtime_ids) -> dict:
             f" FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall()
     except Exception as _sexc:
         if _is_missing_column_error(_sexc, _CAPACITY_SELECT_COLUMNS):
-            # 老库缺 session/容量列：一次批量取仍存在的 runtime_type/runtime_info
-            # 回安全默认行（缺列时避免逐 runtime N 次查询）。
             erows, _compat_read_error = _read_capacity_compat_rows(cursor, ids)
             if _compat_read_error:
                 for st in out.values():
@@ -303,7 +260,6 @@ def runtime_probe_states(cursor, runtime_ids) -> dict:
 
 
 def half_open_probe_pending(state: dict, now: float | None = None) -> bool:
-    """后端处于熔断态但冷却已过且半开占位为空 → 本次可放行一次半开试探。"""
     from src.domains.runtime.engine.backend_health import (
         BLOCKING_STATUSES, claim_eligible, _ts,
     )
@@ -329,25 +285,16 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
                        check_capacity: bool = True,
                        state: dict | None = None,
                        capacity_cache: dict | None = None) -> ClaimBlock:
-    """引擎级判定：后端可用性（含 half-open）→ session 闸 → 执行器 → 容量。
-
-    Lock contract：调用方已持有 db_lock（或只读游标）。候选择引擎时调用方可
-    传入已批量取回的 ``state`` 与单次判定内共享的 ``capacity_cache``。
-    """
     state = state if state is not None else _runtime_probe_state(cursor, runtime_id)
     if state.get("read_error"):
         log.warning(f"claim gate: runtime state read failed for {runtime_id}; fail-closed")
         return _block("runtime_read_error",
                       detail="read agent_runtimes failed; claim denied (fail-closed)")
     if not state.get("row_found"):
-        # 行不存在：候选 runtime 已被删或 id 非法，fail-closed 拒绝（旧定向 claim 读取
-        # 失败即拒绝；缺观测不是可认领凭据）。
         return _block("runtime_missing",
                       detail=f"runtime {runtime_id} not found; claim denied (fail-closed)")
     _probe = half_open_probe_pending(state, now)
     if not check_executor:
-        # 定向认领由 worker 自己按 runtime_id 取活，身份/存活已由这次调用证明；
-        # 本入口只收敛后端可用性（half-open）与容量闸，不重复用探活行判死。
         _probe = False
     if not _probe:
         from src.domains.runtime.engine.backend_health import claim_eligible
@@ -368,14 +315,13 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
                 if _half and session_guard.session_eligible(
                         state.get("session_until") or "", 0,
                         state.get("llm_ok"), now):
-                    # Rare half-open release needs the active-task check/write.
                     _st_allowed = session_guard.session_claim_allowed(
                         runtime_id, now=now, cursor=cursor)
             if not _st_allowed:
                 return _block("session_circuit", detail="session channel circuit open")
         elif not session_guard.session_claim_allowed(runtime_id, now=now, cursor=cursor):
             return _block("session_circuit", detail="session channel circuit open")
-    except Exception as _se:  # noqa: BLE001 - session 闸故障必须 fail-closed
+    except Exception as _se:
         log.warning(f"claim gate: session gate failed for {runtime_id}: {_se}")
         return _block("session_read_error",
                       detail="session gate check failed; claim denied (fail-closed)")
@@ -417,7 +363,7 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
                 runtime_row=_runtime_row)
             if _cap_blocked:
                 return _block("sandbox_capacity", detail=_cap_detail or "")
-        except Exception as _ce:  # noqa: BLE001 - 容量判定故障必须 fail-closed
+        except Exception as _ce:
             log.warning(f"claim gate: capacity check failed for {runtime_id}: {_ce}")
             return _block("capacity_read_error",
                           detail="capacity check failed; claim denied (fail-closed)")
@@ -426,7 +372,7 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
             from src.domains.runtime.engine.service import _worker_saturated
             if _worker_saturated(cursor, int(state.get("credential_id") or 0)):
                 return _block("worker_saturated")
-        except Exception as _we:  # noqa: BLE001 - 并发闸故障必须 fail-closed
+        except Exception as _we:
             log.warning(f"claim gate: worker saturation check failed for "
                         f"{runtime_id}: {_we}")
             return _block("worker_saturated_read_error",
@@ -472,10 +418,6 @@ def task_block_reason(task: dict, runtime_id: int, *, allow_broadcast: bool = Fa
                       provider_template_ready=None,
                       check_route: bool = True,
                       check_pool: bool = True) -> ClaimBlock:
-    """任务级判定：路由（COALESCE(runtime_id,0)）→ selector → 名单 → 磁盘。
-
-    纯判定、无副作用；``check_route=False`` 供已由 SQL 收窄过候选的通道复用。
-    """
     if not task:
         return _block("missing")
     if str(task.get("status") or "") != "queued":
@@ -515,27 +457,20 @@ def task_claim_block(cursor, runtime_id: int, task_id: str, *,
                      engine_uid: str = "", tags=None,
                      check_route: bool = True,
                      check_pool: bool = True) -> ClaimBlock:
-    """按 task id 读行 + 磁盘判定后调用 :func:`task_block_reason`。
-
-    判定委托给 service 的 ``_disk_guard_blocks`` / ``_selector_guard_blocks``
-    包装函数（模块属性在调用时解析）：既有指标与取证日志口径不变，也保留测试对
-    这两个守卫的替换缝。
-    """
     try:
         row = cursor.execute(
             "SELECT id, status, runtime_id, pool_agent_type, pool_engine_ids, "
             "pool_engine_uids, pool_selector FROM agent_tasks WHERE id=?",
             (task_id,)).fetchone()
-    except Exception as exc:  # noqa: BLE001 - 兼容缺列老库，但真读失败必须 fail-closed
+    except Exception as exc:
         log.debug(f"claim gate: task row full read failed {task_id}: {exc}")
         try:
-            # 缺列老库降级：至少拿 id/status/runtime_id 做路由闸，不绕过绑定。
             row = cursor.execute(
                 "SELECT id, status, runtime_id FROM agent_tasks WHERE id=?",
                 (task_id,)).fetchone()
             if row:
                 row = (row[0], row[1], row[2], "", "", "", "")
-        except Exception as exc2:  # noqa: BLE001 - 任务行读失败：拒绝认领
+        except Exception as exc2:
             log.warning(f"claim gate: task row read failed {task_id}: {exc2}")
             return _block("task_read_error",
                           detail="read agent_tasks failed; claim denied (fail-closed)")
@@ -551,7 +486,7 @@ def task_claim_block(cursor, runtime_id: int, task_id: str, *,
     selector_block_reason = ""
     try:
         disk_blocked = bool(_svc._disk_guard_blocks(cursor, task_id, runtime_id))
-    except Exception as exc:  # noqa: BLE001 - 磁盘守卫异常必须 fail-closed
+    except Exception as exc:
         log.warning(f"claim gate: disk decision failed {task_id}: {exc}")
         disk_blocked = True
         disk_block_reason = "disk_read_error"
@@ -559,7 +494,7 @@ def task_claim_block(cursor, runtime_id: int, task_id: str, *,
         try:
             selector_blocked = bool(
                 _svc._selector_guard_blocks(cursor, task_id, runtime_id))
-        except Exception as exc:  # noqa: BLE001 - selector 守卫异常必须 fail-closed
+        except Exception as exc:
             log.warning(f"claim gate: selector decision failed {task_id}: {exc}")
             selector_blocked = True
             selector_block_reason = "selector_read_error"

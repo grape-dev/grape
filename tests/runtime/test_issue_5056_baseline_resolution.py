@@ -1,11 +1,3 @@
-"""Issue #5056：worktree/branch 基线统一解析与校验。
-
-三条验收：
-1. 远端仅有 origin/master：worktree 基于 master 建成，不因 origin/main 缺失失败；
-2. origin/main、origin/master 均缺失：显式报「无可校验基线」，error_code 与
-   WORKSPACE_WORKTREE_CONFLICT 可区分，失败现场落 requested 候选与 show-ref 结果；
-3. 有 origin/main：行为与现状一致，无回归。
-"""
 from __future__ import annotations
 
 import os
@@ -25,7 +17,6 @@ def _git(args, cwd):
 
 
 def _init_src(tmp_path, name, branch, extra=()):
-    """本地源仓库：指定默认分支 + 一个 commit（可追加分支）。"""
     src = tmp_path / name
     src.mkdir()
     _git(["init", "-b", branch], str(src))
@@ -50,7 +41,6 @@ def _isolate(tmp_path, monkeypatch):
 
 @pytest.fixture
 def _unavailable_attribution(monkeypatch):
-    """凭据归因不可用 + 仓库非空，避免错误面被 credential/empty_repo 改写。"""
     from src.kernel import token_resolver
     from src.kernel.token_resolver import (
         CREDENTIAL_ATTRIBUTION_UNAVAILABLE, TokenResult,
@@ -126,12 +116,6 @@ def test_origin_main_behavior_unchanged(tmp_path, monkeypatch):
 
 def test_project_info_falls_back_to_existing_mirror_on_baseline_unavailable(
         tmp_path, monkeypatch):
-    """复审 [Spec]：develop-only 仓库里 project-info 仍应能建分析副本。
-
-    ensure_repo_base 对「有分支但无 main/master」返回 None（为建树保护），但
-    project-info 只需要可用 bare mirror，应按 API default_branch(origin/develop)
-    建成分析副本，不得因 None 静默失效。
-    """
     from src.domains.runtime.project_info import builder
 
     src = _init_src(tmp_path, "develop_only_builder", "develop")
@@ -143,7 +127,6 @@ def test_project_info_falls_back_to_existing_mirror_on_baseline_unavailable(
 
 
 def test_ensure_repo_base_multi_falls_back_to_existing_mirror(tmp_path, monkeypatch):
-    """复审 [Spec]：关联仓预热在基线不可用时回落到既有 bare mirror，而非 None。"""
     import json
 
     src = _init_src(tmp_path, "develop_only_multi", "develop")
@@ -156,7 +139,6 @@ def test_ensure_repo_base_multi_falls_back_to_existing_mirror(tmp_path, monkeypa
 
 
 def test_base_branch_resolved_once_per_worktree_build(tmp_path, monkeypatch):
-    """复审 [轻微]：建树流程只解析一次基线，不因 ensure_repo_base 重复落盘/告警。"""
     src = _init_src(tmp_path, "main_once", "main")
     monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(src))
 

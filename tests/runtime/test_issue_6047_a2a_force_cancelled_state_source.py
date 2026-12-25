@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6047：A2A 失败路径区分 VCS closed / 平台 task cancelled，并支持 force 重发。
-
-验收覆盖：
-- 平台任务 cancelled 且 VCS open → ``task_cancelled``，``state_source=platform_task``
-  且 hint 显式给出 ``force=true`` 逃生口；
-- 同一组合带 ``force=true`` → 越过取消门禁并成功建事件（不整批短路）；
-- VCS closed 的 Issue 即使 ``force=true`` 也一律拒绝，语义不回退；
-- 批量逐个调用返回可判别结果并逐 Issue 留痕（不整批共用同一失败）。
-"""
 from src.kernel.repo_key import A2A_ISSUE_CLOSED, A2A_TASK_CANCELLED
 from src.kernel.session_manager import db, db_lock
 

@@ -1,12 +1,3 @@
-"""Issue #5202：QA 复审派发按 (repo, pr_number, head_sha, round) 幂等去重。
-
-覆盖验收三态 + 幂等键兜底：
-- 同 head 同轮已有 QA 结论 → duplicate 跳过并复用结论，不新建任务、不重复回帖；
-- 同 head 不同轮次（r5→r6）→ 合法新轮放行，无需 force=true；
-- 下游 coding 未收尾重入 → downstream_running 延迟，返回可执行重试/入队指引；
-- 上游幂等键（``*-qa-r<N>``）下沉判重，head_sha 文本提取失败时仍可命中；
-- 跳过/延迟响应显式带 duplicate / skip / downstream_running 标识与 round 标记。
-"""
 import json
 
 from src.domains.runtime.event_store import append_event
@@ -74,7 +65,6 @@ class TestQAReviewRoundIdempotency(A2AGuardTestBase):
                 "AND agent_type=? ORDER BY seq DESC LIMIT 1", (REPO_KEY, agent))
             return c.fetchone()
 
-    # ---- 同 head 同轮 → duplicate 跳过 ---------------------------------------
 
     def test_same_head_same_round_dedupes_and_reuses_conclusion(self, monkeypatch):
         client = self._setup()
@@ -97,15 +87,11 @@ class TestQAReviewRoundIdempotency(A2AGuardTestBase):
         assert data["idempotency_key_hit"] is True, data
         assert data["gate"]["_qa_review_gate_action"] == "dedupe", data["gate"]
         assert data["gate"]["_qa_review_round"] == 5, data["gate"]
-        # 不新建 qa 任务
         qa_seqs = [r[0] for r in self._events_for("qa")]
         assert qa_seqs == [seq], qa_seqs
 
-    # ---- 同 head 不同轮 → 放行 -------------------------------------------------
 
     def test_same_head_new_round_is_allowed_without_force(self, monkeypatch):
-        # #1770 时间窗去重（issue+scene+agent 120s）已把轮次纳入判据：r5 completed
-        # 后 120s 内派发 r6 也合法放行；此用例不缩短窗口，覆盖真实短窗路径。
         client = self._setup()
         self._patch_live_head(monkeypatch)
         self._seed_qa("第 5 轮复审完成", key=KEY_R5)
@@ -123,7 +109,6 @@ class TestQAReviewRoundIdempotency(A2AGuardTestBase):
         assert payload["_qa_review_round"] == 6, payload
         assert payload["idempotency_key"] == KEY_R6, payload
 
-    # ---- 下游 coding 未收尾重入 → downstream_running 延迟 ----------------------
 
     def test_downstream_coding_active_defers_with_guidance(self, monkeypatch):
         client = self._setup()
@@ -149,12 +134,10 @@ class TestQAReviewRoundIdempotency(A2AGuardTestBase):
         qa_seqs = [r[0] for r in self._events_for("qa")]
         assert len(qa_seqs) == 1, qa_seqs
 
-    # ---- 上游幂等键兜底：head_sha 文本提取失败仍命中 ---------------------------
 
     def test_idempotency_key_hits_when_head_text_missing(self, monkeypatch):
         client = self._setup()
         self._patch_live_head(monkeypatch)
-        # 事件无 _review_head_sha，result 文本也不含可提取的 40/7 位 hex sha。
         seq = self._seed_qa("review completed, no digest available",
                             head="", key=KEY_R5)
 
@@ -169,7 +152,6 @@ class TestQAReviewRoundIdempotency(A2AGuardTestBase):
         qa_seqs = [r[0] for r in self._events_for("qa")]
         assert qa_seqs == [seq], qa_seqs
 
-    # ---- 未收尾重入（前一轮非终态）→ 不按已完成结论判重 ------------------------
 
     def test_prior_round_not_terminal_allows_reentry_unit(self, monkeypatch):
         from src.domains.runtime.engine import qa_review_dispatch_guard as guard
@@ -201,7 +183,6 @@ class TestQAReviewRoundIdempotency(A2AGuardTestBase):
         assert markers["_qa_review_last_qa_round"] == 5, markers
         assert markers["_qa_review_idempotency_key"] == KEY_R6, markers
 
-    # ---- 多轮乱序：latest=r6 但命中同轮 r5 → 复用 r5 结论 ---------------------
 
     def test_multiround_disorder_dedupe_reuses_matching_r5(self, monkeypatch):
         from src.domains.runtime.engine import qa_review_dispatch_guard as guard
@@ -226,7 +207,6 @@ class TestQAReviewRoundIdempotency(A2AGuardTestBase):
         assert gate["last_qa_idempotency_key"] == KEY_R5, gate
         assert gate["idempotency_key_hit"] is False, gate
 
-    # ---- 旧事件无轮次 + 上游带 -qa-rN 键 → 不得绕过同 head 去重 --------------
 
     def test_legacy_event_without_round_dedupes_by_head(self, monkeypatch):
         from src.domains.runtime.engine import qa_review_dispatch_guard as guard
@@ -235,7 +215,6 @@ class TestQAReviewRoundIdempotency(A2AGuardTestBase):
         self._seed()
         monkeypatch.setattr(guard, "resolve_live_pr_head",
                             lambda *a, **k: (HEAD, ""))
-        # 历史事件：payload/DB 键均无轮次，result 也无 qa-rN 文本。
         seq = self._seed_qa("历史复审完成，无轮次标注")
         gate = guard.evaluate_qa_review_dispatch(
             REPO_KEY, PR, "5", exclude_seq=0, force=False,
@@ -246,7 +225,6 @@ class TestQAReviewRoundIdempotency(A2AGuardTestBase):
         assert gate["round"] == 5, gate
         assert gate["last_qa_round"] == 0, gate
 
-    # ---- 陈旧低轮次键不得覆盖更高已完成轮次 ---------------------------------
 
     def test_stale_lower_round_dedupes_to_latest_higher_round(self, monkeypatch):
         from src.domains.runtime.engine import qa_review_dispatch_guard as guard
@@ -257,7 +235,6 @@ class TestQAReviewRoundIdempotency(A2AGuardTestBase):
                             lambda *a, **k: (HEAD, ""))
         seq_r6 = self._seed_qa("第 6 轮复审完成", key=KEY_R6,
                                extra_payload={"round": 6})
-        # 同 head 无既有 r5 事件，复用陈旧 r5 键不得放行成低轮新任务。
         gate = guard.evaluate_qa_review_dispatch(
             REPO_KEY, PR, "5", exclude_seq=0, force=False,
             idempotency_key=KEY_R5)

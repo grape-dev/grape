@@ -1,4 +1,3 @@
-"""微信卡片降级测试（Issue #1728 M3）——「标题 + 正文 + 编号」。"""
 from src.domains.runtime.im.channel.card import (
     Action,
     Card,

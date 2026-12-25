@@ -1,4 +1,3 @@
-"""Windows 指标兜底：wmic 在新版 Windows 已移除时的 psutil / CIM 兜底。"""
 
 import os
 import sys
@@ -66,13 +65,12 @@ def test_psutil_does_not_overwrite_good_values(monkeypatch):
 def test_cim_fallback_when_psutil_missing(monkeypatch):
     from src.domains.runtime.engine import metrics_collect as mc
 
-    monkeypatch.setitem(sys.modules, "psutil", None)  # import 失败路径
+    monkeypatch.setitem(sys.modules, "psutil", None)
 
     calls = []
 
     def _fake_run(cmd, **kw):
         calls.append(cmd)
-        # 单次脚本输出四行：cpu% / mem% / 核数 / 内存字节
         out = "18.5\n44.0\n4\n" + str(8 * 1024 ** 3) + "\n"
         return types.SimpleNamespace(stdout=out, returncode=0)
 
@@ -87,7 +85,6 @@ def test_cim_fallback_when_psutil_missing(monkeypatch):
 
 
 def test_unix_psutil_fill_only_when_proc_read_failed(monkeypatch):
-    """Linux 上 /proc 读失败 → memory/disk 用 psutil 补；已有值不动。"""
     from src.domains.runtime.engine import metrics_collect as mc
 
     class _VM:
@@ -112,7 +109,6 @@ def test_unix_psutil_fill_only_when_proc_read_failed(monkeypatch):
 
 
 def test_cim_failure_backs_off_instead_of_retrying_every_beat(monkeypatch):
-    """CIM 失败后要退避：PowerShell 被策略禁用时不能每轮心跳都去撞超时。"""
     from src.domains.runtime.engine import metrics_collect as mc
     import subprocess
 
@@ -126,8 +122,8 @@ def test_cim_failure_backs_off_instead_of_retrying_every_beat(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", _boom, raising=False)
     m = _zeros()
-    mc._windows_metrics_fallback(m)      # 第一次：尝试一次并失败
+    mc._windows_metrics_fallback(m)
     assert calls["n"] == 1
     assert mc._cim_cooldown_until > 0
-    mc._windows_metrics_fallback(_zeros())  # 冷却窗口内：不再调用
+    mc._windows_metrics_fallback(_zeros())
     assert calls["n"] == 1, "冷却窗口内不得重复调用 PowerShell"

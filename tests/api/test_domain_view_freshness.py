@@ -1,10 +1,3 @@
-"""domain_view_freshness 纯逻辑用例（不连库）。
-
-覆盖：环境族与歧义、scan 五类问题（缺列/多余列/缺视图/孤儿视图/类型漂移）、
-多份基表（不判定不修复、白名单、副本列不一致告警、退出码优先）、
-repair 的严格语义/清单约束/不补建默认、权限预检、JSON 纯度、
-以及部署脚本在无库时必须 fail-closed。
-"""
 import importlib.util
 import json
 import os
@@ -110,7 +103,6 @@ def _conn(*, base_db="grape_dev_runtime", view_db="grape_dev_mgmt",
     return FakeConn([base_db, view_db], tables, columns, view_defs=vd)
 
 
-# ----------------------------------------------------------- 环境/选库
 @pytest.mark.parametrize("name,family", [("grape_dev_mgmt", "dev"), ("grape_mgmt_db", "prod")])
 def test_family_classification(name, family):
     assert dvf._family(name) == family
@@ -133,7 +125,6 @@ def test_family_ambiguity_refuses_to_guess(monkeypatch):
         dvf.discover_databases(conn)
 
 
-# ----------------------------------------------------------- scan
 def test_scan_clean():
     res = dvf.scan(_conn(), ("grape_dev_runtime", "grape_dev_mgmt"))
     assert res["stale"] == [] and res["missing_view"] == [] and res["type_drift"] == []
@@ -152,7 +143,6 @@ def test_scan_extra_columns():
 
 
 def test_scan_narrowed_table_not_stale():
-    """登记为"有意收窄"的表缺列不算过期（但不影响多余列判定）。"""
     res = dvf.scan(_conn(view_cols={"id": "int"}), ("grape_dev_runtime", "grape_dev_mgmt"),
                    narrowed={"t1"})
     assert res["stale"] == []
@@ -167,7 +157,6 @@ def test_scan_missing_view():
 
 
 def test_scan_orphan_view():
-    """owner 基表已删、视图仍存在 → 孤儿视图（1146 的另一来源）。"""
     conn = FakeConn(["grape_dev_runtime", "grape_dev_mgmt"],
                     {("grape_dev_mgmt", "t_gone"): "VIEW"},
                     {("grape_dev_mgmt", "t_gone"): {"id": "int"}},
@@ -196,7 +185,6 @@ def test_scan_duplicates_and_copy_drift():
     assert res["stale"] == [] and res["missing_view"] == []
 
 
-# ----------------------------------------------------------- repair
 def test_repair_skips_duplicates():
     conn = FakeConn(["grape_dev_runtime", "grape_dev_mgmt", "grape_dev_insight"],
                     {("grape_dev_runtime", "t1"): "BASE TABLE",
@@ -215,14 +203,14 @@ def test_repair_missing_view_only_for_listed_tables():
     del conn.tables[("grape_dev_mgmt", "t1")]
     del conn.columns[("grape_dev_mgmt", "t1")]
     res = dvf.scan(conn, ("grape_dev_runtime", "grape_dev_mgmt"))
-    dvf.repair(conn, res)                                   # 未登记 → 不建
+    dvf.repair(conn, res)
     assert not any("CREATE OR REPLACE" in q for q in conn.executed)
 
     conn2 = _conn()
     del conn2.tables[("grape_dev_mgmt", "t1")]
     del conn2.columns[("grape_dev_mgmt", "t1")]
     res2 = dvf.scan(conn2, ("grape_dev_runtime", "grape_dev_mgmt"))
-    dvf.repair(conn2, res2, create_missing_tables={"t1"})   # 登记 → 建
+    dvf.repair(conn2, res2, create_missing_tables={"t1"})
     assert any("CREATE OR REPLACE" in q for q in conn2.executed)
 
 
@@ -251,7 +239,6 @@ def test_repair_definer_preserved_when_given():
     assert "DEFINER=grape@%" in ddl
 
 
-# ----------------------------------------------------------- CLI
 def _run(monkeypatch, capsys, conn, argv):
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
     monkeypatch.setattr(dvf, "_connect", lambda: conn)
@@ -346,7 +333,6 @@ def test_json_purity_on_repair(monkeypatch, capsys):
     assert "OK " in captured.err
 
 
-# ----------------------------------------------------------- 部署脚本
 def test_deploy_script_fail_closed_without_db():
     env = {k: v for k, v in os.environ.items()
            if k not in ("DEVOPS_DB_HOST", "DEVOPS_DB_USER", "DEVOPS_DB_PASSWORD", "DEVOPS_DB_NAME")}
@@ -359,7 +345,6 @@ def test_deploy_script_fail_closed_without_db():
     assert "不要重启四进程" in out
     assert "可以重启" not in out
 
-# ----------------------------------------------------------- v5 补强
 def test_missing_view_not_fatal_by_default(monkeypatch, capsys):
     conn = _conn()
     del conn.tables[("grape_dev_mgmt", "t1")]
@@ -381,7 +366,6 @@ def test_missing_view_can_fail_when_requested(monkeypatch, capsys):
 
 
 def test_duplicate_view_missing_column_is_red(monkeypatch, capsys):
-    """白名单的多份基表：非归属库视图缺少所有副本都有的列 → 必须判红。"""
     conn = FakeConn(["grape_dev_runtime", "grape_dev_mgmt", "grape_dev_insight"],
                     {("grape_dev_runtime", "t1"): "BASE TABLE",
                      ("grape_dev_mgmt", "t1"): "BASE TABLE",
@@ -400,7 +384,6 @@ def test_duplicate_view_missing_column_is_red(monkeypatch, capsys):
 
 
 def test_narrowed_rebuild_preserves_projection():
-    """narrowed 表：多余列触发重建时只保留视图原有且 owner 仍存在的列，不补敏感列。"""
     conn = _conn(base_cols={"id": "int", "pub": "text", "secret": "text"},
                  view_cols={"id": "int", "pub": "text", "legacy": "text"})
     res = dvf.scan(conn, ("grape_dev_runtime", "grape_dev_mgmt"), narrowed={"t1"})
@@ -412,7 +395,6 @@ def test_narrowed_rebuild_preserves_projection():
 
 
 def test_unreadable_view_definition_warn_and_strict_fail(monkeypatch, capsys):
-    """缺 SHOW VIEW 权限时视图定义不可见 → 必须显式告警；strict 下失败。"""
     conn = FakeConn(["grape_dev_runtime", "grape_dev_mgmt"],
                     {("grape_dev_mgmt", "v_unknown"): "VIEW"},
                     {("grape_dev_mgmt", "v_unknown"): {"id": "int"}},
@@ -433,7 +415,6 @@ def test_definer_invalid_rejected():
     import pytest as _pytest
     with _pytest.raises(dvf.ViewDDLError):
         dvf.main(["--repair"]) if False else (_ for _ in ()).throw(dvf.ViewDDLError("x"))
-    # 直接用 repair 的校验路径
     conn = _conn(view_cols={"id": "int"})
     res = dvf.scan(conn, ("grape_dev_runtime", "grape_dev_mgmt"))
     import builtins
@@ -442,7 +423,6 @@ def test_definer_invalid_rejected():
     assert not any("CREATE OR REPLACE" in q for q in conn.executed)
 
 def test_ignore_missing_tables_suppresses_noise(monkeypatch, capsys, tmp_path):
-    """登记为「不需要跨域视图」的表：缺失视图不进 missing_view、不判红。"""
     conn = _conn()
     del conn.tables[("grape_dev_mgmt", "t1")]
     del conn.columns[("grape_dev_mgmt", "t1")]

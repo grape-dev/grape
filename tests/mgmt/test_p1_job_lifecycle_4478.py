@@ -1,15 +1,3 @@
-"""PR #4478 job 生命周期 P1 回归（mgmt 侧，真实 SQLite + mgmt public）。
-
-覆盖：
-1. kill_sandbox 回报（succeeded/failed）按 sandbox_id 回写沙箱台账 killed/
-   kill_failed + terminal_reason，重复回报幂等；
-2. validate_cred redrive 把 Provider 从 invalid 拉回 pending，重投的 job 才能被
-   claim_eligibility 领取（否则 redrive 永远领不到）；
-3. scan 截断快照 reconcile 时不判 missing/禁用（完整快照仍按原口径禁用）；
-4. legacy running 行 lease_until='' 时按 claimed_at/started_at/updated_at 回退
-   回收，刚领取的行不误排；
-5. 业务推进失败不落 succeeded（job 回到可重试态，Provider/台账不动）。
-"""
 from __future__ import annotations
 
 import uuid
@@ -126,9 +114,6 @@ def _setup():
                 c.execute("DELETE FROM grape_t_cloud_sandboxes WHERE sandbox_id=?", (sid,))
 
 
-# ---------------------------------------------------------------------------
-# P1-1：kill_sandbox 结果回写台账
-# ---------------------------------------------------------------------------
 
 def test_kill_sandbox_success_writes_ledger_and_is_idempotent():
     first_job = mg.enqueue_sandbox_worker_job(
@@ -145,7 +130,6 @@ def test_kill_sandbox_success_writes_ledger_and_is_idempotent():
     assert row[1] == "worker_kill_succeeded", "terminal_reason 必须记录来源"
     assert row[2], "终态时间戳必须写入"
 
-    # 第二条 kill job 回报 killed：台账已是终态 → 幂等不改写
     second_job = mg.enqueue_sandbox_worker_job(
         PID, "kill_sandbox", "tester", payload={"sandbox_id": SID})
     assert _claim()[0]["job_id"] == second_job
@@ -202,17 +186,12 @@ def test_kill_sandbox_worker_report_converges_associated_task():
             c.execute("DELETE FROM agent_tasks WHERE id=?", (task_id,))
 
 
-# ---------------------------------------------------------------------------
-# P1-2：validate_cred redrive 解除 invalid 闸门
-# ---------------------------------------------------------------------------
 
 def test_redrive_validate_cred_resets_invalid_provider_to_pending():
     with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("UPDATE grape_t_sandbox_provider_config SET validation_status='invalid', "
                   "validation_error='old failure' WHERE id=?", (PID,))
     job_id = mg.enqueue_sandbox_worker_job(PID, "validate_cred", "tester")
-    # job 死掉后配置被修过：redrive 必须把 payload 指纹刷新到当前配置，否则
-    # Worker 回报的旧指纹会被 apply_result 当 stale 丢弃（Provider 永远 pending）。
     with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("UPDATE grape_t_sandbox_provider_config SET endpoint=? WHERE id=?",
                   ("https://fixed.example.test", PID))
@@ -231,9 +210,6 @@ def test_redrive_validate_cred_resets_invalid_provider_to_pending():
         "redrive 必须刷新 job 指纹，否则新配置的校验结论被 stale 丢弃"
 
 
-# ---------------------------------------------------------------------------
-# P1-3：truncated scan 不误禁用
-# ---------------------------------------------------------------------------
 
 def _seed_template(pid: str, tid: str, *, review: str = "published",
                    enabled: int = 1) -> None:
@@ -275,9 +251,6 @@ def test_truncated_scan_does_not_disable_unlisted_templates():
         "完整快照仍按原口径把消失模板禁用"
 
 
-# ---------------------------------------------------------------------------
-# P1-4：legacy running（lease_until=''）回退回收
-# ---------------------------------------------------------------------------
 
 def test_legacy_running_job_without_lease_is_reclaimed_after_cutoff():
     job_id = _new_id("legacy-stale")
@@ -296,9 +269,6 @@ def test_recent_legacy_running_job_is_not_reclaimed():
     assert _job(job_id)["status"] == "running"
 
 
-# ---------------------------------------------------------------------------
-# P1-5：业务推进失败不落 succeeded
-# ---------------------------------------------------------------------------
 
 def test_scan_business_failure_keeps_job_retryable(monkeypatch):
     def _boom(*args, **kwargs):
@@ -337,9 +307,6 @@ def test_validate_business_failure_keeps_provider_pending(monkeypatch):
     assert _provider_status() == "pending", "校验业务未落库时 Provider 不得被写成 valid"
 
 
-# ---------------------------------------------------------------------------
-# P1-6：终态失败的指纹校验（job 在途配置已变 → 结论作废）
-# ---------------------------------------------------------------------------
 
 def test_note_job_terminal_failure_ignores_stale_fingerprint():
     from src.domains.mgmt.provider_validation import (
@@ -351,8 +318,6 @@ def test_note_job_terminal_failure_ignores_stale_fingerprint():
     with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("UPDATE grape_t_sandbox_provider_config SET endpoint=? "
                   "WHERE id=?", ("https://changed.example.test", PID))
-        # note_job_terminal_failure 只在 pending/'' 上落错误态（valid/invalid 幂等），
-        # 这里先把 Provider 置于 pending 才能观察到指纹判定的独立效果。
         c.execute("UPDATE grape_t_sandbox_provider_config SET validation_status='pending' "
                   "WHERE id=?", (PID,))
     new_fp = config_fingerprint(PID)
@@ -369,7 +334,6 @@ def test_note_job_terminal_failure_ignores_stale_fingerprint():
     assert _provider_status() == "invalid"
 
 def test_redrive_clears_stale_result_json():
-    """redrive 回 queued 时必须清掉上一次执行残留的 result_json。"""
     job_id = mg.enqueue_sandbox_worker_job(PID, "probe", "tester")
     try:
         with db_registry.cursor_for("mgmt", write=True) as c:

@@ -1,15 +1,3 @@
-"""VCS 凭据环境变量的通用判定（2026-11-22）
-
-回归背景：hermes ACP 的 env 转发白名单与两处日志脱敏列表把平台写死成
-BOT_GITCODE_TOKEN / BOT_GITHUB_TOKEN。后加的 gitee/gitlab 即使派发侧注入了
-BOT_GITEE_TOKEN / BOT_GITLAB_TOKEN，也会在这里被裁掉：
-
-  · 转发被裁 → 沙箱 askpass 回声为空 → git push 401（远端 worker 无法推代码）
-  · 脱敏被漏 → 这些 token 原样落进日志
-
-用例锁定：判定按谓词（任意 BOT_/USER_ + *_TOKEN），新增平台零改动；
-同时保证非 VCS 的密钥（OPENAI_API_KEY 等）不进入凭据集合。
-"""
 import pytest
 
 from src.domains.runtime.vcs.clone_endpoint import (
@@ -24,8 +12,8 @@ from src.domains.runtime.agents.executor import _build_acp_envs
     "BOT_GITLAB_TOKEN", "USER_GITLAB_TOKEN",
     "BOT_GITEE_TOKEN", "USER_GITEE_TOKEN",
     "BOT_GITCODE_TOKEN", "BOT_GITHUB_TOKEN",
-    "BOT_TOKEN",            # askpass 末级兜底
-    "BOT_MYOWN_VCS_TOKEN",  # 未来平台/自建实例
+    "BOT_TOKEN",
+    "BOT_MYOWN_VCS_TOKEN",
 ])
 def test_vcs_token_env_recognised(name):
     assert is_vcs_token_env(name)
@@ -55,7 +43,6 @@ def test_token_values_cover_every_platform():
 
 
 def test_acp_env_forwards_provider_tokens_and_context():
-    """ACP 子进程必须拿到 gitee/gitlab 的 token —— 这正是此前被裁掉的部分。"""
     sandbox_envs = {"_HERMES_BIN": "/opt/hermes/bin/hermes"}
     proc_env = {
         "BOT_GITLAB_TOKEN": "gl-token",
@@ -78,7 +65,6 @@ def test_acp_env_forwards_provider_tokens_and_context():
     assert "OPENAI_API_KEY" not in env, "非 VCS 密钥不进 ACP 白名单"
 
 def test_legacy_gitcode_key_still_works_for_other_platforms():
-    """向前兼容：老 worker/老派发只注入 BOT_GITCODE_TOKEN，也要能取到 token。"""
     from src.domains.runtime.vcs.clone_endpoint import bot_token_from_env
 
     env = {"BOT_GITCODE_TOKEN": "legacy-token"}
@@ -94,7 +80,6 @@ def test_provider_key_preferred_over_legacy():
 
 
 def test_askpass_script_falls_back_to_legacy_for_gitlab(tmp_path):
-    """gitlab 的 askpass 链必须是 BOT_GITLAB → USER_GITLAB → BOT_TOKEN → BOT_GITCODE。"""
     from src.domains.runtime.engine.repogit import _write_askpass
 
     script = _write_askpass(str(tmp_path), "gitlab:grp/repo")

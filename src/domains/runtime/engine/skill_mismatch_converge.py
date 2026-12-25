@@ -8,12 +8,9 @@ from src.kernel.owner_db import db_pair
 
 db, db_lock = db_pair("runtime")
 
-#: 显式降级开关（默认关闭 = 保持 fail-closed 语义）。
 DEGRADE_ENV = "GRAPE_SKILL_MISMATCH_DEGRADE"
-#: 事件 payload 收敛留痕键（按 event seq 可反查评论/状态）。
 CONVERGENCE_PAYLOAD_KEY = "_skill_mismatch_convergence"
 SKILL_MISMATCH_MARK = "[skill_mismatch]"
-#: 物料校验门禁拒绝标记。
 SKILL_GATE_MARK = "技能物化校验未通过"
 
 _TRUTHY = ("1", "true", "yes", "on", "y")
@@ -84,12 +81,6 @@ def build_convergence_status(diag: dict | None, reason: str = "") -> dict:
 
 
 def retry_trail(seq: int) -> dict:
-    """技能物化失败的重派轨迹（Issue #6695）。
-
-    可重试派发错误会换引擎/worker 重派数轮，成败与耗尽都记在任务 errors 里。
-    收敛文案必须带上这份证据，否则终态读起来只是「一次失败」，下游会把同一个
-    注册源/取包问题重复派发一遍。
-    """
     if not seq:
         return {}
     try:
@@ -272,7 +263,6 @@ def converge_skill_mismatch_failure(repo_key: str, issue_id, seq: int, reason: s
     if not repo_key or not num:
         out["reason"] = "missing_repo_or_issue"
         return out
-    # 幂等：同 seq 只收敛一次（重复失败上报/多路径收口）
     try:
         import json
         with db_lock:

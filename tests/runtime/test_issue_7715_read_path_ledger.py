@@ -1,4 +1,3 @@
-"""Issue #7715：read-path lock migration, schema probe cache and PR ledger column."""
 from __future__ import annotations
 
 import json
@@ -34,7 +33,6 @@ def _seed_qa(repo_key=REPO_KEY, pr=PR, result="QA pass", status="completed",
 
 
 class _ScopeCursor:
-    """Wrap a sqlite cursor with an explicit cache scope for schema_probe."""
 
     def __init__(self, cursor, scope):
         self._c = cursor
@@ -77,7 +75,6 @@ def test_column_exists_cache_hit_and_cross_process_ddl(tmp_path):
     assert schema_probe.column_exists(cur, "cache_probe_7715", "new_col") is False
     assert len(_table_info_sql(cur)) == 1, "命中缓存不得重复执行列探测 SQL"
 
-    # 另一进程/连接提交 DDL：读进程不调用本地失效，也必须通过 DB schema 代次收敛。
     other.execute("ALTER TABLE cache_probe_7715 ADD COLUMN new_col TEXT DEFAULT ''")
     other.commit()
     assert schema_probe.column_exists(cur, "cache_probe_7715", "new_col") is True
@@ -172,21 +169,18 @@ def test_migration_adds_shadow_column_immediately_and_rolls_back(tmp_path):
     conn = _make_legacy_events_conn(tmp_path)
     old_db_path = __import__("os").environ.get("DEVOPS_DB_PATH")
     try:
-        # 让迁移的 _table_present 等判断按 sqlite 运行；列探测用显式 scope 隔离。
         cur = _ScopeCursor(conn.cursor(), "case-7715-migration")
         schema_probe.invalidate_schema_cache("test-migration")
         assert schema_probe.column_exists(cur, "events", "pr_number") is False
 
         report = pr_mig.ensure_events_pr_number_column(conn)
         assert report["updated"] == 2
-        # 迁移内部已失效全局缓存，新列无需手工失效即可见
         assert schema_probe.column_exists(cur, "events", "pr_number") is True
         rows = conn.execute(
             "SELECT COALESCE(pr_number,'') FROM events ORDER BY seq").fetchall()
         assert rows == [(PR,), ("42",), ("",)], rows
         assert pr_mig._index_present(conn.cursor()) is True
 
-        # 幂等重跑不重复写
         assert pr_mig.ensure_events_pr_number_column(conn)["updated"] == 0
 
         pr_mig.rollback_events_pr_number(conn)
@@ -204,7 +198,6 @@ def test_qa_queries_hit_structured_index_and_keep_like_fallback():
     new_fail = _seed_qa(result="new fail")
     for _ in range(3):
         _seed_qa(pr="8888", result="other PR")
-    # 老/脏行 pr_number 为空：LIKE 回退分支仍须找到
     _seed_qa(result="legacy row with empty shadow", payload_extra={
         "_force_empty_pr_shadow": True})
 
@@ -269,7 +262,7 @@ def test_concurrent_reader_thread_does_not_regress_writes():
             while not stop.is_set():
                 event_store.find_completed_qa_events_by_pr(REPO_KEY, PR, limit=20)
                 event_store.find_qa_events_after_seq_by_pr(REPO_KEY, PR, 1, limit=20)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             errors.append(exc)
 
     t = threading.Thread(target=_reader)

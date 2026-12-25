@@ -1,14 +1,9 @@
-"""Worker job 契约单一口径（文档 §10.22 / §10.23）：心跳 / 租约 / claim / 退避 / 能力。
-
-并入 worker_capability_negotiation（能力协商不投递未声明类型）与
-job_submission_service（统一提交入口 409/503/成功形状）。"""
 from __future__ import annotations
 
 import pytest
 
 from src.kernel import worker_job_contract as c
 
-# 合并导入（来自并入的同族测试文件）
 from datetime import datetime, timezone
 
 import src.domains.mgmt.public as mg
@@ -50,7 +45,6 @@ def test_claim_lease_is_five_heartbeats(monkeypatch):
     monkeypatch.delenv("PROBE_LEASE_SECONDS", raising=False)
     monkeypatch.setenv("WORKER_HEARTBEAT_SEC", "120")
     assert c.worker_claim_lease_seconds() == 600, "默认租约 = 5 × 心跳（历史 600s 语义保留）"
-    # timeout_s 覆盖 + clamp 30..3600
     assert c.worker_claim_lease_seconds(5) == 30
     assert c.worker_claim_lease_seconds(99999) == 3600
     assert c.worker_claim_lease_seconds(120) == 120
@@ -102,7 +96,6 @@ def test_claim_reason_explains_empty_claim():
 
 
 def test_claim_request_options_normalizes(monkeypatch):
-    """claim body → (limit, timeout_s, capabilities, allowed) 的唯一解析口径。"""
     from src.kernel.worker_job_contract import claim_request_options
 
     monkeypatch.delenv("WORKER_HEARTBEAT_SEC", raising=False)
@@ -127,7 +120,6 @@ def test_claim_request_options_normalizes(monkeypatch):
         "src.kernel.worker_job_contract", fromlist=["LEGACY_JOB_TYPES"]).LEGACY_JOB_TYPES)
 
 
-# upgrade_worker 已移除：Worker 自升级只由 agent.py 心跳自动完成，不再是 job 类型。
 def test_upgrade_worker_job_type_is_removed():
     assert "upgrade_worker" not in c.CAPABILITY_JOB_TYPES
     assert "upgrade_worker" not in c.ALL_JOB_TYPES
@@ -141,16 +133,12 @@ def test_unknown_capability_is_not_delivered():
 
 
 def test_enqueue_rejects_job_type_outside_contract():
-    """入队入口必须 fail-closed：白名单外的 job_type 一律 ValueError，不得落库。"""
     from src.domains.mgmt import public as mg
 
     with pytest.raises(ValueError, match="job_type"):
         mg.enqueue_sandbox_worker_job("provider-deadbeef", "not_a_job_type")
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_worker_capability_negotiation.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 PID = "cap-prov"
 
@@ -194,7 +182,6 @@ def test_new_job_type_not_delivered_to_legacy_worker():
     assert mg.claim_sandbox_probe_job(
         [PID], worker_name="old-worker", credential_id=1) == [], \
         "老 Worker（无 capabilities）不得拿到 kill_sandbox"
-    # 声明了能力但没版本的 Worker 同样不投递（版本不可信）
     assert mg.claim_sandbox_probe_job(
         [PID], worker_name="vless", credential_id=1, worker_version="",
         capabilities={"job_types": ["kill_sandbox"]}) == []
@@ -218,14 +205,12 @@ def test_legacy_job_type_never_delivered_outside_declared_set():
 
 
 def test_claim_respects_limit_and_returns_list():
-    """limit 在跨 provider 时生效；同 provider 仍串行（既有不变量）。"""
     _seed("probe")
     _seed_second_provider()
     jobs = mg.claim_sandbox_probe_job([PID, PID2], worker_name="w", credential_id=1, limit=2)
     assert len(jobs) == 2, "limit=2 且两个 provider 各有 queued → 应取两条"
     assert {j["provider_id"] for j in jobs} == {PID, PID2}
     assert all(j["status"] == "running" for j in jobs)
-    # 同 provider 已有 running：limit 再大也只能取另一个 provider 的
     with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("INSERT INTO grape_t_sandbox_worker_jobs "
                   "(id, provider_id, template_db_id, template_ref, status, created_by, "
@@ -235,7 +220,6 @@ def test_claim_respects_limit_and_returns_list():
                    NOW, NOW, "worker", "probe", 0))
     more = mg.claim_sandbox_probe_job([PID], worker_name="w2", credential_id=2, limit=5)
     assert more == [], "同 provider 串行：已有 running 时不得再 claim"
-    # 上限 clamp：请求 1000 也只按 100 处理
     from src.kernel.worker_job_contract import claim_limit
     assert claim_limit(1000) == 100
 
@@ -262,9 +246,6 @@ def test_queue_depth_helper_lists_queued_types():
     assert mg.queued_sandbox_worker_job_types([PID]) == ["cleanup"]
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_job_submission_service.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 def _snapshot(count: int, state: str) -> dict:
     return {"executor_count": count, "executor_state": state}
@@ -335,7 +316,6 @@ def test_success_returns_normalized_submission():
          "message": job_policy("check_template").guard_message})
     assert seen["job"] == (
         "provider-1", "check_template",
-        # A4：入口必须显式请求 pending 语义（请求内等待上界到点转 queued）
         {"created_by": "u", "timeout_sec": 120,
          "payload": {"template_id": "tpl-1"}, "pending_on_timeout": True})
 

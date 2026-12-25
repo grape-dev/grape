@@ -1,12 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4909：平台 A2A 派发/调度幂等改造回归。
-
-覆盖 Spec S1–S5 四类验收：
-- S1 同 payload fingerprint 窗口内只派发一次（不建第二个 task）；
-- S2 目标 Issue closed 时拒绝派发并留痕，禁止静默建任务；
-- S3 并发占位唯一 + run_id 原子分配 + task_id 撞号重试；
-- S4 detail / events / 派发台账时间戳与附件计数口径一致。
-"""
 import json
 import os
 import threading
@@ -30,7 +21,6 @@ def _clean_fp_ledger(repo_key=REPO_KEY):
 
 
 class TestA2AFingerprintDedupe(A2AGuardTestBase):
-    """S1：同 Issue + agent + payload 相邻重复派发只执行一次。"""
 
     def _body(self, agent="coding", context="Issue #4909 同 payload 去重", payload_extra=None):
         payload = {
@@ -53,19 +43,12 @@ class TestA2AFingerprintDedupe(A2AGuardTestBase):
         assert first.status_code == 200, first.text
         first_seq = first.json()["seq"]
         assert first_seq > 0
-        # 测试环境无 coding 标签引擎时任务会被判 failed；此处固定为 running 以
-        # 覆盖「活跃态重复」与「完成窗口重复」两条幂等路径。
         with db_lock:
             db.cursor().execute("UPDATE events SET status='running' WHERE seq=?", (first_seq,))
             db.commit()
-        # 活跃态重复由 #1667 duplicate_a2a 幂等返回原事件，不建第二个 task。
-        # oracle: platform arch gate A14 ruling (MR !2638, 2026-11-30) — legacy
-        # gate-skip codes keep HTTP 200; attribution stays in reason_code.
         active_dup = client.post("/api/a2a", json=self._body())
         assert active_dup.status_code == 200, active_dup.text
         _active_data = active_dup.json()
-        # 活跃态重复：duplicate_a2a 仍走历史跳过码；active_dispatch /
-        # duplicate_fingerprint 已按 Issue #6531 改为幂等成功（no skipped）。
         assert (_active_data.get("already_dispatched") is True
                 or _active_data.get("skipped") in (
                     "duplicate_a2a", "active_dispatch", "duplicate_fingerprint")), _active_data
@@ -76,7 +59,6 @@ class TestA2AFingerprintDedupe(A2AGuardTestBase):
                 "UPDATE events SET status='completed', completed_at=? WHERE seq=?",
                 ("2026-11-28T00:00:00+00:00", first_seq))
             db.commit()
-        # Issue #4553：前序事件 completed 终态后同 payload 重新派发放行新事件。
         dup = client.post("/api/a2a", json=self._body())
         assert dup.status_code == 200, dup.text
         data = dup.json()
@@ -115,7 +97,6 @@ class TestA2AFingerprintDedupe(A2AGuardTestBase):
 
 
 class TestIssueClosedGate(A2AGuardTestBase):
-    """S2：closed Issue 拒绝派发，返回明确状态且不建任务。"""
 
     def test_check_issue_closed_reader(self):
         from src.api.a2a_dispatch_idempotency import check_issue_closed
@@ -145,7 +126,6 @@ class TestIssueClosedGate(A2AGuardTestBase):
 
 
 class TestConcurrencyUniqueness:
-    """S3：并发占位唯一 + run_id/task_id 唯一可追溯。"""
 
     def test_fingerprint_claim_single_winner(self):
         from src.api.a2a_dispatch_idempotency import (
@@ -167,7 +147,6 @@ class TestConcurrencyUniqueness:
         assert kinds.count("claimed") == 1, results
         assert kinds.count("duplicate") == 3, results
         bind_dispatch_fingerprint("gitcode:owner/repo4909", fp, 123, status="running")
-        # 台账占位绑定 seq 后可回读（事件扫描面由 S1 用例覆盖）
         assert int((results[0][1] if isinstance(results[0][1], int) else 0)) == 0
 
     def test_ensure_task_run_atomic_single_run_id(self):
@@ -220,7 +199,6 @@ class TestConcurrencyUniqueness:
 
 
 class TestViewConsistency:
-    """S4：detail / events / 台账时间戳与附件计数同口径。"""
 
     def test_events_timestamps_normalized(self):
         from src.domains.runtime.event_store import append_event
@@ -243,7 +221,6 @@ class TestViewConsistency:
         assert events, "seed event should be grouped"
         assert events[-1]["created_at"].endswith("+00:00")
         assert events[-1]["completed_at"].endswith("+00:00")
-        # detail / events 共用同一聚合函数：同一事件时间戳在两端字面一致
         assert events[-1]["created_at"] == ri._issue_group_events(
             ri._group_events_by_issue([repo]), [repo], "9")[-1]["created_at"]
 
@@ -281,7 +258,6 @@ class TestViewConsistency:
         assert canonical_payload(a) == canonical_payload(b)
         assert compute_dispatch_fingerprint("owner/repo", "9", "coding", a) == \
             compute_dispatch_fingerprint("owner/repo", "#9", "coding", b)
-        # 改 payload 实质内容必须换 fingerprint（不误合并不同请求）
         assert compute_dispatch_fingerprint("owner/repo", "9", "coding", a) != \
             compute_dispatch_fingerprint("owner/repo", "9", "coding",
                                          dict(b, context="different"))

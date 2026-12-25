@@ -1,11 +1,3 @@
-"""Issue #3444：评论→Issue 事件内容去重测试。
-
-覆盖：
-- 正向：同 Issue 同内容、不同评论 id、同秒 → 仅首条派发，后到落 skipped 留痕，
-  summary/event_skipped 可查去重依据（源评论 id / 原事件 seq）。
-- 负面：内容不同不误去重；跨时间窗同内容不误去重；窗口关闭时放行。
-- 回归：同评论 id 重复投递仍走既有 duplicate_comment_delivery 语义。
-"""
 import json
 
 import pytest
@@ -176,7 +168,6 @@ class TestCommentIdIdempotencyRegression:
         assert _skipped("duplicate_comment_content") == 0
 
 class TestMissingCommentIdContentDedup:
-    """QA 复审：缺失/空评论 id 时仍按内容判重。"""
 
     @pytest.mark.parametrize("cid", [None, ""])
     def test_missing_or_empty_comment_id_still_dedups_by_content(self, monkeypatch, cid):
@@ -193,7 +184,6 @@ class TestMissingCommentIdContentDedup:
 
 
 class TestBlankCommentDedup:
-    """QA 复审：空/纯空白评论也写入 _dedup 指纹，后续同内容空评论可判重。"""
 
     @pytest.mark.parametrize("note", ["", "   ", "\n\t "])
     def test_blank_content_writes_dedup_and_dedups(self, monkeypatch, note):
@@ -208,7 +198,6 @@ class TestBlankCommentDedup:
 
 
 class TestDedupEvidenceInsertFailure:
-    """QA 复审：留痕写入失败时回退正常落库，不得伪装成已去重。"""
 
     def test_evidence_failure_falls_back_to_normal_append(self, monkeypatch):
         monkeypatch.setattr(es, "comment_dedup_now", lambda: 1700000000.0)
@@ -222,7 +211,6 @@ class TestDedupEvidenceInsertFailure:
 
 
 class TestCommentIdFirstPriority:
-    """QA 复审低危：同评论 id 重投且内容与另一评论 id 原事件相同时保持 id-first。"""
 
     def test_same_id_redelivery_keeps_delivery_semantics(self, monkeypatch):
         monkeypatch.setattr(es, "comment_dedup_now", lambda: 1700000000.0)
@@ -237,12 +225,6 @@ class TestCommentIdFirstPriority:
 
 
 class TestDedupLeftoverDoesNotPolluteNodeStatus:
-    """Issue #3444 复审（阻塞项）：去重 skipped 留痕不参与节点状态聚合。
-
-    重复评论产生的 status='skipped' 留痕携带真实 agent_type 且 seq 更新，
-    若被当作「最新事件」会把仍在 running / 已 completed 的真实节点状态
-    覆盖成 skipped/pending（pipeline_status / issues_center 两处口径）。
-    """
 
     def test_compute_node_statuses_ignores_dedup_leftover(self):
         from src.domains.runtime.pipeline_status import (
@@ -257,12 +239,10 @@ class TestDedupLeftoverDoesNotPolluteNodeStatus:
         nodes, statuses = compute_node_statuses(
             [{"id": "issue", "tag": "issue", "name": "Issue"}],
             [real, leftover], "coding")
-        # 留痕 seq 更新也不得覆盖真实 completed
         assert statuses[0] == STATUS_COMPLETED, (nodes, statuses)
         assert nodes[0]["latest_event"]["seq"] == 101
 
     def test_compute_node_statuses_leftover_alone_keeps_node_pending(self):
-        """节点只有留痕（无真实事件）时维持待执行，不渲染成 skipped。"""
         from src.domains.runtime.pipeline_status import compute_node_statuses, STATUS_PENDING
         leftover = {"seq": 201, "agent_type": "issue", "status": "skipped",
                     "payload": {"_dedup": {"deduped": True}}}
@@ -271,7 +251,6 @@ class TestDedupLeftoverDoesNotPolluteNodeStatus:
         assert statuses[0] == STATUS_PENDING
 
     def test_batch_fetch_agent_statuses_ignores_dedup_leftover(self):
-        """issues_center 每 agent 最新事件同样排除 skipped/deduped 留痕。"""
         from src.domains.runtime.issues_center import _batch_fetch_agent_statuses
         from src.domains.runtime.routes.pipeline import STAGE_STATUS_MAP
         with db_lock:
@@ -297,8 +276,6 @@ class TestDedupLeftoverDoesNotPolluteNodeStatus:
         assert row["status_num"] == STAGE_STATUS_MAP["completed"], row
 
     def test_stage_status_map_converges_skipped_deduped(self):
-        """routes/pipeline STAGE_STATUS_MAP 与 EVENT_STATUS_MAP 单一来源：
-        skipped/deduped 不再缺键回落 0(pending)。"""
         from src.domains.runtime.pipeline_status import EVENT_STATUS_MAP, STATUS_SKIPPED
         from src.domains.runtime.routes.pipeline import STAGE_STATUS_MAP
         assert STAGE_STATUS_MAP is EVENT_STATUS_MAP
@@ -309,8 +286,6 @@ class TestDedupLeftoverDoesNotPolluteNodeStatus:
         assert STAGE_STATUS_MAP["deduped"] == STATUS_SKIPPED
 
     def test_end_to_end_duplicate_comment_keeps_real_status(self, monkeypatch):
-        """回归：重复评论产生 skipped 留痕后，节点状态仍由真实事件（pending）决定，
-        不被留痕覆盖成 skipped/pending-after-skipped 等错误口径。"""
         from src.domains.runtime.pipeline_status import (
             compute_node_statuses, STATUS_PENDING, STATUS_SKIPPED as NODE_STATUS_SKIPPED)
         monkeypatch.setattr(es, "comment_dedup_now", lambda: 1700000000.0)
@@ -330,7 +305,6 @@ class TestDedupLeftoverDoesNotPolluteNodeStatus:
             {"seq": r[0], "agent_type": r[1], "status": r[2],
              "payload": json.loads(r[3] or "{}")}
             for r in rows], "coding")
-        # 真实事件 pending 保持待执行，seq 更新的 skipped 留痕不得覆盖节点状态
         assert statuses[0] == STATUS_PENDING, (rows, statuses)
         assert statuses[0] != NODE_STATUS_SKIPPED, (rows, statuses)
         assert nodes[0]["latest_event"]["seq"] == rows[0][0], (rows, nodes)

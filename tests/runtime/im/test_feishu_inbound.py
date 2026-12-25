@@ -1,4 +1,3 @@
-"""飞书入站翻译测试（Issue #742 §7.6 golden 驱动 + P0 双写对比基线）。"""
 import pytest
 
 from src.domains.runtime.im.adapters.feishu.inbound import parse_card_action, parsed_to_inbound
@@ -21,7 +20,6 @@ def test_text_message_translation():
 
 
 def test_group_mention_stripped_empty_not_addressed():
-    """群内 @ 剥离后为空 → addressed_to_bot=False（L866 语义）。"""
     parsed = {"chat_id": "oc_g", "chat_type": "group", "sender_open_id": "ou_2",
               "message_id": "om_2", "msg_type": "text", "text": ""}
     m = parsed_to_inbound(parsed)
@@ -36,7 +34,6 @@ def test_group_with_text_addressed():
 
 
 def test_image_message_becomes_media_ref():
-    """P4：图片消息 → MediaRef 引用，不内联（L1074 image_key 语义）。"""
     parsed = {"chat_id": "oc_1", "chat_type": "p2p", "sender_open_id": "ou_1",
               "message_id": "om_4", "msg_type": "image", "text": "[图片]",
               "image_key": "img_v2_xyz"}
@@ -57,7 +54,6 @@ def test_media_message_becomes_media_ref():
 
 
 def test_command_text_not_richified():
-    """command_text 保留富化前原文（防 /issue 二次解释）。"""
     parsed = {"chat_id": "oc_1", "chat_type": "p2p", "sender_open_id": "ou_1",
               "message_id": "om_6", "msg_type": "text",
               "text": "/repo owner/name", "command_text": "/repo owner/name"}
@@ -66,7 +62,6 @@ def test_command_text_not_richified():
 
 
 def test_card_action_trigger_translation():
-    """card.action.trigger（原 _parse_card_action L911 语义迁移）。"""
     raw = {"event": {
         "action": {"value": {"selection": "2"}},
         "chat_id": "oc_g", "message_id": "om_c",

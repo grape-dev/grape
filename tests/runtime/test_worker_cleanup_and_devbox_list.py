@@ -1,10 +1,3 @@
-"""Worker cleanup / DevBox 枚举回归（E2E 死信缺陷）。
-
-背景：DevBoxAdapter 没有 list_sandboxes，cleanup job 直接 AttributeError →
-job failed → 重试 → dead_letter 反复投递。修复后：
-- 适配器缺失 list_sandboxes / 返回 None → 显式 unsupported，job 成功结束；
-- DevBoxAdapter 实现 list_sandboxes（SDK 分页），probe 残留可正常清理。
-"""
 from __future__ import annotations
 
 import asyncio

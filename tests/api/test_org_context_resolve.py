@@ -1,9 +1,3 @@
-"""组织上下文解析：X-Org-ID 指向已删除组织时的降级行为。
-
-回归（2026-11-19）：删除当前组织后 localStorage 仍带旧 org id，后端对
-「非成员」一律 403 → 整站请求 403、页面停在报错页。已删除组织属于客户端
-残留引用，应回落个人组织；真·非成员的既有组织仍必须 403。
-"""
 import pytest
 from fastapi import HTTPException
 

@@ -1,8 +1,3 @@
-"""组织知识库 HTTP 路由（Issue #2150）。
-
-权限与组织上下文一致：成员读；写 draft = org owner/admin 或组织仓库 repo admin；
-发布/废弃 = org owner/admin。列表支持 kind/tag/q/status 过滤。
-"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 

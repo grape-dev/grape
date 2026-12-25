@@ -1,108 +1,3 @@
-"""迁移 011：把「JWT_SECRET 派生密钥」封的凭据信封重封到独立 credential_keys（2026-12-19）。
-
-背景
-----
-旧实现把 ``sha256(JWT_SECRET)`` 直接当 AES-256-GCM 密钥，于是
-  ① 密钥未分离：JWT_SECRET 既签 token 又开全部凭据（泄露一次 = bot token / PAT 全解）；
-  ② KDF 过弱：单轮 sha256、无盐、无域分隔。
-代码侧已改为「生产禁止派生 + HKDF-SHA256 + 独立 credential_keys」，本脚本修存量：
-把仍然挂在派生密钥上的信封解开，用**当前签发 kid**（必须是 security.json 里显式
-配置、与 JWT_SECRET 无关的独立密钥）重封。
-
-处理范围（kid 白名单，其它 kid 一律不动）
-----------------------------------------
-* ``derived``            —— 最早的无版本派生 kid（sha256(JWT_SECRET)）
-* ``derived-<8hex>``     —— 版本化后的 sha256 派生 kid
-* ``hkdf2-<8hex>``       —— 新 HKDF 派生 kid（同样与 JWT_SECRET 同源，需迁走）
-* ``dev``                —— 内置公开常量（等价明文存凭据）
-
-支持两种容器格式 + 一种内嵌形态：
-* 裸信封 ``<kid>:<nonce_b64>:<ct_b64>``（大多数列）；
-* 任务信封 ``enc:v1:<kid>:<nonce_b64>:<ct_b64>``（``agent_tasks.env_extra``）；
-* JSON 内嵌：``oauth_states.data_json`` 里 ``{"oauth_access_token_enc": "<信封>"}``——
-  整列不是信封，按 JSON 解析后逐字符串叶子重封（见 ``JSON_MANIFEST``）。
-
-计数口径：dry-run 的「命中/可重封/解不开」单位是**信封**；JSON 一行可能含多个。
-``oauth_states`` 行有 10 分钟 TTL + 懒删除，残留会自然消退，但 dry-run 仍会把它列出来，
-不能据此认为「迁移后与 JWT_SECRET 无推导关系」——JSON 列也要跑到 0。
-
-口径
-----
-* 默认 dry-run，只统计不改数据；``--apply`` 才写库；
-* 写前备份到 ``grape_t_rewrap_011_bak_<UTC>_<pid>``（表名/列名/主键值/旧值/新值/时间）；
-  ``--apply`` 按 (表,列) 流式扫描，默认 ``--batch-size 500`` 分批备份+更新+提交
-  （降低长事务/峰值内存；dry-run 不持有 ready 值列表）。apply 对单列主键表按主键
-  ``WHERE pk=? AND 列=旧值`` 定位更新（走主键索引），不再在大表上逐条全表扫描；无单列
-  主键时保留按旧值匹配的兼容回退。备份表记录 ``row_pk``，回滚同样可按主键定位；
-* 幂等：跑完再 dry-run 应为 0 行可迁；
-* 当前签发 kid 若本身还是派生/dev → 拒绝执行（先配独立 credential_keys，
-  否则只是把密文从一枚弱密钥搬到另一枚弱密钥）；
-* 解不开的行（换过 JWT_SECRET 且无旧密钥副本）保持原样并计入 undecodable，
-  处置是让账号重配凭据，而不是伪造成功；
-* 退出码：0=成功（含显式 ``--accept-undecodable`` 接受残留不可解）；
-  1=仍有可迁移残留；2=参数/依赖/签发密钥/重封失败/MySQL 拓扑不匹配（schema 模式或连错库）
-  /未登记表列命中且未 ``--accept-unlisted``/未登记扫描失败；
-  3=仍有不可解残留（默认，需先重配凭据或显式接受）。
-
-未登记表列扫描（覆盖自证）
-----------------------------
-``MANIFEST`` / ``JSON_MANIFEST`` 是手工维护的覆盖清单：凭据实现新增表/列时必须同步登记，
-否则该列会被当成普通文本静默跳过，dry-run 的「0 命中」也就不再能证明「迁移后与
-JWT_SECRET 无推导关系」。为把遗漏变成显式失败，脚本默认在 dry-run/apply 之前扫描当前库
-所有基表的文本型/JSON 列，包括清单表中未列出的列：先用 LIKE 粗筛 ``derived:`` /
-``derived-`` / ``hkdf2-`` / ``dev:`` 形态（``enc:v1:`` 包装与 JSON 字符串叶子同样命中），
-再由 Python 按信封形态精判（命中数按信封计，与 MANIFEST 扫描同口径）。逐列只输出
-``table.column=count``，不打印值；备份表 ``grape_t_rewrap_011_bak_*``（以及历史遗留前缀
-``grape_rewrap_011_bak_*``）与内部表（SQLite
-``sqlite_*``、迁移台账 ``grape_t_schema_migrations``）不参与扫描。命中且未显式接受时报告并返回 2；
-``--accept-unlisted`` 表示知悉未登记命中仍继续；``--no-scan-unlisted`` 跳过扫描，
-此时 dry-run 不再证明覆盖完整。
-
-扫描只认形态、不解密，边界是：不扫视图与非文本/JSON 列；JSON 只认字符串叶子；
-单元格只认整值为裸信封或 ``enc:v1:`` 信封、或 JSON 字符串叶子为信封；kid 只认
-``_is_legacy_kid`` 覆盖的家族。新增 kid、容器格式或承载方式时，必须同时更新迁移清单与
-这里的扫描模式，否则扫描也会漏。
-
-扫描成本与维护窗口
-------------------
-扫描会遍历当前库所有基表的文本/JSON 列并逐列 LIKE 粗筛，成本随未登记文本列数量与表数据量
-增长，不只是清单里的那几列；大库请在维护窗口执行，并尽量把已知凭据列登记进清单（登记列
-不再进入未登记扫描）。apply 按旧值匹配更新：计划之后并发写入的新信封、或计划与 UPDATE 之间被
-改写的旧值都会漏改；apply 后的复核只覆盖清单内列，发现残留时以 exit 1 提示，需重跑直至
-复核与 dry-run 都干净。未登记列在扫描之后新增的写入不会被本次 apply 覆盖。因此 apply
-期间应停止写入（至少停掉会落凭据信封的进程）；无法停写时按「apply → 复核 → 再 dry-run」
-多轮收敛，不能以单次 dry-run 0 命中作为与 JWT_SECRET 脱钩的证明。
-
-为什么优先按主键、无主键才按值匹配
---------------------------------
-信封里带随机 nonce，同一明文每行密文不同；但大表上 ``WHERE BINARY col=<旧密文>``
-没有索引会退化成每条 UPDATE 全表扫描（40k 行/3000 条实测约 10 分钟）。apply 在扫描时
-同时取单列主键值，按 ``WHERE pk=<row_pk> AND BINARY col=<旧密文>`` 更新，既走主键索引
-又保留并发写保护（旧值已被改则本条不命中）。没有单列主键（或复合主键）的表回退旧的
-按值匹配逻辑，仍保持幂等（重跑匹配不到即 0 行）；备份表 ``row_pk`` 记录主键便于回滚。
-
-用法（三库拓扑：一个域一个库，按域的 DEVOPS_DB_* 连）
-----------------------------------------------------
-    set -a && . /etc/grape/grape.env && . /etc/grape/domain-db.env && set +a
-    export DEVOPS_DB_BACKEND=mysql DEVOPS_DB_HOST=... DEVOPS_DB_NAME=... \
-           DEVOPS_DB_USER=... DEVOPS_DB_PASSWORD=...
-    .venv/bin/python3 scripts/migrations/011_rewrap_derived_credential_envelopes.py           # dry-run
-    .venv/bin/python3 scripts/migrations/011_rewrap_derived_credential_envelopes.py --apply
-
-MySQL 下脚本按当前 ``DATABASE()`` 自动识别拓扑：库里已有清单裸表（按域单库，生产三库）时，
-进程内固定 ``GRAPE_SCHEMA_MODE=0``（无需运维手工设置），SQL 里的表名保持裸名；清单表只落在
-``grape_mgmt``/``grape_runtime``/``grape_insight`` schema 时拒绝执行并返回 2（改连各域库，或改用
-对应 schema 迁移方案）；当前库与这些 schema 都没有清单表时同样报错返回 2，避免连错库误报
-「无需变更」。
-
-生产执行前必须先做的两件事（P0，顺序不能反）
---------------------------------------------
-1. 在 ``configs/security.json`` 写独立密钥（与 JWT_SECRET 无任何关系，随机 32 字节）：
-       credential_keys = "<kid>:<base64-32B>"      # 例：ck1:$(openssl rand -base64 32)
-   并让**四进程（mgmt/runtime/insight/worker）+ 每台 worker 机型**读到同一份
-   （含没有 security.json 的机型——缺这份的进程会在写/解任务信封时报错）；旧 kid 保留在环里用于回滚。
-2. 代码升级（security_config 的 HKDF + 生产禁止派生），再跑本脚本 dry-run 对账。
-"""
 from __future__ import annotations
 
 import argparse
@@ -119,17 +14,12 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(_MIGRATION_DIR))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-#: 任务信封前缀（agent_tasks.env_extra）
 TASK_ENVELOPE_PREFIX = "enc:v1:"
 
-#: 需要迁走的 kid 家族（前缀匹配用 startswith，精确匹配用 ==）
 LEGACY_KIDS = ("derived", "dev", "hkdf2-")
 
-#: 内置 dev 常量密钥（公开常量，只用于解密存量）
 DEV_KEY = b"0" * 32
 
-#: 承载凭据信封的 (表, [列]) 清单。表/列不存在时自动跳过，三库拓扑可共用一份清单。
-#: 只列「这些列的值确实由 credential_crypto 落库」的字段，避免误伤普通文本。
 MANIFEST = [
     ("user_credentials", ["config_json"]),
     ("external_identities", ["access_token", "refresh_token"]),
@@ -154,44 +44,22 @@ MANIFEST = [
     ("chat_agent_session", ["im_app_secret"]),
 ]
 
-#: 列值是 JSON、信封嵌在字符串叶子上的字段（整列本身不是信封）。
-#: 只列「实现里确实把信封塞进 JSON 值」的字段：当前是 oauth_states.data_json，
-#: 形如 ``{"oauth_access_token_enc": "derived-xxxx:<nonce>:<ct>", "provider": ...}``。
-#: 这些行同样计入「命中/可重封/解不开」，避免 dry-run 漏报造成「迁移后与 JWT_SECRET
-#: 无推导关系」的过度承诺。
 JSON_MANIFEST = [
     ("oauth_states", ["data_json"]),
 ]
 
-#: 未登记表列粗筛模式：SQL 先按这些子串取候选值，再由 Python 按信封形态精判。
-#: 覆盖四个历史 kid 家族；``enc:v1:`` 包装与 JSON 字符串叶子同样包含这些子串。
 _UNLISTED_LIKE_PATTERNS = ("%derived:%", "%derived-%", "%hkdf2-%", "%dev:%")
 
-#: 扫描 keyed 行时每批 fetchmany 行数：限制 Python 侧候选/主键聚合的内存峰值，
-#: 1000 行为本地内存与查询往返的经验折中；生产等规模内存/耗时按 B-01 实测回填
-#: （见 docs/security/key-rotation.md §9.1）。
-# <undecided: 需大表扫描内存占用与 fetch 往返实测后校准>
-# INSUFFICIENT DATA TO VERIFY（B-01/待决策清单，见 docs/security/key-rotation.md §9）
 _SCAN_FETCH_BATCH_SIZE = 1000
 
-#: 本迁移写出的备份表前缀；其内容就是待迁/已迁信封，不算未登记业务列。
 _BACKUP_TABLE_PREFIX = "grape_t_rewrap_011_bak_"
-#: 旧版本/演练留下的备份表前缀：同样不是业务表，避免测试/旧快照库 dry-run 被误判挡下。
-#: 新脚本只创建新前缀；旧前缀仅供未登记扫描排除，不承诺 --rollback 兼容。
 _LEGACY_BACKUP_TABLE_PREFIXES = ("grape_rewrap_011_bak_",)
-# <undecided: 生产/等规模下每批备份+UPDATE+提交的锁等待与主从延迟需要实测>
-# INSUFFICIENT DATA TO VERIFY（B-01/待决策清单，见 docs/security/key-rotation.md §9）
 _DEFAULT_BATCH_SIZE = 500
 
-#: 不承载业务凭据的内部表；SQLite 引擎表另按 ``sqlite_`` 前缀排除。
 _INTERNAL_TABLES = frozenset({"grape_t_schema_migrations"})
 
 
 def _split_envelope(raw: str) -> tuple[str, str] | None:
-    """拆出 (容器前缀, 信封)。非信封形态返回 None。
-
-    只接受两种容器：裸 ``<kid>:<nonce>:<ct>`` 与 ``enc:v1:<kid>:<nonce>:<ct>``。
-    """
     if not raw:
         return None
     prefix = ""
@@ -210,13 +78,11 @@ def _is_legacy_kid(kid: str) -> bool:
 
 
 def _is_legacy_scalar_envelope(raw: str) -> bool:
-    """标量列候选值快速判定：必须是合法信封且 kid 为历史派生/dev 家族。"""
     got = _split_envelope(raw)
     return bool(got and _is_legacy_kid(got[1].split(":", 1)[0]))
 
 
 def _json_has_legacy_envelope(raw: str) -> bool:
-    """JSON 列轻量筛选：存在历史家族信封字符串叶子才保留（不解析/不解密）。"""
     import json as _json
 
     try:
@@ -237,15 +103,10 @@ def _json_has_legacy_envelope(raw: str) -> bool:
 
 
 class _RingAccessError(RuntimeError):
-    """密钥环访问/加载异常：不能降级成「派生可解/不可解」结论，main 按 exit 2 失败。"""
+    pass
 
 
 def _legacy_key_for_kid(kid: str) -> bytes | None:
-    """按 kid 取「能解开这条存量密文」的密钥（解密用，绝不签发）。
-
-    兼容两种部署口径：旧信封 kid 在密钥环内（文档 §3.3 建议把 derived-<hash8> 加进环）
-    或只在 JWT_SECRET 环境变量里可派生。先查环，再回落派生。
-    """
     if kid == "dev":
         return DEV_KEY
     try:
@@ -253,7 +114,7 @@ def _legacy_key_for_kid(kid: str) -> bytes | None:
         _ring_key = _cc._get_key_by_id(kid)
     except (ImportError, ModuleNotFoundError):
         raise
-    except Exception as e:  # noqa: BLE001 - 环访问异常必须显式失败，不静默回落
+    except Exception as e:
         raise _RingAccessError(
             f"密钥环访问失败（kid={kid}）：{type(e).__name__}: {e}") from e
     if _ring_key:
@@ -263,7 +124,6 @@ def _legacy_key_for_kid(kid: str) -> bytes | None:
 
 
 def _decrypt_envelope(body: str) -> str:
-    """解开裸信封 → 明文（AES-256-GCM）。"""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     kid, nonce_b64, ct_b64 = body.split(":", 2)
@@ -275,13 +135,6 @@ def _decrypt_envelope(body: str) -> str:
 
 
 def _ph(conn) -> str:
-    """参数占位符：MySQL ``%s`` / SQLite ``?``。
-
-    方言优先按 DEVOPS_DB_BACKEND 判定（与 mysql_compat.get_db_backend 同口径）；
-    未配置时才执行一次 ``SELECT %s`` 探测并异常回退 ``?``（本地/SQLite 兼容路径）。
-    注意：该探测无法区分「SQLite 方言」与「MySQL 连接/权限异常」，生产部署
-    必须显式设置 DEVOPS_DB_BACKEND=mysql，不能用缺省探测判定方言。
-    """
     backend = os.environ.get("DEVOPS_DB_BACKEND", "").strip().lower()
     if backend in ("mysql", "rds", "1", "true"):
         return "%s"
@@ -297,28 +150,16 @@ def _ph(conn) -> str:
 
 
 def _mysql_current_database(cur) -> str:
-    """MySQL 当前默认库名；空串表示连接没选库，information_schema 将查不到任何表。"""
     cur.execute("SELECT DATABASE()")
     row = cur.fetchone()
     return str(row[0] or "").strip() if row else ""
 
 
 class _TopologyError(RuntimeError):
-    """MySQL 当前库拓扑与脚本支持的按域单库裸表模式不匹配（由 main 转为 exit 2）。"""
+    pass
 
 
 def _probe_mysql_topology(conn) -> str | None:
-    """探测 MySQL 当前库拓扑，需要时把进程固定到裸表模式。
-
-    返回 ``"bare"`` 表示当前库（``DATABASE()``）含清单裸表，已置 ``GRAPE_SCHEMA_MODE=0``
-    让 ``qualify_sql`` 直通（MySQL 未显式设置时默认开启 schema 改写，会把反引号内的裸表名
-    改成 ``grape_mgmt.xxx`` 这样的字面表名，按域单库里必然 1146）；返回 ``None`` 表示非
-    MySQL，SQLite 路径不探测、不改开关。
-
-    当前库无清单裸表时抛 ``_TopologyError``：清单表只落在 ``grape_*`` schema，或当前库与
-    这些 schema 都没有。继续扫描前者会撞 1146/只命中部分表，后者会以 0 命中假成功，都必须
-    让 main 失败。
-    """
     if _ph(conn) != "%s":
         return None
     cur = conn.cursor()
@@ -358,12 +199,6 @@ def _probe_mysql_topology(conn) -> str | None:
 
 
 def _existing(conn, table: str, columns: list[str]) -> list[str]:
-    """过滤出该库实际存在的表/列（三库拓扑共用清单）。
-
-    MySQL 元数据查询异常必须上抛：把「查不了」当成「表不存在」会让所有表被静默跳过，
-    脚本随后以 0 变更成功退出，而按文档下一步轮换 JWT_SECRET 会让残留信封永久不可解。
-    SQLite 的 PRAGMA table_info 对不存在的表返回空集，空集就是「不存在」的答案。
-    """
     cur = conn.cursor()
     if _ph(conn) == "%s":
         if not _mysql_current_database(cur):
@@ -380,11 +215,8 @@ def _existing(conn, table: str, columns: list[str]) -> list[str]:
 
 
 def _scan(conn, table: str, column: str, ph: str) -> list[str]:
-    """取该列中形如信封的值（SQL 粗筛，Python 精判）。"""
     cur = conn.cursor()
     if ph == "%s":
-        # MySQL 默认 collation 大小写不敏感：base64 密文可能被误判相等
-        # （DISTINCT 合并、UPDATE WHERE old 命中别的行）。用 BINARY 强制逐字节比较。
         cur.execute(f"SELECT DISTINCT BINARY `{column}` FROM `{table}` "
                     f"WHERE BINARY `{column}` LIKE {ph}", ("%:%:%",))
     else:
@@ -410,15 +242,6 @@ def _scan(conn, table: str, column: str, ph: str) -> list[str]:
 
 
 def _rewrap_json_value(raw: str, encrypt) -> dict | None:
-    """把 JSON 列里内嵌的派生/dev 信封逐叶子重封。
-
-    `raw` 的值本身不是信封（`_split_envelope` 会把它整串判成一个怪 kid 而跳过），
-    所以这里解析 JSON、只改「长得像信封且 kid 在白名单里」的字符串叶子。
-
-    返回 None = 不是 JSON / 没有任何可迁信封（该行不动）；
-    返回 dict = {new, total, ready, kinds, new_kinds, undecodable, failed}，
-    计数单位是**信封**（一行 UI 可能含多个），与标量列的语义对齐。
-    """
     import json as _json
 
     try:
@@ -442,7 +265,6 @@ def _rewrap_json_value(raw: str, encrypt) -> dict | None:
             try:
                 plain = _decrypt_envelope(body)
             except (ImportError, ModuleNotFoundError, _RingAccessError):
-                # 缺依赖/密钥环访问失败不是「密钥不对」：必须让 main 大声失败
                 raise
             except Exception:
                 stats["undecodable"].append(kid)
@@ -454,7 +276,6 @@ def _rewrap_json_value(raw: str, encrypt) -> dict | None:
                 return node
             new_kid = sealed.split(":", 1)[0]
             if _is_legacy_kid(new_kid):
-                # 当前进程只会写派生/dev 密钥 → 不落库（先配独立 credential_keys）
                 stats["failed"].append(new_kid)
                 return node
             stats["new_kinds"][new_kid] = stats["new_kinds"].get(new_kid, 0) + 1
@@ -475,7 +296,6 @@ def _rewrap_json_value(raw: str, encrypt) -> dict | None:
 
 
 def _scan_json(conn, table: str, column: str, ph: str) -> list[str]:
-    """JSON 列粗筛：SQL 只按「含冒号」取值，是否真有内嵌信封交给 JSON 解析判定。"""
     cur = conn.cursor()
     if ph == "%s":
         cur.execute(f"SELECT DISTINCT BINARY `{column}` FROM `{table}` "
@@ -497,7 +317,6 @@ def _scan_json(conn, table: str, column: str, ph: str) -> list[str]:
 
 
 def _manifest_covered_columns() -> dict[str, set[str]]:
-    """MANIFEST 与 JSON_MANIFEST 覆盖的 (表 → 列集合)，供未登记扫描做差集。"""
     covered: dict[str, set[str]] = {}
     for table, columns in MANIFEST:
         covered.setdefault(table, set()).update(columns)
@@ -507,12 +326,10 @@ def _manifest_covered_columns() -> dict[str, set[str]]:
 
 
 def _quote_ident(name: str) -> str:
-    """反引号转义标识符；表/列名来自库元数据，不能假设本身不含反引号。"""
     return "`" + str(name).replace("`", "``") + "`"
 
 
 def _is_textish_column_type(declared: str) -> bool:
-    """是否文本型或 JSON 列；SQLite 未声明类型时按文本处理，避免漏掉可存信封的列。"""
     kind = (declared or "").strip().upper()
     if not kind:
         return True
@@ -520,7 +337,6 @@ def _is_textish_column_type(declared: str) -> bool:
 
 
 def _is_excluded_unlisted_table(table: str) -> bool:
-    """备份表（含旧版前缀）与内部表不参与未登记扫描。"""
     name = table.lower()
     return (name.startswith(_BACKUP_TABLE_PREFIX)
             or any(name.startswith(p) for p in _LEGACY_BACKUP_TABLE_PREFIXES)
@@ -529,11 +345,6 @@ def _is_excluded_unlisted_table(table: str) -> bool:
 
 
 def _list_text_columns(conn, ph: str) -> dict[str, list[str]]:
-    """当前库基表 → 文本/JSON 列（排除备份表、内部表与视图）。
-
-    表/列名直接取库元数据（MySQL information_schema / SQLite sqlite_master + PRAGMA），
-    不依赖 MANIFEST；这样清单没登记的表/列才会进入未登记扫描。
-    """
     cur = conn.cursor()
     tables: dict[str, list[str]] = {}
     if ph == "%s":
@@ -573,11 +384,6 @@ def _list_text_columns(conn, ph: str) -> dict[str, list[str]]:
 
 
 def _count_suspected_envelopes(raw: str) -> int:
-    """一个单元格里疑似历史信封的个数：只判形态，不解密。
-
-    形态与迁移支持的容器一致：裸信封、``enc:v1:`` 包装、JSON 字符串叶子；
-    非 JSON 文本里把信封拼在子串中间不算（迁移本身也不会改它）。
-    """
     got = _split_envelope(raw)
     if got and _is_legacy_kid(got[1].split(":", 1)[0]):
         return 1
@@ -606,7 +412,6 @@ def _count_suspected_envelopes(raw: str) -> int:
 
 
 def _scan_unlisted_column(conn, table: str, column: str, ph: str) -> int:
-    """粗筛 + 精判统计一列的疑似历史信封数；只返回数量，不返回值。"""
     expr = (f"CAST({_quote_ident(column)} AS CHAR)" if ph == "%s"
             else f"CAST({_quote_ident(column)} AS TEXT)")
     where = " OR ".join(f"{expr} LIKE {ph}" for _ in _UNLISTED_LIKE_PATTERNS)
@@ -628,12 +433,6 @@ def _scan_unlisted_column(conn, table: str, column: str, ph: str) -> int:
 
 
 def _scan_unlisted(conn) -> dict:
-    """扫描未登记表列中的疑似历史信封。
-
-    返回 ``{"sites": {(表, 列): 命中数}, "tables": 覆盖基表数, "columns": 扫描的未登记列数}``。
-    命中数按信封计（JSON 一行多信封会贡献多个），与 MANIFEST 扫描的计数口径一致；
-    只统计不输出值。
-    """
     ph = _ph(conn)
     covered = _manifest_covered_columns()
     tables = _list_text_columns(conn, ph)
@@ -652,7 +451,6 @@ def _scan_unlisted(conn) -> dict:
 
 
 def _table_primary_key(conn, table: str, ph: str) -> str | None:
-    """返回单列主键名；复合主键/无主键返回 None（走旧值匹配回退）。"""
     cur = conn.cursor()
     if ph == "%s":
         cur.execute(
@@ -679,15 +477,6 @@ def _table_primary_key(conn, table: str, ph: str) -> str | None:
 
 def _scan_keyed_rows(conn, table: str, column: str, ph: str,
                      *, json_column: bool = False):
-    """扫描取 (单列主键 -> 历史信封旧值) 映射，供 apply 按主键更新。
-
-    SQL 先用历史 kid 子串模式收窄，再在 Python 侧按信封形态（标量列）或
-    JSON 叶子形态（JSON 列）过滤后才写入 pk_map；读取按
-    ``_SCAN_FETCH_BATCH_SIZE`` 行 fetchmany 分批推进，避免大表上按全表行数
-    保存非信封候选的主键内存。返回
-    ``(pk_col, values, pk_map)``；无单列主键返回 ``None``（调用方回退
-    ``_scan``/``_scan_json`` 的 DISTINCT 值路径）。
-    """
     pk_col = _table_primary_key(conn, table, ph)
     if not pk_col:
         return None
@@ -737,13 +526,6 @@ def _scan_keyed_rows(conn, table: str, column: str, ph: str,
 
 
 def _iter_plan_sites(conn, keyed: bool = False):
-    """按 (表, 列) 逐站点产出迁移候选：减少一次性构造整库 plan 的内存峰值。
-
-    yield: (site_key, stat, ready, undecodable, rewrite_failed)
-      ready 项为 (table, col, old, new, new_kid, old_kid, pk_col, row_pks)；
-      keyed=True（apply）时优先按单列主键扫描并按主键更新，无主键回退旧值匹配；
-      单站点内一次装满后由调用方按 --batch-size 再切块备份/更新/提交。
-    """
     from src.domains.mgmt.auth.credential_crypto import encrypt
 
     ph = _ph(conn)
@@ -836,7 +618,6 @@ def _iter_plan_sites(conn, keyed: bool = False):
 
 
 def _plan(conn, collect_ready: bool = True) -> dict:
-    """分类：可重封 / 解不开 / 重封失败；dry-run 与复核可 collect_ready=False 省内存。"""
     plan = {"ready": [], "undecodable": [], "rewrite_failed": [], "sites": {}}
     for site, stat, ready, undecodable, rewrite_failed in _iter_plan_sites(conn):
         plan["sites"][site] = stat
@@ -848,7 +629,6 @@ def _plan(conn, collect_ready: bool = True) -> dict:
 
 
 def _pk_text(pk) -> str:
-    """备份表 row_pk 的文本表示（保留原始主键值供回滚 SQL 使用）。"""
     if isinstance(pk, (bytes, bytearray)):
         try:
             return pk.decode("utf-8")
@@ -861,7 +641,6 @@ def _create_backup_table(conn) -> str:
     ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     bak = f"{_BACKUP_TABLE_PREFIX}{ts}_{os.getpid()}"
     cur = conn.cursor()
-    # A12：主键用 UUID（不用自增 id）；row_seq 仅为非唯一有序列，供键集分页排序。
     if _ph(conn) == "?":
         cur.execute(f"CREATE TABLE {bak} (bak_id VARCHAR(36) PRIMARY KEY, "
                     f"row_seq BIGINT NOT NULL, table_name VARCHAR(191), "
@@ -908,7 +687,6 @@ def _insert_backup_rows(conn, bak: str, rows) -> int:
 
 
 def _update_sql(table: str, col: str, pk_col: str | None, ph: str) -> str:
-    """统一拼 apply/rollback 的 UPDATE 方言；标识符统一经 ``_quote_ident`` 转义。"""
     t_q = _quote_ident(table)
     c_q = _quote_ident(col)
     match = f"BINARY {c_q}={ph}" if ph == "%s" else f"{c_q}={ph}"
@@ -918,13 +696,6 @@ def _update_sql(table: str, col: str, pk_col: str | None, ph: str) -> str:
     return f"UPDATE {t_q} SET {c_q}={ph} WHERE {match}"
 
 def _execute_update_batch(cur, sql: str, params: list[tuple], ph: str) -> int:
-    """执行一批 UPDATE 并返回真实受影响行数。
-
-    MySQL(pymysql) 的 executemany 对非 INSERT 语句逐条执行后只保留最后一条
-    rowcount，直接累加会把一个桶的 N 行误报成 1 行；因此 MySQL 方言逐条
-    execute 并按每条 rowcount 累加。SQLite executemany 返回总 rowcount，可保持
-    单次调用；若驱动返回负数按 0 处理。
-    """
     if not params:
         return 0
     if ph == "%s":
@@ -938,13 +709,6 @@ def _execute_update_batch(cur, sql: str, params: list[tuple], ph: str) -> int:
 
 
 def _update_ready_rows(conn, rows) -> int:
-    """按 (table, col, 主键列) 分组执行 UPDATE。
-
-    执行经 ``_execute_update_batch``：MySQL 逐条 execute 累计真实 rowcount，
-    SQLite 用 executemany 的总 rowcount。单列主键表：``WHERE pk=? AND col=旧密文``
-    （主键索引定位，避免逐条全表扫描；旧值条件保留并发写安全）。无单列主键时
-    回退 ``WHERE col=旧密文`` 兼容旧行为。
-    """
     changed = 0
     cur = conn.cursor()
     ph = _ph(conn)
@@ -963,7 +727,6 @@ def _update_ready_rows(conn, rows) -> int:
 
 
 def _apply_stream(conn, batch_size: int = 500) -> dict:
-    """逐站点扫描 → 按 batch_size 备份+更新+提交，避免整库 plan 同时驻留内存。"""
     if batch_size <= 0:
         raise ValueError("batch_size 必须为正整数")
     out = {"sites": {}, "ready_total": 0, "values_total": 0,
@@ -1001,11 +764,6 @@ _BACKUP_TABLE_RE = re.compile(r"^grape_t_rewrap_011_bak_[A-Za-z0-9_]+$")
 
 
 def _rollback_from_backup(conn, backup_table: str, batch_size: int = 500) -> dict:
-    """按备份表反向恢复：优先 row_pk + new_value 定位（主键索引），否则回退值匹配。
-
-    只允许恢复 MANIFEST/JSON_MANIFEST 覆盖的表列；备份行缺 row_pk（旧版备份表）时
-    走 ``WHERE BINARY col=new_value`` 兼容回滚。按 batch_size 批量提交并输出进度。
-    """
     if batch_size <= 0:
         raise ValueError("batch_size 必须为正整数")
     if not _BACKUP_TABLE_RE.match(backup_table or ""):
@@ -1028,14 +786,11 @@ def _rollback_from_backup(conn, backup_table: str, batch_size: int = 500) -> dic
     select_pk = "row_pk" if has_pk else "NULL"
     bak_q = _quote_ident(backup_table)
     if has_seq:
-        # 新备份表主键为 UUID bak_id，row_seq 是有序非唯一列：按 (row_seq, bak_id)
-        # 键集分页，避免 LIMIT/OFFSET 深分页与并列排序键翻页不稳定。
         base_sql = (
             f"SELECT bak_id, row_seq, table_name, column_name, {select_pk}, new_value, old_value "
             f"FROM {bak_q} WHERE (row_seq > {ph} OR (row_seq = {ph} AND bak_id > {ph})) "
             f"ORDER BY row_seq, bak_id LIMIT {ph}")
     else:
-        # 旧版无 row_seq/bak_id 的备份表保留兼容窗口分页（新备份不生成）。
         base_sql = (
             f"SELECT table_name, column_name, {select_pk}, new_value, old_value "
             f"FROM {bak_q} ORDER BY table_name, column_name, {select_pk}, new_value, old_value "
@@ -1044,8 +799,6 @@ def _rollback_from_backup(conn, backup_table: str, batch_size: int = 500) -> dic
     last_seq = 0
     last_id = ""
     while True:
-        # 每批用独立读游标取完即关闭，再开写游标 UPDATE/commit：
-        # MySQL 不会因读游标未消费完触发 commands out of sync，内存上界为 O(batch_size)。
         read_cur = conn.cursor()
         try:
             if has_seq:
@@ -1101,7 +854,6 @@ def _rollback_from_backup(conn, backup_table: str, batch_size: int = 500) -> dic
 
 
 def _connect_for_rollback():
-    """回滚只需连库 + 拓扑校验，不要求当前签发 kid/JWT_SECRET。"""
     dep_error = _preflight()
     if dep_error:
         print(f"[011] 依赖预检失败：{dep_error}", file=sys.stderr)
@@ -1115,28 +867,21 @@ def _connect_for_rollback():
     except _TopologyError as e:
         print(f"[011] 数据库拓扑检查失败：{e}", file=sys.stderr)
         return conn, 2
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(f"[011] 数据库拓扑/连接检查失败：{type(e).__name__}: {e}", file=sys.stderr)
         return conn, 2
     return conn, None
 
 
 def _db_connection():
-    """取 session_manager 连接；导入/初始化失败归入依赖或连接错误（main 返回 2）。"""
     try:
         from src.kernel import session_manager
         return session_manager.db, ""
-    except Exception as e:  # noqa: BLE001 - 缺 DB 驱动/连接失败统一映射退出 2
+    except Exception as e:
         return None, f"数据库连接初始化失败（依赖/连接错误）：{type(e).__name__}: {e}"
 
 
 def _target_kid() -> str:
-    """当前签发 kid（必须是非派生、材料独立的密钥，否则拒绝迁移）。
-
-    家族名检查不够：``ck1:<sha256(JWT_SECRET)>`` / ``ck1:<内置 dev 公钥>`` 换个 kid 名
-    仍与 JWT_SECRET 同源。这里复用 security_config 的公开材料校验（与启动门禁同源），
-    命中即拒绝（main 转为 exit 2），通过前不会打印成功标记“（独立密钥）”。
-    """
     from src.domains.mgmt.auth.credential_crypto import _get_current_key
     from src.kernel.security_config import credential_key_material_error_for
     kid, key = _get_current_key()
@@ -1159,21 +904,15 @@ def _target_kid() -> str:
 
 
 def _preflight() -> str:
-    """依赖预检：返回错误文本（空串=依赖齐备）。
-
-    cryptography 缺失时不能进入扫描：每个信封都会在解密处抛 ImportError，被归入
-    undecodable 后脚本还会以「无需变更」exit 0，把环境问题误诊为历史密钥不可解。
-    """
     try:
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
-    except Exception as e:  # noqa: BLE001 - 缺包/包损坏都按依赖不可用处理
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except Exception as e:
         return (f"无法导入 cryptography（{type(e).__name__}: {e}）——请用已安装依赖的 "
                 "Python 运行（如 .venv/bin/python3）；缺依赖时「解不开」不代表凭据不可恢复")
     return ""
 
 
 def _residue_exit(accepted: bool) -> int:
-    """残留不可解的退出码：显式接受才返回 0，否则 3（区别于可迁移残留的 1 / 失败的 2）。"""
     if accepted:
         print("[011] --accept-undecodable：已确认接受残留不可解信封")
         return 0
@@ -1220,7 +959,6 @@ def _validate_cli_args(args) -> int | None:
 
 
 def _connect_and_validate_target(args):
-    """依赖 → DB → 拓扑 → JWT_SECRET 提示 → 目标签发 kid；返回 (conn, kid, err_code)。"""
     dep_error = _preflight()
     if dep_error:
         print(f"[011] 依赖预检失败：{dep_error}", file=sys.stderr)
@@ -1240,7 +978,7 @@ def _connect_and_validate_target(args):
     except _TopologyError as e:
         print(f"[011] 数据库拓扑检查失败：{e}", file=sys.stderr)
         return conn, "", 2
-    except Exception as e:  # noqa: BLE001 - DB 连接/元数据异常按依赖/连接失败退出 2
+    except Exception as e:
         print(f"[011] 数据库拓扑/连接检查失败：{type(e).__name__}: {e}", file=sys.stderr)
         return conn, "", 2
     if topology == "bare":
@@ -1265,7 +1003,6 @@ def _connect_and_validate_target(args):
 
 
 def _scan_unlisted_checked(conn, args):
-    """未登记扫描门禁；返回 (unlisted_hits, scan_skipped, err_code)。"""
     scan_skipped = bool(args.no_scan_unlisted)
     if scan_skipped:
         print("[011] 未登记表列扫描：--no-scan-unlisted 已跳过（本次结果不证明覆盖完整）")
@@ -1296,11 +1033,10 @@ def _scan_unlisted_checked(conn, args):
 
 
 def _plan_or_apply(conn, args):
-    """执行 plan 或流式 apply；返回 (plan, values_n, n, backup_table, applied, err_code)。"""
     if args.apply:
         try:
             applied = _apply_stream(conn, args.batch_size)
-        except Exception as e:  # noqa: BLE001 - 备份/改写 DB 异常按失败退出 2
+        except Exception as e:
             print(f"[011] 备份/重封阶段数据库错误：{type(e).__name__}: {e}；"
                   "部分数据可能已提交，请停写复核后重跑", file=sys.stderr)
             return None, 0, 0, None, None, 2
@@ -1313,7 +1049,7 @@ def _plan_or_apply(conn, args):
         return plan, applied["values_total"], applied["changed"], applied["backup_table"], applied, None
     try:
         plan = _plan(conn, collect_ready=False)
-    except Exception as e:  # noqa: BLE001 - DB 查询异常按连接/依赖失败退出 2
+    except Exception as e:
         print(f"[011] 计划阶段数据库错误：{type(e).__name__}: {e}", file=sys.stderr)
         return None, 0, 0, None, None, 2
     values_n = sum(s.get("values", s["ready"]) for s in plan["sites"].values())
@@ -1343,7 +1079,7 @@ def _print_plan(plan, values_n) -> tuple[int, int]:
 def _verify_after_apply(conn, n, unlisted_hits, scan_skipped, args) -> int:
     try:
         left = _plan(conn, collect_ready=False)
-    except Exception as e:  # noqa: BLE001 - 复核查询异常按连接失败退出 2
+    except Exception as e:
         print(f"[011] 复核阶段数据库错误：{type(e).__name__}: {e}；请重跑完成复核",
               file=sys.stderr)
         return 2
@@ -1396,7 +1132,7 @@ def main(argv=None) -> int:
             return err
         try:
             stats = _rollback_from_backup(conn, args.rollback, args.batch_size)
-        except Exception as e:  # noqa: BLE001 - 回滚失败按依赖/DB/输入错误退出 2
+        except Exception as e:
             print(f"[011] 回滚失败：{type(e).__name__}: {e}", file=sys.stderr)
             return 2
         print(f"[011] 已按备份表 {args.rollback} 恢复 {stats['restored']} 条"

@@ -1,11 +1,3 @@
-"""Issue #6101：场景实现仓声明 + coding 派发前目标仓校验（单元级）。
-
-覆盖：
-- 目标实现仓解析（显式字符串/对象、linked_repos role、宿主仓回退）；
-- Spec 语言/模块要求提取与合并；
-- 目标仓 env 注入 + linked_repos 合并；
-- 能力校验：匹配 allow、缺失 block、fallback_issue、无目标仓零探测。
-"""
 from src.domains.runtime.engine import target_repo_dispatch as trd
 
 HOST = "gitcode:feedback/repo"
@@ -66,7 +58,6 @@ class TestNormalizeRepoQA:
         assert trd._normalize_repo("gitcode:owner/repo") == "gitcode:owner/repo"
 
     def test_slash_branch_provider_prefixed(self):
-        # QA 复审（Issue #6101）：分支名含 / 时仍须剥离，不得整串当 repo_key。
         assert trd._normalize_repo(
             "gitcode:owner/repo:feat/issue-6101") == "gitcode:owner/repo"
 
@@ -124,8 +115,6 @@ class TestExtractRequirementsQA:
         assert reqs["descriptive_modules"]
 
     def test_literal_backslash_n_spec_normalized(self):
-        # QA 复审（Issue #6101）：平台 Spec 评论正文实测为字面量 \n，须先归一
-        # 为真实换行再解析，否则整段当一行提取为空、静默 allow。
         spec = ("## Affected Modules\\n"
                 "| 模块 | 改动类型 | 说明 |\\n"
                 "|------|---------|------|\\n"
@@ -173,8 +162,6 @@ class TestRequirementsUnverified:
         assert gate["reason"] == "target_repo_capability_ok"
 
     def test_nonempty_spec_no_extractable_blocks_unverified(self, monkeypatch):
-        # QA 复审（Issue #6101）：目标仓已声明 + spec 文本非空但提不出任何
-        # requirement/descriptive → 必须 requirements_unverified，不得静默 allow。
         _patch_scene(monkeypatch, {"target_repo": TARGET})
         gate = trd.evaluate_coding_target_dispatch(
             HOST, "5", "scene-1", "## Affected Modules\n\n", probe=lambda *a: True)
@@ -182,7 +169,6 @@ class TestRequirementsUnverified:
         assert gate["reason"] == "target_repo_requirements_unverified"
 
     def test_literal_newline_spec_blocks_unverified(self, monkeypatch):
-        # 真实平台形态：整段为字面量 \n，无法提取说明 → 阻断而非静默放行。
         _patch_scene(monkeypatch, {"target_repo": TARGET})
         gate = trd.evaluate_coding_target_dispatch(
             HOST, "5", "scene-1", "## Affected Modules\\n", probe=lambda *a: True)
@@ -299,7 +285,6 @@ class TestEvaluate:
         assert gate["reason"] == "target_repo_fallback_issue"
 
 class TestPipelineRedispatchGate:
-    """Issue #6101 QA：门禁兜底覆盖非 /api/a2a 入口（events redispatch）。"""
 
     def test_gate_returns_block_for_declared_target(self, monkeypatch):
         from src.domains.runtime.pipeline import event_pipeline as ep

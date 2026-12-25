@@ -1,13 +1,3 @@
-"""Issue #6609：pr_number=0 派发卡 target_base_sha unresolved 的解析/重派入口。
-
-覆盖：
-1. branch-tip resolver 命中与显式错误（不回落默认分支）；
-2. 解析优先级 PR base.sha → 目标分支 tip → 已有快照；
-3. pr_number=0 派发走 branch-tip 快照；历史 unresolved 命中后标记重派并清空错误；
-4. 纯空载荷保持 skipped；
-5. `POST /api/a2a/base-sha/resolve` 返回确定 sha 并回写最近 a2a 事件；
-6. 事件回显可见 target_base_sha / source / at / error。
-"""
 from __future__ import annotations
 
 import types
@@ -36,7 +26,6 @@ def _ls_remote_result(stdout):
     return types.SimpleNamespace(returncode=0, stdout=stdout, stderr="")
 
 
-# ---------------------------------------------------------------- branch tip
 
 
 def test_branch_tip_resolver_hit(monkeypatch):
@@ -69,7 +58,6 @@ def test_branch_tip_resolver_explicit_errors(monkeypatch):
         RK, BRANCH)["error"] == "target_branch_not_found"
 
 
-# ---------------------------------------------------------------- priority
 
 
 def test_resolve_priority_pr_then_tip_then_snapshot():
@@ -112,7 +100,6 @@ def test_resolve_failure_returns_explicit_error_never_default_branch():
     assert not_found["target_base_sha_error"] == "no_associated_pr"
 
 
-# ---------------------------------------------------------------- dispatch
 
 
 def test_build_pr_number_zero_uses_branch_tip(monkeypatch):
@@ -169,8 +156,6 @@ def test_apply_pr_zero_empty_payload_stays_skipped():
 def test_apply_pr_zero_non_build_card_marks_not_applicable(monkeypatch):
     from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
-    # 非建 PR 卡（如 QA 审查）即便带 issue 锚点与场景基线，也不解析 base——
-    # Issue #7177 起显式写 not_applicable，而不是留空或 unresolved。
     monkeypatch.setattr(
         "src.domains.runtime.a2a_dispatch._target_branch_for_base_sha",
         lambda *a, **k: BRANCH)
@@ -205,7 +190,6 @@ def test_event_echo_surfaces_base_snapshot_and_error():
     assert unresolved["target_base_sha_unresolved"] is True
 
 
-# ---------------------------------------------------------------- API entry
 
 
 def test_base_sha_latest_event_matches_pr_sub_scene_pseudo_id(monkeypatch):
@@ -229,7 +213,6 @@ def test_base_sha_latest_event_matches_pr_sub_scene_pseudo_id(monkeypatch):
 
     out = webhook._a2a_base_sha_latest_event(RK, "", "257", 0)
 
-    # 命中最新一条 `#pr_257_anchor`，且 `#pr_2570_qa` 前缀相同的兄弟 PR 不误命中。
     assert out["seq"] == 30
     assert out["payload"]["tag"] == "pr257_anchor"
 

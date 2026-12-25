@@ -1,16 +1,4 @@
 #!/usr/bin/env python
-"""GSB 可远程调用接口清单（代码侧权威 + 现网观测标记）。
-
-用途：
-  1. `python scripts/gsb_inventory.py`                → 打印 markdown 表
-  2. `python scripts/gsb_inventory.py --json`         → 机器可读
-  3. `python scripts/gsb_inventory.py --update-dashboard`
-       → 把清单写进 Grafana 看板 `grape-gsb-bus` 的面板「GSB 可远程调用接口清单」
-
-清单来源不是文档，而是 attach_internal_routes() 真正挂载的 router 对象
-（mgmt=readonly+xwrite / runtime / insight），因此不会漂移。
-「观测」列来自 Prometheus 的 grape_http_requests_total{route=~"/internal.*"}。
-"""
 import argparse
 import json
 import os
@@ -58,7 +46,6 @@ def collect():
 
 
 def observed(prom: str):
-    """route -> 6h 调用次数（Prometheus 现网观测）"""
     q = 'sum by (route) (increase(grape_http_requests_total{route=~"/internal.*"}[6h]))'
     url = prom.rstrip("/") + "/api/v1/query?" + urllib.parse.urlencode({"query": q})
     try:
@@ -112,21 +99,20 @@ def update_dashboard(md: str, gf: str, panel_id: int = 23, folder_uid: str = "gr
             "不是手写文档：mgmt=只读白名单+xwrite/apply，runtime/insight=各自 internal router。"
             "「6h 调用」列取自 Prometheus `grape_http_requests_total{route=~\"/internal.*\"}`。")
     rows_n = md.count("\n| ")
-    height = min(64, 12 + rows_n)   # markdown 表格每行约 1 个 grid 单位（含表头与统计行）
+    height = min(64, 12 + rows_n)
     _read = next((p for p in db["panels"] if p["title"].startswith("怎么读")), None)
     for p in db["panels"]:
         if p["id"] == panel_id:
             p["options"] = {"mode": "markdown", "content": md}
             p["description"] = desc
             p["gridPos"]["h"] = height
-            # 高度会随接口数变化：把「读法说明」等后续面板整体下移，避免重叠
             if _read is not None:
                 _read["gridPos"]["y"] = p["gridPos"]["y"] + height
             break
     else:
         y = _read["gridPos"]["y"] if _read else max(
             p["gridPos"]["y"] + p["gridPos"]["h"] for p in db["panels"])
-        if _read:                       # 清单插在「怎么读」之前，读法说明顺延
+        if _read:
             _read["gridPos"]["y"] = y + height
         db["panels"].append({
             "id": panel_id, "type": "text", "title": PANEL_TITLE, "description": desc,

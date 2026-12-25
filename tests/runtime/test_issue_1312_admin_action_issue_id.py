@@ -1,10 +1,3 @@
-"""Issue #1312: admin_action audit events must inherit real ownership.
-
-Acceptance coverage:
-- positive: audit event for target event #30 stores issue_id '#30'
-- negative: bare '#123' in title/result/summary is never used, unresolved -> ''
-- aggregation: admin_action and '#0' rows are excluded from pipeline window/stats
-"""
 import contextlib
 import os
 import sqlite3

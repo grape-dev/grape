@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Tests for scripts/park_for_review.py (human review gate, mocked CLI)."""
 import json
 import os
 import sys
@@ -9,11 +7,10 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
-import park_for_review as pr  # noqa: E402
+import park_for_review as pr
 
 
 class Stub:
-    """Answers issues detail with a status queue; records every call."""
 
     def __init__(self, statuses, semantic_exit=0, status_exit=0):
         self.statuses = list(statuses)

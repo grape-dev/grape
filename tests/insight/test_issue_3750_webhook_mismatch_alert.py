@@ -1,19 +1,11 @@
-"""Issue #3750：同仓库 webhook token mismatch 速率告警（指标 + 种子规则 + 生命周期）。
-
-钉死四件事：
-1. 指标 `webhook_token_mismatch` 只数近 60s、按仓库维度（跨仓库不聚合）；
-2. 种子规则 `webhook_token_mismatch_rate` 字段与 deploy/alerts.yml 对齐（gt 10 / 60s / for 5min / warning）；
-3. `for_sec` 语义不变：刚超阈值不触发，持续满足才 firing；
-4. **能回落**：拒绝停掉后指标归 0，已 firing 的事件转 resolved（存在期 15 分钟内仍参与求值）。
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import alerts as al  # noqa: E402
-from src.domains.insight.observability import webhook_rejects as wr  # noqa: E402
+from src.domains.insight.observability import alerts as al
+from src.domains.insight.observability import webhook_rejects as wr
 
 REPO = "gitcode:grape-dev/wm-a"
 OTHER = "gitcode:grape-dev/wm-b"
@@ -77,7 +69,6 @@ def _pending_key(repo_key=REPO):
 def _setup():
     _clean()
     al.seed_rules()
-    # 默认：阈值/窗口/开关取种子值，for_sec 归 0 便于单轮触发；用例自己改回 300 验持续语义
     _set_rule(RULE, for_sec=0, threshold=10, window_sec=60, enabled=1)
     al._pending.clear()
 
@@ -88,7 +79,6 @@ def _teardown():
 
 
 class _LedgerCase:
-    """xunit 钩子：类内用例每条前后都清拒绝表/开放事件（模块级 setup_function 不作用于方法）。"""
 
     def setup_method(self, method=None):
         _setup()
@@ -126,7 +116,6 @@ class TestMetric(_LedgerCase):
     def test_counts_recent_per_repo(self):
         _insert_rejects(REPO, 11)
         _insert_rejects(REPO, 5, seconds_ago=20)
-        # 窗口外（2 分钟前）不计入指标，但仍在存在期内 → 维度保留、值为 0
         _insert_rejects(OTHER, 100, seconds_ago=120)
         m = al._repo_metrics()
         assert m[REPO]["webhook_token_mismatch"] == 16.0, m.get(REPO)
@@ -144,7 +133,6 @@ class TestLifecycle(_LedgerCase):
         al._pending.clear()
         r = al.evaluate_rules()
         assert _events(status="firing") == [], "for_sec 未满不得触发"
-        # 模拟条件已持续 5 分钟
         al._pending[_pending_key()] = datetime.now(timezone.utc).timestamp() - 301
         r2 = al.evaluate_rules()
         evs = _events(status="firing", repo_key=REPO)
@@ -155,7 +143,7 @@ class TestLifecycle(_LedgerCase):
         assert float(evs[0]["value"]) >= 11
 
     def test_threshold_not_crossed_no_fire(self):
-        _insert_rejects(REPO, 10)   # 阈值 gt 10：恰好 10 次不触发
+        _insert_rejects(REPO, 10)
         al.evaluate_rules()
         assert _events(status="firing") == []
 
@@ -164,7 +152,6 @@ class TestLifecycle(_LedgerCase):
         _insert_rejects(REPO, 11)
         al.evaluate_rules()
         assert len(_events(status="firing", repo_key=REPO)) == 1
-        # 拒绝停掉：行仍在 15 分钟存在期内，但已滑出 60s 计数窗口 → 指标归 0
         from src.kernel.session_manager import db, db_lock
         old = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
         with db_lock:
@@ -178,7 +165,7 @@ class TestLifecycle(_LedgerCase):
     def test_cross_repo_not_aggregated(self):
         _set_rule(RULE, for_sec=0)
         _insert_rejects(REPO, 6)
-        _insert_rejects(OTHER, 6)   # 合计 12，但分仓库各 6 → 都不触发
+        _insert_rejects(OTHER, 6)
         al.evaluate_rules()
         assert _events(status="firing") == [], "跨仓库不得聚合（会掩盖单仓库错配）"
         m = al._repo_metrics()
@@ -186,10 +173,6 @@ class TestLifecycle(_LedgerCase):
         assert m[OTHER]["webhook_token_mismatch"] == 6.0
 
     def test_pending_pruned_when_dimension_disappears(self):
-        """拒绝中断超过存在期（15 分钟）后仓库从维度集合消失，`_pending` 必须一起裁掉。
-
-        否则恢复后的首轮沿用陈旧「首个命中时刻」，直接满足 `for_sec`，绕过 300s 持续判定。
-        """
         _set_rule(RULE, for_sec=300)
         _insert_rejects(REPO, 11)
         al.evaluate_rules()
@@ -210,7 +193,6 @@ class TestLifecycle(_LedgerCase):
         assert _events(status="firing") == [], "恢复首轮必须重新等满 for_sec"
 
     def test_pending_dropped_when_metric_missing(self, monkeypatch):
-        """维度仍被遍历但本轮没有该指标（val=None）同样算未命中，pending 要清。"""
         _set_rule(RULE, for_sec=300)
         _insert_rejects(REPO, 11)
         al.evaluate_rules()

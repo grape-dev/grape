@@ -1,9 +1,3 @@
-"""Runtime seam lookups for security_rotation package.
-
-Tests and callers historically monkeypatched private functions on the
-``src.kernel.security_rotation`` facade; submodules resolve those seams through
-this module so existing patch targets keep working.
-"""
 from __future__ import annotations
 
 

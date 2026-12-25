@@ -1,12 +1,3 @@
-"""takeover_sessions.user_id 放宽迁移（202611200001）的守卫。
-
-锁三件事，防回归：
-1. 含 MODIFY COLUMN 的迁移必须按 cleanup 语义注册（Issue #536 D4-2：破坏性 DDL
-   要过 min_code_version 门槛，蓝绿共存期旧实例不得先执行）；
-2. 实现必须走 `_destructive_ddl(..., kind_hint="cleanup")`，不能裸 ALTER；
-3. `takeover_sessions` 归 runtime 域：三库拓扑下进程库的同名历史表不是接管接口
-   真正读写的那份，实现要额外覆盖 runtime 域；被拦下时抛错（不盖章，下次重试）。
-"""
 
 import inspect
 

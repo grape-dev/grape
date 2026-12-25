@@ -1,7 +1,3 @@
-"""P1 2026-12-19：claim / recover-orphans / cancel / converge 归属校验。
-
-并入 p1_sandbox_provider_scope（沙箱台账 provider 作用域 + 权威归属派生）与
-p1_provider_report（template_engines 路径 UnboundLocal 回归）。"""
 import contextlib
 import sqlite3
 from types import SimpleNamespace
@@ -11,7 +7,6 @@ from fastapi import HTTPException
 
 from src.domains.runtime.routes import runtime as rr
 
-# 合并导入（来自并入的同族测试文件）
 from fastapi import FastAPI
 
 from fastapi.testclient import TestClient
@@ -56,7 +51,6 @@ def fake(monkeypatch):
     import src.kernel.session_manager as sm
     monkeypatch.setattr(sm, "db", _FakeDb(conn))
     monkeypatch.setattr(sm, "db_lock", contextlib.nullcontext())
-    # runtime 模块顶层 `from ... import db, db_lock` 已绑定旧对象，必须同时替换。
     monkeypatch.setattr(rr, "db", _FakeDb(conn))
     monkeypatch.setattr(rr, "db_lock", contextlib.nullcontext())
     return conn
@@ -68,9 +62,6 @@ def _patch_claim_helpers(monkeypatch):
     monkeypatch.setattr(rr, "_request_base_url", lambda request: "")
 
 
-# ---------------------------------------------------------------------------
-# P1-1 claim / claim-by-tag
-# ---------------------------------------------------------------------------
 
 def test_claim_rejects_foreign_runtime(fake, monkeypatch):
     _patch_claim_helpers(monkeypatch)
@@ -100,9 +91,6 @@ def test_claim_by_tag_owned_runtime_returns_task(fake, monkeypatch):
     assert out["task"]["id"] == "t-owned"
 
 
-# ---------------------------------------------------------------------------
-# P1-2 recover-orphans
-# ---------------------------------------------------------------------------
 
 def test_recover_orphans_rejects_foreign_runtime(fake):
     with pytest.raises(HTTPException) as ei:
@@ -117,9 +105,6 @@ def test_owned_active_task_ids_scopes_whitelist(fake):
         assert rr._owned_active_task_ids(c, 1, ["missing"]) == set()
 
 
-# ---------------------------------------------------------------------------
-# P1-5 cancel / converge
-# ---------------------------------------------------------------------------
 
 def _deny(*_a, **_k):
     raise HTTPException(status_code=404, detail="not found")
@@ -168,9 +153,6 @@ def test_converge_allowed_for_visible_task(fake, monkeypatch):
     assert called == ["t-owned"] and out["status"] == "ok"
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/runtime/test_p1_sandbox_provider_scope.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 CRED_A = 11
 
@@ -233,8 +215,6 @@ def env(monkeypatch):
     monkeypatch.setattr(rt, "_schedule_probe_origin_fill", lambda *a, **k: None)
     monkeypatch.setattr(rt, "_credential_provider_ids",
                         lambda cred: {PROV_A} if int(cred.id) == CRED_A else {PROV_B})
-    # P0-1 后 task 访问走真实 runtime 库；本文件用内存 fake DB 测台账契约，
-    # 这里只给已存在的 t-a/t-b 提供归属桩（真实 SQL 由 test_p0_task_access.py 覆盖）。
     from fastapi import HTTPException as _HE
 
     def _fake_task_row(tid):
@@ -328,9 +308,6 @@ def test_observed_cross_provider_row_denied(env):
     assert r.json()["detail"]["error_code"] == "SANDBOX_PROVIDER_MISMATCH"
     assert _row(conn, "s-b")[0] == PROV_B and _row(conn, "s-b")[1] == "running"
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/runtime/test_p1_provider_report.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 CRED_ID = 9911
 
@@ -371,9 +348,7 @@ def _seed():
 
 
 def test_report_with_template_engines_does_not_unbound(monkeypatch, _seed):
-    # 单库测试：mgmt public 走 domain cursor；用 session 库提供同一 DB 连接。
     class _Cur:
-        """mgmt public 的 SQL 用 %s（MySQL 口径）；sqlite 测试库转成 ?。"""
         def __init__(self, cur):
             self._cur = cur
 

@@ -1,9 +1,3 @@
-"""Issue #5444: create_conversation 对 general 会话恢复「每次新建」语义。
-
-SQLite 本就有部分唯一索引，故「两条 general」在 SQLite 不会复现生产 1062；这里
-额外用 1062 注入锁定语义：general/非 issue 任务会话命中唯一键必须显式失败，绝不再
-get-or-create 复用旧 id；task（issue_number>0）仍保留防重复用。
-"""
 import os
 
 import pytest

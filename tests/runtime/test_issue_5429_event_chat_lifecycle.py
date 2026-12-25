@@ -1,11 +1,3 @@
-"""Issue #5429：事件对话全生命周期可见可控回归。
-
-覆盖：
-- /chat/submit 会话级串行门禁（第二条返回 queued + 位次，不并发启动）
-- /chat/task/{id}/status 返回 elapsed/reason 与 queued 位次
-- 内存缺失时 DB 兜底终态（done/error），新鲜 running 不误判中断
-- conv_task_stream 心跳帧 + X-Accel-Buffering: no + DB 兜底终态
-"""
 import os
 import time
 from unittest.mock import patch
@@ -104,7 +96,6 @@ def _seed_event(issue_id="#5429"):
 
 
 def _cst_wall(offset_seconds=0):
-    """当前时刻的 MySQL CST(+08:00) 墙钟字符串，模拟 MySQL NOW() 写入值。"""
     from datetime import datetime, timedelta, timezone
     tz = timezone(timedelta(hours=8))
     return datetime.fromtimestamp(time.time() + offset_seconds, tz).strftime("%Y-%m-%d %H:%M:%S")
@@ -152,7 +143,6 @@ class TestSerialQueue:
         assert r1.json()["status"] == "running"
         assert r2.json()["status"] == "queued"
         assert r2.json()["queue_position"] == 1
-        # 上一条未回复时，第二条不会并发执行（仍只有第一条 active）
         assert evmod._conv_active[seq] == r1.json()["task_id"]
         st = client.get(f"/api/events/chat/task/{r2.json()['task_id']}/status", headers=_headers)
         assert st.status_code == 200
@@ -210,9 +200,6 @@ class TestStatus:
         assert body["status"] == "running"
 
     def test_db_mysql_cst_stale_user_is_interrupted(self, monkeypatch):
-        # MySQL created_at 为 CST 墙钟：20 分钟前的 CST 值必须按 +08:00 解析后
-        # 得到 elapsed>=600 并判中断；若误按 UTC 解析会变成“未来时间”→ elapsed 0
-        # → 永远 running（AC5 / DB 兜底终态失效，Issue #5429 复审 Major）。
         import src.kernel.mysql_compat as _mysql_compat
         monkeypatch.setattr(_mysql_compat, "get_db_backend", lambda: "mysql")
         seq = _seed_event()

@@ -1,4 +1,3 @@
-"""GitHub Webhook 事件归一化单元测试"""
 import json
 
 import pytest
@@ -7,7 +6,6 @@ from src.domains.runtime.vcs.github import GitHubBackend
 
 
 def _make_payload(event_type: str, overrides: dict = None) -> tuple[bytes, dict]:
-    """构造模拟 GitHub Webhook 请求"""
     base = {
         "push": {
             "ref": "refs/heads/main",

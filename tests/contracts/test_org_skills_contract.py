@@ -1,4 +1,3 @@
-"""Issue #2118: static contracts for organization skills."""
 from __future__ import annotations
 
 from pathlib import Path

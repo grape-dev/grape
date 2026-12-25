@@ -1,10 +1,3 @@
-"""Issue #5216 — 反馈 resolved 与关联 Issue 真实 stage/status 联动 / 待验证 / resolved 校验。
-
-覆盖：
-- issue_is_terminal / feedback_needs_verification 口径（processing / failed / done）
-- my_feedback 读接口透出 issue_stage / issue_status / needs_verification
-- PUT /feedback/{fid}/status 置 resolved：非终态关联 Issue 需二次确认（409），confirm=true 放行
-"""
 import os
 import uuid
 

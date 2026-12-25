@@ -1,11 +1,3 @@
-"""Issue #2423 M2b：管理端 OV 凭据格子（user_id×org，vault 入库不落明文文件）。
-
-Seam（公开接口）：
-- org 管理员 PUT/GET/DELETE /api/orgs/{org_id}/ov-credentials/{user_id}；
-- 明文只落 grape_t_plugin_credential_vault（全系统唯一持明文处），格子行只存 vault_ref；
-- 吊销 = 格子 + vault 行同删（无副本缓存 → 不复活）；
-- resolve_cell(user_id) 供 exec 端点 tk_ 兑换（两用户身份隔离）。
-"""
 import os
 import sys
 import uuid
@@ -40,8 +32,6 @@ def _headers(user: dict):
 
 
 def _create_org(owner_id, name: str):
-    """arch11 D105 适配：organization.id 为应用层 UUIDv7（裸插 lastrowid=NULL）——
-    显式生成 id 后返回；org_id 保持调用方 int/str 兼容。"""
     from src.kernel.id_gen import uuid7_str
     with db_lock:
         c = db.cursor()
@@ -113,7 +103,6 @@ def teardown_module():
     _cleanup()
 
 
-# ---------- 模块级单元：格子存取/吊销/隔离 ----------
 
 class TestCredentialCellUnit:
     def test_put_and_resolve_roundtrip(self):
@@ -123,7 +112,6 @@ class TestCredentialCellUnit:
         cell = resolve_cell(_member["id"])
         assert cell and cell["secret"] == "ov-key-member-1"
         assert cell["base_url"] == "http://ov.test"
-        # 明文只落 vault；格子行无明文
         row = _cell_row(_member["id"], _org_id)
         assert row and "ov-key-member-1" not in str(row)
         vrow = _vault_row_by_ref(row[2])
@@ -137,11 +125,10 @@ class TestCredentialCellUnit:
         ref = row[2]
         assert revoke_cell(_member["id"], _org_id) is True
         assert _cell_row(_member["id"], _org_id) is None
-        assert _vault_row_by_ref(ref) is None          # 吊销不复活（vault 同删）
+        assert _vault_row_by_ref(ref) is None
         assert resolve_cell(_member["id"]) is None
 
     def test_two_users_identity_isolation(self):
-        """两用户各自格子 → resolve 只回本人凭据（OV 落账身份隔离）。"""
         from src.domains.mgmt.auth.credential_cell import put_cell, resolve_cell, revoke_cell
         put_cell(_admin["id"], _admin["id"], _org_id, "ov-key-admin")
         put_cell(_admin["id"], _member["id"], _org_id, "ov-key-member-2")
@@ -151,19 +138,16 @@ class TestCredentialCellUnit:
         revoke_cell(_member["id"], _org_id)
 
     def test_registration_invariants(self):
-        """新表双注册：_NEW_TABLES（全新库）+ kind=safe 迁移（存量库启动补建）。"""
         from src.api import db_setup
         names = [n for n, _ in db_setup._NEW_TABLES]
         assert "grape_t_ov_credential_cells" in names
         migs = {m.version: m for m in db_setup._MIGRATIONS}
-        # 撞号让位：原 202611180002 改号 202611220004（runtime 域 ensure-runtime-type-info-columns 占用 002）
         assert "202611220004" in migs
         assert migs["202611220004"].kind == "safe"
         assert migs["202611220004"].name == "issue2423-create-ov-credential-cells"
         assert "create table if not exists" in dict(db_setup._NEW_TABLES)["grape_t_ov_credential_cells"].lower()
 
 
-# ---------- 管理端 API（org 路径型管理员鉴权） ----------
 
 def _put(uid, key, headers=None, base_url="http://ov.test"):
     return client.put(f"/api/orgs/{_org_id}/ov-credentials/{uid}",
@@ -175,7 +159,7 @@ class TestOVCredentialCellRoutes:
     def test_admin_put_for_member_and_self(self):
         r = _put(_member["id"], "ov-key-route-member")
         assert r.status_code == 200, r.text
-        r2 = _put(_admin["id"], "ov-key-route-admin")       # 管理员给本人配置
+        r2 = _put(_admin["id"], "ov-key-route-admin")
         assert r2.status_code == 200, r.text
 
     def test_list_masked_no_plaintext(self):
@@ -216,7 +200,7 @@ class TestOVCredentialCellRoutes:
         assert r.status_code == 403
 
     def test_target_not_member_404(self):
-        r = _put(_outsider["id"], "ov-key-x")   # 目标用户不是本组织成员
+        r = _put(_outsider["id"], "ov-key-x")
         assert r.status_code == 404
 
     def test_empty_key_rejected_422(self):

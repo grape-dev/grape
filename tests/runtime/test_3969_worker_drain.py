@@ -1,15 +1,3 @@
-"""Issue #3969：worker 停机先摘流排空、启动 readiness 门禁。
-
-漂移形态：uvicorn 收到 SIGTERM 后先关闭 8083 监听再排空（57s），systemd
-`Restart=always` 冷启动 36s，全程无摘流/无 readiness 门禁 → 91s 全量 502。
-
-seam：
-- `src/api/drain_state.py` 文件型排空标记（多 uvicorn worker 共享，回环/进程一致）；
-- `server_common.attach_health(..., drain_file=...)` 排空期间 `/readyz` 503；
-- worker 进程 `readiness=True` + `POST /internal/drain`（仅回环）；
-- systemd 单元含 ExecStop 摘流脚本、ExecStartPost readiness 轮询与放大超时；
-- `run.py` SIGTERM 在 terminate 前先摘流并等待排空窗口。
-"""
 import inspect
 import os
 
@@ -45,7 +33,6 @@ class TestDrainState:
     def test_not_configured_is_never_draining(self, monkeypatch):
         monkeypatch.delenv("GRAPE_DRAIN_FILE", raising=False)
         assert drain_state.is_draining() is False
-        # 未配置时 begin_drain 为无操作，不应在默认路径留下标记
         drain_state.begin_drain()
         assert drain_state.is_draining() is False
 
@@ -68,7 +55,6 @@ class TestReadinessGate:
     def test_ready_when_not_draining(self, drain_file):
         c = TestClient(self._app(drain_file), headers=_LOOPBACK)
         r = c.get("/readyz")
-        # DB 未必可用，但 draining 检查必须显式暴露为 false
         assert r.json()["checks"].get("draining") in (None, "false")
 
     def test_not_ready_while_draining(self, drain_file):
@@ -130,7 +116,6 @@ class TestRunShutdownOrder:
             run._drain_before_stop()
         finally:
             _time.sleep = orig_sleep
-        # main+webhook 只写自己的标记，不得污染 worker readiness 标记（复审 R6）
         assert drain_state.is_main_draining() is True
         assert os.path.exists(main_marker)
         assert not os.path.exists(worker_marker)
@@ -168,7 +153,6 @@ class TestDrainRoleIsolation:
         assert drain_state.is_draining() is False
 
     def test_clear_respects_configured(self, monkeypatch, tmp_path):
-        # 复审 R6：clear_drain 与 begin_drain 判定对齐，未配置时为无操作。
         monkeypatch.delenv("GRAPE_DRAIN_FILE", raising=False)
         stale = tmp_path / "stale-worker-draining"
         stale.write_text("x")
@@ -177,7 +161,6 @@ class TestDrainRoleIsolation:
 
 
 class TestInternalDrainAuth:
-    """复审 R7：/internal/drain 只认 TCP 对端，不信任 X-Forwarded-For。"""
 
     class _Req:
         def __init__(self, host, xff=""):
@@ -206,7 +189,6 @@ class TestInternalDrainAuth:
         assert drain_state.is_draining() is True
 
 def test_main_attach_health_wires_main_drain_file():
-    """复审 R6：main 的 /readyz 必须挂上角色隔离的 main 标记，否则摘流对本进程无效。"""
     main_py = os.path.join(_REPO_ROOT, "src/api/main.py")
     with open(main_py, encoding="utf-8") as f:
         src = f.read()

@@ -1,4 +1,3 @@
-"""Chat Issue 会话测试：conv_type 标记、build_issue_chat_prompt、send_message 分流。"""
 import os
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -57,18 +56,12 @@ def test_build_issue_chat_prompt_contains_scene_and_context():
 
 
 def test_build_issue_chat_prompt_injects_role_boundary():
-    """Issue 会话职责：讨论/澄清/回帖，禁止实现、部署、写代码、改仓库状态。
-
-    决策 R1/R2：角色从「任务澄清」放宽为「围绕该 Issue 的讨论」，
-    但实现类动作仍由流水线（coding/sre）执行。
-    """
     conv = {"conv_type": "task", "issue_number": 7, "title": "Issue #7", "repo_key": "owner/repo"}
     history = [{"role": "user", "content": "📋 任务分配 · Issue #7"}]
     prompt = build_issue_chat_prompt("方式2", "owner/repo", history, conv)
     assert "## Current Role (issue conversation)" in prompt
     assert "Do NOT implement / deploy / write code / run git commands" in prompt
     assert "pipeline" in prompt and "coding" in prompt
-    # 职责强位置：Role 位于提示开头，场景段之后才是 Issue 数据（职责必经场景前）
     assert prompt.index("## Current Role (issue conversation)") < prompt.index("## Scene: issue")
 
 

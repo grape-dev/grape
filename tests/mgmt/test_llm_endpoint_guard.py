@@ -1,5 +1,3 @@
-"""SSRF guard used by the system LLM health-check route (unit level)."""
-# 夹具使用 RFC1918/回环地址仅用于验证私网拒绝，不对应任何真实资产
 import socket
 
 import pytest
@@ -45,7 +43,6 @@ def test_http_public_endpoint_is_accepted_by_default():
     "https://metadata.local/v1",
 ])
 def test_private_and_local_endpoints_accepted_by_default(url):
-    """与 Provider 同口径：内网/本机 LLM 网关默认可用，内网部署无需开关。"""
     assert guard.validate_llm_base_url(url) == url
 
 
@@ -74,7 +71,6 @@ def test_dns_resolution_failure_fails_closed(monkeypatch):
 
 
 def test_public_dns_answers_are_accepted(monkeypatch):
-    # 公网但非本项目资产：93.184.216.34 是 IANA example.com 的文档示例地址
     monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo("93.184.216.34"))
     assert kernel_guard.assert_public_host("api.example.com") == ["93.184.216.34"]
 

@@ -1,4 +1,3 @@
-"""集群 IM：一致哈希归属 + lease 接管保护 + 通知可观测（docs/weekly-06/cluster-im-lease-stability-design.md）。"""
 import os
 import sys
 import asyncio
@@ -20,15 +19,12 @@ def _clean():
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM grape_im_instance")
-        # A2 M3：租约在 grape_t_channel_lease（键 "feishu:imtest-*"），归属校验看 grape_t_channel_installation
         c.execute("DELETE FROM grape_t_channel_lease WHERE lease_key LIKE '%imtest-%'")
         c.execute("DELETE FROM grape_t_channel_installation WHERE id LIKE 'imtest-%'")
         db.commit()
 
 
 class TestImRing:
-    """一致性哈希环语义（旧 IM 下线 M1：实现从 feishu_async 的 _im_ring/_im_owner
-    迁到新引擎的 src.domains.runtime.im.engine.hashring.build_ring/owner，断言不变）。"""
 
     @staticmethod
     def _ring(instances):
@@ -44,18 +40,15 @@ class TestImRing:
         bots = ["cli_a1", "cli_b2", "cli_c3", "cli_d4", "cli_e5", "cli_f6"]
         ring = self._ring(["inst-a", "inst-b", "inst-c"])
         first = {b: self._owner(ring, b) for b in bots}
-        # 确定性：同环两次计算一致
         assert first == {b: self._owner(ring, b) for b in bots}
-        # 归属只能落在实例集合内
         assert set(first.values()) <= {"inst-a", "inst-b", "inst-c"}
-        assert len(set(first.values())) >= 2  # 尽量覆盖多个实例
+        assert len(set(first.values())) >= 2
 
     def test_minimal_migration_on_join(self):
         bots = [f"cli_t{i}" for i in range(200)]
         ring_a = self._ring(["a", "b", "c"])
-        ring_b = self._ring(["a", "b", "c", "d"])  # 新实例 d 加入
+        ring_b = self._ring(["a", "b", "c", "d"])
         moved = sum(1 for b in bots if self._owner(ring_a, b) != self._owner(ring_b, b))
-        # 一致性哈希：新增实例只扰动一部分（多数保持粘性）
         assert 0 < moved < 120
 
     def test_empty_ring_owner_empty(self):
@@ -64,7 +57,6 @@ class TestImRing:
 
 class TestLeaseTakeoverProtection:
     def _bot(self, key="feishu:imtest-1", expires_sql=None, owner=""):
-        """种一条 active 安装 + 对应的 grape_t_channel_lease 行（键 = "<type>:<installation_id>"）。"""
         installation_id = key.split(":", 1)[-1]
         with db_lock:
             c = db.cursor()
@@ -99,24 +91,21 @@ class TestLeaseTakeoverProtection:
             db.commit()
 
     def test_owner_alive_recent_expiry_not_stolen(self):
-        # lease 已过期 20s，但 owner instB 心跳存活 → 60s 保护窗内不可被 C 接管
         self._bot(expires_sql="datetime('now','-20 seconds')", owner="instB")
         self._alive("instB", age_before_s=5)
         c = bl.BotLeaseStore(instance_id="instC")
         assert c.try_acquire("feishu:imtest-1", steal_after=60, instance_timeout=45) is None
 
     def test_owner_alive_past_steal_window_forced(self):
-        # lease 已过期 200s，owner instB 仍心跳存活 → 超过 steal_after 允许强制接管（防假死）
         self._bot(expires_sql="datetime('now','-200 seconds')", owner="instB")
         self._alive("instB", age_before_s=5)
         c = bl.BotLeaseStore(instance_id="instC")
         tok = c.try_acquire("feishu:imtest-1", steal_after=60, instance_timeout=45)
-        assert tok  # 允许接管
+        assert tok
 
     def test_owner_dead_stolen(self):
-        # lease 已过期，owner instB 心跳超时 → 可接管
         self._bot(expires_sql="datetime('now','-120 seconds')", owner="instB")
-        self._alive("instB", age_before_s=300)  # 5 分钟前心跳 → 失联
+        self._alive("instB", age_before_s=300)
         c = bl.BotLeaseStore(instance_id="instC")
         assert c.try_acquire("feishu:imtest-1", steal_after=60, instance_timeout=45)
 
@@ -131,7 +120,6 @@ class TestLeaseTakeoverProtection:
 
 
 class TestHeartbeatFutureGuard:
-    """心跳"未来值"护栏 + 周期清理（2026-10-18 加固，起因 issue #365 的存量 CST 行/滚动升级窗口）。"""
 
     def _hb_at(self, inst, ts_str):
         with db_lock:
@@ -143,7 +131,6 @@ class TestHeartbeatFutureGuard:
             db.commit()
 
     def test_future_heartbeat_not_treated_as_alive(self):
-        """CST 口径写入的行（UTC 视角下 +8h）不得算活 —— 否则幽灵实例继续占一致性哈希环。"""
         from datetime import datetime, timedelta, timezone
         future = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=8)) \
             .strftime("%Y-%m-%d %H:%M:%S")
@@ -154,7 +141,6 @@ class TestHeartbeatFutureGuard:
         _clean()
 
     def test_small_clock_skew_still_alive(self):
-        """容差内的时钟漂移（未来 30s）仍算活，避免误杀正常实例。"""
         from datetime import datetime, timedelta, timezone
         skewed = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=30)) \
             .strftime("%Y-%m-%d %H:%M:%S")
@@ -165,7 +151,6 @@ class TestHeartbeatFutureGuard:
         _clean()
 
     def test_purge_stale_instances_keeps_fresh(self):
-        """周期清理：删 24h 前的行、保留新鲜行（实例靠心跳 UPSERT 自愈）。"""
         from datetime import datetime, timedelta, timezone
         old = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=48)) \
             .strftime("%Y-%m-%d %H:%M:%S")
@@ -185,20 +170,13 @@ class TestHeartbeatFutureGuard:
 class TestNotifyObservability:
     def test_resolve_miss_reasons(self):
         from src.domains.runtime import issues_center as ic
-        # no_bm
         assert ic._resolve_user_chat_bot(None, 1) is None
-        # 无会话记录 → no_session_row
         class _Bm:
             def get_all_bots(self):
                 return {}
         assert ic._resolve_user_chat_bot(_Bm(), 999999) is None
 
     def test_resolve_bot_not_in_memory(self):
-        """A2 M2/M3 后凭证只认 grape_t_channel_installation：用户没有安装行 → 一律 None。
-
-        （原用例语义是"会话行有 app_id 但 BotManager 内存里没有"，bm 参数已弃用，
-        现在等价于"没有本人安装行"这条负路径。）
-        """
         from src.domains.runtime import issues_center as ic
         with db_lock:
             c = db.cursor()
@@ -236,7 +214,6 @@ class TestNotifyObservability:
 
 
 class TestHeartbeat:
-    """heartbeat() 幂等与实例存活判定（cluster-seq-11130 根因回归：UPSERT 需跨后端可用）。"""
 
     def _heartbeat(self):
         bl.BotLeaseStore(instance_id="hb-inst").heartbeat(hostname="h", ip="")
@@ -252,7 +229,7 @@ class TestHeartbeat:
             assert len(rows) == 1
             assert rows[0][0] == "hb-inst" and rows[0][1] == "h"
             assert rows[0][2] == 1
-            assert rows[0][3]  # last_heartbeat 非空
+            assert rows[0][3]
         finally:
             _clean()
 
@@ -260,7 +237,7 @@ class TestHeartbeat:
         _clean()
         try:
             self._heartbeat()
-            self._heartbeat()  # 重复心跳不产生第二行
+            self._heartbeat()
             with db_lock:
                 rows = db.cursor().execute(
                     "SELECT instance_id FROM grape_im_instance WHERE instance_id='hb-inst'").fetchall()

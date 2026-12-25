@@ -1,23 +1,9 @@
-"""Issue #2260 组织审计查询接口 GET /api/orgs/{org_id}/audit 验收测试。
-
-覆盖：
-  鉴权：owner/admin 200；member / 非成员 403 PERMISSION_DENIED；org 不存在 404 ORG_NOT_FOUND；tk_ 403
-  隔离：跨组织不可见；org_repo_transfer 按 source_org_id/target_org_id 归属
-  过滤：event_type 精确 / 前缀（org_repo_/org_context_/org_knowledge_）/ 别名 org_dispatch_；
-        别名 org_provision_（已接供给审计）与未知前缀 → 无匹配时 200 空列表
-  分页：id 倒序、limit 默认 50/最大 200/下限 1、offset 夹取、total 与分页一致
-  时间：since 生效
-  脱敏：detail 不含 token/secret/正文键，原始 secret 不出现在响应中
-
-运行：python -m pytest tests/mgmt/test_org_audit.py -v
-"""
 import json
 import os
 import sys
 
 import unittest
 
-# 强制使用独立测试库，防止 TestClient 误连生产库（与 test_issue_395_bugfixes.py 同款）
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
@@ -42,7 +28,6 @@ _CREATED_AUDIT_IDS = []
 def _ensure_user(username: str) -> int:
     from src.domains.mgmt.auth.password import hash_password
 
-    # D105 第二批：grape_accounts.id 为 TEXT 主键（uuid7 应用层生成，lastrowid 退役）
     from src.kernel.id_gen import uuid7_str
 
     with db_lock:
@@ -89,8 +74,6 @@ def teardown_module():
 
 
 def _mk_org(name: str, owner_id: int, member_id: int = 0, member_role: str = "") -> int:
-    """建非个人组织并加 owner；可选再加一名指定角色成员。"""
-    # D105 第三批：organization.id 为 TEXT 主键（create_org/应用层 uuid7 生成，lastrowid 退役）
     from src.kernel.id_gen import uuid7_str
 
     with db_lock:
@@ -112,7 +95,6 @@ def _mk_org(name: str, owner_id: int, member_id: int = 0, member_role: str = "")
 
 def _insert_audit(event_type: str, detail: dict, created_at: str = "2026-06-01 00:00:00",
                   user_id: int = 0, operator_id: int = 0, ip: str = "") -> int:
-    """直接写入一条审计行（不带哈希链，仅用于查询侧用例）。"""
     with db_lock:
         c = db.cursor()
         c.execute("SELECT COALESCE(MAX(seq),0) FROM audit_logs")
@@ -132,7 +114,6 @@ def _get(org_id, **params):
     return client.get(f"/api/orgs/{org_id}/audit", params=params, headers=_HDR)
 
 
-# ============================ 鉴权 ============================
 
 class TestAuth:
     def test_owner_200(self):
@@ -176,7 +157,6 @@ class TestAuth:
             app.dependency_overrides.pop(get_current_user_or_api_key, None)
 
 
-# ============================ 契约字段 ============================
 
 class TestContract:
     def test_response_fields(self):
@@ -195,7 +175,6 @@ class TestContract:
         assert body["total"] == 1 and body["limit"] == 50 and body["offset"] == 0
 
 
-# ============================ 事件过滤 ============================
 
 class TestEventTypeFilter:
     def test_exact_match(self):
@@ -254,14 +233,12 @@ class TestEventTypeFilter:
         assert r.json()["items"] == [] and r.json()["total"] == 0
 
     def test_non_org_event_exact_empty(self):
-        """非组织事件（如 login_success）不进入白名单 → 空列表。"""
         org = _mk_org("issue2260_filter_nonorg", _UID)
         _insert_audit("login_success", {"org_id": org})
         r = _get(org, event_type="login_success")
         assert r.status_code == 200 and r.json()["items"] == []
 
 
-# ============================ 组织隔离 ============================
 
 class TestIsolation:
     def test_cross_org_invisible(self):
@@ -293,7 +270,6 @@ class TestIsolation:
         assert body["items"][0]["detail"]["repo_key"] == "a/1"
 
 
-# ============================ 分页 / 排序 ============================
 
 class TestPagination:
     def _seed(self, org, n):
@@ -339,7 +315,6 @@ class TestPagination:
         assert body["offset"] == 0
 
 
-# ============================ since ============================
 
 class TestSince:
     def test_since_filters(self):
@@ -367,7 +342,6 @@ class TestSince:
             assert r.json()["detail"]["error_code"] == "INVALID_SINCE"
 
 
-# ============================ 脱敏 ============================
 
 class TestMasking:
     def test_sensitive_and_content_keys_masked(self):
@@ -418,7 +392,6 @@ class TestMasking:
         assert "text" not in out["list"][0]
 
     def test_deep_nesting_fail_closed(self):
-        """深度超限必须丢弃子树（fail-closed），不得原样返回。"""
         org = _mk_org("issue2260_mask_deep", _UID)
         _insert_audit("org_repo_bind", {
             "org_id": org,
@@ -429,7 +402,6 @@ class TestMasking:
         assert r.json()["items"][0]["detail"]["l1"]["l2"]["l3"]["l4"] == "[REDACTED]"
 
     def test_deep_nesting_containers_dropped(self):
-        """超限的 dict/list 子树整体丢弃，不泄露内部任意键值。"""
         from src.domains.mgmt.auth.audit import mask_detail
         deep = {"a": {"b": {"c": [{"d": {"raw_password_value": "LEAK"}}]}}}
         out = mask_detail(deep)
@@ -437,7 +409,6 @@ class TestMasking:
         assert out["a"]["b"]["c"] == ["[REDACTED]"]
 
     def test_suffix_and_camel_sensitive_keys_masked(self):
-        """敏感键按后缀/关键字匹配：*_token / *_secret / camelCase 均需脱敏。"""
         org = _mk_org("issue2260_mask_suffix", _UID)
         _insert_audit("org_repo_bind", {
             "org_id": org,
@@ -456,11 +427,9 @@ class TestMasking:
         detail = r.json()["items"][0]["detail"]
         assert detail["user_access_token"] == "[REDACTED]"
         assert detail["db_secret"] == "[REDACTED]"
-        # 非敏感键不得误伤（repo_key 是业务标识，需保留）
         assert detail["repo_key"] == "a/1"
 
     def test_named_key_variants_masked_without_business_false_positives(self):
-        """下划线/连字符 key 变体必须脱敏，业务 key 标识不得误伤。"""
         org = _mk_org("issue2260_mask_key_variants", _UID)
         _insert_audit("org_repo_bind", {
             "org_id": org,
@@ -487,11 +456,9 @@ class TestMasking:
         assert detail["context_id"] == "keep-context"
 
 
-# ============================ 查询侧切片顺序（先切片后脱敏） ============================
 
 class TestQuerySlicesBeforeMasking:
     def test_mask_only_applied_to_page_window(self, monkeypatch):
-        """total 需全量匹配，但脱敏只对当前分页窗口执行（防审计量增长后 CPU 线性增长）。"""
         from src.domains.mgmt.auth import audit as audit_mod
 
         org = _mk_org("issue2260_mask_window", _UID)
@@ -502,7 +469,7 @@ class TestQuerySlicesBeforeMasking:
         orig = audit_mod.mask_detail
 
         def _spy(value, _depth=0, *args, **kwargs):
-            if _depth == 0:                    # 只统计顶层（递归子调用不计）
+            if _depth == 0:
                 calls.append(1)
             return orig(value, _depth, *args, **kwargs)
 
@@ -513,7 +480,6 @@ class TestQuerySlicesBeforeMasking:
         assert len(calls) == 2
 
 
-# ============================ 白名单解析（纯函数） ============================
 
 class TestResolveEventTypes:
     def test_empty_returns_org_universe(self):
@@ -521,13 +487,10 @@ class TestResolveEventTypes:
         assert _resolve_event_types("") == set(ORG_AUDIT_EVENT_TYPES)
         assert "org_repo_bind" in ORG_AUDIT_EVENT_TYPES
         assert "dispatch_created" in ORG_AUDIT_EVENT_TYPES
-        # QA #3007 C3：新增端点的事件类型必须登记，否则审计行被 log_audit 静默丢弃
-        # QA #3007 C3：事件类型必须登记进 EVENT_TYPES，否则 log_audit 静默丢弃
         from src.domains.mgmt.auth.audit import EVENT_TYPES
 
         assert "org_provision_upgrade" in EVENT_TYPES
         assert "org_provision_upgrade" in _resolve_event_types("org_provision_")
-        # QA #3101 C3：ready 后异步内容/地图同步失败事件必须可写可查
         assert "org_content_sync_failed" in EVENT_TYPES
         assert "org_content_sync_failed" in _resolve_event_types("org_provision_")
 
@@ -539,7 +502,6 @@ class TestResolveEventTypes:
             "target_transition", "dispatch_needs_review"}
 
     def test_user_input_never_becomes_event_name(self):
-        """非白名单输入不得拼进查询集合（防注入）。"""
         from src.domains.mgmt.auth.audit import _resolve_event_types
         assert _resolve_event_types("org_repo_bind' OR '1'='1") == set()
 

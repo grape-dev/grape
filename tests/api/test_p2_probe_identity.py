@@ -1,7 +1,3 @@
-"""P2 2026-12-19：probe claim 身份 / 终态缓存失效 / register provider 绑定。
-
-并入 p2_round2：probe status 身份与 origin、终态 purge/保留期、origin 回填批处理、
-mgmt 代执行路径缺席守卫。"""
 import contextlib
 import json
 from datetime import datetime, timezone
@@ -13,7 +9,6 @@ from fastapi.testclient import TestClient
 from src.domains.runtime.routes import runtime as rr
 from src.kernel import db_registry
 
-# 合并导入（来自并入的同族测试文件）
 from datetime import datetime, timedelta, timezone
 
 import src.domains.mgmt.admin.global_workers_routes as gw
@@ -114,7 +109,6 @@ def test_result_claimant_allowed_and_evicts_cache(monkeypatch):
     job = "p2-res-own"
     _insert_job(job)
     try:
-        # 预置 running 身份缓存，验证终态落库后主动失效。
         import src.domains.mgmt.public as mg
         monkeypatch.setattr(mg, "sandbox_probe_job_context",
                             lambda jid: {"provider_id": PROV, "status": "running",
@@ -122,7 +116,6 @@ def test_result_claimant_allowed_and_evicts_cache(monkeypatch):
         rr._clear_probe_job_context_cache()
         assert rr._probe_job_context(job)["status"] == "running"
         assert job in rr._probe_job_context.__globals__["_probe_job_ctx_cache"]
-        # sqlite 测试库的 rowcount 语义与 MySQL 不同：这里只验证路由的终态 evict 分支。
         monkeypatch.setattr(mg, "report_sandbox_probe_job",
                             lambda *a, **k: {"job_id": job, "status": "succeeded"})
         r = _client(CRED_OWN).post(f"/api/runtime/probe-jobs/{job}/result",
@@ -174,9 +167,6 @@ def test_evict_helper_clears_cache(monkeypatch):
     assert "p2-evict" not in rr._probe_job_context.__globals__["_probe_job_ctx_cache"]
 
 
-# ---------------------------------------------------------------------------
-# P2-3 register provider binding
-# ---------------------------------------------------------------------------
 
 def test_register_sanitizes_unbound_provider(monkeypatch):
     import src.domains.mgmt.public as mg
@@ -207,7 +197,6 @@ def test_register_provider_lookup_failure_drops_id(monkeypatch):
     assert "provider_id" not in out
 
 def test_claim_records_claim_credential_id(monkeypatch):
-    """P2-1：claim 落库 claim_credential_id（同 provider 多凭据可区分）。"""
     import src.domains.mgmt.public as mg
     import src.domains.runtime.public as rtp
     job = "p2-claim-store"
@@ -242,9 +231,6 @@ def test_claim_records_claim_credential_id(monkeypatch):
             c.execute("DELETE FROM grape_t_sandbox_provider_config WHERE id=?", (PROV,))
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/api/test_p2_round2.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 P = "p2r-prov"
 
@@ -381,7 +367,6 @@ def test_recover_failed_and_cache_evicted(monkeypatch, _seed):
 
 
 def test_mgmt_probe_executor_path_removed(_seed):
-    """mgmt 代执行 Probe 的入口已删除（§10.23）：不存在 admin_probe_template。"""
     assert not hasattr(gw, "admin_probe_template")
     assert not hasattr(gw, "_run_probe_job")
     assert not hasattr(gw, "_start_next_probe_job")
@@ -434,7 +419,6 @@ def test_origin_backfill_batched_filters_probe_and_idempotent(_seed):
 
 
 def test_mgmt_check_template_is_worker_only(_seed):
-    """模板校验（create_sandbox + kill）不再是 mgmt 直连，统一入队 check_template。"""
     import inspect
 
     import src.domains.mgmt.job_submission as _js

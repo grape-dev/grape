@@ -1,8 +1,3 @@
-"""
-R12: 对话全屏 z-index 遮挡 + 全屏态交互缺陷修复
-用法: python3.9 tests/playwright/test_r12_fullscreen_zindex.py
-前置: 服务运行在 localhost:3000，已登录（admin/admin）
-"""
 from playwright.sync_api import sync_playwright
 import sys
 
@@ -20,7 +15,6 @@ with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
     page = browser.new_page(viewport={'width': 1280, 'height': 800})
 
-    # 前置: 登录
     page.goto(BASE + '/')
     page.wait_for_timeout(3000)
     try:
@@ -35,11 +29,9 @@ with sync_playwright() as p:
         print('Login failed — aborting')
         sys.exit(1)
 
-    # 导航到事件页
     page.evaluate("window.location.hash = '#event/1'")
     page.wait_for_timeout(2000)
 
-    # === 测试 1: z-index 正确性 ===
     print('\n=== 测试 1: z-index 正确性 ===')
     try:
         page.click('button:has-text("全屏")')
@@ -57,7 +49,6 @@ with sync_playwright() as p:
     }""")
     test('对话全屏 z-index=1001', z == '1001', f'got {z}')
 
-    # === 测试 2: 还原按钮可点击 ===
     print('\n=== 测试 2: 还原按钮可点击 ===')
     btn_result = page.evaluate("""() => {
         const fs = document.getElementById('convFullscreen');
@@ -76,7 +67,6 @@ with sync_playwright() as p:
     }""")
     test('还原按钮可点击', btn_result.get('isBtn', False), f"topEl={btn_result.get('topEl')}")
 
-    # === 测试 3: 清理对话按钮可点击 ===
     print('\n=== 测试 3: 清理对话按钮可点击 ===')
     clear_result = page.evaluate("""() => {
         const fs = document.getElementById('convFullscreen');
@@ -95,7 +85,6 @@ with sync_playwright() as p:
     }""")
     test('清理对话按钮可点击', clear_result.get('isBtn', False), f"topEl={clear_result.get('topEl')}")
 
-    # === 测试 4: 工具栏被遮罩盖住 ===
     print('\n=== 测试 4: 工具栏被遮罩盖住 ===')
     tb_result = page.evaluate("""() => {
         const tb = document.querySelector('.tb');
@@ -112,14 +101,12 @@ with sync_playwright() as p:
     }""")
     test('工具栏被全屏遮罩盖住', tb_result.get('tbCovered', False), f"elAtTb={tb_result.get('elAtTb')}")
 
-    # === 测试 5: ESC 退出对话全屏 ===
     print('\n=== 测试 5: ESC 退出对话全屏 ===')
     page.keyboard.press('Escape')
     page.wait_for_timeout(500)
     fs_after = page.evaluate("document.getElementById('convFullscreen') !== null")
     test('ESC 退出对话全屏', not fs_after, 'fullscreen removed')
 
-    # === 测试 6: 切事件清理全屏 ===
     print('\n=== 测试 6: 切事件清理全屏 ===')
     try:
         page.click('button:has-text("全屏")')
@@ -141,7 +128,6 @@ with sync_playwright() as p:
     else:
         test('切事件清理全屏', False, 'could not enter fullscreen')
 
-    # === 测试 7: task log 全屏 ESC 退出 ===
     print('\n=== 测试 7: task log 全屏 ESC 退出 ===')
     page.evaluate("window.location.hash = '#event/1'")
     page.wait_for_timeout(2000)
@@ -169,7 +155,6 @@ with sync_playwright() as p:
     except Exception as e:
         test('ESC 退出 task log 全屏', False, str(e))
 
-    # === 测试 8: 接收上下文全屏 z-index ===
     print('\n=== 测试 8: 接收上下文全屏 z-index ===')
     try:
         page.click('#promptFsBtn')
@@ -184,7 +169,6 @@ with sync_playwright() as p:
     except:
         test('接收上下文全屏 z-index=1001', False, 'could not open prompt fullscreen')
 
-    # === 测试 9: cache busting ===
     print('\n=== 测试 9: cache busting ===')
     src = page.evaluate("""() => {
         const scripts = document.querySelectorAll('script[src*="events.js"]');
@@ -195,7 +179,6 @@ with sync_playwright() as p:
 
     browser.close()
 
-# 汇总
 print('\n' + '=' * 50)
 passed = sum(1 for _, c, _ in results if c)
 failed = sum(1 for _, c, _ in results if not c)

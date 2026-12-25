@@ -24,7 +24,7 @@ def platform_issue_row(repo_keys, issue_number) -> Optional[dict]:
     for repo_key in _normalize_repo_keys(repo_keys):
         try:
             row = runtime_public.issue_brief(repo_key, issue_number)
-        except Exception as exc:  # noqa: BLE001 - 读失败按「无台账」降级，由调用方兜底 404
+        except Exception as exc:
             log.warning(
                 f"issue_sync_gap: read platform row failed {repo_key}#{issue_number}: {exc}")
             continue
@@ -50,7 +50,7 @@ def _persist_state(row: dict, state: str) -> None:
             runtime_public.apply_issue_vcs_existence_any([], [int(_id)], [])
         else:
             runtime_public.apply_issue_vcs_existence_any([int(_id)], [], [])
-    except Exception as exc:  # noqa: BLE001 - 回写失败不改变本次判定，下次请求再核验
+    except Exception as exc:
         log.warning(
             f"issue_sync_gap: persist vcs state failed id={_id} state={state}: {exc}")
 
@@ -65,7 +65,7 @@ def _probe_vcs_state(repo_key: str, issue_number) -> str:
         if state == STATUS_EXISTS:
             return STATUS_EXISTS
         return STATUS_UNKNOWN
-    except Exception as exc:  # noqa: BLE001 - 核验异常一律 unknown（fail-open）
+    except Exception as exc:
         log.warning(
             f"issue_sync_gap: probe VCS failed {repo_key}#{issue_number}: {exc}")
         return STATUS_UNKNOWN
@@ -86,8 +86,6 @@ def resolve_issue_sync(repo_keys, issue_number, *, probe: bool = True,
         }
 
     if known_exists and not str(row.get("vcs_checked_at") or "").strip():
-        # 调用方已在本次请求内确认 VCS 存在（如 detail 的 VCS 兜底补建），
-        # 直接盖章，避免同一请求链重复打上游。
         if persist:
             _persist_state(row, STATUS_EXISTS)
         return {

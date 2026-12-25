@@ -1,21 +1,10 @@
-"""Issue #3751：runtime 凭据拒绝事实台账（`grape_t_obs_runtime_credential_rejects`）。
-
-钉死四件容易回归的事：
-1. **只存指纹不存明文**：`token_fp` 恒为 `sha256:<12>` 或 `absent`，任何长度的 token
-   前缀/子串都不得落库（#860 脱敏成果，#3750 同口径）；
-2. **写入不阻塞**：有界队列，队满丢弃并计数，不抛、不重试轰炸；
-3. **窗口计数按 (指纹, IP)**：只数窗口内、按 (token_fp, ip) 分组（不同 IP / 不同指纹不聚合），
-   存在期外的维度不出现在结果里、存在期内但窗口内为 0 的维度必须出现（值 0 → resolved）；
-4. **建表与归属**：DDL 登记在 `db_setup._NEW_TABLES`，归属清单登记为 insight 域，带
-   `(created_at, token_fp, ip)` 索引。
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import runtime_credential_rejects as rr  # noqa: E402
+from src.domains.insight.observability import runtime_credential_rejects as rr
 
 TOKEN = "rta_3751StaleWorkerCredential"
 OTHER_TOKEN = "rta_3751AnotherCredential"
@@ -111,14 +100,12 @@ class TestRecord:
         assert len(_rows()[0]["path"]) == rr.MAX_PATH_LEN
 
     def test_long_ip_is_truncated(self):
-        """X-Forwarded-For 首段由请求方任意构造：ip 列必须封顶，不能撑爆行/维度键。"""
         rr.record_reject(token=TOKEN, ip="X" * 500, path="/api/runtime/claim")
         row = _rows()[0]
         assert len(row["ip"]) == rr.MAX_IP_LEN == 64
 
 
 class TestSampling:
-    """同一 (指纹, IP) 每采样窗口最多落 1 行：行数不能由未认证请求方任意放大。"""
 
     def setup_method(self):
         _clean()
@@ -156,7 +143,6 @@ class TestSampling:
         assert rr.accept_log_sample(rr.token_fingerprint(TOKEN), IP) is True
 
     def test_long_ip_tail_is_one_dimension_for_ledger_and_log(self):
-        """采样键与落库维度同口径：>64 字符长尾不能绕过采样放大台账/日志。"""
         prefix = "Y" * rr.MAX_IP_LEN
         fp = rr.token_fingerprint(TOKEN)
         results = [rr.record_reject(token=TOKEN, ip=f"{prefix}-tail-{i}")
@@ -190,7 +176,7 @@ class TestCountRecent:
         fp_b = rr.token_fingerprint(OTHER_TOKEN)
         _insert(fp_a, IP, _iso(now))
         _insert(fp_a, IP, _iso(now - timedelta(seconds=10)))
-        _insert(fp_a, IP, _iso(now - timedelta(minutes=20)))   # 窗口外（但仍可能在存在期内）
+        _insert(fp_a, IP, _iso(now - timedelta(minutes=20)))
         _insert(fp_a, OTHER_IP, _iso(now))
         _insert(fp_b, IP, _iso(now))
 
@@ -202,10 +188,9 @@ class TestCountRecent:
         assert counts.get(rr.dim_key(fp_b, IP)) == 1, "不同指纹必须各自计数"
 
     def test_presence_keeps_dimension_with_zero_window_count(self):
-        """存在期内、窗口内为 0 的维度必须出现在结果里（value=0）→ 事件才能 resolved。"""
         now = datetime.now(timezone.utc)
         fp = rr.token_fingerprint(TOKEN)
-        _insert(fp, IP, _iso(now - timedelta(minutes=15)))     # 窗口(10min)外、存在期(30min)内
+        _insert(fp, IP, _iso(now - timedelta(minutes=15)))
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             counts = rr.count_recent_split(db.cursor(), window_sec=600, presence_sec=1800)
@@ -214,7 +199,7 @@ class TestCountRecent:
     def test_expired_dimension_disappears(self):
         now = datetime.now(timezone.utc)
         fp = rr.token_fingerprint(TOKEN)
-        _insert(fp, IP, _iso(now - timedelta(minutes=45)))     # 存在期(30min)外
+        _insert(fp, IP, _iso(now - timedelta(minutes=45)))
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             counts = rr.count_recent_split(db.cursor(), window_sec=600, presence_sec=1800)

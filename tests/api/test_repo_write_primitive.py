@@ -1,4 +1,3 @@
-"""mgmt.public 写原语单测（P3-5a）：managed_repos 列白名单 + SQL 组装 + rowcount 语义。"""
 import contextlib
 
 import pytest

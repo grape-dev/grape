@@ -10,7 +10,7 @@ from typing import Any, Optional
 from lark_oapi.ws.enum import FrameType, MessageType
 from lark_oapi.ws.pb.pbbp2_pb2 import Frame
 
-from src.kernel.config import log  # noqa: F401  沿用原模块日志出口
+from src.kernel.config import log
 
 
 def _get_header(headers, key: str) -> str:
@@ -38,9 +38,6 @@ def _parse_card_action(event_data: dict) -> dict | None:
         value = json.loads(value_raw) if isinstance(value_raw, str) else (value_raw or {})
     except (json.JSONDecodeError, TypeError):
         value = {}
-    # select_static 组件：选中值优先从 action.option 取（新选中值），
-    # action.value 是 select 组件的当前 value 字段（初始值或上一次选中值）——
-    # 第一次选中时 value 仍是旧值，option 才是真正新选的。
     _action_tag = action.get("tag", "")
     if _action_tag == "select_static" or "option" in action or "selected_option" in action:
         _opt_raw = action.get("option")
@@ -91,7 +88,6 @@ def _parse_card_action(event_data: dict) -> dict | None:
         "message_type": "text",
         "_card_value": value if isinstance(value, dict) else {},
         "_action_token": str(event.get("token") or "")[:200],
-        # 卡片回调没有 mentions（按钮不是 @），置空让上层判定口径一致
         "mentions": [],
         "mentioned_all": False,
         "create_time": str(event.get("create_time") or ""),
@@ -111,7 +107,7 @@ async def apply_card_chat_type(parsed: dict, fetcher) -> dict:
         val = await res if inspect.isawaitable(res) else res
         if val is True:
             parsed["chat_type"] = "group"
-    except Exception as e:  # noqa: BLE001 - 回查失败保持旧口径（按私聊）
+    except Exception as e:
         log.warning("[feishu] card chat_type lookup failed chat=%s err=%r", chat_id[:12], e)
     return parsed
 

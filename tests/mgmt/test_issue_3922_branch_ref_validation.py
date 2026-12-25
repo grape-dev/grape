@@ -1,15 +1,3 @@
-"""Issue #3922 回归测试：非法分支名前置 400 + 上游 4xx 逐档透传。
-
-缺陷：`POST /api/scenes/branches/{owner}/{repo}` 只判空、不校验 ref 规则，
-非法分支名直接打到上游；上游返回 400（输入非法）又被统一折叠成 502「托管服务不可用」，
-且 `VcsApiClient` 错误 dict 里的 `detail`（说明原因）被丢弃 —— 用户既不知道违反哪条规则
-也无法自助修正，同时客户端错误污染 5xx 告警口径。
-
-覆盖：
-1. `validate_branch_name()`：git check-ref-format + GitCode 约束的正/反例；
-2. `map_upstream_error()`：4xx 透传（message 可读且脱敏）、409 冲突、5xx/无码 → 502；
-3. 路由三路径：非法名 400 且不调用上游；上游 400 → 400；上游 500 → 502。
-"""
 
 import os
 import sys
@@ -40,7 +28,6 @@ OWNER = "t3922"
 REPO = "branches"
 REPO_KEY = f"gitcode:{OWNER}/{REPO}"
 
-# 上游 400 报文：可读原因要透传（用户据此修正），内部 URL 与明文 token 必须剥离
 UPSTREAM_REASON = "branch name contains an invalid character"
 UPSTREAM_TOKEN = "tk_LEAKED_SECRET"
 UPSTREAM_URL = (
@@ -78,40 +65,38 @@ def _post(branch, refs="main"):
 
 
 def _assert_no_upstream_leak(text):
-    """响应体不得回吐内部 URL/token（#383/#395/#3922 防泄露约定）。"""
     assert "https://" not in text, f"响应体泄露内部 URL: {text}"
     assert "gitcode.com" not in text, f"响应体泄露上游域名: {text}"
     assert UPSTREAM_TOKEN not in text, f"响应体泄露上游 token: {text}"
 
 
-# === 1. ref 规则校验（纯函数） ===
 
 INVALID_NAMES = [
-    "-x",                     # 以 '-' 开头（会被命令行当作选项）
-    "refs/heads/x",           # 完整 ref 形态（平台只要分支名）
-    "refs/remotes/origin/x",  # 远程跟踪 ref 形态
-    "a b",                    # 空格
-    "a..b",                   # 连续两点
-    "x.lock",                 # 以 .lock 结尾
-    "a~b",                    # ~
-    "a^b",                    # ^
-    "a:b",                    # :
-    "a?b",                    # ?
-    "a*b",                    # *
-    "a[b",                    # [
-    "a\\b",                   # 反斜杠
-    'a"b',                    # 双引号
-    "a'b",                    # 单引号
-    "@",                      # 单个 '@' 在 git 中有特殊语义
-    "@{1}",                   # @{ 形态
-    "a//b",                   # 连续斜杠
-    "/a",                     # 以 '/' 开头
-    "a/",                     # 以 '/' 结尾
-    ".a",                     # 以 '.' 开头
-    "a/.hidden",              # 分片以 '.' 开头
-    "a.",                     # 以 '.' 结尾
-    "a\x01b",                 # 控制字符
-    "f" * (MAX_BRANCH_NAME_LENGTH + 1),  # 超长
+    "-x",
+    "refs/heads/x",
+    "refs/remotes/origin/x",
+    "a b",
+    "a..b",
+    "x.lock",
+    "a~b",
+    "a^b",
+    "a:b",
+    "a?b",
+    "a*b",
+    "a[b",
+    "a\\b",
+    'a"b',
+    "a'b",
+    "@",
+    "@{1}",
+    "a//b",
+    "/a",
+    "a/",
+    ".a",
+    "a/.hidden",
+    "a.",
+    "a\x01b",
+    "f" * (MAX_BRANCH_NAME_LENGTH + 1),
 ]
 
 
@@ -131,7 +116,6 @@ class TestValidateBranchName:
             assert is_valid_branch_name(name)
 
     def test_source_ref_allows_sha_and_branch_names(self):
-        # 来源 ref 允许提交 SHA，其余复用分支名规则
         for ref in ("main", "feat/功能-x", "a1b2c3d", "0" * 40):
             assert validate_source_ref(ref) == "", f"合法来源 ref 被误拒: {ref!r}"
         assert is_commit_sha("a1b2c3d")
@@ -152,7 +136,6 @@ class TestValidateBranchName:
             assert validate_branch_name(name)
 
 
-# === 2. 单点映射工具 map_upstream_error ===
 
 class TestMapUpstreamError:
 
@@ -165,7 +148,6 @@ class TestMapUpstreamError:
         assert exc.detail["code"] == 400
         assert exc.detail["upstream"]["status"] == 400
         assert exc.detail["retryable"] is False
-        # 必须是解析出的可读原因，不能是原始 JSON 报文（含 url 字段碎片）
         assert exc.detail["message"] == UPSTREAM_REASON, exc.detail["message"]
         assert '"url"' not in exc.detail["message"], exc.detail["message"]
         assert "https://" not in str(exc.detail)
@@ -183,7 +165,6 @@ class TestMapUpstreamError:
             assert exc.detail["retry_hint"] == em._RETRY_HINT_TRANSIENT
 
     def test_bare_status_is_not_a_readable_reason(self):
-        # 只有 "HTTP 400" 不含语义 → 走兜底文案而不是把状态码当原因
         exc = em.map_upstream_error(400, {"error": "HTTP 400"},
                                     stage="scenes_branch_create",
                                     message="创建分支被上游拒绝")
@@ -202,12 +183,10 @@ class TestMapUpstreamError:
         bearer = em.upstream_error_message("Authorization: Bearer abc123 rejected")
         assert "abc123" not in bearer, bearer
         assert "Authorization: Bearer ***" in bearer, bearer
-        # 占位词不能被当成凭据吃掉，保留可读原因
         placeholder = em.upstream_error_message("token: required")
         assert placeholder == "token: required", placeholder
 
     def test_json_without_readable_reason_uses_fallback(self):
-        # 合法 JSON 但无 message 键：不得把报文碎片（"code":"x","url":"）当原因回吐
         detail = '{"code":"x","url":"https://api.gitcode.com/v5/repos/o/r/pulls/1"}'
         exc = em.map_upstream_error(400, {"status_code": 400, "detail": detail},
                                     stage="scenes_branch_create",
@@ -218,7 +197,6 @@ class TestMapUpstreamError:
         _assert_no_upstream_leak(str(exc.detail))
 
     def test_truncated_json_uses_fallback(self):
-        # 截断 JSON（解析失败）同样不得回吐原文碎片
         for detail in ('{"error":{"message":"branch locked","url":"https://api.gitcode.com/v5/r',
                        '{"token":"abc123def456","x":'):
             assert em.upstream_error_message(detail) == "", detail
@@ -231,7 +209,6 @@ class TestMapUpstreamError:
             _assert_no_upstream_leak(str(exc.detail))
 
     def test_json_form_credentials_are_masked(self):
-        # JSON 形态 `"token":"值"`（键后为引号再接冒号）也必须脱敏（#3922 复审 Required）
         for raw in ('bad request: {"token":"abc123def456"} rejected',
                     'upstream said "token":"abc123def456" rejected',
                     '{"error_message":"bad request: {\\"token\\":\\"abc123def456\\"}"}'):
@@ -287,12 +264,10 @@ class TestMapUpstreamError:
             assert denied.detail["error_code"] == "TOKEN_PERMISSION_INSUFFICIENT"
 
     def test_map_vcs_error_read_path_semantics_untouched(self):
-        # #4169 契约：读路径无 conflict_on 时 409 仍折叠为 502（不得被 4xx 透传改动）
         assert em.map_vcs_error(
             {"error": "HTTP 409", "status_code": 409, "detail": "x"}).status_code == 502
 
 
-# === 3. POST /api/scenes/branches/{owner}/{repo} ===
 
 class TestCreateBranchRefPaths:
 

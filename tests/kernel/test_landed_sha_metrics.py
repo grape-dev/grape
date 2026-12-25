@@ -1,4 +1,3 @@
-"""Issue #7171 合入对账指标：install 幂等 + 状态/快照枚举计数 + 未知值归一。"""
 from __future__ import annotations
 
 from prometheus_client import CollectorRegistry

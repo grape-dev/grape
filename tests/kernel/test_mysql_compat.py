@@ -1,9 +1,3 @@
-"""MySQL 兼容层单元测试（src/mysql_compat.py）。
-
-覆盖：配置读取（load/get_db_backend/mysql_config）、SQLite→MySQL 方言翻译
-（translate_sql / _translate_create_table / _split_create_columns / _replace_qmarks / _backtick_key）、
-MySQLCompatCursor / MySQLCompatDB 的最小接口（mock pymysql，不连真库）。
-"""
 import json
 import os
 from unittest.mock import MagicMock, patch
@@ -13,7 +7,6 @@ import pytest
 import src.kernel.mysql_compat as mc
 
 
-# ====== 配置读取 ======
 
 
 def _write_cfg(tmp_path, data):
@@ -49,7 +42,6 @@ class TestConfig:
         ("sqlite", "sqlite"), ("0", "sqlite"), ("false", "sqlite"), ("", "sqlite"),
     ])
     def test_get_db_backend_env(self, monkeypatch, env, expect, tmp_path):
-        # env 未命中时回落到配置文件——隔离真实 configs/db-backend.json（本机可能是 mysql）
         monkeypatch.setattr(mc, "_DB_BACKEND_CONFIG_PATH", str(tmp_path / "none.json"))
         monkeypatch.setenv("DEVOPS_DB_BACKEND", env)
         assert mc.get_db_backend() == expect
@@ -77,7 +69,6 @@ class TestConfig:
         assert c["user"] == "u2" and c["password"] == "p2" and c["database"] == "db2"
 
 
-# ====== translate_sql 纯逻辑 ======
 
 
 class TestTranslateSql:
@@ -125,30 +116,24 @@ class TestTranslateSql:
             "SELECT CONCAT('gitcode:', repo_key) FROM t"
 
     def test_cast_as_text_to_char(self):
-        """CAST(seq AS TEXT) → CAST(seq AS CHAR)（MySQL 不支持 TEXT 作 CAST 目标）"""
         out = mc.translate_sql("SELECT * FROM events WHERE CAST(seq AS TEXT) LIKE %s")
         assert "CAST(seq AS CHAR)" in out
         assert "AS TEXT" not in out
 
     def test_cast_as_text_case_insensitive(self):
-        """大小写不敏感：CAST(seq AS text) 同样翻译"""
         out = mc.translate_sql("SELECT CAST(seq AS text) FROM t")
         assert "CAST(seq AS CHAR)" in out
 
     def test_cast_as_text_preserves_expression(self):
-        """CAST(复杂表达式 AS TEXT) → CAST(复杂表达式 AS CHAR)"""
         out = mc.translate_sql("SELECT CAST(seq || ':' || title AS TEXT) FROM t")
         assert "AS CHAR)" in out
         assert "AS TEXT" not in out
 
     def test_cast_as_char_not_double_translated(self):
-        """已经是 CAST(x AS CHAR) 的不被修改"""
         sql = "SELECT CAST(seq AS CHAR) FROM t"
         assert mc.translate_sql(sql) == sql
 
     def test_agent_keyword_search_sql_translated(self):
-        """回归测试 #328: agents.py keyword 搜索 SQL 中的 CAST(seq AS TEXT) 被翻译为 CHAR。
-        模拟实际 WHERE 子句，确保 MySQL 后端不再 1064 语法错误。"""
         sql = ("SELECT seq, event_type, title FROM events WHERE "
                "repo_key IN (%s) AND agent_type=%s AND "
                "(CAST(seq AS TEXT) LIKE %s OR issue_id LIKE %s OR event_type LIKE %s "
@@ -191,7 +176,6 @@ class TestTranslateSql:
         assert "DELETE FROM `issue`" in out
         assert "AS __derived" in out
 
-    # ---- ON CONFLICT DO UPDATE（UPSERT）→ ON DUPLICATE KEY UPDATE（cluster-seq-11130 heartbeat 根因）----
 
     _HEARTBEAT_SQL = (
         "INSERT INTO grape_im_instance (instance_id, hostname, ip, im_enabled) VALUES (?,?,?,1) "
@@ -211,37 +195,26 @@ class TestTranslateSql:
         assert "%s" in out and "?" not in out.replace("VALUES", "")
 
     def test_literal_percent_is_escaped_for_pymysql(self):
-        """SQL 里的**字面 `%`** 必须逃逸成 `%%`。
-
-        真机事故：pymysql 带参执行时会做一次 Python `%` 格式化（`query % args`），
-        SQL 里任何字面 `%`（最常见 `LIKE 'runtime:%'`）都会被当格式符 → 抛
-        `unsupported format character` / `not enough arguments for format string`；
-        调用方若把它 try 吞掉，就是**静默丢数据**（用户面事件视图曾丢掉全部告警类事件）。
-        """
         sql = "SELECT id FROM t WHERE k LIKE 'a:%' AND x=?"
         t = mc.translate_sql(sql)
         assert "'a:%%'" in t, t
-        assert t.count("%s") == 1, t          # 占位符恰好一个
+        assert t.count("%s") == 1, t
         assert t.endswith("x=%s"), t
-        # 模拟 pymysql 的格式化：逃逸正确的话这里不抛，且还原出单个 %
         out = t % (5,)
         assert "'a:%'" in out, out
         assert "x=5" in out, out
 
     def test_native_percent_s_placeholder_untouched(self):
-        """少数模块直接写 MySQL 原生 `%s`，逃逸不能把它们变成 `%%s`。"""
         sql = "SELECT item_id FROM cfg WHERE type = %s ORDER BY sort_order ASC"
         assert mc.translate_sql(sql) == sql
         sql2 = "SELECT 1 WHERE d < DATE_SUB(NOW(), INTERVAL %s DAY)"
         assert mc.translate_sql(sql2) == sql2
 
     def test_literal_percent_without_params_is_equivalent_like(self):
-        """无参语句也会被逃逸（兼容层统一处理）；`LIKE 'a:%%'` 与 `'a:%'` 在 SQL 里等价。"""
         t = mc.translate_sql("SELECT id FROM t WHERE k NOT LIKE 'github:%'")
         assert "'github:%%'" in t, t
 
     def test_conflict_upsert_composite_keys(self):
-        """复合 UNIQUE 的 UPSERT 也要翻译（obs_metric_rollup 的真实用法）。"""
         sql = ("INSERT INTO obs_metric_rollup (resolution, bucket_start, metric, dim_key,"
                " value, cnt) VALUES (?,?,?,?,?,?)"
                " ON CONFLICT(resolution, bucket_start, metric, dim_key) DO UPDATE SET"
@@ -273,10 +246,6 @@ class TestTranslateSql:
         assert "__derived" not in out
 
     def test_role_backfill_derived_table_alias_preserved(self):
-        """QA 复审 Required ③（Issue #3396）：ensure/seed 的 INSERT ... SELECT 里
-        `FROM (<UNION ALL 行>)` 派生表必须带别名——translate_sql 不代补，
-        无别名在 MySQL/MariaDB 是 1248/1064；此测试锁住别名不被回退掉。
-        """
         rows_sql = " UNION ALL ".join(
             "SELECT ? AS runtime_id, ? AS tag, 1 AS max_concurrent, 50 AS priority,"
             " 1 AS enabled, ? AS created_at, ? AS updated_at" for _ in range(2))
@@ -295,11 +264,6 @@ class TestTranslateCreateTable:
         assert "id VARCHAR(191) PRIMARY KEY" in out
 
     def test_text_not_null_primary_key_to_varchar(self):
-        """TEXT NOT NULL PRIMARY KEY 同样必须改写：MySQL 8 对 TEXT 主键无长度报 1170。
-
-        Issue #5231 的 grape_t_org_repo_sync 台账表就是这一形态（org_id TEXT NOT NULL
-        PRIMARY KEY），旧正则只认 TEXT PRIMARY KEY，翻译后原样保留 → 建表必败。
-        """
         out = mc.translate_sql(
             "CREATE TABLE IF NOT EXISTS t (org_id TEXT NOT NULL PRIMARY KEY, x TEXT)")
         assert "org_id VARCHAR(191) NOT NULL PRIMARY KEY" in out, out
@@ -310,8 +274,6 @@ class TestTranslateCreateTable:
         assert "id INT AUTO_INCREMENT PRIMARY KEY" in out
 
     def test_text_default_literal_stripped(self):
-        # G4 根修：MySQL TEXT 系列列不接受字面量 DEFAULT（1101），包成表达式 DEFAULT ('')
-        # 在部分版本下仍 1064（drill4 实锤）→ 直接剥除，默认 NULL，应用层 ``or ''`` 兜底
         out = mc.translate_sql("CREATE TABLE t (name TEXT NOT NULL DEFAULT 'default')")
         assert "DEFAULT" not in out, out
         assert "name TEXT NOT NULL" in out, out
@@ -326,7 +288,6 @@ class TestTranslateCreateTable:
         assert "env_extra MEDIUMTEXT" in out and "DEFAULT" not in out, out
 
     def test_text_expression_default_kept(self):
-        # 带括号的表达式 DEFAULT 保留（datetime('now') 翻译为 CAST(NOW() AS CHAR)）
         out = mc.translate_sql("CREATE TABLE t (created_at TEXT DEFAULT (datetime('now')))")
         assert "created_at TEXT DEFAULT (CAST(NOW() AS CHAR))" in out, out
 
@@ -345,16 +306,15 @@ class TestTranslateCreateTable:
         assert "username VARCHAR(191)" in out
 
     def test_unparseable_returned_as_is(self):
-        sql = "CREATE TABLE t "  # 缺列体 → 无法解析，原样
+        sql = "CREATE TABLE t "
         assert mc.translate_sql(sql) == sql
 
     def test_nested_paren_default(self):
         out = mc.translate_sql("CREATE TABLE t (payload TEXT DEFAULT '{}', id INT)")
-        assert "payload TEXT DEFAULT" not in out  # G4: 字面量 DEFAULT 剥除
+        assert "payload TEXT DEFAULT" not in out
         assert "payload TEXT, id INT" in out, out
 
 
-# ====== 辅助函数 ======
 
 
 class TestSplitColumns:
@@ -393,7 +353,6 @@ class TestBacktickKey:
         assert "PRIMARY KEY" in out and "`key`" not in out
 
 
-# ====== Cursor / DB 类（mock pymysql） ======
 
 
 class TestCompatCursor:
@@ -428,7 +387,6 @@ class TestCompatCursor:
         raw.rowcount = 1
         cur = db.cursor()
         cur.execute("SELECT * FROM t WHERE id=?")
-        # 翻译后的 SQL 走 %s
         assert "%s" in raw.execute.call_args[0][0]
         assert "?" not in raw.execute.call_args[0][0]
         assert cur.fetchall() == [(1,)]
@@ -476,15 +434,13 @@ class TestCompatCursor:
 
     def test_create_index_exists_skips(self):
         db, raw = self._cursor()
-        raw.fetchone.return_value = (1,)  # 已存在
+        raw.fetchone.return_value = (1,)
         cur = db.cursor()
         cur.execute("CREATE INDEX IF NOT EXISTS idx_x ON users (name)")
-        # 只查 statistics，不创建
         assert raw.execute.call_count == 1
 
     def test_create_index_missing_creates_with_text_prefix(self):
         db, raw = self._cursor()
-        # fetchone 依次：statistics 计数(0) → 列类型查询(text)
         raw.fetchone.side_effect = [(0,), ("text",)]
         cur = db.cursor()
         cur.execute("CREATE INDEX IF NOT EXISTS idx_x ON users (name)")
@@ -494,12 +450,6 @@ class TestCompatCursor:
 
 
 class TestIssueStatusWriteGeneration:
-    """Issue #4022：issue.status 专用写代在 schema 模式（前缀/限定表名）下仍能推进。
-
-    `Cursor.execute` 先把 SQL 过 `qualify_sql`：MySQL 下 `issue` → `grape_runtime.issue`，
-    SQLite 下 → `rt_issue`。写代判定必须识别这些改写后的表名，否则置位后状态快照
-    永不失效（read-your-writes 退化为 1s TTL）。
-    """
 
     @staticmethod
     def _cursor_with_raw():
@@ -532,8 +482,8 @@ class TestIssueStatusWriteGeneration:
             assert mc._is_issue_status_write(qualified) is True, qualified
 
     @pytest.mark.parametrize("sql", [
-        "UPDATE rt_issue SET title=? WHERE id=?",          # 未写 status
-        "UPDATE rt_issue_state SET status=? WHERE id=?",   # 非 issue 表
+        "UPDATE rt_issue SET title=? WHERE id=?",
+        "UPDATE rt_issue_state SET status=? WHERE id=?",
         "INSERT INTO rt_issue_state (status) VALUES (?)",
         "DELETE FROM rt_events WHERE id=?",
         "SELECT * FROM rt_issue",
@@ -571,7 +521,6 @@ class TestIssueStatusWriteGeneration:
 class TestCompatDB:
     def test_raw_cursor_connects_on_first_use(self):
         db = mc.MySQLCompatDB(host="10.0.0.1", port=3306, user="u", password="p", database="d")
-        # DB_POOL_DISABLED=1 forces the per-thread fallback path (no PooledDB)
         db._pool_disabled = True
         with patch("src.kernel.mysql_compat.pymysql.connect") as m_conn:
             m_conn.return_value.cursor.return_value = MagicMock()
@@ -581,10 +530,9 @@ class TestCompatDB:
 
     def test_raw_cursor_reconnects_on_ping_failure(self):
         db = mc.MySQLCompatDB(host="h")
-        db._pool_disabled = True  # force fallback path
+        db._pool_disabled = True
         old_conn = MagicMock()
         db._local.conn = old_conn
-        # 第一次 ping 抛异常 → 重新 connect
         old_conn.ping.side_effect = RuntimeError("gone")
         with patch("src.kernel.mysql_compat.pymysql.connect") as m_conn:
             m_conn.return_value.cursor.return_value = MagicMock()
@@ -595,7 +543,7 @@ class TestCompatDB:
         db = mc.MySQLCompatDB()
         db.commit()
         db.rollback()
-        db.close()  # 不应抛错
+        db.close()
 
     def test_close_with_conn(self):
         db = mc.MySQLCompatDB()
@@ -617,19 +565,15 @@ class TestCompatDB:
         db._raw_cursor = MagicMock()
         db._raw_cursor.return_value.rowcount = 0
         db.executescript("CREATE TABLE a (id INT);\nCREATE TABLE b (id INT);")
-        # 两条语句各执行一次（每次经 translate/execute）
         assert db._raw_cursor.call_count == 2
 
 
-# ====== Issue #3772：Cursor 迭代 / 上下文协议（双后端一致性） ======
 
 
 class TestCompatCursorIteration:
-    """sqlite3.Cursor 可直接迭代；MySQL 兼容层必须同语义（Issue #3772）。"""
 
     def _cursor(self, raw_rows):
         raw = MagicMock()
-        # 正常 SELECT 路径走 _pycur：fetchone 逐行返回，末尾 None 结束迭代。
         raw.fetchone.side_effect = list(raw_rows) + [None]
         raw.fetchall.return_value = []
         db = mc.MySQLCompatDB(host="h")
@@ -665,7 +609,6 @@ class TestCompatCursorIteration:
         assert [row for row in cur] == expected
 
     def test_iteration_works_on_prefetched_rows_path(self):
-        """PRAGMA 分支走 _rows 预取路径，迭代协议也要一致。"""
         raw = MagicMock()
         raw.fetchall.return_value = [
             (0, "id", "int", 1, None, 1),

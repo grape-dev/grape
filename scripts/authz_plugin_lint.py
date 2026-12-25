@@ -1,11 +1,3 @@
-"""authz_plugin_lint：插件 manifest 能力声明检查（只读）。
-
-manifest 约定（可选写在 plugin.json/manifest.json）：
-  {"capabilities":[{"code":"plugin.demo.read","method":"GET","path":"/api/plugin/demo/read"}],
-   "routes":["/api/plugin/demo/read"]}
-
-退出码：0=PASS；1=有 ERROR。WARNING 不阻断。
-"""
 
 from __future__ import annotations
 
@@ -36,7 +28,7 @@ def lint(root: Path) -> dict:
     for path in _manifests(root):
         try:
             data = json.loads(path.read_text(encoding="utf-8-sig"))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             errors.append({"code": "MANIFEST_INVALID", "file": str(path), "detail": str(exc)[:160]})
             continue
         caps = data.get("capabilities") or []

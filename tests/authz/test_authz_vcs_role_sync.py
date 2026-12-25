@@ -1,4 +1,3 @@
-"""VCS 角色快照 → 仓库级 authz 绑定分层同步。"""
 
 import pytest
 
@@ -68,7 +67,6 @@ def test_unknown_keeps_confirmed_binding(env):
     res = sync.apply_snapshot("u1", "gitcode:acme/R", {"state": "unknown"})
     assert res["action"] == "preserve_unknown"
     assert _sync_codes(svc) == ["repo-admin"]
-    # 上游确认 denied 才收写；组织成员读基线仍在
     res2 = sync.apply_snapshot("u1", "gitcode:acme/R", {"state": "denied"})
     assert res2["action"] == "revoked_denied"
     assert _sync_codes(svc) == []

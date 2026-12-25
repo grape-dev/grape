@@ -1,4 +1,3 @@
-"""Issue #6583：派发链四段闭环（三态 / 回执 / 收尾断言 / 失败分层）。"""
 import os
 import sys
 

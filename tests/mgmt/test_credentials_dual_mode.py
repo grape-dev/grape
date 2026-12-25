@@ -1,14 +1,3 @@
-"""凭据页语义（Vue 组件化后）——仓库凭据只配 PAT。
-
-用户裁定（2026-11-08 双模式矩阵 → 2026-11-14 收紧）：**三方账号绑定只允许 OAuth，
-三方平台仓库只允许配置 PAT**。因此凭据行（components/CredRepoRow.vue）：
-- 只有 PAT 徽章两态（'PAT 未配置' / 'PAT 已配置'），OAuth 三态徽章与 OAuth 过期红标
-  全部退出（OAuth 状态属账号安全域）；
-- 动作 = 配置/重新配置 + 清除；令牌页直达已按 2026-11-14 裁定从行上去掉（配置弹窗内保留）；
-- 行内不得出现绑定/解绑/跳账号页入口（绑定是账号安全页的 OAuth 域）。
-
-PAT 配置弹窗 = components/PatDialog.vue（PUT /settings/credentials，空串=清除走行级 clear）。
-"""
 import re
 from pathlib import Path
 
@@ -19,7 +8,6 @@ PAT = _ROOT / "src/api/frontend/app/src/components/PatDialog.vue"
 
 
 def _cred_ui_src() -> str:
-    """AccountView 凭据 tab 模板段（第三方仓库凭据卡 → Huawei Cloud 卡之间）。"""
     src = ACCT.read_text(encoding="utf-8")
     i = src.find("<!-- ═══ credentials ═══ -->")
     assert i >= 0, "凭据 tab 模板缺失"

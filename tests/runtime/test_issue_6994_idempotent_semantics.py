@@ -1,9 +1,3 @@
-"""Issue #6994：三处「目标不存在/已终态」操作的幂等语义（HTTP 级）。
-
-三处同签名缺陷：对「不存在/已终态」目标的合法操作实际回 405，调用方把它误判成
-「方法不支持」。本套件走完整路由（方法约束 + 鉴权依赖 + 处理函数），断言同一路径
-对已声明方法返回 200 幂等信封，未声明方法仍在进处理函数前 405。
-"""
 from __future__ import annotations
 
 import contextlib
@@ -20,7 +14,6 @@ _API_USER = {"auth_type": "api_key", "id": "1"}
 
 
 class _Cursor:
-    """按需回一行结果的游标；语句与其参数全部记账，供写操作白名单断言。"""
 
     def __init__(self, sink, row):
         self._sink = sink
@@ -48,7 +41,6 @@ class _DB:
 
 
 def _client(router) -> TestClient:
-    """最小应用：只挂被测 router，鉴权依赖换成夹具身份。"""
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[rt._require_credential] = lambda: 1
@@ -56,22 +48,16 @@ def _client(router) -> TestClient:
     return TestClient(app)
 
 
-# ---------------------------------------------------------------------------
-# 定向 claim 未命中 → 200 空任务信封
-# ---------------------------------------------------------------------------
 
 def test_claim_v2_expected_task_mismatch_returns_idle_envelope(monkeypatch):
-    """expected 身份不匹配 → 空任务信封，绝不回退领其它任务。"""
     monkeypatch.setattr(rt, "_resolve_runtime_by_uid", lambda uid, rid, cred: 7)
     calls = {}
 
     def _claim(runtime_id, expected_task_id=None, expected_event_seq=None):
         calls["expected"] = (runtime_id, expected_task_id, expected_event_seq)
-        return None  # 定向未命中：服务层无任务
+        return None
 
     monkeypatch.setattr(rt.service, "claim", _claim)
-    # claim 路由内联查询 pending_skill_scan（不走 _pending_scan_request）：
-    # 打桩 db 让该查询确定返回「无扫描请求」，断言不依赖 DB 异常被 except 吞掉。
     fake = _DB(row=(0,))
     monkeypatch.setattr(rt, "db", fake)
     monkeypatch.setattr(rt, "db_lock", contextlib.nullcontext())
@@ -86,13 +72,8 @@ def test_claim_v2_expected_task_mismatch_returns_idle_envelope(monkeypatch):
     assert calls["expected"] == (7, "t_expected", 2001)
 
 
-# ---------------------------------------------------------------------------
-# 删除不存在的仓库共享凭据 → 200 幂等，不新建记录
-# ---------------------------------------------------------------------------
 
 def test_shared_credentials_delete_is_idempotent(monkeypatch):
-    """凭据不存在时删除仍回 200，业务面只读不写（审计留痕走 log_audit 通道，
-    arch-gate C3-1 整改后审计写入经同一进程库连接，故此处钉死记录器隔离业务断言）。"""
     fake = _DB(row=None)
     monkeypatch.setattr("src.kernel.session_manager.db", fake)
     monkeypatch.setattr("src.kernel.session_manager.db_lock", contextlib.nullcontext())
@@ -115,14 +96,9 @@ def test_shared_credentials_delete_is_idempotent(monkeypatch):
     assert "api_key" not in str(_kwargs.get("detail"))
 
 
-# ---------------------------------------------------------------------------
-# 强杀 sandbox → 按台账状态区分 200 幂等 / 走平台 / 409 不可杀
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("state", ["killed", "lost"])
 def test_cloud_sandbox_kill_dead_row_idempotent(monkeypatch, state):
-    """killed/lost（确定死亡）命中直接 200 already_killed，
-    platform kill 与台账回写都不得发生。"""
     monkeypatch.setattr(
         rt, "_fetch_across_domains_with_hit",
         lambda sql, params, domains: ([("cubesandbox", state, "", "")], "runtime"))
@@ -142,8 +118,6 @@ def test_cloud_sandbox_kill_dead_row_idempotent(monkeypatch, state):
 
 
 def test_cloud_sandbox_kill_retry_row_reports_pending(monkeypatch):
-    """kill_failed（平台箱可能仍活）不得与确定死亡同状态：回 200 kill_pending 并
-    保留行台账状态；重试归孤儿清扫，路由不重复调平台。"""
     monkeypatch.setattr(
         rt, "_fetch_across_domains_with_hit",
         lambda sql, params, domains: ([("cubesandbox", "kill_failed", "", "")], "runtime"))
@@ -166,7 +140,6 @@ def test_cloud_sandbox_kill_retry_row_reports_pending(monkeypatch):
 
 
 def test_cloud_sandbox_kill_stale_row_reaches_platform(monkeypatch):
-    """stale 是被同 task 新箱取代的历史行，平台旧箱可能仍存活 → 必须走平台 kill。"""
     monkeypatch.setattr(
         rt, "_fetch_across_domains_with_hit",
         lambda sql, params, domains: ([("cubesandbox", "stale", "", "")], "runtime"))
@@ -195,8 +168,6 @@ def test_cloud_sandbox_kill_stale_row_reaches_platform(monkeypatch):
 
 
 def test_cloud_sandbox_kill_orphaned_row_not_killable(monkeypatch):
-    """orphaned 凭据已吊销、provider_id 清零 → 409 可区分语义并附对账依据，
-    不伪「已杀」、不调平台。"""
     monkeypatch.setattr(
         rt, "_fetch_across_domains_with_hit",
         lambda sql, params, domains: ([("cubesandbox", "orphaned", "", "")], "runtime"))
@@ -220,7 +191,6 @@ def test_cloud_sandbox_kill_orphaned_row_not_killable(monkeypatch):
 
 
 def test_cloud_sandbox_kill_unknown_id_is_explicit_404(monkeypatch):
-    """从未存在的 id 与已终态刻意区分：回 404 而不是 405 或伪「已杀」。"""
     monkeypatch.setattr(
         rt, "_fetch_across_domains_with_hit", lambda sql, params, domains: ([], "runtime"))
 
@@ -230,32 +200,21 @@ def test_cloud_sandbox_kill_unknown_id_is_explicit_404(monkeypatch):
     assert resp.json()["detail"]["code"] == 404
 
 
-# ---------------------------------------------------------------------------
-# 未声明的 HTTP 方法仍 405（幂等化不得放宽方法约束）
-# ---------------------------------------------------------------------------
 
 def test_undeclared_method_on_claim_still_405():
     c = _client(rt.router)
-    # claim 路径只声明 POST；PUT 属未声明方法，必须在进处理函数前 405。
     assert c.put("/api/runtime/runtimes/1/tasks/claim").status_code == 405
 
 
 def test_undeclared_method_on_cloud_sandbox_kill_still_405():
     c = _client(rt.router)
-    # kill 路径只声明 DELETE；POST 不得被幂等化吸收。
     assert c.post("/api/runtime/cloud-sandboxes/sbx-6994").status_code == 405
 
 
 def test_undeclared_method_on_shared_credential_delete_still_405():
     c = _client(settings_routes.router)
-    # 共享凭据删除只声明 DELETE；POST 该路径必须 405。
     assert c.post("/api/settings/llm-credentials/repo/missing-cred").status_code == 405
 
-# ---------------------------------------------------------------------------
-# arch-gate C3-1（2026-12-16）：破坏性终态操作的审计/事件留痕
-# 审计断言走 monkeypatch 记录器（同 test_llm_credential_user_toggle 口径）；
-# kill 侧结构化事件用 caplog 按 "sandbox_kill_event:" 前缀捕获。
-# ---------------------------------------------------------------------------
 
 def _audit_recorder(monkeypatch):
     from src.domains.mgmt.auth import audit as _audit
@@ -266,7 +225,6 @@ def _audit_recorder(monkeypatch):
 
 
 def test_shared_credentials_delete_real_row_writes_audit(monkeypatch):
-    """实删分支必须写审计：deleted=True + repo_key 归属可追责。"""
     fake = _DB(row=("gitcode:owner/repo",))
     monkeypatch.setattr("src.kernel.session_manager.db", fake)
     monkeypatch.setattr("src.kernel.session_manager.db_lock", contextlib.nullcontext())
@@ -305,7 +263,6 @@ def _kill_events(caplog):
 ])
 def test_cloud_sandbox_kill_idempotent_branches_log_event(
         monkeypatch, caplog, state, expected_status):
-    """幂等分支（already_killed / kill_pending）原先零日志，必须各落一条结构化事件。"""
     import logging
     caplog.set_level(logging.INFO, logger="devops-bot")
     monkeypatch.setattr(
@@ -332,7 +289,6 @@ def test_cloud_sandbox_kill_idempotent_branches_log_event(
 
 
 def test_cloud_sandbox_kill_orphaned_409_logs_event(monkeypatch, caplog):
-    """orphaned 409 拒杀也必须留痕（凭据吊销后的手动清理对账依据）。"""
     import logging
     caplog.set_level(logging.INFO, logger="devops-bot")
     monkeypatch.setattr(
@@ -357,7 +313,6 @@ def test_cloud_sandbox_kill_orphaned_409_logs_event(monkeypatch, caplog):
 
 
 def test_cloud_sandbox_kill_success_logs_event(monkeypatch, caplog):
-    """平台实杀成功路径必须落 killed 事件（provider 归因）。"""
     import logging
     caplog.set_level(logging.INFO, logger="devops-bot")
     monkeypatch.setattr(
@@ -390,7 +345,6 @@ def test_cloud_sandbox_kill_success_logs_event(monkeypatch, caplog):
 
 def test_cloud_sandbox_kill_destroyed_but_writeback_failed_logs_event(
         monkeypatch, caplog):
-    """平台已销毁、台账回写失败（500）也必须留痕：破坏性动作已发生。"""
     import logging
     caplog.set_level(logging.INFO, logger="devops-bot")
     monkeypatch.setattr(
@@ -421,7 +375,6 @@ def test_cloud_sandbox_kill_destroyed_but_writeback_failed_logs_event(
 
 
 def test_cloud_sandbox_kill_platform_error_logs_event(monkeypatch, caplog):
-    """平台 kill 抛错（箱是否销毁未知）也必须留痕，供按 sandbox_id 对账。"""
     import logging
     caplog.set_level(logging.INFO, logger="devops-bot")
     monkeypatch.setattr(

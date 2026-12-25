@@ -1,11 +1,3 @@
-"""组织仓库创建选项：平台 / 所属空间 / 名称 / 路径 / 可见性。
-
-覆盖：
-- organization 表新增的 org_repo_* 列；
-- GET /api/orgs/repo-namespaces 返回已绑定账号与可建仓空间；
-- POST /api/orgs 持久化用户选择并在 provisioning 时传给 VCS 建仓；
-- 指定平台但未绑定凭据时明确 400（不落组织）。
-"""
 from __future__ import annotations
 
 import os
@@ -83,7 +75,7 @@ def test_schema_has_org_repo_create_columns():
 
 def test_repo_namespaces_lists_account_and_orgs(monkeypatch):
     from src.domains.mgmt.user.namespaces import reset_namespace_cache
-    reset_namespace_cache()  # 30s 清单缓存会跨用例串味
+    reset_namespace_cache()
     from src.domains.mgmt.routes import orgs as orgs_route
     from src.domains.mgmt.user import repo_manager
 
@@ -97,8 +89,6 @@ def test_repo_namespaces_lists_account_and_orgs(monkeypatch):
 
     monkeypatch.setattr(orgs_route, "get_user_token_for", _tokens)
     monkeypatch.setattr("src.domains.mgmt.vcs.create_provider", lambda p: _Provider())
-    # 组织清单已迁到命名空间端口（namespaces._registry），不再经
-    # repo_manager.fetch_org_namespaces；测试按新端口打桩。
     import src.domains.mgmt.user.namespaces as _ns
 
     class _Lister:
@@ -129,7 +119,6 @@ def test_repo_namespaces_lists_account_and_orgs(monkeypatch):
     assert providers["gitcode"]["connected"] is True
     assert providers["gitcode"]["account"]["login"] == "alice"
     assert [ns["login"] for ns in providers["gitcode"]["namespaces"]] == ["alice", "acme"]
-    # 命名空间端口把个人桶统一成 "personal"（旧契约写作 "user"）
     assert [ns["type"] for ns in providers["gitcode"]["namespaces"]] == ["personal", "org"]
     assert providers["github"]["connected"] is False
     assert providers["github"]["namespaces"] == []
@@ -243,11 +232,6 @@ def test_github_create_repo_uses_org_namespace(monkeypatch):
 
 
 def test_github_create_repo_personal_namespace_uses_user_repos(monkeypatch):
-    """选中的 owner 是 token 用户本人 → 个人空间 /user/repos。
-
-    回归：创建组织弹窗默认选中「个人」空间，旧实现一律 POST /orgs/{login}/repos，
-    GitHub 对个人账号返回 404，组织 provisioning 失败、页面显示未关联仓库。
-    """
     from src.domains.mgmt.user import repo_manager
 
     captured = {}
@@ -313,7 +297,6 @@ def test_provision_uses_selected_provider_namespace_and_path(monkeypatch):
 
     monkeypatch.setattr(provision, "create_new_repo", _fake_create)
     monkeypatch.setattr(provision, "host_repo", _fake_host)
-    # 本用例只验证建仓选项透传；分支同步需要真实 VCS token/网络，单测统一桩掉。
     monkeypatch.setattr(
         provision, "_ensure_org_repo_branches",
         lambda org, repo_key, **kwargs: None)
@@ -331,7 +314,6 @@ def test_provision_uses_selected_provider_namespace_and_path(monkeypatch):
     assert get_org(org["id"])["org_repo_key"] == "github:acme/team-path"
 
 
-# ===== GitHub 建仓权限预检（2026-11-19） =====
 
 def test_probe_github_classic_token_without_repo_scope(monkeypatch):
     from src.domains.mgmt.user import repo_manager
@@ -377,7 +359,6 @@ def test_probe_github_fine_grained_422_means_can_create(monkeypatch):
 
 
 def test_create_org_rejects_github_without_create_permission(monkeypatch):
-    """无建仓权限时创建组织直接 400，不落组织、不再异步失败。"""
     from fastapi import HTTPException
 
     import src.domains.mgmt.routes.orgs as orgs_route
@@ -400,7 +381,6 @@ def test_create_org_rejects_github_without_create_permission(monkeypatch):
 
 
 def test_github_create_repo_applies_custom_default_branch(monkeypatch):
-    """GitHub 建仓不支持 default_branch：必须先 auto_init 再改名并 PATCH 默认分支。"""
     from src.domains.mgmt.user import repo_manager
 
     calls = []
@@ -430,11 +410,6 @@ def test_github_create_repo_applies_custom_default_branch(monkeypatch):
 
 
 def test_create_org_writes_provision_fields_in_single_insert():
-    """回归 2026-11-23：选项列缺失时，旧实现「先建组织再 UPDATE」会留下半成品。
-
-    现在 provisioning 初始状态与仓库选项必须和 organization 行同一条 INSERT
-    写入；只要 create_org 成功，读回来的行就应带齐这些字段。
-    """
     from src.domains.mgmt.user.org_db import create_org, get_org
 
     org = create_org(
@@ -464,7 +439,6 @@ def test_create_org_writes_provision_fields_in_single_insert():
 
 
 def test_create_org_rejects_non_provision_extra_fields():
-    """extra_fields 只收 _PROVISION_FIELDS 白名单，防止调用方拼任意列名。"""
     from src.domains.mgmt.user.org_db import create_org
 
     with pytest.raises(ValueError, match="invalid organization create fields"):
@@ -475,11 +449,6 @@ def test_create_org_rejects_non_provision_extra_fields():
 
 
 def test_create_org_route_no_longer_needs_followup_update(monkeypatch):
-    """回归：POST /api/orgs 不得再依赖建组织后的 update_org_provision_fields。
-
-    旧链路在该调用上遇到 1054 就 500，且组织已经提交。把该函数打成会炸的哨兵，
-    接口仍应 200，并带上 provisioning 初始状态。
-    """
     from src.domains.mgmt.routes import orgs as orgs_route
 
     monkeypatch.setattr(orgs_route, "start_provision", lambda org_id: None)
@@ -505,7 +474,6 @@ def test_create_org_route_no_longer_needs_followup_update(monkeypatch):
 
 
 def test_org_repo_repair_migration_registered_with_post_check():
-    """防再犯的修复迁移必须存在，且带 post_check、注册在属主域 mgmt。"""
     from src.api import db_setup
 
     mig = next(m for m in db_setup._MIGRATIONS if m.version == "202611230012")
@@ -527,7 +495,6 @@ def test_org_repo_repair_is_idempotent_and_post_check_passes():
 
 
 def test_claim_retry_accepts_null_provision_status():
-    """半成品（provision_status NULL）也要能被 retry 的 CAS 认领。"""
     from src.domains.mgmt.user.org_db import create_org, claim_org_provision_retry, get_org
 
     org = create_org(name="Null Status Team", slug=SLUG + "-null-status", owner_id=UID)

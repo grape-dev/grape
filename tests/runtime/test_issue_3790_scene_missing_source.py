@@ -1,16 +1,3 @@
-"""Issue #3790 回归测试：场景未纳入 scene pool 的派发降级可观测化。
-
-覆盖：
-1. `get_scene_pool_engine_ids(source_out=)`：仓内未登记场景上抛 scene_missing，返回语义不变；
-2. 告警按 (repo_key, scene_id, agent_type) 窗口收敛：窗口内首条输出、后续计数抑制、窗口滚动汇总；
-3. `_scene_pool_gate` 把来源带给调用方（pool 路径），selector 路径来源恒空；
-4. `_resolve_pool_engine_source`：显式 scene_missing 不被「带 scene 上下文 → scene」覆盖；
-5. `_enqueue_pipeline_task` 把来源随 enqueue_task 落 agent_tasks.pool_engine_source；
-6. 事件 payload 回填 pool_engine_source / scene_id / repo_key / agent_type（事件中心可筛）；
-7. mgmt 写侧提示：`scene_pool_binding_warning` + `set_repo_scene` 告警但写入。
-
-测试风格对齐 tests/runtime/test_issue_541_template_scene_id.py（真实 sqlite 测试库）。
-"""
 import json
 import logging
 import os
@@ -19,9 +6,9 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.mgmt.user.db import add_managed_repo, get_repo_scene, set_repo_scene  # noqa: E402
-from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.mgmt.user.db import add_managed_repo, get_repo_scene, set_repo_scene
+from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache
 
 LOGGER_NAME = "devops-bot"
 
@@ -66,7 +53,6 @@ def _insert_event(repo_key: str) -> int:
 
 
 class TestEngineSelectSourceOut:
-    """1. 池解析上抛 scene_missing 来源（返回语义不变）。"""
 
     def test_missing_scene_reports_scene_missing(self):
         from src.domains.runtime.engine.engine_select import (
@@ -75,7 +61,6 @@ class TestEngineSelectSourceOut:
         ghost = _unique_name("ghost3790")
         src: dict = {}
         ret = get_scene_pool_engine_ids(ghost, "sre", repo_key=repo_key, source_out=src)
-        # 既有返回语义不变：仓内未登记 + 无绑定 → ""（不是 None）
         assert ret == ""
         assert src.get("pool_engine_source") == POOL_SOURCE_SCENE_MISSING
         assert POOL_SOURCE_SCENE_MISSING == "scene_missing"
@@ -93,7 +78,6 @@ class TestEngineSelectSourceOut:
             _cleanup(repo_key, [scene_id])
 
     def test_source_out_is_optional(self):
-        """既有调用点不传 source_out 时行为零变化（不抛、返回同值）。"""
         from src.domains.runtime.engine.engine_select import get_scene_pool_engine_ids
         repo_key = _repo_key()
         ghost = _unique_name("ghost3790")
@@ -101,7 +85,6 @@ class TestEngineSelectSourceOut:
 
 
 class TestSceneMissingAlertConvergence:
-    """2. 告警窗口收敛：连续派发不再一等一刷屏。"""
 
     def test_same_key_first_emits_then_suppresses(self, monkeypatch, caplog):
         import src.domains.runtime.engine.engine_select as es
@@ -120,7 +103,6 @@ class TestSceneMissingAlertConvergence:
         assert "pool_engine_source=scene_missing" in lines[0]
         assert "scene=scene-conv-a" in lines[0]
         assert "agent=sre" in lines[0]
-        # Loki 既有查询串保持可命中（口径统一）
         assert "get_scene_pool_engine_ids" in lines[0]
 
     def test_window_rollover_emits_summary_with_suppressed(self, monkeypatch, caplog):
@@ -132,7 +114,6 @@ class TestSceneMissingAlertConvergence:
             r1 = es._alert_scene_missing(*key)
             r2 = es._alert_scene_missing(*key)
             r3 = es._alert_scene_missing(*key)
-            # 窗口到期（把上次输出时间整体前移一个窗口）→ 下一条输出汇总 + 被抑制条数
             es._scene_missing_alert_state[key]["last_emit"] -= 300
             r4 = es._alert_scene_missing(*key)
         assert r1["emitted"] is True
@@ -156,7 +137,6 @@ class TestSceneMissingAlertConvergence:
 
 
 class TestScenePoolGatePropagation:
-    """3. 门禁把来源带给调用方；selector 路径来源恒空。"""
 
     def test_pool_payload_carries_scene_missing(self, monkeypatch):
         import src.domains.runtime.engine.engine_select as es
@@ -182,7 +162,6 @@ class TestScenePoolGatePropagation:
 
 
 class TestSourceNotOverwritten:
-    """4. 显式来源不被上下文推导覆盖。"""
 
     def test_explicit_scene_missing_wins_over_scene_context(self):
         import src.domains.runtime.pipeline.event_pipeline as ep
@@ -200,7 +179,6 @@ class TestSourceNotOverwritten:
 
 
 class TestEnqueuePersistsSource:
-    """5. 来源随 enqueue_task 落 agent_tasks.pool_engine_source。"""
 
     def test_enqueue_pipeline_task_passes_source(self, monkeypatch, tmp_path):
         import src.api.session_store as ss
@@ -247,7 +225,6 @@ class TestEnqueuePersistsSource:
         assert captured.get("pool_engine_source") == "scene_missing", \
             f"来源被改写：{captured.get('pool_engine_source')!r}"
 
-        # 事件 payload 同步回填（事件中心可筛）
         with db_lock:
             row = db.cursor().execute("SELECT payload FROM events WHERE seq=?", (seq,)).fetchone()
         payload = json.loads(row[0] or "{}")
@@ -260,7 +237,6 @@ class TestEnqueuePersistsSource:
 
 
 class TestEventPayloadMerge:
-    """6. merge_event_payload 幂等 + 非法 JSON 重建。"""
 
     def test_merge_is_idempotent_and_preserves_existing(self):
         from src.domains.runtime.event_store import merge_event_payload
@@ -286,7 +262,6 @@ class TestEventPayloadMerge:
 
 
 class TestMgmtBindingHint:
-    """7. 场景保存/建仓写侧提示（不阻断保存）。"""
 
     def test_binding_warning_for_unregistered_scene(self):
         from src.domains.mgmt.pipeline_config import scene_pool_binding_warning
@@ -334,7 +309,6 @@ class TestMgmtBindingHint:
 
 
 class TestAlertWindowEnvRobustness:
-    """8. 告警窗口 env 解析健壮性（审查 R1）：非法/越界绝不炸导入期。"""
 
     def test_default_when_unset_or_empty(self, monkeypatch):
         import src.domains.runtime.engine.engine_select as es
@@ -360,7 +334,6 @@ class TestAlertWindowEnvRobustness:
         assert es._scene_missing_alert_window_seconds("86400") == 86400
 
     def test_bad_env_does_not_break_module_import(self, monkeypatch):
-        """导入期不得抛异常：非法 env 下重新加载 engine_select 仍可用。"""
         import importlib
         import src.domains.runtime.engine.engine_select as es
         monkeypatch.setenv("SCENE_MISSING_ALERT_WINDOW", "5m")
@@ -374,7 +347,6 @@ class TestAlertWindowEnvRobustness:
 
 
 class TestFailedTaskRecordsSource:
-    """9. 失败快照落 pool_engine_source（审查 R1）：scene_missing 行可按来源筛选。"""
 
     def _patch_failed_task_deps(self, monkeypatch, tmp_path):
         import src.api.session_store as ss
@@ -408,7 +380,6 @@ class TestFailedTaskRecordsSource:
             _cleanup(repo_key, [])
 
     def test_failed_row_default_source_stays_empty(self, monkeypatch, tmp_path):
-        """未传来源时保持历史空串语义（不改既有失败快照口径）。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         repo_key = _repo_key()
         seq = _insert_event(repo_key)
@@ -426,7 +397,6 @@ class TestFailedTaskRecordsSource:
 
 
 class TestA2ABroadcastSourcePropagation:
-    """10. A2A 直派链路透传门禁来源（审查 R1：a2a_dispatch 广播分支）。"""
 
     def test_broadcast_enqueue_carries_scene_missing(self, monkeypatch):
         import src.domains.runtime.a2a_dispatch as ad
@@ -470,7 +440,6 @@ class TestA2ABroadcastSourcePropagation:
 
 
 class TestPipelineExecutorSourcePropagation:
-    """11. 事件驱动 A2A 入队透传门禁来源（审查 R1：pipeline_executor 插件分支）。"""
 
     def test_plugin_enqueue_carries_scene_missing(self, monkeypatch):
         import src.api.pipeline_executor as px
@@ -507,7 +476,6 @@ class TestPipelineExecutorSourcePropagation:
             f"pipeline_executor 入队丢弃了门禁来源：{captured!r}"
 
     def test_gate_exception_falls_back_to_plain_pool(self, monkeypatch):
-        """门禁异常 fail-open：回落既有池解析（来源空、广播语义不变）。"""
         import src.api.pipeline_executor as px
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.pipeline.event_pipeline as ep
@@ -542,7 +510,6 @@ class TestPipelineExecutorSourcePropagation:
 
 
 class TestPrMergedSreRetrySource:
-    """12. 重派链路来源收敛（审查 R1）：不再硬编码 scene。"""
 
     def test_pick_ready_engine_records_pool_source(self, monkeypatch):
         import src.domains.runtime.engine.engine_select as es
@@ -606,7 +573,6 @@ class TestPrMergedSreRetrySource:
 
 
 class TestA2ANonBroadcastSourcePropagation:
-    """13. A2A 非广播三分支来源闭环（复审 R1'：direct / remote / None）。"""
 
     def _force_legacy(self, monkeypatch):
         import src.api.event_bus as event_bus

@@ -1,11 +1,3 @@
-"""Issue #7003：路由自构造 ``HTTPException(5xx)`` 必落一条可诊断 ERROR。
-
-保障的不变量：``status_code >= 500`` 经 ``http_exception_handler`` 统一落一条
-``log_api_error`` ERROR（沿 ``__cause__``/``__context__`` 记录原始异常），同一 500
-只落这一条；5xx 响应体为通用文案、不回吐异常原文；4xx 不落 ERROR；flat
-envelope 500 信封形状不变。装配链沿用 #4248 写法：``build_app`` 注册 →
-入口再 ``install_exception_handlers``。
-"""
 import logging
 
 import pytest
@@ -36,7 +28,6 @@ def _api_error_messages(caplog):
 
 
 def test_http_500_error_log_carries_cause_and_generic_body(caplog):
-    """500 落一条四项字段 ERROR（含 cause），响应体不回吐异常原文。"""
     def _raise():
         try:
             raise ValueError("boom-internal")
@@ -68,7 +59,6 @@ def test_http_500_error_log_carries_cause_and_generic_body(caplog):
 
 
 def test_http_500_logs_single_error_record(caplog):
-    """同一 500 只落一条 ERROR（日志唯一出口 = 处理器，路由不再自行落盘）。"""
     def _raise():
         try:
             raise RuntimeError("root-cause")
@@ -85,7 +75,6 @@ def test_http_500_logs_single_error_record(caplog):
 
 
 def test_http_4xx_no_error_log(caplog):
-    """4xx 保持不落 ERROR（原行为零回归）。"""
     def _raise():
         raise HTTPException(status_code=404, detail={"code": 404, "message": "不存在"})
 
@@ -99,7 +88,6 @@ def test_http_4xx_no_error_log(caplog):
 
 
 def test_flat_envelope_500_shape_unchanged_but_logged(caplog):
-    """#4811 flat envelope：500 信封形状不变（顶层 + detail 副本），但仍落 ERROR。"""
     def _raise():
         exc = HTTPException(status_code=500, detail={
             "code": 500, "reason_code": "internal", "retryable": False,
@@ -125,7 +113,6 @@ def test_flat_envelope_500_shape_unchanged_but_logged(caplog):
 
 @pytest.fixture()
 def webhook_app(monkeypatch):
-    """run_webhook 自有 Exception 处理器（不进 install_exception_handlers）。"""
     import src.api.db_setup as db_setup
     import src.kernel.config as cfg
 
@@ -141,7 +128,6 @@ def webhook_app(monkeypatch):
 
 
 def test_run_webhook_500_generic_body_and_error_log(caplog, webhook_app):
-    """run_webhook 500：通用文案 + 同一形状 ERROR，不回吐 str(exc)。"""
     with caplog.at_level(logging.DEBUG, logger=_LOG):
         resp = TestClient(webhook_app, raise_server_exceptions=False).get("/issue7003-boom")
 

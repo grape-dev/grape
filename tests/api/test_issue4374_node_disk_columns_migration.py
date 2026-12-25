@@ -1,9 +1,3 @@
-"""Issue #4374：节点磁盘容量 6 列必须走注册式迁移（存量库也要补齐）。
-
-``runtime_credentials`` 的指标列曾被写进已冻结的 legacy 轨道；已盖 legacy-stamp
-的存量库启动时不跑老轨 → 新列永不创建，而心跳 UPDATE 把它们写进 SET 列表 →
-每条心跳 1054 Unknown column，心跳与磁盘水位全断（与 #3731/#3773 同形）。
-"""
 import sqlite3
 
 import pytest
@@ -82,7 +76,6 @@ def test_stamped_db_gets_nullable_columns_and_is_stamped(stamped_db):
     assert _stamped(stamped_db) == 1
     row = stamped_db.execute(
         f"SELECT {', '.join(COLUMNS)} FROM {TABLE}").fetchone()
-    # 容量列必须可空：NULL = 本轮未上报，不能被默认 0 顶成「0 字节可用」
     assert row[0] is None and row[1] is None and row[2] is None and row[3] is None
     assert row[4] is None
     assert (row[5] or "") == ""

@@ -1,4 +1,3 @@
-"""微信入站翻译测试（Issue #1728 M1/M2）——真实帧形态 fixture。"""
 from src.domains.runtime.im.adapters.wechat.inbound import (
     VOICE_NO_TRANSCRIPT,
     dedup_key,

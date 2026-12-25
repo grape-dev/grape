@@ -1,22 +1,11 @@
-"""Issue #544 L2：/api/a2a 幂等键——重复请求返回已有事件，不创建新事件。
-
-覆盖（见 docs/issue-544/plan.md L2）：
-- 同键两次 POST → 第二次返回 `idempotent: true` + 原 seq，events 只多一条；
-- 键放 payload.idempotency_key 同样生效（body 顶层优先）；
-- 不同键 → 各自建事件；
-- 非法键（ charset/长度）→ 400；
-- 无键请求不受影响（现状回归）。
-
-测试 seam：`/api/a2a` HTTP 响应 + events 表行数（公开行为）。
-"""
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 
 class TestA2AIdempotency:
@@ -114,7 +103,6 @@ class TestA2AIdempotency:
         self._clean()
         self._seed()
         client = TestClient(app)
-        # 不同键（配合不同 issue，避开既有的同 issue+agent 运行中去重）
         r1 = self._post(client, self._body(key="k1", issue_number="5"))
         r2 = self._post(client, self._body(key="k2", issue_number="6"))
         assert r1.json()["seq"] > 0 and r2.json()["seq"] > 0
@@ -127,7 +115,6 @@ class TestA2AIdempotency:
         self._clean()
         self._seed()
         client = TestClient(app)
-        # 空串/缺省视为"未携带键"（放行），仅非法非空键 400
         for bad in ("x" * 129, "bad key!", "键值"):
             r = self._post(client, self._body(key=bad))
             assert r.status_code == 400, (bad, r.status_code, r.text)
@@ -143,11 +130,6 @@ class TestA2AIdempotency:
         assert "idempotent" not in r.json()
 
     def test_idempotent_lookup_requires_auth(self):
-        """审查修正①：幂等早退必须在鉴权之后。
-
-        仓库带 bot token（_authorize_a2a 严格校验）时，未认证调用方即使携带
-        已存在的幂等键也不得换取已有事件的 seq/status/issue_id（防探测泄露）。
-        """
         from fastapi.testclient import TestClient
         from src.api.main import app
         from src.domains.runtime.event_store import append_event
@@ -165,13 +147,10 @@ class TestA2AIdempotency:
         assert seq > 0
         client = TestClient(app)
         body = self._body(key="task-auth:qa")
-        # 无凭据（无 Authorization/X-Bot-Token 头）→ 必须 403，不得 200 幂等命中
         r = client.post("/api/a2a", json=body)
         assert r.status_code == 403, (r.status_code, r.text)
-        # 错误 token 同样 403
         r_bad = client.post("/api/a2a", json=body, headers={"X-Bot-Token": "wrong-tok"})
         assert r_bad.status_code == 403, (r_bad.status_code, r_bad.text)
-        # 正确 bot token → 200 幂等命中返回已有事件
         r_ok = client.post("/api/a2a", json=body, headers={"X-Bot-Token": "tok-544"})
         assert r_ok.status_code == 200, (r_ok.status_code, r_ok.text)
         j = r_ok.json()

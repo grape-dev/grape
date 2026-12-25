@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Tests for scripts/check_preview.py (deterministic gate, no network)."""
 import json
 import os
 import sys
@@ -9,7 +7,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
-import check_preview as cp  # noqa: E402
+import check_preview as cp
 
 
 GOOD = {

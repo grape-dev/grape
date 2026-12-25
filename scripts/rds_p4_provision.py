@@ -1,22 +1,4 @@
 #!/usr/bin/env python3
-"""P4/P5 彩排：三台**独立数据库服务**（跨两个节点）上的分域落库与验收。
-
-拓扑（默认）：
-  mgmt     → 本机 mysqld 3311（socket /tmp/mysql-mgmt.sock）
-  insight  → 本机 mysqld 3312（socket /tmp/mysql-insight.sock）
-  runtime  → 兄弟节点 <remote-host>:3306（MariaDB 10.11）
-
-每个实例只建一个域库 + 一个"只授本库"的应用账号；数据来自参照库（默认 127.0.0.1，可用 --source-host 指定）
-的**基表**（视图一律不复制——独立实例后不可能存在跨域视图）。
-
-幂等：重复执行会 DROP/CREATE 域库并重新灌数据；不改参照库。
-输出：`~/.grape-rds-stage.env`（0600）写入 GRAPE_DSN_* + P4 拓扑说明，供冒烟/验收复用。
-
-用法：
-  python3 scripts/rds_p4_provision.py --source-host <h> --source-user root --source-password *** \
-      --remote-host <remote-host> --remote-user rds_admin --remote-password ***
-  --skip-load   只重建账号/库，不灌数据（快速重跑验收）
-"""
 from __future__ import annotations
 
 import argparse
@@ -55,14 +37,13 @@ def connect(t: Target):
 
 def q(conn, sql, args=None):
     with conn.cursor() as c:
-        # 无参数时不能传空元组：SQL 里含 MySQL 账号 host 的 '%'，会被当成格式符
         if args:
             c.execute(sql, args)
         else:
             c.execute(sql)
         try:
             return c.fetchall()
-        except Exception:  # noqa: BLE001 - DDL 无结果集
+        except Exception:
             return []
 
 
@@ -97,8 +78,6 @@ def dump_load(src_host: str, src_user: str, src_pwd: str, src_db: str, tgt: Targ
     dump = subprocess.run(args, env=env, capture_output=True)
     if dump.returncode != 0:
         raise RuntimeError(f"mysqldump {src_db}: {dump.stderr.decode()[:300]}")
-    # 灌数据属迁移动作：用迁移/管理账号（方案 G1：迁移账号只在迁移期使用）；
-    # 应用账号只授 DML，正好用来证明"搬完后应用账号不需要 DDL"。
     if tgt.socket:
         load_env = dict(os.environ)
         load_args = ["mysql", "-S", tgt.socket, f"-u{tgt.admin_user}", tgt_db]
@@ -136,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
                           admin_user=args.remote_user, admin_password=args.remote_password),
     }
     src = None
-    import pymysql  # noqa: F401 - 早失败好过中途失败
+    import pymysql
 
     env_lines, problems = [], []
     src = pymysql.connect(host=args.source_host, user=args.source_user,
@@ -149,7 +128,6 @@ def main(argv: list[str] | None = None) -> int:
         q(admin, f"DROP DATABASE IF EXISTS `{stage_db}`")
         q(admin, f"CREATE DATABASE `{stage_db}` DEFAULT CHARACTER SET utf8mb4")
         q(admin, "DROP USER IF EXISTS %s@'%%'", (app_user,))
-        # 口令内联：由本脚本生成（Aa1!+urlsafe，满足 validate_password 常见策略）
         q(admin, f"CREATE USER '{app_user}'@'%' IDENTIFIED BY '{app_pwd}'")
         q(admin, f"GRANT SELECT,INSERT,UPDATE,DELETE ON `{stage_db}`.* TO '{app_user}'@'%'")
         q(admin, "FLUSH PRIVILEGES")
@@ -186,8 +164,6 @@ def main(argv: list[str] | None = None) -> int:
         admin.close()
     src.close()
 
-    # 三库拓扑必须开 lib 开关：否则 db_registry.uses_own_dsn() 恒为 False，
-    # 所有「任意拓扑」原语会回落进程库（mgmt 库）→ 查 runtime/insight 表全 1146。
     env_lines.append("GRAPE_DOMAIN_LIB=1")
     ENV_OUT.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
     ENV_OUT.chmod(0o600)

@@ -1,11 +1,3 @@
-"""Issue #3580 PR #1868 复审修复的回归用例。
-
-覆盖四项修复：
-1. GitLab webhook 密钥：必须使用共享密钥，禁止回落 api_token（凭据外泄 + 投递全 404）；
-2. gitlab_v4 家族强制路径 B（随机密钥），即使配置了全局 bot token；
-3. remove_gitlab_webhook 上游 404 幂等；
-4. _run_git 累加调用方已有 GIT_CONFIG_*，不覆盖。
-"""
 import json
 
 import pytest
@@ -40,11 +32,6 @@ def test_gitlab_webhook_secret_required(monkeypatch):
 
 
 def test_gitlab_family_forces_secret_path(monkeypatch):
-    """gitlab_v4 的 webhook 必须走路径 B（随机密钥），但 bot_token 不再被丢弃。
-
-    2026-11-23：原实现用「bot_token 置空」来表达路径 B，连带关掉了「邀请 bot
-    协作者 / bot 回帖凭据」。改为显式 webhook_path_b 后，两者互不影响。
-    """
     import src.domains.mgmt.user.db as _udb
     monkeypatch.setattr(_udb, "get_global_bot_token_for", lambda provider: "global-bot-token")
     cfg = rm.get_hosting_provider_config("gitlab")
@@ -88,8 +75,8 @@ def test_run_git_accumulates_git_config(monkeypatch):
     repogit._run_git(["--version"], token="t0ken", timeout=5, ca_bundle="/etc/ca.pem")
 
     env = captured["env"]
-    assert env["GIT_CONFIG_KEY_0"] == "user.name"          # 既有项保留
-    assert env["GIT_CONFIG_COUNT"] == "4"                  # 1 + 3（auth/CA/followRedirects）
+    assert env["GIT_CONFIG_KEY_0"] == "user.name"
+    assert env["GIT_CONFIG_COUNT"] == "4"
     pairs = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"]
              for i in range(int(env["GIT_CONFIG_COUNT"]))}
     assert pairs["http.sslCAInfo"] == "/etc/ca.pem"
@@ -97,10 +84,6 @@ def test_run_git_accumulates_git_config(monkeypatch):
     assert any(k.lower() == "http.extraheader" for k in pairs)
     assert "t0ken" not in " ".join(captured["cmd"])
 
-# ===== Issue #3580 复审（MySQL 独有 P0）：收件箱 last_error 的默认值 =====
-# 三个断言分别锁住：新装库 DDL 可空、入队语句显式写该列、存量库有收敛迁移。
-# SQLite 对 `TEXT NOT NULL DEFAULT ''` 完全合法，所以整族缺陷只有 MySQL 严格模式
-# 才现形（实测 1364 → 通用 webhook 每次 500），必须靠静态锁 + 真库演练双保险。
 
 def test_webhook_inbox_ddl_last_error_nullable():
     from src.domains.runtime import schema_ddl
@@ -125,8 +108,6 @@ def test_webhook_inbox_last_error_migration_registered():
 
     by_version = {m.version: m.name for m in ds._MIGRATIONS}
     assert by_version.get("202611200004") == "webhook-inbox-last-error-nullable"
-    # 部署线已占用 202611200002/202611200003（ca_bundle / create-webhook-inbox-table），
-    # 本迁移必须另占号，否则按号跳过 = 列永远收敛不了
     assert by_version.get("202611200002") != "webhook-inbox-last-error-nullable"
     assert by_version.get("202611200003") != "webhook-inbox-last-error-nullable"
     names = [m.name for m in ds._MIGRATIONS]
@@ -134,7 +115,6 @@ def test_webhook_inbox_last_error_migration_registered():
 
 
 def test_webhook_inbox_last_error_migration_sqlite_idempotent(monkeypatch):
-    """SQLite 侧：建表后连跑两次零异常（早退分支），且入队仍可省略该列。"""
     import sqlite3
 
     import src.api.db_setup as ds
@@ -150,7 +130,7 @@ def test_webhook_inbox_last_error_migration_sqlite_idempotent(monkeypatch):
     monkeypatch.setattr("src.kernel.session_manager.db", conn, raising=False)
 
     ds._fn_webhook_inbox_last_error_nullable()
-    ds._fn_webhook_inbox_last_error_nullable()   # 幂等：二次调用无副作用
+    ds._fn_webhook_inbox_last_error_nullable()
 
     cols = {r[1]: r for r in conn.execute("PRAGMA table_info(grape_t_webhook_inbox)")}
     assert "last_error" in cols

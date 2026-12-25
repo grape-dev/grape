@@ -1,10 +1,3 @@
-"""仓库网页地址派生（平台卡驱动的单一入口）。
-
-背景：组织下派/仓库地图此前各自维护 provider→host 字典并回落 gitcode.com。
-自建 GitLab/GitHub、gitee 或新平台会拼出错误域名；GitLab 的 issue/文件路径还带
-`/-/` 段。统一改为读取平台卡的 `host` 与 `dialect`，无卡时返回空串而不是
-静默落到 gitcode（错误链接比无链接更难排查）。
-"""
 from __future__ import annotations
 
 from urllib.parse import quote
@@ -23,7 +16,7 @@ def _platform_card(provider: str):
         from src.domains.runtime.public import get_platform_card
 
         return get_platform_card(str(provider or "").lower())
-    except Exception:  # noqa: BLE001 - 链接派生失败不阻断业务
+    except Exception:
         return None
 
 
@@ -43,7 +36,6 @@ def _scheme(provider: str) -> str:
 
 
 def repo_url(repo_key: str) -> str:
-    """仓库根网页地址；无平台卡/参数不完整返回空串。"""
     provider, owner, name = parse_repo_key(str(repo_key or ""))
     host = _host(provider)
     if not (host and owner and name):
@@ -52,13 +44,11 @@ def repo_url(repo_key: str) -> str:
 
 
 def issue_path_segment(repo_key: str) -> str:
-    """Issue 路径段：复用 kernel 单一真源（GitLab `-/issues`，其余 `issues`）。"""
     provider, _owner, _name = parse_repo_key(str(repo_key or ""))
     return _kernel_issue_path_segment(provider)
 
 
 def issue_url(repo_key: str, issue_number) -> str:
-    """Issue 浏览器地址；无平台卡/参数不完整返回空串。"""
     provider, owner, name = parse_repo_key(str(repo_key or ""))
     host = _host(provider)
     ident = native_issue_number(issue_number)
@@ -69,12 +59,10 @@ def issue_url(repo_key: str, issue_number) -> str:
 
 
 def pr_path_segment(provider: str) -> str:
-    """PR/MR 网页路径段：复用 kernel 单一真源（卡能力位 + 方言缺省）。"""
     return _kernel_pr_path_segment(str(provider or ""))
 
 
 def pr_url(repo_key: str, pr_number) -> str:
-    """PR/MR 浏览器地址（平台差异集中在此，不写死在收口/评论里）。"""
     provider, owner, name = parse_repo_key(str(repo_key or ""))
     host = _host(provider)
     try:
@@ -88,7 +76,6 @@ def pr_url(repo_key: str, pr_number) -> str:
 
 
 def file_url(repo_key: str, path: str, ref: str = "") -> str:
-    """仓库文件浏览器地址；无平台卡/参数不完整返回空串。"""
     provider, owner, name = parse_repo_key(str(repo_key or ""))
     host = _host(provider)
     rel = str(path or "").strip().lstrip("/")

@@ -1,21 +1,3 @@
-"""Issue #404（重做版）：需求中心事前拦截——场景引擎全灭提示。
-
-用户思路：不做事后告警/重派链路，在创建需求的场景下拉框里直接提示
-「场景绑定的引擎全部离线」，引导用户去换绑。
-
-Issue #501 迁移：探测从 /scenes/with-pipeline（N 场景 × M 节点，拉取即全量预探测）
-移到按需接口 GET /scenes/{scene_id}/engine-status（用户选中场景时 1 × M）。
-探测语义与原 with-pipeline 内联版完全一致，本用例集改为锚定新接口。
-
-验收：
-1. /scenes/{scene_id}/engine-status 对引擎全灭的场景返回 all_offline=True + offline_nodes
-2. 部分离线（非全部）不在 offline_nodes 里（只有该节点全灭才标记）
-3. 无引擎绑定的节点不参与判定
-4. enabled=False 的节点跳过
-5. 校验异常降级为不标记（不挡创建入口）
-6. Issue #3396：SRE 空绑定特例已删除（空绑定 = 广播模式）→ sre_unbound 恒 False
-7. 场景不存在 → all_offline=False（不拦创建入口）
-"""
 import os
 import sys
 
@@ -25,12 +7,6 @@ REPO = "gitcode:foo/bar"
 
 
 def _patch_scenes_module(monkeypatch, cfgs, pool_results):
-    """patch get_pipeline_config / engine_select 判定函数。
-
-    get_scenes / get_pipeline_config 在路由函数体内 import，须 patch 源模块
-    src.domains.mgmt.pipeline_config；engine_select 判定函数同样在函数体内 import，
-    patch src.domains.runtime.engine.engine_select。
-    """
     import src.domains.mgmt.pipeline_config as pc
     import src.domains.runtime.engine.engine_select as es
 
@@ -54,7 +30,6 @@ def _scene(sid, nodes):
 
 
 def test_partial_offline_node_not_flagged_when_pool_ok(monkeypatch):
-    """节点 pool 有健康引擎（返回 JSON 串）→ 不进 offline_nodes。"""
     scene_list = [{
         "id": "scene_ok", "name": "ok", "display_name": "ok",
         "description": "", "work_branch": "main", "created_by": "",
@@ -71,7 +46,6 @@ def test_partial_offline_node_not_flagged_when_pool_ok(monkeypatch):
 
 
 def test_no_engine_binding_node_skipped(monkeypatch):
-    """无 engine_runtime_ids 的节点（全量广播语义）不参与判定。"""
     scene_list = [{
         "id": "scene_nb", "name": "nb", "display_name": "nb",
         "description": "", "work_branch": "main", "created_by": "",
@@ -87,7 +61,6 @@ def test_no_engine_binding_node_skipped(monkeypatch):
 
 
 def test_disabled_node_skipped(monkeypatch):
-    """enabled=False 的节点跳过校验。"""
     scene_list = [{
         "id": "scene_dis", "name": "dis", "display_name": "dis",
         "description": "", "work_branch": "main", "created_by": "",
@@ -104,16 +77,12 @@ def test_disabled_node_skipped(monkeypatch):
 
 
 def test_sre_unbound_flagged(monkeypatch):
-    """Issue #3396：SRE 空绑定特例已删除——未绑定的 SRE 节点 = 广播模式，
-    不再标记 sre_unbound / all_offline（字段保留恒 False 仅作 API 兼容）。"""
     scene_list = [{
         "id": "scene_sre", "name": "sre", "display_name": "sre",
         "description": "", "work_branch": "main", "created_by": "",
         "scene_type": "standard", "pr_subscription_enabled": 0, "linked_repos": [],
         "nodes": [
-            # SRE 空绑定：无 engine_runtime_ids（Issue #3396 后 = 广播模式，非告警）
             {"tag": "sre", "skill": "s3"},
-            # coding 正常
             {"tag": "coding", "skill": "s1", "engine_runtime_ids": [1]},
         ],
     }]
@@ -124,11 +93,10 @@ def test_sre_unbound_flagged(monkeypatch):
     s = res["scenes"][0]
     assert s["sre_unbound"] is False
     assert s["all_offline"] is False
-    assert s["offline_nodes"] == []  # coding 健康，不在离线列表
+    assert s["offline_nodes"] == []
 
 
 def test_pool_check_exception_degrades(monkeypatch):
-    """判定函数抛异常 → 降级为不标记，不挡创建入口。"""
     scene_list = [{
         "id": "scene_err", "name": "err", "display_name": "err",
         "description": "", "work_branch": "main", "created_by": "",

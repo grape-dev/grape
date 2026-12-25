@@ -1,12 +1,3 @@
-"""Issue-45 M1：OpenAPI 对外暴露 + 对外安全路由契约测试.
-
-覆盖：
-- /docs /redoc /openapi.json 可访问
-- 契约版本 2.1.0 + 三通道 securitySchemes
-- 仅对外安全路由进契约（16 个端点），管理类/会话认证路由被过滤
-- 每 operation 有 operation_id / summary / security
-- 三通道认证调实际对外端点（JWT / api_key / session_token）
-"""
 
 import os
 
@@ -37,15 +28,11 @@ from src.domains.mgmt.auth import grape_account_db
 
 client = TestClient(app)
 
-# 预期进契约的对外端点（M1.4/M3 显式 operation_id）
 EXPECTED_PUBLIC = {
     "settings_system_llm_status": ("get", "/api/settings/llm-credentials/system-status"),
     "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     "scenes_custom_env_detect": ("post", "/api/scenes/{scene_id}/custom-env/detect"),
     "scenes_custom_env_detect_job": ("get", "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}"),
-    # r4 契约登记完整化：入列白名单依赖链（get_current_user_or_api_key 系）的新端点。
-    # 其中 im_* 六条为 weekly-10 IM 引擎合入后即已在 schema 中（基线自带登记缺口，
-    # 此处一并补齐锁死）；其余为多平台解耦 r3/r4 新增对外端点。
     "im_engine_status_api_im_status_get": ("get", "/api/im/status"),
     "im_installations_api_im_installations_get": ("get", "/api/im/installations"),
     "im_channel_health_api_im_channels_health_get": ("get", "/api/im/channels/health"),
@@ -76,7 +63,6 @@ EXPECTED_PUBLIC = {
     "issues_reactivate": ("post", "/api/issues/{issue_id}/reactivate"),
     "runtime_takeover_context": ("get", "/api/runtime/issues/takeover-context"),
     "runtime_task_detail": ("get", "/api/runtime/tasks/{task_id}/detail"),
-    # Issue #6859：逐 (repo, PR) 审查锚点读写
     "runtime_pr_review_anchor_get": ("get", "/api/runtime/pr-review-anchor"),
     "runtime_pr_review_anchor_put": ("put", "/api/runtime/pr-review-anchor"),
     "a2a_handoff": ("post", "/api/a2a"),
@@ -84,9 +70,6 @@ EXPECTED_PUBLIC = {
     "a2a_supersede": ("post", "/api/a2a/supersede"),
     "a2a_cancel": ("post", "/api/a2a/cancel"),
     "a2a_base_sha_resolve": ("post", "/api/a2a/base-sha/resolve"),
-    # [基线漂移修复 2026-11-16] arch-weekly-11 基线新增的对外端点（takeover 会话/
-    # IM 出站回执/平台账号绑定链接）——基线加端点时未同步本表，E2E E-07 复跑实红
-    # （origin/arch-weekly-11 同样红，非移植引入）。补录对齐 live OpenAPI。
     "takeover_list": ("get", "/api/takeover/sessions"),
     "takeover_start": ("post", "/api/takeover/sessions"),
     "takeover_get": ("get", "/api/takeover/sessions/{session_id}"),
@@ -97,12 +80,10 @@ EXPECTED_PUBLIC = {
     "takeover_request_finish": ("post", "/api/takeover/sessions/{session_id}/request-finish"),
     "im_outbound_api_im_outbound_get": ("get", "/api/im/outbound"),
     "im_outbound_retry_api_im_outbound__out_track_id__retry_post": ("post", "/api/im/outbound/{out_track_id}/retry"),
-    # Issue #3580：平台 PAT 连接与建仓空间清单（前端"平台凭据/一键创建"直接调用）
     "repos_connection_get": ("get", "/api/repos/{provider}/connection"),
     "repos_connection_put": ("put", "/api/repos/{provider}/connection"),
     "repos_connection_delete": ("delete", "/api/repos/{provider}/connection"),
     "repos_create_targets": ("get", "/api/repos/create-targets"),
-    # [契约登记补齐] 本轮报告指出 10 条实现已有 operationId/summary/security 但未登记
     "settings_agent_runtime_desired_plugins_put": ("put", "/api/settings/agent-runtimes/{rid}/desired-plugins"),
     "plugins_install_requests_list": ("get", "/api/plugins/install-requests"),
     "plugins_install_requests_create": ("post", "/api/plugins/install-requests"),
@@ -114,13 +95,9 @@ EXPECTED_PUBLIC = {
     "track_device_token": ("post", "/api/track/device-token"),
     "version_gate_get": ("get", "/api/version-gate"),
     "auth_platform_links": ("get", "/api/auth/platform-links"),
-    # [基址刷新 2026-11-25] weekly-mys 新增只读 /api/engines/meta（descriptor 派生），
-    # 实现已带 operation_id/summary/security，但契约副本与清单未同步，重生成后补录。
     "engines_meta": ("get", "/api/engines/meta"),
     "serve_chat_file": ("get", "/api/chat/file/{conv_id}/{filename}"),
-    # 误完成回退端点（arch-weekly-11 新增，实现已带 operation_id/summary/security）
     "issues_reopen": ("post", "/api/issues/{issue_id}/reopen"),
-    # [rebase 2026-11-12] uuid+沙箱+#1208 线新增对外端点（42 个：沙箱管理/凭据/LLM 凭据/绑定/selector 预览）
     "external_api_audit_query": ("get", "/admin/sandbox/external-api-audit/{task_id}"),
     "runtime_cloud_sandbox_kill": ("delete", "/api/runtime/cloud-sandboxes/{sandbox_id}"),
     "runtime_cloud_sandboxes": ("get", "/api/runtime/cloud-sandboxes"),
@@ -169,7 +146,6 @@ EXPECTED_PUBLIC = {
     "agents_detail": ("get", "/api/agents/{name}/{owner}/{repo}"),
     "agents_update": ("put", "/api/agents/{name}/{owner}/{repo}"),
     "auth_beta_eligibility": ("get", "/api/auth/beta-eligibility"),
-    # A2：/api/authz/* 用户面权限配置端点纳入对外契约（与 mgmt 进程同一份路由）。
     "authz_api_tokens": ("get", "/api/authz/api-tokens"),
     "authz_repos": ("get", "/api/authz/repos"),
     "authz_subject_upsert": ("post", "/api/authz/subjects/upsert"),
@@ -193,8 +169,6 @@ EXPECTED_PUBLIC = {
     "authz_org_default_put": ("put", "/api/authz/org-default"),
     "authz_effective": ("get", "/api/authz/effective"),
     "authz_decisions": ("get", "/api/authz/decisions"),
-    # [基址刷新 2026-12-16] beta-apply 身份预填只读端点（实现已带 operation_id/
-    # summary/security，基线重定时同步纳入）——补录以对齐 live OpenAPI，消除登记缺口。
     "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
     "auth_logout": ("post", "/api/auth/logout"),
     "auth_profile": ("get", "/api/auth/profile"),
@@ -351,7 +325,6 @@ EXPECTED_PUBLIC = {
     "obs_alert_rule_threshold": ("post", "/api/obs/alerts/rules/{rule_id}/threshold"),
     "obs_alert_rule_toggle": ("post", "/api/obs/alerts/rules/{rule_id}/toggle"),
     "obs_alert_silence": ("post", "/api/obs/alerts/{event_id}/silence"),
-    # Issue #4888：沙箱资源/建箱观测端点（同期补齐登记缺口）
     "obs_sandbox_resource": ("get", "/api/obs/sandbox-resource"),
     "obs_sandbox_setup": ("get", "/api/obs/sandbox-setup"),
     "obs_alert_test_notify": ("post", "/api/obs/alerts/test-notify"),
@@ -366,10 +339,8 @@ EXPECTED_PUBLIC = {
     "obs_incident_issue_register": ("post", "/api/obs/incident-issue"),
     "obs_pr_family": ("get", "/api/obs/pr-family"),
     "obs_pr_family_recurrence": ("get", "/api/obs/pr-family/recurrence"),
-    # Issue #4471：排队体检（等待任务四时刻时间线 + 空闲引擎）
     "obs_queue_triage": ("get", "/api/obs/queue-triage"),
     "obs_runtime_history": ("get", "/api/obs/runtimes/history"),
-    # Issue #4449：云沙箱建箱失败/重试按 reason × provider 维度查询
     "obs_slo_detail": ("get", "/api/obs/slo/{slo_id}"),
     "obs_slo_list": ("get", "/api/obs/slo"),
     "obs_tokens_engines": ("get", "/api/obs/tokens/engines"),
@@ -414,15 +385,12 @@ EXPECTED_PUBLIC = {
     "project_templates_list": ("get", "/api/project-templates"),
     "repos_bot_token_get": ("get", "/api/repos/bot-token/{owner}/{repo_name}"),
     "repos_bot_token_set": ("put", "/api/repos/bot-token"),
-    # Issue #3427: 显式绑定接口（写入即校验）
     "repos_bot_token_bind": ("put", "/api/repos/{owner}/{repo_name}/bot-token"),
-    # Issue #6425: 半截托管补绑托管人（缺推送凭据修复入口）
     "repos_check_name": ("get", "/api/repos/check-name"),
     "repos_create": ("post", "/api/repos/create"),
     "repos_deploy_url": ("get", "/api/repos/deploy-url/{owner}/{repo_name}"),
     "repos_deploy_url_set": ("put", "/api/repos/deploy-url"),
     "repos_host_failure": ("get", "/api/repos/{owner}/{repo}/host-failure"),
-    # Issue #4962：项目关注（PUT 关注 / DELETE 取消，幂等 set）
     "repos_favorite_add": ("put", "/api/repos/favorite"),
     "repos_favorite_remove": ("delete", "/api/repos/favorite"),
     "repos_git_credential": ("get", "/api/repos/{owner}/{repo}/git-credential"),
@@ -434,7 +402,6 @@ EXPECTED_PUBLIC = {
     "repos_project_info": ("get", "/api/repos/{owner}/{repo}/project-info"),
     "repos_remove": ("post", "/api/repos/remove"),
     "repos_repair_host": ("post", "/api/repos/{owner}/{repo}/repair-host"),
-    # Issue #3759：孤儿仓库卡的 VCS 熔断运维入口（清除 vcs_missing 台账）
     "repos_vcs_health_reset": ("post", "/api/repos/{owner}/{repo}/vcs-health/reset"),
     "repos_scene_recommend_config_get": ("get", "/api/repos/{owner}/{repo}/scene-recommend-config"),
     "repos_scene_recommend_config_set": ("put", "/api/repos/{owner}/{repo}/scene-recommend-config"),
@@ -442,7 +409,6 @@ EXPECTED_PUBLIC = {
     "repos_workspace": ("get", "/api/repos/{owner}/{repo}/workspace"),
     "runtime_alias_set": ("put", "/api/runtime/runtimes/{runtime_id}/alias"),
     "runtime_batch_recover": ("post", "/api/runtime/admin/batch-recover"),
-    # Issue #5326：引擎级「是否参与广播」开关（同族 tags_set / max_concurrent_set 一并锁契约）
     "runtime_broadcast_set": ("put", "/api/runtime/runtimes/{runtime_id}/broadcast"),
     "runtime_credential_tasks": ("get", "/api/runtime/credentials/{cid}/tasks"),
     "runtime_credential_worker_instances": ("get", "/api/runtime/credentials/{cid}/worker-instances"),
@@ -494,7 +460,6 @@ EXPECTED_PUBLIC = {
     "scenes_market_experience_check": ("get", "/api/scenes/market/{market_id}/experience-check"),
     "scenes_market_icon_upload": ("post", "/api/scenes/market/icon-upload"),
     "scenes_market_like_toggle": ("post", "/api/scenes/market/{market_id}/like"),
-    # Issue #6577：场景市场赞踩三态、实践列表与分享。
     "scenes_market_reaction": ("post", "/api/scenes/market/{market_id}/reaction"),
     "scenes_market_practices": ("get", "/api/scenes/market/{market_id}/practices"),
     "scenes_market_practice_create": ("post", "/api/scenes/market/{market_id}/practices"),
@@ -542,7 +507,6 @@ EXPECTED_PUBLIC = {
     "settings_pipeline_mode_set": ("put", "/api/settings/pipeline-mode"),
     "settings_runtime_credential_create": ("post", "/api/settings/runtime-credentials"),
     "settings_runtime_credential_rename": ("put", "/api/settings/runtime-credentials/{cid}"),
-    # Issue #6734：worker（凭据）维度总并发上限独立更新入口
     "settings_runtime_credential_max_concurrent": ("put", "/api/settings/runtime-credentials/{cid}/max-concurrent"),
     "settings_runtime_credential_revoke": ("post", "/api/settings/runtime-credentials/{cid}/revoke"),
     "settings_runtime_credential_scope": ("put", "/api/settings/runtime-credentials/{cid}/scope"),
@@ -581,19 +545,15 @@ EXPECTED_PUBLIC = {
     "task_logs_messages": ("get", "/api/task-logs/{task_id}/messages"),
     "task_logs_stream": ("get", "/api/task-logs/{task_id}/stream"),
     "tasks_complete": ("post", "/api/tasks/complete"),
-    # Issue #6158：任务提交绑定写入/权威读回
     "tasks_commit_binding_write": ("post", "/api/tasks/commit-binding"),
     "tasks_commit_binding_read": ("get", "/api/tasks/commit-binding"),
     "tasks_current": ("get", "/api/tasks/current"),
     "tasks_notify": ("post", "/api/tasks/notify"),
     "tasks_preflight": ("get", "/api/tasks/preflight"),
-    # Issue #4362：run_id 只读反查（takeover/commit/PR → run 全链路）
     "runs_status": ("get", "/api/runs/{run_id}"),
     "transfer_bind_api_auth_transfer_bind_post": ("post", "/api/auth/transfer-bind"),
     "unbind_provider_api_auth_bind__provider__delete": ("delete", "/api/auth/bind/{provider}"),
     "auth_beta_apply_verified_identities": ("get", "/api/auth/beta-apply/verified-identities"),
-    # 组织（org）特性 + weekly-11 期间新增的公开端点：一并锁进契约白名单
-    # （此前 EXPECTED_PUBLIC 与实现漂移，本表补齐后该门禁重新可拦回归）。
     "auth_platform_links": ("get", "/api/auth/platform-links"),
     "im_outbound_api_im_outbound_get": ("get", "/api/im/outbound"),
     "im_outbound_retry_api_im_outbound__out_track_id__retry_post": ("post", "/api/im/outbound/{out_track_id}/retry"),
@@ -643,9 +603,6 @@ EXPECTED_PUBLIC = {
     "takeover_progress": ("post", "/api/takeover/sessions/{session_id}/progress"),
     "takeover_request_finish": ("post", "/api/takeover/sessions/{session_id}/request-finish"),
     "takeover_start": ("post", "/api/takeover/sessions"),
-    # ---- 插件体系（grape-kit）对外端点登记：这 30 条由插件面新增，原先漏登记，
-    #      锁进清单后任何新增/改名都会红（QA review：EXPECTED_PUBLIC 登记缺口）。
-    #      组级基线 contracts/openapi_baseline.json 已按受控通道重定基。
     "gitrepo_checks_list": ("get", "/api/git-repo/{owner}/{repo}/commits/{ref}/check-runs"),
     "gitrepo_statuses_list": ("get", "/api/git-repo/{owner}/{repo}/commits/{ref}/status"),
     "orgs_ov_credential_delete": ("delete", "/api/orgs/{org_id}/ov-credentials/{user_id}"),
@@ -653,7 +610,6 @@ EXPECTED_PUBLIC = {
     "orgs_ov_credentials_list": ("get", "/api/orgs/{org_id}/ov-credentials"),
     "plugin_market_validate": ("post", "/api/plugin-market/validate"),
     "plugin_market_validate_package": ("post", "/api/plugin-market/validate-package"),
-    # Issue #5518：无代码生成向导薄端点（OpenAPI URL / MCP 地址 / 现有 Skill → 插件包预览）
     "plugin_market_convert": ("post", "/api/plugin-market/convert"),
     "plugins_agent_installed": ("get", "/api/plugins/agent/installed"),
     "plugins_agent_report_missing": ("post", "/api/plugins/agent/report-missing"),
@@ -678,46 +634,30 @@ EXPECTED_PUBLIC = {
     "plugins_upload": ("post", "/api/plugins/upload"),
     "plugins_validate_consistency": ("post", "/api/plugins/validate-consistency"),
     "plugins_versions": ("get", "/api/plugins/by-id/{plugin_id}/versions"),
-    # —— 本批发版新增端点（PR #2372 载荷）——
     "gitrepo_issues_comments_get": ("get", "/api/git-repo/{owner}/{repo}/issues/{number}/comments/{comment_id}"),
     "repos_default_scene_set": ("put", "/api/repos/{owner}/{repo}/default-scene"),
-    # dev #6102/#6112：pulls auto-close 查询/设置（openapi 副本已含）
     "repos_issue_closed_autoclose_get": ("get", "/api/repos/{owner}/{repo}/issue-closed-autoclose"),
     "repos_issue_closed_autoclose_set": ("put", "/api/repos/{owner}/{repo}/issue-closed-autoclose"),
     "scenes_node_skill_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/skill"),
-  # —— Issue #5461：场景节点插件配置 ——
     "scenes_plugins_for_agent": ("get", "/api/scenes/plugins/{agent_type}"),
     "scenes_node_plugins_set": ("patch", "/api/scenes/{scene_id}/nodes/{node_id}/plugins"),
-   # PR #3001 QA F1：insight track 两条认证通道与 version-gate 早已在 schema 中
-    # （基线自带登记缺口，本 PR 把 test_openapi.py 注册进 CI 后该缺口必红），
-    # 此处补齐锁死；collect-anon 为匿名通道（无 security），不在公开 schema。
     "track_collect": ("post", "/api/track/collect"),
     "track_device_token": ("post", "/api/track/device-token"),
     "version_gate_get": ("get", "/api/version-gate"),
-    # —— 基线自带登记缺口（dev 即红）：DevBox 凭据三条与 #5237 凭据多仓绑定 ——
-    # DevBox 第四卡：公开的用户面凭据换发/状态端点（分支已并入契约，补齐期望）
     "devbox_credentials_status": ("get", "/api/devbox/credentials/status"),
     "devbox_credentials_install_status": ("get", "/api/devbox/credentials/install-status"),
     "devbox_credentials_auto_create": ("post", "/api/devbox/credentials"),
-    # 凭据延迟校验（§10.22.0）：pending/invalid 时重排队 Worker validate 作业（202）
     "devbox_credentials_revalidate": ("post", "/api/devbox/credentials/revalidate"),
     "settings_runtime_credential_repo_bindings": ("put", "/api/settings/runtime-credentials/{cid}/repos"),
     "repos_sre_merge_exempt_get": ("get", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_sre_merge_exempt_set": ("put", "/api/repos/{owner}/{repo}/sre-merge-exempt"),
     "repos_host_user_bind": ("put", "/api/repos/{owner}/{repo_name}/host-user"),
-    # 内测申请：校验已绑定身份的回显（GET，返回该账号已绑定的 VCS 身份列表）
     "auth_beta_apply_verified_identities": (
         "get", "/api/auth/beta-apply/verified-identities"),
-    # Issue #7037：设置页「仓库接入」两动作 + 用我的账号重新托管
     "repos_rehost_self": ("post", "/api/repos/{owner}/{repo_name}/rehost"),
-    # Issue #7037 D3：成员申请托管人处理（复用既有通知通道，不新建表）
     "repos_host_request": ("post", "/api/repos/{owner}/{repo_name}/host-request"),
-    # 用户面新增端点：仓库 VCS 角色查询 / 组织 owner 转移
     "repos_vcs_role": ("get", "/api/repos/{owner}/{repo}/vcs-role"),
     "orgs_transfer_owner": ("post", "/api/orgs/{org_id}/transfer-owner"),
-    # [基线漂移修复 2026-12-23] Autopilot 管理面 14 个对外端点实现已带
-    # operation_id/summary/security 且已进 live schema，但 EXPECTED_PUBLIC 未登记；
-    # 干净 origin/dev 2306b9b468 复跑本测试同样红（dev 存量，非本分支引入）。
     "list_tasks_api_autopilot_tasks_get": ("get", "/api/autopilot/tasks"),
     "create_task_api_autopilot_tasks_post": ("post", "/api/autopilot/tasks"),
     "list_skill_candidates_api_autopilot_skill_candidates_get": ("get", "/api/autopilot/skill-candidates"),
@@ -734,15 +674,13 @@ EXPECTED_PUBLIC = {
     "polish_instruction_api_autopilot_polish_post": ("post", "/api/autopilot/polish"),
 }
 
-# 内部（会话认证）或管理类端点，不应出现在契约
 NOT_IN_CONTRACT = [
-    "/api/agents/types",                 # 无认证
+    "/api/agents/types",
     "/api/auth/login",
-    "/api/runtime/start",                # 管理类模块
-    "/api/feedback/list",                # 管理类（require_admin）
-    "/api/feedback/stats",               # 管理类（require_admin）
-    "/api/feedback/{fid}/status",        # 管理类（require_admin）
-    # Issue #7401：内部 webhook 运维路由不进公开契约（仅群组内会话触发）
+    "/api/runtime/start",
+    "/api/feedback/list",
+    "/api/feedback/stats",
+    "/api/feedback/{fid}/status",
     "/api/repos/{owner}/{repo_name}/webhook/rebuild",
     "/api/repos/{owner}/{repo_name}/webhook/secret",
 ]
@@ -761,7 +699,6 @@ def test_contract_version_and_security_schemes():
     from src.api.contract_versioning import CONTRACT_VERSION
 
     s = _schema()
-    # Issue #2784：版本号改为单一来源（从现网递进的预发布版，禁跳版）
     assert s["info"]["version"] == CONTRACT_VERSION
     schemes = s["components"]["securitySchemes"]
     assert set(schemes) == {"apiKey", "privateKey", "accessToken"}
@@ -791,9 +728,7 @@ def test_public_ops_have_operation_id_summary_security():
     assert op_ids == set(EXPECTED_PUBLIC)
     assert seen == set(EXPECTED_PUBLIC.values())
 
-# ===================== x-token-scope 强制（openapi-x-token-scope-design.md §3.2/§五） =====================
 def test_public_ops_have_x_token_scope():
-    """L2：每个公开 op 必须有合法 x-token-scope（user_only/user_or_admin/session_only/dual），不允许遗漏。"""
     s = _schema()
     for path, ops in s["paths"].items():
         for method, op in ops.items():
@@ -801,10 +736,8 @@ def test_public_ops_have_x_token_scope():
             assert scope in {"user_only", "user_or_admin", "session_only", "dual"},                 f"缺 x-token-scope: {method} {path} -> {scope!r}"
 
 def test_x_token_scope_consistency():
-    """L3：session_only 覆盖表与前缀规则 ↔ 契约双相一致；抽查 user_only/dual 命中。"""
     s = _schema()
 
-    # 契约中实际被标 session_only 的 (method, path)
     actual_session_only = {
         (m, p)
         for p, ops in s["paths"].items()
@@ -812,7 +745,6 @@ def test_x_token_scope_consistency():
         if op.get("x-token-scope") == "session_only"
     }
 
-    # 1) 覆盖表 / 前缀规则命中的 operation 必须在契约中且被标 session_only
     for path, ops in s["paths"].items():
         for method, op in ops.items():
             op_id = op["operationId"]
@@ -823,26 +755,17 @@ def test_x_token_scope_consistency():
             if is_session_rule:
                 assert (method, path) in actual_session_only,                     f"session 规则命中但未标 session_only: {op_id} {method} {path}"
 
-    # 2) 所有标为 session_only 的必须命中规则（防漏登记/误标）
     for method, path in actual_session_only:
         op_id = s["paths"][path][method]["operationId"]
         assert (op_id in openapi._SESSION_ONLY_OPERATIONS
                 or path.startswith(openapi._SESSION_ONLY_PATH_PREFIXES)),             f"标了 session_only 但未命中规则: {op_id} {method} {path}"
 
-    # 3) 抽样：user_only（D 类管理 / 用户操作类）/ dual（开放读）实例
-    # /api/skills get：组织隔离 P1-P5 改用 require_org_member（get_current_user_or_api_key）
-    # → dual（tk_ 可读技能列表），从 user_only 样本迁至 dual 样本
-    # 组织隔离（0c8b6b5df/d7caf6201）把 ops/overview 与 issues/mine 改为
-    # require_org_member（get_current_user_or_api_key 链）→ dual（tk_ 可访问），迁至 dual 样本
     user_only_samples = {"/api/auth/logout": "post",
-                         # 用户操作类：状态写/会话预检禁止 tk_（避免 Agent 干扰 pipeline）
                          "/api/issues/{issue_id}/status": "put",
                          "/api/issues/{issue_id}/start": "post",
-                         # 意见反馈 user_only（Agent tk_ submit 为 dual）
                          "/api/feedback/mine": "get", "/api/feedback/{fid}": "delete"}
     for path, method in user_only_samples.items():
         assert s["paths"][path][method]["x-token-scope"] == "user_only",             f"期望 user_only: {method} {path}"
-    # A14：API Key 管理端点允许 JWT + API Key、拒绝 session token → user_only
     for path, method in (
         ("/api/settings/api-keys", "get"),
         ("/api/settings/api-keys", "post"),
@@ -850,37 +773,27 @@ def test_x_token_scope_consistency():
     ):
         assert s["paths"][path][method]["x-token-scope"] == "user_only",             f"期望 user_only: {method} {path}"
 
-    # Issue #3855：PATCH 技能元信息允许管理台 JWT（仅官方改名），
-    # 普通 session token 仍拒绝 → 独立标 user_or_admin，不再误标 user_only。
     assert s["paths"]["/api/skills/{skill_id}"]["patch"]["x-token-scope"] == "user_or_admin"
 
     dual_samples = {"/api/issues/{owner}/{repo}": "get", "/api/a2a": "post",
                     "/api/skills": "get",
-                    # 2026-11-30 read-scope：只读端点改判 dual（agent 任务里必须能读）
                     "/api/skills/search": "get", "/api/skills/stats": "get",
                     "/api/skills/agent-stats": "get",
                     "/api/skills/by-id/{skill_id}/download": "get",
                     "/api/scenes": "get", "/api/scenes/with-pipeline": "get",
                     "/api/scenes/market": "get",
                     "/api/dashboard/ops/overview": "get", "/api/issues/mine": "get",
-                    # issues create 亦为 require_org_member（组织隔离统一入口鉴权）→ dual
                     "/api/issues/{owner}/{repo}": "post",
-                    # skills upload（repo 技能上传会话可用）、详情与子技能（agent 运行时按需加载）为 dual
                     "/api/skills/upload": "post",
-                    # skills update（Issue #219 写口径对齐 upload：会话仅能更新其绑定仓库下的仓库技能）
                     "/api/skills/by-id/{skill_id}/update": "post",
                     "/api/skills/by-id/{skill_id}": "get",
                     "/api/skills/{skill_id}/sub": "get",
-                    # Issue 状态只读轮询（CLI wait 用）保持 dual
                     "/api/issues/{issue_id}/status": "get",
-                    # 意见反馈提交：Agent（tk_）自动反馈场景 → dual
                     "/api/feedback": "post",
-                    # Issue #5974：用户凭据或持有 knowledge:write 的 tk_ 均可写（tko_ 按 scope 403）
                     "/api/knowledge/entry": "post"}
     for path, method in dual_samples.items():
         assert s["paths"][path][method]["x-token-scope"] == "dual",             f"期望 dual: {method} {path}"
 
-    # 4) session_only 样例（需求 §四验收）
     session_samples = {"/api/git-repo/{owner}/{repo}/branches": "get",
                        "/api/tasks/current": "get",
                        "/api/tasks/notify": "post",
@@ -891,16 +804,7 @@ def test_x_token_scope_consistency():
         assert (method, path) in actual_session_only,             f"期望 session_only: {method} {path}"
 
 def test_knowledge_entry_scope_matches_committed_contract():
-    """Issue #5974：入仓契约副本的 x-token-scope 必须等于当前代码渲染值。
-
-    `src/api/frontend/shell/openapi.json` 入仓，是部署即用的静态回落
-    （`scripts/release_pack.py` 打进发布包），只会手改而漂移——钉住它。
-    `help/api/openapi.json` 是构建/启动期落盘的规范副本，`.gitignore` 排除且测试期
-    不刷新（`src/api/grape_server.py` 的 test 环境分支），清理过的 checkout 下不存在，
-    因此存在才比对。
-    """
     rendered = _schema()["paths"]["/api/knowledge/entry"]["post"]["x-token-scope"]
-    # 用户凭据（user_scope）或持有 knowledge:write 的 tk_；tko_ 在依赖处按 scope 403
     assert rendered == "dual", f"渲染值漂移: {rendered!r}"
 
     root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -917,16 +821,13 @@ def test_knowledge_entry_scope_matches_committed_contract():
         )
 
 def _user():
-    """创建临时测试账号，返回 (id, username)。
-    username 必须原样用于签 JWT——deps.py 的 #343 一致性校验要求
-    payload.username 与库内 sub 对应用户名一致，否则 SESSION_INVALID。"""
     import uuid
     u = grape_account_db.create_grape_account(f"openapi_{uuid.uuid4().hex[:6]}", email=None, password="pw")
     return u["id"], u["username"]
 
 def test_three_channels_can_call_public_api():
     from src.kernel.session_manager import db, db_lock
-    with db_lock:  # 清空 token 表，避免残留
+    with db_lock:
         db.cursor().execute("DELETE FROM session_api_tokens WHERE id LIKE 'test_%' OR id LIKE 'sess_%' OR session_key LIKE 'test_%'")
         db.cursor().execute("DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM grape_accounts WHERE username LIKE 'test_%' OR username LIKE 'tc_%')")
         db.commit()
@@ -937,30 +838,23 @@ def test_three_channels_can_call_public_api():
     session_tk = auth_token.issue_session_token(
         session_key=f"conv-{uid}", repo_key="o/r", agent_type="chat", user_id=uid)
 
-    # JWT
     assert client.get("/api/issues/mine",
                       headers={"Authorization": f"Bearer {jwt}"}).status_code == 200
-    # api_key 三通道
     assert client.get("/api/issues/mine",
                       headers={"Authorization": f"Bearer {api_key}"}).status_code == 200
     assert client.get("/api/issues/mine",
                       headers={"PRIVATE-TOKEN": api_key}).status_code == 200
     assert client.get("/api/issues/mine?access_token=" + api_key).status_code == 200
-    # session token（chat 会话携带 user_id）→ mine 已 dual 化（组织隔离 require_org_member），
-    # tk_ 携带 user_id 可读个人维度，应 200 而非 403
     assert client.get("/api/issues/mine",
                       headers={"Authorization": f"Bearer {session_tk}"}).status_code == 200
-    # Issue 状态写（PUT /status）/ start 为 user_only：session token → 403；api_key 通过守卫（无该 issue → 404）
     assert client.put("/api/issues/999999/status", json={"status": "processing"},
                       headers={"Authorization": f"Bearer {session_tk}"}).status_code == 403
     assert client.post("/api/issues/999999/start",
                        headers={"Authorization": f"Bearer {session_tk}"}).status_code == 403
     assert client.put("/api/issues/999999/status", json={"status": "processing"},
                       headers={"Authorization": f"Bearer {api_key}"}).status_code == 404
-    # GET /status 为 dual（读）：session token 可达（无该 issue → 404，而非 403）
     assert client.get("/api/issues/999999/status",
                       headers={"Authorization": f"Bearer {session_tk}"}).status_code == 404
-    # 场景/技能/事件详情读类接口也走 token
     assert client.get("/api/scenes",
                       headers={"Authorization": f"Bearer {api_key}"}).status_code == 200
     assert client.get("/api/scenes",
@@ -980,7 +874,6 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
 
 
 def test_org_ops_have_english_summary_and_scope():
-    """组织功能契约：summary 必须 ASCII（CLI --help 要求），且 scope 合法。"""
     schema = app.openapi()
     bad = []
     org_ops = 0
@@ -1000,9 +893,7 @@ def test_org_ops_have_english_summary_and_scope():
     assert not bad, bad[:10]
 
 
-# ===================== Issue #3756：登记表缺失时契约降级 =====================
 def test_custom_openapi_degrades_when_deprecation_registry_missing(tmp_path, monkeypatch):
-    """登记表缺失：custom_openapi 返回 schema（不抛），paths 非空且根级 x-degraded。"""
     from src.domains.contracts import deprecation as dep
 
     monkeypatch.setattr(dep, "DEPRECATED_ENDPOINTS_PATH",
@@ -1019,7 +910,6 @@ def test_custom_openapi_degrades_when_deprecation_registry_missing(tmp_path, mon
 
 
 def test_custom_openapi_keeps_deprecated_markup_when_registry_present(tmp_path, monkeypatch):
-    """登记表正常：deprecated 标注输出不变（回归红线，与 #2837 行为一致）。"""
     import json
     from src.domains.contracts import deprecation as dep
 
@@ -1051,7 +941,6 @@ def test_custom_openapi_keeps_deprecated_markup_when_registry_present(tmp_path, 
 
 
 def _render_with_registry(monkeypatch, registry_path):
-    """把登记表路径指向 registry_path 后渲染契约（渲染后恢复 schema 缓存）。"""
     from src.domains.contracts import deprecation as dep
 
     monkeypatch.setattr(dep, "DEPRECATED_ENDPOINTS_PATH", str(registry_path))
@@ -1064,7 +953,6 @@ def _render_with_registry(monkeypatch, registry_path):
 
 
 def test_custom_openapi_fails_fast_when_deprecation_registry_drifted(tmp_path, monkeypatch):
-    """位置漂移是挂牌承诺错位（#2837），不得降级成「登记表缺失」的 200。"""
     import json
 
     reg = tmp_path / "deprecated_endpoints.json"
@@ -1081,7 +969,6 @@ def test_custom_openapi_fails_fast_when_deprecation_registry_drifted(tmp_path, m
 
 
 def test_custom_openapi_fails_fast_when_deprecation_registry_corrupt(tmp_path, monkeypatch):
-    """登记表损坏（非法 JSON）是数据面错误，不得误报为文件缺失而降级。"""
     reg = tmp_path / "deprecated_endpoints.json"
     reg.write_text("{ not valid json", encoding="utf-8")
     with pytest.raises(RuntimeError, match="corrupt"):

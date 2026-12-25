@@ -57,15 +57,8 @@ _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{
 _TOKEN_PREFIX_RE = re.compile(r"\b(?:sk|ghp|gho|ghs|glpat|xoxb|xoxp|AKIA)[A-Za-z0-9_-]{8,}\b")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
-# 五源注释（审计字段截断上限）：
-#   1. 取值来源：本批新增（安全审计脱敏上限），非既有配置迁移
-#   2. 上游约束：无，审计写入本地 JSONL，不向外部协议透传长度
-#   3. 影响面：过短→请求/异常定位信息被截断；过长→单条 JSONL 体积膨胀
-#   4. 回退路径：改值须发版，无 env 覆盖
-#   5. 定案证据：<undecided: 需要单条审计记录可接受体积与请求文本/任务标识长度分布测量>
-# 当前 500 / 200 为临时工作值，登记见 docs/security/untrusted-prompt-pending-values.md。
-AUDIT_TEXT_MAX_LEN = 500  # <undecided: pending-values>
-AUDIT_TASK_ID_MAX_LEN = 200  # <undecided: pending-values>
+AUDIT_TEXT_MAX_LEN = 500
+AUDIT_TASK_ID_MAX_LEN = 200
 
 
 def anonymize_task_id(value) -> str:
@@ -73,7 +66,6 @@ def anonymize_task_id(value) -> str:
 
 
 def anonymize_text(value, max_len: int = AUDIT_TEXT_MAX_LEN) -> str:
-    """Mask credentials, identities and internal addresses before logging."""
     text = _CONTROL_RE.sub("", str(value or "")).replace("\r", " ").replace("\n", " ")
     text = _BEARER_RE.sub(r"\1 [REDACTED]", text)
     text = _KV_SECRET_RE.sub(r"\1=[REDACTED]", text)
@@ -91,7 +83,6 @@ def anonymize_text(value, max_len: int = AUDIT_TEXT_MAX_LEN) -> str:
 
 
 def anonymize_detail(value):
-    """Recursively anonymize audit detail values without leaking secrets."""
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():

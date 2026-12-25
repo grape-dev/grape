@@ -1,11 +1,3 @@
-"""埋点目录 seed 的 description 落库与回填（sqlite 内存库，不碰真实库）。
-
-整点：grape_t_obs_track_event_catalog.description 之前全空——EVENT_CATALOG 没写文案、
-seed 把值写死成 ""。这里锁住三件事：
-1. 首次播种：每条事件的 description 真的写进表；
-2. 存量行回填：INSERT OR IGNORE 命中不了老行，老行（description 空）要被 UPDATE 补上；
-3. 幂等：重复播种不重复计数、描述保持稳定。
-"""
 import sqlite3
 
 from src.domains.insight.track import catalog
@@ -36,7 +28,6 @@ def test_seed_writes_description_for_every_event():
 
 
 def test_seed_backfills_existing_rows():
-    """上线前的存量行（description 空）要被回填，而不是永远空着。"""
     conn = _conn()
     conn.execute(
         "INSERT INTO grape_t_obs_track_event_catalog "

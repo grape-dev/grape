@@ -1,13 +1,3 @@
-"""PR 订阅卡片缓存 + 空编号集合短路（2026-12-16 热修，MR #3945 整改）。
-
-钉住三条本次变了的语义，任何一条被写回都要红灯：
-
-1. `numbers` 空集合 = 「本页没有任何编号」→ 直接返回空，**不发 SQL**（原来是
-   `numbers or None` 退化成整仓扫描，实测 4447ms / 5011 桶）；
-2. `_query_pr_subscription_events(cache=True)` 在 TTL 内二次调用不再扫库，
-   返回逐卡浅拷贝（调用方改顶层键不污染缓存）；
-3. 空结果与「部分读失败」的降级结果都不进缓存（否则一次瞬时故障被复制整个 TTL）。
-"""
 import contextlib
 import sqlite3
 import sys
@@ -30,7 +20,7 @@ SCENE = "scene-cache"
 
 @pytest.fixture(autouse=True)
 def _mock_db(monkeypatch):
-    import src.kernel.session_manager as _sm  # noqa: F401
+    import src.kernel.session_manager as _sm
     import src.api.db_setup as _dbs
     _conn = sqlite3.connect(":memory:", check_same_thread=False)
     _lock = threading.RLock()
@@ -63,7 +53,6 @@ def _mock_db(monkeypatch):
             "VALUES (?,?,?,?)", (RK, "test", "icache", "test/icache"))
         _conn.commit()
 
-    # SQL 计数：sqlite 的 trace 回调会为每条语句触发一次，比逐函数打桩更可靠。
     state = {"n": 0}
 
     def _trace(_stmt):
@@ -75,7 +64,7 @@ def _mock_db(monkeypatch):
     _conn.close()
 
 
-from src.domains.runtime.routes import issues as issues_mod  # noqa: E402
+from src.domains.runtime.routes import issues as issues_mod
 
 
 def _seed_pr_event(conn):
@@ -97,7 +86,6 @@ def _clear_cache():
 
 
 def test_empty_numbers_short_circuits_without_sql(_mock_db):
-    """空编号集合三处都必须立刻返回空，且一条 SQL 都不发。"""
     _conn, state = _mock_db
     for fn in (issues_mod._group_events_by_issue, issues_mod._issue_stage_map,
                issues_mod._task_status_map):
@@ -109,7 +97,6 @@ def test_empty_numbers_short_circuits_without_sql(_mock_db):
 
 
 def test_numbers_none_still_means_full_repo(_mock_db):
-    """None 保留旧语义（异常路径），不能被当成空集合短路掉查询。"""
     _conn, state = _mock_db
     for fn in (issues_mod._group_events_by_issue, issues_mod._issue_stage_map,
                issues_mod._task_status_map):
@@ -129,7 +116,6 @@ def test_cache_hit_avoids_second_scan_and_isolates_top_level_keys(_mock_db):
     assert second == first, "缓存命中必须返回等价卡片"
     assert state["n"] == after_first, "TTL 内二次调用不得再扫库"
 
-    # 调用方改顶层键（列表路由就这么干）不能回写缓存
     second[0]["attachments"] = second[0].get("attachments", []) + ["__probe__"]
     third = issues_mod._query_pr_subscription_events(RKS, cache=True)
     assert "__probe__" not in (third[0].get("attachments") or []), "缓存被调用方污染"
@@ -145,7 +131,6 @@ def test_empty_result_is_not_cached(_mock_db):
 
 
 def test_degraded_result_is_not_cached(_mock_db, monkeypatch):
-    """分片查询失败（这里让任务状态查询抛错）→ 卡片照常返回但不许进缓存。"""
     _conn, state = _mock_db
     _seed_pr_event(_conn)
 
@@ -163,7 +148,6 @@ def test_degraded_result_is_not_cached(_mock_db, monkeypatch):
 
 
 def test_branch_tip_single_encodes_slash_ref_and_falls_back(monkeypatch):
-    """带斜杠的分支名必须按单段 percent-encode；任何失败都要回退返回 None。"""
     from src.api import git_repo_api as G
     from fastapi import HTTPException
 

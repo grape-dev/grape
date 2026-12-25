@@ -1,15 +1,3 @@
-"""PR !2367 架构守护整改（A11/B1）——public 层沙箱台账真实游标用例。
-
-QA 架构守护 3.0 第 6 轮 BLOCKED 项回归：
-
-- **B1**：`_cloud_sandbox_open_rows` / `_task_status_map` 的 IN 占位符从 MySQL `%s`
-  改为 `?`（统一 sqlite 方言）。之前全部用例 monkeypatch `_fetch_sandbox_table`，
-  真实 SQL 路径在 SQLite 后端下一跑就 `OperationalError: near "%"`（吊销 409 门禁
-  在单库拓扑静默失效）。本文件用**真实 sqlite3 游标**驱动，锁死该回归。
-- **A11**：`grape_t_cloud_sandboxes` / `agent_tasks` 归 runtime（table_ownership.json），
-  public 层判据读写收敛 runtime 单源，不再按 1146 回退读/写 mgmt。故障注入（runtime
-  缺表）验证 1146 原样抛出、写不再落非 owner 域。
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -21,7 +9,6 @@ def _iso(seconds_ago: int = 0) -> str:
 
 
 def _sqlite_sandbox_db() -> sqlite3.Connection:
-    """内存 sqlite 库，建 runtime 域的两张 owner 表 + 造行。"""
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE grape_t_cloud_sandboxes ("
@@ -38,7 +25,6 @@ def _sqlite_sandbox_db() -> sqlite3.Connection:
 
 
 class _CursorCtx:
-    """把真实 sqlite 连接包成 cursor_for 的 context-manager 语义。"""
 
     def __init__(self, conn):
         self._conn = conn
@@ -51,7 +37,6 @@ class _CursorCtx:
 
 
 def test_b1_sqlite_real_cursor_in_placeholder(monkeypatch):
-    """B1：真实 sqlite3 游标跑 IN 查询——`?` 占位符不崩（`%s` 会 `OperationalError`）。"""
     import src.domains.runtime.public as rt_public
     import src.kernel.db_registry as db_registry
 
@@ -73,7 +58,6 @@ def test_b1_sqlite_real_cursor_in_placeholder(monkeypatch):
 
 
 def test_a11_runtime_only_no_mgmt_fallback(monkeypatch):
-    """A11：token/台账读只走 runtime 单源，领域序里不再出现 mgmt。"""
     import src.domains.runtime.public as rt_public
     import src.kernel.db_registry as db_registry
 
@@ -92,7 +76,6 @@ def test_a11_runtime_only_no_mgmt_fallback(monkeypatch):
 
 
 def test_a11_runtime_table_missing_raises(monkeypatch):
-    """A11：runtime 缺表 → 1146 原样抛出，不再静默回退 mgmt（判据不建立在异域数据上）。"""
     import pytest
     import contextlib
     import src.domains.runtime.public as rt_public
@@ -103,7 +86,7 @@ def test_a11_runtime_table_missing_raises(monkeypatch):
     @contextlib.contextmanager
     def _boom(dom, write=False):
         raise RuntimeError("(1146, \"Table 'grape_t_cloud_sandboxes' doesn't exist\")")
-        yield  # pragma: no cover
+        yield
 
     monkeypatch.setattr(db_registry, "cursor_for", _boom)
 
@@ -112,7 +95,6 @@ def test_a11_runtime_table_missing_raises(monkeypatch):
 
 
 def test_a11_reconcile_writes_runtime_only(monkeypatch):
-    """A11：reconcile 的 UPDATE 只落 runtime 域（写不随任何变量漂移到 mgmt）。"""
     import src.domains.runtime.public as rt_public
     import src.kernel.db_registry as db_registry
 
@@ -150,7 +132,6 @@ def test_a11_reconcile_writes_runtime_only(monkeypatch):
 
 
 def test_a11_reconcile_write_uses_qmark(monkeypatch):
-    """A11/B1：reconcile 的 UPDATE 参数化用 `?`（与 #3527 双域回退重构后的单域写一致）。"""
     import src.domains.runtime.public as rt_public
     import src.kernel.db_registry as db_registry
 

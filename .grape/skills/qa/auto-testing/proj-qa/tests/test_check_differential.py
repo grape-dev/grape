@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""check_differential.py 三态 fixtures 自测（C1）。
-
-仅使用 Python 标准库；构造临时树，不依赖 git 工作树与网络。
-"""
 import importlib.util
 import os
 import subprocess

@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""存量回填（task-center-issue-coverage-design.md P6）：让任务中心覆盖全部存量 Issue。
-
-幂等：ensure_issue_task 对同 repo+issue+assignee 的 active/processing 行复用；
-已有任意行（含 completed）的 issue 直接跳过，避免给已收尾的 Issue 重开 active 任务。
-
-用法：
-  .venv/bin/python scripts/backfill_task_center_issues.py
-  # 仅统计不加数据：--dry-run
-"""
 import os
 import sys
 
@@ -15,7 +6,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 
-def main() -> list:  # type: ignore[return]
+def main() -> list:
     dry_run = "--dry-run" in sys.argv
     os.environ.setdefault("DEVOPS_DB_BACKEND", "mysql")
 
@@ -34,7 +25,7 @@ def main() -> list:  # type: ignore[return]
         num = str(iid).lstrip("#")
         if not num.isdigit() or int(num) <= 0:
             continue
-        if str(repo_key_raw).count(":") > 1:  # 脏行（已有双前缀），跳过
+        if str(repo_key_raw).count(":") > 1:
             skipped += 1
             continue
         repo_key = to_repo_key(repo_key_raw)
@@ -58,7 +49,6 @@ def main() -> list:  # type: ignore[return]
         for rk, n in issues:
             print(f"  {rk} #{n}")
 
-    # 第二阶段：存量任务补「去对话」会话关联（user_id>0 且未关联）
     from src.domains.runtime.routes.tasks import _ensure_task_conversation
     linked = 0
     with db_lock:

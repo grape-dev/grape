@@ -1,9 +1,3 @@
-"""归档基线守卫：基线被重建后，旧归档不得把握不住的工作区拉回旧线。
-
-归档 manifest 记录归档时刻的 base_tip。若该 tip 已不在当前基线线上（基线被整批
-重建），无条件 `reset --hard FETCH_HEAD` 会得到一个既 ahead 又 behind 的分叉，
-闸门（WORKSPACE_BASELINE_MISMATCH）此后每次派发都拒。
-"""
 import json
 import os
 import subprocess
@@ -76,7 +70,6 @@ def _archive(rk, num, wt, base_branch="main"):
 
 
 def _force_rebuild(rk, num, wt):
-    """模拟真实重建：工作区目录与分支 ref 都已消失，只能按基线新建。"""
     subprocess.run(["rm", "-rf", wt], check=True)
     mirror = _mirror(rk)
     _git(["worktree", "prune"], mirror)
@@ -85,7 +78,6 @@ def _force_rebuild(rk, num, wt):
 
 
 def _rewrite_baseline(git_src, mirror):
-    """基线整批重建：旧 tip 不再被新 tip 包含。"""
     _git(["commit", "--amend", "-m", "init (rewritten)"], str(git_src), check=True)
     _git(["fetch", str(git_src), "+refs/heads/main:refs/remotes/origin/main",
           "--force"], mirror, check=True)
@@ -120,13 +112,11 @@ def test_rebuild_rejects_archive_of_rewritten_baseline(repo, git_src):
     _archive(repo, "7003", wt)
     new_tip = _rewrite_baseline(git_src, _mirror(repo))
     rebuilt = _force_rebuild(repo, "7003", wt)
-    # 工作区留在新基线上，而不是被拉回旧线
     assert _git(["rev-parse", "HEAD"], rebuilt, check=True).stdout.strip() == new_tip
     assert _git(["status", "--porcelain"], rebuilt).stdout.strip() == ""
     rec = wg.load_reset_record(repo, "7003", "coding")
     assert rec["archive_stale"] is True
     assert rec["archive_stale_reason"] == "archive_baseline_rewritten"
-    # 不再注入 reset 指引（那条指引会把工作区拉回旧线）
     env, prompt = {}, "BASE"
     out, injected = wg.inject_reset_context(
         {"repo_key": repo, "agent_type": "coding", "issue_id": "#7003"}, env, prompt)
@@ -147,7 +137,6 @@ def test_legacy_archive_without_base_tip_keeps_restore(repo):
     assert _git(["rev-parse", "HEAD"], rebuilt, check=True).stdout.strip() == head
 
 class _FakeCounter:
-    """只记录 labels/inc 调用，用来断言埋点接线而不依赖 prometheus。"""
 
     def __init__(self):
         self.calls = []
@@ -175,7 +164,6 @@ def test_restore_records_result_counter(repo, git_src, monkeypatch):
     _own_commit(wt)
     _archive(repo, "7005", wt)
     _force_rebuild(repo, "7005", wt)
-    # 首次建树无归档，同样要有一个结果计数
     assert fake.calls == ["no_bundle", "restored"]
 
     wt = _wt(repo, "7006")
@@ -188,7 +176,6 @@ def test_restore_records_result_counter(repo, git_src, monkeypatch):
 
 
 def test_terminal_cleanup_archive_records_base_tip(repo, git_src):
-    """真实终态清理入口（不传 base_branch）也要落下基线指纹。"""
     wt = _wt(repo, "7007")
     _own_commit(wt)
     removed = repogit.remove_issue_worktree_if_pushed(repo, "coding", "7007")
@@ -204,7 +191,6 @@ def test_terminal_cleanup_archive_records_base_tip(repo, git_src):
 
 
 def test_stale_archive_changes_are_not_replayed(repo, git_src):
-    """作废的归档连同未提交改动一并放弃，不把旧线内容搬回新基线。"""
     wt = _wt(repo, "7008")
     _own_commit(wt)
     with open(os.path.join(wt, "dirty.txt"), "w", encoding="utf-8") as f:

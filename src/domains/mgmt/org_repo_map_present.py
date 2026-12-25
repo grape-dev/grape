@@ -1,15 +1,5 @@
-"""组织仓库地图：AI 结果的展示字段归一。
-
-从 ``org_repo_map`` 拆出（架构审查 A8）：只做纯数据整形，不访问 DB、不参与打分。
-调用方：``org_repo_map._render_ai_summary`` / ``get_map`` / ``_ai_status_map``。
-
-阈值说明（B2）：下列截断上限来自当前 UI/提示词容量与历史实现，**没有独立基线**；
-统一收口为常量，待召回/展示回归集补齐后再定值。
-<undecided: 展示字段截断上限需要可用性与回归基线后确认>
-"""
 from __future__ import annotations
 
-# <undecided: 能力卡字段容量，当前沿用历史实现，未做可用性基线>
 CARD_FUNCTION_MAX = 6
 NAME_MAX_CHARS = 80
 DESCRIPTION_MAX_CHARS = 240
@@ -26,7 +16,6 @@ ROUTING_TYPICAL_MAX = 10
 
 
 def _text_list(value, limit: int = 0) -> list[str]:
-    """把字符串/数组（含 {name, description} 对象）归一成去重的短文本列表。"""
     if isinstance(value, str):
         raw = [value]
     elif isinstance(value, (list, tuple)):
@@ -54,11 +43,6 @@ def _text_list(value, limit: int = 0) -> list[str]:
 
 
 def _core_functions(result: dict) -> list[dict]:
-    """核心功能：优先 schema v3，其次兼容 v2 capabilities / v1 features。
-
-    除名称/描述外，保留路由判别字段：典型任务、不适用任务、拥有实体、变更类型。
-    这些字段不进入人类可读正文，但决定「任务该派给哪个仓」。
-    """
     out: list[dict] = []
 
     def _append(item, name: str, desc: str) -> None:
@@ -108,7 +92,6 @@ def _core_functions(result: dict) -> list[dict]:
 
 
 def _core_responsibilities(result: dict) -> dict:
-    """核心职责：组织角色 + 负责 / 不负责边界；兼容 v1 只有 not_owns。"""
     raw = result.get("core_responsibilities")
     role = ""
     owns: list[str] = []
@@ -126,7 +109,6 @@ def _core_responsibilities(result: dict) -> dict:
 
 
 def _other_capabilities(result: dict, core: list[dict]) -> list[str]:
-    """其他能力的概括列表：只保留名称，不展开接口/文件。"""
     out = _text_list(result.get("other_capabilities"),
                      limit=OTHER_CAPABILITIES_MAX)
     if out:
@@ -157,7 +139,6 @@ def _other_capabilities(result: dict, core: list[dict]) -> list[str]:
 
 
 def _routing_profile(result: dict) -> dict:
-    """任务路由判别字段：正向/负向关键词与典型请求，供召回与下派使用。"""
     raw = result.get("routing")
     if not isinstance(raw, dict):
         raw = {}
@@ -175,7 +156,6 @@ def _routing_profile(result: dict) -> dict:
 
 
 def _presentation_fields(result: dict) -> dict:
-    """面向前端/摘要的结构化展示字段（不含接口与文件路径）。"""
     if not isinstance(result, dict):
         return {}
     core = _core_functions(result)

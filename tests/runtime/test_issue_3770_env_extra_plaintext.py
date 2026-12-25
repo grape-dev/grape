@@ -1,21 +1,3 @@
-"""Issue #3770：env_extra 存量明文凭据行爆量 / 明文落库收口。
-
-覆盖（seam = 用户可见行为，不测内部细节）：
-- 写入收口：`sync_task_session_token` 轮换后 `agent_tasks.env_extra` 原文为 enc:v1 信封（无 tk_ 明文）；
-  加密失败 → 任务失败（返回空串）且**不写回明文**，计数 write_refused；
-  写入侧清单（QA #3770 审查 R2 收全）：enqueue / sync_task_session_token /
-  `_create_direct_task` / `_create_failed_task` 全走 enc:v1（direct/failed 触发后
-  验收口径 SQL = 0）；
-- 读侧自愈：明文行经 `get_task` 读出后列原文变信封；重复读不重复计数（幂等）；自愈失败才告警；
-  自愈写通道按拓扑二选一持锁、不嵌套（单库只持 session_manager.db_lock、三库只持
-  owner_lock("runtime")，审查 Critical 锁序反转）；在 claim 的 db_lock 段内嵌套调用时降级
-  report_only（审查 Required，不提前提交外层事务）；
-  CAS 防旧快照覆盖并发新值；rowcount=0 计 heal_skipped 不计 healed（审查 Optional 口径）；
-- 节流：同一 (host, 行类型) 每进程每小时 ≤1 条 WARNING，文案指向 202611220003 且只含键名/行 id；
-  report 策略 / 无行 id 读点计 report_only，不与真失败（heal_failed）混计；
-- backfill：口径「非空且非 enc:v1:」（含前导空格脏值）；失败行保留原值不置 NULL 且不死循环；
-- 指标：`grape_env_extra_plaintext_rows_total{outcome=...}` 已注册并可增长。
-"""
 import json
 import os
 import sys
@@ -38,7 +20,6 @@ REPO = "gitcode:owner/test-3770-envextra"
 
 
 class _Capture:
-    """捕获 WARNING（只关心条数与文案，不落真实日志）。"""
 
     def __init__(self):
         self.warnings = []
@@ -142,13 +123,11 @@ def _reset_lock_state():
 
 @pytest.fixture
 def outcomes(monkeypatch):
-    """替换计数转发，断言 outcome 序列（指标本体另有用例）。"""
     seen = []
     monkeypatch.setattr(sec, "_record_plaintext", lambda outcome: seen.append(outcome))
     return seen
 
 
-# ---------- 写入收口（sync_task_session_token 回写） ----------
 
 def test_token_rotation_writes_envelope_not_plaintext():
     tid = _new_task({"MY_API_KEY": "sek-3770", "GRAPE_SESSION_TOKEN": "tk_3770"})
@@ -186,8 +165,6 @@ def test_encryption_failure_fails_task_without_plaintext_fallback(monkeypatch, o
 
 
 def test_direct_and_failed_task_rows_keep_acceptance_sql_zero():
-    """验收证据（QA #3770 审查 R2）：触发 direct/failed 任务后，验收口径 SQL = 0
-    ——写入侧清单收全，任何入口不再产生「非空且非 enc:v1:」的行。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     evt = {"type": "issue_opened", "issue_id": "#3770",
            "repository": "gitcode:owner/test-3770-envextra"}
@@ -205,7 +182,6 @@ def test_direct_and_failed_task_rows_keep_acceptance_sql_zero():
             (REPO,)).fetchone()[0]
     assert failed_raw == "" or failed_raw.startswith(ENVELOPE_PREFIX), \
         "failed 快照行不得落明文"
-    # 验收 SQL（spec Acceptance）：repo 范围内「非空且非 enc:v1:」行数必须为 0
     with db_lock:
         n = db.cursor().execute(
             "SELECT COUNT(*) FROM agent_tasks WHERE repo_key=? "
@@ -216,8 +192,6 @@ def test_direct_and_failed_task_rows_keep_acceptance_sql_zero():
 
 def test_direct_task_encrypt_failure_falls_back_to_empty_not_plaintext(
         monkeypatch, outcomes):
-    """写入侧 fail-closed：direct 任务 env_extra 加密失败 → 落空串 + 计数
-    write_refused，任务行仍创建、绝不回落明文。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
 
     def _boom(_env):
@@ -233,7 +207,6 @@ def test_direct_task_encrypt_failure_falls_back_to_empty_not_plaintext(
     assert "write_refused" in outcomes
 
 
-# ---------- 读侧自愈 ----------
 
 def test_plaintext_row_healed_in_place_on_read(outcomes):
     plain = json.dumps({"SECRET_AK": "legacy-3770", "GRAPE_SESSION_TOKEN": "tk_legacy"})
@@ -247,7 +220,7 @@ def test_plaintext_row_healed_in_place_on_read(outcomes):
     assert decrypt_env_extra(raw)["SECRET_AK"] == "legacy-3770"
     assert outcomes == ["healed"], "自愈成功只计 healed，不告警"
 
-    service.get_task(tid)  # 第二次读：已加密，不再命中明文
+    service.get_task(tid)
     assert outcomes == ["healed"], "自愈必须幂等（不重复计数）"
 
 
@@ -260,8 +233,6 @@ def test_heal_update_is_guarded_and_idempotent():
 
 
 def test_heal_cas_does_not_overwrite_concurrent_new_plaintext():
-    """QA #3770 审查 Optional：读后行被并发换成新明文（如 token 刚轮换）时，
-    自愈不得拿旧快照覆盖新值。"""
     tid = _insert_plaintext_row(json.dumps({"A": "old"}))
     raw_read = _raw_env_extra(tid)
     with db_lock:
@@ -278,11 +249,6 @@ def test_heal_cas_does_not_overwrite_concurrent_new_plaintext():
 
 
 def test_heal_holds_session_db_lock_in_single_db_topology(monkeypatch):
-    """QA #3770 Critical（锁序反转）：单库/同域拓扑下 heal 的连接就是
-    session_manager.db（autocommit=False 共享连接），必须持 session_manager.db_lock，
-    但**不得叠加** owner_lock("runtime")——否则与 claim 的
-    `db_lock → owner_lock("runtime")`（claim 事务内经 health_scorer 现算健康分）
-    构成锁序反转，可互等挂死派发链路。"""
     from src.kernel import db_registry
     assert not db_registry.uses_own_dsn("runtime"), "本用例前提：单库拓扑（无 runtime 自有 DSN）"
 
@@ -318,8 +284,6 @@ def test_heal_holds_session_db_lock_in_single_db_topology(monkeypatch):
 
 
 def test_write_channel_holds_only_owner_lock_in_three_db_topology(monkeypatch):
-    """QA #3770 Critical：三库拓扑（runtime 自有 DSN）连接是独立 owner 连接，
-    写通道只持 owner_lock("runtime")，不叠加进程 db_lock。"""
     from src.kernel import db_registry
     from src.kernel.owner_db import owner_lock
     import src.kernel.session_manager as sm
@@ -342,8 +306,6 @@ def test_write_channel_holds_only_owner_lock_in_three_db_topology(monkeypatch):
 
 
 def test_heal_degrades_to_report_only_when_nested_in_outer_db_lock(outcomes):
-    """QA #3770 Required（提前提交外层事务）：get_task 在 claim 的 db_lock 段内被调用时，
-    heal 的 commit 会把外层未提交事务一并提交——此时必须降级为 report_only（不自愈）。"""
     plain = json.dumps({"A": "1"})
     tid = _insert_plaintext_row(plain)
 
@@ -363,8 +325,6 @@ def test_heal_degrades_to_report_only_when_nested_in_outer_db_lock(outcomes):
 
 
 def test_heal_skipped_when_row_already_converged(monkeypatch, outcomes):
-    """QA #3770 审查 Optional：rowcount=0（行已被并发加密/删除/覆盖）计 heal_skipped，
-    不计 healed——healed 只计真正改写的行。"""
     tid = _insert_plaintext_row(json.dumps({"A": "1"}))
     monkeypatch.setattr(sec, "heal_env_extra_plaintext_row", lambda *a, **k: False)
 
@@ -375,7 +335,6 @@ def test_heal_skipped_when_row_already_converged(monkeypatch, outcomes):
 
 
 def test_empty_object_plaintext_row_is_healed(outcomes):
-    """验收 SQL 口径是「非空且非 enc:v1:」——`{}` 也算明文行，必须收敛为信封。"""
     tid = _insert_plaintext_row("{}")
     task = service.get_task(tid)
     assert task["env_extra"] == {}
@@ -401,7 +360,6 @@ def test_heal_failure_reports_and_keeps_row(monkeypatch, outcomes):
     assert len(logs.warnings) == 1
 
 
-# ---------- 告警节流 / 文案脱敏 ----------
 
 def test_alert_throttled_per_host_and_row_kind(monkeypatch, outcomes):
     logs = _Capture()
@@ -412,12 +370,9 @@ def test_alert_throttled_per_host_and_row_kind(monkeypatch, outcomes):
         decrypt_env_extra(json.dumps({"K%d" % i: "v"}), plaintext_policy="report")
 
     assert len(logs.warnings) == 1, "同一 (host, 行类型) 每小时只允许 1 条 WARNING"
-    # QA #3770 审查 Optional：report 策略（按设计不自愈）计 report_only，
-    # 不与自愈真失败（heal_failed）混计——监控可区分「不自愈」与「失败」。
     assert outcomes.count("report_only") == 5, "超限只计数，不丢数"
     assert outcomes.count("heal_failed") == 0, "report 策略不得计入 heal_failed"
 
-    # 换一台主机 → 各自可观测（宿主不同 = 独立节流键）
     monkeypatch.setenv("GRAPE_HOSTNAME", "node-0002")
     decrypt_env_extra(json.dumps({"K": "v"}), plaintext_policy="report")
     assert len(logs.warnings) == 2
@@ -438,7 +393,7 @@ def test_alert_text_points_to_real_migration_and_has_no_values(monkeypatch):
     assert "202611130001" not in text
     assert "sek-3770-leak" not in text, "日志不得输出凭据值"
     assert "MY_API_KEY" in text, "允许输出键名"
-    assert tid  # 行 id 仅在已知时输出；这里确认粒度是行/键名而非值
+    assert tid
 
 
 def test_unparseable_plaintext_counted_and_alerted(monkeypatch, outcomes):
@@ -457,11 +412,10 @@ def test_sealed_row_never_counts_as_plaintext(outcomes):
     assert outcomes == [], "信封行不得触发明文计数/告警"
 
 
-# ---------- backfill ----------
 
 def test_backfill_covers_non_empty_non_envelope_rows():
     from src.api import db_setup
-    dirty_id = _insert_plaintext_row('  {"A": "1"}')          # 前导空格：old 口径 LIKE '{%' 会漏
+    dirty_id = _insert_plaintext_row('  {"A": "1"}')
     plain_id = _insert_plaintext_row(json.dumps({"B": "2"}))
     sealed = encrypt_env_extra({"C": "3"})
     sealed_id = _insert_plaintext_row(sealed)
@@ -479,7 +433,7 @@ def test_backfill_covers_non_empty_non_envelope_rows():
 def test_backfill_keeps_original_value_on_failure(monkeypatch, outcomes):
     logs = _Capture()
     monkeypatch.setattr(sec, "log", logs)
-    monkeypatch.setattr(service, "log", logs)   # 迁移告警从 service 侧发出
+    monkeypatch.setattr(service, "log", logs)
     bad = json.dumps({"SECRET_AK": "boom-3770"})
     bad_id = _insert_plaintext_row(bad)
     good_id = _insert_plaintext_row(json.dumps({"SECRET_AK": "ok-3770"}))
@@ -493,7 +447,7 @@ def test_backfill_keeps_original_value_on_failure(monkeypatch, outcomes):
     monkeypatch.setattr(sec, "encrypt_env_extra", _flaky)
 
     from src.api import db_setup
-    db_setup._fn_migrate_env_extra_encryption_2423()   # 必须终止（失败行留在原地，不死循环）
+    db_setup._fn_migrate_env_extra_encryption_2423()
 
     kept = _raw_env_extra(bad_id)
     assert kept == bad, "失败行必须保留原值，不能置 NULL（凭据不丢）"
@@ -510,12 +464,10 @@ def test_backfill_registered_and_wraps_impl():
     assert "202611220003" in migs
     assert migs["202611220003"].kind == "backfill"
     assert migs["202611220003"].name == "issue2423-env-extra-encrypt-backfill"
-    # 旧告警文案指向的 202611130001 是无关迁移（autopilot 修复）——按它执行「跑了也没用」
     assert migs["202611130001"].name != "issue2423-env-extra-encrypt-backfill"
     assert "autopilot" in migs["202611130001"].name
 
 
-# ---------- 指标 ----------
 
 def test_plaintext_rows_counter_registered_and_increments():
     from src.domains.insight import observability as obs
@@ -532,14 +484,12 @@ def test_plaintext_rows_counter_registered_and_increments():
         "grape_env_extra_plaintext_rows_total", {"outcome": "unparseable"})
     assert after == before + 1
 
-    # 未知 outcome 归 unknown（不丢数、不新增高基数标签）
     obs.record_env_extra_plaintext_row("whatever")
     assert obs.registry.get_sample_value(
         "grape_env_extra_plaintext_rows_total", {"outcome": "unknown"}) is not None
 
 
 def test_runtime_records_into_counter_end_to_end(monkeypatch):
-    """真实链：读侧命中明文 → 计数落到 registry 同一样本（不再依赖 patch）。"""
     from src.domains.insight import observability as obs
 
     monkeypatch.setenv("GRAPE_HOSTNAME", "node-0001")

@@ -1,4 +1,3 @@
-"""普通建单的可选强预检开关。"""
 
 import pytest
 from fastapi import HTTPException

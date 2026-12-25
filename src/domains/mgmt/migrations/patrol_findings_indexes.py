@@ -1,19 +1,3 @@
-"""Issue #3813：巡检 findings 表查询复合索引（mgmt 域，迁移 202611231002）。
-
-表归属：grape_t_patrol_findings → mgmt（configs/table_ownership.json）。
-查询形状（src/domains/mgmt/public/__init__.py 巡检原语）：
-  patrol_findings_known          SELECT kind, task_id ... WHERE task_id != ''
-  patrol_findings_delete_terminal DELETE ... WHERE status IN (...) AND updated_at < ?
-
-索引列序依据（最左前缀）：
-  idx_patrol_findings_task_kind(task_id, kind)
-    · known-set 拉取的过滤列 task_id 在最左、投影列 kind 在尾——纯索引覆盖
-      （covering scan，不回表），audit 重扫短路集的 O(findings) 拉取成本减半。
-  idx_patrol_findings_status_updated(status, updated_at)
-    · TTL 清理 DELETE 的 status IN（等值）在前、updated_at < cutoff（范围）在尾
-      ——终态行清理从全表回表过滤收敛为索引定位删除。
-幂等：IF NOT EXISTS，重跑零写入；MySQL TEXT 列由兼容层自动加 (191) 前缀。
-"""
 from __future__ import annotations
 
 INDEXES = (
@@ -25,7 +9,6 @@ INDEXES = (
 
 
 def ensure_patrol_findings_indexes() -> None:
-    """在 owner 域（mgmt）库建 findings 查询索引；幂等。失败抛出（不吞）。"""
     from src.kernel.config import log
     from src.kernel.session_manager import db, db_lock
 
@@ -34,7 +17,7 @@ def ensure_patrol_findings_indexes() -> None:
         if _own.should_skip("grape_t_patrol_findings"):
             log.info("[DDL_SKIP] `grape_t_patrol_findings`: 归属 mgmt，非本域跳过建索引")
             return
-    except Exception as _e:  # noqa: BLE001 - 归属清单不可用时按本域表处理
+    except Exception as _e:
         log.warning(f"table_ownership 不可用，按本域处理建索引: {_e}")
 
     with db_lock:
@@ -47,7 +30,6 @@ def ensure_patrol_findings_indexes() -> None:
 
 
 def verify_patrol_findings_indexes() -> None:
-    """后置校验：两条索引在位；缺则 raise 不盖章（下次启动重试）。"""
     from src.kernel.session_manager import db as conn
 
     cur = conn.cursor()

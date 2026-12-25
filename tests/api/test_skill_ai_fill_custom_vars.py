@@ -1,4 +1,3 @@
-"""AI 填写：自定义变量字段的规整（名称大写、去重、非法名剔除）。"""
 from __future__ import annotations
 
 from src.domains.mgmt.routes.skills import _normalize_ai_meta

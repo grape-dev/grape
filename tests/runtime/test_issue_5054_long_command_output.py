@@ -1,26 +1,18 @@
-"""Issue #5054：长命令 stdout/stderr 尾部回显 + 结构化结果。
-
-覆盖：
-- TaskResourceStack / tail_lines 回读尾部 N 行、exit.code、日志路径；
-- hwcloud ACP 工具结果对 openagent-go 进程快照的尾部回显与结构化字段；
-- `--no-wrap` 命令参数与 `HWCLOUD_SESSION_NO_WRAP=1` 全局开关的原样透传；
-- 非快照普通输出不被改动（向后兼容）。
-"""
 import json
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import src.domains.runtime.engine.registry  # noqa: E402,F401
-from src.domains.runtime.agents.acp_client import _ACPSimpleClient  # noqa: E402
-from src.domains.runtime.agents.hwcloud_acp import (  # noqa: E402
+import src.domains.runtime.engine.registry
+from src.domains.runtime.agents.acp_client import _ACPSimpleClient
+from src.domains.runtime.agents.hwcloud_acp import (
     _HwcloudACPSimpleClient,
     _parse_process_snapshot,
     _output_tail_lines,
     _has_no_wrap_flag,
 )
-from src.domains.runtime.engine.resource_stack import (  # noqa: E402
+from src.domains.runtime.engine.resource_stack import (
     DEFAULT_OUTPUT_TAIL_LINES,
     TaskResourceStack,
     read_process_output,
@@ -80,9 +72,6 @@ def _update(output, command="", tool="shell", tool_call_id="t1"):
                        "params": {"sessionId": "s1", "update": u}})
 
 
-# ══════════════════════════════════════════════
-# resource_stack：尾部回读
-# ══════════════════════════════════════════════
 
 class TestTailReader:
     def test_tail_lines_returns_last_n(self, tmp_path):
@@ -140,9 +129,6 @@ class TestTailReader:
         assert r["stdout_tail"] == "y"
 
 
-# ══════════════════════════════════════════════
-# hwcloud ACP：快照解析 / 尾部回显 / 原样透传
-# ══════════════════════════════════════════════
 
 class TestParseSnapshot:
     def test_parses_banner_and_paths(self):
@@ -243,7 +229,6 @@ class TestHwcloudLongCommandEcho:
         client = _make_client(lambda t, c: messages.append((t, c)), process_results=[])
         client.handle_line(_update("file.txt"))
         assert ("tool_result", "file.txt") in messages
-        # 普通输出不新增结构化字段，既有 tool_finish 契约保持不变
         assert ("tool_finish", {"text": "Tool shell completed", "tool": "shell",
                                 "tool_call_id": "t1"}) in messages
 
@@ -255,7 +240,6 @@ class TestBackwardCompat:
 
 
 class TestRealWireProtocol:
-    """Issue #5054 复审：模拟 openagent-go 真实 dict wire（RawOutput={"result": ...}）。"""
 
     def _paths(self, tmp_path, exit_code="0"):
         so = tmp_path / "stdout.log"
@@ -276,7 +260,6 @@ class TestRealWireProtocol:
             process_output_reader=read_process_output,
             process_results=[],
         )
-        # 真协议：result 原文字符串被包在 dict 里，而非先 json.dumps 再截断。
         client.handle_line(_update({"result": snap}))
 
         finishes = [c for t, c in messages if t == "tool_finish"]
@@ -310,7 +293,6 @@ class TestRealWireProtocol:
         }
         client.handle_line(json.dumps({"jsonrpc": "2.0", "method": "session/update",
                                        "params": {"sessionId": "s1", "update": pending}}))
-        # completed update 不带 rawInput（openagent-go 真实行为）
         client.handle_line(_update(raw, command="", tool_call_id="t-nowrap"))
 
         assert [c for t, c in messages if t == "tool_result"] == [raw]

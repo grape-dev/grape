@@ -1,10 +1,3 @@
-"""Issue #6650：client 缺 consume_pending_errors 时收尾不得崩溃。
-
-运行期 acp_client 与 hermes_acp 版本不一致时 client 会缺失 #6128 引入的
-consume_pending_errors。进程内 stream_execute 与云沙箱 _run_acp_session 两条
-收尾路径都必须跳过该方法并留 warning，而不是抛 AttributeError 把正文已完成的
-任务判为 exit_code=-1。
-"""
 import json
 import logging
 import os
@@ -49,7 +42,6 @@ for line in iter(sys.stdin.readline, ""):
 
 
 def _hide_consume_pending_errors(monkeypatch):
-    """复现版本不一致：client（及其基类）上不存在 consume_pending_errors。"""
     monkeypatch.delattr(ha._ACPSimpleClientBase, "consume_pending_errors")
 
 
@@ -89,7 +81,6 @@ def test_stream_execute_survives_missing_consume_pending_errors(
 
 
 class _FakeACPServer:
-    """stdio ACP 服务端替身：initialize / session/new / session/prompt 正常应答。"""
 
     def __init__(self):
         self._out = queue.Queue()

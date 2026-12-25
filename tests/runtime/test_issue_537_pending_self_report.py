@@ -1,19 +1,3 @@
-"""Issue #537: 停双主时 REMOTE 任务终态误报 failed——pending_self_report 状态机测试。
-
-复现生产事故链路（exec incident case）：
-  升级任务（worker-owned REMOTE）执行「停双主」→ master 退出触发
-  terminate_active_agents → #404 只跳过留悬空 → 重启窗口 zombie recovery 误判
-  failed → worker 侧跑完自报被终态幂等拒绝 → 永败误报。
-
-本文件覆盖：
-1. executor：停机 REMOTE → pending_self_report（pending_since 落时刻、busy 不释放、
-   事件保持 running、exit_code 不动）；DIRECT 照旧 failed。
-2. service：pending → completed/failed 自报放行；timeout_failed 幂等；validate_run_token 分流；
-   活跃计数计入 pending；requeue/reap 不回炉 pending。
-3. scheduler：pending 超时 → timeout_failed 全链路；zombie recovery 离线宽限；
-   _poll_dispatched_completion 放行 pending。
-4. deploy_evidence：收口版本指纹 + 健康检查证据校验（非部署 skip / 匹配 pass / 不匹配 fail）。
-"""
 import os
 import sys
 import json
@@ -33,7 +17,6 @@ RT_REMOTE = 9302
 CRED_REMOTE = 9402
 RK = "gitcode:shutdown/test537"
 
-# Issue #537 默认参数（与实现常量对齐）
 PENDING_TIMEOUT_DEFAULT = 1800
 ZOMBIE_OFFLINE_GRACE_DEFAULT = 300
 
@@ -88,9 +71,6 @@ def _seed_runtime(rid, cid, busy=1, status="online", last_seen=None, worker_vers
 
 def _seed_task(tid, rid, seq, status="running", pending_since=None, skill="", prompt="do work",
                env_extra=None, issue_id="#537", started_at=None, event_type="a2a_event"):
-    # Issue #1546: event_type 默认保持源事件 a2a_event；仅当用例经由
-    # _poll_dispatched_completion/_reap_zombie_executions 的执行记录反查时，
-    # 由调用方显式传 event_type="autopilot_event"（派生任务的可判别特征）。
     _env = json.dumps(env_extra or {}, ensure_ascii=False) if env_extra else "{}"
     _started = started_at or _iso(_utcnow())
     with db_lock:
@@ -111,8 +91,6 @@ def _seed_task(tid, rid, seq, status="running", pending_since=None, skill="", pr
 
 
 def _seed_exec(exec_id, status="dispatched", task_id=77, started_at=None):
-    # Issue #1546: fallback reverse lookup requires exec.started_at <= task.created_at
-    # and the young-grace guard needs an aged execution, so seed a past start time.
     _started = started_at or _iso(_utcnow() - timedelta(hours=1))
     with db_lock:
         c = db.cursor()
@@ -161,7 +139,6 @@ def _fixture():
 
 
 class _Stub503(http.server.BaseHTTPRequestHandler):
-    """本地健康检查桩：返回 503（health 可达但非 2xx）。"""
     def do_GET(self):
         self.send_response(503)
         self.end_headers()
@@ -171,9 +148,6 @@ class _Stub503(http.server.BaseHTTPRequestHandler):
         pass
 
 
-# =====================================================================
-# S1 · 状态常量 + insert 契约（pending_since 列）
-# ======================================================================
 
 class TestS1StatusConstants:
     def test_terminal_statuses_include_timeout_failed(self):
@@ -199,7 +173,6 @@ class TestS1StatusConstants:
         assert "timeout_failed" in _AGENT_TASKS_DDL
 
     def test_migration_ensures_pending_since_column(self):
-        """幂等迁移：老库缺列时补 pending_since（对已有表结构生效）。"""
         from src.api.db_setup import init_database
         init_database()
         with db_lock:
@@ -207,16 +180,9 @@ class TestS1StatusConstants:
         assert "pending_since" in cols
 
 
-# =====================================================================
-# S2 · executor：停机 REMOTE → pending_self_report
-# ======================================================================
 
 class TestS2ExecutorPending:
     def test_remote_task_marked_pending_self_report(self):
-        """核心用例：停机时 REMOTE 任务置 pending_self_report + pending_since 落时刻。
-
-        生产事故链路的根因修复点：不再「跳过留悬空」。
-        """
         from src.domains.runtime.agents.executor import terminate_active_agents
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i537_remote", RT_REMOTE, 9501)
@@ -249,7 +215,6 @@ class TestS2ExecutorPending:
         assert row[1] is None, "pending 不写 exit_code（终态由 worker 自报决定）"
 
     def test_direct_task_still_failed(self):
-        """回归：DIRECT 任务照旧 force-fail（#404 行为保留）。"""
         from src.domains.runtime.agents.executor import terminate_active_agents
         _seed_runtime(RT_DIRECT, 0, busy=1)
         _seed_task("t_i537_direct", RT_DIRECT, 9505)
@@ -262,7 +227,6 @@ class TestS2ExecutorPending:
         from src.domains.runtime.agents.executor import terminate_active_agents
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0)
         terminate_active_agents(grace_seconds=0)
-        # 作用域限定本测试仓库（同库全量跑时其它测试文件可能残留 pending 行）
         with db_lock:
             n = db.cursor().execute(
                 "SELECT COUNT(*) FROM agent_tasks "
@@ -270,13 +234,9 @@ class TestS2ExecutorPending:
         assert n == 0
 
 
-# =====================================================================
-# S3 · service 状态机放行（pending → 终态；timeout_failed 幂等；活跃计数）
-# ======================================================================
 
 class TestS3ServiceStateMachine:
     def test_update_task_status_accepts_timeout_failed(self):
-        """pending 超时回收写 timeout_failed：completed_at 落 + busy 释放。"""
         from src.domains.runtime.engine.service import update_task_status
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i537_tf1", RT_REMOTE, 9510, status="pending_self_report",
@@ -289,7 +249,6 @@ class TestS3ServiceStateMachine:
         assert _busy(RT_REMOTE) == 0, "timeout_failed 应释放 busy 槽"
 
     def test_update_task_status_terminal_guard_blocks_timeout_failed(self):
-        """已 timeout_failed 再写 completed 被终态幂等拒绝（worker 迟到上报不得洗掉超时终态）。"""
         from src.domains.runtime.engine.service import update_task_status
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0)
         _seed_task("t_i537_tf2", RT_REMOTE, 9511, status="timeout_failed")
@@ -298,7 +257,6 @@ class TestS3ServiceStateMachine:
         assert row[0] == "timeout_failed", "timeout_failed 不允许被 completed 覆盖"
 
     def test_validate_run_token_pending_ok(self):
-        """worker 自报守卫：pending_self_report + started_at 匹配 → ok（不被 stale 拒收）。"""
         from src.domains.runtime.engine.service import validate_run_token, get_task
         _started = _iso(_utcnow())
         _seed_task("t_i537_vtok1", RT_REMOTE, 9512, status="pending_self_report",
@@ -307,14 +265,12 @@ class TestS3ServiceStateMachine:
         assert validate_run_token(task, _started) == "ok"
 
     def test_validate_run_token_timeout_failed_noop(self):
-        """补报守卫：timeout_failed（终态）→ noop，不再 stale。"""
         from src.domains.runtime.engine.service import validate_run_token, get_task
         _seed_task("t_i537_vtok2", RT_REMOTE, 9513, status="timeout_failed")
         task = get_task("t_i537_vtok2")
         assert validate_run_token(task, "whatever") == "noop"
 
     def test_complete_task_from_pending_full_chain(self):
-        """worker 自报完成：pending → completed，事件同步 completed，busy 释放（无 issue 时不下发评论）。"""
         from src.domains.runtime.engine.service import complete_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i537_comp1", RT_REMOTE, 9514, status="pending_self_report",
@@ -327,7 +283,6 @@ class TestS3ServiceStateMachine:
         assert _busy(RT_REMOTE) == 0
 
     def test_complete_task_does_not_override_timeout_failed(self):
-        """complete_task 幂等：timeout_failed 不被普通迟到上报覆盖（结构化产出例外路径保留）。"""
         from src.domains.runtime.engine.service import complete_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0)
         _seed_task("t_i537_comp2", RT_REMOTE, 9515, status="timeout_failed", issue_id="")
@@ -335,7 +290,6 @@ class TestS3ServiceStateMachine:
         assert _task_row("t_i537_comp2")[0] == "timeout_failed"
 
     def test_fail_task_skips_timeout_failed(self):
-        """fail_task 幂等：已 timeout_failed 不再覆写为 plain failed。"""
         from src.domains.runtime.engine.service import fail_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0)
         _seed_task("t_i537_ft1", RT_REMOTE, 9516, status="timeout_failed")
@@ -343,7 +297,6 @@ class TestS3ServiceStateMachine:
         assert _task_row("t_i537_ft1")[0] == "timeout_failed"
 
     def test_fail_task_from_pending_self_report(self):
-        """worker 自报失败：pending → failed 正常转换。"""
         from src.domains.runtime.engine.service import fail_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i537_ft2", RT_REMOTE, 9517, status="pending_self_report",
@@ -354,7 +307,6 @@ class TestS3ServiceStateMachine:
         assert _busy(RT_REMOTE) == 0
 
     def test_real_active_count_includes_pending(self):
-        """调度决策真实活跃数：pending_self_report 计入（占槽不泄漏）。"""
         from src.domains.runtime.engine.service import _real_active_count
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0)
         _seed_task("t_i537_ac1", RT_REMOTE, 9518, status="running")
@@ -365,7 +317,6 @@ class TestS3ServiceStateMachine:
         assert n == 2, f"running+pending 应计数 2，实际 {n}"
 
     def test_engine_busy_includes_pending(self):
-        """local_claimer 满载判定：pending_self_report 计入（max_concurrent=1 时满载）。"""
         from src.domains.runtime.engine.local_claimer import _engine_busy
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0, max_concurrent=1)
         _seed_task("t_i537_eb1", RT_REMOTE, 9520, status="pending_self_report",
@@ -373,7 +324,6 @@ class TestS3ServiceStateMachine:
         assert _engine_busy(RT_REMOTE) is True, "pending 占槽应判满载"
 
     def test_requeue_does_not_touch_pending(self):
-        """requeue_task 不回收 pending_self_report（等自报，不回炉）。"""
         from src.domains.runtime.engine.service import requeue_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i537_rq1", RT_REMOTE, 9521, status="pending_self_report",
@@ -383,13 +333,9 @@ class TestS3ServiceStateMachine:
         assert ok is False and row[0] == "pending_self_report"
 
 
-# =====================================================================
-# S4 · scheduler：pending 超时回收 + zombie 离线宽限 + poll 放行
-# ======================================================================
 
 class TestS4PendingTimeoutSweep:
     def test_sweep_marks_timeout_failed_full_chain(self):
-        """超时回收全链路：agent_tasks=timeout_failed + events=failed + autopilot=failed + busy 释放。"""
         from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i537_sw1", RT_REMOTE, 9522, status="pending_self_report",
@@ -416,8 +362,6 @@ class TestS4PendingTimeoutSweep:
         assert _task_row("t_i537_sw2")[0] == "pending_self_report"
 
     def test_sweep_prod_space_format_within_timeout_not_marked(self):
-        """生产 executor 写入的 pending_since 为 '%Y-%m-%d %H:%M:%S'（空格分隔）；
-        60s 前（窗口内）不得误判超时（字符串比较 bug 回归防护）。"""
         import time as _t
         from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
@@ -428,7 +372,6 @@ class TestS4PendingTimeoutSweep:
         assert _task_row("t_i537_sp1")[0] == "pending_self_report", "窗口内空格格式不得超时"
 
     def test_sweep_prod_space_format_expired_marked(self):
-        """生产空格格式且确实超时（3600s 前）→ 照常判 timeout_failed。"""
         import time as _t
         from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
@@ -450,7 +393,6 @@ class TestS4PendingTimeoutSweep:
 
 class TestS4ZombieOfflineGrace:
     def test_zombie_short_offline_not_killed(self):
-        """重启窗口短暂离线（<5min）不判死（本轮修复核心之一）。"""
         from src.domains.runtime.engine.scheduler import _reap_zombie_executions
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1, status="offline",
                       last_seen=_iso(_utcnow() - timedelta(seconds=60)))
@@ -461,7 +403,6 @@ class TestS4ZombieOfflineGrace:
         assert _task_row("t_i537_z1")[0] == "running"
 
     def test_zombie_long_offline_failed(self):
-        """引擎离线持续 >5min 才判死（照旧收口 failed）。"""
         from src.domains.runtime.engine.scheduler import _reap_zombie_executions
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1, status="offline",
                       last_seen=_iso(_utcnow() - timedelta(seconds=3600)))
@@ -473,7 +414,6 @@ class TestS4ZombieOfflineGrace:
         assert _task_row("t_i537_z2")[0] == "failed"
 
     def test_zombie_no_last_seen_info_not_killed(self):
-        """last_seen_at 缺失（信息不足）→ 不判死（宁可多等，不误杀重启窗口）。"""
         from src.domains.runtime.engine.scheduler import _reap_zombie_executions
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1, status="offline", last_seen="")
         _seed_task("t_i537_z3", RT_REMOTE, 9528, status="running", event_type="autopilot_event")
@@ -482,7 +422,6 @@ class TestS4ZombieOfflineGrace:
         assert _exec_row(9528)[0] == "running"
 
     def test_zombie_pending_waits_not_failed(self):
-        """pending_self_report：即使引擎离线也不直接判 failed（等自报或 pending 超时兜底）。"""
         from src.domains.runtime.engine.scheduler import _reap_zombie_executions
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1, status="offline",
                       last_seen=_iso(_utcnow() - timedelta(seconds=3600)))
@@ -494,7 +433,6 @@ class TestS4ZombieOfflineGrace:
         assert _task_row("t_i537_z4")[0] == "pending_self_report"
 
     def test_zombie_completed_sync_success(self):
-        """回归：agent_task 已完成 → 僵尸 exec 同步 success（无 evidence 时保持原行为）。"""
         from src.domains.runtime.engine.scheduler import _reap_zombie_executions
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0)
         _seed_task("t_i537_z5", RT_REMOTE, 9530, status="completed", event_type="autopilot_event", skill="",
@@ -506,7 +444,6 @@ class TestS4ZombieOfflineGrace:
 
 class TestS4PollPending:
     def test_poll_marks_exec_running_for_pending(self):
-        """poll 轮询：pending_self_report 视同 running（exec 不卡 dispatched 悬空展示）。"""
         import asyncio
         from src.domains.runtime.engine.scheduler import _poll_dispatched_completion
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
@@ -528,7 +465,6 @@ class TestS4PollPending:
         assert asyncio.run(_run()) == "running"
 
     def test_poll_flips_failed_on_timeout_failed(self):
-        """pending 超时后 poll 应快速收口 failed（不必等自身 3600s 超时）。"""
         import asyncio
         from src.domains.runtime.engine.scheduler import _poll_dispatched_completion, _sweep_pending_self_report_timeouts
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
@@ -547,9 +483,6 @@ class TestS4PollPending:
         assert _exec_row(9532)[0] == "failed"
 
 
-# =====================================================================
-# S5 · deploy_evidence 收口证据校验（版本指纹 + 健康检查）
-# ======================================================================
 
 class TestS5DeployEvidence:
     def test_evidence_non_deploy_skip(self):
@@ -575,7 +508,6 @@ class TestS5DeployEvidence:
         assert res.get("version_ok") is True
 
     def test_evidence_version_mismatch_fail(self):
-        """版本指纹明确不匹配 → 校验不通过（收口转 failed）。"""
         from src.domains.runtime.engine.deploy_evidence import check_deploy_evidence
         from src.domains.runtime.engine.service import get_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0, worker_version="202610101200")
@@ -588,7 +520,6 @@ class TestS5DeployEvidence:
         assert res.get("version_ok") is False
 
     def test_evidence_health_unreachable_skip(self):
-        """健康检查不可达 → 该维度 skip（None），不阻断（不误杀）。"""
         from src.domains.runtime.engine.deploy_evidence import check_deploy_evidence
         from src.domains.runtime.engine.service import get_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0, worker_version="202610301316")
@@ -601,7 +532,6 @@ class TestS5DeployEvidence:
         assert res.get("health_ok") is None
 
     def test_evidence_health_non_200_fail(self):
-        """健康检查可达但非 2xx → 校验不通过（SSRF 护栏显式放行后仍按明确矛盾判失败）。"""
         from unittest.mock import patch
         from src.domains.runtime.engine.deploy_evidence import check_deploy_evidence
         from src.domains.runtime.engine.service import get_task
@@ -615,7 +545,6 @@ class TestS5DeployEvidence:
                        env_extra={"EXPECTED_VERSION": "202610301316",
                                   "HEALTH_URL": f"http://127.0.0.1:{port}/health"},
                        prompt="升级到目标版本 202610301316")
-            # 回环地址默认被 SSRF 护栏 skip；此处显式放行以验证"可达但非 2xx"分支
             with patch("src.domains.runtime.engine.deploy_evidence._is_blocked_target", return_value=False):
                 res = check_deploy_evidence(get_task("t_i537_ev5"))
             assert res["checked"] is True
@@ -625,7 +554,6 @@ class TestS5DeployEvidence:
             srv.shutdown()
 
     def test_evidence_result_text_no_false_deploy(self):
-        """QA Required：result_text 自由文本含"升级/version"不得误判部署类。"""
         from src.domains.runtime.engine.deploy_evidence import check_deploy_evidence
         from src.domains.runtime.engine.service import get_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0, worker_version="202610101200")
@@ -638,7 +566,6 @@ class TestS5DeployEvidence:
         assert res["passed"] is True
 
     def test_evidence_text_extracted_version_not_fail(self):
-        """QA Required：无 EXPECTED_VERSION 显式预期 → 文本提取版本仅参考，不判版本失败。"""
         from src.domains.runtime.engine.deploy_evidence import check_deploy_evidence
         from src.domains.runtime.engine.service import get_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0, worker_version="202610101200")
@@ -651,7 +578,6 @@ class TestS5DeployEvidence:
         assert res.get("referenced_version") == "202610301316", "文本提取版本仅作诊断参考"
 
     def test_evidence_health_ssrf_loopback_skip(self):
-        """QA Recommended：回环地址健康检查 → skip 且不发起出站请求（SSRF 防护）。"""
         from unittest.mock import patch
         from src.domains.runtime.engine.deploy_evidence import check_deploy_evidence
         from src.domains.runtime.engine.service import get_task
@@ -666,7 +592,6 @@ class TestS5DeployEvidence:
         assert res["passed"] is True
 
     def test_evidence_health_ssrf_bad_scheme_skip(self):
-        """QA Recommended：非 http/https scheme → skip，不发起请求。"""
         from unittest.mock import patch
         from src.domains.runtime.engine.deploy_evidence import check_deploy_evidence
         from src.domains.runtime.engine.service import get_task
@@ -681,7 +606,6 @@ class TestS5DeployEvidence:
         assert res["passed"] is True
 
     def test_poll_evidence_gate_mismatch(self):
-        """QA Recommended：poll 接入 evidence 校验——版本不匹配 → exec failed 带详情。"""
         import asyncio
         from src.domains.runtime.engine.scheduler import _poll_dispatched_completion
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0, worker_version="202610101200")
@@ -708,7 +632,6 @@ class TestS5DeployEvidence:
         assert "版本" in (ex[1] or ""), "error 应带 evidence 详情"
 
     def test_poll_evidence_gate_pass(self):
-        """QA Recommended：poll 接入 evidence 校验——版本匹配 → exec success。"""
         import asyncio
         from src.domains.runtime.engine.scheduler import _poll_dispatched_completion
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0, worker_version="202610301316")
@@ -733,7 +656,6 @@ class TestS5DeployEvidence:
         assert _exec_row(9545)[0] == "success"
 
     def test_zombie_evidence_gate_mismatch(self):
-        """QA Recommended：zombie recovery 接入 evidence 校验——版本不匹配 → exec failed。"""
         from src.domains.runtime.engine.scheduler import _reap_zombie_executions
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0, worker_version="202610101200")
         _seed_task("t_i537_ev14", RT_REMOTE, 9546, status="completed", event_type="autopilot_event", skill="upgrade-master",
@@ -746,7 +668,6 @@ class TestS5DeployEvidence:
         assert "版本" in (ex[1] or ""), "error 应带 evidence 详情"
 
     def test_zombie_evidence_gate_pass(self):
-        """QA Recommended：zombie recovery 接入 evidence 校验——版本匹配 → exec success。"""
         from src.domains.runtime.engine.scheduler import _reap_zombie_executions
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0, worker_version="202610301316")
         _seed_task("t_i537_ev16", RT_REMOTE, 9548, status="completed", event_type="autopilot_event", skill="upgrade-master",
@@ -758,7 +679,6 @@ class TestS5DeployEvidence:
         assert ex[0] == "success"
 
     def test_finalize_autopilot_evidence_gate_mismatch(self):
-        """收口接入：成功分支前置 evidence 校验，版本不匹配 → exec failed 带详情。"""
         from src.domains.runtime.engine.scheduler import _finalize_autopilot_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0, worker_version="202610101200")
         _seed_task("t_i537_ev6", RT_REMOTE, 9538, status="running", skill="upgrade-master",
@@ -783,7 +703,6 @@ class TestS5DeployEvidence:
         assert _exec_row(9539)[0] == "success"
 
     def test_finalize_autopilot_non_deploy_unchanged(self):
-        """非部署类任务不校验，成功收口保持原行为。"""
         from src.domains.runtime.engine.scheduler import _finalize_autopilot_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0, worker_version="202610301316")
         _seed_task("t_i537_ev8", RT_REMOTE, 9540, status="running", skill="",

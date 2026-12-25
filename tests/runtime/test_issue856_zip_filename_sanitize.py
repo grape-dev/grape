@@ -1,15 +1,3 @@
-"""Issue #856：技能上传/更新链 UploadFile.filename 路径穿越防护测试。
-
-覆盖（CWE-22）：
-- P1 恶意 filename 400：/tmp/evil.env（绝对路径）、../../evil（穿越且无 .zip）、
-     ../../evil.zip（穿越 + .zip）、..\\..\\evil.zip（反斜杠归一后穿越）
-- P2 磁盘零副作用：恶意请求不产生 tmp_dir 之外的文件（/tmp/evil.env 不存在）
-- P3 空/None filename 默认 skill.zip 行为不变（正常 zip 正常校验）
-- P4 正常回归：skill.zip / skill-x.zip 上传与更新成功
-- P5 chmod realpath 前缀校验：伪造穿越成员名不抛异常（extractall 已拦截）
-
-Mock 策略对齐 test_issue561_skill_update.py（临时 SQLite + 内存存储 + 路由直调）。
-"""
 import asyncio
 import hashlib
 import io
@@ -92,8 +80,6 @@ def wdb(tmp_path, monkeypatch):
     conn.execute(_VERSION_DDL)
     sqlite3_conn.commit()
     db_obj = _DB(sqlite3_conn)
-    # RLock（对齐生产 session_manager.db_lock）：log_audit 持锁内会再进
-    # _next_seq/_get_last_hash 重取同一把锁，非重入 Lock 会自死锁。
     db_lock = threading.RLock()
     import src.kernel.session_manager as sm
     import src.domains.mgmt.user.db as user_db
@@ -159,9 +145,6 @@ def _seed_skill(wdb, user_id=7, name="my-skill"):
     return cur.lastrowid
 
 
-# ---------------------------------------------------------------------------
-# P1/P2 恶意 filename → 400 且磁盘零副作用（上传 + 更新两链）
-# ---------------------------------------------------------------------------
 
 EVIL_NAMES = ["/tmp/evil.env", "../../evil", "../../evil.zip", "..\\..\\evil.zip",
               "/tmp/evil.zip", "a/../../evil.zip", ".."]
@@ -193,12 +176,8 @@ def test_update_rejects_malicious_filename(wdb, bad_name):
     _assert_no_side_effect()
 
 
-# ---------------------------------------------------------------------------
-# P3 空/None filename → 默认 skill.zip 行为不变
-# ---------------------------------------------------------------------------
 
 def test_upload_none_filename_bad_zip_defaults(wdb):
-    # None filename：走默认名 skill.zip 落盘，非 zip 内容 → BadZipFile 400（证明默认名走完整链）
     from fastapi import HTTPException
     with pytest.raises(HTTPException) as ei:
         _call_upload(wdb, b"not-a-zip", None)
@@ -211,7 +190,6 @@ def _mk_uploadfile(data, filename):
 
 
 def test_upload_none_filename_valid_zip(wdb):
-    # None filename + 有效 zip：行为与 skill.zip 一致（成功上传）
     r = _call_upload(wdb, _make_zip("my-skill"), None)
     assert r["message"].startswith("技能 my-skill 上传成功") or "上传成功" in r["message"]
 
@@ -221,9 +199,6 @@ def test_upload_empty_filename_valid_zip(wdb):
     assert "上传成功" in r["message"]
 
 
-# ---------------------------------------------------------------------------
-# P4 正常回归：skill.zip / skill-x.zip 上传与更新成功
-# ---------------------------------------------------------------------------
 
 def test_upload_normal_filename_ok(wdb):
     r = _call_upload(wdb, _make_zip("my-skill"), "skill.zip")
@@ -240,9 +215,6 @@ def test_update_normal_filename_ok(wdb):
     assert row[0] == 1
 
 
-# ---------------------------------------------------------------------------
-# 单元级：_safe_zip_name 行为
-# ---------------------------------------------------------------------------
 
 def test_safe_zip_name_unit():
     from src.domains.mgmt.routes.skills import _safe_zip_name
@@ -262,9 +234,6 @@ def test_safe_zip_name_unit():
     assert _safe_zip_name("..") == ""
 
 
-# ---------------------------------------------------------------------------
-# P5 chmod realpath 前缀校验（_restore_zip_permissions 深度防御）
-# ---------------------------------------------------------------------------
 
 def test_restore_zip_permissions_skips_escaping_member(tmp_path):
     from src.domains.mgmt.routes.skills import _restore_zip_permissions
@@ -282,4 +251,4 @@ def test_restore_zip_permissions_skips_escaping_member(tmp_path):
         zf.writestr(zi, "evil")
     with zipfile.ZipFile(buf, "r") as zf:
         _restore_zip_permissions(zf, extract_dir)
-    assert os.stat(victim).st_mode == st_before  # 穿越成员未 chmod
+    assert os.stat(victim).st_mode == st_before

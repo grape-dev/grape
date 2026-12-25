@@ -1,14 +1,3 @@
-"""Issue #4925：worker 代码指纹可复现回归。
-
-两处缺陷：
-1. ``_manifest_version()`` 的 legacy shim 段按 ``packaging/legacy-entry-src`` 取源，
-   而 MANIFEST 不含 packaging/、包内 ``src/runtime/*`` 仅构建期注入 → 安装态计 0 条，
-   全新安装恒报 VERSION 不一致；
-2. ``os.walk`` 的 ``dirs`` 未排序 → 目录物理创建序进入 hash 输入，同内容跨机指纹不同。
-
-验收：安装态树（无 packaging/）与构建态树（有 packaging/legacy-entry-src/）指纹相等；
-内容一致、目录创建序不同的两棵树指纹相等。
-"""
 import os
 import sys
 
@@ -37,7 +26,6 @@ def _patch(monkeypatch, wp, root, manifest, legacy_src):
 
 
 def test_install_state_fingerprint_equals_build_state(tmp_path, monkeypatch):
-    """构建态（有 packaging/legacy-entry-src）与安装态（包内 src/runtime/*）指纹相等。"""
     import src.kernel.worker_package as wp
 
     manifest = ["src/__init__.py", "src/kernel/"]
@@ -52,7 +40,6 @@ def test_install_state_fingerprint_equals_build_state(tmp_path, monkeypatch):
     _patch(monkeypatch, wp, build_root, manifest, legacy_src)
     build_fp = wp._manifest_version()
 
-    # 安装态：解压后的包只剩 src/runtime/*，没有 packaging/。
     install_root = tmp_path / "install"
     _write(install_root, "src/__init__.py", "")
     _write(install_root, "src/kernel/config.py", "X = 1\n")
@@ -69,17 +56,10 @@ def test_install_state_fingerprint_equals_build_state(tmp_path, monkeypatch):
 
 
 def test_build_tree_residual_src_runtime_ignored(tmp_path, monkeypatch):
-    """构建树残留与 packaging 源内容不同的 src/runtime，指纹须等于安装态指纹。
-
-    M-1 回归：判据须以 ``legacy_entry_members()``（packaging/legacy-entry-src）优先，
-    不能因构建机残留旧 src/runtime 就改用它取源——否则构建期注入用的是 packaging
-    源、指纹却哈希残留副本，构建态与安装态指纹分叉。
-    """
     import src.kernel.worker_package as wp
 
     manifest = ["src/__init__.py", "src/kernel/"]
 
-    # 安装态：src/runtime/* = packaging 源内容。
     install_root = tmp_path / "install"
     _write(install_root, "src/__init__.py", "")
     _write(install_root, "src/kernel/config.py", "X = 1\n")
@@ -88,7 +68,6 @@ def test_build_tree_residual_src_runtime_ignored(tmp_path, monkeypatch):
     _patch(monkeypatch, wp, install_root, manifest, install_root / "packaging" / "legacy-entry-src")
     install_fp = wp._manifest_version()
 
-    # 构建态：packaging 源与上一致，但构建树里残留了内容不同的 src/runtime。
     build_root = tmp_path / "build_residual"
     _write(build_root, "src/__init__.py", "")
     _write(build_root, "src/kernel/config.py", "X = 1\n")
@@ -106,7 +85,6 @@ def test_build_tree_residual_src_runtime_ignored(tmp_path, monkeypatch):
 
 
 def test_fingerprint_independent_of_directory_creation_order(tmp_path, monkeypatch):
-    """内容一致、目录创建顺序不同的两棵树指纹相等。"""
     import src.kernel.worker_package as wp
 
     manifest = ["src/"]
@@ -133,7 +111,6 @@ def test_fingerprint_independent_of_directory_creation_order(tmp_path, monkeypat
 
 
 def test_runtime_state_still_excluded_from_fingerprint(tmp_path, monkeypatch):
-    """非代码变更（data/logs/cache 等）仍不影响指纹，_EXCLUDE_DIR_NAMES 语义不回退。"""
     import src.kernel.worker_package as wp
 
     manifest = ["src/"]

@@ -1,10 +1,3 @@
-"""Issue #3994：skills list 仓库定位参数口径统一（契约/文档断言）。
-
-方案（Spec 选项 2）：服务端 OpenAPI 端点 summary/description 与帮助文档统一
-`--repo "owner/repo"` 口径，不新增 `--owner`；`$REPO_FULL_NAME` 为无 provider
-前缀形式，另接受可选的 `gitcode:`/`github:` 前缀；列表端点按 repo 过滤并按
-调用方身份鉴权，不做 owner 派生。本测试锁定契约与文档不回退。
-"""
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -32,7 +25,6 @@ def _skills_list_doc_section() -> str:
 
 
 def test_skills_list_summary_declares_repo_scope_at_cli_help_top():
-    """CLI 帮助首行来自端点 summary——必须在此声明仓库定位口径与无独立 --owner。"""
     summary = _skills_list_get_op().get("summary", "")
     assert "owner/repo" in summary, f"端点 summary 缺 owner/repo 口径: {summary!r}"
     assert "REPO_FULL_NAME" in summary, f"端点 summary 未映射 $REPO_FULL_NAME: {summary!r}"
@@ -43,7 +35,6 @@ def test_skills_list_summary_declares_repo_scope_at_cli_help_top():
 
 
 def test_skills_list_endpoint_description_declares_repo_scope():
-    """端点 description 说明取值形式、前缀边界与无独立 --owner 的原因。"""
     description = _skills_list_get_op().get("description", "")
     assert "owner/repo" in description, f"端点 description 缺 owner/repo 口径: {description!r}"
     assert "REPO_FULL_NAME" in description, \
@@ -55,7 +46,6 @@ def test_skills_list_endpoint_description_declares_repo_scope():
 
 
 def test_skills_list_repo_query_description_declares_repo_scope():
-    """repo 查询参数 description 补 owner/repo 取值与无独立 --owner，保留 #1790 格式说明。"""
     op = _skills_list_get_op()
     repo_param = next(p for p in op["parameters"] if p["name"] == "repo")
     description = repo_param.get("description", "")
@@ -67,7 +57,6 @@ def test_skills_list_repo_query_description_declares_repo_scope():
 
 
 def test_help_api_skills_doc_declares_repo_scope():
-    """help/api/05-skills.md 的 GET /api/skills repo 行补 owner/repo + $REPO_FULL_NAME 口径。"""
     section = _skills_list_doc_section()
     assert "owner/repo" in section, "05-skills.md 技能列表段缺 owner/repo 口径"
     assert "REPO_FULL_NAME" in section, "05-skills.md 技能列表段缺 $REPO_FULL_NAME 映射"
@@ -75,7 +64,6 @@ def test_help_api_skills_doc_declares_repo_scope():
 
 
 def test_help_usage_cli_doc_has_skills_list_repo_full_name_example():
-    """help/usage/cli.md 含 grape skills list --repo "$REPO_FULL_NAME" 标准示例与变量映射。"""
     text = _CLI_DOC.read_text(encoding="utf-8")
     assert 'grape skills list --repo "$REPO_FULL_NAME"' in text, \
         'cli.md 缺 `grape skills list --repo "$REPO_FULL_NAME"` 标准示例'

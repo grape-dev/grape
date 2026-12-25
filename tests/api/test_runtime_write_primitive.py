@@ -1,4 +1,3 @@
-"""runtime.public 会话/任务写原语单测（P3-5g）：账号级联、渠道会话、VOD、会话摘绑、trace 回填。"""
 import contextlib
 
 from src.domains.runtime import public as rt
@@ -44,18 +43,12 @@ def install(monkeypatch, cur):
 
 
 def install_own(monkeypatch, cur):
-    """自有 DSN 拓扑（`_any_cursor` 走 db_registry.cursor，autocommit 不提交）。
-
-    Issue #4375：`_any_cursor` 已收口到内核唯一路由判定 `route_of`（经 `cursor_for`），
-    拓扑模拟必须把路由钉到 `domain`，只 patch `uses_own_dsn` 会按「单库拓扑」落到进程主库。
-    """
     monkeypatch.setattr(db_registry, "uses_own_dsn", lambda _d: True)
     monkeypatch.setattr(db_registry, "route_of", lambda _d: "domain")
     return install(monkeypatch, cur)
 
 
 def install_tx(monkeypatch, cur):
-    """自有 DSN 拓扑：`_any_tx()` 走 db_registry.transaction。"""
 
     @contextlib.contextmanager
     def _tx(domain):
@@ -81,7 +74,6 @@ def test_purge_user_rows_deletes_four_tables(monkeypatch):
 
 
 def test_purge_user_rows_reuses_caller_cursor_in_single_db(monkeypatch):
-    """单库拓扑：复用调用方游标（不另开连接、不自行提交）。"""
     cur = FakeCursor(rowcounts=[2, 0, 4, 1])
     called = {"cursor": 0}
 
@@ -157,12 +149,6 @@ def test_clear_agent_session_runtime(monkeypatch):
 
 
 def test_ensure_agent_session_is_insert_ignore(monkeypatch):
-    """ensure_agent_session 必须幂等（SQL OR IGNORE）且返回值读游标 rowcount。
-
-    两个坑都踩过：SQL 退化成普通 INSERT（重复建会话撞主键），返回值改用 exec_any
-    （自有 DSN 下恒 0，调用方拿 0 当「已存在」）。所以这里既断言 SQL 形态，
-    也断言返回值来自游标 rowcount。
-    """
     cur = FakeCursor(rowcounts=[1])
 
     @contextlib.contextmanager
@@ -173,7 +159,6 @@ def test_ensure_agent_session_is_insert_ignore(monkeypatch):
     assert rt.ensure_agent_session("sid-1", "gitcode:o/r", "vod") == 1
     sql, args = cur.executed[0]
     assert sql.startswith("INSERT OR IGNORE INTO devops_agent_session")
-    # 列序：id, repo_key, agent_type, runtime_id, skill, skill_id, token, status, enable, subscribe_events
     assert args[:3] == ("sid-1", "gitcode:o/r", "vod")
 
 
@@ -193,7 +178,6 @@ def test_stamp_task_traces_empty_is_noop(monkeypatch):
     assert cur.executed == []
 
 
-# ---- 凭据使用审计原语（c53729dc0 把 SQL 从 kernel 下沉到 runtime 域）----
 
 _AUDIT_INSERT_SQL = (
     "INSERT INTO grape_t_credential_usage_log (id, credential_id, credential_kind, "
@@ -210,7 +194,6 @@ def test_credential_usage_log_insert_many_empty_is_noop(monkeypatch):
 
 
 def test_credential_usage_log_insert_many_keeps_column_order(monkeypatch):
-    """批量写入保持调用方的九列行序（kernel 侧攒批不重排列）。"""
     cur = install_own(monkeypatch, FakeCursor())
     rows = [("id-1", "cred-1", "user_credentials", "7", "gitcode:o/r",
              "1", "task", "token_fetch", "2026-11-11 00:00:00"),
@@ -221,8 +204,6 @@ def test_credential_usage_log_insert_many_keeps_column_order(monkeypatch):
 
 
 def test_credential_usage_log_prune_two_step_per_page(monkeypatch):
-    """两步查删（SELECT id LIMIT → DELETE IN 列表）：MySQL 禁 IN 子查询带 LIMIT（1235）。"""
-    # rowcount 序列对齐 execute：SELECT(忽略) / DELETE(2) / SELECT(忽略) / DELETE(1)
     cur = install_own(monkeypatch, FakeCursor(rowcounts=[0, 2, 0, 1],
                                               fetch_pages=[["a", "b"], ["c"]]))
     assert rt.credential_usage_log_prune("2026-01-01 00:00:00", batch=2) == 3

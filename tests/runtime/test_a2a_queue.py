@@ -1,7 +1,3 @@
-"""A2A 队列化改造测试：queue 模式入队 / direct 模式线程 / pipeline executing 派生。
-
-见 docs/new-version2/a2a-queue-refactor-design.md §五·1 用例 T1-T8。
-"""
 import json, os
 import pytest
 
@@ -15,7 +11,6 @@ class TestA2AQueue:
             c = db.cursor()
             c.execute("DELETE FROM agent_tasks")
             c.execute("DELETE FROM events WHERE repo_key LIKE 'test_%' OR repo_key LIKE 'gitcode:test_%' OR repo_key LIKE 'gitcode:org/test%' OR repo_key LIKE 'gitcode:org/pipeline-test%' OR repo_key LIKE 'gitcode:owner/repo%' OR repo_key LIKE 'owner/repo%'")
-            # issue_state 表在 Phase C5 已 DROP（字段收编进 issue 单表），容错跳过
             try:
                 c.execute("DELETE FROM issue_state WHERE repo_key LIKE 'gitcode:owner/repo%' OR repo_key LIKE 'owner/repo%'")
             except Exception:
@@ -23,13 +18,10 @@ class TestA2AQueue:
             c.execute("DELETE FROM devops_agent_session WHERE repo_key LIKE 'gitcode:owner/repo%' OR repo_key LIKE 'owner/repo%' OR id LIKE 'sess-a2a-%'")
             c.execute("DELETE FROM agent_runtimes WHERE credential_id IN (SELECT id FROM runtime_credentials WHERE name LIKE 'a2a-cred-%')")
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'a2a-cred-%'")
-            # a2a-input-validation-fix：A2A 现在校验仓库真实性（managed_repos），
-            # 测试种子数据同步插入/清理托管记录，让校验与测试数据对齐
             try:
                 c.execute("DELETE FROM managed_repos WHERE repo_key='gitcode:owner/repo'")
             except Exception:
                 pass
-            # a2a-input-validation-fix 之后：A2A 还要求 issue 在目标仓真实存在
             try:
                 c.execute("DELETE FROM issue WHERE repo_key='gitcode:owner/repo'")
             except Exception:
@@ -37,14 +29,12 @@ class TestA2AQueue:
             db.commit()
 
     def _seed_managed_repo(self):
-        """托管记录种子（a2a-input-validation-fix：A2A 校验仓库真实性）"""
         with db_lock:
             c = db.cursor()
             try:
                 c.execute(
                     "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
                     "VALUES ('gitcode:owner/repo', 'owner', 'repo', 'owner/repo')")
-                # A2A 入口校验 issue 必须在目标仓存在（跨仓转交需先建单），种子同步补一条
                 c.execute(
                     "INSERT INTO issue (user_id, repo_key, issue_number, title, status, stage, "
                     "owner_agent, scene_id, assignee) "
@@ -67,7 +57,6 @@ class TestA2AQueue:
         }
 
     def _seed_engine_and_session(self, agent="coding"):
-        """新模型（engine-selection-design.md v2）：远端引擎 + 会话 runtime_id，供派发选引擎。"""
         import uuid
         with db_lock:
             c = db.cursor()
@@ -112,7 +101,6 @@ class TestA2AQueue:
         return {"id": row[0], "event_seq": row[1], "issue_id": row[2],
                 "agent_type": row[3], "status": row[4], "server_url": row[5] or ""}
 
-    # T1: queue 模式 A2A 入队
     def test_t1_queue_mode_enqueues(self):
         from fastapi.testclient import TestClient
         from src.api.main import app
@@ -132,7 +120,6 @@ class TestA2AQueue:
         assert t["status"] in ("queued", "dispatched", "running")
         assert t["server_url"], "task 应带 server_url"
 
-    # T2: direct 模式 A2A 不建任务
     def test_t2_direct_mode_no_task(self):
         from fastapi.testclient import TestClient
         from src.api.main import app
@@ -147,7 +134,6 @@ class TestA2AQueue:
         assert after["tasks"] == before, "direct 模式不应创建 agent_tasks"
         assert after["a2a_events"] >= 1, "direct 模式仍应创建 a2a event"
 
-    # T3: task 与 event 关联（event_seq / issue_id / server_url）
     def test_t3_task_event_link(self):
         from fastapi.testclient import TestClient
         from src.api.main import app
@@ -167,7 +153,6 @@ class TestA2AQueue:
         from src.domains.mgmt.user.db import get_server_base_url
         assert t["server_url"] == get_server_base_url()
 
-    # T5: worker 消费后 events 回写 completed
     def test_t5_worker_complete_writes_event(self):
         from fastapi.testclient import TestClient
         from src.api.main import app
@@ -180,8 +165,6 @@ class TestA2AQueue:
         self._post_a2a(client, self._a2a_body())
         t = self._latest_task()
         assert t, "应已入队"
-        # 模拟 worker 完成：complete_task 会回写 event
-        # 需含结构化 JSON 产出（conclusion），否则被 premature end_turn 重试逻辑拦截
         svc.complete_task(t["id"], '{"conclusion": "test done"}', exit_code=0)
         with db_lock:
             c = db.cursor()
@@ -190,7 +173,6 @@ class TestA2AQueue:
         assert task[0] == "completed"
         assert row[0] == "completed", "events 应回写 completed"
 
-    # T6: queue_remote 同样入队
     def test_t6_remote_mode_enqueues(self):
         from fastapi.testclient import TestClient
         from src.api.main import app
@@ -202,8 +184,6 @@ class TestA2AQueue:
         self._post_a2a(client, self._a2a_body())
         assert self._latest_task() is not None, "queue_remote 应创建 agent_tasks"
 
-    # T7: pipeline executing 派生（A2A 入队后 executing=true）
-    # 用 queue_remote（无本地 worker 立即消费），任务保持 queued，_running_issue_ids 稳定命中
     def test_t7_pipeline_executing(self):
         from fastapi.testclient import TestClient
         from src.api.main import app
@@ -217,7 +197,6 @@ class TestA2AQueue:
         running = _running_issue_ids("gitcode:owner/repo")
         assert "#5" in running, f"A2A 入队后 _running_issue_ids 应含 #5, got {running}"
 
-    # T8: webhook 事件路径不回归（queue 模式入队不直接执行）
     def test_t8_webhook_still_enqueues(self):
         from fastapi.testclient import TestClient
         from src.api.main import app

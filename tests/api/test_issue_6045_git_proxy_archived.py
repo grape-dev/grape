@@ -1,4 +1,3 @@
-"""Issue #6045：git smart-HTTP 代理对 archived 响应的结构化归一。"""
 from __future__ import annotations
 
 import base64
@@ -50,7 +49,6 @@ def test_receive_pack_archived_returns_structured_error(monkeypatch):
     r = _client.post("/api/git-proxy/example-user/demo.git/git-receive-pack",
                      headers=_basic(), content=b"pack")
     assert r.status_code == 403
-    # 响应头 request-id 优先于文本内嵌
     assert r.headers["x-grape-error-code"] == "repo_archived"
     body = r.json()
     assert body["error_code"] == "repo_archived"

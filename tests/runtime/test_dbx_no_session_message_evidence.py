@@ -1,16 +1,3 @@
-"""devbox 全链实锤回归：认领后长期静默 ≠ 引擎从未启动。
-
-2026-12-24 在 devbox 全局沙箱链路（runtime 1697 / provider 7c916a22）实测：
-该部署的 agent_tasks.runtime_session_id 恒为空（平台所有历史任务实测皆空），
-旧判据「runtime_session_id 为空 + 最近 180s 无新 task_messages + 已超 90s」
-会把正在干活的任务判成「引擎从未启动」：
-- coding 任务 t_a34414150041 在 736s 被误杀（当时已有 131 条消息、PR #50 已开）；
-- qa 任务 t_24bec3c0157b 在 580s 被误杀（已有 175 条消息，正在跑门禁 pytest）。
-
-口径修正：判「引擎从未启动」必须同时满足「会话 id 为空」与「从未产生过任何
-task_messages」。静默窗口的回收交给普通孤儿/僵死路径（回炉、stale 回收），
-不能落「引擎启动失败」硬终态。
-"""
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -88,9 +75,8 @@ def test_predicate_requires_both_empty_session_and_no_message():
 
 
 def test_sweeper_keeps_running_task_that_already_reported_messages():
-    """有消息 = 引擎拉起过的实证：静默超窗也不能判「引擎启动失败」。"""
     _seed("t_9111a", seconds_ago=300)
-    _add_message("t_9111a", seconds_ago=240)  # 最近 180s 窗口外，但确实说过话
+    _add_message("t_9111a", seconds_ago=240)
 
     fixed = sns.sweep_claim_without_session_once()
 
@@ -99,7 +85,6 @@ def test_sweeper_keeps_running_task_that_already_reported_messages():
 
 
 def test_sweeper_still_fails_task_with_zero_messages():
-    """真正的「认领后从未起引擎」仍必须一次性判死（原语义不回归）。"""
     _seed("t_9111b", seconds_ago=300)
 
     fixed = sns.sweep_claim_without_session_once()

@@ -1,8 +1,3 @@
-"""Tests for FeishuAsync API client (new async implementation).
-
-替换原旧同步 feishu.py 的测试：token 缓存、消息发送、群成员分页等
-在新版 FeishuAsync（aiohttp 实现）上的等价覆盖。
-"""
 import asyncio
 import json
 import os
@@ -19,11 +14,6 @@ def _make_ctx(app_id="cli_feishu"):
 
 
 def _make_api_with_session():
-    """构造 FeishuAsync + mock aiohttp session。
-
-    session 用 MagicMock（非 AsyncMock）：其 .post/.get 调用返回普通对象，
-    可被 `async with` 正常处理；响应对象由 _http_response 提供 async CM。
-    """
     from src.domains.runtime.im.feishu_async import FeishuAsync
     api = FeishuAsync()
     session = MagicMock()
@@ -32,7 +22,6 @@ def _make_api_with_session():
 
 
 def _http_response(payload):
-    """构造支持 `async with` 的响应对象：__aenter__ 返回自身，json() 返回 payload。"""
     resp = MagicMock()
     resp.json = AsyncMock(return_value=payload)
     resp.__aenter__ = AsyncMock(return_value=resp)
@@ -42,7 +31,6 @@ def _http_response(payload):
 
 class TestGetTenantToken:
     def test_fetches_token_with_cache(self):
-        """首次获取 token，二次命中 ctx.token 缓存。"""
         from src.domains.runtime.im.feishu_async import FEISHU_BASE
         api, session = _make_api_with_session()
         ctx = _make_ctx()
@@ -58,12 +46,11 @@ class TestGetTenantToken:
         t1, t2 = asyncio.run(run())
         assert t1 == "tok_abc"
         assert t2 == "tok_abc"
-        assert session.post.call_count == 1  # 缓存命中
+        assert session.post.call_count == 1
         url = session.post.call_args[0][0]
         assert url == f"{FEISHU_BASE}/auth/v3/tenant_access_token/internal"
 
     def test_token_error_returns_empty(self):
-        """token API 异常返回空串。"""
         api, session = _make_api_with_session()
         ctx = _make_ctx()
         session.post.return_value = _http_response({"code": 10003})
@@ -76,7 +63,6 @@ class TestGetTenantToken:
 
 class TestReplyCard:
     def test_sends_card(self):
-        """reply_card 发送 interactive 卡片。"""
         api, session = _make_api_with_session()
         ctx = _make_ctx()
         api._ensure_token = AsyncMock(return_value="tok_test")
@@ -97,7 +83,6 @@ class TestReplyCard:
         assert card["header"]["template"] == "blue"
 
     def test_no_token_returns_empty(self):
-        """无 token 时不发送。"""
         api, session = _make_api_with_session()
         ctx = _make_ctx()
         api._ensure_token = AsyncMock(return_value="")
@@ -111,7 +96,6 @@ class TestReplyCard:
 
 class TestSendCardToUser:
     def test_sends_to_user(self):
-        """send_card_to_user 主动发送给 open_id。"""
         api, session = _make_api_with_session()
         ctx = _make_ctx()
         api._ensure_token = AsyncMock(return_value="tok_test")
@@ -132,7 +116,6 @@ class TestSendCardToUser:
 
 class TestReplyText:
     def test_reply_text(self):
-        """reply_text 发送纯文本。"""
         api, session = _make_api_with_session()
         ctx = _make_ctx()
         api._ensure_token = AsyncMock(return_value="tok_test")
@@ -150,7 +133,6 @@ class TestReplyText:
 
 class TestGetChatMembers:
     def test_returns_normalized_members(self):
-        """返回规范化 [{name, open_id}]，member_id → open_id。"""
         api, session = _make_api_with_session()
         ctx = _make_ctx()
         api._ensure_token = AsyncMock(return_value="tok_test")
@@ -176,7 +158,6 @@ class TestGetChatMembers:
         assert headers.get("Authorization") == "Bearer tok_test"
 
     def test_handles_pagination(self):
-        """has_more=true 时带 page_token 翻页。"""
         api, session = _make_api_with_session()
         ctx = _make_ctx()
         api._ensure_token = AsyncMock(return_value="tok_test")
@@ -206,7 +187,6 @@ class TestGetChatMembers:
         assert params2.get("page_token") == "pt_next"
 
     def test_no_token_returns_empty(self):
-        """无 token 返回空，不发请求。"""
         api, session = _make_api_with_session()
         ctx = _make_ctx()
         api._ensure_token = AsyncMock(return_value="")
@@ -218,7 +198,6 @@ class TestGetChatMembers:
         session.get.assert_not_called()
 
     def test_exception_isolation(self):
-        """异常时返回空列表不抛。"""
         api, session = _make_api_with_session()
         ctx = _make_ctx()
         api._ensure_token = AsyncMock(return_value="tok_test")
@@ -236,7 +215,6 @@ class TestGetChatMembers:
 
 class TestGetUserNickname:
     def test_get_user_name(self):
-        """get_user_name 返回昵称。"""
         api, session = _make_api_with_session()
         ctx = _make_ctx()
         api._ensure_token = AsyncMock(return_value="tok_test")

@@ -1,4 +1,3 @@
-"""REQ-07：重复 seed/升级不覆盖既有自定义角色与绑定。"""
 
 import pytest
 

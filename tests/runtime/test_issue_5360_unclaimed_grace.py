@@ -1,12 +1,3 @@
-"""Issue #5360：900s 排队超时误判（池内引擎空闲但 claimer 暂未拉取）。
-
-覆盖 Spec 验收：
-1. 空闲但 claimer 暂未拉取 → 硬窗口命中 unclaimed 先给一次宽限并主动触发 claim
-   拉取，宽限内可被正常认领。
-2. 真无 claimer → 宽限用尽后 failed，原因明确（已复查/宽限次数）。
-3. all_busy 等非 unclaimed 判死不宽限、不覆盖既有口径。
-4. selector 轨与 id 轨同语义（仅 unclaimed 宽限一次，用尽后判死；all_busy 不宽限）。
-"""
 import json
 import os
 import sys
@@ -18,7 +9,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 SID = "is5360"
 EVT_BASE = 53600
@@ -106,7 +97,6 @@ def _healthy(monkeypatch):
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
 
 
-# ===== 1. 空闲但 claimer 暂未拉取 → 一次宽限 + 主动触发 claim → 宽限内成功认领 =====
 
 def test_idle_engine_unclaimed_gets_one_grace_then_claim_succeeds(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -125,8 +115,6 @@ def test_idle_engine_unclaimed_gets_one_grace_then_claim_succeeds(monkeypatch):
     svc._check_stale_queued_tasks()
 
     status, _rt, errors, rid = _row("t_i5360_claim")
-    # Issue #7400：服务端补偿只投递 bound-claim 身份（不代替引擎认领——认领后没有
-    # 执行器会悬空），目标引擎据此自行原子认领并执行；投递后仍由一次性宽限兜底。
     assert status == "queued", f"补偿投递阶段任务应保持 queued，实际 {status}"
     assert int(rid or 0) == 0
     assert _wake_calls, "补偿投递时必须定向唤醒目标引擎"
@@ -140,13 +128,11 @@ def test_idle_engine_unclaimed_gets_one_grace_then_claim_succeeds(monkeypatch):
     assert _row("t_i5360_claim")[0] == "running", "认领后应转 running 进入执行通道"
 
 
-# ===== 2. 真无 claimer → 宽限用尽后 failed 且原因明确 =====
 
 def test_grace_exhausted_without_claimer_fails_with_clear_reason(monkeypatch):
     from src.domains.runtime.engine import service as svc
 
     _healthy(monkeypatch)
-    # 隔离 #7400 服务端补偿，覆盖「真无 claimer」时宽限用尽的既有语义。
     monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
     _mk_engine(53602, tag="coding")
     _mk_task("t_i5360_dead", "queued",
@@ -168,7 +154,6 @@ def test_grace_exhausted_without_claimer_fails_with_clear_reason(monkeypatch):
         f"用尽态必须保留两态可辨标记，实际 {errors!r}")
 
 
-# ===== 3. all_busy 不覆盖：不宽限，首个硬窗口直接判死 =====
 
 def test_all_busy_not_graced_and_fails_immediately(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -190,18 +175,15 @@ def test_all_busy_not_graced_and_fails_immediately(monkeypatch):
         "all_busy 不适用宽限，不得写宽限标记")
 
 
-# ===== 4. selector 轨同语义：可达先宽限，用尽后判死 =====
 
 def test_selector_track_gets_one_grace_then_fails(monkeypatch):
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.engine_select as es
 
     _healthy(monkeypatch)
-    # 隔离 #7400 服务端补偿，覆盖 selector 宽限两态语义。
     monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
     monkeypatch.setattr(es, "selector_enqueue_failure_reason", lambda *a, **kw: "")
     monkeypatch.setattr(svc, "_check_pool_selector_reachable", lambda *a, **kw: True)
-    # 空闲引擎存在（unclaimed）→ selector 轨应复用分类尺子后给一次宽限。
     _mk_engine(53604, tag="coding")
 
     _mk_task("t_i5360_sel", "queued",
@@ -225,7 +207,6 @@ def test_selector_track_gets_one_grace_then_fails(monkeypatch):
         f"selector 判死原因必须说明已复查/宽限，实际 errors={errors!r}")
 
 
-# ===== 5. selector 轨 all_busy 不宽限：与 id 轨同尺，满槽不算 unclaimed =====
 
 def test_selector_track_all_busy_not_graced_and_fails_immediately(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -234,7 +215,6 @@ def test_selector_track_all_busy_not_graced_and_fails_immediately(monkeypatch):
     _healthy(monkeypatch)
     monkeypatch.setattr(es, "selector_enqueue_failure_reason", lambda *a, **kw: "")
     monkeypatch.setattr(svc, "_check_pool_selector_reachable", lambda *a, **kw: True)
-    # 引擎满槽（max_concurrent=1，已有 running 占满）→ 分类为 all_busy，不得宽限。
     _mk_engine(53605, tag="coding", max_concurrent=1)
     _mk_task("t_i5360_sel_busy_hold", "running", ago=5, tag="coding",
              isid=SID + "-sel-busy-holder", runtime_id=53605)
@@ -250,10 +230,8 @@ def test_selector_track_all_busy_not_graced_and_fails_immediately(monkeypatch):
     assert svc._UNCLAIMED_GRACE_MARKER not in (errors or ""), (
         "selector all_busy 不适用宽限，不得写宽限标记")
 
-# ===== 6. 诊断通道近上限时 marker 仍必须可见（防宽限反复授予、永不到期） =====
 
 def test_append_diag_keeps_marker_when_plain_text_near_limit():
-    """历史纯文本 errors 接近 8000 上限时，新追加的宽限 marker 不得被截断丢弃。"""
     from src.domains.runtime.engine import queue_starve as qs
 
     raw = "x" * (qs._MAX_ERRORS_TEXT - 10)
@@ -265,7 +243,6 @@ def test_append_diag_keeps_marker_when_plain_text_near_limit():
 
 
 def test_request_claim_now_reports_delivery(monkeypatch):
-    """无运行循环 → 返回 False；有循环/事件且投递成功 → 返回 True。"""
     import src.domains.runtime.engine.local_claimer as lc
 
     monkeypatch.setattr(lc, "_WAKE_LOOP", None)

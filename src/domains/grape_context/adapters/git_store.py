@@ -18,8 +18,6 @@ from src.domains.grape_context.kinds.registry import KindRegistry
 ROLLING_BRANCH = "grape-context"
 CONTEXT_ROOT = "grape-context"
 MANIFEST_REL = "manifest.json"
-# Numeric rationale: bounded read-after-merge confirmation; provisional bounds.
-# <undecided: VCS default-branch visibility lag after merge>
 _CONFIRM_ATTEMPTS = 5
 _CONFIRM_INTERVAL_SECONDS = 1.0
 
@@ -173,7 +171,6 @@ class GitStoreAdapter:
         return str(base_ref or pr.get("target_branch") or pr.get("base_branch") or "")
 
     def _find_open_pr(self, client, branch: str, base: str):
-        # <undecided: open PR page distribution; bound avoids unbounded upstream reads>
         prs = client.list_prs(state="open", head=branch, max_pages=2)
         if isinstance(prs, dict):
             if prs.get("error"):

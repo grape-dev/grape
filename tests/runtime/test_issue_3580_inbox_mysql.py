@@ -1,18 +1,3 @@
-"""Issue #3580/P3：webhook 收件箱在 **真 MySQL** 上的契约用例（opt-in）。
-
-为什么需要这份用例：`tests/runtime/test_issue_3580_gitlab_multi_instance.py` 里的
-收件箱用例跑在 conftest 强制的 SQLite 上，而线上事故全部只在 MySQL 侧出现：
-
-- `last_error` 是 TEXT/MEDIUMTEXT 列，MySQL 不允许 `DEFAULT ''`；插入时省略该列在
-  严格模式下直接 1364（SQLite 永远测不出来，当初就是这个 P0 绿测上线后 500）；
-- 索引列/前缀长度、`INSERT ... ON DUPLICATE` 的方言差异；
-- 默认 REPEATABLE READ：不结束事务就轮询，控制台读到的是旧快照，
-  worker 明明写完了也看不见（所以下面的读取统一 `commit()` 后再读）。
-
-设计纪律：默认 **skip**，绝不连应用库。只有显式给出 `GRAPE_TEST_MYSQL_DSN`
-（形如 `mysql://user:pass@host:3306/db`，库必须是可随意清空的**专用测试库**）才跑，
-CI 里由 MySQL service 提供该 DSN。用例只 CREATE TABLE / DELETE 行，不 DROP 库。
-"""
 from __future__ import annotations
 
 import os
@@ -44,19 +29,16 @@ def _dsn_parts(dsn: str) -> dict:
 
 @pytest.fixture()
 def compat_db(monkeypatch):
-    """把 webhook_inbox 的模块级 db/db_lock 换成隔离 MySQL 连接，用完清行。"""
     from src.kernel.mysql_compat import MySQLCompatDB
     import src.domains.runtime.webhook_inbox as wi
 
     db = MySQLCompatDB(charset="utf8mb4", **_dsn_parts(_DSN))
     lock = threading.RLock()
-    # 每个用例都从空表开始：DDL 用 CREATE TABLE IF NOT EXISTS，残留旧形态会让
-    # 「建表形态守卫」永远绿（实测：不 DROP 时把 DDL 退回 NOT NULL 也测不出）。
     c = db.cursor()
     try:
         c.execute("DROP TABLE IF EXISTS grape_t_webhook_inbox")
         db.commit()
-    except Exception:  # noqa: BLE001 - 空库首跑属正常
+    except Exception:
         db.rollback()
 
     monkeypatch.setattr(wi, "db", db, raising=False)
@@ -68,13 +50,12 @@ def compat_db(monkeypatch):
         c = db.cursor()
         c.execute("DELETE FROM grape_t_webhook_inbox")
         db.commit()
-    except Exception:  # noqa: BLE001
+    except Exception:
         db.rollback()
     db.close()
 
 
 def _read(db, sql, params=None):
-    """读一行：MySQL 默认 REPEATABLE READ，读完必须 commit 才看得到别人写入。"""
     c = db.cursor()
     c.execute(sql, params or ())
     row = c.fetchone()
@@ -83,7 +64,6 @@ def _read(db, sql, params=None):
 
 
 def test_inbox_table_ddl_is_mysql_safe(compat_db):
-    """建表 DDL 在 MySQL 上跑得通，且 last_error 可空（TEXT 不能带 DEFAULT ''）。"""
     from src.domains.runtime.webhook_inbox import ensure_webhook_inbox_table
 
     assert ensure_webhook_inbox_table() is True
@@ -100,7 +80,6 @@ def test_inbox_table_ddl_is_mysql_safe(compat_db):
 
 
 def test_enqueue_is_idempotent_and_redacts_headers(compat_db):
-    """入队落库：同投递第二次幂等复用同一行，敏感验签头不落库、正文保留。"""
     from src.domains.runtime.webhook_inbox import enqueue_webhook, ensure_webhook_inbox_table
 
     ensure_webhook_inbox_table()
@@ -120,7 +99,6 @@ def test_enqueue_is_idempotent_and_redacts_headers(compat_db):
     )
     assert dup["duplicate"] is True and dup["id"] == first["id"]
 
-    # 敏感验签头不落库，正文/事件类型保留
     headers = _read(
         compat_db, "SELECT headers FROM grape_t_webhook_inbox WHERE id=?", (first["id"],)
     )[0]
@@ -132,8 +110,6 @@ def test_enqueue_is_idempotent_and_redacts_headers(compat_db):
 
 
 def test_strict_mode_reproduces_legacy_1364(compat_db):
-    """反证：本用例跑在真正严格的 MySQL 上——把列退回旧的 NOT NULL 形态后，
-    任何省略 last_error 的 INSERT 必然 1364。所以上面几条绿不是“库太宽松”。"""
     import pymysql
 
     from src.domains.runtime.schema_ddl import _WEBHOOK_INBOX_DDL
@@ -142,7 +118,6 @@ def test_strict_mode_reproduces_legacy_1364(compat_db):
     c.execute("DROP TABLE IF EXISTS grape_t_webhook_inbox")
     c.execute(_WEBHOOK_INBOX_DDL)
     compat_db.commit()
-    # 模拟兼容层剥掉 TEXT 字面默认值后的存量库形态
     c.execute("ALTER TABLE grape_t_webhook_inbox MODIFY last_error MEDIUMTEXT NOT NULL")
     compat_db.commit()
 
@@ -159,7 +134,6 @@ def test_strict_mode_reproduces_legacy_1364(compat_db):
     assert err.value.args[0] == 1364, f"期望 1364，实际 {err.value.args[0]}"
     compat_db.rollback()
 
-    # 迁移修法（MODIFY ... NULL）之后同样的 INSERT 必须成功
     c.execute("ALTER TABLE grape_t_webhook_inbox MODIFY last_error MEDIUMTEXT NULL")
     compat_db.commit()
     c.execute(legacy_insert)
@@ -173,7 +147,6 @@ def test_strict_mode_reproduces_legacy_1364(compat_db):
 
 
 def test_claim_and_finish_visible_with_repeatable_read(compat_db):
-    """claim → finish(ok) 后，另一条连接（新事务）能读到 consumed，不会卡在旧快照。"""
     from src.domains.runtime.webhook_inbox import (
         claim_next, enqueue_webhook, ensure_webhook_inbox_table, finish_claim,
     )
@@ -196,7 +169,6 @@ def test_claim_and_finish_visible_with_repeatable_read(compat_db):
 
 
 def test_failure_backoff_and_replay(compat_db):
-    """失败按指数退避写 next_attempt_at，退避窗内不再被抢，到期后可重放。"""
     from src.domains.runtime.webhook_inbox import (
         claim_next, enqueue_webhook, ensure_webhook_inbox_table, finish_claim,
     )
@@ -219,10 +191,9 @@ def test_failure_backoff_and_replay(compat_db):
         (item["id"],),
     )
     assert row[0] == "failed" and int(row[1]) == 1
-    assert row[2] == "upstream 502"          # MySQL 下 TEXT 列能存非空错误
+    assert row[2] == "upstream 502"
     assert row[3], "退避时间必须写进 next_attempt_at，否则立即重放打爆上游"
 
-    # 退避窗内不可被抢；把 next_attempt_at 拨到过去后立即可重放
     assert claim_next("owner-ci") is None
     c = compat_db.cursor()
     c.execute(
@@ -236,7 +207,6 @@ def test_failure_backoff_and_replay(compat_db):
 
 
 def test_last_error_accepts_null(compat_db):
-    """列声明 DEFAULT NULL：显式写 NULL 也要能读回（迁移把 NOT NULL 放开后的契约）。"""
     from src.domains.runtime.webhook_inbox import enqueue_webhook, ensure_webhook_inbox_table
 
     ensure_webhook_inbox_table()
@@ -253,19 +223,10 @@ def test_last_error_accepts_null(compat_db):
     )
     assert row[0] is None
 
-# --- Issue #4458 复审 Optional：5xx 占位行 upsert 的 MySQL 方言路径 -----------------
 
 def test_record_failure_upsert_and_promote_on_mysql(compat_db, monkeypatch):
-    """`record_webhook_failure` 的 `ON CONFLICT(repo_key, delivery_id) DO UPDATE` 在
-    MySQL 上必须翻译成 `ON DUPLICATE KEY UPDATE`：
-
-    - 无既有投递行 → 插入 `orphan_5xx` 占位行（last_error/attempts 落库，不可被 claim）；
-    - 同一投递再次 5xx → `attempts+1`（方言翻译错误会在此处 1064/静默丢行）；
-    - 上游重投 → enqueue 把占位行升级为 pending（不吞成 duplicate）。
-    """
     import src.domains.runtime.webhook_inbox as wi
 
-    # 直接复用隔离 MySQL 连接（生产上由 _open_failure_conn 选独立短连接）。
     monkeypatch.setattr(wi, "_open_failure_conn", lambda: (compat_db, False))
 
     wi.ensure_webhook_inbox_table()
@@ -285,7 +246,6 @@ def test_record_failure_upsert_and_promote_on_mysql(compat_db, monkeypatch):
     assert row[0] == wi.FAILURE_PLACEHOLDER_STATUS and int(row[1]) == 1
     assert "upstream 502" in str(row[2])
 
-    # 第二次失败走 ON DUPLICATE KEY UPDATE attempts=attempts+1
     second = wi.record_webhook_failure(error="upstream 503", **common)
     assert second["updated"] is True
     row = _read(
@@ -297,7 +257,6 @@ def test_record_failure_upsert_and_promote_on_mysql(compat_db, monkeypatch):
     assert row[0] == wi.FAILURE_PLACEHOLDER_STATUS and int(row[1]) == 2
     assert "upstream 503" in str(row[2])
 
-    # 占位行不可被 claim；上游重投时升级为 pending
     assert wi.claim_next("owner-ci") is None
     promoted = wi.enqueue_webhook(
         repo_key=repo_key, provider="gitlab-corp", event_header="Push Hook",

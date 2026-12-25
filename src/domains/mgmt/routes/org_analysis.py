@@ -1,4 +1,3 @@
-"""组织仓库 AI 分析与输出分支相关 API。"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
@@ -23,11 +22,6 @@ router = APIRouter(prefix="/api/orgs", tags=["orgs"])
 
 
 def _require_org_actor(user: dict, org_id: str) -> None:
-    """JWT/API Key 走成员校验；worker session token 按其 repo 作用域校验组织归属。
-
-    Autopilot 分析任务用 session token 回调；token 的 repo_key 是组织仓库，
-    只要该仓库属于目标组织即可代表组织级分析任务，避免要求 user_id 恰好是成员。
-    """
     if is_worker_session(user):
         rk = str(user.get("repo_key") or "")
         if not rk:
@@ -99,8 +93,6 @@ def save_ai_result(org_id: str, repo_key: str, body: AIResultBody,
     )
     if not saved:
         raise _error(404, "REPO_MAP_NOT_FOUND", "Repository map target not found")
-    # C3：分析结果回写必须留痕（旧 /repo-map/analyze 端点有审计，AI 结果端点不得回退）。
-    # worker session token 的 user["id"] 是任务创建者，operator 取该值。
     log_audit(
         "org_repo_ai_result",
         user_id=str(user.get("id") or 0),
@@ -142,7 +134,6 @@ def run_analysis(org_id: str, body: RunAnalysisBody,
             org_id, body.repo_key, trigger="manual", actor_id=user["id"])
     else:
         result = service.request_all_analysis(org_id, trigger="manual", actor_id=user["id"])
-    # C3：手动触发分析留痕（组织仓库地图旧端点同口径）。
     log_audit(
         "org_repo_analysis_run",
         user_id=str(user["id"]), operator_id=str(user["id"]),
@@ -172,7 +163,6 @@ def ensure_automation(org_id: str, user: dict = Depends(require_no_session_token
     _require_team_org(org_id)
     _require_admin(user["id"], org_id)
     result = service.ensure_analysis_automation(org_id, actor_id=user["id"])
-    # C3：开启每日自动分析留痕。
     log_audit(
         "org_repo_analysis_automation_ensure",
         user_id=str(user["id"]), operator_id=str(user["id"]),

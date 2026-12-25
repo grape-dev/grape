@@ -1,16 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4301, second batch (owner decision 2026-11-25): workflow precheck/diagnosis extended to
-the bot channels and the login channel.
-
-Coverage (one block per implementation point):
-  1. ``push_workflows_capability`` 按**真实推送链档位**判定（rc_bot/repo_bot →
-     全局 bot → PAT → 登录渠道 scope），未知态一律 None（不阻断）；
-  2. ``workflows_capability_blocker`` 的阻断文案随档位变化（同一故障不同补救动作）；
-  3. 仓库 Bot 的**设置页快路径**（PUT /settings/gitcode-repo）与
-     /repos/bot-token 同口径：已知能力落 rc 单表、未知不落键、响应带 scope_warnings；
-  4. 平台（全局）Bot 写入口：能力落 meta ``global_bot_<p>_workflows_write``；
-  5. ``config_store.verify_token_scopes`` 复用同一次 /user 响应头（无第二次网络往返）。
-"""
 import os
 
 os.environ.setdefault("GRAPE_CREDENTIAL_KEYS", "dev:test")
@@ -53,8 +40,6 @@ def _cleanup():
 
 
 def _seed_repo(rk: str, host_user_id: str = "1"):
-    """Seed by the explicit repo_key (provider prefix included); resolve_managed_repo_key
-    反推，它对不存在的仓库恒回落 gitcode 前缀，会把 github 用例悄悄变成 gitcode。"""
     from src.domains.mgmt.user.db import add_managed_repo
 
     owner, name = rk.split(":", 1)[1].split("/")
@@ -62,7 +47,6 @@ def _seed_repo(rk: str, host_user_id: str = "1"):
 
 
 class _Level:
-    """Stand-in for resolve_exec_token (level only)."""
 
     def __init__(self, level):
         self.level = level
@@ -78,10 +62,8 @@ def set_level(monkeypatch):
     return _set
 
 
-# ── 1. capability verdict per chain level ────────────────────────────
 
 def test_capability_follows_repo_bot_level(set_level):
-    """Repo bot level: capability comes from the rc table cred_type='workflows_write'."""
     import src.domains.mgmt.user.repo_manager as rm
     from src.domains.insight.public import upsert_repo_credential_value as up
 
@@ -95,7 +77,6 @@ def test_capability_follows_repo_bot_level(set_level):
 
 
 def test_capability_follows_global_bot_level(set_level):
-    """Global bot level: capability comes from meta global_bot_<p>_workflows_write."""
     import src.domains.mgmt.user.repo_manager as rm
     from src.domains.mgmt.user.db import set_meta_value
 
@@ -108,7 +89,6 @@ def test_capability_follows_global_bot_level(set_level):
 
 
 def test_capability_user_pat_preferred_over_login_channel(set_level):
-    """User level: an explicit PAT declaration wins; the login channel scope must not override it."""
     import src.domains.mgmt.user.repo_manager as rm
     from src.domains.mgmt.user.db import set_credential
 
@@ -122,11 +102,10 @@ def test_capability_user_pat_preferred_over_login_channel(set_level):
 
 
 def test_capability_login_channel_without_workflow_is_false(set_level, monkeypatch):
-    """User level, NO PAT row at all: channel scope without workflow -> definite False."""
     import src.domains.mgmt.user.repo_manager as rm
 
     rk = _rk()
-    _seed_repo(rk, host_user_id=f"{NS}u1")   # NS user holds no PAT row (cleanup guarantees)
+    _seed_repo(rk, host_user_id=f"{NS}u1")
     monkeypatch.setattr(rm, "_login_channel_scope", lambda p: "read:user user:email repo")
     set_level("user")
     got = rm.push_workflows_capability(rk)
@@ -135,18 +114,12 @@ def test_capability_login_channel_without_workflow_is_false(set_level, monkeypat
 
 
 def test_capability_pat_unknown_does_not_fall_back_to_login_channel(set_level, monkeypatch):
-    """A PAT row without a workflows_write declaration must stay unknown/pat.
-
-    fetch_user_token prefers ``<p>_pat`` over the OAuth identity, so pushing uses that PAT
-    and the login channel is never consulted; reporting a channel verdict here would block
-    the task and point at a remedy that cannot work (review C-1 / Required 2, PR #2249).
-    """
     import src.domains.mgmt.user.repo_manager as rm
     from src.domains.mgmt.user.db import set_credential
 
     rk = _rk()
     _seed_repo(rk, host_user_id=f"{NS}u1")
-    set_credential(f"{NS}u1", "github", {"token": "t"})   # PAT exists, capability undeclared
+    set_credential(f"{NS}u1", "github", {"token": "t"})
     monkeypatch.setattr(rm, "_login_channel_scope", lambda p: "read:user user:email repo")
     set_level("user")
     got = rm.push_workflows_capability(rk)
@@ -157,10 +130,6 @@ def test_capability_pat_unknown_does_not_fall_back_to_login_channel(set_level, m
 
 
 def test_capability_non_github_channel_scope_never_blocks(set_level, monkeypatch):
-    """Non-GitHub platforms: coarse channel scopes ("all"/"user_info") are not OAuth
-    scope lists, so a missing "workflow" token must stay unknown, never False.
-
-    Live probe caught this: 89 gitcode/gitee repos were reported as workflow-blocked."""
     import src.domains.mgmt.user.repo_manager as rm
 
     rk = f"gitcode:{NS}/ns-probe"
@@ -175,7 +144,6 @@ def test_capability_non_github_channel_scope_never_blocks(set_level, monkeypatch
 
 
 def test_capability_login_channel_with_workflow_stays_unknown(set_level, monkeypatch):
-    """Channel scope has workflow -> still None (old tokens may predate the change; no false positive)."""
     import src.domains.mgmt.user.repo_manager as rm
 
     rk = _rk()
@@ -188,7 +156,6 @@ def test_capability_login_channel_with_workflow_stays_unknown(set_level, monkeyp
     assert got == {"capability": None, "source": "login_channel"}, got
 
 
-# ── 2. blocker wording per level ─────────────────────────────────────
 
 @pytest.mark.parametrize("source,marker", [
     ("repo_bot", "仓库级 Bot"),
@@ -204,12 +171,10 @@ def test_blocker_wording_matches_source(source, marker):
 
 
 def test_blocker_uses_chain_when_repo_key_given(monkeypatch):
-    """With repo_key the verdict follows the chain level (repo bot lacking permission here)."""
     import src.domains.mgmt.user.repo_manager as rm
 
     monkeypatch.setattr(rm, "push_workflows_capability",
                         lambda rk: {"capability": False, "source": "repo_bot"})
-    # User PAT is explicitly capable: judging by PAT alone would miss it -> this pins the chain walk
     monkeypatch.setattr(rm, "credential_workflows_write", lambda u, p: True)
     text = rm.workflows_capability_blocker(f"{NS}u1", "github", True, "github:o/r")
     assert "仓库级 Bot" in text, f"未按链判定: {text!r}"
@@ -224,10 +189,8 @@ def test_blocker_empty_when_task_unrelated_or_unknown(monkeypatch):
     assert rm.workflows_capability_blocker(f"{NS}u1", "github", False, "github:o/r") == ""
 
 
-# ── 3. repo bot settings fast path: persist + warn (same as /repos/bot-token) ──
 
 class _FakeProvider:
-    """Mirrors the baseline provider API: verify_token_with_headers -> (info, headers)."""
 
     def __init__(self, scopes):
         self._scopes = scopes
@@ -244,7 +207,6 @@ class _FakeProvider:
 
 
 def _put_repo_bot(monkeypatch, scopes):
-    """Call the real route function (no HTTP): the bot_token branch of PUT /settings/gitcode-repo."""
     from src.domains.mgmt.routes import settings as st
 
     holder = {"p": _FakeProvider(scopes)}
@@ -295,7 +257,6 @@ def _put_repo_bot_with(monkeypatch, scopes, repo_name):
 
 
 def test_repo_bot_finegrained_unknown_no_key_but_warns(monkeypatch):
-    """No scope header (fine-grained PAT) -> no rc key, but the checklist warning is returned."""
     from src.domains.insight.public import repo_credential_value
 
     rk = f"github:{NS}/reponame3"
@@ -309,7 +270,6 @@ def test_repo_bot_finegrained_unknown_no_key_but_warns(monkeypatch):
         _clean(rk)
 
 
-# ── 4. platform bot: capability persists in meta ─────────────────────
 
 def test_platform_bot_persists_capability_meta(monkeypatch):
     from src.domains.mgmt.user.db import get_meta_value
@@ -340,7 +300,6 @@ def test_platform_bot_persists_capability_meta(monkeypatch):
         set_meta_value_safe.set_meta_value("global_bot_github_workflows_write", "")
 
 
-# ── 6. audit coverage for the capability writes (review F1 / C3) ─────
 
 def _audit_rows(event_type: str, needle: str):
     from src.kernel.session_manager import db, db_lock
@@ -353,16 +312,12 @@ def _audit_rows(event_type: str, needle: str):
 
 
 def test_capability_audit_event_names_are_registered():
-    """log_audit on an unregistered event only logs a warning and returns (audit.py), so a
-    call site that names a missing event writes nothing -- the exact gap review F1 raised."""
     from src.domains.mgmt.auth.audit import EVENT_TYPES
 
     assert {"repo_workflows_capability_set", "admin_repo_platform_bot_bind"} <= EVENT_TYPES
 
 
 def test_every_wiring_entry_uses_a_registered_event():
-    """Static guard: all three write sites must name the registered event, so a rename in one
-    place (or a copy-pasted new name) cannot silently turn the audit into a no-op again."""
     import pathlib
 
     root = pathlib.Path(__file__).resolve().parents[2]
@@ -392,7 +347,6 @@ def test_settings_fast_path_wiring_leaves_audit_row(monkeypatch):
         _clean(rk)
 
 
-# ── 5. verify_token_with_scopes reuses the single /user reply ────────
 
 def test_config_store_verify_token_with_scopes_single_roundtrip(monkeypatch):
     from src.domains.mgmt.admin import config_store as cs

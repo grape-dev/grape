@@ -1,11 +1,3 @@
-"""场景用例代码：OAuth 令牌过期续期与三入口 401 重授权分流（Issue #3563，S1–S10）。
-
-对应用例表：`docs/weekly-11/oauth-reauth-token-refresh-design.md` §5。
-每个场景是一条**用户旅程**（不是单个 helper 的单元测试）：过期令牌 → 自动续期 →
-续期不可用 → 统一 401 → 前端可分流；另有正常令牌与上游非令牌错误的回归。
-
-真机限制：本机 GitHub OAuth 渠道凭据为空、无 github 绑定身份，上游行为用 mock 替代。
-"""
 from __future__ import annotations
 
 import json
@@ -54,7 +46,6 @@ def _cleanup(user: dict) -> None:
 
 
 def _wire(monkeypatch, user: dict, *, refresh_ok: bool):
-    """统一接线：当前 token 取环境里的 OLD；刷新结果可控；记录实际使用的 token。"""
     import src.api.deps as deps
     import src.domains.mgmt.user.db as udb
 
@@ -74,7 +65,6 @@ def user():
 
 
 def _github_verify(monkeypatch, *, accept_token: str, login: str = "gh_user_3563"):
-    """verify_token：只有 accept_token 能拿到 login，其它一律上游 401。"""
     from src.domains.mgmt.vcs import GitHubProvider
     seen: list[str] = []
 
@@ -88,11 +78,10 @@ def _github_verify(monkeypatch, *, accept_token: str, login: str = "gh_user_3563
     return seen
 
 
-# ─────────────────────── S1：过期 + 刷新可用 → check-name 正常 ───────────────────────
 
 def test_s1_expired_token_refreshes_on_check_name(user, monkeypatch):
     _wire(monkeypatch, user, refresh_ok=True)
-    seen = _github_verify(monkeypatch, accept_token=NEW)          # 旧 token 必然 401
+    seen = _github_verify(monkeypatch, accept_token=NEW)
     from src.domains.runtime.vcs.api_client import VcsApiClient
     used: list[str] = []
 
@@ -109,7 +98,6 @@ def test_s1_expired_token_refreshes_on_check_name(user, monkeypatch):
     assert used and used[0] == NEW, f"存在性复查必须用刷新后的 token: {used}"
 
 
-# ──────────────────── S2：过期 + 刷新可用 → 托管权限判断不 401 ────────────────────
 
 def test_s2_expired_token_refreshes_on_hosted_permission(user, monkeypatch):
     _wire(monkeypatch, user, refresh_ok=True)
@@ -132,7 +120,6 @@ def test_s2_expired_token_refreshes_on_hosted_permission(user, monkeypatch):
     assert seen[:2] == [OLD, NEW], seen
 
 
-# ────────────── S3/S4/S5：刷新不可用 → 三入口统一 401 reauth ──────────────
 
 def _assert_reauth(r, provider: str = "github"):
     assert r.status_code == 401, r.text
@@ -196,11 +183,10 @@ def test_s5_template_create_401_after_refresh_failure(monkeypatch):
         _cleanup(u)
 
 
-# ─────────────────── S6/S7/S8：非 401 面与正常令牌回归 ───────────────────
 
 def test_s6_missing_login_keeps_identity_502(user, monkeypatch):
     _wire(monkeypatch, user, refresh_ok=True)
-    _github_verify(monkeypatch, accept_token=OLD, login="")       # 成功但无 login
+    _github_verify(monkeypatch, accept_token=OLD, login="")
     r = client.get("/api/repos/check-name", params={"name": "x"})
     assert r.status_code == 502, r.text
     assert "无法获取当前用户身份" in r.json()["detail"]["message"]
@@ -233,7 +219,6 @@ def test_s8_normal_token_returns_exists(user, monkeypatch):
     assert r.status_code == 200 and r.json()["exists"] is False
 
 
-# ─────────────────────── S9/S10：前端与协议契约锁定 ───────────────────────
 
 def test_s9_frontend_provider_routing_present():
     api = (ROOT / "src/api/frontend/shell/js/api.js").read_text(encoding="utf-8")

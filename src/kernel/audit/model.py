@@ -1,12 +1,3 @@
-"""审计事件模型：六要素 + trace 三元组。
-
-谁(who)       actor.id / actor.type
-何时(when)    ts_utc
-何地(where)   ip / request_id / trace_id / span_id
-何事(what)    event_type / method / route / operation_id
-对象(object)  target.type / target.id / repo_key
-结果(result)  result / status / duration_ms / error_code
-"""
 from __future__ import annotations
 
 import time
@@ -19,7 +10,6 @@ RESULT_VALUES = ("success", "failed", "denied", "error", "skipped")
 
 
 def result_from_status(status: int, error: bool = False) -> str:
-    """HTTP 状态码 → 结果语义；显式 result 优先于此映射。"""
     if error:
         return "error"
     if status in (401, 403):
@@ -32,7 +22,6 @@ def result_from_status(status: int, error: bool = False) -> str:
 
 
 def now_utc() -> str:
-    """UTC ISO8601（毫秒），跨时区可判定。"""
     dt = datetime.now(timezone.utc)
     return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
 
@@ -83,7 +72,6 @@ class AuditEvent:
             raise ValueError("event_type is required")
 
     def to_row(self) -> dict[str, Any]:
-        """落库形状（不含哈希列）。detail 已脱敏由调用方保证。"""
         return {
             "event_type": self.event_type,
             "user_id": self.subject_id or "0",
@@ -117,7 +105,6 @@ class AuditEvent:
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> "AuditEvent":
-        """从队列/落库形状还原事件，保留 event_uid 做幂等键。"""
         from .privacy import unprotect_row
 
         row = unprotect_row(row)
@@ -160,7 +147,6 @@ class AuditEvent:
 
 
 def _local_ts() -> str:
-    """沿用 grape 旧格式（本地时间字符串），旧查询/清理/测试依赖它。"""
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
 
 

@@ -1,4 +1,3 @@
-"""Pipeline status must represent the latest stage, not any prior success."""
 import pytest
 from src.domains.runtime.routes.issues import _pipeline_from_events
 

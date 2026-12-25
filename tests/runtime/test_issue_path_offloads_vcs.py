@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""建单路径不得在事件循环上做同步出站调用（压测下 UI 卡顿根因）。
-
-现象：压测并发建单时，py-spy 抓到事件循环线程停在
-`VcsApiClient._do_request -> urllib.request.urlopen -> find_open_issue_by_title`，
-单次 15~20s；期间所有 UI 请求（含带登录态的 /api/health）一起排队。
-
-契约：`create_task_via_issue`（async）里的 GitCode 出站调用必须走
-`asyncio.to_thread(...)`，不得直接同步调用。
-"""
 import inspect
 
 
@@ -19,7 +9,6 @@ def _src() -> str:
 
 def test_dedup_lookup_is_offloaded():
     src = _src()
-    # 允许出现在 to_thread 实参里，但不允许作为语句直接调用
     lines = [ln.strip() for ln in src.splitlines()]
     direct = [ln for ln in lines
               if ln.startswith("issue_num = _find_open_issue_by_title(")]
@@ -45,7 +34,6 @@ def test_no_bare_urlopen_in_async_issue_path():
 
 
 def test_clarify_issue_offloads_outbound():
-    """clarify_issue 的两路同步出站（GitHub / GitCode）必须走 to_thread。"""
     import inspect
 
     from src.domains.runtime.routes import issues as rt

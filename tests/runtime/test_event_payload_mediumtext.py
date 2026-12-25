@@ -1,20 +1,3 @@
-"""Issue #4339：`events.payload` 升 MEDIUMTEXT + 写入口字节守卫。
-
-背景：payload 列曾是 TEXT(65,535)，同表 `agent_logs`/`result`/`structured_output`
-都是 MEDIUMTEXT。超 64KB 的 issue/PR 事件 payload 在 MySQL 非严格 `sql_mode` 下被
-静默截断成半截 JSON（生产 seq 107279/107291 均恰好 65,535 字节且 `JSON_VALID=0`），
-`payload_view_from_json` 解析失败后整份 payload 视图降级为空 —— 静默数据丢失。
-
-本文件锁定四件事：
-
-1. 建表 DDL（events / 卡片表）与 ALTER 常量的文本口径，尤其 **ALTER 必须带
-   `MODIFY COLUMN`**——迁移执行器只把含该关键字的语句路由到 `_destructive_ddl`
-   （`min_code_version` 门槛 + 失败抛出），缺 `COLUMN` 会绕过门槛且失败被吞；
-2. 两条注册迁移在位（版本/名字/域/post_check），且版本号大于已发布基线 max（R3）；
-3. 迁移的五条分支：已目标态零 DDL、`text` → ALTER + 复检、门槛拦截抛错、
-   ALTER 后仍为 `text` 抛错、非 owner（缺表 / 跨库视图）抛 `_NonOwnerObject`；
-4. 写入口守卫：>64KB 落库可解析、>1MB 留 WARNING、>16MB ERROR + 拒绝写入且库中无行。
-"""
 from __future__ import annotations
 
 import json
@@ -38,7 +21,6 @@ from src.kernel.session_manager import db, db_lock
 
 REPO = "gitcode:test/issue4339-payload"
 
-# ===== 1. DDL / ALTER 常量文本口径 =====
 
 
 def test_events_ddl_payload_is_mediumtext():
@@ -58,13 +40,11 @@ def test_channel_outbound_card_ddl_payload_is_mediumtext():
     mgmt_mig.ALTER_GRAPE_T_CHANNEL_OUTBOUND_CARD__PAYLOAD_MEDIUMTEXT,
 ])
 def test_alter_constants_carry_modify_column(ddl):
-    """必须含 `MODIFY COLUMN`：缺 COLUMN 的语句走不到 _destructive_ddl 收口。"""
     assert "MODIFY COLUMN" in ddl, f"ALTER 缺 COLUMN 关键字（会绕过门槛）: {ddl}"
     assert "MEDIUMTEXT" in ddl
     assert not re.search(r"MODIFY\s+(?!COLUMN)", ddl), ddl
 
 
-# ===== 2. 注册与版本号 =====
 
 
 def _registered(version: str):
@@ -88,7 +68,6 @@ def test_card_payload_migration_registered_on_mgmt_domain():
 
 
 def test_new_versions_are_beyond_released_baseline():
-    """R3：新迁移号必须大于基线 max_version，否则往历史区间塞号被判红。"""
     baseline = json.loads(
         (pathlib.Path(__file__).resolve().parents[2]
          / "tests" / "arch" / "migration_versions_baseline.json").read_text(encoding="utf-8"))
@@ -97,11 +76,9 @@ def test_new_versions_are_beyond_released_baseline():
     assert card_mig.MIGRATION_VERSION > released_max
 
 
-# ===== 3. 迁移分支（假 cursor，无需 MySQL）=====
 
 
 class _Conn:
-    """最小连接替身：迁移只用到 cursor()/commit()。"""
 
     def __init__(self, cursor):
         self._cursor = cursor
@@ -115,7 +92,6 @@ class _Conn:
 
 
 class _ProbeCursor:
-    """按序返回 information_schema 探测结果，并记录被执行的 DDL。"""
 
     def __init__(self, data_types, *, missing=False):
         self._types = list(data_types)
@@ -145,7 +121,6 @@ def _patch_mysql(monkeypatch, *, present=True, base=True):
 
 
 def test_events_migration_noop_when_already_mediumtext(monkeypatch):
-    """幂等核心：已是目标态 → 零 ALTER（COPY 算法不能每次启动重放）。"""
     _patch_mysql(monkeypatch)
     cursor = _ProbeCursor(["mediumtext"])
     calls = []
@@ -183,7 +158,6 @@ def test_events_migration_alters_text_then_rechecks(monkeypatch):
 
 
 def test_events_migration_raises_when_gate_blocks_alter(monkeypatch):
-    """门槛拦截 → 抛错不盖章（执行器以「正常返回 = 盖章」为约定）。"""
     _patch_mysql(monkeypatch)
     monkeypatch.setattr(ds, "_destructive_ddl", lambda c, ddl, **kw: False)
     with pytest.raises(RuntimeError, match="门槛"):
@@ -191,7 +165,6 @@ def test_events_migration_raises_when_gate_blocks_alter(monkeypatch):
 
 
 def test_events_migration_raises_when_alter_did_not_take_effect(monkeypatch):
-    """_destructive_ddl 对非 MDL 异常 fail-open → 必须复检 DATA_TYPE。"""
     _patch_mysql(monkeypatch)
     monkeypatch.setattr(ds, "_destructive_ddl", lambda c, ddl, **kw: True)
     with pytest.raises(RuntimeError, match="ALTER 后仍为 text"):
@@ -201,7 +174,6 @@ def test_events_migration_raises_when_alter_did_not_take_effect(monkeypatch):
 
 @pytest.mark.parametrize("present,base", [(False, True), (True, False)])
 def test_events_migration_non_owner_raises_non_owner_object(monkeypatch, present, base):
-    """缺表 / 跨库只读视图 → 跳过且不盖章，交 owner 域收敛。"""
     _patch_mysql(monkeypatch, present=present, base=base)
     with pytest.raises(ds._NonOwnerObject):
         payload_mig.migrate_events_payload_mediumtext(
@@ -209,7 +181,6 @@ def test_events_migration_non_owner_raises_non_owner_object(monkeypatch, present
 
 
 def test_events_migration_sqlite_is_noop(monkeypatch):
-    """SQLite 无列长语义：不发 DDL，新装库口径由 schema_ddl 保证。"""
     monkeypatch.setattr(ds, "_mysql_backend", lambda: False)
     conn = sqlite3.connect(":memory:")
     try:
@@ -254,7 +225,6 @@ def test_card_post_check_raises_when_still_text(monkeypatch):
             conn=_Conn(_ProbeCursor(["text"])))
 
 
-# ===== 4. 写入口字节守卫（真 SQLite 测试库）=====
 
 
 @pytest.fixture()
@@ -285,7 +255,6 @@ def _count_events() -> int:
 
 
 def test_payload_over_64kb_roundtrips_and_parses(repo_key):
-    """验收核心：>64KB 的 issue_opened payload 完整落库且可解析（旧列会截断）。"""
     body = "x" * 70_000
     payload = {
         "issue": {"number": 4339, "title": "payload", "body": body},
@@ -298,7 +267,7 @@ def test_payload_over_64kb_roundtrips_and_parses(repo_key):
 
     length, raw = _row_payload(seq)
     assert int(length) > 65_535, f"payload 长度 {length}，未超过旧 TEXT 上限"
-    decoded = json.loads(raw)          # 半截 JSON 会在这里抛错
+    decoded = json.loads(raw)
     assert len(decoded["issue"]["body"]) == len(body)
     view = payload_view_from_json(raw, seq=seq)
     assert view, "payload_view_from_json 解析失败（视图降级为空）"
@@ -318,7 +287,6 @@ def test_payload_over_1mb_warns_but_is_stored(repo_key, caplog):
 
 
 def test_payload_over_16mb_is_rejected_with_error(repo_key, caplog):
-    """>16MB：ERROR + 拒绝写入，绝不写截断值（库中不新增该事件行）。"""
     payload = {"blob": "z" * es._MEDIUMTEXT_MAX_BYTES}
     before = _count_events()
     with caplog.at_level(logging.ERROR):
@@ -342,26 +310,14 @@ def test_payload_guard_thresholds_are_mediumtext_limits():
     assert es._PAYLOAD_WARN_BYTES < es._MEDIUMTEXT_MAX_BYTES
 
 
-# ===== 5. R1/R2：两个 events 写入口在超限时都必须 fail-closed =====
-#
-# R1：`run_pipeline` 去重快路径（issue_id + agent_type 齐备时命中）用裸 INSERT
-#     直写 events，绕过了 event_store 里的字节守卫 —— 必须共用同一份判定。
-# R2：`append_event` 超限返回 0 与「瞬时写失败」不可区分，旧实现仍 `ok=True`
-#     继续 pick_engine / 入队（event_seq=0）→ 孤儿任务，必须 fail-closed 不派发。
-#
-# 覆盖边界（Optional 项）：>64KB roundtrip 断言跑在 SQLite（自身无 64KB 列上限），
-# 因此它回归的是「守卫/迁移不误杀、视图可解析」，**MySQL 侧截断回归由 DDL 文本断言
-# + `information_schema` 探测分支兜底**（真 MySQL 门禁需外部实例，见 PR 说明）。
 
 
 def _pipeline_repo() -> str:
-    """run_pipeline 场景的独立 repo_key（与上面的 REPO 同源，便于共用清理断言）。"""
     return REPO
 
 
 @pytest.fixture()
 def pipeline_repo():
-    """run_pipeline 用例的库状态：清干净 events/event_skipped/守卫/任务，并装路由。"""
     def _cleanup():
         with db_lock:
             c = db.cursor()
@@ -372,7 +328,6 @@ def pipeline_repo():
                 "DELETE FROM agent_tasks WHERE repo_key=?",
             ):
                 c.execute(sql, (_pipeline_repo(),))
-            # issue_opened → vod（静态路由），去重快路径要求 issue_id + agent_type 齐备
             c.execute("INSERT OR REPLACE INTO event_route_config (repo_key, event_type, skill) "
                       "VALUES ('','issue_opened','issue')")
             c.execute("INSERT OR REPLACE INTO agent_type "
@@ -413,7 +368,6 @@ def _skipped_reasons() -> list:
 
 
 def test_pipeline_dedup_fast_path_rejects_oversized_payload(pipeline_repo, caplog):
-    """R1：去重快路径（裸 INSERT）也必须过同一份字节守卫。"""
     huge = "x" * (es._MEDIUMTEXT_MAX_BYTES + 1_024)
     payload = {"object_kind": "issue", "project": {"path_with_namespace": "owner/repo"},
                "object_attributes": {"id": 4339, "iid": 4339, "title": "huge",
@@ -427,7 +381,6 @@ def test_pipeline_dedup_fast_path_rejects_oversized_payload(pipeline_repo, caplo
     assert result.get("skipped") == "event_payload_rejected", result
     assert _count_events() == 0, "超限 payload 不得落库（含截断行）"
     assert _count_tasks() == 0, "超限事件不得派发任务（孤儿任务）"
-    # 抢占的守卫行必须释放，否则同 (issue,agent) 的后续事件被永久挡掉
     assert _count_guard_rows() == 0, "超限拒绝后残留 event_active_guard（后续事件被永久 dedup）"
     assert "event_payload_rejected" in _skipped_reasons()
     assert any(r.levelno == logging.ERROR and "event payload too large" in r.getMessage()
@@ -435,7 +388,6 @@ def test_pipeline_dedup_fast_path_rejects_oversized_payload(pipeline_repo, caplo
 
 
 def test_pipeline_rejects_when_append_event_returns_zero(pipeline_repo, caplog):
-    """R2：append_event 返回 0（超限拒绝）→ fail-closed，不再 pick_engine / 入队。"""
     huge = "x" * (es._MEDIUMTEXT_MAX_BYTES + 1_024)
     payload = {"object_kind": "note", "project": {"path_with_namespace": "owner/repo"},
                "object_attributes": {"id": 4339, "iid": 4339, "noteable_type": "Issue",
@@ -455,7 +407,6 @@ def test_pipeline_rejects_when_append_event_returns_zero(pipeline_repo, caplog):
     assert "event_payload_rejected" in _skipped_reasons()
 
 
-# ===== 6. events 写入点唯一收口守卫 =====
 
 _EVENTS_INSERT_PATTERNS = (
     "INSERT INTO events", "INSERT OR IGNORE INTO events", "REPLACE INTO events",
@@ -463,13 +414,6 @@ _EVENTS_INSERT_PATTERNS = (
 
 
 def test_every_events_write_point_carries_the_payload_guard():
-    """经验沉淀（Optional）：events 的每个写入口都必须接同一份字节守卫。
-
-    现状两个写入口：`event_store._insert_event_row` 与 `event_pipeline` 去重快路径的
-    裸 INSERT。守卫若只挂在一处，另一处仍会把 >16MB payload 交给 MySQL 静默截断。
-    本用例机械扫描 `src/` 下所有含 events INSERT 的模块，要求插入点之前存在
-    `if not payload_size_guard(` 调用——新增裸 INSERT 而漏接守卫时直接变红。
-    """
     import pathlib
     src_root = pathlib.Path(__file__).resolve().parents[2] / "src"
     offenders = []

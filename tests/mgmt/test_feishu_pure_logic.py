@@ -1,12 +1,3 @@
-"""feishu.py 纯逻辑函数回归测试（当前即可运行）。
-
-配套 docs/new-version/feishu-dual-impl-remediation.md 整改方案：
-无论这些函数在整改后「保留在 feishu.py」还是「迁入 handler_async.py」，
-行为都必须保持不变——本文件锁定该不变性。
-
-注意：detect_bind_intent / detect_clean_intent / resolve_repo 均为纯逻辑（无网络 IO），
-resolve_repo 仅做 SQLite 快查询，不触发同步 HTTP，因此可在整改前安全运行。
-"""
 import os
 import sys
 
@@ -62,7 +53,6 @@ def test_d5_resolve_repo_from_binding():
 
 def test_d6_resolve_repo_explicit():
     from src.domains.runtime.im.handler_async import resolve_repo
-    # 显式 owner/repo 命中正则，DB 无关
     assert resolve_repo("owner/repo 怎么样", "oc_d6", "u1", db=None, account="") == "owner/repo"
 
 
@@ -70,5 +60,4 @@ def test_d6b_resolve_repo_bind_intent_wins():
     from src.domains.runtime.im.handler_async import resolve_repo
     from src.kernel.session_manager import db
     _bind_repo("oc_d6b", "already/bound", "cli_d6b")
-    # 自然语言绑定意图优先于已绑定仓库
     assert resolve_repo("绑定到 new/repo", "oc_d6b", "u1", db, "cli_d6b") == "new/repo"

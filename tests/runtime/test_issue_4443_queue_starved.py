@@ -1,17 +1,3 @@
-"""Issue #4443：池内无可认领引擎 → 派发前置闸门 + 排队龄期收敛。
-
-事故形状：sre 池 6 个 `pull_request_merged` 触发的任务创建后从未被认领
-（`runtime_id=0`、`started_at=NULL`），滞留 1h35m–2h53m；全库 215 个健康在线引擎，
-但带 sre 能力的唯一一台是 `scope=repo` 且 owner 指向别的仓库 —— 数学上无候选，
-而 `claim_by_tag()` 静默 `return None`，全程零日志零告警。
-
-覆盖点：
-1. `probe_claim_candidates` 三态（无 tag 能力 / 有 tag 无 scope 覆盖 / 有覆盖=瞬态）；
-2. 结构性空 → `apply_structural_gate` 立即 failed + 结构化 result_text + 事件终态；
-3. 瞬态（引擎离线）→ 不误杀，只走龄期监控；
-4. 软阈值只告警一次（指标 +1 一次，重启后不重复），硬阈值自动 cancelled；
-5. 已认领任务（dispatched/running）不受影响。
-"""
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -127,7 +113,6 @@ def _probe(**kw):
 
 
 def _sweep(tids, **kw):
-    """只扫本用例创建的 task id：共享测试库其它滞留 queued 行不参与断言。"""
     kw.setdefault("warn_seconds", 1800)
     kw.setdefault("cancel_seconds", 3600)
     kw.setdefault("min_age_seconds", 120)
@@ -141,13 +126,11 @@ def _reset():
     _clean()
 
 
-# ── 1. 候选探测三态 ──────────────────────────────────────────────────────────
 
 def test_no_tag_capability_is_structural():
-    """全库无任何 sre（也无 all 通配）能力引擎 → no_tag_capability。"""
     _mk_cred(CRED_WRONG_REPO, name="c-4443-a", scope="repo", owner_id="hwScilab/sci-space")
     _mk_engine(RT_SRE_WRONG_REPO, credential_id=CRED_WRONG_REPO)
-    _mk_cap(RT_SRE_WRONG_REPO, "coding")  # 能力数据面有行，但没有 sre
+    _mk_cap(RT_SRE_WRONG_REPO, "coding")
     probe = _probe(pool_tag="sre", repo_key=REPO)
     assert probe.reason_code == qs.REASON_NO_TAG_CAPABILITY
     assert probe.structural is True
@@ -155,7 +138,6 @@ def test_no_tag_capability_is_structural():
 
 
 def test_tag_but_no_scope_coverage_is_structural():
-    """有 sre 引擎但 scope=repo 指向别的仓库 → no_scope_coverage（生产事故形状）。"""
     _mk_cred(CRED_WRONG_REPO, name="c-4443-b", scope="repo", owner_id="hwScilab/sci-space")
     _mk_engine(RT_SRE_WRONG_REPO, credential_id=CRED_WRONG_REPO)
     _mk_cap(RT_SRE_WRONG_REPO, "sre")
@@ -167,7 +149,6 @@ def test_tag_but_no_scope_coverage_is_structural():
 
 
 def test_scope_covered_engine_is_not_structural():
-    """有 scope 覆盖的引擎（即使离线）→ 不判结构性空，交龄期监控。"""
     _mk_cred(CRED_COVER, name="c-4443-c", scope="global")
     _mk_engine(RT_SRE_COVER, credential_id=CRED_COVER, status="offline", healthy=0)
     _mk_cap(RT_SRE_COVER, "sre")
@@ -178,7 +159,6 @@ def test_scope_covered_engine_is_not_structural():
 
 
 def test_all_wildcard_engine_counts_as_candidate():
-    """'all' 通配引擎可认领任意池 → 有候选。"""
     _mk_cred(CRED_ALL, name="c-4443-d", scope="global")
     _mk_engine(RT_ALL, credential_id=CRED_ALL)
     _mk_cap(RT_ALL, "all")
@@ -188,7 +168,6 @@ def test_all_wildcard_engine_counts_as_candidate():
 
 
 class _ScriptedCursor:
-    """最小 fake cursor：按 SQL 分支返回脚本化结果（仅用于探测分支的确定性断言）。"""
 
     def __init__(self, *, runtimes: int, caps_enabled: int, tag_rows=None):
         self.runtimes = runtimes
@@ -217,7 +196,6 @@ class _ScriptedCursor:
 
 
 def test_cold_registry_is_transient():
-    """注册表 0 行（冷启动）→ 不判定，避免误杀首批任务。"""
     probe = qs.probe_claim_candidates(
         _ScriptedCursor(runtimes=0, caps_enabled=5), pool_tag="sre", repo_key=REPO)
     assert probe.reason_code == ""
@@ -226,14 +204,12 @@ def test_cold_registry_is_transient():
 
 
 def test_empty_capability_table_is_transient():
-    """引擎已注册但能力表全空（数据面未回填）→ 按瞬态处理，不判死。"""
     probe = qs.probe_claim_candidates(
         _ScriptedCursor(runtimes=3, caps_enabled=0), pool_tag="sre", repo_key=REPO)
     assert probe.reason_code == ""
     assert probe.total_runtimes == 3
 
 
-# ── 2. 派发前置闸门 ──────────────────────────────────────────────────────────
 
 def test_gate_fails_task_with_structured_reason():
     _mk_cred(CRED_WRONG_REPO, name="c-4443-f", scope="repo", owner_id="hwScilab/sci-space")
@@ -277,7 +253,6 @@ def test_gate_disabled_by_env(monkeypatch):
     assert qs.should_gate(runtime_id=0, pool_tag="sre") is False
 
 
-# ── 3. 龄期扫描：软阈值只告警一次 / 硬阈值取消 ────────────────────────────────
 
 def _starved_total(tag: str, repo: str) -> float:
     from src.domains.insight.observability import TASK_QUEUE_STARVED
@@ -285,7 +260,6 @@ def _starved_total(tag: str, repo: str) -> float:
 
 
 def test_soft_threshold_warns_once(monkeypatch):
-    """超软阈值 → 一条 WARN + 指标 +1；再次扫描/重启不重复告警。"""
     monkeypatch.setenv("QUEUE_STARVED_GATE", "1")
     _mk_cred(CRED_COVER, name="c-4443-h", scope="global")
     _mk_engine(RT_SRE_COVER, credential_id=CRED_COVER, status="online", healthy=1)
@@ -304,7 +278,6 @@ def test_soft_threshold_warns_once(monkeypatch):
 
 
 def test_hard_threshold_cancels_task():
-    """超硬阈值仍无引擎认领 → 自动 cancelled + 可追溯原因。"""
     _mk_cred(CRED_COVER, name="c-4443-i", scope="global")
     _mk_engine(RT_SRE_COVER, credential_id=CRED_COVER, status="offline", healthy=0)
     _mk_cap(RT_SRE_COVER, "sre")
@@ -318,7 +291,6 @@ def test_hard_threshold_cancels_task():
 
 
 def test_sweep_fails_structural_empty_immediately():
-    """结构性空候选 → 龄期扫描里不等阈值，立即 failed。"""
     _mk_cred(CRED_WRONG_REPO, name="c-4443-j", scope="repo", owner_id="hwScilab/sci-space")
     _mk_engine(RT_SRE_WRONG_REPO, credential_id=CRED_WRONG_REPO)
     _mk_cap(RT_SRE_WRONG_REPO, "sre")
@@ -331,7 +303,6 @@ def test_sweep_fails_structural_empty_immediately():
 
 
 def test_sweep_skips_just_enqueued_and_running():
-    """刚入队（低于扫描下限）与已认领（running）任务都不动。"""
     _mk_cred(CRED_WRONG_REPO, name="c-4443-k", scope="repo", owner_id="hwScilab/sci-space")
     _mk_engine(RT_SRE_WRONG_REPO, credential_id=CRED_WRONG_REPO)
     _mk_cap(RT_SRE_WRONG_REPO, "sre")
@@ -359,10 +330,8 @@ def test_reason_text_contains_issue_ref():
     txt = qs.reason_text(probe, waited_seconds=120)
     assert "#4443" in txt and "candidate_count=0" in txt and "waited_seconds=120" in txt
 
-# ── 4. 诊断落盘形态 + 入队端到端 ─────────────────────────────────────────────
 
 def test_diag_append_keeps_json_list_parseable():
-    """`errors` 是入队时的诊断 JSON 列表 → 追加标记后仍须可解析（UI 归因摘要依赖）。"""
     import json
     _mk_cred(CRED_COVER, name="c-4443-m", scope="global")
     _mk_engine(RT_SRE_COVER, credential_id=CRED_COVER)
@@ -374,13 +343,11 @@ def test_diag_append_keeps_json_list_parseable():
     parsed = json.loads(errs)
     assert isinstance(parsed, list)
     assert any("queue_starved_warn_at=" in json.dumps(e) for e in parsed)
-    # 真实原因通道不受诊断条目污染
     from src.domains.runtime.public import summarize_task_errors
     assert all("queue_starved_warn_at=" not in s for s in summarize_task_errors(errs))
 
 
 def test_enqueue_gate_fails_pool_task_end_to_end():
-    """入队入口端到端：池任务无 scope 覆盖引擎 → 落 failed + 结构化原因（非永久 queued）。"""
     from src.domains.runtime.engine import service as svc
     _mk_cred(CRED_WRONG_REPO, name="c-4443-n", scope="repo", owner_id="hwScilab/sci-space")
     _mk_engine(RT_SRE_WRONG_REPO, credential_id=CRED_WRONG_REPO)
@@ -398,7 +365,6 @@ def test_enqueue_gate_fails_pool_task_end_to_end():
 
 
 def test_gate_uses_injected_commit_callback():
-    """提交回调由调用方注入（游标所属连接），不依赖无条件提交主库。"""
     _mk_cred(CRED_WRONG_REPO, name="c-4443-o", scope="repo", owner_id="hwScilab/sci-space")
     _mk_engine(RT_SRE_WRONG_REPO, credential_id=CRED_WRONG_REPO)
     _mk_cap(RT_SRE_WRONG_REPO, "sre")
@@ -419,7 +385,6 @@ def test_gate_uses_injected_commit_callback():
 
 
 def test_hard_threshold_cancels_linked_event_as_cancelled():
-    """任务 cancelled → 关联事件按 final_status 收敛为 cancelled（不再固定 failed）。"""
     _mk_cred(CRED_COVER, name="c-4443-p", scope="global")
     _mk_engine(RT_SRE_COVER, credential_id=CRED_COVER, status="offline", healthy=0)
     _mk_cap(RT_SRE_COVER, "sre")
@@ -434,7 +399,6 @@ def test_hard_threshold_cancels_linked_event_as_cancelled():
 
 
 def test_sweep_uses_pool_agent_type_when_pool_tag_empty():
-    """仅 pool_agent_type 的池任务也进入龄期扫描（与入队闸门标签来源一致）。"""
     _mk_cred(CRED_WRONG_REPO, name="c-4443-q", scope="repo", owner_id="hwScilab/sci-space")
     _mk_engine(RT_SRE_WRONG_REPO, credential_id=CRED_WRONG_REPO)
     _mk_cap(RT_SRE_WRONG_REPO, "sre")

@@ -1,12 +1,3 @@
-"""Issue #400：chat agent 引擎选择单选语义 — 后端候选去重/selectedEngine/指针一致性测试。
-
-覆盖（对应 Acceptance Criteria）：
-- 候选按唯一键去重（user/repo 双档、历史同实例重复行合并为单条）
-- GET /api/chat/config 返回唯一 selectedEngine（对象，绝不数组），
-  selectedEngine.runtime_id == 会话引擎指针（chat_agent_session.runtime_id）
-- 本机直连 + 个人实例并存时：选中唯一（以 runtime_id 精确匹配，不做前缀匹配）
-- 指针指向个人实例时 selectedEngine.name == 实例名（实际引擎可感知）
-"""
 import pytest
 from fastapi.testclient import TestClient
 
@@ -20,8 +11,6 @@ USERNAME = "issue400_tester"
 
 @pytest.fixture(autouse=True)
 def _client():
-    """隔离：快照并清空 agent_runtimes / runtime_credentials（含 conftest 种子），
-    用例内确定性构造引擎；teardown 恢复快照，避免影响同批其他测试。"""
     from src.domains.runtime.engine.engine_select import _resolve_local_cache
     _resolve_local_cache.clear()
     with db_lock:
@@ -48,7 +37,6 @@ def _client():
         cur.execute("DELETE FROM chat_agent_session WHERE user_id=?", (UID,))
         cur.execute("DELETE FROM agent_runtimes")
         cur.execute("DELETE FROM runtime_credentials")
-        # 先恢复凭据（agent_runtimes.credential_id 引用），再恢复引擎行
         for row in _rc_rows:
             cur.execute(
                 f"INSERT INTO runtime_credentials ({','.join(_rc_cols)}) VALUES ({','.join('?' * len(_rc_cols))})", row)
@@ -60,7 +48,6 @@ def _client():
 
 
 def _mk_local_engine(name="opencode") -> int:
-    """本机直连引擎（credential_id=0，健康）"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -72,7 +59,6 @@ def _mk_local_engine(name="opencode") -> int:
 
 
 def _mk_user_engine(name="opencode", device="my-mac", owner=USERNAME) -> int:
-    """个人引擎（scope=user，owner_name=USERNAME，active）；每次创建唯一凭据名。"""
     import uuid as _uuid
     cred_name = f"issue400_cred_{_uuid.uuid4().hex[:10]}"
     with db_lock:
@@ -101,17 +87,14 @@ def _set_cfg_runtime_id(rid):
 
 
 def _get_cfg_repr(cfg):
-    """与 route 内 _chat_selected_engine 相同入参：cfg dict + backends 列表"""
     from src.domains.runtime.routes.chat import _chat_selected_engine
     return _chat_selected_engine(cfg, [])
 
 
 class TestSelectedEngineUnique:
     def test_single_selected_when_local_and_personal_coexist(self, _client):
-        """本机直连 opencode + 个人实例 opencode-my-mac 并存：仅一个 selectedEngine，且按 runtime_id 唯一命中。"""
         local_rid = _mk_local_engine("opencode")
         user_rid = _mk_user_engine("opencode", device="my-mac")
-        # 会话指针 = 本机直连（未显式配置时的兜底物化）
         _set_cfg_runtime_id(local_rid)
 
         r = _client.get("/api/chat/config")
@@ -122,15 +105,13 @@ class TestSelectedEngineUnique:
         sel = data["selectedEngine"]
         assert isinstance(sel, dict), "selectedEngine 必须为单一对象"
         assert sel["runtime_id"] == local_rid, "指针命中本机直连，selectedEngine 应指向它"
-        # 唯一性：选中项在列表中有且仅有一个匹配
         hits = [b for b in backends if b["runtime_id"] == sel["runtime_id"]]
         assert len(hits) == 1
 
     def test_selected_engine_is_personal_instance_when_pointer_points_user(self, _client):
-        """会话指针指向个人实例：selectedEngine.name 必须为实例名（实际引擎可感知），而非类型名。"""
         _mk_local_engine("opencode")
         user_rid = _mk_user_engine("opencode", device="my-mac")
-        _set_cfg_runtime_id(user_rid)  # 会话指针 = 个人实例
+        _set_cfg_runtime_id(user_rid)
 
         r = _client.get("/api/chat/config")
         data = r.json()
@@ -138,35 +119,29 @@ class TestSelectedEngineUnique:
         assert sel is not None and sel["runtime_id"] == user_rid
         assert sel["name"] == "opencode-my-mac", f"应回显实例名，实际 {sel.get('name')}"
         assert sel["scope"] == "user"
-        # 精确命中：列表内只有一条（个人实例）被选中
         active = [b for b in data["_backends"] if b["runtime_id"] == user_rid]
         assert len(active) == 1
 
     def test_backend_type_name_never_marks_multiple(self, _client):
-        """cfg.backend 为类型名 'opencode' 时：selectedEngine 仍由 runtime_id 权威解析（不会两个都选）。"""
         local_rid = _mk_local_engine("opencode")
         _mk_user_engine("opencode", device="my-mac")
-        # chat_agent_session 无 backend 列：cfg.backend 由 _chat_config_row_engine 从 runtime_id 派生为类型名 'opencode'
         _set_cfg_runtime_id(local_rid)
         r = _client.get("/api/chat/config")
         data = r.json()
         sel = data["selectedEngine"]
         assert sel is not None and sel["runtime_id"] == local_rid
-        # 模拟前端单选判定：selectedEngine 精确匹配，不依赖 backend.type 前缀
         active = [b for b in data["_backends"] if b["runtime_id"] == sel["runtime_id"]]
         assert len(active) == 1
 
     def test_no_engine_returns_none(self, _client):
-        """无任何引擎 → selectedEngine=None（前端显示不可用）"""
         r = _client.get("/api/chat/config")
         data = r.json()
         assert data["selectedEngine"] is None
         assert "_backends" in data
 
     def test_dedupe_same_instance_merged(self, _client):
-        """同一实例（同 device）user 双行重复：_backends 合并为单条（候选唯一键归一）。"""
         rid1 = _mk_user_engine("opencode", device="dup-01")
-        rid2 = _mk_user_engine("opencode", device="dup-01")  # 同 device → 同 instance_name
+        rid2 = _mk_user_engine("opencode", device="dup-01")
         _set_cfg_runtime_id(rid1)
 
         r = _client.get("/api/chat/config")
@@ -175,7 +150,6 @@ class TestSelectedEngineUnique:
         names = [b.get("name") for b in user_backends]
         assert len(user_backends) == 1, f"同实例应合并为一条，实际 {names}"
         assert names == ["opencode-dup-01"]
-        # 选中落在保留的那条上
         assert data["selectedEngine"]["runtime_id"] == rid1
 
 
@@ -196,7 +170,6 @@ class TestChatSelectedEngineHelper:
         assert sel is not None and sel["runtime_id"] == 3
 
     def test_no_prefix_match_avoids_multi_hit(self):
-        """个人实例 'opencode-fff' 不应命中 backend='opencode'（前缀宽松匹配被移除）"""
         cfg = {"runtime_id": 0, "backend": "opencode"}
         backends = [{"runtime_id": 5, "name": "opencode-fff", "scope": "user"},
                     {"runtime_id": 6, "name": "opencode", "scope": "local"}]
@@ -210,7 +183,7 @@ class TestChatDedupeBackends:
         from src.domains.runtime.routes.chat import _chat_dedupe_backends
         backends = [
             {"name": "opencode", "scope": "local", "runtime_id": 1},
-            {"name": "opencode", "scope": "local", "runtime_id": 2},  # 同键 → 合并
+            {"name": "opencode", "scope": "local", "runtime_id": 2},
             {"name": "opencode-my-mac", "scope": "user", "runtime_id": 3},
         ]
         out = _chat_dedupe_backends(backends)

@@ -1,11 +1,3 @@
-"""Issue #4066：autopilot 任务 custom_fields 写侧校验（create / update）。
-
-契约：
-1. 携带保留前缀（如 `GRAPE_API_TOKEN`）→ 400，响应**回显全部冲突变量名**，且不落库；
-2. 白名单变量（`GRAPE_ANALYSIS_MODE` / `GRAPE_ORG_ID` / `GRAPE_MANAGED_BY`）可保存；
-3. 大写非法名（小写）同样 400，与场景保存口径一致；
-4. update 未提交 custom_fields（部分更新）不被校验牵连；提交时同规则拒绝。
-"""
 import json
 import sqlite3
 import threading
@@ -48,7 +40,6 @@ def env(tmp_path, monkeypatch):
     lock = threading.RLock()
     monkeypatch.setattr(ap, "db", conn, raising=True)
     monkeypatch.setattr(ap, "db_lock", lock, raising=True)
-    # 隔离仓库/引擎归属依赖，只测 custom_fields 写侧契约
     monkeypatch.setattr(ap, "check_repo_access", lambda *a, **k: None)
     monkeypatch.setattr(ap, "_validate_engine_runtime_ids", lambda *a, **k: None)
     monkeypatch.setattr(ap, "_validate_engine_runtime_uids", lambda *a, **k: None)
@@ -104,7 +95,6 @@ class TestCreateRejects:
         assert "大写" in ei.value.detail.get("message", "")
 
     def test_non_dict_entries_do_not_block_creation(self, env):
-        """校验只按 name 判定：非 dict 脏条目不应让整次保存 400。"""
         conn, user = env
         resp = _create(user, ["garbage", {"name": "TEAM_FLAG", "value": "1"}])
         assert resp["id"]

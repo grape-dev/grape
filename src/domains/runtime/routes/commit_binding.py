@@ -1,19 +1,3 @@
-"""Issue #6158：任务提交绑定（commit binding）写入 / 权威读回端点。
-
-路径与 CLI 契约
----------------
-- ``POST /api/tasks/commit-binding``：写入绑定，``expected_old_sha`` 做 CAS；
-  冲突返回 409 + 结构化 ``error_code=COMMIT_BINDING_CONFLICT``。
-- ``GET  /api/tasks/commit-binding``：独立读回
-  task_id/workspace_id/task_sha/head_ref/base_ref，并在缺失时回
-  ``runtime_binding=unverified`` + 根因 + 恢复路径（不静默返回 null）。
-
-鉴权
-----
-- 写入：Worker 会话 token（``tk_``，task_id 自动取 ``session_key``）或用户级
-  API Key/JWT（须显式 task_id，且仓库在托管范围内）。
-- 读取：同上；会话 token 亦可零参自动定位当前任务。
-"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
@@ -53,19 +37,12 @@ class CommitBindingBody(BaseModel):
 
 
 def _task_context(task_id: str) -> tuple[str, str, str]:
-    """取任务的 (repo_key, issue_id, agent_type)；不存在返回空三元组。
-
-    读回与 tasks current 共用同一套任务上下文（repo/issue/agent），确保派生工作区
-    回退与 current 口径一致。该查询走 runtime 路由游标，DB/连接故障与绑定读取失败
-    同语义转 ``CommitBindingReadError``，由路由映射 503——否则上下文阶段裸成 500，
-    503 语义被后续 try 漏掉。
-    """
     try:
         with db_registry.cursor_for("runtime") as c:
             c.execute("SELECT repo_key, issue_id, agent_type FROM agent_tasks "
                       "WHERE id=? LIMIT 1", (task_id,))
             row = c.fetchone()
-    except Exception as e:  # noqa: BLE001 - 转成可区分异常，路由统一映射 503
+    except Exception as e:
         log.warning(f"commit binding task context read failed task={task_id}: {e}")
         metrics_commit_binding_inc("read_error")
         raise CommitBindingReadError(task_id, str(e)) from e
@@ -75,7 +52,6 @@ def _task_context(task_id: str) -> tuple[str, str, str]:
 
 
 def _read_error_503(e: CommitBindingReadError) -> HTTPException:
-    """绑定读取/上下文读取失败的统一 503（DB/连接故障，非「绑定缺失」）。"""
     return HTTPException(status_code=503, detail={
         "code": 503,
         "error_code": READ_ERROR_CODE,
@@ -85,7 +61,6 @@ def _read_error_503(e: CommitBindingReadError) -> HTTPException:
 
 
 def _resolve_task_id(user: dict, requested: str) -> str:
-    """会话 token 自动定位 ``session_key``；其它身份必须显式 task_id。"""
     if is_worker_session(user):
         session_task = str(user.get("session_key") or "")
         if requested and requested != session_task:
@@ -123,8 +98,6 @@ def write_task_commit_binding(
         raise HTTPException(status_code=404, detail={
             "code": 404, "message": "任务不存在"})
     require_repo_access(user, repo_key)
-    # 落库 repo_key 以任务归属为权威（鉴权也按任务 repo）；body 显式传了不一致的
-    # repo_key 时拒绝，避免写入与归属不匹配的跨仓记录。
     body_repo_key = (body.repo_key or "").strip()
     if body_repo_key and body_repo_key != repo_key:
         raise HTTPException(status_code=400, detail={
@@ -147,8 +120,6 @@ def write_task_commit_binding(
             expected_old_sha=(body.expected_old_sha or "").strip(),
         )
     except CommitBindingConflict as e:
-        # 冲突被拒的写同样要留痕（谁在什么基准上试图覆盖哪个 sha），否则并发
-        # 丢失更新拦截无法追责。审计失败仅告警，不改变 409 语义。
         try:
             from src.domains.mgmt.public import log_audit
             log_audit("task_commit_binding_conflict",
@@ -157,7 +128,7 @@ def write_task_commit_binding(
                               "expected_old_sha": str(e.expected_old_sha)[:40],
                               "current_task_sha": str(e.current_task_sha)[:40],
                               "reason": str(e.reason)})
-        except Exception as _au:  # noqa: BLE001 - 审计失败不阻断冲突响应
+        except Exception as _au:
             log.warning(f"task {task_id} commit binding conflict audit failed: {_au}")
         raise HTTPException(status_code=409, detail={
             "code": 409,
@@ -167,15 +138,13 @@ def write_task_commit_binding(
             "expected_old_sha": e.expected_old_sha,
             "current_task_sha": e.current_task_sha,
         })
-    # 写入成功即落审计（系统态写操作可追溯：何时、哪个任务、绑定了哪个仓的哪个 sha）。
-    # 审计失败仅告警，不阻断写入本体。
     try:
         from src.domains.mgmt.public import log_audit
         log_audit("task_commit_binding_set",
                   detail={"task_id": str(task_id),
                           "repo_key": str(repo_key),
                           "task_sha": str((body.task_sha or "").strip())[:40]})
-    except Exception as _au:  # noqa: BLE001 - 审计失败不阻断绑定写
+    except Exception as _au:
         log.warning(f"task {task_id} commit binding audit log failed: {_au}")
     try:
         view = commit_binding_view(

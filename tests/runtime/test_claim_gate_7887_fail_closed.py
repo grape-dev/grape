@@ -1,4 +1,3 @@
-"""兼容修复：claim_gate 五处异常路径 fail-closed + 老库缺列安全降级。"""
 from __future__ import annotations
 
 import pytest
@@ -94,7 +93,6 @@ def test_selector_guard_error_fails_closed(monkeypatch):
 
 
 class _OldRuntimeCursor:
-    """模拟缺 session 列的老库：session 查询报 no such column。"""
 
     def __init__(self, missing_all=False, error="no such column: session_circuit_until"):
         self.missing_all = missing_all
@@ -133,7 +131,6 @@ class _OldRuntimeCursor:
 
 
 def test_old_schema_compat_rows_fetched_in_one_batch_query():
-    """老库缺 session/容量列时，兼容回查对多个 runtime 只发一次 IN 批量查询。"""
     from src.domains.runtime.engine.claim_gate import _read_capacity_compat_rows
 
     calls = []
@@ -180,7 +177,6 @@ def test_real_sql_error_not_masked_as_old_schema():
 
 
 class _CompatFallbackErrorCursor(_OldRuntimeCursor):
-    """缺列触发的兼容回查本身遇到锁/连接错误：不得回默认值放行。"""
 
     def execute(self, sql, params=()):
         if "COALESCE(runtime_type" in sql:

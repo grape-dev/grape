@@ -1,4 +1,3 @@
-"""Issue #6045：仓库归档识别纯函数单测。"""
 from __future__ import annotations
 
 from src.kernel import repo_archive as ra
@@ -65,7 +64,6 @@ def test_classify_disabled_project_403():
 
 
 def test_extract_request_id_roundtrip_structured_payload():
-    """回读 build_error_payload 的 JSON 时必须取真实 request-id，而非派生键。"""
     import json
     payload = ra.build_error_payload(
         status_code=403, text=PUSH_403, repo="owner/repo",
@@ -76,12 +74,10 @@ def test_extract_request_id_roundtrip_structured_payload():
 
 
 def test_extract_request_id_ignores_availability_flag_without_value():
-    """仅有 ``request_id_available`` 时不得误取 ``_available``。"""
     assert ra.extract_request_id('{"request_id_available": true}') == ""
 
 
 def test_build_error_payload_message_matches_reason():
-    """不同 reason 的 message 必须可被 classify 回读为同一 reason。"""
     archived = ra.build_error_payload(
         status_code=403, text=PUSH_403, repo="o/r", reason=ra.REASON_ARCHIVED)
     assert ra.classify(403, archived["message"]) == ra.REASON_ARCHIVED

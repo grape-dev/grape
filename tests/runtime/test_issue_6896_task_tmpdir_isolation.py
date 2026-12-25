@@ -1,10 +1,3 @@
-"""Issue #6896：并行任务临时目录隔离。
-
-根因：worker 只注入 TASK_TMPDIR/SESSION_DIR，标准 `TMPDIR` 仍指向共享 `/tmp`，
-同主机并行任务的 `mktemp`/`tempfile` 落到同一路径互相覆写，导致 A 单评论正文被
-B 单读取后误发。本用例覆盖：任务临时目录同时写进标准 `TMPDIR`（含回退档）；
-进程级并发写入同名文件互不污染；清理时标准变量一并移除。
-"""
 import os
 import subprocess
 import sys
@@ -25,7 +18,6 @@ def test_inject_sets_standard_tmpdir(tmp_path):
 
 
 def test_fallback_keeps_standard_tmpdir_in_sync(tmp_path):
-    # 缺省变量走 worker-local 回退档，标准 TMPDIR 仍必须跟随实际落盘目录
     out = st.ensure_session_tmpdir({}, "t_iso_missing", root=str(tmp_path))
     assert out[st.ENV_TMPDIR] == out[st.ENV_TASK_TMPDIR]
     assert out[st.ENV_TMPDIR] == os.path.join(str(tmp_path), "opencode", "t_iso_missing")
@@ -52,7 +44,6 @@ _WRITER = (
 
 
 def test_concurrent_processes_do_not_overwrite(tmp_path):
-    # ≥8 个任务进程并行写同一文件名，各自只读回自己的正文（AC1 进程级验证）
     tasks = {}
     for i in range(8):
         tid = f"t_iso_proc_{i}"
@@ -61,8 +52,6 @@ def test_concurrent_processes_do_not_overwrite(tmp_path):
 
     def run(item):
         env, body = item
-        # 模拟 executor 在 env_extra 合并后交给 agent CLI：把整份注入 env 合进子进程环境，
-        # 子进程按标准键 `TMPDIR` 实读，验证合并后仍落在本任务目录。
         proc_env = {**os.environ, **env}
         return subprocess.run(
             [sys.executable, "-c", _WRITER, body],

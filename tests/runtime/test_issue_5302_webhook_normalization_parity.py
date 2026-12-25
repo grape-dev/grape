@@ -1,11 +1,3 @@
-"""Issue #5302：多平台 webhook 归一化对等（A 档）。
-
-覆盖：
-- Gitee issue 动词表 + action=merge；
-- GitHub issue_comment + issue.pull_request → note_hook_pr，且 issue_id 不取 PR 号；
-- issue_edit 台账/marker 的 description 回退链三形态；
-- Gitee record_outbound 平台派生与多任务模式 body patch 端点。
-"""
 import json
 import urllib.parse
 
@@ -138,11 +130,6 @@ def test_issue_edit_ledger_provider_derived_from_repo_key(monkeypatch):
 
 
 def test_gitee_multi_task_body_patch_hits_gitee_endpoint(monkeypatch):
-    """Gitee 多任务模式 marker 走卡驱动写路径：form 编码 + repo + title（实弹观测形态）。
-
-    红相（修复前）：直接 ``_gitee.request`` 发 JSON、不带 title → Gitee v5 写接口
-    400 "body不能为空"，marker 写不进 Issue 正文。
-    """
     from src.domains.runtime import issues_center as ic
     from src.domains.runtime.vcs.api_client import VcsApiClient
 
@@ -160,7 +147,6 @@ def test_gitee_multi_task_body_patch_hits_gitee_endpoint(monkeypatch):
         return {"number": 7}
 
     monkeypatch.setattr(VcsApiClient, "_do_request", staticmethod(_fake_do_request))
-    # 回归护栏：不得绕过卡驱动写路径直连 gitee.request（旧实现形态；会真的打上游）
     import src.domains.runtime.vcs.providers.gitee as gitee_provider
 
     def _must_not_bypass(*args, **kwargs):
@@ -182,7 +168,6 @@ def test_gitee_multi_task_body_patch_hits_gitee_endpoint(monkeypatch):
 
 
 def test_internal_trigger_logs_card_resolution_failure(monkeypatch, caplog):
-    """内部同步触发：平台卡解析异常必须留痕（此前 `except Exception: None` 静默回落）。"""
     import logging
     from src.domains.runtime import issues_center as ic
     import src.domains.runtime.vcs.platform_card as platform_card
@@ -198,7 +183,6 @@ def test_internal_trigger_logs_card_resolution_failure(monkeypatch, caplog):
 
 
 def test_internal_trigger_logs_backend_resolution_failure(monkeypatch, caplog):
-    """内部同步触发：后端解析异常必须留痕（此前 `except Exception: None` 静默回落）。"""
     import logging
     from src.domains.runtime import issues_center as ic
     from src.domains.runtime.vcs import adapter
@@ -207,7 +191,6 @@ def test_internal_trigger_logs_backend_resolution_failure(monkeypatch, caplog):
         raise RuntimeError("backend boom")
 
     monkeypatch.setattr(adapter, "get_backend", _boom)
-    # 无卡 → 走 gitee_v5 else 分支（会再解析 backend）
     with caplog.at_level(logging.WARNING):
         ic._internal_issue_trigger_contract("gitee", "o", "r", 7, "title", "me")
     assert any("no backend for" in r.getMessage() for r in caplog.records), \
@@ -215,7 +198,6 @@ def test_internal_trigger_logs_backend_resolution_failure(monkeypatch, caplog):
 
 
 def test_real_cards_pick_expected_issue_body_writer():
-    """有卡的平台一律走卡驱动写链（含 GitLab），只有无卡/未知平台回落 GitCode 写链。"""
     from functools import partial
 
     from src.domains.runtime import issues_center as ic
@@ -229,7 +211,6 @@ def test_real_cards_pick_expected_issue_body_writer():
 
 
 def test_issue_body_writer_is_card_driven_not_name_driven(monkeypatch):
-    """能力位分派（架构守护 PR #2854 M-1）：写链由「有没有卡」决定，与平台名无关。"""
     from functools import partial
     from types import SimpleNamespace
 
@@ -249,7 +230,6 @@ def test_issue_body_writer_is_card_driven_not_name_driven(monkeypatch):
 
 
 def test_multi_task_body_patch_has_no_platform_literal_branch():
-    """静态守卫（M-1 / A8）：多任务模式 PATCH 不得再按平台名字面量三分支。"""
     import inspect
 
     from src.domains.runtime import issues_center as ic
@@ -262,7 +242,6 @@ def test_multi_task_body_patch_has_no_platform_literal_branch():
 
 
 def test_vcs_write_success_emits_interface_log(monkeypatch, caplog):
-    """C-3（架构守护 C-1）：外部 VCS 写成功也要留接口日志（方法 + 脱敏 URL + 耗时 + 状态码）。"""
     import logging
 
     from src.domains.runtime.vcs.api_client import VcsApiClient
@@ -295,7 +274,6 @@ def test_vcs_write_success_emits_interface_log(monkeypatch, caplog):
 
 
 def test_card_patch_error_dict_raises_and_skips_ledger(monkeypatch):
-    """上游失败（返回 error dict）不得记 issue_edit 台账，且要抛给调用方既有 WARNING 分支。"""
     from src.domains.runtime import issues_center as ic
     from src.domains.runtime.vcs.api_client import VcsApiClient
 
@@ -312,7 +290,6 @@ def test_card_patch_error_dict_raises_and_skips_ledger(monkeypatch):
 
 
 def test_gitee_body_patch_skips_write_when_title_unavailable(monkeypatch):
-    """title 回取失败（error dict）时不得发带空 title 的 PATCH（Gitee 会把 title 清空）。"""
     from src.domains.runtime.vcs.api_client import VcsApiClient
 
     seen = []
@@ -328,7 +305,6 @@ def test_gitee_body_patch_skips_write_when_title_unavailable(monkeypatch):
 
 
 def test_github_body_patch_via_card_sends_json(monkeypatch):
-    """GitHub 写链收敛到卡驱动后仍是 JSON + token 头（不再走平台专用副本）。"""
     from src.domains.runtime.vcs.api_client import VcsApiClient
 
     seen = []
@@ -348,7 +324,6 @@ def test_github_body_patch_via_card_sends_json(monkeypatch):
 
 
 def test_gitlab_body_patch_via_card_uses_description(monkeypatch):
-    """GitLab 写链走卡驱动 PUT description（此前会落到 GitCode 的 /repos/{o}/{r} 端点）。"""
     from src.domains.runtime.vcs.api_client import VcsApiClient
 
     seen = []
@@ -367,7 +342,6 @@ def test_gitlab_body_patch_via_card_uses_description(monkeypatch):
 
 
 def test_writer_raises_for_known_platform_without_card(monkeypatch):
-    """已知平台取卡失败（降级/异常）→ 抛错，绝不能回落到 GitCode 主机写链。"""
     from src.domains.runtime import issues_center as ic
     import src.domains.runtime.vcs.platform_card as platform_card
     import src.domains.platform.capabilities as caps
@@ -381,11 +355,6 @@ def test_writer_raises_for_known_platform_without_card(monkeypatch):
 
 
 def test_writer_raises_for_table_registered_platform(monkeypatch):
-    """表/契约登记但非内置卡、且卡缓存降级为空 → 仍是已知平台，必须抛错而非回落 GitCode。
-
-    架构守护 PR #2854 M-1：已知平台名单只有平台域 ``known_providers()`` 一套口径
-    （含表内平台），不在 runtime 再建第二套。
-    """
     from src.domains.runtime import issues_center as ic
     import src.domains.runtime.vcs.platform_card as platform_card
     import src.domains.platform.capabilities as caps
@@ -398,7 +367,6 @@ def test_writer_raises_for_table_registered_platform(monkeypatch):
 
 
 def test_marker_entry_raises_instead_of_misrouting(monkeypatch):
-    """create_task 实际调用的入口（线程内执行）同样不得把已登记平台的 marker 写到 GitCode。"""
     from src.domains.runtime import issues_center as ic
     import src.domains.runtime.vcs.platform_card as platform_card
     import src.domains.platform.capabilities as caps
@@ -410,7 +378,6 @@ def test_marker_entry_raises_instead_of_misrouting(monkeypatch):
 
 
 def test_writer_raises_when_card_lookup_fails_for_known_platform(monkeypatch):
-    """取卡抛异常 + 已知平台 → 同样抛错（不得把别的平台 token 写入 gitcode.com）。"""
     from src.domains.runtime import issues_center as ic
     import src.domains.runtime.vcs.platform_card as platform_card
     import src.domains.platform.capabilities as caps
@@ -426,7 +393,6 @@ def test_writer_raises_when_card_lookup_fails_for_known_platform(monkeypatch):
 
 
 def test_writer_falls_back_only_for_unknown_platform(monkeypatch):
-    """真正未知平台（无卡 + 不在已知名单）才回落 GitCode 历史写链。"""
     from src.domains.runtime import issues_center as ic
     import src.domains.runtime.vcs.platform_card as platform_card
     import src.domains.platform.capabilities as caps
@@ -443,8 +409,6 @@ def test_writer_falls_back_only_for_unknown_platform(monkeypatch):
 
 
 def test_writer_fails_closed_when_known_list_unavailable(monkeypatch):
-    """名单取不到时必须 fail-closed（CS3-08）：无法区分未知平台与取卡失败，回落 GitCode 写链
-    等于重开「把别的平台 marker 写到 gitcode.com」的路径。"""
     from src.domains.runtime import issues_center as ic
     import src.domains.runtime.vcs.platform_card as platform_card
     import src.domains.platform.capabilities as caps
@@ -461,7 +425,6 @@ def test_writer_fails_closed_when_known_list_unavailable(monkeypatch):
 
 
 def test_build_canonical_logs_card_lookup_failure(monkeypatch, caplog):
-    """canonical 取卡异常也要留痕（与 _internal_issue_trigger_contract 同口径）。"""
     import logging
 
     from src.domains.runtime.vcs import canonical

@@ -1,9 +1,3 @@
-"""A2A 链路巡检器只读 API（Phase 1）。
-
-docs/weekly-09/a2a-chain-patrol-design.md §四：GET /api/patrol/findings——
-只读清单（unowned 置顶），status 变更（dismissed）为最小人工收敛入口；
-POST /api/patrol/scan——手动触发一轮检测（R12/D22，实现后审计补口）。
-"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
@@ -27,16 +21,6 @@ def list_findings(status: str = Query("", description="filter by status (open/cl
                   kind: str = Query("", description="filter by kind (broken_chain/zombie_running_signal/...)"),
                   limit: int = Query(100, ge=1, le=500),
                   user: dict = Depends(require_no_session_token)):
-    """巡检异常清单（只读 + dismissed 人工收敛；unowned 置顶）。
-
-    Phase 2 自动补偿默认开（meta patrol:compensate_enabled 可紧急关），
-    本端点为清单核对唯一入口（S1/验收）。
-
-    归属过滤（S38/R14，全链路审计补口）：admin 全量可见（unowned 置顶，
-    管理页口径）；非 admin 仅见 owner=自己 的行——与 dismiss 的 S30 归属
-    校验对称（写口子锁了归属，读口子同口径锁），unowned（owner=0）高危项
-    仅 admin 可见。读口子的可见面收窄不改变告警路由（R8 归属字段仍在行内）。
-    """
     _norm = (lambda v: v if isinstance(v, int) else 0)
     if not isinstance(limit, int) or limit < 1:
         limit = 100
@@ -55,7 +39,7 @@ def list_findings(status: str = Query("", description="filter by status (open/cl
             c.execute("SELECT id FROM admin_accounts WHERE id=?", (uid,))
             is_admin = bool(c.fetchone())
         except Exception:
-            is_admin = False    # fail-safe：台账查不了宁可少看（owner 过滤兜底）
+            is_admin = False
     if not is_admin:
         where.append("owner=?")
         params.append(uid)
@@ -63,7 +47,7 @@ def list_findings(status: str = Query("", description="filter by status (open/cl
            "suggestion, status, action_meta, created_at, updated_at FROM grape_t_patrol_findings")
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY (owner=0) DESC, created_at DESC, id DESC LIMIT ?"  # created_at 倒序稳定（id 是 UUID，按 id 排序=随机序）
+    sql += " ORDER BY (owner=0) DESC, created_at DESC, id DESC LIMIT ?"
     params.append(limit)
     with db_lock:
         c = db.cursor()
@@ -94,12 +78,6 @@ class DismissBody(BaseModel):
              description="Mark a finding as dismissed (false alarm acknowledged by the repo owner). Ownership enforced: only the finding owner or an admin can dismiss (unowned findings are admin-only). Read-only scan keeps re-detecting, but the unique constraint keeps the dismissed row stable.")
 @audited
 def dismiss_finding(finding_id: str, body: DismissBody = None, user: dict = Depends(require_no_session_token)):
-    """人工核对的误报收敛入口（Phase 1 验收：误报=0 硬线的数据支撑）。
-
-    评审十六轮修正②/S30 归属校验：owner 落库的归属人维度必须在收敛入口生效——
-    归属人本人（owner==user.id）或 admin 可 dismiss；unowned（owner=0，"无人知晓"
-    高危项）仅 admin 可收敛，任意登录用户不能消音他人告警。
-    """
     body = body or DismissBody()
     from src.api.patrol import _now_iso
     uid = str(user.get("id") or "")
@@ -114,7 +92,6 @@ def dismiss_finding(finding_id: str, body: DismissBody = None, user: dict = Depe
             owner = row[0]
             owner = str(row[0] or "").strip()
             if owner != uid or owner in ("", "0"):
-                # 非归属人 / unowned：admin 兜底（admin_accounts 台账核对）
                 c.execute("SELECT id FROM admin_accounts WHERE id=?", (uid,))
                 if not c.fetchone():
                     raise HTTPException(status_code=403, detail={"code": 403,
@@ -139,15 +116,6 @@ def dismiss_finding(finding_id: str, body: DismissBody = None, user: dict = Depe
              description="Manually run one detection round (scan-only: detection + findings insert + terminal-findings retention cleanup; NO compensation and NO leader claim — compensation stays on the automatic leader-gated loop). The synchronous scan runs off the event loop via asyncio.to_thread. Single-flight: a scan already in progress returns 409 (the automatic leader-gated loop is the symmetric gate for automatic rounds).")
 @audited
 async def scan_run(user: dict = Depends(require_no_session_token)):
-    """手动触发一轮巡检（R12/D22：运营介入面——不等 5 分钟自动周期）。
-
-    刻意只做检测面：不补偿、不抢主——补偿仍走选主门控的自动循环（D3/D20），
-    手动轮与自动轮在 findings 唯一约束上幂等汇合（同发现不重插）。
-    扫描为持 db_lock 的同步函数，经 asyncio.to_thread 卸载出事件循环（D23）。
-    single-flight 闸（S39/R15）：自动轮有选主总闸，手动轮此前无对称闸——
-    N 个并发请求=N 个并发全表扫描互踩 db_lock；进程内在跑标志挡第二发，
-    异常路径 finally 释放（闸不死锁）。
-    """
     global _scan_in_flight
     if _scan_in_flight:
         raise HTTPException(status_code=409, detail={"code": 409,
@@ -156,7 +124,6 @@ async def scan_run(user: dict = Depends(require_no_session_token)):
     try:
         stats = await asyncio.to_thread(run_patrol_once, "")
     except Exception as e:
-        # 全入口闸（S41/R16）：自动轮正在扫描（路由层快检未命中、函数级闸命中）
         if isinstance(e, PatrolScanInProgress):
             raise HTTPException(status_code=409, detail={"code": 409,
                                                          "message": "巡检轮已在执行中，请稍后重试"})
@@ -181,12 +148,6 @@ class PipelineAdvanceBody(BaseModel):
 @audited
 async def pipeline_advance_run(body: PipelineAdvanceBody = None,
                                user: dict = Depends(require_no_session_token)):
-    """手动触发「任务已完成 → 下一节点」确定性推进（运营/排障入口）。
-
-    真源是数据库：``agent_tasks.status=completed`` + ``issue.stage`` 仍停在该
-    agent + 无在途下游 → 按场景 next/handoff 幂等推进。技能是否显式
-    ``grape a2a handoff``、收尾钩子是否执行，都不影响本口径。
-    """
     from src.domains.mgmt.auth.audit import log_audit
     from src.domains.runtime import public as _rt_public
     from src.domains.insight import public as _insight_public

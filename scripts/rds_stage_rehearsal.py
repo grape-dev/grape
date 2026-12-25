@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""三库独立化 · 分域隔离彩排（P4/P5 的可重复演练）。
-
-在**同一台 MySQL 实例上用三个独立库 + 三个只授本库权限的账号**模拟"实例隔离"：
-  · 结构/数据从现网三库复制（**只复制基表，视图一律不复制**——独立实例后视图不可能存在）；
-  · 每域一个账号，`GRANT SELECT,INSERT,UPDATE,DELETE ON <own_db>.*`，不给其他库；
-  · 校验：表集合一致、逐表行数一致、视图数 = 0、`SHOW GRANTS` 只含本库。
-
-这验证的是 P4 的搬迁口径（schema/data 复制 + 校验）与 P5 的验收口径（视图 0 / 授权仅本库），
-**不替代**真正的三实例网络隔离（那需要云上实例；见 docs/weekly-11/independent-rds-upgrade-plan.md §8）。
-
-用法：
-  python3 scripts/rds_stage_rehearsal.py --host <src-host> --user root --password <pwd> \
-      [--prefix grape_stage] [--drop]        # --drop: 彩排后删除 stage 库与账号
-
-环境变量：MYSQL_PWD 优先于 --password（避免命令行泄露）。
-输出：校验报告（stdout）；stage 账号口令写入 `~/.grape-rds-stage.env`（0600），不进仓库。
-"""
 from __future__ import annotations
 
 import argparse
@@ -34,9 +17,6 @@ def _connect(host: str, port: int, user: str, password: str):
 
     return pymysql.connect(host=host, port=port, user=user, password=password,
                            charset="utf8mb4", connect_timeout=10,
-                           # read_timeout=600s：彩排会对三库做全表行数统计 + CHECKSUM，
-                           # 单次最慢的全库 CHECKSUM 在 stage 量级约 90~200s；600s 覆盖
-                           # 冷启动/磁盘抖动，同时避免连接被黑洞时无限挂起。
                            read_timeout=600)
 
 
@@ -65,7 +45,6 @@ def row_counts(conn, db: str, tables: list[str]) -> dict[str, int]:
 
 def dump_load(host: str, port: int, user: str, password: str, src_db: str,
               dst_db: str, exclude_views: list[str]) -> None:
-    """mysqldump 单库基表 → mysql 导入（视图用 --ignore-table 排除）。"""
     env = dict(os.environ, MYSQL_PWD=password)
     args = ["mysqldump", f"-h{host}", f"-P{port}", f"-u{user}",
             "--single-transaction", "--no-create-db", "--set-gtid-purged=OFF",
@@ -103,8 +82,6 @@ def main(argv: list[str] | None = None) -> int:
         stage_db = f"{args.prefix}_{domain}"
         stage_dbs[domain] = stage_db
         user = f"{args.prefix}_{domain}_app"
-        # 满足 MySQL validate_password 常见策略（大小写+数字+符号）：
-        # 固定前缀保证复杂度，后缀取足熵；避免纯 base64url 触发 1819 策略拒绝。
         pwd = "Aa1!" + secrets.token_urlsafe(18)
         env_lines.append(f"GRAPE_DSN_{domain.upper()}="
                          f"mysql://{user}:{pwd}@{args.host}:{args.port}/{stage_db}")
@@ -112,19 +89,14 @@ def main(argv: list[str] | None = None) -> int:
             c.execute(f"DROP DATABASE IF EXISTS `{stage_db}`")
             c.execute(f"CREATE DATABASE `{stage_db}` DEFAULT CHARACTER SET utf8mb4")
             c.execute(f"DROP USER IF EXISTS '{user}'@'%'")
-            # user/pwd 均由本脚本生成（token_urlsafe：A-Za-z0-9-_），直接内联避免
-            # pymysql 的 %-format 与 MySQL 账号 host 的 '%' 冲突
             c.execute(f"CREATE USER '{user}'@'%' IDENTIFIED BY '{pwd}'")
             c.execute(f"GRANT SELECT,INSERT,UPDATE,DELETE ON `{stage_db}`.* TO '{user}'@'%'")
         v = views(src, src_db)
-        # 先取源行数快照：dump 用 --single-transaction，导入后应与"dump 前"一致；
-        # 若与"导入后现网"比，会被复制窗口内的实时写入干扰（实测 obs_* 每秒都写）。
         src_tables_pre = base_tables(src, src_db)
         src_rows = row_counts(src, src_db, src_tables_pre)
         print(f"[{domain}] {src_db} → {stage_db}（排除 {len(v)} 个视图，账号 {user} 仅本库）")
         dump_load(args.host, args.port, args.user, args.password, src_db, stage_db, v)
 
-        # 校验
         stage = _connect(args.host, args.port, args.user, args.password)
         try:
             src_tables = base_tables(src, src_db)

@@ -106,9 +106,6 @@ def _heredoc_blocks(text: str):
         if nl == -1:
             idx += 1
             continue
-        # 同一命令行的多个 heredoc（`cat <<A <<B`）：正文按 opener 出现顺序
-        # 依次排布，须顺序消费，不能用同一 body_start 各自找结束行（否则正文
-        # 内恰好等于后续定界符的行会提前收尾，漏掩真正的正文）。
         line_openers: list[re.Match] = []
         j = idx
         while j < len(matches) and matches[j].start() < nl:
@@ -182,8 +179,6 @@ def mask_python_c_literals(command: str) -> str:
             continue
         j = _quoted_span_end(result, i)
         if j == -1:
-            # 未闭合：保守不剥离
-        # 内容 [i+1, j) 替换为空白，保留引号对
             continue
         result = _mask_range(result, i + 1, j, keep_newlines=False)
     return result
@@ -264,22 +259,14 @@ def extract_write_targets(command: str) -> list[str]:
     return targets
 
 
-# 下游若对整条命令做路径/长驻进程关键字扫描，会把正文误判为命令/进程。
-# 这里提供唯一实现区分两者：写文件型调用只保留命令主体、目标路径与重定向。
-#: sed 默认是读操作（仅 `sed -i` 写文件，但已有重定向/写词覆盖），不在此列。
 
 _FILE_WRITE_WORDS = frozenset({"tee", "dd", "cp", "mv", "install"})
-#: 会把「引号数据」写入目标（或打印）的命令：其引号段不参与进程/路径扫描。
 _DATA_ARG_WORDS = frozenset({"echo", "printf", "cat", "tee", "sed"})
 _HEREDOC_DATA_WORDS = frozenset({"cat", "tee", "dd"})
-#: 解释器命令：`bash <<EOF` / `cat <<EOF | bash` 的正文是被执行的脚本，
-#: 属于真实命令，必须保留参与长驻进程扫描，不得当作写入数据掩码。
 _INTERPRETER_WORDS = frozenset({
     "sh", "bash", "dash", "zsh", "ksh", "fish", "csh", "tcsh",
     "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua", "rscript",
 })
-#: 数据型 CLI 参数（`--json '...'` 等）：其引号值是数据（反馈/评论正文），
-#: 不是被执行命令，不参与长驻进程关键字扫描。
 _CLI_DATA_FLAGS = (
     "--json", "--body", "--message", "--description", "--title",
     "--content", "--comment", "--notes", "--text",
@@ -289,14 +276,10 @@ _CLI_DATA_FLAG_RE = re.compile(
 )
 
 
-#: 启动器包装词：其后的词仍处于命令位置（`sudo nohup cmd`、`busybox nohup sleep 9`）。
-#: 集合与位置参数与 payload_guard 共用同一份（单一事实源）；`timeout` 的时长参数是无
-#: `-` 前缀的位置参数，由 `_LAUNCHER_POSITIONAL_ARGS` 消费。
 _LAUNCH_WRAPPERS = _LAUNCHER_WORDS
 
 
 def _skip_wrapper_args(tokens: list[str], i: int, wrapper: str) -> int:
-    """定位包装词的命令词位置：先跳带值选项，再跳该包装词的位置参数。"""
     value_opts = _LAUNCHER_VALUE_OPTS.get(wrapper, frozenset())
     n = len(tokens)
     while i < n:
@@ -316,12 +299,6 @@ def _skip_wrapper_args(tokens: list[str], i: int, wrapper: str) -> int:
 
 
 def _iter_command_words(tokens: list[str]):
-    """逐个产出「命令位置词」——首命令词与后台判定的唯一穿透实现。
-
-    包装词本身也产出：nohup/setsid 既是包装词又是后台启动器，由调用方按各自语义
-    判定；产出的最后一个词才是被执行的命令词。一次穿透只留这一个答案，
-    ``timeout 300 nohup ./run.sh`` 不会再出现「首命令词=timeout、后台=是」。
-    """
     i, n = 0, len(tokens)
     while i < n:
         token = tokens[i]
@@ -410,7 +387,6 @@ def _heredoc_should_mask(text: str, opener_pos: int) -> bool:
     consumer = _first_command_word(line[spans[idx][0]:spans[idx][1]])
     if _is_interpreter_word(consumer):
         return False
-    # 管道下游任一环节是解释器 → 正文经管道被执行，保留。
     k = idx
     while k + 1 < len(spans) and spans[k][2] == "|":
         k += 1
@@ -497,11 +473,9 @@ def _mask_data_literals_in_segment(segment: str) -> str:
         if ch in "'\"":
             end = _quoted_span_end(segment, i)
             if end == -1:
-                # 未闭合引号：保守保留（不误删命令语义）。
                 out.append(segment[i:])
                 break
             if _is_heredoc_delimiter_quote(segment, i):
-                # heredoc 定界符是命令语法，不属于被写入正文，保留原样。
                 out.append(segment[i:end + 1])
                 i = end + 1
                 continue
@@ -534,18 +508,11 @@ def command_for_process_scan(command: str) -> str:
     return text
 
 
-# ═══════════════ shell 层操作符判定（后台执行）═══════════════════════════
-# heredoc 正文与引号内文本是数据，不是 shell 执行的命令：其中的单个 `&`（如
-# Python 集合交集 `a & b`）、`nohup`、`setsid` 都不构成后台执行。判定入口用下面
-# 的独立掩码，复用 command_for_process_scan() 的文本会误判——它对解释器刻意保留
-# heredoc 正文，供下游长驻进程关键字扫描。
 
-#: 后台启动器：出现在命令位置即表示该段以脱离当前会话的方式启动。
 _BACKGROUND_LAUNCHERS = frozenset({"nohup", "setsid"})
 
 
 def _mask_quoted_spans(text: str) -> str:
-    """引号内字面量替换为空白（保留换行），引号本身保留以便分段仍认边界。"""
     out: list[str] = []
     i, n = 0, len(text)
     while i < n:
@@ -556,7 +523,7 @@ def _mask_quoted_spans(text: str) -> str:
             continue
         if ch in "'\"":
             end = _quoted_span_end(text, i)
-            if end == -1:  # 未闭合：其后全部视为引号内文本
+            if end == -1:
                 out.append(ch)
                 out.append("".join(c if c == "\n" else " " for c in text[i + 1:]))
                 return "".join(out)
@@ -571,15 +538,6 @@ def _mask_quoted_spans(text: str) -> str:
 
 
 def mask_non_shell_text(command: str) -> str:
-    """剥离 heredoc 正文与引号内文本（保留换行），只留真实 shell 层文本。
-
-    ``<<EOF`` / ``<<'EOF'`` / ``<<"EOF"`` / ``<<-EOF`` 的正文一律掩码——不论正文
-    消费方是 `cat` 还是解释器，也不论定界符是否闭合（未闭合时掩到文末）。操作符判定
-    只看本命令行：正文里的字符由 `cat` 写入或由解释器解析，不构成本行的作业控制。
-
-    判 shell 操作符（``&`` / ``nohup`` / ``setsid``）用本函数；判长驻进程关键字用
-    ``command_for_process_scan()``，两者掩码范围刻意不同。
-    """
     if not command:
         return command
     text = command
@@ -590,7 +548,6 @@ def mask_non_shell_text(command: str) -> str:
 
 
 def _has_background_operator(text: str) -> bool:
-    """真实 shell 层的单个 ``&``：排除 ``&&``、``2>&1``、``&>`` 与转义的字面量。"""
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
@@ -602,10 +559,10 @@ def _has_background_operator(text: str) -> bool:
             continue
         prev = text[i - 1] if i else ""
         nxt = text[i + 1] if i + 1 < n else ""
-        if nxt == "&":          # && 逻辑与连接符
+        if nxt == "&":
             i += 2
             continue
-        if nxt == ">" or prev == ">":  # &> 重定向 / 2>&1 描述符复制
+        if nxt == ">" or prev == ">":
             i += 1
             continue
         return True
@@ -613,11 +570,6 @@ def _has_background_operator(text: str) -> bool:
 
 
 def _segment_launches_background(segment: str) -> bool:
-    """命令位置是否为 nohup / setsid；作为参数出现（`echo nohup`）不算。
-
-    启动器包装词的带值选项（`sudo -u app`、`timeout -k 10`）连同其取值一起跳过
-    ——否则取值会被当成命令词，`sudo -u app nohup ./run.sh` 判漏成前台。
-    """
     tokens = segment.split()
     for word in _iter_command_words(tokens):
         if word in _BACKGROUND_LAUNCHERS:
@@ -626,11 +578,6 @@ def _segment_launches_background(segment: str) -> bool:
 
 
 def is_background_command(command: str) -> bool:
-    """后台执行判定入口：真实 shell 层是否有 ``&`` 作业或 ``nohup`` / ``setsid``。
-
-    ``python - <<'EOF' … a & b … EOF`` 是前台命令（heredoc 正文里的交集运算符），
-    不得判成后台执行。
-    """
     if not command:
         return False
     text = mask_non_shell_text(command)

@@ -1,20 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5173 回归：缺失但 locked 的 worktree 登记自愈（unlock → prune → 重放）。
-
-生产形态：目标目录已被删除，但 base 仓的 worktree 登记仍存在且 `locked`。
-`git worktree prune` 按 git 语义**不回收 locked 登记**，`git worktree add` 直接报
-`fatal: '<path>' is a missing but locked worktree`，任务在建树第一步 exit -1。
-
-本用例覆盖 Spec 验收项：
-1. `classify_worktree_target` 对「目录缺失 + 登记 locked」输出 `locked_missing`；
-2. `ensure_issue_worktree` 自动 unlock → prune → 重放 add 建树成功，并输出
-   `workspace.worktree_target_locked_cleaned decision=locked_missing ...` 结构化日志；
-3. 无法解锁（只读 gitdir 等）时判 failed + 专用错误码 `WORKSPACE_WORKTREE_LOCKED`；
-4. `_is_already_exists_collision` 合并覆盖 `already exists` 与 `missing but locked`；
-5. 直接重放（`_recover_worktree_already_exists`）对 locked 登记也幂等成功。
-
-夹具为真实本地 git（bare mirror + 本地源仓），零网络。
-"""
 import logging
 import os
 import shutil
@@ -92,14 +75,12 @@ def _lock_and_delete(wt, reason="manual lock"):
     base = repogit.repo_base_dir(REPO)
     r = _git(["worktree", "lock", "--reason", reason, wt], base)
     assert r.returncode == 0, f"worktree lock 失败: {r.stderr}"
-    # 目录缺失（登记仍存在且 locked）——生产事故形态
     shutil.rmtree(wt)
     assert not os.path.exists(wt)
     assert any(os.path.realpath(p) == os.path.realpath(wt)
                for p in _registered_paths()), "前置条件：目标仍被登记"
 
 
-# ===================== 分类层 =====================
 
 class TestClassifyLockedMissing:
     def test_missing_but_locked_is_locked_missing(self):
@@ -111,14 +92,13 @@ class TestClassifyLockedMissing:
         assert "manual reason" in cls["lock_reason"]
 
     def test_missing_unregistered_is_absent(self):
-        _wt("5173a")  # 先建出 base，让 repo_base_dir 存在
+        _wt("5173a")
         wt = repogit.issue_dir_for(REPO, "coding", "5173b")
         os.makedirs(os.path.dirname(wt), exist_ok=True)
         cls = repogit.classify_worktree_target(REPO, repogit.repo_base_dir(REPO), wt)
         assert cls["decision"] == "absent", cls
 
 
-# ===================== 处置层：自愈 → 建树成功 =====================
 
 class TestLockedMissingSelfHeal:
     def test_ensure_unlocks_prunes_and_rebuilds(self, caplog):
@@ -132,7 +112,6 @@ class TestLockedMissingSelfHeal:
         assert "decision=locked_missing" in caplog.text
         hits = [p for p in _registered_paths() if os.path.realpath(p) == os.path.realpath(wt)]
         assert len(hits) == 1, f"locked 失效登记必须被回收后只剩一条: {hits}"
-        # 可写（不是只读会话）
         with open(os.path.join(wt, "after-fix.txt"), "w", encoding="utf-8") as f:
             f.write("ok\n")
         _git(["config", "user.email", "agent@example.com"], wt)
@@ -144,7 +123,6 @@ class TestLockedMissingSelfHeal:
         wt = _wt("5174a")
         _lock_and_delete(wt)
         assert _wt("5174a") == wt
-        # 再跑一次应命中合法 worktree 复用，不报错、不重复登记
         assert _wt("5174a") == wt
         hits = [p for p in _registered_paths() if os.path.realpath(p) == os.path.realpath(wt)]
         assert len(hits) == 1
@@ -158,7 +136,6 @@ class TestLockedMissingSelfHeal:
         assert _has_git(wt)
 
 
-# ===================== 失败层：专用错误码 =====================
 
 class TestLockedFailureCode:
     def test_unlock_failure_uses_locked_code(self, monkeypatch, caplog):
@@ -181,7 +158,6 @@ class TestLockedFailureCode:
         assert "git worktree unlock" in caplog.text
 
 
-# ===================== 重放匹配层 =====================
 
 class TestReplayMatcher:
     def test_matches_both_git_messages(self):

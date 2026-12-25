@@ -1,13 +1,3 @@
-"""agent_tasks.recovery_attempts 统一恢复预算（迁移 202612140002，Issue #6670）。
-
-no-session 扫描器与 no-progress 判死路径此前各用一套计数：前者读通用 ``attempts``，
-后者按 errors 里的 ``NO_PROGRESS_REQUEUE`` 条目计数。两条路径互相消耗对方额度，任务会在
-双方上限都未到之前被判死。本列记录两条路径共享的重派次数，任一路径重派都 +1、终态判定
-都读它。
-
-- 新装库由 ``runtime/schema_ddl._AGENT_TASKS_DDL`` 直接带列，本迁移只服务存量库。
-- 非 owner 库的 agent_tasks 是跨库视图，跳过等 runtime owner 库收敛。
-"""
 from __future__ import annotations
 
 from src.kernel.config import log

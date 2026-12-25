@@ -1,8 +1,3 @@
-"""GSB 服务注册表单元测试（Issue #699 Phase 5 / docs/weekly-09 §7.8.3）.
-
-覆盖：注册/发现/心跳超时/注销/全量视图/过期收敛。
-测试库由 tests/conftest.py 强制切到 SQLite 临时库，不触碰生产 MySQL。
-"""
 from __future__ import annotations
 
 import time
@@ -14,7 +9,6 @@ from src.kernel.gsb import registry
 
 
 def _reset_registry() -> None:
-    """清空注册表，保证用例间互不影响。"""
     registry._ensure_table()
     with session_manager.db_lock:
         c = session_manager.db.cursor()
@@ -43,7 +37,6 @@ def test_register_then_discover_roundtrip():
     assert svc["health_url"] == "/api/ping"
     assert svc["version"] == "2.2.0"
     assert svc["status"] == "online"
-    # metadata 以 JSON 落库
     assert '"role": "mgmt"' in svc["metadata"]
 
     assert [s["service_name"] for s in registry.list_services()] == ["unit-mgmt"]
@@ -61,7 +54,6 @@ def test_register_is_idempotent_replace():
 def test_heartbeat_extends_liveness(monkeypatch):
     registry.register_service("unit-event", "http://127.0.0.1:38082")
 
-    # 人为把心跳推到 100s 前（超过 90s 超时）
     with session_manager.db_lock:
         c = session_manager.db.cursor()
         c.execute(
@@ -73,7 +65,6 @@ def test_heartbeat_extends_liveness(monkeypatch):
     assert registry.discover_service("unit-event") == {}
     assert registry.list_services() == []
 
-    # 心跳后重新可见
     registry.heartbeat_service("unit-event")
     assert registry.discover_service("unit-event")["service_name"] == "unit-event"
     assert len(registry.list_services()) == 1
@@ -93,7 +84,7 @@ def test_list_all_services_marks_stale_rows_not_alive():
     assert len(rows) == 1
     assert rows[0]["alive"] is False
     assert rows[0]["age_seconds"] >= 500
-    assert rows[0]["status"] == "online"  # 未收敛前仍标记 online，由 purge 处理
+    assert rows[0]["status"] == "online"
 
 
 def test_purge_stale_marks_offline():
@@ -129,11 +120,6 @@ def test_discover_unknown_service_returns_empty():
     assert registry.list_services() == []
 
 def test_ensure_table_adds_version_column_to_legacy_table():
-    """旧库升级：早期建表没有 version 列，_ensure_table 必须补列后注册才不失败。
-
-    回归背景：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，而 register_service
-    的 INSERT 显式写 version → 旧库上注册会一直被 try/except 吞掉重试。
-    """
     with session_manager.db_lock:
         c = session_manager.db.cursor()
         c.execute("DROP TABLE IF EXISTS gsb_service_registry")

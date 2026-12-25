@@ -1,8 +1,3 @@
-"""三库安全网的拓扑判定要认 DSN 接线，否则闸门在纯 DSN 部署下静默失效。
-
-回归背景：domain_dbs() 只读 GRAPE_<DOM>_DB_NAME，按 GRAPE_DSN_<DOM> 接线的部署
-会被判成单库 → 启动拒绝/视图自检/跨域回落告警三道闸门全部 no-op。
-"""
 from __future__ import annotations
 
 import pytest
@@ -43,7 +38,6 @@ def test_explicit_db_name_wins_over_dsn(clean_env):
 
 
 def test_single_db_stays_single(clean_env):
-    """只有进程主库、没有任何域声明 → 保持单库语义（不做三库判定）。"""
     clean_env.setenv("DEVOPS_DB_NAME", "one_db")
     assert t.domain_dbs() == {}
     assert t.multi_db_mode() is False

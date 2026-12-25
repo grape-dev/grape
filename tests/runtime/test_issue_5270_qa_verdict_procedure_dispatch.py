@@ -1,11 +1,3 @@
-"""Issue #5270：qa_verdict 守卫区分纯工序交办 + 结构化拒绝 + force 审计。
-
-覆盖：
-- QA pass + head 一致时，纯 rebase/squash（不改代码）交办放行；
-- 真实代码修复（仅 rebase / 改了代码）仍按 qa_verdict_head_aligned 拒绝；
-- 拒绝响应携带 verdict_head / pr_live_head / aligned / criterion / force 边界；
-- force=true 越过本门禁时写 a2a_qa_verdict_force_bypass 审计留痕。
-"""
 import json
 
 from src.domains.runtime.event_store import append_event
@@ -109,11 +101,6 @@ class TestQAverdictProcedureDispatch(A2AGuardTestBase):
         assert data["procedure_hint"], data
 
     def test_rejection_message_and_error_are_readable(self, monkeypatch):
-        """Issue #5270 复审：message/error 不得退化为裸 reason 码。
-
-        message 属 _A2A_SKIP_RESERVED_KEYS，放 extra 会被过滤；且 CLI 取
-        error→skipped→message，skipped 裸码优先，故必须补顶层可读 error。
-        """
         client = self._setup()
         self._patch_live_head(monkeypatch)
         self._seed_qa_pass()
@@ -126,7 +113,6 @@ class TestQAverdictProcedureDispatch(A2AGuardTestBase):
         error = str(data.get("error") or "")
         assert message and message != data["reason"], data
         assert error and error != data["skipped"], data
-        # force / criterion / 工序正路 均应进可见文案。
         assert "force=true" in error, data
         assert "procedure" in error, data
         assert "criterion" in data, data
@@ -142,7 +128,6 @@ class TestQAverdictProcedureDispatch(A2AGuardTestBase):
                      "context": "有 1 条 Critical 未处理",
                      "_review_head_sha": HEAD},
             status="completed", result="有 1 条 Critical 未处理")
-        # 已有同轮 verdict（fail）派发过 coding → 幂等键命中 duplicate。
         append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title="A2A: coding",
             issue_id="#5", source="a2a", agent_type="coding", summary="A2A: → coding",
@@ -211,7 +196,6 @@ class TestQAverdictProcedureDispatch(A2AGuardTestBase):
             detect_procedure_intent,
         )
 
-        # Issue #5270 复审：webhook 指引要求写「未改动代码」，动宾语序也必须命中。
         assert detect_procedure_intent(
             {"context": "rebase 完成，未改动代码"})
         assert detect_procedure_intent(
@@ -220,7 +204,6 @@ class TestQAverdictProcedureDispatch(A2AGuardTestBase):
             {"context": "squash 完成，未变更代码"})
         assert detect_procedure_intent(
             {"context": "rebase 完成，未改动任何代码"})
-        # 仅工序语义、无「无代码改动」语义仍不命中。
         assert detect_procedure_intent(
             {"context": "rebase 完成，随后改动代码修复冲突"}) == ""
 

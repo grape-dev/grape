@@ -1,16 +1,3 @@
-"""Issue #4742：chat 空绑定排队收敛 + 入队前可认领判定回归测试。
-
-覆盖 Spec（评论 204549072）验收：
-- send/send/stream 与 claim 侧共用同一可认领判据（chat_target_claimable_reason），
-  不可认领时返回可读错误（error_code=ENGINE_UNCLAIMABLE）而非 queued:true；
-- chat 入队补 pool_engine_ids/pool_engine_source 绑定 → 纳入 #253 既有 stale-queued 收敛；
-- _check_stale_queued_tasks 新增空绑定 chat 收敛段：目标引擎可认领 → 继续（stale_wait 计数）；
-  不可认领 → 诚实失败（[chat_unclaimed] 前缀人话原因 + 事件终态同步 + stale_failed 计数）；
-- 未认领计数（grape_chat_queue_unclaimed_total{outcome}）独立于 env 准备失败口径。
-
-服务级用例沿用 test_issue_253 的 in-memory db fixture；行为级用例沿用
-test_issue_2546 的 TestClient 依赖覆盖模式（mock enqueue_task 捕获 pool 绑定）。
-"""
 import json
 import os
 import sys
@@ -25,7 +12,6 @@ import pytest
 
 @pytest.fixture()
 def setup_db(monkeypatch, tmp_path):
-    """独立测试库：agent_tasks / agent_runtimes / runtime_credentials / engine_capabilities / events / task_messages。"""
     import sqlite3
     from src.domains.runtime.engine import service as svc
 
@@ -78,7 +64,6 @@ def setup_db(monkeypatch, tmp_path):
     """)
     monkeypatch.setattr(svc, "db", test_db)
     monkeypatch.setattr(svc, "db_lock", threading.Lock())
-    # 健康分/事件终态同步走 session_manager.db / event_store，一并替换到测试库
     import src.kernel.session_manager as _sm
     import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", test_db)
@@ -101,7 +86,6 @@ def _mk_engine(c, rid, name, status="online", healthy=1, cred=63, seen="now",
                   "VALUES (?,?,4,1)", (rid, tag))
 
 
-# ===== 判据函数（chat_target_claimable_reason：与 claim 侧同一把尺子）=====
 
 def test_gate_reason_claimable_when_healthy(setup_db):
     from src.domains.runtime.engine import service as svc
@@ -113,15 +97,13 @@ def test_gate_reason_claimable_when_healthy(setup_db):
 
 
 def test_gate_reason_probe_failed_beats_remote_ready(setup_db):
-    """#4742 现场：online+心跳新鲜+凭据 active（_remote_runtime_ready 全过）但 probe failed
-    → claim 侧拒领。入队判据必须同尺识别，不能只看 _remote_runtime_ready。"""
     from src.domains.runtime.engine import service as svc
     c = setup_db
     _mk_engine(c, 72, "hermes-b", cred=64, probe="failed")
     c.execute("INSERT INTO runtime_credentials (id, status) VALUES (64, 'active')")
     setup_db.commit()
-    assert svc._remote_runtime_ready(72) is True  # 旧 send 侧判据：放行
-    assert svc.chat_target_claimable_reason(72) != ""  # 新判据：拒（同 claim 尺）
+    assert svc._remote_runtime_ready(72) is True
+    assert svc.chat_target_claimable_reason(72) != ""
 
 
 def test_gate_reason_offline_missing_credential(setup_db):
@@ -136,7 +118,6 @@ def test_gate_reason_offline_missing_credential(setup_db):
     assert svc.chat_target_claimable_reason(9999) == "engine_not_found"
 
 
-# ===== 空绑定 chat 任务收敛段（_check_stale_queued_tasks）=====
 
 def _stale_chat_task(c, tid, rid, event_type="chat", pool_engine_ids="", seq=None,
                      created="2020-01-01T00:00:00+00:00"):
@@ -150,7 +131,6 @@ def _stale_chat_task(c, tid, rid, event_type="chat", pool_engine_ids="", seq=Non
 def test_stale_sweep_empty_binding_chat_unclaimable_fails(setup_db):
     from src.domains.runtime.engine import service as svc
     c = setup_db
-    # 目标引擎离线 → 空绑定 chat 任务超时应诚实失败（可读原因）
     _mk_engine(c, 81, "hermes-e", status="offline", healthy=0, probe="ok")
     _stale_chat_task(c, "t_4742a", 81, seq=9471)
     c.execute("INSERT INTO events (seq, repo_key, status) VALUES (9471, 'gitcode:x/r', 'running')")
@@ -176,7 +156,6 @@ def test_stale_sweep_empty_binding_chat_claimable_waits(setup_db):
 
 
 def test_stale_sweep_empty_binding_non_chat_unaffected(setup_db):
-    """UT-5 回归保护：空绑定非 chat 任务不进 #4742 收敛段。"""
     from src.domains.runtime.engine import service as svc
     c = setup_db
     _mk_engine(c, 83, "hermes-g", status="offline", healthy=0, probe="ok")
@@ -188,7 +167,6 @@ def test_stale_sweep_empty_binding_non_chat_unaffected(setup_db):
 
 
 def test_stale_sweep_unclaimed_counter_distinguishable(setup_db, monkeypatch):
-    """未认领告警计数与 env 准备失败可区分：stale_failed / stale_wait 双出口独立计数。"""
     from src.domains.runtime.engine import service as svc
     from src.kernel import chat_queue_metrics as _cm
     calls = []
@@ -206,7 +184,6 @@ def test_stale_sweep_unclaimed_counter_distinguishable(setup_db, monkeypatch):
 
 
 def test_unclaimed_counter_dedupes_per_task():
-    """同一任务被反复扫到只计一次：Counter 口径 = 任务数，不是扫描轮次（复审项）。"""
     from prometheus_client import CollectorRegistry
     from src.kernel import chat_queue_metrics as _cm
     reg = CollectorRegistry()
@@ -214,7 +191,7 @@ def test_unclaimed_counter_dedupes_per_task():
     try:
         _cm._seen.clear()
         _cm.install(reg)
-        for _ in range(3):  # 模拟 3 轮扫描看到同一个任务
+        for _ in range(3):
             _cm.record_unclaimed_once("stale_wait", "t_dup")
         _cm.record_unclaimed_once("stale_wait", "t_other")
         _cm.record_unclaimed_once("stale_failed", "t_dup")
@@ -228,7 +205,6 @@ def test_unclaimed_counter_dedupes_per_task():
         _cm._UNCLAIMED, _cm._INSTALL_REGISTRY = backup[1], backup[2]
 
 
-# ===== 行为级：/api/chat/send 入队门禁 + pool 绑定（TestClient，沿用 2546 模式）=====
 
 UID = 99047
 USERNAME = "chat_4742"
@@ -300,7 +276,6 @@ def test_send_enqueues_with_pool_binding(client):
 
 
 def test_send_rejects_unclaimable_engine_readable_error(client):
-    """probe failed（_remote_runtime_ready 放行、claim 拒领）→ 不入队，可读错误 + retryable。"""
     from unittest.mock import patch
     rid = _remote_engine(client, probe="failed")
     r = client.post("/api/chat/conversations", json={"repo_key": REPO_KEY})
@@ -319,7 +294,6 @@ def test_send_rejects_unclaimable_engine_readable_error(client):
 
 
 def test_send_falls_back_to_online_engine_when_target_offline(client):
-    """目标引擎离线/心跳超时 → 与 stream 同款兜底：按 backend 名换在线引擎，不直接报不可认领。"""
     from unittest.mock import patch
     rid_offline = _remote_engine(client, status="offline")
     rid_online = _remote_engine(client)
@@ -353,7 +327,6 @@ def test_send_rejects_revoked_credential_engine(client):
 
 
 def test_send_stream_enqueues_with_pool_binding_and_gate(client):
-    """/send/stream 队列分支同样：pool 绑定 + 不可认领可读错误（与 send 同判据）。"""
     from unittest.mock import patch
     rid = _remote_engine(client, probe="failed")
     r = client.post("/api/chat/conversations", json={"repo_key": REPO_KEY})
@@ -370,7 +343,6 @@ def test_send_stream_enqueues_with_pool_binding_and_gate(client):
                 done_text = evt.get("text", "")
     assert "不可认领" in done_text, f"stream 不可认领应返回可读错误，实际: {done_text}"
     m_enq.assert_not_called()
-    # 可认领引擎 → 正常入队且带 pool 绑定
     rid2 = _remote_engine(client)
     r = client.post("/api/chat/conversations", json={"repo_key": REPO_KEY})
     cid2 = r.json()["conversation_id"]
@@ -390,36 +362,24 @@ def test_send_stream_enqueues_with_pool_binding_and_gate(client):
 
 
 def test_seen_capacity_has_derived_basis_and_memory_budget():
-    """`_SEEN_MAX` 由「窗口 × 吞吐上限」推导，且满载内存 ≤ 6MB（架构守护 B2 复审条件 A）。
-
-    推导口径（见 chat_queue_metrics.py 注释）：
-      1) 窗口 = _SEEN_ROUNDS(8) × STALE_SCAN_INTERVAL_S(60s) = 480s = 4 × 排队年龄阈值(120s)；
-      2) 吞吐上限 = Issue #2403 A3 的 50tps（业务要求原件），单轮 = 50 × 60s = 3000；
-      3) 容量 = 8 × 3000 = 24000；内存 = 单键实测(194B) × 24000 ≈ 4.7MB ≤ 6MB。
-    任一分量漂移（周期、轮数、tps 常量、容量）→ 红，注释无法静默过期。
-    """
     sys.path.insert(0, ROOT)
     from src.kernel import chat_queue_metrics as m
 
-    # ① 扫描周期为单一口径，且在合理区间
     from src.kernel.chat_queue_metrics import STALE_SCAN_INTERVAL_S
     assert m.STALE_SCAN_INTERVAL_S == STALE_SCAN_INTERVAL_S, "扫描周期必须是单一口径"
     assert 1 <= STALE_SCAN_INTERVAL_S <= 300, "周期超出合理区间（1s~5min）"
 
-    # ② 窗口 ≥ 4 个排队年龄阈值（默认 120s）
     from src.domains.runtime.engine.service import _STALE_QUEUED_THRESHOLD
     window_s = m._SEEN_ROUNDS * m.STALE_SCAN_INTERVAL_S
     assert window_s >= 4 * _STALE_QUEUED_THRESHOLD, \
         f"覆盖窗口 {window_s}s 不足 4×阈值 {4 * _STALE_QUEUED_THRESHOLD}s"
 
-    # ③ 单轮上限 = 业务吞吐 × 周期；容量 = 轮数 × 单轮上限（不许是孤立魔数）
     assert m._SEEN_PER_ROUND == m._ENQUEUE_TPS_BUDGET * m.STALE_SCAN_INTERVAL_S
     assert m._ENQUEUE_TPS_BUDGET == 50, "50tps 取自 Issue #2403 A3，变更必须换出处"
     assert m._SEEN_MAX == m._SEEN_ROUNDS * m._SEEN_PER_ROUND
     assert m._SEEN_MAX == window_s * m._ENQUEUE_TPS_BUDGET, \
         "容量必须等于「窗口 × 吞吐上限」：窗口内新进队列的任务都能被去重集合容下"
 
-    # 4) 内存预算：单键实测（outcome 短串 + task_id）× 容量 ≤ 6MB
     key = ("stale_wait", "t_" + "0" * 28)
     per_key = sys.getsizeof(key) + sum(sys.getsizeof(k) for k in key)
     budget = per_key * m._SEEN_MAX
@@ -428,11 +388,6 @@ def test_seen_capacity_has_derived_basis_and_memory_budget():
 
 
 def test_seen_eviction_recount_is_documented_approximation():
-    """窗口外的重复计数是本指标**登记在案的近似**，不是回归（复审条件 1 的行为面）。
-
-    语义：同一任务在窗口内被多轮扫到只计一次；一旦被容量淘汰（相当于超出 480s 窗口
-    仍 queued），再扫到会再计一次 —— 指标问的是「下不来的任务数」的量级。
-    """
     sys.path.insert(0, ROOT)
     from src.kernel import chat_queue_metrics as m
 
@@ -441,6 +396,6 @@ def test_seen_eviction_recount_is_documented_approximation():
     m.record_unclaimed_once("stale_wait", "t_window")
     assert ("stale_wait", "t_window") in m._seen, "窗口内必须只入集合一次（重复调用不重复计数）"
 
-    m._seen.clear()  # 等价于该任务被淘汰 / 窗口已过
+    m._seen.clear()
     m.record_unclaimed_once("stale_wait", "t_window")
     assert ("stale_wait", "t_window") in m._seen, "淘汰后再扫到会重新入集合 —— 已知近似（见模块注释）"

@@ -1,8 +1,3 @@
-"""每插件独立 venv（D8）：依赖隔离，命令在插件自身 venv 内解析。
-
-依赖装配：requirements.txt（或显式 requirements 参数）经 venv 内 pip 安装；
-venv 指纹 = 解释器 + 依赖内容哈希，失配即失效重建（幂等不只看目录存在）。
-"""
 import hashlib
 import shutil
 import subprocess
@@ -51,13 +46,6 @@ def _run_checked(argv, *, timeout_seconds, what):
 
 def ensure_plugin_venv(plugin_dir, *, base_python: str | None = None,
                        requirements=None, timeout_seconds: float = 300.0) -> Path:
-    """确保插件目录下存在 .venv，返回 venv python 可执行文件路径。
-
-    - base_python：用于创建 venv 的基础解释器（缺省 python3）。
-    - requirements：依赖清单路径；缺省自动探测 <plugin_dir>/requirements.txt，
-      存在即经 venv 内 pip 安装（墙钟受 timeout_seconds 约束）。
-    - 指纹（解释器+依赖内容）失配时失效重建；安装失败不落指纹，下次重试。
-    """
     base = base_python or shutil.which("python3") or "python3"
     vdir = plugin_venv_dir(plugin_dir)
     requirements_file = _requirements_path(plugin_dir, requirements)
@@ -90,7 +78,6 @@ def ensure_plugin_venv(plugin_dir, *, base_python: str | None = None,
 
 
 def venv_bin_dir(plugin_dir):
-    """venv 可执行目录（Linux: bin；Windows: Scripts）；未创建返回 None。"""
     vdir = plugin_venv_dir(plugin_dir)
     for sub in ("bin", "Scripts"):
         d = vdir / sub
@@ -109,7 +96,6 @@ def venv_python(plugin_dir) -> str | None:
 
 
 def venv_bin_command(plugin_dir, command: str) -> str | None:
-    """在插件 venv bin/ 下解析可执行命令；找不到返回 None（调用方回退 PATH）。"""
     vdir = plugin_venv_dir(plugin_dir)
     for sub in ("bin", "Scripts"):
         cand = vdir / sub / command

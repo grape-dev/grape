@@ -1,20 +1,3 @@
-"""Issue #6197：PR 订阅场景伪 issue_id（`#pr_N_<uuid>`）置 pending-review 审核点。
-
-背景（VOD 评论 207749696 / 207750396，反馈 id 15346）：PR 订阅派发任务的
-`GRAPE_ISSUE_ID` 形如 `#pr_2338_<uuid>`，此前 `grape issues pending-review --issue_id`
-只接受纯数字内部 id，伪 id 得到无说明 404，Medium 级发现项被迫降级为 PR 评论。
-
-测试 seam（公开 HTTP 接口 `POST /api/issues/{issue_id}/pending-review`，伪 id 需
-URL 编码为 `%23pr_...`）：
-
-- 伪 id（含 UUID 形态 scene）→ 2xx，审核点落库、`review_status=pending_review`；
-- 重复调用幂等（`changed=false`），内容变更再落库；
-- 不存在的 PR 订阅 → 404 结构化错误，`detail.hint` 给出替代入口（PR 评论承载）；
-- 畸形伪 id / 空 id → 400 `invalid issue_id`；
-- 数字内部 id 既有链路不回归；
-- 伪 id 分支与数字链路同口径鉴权（非 devops agent → 403）；
-- 运行手册对该场景的限制与替代入口有明确说明。
-"""
 import os
 import re
 import uuid
@@ -34,7 +17,7 @@ client = TestClient(app)
 
 RK = "gitcode:issue6197/grape"
 PR_NUM = 2338
-SCENE = "1c9f5a2e-0b7d-4e5a-9c3f-77aa10b0c9d4"          # 原反馈的 uuid 形态 scene
+SCENE = "1c9f5a2e-0b7d-4e5a-9c3f-77aa10b0c9d4"
 REF = f"#pr_{PR_NUM}_{SCENE}"
 KEY = f"pr_{PR_NUM}_{SCENE}"
 NUMERIC_NUMBER = 6197001
@@ -59,8 +42,6 @@ def _post(ref, headers=None, points="Medium 级不遵从：B2", refs="PR #2338 +
 
 
 def _seed_pr_task(session_key="pr-6197-task", ticket=REF):
-    """#3593/#6339：PR 维度仅允许 PR 订阅任务 token 调用——给会话种一张
-    agent_tasks 票据（issue_id=pr_ 伪票据），使 `_require_pr_review_scope` 放行。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -133,7 +114,6 @@ def _clean_pr_state():
     _cleanup_pr_card()
 
 
-# ---------- 伪 id 置位成功（原反馈 404 复现路径）----------
 
 def test_pr_subscription_pseudo_id_sets_pending_review():
     _seed_pr_event()
@@ -164,7 +144,6 @@ def test_pr_subscription_pseudo_id_repeat_idempotent_and_update():
 
 
 def test_pr_subscription_pseudo_id_readback_same_source():
-    """置位后 status get 按同一 `issue.status` 读回 pending_review。"""
     _seed_pr_event()
     _hdr = _session_headers(session_key=_seed_pr_task())
     _post(REF, headers=_hdr)
@@ -175,15 +154,12 @@ def test_pr_subscription_pseudo_id_readback_same_source():
     assert out["review_status"] == "pending_review"
 
 
-# ---------- 无法唯一映射：结构化错误 + 替代入口 ----------
 
 def test_unknown_pr_subscription_returns_structured_404_with_alternative():
     r = _post(f"#pr_{PR_NUM}_missing-scene")
     assert r.status_code == 404, f"{r.status_code} {r.text[:400]}"
     detail = r.json().get("detail") or {}
     assert detail.get("code") == 404
-    # #6197 判定仍在最前（防伪 id 造卡），但 404 响应体统一为 #3593 降级契约：
-    # reason=pr_subscription_not_found + pr_ticket_ids + fallback（两侧语义并存）。
     assert detail.get("reason") == "pr_subscription_not_found"
     assert detail.get("pr_ticket_ids") == []
     assert detail.get("fallback", {}).get("channel") == "pr_comment"
@@ -194,11 +170,8 @@ def test_unknown_pr_subscription_returns_structured_404_with_alternative():
         "404 须给出可执行的替代入口（PR 评论承载）"
 
 
-# ---------- 非法 id / 数字 id 不回归 ----------
 
 def test_malformed_and_empty_pseudo_returns_400_invalid_issue_id():
-    # 路径分隔符 `/` 的形态由路由层处理（不在单段 id 语义内），解析级反例见
-    # tests/runtime/test_issue_5246_pr_pseudo_pending_review.py。
     for bad in ("", "#pr_", "#pr_abc_x", "#pr_0_scene", "#pr_12_"):
         r = _post(bad)
         assert r.status_code == 400, f"{bad!r} -> {r.status_code} {r.text[:300]}"
@@ -226,7 +199,6 @@ def test_numeric_issue_id_behavior_unchanged():
     assert out["status"] == "pending_review"
 
 
-# ---------- 鉴权同口径（防伪 id 绕过非 devops 白名单）----------
 
 def test_non_devops_agent_cannot_set_pr_pseudo_review():
     _seed_pr_event()
@@ -235,7 +207,6 @@ def test_non_devops_agent_cannot_set_pr_pseudo_review():
     assert _carrier_row() is None, "403 分支不得落库审核点载体"
 
 
-# ---------- 运行手册：限制与替代入口 ----------
 
 _RUNBOOKS = (
     ".grape/skills/qa/ai-coding-review/grape-architecture-guardian-v3/"

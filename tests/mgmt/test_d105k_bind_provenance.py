@@ -1,17 +1,3 @@
-"""D105k 绑定域解耦收口行为锁（无标记版，2026-11-09 用户裁定方案 A）。
-
-背景：uid=24 gitcode 实锤——历史专用字段路径把 PAT 写进 ei.access_token，
-`has_oauth_token = bool(access_token)` 把 PAT 行误判 OAuth，安全页出现
-"已绑定+解绑"自相矛盾行。
-
-修法（用户裁定，方案 A 彻底解耦，**无过渡标记字段**）：
-- ei.access_token 只承载 OAuth token：非空即 OAuth，天然语义，零标记
-- PAT 权威存储=凭据域 <p>_pat；专用字段写入路径改写（不再触碰 ei token）
-- 存量迁移=搬家：ei 里的历史 PAT 搬进凭据域（等值副本→只清 ei；
-  OAuth 痕迹（refresh/expires）→保留；渠道未配置→搬家；歧义→保守保留）
-- 供给收敛：get_user_token_for = ①凭据域 <p>_pat ②ei OAuth 兜底——
-  搬家/改写全程断不了供
-"""
 import json
 
 import pytest
@@ -60,7 +46,6 @@ def _raw(user_id, provider):
 
 
 def _ensure_password(user_id):
-    """给测试账号设密码（登录方式保底检查需要）。"""
     with db_lock:
         c = db.cursor()
         c.execute("INSERT OR IGNORE INTO grape_accounts (id, username, password_hash, status) "
@@ -74,15 +59,13 @@ def _cred_token(user_id, provider):
     return str((get_credential(user_id, f"{provider}_pat") or {}).get("token", "") or "")
 
 
-# ── 存量搬家 ──
 
 def test_legacy_pat_row_moved_to_credential_domain_channel_unconfigured():
-    """渠道未配置 + 无 OAuth 痕迹 → 可证明非 OAuth：搬家（凭据域落副本，ei 清空）。"""
     from src.domains.mgmt.user.db import set_meta_value
     uid, prov, tok = f"{NS}m1", "zznch", "legacy-pat-secret"
-    set_meta_value(f"oauth_{prov}_client_id", "")  # 渠道未配置
+    set_meta_value(f"oauth_{prov}_client_id", "")
     assert create_external_identity(uid, prov, f"{NS}e1", "legacy-login",
-                                    access_token=tok)  # 历史形态：PAT 在 ei
+                                    access_token=tok)
     backfill_pat_identity_tokens()
     row = _raw(uid, prov)
     assert row[0] in ("", None), "搬家后 ei token 未清空"
@@ -93,7 +76,6 @@ def test_legacy_pat_row_moved_to_credential_domain_channel_unconfigured():
 
 
 def test_oauth_trace_row_preserved():
-    """refresh/expires 痕迹 → 真 OAuth：保留，has_oauth_token True。"""
     uid, prov = f"{NS}m2", "zznch"
     assert create_external_identity(uid, prov, f"{NS}e2", "lg",
                                     access_token="oauth-tok", refresh_token="ref-tok",
@@ -106,7 +88,6 @@ def test_oauth_trace_row_preserved():
 
 
 def test_equal_copy_row_cleared_not_duplicated():
-    """凭据域已有等值副本 → 只清 ei，副本不动。"""
     from src.domains.mgmt.user.db import set_credential
     uid, prov, tok = f"{NS}m3", "zznch", "same-pat"
     set_credential(uid, f"{prov}_pat", {"token": tok, "login": "lg"})
@@ -118,7 +99,6 @@ def test_equal_copy_row_cleared_not_duplicated():
 
 
 def test_ambiguous_row_conservatively_kept():
-    """渠道在配、无痕迹 → 不可判定：token 保留（误显示已绑定好过误踢 OAuth）。"""
     from src.domains.mgmt.user.db import set_meta_value
     uid, prov = f"{NS}m4", "zzcfg"
     set_meta_value(f"oauth_{prov}_client_id", "client-xyz")
@@ -139,10 +119,8 @@ def test_backfill_idempotent():
     assert snap1 == snap2, "二次回填状态漂移（幂等破坏）"
 
 
-# ── 供给收敛 ──
 
 def test_get_user_token_for_pat_tier_hits_after_move():
-    """搬家后供给不断：get_user_token_for ①凭据域命中（user_id 定位）。"""
     from src.api.deps import get_user_token_for
     uid, prov, tok = f"{NS}s1", "zznch", "supply-pat"
     assert create_external_identity(uid, prov, f"{NS}e6", "lg", access_token=tok)
@@ -152,7 +130,6 @@ def test_get_user_token_for_pat_tier_hits_after_move():
 
 
 def test_get_user_token_for_pat_priority_over_ei():
-    """PAT 显式配置优先于 ei OAuth（与 fetch_user_token 单序口径一致）。"""
     from src.api.deps import get_user_token_for
     uid, prov = f"{NS}s2", "zznch"
     assert create_external_identity(uid, prov, f"{NS}e7", "lg",
@@ -164,15 +141,11 @@ def test_get_user_token_for_pat_priority_over_ei():
 
 
 def test_oauth_fallback_preserved_when_pat_configured_on_top():
-    """能力锁（用户裁定"能力不要丢失"）：OAuth 绑定 + 配置 PAT 共存场景——
-    PAT 配置走凭据域，ei 的 OAuth token 不得被清（否则清除 PAT 后无回落）。
-    专用路径对 ei 的更新用空 access_token（保留旧值语义）。"""
     from src.domains.mgmt.auth.grape_account_db import update_external_identity_tokens
     uid, prov = f"{NS}s3", "zznch"
     assert create_external_identity(uid, prov, f"{NS}e8", "lg",
                                     access_token="oauth-tok", refresh_token="ref",
                                     expires_in=3600)
-    # 模拟专用路径：ei 更新不带明文 token（空参=保留），PAT 另行写凭据域
     assert update_external_identity_tokens(uid, prov, access_token="",
                                            external_name="lg2")
     row = _raw(uid, prov)
@@ -180,15 +153,11 @@ def test_oauth_fallback_preserved_when_pat_configured_on_top():
     assert _ident(uid, prov)["has_oauth_token"] is True
 
 
-# ── 接口层守卫：专用字段路径不得再把 PAT 写进 ei ──
 
 def test_structural_dedicated_path_writes_credential_domain():
-    """settings.py 专用字段路径结构守卫：gitcode/github PAT 必须写凭据域，
-    ei 写入（update/create_external_identity_tokens）不得携带明文 token 实参。"""
     from pathlib import Path
     src = Path("src/domains/mgmt/routes/settings.py").read_text(encoding="utf-8")
     for var, plat in (("_gc_tok", "gitcode"), ("_gh_tok", "github")):
-        # ei 写入调用点不得携带明文 token 实参（解耦回潮即红）
         import re
         for m in re.finditer(r"update_external_identity_tokens\([^;]*?\)\n", src, re.S):
             seg = m.group(0)
@@ -198,7 +167,6 @@ def test_structural_dedicated_path_writes_credential_domain():
         assert f'{plat}_pat"' in src, f"{plat} 缺凭据域写入"
 
 
-# ── 清除 PAT 四象限级联（_cascade_pat_clear）──
 
 def _wipe_user_repos():
     with db_lock:
@@ -226,12 +194,11 @@ def _user_repo_count(user_id, provider):
 
 
 def test_cascade_clear_without_oauth_full_unbind():
-    """无 OAuth 清 PAT → 平台级解绑：ei 归属行删、凭据清、user_repos 清（列表不残留）。"""
     from src.domains.mgmt.routes.settings import _cascade_pat_clear
     uid, prov = f"{NS}c1", "zznch"
     set_credential(uid, f"{prov}_pat", {"token": "t1", "login": "lg"})
-    assert create_external_identity(uid, prov, f"{NS}ce1", "lg")  # PAT 归属行（token 空）
-    _ensure_password(uid)  # 登录方式保底：PAT 行非登录凭据，清后仍有密码可登录
+    assert create_external_identity(uid, prov, f"{NS}ce1", "lg")
+    _ensure_password(uid)
     rk = _seed_user_repo(uid, prov)
     user = {"id": uid, "username": f"{NS}u1"}
     result = _cascade_pat_clear(user, prov)
@@ -243,7 +210,6 @@ def test_cascade_clear_without_oauth_full_unbind():
 
 
 def test_cascade_clear_with_oauth_keeps_binding_and_fallback():
-    """OAuth 绑定 + PAT 共存 → 清 PAT 只清凭据：ei OAuth 绑定保留（回落能力）。"""
     from src.domains.mgmt.routes.settings import _cascade_pat_clear
     uid, prov = f"{NS}c2", "zznch"
     set_credential(uid, f"{prov}_pat", {"token": "t2", "login": "lg"})

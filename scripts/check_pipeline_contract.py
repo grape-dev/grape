@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""运行域状态契约门禁（Issue #7688）。
-
-禁止 event_pipeline / executor 回退到无类型状态袋（``locals()`` 快照、``**extra``
-兜底），禁止 a2a 路由回退到 ``_A2A_DISPATCH_PARAMS`` + ``globals().get()`` 注入表。
-三模块的状态/依赖必须走显式的 ``PipelineState`` / ``ExecutionContext`` /
-``A2ADispatchDeps`` 容器。
-"""
 from __future__ import annotations
 
 import ast
@@ -14,7 +7,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# (relative_path, [forbidden source substrings])
 FORBIDDEN = [
     ("src/domains/runtime/pipeline/event_pipeline.py",
      ["_pipeline_snap(", "_pipeline_extra_ns"]),
@@ -24,7 +16,6 @@ FORBIDDEN = [
      ["_A2A_DISPATCH_PARAMS", "**_extra"]),
 ]
 
-# a2a 路由层不得再用注入表快照依赖
 WEBHOOK_FORBIDDEN = ["_A2A_DISPATCH_PARAMS", "globals().get(_n)"]
 
 
@@ -156,12 +147,6 @@ def _check_split_module(path: Path, tree: ast.Module, rule: dict) -> list[str]:
 
 
 def _constant_stage_names(tree: ast.Module, const_name: str) -> list[str]:
-    """Read the stage-name tuple a module declares as its single source of truth.
-
-    The gate derives the checked set from this constant instead of keeping a
-    parallel literal list, so a stage added to the module's canonical tuple is
-    enforced without editing the gate.
-    """
     for node in tree.body:
         if not isinstance(node, ast.Assign):
             continue
@@ -176,7 +161,6 @@ def _constant_stage_names(tree: ast.Module, const_name: str) -> list[str]:
 
 def _check_stage_signatures(path: Path, tree: ast.Module,
                             expected_arg: str, names: tuple[str, ...]) -> list[str]:
-    """段函数只接收单个显式 state/ctx，且不得带默认值或多余可选参数。"""
     errors: list[str] = []
     rel = path.relative_to(ROOT)
     for node in ast.walk(tree):
@@ -205,8 +189,6 @@ def _check_stage_signatures(path: Path, tree: ast.Module,
 
 
 def _allow_kwarg(rel: str) -> set[str]:
-    # 容器构造函数用 ``**fields`` 收集声明字段（内部已校验未知键）；
-    # 这两个是 dict 透传包装，不承载跨阶段状态。
     return {
         "src/domains/runtime/a2a_dispatch.py": {"__init__"},
         "src/domains/runtime/agents/executor.py": {"__init__"},
@@ -230,7 +212,6 @@ _LEGACY_LOCALS = {
 
 
 def _check_module_state_bag(path: Path, tree: ast.Module, rel: str) -> list[str]:
-    """整模块扫描：禁止任何函数以 ``**kwargs`` 兜底、禁止任何 ``locals()`` 快照。"""
     errors: list[str] = []
     allow = _allow_kwarg(rel)
     legacy_locals = _LEGACY_LOCALS.get(rel, set())

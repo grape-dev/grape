@@ -1,9 +1,3 @@
-"""authz_preflight：升级前体检 + 可选备份（doctor critical 即阻断）。
-
-用法：
-  python scripts/authz_preflight.py --json
-  python scripts/authz_preflight.py --backup-out /var/backups/authz.json --apply-backup
-"""
 
 from __future__ import annotations
 
@@ -24,7 +18,7 @@ def _doctor() -> dict:
     )
     try:
         report = json.loads(res.stdout)
-    except Exception:  # noqa: BLE001
+    except Exception:
         report = {"result": "FAIL", "critical": [{"code": "DOCTOR_CRASH",
                                                     "detail": (res.stderr or res.stdout)[:300]}]}
     report["doctor_exit"] = res.returncode

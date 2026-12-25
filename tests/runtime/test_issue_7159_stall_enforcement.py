@@ -1,15 +1,3 @@
-"""Issue #7159：心跳存活零有效进展的执法闭环。
-
-覆盖验收：
-- 心跳存活但零有效进展到**时间下限**（enforce_max）后任务侧自动回收重派，重派用尽收口
-  failed(no_progress)；巡查次数不构成提前执法的加速器（长构建/长工具在窗口内不被误杀）；
-- 回收重派保留 pool_tag/pool_agent_type（场景节点引擎绑定不丢），并发重复调用不重复重派；
-- 事件侧与任务侧共用同一执法到期判据，心跳存活只在未到期时豁免；
-- 引擎无关：codearts/opencode/atomcode 同一场景同一结论。
-
-全部用例走真实 sweeper（scheduler._sweep_no_progress_tasks / cleanup 的活跃探针）+ 真实
-测试库，不桩判据；时间用 now_epoch 推进，心跳按巡查时刻重写（等价 worker 的周期心跳）。
-"""
 import json
 import os
 import sys
@@ -110,7 +98,6 @@ def _seed_task(tid, seq, *, started_at, engine="codearts", pool_tag="pool-a",
 
 
 def _append_msg(tid, typ, at, tool="", input_json="{}"):
-    """追加一条执行流消息（不清历史）——按巡查时刻重写心跳即模拟 worker 周期心跳。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -157,7 +144,6 @@ def _sweep(now):
 
 
 def test_enforcement_is_time_bound_not_stall_count():
-    """QA 实测的回归点：阈值 600、有效进展已冻结 720s 的判据不得到期——下限是 1800s。"""
     now = 1_000_000.0
     r = lv.enforcement_due(now_epoch=now, since_epoch=now - 900, threshold=600,
                            last_effective_progress_at=now - 720)
@@ -176,7 +162,6 @@ def test_enforcement_is_time_bound_not_stall_count():
 
 
 def test_enforce_max_env_is_floored_at_threshold(monkeypatch):
-    """env 覆盖不得把下限压到阈值以下（压到阈值以下等于阈值一到就执法）。"""
     assert lv.enforcement_max_seconds(600) == 1800
     monkeypatch.setenv("NO_PROGRESS_ENFORCE_MAX_SECONDS", "300")
     assert lv.enforcement_max_seconds(600) == 600
@@ -185,11 +170,6 @@ def test_enforce_max_env_is_floored_at_threshold(monkeypatch):
 
 
 def test_enforce_max_floor_is_configured_threshold_not_the_stale_window():
-    """心跳 stale 窗收紧的是判据窗口，不是执法下限：阈值 3600 时下限仍是 3600。
-
-    以 stale（~90s）为基数会把下限压回 1800：阈值本身在 1800 以上的任务会在自己的合法
-    静默里被执法，等于阈值一到就判死。
-    """
     now = 1_000_000.0
     r = lv.enforcement_due(now_epoch=now, since_epoch=now - 4000, threshold=90,
                            enforce_floor_seconds=3600,
@@ -200,7 +180,6 @@ def test_enforce_max_floor_is_configured_threshold_not_the_stale_window():
 
 
 def test_tool_in_flight_is_not_due_even_beyond_its_progress_window():
-    """工具有回执前引擎在等命令：在飞上限内不算 stalled，更不到期（长命令不误杀）。"""
     now = 1_000_000.0
     r = lv.enforcement_due(now_epoch=now, since_epoch=now - 2400, threshold=600,
                            last_activity_at=now - 5,
@@ -212,10 +191,6 @@ def test_tool_in_flight_is_not_due_even_beyond_its_progress_window():
 
 
 def test_long_build_heartbeat_alive_not_reclaimed_before_enforce_max(monkeypatch):
-    """15 分钟长构建（心跳存活、零有效进展）在时间下限前必须保持 running。
-
-    阈值 600 远早于下限 1800：判据早在 900s 就判 stalled，执法仍不得进场。
-    """
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "1")
     t0 = time.time()
     tid, seq = "t_i7159_long_build", _SEQ + 1
@@ -242,7 +217,6 @@ def test_long_build_heartbeat_alive_not_reclaimed_before_enforce_max(monkeypatch
 
 
 def test_heartbeat_alive_zero_progress_requeued_at_enforce_max(monkeypatch):
-    """心跳存活、有效进展超下限 → 回收重派，引擎绑定保留、事件同事务回炉。"""
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "1")
     t0 = time.time()
     tid, seq = "t_i7159_ceiling", _SEQ + 2
@@ -270,7 +244,6 @@ def test_heartbeat_alive_zero_progress_requeued_at_enforce_max(monkeypatch):
 
 
 def test_requeue_is_cas_idempotent(monkeypatch):
-    """同一旧执行代次重复调用只重派一次（并发/重复扫描不产生重复任务）。"""
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "1")
     t0 = time.time()
     tid, seq = "t_i7159_cas", _SEQ + 3
@@ -296,7 +269,6 @@ def test_requeue_is_cas_idempotent(monkeypatch):
 
 
 def test_finalize_after_requeue_budget_exhausted(monkeypatch):
-    """重派预算用尽 → 收口 failed(reason=heartbeat_alive_no_progress)，事件同事务收敛。"""
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "0")
     t0 = time.time()
     tid, seq = "t_i7159_finalize", _SEQ + 4
@@ -319,7 +291,6 @@ def test_finalize_after_requeue_budget_exhausted(monkeypatch):
 
 
 def test_heartbeat_stale_window_does_not_lower_enforce_floor(monkeypatch):
-    """阈值 3600（长任务）时下限也是 3600：心跳 stale 窗（~90s）不得把下限压回 1800。"""
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_TIMEOUT", "3600")
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "1")
     t0 = time.time()
@@ -337,11 +308,6 @@ def test_heartbeat_stale_window_does_not_lower_enforce_floor(monkeypatch):
 
 
 def test_repeated_steps_final_reason_stays_repeated_step_while_heartbeat_alive(monkeypatch):
-    """心跳存活时指纹重复步（8×同 tool+同入参）的终态 reason 仍是 repeated_step。
-
-    同一条件在重派诊断里已经是 repeated_step；终态若按「心跳存活」改写为
-    heartbeat_alive_no_progress，同一任务的收口依据会出现两套口径。
-    """
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "0")
     t0 = time.time()
     tid, seq = "t_i7159_repeated", _SEQ + 7
@@ -362,7 +328,6 @@ def test_repeated_steps_final_reason_stays_repeated_step_while_heartbeat_alive(m
 
 
 def test_disabled_does_not_enforce(monkeypatch):
-    """no_progress 关闭时只留诊断：不重派、不收口。"""
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_ENABLED", "false")
     t0 = time.time()
     tid, seq = "t_i7159_disabled", _SEQ + 5
@@ -380,7 +345,6 @@ def test_disabled_does_not_enforce(monkeypatch):
 
 @pytest.mark.parametrize("engine", _ENGINES)
 def test_enforcement_is_engine_agnostic(monkeypatch, engine):
-    """codearts/opencode/atomcode 同一场景同一结论：判据不看引擎名。"""
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "1")
     t0 = time.time()
     tid, seq = f"t_i7159_engine_{engine}", _SEQ + 30 + _ENGINES.index(engine)
@@ -425,7 +389,6 @@ def _live(seq):
 
 
 def test_event_side_within_enforce_window_is_live():
-    """未到下限 → 心跳存活照旧算活跃（与任务侧豁免窗一致）。"""
     t0 = time.time()
     seq = _SEQ + 20
     _seed_runtime(last_seen_at=t0)
@@ -435,7 +398,6 @@ def test_event_side_within_enforce_window_is_live():
 
 
 def test_event_side_beyond_enforce_window_is_not_live():
-    """心跳存活但零有效进展超下限 → 不再无限期豁免。"""
     t0 = time.time()
     seq = _SEQ + 21
     _seed_runtime(last_seen_at=t0)
@@ -445,7 +407,6 @@ def test_event_side_beyond_enforce_window_is_not_live():
 
 
 def test_event_side_tool_in_flight_is_live():
-    """工具在飞（长命令）到在飞上限前仍算活跃：不能只按无效进展时长判死。"""
     t0 = time.time()
     seq = _SEQ + 22
     _seed_runtime(last_seen_at=t0)

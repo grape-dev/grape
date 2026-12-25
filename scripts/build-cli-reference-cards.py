@@ -1,30 +1,4 @@
 #!/usr/bin/env python3
-"""Build per-role grape CLI command cards (Issue #6523).
-
-Each asset ``assets/cli-reference/cli-reference-{agent_type}.md`` carries the
-command surface of every official skill in that role, merged and deduplicated,
-plus one shared authentication/installation header. Only soul-only scene nodes
-materialize these cards at dispatch time: skill nodes already ship their own
-``references/grape-cli-reference.md``, so injecting a second copy would only
-enlarge their context.
-
-Sources are the official skill trees synced by ``scripts/sync_skills.sh`` into
-``.grape/skills/<agent_type>/**/references/grape-cli-reference.md``. Point
-``--skills-root`` at a synced tree to rebuild the cards.
-
-The output is deterministic: no timestamps, sorted inputs, stable ordering.
-Running the script twice on the same tree yields identical bytes, and
-``--check`` fails on any drift from the committed assets.
-
-Usage:
-    python3 scripts/build-cli-reference-cards.py
-    python3 scripts/build-cli-reference-cards.py --skills-root /path/to/skills
-    python3 scripts/build-cli-reference-cards.py --check
-
-Exit codes:
-    0  written (or --check matched)
-    1  --check found drift / a role has no source cards
-"""
 
 from __future__ import annotations
 
@@ -59,10 +33,6 @@ HEADER = """# grape CLI 命令全集（{role}）
 
 """
 
-# Every soul-only node must be able to read its task, close the loop and reply,
-# even when the role's skill cards do not mention those commands (chat's cards
-# do not). Emitted first for every role; role commands with the same signature
-# are deduplicated against them.
 COMMON_COMMANDS = (
     ("grape tasks current --json-out", "查看分配给自己的当前任务（执行前必读）"),
     ("grape tasks complete --json '{\"result_text\":\"结论\",\"actions\":[],\"conclusion\":\"\",\"artifacts\":[],\"issue_summary\":\"\",\"next_step\":\"\"}'",
@@ -82,11 +52,6 @@ _CONTINUATION_RE = re.compile(r"\\\s*$")
 
 
 def _logical_commands(lines):
-    """Yield shell logical lines that start with `grape` from a fenced block.
-
-    Joins backslash continuations and keeps quoted strings (including JSON that
-    spans multiple lines) intact so the emitted command is directly runnable.
-    """
     buf = ""
     quote = ""
     for raw in lines:
@@ -98,10 +63,8 @@ def _logical_commands(lines):
             buf = part
         else:
             buf += " " + part
-        # A trailing backslash only joins the next physical line; drop it.
         if not quote and _CONTINUATION_RE.search(buf):
             buf = _CONTINUATION_RE.sub("", buf)
-        # Track quote state to know whether the logical line is complete.
         i = 0
         while i < len(line):
             ch = line[i]
@@ -133,7 +96,6 @@ def _strip_command(text: str) -> str:
 
 
 def _strip_shell_comment(text: str) -> str:
-    """Drop an unquoted trailing `# comment`, keeping `#` inside JSON/quotes."""
     quote = ""
     i = 0
     while i < len(text):
@@ -152,12 +114,6 @@ def _strip_shell_comment(text: str) -> str:
 
 
 def _signature(cmd: str) -> str:
-    """Dedup key: the command path before the first option.
-
-    Flags are placed after the verb in every contract-driven `grape` command,
-    so the path distinguishes verbs while letting the same command with
-    different option values collapse to one runnable example.
-    """
     path = []
     for tok in cmd.split():
         if tok.startswith("--"):
@@ -178,7 +134,6 @@ def _group(cmd: str) -> str:
 
 
 def _extract(path: str):
-    """Return [(signature, cmd, description)] in first-seen order."""
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
@@ -260,7 +215,6 @@ def build_role(role: str, skills_root: str) -> str:
             out.append(cmd)
         out.append("```\n")
     if not paths:
-        # 未同步官方技能树时不覆盖已入库资产（否则会把六份卡退化成仅通用命令）。
         return None
     return "\n".join(out).rstrip() + "\n"
 

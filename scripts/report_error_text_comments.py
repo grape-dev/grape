@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #1545 E1：只读扫描历史「可能已外泄」的报错文本回帖清单。
-
-用途：找出 agent_tasks.result_text / events.result 中命中 `_looks_like_error_text`
-的历史产出，输出 repo_key、issue_number、seq 与摘要，供人工判断是否需要后续处理。
-
-约束：本脚本只执行 SELECT，不调用任何删除/编辑接口，也不修改数据库
-（GitCode 历史评论不可删，故只出清单）。
-"""
 import argparse
 import json
 import os
@@ -16,8 +8,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.domains.runtime.pipeline.event_pipeline import _looks_like_error_text  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.runtime.pipeline.event_pipeline import _looks_like_error_text
+from src.kernel.session_manager import db, db_lock
 
 
 def _scan_agent_tasks(limit):

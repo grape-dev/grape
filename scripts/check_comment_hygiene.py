@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Soft gate for runtime comment hygiene rules.
-
-Rules (line comments only, docstrings excluded):
-1. no Issue references in line comments;
-2. no <undecided> in line comments;
-3. no contiguous comment-only blocks of >=10 lines.
-"""
 from __future__ import annotations
 
 import argparse

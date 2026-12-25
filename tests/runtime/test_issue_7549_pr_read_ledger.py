@@ -1,13 +1,3 @@
-"""Issue #7549：PR 详情/评论读路径资源级 404/410 退避、pr_missing 与恢复。
-
-验收：
-1. 404/410 按 (repo, PR, caller, operation) 退避（5min/15min/60min），200 清除；
-2. 连续 3 次失败标 pr_missing 并停止该 PR 轮询/读取，重置（重绑）后恢复；
-3. 多 PR、多 caller 隔离；不写仓库级 vcs_missing；
-4. 401/403/422 保持既有 caller 口径与状态码透传；
-5. get_pull 与 list_pull_comments（asc/desc）两路径一致；
-6. 指标按实际 /pulls/ 404 请求计数，可按 repo/pr/operation/status 复算。
-"""
 import os
 import sqlite3
 import sys
@@ -91,7 +81,6 @@ def store(monkeypatch):
 
 @pytest.fixture
 def ledger_db(monkeypatch):
-    """真实 SQLite + 真实 DDL：覆盖跨 worker 读库删除与 reset 失败路径。"""
     tmp = tempfile.mkdtemp(prefix="issue7549-ledger-")
     conn = sqlite3.connect(os.path.join(tmp, "runtime.db"), check_same_thread=False)
     from src.domains.runtime.schema_ddl import _PR_READ_LEDGER_DDL
@@ -203,7 +192,6 @@ class TestLedger:
 
 
 class TestRealLedgerStore:
-    """真实 SQLite + 真实 DDL：多 worker 与失败路径不能用内存假件代替。"""
 
     @staticmethod
     def _count(conn, pr_number=None) -> int:
@@ -386,7 +374,6 @@ class TestReadPaths:
 
     def test_200_recovery_clears_credential_backoff_and_hint(
             self, _api, monkeypatch, store):
-        """401 退避到期后 PR 读 200 必须一并清掉 issue_read 凭据域键（同 get_issue）。"""
         owner, repo, pr = "test", "i7549-cred-recover", 92
         rk = f"gitcode:{owner}/{repo}"
         br.note_caller_error(rk, 401, operation="issue_read",

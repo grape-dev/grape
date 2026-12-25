@@ -1,16 +1,3 @@
-"""opencode 共享状态库体积治理（Issue #6708）。
-
-``worker`` 宿主的 ``~/.local/share/opencode/opencode.db``（会话/消息/part 全量留存）
-无保留上限，需要按保留窗口控制体积：删除过期会话及其子表数据，先
-``wal_checkpoint(TRUNCATE)`` 再按水位 ``VACUUM``；体积超阈值时先备份再追加一轮
-「只留最近会话」的强制回收。失败返回结构化 ``reason``/``error`` 并由调用方显式
-上报，不静默。与 ACP 不同：opencode 删库后不会自动重建 schema，因此**不做
-archive-and-recreate**，只在原库上增量回收 + VACUUM。
-
-指标：worker 进程不暴露 ``/metrics``（最小依赖无 prometheus_client），沿用
-``note_cross_engine`` 的 ``metric=...`` 结构化日志口径（Loki 可采集），并把最近一轮
-快照并入 ``worker_metrics_snapshot`` 随心跳上报。
-"""
 from __future__ import annotations
 
 import json
@@ -74,14 +61,12 @@ _snapshot: dict[str, Any] = {
 
 @dataclass
 class _GrowthState:
-    """跨轮差分基准（进程内）：上一轮总体积与采样时刻。"""
     bytes: float = 0.0
     at: float = 0.0
 
 
 @dataclass
 class _ScanCache:
-    """默认库（db_path=None）最近一轮扫描结果与采样时刻（TTL 内直接复用）。"""
     taken_at: float = 0.0
     data: dict = field(default_factory=dict)
 
@@ -187,7 +172,6 @@ def _has_table(conn: sqlite3.Connection, table: str) -> bool:
 
 
 def _session_activity(conn: sqlite3.Connection) -> Optional[list[tuple[str, float, float]]]:
-    """返回 ``(session_id, 最后活跃秒, time_archived)``；无 session 表返回 None。"""
     if not _has_table(conn, "session"):
         return None
     cols = set(_table_columns(conn, "session"))
@@ -304,7 +288,6 @@ def _apply_prune_plan(conn: sqlite3.Connection, db_path: str,
                       plan: list[tuple[str, list[tuple[str, float, float]]]],
                       target_bytes: int, force_idle_days: float,
                       result: MaintenanceResult) -> None:
-    """逐轮删除（每轮独立事务 + VACUUM）；体积降到低水位即停止后续轮次。"""
     for round_name, batch in plan:
         ids = [sid for sid, _, _ in batch]
         conn.execute("BEGIN IMMEDIATE")
@@ -328,7 +311,6 @@ def _apply_prune_plan(conn: sqlite3.Connection, db_path: str,
 
 @dataclass
 class PruneOptions:
-    """opencode 状态库回收配置（替代长参数列表，集中默认值与语义）。"""
     retention_days: Optional[float] = None
     min_sessions: Optional[int] = None
     backup_dir: Optional[str] = None
@@ -432,7 +414,6 @@ def _apply_and_finalize(conn: sqlite3.Connection, db_path: str,
 
 def prune_and_vacuum(db_path: str, options: Optional[PruneOptions] = None,
                      **legacy: Any) -> MaintenanceResult:
-    """按保留窗口/最小会话数/水位回收 opencode 状态库（配置见 ``PruneOptions``）。"""
     opts = _coerce_prune_options(options, legacy)
     result = MaintenanceResult(db_path=db_path)
     if not os.path.isfile(db_path):
@@ -506,7 +487,6 @@ def scan_state_db_size(db_path: Optional[str] = None, now: Optional[float] = Non
 
 
 def metrics_snapshot(db_path: Optional[str] = None) -> dict[str, Any]:
-    """最近一轮体积/成本/失败快照（随心跳上报；同时回写模块级快照）。"""
     scanned = scan_state_db_size(db_path)
     with _metrics_lock:
         counts = dict(_cleanup_counts)
@@ -534,11 +514,6 @@ def check_state_db_size(db_path: Optional[str] = None,
                         now: Optional[float] = None,
                         protect_session_ids: Optional[list[str]] = None,
                         force: bool = False) -> MaintenanceResult:
-    """体积超阈值时按保留窗口回收；节流窗口内不重复执行。
-
-    返回最近一次 ``MaintenanceResult``（``result`` 为 skipped/not_found 时调用方据此
-    区分「未超阈值」与「失败」，失败必须显式上报，不静默）。
-    """
     max_mb = _env_float(MAX_MB_ENV, DEFAULT_MAX_MB) if threshold_mb is None else float(threshold_mb)
     low_mb = (_env_float(LOW_WATER_MB_ENV, DEFAULT_LOW_WATER_MB)
               if low_water_mb is None else float(low_water_mb))

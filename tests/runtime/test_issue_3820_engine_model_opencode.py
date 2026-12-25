@@ -1,14 +1,3 @@
-"""Issue #3820：opencode 配置解析与 `/v1/models` 对齐校验（engine_model 公共函数）。
-
-公开契约：
-  - `read_opencode_model_config()`：解析 ~/.config/opencode/opencode.json[jc]，
-    取 default 模型（`provider/model-id` → 裸 model-id）、网关 baseURL、apiKey
-    （`{env:VAR}` / `${VAR}` 解析）、该网关已配置模型全集；
-  - `validate_engine_model()`：启动/注册阶段用配置 key 调 `/v1/models`，
-    misaligned 时给出「配置模型名 vs 可用列表」差异；不可达降级放行（不误拒）；
-  - `probe_engine_model_call()`：探活最小调用（max_tokens=1），失败富化差异文案；
-  - `is_model_not_found_error()`：404 + model not found 双条件共用判定。
-"""
 import json
 import os
 import sys
@@ -35,7 +24,7 @@ def _write_config(tmp_path, model="custom/deepseek-v4-flash", *, jsonc=False,
     }
     raw = json.dumps(cfg, indent=2)
     if jsonc:
-        raw = "// opencode config (jsonc)\n" + raw  # JSONC 行注释
+        raw = "// opencode config (jsonc)\n" + raw
     path = tmp_path / ("opencode.jsonc" if jsonc else "opencode.json")
     path.write_text(raw, encoding="utf-8")
     return str(path)
@@ -49,10 +38,10 @@ class TestReadOpencodeModelConfig:
     def test_default_model_and_gateway_extracted(self, tmp_path):
         path = _write_config(tmp_path)
         cfg = engine_model.read_opencode_model_config(path, env=_env())
-        assert cfg["default_model"] == "deepseek-v4-flash"   # provider 前缀已剥离
+        assert cfg["default_model"] == "deepseek-v4-flash"
         target = cfg["targets"][0]
         assert target["base_url"] == "https://gw.example.com/v1"
-        assert target["api_key"] == "sk-test-3820"           # {env:VAR} 已解析
+        assert target["api_key"] == "sk-test-3820"
         assert "deepseek-v4-flash" in target["models"]
 
     def test_jsonc_comments_tolerated(self, tmp_path):
@@ -70,7 +59,6 @@ class TestReadOpencodeModelConfig:
         assert any("api_key" in w for w in cfg["warnings"])
 
     def test_default_provider_target_ordered_first(self, tmp_path):
-        """探活固定打 targets[0] → default 模型所在网关必须排首位（多 provider 配置）。"""
         cfg = {
             "model": "second/m2",
             "provider": {
@@ -100,8 +88,8 @@ class TestValidateEngineModel:
             "opencode", config_path=path, env=_env(), fetch=self._fetch_missing())
         assert res["status"] == "misaligned"
         assert res["default_model"] == "deepseek-v4-flash"
-        assert "deepseek-v4-flash" in res["message"]     # 配置模型名
-        assert "other-model" in res["message"]           # /v1/models 可用列表
+        assert "deepseek-v4-flash" in res["message"]
+        assert "other-model" in res["message"]
         assert "https://gw.example.com/v1/models" in res["message"]
 
     def test_aligned_status_ok(self, tmp_path):
@@ -146,7 +134,7 @@ class TestProbeEngineModelCall:
         assert ok is False
         assert "model_not_found" in detail["model_call"]
         assert "deepseek-v4-flash" in err
-        assert "other-model" in err          # 差异文案带可用列表（运行时页展示）
+        assert "other-model" in err
 
     def test_ok_call_keeps_healthy(self, tmp_path):
         path = _write_config(tmp_path)

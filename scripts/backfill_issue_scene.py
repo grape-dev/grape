@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""补绑无场景 Issue 的仓库默认场景（Issue #415）。
-
-- 目标：scene_id 为空/未设置的存量 Issue（如 #406 / 需求 #3436）按仓库默认场景
-  （managed_repos.dev_scene）补绑，使需求详情页「流水线场景」不再显示 --。
-- 默认只打印候选（dry-run），`--apply` 才写库；幂等可重跑。
-- 仓库未配置默认场景（dev_scene 为空）的 Issue 无法补绑，dry-run 中标注
-  skip(no repo default)，保持展示侧回退语义（--）。
-- 环境：DEVOPS_DB_PATH 指向待处理库（默认 data/sessions.db）。
-
-用法：
-    python scripts/backfill_issue_scene.py            # dry-run：列出候选行
-    python scripts/backfill_issue_scene.py --apply    # 执行补绑
-    python scripts/backfill_issue_scene.py --json     # 结构化输出候选
-"""
 import argparse
 import json
 import os
@@ -20,11 +6,10 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 
 def candidates() -> list[dict]:
-    """返回待补绑候选行（scene_id 为空 + 解析仓库默认场景）。"""
     from src.domains.mgmt.user.db import get_repo_scene
     with db_lock:
         c = db.cursor()
@@ -49,7 +34,6 @@ def candidates() -> list[dict]:
 
 
 def apply() -> int:
-    """为可补绑候选写入仓库默认场景，返回受影响行数；幂等。"""
     from src.api.session_store import set_issue_scene
     affected = 0
     for row in candidates():

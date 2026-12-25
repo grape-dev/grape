@@ -16,11 +16,6 @@ _STATUS_MAP = {
     "not_applicable": "skipped",
 }
 
-#: C 档告警阈值（同因连续失败次数）。取值来源：Issue #4526「期望改动 C」
-#: 「同一 worker 因同一原因连续失败 N 次（建议 3）后放行安装并保留显式告警」，
-#: 验收标准 6 以「连续第 3 次」为断言口径；安装侧
-#: `scripts/install-worker.sh` 的 `MODEL_GATE_ALERT_THRESHOLD` 与之同值，
-#: 改一处必须同步另一处（见 docs/deployment/model-gateway-alignment.md §4）。
 CONSECUTIVE_FAILURE_ALERT_THRESHOLD = 3
 
 _COLUMNS = ("model_alignment", "model_alignment_reason", "model_checked_at")
@@ -55,9 +50,6 @@ def apply_registration_state(c, runtime_id: int, engine_name: str,
     reason = state["reason"]
     if (state["status"] == "misaligned"
             and state["consecutive_failures"] >= CONSECUTIVE_FAILURE_ALERT_THRESHOLD):
-        # C 档兜底：连续同因失败次数随注册上报，平台记录里保留升级期告警线索。
-        # 缩小 reason 先把标记的位子留出来：否则 255 字原因会把标记整体截掉
-        # （复审 Required）。标记只对失败态有意义，`ok`/`unreachable` 不追加。
         marker = "consecutive_failures=%d" % state["consecutive_failures"]
         keep = max(0, 255 - len(marker) - 1)
         reason = (reason[:keep] + ";" if reason else "") + marker
@@ -68,7 +60,7 @@ def apply_registration_state(c, runtime_id: int, engine_name: str,
             "model_checked_at=?, healthy=CASE WHEN ?='misaligned' THEN 0 ELSE healthy END "
             "WHERE id=?",
             (state["status"], reason, state["checked_at"], state["status"], runtime_id))
-    except Exception as e:  # noqa: BLE001 - 落库失败不阻断注册主链路
+    except Exception as e:
         log.warning(f"model_alignment: apply registration state failed "
                     f"(runtime={runtime_id}, engine={engine_name}): {e}")
         return {**state, "engine": (engine_name or "").strip(), "applied": False}

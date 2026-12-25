@@ -1,10 +1,3 @@
-"""回归锁：平台显示名不得把未知平台兜底成 "GitCode"。
-
-实弹事故（2026-11-08）：第三方账号列表第 4 行"GitCode"实为华为账号——
-_accountPlatformName() 只查仓库平台目录（gitcode/gitee/github），查不到
-兜底返回硬编码 'GitCode'，huawei 被错标且产生两个"GitCode"行。
-平台名来源优先级：/auth/providers 渠道卡 → 仓库平台目录 → 平台 id 原样。
-"""
 import re
 import pytest
 from pathlib import Path

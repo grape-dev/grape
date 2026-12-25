@@ -1,18 +1,3 @@
-"""个人组织与 org_id 存量回填（mgmt 域）—— 2026-11-22 恢复。
-
-背景：原 `db_setup._migrate_create_personal_orgs()` / `_migrate_data_to_personal_orgs()`
-第一段随废表 `user_accounts` 清退被整段删除，但它们里面“给存量账号补个人组织、
-给 org_id 为空的 managed_repos 回填”并不依赖废表——只是当时按整函数处理删过头了。
-本迁移用 `grape_accounts` 作为账号来源把这段能力恢复，行为与旧实现等价且幂等：
-
-  1. 每个 status=1 且没有个人组织的账号 → 建个人组织 + owner 成员
-     （slug 冲突时退 `personal-<id>-<username[:8]>`，与登录期补建口径一致）
-  2. `managed_repos.org_id` 为空的行 → 按 `user_repos.is_admin` 找到管理员 → 回填其个人组织
-
-不在本迁移内：runtime 归属表的回填（runtime_credentials / agent_runtimes / skill /
-events / agent_tasks / devops_agent_session / issue）由 runtime 域自己的迁移完成，
-避免跨域直写别人的表。
-"""
 from __future__ import annotations
 
 import logging
@@ -22,7 +7,6 @@ log = logging.getLogger(__name__)
 
 
 class PersonalOrgBackfillMigration:
-    """幂等：补个人组织 + 回填 managed_repos.org_id（账号源=grape_accounts）。"""
 
     NAME = "personal-orgs-from-accounts"
 
@@ -39,7 +23,6 @@ class PersonalOrgBackfillMigration:
 
         stats = {"orgs_created": 0, "managed_repos": 0}
 
-        # 1) 个人组织
         c.execute("SELECT id, username FROM grape_accounts WHERE status=1")
         for uid, uname in list(c.fetchall() or []):
             uid_s = str(uid)
@@ -63,7 +46,6 @@ class PersonalOrgBackfillMigration:
             )
             stats["orgs_created"] += 1
 
-        # 2) managed_repos.org_id 回填（只处理空值；管理员 → 其个人组织）
         if ds._table_present(c, "managed_repos"):
             c.execute("SELECT repo_key FROM managed_repos WHERE org_id='' OR org_id IS NULL")
             for (repo_key,) in list(c.fetchall() or []):
@@ -94,5 +76,4 @@ class PersonalOrgBackfillMigration:
 
 
 def migrate_personal_orgs_from_accounts(conn: Any = None) -> dict:
-    """注册给 `register_migration(fn=...)` 的薄函数。"""
     return PersonalOrgBackfillMigration()(conn)

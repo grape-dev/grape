@@ -1,9 +1,3 @@
-"""P0-3：review 上下文必须按出示 token 的 session_key/task_id 点查。
-
-旧实现 `WHERE user_id=? AND status='active' ORDER BY created_at DESC LIMIT 1` 会
-让 token A 借到同用户名下最新会话 B 的 issue 边界。本用例固定两条 active 会话，
-确保 A 只能拿到 A，不能拿到更新的 B。
-"""
 import os
 import sqlite3
 import sys

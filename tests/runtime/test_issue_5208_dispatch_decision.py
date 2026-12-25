@@ -1,14 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5208 回归：派发判定明细 + 原因码拆分 + 阈值单一来源。
-
-覆盖（对应 Spec 验收）：
-1. 心跳正常、failure_rate=1.0、consecutive_failures 超阈值 → reason_code
-   `engine_failure_rate_exceeded`（不是 engine_offline），错误体逐引擎含
-   health_score/failure_rate/consecutive_failures/阈值/命中规则/gap。
-2. 心跳真实超时（last_seen 超阈值）→ `engine_offline`，带 last_seen_at 与超时阈值。
-3. 全部候选离线才出现「全部离线」措辞；心跳正常但被健康/失败率拒绝时不出现。
-4. 场景编辑页 engine-status 条目与错误体共用同一阈值来源（threshold_source）。
-"""
 import os
 import sys
 import uuid
@@ -34,18 +23,15 @@ def engines():
         c.execute("DELETE FROM runtime_health_scores WHERE runtime_id IN "
                   "(SELECT id FROM agent_runtimes WHERE name LIKE ?)", (_PREFIX + tag + "%",))
         c.execute("DELETE FROM agent_runtimes WHERE name LIKE ?", (_PREFIX + tag + "%",))
-        # 心跳正常但失败率高：online、last_seen 新鲜；cf=5 达到上限。
         c.execute("INSERT INTO agent_runtimes "
                   "(name, display_name, credential_id, status, healthy, installed, last_seen_at) "
                   "VALUES (?, '高失败率引擎', 1, 'online', 1, 1, ?)",
                   (_PREFIX + tag + "-bad", now.isoformat()))
-        # 心跳真实超时：online 但 last_seen 很早。
         c.execute("INSERT INTO agent_runtimes "
                   "(name, display_name, credential_id, status, healthy, installed, last_seen_at) "
                   "VALUES (?, '心跳超时引擎', 1, 'online', 1, 1, ?)",
                   (_PREFIX + tag + "-offline",
                    (now - timedelta(seconds=3600)).isoformat()))
-        # 心跳/健康分/失败率全达标：用于验证「达标却被下游门槛拦截」不误报门槛不足。
         c.execute("INSERT INTO agent_runtimes "
                   "(name, display_name, credential_id, status, healthy, installed, last_seen_at) "
                   "VALUES (?, '健康引擎', 1, 'online', 1, 1, ?)",
@@ -137,7 +123,6 @@ def test_mixed_candidates_not_all_offline(engines):
 
 
 def test_eligible_engine_does_not_claim_threshold_or_offline(engines):
-    """达标引擎仍被下游门槛拦截时，不得误报「全部离线」或「门槛不足」。"""
     from src.domains.runtime.engine.dispatch_decision import build_dispatch_failure_detail
     detail = build_dispatch_failure_detail([engines["good"]], scene_id="s1", agent_type="sre")
     cand = detail["candidates"][0]

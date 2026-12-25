@@ -1,11 +1,3 @@
-"""Issue #6441：需求中心人员展示「昵称优先、账号兜底」接口契约。
-
-覆盖：
-- 列表/详情接口补充 creator_nickname / assignee_nickname
-- 有昵称返回昵称、无昵称返回空串（前端据此回退账号名）
-- 用户记录缺失不报错（昵称为空串）
-- 列表昵称按账号集合一次批量查，不随行数逐行查询
-"""
 import os
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -102,7 +94,6 @@ def _list_items():
 
 
 def test_list_and_detail_expose_nicknames_with_account_fallback():
-    """有昵称给昵称；无昵称空串（前端回退账号名）；两出口同值。"""
     _clean()
     _insert_issue(701, CREATOR, ASSIGNEE)
 
@@ -121,7 +112,6 @@ def test_list_and_detail_expose_nicknames_with_account_fallback():
 
 
 def test_missing_user_records_do_not_error():
-    """账号表无对应记录 → 昵称空串，不因 join 缺失报错。"""
     _clean()
     _insert_issue(702, "ghost_creator_6441", "ghost_assignee_6441")
 
@@ -137,7 +127,6 @@ def test_missing_user_records_do_not_error():
 
 
 def test_nickname_lookup_is_one_batch_call_per_query():
-    """昵称按账号集合批量查一次，不随返回行数逐行查用户表（防 N+1）。"""
     _clean()
     for n in (703, 704, 705):
         _insert_issue(n, CREATOR, ASSIGNEE)
@@ -151,7 +140,6 @@ def test_nickname_lookup_is_one_batch_call_per_query():
 
 
 def test_pr_subscription_pseudo_card_exposes_assignee_nickname():
-    """列表 PR 订阅伪卡片触发人昵称：与真卡片同口径，有昵称给昵称、无则空串。"""
     _clean()
     with db_lock:
         c = db.cursor()
@@ -178,11 +166,6 @@ def _read_issues_view():
 
 
 def test_card_owner_nickname_follows_card_owner_source():
-    """前端卡片展示名与昵称同源：cardOwner 选中谁，cardOwnerNickname 就取谁的昵称。
-
-    前端 JS 无法在 pytest 执行，按源码断言守住回退链（同源选择 + 空串兜底），
-    防止两函数各自演进后把账号与昵称配到不同的人。
-    """
     src = _read_issues_view()
     assert ("if (tk.is_pr_event) return tk.assignee || tk.creator || ''") in src, \
         "cardOwner 的 PR 分支应以 assignee 优先"

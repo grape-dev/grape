@@ -1,11 +1,3 @@
-"""Issue #5426：收尾写操作 503/熔断不得吞掉产出或伪装成功。
-
-覆盖：
-- 终态推导把「completed + 收尾写操作错误文本」判为 completed_with_errors，不计成功；
-- 长结论顺带提到 503 不误判；
-- complete_task 端到端：result 保留任务消息里的既有产出，错误单独落 errors/
-  failure_info，事件状态不按纯成功口径判定。
-"""
 import json
 import os
 import sys

@@ -1,12 +1,3 @@
-"""Issue #7535：GSB 客户端候选治理 / 超时预算 / 服务级熔断.
-
-覆盖：
-- 有其它候选时本地回退地址不进轮转；
-- 连接期失败的候选被摘除且后续调用不再请求它（TTL 到期先探测再放回）；
-- 全部候选读超时后单次调用总耗时 ≤ 总预算，单候选 ≤ 单候选上限；
-- 服务级熔断 open / 半开 / 闭合，打开期间保留原异常类型；
-- 候选全失败只输出一条事件级日志；候选全在摘除期内同样落一条，并抛末次传输失败的类型。
-"""
 
 from __future__ import annotations
 
@@ -63,7 +54,6 @@ def clean_state(monkeypatch):
 
 
 class _RecordingHTTP:
-    """按 URL 前缀决定抛错；记录每次请求的 URL 与 timeout。"""
 
     def __init__(self, errors: dict[str, Exception] | None = None):
         self.errors = errors or {}
@@ -82,7 +72,6 @@ class _RecordingHTTP:
 
 
 def test_local_fallback_excluded_when_other_candidate_is_configured(monkeypatch):
-    """四进程部署下本机没监听 insight 时，回退地址不得进入轮转。"""
     monkeypatch.setenv("GRAPE_INSIGHT_URL", "http://static:38084")
     monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
 
@@ -90,7 +79,6 @@ def test_local_fallback_excluded_when_other_candidate_is_configured(monkeypatch)
 
 
 def test_local_fallback_kept_when_it_is_the_only_candidate(monkeypatch):
-    """单进程 legacy：没有任何 env/注册表候选时回退地址照常可用，不做探测。"""
     monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
 
     assert GsbClient("insight", caller_name="mgmt")._candidates() == ["http://127.0.0.1:38084"]
@@ -107,7 +95,6 @@ def test_local_fallback_kept_when_probe_says_reachable(monkeypatch):
 
 
 def test_connect_error_candidate_dropped_for_later_calls(monkeypatch):
-    """连接期失败 = 请求没到服务端，地址直接摘除，后续调用不再打它。"""
     monkeypatch.setenv("GRAPE_INSIGHT_URL", "http://dead-host:38084")
     monkeypatch.setattr(client_mod, "list_instances", lambda name: [
         {"base_url": "http://alive-host:38084", "alive": True, "instance": ""}
@@ -130,7 +117,6 @@ def test_connect_error_candidate_dropped_for_later_calls(monkeypatch):
 
 
 def test_dropped_candidate_returns_after_ttl_probe(monkeypatch):
-    """摘除是 TTL 的：到期后探测可达就放回轮转。"""
     monkeypatch.setenv("GRAPE_INSIGHT_URL", "http://dead-host:38084")
     monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
     monkeypatch.setattr(client_mod, "_CANDIDATE_TTL", 0.01)
@@ -145,7 +131,6 @@ def test_dropped_candidate_returns_after_ttl_probe(monkeypatch):
 
 
 def test_total_budget_bounds_call_across_all_read_timeouts(monkeypatch):
-    """N 个候选全读超时：总耗时 ≤ 预算，单候选 ≤ 单候选上限。"""
     monkeypatch.setenv("GRAPE_INSIGHT_URL", "http://a:38084")
     monkeypatch.setattr(GsbClient, "_registry_urls",
                         lambda self: ["http://b:38084", "http://c:38084", "http://d:38084"])
@@ -275,7 +260,6 @@ def test_candidates_exhausted_emits_single_event_log(monkeypatch, caplog):
 
 
 def test_all_candidates_suppressed_raises_last_transport_error(monkeypatch, caplog):
-    """全部候选都在摘除期内：一次尝试都没有，仍要落事件级日志且不换成泛化异常。"""
     monkeypatch.setenv("GRAPE_INSIGHT_URL", "http://127.0.0.1:38084")
     monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
     http = _RecordingHTTP({"127.0.0.1:38084": httpx.ConnectError("refused")})
@@ -298,7 +282,6 @@ def test_all_candidates_suppressed_raises_last_transport_error(monkeypatch, capl
 
 
 def test_unreachable_fallback_stays_suppressed_after_configured_candidate_dropped(monkeypatch, caplog):
-    """已配置候选全被摘除后，不可达的本机回退不得重新进入轮转，且仍出现在事件级日志里。"""
     monkeypatch.setenv("GRAPE_INSIGHT_URL", "http://dead-host:38084")
     monkeypatch.setattr(client_mod, "_probe_reachable", lambda *a, **k: False)
     http = _RecordingHTTP({"dead-host": httpx.ConnectError("refused")})
@@ -323,7 +306,6 @@ def test_unreachable_fallback_stays_suppressed_after_configured_candidate_droppe
 
 
 def test_exhausted_log_lists_candidates_that_were_never_attempted(monkeypatch, caplog):
-    """混合路径：试过而失败的候选与被摘除的候选连同各自原因一并落进同一条日志。"""
     monkeypatch.setenv("GRAPE_INSIGHT_URL", "http://a:38084")
     monkeypatch.setattr(
         GsbClient, "_registry_urls",
@@ -350,7 +332,6 @@ def test_exhausted_log_lists_candidates_that_were_never_attempted(monkeypatch, c
 
 
 def test_half_open_probe_released_when_no_candidate_is_attempted(monkeypatch, caplog):
-    """半开试探取得后一次尝试都没发生：试探权必须交还，否则熔断此后永久拒绝。"""
     monkeypatch.setattr(client_mod, "_BREAKER_THRESHOLD", 1)
     monkeypatch.setattr(client_mod, "_BREAKER_COOLDOWN", 0.01)
     monkeypatch.setenv("GRAPE_RUNTIME_URL", "http://dead:38083")
@@ -381,7 +362,6 @@ def test_half_open_probe_released_when_no_candidate_is_attempted(monkeypatch, ca
 
 
 def test_half_open_probe_released_on_non_transport_error(monkeypatch):
-    """半开调用中途抛非传输异常：试探权同样交还，不留在 True。"""
     monkeypatch.setattr(client_mod, "_BREAKER_THRESHOLD", 1)
     monkeypatch.setattr(client_mod, "_BREAKER_COOLDOWN", 0.01)
     monkeypatch.setattr(client_mod, "_CANDIDATE_TTL", 0)

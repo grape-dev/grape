@@ -1,11 +1,3 @@
-"""取卡通道的失败分类 S1–S4（评审③）。
-
-真实传输里 urllib 对 4xx/5xx 抛 HTTPError：
-  · 4xx → PlatformCardContractError（凭据/路径配置错，重试无意义，不重试）
-  · 5xx → PlatformCardUnavailableError（主控故障，可重试）
-  · URLError/超时 → PlatformCardUnavailableError
-旧实现把三者都塞进“通道不可用”，4xx 分支是死代码；用例曾用“返回响应对象”的假 opener 掩盖了这点。
-"""
 from __future__ import annotations
 
 import io

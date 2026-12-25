@@ -1,16 +1,3 @@
-"""Issue #1735: 项目场景列表「置顶」（仓库共享 · pinned_at 倒序 · 任意 sort 置顶优先）。
-
-覆盖验收 2-8：
-- 迁移幂等（_fn_scene_pin_columns 连续执行两次，列不重复且 is_pinned 默认 0）
-- 默认 sort 置顶优先，置顶内部 pinned_at DESC，全部取消后回原序
-- sort=latest 置顶优先，未置顶部分保持 created_at DESC, id DESC
-- 重复置顶不刷新 pinned_at；取消置顶两次后 is_pinned=0、pinned_at IS NULL
-- 老库缺列降级：查询不报错、SQL 不含 is_pinned、is_pinned 回落 0
-- 跨仓库/无权限：bob 用自己的仓库置顶 alice 场景 → 404，数据不被修改
-- 接口契约：/scenes 与 /scenes/with-pipeline 均带 is_pinned/pinned_at；POST 返回体含 scene_id/is_pinned
-
-模式：仿 tests/test_issue_461_scene_deploy_url.py（alice/bob + dependency_overrides）。
-"""
 import os
 import sqlite3
 import sys
@@ -48,7 +35,6 @@ def client():
 
 @pytest.fixture(autouse=True)
 def _seed():
-    """托管仓库 + 归属关系 + alice 仓库 3 个场景（id 升序 a/b/c，created_at 递增）。"""
     from src.domains.mgmt.user import db as user_db
     from src.kernel.session_manager import db, db_lock
 
@@ -106,7 +92,6 @@ def _pinned_at(sid):
     return row[0] if row else None
 
 
-# ===== 静态基线 =====
 
 def test_baseline_ddl_and_migration_registered():
     root = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -119,7 +104,6 @@ def test_baseline_ddl_and_migration_registered():
     assert 'name="scene-pin-columns"' in src
 
 
-# ===== 验收 2：迁移幂等 =====
 
 def test_migration_idempotent_on_global_db():
     from src.api.db_setup import _fn_scene_pin_columns
@@ -152,13 +136,10 @@ def test_ensure_column_adds_once_on_temp_sqlite():
     conn.close()
 
 
-# ===== 验收 3：默认 sort 置顶优先 =====
 
 def test_default_sort_pinned_first(client):
     assert _ids(client) == ["1735-a", "1735-b", "1735-c"]
 
-    # 先置顶 a 再置顶 c：置顶组内必须按 pinned_at DESC（c 后置顶 → 排前）。
-    # 若错误地按 id 排序，结果会是 a,c,b，本断言可真实暴露 pinned_at 缺失。
     _pin(client, "1735-a")
     time.sleep(0.01)
     _pin(client, "1735-c")
@@ -174,12 +155,10 @@ def test_default_sort_pinned_first(client):
     assert _ids(client) == ["1735-a", "1735-b", "1735-c"]
 
 
-# ===== 验收 4：sort=latest 置顶优先 =====
 
 def test_latest_sort_pinned_first_and_unpinned_created_desc(client):
     assert _ids(client, sort="latest") == ["1735-c", "1735-b", "1735-a"]
 
-    # 先置顶 c 再置顶 a：置顶组按 pinned_at DESC → a,c；若按 created_at DESC 则 c,a。
     _pin(client, "1735-c")
     time.sleep(0.01)
     _pin(client, "1735-a")
@@ -190,7 +169,6 @@ def test_latest_sort_pinned_first_and_unpinned_created_desc(client):
     assert _ids(client, sort="latest") == ["1735-c", "1735-b", "1735-a"]
 
 
-# ===== 验收 5：重复置顶不刷新 / 取消幂等 =====
 
 def test_repeat_pin_does_not_refresh_pinned_at(client):
     _pin(client, "1735-c")
@@ -203,10 +181,6 @@ def test_repeat_pin_does_not_refresh_pinned_at(client):
 
 
 def test_repeat_pin_tolerates_zero_rowcount(client, monkeypatch):
-    """模拟 MySQL 未启用 CLIENT_FOUND_ROWS：匹配但值未变的 UPDATE 返回 0。
-
-    路由已先做存在性校验，rowcount==0 不得再判 404（验收 5 重复置顶 200）。
-    """
     from src.domains.mgmt import pipeline_config
 
     monkeypatch.setattr(pipeline_config, "set_scene_pinned", lambda *a, **k: 0)
@@ -228,7 +202,6 @@ def test_unpin_twice_clears_state(client):
     assert row[1] is None
 
 
-# ===== 验收 6：缺列降级 =====
 
 def test_missing_pin_columns_degrades(monkeypatch):
     import threading
@@ -252,13 +225,10 @@ def test_missing_pin_columns_degrades(monkeypatch):
     conn.close()
 
 
-# ===== 验收 7：归属校验 =====
 
 def test_bob_cannot_pin_alice_scene(client):
     _as(2)
-    # 端点级：bob 用自己的仓库置顶 alice 场景 → 仓库内无该场景 → 404
     _pin(client, "1735-a", True, repo="bob/repo2", expect=404)
-    # 端点级：bob 指定 alice 仓库 → 无仓库权限（check_repo_access 口径）→ 403
     _pin(client, "1735-a", True, repo=ALICE_SLUG, expect=403)
 
     _as(1)
@@ -268,7 +238,6 @@ def test_bob_cannot_pin_alice_scene(client):
     assert _pinned_at("1735-a") is None
 
 
-# ===== 验收 8：接口契约 =====
 
 def test_list_contracts_carry_pin_fields(client):
     _pin(client, "1735-b")
@@ -287,10 +256,8 @@ def test_list_contracts_carry_pin_fields(client):
     assert body["scene_id"] == "1735-b"
     assert body["is_pinned"] == 1
 
-# ===== MR !1145 复审：审计留痕 + 仓库上下文必填 =====
 
 def test_pin_writes_audit_log(client):
-    """Critical-2：置顶是仓库共享状态变更，必须落 audit_logs（可按 actor/target 追溯）。"""
     import json as _json
     _pin(client, "1735-a")
     from src.kernel.session_manager import db, db_lock
@@ -308,7 +275,6 @@ def test_pin_writes_audit_log(client):
 
 
 def test_pin_requires_repo_context(client):
-    """Medium-1：无仓库上下文时拒绝（不得落到 repo_key='' 的全局/官方行）。"""
     r = client.post("/api/scenes/1735-a/pin", json={"pinned": True})
     assert r.status_code == 400, r.text
     assert r.json()["detail"]["code"] == 400

@@ -9,16 +9,12 @@ from src.domains.runtime.engine.client import (
     WafBlockedError,
 )
 
-# 拆批深度上限：50 → 25 → 12 → … → 1 约 6 层；超限直接逐条，防止病态递归
 MAX_SPLIT_DEPTH = 6
 
-# 占位消息 data 截断长度：占位必须小到能通过触发 413 的 body 限制
 _PLACEHOLDER_DATA_HEAD = 200
 
-# 418 占位里保留的受影响步骤上限：只用于定位「哪一步被拦」，不是完整执行轨迹
 _WAF_STEP_LIMIT = 5
 
-# 418 占位 hint 保留的线索头上限（响应头已由 client 侧白名单截断）
 _WAF_HINT_HEADER_COUNT = 4
 
 MSG_ENTRY_ID_SEP = "#msg-"
@@ -39,7 +35,6 @@ class SplitOutcome:
     def __init__(self):
         self.delivered = 0
         self.failed: list = []
-        # 命中 418 的子批次：内容型拦截不拆批、不回落 dropped，交由 418 专用降级。
         self.blocked: list = []
         self.terminal = False
 
@@ -64,7 +59,6 @@ async def split_resend(report, messages, depth: int = 0, outcome: SplitOutcome =
         if isinstance(resp, dict) and resp.get("status") == "ok":
             outcome.delivered += 1
             return outcome
-        # 网络错误：单条保留，交由调用方落补报队列
         outcome.failed.append(messages[0])
         return outcome
     if depth >= MAX_SPLIT_DEPTH:
@@ -80,8 +74,6 @@ async def split_resend(report, messages, depth: int = 0, outcome: SplitOutcome =
         try:
             resp = await report(part)
         except WafBlockedError as e:
-            # 子批次按自身异常类型处理：413 拆出的半批若命中 418，不得折叠回首批
-            # 的 dropped 分支（否则会把被拦原文写回 data_head）。
             outcome.blocked.append((part, e))
             continue
         except ReportBatchError:
@@ -93,7 +85,6 @@ async def split_resend(report, messages, depth: int = 0, outcome: SplitOutcome =
         if isinstance(resp, dict) and resp.get("status") == "ok":
             outcome.delivered += len(part)
             continue
-        # 网络错误：整段保留，交由调用方落补报队列
         outcome.failed.extend(part)
     return outcome
 
@@ -117,10 +108,7 @@ def build_dropped_placeholder(failed: list, err: ReportBatchError) -> dict:
     }
 
 
-# 418 占位 hint 只采信入口侧已按白名单截断的线索头（client._waf_hint_headers）。
-# 响应体是 CloudWAF 回显，可能原样带回被拦内容；把它拼进对外占位即等于二次外发。
 def _waf_hint(err) -> str:
-    """418 命中线索摘要：仅白名单响应头，不含响应体与被拦内容。"""
     headers = getattr(err, "headers", None) or {}
     return "; ".join(f"{k}={v}" for k, v in list(headers.items())[:_WAF_HINT_HEADER_COUNT])
 
@@ -135,11 +123,6 @@ def _message_kinds(messages: list) -> dict:
 
 
 def _affected_steps(messages: list, limit: int = _WAF_STEP_LIMIT) -> list:
-    """从被拦批次里提取受影响步骤，只保留不含正文的定位符。
-
-    ``step_start`` 的 data 是执行叙事（可能命中 WAF 的原文），落对外占位等于把
-    被拦内容二次外发；这里只记固定标记。``tool_use`` 只取工具标识并过滤掉非常规字符。
-    """
     steps = []
     for m in messages or []:
         if not isinstance(m, dict):
@@ -161,12 +144,6 @@ def _affected_steps(messages: list, limit: int = _WAF_STEP_LIMIT) -> list:
 
 def build_waf_blocked_placeholder(failed: list, err: ReportBatchError,
                                   minimal: bool = False) -> dict:
-    """418 显式环境阻断占位（Issue #6849）。
-
-    与 413 的 ``dropped`` 占位相反：这里必须让「被拦」可见，且**不携带被拦原文**
-    ——内容是命中 WAF 规则的原因，原样重发只会再次 418。``minimal=True`` 只留状态码
-    与条数，用于摘要占位也被拦时的兜底。
-    """
     first = failed[0] if failed else {}
     status = int(getattr(err, "status", 418) or 418)
     payload = {
@@ -208,12 +185,6 @@ def truncate_message(message: dict, data_limit: int = 4000) -> dict:
 
 async def _degrade_waf_blocked(report, task_id: str, batch: list,
                                err: WafBlockedError, enqueue=None) -> dict:
-    """418 专用降级：不拆批、不静默丢弃、不入补报队列（Issue #6849）。
-
-    拆批对内容型拦截无效，重放同一内容也必然再次 418；本路径只把「哪些消息被拦、
-    影响哪一步、命中线索」送达。摘要占位若也被拦，退到最小占位；两次都没送达时把
-    最小占位入补报队列（或向调用方报 ``retry``），避免把「未送达」当成「已处理」。
-    """
     delivered = False
     try:
         await report([build_waf_blocked_placeholder(batch, err)])
@@ -235,8 +206,6 @@ async def _degrade_waf_blocked(report, task_id: str, batch: list,
     if not delivered:
         if enqueue:
             try:
-                # enqueue 落盘失败只返回 False（不抛），必须据此判定是否真入队；
-                # 未入队即事实未落地，向调用方报 retry 保留下轮重投。
                 if enqueue({
                     "kind": "messages",
                     "task_id": build_msg_entry_id(task_id, time.time(), 0),
@@ -254,7 +223,7 @@ async def _degrade_waf_blocked(report, task_id: str, batch: list,
     try:
         record_waf_blocked(getattr(err, "status", 418), "messages",
                            count=len(batch), task_id=task_id, hint=_waf_hint(err))
-    except Exception as e:  # pragma: no cover - 指标不得影响上报主流程
+    except Exception as e:
         log.warning(f"report waf-blocked: task={task_id} metric record failed: {e}")
     log.warning(f"report waf-blocked: task={task_id} count={len(batch)} "
                 f"status={getattr(err, 'status', 418)} "

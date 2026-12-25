@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""新增指标可采集门禁（Issue #5993 C 档）。
-
-规则：本次 diff **新增**的 Prometheus ``Counter`` 必须在某个 ``collect*``
-函数（指标采样入口）里出现，否则注册了却永远没有样本，监控面板静默为空。
-
-``--warn`` 为告警模式（先跑一周再阻断）。
-
-用法：
-    python scripts/check_metric_collectable.py --base origin/dev
-    python scripts/check_metric_collectable.py --base origin/dev --warn
-"""
 from __future__ import annotations
 
 import argparse
@@ -26,7 +14,6 @@ COLLECT_NAME_RE = re.compile(r"^collect", re.IGNORECASE)
 
 
 def added_lines(diff_text: str) -> list[str]:
-    """只取 ``src/`` 下 .py 的新增行（测试/文档里的 Counter 示例不算生产指标）。"""
     lines = []
     current = ""
     for line in (diff_text or "").splitlines():
@@ -48,7 +35,6 @@ def new_counter_names(diff_text: str) -> list[str]:
 
 
 def _collect_blocks(text: str) -> list[str]:
-    """返回所有 ``collect*`` 函数源码块（AST 行号切分，语法错误时降级空）。"""
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -75,7 +61,6 @@ def iter_python_files(root: str | Path):
 
 
 def is_collectable(name: str, sources) -> bool:
-    """name 是否在任一源文件的 collect* 函数里出现（采样样本存在）。"""
     if isinstance(sources, str):
         sources = [sources]
     token_re = re.compile(r"(?<![\w.])" + re.escape(name) + r"(?![\w])")
@@ -106,11 +91,6 @@ def _ref_exists(ref: str) -> bool:
 
 
 def _default_base() -> str:
-    """解析可审计的默认基线（Issue #5993 QA Required），解析不到返回空串。
-
-    禁止静默回退 ``HEAD~1``：那只会审最后一个提交，新增 Counter 若在前面的提交
-    里注册、却没在 collect* 采样，门禁会静默放行。
-    """
     explicit = (os.environ.get("GRAPE_PR_DIFF") or "").strip()
     if explicit:
         return explicit
@@ -150,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
     base = args.base or _default_base()
     try:
         result = collect(base, args.head, args.root)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(f"check-metric-collectable: 无法计算 diff：{e}", file=sys.stderr)
         return 0 if args.warn else 1
     if not result["new_counters"]:

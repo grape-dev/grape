@@ -1,12 +1,3 @@
-"""Issue #5471：外层看门狗总预算 + 进度感知续跑回归。
-
-覆盖 Spec Acceptance Criteria：
-1. 场景 skill 后缀（如 qa-mattpocock）按前缀归一命中长任务档位，不再落到 standard/1800s；
-2. 策略新增 total_budget（有总预算上限，防无限占用槽位）；
-3. 持续进度 → 越过基础 task_timeout 仍续跑不判死；
-4. 真静默达 silent_window → 判静默超时；
-5. 总预算耗尽 → 判超时；超时终态带 phase 与最后进度。
-"""
 import asyncio
 import os
 import sys
@@ -46,7 +37,6 @@ class TestSkillPrefixTier:
         assert (got, src) == ("standard", "default")
 
     def test_qa_suffix_gets_long_budget(self):
-        """qa-mattpocock 修复前落 standard/1800s，修复后 long/3600s + 总预算。"""
         p = tp.resolve_policy({"skill": "qa-mattpocock"}, cfg={}, env={})
         assert p["tier"] == "long"
         assert p["task_timeout"] == 3600.0
@@ -61,7 +51,6 @@ class TestSkillPrefixTier:
         assert p["total_budget_source"] == "task-env"
 
     def test_spec_total_budget_env_name(self):
-        """Spec §四 RUNTIME_TASK_TOTAL_BUDGET 与历史短名等价，任务级优先。"""
         p = tp.resolve_policy(
             {"skill": "qa-mattpocock",
              "env": {"RUNTIME_TASK_TOTAL_BUDGET": "9000"}},
@@ -84,7 +73,6 @@ class TestSkillPrefixTier:
         assert p["total_budget_source"] == "config"
 
     def test_derived_total_budget_hard_cap_4x_base(self):
-        """Spec §四：派生总预算硬顶 4×基准，max 档不得到 8×（2×7200）。"""
         p = tp.resolve_policy({"skill": "unknown-skill", "env": {
             "RUNTIME_TIMEOUT_TIER": "max"}}, cfg={}, env={})
         assert p["task_timeout"] == 7200.0
@@ -128,7 +116,6 @@ class TestDecideTimeoutAction:
         assert d["reason"] == "no_progress_after_budget"
 
     def test_no_progress_after_budget_reachable_when_silent_gt_task(self):
-        """显式把静默窗调到大于 task_timeout 时，第三类原因可达。"""
         d = tp.decide_timeout_action(
             elapsed=2000, task_timeout=1800, total_budget=3600,
             silent_elapsed=2000, silent_window=5000, progress_active=False)
@@ -157,7 +144,6 @@ class TestTimeoutFailurePhase:
         assert "last_step:" in msg
 
     def test_message_carries_real_execution_phase(self):
-        """phase 透出真实执行阶段（而非恒定 timeout），timeout 语义靠签名承载。"""
         msg = tp.build_timeout_failure_message(
             {"skill": "qa-mattpocock"}, 3600, env={},
             phase="tool_use", timeout_reason="timeout_budget_exhausted")
@@ -187,7 +173,6 @@ class TestActivityRegistry:
         assert ckpt_mod.last_activity_age("t-5471-feed") is None
 
     def test_progress_age_prefers_activity_over_file_mtime(self, tmp_path, monkeypatch):
-        """进程内活动登记优先于 checkpoint 文件 mtime（跨进程兜底才用文件）。"""
         from src.domains.runtime.engine.checkpoint import TaskCheckpoint
         tid = "t-5471-priority"
         monkeypatch.setenv("GRAPE_CHECKPOINT_DIR", str(tmp_path))
@@ -195,11 +180,9 @@ class TestActivityRegistry:
         c = TaskCheckpoint(tid, base_dir=str(tmp_path))
         c.feed("tool_use", "run tests")
         c.flush()
-        # 文件 mtime 人为设到很早；活动登记仍在 → 优先返回活动年龄（<1s）
         os.utime(c.path, (0, 0))
         age = ckpt_mod.checkpoint_progress_age(tid)
         assert age is not None and age < 1.0
-        # 清理活动登记后才回退到文件 mtime（此时年龄≈当前 wall-clock）
         ckpt_mod.clear_activity(tid)
         fallback = ckpt_mod.checkpoint_progress_age(tid)
         assert fallback is not None and fallback > 100000
@@ -287,7 +270,6 @@ class TestAwaitExecWithProgress:
 
     @pytest.mark.asyncio
     async def test_exhausted_shared_budget_immediate_timeout(self):
-        """跨 attempt 共享预算扣减为 0 → 不再给新一轮满额预算。"""
         async def _slow():
             await asyncio.sleep(1.0)
             return "done"
@@ -302,25 +284,19 @@ class TestAwaitExecWithProgress:
 
 
 class TestCloudWorkerInnerLimit:
-    """Issue #5471（QA 复审 Required）：cloud_worker 云路径内层改动须有测试触达。
-
-    覆盖 cloud_worker.py 内层 ``_max_exec_seconds`` 由 total_budget 派生（含下限收敛）
-    与云流式事件 ``record_activity`` 进度登记：此前 tests/ 无任何用例触达这两处。
-    """
 
     @pytest.mark.parametrize("policy,base,expected", [
         ({"total_budget": 7200.0}, 3600, 7200),
-        ({"total_budget": 1800.0}, 3600, 3600),   # 低于基础预算 → 抬回基础预算
-        ({"total_budget": None}, 3600, 3600),      # 无总预算 → 基础预算
-        ({"total_budget": "bad"}, 3600, 3600),     # 非法值 → 基础预算
-        (None, 5400, 5400),                        # 策略解析失败 → 基础预算
+        ({"total_budget": 1800.0}, 3600, 3600),
+        ({"total_budget": None}, 3600, 3600),
+        ({"total_budget": "bad"}, 3600, 3600),
+        (None, 5400, 5400),
     ])
     def test_max_exec_seconds_derives_from_total_budget(self, policy, base, expected):
         from src.domains.runtime.engine.cloud_worker import _resolve_max_exec_seconds
         assert _resolve_max_exec_seconds(policy, base) == expected
 
     def test_cloud_execute_task_wires_total_budget_and_activity(self):
-        """_cloud_execute_task 必须用 total_budget 派生内层上限并登记流式进度。"""
         import inspect
         from src.domains.runtime.engine import cloud_worker as cw
 
@@ -330,5 +306,4 @@ class TestCloudWorkerInnerLimit:
         assert ("from src.domains.runtime.engine.checkpoint import "
                 "record_activity as _record_activity") in src
         assert '_record_activity(tid, phase=str(evt_type or ""))' in src
-        # 回归：内层不得再用基础 task_timeout 直接作云沙箱硬上限
         assert "max_exec_seconds=_task_timeout" not in src

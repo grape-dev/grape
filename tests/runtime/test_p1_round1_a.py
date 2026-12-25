@@ -1,9 +1,3 @@
-"""P1 Round1 A（2026-12-19）：observed 作用域、bind/terminal/cleanup provider 作用域、
-register anchor 净化、member provider-report 只报模板。
-
-全部使用真实测试库行；不 monkeypatch 读取函数（provider-report 仅把 mgmt domain
-cursor 映射到同一 session 库）。
-"""
 import contextlib
 import json
 
@@ -112,9 +106,6 @@ def test_observed_existing_row_task_relink_denied(client):
     assert row[1] == "p1a-other"
 
 
-# ---------------------------------------------------------------------------
-# bind / terminal / cleanup provider scope
-# ---------------------------------------------------------------------------
 
 def test_bind_and_terminal_provider_scoped():
     with db_registry.cursor_for("runtime", write=True) as c:
@@ -164,9 +155,6 @@ def test_cleanup_rejects_foreign_sandbox():
             c.execute("DELETE FROM grape_t_sandbox_worker_job_events WHERE job_id=?", (job,))
 
 
-# ---------------------------------------------------------------------------
-# register anchor / member report
-# ---------------------------------------------------------------------------
 
 def test_register_anchor_uses_sanitized_provider(monkeypatch):
     import src.domains.mgmt.public as mg

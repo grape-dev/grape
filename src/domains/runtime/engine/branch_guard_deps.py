@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import importlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+
+WINDOWSAPPS_PATH_RE = re.compile(r"windowsapps", re.IGNORECASE)
+INTERPRETER_PROBE_TIMEOUT_ENV = "GRAPE_INTERPRETER_PROBE_TIMEOUT_SECONDS"
+LOCK_PROBE_TTL_ENV = "GRAPE_LOCK_PROBE_TTL_SECONDS"
+GUARD_DEP_UNAVAILABLE_REASON = "guard_dependency_unavailable"
+
+
+def _debug(debug, message: str) -> None:
+    if debug is not None:
+        try:
+            debug(message)
+        except Exception:
+            return
+
+
+def classify_branch_strength(ref) -> str:
+    _r = str(ref or "").strip().lower()
+    if _r in ("main", "master", "dev", "develop", "development") or _r.endswith("_baseline"):
+        return "baseline"
+    if _r.startswith(("release/", "hotfix/", "weekly-", "arch-weekly-")):
+        return "baseline"
+    return "dev"
+
+
+def windowsapps_shim(path: str) -> bool:
+    return bool(path) and bool(
+        WINDOWSAPPS_PATH_RE.search(str(path).replace("\\", "/")))
+
+
+def is_windows_runtime() -> bool:
+    if (os.environ.get("OS") or "").strip() == "Windows_NT":
+        return True
+    return sys.platform.startswith("win")
+
+
+def interpreter_probe_timeout() -> "float | None":
+    raw = (os.environ.get(INTERPRETER_PROBE_TIMEOUT_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def lock_probe_ttl() -> "int | None":
+    raw = (os.environ.get(LOCK_PROBE_TTL_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _lock_probe_call_kwargs(holder: str) -> dict:
+    ttl = lock_probe_ttl()
+    kwargs = {"holder": holder}
+    if ttl is not None:
+        kwargs["ttl"] = ttl
+    return kwargs
+
+
+def _unique_probe_identity(prefix: str) -> tuple:
+    token = uuid.uuid4().hex
+    return f"{prefix}-{token}", f"{prefix}:{token}"
+
+
+def interpreter_usable(path: str, args=(), debug=None) -> bool:
+    if not path or windowsapps_shim(path):
+        return False
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        return False
+    kwargs = {"capture_output": True, "text": True}
+    timeout = interpreter_probe_timeout()
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    try:
+        r = subprocess.run([path, *args, "--version"], **kwargs)
+    except Exception as e:
+        _debug(debug,
+               f"branch guard interpreter probe failed candidate={path} "
+               f"args={list(args)} exception={e.__class__.__name__}: {e}")
+        return False
+    output = ((r.stdout or "") + (r.stderr or "")).strip()
+    return r.returncode == 0 and bool(output)
+
+
+def interpreter_candidates(hook_root: str) -> list:
+    candidates = []
+    grape_py = (os.environ.get("GRAPE_PYTHON") or "").strip()
+    if grape_py:
+        candidates.append((grape_py, ()))
+    venv = (os.environ.get("VIRTUAL_ENV") or "").strip()
+    if venv:
+        candidates.append((os.path.join(venv, "bin", "python3"), ()))
+    candidates.append((os.path.join(hook_root, ".venv", "bin", "python3"), ()))
+    if is_windows_runtime():
+        py = shutil.which("py")
+        if py:
+            candidates.append((py, ("-3",)))
+    for name in ("python3", "python"):
+        resolved = shutil.which(name)
+        if resolved:
+            candidates.append((resolved, ()))
+    return candidates
+
+
+def resolve_hook_interpreter(hook_root: str, debug=None) -> str:
+    candidates = interpreter_candidates(hook_root)
+    for path, args in candidates:
+        if interpreter_usable(path, args, debug=debug):
+            return path
+    _debug(debug, "branch guard no usable interpreter; candidates="
+           + ", ".join(f"{p}:{list(a)}" for p, a in candidates))
+    return ""
+
+
+def missing_hook_deps(hook_dep_modules, debug=None) -> list:
+    missing = []
+    for name in hook_dep_modules:
+        try:
+            importlib.import_module(name)
+        except Exception as e:
+            missing.append(name)
+            _debug(debug,
+                   f"branch guard dependency import failed: {name} "
+                   f"({e.__class__.__name__}: {e})")
+    return missing
+
+
+def distributed_locks_queryable(debug=None) -> bool:
+    probe_key, holder = _unique_probe_identity("branch-guard-dep-probe")
+    try:
+        probe_lock = importlib.import_module("src.kernel.lock")
+        acquired = probe_lock.acquire_lock(
+            probe_key, **_lock_probe_call_kwargs(holder))
+    except Exception as e:
+        _debug(debug,
+               f"branch guard distributed_locks probe failed key={probe_key} "
+               f"({e.__class__.__name__}: {e})")
+        return False
+    if not acquired:
+        _debug(debug,
+               f"branch guard distributed_locks probe rejected key={probe_key} "
+               f"holder={holder} (lock busy or unavailable)")
+        return False
+    try:
+        probe_lock.release_lock(probe_key, holder=holder)
+    except Exception as e:
+        _debug(debug,
+               f"branch guard distributed_locks probe release failed "
+               f"key={probe_key} ({e.__class__.__name__}: {e})")
+        return False
+    return True
+
+
+def probe_distributed_locks_table(c) -> bool:
+    from src.kernel.session_manager import _is_mysql_backend
+    if _is_mysql_backend():
+        row = c.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema=DATABASE() AND table_name='distributed_locks'"
+        ).fetchone()
+    else:
+        row = c.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name='distributed_locks'"
+        ).fetchone()
+    return bool(row)
+
+
+def distributed_locks_table_missing(is_missing_schema, debug=None) -> bool:
+    try:
+        from src.kernel import session_manager as _sm
+        with _sm.db_lock:
+            c = _sm.db.cursor()
+            return not probe_distributed_locks_table(c)
+    except Exception as e:
+        if is_missing_schema(e):
+            _debug(debug,
+                   f"branch guard distributed_locks table missing "
+                   f"({e.__class__.__name__}: {e})")
+            return True
+        _debug(debug,
+               f"branch guard distributed_locks table probe failed non-schema "
+               f"({e.__class__.__name__}: {e})")
+        return False
+
+
+def distributed_locks_store_readonly(is_readonly, is_degraded, debug=None) -> bool:
+    key, holder = _unique_probe_identity("branch-guard-dep-probe-ro")
+    try:
+        probe_lock = importlib.import_module("src.kernel.lock")
+        acquired = probe_lock.acquire_lock(key, **_lock_probe_call_kwargs(holder))
+    except Exception as e:
+        _debug(debug,
+               f"branch guard readonly probe acquire failed key={key} "
+               f"({e.__class__.__name__}: {e})")
+        return bool(is_readonly(e) or is_degraded())
+    if not acquired:
+        _debug(debug,
+               f"branch guard readonly probe rejected key={key} "
+               f"holder={holder} (lock busy or unavailable)")
+        return False
+    try:
+        probe_lock.release_lock(key, holder=holder)
+    except Exception as e:
+        _debug(debug,
+               f"branch guard readonly probe release failed key={key} "
+               f"({e.__class__.__name__}: {e})")
+        return bool(is_readonly(e) or is_degraded())
+    return False
+
+
+def guard_port_binding_status(debug=None) -> dict:
+    try:
+        from src.api.contracts_wiring import guard_pipeline_binding_status
+    except (ImportError, AttributeError) as e:
+        _debug(debug,
+               f"branch guard port status helper unavailable "
+               f"({e.__class__.__name__}: {e})")
+    else:
+        try:
+            return guard_pipeline_binding_status()
+        except Exception as e:
+            _debug(debug,
+                   f"branch guard port status probe failed "
+                   f"({e.__class__.__name__}: {e})")
+            return {"pipeline_bound": False, "tokens_bound": False,
+                    "missing_ports": ["pipeline", "tokens"]}
+    try:
+        from src.kernel.ports import pipeline, tokens
+        from src.api import contracts_wiring as _cw
+        ports = getattr(_cw, "_PORTS", {})
+        missing = [name for name, port in ports.items() if not port.is_bound()]
+        return {"pipeline_bound": pipeline.is_bound(),
+                "tokens_bound": tokens.is_bound(),
+                "missing_ports": missing}
+    except Exception as e:
+        _debug(debug,
+               f"branch guard port status probe failed "
+               f"({e.__class__.__name__}: {e})")
+        return {"pipeline_bound": False, "tokens_bound": False,
+                "missing_ports": ["pipeline", "tokens"]}
+
+
+def precheck_guard_deps(missing_deps_fn, queryable_fn, port_status_fn) -> dict:
+    missing_modules = list(missing_deps_fn() or [])
+    problems = list(missing_modules)
+    if not (queryable_fn() if callable(queryable_fn) else queryable_fn):
+        problems.append("distributed_locks")
+    status = port_status_fn()
+    missing_ports = list(status.get("missing_ports") or [])
+    if (not status.get("pipeline_bound") or not status.get("tokens_bound")
+            or missing_ports):
+        problems.append("kernel_ports")
+    return {"ok": not problems, "problems": problems,
+            "missing_modules": missing_modules, "missing_ports": missing_ports}
+
+
+def ensure_local_guard_tables(debug=None) -> bool:
+    try:
+        repair_lock = importlib.import_module("src.kernel.lock")
+        repair_lock.cleanup_expired_locks()
+        return True
+    except Exception as e:
+        _debug(debug,
+               f"branch guard local table repair failed "
+               f"({e.__class__.__name__}: {e})")
+        return False
+
+
+def repair_and_recheck_guard_deps(precheck_fn, ensure_tables_fn,
+                                  ensure_ports_fn) -> dict:
+    first = precheck_fn()
+    if first.get("ok"):
+        return {"ok": True, "problems": [], "missing_modules": [],
+                "missing_ports": [], "repaired": []}
+    problems = list(first.get("problems") or [])
+    repaired = []
+    if "distributed_locks" in problems and ensure_tables_fn():
+        repaired.append("distributed_locks")
+    if "kernel_ports" in problems and ensure_ports_fn():
+        repaired.append("kernel_ports")
+    second = precheck_fn()
+    return {"ok": bool(second.get("ok")),
+            "problems": list(second.get("problems") or []),
+            "missing_modules": list(second.get("missing_modules") or []),
+            "missing_ports": list(second.get("missing_ports") or []),
+            "repaired": repaired}

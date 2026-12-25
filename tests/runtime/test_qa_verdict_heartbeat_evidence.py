@@ -1,13 +1,3 @@
-"""QA 派发门禁的证据口径：只认终态事件 + 结构化 verdict。
-
-devbox 全链实测（R8 轮）重复派发 coding：最新 QA 事件是被静默超时回收的 failed
-事件，它的 result 是 worker 进度快照/心跳文本，门禁按 status→fail 把它当成审查
-结论，于是同一个 PR 又派发一次 coding 整改。这里覆盖三条证据边界：
-
-- failed（心跳文本）盖住了历史 succeeded 结论 → 不得重复派发；
-- 运行中事件（进度文本）同样不能当结论；
-- completed + 结构化 verdict=fail 仍按真实审查失败派发（正常路径零回归）。
-"""
 from src.domains.runtime.event_store import append_event, update_event_complete
 from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY
 

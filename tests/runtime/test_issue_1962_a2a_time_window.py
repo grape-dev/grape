@@ -1,11 +1,3 @@
-"""Issue #1962：a2a_dispatch_guard 时间口径修正与补发自排除通道测试。
-
-覆盖验收标准：
-- mysql / sqlite 双后端时区：MySQL CST 墙钟按 +08 解释转 UTC，SQLite 视为 UTC；
-- Issue #4553：completed a2a_event 终态不再被时间窗拦截（直接放行）；
-- 手动 a2a-redo 自排除源事件（exclude_event_seq），异源仍拦；下游 running 保护仍在；
-- storm event_skipped 120s / 600s 两档计数与真实时间一致。
-"""
 import asyncio
 from datetime import datetime, timezone
 
@@ -174,7 +166,6 @@ class TestRedoSelfExclude:
 
 
 class TestAppendGuardedExclude:
-    """QA 阻断项回归：原子复查（append_guarded_a2a_event）必须透传 exclude_seq。"""
 
     def setup_method(self):
         _clean()
@@ -205,7 +196,6 @@ class TestAppendGuardedExclude:
 
 
 class TestRedoEndToEnd:
-    """同 Issue 同 agent 手动补发端到端放行（排除源事件），且下游 running 保护仍在。"""
 
     def setup_method(self):
         _clean()

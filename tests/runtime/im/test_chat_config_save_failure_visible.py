@@ -1,14 +1,3 @@
-"""IM 渠道保存失败必须可见（2026-11-18）。
-
-背景：`PUT /api/chat/config` 的安装表写入原先 `try/except → log.warning`，接口照样 200。
-渠道表缺失 / 库路径错那阵子，页面提示“配置已更新”、徽标永远“未连接”，
-用户无从判断配置到底有没有生效（本机静默失败数天）。
-
-锁三件事：
-  1. sync_installation 返回 False（写入未命中）→ 502 + 明确 message；
-  2. sync_installation 抛异常 → 502（不是 200）；
-  3. 解绑时 revoke_installation 未命中 → 502（否则用户以为解绑了，引擎还在连）。
-"""
 import uuid
 
 import pytest
@@ -112,7 +101,6 @@ def test_unbind_returns_502_when_revoke_misses(_client):
 
 
 def test_save_still_200_on_success(_client):
-    """反向锁：写入成功时仍 200，别把正常保存也变成 502。"""
     r = _client.put("/api/chat/config", json={"im": {
         "provider": "wecom", "app_id": _uid(), "app_secret": "sec"}})
     assert r.status_code == 200, r.text

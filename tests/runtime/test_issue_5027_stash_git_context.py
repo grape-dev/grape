@@ -1,13 +1,3 @@
-"""Issue #5027：共享 worktree 中 `grape git stash` 记录不可见/可被串台取走。
-
-覆盖：
-- Git 上下文单一出口：`resolve_git_context` 对同一工作区给出唯一
-  `refs/stash` 落点，push/list/show/pop 同源。
-- 多 worktree 共享 `refs/stash` → 迁移到会话独立 gitdir 隔离（对象仍共享），
-  push→list→show→pop 可见且可恢复，他工作区看不到本条记录。
-- stash 元数据不可写 → fail-closed：保持工作区原样、不禁用 git 写、给出
-  `git diff` 存补丁的降级路径，不出现「先清空再失败」。
-"""
 import os
 import subprocess
 
@@ -51,7 +41,6 @@ class TestGitContext:
         assert ctx["mode"] in ("linked", "native")
         assert ctx["gitdir"] and ctx["common_dir"]
         assert ctx["stash_ref"]
-        # 单 worktree 场景 stash 落在共享 common，没有其它工作区可串台
         assert ctx["stash_shared"] is True
         assert ctx["stash_writable"] is True
         assert ctx["other_worktrees"] == []
@@ -67,7 +56,6 @@ class TestSharedStashIsolation:
     def _make_two_worktrees(self, repo):
         wt1 = repogit.ensure_issue_worktree("gitcode:owner/repo", "coding", "5001")
         assert wt1
-        # 第二个工作区创建后即与 wt1 共享 common；建树时会先行隔离自身
         wt2 = repogit.ensure_issue_worktree("gitcode:owner/repo", "coding", "5002")
         assert wt2
         _git(["config", "user.email", "agent@example.com"], wt1)
@@ -78,7 +66,6 @@ class TestSharedStashIsolation:
 
     def test_shared_stash_relocates_and_roundtrips(self, repo):
         wt1, wt2 = self._make_two_worktrees(repo)
-        # wt1 仍是共享 gitdir（native），此时 stash 与其它工作区串台
         before = repogit.resolve_git_context(wt1)
         assert before["stash_shared"] is True
         assert before["other_worktrees"], "第二个工作区应被识别为共享方"
@@ -92,7 +79,6 @@ class TestSharedStashIsolation:
         with open(os.path.join(wt1, ".git"), encoding="utf-8") as f:
             assert session in f.read()
 
-        # 迁移后 stash 上下文唯一且在本工作区（不再共享 common）
         after = repogit.resolve_git_context(wt1)
         assert after["stash_shared"] is False
         assert after["stash_writable"] is True
@@ -109,7 +95,6 @@ class TestSharedStashIsolation:
         shown = _git(["stash", "show", "-p"], wt1)
         assert shown.returncode == 0, shown.stderr
         assert "wip-5027" in shown.stdout
-        # 其它工作区看不到本次记录（不串台）
         other = _git(["stash", "list"], wt2)
         assert other.returncode == 0, other.stderr
         assert "wip-5027" not in other.stdout
@@ -145,7 +130,6 @@ class TestStashFailClosed:
         assert status["writable"] is True
         assert status.get("stash_disabled") is True
         assert "git diff" in status.get("hint", "")
-        # fail-closed：不清空工作区、不迁移
         with open(os.path.join(worktree, "keep.txt"), encoding="utf-8") as f:
             assert f.read() == "do-not-lose"
         assert not os.path.isdir(os.path.join(worktree, repogit._SESSION_GITDIR_NAME))

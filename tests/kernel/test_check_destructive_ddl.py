@@ -1,8 +1,3 @@
-"""Issue #536 S5：危险 DDL CI 卡点（scripts/check-destructive-ddl.py）单测。
-
-验证行级判定规则：新增 DROP/RENAME/MODIFY COLUMN 必须在 _destructive_ddl(...)
-调用行或 cleanup 声明块内，否则 FAIL。
-"""
 import importlib.util
 import os
 
@@ -39,7 +34,6 @@ class TestLineClassification:
 
 class TestMainVerdict:
     def test_current_diff_passes(self, capsys):
-        """对本仓库真实基线（upstream）diff 的判定必须 PASS——覆盖多行调用/docstring/探测行。"""
         rc = cdd.main(["check-destructive-ddl", cdd._detect_base()])
         out = capsys.readouterr().out
         assert rc == 0
@@ -64,7 +58,6 @@ class TestMainVerdict:
 
 
 class TestClassifierFalsePositives:
-    """状态机分类器：真实仓库 diff 里出现过的三类非违规形态。"""
 
     def test_multiline_collected_call_passes(self):
         added = [
@@ -112,10 +105,8 @@ class TestClassifierFalsePositives:
         ]
         assert len(cdd._classify_added_lines(added)) == 1
 class TestBaseResolution:
-    """QA-Impt：base 解析优先级 + 不可解析时 fail-closed（退出码 2）。"""
 
     def test_detect_base_env_override(self, monkeypatch):
-        """CI 环境变量（目标分支）优先于 upstream/main。"""
         monkeypatch.setenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "dev-branch")
         assert cdd._detect_base() == "dev-branch"
         monkeypatch.delenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME")
@@ -124,14 +115,12 @@ class TestBaseResolution:
         monkeypatch.delenv("GRAPE_WORK_BRANCH")
 
     def test_unresolvable_base_fails_closed(self, capsys):
-        """base 不可解析（origin 与本地均不存在）→ FAIL（退出码 2），不做 fail-open。"""
         rc = cdd.main(["check-destructive-ddl", "no-such-base-xyz-536"])
         out = capsys.readouterr().out
         assert rc == 2
         assert "FAIL" in out and "base" in out
 
     def test_explicit_base_wins_over_env(self, monkeypatch, capsys):
-        """显式命令行 base 优先于环境变量（CI 显式传目标分支）。"""
         monkeypatch.setenv("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "some-other-branch")
         rc = cdd.main(["check-destructive-ddl", "no-such-base-xyz-536"])
         out = capsys.readouterr().out
@@ -140,7 +129,6 @@ class TestBaseResolution:
 
 
 class TestTableLevelDdl:
-    """G-1：表级破坏性 DDL 与列级同等对待（否则重建迁移可回退成裸 DDL 而 CI 全绿）。"""
 
     def test_bare_drop_table_is_destructive(self):
         assert cdd._classify_added_lines(['c.execute("DROP TABLE user_credentials")'])

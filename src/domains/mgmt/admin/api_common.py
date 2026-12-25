@@ -1,4 +1,3 @@
-"""管理面平台对象 API 的公共依赖：鉴权、UoW 写、错误口径、请求体。"""
 from __future__ import annotations
 
 from src.kernel.config import log
@@ -20,11 +19,6 @@ class ChannelCredentialsBody(BaseModel):
 
 
 def load_field_docs(config_file: str) -> dict:
-    """读配置文件的 `_fields` 文档键（字段说明的**单一来源**）。
-
-    前端每个配置项的 "?" 文案由此透传：新增平台/字段时文案跟着配置走，
-    不会出现"页面写死说明、配置早已改"的漂移。读不到返回空（前端回落 i18n）。
-    """
     import json
     import os
 
@@ -41,7 +35,6 @@ def load_field_docs(config_file: str) -> dict:
 
 
 def not_found(resource: str, ident: str) -> HTTPException:
-    """统一 404 口径：带 code/resource/id，绝不返回空对象。"""
     return HTTPException(status_code=404, detail={"code": "NOT_FOUND", "resource": resource, "id": ident})
 
 
@@ -56,7 +49,6 @@ def table_not_ready() -> HTTPException:
 
 
 def uow_write(fn):
-    """统一写入：uow + bump epoch + 失效缓存。"""
     from src.kernel.persistence.uow import uow
     from src.domains.platform.public import bump_epoch
 
@@ -70,7 +62,6 @@ def uow_write(fn):
         invalidate_provider_cache()
         invalidate_platform_card_cache()
     except Exception as e:
-        # 缓存失效失败不影响本次保存结果，只影响下一次读取的新鲜度
         log.debug(f"admin api_common: cache invalidate failed: {e}")
 
 

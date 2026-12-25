@@ -14,28 +14,16 @@ from src.domains.runtime.engine.liveness import EFFECTIVE_PROGRESS_EVENT_TYPES
 
 log = logging.getLogger("devops-bot")
 
-#: 默认落盘间隔（秒）——超时被杀前至少有一个可用快照的粒度
 DEFAULT_FLUSH_INTERVAL = 60.0
 
-#: Issue #5471：进程内任务活跃度登记（task_id → 最近一次流式事件/心跳的 monotonic 时间）。
-#: 外层看门狗分段等待时据此判断「是否有持续进度」，避免只读 60s 落盘粒度的快照文件
-#: 而误判静默。与任务执行在同一个 worker 进程/事件循环，无需跨进程。
 _ACTIVITY_TS: Dict[str, float] = {}
-#: Issue #5471（QA 复审 Judgment）：任务最近一次流式事件类型 = 真实执行阶段。
-#: 超时终态此前恒写 phase=timeout，看不出卡在哪个阶段；这里记录 step_start /
-#: tool_use / text 等事件类型，作为 phase 透出（timeout 语义另由 timeout_reason 承载）。
 _ACTIVITY_PHASE: Dict[str, str] = {}
-#: Issue #6445：任务已完成 tool 调用数（provider 空响应/失败前登记）。续跑时随
-#: progress_snapshot 透出，避免整单失败把已完成的工具工作一并丢弃。
-#: 值带执行代次（task + 尝试序号）：登记与读取只在同代次内可见，回队后的新 attempt
-#: 在尚未产生 tool 调用时不会被上一轮的落盘计数回填成本轮进度。
 _ACTIVITY_TOOL_COUNT: Dict[str, Tuple[int, int]] = {}
 _EFFECTIVE_PROGRESS_TS: Dict[str, float] = {}
 _ACTIVITY_LOCK = threading.Lock()
 
 
 def _attempt_of(value) -> int:
-    """归一尝试序号（``agent_tasks.attempts``）；无法解析按 0。"""
     try:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
@@ -103,12 +91,6 @@ def clear_activity(task_id: str) -> None:
 
 
 def record_tool_progress(task_id: str, tool_count: int, attempt: int = 0) -> None:
-    """登记任务本轮已完成的 tool 调用数（Issue #6445）。
-
-    provider 返回空内容时整轮失败，但先前 tool 调用已产生副作用；这里把计数留在
-    进程内活跃度表，flush 时并入 progress_snapshot，续跑上下文据此保留完成工作。
-    ``attempt`` 为该计数所属的执行代次；跨代次不继承。
-    """
     tid = str(task_id or "")
     if not tid:
         return
@@ -121,11 +103,6 @@ def record_tool_progress(task_id: str, tool_count: int, attempt: int = 0) -> Non
 
 
 def clear_tool_progress(task_id: str) -> None:
-    """清除本进程的任务 tool 进度登记（新 attempt 认领时调用）。
-
-    认领点在服务端进程，执行计数登记在 worker 进程，本函数只清调用进程可见的登记；
-    跨进程/重派场景的不继承由 ``attempt`` 代次比对承担，不依赖本函数。
-    """
     tid = str(task_id or "")
     if not tid:
         return
@@ -134,15 +111,6 @@ def clear_tool_progress(task_id: str) -> None:
 
 
 def last_tool_count(task_id: str, attempt: Optional[int] = None) -> int:
-    """任务本轮已完成 tool 调用数（进程内登记优先，回退落盘快照）。
-
-    跨进程/重派场景（失败上报在服务端进程、执行在原 worker）进程内登记不可见，
-    回读 checkpoint 文件 ``progress_snapshot.tool_count``，续跑时仍能保留完成工作。
-    进程内登记为 0 是「本轮没有已完成 tool 调用」，不得回读落盘快照——那份快照可能是
-    上一轮留下的计数，回读会把旧进度当成本轮工作。
-    ``attempt`` 给出时按代次隔离：登记值只在其登记代次内可见；落盘快照只在
-    快照代次与该 attempt 一致时才回退。未登记/代次不符/文件缺失/损坏 → 0。
-    """
     tid = str(task_id or "")
     if not tid:
         return 0
@@ -184,10 +152,8 @@ def checkpoint_progress_age(task_id: str, now: Optional[float] = None) -> Option
         return None
     return max(0.0, time.time() - mtime)
 
-#: 内存保留的最近事件条数（快照里只带尾部摘要）
 DEFAULT_TAIL = 40
 
-#: 单条事件文本截断长度（防单条超大 payload 撑爆快照）
 _EVENT_TEXT_MAX = 400
 
 _SAFE_ID = re.compile(r"[^A-Za-z0-9._-]")
@@ -303,8 +269,6 @@ def record_handoff(task_id: str, *, source_task_id: str = "", source_session_id:
         "snapshot_path": path,
     }
     try:
-        # 读旧快照 → 合并 handoff → 原子替换：整体持锁，避免与旧实例 flush 并发时
-        # 丢失对方已写入的字段/交接（Issue #5273 QA 复审）。
         with _PathWriteLock(path):
             payload: Dict[str, Any] = _read_json_locked(path) or {}
             payload.setdefault("task_id", str(task_id or ""))
@@ -355,15 +319,8 @@ class TaskCheckpoint:
         self._events: Deque[Dict[str, Any]] = deque(maxlen=max(1, int(tail)))
         self._event_count = 0
         self._last_flush = 0.0
-        # Issue #5165：可续跑工作快照（worktree diff / todo / 最后步骤）提供者。
-        # 由调用方注入（知道 cwd 与任务上下文），flush 时尽力采集并入快照。
         self._snapshot_provider = None
-        # Issue #5165 复审：executor 在 done 事件里已产出权威 progress_snapshot
-        # （含真实 step/tool 计数），调用方 record 后优先使用，避免再采样一次；
-        # 读侧（resume_context）与写侧共用同一份快照。
         self._latest_snapshot: Optional[Dict[str, Any]] = None
-        # Issue #5273：显式 scratch 交接元数据（接管/重派方在终止旧实例时登记）。
-        # 初始化即读取已有文件，避免新实例首次 flush 覆盖掉交接记录。
         self._handoff: Optional[Dict[str, Any]] = load_handoff(self.task_id, base_dir)
 
     def set_handoff(self, handoff: Optional[Dict[str, Any]]) -> None:
@@ -383,15 +340,8 @@ class TaskCheckpoint:
         self._snapshot_provider = provider if callable(provider) else None
 
     def record_snapshot(self, snapshot: Any) -> None:
-        """登记 executor/上层产出的权威工作快照（dict 才生效）。
-
-        executor 快照只含本 attempt 的计数；代次一律归一为本检查点代次，tool 计数
-        按该代次登记，回队后的新 attempt 不会读到上一轮的计数。
-        """
         if isinstance(snapshot, dict) and snapshot:
             snap = dict(snapshot)
-            # 代次以本检查点为准：executor 产出的快照只有本 attempt 的计数，
-            # 缺省或外来代次都归一成本实例的代次，回队后的新实例据此隔离。
             snap["attempt"] = self.attempt
             self._latest_snapshot = snap
             if "tool_count" in snap:
@@ -416,13 +366,10 @@ class TaskCheckpoint:
                         snap.setdefault(k, v)
             except Exception as e:
                 log.debug(f"checkpoint: snapshot provider skipped: {e}")
-        # Issue #5471：快照带上真实执行阶段（最近事件类型），供超时终态归因。
         if not snap.get("phase"):
             _ph = last_activity_phase(self.task_id)
             if _ph:
                 snap["phase"] = _ph
-        # Issue #6445：快照缺失 tool_count 时从同代次的活跃度登记补齐，续跑时保留
-        # 已完成工作。只看本检查点代次的登记——上一轮的落盘快照不是本轮进度。
         if not snap.get("tool_count"):
             _tc = last_tool_count(self.task_id, attempt=self.attempt)
             if _tc:
@@ -435,8 +382,6 @@ class TaskCheckpoint:
     def feed(self, evt_type: str, data: Any) -> None:
         self._events.append({"type": str(evt_type or ""), "text": _clip(data)})
         self._event_count += 1
-        # Issue #5471：同步登记进程内活跃度与真实执行阶段，供外层看门狗分段等待
-        # 判断非静默，并在超时终态透出 phase。
         record_activity(self.task_id, phase=str(evt_type or ""))
         if time.monotonic() - self._last_flush >= self.interval:
             self.flush()
@@ -453,10 +398,6 @@ class TaskCheckpoint:
             _snap = self._collect_snapshot()
             if _snap:
                 payload["progress_snapshot"] = _snap
-            # Issue #5273：旧实例在被终止前构造的 TaskCheckpoint 内存里没有 handoff；
-            # 它随后的 flush 不能重建 payload 抹掉 terminate 已落盘的交接 → 磁盘有则继承。
-            # QA 复审：读取旧快照与写回必须同锁完成，否则读/写之间 record_handoff 落盘的
-            # 交接仍会被无 handoff 的 payload 覆盖。
             with _PathWriteLock(self.path):
                 _handoff = self._handoff
                 if not _handoff:
@@ -508,8 +449,6 @@ class TaskCheckpoint:
         for i, e in enumerate(events, 1):
             lines.append(f"{i}. [{e.get('type') or 'event'}] {e.get('text') or ''}")
         tail_txt = "\n".join(lines)
-        # Issue #5165 AC5：续跑上下文必须带上工作快照（worktree diff / todo / 最后步骤），
-        # 否则仅回放事件文本、上一轮已完成的文件改动与待办会丢失。
         snap_txt = ""
         try:
             from src.domains.runtime.engine.timeout_policy import (
@@ -518,8 +457,6 @@ class TaskCheckpoint:
         except Exception:
             snap_txt = ""
         _snap_block = f"\n{snap_txt}\n" if snap_txt else ""
-        # Issue #5273：显式 scratch 交接块——告知新实例旧实例已被接管/重派终止，
-        # 快照路径与交接来源可复盘，必须显式读取而非假定旧实现仍在 worktree。
         _handoff_block = ""
         _hb = data.get("handoff")
         if isinstance(_hb, dict) and _hb:
@@ -548,8 +485,6 @@ class TaskCheckpoint:
 
 def inject_resume(task: Dict[str, Any], env: Dict[str, str], prompt: str,
                   ckpt: "TaskCheckpoint") -> Tuple[str, bool]:
-        # Issue #5273：显式 scratch 交接优先于「同 worker 重试」判据——
-        # 接管/重派路径不经过 _grape_resume_attempt，仍必须显式读取旧实例快照。
     try:
         handoff = ckpt.handoff or ckpt.refresh_handoff()
         if int(task.get("_grape_resume_attempt") or 0) < 2 and not handoff:

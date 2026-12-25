@@ -1,7 +1,7 @@
 import shutil
 import subprocess
 
-from src.kernel.cli_version import (GRAPE_CLI_ISSUE_ID_INTERCEPT_VERSION,  # noqa: F401  供测试/调用方 monkeypatch
+from src.kernel.cli_version import (GRAPE_CLI_ISSUE_ID_INTERCEPT_VERSION,
                              GRAPE_CLI_MIN_VERSION, format_version, intercept_floor,
                              parse_version, version_below)
 

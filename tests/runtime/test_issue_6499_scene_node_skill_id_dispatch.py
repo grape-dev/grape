@@ -1,28 +1,18 @@
-# -*- coding: utf-8 -*-
-"""Issue #6499：派发不得丢掉场景节点上的显式 skill_id。
-
-判官（scene_skill_scope.evaluate）只对显式 skill_id 放行个人档技能，
-按名字引用一律拒。智能推荐完成后的 VOD 重派与 run_pipeline 的 plugin
-fallback 若只按名解析，节点绑定个人档技能的单会被判成「按名引用个人档」
-而 fail-fast（skill_resolve_failed），任务根本建不出来。
-
-两条路径都必须把节点 skill_id 原样带给派发解析；节点无 id 时才按名降级。
-"""
 import ast
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
+import pytest
 
-import src.domains.runtime.event_store as event_store  # noqa: E402
-import src.domains.runtime.issues_center as issues_center  # noqa: E402
-import src.domains.mgmt.pipeline_config as pipeline_config  # noqa: E402
-import src.api.session_store as session_store  # noqa: E402
-import src.domains.mgmt.public as mgmt_public  # noqa: E402
-import src.domains.runtime.engine.engine_select as engine_select  # noqa: E402
-import src.domains.runtime.pipeline.event_pipeline as ep  # noqa: E402
+import src.domains.runtime.event_store as event_store
+import src.domains.runtime.issues_center as issues_center
+import src.domains.mgmt.pipeline_config as pipeline_config
+import src.api.session_store as session_store
+import src.domains.mgmt.public as mgmt_public
+import src.domains.runtime.engine.engine_select as engine_select
+import src.domains.runtime.pipeline.event_pipeline as ep
 
 SCENE = "5f8b8cd4-7c81-404d-a5f9-4bf4f8ae47f9"
 REPO = "gitcode:acme/demo"
@@ -31,7 +21,6 @@ SKILL = "vod-issue"
 
 @pytest.fixture
 def stubs(monkeypatch):
-    """把重派的外部依赖全部打桩，只留技能解析口径可控。"""
     cap = {"dispatch_calls": [], "enqueued": None}
 
     monkeypatch.setattr(event_store, "append_event", lambda **kw: 424242)
@@ -39,7 +28,6 @@ def stubs(monkeypatch):
     monkeypatch.setattr(engine_select, "engine_name", lambda *a, **kw: "opencode")
     monkeypatch.setattr(session_store, "get_issue_scene",
                         lambda *a, **kw: (SCENE, 107))
-    # 重派按场景入口角色取节点技能（Issue #7382），入口节点须指向本用例的技能。
     monkeypatch.setattr(pipeline_config, "get_pipeline_config",
                         lambda *a, **kw: {"nodes": [
                             {"id": "vod", "tag": "vod", "skill": SKILL}]})
@@ -82,7 +70,6 @@ def _run_redispatch(monkeypatch, cap, node_sid, sid, name, path, source):
 
 
 def test_redispatch_carries_node_skill_id(monkeypatch, stubs):
-    """节点带 id：解析拿到的第二参就是节点 id，入队也用它。"""
     _run_redispatch(monkeypatch, stubs, node_sid=5047, sid=5047,
                     name=SKILL, path=SKILL, source="skill_id")
 
@@ -94,7 +81,6 @@ def test_redispatch_carries_node_skill_id(monkeypatch, stubs):
 
 
 def test_redispatch_degrades_to_name_without_node_id(monkeypatch, stubs):
-    """节点无 id：派发仍按名降级，不清空 skill_name、不放宽 allow_user。"""
     _run_redispatch(monkeypatch, stubs, node_sid=0, sid=0,
                     name=SKILL, path=SKILL, source="name_degraded")
 
@@ -105,7 +91,6 @@ def test_redispatch_degrades_to_name_without_node_id(monkeypatch, stubs):
 
 
 def test_fallback_branch_passes_node_id_and_forbids_user_scope():
-    """run_pipeline 的 plugin fallback 同样要带节点 id 且禁个人档按名解析。"""
     rel = "src/domains/runtime/pipeline/event_pipeline.py"
     path = os.path.join(os.path.dirname(__file__), "..", "..", rel)
     with open(path, encoding="utf-8") as f:
@@ -120,7 +105,6 @@ def test_fallback_branch_passes_node_id_and_forbids_user_scope():
             if not isinstance(sub, ast.If):
                 continue
             seg = ast.get_source_segment(src, sub) or ""
-            # fallback 形状：无 session 时按名取技能，不覆盖已解析的 skill
             if "resolve_skill_from_pipeline" in seg and "skill_name = _pipe_skill" in seg:
                 fallback.append(seg)
         break

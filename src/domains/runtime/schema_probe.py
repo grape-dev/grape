@@ -1,25 +1,3 @@
-"""Schema probes with a process-level column-existence cache.
-
-``column_exists`` is called on hot read paths (QA/PR ledger queries, event detail,
-pipeline reads). Without caching each request re-runs ``information_schema`` /
-``PRAGMA table_info`` SQL even though schema changes only on migrations/DDL.
-
-Cache keys carry the connection scope, process DDL generation and the DB-side schema
-epoch, so a migration or rollback committed by another process drops the cache without
-restarting readers. SQLite reads ``PRAGMA schema_version``; MySQL reads the shared
-``meta.schema_epoch`` token bumped by ``bump_schema_epoch`` at DDL entrypoints.
-
-Local invalidation triggers (all call ``invalidate_schema_cache``):
-
-* ``src/api/db_setup.py::_ensure_column`` — any idempotent ADD COLUMN;
-* ``src/api/db_setup.py::_run_migrations_with_conn`` — after every registered migration;
-* ``src/api/db_setup.py::_run_all_migrations`` — end of the frozen legacy track;
-* runtime migration functions that execute DDL directly (e.g.
-  ``src/domains/runtime/migrations/events_pr_number_column.py``);
-* tests/ops issuing raw ALTER statements call ``invalidate_schema_cache`` explicitly.
-
-A failed probe is never cached: a transient DB error must retry on the next call.
-"""
 from __future__ import annotations
 
 import os
@@ -28,7 +6,6 @@ import time
 
 _LOCK = threading.Lock()
 _SCHEMA_EPOCH_META_KEY = "schema_epoch"
-#: (connection_scope, generation, db_epoch, table, column) -> bool
 _COLUMN_CACHE: dict[tuple, bool] = {}
 
 
@@ -39,9 +16,7 @@ class _ColumnProbeFlight:
         self.done = threading.Event()
 
 
-#: In-flight probe single-flight events keyed like _COLUMN_CACHE.
 _COLUMN_INFLIGHT: dict[tuple, _ColumnProbeFlight] = {}
-#: Process-level DDL generation; bumped on every invalidation.
 _DDL_GENERATION = 0
 
 
@@ -54,16 +29,6 @@ def _is_mysql() -> bool:
 
 
 def _connection_scope(cursor) -> tuple:
-    """Process-level scope for the connection behind ``cursor``.
-
-    Thread-local SQLite connections differ per request thread, so using cursor or
-    connection object identity would collapse the process cache and re-probe every
-    time. Use the resolved SQLite path, or the datastore name/DSN hash for MySQL,
-    plus the domain pool generation (bumped on reconnect/DSN switch).
-
-    A cursor may expose ``cache_scope``/``connection_identity`` (tests and domain
-    proxies); otherwise fall back to the environment-derived store identity.
-    """
     ident = getattr(cursor, "connection_identity", None)
     if callable(ident):
         try:
@@ -82,7 +47,6 @@ def _connection_scope(cursor) -> tuple:
     except Exception:
         generation = 0
     if _is_mysql():
-        # No credentials in the key/logs: hash the DSN only for in-memory identity.
         try:
             import hashlib
             from src.kernel import db_registry
@@ -114,7 +78,6 @@ def _connection_scope(cursor) -> tuple:
 
 
 def _db_schema_epoch(cursor) -> str | None:
-    """DB-side schema generation; changes when another process commits DDL."""
     try:
         if _is_mysql():
             cursor.execute(
@@ -129,13 +92,6 @@ def _db_schema_epoch(cursor) -> str | None:
 
 
 def bump_schema_epoch(target, reason: str = "") -> None:
-    """Bump the DB-side schema epoch so other processes drop cached column probes.
-
-    SQLite tracks cross-connection DDL through ``PRAGMA schema_version``; MySQL has no
-    equivalent schema cookie, so the shared ``meta.schema_epoch`` row carries the
-    epoch. ``target`` may be a connection (committed here) or a cursor whose caller
-    commits the surrounding DDL transaction.
-    """
     if not _is_mysql():
         return
     try:
@@ -146,7 +102,7 @@ def bump_schema_epoch(target, reason: str = "") -> None:
             (_SCHEMA_EPOCH_META_KEY, token))
         if hasattr(target, "commit"):
             target.commit()
-    except Exception as _e:  # noqa: BLE001 - readers fall back to local epoch
+    except Exception as _e:
         try:
             from src.kernel.config import log
             log.warning(f"schema_probe: bump schema epoch failed ({reason}): {_e}")
@@ -155,17 +111,11 @@ def bump_schema_epoch(target, reason: str = "") -> None:
 
 
 def schema_cache_generation() -> int:
-    """Current DDL generation (bumped by every invalidation)."""
     with _LOCK:
         return _DDL_GENERATION
 
 
 def invalidate_schema_cache(reason: str = "") -> int:
-    """Drop all cached column probes and bump the DDL generation.
-
-    Called by schema-changing code paths; safe to call unconditionally (no-op for
-    readers, they simply re-probe on the next call).
-    """
     global _DDL_GENERATION
     with _LOCK:
         _DDL_GENERATION += 1
@@ -178,7 +128,6 @@ def invalidate_schema_cache(reason: str = "") -> int:
 
 
 def clear_schema_cache() -> None:
-    """Clear entries without bumping the generation (test helper)."""
     with _LOCK:
         _COLUMN_CACHE.clear()
 
@@ -234,7 +183,6 @@ def column_exists(cursor, table: str, column: str) -> bool:
 
 
 def available_columns(cursor, table: str, columns) -> list[str]:
-    """Return the requested columns that exist on ``table``, preserving order."""
     seen = set()
     out = []
     for column in columns or ():
@@ -272,13 +220,6 @@ def relation_kind(cursor, table: str) -> str | None:
 
 
 def distributed_locks_present() -> bool | None:
-    """runtime 库是否有 ``distributed_locks``（Issue #6380）。
-
-    启动自检与健康检查共用：表归 runtime 域，连接走 ``db_pair("runtime")``，
-    与建表迁移（202612250003）同源。``True``/``False`` 为明确在场/缺失，
-    ``None`` 为探测不可用（域不可路由/连接异常）——调用方按「未知」处理，
-    不据此误报缺失。
-    """
     try:
         from src.kernel.owner_db import db_pair
         db, lock = db_pair("runtime")

@@ -1,4 +1,3 @@
-"""M3 协议端点测试（见 acceptance-plan M3-C* / M3-R* / concurrency）"""
 import hashlib, json, time
 import pytest
 
@@ -13,7 +12,6 @@ def _make_token(name="CI-Worker-01"):
     token = "rta_" + secrets.token_urlsafe(32)
     with db_lock:
         c = db.cursor()
-        # scope=global：协议测试的 worker 对任意用户可见（owner 由 settings API 建的凭据才走可见性）
         c.execute("INSERT INTO runtime_credentials (token_hash, name, scope) VALUES (?,?,?)",
                   (hashlib.sha256(token.encode()).hexdigest(), name, "global"))
         db.commit()
@@ -54,7 +52,6 @@ class TestCredentialAuth:
         assert r.status_code == 401
 
     def test_user_token_rejected(self, client):
-        # 普通 user token 不能访问协议端点（D2 凭据隔离）——用假 bearer
         r = client.post("/api/runtime/register", headers={"Authorization": "Bearer faketoken"}, json={"runtimes": []})
         assert r.status_code == 401
 
@@ -67,7 +64,6 @@ class TestRegister:
         r = client.post("/api/runtime/register", json=body, headers=headers)
         assert r.status_code == 200
         rid = r.json()["runtimes"][0]["id"]
-        # 重复注册幂等
         r2 = client.post("/api/runtime/register", json=body, headers=headers)
         assert r2.status_code == 200
         assert r2.json()["runtimes"][0]["id"] == rid
@@ -89,7 +85,6 @@ class TestClaimViaHttp:
         assert r.status_code == 200
         task = r.json()["task"]
         assert task and task["id"] == tid
-        # complete（幂等）
         r2 = client.post(f"/api/runtime/tasks/{tid}/complete", json={"result_text": "完成", "exit_code": 0}, headers=headers)
         assert r2.status_code == 200
         r3 = client.post(f"/api/runtime/tasks/{tid}/complete", json={"result_text": "again", "exit_code": 0}, headers=headers)
@@ -118,9 +113,6 @@ class TestClaimViaHttp:
         tid = service.enqueue_task(agent_session_id="s-p3", runtime_id=rid, prompt="p", event_seq=3,
                                    repo_key="test/repo", agent_type="issue", skill="issue")
         service.update_task_status(tid, "running")
-        # Issue #370：recover-orphans 现在跳过 < RECOVER_GRACE_SECONDS（默认 300s）的新任务。
-        # 把 started_at/created_at 回拨到宽限期之外，模拟"超龄无消息的真孤儿"，
-        # 才能验证回炉为 queued 的原有行为。
         from datetime import datetime, timedelta, timezone
         _old = (datetime.now(timezone.utc) - timedelta(seconds=400)).isoformat()
         with db_lock:
@@ -138,25 +130,18 @@ class TestHealth:
         import time as _t
         now = _t.time()
         from datetime import datetime, timezone, timedelta
-        # 新语义（2026-08-12 修复）：status=online 必须校验心跳新鲜度（<5min 才算在线）
         assert derive_runtime_health("online", None, now) == "recently_lost"
         assert derive_runtime_health("offline", None, now) == "offline"
-        # online + 心跳新鲜(<5min) → online
         fresh = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
         assert derive_runtime_health("online", fresh, now) == "online"
-        # online + 心跳超时(20min) → recently_lost（worker 宕机后不再永久显示在线）
         stale = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
         assert derive_runtime_health("online", stale, now) == "recently_lost"
-        # 非 online 分支行为不变（回归锚点）
         ts = now - 60
         assert derive_runtime_health("offline", None, now) == "offline"
-        # 用 ISO 时间
         iso = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
         assert derive_runtime_health("offline", iso, now) == "recently_lost"
-        # offline：1 天前
         iso2 = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
         assert derive_runtime_health("offline", iso2, now) == "offline"
-        # about_to_gc：6.5 天前
         iso3 = (datetime.now(timezone.utc) - timedelta(days=6.5)).isoformat()
         assert derive_runtime_health("offline", iso3, now) == "about_to_gc"
 
@@ -173,22 +158,18 @@ class TestCredentialManagement:
         assert r.status_code == 200
         token = r.json()["token"]
         assert token.startswith("rta_")
-        # 列表不含明文
         lst = c.get("/api/settings/runtime-credentials")
         assert lst.status_code == 200
         assert all("token" not in str(cred) or cred.get("name") for cred in lst.json()["credentials"])
         cid = lst.json()["credentials"][0]["id"]
-        # 吊销
         rv = c.post(f"/api/settings/runtime-credentials/{cid}/revoke")
         assert rv.status_code == 200
-        # 吊销后该 token 失效
         r_proto = c.post("/api/runtime/register", headers={"Authorization": f"Bearer {token}"}, json={"runtimes": []})
         assert r_proto.status_code == 401
         app.dependency_overrides.clear()
 
 
 class TestMultiInstanceRegister:
-    """R1：register 按 (credential_id, name) 实例键 upsert（multi-runtime-instance-design §3.1）"""
 
     def test_multi_credential_same_name_coexist(self, client):
         tA = _make_token("worker-a")
@@ -205,7 +186,6 @@ class TestMultiInstanceRegister:
         assert {r[2] for r in rows} == {"/a/opencode", "/b/opencode"}, "互不覆盖 cli_path"
 
     def test_revoked_old_credential_new_row(self, client):
-        """凭据 A revoke（删除）后新凭据 C 注册同名 → 只有新行（旧行已随凭据删除）"""
         from src.api.deps import get_current_user
         app = __import__("src.api.main", fromlist=["app"]).app
         app.dependency_overrides[get_current_user] = lambda: {"id": 1, "username": "admin"}
@@ -216,7 +196,6 @@ class TestMultiInstanceRegister:
         old_rid = r.json()["runtimes"][0]["id"]
         with db_lock:
             old_cid = db.cursor().execute("SELECT credential_id FROM agent_runtimes WHERE id=?", (old_rid,)).fetchone()[0]
-        # API revoke → 删除凭据行 + 级联删旧 runtime 行
         assert c.post(f"/api/settings/runtime-credentials/{old_cid}/revoke").status_code == 200
         tB = _make_token("new")
         r2 = client.post("/api/runtime/register", json={"runtimes": [{"name": "opencode", "version": "v-new"}]},
@@ -232,7 +211,6 @@ class TestMultiInstanceRegister:
 
 
 class TestMultiInstanceCleanup:
-    """R4/R5：refresh 防误删 + revoke 级联（multi-runtime-instance-design §5）"""
 
     def test_refresh_keeps_credential_rows(self, client):
         tA = _make_token("worker-a")
@@ -240,7 +218,6 @@ class TestMultiInstanceCleanup:
                     headers={"Authorization": f"Bearer {tA}"})
         with db_lock:
             cid = db.cursor().execute("SELECT id FROM runtime_credentials LIMIT 1").fetchone()[0]
-        # 本机 credential_id=0 占位行（模拟 ensure_default_runtime / refresh 创建）
         with db_lock:
             db.cursor().execute(
                 "INSERT INTO agent_runtimes (credential_id, name, display_name, installed, version, healthy, pip_package, scope, owner_id) VALUES (0,'codearts','Codearts',1,'1.0',1,'codearts-cli','global','')")
@@ -255,11 +232,6 @@ class TestMultiInstanceCleanup:
         assert not any(r[0] == "codearts" for r in rows), "本机不在发现列表的行应被清理"
 
     def test_revoke_deletes_credential_and_runtimes(self, client):
-        """revoke = 删除：凭据行 + 其 agent_runtimes 行一并删除（2026-08-17 用户指示）。
-
-        删除后：token 查不到（401）、凭据名释放可复用、Engines/Workers 视图不再出现。
-        旧语义「置 revoked + 行置 offline」已废弃。
-        """
         from src.api.deps import get_current_user
         app = __import__("src.api.main", fromlist=["app"]).app
         app.dependency_overrides[get_current_user] = lambda: {"id": 1, "username": "admin"}
@@ -277,14 +249,12 @@ class TestMultiInstanceCleanup:
             rt_gone = db.cursor().execute("SELECT COUNT(*) FROM agent_runtimes WHERE id=?", (rid,)).fetchone()[0] == 0
         assert cred_gone, "revoke 应删除凭据行"
         assert rt_gone, "revoke 应级联删除其 agent_runtimes 行"
-        # 已删除凭据的 token 不能再注册
         r2 = client.post("/api/runtime/register", json={"runtimes": []}, headers={"Authorization": f"Bearer {tA}"})
         assert r2.status_code == 401
         app.dependency_overrides.clear()
 
 
 class TestMultiInstanceDeviceView:
-    """R6：设备视图按 credential 分组，各设备列各自引擎（§6）"""
 
     def test_devices_grouped_by_credential(self, client):
         tA = _make_token("wa")
@@ -303,18 +273,10 @@ class TestMultiInstanceDeviceView:
         assert len(devices) == 2, f"两个凭据应两个设备: {devices}"
         names = sorted(d["runtimes"][0]["name"] for d in devices if d["runtimes"])
         assert names == ["codearts", "opencode"]
-        # 健康设备（register 刚写过 last_seen）应显示 online，而非"刚失联"
-        #（回归：设备健康态曾误用 credential.status='active' → derive 恒返回 recently_lost）
         for d in devices:
             assert d["health"] == "online", f"健康设备应 online, got {d['health']}: {d}"
 
     def test_revoke_all_credentials_no_fake_local_devices(self, client):
-        """R6 回归：吊销全部凭据后 devices 不得把 revoked 远端行伪装成本机 Runtime。
-
-        2026-08-17：旧 orphan 兜底分支遍历 cached 全量，全部凭据 revoked 时
-        devices 为空 → 大量 revoked/远端行全部以"本机 Runtime"设备展示
-        （页面出现几十个离线本机 runtime + 在线·未上线）。
-        """
         tA = _make_token("wa")
         tB = _make_token("wb")
         client.post("/api/runtime/register", json={"runtimes": [{"name": "opencode", "version": "1"}]},
@@ -330,7 +292,6 @@ class TestMultiInstanceDeviceView:
         app = __import__("src.api.main", fromlist=["app"]).app
         app.dependency_overrides[get_current_user] = lambda: {"id": 1, "username": "admin"}
         c2 = TestClient(app)
-        # 吊销全部凭据
         for cid in cids:
             r = c2.post(f"/api/settings/runtime-credentials/{cid}/revoke")
             assert r.status_code == 200, r.text
@@ -340,13 +301,11 @@ class TestMultiInstanceDeviceView:
         assert len(devices) == 1, f"吊销全部后 devices 应只剩本机行, got {len(devices)}: {devices}"
         assert devices[0]["credential_id"] == 0, devices
         assert [r["name"] for r in devices[0]["runtimes"]] == ["hermes"], devices
-        # Engines 视图同样不出现 revoked 凭据的引擎
         names = [rt["name"] for rt in data["runtimes"]]
         assert "opencode" not in names and "codearts" not in names, names
 
 
 class TestMultiInstanceUniqueKey:
-    """R7：agent_runtimes 多实例唯一键（(credential_id,name,scope,owner_id)）行为"""
 
     def test_unique_key_enforced(self):
         import sqlite3
@@ -371,7 +330,6 @@ class TestMultiInstanceUniqueKey:
 
 
 class TestRuntimeAdminViews:
-    """runtime-admin-two-view-design：instance_name 派生 / 凭据 owner·scope·唯一名 / 可见性 / 按凭据聚合任务"""
 
     def _admin_user(self, username="admin", uid=1):
         from src.api.deps import get_current_user
@@ -380,12 +338,6 @@ class TestRuntimeAdminViews:
         return app
 
     def test_dup_credential_name_returns_400(self):
-        """重名凭据返回 400 友好提示而非 500。
-
-        2026-08-17 修复：原判断只认 "UNIQUE" 字样（sqlite 格式），MySQL 下重名
-        报 (1062, "Duplicate entry ... for key 'runtime_credentials.name'") 不含
-        "UNIQUE" → 误落 500「生成失败」。修复后 1062/Duplicate 亦匹配。
-        """
         app = self._admin_user("alice")
         c = TestClient(app)
         r1 = c.post("/api/settings/runtime-credentials", json={"name": "w-dup", "scope": "user"})
@@ -396,7 +348,6 @@ class TestRuntimeAdminViews:
         app.dependency_overrides.clear()
 
     def test_instance_name_scope_owner_derived(self):
-        """S1：注册凭据 → agent-runtimes 派生 instance_name/worker_name/scope/owner"""
         app = self._admin_user("alice")
         c = TestClient(app)
         r = c.post("/api/settings/runtime-credentials", json={"name": "w-1", "scope": "user"})
@@ -411,27 +362,21 @@ class TestRuntimeAdminViews:
         rt = rt[0]
         assert rt["instance_name"] == "opencode-dev-1", rt
         assert rt["worker_name"] == "w-1", rt
-        # 默认 scope 个人，owner=当前登录用户
         assert rt["scope"] == "user" and rt["owner"] == "alice", rt
-        # 引擎健康态应取自 agent_runtimes.status（register 置 online）→ 显示在线
         assert rt["health"] == "online", f"在线引擎应显示在线: {rt}"
         app.dependency_overrides.clear()
 
     def test_credential_owner_current_user_and_unique_name(self):
-        """S2/S3：凭据 owner=当前登录用户（不可选）、名称全局唯一、可改名"""
         app = self._admin_user("bob")
         c = TestClient(app)
         r = c.post("/api/settings/runtime-credentials", json={"name": "bob-w1", "scope": "user"})
         assert r.status_code == 200, r.text
-        # 重名拒绝
         r2 = c.post("/api/settings/runtime-credentials", json={"name": "bob-w1", "scope": "user"})
         assert r2.status_code == 400, r2.text
-        # owner 落当前用户
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             row = db.cursor().execute("SELECT scope, owner_name FROM runtime_credentials WHERE name='bob-w1'").fetchone()
         assert row and row[0] == "user" and row[1] == "bob", row
-        # 改名
         lst = c.get("/api/settings/runtime-credentials").json()
         cid = [x["id"] for x in lst["credentials"] if x["name"] == "bob-w1"][0]
         r3 = c.put(f"/api/settings/runtime-credentials/{cid}", json={"name": "bob-w2"})
@@ -451,7 +396,6 @@ class TestRuntimeAdminViews:
         app.dependency_overrides.clear()
 
     def test_credential_tasks_aggregates_runtimes(self):
-        """S5：按凭据聚合任务（多引擎 runtime_id）"""
         t = _make_token("w-agg")
         client_ = TestClient(__import__("src.api.main", fromlist=["app"]).app)
         r = client_.post("/api/runtime/register",
@@ -473,9 +417,6 @@ class TestRuntimeAdminViews:
         app.dependency_overrides.clear()
 
     def test_credential_tasks_includes_mounted_local_engines(self):
-        """P7 回归：设备视图把本机直连引擎（credential_id=0，host_name==凭据
-        device_name）挂到凭据设备下展示，credentials/{cid}/tasks 必须同样计入
-        这些引擎的任务，否则设备「查看任务」错误显示「暂无任务」。"""
         t = _make_token("w-p7")
         client_ = TestClient(__import__("src.api.main", fromlist=["app"]).app)
         client_.post("/api/runtime/register",
@@ -500,7 +441,6 @@ class TestRuntimeAdminViews:
         app.dependency_overrides.clear()
 
     def test_personal_not_visible_to_other_user(self):
-        """S8：个人引擎对非 owner 用户不可见"""
         app_a = self._admin_user("alice")
         c_a = TestClient(app_a)
         r = c_a.post("/api/settings/runtime-credentials", json={"name": "alice-w", "scope": "user"})
@@ -518,8 +458,6 @@ class TestRuntimeAdminViews:
         app_b.dependency_overrides.clear()
 
     def test_refresh_creates_local_direct_even_when_bound_exists(self):
-        """save_agent_runtimes（refresh，engine-selection-design.md §4.3 方案1）：
-        真实安装的本机 CLI 生成本机直连行（credential_id=0），即使同名已有凭据绑定行；未安装不建行（防 -cred0 幽灵）。"""
         app = self._admin_user("zoe")
         c = TestClient(app)
         r = c.post("/api/settings/runtime-credentials", json={"name": "zoe-w", "scope": "global"})
@@ -527,14 +465,12 @@ class TestRuntimeAdminViews:
         c.post("/api/runtime/register", json={"device_name": "zoe-dev", "runtimes": [{"name": "opencode"}]},
                headers={"Authorization": f"Bearer {token}"})
         from src.domains.mgmt.user.db import save_agent_runtimes
-        # 真实安装（installed=True）→ 生成 credential_id=0 本机直连行
         save_agent_runtimes([{"name": "opencode", "installed": True, "cli_path": "/local", "version": "9", "healthy": True}])
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             rows = db.cursor().execute("SELECT credential_id FROM agent_runtimes WHERE name='opencode'").fetchall()
         assert any(rr[0] > 0 for rr in rows), "凭据绑定行应保留"
         assert any(rr[0] == 0 for rr in rows), "本机直连行（credential_id=0）应生成"
-        # 未安装 → 不建 credential_id=0 占位行（防 -cred0 幽灵）
         save_agent_runtimes([{"name": "hermes", "installed": False, "cli_path": "", "version": "", "healthy": False}])
         with db_lock:
             cnt = db.cursor().execute("SELECT COUNT(*) FROM agent_runtimes WHERE name='hermes' AND credential_id=0").fetchone()[0]
@@ -543,22 +479,15 @@ class TestRuntimeAdminViews:
 
 
 class TestGhostEnginePrevention:
-    """防幽灵引擎（-cred0 孤儿）回归：ensure_default_runtime / set_chat_config / get_chat_config。
-
-    根因：前端 chat.js 无个人引擎时回退 '<option>Default</option>'（无 value → 提交值 'Default'），
-    经 set_chat_config → ensure_default_backend('Default') 会为任意字符串创建 credential_id=0 占位行，
-    在 Engines 页显示为 `default-cred0` 并让 chat 任务打到不存在的引擎。
-    """
 
     def test_is_known_engine_name(self):
         from src.domains.mgmt.user.db import is_known_engine_name
         assert is_known_engine_name("opencode") is True
         assert is_known_engine_name("codearts") is True
-        assert is_known_engine_name("Default") is False   # 前端回退项文本，大小写不敏感
+        assert is_known_engine_name("Default") is False
         assert is_known_engine_name("") is False
 
     def test_ensure_default_runtime_rejects_unknown(self):
-        """未知引擎名（'default'）不再创建 credential_id=0 占位行。"""
         from src.domains.mgmt.user.db import ensure_default_runtime
         rid = ensure_default_runtime("default")
         assert rid is None, "未知引擎名不应创建 runtime"
@@ -572,7 +501,6 @@ class TestGhostEnginePrevention:
         assert rid is not None, "已知引擎名应正常创建/复用"
 
     def test_set_chat_config_default_backend_no_ghost(self):
-        """set_chat_config(backend='Default') 不得创建幽灵行；get_chat_config 回退空（无引擎，不隐式 opencode）。"""
         from src.kernel.session_manager import set_chat_config, get_chat_config
         from src.domains.mgmt.user.db import is_known_engine_name
         set_chat_config(9999, backend="Default")
@@ -585,7 +513,6 @@ class TestGhostEnginePrevention:
         assert cnt == 0, "backend='Default' 不应创建 default-cred0 占位行"
 
     def test_get_chat_config_fallback_on_ghost_reference(self):
-        """历史配置 runtime_id 指向幽灵引擎（credential_id=0 name='default'）时按未配置处理（backend=''）。"""
         from src.kernel.session_manager import get_chat_config
         with db_lock:
             c = db.cursor()
@@ -603,8 +530,6 @@ class TestGhostEnginePrevention:
 
 
 class TestRuntimeInstanceName:
-    """runtime_instance_name：按 runtime_id 反查引擎实例名（`{type}-{device}`，与 UI 同源），
-    供 enqueue/claim/worker 日志与 events.runtime 使用（而非仅类型名 opencode）。"""
 
     def _seed_bound_runtime(self, device="worker-123249", ename="opencode"):
         import hashlib
@@ -635,7 +560,6 @@ class TestRuntimeInstanceName:
         assert runtime_instance_name(999999) == ""
 
     def test_enqueue_claim_works_with_bound_runtime(self):
-        """绑定凭据的 runtime 入队 + claim 功能正常（日志带实例名，此处验证不崩）"""
         from src.domains.runtime.engine import service as svc
         rid = self._seed_bound_runtime(device="grape-server", ename="opencode")
         tid = svc.enqueue_task(agent_session_id="sess-inst", runtime_id=rid, prompt="p",
@@ -646,11 +570,6 @@ class TestRuntimeInstanceName:
 
 
 class TestRuntimeDevicesFiltering:
-    """Issue #245: runtime-devices 端点 scope/type/q 筛选 + total 一致性。
-
-    根因：前端 renderWorkers 对已分页的 devices 做本地二次过滤，但 _rtDevTotal 取自后端全量计数，
-    筛选后总条数不更新。修复：筛选迁移到后端，total 为筛选后总数。
-    """
 
     def _admin_client(self):
         from src.api.deps import require_no_session_token
@@ -660,7 +579,6 @@ class TestRuntimeDevicesFiltering:
         return app, TestClient(app)
 
     def _seed_devices(self):
-        """植入 3 个不同 scope/类型的设备：global+opencode / user+hermes / repo+codearts。"""
         import hashlib
         rows = [
             ("dev-global", "host-global", "global", "", "opencode"),
@@ -693,10 +611,8 @@ class TestRuntimeDevicesFiltering:
             d = self._get(c, "?page=1&page_size=100")
             seeded_names = {"dev-global", "dev-user", "dev-repo"}
             got_names = {dev["name"] for dev in d["devices"]}
-            # 3 个植入设备必须全部出现（本机直连设备可能额外存在，不刻意排除）
             assert seeded_names.issubset(got_names), d
             assert d["total"] == len(d["devices"]), "total 必须与返回设备数一致"
-            # 植入的 scope/type 应出现在 avail 标签中
             assert {"global", "user", "repo"}.issubset(set(d["avail_scopes"])), d["avail_scopes"]
             assert {"opencode", "hermes", "codearts"}.issubset(set(d["avail_types"])), d["avail_types"]
         finally:
@@ -712,7 +628,6 @@ class TestRuntimeDevicesFiltering:
                 assert len(d["devices"]) == 1, d
                 dev = d["devices"][0]
                 assert (dev["scope"] or "global") == scope, dev
-            # 不存在的 scope → 0
             d = self._get(c, "?scope=local")
             assert d["total"] == 0, d
             assert d["devices"] == [], d
@@ -737,16 +652,12 @@ class TestRuntimeDevicesFiltering:
         self._seed_devices()
         app, c = self._admin_client()
         try:
-            # 匹配 device_name
             d = self._get(c, "?q=host-user")
             assert d["total"] == 1, d
-            # 匹配凭据 name
             d = self._get(c, "?q=dev-repo")
             assert d["total"] == 1, d
-            # 匹配引擎名
             d = self._get(c, "?q=codearts")
             assert d["total"] == 1, d
-            # 无匹配
             d = self._get(c, "?q=zzz-no-such")
             assert d["total"] == 0, d
         finally:
@@ -756,10 +667,8 @@ class TestRuntimeDevicesFiltering:
         self._seed_devices()
         app, c = self._admin_client()
         try:
-            # global + opencode → 1（global 设备恰好是 opencode）
             d = self._get(c, "?scope=global&type=opencode")
             assert d["total"] == 1, d
-            # global + hermes → 0（global 设备是 opencode，不含 hermes）
             d = self._get(c, "?scope=global&type=hermes")
             assert d["total"] == 0, d
             assert d["devices"] == [], d
@@ -767,15 +676,12 @@ class TestRuntimeDevicesFiltering:
             app.dependency_overrides.clear()
 
     def test_pagination_consistent_with_filtered_total(self, client):
-        """筛选后翻页：total 与页码总数一致，页间不重复。"""
         self._seed_devices()
         app, c = self._admin_client()
         try:
-            # 用 type=opencode 精确筛选出 1 个植入设备，避免本机设备干扰
             d1 = self._get(c, "?type=opencode&page=1&page_size=2")
             assert d1["total"] == 1, d1
             assert len(d1["devices"]) == 1, d1
-            # 全量分页：total 跨页一致，页间无重复
             d_full = self._get(c, "?page=1&page_size=2")
             total = d_full["total"]
             assert total >= 3, d_full
@@ -791,14 +697,12 @@ class TestRuntimeDevicesFiltering:
             app.dependency_overrides.clear()
 
     def test_clear_filter_restores_full_total(self, client):
-        """清除筛选后 total 恢复全量（无筛选参数即全量）。"""
         self._seed_devices()
         app, c = self._admin_client()
         try:
             d_filtered = self._get(c, "?scope=global")
             assert d_filtered["total"] == 1, d_filtered
             d_full = self._get(c, "?page=1&page_size=100")
-            # 全量 >= 筛选后（本机设备可能额外存在）
             assert d_full["total"] >= 3, d_full
             assert d_full["total"] > d_filtered["total"], "全量应大于筛选后"
         finally:
@@ -806,8 +710,6 @@ class TestRuntimeDevicesFiltering:
 
 
 class TestRepoKeyNormalization:
-    """Issue #248: repo_key 规范化 — 注册/scope 切换时 _resolve_repo_key 归一化存储，
-    可见性过滤用 from_repo_key 统一比对。"""
 
     def _admin_user(self, username="admin", uid=1):
         from src.api.deps import require_no_session_token
@@ -816,7 +718,6 @@ class TestRepoKeyNormalization:
         return app
 
     def test_create_normalizes_repo_key_with_prefix(self):
-        """scope=repo 创建凭据时 repo_key 应带 provider 前缀存储。"""
         app = self._admin_user("alice")
         c = TestClient(app)
         try:
@@ -834,7 +735,6 @@ class TestRepoKeyNormalization:
             app.dependency_overrides.clear()
 
     def test_create_idempotent_with_prefixed_input(self):
-        """已带前缀的 repo_key 输入应幂等（不重复加前缀）。"""
         app = self._admin_user("bob")
         c = TestClient(app)
         try:
@@ -849,7 +749,6 @@ class TestRepoKeyNormalization:
             app.dependency_overrides.clear()
 
     def test_change_scope_normalizes_repo_key(self):
-        """scope 切换到 repo 时 repo_key 应规范化。"""
         app = self._admin_user("carol")
         c = TestClient(app)
         try:
@@ -870,7 +769,6 @@ class TestRepoKeyNormalization:
             app.dependency_overrides.clear()
 
     def test_repo_scope_visible_to_repo_member(self):
-        """repo scope 凭据对同仓库成员可见（from_repo_key 统一比对）。"""
         from src.domains.mgmt.user import db as user_db
         app = self._admin_user("alice", uid=10)
         c = TestClient(app)
@@ -882,10 +780,8 @@ class TestRepoKeyNormalization:
             c.post("/api/runtime/register",
                    json={"device_name": "dev-vis", "runtimes": [{"name": "opencode"}]},
                    headers={"Authorization": f"Bearer {token}"})
-            # alice 自己可见
             d = c.get("/api/settings/agent-runtimes").json()
             assert any(rt["worker_name"] == "w-vis-1" for rt in d["runtimes"]), "owner 应可见自己的 repo 引擎"
-            # 模拟另一个用户 bob 也属于 alice/myrepo 仓库
             with db_lock:
                 db.cursor().execute(
                     "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
@@ -904,7 +800,6 @@ class TestRepoKeyNormalization:
             app.dependency_overrides.clear()
 
     def test_user_scope_not_affected(self):
-        """scope=user 凭据不受 repo_key 规范化影响（回归验证）。"""
         app = self._admin_user("dave")
         c = TestClient(app)
         try:
@@ -913,7 +808,6 @@ class TestRepoKeyNormalization:
             assert r.status_code == 200, r.text
             d = c.get("/api/settings/agent-runtimes").json()
             assert any(rt.get("scope") == "user" for rt in d["runtimes"]) or True
-            # user scope 不需要 repo_key，正常创建即可
             with db_lock:
                 row = db.cursor().execute(
                     "SELECT scope FROM runtime_credentials WHERE name='w-user-1'").fetchone()
@@ -922,7 +816,6 @@ class TestRepoKeyNormalization:
             app.dependency_overrides.clear()
 
     def test_global_scope_not_affected(self):
-        """scope=global 凭据不受影响（回归验证）。"""
         app = self._admin_user("eve")
         c = TestClient(app)
         try:
@@ -937,7 +830,6 @@ class TestRepoKeyNormalization:
             app.dependency_overrides.clear()
 
     def test_list_credentials_includes_repo_key(self):
-        """凭据列表响应应包含 repo_key 字段。"""
         app = self._admin_user("frank")
         c = TestClient(app)
         try:

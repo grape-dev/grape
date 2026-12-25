@@ -323,7 +323,6 @@ def test_provider_token_authority_overrides_repo_key_hint(private_card):
     ) == "gitlab-imom"
 
 
-# 钉住子组写端点的路由变体总数：新增/删除写路由时需同步确认，防路由缺失被静默放过。
 EXPECTED_SUBGROUP_WRITE_VARIANTS = 60
 
 
@@ -564,7 +563,6 @@ def test_subgroup_route_db_error_still_prefers_issue_list(monkeypatch):
         "get_issue_detail",
         {"owner": "imom/public/imom-code", "repo": "test-grape", "number": "7"},
     )
-    # 详情 URL 在 DB 不可用时也不能被贪婪列表路由当成 repo=7 抢走。
     scope = {
         "type": "http", "method": "GET",
         "path": "/api/issues/imom/public/imom-code/test-grape/7",
@@ -754,7 +752,6 @@ def test_legacy_table_driven_gitee_card_keeps_pulls_pr_path():
     }
     card = build_platform_card("gitee", dict(raw))
     assert card.pr_web_path == "pulls"
-    # 表/契约整卡缺少后增能力位时回落文件卡声明（任意自定义平台通用）
     merged = card_sources.PlatformCardAssembler._credential_fields_from_base(
         {"host": "git.example.com", "dialect": "github"},
         {"pr_web_path": "pulls", "scheme": "http"},

@@ -1,17 +1,3 @@
-"""事件失败区的操作入口守卫：只留「一键反馈」，且文案三处同源。
-
-回归背景：失败原因区块曾并排给出 `重派` 与 `联系人工` 两个按钮——`重派` 与状态行
-的 `重新派发` 调用同一个 `POST /api/events/{seq}/redispatch`，属同一能力的第二个
-入口；`联系人工` 的文案又不说明它其实是「提交问题反馈、自动转工单」。两者并排
-让用户以为都可以"救这次失败"，而确定性错误（签名不匹配、缺符号）重派必然再失败，
-只会多出一条失败事件 + 一条 runtime_blocked 通知。
-
-本守卫钉住三件事：
-  1. 失败原因区不再出现 failretry 入口（也不留它的 dead handler 分支）；
-  2. 状态行的「重新派发」入口仍在——能力没被误删，只是去掉了重复入口；
-  3. btn_contact_human 的组件内回退默认值与 zh/en 语言包三处一致，且是「一键反馈」
-     （单改一处会让命中 locale 的用户或英文用户仍看到旧词）。
-"""
 import json
 import re
 from pathlib import Path
@@ -29,14 +15,12 @@ def _view_text() -> str:
 
 
 def _fallback_default(text: str, key: str) -> str:
-    """组件内 t() 的回退默认值（对象字面量 `key: '值',`）。"""
     m = re.search(rf"^\s*{re.escape(key)}:\s*'([^']*)',", text, re.M)
     assert m, f"EventView.vue 缺少 {key} 的回退默认值（t() 命中不到 locale 时会渲染裸 key）"
     return m.group(1)
 
 
 def test_fail_actions_expose_only_feedback():
-    """失败原因区的「建议操作」只允许一键反馈一个入口。"""
     text = _view_text()
     assert 'data-ev-act="failfeedback"' in text, "失败原因区缺少一键反馈入口"
     assert "failretry" not in text, (
@@ -49,7 +33,6 @@ def test_fail_actions_expose_only_feedback():
 
 
 def test_status_row_redispatch_entry_kept():
-    """去掉重复入口不等于删能力：状态行的重新派发入口必须还在。"""
     text = _view_text()
     assert 'data-ev-act="redispatch"' in text, (
         "EventView.vue 丢失状态行的重新派发入口——重派能力只剩这条路径，"
@@ -59,7 +42,6 @@ def test_status_row_redispatch_entry_kept():
 
 
 def test_contact_human_label_consistent_across_sources():
-    """组件回退默认值与 zh/en 语言包必须同词（改文案三处同改）。"""
     fallback = _fallback_default(_view_text(), "btn_contact_human")
     zh = json.loads((SHELL / "locales" / "zh" / "events.json").read_text(encoding="utf-8"))
     en = json.loads((SHELL / "locales" / "en" / "events.json").read_text(encoding="utf-8"))

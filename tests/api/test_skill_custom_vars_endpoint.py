@@ -1,4 +1,3 @@
-"""skill.custom_vars：校验、详情回传与迁移幂等。"""
 from __future__ import annotations
 
 import json
@@ -32,7 +31,7 @@ def test_clean_custom_vars_rejects_invalid_shapes():
     _bad("not-a-list", "数组")
     _bad([1], "对象")
     _bad([{"name": "bad name"}], "不合法")
-    _bad([{"name": "A"}], "不合法")            # 至少 2 个字符
+    _bad([{"name": "A"}], "不合法")
     _bad([{"name": "A_B"}, {"name": "A_B"}], "重复")
     _bad([{"name": "OK_VAR", "desc": "x" * (skills_mod._CUSTOM_VAR_DESC_MAX + 1)}], "说明")
 

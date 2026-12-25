@@ -1,19 +1,3 @@
-"""Issue #7037（用户补充问题）：凭据齐备的行不得因残留流程标记亮「!」。
-
-现象（dev 库实测）：`managed_repos.host_status` 停在 `webhook_pending` 的 6 行里，
-有 2 行 webhook_id>0、三项凭据齐备、`missing=[]`，列表卡却亮「!」（说成半截托管），
-而工作台只看 `webhook_state` 显示「维护者 · Webhook 正常」——同一行两处结论打架。
-
-根因：`_compose_host_status` 把「流程停在半路」的历史标记当现状下发。流程标记写于
-当时那一步失败，成功之后没清回去；凭据事实齐备时它就是纯残留。
-
-口径（以凭据事实为准，不以历史流程态为准）：
-    1. 齐备 + 残留流程标记（webhook_pending / partial / webhook_missing / bot_missing）
-       → 按「完整」下发（host_status 为空），卡片不亮信标；
-    2. 齐备 + 终态（admin_required / repo_moved / repo_deleted / credential_denied）
-       → 终态原样保留（这些行下一步动作不同，不能压平）；
-    3. 真缺项（missing 非空）→ credential_missing，信号不丢。
-"""
 
 import os
 
@@ -34,8 +18,7 @@ def _purge():
         c = db.cursor()
         try:
             c.execute("DELETE FROM managed_repos WHERE repo_key LIKE 'gitcode:stale-check/%'")
-        except Exception as e:  # noqa: BLE001 - 表未就绪时清库失败不阻断用例
-            # 静默 pass 会让「清不掉」和「没有行」看起来一样：留痕，残留行才好追。
+        except Exception as e:
             print(f"[fixture] purge skipped: {e}")
         db.commit()
 
@@ -100,11 +83,6 @@ def test_real_missing_credential_still_reports_missing():
 
 
 def test_managed_list_projection_matches_member_list():
-    """`/repos/managed` 与 `/repos/member` 对同一行下发同一个 host_status。
-
-    CS1-11：此前只有列表接口走投影，托管列表直出库里原值，同一行两个答案。
-    这里真调两个接口的构建函数（同一个 DB 行），不是只钉投影函数的入参。
-    """
     _purge()
     try:
         _insert(COMPLETE, "webhook_pending")

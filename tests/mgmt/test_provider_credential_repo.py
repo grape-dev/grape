@@ -1,16 +1,3 @@
-"""Provider repository 契约测试（纯 in-memory sqlite，不碰应用库）。
-
-收敛后 ``admin/sandbox_providers.py`` 与 ``routes/settings.py`` 按下标消费仓库返回值，
-因此这里把「列投影顺序 / 排序 / 过滤 / 受影响行数 / 幂等」逐条钉死：调用方零迁移，
-仓库语义与迁移前直拼 SQL 逐条对齐。
-
-覆盖：provider_row / provider_row_by_platform / provider_rows_by_ids / provider_ids /
-provider_id_platform_rows / provider_inventory_rows / provider_list_rows /
-provider_config_rows（provider_uid 缺列降级）/ provider_rows_with_legacy_credential /
-provider_ids_by_runtime_credential / provider_worker_rows / provider_worker_count /
-provider_worker_platform_links / provider_ids_by_credential / insert / update / delete /
-孤儿清理 / 解析器（primary 优先、旧列回退、fail-closed 0、fetchone-only 游标）。
-"""
 import sqlite3
 
 import pytest
@@ -40,7 +27,6 @@ CREATE TABLE grape_t_sandbox_provider_config (
 )
 """
 
-#: 旧库形态（迁移前启动）：没有 provider_uid 列。
 PROVIDER_LEGACY_DDL = """
 CREATE TABLE grape_t_sandbox_provider_config (
     id TEXT PRIMARY KEY,
@@ -106,7 +92,6 @@ def _bind(conn, pid, cid, role="primary", created_by="tester", created_at="2026-
     conn.commit()
 
 
-# --- 单行/批量读 ------------------------------------------------------------
 
 def test_provider_row_projection_order_and_missing():
     conn = _conn()
@@ -114,7 +99,7 @@ def test_provider_row_projection_order_and_missing():
     c = conn.cursor()
     assert repo.provider_row(c, "p1", ("platform", "endpoint")) == ("cubesandbox", "https://cube.test")
     assert repo.provider_row(c, "missing", ("id",)) is None
-    assert repo.provider_row(c, "") is None  # 空 id 不抛，按无行处理
+    assert repo.provider_row(c, "") is None
 
 
 def test_provider_row_rejects_unknown_column():
@@ -157,7 +142,6 @@ def test_provider_id_platform_rows():
         ("p1", "devbox"), ("p2", "cubesandbox")]
 
 
-# --- 列表投影：调用方按下标取值的契约 --------------------------------------
 
 def test_provider_inventory_rows_matches_admin_list_contract():
     conn = _conn()
@@ -165,14 +149,11 @@ def test_provider_inventory_rows_matches_admin_list_contract():
     _mk_provider(conn, "p1", platform="alpha", name="aaa", endpoint="https://a.test")
     c = conn.cursor()
     rows = repo.provider_inventory_rows(c, None)
-    # ORDER BY platform, id —— 行序契约（前端依赖稳定顺序）。
     assert [r[0] for r in rows] == ["p1", "p2"]
-    # 13 列，顺序即调用方下标契约（见 admin_list_sandbox_inventory）。
     assert len(rows[0]) == 13
     assert rows[0][1] == "alpha"
     assert rows[0][7] == "aaa"
-    assert rows[0][12] == "enc:key"  # api_key_enc 在最后一列
-    # 搜索命中 id/name/platform/endpoint 四列。
+    assert rows[0][12] == "enc:key"
     assert [r[0] for r in repo.provider_inventory_rows(c, "zzz")] == ["p2"]
     assert [r[0] for r in repo.provider_inventory_rows(c, "alpha")] == ["p1"]
     assert [r[0] for r in repo.provider_inventory_rows(c, "a.test")] == ["p1"]
@@ -186,10 +167,10 @@ def test_provider_list_rows_matches_settings_list_contract():
     _mk_provider(conn, "p1", platform="alpha")
     c = conn.cursor()
     rows = repo.provider_list_rows(c)
-    assert [r[0] for r in rows] == ["p1", "p9"]  # ORDER BY id
+    assert [r[0] for r in rows] == ["p1", "p9"]
     assert len(rows[0]) == 10
     assert rows[0][1] == "alpha"
-    assert rows[0][8] == 0  # runtime_credential_id
+    assert rows[0][8] == 0
     assert rows[0][9] == "provider-1"
 
 
@@ -213,7 +194,6 @@ def test_provider_config_rows_dict_and_provider_uid_column_probe():
         ("p1", "provider-1", "cubesandbox", "https://cube.test", "enc:key", "{}", 1, 10,
          0, "tester", "legacy"))
     lrows = repo.provider_config_rows(legacy.cursor())
-    # 旧库缺列：常量 '' 降级，不 1146（兼容旧库拓扑）。
     assert lrows[0]["provider_uid"] == ""
 
 
@@ -231,10 +211,9 @@ def test_provider_ids_by_runtime_credential():
     _mk_provider(conn, "p2", legacy=0)
     c = conn.cursor()
     assert repo.provider_ids_by_runtime_credential(c, 7) == ["p1"]
-    assert repo.provider_ids_by_runtime_credential(c, 0) == []  # 旧列 0 不算引用
+    assert repo.provider_ids_by_runtime_credential(c, 0) == []
 
 
-# --- Worker 绑定 ------------------------------------------------------------
 
 def test_provider_worker_rows_order_and_count():
     conn = _conn()
@@ -242,7 +221,6 @@ def test_provider_worker_rows_order_and_count():
     _bind(conn, "p1", 5, "primary")
     _bind(conn, "p1", 3, "member")
     c = conn.cursor()
-    # ORDER BY role, credential_id —— 'member' 在前。
     assert repo.provider_worker_rows(c, "p1") == [(3, "member"), (5, "primary")]
     assert repo.provider_worker_count(c, "p1") == 2
     assert repo.provider_worker_count(c, "nope") == 0
@@ -255,7 +233,7 @@ def test_provider_worker_platform_links_primary_first():
     _bind(conn, "p1", 3, "member")
     c = conn.cursor()
     assert repo.provider_worker_platform_links(c) == [
-        (5, "p1", 0), (3, "p1", 0)]  # primary 先出现（调用方首次命中为准）
+        (5, "p1", 0), (3, "p1", 0)]
 
 
 def test_provider_ids_by_credential():
@@ -264,7 +242,7 @@ def test_provider_ids_by_credential():
     _bind(conn, "p1", 11, "primary")
     c = conn.cursor()
     assert repo.provider_ids_by_credential(c, 11) == ["p1"]
-    assert repo.provider_ids_by_credential(c, 999) == []  # 悬空/未绑定 → 空（旧子查询同义）
+    assert repo.provider_ids_by_credential(c, 999) == []
 
 
 def test_insert_provider_worker_is_idempotent(monkeypatch):
@@ -274,14 +252,12 @@ def test_insert_provider_worker_is_idempotent(monkeypatch):
     c = conn.cursor()
     repo.insert_provider_worker(c, provider_id="p1", credential_id=11, role="primary",
                                 created_by="tester", created_at="2026-01-01")
-    # 重复绑定不改既有 role（INSERT OR IGNORE 语义）。
     repo.insert_provider_worker(c, provider_id="p1", credential_id=11, role="member",
                                 created_by="tester", created_at="2026-01-02")
     conn.commit()
     assert repo.provider_worker_rows(c, "p1") == [(11, "primary")]
 
 
-# --- 写路径 ----------------------------------------------------------------
 
 def test_insert_provider_config_roundtrip():
     conn = _conn()
@@ -320,7 +296,6 @@ def test_update_provider_config_only_touches_given_columns():
     assert n == 1
     row = repo.provider_row(c, "p1", ("endpoint", "name", "template_governance",
                                       "updated_at", "updated_by"))
-    # 未给出的列（含 updated_at）一律不动 —— 迁移前每条 UPDATE 的 SET 子句同义。
     assert row == ("https://new", "keep-me", "legacy", "2026-01-02T00:00:00", "tester")
 
 
@@ -350,17 +325,14 @@ def test_delete_orphan_provider_configs_both_branches():
     _mk_provider(conn, "p3", legacy=3)
     _mk_provider(conn, "p0", legacy=0)
     c = conn.cursor()
-    # 存活集 {2}：删旧列 1/3，保留 2 与 legacy=0 行。
     assert repo.delete_orphan_provider_configs(c, [2]) == 2
     conn.commit()
     assert sorted(repo.provider_ids(c)) == ["p0", "p2"]
-    # 无存活集：删所有旧列 > 0 的行（迁移前 else 分支同义）。
     assert repo.delete_orphan_provider_configs(c, []) == 1
     conn.commit()
     assert repo.provider_ids(c) == ["p0"]
 
 
-# --- 解析器 ----------------------------------------------------------------
 
 def test_resolver_primary_mapping_wins_then_falls_back_to_legacy():
     conn = _conn()
@@ -377,7 +349,6 @@ def test_resolver_primary_mapping_wins_then_falls_back_to_legacy():
 
 
 def test_resolver_supports_fetchone_only_cursor():
-    """只实现 execute/fetchone 的替身游标走逐条分支，结论与批量一致。"""
 
     class _OneCursor:
         def __init__(self, workers, providers):
@@ -393,7 +364,7 @@ def test_resolver_supports_fetchone_only_cursor():
             elif "grape_t_sandbox_provider_config" in sql:
                 _pid = str(params[0])
                 self._row = (_pid, self._providers.get(_pid, 0))
-            else:  # pragma: no cover - 意外 SQL 立即暴露
+            else:
                 raise AssertionError(sql)
             return self
 

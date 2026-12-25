@@ -1,13 +1,3 @@
-"""Issue #209: confirm-done 同步关闭 GitCode/GitHub Issue 测试。
-
-覆盖：
-- VcsApiClient.close_issue 三平台分支（gitcode/github/gitlab）
-- VcsApiClient.get_issue_state
-- confirm_issue_done 响应含 issue_closed 字段
-- 降级：VCS 关闭失败不阻断本地完成
-- 幂等：已 completed 的 Issue 再次 confirm-done 不调用关闭 API
-- 幂等：VCS Issue 已 closed 时 close 被跳过（skipped）
-"""
 
 import os
 
@@ -81,7 +71,6 @@ def _clean():
         db.commit()
 
 def _insert_task(status='processing', issue_number=300, repo_key="gitcode:org/issue209"):
-    """插入测试任务，返回 task_id"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -93,11 +82,8 @@ def _insert_task(status='processing', issue_number=300, repo_key="gitcode:org/is
         return c.lastrowid
 
 class TestVcsApiClientCloseIssue:
-    """VcsApiClient.close_issue / get_issue_state 三平台测试"""
 
     def test_close_issue_gitcode(self):
-        """GitCode v5：PATCH 前先取 title（必填），body 用 state=close + repo + title
-        （S108：断言迁移到统一 _request 缝——_gitcode_request 平行族已消）"""
         c = VcsApiClient("gitcode", "fake-token", "org", "repo")
         with patch.object(c, "get_issue", return_value={"title": "hello", "state": "open", "number": 5}),              patch.object(c, "_request", return_value={"state": "closed", "number": 5}) as m:
             resp = c.close_issue(5)
@@ -107,7 +93,6 @@ class TestVcsApiClientCloseIssue:
         assert resp["state"] == "closed"
 
     def test_close_issue_github(self):
-        """GitHub 平台：PATCH /repos/{owner}/{repo}/issues/{n}"""
         c = VcsApiClient("github", "fake-token", "org", "repo")
         with patch.object(c, "_request", return_value={"state": "closed", "number": 5}) as m:
             resp = c.close_issue(5)
@@ -115,7 +100,6 @@ class TestVcsApiClientCloseIssue:
         assert resp["state"] == "closed"
 
     def test_close_issue_gitlab(self):
-        """GitLab 平台：PUT /projects/{id}/issues/{n} with state_event"""
         c = VcsApiClient("gitlab", "fake-token", "org", "repo")
         with patch.object(c, "_request", return_value={"state": "closed"}) as m:
             resp = c.close_issue(5)
@@ -146,10 +130,8 @@ class TestVcsApiClientCloseIssue:
             assert c.get_issue_state(5) == ""
 
 class TestConfirmDoneCloseIssues:
-    """confirm-done 同步关闭 VCS Issue 测试"""
 
     def test_confirm_done_response_has_issue_closed(self):
-        """confirm-done 响应含 issue_closed 字段"""
         _clean()
         tid = _insert_task(status='processing', issue_number=301)
         with patch("src.domains.runtime.routes.issues._close_vcs_issues",
@@ -166,7 +148,6 @@ class TestConfirmDoneCloseIssues:
         m.assert_called_once()
 
     def test_confirm_done_vcs_failure_does_not_block_local(self):
-        """VCS 关闭失败时本地状态仍 completed"""
         _clean()
         tid = _insert_task(status='processing', issue_number=302)
         with patch("src.domains.runtime.routes.issues._close_vcs_issues",
@@ -176,14 +157,12 @@ class TestConfirmDoneCloseIssues:
         assert r.status_code == 200
         assert r.json()["status"] == "completed"
         assert r.json()["issue_closed"]["gitcode"] == "failed"
-        # DB 确认本地完成
         with db_lock:
             c = db.cursor()
             row = c.execute("SELECT status FROM issue WHERE id=?", (tid,)).fetchone()
         assert row[0] == "completed"
 
     def test_already_done_idempotent_no_close_call(self):
-        """已 completed 的 Issue 再次 confirm-done 不调用关闭 API"""
         _clean()
         tid = _insert_task(status='completed', issue_number=303)
         with patch("src.domains.runtime.routes.issues._close_vcs_issues") as m:
@@ -196,15 +175,11 @@ class TestConfirmDoneCloseIssues:
         m.assert_not_called()
 
     def test_close_vcs_issues_no_issue_number(self):
-        """无 issue_number 时两侧均 skipped"""
         from src.domains.runtime.routes.issues import _close_vcs_issues
         result = _close_vcs_issues("gitcode:org/repo", None, {"id": 1, "username": "u"})
-        assert result == {"gitcode": "skipped", "github": "skipped", "message": ""}  # S108：message 键（S97）
+        assert result == {"gitcode": "skipped", "github": "skipped", "message": ""}
 
     def test_close_vcs_issues_no_token_skipped(self):
-        """bot token 未配置且用户 token 缺失 → failed 降级（不抛 500）
-        （S108：S97 token 分派后主缝=get_repo_bot_token；用户 fallback 走
-        with_oauth_token，双双无 token 时现状语义=failed，非 skipped）"""
         _clean()
         tid = _insert_task(status='processing', issue_number=304)
         with patch("src.domains.mgmt.user.db.get_repo_bot_token", return_value=""),              patch("src.api.deps.get_user_token_with_refresh", return_value=""):
@@ -214,7 +189,6 @@ class TestConfirmDoneCloseIssues:
         assert r.json()["issue_closed"]["gitcode"] == "failed"
 
     def test_close_vcs_issues_already_closed_skips_api(self):
-        """VCS Issue 已 closed → get_issue_state 返回 closed → close_issue 不被调用"""
         _clean()
         tid = _insert_task(status='processing', issue_number=305)
         mock_client = MagicMock()
@@ -228,7 +202,6 @@ class TestConfirmDoneCloseIssues:
         mock_client.close_issue.assert_not_called()
 
     def test_close_vcs_issues_success_calls_close(self):
-        """VCS Issue open → get_issue_state 返回 open → close_issue 被调用且成功"""
         _clean()
         tid = _insert_task(status='processing', issue_number=306)
         mock_client = MagicMock()
@@ -242,7 +215,6 @@ class TestConfirmDoneCloseIssues:
         mock_client.close_issue.assert_called_once_with(306)
 
     def test_close_vcs_issues_api_error_returns_failed(self):
-        """close_issue 返回 error → 状态 failed"""
         _clean()
         tid = _insert_task(status='processing', issue_number=307)
         mock_client = MagicMock()

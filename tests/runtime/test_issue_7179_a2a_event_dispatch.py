@@ -1,12 +1,3 @@
-"""Issue #7179：a2a_event 派发幂等闸与报告单槽合并回归。
-
-覆盖：
-- 幂等键：(repo, pr, head_sha) 优先，无 head 回落事件 seq；
-- 派发前判重并登记：命中在途/已终态返回已有 seq；可重试终态与窗口过期允许抢占；
-- 同一事件首个派发放行、重入判重（不再双副本执行）；
-- 事件创建期同时登记（append_guarded_a2a_event），并发同键只落一行；
-- 报告发布侧 marker 单槽合并：并发只保留一条评论。
-"""
 import sqlite3
 import sys
 import threading
@@ -35,10 +26,6 @@ def _mock_db(monkeypatch):
         monkeypatch.setattr(_mod, "db", _conn, raising=False)
         monkeypatch.setattr(_mod, "db_lock", _lock, raising=False)
     _dbs.init_database()
-    # 2026-12-22 轮1219-1 squash 合并修复：dev #7715 把 event_store 读路径改成
-    # runtime_read()（线程只读连接，绕开模块 db 全局），mock 的内存库对它不可见，
-    # find_event_by_seq 等读函数会落到真实文件库 → 读不到 mock 数据。把线程读
-    # 连接也指到 mock 库，保证「写 mock、读 mock」一致。
     import src.domains.runtime.db_read as _dbread
     monkeypatch.setattr(_dbread, "_thread_reader_conn", lambda: _conn, raising=False)
     monkeypatch.setattr("src.domains.mgmt.public.get_org_id_by_repo_key",
@@ -176,7 +163,6 @@ class TestDispatchClaim:
         assert kind == "claimed", info
 
     def test_creation_reclaims_retryable_bound_event(self):
-        """S3：创建期同键重投，绑定事件已 failed → 接管，不静默判重。"""
         from src.domains.runtime.a2a_event_dispatch_dedupe import (
             claim_a2a_event_dispatch,
         )
@@ -189,7 +175,6 @@ class TestDispatchClaim:
         assert kind == "claimed", info
 
     def test_creation_keeps_duplicate_for_running_bound_event(self):
-        """S6：创建期命中在途绑定事件 → 返回已有 seq，不重复派发。"""
         from src.domains.runtime.a2a_event_dispatch_dedupe import (
             claim_a2a_event_dispatch,
         )
@@ -202,7 +187,6 @@ class TestDispatchClaim:
         assert kind == "duplicate" and info["seq"] == 702, info
 
     def test_creation_takes_over_after_grace_on_empty_placeholder(self, monkeypatch):
-        """S3：崩溃留下的未绑定占位，宽限结束仍空 → 创建期接管，不判重丢事件。"""
         import src.domains.runtime.a2a_event_dispatch_dedupe as _mod
         from src.domains.runtime.a2a_event_dispatch_dedupe import (
             claim_a2a_event_dispatch,
@@ -228,7 +212,6 @@ class TestDispatchClaim:
         assert row["event_seq"] == 401 and row["status"] == "dispatched"
 
     def test_unbound_placeholder_taken_by_dispatch(self):
-        """S3：创建期占位尚未绑定（event_seq=0）时派发层接管，不判重复。"""
         from src.domains.runtime.a2a_event_dispatch_dedupe import (
             claim_a2a_event_dispatch,
             find_a2a_event_dispatch,
@@ -242,7 +225,6 @@ class TestDispatchClaim:
         assert find_a2a_event_dispatch(RK, key)["event_seq"] == 502
 
     def test_running_event_not_stolen_after_window(self):
-        """S4：窗口过期但绑定事件在途 → 仍判重复，不抢占长跑派发。"""
         import time
 
         from src.domains.runtime.a2a_event_dispatch_dedupe import (
@@ -260,13 +242,11 @@ class TestDispatchClaim:
 
 class TestCreationRegistration:
     def test_append_guarded_registers_business_key(self, monkeypatch):
-        """创建期同一业务键只落一行；第二路返回已有 seq（不新建可执行事件）。"""
         import src.domains.runtime.event_store as _es
         from src.api.a2a_dispatch_guard import append_guarded_a2a_event
         _clean()
         monkeypatch.setattr(_es, "append_event", lambda **kw: 501, raising=False)
         key = "a2aev:append"
-        # 不同 issue 锚点避开既有时间窗/阶段守卫，只触发业务键闸。
         k1, s1 = append_guarded_a2a_event(
             RK, "1", "qa", "scene-a", title="t", summary="s",
             payload={"pr_number": "210"}, dispatch_key=key)
@@ -302,7 +282,6 @@ class TestReportSlot:
         assert kind == "published" and info["comment_id"] == "9001"
 
     def test_stale_pending_slot_reclaimed(self):
-        """S1：崩溃残留的 pending 空槽（无 comment_id）可被同槽下次发布接管。"""
         import time
 
         from src.domains.runtime.report_slot_merge import claim_report_slot
@@ -331,7 +310,6 @@ class TestReportSlot:
         assert results.count("in_progress") == 3, results
 
     def test_gateway_precheck_published_and_claimed(self):
-        """网关发布入口按 marker 单槽分支：首次抢占、已发布复用。"""
         from src.api.git_repo_api import _report_slot_precheck
         from src.domains.runtime.report_slot_merge import (
             bind_report_slot,
@@ -349,7 +327,6 @@ class TestReportSlot:
 
 class TestReportSlotKeyFromPayload:
     def test_no_head_a2aseq_key_roundtrip(self):
-        """S5：无 head 事件把 a2aseq 键写回 payload 后，报告槽位可按键查询。"""
         from src.domains.runtime.event_store import merge_event_payload
         from src.domains.runtime.a2a_event_dispatch_dedupe import (
             DISPATCH_KEY_PAYLOAD_FIELD,

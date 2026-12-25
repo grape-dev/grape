@@ -1,21 +1,14 @@
-"""Issue #7659: 仓库级「默认场景」开关（use_fallback_as_default）。
-
-覆盖：配置读写含字段/旧配置默认关闭/开启时校验、API 建单优先落兜底、
-显式场景优先、开关关闭走智能推荐（不用 dev_scene 兜底）、开关开启兜底失效时直接报错
-（不再回退）、仓库无任何场景时直接报错（不再空转智能推荐）、issue_opened 路由写绑定跳过推荐、
-自检不丢字段且不静默关开关。
-"""
 import json
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
-from unittest.mock import patch  # noqa: E402
+import pytest
+from unittest.mock import patch
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.mgmt.user import db as user_db  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.mgmt.user import db as user_db
 
 REPO = "gitcode:dfs/o/r"
 FB_SCENE = "fb-scene"
@@ -153,7 +146,6 @@ def test_create_task_explicit_scene_wins_over_fallback():
 
 
 def test_create_task_flag_off_ignores_dev_scene_for_recommend():
-    """开关关闭：不写 dev_scene 作为默认，保持空由 issue_opened 走智能推荐。"""
     _add_scene(DEV_SCENE)
     _add_repo(dev_scene=DEV_SCENE)
     _raw_config({"fallback_scene": "", "rules": [], "use_fallback_as_default": False})
@@ -184,7 +176,6 @@ def test_create_task_no_scenes_errors_even_when_switch_off():
 
 
 def test_create_task_explicit_scene_ignores_invalid_fallback():
-    """显式场景优先：开关开启但兜底失效时，显式选择仍应成功。"""
     _add_scene("explicit-scene")
     _add_repo()
     _raw_config({"fallback_scene": "deleted-scene", "rules": [], "use_fallback_as_default": True})
@@ -242,7 +233,6 @@ def test_issue_opened_without_fallback_keeps_recommend(monkeypatch):
 
 
 def test_issue_opened_switch_on_invalid_fallback_errors(monkeypatch):
-    """开关开、兜底失效：直接阻断，不再回退 dev_scene 或智能推荐。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.api import session_store
 
@@ -267,7 +257,6 @@ def test_issue_opened_switch_on_invalid_fallback_errors(monkeypatch):
 
 
 def test_issue_opened_no_scenes_errors_even_when_switch_off(monkeypatch):
-    """开关关但仓库零场景：不空转智能推荐，直接阻断。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.mgmt import pipeline_config
     from src.api import session_store
@@ -290,7 +279,6 @@ def test_issue_opened_no_scenes_errors_even_when_switch_off(monkeypatch):
 
 
 def test_stage_guard_skips_scene_node_check_for_recommend(monkeypatch):
-    """智能推荐模式（场景未定）不能按仓库 dev_scene 做 not_in_scene 拦截。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.api import session_store
     import src.domains.runtime.routes.webhook as wh
@@ -311,7 +299,6 @@ def test_stage_guard_skips_scene_node_check_for_recommend(monkeypatch):
 
 
 def test_stage_guard_bypasses_checks_for_scene_required_error(monkeypatch):
-    """已打 scene_required 标记的事件必须绕过 not_in_scene/agent 检查，确保落失败事件。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.api import session_store
 
@@ -330,7 +317,6 @@ def test_stage_guard_bypasses_checks_for_scene_required_error(monkeypatch):
 
 
 def test_issue_opened_fallback_wins_over_configured_dev_scene(monkeypatch):
-    """仓库已配 dev_scene 且开关开：真实无绑定时应先落兜底，而非被 dev_scene 抢先。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.mgmt import pipeline_config
     from src.api import session_store
@@ -358,7 +344,6 @@ def test_issue_opened_fallback_wins_over_configured_dev_scene(monkeypatch):
 
 
 def test_issue_opened_switch_off_goes_recommend_even_with_dev_scene(monkeypatch):
-    """开关关：一律走智能推荐，不再用仓库 dev_scene 作隐式默认。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.mgmt import pipeline_config
     from src.api import session_store
@@ -389,7 +374,6 @@ def test_issue_opened_switch_off_goes_recommend_even_with_dev_scene(monkeypatch)
 
 
 def test_sanitize_keeps_switch_on_when_fallback_invalid(monkeypatch):
-    """场景被删导致兜底失效时不自动改选/关开关：保留开关状态，由建单/派发直接报错。"""
     from src.kernel import prompt_builder as pb
 
     calls = []
@@ -431,7 +415,6 @@ def test_sanitize_keeps_switch_when_fallback_valid(monkeypatch):
 
 
 def test_config_api_readback_after_put(monkeypatch):
-    """接口回读证据：PUT 保存后 GET 能读到开关开/关与兜底场景。"""
     from src.domains.mgmt.routes import repos as repos_routes
 
     _add_scene(FB_SCENE)

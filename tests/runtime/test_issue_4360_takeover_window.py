@@ -1,8 +1,3 @@
-"""Issue #4360：allow_queue 接管 + F11 窗口治理验收用例。
-
-使用 sqlite 内存库驱动真实 service.claim_by_tag（不 mock 认领主路径），
-并直接覆盖 takeover_window 的窗口决策与 a2a_dispatch 的 hold 钩子。
-"""
 import datetime as _dt
 import json
 import sqlite3
@@ -144,7 +139,6 @@ def memdb(monkeypatch):
     monkeypatch.setattr(service, "db_lock", lock)
     monkeypatch.setattr(_sm, "db", conn)
     monkeypatch.setattr(_sm, "db_lock", lock)
-    # takeover_window 独立 db_pair：测试里绑定到同一内存库与锁。
     monkeypatch.setattr(tw, "db", conn)
     monkeypatch.setattr(tw, "db_lock", lock)
 
@@ -152,7 +146,6 @@ def memdb(monkeypatch):
     monkeypatch.setattr(_hs, "_cache", {})
     monkeypatch.setattr(_hs, "is_healthy", lambda *a, **k: True)
 
-    # current stage 由用例按需覆盖。
     monkeypatch.setattr(service, "_current_stage_for_claim",
                         lambda repo_key, issue_id: "coding")
 
@@ -203,7 +196,6 @@ def test_default_allow_queue_off(monkeypatch):
     assert tw.allow_queue_enabled() is False
     assert tw.allow_queue_enabled(None) is False
     assert tw.allow_queue_enabled(True) is True
-    # 阈值默认 60s，且低于下限被夹到 10s
     assert tw.hold_window_seconds() == 60
     assert tw.hold_window_seconds(1) == tw.HOLD_WINDOW_MIN_SECONDS
 
@@ -284,7 +276,6 @@ def test_expired_hold_proceeds_and_does_not_recreate(memdb):
     assert plan["action"] == "proceed"
     assert plan["reason"] == tw.WINDOW_PASSED_REASON
     assert _status(memdb, tid) == "cancelled"
-    # 再次派发不会为同事件新建第二个 placeholder（避免窗口无限续期）。
     again = tw.pre_dispatch_plan(
         "gitcode:o/r", 101, "#4360", "coding", [1], [1], allow_queue=True)
     assert again["action"] == "proceed"
@@ -450,7 +441,6 @@ def test_placeholder_enqueue_is_idempotent(memdb, monkeypatch):
 
 
 def test_request_allow_queue_tristate(monkeypatch):
-    """P1：显式 false 必须覆盖 env=1；未传才交给环境变量。"""
     monkeypatch.setenv(tw.ALLOW_QUEUE_ENV, "1")
     assert tw.request_allow_queue(None, {}) is None
     assert tw.allow_queue_enabled(tw.request_allow_queue(None, {})) is True
@@ -462,7 +452,6 @@ def test_request_allow_queue_tristate(monkeypatch):
 
 
 def test_force_and_reissue_skip_hold(memdb, monkeypatch):
-    """P2：人工处置 force/reissue 直接跳过 hold（终态/运行中都不拦）。"""
     from src.domains.runtime import a2a_dispatch as ad
     import src.api.session_store as _ss
     import src.domains.mgmt.pipeline_config as _pc
@@ -481,7 +470,6 @@ def test_force_and_reissue_skip_hold(memdb, monkeypatch):
     assert ad._maybe_pre_dispatch_hold(
         "gitcode:o/r", 204, "coding", {"type": "a2a_event"}, "4360",
         "coding-cli-1", 0, "", "opencode", True, reissue=True) is None
-    # 非 force 仍按终态短路（证明 force 是唯一放行来源）。
     blocked = ad._maybe_pre_dispatch_hold(
         "gitcode:o/r", 204, "coding", {"type": "a2a_event"}, "4360",
         "coding-cli-1", 0, "", "opencode", True)
@@ -489,7 +477,6 @@ def test_force_and_reissue_skip_hold(memdb, monkeypatch):
 
 
 def test_expired_earliest_keeps_later_window_placeholder(memdb):
-    """P3：过期最早清理后不得直接 proceed，需对剩余窗口内 queued 返回 already_held。"""
     _event(memdb, 104, "running")
     old = _placeholder(memdb, tid="t_ph_expired", seq=104, created_at=_now_iso(-3600))
     fresh = _placeholder(memdb, tid="t_ph_fresh", seq=104, created_at=_now_iso(-5))
@@ -499,14 +486,12 @@ def test_expired_earliest_keeps_later_window_placeholder(memdb):
     assert plan["placeholder_task_id"] == fresh
     assert _status(memdb, old) == "cancelled"
     assert _status(memdb, fresh) == "queued"
-    # 单一通道：过期占位被清理后，窗口内剩余占位可被 claimer 认领。
     _engine(memdb)
     claimed = service.claim_by_tag("coding", 1, allow_queue=True)
     assert claimed and claimed["id"] == fresh
 
 
 def test_all_expired_placeholders_cleaned_then_proceed(memdb):
-    """P3：全部过期 → 全部清理后放行，不残留可被认领的占位。"""
     _event(memdb, 106, "running")
     a = _placeholder(memdb, tid="t_ph_old_a", seq=106, created_at=_now_iso(-7200))
     b = _placeholder(memdb, tid="t_ph_old_b", seq=106, created_at=_now_iso(-3600))
@@ -519,7 +504,6 @@ def test_all_expired_placeholders_cleaned_then_proceed(memdb):
 
 
 def test_takeover_placeholder_forwards_pool_engine_source():
-    """P4/S1：event_pipeline 必须把独立 takeover 来源落库（不止是赋值）。"""
     import inspect
     from src.domains.runtime.pipeline import event_pipeline as _ep
 
@@ -529,7 +513,6 @@ def test_takeover_placeholder_forwards_pool_engine_source():
 
 
 def test_placeholder_select_and_dedupe_single_source():
-    """S3：占位 SELECT 列与去重状态不重复硬编码（常量单源）。"""
     import inspect
     from src.domains.runtime.engine import service as _svc
 
@@ -541,7 +524,6 @@ def test_placeholder_select_and_dedupe_single_source():
 
 
 def test_stage_cache_bounded(monkeypatch):
-    """S4：长跑进程 _STAGE_CACHE 必须有上限，不能按 key 单调增长。"""
     import src.api.session_store as _ss
 
     monkeypatch.setattr(service, "_STAGE_CACHE", {})

@@ -1,15 +1,3 @@
-"""Autopilot Feishu subscription notification tests (pure logic, no network IO).
-
-Covers the terminal-state notify pipeline introduced by the
-autopilot-feishu-subscription design:
-- parse_findings: `result` field passthrough + trailing-garbage stripping
-- _autopilot_result_level / build_exec_card: level mapping + card v2 shape
-- _notify_subscribers: idempotency guard + subscriber fanout (mocked outbound)
-
-The scheduler module is loaded lazily inside a session-scoped fixture so the
-conftest `_ensure_test_db` fixture can initialize the real (SQLite) test DB
-first; the notify tests then swap in an isolated in-memory DB.
-"""
 import asyncio
 import importlib.util
 import json
@@ -32,11 +20,6 @@ _SCHED = None
 
 @pytest.fixture(scope="module")
 def sched():
-    """Load scheduler.py standalone with stubbed config/session_manager.
-
-    Real src.kernel.session_manager stays intact for other tests (conftest already
-    initialized it); we install our stubs only around the standalone load.
-    """
     global _SCHED
     if _SCHED is not None:
         yield _SCHED
@@ -64,13 +47,11 @@ def sched():
         _SCHED = mod
         yield mod
     finally:
-        # restore real modules for the rest of the test session
         for k, v in saved.items():
             if v is not None:
                 sys.modules[k] = v
 
 
-# ===== parse_findings =====
 
 def test_parse_findings_result_field(sched):
     out = ('<!-- autopilot-findings\n'
@@ -101,7 +82,6 @@ def test_strip_trailing_garbage(sched):
     assert sched._strip_trailing_garbage('{"a":1}') == '{"a":1}'
 
 
-# ===== result level + card =====
 
 def test_result_level(sched):
     assert sched._autopilot_result_level("failed", {}) == "error"
@@ -120,7 +100,7 @@ def test_build_exec_card_v2(sched):
     buttons = [e for e in card["card_v2"]["body"]["elements"] if e.get("tag") == "button"]
     assert buttons and buttons[0]["behaviors"][0]["value"]["cmd"] == "/finding-list"
     assert buttons[0]["behaviors"][0]["value"]["exec_id"] == 1
-    json.dumps(card)  # serializable
+    json.dumps(card)
 
 
 def test_build_exec_card_empty_findings_no_button(sched):
@@ -134,7 +114,6 @@ def test_build_exec_card_failed_is_error(sched):
     assert card["template"] == "red"
 
 
-# ===== _notify_subscribers (mocked outbound) =====
 
 @pytest.fixture()
 def notify_env(sched):
@@ -164,8 +143,6 @@ def notify_env(sched):
 
     class _BM:
         api = "apiX"
-    # 用 sys.modules 打桩三个依赖模块 —— 必须保存并在 teardown 原样还原，
-    # 否则后续测试文件会拿到缺属性的假模块（曾导致 test_table* 大面积 ImportError）。
     _stub_names = ("src.api.main", "src.domains.runtime.issues_center", "src.kernel.prompt_builder")
     _saved_mods = {n: sys.modules.get(n) for n in _stub_names}
     fm = types.ModuleType("src.api.main")
@@ -173,14 +150,12 @@ def notify_env(sched):
     sys.modules["src.api.main"] = fm
     ic = types.ModuleType("src.domains.runtime.issues_center")
     ic._get_feishu_open_id_by_user_id = lambda uid: "ou-X"
-    # A2 M2 后的契约：返回 BotContext（有 app_id），api 由调用方按 app_id 取共享客户端
     ic._resolve_user_chat_bot = lambda bm, uid: types.SimpleNamespace(app_id="appX")
     sys.modules["src.domains.runtime.issues_center"] = ic
     pb = types.ModuleType("src.kernel.prompt_builder")
     pb._resolve_server_url = lambda rid=0: "http://web"
     sys.modules["src.kernel.prompt_builder"] = pb
 
-    # scheduler module captured db/db_lock at import time — patch them too
     old_sdb, old_slock = sched.db, sched.db_lock
     sched.db = conn
     sched.db_lock = sm.db_lock
@@ -200,8 +175,6 @@ def notify_env(sched):
 
 def test_notify_subscribers_fanout_and_idempotency(sched, notify_env):
     sent = notify_env["sent"]
-    # 保存并还原"当前事件循环"：本用例自建 loop 后若不还原，后续用
-    # asyncio.get_event_loop() 的测试会抛 RuntimeError: no current event loop。
     try:
         _prev_loop = asyncio.get_event_loop()
     except RuntimeError:
@@ -213,7 +186,6 @@ def test_notify_subscribers_fanout_and_idempotency(sched, notify_env):
         loop.run_until_complete(asyncio.sleep(0.1))
         assert sorted(sent) == [8, 9]
 
-        # second terminal hook must not double-send (notified=1 guard)
         sched._notify_subscribers(42, 7, "success", "again", {})
         loop.run_until_complete(asyncio.sleep(0.1))
         assert sorted(sent) == [8, 9]

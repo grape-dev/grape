@@ -1,4 +1,3 @@
-"""Issue #7734：worker 发行包守卫依赖完整性与构建期 import 冒烟回归。"""
 
 import io
 import os
@@ -14,7 +13,6 @@ REPO_KEY = "gitcode:owner/repo"
 
 
 def _make_pkg_tar(path, src_dirs=("kernel", "api", "domains")):
-    """用真实仓库 src 子树构造一个 grape-worker tar。"""
     root = os.path.dirname(wp.__file__)
     src_root = os.path.dirname(root)
     with tarfile.open(path, "w:gz") as tar:
@@ -45,7 +43,7 @@ def test_worker_import_coverage_covers_hook_dep_modules():
 def test_closure_smoke_passes_on_complete_package(tmp_path):
     pkg = str(tmp_path / "good.tar.gz")
     _make_pkg_tar(pkg)
-    wp._verify_hook_dep_closure(pkg)  # 不抛即通过
+    wp._verify_hook_dep_closure(pkg)
 
 
 def test_closure_smoke_rejects_package_missing_guard_dependency(tmp_path):

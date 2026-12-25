@@ -1,4 +1,3 @@
-"""CS1-01：security_rotation 模块拆分布局守卫（防回退为大单文件）。"""
 from __future__ import annotations
 
 import ast

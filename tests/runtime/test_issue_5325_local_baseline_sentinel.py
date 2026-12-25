@@ -1,11 +1,3 @@
-"""Issue #5325：local-* 本机工作区基线哨兵不得参与 SHA 校验 / 不得落库。
-
-验收：
-1. `_resolve_base_branch` 识别 `local-*` 为哨兵，按非基线回落真实基线；
-2. `_validate_issue_baseline` 收到 `expected=local-*` 时不做 fetch/rev-list/SHA 比对，
-   不抛 WorkspaceBaselineError，并留 `workspace.baseline_sentinel` 事件；
-3. 工作区归属标记 / 场景 work_branch 读取侧 / 承接分支校验均把哨兵归一，不再落脏值。
-"""
 import logging
 import types
 
@@ -80,7 +72,6 @@ class TestValidateIssueBaseline:
         repogit._write_workspace_marker(
             str(tmp_path), "5325", "coding", baseline="weekly-mys")
 
-        # strict=on 也必须通过：哨兵天然不等于 head，不能判 mismatch
         repogit._validate_issue_baseline(
             str(tmp_path), "5325", "coding", "local-dev-a",
             requested="local-dev-a", repo_key="gitcode:o/r", strict_override=True)
