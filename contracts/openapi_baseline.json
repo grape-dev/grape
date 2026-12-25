@@ -1,6 +1,6 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 520,
+  "endpoint_count": 521,
   "min_endpoint_count": 468,
   "groups": [
     "a2a",
@@ -44,6 +44,6 @@
     "track",
     "version"
   ],
-  "change_reason": "PR #7901 notify-prefs 5 operations; refresh contract copies on current tree for x-token-scope consistency",
-  "source_commit": "3ea9fa83b8"
+  "change_reason": "#7991 add sandbox template probe endpoint",
+  "source_commit": "unknown"
 }

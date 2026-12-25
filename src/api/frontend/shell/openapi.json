@@ -14461,6 +14461,76 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/settings/sandbox-templates/{tpl_id}/probe": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Queue an owner probe job for a sandbox template",
+        "operationId": "settings_sandbox_template_probe",
+        "parameters": [
+          {
+            "name": "tpl_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Tpl Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/settings/sandbox-providers/{provider_id}/scan-templates": {
       "post": {
         "tags": [
@@ -49352,6 +49422,7 @@
       "/api/settings/llm-credentials/{cred_id}/toggle",
       "/api/settings/runtime-credentials/{cid}/max-concurrent",
       "/api/settings/runtime-credentials/{cid}/repos",
+      "/api/settings/sandbox-templates/{tpl_id}/probe",
       "/api/skills/by-id/{skill_id}/copy-to-repo",
       "/api/tasks/commit-binding",
       "/api/tasks/preflight",
@@ -49578,7 +49649,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 513,
+  "x-endpoint-count": 514,
   "x-groups": [
     "a2a",
     "agents",
@@ -49621,6 +49692,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "3ea9fa83b8",
-  "x-generated-at": "2026-12-25T03:51:03.208075+00:00"
+  "x-source-commit": "unknown",
+  "x-generated-at": "2026-12-25T06:11:55.808467+00:00"
 }
