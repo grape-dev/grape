@@ -1,8 +1,8 @@
 """Issue #7463：PR #3672/#3826 收敛遗留项的行为回归。
 
 覆盖 OBS 引用单写格式必须按绑定技能名取键——多技能载荷取首个键会拉到非绑定技能包，
-随后物化校验失败并把任务归为可重派（QA 双轨第 13 轮）；物化、重拉与 requeue 预检
-三个消费面共用同一取键判据。
+随后物化校验失败并把任务归为可重派；物化、重拉、requeue 预检与接管资产
+（takeover._skill_assets）四个消费面共用同一取键判据。
 """
 import json
 import os
@@ -123,3 +123,27 @@ def test_takeover_assets_uses_bound_obs_key(monkeypatch):
     assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
     assert requested == ["skills/coding-cli/coding-cli.zip"]
     assert assets["zip_url"] == "https://obs.example/skills/coding-cli/coding-cli.zip"
+
+
+def test_takeover_assets_missing_bound_skill_obs_key_warns_without_fetch(monkeypatch):
+    import src.domains.runtime.storage as storage_mod
+    from src.domains.runtime.engine import takeover
+
+    requested = []
+
+    class _Storage:
+        def temporary_url(self, key, expires=300):
+            requested.append(key)
+            return f"https://obs.example/{key}"
+
+        def read_file(self, key, local_path):
+            return False
+
+    monkeypatch.setattr(storage_mod, "get_skill_storage", lambda: _Storage())
+    warnings = []
+    task = {"skill": "qa-cli", "skill_files": json.dumps(_MULTI_SKILL_FILES)}
+    assets = takeover._skill_assets(task, {"id": "u1"}, warnings)
+    assert "skill_obs_unavailable" in warnings
+    assert requested == []
+    assert assets["zip_url"] == ""
+    assert assets["files"] == {}

@@ -2914,7 +2914,7 @@ def _select_obs_ref_key(skill_files, skill: str) -> str:
     """引用单写格式按绑定技能名取 ``__obs_key__``（与 local_claimer 同源判定）。
 
     多技能载荷下不能取首个键：那会拉到非绑定技能的包，随后校验失败并被归为
-    可重派（Issue #7463 / QA 第 13 轮）。
+    可重派（Issue #7463）。
     """
     from src.domains.runtime.engine.local_claimer import _obs_key_from_skill_files
     return _obs_key_from_skill_files(skill_files, skill)
