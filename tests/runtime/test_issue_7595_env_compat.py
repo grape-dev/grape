@@ -207,14 +207,22 @@ def test_hook_template_temp_dir_cygpath_and_interpreter_chain(tmp_path):
     subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=True, env=env)
     assert bg.install_pre_push_hook(str(repo), "gitcode:owner/repo") is True
     hook = (repo / ".git" / "hooks" / "pre-push").read_text(encoding="utf-8")
-    assert "${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-/tmp}}}}" in hook
-    assert "cygpath -u" in hook
-    assert "Scripts/python.exe" in hook
+    assert "_grape_select_tmpdir" in hook
+    assert '_grape_try_tmpdir "$TMPDIR"' in hook
+    assert '_grape_try_tmpdir "$TEMP"' in hook
+    assert '_grape_try_tmpdir "$TMP"' in hook
     assert "command -v python3" in hook
     assert "command -v python" in hook
-    assert "command -v py" in hook and 'PYARGS="-3"' in hook
+    assert "command -v py" in hook and '_probe_py "$_P" "-3" "py -3"' in hook
+    assert 'PYARG=""' in hook
+    assert "_is_shim" in hook and "WindowsApps-shim" in hook
     assert "reason_code=dependency-unavailable" in hook
-    assert "exit 0" not in hook.split("if [ -z \"$PY\" ]")[1].split("fi")[0]
+    no_candidate = hook.split('if [ -n "$HAD_CANDIDATE" ]; then', 1)[1].split(
+        "\n    fi\n", 1)[1]
+    blocked_branch = no_candidate.split(
+        'echo "[branch-guard] BLOCKED', 1)[1].split("\nfi\n", 1)[0]
+    assert "exit 1" in blocked_branch
+    assert "exit 0" not in blocked_branch
 
 
 def test_hook_without_python_blocks_nonzero_with_reason_code(tmp_path):
@@ -231,7 +239,7 @@ def test_hook_without_python_blocks_nonzero_with_reason_code(tmp_path):
 
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("git", "mktemp", "dirname", "rm", "cat", "uname"):
+    for name in ("git", "mktemp", "dirname", "rm", "cat", "uname", "mkdir", "tr"):
         src = subprocess.run(["which", name], capture_output=True, text=True).stdout.strip()
         if src:
             os.symlink(src, bindir / name)
@@ -249,12 +257,8 @@ def test_hook_without_python_blocks_nonzero_with_reason_code(tmp_path):
 def test_os_adapter_windows_temp_converts_msys_path(monkeypatch):
     from src.domains.runtime.engine import os_adapter
     monkeypatch.setattr(os_adapter, "_IS_WINDOWS", True)
-    monkeypatch.setenv("TEMP", "/msys/tmp")
-    monkeypatch.setenv("TMP", "/msys/tmp")
+    monkeypatch.setattr(os_adapter, "_win32_temp_path", lambda: "")
+    monkeypatch.setenv("TEMP", "/c/msys/tmp")
+    monkeypatch.setenv("TMP", "/c/msys/tmp")
 
-    class _R:
-        returncode = 0
-        stdout = "C:\\msys\\tmp\n"
-
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _R())
     assert os_adapter.temp_dir() == "C:\\msys\\tmp"
