@@ -15052,4 +15052,18 @@ register_migration(
     kind="safe",
     domains=("runtime",),
     fn=_fn_channel_health_owner_last_ok,
-    post_check=_post_channel_health_owner_last_ok,)
+    post_check=_post_channel_health_owner_last_ok,
+)
+
+from src.domains.runtime.migrations.health_snapshot_keyset_index import (  # noqa: E402
+    ensure_health_snapshot_keyset_index as _fn_health_snapshot_keyset_index,
+    verify_health_snapshot_keyset_index as _post_health_snapshot_keyset_index,
+)
+register_migration(
+    version="202612130002",
+    name="issue6818-agent-tasks-runtime-completed-id-index",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_health_snapshot_keyset_index,
+    post_check=_post_health_snapshot_keyset_index,
+)

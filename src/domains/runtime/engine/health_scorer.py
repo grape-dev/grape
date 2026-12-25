@@ -91,8 +91,6 @@ _MIN_SAMPLES = int(os.environ.get("HEALTH_MIN_SAMPLES", "5"))
 # 异常标记自动消除、健康分回升（自愈）。默认 72h，env HEALTH_FAILURE_DECAY_HOURS 可调。
 _FAILURE_DECAY_HOURS = float(os.environ.get("HEALTH_FAILURE_DECAY_HOURS", "72"))
 
-# Issue #6818：终态行快照分页页大小——单次快照锁持锁上限 = 一页索引扫描，
-# 窗口行数增长只增加页数、不抬高单次持锁时长。
 _SNAPSHOT_PAGE_SIZE = int(os.environ.get("HEALTH_SNAPSHOT_PAGE_SIZE", "500"))
 
 # ===== 内存缓存 =====
@@ -307,9 +305,10 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     逐行判断占用进程级 `_lock()`。MySQL 下快照读整体不持进程锁。
     异常时返回空快照。
 
-    Issue #6818：终态行按 `_SNAPSHOT_PAGE_SIZE` 分页取全量，每页独立进出快照锁
-    （SQLite 单连接串行段按页截断，单次持锁不随窗口行数线性增长）；聚合口径
-    不变——仍取全量行，`_aggregate_task_rows` 逐行判断不动。
+    Issue #6818：终态行按 `_SNAPSHOT_PAGE_SIZE` 以 (completed_at, id) 键集分页取全量，
+    每页独立进出快照锁（SQLite 单连接串行段按页截断，单次持锁不随窗口行数线性增长），
+    且每页只需索引定位游标、不重扫已取行；聚合口径不变——仍取全量行，
+    `_aggregate_task_rows` 逐行判断不动。
     """
     rows: list = []
     last_status = ""
@@ -317,41 +316,44 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     try:
         from src.domains.runtime.engine.result_validity import zero_delivery_categories
         _zc = zero_delivery_categories()
-        _old_cols = "status, completed_at, exit_code, failure_category"
-        _new_cols = "status, completed_at, exit_code"
-        # Issue #4902：补 exit_code + timeout_failed 口径——
-        # completed 但非零退出 / 超时均不得计为成功（否则静默挂起引擎仍健康）。
-        # Issue #4888：failure_category 参与聚合，sandbox_resource（平台限流/资源
-        # 耗尽）不计入引擎失败。旧库未迁移缺该列时回退（category 视为空）。
-        def _page_query(c, offset: int) -> list:
-            # id 作并列名次决胜：OFFSET 翻页必须全序，否则并列 completed_at 的行
-            # 会在页间漏取/重取（单发查询无此问题，聚合计数不受并列序影响）。
-            try:
-                c.execute(
-                    f"SELECT {_old_cols} FROM agent_tasks "
-                    "WHERE runtime_id=? AND created_at >= ? "
-                    "AND status IN ('completed','failed','cancelled','timeout_failed') "
-                    "ORDER BY completed_at DESC, id DESC LIMIT ? OFFSET ?",
-                    (runtime_id, window, _SNAPSHOT_PAGE_SIZE, offset))
-            except Exception:
-                c.execute(
-                    f"SELECT {_new_cols} FROM agent_tasks "
-                    "WHERE runtime_id=? AND created_at >= ? "
-                    "AND status IN ('completed','failed','cancelled','timeout_failed') "
-                    "ORDER BY completed_at DESC, id DESC LIMIT ? OFFSET ?",
-                    (runtime_id, window, _SNAPSHOT_PAGE_SIZE, offset))
-            return list(c.fetchall() or [])
+        _old_cols = "status, completed_at, exit_code, failure_category, id"
+        _new_cols = "status, completed_at, exit_code, '' AS failure_category, id"
 
-        _offset = 0
+        def _page_query(c, cursor) -> list:
+            where = ("WHERE runtime_id=? AND created_at >= ? "
+                     "AND status IN ('completed','failed','cancelled','timeout_failed') ")
+            params = [runtime_id, window]
+            if cursor is not None:
+                _comp, _id = cursor
+                if _comp is None:
+                    where += "AND completed_at IS NULL AND id < ? "
+                    params.append(_id)
+                else:
+                    where += ("AND (completed_at < ? OR (completed_at = ? AND id < ?) "
+                              "OR completed_at IS NULL) ")
+                    params.extend([_comp, _comp, _id])
+            params.append(_SNAPSHOT_PAGE_SIZE)
+            for _cols in (_old_cols, _new_cols):
+                try:
+                    c.execute(
+                        f"SELECT {_cols} FROM agent_tasks {where} "
+                        "ORDER BY completed_at DESC, id DESC LIMIT ?",
+                        params)
+                    return list(c.fetchall() or [])
+                except Exception:
+                    continue
+            return []
+
+        _cursor = None
         with lock_owner(f"health:stats:{runtime_id}"):
             while True:
                 with _snapshot_read_lock():
                     c = _db().cursor()
-                    _page = _page_query(c, _offset)
+                    _page = _page_query(c, _cursor)
                 rows.extend(_page)
                 if len(_page) < _SNAPSHOT_PAGE_SIZE:
                     break
-                _offset += _SNAPSHOT_PAGE_SIZE
+                _cursor = (_page[-1][1], _page[-1][4])
             with _snapshot_read_lock():
                 c = _db().cursor()
                 c.execute(

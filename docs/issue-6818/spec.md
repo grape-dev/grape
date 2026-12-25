@@ -18,7 +18,8 @@
 - 计算与落表只保留在 runtime 域后台周期 scorer / 任务终态触发，短锁落表。
 - 跨域读只走 `src/domains/runtime/public/` 只读入口，insight 不直连写 runtime 表。
 - `is_healthy` / `claim_by_tag` 拒派判据语义不变。
-- 无 DDL / 无新表 / 不改 table_ownership；#6808 关联验收但不夹带 schema 变更。
+- 无新表 / 不改 table_ownership；仅登记式迁移新增 `idx_agent_tasks_runtime_completed_id`
+  支持 (completed_at, id) 键集分页；#6808 关联验收但不夹带其 schema 变更。
 
 ## 验收
 请求内持锁峰值 <1.0s；读路径无 compute/persist 调用栈且 GET 不写表；

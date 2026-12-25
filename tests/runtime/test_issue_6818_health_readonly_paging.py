@@ -132,7 +132,7 @@ def _seed_terminal_rows(rid: int, n: int, status: str = "completed"):
 
 
 def test_snapshot_task_rows_paginated_keeps_aggregate_semantics(monkeypatch):
-    """分页取行：页大小切成 3、行数 11 → 全量行都取到，聚合口径不回退。"""
+    """键集分页取行：页大小切成 3、行数 11 → 全量行都取到，聚合口径不回退。"""
     _clean()
     rid = _seed_runtime()
     _seed_terminal_rows(rid, 11)
@@ -148,3 +148,38 @@ def test_snapshot_task_rows_paginated_keeps_aggregate_semantics(monkeypatch):
         assert last_status == "completed"
     finally:
         _clean()
+
+
+def test_snapshot_task_rows_keyset_ties_across_pages(monkeypatch):
+    """并列 completed_at 跨页边界：按键集 (completed_at, id) 不漏取不重取。"""
+    _clean()
+    rid = _seed_runtime()
+    tied = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    with db_lock:
+        c = db.cursor()
+        for i in range(7):
+            c.execute(
+                "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, attempts, status, "
+                "created_at, prompt, completed_at, exit_code) "
+                "VALUES (?, 1, ?, 1, 'completed', ?, 'p', ?, 0)",
+                (f"i6818-tie-{i}", rid, tied, tied))
+        db.commit()
+    try:
+        monkeypatch.setattr(health_scorer, "_SNAPSHOT_PAGE_SIZE", 2, raising=False)
+        window = health_scorer._to_sql_utc(health_scorer._window_start())
+        rows, _last, _zero = health_scorer._snapshot_task_rows(rid, window)
+        assert len(rows) == 7
+        assert len({r[4] for r in rows}) == 7
+        stats = health_scorer._fetch_task_stats(rid)
+        assert stats["total"] == 7
+        assert stats["completed"] == 7
+    finally:
+        _clean()
+
+
+def test_keyset_index_migration_idempotent_and_verified():
+    """键集索引迁移幂等且 post_check 通过。"""
+    from src.domains.runtime.migrations import health_snapshot_keyset_index as mig
+    mig.ensure_health_snapshot_keyset_index()
+    mig.ensure_health_snapshot_keyset_index()
+    mig.verify_health_snapshot_keyset_index()
