@@ -137,7 +137,7 @@
 | ID | 层级 | 场景 | 步骤 | 预期 |
 |---|---|---|---|---|
 | A3-A1 | IT | 审计列表 | 造审计数据 | 按 actor/action/时间/目标过滤分页正确 |
-| A3-A2 | IT | CSV 导出 | GET `/api/admin/audit/export` | 返回 CSV，含头部；数据完整 |
+| A3-A2 | IT | 平台审计列表 | 管理台平台审计页分页 | 直接读取 mgmt `audit_logs_admin_v`，分页与筛选正确 |
 | A3-A3 | SEC | 审计权限 | user 调 audit 端点 | 403 |
 
 ---
