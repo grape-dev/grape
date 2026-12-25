@@ -1,15 +1,3 @@
-"""评审第 4 组（2）：DevBox 全局 Provider 新建 = 落库 + pending + 立即入队 validate_cred。
-
-覆盖 admin 全局 Worker 新建路径（``admin_create_global_worker(provider_mode='new')``）：
-- Provider 行 validation_status=pending，且已有一条 queued validate_cred job；
-- 响应体带 validation_status / job_id / validation（不 claim 也能看到待校验）；
-- 同 Provider 重复入队幂等（同一未完成 job 不重复投递）；
-- 入队失败必须 log.error 且响应体体现（validation.reason / warnings），不得静默。
-
-管理员直建 Provider（``admin_create_provider``）的 pending+入队已由
-tests/mgmt/test_provider_config_change_revalidate.py 覆盖；用户个人路径由
-tests/mgmt/test_devbox_deferred_validation.py 覆盖，这里不重复造第二套。
-"""
 from __future__ import annotations
 
 import logging
@@ -26,7 +14,6 @@ def _patch_side_effects(monkeypatch):
     monkeypatch.setattr(worker_package, "ensure_package_ready", lambda: None)
     monkeypatch.setattr(crypto, "encrypt", lambda s: "enc:" + str(s or ""))
     monkeypatch.setattr(crypto, "decrypt", lambda s: str(s or "").removeprefix("enc:"))
-    # 某些路径会做配置指纹（读 provider_config.endpoint/api_key_enc），保持加密/解密对称。
     return crypto
 
 
@@ -106,7 +93,6 @@ def test_global_devbox_create_starts_pending_and_enqueues_immediately(monkeypatc
         assert len(jobs) == 1, f"新建必须立即入队 1 条 validate_cred: {jobs}"
         assert str(jobs[0][1]) == "queued"
 
-        # 幂等：同一 Provider 的未完成校验 job 复用，不再重复投递。
         from src.domains.mgmt.public import requeue_provider_validation
         again = requeue_provider_validation(pid, cid, created_by="console-admin")
         assert again["queued"] is True
@@ -118,7 +104,6 @@ def test_global_devbox_create_starts_pending_and_enqueues_immediately(monkeypatc
 
 
 def test_global_devbox_enqueue_failure_is_logged_and_visible(monkeypatch, caplog):
-    """入队失败：log.error + 响应体 validation/warnings，不得静默留 pending。"""
     _patch_side_effects(monkeypatch)
     import src.domains.mgmt.public as mgmt_public
 

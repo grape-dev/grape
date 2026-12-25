@@ -1,14 +1,3 @@
-"""Issue #3244：finish 幂等分支按会话状态细分。
-
-回归缺陷：expired 会话调用 `POST /api/takeover/sessions/{id}/finish` 时，
-幂等分支不做任何动作却返回 `{ok:true}`，客户端误渲染“交回完成”。
-
-本套用例覆盖三路径：
-1. expired → 409 `session_expired` + 恢复指引，不写事件终态；
-2. active → 正常 finish（事件终态 + 会话 finished）；
-3. finished 重复 finish → 幂等 `changed:false`。
-另补 aborted 与未知状态两类非法终态不得假成功的兜底用例。
-"""
 
 import pytest
 from fastapi.testclient import TestClient
@@ -106,7 +95,6 @@ def client():
 
 
 def test_expired_finish_returns_structured_conflict(client):
-    """expired 会话 finish 必须 409 + 恢复指引，不再零动作假成功。"""
     _seed()
     sid = _start(client)
     _exec("UPDATE takeover_sessions SET status='expired', active_key=NULL WHERE id=?", (sid,))
@@ -120,13 +108,11 @@ def test_expired_finish_returns_structured_conflict(client):
     assert body["recovery"] == "restart_takeover"
     assert body["recovery_hint"]
     assert body.get("request_id")
-    # 不得写事件终态、不得改动会话状态
     assert _get("SELECT status FROM events WHERE seq=?", (SEQ,))[0] == "takeover"
     assert _get("SELECT status FROM takeover_sessions WHERE id=?", (sid,))[0] == "expired"
 
 
 def test_aborted_finish_returns_structured_conflict(client):
-    """aborted 等非法终态同样不得假成功。"""
     _seed()
     sid = _start(client)
     _exec("UPDATE takeover_sessions SET status='aborted', active_key=NULL WHERE id=?", (sid,))
@@ -141,7 +127,6 @@ def test_aborted_finish_returns_structured_conflict(client):
 
 
 def test_active_finish_still_completes_and_repeat_is_idempotent(client, monkeypatch):
-    """active 正常 finish 不变；随后重复 finish 保持幂等 changed:false。"""
     _seed()
     sid = _start(client)
 
@@ -163,7 +148,6 @@ def test_active_finish_still_completes_and_repeat_is_idempotent(client, monkeypa
     assert r2.json()["status"] == "finished"
 
 def test_unknown_status_finish_returns_not_finishable(client):
-    """未知/非终态会话 finish 必须落到 session_not_finishable 兜底，不得假成功。"""
     _seed()
     sid = _start(client)
     _exec("UPDATE takeover_sessions SET status='unknown_state', active_key=NULL WHERE id=?", (sid,))
@@ -177,6 +161,5 @@ def test_unknown_status_finish_returns_not_finishable(client):
     assert body["recovery"] == "restart_takeover"
     assert body["recovery_hint"]
     assert body.get("request_id")
-    # 不得写事件终态、不得改动会话状态
     assert _get("SELECT status FROM events WHERE seq=?", (SEQ,))[0] == "takeover"
     assert _get("SELECT status FROM takeover_sessions WHERE id=?", (sid,))[0] == "unknown_state"

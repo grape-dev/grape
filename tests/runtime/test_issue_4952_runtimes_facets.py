@@ -1,11 +1,3 @@
-"""Issue #4952: agent-runtimes / runtime-devices 响应 facets 契约测试。
-
-口径：
-- facets 在 q/scope/range 之后、type/scene/tag 过滤与分页切片之前派生，
-  覆盖全量可见集并对 page_type / scene_tags / agent_tags 去重；
-- facets 与 health_stats 同响应 piggyback，翻页稳定、选中筛选项后不消失；
-- runtime-devices 同样下发 facets（设备侧场景/标签取自承载引擎）。
-"""
 import datetime as _dt
 import os
 import sys
@@ -29,7 +21,7 @@ def _ts(seconds_ago: float) -> str:
 
 
 def _headers():
-    from tests.api.test_api_routes import _jwt_access_token, setup_module  # noqa: F401
+    from tests.api.test_api_routes import _jwt_access_token, setup_module
     from src.kernel.session_manager import db as _db, db_lock as _dl
     with _dl:
         c = _db.cursor()
@@ -111,7 +103,6 @@ class TestAgentRuntimesFacets:
                 f"/api/settings/agent-runtimes?page=1&page_size=1&q={_ENG_PREFIX}&type=codex",
                 headers=_headers()).json()
             assert d["total"] == 2
-            # 选中 type 后档位仍来自全量可见集（facets 先于 type 过滤）
             assert d["facets"]["types"] == ["codex", "hermes", "opencode"]
             assert d["facets"]["scenes"] == ["dev", "prod"]
         finally:

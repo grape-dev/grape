@@ -1,12 +1,3 @@
-"""Issue #4461：UsageCollector 的 ACP 直报 / 云沙箱账本导出口径。
-
-覆盖 Spec 关键选型 4/6：
-- `feed()` 返回本条记录并给单调 `turn`（云沙箱实时逐轮上报依赖它拿记录）；
-- `finish()` 直报优先（#727 口径）→ 账本兜底（#4461），两路互斥不双计；
-- aishell 的 "context usage ..." 上下文占用字符串不产生台账行（语义隔离）；
-- 云沙箱账本型引擎（hwcloud 日志 / aishell 会话文件）导出到本机镜像后可解析；
-- 同一条记录重放得到同一个稳定 dedup_key（幂等，不翻倍）。
-"""
 import json
 import sqlite3
 
@@ -14,7 +5,6 @@ import pytest
 
 
 def _tmp_sqlite(statements, db_path):
-    """建临时 sqlite 账本（同 tests/insight/test_obs_llm_usage.py 的口径）。"""
     conn = sqlite3.connect(db_path)
     try:
         for stmt in statements:
@@ -52,13 +42,12 @@ class TestFeedTurn:
 
         col = UsageCollector("codex", cwd="/tmp/none")
         col.feed("usage", {"input": 1, "output": 0})
-        col._fed.append({"input": 9, "output": 9, "turn": 1})   # 同 turn 覆盖
+        col._fed.append({"input": 9, "output": 9, "turn": 1})
         got = col.finish()
         assert len(got) == 1 and got[0]["input"] == 9
 
 
 class TestContextUsageIsolation:
-    """aishell 的 usage_update = {used,size} 上下文占用，不是计费 token。"""
 
     @pytest.mark.parametrize("engine", ["aishell", "aishell-dsh", "hwcloud"])
     def test_context_usage_string_never_recorded(self, engine):
@@ -71,11 +60,6 @@ class TestContextUsageIsolation:
 
 class TestFinishPrecedence:
     def test_direct_report_wins_over_ledger(self, tmp_path, monkeypatch):
-        """PR !2367 裁定（2026-11-27）：hermes_cumulative 改账本优先、直报兜底
-        （_prefer_ledger）。两路仍是同一笔开销的两路观察、互斥防双计——但方向
-        反转：本机 de facto 一直是账本口径（直报链路从未成功过），且直报不含
-        辅助调用。账本可读时账本赢（500/50），fed 仅在账本不可读时兜底
-        （见 test_fed_fallback_when_sandbox_ledger_unreadable）。"""
         from src.domains.runtime.engine import usage_collect as uc
 
         db_path = str(tmp_path / "state.db")
@@ -91,12 +75,10 @@ class TestFinishPrecedence:
         col.feed("usage", {"model": "glm-5.3", "input": 120, "output": 30})
         got = col.finish()
         assert len(got) == 1, "两路只取一条，混用会双计"
-        # 账本优先（裁定反转）：500/50 来自账本，120/30 的直报不混入
         assert got[0]["input"] == 500 and got[0]["output"] == 50
         assert got[0]["_tier"] == "ledger"
 
     def test_fed_fallback_when_sandbox_ledger_unreadable(self, tmp_path):
-        """云沙箱：账本在沙箱内、主机读不到 → 返回直报记录（#4461 回退），不假装 0。"""
         from src.domains.runtime.engine.usage_collect import UsageCollector
 
         col = UsageCollector("hermes", cwd="/home/user/repo",
@@ -108,7 +90,6 @@ class TestFinishPrecedence:
         assert got[0]["input"] == 100 and got[0]["output"] == 20
 
     def test_ledger_used_when_no_direct_report(self, tmp_path, monkeypatch):
-        """无直报（账本型引擎）→ 仍以账本为准。"""
         from src.domains.runtime.engine import usage_collect as uc
 
         db_path = str(tmp_path / "state.db")
@@ -144,7 +125,6 @@ class TestSandboxLedgerExport:
             "/home/user/.aishell/sessions/--home-user-repo--/s-1/session.v4.jsonl.zstd")
 
     def test_hermes_has_no_db_export_spec(self):
-        """hermes 走 ACP 直报，不导 state.db（WAL 多文件导出易残缺）。"""
         from src.domains.runtime.engine.usage_collect import UsageCollector
 
         col = UsageCollector("hermes", cwd="/home/user/repo", session_id="s-1",
@@ -188,18 +168,15 @@ class TestSandboxLedgerExport:
         assert got and got[0]["input"] == 5
 
     def test_parse_aishell_session_file_param_reads_that_file(self, tmp_path):
-        """`session_file` 直指导出镜像（不经 sessions_root 推导）。"""
         from src.domains.runtime.engine import usage_collect as uc
 
         path = tmp_path / "session.v4.jsonl.zstd"
         path.write_bytes(b"not-a-real-zstd")
-        # 解码失败必须 fail-open（返回 []），不能抛给任务主链路
         assert uc.parse_aishell_session_usage("/repo", "s-1", session_file=str(path)) == []
 
 
 class TestCloudIsolation:
     def test_cloud_never_reads_host_shared_ledger(self, tmp_path, monkeypatch):
-        """云沙箱 home 未知时不读主机 `~/.hermes/state.db`（那是别的运行的账本）。"""
         from src.domains.runtime.engine import usage_collect as uc
 
         host_home = tmp_path / "host-hermes"
@@ -221,11 +198,6 @@ class TestCloudIsolation:
 
 
 class TestHostSharedHwcloudLog:
-    """主机级 `~/.hwcloud/logs/hwcloud.log` 是所有任务共享的日志（Issue #6456）。
-
-    没有 start() 基线就没有可信起点——整文件回读会把历史行计入本次任务；老版本
-    行没有 cwd 键，无法归属到任何任务——两种都不读不算，绝不冒充本次用量。
-    """
 
     def _host_log(self, tmp_path):
         d = tmp_path / ".hwcloud" / "logs"
@@ -247,7 +219,6 @@ class TestHostSharedHwcloudLog:
         from src.domains.runtime.engine import usage_collect as uc
         path = self._host_log(tmp_path)
         with open(path, "w", encoding="utf-8") as f:
-            # 老版本 CLI 的历史行：没有 cwd/session 键，行级过滤无法排除
             f.write(self._line(None, None, model="", inp=111))
         monkeypatch.setattr(uc, "_home_dir", lambda home="": str(tmp_path))
 
@@ -258,21 +229,20 @@ class TestHostSharedHwcloudLog:
         from src.domains.runtime.engine import usage_collect as uc
         path = self._host_log(tmp_path)
         with open(path, "w", encoding="utf-8") as f:
-            f.write(self._line("/tmp/this-task", "this-sid", inp=111))  # start 之前的历史行
+            f.write(self._line("/tmp/this-task", "this-sid", inp=111))
         monkeypatch.setattr(uc, "_home_dir", lambda home="": str(tmp_path))
 
         col = uc.UsageCollector("hwcloud", cwd="/tmp/this-task", session_id="this-sid")
         col.start()
         with open(path, "a", encoding="utf-8") as f:
-            f.write(self._line("/tmp/this-task", "this-sid", inp=7))  # 本次新增、可归属
-            f.write(self._line(None, "this-sid", inp=5))              # 新增但无 cwd——无法归属
+            f.write(self._line("/tmp/this-task", "this-sid", inp=7))
+            f.write(self._line(None, "this-sid", inp=5))
         got = col.finish()
         assert [(r["model"], r["input"]) for r in got] == [("glm-5.3", 7)], got
 
 
 class TestReplayIdempotency:
     def test_same_record_yields_same_dedup_key(self):
-        """服务端稳定键：同 (task_id, source, model, turn) 重放 → 同一个 dedup_key。"""
         from src.domains.insight.observability.llm_usage import (
             dedup_key_for, normalize_model, stable_seq,
         )

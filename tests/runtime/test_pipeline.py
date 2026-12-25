@@ -1,7 +1,5 @@
-"""Pipeline 单元测试：_get_issue_pipeline 的 latest_event + current_owner 逻辑"""
 import sys, os
 
-# 强制使用独立测试库
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
 
@@ -18,7 +16,6 @@ def _ev(seq, issue_id, event_type, agent_type, title, status, actor, created_at=
 
 
 def _mock_bots():
-    """mock get_all_bot_usernames + get_agent_display_name（函数内 import，用 patch）"""
     return patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]), \
            patch("src.domains.runtime.pipeline.event_pipeline.get_agent_display_name", side_effect=lambda at: {
                "issue": "Issue Agent", "coding": "Coding Agent", "qa": "QA Agent",
@@ -31,7 +28,7 @@ class TestPipeline:
         with _mock_bots()[0], _mock_bots()[1]:
             p = _get_issue_pipeline("owner/repo", "#1", events)
         assert p is not None
-        assert p["statuses"] == [0, 2, 0, 0, 0], p["statuses"]  # issue 是第 2 个 agent
+        assert p["statuses"] == [0, 2, 0, 0, 0], p["statuses"]
         assert p["stages"][1]["latest_event"]["title"] == "issue_opened"
         assert p["current_owner"] == "Issue Agent"
 
@@ -57,7 +54,7 @@ class TestPipeline:
             p = _get_issue_pipeline("owner/repo", "#1", events)
         assert p["statuses"] == [0, 2, 2, 1, 0], p["statuses"]
         assert p["result"] == "Processing"
-        assert p["current_owner"] == "QA Agent"  # 最后一个 running 阶段
+        assert p["current_owner"] == "QA Agent"
 
     def test_running_stage_is_current_owner(self):
         events = [
@@ -106,14 +103,11 @@ class TestPipeline:
         events = [_ev(1, "#1", "issue_opened", "issue", "issue_opened", "completed", "grape_bot")]
         with _mock_bots()[0], _mock_bots()[1]:
             p = _get_issue_pipeline("owner/repo", "#1", events)
-        # SRE 无事件 → statuses 为 0，latest_event 为 None
         assert p["statuses"][4] == 0
         assert p["stages"][4]["latest_event"] is None
 
-    # ===== Issue assignee 责任人 =====
 
     def test_assignee_returns_feishu_name(self):
-        """有 assignee 且有飞书映射 → 责任人 = 飞书昵称"""
         events = [_ev(1, "#1", "issue_opened", "issue", "issue_opened", "completed", "grape_bot",
                       payload={"object_attributes": {"assignee": "younger_eric"}})]
         with _mock_bots()[0], _mock_bots()[1], \
@@ -122,7 +116,6 @@ class TestPipeline:
         assert p["current_owner"] == "吴扬"
 
     def test_assignee_no_feishu_mapping_returns_username(self):
-        """有 assignee 无飞书映射 → 责任人 = GitCode 用户名"""
         events = [_ev(1, "#1", "issue_opened", "issue", "issue_opened", "completed", "grape_bot",
                       payload={"object_attributes": {"assignee": "younger_eric"}})]
         with _mock_bots()[0], _mock_bots()[1], \
@@ -131,7 +124,6 @@ class TestPipeline:
         assert p["current_owner"] == "younger_eric"
 
     def test_assignee_dict_username(self):
-        """assignee 为 dict（含 username 字段）也能解析"""
         events = [_ev(1, "#1", "issue_opened", "issue", "issue_opened", "completed", "grape_bot",
                       payload={"issue": {"assignee": {"username": "alice"}}})]
         with _mock_bots()[0], _mock_bots()[1], \
@@ -140,7 +132,6 @@ class TestPipeline:
         assert p["current_owner"] == "alice"
 
     def test_assignee_change_takes_latest(self):
-        """assignee 变更 → 取最新事件的 assignee"""
         events = [
             _ev(1, "#1", "issue_opened", "issue", "issue_opened", "completed", "grape_bot",
                 payload={"object_attributes": {"assignee": "old_owner"}}),
@@ -153,7 +144,6 @@ class TestPipeline:
         assert p["current_owner"] == "new_owner"
 
     def test_assignee_json_string_payload(self):
-        """payload 为 JSON 字符串（DB 存储形态）也能解析"""
         import json as _json
         events = [_ev(1, "#1", "issue_opened", "issue", "issue_opened", "completed", "grape_bot",
                       payload=_json.dumps({"object_attributes": {"assignee": "bob"}}))]
@@ -163,7 +153,6 @@ class TestPipeline:
         assert p["current_owner"] == "bob"
 
     def test_no_assignee_falls_back_to_actor(self):
-        """无 assignee → 回退现有 actor 推断（bot → Agent 名）"""
         events = [_ev(1, "#1", "issue_opened", "issue", "issue_opened", "completed", "grape_bot")]
         with _mock_bots()[0], _mock_bots()[1]:
             p = _get_issue_pipeline("owner/repo", "#1", events)
@@ -171,7 +160,6 @@ class TestPipeline:
 
 
 class TestExecutingDerivation:
-    """前端 B：executing 由 agent_tasks 实时派生（见 multi-issue-isolation-design.md §4.4）"""
 
     @pytest.fixture(autouse=True)
     def _clean_tasks(self):
@@ -203,7 +191,6 @@ class TestExecutingDerivation:
         assert _running_issue_ids("gitcode:org/pipeline-test") == set()
 
     def test_pipeline_issues_sorted_latest_first(self):
-        """最新活动的 issue 排最前（原为 issue 首次出现顺序，最早 issue 恒在前）。"""
         from fastapi.testclient import TestClient
         from src.api.main import app
         from src.api.deps import get_current_user
@@ -212,13 +199,10 @@ class TestExecutingDerivation:
             return {"id": 1, "username": "tester", "nickname": "T"}
         app.dependency_overrides[get_current_user] = _fake_user
 
-        # 清空该 repo 的 events
         with db_lock:
             db.cursor().execute("DELETE FROM events WHERE repo_key='gitcode:org/pipeline-test'")
             db.commit()
 
-        # 插入两个 issue 的事件：issue A 先出现（seq 1-2），issue B 后出现（seq 3）
-        # B 最新活动 seq=3 > A 最新活动 seq=2 → 排序后 B 应在前
         rows = [
             (1, "#A", "issue_opened", "vod", "tA", "completed", "alice"),
             (2, "#A", "issue_comment", "vod", "tA", "completed", "alice"),
@@ -237,10 +221,8 @@ class TestExecutingDerivation:
         r = client.get("/api/pipeline/org/pipeline-test")
         assert r.status_code == 200, r.text
         data = r.json()
-        # active 应为最新活动的 issue（B，seq=3 最新）
         assert data["active"]["issue_id"] == "#B", \
             f"最新活动的 issue 应排最前(active), got {data['active']['issue_id']}"
-        # history 第一条应为 A（次新）
         assert data["history"][0]["issue_id"] == "#A", \
             f"history 第一条应为 A, got {[h['issue_id'] for h in data['history']]}"
         app.dependency_overrides.clear()
@@ -249,13 +231,8 @@ class TestExecutingDerivation:
             db.commit()
 
 
-# ===== Issue #542：_events_by_issue 索引路径 + history 截断 =====
 
 class TestEventsByIssueIndex:
-    """Issue #542：_get_issue_pipeline 走 events_by_issue 索引（O(issues×events) → O(events)）。
-
-    索引路径与线性过滤路径结果必须完全一致（行为兼容）。
-    """
 
     def _build_index(self, events):
         idx = {}
@@ -291,13 +268,9 @@ class TestEventsByIssueIndex:
         assert p is None
 
     def test_pr_title_fallback_via_index(self):
-        """PR 订阅伪 ID 标题兜底：索引路径按索引键匹配同 PR 号事件（不遍历全量 events）。"""
         events = [
-            # 目标伪 ID：标题为占位符（事件类型名）
             _ev(1, "#pr_7_scene-a", "note_hook_pr", "qa", "note_hook_pr", "completed", "grape_bot"),
-            # 同 PR 号另一伪 ID：带真实标题 → 兜底应命中
             _ev(2, "#pr_7", "pull_request_opened", "qa", "Fix CI pipeline", "completed", "grape_bot"),
-            # 无关 issue：不参与兜底
             _ev(3, "#9", "issue_opened", "issue", "Other issue", "completed", "grape_bot"),
         ]
         with _mock_bots()[0], _mock_bots()[1]:
@@ -310,7 +283,6 @@ class TestEventsByIssueIndex:
 
 
 class TestHistoryLimit:
-    """Issue #542：pipeline 接口 history 截断（默认最近 history_limit 条，history_total 保留全量数）。"""
 
     OWNER = "test542p"
     REPO = "pipe"
@@ -327,7 +299,6 @@ class TestHistoryLimit:
         return uid, {"Authorization": f"Bearer {tok}"}
 
     def _seed(self, n_issues):
-        """n 个 issue 各 1 条事件（seq 自动递增，按插入顺序 = 活跃顺序）。"""
         with db_lock:
             c = db.cursor()
             for i in range(1, n_issues + 1):
@@ -364,7 +335,7 @@ class TestHistoryLimit:
     def test_history_truncated_with_total(self):
         from fastapi.testclient import TestClient
         from src.api.main import app
-        self._seed(6)  # active=最新 1 条，history=5 条
+        self._seed(6)
         client = TestClient(app)
         r = client.get(f"/api/pipeline/{self.OWNER}/{self.REPO}?history_limit=3", headers=self._headers)
         assert r.status_code == 200, r.text
@@ -372,15 +343,13 @@ class TestHistoryLimit:
         assert len(d["history"]) == 3
         assert d["history_total"] == 5
         assert d["history_limit"] == 3
-        # 截断保留最近优先：history[0] 应为次新 issue（#5）
         assert d["history"][0]["issue_id"] == "#5"
-        # 统计口径不变（全量）：today_count 覆盖全部 6 条
         assert d["today_count"] == 6
 
     def test_history_limit_default_no_overtruncate(self):
         from fastapi.testclient import TestClient
         from src.api.main import app
-        self._seed(4)  # history=3 < 默认 50 → 不截断
+        self._seed(4)
         client = TestClient(app)
         r = client.get(f"/api/pipeline/{self.OWNER}/{self.REPO}", headers=self._headers)
         assert r.status_code == 200, r.text

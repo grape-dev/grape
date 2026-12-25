@@ -1,4 +1,3 @@
-"""security_rotation.status — split module (facade: src.kernel.security_rotation)."""
 from __future__ import annotations
 
 import os
@@ -116,7 +115,6 @@ def _domain_status(cfg: dict, domain: str, now: datetime, policy: dict,
 
 
 def rotation_status(now=None, config_path=None) -> dict:
-    """只读状态快照（绝不返回 secret 值）；config 缺失时返回全局关闭的空状态。"""
     path = _resolve_config_path(config_path)
     now_dt = _coerce_now(now)
     cfg, exists = _hooks.read_config(path)

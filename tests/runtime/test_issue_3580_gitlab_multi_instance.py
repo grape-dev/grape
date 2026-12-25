@@ -1,8 +1,3 @@
-"""Issue #3580：自建 GitLab 多实例接入（P1 卡校验 / P2 传输安全 / P3 事件队列 / P4 实例发现）。
-
-RED→GREEN：卡名/host/URL/CA、argv 无 token、inbox 幂等与租约、GitLab 实例分页与
-Maintainer 判定、web_url 实例隔离。
-"""
 from __future__ import annotations
 
 import base64
@@ -59,7 +54,6 @@ def _register_card(provider: str, raw: dict) -> None:
     invalidate_platform_card_cache()
 
 
-# ---------------- P1：卡名 / host / URL / CA ----------------
 
 def test_instance_card_one_card_per_instance():
     card = build_platform_card("gitlab-corp", _instance_raw())
@@ -68,7 +62,6 @@ def test_instance_card_one_card_per_instance():
     assert card.webhook_path == "/webhook/gitlab-corp"
     assert card.dialect == "gitlab"
     assert card.clone_auth == "oauth2"
-    # host 允许合法端口
     hc = build_platform_card("gitlab-corp2", _instance_raw(host="gitlab.corp:8443"))
     assert hc.host == "gitlab.corp:8443"
 
@@ -121,7 +114,6 @@ def test_ca_bundle_rejected(ca):
         build_platform_card("gitlab-corp", _instance_raw(ca_bundle=ca))
 
 
-# ---------------- P2：token 不进 argv / CA + redirect 注入 ----------------
 
 def test_run_git_token_not_in_argv_and_env_injected():
     from src.domains.runtime.engine import repogit
@@ -170,7 +162,6 @@ def test_run_git_gitcode_scheme_unchanged():
     assert base64.b64decode(auth.split(" ", 2)[2]).decode() == "x-access-token:tok"
 
 
-# ---------------- P3：事件持久队列幂等 / 租约 / 退避 ----------------
 
 def _enqueue(did="d-1", repo="gitlab-corp:o/r"):
     from src.domains.runtime.webhook_inbox import enqueue_webhook
@@ -201,7 +192,7 @@ def test_inbox_claim_lease_and_finish_consumed():
     item = _enqueue("d-2")
     got = claim_next("w1")
     assert got and got["id"] == item["id"]
-    assert claim_next("w2") is None  # 租约未过期，不可重复消费
+    assert claim_next("w2") is None
     assert finish_claim(got["id"], "w1", ok=True)["status"] == "consumed"
     assert inbox_stats().get("consumed") == 1
 
@@ -220,7 +211,6 @@ def test_inbox_failure_backoff_then_replay():
 
 
 def test_inbox_reclaims_expired_processing_after_crash():
-    """进程 kill 后租约过期：processing 行必须可被重新 claim（R10 可重放）。"""
     from src.domains.runtime.webhook_inbox import claim_next, finish_claim
     item = _enqueue("d-crash")
     got = claim_next("dead-worker")
@@ -235,7 +225,6 @@ def test_inbox_reclaims_expired_processing_after_crash():
     assert finish_claim(again["id"], "new-worker", ok=True)["status"] == "consumed"
 
 
-# ---------------- web_url 实例隔离 ----------------
 
 def test_web_url_instance_mismatch():
     from src.domains.runtime.routes.webhook import _webhook_instance_mismatch
@@ -244,11 +233,9 @@ def test_web_url_instance_mismatch():
     bad = {"project": {"web_url": "https://gitlab.com/group/repo"}}
     assert _webhook_instance_mismatch("gitlab-corp", ok) is False
     assert _webhook_instance_mismatch("gitlab-corp", bad) is True
-    # url 缺失不误杀（旧形态兼容）
     assert _webhook_instance_mismatch("gitlab-corp", {}) is False
 
 
-# ---------------- P4：GitLab 实例发现分页 + Maintainer ----------------
 
 def test_gitlab_instance_pagination_and_maintainer():
     from src.domains.mgmt.vcs import GitLabProvider
@@ -277,7 +264,6 @@ def test_gitlab_instance_pagination_and_maintainer():
     assert next(r for r in repos if r["full_name"] == "g/last")["is_admin"] is False
 
 
-# ---------------- R11：PAT 连接只落 user_credentials(kind=pat) ----------------
 
 def test_connection_route_pat_only_no_login_identity():
     import uuid
@@ -303,7 +289,6 @@ def test_connection_route_pat_only_no_login_identity():
         assert out["configured"] is True and out["source"] == "pat"
         cfg = user_db.get_credential(uid, "gitlab-corp", kind="pat")
         assert cfg["token"] == "fake-token-3580" and cfg["login"] == "alice"
-        # R11：PAT 不是登录身份，不写 external_identities
         with db_lock:
             row = db.cursor().execute(
                 "SELECT COUNT(*) FROM external_identities WHERE grape_user_id=? AND provider=?",
@@ -311,7 +296,6 @@ def test_connection_route_pat_only_no_login_identity():
         assert row[0] == 0
         got = repos_routes.get_repo_connection("gitlab-corp", {"id": uid})
         assert got["configured"] is True and "token" not in got
-        # DELETE 清除
         repos_routes.delete_repo_connection("gitlab-corp", {"id": uid})
         assert repos_routes.get_repo_connection("gitlab-corp", {"id": uid})["configured"] is False
     finally:
@@ -321,7 +305,6 @@ def test_connection_route_pat_only_no_login_identity():
             db.commit()
 
 
-# ---------------- R12：登录渠道无 gitlab ----------------
 
 def test_oauth_channels_have_no_gitlab():
     import os

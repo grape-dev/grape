@@ -1,18 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #3832：下派 create/cancel/retry 的鉴权矩阵与创建者语义。
-
-验收矩阵（Spec v3）：
-  T1 org_member 建 own_org 批次 → 201（旧 admin 前置会拦成 403）
-  T2 非成员建批次 → 403
-  T3 member 取消自己创建的批次 → 200
-  T4 member 取消他人批次 → 403；admin 代操作他人批次 → 200
-  T5 retry 与 cancel 同一归属口径
-  T6 历史批次无 created_by → 创建者豁免不成立（member 403 / admin 200）
-  T7 shadow 样本非恒 0，且成员建批产生 legacy=deny / decision=allow 的真实分歧
-
-路由层判定为被测对象，下派域调用（建单、取消、重派的外部副作用）在此打桩，
-避免用例依赖仓库解析与外部平台调用。
-"""
 import pytest
 from fastapi.testclient import TestClient
 from prometheus_client import CollectorRegistry, Counter
@@ -88,7 +73,6 @@ def _seed():
 
 @pytest.fixture
 def shadow_metric(monkeypatch):
-    """把 shadow 计数器挂到独立 registry，用例可读真实样本。"""
     from src.kernel import org_metrics
 
     registry = CollectorRegistry()
@@ -104,7 +88,6 @@ def shadow_metric(monkeypatch):
 
 @pytest.fixture
 def stubbed_domain(monkeypatch):
-    """下派域调用打桩：被测路径只保留鉴权判定。"""
     from src.domains.mgmt.routes import org_dispatches as routes
 
     calls = {"create": 0, "cancel": 0, "retry": 0}
@@ -147,7 +130,6 @@ def _retry(client, dispatch_id=DISPATCH_ID):
 
 
 def test_member_can_create_dispatch_in_own_org(client, stubbed_domain):
-    """T1：矩阵 create=allow(own_org) 在路由上真正可达。"""
     _as(MEMBER)
     resp = _create(client)
     assert resp.status_code == 201, resp.text
@@ -155,7 +137,6 @@ def test_member_can_create_dispatch_in_own_org(client, stubbed_domain):
 
 
 def test_non_member_create_is_forbidden(client, stubbed_domain):
-    """T2：非成员不得建批次，且域调用不被触达。"""
     _as(OUTSIDER)
     resp = _create(client)
     assert resp.status_code == 403, resp.text
@@ -164,14 +145,12 @@ def test_non_member_create_is_forbidden(client, stubbed_domain):
 
 
 def test_member_cancels_own_dispatch(client, stubbed_domain):
-    """T3：创建者语义恢复——成员可取消自己的批次。"""
     _as(MEMBER)
     assert _cancel(client).status_code == 200
     assert stubbed_domain["cancel"] == 1
 
 
 def test_member_cannot_cancel_others_dispatch(client, stubbed_domain):
-    """T4a：他人批次 403。"""
     _as(OTHER_MEMBER)
     resp = _cancel(client)
     assert resp.status_code == 403, resp.text
@@ -179,21 +158,18 @@ def test_member_cannot_cancel_others_dispatch(client, stubbed_domain):
 
 
 def test_admin_can_cancel_others_dispatch(client, stubbed_domain):
-    """T4b：管理员代操作仍成立（can(delete) 侧）。"""
     _as(ADMIN)
     assert _cancel(client).status_code == 200
     assert stubbed_domain["cancel"] == 1
 
 
 def test_non_member_cancel_is_forbidden(client, stubbed_domain):
-    """T4c：非成员即便身为外部身份也不得越组织操作。"""
     _as(OUTSIDER)
     assert _cancel(client).status_code == 403
     assert stubbed_domain["cancel"] == 0
 
 
 def test_retry_follows_same_ownership_as_cancel(client, stubbed_domain):
-    """T5：retry 与 cancel 同一归属口径（创建者本人 ∨ 管理员侧）。"""
     _as(MEMBER)
     assert _retry(client).status_code == 200
     _as(OTHER_MEMBER)
@@ -204,7 +180,6 @@ def test_retry_follows_same_ownership_as_cancel(client, stubbed_domain):
 
 
 def test_legacy_dispatch_without_creator_denies_member(client, stubbed_domain):
-    """T6：历史批次无 created_by，创建者豁免不可推导，只能管理员侧放行。"""
     _as(MEMBER)
     assert _cancel(client, LEGACY_DISPATCH_ID).status_code == 403
     _as(ADMIN)
@@ -213,7 +188,6 @@ def test_legacy_dispatch_without_creator_denies_member(client, stubbed_domain):
 
 
 def test_shadow_samples_are_not_stuck_at_zero(client, stubbed_domain, shadow_metric):
-    """T7：legacy 决策按真实角色计算，成员建批产生非 0 的分歧样本。"""
     _as(MEMBER)
     assert _create(client).status_code == 201
     _as(ADMIN)

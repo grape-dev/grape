@@ -1,14 +1,3 @@
-"""Issue #6849：CloudWAF 418 拦截不得被拆批后静默 dropped。
-
-覆盖：
-- client.report_messages：418 抛 WafBlockedError（仍是 ReportBatchError 子类），
-  与 413 的批次级失败区分；响应头线索进入错误对象。
-- message_report.degrade_failed_batch：418 不拆批、不 dropped、不入补报队列，
-  占位含状态码/命中线索/受影响步骤；占位仍被拦时退到最小占位。
-- agent._flush_report_batch：418 降级后返回 "ok" 且无补报入队。
-- worker_report_queue：418 单条重放后出队，不无限重放。
-- service.report_messages：环境阻断占位计入 grape_waf_blocked_total。
-"""
 import asyncio
 import json
 
@@ -22,7 +11,6 @@ from tests.runtime.test_runtime_client import _Ctx, _client, _run
 
 
 class _WafResp:
-    """418 响应：带 WAF 命中线索头（server / x-waf-rule-id / x-request-id）。"""
 
     def __init__(self, status=418, text="request blocked by waf", headers=None):
         self.status = status
@@ -126,7 +114,6 @@ class TestDegradeWafBlocked:
         assert "data_len" not in minimal
 
     def test_mixed_413_then_418_keeps_blocked_semantics(self):
-        """413 拆批后的子批次命中 418，必须按自身类型走环境阻断占位，不得回落 dropped。"""
         from src.domains.runtime.engine.message_report import degrade_failed_batch
         recorded = []
         queued = []
@@ -159,7 +146,6 @@ class TestDegradeWafBlocked:
         assert "命中 WAF 规则的内容原文" not in json.dumps(ph, ensure_ascii=False)
 
     def test_placeholder_undelivered_enqueues_minimal(self):
-        """两次占位都没送达时必须落补报队列，不能按已处理清批。"""
         from src.domains.runtime.engine.message_report import degrade_failed_batch
 
         async def report(msgs):
@@ -176,7 +162,6 @@ class TestDegradeWafBlocked:
         assert "hint" not in minimal and "types" not in minimal
 
     def test_placeholder_undelivered_without_queue_reports_retry(self):
-        """无补报队列时，未送达的占位向调用方报 retry，由调用方保留/落盘。"""
         from src.domains.runtime.engine.message_report import degrade_failed_batch
 
         async def report(msgs):
@@ -187,7 +172,6 @@ class TestDegradeWafBlocked:
         assert out["retry"] is True
 
     def test_placeholder_enqueue_failure_reports_retry(self):
-        """enqueue 落盘失败（返回 False）不等于已入队：必须报 retry 并交出最小占位。"""
         from src.domains.runtime.engine.message_report import degrade_failed_batch
 
         async def report(msgs):
@@ -202,7 +186,6 @@ class TestDegradeWafBlocked:
         assert ph["error_kind"] == "environment_blocked" and "hint" not in ph
 
     def test_credential_revoked_propagates(self):
-        """401 凭据吊销不得被 418 占位发送路径吞掉（与 413 降级同口径）。"""
         from src.domains.runtime.engine.client import CredentialRevokedError
         from src.domains.runtime.engine.message_report import degrade_failed_batch
 
@@ -214,7 +197,6 @@ class TestDegradeWafBlocked:
                 report, "t1", _waf_batch(), WafBlockedError(418, "blocked", {})))
 
     def test_413_still_splits_and_drops_with_enqueue(self):
-        """对照组：413 保持原语义——拆批、dropped 占位、失败条目入队。"""
         from src.domains.runtime.engine.message_report import degrade_failed_batch
         calls = []
         placeholders = []
@@ -273,7 +255,6 @@ class TestFlushBatchWaf:
         assert payloads and payloads[0]["error_kind"] == "environment_blocked"
 
     def test_418_undelivered_retry_enqueues_minimal_placeholder_not_original(self):
-        """占位未送达进入 retry 出口时，落补报队列的是最小占位，不是被拦原文。"""
         from src.domains.runtime.engine.agent import _flush_report_batch
         import src.domains.runtime.engine.agent as agent_mod
 
@@ -286,7 +267,7 @@ class TestFlushBatchWaf:
         def add(entry):
             calls["n"] += 1
             if calls["n"] == 1:
-                return False  # 降级层首次入队落盘失败 → retry
+                return False
             queued.append(entry)
             return True
 
@@ -327,7 +308,6 @@ class TestWorkerReplayWaf:
         assert q.size() == 0, "占位送达后出队，避免无限重放"
 
     def test_replay_418_placeholder_undelivered_keeps_entry(self, tmp_path):
-        """占位两次都没送达时条目必须保留，不得按已处理出队（事实未落地）。"""
         from src.domains.runtime.engine import worker_report_queue as wrq
 
         class _FakeClient:
@@ -380,7 +360,6 @@ class TestServiceWafMetric:
         assert recorded[0][1]["count"] == 1
 
     def test_placeholder_count_and_status_from_payload(self, monkeypatch):
-        """主控指标读占位 payload 的 status/count，与 worker 记录的被拦条数同口径。"""
         from src.domains.runtime.engine import service
         from src.domains.runtime.engine.message_report import build_waf_blocked_placeholder
 

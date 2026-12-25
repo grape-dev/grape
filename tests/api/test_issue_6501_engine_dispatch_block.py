@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6501 回归：engine-status 的 dispatch_blocked 与认领链同尺子。
-
-覆盖 Spec 验收：
-1. 满容（provider_at_capacity）、单引擎并发满（engine_saturated）、执行器未验证
-   （executor_unverified）三类引擎 dispatch_blocked=true，并带原因码与数值 detail；
-2. 健康空闲引擎保持 dispatch_blocked=false（反例）；
-3. 既有健康档（低分）仍按 low_score 输出，数值 detail 与阈值同源；
-4. 不存在的引擎 → engine_missing；engine-status 条目透出三个新字段。
-"""
 import os
 import sys
 import uuid
@@ -45,23 +35,16 @@ def engines():
     with db_lock:
         c = db.cursor()
         _cleanup(c, tag)
-        # 健康空闲（本机直连）：认领链看重 installed+healthy，可接活。
         _add(c, "-idle", credential_id=0, installed=1, healthy=1)
-        # 健康但执行器未验证：远端 pending/无 worker_version（或 spawn_failed）。
         _add(c, "-unverified", credential_id=1, installed=1, healthy=1,
              probe_status="spawn_failed", worker_version="")
-        # 远端后端熔断：探活 ok 但 backend_status=degraded，认领链同样拒（executor_unverified）。
         _add(c, "-backend", credential_id=1, installed=1, healthy=1,
              backend_status="degraded")
-        # 单引擎并发满：max_concurrent=1 且已有一单在跑。
         _add(c, "-saturated", credential_id=0, installed=1, healthy=1,
              max_concurrent=1)
-        # 健康分不足：可达但健康分低于派发阈值。
         _add(c, "-low", credential_id=1, installed=1, healthy=1)
-        # 健康分不足且执行器未验证：池认领先卡健康闸，徽章应与之一致报 low_score。
         _add(c, "-low-unverified", credential_id=1, installed=1, healthy=1,
              probe_status="spawn_failed", worker_version="")
-        # provider 容量满：cloud 引擎，容量判定由认领链同一入口给出。
         _add(c, "-capacity", credential_id=1, installed=1, healthy=1,
              runtime_type="cloud", runtime_info='{"provider_id": "p6501"}',
              max_concurrent=5)
@@ -84,7 +67,6 @@ def engines():
                     "completed_tasks, consecutive_failures, failure_rate, "
                     "last_status, window_days, updated_at) "
                     "VALUES (?, 100, 50, 0, 50, 0, 0.0, '', 7, ?)", (_rid, now))
-        # 并发满引擎：一单 running 占满 max_concurrent=1。
         c.execute(
             "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, status) "
             "VALUES (?, '', ?, 'x', 'running')",
@@ -154,7 +136,6 @@ def test_engine_saturated_blocked_with_concurrency_numbers(engines):
 
 
 def _cap_reader(specs):
-    """F1 整改后的容量供给源：API 进程侧注入（engine 模块零 mgmt 读）。"""
     from src.domains.runtime.public import machine_health_capacity_reader
     return machine_health_capacity_reader(specs)
 
@@ -183,7 +164,6 @@ def test_provider_at_capacity_blocked_with_numbers(engines, monkeypatch):
 
 
 def test_no_reader_means_no_provider_capacity_and_no_mgmt_read(engines, monkeypatch):
-    """F1 看护：未注入 reader 时不评估 provider 容量，也不触发任何 mgmt 读。"""
     from src.domains.runtime import public as runtime_public
     from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
 
@@ -196,8 +176,6 @@ def test_no_reader_means_no_provider_capacity_and_no_mgmt_read(engines, monkeypa
 
 
 def test_engine_dispatch_module_has_no_mgmt_public_reads():
-    """F1 看护：dispatch_decision 源码不得出现 mgmt public 读（worker 进程零
-    mgmt 游标；基线的 mgmt.pipeline_config 场景绑定读取不在本看护口径内）。"""
     import inspect
     from src.domains.runtime.engine import dispatch_decision
     src = inspect.getsource(dispatch_decision)
@@ -231,12 +209,6 @@ def test_capacity_reader_batch_maps_per_rid(engines, monkeypatch):
 
 def test_batch_health_preload_matches_single_and_skips_per_engine_queries(
         engines, monkeypatch):
-    """CS8-02（QA 第3轮 F2）：health_rows 预载分支的回归看护。
-
-    ① 批量 verdict == 单引擎路径（预载投影由 _health_snapshot 单一实现，
-    键漂移即分叉必红）；② 预载生效时批量路径零逐引擎健康查询
-    （monkeypatch 计数断言 get_health_score 不被调用）。
-    """
     from src.domains.runtime.engine import dispatch_decision as dd
     from src.domains.runtime.engine import health_scorer
 
@@ -254,8 +226,6 @@ def test_batch_health_preload_matches_single_and_skips_per_engine_queries(
             *a, **k) if hasattr(health_scorer.get_health_score, "__wrapped__") \
             else None
 
-    # 单引擎路径取真实健康档（低分引擎需要真实数据），
-    # 批量路径断言零调用 —— 用 sentinel 替身证明预载短路。
     monkeypatch.setattr(
         health_scorer, "get_health_score",
         lambda *a, **k: (_calls.__setitem__("n", _calls["n"] + 1),
@@ -292,7 +262,6 @@ def test_batch_health_preload_matches_single_and_skips_per_engine_queries(
 
 
 def test_batch_evaluation_matches_single_path(engines, monkeypatch):
-    """CS4-02：批量判定与单引擎路径 verdict 同构（同一 _dispatch_verdict）。"""
     from src.domains.runtime import public as runtime_public
     from src.domains.runtime.engine.dispatch_decision import (
         evaluate_engine_dispatch, evaluate_engine_dispatch_batch)
@@ -355,12 +324,6 @@ def test_health_and_executor_both_fail_reports_health_first(engines):
 
 
 def test_machine_health_batch_failure_fails_closed(engines, monkeypatch):
-    """A8-2（QA 16:40 Medium）：machine-health 判定降级必须 fail-closed。
-
-    批量判定抛异常（import/查询任一）时不得静默缺省——否则徽章按健康分显
-    绿，与 scenes engine-status 的「拒派/未知」同刻矛盾。降级条目必须显式
-    写 dispatch_blocked=True + health_unavailable + query_failed 明细。
-    """
     import src.domains.runtime.routes.runtime as rt
 
     rows = [{"runtime_id": _rid(engines, "-idle"),
@@ -368,9 +331,7 @@ def test_machine_health_batch_failure_fails_closed(engines, monkeypatch):
              "total_tasks": 5, "failed_tasks": 0, "failure_rate": 0.0,
              "consecutive_failures": 0, "last_failure_at": "",
              "heartbeat_alive": True, "health_reason": ""}]
-    # 让缓存失效（TTL=0），强制走批量判定分支
     monkeypatch.setattr(rt, "_DISPATCH_BLOCK_CACHE_TTL", 0.0)
-    # 路由内函数级 import——patch 判定源模块，调用时才解析
     from src.domains.runtime.engine import dispatch_decision as dd
     monkeypatch.setattr(
         dd, "evaluate_engine_dispatch_batch",

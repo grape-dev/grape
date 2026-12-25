@@ -1,13 +1,3 @@
-"""发布门禁（scripts/verify_frontend_release.py）三断言用例（Issue #7036）。
-
-门禁在出包前必须拦下：
-① 键与产物内容摘要绑定（壳页面键 / 产物内注入键）；
-② 产物 manifest 的 build_commit 不旧于源码 HEAD；
-③ 产物目录无 `.bak-*` 备份残留。
-
-范式对齐 tests/api/test_deploy_preflight.py：subprocess 真跑脚本，按退出码断言
-（0=可发布，1=断言未过，2=环境/参数错）。
-"""
 
 from __future__ import annotations
 
@@ -25,7 +15,7 @@ SCRIPT = ROOT / "scripts" / "verify_frontend_release.py"
 
 A_BODY = b"console.log('a-view');"
 B_BODY = b"console.log('b-view');"
-OLD_A_BODY = b"console.log('a-view old');"  # 旧 bundle：同引用键、不同内容
+OLD_A_BODY = b"console.log('a-view old');"
 BRIDGE_CSS = b".bridge{color:red}"
 
 CHECKS = [
@@ -68,7 +58,6 @@ def _build_tree(
     if bak:
         (dist / "viewjs" / "a-view.js.bak-20261216-1040").write_bytes(OLD_A_BODY)
 
-    # 产物内注入块：href=`/static-vue/assets/`+e+`?v=K`（esbuild 压缩形态）
     inject_ok = _digest8(BRIDGE_CSS + b"\0")
     inject_key = "0badf00d" if inject_bad else inject_ok
     c_body = (
@@ -88,7 +77,6 @@ def _build_tree(
         encoding="utf-8",
     )
 
-    # 两个提交：HEAD~1 是真实存在的旧 commit，供「产物旧于源码」负向用例使用
     _git(tmp_path, "init", "-q")
     _git(tmp_path, "config", "user.email", "t@t")
     _git(tmp_path, "config", "user.name", "t")
@@ -144,7 +132,6 @@ def test_gate_passes_on_healthy_tree(tmp_path):
 
 @pytest.mark.parametrize("reason", ["stale_bundle", "numeric_key"])
 def test_gate_fails_when_page_key_not_bound_to_bundle(tmp_path, reason):
-    """验收②：产物换了内容或键仍是人工整数（未跑生成器）→ page_key_binding 红。"""
     dist, shell, repo = _build_tree(tmp_path, **{reason: True})
     r = _run(dist, shell, repo)
     assert r.returncode == 1, r.stdout + r.stderr
@@ -153,7 +140,6 @@ def test_gate_fails_when_page_key_not_bound_to_bundle(tmp_path, reason):
 
 
 def test_gate_fails_on_stale_inject_key(tmp_path):
-    """产物内注入 CSS 键未绑定注入组摘要（旧 CSS 或手写）→ 红。"""
     dist, shell, repo = _build_tree(tmp_path, inject_bad=True)
     r = _run(dist, shell, repo)
     assert r.returncode == 1, r.stdout + r.stderr
@@ -161,7 +147,6 @@ def test_gate_fails_on_stale_inject_key(tmp_path):
 
 
 def test_gate_fails_when_build_commit_is_older_than_head(tmp_path):
-    """断言②：产物 build_commit 是 HEAD 的祖先（旧产物出包）→ 红。"""
     dist, shell, repo = _build_tree(tmp_path, old_build_commit=True)
     r = _run(dist, shell, repo)
     assert r.returncode == 1, r.stdout + r.stderr
@@ -191,7 +176,6 @@ def test_gate_exit2_on_missing_dist_root(tmp_path):
 
 
 def _load_gate():
-    """直接拿门禁函数的引用做单元断言（绕开 CLI 的 exit code 组合）。"""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("verify_frontend_release", SCRIPT)
@@ -202,7 +186,6 @@ def _load_gate():
 
 
 def test_page_key_check_fails_when_nothing_matches(tmp_path):
-    """零匹配必须红：匹配规则失效时「没发现问题」等于门禁没跑（fail-open）。"""
     dist, shell, repo = _build_tree(tmp_path)
     for page in shell.glob("*.html"):
         page.write_text("<html><body>no viewjs refs here</body></html>", encoding="utf-8")
@@ -213,7 +196,6 @@ def test_page_key_check_fails_when_nothing_matches(tmp_path):
 
 
 def test_inject_key_check_fails_when_nothing_checked(tmp_path):
-    """产物里一处注入键都没校验到 → 红，而不是空跑即通过。"""
     dist, shell, repo = _build_tree(tmp_path)
     for chunk in (dist / "viewjs").glob("*.js"):
         chunk.write_text("console.log('no inject here');", encoding="utf-8")
@@ -224,7 +206,6 @@ def test_inject_key_check_fails_when_nothing_checked(tmp_path):
 
 
 def test_gate_exit2_when_git_unavailable(tmp_path):
-    """git 不可用是环境错误（exit 2），不是断言失败。"""
     dist, shell, repo = _build_tree(tmp_path)
     r = _run(dist, shell, repo, env={**os.environ, "PATH": ""})
     assert r.returncode == 2, r.stdout + r.stderr

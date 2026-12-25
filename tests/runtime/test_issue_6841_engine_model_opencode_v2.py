@@ -1,13 +1,3 @@
-"""Issue #6841：opencode V2 配置读取兼容（`providers` + `settings` + `{file:...}`）。
-
-公开契约：
-  1. `read_opencode_model_config()`：V2 `providers`（复数）优先、V1 `provider` 回退；
-     baseURL/apiKey 先取 provider 的 `settings`，再回退 `options`；
-  2. `_resolve_opencode_key()`：`{file:path}` 读文件内容（去首尾空白）作密钥，
-     相对路径按配置文件目录解析；读取失败降级为 warning，不抛错；
-  3. `targets[0]` 仍是 default 模型所在网关（探活最小调用固定打 targets[0]）；
-  4. `provider_check.validate_engine_llm_provider()` 在 V2 配置下 `ok=True`。
-"""
 import json
 import os
 import sys
@@ -49,7 +39,7 @@ def _env():
 class TestOpencodeV2Providers:
     def test_targets_extracted_from_settings(self, tmp_path):
         cfg = engine_model.read_opencode_model_config(_write(tmp_path, _v2_cfg()), env=_env())
-        assert cfg["default_model"] == "qianfan-v4"            # provider 前缀已剥离
+        assert cfg["default_model"] == "qianfan-v4"
         assert cfg["targets"], cfg["warnings"]
         target = cfg["targets"][0]
         assert target["base_url"] == BASE

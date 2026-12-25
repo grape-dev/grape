@@ -1,8 +1,3 @@
-"""安装枚举测试（Issue #760 P1——§5.3 第 2 步切换）。
-
-SqliteInstallationProvider：grape_t_channel_installation 活跃行枚举（status 过滤）。
-（A2 Phase B 已删 reconcile_installations：legacy im_* 列 DROP 后无对账对象。）
-"""
 import asyncio
 import importlib.util
 import os
@@ -39,11 +34,9 @@ def _legacy_tables(conn):
 
 def _seed(conn):
     c = conn.cursor()
-    # user 轨：两个用户共享 app_u1（去重语义）+ 独立 app_u2
     c.execute("INSERT INTO chat_agent_session (user_id, repo_key, im_app_id, im_app_secret) VALUES (1, '', 'app_u1', 's1')")
     c.execute("INSERT INTO chat_agent_session (user_id, repo_key, im_app_id, im_app_secret) VALUES (2, '', 'app_u1', 's1')")
     c.execute("INSERT INTO chat_agent_session (user_id, repo_key, im_app_id, im_app_secret) VALUES (3, '', 'app_u2', 's2')")
-    # repo 轨：app_r1 跨两个仓库共享
     c.execute("INSERT INTO devops_agent_session (repo_key, agent_type, im_app_id, im_app_secret) VALUES ('a/b', 'vod', 'app_r1', 's3')")
     c.execute("INSERT INTO devops_agent_session (repo_key, agent_type, im_app_id, im_app_secret) VALUES ('c/d', 'vod', 'app_r1', 's3')")
     conn.commit()
@@ -67,7 +60,6 @@ def _open(path):
 
 
 async def _provider_enumerates_impl(tmp_path):
-    """P1 枚举：user 2 条（app 去重）+ repo 2 条（app 共享）= 4 活跃安装。"""
     provider = SqliteInstallationProvider(lambda: _open(_db_path(tmp_path)))
     rows = await provider()
     assert len(rows) == 4
@@ -80,7 +72,6 @@ async def _provider_enumerates_impl(tmp_path):
 
 
 async def _provider_filters_impl(tmp_path):
-    """status != active（revoked/disabled）的安装不进入枚举。"""
     path = _db_path(tmp_path)
     conn = _open(path)
     conn.execute("UPDATE grape_t_channel_installation SET status='revoked' WHERE scope='user'")

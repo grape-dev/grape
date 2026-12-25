@@ -1,13 +1,3 @@
-"""Issue #5034：A2A 派发 coding 前「最新 QA verdict 与 PR head 对齐」去重门禁。
-
-覆盖验收场景（PR #564 证据链）：
-- 首轮 Required（评论 205077434）→ coding 修复说明（205079599，head 708c176）
-  → QA 复审通过且 head 不变（205079790 / pipeline seq 138566）
-  → 再次派发 coding 被阻断并留痕；
-- payload.context 固定取最新一轮 verdict 结论并显式携带对应 head sha；
-- 幂等键 (repo, pr, head_sha, verdict) 命中仅留痕，不重复派发；
-- verdict 解析失败 → fail-open（保持原派发 + 告警）。
-"""
 import json
 
 from src.domains.runtime.event_store import append_event
@@ -175,8 +165,6 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         assert payload["_review_head_sha"] == HEAD
 
     def test_nested_pr_payload_event_blocks_aligned_pass(self, monkeypatch):
-        """Issue #5034 R2：PR 订阅的原始 webhook 事件无顶层 pr_number/head，
-        读侧须兼容嵌套 pull_request，否则守卫匹配不到而重复派发。"""
         client = self._setup()
         self._patch_live_head(monkeypatch)
         append_event(
@@ -195,7 +183,6 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         assert data["seq"] == 0
 
     def test_head_mismatch_does_not_persist_verdict_key(self, monkeypatch):
-        """Issue #5034 R2：head_mismatch 的 verdict 不是本轮派发依据，不得落幂等键。"""
         client = self._setup()
         self._patch_live_head(monkeypatch, sha="a" * 40)
         self._seed_qa("有 1 条 Critical 未处理")
@@ -209,7 +196,6 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         assert "_qa_verdict_head_sha" not in payload, payload
 
     def test_queued_dispatch_carries_verdict_markers(self, monkeypatch):
-        """Issue #5034 R2：排队路径 payload 必须透传幂等键，drain 补派才不丢。"""
         from src.domains.runtime.routes.webhook import (
             _enqueue_a2a_queued, _qa_verdict_dispatch_markers,
         )
@@ -240,7 +226,6 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         assert payload["_qa_verdict_head_sha"] == HEAD
 
     def test_dispatch_markers_only_for_fail_dispatch(self):
-        """Issue #5034 R2：仅 verdict_fail_dispatch 生成幂等键，其它 reason 为空。"""
         from src.domains.runtime.routes.webhook import _qa_verdict_dispatch_markers
 
         base = {"verdict": "fail", "verdict_seq": 7, "verdict_head_sha": HEAD}
@@ -249,7 +234,6 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
             {**base, "reason": "verdict_fail_dispatch"})["_qa_verdict_seq"] == 7
 
     def test_live_head_uses_bounded_retry(self, monkeypatch):
-        """Issue #5034 R2：恢复 #4842 有界重试（默认 3 次），抖动不再一次即 fail-open。"""
         from src.domains.runtime.engine import repogit
         from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
             resolve_live_pr_head,
@@ -266,7 +250,6 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         assert seen == [3], seen
 
     def test_ensure_pr_review_meta_backfills_webhook_fields(self):
-        """Issue #5034 R2：PR 订阅事件创建点补全顶层 pr_number / 被审 head。"""
         from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
             ensure_pr_review_meta,
         )
@@ -282,7 +265,6 @@ class TestQAverdictDispatchGate(A2AGuardTestBase):
         assert keep["_review_head_sha"] == "b" * 40
 
     def test_auto_advance_qa_event_persists_reviewed_head(self, monkeypatch):
-        """Issue #5034 R2：自动推进创建的 qa 事件也须落 _review_head_sha。"""
         from src.domains.runtime.engine import service
         self._clean()
         self._seed()

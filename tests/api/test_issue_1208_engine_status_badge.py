@@ -1,10 +1,3 @@
-"""Issue #1208 原子契约测试：场景引擎状态徽标（L2 可见性，§2.6）——selector 节点红/黄分层。
-
-- selector 节点 0 命中（全库无引擎带该标签）→ selector_dead_nodes（红点语义）；
-- selector 节点命中引擎全离线 → selector_offline_nodes（黄点语义）；
-- all_offline 兼容聚合（既有消费方 issues.js 警告条不回归）；
-- id/uid 绑定节点行为零变化（offline_nodes 原语义）。
-"""
 import json
 import sqlite3
 import threading
@@ -69,7 +62,6 @@ def _mk_scene(c, scene_id, nodes):
 
 class TestSceneEngineStatusSelector:
     def test_selector_zero_hit_dead(self, st_db):
-        # 红点：selector 全库无引擎携带（配置死）
         from src.domains.mgmt.routes.scenes import _scene_engine_status
         _mk_scene(st_db, "sc-d", [{"id": "coding", "tag": "coding", "enabled": True,
                                    "engine_selector": {"tags": ["engine:codearts"]}}])
@@ -80,7 +72,6 @@ class TestSceneEngineStatusSelector:
         assert st.get("all_offline") is True
 
     def test_selector_all_offline_yellow(self, st_db):
-        # 黄点：标签有引擎携带但全离线（瞬时死）
         from src.domains.mgmt.routes.scenes import _scene_engine_status
         _mk_engine(st_db, 1, status="offline")
         st_db.commit()
@@ -105,7 +96,6 @@ class TestSceneEngineStatusSelector:
         assert not (st.get("selector_offline_nodes") or [])
 
     def test_id_node_zero_change(self, st_db):
-        # id 绑定节点原语义零变化（offline_nodes）
         from src.domains.mgmt.routes.scenes import _scene_engine_status
         _mk_engine(st_db, 1, status="offline")
         st_db.commit()

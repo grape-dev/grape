@@ -1,13 +1,3 @@
-"""Issue #7072：A2A 事件标题不得继承历史失败事件文案。
-
-根因在 Issue 标题读取：``_get_issue_title`` 原取「最新一条 title 非空事件」，
-当最新事件是 ``runtime_blocked`` 时，失败回执被当成 Issue 标题，随后
-``a2a_dispatch`` / 跨流水线交接以它为新建 ``a2a_event`` 的 title，标题污染。
-
-修复后标题来源只认 Issue 内容事件（``ALL_ISSUE_EVENTS``），运行时/派发事件
-无论失败类型（``runtime_blocked``、``skill_resolve_failed`` 及后续新增）都按
-类型整体排除。回归 #3871（``skill_resolve_failed`` 路径）。
-"""
 from __future__ import annotations
 
 from src.domains.runtime.event_store import append_event
@@ -75,5 +65,4 @@ def test_no_issue_event_returns_empty_never_failure_text():
     _clean()
     _append("runtime_blocked", "流水线节点执行失败，请及时跟进。")
 
-    # 空串让 a2a_dispatch 走固定模板，而不是把失败回执当作标题。
     assert _get_issue_title(REPO_KEY, ISSUE_NUM) == ""

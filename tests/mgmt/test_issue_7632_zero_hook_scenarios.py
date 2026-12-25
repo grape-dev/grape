@@ -1,10 +1,3 @@
-"""Issue #7632 复审场景：仓库当前没有任何 hook（GET /hooks → []）时，托管必须能建出第一条。
-
-背景（2026-12-21 复审回归）：首版实现把「空 hooks 列表」当成「无法判定」抛
-``WebhookLookupUncertain``，而空列表正是新建仓/首次托管/hook 被真删后修复的正常输入，
-结果 ``host_repo`` 直接 502（base 基线是 200）。本文件是基线对拍用的场景级用例：
-mock 只打在网络缝（``repo_manager._github_req``）上，托管路由与真实 finder 都跑真身。
-"""
 from __future__ import annotations
 
 import src.domains.mgmt.user.repo_ownership as O
@@ -17,11 +10,11 @@ import pytest
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-from src.api.deps import require_no_session_token  # noqa: E402
-from src.api.main import app  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.deps import require_no_session_token
+from src.api.main import app
+from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
 _HEADERS = {"Authorization": "Bearer fake-jwt"}
@@ -56,9 +49,6 @@ def teardown_module():
 def _patch_common(monkeypatch):
     monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                         lambda: "https://grape.example.com/webhook/gitcode")
-    # Issue #7632 越权收口：/host 对「无主仓」要求调用者是该仓上游 maintainer 以上，
-    # 探测由 _probe_vcs_maintainer 决定。本文件的场景前提就是「调用者能在该仓建 hook」，
-    # 即上游 admin/maintainer，故直接给出 pass（探测本身另有专项用例）。
     monkeypatch.setattr("src.domains.mgmt.user.repo_ownership._probe_vcs_maintainer",
                         lambda *a, **k: {"state": "pass", "role": "admin", "reason": "",
                                          "provider_name": "", "exc": None})
@@ -83,7 +73,6 @@ def _patch_common(monkeypatch):
 
 
 def _github_req_with_hooks(monkeypatch, hooks_payload, *, hooks_error=None):
-    """只替换 GitHub 网络缝：repo/user 元数据正常，hooks 返回指定载荷。"""
     from src.domains.mgmt.user import repo_manager as rm
 
     def _fake(method, url, token, *a, **kw):
@@ -103,7 +92,6 @@ def _github_req_with_hooks(monkeypatch, hooks_payload, *, hooks_error=None):
 
 
 def test_host_github_repo_with_zero_hooks_succeeds(monkeypatch):
-    """仓库没有任何 hook（GitHub GET /hooks → []）：首次托管必须成功建 hook。"""
     _patch_common(monkeypatch)
     _github_req_with_hooks(monkeypatch, [])
     r = client.post("/api/repos/host?provider=github",
@@ -117,7 +105,6 @@ def test_host_github_repo_with_zero_hooks_succeeds(monkeypatch):
 
 
 def test_host_github_hooks_query_403_is_actionable_403(monkeypatch):
-    """查 hooks 被 403：保留「缺管理员权限」的可操作文案与 403，不退化成 502 稍后重试。"""
     _patch_common(monkeypatch)
     _github_req_with_hooks(monkeypatch, None,
                            hooks_error="GitHub API GET /hooks failed (403): Forbidden")

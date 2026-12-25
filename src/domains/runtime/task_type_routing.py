@@ -52,7 +52,7 @@ def scene_nodes(scene_id: str, repo_key: str = "") -> list[dict]:
 
         cfg = get_pipeline_config(scene_id, repo_key=repo_key) or {}
         return [n for n in (cfg.get("nodes") or []) if isinstance(n, dict)]
-    except Exception as e:  # noqa: BLE001 - 只读判定失败不阻断建单
+    except Exception as e:
         log.warning(f"[task-type-routing] load scene nodes failed "
                     f"scene={scene_id} repo={repo_key}: {e}")
         return []
@@ -95,7 +95,7 @@ def matching_scenes_for_task(title: str, repo_key: str,
         from src.domains.mgmt.public import get_scenes
 
         rows = get_scenes(repo_key=repo_key) or []
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"[task-type-routing] list scenes failed repo={repo_key}: {e}")
         return []
     matched: list[dict] = []

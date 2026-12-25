@@ -1,11 +1,3 @@
-"""Issue #7470：心跳过期与探活瞬时失败分级、并发占用降级、0 分恢复入口。
-
-验收对应：
-- 心跳过期超阈值（默认 max(100s, 15s×3)）→ 真离线 heartbeat_expired，健康分 0；
-- 心跳新鲜 + 探活单次失败 → probe_transient degraded，保留原分；
-- 启动并发占用 → concurrent_occupied degraded，不进入连败链；
-- 0 分引擎恢复入口强制重算后回到原分。
-"""
 import hashlib
 import json
 import secrets
@@ -177,7 +169,6 @@ class TestRecoveryEntry:
 
 
 class TestRecalcAuthAudit:
-    """Issue #7470 F7：写入口收紧到引擎归属矩阵并落审计（旧分/新分/操作者）。"""
 
     @pytest.fixture(autouse=True)
     def _clean_recalc_data(self):
@@ -286,7 +277,6 @@ class TestRecalcAuthAudit:
 
 
 class TestHeartbeatIngestConcurrent:
-    """并发占用心跳端到端：不进入连败链，也不误触发后端熔断（Issue #7470）。"""
 
     def _row_backend(self, name, cid):
         from src.kernel.session_manager import db, db_lock
@@ -343,7 +333,6 @@ def _read_counter(counter, **labels):
 
 
 class TestObservabilityMetrics:
-    """Issue #7470 QA（架构 A13）：健康跃迁/重算/重注册三事件应有可聚合 Counter。"""
 
     def test_health_transition_increments_counter(self):
         c = health_scorer._health_transition_total
@@ -407,7 +396,6 @@ class TestObservabilityMetrics:
 
 
 def _capture_feature_spans(monkeypatch):
-    """记录 feature_span 名（OTel 未启用时它是空上下文，这里只验接线）。"""
     import src.kernel.otel as otel
 
     rec = []
@@ -428,7 +416,6 @@ def _capture_feature_spans(monkeypatch):
 
 
 class TestObservabilitySpans:
-    """Issue #7470 QA（架构 A13 F1）：重注册/健康跃迁/重算必须接 Tempo span。"""
 
     def test_reregister_cycle_span_wired(self, monkeypatch):
         import asyncio

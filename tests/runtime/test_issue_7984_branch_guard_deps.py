@@ -1,4 +1,3 @@
-"""Issue #7984: branch guard dependency probe hardening regressions."""
 import sqlite3
 import subprocess
 import threading

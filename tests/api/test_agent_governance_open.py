@@ -1,12 +1,3 @@
-"""端到端全 AI：agent 治理写动作放行后的端点侧约束（安全 owner 裁决放行）。
-
-权限表只登记动作（auth_caps.SCOPES）；本文件锁端点侧的三条硬约束：
-1. Issue 正文只允许追加，改写/删改 403（防止覆盖用户原文）；
-2. PATCH 不能改 state（关闭走专用端点，reopen 仍需用户级凭据）；
-3. 关闭/合并都要求目标绑定本任务，且同一任务不得合并自己创建的 PR。
-
-策略级矩阵与 403 形状的用例在 test_tko_governance_deny.py，本文件只覆盖新增守卫。
-"""
 import os
 import sys
 
@@ -173,18 +164,15 @@ class TestMergeBinding:
 
 
 class TestIssueCreateAllowlist:
-    """2026-12-03：会话 token 建 Issue 动作登记（此前一律 403，只能人工建单）。"""
 
     def test_session_token_can_create_issue(self):
         assert gra._takeover_mutation_allowed(
             "POST", "/example-user/demo/issues", dict(_SESSION_USER)) is True
 
     def test_repo_label_create_still_denied(self):
-        # 建仓库标签属仓库管理动作，不随建 Issue 一起放开。
         assert gra._takeover_mutation_allowed(
             "POST", "/example-user/demo/labels", dict(_SESSION_USER)) is False
 
     def test_issue_list_post_is_not_issue_create(self):
-        # 只有 /issues 尾段是建单；/issues/{n}/xxx 不因这条规则被放宽。
         assert gra._takeover_mutation_allowed(
             "POST", "/example-user/demo/issues/7/reopen", dict(_SESSION_USER)) is False

@@ -1,9 +1,3 @@
-"""Tests for issue pipeline optimization: webhook echo suppression.
-
-See docs/new-version3/issue-pipeline-optimization-design.md
-（A2A rollback cancel（Plan A）已移除：stage-owner 机制保证最新归属 agent 负责，见
-issue-comment-stage-owner-routing-design.md）
-"""
 import json
 import os
 import uuid
@@ -13,9 +7,6 @@ import pytest
 from src.kernel.session_manager import db, db_lock
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 _TEST_REPO = "gitcode:owner/repo"
 _BOT_TOKEN = "test-bot-token-12345"
@@ -92,16 +83,13 @@ def _post_a2a(client, body):
 
 
 def _seed_task(agent_type="sre", status="running", seq=999, issue_id="#5", repo_key=_TEST_REPO):
-    """Insert a fake task in agent_tasks with all required columns."""
     _task_id = "t_" + uuid.uuid4().hex[:12]
     with db_lock:
         c = db.cursor()
-        # Insert a fake event
         c.execute(
             "INSERT INTO events (seq, repo_key, event_type, agent_type, status, issue_id, title, summary, source, created_at) "
             "VALUES (?, ?, 'a2a_event', ?, ?, ?, 'test', 'test', 'a2a', datetime('now'))",
             (seq, repo_key, agent_type, status, issue_id))
-        # Insert the task with all required columns
         c.execute(
             "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, issue_id, repo_key, "
             "agent_type, skill, prompt, cwd, runtime_session_id, event_type, account, user_id, "
@@ -115,12 +103,8 @@ def _seed_task(agent_type="sre", status="running", seq=999, issue_id="#5", repo_
     return _task_id, seq
 
 
-# ---------------------------------------------------------------------------
-# Plan B: system auto-comment marker suppression
-# ---------------------------------------------------------------------------
 
 class TestPlanBMarkerSuppression:
-    """Plan B: <!-- grape-auto-comment --> marker in system posts should be skipped by run_pipeline."""
 
     def _make_note_payload(self, note_body, event_header="Note Hook"):
         raw = json.dumps({
@@ -133,7 +117,6 @@ class TestPlanBMarkerSuppression:
         return raw, headers
 
     def test_marker_in_comment_is_skipped(self):
-        """Comment with grape-auto-comment marker should be skipped (no agent triggered)."""
         import src.domains.runtime.pipeline.event_pipeline as ep
         _clean()
         _seed_managed_repo()
@@ -145,7 +128,6 @@ class TestPlanBMarkerSuppression:
         assert count == 0, "system auto-comment with marker should be skipped"
 
     def test_user_comment_without_marker_is_not_skipped(self):
-        """User comment without marker should NOT be skipped."""
         import src.domains.runtime.pipeline.event_pipeline as ep
         _clean()
         _seed_managed_repo()
@@ -157,7 +139,6 @@ class TestPlanBMarkerSuppression:
         assert count >= 1, "user comment without marker should create event"
 
     def test_pr_comment_with_marker_is_skipped(self):
-        """note_hook_pr with marker should also be skipped."""
         import src.domains.runtime.pipeline.event_pipeline as ep
         _clean()
         _seed_managed_repo()
@@ -175,7 +156,6 @@ class TestPlanBMarkerSuppression:
         assert count == 0, "PR comment with marker should be skipped"
 
     def test_empty_note_not_skipped(self):
-        """Empty note should not crash and should not be skipped by marker check."""
         import src.domains.runtime.pipeline.event_pipeline as ep
         _clean()
         _seed_managed_repo()
@@ -183,7 +163,6 @@ class TestPlanBMarkerSuppression:
         ep.run_pipeline(raw, headers, account="owner/repo")
 
     def test_non_comment_event_not_affected_by_marker(self):
-        """issue_opened event should not be affected by marker check."""
         import src.domains.runtime.pipeline.event_pipeline as ep
         _clean()
         _seed_managed_repo()
@@ -202,10 +181,6 @@ class TestPlanBMarkerSuppression:
 
 
 class TestOnboardingIssueSelfCommentExemption:
-    """Issue #46：Onboarding 由 bot token 创建的引导 Issue（description 以「首次托管引导」开头）
-    不被 self-comment 跳过；其它 bot 创建 issue_opened 仍跳过。
-    见 issue-46-onboarding-task-notification-fix-design.md §4.6。
-    """
 
     def _make_issue_payload(self, description, actor="grape_dev_bot"):
         raw = json.dumps({
@@ -222,7 +197,6 @@ class TestOnboardingIssueSelfCommentExemption:
         return raw, headers
 
     def test_onboarding_desc_bot_issue_opened_allowed_through(self):
-        """bot 创建、description 以「首次托管引导」开头的 issue_opened → 放行（创建 event）。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         _clean()
         _seed_managed_repo()
@@ -234,10 +208,8 @@ class TestOnboardingIssueSelfCommentExemption:
         assert count >= 1, "onboarding-bot issue_opened should pass self-comment check"
 
     def test_plain_bot_issue_opened_still_skipped(self):
-        """bot 创建但 description 非 onboarding 前缀的 issue_opened → 仍被 self-comment 跳过。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         _clean()
-        # 清掉可能由其它用例留下的 issue_opened，保证 count==0 语义
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM events WHERE event_type='issue_opened'")
@@ -251,15 +223,10 @@ class TestOnboardingIssueSelfCommentExemption:
         assert count == 0, "plain bot issue_opened should still be skipped"
 
 
-# ---------------------------------------------------------------------------
-# Plan B: marker added to system post functions
-# ---------------------------------------------------------------------------
 
 class TestPlanBMarkerAdded:
-    """Verify that _post_result_to_issue adds the marker."""
 
     def test_post_result_to_issue_adds_marker(self):
-        """_post_result_to_issue should append <!-- grape-auto-comment --> to comment body."""
         import src.domains.runtime.pipeline.event_pipeline as ep
         posted = {}
 
@@ -278,7 +245,6 @@ class TestPlanBMarkerAdded:
 
         def _mock_urlopen(req, timeout=15):
             import json as _j
-            # GET (list comments) → empty list; POST (create comment) → capture body
             if req.data:
                 posted["body"] = _j.loads(req.data.decode())["body"]
                 posted["url"] = req.full_url

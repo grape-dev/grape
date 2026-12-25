@@ -1,15 +1,3 @@
-"""Issue #6859：逐 (repo, PR) 审查锚点的读写端点。
-
-- ``GET /api/runtime/pr-review-anchor``：返回锚点（reviewed_head_sha + anchor_source
-  + updated_by/updated_at）；缺失回 404 + ``error_code=PR_REVIEW_ANCHOR_NOT_FOUND``，
-  不静默返回空锚点。
-- ``PUT /api/runtime/pr-review-anchor``：upsert 最近被审 head（40 位 sha 校验），
-  重复写幂等；会话 token（``tk_``/``tko_``）仅 ``agent_type`` ∈ {qa, sre} 可写，
-  其余返回 403。
-
-鉴权：Worker 会话 token（``tk_``/``tko_``）零参时按 token 作用域取 repo_key；
-用户级 API Key/JWT 必须显式 repo_key，且仓库在托管范围内，无权返回 403。
-"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
@@ -40,10 +28,8 @@ from src.domains.runtime.task_access import is_platform_admin
 from src.kernel.config import log
 from src.kernel.repo_key import canonicalize_repo_key, to_repo_key
 
-# 并入 runtime.router：父路由提供 /api/runtime 前缀与 tags。
 router = APIRouter()
 
-#: 仅 QA/SRE 会话可写锚点：锚点驱动 QA 复审判重，越权写入可预置锚点跳过应有复审。
 _SESSION_ANCHOR_WRITERS = ("qa", "sre")
 
 
@@ -56,13 +42,6 @@ class ReviewAnchorBody(BaseModel):
 
 
 def _resolve_repo_key(user: dict, requested: str) -> str:
-    """把请求仓库收敛到内部 ``<provider>:owner/repo`` 登记键。
-
-    会话（tk_/tko_）以 :func:`bound_repo_key` 为唯一作用域事实源，请求仓库经
-    :func:`session_can_write_repo` 做 provider 补齐 + 大小写不敏感比对；用户级
-    身份要求显式 repo_key。裸 ``owner/repo`` 一律补 platform 前缀，避免同一 PR
-    以裸键与带前缀键落库成两行、锚点对复评链路不可见。
-    """
     repo_key = (requested or "").strip()
     if is_repo_session(user):
         scope = bound_repo_key(user)
@@ -96,11 +75,6 @@ def _write_error_503(e: AnchorWriteError) -> HTTPException:
 
 
 def _anchor_write_source(user: dict, requested: str) -> str:
-    """锚点来源：仅管理员可指定，其余身份由服务端固定为平台源。
-
-    客户端可指定来源会让非管理员把评审来源伪造成任意值，进而影响依赖
-    ``anchor_source`` 的复评审计归因。
-    """
     if is_platform_admin(user):
         return (requested or "").strip() or SOURCE_PLATFORM
     return SOURCE_PLATFORM
@@ -195,6 +169,6 @@ def put_pr_review_anchor(
                       "reviewed_head_sha": str(anchor.get("reviewed_head_sha") or "")[:40],
                       "anchor_source": str(anchor.get("anchor_source") or ""),
                       "updated_by": updated_by})
-    except Exception as _au:  # noqa: BLE001 - 审计失败不阻断写入
+    except Exception as _au:
         log.warning(f"pr review anchor audit failed (repo={_rk}): {_au}")
     return {"ok": True, "anchor": anchor}

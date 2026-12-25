@@ -1,11 +1,3 @@
-"""readiness 的 skill 一致性聚合按窗口缓存，避免每个探针周期都扫 agent_tasks.result_text。
-
-口径：
-- TTL 窗口内重复调用只查一次（readyz 自带 3s 整响应缓存，但探针持续轮询仍会周期重算）
-- TTL=0 关闭缓存
-- 查询失败（status=unknown）不缓存，下一轮仍能自愈
-- engine.aggregate_skill_consistency 本身保持直查（门禁口径不能被进程内缓存冻结）
-"""
 import inspect
 import os
 import sys
@@ -87,7 +79,6 @@ def test_expired_entry_is_requeried(monkeypatch):
 
 
 def test_engine_aggregate_stays_uncached():
-    """上游锁定：engine 级聚合不得缓存（本改动只缓调用点）。"""
     import src.domains.runtime.engine.health as EH
     src = inspect.getsource(EH.aggregate_skill_consistency)
     assert "_SKILL_CONSISTENCY_CACHE" not in src

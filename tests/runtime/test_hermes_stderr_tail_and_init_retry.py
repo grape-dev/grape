@@ -1,17 +1,3 @@
-"""#416 修复：hermes ACP stderr 尾采 + 退出码上报 + initialize 超时配置化重试。
-
-背景（设计文档 E7/T5/T6，见内部巡检台账 grape-failure-analysis-20261020）：
-- E7/T5：Windows worker 上 hermes ACP「Starting hermes-agent ACP」后即死，
-  exit_code=-1、errors 空、stderr 只保前 200/500B → 崩溃栈丢失，零诊断；
-- T6：initialize 100s 固定超时，引擎冷启动慢直接失败且不可重试。
-
-修复覆盖（对照 Issue #416 验收标准）：
-① stderr 尾采 ≥2000B（崩溃栈在末尾），HERMES_STDERR_TAIL_BYTES 可调；
-② 失败 done.errors 含 `hermes exited rc=N`；
-③ initialize 超时 HERMES_INIT_TIMEOUT 可配置 + HERMES_INIT_RETRIES 按配置重试；
-④ CRLF（Windows）stderr 正确入尾采；
-⑤ _StderrTailBuffer 环形缓冲单元行为。
-"""
 import os
 import sys
 
@@ -23,12 +9,11 @@ if SRC_DIR not in sys.path:
 
 os.environ.setdefault("GITCODE_API_TOKEN", "test_token")
 
-from src.domains.runtime.engine.agent import _backend_for_engine  # noqa: F401,E402  先入 runtime 打破循环导入
-import src.domains.runtime.agents.hermes_acp as ha  # noqa: E402
-from src.domains.runtime.agents.executor import _StderrTailBuffer, _stderr_tail_bytes_for  # noqa: E402
+from src.domains.runtime.engine.agent import _backend_for_engine
+import src.domains.runtime.agents.hermes_acp as ha
+from src.domains.runtime.agents.executor import _StderrTailBuffer, _stderr_tail_bytes_for
 
 
-# ── fake hermes ACP 子进程 ─────────────────────────────────────────────
 
 FAKE_HERMES_SCRIPT = r'''
 import json, os, sys, threading, time
@@ -95,7 +80,6 @@ for line in iter(sys.stdin.readline, ""):
 
 def _run_backend(monkeypatch, tmp_path, mode, stderr_bytes="0",
                  init_delay_first="0", stderr_eol="lf", env_extra=None):
-    """启动 fake hermes 子进程跑完整 stream_execute，返回 done 事件 dict。"""
     script = tmp_path / "fake_hermes.py"
     script.write_text(FAKE_HERMES_SCRIPT)
     wrapper = tmp_path / "fake_hermes_bin"
@@ -128,12 +112,9 @@ def _run_backend(monkeypatch, tmp_path, mode, stderr_bytes="0",
     return done
 
 
-# ── E7/T5：启动即死可诊断 ──────────────────────────────────────────────
 
 class TestStartupDieDiagnostics:
     def test_errors_contain_exit_code_and_stderr_tail(self, monkeypatch, tmp_path):
-        """① 启动即死（rc=1、stderr 带崩溃栈）：errors 含 `hermes exited rc=1`，
-        stderr 为末尾尾巴且含崩溃栈标记、不含头部标记。"""
         done = _run_backend(monkeypatch, tmp_path, mode="startup_die",
                             stderr_bytes="3000",
                             env_extra={"HERMES_INIT_TIMEOUT": "1",
@@ -147,7 +128,6 @@ class TestStartupDieDiagnostics:
         assert len(stderr) <= 2000, "stderr 尾巴不应超过 2000 字节"
 
     def test_crlf_stderr_parsed(self, monkeypatch, tmp_path):
-        """④ Windows CRLF stderr 正确入尾采。"""
         done = _run_backend(monkeypatch, tmp_path, mode="startup_die",
                             stderr_bytes="500", stderr_eol="crlf",
                             env_extra={"HERMES_INIT_TIMEOUT": "1",
@@ -156,11 +136,9 @@ class TestStartupDieDiagnostics:
         assert "\r\n" in done["stderr"]
 
 
-# ── stderr 尾采（正常完成的任务，stderr 仅为诊断信息）──────────────────
 
 class TestStderrTailOnNormalRun:
     def test_stderr_keeps_tail_only(self, monkeypatch, tmp_path):
-        """② stderr > 2000B：done.stderr 保留末尾 2000B（含尾部标记、无头部标记）。"""
         done = _run_backend(monkeypatch, tmp_path, mode="stderr_overflow",
                             stderr_bytes="5000")
         assert done["exit_code"] == 0
@@ -170,7 +148,6 @@ class TestStderrTailOnNormalRun:
         assert len(stderr) <= 2000
 
     def test_stderr_tail_bytes_env_override(self, monkeypatch, tmp_path):
-        """HERMES_STDERR_TAIL_BYTES 调小后尾巴随之收敛（下限 200 保护）。"""
         done = _run_backend(monkeypatch, tmp_path, mode="stderr_overflow",
                             stderr_bytes="5000",
                             env_extra={"HERMES_STDERR_TAIL_BYTES": "300"})
@@ -179,11 +156,9 @@ class TestStderrTailOnNormalRun:
         assert len(stderr) <= 300
 
 
-# ── T6：initialize 超时配置 + 重试 ─────────────────────────────────────
 
 class TestInitializeTimeoutRetry:
     def test_retry_recovers_slow_cold_start(self, monkeypatch, tmp_path):
-        """③ 首次 initialize 超时 → 按配置重试 → 第二次成功 → 任务正常完成。"""
         done = _run_backend(monkeypatch, tmp_path, mode="init_retry_success",
                             init_delay_first="3",
                             env_extra={"HERMES_INIT_TIMEOUT": "0.5",
@@ -192,7 +167,6 @@ class TestInitializeTimeoutRetry:
         assert not done["errors"]
 
     def test_retry_exhausted_fails_with_timeout_message(self, monkeypatch, tmp_path):
-        """重试仍超时 → 失败且 errors 含 timeout 信息（不再静默）。"""
         done = _run_backend(monkeypatch, tmp_path, mode="init_retry_exhausted",
                             init_delay_first="3",
                             env_extra={"HERMES_INIT_TIMEOUT": "0.5",
@@ -202,7 +176,6 @@ class TestInitializeTimeoutRetry:
             f"errors 应含 initialize 超时信息，实际: {done['errors']}"
 
 
-# ── 单元：_StderrTailBuffer / 配置助手 ─────────────────────────────────
 
 class TestStderrTailBuffer:
     def test_under_cap_keeps_everything(self):
@@ -217,7 +190,7 @@ class TestStderrTailBuffer:
         buf.append("TAIL" + "b" * 100)
         text = buf.text()
         assert len(text) == 200
-        assert text.startswith("TAIL") is False or True  # 尾巴起点由折叠时机决定
+        assert text.startswith("TAIL") is False or True
         assert text.endswith("b" * 100)
         assert "HEAD" not in text
 
@@ -228,7 +201,7 @@ class TestStderrTailBuffer:
         assert buf.text() == payload
 
     def test_min_cap_floor(self):
-        buf = _StderrTailBuffer(10)  # 低于下限 → 抬到 200
+        buf = _StderrTailBuffer(10)
         assert buf.max_bytes == 200
 
     def test_empty_append_ignored(self):

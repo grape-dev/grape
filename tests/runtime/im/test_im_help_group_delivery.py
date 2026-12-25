@@ -1,8 +1,3 @@
-"""帮助按钮/命令的投递位置：群里点「帮助」必须在群里看到回执，不能只发私聊。
-
-旧实现：/help → egress.send_quick_cmd_card(ctx, sender_open_id)，飞书消息一律
-receive_id_type=open_id 发私聊；群里那张卡毫无变化，用户观感「按钮点了没反应」。
-"""
 import asyncio
 import os
 
@@ -20,7 +15,6 @@ from tests.mgmt.test_feishu_navigation_commands import (
 
 
 def test_group_help_card_goes_to_group_chat():
-    """群聊 /help：帮助卡发到本群（chat_id），不是点击人私聊。"""
     _seed()
     try:
         api = _run_msg("/help")
@@ -31,7 +25,6 @@ def test_group_help_card_goes_to_group_chat():
 
 
 def test_p2p_help_card_stays_dm():
-    """私聊 /help：维持旧行为，发到用户私聊（chat_id 为空）。"""
     from src.domains.runtime.im.handler_async import process_chat_async
 
     _seed()
@@ -47,7 +40,6 @@ def test_p2p_help_card_stays_dm():
         _clean()
 
 
-# ---- 飞书发送层：receive_id_type 必须跟着 chat_id 走 ----
 
 
 class _Resp:
@@ -127,11 +119,9 @@ def test_feishu_quick_cmd_card_defaults_to_open_id():
     assert "receive_id_type=open_id" in session.last.url
     assert payload["receive_id"] == "ou_clicker"
 
-# ---- 卡片回调路径：群里点按钮（解析层拿不到 chat_type，必须回查会话） ----
 
 
 def _card_parsed(chat_id="nav_chat"):
-    """card.action.trigger 解析出的 parsed：chat_type 恒为 p2p（旧解析写死），带卡片上下文。"""
     return {"type": "message", "text": "/help", "chat_id": chat_id,
             "message_id": "msg_card", "sender_id": "sender_1",
             "sender_open_id": "ou_nav", "chat_type": "p2p",
@@ -139,7 +129,6 @@ def _card_parsed(chat_id="nav_chat"):
 
 
 def test_group_card_callback_help_goes_to_group_chat():
-    """群里点「帮助」按钮：回查确认是群 → 回执发回该群，不能只发点击人私聊。"""
     from unittest.mock import AsyncMock
 
     from src.domains.runtime.im.handler_async import process_chat_async
@@ -157,7 +146,6 @@ def test_group_card_callback_help_goes_to_group_chat():
 
 
 def test_p2p_card_callback_help_stays_dm():
-    """私聊点「帮助」按钮：回查不是群 → 维持旧行为，发私聊。"""
     from unittest.mock import AsyncMock
 
     from src.domains.runtime.im.handler_async import process_chat_async
@@ -174,7 +162,6 @@ def test_p2p_card_callback_help_stays_dm():
 
 
 def test_chat_lookup_failure_falls_back_to_dm():
-    """回查失败/渠道不支持：退回旧行为发私聊，不得把命令整条打断。"""
     from unittest.mock import AsyncMock
 
     from src.domains.runtime.im.handler_async import process_chat_async
@@ -190,7 +177,6 @@ def test_chat_lookup_failure_falls_back_to_dm():
         _clean()
 
 
-# ---- 渠道侧回查：chat_mode 判定 + 缓存 ----
 
 
 class _Get:
@@ -234,7 +220,6 @@ def test_channel_chat_mode_group_is_group():
     try:
         assert asyncio.run(api.is_group_chat(BotContext(app_id="a", app_secret="s"), "oc_grp")) is True
         assert "/im/v1/chats/oc_grp" in session.last.url
-        # 缓存命中：第二次不再打接口
         assert asyncio.run(api.is_group_chat(BotContext(app_id="a", app_secret="s"), "oc_grp")) is True
         assert session.last.calls == 1, "同一会话必须走缓存"
     finally:
@@ -258,11 +243,9 @@ def test_channel_chat_mode_p2p_and_error_are_dm():
         _clean()
 
 
-# ---- 分发前补 chat_type（两种引擎各自的入口） ----
 
 
 def test_card_chat_type_resolved_to_group_by_fetcher():
-    """legacy 渠道（feishu_async）分发前：回查是群 → chat_type 改写为 group。"""
     from src.domains.runtime.im.feishu_async import _resolve_card_chat_type
 
     class _Api:
@@ -275,7 +258,6 @@ def test_card_chat_type_resolved_to_group_by_fetcher():
 
 
 def test_card_chat_type_lookup_failure_keeps_p2p():
-    """回查失败：保持旧口径 p2p，命令照常执行。"""
     from src.domains.runtime.im.feishu_async import _resolve_card_chat_type
 
     class _Api:
@@ -286,7 +268,6 @@ def test_card_chat_type_lookup_failure_keeps_p2p():
     asyncio.run(_resolve_card_chat_type(object(), _Api(), parsed))
     assert parsed["chat_type"] == "p2p"
 
-    # 没有卡片上下文（手打消息）根本不回查
     called = []
 
     class _Api2:
@@ -300,7 +281,6 @@ def test_card_chat_type_lookup_failure_keeps_p2p():
 
 
 def test_adapter_card_chat_type_resolution():
-    """新引擎适配器：apply_card_chat_type 支持 sync/async fetcher，失败不抛。"""
     from src.domains.runtime.im.adapters.feishu.wire import apply_card_chat_type
 
     async def _async_true(_chat):
@@ -321,13 +301,11 @@ def test_adapter_card_chat_type_resolution():
 
     asyncio.run(apply_card_chat_type(dm, _boom))
     assert dm["chat_type"] == "p2p"
-    # 无 fetcher（未注入）→ 原样返回，行为与旧版本一致
     asyncio.run(apply_card_chat_type(dm, None))
     assert dm["chat_type"] == "p2p"
 
 
 def test_legacy_egress_exposes_chat_is_group():
-    """legacy 出站模式下 handler 收到的就是 FeishuAsync 本身：必须也有 chat_is_group 门面。"""
     from src.domains.runtime.im.feishu_async import BotContext
 
     session = _GetSession({"code": 0, "data": {"chat_mode": "group"}})
@@ -341,7 +319,6 @@ def test_legacy_egress_exposes_chat_is_group():
 
 
 def test_bind_reject_card_mentions_identity_when_unknown():
-    """认不出身份时，拒绝卡要直接带出身份提示（否则 /repo 也只是再报一次未关联）。"""
     from src.domains.runtime.im.handler_async import _bind_rejected_card
 
     card = _bind_rejected_card("gitcode:o/r", unknown_user=True)
@@ -352,7 +329,6 @@ def test_bind_reject_card_mentions_identity_when_unknown():
 
 
 def test_card_callback_counts_as_addressed_in_group():
-    """群内卡片回调必须算「已点名」，否则 Router 的群过滤会把整条命令丢掉。"""
     from src.domains.runtime.im.adapters.feishu.inbound import parsed_to_inbound
 
     card = {"text": "/help", "chat_id": "oc_grp", "chat_type": "group",
@@ -362,18 +338,15 @@ def test_card_callback_counts_as_addressed_in_group():
     msg = parsed_to_inbound(card)
     assert msg.addressed_to_bot is True, "卡片回调是直接交互，不该按闲聊过滤"
 
-    # 反向守卫：群内纯闲聊（未 @、无卡片上下文）仍按未点名处理
     chat = {"text": "闲聊", "chat_id": "oc_grp", "chat_type": "group",
             "sender_open_id": "ou_x", "message_id": "evt_chat",
             "mentioned_bot": False, "msg_type": "text"}
     assert parsed_to_inbound(chat).addressed_to_bot is False
 
 
-# ---- 覆盖缺口（原子回归报告「未验证」#1/#2）：KW 兼容层与 fetcher 接线 ----
 
 
 def test_accepts_kwarg_probe_three_shapes():
-    """注入兼容层：带该 kwarg / 不带 / **kwargs 三种签名都要判对。"""
     from src.domains.runtime.im.engine_wiring import _accepts_kwarg
 
     async def with_kw(_ctx, _eg, text, chat_type=""):
@@ -388,16 +361,10 @@ def test_accepts_kwarg_probe_three_shapes():
     assert _accepts_kwarg(with_kw, "chat_type") is True
     assert _accepts_kwarg(without_kw, "chat_type") is False
     assert _accepts_kwarg(var_kw, "chat_type") is True
-    # 拿不到签名（内建方法）时保守不传：宁可不传，也不能把命令打成 TypeError
     assert _accepts_kwarg(dict.update, "chat_type") is False
 
 
 def test_feishu_wiring_injects_chat_kind_fetcher():
-    """接线守卫：装配层必须把 chat_kind_fetcher 注入渠道，渠道必须在分发前调用它。
-
-    原子回归报告把「chat_kind_fetcher 注入」列为未验证面（无既有断言）：这里按本仓
-    既有的源码级接线守卫写法固定住，回退注入或回退调用都会变红。
-    """
     import inspect
 
     from src.domains.runtime.im import engine_wiring as ew_mod

@@ -1,16 +1,3 @@
-"""Issue #885：场景自定义变量密钥字段脱敏（占位 + 按需取回）。
-
-对齐 #474 credentials reveal 修复模式：
-
-  1. GET /api/scenes/{scene_id}/advanced-options：is_secret=true 字段占位返回
-     （value:"" + has_value 标记），不再明文下发；
-  2. POST /api/scenes/{scene_id}/advanced-options/reveal：密码二次确认（错误/未设 → 400）、
-     非密钥字段拒绝、字段/场景不存在 → 404、明文仅当次返回（no-store）、
-     审计日志（scene_secret_reveal，不落明文）、高频限流（429）；
-  3. 写入侧兼容：secret 空值回传 → 服务端保留旧值（回归断言）。
-
-运行：python -m pytest tests/test_issue885_scene_secret_reveal.py -v
-"""
 import os
 import sys
 import unittest
@@ -53,13 +40,11 @@ def setup_module():
             db.commit()
             _uid = {"id": c.lastrowid}
             ver = 0
-        # 清理残留
         c.execute("DELETE FROM grape_t_credential_reveal_log WHERE user_id=?", (_uid["id"],))
         c.execute("DELETE FROM audit_logs WHERE event_type='scene_secret_reveal' AND user_id=?", (_uid["id"],))
         c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id=?", (SCENE,))
         c.execute("DELETE FROM user_repos WHERE user_id=? AND repo_key=?", (_uid["id"], RK))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (RK,))
-        # 种子：托管仓库 + 用户可见 + 场景（含 secret 与非 secret 字段）
         c.execute(
             "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
             (RK, "org", "scene885", "scene885"))
@@ -91,26 +76,22 @@ def teardown_module():
 
 
 class TestAdvancedOptionsPlaceholder:
-    """GET 占位化：is_secret 不再明文返回"""
 
     def test_get_masks_secret_but_keeps_plain(self):
         r = client.get(f"/api/scenes/{SCENE}/advanced-options",
                        params={"repo": REPO_PARAM}, headers=_headers)
         assert r.status_code == 200, r.text
         by_name = {f["name"]: f for f in r.json()["custom_fields"]}
-        # secret 字段：占位返回
         sec = by_name["DEPLOY_KEY"]
         assert sec["is_secret"] is True
         assert sec["value"] == ""
         assert sec["has_value"] is True
         assert "ultra-secret-885" not in r.text
-        # 非 secret 字段：保持明文（原行为）
         assert by_name["PLAIN_ENV"]["value"] == "prod"
         assert by_name["PLAIN_ENV"].get("has_value") in (None, True)
 
 
 class TestSceneSecretReveal:
-    """按需取回明文接口（Issue #885，对齐 #474 模式）"""
 
     def test_reveal_requires_password_confirm(self):
         for pwd in ("wrong-pass", ""):
@@ -122,7 +103,6 @@ class TestSceneSecretReveal:
             assert "密码" in r.json()["detail"]["message"]
 
     def test_reveal_password_checked_before_field_enumeration(self):
-        """对齐 #474：密码校验前置于字段枚举——密码错误时即便字段不存在也先报密码错误。"""
         for field in ("NOT_EXIST", "DEPLOY_KEY"):
             r = client.post(f"/api/scenes/{SCENE}/advanced-options/reveal",
                             params={"repo": REPO_PARAM},
@@ -132,7 +112,6 @@ class TestSceneSecretReveal:
             assert "密码" in r.json()["detail"]["message"]
 
     def test_reveal_need_set_password(self):
-        """未设置 Grape 密码的账号 → 400 + need_set_password（Plan 列明用例）。"""
         from src.kernel.auth_sdk.jwt_utils import create_access_token
         uid = None
         with db_lock:
@@ -177,7 +156,6 @@ class TestSceneSecretReveal:
         assert data["name"] == "DEPLOY_KEY"
         assert data["value"] == "ultra-secret-885"
         assert "no-store" in (r.headers.get("cache-control", "").lower())
-        # 回归：GET 仍占位，无明文
         rg = client.get(f"/api/scenes/{SCENE}/advanced-options",
                         params={"repo": REPO_PARAM}, headers=_headers)
         assert "ultra-secret-885" not in rg.text
@@ -251,7 +229,6 @@ class TestSceneSecretReveal:
 
 
 class TestWriteSideCompatibility:
-    """写入侧兼容：secret 空值回传 → 保留旧值（Issue #885 回归）"""
 
     def test_save_blank_secret_keeps_stored_value(self):
         body = {
@@ -264,7 +241,6 @@ class TestWriteSideCompatibility:
         r = client.put(f"/api/scenes/{SCENE}/advanced-options",
                        params={"repo": REPO_PARAM}, json=body, headers=_headers)
         assert r.status_code == 200, r.text
-        # 库内仍保留明文（注入/reveal 不受影响）
         with db_lock:
             c = db.cursor()
             c.execute("SELECT advanced_options FROM devops_pipeline_scene WHERE scene_id=?", (SCENE,))
@@ -275,7 +251,6 @@ class TestWriteSideCompatibility:
         assert by_name["DEPLOY_KEY"]["value"] == "ultra-secret-885"
 
     def test_save_mask_placeholder_keeps_stored_value(self):
-        """前端 "********" 掩码回显（占位渲染）回传 → 服务端保留旧值（不覆盖为掩码串）。"""
         body = {
             "work_branch": "main",
             "custom_fields": [
@@ -296,7 +271,6 @@ class TestWriteSideCompatibility:
         assert by_name["DEPLOY_KEY"]["value"] == "ultra-secret-885"
 
     def test_save_keep_value_flag_keeps_stored_value(self):
-        """data-keep-value 行提交 keep_value:true（值未变更不回传明文）→ 保留旧值。"""
         body = {
             "work_branch": "main",
             "custom_fields": [

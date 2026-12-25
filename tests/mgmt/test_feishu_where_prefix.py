@@ -1,13 +1,3 @@
-"""飞书导航命令卡片化测试 - /where 前缀归一化回归（feishu repo_key 前缀 bug, 2026-10-18）。
-
-生产现象：群绑定 `gitcode:Jason7602/hello-calculator-11` 与当前会话仓库 `gitcode:Jason7602/hello-calculator-11`
-（同一仓库）被 /where 误报「不一致」。
-
-根因：handler_async 判定 `from_repo_key(bound) != conv["repo_key"]`
-左侧 from_repo_key 剥了前缀、右侧 conv.repo_key 原封不动（带 gitcode:）→ 恒不等。
-
-修复：两侧统一 from_repo_key => from_repo_key(bound) != from_repo_key(conv.repo_key)。
-"""
 import os
 import sys
 import asyncio
@@ -37,7 +27,6 @@ def _ctx(app_id="cli_nav"):
 
 
 def _seed_chat_install(user_id, app_id, row_id=None, channel_type="feishu"):
-    """A2 Phase B：IM 凭证只认 grape_t_channel_installation（chat_agent_session.im_* 列已 DROP）。"""
     from src.domains.runtime.im.engine_wiring import sync_installation
     with db_lock:
         c = db.cursor()
@@ -61,7 +50,6 @@ def _clean():
 
 
 def _seed(bound_repo_key, conv_repo_key, title="repo 会话"):
-    """seed 群绑定 repo_key + 会话 repo_key（两者可带/不带前缀自由组合）。"""
     _clean()
     with db_lock:
         c = db.cursor()
@@ -90,10 +78,8 @@ def _card_text(api):
 
 
 class TestWherePrefixNormalization:
-    """/where 的 repo_key 前缀归一化：同仓库（无论 DB 前缀形式）不误报不一致。"""
 
     def test_same_repo_both_prefixed_no_warning(self):
-        """group bound 与 conversation 均带 gitcode: 前缀且同仓库 → 不报不一致（生产 bug 场景）。"""
         _seed(bound_repo_key="gitcode:navuser/repo-a",
               conv_repo_key="gitcode:navuser/repo-a")
         text = _card_text(_run_where())
@@ -102,7 +88,6 @@ class TestWherePrefixNormalization:
         _clean()
 
     def test_same_repo_bound_prefixed_conv_naked(self):
-        """bound 带前缀、conv 无前缀（历史遗留数据形态）→ 仍归一化为同仓库，不误报。"""
         _seed(bound_repo_key="gitcode:navuser/repo-b",
               conv_repo_key="navuser/repo-b")
         text = _card_text(_run_where())
@@ -110,7 +95,6 @@ class TestWherePrefixNormalization:
         _clean()
 
     def test_same_repo_bound_naked_conv_prefixed(self):
-        """bound 无前缀、conv 带前缀 → 仍归一化同仓库。"""
         _seed(bound_repo_key="navuser/repo-c",
               conv_repo_key="gitcode:navuser/repo-c")
         text = _card_text(_run_where())
@@ -118,7 +102,6 @@ class TestWherePrefixNormalization:
         _clean()
 
     def test_different_repo_still_warns(self):
-        """不同仓库（即使前缀不一致）→ 仍应提示不一致。"""
         _seed(bound_repo_key="gitcode:navuser/repo-a",
               conv_repo_key="gitcode:navuser/repo-b")
         text = _card_text(_run_where())
@@ -126,7 +109,6 @@ class TestWherePrefixNormalization:
         _clean()
 
     def test_unbound_no_warning(self):
-        """未绑定仓库 → 不因前缀逻辑报错，正常展示未绑定。"""
         _clean()
         cid = create_conversation(1, "gitcode:navuser/repo-a", title="repo 会话")
         join_feishu_chat("nav_chat", cid, 1)

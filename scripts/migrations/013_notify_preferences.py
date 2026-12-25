@@ -1,15 +1,3 @@
-"""迁移 013_notify_preferences（Issue #7901）—— IM 通知用户级偏好表（幂等）。
-
-建表 SQL 写成 SQLite 方言，MySQL 侧经 src.kernel.mysql_compat.translate_sql 自动翻译；
-DDL 真源为 src/domains/mgmt/schema_ddl.py::_NOTIFY_PREF_DDL。
-幂等：CREATE TABLE IF NOT EXISTS，可重复执行；DDL 字符串内不写 -- 注释。
-
-用法：
-
-    cd <repo-root>
-    python3 scripts/migrations/013_notify_preferences.py --dry-run
-    python3 scripts/migrations/013_notify_preferences.py
-"""
 from __future__ import annotations
 
 import argparse
@@ -21,7 +9,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(_MIGRATION_DIR))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from src.domains.mgmt.schema_ddl import _NOTIFY_PREF_DDL as DDL  # noqa: E402
+from src.domains.mgmt.schema_ddl import _NOTIFY_PREF_DDL as DDL
 
 TABLE = "grape_t_notify_pref"
 COLUMNS = (

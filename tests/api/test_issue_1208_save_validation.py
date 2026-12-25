@@ -1,13 +1,3 @@
-"""Issue #1208 原子契约测试：保存端三层校验 + 双非空拒绝 + 透明 uid 升格（D7/D11/D13）。
-
-覆盖（Issue 正文 §2.6 / §3 验收 8/9 / §4.1 兼容对账）：
-- L1 语法硬阻断：未知前缀 400 文案含「未实现的维度」（label: 本身未实现——已特判为「排期中(D20)，本期不可用」，不再误导性提示）；
-  值域外（scope:xxx/engine:xxx）400 + 合法值列表；格式错（大写/空格/空值）400；
-- 三模式互斥（D7）：ids/uids 双非空 400；selector 与 ids/uids 双非空 400；
-- SRE 节点：selector 非空视为已绑定（不触发空绑定 400）；
-- 透明 uid 升格（D11）：ids 保存 → 服务端解析写 uids + 清空 ids，回读 uid 形态；
-- agent.py _update_scene_engine_ids：绑定值一律写 uids 清 ids。
-"""
 import json
 import sqlite3
 import threading
@@ -15,20 +5,17 @@ import threading
 import pytest
 
 
-# ===== L1 语法校验（engine_select.validate_selector_tags）=====
 
 class TestValidateSelectorTags:
     def test_valid_tags_pass(self):
         from src.domains.runtime.engine.engine_select import validate_selector_tags
         assert validate_selector_tags(["scope:repo", "engine:opencode", "scene:default"]) == ""
-        assert validate_selector_tags([]) == ""  # 空 selector 合法（不约束）
+        assert validate_selector_tags([]) == ""
 
     def test_unknown_prefix_rejected_with_label_hint(self):
         from src.domains.runtime.engine.engine_select import validate_selector_tags
         err = validate_selector_tags(["foo:bar"])
         assert "未实现的维度" in err
-        # [F10 文案对齐 2026-11-13] label: 前缀本身未实现——已特判为排期提示，
-        # 未知前缀不再误导性指引 label:
         assert "自定义标签维度未开放" in err
 
     def test_scope_value_domain(self):
@@ -43,20 +30,18 @@ class TestValidateSelectorTags:
 
     def test_scene_dynamic_domain(self):
         from src.domains.runtime.engine.engine_select import validate_selector_tags
-        # scene 值域动态：scene_market 活跃行 + default 兜底
         err = validate_selector_tags(["scene:nope"], scene_values=["default", "iac"])
         assert "合法值" in err and "iac" in err
         assert validate_selector_tags(["scene:iac"], scene_values=["default", "iac"]) == ""
 
     def test_format_errors(self):
         from src.domains.runtime.engine.engine_select import validate_selector_tags
-        assert validate_selector_tags(["Scope:Repo"]) != ""       # 大写
-        assert validate_selector_tags(["scope:re po"]) != ""      # 空格
-        assert validate_selector_tags(["scope:"]) != ""           # 空值
-        assert validate_selector_tags(["novalue"]) != ""          # 无冒号
+        assert validate_selector_tags(["Scope:Repo"]) != ""
+        assert validate_selector_tags(["scope:re po"]) != ""
+        assert validate_selector_tags(["scope:"]) != ""
+        assert validate_selector_tags(["novalue"]) != ""
 
 
-# ===== 保存端三模式互斥 + 升格（scenes.py）=====
 
 @pytest.fixture()
 def save_db(monkeypatch):
@@ -82,7 +67,6 @@ def save_db(monkeypatch):
     import src.kernel.session_manager as sm
     monkeypatch.setattr(sm, "db", c)
     monkeypatch.setattr(sm, "db_lock", threading.RLock())
-    # src/user/db.py 模块级 from-import 绑定（get_engine_uid_by_runtime_id 等读侧）
     import src.domains.mgmt.user.db as udb
     monkeypatch.setattr(udb, "db", c)
     monkeypatch.setattr(udb, "db_lock", threading.RLock())
@@ -130,19 +114,17 @@ class TestThreeModeSave:
         with pytest.raises(Exception) as ei:
             _validate_scene_engine_ids(nodes, "gitcode:o/r", "u")
         assert getattr(ei.value, "status_code", 0) == 400
-        # [F10 文案对齐 2026-11-13] 未知前缀走「自定义标签维度未开放」(label: 已特判排期)
         assert "未实现的维度" in str(getattr(ei.value, "detail", ""))
 
     def test_sre_selector_counts_as_bound(self, save_db):
         from src.domains.mgmt.routes.scenes import _validate_scene_engine_ids
-        # SRE 空 = 无引擎 400；selector 非空 = 已绑定（不触发）
         nodes_bad = [{"tag": "sre", "enabled": True, "engine_runtime_ids": []}]
         with pytest.raises(Exception) as ei:
             _validate_scene_engine_ids(nodes_bad, "gitcode:o/r", "u")
         assert getattr(ei.value, "status_code", 0) == 400
         nodes_ok = [{"tag": "sre", "enabled": True,
                      "engine_selector": {"tags": ["scope:user", "scope:repo"]}}]
-        _validate_scene_engine_ids(nodes_ok, "gitcode:o/r", "u")  # 不抛
+        _validate_scene_engine_ids(nodes_ok, "gitcode:o/r", "u")
 
     def test_invalid_uid_rejected(self, save_db):
         from src.domains.mgmt.routes.scenes import _validate_scene_engine_ids
@@ -154,14 +136,13 @@ class TestThreeModeSave:
 
 class TestTransparentUidUpgrade:
     def test_ids_upgraded_to_uids_on_save(self, save_db):
-        # D11：绑定值保存一律写 uids 并清空 ids（服务端透明升格，前端输出 uid）
         from src.domains.mgmt.routes.scenes import _upgrade_scene_nodes_uid
         _mk_engine(save_db, rid=1, uid="aaaaaaaa-1111-4111-8111-111111111111")
         nodes = [{"tag": "coding", "engine_runtime_ids": [1], "engine_runtime_uids": []}]
         _upgrade_scene_nodes_uid(nodes)
         n = nodes[0]
         assert n["engine_runtime_uids"] == ["aaaaaaaa-1111-4111-8111-111111111111"]
-        assert n["engine_runtime_ids"] == []          # 两字段不同时非空
+        assert n["engine_runtime_ids"] == []
 
     def test_uid_passthrough_kept(self, save_db):
         from src.domains.mgmt.routes.scenes import _upgrade_scene_nodes_uid
@@ -171,7 +152,6 @@ class TestTransparentUidUpgrade:
         assert nodes[0]["engine_runtime_uids"] == ["aaaaaaaa-1111-4111-8111-111111111111"]
 
     def test_dangling_id_not_upgraded(self, save_db):
-        # 悬空 id（引擎行不存在）：不猜不静默——保留原 ids（T11 脚本同口径），不强转
         from src.domains.mgmt.routes.scenes import _upgrade_scene_nodes_uid
         nodes = [{"tag": "coding", "engine_runtime_ids": [999], "engine_runtime_uids": []}]
         _upgrade_scene_nodes_uid(nodes)
@@ -186,7 +166,6 @@ class TestTransparentUidUpgrade:
         assert nodes[0]["engine_selector"] == {"tags": ["scope:repo"]}
 
     def test_agents_update_scene_engine_ids_writes_uids(self, save_db):
-        # agents.py 会话配置保存链：backends（数字 id）→ 场景 node 写 uids 清 ids
         from src.domains.mgmt.routes.agents import _update_scene_engine_ids
         _mk_engine(save_db, rid=1, uid="aaaaaaaa-1111-4111-8111-111111111111")
         save_db.execute("INSERT INTO devops_pipeline_scene (scene_id, name, nodes_json, is_active, repo_key) "

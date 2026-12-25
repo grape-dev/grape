@@ -1,4 +1,3 @@
-"""表归属守卫用例：域判定、owner 判定、未知放行、开关、索引表名解析、db_setup 接入点。"""
 import pathlib
 
 import pytest
@@ -28,11 +27,9 @@ def test_key_owners():
     assert own.owner_of("skill") == "runtime"
     assert own.owner_of("devops_pipeline_scene") == "mgmt"
     assert own.owner_of("obs_log") == "insight"
-    # 多份表的裁决以 configs/table_ownership.json（P0 冻结）为准
     for t in ("branch_guard_state", "takeover_sessions",
               "grape_t_credential_usage_log", "grape_t_system_credentials"):
         assert own.owner_of(t) == "runtime", f"{t} 应归 runtime"
-    # 渠道族：SQL 落在 mgmt public（runtime 仅转发），归属 mgmt（2026-11-15 对齐）
     for t in ("grape_t_channel_lease", "grape_t_channel_installation",
               "grape_t_channel_inbound_dedup", "event_action_filter",
               "event_route_config", "pipeline_instances"):
@@ -74,7 +71,7 @@ def test_foreign_detection(monkeypatch):
     monkeypatch.delenv("GRAPE_DDL_OWNER_GUARD", raising=False)
     assert own.foreign_owner("agent_tasks") == "runtime"
     assert own.foreign_owner("devops_pipeline_scene") is None
-    assert own.foreign_owner("a_table_that_does_not_exist") is None  # 未知放行
+    assert own.foreign_owner("a_table_that_does_not_exist") is None
 
 
 def test_guard_can_be_disabled(monkeypatch):
@@ -113,7 +110,6 @@ def test_db_setup_guard_hook(monkeypatch):
     assert db_setup._owned_skip("agent_tasks", "create table") is False
 
 def test_guard_disabled_for_sqlite_backend(monkeypatch):
-    """单库（sqlite）模式必须放行：否则测试/单机库会缺表。"""
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
     monkeypatch.setenv("DEVOPS_DB_NAME", "grape_qa_mgmt")
     assert own.guard_enabled() is False
@@ -121,7 +117,6 @@ def test_guard_disabled_for_sqlite_backend(monkeypatch):
 
 
 def test_org_feature_tables_are_registered():
-    """组织功能新增表必须登记 mgmt 归属，防止三库拆分重复建表。"""
     for tbl in (
         "grape_t_org_dispatch",
         "grape_t_org_dispatch_target",

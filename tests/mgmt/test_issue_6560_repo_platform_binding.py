@@ -1,14 +1,3 @@
-"""Issue #6560：user_repos 缓存行前缀必须属于用户当前绑定平台。
-
-缺陷：`/repos/member` 只按 user_id 取缓存，历史 K4 兜底用他人令牌拉仓写下的
-`github:` 行在解绑后原样返回；写侧 `save_user_repos` 只删本次刷新成功的平台，
-从未参与同步的平台行永不清理。
-
-断言：
-- 读侧：仅绑定 gitcode 的账号，缓存里的 github 行不返回；
-- 写侧：`save_user_repos` 给 declared_providers 时删除「无身份无 PAT」平台行，
-  已声明但本次未刷新的平台（凭据失效）旧缓存保留。
-"""
 from __future__ import annotations
 
 import os
@@ -63,7 +52,6 @@ def _setup(tmp_path, monkeypatch):
 
 
 def test_save_prunes_undeclared_platform_rows(tmp_path, monkeypatch):
-    """有身份/PAT 的平台保留旧缓存，没身份没 PAT 的平台行被自愈删除。"""
     conn, udb = _setup(tmp_path, monkeypatch)
     udb.save_user_repos(
         "33", [{"repo_key": "gitcode:a/1", "owner": "a", "name": "1"}],
@@ -73,7 +61,6 @@ def test_save_prunes_undeclared_platform_rows(tmp_path, monkeypatch):
 
 
 def test_save_without_declared_keeps_legacy_semantics(tmp_path, monkeypatch):
-    """不给 declared_providers 时不做新清理（直接调用方零改动）。"""
     conn, udb = _setup(tmp_path, monkeypatch)
     udb.save_user_repos(
         "33", [{"repo_key": "gitcode:a/1", "owner": "a", "name": "1"}],
@@ -83,7 +70,6 @@ def test_save_without_declared_keeps_legacy_semantics(tmp_path, monkeypatch):
 
 
 def test_save_empty_declared_does_not_wipe_cache(tmp_path, monkeypatch):
-    """空声明集合（身份域读失败/未声明）不得被当作「全部平台已解绑」清空缓存。"""
     conn, udb = _setup(tmp_path, monkeypatch)
     udb.save_user_repos(
         "33", [], providers=[], declared_providers=set())
@@ -92,7 +78,6 @@ def test_save_empty_declared_does_not_wipe_cache(tmp_path, monkeypatch):
 
 
 def test_member_hides_never_bound_platform_rows(monkeypatch):
-    """只有 gitcode 绑定的账号看不到缓存里的 github/gitee 行。"""
     from src.api.deps import require_org_member
     from src.api.main import app
     import src.domains.platform.public as platform_public
@@ -137,7 +122,6 @@ def test_member_hides_never_bound_platform_rows(monkeypatch):
     assert keys == ["gitcode:u6560/own"], r.json()
 
 def test_sync_skips_self_heal_when_declared_scan_unavailable(monkeypatch):
-    """F2：`/repos/sync` 落库走 strict 集合；扫描失败必须跳过清理（不当空集）。"""
     from src.domains.mgmt.routes import repos as routes
     from src.domains.mgmt.user import repo_platform_binding as binding
     import src.domains.mgmt.user.db as udb
@@ -161,7 +145,6 @@ def test_sync_skips_self_heal_when_declared_scan_unavailable(monkeypatch):
 
 
 def test_sync_passes_strict_declared_set(monkeypatch):
-    """F2：扫描可用时把 strict 声明集合交给 save_user_repos 做自愈。"""
     from src.domains.mgmt.routes import repos as routes
     from src.domains.mgmt.user import repo_platform_binding as binding
     import src.domains.mgmt.user.db as udb

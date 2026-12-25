@@ -1,16 +1,3 @@
-"""Issue #5517：worktree 归档增量打包 + 仓库级 GC + 体积指标 测试。
-
-覆盖 Spec 三档验收：
-- 档 1：`bundle_create` 只打 `@{upstream}..HEAD`；无未推送提交不落 bundle
-  （manifest 记 `bundle.status=skipped`）；upstream 缺失回落 origin 默认分支，
-  再缺失回落全量（`mode=full-fallback`）；增量 bundle 在目标仓库可
-  `fetch` + `reset --hard FETCH_HEAD` 完整还原。
-- 档 2：`worktree_guard.archive_gc` 按 LRU 整 issue 目录回收——总量超
-  `GRAPE_ARCHIVE_MAX_BYTES` 或目录超 `GRAPE_ARCHIVE_MAX_AGE_DAYS`，3 天内目录
-  强制保留；幂等可重入；cleanup.sweep_disk_retention_once 挂载。
-- 档 3：manifest 记 bundle 字节数/状态；`grape_worktree_archive_bytes`
-  指标可按 repo/issue/status 查到。
-"""
 import json
 import os
 import subprocess
@@ -71,13 +58,11 @@ def _commit(wt, msg, *files):
     assert r.returncode == 0, r.stderr
 
 
-# ===================== 档 1：增量 bundle + skipped =====================
 
 def test_bundle_create_skipped_without_unpushed(repo):
-    """无未推送提交（HEAD==@{upstream}）→ 不落 bundle，status=skipped。"""
     wt = _wt(repo, "101")
     target = os.path.join("/tmp", "should-not-exist-5517.bundle")
-    if os.path.exists(target):      # 清理上一轮残留（红阶段曾落盘）
+    if os.path.exists(target):
         os.unlink(target)
     ok, err, info = repogit.bundle_create(wt, target)
     assert ok is True, err
@@ -87,7 +72,6 @@ def test_bundle_create_skipped_without_unpushed(repo):
 
 
 def test_archive_skips_bundle_but_preserves_untracked(repo):
-    """untracked-only 风险：bundle skipped（<5MB 增量），未跟踪快照仍保全。"""
     wt = _wt(repo, "102")
     p = os.path.join(wt, "packages", "newpkg", "a.py")
     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -110,7 +94,6 @@ def test_archive_skips_bundle_but_preserves_untracked(repo):
 
 
 def test_incremental_bundle_restores_three_unpushed_commits(repo):
-    """3 个未推送提交 → bundle 只含这 3 个；新仓 fetch+reset --hard 完整还原。"""
     wt = _wt(repo, "103")
     for i in range(3):
         _commit(wt, "unpushed %d" % i, ("f%d.txt" % i, "v%d\n" % i))
@@ -123,7 +106,6 @@ def test_incremental_bundle_restores_three_unpushed_commits(repo):
     assert info["unpushed"] == 3
     assert info["bytes"] > 0
 
-    # 恢复路径：基线重建的 worktree 上 fetch bundle + reset --hard FETCH_HEAD
     wt2 = repogit.ensure_issue_worktree(repo, "coding", "103b")
     assert wt2
     ok, err = repogit.fetch_from_bundle(wt2, os.path.join("/tmp", "inc-5517.bundle"))
@@ -135,9 +117,7 @@ def test_incremental_bundle_restores_three_unpushed_commits(repo):
 
 
 def test_bundle_create_falls_back_to_origin_default(repo):
-    """upstream 缺失 → 回落 origin 默认分支口径（origin/HEAD → origin/main）。"""
     wt = _wt(repo, "104")
-    # 断掉 @{upstream}（删分支 upstream 指向），保留 origin/main
     _git(["config", "branch.feat/issue-104.remote", "no-such-remote"], wt)
     base = repogit.bundle_base_ref(wt)
     assert base and "main" in base, "应回落 origin 默认分支口径"
@@ -148,7 +128,6 @@ def test_bundle_create_falls_back_to_origin_default(repo):
 
 
 def test_bundle_create_full_fallback_without_any_base(repo):
-    """upstream 与 origin 基线 ref 全部缺失 → 回落全量 HEAD 并记 full-fallback。"""
     wt = _wt(repo, "105")
     base = repogit.repo_base_dir(repo)
     for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main",
@@ -163,7 +142,6 @@ def test_bundle_create_full_fallback_without_any_base(repo):
 
 
 def test_archive_record_contains_bundle_info(repo):
-    """归档记录 manifest 落 bundle {status, bytes, mode} 与 archive_dir。"""
     wt = _wt(repo, "106")
     _commit(wt, "unpushed work", ("z.txt", "v\n"))
     assert repogit.cleanup_issue_worktree(repo, "coding", "106") is True
@@ -174,10 +152,8 @@ def test_archive_record_contains_bundle_info(repo):
     assert os.path.isfile(os.path.join(rec["archive_dir"], wg.MANIFEST_NAME))
 
 
-# ===================== 档 2：仓库级 GC（archive_gc） =====================
 
 def _dirs(root):
-    """archive root 下的 issue 目录名（滤掉 archive-gc.json 等 GC 记录文件）。"""
     return [n for n in os.listdir(root) if os.path.isdir(os.path.join(root, n))]
 
 
@@ -194,7 +170,6 @@ def _mk_issue_dir(root, issue, size_bytes, age_days):
 
 
 def test_archive_gc_lru_over_bytes_cap(tmp_path, monkeypatch):
-    """总量超上限 → 按 LRU（最旧优先）整 issue 目录回收到上限内。"""
     root = tmp_path / "archive"
     root.mkdir()
     _mk_issue_dir(str(root), "1", 3 * 1024 * 1024, 10)
@@ -209,7 +184,6 @@ def test_archive_gc_lru_over_bytes_cap(tmp_path, monkeypatch):
 
 
 def test_archive_gc_ttl_reclaims_old_dirs(tmp_path, monkeypatch):
-    """目录超龄（>30 天）→ 即使未超总量也整目录回收；3 天内目录 0 删除。"""
     root = tmp_path / "archive"
     root.mkdir()
     _mk_issue_dir(str(root), "old", 1024, 40)
@@ -223,7 +197,6 @@ def test_archive_gc_ttl_reclaims_old_dirs(tmp_path, monkeypatch):
 
 
 def test_archive_gc_protects_recent_even_over_cap(tmp_path, monkeypatch):
-    """3 天内目录强制保留：即使超上限也不删（取证窗口）。"""
     root = tmp_path / "archive"
     root.mkdir()
     _mk_issue_dir(str(root), "fresh", 10 * 1024 * 1024, 0)
@@ -235,7 +208,6 @@ def test_archive_gc_protects_recent_even_over_cap(tmp_path, monkeypatch):
 
 
 def test_archive_gc_idempotent_rerun(tmp_path, monkeypatch):
-    """幂等可重入：重复执行第二轮 removed=0、目录状态不变。"""
     root = tmp_path / "archive"
     root.mkdir()
     _mk_issue_dir(str(root), "1", 3 * 1024 * 1024, 10)
@@ -249,7 +221,6 @@ def test_archive_gc_idempotent_rerun(tmp_path, monkeypatch):
 
 
 def test_archive_gc_unconfigured_thresholds_skip_deletion(tmp_path, monkeypatch):
-    """未配置阈值时不写死默认值：不删除且 limits 为占位空值。"""
     root = tmp_path / "archive"
     root.mkdir()
     _mk_issue_dir(str(root), "old", 1024, 40)
@@ -271,7 +242,6 @@ def test_archive_gc_unconfigured_thresholds_skip_deletion(tmp_path, monkeypatch)
 
 
 def test_archive_gc_ttl_remove_failure_not_counted(tmp_path, monkeypatch):
-    """TTL 删除失败须告警且不得累加 removed/bytes_freed。"""
     from src.domains.runtime.engine import archive_gc as archive_gc_mod
     root = tmp_path / "archive"
     root.mkdir()
@@ -293,7 +263,6 @@ def test_archive_gc_ttl_remove_failure_not_counted(tmp_path, monkeypatch):
 
 
 def test_cleanup_sweep_mounts_archive_gc(ws, monkeypatch):
-    """sweep_disk_retention_once 挂载 archive GC：按 archive root 去重逐仓调用。"""
     from src.domains.runtime.engine import cleanup
     for issue in ("1", "2"):
         _mk_issue_dir(os.path.join(ws, "gitcode", "owner", "repo", ".grape",
@@ -310,10 +279,8 @@ def test_cleanup_sweep_mounts_archive_gc(ws, monkeypatch):
                                    "archive")], "每仓 archive root 恰调用一次"
 
 
-# ===================== 档 3：指标 =====================
 
 def test_archive_bytes_metric_reported(repo, monkeypatch):
-    """grape_worktree_archive_bytes 按 repo/issue/status 上报字节数（skipped=0）。"""
     from src.domains.runtime.engine import archive_gc as archive_gc_mod
     seen = []
 
@@ -333,7 +300,6 @@ def test_archive_bytes_metric_reported(repo, monkeypatch):
 
 
 def test_archive_flow_reports_metric(repo, monkeypatch):
-    """归档流程（archive_worktree_before_reset）产出即上报指标。"""
     seen = []
     real = wg.report_archive_bytes
 
@@ -351,7 +317,6 @@ def test_archive_flow_reports_metric(repo, monkeypatch):
 
 
 def test_latest_archived_bundle_skipped_record_does_not_restore_old_bundle(tmp_path, monkeypatch):
-    """当前归档 record 为 skipped 时不得回退扫描历史 bundle 目录。"""
     from src.domains.runtime.engine import repogit
     from src.domains.runtime.engine import worktree_guard as wg
 

@@ -1,12 +1,3 @@
-"""Issue #5938：场景 uid 绑定在线却报「全部离线」回归测试。
-
-覆盖：
-1. D11 升格后（ids 清空、uids 为权威）explain 的 bound/pool/selected 非空且解析出 runtime_id；
-2. pick_engine 对 uid 绑定节点可选到健康引擎；
-3. 失败文案按阶段（deregistered/tag_filtered/heartbeat/all_offline）输出；
-4. get_scene_engine_binding 对带平台前缀的 repo_key 归一容错；
-5. 写侧 org_id 语义：跨组织绑定 400，global（org_id 空）放行。
-"""
 import datetime
 
 import pytest

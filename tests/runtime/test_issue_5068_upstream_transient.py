@@ -1,12 +1,3 @@
-"""Issue #5068：上游瞬时抖动（模型流异常）分类、指数退避预算与结构化失败原因。
-
-覆盖：
-① network error / task_start 重试耗尽归入 upstream_transient，永久错误不命中；
-② 指数退避初始间隔 / 最大间隔 / 总预算可配置，退避期间任务保持存活；
-③ 预算耗尽写结构化 TRANSIENT_RETRY_EXHAUSTED（retryable + 建议动作）；
-④ failure_info 落 retryable / suggested_action / error_class，旧结构降级；
-⑤ fail_task 耗尽判死时事件 failure_info 可直接区分可重试 / 需人工介入。
-"""
 import json
 
 import pytest
@@ -87,7 +78,6 @@ def _task_errors():
     return []
 
 
-# ── ① 分类：网络抖动可重试，永久错误不命中 ───────────────────────────
 
 @pytest.mark.parametrize("txt", [
     "network error",
@@ -119,14 +109,12 @@ def test_permanent_errors_not_transient(txt, cls):
     ("upstream error: invalid payload", tr.TASK_FAILURE),
     ("download failed: object not found", tr.TASK_FAILURE),
     ("request failed: validation error", tr.TASK_FAILURE),
-    # 传输层瞬时动作 + 明确永久原因：不得因近邻动作误判为可重试（QA 负例）
     ("request terminated: validation error", tr.TASK_FAILURE),
     ("response interrupted: invalid payload", tr.TASK_FAILURE),
     ("upload terminated: object not found", tr.TASK_FAILURE),
     ("stream aborted: permission denied", tr.TASK_FAILURE),
 ])
 def test_permanent_errors_with_transport_nouns_not_transient(txt, cls):
-    """传输名词 + 永久原因（配额/非法载荷/不存在/校验失败）不得判为可重试。"""
     r = tr.classify_stream_failure(-1, txt, has_output=True)
     assert not r["transient"] and r["error_class"] == cls
 
@@ -137,12 +125,10 @@ def test_permanent_errors_with_transport_nouns_not_transient(txt, cls):
     "upstream unavailable",
 ])
 def test_narrowed_transport_phrases_still_transient(txt):
-    """收窄后仍保留明确传输瞬时动作/上游不可用短语。"""
     r = tr.classify_stream_failure(-1, txt, has_output=False)
     assert r["transient"] and r["error_class"] == tr.TRANSIENT
 
 
-# ── ② 指数退避可配置，退避期间任务保持存活 ───────────────────────────
 
 def test_retry_schedules_configurable_exponential_backoff(monkeypatch):
     import src.kernel.config as cfg
@@ -156,14 +142,14 @@ def test_retry_schedules_configurable_exponential_backoff(monkeypatch):
         assert tr.retry_transient_task(TID, -1, "network error") is True
         assert _FakeTimer.fired[-1][0] == expected
         row = _task_row()
-        assert row[0] == "running" and row[2] is None  # 退避中未写终态
+        assert row[0] == "running" and row[2] is None
 
 
 def test_max_delay_caps_single_backoff(monkeypatch):
     import src.kernel.config as cfg
     monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_BASE", 10)
     monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_MAX_DELAY", 15)
-    monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_BUDGET", 0)  # 不限总预算
+    monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_BUDGET", 0)
     monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_MAX", 10)
     _seed_task(attempts=3)
     assert tr.retry_transient_task(TID, -1, "network error") is True
@@ -181,7 +167,6 @@ def test_zero_budget_means_unlimited(monkeypatch):
     assert _FakeTimer.fired
 
 
-# ── ③ 预算耗尽：结构化原因 + 可重试建议 ─────────────────────────────
 
 def test_retry_budget_exhaustion_records_structured_reason(monkeypatch):
     import src.kernel.config as cfg
@@ -189,7 +174,7 @@ def test_retry_budget_exhaustion_records_structured_reason(monkeypatch):
     monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_MAX_DELAY", 100)
     monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_BUDGET", 15)
     monkeypatch.setattr(cfg, "GRAPE_TRANSIENT_RETRY_MAX", 10)
-    _seed_task(attempts=2)  # 累计退避 10+20+40=70 > 15 → 预算耗尽
+    _seed_task(attempts=2)
     assert tr.retry_transient_task(TID, -1, "network error") is False
     assert not _FakeTimer.fired
     errs = _task_errors()
@@ -224,7 +209,6 @@ def test_format_result_marks_retryable_vs_manual():
     assert "不可重试" in permanent and "人工介入" in permanent
 
 
-# ── ④ failure_info 结构化字段与旧事件降级 ────────────────────────────
 
 def test_failure_info_retryable_for_transient():
     from src.domains.runtime.agents.failure_info import failure_info_for_exit
@@ -245,7 +229,6 @@ def test_failure_info_manual_for_permanent():
 
 
 def test_failure_info_empty_output_fake_completion_is_retryable():
-    """fake-completion/exit0 空产出 → empty_output，可重试（Spec L29）。"""
     from src.domains.runtime.agents.failure_info import failure_info_for_exit
     fi = failure_info_for_exit(None, "", 0, fake_completion=True)
     assert fi["error_type"] == "FakeCompletion"
@@ -255,7 +238,6 @@ def test_failure_info_empty_output_fake_completion_is_retryable():
 
 
 def test_resolve_failure_retry_record_covers_quota_exhausted():
-    """摘要记录单一事实源包含 QUOTA_EXHAUSTED（complete_task 曾漏该码）。"""
     rec = tr.resolve_failure_retry_record([
         {"error_code": "QUOTA_EXHAUSTED", "error_class": tr.QUOTA_EXHAUSTED,
          "reason": "额度已用完"},
@@ -265,7 +247,6 @@ def test_resolve_failure_retry_record_covers_quota_exhausted():
 
 
 def test_finalize_entrypoints_reuse_resolve_failure_retry_record():
-    """AGENTS §5：三处收尾入口须复用单一筛选实现（源级守卫随实现迁移）。"""
     import inspect
     from src.domains.runtime.engine import direct_executor
     from src.domains.runtime.engine.service import complete_task, fail_task
@@ -276,7 +257,6 @@ def test_finalize_entrypoints_reuse_resolve_failure_retry_record():
 
 
 def test_parse_retryable_string_false_is_false():
-    """字符串 "false" 不得被 bool() 误判为 True。"""
     from src.domains.runtime.agents.failure_info import parse_failure_info
     parsed = parse_failure_info(json.dumps({"retryable": "false"}))
     assert parsed["retryable"] is False
@@ -289,11 +269,10 @@ def test_parse_legacy_failure_info_has_no_retryable():
     parsed = parse_failure_info(
         '{"error_type":"ProcessKilled","phase":"terminated","message":"killed"}')
     assert parsed["error_type"] == "ProcessKilled"
-    assert "retryable" not in parsed  # 旧事件缺省 → 前端降级原文案
+    assert "retryable" not in parsed
 
 
 def test_direct_path_keeps_error_class_with_nonempty_result_text():
-    """direct 路径 result_text 非空时仍透传 error_class（failure_info 判定可重试）。"""
     from src.domains.runtime.engine.direct_executor import _resolve_failure_retry_info
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
     _seed_task(status="failed", attempts=3, result_text="existing failure text",
@@ -338,7 +317,6 @@ def test_parse_preserves_structured_retry_fields():
     assert parsed["suggested_action"] == tr.ACTION_REDISPATCH
 
 
-# ── ⑤ fail_task 耗尽判死：事件 failure_info 可区分两类 ────────────────
 
 def test_fail_task_exhausted_writes_retryable_failure_info(monkeypatch):
     import src.kernel.config as cfg

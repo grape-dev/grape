@@ -1,10 +1,3 @@
-"""任务自报完成端点测试（issue-45-task-complete-endpoint-design.md + Issue #3604）。
-
-覆盖：会话 token 自动定位（T1）、跨会话显式 task_id 越权（T2）/ repo 作用域（T3）、
-JWT 用户维度（T4 正/T5 反）、终态幂等（T6）、未认证（T7）、结构化组装（T8-T10）、
-Issue #3604：显式 task_id 一致寻址（T11）、双会话并发互不串写（T12）、
-重复自报 already 幂等（T13）、overwrite CAS 冲正（T14 成功/T15 冲突/T16 非终态）。
-"""
 
 import os
 
@@ -105,7 +98,6 @@ def _task_result_text(task_id=TASK) -> str:
         return r[0] if r else None
 
 def _audit_rows(event_type="task_result_overwritten", task_id=TASK):
-    """查询审计链（mgmt 域 audit_logs）中本任务相关的冲正留痕行。"""
     from src.domains.mgmt.auth.audit import db as _adb, db_lock as _alock
     with _alock:
         rows = _adb.cursor().execute(
@@ -115,7 +107,6 @@ def _audit_rows(event_type="task_result_overwritten", task_id=TASK):
     return rows
 
 def _finalize(task_id=TASK):
-    """模拟引擎流结束收敛（单信号设计：自报记录结论，流结束定案终态）。"""
     from src.domains.runtime.engine.service import finalize_by_stream_end
     return finalize_by_stream_end(task_id, "", 0)
 
@@ -131,7 +122,6 @@ def test_t1_session_token_auto_locates_and_completes():
     r = _post_complete(tok, {"result_text": "已完成审视。"})
     assert r.status_code == 200
     body = r.json()
-    # 单信号：自报记录权威结论，终态由引擎流结束(finalize_by_stream_end)定案
     assert body["status"] == "running"
     assert body["pending_finalize"] is True
     assert _task_status() == "running"
@@ -139,10 +129,8 @@ def test_t1_session_token_auto_locates_and_completes():
     assert _task_status() == "completed"
 
 def test_t2_foreign_session_cannot_target_other_task():
-    """Issue #3604：会话 A 携带会话 B 的 task_id 调用 complete → 403，B 状态与 result 不变。"""
     _seed_task("running")
-    tok = _session_token(session_key="t_another")  # 会话 A 的 token（session_key != B 的任务）
-    # body.task_id 优先寻址 B 的任务 → 归属校验拒绝（不再忽略 body.task_id 按 session_key 派生）
+    tok = _session_token(session_key="t_another")
     r = _post_complete(tok, {"task_id": TASK, "result_text": "A 的越权结论"})
     assert r.status_code == 403
     assert _task_status() == "running"
@@ -166,7 +154,7 @@ def test_t4_jwt_user_with_managed_repo_allowed():
     jwt = create_access_token(u["id"], u["username"])
     r = _post_complete(jwt, {"task_id": TASK, "result_text": "用户维度完成"})
     assert r.status_code == 200
-    assert r.json()["status"] == "running"  # 单信号：自报记录，流结束定案
+    assert r.json()["status"] == "running"
     assert _finalize(TASK) is True
     assert _task_status() == "completed"
 
@@ -208,13 +196,11 @@ def test_t8_structured_fields_compose_result_text():
     assert d["next_step"] == "qa_review"
 
 def test_t9_narrative_only_backfills_structured_conclusion():
-    """issue-219：仅传叙述 result_text（无结构化字段）时，服务端回填 conclusion/issue_summary，
-    保证归档结构化产出非空（否则详情页「处理记录与答复结论」为空）。"""
     _seed_task("running")
     tok = _session_token()
     r = _post_complete(tok, {"result_text": "已回复 Issue #3 并归档为终态"})
     assert r.status_code == 200
-    assert r.json()["status"] == "running"  # 单信号：自报记录，流结束定案
+    assert r.json()["status"] == "running"
     with db_lock:
         row = db.cursor().execute("SELECT result_text FROM agent_tasks WHERE id=?", (TASK,)).fetchone()
     d = json.loads(row[0])
@@ -224,7 +210,6 @@ def test_t9_narrative_only_backfills_structured_conclusion():
     assert d["issue_summary"] == "已回复 Issue #3 并归档为终态"
 
 def test_t10_structured_conclusion_preferred_over_narrative():
-    """结论回填优先级：显式 conclusion 优先，不因同时传 result_text 被覆盖。"""
     _seed_task("running")
     tok = _session_token()
     r = _post_complete(tok, {"result_text": "叙述兜底", "conclusion": "显式结论"})
@@ -235,8 +220,6 @@ def test_t10_structured_conclusion_preferred_over_narrative():
     assert d["conclusion"] == "显式结论"
 
 def test_t19_verdict_receipt_persists_structured_verdict():
-    """Issue #6926：qa 完成回执可经真实 POST /api/tasks/complete 写入结构化 verdict，
-    供 qa_gate 作为权威取值（而非仅私有组装函数）。"""
     _seed_task("running")
     tok = _session_token()
     r = _post_complete(tok, {"result_text": "审查通过", "conclusion": "审查通过",
@@ -248,7 +231,6 @@ def test_t19_verdict_receipt_persists_structured_verdict():
 
 
 def test_t20_no_verdict_keeps_legacy_receipt_shape():
-    """未显式给出 verdict 时回执结构不变，不落 verdict 键（旧调用方零影响）。"""
     _seed_task("running")
     tok = _session_token()
     r = _post_complete(tok, {"result_text": "已完成"})
@@ -258,7 +240,6 @@ def test_t20_no_verdict_keeps_legacy_receipt_shape():
 
 
 def test_t11_body_task_id_matching_session_key_works():
-    """Issue #3604：body.task_id 与会话 token 的 session_key 一致时正常工作（显式寻址）。"""
     _seed_task("running")
     tok = _session_token()
     r = _post_complete(tok, {"task_id": TASK, "result_text": "显式指定自己的任务"})
@@ -269,30 +250,25 @@ def test_t11_body_task_id_matching_session_key_works():
     assert _task_status() == "completed"
 
 def test_t12_dual_session_complete_no_cross_write():
-    """Issue #3604 回归：双会话并发 complete 互不串写；A 携 B 的 task_id 被拒且 B 不变。"""
     _seed_task("running", task_id=TASK)
     _seed_task("running", task_id=TASK_B)
     tok_a = _session_token(session_key=TASK)
     tok_b = _session_token(session_key=TASK_B)
-    # 会话 A 试图用显式 task_id 串写会话 B 的任务 → 403，B 保持原状
     r = _post_complete(tok_a, {"task_id": TASK_B, "result_text": "A 的越权结论"})
     assert r.status_code == 403
     assert _task_status(TASK_B) == "running"
     assert _task_result_text(TASK_B) == ""
-    # 各自 complete 自己的任务（显式 task_id 寻址）
     ra = _post_complete(tok_a, {"task_id": TASK, "result_text": "A 的结论"})
     rb = _post_complete(tok_b, {"task_id": TASK_B, "result_text": "B 的结论"})
     assert ra.status_code == 200
     assert rb.status_code == 200
     assert "A 的结论" in _task_result_text(TASK)
     assert "B 的结论" in _task_result_text(TASK_B)
-    # B 已有结论后再次越权 → 403，B 的结论不被冲掉
     r2 = _post_complete(tok_a, {"task_id": TASK_B, "result_text": "A 的越权结论2"})
     assert r2.status_code == 403
     assert "B 的结论" in _task_result_text(TASK_B)
 
 def test_t13_duplicate_self_report_already_keeps_old_result():
-    """Issue #3604：重复 complete 幂等 already:true，旧 result_text 不被静默改动。"""
     _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [],
                        "next_step": "", "issue_summary": "首次"}, ensure_ascii=False)
     _seed_task("running", self_reported=1, result_text=_old)
@@ -304,7 +280,6 @@ def test_t13_duplicate_self_report_already_keeps_old_result():
     assert _task_result_text() == _old
 
 def test_t14_overwrite_cas_success_syncs_event():
-    """Issue #3604：overwrite=true 且 expected_result_text 匹配 → 覆盖任务与关联 event。"""
     _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [],
                        "next_step": "", "issue_summary": "首次"}, ensure_ascii=False)
     _seed_task("completed", self_reported=1, result_text=_old, event_seq=EV_SEQ)
@@ -324,7 +299,6 @@ def test_t14_overwrite_cas_success_syncs_event():
     assert json.loads(row[1])["conclusion"] == "冲正后的结论"
 
 def test_t15_overwrite_conflict_409_keeps_storage():
-    """Issue #3604：expected_result_text 不匹配 → 409，任务与 event 存储不变。"""
     _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [],
                        "next_step": "", "issue_summary": "首次"}, ensure_ascii=False)
     _seed_task("completed", self_reported=1, result_text=_old, event_seq=EV_SEQ)
@@ -340,7 +314,6 @@ def test_t15_overwrite_conflict_409_keeps_storage():
     assert row[0] == _old
 
 def test_t16_overwrite_non_terminal_409():
-    """Issue #3604：非终态（running）任务不允许 CAS 覆盖 → 409，存储不变。"""
     _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [],
                        "next_step": "", "issue_summary": "首次"}, ensure_ascii=False)
     _seed_task("running", self_reported=1, result_text=_old)
@@ -352,7 +325,6 @@ def test_t16_overwrite_non_terminal_409():
     assert _task_status() == "running"
 
 def test_t17_overwrite_success_writes_audit_row():
-    """PR !2663 QA C3：冲正成功必须落审计——detail 只放 task_id/旧值摘要，不带新结果全文。"""
     _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [], "next_step": "",
                        "issue_summary": "首次"}, ensure_ascii=False)
     _seed_task("completed", self_reported=1, result_text=_old, event_seq=EV_SEQ)
@@ -368,12 +340,10 @@ def test_t17_overwrite_success_writes_audit_row():
     assert detail["task_id"] == TASK
     assert detail["old_result_text_summary"].startswith("{")
     assert "首次结论" in detail["old_result_text_summary"]
-    # 脱敏口径：审计行不得携带新结果全文/摘要（只有旧值摘要 + task_id 两个键）
     assert set(detail.keys()) == {"task_id", "old_result_text_summary"}
     assert "冲正后的结论" not in rows[0][2]
 
 def test_t18_overwrite_conflict_writes_no_audit_row():
-    """PR !2663 QA C3：CAS 冲突（409）没有发生写操作，不得留冲正审计行。"""
     _old = json.dumps({"actions": [], "conclusion": "首次结论", "artifacts": [], "next_step": "",
                        "issue_summary": "首次"}, ensure_ascii=False)
     _seed_task("completed", self_reported=1, result_text=_old, event_seq=EV_SEQ)
@@ -389,18 +359,12 @@ from src.domains.mgmt.auth import grape_account_db
 
 @pytest.fixture(autouse=True, scope="module")
 def _restore_shared_db_env():
-    """混跑污染修复（D46/S68）：模块级私有库 env 全程不恢复——本文件跑完后，
-    后续任何按 env 重开连接的导入/reload 全部错开共享测试库（实测混跑
-    no such table / locked 族）。用例结束后恢复 conftest 的共享库路径。
-    本文件自身用例在 fixture 生效前已绑定各自连接，不受影响。"""
     yield
     os.environ["DEVOPS_DB_PATH"] = os.path.join(ROOT, "data", "test_sessions.db")
 
 
-# ===== Issue #4362：finish artifacts 闸门端到端 + run 反查端点 =====
 
 def test_t11_artifact_gate_409_end_to_end(monkeypatch):
-    """空产物 + 节点声明 required → 真正走 self_complete_task 的 409 分支。"""
     from src.domains.runtime.routes import tasks as tasks_mod
     _seed_task("running")
     monkeypatch.setattr(tasks_mod, "_issue_scene_cfg_for_task", lambda rk, iid: {
@@ -415,12 +379,10 @@ def test_t11_artifact_gate_409_end_to_end(monkeypatch):
     detail = r.json()["detail"]
     assert detail["code"] == "artifact_required"
     assert set(detail["missing"]) == {"branch", "commit"}
-    assert _task_status() == "running"  # 未收尾
+    assert _task_status() == "running"
 
 
 def test_t12_runs_status_reverse_lookup(monkeypatch):
-    """GET /api/runs/{run_id}：Spec D2 字段（takeover_session_id/events{seq,type,agent}/
-    commits{sha,branch}/artifacts）与 run_id→event 反查链路。"""
     import json
     from src.domains.runtime.engine.run_identity import dumps_event_payload
     _seed_task("running")

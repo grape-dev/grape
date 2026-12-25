@@ -1,16 +1,3 @@
-"""Issue #5187：repo 级场景按名绑定 user 级技能，owner 可用时放行 + 可操作修法。
-
-覆盖：
-  R1 ``scene_skill_scope.evaluate``：显式绑定且技能 owner 对当前仓库属主/操作者
-     可用 → 放行（source=name_user_owner）；owner 不可用 → 仍拒绝（回归 #1758）；
-  R2 ``scene_targets._node_scope_check``：不可解析时 scope_check 透出
-     suggestion / rebind_candidates；
-  R3 ``scene_targets.resolve_scene_targets``：owner 可用的 user 技能节点进入
-     valid_targets；
-  R4 ``fill_scene_nodes_skill_id``：显式 user 档绑定（owner 可用）存名必存 id，
-     owner 不可用则不回填（与判官口径一致）；
-  R5 显式有效 skill_id 的 user 技能仍放行（回归 #4041）。
-"""
 import json
 import os
 import sys
@@ -28,7 +15,6 @@ def _unique():
 
 
 def _mk_account(username):
-    """插入账号行，返回其 id（owner 可用性的仓库属主锚点）。"""
     uid = str(uuid.uuid4().int % 1000000000 + 1)
     with db_lock:
         c = db.cursor()
@@ -201,7 +187,6 @@ class TestFillExplicitUserSkillId:
 
 class TestExplicitSkillIdRegression:
     def test_explicit_user_skill_id_still_allowed(self):
-        """回归 #4041：显式有效 skill_id 的 user 技能放行口径不变。"""
         from src.api.scene_skill_scope import evaluate
         s = f"usk5187_{_unique()}"
         try:
@@ -239,8 +224,6 @@ def _cleanup_scene(scene_id):
 
 
 class TestSaveValidationWiring:
-    """Spec-2 回归：保存校验与详情/派发同口径（scene_id + operator），
-    创建者（非仓库属主）本人的 user 技能保存不再 400，且存名必存 id。"""
 
     def test_create_scene_allows_member_owned_user_skill(self, monkeypatch):
         _stub_pool_capability(monkeypatch)
@@ -262,7 +245,6 @@ class TestSaveValidationWiring:
             body = CreateSceneRequest(
                 scene_id=scene_id, name=scene_id,
                 nodes=[SceneNodeInput(id="issue", tag="issue", skill=sname)])
-            # 操作者是成员（非仓库属主）；修复前保存校验无 operator/scene_id → 400。
             create_scene(body, user={"username": member_name, "id": int(member_uid)},
                          repo=f"{owner_part}/{repo_part}")
             nodes = _scene_nodes(scene_id)
@@ -296,7 +278,6 @@ class TestSaveValidationWiring:
 
 
 class TestBackfillPriority:
-    """Spec-3 回归：同名 repo + user 档并存时，存量回填必须优先 repo（#4040）。"""
 
     def test_repo_scope_wins_over_same_name_user_scope(self):
         import importlib.util

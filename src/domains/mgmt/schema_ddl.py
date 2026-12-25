@@ -1,9 +1,3 @@
-"""DDL：mgmt 域基表建表语句（由 db_setup 拆分而来，归属本域）。
-
-搬迁原因见 scripts/split_schema_ddl.py：DDL 属表的归属域（方案 D9），
-放在 owner 域模块里才能让「跨域引用」统计反映真实依赖。
-行为不变：db_setup 仍按原顺序执行这些语句。
-"""
 
 _EVENT_ROUTE_CONFIG_DDL = """
 CREATE TABLE IF NOT EXISTS event_route_config (
@@ -239,8 +233,6 @@ CREATE TABLE IF NOT EXISTS skill_category (
 )
 """
 
-# Issue #2761：场景/技能统一分类字典（一级域 + 二级子类）。
-# 旧 scene_category / skill_category 保留不动，仅新字段 cat_l1_id / cat_l2_id 引用本表。
 _CATEGORY_DICT_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_category_dict (
     -- id 显式分配、非自增（A12）：一级 = 1000 + order_num，二级 = 一级 id * 100 + order_num。
@@ -403,9 +395,6 @@ CREATE TABLE IF NOT EXISTS admin_accounts (
 )
 """
 
-# 新增列口径：org_repo_* 与 domains/mgmt/migrations/org_repo_create_options.py 的
-# ORG_REPO_COLUMN_DDL 对应。TEXT DEFAULT '' 在 MySQL 上会被静默丢掉默认值，存量库
-# 补列用 TEXT（无 DEFAULT），读侧统一 `or ''`，两栈行为等价。
 _ORGANIZATION_DDL = """
 CREATE TABLE IF NOT EXISTS organization (
     id              TEXT,
@@ -644,12 +633,6 @@ CREATE TABLE IF NOT EXISTS community_post_likes (
 )"""
 
 
-# ===== 渠道族（Issue #742 §5.1，2026-11-15 由 scripts/migrations/001 归位）=====
-# 归属 mgmt：读写语句都在 mgmt public（runtime public 仅转发）。此前 DDL 只存在于
-# scripts/migrations/001_channel_tables.py，每个进程启动都自己建一份 → 三库模式下
-# mgmt/runtime/insight 各有一张同名基表。现在集中在本域，db_setup 只在 owner 进程建。
-# 方言约定：SQLite 方言书写，MySQL 经 mysql_compat.translate_sql 翻译；
-# 字符串内不要写 '--' 注释（executescript 按 ';' 切句会让方言翻译失效）。
 _CHANNEL_INSTALLATION_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_channel_installation (
     id                  TEXT PRIMARY KEY,
@@ -770,7 +753,6 @@ CREATE TABLE IF NOT EXISTS grape_t_notify_pref (
 )
 """
 
-# 顺序即建表顺序（inbound_message 依赖 installation/dedup 的语义，仅逻辑上相关，无外键）
 CHANNEL_TABLE_DDL = (
     ("grape_t_channel_installation", _CHANNEL_INSTALLATION_DDL),
     ("grape_t_channel_chat_session_binding", _CHANNEL_SESSION_BINDING_DDL),
@@ -782,11 +764,6 @@ CHANNEL_TABLE_DDL = (
 )
 
 
-# ── 沙箱配置面 DDL（原在 runtime/agents/sandbox/schema.py，按 table_ownership 迁入）──────
-# 这 6 张表归 mgmt（配置面：白名单/路径/开关/模板/凭据/代理 token），
-# 但历史建表语句放在 runtime 的 ensure_sandbox_tables() 里，而该函数在
-# main.py 与 runtime/agent.py 都会被调用 —— 三库拓扑下四个进程各自把表建进自己的库。
-# 迁到 owner 域后，只有 mgmt 进程建表；runtime 侧改为按 should_skip 跳过。
 SANDBOX_CONFIG_DDL: tuple[tuple[str, str], ...] = (
     ("grape_t_engine_sandbox_paths", """CREATE TABLE IF NOT EXISTS grape_t_engine_sandbox_paths (
     id TEXT PRIMARY KEY,
@@ -922,8 +899,6 @@ OFFICIAL_SANDBOX_DOMAINS: tuple[tuple[str, str, str, str, int], ...] = (
     ("api.github.com", "PATCH", "*", "https", 443),
     ("api.github.com", "DELETE", "*", "https", 443),
 )
-# ===== Issue #2112：组织需求跨仓下派 =====
-# 下派批次：一个组织需求 → N 个目标仓库子 Issue 的编排单元。
 _ORG_DISPATCH_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_dispatch (
     id                TEXT PRIMARY KEY,           -- uuid（32 hex，Python 侧生成，禁自增）
@@ -944,7 +919,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_dispatch (
 )
 """
 
-# 下派目标：每个 (dispatch, repo) 唯一，承载子 Issue 与终态；UNIQUE 为幂等上界。
 _ORG_DISPATCH_TARGET_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_target (
     id                TEXT PRIMARY KEY,           -- uuid（32 hex，Python 侧生成，禁自增）
@@ -975,9 +949,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_target (
 )
 """
 
-# Issue #2251：聚合触发幂等台账（dispatch_id + terminal_status 唯一）。
-# sweeper 首次发现批次进入终态时 INSERT OR IGNORE 抢占，只有抢占成功者写收口评论
-# 并持久化 aggregate_recheck 事件；重复 sweep / 多实例并发都只触发一次。
 _ORG_DISPATCH_AGGREGATE_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_aggregate (
     id                TEXT PRIMARY KEY,           -- uuid（32 hex，Python 侧生成，禁自增）
@@ -994,8 +965,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_aggregate (
 )
 """
 
-# 收口台账：按 (dispatch_id, revision) 幂等；target 结果/重试变化会 bump revision，
-# 同一终态再次出现也能重新收口，不再被 (dispatch_id, terminal_status) 永久锁死。
 _ORG_DISPATCH_CLOSURE_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_closure (
     id                TEXT PRIMARY KEY,           -- uuid（32 hex，Python 侧生成，禁自增）
@@ -1013,7 +982,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_closure (
 )
 """
 
-# 子任务终态评论 outbox：与收口状态解耦，失败不阻断收口；worker 幂等补发。
 _ORG_DISPATCH_COMMENT_OUTBOX_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_comment_outbox (
     id                TEXT PRIMARY KEY,           -- uuid（32 hex，Python 侧生成，禁自增）
@@ -1039,8 +1007,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_dispatch_comment_outbox (
 )
 """
 
-# ===== 组织上下文快照（下派 L3 快照引用）=====
-# 正文落平台快照目录，DB 只存 manifest（路径/哈希/大小），不存正文。
 _ORG_CONTEXT_SNAPSHOT_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot (
     id            TEXT PRIMARY KEY,           -- uuid（32 hex，Python 侧生成，禁自增）
@@ -1056,9 +1022,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot (
 """
 
 
-# ===== 组织上下文快照正文（Issue #6570：脱离单实例磁盘，读侧 DB 优先）=====
-# 每条 manifest 条目一行正文；hash 用于读取时校验 DB/本地一致性。
-# content 用 MEDIUMTEXT：单文件预算 64KB + 截断标注会超过 TEXT 的 65,535 字节上限。
 _ORG_CONTEXT_SNAPSHOT_FILE_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot_file (
     snapshot_id  TEXT NOT NULL DEFAULT '',        -- 关联 grape_t_org_context_snapshot.id
@@ -1073,7 +1036,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot_file (
 """
 
 
-# ===== grape-context targets and scheduling queue =====
 _GRAPE_CONTEXT_TARGET_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_grape_context_target (
     id TEXT PRIMARY KEY,
@@ -1132,9 +1094,6 @@ CREATE TABLE IF NOT EXISTS grape_t_grape_context_webhook (
 )
 """
 
-# ===== Issue #2150：组织上下文（brief/policy/decision）存储 =====
-# 每 org 每 kind 仅 1 条 active：由发布事务内行锁降级旧 active 实现（MySQL 无部分唯一索引）。
-# 正文直接落 content 列（上下文片段，非知识库正文，后者走 file_path/obs_key 索引）。
 _ORG_CONTEXT_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_context (
     id               TEXT PRIMARY KEY,           -- uuid（32 hex，Python 侧生成，禁自增）
@@ -1154,7 +1113,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_context (
 )
 """
 
-# ===== 组织仓库地图（Issue #2112 组织能力路由）=====
 _ORG_REPO_MAP_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_repo_map (
     id             TEXT PRIMARY KEY,           -- uuid（32 hex，Python 侧生成，禁自增）
@@ -1178,7 +1136,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_repo_map (
 )
 """
 
-# ===== 组织仓库 AI 分析运行/结果台账（与确定性地图分表，避免互相清空）=====
 _ORG_REPO_AI_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_repo_ai (
     org_id         TEXT NOT NULL DEFAULT '',
@@ -1197,10 +1154,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_repo_ai (
 )
 """
 
-# ===== 组织仓库清单枚举同步状态（Issue #5231：组织下全部可见仓库的枚举台账）=====
-# 每组织一行：记录最近一次「按分页枚举组织命名空间全部仓库」的结果。
-# status 取值见 org_repo_inventory：ok / partial / truncated / permission_denied /
-# namespace_unresolved / unsupported_provider / missing_credential / failed / none。
 _ORG_REPO_SYNC_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_repo_sync (
     org_id          VARCHAR(191) NOT NULL PRIMARY KEY,
@@ -1220,16 +1173,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_repo_sync (
 )
 """
 
-# ===== [devbox pull-worker 机器池 2026-12] 安装机池 + 安装记录审计表 =====
-# 表归 mgmt（写路径 src/domains/mgmt/routes/install.py，同域读写）。
-# 新装库由 db_setup _NEW_TABLES 直接建出；存量库靠注册式迁移
-# mgmt/migrations/install_pool_tables.py（版本号 202612070004）补建。
-# 单机默认容量单源：DDL 默认值与路由层常量共用本常量，避免两处字面量漂移。
-# B2 (QA r16): 1 = strictly serial installs per host -- a self-evident
-# conservative floor while the measured capacity requirement sits on the
-# decision list; admin sets a real capacity per host at creation, and the
-# route-level default is env-tunable
-# (GRAPE_INSTALL_HOST_DEFAULT_MAX_INSTANCES in routes/install.py).
 INSTALL_HOST_DEFAULT_MAX_INSTANCES = 1
 _INSTALL_HOSTS_DDL = f"""
 CREATE TABLE IF NOT EXISTS grape_t_install_hosts (
@@ -1251,12 +1194,6 @@ CREATE TABLE IF NOT EXISTS grape_t_install_hosts (
 )
 """
 
-"""grape_t_install_records.credential_id: see inline uid-guard exemption on the column line."""
-# A7 大表（架构守护 2026-12-08 QA 复审 Medium）：grape_t_install_records 是持续增长
-# 的安装审计/队列表。回收与认领路径只扫 status IN ('pending','dispatched') 的非终态
-# 子集（热集与池规模同阶，不随历史行数线性放大），终态行为审计留存。
-#: 五源⑤ <undecided: 需要运维给出安装记录保留期与归档口径（保留期 / 按 created_at
-#: 分区或冷表归档）>，定值后在此补保留策略（分区/归档 DDL）；现无自动清理。
 _INSTALL_RECORDS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_install_records (
     id                 TEXT PRIMARY KEY,   -- uuid7（Python 侧生成，禁自增；时间序可排序，ORDER BY id 即按入队序）
@@ -1274,22 +1211,10 @@ CREATE TABLE IF NOT EXISTS grape_t_install_records (
     finished_at        TEXT NOT NULL DEFAULT ''
 )
 """
-# F4 索引（架构守护 2026-12-08 第 10 轮）: install_records 是持续增长审计/队列表，
-# 扫描路径: ①机器认领轮询 host_id+status 过滤 ②reclaim sweep 的 pending/dispatched
-# 过滤（_PENDING_RECLAIM_SECONDS 视窗）③管理台按 host 列表。复合 (host_id, status)
-# 对 ①② 两路径都是窄扫描，列序 host_id 在前对 ③ 前缀复用。单语句独立常量：
-# db_setup._create_tables 的 db.execute() 与迁移 ensure 的 executescript() 均可直接吃
-# （SQLite 单语句 execute 兼容；MySQL 游标 _CREATE_INDEX_RE 特判转存在性检查）。
-# IF NOT EXISTS 幂等，与表 DDL 同款。
 _INSTALL_RECORDS_IDX_DDL = """
 CREATE INDEX IF NOT EXISTS grape_t_install_records_host_status_idx
     ON grape_t_install_records (host_id, status)
 """
-# [CS4-15 双轨第 17 轮] reclaim sweep 只按 status 过滤（'pending','dispatched'），
-# 复合索引前导列 host_id 用不上 → 持续增长的审计/队列表上全表扫描，且该 sweep 跑在
-# 每次 /api/install/pending 轮询的 db_lock 内，历史行越多越拖慢认领。status 前导
-# 单列索引让该扫描面走索引。单语句独立常量（同上款：db_setup 单语句 execute 与
-# 迁移 ensure 均可直接吃；IF NOT EXISTS 幂等）。
 _INSTALL_RECORDS_STATUS_IDX_DDL = """
 CREATE INDEX IF NOT EXISTS grape_t_install_records_status_idx
     ON grape_t_install_records (status)

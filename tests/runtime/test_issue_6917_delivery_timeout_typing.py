@@ -1,13 +1,3 @@
-"""Issue #6917：交付核验超时/无 PR 分型、退避预算、慢查询与二次归因抑制。
-
-缺陷：PR 查询超时（>15s）被 fail-closed 判成 ``CODING_DELIVERY_UNVERIFIED`` 并叠加
-``MissingTasksComplete`` 二次归因，失败事件 ``next_step`` 为空。修复后：
-
-- 超时携带 ``PR_QUERY_TIMEOUT`` 分型与可重试动作，与「确认无关联 PR」分开；
-- 有界指数退避（默认三次，1s/2s/4s 中的两段等待）受总预算约束；
-- 单次查询越过慢阈值打日志 + 计数指标；
-- 交付核验已定性根因时不再叠加 ``MissingTasksComplete``。
-"""
 import os
 import sys
 

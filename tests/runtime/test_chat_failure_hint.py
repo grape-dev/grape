@@ -1,17 +1,3 @@
-"""chat 远端任务失败提示优化回归测试（chat-remote-failure-hint-design §六）。
-
-背景（2026-10-29 实锤事故）：远端 worker 引擎崩溃（opencode CLI 1.17.7 ↔ Desktop 1.18.18
-共享 opencode.db schema 冲突 → exit=1）时，chat 只回光秃秃「查询失败」，真实原因丢失。
-
-根因链路：
-- worker 上报失败原因只写 agent_tasks.errors（service.fail_task），result_text 恒空；
-- chat 远端轮询只读 result_text → 失败路径永远是「查询失败: 」（空尾）。
-
-本文件守住：
-1. fail_task 双写 result_text（失败原因可见）；
-2. friendly_failure_hint 按类输出 (hint, action)，覆盖引擎/CLI 不兼容、超时、token、兜底；
-3. _format_chat_failure_text 输出恒为「查询失败：<hint>；<action>」，绝不出现空尾。
-"""
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -67,7 +53,6 @@ def _task_fields(tid):
 
 
 class TestFailTaskDualWrite:
-    """QA-01 / QA-02：fail_task 双写 result_text，幂等守卫不回归。"""
 
     def test_engine_failure_writes_result_text(self):
         _insert_event(681, status="running")
@@ -95,7 +80,6 @@ class TestFailTaskDualWrite:
         assert len(f["result_text"]) <= 500
 
     def test_idempotent_guards_unchanged(self):
-        """已 failed 的重复上报仍被幂等跳过（不回归 2026-10-19 补报重放修复）。"""
         _insert_event(683, status="running")
         _insert_task("t_id", 683, status="running", created_offset_s=-5)
 
@@ -107,7 +91,6 @@ class TestFailTaskDualWrite:
         assert first["result_text"] == after["result_text"], "幂等跳过不得改写已落库失败原因"
 
     def test_transient_retry_exhausted_still_has_result_text(self):
-        """Issue #403 耗尽判死路径（含 _result_show 摘要）也写 result_text。"""
         _insert_event(684, status="running")
         _insert_task("t_tr2", 684, status="running", created_offset_s=-5)
 
@@ -119,7 +102,6 @@ class TestFailTaskDualWrite:
 
 
 class TestFriendlyFailureHint:
-    """QA-03~06：分类函数输出 (hint, action)，绝不空尾。"""
 
     def test_engine_cli_incompatible(self):
         hint, action = service.friendly_failure_hint({
@@ -177,7 +159,6 @@ class TestFriendlyFailureHint:
 
 
 class TestFormatChatFailureText:
-    """QA-07~08：chat 展示点输出友好文案，绝不空尾。"""
 
     def test_failure_non_empty_suffix(self):
         from src.domains.runtime.routes.chat import _format_chat_failure_text
@@ -204,7 +185,6 @@ class TestFormatChatFailureText:
         assert len(text) > len("查询失败：")
 
     def test_no_regression_completed_path(self):
-        """QA-08：正常完成路径 result_text 保持结构化结论，不受失败分类影响。"""
         _insert_event(686, status="running")
         _insert_task("t_ok", 686, status="running", created_offset_s=-5)
 
@@ -215,7 +195,6 @@ class TestFormatChatFailureText:
         f = _task_fields("t_ok")
         assert f["result_text"] == "结论：任务完成，PR #5 已合入"
         assert f["exit_code"] == 0
-        # 展示层 completed 分支直接透传 result_text，不拼接「查询失败」前缀
         from src.domains.runtime.routes.chat import _format_chat_failure_text
         tk = service.get_task("t_ok")
         assert not (tk or {}).get("result_text", "").startswith("查询失败")

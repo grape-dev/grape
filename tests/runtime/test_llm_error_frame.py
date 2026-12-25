@@ -1,8 +1,3 @@
-"""上游 LLM 错误帧识别（任务假成功防线）。
-
-锁定的行为：引擎把上游 4xx/配额/鉴权错误当 assistant 文本、exit_code=0 时，
-终态不得判成功；识别必须是纯文本、可预期、对正常输出零误伤。
-"""
 from src.domains.runtime.engine.llm_error_frame import (
     LLM_UPSTREAM_ERROR, apply_upstream_llm_error, detect_upstream_llm_error)
 
@@ -45,7 +40,6 @@ def test_apply_marks_failure_frame():
     assert out["_error_code"] == "LLM_QUOTA_EXCEEDED"
     assert out["_error_frame"] is True
     assert out["_error"].startswith("LLM_QUOTA_EXCEEDED:")
-    # 原字段保留，前端仍能看到上游原文
     assert out["text"].startswith("HTTP 403")
 
 

@@ -1,11 +1,3 @@
-"""人工闸（2026-11-17）：需求的「确认完成」只能由人做。
-
-覆盖四条契约：
-1. 末节点全绿 → 只推进到 pending_review，不写 completed、不关 VCS Issue；
-2. agent 调 review-pass target=done → 一律拒绝（内部码 + 路由 400）；
-3. 末节点 taget=processing → 归一 pending_review（不是 done）；
-4. close_issue_tasks 只认「人推进的 done」，agent/pipeline 推进的 done 降级为待确认。
-"""
 import os
 import sys
 from unittest.mock import patch
@@ -16,8 +8,8 @@ from fastapi import HTTPException
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock          # noqa: E402
-from src.api.db_setup import init_database                  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.api.db_setup import init_database
 
 _REPO = "gitcode:org/humangate"
 _NUM = 9001
@@ -91,7 +83,6 @@ _LAST_CFG = {"nodes": [
 ]}
 
 
-# ───────── 1. 末节点收尾只推进到待确认 ─────────
 def test_last_node_pending_review_without_vcs_close():
     from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed()
@@ -106,7 +97,6 @@ def test_last_node_pending_review_without_vcs_close():
     assert not _at and not _reason
 
 
-# ───────── 2. agent 不能终态 ─────────
 def test_review_pass_done_forbidden_internal():
     from src.domains.runtime.issues_center import _review_pass
     _seed(status="pending_review", stage="sre")
@@ -134,7 +124,6 @@ def test_route_review_pass_done_returns_400(monkeypatch):
     assert "agent_finalize_forbidden" in str(_exc.value.detail)
 
 
-# ───────── 3. 末节点 processing → pending_review（不是 done） ─────────
 def test_review_pass_last_node_processing_normalized_to_pending_review():
     from src.domains.runtime.issues_center import _review_pass
     _seed(status="processing", stage="sre")
@@ -145,7 +134,6 @@ def test_review_pass_last_node_processing_normalized_to_pending_review():
     assert _st == "pending_review" and _stage == "pending_review"
 
 
-# ───────── 4. close_issue_tasks：只认人推进的 done ─────────
 def test_close_issue_tasks_completes_human_done():
     from src.domains.runtime.issues_center import close_issue_tasks
     _seed(status="pending_review", stage="pending_review")

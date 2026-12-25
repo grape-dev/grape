@@ -1,11 +1,9 @@
-"""敏感模型 __repr__ 脱敏（D53 评审项：token/secret 永不进日志/异常栈）。"""
 from sqlalchemy.orm import Mapped
 
 _SENSITIVE = ("token", "secret", "password", "passwd", "hash", "config_json")
 
 
 def masked_repr(obj) -> str:
-    """通用脱敏 repr：敏感列显示 <masked:N>，其余显示截断值。"""
     fields = []
     state = obj.__dict__ if not isinstance(obj, Mapped) else {}
     mapper = type(obj).__mapper__

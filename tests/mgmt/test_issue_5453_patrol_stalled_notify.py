@@ -1,4 +1,3 @@
-"""Issue #5453：patrol 新增断链/停滞 findings 送达 Issue 归属人 IM（与 webhook 并存）。"""
 from __future__ import annotations
 
 import json

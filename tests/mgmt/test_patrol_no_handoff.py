@@ -1,8 +1,3 @@
-"""交接缺失检测（detect_no_handoff_tasks）单测：模拟数据覆盖真阳性与全部豁免。
-
-判据只有一条硬边界「任务完成之后该 issue 再没有任何流水线事件」，
-所以每个用例都是围绕这条边界构造的。
-"""
 
 from __future__ import annotations
 
@@ -62,7 +57,6 @@ def setup_function(_fn):
 
 
 def test_completed_task_with_dead_chain_is_reported():
-    """完成 30 分钟、issue 还 processing、之后再无任何事件 → 报交接缺失。"""
     _issue(9001)
     _task("nh-1", 9001)
     out = _find()
@@ -74,7 +68,6 @@ def test_completed_task_with_dead_chain_is_reported():
 
 
 def test_chain_advanced_after_completion_is_exempt():
-    """完成后又有 a2a 事件 = 链在推进，不报。"""
     _issue(9002)
     _task("nh-2", 9002)
     append_event(repo_key=REPO, event_type="a2a_event", agent_type="qa",
@@ -83,21 +76,18 @@ def test_chain_advanced_after_completion_is_exempt():
 
 
 def test_pending_review_issue_is_exempt():
-    """挂待审核是合法出口，不报。"""
     _issue(9003, status="pending_review")
     _task("nh-3", 9003)
     assert _find() == []
 
 
 def test_awaiting_input_issue_is_exempt():
-    """挂待澄清同样是合法出口，不报（对应 PAUSED_ISSUE_STATUSES）。"""
     _issue(9004, status="awaiting_input")
     _task("nh-4", 9004)
     assert _find() == []
 
 
 def test_structured_handoff_event_is_exempt():
-    """结构化交棒（handoff:{task}:{agent} 幂等键）已发生 → 不报。"""
     _issue(9005)
     _task("nh-5", 9005)
     append_event(repo_key=REPO, event_type="a2a_event", agent_type="qa",
@@ -107,7 +97,6 @@ def test_structured_handoff_event_is_exempt():
 
 
 def test_within_confirm_window_is_exempt():
-    """刚完成（未过确认窗）不判，避免误报正在收尾的任务。"""
     _issue(9006)
     _task("nh-6", 9006, minutes_ago=1)
     assert _find() == []
@@ -123,14 +112,12 @@ def test_pr_subscription_chain_is_exempt():
 
 
 def test_already_recorded_finding_is_not_recounted():
-    """已落库的 (broken_chain, task_id) 不再产出，避免同一条链重复告警。"""
     _issue(9008)
     tid = _task("nh-8", 9008)
     assert len(patrol.detect_no_handoff_tasks("", known={("broken_chain", tid)})) == 0
 
 
 def test_missing_issue_row_is_not_reported():
-    """issue 行不存在（子任务/已清理）时无从判定，宁可漏报不误报。"""
     _task("nh-9", 9009)
     assert _find() == []
 
@@ -141,7 +128,6 @@ def _set_result(tid: str, text: str):
 
 
 def test_result_with_question_is_attributed_question_unanswered():
-    """Issue #5453 形态②：结果含提问但 issue 未进 awaiting_input → question_unanswered。"""
     _issue(9010)
     tid = _task("nh-10", 9010)
     _set_result(tid, "我需要你确认：是否继续使用当前方案？")
@@ -163,7 +149,6 @@ def test_result_without_question_stays_no_handoff_evidence():
 
 
 def test_same_task_new_episode_is_rejudged():
-    """Issue #5453 AC4：同任务 completed_at 变化=新停滞期，已知集不得整条短路。"""
     _issue(9012)
     tid = _task("nh-12", 9012)
     first = _find()

@@ -1,14 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5087：失败终态派生/回填——列表与详情在「失败待处置」上同源。
-
-覆盖：
-1. 历史卡片（失败事件已落库、issue.status 仍 processing）回填为 failed。
-2. 仍有在跑节点时不提前置 failed（多节点中途失败口径）。
-3. 最新流水线事件为 completed / running 时不置 failed（重派恢复回处理中）。
-4. 仅审计事件（admin_action）不构成失败信号。
-5. 回填幂等；列表与详情读到同一 failed。
-6. 既有 #4238 单节点失败回写保持通过（回归见 test_issue_4238_*）。
-"""
 import os
 import unittest
 
@@ -99,7 +88,6 @@ class TestFailedStatusReconcile:
         _clean()
 
     def _reconcile(self):
-        """按 repo 定向扫描：reconcile 为全局函数，共享测试库中的其它仓行会污染计数。"""
         from src.domains.runtime.issues_center import reconcile_failed_issue_statuses
         return reconcile_failed_issue_statuses(repo_key=_REPO)
 
@@ -110,7 +98,6 @@ class TestFailedStatusReconcile:
         assert _issue_status() == "failed"
 
     def test_recent_failure_within_grace_not_reconciled(self):
-        """刚失败的卡片留给 #4238 即时回写；回填需过静置窗，避免抢跑在途派发。"""
         from datetime import datetime, timezone
         _mk_issue("processing")
         _mk_event("failed", completed_at=datetime.now(timezone.utc).isoformat())
@@ -145,7 +132,6 @@ class TestFailedStatusReconcile:
         assert _issue_status() == "processing"
 
     def test_pull_request_failed_event_does_not_fail_issue(self):
-        """PR 失败事件（entity_type=pull_request，issue_id 指向关联需求）不得污染需求态。"""
         _mk_issue("processing")
         _mk_event("completed")
         _mk_event("failed", entity_type="pull_request")
@@ -153,14 +139,12 @@ class TestFailedStatusReconcile:
         assert _issue_status() == "processing"
 
     def test_pull_request_only_failed_event_is_not_a_signal(self):
-        """仅有 PR 实体失败事件（无 issue 流水线事件）时不得置需求 failed。"""
         _mk_issue("processing")
         _mk_event("failed", entity_type="pull_request")
         assert self._reconcile()["updated"] == 0
         assert _issue_status() == "processing"
 
     def test_later_user_comment_blocks_failure_derivation(self):
-        """失败后已有用户评论触发的新信号（issue_comment completed）→ 不误判失败。"""
         _mk_issue("processing")
         _mk_event("failed")
         _mk_event("completed", event_type="issue_comment", agent_type="")
@@ -213,7 +197,6 @@ class TestFailedStatusReconcile:
 
 
 class TestReconcileAuditTrail(unittest.TestCase):
-    """C3（MR !2638 平台复审）：批量 failed 回填必须写审计（可追溯、可与手工操作区分）。"""
 
     def test_reconcile_writes_issue_status_failed_backfill_audit(self):
         from unittest.mock import patch

@@ -1,16 +1,3 @@
-"""Issue #6530：QA 门禁以显式 verdict 为登记权威判据并修正门禁评论 PR 关联。
-
-复现：
-- QA 事件 result 首句 `verdict=PASS（...兼容/不支持...）`，平台仍按文本否定词判 fail；
-- 门禁评论关联到该 Issue 无关的最近 PR（PR #34），而本单 PR 为 #26。
-
-覆盖：
-- 正文显式 verdict=PASS / QA verdict=PASS 优先于否定词扫描；
-- 显式 verdict=FAIL 仍阻断；
-- 多轮 QA 结论以最新一轮为准；
-- 门禁评论只关联 QA 事件实际被审 PR；无唯一在途 PR 时标注「未关联」；
-- 重登记 / 解除接口：解除后门禁放行，fail 重登记继续阻断。
-"""
 import json
 import os
 from unittest.mock import patch
@@ -18,8 +5,8 @@ from unittest.mock import patch
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.db_setup import init_database
+from src.kernel.session_manager import db, db_lock
 
 _REPO = "gitcode:org/issue6530"
 _NUM = 6530
@@ -240,7 +227,6 @@ def _run_pre_merge_gate(head_sha):
 
 
 def test_merge_409_carries_verdict_source():
-    """显式 fail 拦截合入时，409 detail/message 必须带判定来源（验收 5 对账）。"""
     _seed()
     head = "d" * 40
     _seed_event("qa", "completed", "verdict=FAIL：需修复",

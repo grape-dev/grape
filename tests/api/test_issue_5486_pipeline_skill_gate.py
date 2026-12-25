@@ -1,8 +1,3 @@
-"""Issue #5486：发布前置技能物化门禁（configs/pipelines.json 全技能）。
-
-覆盖：缺失技能 → 「场景/节点/技能/reason」+ 非零退出；--warn-only 仅告警；
-组织三包交付一致性检查可离线断言。
-"""
 from __future__ import annotations
 
 import importlib.util
@@ -70,7 +65,6 @@ def test_gate_passes_when_all_materializable(tmp_path, monkeypatch):
 
 
 def test_gate_cli_nonzero_exit_on_missing_skill(tmp_path):
-    """发布门禁默认阻断：CLI 退出码 1（不依赖 DB 连通即可先拦技能缺口）。"""
     p = tmp_path / "pipelines.json"
     p.write_text(json.dumps({"scenes": {"org": {"nodes": [
         {"id": "org_intake", "skill": "zzz-5486-ghost-skill"},

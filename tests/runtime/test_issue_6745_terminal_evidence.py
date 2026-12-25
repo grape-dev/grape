@@ -1,12 +1,3 @@
-"""Issue #6745：终态结构化收敛——原始证据缺失时的替代证据与无进展挂起归因。
-
-覆盖验收：
-- 原始 errors/result 为空时，补偿终态仍含替代证据（last_known_event/phase/stalled），
-  message 不再只剩「系统补偿，原始回报丢失」合成文案；
-- error_type / error_kind 区分 no_progress_hang / missing_tasks_complete / process_exit；
-- 无进展挂起标记 retryable，且重派上限配置仍生效；
-- coding 正常完成 + tasks complete 收尾时不被误归因为失败。
-"""
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -32,14 +23,12 @@ _NO_PROGRESS_ERROR = json.dumps([{
     "stalled": True,
     "retryable": True,
 }], ensure_ascii=False)
-# 先无进展重派、后进程退出失败：历史重派记录不得改写最终归因。
 _REQUEUE_THEN_EXIT_ERROR = json.dumps([
     {"error_code": "NO_PROGRESS_REQUEUE", "reason": "no_activity",
      "silent_sec": 700, "threshold": 600},
     {"error_type": "ProcessExitError",
      "message": "ProcessExitError: worker process exited with code 1"},
 ], ensure_ascii=False)
-# stall_observe 写入的证据键：终态证据必须按生产者键名保留。
 _STALL_DETECTED_ERROR = json.dumps([{
     "error_code": "STALL_DETECTED",
     "phase": "stalled",
@@ -171,12 +160,10 @@ class TestMissingEvidenceAlternativeEvidence:
         assert evidence.get("stalled") is True
         assert evidence.get("exit_code") == -1
 
-        # message 保留「原始回报丢失」标记，但附带替代证据，不再是纯合成文案。
         message = info.get("message") or ""
         assert "原始回报丢失" in message
         assert "替代证据" in message
         assert "最后已知事件状态=running" in message
-        # events.result 同样保留最后已知事件与任务终态。
         _status, result = _event_result(67451)
         assert _status == "failed"
         assert "最后已知事件状态=running" in (result or "")
@@ -194,7 +181,6 @@ class TestMissingEvidenceAlternativeEvidence:
         assert info.get("phase") == "stalled"
         assert info.get("stalled") is True
         assert info.get("retryable") is True
-        # 真实死因作次级证据保留，不被挂起归类覆盖丢失。
         assert info.get("upstream_error_type"), info
         stall_ev = info.get("stall_evidence") or {}
         assert stall_ev.get("silent_sec") == 720
@@ -228,7 +214,6 @@ class TestTerminalAttributionIgnoresHistory:
         assert not info.get("stalled")
         assert not info.get("retryable")
         assert "stall_evidence" not in info
-        # 历史重派原因不得成为本次终态的未收敛原因。
         _status, result = _event_result(67456)
         assert _status == "failed"
         assert "未收敛原因=no_progress_hang" not in (result or "")
@@ -308,7 +293,6 @@ class TestNoProgressTerminalFinalize:
         assert row[0] == "failed", row
         errors = row[3] or ""
         assert "NO_PROGRESS_FAILED" in errors, errors
-        # 达上限后落终态，不再追加新的重派记录。
         assert errors.count('"NO_PROGRESS_REQUEUE"') == 1
 
 
@@ -377,7 +361,6 @@ class TestAlternativeEvidenceContract:
 
 class TestEvent233696Regression:
     def test_sourceless_sweeper_terminal_carries_phase(self):
-        # Event#233696：coding 任务失败、事件仍 running、原始回报缺失。
         seq = 233696
         _insert_event(seq, status="running")
         _insert_task("task-6745-233696", seq, status="failed", exit_code=-1,

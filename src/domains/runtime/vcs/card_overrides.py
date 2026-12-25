@@ -15,7 +15,6 @@ META_KEY = "vcs_platform_overrides"
 
 _FIELD_ALIAS = {"event_map": "event_map_overrides", "fields": "fields_overrides"}
 
-#: 非「定义字段」：代码派生或凭据域所有，不参与覆盖比较
 _SKIP_FIELDS = {"provider", "resources", "capabilities", "token_env"}
 
 
@@ -96,7 +95,7 @@ class CardOverrides:
         for provider, fields in self.by_provider.items():
             try:
                 base = base_lookup(provider)
-            except Exception:  # noqa: BLE001 - 基线条不出来不该让读卡失败
+            except Exception:
                 base = None
             if base is None:
                 next_map[provider] = dict(fields)
@@ -111,7 +110,7 @@ class CardOverrides:
         for provider, fields in self.by_provider.items():
             try:
                 base = base_lookup(provider)
-            except Exception as lookup_err:  # noqa: BLE001 - 基线不可得=无法判「残留」，留痕后跳过
+            except Exception as lookup_err:
                 from src.kernel.config import log as _log
                 _log.debug(f"stale_providers: baseline lookup failed for {provider}: {lookup_err}")
                 continue

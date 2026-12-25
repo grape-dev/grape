@@ -1,9 +1,3 @@
-"""Issue #7037 回归：派发前的写仓凭据守卫只认「凭据不完整」这一种 409。
-
-复审 CS3-02 指出原先 `except Exception` 一网打尽、只要 detail 是 dict 就改写成
-`blocked`——任何带 dict detail 的其它 HTTP 失败都会被静默吞成「凭据不完整」，
-调用方拿不到原始错误码。这里钉住两条：本守卫的 409 走 blocked，其它失败原样上抛。
-"""
 
 import asyncio
 
@@ -18,7 +12,6 @@ CODE = "REPO_CREDENTIAL_INCOMPLETE"
 
 
 def _run(monkeypatch, exc):
-    """用最小配置跑一次 dispatch_node，守卫抛出 `exc`。"""
     def _fake_require(repo_key, label, user, force=False):
         raise exc
 

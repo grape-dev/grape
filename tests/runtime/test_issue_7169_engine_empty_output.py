@@ -1,12 +1,3 @@
-"""Issue #7169：引擎空输出/零文本完成的结构化归因、重试结论与 ERROR 收口。
-
-覆盖：
-- 空 stderr 异常退出写结构化记录（exit_code/parsed_count/stdout 尾）；
-- abrupt 重试记录首跑退出码与重试结果；
-- 0 text/0 tool 与 tool>0 零文本两条 invalid completion 分支各自重试一次，
-  二次仍无效落 terminal failed 并带 side_effects=unknown；
-- -15/-9/143 归因注入 error_frames 且来源可区分。
-"""
 import json
 import logging
 import os
@@ -107,7 +98,6 @@ TOOL_EVENT = ('{"type":"tool_use","part":{"tool":"git","state":{"input":{}}}}\n'
 
 
 def test_empty_stderr_positive_exit_records_structured_tail():
-    """空 stderr 且无解析事件：不重试，但落结构化记录（退出码/解析数/stdout 尾）。"""
     done, calls = _stream([
         {"returncode": 1, "stdout": "Error: permission denied\n", "stderr": ""},
     ])
@@ -122,7 +112,6 @@ def test_empty_stderr_positive_exit_records_structured_tail():
 
 
 def test_abrupt_retry_records_outcome_still_failed():
-    """abrupt exit（parsed>=1 空 stderr）重试一次；二次仍失败记录重试结论。"""
     truncated = '{"type":"text","part":{"type":"text","text":"PARTIAL"}}\n'
     done, calls = _stream([
         {"returncode": 1, "stdout": truncated, "stderr": ""},
@@ -138,7 +127,6 @@ def test_abrupt_retry_records_outcome_still_failed():
 
 
 def test_invalid_completion_zero_text_zero_tool_retries_then_terminal_failed():
-    """codearts 家族 0 text/0 tool：重试一次，二次仍空 → terminal failed + 记录。"""
     done, calls = _stream([
         {"returncode": 0, "stdout": "", "stderr": ""},
         {"returncode": 0, "stdout": "", "stderr": ""},
@@ -153,7 +141,6 @@ def test_invalid_completion_zero_text_zero_tool_retries_then_terminal_failed():
 
 
 def test_invalid_completion_tool_calls_without_text_retries_side_effects_unknown():
-    """tool_calls>0 && text==0：判 invalid completion 自动重试，标注 side_effects=unknown。"""
     done, calls = _stream([
         {"returncode": 0, "stdout": TOOL_EVENT, "stderr": ""},
         {"returncode": 0, "stdout": TOOL_EVENT, "stderr": ""},
@@ -170,7 +157,6 @@ def test_invalid_completion_tool_calls_without_text_retries_side_effects_unknown
 
 
 def test_invalid_completion_second_run_text_events_without_text_fails():
-    """二次仍空文本但 text_count>0（空 text 事件）：复用 _invalid_done 口径落 failed。"""
     done, calls = _stream([
         {"returncode": 0, "stdout": "", "stderr": ""},
         {"returncode": 0,
@@ -188,7 +174,6 @@ def test_invalid_completion_second_run_text_events_without_text_fails():
 
 
 def test_invalid_completion_second_run_blank_text_without_error_fails():
-    """二次空白文本（text_count>0，无 error 帧）：仍判 invalid 并落 terminal failed。"""
     done, calls = _stream([
         {"returncode": 0, "stdout": "", "stderr": ""},
         {"returncode": 0,
@@ -206,7 +191,6 @@ def test_invalid_completion_second_run_blank_text_without_error_fails():
 
 
 def test_sigkill_empty_stderr_record_carries_termination_attr():
-    """-9 parsed=0 空 stderr：结构化记录带 termination_signal/source。"""
     done, calls = _stream([
         {"returncode": -9, "stdout": "", "stderr": ""},
     ])
@@ -219,7 +203,6 @@ def test_sigkill_empty_stderr_record_carries_termination_attr():
 
 
 def test_sigkill_attribution_injected_into_error_frames():
-    """-9：归因条目进入 error_frames，termination_source 可区分为 external_kill。"""
     partial = '{"type":"text","part":{"type":"text","text":"PARTIAL"}}\n'
     done, calls = _stream([
         {"returncode": -9, "stdout": partial, "stderr": ""},
@@ -232,7 +215,6 @@ def test_sigkill_attribution_injected_into_error_frames():
 
 
 def test_exit_143_mapped_to_sigterm_attribution():
-    """143 = 128+SIGTERM：折回信号终止并给出 SIGTERM 归因。"""
     done, calls = _stream([
         {"returncode": 143, "stdout": "Error: permission denied\n", "stderr": ""},
     ])
@@ -244,7 +226,6 @@ def test_exit_143_mapped_to_sigterm_attribution():
 
 
 def test_exit_143_reaches_termination_redispatch():
-    """143 归一为 -15 后专链读到归因，不再在符号判定处提前返回 None。"""
     from src.domains.runtime.engine import termination_redispatch as trd
 
     entry = {"error_code": "TERMINATION_ATTRIBUTION",
@@ -259,7 +240,6 @@ def test_exit_143_reaches_termination_redispatch():
 
 
 def test_session_missing_retry_records_recovered_outcome():
-    """opencode session 失效重跑成功：记录重试结果，不再静默。"""
     success = '{"type":"text","part":{"type":"text","text":"RECOVERED"}}\n'
     done, calls = _stream([
         {"returncode": 1, "stdout": "", "stderr": "session not found\n"},
@@ -273,7 +253,6 @@ def test_session_missing_retry_records_recovered_outcome():
 
 
 def test_engine_anomaly_dedup_window_key_ignores_kind(monkeypatch, caplog):
-    """同 worker/引擎/分支/退出码在窗口内只发一条 ERROR，kind 不参与去重。"""
     from src.domains.runtime.agents import executor as ex
 
     monkeypatch.setenv("GRAPE_WORKER_ID", "w7169")
@@ -359,7 +338,6 @@ def _service(monkeypatch):
 
 
 def test_complete_task_requeues_on_143_signal_exit(_service):
-    """143 经 complete_task 收口进入重派专链：任务回队、事件回到 pending。"""
     from src.domains.runtime.agents.termination_attribution import attribution_entry
     from src.domains.runtime.agents import termination_attribution as ta
 
@@ -380,7 +358,6 @@ def test_complete_task_requeues_on_143_signal_exit(_service):
 
 
 def test_fail_task_merges_engine_anomaly_retry_outcome(_service):
-    """fail_task 收口把引擎异常记录的重试结论并入 failure_info，结论不为空。"""
     tid, seq = "t_7169_merge_e2e", 7169012
     _seed_task_row(tid, seq)
     record = {

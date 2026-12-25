@@ -9,44 +9,21 @@ import time
 
 log = logging.getLogger("devops-bot")
 
-# Issue #5054：长命令尾部回显默认行数（可经 HWCLOUD_OUTPUT_TAIL_LINES 覆盖）。
 DEFAULT_OUTPUT_TAIL_LINES = 20
 _TAIL_CHUNK = 8192
 _TAIL_MAX_BYTES = 1024 * 1024
 
-# Issue #6260：后台化命令回读结果的状态口径。空输出不得当成成功，仍在运行也不能
-# 退化成与失败同义的「未知」。
 PROCESS_STATUS_RUNNING = "running"
 PROCESS_STATUS_SUCCESS = "success"
 PROCESS_STATUS_FAILURE = "failure"
 PROCESS_STATUS_UNKNOWN = "unknown"
 
-# Issue #6260：摘要只在输出足够大（尾部 N 行可能漏掉关键行）时生成，避免每轮回读
-# 都扫大文件。只读尾部有限字节——关键行（refs 更新、错误、守卫阻断）总在末尾附近。
-# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
-#   1. 取值来源：既有常量（Issue #6260 后台化命令回读摘要阈值），非本批新增
-#   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
-#   3. 影响面：摘要生成的最小输出大小；输出小于此值不生成摘要，避免每轮回读
-#      都扫大文件；过大→小输出也漏掉关键行，过小→频繁扫描开销
-#   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
-#   5. 定案证据：<undecided: 需要后台命令输出大小分布与关键行位置实测来收敛
-#      阈值（过小→频繁摘要扫描开销，过大→小输出漏掉关键行）>
 _SUMMARY_MIN_BYTES = 64 * 1024
-# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
-#   1. 取值来源：既有常量（Issue #6260 摘要扫描窗口上限），非本批新增
-#   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
-#   3. 影响面：摘要扫描的最大字节数；只读尾部此范围内寻找关键行
-#      （refs 更新、错误、守卫阻断）；过大→扫描开销增大，过小→漏掉末尾关键行
-#   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
-#   5. 定案证据：<undecided: 需要后台命令输出尾部关键行分布实测来收敛窗口
-#      （过小→关键行在扫描窗口外被漏掉，过大→单次扫描 IO 开销增大）>
 _SUMMARY_SCAN_BYTES = 256 * 1024
 _BRANCH_GUARD_RE = re.compile(
     r"branch-guard|push blocked|blocked push|pre-push.*(?:block|reject)", re.IGNORECASE)
 _FAILURE_RE = re.compile(
     r"^\s*(?:fatal|error|remote: error|! \[rejected\]|rejected)\b", re.IGNORECASE)
-# refs 更新行形如 `abc..def  HEAD -> feat/x` / `* [new branch]  foo -> foo`；
-# 只认 `->` 两侧为 ref 形态、up-to-date 与 new ref 标记，避免命中提交说明里的省略号。
 _SUCCESS_RE = re.compile(
     r"(?:everything up-to-date"
     r"|\[new (?:branch|tag)\]"
@@ -79,7 +56,6 @@ def tail_lines(path: str, lines: int = DEFAULT_OUTPUT_TAIL_LINES) -> str:
         return ""
     rows = text.splitlines()
     if pos > 0 and rows:
-        # 首行可能被块边界截断，丢弃
         rows = rows[1:]
     if len(rows) > n:
         rows = rows[-n:]
@@ -125,11 +101,6 @@ def wait_for_exit_code(exit_code_path: str, timeout: float = 0.0,
     return _read_exit_code(exit_code_path) is not None
 
 
-# Issue #5300：exit.code 落盘后输出文件仍可能被后续 flush 追加（openagent-go
-# 不保证 exit.code 一定最后写）。回读前要求 stdout/stderr 大小连续稳定
-# `_OUTPUT_SETTLE_SECONDS` 才认定写入完成，规避「exit.code 先写、输出后写」
-# 导致的原缺陷复现。注意：exit.code 已就绪但输出仍为空时，空文件的大小稳定
-# 不能作为完成证据（可能是 flush 延迟），须继续等到出现内容或预算耗尽。
 _OUTPUT_SETTLE_SECONDS = 0.3
 _OUTPUT_SETTLE_TIMEOUT = 2.0
 
@@ -184,11 +155,6 @@ def _running_status(process_status: str) -> bool:
 
 def classify_process_status(exit_code, completed=None, output_bytes: int = 0,
                             process_status: str = "") -> str:
-    """把回读结果归一到 running / success / failure / unknown。
-
-    空输出不能证明成功（openagent-go 可能先写 exit.code 再 flush），因此已结束、
-    exit 0 但没有任何输出时返回 unknown；快照仍标记运行时返回 running，不与失败混淆。
-    """
     if completed is None:
         completed = exit_code is not None
     if completed:
@@ -213,7 +179,7 @@ def _read_tail_text(path: str, max_bytes: int) -> str:
                 return ""
             f.seek(max(0, size - max_bytes))
             return f.read().decode("utf-8", errors="replace")
-    except Exception as e:  # noqa: BLE001 - 尾读失败按无输出，留痕区分读故障与空文件
+    except Exception as e:
         log.debug(f"resource_stack: tail read failed path={path!r} "
                   f"max_bytes={max_bytes}: {e}")
         return ""
@@ -222,12 +188,8 @@ def _read_tail_text(path: str, max_bytes: int) -> str:
 def summarize_output(stdout_path: str = "", stderr_path: str = "",
                      output_bytes: int = 0,
                      max_bytes: int = _SUMMARY_SCAN_BYTES) -> str:
-    """为超大输出提取一条可判读关键行：守卫原因 > 失败错误行 > 成功 refs 行。"""
     if output_bytes < _SUMMARY_MIN_BYTES:
         return ""
-    # stderr 优先：branch-guard / 传输错误都写 stderr。失败/成功行先沿 stderr 逆序
-    # （取最后一条），再回退 stdout；不能把两路合并后整体逆序，否则 stdout 行会抢在
-    # stderr 之前命中，与「stderr 优先」相悖。
     stderr_lines = [ln.strip() for ln in
                     _read_tail_text(stderr_path, max_bytes).splitlines() if ln.strip()]
     stdout_lines = [ln.strip() for ln in
@@ -269,8 +231,6 @@ def read_process_output(stdout_path: str = "", stderr_path: str = "",
             wait_for_exit_code(exit_code_path, budget, poll_interval)
             exit_code = _read_exit_code(exit_code_path)
         if exit_code is not None:
-            # exit.code 先于 flush 落盘时，等输出文件稳定后再回读；settle 复用
-            # 同一份等待预算的剩余部分。
             remaining = max(0.0, budget - (time.monotonic() - budget_start))
             settle_timeout = min(_OUTPUT_SETTLE_TIMEOUT, remaining)
             wait_for_output_settle(stdout_path, stderr_path,
@@ -303,8 +263,6 @@ class TaskResourceStack:
         self._overlays: list[str] = []
         self._procs: list = []
         self._tmp_patterns: list[str] = []
-        # Issue #516 M2：进度快照（checkpoint）——终态 dispose 时清理快照文件；
-        # 超时取消路径不走 dispose（CancelledError 非法路径），快照保留供自动重试续跑。
         self._checkpoints: list = []
         self._process_outputs: list[dict] = []
         self._disposed = False

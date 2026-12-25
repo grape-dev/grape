@@ -1,9 +1,3 @@
-"""组织知识库领域逻辑（Issue #2150）。
-
-复用既有 `agent_shared_knowledge` 表：正文沿用 file_path/obs_key 索引
-（正文落工作区文件/OBS，DB 仅索引），`repo_key` = 组织仓库；新增 lifecycle_status
-等扩展列承载组织知识与 draft/active/deprecated 生命周期，不改既有 status/archived。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -28,7 +22,6 @@ VALID_KNOWLEDGE_STATUSES = ("draft", "active", "deprecated", "archived")
 
 
 def _max_name_len() -> int:
-    """复用旧知识接口的 MAX_NAME_LEN（默认 50），防 DB VARCHAR 1406 → 500。"""
     from src.domains.mgmt.routes import knowledge as _kr
 
     return int(getattr(_kr, "MAX_NAME_LEN", 50))
@@ -43,7 +36,6 @@ def _assert_name_len(name: str) -> None:
 
 
 def _assert_publishable_status(status: str) -> None:
-    """发布只允许 draft/active；deprecated/archived 为终态（撤回内容不可复活）。"""
     if status in ("deprecated", "archived"):
         raise HTTPException(status_code=409, detail={
             "code": 409, "error_code": "INVALID_STATUS_TRANSITION",
@@ -75,7 +67,6 @@ def _row_to_dict(row) -> dict:
 
 
 def read_knowledge_content(row: dict) -> str:
-    """读取知识正文（OBS 优先，本地文件兜底）。"""
     from src.domains.mgmt.knowledge import read_entry_content
 
     return read_entry_content(
@@ -85,13 +76,11 @@ def read_knowledge_content(row: dict) -> str:
 
 
 def _resolve_repo_key(org: dict, org_id: str) -> str:
-    """组织知识正文落组织仓库；未 provisioning 时用合成前缀兜底，避免路径逃逸。"""
     key = (org.get("org_repo_key") or "").strip()
     return key or f"gitcode:org-{org_id}/context"
 
 
 def _write_content(org_id: str, repo_key: str, content: str) -> tuple[str, str, str]:
-    """把正文写工作区文件（可选同步 OBS），返回 (file_path, obs_key, content_hash)。"""
     from src.kernel.localfs import write_text as _atomic_write
 
     base = workspace_repo_dir(repo_key)
@@ -106,14 +95,13 @@ def _write_content(org_id: str, repo_key: str, content: str) -> tuple[str, str, 
         with open(file_path, "rb") as f:
             if not runtime_public.storage_save_bytes(obs_key, f.read()):
                 obs_key = ""
-    except Exception as e:  # OBS 失败降级本地文件，不影响落库
+    except Exception as e:
         log.warning(f"[org_knowledge] OBS save failed: {e}")
     return rel, obs_key, content_hash
 
 
 def list_knowledge(org_id: str, *, kind: str = "", tag: str = "", q: str = "",
                    status: str = "", limit: int = 0, offset: int = 0) -> list[dict]:
-    """列出组织知识；limit=0 表示内部调用不限制（API 必须传上限）。"""
     clauses = ["org_id=?"]
     params: list = [org_id]
     if kind:
@@ -124,8 +112,6 @@ def list_knowledge(org_id: str, *, kind: str = "", tag: str = "", q: str = "",
         params.append(status)
     sql = (f"SELECT {_KN_SELECT} FROM agent_shared_knowledge WHERE "
            + " AND ".join(clauses) + " ORDER BY id DESC")
-    # tag/q 是内存内精确过滤（tag 需按逗号项精确命中），不能先 SQL LIMIT
-    # 再过滤，否则会漏掉较早的匹配项；无过滤时由 SQL 直接收敛上限。
     sql_limit = bool(limit and int(limit) > 0 and not tag and not q)
     if sql_limit:
         sql += " LIMIT ? OFFSET ?"
@@ -152,7 +138,6 @@ def list_knowledge(org_id: str, *, kind: str = "", tag: str = "", q: str = "",
 
 
 def find_knowledge_by_name(org_id: str, kind: str, name: str) -> list[dict]:
-    """按 (org, kind, name) 精确取版本行（避免 upsert 时全量扫描历史）。"""
     with db_lock:
         rows = db.cursor().execute(
             f"SELECT {_KN_SELECT} FROM agent_shared_knowledge "
@@ -279,11 +264,6 @@ def upsert_knowledge(org_id: str, repo_key: str, *, kind: str, name: str,
                      applies_to: str = "", owner_id: str = "",
                      created_by: str = "", source: str = "agent",
                      publish: bool = True) -> dict | None:
-    """幂等写入/更新组织知识（系统自动沉淀用，Issue #2269）。
-
-    publish=False 时保持 draft（Agent 自动沉淀先进待审核，§9.6 治理要求）；
-    publish=True 时沿用旧行为，内容变化更新后发布。
-    """
     rows = find_knowledge_by_name(org_id, kind, name)
     row = rows[0] if rows else None
     if row:
@@ -317,11 +297,9 @@ def publish_knowledge(org_id: str, knowledge_id: int, reviewed_at: str = "") -> 
     if not item:
         return None
     _assert_publishable_status(item["lifecycle_status"])
-    # 正文/OBS 读取是网络 IO：放在锁与 db_lock 之外，避免长时间占用全局锁（QA Optional）
     content = read_knowledge_content(item)
     ensure_publishable(item.get("name", ""), item.get("description", ""), content)
 
-    # 跨进程串行化：同 (org, kind, name) 的并发发布依次执行，保证仅 1 条 active
     with publish_guard("agent_shared_knowledge", org_id,
                        f"{item.get('kind', '')}\x00{item.get('name', '')}"):
         with db_lock:
@@ -335,7 +313,6 @@ def publish_knowledge(org_id: str, knowledge_id: int, reviewed_at: str = "") -> 
             item = _row_to_dict(row)
             _assert_publishable_status(item["lifecycle_status"])
             now = _now()
-            # 同 (org, kind, name) 的旧 active 自动降级，非 409
             c.execute(
                 "UPDATE agent_shared_knowledge SET lifecycle_status='deprecated', updated_at=? "
                 "WHERE org_id=? AND kind=? AND name=? AND lifecycle_status='active' AND id<>?",
@@ -351,7 +328,6 @@ def publish_knowledge(org_id: str, knowledge_id: int, reviewed_at: str = "") -> 
 
 
 def archive_knowledge(org_id: str, knowledge_id: int) -> dict | None:
-    """归档（终态）：Issue #2150 契约 status 含 archived。"""
     row = get_knowledge(org_id, knowledge_id)
     if not row:
         return None
@@ -393,7 +369,6 @@ def delete_knowledge(org_id: str, knowledge_id: int) -> bool:
     row = get_knowledge(org_id, knowledge_id)
     if not row:
         return False
-    # 清理正文：OBS 对象（对齐旧 _delete_knowledge_full）+ 本地文件；失败不阻断
     obs_key = row.get("obs_key") or ""
     if obs_key:
         try:

@@ -1,11 +1,3 @@
-"""Issue #3229：skill_sync BOM 归一化与 hash 幂等回归测试。
-
-覆盖：
-1. `_normalize_skill_dir_bom` 剥离文本文件（至少 SKILL.md）首部 BOM，非文本文件不动，幂等。
-2. `_compute_skill_hash` 对 BOM 不敏感：带 BOM 与不带 BOM 的同一技能目录 hash 相同。
-3. `_pack_skill_zip` 打包产物不含 BOM 字节。
-4. `sync_official_skills_to_obs` 归一化后第二轮命中 skip，不重复上传（hash 幂等）。
-"""
 import asyncio
 import io
 import json
@@ -48,7 +40,6 @@ def test_normalize_strips_bom_from_text_files_only(tmp_path):
     assert (skill_dir / "logo.png").read_bytes() == b"\x89PNG\r\n"
     assert (skill_dir / "asset.bin").read_bytes() == BOM + b"\x00\x01"
 
-    # 幂等：第二轮无改写
     assert _normalize_skill_dir_bom(str(skill_dir)) == 0
 
 
@@ -86,7 +77,6 @@ class _FakeStorage:
 
 
 def test_obs_sync_bom_idempotent(tmp_path, monkeypatch):
-    """首轮归一化并上传无 BOM zip；第二轮 hash 相同命中 skip，不再上传。"""
     skills_dir = tmp_path / "skills"
     config_dir = tmp_path / "configs"
     skills_dir.mkdir()

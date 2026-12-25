@@ -1,13 +1,3 @@
-"""Issue #5098：派发/认领期绑定引擎全不可达的可重试收敛。
-
-覆盖 Spec 验收：
-- 瞬时不可达（offline/stale_heartbeat/backend_degraded）→ 不立即 failed，回队列
-  按退避梯度停放，事件保持 pending，errors 含 error_code/attempt/max/next_retry_at；
-- 达上限 → 判死，failure_info 含 error_class/retryable/suggested_action；
-- 永久错误（no_tag/scope_mismatch/engine_missing）→ 立即 failed + 逐引擎原因；
-- 混合原因：任一瞬时原因即可重试（AC4）；
-- GRAPE_DISPATCH_TRANSIENT_RETRY_MAX 运行期生效（不在 import 期固化）。
-"""
 import json
 import os
 import sys
@@ -214,7 +204,6 @@ def test_transient_retry_max_runtime_env(setup_db, monkeypatch):
     assert _task(c)[0] == "queued"
     assert _records(_task(c))[0]["max"] == 1
 
-    # 手动放行停放窗口后再判 → 第 2 次 attempt 超过 max=1 → 判死
     c.execute("UPDATE agent_tasks SET queue_parked_until=NULL WHERE id='t_5098'")
     c.commit()
     _call(svc, c.cursor(), "t_5098", [1])
@@ -284,7 +273,7 @@ def test_mixed_offline_and_no_tag_retries(setup_db, monkeypatch):
     assert any(r.get("error_code") == "DISPATCH_TRANSIENT_RETRY" for r in _records(row))
 
 def test_scene_transient_retry_ids_only_for_transient(setup_db, monkeypatch):
-    from src.domains.runtime.engine import service as svc  # noqa: F401 (fixture wiring)
+    from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import engine_select as es
     c = setup_db
     _mk_engine(c, 1, "eng-offline", status="offline", healthy=0)
@@ -308,7 +297,7 @@ def test_scene_transient_retry_ids_only_for_transient(setup_db, monkeypatch):
 
 
 def test_scene_transient_retry_ids_mixed_retries(setup_db, monkeypatch):
-    from src.domains.runtime.engine import service as svc  # noqa: F401 (fixture wiring)
+    from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import engine_select as es
     c = setup_db
     _mk_engine(c, 1, "eng-offline", status="offline", healthy=0)
@@ -322,11 +311,6 @@ def test_scene_transient_retry_ids_mixed_retries(setup_db, monkeypatch):
 
 
 def test_legacy_pipeline_transient_retry_resolves_engine_id(monkeypatch):
-    """legacy run_pipeline：pick_engine=None 但仅瞬时不可达 → 用原始绑定首 id 占位。
-
-    回归审查意见：原重试块位于 `if engine_id is None: ... return` 之后不可达，
-    单绑定引擎全不可达时先早退判死。修复后该解析必须先于早退执行。
-    """
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.runtime.engine import engine_select as es
 
@@ -339,7 +323,6 @@ def test_legacy_pipeline_transient_retry_resolves_engine_id(monkeypatch):
 
 
 def test_legacy_pipeline_transient_retry_keeps_broadcast_engine(monkeypatch):
-    """plugin broadcast（engine_id=0）保留 0，仅回填原始绑定池供认领。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.runtime.engine import engine_select as es
 
@@ -352,7 +335,6 @@ def test_legacy_pipeline_transient_retry_keeps_broadcast_engine(monkeypatch):
 
 
 def test_legacy_pipeline_permanent_unreachable_keeps_none(monkeypatch):
-    """永久错误 / 无瞬时绑定 → 不解算池，保持 #259 立即失败语义。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.runtime.engine import engine_select as es
 
@@ -364,7 +346,6 @@ def test_legacy_pipeline_permanent_unreachable_keeps_none(monkeypatch):
 
 
 def test_legacy_pipeline_retry_resolution_precedes_none_early_return():
-    """源级守卫：瞬时重试解析必须位于 `if engine_id is None:` 提前判死之前。"""
     import inspect
     from src.domains.runtime.pipeline import event_pipeline as ep
 
@@ -382,7 +363,6 @@ def test_legacy_pipeline_retry_resolution_precedes_none_early_return():
 
 
 def test_retry_prune_preserves_pinned_model_config_alert(setup_db, monkeypatch):
-    """回归审查意见：errors 裁剪不得用裸切片挤掉 pin 条目（模型配置/交接）。"""
     monkeypatch.setenv("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "3")
     from src.domains.runtime.engine import service as svc
     c = setup_db
@@ -405,7 +385,6 @@ def test_retry_prune_preserves_pinned_model_config_alert(setup_db, monkeypatch):
 
 
 def test_dispatch_entries_resolve_retry_before_none_early_return():
-    """源级守卫：a2a / pipeline_executor 两入口的瞬时重试解算须先于 None 早退。"""
     import inspect
     from src.domains.runtime import a2a_dispatch as a2a
     from src.api import pipeline_executor as px
@@ -422,12 +401,6 @@ def test_dispatch_entries_resolve_retry_before_none_early_return():
 
 
 def test_legacy_a2a_enqueue_passes_backfilled_pool_engine_ids():
-    """源级守卫：legacy（非 plugin）入队必须透传回填后的 pool_engine_ids。
-
-    否则 `_resolve_transient_dispatch_retry_5098` 回填的池在入队处丢失：任务行
-    pool 为空且 runtime_id>0，service 过期扫描（仅非空池）与 queue_starve
-    （仅 runtime_id=0）都不处理，瞬时不可达既不重试也不判死（#5098）。
-    """
     import inspect
     from src.domains.runtime import a2a_dispatch as a2a
 

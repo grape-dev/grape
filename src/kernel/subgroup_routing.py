@@ -1,11 +1,3 @@
-"""Register multi-segment namespace variants for repository-scoped routes.
-
-GitLab subgroup repositories have an owner path like ``group/subgroup``; a
-two-segment ``/{owner}/{repo}`` route cannot match ``/group/subgroup/repo``.
-This helper appends ``/{owner:path}/{repo}`` variants after the original routes
-are registered, sorted by path length so longer routes win, with
-``include_in_schema=False`` to keep the published contract unchanged.
-"""
 from __future__ import annotations
 
 import logging
@@ -25,7 +17,6 @@ _PATH_DECISIONS_LOCK = threading.Lock()
 _MANAGED_PATHS_TTL_ENV = "GRAPE_SUBGROUP_ROUTING_CACHE_TTL"
 _PATH_DECISIONS_MAX_ENV = "GRAPE_SUBGROUP_ROUTING_CACHE_MAX_ENTRIES"
 _ISSUE_LIKE_IDENT_RE = re.compile(r"^#?(?:[0-9]+|[A-Za-z]{1,10}[-_]?[0-9]+)$")
-# 仓库路径投影由 mgmt.public 注册（A11：kernel 不直读 mgmt 归属表）。
 _MANAGED_REPO_KEYS_LOADER = None
 
 
@@ -35,7 +26,6 @@ def install_managed_repo_keys_loader(loader) -> None:
 
 
 def lookup_managed_repo_keys(keys):
-    """经 mgmt.public 注册的投影 loader 查询已登记 repo_key（A11 单一入口）。"""
     loader = _MANAGED_REPO_KEYS_LOADER
     if loader is None:
         _log.warning(
@@ -77,7 +67,6 @@ def _candidate_bare_paths(candidate: str, raw_path: str) -> set[str]:
 
 
 def _related_managed_paths(candidate: str, raw_path: str) -> frozenset[str] | None:
-    """Registered repository paths equal to, prefixed by, or extending candidate."""
     from src.kernel.repo_key import provider_prefixes
 
     providers = sorted(p for p in provider_prefixes() if p)
@@ -104,7 +93,6 @@ def _related_managed_paths(candidate: str, raw_path: str) -> frozenset[str] | No
 
 
 def _repo_hint_bare(scope: dict) -> str:
-    """Current repository path from X-Repo-Key/query repo_key, if present."""
     raw = ""
     query = scope.get("query_string") or b""
     if isinstance(query, bytes):
@@ -144,14 +132,12 @@ def _tail_issue_params_ok(route_path: str, params: dict) -> bool:
 
 
 def _route_tail_issue_ident_ok(route_path: str, params: dict) -> bool:
-    """无 hint/登记时，避免把 ``{owner:path}/{repo}/{number}`` 里的仓库名当 issue 号。"""
     if "{owner:path}" not in str(route_path or ""):
         return True
     return _tail_issue_params_ok(route_path, params)
 
 
 def _route_has_param_after_repo(route_path: str) -> bool:
-    """原始两段路由若在 repo 之后还有路径参数，也能匹配子组列表路径（需消歧）。"""
     p = str(route_path or "")
     for seg in ("repo", "repo_name"):
         token = f"/{{owner}}/{{{seg}}}"
@@ -163,7 +149,6 @@ def _route_has_param_after_repo(route_path: str) -> bool:
 
 
 def _route_tail_repo_is_issue_like(route_path: str, scope: dict) -> bool:
-    """DB 不可用且无 hint 时，末尾像 issue 号的段优先给详情路由而不是仓库列表。"""
     if "{owner:path}" not in str(route_path or ""):
         return False
     if not (str(route_path).endswith("/{repo}") or str(route_path).endswith("/{repo_name}")):
@@ -176,12 +161,6 @@ def _route_tail_repo_is_issue_like(route_path: str, scope: dict) -> bool:
 
 
 def _repo_params_allowed(child: dict, scope: dict, route_path: str = "") -> bool:
-    """Disambiguate greedy ``{owner:path}`` matches by the real repository path.
-
-    The same path can fit both a subgroup list route and a deeper detail route;
-    a known repository path (or the request's X-Repo-Key/repo_key hint) identifies
-    which candidate is the repository itself rather than a prefix/suffix segment.
-    """
     if route_path and "{owner:path}" not in str(route_path) \
             and not _route_has_param_after_repo(route_path):
         return True
@@ -241,7 +220,6 @@ def _path_decisions_max() -> int:
 
 def _decision_cache_key(candidate: str, raw_path: str,
                         route_path: str = "") -> tuple[object, ...]:
-    """稳定缓存键：保留仓库路径真实段，只归一命中路由的动态尾部参数位。"""
     raw_parts = raw_path.strip("/").split("/") if raw_path else []
     shape = list(raw_parts)
     rparts = route_path.strip("/").split("/") if route_path else []

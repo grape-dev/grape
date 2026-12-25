@@ -1,9 +1,3 @@
-"""调用点 / 签名一致性守卫：`repo_credential_health` 调用点实传参数必须被实现接受。
-
-调用点参数集合取自 `settings.py` 的 AST（不执行路由模块），签名取自模块真身的
-`inspect.signature`；两侧参数集合的差集（签名不接受的关键字、调用点未供的必填参数）
-即判失败——单侧单元测试看不到这个差集。
-"""
 from __future__ import annotations
 
 import ast
@@ -25,10 +19,6 @@ def _signature():
 
 
 def _call_site_invocations():
-    """`settings.py` 的 `_repo_credential_health` 里对 `repo_credential_health` 的调用。
-
-    返回 [(位置参数个数, [关键字名, ...]), ...]；不 import 路由模块，避免测试依赖运行期装配。
-    """
     tree = ast.parse(SETTINGS_PY.read_text(encoding="utf-8"))
     fn = next(
         (n for n in ast.walk(tree)
@@ -119,7 +109,6 @@ def test_marked_denied_always_wins_over_expiry_state():
 ])
 def test_route_helper_projects_status_through_real_signature(bot_token_status, has_credential,
                                                              expected):
-    """经路由侧 `_repo_credential_health` 真调一次：签名漂移在这里就是 TypeError。"""
     from src.domains.mgmt.routes.settings import _repo_credential_health
 
     out = _repo_credential_health("7101/signature-probe",

@@ -1,15 +1,3 @@
-"""Issue #6875：回收闸门的终态判定、活跃任务 cwd 保护与删前归档。
-
-覆盖验收：
-- 未终态任务（``status`` 为空/未知）仍在飞 → 工作区不进僵尸 TTL 候选池，也不被清单
-  回收；任务行终态后才进入候选池；
-- 免会话任务按 ``agent_tasks.cwd`` 保住工作区（会话集合看不见这类任务）；
-- 巡检回收超期工作区前先归档未推送提交（bundle + manifest 记
-  ``reset_reason``/``bundle_path``/``archived_at``），归档不完整即拒绝删除；
-- 执行期租约心跳在同一轮巡检里跨过 TTL 边界仍续期（租约覆盖整个执行窗口）。
-
-夹具为真实本地 git（本地源仓当远端），零网络。
-"""
 import json
 import os
 import subprocess
@@ -22,13 +10,12 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.engine import cleanup, repogit  # noqa: E402
-from src.domains.runtime.engine import worktree_guard as wg  # noqa: E402
-from src.kernel.repo_key import workspace_repo_dir  # noqa: E402
+from src.domains.runtime.engine import cleanup, repogit
+from src.domains.runtime.engine import worktree_guard as wg
+from src.kernel.repo_key import workspace_repo_dir
 
 REPO = "gitcode:owner/repo"
 _REAL_ACTIVE_SESSIONS = cleanup._active_issue_sessions
-# 真实 DB 探针：夹具默认打成空集，按需还原以走真实 agent_tasks 行。
 _REAL_ACTIVE_TASK_WORKDIRS = cleanup._active_task_workdirs
 _REAL_RG_ACTIVE_TASK_WORKDIRS = repogit._active_task_workdirs
 
@@ -54,7 +41,6 @@ def git_src(tmp_path):
 def _patch(git_src, tmp_path, monkeypatch):
     monkeypatch.setattr("src.kernel.config.WORKSPACE_DIR", str(tmp_path / "ws"))
     monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(git_src))
-    # 默认无在飞任务；单条用例按需覆盖成真实探测/指定目录。
     monkeypatch.setattr(repogit, "_active_workspace_sessions", lambda: set())
     monkeypatch.setattr(cleanup, "_active_issue_sessions", lambda: set())
     monkeypatch.setattr(cleanup, "_active_task_workdirs",
@@ -85,7 +71,6 @@ def _touch_old(path):
 
 
 def _task_row(task_id, issue_session_id, status, cwd=""):
-    """插一条任务行与其 Issue 会话行（真实测试库，用例结束删除）。"""
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -115,7 +100,6 @@ def _drop_rows(task_ids, session_ids=()):
 
 
 def test_empty_status_task_is_not_a_reclaim_candidate(monkeypatch):
-    """``status`` 为空的任务行仍在飞：工作区不得进入僵尸 TTL 候选池。"""
     monkeypatch.setattr(cleanup, "_active_issue_sessions", _REAL_ACTIVE_SESSIONS)
     live_wt = _wt("687501")
     done_wt = _wt("687502")
@@ -132,7 +116,6 @@ def test_empty_status_task_is_not_a_reclaim_candidate(monkeypatch):
 
 
 def test_active_task_cwd_keeps_workspace(monkeypatch):
-    """免会话任务（无 issue 会话行）按 cwd 保住工作区，两条回收路径都生效。"""
     wt = _wt("687503")
     _touch_old(wt)
     monkeypatch.setattr(cleanup, "_active_task_workdirs",
@@ -149,7 +132,6 @@ def test_active_task_cwd_keeps_workspace(monkeypatch):
 
 
 def test_patrol_archives_unpushed_commits_before_reclaim():
-    """干净树 + 未推送提交：删除前必须落 bundle，manifest 记归档三要素。"""
     wt = _wt("687504")
     with open(os.path.join(wt, "local_only.txt"), "w", encoding="utf-8") as f:
         f.write("unpushed\n")
@@ -174,7 +156,6 @@ def test_patrol_archives_unpushed_commits_before_reclaim():
     assert record["bundle_path"] and os.path.isfile(record["bundle_path"])
     assert record["archived_at"]
     assert record.get("head") == unpushed_head, "bundle 必须对应未推送的本地 HEAD"
-    # 任务记录（{agent}-reset.json）同样带归档三要素，供派发期注入与审计。
     with open(os.path.join(issue_archive, "coding-reset.json"),
               encoding="utf-8") as f:
         latest = json.load(f)
@@ -184,7 +165,6 @@ def test_patrol_archives_unpushed_commits_before_reclaim():
 
 
 def test_patrol_refuses_reclaim_when_archive_incomplete(monkeypatch):
-    """归档不完整 → 拒绝删除（fail-closed），不得用「无档删除」换磁盘。"""
     wt = _wt("687505")
     _touch_old(wt)
     monkeypatch.setattr(wg, "archive_worktree_before_reset",
@@ -198,11 +178,10 @@ def test_patrol_refuses_reclaim_when_archive_incomplete(monkeypatch):
 
 
 def test_lease_heartbeat_renews_across_ttl_boundary(monkeypatch):
-    """租约 TTL 覆盖整个执行窗口：跨过 TTL 后心跳续期，巡检仍保留工作区。"""
     monkeypatch.setenv("GRAPE_WORKSPACE_LEASE_HEARTBEAT_SECONDS", "0.05")
     wt = _wt("687506")
     assert repogit.begin_workspace_lease(wt, task_id="t-long", ttl_hours=0.0005)
-    time.sleep(2.6)  # > TTL(1.8s)：未续期则租约已过期
+    time.sleep(2.6)
     assert repogit.workspace_lease_live(wt) is True
     _touch_old(wt)
     repogit.patrol_workspaces(active_dirs=[], ttl_hours=1)
@@ -211,12 +190,6 @@ def test_lease_heartbeat_renews_across_ttl_boundary(monkeypatch):
 
 
 def test_reuse_gate_excludes_current_task(monkeypatch, tmp_path):
-    """复用闸门只看**别的**任务：自身行（running，cwd=工位）不得自锁，queued 不阻塞。
-
-    建树/终态重置时当前任务行本身已是非终态且 cwd 就是待处理的工位——不排除自身
-    会把「自己占用」判成「别人在写」，即 WORKSPACE_REUSE_BUSY 自锁；queued 尚未落盘，
-    与 ``_active_issue_sibling_tasks`` 同口径不阻塞复用。
-    """
     monkeypatch.setattr(cleanup, "_active_task_workdirs", _REAL_ACTIVE_TASK_WORKDIRS)
     monkeypatch.setattr(repogit, "_active_task_workdirs",
                         _REAL_RG_ACTIVE_TASK_WORKDIRS)
@@ -225,12 +198,9 @@ def test_reuse_gate_excludes_current_task(monkeypatch, tmp_path):
     _task_row("t-self", "687507", "running", cwd=str(wt))
     _task_row("t-687507-q", "687507", "queued", cwd=str(wt))
     try:
-        # 回收/扫描面不受排除语义影响：两条非终态行都算占用。
         assert os.path.realpath(str(wt)) in cleanup._active_task_workdirs()
-        # 复用面：只有自身（running）与排队者（queued）→ 放行。
         assert repogit.workspace_in_flight(
             str(wt), REPO, "687507", "coding", exclude_task_id="t-self") is False
-        # 另有任务真在执行同一工位 → 判忙。
         _task_row("t-687507-peer", "687507", "dispatched", cwd=str(wt))
         assert repogit.workspace_in_flight(
             str(wt), REPO, "687507", "coding", exclude_task_id="t-self") is True
@@ -239,7 +209,6 @@ def test_reuse_gate_excludes_current_task(monkeypatch, tmp_path):
 
 
 def test_cleanup_gate_excludes_current_task_but_blocks_sibling(monkeypatch):
-    """删除/重置闸门复用自身排除契约：自任务 running 不锁死，兄弟 dispatched 仍保留。"""
     monkeypatch.setattr(cleanup, "_active_task_workdirs", _REAL_ACTIVE_TASK_WORKDIRS)
     monkeypatch.setattr(repogit, "_active_task_workdirs",
                         _REAL_RG_ACTIVE_TASK_WORKDIRS)
@@ -264,7 +233,6 @@ def test_cleanup_gate_excludes_current_task_but_blocks_sibling(monkeypatch):
 
 
 def test_cleanup_gate_self_exclusion_wins_over_active_workdirs(monkeypatch):
-    """两参并用时以 ``task_id`` 为准：扫描面全集不得覆盖自身排除而自锁当前任务。"""
     monkeypatch.setattr(cleanup, "_active_task_workdirs", _REAL_ACTIVE_TASK_WORKDIRS)
     monkeypatch.setattr(repogit, "_active_task_workdirs",
                         _REAL_RG_ACTIVE_TASK_WORKDIRS)
@@ -291,7 +259,6 @@ def test_cleanup_gate_self_exclusion_wins_over_active_workdirs(monkeypatch):
 
 
 def test_terminal_statuses_derive_from_kernel(monkeypatch):
-    """终态词表由 kernel 单一来源派生：域内副本会漏掉 blocked → 该工作区永不回收。"""
     from src.kernel import task_states
     assert cleanup.TERMINAL_TASK_STATUSES is task_states.TERMINAL_TASK_STATUSES
     monkeypatch.setattr(cleanup, "_active_issue_sessions", _REAL_ACTIVE_SESSIONS)
@@ -307,7 +274,6 @@ def test_terminal_statuses_derive_from_kernel(monkeypatch):
 
 
 def test_non_terminal_status_sql_returns_params_with_predicate(monkeypatch):
-    """Issue #6875：非终态谓词连占位符参数一起返回，两个调用点按新契约实跑。"""
     sql, params = cleanup._non_terminal_status_sql("t.status")
     assert isinstance(sql, str) and isinstance(params, tuple)
     assert params == tuple(cleanup.TERMINAL_TASK_STATUSES)
@@ -324,7 +290,6 @@ def test_non_terminal_status_sql_returns_params_with_predicate(monkeypatch):
 
 
 def test_patrol_skips_snapshot_when_guard_rejects_dirty(monkeypatch):
-    """Issue #6875：dirty 目录被纯判定拒绝 → 不做任何平台物化目录快照。"""
     wt = _wt("687513", task_id="t-687513")
     os.makedirs(os.path.join(wt, ".skills", "coding-cli-1"), exist_ok=True)
     with open(os.path.join(wt, ".skills", "coding-cli-1", "SKILL.md"), "w",
@@ -351,7 +316,6 @@ def test_patrol_skips_snapshot_when_guard_rejects_dirty(monkeypatch):
 
 
 def test_archive_platform_assets_keeps_prior_snapshot_on_copy_failure(monkeypatch):
-    """Issue #6875：新快照复制失败时保留上一轮已落好的快照，不被中途清空。"""
     src = _wt("687514", task_id="t-687514")
     skill = os.path.join(src, ".skills", "coding-cli-1", "SKILL.md")
     os.makedirs(os.path.dirname(skill), exist_ok=True)

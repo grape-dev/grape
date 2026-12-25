@@ -1,11 +1,3 @@
-"""Issue #3763：runtime 库缺 autopilot_executions 时必须 fail-fast 告警（不静默吞异常）。
-
-覆盖：
-- 表存在性自检缺失 → AutopilotSchemaError，消息含表名与期望域 runtime；
-- _create_execution 缺表 fail-fast；
-- INSERT 命中 1146 时包装为 AutopilotSchemaError 并保留原始异常（cause）；
-- _execute_task 不再把该异常吞成普通 ERROR（日志带 FAIL-FAST + 表名/域）。
-"""
 import asyncio
 import contextlib
 
@@ -55,7 +47,6 @@ def test_create_execution_wraps_1146_and_keeps_original_cause(monkeypatch):
 
 
 def test_table_presence_probe_routes_to_runtime_domain(monkeypatch):
-    """三库拓扑下探针必须查 runtime owner 库，不能停在进程（mgmt）库。"""
     seen = []
 
     class _ProbeCursor:

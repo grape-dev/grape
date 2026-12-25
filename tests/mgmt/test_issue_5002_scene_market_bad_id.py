@@ -1,9 +1,3 @@
-"""Issue #5002：场景市场详情非法/不存在 id 的错误分类。
-
-- 非法标识（abc/undefined 等）→ 400 SCENE_ID_INVALID「场景标识无效」，不再是 Pydantic 422
-- 合法但不存在 → 404 SCENE_NOT_FOUND「场景不存在」
-- 合法存在的 id 行为不变
-"""
 import os
 import sys
 
@@ -11,11 +5,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
-from src.api.main import app  # noqa: E402
-from src.domains.mgmt.auth import grape_account_db  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
+from src.api.main import app
+from src.domains.mgmt.auth import grape_account_db
+from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
 _TEST_PW = "test" + "123"

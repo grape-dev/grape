@@ -1,10 +1,3 @@
-"""Issue #5101: help/usage/grape-kit.md 与 grape-kit 0.5.2 口径对齐（内容契约测试）。
-
-事实源 = grape-kit 仓 dev 分支 README.zh.md「受支持宿主（10 个 --target）」矩阵。
-测试 seam = 帮助页公开面：help/usage/grape-kit.md 文本
-+ src/kernel/help_page_gen.render_markdown 渲染产物（help.html#/usage/grape-kit 的直接上游）。
-只断言用户可见行为（页面内容/渲染），不测生成器实现细节。
-"""
 from __future__ import annotations
 
 import re
@@ -13,13 +6,11 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DOC = REPO_ROOT / "help" / "usage" / "grape-kit.md"
 
-# 与 grape-kit README.zh.md（dev @ 0.5.2）矩阵同口径、同行序的 10 宿主
 HOSTS = [
     "opencode", "workbuddy", "codearts", "officeace", "dsh",
     "codex", "openclaw", "hermes", "atomcode", "trae",
 ]
 
-# 每行必须命中的「路径 / 格式 / 特别口径」关键事实（取自 README 矩阵行与各宿主小节）
 EXPECTED_ROW_FRAGMENTS = {
     "opencode": ["~/.config/opencode/opencode.json", "JSONC `mcp.grape`", "skill 副本"],
     "workbuddy": ["~/.workbuddy/mcp.json", "mcpServers.grape-kit", "skill 副本", "环境变量"],
@@ -39,7 +30,6 @@ def _content() -> str:
 
 
 def _matrix_rows(content: str) -> list[str]:
-    """提取宿主矩阵表（表头以 | `--target` | 开头）的数据行。"""
     lines = content.splitlines()
     start = None
     for i, ln in enumerate(lines):
@@ -51,7 +41,7 @@ def _matrix_rows(content: str) -> list[str]:
     for ln in lines[start + 1:]:
         if not ln.startswith("|"):
             break
-        if re.match(r"^\|[-\s|:]+\|$", ln):  # 分隔行
+        if re.match(r"^\|[-\s|:]+\|$", ln):
             continue
         rows.append(ln)
     return rows
@@ -65,7 +55,6 @@ def _intro_line(content: str) -> str:
 
 
 class TestHostMatrix:
-    """Spec ①：宿主表由 4 行补齐到 10 行，与 README.zh.md 矩阵逐行同口径、行序一致。"""
 
     def test_matrix_has_ten_rows_in_readme_order(self):
         rows = _matrix_rows(_content())
@@ -102,7 +91,6 @@ class TestHostMatrix:
 
 
 class TestToolFace50:
-    """Spec ②：工具面「36 个工具」→「50 工具」（简介段 + doctor --probe 两处）。"""
 
     def test_no_residual_36(self):
         content = _content()
@@ -126,7 +114,6 @@ class TestToolFace50:
 
 
 class TestTakeoverFacts:
-    """Spec ③：接管段补 workspace 入参优先级、workspace_effective、换券 600s 三项事实。"""
 
     def test_workspace_param_and_priority(self):
         intro = _intro_line(_content())
@@ -140,7 +127,6 @@ class TestTakeoverFacts:
 
 
 class TestDshTwoChannels:
-    """Spec ④⑤：grape-dsh 节维持 33 工具口径，并与 grape-kit `--target dsh` 明确区分。"""
 
     def test_dsh_section_keeps_33_and_distinguishes_channel(self):
         content = _content()
@@ -155,7 +141,6 @@ class TestDshTwoChannels:
 
 
 class TestStyleAndRender:
-    """Spec ⑤⑥：无编号体例；markdown 结构良构；经 help_page_gen 渲染正常。"""
 
     def test_no_numbered_list_style(self):
         content = _content()

@@ -1,4 +1,3 @@
-"""Backfill script runs through authz db translation layer on sqlite."""
 
 from __future__ import annotations
 
@@ -39,12 +38,10 @@ def test_backfill_script_uses_translation_layer(tmp_path):
     env.pop("GRAPE_AUTHZ_DSN", None)
     env["PYTHONPATH"] = str(root)
     script = [sys.executable, str(root / "scripts" / "authz_backfill_api_keys.py")]
-    # rationale: 回填脚本 dry-run 子进程上限 60s。
     dry = subprocess.run(script, cwd=root, env=env, capture_output=True, text=True, timeout=60)
     assert dry.returncode == 0, dry.stderr
     assert "unbound_keys_to_backfill=1" in dry.stdout
     assert "applied=" not in dry.stdout
-    # rationale: 回填脚本首次 --apply 子进程上限 60s。
     first = subprocess.run(script + ["--apply"], cwd=root, env=env, capture_output=True, text=True, timeout=60)
     assert first.returncode == 0, first.stderr
     assert "applied=1" in first.stdout
@@ -57,7 +54,6 @@ def test_backfill_script_uses_translation_layer(tmp_path):
     assert row is not None
     raw.close()
 
-    # rationale: 回填脚本二次幂等 --apply 子进程上限 60s。
     second = subprocess.run(script + ["--apply"], cwd=root, env=env, capture_output=True, text=True, timeout=60)
     assert second.returncode == 0, second.stderr
     assert "unbound_keys_to_backfill=0" in second.stdout

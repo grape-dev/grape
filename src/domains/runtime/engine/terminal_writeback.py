@@ -1,16 +1,3 @@
-"""Durable journal for terminal task writes deferred by DB write-lock contention.
-
-When the direct executor exits while another connection still holds the SQLite
-write lock, the terminal write is retried briefly and then recorded here. The
-record lives beside the database (not in it) so it survives the executor process
-exit, which is exactly the failure mode that leaves a task stuck at ``running``
-after ``exit=0``. A sweeper replay reapplies the record once the lock is gone,
-through the same atomic terminal write, so task status, event status and the
-busy slot release converge together and replaying is idempotent.
-
-A record is keyed by ``task_id``; a later defer for the same task overwrites the
-previous one, so repeated executor attempts do not accumulate duplicates.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -23,19 +10,12 @@ import time
 from src.kernel.config import log
 
 _DIR_NAME = "terminal_writeback"
-#: 单条记录上限；超过时退化为仅保留终态定位所需字段（见 ``_slim_record``）。
-#: 来源=五源登记：<undecided: 需要终端终态记录体积分布测量>。
-#: 现为防单条记录撑爆内存的工程护栏；1 MiB 与 nginx client_max_body_size 默认值对齐。
 _MAX_RECORD_BYTES = 1 << 20
-#: 精简记录里保留的字符串长度上限（result_text 等大字段截断而非丢弃）。
-#: 来源=五源登记：<undecided: 需要精简记录字段长度分布测量>。
-#: 现为兼顾可读性与存储成本的工程护栏，无业务口径。
 _SLIM_TEXT_MAX = 2000
 _WRITE_LOCK = threading.Lock()
 
 
 def _state_dir() -> str:
-    """Journal directory beside the active DB file (resolved per call for tests)."""
     from src.kernel.session_manager import default_db_path
     db_path = os.path.abspath(os.environ.get("DEVOPS_DB_PATH") or default_db_path())
     return os.path.join(os.path.dirname(db_path), _DIR_NAME)
@@ -78,14 +58,6 @@ def _atomic_write(path: str, record: dict) -> bool:
 
 
 def defer(task_id, status, kwargs, *, started_at="", error="") -> str:
-    """Journal a terminal write that could not reach the DB; returns record path.
-
-    ``started_at`` pins the execution generation so a replay cannot land on a
-    task that was requeued and re-claimed in the meantime. When the full record
-    exceeds the size limit (or holds unserializable values), a slim record keeps
-    the fields needed to reach a terminal state; an empty return means nothing
-    could be persisted.
-    """
     task_id = str(task_id or "").strip()
     if not task_id:
         return ""
@@ -112,7 +84,6 @@ def defer(task_id, status, kwargs, *, started_at="", error="") -> str:
 
 
 def _slim_record(record: dict) -> dict:
-    """Drop large/unserializable payload, keeping the terminal outcome and cause."""
     kwargs = record.get("kwargs") if isinstance(record.get("kwargs"), dict) else {}
     slim_kwargs = {}
     for key, value in kwargs.items():
@@ -128,7 +99,6 @@ def _slim_record(record: dict) -> dict:
 
 
 def pending() -> list[dict]:
-    """Return all journaled records, oldest first; each carries ``_path``."""
     directory = _state_dir()
     try:
         names = os.listdir(directory)
@@ -160,7 +130,6 @@ def pending() -> list[dict]:
 
 
 def bump(record: dict, error: str = "") -> dict:
-    """Increment a record's replay attempt count; returns the updated record."""
     path = (record or {}).get("_path")
     if not path:
         return record or {}
@@ -175,7 +144,6 @@ def bump(record: dict, error: str = "") -> dict:
 
 
 def resolve(record: dict) -> None:
-    """Drop a record after its terminal write landed."""
     path = (record or {}).get("_path")
     if not path:
         return

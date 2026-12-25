@@ -1,4 +1,3 @@
-"""Issue #6274 问题 3：同段在途 PR 阻塞判定 + 超时解除串行（纯逻辑 + events 指标）。"""
 import os
 import sys
 import time
@@ -6,10 +5,10 @@ import time
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
-import pytest  # noqa: E402
+import pytest
 
-from src.domains.runtime.engine import serial_pr_guard as g  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.runtime.engine import serial_pr_guard as g
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:org/serial6274"
 RK_OTHER = "gitcode:org/serial6274-other"
@@ -68,9 +67,9 @@ def test_config_defaults_and_env(monkeypatch):
 def test_evaluate_blocks_open_pr_over_threshold():
     now = time.time()
     lifecycle = [
-        (RK, "101", "opened", now - 5 * 3600),   # 5h open → blocked
-        (RK, "102", "opened", now - 1 * 3600),   # 1h open → not blocked
-        (RK, "103", "merged", now - 6 * 3600),   # merged → not blocked
+        (RK, "101", "opened", now - 5 * 3600),
+        (RK, "102", "opened", now - 1 * 3600),
+        (RK, "103", "merged", now - 6 * 3600),
         (RK_OTHER, "201", "closed", now - 8 * 3600),
     ]
     out = g.evaluate_serial_pr_blocks(lifecycle, now, 4 * 3600, release_enabled=False)
@@ -78,7 +77,6 @@ def test_evaluate_blocks_open_pr_over_threshold():
     assert out[RK]["pr_numbers"] == [101]
     assert out[RK]["oldest_pr"] == 101
     assert out[RK]["max_age_hours"] == pytest.approx(5.0)
-    # 其它仓库即使阻塞 0 也出现在结果中（供告警 resolved 收口）
     assert out[RK_OTHER]["serial_pr_blocked"] == 0
 
 
@@ -105,7 +103,6 @@ def test_metrics_from_events(monkeypatch):
     assert out[RK]["pr_numbers"] == [101]
     assert out[RK]["oldest_pr"] == 101
 
-    # 超时解除串行开启 → 不再判阻塞（指标归 0）
     monkeypatch.setenv("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT", "1")
     out2 = rt.serial_pr_block_metrics()
     assert out2[RK]["serial_pr_blocked"] == 0
@@ -132,7 +129,6 @@ def _insert_coding_wait(issue_id, created_at, status="running"):
 
 
 def test_evaluate_waiting_issue_over_threshold_blocks():
-    """后序 issue 超过阈值仍未建 PR → 判为阻塞（Spec Required）。"""
     now = time.time()
     out = g.evaluate_serial_pr_blocks(
         [], now, 4 * 3600, release_enabled=False,
@@ -145,7 +141,6 @@ def test_evaluate_waiting_issue_over_threshold_blocks():
 
 
 def test_waiting_issue_not_double_counted_when_pr_blocked():
-    """同一 issue 既有超阈值 PR 又有等待派发 → 只计一次（避免告警虚高）。"""
     now = time.time()
     out = g.evaluate_serial_pr_blocks(
         [(RK, "101", "opened", now - 5 * 3600, "#901")],
@@ -156,7 +151,6 @@ def test_waiting_issue_not_double_counted_when_pr_blocked():
 
 
 def test_metrics_waiting_issue_without_pr(monkeypatch):
-    """events 中 coding 派发超过阈值仍无 PR → issue_no_pr 阻塞明细含 issue 号。"""
     from src.domains.runtime import public as rt
     monkeypatch.delenv("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT", raising=False)
     _insert_coding_wait("#901", _iso(time.time() - 5 * 3600))

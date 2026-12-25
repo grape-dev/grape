@@ -1,12 +1,3 @@
-"""Issue #7746：巡检回收覆盖 issues/<issue>/pr-<pr>/<agent> 工位。
-
-用真实本地 git worktree 验证：
-- 超 TTL 且干净的过期 PR 工位可回收，空壳目录同步清理；
-- 逐 PR 判定：活跃 PR 工位保留，同 Issue 其它过期 PR 工位仍可回收；
-- 租约有效、脏工作区、独有提交、归属不明、状态不可确认均保留；
-- 无标记旧克隆/手工目录零误删。
-路径断言全部使用 os.path/pathlib 组合，不依赖 POSIX 分隔符（Windows 兼容）。
-"""
 from __future__ import annotations
 
 import json
@@ -124,7 +115,6 @@ def test_patrol_keeps_risky_pr_workspaces(git_src, tmp_path):
     os.remove(os.path.join(unmarked, repogit.WORKSPACE_MARKER))
     _old(unmarked)
 
-    # 老标记缺失 pr_number 字段：无法确认 PR 归属 → 保守保留，不误删
     legacy = _wt("83")
     with open(os.path.join(legacy, repogit.WORKSPACE_MARKER),
               encoding="utf-8") as f:
@@ -184,7 +174,6 @@ def test_patrol_keeps_pr_with_unconfirmable_ownership_or_state(git_src):
 
 
 def test_patrol_marker_and_disposal_carry_pr_dimension(git_src, monkeypatch):
-    """标记写 pr_number；处置留痕的 payload 与幂等键都带 PR 维度。"""
     captured = []
     monkeypatch.setattr(
         "src.domains.runtime.engine.stall_observe.record_disposal_timeline",
@@ -209,5 +198,4 @@ def test_patrol_marker_and_disposal_carry_pr_dimension(git_src, monkeypatch):
     assert any(":pr-81:" in k for k in keys), keys
     payloads = [c.get("extra") or {} for c in captured]
     assert any(p.get("pr_number") == "81" for p in payloads), payloads
-    # issue 级工位（无 PR）不写 pr 维度键段
     assert any(":pr-" not in k and "workspace_reclaim" in k for k in keys), keys

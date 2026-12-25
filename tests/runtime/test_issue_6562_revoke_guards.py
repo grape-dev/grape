@@ -1,8 +1,3 @@
-"""Issue #6562 QA O-1/O-2：撤销标记与续期取数口径（真表）。
-
-- revoke 打 revoked_at + 缩短 expires_at；续期只延长未撤销行（不被复活）；
-- 续期候选由运行集合驱动，已结束会话的 token 不再占窗口。
-"""
 from __future__ import annotations
 
 import time
@@ -31,7 +26,7 @@ def tok(monkeypatch):
             from src.domains.mgmt.migrations.session_token_revoked_at import (
                 add_session_token_revoked_at as _migrate)
             _migrate()
-        except Exception as _e:  # noqa: BLE001
+        except Exception as _e:
             pytest.fail(f"session_api_tokens 缺 revoked_at 且迁移 202612130001 失败: {_e}")
         if not _schema_ok():
             pytest.fail("session_api_tokens 缺 revoked_at（迁移后仍未收敛）")
@@ -63,7 +58,6 @@ def test_revoke_marks_then_extend_cannot_resurrect(tok):
     assert int(revoked_at) > 0, "revoke 必须打显式撤销标记"
     assert int(expires_at) <= int(time.time()) + 600, "宽限期应已缩短到期时间"
 
-    # 滑动续期不得把它推回 now+TTL
     assert at.extend_session_token(key, ttl=3600) == 0
     with db_lock:
         exp2 = db.cursor().execute(
@@ -73,7 +67,6 @@ def test_revoke_marks_then_extend_cannot_resurrect(tok):
 
 
 def _mem_session_api_tokens(unique_key: bool = False):
-    """内存库 + 交给 mgmt public 用的 cursor/tx 上下文管理器（CS1-03：只写一份脚手架）。"""
     import sqlite3
     from contextlib import contextmanager
 
@@ -109,7 +102,6 @@ def _mem_session_api_tokens(unique_key: bool = False):
 
 
 def test_rotate_marks_old_rows_and_sweep_cannot_revive_them():
-    """QA F1：轮换只缩短 expires_at 时，续期会把旧值推回未来；必须同时打 revoked_at。"""
     from src.domains.mgmt import public as pub
     import unittest.mock as um
 
@@ -124,7 +116,6 @@ def test_rotate_marks_old_rows_and_sweep_cannot_revive_them():
             "WHERE session_key='k1' ORDER BY id").fetchall()
         assert rows[0][2] == now and rows[1][2] == now, rows
         assert rows[2][0] == "sha-new" and rows[2][2] == 0, rows
-        # 续期不得复活任何已作废行，只延长新行
         n = pub.session_token_extend_active("k1", now + 30000, now=now)
         assert n == 1
         after = dict(conn.execute(
@@ -137,7 +128,6 @@ def test_rotate_marks_old_rows_and_sweep_cannot_revive_them():
 
 
 def test_unique_key_downgrade_resets_revoked_at_then_renewable():
-    """QA 规则外 F-1：撤销量后再签发同 key，唯一键降级覆盖必须把 revoked_at 归零。"""
     from src.domains.mgmt import public as pub
     import unittest.mock as um
 
@@ -147,7 +137,6 @@ def test_unique_key_downgrade_resets_revoked_at_then_renewable():
         pub.session_token_insert("k2", "r", "a", "0", "sha-1", now + 600)
         pub.session_token_mark_revoked("k2", now)
         pub.session_token_set_expiry("k2", now + 180)
-        # 同 key 再签发：撞唯一键 → 降级覆盖
         pub.session_token_rotate("k2", "r", "a", "0", "sha-2", now + 21600, now)
         row = conn.execute(
             "SELECT token_sha256, revoked_at, expires_at FROM session_api_tokens "
@@ -170,7 +159,6 @@ def test_extend_active_skips_revoked_rows(tok):
 
 
 def test_sweep_ignores_finished_sessions_even_if_they_expire_first(monkeypatch, tok):
-    """已结束但未 purge 的令牌不能占住续期窗口（QA O-2 的原故障形态）。"""
     key, now = tok
 
     class _Cur:
@@ -178,7 +166,7 @@ def test_sweep_ignores_finished_sessions_even_if_they_expire_first(monkeypatch, 
             return self
 
         def fetchall(self):
-            return [(key,)]  # 唯一运行中的会话
+            return [(key,)]
 
     class _DB:
         def cursor(self): return _Cur()
@@ -186,7 +174,6 @@ def test_sweep_ignores_finished_sessions_even_if_they_expire_first(monkeypatch, 
         def __exit__(self, *a): return False
 
     monkeypatch.setattr(ees, "runtime_agent_tasks_write", lambda **kw: _DB())
-    # 让本会话 token 落在窗口内
     with db_lock:
         db.cursor().execute(
             "UPDATE session_api_tokens SET expires_at=? WHERE session_key=?",
@@ -200,7 +187,6 @@ def test_sweep_ignores_finished_sessions_even_if_they_expire_first(monkeypatch, 
     assert res["extended"] == 1
 
 def test_sweep_limit_one_does_not_pick_earlier_finished_token(monkeypatch, tok):
-    """R-2：旧实现按全局 expires_at 取 limit=1 会先拿结束会话，运行中的 key 被饿死。"""
     key, now = tok
     ended = "t6562x-" + uuid.uuid4().hex[:8]
     with db_lock:
@@ -218,7 +204,7 @@ def test_sweep_limit_one_does_not_pick_earlier_finished_token(monkeypatch, tok):
             return self
 
         def fetchall(self):
-            return [(key,)]  # ended 不在 running/dispatched
+            return [(key,)]
 
     class _DB:
         def cursor(self): return _Cur()

@@ -1,17 +1,3 @@
-"""Issue #3201：接管 active 期间统一拦截自动派发。
-
-覆盖：
-- webhook / pipeline 入队（_enqueue_pipeline_task）不建 task，事件置 skipped_takeover；
-- direct 派发（_create_direct_task）同样被守门；
-- 手动重派（redispatch_event，含 local_only）同样被守门，接管结束后正常；
-- autopilot 派发同样被守门（execution 置 skipped），接管结束后正常；
-- A2A direct/remote 派发返回 skipped 且不启动 agent，队列 drain 不把 skipped 判成失败；
-- token 过期按不活跃处理（自愈），不永久冻结 issue；
-- 同仓其他 issue 不受影响；
-- A2A 入口返回 409 already_taken_over；
-- 状态聚合跳过 skipped_takeover，active 接管节点锁定 running；
-- finish 先关会话再派发，并回传本次已忽略条数。
-"""
 import time
 from unittest.mock import MagicMock
 
@@ -162,12 +148,6 @@ def test_expired_takeover_is_inactive_and_self_heals():
 
 
 def test_expired_takeover_in_repo_self_heals_and_does_not_block_autopilot():
-    """R2 自愈：仓储级守门遇过期 active 会话必须真转 expired，且不再拦截自动派发。
-
-    回归点（PR #1676 第 6 轮复审）：active_takeover_in_repo 的自愈 UPDATE 占位符 4 个、
-    绑定参数只有 3 个（缺 repo_key），sqlite3 每次抛 ProgrammingError 被 except 吞掉，
-    自愈永不生效（过期会话仍为 active，仓储级守门持续冻结 autopilot）。
-    """
     from src.domains.runtime.engine import takeover as svc
     from src.domains.runtime.engine import scheduler as sch
 
@@ -292,12 +272,6 @@ def test_finish_returns_skipped_count_and_closes_before_dispatch(monkeypatch):
 
 
 def test_run_pipeline_engine_unavailable_under_takeover_marks_skipped(monkeypatch):
-    """审查修复：守门必须在引擎可用性判定之前。
-
-    引擎不可用的早退分支原会 `_create_failed_task` + `_fail_event`，把接管期间
-    本应跳过的事件落成 failed 并留下 failed task 快照；守门前移后应统一落
-    skipped_takeover 且不建任何 task。
-    """
     import json
 
     from src.domains.runtime.pipeline import event_pipeline as ep
@@ -314,7 +288,6 @@ def test_run_pipeline_engine_unavailable_under_takeover_marks_skipped(monkeypatc
 
     _seed_takeover(770020, agent="issue", session_id="tkos_3201_run")
 
-    # 模拟引擎全部不可用：若守门仍只在建 task 出口，会走 failed 分支。
     monkeypatch.setattr(
         "src.domains.runtime.engine.engine_select.pick_engine",
         lambda *a, **k: None,
@@ -346,7 +319,6 @@ def test_run_pipeline_engine_unavailable_under_takeover_marks_skipped(monkeypatc
 
 
 def test_skipped_dispatch_count_stops_at_next_takeover():
-    """审查修复：已结束会话的忽略计数必须冻结在下一次接管边界，不被累加。"""
     from src.domains.runtime.engine import takeover as svc
 
     first_seq = 770100
@@ -357,7 +329,6 @@ def test_skipped_dispatch_count_stops_at_next_takeover():
     assert svc.skipped_dispatch_count(first_sess) == 2
     assert svc.skipped_dispatch_counts([first_sess]) == [2]
 
-    # 同一 Issue 的后续接管产生新的 skipped 事件，不得累加到上一会话。
     _seed_takeover(first_seq + 10, session_id="tkos_3201_b")
     _seed_event(first_seq + 11, status="skipped_takeover")
     _seed_event(first_seq + 12, status="skipped_takeover")
@@ -368,11 +339,9 @@ def test_skipped_dispatch_count_stops_at_next_takeover():
     assert svc.skipped_dispatch_counts([first_sess, second_sess]) == [2, 2]
 
 
-# ===== R1：手动重派（redispatch_event）统一守门 =====
 
 
 def test_redispatch_blocked_under_active_takeover(monkeypatch):
-    """R1：接管 active 期间重派（含 local_only）→ 409，agent_tasks 零新增。"""
     from fastapi import HTTPException
 
     from src.api import deps as _deps
@@ -397,12 +366,10 @@ def test_redispatch_blocked_under_active_takeover(monkeypatch):
         assert ei.value.status_code == 409, ei.value.detail
         assert "already_taken_over" in str(ei.value.detail)
         assert _task_count(seq) == 0
-    # 事件状态不改写（重派被拦截不落任何派发态）
     assert _event_status(seq) == "failed"
 
 
 def test_redispatch_allowed_after_takeover_closed(monkeypatch):
-    """R1 对照组：接管已结束 → 同一重派正常推进（证明不是一刀切拦截）。"""
     from src.api import deps as _deps
     from src.domains.runtime import event_store as est
     from src.domains.mgmt.user import db as udb
@@ -430,15 +397,9 @@ def test_redispatch_allowed_after_takeover_closed(monkeypatch):
     _requeue.assert_called_once_with("t_770201")
 
 
-# ===== R2：autopilot 派发统一守门 =====
 
 
 def test_autopilot_dispatch_skips_under_active_takeover():
-    """R2：接管 active 期间 autopilot 不建 task，execution 置 skipped。
-
-    用真实 Issue 接管会话（#3201）触发：autopilot 无 issue 维度，守门按仓库判定，
-    不能再用合成键 #autopilot-x 自证。
-    """
     from src.domains.runtime.engine import scheduler as sch
 
     exec_id = 770400
@@ -467,7 +428,6 @@ def test_autopilot_dispatch_skips_under_active_takeover():
 
 
 def test_autopilot_dispatch_allowed_after_takeover_closed(monkeypatch):
-    """R2 对照组：接管已结束 → autopilot 正常入队（证明不是一刀切）。"""
     from src.api import session_store as sst
     from src.domains.runtime.engine import scheduler as sch
     from src.domains.runtime.engine import service as svc
@@ -503,14 +463,13 @@ def test_autopilot_dispatch_allowed_after_takeover_closed(monkeypatch):
 
 
 def test_execute_task_stops_on_skipped_without_retry(monkeypatch):
-    """R2：skipped 是守门终止态，不得进入重试循环（不新建 execution）。"""
     import asyncio
 
     from src.domains.runtime.engine import scheduler as sch
 
     created: list[int] = []
 
-    def _create_execution(task_id, agent_type, params_json=""):  # 上游新增 params_json 形参
+    def _create_execution(task_id, agent_type, params_json=""):
         exec_id = 770500 + len(created)
         created.append(exec_id)
         with db_lock:
@@ -546,7 +505,6 @@ def test_execute_task_stops_on_skipped_without_retry(monkeypatch):
         assert c.fetchone()[0] == "skipped"
 
 
-# ===== R3：A2A direct / remote / 队列 drain 统一守门 =====
 
 
 def _patch_a2a_legacy(monkeypatch, kind):
@@ -563,7 +521,6 @@ def _patch_a2a_legacy(monkeypatch, kind):
 
 
 def test_a2a_direct_skips_and_does_not_start_agent_under_takeover(monkeypatch):
-    """R3：direct 分支守门命中后必须不调用 start_direct_agent。"""
     from src.domains.runtime import a2a_dispatch as ad
 
     seq = 770300
@@ -586,7 +543,6 @@ def test_a2a_direct_skips_and_does_not_start_agent_under_takeover(monkeypatch):
 
 
 def test_a2a_remote_returns_skipped_under_takeover(monkeypatch):
-    """R3：remote/广播分支入队被守门 → 返回非 ok（skipped），不建 task。"""
     from src.domains.runtime import a2a_dispatch as ad
 
     seq = 770301
@@ -606,7 +562,6 @@ def test_a2a_remote_returns_skipped_under_takeover(monkeypatch):
 
 
 def test_a2a_queue_drain_skips_without_failing_event(monkeypatch):
-    """R3：队列已有 A2A 事件 → drain 后零 task、事件不被判 failed、不起 agent。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
 
     qseq = 770302

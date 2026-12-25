@@ -1,4 +1,3 @@
-"""RuntimeService 任务队列测试（见 acceptance-plan M1-R1~R7 / concurrency CC-3）"""
 import json, threading
 import pytest
 
@@ -45,8 +44,6 @@ class TestEnqueue:
 
         seen = []
 
-        # Issue #3963：调用点改为「预算对齐 TTL」的排队语义（wait_seconds/jitter），
-        # 仍以 False 模拟预算耗尽 → 结构化 busy 异常（RuntimeError 子类，旧捕获兼容）。
         def _busy(key, ttl=30, attempts=20, interval=0.05, wait_seconds=None, jitter_ratio=0.0):
             seen.append((key, ttl, wait_seconds, jitter_ratio))
             return False
@@ -62,7 +59,6 @@ class TestEnqueue:
     def test_packs_skill_files(self):
         import os
         from src.kernel.config import SKILLS_DIR
-        # 直接指定 skill_path，不依赖 skill 表（避免全量测试顺序污染）
         tid = service.enqueue_task(
             agent_session_id="sess-1", runtime_id=1, prompt="p", event_seq=1,
             issue_id="#5", repo_key="test/repo", agent_type="issue",
@@ -83,12 +79,10 @@ class TestClaim:
         assert got and got["id"] == a
         got2 = service.claim(1)
         assert got2 is None, "同 runtime 无更多 queued"
-        # runtime 2 的任务不受影响
         got3 = service.claim(2)
         assert got3 and got3["id"] == b
 
     def test_claim_serial_slot_d9(self):
-        """同 agent_session_id 已有 dispatched → 不 claim（严格串行）"""
         _enqueue(session_id="s1", runtime_id=1, seq=1)
         _enqueue(session_id="s1", runtime_id=1, seq=2)
         first = service.claim(1)
@@ -97,7 +91,6 @@ class TestClaim:
         assert second is None, "同 session 已有活跃 task，不得 claim（D9）"
 
     def test_claim_serial_by_issue_session(self):
-        """同 issue_session_id 严格串行（M2，见 multi-issue-isolation-design.md §3.3）"""
         isess = "isess-1"
         _enqueue(session_id="s1", runtime_id=1, seq=1, issue_session_id=isess)
         _enqueue(session_id="s1", runtime_id=1, seq=2, issue_session_id=isess)
@@ -107,7 +100,6 @@ class TestClaim:
         assert second is None, "同 Issue 已有活跃 task，不得并行（串行槽）"
 
     def test_claim_parallel_across_issues(self):
-        """不同 issue_session_id 可并行（M2 核心：跨 Issue 不互相阻塞）"""
         a = _enqueue(session_id="s1", runtime_id=1, seq=1, issue_session_id="isess-A", issue_id="#5")
         b = _enqueue(session_id="s1", runtime_id=1, seq=2, issue_session_id="isess-B", issue_id="#6")
         got_a = service.claim(1)
@@ -116,7 +108,6 @@ class TestClaim:
         assert {got_a["id"], got_b["id"]} == {a, b}
 
     def test_claim_fallback_to_agent_session(self):
-        """issue_session_id 为空（旧任务/#0）→ 回退按 agent_session_id 串行"""
         _enqueue(session_id="s1", runtime_id=1, seq=1, issue_id="#0")
         _enqueue(session_id="s1", runtime_id=1, seq=2, issue_id="#0")
         first = service.claim(1)
@@ -125,7 +116,6 @@ class TestClaim:
         assert second is None, "无 issue_session_id 时按 agent_session_id 串行（现状语义）"
 
     def test_complete_updates_issue_session(self):
-        """complete 后新会话续接指针回写 Issue 级会话"""
         from src.api.session_store import get_or_create_issue_session, get_issue_session
         isess = get_or_create_issue_session("gitcode:test/repo", "issue", "#5")
         _enqueue(session_id="s1", runtime_id=1, seq=1, issue_session_id=isess["id"], issue_id="#5")
@@ -143,7 +133,6 @@ class TestClaim:
         assert second["event_seq"] == 2
 
     def test_atomic_claim_concurrent(self):
-        """并发抢单：同一任务仅一个 worker 能 claim 成功（CC-3）"""
         tid = _enqueue(session_id="s1", runtime_id=1, seq=1)
         results = []
         lock = threading.Lock()
@@ -191,10 +180,8 @@ class TestTerminal:
 
 
 class TestBusinessFailureDetection:
-    """业务失败检测：进程 exit_code=0 但业务实际失败 → 覆盖为 failed"""
 
     def test_sre_deploy_failure_detected(self):
-        """SRE 结论含'部署中止/失败'→ exit_code 覆盖为 1, status=failed"""
         from src.domains.runtime.event_store import parse_agent_output_json
         text = ('由于华为云账号未完成实名认证，无法购买ECS实例（Ecs.0707）。部署无法继续。\n'
                 '```json\n{"conclusion":"部署中止，账号未实名认证","next_step":"请完成实名认证后重新部署"}\n```')
@@ -202,14 +189,12 @@ class TestBusinessFailureDetection:
         assert service._detect_business_failure("sre", output, text) is True
 
     def test_sre_deploy_success_not_flagged(self):
-        """SRE 结论含'部署成功'→ 不触发失败检测"""
         from src.domains.runtime.event_store import parse_agent_output_json
         text = '```json\n{"conclusion":"ECS创建成功，应用已部署","next_step":"访问 http://1.2.3.4 验证"}\n```'
         output = parse_agent_output_json(text)
         assert service._detect_business_failure("sre", output, text) is False
 
     def test_non_sre_not_checked(self):
-        """非 SRE agent（issue/coding/qa）→ 不检测，返回 False"""
         from src.domains.runtime.event_store import parse_agent_output_json
         text = '```json\n{"conclusion":"部署失败，无法继续"}\n```'
         output = parse_agent_output_json(text)
@@ -217,8 +202,6 @@ class TestBusinessFailureDetection:
         assert service._detect_business_failure("coding", output, text) is False
 
     def test_negation_context_not_flagged_10914(self):
-        """内部误判案例回归：结论"部署验证通过…唯一失败用例为基线既有失败（非本 PR 引入）"
-        → 否定语境不得被长距正则误判为业务失败"""
         from src.domains.runtime.event_store import parse_agent_output_json
         text = ('部署验证通过：20 passed，2 failed\n'
                 '```json\n{"conclusion":"部署验证通过：唯一失败用例为基线既有失败（非本 PR 引入）",'
@@ -228,7 +211,6 @@ class TestBusinessFailureDetection:
             "否定语境（部署验证通过+基线既有失败）不应判为业务失败"
 
     def test_conclusion_only_scope_next_step_ignored(self):
-        """方案C作用域：只扫 conclusion；next_step/issue_summary 含失败词不参与判定"""
         from src.domains.runtime.event_store import parse_agent_output_json
         text = ('```json\n{"conclusion":"部署成功，服务可访问",'
                 '"next_step":"关注后续构建，历史上有一次部署失败记录",'
@@ -238,12 +220,10 @@ class TestBusinessFailureDetection:
             "next_step/issue_summary 中的失败词不应触发（conclusion 为成功）"
 
     def test_no_structured_output_no_detection(self):
-        """方案C作用域：无结构化输出 → 不降级扫 result_text，不判定"""
         assert service._detect_business_failure("sre", None, "部署失败，无法继续") is False
         assert service._detect_business_failure("sre", {}, "部署失败，无法继续") is False
 
     def test_conclusion_failure_still_detected_short_window(self):
-        """收紧后正斜例：conclusion 内真失败表述仍须命中"""
         from src.domains.runtime.event_store import parse_agent_output_json
         cases = [
             '{"conclusion":"部署失败，无法继续"}',
@@ -257,8 +237,6 @@ class TestBusinessFailureDetection:
                 f"真失败表述仍应命中: {js}"
 
     def test_complete_task_overrides_exit_code_on_business_failure(self):
-        """complete_task 收到 exit_code=0 但业务失败 → task status=failed"""
-        # enqueue SRE 任务
         tid = service.enqueue_task(
             agent_session_id="s1", runtime_id=1, prompt="p",
             event_seq=99, issue_id="#1", repo_key="gitcode:test/repo",
@@ -273,7 +251,6 @@ class TestBusinessFailureDetection:
         assert t["exit_code"] != 0, f"exit_code 应被覆盖为非0, got {t['exit_code']}"
 
     def test_complete_task_keeps_success_on_real_success(self):
-        """complete_task 收到 exit_code=0 且业务成功 → task status=completed"""
         tid = service.enqueue_task(
             agent_session_id="s1", runtime_id=1, prompt="p",
             event_seq=98, issue_id="#1", repo_key="gitcode:test/repo",
@@ -288,7 +265,6 @@ class TestBusinessFailureDetection:
 
 
 class TestWaitTaskTerminal:
-    """wait_task_terminal：入队 + 轮询终态（IM/web 队列路径的回报助手，见 multi-runtime-instance-design 配套）"""
 
     def test_wait_returns_terminal_dict(self):
         import asyncio
@@ -301,12 +277,11 @@ class TestWaitTaskTerminal:
 
     def test_wait_times_out_on_queued(self):
         import asyncio
-        tid = _enqueue(seq=1)  # 保持 queued，无人 claim
+        tid = _enqueue(seq=1)
         with pytest.raises(TimeoutError):
             asyncio.run(service.wait_task_terminal(tid, timeout=0.2, poll_interval=0.05))
 
     def test_wait_polls_until_terminal(self):
-        """任务稍后完成：应轮询直到终态（而非只查一次）"""
         import asyncio, threading, time
         tid = _enqueue(seq=1)
 
@@ -334,7 +309,6 @@ class TestWaitTaskTerminal:
 
 
 class TestMultiInstanceRouting:
-    """R2/R3：多实例路由（S2 健康实例选择）与实例级隔离队列（multi-runtime-instance-design §4）"""
 
     @staticmethod
     def _seed_runtimes(rows):
@@ -382,7 +356,6 @@ class TestMultiInstanceRouting:
         assert rid is not None
 
     def test_claim_isolation_per_instance(self):
-        """R3：任务绑实例 A → 仅 A 能 claim，实例 B 的 claim 拿不到（跨实例隔离队列）"""
         self._seed_runtimes([
             {"credential_id": 1, "name": "opencode", "status": "online", "last_seen_at": "2026-08-09T00:00:00+00:00"},
             {"credential_id": 2, "name": "opencode", "status": "online", "last_seen_at": "2026-08-09T00:00:00+00:00"},

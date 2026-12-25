@@ -15,7 +15,7 @@ class RenderedCard:
 
 class CardRenderer:
 
-    def render(self, card: Card) -> RenderedCard:  # pragma: no cover - 接口
+    def render(self, card: Card) -> RenderedCard:
         raise NotImplementedError
 
 

@@ -1,12 +1,3 @@
-"""Issue #3054 遗留闭环：provider 私有邮箱归一 + 建号失败回滚不占坑。
-
-覆盖两条 user-facing 缺口（v1 只修了 status=4 死锁，邮箱这层没动）：
-
-1. **私有邮箱不落库**：gitee/gitcode/github 的 noreply 邮箱不可收信，若按真实邮箱
-   入库会占 email 唯一键、且让登录推进「注册新账号 / 关联已有账号」二选一页；
-2. **建号失败回滚释放凭据**：rolled-back 账号原先走注销冷静期（status=3）保留
-   email/username 30 天，同一邮箱/用户名对所有人不可用，重登还会撞唯一键。
-"""
 import pytest
 
 from src.domains.mgmt.auth.grape_account_db import (
@@ -38,7 +29,6 @@ def _clean():
 
 
 class TestProviderEmailPolicy:
-    """归一判据：私有邮箱 → 不落库、不参与冲突。"""
 
     @pytest.mark.parametrize("email", [
         "12345+user@users.noreply.github.com",
@@ -61,11 +51,6 @@ class TestProviderEmailPolicy:
     @pytest.mark.parametrize("raw", ["未公开邮箱", "not-an-email", "a@b", " x y@z.com ", "@x.com",
                                      "未 公开@邮箱.com"])
     def test_non_email_shape_is_placeholder(self, raw):
-        """gitee 私密邮箱下发的是字面串（无 @ 或不成形态）→ 不得入库、不得参与冲突。
-
-        实锤：ProviderEmailPolicy.for_storage('未公开邮箱') 历史上返回
-        ('未公开邮箱', 0)，于是占 email 唯一键并在下次登录撞 email_conflict。
-        """
         assert ProviderEmailPolicy.is_private(raw) is True
         assert ProviderEmailPolicy.for_storage(raw) == (None, 1)
         assert ProviderEmailPolicy.is_conflict_eligible(raw) is False
@@ -76,7 +61,6 @@ class TestProviderEmailPolicy:
 
 
 class TestPrivateEmailNotStored:
-    """建号路径必须走归一：私有邮箱不入 email 列，也不占唯一键。"""
 
     def test_noreply_email_becomes_placeholder_account(self):
         acc = create_grape_account_oauth(
@@ -93,11 +77,10 @@ class TestPrivateEmailNotStored:
         b = create_grape_account_oauth(
             username=f"{TAG}_p3", email="same@noreply.gitee.com", provider="gitee")
         assert isinstance(a, dict), a
-        assert isinstance(b, dict), b   # 私有邮箱不落库 → 不会 email_conflict
+        assert isinstance(b, dict), b
 
 
 class TestFailedSignupRollback:
-    """回滚释放 email/username（与用户主动注销的冷静期语义分开）。"""
 
     def test_rollback_releases_email_and_username(self):
         email = f"{TAG}_real@example.com"
@@ -115,7 +98,6 @@ class TestFailedSignupRollback:
         assert str(row["username"]).startswith(uname[:32])
         assert "_void_" in str(row["username"])
 
-        # 邮箱已释放 → 同一邮箱可被新账号使用（不再 30 天占坑）
         again = create_grape_account_oauth(
             username=f"{TAG}_rb2", email=email, provider=PROVIDER)
         assert isinstance(again, dict), again
@@ -138,11 +120,6 @@ class TestFailedSignupRollback:
         assert int(status) == 0 and not token
 
 class TestDeactivationReleasesIdentityKeys:
-    """Issue #3054 遗留：用户主动注销也必须释放 UNIQUE(provider, external_id)。
-
-    原实现只置 status=0，external_id 原样保留 → 该第三方账号在 30 天冷静期内对所有
-    人不可绑（撞唯一键）。定稿口径与解绑一致：旧值进墓碑，external_id 改 void:<行 id>。
-    """
 
     def test_soft_delete_releases_key_and_writes_tombstone(self):
         from src.domains.mgmt.auth.auth_guards import AccountDeactivationCascade
@@ -162,10 +139,9 @@ class TestDeactivationReleasesIdentityKeys:
                 "FROM external_identities WHERE grape_user_id=?", (acc["id"],)).fetchone()
         assert row is not None
         assert int(row[0]) == 0
-        assert str(row[1]).startswith("unbound:")   # 与解绑同口径的行级占位前缀
-        assert ext in str(row[2])            # 墓碑留下"谁用过这个平台账号"
+        assert str(row[1]).startswith("unbound:")
+        assert ext in str(row[2])
 
-        # 唯一键已释放 → 另一个人可以立刻绑定同一个第三方账号
         other = create_grape_account_oauth(
             username=f"{TAG}_deact2", email=f"{TAG}_deact2@example.com", provider=PROVIDER)
         assert isinstance(other, dict), other

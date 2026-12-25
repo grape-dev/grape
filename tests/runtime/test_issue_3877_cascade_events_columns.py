@@ -1,22 +1,3 @@
-"""Issue #3877 回归：级联终态收敛在「缺 cascade 五列」时不得整条失败。
-
-背景
-----
-三库拓扑下存量 runtime 库的 ``events`` 缺 ``cascade_reason`` / ``report_missing`` /
-``triggered_by`` / ``cascade_task_status`` / ``cascade_prev_event_status``：
-``_cascade_event_terminal_impl`` 原来的 UPDATE 把五列写在 SET 里 → 每条 1054 →
-事件终态不收敛、``event_active_guard`` 释放（写在 UPDATE 之后同一 try）被跳过 → 只能等
-TTL 30min；异常被外层吞成 WARNING（72 小时 54 次）。
-
-覆盖
-----
-1. 正常路径（三库拓扑的 runtime 库形态）：五列写入 + 守卫即时删除；
-2. 真缺列（库内事件表物理上没有五列）：降级为「只写存在列」，终态照常收敛、无 1054、守卫仍删；
-3. 列缓存漂移（UPDATE 报 1054）：失效重探列集后重写一次，不把整次收敛判失败；
-4. UPDATE 失败（非缺列）：守卫仍在 ``finally`` 释放，且失败留结构化日志 + 指标；
-5. 指标通道：failed/degraded 计数器可按 reason/stage/missing 聚合；
-6. 存量补偿入口 ``reconverge_terminal_gaps``：任务已终态 + 事件仍活跃 → 幂等重跑收敛。
-"""
 from datetime import datetime, timezone
 
 import pytest
@@ -89,7 +70,6 @@ def _claim_guard(seq, issue_id="#3877"):
 
 
 class _ShimDb:
-    """把 service 的 runtime 域句柄指向测试库（模拟 runtime 库）。"""
 
     def __init__(self, conn):
         self._conn = conn
@@ -106,7 +86,6 @@ class _ShimDb:
 
 @pytest.fixture
 def bare_events_db(monkeypatch):
-    """runtime 库形态的 events 表：**物理上没有** cascade 五列（存量库事故现场）。"""
     import sqlite3
     conn = sqlite3.connect(":memory:")
     conn.execute(
@@ -135,7 +114,6 @@ def bare_events_db(monkeypatch):
 
 
 def test_converge_writes_cascade_columns_and_releases_guard():
-    """① 正常路径：五列写入成功 + 守卫即时删除（三库拓扑 runtime 库验收口径）。"""
     _insert_event(38771)
     _insert_task("task-3877-a", 38771, status="running")
     _claim_guard(38771)
@@ -153,7 +131,6 @@ def test_converge_writes_cascade_columns_and_releases_guard():
 
 
 def test_missing_cascade_columns_degrade_to_terminal_columns(bare_events_db, caplog):
-    """② 真缺列：只写存在列 → 终态收敛、无 1054、守卫仍删除。"""
     with caplog.at_level("WARNING"):
         ok = service._cascade_event_terminal_impl(
             bare_events_db.cursor(), 38770, "failed", exit_code=1,
@@ -175,7 +152,6 @@ def test_missing_cascade_columns_degrade_to_terminal_columns(bare_events_db, cap
 
 
 def test_missing_column_1054_invalidates_cache_and_retries(monkeypatch):
-    """③ 列缓存漂移（UPDATE 报 1054）→ 失效重探列集后重写一次，不判整次失败。"""
     _insert_event(38772)
     _insert_task("task-3877-b", 38772, status="running")
     _claim_guard(38772)
@@ -192,7 +168,6 @@ def test_missing_column_1054_invalidates_cache_and_retries(monkeypatch):
     monkeypatch.setattr(service, "_table_columns", _fake_table_columns)
 
     class _FlakyCursor:
-        """首次写 cascade_reason 时抛 1054（模拟「代码认为列在、库里没有」）。"""
 
         def __init__(self, real):
             self._real = real
@@ -226,7 +201,6 @@ def test_missing_column_1054_invalidates_cache_and_retries(monkeypatch):
 
 
 def test_guard_released_when_update_fails(monkeypatch, caplog):
-    """④ 非缺列失败：守卫仍在 finally 释放，失败留结构化日志 + 指标。"""
     _insert_event(38773)
     _insert_task("task-3877-c", 38773, status="running")
     _claim_guard(38773)
@@ -248,8 +222,6 @@ def test_guard_released_when_update_fails(monkeypatch, caplog):
     after = obs.registry.get_sample_value(
         "grape_event_cascade_converge_failed_total",
         labels={"reason": "db_error", "stage": "update"}) or 0.0
-    # Issue #5166：同事务收敛失败会按 CASCADE_ATOMIC_RETRY_ATTEMPTS 重试，每次失败
-    # 都会计数（可告警）；这里断言至少 +1，而非严格等 1。
     assert after >= before + 1.0, "收敛失败必须进计数指标（可告警）"
     text = "\n".join(r.message for r in caplog.records)
     assert "_cascade_event_terminal: failed for event 38773" in text
@@ -257,7 +229,6 @@ def test_guard_released_when_update_fails(monkeypatch, caplog):
 
 
 def test_degraded_counter_groups_by_missing_columns():
-    """⑤ 降级指标按 missing 列名聚合（基数 = 五列子集）。"""
     from src.domains.insight import observability as obs
     from src.kernel import cascade_converge_metrics as cm
 
@@ -273,7 +244,6 @@ def test_degraded_counter_groups_by_missing_columns():
 
 
 def test_reconverge_terminal_gaps_is_idempotent():
-    """⑥ 存量补偿入口：任务已终态 + 事件仍活跃 → 收敛一次；再跑为 noop（可重复执行）。"""
     _insert_event(38774)
     _insert_task("task-3877-d", 38774, status="failed", exit_code=1,
                  result_text="真实结论：迁移已上线并回归通过")
@@ -286,7 +256,7 @@ def test_reconverge_terminal_gaps_is_idempotent():
     assert row[0] == "failed"
     assert row[1] == cascade.REASON_BACKFILLED, "存量补偿走 _real 回填路径"
     assert row[2] and row[3], "triggered_by / 原始任务终态必须落库"
-    assert row[1:]  # 归因字段非空
+    assert row[1:]
     assert _guard_count(38774) == 0
 
     second = service.reconverge_terminal_gaps(seqs=[38774])

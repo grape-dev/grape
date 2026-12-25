@@ -1,68 +1,3 @@
-"""迁移 010_chat_conv_partial_unique_mysql（2026-12-03，Issue #5444）——修复被
-错误放大成全列唯一的 chat 会话防重索引。
-
-背景
-----
-`src/api/db_setup.py` 的 `idx_chat_conv_repo_issue` 是**部分唯一索引**：
-
-    ON chat_conversations (user_id, repo_key, issue_number, conv_type)
-    WHERE issue_number > 0 AND repo_key != '' AND conv_type = 'task'
-
-旧版 `src/kernel/mysql_compat.py` 在 MySQL 端丢弃 WHERE 子句，把它降级成全列唯一
-索引，导致同一 user+repo 的第二条 general 会话（issue_number=0、conv_type='general'）
-撞 1062；`create_conversation` 又把 1062 当 get-or-create 兜底复用旧会话，于是
-「新建对话」永远只有一个窗口。SQLite 支持部分索引，故本地不复现。
-
-本迁移（只处理 MySQL，幂等）
-----------------------------
-1. 检测存量库上 `idx_chat_conv_repo_issue` 是否仍是旧的全列唯一索引；
-2. 若旧索引存在 → `DROP INDEX`；
-3. 补生成列 `conv_dedupe_key`：
-
-       CASE WHEN issue_number > 0 AND repo_key <> '' AND conv_type = 'task'
-            THEN CONCAT(user_id, '|', repo_key, '|', issue_number)
-            ELSE NULL END
-
-   general 会话在生成列上为 NULL，MySQL 唯一索引允许多个 NULL，天然不受约束；
-4. 在生成列上建同名唯一索引（列/索引均按 information_schema 判存在）；
-5. 建唯一索引前预检任务会话业务键重复行，有重复则显式失败（不做静默清理）。
-
-回滚（`--rollback`）
---------------------
-回滚 = 删掉生成列唯一索引 + 删生成列 + 恢复旧的 4 列全列唯一索引。
-
-⚠️ **前置条件（必读）**：回滚前必须先清理重复的 general 会话行，否则 4 列全列
-唯一索引无法创建（同一 user+repo 已存在多条 general 会话是本次修复恢复的合法形态）。
-脚本会在回滚前执行重复检测；存在重复时拒绝回滚并打印重复键，不会半途改表。
-清理口径示例（先备份，确认业务影响后再执行）：
-
-    DELETE c1 FROM chat_conversations c1
-    JOIN chat_conversations c2
-      ON c1.user_id=c2.user_id AND c1.repo_key=c2.repo_key
-     AND c1.issue_number=c2.issue_number AND c1.conv_type=c2.conv_type
-     AND c1.id > c2.id
-    WHERE c1.conv_type <> 'task';   -- 保留 id 最小的一条，删其余
-
-回滚后 MySQL 会重新约束 general 会话，「新建对话」将退回复用同一会话的旧行为，
-仅建议在紧急回退且接受该缺陷时使用。
-
-运行环境（三库拓扑必读）
-------------------------
-`chat_conversations` 在 **runtime 库**，脚本连的是 `DEVOPS_DB_*` 指的库；只给
-`GRAPE_DSN_*` 会回落本地 SQLite（脚本会显式报错，不会静默跳过）。生产执行：
-
-    DEVOPS_DB_BACKEND=mysql DEVOPS_DB_HOST=<mysql-host> DEVOPS_DB_PORT=3306 \\
-    DEVOPS_DB_USER=<runtime-db-user> DEVOPS_DB_PASSWORD=<password> \\
-    DEVOPS_DB_NAME=<runtime-db> \\
-    .venv/bin/python scripts/migrations/010_chat_conv_partial_unique_mysql.py [--apply]
-
-用法
-----
-    python3 scripts/migrations/010_chat_conv_partial_unique_mysql.py            # dry-run
-    python3 scripts/migrations/010_chat_conv_partial_unique_mysql.py --apply    # 执行
-    python3 scripts/migrations/010_chat_conv_partial_unique_mysql.py --rollback --dry-run
-    python3 scripts/migrations/010_chat_conv_partial_unique_mysql.py --rollback
-"""
 from __future__ import annotations
 
 import argparse
@@ -80,8 +15,7 @@ DEDUPE_COL = "conv_dedupe_key"
 FULL_COLS = ("user_id", "repo_key", "issue_number", "conv_type")
 LOCK_NAME = "grape_migrate_chat_conv_partial_unique_010"
 
-# 与 mysql_compat 共用同一份生成列定义，避免 DDL 漂移。
-from src.kernel.mysql_compat import (  # noqa: E402
+from src.kernel.mysql_compat import (
     CHAT_CONV_DEDUPE_COLUMN,
     CHAT_CONV_DEDUPE_COLUMN_DDL,
     CHAT_CONV_PARTIAL_UNIQUE_INDEX,
@@ -128,7 +62,6 @@ def column_exists(conn, col: str = DEDUPE_COL) -> bool:
 
 
 def duplicate_task_keys(conn, limit: int = 20) -> list:
-    """任务会话业务键（与部分唯一索引 WHERE 同口径）重复行。"""
     return _fetchall(
         conn,
         f"SELECT user_id, repo_key, issue_number, conv_type, COUNT(*) AS c "
@@ -140,7 +73,6 @@ def duplicate_task_keys(conn, limit: int = 20) -> list:
 
 
 def duplicate_full_keys(conn, limit: int = 20) -> list:
-    """4 列全列唯一键口径下的重复行（回滚前置检测）。"""
     return _fetchall(
         conn,
         f"SELECT user_id, repo_key, issue_number, conv_type, COUNT(*) AS c "
@@ -172,7 +104,7 @@ def _ensure_dedupe_index(conn) -> None:
     cols = index_columns(conn)
     if cols == [DEDUPE_COL]:
         return
-    if cols:  # 旧的全列唯一索引（或形态不符）→ 先删再建
+    if cols:
         conn.execute(f"ALTER TABLE `{TABLE}` DROP INDEX `{IDX}`")
         conn.commit()
     conn.execute(
@@ -181,7 +113,6 @@ def _ensure_dedupe_index(conn) -> None:
 
 
 def apply(conn) -> dict:
-    """执行迁移（幂等）。返回变更报告；重复任务键存在时抛 RuntimeError。"""
     if not _is_mysql(conn):
         raise RuntimeError(
             "010 只支持 MySQL：当前连接不是 MySQL（检查 DEVOPS_DB_BACKEND=mysql "
@@ -200,7 +131,6 @@ def apply(conn) -> dict:
 
 
 def rollback(conn) -> dict:
-    """回滚到旧的全列唯一索引。存在重复 general 行时拒绝执行。"""
     if not _is_mysql(conn):
         raise RuntimeError("010 回滚只支持 MySQL")
     dup = duplicate_full_keys(conn)
@@ -263,11 +193,6 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
 
-    # GET_LOCK 是连接级锁：取/放必须在同一条物理连接上。mysql_compat 对只读
-    # SELECT 自动 commit 会把池化连接立刻还池，若在池连接上持锁会导致取/放落到
-    # 不同物理连接（RELEASE 静默失败 → 锁泄漏/串连接）。故锁全程绑池外专用连接
-    # （dedicated_connection），迁移 DDL 仍走常规连接；finally 在同一物理连接
-    # 显式 RELEASE 后再 close（连接断开也会兜底释放命名锁）。
     dconn_factory = getattr(conn, "dedicated_connection", None)
     if dconn_factory is None:
         print("[010] 当前 db 不支持 dedicated_connection，无法安全持有迁移锁。",
@@ -320,7 +245,7 @@ def main(argv=None) -> int:
                 _cur = dconn.cursor()
                 _cur.execute("SELECT RELEASE_LOCK(%s)", (LOCK_NAME,))
                 _cur.fetchone()
-            except Exception:  # noqa: BLE001 - 释放失败由 close 断连兜底
+            except Exception:
                 pass
         dconn.close()
 

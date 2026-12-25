@@ -1,4 +1,3 @@
-"""Tests for config module."""
 import pytest
 import os
 import sys
@@ -11,7 +10,6 @@ os.environ["DEVOPS_DB_PATH"] = os.path.join(os.path.dirname(__file__), "..", "..
 
 class TestEventRouting:
     def _seed(self):
-        """确保测试库 agent_type 表有标准的订阅事件映射"""
         from src.kernel.session_manager import db, db_lock
         subscribe_map = {
             "vod": ["vod_signal"],
@@ -28,13 +26,11 @@ class TestEventRouting:
             db.commit()
 
     def test_default_fallback(self):
-        """未知事件类型应返回空（无匹配 Agent）"""
         from src.api.routing import get_domain_agent
         self._seed()
         assert get_domain_agent("unknown_event_type") == ""
 
     def test_known_routes(self):
-        """已知事件类型路由到正确 Agent（静态映射 + 阶段矩阵默认）"""
         from src.api.routing import get_domain_agent
         self._seed()
         assert get_domain_agent("issue_opened") == "vod"
@@ -50,14 +46,12 @@ class TestEventRouting:
         assert get_domain_agent("vod_signal") == "vod"
 
     def test_removed_events_not_in_routing(self):
-        """push / build_success 等未覆盖事件应回落到空"""
         from src.api.routing import get_domain_agent
         self._seed()
         assert get_domain_agent("push") == ""
         assert get_domain_agent("build_success") == ""
 
     def test_agent_skill_map(self):
-        """get_agent_skill_map 应返回 {event_type: agent_type} 映射"""
         from src.api.routing import get_agent_skill_map
         self._seed()
         m = get_agent_skill_map()

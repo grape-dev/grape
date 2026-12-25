@@ -1,9 +1,3 @@
-"""Grape 内置安全密钥轮换组件 + CLI 的行为测试。
-
-测试统一用临时 security.json + 固定 now，覆盖：轮换/宽限/prune、首轮基线、
-enabled/env-only 跳过、非法配置不落盘、dry-run、原子写/备份、多域、CLI 与调度器；
-以及 mode 未声明/非法保护、single_host、shared leader 锁/两阶段传播/pending 恢复。
-"""
 from __future__ import annotations
 
 import contextlib
@@ -38,7 +32,6 @@ LLM_POOL = f"b_old:{LLM_OLD_SECRET},b_cur:{LLM_CUR_SECRET}"
 
 
 class _FakeLeader:
-    """假 DB leader 锁 + 假 sleep：共享模式测试不触真实 DB、不真实等待。"""
 
     def __init__(self):
         self.acquire_result = True
@@ -69,7 +62,6 @@ class _FakeLeader:
 
 @pytest.fixture(autouse=True)
 def _isolate_reload(monkeypatch):
-    """隔离 security_config.reload 的全局副作用并记录调用次数。"""
     calls: list[int] = []
     monkeypatch.setattr(sc, "reload", lambda: calls.append(1) or {})
     for name in ("JWT_SECRET", "ADMIN_JWT_SECRET", "GRAPE_LLM_TOKEN_SECRET",
@@ -114,7 +106,6 @@ def _base_cfg(*, global_enabled=True, jwt_enabled=True, admin_enabled=True,
 
 
 def _shared_cfg(**kwargs):
-    """仅启用 jwt 的 shared 配置，隔离单域两阶段行为。"""
     kw = {"mode": "shared", "jwt_enabled": True, "admin_enabled": False,
           "llm_enabled": False, "propagation_seconds": 0}
     kw.update(kwargs)
@@ -133,7 +124,6 @@ def _read_config(path):
 
 
 def test_policy_default_grace_is_per_domain():
-    """省略宽限：jwt/admin=30 天，llm_broker=票 TTL+余量（默认 70 分钟）；显式单位仍生效。"""
     policy = rot._parse_rotation_policy({"key_rotation": {
         "enabled": True,
         "domains": {
@@ -157,7 +147,6 @@ def test_policy_default_grace_is_per_domain():
     assert explicit["domains"]["llm_broker"]["grace_seconds"] == 2 * 86400
     assert explicit["warnings"] == []
 
-    # M-01：显式 60 分钟 < 默认票 TTL（3600+300=3900s）→ 告警，但不改变显式宽限行为
     short = rot._parse_rotation_policy({"key_rotation": {
         "domains": {"llm_broker": {"grace_minutes": 60}},
     }})
@@ -212,14 +201,13 @@ def test_rotate_admin_and_llm_prefixes_and_grace_units(tmp_path):
     assert data["llm_broker"]["kid_current"] == llm_res["new_kid"]
     assert len(admin_pool[admin_res["new_kid"]]) >= 32
     assert len(llm_pool[llm_res["new_kid"]]) >= 32
-    # grace_days=30 / grace_minutes=70 各自生效
     assert data["admin_jwt"]["retire_after"]["a_cur"] == "2026-01-31T00:00:00Z"
     assert data["llm_broker"]["retire_after"]["b_cur"] == "2026-01-01T01:10:00Z"
 
 
 @pytest.mark.parametrize("existing,expected", [
-    ("2026-06-01T00:00:00Z", "2026-06-01T00:00:00Z"),   # 已有更晚宽限：保留
-    ("2026-01-10T00:00:00Z", "2026-01-31T00:00:00Z"),   # 已有更早：延长到 now+grace
+    ("2026-06-01T00:00:00Z", "2026-06-01T00:00:00Z"),
+    ("2026-01-10T00:00:00Z", "2026-01-31T00:00:00Z"),
 ])
 def test_rotate_preserves_later_retire_after(tmp_path, existing, expected):
     cfg = _base_cfg()
@@ -279,7 +267,6 @@ def test_run_due_baseline_then_rotates_at_interval_and_prunes_after_grace(tmp_pa
     assert backup.exists()
     backup_mtime = backup.stat().st_mtime_ns
 
-    # 未到期：不重写配置（mtime 不变）、不产生新备份
     mtime = path.stat().st_mtime_ns
     time.sleep(0.02)
     not_due = rot.run_due_rotations(now="2026-01-02T00:00:00Z", config_path=path)
@@ -287,7 +274,6 @@ def test_run_due_baseline_then_rotates_at_interval_and_prunes_after_grace(tmp_pa
     assert path.stat().st_mtime_ns == mtime
     assert backup.stat().st_mtime_ns == backup_mtime
 
-    # 到期：轮换，旧 current 记 retire_after，旧 key 在宽限期内保留
     first = rot.run_due_rotations(now="2026-01-31T00:00:00Z", config_path=path)
     assert first["changed"] and set(first["rotated"]) == {
         "jwt", "admin_jwt", "llm_broker"}
@@ -298,7 +284,6 @@ def test_run_due_baseline_then_rotates_at_interval_and_prunes_after_grace(tmp_pa
     assert "j_cur" in _pool(data["jwt"])
     assert "j_old" in _pool(data["jwt"])
 
-    # 再过一轮到期：j_cur 宽限已过被 prune；无 retire_after 的 j_old 保留
     later = rot.run_due_rotations(now="2026-03-03T00:00:00Z", config_path=path)
     assert later["changed"] and "jwt" in later["rotated"]
     data = _read_config(path)
@@ -313,7 +298,7 @@ def test_run_due_prunes_expired_keys_but_keeps_current(tmp_path):
     cfg["jwt"]["last_rotated_at"] = NOW
     cfg["jwt"]["retire_after"] = {
         "j_old": "2025-12-31T00:00:00Z",
-        "j_cur": "2025-12-31T00:00:00Z",  # current 即使到期也不得删除
+        "j_cur": "2025-12-31T00:00:00Z",
     }
     path = _write_config(tmp_path / "security.json", cfg)
 
@@ -326,7 +311,6 @@ def test_run_due_prunes_expired_keys_but_keeps_current(tmp_path):
     assert data["jwt"]["kid_current"] == "j_cur"
     assert "j_cur" in data["jwt"]["retire_after"]
     assert "j_old" not in data["jwt"]["retire_after"]
-    # 没有可 prune 的 key 时不再写文件
     mtime = path.stat().st_mtime_ns
     time.sleep(0.02)
     again = rot.run_due_rotations(now=NOW, config_path=path)
@@ -358,7 +342,6 @@ def test_prune_domain_keeps_current_and_is_noop_without_due_keys(tmp_path):
 
 
 def test_auto_rotation_skips_disabled_and_env_only_without_writing(tmp_path, monkeypatch):
-    # 全局关闭
     cfg = _base_cfg(global_enabled=False)
     path = _write_config(tmp_path / "global.json", cfg)
     before = path.read_bytes()
@@ -367,11 +350,9 @@ def test_auto_rotation_skips_disabled_and_env_only_without_writing(tmp_path, mon
     assert path.read_bytes() == before
     assert not (tmp_path / "global.json.bak-key-rotation").exists()
     assert not (tmp_path / "global.json.rotation.lock").exists()
-    # 手动 rotate 不受自动开关限制（显式运维动作）
     manual = rot.rotate_domain("jwt", now=NOW, config_path=path)
     assert manual["applied"] and _read_config(path)["jwt"]["kid_current"] == manual["new_kid"]
 
-    # 域关闭（其余域也关闭，确保只验证 jwt 跳过且无任何写入）
     cfg = _base_cfg(jwt_enabled=False, admin_enabled=False, llm_enabled=False)
     path = _write_config(tmp_path / "domain.json", cfg)
     before = path.read_bytes()
@@ -380,7 +361,6 @@ def test_auto_rotation_skips_disabled_and_env_only_without_writing(tmp_path, mon
     assert res["domains"]["jwt"]["skipped_reason"] == "domain_disabled"
     assert path.read_bytes() == before
 
-    # 仅 env 回退：不自动转池、不写基线
     monkeypatch.setenv("JWT_SECRET", "env-jwt-" + "i" * 33)
     cfg = _base_cfg(admin_enabled=False, llm_enabled=False)
     cfg["jwt"] = {"secret_keys": "", "kid_current": ""}
@@ -477,7 +457,7 @@ def test_atomic_write_failure_preserves_original_and_cleans_temp(tmp_path, monke
     with pytest.raises(rot.RotationError, match="写入"):
         rot.rotate_domain("jwt", now=NOW, config_path=path)
 
-    assert calls["n"] == 2          # 备份成功、目标替换失败
+    assert calls["n"] == 2
     assert path.read_bytes() == before
     assert not [p.name for p in tmp_path.iterdir() if ".tmp-" in p.name]
     backup = tmp_path / "security.json.bak-key-rotation"
@@ -536,7 +516,6 @@ def test_status_reports_states_and_never_leaks_secrets(tmp_path):
                    LLM_OLD_SECRET, LLM_CUR_SECRET):
         assert secret not in dumped
 
-    # 非法域状态以 error 呈现而非崩溃/泄露
     bad = _base_cfg()
     bad["jwt"]["kid_current"] = "ghost"
     bad_path = _write_config(tmp_path / "bad.json", bad)
@@ -566,7 +545,6 @@ def test_scheduler_is_idempotent_and_disabled_has_no_side_effects(tmp_path, monk
     assert rot.stop_rotation_scheduler() is True
     assert rot.stop_rotation_scheduler() is False
 
-    # 启用且池已配置：调度器确实驱动 run_due
     enabled_path = _write_config(tmp_path / "enabled.json", _base_cfg())
     assert rot.start_rotation_scheduler(config_path=str(enabled_path), interval_seconds=0.02) is True
     deadline = time.time() + 2.0
@@ -633,7 +611,6 @@ def test_cli_run_due_dry_run_reports_baseline(tmp_path):
     assert path.read_bytes() == before
 
 
-# ─────────────────────────── mode / shared 多实例安全 ───────────────────────────
 
 PENDING_SECRET = "p-pending-" + "p" * 30
 
@@ -672,14 +649,12 @@ def test_auto_rotation_requires_declared_mode(tmp_path, mode):
     assert status["mode_error"]
 
     if mode:
-        # 非法枚举：手动 rotate/prune 也报错且不写
         with pytest.raises(rot.RotationError, match="mode"):
             rot.rotate_domain("jwt", now=NOW, config_path=path)
         with pytest.raises(rot.RotationError, match="mode"):
             rot.prune_domain("jwt", now=NOW, config_path=path)
         assert path.read_bytes() == before
     else:
-        # 未声明 mode：手动 rotate 仍按单机原子执行
         res = rot.rotate_domain("jwt", now=NOW, config_path=path)
         assert res["applied"] and res["mode"] == ""
         assert res["staged"] is False and res["finalized"] is False
@@ -709,7 +684,6 @@ def test_cli_run_due_and_status_mode_armed(tmp_path):
     assert err["ok"] is False and "mode" in err["error"]
     assert path.read_bytes() == before
 
-    # shared：status 展示 armed / leader_lock / pending，且不触 DB、不写文件
     staged = _staged_cfg(propagation_seconds=5)
     staged_path = _write_config(tmp_path / "staged.json", staged)
     staged_before = staged_path.read_bytes()
@@ -757,7 +731,6 @@ def test_shared_leader_key_is_hash_and_ttl_covers_propagation(tmp_path):
     assert rot._leader_lock_ttl(policy) == 360
     assert rot._leader_lock_ttl(
         rot._parse_rotation_policy(_shared_cfg(propagation_seconds=0))) == 120
-    # TTL 随启用域数放大：3 域 × 300s + 60s 余量 = 960s，不能只按单域 360s。
     all_domains = rot._parse_rotation_policy(
         _base_cfg(mode="shared", propagation_seconds=300))
     assert rot._leader_lock_ttl(all_domains) == 960
@@ -780,7 +753,6 @@ def test_shared_leader_busy_or_db_error_skips_without_writing(tmp_path, _fake_le
     assert len(_fake_leader.acquire_calls) == 1
     assert _fake_leader.release_calls == []
 
-    # DB/端口不可用：不抛错、fail-safe 跳过、不写
     _fake_leader.acquire_calls.clear()
     _fake_leader.acquire_error = RuntimeError("db port unavailable")
     res2 = rot.run_due_rotations(now=NOW, config_path=path)
@@ -790,7 +762,6 @@ def test_shared_leader_busy_or_db_error_skips_without_writing(tmp_path, _fake_le
     assert path.read_bytes() == before
     assert _fake_leader.release_calls == []
 
-    # 手动 rotate / prune：leader 抢不到同样 fail-safe 跳过
     _fake_leader.acquire_error = None
     _fake_leader.acquire_result = False
     r_rot = rot.rotate_domain("jwt", now=NOW, config_path=path)
@@ -822,7 +793,6 @@ def test_shared_two_phase_stages_then_finalizes_with_grace_and_prune(tmp_path, _
         jwt = data["jwt"]
         pool = _pool(jwt)
         pending = jwt["pending_kid"]
-        # stage 后：新 key 在池与 pending 中，current/last/旧 current retire 均未切换
         assert seconds == 5.0
         assert pending.startswith("j") and pending != "j_cur"
         assert pending in pool and "j_old" in pool and "j_cur" in pool
@@ -855,7 +825,6 @@ def test_shared_two_phase_stages_then_finalizes_with_grace_and_prune(tmp_path, _
     assert jwt["kid_current"] == pending_kid
     assert jwt["last_rotated_at"] == "2026-01-01T00:00:05Z"
     assert jwt["retire_after"]["j_cur"] == "2026-01-31T00:00:05Z"
-    # 到期旧 key 在 finalize 的 prune 中移除；宽限期内的旧 current 保留
     assert "j_old" not in pool and "j_old" not in jwt["retire_after"]
     assert "j_cur" in pool and "j_cur" in jwt["retire_after"]
     for key in ("pending_kid", "pending_since", "pending_old_kid"):
@@ -876,7 +845,6 @@ def test_shared_pending_recovery_not_due_then_due(tmp_path, _fake_leader):
     path = _write_config(tmp_path / "security.json", cfg)
     before = path.read_bytes()
 
-    # pending_since+5 > now：未到期，跳过不写、不等待
     res = rot.run_due_rotations(now="2026-01-01T00:00:03Z", config_path=path)
     assert not res["changed"] and not res["applied"]
     assert res["pending"]["jwt"] == {"kid": "j_pending", "since": NOW}
@@ -886,7 +854,6 @@ def test_shared_pending_recovery_not_due_then_due(tmp_path, _fake_leader):
     assert path.read_bytes() == before
     assert not (tmp_path / "security.json.bak-key-rotation").exists()
 
-    # 到期：直接 finalize（不再 stage/等待），用 now 作 finalize_at，旧 current 按 now+grace
     res2 = rot.run_due_rotations(now="2026-01-01T00:00:05Z", config_path=path)
     assert res2["changed"] and res2["applied"]
     assert res2["staged"] == [] and res2["finalized"] == ["jwt"]
@@ -905,7 +872,6 @@ def test_shared_pending_recovery_not_due_then_due(tmp_path, _fake_leader):
 
 
 def test_shared_pending_lost_or_current_changed_clears_pending_and_errors(tmp_path, _fake_leader):
-    # pending_kid 不在池（池中无该 key）：清 pending + 报错，不切换
     cfg = _staged_cfg(propagation_seconds=0, pending_kid="ghost")
     cfg["jwt"]["secret_keys"] = f"j_old:{JWT_OLD_SECRET},j_cur:{JWT_CUR_SECRET}"
     path = _write_config(tmp_path / "lost.json", cfg)
@@ -920,7 +886,6 @@ def test_shared_pending_lost_or_current_changed_clears_pending_and_errors(tmp_pa
     assert len(_fake_leader.acquire_calls) == 1
     assert len(_fake_leader.release_calls) == 1
 
-    # kid_current 被改：清 pending、移除孤儿 j_pending + retire_after，报错不切换
     cfg2 = _staged_cfg(propagation_seconds=0)
     cfg2["jwt"]["kid_current"] = "j_old"
     cfg2["jwt"]["retire_after"] = {"j_pending": "2026-12-31T00:00:00Z"}
@@ -934,7 +899,6 @@ def test_shared_pending_lost_or_current_changed_clears_pending_and_errors(tmp_pa
     for key in ("pending_kid", "pending_since", "pending_old_kid"):
         assert key not in data2["jwt"]
 
-    # pending 不完整（缺 pending_since）：清 pending + 移除孤儿 key，报错不切换
     cfg_incomplete = _staged_cfg(propagation_seconds=0)
     cfg_incomplete["jwt"].pop("pending_since", None)
     cfg_incomplete["jwt"]["retire_after"] = {"j_pending": "2026-12-31T00:00:00Z"}
@@ -948,7 +912,6 @@ def test_shared_pending_lost_or_current_changed_clears_pending_and_errors(tmp_pa
     for key in ("pending_kid", "pending_since", "pending_old_kid"):
         assert key not in data_inc["jwt"]
 
-    # pending 已是 current：不删 current、不切换，清 pending + 报错
     cfg_current = _staged_cfg(propagation_seconds=0, pending_kid="j_cur",
                               current="j_cur", old="j_cur")
     path_current = _write_config(tmp_path / "current.json", cfg_current)
@@ -960,7 +923,6 @@ def test_shared_pending_lost_or_current_changed_clears_pending_and_errors(tmp_pa
     for key in ("pending_kid", "pending_since", "pending_old_kid"):
         assert key not in data_cur["jwt"]
 
-    # 阶段2 前 pending 完全消失：不切换、报错，并清理本次 stage 的孤儿 key
     cfg3 = _shared_cfg(propagation_seconds=2)
     cfg3["jwt"]["last_rotated_at"] = "2025-11-01T00:00:00Z"
     path3 = _write_config(tmp_path / "vanished.json", cfg3)
@@ -978,11 +940,10 @@ def test_shared_pending_lost_or_current_changed_clears_pending_and_errors(tmp_pa
     assert data3["jwt"]["kid_current"] == "j_cur"
     assert set(_pool(data3, "jwt")) == {"j_old", "j_cur"}
     assert data3["jwt"].get("retire_after", {}) == {}
-    assert _fake_leader.release_calls  # leader 已释放
+    assert _fake_leader.release_calls
 
 
 def test_shared_manual_rotate_and_prune_use_leader(tmp_path, _fake_leader):
-    # 手动 shared rotate：leader + stage/wait/finalize
     cfg = _shared_cfg(propagation_seconds=2)
     path = _write_config(tmp_path / "rotate.json", cfg)
     res = rot.rotate_domain("jwt", now=NOW, config_path=path)
@@ -996,7 +957,6 @@ def test_shared_manual_rotate_and_prune_use_leader(tmp_path, _fake_leader):
     assert data["jwt"]["kid_current"] == res["new_kid"]
     assert data["jwt"]["last_rotated_at"] == "2026-01-01T00:00:02Z"
 
-    # pending 未到期：手动 rotate 也不重复 stage、不写
     cfg2 = _staged_cfg(propagation_seconds=5, pending_since=NOW)
     path2 = _write_config(tmp_path / "pending.json", cfg2)
     before2 = path2.read_bytes()
@@ -1005,9 +965,8 @@ def test_shared_manual_rotate_and_prune_use_leader(tmp_path, _fake_leader):
     assert res2["staged"] is False and res2["finalized"] is False
     assert res2["pending_kid"] == "j_pending"
     assert path2.read_bytes() == before2
-    assert _fake_leader.sleep_calls == [2.0]  # 未新增等待
+    assert _fake_leader.sleep_calls == [2.0]
 
-    # pending 到期：手动 rotate 直接 finalize，不再 stage/sleep
     res3 = rot.rotate_domain("jwt", now="2026-01-01T00:00:05Z", config_path=path2)
     assert res3["finalized"] is True and res3["staged"] is False
     assert _fake_leader.sleep_calls == [2.0]
@@ -1015,7 +974,6 @@ def test_shared_manual_rotate_and_prune_use_leader(tmp_path, _fake_leader):
     assert data2["jwt"]["kid_current"] == "j_pending"
     assert data2["jwt"]["last_rotated_at"] == "2026-01-01T00:00:05Z"
 
-    # shared prune：leader 锁 + 正常 prune
     cfg3 = _shared_cfg(propagation_seconds=0)
     cfg3["jwt"]["retire_after"] = {"j_old": "2025-12-01T00:00:00Z"}
     path3 = _write_config(tmp_path / "prune.json", cfg3)
@@ -1095,7 +1053,6 @@ def test_shared_multi_domain_baseline_then_due_rotation(tmp_path, _fake_leader):
 
 
 def test_scheduler_undeclared_mode_and_leader_busy_do_not_write(tmp_path, monkeypatch, _fake_leader):
-    # enabled=true 但 mode 未声明：scheduler 只告警，不调用 run_due、不写
     cfg = _shared_cfg(mode="")
     path = _write_config(tmp_path / "unarmed.json", cfg)
     before = path.read_bytes()
@@ -1114,7 +1071,6 @@ def test_scheduler_undeclared_mode_and_leader_busy_do_not_write(tmp_path, monkey
     assert not (tmp_path / "unarmed.json.bak-key-rotation").exists()
     assert rot.stop_rotation_scheduler() is True
 
-    # shared + leader 抢不到：scheduler 调 run_due 但 fail-safe 不写
     monkeypatch.setattr(rot, "run_due_rotations", real_run_due)
     cfg2 = _shared_cfg(propagation_seconds=0)
     cfg2["jwt"]["last_rotated_at"] = "2025-11-01T00:00:00Z"
@@ -1133,7 +1089,6 @@ def test_scheduler_undeclared_mode_and_leader_busy_do_not_write(tmp_path, monkey
 
 
 def test_shared_pending_recovery_accepts_state_without_old_kid(tmp_path, _fake_leader):
-    """兼容只写 pending_kid/pending_since 的崩溃恢复状态（无 pending_old_kid）。"""
     cfg = _staged_cfg(propagation_seconds=0, pending_since=NOW)
     cfg["jwt"].pop("pending_old_kid")
     path = _write_config(tmp_path / "security.json", cfg)
@@ -1150,7 +1105,6 @@ def test_shared_pending_recovery_accepts_state_without_old_kid(tmp_path, _fake_l
 
 
 def test_shared_stage_survives_interrupted_wait_and_recovers(tmp_path, _fake_leader):
-    """阶段1 落盘后等待被中断（模拟进程崩溃）：pending 保留、leader 释放，下次恢复 finalize。"""
     cfg = _shared_cfg(propagation_seconds=5)
     cfg["jwt"]["last_rotated_at"] = "2025-11-01T00:00:00Z"
     path = _write_config(tmp_path / "security.json", cfg)
@@ -1171,7 +1125,6 @@ def test_shared_stage_survives_interrupted_wait_and_recovers(tmp_path, _fake_lea
     assert jwt["pending_since"] == NOW
     assert len(_fake_leader.release_calls) == 1
 
-    # 下次运行恢复：pending_since+propagation<=now 直接 finalize，不再等待
     _fake_leader.sleep_cb = None
     res = rot.run_due_rotations(now="2026-01-01T00:00:05Z", config_path=path)
     assert res["finalized"] == ["jwt"] and res["staged"] == []
@@ -1197,7 +1150,6 @@ def test_shared_pending_dry_run_plans_finalize_without_write(tmp_path, _fake_lea
     assert _fake_leader.acquire_calls == [] and _fake_leader.sleep_calls == []
 
 
-# ─────────────────────────── Round9 修复 ───────────────────────────
 
 def _run_cli(argv):
     import scripts.rotate_security_keys as cli
@@ -1248,7 +1200,6 @@ def test_cli_shared_rotate_and_prune_bind_ports(tmp_path, monkeypatch, _fake_lea
 
     monkeypatch.setattr(rot, "acquire_lock", tracking_acquire)
 
-    # --rotate shared
     cfg = _shared_cfg(propagation_seconds=0)
     path = _write_config(tmp_path / "rotate.json", cfg)
     rc, out = _run_cli(["--config", str(path), "--rotate", "jwt", "--now", NOW, "--json"])
@@ -1257,7 +1208,6 @@ def test_cli_shared_rotate_and_prune_bind_ports(tmp_path, monkeypatch, _fake_lea
     assert _read_config(path)["jwt"]["kid_current"] != "j_cur"
     acquire_count_after_rotate = len(_fake_leader.acquire_calls)
 
-    # --prune shared（有到期 key）
     cfg2 = _shared_cfg(propagation_seconds=0)
     cfg2["jwt"]["retire_after"] = {"j_old": "2025-12-01T00:00:00Z"}
     path2 = _write_config(tmp_path / "prune.json", cfg2)
@@ -1278,7 +1228,6 @@ def test_cli_shared_bind_failure_and_port_not_bound_are_nonzero(tmp_path, monkey
     path = _write_config(tmp_path / "security.json", cfg)
     before = path.read_bytes()
 
-    # ensure_bound 失败 → 明确错误、非 0、不触 leader、不写
     def fail_bind():
         raise PortNotBound("pipeline")
 
@@ -1290,7 +1239,6 @@ def test_cli_shared_bind_failure_and_port_not_bound_are_nonzero(tmp_path, monkey
     assert _fake_leader.acquire_calls == []
     assert not (tmp_path / "security.json.bak-key-rotation").exists()
 
-    # ensure_bound 返回但端口仍未绑定（acquire 抛 PortNotBound）→ 不得静默 exit 0
     monkeypatch.setattr(contracts_wiring, "ensure_bound", lambda: None)
 
     def raise_port_not_bound(*args, **kwargs):
@@ -1308,7 +1256,7 @@ def test_cli_shared_bind_failure_and_port_not_bound_are_nonzero(tmp_path, monkey
 def test_cli_status_dry_run_and_noop_prune_bind_ports_but_not_leader(
         tmp_path, monkeypatch, _fake_leader):
     cfg = _shared_cfg(propagation_seconds=0)
-    cfg["jwt"]["last_rotated_at"] = "2025-11-01T00:00:00Z"  # due for status/dry-run
+    cfg["jwt"]["last_rotated_at"] = "2025-11-01T00:00:00Z"
     path = _write_config(tmp_path / "security.json", cfg)
     before = path.read_bytes()
     events = _bind_recorder(monkeypatch)
@@ -1318,12 +1266,10 @@ def test_cli_status_dry_run_and_noop_prune_bind_ports_but_not_leader(
     rc2, out2 = _run_cli(["--config", str(path), "--run-due", "--dry-run",
                           "--now", NOW, "--json"])
     assert rc2 == 0, out2
-    # 无 retire_after 的 shared prune：no-op，不抢 leader、不建锁文件
     rc3, out3 = _run_cli(["--config", str(path), "--prune", "jwt",
                           "--now", NOW, "--json"])
     assert rc3 == 0, out3
 
-    # CS5-16：密钥环读经 MgmtService 契约，所有 CLI 动作都先绑定 kernel ports
     assert events == ["bind", "bind", "bind"]
     assert _fake_leader.acquire_calls == [] and _fake_leader.release_calls == []
     assert path.read_bytes() == before
@@ -1367,14 +1313,12 @@ def test_port_not_bound_raises_instead_of_leader_busy_skip(tmp_path, _fake_leade
         rot.rotate_domain("jwt", now=NOW, config_path=path)
     assert path.read_bytes() == before
 
-    # 被包装成 RuntimeError 的 PortNotBound 文案也不能当 leader busy
     _fake_leader.acquire_error = RuntimeError(
         "kernel port 'pipeline' is not bound. The assembly layer must bind it")
     with pytest.raises(rot.RotationError, match="kernel port"):
         rot.run_due_rotations(now=NOW, config_path=path)
     assert path.read_bytes() == before
 
-    # 端口候选依赖缺失（Aggregate AttributeError）同属装配错误，不得静默 skip
     _fake_leader.acquire_error = AttributeError(
         "'ensure_user_mapping_schema' not found in any port candidate: src.domains.mgmt.auth")
     with pytest.raises(rot.RotationError, match="port"):
@@ -1405,7 +1349,6 @@ def test_file_lock_fail_closed_when_posix_lock_fails(tmp_path, monkeypatch):
     assert not (tmp_path / "security.json.bak-key-rotation").exists()
     assert "j_cur" == _read_config(path)["jwt"]["kid_current"]
 
-    # os.open 锁文件失败同样 fail-closed
     real_open = rot.os.open
 
     def fail_lock_open(p, flags, mode=0o777):
@@ -1426,7 +1369,6 @@ def test_file_lock_windows_fallback_process_lock_without_fcntl(tmp_path, monkeyp
     res = rot.rotate_domain("jwt", now=NOW, config_path=path)
     assert res["applied"]
     assert _read_config(path)["jwt"]["kid_current"] == res["new_kid"]
-    # 无 fcntl 平台不创建跨进程锁文件
     assert not (tmp_path / "security.json.rotation.lock").exists()
 
 
@@ -1461,7 +1403,6 @@ def test_run_due_single_host_lock_in_mode_change_aborts_without_write(tmp_path, 
     assert _fake_leader.acquire_calls == []
     assert not (tmp_path / "security.json.bak-key-rotation").exists()
 
-    # 锁内变为非法 mode 同样中止
     first2 = _base_cfg(mode="single_host", admin_enabled=False, llm_enabled=False)
     first2["jwt"]["last_rotated_at"] = "2025-11-01T00:00:00Z"
     second2 = copy.deepcopy(first2)
@@ -1476,7 +1417,6 @@ def test_run_due_single_host_lock_in_mode_change_aborts_without_write(tmp_path, 
 
 
 def test_manual_single_host_lock_in_mode_change_aborts_without_write(tmp_path, monkeypatch, _fake_leader):
-    # --rotate 路径
     first = _base_cfg(mode="single_host", admin_enabled=False, llm_enabled=False)
     second = copy.deepcopy(first)
     second["key_rotation"]["mode"] = "shared"
@@ -1488,7 +1428,6 @@ def test_manual_single_host_lock_in_mode_change_aborts_without_write(tmp_path, m
     assert path.read_bytes() == before
     assert _fake_leader.acquire_calls == []
 
-    # --prune 路径
     first2 = _base_cfg(mode="single_host", admin_enabled=False, llm_enabled=False)
     first2["jwt"]["retire_after"] = {"j_old": "2025-12-01T00:00:00Z"}
     second2 = copy.deepcopy(first2)
@@ -1503,7 +1442,7 @@ def test_manual_single_host_lock_in_mode_change_aborts_without_write(tmp_path, m
 
 
 def test_shared_prune_noop_does_not_acquire_leader_or_create_lockfile(tmp_path, _fake_leader):
-    cfg = _shared_cfg(propagation_seconds=0)  # 无 retire_after，无到期 key
+    cfg = _shared_cfg(propagation_seconds=0)
     path = _write_config(tmp_path / "security.json", cfg)
     before = path.read_bytes()
 
@@ -1519,7 +1458,6 @@ def test_shared_prune_noop_does_not_acquire_leader_or_create_lockfile(tmp_path, 
 
 
 def test_cli_rotate_wildcard_validates_mode_and_reports_no_pool(tmp_path):
-    # 非法 mode + 无池：不能跳过 mode 校验 exit 0（R-09）
     cfg = _base_cfg(mode="bogus", admin_enabled=False, llm_enabled=False)
     cfg["jwt"] = {"secret_keys": "", "kid_current": ""}
     cfg["admin_jwt"] = {"secret_keys": "", "kid_current": ""}
@@ -1530,7 +1468,6 @@ def test_cli_rotate_wildcard_validates_mode_and_reports_no_pool(tmp_path):
     assert rc == 1 and "mode" in out
     assert path.read_bytes() == before
 
-    # 合法 mode 但全部无池：明确报错 exit 1（不是静默全 skip）
     cfg2 = _base_cfg(mode="single_host", admin_enabled=False, llm_enabled=False)
     cfg2["jwt"] = {"secret_keys": "", "kid_current": ""}
     cfg2["admin_jwt"] = {"secret_keys": "", "kid_current": ""}
@@ -1542,7 +1479,6 @@ def test_cli_rotate_wildcard_validates_mode_and_reports_no_pool(tmp_path):
     assert "轮换池" in out2 or "pool" in out2
     assert path2.read_bytes() == before2
 
-    # 配置缺失
     rc3, out3 = _run_cli(["--config", str(tmp_path / "missing.json"),
                           "--rotate", "--now", NOW, "--json"])
     assert rc3 == 1
@@ -1550,14 +1486,12 @@ def test_cli_rotate_wildcard_validates_mode_and_reports_no_pool(tmp_path):
 
 
 def test_status_warns_when_llm_grace_below_ticket_ttl(tmp_path, monkeypatch):
-    # 显式 60min < 默认票 TTL 3900s → status 暴露 grace_ttl_error 与 warnings
     cfg = _base_cfg(grace_minutes=60)
     path = _write_config(tmp_path / "short.json", cfg)
     st = rot.rotation_status(now=NOW, config_path=path)
     assert st["warnings"] and "TTL" in st["warnings"][0]
     assert "宽限" in st["domains"]["llm_broker"]["grace_ttl_error"]
 
-    # 默认按票 TTL+5min 推导为 70min → 无告警
     cfg2 = _base_cfg()
     cfg2["key_rotation"]["domains"]["llm_broker"].pop("grace_minutes", None)
     path2 = _write_config(tmp_path / "default.json", cfg2)
@@ -1565,7 +1499,6 @@ def test_status_warns_when_llm_grace_below_ticket_ttl(tmp_path, monkeypatch):
     assert st2["warnings"] == []
     assert st2["domains"]["llm_broker"]["grace_ttl_error"] == ""
 
-    # 任务超时调大后默认值随之放大（7200+300+300=7800s=130min）；显式 90min 则不足
     monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "7200")
     st3 = rot.rotation_status(now=NOW, config_path=path2)
     assert st3["warnings"] == []
@@ -1592,7 +1525,6 @@ def test_atomic_write_preserves_owner_or_fails_closed(tmp_path, monkeypatch):
     base_gid = os.getgid() if hasattr(os, "getgid") else 0
     foreign = (((base_uid + 1) % 60000) or 1, ((base_gid + 1) % 60000) or 1)
 
-    # 成功：chown 临时文件到目标原属主，再 replace
     path = _write_config(tmp_path / "ok.json", _base_cfg())
     owner_map[os.path.realpath(os.path.abspath(str(path)))] = foreign
     chown_calls: list[tuple[str, int, int]] = []
@@ -1605,10 +1537,9 @@ def test_atomic_write_preserves_owner_or_fails_closed(tmp_path, monkeypatch):
     assert res["applied"]
     assert chown_calls and all(
         (uid, gid) == foreign for _, uid, gid in chown_calls)
-    assert any(".tmp-" in p for p, _, _ in chown_calls)  # 对临时文件 chown 后再 replace
+    assert any(".tmp-" in p for p, _, _ in chown_calls)
     assert _read_config(path)["jwt"]["kid_current"] == res["new_kid"]
 
-    # 失败：非 root/无法保留属主 → fail-closed，不替换原文件、不改 current
     path2 = _write_config(tmp_path / "fail.json", _base_cfg())
     before2 = path2.read_bytes()
     owner_map[os.path.realpath(os.path.abspath(str(path2)))] = foreign
@@ -1622,7 +1553,6 @@ def test_atomic_write_preserves_owner_or_fails_closed(tmp_path, monkeypatch):
     assert path2.read_bytes() == before2
     assert not [p.name for p in tmp_path.iterdir() if ".tmp-" in p.name]
 
-    # 不支持 chown 的文件系统：跳过属主保留，正常写入（文档边界）
     path3 = _write_config(tmp_path / "unsupported.json", _base_cfg())
     owner_map[os.path.realpath(os.path.abspath(str(path3)))] = foreign
 
@@ -1636,9 +1566,7 @@ def test_atomic_write_preserves_owner_or_fails_closed(tmp_path, monkeypatch):
 
 
 def test_invalid_pending_discard_removes_staged_kid_from_pool(tmp_path, _fake_leader):
-    """pending 失效被丢弃时，staged kid 必须从池中移除，不得留下永久有效孤儿密钥。"""
     cfg = _staged_cfg(propagation_seconds=0)
-    # kid_current 被改（与 pending_old_kid 不一致）→ pending 非法，走清理分支
     cfg["jwt"]["kid_current"] = "j_old"
     path = _write_config(tmp_path / "security.json", cfg)
     before_has_staged = "j_pending" in _pool(_read_config(path)["jwt"])
@@ -1658,7 +1586,6 @@ def test_invalid_pending_discard_removes_staged_kid_from_pool(tmp_path, _fake_le
 
 
 def test_single_host_rotate_drops_legacy_pending_kid(tmp_path):
-    """配置遗留 shared pending 后切回单机原子轮换：旧 staged kid 必须被清理。"""
     cfg = _staged_cfg(propagation_seconds=0)
     cfg["key_rotation"]["mode"] = "single_host"
     path = _write_config(tmp_path / "security.json", cfg)
@@ -1676,7 +1603,6 @@ def test_single_host_rotate_drops_legacy_pending_kid(tmp_path):
 
 
 def test_shared_domain_error_does_not_block_other_domains(tmp_path, _fake_leader):
-    """shared 模式下单域 pending 非法报错，不得阻断其它到期域的轮换（收尾仍上抛错误）。"""
     cfg = _base_cfg(mode="shared", jwt_enabled=True, admin_enabled=True,
                     llm_enabled=False, propagation_seconds=0)
     cfg["jwt"]["secret_keys"] = (
@@ -1684,7 +1610,7 @@ def test_shared_domain_error_does_not_block_other_domains(tmp_path, _fake_leader
     cfg["jwt"]["kid_current"] = "j_cur"
     cfg["jwt"]["pending_kid"] = "j_pending"
     cfg["jwt"]["pending_since"] = NOW
-    cfg["jwt"]["pending_old_kid"] = "jX"  # 与 kid_current 不一致 → pending 非法
+    cfg["jwt"]["pending_old_kid"] = "jX"
     cfg["admin_jwt"]["last_rotated_at"] = "2025-11-01T00:00:00Z"
     path = _write_config(tmp_path / "security.json", cfg)
 
@@ -1692,10 +1618,8 @@ def test_shared_domain_error_does_not_block_other_domains(tmp_path, _fake_leader
         rot.run_due_rotations(now=NOW, config_path=path)
 
     data = _read_config(path)
-    # 失败域：pending 清理 + staged kid 移除
     assert "j_pending" not in _pool(data["jwt"])
     assert all(k not in data["jwt"] for k in ("pending_kid", "pending_since", "pending_old_kid"))
-    # 其它到期域：正常完成两阶段轮换
     assert data["admin_jwt"]["kid_current"] != "a_cur"
     assert data["admin_jwt"]["kid_current"].startswith("aj")
     assert data["admin_jwt"]["retire_after"].get("a_cur")
@@ -1703,7 +1627,6 @@ def test_shared_domain_error_does_not_block_other_domains(tmp_path, _fake_leader
 
 
 def test_rotation_status_reports_shared_backend_warning(tmp_path, monkeypatch):
-    """shared 模式在非共享 MySQL 后端时必须在 status/CLI 暴露跨机安全告警。"""
     from src.kernel import mysql_compat
     cfg = _shared_cfg(propagation_seconds=0)
     path = _write_config(tmp_path / "security.json", cfg)
@@ -1725,7 +1648,6 @@ def test_rotation_status_reports_shared_backend_warning(tmp_path, monkeypatch):
 
 
 def test_llm_broker_default_grace_derives_from_token_ttl(monkeypatch):
-    """省略 grace 时默认宽限 = 票 TTL + 余量；随 RUNTIME_TASK_TIMEOUT 同步增长。"""
     from src.kernel.llm_ticket_ttl import llm_ticket_ttl_seconds
     monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
     policy = rot._parse_rotation_policy({"key_rotation": {"domains": {"llm_broker": {}}}})
@@ -1743,14 +1665,12 @@ def test_llm_broker_default_grace_derives_from_token_ttl(monkeypatch):
 
 
 def test_llm_broker_short_grace_rejected_on_rotate(tmp_path, _fake_leader):
-    """显式 grace_minutes*60 < 票 TTL：拒绝 llm_broker 轮换并给出可操作错误。"""
     cfg = _base_cfg(grace_minutes=60)
     path = _write_config(tmp_path / "single.json", cfg)
     with pytest.raises(rot.RotationError, match="宽限.*票据 TTL"):
         rot.rotate_domain("llm_broker", now=NOW, config_path=path)
     assert _read_config(path)["llm_broker"]["kid_current"] == "b_cur", "拒绝轮换不得改配置"
 
-    # shared 自动轮换同样拒绝（单域失败隔离后合并上抛）
     cfg2 = _base_cfg(mode="shared", jwt_enabled=False, admin_enabled=False,
                      llm_enabled=True, grace_minutes=60, propagation_seconds=0)
     cfg2["llm_broker"]["last_rotated_at"] = "2025-11-01T00:00:00Z"

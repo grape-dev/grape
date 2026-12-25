@@ -1,4 +1,3 @@
-"""A13：组织下派 outbox / 末尾 SRE 跳过指标接线单测。"""
 from src.kernel import org_metrics
 
 

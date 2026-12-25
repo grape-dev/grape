@@ -1,15 +1,3 @@
-"""评审第 4 组（3）：pull_worker 自升级信任链（HTTPS + sha256 + systemd-run）。
-
-The pull worker downloads /api/runtime/install-pull and executes it as root.
-These tests pin the gates added in ``_maybe_self_upgrade``:
-
-- plain HTTP follows an HTTP controller base, or the single explicit GRAPE_ALLOW_INSECURE_HTTP opt-in;
-- a configured GRAPE_PULL_WORKER_SHA256 that does not match is refused;
-- a missing pin still proceeds over HTTPS (matching the full-worker download),
-  so existing pull workers without the env keep self-upgrading;
-- a matching pin launches the bootstrap through systemd-run (mocked), preserving
-  the existing heartbeat self-upgrade semantics.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -44,7 +32,6 @@ def _setup(monkeypatch, tmp_path):
             return False
 
     monkeypatch.setattr(pull_worker, "_local_version", lambda: "old")
-    # systemd path explicitly mocked (requirement: mock systemd-run).
     monkeypatch.setattr(pull_worker.shutil, "which", lambda _n: "/usr/bin/systemd-run")
     monkeypatch.setattr(pull_worker.subprocess, "Popen",
                         lambda cmd, **kw: spawned.append(cmd) or True)
@@ -154,5 +141,4 @@ def test_self_upgrade_runs_when_sha256_matches(monkeypatch, tmp_path):
     assert cmd[-5].endswith(".sh")
     assert cmd[-4:] == ["--token", "rta_machine_x",
                         "--server", "https://ctrl.test"]
-    # bootstrap script was downloaded once and left for the transient unit.
     assert os.path.isfile(cmd[-5])

@@ -1,20 +1,3 @@
-"""Issue #5241：PR 优化场景（场景 B）预置 worktree 必须检出 PR head。
-
-背景：coding 承接 PR 优化时，服务端预置的 PR 维度工位分支从
-`origin/main` 创建（仅含旧内容），而 PR head 是另一个分支，Agent 直读读不到
-待修改文件，需手工 checkout。
-
-修复后：
-1. 作者类（coding）带 pr_number 时，建树层解析 PR head（delivery_sha/ref 或
-   `pulls get`），本地分支名取 PR head.ref（Issue #7475），基于 PR head tip 创建；
-2. 分支 tracking 指向 `origin/<PR head ref>`，不再指向 `origin/base`；
-3. worktree 标记落 `pr_head_available/ref/sha/head_check`，供 Agent Step 0 校验；
-4. PR head 无法解析/拉取时**显式告警降级**到基线（marker 记 degraded_unresolved +
-   hint），不静默回退 origin/main；
-5. 非 PR（issue）工作流（pr_number 为空）基线行为不变。
-
-跑法：``python3 -m pytest -q tests/runtime/test_issue_5241_pr_head_checkout.py``
-"""
 from __future__ import annotations
 
 import json
@@ -84,11 +67,9 @@ def _fake_pr_head(monkeypatch, sha, ref):
     return calls
 
 
-# ---------------------------------------------------------------- PR head 检出
 
 
 def test_coding_pr_worktree_checked_out_at_pr_head(src_repo, monkeypatch):
-    """分支一：coding + pr_number → 工位 HEAD == PR head sha，可直读 PR 变更文件。"""
     pr_sha = _commit(src_repo, "pr.txt", "pr-change\n", branch="feat/issue-5241")
     calls = _fake_pr_head(monkeypatch, pr_sha, "feat/issue-5241")
 
@@ -103,7 +84,6 @@ def test_coding_pr_worktree_checked_out_at_pr_head(src_repo, monkeypatch):
 
 
 def test_coding_pr_branch_tracks_pr_head_ref(src_repo, monkeypatch):
-    """分支二：本地分支名取 PR head.ref（Issue #7475），基于 PR head tip 且 tracking PR head。"""
     pr_sha = _commit(src_repo, "pr.txt", "pr-change\n", branch="feat/issue-5241")
     _fake_pr_head(monkeypatch, pr_sha, "feat/issue-5241")
 
@@ -117,7 +97,6 @@ def test_coding_pr_branch_tracks_pr_head_ref(src_repo, monkeypatch):
 
 
 def test_coding_pr_marker_records_pr_head_metadata(src_repo, monkeypatch):
-    """分支三：worktree 标记落 PR head ref/sha 与核验结论，供 Step 0 校验。"""
     pr_sha = _commit(src_repo, "pr.txt", "pr-change\n", branch="feat/issue-5241")
     _fake_pr_head(monkeypatch, pr_sha, "feat/issue-5241")
 
@@ -136,7 +115,6 @@ def test_coding_pr_marker_records_pr_head_metadata(src_repo, monkeypatch):
 
 
 def test_coding_pr_reuse_realigns_to_new_pr_head(src_repo, monkeypatch):
-    """分支四：复用工位时按最新 PR head sha 对齐（force-push/新增提交后）。"""
     first_sha = _commit(src_repo, "pr1.txt", "v1\n", branch="feat/issue-5241")
     _fake_pr_head(monkeypatch, first_sha, "feat/issue-5241")
     wt = repogit.ensure_issue_worktree(RK, "coding", ISSUE, pr_number=PR)
@@ -153,11 +131,9 @@ def test_coding_pr_reuse_realigns_to_new_pr_head(src_repo, monkeypatch):
     assert _marker(wt2).get("pr_head_head_check") == "verified"
 
 
-# ---------------------------------------------------------------- 显式降级
 
 
 def test_coding_pr_head_unresolved_degrades_with_warning(src_repo, monkeypatch):
-    """分支五：PR head 无法解析 → 显式降级到基线，不静默回退；marker 记降级与提示。"""
     base_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
 
     def _fake(repo_key, pr_number, token=""):
@@ -176,7 +152,6 @@ def test_coding_pr_head_unresolved_degrades_with_warning(src_repo, monkeypatch):
 
 
 def test_coding_pr_head_unfetchable_degrades_with_warning(src_repo, monkeypatch):
-    """分支五补：PR head sha 解析到但无法 fetch → 显式降级（不静默用基线冒充）。"""
     base_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     bad_sha = "0" * 40
     _fake_pr_head(monkeypatch, bad_sha, "no-such-branch")
@@ -190,11 +165,9 @@ def test_coding_pr_head_unfetchable_degrades_with_warning(src_repo, monkeypatch)
     assert m.get("pr_head_head_check") == "degraded_unresolved"
 
 
-# ---------------------------------------------------------------- 非 PR 回归
 
 
 def test_issue_workflow_without_pr_is_unchanged(src_repo, monkeypatch):
-    """分支六：非 PR（issue）工作流不启用 PR head 检出，基线行为不变。"""
     base_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     called = []
     monkeypatch.setattr(repogit, "resolve_pr_head_from_api",

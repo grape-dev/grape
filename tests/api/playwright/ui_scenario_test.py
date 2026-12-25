@@ -1,10 +1,7 @@
-"""Grape 场景测试 — 远端 http://203.0.113.2"""
 import sys, os, time
 from src.domains.mgmt.auth import grape_account_db
 import pytest, requests
 
-# 端到端 UI 场景测试：需真实浏览器 + 远端服务 + 破坏性生产库操作（受 DEVOPS_UI_TEST 安全闸保护）。
-# 默认套件排除（pytest.ini addopts = -m "not e2e_ui"），用 `pytest -m e2e_ui` 显式运行。
 pytestmark = pytest.mark.e2e_ui
 
 BASE = "http://203.0.113.2"
@@ -12,15 +9,7 @@ TOKEN = None
 TEST_REPO = "Jason7602/grape"
 
 
-# ==================== S0: 首次登录（无托管 → 仓库选择页）========================
 class TestFirstLoginNoRepos:
-    """首次登录场景：无托管项目时应进入仓库选择页而非 Dashboard
-    
-    前置条件：
-    - managed_repos 表为空
-    - 使用 Jason7602 账户（含 GitCode API Token）
-    - 不设置 currentRepo
-    """
 
     @pytest.fixture(scope="module")
     def browser(self):
@@ -47,7 +36,6 @@ class TestFirstLoginNoRepos:
         return r.json()["token"]
 
     def test_first_login_shows_repo_selection(self, browser):
-        """首次登录 → 仓库选择页（而非 Dashboard）"""
         token = self._setup()
         context = browser.new_context(viewport={"width": 1440, "height": 900})
         page = context.new_page()
@@ -79,7 +67,6 @@ class TestFirstLoginNoRepos:
         assert repo_cards > 0, f"No repo cards rendered"
         assert len(errors) == 0, f"JS errors: {errors}"
 
-        # 加入仓库 → Dashboard
         btn = page.locator(".bt:has-text('+ Join')").first
         if btn.is_visible():
             btn.click()
@@ -90,7 +77,6 @@ class TestFirstLoginNoRepos:
         page.close()
 
     def test_selection_page_only_shows_joinable_repos(self, browser):
-        """仓库选择页仅显示可托管（Admin/Maintainer）或已托管的仓库"""
         token = self._setup()
         context = browser.new_context(viewport={"width": 1440, "height": 900})
         page = context.new_page()
@@ -107,8 +93,7 @@ class TestFirstLoginNoRepos:
         count = cards.count()
         print(f"  Repo cards: {count}")
 
-        # Verify each card has either "加入并托管" or "加入" or "已加入" button
-        for i in range(1, count):  # skip first card (新增仓库)
+        for i in range(1, count):
             card_text = cards.nth(i).inner_text()
             has_host_btn = "加入并托管" in card_text
             has_join_btn = "加入" in card_text and "加入并托管" not in card_text
@@ -116,7 +101,6 @@ class TestFirstLoginNoRepos:
             assert has_host_btn or has_join_btn or has_joined, \
                 f"Card {i} has no valid action button: {card_text[:60]}"
 
-        # Verify no "Member" card without action
         for i in range(1, count):
             role_tag = cards.nth(i).locator(".tg-d")
             if role_tag.is_visible() and "Member" in role_tag.inner_text():
@@ -127,7 +111,6 @@ class TestFirstLoginNoRepos:
         page.close()
 
     def test_join_host_and_dashboard(self, browser):
-        """点击加入并托管 → 成功toast → Dashboard标题正确"""
         token = self._setup()
         context = browser.new_context(viewport={"width": 1440, "height": 900})
         page = context.new_page()
@@ -142,7 +125,6 @@ class TestFirstLoginNoRepos:
         page.wait_for_load_state("networkidle")
         time.sleep(2)
 
-        # Find and click "加入并托管" button
         host_btn = page.locator("button:has-text('加入并托管')").first
         if host_btn.is_visible():
             host_name = page.locator(".rc").nth(1).locator(".rn").inner_text()
@@ -150,16 +132,13 @@ class TestFirstLoginNoRepos:
             host_btn.click()
             time.sleep(4)
 
-            # Check toast appeared
             toast = page.locator("text=加入并托管成功")
             assert toast.is_visible() or page.locator("#pageTitle:has-text('Dashboard')").is_visible(), \
                 "No success toast or Dashboard after host"
 
-            # Check Dashboard title
             assert page.locator("#pageTitle").inner_text() == "Dashboard", \
                 f"Title should be Dashboard, got: {page.locator('#pageTitle').inner_text()}"
 
-            # Check JS errors
             assert len(errors) == 0, f"JS errors after host: {errors}"
             print("  [OK] Host success, Dashboard loaded")
         else:
@@ -168,9 +147,6 @@ class TestFirstLoginNoRepos:
         page.close()
 
     def test_host_permission_rejects_non_owner(self, browser):
-        """非维护员/管理员尝试加入并托管 → 显示错误提示，不进入 Dashboard
-        验证 backend 权限校验（_check_collaborator_admin）与 frontend 展示（fetch_repos_with_role）一致性
-        """
         import paramiko, hashlib
         c = paramiko.SSHClient()
         c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -183,7 +159,6 @@ class TestFirstLoginNoRepos:
                        f"(\\\"{pw}\\\",\\\"testpass123\\\",\\\"Jason7602\\\"));db.commit();print(\\\"OK\\\")\"", timeout=5)
         c.close()
 
-        # 创建一个普通用户（无 GitCode 管理员权限）
         from src.domains.mgmt.user import db as user_db
         uid = grape_account_db.create_grape_account("normal_user", email=None, password="test123")
         if not uid:
@@ -195,7 +170,6 @@ class TestFirstLoginNoRepos:
             return
         normal_token = r.json()["token"]
 
-        # 直接用 API 测试 host（绕过前端，因为 normal_user 没有任何仓库显示）
         r = requests.post(f"{BASE}/api/repos/host",
             json={"full_name": "Jason7602/grape"},
             headers={"Authorization": f"Bearer {normal_token}"}, timeout=15)
@@ -209,12 +183,6 @@ class TestFirstLoginNoRepos:
 
 @pytest.fixture(scope="session", autouse=True)
 def _backup_and_restore_managed_repos():
-    """破坏性测试防护：会话开始前备份 managed_repos 到备份表，会话结束后自动恢复生产数据。
-    这些场景测试需要清空 managed_repos 模拟"首次登录"，绝不能破坏生产托管数据。
-
-    安全闸：必须显式设置环境变量 DEVOPS_UI_TEST=1 才允许对远端生产库执行破坏性操作，
-    防止误跑/CI 误触发导致生产托管数据丢失。
-    """
     import os as _os
     if _os.environ.get("DEVOPS_UI_TEST") != "1":
         raise RuntimeError(
@@ -254,7 +222,6 @@ def setup():
     if r.status_code != 200:
         raise RuntimeError(f"Login failed: {r.text[:100]}")
     TOKEN = r.json()["token"]
-    # 「加入」endpoint 已下线：托管状态由 managed_repos 的 backup/restore fixture 保证（无需手动 join）
 
 @pytest.fixture(scope="module")
 def browser():
@@ -286,7 +253,6 @@ def _nav(page, view, param=None):
     time.sleep(1.5)
 
 
-# ==================== S1: 首次登录 ====================
 class TestScenario1FirstLogin:
     def test_s1_login_page(self, page):
         page.goto(BASE)
@@ -304,7 +270,6 @@ class TestScenario1FirstLogin:
         assert page.locator('#sidebar').is_visible(), "Sidebar visible"
 
 
-# ==================== S2: Dashboard ====================
 class TestScenario2Dashboard:
     def test_s2_dashboard(self, page):
         _login(page)
@@ -314,7 +279,6 @@ class TestScenario2Dashboard:
         assert page.locator('.af .nd').count() == 5, "5 agent cards"
 
 
-# ==================== S3: Pipeline ====================
 class TestScenario3Pipeline:
     def test_s3_pipeline(self, page):
         _login(page)
@@ -329,7 +293,6 @@ class TestScenario3Pipeline:
             assert 'sel' in (rows.nth(1).get_attribute('class') or '')
 
 
-# ==================== S4: Agents ====================
 class TestScenario4Agents:
     @pytest.mark.parametrize("agent_id,name", [
         ("vod","VOD Agent"),("issue","Issue Agent"),("coding","Coding Agent"),
@@ -346,7 +309,6 @@ class TestScenario4Agents:
         assert page.locator('#agentCfgPanel select').count() >= 1
 
 
-# ==================== S5: Event Detail ====================
 class TestScenario5EventDetail:
     def test_s5_event(self, page):
         _login(page)
@@ -359,7 +321,6 @@ class TestScenario5EventDetail:
             assert page.locator('button:has-text("返回")').is_visible()
 
 
-# ==================== S6: Chat ====================
 class TestScenario6Chat:
     def test_s6_chat(self, page):
         _login(page)
@@ -368,7 +329,6 @@ class TestScenario6Chat:
         assert page.locator('.chat-side .agc').count() == 5
 
 
-# ==================== S7: Settings ====================
 class TestScenario7Settings:
     def test_s7_settings(self, page):
         _login(page)
@@ -377,7 +337,6 @@ class TestScenario7Settings:
         assert page.locator('.stabs a').count() == 3
 
 
-# ==================== S9: Skills ====================
 class TestScenario9Skills:
     def test_s9_skills(self, page):
         _login(page)
@@ -385,7 +344,6 @@ class TestScenario9Skills:
         assert page.locator('#pageTitle').inner_text() == "DevOps Skills"
 
 
-# ==================== S10: Agent Runtimes ====================
 class TestScenario10Backends:
     def test_s10_runtimes(self, page):
         _login(page)
@@ -393,7 +351,6 @@ class TestScenario10Backends:
         assert page.locator('#pageTitle').inner_text() == "Agent Runtimes"
 
 
-# ==================== S11: Navigation ====================
 class TestScenario11Navigation:
     def test_s11_nav(self, page):
         _login(page)
@@ -407,7 +364,6 @@ class TestScenario11Navigation:
             assert page.locator('#pageTitle').inner_text() == expected
 
 
-# ==================== S12: Daily Workflow ====================
 class TestScenario12DailyWorkflow:
     def test_s12_daily(self, page):
         _login(page)
@@ -418,7 +374,6 @@ class TestScenario12DailyWorkflow:
             assert page.locator('#pageTitle').inner_text() != ""
 
 
-# ==================== Mobile ====================
 class TestMobileResponsive:
     def test_mobile(self, page):
         page.set_viewport_size({"width": 375, "height": 812})

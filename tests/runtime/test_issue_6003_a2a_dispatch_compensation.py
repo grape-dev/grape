@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6003：A2A dispatch 阶段失败自动补偿 + handoff 入口必填字段校验。
-
-覆盖验收：
-1. payload 缺必填字段（account/context）→ 400 字段级可读错误，不创建事件；
-2. dispatch 失败 → 按 idempotency_key 自动补偿恰好一次，补偿成功事件继续
-   running 并由下游正常收敛 completed；
-3. 补偿用尽仍失败 → result/failure_info 落 phase=dispatch、异常摘要、
-   「需人工重派」标记与建议命令。
-"""
 import asyncio
 import json
 import os
@@ -175,7 +165,6 @@ class TestDispatchCompensation:
         assert marker.get("idempotency_key") == "issue6003-idem-success", marker
         assert marker.get("outcome") == "dispatched", marker
 
-        # 下游领取并正常收敛 completed。
         update_event_complete(seq, "completed", exit_code=0, result="downstream done")
         assert _row(seq)[0] == "completed"
 
@@ -238,7 +227,6 @@ class TestDispatchCompensation:
         assert marker.get("outcome") == "failed", marker
 
     def test_blocked_path_does_not_claim_compensation_exhausted(self):
-        """blocked/unknown 未尝试补偿：保留人工重派，但不得声称「自动补偿已用尽」。"""
         from unittest.mock import patch
         from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch
         seq = _mk_event(payload={"idempotency_key": "issue6003-idem-blocked"})
@@ -266,7 +254,6 @@ class TestDispatchCompensation:
         assert not _payload_of(row).get("_a2a_dispatch_compensation"), row
 
     def test_compensation_claim_is_atomic_on_reentry(self):
-        """同一事件重复进入只有第一次 claim 成功，保证恰好一次补偿。"""
         from src.domains.runtime.engine.a2a_dispatch_compensate import (
             claim_dispatch_compensation)
         seq = _mk_event(payload={"idempotency_key": "issue6003-idem-reentry"})
@@ -279,7 +266,6 @@ class TestDispatchCompensation:
 
 
 def test_compensation_failure_info_preserves_worktree_archive():
-    """Issue #7091：补偿取消/终态的 failure_info 保留交付物归档取证，读侧不丢弃。"""
     from src.domains.runtime.agents import failure_info as fi
 
     ev = {"worktree_preserved": False, "archive_path": "/a/archive/20261216T000000Z-abcd1234",
@@ -292,7 +278,6 @@ def test_compensation_failure_info_preserves_worktree_archive():
     assert wa.get("archive_path") == ev["archive_path"]
     assert wa.get("worktree_preserved") is False
 
-    # 明确 worktree 未清空同样要保留（fail-closed 保留现场的取证口径）。
     ev2 = {"worktree_preserved": True, "reset_deferred": True, "reset_reason": "task_terminal"}
     parsed2 = fi.parse_failure_info(fi.failure_info_json(
         fi.build_failure_info(error_type="NoProgressHang", worktree_archive=ev2)))
@@ -308,8 +293,6 @@ def _run_git(args, cwd):
 
 def test_compensation_cancelled_terminal_reset_archives_deliverable(tmp_path,
                                                                    monkeypatch):
-    """Issue #7091 端到端：补偿 cancelled → task_terminal 重置工作区时交付物被归档，
-    且 failure_info 在归档落实后写入可恢复位置（快照标识/归档路径）。"""
     from src.domains.runtime.engine import repogit
     from src.kernel import config
 
@@ -317,7 +300,6 @@ def test_compensation_cancelled_terminal_reset_archives_deliverable(tmp_path,
     _seed_repo()
     monkeypatch.setattr(config, "WORKSPACE_DIR", str(tmp_path / "ws"))
 
-    # 源仓（模拟远端基线）
     source = tmp_path / "source"
     source.mkdir()
     _run_git(["init", "-b", "main"], source)
@@ -328,7 +310,6 @@ def test_compensation_cancelled_terminal_reset_archives_deliverable(tmp_path,
     _run_git(["commit", "-m", "init"], source)
     monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(source))
 
-    # 工位：交付物为未跟踪文件（补偿取消后随 task_terminal 重置会被清掉的那类内容）
     issue_dir = repogit.issue_dir_for(_REPO, "coding", 7091)
     os.makedirs(issue_dir, exist_ok=True)
     _run_git(["clone", str(source), issue_dir], tmp_path)
@@ -336,7 +317,6 @@ def test_compensation_cancelled_terminal_reset_archives_deliverable(tmp_path,
               encoding="utf-8") as f:
         f.write("only copy\n")
 
-    # 已补偿为 cancelled 的任务 + 对应事件
     seq = _mk_event()
     with db_lock:
         c = db.cursor()
@@ -367,8 +347,6 @@ def test_compensation_cancelled_terminal_reset_archives_deliverable(tmp_path,
 
 
 def test_fail_closed_preserve_writes_worktree_preserved(tmp_path, monkeypatch):
-    """Issue #7091：远端不可核对而保留现场（fail-closed 早退）时，failure_info 仍
-    标注 worktree 未被清空——保留出口与删除出口统一回填取证。"""
     from src.domains.runtime.engine import repogit
     from src.kernel import config
 
@@ -402,7 +380,6 @@ def test_fail_closed_preserve_writes_worktree_preserved(tmp_path, monkeypatch):
              "coding", "skill", "p", "cancelled"))
         db.commit()
 
-    # ls-remote 失败 → 远端不可核对：保留现场不删
     monkeypatch.setattr(repogit, "_run_git_retry", lambda *a, **k: None)
 
     removed = repogit.remove_issue_worktree_if_pushed(

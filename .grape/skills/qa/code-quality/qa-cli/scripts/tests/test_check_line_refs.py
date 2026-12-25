@@ -1,20 +1,3 @@
-"""Unit tests for qa-cli 文档行号引用校验脚本（Issue #4183）。
-
-被验对象：`skills/qa/code-quality/qa-cli/scripts/check_line_refs.py`
-（单文件 python3、零第三方依赖；按 CLI 契约以子进程方式验证退出码 / 判定等级 / 行数基准）。
-
-覆盖点（对应 Issue #4183 验收标准）：
-  - 正例：越界 `L` 引用 → 命中 Critical、退出码 1，输出被引文件 + 实际行数 + 越界行号
-  - 负例：引用全部正确 → 零缺陷、退出码 0
-  - 悬空引用（目标文件不存在）→ Required，退出码 1
-  - 外部 URL / 跨仓限定 → 降级标注，不计缺陷（退出码 0）
-  - 无路径裸 `L数字` → 仅计数（unbound），不判缺陷（退出码 0）
-  - 行数基准：`count("\\n")` + 无尾换行补 1（禁用 `--raw | wc -l`，#4182 口径）
-  - 区间引用 `L1-L9` 首尾各校验一次；`line-refs-ignore` 围栏块豁免
-  - 输入/环境错误 → 退出码 2
-
-Run: python3 -m unittest discover -s skills/qa/code-quality/qa-cli/scripts/tests -v
-"""
 
 import subprocess
 import sys
@@ -29,7 +12,6 @@ SCRIPT = SKILL_DIR / "scripts" / "check_line_refs.py"
 
 
 def run_cli(md_text, files, extra_args=None, md_rel="doc.md", md_dir=None):
-    """在工作区夹具里跑一次脚本；返回 (exit_code, stdout, stderr)。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         target_md = root / (md_dir or "") / md_rel
@@ -56,7 +38,6 @@ APP_PY = "l1\nl2\nl3\nl4\nl5\n"
 
 
 class CheckLineRefsPositiveCase(unittest.TestCase):
-    """正例：越界 / 悬空 → 非 0 退出并给出清单。"""
 
     def test_overrun_reference_is_critical(self):
         md = "见 `src/app.py:L99` 的实现。\n"
@@ -91,7 +72,6 @@ class CheckLineRefsPositiveCase(unittest.TestCase):
 
 
 class CheckLineRefsNegativeCase(unittest.TestCase):
-    """负例：无缺陷 → 0 退出。"""
 
     def test_all_references_valid(self):
         md = (
@@ -123,7 +103,6 @@ class CheckLineRefsNegativeCase(unittest.TestCase):
         self.assertIn("✅ 全部通过", out)
 
     def test_pure_anchor_link_is_counted_as_unbound(self):
-        # 纯锚点 `[x](#L12)` 无被引文件 → 仅计入未绑定裸行号，不判缺陷
         md = "见 [锚点](#L12) 与 `src/app.py:L2`。\n"
         rc, out, _ = run_cli(md, {"src/app.py": APP_PY})
         self.assertEqual(rc, 0)
@@ -151,10 +130,8 @@ class CheckLineRefsNegativeCase(unittest.TestCase):
 
 
 class CheckLineRefsLineCountBasis(unittest.TestCase):
-    """行数基准：count('\\n') + 无尾换行补 1（与 #4182 的 `--raw | wc -l` 偏差互斥）。"""
 
     def test_no_trailing_newline_last_line_is_in_range(self):
-        # 3 行内容、末行无换行：`wc -l` 只数到 2，真实行数为 3
         md = "见 `src/noeol.py:L3`。\n"
         rc, out, _ = run_cli(md, {"src/noeol.py": "a\nb\nc"})
         self.assertEqual(rc, 0)
@@ -168,7 +145,6 @@ class CheckLineRefsLineCountBasis(unittest.TestCase):
         self.assertIn("4 > 文件实际 3 行", out)
 
     def test_trailing_newline_not_double_counted(self):
-        # 5 行内容 + 末尾换行：真实 5 行，不得被算成 6
         md = "见 `src/tail.py:L6`。\n"
         rc, out, _ = run_cli(md, {"src/tail.py": APP_PY})
         self.assertEqual(rc, 1)
@@ -183,7 +159,6 @@ class CheckLineRefsLineCountBasis(unittest.TestCase):
 
 
 class CheckLineRefsUsageErrors(unittest.TestCase):
-    """输入 / 环境错误 → 退出码 2。"""
 
     def test_missing_md_argument(self):
         proc = subprocess.run(
@@ -217,7 +192,6 @@ class CheckLineRefsUsageErrors(unittest.TestCase):
 
 
 class CheckLineRefsSelfScan(unittest.TestCase):
-    """本技能自带文档必须零缺陷（示例块已标 `line-refs-ignore`）。"""
 
     def test_skill_docs_scan_clean(self):
         docs = [

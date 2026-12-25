@@ -1,6 +1,3 @@
-"""Executor precheck capability snapshot（§10.23.9）：heartbeat/claim 落库后只读三态。
-
-并入 admin_worker_capability_fields：admin 列表 / Provider 行的能力字段渲染（不伪造、缺失即 unknown）。"""
 from __future__ import annotations
 
 import uuid
@@ -33,7 +30,6 @@ def _baseline(monkeypatch):
 
 @pytest.fixture()
 def provider(monkeypatch):
-    """真建一个 global Provider + sandbox credential + primary 绑定（走真实入口）。"""
     from src.domains.mgmt.admin.global_workers_routes import (
         GlobalWorkerBody,
         admin_create_global_worker,
@@ -72,7 +68,6 @@ def _declare(cid: int, version: str, job_types, offset_sec: int = 0) -> None:
                                        updated_at=_iso(offset_sec))
 
 
-# ── 写入：heartbeat / claim ──────────────────────────────────────────────────
 def test_heartbeat_declaration_is_readable_as_available(provider, monkeypatch):
     from src.domains.mgmt.admin.global_workers_routes import (
         admin_list_sandbox_inventory,
@@ -195,7 +190,6 @@ def test_provider_capability_union_and_upgrade_count():
     assert {x["credential_id"] for x in out["worker_versions"]} == {1, 2}
 
 
-# ── 对拍矩阵：worker/executor/llm/effective 四层与 reason（capability 之外不变）──
 _MATRIX = (
     ("unknown", 0, "", (), "unknown", "EXECUTOR_UNKNOWN", "unknown", False),
     ("unknown", 0, "", ("common",), "unknown", "EXECUTOR_UNKNOWN", "unknown", False),
@@ -238,13 +232,9 @@ def test_status_matrix_matches_previous_implementation(
                                          worker_available)
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_admin_worker_capability_fields.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 @pytest.fixture()
 def provider_fields(monkeypatch):
-    """真建一个 global Provider + sandbox credential + primary 绑定（走真实入口）。"""
     from src.domains.mgmt.admin.global_workers_routes import (
         GlobalWorkerBody,
         admin_create_global_worker,
@@ -283,7 +273,6 @@ def _cleanup(pid: str) -> None:
 
 @pytest.fixture()
 def _baseline_fields(monkeypatch):
-    """能力阈值固定为 h-current，避免测试依赖部署树的 manifest 指纹。"""
     import src.domains.mgmt.admin.executor_precheck as ep
     monkeypatch.setattr(ep, "worker_expected_version", lambda: "h-current")
 

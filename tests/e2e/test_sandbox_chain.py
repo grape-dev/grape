@@ -1,24 +1,3 @@
-"""沙箱全链 E2E：装 worker → 探测识别 → 场景绑定 → 触发 → A2A 流转。
-
-默认跳过（依赖外部环境）；设 GRAPE_E2E_SANDBOX=1 且提供以下环境变量后启用：
-
-    GRAPE_CONTROLLER      控制器地址——必须是 worker 目标机可达的地址
-                          （如 http://<controller-host>:8081，不要用 127.0.0.1）
-    GRAPE_ADMIN_USER      管理员账号（默认 admin）
-    GRAPE_ADMIN_PASSWORD  管理员密码
-    GRAPE_REPO            目标仓库 full_name（如 org/repo）
-    GRAPE_CUBE_ENDPOINT   沙箱平台地址（如 https://cube.example.com）
-    GRAPE_WORKER_HOST     worker 安装目标机 SSH 地址（如 <worker-host>）
-    GRAPE_WORKER_USER     SSH 用户（如 <worker-user>）
-    GRAPE_WORKER_PASSWORD SSH 密码
-
-前置：目标机已装 python3/curl；控制器 configs/crypto.json 就绪；
-沙箱平台（CubeMaster）资源充足（130597 = 资源耗尽，部分模板探测失败
-属可容忍，S3 断言只要求每 Provider 至少一个模板探到引擎）。
-
-依赖：requests、paramiko（worker 安装通道）。
-步骤/断言明细见 docs/sandbox/e2e-sandbox-chain-a2a-use-case.md。
-"""
 import hashlib
 import json
 import os
@@ -42,10 +21,10 @@ WHOST = os.environ.get("GRAPE_WORKER_HOST", "")
 WUSER = os.environ.get("GRAPE_WORKER_USER", "root")
 WPASSWORD = os.environ.get("GRAPE_WORKER_PASSWORD", "")
 REPO_KEY = f"gitcode:{REPO}"
-PROBE_TIMEOUT = 900   # 探测批（含 130597 重试退避）最长等待
-TASK_TIMEOUT = 900    # 单节点任务最长等待
+PROBE_TIMEOUT = 900
+TASK_TIMEOUT = 900
 
-CRED: dict = {}       # scope -> {"id":..., "token":...}
+CRED: dict = {}
 
 
 def _http(method, path, token=None, body=None, timeout=30):
@@ -91,7 +70,6 @@ def admin_token():
 
 @pytest.fixture(scope="module")
 def webhook_secret(admin_token):
-    """managed_repos 的 webhook secret（经管理 API；响应结构按部署校准）。"""
     def _via_api():
         r = _http("GET", "/api/repos/managed", token=admin_token)
         data = r.json()
@@ -104,14 +82,6 @@ def webhook_secret(admin_token):
 
 
 def test_01_create_credentials_and_bind_platform(admin_token):
-    """S1 仓库级沙箱凭据 + 全局发放收口断言；Provider 行自动登记（带 provider_uid）；
-    随后绑定沙箱平台 endpoint（模拟用户在 UI 填写；worker 端重试循环会
-    自动接手——endpoint 晚于 worker 启动配置是受支持场景）。
-
-    [Issue #4422 global 收口] scope=global 已收口为管理台专属（普通登录
-    token → 403 admin console only）；本链路改为断言该闸生效，并以 repo
-    级凭据走通后续全链（repo 引擎同样可挂场景跑任务）。
-    """
     r = _http("POST", "/api/settings/runtime-credentials", token=admin_token,
               body={"name": f"e2e-sb-global-{uuid.uuid4().hex[:6]}",
                     "cred_type": "sandbox", "platform": "cubesandbox",
@@ -127,7 +97,6 @@ def test_01_create_credentials_and_bind_platform(admin_token):
         assert data["token"].startswith("rta_")
         CRED[scope] = {"id": data["id"], "token": data["token"]}
 
-    # Provider 自动登记（一凭据一 Provider，带 provider_uid）→ 绑平台 endpoint
     r = _http("GET", "/api/settings/sandbox-provider-configs", token=admin_token)
     cfgs = r.json()
     items = cfgs if isinstance(cfgs, list) else (cfgs.get("configs") or cfgs.get("data") or [])
@@ -146,7 +115,6 @@ def test_01_create_credentials_and_bind_platform(admin_token):
 
 
 def test_02_install_two_workers():
-    """S2 同机双 worker 一键安装（新凭据 → 新目录 sandbox-worker-<cred_uid8>）。"""
     for scope in ("GLOBAL", "REPO"):
         token = CRED[scope]["token"]
         out = _ssh(
@@ -157,8 +125,6 @@ def test_02_install_two_workers():
 
 
 def test_03_workers_registered_and_engines_detected():
-    """S3 全自动探测（endpoint 晚配场景）：每凭据至少一个模板 enabled=1 且
-    探到引擎（130597 挡掉的模板可缺——重试循环继续兜底）。"""
     def _check():
         for scope in ("global", "repo"):
             token = CRED[scope]["token"]
@@ -174,7 +140,6 @@ def test_03_workers_registered_and_engines_detected():
 
 
 def test_04_engines_online_with_uid(admin_token):
-    """S4 每凭据至少一个沙箱引擎 online 且 engine_uid 非空。"""
     def _check():
         for scope in ("global", "repo"):
             token = CRED[scope]["token"]
@@ -191,7 +156,6 @@ def test_04_engines_online_with_uid(admin_token):
 
 
 def test_05_scene_bind_trigger_vod_on_sandbox(admin_token, webhook_secret):
-    """S5 场景绑定沙箱引擎 + 直发任务型 issue → 沙箱引擎认领 → completed。"""
     engine_uid = CRED["repo"].get("engine_uid") or ""
     assert engine_uid, "no sandbox engine uid from S4"
     _bind_active_scene_nodes(admin_token, engine_uid)
@@ -227,7 +191,6 @@ def test_05_scene_bind_trigger_vod_on_sandbox(admin_token, webhook_secret):
 
 
 def test_06_a2a_handoff_advanced(admin_token):
-    """S6 A2A 推进：vod 完成后 a2a_event 产生，下一节点任务被认领（running/completed）。"""
     vod_task = CRED.get("vod_task", "")
 
     def _advanced():
@@ -243,7 +206,6 @@ def test_06_a2a_handoff_advanced(admin_token):
     assert nxt.get("agent_type") in ("issue", "coding", "qa", "sre"), nxt
 
 
-# ---------- helpers ----------
 
 def _unwrap(r):
     data = r.json()
@@ -251,11 +213,6 @@ def _unwrap(r):
 
 
 def _bind_active_scene_nodes(admin_token, engine_uid):
-    """active 场景全节点绑定引擎（engine_uid，validator 兼容数值 id）。
-
-    场景保存路由按部署版本可能是 PUT /api/scenes/{id} 或管道接口——先读场景
-    with-pipeline 拿 nodes，再回写 engine_runtime_ids。
-    """
     r = _http("GET", "/api/scenes/with-pipeline", token=admin_token)
     data = r.json()
     scenes = data if isinstance(data, list) else (data.get("scenes") or data.get("data") or [])
@@ -277,7 +234,6 @@ def _bind_active_scene_nodes(admin_token, engine_uid):
 
 
 def _cred_tasks_all():
-    """两个沙箱凭据聚合视角下的全部任务（runtime-admin-two-view §4.3 端点）。"""
     out, seen = [], set()
     for scope in ("global", "repo"):
         cid = CRED.get(scope, {}).get("id")

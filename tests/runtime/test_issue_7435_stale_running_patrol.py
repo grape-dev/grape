@@ -1,10 +1,3 @@
-"""Issue #7435：并发 running 巡检剔除系统留痕事件 + 单条在途超时巡检。
-
-回归背景（现网实测）：``runtime_retry`` / ``runtime_stalled`` 等留痕行由
-``stall_observe.record_observability_timeline`` 写入，status 同样是 running，
-按 ``(repo, issue, agent)`` 裸计数就把「执行事件 + 它自己的一条重派留痕」判成
-并发重叠，1 小时 37 条误报；而真正的单条 7 小时不收敛在途没有出口。
-"""
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -92,7 +85,6 @@ def _event_row(seq):
 
 class TestOverlapIgnoresSystemTrace:
     def test_execution_plus_trace_rows_do_not_alert(self):
-        """执行事件 + 自身重派留痕 = 1 条执行事件，不得判并发重叠。"""
         from src.domains.runtime.event_store import detect_concurrent_running_overlaps
 
         _insert_event(agent="coding", issue_id="#1")
@@ -115,7 +107,6 @@ class TestOverlapIgnoresSystemTrace:
         assert _skips("dispatch_overlap") == []
 
     def test_non_trace_overlap_in_same_scan_still_alerted(self):
-        """过滤不得误伤正例：同轮扫描里非轨迹重叠组照常告警+审计。"""
         from src.domains.runtime.event_store import detect_concurrent_running_overlaps
 
         _insert_event(issue_id="#3")
@@ -144,7 +135,6 @@ class TestOverlapMarker:
         assert len(_skips("dispatch_overlap")) == 1, "窗内同形态重复扫描不得增行"
 
     def test_member_change_with_same_count_and_span_is_new_form(self):
-        """同 count、同首尾、成员不同 = 新形态，须再留一条审计。"""
         from src.domains.runtime.event_store import detect_concurrent_running_overlaps
 
         seqs = [_insert_event(issue_id="#10") for _ in range(6)]
@@ -200,11 +190,6 @@ class TestStaleRunningPatrol:
         assert _event_row(seq)[0] == "failed"
 
     def test_elapsed_parsed_as_utc(self, monkeypatch):
-        """审计 elapsed 按 UTC 解析 naive started_at（执行侧写 naive UTC）。
-
-        MySQL 下把 naive 值当墙钟（CST）会让 elapsed 多算一个时区（约 8h）：
-        用例强制 _db_backend()=mysql 复现该路径。
-        """
         import src.kernel.time_utils as _tu
         from src.domains.runtime.event_store import detect_stale_running_events
 
@@ -217,7 +202,6 @@ class TestStaleRunningPatrol:
         assert 10000 < mine[0]["elapsed_seconds"] < 11600, mine[0]
 
     def test_lookback_shallower_than_threshold_still_scans(self):
-        """回看窗浅于阈值时不得把候选全裁掉（created_at 早于阈值仍须命中）。"""
         from src.domains.runtime.event_store import detect_stale_running_events
 
         seq = _insert_event(issue_id="#11", started_at=_utc_iso(-3 * 3600),
@@ -226,7 +210,6 @@ class TestStaleRunningPatrol:
             threshold_seconds=7200, lookback_seconds=600)] == [seq]
 
     def test_audit_dedup_does_not_block_recovery(self):
-        """已审计但回收失败的事件下一轮仍须回收：去重只约束告警。"""
         from src.domains.runtime.event_store import detect_stale_running_events
 
         seq = _insert_event(issue_id="#12", started_at=_utc_iso(-3 * 3600))
@@ -237,11 +220,6 @@ class TestStaleRunningPatrol:
         assert len(_skips("stale_running")) == 1
 
     def test_recovery_failure_not_re_alerted_next_round(self, monkeypatch):
-        """首轮告警后事件仍在 running（回收失败）→ 下一轮不重复告警。
-
-        候选两轮都在（事件未被回收）：若去掉 stale 去重，第二轮会再留一条审计，
-        本用例变红——与「回收后候选为空」的路径区分开。
-        """
         from src.domains.runtime.engine import cleanup
         from src.domains.runtime.event_store import detect_stale_running_events
 
@@ -255,11 +233,6 @@ class TestStaleRunningPatrol:
         assert len(_skips("stale_running")) == 1, "回收失败的事件下一轮不得重复告警"
 
     def test_dead_event_beyond_full_live_page_still_scanned(self):
-        """最老一页候选全部持有在途任务时，其后的判死事件仍须可达。
-
-        窗口过滤在探活侧（Python 双轨判定进不了 SQL）：靠 keyset 翻页逐页探活，
-        而不是把最老一页整窗截断后直接放弃。
-        """
         from src.domains.runtime.event_store import detect_stale_running_events
 
         for i in range(2):

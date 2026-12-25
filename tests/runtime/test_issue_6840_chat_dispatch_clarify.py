@@ -1,11 +1,3 @@
-"""Issue #6840：chat 派发真实性与 task 会话澄清续跑回归。
-
-覆盖四条验收：
-- 不可派发（unbound / 无可用引擎）不写 generate_status=1 用户轮次、不建 running 空任务；
-- enqueue 异常 / 空 tid 立即以 error 回显，不再等 30 分钟看门狗；
-- Issue awaiting_input 时 task 会话回复等价 clarify（发表评论 + 恢复 processing + 续跑派发）；
-- 非等待态/非 task 会话仍走原 chat 流程。
-"""
 
 import json
 import uuid

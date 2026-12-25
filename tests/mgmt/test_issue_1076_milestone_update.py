@@ -1,10 +1,3 @@
-"""Issue #1076：issues update `milestone_id` 取值口径、4xx 语义与失败原子性。
-
-- 合法口径 = milestones list 的 `number`（如 850012），设置成功后回读一致。
-- 非法/不存在 number（3、999999）、非数字 → 4xx 可读错误，绝不 502。
-- 写入前预校验；失败请求保持原 milestone（必要时回滚），不清空既有值。
-- 上游真实故障（回读/预校验不可用）仍返回 5xx。
-"""
 import importlib
 
 import pytest
@@ -42,7 +35,6 @@ def _transport(monkeypatch, issue_responses, patch_resp=None, milestones=None,
 
 
 def test_valid_number_sets_and_reads_back(monkeypatch):
-    """AC1：milestone_id=850012（number）设置成功，响应回显回读 milestone。"""
     calls = _transport(monkeypatch, [
         {"title": "issue title", "milestone": None},
         {"title": "issue title", "milestone": {"number": 850012, "title": "weekly-03"}},
@@ -59,7 +51,6 @@ def test_valid_number_sets_and_reads_back(monkeypatch):
 
 @pytest.mark.parametrize("bad", [3, 999999])
 def test_invalid_number_returns_400_without_patch(monkeypatch, bad):
-    """AC2（Issue #1005 起）：不存在的 id/number → 400 可读错误，无 502，且不发出 PATCH。"""
     calls = _transport(monkeypatch, [
         {"title": "issue title", "milestone": {"number": 850012, "title": "weekly-03"}},
     ])
@@ -72,19 +63,17 @@ def test_invalid_number_returns_400_without_patch(monkeypatch, bad):
     assert ei.value.status_code == 400
     assert f"milestone_id={bad}" in ei.value.detail["message"]
     assert "number" in ei.value.detail["message"]
-    assert "850012" in ei.value.detail["message"]  # 给出合法取值来源/可用值
+    assert "850012" in ei.value.detail["message"]
     assert [c for c in calls if c[0] == "PATCH"] == []
 
 
 def test_non_numeric_milestone_id_rejected_by_contract():
-    """AC2：非数字 → 契约层 4xx（Pydantic ValidationError，文案指向合法取值来源）。"""
     with pytest.raises(ValidationError) as ei:
         gra.IssueUpdateBody(milestone_id="abc")
     assert "milestone number" in str(ei.value)
 
 
 def test_readback_mismatch_rolls_back_existing_milestone(monkeypatch):
-    """AC3：先挂 850012，请求 850013 后上游回读为空 → 422，回滚并回读确认为原 milestone=850012。"""
     calls = _transport(monkeypatch, [
         {"title": "issue title", "milestone": {"number": 850012, "title": "weekly-03"}},
         {"title": "issue title", "milestone": None},
@@ -103,7 +92,6 @@ def test_readback_mismatch_rolls_back_existing_milestone(monkeypatch):
 
 
 def test_rollback_silently_ignored_reports_not_restored(monkeypatch):
-    """AC3：回滚 PATCH 被上游静默忽略时，回读确认失败必须标注「原值未恢复」，不得谎称已回滚。"""
     calls = _transport(monkeypatch, [
         {"title": "issue title", "milestone": {"number": 850012, "title": "weekly-03"}},
         {"title": "issue title", "milestone": None},
@@ -123,7 +111,6 @@ def test_rollback_silently_ignored_reports_not_restored(monkeypatch):
 
 
 def test_milestone_scan_does_not_stop_at_short_page(monkeypatch):
-    """Spec：上游静默钳制页大小时，不能以「本页不足 per_page」提前结束，必须扫到空页。"""
     pages = {
         1: [{"number": 1, "title": "a"}, {"number": 2, "title": "b"}],
         2: [{"number": 850012, "title": "weekly-03"}],
@@ -146,7 +133,6 @@ def test_milestone_scan_does_not_stop_at_short_page(monkeypatch):
 
 
 def test_upstream_unavailable_during_readback_still_5xx(monkeypatch):
-    """AC4：回读时上游真实不可用 → 502（不被 4xx 掩盖）。"""
     from src.domains.mgmt.user.repo_manager import UpstreamAPIError
 
     calls = []

@@ -1,22 +1,3 @@
-"""Issue #1071: pending_self_report 超时兜底误杀「执行中会重启主控」的部署类长任务——活跃流豁免测试。
-
-复现生产误杀链路：
-  部署类任务执行中重启主控 → terminate_active_agents 把 REMOTE 任务置
-  pending_self_report（pending_since 记在重启时刻）→ 兜底扫描按
-  PENDING_SELF_REPORT_TIMEOUT_SECONDS（原默认 1800s）判 timeout_failed →
-  worker 真实完成上报被终态幂等拒收 → 状态与实际结果相反。
-
-修复（Spec 三条路径）：
-1. 判死前活跃流豁免：task_messages 最新一条写入距 now < 600s → 跳过本轮判死；
-   无消息/解析失败回退原判死逻辑（Spec：数据缺失不豁免）。
-2. PENDING_SELF_REPORT_TIMEOUT_SECONDS 默认 1800 → 5400（env 可配不变）。
-3. worker 成功上报遇 timeout_failed 终态且执行流证据齐全 → 告警日志（含 task_id、
-   时间线），终态不翻转（幂等保护保留）。
-
-本文件覆盖 Spec 验收：
-- 活跃流豁免（执行流在写 → 不判死，等下轮）；沉默判死保留（停止写入 → 照常回收）；
-- 无消息回退；阈值默认值与窗口边界；上报告警；普通路径回归。
-"""
 import json
 import os
 import sys
@@ -34,7 +15,6 @@ RT_REMOTE = 9321
 CRED_REMOTE = 9421
 RK = "gitcode:longtask/test1071"
 
-# 与实现常量对齐（Issue #1071 新默认值）
 PENDING_TIMEOUT_DEFAULT = 5400
 STREAM_ACTIVE_WINDOW = 600
 
@@ -112,7 +92,6 @@ def _seed_exec(exec_id):
 
 
 def _seed_message(tid, age_seconds):
-    """活跃流证据：按 report_messages 同源口径写 UTC ISO created_at。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -143,13 +122,9 @@ def _fixture():
     _clean()
 
 
-# =====================================================================
-# T1 · 活跃流豁免：执行流仍在写入 → 不判死（核心误杀场景回归）
-# ======================================================================
 
 class TestActiveStreamExemption:
     def test_recent_task_message_blocks_timeout(self):
-        """部署类长任务：重启后 pending 超 1800s，但执行流 60s 前仍在写 → 不判 timeout_failed。"""
         from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i1071_a1", 10801,
@@ -161,7 +136,6 @@ class TestActiveStreamExemption:
         assert _busy(RT_REMOTE) == 1, "豁免路径不得释放 busy 槽"
 
     def test_message_at_window_edge_599s_exempts(self):
-        """豁免窗口边界：最新写入 599s 前（<600s）→ 豁免。"""
         from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i1071_a2", 10802,
@@ -171,13 +145,9 @@ class TestActiveStreamExemption:
         assert _task_status("t_i1071_a2") == "pending_self_report"
 
 
-# =====================================================================
-# T2 · 沉默判死保留：执行流停止写入 → 照常回收（兜底语义不削弱）
-# ======================================================================
 
 class TestSilentTimeoutStillSwept:
     def test_stale_stream_over_timeout_swept_full_chain(self):
-        """沉默（消息停在 700s 前）且 pending_since 已过 5400s → timeout_failed 全链路。"""
         from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i1071_s1", 10803,
@@ -196,7 +166,6 @@ class TestSilentTimeoutStillSwept:
         assert _busy(RT_REMOTE) == 0
 
     def test_silent_stream_sweep_delayed_until_quiet_600s(self):
-        """执行流刚沉默（100s 前最后写入）且 pending 已超阈值 → 本轮仍豁免（600s 静默窗），下轮才回收。"""
         from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i1071_s2", 10804,
@@ -207,9 +176,6 @@ class TestSilentTimeoutStillSwept:
             "沉默未满 600s 静默窗时先豁免一轮，避免扫描间隙误杀"
 
 
-# =====================================================================
-# T3 · 无消息回退：task_messages 无记录 → 原判死逻辑（Spec：数据缺失不豁免）
-# ======================================================================
 
 class TestNoMessagesFallback:
     def test_no_messages_expired_pending_still_swept(self):
@@ -221,13 +187,9 @@ class TestNoMessagesFallback:
         assert _task_status("t_i1071_n1") == "timeout_failed"
 
 
-# =====================================================================
-# T4/T5 · 阈值默认值 5400 + 窗口边界
-# ======================================================================
 
 class TestTimeoutThresholdDefault:
     def test_default_is_5400(self):
-        """Spec：默认 1800 → 5400（覆盖部署类任务重启后剩余工序时长）。"""
         import importlib
         import src.domains.runtime.engine.scheduler as sched
         importlib.reload(sched)
@@ -238,18 +200,14 @@ class TestTimeoutThresholdDefault:
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i1071_w1", 10806,
                    pending_since=_iso(_utcnow() - timedelta(seconds=5300)))
-        _seed_message("t_i1071_w1", age_seconds=5900)  # 沉默，但阈值未到
+        _seed_message("t_i1071_w1", age_seconds=5900)
         _sweep_pending_self_report_timeouts()
         assert _task_status("t_i1071_w1") == "pending_self_report"
 
 
-# =====================================================================
-# T6 · 上报告警：成功上报遇 timeout_failed 终态 + 证据齐全 → 告警日志
-# ======================================================================
 
 class TestLateSuccessWarning:
     def test_complete_after_timeout_failed_with_evidence_logs_warning(self, caplog):
-        """worker 真实完成上报被终态拒收 → warning 含 task_id/时间线，终态不翻转。"""
         from src.domains.runtime.engine.service import complete_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0)
         _seed_task("t_i1071_w1a", 10807, status="timeout_failed",
@@ -263,7 +221,6 @@ class TestLateSuccessWarning:
                    for r in caplog.records), "迟到上报应走 skip 日志（终态语义由上游复活机制承担）"
 
     def test_complete_after_timeout_failed_without_evidence_no_warning(self, caplog):
-        """无执行流证据（task_messages 空）→ 不告警（维持原 skip 日志），终态不变。"""
         from src.domains.runtime.engine.service import complete_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0)
         _seed_task("t_i1071_w2", 10808, status="timeout_failed",
@@ -276,13 +233,9 @@ class TestLateSuccessWarning:
         assert any("skip complete_task" in r.message for r in caplog.records), "无证据迟到上报同样走 skip"
 
 
-# =====================================================================
-# T7 · 普通路径回归（新常量下复刻 #537 关键语义）
-# ======================================================================
 
 class TestRegressionNormalPaths:
     def test_pending_self_report_completes_normally(self):
-        """普通路径：pending 期间 worker 自报完成 → completed（活跃豁免不影响自报放行）。"""
         from src.domains.runtime.engine.service import complete_task
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task("t_i1071_r1", 10809,
@@ -292,7 +245,6 @@ class TestRegressionNormalPaths:
         assert _task_status("t_i1071_r1") == "completed"
 
     def test_timeout_failed_still_rejects_late_update(self):
-        """终态幂等回归：timeout_failed 不被 update_task_status 覆盖为 completed。"""
         from src.domains.runtime.engine.service import update_task_status
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=0)
         _seed_task("t_i1071_r2", 10810, status="timeout_failed")

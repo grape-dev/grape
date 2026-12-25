@@ -1,9 +1,3 @@
-"""场景用例代码：OAuth userinfo 端点与字段口径（华为渠道，S1–S7）。
-
-对应用例表：`docs/weekly-11/oauth-userinfo-endpoint-design.md` §4。
-现场：换 code 成功、拉用户信息 500（端点错）→ 回调 ?oauth_error=user_info_failed；
-另两处配置错（name_field=nickName、scope=openid）不报错但昵称恒空。
-"""
 from __future__ import annotations
 
 import json
@@ -37,14 +31,12 @@ class _Resp:
         return self._body
 
     def raise_for_status(self):
-        """模拟 requests：>=400 抛异常（改造后的代码先看 status、不再依赖它）。"""
         if self.status_code >= 400:
             raise RuntimeError(f"{self.status_code} Server Error: simulated for url")
 
 
 @pytest.fixture()
 def wired(monkeypatch):
-    """接管渠道卡与 requests.get，记录调用参数。"""
     from src.domains.mgmt.auth import providers as P
 
     calls: list[dict] = []
@@ -66,7 +58,6 @@ def _info(provider="huawei", token="tk-abc/+= "):
 
 
 def test_s1_token_in_url_skips_bearer(wired):
-    """S1：{access_token} 占位 → token 进查询参数（urlencode），且不发 Authorization。"""
     info = _info(token="a b+c")
     assert info and info["external_id"] == "id-1"
     url = wired[0]["url"]
@@ -75,7 +66,6 @@ def test_s1_token_in_url_skips_bearer(wired):
 
 
 def test_s2_bearer_when_no_placeholder(monkeypatch, wired):
-    """S2：无占位 → 发 Authorization: Bearer。"""
     from src.domains.mgmt.auth import providers as P
     card = dict(CARD, user_url="https://api.github.invalid/user")
     monkeypatch.setattr(P, "get_provider", lambda provider: card)
@@ -85,13 +75,11 @@ def test_s2_bearer_when_no_placeholder(monkeypatch, wired):
 
 
 def test_s3_name_field_hit(wired):
-    """S3：name_field=displayName 命中 → external_name 取该字段，不触发回落告警。"""
     info = _info()
     assert info["external_name"] == "Zhang San"
 
 
 def test_s4_name_field_miss_falls_back(monkeypatch, wired, caplog):
-    """S4：卡上 name_field 配错（nickName）→ 回落 displayName 并告警（不静默空名）。"""
     from src.domains.mgmt.auth import providers as P
     card = dict(CARD, name_field="nickName")
     monkeypatch.setattr(P, "get_provider", lambda provider: card)
@@ -103,7 +91,6 @@ def test_s4_name_field_miss_falls_back(monkeypatch, wired, caplog):
 
 
 def test_s5_userinfo_500_is_diagnosable(wired, monkeypatch, caplog):
-    """S5：userinfo 500 → 返回 None；日志带状态码、打码端点、响应片段，且不含 token。"""
     monkeypatch.setattr("requests.get",
                         lambda *a, **k: _Resp(500, {}, text="<html>error</html>"))
     with caplog.at_level(logging.WARNING):
@@ -116,7 +103,6 @@ def test_s5_userinfo_500_is_diagnosable(wired, monkeypatch, caplog):
 
 
 def test_s6_missing_avatar_is_empty(monkeypatch, wired):
-    """S6：avatar_field 指向不存在的键 → 空头像，不抛。"""
     from src.domains.mgmt.auth import providers as P
     card = dict(CARD, avatar_field="notThere")
     monkeypatch.setattr(P, "get_provider", lambda provider: card)
@@ -125,7 +111,6 @@ def test_s6_missing_avatar_is_empty(monkeypatch, wired):
 
 
 def test_s7_channel_cards_and_scope(monkeypatch):
-    """S7：两个配置文件 huawei 三字段正确；build_auth_url 的跳转带 scope。"""
     for rel in ("configs/oauth-providers.json", "configs/oauth-providers.example.json"):
         h = json.loads((ROOT / rel).read_text(encoding="utf-8"))["huawei"]
         assert h["user_url"].startswith("https://account.cloud.huawei.com/rest.php")

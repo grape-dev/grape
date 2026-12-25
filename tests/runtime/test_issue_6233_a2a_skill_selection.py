@@ -1,11 +1,3 @@
-"""Issue #6233：A2A context 点名目标技能优先于场景节点绑定。
-
-覆盖三键行为：
-1. 显式字段（skill_id / skill）最优先；
-2. context 显式命名的已注册技能次优先（origin=context_named）；
-3. 未点名 / 歧义 / 未注册 → 返回空，调用方保持节点绑定兜底；
-4. 技能来源标注区分 context_named 与 bound（agent_logs source）。
-"""
 import os
 import tempfile
 
@@ -21,8 +13,6 @@ from src.domains.runtime.engine.skill_materialize import (
 
 @pytest.fixture(autouse=True)
 def _context_named_on(monkeypatch):
-    """These cases cover the switch-on semantics; the default (off) case lives
-    in test_context_named_off_by_default_keeps_node_binding."""
     monkeypatch.setenv(getattr(sel, "CONTEXT_NAMED_ENV",
                                  "GRAPE_A2A_CONTEXT_NAMED_SKILL"), "1")
 
@@ -56,8 +46,6 @@ def test_context_named_registered_skill_is_selected():
 
 
 def test_self_reported_source_skill_is_not_a_target():
-    # A context that opens with the sending node's own skill name is a self
-    # report, not a request for the downstream skill.
     with patch("src.domains.runtime.public.skill_names_active_scoped",
                return_value={"flywheel-persist"}), \
             patch("src.domains.mgmt.public.resolve_skill_dispatch",
@@ -69,10 +57,6 @@ def test_self_reported_source_skill_is_not_a_target():
 
 
 def test_context_named_off_by_default_keeps_node_binding(monkeypatch):
-    # A skill named in the change card is the object being changed, not the
-    # skill the next hop must run. With the switch off (default) the prose
-    # must not rewrite the node binding (Issue #887: node name + other skill
-    # id produced a mismatched task).
     monkeypatch.delenv(getattr(sel, "CONTEXT_NAMED_ENV",
                                 "GRAPE_A2A_CONTEXT_NAMED_SKILL"), raising=False)
     context = "target_skill=named-skill (repo .grape/skills/auto/, v1.0.0)"
@@ -85,8 +69,6 @@ def test_context_named_off_by_default_keeps_node_binding(monkeypatch):
 
 
 def test_explicit_marker_beats_other_named_skill_in_handoff():
-    # review→gate 自然交接正文常同时出现源/目标技能名；显式标记档应选中目标，
-    # 不得把「顺带提及的源技能」并入同一候选池判歧义而回落 bound。
     context = "目标技能 flywheel-gate 接办后续审查，勿用 flywheel-review"
     with patch("src.domains.runtime.public.skill_names_active_scoped",
                return_value={"flywheel-gate", "flywheel-review"}), \
@@ -98,7 +80,6 @@ def test_explicit_marker_beats_other_named_skill_in_handoff():
 
 
 def test_weak_candidate_requires_leading_token():
-    # 正文顺带提及（无动作词/标记、非句首）不应被当作点名。
     with patch("src.domains.runtime.public.skill_names_active_scoped",
                return_value={"flywheel-review"}):
         out = sel.select_target_skill(
@@ -107,7 +88,6 @@ def test_weak_candidate_requires_leading_token():
 
 
 def test_repo_unresolved_context_name_falls_back():
-    # 活跃名集合含该技能（可能为跨仓同名 repo 技能），但本仓解析不到 → 不下发。
     def _unresolved(name, sid=0, **kwargs):
         return {"skill_id": 0, "skill_name": name, "skill_path": name,
                 "degraded": True, "skill_source": "unresolved"}
@@ -131,7 +111,6 @@ def test_unregistered_context_skill_falls_back_empty():
 
 
 def test_ambiguous_context_names_fall_back_empty():
-    # 同一档（动作词档）同时命中两个已注册技能 → 档内歧义，回落 bound。
     with patch("src.domains.runtime.public.skill_names_active_scoped",
                return_value={"flywheel-gate", "flywheel-review"}):
         out = sel.select_target_skill(
@@ -144,7 +123,6 @@ def test_no_named_skill_keeps_bound_fallback():
     assert out["skill_name"] == "" and out["origin"] == ""
 
 def test_later_sentence_mention_not_picked():
-    # 首句之外的顺带提及不作目标技能（Spec 只认首句点名形态）。
     with patch("src.domains.runtime.public.skill_names_active_scoped",
                return_value={"flywheel-gate"}):
         out = sel.select_target_skill(

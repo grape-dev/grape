@@ -1,13 +1,3 @@
-"""IM 回复长度上限（2026-11-19：2000 → 10000 字符）回归。
-
-现象：IM（飞书/企微/微信/钉钉）里 agent 回复到 2000 字就被硬切，后面内容全丢。
-根因：handler_async / vod_handler_async 各自写死 `[:2000]`。
-
-本测试锁：
-  1. 上限口径 = 10000（单一来源 reply_limits.MAX_REPLY_CHARS）；
-  2. chat / VOD 两条回复链路都按该口径切片，源码里不再有 `[:2000]`；
-  3. 飞书卡片请求体 30KB 上限 → 长正文按 6000 字符切块发多张卡片，且内容不丢、每张 <30KB。
-"""
 import json
 import os
 import sys
@@ -18,14 +8,14 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.engine.agent import _backend_for_engine  # noqa: F401,E402
-from src.domains.runtime.im import feishu_async  # noqa: E402
-from src.domains.runtime.im.feishu_async import (  # noqa: E402
+from src.domains.runtime.engine.agent import _backend_for_engine
+from src.domains.runtime.im import feishu_async
+from src.domains.runtime.im.feishu_async import (
     BotContext, FeishuAsync, FEISHU_CARD_TEXT_CHARS, _card_text_parts,
 )
-from src.domains.runtime.im.reply_limits import MAX_REPLY_CHARS  # noqa: E402
+from src.domains.runtime.im.reply_limits import MAX_REPLY_CHARS
 
-FEISHU_CARD_MAX_BYTES = 30 * 1024  # 飞书卡片请求体上限（超了报 230025）
+FEISHU_CARD_MAX_BYTES = 30 * 1024
 
 
 class _Resp:
@@ -73,7 +63,6 @@ def test_reply_cap_is_10000():
 
 
 def test_both_reply_chains_use_shared_cap():
-    """chat / VOD 两条链路都走共享常量，源码里不允许再写死 [:2000]。"""
     handler = open(os.path.join(ROOT, "src/domains/runtime/im/handler_async.py"), encoding="utf-8").read()
     vod = open(os.path.join(ROOT, "src/domains/runtime/im/vod_handler_async.py"), encoding="utf-8").read()
     assert "output[:_MAX_REPLY_CHARS]" in handler
@@ -88,7 +77,7 @@ def test_card_text_parts_no_content_loss():
     parts = _card_text_parts(text)
     assert len(parts) >= 2
     assert all(len(p) <= FEISHU_CARD_TEXT_CHARS for p in parts)
-    assert "\n".join(parts) == text  # 按行切 → 拼回去与原文一致
+    assert "\n".join(parts) == text
 
 
 def test_card_text_parts_hard_splits_single_long_line():
@@ -104,12 +93,11 @@ def test_short_text_single_part_unchanged():
 
 @pytest.mark.asyncio
 async def test_long_chat_reply_sent_as_multiple_cards_under_30kb():
-    """10000 字回复 → 多张卡片，每张请求体 <30KB，且不丢内容。"""
     api = _api(_Session())
     sess = _Session()
     api._get_session = _mk_sess(sess)
 
-    text = "中" * MAX_REPLY_CHARS  # 最坏情况：全中文，UTF-8 3 字节/字
+    text = "中" * MAX_REPLY_CHARS
     msg_id = await api.send_card_to_chat(BotContext(app_id="a", app_secret="s"),
                                          "oc_chat_1", text, title="Chat Agent")
     assert msg_id == "om_1"

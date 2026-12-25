@@ -308,7 +308,6 @@ def test_issue_flow_closes_loop():
     assert "uploader的大文件上传功能" in files["issue/similar.md"]
     assert not service.queue.rows
 
-    # 再次触发：快照 hash 相同，直接跳过
     trigger2 = service._normalize_webhook(
         {"issue": {"number": 123}, "repository": {"full_name": "acme/demo"}},
         "github", None)[0]
@@ -316,7 +315,6 @@ def test_issue_flow_closes_loop():
     assert service.evaluator.evaluate(work2) == "skipped"
     assert not service.queue.rows
 
-    # 治理巡检：篡改文件后重新入队
     service.store.files[TARGET].files["issue/github-issue-123/issue.md"] = "tampered"
     assert service.governance.inspect(TARGET) == 1
     assert len(service.queue.rows) == 1

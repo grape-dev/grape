@@ -1,19 +1,3 @@
-"""Issue #2462 B1：lib 读分支「取行位置」回归（同步 `arch-weekly-11` 引入的两处缺陷）。
-
-两类缺陷同一个根因——把 `row = c.fetchone()` / `rows = c.fetchall()` 留在
-`if lib is not None: … else: c.execute(…)` 的**外面**：
-
-1. `upsert_skill_obs`（`src/domains/mgmt/user/db.py`）
-   - `scope='repo'` 分支只执行 SQL 不取行 → `UnboundLocalError: row`（接口 409「记录写入失败」）；
-   - `scope!='repo'` 且 lib 可用时，lib 返回的行被紧随其后的 `c.fetchone()` 覆盖成 None
-     → 误判为"不存在"走 INSERT，撞同名唯一键。
-2. `list_event_action_filters`（`src/domains/mgmt/routes/settings.py`）
-   - 有 `block_changes` 列的分支不取行 → `UnboundLocalError: rows`（接口 500）；
-   - lib 分支的结果被 `c.fetchall()` 覆盖 → lib 模式下列表恒空（视图退役后静默返回空）。
-
-沙箱里 lib 默认关闭（`uses_own_dsn` 为 False），这类缺陷在常规用例里看不见，
-因此两个方向都要测：lib 关闭时的本地兜底路径 + lib 打开时的 lib 结果必须被采用。
-"""
 import types
 
 from src.kernel import domain_read
@@ -23,7 +7,6 @@ from src.domains.mgmt.user import db as user_db
 
 
 def _stub_runtime_lib(monkeypatch, **attrs):
-    """把 `domain_read.runtime_lib` 换成固定桩（模拟 lib 可用）。"""
     stub = types.SimpleNamespace(
         read_one=attrs.get("read_one", lambda *a, **k: None),
         read_all=attrs.get("read_all", lambda *a, **k: []),
@@ -43,7 +26,6 @@ def _delete_skill(name: str) -> None:
 
 class TestUpsertSkillObs:
     def test_repo_scope_inserts_and_returns_id(self):
-        """repo 分支必须自己取行：修复前 `row` 未绑定 → 返回 None（接口 409）。"""
         _delete_skill("libreg-repo")
         sid = user_db.upsert_skill_obs(
             "repo", "owner/libreg-repo", "libreg-repo", "sre", "repo skill", "obs/libreg-repo")
@@ -56,7 +38,6 @@ class TestUpsertSkillObs:
         _delete_skill("libreg-repo")
 
     def test_user_scope_uses_the_lib_row_instead_of_inserting(self, monkeypatch):
-        """lib 返回的行不能被 `c.fetchone()` 覆盖：应走 UPDATE 原语，而不是新增一行。"""
         _delete_skill("libreg-user")
         with db_lock:
             c = db.cursor()
@@ -117,7 +98,6 @@ class _FakeDB:
 
 class TestListEventActionFilters:
     def test_rows_are_fetched_when_block_changes_column_exists(self, monkeypatch):
-        """有 block_changes 列的分支必须自己取行（修复前 `rows` 未绑定 → 500）。"""
         fake = _FakeDB([(0, "id", "INTEGER"), (1, "block_changes", "TEXT")])
         fake.cursor_obj._rows = []
         monkeypatch.setattr("src.kernel.session_manager.db", fake, raising=True)
@@ -129,8 +109,7 @@ class TestListEventActionFilters:
         assert any("block_changes" in sql and "SELECT" in sql for sql in fake.cursor_obj.executed)
 
     def test_lib_rows_survive_the_following_fetchall(self, monkeypatch):
-        """lib 分支的结果不能被紧随其后的 `c.fetchall()` 覆盖（否则 lib 模式恒空）。"""
-        fake = _FakeDB([(0, "id", "INTEGER")])  # 旧表：无 block_changes → 走 else 分支
+        fake = _FakeDB([(0, "id", "INTEGER")])
         monkeypatch.setattr("src.kernel.session_manager.db", fake, raising=True)
         monkeypatch.setattr("src.kernel.session_manager.db_lock", __import__("contextlib").nullcontext(),
                             raising=True)

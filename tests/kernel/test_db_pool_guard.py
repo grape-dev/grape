@@ -1,15 +1,3 @@
-"""连接池僵死防护回归用例（2026-11-23 mgmt 进程全站僵死事故）。
-
-事故形状：池上限 16 < anyio 线程上限 40；慢语句占满连接后 dbutils 的
-blocking=True 让所有后到线程（含事件循环主线程）无限期阻塞，进程活着但
-连静态文件都不再响应。
-
-本用例固定三条不变量：
-1. 只读判定必须认注释开头 / WITH(CTE) / EXPLAIN —— 漏判会让池化连接粘在
-   线程上不归还；
-2. 池满时借连接必须**快速失败**（超时抛错），不允许无限期挂死；
-3. anyio 线程上限必须被收敛到不超过池上限。
-"""
 import threading
 
 import pytest
@@ -36,11 +24,10 @@ def test_read_only_statement_detection(sql, expected):
 
 
 class TooManyConnectionsError(Exception):
-    """与 dbutils.pooled_db.TooManyConnectionsError 同名——借连接逻辑按类型名判定。"""
+    pass
 
 
 class _ExhaustedPool:
-    """永远报池满的桩池：模拟 dbutils blocking=False 下的 TooManyConnectionsError。"""
 
     def __init__(self):
         self._idle_cache = []
@@ -52,7 +39,6 @@ class _ExhaustedPool:
 
 
 def test_borrow_fails_fast_when_pool_exhausted(monkeypatch):
-    """池满时必须在 DB_POOL_WAIT_TIMEOUT 内抛错，而不是无限阻塞。"""
     monkeypatch.setattr(mysql_compat, "_DB_POOL_WAIT_TIMEOUT", 0.2)
     monkeypatch.setattr(mysql_compat, "_DB_POOL_WARN_WAIT", 0.05)
 
@@ -80,11 +66,11 @@ def test_release_thread_connection_returns_borrowed_conn():
         def close(self):
             closed["n"] += 1
 
-    inst._pool = object()  # 只要求非 None
+    inst._pool = object()
     inst._local.conn = _Conn()
     assert inst.release_thread_connection() is True
     assert closed["n"] == 1
-    assert inst.release_thread_connection() is False  # 幂等
+    assert inst.release_thread_connection() is False
 
 
 def test_release_all_thread_connections_uses_registry():
@@ -119,11 +105,10 @@ def test_watchdog_thread_is_daemon(monkeypatch):
     assert db_pool_guard.start_watchdog() is True
     names = [t.name for t in threading.enumerate()]
     assert "db-pool-watchdog" in names
-    assert db_pool_guard.start_watchdog() is False  # 幂等
+    assert db_pool_guard.start_watchdog() is False
 
 
 def test_guard_applies_thread_limit_inside_event_loop(monkeypatch):
-    """anyio 4 只能在运行中的事件循环里设上限 —— lifespan 启动时必须生效。"""
     import anyio.to_thread
     from fastapi import FastAPI
     from starlette.testclient import TestClient
@@ -145,7 +130,6 @@ def test_guard_applies_thread_limit_inside_event_loop(monkeypatch):
 
 
 def test_request_middleware_releases_stuck_connections(monkeypatch):
-    """请求收尾必须兜底归还本线程被粘住的池连接（正常路径下应为 0）。"""
     from fastapi import FastAPI
     from starlette.testclient import TestClient
 

@@ -1,14 +1,3 @@
-"""stage 子进程的生命周期判定与收敛。
-
-``step/{stage}/run`` 启动 ``run_analysis`` 子进程后，状态落在该 stage 目录的
-``run.json``。本模块把「脱离启动 / pid 判活 / 复用或重发 / 终态收敛 / 轮询载荷」
-收敛到一处口径，由运行时在启动点与 ``step/run`` 入口复用；路由与任务目录约定
-仍归运行时仓库（见 ``docs/issue-4833/integration.md``）。
-
-判活依赖 ``run.json`` 的 ``pid`` / ``pgid`` / ``cmdline``：pid 可能被系统复用，
-所以存活必须通过进程组校验，``/proc/<pid>/cmdline`` 可读时再校验前缀；无 ``/proc``
-或 cmdline 暂空（fork/exec 窗口）时保留进程组口径，宁可复用也不重复拉起。
-"""
 from __future__ import annotations
 
 import logging
@@ -148,7 +137,6 @@ def _norm_state(state) -> dict:
     return dict(state) if isinstance(state, Mapping) else {}
 
 
-# ── 路径 ──────────────────────────────────────────────────────────────────
 
 def stage_paths(run_dir, stage) -> dict:
     raw = str(run_dir or "").strip()
@@ -167,7 +155,6 @@ def read_stage_state(state_path) -> dict:
     return _norm_state(read_json(str(state_path)))
 
 
-# ── 判活 ──────────────────────────────────────────────────────────────────
 
 def is_pid_alive(pid) -> bool:
     target = _int_or_zero(pid)
@@ -181,7 +168,6 @@ def is_pid_alive(pid) -> bool:
         pass
     except OSError:
         return False
-    # 已退出但尚未被回收的子进程（Z/X）仍能通过 kill(0) 探测，按已死处理。
     return _read_proc_state(target) not in _ZOMBIE_STATES
 
 
@@ -206,7 +192,6 @@ def _read_proc_state(pid) -> str:
             raw = handle.read()
     except OSError:
         return ""
-    # /proc/<pid>/stat: pid (comm) state ...；comm 可含空格与括号。
     tail = raw.rsplit(")", 1)[-1].strip()
     return tail[:1]
 
@@ -234,8 +219,6 @@ def verify_process_identity(pid, *, pgid=0, cmdline_marker="") -> dict:
     cmdline_ok = True
     if marker and running and not _PROC_UNAVAILABLE:
         joined = " ".join(cmdline)
-        # fork/exec 窗口内 cmdline 可能短暂为空：无法核验身份时按存活复用，
-        # 否则 step/run 会在子进程刚拉起时误判 stale 并重复拉起。
         cmdline_ok = not joined or marker in joined
 
     return {
@@ -297,7 +280,6 @@ def plan_stage_dispatch(state, *, max_redispatch=1) -> dict:
     return {"action": action, "redispatch": redispatch, **info}
 
 
-# ── 启动 ──────────────────────────────────────────────────────────────────
 
 def _open_redirect(path):
     if not path:
@@ -315,7 +297,6 @@ _REAP_MARKER = "_stage_process_reaping"
 
 
 def _reap_async(process) -> bool:
-    """后台等待子进程退出，回收其内核进程表项，避免留下僵尸。"""
     if process is None or not callable(getattr(process, "wait", None)):
         return False
     try:
@@ -328,7 +309,7 @@ def _reap_async(process) -> bool:
     def _wait():
         try:
             process.wait()
-        except Exception as exc:  # noqa: BLE001 - 回收失败只记录，不影响派发结果
+        except Exception as exc:
             log.debug("run_stage_process: reap failed: %s", exc)
 
     threading.Thread(
@@ -342,8 +323,6 @@ def spawn_detached(argv, *, cwd=None, stdout_path=None, stderr_path=None,
     if not command or not command[0]:
         raise StageProcessSpawnError("spawn 需要非空 argv")
 
-    # 子进程不得继承密钥环本地运维权限标记（否则单进程父进程派生的 stage
-    # 子进程会同时满足 caller_domain()==None + 标记，绕过写/DDL 门禁）。
     from src.kernel.security_audit import strip_keyring_local_admin_env
     child_env = strip_keyring_local_admin_env(env)
 
@@ -361,7 +340,7 @@ def spawn_detached(argv, *, cwd=None, stdout_path=None, stderr_path=None,
                 close_fds=True,
                 env=child_env,
             )
-        except Exception as exc:  # noqa: BLE001 - 统一收敛为可判定启动失败
+        except Exception as exc:
             raise StageProcessSpawnError(f"spawn 失败: {exc}") from exc
     finally:
         for handle in (stdout, stderr):
@@ -378,7 +357,6 @@ def spawn_detached(argv, *, cwd=None, stdout_path=None, stderr_path=None,
         pid=proc.pid, pgid=pgid, cmdline_marker=marker, process=proc)
 
 
-# ── 状态写回 ──────────────────────────────────────────────────────────────
 
 def _record_start_locked(state, *, pid, pgid=None, cmdline_marker="",
                          redispatch=False, now=None, extra=None) -> dict:
@@ -454,7 +432,7 @@ def finish_stage_process(state_path, *, status=None, exit_code=None,
     if callable(flush):
         try:
             flush()
-        except Exception as exc:  # noqa: BLE001 - 落盘失败必须收敛为终态
+        except Exception as exc:
             failure = f"flush failed: {exc}"
             status = STATUS_FAILED
     with file_lock(path):
@@ -465,7 +443,6 @@ def finish_stage_process(state_path, *, status=None, exit_code=None,
         return state
 
 
-# ── 派发编排 ──────────────────────────────────────────────────────────────
 
 def _group_of(pid: int) -> int:
     try:
@@ -514,7 +491,6 @@ def _dead_message(state) -> str:
 
 
 def converge_dead_process(state_path, *, flush=None, now=None, error="") -> dict:
-    """把已死且无终态的 stage 收敛为 failed；存活/终态/未启动不动。"""
     path = str(state_path)
     state = _norm_state(read_json(path))
     info = inspect_stage_process(state)
@@ -529,7 +505,7 @@ def converge_dead_process(state_path, *, flush=None, now=None, error="") -> dict
     if callable(flush):
         try:
             flush()
-        except Exception as exc:  # noqa: BLE001 - 落盘失败同样收敛为终态
+        except Exception as exc:
             failure = f"flush failed: {exc}"
 
     with file_lock(path):
@@ -578,7 +554,6 @@ def dispatch_stage_process(state_path, spawn, *, max_redispatch=1,
                 "pgid": spawned.pgid}
 
 
-# ── 轮询载荷 ──────────────────────────────────────────────────────────────
 
 def poll_payload(state_path, *, meta_path=None) -> dict:
     path = os.path.abspath(str(state_path))
@@ -600,7 +575,6 @@ def poll_payload(state_path, *, meta_path=None) -> dict:
 
 
 class StageProcessFile:
-    """单个 stage 的 ``run.json`` 文件级门面；锁内读-改-原子写。"""
 
     def __init__(self, state_path, meta_path=None):
         path = str(state_path or "").strip()

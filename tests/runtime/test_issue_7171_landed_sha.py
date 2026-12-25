@@ -1,8 +1,3 @@
-"""Issue #7171：合入结果与 PR head 的一致性（landed_sha 口径）。
-
-覆盖：发起快照取重读的源分支 tip、落树核对走真实 provider 的提交图/提交树形态、
-未判定不记通过、block 模式阻断、事件载荷落树字段。
-"""
 from __future__ import annotations
 
 import urllib.parse
@@ -27,7 +22,6 @@ TREE_NEW = "2" * 40
 _USER = {"id": 1, "username": "tester", "auth_type": "session_token"}
 
 
-# ---------------------------------------------------------------- 纯函数
 
 def test_source_snapshot_uses_initiation_tip_and_flags_stale_recorded_head():
     r = evaluate_source_snapshot(HEAD_OLD, HEAD_NEW, "feat/issue-1")
@@ -65,7 +59,6 @@ def test_landed_tree_equal_is_equivalent_content():
 
 
 def test_landed_tree_different_alone_is_unverified():
-    """提交树不同不单独判 mismatch：merge/squash/rebase 落树含前进的 base。"""
     r = evaluate_landed(LANDED_OLD, HEAD_NEW, TREE_OLD, TREE_NEW)
     assert r["landed_sha_status"] == "unverified"
     assert r["landed_sha_mismatch"] is False
@@ -101,7 +94,6 @@ def test_landed_missing_sha_is_unknown():
     assert r["landed_sha_reason"] == "landed_sha_unresolved"
 
 
-# ---------------------------------------------------------------- 事件载荷
 
 def _merged_payload(head=HEAD_OLD, merge_commit="", squash_commit="",
                     method=""):
@@ -123,7 +115,6 @@ def test_event_landed_fields_carry_landed_sha():
 
 
 def test_event_landed_fields_extracts_dict_merge_commit():
-    """provider 以对象返回 merge_commit 时取其中的 sha，不产出 str(dict)。"""
     payload = {"pull_request": {"head": {"sha": HEAD_NEW},
                                 "merge_commit": {"sha": LANDED_OLD}},
                "merge_method": "merge"}
@@ -151,7 +142,6 @@ def test_event_landed_fields_non_ff_sha_difference_is_unverified():
 
 
 def test_event_landed_fields_object_sha_alone_is_not_matched():
-    """只有 object_attributes.sha 时不能当 landed，否则与 head 同值假 matched。"""
     payload = {"object_attributes": {"sha": HEAD_OLD},
                "pull_request": {"head": {"sha": HEAD_OLD}}}
     f = event_landed_fields(payload)
@@ -161,7 +151,6 @@ def test_event_landed_fields_object_sha_alone_is_not_matched():
     assert f["landed_sha_mismatch"] is False
 
 
-# ---------------------------------------------------------------- 合入路径
 
 def _detail(head_sha):
     return {
@@ -180,7 +169,6 @@ def _detail(head_sha):
 
 def _merge(monkeypatch, *, detail, tip_sha, landed_sha, landed_tree="",
            head_tree="", relation="", tip_fn=None):
-    """走真实 merge_pull 路径；上游用 provider 形态响应驱动，不 mock 解析函数。"""
     calls = {"gate": [], "merge": 0, "compare": 0, "commits": 0}
     head_at_merge = tip_sha or detail["head"]["sha"]
 
@@ -238,7 +226,6 @@ def _merge(monkeypatch, *, detail, tip_sha, landed_sha, landed_tree="",
 
 
 def test_commit_relation_derives_from_gitcode_merge_base(monkeypatch):
-    """GitCode compare 只有 merge_base_commit（无 ahead_by），按等值派生关系。"""
     for merge_base, expected in [
         (LANDED_OLD, "landed_in_head"),
         (HEAD_NEW, "head_in_landed"),
@@ -278,7 +265,6 @@ def test_commit_tree_sha_reads_tree_from_provider_commits(monkeypatch):
 
 
 def test_merge_stale_landed_snapshot_alarms_and_returns_real_landed_sha(monkeypatch):
-    """快照早于 head：落树内容更旧 → mismatch，响应回传真实 landed_sha。"""
     resp, calls = _merge(
         monkeypatch, detail=_detail(HEAD_NEW), tip_sha=HEAD_NEW,
         landed_sha=LANDED_OLD, relation="landed_in_head")
@@ -294,7 +280,6 @@ def test_merge_stale_landed_snapshot_alarms_and_returns_real_landed_sha(monkeypa
 
 
 def test_merge_repush_uses_initiation_tip_and_records_mismatch(monkeypatch):
-    """合入前源分支被重推：以发起时刻 tip 为落树基准，记录头快照偏差。"""
     resp, calls = _merge(
         monkeypatch, detail=_detail(HEAD_OLD), tip_sha=HEAD_NEW,
         landed_sha=HEAD_NEW, landed_tree=TREE_NEW, head_tree=TREE_NEW)
@@ -309,7 +294,6 @@ def test_merge_repush_uses_initiation_tip_and_records_mismatch(monkeypatch):
 
 
 def test_merge_initiation_reprobes_live_tip_when_cached_snapshot(monkeypatch):
-    """缓存快照不权威：合入发起回源实时 tip，不把落后快照当落树基准。"""
     calls = []
 
     def _tip(*a, **k):
@@ -329,7 +313,6 @@ def test_merge_initiation_reprobes_live_tip_when_cached_snapshot(monkeypatch):
 
 
 def test_merge_tree_equal_records_passed(monkeypatch):
-    """提交图分叉但两棵树相同 → tree_matched，合入日志记 passed。"""
     resp, calls = _merge(
         monkeypatch, detail=_detail(HEAD_NEW), tip_sha=HEAD_NEW,
         landed_sha=LANDED_OLD, relation="diverged",
@@ -342,7 +325,6 @@ def test_merge_tree_equal_records_passed(monkeypatch):
 
 
 def test_merge_unverified_is_not_recorded_passed(monkeypatch):
-    """关系/树都无法判定 → unverified，不得记 passed。"""
     resp, calls = _merge(
         monkeypatch, detail=_detail(HEAD_NEW), tip_sha=HEAD_NEW,
         landed_sha=LANDED_OLD, relation="diverged")
@@ -355,7 +337,6 @@ def test_merge_unverified_is_not_recorded_passed(monkeypatch):
 
 
 def test_merge_block_mode_stops_on_stale_head_snapshot(monkeypatch):
-    """block 模式：发起快照失配 → 409，且不调用上游 merge。"""
     monkeypatch.setenv("GRAPE_MERGE_LANDED_SHA_MODE", "block")
     with pytest.raises(HTTPException) as exc:
         _merge(monkeypatch, detail=_detail(HEAD_OLD), tip_sha=HEAD_NEW,
@@ -366,7 +347,6 @@ def test_merge_block_mode_stops_on_stale_head_snapshot(monkeypatch):
 
 
 def test_merge_block_mode_stops_on_unresolved_tip(monkeypatch):
-    """block 模式：源分支 tip 不可解析 → 409，不能放行未核对的落树。"""
     monkeypatch.setenv("GRAPE_MERGE_LANDED_SHA_MODE", "block")
     with pytest.raises(HTTPException) as exc:
         _merge(monkeypatch, detail=_detail(HEAD_OLD), tip_sha="",
@@ -377,7 +357,6 @@ def test_merge_block_mode_stops_on_unresolved_tip(monkeypatch):
 
 
 def test_pulls_get_gitcode_merged_detail_has_no_landed_sha(monkeypatch):
-    """GitCode 已合并详情 merge_commit_sha/sha 均为 null：不伪造 landed_sha。"""
     detail = {**_detail(HEAD_OLD), "state": "merged",
               "merged_at": "2026-12-17T23:40:39+08:00",
               "merge_commit_sha": None, "sha": None}
@@ -393,7 +372,6 @@ def test_pulls_get_gitcode_merged_detail_has_no_landed_sha(monkeypatch):
 
 
 def test_pulls_get_exposes_provider_landed_sha_object_form(monkeypatch):
-    """provider 以对象返回落树提交（merge_commit.sha）时回显 landed_sha。"""
     detail = {**_detail(HEAD_OLD), "state": "merged",
               "merge_commit": {"sha": LANDED_OLD}}
     monkeypatch.setattr(git_repo_api, "_repo_token", lambda *a, **k: "tok")
@@ -405,13 +383,11 @@ def test_pulls_get_exposes_provider_landed_sha_object_form(monkeypatch):
     resp = get_pull("o", "hello", 3870, user=_USER, p="gitcode")
     assert resp["landed_sha"] == LANDED_OLD
     assert resp["head_sha_at_merge"] == HEAD_OLD
-    # 详情/事件侧没有提交树，显式标 unverified，不当作一致。
     assert resp["landed_sha_status"] == "unverified"
     assert resp["landed_sha_mismatch"] is False
 
 
 def test_pulls_get_landed_uses_recorded_head_before_resync(monkeypatch):
-    """已合入详情的 head_sha_at_merge 取记录 head，不被 head 重同步换成当前 tip。"""
     detail = {**_detail(HEAD_OLD), "merged": True,
               "merge_commit": {"sha": LANDED_OLD}}
     ctx = {"head_ref": "feat/issue-1", "remote_sha": HEAD_NEW,

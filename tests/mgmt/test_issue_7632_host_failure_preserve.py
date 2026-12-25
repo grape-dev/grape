@@ -1,19 +1,3 @@
-"""Issue #7632：托管失败不得清零 webhook 凭据与场景/bot 标识，失败后必须与上游对账。
-
-锁定五条口径（对应审查清单 I1–I6）：
-
-1. 失败保留：``add_managed_repo`` 的 ``None`` 保留哨兵覆盖 **webhook_id /
-   dev_scene / bot_username** 三列（UPDATE 保留存量、INSERT 落默认空值）；
-   显式 ``0`` / ``""`` 仍是清零语义。
-2. 失败兜底注册：托管/修复失败分支不得改写既有凭据（用哨兵传参）。
-3. 归属回收保留：``clear_managed_repo_org_binding`` 不清 webhook_id，落
-   ``webhook_pending`` 待与上游核对；绑定投影带 host_status，pending 行必须走
-   重托管对账。
-4. 失败对账：``reconcile_after_host_failure`` 命中上游 hook → 复用写回；上游确认
-   无 hook → 只清 webhook_id、保留 secret；查不到结论 → 不动凭据；带冷却。
-5. 组织管理员放行：同组织 owner/admin 可重新托管他人托管的组织仓；普通成员与
-   跨组织仍被守卫拦截。
-"""
 from __future__ import annotations
 
 import uuid
@@ -67,7 +51,6 @@ def _secret(repo_key: str) -> str:
 
 
 class TestAddManagedRepoPreserveSentinel:
-    """三列 None 哨兵：失败兜底注册不得清零既有值。"""
 
     def test_none_sentinel_keeps_all_three_columns(self):
         from src.domains.mgmt.user.db import add_managed_repo
@@ -142,10 +125,10 @@ class TestOrgBindingReclaimKeepsHook:
             changed = clear_managed_repo_org_binding(repo_key, org["id"])
             assert changed == 1
             row = _row(repo_key)
-            assert row[0] == 321                       # hook id 保留
-            assert _secret(repo_key) == "s3cret"       # 密钥保留
-            assert row[2] == ""                        # 归属退回未归属
-            assert row[3] == "webhook_pending"         # 待与上游核对
+            assert row[0] == 321
+            assert _secret(repo_key) == "s3cret"
+            assert row[2] == ""
+            assert row[3] == "webhook_pending"
             assert row[4] == "org_reclaim"
             assert row[5]
         finally:
@@ -219,8 +202,6 @@ class TestFailureReconcile:
             _cleanup(repo_key)
 
     def test_confirmed_missing_clears_id_and_keeps_secret(self):
-        # 契约：finder 返回 None = 已读到完整 hooks 列表且确认无匹配 →
-        # 只清 webhook_id，密钥/场景/bot 标识保留为可恢复副本。
         owner, repo_key = _new_repo()
         try:
             _seed_row(repo_key, webhook_id=321, secret="s3cret",
@@ -289,7 +270,6 @@ class TestFailureReconcile:
 
 
 class TestFinderTriStateContract:
-    """真实 finder 契约：命中=int，确认无=None，无法判定=抛错。"""
 
     def test_generic_finder_contract(self, monkeypatch):
         from src.domains.mgmt.user import repo_manager as rm
@@ -303,7 +283,6 @@ class TestFinderTriStateContract:
         assert rm.find_existing_webhook("tok", "o", "r", "https://wh") is None
 
         monkeypatch.setattr(rm, "_req", lambda *a, **k: [])
-        # 空列表 = 确认无匹配（权限不足以 401/403 抛出，不折成空列表）
         assert rm.find_existing_webhook("tok", "o", "r", "https://wh") is None
 
         monkeypatch.setattr(rm, "_req", lambda *a, **k: {"error": "x"})
@@ -340,7 +319,6 @@ class TestFinderTriStateContract:
             "tok", "o", "r", "https://wh") is None
 
         monkeypatch.setattr(rm, "_github_req", lambda *a, **k: [])
-        # GitHub 权限不足返回 403/404 而非空列表，空列表即确认无 hook。
         assert rm.find_existing_github_webhook(
             "tok", "o", "r", "https://wh") is None
 
@@ -398,7 +376,6 @@ class TestFinderTriStateContract:
             monkeypatch.setattr(rm, "_req", lambda *a, **k: [])
             _seed_row(repo_key, webhook_id=321, secret="s3cret")
             out = _run()
-            # 空列表：读到完整列表且无匹配 = 确认不存在（首次托管/删净后常态）
             assert out["action"] == "missing"
             assert _row(repo_key)[0] == 0
             assert _secret(repo_key) == "s3cret"
@@ -406,7 +383,6 @@ class TestFinderTriStateContract:
             _seed_row(repo_key, webhook_id=321, secret="s3cret")
             monkeypatch.setattr(rm, "_req", lambda *a, **k: {"error": "x"})
             out = _run()
-            # 非列表响应无法判定 = unknown，凭据保持
             assert out["action"] == "unknown"
             assert _row(repo_key)[0] == 321
             assert _secret(repo_key) == "s3cret"
@@ -491,17 +467,11 @@ class TestOrgAdminOverride:
 class TestPostFailureReconcileHelper:
     def test_helper_swallows_errors(self):
         from src.domains.mgmt.routes.repos import _post_failure_reconcile
-        # 平台卡取不到 / 无契约实现时必须吞错，不影响失败响应主链
         _post_failure_reconcile("gitcode:no-such-owner/no-such-repo", "gitcode",
                                 "no-such-owner", "no-such-repo", "", "",
                                 "boom")
 
 class TestAlignFailureExitReconciled:
-    """对齐/重建失败出口不得据本地推断清凭据（Issue #7632 根因收口）。
-
-    形态：删旧返回 404（我们记的 id 不在）+ 建新 422（上游已有同 URL hook）。
-    旧实现按 ``removed`` 直接清空本地记录 → 上游仍在、本地为空，永久发散。
-    """
 
     def _row(self, repo_key):
         from src.domains.mgmt.user import webhook_alignment as wa
@@ -540,10 +510,10 @@ class TestAlignFailureExitReconciled:
             out = self._run_align(repo_key, find_fn=lambda *a: 321)
             assert out["action"] == "webhook_pending"
             row = _row(repo_key)
-            assert row[0] == 321                    # 复用写回，不再清 0
+            assert row[0] == 321
             assert _secret(repo_key) == "s3cret"
-            assert row[6] == "scene-a"              # 场景不被清
-            assert row[7] == "grape_bot"            # bot 用户名不被清
+            assert row[6] == "scene-a"
+            assert row[7] == "grape_bot"
             assert row[3] == "webhook_pending"
         finally:
             _cleanup(repo_key)
@@ -553,8 +523,8 @@ class TestAlignFailureExitReconciled:
         try:
             self._run_align(repo_key, find_fn=lambda *a: None, seed_hook_id=321)
             row = _row(repo_key)
-            assert row[0] == 0                      # 确认不存在：只清 hook id
-            assert _secret(repo_key) == "s3cret"    # 密钥留作可恢复副本
+            assert row[0] == 0
+            assert _secret(repo_key) == "s3cret"
             assert row[6] == "scene-a"
             assert row[7] == "grape_bot"
             assert row[3] == "webhook_missing"
@@ -571,9 +541,9 @@ class TestAlignFailureExitReconciled:
                     "GitCode API GET /hooks failed (504)")
             self._run_align(repo_key, find_fn=_raise, seed_hook_id=321)
             row = _row(repo_key)
-            assert row[0] == 321                    # 判不了就不动
+            assert row[0] == 321
             assert _secret(repo_key) == "s3cret"
-            assert row[3] == "webhook_pending"      # 失败态保留
+            assert row[3] == "webhook_pending"
         finally:
             _cleanup(repo_key)
 
@@ -593,7 +563,6 @@ class TestAlignFailureExitReconciled:
 
 
 class TestReconcileCandidateFallback:
-    """对账要换令牌再试：建 hook 失败往往就是第一把令牌无 hooks 权限。"""
 
     def test_second_candidate_token_wins(self):
         from unittest.mock import patch
@@ -625,7 +594,6 @@ class TestReconcileCandidateFallback:
 
 
 class TestRcInvalidateKeepsSecret:
-    """rc 失效清理不得清 webhook_secret（复审第 1 条）。"""
 
     def test_invalidate_keeps_secret_by_default(self):
         from src.domains.mgmt.user.repo_manager import invalidate_repo_bot_credentials
@@ -634,7 +602,7 @@ class TestRcInvalidateKeepsSecret:
             _seed_row(repo_key, webhook_id=321, secret="s3cret")
             invalidate_repo_bot_credentials(repo_key, "gitcode",
                                             reason="test-invalid", revoke_token=False)
-            assert _secret(repo_key) == "s3cret"      # 密钥保留
+            assert _secret(repo_key) == "s3cret"
             assert _row(repo_key)[0] == 321
         finally:
             _cleanup(repo_key)
@@ -653,12 +621,6 @@ class TestRcInvalidateKeepsSecret:
 
 
 class TestOrgOverrideWithEmptyRowOrg:
-    """组织管理员放行只认**DB 已记录的归属**（复审定稿，宁可少放不可错放）。
-
-    归属证据二选一：托管行 ``org_id`` 非空；或 ``organization.org_repo_key`` 指向本仓
-    （组织创建时登记的载体仓，org_provision 回收→重托管靠它）。两者都没有的孤儿行
-    一律 403；请求体自报 org_id / namespace 不作证据。
-    """
 
     def _seed_org(self, uid, role, *, namespace="", is_personal=0, carrier_repo=""):
         from src.domains.mgmt.user.org_db import add_org_member, create_org
@@ -681,7 +643,6 @@ class TestOrgOverrideWithEmptyRowOrg:
             db.commit()
 
     def test_admin_of_namespace_org_cannot_take_over_orphan_row(self):
-        """孤儿行（行内 org_id=''、组织也未登记该仓）：只有 namespace 不算归属，403。"""
         from fastapi import HTTPException
         from src.domains.mgmt.routes.repos import _host_owner_conflict
         owner, repo_key = _new_repo()
@@ -696,10 +657,6 @@ class TestOrgOverrideWithEmptyRowOrg:
             self._drop(org_id)
 
     def test_admin_of_carrier_org_passes_orphan_row(self):
-        """organization.org_repo_key 指向本仓（DB 已记录归属）：该组织管理员放行。
-
-        这保住 org_provision「归属回收 → 重托管」路径；与请求体 org_id 无关。
-        """
         from src.domains.mgmt.routes.repos import _host_owner_conflict
         owner, repo_key = _new_repo()
         org_id = self._seed_org("i7632b-admin5", "admin", carrier_repo=repo_key)
@@ -725,7 +682,6 @@ class TestOrgOverrideWithEmptyRowOrg:
             self._drop(org_id)
 
     def test_admin_of_other_namespace_cannot_take_over(self):
-        """跨组织管理员（org_repo_owner ≠ repo owner）必须仍被 403 拦住。"""
         from fastapi import HTTPException
         from src.domains.mgmt.routes.repos import _host_owner_conflict
         owner, repo_key = _new_repo()
@@ -740,7 +696,6 @@ class TestOrgOverrideWithEmptyRowOrg:
             self._drop(org_id)
 
     def test_admin_of_personal_org_cannot_take_over(self):
-        """个人空间没有独立 namespace，不得用它接管他人托管仓（孤儿行同理 403）。"""
         from fastapi import HTTPException
         from src.domains.mgmt.routes.repos import _host_owner_conflict
         owner, repo_key = _new_repo()
@@ -755,7 +710,6 @@ class TestOrgOverrideWithEmptyRowOrg:
             self._drop(org_id)
 
     def test_admin_of_recorded_row_org_passes(self):
-        """行内 org_id 已登记归属：该组织 owner/admin 放行（唯一放行口径）。"""
         from src.domains.mgmt.routes.repos import _host_owner_conflict
         owner, repo_key = _new_repo()
         org_id = self._seed_org("i7632b-admin4", "admin", namespace="")
@@ -782,7 +736,6 @@ class TestOrgOverrideWithEmptyRowOrg:
 
 
 class TestBatchBindingCarriesHostStatus:
-    """批量能力投影必须带 host_status，与单条同口径（复审第 3 条）。"""
 
     def test_many_projection_has_host_status(self):
         from src.domains.mgmt.user.org_db import get_managed_repo_bindings
@@ -796,7 +749,6 @@ class TestBatchBindingCarriesHostStatus:
 
 
 class TestReconcileRestoresSecret:
-    """上游 hook 在、本地密钥为空时，v5 回读上游 password 并写回（复审第 6 条）。"""
 
     def test_secret_restored_from_upstream(self):
         from unittest.mock import patch
@@ -804,7 +756,7 @@ class TestReconcileRestoresSecret:
         from src.domains.mgmt.user import webhook_alignment as wa
         owner, repo_key = _new_repo()
         try:
-            _seed_row(repo_key, webhook_id=321, secret="")   # 现场：密钥已被清空
+            _seed_row(repo_key, webhook_id=321, secret="")
             wa._FAILURE_RECONCILE_AT.clear()
             cfg = _hcfg(lambda *a: 321)
             cfg["read_webhook_password"] = lambda *a: "upstream-secret"
@@ -825,7 +777,7 @@ class TestReconcileRestoresSecret:
         try:
             _seed_row(repo_key, webhook_id=321, secret="")
             wa._FAILURE_RECONCILE_AT.clear()
-            cfg = _hcfg(lambda *a: 321)          # 无 read_webhook_password 能力
+            cfg = _hcfg(lambda *a: 321)
             with patch("src.domains.mgmt.user.repo_manager.get_hosting_provider_config",
                        lambda provider: cfg):
                 out = wa.reconcile_after_host_failure(
@@ -838,7 +790,6 @@ class TestReconcileRestoresSecret:
 
 
 class TestFastPathClearsPendingAfterSuccess:
-    """回收后快路径成功必须清 pending（复审第 7 条）。"""
 
     def test_fast_write_clears_host_status(self):
         from unittest.mock import patch
@@ -872,7 +823,6 @@ class TestFastPathClearsPendingAfterSuccess:
 
 
 class TestCreateAndHostFailureReconciled:
-    """创建并托管的失败兜底也要对账（复审第 4 条）。"""
 
     def test_create_and_host_failure_calls_reconcile(self, monkeypatch):
         from src.domains.mgmt.routes import repos as R
@@ -918,7 +868,6 @@ class TestCreateAndHostFailureReconciled:
         assert out.get("hosted") is False
         assert calls, "create_new_repo 失败兜底未接对账"
         assert calls[0][0].endswith("/i7632new")
-        # 清理本用例写入的登记行
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM managed_repos WHERE repo_key=?", (calls[0][0],))
@@ -927,10 +876,6 @@ class TestCreateAndHostFailureReconciled:
 
 
 class TestZeroHooksScenario:
-    """复审回归：仓库当前没有任何 hook（GET /hooks → []）必须被识别为「确认无」。
-
-    首版实现把空列表当 uncertain，导致新建仓/首次托管/真删后修复全部 502。
-    """
 
     def test_zero_hooks_from_real_finder_reconciles_as_missing(self):
         from functools import partial
@@ -959,7 +904,6 @@ class TestZeroHooksScenario:
 
         monkeypatch.setattr(rm, "_github_req", lambda *a, **k: [])
         assert rm.find_existing_github_webhook("t", "o", "r", "https://wh") is None
-        # 仍保留「无法判定」语义：非列表/权限失败照旧抛。
         monkeypatch.setattr(rm, "_github_req", lambda *a, **k: {"bad": 1})
         with pytest.raises(rm.WebhookLookupUncertain):
             rm.find_existing_github_webhook("t", "o", "r", "https://wh")
@@ -997,7 +941,6 @@ class TestZeroHooksScenario:
 
 
 class TestPendingMarkerDurability:
-    """``webhook_pending`` 必须活到下一次成功托管/修复，不得被看板本地刷新清掉。"""
 
     def test_dashboard_preserves_pending_status_and_diagnostic(self):
         from src.domains.insight.routes.dashboard import _check_host_status

@@ -1,25 +1,3 @@
-"""运行时任务终态语义（Issue #4902）。
-
-背景：历史实现把 ``exit_code=0`` / ``status=completed`` 当作任务成功的唯一判据，
-超时截断、agent 静默挂起、写权限阻断仍可能以 ``completed`` 收口，事件没有
-``finish_reason``/``terminal``/``stalled`` 三元语义，监控与 eval 只能轮询业务步骤。
-
-本模块是终态语义的**单一来源**（写入侧 scheduler/cascade 与读取侧 pipeline/聚合共用）：
-
-- ``finish_reason`` 取值：completed / timeout / stalled / blocked_permission /
-  cancelled / failed / provider_empty_response（``failed`` 是普通非零退出/未分类
-  失败的兜底值，``provider_empty_response`` 是可重试的 provider 空内容终态，
-  其余为 Spec 明确要求的终态分类）；取值表与可重试判据见
-  :mod:`src.domains.runtime.engine.finish_reason_terms`；
-- ``terminal``：是否已终态（completed/failed/cancelled/timeout_failed/success）；
-- ``stalled``：是否为「无进展/静默挂起」或「completed 但未交付」的可见标记。
-
-设计原则：
-1. 判定为纯函数，输入来自库里已有信号（任务状态 / exit_code / errors /
-   result / failure_info），**不新增数据库列**，存量任务按读取时兼容推导；
-2. ``exit_code=0`` 只有在 ``finish_reason=completed`` 时才计成功——completed 但
-   非零退出、超时、权限阻断、无进展一律不计为成功。
-"""
 from __future__ import annotations
 
 import json
@@ -46,10 +24,6 @@ from src.domains.runtime.engine.result_validity import (
 
 TERMINAL_STATUSES = ("completed", "success", "failed", "cancelled", "timeout_failed")
 
-# Issue #6692 R1: advisory error codes that record non-fatal side-effects
-# (env injection failure, model-config alert). These must not influence
-# finish_reason derivation — a completed task with an advisory error
-# entry stays completed, not blocked_permission/timeout.
 _ADVISORY_ERROR_CODES = frozenset({
     "LINKED_WORKTREES_INJECT_FAILED",
     "MODEL_CONFIG_ALERT",
@@ -148,12 +122,6 @@ def _has_any(text: str, hints) -> bool:
 
 
 def _filter_advisory_errors(errors):
-    """Remove entries whose ``error_code`` is advisory before text extraction.
-
-    Mirrors the filtering in ``_structured_signal_text`` so that the free-text
-    path (``_signal_text``) and ``derive_stalled`` apply the same advisory
-    suppression as the structured/completed path (Issue #6692 / CS3-08).
-    """
     if isinstance(errors, str):
         text = errors.strip()
         if text[:1] in "[{":
@@ -183,12 +151,6 @@ def _structured_signal_text(failure_info=None, errors=None) -> str:
     parts.extend(str(info.get(k) or "") for k in ("phase", "error_code", "reason"))
     for entry in _error_entries(errors):
         if isinstance(entry, dict):
-            # Issue #6692 R1: advisory error codes (linked-worktrees env
-            # inject failure, model-config alert) must not pollute the
-            # finish_reason signal — a completed task with an advisory
-            # error entry should not be reclassified as blocked_permission
-            # or timeout because the advisory reason happens to contain
-            # "Permission denied" or "timed out".
             if entry.get("error_code") in _ADVISORY_ERROR_CODES:
                 continue
             parts.extend(str(entry.get(k) or "")
@@ -199,17 +161,11 @@ def _structured_signal_text(failure_info=None, errors=None) -> str:
 
 
 def _has_completion_write_error(result, errors=None, failure_info=None) -> bool:
-    """收尾写操作失败是否已确认（结构化错误码优先，短错误文本兜底）。"""
     return has_completion_write_error_signal(
         result_text=result, errors=errors, failure_info=failure_info)
 
 
 def _looks_empty_provider_response(*texts) -> bool:
-    """结构化信号/自由文本是否指向可重试的 provider 空内容失败（Issue #6445）。
-
-    ``classify_provider_response`` 给出分类码，``is_retriable_finish_reason``
-    决定该码是否走重试通道；终态推导与恢复决策共用这一对判据。
-    """
     return any(
         is_retriable_finish_reason(classify_provider_response(t).get("kind"))
         for t in texts if t)
@@ -255,7 +211,6 @@ def derive_finish_reason(*, status="", exit_code=None, errors=None, result="",
             return FINISH_STALLED
         if is_retriable_finish_reason(info.get("error_kind")):
             return FINISH_PROVIDER_EMPTY_RESPONSE
-        # completed 但非零退出 → 不是成功完成。
         if code is not None and code != 0:
             return FINISH_FAILED
         if _has_completion_write_error(result, errors, failure_info):
@@ -273,8 +228,6 @@ def derive_finish_reason(*, status="", exit_code=None, errors=None, result="",
         return FINISH_STALLED
     if _has_any(text, _STALL_HINTS):
         return FINISH_STALLED
-    # provider 空响应的自由文本兜底只认结构化归因与 errors（引擎一手错误证据）；
-    # 任务自述 result 可能只是在讨论空响应，不参与判定（Issue #6445）。
     if is_retriable_finish_reason(info.get("error_kind")) or \
             _looks_empty_provider_response(
                 _structured_signal_text(failure_info, errors)):

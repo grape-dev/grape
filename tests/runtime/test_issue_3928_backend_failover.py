@@ -1,4 +1,3 @@
-"""Issue #3928：后端启动失败自动重派 + runtime 熔断 + 半开试探 + 超限判死。"""
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -144,7 +143,6 @@ def test_half_open_allows_only_one_probe_then_recovers(monkeypatch):
     try:
         backend_health.note_backend_failure(rid, "codearts not found")
         assert not backend_health.claim_allowed(rid)
-        # 冷却结束 → 允许一次半开试探
         past = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
         with db_lock:
             c = db.cursor()
@@ -204,7 +202,6 @@ def test_backend_failure_classification():
         "skill package not found")
 
 
-# ── QA 复审 R3：只有「引擎真实执行过」的证据才释放熔断 ──────────
 
 def test_has_execution_evidence_classification():
     assert backend_failover.has_execution_evidence("tests failed: 2 assertions", 1) is True

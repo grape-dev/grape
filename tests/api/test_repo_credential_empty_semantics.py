@@ -1,10 +1,3 @@
-"""仓库凭据写入语义：空值 = 删除行，不写空占位行。
-
-背景（2026-11-21 实测）：托管写路径 `_upsert_repo_credential` 无条件建行，
-`bot_token` 为空时写进一条「值为空」的行；git-credential 的显式 bot 闸把这种行
-判成 `BOT_CREDENTIAL_INVALID stage=empty` 并停止往下一档下降，6 个 gitee 仓库
-因此全部 424。语义改成「空 → 删行」后，解析会继续落到平台 bot / 归属者。
-"""
 from __future__ import annotations
 
 import pytest

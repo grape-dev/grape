@@ -1,18 +1,3 @@
-"""Issue #4318：issues update 回填原文 body 不再叠加 grape-auto-comment 水印。
-
-缺陷：仅更新 labels/assignee/milestone/state，并用 issues get 回填原文 body 时，
-服务端在整体覆盖语义下把 `<!-- grape-auto-comment -->` 追加到 body 末尾，导致
-标准回填流程每次叠加一次（实测 23064 → 23092 字符）。
-
-修复：更新前读回当前 body，与提交 body 一致时跳过 body 字段只提交元数据；
-标记追加保持幂等（body 已含完整标记串则不再追加）。
-
-覆盖：
-- API 路径（update_issue）：仅元数据 + 原文回填 → 不发 body 字段、body 前后一致。
-- CLI 路径（/api/git-repo 端点）：连续多次回填 → body 长度不增长、无重复标记。
-- body 确有变更 → 正常更新并追加一次标记。
-- body 已含标记且内容变更 → 不重复追加。
-"""
 
 import importlib
 
@@ -29,7 +14,6 @@ _USER = {"auth_type": "session_token", "id": "7", "username": "alice"}
 
 
 class _FakeUpstream:
-    """有状态上游：GET 回显当前 body，PATCH 落库 body，用于模拟连续回填。"""
 
     def __init__(self, body: str):
         self.body = body
@@ -59,7 +43,6 @@ def install_upstream(monkeypatch):
     return _install
 
 
-# ---------- API 路径：仅元数据 + 原文回填 ----------
 
 
 def test_metadata_only_readback_skips_body_field(install_upstream):
@@ -92,7 +75,6 @@ def test_repeated_metadata_readback_does_not_grow_body(install_upstream):
     assert all("body" not in p["payload"] for p in up.patches)
 
 
-# ---------- body 确有变更 ----------
 
 
 def test_changed_body_updates_and_appends_marker_once(install_upstream):
@@ -121,7 +103,6 @@ def test_changed_body_already_has_marker_not_duplicated(install_upstream):
     assert sent.count(MARKER) == 1, "已含完整标记串时不得重复追加"
 
 
-# ---------- CLI 路径（/api/git-repo 端点）：连续回填 ----------
 
 
 @pytest.fixture

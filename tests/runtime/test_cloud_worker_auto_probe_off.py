@@ -1,10 +1,3 @@
-"""P0 自动 Engine Probe 收口：默认关闭 + 单一开关，任何自动调用点不得绕过。
-
-历史根因：``cloud_worker.py`` 有两处自动探测调用点——
-1) 启动/上报时的全量探测（原本就读 env）；
-2) provider-report 响应 ``auto_probe=true`` 时的补探（**不读 env**）。
-第 2 处让「env=0 仍然自动建探针箱」在重启后复发。本文件锁死单一开关语义。
-"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -41,14 +34,11 @@ def test_report_auto_probe_branch_is_removed():
 
 
 def test_auto_probe_call_sites_use_single_switch():
-    """自动探测只允许经 `_auto_template_probe_enabled()`，不得各自读 env。"""
     src = CW_PATH.read_text(encoding="utf-8")
-    # env 只允许出现在单一开关函数内部（1 次），调用点一律走函数。
     assert src.count('os.environ.get("CLOUD_WORKER_AUTO_TEMPLATE_PROBE", "0")') == 1
     assert src.count("_auto_template_probe_enabled()") >= 2
 
 
 def test_startup_logs_auto_probe_disabled():
-    """重启后必须能在日志里看到 auto probe disabled（运维证据）。"""
     src = CW_PATH.read_text(encoding="utf-8")
     assert "[engine-probe] auto probe disabled" in src

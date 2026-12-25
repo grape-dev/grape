@@ -1,15 +1,3 @@
-"""Issue #4162 切片③：seq 跨视图标注（seq_scope / seq_source）。
-
-Seam（公开接口）：
-- `GET /api/events/detail/{seq}`（events_detail）：响应 seq_scope=live
-- `GET /api/issues/{owner}/{repo}/{number}`（issues_detail）：events 条目 seq_source=live；
-  pipeline segments：_pipeline_from_events → live / _pipeline_from_archive → archive
-- `GET /api/issues/{owner}/{repo}/{number}/events`（issues_events）：events 条目 seq_source=live
-
-seq 语义：events list/detail 与 issues 视图 events 条目回显的 seq 均为本部署
-events 表全局单调序号（live 域）；archive（event.json 档案）pipeline 的 seq 属
-另一序列域，标注 seq_source=archive，不得与本地 events.seq 混淆。
-"""
 import os
 import sys
 
@@ -154,15 +142,12 @@ class TestIssuesEventsSeqSource:
             assert ev["seq_source"] == "live"
 
     def test_issue_detail_pipeline_segments_tagged_live_when_from_events(self, _seed):
-        # 无 archive 档案时 detail pipeline 走 _pipeline_from_events → seq_source=live
         r = client.get(ISSUE_URL, headers=_headers)
         assert r.status_code == 200
         for seg in r.json()["pipeline"]["segments"]:
             assert seg["seq_source"] == "live"
 
     def test_issue_detail_pipeline_segments_tagged_archive_when_from_archive(self, _seed, monkeypatch):
-        # Issue #5378：archive 与 live 并存时不再 archive 短路，默认跨域合并——
-        # archive 段与 live 段各自保留 seq_source，两序列域并存且可区分。
         _arch = {
             "issue": {"number": int(NUM)},
             "summary": "arch summary",
@@ -188,7 +173,6 @@ class TestIssuesEventsSeqSource:
             assert ev["seq_source"] == "live"
 
     def test_issue_pipeline_endpoint_segments_tagged_live(self, _seed):
-        # issues_pipeline 端点：有本地事件走 _pipeline_from_events → live
         r = client.get(f"{ISSUE_URL}/pipeline", headers=_headers)
         assert r.status_code == 200
         for seg in r.json()["segments"]:
@@ -197,7 +181,6 @@ class TestIssuesEventsSeqSource:
 
 class TestSeqCrossViewConsistency:
     def test_same_event_same_seq_across_views(self, _seed):
-        """同一事件三视图 seq 一致：events detail / issues events / issues detail。"""
         target = _seed["first"]
         det = client.get(DETAIL_URL.format(seq=target), headers=_headers).json()
         assert det["seq"] == target

@@ -1,8 +1,3 @@
-"""Issue #2094（上游 #13）回归：引擎/设备身份收敛到 engine_host()，支持 GRAPE_HOSTNAME 覆盖。
-
-容器化部署每次重建 hostname 都变 → 每部署一次多一条失联运行时记录（旧记录永不清除），
-重部署后「本机直连」路由还可能命中旧记录。
-"""
 import re
 import socket
 import sys
@@ -13,18 +8,17 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from src.kernel.host_identity import engine_host  # noqa: E402
+from src.kernel.host_identity import engine_host
 
-# 直接调用 gethostname()/platform.node() 属正常语义的模块（真实 host 有业务意义）
 ALLOW_DIRECT = {
-    "src/kernel/host_identity.py",       # 兜底实现本身
-    "src/kernel/config.py",              # 展示用途
-    "src/kernel/lock.py",                # 分布式锁：需唯一
-    "src/kernel/gsb/router.py",          # gsb 路由命名空间
-    "src/domains/runtime/im/bot_lease.py",       # 飞书事件租约：需真实 host
-    "src/domains/runtime/im/feishu_async.py",    # 租约心跳
-    "src/api/patrol.py",                 # 巡检 key = hostname#pid
-    "src/runtime/os_adapter.py",         # 平台探测
+    "src/kernel/host_identity.py",
+    "src/kernel/config.py",
+    "src/kernel/lock.py",
+    "src/kernel/gsb/router.py",
+    "src/domains/runtime/im/bot_lease.py",
+    "src/domains/runtime/im/feishu_async.py",
+    "src/api/patrol.py",
+    "src/runtime/os_adapter.py",
 }
 
 

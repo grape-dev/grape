@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""FR-11.4: unified_user_mapping 空串列清洗脚本。
-
-将 gitcode_user / github_login / feishu_open_id / feishu_name / gitcode_nickname
-列中的空串 '' 更新为 NULL，消除空串命中面。
-
-幂等：UPDATE ... SET col=NULL WHERE col=''——重复执行无变化。
-dry-run 模式先统计不修改。
-
-用法：
-  python scripts/clean_empty_strings_to_null.py --dry-run   # 只统计
-  python scripts/clean_empty_strings_to_null.py              # 执行清洗
-"""
 import argparse
 import sqlite3
 import sys
@@ -26,7 +14,6 @@ def clean(db_path: str, dry_run: bool = False) -> int:
     db = sqlite3.connect(db_path)
     c = db.cursor()
 
-    # 检查表是否存在
     c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='unified_user_mapping'")
     if not c.fetchone():
         print("ERROR: unified_user_mapping table not found")
@@ -35,14 +22,12 @@ def clean(db_path: str, dry_run: bool = False) -> int:
 
     total_cleaned = 0
     for col in COLUMNS:
-        # 检查列是否存在
         c.execute(f"PRAGMA table_info(unified_user_mapping)")
         cols = [r[1] for r in c.fetchall()]
         if col not in cols:
             print(f"  SKIP: column '{col}' not found in table")
             continue
 
-        # 统计空串行
         c.execute(f"SELECT COUNT(*) FROM unified_user_mapping WHERE {col}=''")
         count = c.fetchone()[0]
         if count == 0:

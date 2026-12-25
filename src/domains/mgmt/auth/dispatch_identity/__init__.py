@@ -1,4 +1,3 @@
-"""派发身份（Issue #21 第 2 步）——领域包：模型 + 解析服务。"""
 from src.domains.mgmt.auth.dispatch_identity.models import (
     DispatchIdentity, DispatchMode, IdentitySource)
 from src.domains.mgmt.auth.dispatch_identity.service import (

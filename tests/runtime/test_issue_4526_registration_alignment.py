@@ -1,14 +1,3 @@
-"""Issue #4526 B 档：注册期模型对齐上报 + 服务端落库/查询。
-
-锁定的 seam：
-  - worker `_discover_local_runtimes()`：hermes 与 opencode 同口径校验，`misaligned`
-    只把**该引擎** healthy=False，并把 `model_alignment` 随注册 payload 上报；
-  - `engine.model_alignment.apply_registration_state()`：写
-    `model_alignment / model_alignment_reason / model_checked_at` 三列，
-    `misaligned` → 该行 `healthy=0`（单向，不把 healthy 回写 1）；
-  - 迁移 `202611270006` 已登记（同号会被台账判「已执行」跳过 DDL）；
-  - 引擎列表/详情查询已带三列（平台可查询：`/settings/agent-runtimes`）。
-"""
 import pathlib
 import sqlite3
 import sys
@@ -16,9 +5,9 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from src.domains.runtime.engine import agent as agent_mod  # noqa: E402
-from src.domains.runtime.engine import acp_bootstrap, backend_capability, provider_check, registry  # noqa: E402
-from src.domains.runtime.engine import model_alignment  # noqa: E402
+from src.domains.runtime.engine import agent as agent_mod
+from src.domains.runtime.engine import acp_bootstrap, backend_capability, provider_check, registry
+from src.domains.runtime.engine import model_alignment
 
 
 def _stub_engine_deps(monkeypatch):
@@ -33,7 +22,6 @@ def _stub_engine_deps(monkeypatch):
 
 
 def test_discover_hermes_misaligned_blocks_only_that_engine(monkeypatch):
-    """hermes 不对齐 → healthy=False + model_alignment=misaligned；同机其它引擎不受影响。"""
     _stub_engine_deps(monkeypatch)
     monkeypatch.setattr(registry, "discover_runtimes", lambda: [
         {"name": "hermes", "installed": True, "cli_path": sys.executable},
@@ -56,7 +44,6 @@ def test_discover_hermes_misaligned_blocks_only_that_engine(monkeypatch):
 
 
 def test_discover_hermes_unreachable_keeps_healthy(monkeypatch):
-    """网关不可达不得误拒（不误杀原则）。"""
     _stub_engine_deps(monkeypatch)
     monkeypatch.setattr(registry, "discover_runtimes", lambda: [
         {"name": "hermes", "installed": True, "cli_path": sys.executable}])
@@ -69,7 +56,6 @@ def test_discover_hermes_unreachable_keeps_healthy(monkeypatch):
 
 
 def test_discover_reports_opencode_ok(monkeypatch):
-    """opencode 对齐时也上报 ok（平台标签非空，可区分「未上报」与「已通过」）。"""
     _stub_engine_deps(monkeypatch)
     monkeypatch.setattr(registry, "discover_runtimes", lambda: [
         {"name": "opencode", "installed": True, "cli_path": sys.executable}])
@@ -82,7 +68,6 @@ def test_discover_reports_opencode_ok(monkeypatch):
 
 
 def test_model_gate_streak_read_from_state_file(tmp_path, monkeypatch):
-    """C 档计数随注册上报（安装期写 <streak>\t<reason>\t<state>）。"""
     state = tmp_path / "model_gate_failures"
     state.write_text("3\tdead-model\tmisaligned\n", encoding="utf-8")
     monkeypatch.setenv("GRAPE_MODEL_GATE_STATE_FILE", str(state))
@@ -92,11 +77,6 @@ def test_model_gate_streak_read_from_state_file(tmp_path, monkeypatch):
 
 
 def test_model_gate_streak_read_from_sandbox_install_etc(tmp_path, monkeypatch):
-    """沙箱安装形态：`CFG_DIR=<INSTALL_DIR>/etc`（install-worker.sh:208）也要能读到。
-
-    复审 Minor：docstring 声称候选含 `<INSTALL_DIR>/etc`，实现里却只有
-    env → config_dir() → /etc/grape，沙箱安装期写的计数平台侧恒 0。
-    """
     from src.domains.runtime.engine import os_adapter as os_adapter_mod
 
     etc = tmp_path / "etc"
@@ -104,7 +84,6 @@ def test_model_gate_streak_read_from_sandbox_install_etc(tmp_path, monkeypatch):
     (etc / "model_gate_failures").write_text("2\tdead-model\tmisaligned\n", encoding="utf-8")
     monkeypatch.delenv("GRAPE_MODEL_GATE_STATE_FILE", raising=False)
     monkeypatch.setenv("RUNTIME_INSTALL_DIR", str(tmp_path))
-    # 隔离宿主机真实 ~/.grape，避免既有文件抢走首命中
     monkeypatch.setattr(os_adapter_mod, "config_dir", lambda: str(tmp_path / "no-home-cfg"))
     assert str(etc / "model_gate_failures") in agent_mod._model_gate_state_file_candidates()
     assert agent_mod._model_gate_consecutive_failures() == 2
@@ -162,7 +141,6 @@ def test_apply_registration_state_keeps_streak_for_platform_record():
 
 
 def test_apply_registration_state_keeps_streak_marker_with_full_length_reason():
-    """复审 Required：255 字原因 + streak=3 → 标记不得被截掉（先留位再截 reason）。"""
     conn = _db_with_runtimes()
     model_alignment.apply_registration_state(
         conn.cursor(), 7, "hermes",
@@ -173,7 +151,6 @@ def test_apply_registration_state_keeps_streak_marker_with_full_length_reason():
 
 
 def test_apply_registration_state_omits_streak_marker_when_aligned():
-    """复审 Required：ok + streak=3 不追加标记（C 档告警只对失败态有意义）。"""
     conn = _db_with_runtimes()
     model_alignment.apply_registration_state(
         conn.cursor(), 7, "hermes",
@@ -191,10 +168,8 @@ def test_normalize_status_enum_and_unknown_fallback():
 
 def test_migration_registered_and_ddl_has_columns():
     db_setup = (ROOT / "src" / "api" / "db_setup.py").read_text(encoding="utf-8")
-    # 202611270005 已被基线 feedback-issue-dedupe-quota 占用（PR #2420 rebase 后改号），
-    # 本迁移取 202611270006；同号会被台账判「已执行」而永久跳过 DDL（#3759 口径）。
     assert 'version="202611270006"' in db_setup
-    assert 'version="202611270005"' in db_setup          # 基线占用者仍在册
+    assert 'version="202611270005"' in db_setup
     assert 'name="issue4526-model-alignment-columns"' in db_setup
     assert db_setup.count('version="202611270006"') == 1
     ddl = (ROOT / "src" / "domains" / "runtime" / "schema_ddl.py").read_text(encoding="utf-8")
@@ -203,7 +178,6 @@ def test_migration_registered_and_ddl_has_columns():
 
 
 def test_engine_list_query_carries_alignment_columns():
-    """平台可查询：引擎列表两路查询与列序真源都带三列（否则接口恒空串）。"""
     from src.domains.runtime.public import _ANY_QUERIES, _RUNTIME_COLS, RUNTIME_COL_INDEX
 
     for col in ("model_alignment", "model_alignment_reason", "model_checked_at",
@@ -214,7 +188,6 @@ def test_engine_list_query_carries_alignment_columns():
             assert col in _ANY_QUERIES[qname], f"{qname} 查询缺列 {col}"
 
 
-#: 引擎列表两路查询的哨兵行（每列取值互不相同，任何下标错位都能被断言抓到）。
 _RUNTIME_ROW_SENTINEL = {
     "id": 7, "name": "hermes", "display_name": "Hermes", "installed": 1,
     "cli_path": "/usr/bin/hermes-sentinel", "version": "9.9.9",
@@ -235,11 +208,6 @@ _RUNTIME_ROW_SENTINEL = {
 
 
 def _runtime_row_db():
-    """按运行时域真实列序（``_RUNTIME_COLS``）建表并插一行哨兵值。
-
-    建表列序与查询列序共用同一个元组，因此本夹具能直接暴露「SQL 列表 ↔ 行下标 ↔
-    dict 出口」三者之间的任何错位（复审 Critical 即该错位：30 列行按 r[28..30] 取）。
-    """
     from src.domains.runtime.public import _RUNTIME_COLS
 
     ints = {"id", "installed", "healthy", "credential_id", "max_concurrent",
@@ -258,12 +226,6 @@ def _runtime_row_db():
 
 
 def test_rows_to_runtimes_attributes_alignment_columns_by_position():
-    """行为级：真实 31 列行 → `_rows_to_runtimes` 出口字段归属必须正确。
-
-    复审 Critical 复现的是「字段错位」——用源码字面量断言（`'"model_alignment": (r[28]'`）
-    只会把错误偏移锁成「通过」；这里改为实测：跑真实具名查询、按真实列序取行、
-    逐字段比对哨兵值。
-    """
     from src.domains.mgmt.user.db import _rows_to_runtimes
     from src.domains.runtime.public import _ANY_QUERIES, _RUNTIME_COLS
 
@@ -280,7 +242,6 @@ def test_rows_to_runtimes_attributes_alignment_columns_by_position():
     assert rt["engine_uid"] == "engine-uid-sentinel", rt
     assert rt["credential_uid"] == "cred-uid-sentinel", \
         "credential_uid 必须是本列值（复审实测错位成了 model_alignment 值）"
-    # 换算/默认值口径不得被错位污染
     assert rt["id"] == 7 and rt["credential_id"] == 42
     assert rt["probe_spawn_fail_count"] == 2 and rt["max_concurrent"] == 5
     assert rt["scene_tags"] == ["default", "scene-d"]
@@ -288,7 +249,6 @@ def test_rows_to_runtimes_attributes_alignment_columns_by_position():
 
 
 def test_rows_to_runtimes_scoped_query_keeps_same_attribution():
-    """行为级：`runtimes_by_scope`（第二路口）字段归属与全量查询同口径。"""
     from src.domains.mgmt.user.db import _rows_to_runtimes
     from src.domains.runtime.public import _ANY_QUERIES
 
@@ -304,7 +264,6 @@ def test_rows_to_runtimes_scoped_query_keeps_same_attribution():
 
 
 def test_rows_to_runtimes_tolerates_legacy_short_rows():
-    """旧库/旧 worker：短行（缺新列）不得越界，恒空串。"""
     from src.domains.mgmt.user.db import _rows_to_runtimes
     from src.domains.runtime.public import RUNTIME_COL_INDEX
 

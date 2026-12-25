@@ -1,4 +1,3 @@
-"""Issue #7691：Windows 任务临时目录按平台归一为原生可写路径并在装配期自检。"""
 import json
 import os
 import sys
@@ -12,10 +11,8 @@ from src.domains.runtime.engine import os_adapter
 
 def _windows(monkeypatch, temp_root=r"C:\Users\agent\AppData\Local\Temp",
              win32_temp_path: str | None = ""):
-    """构造 Windows 形态；``win32_temp_path=None`` 时保留真实 GetTempPathW 查询路径。"""
     monkeypatch.setattr(os_adapter, "_IS_WINDOWS", True)
     if win32_temp_path is not None:
-        # 真机 Windows 上 GetTempPathW 返回 runner 自己的临时根，会盖掉下面注入的 TEMP。
         monkeypatch.setattr(os_adapter, "_win32_temp_path", lambda: win32_temp_path)
     monkeypatch.setenv("TEMP", temp_root)
     return temp_root
@@ -29,7 +26,6 @@ class TestWindowsPathNormalization:
         assert os_adapter.temp_dir() == root
 
     def test_env_temp_root_chain_completes_suffix_and_msys(self, monkeypatch):
-        # 声明值缺失时逐级回落：LOCALAPPDATA 补 Temp、MSYS 形态转原生盘符。
         _windows(monkeypatch)
         monkeypatch.delenv("TEMP", raising=False)
         monkeypatch.delenv("TMP", raising=False)
@@ -39,7 +35,6 @@ class TestWindowsPathNormalization:
         assert os_adapter.temp_dir() == r"C:\Users\agent\Tmp"
 
     def test_get_temp_path_w_failure_is_logged_and_falls_back(self, monkeypatch, caplog):
-        # Win32 查询失败必须留痕并回落环境变量；此前 except Exception: pass 静默吞掉。
         root = _windows(monkeypatch, win32_temp_path=None)
         monkeypatch.setattr(os_adapter, "sys", types.SimpleNamespace(platform="win32"))
         monkeypatch.setitem(sys.modules, "ctypes", types.SimpleNamespace())
@@ -71,7 +66,6 @@ class TestWindowsSessionTmpdirInjection:
         for key in st.ENV_STANDARD_TMP_KEYS:
             assert env[key] == expected
         assert env[st.ENV_TASK_TMPDIR_MSYS] == "/c/Users/agent/AppData/Local/Temp/opencode/t_win_1"
-        # 原始值由 os.path.join(root, "opencode", task_id) 生成，分隔符随宿主平台。
         assert env[st.ENV_ORIGINAL] == os.path.join("/tmp", "opencode", "t_win_1")
 
     def test_inject_normalizes_external_declared_posix_path(self, monkeypatch):

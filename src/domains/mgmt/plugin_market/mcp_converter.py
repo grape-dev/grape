@@ -1,21 +1,3 @@
-"""MCP 转换器（Issue #5518 无代码插件生成向导）：MCP Server 地址 → 插件包。
-
-链路：用户在插件市场贴 MCP Server 地址 → 本模块出可上架插件封装包（B1 + A1）：
-
-- A1 `plugin.json`：`adapters=[{transport: "mcp-remote", url}]`
-  （`contracts/plugin.schema.json` 对 mcp 两型限定 `compat.engines=["codex"]` 且
-  `url` 仅允许 https），`commands` 由发现到的工具名机械投影；
-- B1 `manifest.json`：`entry={kind: mcp_http, url}`，由 `compat` 从 A1 派生
-  （双清单一致，不手写两份）；
-- `CAPABILITY.md`：能力面说明（工具清单 + 端点 + 凭据需求）。
-- 命令发现：对端点 POST JSON-RPC `tools/list`（复用 `source_fetch.post_json`，
-  同一套 SSRF/超时/体积上限口径）；对端未暴露工具时回落单命令并带 warning
-  （预览里用户仍可勾选/改名）。
-
-公开 seam：
-- convert_mcp_to_plugin(url, name, ..., tools=None, poster=None) -> PluginPackage
-- discover_tools(url, poster=None, timeout=...) -> list[str]
-"""
 from __future__ import annotations
 
 import json
@@ -41,12 +23,6 @@ _MCP_TOOLS_LIST_REQUEST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "p
 
 
 def discover_tools(url: str, *, poster=None, timeout: float = source_fetch.DEFAULT_TIMEOUT) -> list:
-    """取 MCP 端点的工具清单（JSON-RPC tools/list）。
-
-    poster 可注入（测试/自检桩，签名 (url, payload, timeout=...) -> dict）；
-    缺省走 `source_fetch.post_json`（SSRF 门禁 + 超时 + 2MB 上限）。
-    返回工具名列表（未暴露工具 = 空列表，不视为错误）；非 JSON-RPC 响应抛结构化错误。
-    """
     poster = poster or source_fetch.post_json
     body = poster(url, dict(_MCP_TOOLS_LIST_REQUEST), timeout=timeout)
     if not isinstance(body, dict):
@@ -113,12 +89,6 @@ def convert_mcp_to_plugin(
     poster=None,
     version: str = "0.0.1",
 ) -> PluginPackage:
-    """MCP Server 地址 → 可上架插件封装包（B1 + A1 双清单）。
-
-    - `url` 必须为 https 绝对端点（A1 schema 硬约束），否则结构化错误；
-    - `tools` 显式传入时跳过发现（预览用户改动/离线生成用）；
-      否则 POST `tools/list` 发现，失败结构化错误、空结果回落单命令 + warning。
-    """
     if not HTTPS_ENDPOINT_RE.match(str(url or "")):
         raise PluginGenerationError([source_error(
             "mcp.url_scheme",
@@ -138,9 +108,6 @@ def convert_mcp_to_plugin(
             ))
 
     plugin_name = normalize_plugin_name(name)
-    # CS5-01（PR #3058 双轨第 1 轮）：version 先归一化再进双清单（避免 manifest 留
-    # 原始 "1.2" 而 plugin.json 派生时归一为 0.0.1 的分叉）；工具名按 A1 契约
-    # maxItems=128 截断（超限时以截断后的清单为准，双清单同源）。
     _version = normalize_version(version)
     tool_names = (list(discovered or []) or [plugin_name])[:A1_MAX_COMMANDS]
     manifest = build_manifest(
@@ -178,7 +145,6 @@ def convert_mcp_to_plugin(
         },
         warnings=warnings,
     )
-    # B1 由 A1 机械派生复核（双清单一致性自检：entry/version/capabilities 同源）
     derived = derive_market_manifest(plugin_json)
     if derived.get("entry") != manifest.get("entry"):
         raise PluginGenerationError([source_error(

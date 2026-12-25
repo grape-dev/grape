@@ -1,16 +1,3 @@
-"""Issue #4844：跨仓归并/转交时在目标仓既有 Issue 留痕（受控跨仓入口）。
-
-覆盖五件事：
-1. 契约可达：`CommentBody` / `IssueCreateBody` 带 `cross_link` / `source_repo` /
-   `source_issue`（默认关闭）；
-2. 跨仓拒绝语义细分：源仓会话写目标仓 Issue，未走受控入口 → 403
-   `CROSS_REPO_DENIED`（`reason=cross_repo`），与跨单一致性冲突的 409
-   `ISSUE_ASSERT_MISMATCH` 区分；
-3. 受控放行：`cross_link=true` 时服务端按会话 token 的 repo_key 派生来源仓，在目标仓
-   探测目标 Issue 存在性（fail-closed），放行并回填来源链接 `owner/repo#N`；
-4. 防伪造：客户端声明的 `source_repo` / `source_issue` 与会话不一致 → 403；
-5. 审计：放行落 `source_repo_key` / `target_repo_key`，存量库缺列时退回旧列写入。
-"""
 import sqlite3
 import threading
 
@@ -51,7 +38,6 @@ def _wire(monkeypatch, task_issue=TASK):
 
 
 def _sent_body(calls):
-    """上游写入请求的正文（探测 GET 无正文，跳过；写入 payload 在位置参数里）。"""
     for a, k in calls:
         for item in a:
             if isinstance(item, dict) and "body" in item:
@@ -82,7 +68,6 @@ def _rows(conn):
         "FROM grape_t_release_guard_cross_issue_audit").fetchall()
 
 
-# ---------- 契约字段 ----------
 
 def test_request_models_expose_cross_repo_fields():
     from src.api.git_repo_api import CommentBody, IssueCreateBody
@@ -94,11 +79,9 @@ def test_request_models_expose_cross_repo_fields():
         assert model.model_fields["cross_link"].default is False
         assert model.model_fields["source_repo"].default == ""
         assert model.model_fields["source_issue"].default == ""
-    # 既有本仓开关仍在（不破坏 #4446 契约）
     assert CommentBody.model_fields["allow_cross_issue"].default is False
 
 
-# ---------- 未走受控入口：403 独立错误码 ----------
 
 def test_cross_repo_comment_without_entry_is_403_cross_repo_denied(monkeypatch):
     calls = _wire(monkeypatch)
@@ -117,7 +100,6 @@ def test_cross_repo_comment_without_entry_is_403_cross_repo_denied(monkeypatch):
 
 
 def test_cross_repo_allow_cross_issue_alone_is_not_enough(monkeypatch):
-    """allow_cross_issue 只覆盖同仓跨单：跨仓仍然 403（语义细分而非静默放行）。"""
     _wire(monkeypatch)
     client = _client()
     try:
@@ -130,7 +112,6 @@ def test_cross_repo_allow_cross_issue_alone_is_not_enough(monkeypatch):
 
 
 def test_cross_repo_same_number_other_repo_is_still_cross_repo(monkeypatch):
-    """不同仓库的同号 Issue 是两张单：不能被 target==task 的早退放行。"""
     _wire(monkeypatch)
     client = _client()
     try:
@@ -142,7 +123,6 @@ def test_cross_repo_same_number_other_repo_is_still_cross_repo(monkeypatch):
         app.dependency_overrides.clear()
 
 
-# ---------- 受控放行 ----------
 
 def test_cross_link_allows_builds_source_link_and_audits(monkeypatch):
     conn = _audit_db(monkeypatch)
@@ -214,7 +194,6 @@ def test_create_issue_with_cross_link_backfills_source_link(monkeypatch):
 
 
 def test_create_issue_cross_repo_without_entry_keeps_legacy_behavior(monkeypatch):
-    """建单（无目标号）不在本次收紧范围：保持既有可建，不注入来源链接。"""
     _wire(monkeypatch)
     client = _client()
     try:
@@ -225,7 +204,6 @@ def test_create_issue_cross_repo_without_entry_keeps_legacy_behavior(monkeypatch
         app.dependency_overrides.clear()
 
 
-# ---------- 防伪造 ----------
 
 def test_source_repo_mismatch_is_403(monkeypatch):
     _wire(monkeypatch)
@@ -255,17 +233,14 @@ def test_source_issue_mismatch_is_403(monkeypatch):
         app.dependency_overrides.clear()
 
 
-# ---------- 服务端无任务 Issue：客户端声明不能充当已核验来源 ----------
 
 def _no_task_issue(monkeypatch):
-    """会话存在但服务端解析不到任务 Issue（chat / 无任务上下文 / 伪 Issue id）。"""
     calls = _wire(monkeypatch)
     monkeypatch.setattr(release_guard, "resolve_session_task_issue", lambda user: None)
     return calls
 
 
 def test_declared_source_without_server_task_issue_is_403_and_no_write(monkeypatch):
-    """服务端解析不到任务号时，客户端自称 source_issue 不得被当作已核验来源。"""
     calls = _no_task_issue(monkeypatch)
     client = _client()
     try:
@@ -282,7 +257,6 @@ def test_declared_source_without_server_task_issue_is_403_and_no_write(monkeypat
 
 
 def test_chat_session_declared_source_without_task_issue_is_403(monkeypatch):
-    """chat 会话 resolve 恒为 None：声明的跨仓来源同样不可采信。"""
     calls = _no_task_issue(monkeypatch)
     client = _client(_user(agent_type="chat"))
     try:
@@ -296,7 +270,6 @@ def test_chat_session_declared_source_without_task_issue_is_403(monkeypatch):
 
 
 def test_cross_link_without_server_task_issue_is_403(monkeypatch):
-    """cross_link 需服务端派生任务号；无任务号时无法产出可追溯来源 → fail-closed。"""
     calls = _no_task_issue(monkeypatch)
     client = _client()
     try:
@@ -310,7 +283,6 @@ def test_cross_link_without_server_task_issue_is_403(monkeypatch):
 
 
 def test_declared_source_without_task_issue_does_not_inject_on_create(monkeypatch):
-    """建单无目标号：服务端无任务号时不回填来源块（不给伪造留痕的落点）。"""
     calls = _no_task_issue(monkeypatch)
     client = _client()
     try:
@@ -324,7 +296,6 @@ def test_declared_source_without_task_issue_does_not_inject_on_create(monkeypatc
 
 
 def test_cross_repo_ctx_without_task_issue_is_not_granted():
-    """单元语义：task_issue=None 时 grant 必为 False，且不回传客户端声明号。"""
     ctx = git_repo_api._release_guard_cross_repo(
         _user(), owner="o", repo="dst", provider="gitcode",
         source_repo="o/src", source_issue="99999", cross_link=False, task_issue=None)
@@ -332,7 +303,6 @@ def test_cross_repo_ctx_without_task_issue_is_not_granted():
     assert ctx["granted"] is False
     assert ctx["reason"] == "source_issue_unknown"
     assert ctx["source_issue"] is None
-    # 无声明 + 无任务号：同一 fail-closed 结论（不回显任何来源号）
     ctx = git_repo_api._release_guard_cross_repo(
         _user(), owner="o", repo="dst", provider="gitcode", task_issue=None)
     assert ctx["granted"] is False and ctx["source_issue"] is None
@@ -376,7 +346,6 @@ def test_probe_failure_is_fail_closed(monkeypatch):
         app.dependency_overrides.clear()
 
 
-# ---------- 本仓既有语义不变 ----------
 
 def test_same_repo_cross_issue_flag_still_allows_and_does_not_inject(monkeypatch):
     _audit_db(monkeypatch)
@@ -400,23 +369,19 @@ def test_scope_state_three_way():
     assert (cross, key) == ("cross_repo", SRC_REPO)
     na, _ = git_repo_api._release_guard_scope_state(_user(auth_type="jwt"), "o", "dst", "gitcode")
     assert na == "not_applicable"
-    # 兼容布尔入口语义不变
     assert git_repo_api._release_guard_scope_ok(_user(repo_key="gitcode:o/dst"), "o", "dst", "gitcode") is True
     assert git_repo_api._release_guard_scope_ok(_user(), "o", "dst", "gitcode") is False
     assert git_repo_api._release_guard_scope_ok(_user(auth_type="jwt"), "o", "dst", "gitcode") is None
 
 
-# ---------- authorize_cross_issue 单元语义 ----------
 
 def test_authorize_cross_repo_requires_grant_and_pattern():
-    # 未授权跨仓：独立因由
     allow, msg, reason = release_guard.authorize_cross_issue(
         task_issue=TASK, target_issue=DST_CHILD, scope_ok=False,
         issue_exists=lambda n: True)
     assert not allow and reason == "cross_repo"
     assert "会话作用域" in msg
 
-    # 授权成立：同号不同仓也要探测（不是同单）
     probed = []
 
     def _probe(n):
@@ -431,7 +396,6 @@ def test_authorize_cross_repo_requires_grant_and_pattern():
     assert allow, msg
     assert probed == [TASK]
 
-    # 授权成立但目标不存在 → fail-closed（一致性冲突语义）
     allow, msg, reason = release_guard.authorize_cross_issue(
         task_issue=TASK, target_issue=DST_CHILD, scope_ok=False,
         issue_exists=lambda n: False,
@@ -456,10 +420,8 @@ def test_reason_hint_covers_cross_repo():
     assert release_guard.REASON_CROSS_REPO == "cross_repo"
 
 
-# ---------- 审计列迁移 ----------
 
 def test_audit_legacy_table_falls_back_to_legacy_columns(monkeypatch):
-    """存量库未迁移（缺新列）时放行不被阻断：退回旧列插入并留 WARNING。"""
     legacy_ddl = (
         "CREATE TABLE grape_t_release_guard_cross_issue_audit ("
         "id VARCHAR(64) PRIMARY KEY, session_key VARCHAR(255) DEFAULT '',"
@@ -490,7 +452,6 @@ def test_migration_adds_cross_repo_columns_idempotently(monkeypatch):
     from src.domains.runtime.migrations import release_guard_cross_repo_columns as mig
 
     conn = sqlite3.connect(":memory:")
-    # 先放一张「旧表」（缺新列），迁移需补列
     conn.execute(
         "CREATE TABLE grape_t_release_guard_cross_issue_audit ("
         "id VARCHAR(64) PRIMARY KEY, session_key VARCHAR(255) DEFAULT '',"
@@ -499,7 +460,7 @@ def test_migration_adds_cross_repo_columns_idempotently(monkeypatch):
         "created_at VARCHAR(32) DEFAULT '')")
     conn.commit()
     mig.add_cross_repo_columns(conn=conn)
-    mig.add_cross_repo_columns(conn=conn)  # 幂等
+    mig.add_cross_repo_columns(conn=conn)
     cols = {r[1] for r in conn.execute(
         "PRAGMA table_info(grape_t_release_guard_cross_issue_audit)").fetchall()}
     assert {"source_repo_key", "target_repo_key"} <= cols

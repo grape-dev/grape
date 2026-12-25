@@ -1,7 +1,3 @@
-"""接管 token（tko_）签发 / 校验 / 吊销 / 认证分发。
-
-对应设计文档 §2：新前缀 + kind='takeover' + session_key='takeover:<task_id>'。
-"""
 
 import os
 
@@ -41,13 +37,11 @@ def test_issue_and_verify():
 
 
 def test_session_key_namespace():
-    """接管 key 必须以 takeover: 前缀，避免被 cancel 的 revoke(task_id) 命中。"""
     assert takeover_session_key("t_x") == "takeover:t_x"
     assert takeover_session_key("takeover:t_x") == "takeover:t_x"
 
 
 def test_kind_separation():
-    """tk_ 与 tko_ 互不通用（各带 kind 过滤）。"""
     tk = issue_session_token(session_key="t_worker_1", repo_key="gitcode:o/r",
                              agent_type="coding", user_id=1)
     assert tk.startswith(SESSION_TOKEN_PREFIX)
@@ -65,11 +59,6 @@ def test_revoke_is_immediate():
 
 
 def test_expired_token_rejected():
-    # 改过期时间用 session_manager 的 db/db_lock：tokens 表读写走 mgmt 的 _any_cursor
-    # （src/domains/mgmt/public/__init__.py:1487），单库拓扑下它回落的正是 session_manager.db
-    # 这把连接和这把锁（只有 mgmt 配了自有 DSN 才另开连接，测试拓扑没有）——签发、校验与这里
-    # 手改过期时间命中同一张 session_api_tokens。用同一把 db 也避免全树收集时其它模块
-    # reload session_manager 后另取连接写到别的库、断言假失败。
     from src.kernel.session_manager import db, db_lock
     t = _issue("t_expired", ttl=1)["token"]
     with db_lock:

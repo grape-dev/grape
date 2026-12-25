@@ -1,10 +1,3 @@
-"""设备资源留存测试：采样 / 分桶 / 清理 / 用户面可见性（§6 指标留存 + 资源曲线）。
-
-钉死三件事：
-1. 采样覆盖所有未吊销引擎、跳过已吊销的；过期采样会被清理（表不会无限增长）
-2. 同桶多次采样求平均（不是取最后一条），跨桶不串
-3. **越权拿不到**：他人 user-scope 引擎不出现在列表里，指定不可见 runtime_id → 404
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -13,7 +6,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import rollup  # noqa: E402
+from src.domains.insight.observability import rollup
 
 PREFIX = "obsroll-test-"
 
@@ -78,10 +71,9 @@ def test_snapshot_writes_all_but_revoked():
 
 
 def test_snapshot_prunes_expired_samples():
-    """Issue #702 清理职责拆分：snapshot 只采样，清理由持锁分支的 cleanup_expired_samples 执行。"""
     rid = _mk_cred("c")
-    _sample(rid, PREFIX + "c", minutes_ago=8 * 24 * 60, cpu=99)      # 8 天前 → 应被清掉
-    _sample(rid, PREFIX + "c", minutes_ago=5, cpu=11)                 # 保留
+    _sample(rid, PREFIX + "c", minutes_ago=8 * 24 * 60, cpu=99)
+    _sample(rid, PREFIX + "c", minutes_ago=5, cpu=11)
     rollup.snapshot_runtimes()
     from src.kernel.session_manager import db, db_lock
     with db_lock:
@@ -92,7 +84,6 @@ def test_snapshot_prunes_expired_samples():
 
 
 def test_snapshot_keeps_row_when_last_seen_unparseable(monkeypatch):
-    """心跳时间解析不出 → online=0 落库，不整行丢弃（采样缺失比「不在线」更难查）。"""
     rid = _mk_cred("e")
     from src.domains.runtime import public as runtime_public
     monkeypatch.setattr(
@@ -112,12 +103,9 @@ def test_snapshot_keeps_row_when_last_seen_unparseable(monkeypatch):
 
 def test_history_buckets_and_averages():
     rid = _mk_cred("d")
-    # 6h 窗口、300s 桶：同一桶内两条 → 求平均
     _sample(rid, PREFIX + "d", minutes_ago=3, cpu=10, mem=20)
     _sample(rid, PREFIX + "d", minutes_ago=3, cpu=30, mem=40)
-    # 另一个桶
     _sample(rid, PREFIX + "d", minutes_ago=9, cpu=50, mem=60)
-    # 窗口外（7h 前）
     _sample(rid, PREFIX + "d", minutes_ago=7 * 60, cpu=99, mem=99)
 
     d = rollup.runtime_history([rid], range_str="6h")
@@ -139,7 +127,6 @@ def test_unknown_range_falls_back():
     assert d["range"] == rollup.DEFAULT_RANGE
 
 
-# ---------------------------------------------------------------- 路由 + 可见性
 
 def test_route_lists_only_visible_runtimes_and_404s_others():
     from fastapi.testclient import TestClient
@@ -163,14 +150,11 @@ def test_route_lists_only_visible_runtimes_and_404s_others():
             assert others not in ids, f"他人个人引擎不该出现: {ids}"
             assert str(others) not in body["series"], "他人引擎不该有序列数据"
 
-            # 指定不可见引擎 → 404（不区分不存在/无权限）
             r = cli.get("/api/obs/runtimes/history", params={"runtime_id": others})
             assert r.status_code == 404, r.text
-            # 指定可见引擎 → 只回这一台
             r = cli.get("/api/obs/runtimes/history", params={"runtime_id": mine, "range": "6h"})
             assert r.status_code == 200, r.text
             assert [x["id"] for x in r.json()["runtimes"]] == [mine]
-            # 越权仓库 → 404
             r = cli.get("/api/obs/runtimes/history", params={"repo": "org/nope"})
             assert r.status_code == 404, r.text
     finally:

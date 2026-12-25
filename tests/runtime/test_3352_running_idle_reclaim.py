@@ -1,9 +1,3 @@
-"""Issue #3352：complete 超时留下的僵尸 running 必须归还并发槽。
-
-现象：complete 回报丢失（网关 504/断网）后任务停在 running，引擎在线，
-`_real_active_count` 仍把它算作占槽 → 认领停滞；原实现要等 6h 长超时才回收。
-修复：有会话 + 长时间无执行消息 → sweeper 按独立空闲阈值（默认 120min）判死并释放槽位。
-"""
 from datetime import datetime, timedelta, timezone
 
 import pytest

@@ -1,14 +1,3 @@
-"""Issue #6813：交付核实定向反查 + 超时降级（不 fail）回归测试。
-
-缺陷：``list_prs(state="all")`` 全量翻页 + 15s 墙钟超时 fail-closed，把真实已
-关联 PR 的 coding 任务误判 failed。修复后：
-
-- 按 Issue/head 定向反查（命中即停）替代无差别全量翻页；
-- head 探测报错降级为未命中，继续有界扫描；未命中回退覆盖不低于原全量路径；
-- 超时按有界指数退避重试，仍超时降级为 ``pr_query_pending``（待复核，不计失败）+ ERROR/metrics；
-  结构化待复核记录落库，``recheck_pending_delivery`` 复核钩子可重跑查询；
-- 已关联 PR（open/merged）→ 判定 delivered。
-"""
 import os
 import sys
 import time
@@ -28,7 +17,6 @@ VERIFY_SKILL = "atomcode-bug-fix"
 
 
 def _pr(num, issue, state="open"):
-    """结构化关联 fixture：``issues`` 是 PR↔Issue 的权威关联信号（正文不参与）。"""
     return {"number": num, "state": state, "title": f"pr #{num}",
             "issues": [{"number": issue}]}
 
@@ -39,10 +27,8 @@ def _env_default(monkeypatch):
     monkeypatch.delenv(dv.ENV_DELIVERY_VERIFY_TIMEOUT, raising=False)
 
 
-# ===== list_prs_for_issue：按 Issue 定向反查，命中即停 =====
 
 class _PagedClient:
-    """以 list_prs(page>0) 单页语义喂页；记录每次调用以便断言早停。"""
 
     def __init__(self, pages):
         self._pages = pages
@@ -58,7 +44,6 @@ class _PagedClient:
 
 
 class _HeadErrorClient:
-    """head 过滤报错（平台不支持/拒绝），但普通分页可用的客户端。"""
 
     def __init__(self, pages, scan_error=None):
         self._pages = pages
@@ -84,18 +69,15 @@ class TestListPrsForIssue:
         out = VcsApiClient.list_prs_for_issue(
             client, 13722, head="feat/issue-13722", max_pages=5, per_page=1)
         assert out == [linked]
-        # head 尝试一页 + 扫描到第 2 页即命中 → 不应翻到第 3 页。
         assert max(c["page"] for c in client.calls) == 2, client.calls
 
     def test_no_match_returns_empty_after_bounded_pages(self):
         client = _PagedClient([[_pr(1, 100)], [_pr(2, 200)]])
         out = VcsApiClient.list_prs_for_issue(client, 13722, max_pages=5, per_page=1)
         assert out == []
-        # 页耗尽即停，不空翻到 max_pages。
         assert max(c["page"] for c in client.calls) < 5, client.calls
 
     def test_head_probe_error_degrades_to_paged_scan(self):
-        """head 过滤报错不得终止整条反查：降级为未命中后扫描继续命中。"""
         linked = _pr(4100, 13722)
         client = _HeadErrorClient([[_pr(9, 100)], [linked], [_pr(8, 200)]])
         out = VcsApiClient.list_prs_for_issue(
@@ -105,14 +87,12 @@ class TestListPrsForIssue:
         assert max(c["page"] for c in client.calls) >= 2, client.calls
 
     def test_head_probe_error_and_scan_error_reports_error(self):
-        """head 与分页扫描两条路径都失败才报查询失败。"""
         client = _HeadErrorClient([], scan_error={"error": "scan broken"})
         out = VcsApiClient.list_prs_for_issue(
             client, 13722, head="feat/issue-13722", max_pages=5, per_page=1)
         assert isinstance(out, dict) and out.get("error") == "scan broken"
 
     def test_fallback_covers_original_full_scan_pages(self):
-        """未命中回退覆盖不得低于改造前全量路径（默认 20 页）。"""
         import inspect
         default_pages = inspect.signature(
             VcsApiClient.list_prs_for_issue).parameters["max_pages"].default
@@ -129,7 +109,6 @@ class TestListPrsForIssue:
         assert isinstance(out, dict) and "error" in out
 
 
-# ===== 交付核实：定向反查 head 提示 + 已关联 PR =====
 
 class TestDeliveryVerifyReverseLookup:
     def test_head_hint_reaches_client(self, monkeypatch):
@@ -230,7 +209,6 @@ class TestTimeoutDegradesNotFails:
         assert dv.is_delivery_unverified(r) is True
 
 
-# ===== 待复核：结构化记录 + 复核钩子 =====
 
 class TestPendingRecheck:
     def _pending_result(self, monkeypatch):
@@ -264,7 +242,6 @@ class TestPendingRecheck:
         assert out["code"] == dv.DELIVERY_CODE_PR_QUERY_PENDING
 
 
-# ===== worker 收尾路径：待复核记录落库，任务仍为成功 =====
 
 WSEQ = 96813
 WTASK = "t_i6813_worker"
@@ -330,7 +307,6 @@ def test_pending_recheck_record_persisted_on_completed(monkeypatch):
     assert rec[0]["issue"] == 13722
     assert rec[0]["next_step"]
 
-# ===== 生产触发点：清扫调度重跑待复核记录并结案 =====
 
 def test_sweeper_rechecks_pending_record_and_clears_it(monkeypatch):
     import json
@@ -390,7 +366,6 @@ def test_pending_recheck_limits_env_overridable(monkeypatch):
     _m3 = importlib.reload(cleanup_mod)
     assert _m3._PENDING_RECHECK_SWEEP_LIMIT == 5
     assert _m3._PENDING_RECHECK_SCAN_LIMIT == 200
-    # restore module to defaults before monkeypatch teardown
     monkeypatch.delenv("GRAPE_PENDING_RECHECK_SWEEP_LIMIT", raising=False)
     monkeypatch.delenv("GRAPE_PENDING_RECHECK_WINDOW_HOURS", raising=False)
     monkeypatch.delenv("GRAPE_PENDING_RECHECK_SCAN_LIMIT", raising=False)

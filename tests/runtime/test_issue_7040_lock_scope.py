@@ -1,4 +1,3 @@
-"""Issue #7040 R3：repogit 规模统计出锁 / 错误码，worker_package 缺口同口径。"""
 from __future__ import annotations
 
 import subprocess

@@ -1,18 +1,3 @@
-"""P0 2026-12-19：sandbox Worker「attach 他人 Provider」越权（owner 校验）。
-
-audit PoC（/tmp/audit_proof/test_attach_provider_p0.py）转生产回归：
-
-1. attach（POST /api/settings/runtime-credentials, cred_type=sandbox, provider_id=…）
-   - 普通用户 attach 他人 Provider → 403 PROVIDER_NOT_OWNED，provider_workers 0 行，
-     且不发放凭据（不调用 insert）；
-   - Provider owner（同一用户名 + 同组织）→ 200，写 member 映射；
-   - 平台管理员（token_type=admin）→ 200；
-   - legacy Provider（runtime_credential_id=0，owner 不可判定）→ 非管理员 403。
-2. sandbox-provider-report：member 凭据不能轮换 endpoint/api_key（403，不发出更新）；
-   主凭据 / legacy owner 可更新；
-3. provider-configs 纵深：只向同一 owner 的凭据下发 Provider（含明文 api_key），
-   mapping 命中但跨 owner 的 Provider 被过滤。
-"""
 import contextlib
 import sqlite3
 from datetime import datetime, timezone
@@ -43,7 +28,6 @@ class _FakeDb:
 
 
 class _FakeRt:
-    """runtime public 替身：凭据插入 + owner 上下文。"""
 
     def __init__(self, owner_ctx):
         self.owner_ctx = dict(owner_ctx)
@@ -55,7 +39,7 @@ class _FakeRt:
         self.inserted.append((a, k))
         return {"action": "created", "id": self._next}
 
-    def set_credential_repos(self, *a, **k):  # pragma: no cover - repo scope not used here
+    def set_credential_repos(self, *a, **k):
         return []
 
     def runtime_credential_owner_context(self, cid):
@@ -120,9 +104,6 @@ def _worker_rows(conn):
                         "grape_t_sandbox_provider_workers").fetchall()
 
 
-# ---------------------------------------------------------------------------
-# 1. attach owner 校验
-# ---------------------------------------------------------------------------
 
 def test_ordinary_user_cannot_attach_foreign_provider(attach_env):
     conn, fake = attach_env
@@ -152,7 +133,6 @@ def test_platform_admin_can_attach_any_provider(attach_env):
     conn, fake = attach_env
     client = _attach_client({"id": "a-1", "username": "root", "org_id": "",
                              "org_role": "admin", "token_type": "admin", "is_admin": 1})
-    # 管理台 JWT 只能发 global scope（既有产品口径），attach 走同一通道。
     r = _post_attach(client, PROVIDER_VICTIM, "admin-worker", scope="global")
     assert r.status_code == 200, r.text
     assert _worker_rows(conn) == [(PROVIDER_VICTIM, fake._next, "member")]
@@ -177,14 +157,10 @@ def test_same_username_other_org_cannot_attach(attach_env, monkeypatch):
     assert r.status_code == 403, "跨组织同名账号不得凭用户名匹配 attach"
 
 
-# ---------------------------------------------------------------------------
-# 2. sandbox-provider-report：member 不能轮换 endpoint/api_key
-# ---------------------------------------------------------------------------
 
 def _report_client(monkeypatch, conn, *, credential_id, provider_id=PROVIDER_VICTIM,
                    rid=VICTIM_CRED, updated_by="victim", owner_name="member",
                    updates=None):
-    # 路由内部 `from src.kernel.session_manager import db, db_lock`：必须替换源模块。
     import src.kernel.session_manager as sm
     monkeypatch.setattr(sm, "db", _FakeDb(conn))
     monkeypatch.setattr(sm, "db_lock", contextlib.nullcontext())
@@ -272,9 +248,6 @@ def test_legacy_provider_other_user_report_denied(monkeypatch, report_conn):
     assert calls == []
 
 
-# ---------------------------------------------------------------------------
-# 3. provider-configs：跨 owner 的 Provider 不下发（含明文 api_key）
-# ---------------------------------------------------------------------------
 
 def test_provider_configs_filters_cross_owner(monkeypatch):
     import src.domains.mgmt.public as mg

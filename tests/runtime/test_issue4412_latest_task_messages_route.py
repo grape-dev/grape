@@ -1,12 +1,3 @@
-"""PR #2845 审查意见回归：latest_task_messages 统一走 `_any_cursor()` 路由（Issue #4375）。
-
-钉死的口径（架构审查 Medium A8 / QA CS1-14）：
-1. 读路径只经过仓内唯一路由原语 `_any_cursor()`，不再自带
-   `uses_own_dsn ? 域连接 : 进程库` 的第二套判定（原来还有重复 import 别名）；
-2. 路由失败（三库缺 DSN → DomainUnavailable 等）必须留 warning 再降级为 []，
-   不允许静默返回（QA CS3-02：静默 except 等于丢可观测性）；
-3. 命中的数据仍按 seq 升序返回，limit 生效。
-"""
 
 import logging
 import sqlite3
@@ -52,7 +43,7 @@ def test_route_failure_logs_and_degrades(monkeypatch, caplog):
     @contextmanager
     def broken(write: bool = False):
         raise DomainUnavailable("missing GRAPE_DSN_RUNTIME")
-        yield  # pragma: no cover
+        yield
 
     monkeypatch.setattr(PUB, "_any_cursor", broken)
     with caplog.at_level(logging.WARNING):
@@ -63,7 +54,7 @@ def test_route_failure_logs_and_degrades(monkeypatch, caplog):
 
 def test_empty_task_id_short_circuits(monkeypatch):
     @contextmanager
-    def must_not_run(write: bool = False):  # pragma: no cover
+    def must_not_run(write: bool = False):
         raise AssertionError("空 task_id 不应触达数据库")
         yield
 
@@ -72,7 +63,6 @@ def test_empty_task_id_short_circuits(monkeypatch):
 
 
 def test_shared_conn_falls_back_to_cursor(monkeypatch):
-    """outbox `_SharedConn`：DBAPI 连接没有 .execute 时走 cursor()（PR #2845 CS3-02）。"""
     from src.domains.runtime.im.outbox import _SharedConn
 
     class _DbapiLike:

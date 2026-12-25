@@ -1,4 +1,3 @@
-"""runtime public lib 的单测：SQL 组装、行转 dict、聚合、幂等写（全部 fake cursor）。"""
 import contextlib
 
 from src.domains.runtime import public as rt
@@ -38,12 +37,6 @@ class NullLock:
 
 
 def install(monkeypatch, cur):
-    """把 db_registry.cursor 与进程主库游标都换成产出该 FakeCursor 的上下文管理器。
-
-    runtime lib 的单库/测试拓扑回落路径（`_any_cursor` → session_manager.db）
-    不经过 db_registry；只补 registry 会让 list_credential_rows 这类函数打到
-    真实空库、静默返回 []（2026-11-16 修 s80b 同批红）。
-    """
     @contextlib.contextmanager
     def _ctx(domain):
         yield cur
@@ -136,16 +129,16 @@ def test_get_skill_by_id_defaults_display_and_scope(monkeypatch):
         desc=[("id",)],
     ))
     out = rt.get_skill_by_id(1)
-    assert out["display_name"] == "n1"      # 空 display_name 回落 skill_name
+    assert out["display_name"] == "n1"
     assert out["skill_path"] == "n1"
-    assert out["scope"] == "official"       # 空 scope 回落 official
+    assert out["scope"] == "official"
     assert out["content_hash"] == ""
 
 
 def test_get_skill_by_id_missing(monkeypatch):
     install(monkeypatch, FakeCursor(rows=[], desc=[("id",)], first=None))
     assert rt.get_skill_by_id(99) is None
-    assert rt.get_skill_by_id(0) is None     # 假值短路，不查库
+    assert rt.get_skill_by_id(0) is None
 
 
 def test_get_skill_content_hash_found_and_missing(monkeypatch):
@@ -203,7 +196,6 @@ def test_list_credential_rows_columns_and_passthrough(monkeypatch):
                 "cred_type", "platform", "max_concurrent"):
         assert col in sql
     assert "FROM runtime_credentials" in sql
-    # 列序契约：mgmt._build_cred_map 按这些列解包，列数少了整页 500
     assert len(row) == len(rt._CRED_COLS)
 
 

@@ -1,16 +1,3 @@
-"""Issue #5490 — 引擎详情插件面板可编辑：期望写入 / 启停 / 缺件排队。
-
-Seam（公开接口，用户可见行为）：
-1. `PUT /api/settings/agent-runtimes/{rid}/desired-plugins`：整体覆盖写
-   `agent_runtimes.desired_plugins`；名称白名单校验；幂等；不可见 404。
-2. `set_plugin_status(name, installed|disabled)` + `PUT /api/plugins/{name}/status`：
-   installed↔disabled 状态机，不删行不卸载；非法状态/不存在 → 失败。
-3. `plugin_state.get_installed_plugins` / `collect_plugin_capabilities`：disabled
-   插件不出现在能力注入链（含 scene 节点声明），启用后恢复。
-4. DDL：`agent_runtimes.desired_plugins` 纳入表结构；`grape_t_plugin_install_requests`
-   队列表幂等建表；缺件请求可落队并读出排队态。
-5. 前端 RuntimesView + i18n：期望 pills 增删、启停开关、缺件请求安装/排队态。
-"""
 import hashlib
 import json
 import os
@@ -27,7 +14,6 @@ from src.kernel.session_manager import db, db_lock
 PREFIX = "plug5490-"
 
 
-# ── fixtures ────────────────────────────────────────────────────────────────
 
 def _mk_runtime(name, cid=0, scope="global", owner_id="", tags=None):
     with db_lock:
@@ -85,7 +71,6 @@ def _install(name):
     return out
 
 
-# ── 1. desired-plugins 写入 ─────────────────────────────────────────────────
 
 class TestDesiredPluginsWrite:
     @pytest.fixture
@@ -108,7 +93,6 @@ class TestDesiredPluginsWrite:
                 "SELECT desired_plugins FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
         assert json.loads(row[0]) == ["alpha", "beta"]
 
-        # 同值重写幂等
         r2 = client.put(f"/api/settings/agent-runtimes/{rid}/desired-plugins",
                         json={"plugins": ["alpha", "beta"]})
         assert r2.status_code == 200, r2.text
@@ -117,7 +101,6 @@ class TestDesiredPluginsWrite:
                 "SELECT desired_plugins FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
         assert json.loads(row2[0]) == ["alpha", "beta"]
 
-        # 整体覆盖：移除 alpha
         r3 = client.put(f"/api/settings/agent-runtimes/{rid}/desired-plugins",
                         json={"plugins": ["beta"]})
         assert r3.status_code == 200, r3.text
@@ -135,7 +118,6 @@ class TestDesiredPluginsWrite:
                           json={"plugins": ["ok-name"]}).status_code == 404
 
     def test_seed_and_console_desired_sources_are_separated(self, user, monkeypatch):
-        """Spec-1：详情分源下发种子/控制台；PUT 只覆盖控制台列，种子不随移除复活。"""
         from src.domains.mgmt.plugins import resolver
         monkeypatch.setattr(
             resolver, "desired_plugins_for_tags",
@@ -152,7 +134,6 @@ class TestDesiredPluginsWrite:
         assert detail["desired_plugins_console"] == ["console-a"]
         assert detail["desired_plugins"] == ["console-a", "seed-only"]
 
-        # 前端不会把种子回写；即使控制台清空，种子仍在（后端 seed∪console 语义）
         assert client.put(f"/api/settings/agent-runtimes/{rid}/desired-plugins",
                           json={"plugins": []}).status_code == 200
         detail2 = client.get(f"/api/settings/agent-runtimes/{rid}").json()
@@ -161,11 +142,6 @@ class TestDesiredPluginsWrite:
         assert detail2["desired_plugins"] == ["seed-only"]
 
     def test_full_chain_desired_then_disable_enable(self, monkeypatch):
-        """AC-1 可复现全链：设期望 → 停用（能力链剔除）→ 启用（恢复）→ 移除期望。
-
-        浏览器手工验收的核心写入/注入链在本用例以同一公开端点复跑，作为
-        `evidence/p03/manual_acceptance.md` 的机器证据。
-        """
         from src.domains.mgmt.plugins import registry
         from src.domains.runtime.engine import plugin_state
         name = PREFIX + "fullchain"
@@ -194,7 +170,6 @@ class TestDesiredPluginsWrite:
         assert name not in client.get(base).json()["desired_plugins"]
 
 
-# ── 2. registry 启停状态机 ─────────────────────────────────────────────────
 
 class TestRegistryStatus:
     def test_disable_is_reversible_and_keeps_row(self):
@@ -203,15 +178,12 @@ class TestRegistryStatus:
         out = registry.set_plugin_status(PREFIX + "toggle", "disabled")
         assert out["ok"] is True, out
         assert registry.get_plugin(PREFIX + "toggle")["status"] == "disabled"
-        # 行未被删除（不卸载）
         with db_lock:
             row = db.cursor().execute(
                 "SELECT COUNT(*) FROM grape_t_plugin_registry WHERE name=?",
                 (PREFIX + "toggle",)).fetchone()
         assert row[0] == 1
-        # 重复停用幂等
         assert registry.set_plugin_status(PREFIX + "toggle", "disabled")["ok"] is True
-        # 启用恢复
         assert registry.set_plugin_status(PREFIX + "toggle", "installed")["ok"] is True
         assert registry.get_plugin(PREFIX + "toggle")["status"] == "installed"
 
@@ -234,13 +206,10 @@ class TestRegistryStatus:
         assert r2.json()["status"] == "installed"
 
 
-# ── 3. disabled 不出现在能力注入链 ─────────────────────────────────────────
 
 class TestDisabledFilter:
     @pytest.fixture(autouse=True)
     def _no_materialized(self):
-        # 只用「暂时无 B5 物化表」形态；临时改名而非 DROP，用例结束恢复原表与数据，
-        # 避免跨模块污染（S1 测试卫生）。
         from src.domains.runtime.engine import plugin_state
         plugin_state.invalidate_plugin_cache()
         _bak = "installed_plugins__5490_bak"
@@ -249,7 +218,7 @@ class TestDisabledFilter:
             has_bak = c.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                 (_bak,)).fetchone()
-            if has_bak:  # 上一轮异常残留，先还原
+            if has_bak:
                 c.execute("DROP TABLE IF EXISTS installed_plugins")
                 c.execute(f"ALTER TABLE {_bak} RENAME TO installed_plugins")
             has_tbl = c.execute(
@@ -303,17 +272,11 @@ class TestDisabledFilter:
         assert PREFIX + "declared" not in [p["name"] for p in merged]
 
     def test_cache_hit_filters_latest_disabled_without_invalidation(self):
-        """Spec S2：跨进程 TTL 窗口内停用也必须在下一次下发即生效。
-
-        模拟另一进程（worker）已缓存能力清单、本进程不调 invalidate_plugin_cache：
-        直接改注册表 status=disabled 后，缓存命中路径仍应剔除该插件。
-        """
         from src.domains.runtime.engine import plugin_state
         _install(PREFIX + "cacheoff")
         merged = plugin_state.collect_plugin_capabilities("gitcode:o/r")
         assert PREFIX + "cacheoff" in [p["name"] for p in merged]
 
-        # 绕过 registry.set_plugin_status（它会清本进程缓存），模拟其它进程写库
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -325,7 +288,6 @@ class TestDisabledFilter:
         assert PREFIX + "cacheoff" not in [p["name"] for p in merged2]
 
 
-# ── 4. DDL 与队列表 ───────────────────────────────────────────────────────
 
 class TestSchemaAndQueue:
     def test_agent_runtimes_ddl_declares_desired_plugins(self):
@@ -337,7 +299,6 @@ class TestSchemaAndQueue:
         from src.api import db_setup
         ddl = schema_ddl._GRAPE_T_PLUGIN_INSTALL_REQUESTS_DDL
         assert "grape_t_plugin_install_requests" in ddl
-        # A6/A12：表名冠 grape_t_ 前缀；主键 TEXT 非自增
         assert "AUTOINCREMENT" not in ddl, ddl
         for col in ("plugin_name", "version", "source", "runtime_id", "repo_key",
                     "agent_type", "status", "created_at"):
@@ -346,7 +307,6 @@ class TestSchemaAndQueue:
         assert "202612040001" in versions, "队列表迁移未登记"
 
     def test_migration_post_check_requires_queue_columns(self, monkeypatch):
-        """Spec-2：存量库若有残缺同表，post_check 必须拦下（不能放行盖章）。"""
         from src.domains.runtime import schema_ddl
         from src.domains.runtime.migrations import (
             plugin_desired_plugins_and_install_queue as mig)
@@ -368,7 +328,6 @@ class TestSchemaAndQueue:
             mig._verify_desired_plugins_and_queue()
 
     def test_migration_repairs_missing_queue_columns(self, monkeypatch):
-        """Spec S1：残缺同表必须能自愈补列，不能永久不盖章 + 启动 ERROR 重试。"""
         from src.domains.runtime import schema_ddl
         from src.domains.runtime.migrations import (
             plugin_desired_plugins_and_install_queue as mig)
@@ -412,7 +371,6 @@ class TestSchemaAndQueue:
         assert rows[0]["source"] == "console"
 
     def test_enqueue_dedup_scoped_by_runtime_id(self):
-        """Spec-3：同仓库不同 runtime 各自排队，不能被全局按名 dedup 吞掉。"""
         from src.domains.runtime.engine import plugin_negotiation
         name = PREFIX + "runtime-dedup"
         request = {"type": "plugin_install_request",
@@ -438,7 +396,6 @@ class TestSchemaAndQueue:
     def test_console_queue_endpoints(self):
         user = {"id": 5490, "username": "plug5490-user", "auth_type": "jwt",
                 "org_id": "", "org_role": "member"}
-        # A9（PR #2871）：队列读写现在要求仓库成员身份 —— 先托管 o/r 并加 5490 为成员
         _seed_member_repo("gitcode:o/r", user["id"])
         client = _client({require_org_member: lambda: user})
         r = client.post("/api/plugins/install-requests", json={
@@ -454,7 +411,6 @@ class TestSchemaAndQueue:
         assert PREFIX + "api-queued" in names
 
 
-# ── 5. 前端 + i18n ────────────────────────────────────────────────────────
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _FE = os.path.normpath(os.path.join(_THIS_DIR, "..", "..", "src", "api", "frontend"))
@@ -493,12 +449,10 @@ class TestFrontendEditing:
         assert "/plugins/" in vue and "/status" in vue
         assert "/plugins/install-requests" in vue or "/install-requests" in vue
         assert "rtvPluginRequests" in vue
-        # 期望写入必须 PUT 整体覆盖
         body = _fn_body(vue, "saveRtDesiredPlugins")
         assert ".put(" in body and "plugins:" in body
 
     def test_seed_desired_not_removable_and_only_console_written_back(self):
-        """Spec-1：种子 pill 不渲染移除入口，回写/选择器只操作控制台来源。"""
         vue = _vue()
         tpl = vue[:vue.index("<script")]
         assert "isSeedRtDesired(d)" in tpl
@@ -526,14 +480,12 @@ class TestFrontendEditing:
             assert data["label"]["plugin_add"], lang
             assert data["toast"]["plugin_status_saved"], lang
 
-# ── 6. A9/CS5-15（PR #2871）：队列读写与插件读端点的仓库成员校验 ────────────
 
 QUEUE_REPO_A = "gitcode:qa-guard/repo-a"
 QUEUE_REPO_B = "gitcode:qa-guard/repo-b"
 
 
 def _seed_member_repo(repo_key: str, user_id) -> None:
-    """托管仓库 + user_repos 成员关系（check_repo_access / get_managed_repos 口径）。"""
     full = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
     owner, _, name = full.partition("/")
     with db_lock:
@@ -572,7 +524,6 @@ def _install_repo_plugin(name: str, repo_key: str) -> None:
 
 
 class TestQueueAndReadAccessGuard:
-    """A9（架构守护 BLOCKED）/ CS5-15（双轨 Critical）：跨仓读写必须有成员校验。"""
 
     MEMBER = {"id": 9001, "username": "qa-guard-member", "auth_type": "jwt"}
     OUTSIDER = {"id": 9002, "username": "qa-guard-outsider", "auth_type": "jwt"}
@@ -593,7 +544,6 @@ class TestQueueAndReadAccessGuard:
     def _client(self, user):
         return _client({require_org_member: lambda: user})
 
-    # —— 队列读（GET /install-requests）——
 
     def test_queue_get_non_member_403(self):
         r = self._client(self.OUTSIDER).get(
@@ -608,7 +558,6 @@ class TestQueueAndReadAccessGuard:
         assert PREFIX + "queue-aa" in names
 
     def test_queue_get_empty_filter_restricted_to_visible_repos(self):
-        """空过滤不再全表可读：只见可见仓库行；无可见仓库 → 空。"""
         r = self._client(self.MEMBER).get("/api/plugins/install-requests")
         assert r.status_code == 200, r.text
         names = [q["plugin_name"] for q in r.json()["requests"]]
@@ -617,7 +566,6 @@ class TestQueueAndReadAccessGuard:
         r2 = self._client(self.OUTSIDER).get("/api/plugins/install-requests")
         assert r2.status_code == 200 and r2.json()["requests"] == []
 
-    # —— 队列写（POST /install-requests）——
 
     def test_queue_post_non_member_403(self):
         r = self._client(self.OUTSIDER).post(
@@ -633,7 +581,6 @@ class TestQueueAndReadAccessGuard:
         assert r.status_code == 200, r.text
         assert r.json()["queued"] == [PREFIX + "queue-new"]
 
-    # —— 插件读端点（详情/列表，共用 _plugin_context 出口）——
 
     def test_plugin_detail_read_non_member_403(self):
         _install_repo_plugin(PREFIX + "read-guard", QUEUE_REPO_A)
@@ -653,10 +600,8 @@ class TestQueueAndReadAccessGuard:
         assert r.status_code == 403, r.text
 
 
-# ── 7. B2（PR #2871 Critical-1）：期望插件清单长度上限边界断言 ────────────────
 
 def test_desired_plugins_boundary_max():
-    """默认 100：100 个合法名通过；第 101 个 400 拦截（与 env_int 默认值同源）。"""
     from fastapi import HTTPException
     from src.domains.mgmt.routes.settings import (
         _DESIRED_PLUGIN_MAX, _normalize_desired_plugin_names)
@@ -669,11 +614,9 @@ def test_desired_plugins_boundary_max():
     assert exc.value.status_code == 400
 
 
-# ── 8. A7（PR #2871）：队列保留策略 + 查询索引 ───────────────────────────────
 
 class TestQueueRetentionAndIndexes:
     def test_migration_creates_query_indexes(self):
-        """A7：迁移 ensure 在队列表上补 runtime_id / repo_key 查询索引（sqlite 侧）。"""
         from src.domains.runtime.migrations import (
             plugin_desired_plugins_and_install_queue as mig)
 
@@ -687,7 +630,6 @@ class TestQueueRetentionAndIndexes:
         assert "idx_plugin_install_requests_repo" in names, names
 
     def test_enqueue_purges_stale_rows_keeps_fresh(self):
-        """A7：入队时清理超保留期行（默认 30 天）；保留期内行不受影响。"""
         from datetime import datetime, timedelta, timezone
         from src.kernel.id_gen import uuid7_str
         from src.domains.runtime.engine import plugin_negotiation

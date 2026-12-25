@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5139：qa 工作区在远端不存在的 feat/issue-N 分支上初始化，易掩盖 coding 未推送。
-
-验收口径：
-- 建树前探测远端交付分支（feat/issue-N）：仅「权威分支列表确认不存在」= 未交付；
-  网络失败/不可核实（None）按原流程继续，不误判。
-- 远端缺失 → 检出基线分支（不创建同名本地占位分支），工作区元数据落
-  ``branch_delivered=false`` + 提示，任务 env 注入 ``GRAPE_BRANCH_DELIVERED=false``。
-- coding 自身分支尚待推送，不做该探测（仍创建 feat/issue-N）。
-"""
 import json
 import os
 import subprocess
@@ -77,14 +67,12 @@ class TestQaRemoteBranchMissing:
             "gitcode:owner/repo", "qa", "5139",
             delivery_branch="feat/issue-5139", delivery_info=info)
         assert wt and os.path.isdir(wt)
-        # 不创建同名本地占位分支：detached 检出基线
         br = _git(["rev-parse", "--abbrev-ref", "HEAD"], wt)
         assert br.stdout.strip() == "HEAD", br.stdout
         base_sha = _git(["rev-parse", "origin/main"],
                         repogit.repo_base_dir("gitcode:owner/repo")).stdout.strip()
         head_sha = _git(["rev-parse", "HEAD"], wt).stdout.strip()
         assert head_sha == base_sha
-        # 同名本地分支不得被创建
         assert _git(["show-ref", "--verify", "--quiet", "refs/heads/feat/issue-5139"],
                     repogit.repo_base_dir("gitcode:owner/repo")).returncode != 0
         marker = _marker(wt)
@@ -164,11 +152,6 @@ class TestBuildQaDeliveryEnvBranchFlag:
         assert out[repogit.BRANCH_DELIVERED_HINT_ENV] == "feat/issue-5139 missing"
 
 class TestQaPrDimensionProbe:
-    """Issue #5139 QA SP1/S4：本仓库 qa 常态带 pr_number，工位落 ``.../pr-P/qa``。
-
-    探测口径必须是 coding 交付分支 ``feat/issue-N``，不能是 PR 维度本地工位分支
-    ``feat/issue-N-pr-P``（远端通常 404），否则每个 PR 维度 qa 工位都被误标未交付。
-    """
 
     def test_pr_dimension_probes_delivery_branch_not_pr_branch(self, monkeypatch, git_src):
         init_sha = _git(["rev-parse", "HEAD"], str(git_src)).stdout.strip()
@@ -198,11 +181,9 @@ class TestQaPrDimensionProbe:
         assert repogit.BRANCH_DELIVERED_ENV not in env
 
     def test_pr_dimension_missing_no_pr_branch_false_positive(self, monkeypatch, git_src):
-        """交付分支存在但 PR 分支不存在时不得误判未交付（实测复现的 404 分支）。"""
         init_sha = _git(["rev-parse", "HEAD"], str(git_src)).stdout.strip()
 
         def _probe(repo_key, branch, token="", **k):
-            # 只有交付分支存在；PR 维度契约分支在远端不存在
             return branch == "feat/issue-5139"
 
         monkeypatch.setattr(repogit, "_probe_remote_branch", _probe)
@@ -224,7 +205,6 @@ class TestQaPrDimensionProbe:
 
 
 class TestDeliveryStateConsistency:
-    """Issue #5139 QA SP2：branch_delivered 与工作区实际 HEAD / GRAPE_DELIVERY_SHA 同口径。"""
 
     def test_missing_branch_but_aligned_to_pr_head_is_delivered(
             self, monkeypatch, git_src):
@@ -264,7 +244,6 @@ class TestDeliveryStateConsistency:
         marker = _marker(wt)
         assert marker["branch_delivered"] is False
         assert "feat/issue-5139" in marker["branch_delivered_hint"]
-        # 未对齐 → 实际 HEAD 停在基线，提示文案与 HEAD 一致
         br = _git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
         assert br == "HEAD"
         env = repogit._build_qa_delivery_env(
@@ -274,12 +253,6 @@ class TestDeliveryStateConsistency:
         assert repogit.BRANCH_DELIVERED_HINT_ENV in env
 
     def test_missing_branch_ignores_stale_origin_ref(self, monkeypatch, git_src):
-        """Issue #5139 S6：缺失判定后不得用 bare mirror 的陈旧 origin/feat/issue-N 对齐。
-
-        远端已删分支在 bare mirror 未 ``fetch --prune`` 时仍留有 ``origin/feat/issue-N``
-        ref；若仍走该候选，非 PR qa 会把缺失分支 align 成「已交付」。缺失判定后必须
-        跳过 origin 分支候选，工作区停在基线且 marker 保持 false。
-        """
         _git(["checkout", "-b", "feat/issue-5139"], str(git_src))
         (git_src / "a.txt").write_text("stale", encoding="utf-8")
         _git(["commit", "-am", "stale branch commit"], str(git_src))
@@ -293,17 +266,14 @@ class TestDeliveryStateConsistency:
             "gitcode:owner/repo", "qa", "5139",
             delivery_branch="feat/issue-5139", delivery_info=info)
         assert wt
-        # 陈旧 origin ref 确实能解析出 stale_sha（复现 S6 前提）
         assert repogit.resolve_delivery_sha(
             repogit.repo_base_dir("gitcode:owner/repo"), "feat/issue-5139")[0] == stale_sha
-        # 但缺失判定后跳过 origin 分支候选 → 不停在陈旧交付提交
         head_sha = _git(["rev-parse", "HEAD"], wt).stdout.strip()
         assert head_sha == base_sha, head_sha
         assert head_sha != stale_sha
         assert _marker(wt)["branch_delivered"] is False
 
     def test_env_never_reports_false_with_valid_sha(self):
-        """防御性口径：即便调用方漏做归一，false 也不得与有效 SHA 同时出现。"""
         out = repogit._build_qa_delivery_env(
             {}, "gitcode:owner/repo", "5139", "/tmp/qa",
             delivery_info={"sha": "a" * 40, "aligned": True, "reason": "aligned",
@@ -314,12 +284,6 @@ class TestDeliveryStateConsistency:
 
 
 class TestReusedInspectorBaselineCheckout:
-    """Issue #5139 R1：远端交付分支确认缺失时，复用工位必须强制检出基线。
-
-    复用工位可能仍 detached 在上一轮的旧交付 sha 上；若只在 ``not reuse`` 时
-    ``worktree add --detach origin/<base>``，HEAD 会停在旧交付提交，而 marker 却
-    宣称「已改检出基线 main」——marker 与 HEAD 矛盾。
-    """
 
     def test_reused_worktree_forces_baseline_checkout_when_branch_missing(
             self, monkeypatch, git_src):
@@ -338,7 +302,6 @@ class TestReusedInspectorBaselineCheckout:
         assert _git(["rev-parse", "HEAD"], wt1).stdout.strip() == delivery_sha
         assert _git(["rev-parse", "--abbrev-ref", "HEAD"], wt1).stdout.strip() == "HEAD"
 
-        # 远端交付分支随后确认缺失：复用工位必须改检出基线，不得停在旧交付 sha
         monkeypatch.setattr(repogit, "_probe_remote_branch", lambda *a, **k: False)
         info = {}
         wt2 = repogit.ensure_issue_worktree(
@@ -354,7 +317,6 @@ class TestReusedInspectorBaselineCheckout:
 
 
 class TestBranchPresentButHeadUnverified:
-    """Issue #5139 R2：marker true 仅表示远端分支存在，head 未核验不得当已交付。"""
 
     def test_pr_query_failed_marks_aligned_false_and_degraded_unverified(
             self, monkeypatch, git_src):
@@ -370,7 +332,6 @@ class TestBranchPresentButHeadUnverified:
             delivery_info=info)
         assert wt
         marker = _marker(wt)
-        # 远端交付分支存在 → branch_delivered=true；但 head 未核验 → aligned=false
         assert marker["branch_delivered"] is True
         assert marker["branch_delivered_aligned"] is False
         assert marker["branch_delivered_head_check"] == "degraded_unverified"

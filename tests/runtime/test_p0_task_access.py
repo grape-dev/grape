@@ -1,8 +1,3 @@
-"""P0-1 2026-12-19：task 访问必须用真实 SQL（runtime 属主库，WHERE id=?）。
-
-覆盖：本人 task 200、他人 task 403、缺 task 404；repo 作用域同理；
-路由（proxy-token）集成验证 403/404/200。禁止 monkeypatch 读取函数。
-"""
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -62,7 +57,6 @@ def test_repo_scope_match_and_mismatch():
     with pytest.raises(HTTPException) as ei:
         rr._check_task_access("p0-repo", _cred(scope="repo", repo_key="gitcode:other/x"))
     assert ei.value.status_code == 403
-    # 任务是空 repo、凭据是 repo scope -> fail-closed 403，不能跳过校验
     with pytest.raises(HTTPException) as ei:
         rr._check_task_access("p0-norepo", _cred(scope="repo", repo_key="gitcode:me/repo"))
     assert ei.value.status_code == 403

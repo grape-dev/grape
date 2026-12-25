@@ -1,9 +1,3 @@
-"""Issue #4203：部署配置断言——两条 worker 启动路径的内存/重启参数 + alerts.yml。
-
-防止后续改单元/告警/启动脚本时把 Issue #4203 的显式化参数（Memory*/Restart*）或
-OOM/内存告警规则无声删掉，或只改其中一条启动路径（QA 复审 Critical：
-生产 worker 走 grape@worker.service → scripts/grape-systemd-run.sh，静态单元不一定生效）。
-"""
 import ast
 import os
 import re
@@ -28,7 +22,6 @@ def _read(path):
 
 
 def _directives(text):
-    """取形如 `MemoryMax=8G` 的赋值行（含 drop-in 的 [Service] 段）。"""
     return {m.group(1): m.group(2) for m in re.finditer(
         r"^(MemoryAccounting|MemoryHigh|MemoryMax|Restart|RestartSec|RestartSteps|"
         r"RestartMaxDelaySec)=(\S+)$", text, re.M)}
@@ -52,14 +45,12 @@ class TestWorkerUnit:
         assert "RestartMaxDelaySec=30" in unit
 
     def test_execstart_uses_prebind_launcher(self):
-        """ExecStart 走预 bind launcher（先监听再 lifespan），不再直接 uvicorn bind。"""
         unit = self._unit()
         exec_start = [ln for ln in unit.splitlines() if ln.startswith("ExecStart=")]
         assert exec_start and "start-worker.py" in exec_start[0]
         assert "--port" not in exec_start[0]
 
     def test_existing_drain_and_ready_kept(self):
-        """#3969 的摘流/readyiness 门禁不因本次改动被删。"""
         unit = self._unit()
         assert "ExecStop=/opt/grape/deploy/systemd/grape-worker-drain.sh" in unit
         assert "grape-worker-ready.sh" in unit
@@ -67,7 +58,6 @@ class TestWorkerUnit:
 
 
 class TestGraptAtWorkerPath:
-    """生产实际入口：grape@worker.service → grape-systemd-run.sh（QA 复审 Critical）。"""
 
     def _runner(self):
         return _read(RUNNER)
@@ -78,57 +68,41 @@ class TestGraptAtWorkerPath:
         assert len(worker_branch) == 2, "worker 角色分支缺失：预 bind 未覆盖 grape@ 路径"
         branch_body = worker_branch[1].split("\nfi", 1)[0]
         assert "start-worker.py" in branch_body
-        # 其它角色仍走原 uvicorn exec（mgmt/event/insight 行为不变）
         assert '-m uvicorn' in script
 
     def test_worker_branch_passes_port_and_single_process(self):
         branch_body = self._runner().split('if [ "$role" = "worker" ]', 1)[1].split("\nfi", 1)[0]
         assert "GRAPE_WORKER_PORT" in branch_body
-        # 生产既有语义是单进程：显式 1，避免换成多 worker 改变信号/生命周期行为
         assert "GRAPE_UVICORN_WORKERS" in branch_body and ':-1' in branch_body
 
     def test_worker_port_fact_source_is_role_mapping(self):
-        """QA 复审 Optional：端口以角色映射为唯一事实源，外部旧值 fail-fast 不静默生效。"""
         branch_body = self._runner().split('if [ "$role" = "worker" ]', 1)[1].split("\nfi", 1)[0]
         assert 'export GRAPE_WORKER_PORT="$port"' in branch_body
         assert "exit 6" in branch_body, "外部端口与事实源不一致时应 fail-fast"
 
     def test_runner_exports_process_role_for_all_roles(self):
-        """QA 复审 Optional：process 标签必须绑定部署角色（否则 grape@ 路径是 runtime）。"""
         script = self._runner()
         assert 'export GRAPE_PROCESS_ROLE="$role"' in script
-        # 必须在 exec 之前导出（Python 只在进程启动时读一次）
         assert script.index('export GRAPE_PROCESS_ROLE="$role"') < script.index("exec \"$PY\"")
 
     def test_runner_worker_branch_execs_launcher_by_script_path(self):
-        """SRE 部署复核 Critical：grape@worker 分支以脚本路径 exec（与静态单元同形态）。"""
         branch_body = self._runner().split('if [ "$role" = "worker" ]', 1)[1].split("\nfi", 1)[0]
         assert 'exec "$PY" "$REPO_ROOT/scripts/start-worker.py"' in branch_body
         assert "-m uvicorn" not in branch_body, "worker 分支回退 -m 形态会绕开预 bind launcher"
 
 
 class TestExecStartImportGuarantee:
-    """SRE 部署复核 Critical（PR #2092）：ExecStart 以「脚本路径」启动 launcher 时，
-    ``python -m`` 把 cwd 加进 sys.path 的隐式行为消失，``src.api.*`` 的导入必须有
-    独立保障，否则 uvicorn config.load 阶段 ModuleNotFoundError → exit 1 →
-    systemd 反复重启（生产 4 分钟 worker 不可用的根因）。断言该保障锚在 launcher
-    自身（sys.path 自举），且两条路径都不依赖外部 PYTHONPATH——SRE 现场曾以
-    drop-in ``40-pythonpath.conf`` 临时救急，env 侧兜底会把 launcher 缺自举的回归
-    掩盖成「生产能跑、CI/新机器必炸」，故仓库内保障必须落在脚本里。真启动级验证
-    见 tests/scripts/test_issue_4203_start_worker.py::TestRealStartupSeam。"""
 
     def _launcher_tree(self):
         return ast.parse(_read(LAUNCHER))
 
     def test_static_unit_execstart_is_script_path_not_module_flag(self):
-        """静态单元 ExecStart 是脚本路径形态（非 ``-m``，cwd 不隐式进 sys.path）。"""
         exec_start = [ln for ln in _read(UNIT).splitlines() if ln.startswith("ExecStart=")]
         assert exec_start and "start-worker.py" in exec_start[0]
         assert " -m " not in exec_start[0], (
             "-m 形态依赖 cwd 进 sys.path 的隐式行为，脚本路径形态的 sys.path 保障成为死代码")
 
     def test_launcher_bootstraps_repo_root_into_sys_path(self):
-        """launcher 顶层自带仓库根 sys.path 自举（修复本体，AST 级锚定）。"""
         tree = self._launcher_tree()
         src = _read(LAUNCHER)
         inserts = []
@@ -153,11 +127,9 @@ class TestExecStartImportGuarantee:
         assert run_defs, "start-worker.py 缺 _run（uvicorn 导入入口）"
         assert max(c.lineno for c in inserts) < run_defs[0].lineno, (
             "sys.path 自举必须在模块顶层、先于任何 uvicorn/app 导入路径执行")
-        # 仓库根推导锚定：本文件上级目录（跟随部署位置，不写死绝对路径）
         assert "os.path.dirname(os.path.dirname(os.path.abspath(__file__)))" in src
 
     def test_no_path_side_pythonpath_dependency(self):
-        """两条启动路径均不写 PYTHONPATH（env 侧兜底会掩盖 launcher 缺自举的回归）。"""
         assert "PYTHONPATH" not in _read(UNIT), (
             "静态单元不应靠 Environment=PYTHONPATH 保 app 导入——真启动回归会被 env 掩盖")
         branch_body = (_read(RUNNER).split('if [ "$role" = "worker" ]', 1)[1]
@@ -166,7 +138,6 @@ class TestExecStartImportGuarantee:
             "grape@worker 分支不应 export PYTHONPATH——真启动回归会被 env 掩盖")
 
     def test_dropin_params_match_static_unit(self):
-        """两条路径 Memory*/Restart* 字面值必须相等（否则同一单在不同机器行为不同）。"""
         unit_dirs = _directives(_read(UNIT))
         dropin_dirs = _directives(_read(DROPIN))
         for key in ("MemoryAccounting", "MemoryHigh", "MemoryMax",
@@ -179,7 +150,6 @@ class TestExecStartImportGuarantee:
         installer = _read(INSTALLER)
         assert "grape-worker-oom.conf" in installer
         assert "30-worker-oom.conf" in installer
-        # 只装 worker 角色（mgmt/event/insight 不需要内存限额）
         assert 'if [ "$role" = "worker" ]' in installer
 
     def test_runbook_documents_both_paths(self):
@@ -218,7 +188,6 @@ class TestAlerts:
         assert rule["expr"].count('process="worker"') == 2, "两个子查询都要按 worker 过滤"
 
     def test_alert_metric_names_match_module(self):
-        """规则里的指标名与 process_memory.py 定义的 gauge 一致（防漂移）。"""
         from src.domains.insight.observability import process_memory as pm
         from prometheus_client import CollectorRegistry
         reg = CollectorRegistry()

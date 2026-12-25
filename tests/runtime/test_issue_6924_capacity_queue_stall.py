@@ -1,10 +1,3 @@
-"""Issue #6924：容量排队态口径（queue_reason / STALL 豁免 / 容量一致性）。
-
-覆盖 Spec 验收中可由服务端判定的三项：
-- 因 no_more_resource 排队/退避的任务在事件结果上携带 `queue_reason=no_more_resource`；
-- 等容量的 running 任务不再被判 STALL_DETECTED（退避占位有效期豁免，过期照常暴露）；
-- provider 声明 max_sandboxes 尚有余量却仍 no_more_resource → 记录容量不一致审计。
-"""
 import json
 import os
 import sys
@@ -65,7 +58,6 @@ def _read_errors():
     return []
 
 
-# ── capacity_wait_reason ─────────────────────────────────────
 
 _HOUR = 3600
 
@@ -98,7 +90,6 @@ def test_capacity_wait_reason_none():
     assert ssr.capacity_wait_reason({}) == ""
 
 
-# ── 事件结果携带 queue_reason ─────────────────────────────────
 
 def test_requeue_for_retry_event_carries_queue_reason():
     from src.domains.runtime.event_store import append_event
@@ -116,7 +107,6 @@ def test_requeue_for_retry_event_carries_queue_reason():
     assert "queue_reason=no_more_resource" in (ev[1] or "")
 
 
-# ── 容量一致性审计 ───────────────────────────────────────────
 
 def test_note_capacity_inconsistency_when_declared_exceeds_real():
     _seed_task()
@@ -152,7 +142,6 @@ def test_alerts_capacity_inconsistent_aggregates():
     assert (REPO, "88-sandbox", 3) in rows
 
 
-# ── STALL 豁免 ───────────────────────────────────────────────
 
 def test_stall_sweep_skips_capacity_waiting_task(monkeypatch):
     from src.domains.runtime.engine import stall_observe as so

@@ -1,4 +1,3 @@
-"""Issue #6045：git-repo 代理层归档错误归一。"""
 from __future__ import annotations
 
 import pytest
@@ -71,7 +70,6 @@ def test_plain_403_keeps_permission_code(monkeypatch):
 
 
 def test_observe_archived_real_wire_to_watch(monkeypatch):
-    """_observe_archived 必须真实调用调度观测入口（不是空实现）。"""
     import src.domains.runtime.engine.repo_archive_watch as watch
     captured = {}
 

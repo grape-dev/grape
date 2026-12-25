@@ -1,11 +1,3 @@
-"""Issue #3375: note_hook_pr 评论体夹带其他 PR 评审片段——批次 1（本仓 P0）回归。
-
-覆盖：
-1. note_hook_pr prompt 专属分支：PR 号 + 本次 diff 文件清单 + 显式作用域声明
-2. PR 类事件不注入其他 Issue/PR 的「最新结论」（issue-less PR 跳过该段）
-3. get_issue_summary 实体维度过滤（issue 实体行为不变、PR 评审不混入 issue 摘要）
-4. get_agent_workdir PR 维度隔离（issue-less PR / 同 Issue 多 PR）
-"""
 import json
 import os
 import sys
@@ -84,7 +76,6 @@ class TestNoteHookPrPromptScope:
         assert "## PR Change Scope" in p
         assert "Scope constraint" in p
         assert "other Issues or PRs" in p
-        # 无关联 Issue 的 PR 事件不得注入仓库内其他 Issue 的结论段
         assert "Issue Pipeline:" not in p
 
     def test_scope_declared_even_without_diff_list(self):
@@ -112,9 +103,7 @@ class TestGetIssueSummaryEntityFilter:
         _seed_event(1, "#9", "pr 9 gate", "SECRET-PR-REVIEW", "pull_request",
                     event_type="note_hook_pr")
         _seed_event(2, "#10", "issue 10", "issue ten result", "issue")
-        # 默认（无 entity_type）保持既有行为：PR 事件仍参与聚类
         assert "SECRET-PR-REVIEW" in get_issue_summary(REPO)
-        # issue 实体过滤：PR 评审结论不得混入 issue 摘要
         s = get_issue_summary(REPO, entity_type="issue")
         assert "SECRET-PR-REVIEW" not in s
         assert "issue ten result" in s
@@ -161,7 +150,6 @@ class TestPrWorkdirIsolation:
         assert ws.endswith("issue-agent"), ws
 
 class TestPrefetchPrScope:
-    """Issue #3375：事件构建期预取 PR 作用域（_prefetch_pr_scope）。"""
 
     def test_non_note_event_is_noop(self):
         from src.domains.runtime.pipeline import event_pipeline as ep
@@ -205,7 +193,6 @@ class TestPrefetchPrScope:
 
 
 class TestSessionPrIsolation:
-    """Issue #3375：同 Issue 多 PR 不共享 oc_session_id。"""
 
     def test_same_issue_multi_pr_distinct(self):
         from src.api.session_store import get_or_create_issue_session
@@ -235,7 +222,6 @@ class TestSessionPrIsolation:
 
 
 class TestCwdDerivation:
-    """Issue #3375：runtime / takeover 的 cwd 推导带 PR 维度。"""
 
     def test_runtime_cwd_or_derived_with_pr(self):
         from src.domains.runtime.routes.runtime import _cwd_or_derived
@@ -252,7 +238,6 @@ class TestCwdDerivation:
 
 
 class TestHistoricalEntityBackfill:
-    """Issue #3375：历史行 entity_type 为空时按 event_type 反推实体，防 PR 评审混入。"""
 
     def test_historical_pr_row_excluded_from_issue_summary(self):
         from src.domains.runtime.event_store import get_issue_summary

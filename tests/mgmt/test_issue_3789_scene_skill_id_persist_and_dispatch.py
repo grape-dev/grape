@@ -1,18 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #3789：场景节点持久化 skill_id（repo→official）、派发以 id 权威、
-缺 id 降级标记 ``skill_source=name_degraded``、存量回填迁移。
-
-覆盖：
-  R1 保存链路（create scene / market）解析并固化节点 skill_id；
-  R2 同名 user 档技能存在时 repo 场景仍命中 repo/official（不误绑）；
-  R3 派发降级来源标记 skill_source=name_degraded / skill_id；
-  R4 存量迁移幂等（回填 + 纠正 #979 写入的 user 档），post_check 收敛；
-  R5 应用链路按节点 skill_id 权威落 session，不落 user 档。
-  R6（QA 复审）市场应用/复制写入口固化 skill_id；跨仓应用丢弃「模板属仓」repo 档
-     id 并按目标 repo_key 重解析（不 400）；
-  R7（QA 复审）悬空/失效 skill_id 清 0 后按名重解析；未启用节点在回填与 post_check
-     中口径一致跳过。
-"""
 import json
 import os
 import sys
@@ -20,10 +5,10 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.mgmt.pipeline_config import invalidate_scene_cache  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.mgmt.pipeline_config import invalidate_scene_cache
 
 
 def _uid():
@@ -70,8 +55,6 @@ def _scene_nodes(scene_id):
 
 
 def _stub_pool_capability(monkeypatch):
-    """Issue #4443 保存期能力校验依赖 runtime 域引擎能力表；本组用例只验 #3789
-    的 skill_id 固化/派发，注入「角色能力命中」快照避免共享库引擎行串扰。"""
     from src.domains.mgmt.routes import scenes as _scenes_mod
 
     monkeypatch.setattr(
@@ -132,7 +115,6 @@ class TestSavePersistsSkillId:
             _rm_skill(sname)
 
     def test_saved_node_dispatch_has_no_missing_id_warning(self, caplog, monkeypatch):
-        """保存固化 skill_id 后派发不再出现 "node without skill_id" 告警。"""
         _stub_pool_capability(monkeypatch)
         from src.domains.mgmt.routes.scenes import (
             create_scene, CreateSceneRequest, SceneNodeInput)
@@ -218,14 +200,11 @@ class TestBackfillMigration:
             sid_user = _mk_skill("user", "999999", sname2)
             self._insert_scene(scene_id, repo_key, [
                 {"id": "issue", "tag": "issue", "skill": sname, "enabled": True},
-                # #979 误写 user 档：必须纠正
                 {"id": "qa", "tag": "qa", "skill": sname2, "skill_id": sid_user,
                  "enabled": True},
             ])
             report = backfill_scene_nodes_skill_id()
             assert report["filled"] >= 1
-            # oracle 更新依据 #4041 主人拍板（显式绑定放行口径获胜）：有效 user 档
-            # skill_id 不再被纠正/清空，backfill 与修复迁移同口径保留显式绑定。
             assert report["user_corrected"] == 0
             assert report.get("user_kept", 0) >= 1
             nodes = _scene_nodes(scene_id)
@@ -233,9 +212,7 @@ class TestBackfillMigration:
             second = next(n for n in nodes if n["id"] == "qa")
             assert first.get("skill_id") == sid_repo
             assert first.get("skill_id") != sid_o
-            # 有效 user 档显式绑定按 #4041 口径保留
             assert second.get("skill_id") == sid_user
-            # 幂等：再跑不改变
             report2 = backfill_scene_nodes_skill_id()
             nodes2 = _scene_nodes(scene_id)
             assert nodes2 == nodes
@@ -278,7 +255,7 @@ class TestBackfillMigration:
     def test_post_check_rejects_user_skill_in_repo_scene(self):
         from src.domains.mgmt.migrations.scene_nodes_skill_id_repo_scope import (
             verify_repo_scenes_without_user_skill)
-        from fastapi import HTTPException  # noqa: F401 - 保持导入兼容
+        from fastapi import HTTPException
         repo_key = _repo_key()
         scene_id = f"chk3789_{_uid()}"
         sname = f"chk3789_{_uid()}"
@@ -347,18 +324,11 @@ def _cleanup_repo(repo_key):
 
 
 class TestMarketWriteEntriesPersist:
-    """QA 复审 Required-2：市场应用/体验/复制三条写入口固化 skill_id。
-
-    ``scene_market.nodes_json`` 会被官方同步按模板原文整列覆盖，模板也不含
-    skill_id，因此「存量回填」不足以消除 name_degraded——必须在写入口按目标
-    repo_key 重新解析并固化。
-    """
 
     def test_apply_market_scene_rebases_foreign_repo_skill_id(self):
-        """跨仓应用：模板带的「模板属仓」repo 档 id 不得 400，按目标仓重解析。"""
         from src.domains.mgmt.routes.scenes import apply_market_scene
-        tpl_repo = _repo_key()          # 模板属仓
-        tgt_repo = _repo_key()          # 应用目标仓
+        tpl_repo = _repo_key()
+        tgt_repo = _repo_key()
         tpl_owner, tpl_name = tpl_repo.split(":", 1)[1].split("/")
         tgt_owner, tgt_name = tgt_repo.split(":", 1)[1].split("/")
         sname = f"mkt3789_{_uid()}"
@@ -390,7 +360,6 @@ class TestMarketWriteEntriesPersist:
             _rm_skill(sname)
 
     def test_apply_market_scene_persists_id_when_template_has_none(self):
-        """模板无 skill_id（官方同步覆盖后的常态）→ 应用落库即固化。"""
         from src.domains.mgmt.routes.scenes import apply_market_scene
         tgt_repo = _repo_key()
         tgt_owner, tgt_name = tgt_repo.split(":", 1)[1].split("/")
@@ -418,12 +387,6 @@ class TestMarketWriteEntriesPersist:
             _rm_skill(sname)
 
     def test_copy_scene_persists_skill_id(self, monkeypatch):
-        """复制场景（源节点无 skill_id）→ 副本落库前即固化。
-
-        注：本 base 分支 copy_scene 传入的 ``advanced_options`` 尚不被
-        create_custom_scene 接受（既有集成缺陷，tests/mgmt/test_issue_1844_scene_copy.py
-        已整体红），此处 stub 落库函数，只验证 skill_id 固化接线本身。
-        """
         import src.api.deps as deps_mod
         import src.domains.mgmt.pipeline_config as pc
         monkeypatch.setattr(deps_mod, "check_repo_access", lambda *a, **k: None)
@@ -453,7 +416,6 @@ class TestMarketWriteEntriesPersist:
             _cleanup(repo_key, src_scene_id)
 
     def test_all_market_write_entries_wired(self):
-        """写入口枚举守卫：新增写场景入口必须接 rebase + persist（防止再次漏接）。"""
         import inspect
         import src.domains.mgmt.routes.scenes as sm
         for fn in (sm.apply_market_scene, sm.experience_market_scene, sm.copy_scene,
@@ -467,7 +429,6 @@ class TestMarketWriteEntriesPersist:
 
 
 class TestDanglingSkillIdCleared:
-    """QA 复审 Low：悬空 skill_id（技能已删/停用）必须清掉并按名重解析。"""
 
     def test_persist_replaces_dangling_id_by_name(self):
         from src.domains.mgmt.routes.scenes import _persist_scene_skill_ids
@@ -516,7 +477,6 @@ class TestDanglingSkillIdCleared:
             _cleanup(repo_key, scene_id)
 
     def test_backfill_and_post_check_skip_disabled_nodes(self):
-        """口径统一：未启用节点不参与回填，也不算 post_check 违规。"""
         from src.domains.mgmt.migrations.scene_nodes_skill_id_repo_scope import (
             backfill_scene_nodes_skill_id, verify_repo_scenes_without_user_skill)
         repo_key = _repo_key()
@@ -535,7 +495,7 @@ class TestDanglingSkillIdCleared:
                 db.commit()
             backfill_scene_nodes_skill_id()
             assert _scene_nodes(scene_id) == raw, "未启用节点不应被回填改写"
-            verify_repo_scenes_without_user_skill()  # 不抛 = 未启用节点不计入违规
+            verify_repo_scenes_without_user_skill()
         finally:
             _rm_skill(sname)
             _cleanup(repo_key, scene_id)

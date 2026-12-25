@@ -1,4 +1,3 @@
-"""Critical-path swallowed exception counter for runtime domains."""
 from __future__ import annotations
 
 from typing import Any
@@ -25,5 +24,5 @@ def record_swallowed(site: str) -> None:
         return
     try:
         _COUNTER.labels(site=site).inc()
-    except Exception:  # noqa: BLE001 - metrics emission must not affect main path
+    except Exception:
         pass

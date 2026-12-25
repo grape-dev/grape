@@ -1,11 +1,3 @@
-"""Issue #5472：仓库级 bot 凭据生命周期（校验 / 清理 / 级联 / 失败落库）。
-
-覆盖验收：
-- 权限矩阵 200/401/403/404/权限不足 + 上游抖动 unknown（不误删）；
-- 解除托管级联清理 grape_t_repo_credentials；
-- 未注册仓库托管失败落库且不污染 managed_repos；
-- 托管/修复托管源码接入同一校验并回落邀请。
-"""
 import inspect
 import os
 import sys
@@ -18,7 +10,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -68,7 +60,6 @@ def _upstream(code, msg="boom"):
     return UpstreamAPIError("GET", "https://example.invalid", code, msg)
 
 
-# ── 权限矩阵：GitHub ────────────────────────────────────────────────────────
 
 def test_validate_github_permission_matrix(monkeypatch):
     import src.domains.mgmt.user.repo_manager as rm
@@ -99,7 +90,6 @@ def test_validate_github_permission_matrix(monkeypatch):
     assert rm.validate_repo_bot_credential("github", "t", "o", "r", "bot")["state"] == "unknown"
 
 
-# ── 权限矩阵：Gitee 系（gitcode/gitee）──────────────────────────────────────
 
 def test_validate_v5_permission_matrix(monkeypatch):
     import src.domains.mgmt.user.repo_manager as rm
@@ -126,7 +116,6 @@ def test_validate_v5_permission_matrix(monkeypatch):
     assert rm.validate_repo_bot_credential("gitcode", "t", "o", "r", "bot")["state"] == "unknown"
 
 
-# ── 权限矩阵：GitLab（Issue #5472 复审：不再吞异常恒 unknown）──────────────
 
 def test_validate_gitlab_propagates_invalid_and_unknown(monkeypatch):
     import src.domains.mgmt.user.repo_manager as rm
@@ -150,7 +139,6 @@ def test_validate_gitlab_propagates_invalid_and_unknown(monkeypatch):
     monkeypatch.setattr(vcs, "create_provider", lambda _p: _Prov(500))
     assert rm.validate_repo_bot_credential("gitlab", "t", "o", "r", "bot")["state"] == "unknown"
 
-    # 非成员：返回 access_level=0（确定性无权限）→ invalid
     monkeypatch.setattr(vcs, "create_provider",
                         lambda _p: _Prov(perm={"access_level": 0, "permission": ""}))
     val = rm.validate_repo_bot_credential("gitlab", "t", "o", "r", "bot")
@@ -158,7 +146,6 @@ def test_validate_gitlab_propagates_invalid_and_unknown(monkeypatch):
 
 
 def test_gitlab_provider_permission_propagates_401(monkeypatch):
-    """GitLabProvider 不吞 401（令牌失效）→ 调用方判 invalid。"""
     from src.domains.mgmt.vcs.gitlab import GitLabProvider
     p = GitLabProvider.__new__(GitLabProvider)
     p._card = SimpleNamespace(api_base="https://example.invalid/api/v4", provider="gitlab")
@@ -172,10 +159,6 @@ def test_gitlab_provider_permission_propagates_401(monkeypatch):
 
 
 def test_gitlab_provider_normalizes_non_member_404(monkeypatch):
-    """真实 provider 回归：用户存在但非成员（members 端点 404）→ access_level=0。
-
-    QA r3 major 回归点：404 不能被当成上游故障折成 502，必须确定性判「无权限」。
-    """
     from src.domains.mgmt.vcs.gitlab import GitLabProvider
     p = GitLabProvider.__new__(GitLabProvider)
     p._card = SimpleNamespace(api_base="https://example.invalid/api/v4", provider="gitlab")
@@ -191,7 +174,6 @@ def test_gitlab_provider_normalizes_non_member_404(monkeypatch):
 
 
 def test_gitlab_precheck_non_member_404_maps_to_403(monkeypatch):
-    """真实 provider + 预检：非成员 404 最终是 403 PERMISSION_DENIED，而非 502。"""
     from fastapi import HTTPException
     import src.domains.mgmt.vcs as vcs
     from src.domains.mgmt.vcs.gitlab import GitLabProvider
@@ -215,7 +197,6 @@ def test_gitlab_precheck_non_member_404_maps_to_403(monkeypatch):
     assert ei.value.detail.get("error_code") == "PERMISSION_DENIED"
 
 
-# ── 失效清理 ────────────────────────────────────────────────────────────────
 
 def test_invalidate_removes_rc_and_clears_legacy_state():
     from src.domains.mgmt.user.db import add_managed_repo, get_host_status
@@ -237,7 +218,6 @@ def test_invalidate_removes_rc_and_clears_legacy_state():
     assert get_host_status(rk) == ""
 
 
-# ── 级联清理 ────────────────────────────────────────────────────────────────
 
 def test_cascade_cleanup_removes_repo_credentials():
     from src.kernel.repo_cleanup import cascade_cleanup_repo_data
@@ -250,7 +230,6 @@ def test_cascade_cleanup_removes_repo_credentials():
     assert _rc_exists(rk, "webhook") is False
 
 
-# ── 未注册仓库失败落库 ──────────────────────────────────────────────────────
 
 def test_unregistered_host_failure_persists_without_managed_row():
     from src.domains.mgmt.user.db import (get_host_failure, managed_repo_exists,
@@ -269,28 +248,23 @@ def test_unregistered_host_failure_persists_without_managed_row():
     assert get_host_failure(rk) is None
 
 
-# ── 源码守卫：托管/修复托管接入同一校验 ─────────────────────────────────────
 
 def test_host_and_repair_reuse_credential_validation():
     from src.domains.mgmt.routes import repos as repos_mod
     host_src = inspect.getsource(repos_mod.host_repo)
     repair_src = inspect.getsource(repos_mod.repair_host)
     helper_src = inspect.getsource(repos_mod._validate_and_maybe_invalidate_rc)
-    # GitHub 分支 + 通用分支共用同一 helper（消除复制块）
     assert host_src.count("_validate_and_maybe_invalidate_rc") >= 2
     assert '_vcs_source == "rc":\n            _bot_usable = True' not in host_src
     assert "_validate_and_maybe_invalidate_rc" in repair_src
     assert "validate_repo_bot_credential" in helper_src
     assert "invalidate_repo_bot_credentials" in helper_src
-    # QA r3 minor：rc 校验必须前移到 _use_path_b / webhook_token 选择之前，
-    # 否则 path B 会把已失效的旧 rc 令牌残留进 webhook_token。
     rc_idx = host_src.index('if _vcs_source == "rc":')
     assert rc_idx < host_src.index("_use_path_b = resolve_use_path_b")
     assert rc_idx < host_src.index("webhook_token = _path_b_owner_token()")
 
 
 def test_public_cred_types_uses_domain_root_not_private_import():
-    """QA r3 minor：mgmt.public 不再跨域 import repo_manager 私有常量。"""
     import inspect
     import src.domains.mgmt.public as pub
     from src.domains.mgmt import REPO_CRED_TYPES_ALL
@@ -301,7 +275,6 @@ def test_public_cred_types_uses_domain_root_not_private_import():
 
 
 def test_unknown_state_never_invalidates(monkeypatch):
-    """blocker 回归：unknown（429/5xx/网络）不得清理凭据，只有 invalid 才清理。"""
     import src.domains.mgmt.user.repo_manager as rm
     from src.domains.mgmt.routes.repos import _validate_and_maybe_invalidate_rc
 
@@ -324,8 +297,6 @@ def test_unknown_state_never_invalidates(monkeypatch):
         "gitcode", "t", "o", "r", "bot", "gitcode:i5472/rc", "test")
     assert val["state"] == "invalid"
     assert len(calls) == 1
-    # QA r3 major：托管/修复自动清理只删凭据行，不得撤销上游 PAT（GitLab 不可逆，
-    # 且令牌可能仍有效/被多仓复用）。撤销仅保留显式解除托管与人工脚本。
     assert calls[0][1].get("revoke_token") is False
 
 
@@ -341,7 +312,6 @@ def test_stale_credential_script_defaults_to_dry_run():
     assert args.limit == 0
 
 
-# ── Issue #5472 复审：存量修复脚本只清 bot 行，保留 webhook / 不撤销 PAT ─────
 
 def test_stale_repair_preserves_webhook_and_skips_revoke(monkeypatch):
     from src.domains.mgmt.user.db import add_managed_repo, get_webhook_secret
@@ -350,7 +320,6 @@ def test_stale_repair_preserves_webhook_and_skips_revoke(monkeypatch):
     rk = "gitcode:i5472/rc"
     add_managed_repo(rk, "i5472", "rc", webhook_id=1, bot_username="old-bot",
                      webhook_secret="wh-secret")
-    # 平台 webhook 列是冻结的存量读回退项，直接落库模拟历史行
     with db_lock:
         db.cursor().execute(
             "UPDATE managed_repos SET gitcode_webhook_token='wh-tok', "
@@ -366,7 +335,6 @@ def test_stale_repair_preserves_webhook_and_skips_revoke(monkeypatch):
                                        reason="credential_rejected", token="tok")
 
     assert _rc_exists(rk, "bot") is False
-    # path B 验签依赖 webhook 凭据/密钥：存量修复不得删除或清空
     assert _rc_exists(rk, "webhook") is True
     assert _rc_exists(rk, "workflows_write") is True
     assert revoked == []
@@ -374,9 +342,9 @@ def test_stale_repair_preserves_webhook_and_skips_revoke(monkeypatch):
         row = db.cursor().execute(
             "SELECT bot_gitcode_token, gitcode_webhook_token, webhook_secret "
             "FROM managed_repos WHERE repo_key=?", (rk,)).fetchone()
-    assert row[0] == ""            # bot 历史列已清
-    assert row[1] == "wh-tok"      # 平台 webhook 列保留
-    assert get_webhook_secret(rk) == "wh-secret"   # webhook 密钥保留（落库加密，按解密口径断言）
+    assert row[0] == ""
+    assert row[1] == "wh-tok"
+    assert get_webhook_secret(rk) == "wh-secret"
 
 
 def test_stale_credential_script_uses_bot_only_repair():
@@ -408,7 +376,6 @@ def test_host_failure_probes_cross_platform_when_provider_omitted():
     from src.domains.mgmt.routes.repos import get_repo_host_failure
     from src.domains.mgmt.user.db import upsert_host_status
 
-    # 未注册 + 未显式传 provider：默认 gitcode 不能遮蔽 github 的失败记录
     upsert_host_status("github:i5472/unregistered", "failed", "resolve_token",
                        "TOKEN_MISSING")
     out = get_repo_host_failure("i5472", "unregistered", provider="", user={})

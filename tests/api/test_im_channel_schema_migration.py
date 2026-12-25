@@ -1,17 +1,3 @@
-"""IM 渠道表族：存量库补建迁移 + SQLite 库路径回归锁（2026-11-18）。
-
-背景（本机实测）：库存量库已盖 legacy-stamp，启动不跑老轨 `_create_tables()`，
-而 8 张 `grape_t_channel_*` 表只挂在那里 → 表永不创建；同时
-`engine_wiring.default_db_path()` 少一层 dirname，SQLite 部署下拼出
-`src/domains/data/sessions.db`（目录不存在）→ IM 仓储读写全部
-`unable to open database file`。两处都会让「保存 IM 渠道」静默失败
-（页面显示成功、徽标一直未连接、通知发不出去）。
-
-本测试锁：
-  T1. 注册式迁移 202611182001 / ensure-im-channel-tables 存在且 kind=safe；
-  T2. 该迁移的 DDL 幂等（临时库连跑两次不报错，8 张表齐全）；
-  T3. default_db_path 与 session_manager._db_path 同源（SQLite 默认路径落在 <repo>/data）。
-"""
 import os
 import sqlite3
 import sys
@@ -42,7 +28,6 @@ def test_ensure_channel_schema_is_idempotent(tmp_path):
         ensure_notify_outbox_schema(conn)
         first = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'grape_t_channel%'")}
-        # 第二次：幂等，不抛
         ensure_channel_schema(conn)
         ensure_notify_outbox_schema(conn)
         second = {r[0] for r in conn.execute(

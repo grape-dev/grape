@@ -1,12 +1,3 @@
-"""Issue #1982：worker 任务路径 pipe fd 泄漏回归测试。
-
-覆盖：
-1. `_close_proc_pipes` 幂等关闭 stdin/stdout/stderr；
-2. spawn/终止 N 次后 `/proc/self/fd` 回到基线（正常结束 / SIGTERM 终止分支）；
-3. `stream_agent` 消费方提前中断（cancel/requeue/stream 提前 break）时，
-   作用域兜底回收进程并关闭管道；
-4. 安装器 systemd unit 与升级 drop-in 均写入 LimitNOFILE=524288。
-"""
 import gc
 import os
 import subprocess
@@ -19,7 +10,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.agents.executor import (  # noqa: E402
+from src.domains.runtime.agents.executor import (
     _close_proc_pipes, _terminate_proc, _track_proc, _untrack_proc,
     register_backend, stream_agent,
 )
@@ -49,14 +40,12 @@ def test_close_proc_pipes_releases_all_fds():
     proc = _spawn_reading_stdin()
     _close_proc_pipes(proc)
     proc.wait(timeout=5)
-    # 幂等：重复关闭不抛异常
     _close_proc_pipes(proc)
     _settle()
     assert proc.poll() is not None
 
 
 def test_spawn_and_close_cycles_return_to_fd_baseline():
-    """模拟任务结束路径：spawn → close → 40 轮后 fd 不线性增长。"""
     _settle()
     baseline = _fd_count()
     for _ in range(40):
@@ -69,7 +58,6 @@ def test_spawn_and_close_cycles_return_to_fd_baseline():
 
 
 def test_spawn_and_terminate_cycles_return_to_fd_baseline():
-    """模拟 kill/超时分支：_track_proc → _terminate_proc → _untrack_proc。"""
     _settle()
     baseline = _fd_count()
     for _ in range(20):
@@ -115,7 +103,6 @@ class _ChatterBackend:
 
 
 def test_stream_agent_early_close_reclaims_pipes():
-    """消费方在流中提前关闭生成器（cancel/requeue/break）→ 进程被杀、fd 回基线。"""
     register_backend(_ChatterBackend.name, _ChatterBackend())
     _settle()
     baseline = _fd_count()
@@ -130,8 +117,6 @@ def test_stream_agent_early_close_reclaims_pipes():
 
 
 def test_abort_cancel_rounds_return_threads_and_fds_to_baseline():
-    """Issue #1982 复审：N 轮 abort/cancel（消费方提前 close 生成器）后，
-    线程数与 fd 同时回基线——reader 线程经作用域兜底 join 回收，不持续累积。"""
     import threading
     register_backend(_ChatterBackend.name, _ChatterBackend())
     _settle()
@@ -143,7 +128,7 @@ def test_abort_cancel_rounds_return_threads_and_fds_to_baseline():
                            max_exec_seconds=30)
         first = next(gen)
         assert first[0] == "text"
-        gen.close()  # 模拟 abort/cancel：消费方提前中断，走 _close_exec_scope 兜底
+        gen.close()
         _settle()
     _settle()
     now_threads = threading.active_count()

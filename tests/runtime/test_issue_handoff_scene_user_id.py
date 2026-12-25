@@ -1,38 +1,21 @@
-"""Cross-pipeline handoff must not clobber issue.scene_user_id with 0.
-
-Failure chain:
-  1. the issue is bound to scene A with a non-zero scene_user_id;
-  2. a cross-pipeline handoff switches it to scene B and
-     `_refresh_issue_scene_after_handoff` calls `set_issue_scene(...)` without an
-     owner → the default 0 overwrites the previous owner;
-  3. a2a dispatch derives task.user_id from the issue scene → 0;
-  4. a scope=user engine filters candidates by `t.user_id=<owner id>` in
-     claim_by_tag, so it can never claim the task (event stuck in running, task
-     stuck in queued, no log line at all).
-
-Invariants locked here:
-  A. handoff refresh backfills the owner from the target scene `created_by`;
-  B. owner not resolvable → previous scene_user_id is preserved (never 0);
-  C. an explicit 0 (really no owner) is still written as 0.
-"""
 import os
 import sys
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
-import json  # noqa: E402
+import json
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.api.db_setup import init_database  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.api.db_setup import init_database
 
 init_database()
 
-from src.api.session_store import set_issue_scene  # noqa: E402
-from src.domains.runtime.routes.webhook import _refresh_issue_scene_after_handoff  # noqa: E402
-from src.domains.mgmt.pipeline_config import invalidate_scene_cache  # noqa: E402
+from src.api.session_store import set_issue_scene
+from src.domains.runtime.routes.webhook import _refresh_issue_scene_after_handoff
+from src.domains.mgmt.pipeline_config import invalidate_scene_cache
 
 REPO = "gitcode:handoff-uid/repo"
 SCENE_OLD = "handoff-uid-old-scene"
@@ -99,7 +82,6 @@ def _issue_scene_row():
 
 
 def test_handoff_refresh_backfills_owner_from_scene_created_by():
-    """A: target scene created_by resolves to an account id → issue owner is backfilled."""
     _seed_account(OWNER_ID, OWNER_NAME)
     _seed_scene(SCENE_NEW, OWNER_NAME)
     _seed_issue(SCENE_OLD, OWNER_ID)
@@ -113,7 +95,6 @@ def test_handoff_refresh_backfills_owner_from_scene_created_by():
 
 
 def test_handoff_refresh_preserves_uid_when_scene_owner_unresolvable():
-    """B: created_by is not a registered account → previous owner is preserved, not 0."""
     _seed_scene(SCENE_NEW, "not-a-registered-account")
     _seed_issue(SCENE_OLD, OWNER_ID)
 
@@ -126,7 +107,6 @@ def test_handoff_refresh_preserves_uid_when_scene_owner_unresolvable():
 
 
 def test_handoff_refresh_preserves_uid_when_created_by_empty():
-    """B (legacy rows): empty created_by → previous owner is preserved as well."""
     _seed_scene(SCENE_NEW, "")
     _seed_issue(SCENE_OLD, OWNER_ID)
 
@@ -137,7 +117,6 @@ def test_handoff_refresh_preserves_uid_when_created_by_empty():
 
 
 def test_set_issue_scene_without_uid_keeps_previous_value():
-    """set_issue_scene without scene_user_id only rewrites the scene, not the owner."""
     _seed_issue(SCENE_OLD, OWNER_ID)
 
     set_issue_scene(REPO, f"#{ISSUE_NO}", SCENE_NEW)
@@ -148,7 +127,6 @@ def test_set_issue_scene_without_uid_keeps_previous_value():
 
 
 def test_set_issue_scene_explicit_zero_still_writes_zero():
-    """C: explicit 0 means "really no owner" and is still written as 0."""
     _seed_issue(SCENE_OLD, OWNER_ID)
 
     set_issue_scene(REPO, f"#{ISSUE_NO}", SCENE_NEW, scene_user_id=0)

@@ -1,7 +1,3 @@
-"""Issue #7056：分支守卫输出区分 fail-open 跳过与真实校验通过。
-
-fail-open 跳过与正常通过都 exit 0，独立标记用于区分是否执行了校验。
-"""
 import io
 
 from src.domains.runtime.engine import branch_guard as bg
@@ -17,7 +13,6 @@ def test_fail_closed_path_blocks_without_passed_marker(monkeypatch, capsys):
 
     monkeypatch.setattr(bg, "_hook_main", _boom)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(""))
-    # Issue #7595 起守卫异常一律 fail-closed（rc=1），不再 fail-open 放行。
     assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
     assert "BLOCKED" in err

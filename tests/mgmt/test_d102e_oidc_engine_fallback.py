@@ -1,9 +1,3 @@
-"""D102-E：OIDC 引擎兜底（实弹热修语义重建）——行为锁。
-
-华为 OIDC 实弹：① code 一次性（二次 exchange 报 1101）——引擎兜底必须
-复用已换 token；② /user 端点 404 → id_token 解码兜底（唯一身份来源）；
-③ 回调路由 userinfo 失败时 oidc 渠道转引擎兜底（非 oidc 维持原语义）。
-"""
 import os
 os.environ.setdefault("GRAPE_CREDENTIAL_KEYS", "dev:test")
 
@@ -24,7 +18,6 @@ def _fake_id_token(sub="MDE3LqmwE4bYhrJKvFyjomDagrj9EyWQ", name="Zhang San"):
 
 
 def test_d102e_tokens_reuse_no_reexchange():
-    """_tokens 复用：callback_input._tokens 在场时不调 exchange_token（code 一次性）。"""
     called = {}
     def _fake_exchange(*a, **k):
         called["hit"] = True
@@ -41,7 +34,6 @@ def test_d102e_tokens_reuse_no_reexchange():
 
 
 def test_d102e_id_token_decode_fallback():
-    """/user 失败 → id_token claims 解码兜底（华为 /user 404 场景）。"""
     s = OidcChannelStrategy()
     with patch("src.domains.mgmt.auth.providers.exchange_token",
                return_value=({"access_token": "at", "id_token": _fake_id_token()}, "")), \
@@ -53,7 +45,6 @@ def test_d102e_id_token_decode_fallback():
 
 
 def test_d102e_no_tokens_no_code_raises():
-    """无 _tokens 无 code → ChannelAuthError（契约保留）。"""
     s = OidcChannelStrategy()
     try:
         s.handle_callback({"redirect_uri": "http://x/cb"}, _CARD)
@@ -63,7 +54,6 @@ def test_d102e_no_tokens_no_code_raises():
 
 
 def test_d102e_callback_route_oidc_fallback():
-    """回调路由：userinfo 失败时 oidc 渠道走引擎兜底（非 oidc 维持原语义）。"""
     import inspect
     from src.domains.mgmt.routes import grape_auth
     src = inspect.getsource(grape_auth.oauth_callback)

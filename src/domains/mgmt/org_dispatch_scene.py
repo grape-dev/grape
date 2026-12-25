@@ -1,14 +1,3 @@
-"""组织下派前的场景目录与目标场景解析（只读）。
-
-职责边界：
-- 给组织下派 AI 提供每个关联仓库的“可执行场景目录”（不含 advanced_options /
-  自定义变量值等运行期敏感配置）；
-- 服务端在建子 Issue 前按「显式推荐 → 仓库默认场景 → 唯一场景」解析目标场景，
-  显式推荐不可执行时回退，避免 AI 选到 SRE 未绑引擎/技能不可解析的场景后建单失败。
-
-不新增表：最终场景仍写 ``grape_t_org_dispatch_target.scene_id``；选择理由保存在
-dispatch 的 ``plan_json`` 中。
-"""
 from __future__ import annotations
 
 import json
@@ -32,7 +21,6 @@ _MAX_CONDITION = 500
 
 
 def _scene_skill_chain(scene: dict) -> list[str]:
-    """场景节点 → 紧凑技能链（跳过 disabled 节点，不暴露引擎/自定义变量）。"""
     chain: list[str] = []
     for node in scene.get("nodes") or []:
         if not isinstance(node, dict) or node.get("enabled") is False:
@@ -61,11 +49,6 @@ def _problem_payload(problems: list) -> list[dict]:
 def _precheck(scene_id: str, repo_key: str, user: dict | None,
               cache: dict[tuple, dict] | None = None,
               skip_terminal_sre: bool = False) -> dict:
-    """可执行性预校验；异常按 fail-open（与建单侧 precheck 同一语义）。
-
-    缓存键必须含 repo_key：预校验结果依赖仓库级引擎/技能绑定，同一个 scene_id
-    在不同仓库的结论可能不同（场景副本 / 关联仓共用模板时）。
-    """
     _key = (str(repo_key or ""), str(scene_id or ""), bool(skip_terminal_sre))
     if cache is not None and _key in cache:
         return cache[_key]
@@ -73,7 +56,7 @@ def _precheck(scene_id: str, repo_key: str, user: dict | None,
         result = runtime_public.precheck_scene(
             scene_id, repo_key, user=user, explicit=True,
             skip_terminal_sre=skip_terminal_sre)
-    except Exception as exc:  # noqa: BLE001 - 预校验异常不阻断目录/解析
+    except Exception as exc:
         log.warning(
             f"org_dispatch_scene: precheck failed scene={scene_id} repo={repo_key}: {exc}")
         result = {"ok": True, "problems": [], "warnings": [f"precheck failed: {exc}"]}
@@ -83,12 +66,11 @@ def _precheck(scene_id: str, repo_key: str, user: dict | None,
 
 
 def _recommend_config(raw: str, valid_scene_ids: set[str]) -> dict:
-    """智能推荐配置：只保留仍在该仓库场景集合内的规则/兜底（输入为原始 JSON 串）。"""
     try:
         cfg = json.loads(raw or "{}") or {}
         if not isinstance(cfg, dict):
             cfg = {}
-    except Exception as exc:  # noqa: BLE001 - 配置损坏不阻断目录
+    except Exception as exc:
         log.warning(f"org_dispatch_scene: recommend config parse failed: {exc}")
         cfg = {}
     rules = []
@@ -136,11 +118,6 @@ def _scene_payload(scene: dict, *, repo_key: str, dev_scene: str,
 def scene_catalog(org_id: str, *, repo_key: str = "",
                   include_executable: bool = False,
                   user: dict | None = None) -> dict:
-    """返回组织关联仓库的场景目录。
-
-    ``repo_key`` 为空返回全部关联仓库（排除组织自动仓库）；指定时只返回该仓库，
-    且必须已关联当前组织，否则抛 ``ValueError``（路由层转 400 INVALID_TARGET）。
-    """
     wanted = to_repo_key(str(repo_key or "").strip()) if str(repo_key or "").strip() else ""
     rows = []
     for row in list_org_repos(str(org_id)) or []:
@@ -184,11 +161,6 @@ def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
                                 *, user: dict | None = None,
                                 skip_terminal_sre: bool = False,
                                 precheck_cache: dict | None = None) -> dict:
-    """解析目标仓库场景。
-
-    顺序：显式推荐（须在仓内且可执行）→ 仓库 dev_scene（须可执行）→ 唯一场景
-    （须可执行）。解析不到返回 ``scene_id`` 为空，并带 warnings 供 target.error。
-    """
     repo_key = to_repo_key(str(repo_key or "").strip())
     requested = str(requested_scene_id or "").strip()
     warnings: list[str] = []
@@ -197,20 +169,19 @@ def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
 
     try:
         scenes = get_scenes(repo_key=repo_key) or []
-    except Exception as exc:  # noqa: BLE001 - 查询失败按无场景处理
+    except Exception as exc:
         log.warning(f"org_dispatch_scene: get_scenes failed repo={repo_key}: {exc}")
         scenes = []
     scene_type = {str(s.get("id") or ""): str(s.get("scene_type") or "standard")
                   for s in scenes}
 
     def _scene_is_org(scene_id: str) -> bool | None:
-        """场景是否为组织入口；目录缺行时按来源再判一次，判不了返回 None。"""
         known = scene_type.get(scene_id)
         if known is not None:
             return str(known or "").strip().lower() == "org"
         try:
             return bool(scene_is_org_scoped(scene_id))
-        except Exception as exc:  # noqa: BLE001 - 判不了类型时按不可用处理
+        except Exception as exc:
             log.warning(f"org_dispatch_scene: scene type lookup failed {scene_id}: {exc}")
             return None
 
@@ -219,9 +190,6 @@ def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
         if not scene_exists_in_repo(scene_id, repo_key):
             warnings.append(f"scene not found in repo: {scene_id}")
             return False
-        # 组织入口场景挂在组织仓库上；下派目标是仓库自己的编码线，子单跑组织场景
-        # 会绕回 org_vod→…→org_aggregate，永远收不了口。目录读取失败时 scene_type
-        # 可能缺行，必须再按来源判一次，判不了按不可用，不能放组织场景进去。
         _is_org = _scene_is_org(scene_id)
         if _is_org is None:
             warnings.append(f"scene type unresolved, treated as unusable: {scene_id}")
@@ -248,7 +216,7 @@ def resolve_target_scene_detail(repo_key: str, requested_scene_id: str = "",
 
     try:
         dev_scene = get_repo_scene(repo_key) or ""
-    except Exception as exc:  # noqa: BLE001 - 读取失败按未配置处理
+    except Exception as exc:
         log.warning(f"org_dispatch_scene: get_repo_scene failed repo={repo_key}: {exc}")
         dev_scene = ""
     if dev_scene and _usable(dev_scene):

@@ -1,11 +1,3 @@
-"""Issue #1211：QA 通过出 PR 后「📮 有 PR 待合入」通知测试。
-
-切片（seam 计划见 Issue 评论）：
-- A 通知 runner：_run_pr_pending_merge_notify（卡片内容/计数/会话模板兜底）
-- B 发现+去重：maybe_notify_prs_pending_merge（open PR 扫描/关联匹配/(repo_key, pr_number, issue_number) 幂等）
-- C review-pass 端点接线：POST /api/issues/{id}/review-pass（target=done + pr_number 透传）
-- D 自动结单挂钩：auto_finalize_issue_on_last_node（auto_done → 通知）
-"""
 import os
 import json
 import asyncio
@@ -47,7 +39,6 @@ def setup_module():
         _uid = grape_account_db.get_grape_account_by_username("pr_merge_user")
     with db_lock:
         c = db.cursor()
-        # arch11 D105 适配：UUID 串主键 × INTEGER PK 混型必炸——插哨兵行。
         c.execute("INSERT INTO unified_user_mapping (user_id, gitcode_user, feishu_open_id, feishu_name, updated_at) "
                   "VALUES (0,?,?,?,datetime('now'))", ("pr_merge_eric", "ou_pr_merge", "Eric"))
         c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, bot_gitcode_token) "
@@ -56,7 +47,7 @@ def setup_module():
     try:
         user_db.mark_user_repo_join(_uid["id"], REPO, True, True)
     except Exception:
-        pass  # arch11 user 表结构差异：非本断言必需
+        pass
 
 
 def teardown_module():
@@ -102,8 +93,6 @@ def _issue_conv_count(issue_number=34):
 
 def _pr(n=12, title="feat: #34 插件需求", state="open", body="", extra=None,
         head_ref=None):
-    # 默认用非 issue 分支：分支 `issue-N` 是结构化关联信号，无关用例若沿用
-    # 固定分支会把 PR 误关联到该 Issue。需要分支关联的用例显式传 head_ref。
     pr = {"number": n, "title": title, "state": state, "body": body,
           "html_url": f"https://gitcode.com/org/issue1211/pulls/{n}",
           "head": {"ref": head_ref or f"feat/pr-{n}"}, "base": {"ref": "weekly-1102-zrr"}}
@@ -112,12 +101,10 @@ def _pr(n=12, title="feat: #34 插件需求", state="open", body="", extra=None,
     return pr
 
 
-# ===== 切片 B：发现 + 去重 + 入口 =====
 
 class TestMaybeNotifyPrsPendingMerge:
 
     def test_scan_matches_pr_by_title_ref_and_notifies(self):
-        """扫描 open PR：title 含 #34 引用的 PR 命中 → 会话收到待合入模板 + skip 计数（无 chat bot）。"""
         _clear_state()
         _seed_issue()
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -141,7 +128,6 @@ class TestMaybeNotifyPrsPendingMerge:
         assert counts.get("sent_ok", 0) == 0
 
     def test_scan_matches_native_association(self):
-        """GitCode 原生关联（issues 数组 / inner_issue_nums）也命中。"""
         _clear_state()
         _seed_issue(issue_number=35)
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -156,7 +142,6 @@ class TestMaybeNotifyPrsPendingMerge:
         assert count == 2
 
     def test_same_pr_second_review_not_duplicate(self):
-        """同一 PR 二次 QA 复审通过 → 不重复发（skipped_duplicate 计数、会话不新增）。"""
         _clear_state()
         _seed_issue()
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -171,7 +156,6 @@ class TestMaybeNotifyPrsPendingMerge:
         assert counts.get("attempted") == 1
 
     def test_no_open_pr_skips(self):
-        """无关联 open PR → skipped_no_open_pr，不解析目标、不写会话。"""
         _clear_state()
         _seed_issue()
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -182,7 +166,6 @@ class TestMaybeNotifyPrsPendingMerge:
         assert ic.get_im_notify_counters().get("skipped_no_open_pr") == 1
 
     def test_hint_path_uses_get_pr_and_open_state_gate(self):
-        """pr_number_hint 透传 → 直接取详情；state 非 open（已合入）不通知。"""
         _clear_state()
         _seed_issue(issue_number=36)
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -194,7 +177,6 @@ class TestMaybeNotifyPrsPendingMerge:
         count, _ = _issue_conv_count(36)
         assert count == 1
 
-        # 已合入（closed/merged）→ 不通知
         _clear_state()
         _seed_issue(issue_number=37)
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -205,12 +187,10 @@ class TestMaybeNotifyPrsPendingMerge:
         assert ic.get_im_notify_counters().get("skipped_no_open_pr") == 1
 
 
-# ===== 切片 A：通知 runner =====
 
 class TestRunnerPrPendingMerge:
 
     def test_send_ok_card_content_and_counters(self):
-        """有 chat bot → 卡片发出：title/template/PR 链接/分支/增删行数/QA 结论齐备 + sent_ok。"""
         _clear_state()
         ctx = type("Ctx", (), {"name": "chat_bot_cli_x"})()
         api = AsyncMock()
@@ -234,7 +214,6 @@ class TestRunnerPrPendingMerge:
         assert "pulls/12" in actions_flat, "快捷按钮须含查看 PR"
 
     def test_no_ctx_writes_conv_template_and_skips(self):
-        """未配置 chat bot → 任务会话仍写入「📮 PR #n 待合入」模板消息 + skipped_no_ctx 可观测。"""
         _clear_state()
         conv_id = create_conversation(_uid["id"], REPO, title="Issue #34 · x",
                                       conv_type="task", issue_number=34)
@@ -253,7 +232,6 @@ class TestRunnerPrPendingMerge:
         assert counts.get("sent_ok", 0) == 0
 
     def test_send_failed_counter(self):
-        """飞书发送失败 → sent_failed 计数（不抛出）。"""
         _clear_state()
         ctx = type("Ctx", (), {"name": "chat_bot_cli_x"})()
         api = AsyncMock()
@@ -264,7 +242,6 @@ class TestRunnerPrPendingMerge:
         assert counts.get("sent_failed") == 1
 
 
-# ===== 切片 C：review-pass 端点接线 =====
 
 def _session_headers(agent_type="qa"):
     import uuid
@@ -290,7 +267,6 @@ def _seed_issue_card(issue_number=38, status="pending_review", stage="sre"):
 
 
 def _fire_inline():
-    """_fire_notify_coro 测试替身：独立线程 asyncio.run + join（端点事件循环内不冲突、同步可断言）。"""
     import threading
 
     def _run(coro):
@@ -303,7 +279,6 @@ def _fire_inline():
 class TestReviewPassWiring:
 
     def test_review_pass_done_with_pr_number_notifies(self):
-        """target=done + pr_number 透传 → passed_done 且会话收到「📮 PR #n 待合入」模板（含 QA 结论）。"""
         _clear_state()
         cid = _seed_issue_card(issue_number=38)
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli, \
@@ -325,7 +300,6 @@ class TestReviewPassWiring:
         assert counts.get("attempted") == 1
 
     def test_review_pass_done_without_open_pr_no_template(self):
-        """无 open PR → 不写模板（skipped_no_open_pr）。"""
         _clear_state()
         cid = _seed_issue_card(issue_number=39)
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli, \
@@ -340,7 +314,6 @@ class TestReviewPassWiring:
         assert ic.get_im_notify_counters().get("skipped_no_open_pr") == 1
 
     def test_review_pass_processing_no_pr_notify(self):
-        """target=processing（流水线继续）→ 不触发待合入通知。"""
         _clear_state()
         cid = _seed_issue_card(issue_number=40, status="pending_review", stage="qa")
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli, \
@@ -354,7 +327,6 @@ class TestReviewPassWiring:
         assert count == 0
 
 
-# ===== 切片 D：自动结单挂钩 =====
 
 _ALL_COMPLETED = {"vod": "completed", "issue": "completed", "coding": "completed",
                   "qa": "completed", "sre": "completed"}
@@ -384,7 +356,6 @@ def _seed_finalize_issue(issue_number=41, status="processing"):
 class TestAutoFinalizeHook:
 
     def test_auto_done_with_open_pr_notifies(self):
-        """末节点自动结单 + 关联 open PR → 通知（qa_summary=完成 agent 结果摘要透传）。"""
         _clear_state()
         _seed_finalize_issue(issue_number=41)
         with patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
@@ -418,7 +389,6 @@ class TestAutoFinalizeHook:
         assert ic.get_im_notify_counters().get("skipped_no_open_pr") == 1
 
     def test_noop_path_does_not_scan_prs(self):
-        """非末节点 noop → 不扫描 PR、不通知。"""
         _clear_state()
         _seed_finalize_issue(issue_number=43)
         with patch("src.domains.mgmt.pipeline_config.get_pipeline_config",

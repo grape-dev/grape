@@ -1,15 +1,3 @@
-"""S128 场景用例（F4/D106 凭据存储终态化第一批）：gitee/gitlab 四列撤出 +
-repo token 写路径收敛 rc 单写 + 存量列回填迁移。
-
-覆盖（对应 F4 验收线）：
-- UC79① 冷启动建库无 gitee/gitlab token 列（子进程真 init_database）+
-  卡终态口径（gitee/gitlab 置空、gitcode/github 派生保留）+ ORM 模型撤列
-- UC79② 新仓只落 rc（归一逻辑键 bot/webhook + upsert 轮换不撞 UNIQUE）
-- UC79③ 存量仓库回填+置空后 resolver 仅凭 rc 返回正确 token（不依赖列）
-- UC79④ 渐进收敛：写 rc 成功后同一事务置空对应平台 token 列（meta 同名
-  全局键 gitcode_webhook_token 不误伤）
-- UC79⑤ 回填迁移幂等 + 值归一（明文/密文列值统一回填密文）
-"""
 import json
 import sqlite3
 import subprocess
@@ -44,7 +32,6 @@ def _drop_gl_cols():
 
 
 def _ensure_gl_cols():
-    """模拟存量升级库（F4 前自动补列形态）。"""
     have = _cols()
     with db_lock:
         for col in _GL_COLS:
@@ -69,7 +56,6 @@ def _mr_col(repo_key, col):
 
 @pytest.fixture(autouse=True)
 def _terminal_cards():
-    """终态卡环境：清 meta 运行时覆盖（回到 configs/platforms 文件口径）+ 清场。"""
     with db_lock:
         db.cursor().execute("DELETE FROM meta WHERE key='vcs_providers_config'")
         for t, pat in (("managed_repos", f"{_NS}%"), ("grape_t_repo_credentials", f"{_NS}%"),
@@ -86,10 +72,8 @@ def _terminal_cards():
     invalidate_platform_card_cache()
 
 
-# ------------------------------------------------ UC79① 冷启动 + 卡终态
 
 def test_s128_card_fields_terminal():
-    """卡终态口径：gitee/gitlab 置空（无物理列），gitcode/github 派生保留。"""
     from src.domains.runtime.vcs.platform_card import get_platform_card
     for p in ("gitee", "gitlab"):
         card = get_platform_card(p)
@@ -103,10 +87,6 @@ def test_s128_card_fields_terminal():
 
 
 def test_s128_cold_start_no_gl_columns(tmp_path):
-    """冷启动建库无 gitee/gitlab token 列（子进程真 init_database，独立库文件）。
-
-    同时验证 github 派生列仍在（批次 1 只撤 gitee/gitlab）。
-    """
     db_file = tmp_path / "cold_start.db"
     code = (
         "import json\n"
@@ -131,7 +111,6 @@ def test_s128_cold_start_no_gl_columns(tmp_path):
 
 
 def test_s128_orm_model_drops_gl_columns():
-    """ORM 模型撤列守卫：ManagedRepo 模型不再声明 gitee/gitlab 四列。"""
     from src.kernel.persistence.models import ManagedRepoModel as ManagedRepo
     model_cols = {c.name for c in ManagedRepo.__table__.columns}
     bad = [c for c in _GL_COLS if c in model_cols]
@@ -139,20 +118,17 @@ def test_s128_orm_model_drops_gl_columns():
 
 
 def test_s128_ensure_columns_skips_terminal_cards():
-    """终态卡下 _ensure_platform_storage_columns 不补 gitee/gitlab 列。"""
     from src.api.db_setup import _ensure_platform_storage_columns
     _drop_gl_cols()
     _ensure_platform_storage_columns()
     cols = _cols()
     bad = [c for c in _GL_COLS if c in cols]
     assert not bad, f"终态卡不应补列: {bad}"
-    assert "bot_github_token" in cols  # 有列平台不受影响
+    assert "bot_github_token" in cols
 
 
-# ------------------------------------------------ UC79② 新仓只落 rc
 
 def test_s128_new_repo_rc_only_and_upsert_rotation():
-    """新仓只落 rc（归一逻辑键）+ 二次轮换 upsert 不撞 UNIQUE（S82 基线 3 红回归锁）。"""
     from src.domains.mgmt.user.db import add_managed_repo
     rk = f"gitee:{_NS}o1/r1"
     assert add_managed_repo(rk, "o1", "r1", webhook_id=1, bot="bt-v1", webhook="wt-v1")
@@ -163,7 +139,6 @@ def test_s128_new_repo_rc_only_and_upsert_rotation():
     assert get_repo_credential_value(rk, "bot") == "bt-v1"
     assert get_repo_credential_value(rk, "webhook") == "wt-v1"
 
-    # 轮换（原裸 INSERT 撞 UNIQUE → S82 基线红）
     assert add_managed_repo(rk, "o1", "r1", webhook_id=1, bot="bt-v2")
     assert get_repo_credential_value(rk, "bot") == "bt-v2"
     rows = db.cursor().execute(
@@ -173,23 +148,20 @@ def test_s128_new_repo_rc_only_and_upsert_rotation():
 
 
 def test_s128_legacy_column_names_still_route_rc():
-    """存量调用形态（列名 kwargs）同路由 rc（兼容 gitcode/github 调用方）。"""
     from src.domains.mgmt.user.db import add_managed_repo, get_repo_credential_value
     rk = f"gitee:{_NS}o2/r2"
     assert add_managed_repo(rk, "o2", "r2", **{"bot_gitee_token": "bt-col-key"})
     assert get_repo_credential_value(rk, "bot") == "bt-col-key"
 
 
-# ------------------------------------------------ UC79③④⑤ 存量回填+置空+resolver
 
 def test_s128_backfill_then_rotation_blanks_and_resolver_reads_rc():
-    """F4 主链路：存量列值 → 回填迁移 → 写路径轮换置空 → resolver 仅凭 rc 取 token。"""
     from src.api.db_setup import backfill_gitee_gitlab_token_columns_to_rc
     from src.domains.mgmt.user.db import add_managed_repo, _encrypt_repo_secret
     from src.kernel.token_resolver import RepoBotToken
     from src.domains.mgmt.vcs import create_provider
 
-    _ensure_gl_cols()  # 模拟存量升级库（四列在）
+    _ensure_gl_cols()
     rk = f"gitee:{_NS}o3/r3"
     with db_lock:
         db.cursor().execute(
@@ -198,7 +170,6 @@ def test_s128_backfill_then_rotation_blanks_and_resolver_reads_rc():
             (rk, "o3", "r3", "o3/r3", _encrypt_repo_secret("bt-old"), "wt-plain"))
         db.commit()
 
-    # ① 回填（幂等只填空；明文/密文列值统一归一为密文形态）
     n1 = backfill_gitee_gitlab_token_columns_to_rc()
     assert n1 >= 1
     from src.domains.mgmt.user.db import get_repo_credential_value, _decrypt_repo_secret
@@ -206,26 +177,21 @@ def test_s128_backfill_then_rotation_blanks_and_resolver_reads_rc():
     assert rc.get("bot") and rc.get("webhook")
     assert get_repo_credential_value(rk, "bot") == "bt-old"
     assert get_repo_credential_value(rk, "webhook") == "wt-plain"
-    # ② 轮换：写 rc 成功后同一事务置空对应平台列（渐进收敛）
     assert add_managed_repo(rk, "o3", "r3", webhook_id=2, bot="bt-new", webhook="wt-new")
     assert get_repo_credential_value(rk, "bot") == "bt-new"
     assert _mr_col(rk, "bot_gitee_token") == "", "轮换后存量列应被置空（渐进收敛）"
     assert _mr_col(rk, "gitee_webhook_token") == ""
-    # ③ resolver 仅凭 rc 返回正确 token（列已置空，不依赖列）
     s = RepoBotToken(create_provider("gitee"))
     assert s._fetch(rk) == "bt-new"
-    # 回填幂等：二次执行零新增
     before = db.cursor().execute(
         "SELECT COUNT(*) FROM grape_t_repo_credentials WHERE repo_key LIKE 'legacy:%'").fetchone()[0]
     n2 = backfill_gitee_gitlab_token_columns_to_rc()
     if n2:
-        # 幂等语义：已有 rc 行不覆盖（本仓行已存在，不应重复）
         rc_after = _rc(rk)
         assert rc_after.get("bot") is not None
 
 
 def test_s128_rotation_spares_unwritten_cred_type():
-    """只轮换 bot 时不误清未回填的 webhook 历史列值（防数据丢失）。"""
     from src.domains.mgmt.user.db import add_managed_repo
     _ensure_gl_cols()
     rk = f"gitee:{_NS}o4/r4"
@@ -242,14 +208,13 @@ def test_s128_rotation_spares_unwritten_cred_type():
 
 
 def test_s128_blank_out_never_touches_meta():
-    """置空 SQL 精确限定 UPDATE managed_repos——meta 同名全局键不误伤。"""
     from src.domains.mgmt.user.db import add_managed_repo
     _ensure_gl_cols()
     with db_lock:
         db.cursor().execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('gitcode_webhook_token', 'META-KEEP')")
         db.commit()
-    rk = f"gitcode:{_NS}o5/r5"  # 用 gitcode 仓触发列置空路径（同名列族）
+    rk = f"gitcode:{_NS}o5/r5"
     assert add_managed_repo(rk, "o5", "r5", webhook_id=1, bot_gitcode_token="bt-gc")
     with db_lock:
         row = db.cursor().execute(
@@ -260,7 +225,6 @@ def test_s128_blank_out_never_touches_meta():
 
 
 def test_s128_update_repo_bot_token_rc_only_for_terminal_card():
-    """_update_repo_bot_token（路径 B→A 升级/手动设置）卡列空平台：rc 单写+列置空。"""
     from src.domains.mgmt.user.db import _update_repo_bot_token, get_repo_credential_value
     _ensure_gl_cols()
     rk = f"gitee:{_NS}o6/r6"
@@ -272,7 +236,7 @@ def test_s128_update_repo_bot_token_rc_only_for_terminal_card():
         db.commit()
     _update_repo_bot_token(rk, "bt-new", provider="gitee", webhook_token="bt-new", webhook_id="5")
     assert get_repo_credential_value(rk, "bot") == "bt-new"
-    assert get_repo_credential_value(rk, "webhook") == "bt-new"  # 对齐列时代 wt=bot 语义
+    assert get_repo_credential_value(rk, "webhook") == "bt-new"
     assert _mr_col(rk, "bot_gitee_token") == ""
     with db_lock:
         host = db.cursor().execute(

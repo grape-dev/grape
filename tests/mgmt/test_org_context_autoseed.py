@@ -1,12 +1,3 @@
-"""Issue #2269/#2270: 组织上下文自动沉淀 + 聚合节点等待批次终态。
-
-覆盖：
-- compute_node_statuses 对组织节点（id=org_* / tag=issue|coding|qa）按 tag 回退匹配；
-- 组织创建自动写「组织概览」brief（active，幂等）；
-- upsert_context 幂等更新，不重复堆条目；
-- 下派结论 decision 自动写入（目标仓库/子 Issue/PR/状态）；
-- org_context_repo 文件渲染（org-context/ 目录布局）。
-"""
 from __future__ import annotations
 
 import json
@@ -238,7 +229,6 @@ def test_sync_org_context_skips_personal_and_unprovisioned(monkeypatch):
 
 
 def test_uuid_owner_context_and_knowledge(monkeypatch):
-    """D105：uuid7 用户 id 不得被 int() 强转，组织上下文/知识全链路可写可读。"""
     import hashlib
 
     from src.domains.mgmt import org_knowledge as kn
@@ -291,7 +281,6 @@ def test_uuid_owner_context_and_knowledge(monkeypatch):
 
 
 def test_record_dispatch_decision_extracts_task_memory(monkeypatch):
-    """下派结论要保留子任务结论/验证/产物，而不是只写「是否完成」。"""
     import hashlib
     import json
 

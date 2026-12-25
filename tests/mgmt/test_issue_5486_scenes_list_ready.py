@@ -1,7 +1,3 @@
-"""Issue #5486 ④：scenes list（with-pipeline）输出场景级 ready + 缺失技能清单。
-
-未就绪组织场景 ready=false，普通场景保持 ready=true（行为不变）。
-"""
 from __future__ import annotations
 
 import os

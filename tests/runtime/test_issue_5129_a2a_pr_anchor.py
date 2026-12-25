@@ -1,12 +1,3 @@
-"""Issue #5129：a2a handoff 锚点放宽为 issue_number / pr_number 至少其一。
-
-验收：
-- PR 无关联 Issue、仅带有效 pr_number → 放行，事件按 PR 维度（#pr_<n>）落库，
-  payload.issue_number 为空（不伪造）；
-- issue_number / pr_number 均缺失 → 可读 4xx + 降级指引；
-- PR 锚点路径复用活跃事件防回声（同锚点+agent+context 不重复建事件）；
-- issue_number 既有路径行为不变。
-"""
 import json
 from unittest import mock
 
@@ -79,7 +70,6 @@ class TestA2APrAnchor5129(A2AGuardTestBase):
         context = "PR 锚点去重"
         seq = self._seed_event(agent="coding", status="running",
                                issue_id="#pr_902")
-        # 对齐 context 键，命中同锚点活跃事件
         with db_lock:
             db.cursor().execute(
                 "UPDATE events SET payload=? WHERE seq=?",
@@ -87,8 +77,6 @@ class TestA2APrAnchor5129(A2AGuardTestBase):
                              "context": context}), seq))
             db.commit()
         resp = client.post("/api/a2a", json=self._pr_body(902, context=context))
-        # A14 兼容口径（平台 2026-11-30 裁决）：duplicate_a2a 保持历史 HTTP 200，
-        # 幂等重复按「已交办」处理，机器归因读 reason_code。
         assert resp.status_code == 200, resp.text
         assert resp.json().get("skipped") == "duplicate_a2a", resp.text
         with db_lock:
@@ -124,17 +112,14 @@ def _load_a2a_handoff_schema():
 
 
 def test_contract_accepts_pr_only_anchor():
-    """Issue #5129 发布契约：payload.required 放宽为 repository + 至少一个锚点。"""
     jsonschema = pytest.importorskip("jsonschema")
     schema = _load_a2a_handoff_schema()
-    # 仅 pr_number（PR 无关联 Issue 的合法请求）必须过契约校验
     jsonschema.validate({"agent": "coding",
                          "payload": {"repository": "o/r", "pr_number": "123"}},
                         schema)
     jsonschema.validate({"agent": "coding",
                          "payload": {"repository": "o/r", "pr_number": 123}},
                         schema)
-    # issue_number / pr_number 同在仍合法
     jsonschema.validate({"agent": "coding",
                          "payload": {"repository": "o/r", "issue_number": "5",
                                      "pr_number": "5"}},
@@ -142,7 +127,6 @@ def test_contract_accepts_pr_only_anchor():
 
 
 def test_contract_rejects_missing_anchor_and_repository():
-    """Issue #5129 发布契约：无任何锚点仍需拒绝。"""
     jsonschema = pytest.importorskip("jsonschema")
     schema = _load_a2a_handoff_schema()
     with pytest.raises(jsonschema.ValidationError):

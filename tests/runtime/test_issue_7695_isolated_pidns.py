@@ -1,11 +1,3 @@
-"""Issue #7695：隔离测试进程 PID namespace 与 /proc 挂载视图一致性。
-
-覆盖：
-- 隔离装配（bwrap）显式建 PID namespace 并挂载对应 /proc，不被宿主 bind 覆盖；
-- 真实隔离进程内 getpid() == /proc/self == /proc/<pid>/stat，父进程可读存活
-  子进程 stat；进程锁竞争与按记录 PID 的重启判活用例可验证；
-- worker 启动自检：strict fail-fast / degrade 显式降级标记 / off 关闭。
-"""
 import os
 import shutil
 
@@ -23,7 +15,6 @@ def _clean_env(monkeypatch):
 class TestIsolationAssembly:
     def test_bwrap_argv_pid_namespace_and_proc_mount_aligned(
             self, monkeypatch, tmp_path):
-        """隔离装配含 PID namespace 且 /proc 挂载在 procfs 上（无根 bind 覆盖）。"""
         from src.domains.runtime.agents.sandbox import _compat_module as cm
 
         monkeypatch.setattr(cm, "_bwrap_bin", lambda: "/usr/bin/bwrap")
@@ -36,7 +27,6 @@ class TestIsolationAssembly:
         i = cmd.index("--proc")
         assert cmd[i + 1] == "/proc"
         assert "--proc" in cmd
-        # 不允许对 / 或 /proc 的 bind/ro-bind 把 namespace procfs 盖掉
         for j, token in enumerate(cmd):
             if token in ("--bind", "--ro-bind") and j + 2 < len(cmd):
                 source, target = cmd[j + 1], cmd[j + 2]
@@ -86,7 +76,6 @@ def _has_bwrap_binary():
 
 class TestIsolatedProbe:
     def test_real_isolated_process_pid_proc_and_cases(self):
-        """真实隔离进程：PID 视图一致、子进程 stat 可读、进程锁/重启用例可验证。"""
         if not _has_bwrap_binary():
             pytest.skip("bwrap binary unavailable on this host")
         if not _bwrap_usable():
@@ -178,7 +167,6 @@ class TestStartupSelfcheck:
         assert ipn._resolve_mode(None) == ipn.MODE_DEGRADE
 
 class _GateLog:
-    """Minimal log shim with the warning/error/info surface run_startup_gate uses."""
 
     def __init__(self):
         self.messages = []

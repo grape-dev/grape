@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""回填 issue.created_by 空值的存量行（Issue #805：创建人一等数据化）。
-
-- 目标：`issue.created_by` 为空的行 → 经 VCS issue 详情（fetch_issue_via_vcs）读取
-  GitCode/GitHub issue 作者 login 回填。
-- 默认 dry-run（只打印计划，不写库）；`--apply` 才写库；幂等仅空值补写（不覆盖已有创建人）。
-- 限流：每条 VCS 调用后 sleep（默认 0.5s，`--sleep` 可调），防止 API 限流。
-- `--limit`：最多处理 N 条（默认不限）；`--repo`：仅处理指定 repo_key。
-
-用法：
-    python scripts/backfill_issue_creator.py                 # dry-run 全量
-    python scripts/backfill_issue_creator.py --limit 50      # dry-run 前 50 条
-    python scripts/backfill_issue_creator.py --apply         # 实跑回填
-    python scripts/backfill_issue_creator.py --apply --repo gitcode:owner/repo --sleep 1
-
-验证：apply 后 `created_by=''` 计数应为 0（VCS 无法核实的行会列入 unresolved 清单）。
-环境：DEVOPS_DB_PATH 指向待处理库（默认 data/sessions.db）。
-"""
 import argparse
 import os
 import sys
@@ -23,11 +6,10 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 
 def _empty_created_by_rows(repo_key: str = "", limit: int = 0) -> list[dict]:
-    """返回 created_by 为空的候选行（按 repo 分组顺序：repo_key, issue_number）。"""
     sql = ("SELECT id, repo_key, issue_number FROM issue "
            "WHERE (created_by IS NULL OR created_by='') AND issue_number > 0 "
            "ORDER BY repo_key, issue_number")
@@ -44,7 +26,6 @@ def _empty_created_by_rows(repo_key: str = "", limit: int = 0) -> list[dict]:
 
 
 def _resolve_creator(repo_key: str, issue_number: int) -> str:
-    """经 VCS issue 详情读创建人 login；无法核实返回空串。"""
     from src.domains.runtime.pipeline.event_pipeline import fetch_issue_via_vcs
     try:
         state, data = fetch_issue_via_vcs(repo_key, issue_number)
@@ -59,7 +40,6 @@ def _resolve_creator(repo_key: str, issue_number: int) -> str:
 
 
 def _update_created_by(row_id: int, creator: str) -> int:
-    """幂等回填：仅 created_by 为空时写入，返回受影响行数。"""
     with db_lock:
         c = db.cursor()
         c.execute(

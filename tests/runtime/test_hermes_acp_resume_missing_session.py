@@ -1,23 +1,3 @@
-"""Regression guard: ACP resume with a stale session id must not reuse that id.
-
-Observed behavior (2026-11-28):
-- The platform passes a session id that no longer exists in the local ACP state.db
-  to ``session/resume``.
-- Hermes ACP does not fail on an unknown session: the server silently creates a
-  fresh session and returns a result containing only ``models``/``modes`` -- no
-  ``sessionId``. A successful resume instead echoes the same id under
-  ``_meta.hermes.sessionProvenance.acpSessionId``.
-- The old code fell back to the stale id (``_extract_session_id(result) or
-  session_id``) and issued ``session/prompt`` with it, so the server answered
-  ``stopReason=refusal`` with no text. Because refusal also fell through to
-  ``exit_code = 0``, the turn was recorded as a successful empty reply.
-
-This test pins the three invariants of the fix:
-1. ``stream_execute`` never reuses the stale id after resume;
-2. ``_run_acp_session`` treats an echoed id as a successful resume (only an empty
-   id means the session is gone), so context is not rebuilt on every turn;
-3. refusal is attributed as a failure instead of a silent empty success.
-"""
 import os
 import re
 import sys
@@ -35,8 +15,6 @@ def _src() -> str:
 
 def test_stream_execute_resume_never_reuses_stale_session_id():
     src = _src()
-    # Only the streaming implementation is asserted here; in the non-streaming path the
-    # id is read after the "resume returned nothing -> session/new" guard, which is safe.
     stream_part = src.split("def _run_acp_session(", 1)[0]
     assert not re.search(
         r"new_session_id = _extract_session_id\(result\) or session_id", stream_part

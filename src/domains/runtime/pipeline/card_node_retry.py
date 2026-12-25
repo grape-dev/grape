@@ -1,17 +1,3 @@
-"""PR 订阅卡片节点重派的有界重试策略。
-
-卡片节点派发失败后由 pipeline 自动重派。本模块在派发前给出结论：**放行** / **退避未到**
-（本次不派发，到点再派）/ **熔断**（连败达上限，停止自动重派直到人工恢复）。三个结论由
-:func:`evaluate` 返回，派发、收口与到点重派留在调用方（事件管道持有域连接与派发入口）。
-
-计数来源是事件表的终态行（单卡片 + 单节点维度），不新增表也不新增计数列：最近一条节点
-终态不是失败即视为复位，因此**成功执行天然清零**，不需要额外写状态。回执行与本模块自己
-写下的拦截行也落在同一维度，必须先排除（:func:`node_rows_filter`）——它们占用扫描窗口
-会把真实失败行挤出去，连败归零后熔断随即失效。计数与退避的算术只有
-``failure_accounting`` 一份实现。
-
-本模块只做纯计算与文案，DB 读取留在调用方。
-"""
 from __future__ import annotations
 
 import json
@@ -47,10 +33,6 @@ def _env_int(name: str, default: int) -> int:
 
 
 def retry_limit() -> int:
-    """熔断阈值（``GRAPE_CARD_NODE_RETRY_LIMIT``，默认 3）。
-
-    ``<= 0`` 表示关闭本策略（运维应急开关），派发不受退避与熔断约束。
-    """
     return _env_int("GRAPE_CARD_NODE_RETRY_LIMIT", DEFAULT_RETRY_LIMIT)
 
 
@@ -63,21 +45,10 @@ def backoff_cap_seconds() -> int:
 
 
 def scan_window(limit: int) -> int:
-    """连败现算的扫描行数上限：由熔断阈值推出，不设独立常量。
-
-    非节点行与拦截行已由 :func:`node_rows_filter` 排除，窗口内只剩真实节点终态：
-    走完一条连败链并看到让它断掉的那一行，所需行数不超过 ``limit + 1``。
-    """
     return max(int(limit or 0) + 1, 2)
 
 
 def node_rows_filter() -> tuple:
-    """SQL 片段 + 参数：只保留真实节点执行行。
-
-    失败回执/审计行（``completed`` 终态）与本策略自己写下的拦截行（``CARD_RETRY_*``）
-    和真实节点行同 (卡片, 节点) 维度，却不属于执行链。它们若进入扫描窗口，持续拦截
-    会把真实失败行挤出窗口、连败归零 → 熔断放行并再次派发。
-    """
     types = NON_NODE_EVENT_TYPES
     clauses = [f"event_type NOT IN ({','.join('?' for _ in types)})"]
     params: list = list(types)
@@ -88,10 +59,6 @@ def node_rows_filter() -> tuple:
 
 
 def error_code_of(failure_info) -> str:
-    """从事件 ``failure_info`` 取失败类别（dict 或 JSON 文本；缺失返回空串）。
-
-    空串与其它空串同因——没有分类信息时不做「异因即断链」的区分，宁可多算连败。
-    """
     data = failure_info
     if isinstance(data, (str, bytes)):
         try:
@@ -104,18 +71,6 @@ def error_code_of(failure_info) -> str:
 
 
 def account_from_rows(rows) -> dict:
-    """把同卡片同节点的终态行折成连续失败账。
-
-    ``rows``：含 ``seq`` / ``status`` / ``failure_info`` / ``completed_at`` 的**节点**终态
-    行（调用方按 :func:`node_rows_filter` 取行），顺序随意（内部按 seq 倒序）。返回::
-
-        {"consecutive": int, "last_error_code": str,
-         "last_failed_seq": int, "last_failed_at": str}
-
-    规则：从最近一条终态往回走——非失败终态即停（成功复位）；失败行按失败类别连加，
-    遇到不同类别即停（换了原因的失败不算同一条连败链）。计数归一用
-    ``failure_accounting.next_consecutive``，与 autopilot 执行记账同一把尺。
-    """
     ordered = sorted(
         (r for r in (rows or []) if isinstance(r, dict)),
         key=lambda r: int(r.get("seq") or 0), reverse=True)
@@ -157,20 +112,6 @@ def _parse_ts(raw) -> datetime | None:
 def evaluate(account: dict, now: datetime | None = None, *,
              limit: int | None = None, base_seconds: int | None = None,
              cap_seconds: int | None = None) -> dict:
-    """派发判定结论：放行 / 退避未到 / 熔断。
-
-    返回::
-
-        {"allow": bool, "circuit": bool, "reason": "ok|backoff|circuit|disabled",
-         "consecutive": int, "limit": int, "backoff_seconds": int,
-         "retry_after_seconds": int, "backoff_until": str, "last_error_code": str}
-
-    - 计数为 0：放行（首派不受任何延迟影响）；
-    - 未达上限且已过退避窗口：放行；
-    - 未达上限但退避窗口未过：不放行，``reason=backoff``，带剩余秒数（调用方据此
-      安排到点重派）；
-    - 达上限：熔断，``reason=circuit``。
-    """
     _limit = retry_limit() if limit is None else int(limit)
     _base = backoff_base_seconds() if base_seconds is None else int(base_seconds)
     _cap = backoff_cap_seconds() if cap_seconds is None else int(cap_seconds)
@@ -205,7 +146,6 @@ def evaluate(account: dict, now: datetime | None = None, *,
 
 
 def rejection_text(card_id: str, agent_type: str, decision: dict) -> str:
-    """拦截回执文案（事件侧可见，供值班按卡片定位熔断/退避原因与次数）。"""
     _card = str(card_id or "—")
     _node = str(agent_type or "—")
     count = int((decision or {}).get("consecutive") or 0)

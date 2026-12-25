@@ -1,12 +1,3 @@
-"""Issue #2261: 删除组织时回收组织仓库/场景（避免孤儿数据）。
-
-覆盖：
-- 组织自动仓库：删除 VCS 远端仓库 + 本地 managed_repos/user_repos 记录；
-- 手工关联仓库：只退回「未归属」（org_id='' / is_org_repo=0），绝不删除远端；
-- 组织场景行：随组织删除；
-- 远端删除失败：不阻断组织删除，本地记录仍清理，错误回包可见；
-- 个人组织：400 不可删。
-"""
 from __future__ import annotations
 
 import os
@@ -163,7 +154,6 @@ def test_delete_team_org_purges_auto_repo_and_unbinds_manual(monkeypatch):
     from src.domains.mgmt.user.org_db import get_org
 
     assert get_org(org_id) is None
-    # 自动仓库：本地记录清空（远程由 VCS 删除）
     assert _repo_row(AUTO_REPO_KEY) is None
     with db_lock:
         c = db.cursor()
@@ -179,7 +169,6 @@ def test_delete_team_org_purges_auto_repo_and_unbinds_manual(monkeypatch):
             ).fetchone()[0]
             == 0
         )
-    # 手工关联仓库：退回未归属，远端保留
     assert _repo_row(MANUAL_REPO_KEY) == ("", 0)
 
 
@@ -207,7 +196,6 @@ def test_delete_org_remote_failure_still_cleans_local(monkeypatch):
     body = r.json()
     assert body["deleted_remote"] == []
     assert body["errors"] and "upstream 502" in body["errors"][0]
-    # 远端失败不阻断：组织删除且本地孤儿记录清理
     assert _repo_row(AUTO_REPO_KEY) is None
 
 
@@ -226,7 +214,6 @@ def test_delete_personal_org_rejected(monkeypatch):
     assert get_org(org_id) is not None
 
 def test_delete_prefers_repo_level_token(monkeypatch):
-    """仓库级凭据（通常 admin）优先于组织 owner 的用户 token；否则 GitHub 403。"""
     from src.domains.mgmt.user.org_db import update_org_provision_fields
 
     org_id = _seed_org()

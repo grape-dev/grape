@@ -1,4 +1,3 @@
-"""TC-1.4: scripts/check-arch.py runs, enforces R1-R6 and exits 0 (Issue #699 Phase 1)."""
 import os
 import subprocess
 import sys
@@ -27,14 +26,12 @@ def test_check_arch_passes_on_current_tree():
 
 
 def test_check_arch_strict_flags_cross_domain_as_violations():
-    """--strict must treat R4 cross-domain findings as failures (whitelist mechanism)."""
     r = _run(["--strict"])
     assert r.returncode == 1
     assert "RESULT: FAIL" in r.stdout
 
 
 def test_r5_detects_injected_cycle():
-    """Cycle detection must be live: a synthetic engine<->agents style cycle is flagged."""
     src = open(SCRIPT, encoding="utf-8").read()
     ns = {"__name__": "ca", "__file__": SCRIPT}
     exec(compile(src.replace('if __name__ == "__main__":\n    sys.exit(main())', ""), SCRIPT, "exec"), ns)
@@ -46,7 +43,6 @@ def test_r5_detects_injected_cycle():
         for d in (kernel, domains):
             os.makedirs(d)
         open(os.path.join(kernel, "__init__.py"), "w").close()
-        # R1 violation: kernel imports domains
         with open(os.path.join(kernel, "bad.py"), "w") as f:
             f.write("from src.domains.mgmt.user import db\n")
         path = os.path.join(kernel, "bad.py")
@@ -54,16 +50,11 @@ def test_r5_detects_injected_cycle():
         assert "src.domains.mgmt.user" in top and "src.domains.mgmt.user" in all_imports
         assert ns["layer_of"]("src.domains.mgmt.user") == "mgmt"
 
-    # legacy shim prefix list is populated with paths that are still importable.
-    # Issue #2010: the modules moved into src/repos, src/authn, src/help and
-    # src/infra; src/__init__.py resolves the old names through lazy aliases,
-    # so file existence is no longer the right check.
     assert len(ns["LEGACY_SHIM_PREFIXES"]) >= 15
     import importlib.util
 
     for p in ns["LEGACY_SHIM_PREFIXES"]:
         assert importlib.util.find_spec(p) is not None, f"stale shim prefix {p} (not importable)"
-    # whitelist is structured module -> {rule: reason}
     assert ns["WHITELIST"]
     for mod, rules in ns["WHITELIST"].items():
         assert isinstance(rules, dict) and rules, f"whitelist entry {mod} has no rules"

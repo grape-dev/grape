@@ -1,15 +1,3 @@
-"""D107 后续：GitHub 提单身份 = 提单人本人（token 归属守卫）。
-
-背景（2026-11-26 用户报告「托管了 GitHub 仓库之后，提需求没有用用户自己的 token」）：
-`create_task_via_issue` 的 github 分支原口径（Issue #343）先取
-`get_github_token(repo_key)`——托管仓（路径 B）返回的是 `managed_repos.host_user_id`
-的凭据（凭据归属者，不是调用者），路径 A 返回仓库/全局 bot；用户 token 只在
-bot 缺席时兜底。于是协作者/组织成员提单会挂在托管者或 bot 名下，与 gitcode/gitee
-链（`get_user_token_for_repo` = 调用者本人）不对称。
-
-现口径：先取当前登录用户的 GitHub 凭据，缺席才回落宿主/bot token。
-本文件是该口径的回归守卫（三条：用户优先 / 无用户凭据回落 bot / 双缺 400）。
-"""
 import asyncio
 from unittest.mock import patch
 
@@ -69,13 +57,6 @@ def _run(body, seen):
 
 
 def test_github_issue_uses_requester_own_token():
-    """用户本人有 GitHub 凭据时，即使解析器会给出托管者/bot token，也必须用他自己的。
-
-    鉴别力（P2 评审项）：本用例显式让 #3427 解析器返回托管者凭据 tok-gh-host-or-bot，
-    并断言解析器一次都没被调用。若实现回退到「解析器优先」（MR base 口径），本用例
-    必红；只有「调用者优先、解析器仅在缺席时使用」才绿。原版用例在 base 上也能绿
-    （测试库无 rc/global 行，base 顺手落到 user 层），钉不住顺序。
-    """
     from types import SimpleNamespace
     from src.domains.runtime.issues_center import create_task_via_issue
 
@@ -108,7 +89,6 @@ def test_github_issue_uses_requester_own_token():
 
 
 def test_github_issue_falls_back_to_host_token_when_user_has_none():
-    """用户无个人凭据（路径 A 常见）→ 回落 #3427 解析器（仓库/平台 bot），保持可提单。"""
     _cleanup(GH_REPO_KEY)
     seen = {}
     body = _body("D107 回落宿主")
@@ -131,13 +111,11 @@ def test_github_issue_falls_back_to_host_token_when_user_has_none():
         result = asyncio.run(create_task_via_issue(body, dict(USER)))
     assert result.get("ok") is True, result
     assert seen.get("find_token") == "tok-gh-host-or-bot", seen
-    # 评审 C-1：解析器 source=user 在托管仓是宿主/托管者凭据，不得报成 caller
     assert result.get("credential_identity") == "host_user", result
     assert result.get("identity_fallback") is False, result
 
 
 def test_github_issue_no_credential_still_400():
-    """用户无凭据且宿主/bot 也缺席 → 400 明确提示，不静默沿用旧 token。"""
     from fastapi import HTTPException
     from src.domains.runtime.issues_center import create_task_via_issue
 
@@ -149,10 +127,6 @@ def test_github_issue_no_credential_still_400():
             asyncio.run(create_task_via_issue(_body("D107 双缺"), dict(USER)))
     assert ei.value.status_code == 400
 
-# ===== 三平台对照：gitcode / gitee / gitlab 提单本来就取调用者本人凭据 =====
-# 结论来源（真库实测，2026-11-26）：get_user_token_for_repo(repo_key, 调用者, user_id)
-# 对 gitcode/gitee/github 均返回调用者自己的 PAT；gitlab 未绑定 → 空 → 400。
-# 这三个平台走 else 分支，不存在 github 原口径的「宿主/bot 优先」。
 
 @pytest.mark.parametrize("provider,repo_key", [
     ("gitcode", "gitcode:owner/demo-gitcode"),
@@ -160,7 +134,6 @@ def test_github_issue_no_credential_still_400():
     ("gitlab", "gitlab:owner/demo-gitlab"),
 ])
 def test_non_github_issue_uses_requester_token(provider, repo_key):
-    """非 github 平台：bot/仓库 token 在场也不改变——提单永远用调用者的凭据。"""
     from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     user_token = f"tok-{provider}-user"
     _cleanup(repo_key)
@@ -196,7 +169,6 @@ def test_non_github_issue_uses_requester_token(provider, repo_key):
 
 
 def _run_with_dedup(seen, create_effects):
-    """带查重真实的探针：_find 记录每次使用的 token，create_issue 按序列抛/成功。"""
     from src.domains.runtime.issues_center import create_task_via_issue
 
     def _find(api_token, owner, repo, title, provider="", **kw):
@@ -226,19 +198,16 @@ def _run_with_dedup(seen, create_effects):
 
 
 def test_github_issue_dedup_403_falls_back_to_resolver_token():
-    """调用者凭据查重 403（非成员/无读权限）→ 用解析器 token 重试查重，不直接 502。"""
     _cleanup(GH_REPO_KEY)
     seen = {}
     result = _run_with_dedup(seen, [{"number": 92}])
     assert result.get("ok") is True, result
     assert seen.get("find_tokens") == ["tok-gh-user", "BOT_TOK"], seen
-    # 评审 I-3：读失败（查重 403）只降级读，不改写身份——建单仍落调用者
     assert result.get("identity_fallback") is False, result
     assert result.get("credential_identity") == "caller", result
 
 
 def test_github_issue_403_fallback_retry_401_reports_401():
-    """403 回落重试若被上游 401 拒绝，必须报 401（不能仍报 403 夹带 401 原文）。"""
     from fastapi import HTTPException
     _cleanup(GH_REPO_KEY)
     seen = {}
@@ -249,7 +218,6 @@ def test_github_issue_403_fallback_retry_401_reports_401():
 
 
 def test_create_path_uses_human_token_single_entry():
-    """建单链的调用者凭据取自 human_token.user_token（全仓单一入口，防两处漂移）。"""
     from src.domains.runtime.issues_center import create_task_via_issue
     seen = {}
 
@@ -273,13 +241,6 @@ def test_create_path_uses_human_token_single_entry():
 
 
 def test_create_403_production_dict_form_retries_with_resolver_token():
-    """评审 B-1：生产真实形态 {"error": "HTTP 403", "status_code": 403} 必须走 403 回落。
-
-    _create_issue_unified 会把 VcsApiClient 的 dict 错误拼进异常文本
-    （"create issue failed: {'error': 'HTTP 403', ...}"），旧实现只认 "(403)"
-    括号形态 → _http_code=0 → 直接 502，回落/刷新链不可达。本用例注入生产形态，
-    断言用解析器 bot 凭据重试成功且身份回落被显式标注。
-    """
     from src.domains.runtime.issues_center import create_task_via_issue
     _cleanup(GH_REPO_KEY)
     seen = {"create": []}
@@ -306,7 +267,6 @@ def test_create_403_production_dict_form_retries_with_resolver_token():
 
 
 def _run_create(seen, resolver_source="user", effects=None, refreshed="REFRESHED_TOK"):
-    """公共探针：真实 create 链，可指定解析器来源与 create 序列（支持 dict 错误形态）。"""
     from types import SimpleNamespace
     from src.domains.runtime.issues_center import create_task_via_issue
 
@@ -334,7 +294,6 @@ def _run_create(seen, resolver_source="user", effects=None, refreshed="REFRESHED
 
 
 def test_create_403_fallback_reports_real_source_host_user():
-    """评审 C-1：403 回落若落在解析器 user 层（宿主凭据），必须报 host_user 而非 repo_bot。"""
     _cleanup(GH_REPO_KEY)
     seen = {}
     result = _run_create(seen, resolver_source="user",
@@ -345,7 +304,6 @@ def test_create_403_fallback_reports_real_source_host_user():
 
 
 def test_github_create_401_refreshes_via_registry():
-    """评审 I-4：GitHub 调用者凭据 401 也走注册表刷新并重试（不再直接 401）。"""
     _cleanup(GH_REPO_KEY)
     seen = {}
     result = _run_create(seen, resolver_source="rc",
@@ -355,7 +313,6 @@ def test_github_create_401_refreshes_via_registry():
 
 
 def test_github_dedup_401_reauth_carries_provider_and_platform_text():
-    """评审 B-1：GitHub 查重 401 的重授权出口必须带 provider=github、文案不得说 GitCode。"""
     from fastapi import HTTPException
     from src.domains.runtime.issues_center import create_task_via_issue
 
@@ -378,7 +335,6 @@ def test_github_dedup_401_reauth_carries_provider_and_platform_text():
 
 
 def test_create_403_fallback_unknown_failure_is_502():
-    """评审 I-1：回落重试无状态码（连接类异常）必须 502，不能被吞成 403。"""
     from fastapi import HTTPException
     from src.domains.runtime.issues_center import create_task_via_issue
 
@@ -399,7 +355,6 @@ def test_create_403_fallback_unknown_failure_is_502():
 
 
 def test_create_403_message_is_sanitized():
-    """评审 I-2：403 兜底文案必须脱敏（不得回吐内部端点/凭据）。"""
     from fastapi import HTTPException
     from src.domains.runtime.issues_center import create_task_via_issue
     leak = str({"error": "HTTP 403",

@@ -1,16 +1,3 @@
-"""Issue #6104：QA 复审技能按被审对象类型分流。
-
-背景：非技能类（纯文档 / 普通代码）PR 复审仍绑定 ``grape-skill-validator``，
-其 skill 检查清单与 ``scripts/run-checks.sh`` 门禁假设被审对象是 skill 产物，
-纯文档仓无脚本 → rc=127 / 临时偏离走查表。修复口径：
-
-1. 派发侧：``platform_skill=false`` 或产物非 skill 文件 → 非技能目标绑通用
-   PR-review 技能（``qa``）；技能类目标绑定不变；
-2. 信号缺失（未声明 platform_skill 且无 diff 文件清单）→ 保持原绑定，不误判；
-3. 分流命中时 ``skill_id`` 归零，避免场景节点权威 id 把检查器绑回来。
-
-跑法：``python3 -m pytest -q tests/runtime/test_issue_6104_qa_skill_routing.py``
-"""
 from __future__ import annotations
 
 from src.domains.runtime.engine.qa_review_skill_routing import (

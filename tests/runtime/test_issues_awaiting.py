@@ -1,9 +1,3 @@
-"""issues awaiting-input 显式待澄清测试（issue-explicit-awaiting-input-api-design.md，澄清三件套）。
-
-Agent（vod/issue，会话 tk_）经 POST /api/issues/{issue_id}/awaiting-input 显式声明需求进入待澄清：
-active/processing → awaiting_input（原子迁移、changed 可观测）、写澄清问题到会话、静态飞书仅首次。
-不再读取/依赖 agent_tasks（与任务生命周期正交，C 单信号）；关键词判定已退役。
-"""
 import os
 import sys
 import asyncio
@@ -36,7 +30,6 @@ def _session_headers(repo_key="gitcode:org/test", agent_type="vod"):
 
 
 def _api_key_headers():
-    """有效但非会话（API Key）的凭据：session-only 端点应 403 而非认证失败 401。"""
     import uuid
     from src.kernel.auth_sdk import auth_token
     tok = auth_token.generate_api_token(_uid["id"], name=f"await-{uuid.uuid4().hex}")["token"]
@@ -44,7 +37,6 @@ def _api_key_headers():
 
 
 def _takeover_headers(repo_key="gitcode:org/test", agent_type="coding"):
-    """接管会话（tko_）：仓库作用域会话，但 agent_self 能力仅属 worker 会话 tk_。"""
     import uuid
     from src.kernel.auth_sdk.auth_token import issue_takeover_token
     tok = issue_takeover_token(task_id=f"tko-{uuid.uuid4().hex}", repo_key=repo_key,
@@ -68,8 +60,6 @@ def setup_module():
     with db_lock:
         c = db.cursor()
         try:
-            # unified_user_mapping.user_id 为 INTEGER（历史 schema），账号 id 为 UUID；SQLite
-            # 严格类型下该行写不进。本组用例不依赖该映射（飞书通知路径已打桩/手动执行）。
             c.execute("INSERT OR REPLACE INTO unified_user_mapping (user_id, gitcode_user, feishu_open_id, feishu_name, updated_at) "
                       "VALUES (?,?,?,?,datetime('now'))", (_uid["id"], "await_eric", "ou_await", "Eric"))
         except Exception:
@@ -91,7 +81,6 @@ def teardown_module():
 
 
 def _seed_issue(status="processing", issue_number=9, repo_key="gitcode:org/test"):
-    """构造 issue 卡片；返回 issue_card_id。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", (repo_key, issue_number))
@@ -209,7 +198,6 @@ class TestIssuesAwaitingInput:
         _row = _status("gitcode:org/test", 8)
         conv_id = _row[1]
         assert conv_id
-        # 手动执行后台通知协程（_run_awaiting_notify 写会话 + 跳过飞书），验证澄清问题落库
         from src.domains.runtime.issues_center import _run_awaiting_notify
         asyncio.run(_run_awaiting_notify(None, None, _uid["id"], conv_id, "",
                                          "请提供部署环境清单", "gitcode:org/test", 8, {}))
@@ -217,14 +205,12 @@ class TestIssuesAwaitingInput:
         assert any("请提供部署环境清单" in (m.get("content") or "") for m in msgs),             "澄清问题应作为 agent 消息写入任务会话"
 
     def test_keyword_retired_does_not_change_status(self):
-        # 关键词判定已退役：仅显式接口改状态，这里验证 completed 卡片不受影响（对照值）
         card_id = _seed_issue(status="completed")
         _before = _status("gitcode:org/test", 9)[0]
         assert _before == "completed"
 
 
 class TestQuestionsFieldAcceptsStringOrArray:
-    """Issue #7155：questions 兼容字符串与字符串数组，入口归一化为单个字符串。"""
 
     def test_helper_joins_array_and_drops_blanks(self):
         from src.domains.runtime.issues_center import normalize_awaiting_questions
@@ -258,7 +244,6 @@ class TestQuestionsFieldAcceptsStringOrArray:
 
 
 class TestResumeFromAwaiting:
-    """等用户双态恢复 helper（§3.6/§3.5）：awaiting_input/pending_review → processing 幂等。"""
 
     def test_resume_when_awaiting(self):
         _seed_issue(status="awaiting_input")
@@ -282,7 +267,7 @@ class TestResumeFromAwaiting:
         _seed_issue(status="awaiting_input")
         from src.domains.runtime.issues_center import _resume_issue_waiting
         assert _resume_issue_waiting("gitcode:org/test", 9) is True
-        assert _resume_issue_waiting("gitcode:org/test", 9) is False  # 已 processing → no-op
+        assert _resume_issue_waiting("gitcode:org/test", 9) is False
 
     def test_resume_absent_issue_false(self):
         from src.domains.runtime.issues_center import _resume_issue_waiting
@@ -290,11 +275,9 @@ class TestResumeFromAwaiting:
 
 
 class TestAwaitingPrefixNormalizeAndId:
-    """issue-awaiting-input-id-fix-design.md：repo 作用域归一 + 404 hint + GRAPE_ISSUE_ID。"""
 
     def test_repo_scope_normalized_without_prefix(self):
-        # token repo_key 无 gitcode: 前缀 vs 卡片带前缀 → to_repo_key 归一后应 200（修复前 403）
-        card_id = _seed_issue()  # repo_key=gitcode:org/test
+        card_id = _seed_issue()
         with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
             r = client.post(f"/api/issues/{card_id}/awaiting-input",
                             headers=_session_headers(repo_key="org/test"),
@@ -303,7 +286,6 @@ class TestAwaitingPrefixNormalizeAndId:
         assert r.json()["changed"] is True
 
     def test_repo_scope_mismatch_still_403(self):
-        # 归一后仍不同的仓库 → 403（越权守卫不受影响）
         card_id = _seed_issue()
         r = client.post(f"/api/issues/{card_id}/awaiting-input",
                         headers=_session_headers(repo_key="gitcode:org/other"), json={"questions": "q"})
@@ -318,7 +300,6 @@ class TestAwaitingPrefixNormalizeAndId:
 
 
 class TestResolveIssueCardId:
-    """GRAPE_ISSUE_ID 解析（event_pipeline.resolve_issue_card_id）。"""
 
     def test_returns_card_id(self):
         card_id = _seed_issue(issue_number=77, repo_key="gitcode:org/test")
@@ -332,7 +313,6 @@ class TestResolveIssueCardId:
         assert resolve_issue_card_id("gitcode:org/test", "") == ""
 
 class TestIssue6905PendingReviewToAwaiting:
-    """Issue #6905：pending_review 纳入 awaiting-input 合法来源态，409 增量给出回迁指引。"""
 
     def test_pending_review_moves_to_awaiting_input(self):
         card_id = _seed_issue(status="pending_review", issue_number=101)
@@ -357,7 +337,6 @@ class TestIssue6905PendingReviewToAwaiting:
         assert set(detail["allowed_transitions"]) == {
             "processing", "pending_review", "cancelled"}
         assert "reactivate" in detail["next_action"]
-        # 失败分支无副作用
         row = _status("gitcode:org/test", 102)
         assert row[0] == "failed"
         assert not row[1]
@@ -371,11 +350,9 @@ class TestIssue6905PendingReviewToAwaiting:
         detail = r.json()["detail"]
         assert detail["reason"] == "terminal_status"
         assert detail["current_status"] == "completed"
-        # reopen 实际落 processing：allowed 与 next_action 目标一致
         assert detail["allowed_transitions"] == ["pending_review", "processing"]
         assert "grape issues reopen" in detail["next_action"]
         assert "需用户/维护者执行" in detail["next_action"]
-        # 无副作用：状态不变、不写会话
         row = _status("gitcode:org/test", 103)
         assert row[0] == "completed"
         assert not row[1]
@@ -398,7 +375,6 @@ class TestIssue6905PendingReviewToAwaiting:
 
 
 class TestIssue6905Reactivate:
-    """Issue #6905：Agent 回迁入口（session-only + repo scope），幂等且终态拒绝。"""
 
     def _post(self, card_id, headers=None, **kw):
         return client.post(f"/api/issues/{card_id}/reactivate",
@@ -446,7 +422,6 @@ class TestIssue6905Reactivate:
             assert _status("gitcode:org/test", issue_number)[0] == status
 
     def test_failed_delivery_terminal_suppressed(self):
-        # failed + PR merged + Issue closed 不得 200 回迁（交付终态抑制同样覆盖 failed）。
         card_id = _seed_issue(status="failed", issue_number=121)
         from src.domains.runtime import issues_center as ic
         with patch.object(ic, "is_issue_delivery_terminal", return_value=True):
@@ -459,7 +434,6 @@ class TestIssue6905Reactivate:
         assert _status("gitcode:org/test", 121)[0] == "failed"
 
     def test_error_reasons_not_reported_as_success(self):
-        # 参数/数据/内部异常不得落到 200 ok:true（status or processing 掩盖真实状态）。
         card_id = _seed_issue(status="awaiting_input", issue_number=122)
         from src.domains.runtime import issues_center as ic
         for reason, code in (("issue_not_found", 404),
@@ -474,8 +448,6 @@ class TestIssue6905Reactivate:
         assert _status("gitcode:org/test", 122)[0] == "awaiting_input"
 
     def test_delivery_terminal_suppression_is_distinct(self):
-        # 交付终态（PR merged + Issue closed）抑制回迁时，状态仍是 awaiting_input；
-        # 必须与「来源态本就不支持」分流，且 next_action 不能再指向本端点。
         card_id = _seed_issue(status="awaiting_input", issue_number=120)
         from src.domains.runtime import issues_center as ic
         with patch.object(ic, "is_issue_delivery_terminal", return_value=True):

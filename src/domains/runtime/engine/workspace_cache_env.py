@@ -18,15 +18,9 @@ ENV_MAVEN_READONLY_REASON = "GRAPE_MAVEN_REPO_READONLY_REASON"
 MAVEN_DIRNAME = ".m2"
 MAVEN_REPO_DIRNAME = "repository"
 
-# 预热依赖锚点：``repository`` = ``<MAVEN_USER_HOME>/repository``（本地仓库），
-# ``home`` = ``<MAVEN_USER_HOME>``（wrapper 发行版缓存所在）。
 SEED_SCOPE_REPOSITORY = "repository"
 SEED_SCOPE_HOME = "home"
 
-# 默认预热依赖，以 ``(scope, rel)`` 描述各自真实布局。h2 是用户反馈里 `mvn -o test`
-# 缺失的常用件，位于本地仓库 ``repository/com/h2database/h2``；wrapper 是 `./mvnw`
-# 首次运行所需的 Maven 发行版缓存，实际落在 ``<MAVEN_USER_HOME>/wrapper``（不在
-# ``repository/`` 下），故按 home 锚点预热。
 DEFAULT_SEED_DEPS = (
     (SEED_SCOPE_REPOSITORY, "com/h2database/h2"),
     (SEED_SCOPE_HOME, "wrapper"),
@@ -89,9 +83,6 @@ def inject_maven_workspace_env(env: dict, workdir: str, *,
     opt = f"-Dmaven.repo.local={repo}"
     if opt not in existing:
         env[ENV_MAVEN_OPTS] = f"{existing} {opt}".strip()
-    # 进程级 MAVEN_USER_HOME 必须与解析出的 home 一致：任务 env 预置的 MAVEN_USER_HOME
-    # 若不可写（如只读 /root/.m2），``./mvnw`` 仍会写 ``<declared>/wrapper`` 而报只读，
-    # 故此处把不可写的已声明值改写到 workspace home（可写/显式指定时保持原值）。
     declared_home = (env.get(ENV_MAVEN_USER_HOME) or "").strip()
     if not declared_home or declared_home != home:
         env[ENV_MAVEN_USER_HOME] = home
@@ -171,7 +162,7 @@ def preseed_maven_repo(env: dict, workdir: str, *,
         try:
             shutil.copytree(src, dst, dirs_exist_ok=True)
             out["copied"].append(rel)
-        except Exception as e:  # noqa: BLE001 - 预热失败不阻断
+        except Exception as e:
             log.warning("maven preseed: copy %s:%s failed: %s", scope, rel, e)
     if out["copied"]:
         out["seeded"] = True
@@ -196,9 +187,6 @@ def maybe_inject_maven_env(env: dict, workdir: str, *,
     return out
 
 
-# Issue #7358：原生二进制缓存/分发按架构分目录——架构进入缓存身份，异架构存量
-# 缓存不会被复用。puppeteer / playwright 只认各自的缓存根变量，故直接把这些变量
-# 指向 `.native-cache/<arch>/`。目录布局与清理口径统一由 native_arch 定义。
 ENV_PUPPETEER_CACHE_DIR = "PUPPETEER_CACHE_DIR"
 ENV_PLAYWRIGHT_BROWSERS_PATH = "PLAYWRIGHT_BROWSERS_PATH"
 NATIVE_CACHE_DIRNAME = native_arch.NATIVE_CACHE_DIRNAME
@@ -240,14 +228,12 @@ def maybe_inject_native_cache_env(env: dict, workdir: str, *,
     out = inject_native_cache_env(env, workdir)
     if not out["applicable"] or not prune:
         return out
-    # prune 时删除与本机架构不符的 .native-cache 子目录，返回 root/hits/removed 结果。
     out["pruned"] = prune_mismatched_native_cache(workdir, out["arch"])
     return out
 
 
 def maybe_inject_native_cache_env_logged(env: dict, workdir: str,
                                          log, tag: str) -> dict:
-    """Wire the native cache roots into a task env with one log line, never raising."""
     try:
         out = maybe_inject_native_cache_env(env, workdir)
         if out.get("applicable"):

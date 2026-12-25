@@ -1,11 +1,3 @@
-"""Issue #7475：PR 整改工位本地分支名 == PR head.ref，推送层拒绝游离分支。
-
-覆盖三类缺陷：
-1. 分支命名：PR 维度优先取 head.ref，取不到时回退旧 `feat/issue-N-pr-P`；
-2. 推送一致性：本地分支 ≠ head.ref 被阻断并给出重定向提示（pre-push 钩子与
-   receive-pack 通道共用同一标记来源）；
-3. fail-closed：工位标记存在但不可读时阻断，不放行写通道。
-"""
 
 import asyncio
 import io

@@ -1,9 +1,3 @@
-"""DshRuntime 单元测试（测试先行）。
-
-测试数据全部取自 2026-10-23 本机 `dsh --profile headless --json` 的**真实捕获**
-（不是手编形状），包括成功流与两种失败流。
-见 /root/dsh_grape_docs/WORKER-ONBOARDING-AND-DSH-ENGINE-DESIGN.md §4.2.4。
-"""
 import json
 import logging
 import os
@@ -22,22 +16,18 @@ def rt():
     return DshRuntime()
 
 
-# ===== 类的身份声明 =====
 
 def test_identity(rt):
     assert rt.name == "dsh"
     assert rt.binary == "dsh"
-    # 对齐 codex/issue #351：prompt 走 stdin，规避 argv 多行截断
     assert rt.prompt_via_stdin is True
 
 
-# ===== build_args =====
 
 def test_build_args_basic(rt):
     args = rt.build_args("读一下文件")
     assert args[0] == "headless"
     assert "--json" in args
-    # 末尾的 "-" 是 stdin 占位标记（dsh headless "-" 从 stdin 读任务）
     assert args[-1] == "-"
 
 
@@ -53,16 +43,9 @@ def test_build_args_without_session_has_no_flag(rt):
 
 
 def test_build_args_empty_prompt_omits_stdin_marker(rt):
-    """空 prompt 时不加 "-"。
-
-    以 codex 的既有约定为准（codex 是生产里在跑的同类引擎：
-    `if prompt: args.append("-")`）。空 prompt 是退化情形，
-    worker 永远会传真实 prompt，故此处不额外发明行为，保持与 codex 一致。
-    """
     assert "-" not in rt.build_args("")
 
 
-# ===== parse_output：真实事件流样本 =====
 
 def test_parse_session_event(rt):
     line = json.dumps({"type": "session", "sessionId": "session-c5818a2e", "cwd": "/tmp"})
@@ -111,7 +94,6 @@ def test_parse_tool_result_error_is_marked(rt):
 
 
 def test_parse_step_end_usage(rt):
-    """usage 挂在 status/step_end（实测字段名 inputTokens/outputTokens/totalTokens/cacheReadTokens）。"""
     line = json.dumps({"type": "status", "phase": "step_end", "turn": 1, "step": 1,
                        "usage": {"inputTokens": 5341, "outputTokens": 94,
                                  "totalTokens": 5947, "cacheReadTokens": 512}})
@@ -124,7 +106,6 @@ def test_parse_step_end_usage(rt):
 
 
 def test_parse_step_end_without_usage(rt):
-    """源码注释：某次 attempt 未报 usage 时，step 整条不带 usage（不是补 0 的部分和）。"""
     line = json.dumps({"type": "status", "phase": "step_end", "turn": 1, "step": 2})
     ev = rt.parse_output(line)
     assert ev["type"] == "step_finish"
@@ -139,7 +120,6 @@ def test_parse_turn_end_completed_is_not_error(rt):
 
 
 def test_parse_turn_end_error(rt):
-    """失败判别位：status.turn_end.reason.error{message,code}（两次实测失败都是这个形状）。"""
     line = json.dumps({"type": "status", "phase": "turn_end", "turn": 1,
                        "reason": {"kind": "error",
                                   "error": {"message": "no API key", "code": "MISSING_CREDENTIAL"}}})
@@ -150,20 +130,18 @@ def test_parse_turn_end_error(rt):
 
 
 def test_parse_final_is_not_duplicated_as_text(rt):
-    """final.text 与 text 事件内容重复（实测两者都是 '9.9.9'），不能重复喂给消费端。"""
     line = json.dumps({"type": "final", "text": "9.9.9"})
     ev = rt.parse_output(line)
     assert ev is not None
     assert ev["type"] != "text"
 
 
-# ===== 健壮性（源码强制的降级：超限 → 截断 → 只剩 {type,truncated:true}）=====
 
 def test_parse_truncated_line_does_not_crash(rt):
     line = json.dumps({"type": "tool_result", "truncated": True})
     ev = rt.parse_output(line)
     assert ev is not None
-    assert ev["type"] in ("other", "tool_result")   # 允许任一，但绝不抛错
+    assert ev["type"] in ("other", "tool_result")
 
 
 def test_parse_non_json_returns_none(rt):
@@ -183,7 +161,6 @@ def test_parse_unknown_type_is_other(rt):
 
 
 def test_parse_missing_fields_does_not_crash(rt):
-    """字段缺失不得抛错（降级后可能只剩 type）。"""
     for probe in ({"type": "text"}, {"type": "tool_call"}, {"type": "tool_result"},
                   {"type": "status"}, {"type": "status", "phase": "step_end"}):
         ev = rt.parse_output(json.dumps(probe))
@@ -195,10 +172,8 @@ def test_parse_blank_line_returns_none(rt):
     assert rt.parse_output("   ") is None
 
 
-# ===== 回归：拿整条真实事件流跑一遍 =====
 
 def test_parse_full_real_stream(rt):
-    """用 2026-10-23 实测捕获的完整 13 行事件流做端到端解析回归。"""
     lines = [
         {"type": "session", "sessionId": "session-x", "cwd": "/tmp"},
         {"type": "status", "phase": "turn_start", "turn": 1},
@@ -225,34 +200,20 @@ def test_parse_full_real_stream(rt):
             texts.append(ev["text"])
         if ev["type"] == "step_finish":
             tokens += int(ev.get("tokens", 0))
-    assert kinds[0] == "step_start"                     # session → step_start
-    assert kinds.count("step_finish") == 2              # 两个 step 各一次
-    assert tokens == 5947 + 6015                        # token 可累加
-    assert "9.9.9" in "".join(texts)                    # 答案文本在 text 流里
-    assert kinds[-1] != "text"                          # final 未被当作 text 重复# ===== env 收尾钩子：token 穿透必须在 env_extra 合并之后 =====
-#
-# 背景（回归测试）：#948 把「写 GRAPE_AUTH_FILE 临时文件」的逻辑放进了 get_env()，
-# 但 GRAPE_SESSION_TOKEN 是任务级的、存在 agent_tasks.env_extra 里，
-# executor.py 的顺序是 get_env() → env.update(env_extra) → Popen()。
-# 于是在 get_env() 里读 token 永远是空串，临时文件从未生成，
-# dsh 的 bash 工具被 /TOKEN/i scrub 后拿不到凭据 → agent 报「前置检查未通过」。
-# 修法：抽出 prepare_env(env) 钩子，由 executor 在 env_extra 合并之后调用。
+    assert kinds[0] == "step_start"
+    assert kinds.count("step_finish") == 2
+    assert tokens == 5947 + 6015
+    assert "9.9.9" in "".join(texts)
+    assert kinds[-1] != "text"
 
 
 def test_get_env_does_not_create_auth_file(rt, monkeypatch):
-    """get_env 阶段没有任务级 token，不该产出 GRAPE_AUTH_FILE。
-
-    monkeypatch 隔离：get_env 会拷贝 os.environ，若测试进程自身带
-    GRAPE_SESSION_TOKEN（平台注入的任务环境），裸跑会误得 GRAPE_AUTH_FILE——
-    该断言验证的是「get_env 阶段不产文件」，必须把环境变量钉空再跑。
-    """
     monkeypatch.delenv("GRAPE_SESSION_TOKEN", raising=False)
     env = rt.get_env()
     assert "GRAPE_AUTH_FILE" not in env
 
 
 def test_prepare_env_writes_token_file_after_merge(rt, tmp_path):
-    """env_extra 合并后调用 prepare_env，应在 cwd 生成 0600 文件且 git 不可见。"""
     repo = tmp_path / "worktree"
     subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
     env = rt.get_env()
@@ -283,7 +244,6 @@ def test_prepare_env_writes_token_file_after_merge(rt, tmp_path):
 
 
 def test_prepare_env_makes_missing_cwd(rt, tmp_path):
-    """工位目录可能尚未创建，prepare_env 必须先 makedirs 再落盘。"""
     repo = tmp_path / "nested" / "worktree"
     env = {"GRAPE_SESSION_TOKEN": "tk_nested"}
     auth_file = rt.prepare_env(env, cwd=str(repo))
@@ -292,7 +252,6 @@ def test_prepare_env_makes_missing_cwd(rt, tmp_path):
 
 
 def test_prepare_env_registers_exclude_before_token_file(rt, tmp_path, monkeypatch):
-    """先注册 exclude 再创建 token，缩小 SIGKILL 后文件进入 git status 的窗口。"""
     repo = tmp_path / "worktree"
     subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
     exclude_path = subprocess.run(
@@ -319,7 +278,6 @@ def test_prepare_env_registers_exclude_before_token_file(rt, tmp_path, monkeypat
 
 
 def test_prepare_env_noop_without_token(rt, tmp_path):
-    """没有 token 时不生成文件（其他引擎同样适用，走 env fallback）。"""
     env = {}
     auth_file = rt.prepare_env(env, cwd=str(tmp_path))
     assert auth_file is None
@@ -328,18 +286,15 @@ def test_prepare_env_noop_without_token(rt, tmp_path):
 
 
 def test_prepare_env_without_cwd_falls_back_to_temp_and_warns(rt, caplog):
-    """无 cwd 保持 direct 执行可用，但必须 warning 留痕。"""
     env = {"GRAPE_SESSION_TOKEN": "tk_temp_fallback"}
     with caplog.at_level(logging.WARNING):
         auth_file = rt.prepare_env(env)
     assert auth_file and env["GRAPE_AUTH_FILE"] == auth_file
-    # #6562 起规范名为带前导点的 .grape-sess-<hex>.tok（legacy 无点命名仍兼容）
     assert re.fullmatch(r"\.?grape-sess-[a-z0-9_]+\.tok", os.path.basename(auth_file))
     assert "cwd" in caplog.text.lower()
 
 
 def test_prepare_env_warns_when_git_path_empty(rt, tmp_path, caplog):
-    """非 git cwd 无 info/exclude 路径：保留 token 但 warning 必须可见。"""
     env = {"GRAPE_SESSION_TOKEN": "tk_no_git"}
     with caplog.at_level(logging.WARNING):
         auth_file = rt.prepare_env(env, cwd=str(tmp_path))
@@ -348,7 +303,6 @@ def test_prepare_env_warns_when_git_path_empty(rt, tmp_path, caplog):
 
 
 def test_prepare_env_warns_when_git_path_registration_raises(rt, tmp_path, monkeypatch, caplog):
-    """git-path 注册异常不得阻断 token 穿透。"""
     def boom(*args, **kwargs):
         raise OSError("git unavailable")
 
@@ -361,7 +315,6 @@ def test_prepare_env_warns_when_git_path_registration_raises(rt, tmp_path, monke
 
 
 def test_prepare_env_survives_unwritable_temp(rt, monkeypatch, caplog):
-    """写文件失败不阻断执行，返回 None 并保留 warning。"""
     def boom(*a, **kw):
         raise OSError("disk full")
 
@@ -369,14 +322,13 @@ def test_prepare_env_survives_unwritable_temp(rt, monkeypatch, caplog):
     env = rt.get_env()
     env.update({"GRAPE_SESSION_TOKEN": "tk_x"})
     with caplog.at_level(logging.WARNING):
-        auth_file = rt.prepare_env(env)  # 不应抛
+        auth_file = rt.prepare_env(env)
     assert auth_file is None
     assert "GRAPE_AUTH_FILE" not in env
     assert "prepare_env" in caplog.text
 
 
 def test_prepare_env_removes_partial_file_when_write_fails(rt, tmp_path, monkeypatch, caplog):
-    """cwd 文件写入半途失败时必须删除半成品，不能把残缺 token 留在工位。"""
     real_write = os.write
 
     def partial_write(fd, data):
@@ -395,7 +347,6 @@ def test_prepare_env_removes_partial_file_when_write_fails(rt, tmp_path, monkeyp
 
 
 def test_prepare_env_removes_partial_temp_file_when_write_fails(rt, monkeypatch, caplog):
-    """无 cwd 的 temp 回退写入失败时也必须删除半成品。"""
     import tempfile
     real_write = os.write
     real_mkstemp = tempfile.mkstemp
@@ -421,19 +372,9 @@ def test_prepare_env_removes_partial_temp_file_when_write_fails(rt, monkeypatch,
     assert created.get("path") and not os.path.exists(created["path"])
     assert "prepare_env" in caplog.text
 
-# ===== executor 接线：prepare_env 钩子必须在 env_extra 合并后、Popen 前被调用 =====
-#
-# dsh 的令牌穿透依赖两个前提同时成立：
-#   ① executor 在 env.update(env_extra) 之后调用 backend.prepare_env(env)
-#     （token 是任务级的，get_env 阶段还不在 env 里）；
-#   ② prepare_env 写入的 GRAPE_AUTH_FILE 真正进入 Popen 的最终 env
-#     （非 ACP 后端 pre_exec 默认透传 env，prepare_env 的就地修改随之生效）。
-# 只测 DshRuntime.prepare_env 本身（上面 4 个用例）钉不住接线——
-# 钩子改名/挪位/被 ACP 分支旁路时单测仍绿、线上却断，故补 executor 级回归。
 
 
 class _PrepareEnvRecorderBackend:
-    """记录 prepare_env 调用时序并打标的假后端。"""
 
     name = "fake"
     binary = "true"
@@ -453,14 +394,12 @@ class _PrepareEnvRecorderBackend:
         return None
 
     def prepare_env(self, env, cwd=""):
-        # prepare_env 执行时必须已能看到任务级 token（env_extra 合并之后）
         self.prepare_saw_token = env.get("GRAPE_SESSION_TOKEN", "")
         self.prepare_saw_cwd = cwd
         env["PREPARE_ENV_MARK"] = "1"
 
 
 def _run_stream_capture_env(cwd, backend, env_extra):
-    """跑 stream_agent 到 Popen，捕获传给子进程的最终 env。"""
     from unittest import mock
     import tests.runtime.test_executor_token_env as _tenv
 
@@ -480,7 +419,6 @@ def _run_stream_capture_env(cwd, backend, env_extra):
 
 
 def test_executor_calls_prepare_env_after_env_extra_merge(tmp_path):
-    """prepare_env 在 env_extra 合并后执行：能看到任务级 token，标记进 Popen env。"""
     backend = _PrepareEnvRecorderBackend()
     cwd = str(tmp_path)
     final_env = _run_stream_capture_env(cwd, backend, {"GRAPE_SESSION_TOKEN": "tk_task_scoped"})
@@ -492,7 +430,6 @@ def test_executor_calls_prepare_env_after_env_extra_merge(tmp_path):
 
 
 def test_executor_supports_legacy_prepare_env_signature(tmp_path):
-    """自定义 runtime 仍使用 prepare_env(env) 时不能因新 cwd 参数静默失效。"""
     class _LegacyPrepareEnvBackend(_PrepareEnvRecorderBackend):
         def prepare_env(self, env):
             env["PREPARE_ENV_MARK"] = "legacy"
@@ -504,13 +441,10 @@ def test_executor_supports_legacy_prepare_env_signature(tmp_path):
 
 
 class _PrepareAuthFileBackend:
-    """在 cwd 下创建真实 token 文件的假后端（dsh 系文件通道）。"""
 
     name = "fake"
     binary = "true"
     prompt_via_stdin = False
-    # 与 dsh/aishell 同属文件通道后端：漏声明会让 _publish_auth_ready 按直连模式
-    # 撤销 GRAPE_AUTH_FILE，本类用例的断言因此失败。
     auth_file_channel = True
 
     def __init__(self):
@@ -535,7 +469,6 @@ class _PrepareAuthFileBackend:
 
 
 def test_executor_cleans_prepared_auth_file_after_task(tmp_path):
-    """正常结束时必须清理 cwd 下 prepare_env 创建的 token 文件。"""
     backend = _PrepareAuthFileBackend()
     keep = tmp_path / "keep.tok"
     keep.write_text("not a session token", encoding="utf-8")
@@ -546,7 +479,6 @@ def test_executor_cleans_prepared_auth_file_after_task(tmp_path):
 
 
 def test_executor_keeps_fresh_auth_file_from_other_task(tmp_path):
-    """同一 cwd 内其他任务的新 token 不能被本次任务收尾误删。"""
     backend = _PrepareAuthFileBackend()
     other = tmp_path / ".grape-sess-othertask.tok"
     other.write_text("tk_other", encoding="utf-8")
@@ -558,7 +490,6 @@ def test_executor_keeps_fresh_auth_file_from_other_task(tmp_path):
 
 
 def test_executor_without_token_keeps_fresh_auth_file_from_other_task(tmp_path):
-    """本任务无 token 时只清陈旧残留，不得清掉其他任务正在使用的 token。"""
     backend = _PrepareEnvRecorderBackend()
     other = tmp_path / ".grape-sess-othertask.tok"
     other.write_text("tk_other", encoding="utf-8")
@@ -569,7 +500,6 @@ def test_executor_without_token_keeps_fresh_auth_file_from_other_task(tmp_path):
 
 
 def test_executor_sweeps_stale_auth_file_from_crashed_task(tmp_path):
-    """SIGKILL 遗留的陈旧 token 由后续任务按 mtime 阈值清扫。"""
     backend = _PrepareAuthFileBackend()
     stale = tmp_path / ".grape-sess-crashed.tok"
     stale.write_text("tk_stale", encoding="utf-8")
@@ -586,7 +516,6 @@ def test_executor_sweeps_stale_auth_file_from_crashed_task(tmp_path):
 
 
 def test_executor_cleans_auth_file_when_stream_raises(tmp_path):
-    """异常路径也必须走 finally 清理，避免 token 残留。"""
     class _ExplodingBackend(_PrepareAuthFileBackend):
         def build_args(self, prompt, session_id):
             raise RuntimeError("boom after prepare_env")
@@ -612,12 +541,11 @@ def test_executor_cleans_auth_file_when_stream_raises(tmp_path):
 
 
 def test_executor_tolerates_backend_without_prepare_env(tmp_path):
-    """无 prepare_env 的后端（opencode/hermes/codex 等现状）不报错、env/文件不受影响。"""
     from unittest import mock
     import tests.runtime.test_executor_token_env as _tenv
 
     class _PlainBackend(_tenv._FakeBackend):
-        pass  # 无 prepare_env
+        pass
 
     stale = tmp_path / ".grape-sess-stale.tok"
     stale.write_text("unmanaged", encoding="utf-8")
@@ -639,7 +567,6 @@ def test_executor_tolerates_backend_without_prepare_env(tmp_path):
 
 
 def test_executor_swallows_prepare_env_failure(tmp_path):
-    """prepare_env 抛异常只告警不阻断执行；未返回的半成品由 runtime 自行收口。"""
     from unittest import mock
     import tests.runtime.test_executor_token_env as _tenv
 

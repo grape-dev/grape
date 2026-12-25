@@ -1,12 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #1721：scenes detail 节点级技能 scope 前置暴露 + audit 会话 token 只读通道。
-
-覆盖：
-  R1 detail 节点级 resolvable/scope_check（按技能名解析，不依赖 skill_id）；
-  R2 无冲突/禁用/空技能节点行为不变；
-  R3 GET /scenes/skill-scope-audit 支持 tk_ 只读本仓，显式越权仓 403；
-  R4 audit 只读不写库，并输出 repo/official 级改绑建议。
-"""
 import json
 import os
 import sys
@@ -17,14 +8,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-import pytest  # noqa: E402
-from fastapi import HTTPException  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.mgmt.pipeline_config import (  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.mgmt.pipeline_config import (
     create_custom_scene, get_pipeline_config, invalidate_scene_cache)
-from src.api.deps import get_current_user_or_api_key  # noqa: E402
+from src.api.deps import get_current_user_or_api_key
 
 
 def _mk_skill_row(scope="user", owner="", sname="", agent_type="issue"):
@@ -73,10 +64,8 @@ def _cleanup_repo(repo_key, scene_id=None):
 
 
 class TestSceneDetailScopeCheck:
-    """R1/R2：detail 节点级增量字段。"""
 
     def test_detail_marks_user_scope_node_unresolvable(self):
-        """报障形态：node skill_id=0，仅 user 级技能 → resolvable=false。"""
         from src.domains.mgmt.routes.scenes import get_scene_detail
         owner, repo = f"o1721-{_unique()}", _unique()
         repo_key = _repo_key(owner, repo)
@@ -113,7 +102,6 @@ class TestSceneDetailScopeCheck:
             assert coding["scope_check"]["ok"] is True
             assert coding["scope_check"]["actual_scope"] == "repo"
 
-            # 缓存对象未被原地改写（detail 只复制附加）
             cached = get_pipeline_config(scene_id, repo_key=repo_key)
             for n in cached["nodes"]:
                 assert "resolvable" not in n
@@ -124,7 +112,6 @@ class TestSceneDetailScopeCheck:
             _delete_skill(s_repo)
 
     def test_detail_no_conflict_keeps_existing_fields(self):
-        """无冲突场景：仅新增字段，既有节点字段保持不变。"""
         from src.domains.mgmt.routes.scenes import get_scene_detail
         owner, repo = f"o1721-{_unique()}", _unique()
         repo_key = _repo_key(owner, repo)
@@ -151,7 +138,6 @@ class TestSceneDetailScopeCheck:
             _delete_skill(s_repo)
 
     def test_detail_explicit_user_skill_id_now_allowed(self):
-        """Issue #4041：显式有效 skill_id 的 user 档放行，detail 暴露个人技能投影。"""
         from src.domains.mgmt.routes.scenes import get_scene_detail
         owner, repo = f"o1721-{_unique()}", _unique()
         repo_key = _repo_key(owner, repo)
@@ -180,7 +166,6 @@ class TestSceneDetailScopeCheck:
             _delete_skill(s_user)
 
     def test_detail_invalid_skill_id_falls_back_to_name_gate(self):
-        """skill_id 失效（技能被删/停用）→ 回退名字判定，仍报冲突。"""
         from src.domains.mgmt.routes.scenes import get_scene_detail
         owner, repo = f"o1721-{_unique()}", _unique()
         repo_key = _repo_key(owner, repo)
@@ -202,7 +187,6 @@ class TestSceneDetailScopeCheck:
             _delete_skill(s_user)
 
     def test_detail_after_rebind_to_repo_skill_is_resolvable(self):
-        """AC4 回归：user 技能节点改绑 repo 级技能后详情可解析、派发门禁放行。"""
         from src.domains.mgmt.routes.scenes import get_scene_detail
         from src.api.scene_skill_scope import evaluate
         owner, repo = f"o1721-{_unique()}", _unique()
@@ -239,7 +223,6 @@ class TestSceneDetailScopeCheck:
             _delete_skill(s_repo)
 
     def test_detail_disabled_and_empty_skill_nodes_are_resolvable(self):
-        """禁用节点与无技能节点不产生误报。"""
         from src.domains.mgmt.routes.scenes import get_scene_detail
         owner, repo = f"o1721-{_unique()}", _unique()
         repo_key = _repo_key(owner, repo)
@@ -265,7 +248,6 @@ class TestSceneDetailScopeCheck:
 
 
 class TestSkillScopeAuditSessionToken:
-    """R3/R4：audit 会话 token 只读本仓 + 越权拒绝 + 改绑建议。"""
 
     def _setup_conflict_scene(self, agent_type="issue"):
         owner, repo = f"o1721-{_unique()}", _unique()
@@ -303,7 +285,6 @@ class TestSkillScopeAuditSessionToken:
             assert [s["skill_name"] for s in v["suggested_skills"]] == [s_repo]
             assert v["suggested_skills"][0]["scope"] == "repo"
 
-            # 只读：nodes_json 未被改写
             with db_lock:
                 after = db.cursor().execute(
                     "SELECT nodes_json FROM devops_pipeline_scene "
@@ -338,7 +319,6 @@ class TestSkillScopeAuditSessionToken:
             self._teardown(repo_key, scene_id, s_user, s_repo)
 
     def test_audit_route_accepts_session_token(self):
-        """路由级：tk_ 不再被 require_no_session_token 挡成 403。"""
         from src.api.main import app
         owner, repo = f"o1721-{_unique()}", _unique()
         user = {"id": 1, "username": "", "token": "tk_x",

@@ -1,7 +1,3 @@
-"""VCS 平台适配（建仓 / 协作 / webhook / 命名空间）。
-
-对外只暴露工厂与抽象：调用方 import 本包，不依赖具体方言模块。
-"""
 from .base import (GenericVcsProvider, NamespaceCapability, RepoCapability,
                    TokenCapability, VCSProvider, WebhookCapability)
 from .factory import (create_provider, create_provider_from_repo_key,

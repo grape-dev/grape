@@ -1,9 +1,3 @@
-"""Issue #6820 A 档端到端：A2A 显式技能 name/skill_id 错档在入队前被拒绝。
-
-走真实 a2a_endpoint + 真实 resolve_skill_dispatch：payload 显式 name=issue6820-vod-cli /
-skill_id=68202585，而该行是 issue6820-vod → 选择层上抛，端点返回结构化可重试拒绝，
-不得生成错档事件/任务。
-"""
 import json
 import os
 
@@ -45,7 +39,6 @@ def _clean():
         c.execute(
             "INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, scene_id) "
             "VALUES (0, '', ?, ?, 'processing', ?)", (REPO, ISSUE, "default"))
-        # 该行真实技能名是 issue6820-vod；payload 却点名 issue6820-vod-cli → 错档。
         c.execute(
             "INSERT INTO skill (id, skill_name, display_name, description, agent_type, "
             "skill_path, file_path, scope, owner_id, is_active) "

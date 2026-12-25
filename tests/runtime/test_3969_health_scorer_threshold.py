@@ -1,8 +1,3 @@
-"""Issue #3969：health_scorer 心跳阈值对齐「连续 ≥3 个心跳间隔才判离线」。
-
-漂移形态：`_HEARTBEAT_STALE_SECONDS=100` 只按 last_seen 年龄判定，未显式表达
-「单次 502（被客户端重试覆盖）→ 不失联；连续 ≥3 个心跳间隔失败 → 判离线」。
-"""
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -41,7 +36,6 @@ class TestStaleThreshold:
 
 
 class TestSingleVsConsecutive:
-    """阈值=30s（心跳 10s × 3）场景：1 次错过（15s）在线，3 次错过（35s）离线。"""
 
     def _alive(self, age_seconds, monkeypatch):
         monkeypatch.setenv("HEALTH_HEARTBEAT_STALE_SECONDS", "5")

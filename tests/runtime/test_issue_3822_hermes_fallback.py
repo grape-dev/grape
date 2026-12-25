@@ -1,17 +1,3 @@
-"""Issue #3822 轨 C-2：hermes `fallback_providers` 校验覆盖 + 占位 key / 多网关不误拒。
-
-背景（SRE 轨 C 交办，评论 202862302）：
-  #1986 的 hermes 分支只校验 `model.default` + `model_aliases` + `custom_providers`，
-  **不覆盖 `fallback_providers`**——本机 2 个 404 id（`deepseek-v4-flash-0731`、`glm-5`）
-  正是从该缺口漏过。另外 worker venv 无 pyyaml，降级解析器不支持列表 → 列表形态的
-  `fallback_providers` 会让整份 config 被判「无法解析」而跳过校验。
-
-本用例锁定公开契约：
-  1. `read_hermes_model_config` 收敛 `fallback_providers`（列表/单对象）与旧键 `fallback_model`；
-  2. 降级解析器（无 pyyaml）支持块序列，与 pyyaml 路径产出同样的模型信息；
-  3. 多网关分组：一个网关不可达 + 另一个对齐 → 放行；任一网关真缺失 → misaligned；
-  4. `key_env` 指向未定义环境变量 → 跳过该网关并 warning，不误判 misaligned。
-"""
 import json
 import os
 import sys
@@ -65,9 +51,9 @@ class TestHermesFallbackProviders:
     def test_fallback_models_collected(self, tmp_path, monkeypatch):
         cfg = self._cfg(tmp_path, monkeypatch)
         models = cfg["targets"][0]["models"]
-        assert "deepseek-v4.1-flash-1017" in models          # primary 仍在
-        assert "deepseek-v4-flash-0731" in models            # fallback #1
-        assert "glm-5.3" in models                           # fallback #2
+        assert "deepseek-v4.1-flash-1017" in models
+        assert "deepseek-v4-flash-0731" in models
+        assert "glm-5.3" in models
 
     def test_legacy_fallback_model_key_covered(self, tmp_path):
         text = """\
@@ -84,7 +70,6 @@ class TestHermesFallbackProviders:
         assert "glm-5" in cfg["targets"][0]["models"]
 
     def test_legacy_fallback_model_scalar_covered(self, tmp_path):
-        """旧键 `fallback_model` 也可能写成裸模型名标量，不能静默跳过校验。"""
         text = """\
             model:
               default: deepseek-v4.1-flash-1017
@@ -128,7 +113,6 @@ class TestHermesFallbackProviders:
         assert cfg["targets"][0]["models"].count("glm-5.3") == 1
 
     def test_misaligned_fallback_model_fails_validation(self, tmp_path, monkeypatch):
-        """本机实测形态：primary 对齐、fallback 里 2 个 404 id → 必须判 misaligned。"""
         monkeypatch.setenv("HERMES_KEY_3822", "sk-3822")
         res = engine_model.validate_engine_model(
             "hermes", config_path=_home(tmp_path, FALLBACK_FIXTURE),
@@ -136,12 +120,11 @@ class TestHermesFallbackProviders:
         assert res["status"] == "misaligned"
         assert "deepseek-v4-flash-0731" in res["message"]
         assert "glm-5.3" in res["message"]
-        assert "deepseek-v4.1-flash-1017" in res["message"]     # 网关可用列表
+        assert "deepseek-v4.1-flash-1017" in res["message"]
 
 
 class TestFallbackParserSequences:
     def test_sequence_supported_without_pyyaml(self, tmp_path, monkeypatch):
-        """无 pyyaml 时，列表形态的 fallback_providers 不得让整份配置「无法解析」。"""
         monkeypatch.setattr(engine_model, "_yaml", None)
         cfg = engine_model.read_hermes_model_config(
             _home(tmp_path, FALLBACK_FIXTURE),
@@ -207,7 +190,7 @@ class TestNoFalseRejection:
 
         res = engine_model.validate_engine_model(
             "hermes", config_path=_home(tmp_path, text), env={}, fetch=_fetch)
-        assert res["status"] == "unreachable"      # 放行，不因一个网关不可达判死
+        assert res["status"] == "unreachable"
 
     def test_multi_gateway_one_misaligned_rejects(self, tmp_path):
         text = """\
@@ -226,7 +209,7 @@ class TestNoFalseRejection:
 
         res = engine_model.validate_engine_model(
             "hermes", config_path=_home(tmp_path, text), env={}, fetch=_fetch)
-        assert res["status"] == "misaligned"       # 真缺失才拒
+        assert res["status"] == "misaligned"
         assert "glm-5" in res["message"]
 
     def test_undefined_key_env_skips_target_without_rejecting(self, tmp_path):
@@ -247,7 +230,6 @@ class TestNoFalseRejection:
         assert "HERMES_UNDEFINED_KEY_3822" not in res["message"] or "api_key" in res["message"]
 
     def test_primary_key_not_sent_to_foreign_fallback_gateway(self, tmp_path):
-        """fallback 自带第三方 base_url 且无 key → 跳过该网关，绝不把主网关 key 串用过去。"""
         text = """\
             model:
               default: deepseek-v4.1-flash-1017

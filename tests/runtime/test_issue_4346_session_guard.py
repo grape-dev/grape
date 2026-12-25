@@ -1,14 +1,3 @@
-"""Issue #4346：session/new 超时分类 + 换引擎重试 + session 层熔断 + provider 校验。
-
-覆盖验收项：
-- 超时可区分（ENGINE_UNREACHABLE / SESSION_CREATE_BLOCKED / ENGINE_MISCONFIGURED）；
-- SESSION_CREATE_BLOCKED 事件/任务错误条目含 engine_id/queue_depth/disk_avail_bytes；
-- 超时自动换引擎重试 ≥1 次（requeue 归池，故障引擎被 session 冷却挡在认领闸门外）；
-- 连续 N 次超时熔断 + 调度候选剔除 + 冷却后半开单次探测 + 成功恢复；
-- 健康分可读 session 层失败计数与熔断状态；
-- 无 LLM provider 引擎注册期被拦截（llm_provider_ok=0 不进池）；
-- #423 解析侧 10 行上限不得被重新引入。
-"""
 import contextlib
 import json
 import uuid
@@ -27,7 +16,6 @@ SESSION_TIMEOUT_TEXT = (
 )
 
 
-# ── DB helpers（同 tests/runtime/test_issue_3928_backend_failover.py 口径）──
 
 def _insert_credential():
     name = f"cred-4346-{uuid.uuid4().hex[:8]}"
@@ -97,12 +85,6 @@ def _cleanup(cid, repo="issue4346"):
 
 @contextlib.contextmanager
 def _pool_isolated():
-    """临时禁用仓内其它引擎的 ``tag='all'`` 能力，让池判定只看到本用例的引擎。
-
-    ``has_other_session_engine`` 走真实 SQL（``ec.tag=? OR ec.tag='all'``），而测试库是
-    进程共享的：别的用例遗留的 ``tag='all'`` 引擎会串进来。这里只隔离**数据**，不替换
-    被测函数（复审要求：不得 monkeypatch 绕过 SQL 口径）。退出时无条件恢复。
-    """
     disabled: list = []
     with db_lock:
         c = db.cursor()
@@ -124,7 +106,6 @@ def _pool_isolated():
 
 
 def _expire_session_window(rid):
-    """把 session 熔断窗口拨到过去（模拟「窗口已过期 → 进入半开」）。"""
     past = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
     with db_lock:
         c = db.cursor()
@@ -148,7 +129,6 @@ def _task_row(tid):
             (tid,)).fetchone()
 
 
-# ── 1. 分类 ──
 
 class TestSessionFailureClassification:
     def test_three_codes_are_distinguishable(self):
@@ -182,7 +162,6 @@ class TestSessionFailureClassification:
             session_guard.SESSION_CREATE_BLOCKED
 
 
-# ── 2. 观测 payload 字段恒存在 ──
 
 class TestFailurePayload:
     def test_fields_always_present_even_if_probe_fails(self, monkeypatch):
@@ -202,7 +181,6 @@ class TestFailurePayload:
         assert v is None or (isinstance(v, int) and v >= 0)
 
 
-# ── 3. session 熔断 / 半开 / 恢复 ──
 
 class TestSessionCircuit:
     def test_streak_threshold_opens_circuit_and_blocks_claim(self, monkeypatch):
@@ -211,17 +189,14 @@ class TestSessionCircuit:
         cid = _insert_credential()
         rid = _insert_runtime(cid, "hermes-4346-a")
         try:
-            # 前两次只开短冷却：不进熔断窗口，但认领已被挡（保证换引擎）
             session_guard.note_session_failure(rid, session_guard.SESSION_CREATE_BLOCKED)
             assert session_guard.session_claim_allowed(rid) is False
             assert session_guard.session_circuit_open(rid) is False
             session_guard.note_session_failure(rid, session_guard.SESSION_CREATE_BLOCKED)
             assert session_guard.session_circuit_open(rid) is False
-            # 第 3 次 → 熔断
             session_guard.note_session_failure(rid, session_guard.SESSION_CREATE_BLOCKED)
             assert session_guard.session_circuit_open(rid) is True
             assert session_guard.session_claim_allowed(rid) is False
-            # 既有 backend 认领闸门同尺（派发/认领口径一致）
             assert backend_health.claim_allowed(rid) is False
             healthy, streak, total, until, half, code, _llm = _runtime_session_row(rid)
             assert streak == 3 and total == 3 and until and code == session_guard.SESSION_CREATE_BLOCKED
@@ -236,10 +211,8 @@ class TestSessionCircuit:
         try:
             session_guard.note_session_failure(rid, session_guard.SESSION_CREATE_BLOCKED)
             assert session_guard.session_claim_allowed(rid) is False
-            # 熔断窗口结束（时钟前移）
             _expire_session_window(rid)
             assert session_guard.session_claim_allowed(rid) is True
-            # 真实认领顺序：任务先绑定到引擎（dispatched/running），再置半开占位
             tid = _insert_task(rid, status="running")
             with db_lock:
                 c = db.cursor()
@@ -253,10 +226,8 @@ class TestSessionCircuit:
         finally:
             _cleanup(cid)
 
-    # ── Issue #4346 复审 Critical：半开占位必须有释放路径 ──
 
     def test_half_open_released_when_probe_task_cancelled(self, monkeypatch):
-        """半开探测以「任务取消」收尾 → 占位必须释放，引擎恢复可认领。"""
         rid, tid = self._probe_in_flight(monkeypatch, "hermes-4346-r1")
         try:
             assert session_guard.session_claim_allowed(rid) is False
@@ -269,7 +240,6 @@ class TestSessionCircuit:
             _cleanup(self._cid)
 
     def test_half_open_released_on_non_session_business_failure(self, monkeypatch):
-        """半开探测以 exit!=0 的业务失败（非 session 类）收尾 → 同样必须释放。"""
         rid, tid = self._probe_in_flight(monkeypatch, "hermes-4346-r2")
         try:
             assert session_guard.session_claim_allowed(rid) is False
@@ -278,7 +248,6 @@ class TestSessionCircuit:
             _healthy, _streak, _total, _until, half, _code, _llm = _runtime_session_row(rid)
             assert half == 0, "非 session 失败收尾后半开占位不得残留"
             assert session_guard.session_claim_allowed(rid) is True
-            # 闸门与看板口径必须一致：显示未熔断 ⇒ 必须真的可认领
             state = session_guard.session_state(rid)
             assert state["session_circuit_open"] is False
             assert state["session_circuit_half_open"] is False
@@ -286,7 +255,6 @@ class TestSessionCircuit:
             _cleanup(self._cid)
 
     def test_half_open_kept_while_probe_still_running(self, monkeypatch):
-        """探测确实在飞（引擎上有 running 任务）→ 维持「只放行一次」语义。"""
         rid, tid = self._probe_in_flight(monkeypatch, "hermes-4346-r3")
         try:
             assert session_guard.session_claim_allowed(rid) is False
@@ -296,7 +264,6 @@ class TestSessionCircuit:
             _cleanup(self._cid)
 
     def test_orphaned_half_open_self_heals_without_active_task(self, monkeypatch):
-        """占位残留但引擎上已无在飞任务（如被 stale/requeue 收回）→ 闸门自动释放。"""
         monkeypatch.setenv("RUNTIME_SESSION_TIMEOUT_STREAK", "1")
         cid = _insert_credential()
         rid = _insert_runtime(cid, "hermes-4346-r4")
@@ -315,7 +282,6 @@ class TestSessionCircuit:
             _cleanup(cid)
 
     def _probe_in_flight(self, monkeypatch, name):
-        """构造「熔断窗口已过 + 已认领探测任务 + 半开占位在位」的真实状态。"""
         monkeypatch.setenv("RUNTIME_SESSION_TIMEOUT_STREAK", "1")
         self._cid = _insert_credential()
         rid = _insert_runtime(self._cid, name)
@@ -360,7 +326,6 @@ class TestSessionCircuit:
             _cleanup(cid)
 
 
-# ── 4. 换引擎重试 / 判死回落 ──
 
 class TestSessionRetry:
     def test_timeout_requeues_to_another_engine(self, monkeypatch):
@@ -382,7 +347,6 @@ class TestSessionRetry:
             assert retry["failed_error_code"] == session_guard.SESSION_CREATE_BLOCKED
             assert retry["engine_id"] == bad
             assert "queue_depth" in retry and "disk_avail_bytes" in retry
-            # 故障引擎在 session 冷却期 → 同引擎不得再认领；另一实例可认领（= 换引擎）
             assert service.claim_by_tag("all", bad) is None
             task = service.claim_by_tag("all", good)
             assert task and task["id"] == tid
@@ -395,7 +359,6 @@ class TestSessionRetry:
         bad = _insert_runtime(cid, "hermes-4346-h")
         _insert_runtime(cid, "hermes-4346-i")
         try:
-            # 专用计数已用满 1 次（session_retry_count=1）→ 判死
             tid = _insert_task(bad, session_retry_count=1)
             out = session_guard.handle_task_failure(
                 tid, service.get_task(tid), SESSION_TIMEOUT_TEXT, -1)
@@ -408,7 +371,6 @@ class TestSessionRetry:
             _cleanup(cid)
 
     def test_historical_attempts_do_not_skip_session_retry(self, monkeypatch):
-        """复审 Required：attempts 被 #403/#537 历史轮次用过，不得吞掉 session 换引擎重试。"""
         monkeypatch.setenv("RUNTIME_SESSION_MAX_RETRY", "1")
         cid = _insert_credential()
         bad = _insert_runtime(cid, "hermes-4346-h2")
@@ -433,7 +395,6 @@ class TestSessionRetry:
             _cleanup(cid)
 
     def test_no_other_engine_fails_fast(self, monkeypatch):
-        """池内只有故障引擎 → 直接判死（走真实池查询，不替换被测函数）。"""
         monkeypatch.setenv("RUNTIME_SESSION_MAX_RETRY", "1")
         cid = _insert_credential()
         tag = f"t4346pool-{uuid.uuid4().hex[:8]}"
@@ -493,16 +454,8 @@ class TestSessionRetry:
             _cleanup(cid)
 
 
-# ── 5. 池可达性：has_other_session_engine 必须与认领闸门同一把尺子 ──
 
 class TestOtherEngineAvailability:
-    """复审 Required：真实 SQL 口径（不 monkeypatch 被测函数）。
-
-    旧实现自造第三把尺（``healthy=1`` + ``credential_id>0`` 时 ``status=='online'``），
-    与 ``claim_by_tag`` 的准入脱钩，两个方向都会错——把 ``probe_status=fail`` /
-    ``backend_status=unavailable`` 的引擎算成可用（requeue 后无人认领，白等 600s 判死），
-    又把 ``status`` 非 online 但探活正常的引擎算成不可用（直接 failed，丢掉重试）。
-    """
 
     def _setup(self, name):
         cid = _insert_credential()
@@ -547,7 +500,6 @@ class TestOtherEngineAvailability:
                 _cleanup(cid)
 
     def test_verified_engine_with_non_online_status_is_counted(self):
-        """探活正常但 ``status`` 非 online → 认领闸门放行，池判定也必须算可用。"""
         cid, tag = self._setup("non-online")
         with _pool_isolated():
             failing = _insert_runtime(cid, "hermes-4346-q7", tag=tag)
@@ -567,16 +519,13 @@ class TestOtherEngineAvailability:
             try:
                 assert session_guard.has_other_session_engine(
                     {"pool_tag": tag}, failing) is True
-                # 与认领闸门口径一致：可认领 ⇒ 池判定为可用
                 assert backend_health.claim_allowed(good) is True
             finally:
                 _cleanup(cid)
 
 
-# ── 6. 健康分 completed 复位熔断 ──
 
 def test_completed_task_clears_session_circuit(monkeypatch):
-    """completed = 建会话成功的强证据 → 终态收口完整复位熔断（走真实终态入口）。"""
     monkeypatch.setenv("RUNTIME_SESSION_TIMEOUT_STREAK", "1")
     cid = _insert_credential()
     rid = _insert_runtime(cid, "hermes-4346-n")
@@ -591,18 +540,15 @@ def test_completed_task_clears_session_circuit(monkeypatch):
         _cleanup(cid)
 
 
-# ── 6. LLM provider 注册/启用期校验 ──
 
 class TestProviderCheck:
     def test_missing_config_is_skipped_not_rejected(self, tmp_path, monkeypatch):
-        """配置文件缺失 ≠ provider 缺失：按 engine_model 口径跳过校验（放行）。"""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "nohome"))
         env = {k: "" for k in provider_check._ENV_KEY_NAMES}
         res = provider_check.validate_engine_llm_provider("hermes-cred0", env=env)
         assert res["ok"] is True and res["source"] == "no_config"
 
     def test_config_present_without_target_is_rejected(self, tmp_path, monkeypatch):
-        """配置文件在但解析不到 (base_url, api_key) → 拒绝（生产 500 的真实成因）。"""
         cfg = tmp_path / "config.yaml"
         cfg.write_text("model:\n  default: m\n", encoding="utf-8")
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -635,7 +581,6 @@ class TestProviderCheck:
             healthy, _s, _t, _u, _h, _code, llm_ok = _runtime_session_row(rid)
             assert llm_ok == 0 and healthy == 0
             assert session_guard.session_claim_allowed(rid) is False
-            # 重新注册且 provider 正常 → 恢复（healthy 由 register 主链路写回，这里只验 ok 列）
             with db_lock:
                 c = db.cursor()
                 provider_check.apply_registration_state(
@@ -664,30 +609,16 @@ class TestProviderCheck:
             _cleanup(cid)
 
 
-# ── 7. #423 解析侧回归守护 ──
 
 def test_acp_read_response_line_budget_not_regressed():
-    """#423 曾因 `_read_response` 固定 10 行上限在 session/update 通知流中误报无响应。
-
-    本 Issue 只改 session 失败分类，不得重新引入 10 行上限——防御上限必须远大于
-    通知行数（行为级回归见 tests/insight/test_probe_acp_read_response_423.py）。
-    """
     from src.domains.runtime.engine import agent
     assert agent._ACP_READ_MAX_LINES > 10, (
         "ACP 读取防御上限不得回退到 10 行（Issue #423 误报根因）")
     assert agent._ACP_READ_MAX_LINES >= 30
 
 
-# ── 8. 半开占位「有写必有一清」守门（复审 Experience 项）──
 
 def test_half_open_writer_has_release_paths():
-    """新增 session 半开写入点必须配套复位路径，否则引擎会被永久摘池（Critical 复发）。
-
-    守两条：
-    1. 模块内既有置位（``session_circuit_half_open=1``）就必有清零（``=0``）路径；
-    2. 终态收口必须挂在 ``update_task_status``（任务终态唯一必经点），不能只依赖
-       「completed 才复位」的单分支。
-    """
     import inspect
 
     from src.domains.runtime.engine import service as _svc
@@ -695,8 +626,6 @@ def test_half_open_writer_has_release_paths():
     src = inspect.getsource(session_guard)
     assert "session_circuit_half_open=1" in src, "半开置位点消失？本守门需同步更新"
     assert "session_circuit_half_open=0" in src, "半开占位缺少清零路径（Critical 复发）"
-    # 终态写实现在重试包装内的 `_update_task_status_once`（Issue #6784 给终态写加
-    # 写锁重试/落盘补写），公共入口每轮都落到它，收口不变量不变。
     terminal_impl = getattr(_svc, "_update_task_status_once", _svc.update_task_status)
     assert "note_claim_outcome" in inspect.getsource(terminal_impl), (
         "终态必须收口 session 认领结果（note_claim_outcome），否则取消 / 非 session "

@@ -1,11 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4909 / #5034 / #5108 A13 指标断言（架构守护 S0a 整改 2026-11-30）。
-
-验证点：
-  1. 三个新门禁特性的 Counter 已注册（或注册失败降级 None 不抛）；
-  2. 埋点 helper 按标签累计、不改变判定返回值；
-  3. 注册降级（counter=None）时 helper 为 no-op 不抛。
-"""
 import os
 import sys
 
@@ -44,7 +36,7 @@ class TestQaVerdictGuardMetrics:
     def test_noop_when_none(self, monkeypatch):
         from src.domains.runtime.engine import qa_verdict_dispatch_guard as g
         monkeypatch.setattr(g, "_qa_verdict_guard_total", None)
-        g._metrics_guard_inc("allow", "x")  # 不得抛
+        g._metrics_guard_inc("allow", "x")
 
     def test_evaluate_bumps_metric(self, monkeypatch):
         from src.domains.runtime.engine import qa_verdict_dispatch_guard as g
@@ -52,7 +44,7 @@ class TestQaVerdictGuardMetrics:
         monkeypatch.setattr(g, "_qa_verdict_guard_total", stub)
         monkeypatch.setattr(g, "latest_qa_verdict", lambda *a, **k: {})
         out = g.evaluate_coding_dispatch("gitcode:o/r", 1)
-        assert out["action"] == "allow"  # 判定不受埋点影响
+        assert out["action"] == "allow"
         assert stub.calls and stub.calls[0]["action"] == "allow"
 
 
@@ -95,7 +87,6 @@ class TestA2aFingerprintMetrics:
         from src.api import a2a_dispatch_idempotency as m
         stub = _StubCounter()
         monkeypatch.setattr(m, "_a2a_fingerprint_total", stub)
-        # 空键 → 早退 noop；find 包装层仍计 miss
         assert m.find_fingerprint_duplicate("", 1, "coding", "") == {}
         assert stub.calls[-1] == {"operation": "find", "outcome": "miss"}
         fp = m.compute_dispatch_fingerprint("o/r", 1, "coding", {"context": "c"})
@@ -113,12 +104,11 @@ class TestA2aFingerprintMetrics:
         def _boom():
             raise RuntimeError("db down")
         monkeypatch.setattr(m, "_rt_pair", _boom)
-        m.release_dispatch_fingerprint("gitcode:o/r", "a2afp:x")  # 不得抛
+        m.release_dispatch_fingerprint("gitcode:o/r", "a2afp:x")
         assert stub.calls[-1] == {"operation": "release", "outcome": "failed"}
 
 
 class TestA2aRoundMetrics:
-    """Issue #7178：同轮复用 / 取代计数可注册、可累加、未安装时 no-op。"""
 
     def test_install_and_bump(self):
         from prometheus_client import CollectorRegistry

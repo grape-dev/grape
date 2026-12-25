@@ -1,13 +1,3 @@
-"""authz_recover_owner：组织无 active owner 时的受控恢复（默认 dry-run）。
-
-用法：
-  python scripts/authz_recover_owner.py --org <org_id> --user <uid> --reason "..."
-  python scripts/authz_recover_owner.py --org <org_id> --user <uid> --reason "..." \
-      --apply --confirm <org_id> --operator <name>
-
-只允许「该 org 当前没有任何 active org-owner」时执行；正常组织拒绝。
-退出码：0=成功/可执行；2=已有 owner 拒绝；3=目标主体不可用；1=参数/执行错误。
-"""
 
 from __future__ import annotations
 
@@ -86,7 +76,7 @@ def main() -> int:
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(audit, ensure_ascii=False) + "\n")
-    except Exception as exc:  # noqa: BLE001 - 审计写失败必须让恢复失败可见
+    except Exception as exc:
         print(f"WARN: audit write failed: {exc}", file=sys.stderr)
     print(json.dumps({"applied": True, "change": change, "audit": audit}, ensure_ascii=False, indent=2))
     return 0

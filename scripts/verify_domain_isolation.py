@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""P5 域隔离验收（方案 §10 A1/A2/A3/A6/A12 的机器化检查）。
-
-检查项：
-  G2/A1  三库跨域视图数 = 0
-  G3/A2  账号授权只含本库（需要给 --account 传入 `域=账号`，未传则跳过并标注）
-  G4/A3  代码外域表引用 = 0（复用 scripts/foreign_table_refs.py，基线与实测都应为空）
-  A6     跨域写补偿队列：每域 pending < 100、dead = 0
-  A12    lib 写不经任意表：仅做静态提示（public 函数清单 + 视图/授权佐证）
-
-用法：
-  python3 scripts/verify_domain_isolation.py --host <rds> --user <u> --password <p> \
-      --account mgmt=grape_mgmt --account runtime=grape_runtime --account insight=grape_insight
-
-退出码：0 全部通过；1 有未通过项；2 环境/参数错误。
-"""
 from __future__ import annotations
 
 import argparse
@@ -35,7 +20,6 @@ def _connect(host, port, user, password):
 
 
 def _connect_dsn(url: str):
-    """mysql://user:pass@host:port/db → pymysql 连接。"""
     from urllib.parse import unquote, urlparse
 
     import pymysql
@@ -44,9 +28,6 @@ def _connect_dsn(url: str):
     return pymysql.connect(host=u.hostname, port=u.port or 3306, user=u.username,
                            password=unquote(u.password or ""), charset="utf8mb4",
                            connect_timeout=10,
-                           # read_timeout=120s：最大单表 tables 概览 + 视图定义全量拉取（P4 之后
-                           # 三库合计约 130 张基表），实测最慢一次 8s；120s 是 15 倍余量，
-                           # 用于区分「慢查询」与「连接被防火墙黑洞」（后者会一直挂到超时）。
                            read_timeout=120)
 
 
@@ -92,7 +73,6 @@ def check_code_refs() -> list[str]:
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
-    # 唯一权威 = configs/table_ownership.json（tsv 已并入并删除）
     owner = mod.load_owner_json(REPO / "configs" / "table_ownership.json")
     rows = mod.scan(REPO / "src", owner)
     base = mod.load_baseline(REPO / "docs" / "weekly-11" / "foreign-refs-allowlist.csv")
@@ -178,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             conn = _connect(args.host, args.port, args.user, args.password)
             conns = {d: conn for d in DBS}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         print(f"[FATAL] 连接失败：{exc}", file=sys.stderr)
         return 2
 
@@ -194,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
         for c in {id(v): v for v in conns.values()}.values():
             try:
                 c.close()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
     print("== A3 代码外域引用 ==")
     code_problems = check_code_refs()

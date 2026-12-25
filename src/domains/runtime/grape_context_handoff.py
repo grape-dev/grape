@@ -8,12 +8,7 @@ import time
 
 from src.kernel.config import log
 
-# The platform webhook inbox stores event_header as VARCHAR(128); keep the
-# management ingress copy and its log field within the same width.
 _EVENT_HEADER_MAX_CHARS = 128
-# Read-once cache for configured target bindings; target changes propagate within
-# this window while webhook bursts collapse to one management query per window.
-# <undecided: acceptable target-config propagation delay versus webhook query load>
 def _env_float(name: str, default: float) -> float:
     try:
         return max(0.0, float(os.environ.get(name, "") or default))
@@ -67,12 +62,6 @@ def _repo_configured(repo_key: str) -> bool:
 
 def deliver_webhook(repo_key: str, provider: str, event_header: str,
                     body: bytes, headers) -> None:
-    """Deliver a verified platform webhook to the management domain inbox.
-
-    The event process writes only this immutable raw delivery record through the
-    standard cross-domain write path; grape-context normalization and scheduling
-    state changes execute in the management process.
-    """
     if not _repo_configured(repo_key):
         return
     safe_event = str(event_header or "").replace("\r", " ").replace("\n", " ")

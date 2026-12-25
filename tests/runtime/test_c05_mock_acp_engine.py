@@ -1,20 +1,3 @@
-# -*- coding: utf-8 -*-
-"""C05/A1 终极验收 · mock ACP 引擎单测（L1 段，P0b）。
-
-验收命题: 「descriptor + 1 JSON 零改动接入第四个 ACP 引擎」——
-mock_acp_engine.py 是被测引擎本体（stdio NDJSON JSON-RPC），本套件锁其协议行为。
-管道口径与生产同构（hermes_acp.py Popen: 二进制 PIPE、write_line 收 bytes）:
-
-- T1 --version: 探活口径（probe.mode=cli_run 命令）退出 0 且有版本输出
-- T2 initialize: 返回 protocolVersion=1
-- T3 session/new: 返回 sessionId 非空
-- T4 session/prompt: 恰好 3 条 agent_message_chunk 文本 + PromptResponse{stopReason:"end_turn"}
-- T5 session/cancel: 有响应（非崩溃）
-- T6 descriptor mock-acp.json: L0 schema 合法（registry 载入）且 probe.command 指向本脚本
-- T7 --chaos: 注入一行非法 NDJSON 后仍收 PromptResponse（I2 失败注入钩子）
-
-运行期步 1-6（建设备/探活/派任务/页面）见 e2e 用例 C05，依赖验证副本，不在本套件。
-"""
 import json
 import subprocess
 import sys
@@ -27,11 +10,10 @@ _REPO = Path(__file__).resolve().parents[2]
 _MOCK = _REPO / "scripts" / "mock_acp_engine.py"
 
 sys.path.insert(0, str(_REPO))
-from src.domains.runtime.agents.acp_client import _ACPSimpleClient  # noqa: E402
+from src.domains.runtime.agents.acp_client import _ACPSimpleClient
 
 
 def _spawn(extra_args=()):
-    # 与生产同构: 二进制 PIPE（hermes_acp.py bufsize=0）
     return subprocess.Popen(
         [sys.executable, str(_MOCK), *extra_args],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -58,7 +40,7 @@ def _start_reader(client, proc, lines=None):
             try:
                 client.handle_line(s)
             except Exception:
-                pass  # 非法行/客户端守卫自有日志, 不杀 reader
+                pass
     t = threading.Thread(target=_reader, daemon=True)
     t.start()
     return t
@@ -98,8 +80,6 @@ class TestMockAcpeEngine:
             assert sess and sess.get("sessionId")
 
             client.set_prompt_req_id(client.next_id())
-            # 与生产同构（hermes_acp.py 发 prompt 前手工注册 pending——
-            # _handle_response 只对 _pending 中的 id 触发 prompt_done）
             prompt_evt = threading.Event()
             with client._lock:
                 client._pending[client._prompt_req_id] = prompt_evt
@@ -131,7 +111,7 @@ class TestMockAcpeEngine:
 
     def test_t6_descriptor_schema(self):
         from src.domains.runtime.engine.descriptor import get_registry
-        registry = get_registry()  # 默认 _DESCRIPTOR_DIR，含 mock-acp.json
+        registry = get_registry()
         d = registry.get("mock-acp")
         assert d, "registry 未载入 mock-acp"
         assert d["protocol"] == "acp"
@@ -140,7 +120,6 @@ class TestMockAcpeEngine:
         assert "mock_acp_engine.py" in " ".join(cmd), f"probe.command 应指向 mock 脚本: {cmd}"
 
     def test_t8_backend_dispatch_stream(self):
-        """薄子类经 executor.get_backend 分派（S1 契约面）+ stream_execute 全链事件流。"""
         from src.domains.runtime.agents.executor import get_backend
         backend = get_backend("mock-acp")
         assert callable(backend.acp_backend)
@@ -157,9 +136,6 @@ class TestMockAcpeEngine:
         assert "chunk 1/3" in done["text"], f"结果应为 mock 固定文本: {done['text']}"
 
     def test_t9_engines_meta_mounted_on_arch4p_mgmt(self):
-        """arch-4p 缺口守卫（E2E C05 步 3 实测发现）: /api/engines/meta 只挂单体
-        main.py，四进程 grape_server.py 未 mount → 前端 _ENGINE_META 恒空态。
-        本条锁 mgmt app 必须暴露该路由。"""
         from src.api.grape_server import app
         from tests.runtime.test_issue_596_p1p2p3_three_process_split import _app_paths
         paths = _app_paths(app)
@@ -167,7 +143,6 @@ class TestMockAcpeEngine:
             "arch-4p mgmt 未挂 /api/engines/meta（engines.router 缺席 grape_server）"
 
     def test_t7_chaos_emits_invalid_ndjson_then_recovers(self):
-        """I2 失败注入钩子: --chaos 在 chunk 前注入一行非法 NDJSON；服务不崩且仍回 PromptResponse。"""
         proc = _spawn(["--chaos"])
         client = _ACPSimpleClient(stdin=proc.stdin, stdout=proc.stdout, label="mock-chaos")
         lines: list[str] = []

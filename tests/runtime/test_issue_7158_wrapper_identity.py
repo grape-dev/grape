@@ -1,9 +1,3 @@
-"""Issue #7158：沙箱 wrapper 的执行身份自检。
-
-wrapper 由 worker 在任务启动时写入沙箱，跑的是 worker 那份代码。身份事件把
-「沙箱实际执行的是哪一份」交回平台：未上报 = 旧版 wrapper（发布未覆盖），
-指纹不一致 = `/tmp` 残留旧版或被替换。两种形态都必须能被平台判出。
-"""
 import json
 import os
 import subprocess
@@ -46,7 +40,6 @@ sys.stdout.write(json.dumps(
 sys.stdout.flush()
 '''
 
-# 7158 之前的 wrapper 形态：不发身份事件，prompt 拼在 argv 尾部。
 OLD_WRAPPER = r'''#!/usr/bin/env python3
 import os
 import sys
@@ -109,7 +102,6 @@ class TestDigestAgreement:
                 == expected_identity("x", crlf, crlf)["wrapper_digest"])
 
     def test_sandbox_reported_identity_matches_code_tree(self, tmp_path):
-        """沙箱执行的就是写入的那份时零误报——重启后仍不能凭空报错。"""
         proc, events = _run_wrapper(OPENCODE_WRAPPER, tmp_path, COMMON)
         assert proc.returncode == 0, proc.stderr
         reported = _identity(events)
@@ -123,7 +115,6 @@ class TestDigestAgreement:
         assert reported["common_digest"] == expected["common_digest"]
 
     def test_stale_common_module_is_detected(self, tmp_path):
-        """`/tmp/_ndjson_common.py` 残留旧版（旧版 run_once 无 stdin_text）。"""
         stale = tmp_path / "stale_common.py"
         text = COMMON.read_text(encoding="utf-8")
         stale.write_text(text.replace("stdin_text: str | None = None", ""),
@@ -138,7 +129,6 @@ class TestDigestAgreement:
         assert "common_digest" in problem, (problem, proc.stderr)
 
     def test_old_wrapper_reports_no_identity(self, tmp_path):
-        """旧版 wrapper 不认识身份协议：平台按「未上报」判发布未覆盖。"""
         legacy = tmp_path / "opencode_wrapper.py"
         legacy.write_text(OLD_WRAPPER, encoding="utf-8")
         proc, events = _run_wrapper(legacy, tmp_path, COMMON)
@@ -150,7 +140,6 @@ class TestDigestAgreement:
 
 class TestProtocolAgreement:
     def test_sandbox_and_platform_share_event_name(self):
-        """常量跨进程边界——一侧改名另一侧就静默失效，这里钉住。"""
         import importlib
         sys.path.insert(0, str(WRAPPERS))
         try:
@@ -160,10 +149,6 @@ class TestProtocolAgreement:
         assert common.IDENTITY_EVENT == wrapper_identity.IDENTITY_EVENT
 
     def test_digest_agrees_across_chains(self, tmp_path):
-        """两链对同一正文必须产出等值指纹（宽度/归一化任一分叉都会失败）。
-
-        平台侧按正文算、沙箱侧按落盘文件算，两侧是各自自包含的实现。指纹宽度或
-        换行归一一旦分叉，沙箱上报与代码树期望必然不等，所有引擎身份比对全部误报。"""
         import importlib
         sys.path.insert(0, str(WRAPPERS))
         try:
@@ -179,7 +164,6 @@ class TestProtocolAgreement:
         assert wrapper_identity.DIGEST_WIDTH == common.DIGEST_WIDTH
 
     def test_every_ndjson_wrapper_emits_identity(self):
-        """新增 wrapper 家族成员必须发身份事件，否则该引擎的启动自检失效。"""
         wrappers = [p for p in WRAPPERS.glob("*_wrapper.py") if p.name != "acp_wrapper.py"]
         assert wrappers, "no ndjson-common wrappers found"
         for path in wrappers:

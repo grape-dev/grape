@@ -1,22 +1,3 @@
-"""Issue #4162 切片⑦：读失败 sentinel 的全部消费点可区分（QA P2-2）。
-
-QA 复审（PR #2081 note_id=203285990）判定：`{"__read_error__": []}` 只被
-`get_issue_detail` / `get_issue_events` 识别，`issues list`(2667)、`issues_pipeline`(2930)、
-`tasks.py:580`、`event_archive.py:215`、`_issue_title_map`(423) 仍把读失败当普通空分组
-→ 列表卡片静默 0 事件、pipeline 可能 404、任务详情与档案上下文同样失真。
-
-修法（QA 任选其一之「补齐全消费点」）：读失败从「键名约定」改为显式属性
-`IssueEventGroups.read_failed`（dict 子类，既有 `.get()`/遍历消费点零改动），
-五个消费点全部显式消费该标记：
-
-- Seam 1 `GET /api/issues/{owner}/{repo}`（issues_list）：卡片带 `events_read_error`
-- Seam 2 `GET /api/issues/{owner}/{repo}/{number}/pipeline`（issues_pipeline）：
-  读失败不得伪装成 404，返回带 `events_read_error` 的 pipeline
-- Seam 3 `GET /api/tasks/current`（tasks_current）：task 带 `events_read_error`
-- 单元 seam：`_issue_title_map` 与 `event_archive.build_issue_context` 读失败须留痕
-  （日志可区分），不得静默当「无事件」
-- 单元 seam：`_group_read_failed` 对 dict 子类/普通 dict 的判据
-"""
 import os
 import sys
 import uuid
@@ -118,7 +99,6 @@ def _insert_event(issue_id, status="completed", entity_type=""):
 
 
 def _failed_groups(issues_mod, **kw):
-    """构造读失败返回值（显式属性，不再靠 magic key）。"""
     return issues_mod.IssueEventGroups(kw, read_failed=True)
 
 
@@ -145,7 +125,7 @@ class TestGroupReadFailedContract:
         import src.domains.runtime.routes.issues as issues_mod
         g = issues_mod.IssueEventGroups({"42": []}, read_failed=True)
         assert issues_mod._group_read_failed(g) is True
-        assert g.get("42") == []          # 仍是 dict：既有消费点零改动
+        assert g.get("42") == []
         assert list(g.items()) == [("42", [])]
 
     def test_plain_dict_is_not_read_failed(self):
@@ -181,7 +161,6 @@ class TestIssuesListCards:
     def test_success_has_no_marker(self, monkeypatch):
         _insert_issue_card("41")
         _insert_event("#41")
-        # mode=time 换缓存 key：列表接口带 5s 结果缓存，避免复用上一个用例的响应
         r = client.get(LIST_URL, params={"mode": "time"}, headers=_headers)
         assert r.status_code == 200
         cards = r.json()["issues"]
@@ -287,7 +266,6 @@ class TestSilentConsumersNowLoud:
                    for rec in caplog.records), "档案上下文不得把读失败静默当无事件"
 
 class TestDocsDescribeReadErrorContract:
-    """文档必须写明三处出口的可区分标识（否则调用方无从判定）。"""
 
     def _read(self, name):
         from pathlib import Path

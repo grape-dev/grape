@@ -1,16 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #544 L4 fallback (removed) + broken-chain issue comment — tests.
-
-Since 20261130 the "dispatch sre for any merged PR with no route" fallback is
-gone: an unmatched merge event now lands in event_skipped(issue_done). Repos
-that want deploy-after-merge must configure sre in their PR / repo subscription.
-
-T1 merged PR with no route (no linked Issue/stage, no subscription) -> no sre
-   dispatch, a skipped row is recorded;
-T2 sre agent disabled -> likewise no dispatch;
-T3 retries exhausted (broken chain) -> visible comment on the linked Issue;
-T4 pseudo issue (#pr_...) -> no Issue comment.
-"""
 import json
 
 import pytest
@@ -31,7 +18,6 @@ def _clean():
 
 
 def _seed_repo(with_sre_disabled=False):
-    """managed_repos + 含 sre 节点的场景；不建 issue_state（无关联 Issue/stage）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -97,7 +83,6 @@ class TestMergeSREDefault:
         mod._reset_registry()
 
     def test_T1_merged_no_route_skips(self, monkeypatch):
-        """Merged PR with no route -> no sre dispatch, event_skipped instead (#544 L4 removed)."""
         _seed_repo()
         _run(monkeypatch)
         assert not _sre_events(), "L4 fallback removed: no sre dispatch for an unmatched merge"
@@ -108,7 +93,6 @@ class TestMergeSREDefault:
         assert skipped, "an unmatched merge event must leave an event_skipped row"
 
     def test_T2_sre_disabled_skips(self, monkeypatch):
-        """sre 被禁用 → 不默认派发，留 skipped 记录。"""
         _seed_repo(with_sre_disabled=True)
         _run(monkeypatch)
         assert not _sre_events(), "sre 禁用时不应默认派发"
@@ -116,11 +100,9 @@ class TestMergeSREDefault:
             skipped = db.cursor().execute(
                 "SELECT reason FROM event_skipped WHERE repo_key=? "
                 "AND event_type='pull_request_merged'", (_REPO,)).fetchall()
-        # sre 禁用 → 不默认派发：skipped 记录存在（issue_done=PR 事件无路由的既有语义）
         assert skipped, skipped
 
     def test_T3_exhausted_retry_posts_issue_comment(self, monkeypatch):
-        """重试耗尽（断链收口）→ 向关联 Issue 发提示评论。"""
         import src.domains.runtime.pr_merged_sre_retry as mod
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.pipeline.event_pipeline as ep
@@ -152,7 +134,6 @@ class TestMergeSREDefault:
         assert "断链" in body or "自动重试" in body, body
 
     def test_T4_pseudo_issue_no_comment(self, monkeypatch):
-        """伪 issue（#pr_...）→ 不发 Issue 评论。"""
         import src.domains.runtime.pr_merged_sre_retry as mod
         import src.domains.runtime.engine.engine_select as es
         import src.domains.runtime.pipeline.event_pipeline as ep

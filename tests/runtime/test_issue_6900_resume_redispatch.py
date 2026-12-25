@@ -1,13 +1,3 @@
-"""Issue #6900：resume 续办派发复用统一 A2A 派发解析（与 events 重派同源）。
-
-覆盖：
-1. verified=False（回退公开基址）→ 短路不发 POST、不写 stage、状态回滚原终态、422 结构化 detail。
-2. verified=True 且派发 ok → 状态 processing、stage 在派发成功后推进。
-3. 上游 4xx → 422 + ERROR + 计数；上游 5xx / 传输异常 → 502 + 计数；失败均回滚。
-4. `issue_resume_redispatch_failed_total{status,source}` 计数自增。
-5. 双入口一致性：resume 与 events `_redispatch_a2a_event` 同用 resolve_a2a_dispatch_target +
-   dispatch_a2a，verified=False 时两入口均不发 POST。
-"""
 import asyncio
 import os
 import sys
@@ -113,7 +103,6 @@ def _clean_between():
 
 class TestResumeRedispatch:
     def test_fallback_short_circuits_without_post(self):
-        """回退公开基址不可派发：不发 POST、不写 stage、回滚原终态、422 detail 四字段。"""
         from src.api import a2a_dispatch as a2ad
         _mk_issue("cancelled", "user_cancelled")
         before = _issue_row()
@@ -138,7 +127,6 @@ class TestResumeRedispatch:
         assert after == before, f"terminal row not rolled back: {after} != {before}"
 
     def test_verified_base_dispatches_and_advances_stage(self):
-        """可用基址：取消 Issue 续办派发成功 → processing + stage 在派发后推进。"""
         from src.api import a2a_dispatch as a2ad
         _mk_issue("cancelled", "user_cancelled")
         _mk_event_completed()
@@ -158,7 +146,6 @@ class TestResumeRedispatch:
         assert _issue_row()[0] == "processing"
 
     def test_upstream_4xx_rolls_back_and_counts(self):
-        """上游 4xx → 422、ERROR 计数、回滚。"""
         from src.api import a2a_dispatch as a2ad
         from src.domains.runtime.routes import issues as issues_rt
         _mk_issue("failed", "no_active_nodes")
@@ -186,7 +173,6 @@ class TestResumeRedispatch:
         counter.labels.return_value.inc.assert_called_once()
 
     def test_upstream_5xx_maps_502_and_counts(self):
-        """上游 5xx → 502、计数、回滚。"""
         from src.api import a2a_dispatch as a2ad
         from src.domains.runtime.routes import issues as issues_rt
         _mk_issue("failed", "no_active_nodes")
@@ -210,7 +196,6 @@ class TestResumeRedispatch:
         counter.labels.assert_called_once_with(status="502", source="runtime_server_url_fallback")
 
     def test_transport_error_maps_502_and_counts(self):
-        """传输异常 → 502、计数、回滚（无上游状态码）。"""
         from src.api import a2a_dispatch as a2ad
         from src.domains.runtime.routes import issues as issues_rt
         _mk_issue("cancelled", "user_cancelled")
@@ -236,8 +221,6 @@ class TestResumeRedispatch:
 
 class TestDualEntryConsistency:
     def test_both_entries_share_resolver_and_short_circuit(self):
-        """双入口一致性：resume 与 events 重派同用 resolve_a2a_dispatch_target，
-        verified=False 时均不调 dispatch_a2a、均 422。"""
         from src.api import a2a_dispatch as a2ad
         from src.domains.runtime.routes.events import _redispatch_a2a_event
         _mk_issue("cancelled", "user_cancelled")

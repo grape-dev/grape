@@ -1,8 +1,3 @@
-"""需求中心雷达「is_running」口径测试（local-engine-busy-slots-zombie-fix-design.md §8）。
-
-对齐流水线点亮语义：只有任务真正认领执行（status='running'）才算进行中；
-queued（排队未认领）/ dispatched（历史 pull 中间态）不算，避免雷达比流水线先亮。
-"""
 import pytest
 
 from src.kernel.session_manager import db, db_lock
@@ -39,7 +34,6 @@ def _fixture():
 
 class TestIssueIsRunning:
     def test_queued_only_not_running(self):
-        """排队未认领（#256 当时状态）：is_running=False。"""
         _seed_task("t_ir_q", "#1", "queued")
         assert ic._batch_running_agent_tasks([(RK, "#1")]) == set()
 
@@ -48,7 +42,6 @@ class TestIssueIsRunning:
         assert ic._batch_running_agent_tasks([(RK, "#1")]) == {(RK, "#1")}
 
     def test_dispatched_not_running(self):
-        """dispatched（历史 pull 中间态）不作为进行中。"""
         _seed_task("t_ir_d", "#3", "dispatched")
         assert ic._batch_running_agent_tasks([(RK, "#3")]) == set()
 

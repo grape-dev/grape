@@ -1,9 +1,3 @@
-"""Issue #5469: sweeper dead-runtime 判据补重启护栏、二次心跳证据与批量熔断。
-
-回归背景：控制面抖动/重启窗口内，任务级 sweeper 仅凭一次 `agent_runtimes.status='online'`
-快照就批量把在途任务置 failed（同秒 32 条、横跨 14 台 runtime）。本文件钉住修复后的边界：
-护栏窗口不判死、二次复核取证、批量离线熔断、真实离线可读回收、queued/长超时兜底保留。
-"""
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -139,8 +133,6 @@ def test_batch_offline_alerts_and_still_recycles_confirmed(caplog):
 
 
 def test_batch_flap_recent_heartbeats_not_killed(caplog):
-    # 控制面抖动：首轮快照多台显示 offline，但 last_seen 仍新鲜 → 二次复核不确认，
-    # 整批保持非终态转下轮，且不触发批量告警（Issue #5469 原始 32 任务同秒场景）。
     caplog.set_level(logging.ERROR, logger="devops-bot")
     for i, rid in enumerate((95480, 95481, 95482)):
         _mk_runtime(rid, "offline", _iso(minutes_ago=1))

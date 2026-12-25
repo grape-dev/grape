@@ -1,11 +1,3 @@
-"""OAuth 刷新退避 + 刷新后被上游拒绝的收口 S1–S4（评审补强④）。
-
-问题：refresh 成功但上游仍 401 时，既不落 status=4 也不退避；
-GitHub 每次刷新都会轮换 refresh_token → 逐请求刷新 = 风暴式轮换。
-口径：
-  · 60s 内重复要求刷新 → 跳过网络调用，返回当前 access_token（不轮换）
-  · 刷新成功但重试仍 401 → 身份打 status=4（引导重新授权）
-"""
 from __future__ import annotations
 
 import time

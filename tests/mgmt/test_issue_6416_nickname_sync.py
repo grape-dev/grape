@@ -1,16 +1,3 @@
-"""Issue #6416 回归：登录回流同步展示昵称 + 手动覆盖语义。
-
-覆盖（Spec Acceptance 的 DB 判据）：
-- ① external_name 与当前昵称不同 → 更新 nickname 并留 audit(nickname_sync)；
-- ② 同值 → 不写库（返回 False、不产生昵称同步审计行）；
-- ③ external_name 为空 → 跳过，既有昵称不被清空；
-- ④ nickname_override=1 → 跳过自动同步（手动编辑优先）；
-- ⑤ update_profile 显式提交昵称置 override=1、空串复位 0，仅头像更新不触碰标记；
-- ⑥ nickname_override 迁移可重复执行且列在位。
-
-链路走真实测试库；账号与迁移装配沿用
-tests/mgmt/test_issue_4342_profile_idempotent_save.py 的模式。
-"""
 import uuid
 
 from src.domains.mgmt.auth import grape_account_db

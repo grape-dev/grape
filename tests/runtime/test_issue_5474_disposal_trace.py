@@ -1,14 +1,3 @@
-"""Issue #5474：派发失败段处置动作留痕与失败→成功归因。
-
-覆盖 Spec 验收：
-- 处置轨迹含 action_type / trigger(auto|manual) / actor / occurred_at / 处置前后
-  baseline 与 HEAD；
-- 轨迹与失败 attempt（failed_event_seq）及本次/后续成功 attempt（task_id/event_seq）
-  可关联；
-- 自愈（baseline 对齐 / fast-forward）自动写 runtime_disposal；
-- 人工工作区重置写 manual runtime_disposal；
-- 复用既有 trace 折叠：cleanup 收敛段与迁移清扫排除 runtime_disposal。
-"""
 import os
 import subprocess
 
@@ -26,7 +15,6 @@ def _git(args, cwd):
     return subprocess.run(["git", "-C", cwd] + args, capture_output=True, text=True)
 
 
-# ===================== 纯函数：detail 字段口径 =====================
 
 class TestDisposalPayload:
     def test_fields_cover_acceptance_contract(self):
@@ -82,7 +70,6 @@ class TestRecordDisposalTimeline:
         assert payload["event_seq"] == 10 and payload["failed_event_seq"] == 9
 
 
-# ===================== 复用既有 trace 折叠/清扫 =====================
 
 def test_cleanup_timeline_types_include_disposal():
     assert "runtime_disposal" in cleanup._TIMELINE_EVENT_TYPES
@@ -92,7 +79,6 @@ def test_migration_status_sweep_excludes_disposal():
     assert "runtime_disposal" in migrations_ddl.UPDATE_EVENTS__MIGRATE_EVENT_STATUS_PENDING
 
 
-# ===================== 自愈自动处置留痕（真实 git 工位） =====================
 
 @pytest.fixture
 def git_src(tmp_path):

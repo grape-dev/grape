@@ -1,4 +1,3 @@
-"""Authz unit tests execute as the mgmt process; non-mgmt paths override this."""
 
 import pytest
 

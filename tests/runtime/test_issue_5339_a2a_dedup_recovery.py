@@ -1,11 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5339：A2A 同 issue+agent 活跃去重的可读原因与可执行恢复建议。
-
-覆盖验收：
-- 409 冲突响应含可读 message、机器可读 dedup_reason_code 与 suggested_actions；
-- message/reason/suggested_actions 同步进 detail，兼容仅解析 detail 的存量 CLI；
-- 至少一条恢复建议（queue=true）可执行，按建议调用返回 skipped=queued。
-"""
 import json
 
 from src.kernel.session_manager import db, db_lock
@@ -65,7 +57,6 @@ class TestActiveDedupRecovery5339(A2AGuardTestBase):
         assert data["message"], "409 必须有可读 message"
         assert str(holder_seq) in data["message"]
         assert data["dedup_reason_code"] == "duplicate_active_event"
-        # 存量 CLI 只读 detail.message：服务端必须镜像，避免回落到 request failed。
         assert data["detail"]["message"] == data["message"]
         assert data["detail"]["reason_code"] == data["reason_code"]
         actions = data["suggested_actions"]
@@ -82,7 +73,6 @@ class TestActiveDedupRecovery5339(A2AGuardTestBase):
         conflict = client.post("/api/a2a", json=self._body()).json()
         queue_action = next(
             a for a in conflict["suggested_actions"] if a["action"] == "queue")
-        # 按建议调用：params 原样并入请求体。
         resp = client.post("/api/a2a", json=self._body(**queue_action["params"]))
         assert resp.status_code == 200, resp.text
         data = resp.json()

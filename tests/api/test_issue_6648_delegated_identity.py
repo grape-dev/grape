@@ -1,13 +1,3 @@
-"""Issue #6648：代执行打标/设负责人必须绑定机器人身份，禁止串号到成员账号。
-
-缺陷：平台 agent 解析机器人凭据偶发失败（缓存过期/轮换窗口/解析链路抖动）时，
-凭据层跨身份回退到成员个人 token，打标/指派写回被记录成成员账号。本用例锁定：
-
-- 代执行解析（``identity="bot"``）机器人不可用时失败关闭，不再回退到成员 token；
-- 代执行解析在连续多次调用 / 凭据轮换后恒返回机器人身份；
-- 打标与设负责人两条写回路径都按 ``identity="bot"`` 取凭据；
-- 写回前身份守卫拒绝 ``user`` 来源的凭据，并且不触达上游写请求。
-"""
 from __future__ import annotations
 
 import pytest
@@ -22,7 +12,6 @@ _AGENT = {"auth_type": "session_token", "id": 7, "username": "bob",
 
 
 def _wire_resolver(monkeypatch, bot_token):
-    """接好 ``_repo_token`` 的机器人/用户两条解析，bot_token 为可调用（模拟缓存/轮换）。"""
     monkeypatch.setattr(api, "_repo_token_identity",
                         lambda provider, owner, repo: (
                             owner, f"{provider}:{owner}/{repo}", f"{provider}:{owner}/{repo}"))
@@ -53,16 +42,11 @@ def test_delegated_write_fails_closed_when_bot_unavailable(monkeypatch):
 
 
 def test_non_delegated_resolution_still_falls_back_to_user(monkeypatch):
-    """非代执行路径（读/普通写）的既有 user 回退不受影响（零回归）。"""
     _wire_resolver(monkeypatch, lambda: "")
     assert api._repo_token("acme", "demo", _AGENT, _P) == "USER_PAT"
 
 
 def test_delegated_write_never_uses_execution_chain_fallback(monkeypatch):
-    """路径 B：回帖身份链为空时执行链 ``mod.bot_token(rk)`` 会落到归属者 PAT。
-
-    ``identity="bot"`` 必须失败关闭，绝不能拿该 PAT 以成员账号写回。
-    """
     _wire_resolver(monkeypatch, lambda: "")
     monkeypatch.setattr(api._provider_module(_P), "bot_token", lambda rk: "HOST_PAT")
     with pytest.raises(HTTPException) as exc:
@@ -74,13 +58,13 @@ def test_delegated_write_never_uses_execution_chain_fallback(monkeypatch):
 def test_delegated_write_binds_bot_across_rotation_and_expiry(monkeypatch):
     state = {"bot": "BOT-1"}
     _wire_resolver(monkeypatch, lambda: state["bot"])
-    for _ in range(5):  # 连续多次代执行：身份稳定
+    for _ in range(5):
         tok = api._repo_token("acme", "demo", _AGENT, _P, identity="bot")
         assert tok == "BOT-1"
         assert tok.source == "bot"
-    state["bot"] = "BOT-2"  # 凭据轮换后取到新凭据
+    state["bot"] = "BOT-2"
     assert api._repo_token("acme", "demo", _AGENT, _P, identity="bot") == "BOT-2"
-    state["bot"] = ""  # 过期/轮换窗口：失败关闭，不写成员账号
+    state["bot"] = ""
     with pytest.raises(HTTPException) as exc:
         api._repo_token("acme", "demo", _AGENT, _P, identity="bot")
     assert exc.value.status_code == 424

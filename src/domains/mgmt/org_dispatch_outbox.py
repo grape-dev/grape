@@ -1,8 +1,3 @@
-"""组织下派子任务终态评论 outbox（投递/退避/dead-letter，与状态机解耦）。
-
-A8 整改：从 ``org_dispatch.py`` 拆出；本模块只依赖 DB + VCS 通知，不反向依赖
-状态机，避免调整通知策略时改动收口核心。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -20,7 +15,6 @@ TARGET_TERMINAL_LABELS = {
     "cancelled": "已取消",
 }
 def _target_comment_body(row: dict) -> str:
-    """组织 Issue 上的单目标终态评论正文（短、带链接、可幂等识别）。"""
     repo_key = str(row.get("repo_key") or "")
     status = str(row.get("target_status") or "")
     label = TARGET_TERMINAL_LABELS.get(status, status or "-")
@@ -52,7 +46,6 @@ def _target_comment_body(row: dict) -> str:
     elif int(row.get("pr_number") or 0):
         lines.append(f"- PR：#{int(row.get('pr_number') or 0)}")
     err = str(row.get("error") or "").strip()
-    # target.error 只带稳定码；组织 Issue 评论是中文正文，这里映射回可读文案。
     if err.startswith("sre_failed:"):
         err = f"SRE 节点状态 {err.split(':', 1)[1]}，不影响父需求收口"
     if err:
@@ -86,23 +79,12 @@ def _shift_db_time(value: str, **kw) -> str:
         base = datetime.now()
     return (base - timedelta(**kw)).strftime("%Y-%m-%d %H:%M:%S")
 
-# ---------------------------------------------------------------------------
-# 子任务终态评论 worker（outbox）
-# ---------------------------------------------------------------------------
 
-# B2 数值依据（明确业务要求）：终态通知是「低延迟、可重试、不阻断收口」的
-# 投影。5s 轮询保证正常平台 1 个周期内可见；6 次覆盖短期 429/网络抖动；退避
-# 30s 起、600s 封顶，避免持续故障时把平台评论接口打满。运维可分别用
-# ORG_DISPATCH_COMMENT_INTERVAL / _MAX_ATTEMPTS 覆盖。
 COMMENT_OUTBOX_MAX_ATTEMPTS = _env_int("ORG_DISPATCH_COMMENT_MAX_ATTEMPTS", 6)
 COMMENT_OUTBOX_INTERVAL_SECONDS = _env_int("ORG_DISPATCH_COMMENT_INTERVAL", 5)
 COMMENT_OUTBOX_BACKOFF_BASE_SECONDS = _env_int("ORG_DISPATCH_COMMENT_BACKOFF_BASE", 30)
 COMMENT_OUTBOX_BACKOFF_MAX_SECONDS = _env_int("ORG_DISPATCH_COMMENT_BACKOFF_MAX", 600)
-# B2：sending 超过 15min 视为进程中断；大于 5min 收口重抢窗口，避免与仍在
-# 发送的批次互相抢行。15min 是明确业务要求，具体 P99 待 A13 指标实测后校准。
 COMMENT_OUTBOX_STUCK_MINUTES = _env_int("ORG_DISPATCH_COMMENT_STUCK_MINUTES", 15)
-# B2 数值依据（明确业务要求）：单轮 20 条限制突发流量；积压由后续轮次自然
-# 消化，避免一次 drain 长时间占用 Mgmt 线程/平台限流。
 COMMENT_OUTBOX_BATCH_LIMIT = _env_int("ORG_DISPATCH_COMMENT_BATCH", 20)
 
 
@@ -130,14 +112,7 @@ def _mark_outbox(row: dict, status: str, *, error: str = "",
 
 
 def drain_comment_outbox(limit: int | None = None) -> int:
-    """发送 pending/失败到点的目标终态评论；返回本轮发送成功数。
-
-    评论是组织 Issue 上的通知投影，不是收口判据：没有 token / 平台失败只重试
-    或进 dead-letter，绝不影响 dispatch/target/组织 Issue 状态。
-    """
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    # next_at 是应用写入的 UTC，用 now(UTC) 比较；updated_at 由 DB 的
-    # datetime('now') 写入（MySQL 为服务器本地时区），stuck 判断必须用 DB 时间。
     limit = COMMENT_OUTBOX_BATCH_LIMIT if limit is None else max(1, int(limit))
     stuck_before = ""
     claimed: list[dict] = []
@@ -158,9 +133,6 @@ def drain_comment_outbox(limit: int | None = None) -> int:
         _cols = [d[0] for d in (c.description or [])]
         for r in (c.fetchall() or []):
             row = dict(zip(_cols, r))
-            # CAS 旧状态：只允许「pending / 失败到点 / sending 已超时」抢占。
-            # 不能只写 status IN (...)，否则两个进程同时 SELECT 到同一 pending 后
-            # 先后 UPDATE 都会 rowcount=1，造成重复发评论。
             c.execute(
                 "UPDATE grape_t_org_dispatch_comment_outbox "
                 "SET status='sending', attempts=attempts+1, updated_at=datetime('now') "
@@ -233,7 +205,6 @@ def drain_comment_outbox(limit: int | None = None) -> int:
 
 
 async def org_dispatch_comment_loop() -> None:
-    """Mgmt 进程内评论 outbox 循环（与 sweeper 解耦，低延迟重试）。"""
     log.info(f"Org dispatch comment outbox started (interval={COMMENT_OUTBOX_INTERVAL_SECONDS}s)")
     while True:
         await asyncio.sleep(COMMENT_OUTBOX_INTERVAL_SECONDS)

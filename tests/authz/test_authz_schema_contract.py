@@ -1,4 +1,3 @@
-"""authz 库结构契约：关键列必须在，无效列必须不在。"""
 
 import pytest
 
@@ -31,7 +30,6 @@ def test_capability_has_narrowing_metadata(auth_db):
 
 
 def test_subject_has_no_validity_window(auth_db):
-    """M13：凭据有效期归认证侧，subject 不得再存 valid_until。"""
     cols = _columns(auth_db, "grape_t_auth_subject")
     assert "valid_until" not in cols
     for name in ("kind", "external_ref", "accountable", "origin"):
@@ -39,7 +37,6 @@ def test_subject_has_no_validity_window(auth_db):
 
 
 def test_bundle_has_no_scope_type(auth_db):
-    """M8：包不带 scope，scope 只在绑定上。"""
     cols = _columns(auth_db, "grape_t_auth_bundle")
     assert "scope_type" not in cols
     assert {"selector", "version", "org_id"} <= cols

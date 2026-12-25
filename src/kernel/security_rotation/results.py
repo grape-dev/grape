@@ -1,4 +1,3 @@
-"""security_rotation.results — split module (facade: src.kernel.security_rotation)."""
 from __future__ import annotations
 
 from datetime import datetime

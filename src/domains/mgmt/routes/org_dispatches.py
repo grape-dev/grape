@@ -1,4 +1,3 @@
-"""Organization demand cross-repo dispatch APIs (Issue #2112)."""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
@@ -36,13 +35,9 @@ class CreateDispatchBody(BaseModel):
     title: str = ""
     description: str = ""
     scene_id: str = ""
-    # 每个 target 的场景推荐（repo_key -> scene_id）；批次级 scene_id 仅作兼容兜底。
     target_scenes: dict[str, str] = Field(default_factory=dict)
-    # AI 选择理由（repo_key -> reason），落 plan_json 供审计。
     scene_reasons: dict[str, str] = Field(default_factory=dict)
-    # Issue #2251：完成判定口径 issue_done（默认）/ pr_merged / task_terminal
     done_when: str = "issue_done"
-    # LoopForge 式 join：qa_all_success（默认）/ all_success / none_failed_min_one_success / all_terminal
     join_policy: str = "qa_all_success"
 
 
@@ -75,11 +70,6 @@ async def create(org_id: str, body: CreateDispatchBody,
             summary="Read linked repository scene catalog for dispatch")
 def scene_catalog(org_id: str, repo_key: str = "", include: str = "",
                   user: dict = Depends(require_org_api_user)):
-    """组织下派前的场景目录：只返回关联仓库的场景元数据，不返回敏感配置。
-
-    ``repo_key`` 为空返回全部关联仓库（排除组织自动仓库）；``include=executable``
-    额外返回每个场景的可执行性预检查结果。
-    """
     _require_team_org(org_id)
     _require_member(user["id"], org_id)
     if include not in ("", "executable"):
@@ -131,8 +121,6 @@ def context(org_id: str, dispatch_id: str,
             403, "ORG_DISPATCH_FORBIDDEN",
             "Dispatch context is not visible to this organization",
         )
-    # 既有端点保持 200：快照缺失由 degraded/warnings 表达，既有 CLI/集成以
-    # 非 2xx 判失败，改成 410 会把「空上下文降级继续」变成整链报错。
     return bundle
 
 

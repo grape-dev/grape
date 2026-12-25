@@ -1,24 +1,13 @@
 #!/usr/bin/env python3
-"""PR 评论拉链（gallop+倒序收集）性能压测——QA 12:37 待决策 #1（A3/A4）。
-
-口径（QA 报告原文）：
-- 场景：800 条评论的 PR（8 页×100），单次 GET /pulls/{n}/comments?order=desc
-- 上游调用次数：gallop 探测（1,2,4,8）+ 二分收窄（约 3 次）+ 倒序收集（8 页）≈ 12-15 次
-- 门槛：50 tps / <200ms（服务端侧总预算）
-- 方法：模拟上游（可配延迟），经 FastAPI TestClient 直打端点，测端到端时延与有效吞吐
-
-本压测跑在本地（无真实上游），上游延迟以典型 GitCode API 实测 p50 ≈ 60ms、p95 ≈ 150ms
-两档模拟（QA 报告的串行调用模型），测量代理层新增开销与端到端时延。
-"""
 import json, os, statistics, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-UPSTREAM_DELAY = float(os.environ.get("PROBE_UPSTREAM_DELAY", "0"))  # 秒/次上游调用
+UPSTREAM_DELAY = float(os.environ.get("PROBE_UPSTREAM_DELAY", "0"))
 
-FAKE_COMMENTS_TOTAL = int(os.environ.get("PROBE_COMMENTS", "800"))  # 800 条（QA 口径）
+FAKE_COMMENTS_TOTAL = int(os.environ.get("PROBE_COMMENTS", "800"))
 PER_PAGE = 100
-CALLS = {"n": 0}  # 上游调用计数
+CALLS = {"n": 0}
 
 
 def _fake_page(page_no):
@@ -38,12 +27,10 @@ def main():
     import src.api.git_repo_api as gra
 
     client = TestClient(app)
-    # git-repo 通道只认会话级临时 token（测试同款 override 形态）
     app.dependency_overrides[gra.get_current_user_or_api_key] = lambda: {
         "id": 1, "username": "perf_probe", "auth_type": "session_token",
         "token_type": "session_token", "repo_key": "gitcode:o/r"}
 
-    # 拦截上游：_fetch_pull_comments 内部全部 _vcs_req → _fake_page
     def fake_vcs_req(p, method, url, token, *a, **k):
         page = 1
         try:
@@ -61,12 +48,11 @@ def main():
     m2 = mock.patch.object(gra, "_repo_token", side_effect=lambda *a, **k: "tok_perf_probe")
     m2.start(); monkey_targets.append(m2)
 
-    # 预热 1 次（连接/路由缓存）
     r = client.get("/api/git-repo/o/r/pulls/1/comments")
     assert r.status_code == 200, r.text
 
     lat = []
-    N = 50 if not UPSTREAM_DELAY else 20  # 延迟模拟档降轮次（总时长预算）
+    N = 50 if not UPSTREAM_DELAY else 20
     for i in range(N):
         CALLS["n"] = 0
         t0 = time.perf_counter()
@@ -74,7 +60,7 @@ def main():
         dt = (time.perf_counter() - t0) * 1000
         assert r.status_code == 200
         body = r.json()
-        assert isinstance(body, list) and len(body) == 20, len(body)  # 默认窗口第一页=最新20条
+        assert isinstance(body, list) and len(body) == 20, len(body)
         lat.append(dt)
 
     lat.sort()
@@ -95,7 +81,6 @@ def main():
         "gate": {"tps_ge_50": tps >= 50, "p50_lt_200ms": p50 < 200},
     }, ensure_ascii=False, indent=2))
 
-    # 判定（QA 口径）：本地零延迟档 p50<200ms 且 tps≥50；延迟档记录供参考
     ok = (tps >= 50 and p50 < 200) if not UPSTREAM_DELAY else True
     sys.exit(0 if ok else 1)
 

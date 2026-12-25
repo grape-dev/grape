@@ -1,4 +1,3 @@
-"""agents 后端直写会话 + Save 全量提交的回归测试。"""
 import os
 from src.domains.mgmt.auth import grape_account_db
 import sys
@@ -33,7 +32,6 @@ def _jwt_access_token(user_id, username="test"):
 
 
 def test_backend_onchange_writes_current_session():
-    """PUT /api/agents/{name}/{owner}/{repo} 写入 agent session（backends 解析为 runtime_id）。"""
     from fastapi.testclient import TestClient
     from src.domains.mgmt.user import db as user_db
 

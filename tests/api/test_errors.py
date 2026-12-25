@@ -1,10 +1,3 @@
-"""Grape 错误码统一契约测试（docs/weekly-03/error-code-standard-design.md §六）。
-
-覆盖：
-- errors.api_error：构造 HTTPException(detail={"code","message"})；内嵌 code 英文 message；internal 可选
-- errors.business_ok_false：CLI 业务失败返回体 {"ok":False,"code","message"}
-- 常量值
-"""
 import pytest
 from fastapi import HTTPException
 
@@ -23,7 +16,6 @@ class TestApiError:
         assert d["code"] == 400
         assert d["message"] == "Invalid parameter"
         assert isinstance(d["message"], str)
-        # message 应用 ASCII（英文，Agent 可读）
         assert d["message"].isascii()
 
     def test_internal_optional(self):

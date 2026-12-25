@@ -1,8 +1,3 @@
-"""Issue #7406：同源派发去重键纳入目标场景。
-
-同一 source_seq 扇往不同目标场景的交棒各自成键、各自派发；同源同场景重复仍去重，
-且去重留痕回传 ``dedup_reason`` 与 ``dedup_of_seq``。
-"""
 import uuid
 
 from src.kernel.session_manager import db, db_lock
@@ -38,7 +33,6 @@ def _skips(repo_key, reason="duplicate_same_source"):
 
 
 def _patch_dispatch(monkeypatch):
-    """把 run_a2a_dispatch 的引擎/入队重活替换为可控假派发。"""
     import src.domains.runtime.a2a_dispatch as ad
     monkeypatch.setattr(ad, "apply_a2a_sha_authority", lambda *a, **k: None)
     monkeypatch.setattr(ad, "_maybe_pre_dispatch_hold", lambda *a, **k: None)

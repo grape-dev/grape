@@ -1,12 +1,3 @@
-"""Issue #3969：runtime 客户端重试收敛 + 单次/连续失败判定。
-
-漂移形态：`_request` 已有 4s→64s 指数退避，但无抖动（惊群）、无总时长上限；
-heartbeat v2 仅 retries=1，且客户端没有「单次 502（被重试覆盖）vs 连续失败」口径，
-导致 502 窗口内引擎被误判离线、心跳空转打满。
-
-seam：`RuntimeClient._request` / `heartbeat` 的公开返回值与可观测计数
-（`consecutive_failures` / `heartbeat_fail_streak`），以及退避辅助函数。
-"""
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -77,7 +68,6 @@ class TestBackoffJitter:
     def test_jitter_env_clamped(self, monkeypatch):
         monkeypatch.setenv("GRAPE_CLIENT_RETRY_JITTER", "5")
         with patch.object(client_mod.random, "random", return_value=1.0):
-            # 上限 0.5，base=10 → 15
             assert client_mod._next_backoff(10, 64) == pytest.approx(15.0)
 
 
@@ -86,7 +76,6 @@ class TestRetryBudget:
         monkeypatch.setenv("GRAPE_CLIENT_RETRY_BUDGET_SECONDS", "1")
         c = _client([_Ctx(_FakeResp(500))] * 5)
         sleeps = AsyncMock()
-        # 起点 0s，之后每次采样都超过 1s 预算
         with patch.object(asyncio, "sleep", new=sleeps), \
              patch.object(client_mod, "_monotonic",
                           side_effect=[0.0] + [10.0] * 10):
@@ -171,7 +160,6 @@ class TestHeartbeatBehavior:
         assert c.heartbeat_fail_streak == 0
 
 class TestRawRequestBackoff:
-    """复审 R1：heartbeat-v2 使用的 `_request_raw` 必须有抖动与总时长预算。"""
 
     def test_raw_retry_delays_have_jitter(self, monkeypatch):
         monkeypatch.setenv("GRAPE_CLIENT_RETRY_JITTER", "0.2")
@@ -189,7 +177,6 @@ class TestRawRequestBackoff:
                                session=c._session))
         assert status == 200 and data == {"status": "ok"}
         assert len(slept) == 2
-        # 固定退避为 2s→4s；加 ±20% 抖动后必须落在区间内（不是精确固定值）
         assert 1.6 <= slept[0] <= 2.4
         assert 3.2 <= slept[1] <= 4.8
 

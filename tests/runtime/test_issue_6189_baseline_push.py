@@ -1,12 +1,3 @@
-"""Issue #6189：空仓播种后首笔交付补推基线，第二任务仍可解析基线建树。
-
-覆盖：
-1. 远端只有 feat/* 时，交付 push 携带「先基线、后特性分支」两个 refspec（atomic）；
-2. 远端已有基线时幂等跳过补推，且交付内缓存避免重复 ls-remote；
-3. 远端已有非 feat 分支时不改动既有仓库，只推特性分支；
-4. 基线补推失败显式失败（error/reason 含 baseline_push_failed）；
-5. 端到端：首笔交付后远端出现基线，全新 mirror 的下一个任务可解析基线建树。
-"""
 from __future__ import annotations
 
 import os
@@ -44,7 +35,6 @@ def _isolate(monkeypatch, tmp_path):
 
 
 def _fake_run_git(remote_heads, push_result=None, baseline_sha="base-sha"):
-    """模拟 git：ls-remote/rev-parse/push，记录 push 调用参数。"""
     calls = []
 
     def _run(args, **kw):
@@ -104,7 +94,6 @@ def test_baseline_present_skips_push_and_caches_probe(monkeypatch):
 
 
 def test_non_feat_remote_heads_are_left_untouched(monkeypatch):
-    """远端已有仓库默认分支（origin/HEAD 指向 develop）→ 视为基线在线，不补推。"""
     _patch_guard(monkeypatch)
     monkeypatch.setattr(repogit, "_origin_head_branch", lambda *a, **k: "develop")
     run_git, calls = _fake_run_git(["feat/issue-6189", "develop"])
@@ -117,7 +106,6 @@ def test_non_feat_remote_heads_are_left_untouched(monkeypatch):
 
 
 def test_non_baseline_only_remote_heads_trigger_backfill(monkeypatch):
-    """QA 判断项：边界门改用「基线候选缺失」——远端仅 fix/* 时也要补推基线。"""
     _patch_guard(monkeypatch)
     run_git, calls = _fake_run_git(["feat/issue-6189", "fix/hotfix"])
 
@@ -129,7 +117,6 @@ def test_non_baseline_only_remote_heads_trigger_backfill(monkeypatch):
 
 
 def test_baseline_resolve_failure_is_explicit(monkeypatch):
-    """Required：确需补推但基线解析失败 → 显式失败，不得静默只推 feat 且 ok=True。"""
     _patch_guard(monkeypatch)
 
     def _boom(*a, **k):
@@ -181,7 +168,6 @@ def test_atomic_unsupported_falls_back_to_sequential(monkeypatch):
 
 
 def test_ensure_delivery_baseline_pushes_baseline_only(monkeypatch):
-    """真实入口（pre-push 钩子）调用：只补推基线，不推特性分支，且带 --no-verify。"""
     monkeypatch.setattr(repogit, "_resolve_base_branch",
                         lambda *a, **k: ("main", "", ""))
     run_git, calls = _fake_run_git(["feat/issue-6189"])
@@ -199,7 +185,6 @@ def test_ensure_delivery_baseline_pushes_baseline_only(monkeypatch):
 
 
 def test_ensure_delivery_baseline_resolve_failure_is_explicit(monkeypatch):
-    """确需补推而基线解析失败 → 显式失败，且不发起任何 push。"""
     def _boom(*a, **k):
         raise repogit.WorkspaceBaselineUnavailableError(
             "/tmp/base", requested="main", candidates=("main", "master"))
@@ -228,7 +213,6 @@ def _init_src(tmp_path, name="src"):
 
 
 def test_second_task_builds_from_pushed_baseline(tmp_path, monkeypatch):
-    """端到端：仅有 feat/* 的远端 → 补推基线 → 新 mirror 的任务解析基线成功。"""
     remote = tmp_path / "remote.git"
     _git(["init", "--bare", str(remote)], str(tmp_path))
     src = _init_src(tmp_path)
@@ -240,7 +224,6 @@ def test_second_task_builds_from_pushed_baseline(tmp_path, monkeypatch):
     _git(["add", "-A"], str(src))
     _git(["commit", "-m", "feature"], str(src))
     _git(["push", "origin", "feat/issue-6189"], str(src))
-    # 模拟空仓播种后首笔交付状态：远端只剩 feat/*，基线被 prune 掉。
     _git(["update-ref", "-d", "refs/heads/main"], str(remote))
 
     repogit.clear_baseline_push_cache()
@@ -256,8 +239,6 @@ def test_second_task_builds_from_pushed_baseline(tmp_path, monkeypatch):
                  str(remote)).stdout.split()
     assert "main" in heads and "feat/issue-6189" in heads, heads
 
-    # 路径 B：全新 mirror fetch 后，第二个任务的基线解析不得抛
-    # WorkspaceBaselineUnavailableError。
     mirror = tmp_path / "mirror.git"
     _git(["init", "--bare", str(mirror)], str(tmp_path))
     _git(["fetch", str(remote), "+refs/heads/*:refs/remotes/origin/*"], str(mirror))
@@ -265,7 +246,6 @@ def test_second_task_builds_from_pushed_baseline(tmp_path, monkeypatch):
     assert resolved == "main", resolved
 
 def test_pre_push_hook_backfills_baseline_via_real_entry(tmp_path, monkeypatch):
-    """真实入口 e2e：pre-push 钩子放行 feat push 前，用 --no-verify 补推基线。"""
     import io as _io
 
     remote = tmp_path / "remote.git"
@@ -280,7 +260,6 @@ def test_pre_push_hook_backfills_baseline_via_real_entry(tmp_path, monkeypatch):
     _git(["commit", "-m", "init"], str(wt))
     main_sha = _git(["rev-parse", "HEAD"], str(wt)).stdout.strip()
     _git(["remote", "add", "origin", str(remote)], str(wt))
-    # 模拟空仓播种：本地有基线 origin/main，远端为空（首笔交付前状态）。
     _git(["update-ref", "refs/remotes/origin/main", main_sha], str(wt))
     _git(["checkout", "-b", "feat/issue-6189"], str(wt))
     (wt / "b.txt").write_text("b", encoding="utf-8")
@@ -304,7 +283,6 @@ def test_pre_push_hook_backfills_baseline_via_real_entry(tmp_path, monkeypatch):
 
     assert bg.hook_main([REPO, ""]) == 0
 
-    # 钩子放行前已补推基线（特性分支由随后的真实 git push 传输）。
     heads = _git(["for-each-ref", "--format=%(refname:short)", "refs/heads"],
                  str(remote)).stdout.split()
     assert "main" in heads, heads

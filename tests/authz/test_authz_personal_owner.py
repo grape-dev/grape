@@ -1,4 +1,3 @@
-"""personal-owner 系统角色、保护语义与个人空间 owner 同步。"""
 
 import pytest
 
@@ -43,7 +42,6 @@ def test_personal_owner_last_owner_protection_counts_both_codes(authz):
     authz.grant("grape:u1", "personal-owner", "org:p1", granted_by="system")
     with pytest.raises(ValueError, match="LAST_OWNER_PROTECTED"):
         authz.revoke("grape:u1", "personal-owner", "org:p1")
-    # 切换期 org-owner 与 personal-owner 并存：两个 code 合并计数
     authz.grant("grape:u1", "org-owner", "org:p1", granted_by="system")
     assert authz.revoke("grape:u1", "org-owner", "org:p1")["revoked"] == 1
     with pytest.raises(ValueError, match="LAST_OWNER_PROTECTED"):
@@ -55,7 +53,6 @@ def test_personal_owner_api_grant_is_blocked(authz):
 
     authz.upsert_subject("grape:u1", "human")
     authz.grant("grape:u1", "org-owner", "org:p1", granted_by="system")
-    # 直接验证配置面拒绝语义（守卫用同一 authz 绑定）
     with pytest.raises(Exception) as ei:
         bindings_op(
             BindingOp(op="grant", subject="grape:u1", bundle="personal-owner",
@@ -70,14 +67,12 @@ def test_membership_sync_personal_org_uses_personal_owner(authz, monkeypatch):
     from src.domains.mgmt.user import org_db
 
     monkeypatch.setattr(org_db, "is_org_personal", lambda org_id: str(org_id) == "p1")
-    # 历史 org-owner 绑定在同步时被替换
     authz.upsert_subject("grape:u1", "human")
     authz.grant("grape:u1", "org-owner", "org:p1", granted_by="system")
     membership_sync.sync_owner("p1", "u1")
     codes = _active_codes(authz, "org:p1", "grape:u1")
     assert codes == ["personal-owner"]
 
-    # 团队组织仍用 org-owner
     membership_sync.sync_owner("t1", "u2")
     assert _active_codes(authz, "org:t1", "grape:u2") == ["org-owner"]
 

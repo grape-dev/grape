@@ -1,4 +1,3 @@
-"""流水线角色注册表：全系统角色唯一权威。"""
 
 import logging
 import threading
@@ -52,7 +51,6 @@ def alias_hit_total() -> int:
 
 
 def reset_alias_hits_for_tests() -> None:
-    """测试用（生产不调用）；仅清内存快照，不回退 Prometheus Counter 累计值。"""
     with _alias_hits_lock:
         _alias_hit_counts.clear()
 
@@ -73,7 +71,6 @@ def _record_alias_hit(value: str, role: str) -> None:
 
 
 def to_role(value):
-    """已知别名归一到角色；未知值原样透传。"""
     if not isinstance(value, str):
         return value
     role = _ROLE_ALIASES.get(value)
@@ -85,7 +82,6 @@ def to_role(value):
 
 
 def role_to_legacy(role):
-    """角色反查开发域旧名；未知值原样透传。"""
     if not isinstance(role, str):
         return role
     canonical = _ROLE_ALIASES.get(role, role)

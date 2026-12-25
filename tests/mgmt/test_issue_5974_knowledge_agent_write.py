@@ -1,8 +1,3 @@
-"""Issue #5974：任务会话凭据写知识条目。
-
-覆盖：tk_ 在本任务绑定仓库内可写（source=agent + 溯源字段）、越界仓库/场景 403、
-缺少 knowledge:write 的凭据 403、用户凭据仍走 source=manual 且不回归。
-"""
 import os
 import sys
 import uuid
@@ -11,15 +6,15 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(ROOT, "data", "test_issue_5974.db")
 os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
 
-from src.kernel.auth_sdk import auth_token  # noqa: E402
-from src.api.db_setup import init_database  # noqa: E402
-from src.api.main import app  # noqa: E402
-from src.domains.mgmt.auth import grape_account_db  # noqa: E402
-from src.kernel.config import WORKSPACE_DIR  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.auth_sdk import auth_token
+from src.api.db_setup import init_database
+from src.api.main import app
+from src.domains.mgmt.auth import grape_account_db
+from src.kernel.config import WORKSPACE_DIR
+from src.kernel.session_manager import db, db_lock
 
 init_database()
 
@@ -126,12 +121,10 @@ def test_agent_session_writes_bound_repo_with_traceability(agent_token, monkeypa
     assert row["issue_num"] == 5974
     assert "/project-info/agent/coding/" in row["file_path"]
     assert "/project-info/member/" not in row["file_path"]
-    # agent 来源的关联默认不启用：场景归属无法由会话证明，启用即全局注入
     assert _refs_enabled() == [0]
 
 
 def test_agent_session_pr_subscription_id_does_not_record_pr_number(agent_token, monkeypatch):
-    # PR 订阅任务的 issue_id 形如 `#pr_<PR号>_<scene>`：首个数字是 PR 号，不能当 issue_num。
     monkeypatch.setattr("src.domains.runtime.public.task_issue_repo",
                         lambda tid: ("#pr_3571_s1", REPO))
     r = _post(agent_token, {"repo": REPO, "name": "pr note", "content": "body",
@@ -185,7 +178,6 @@ def _agent_entry_id(agent_token, monkeypatch):
 
 
 def test_repo_admin_can_revoke_agent_entry(agent_token, user_api_key, monkeypatch):
-    # 任务会话没有可回到的创建者账号：错写的条目要能被仓库托管者整条撤销
     kid = _agent_entry_id(agent_token, monkeypatch)
     r = client.delete(f"/api/knowledge/{kid}",
                       headers={"Authorization": f"Bearer {user_api_key}"})

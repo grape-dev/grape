@@ -1,10 +1,3 @@
-"""Issue #672：pending-review / issues detail 双路径解析回归测试。
-
-复现 eduSwarm 仓三组失败模式：
-1. 内部主键 miss（GRAPE_ISSUE_ID 注入 404）→ 按 GitCode number 兜底解析；
-2. --issue_id 撞上其它仓库内部 id → 403 作用域误判 → number 兜底修正；
-3. issues detail 本地聚合 miss 但 git-repo issues get 正常 → VCS 兜底，同编号 200 一致。
-"""
 import os
 import sys
 from unittest.mock import patch
@@ -59,7 +52,6 @@ def setup_module():
                   "VALUES (?,?,?,?,datetime('now'))", (_uid["id"], "i672_eric", "ou_i672", "Eric672"))
         db.commit()
     user_db.mark_user_repo_join(_uid["id"], "gitcode:org/test", True, True)
-    # Issue #5413：detail 入口新增未托管前置校验，用例仓先登记为已托管。
     with db_lock:
         c = db.cursor()
         for _rk in ("gitcode:org/test", "gitcode:org/other"):
@@ -89,7 +81,6 @@ def _cleanup(numbers=(1089,)):
 
 
 def _seed_number_row(number=1089, status="processing", repo="gitcode:org/test"):
-    """在会话仓库作用域内按 issue_number 建行（模拟 eduSwarm 编号卡片）。返回内部主键。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -103,10 +94,9 @@ def _seed_number_row(number=1089, status="processing", repo="gitcode:org/test"):
 
 class TestPendingReviewDualPath:
     def test_internal_id_miss_resolved_by_number(self):
-        """失败模式 1：注入内部 id 在表内无主键行，但同值是会话仓库的 GitCode number → 兜底命中。"""
         _cleanup()
         cid = _seed_number_row()
-        assert cid != 1089 or True  # 主键由自增分配，与 number 无必然相等
+        assert cid != 1089 or True
         with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
             r = client.post("/api/issues/1089/pending-review",
                             headers=_session_headers(agent_type="qa"),
@@ -121,7 +111,6 @@ class TestPendingReviewDualPath:
         assert st[0] == "pending_review"
 
     def test_id_collision_other_repo_resolved_by_number(self):
-        """失败模式 2：issue_id=1089 撞上其它仓库的内部主键（旧 403 作用域误判）→ number 兜底修正。"""
         _cleanup()
         with db_lock:
             c = db.cursor()
@@ -140,7 +129,6 @@ class TestPendingReviewDualPath:
             data = r.json()
             assert data["issue_id"] == cid
             assert data["changed"] is True
-            # 其它仓库的 1089 行不被误改
             with db_lock:
                 other = db.cursor().execute(
                     "SELECT status FROM issue WHERE id=1089").fetchone()
@@ -151,7 +139,6 @@ class TestPendingReviewDualPath:
                 db.commit()
 
     def test_vcs_fallback_creates_missing_row(self):
-        """失败模式 1 强化：本地完全无行（eduSwarm 存量缺行），远端 number 存在 → 建最小行并置审核点。"""
         _cleanup()
         _fake = {"provider": "gitcode", "issue": {"id": 4491872, "number": 1089, "title": "eduSwarm 远端需求", "state": "open"}}
         with patch.object(issues_mod, "_vcs_issue_lookup", return_value=_fake):
@@ -169,7 +156,6 @@ class TestPendingReviewDualPath:
         assert row[2] == "eduSwarm 远端需求"
 
     def test_totally_unknown_issue_404(self):
-        """守卫：内部 id 与 number 双路径 + 远端均未命中 → 维持 404。"""
         _cleanup()
         with patch.object(issues_mod, "_vcs_issue_lookup", return_value=None):
             r = client.post("/api/issues/999999/pending-review",
@@ -178,7 +164,6 @@ class TestPendingReviewDualPath:
         assert r.status_code == 404
 
     def test_existing_internal_id_still_works(self):
-        """回归：内部主键路径原语义不变。"""
         _cleanup()
         cid = _seed_number_row()
         with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
@@ -188,7 +173,6 @@ class TestPendingReviewDualPath:
         assert r.status_code == 200 and r.json()["issue_id"] == cid
 
     def test_cross_repo_number_not_resolved_without_local_row(self):
-        """守卫：会话仓库作用域内无该 number 且远端未确认 → 不允许借道其它仓库的内部行（403 保持）。"""
         _cleanup()
         with db_lock:
             c = db.cursor()
@@ -211,7 +195,6 @@ class TestPendingReviewDualPath:
 
 class TestIssueDetailVcsFallback:
     def test_detail_local_miss_vcs_hit(self):
-        """失败模式 3：detail 本地聚合 miss，git-repo 通道同编号存在 → 200 且字段与 VCS 一致。"""
         _cleanup()
         _fake = {"provider": "gitcode", "issue": {"id": 4491872, "number": 1089,
                                                   "title": "eduSwarm 远端需求", "state": "open"}}
@@ -232,7 +215,6 @@ class TestIssueDetailVcsFallback:
         assert r.status_code == 404
 
     def test_detail_local_hit_no_vcs_call(self):
-        """回归：本地已聚合的编号不触发 VCS 兜底（原路径返回，无 source 字段）。"""
         _cleanup()
         cid = _seed_number_row()
         with patch.object(issues_mod, "_vcs_issue_lookup", return_value=None) as _m:

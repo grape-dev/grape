@@ -1,12 +1,3 @@
-"""Lobby「加入并托管」403 修复的看护测试（regression guard）。
-
-覆盖：
-- managed_repos / user_repos 新表结构（repo_key 带前缀、无 user_id、is_join）
-- 迁移逻辑（旧表 → repo_key 前缀 + is_join 回填）
-- _filter_repos 核心过滤（403 根因：已被托管的仓库不得对维护员显示「加入并托管」）
-- repo_key 工具函数（to/from/parse/split）
-- 外部 API 契约（前端收到的 full_name/repo_key 无前缀）
-"""
 import os
 import sys
 import sqlite3
@@ -29,27 +20,21 @@ def _clean():
         db.commit()
 
 
-# ===================== repo_key 工具函数 =====================
 
 def test_repo_key_utils():
     from src.kernel.repo_key import to_repo_key, from_repo_key, parse_repo_key, split_owner_repo
-    # to_repo_key：owner/repo → 带前缀；幂等
     assert to_repo_key("owner/repo") == "gitcode:owner/repo"
     assert to_repo_key("gitcode:owner/repo") == "gitcode:owner/repo"
     assert to_repo_key("") == ""
-    # from_repo_key：去前缀
     assert from_repo_key("gitcode:owner/repo") == "owner/repo"
     assert from_repo_key("owner/repo") == "owner/repo"
-    # parse_repo_key：provider/owner/repo
     assert parse_repo_key("gitcode:owner/repo") == ("gitcode", "owner", "repo")
     assert parse_repo_key("github:owner/repo") == ("github", "owner", "repo")
     assert parse_repo_key("owner/repo") == ("gitcode", "owner", "repo")
-    # split_owner_repo：兼容带/不带前缀
     assert split_owner_repo("owner/repo") == ("owner", "repo")
     assert split_owner_repo("gitcode:owner/repo") == ("owner", "repo")
 
 
-# ===================== 表结构 =====================
 
 def test_managed_repos_schema_no_user_id():
     cols = [r[1] for r in db.cursor().execute("PRAGMA table_info(managed_repos)").fetchall()]
@@ -64,7 +49,6 @@ def test_user_repos_schema_has_repo_key_and_is_join():
     assert "full_name" not in cols, "user_repos 不应再有 full_name 列"
 
 
-# ===================== DB 函数 =====================
 
 def test_add_managed_repo_upsert_by_repo_key():
     _clean()
@@ -73,7 +57,7 @@ def test_add_managed_repo_upsert_by_repo_key():
     with db_lock:
         rows = db.cursor().execute("SELECT repo_key, webhook_id FROM managed_repos WHERE repo_key='gitcode:owner/repo'").fetchall()
     assert len(rows) == 1, "同一 repo_key 不应产生重复行"
-    assert rows[0][1] == 2  # 后写覆盖 webhook_id
+    assert rows[0][1] == 2
     _clean()
 
 
@@ -109,7 +93,6 @@ def test_remove_managed_repo_by_repo_key():
     _clean()
 
 
-# ===================== _filter_repos 核心逻辑 =====================
 
 def _filter(user_id, repos):
     return repos_mod._filter_repos(user_id, repos)
@@ -129,7 +112,6 @@ def test_filter_repos_admin_not_hosted_shows_host_button():
 
 
 def test_filter_repos_member_but_managed_hides_host_button():
-    """403 根因看护：维护员 + 仓库已被他人托管 → 不得显示「加入并托管」"""
     _clean()
     user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=123,
                             host_user_id="u-owner", webhook_secret="wh-secret")
@@ -146,7 +128,6 @@ def test_filter_repos_member_but_managed_hides_host_button():
 
 
 def test_filter_repos_unmanaged_member_hidden():
-    """「加入」已砍掉：普通成员 + 未托管 → 仍展示为「未托管」（点加入并托管由前端提示无权限）"""
     _clean()
     repos = [{"repo_key": "gitcode:owner/repo", "full_name": "owner/repo", "owner": "owner", "name": "repo",
               "description": "", "is_admin": False, "is_join": True}]
@@ -159,10 +140,6 @@ def test_filter_repos_unmanaged_member_hidden():
 
 
 def test_filter_repos_member_managed_no_webhook_shows_joined():
-    """成员 + 仓库在 managed_repos 但 webhook_id=0 → 存在（in_managed）+ 缺项信标。
-
-    ``is_hosted`` 是对外兼容口径「三项齐备」，此行为 false；存在性读 ``in_managed``。
-    """
     _clean()
     user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=0)
     repos = [{"repo_key": "gitcode:owner/repo", "full_name": "owner/repo", "owner": "owner", "name": "repo",
@@ -171,7 +148,6 @@ def test_filter_repos_member_managed_no_webhook_shows_joined():
     assert len(out) == 1
     assert out[0]["in_managed"] is True
     assert out[0]["is_joined"] is True
-    # is_hosted = 三项齐备（对外兼容）；webhook 未建由全量 missing 表达。
     assert out[0]["is_hosted"] is False
     assert out[0]["credential_complete"] is False
     assert "webhook" in out[0]["missing"]
@@ -182,7 +158,6 @@ def test_filter_repos_member_managed_no_webhook_shows_joined():
 
 
 def test_filter_repos_admin_managed_hosted():
-    """Admin + 仓库已在 managed_repos → 已托管、展示「进入项目」"""
     _clean()
     user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=777,
                             host_user_id="u-owner", webhook_secret="wh-secret")
@@ -209,7 +184,6 @@ def test_filter_repos_ignores_unmanaged_member():
 
 
 def test_filter_repos_prefix_isolates_across_platforms():
-    """跨平台同名仓库隔离：gitcode 已托管不影响 github 同名仓库的托管状态"""
     _clean()
     user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=1,
                             host_user_id="u-owner", webhook_secret="wh-secret")
@@ -226,10 +200,8 @@ def test_filter_repos_prefix_isolates_across_platforms():
     _clean()
 
 
-# ===================== 外部 API 契约 =====================
 
 def test_api_responses_strip_prefix():
-    """/repos/member 响应的 full_name 无前缀（前端契约）"""
     _clean()
     from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
     payload = [

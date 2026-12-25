@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""表名引用批量替换工具（Issue #699 Phase 2 通道 B，渐进采用）。
-
-把指定 Python 文件中 SQL 字符串里表名语法位置（FROM/JOIN/INTO/UPDATE/TABLE/TO 后）
-的注册表裸表名替换为 {t_xxx('name')} f-string 插值，并补 import。行为与
-kernel/db.qualify_sql 运行时改写等价，用于把热点模块逐步迁移为显式 t_*() 调用
-（Phase 5 契约收口配套）。默认仅检查（--check），不写文件。
-
-⚠️ 前置条件：写回（非 --check）后的代码要求目标库已开启 GRAPE_SCHEMA_MODE=1
-（物理表已带 mgmt_/rt_/ins_ 前缀或 grape_x. 限定名）。t_*() 遵循 schema_mode_enabled()：
-模式关闭时返回裸表名、模式开启时返回前缀/限定名，因此写回产物在两种模式下均可运行，
-但若意图使用分 Schema 行为（前缀表），须先执行 scripts/migrate_schemas.py 迁移再开启开关。
-
-用法：
-  python scripts/replace_table_refs.py --check src/api/db_setup.py
-  python scripts/replace_table_refs.py src/api/db_setup.py      # 写回
-  python scripts/replace_table_refs.py --check --list src/      # 目录扫描统计
-"""
 import argparse
 import os
 import re
@@ -23,21 +6,18 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from src.kernel.db import SCHEMA_MGMT, SCHEMA_RUNTIME, SCHEMA_INSIGHT, TABLE_REGISTRY  # noqa: E402
+from src.kernel.db import SCHEMA_MGMT, SCHEMA_RUNTIME, SCHEMA_INSIGHT, TABLE_REGISTRY
 
 _FUNC = {SCHEMA_MGMT: "t_mgmt", SCHEMA_RUNTIME: "t_runtime", SCHEMA_INSIGHT: "t_insight"}
 _IMPORT_RE = re.compile(r"^from src\.kernel\.db import (.+)$", re.M)
 
 _KEYWORDS = r"FROM|JOIN|INTO|UPDATE|TABLE|TO"
 
-# 字符串字面量（含可选 f/r/b 前缀；单/双引号）
 _STR_RE = re.compile(r"""(?P<prefix>[fFrRbB]{0,2})(?P<q>["'])(?P<body>(?:\\.|(?!\2).)*)(?P=q)""")
-# 字面量内部的表名语法位置
 _INNER_RE = re.compile(r"(?i)\b(" + _KEYWORDS + r")(\s+)(?:IF\s+NOT\s+EXISTS\s+)?(\w+)")
 
 
 def _rewrite_inner(inner: str) -> tuple[str, int]:
-    """把字符串字面量内部表名语法位置的注册表表名改写为 {t_x('name')} 插值。"""
     count = 0
 
     def _sub(m):
@@ -53,7 +33,6 @@ def _rewrite_inner(inner: str) -> tuple[str, int]:
 
 
 def rewrite_source(src: str) -> tuple[str, int]:
-    """重写源码：SQL 字符串字面量内的表名语法位置表名 → {t_x('name')} 插值。"""
     out = []
     pos = 0
     count = 0
@@ -61,7 +40,6 @@ def rewrite_source(src: str) -> tuple[str, int]:
         out.append(src[pos:m.start()])
         prefix, q, body = m.group("prefix"), m.group("q"), m.group("body")
         if any(c in prefix for c in "rRbB") or "{" in body or "}" in body:
-            # raw/bytes 字面量或已含 f-string 插值：保守跳过
             out.append(m.group(0))
         else:
             new_body, n = _rewrite_inner(body)
@@ -93,7 +71,6 @@ def _add_import(src: str, funcs) -> str:
         have = {f.strip() for f in m.group(1).split(",")}
         have |= set(funcs)
         return src[: m.start(1)] + ", ".join(sorted(have)) + src[m.end(1):]
-    # 在最后一个顶层 import 后插入
     lines = src.split("\n")
     last_import = 0
     in_doc = False

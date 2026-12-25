@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 
-# 事件 payload 观测键（幂等覆盖，供事件详情/排查读取）。
 OBS_KEY_ANCHOR_ENQUEUE = "_anchor_enqueue"
 OBS_KEY_ANCHOR_DRIFT = "_anchor_drift"
 OBS_KEY_ANCHOR_REDISPATCH = "_anchor_redispatch"
@@ -25,16 +24,12 @@ def same_commit(left: str, right: str) -> bool:
     return a.startswith(b)
 
 
-# 交付 head 对账结论（Issue #7496）：实时分支 tip 是权威基准，pulls get head.sha 只是
-# 辅助证据。两源一致、或辅助源滞后而权威 tip 已与实际检出 head 一致时通过；受控复核
-# 后仍无法与任一侧对齐才判真实分叉拦截。
 HEAD_RECONCILE_CONSISTENT = "consistent"
 HEAD_RECONCILE_TIP_ONLY = "tip_only"
 HEAD_RECONCILE_PULLS_LAG = "pulls_lag"
 HEAD_RECONCILE_DIVERGED = "diverged"
 HEAD_RECONCILE_TIP_UNRESOLVED = "tip_unresolved"
 
-# 通过类结论：权威 tip 与辅助证据一致，或辅助源滞后且实际 head 已在权威 tip 上。
 HEAD_RECONCILE_PASS_STATUSES = frozenset((
     HEAD_RECONCILE_CONSISTENT, HEAD_RECONCILE_TIP_ONLY, HEAD_RECONCILE_PULLS_LAG))
 
@@ -43,18 +38,6 @@ def reconcile_head_sources(branch_tip_sha: str, pulls_head_sha: str, *,
                            current_sha: str = "", tip_source: str = "",
                            pulls_source: str = "pulls.get:head.sha",
                            read_at: str = "", recheck=None) -> dict:
-    """按「实时分支 tip 权威 + pulls head.sha 辅助」对账交付 head（Issue #7496）。
-
-    权威值 = ``branch_tip_sha``（实时 branches tip）；``pulls_head_sha`` 只作交叉
-    校验证据，不单独判定不一致。两源不一致时先调用一次 ``recheck`` 做受控复核
-    （重新读取实时 tip 与 pulls head）；复核后仍不一致时：实际检出 head
-    （``current_sha``）已在权威 tip 上 → 判 ``pulls_lag``（辅助快照滞后，通过）；
-    否则判 ``diverged``（真实分叉，由调用方拦截）。实时 tip 取不到 → 显式
-    ``tip_unresolved``，不静默当作一致。
-
-    返回 ``{status, pass, authoritative_sha, evidence, reason, rechecked}``；
-    ``evidence`` 含两 sha、各自来源与读取时点，供审计/评论链输出。
-    """
     tip = (branch_tip_sha or "").strip()
     pulls = (pulls_head_sha or "").strip()
     current = (current_sha or "").strip()
@@ -94,22 +77,17 @@ def reconcile_head_sources(branch_tip_sha: str, pulls_head_sha: str, *,
         evidence["rechecked_at"] = datetime.now(timezone.utc).isoformat()
 
     if not pulls:
-        # 辅助源缺失/为空：权威 tip 仍可判定通过，但显式留痕「辅助证据缺失」。
         return _status(HEAD_RECONCILE_TIP_ONLY, "pulls_head_missing")
     if same_commit(tip, pulls):
         return _status(HEAD_RECONCILE_CONSISTENT)
-    # 两源不一致：一次受控复核，确认是瞬时快照滞后还是真实分叉。
     _read_sources()
     if same_commit(tip, pulls):
         return _status(HEAD_RECONCILE_CONSISTENT, "recheck_reconciled")
     if current and same_commit(tip, current):
-        # 实际检出/锚点 head 已在权威 tip 上，pulls head.sha 仅是滞后快照 → 通过。
         return _status(HEAD_RECONCILE_PULLS_LAG, "pulls_snapshot_lag")
     if current and same_commit(pulls, current):
-        # 实际 head 与辅助源一致，但权威 tip 不一致（受控复核后仍分叉）→ 真实分叉。
         return _status(HEAD_RECONCILE_DIVERGED, "head_sources_diverged")
     if not current:
-        # 无实际 head 可对齐依据：以权威 tip 为交付 head，标注辅助差异供审计。
         return _status(HEAD_RECONCILE_TIP_ONLY, "pulls_head_differs_authority")
     return _status(HEAD_RECONCILE_DIVERGED, "head_sources_diverged")
 
@@ -199,17 +177,13 @@ def sync_env_anchor(env_extra: dict, delivery_info: dict) -> dict:
     if not live:
         return {}
     prev = (env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
-    # Issue #6513：只有执行时 pulls.get 真正解析成功（``live_verified``）才把该 head
-    # 标为权威来源并刷新取值时点。pulls get 失败但沿用注入锚点时该标记为 False，
-    # 此时必须保留旧值/旧来源/旧时点，不得把未核验锚点伪标成执行时权威；非 PR
-    # inspector 的 sha 来自 origin/<branch>，按 ``sha_source`` 如实标注。
     verified = delivery_info.get("live_verified", True)
     sha_source = (delivery_info.get("sha_source") or "").strip()
     if not verified and not sha_source:
         return {}
     try:
         from src.domains.runtime.engine.a2a_sha_authority import DELIVERY_SHA_SOURCE_API
-    except Exception:  # noqa: BLE001 - 常量不可用时保持同值，不阻断 env 同步
+    except Exception:
         DELIVERY_SHA_SOURCE_API = "pulls.get:head.sha"
     unchanged = bool(prev and same_commit(prev, live))
     env_extra["GRAPE_REVIEW_HEAD_SHA"] = live
@@ -238,7 +212,7 @@ def sync_env_anchor_logged(env_extra: dict, delivery_info: dict, *,
                      f"prev={(changed.get('previous') or '-')[:12]} "
                      f"live={(changed.get('live') or '-')[:12]}")
         return changed
-    except Exception as e:  # noqa: BLE001 - env 同步失败不阻断执行
+    except Exception as e:
         log.warning(f"{log_prefix}review anchor env sync failed: {e}")
         return {}
 
@@ -249,11 +223,11 @@ def record_anchor_observation(seq, key: str, obs: dict) -> None:
     try:
         from src.domains.runtime.event_store import merge_event_payload
         merge_event_payload(int(seq), {key: obs})
-    except Exception as e:  # noqa: BLE001 - 观测落库失败不阻断派发
+    except Exception as e:
         log.warning(f"review anchor: merge event payload failed seq={seq} key={key}: {e}")
     try:
         log.info(f"review anchor: {key} {json.dumps(obs, ensure_ascii=False)}")
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.info(f"review anchor: {key} seq={seq}")
 
 
@@ -302,7 +276,7 @@ def _resolve_bot_token(repo_key: str, token: str) -> str:
     try:
         from src.kernel.token_service import get_bot_identity_token
         return (get_bot_identity_token(repo_key) or "").strip()
-    except Exception as e:  # noqa: BLE001 - 解析失败按无 token 处理
+    except Exception as e:
         log.warning(f"review anchor: resolve bot identity token failed repo={repo_key}: {e}")
         return ""
 
@@ -330,7 +304,7 @@ def post_fallback_pr_comment(repo_key: str, repository: str, pr_number,
                  f"pr=#{pr_number} expected={(expected_sha or '-')[:12]} "
                  f"actual={(actual_sha or '-')[:12]} reason={reason or '-'}")
         return True
-    except Exception as e:  # noqa: BLE001 - 回帖失败不阻断失败收口
+    except Exception as e:
         log.warning(f"review anchor: fallback comment failed repo={repo_key} "
                     f"pr=#{pr_number}: {e}")
         return False
@@ -352,6 +326,6 @@ def post_fallback_for_exception(err, repo_key: str, *, repository: str = "",
             reason=getattr(err, "reason", ""), token=token,
             agent_type=agent_type or "qa",
             evidence=anchor.get("head_evidence") or {})
-    except Exception as e:  # noqa: BLE001 - 回帖失败不阻断失败收口
+    except Exception as e:
         log.warning(f"{log_prefix}review anchor fallback comment failed: {e}")
         return False

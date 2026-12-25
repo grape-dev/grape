@@ -1,8 +1,3 @@
-# -*- coding: utf-8 -*-
-"""A2A 关闭码门禁对 sre 的定向放行（sre_merge_exempt）行为用例。
-
-同一入口两种输入：合入自动关单 + 真实合入证据 → 放行；人工关单 → 仍拒绝。
-"""
 import json
 import uuid
 

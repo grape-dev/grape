@@ -1,14 +1,3 @@
-"""Issue #4448：SIGTERM(-15) 终止原因采集 — cause 标签体系 + worker 侧登记。
-
-覆盖（对应 Spec 验收标准）：
-① failure_info.py cause 三函数：build_term_cause_text 构造 / parse_term_cause 解析 /
-   infer_term_cause 推断（负数 exit 无线索 → unknown_termination 兜底，Issue #5432）；
-② failure_info_for_exit 带 cause 细化 phase/error_type/message；无 cause 标签时保持
-   #3433 既有行为（terminated / ProcessKilled）；
-③ agent.py worker 侧终止点登记（record/take/上报前缀构造）；
-④ done(exit<0) 三路径 cause 可区分：user_cancel / task_timeout / unknown_termination
-   （sandbox_evict 只在有平台驱逐证据时出现）。
-"""
 import os
 import sys
 
@@ -17,7 +6,6 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 
-# ── ① failure_info cause 三函数 ───────────────────────────────────────
 
 class TestTermCauseHelpers:
     def test_build_term_cause_text_sigterm(self):
@@ -47,7 +35,6 @@ class TestTermCauseHelpers:
 
     def test_parse_term_cause_no_label_returns_empty(self):
         from src.domains.runtime.agents.failure_info import parse_term_cause
-        # 严格模式：无显式 cause= 标签不瞎猜（#3433 既有断言依赖此行为）
         assert parse_term_cause("进程被 SIGKILL 终止") == ""
         assert parse_term_cause("killed by signal 9") == ""
         assert parse_term_cause("") == ""
@@ -62,7 +49,6 @@ class TestTermCauseHelpers:
 
     def test_infer_term_cause_negative_exit_defaults_unknown_termination(self):
         from src.domains.runtime.agents.failure_info import infer_term_cause
-        # Issue #5432：worker 未登记 + 文本无线索 → 不再断言沙箱驱逐，落 unknown_termination
         assert infer_term_cause(-15, "") == "unknown_termination"
         assert infer_term_cause(-9, "engine exit_code=-9, errors: ") == "unknown_termination"
 
@@ -79,7 +65,6 @@ class TestTermCauseHelpers:
         assert infer_term_cause(None, "") == ""
 
 
-# ── ② failure_info_for_exit cause 细化 + #3433 行为保护 ─────────────────
 
 class TestFailureInfoForExitCause:
     def test_user_cancel_refines_phase_and_error_type(self):
@@ -118,7 +103,6 @@ class TestFailureInfoForExitCause:
         assert fi["error_type"] == "CancelledByUser"
 
     def test_no_label_keeps_3433_terminated_processkilled(self):
-        """#3433 回归保护：无 cause 标签 → 保持既有 terminated / ProcessKilled。"""
         from src.domains.runtime.agents.failure_info import failure_info_for_exit
         killed = failure_info_for_exit(["killed"], "进程被 kill", -9)
         assert killed["phase"] == "terminated"
@@ -149,7 +133,6 @@ class TestFailureInfoForExitCause:
         assert failure_info_for_stream("cancelled", [], "cancelled", -1) is None
 
 
-# ── ③ agent.py worker 侧终止点登记 ─────────────────────────────────────
 
 class TestWorkerTermCauseRegistry:
     def test_record_and_take_roundtrip(self):
@@ -158,7 +141,6 @@ class TestWorkerTermCauseRegistry:
         rec = ag.take_task_term_cause("t_x")
         assert rec["cause"] == "user_cancel"
         assert "cancel" in rec["detail"]
-        # take 后登记清除（一次消费，防跨任务陈旧泄漏）
         assert ag.take_task_term_cause("t_x") is None
 
     def test_take_unknown_returns_none(self):
@@ -177,10 +159,8 @@ class TestWorkerTermCauseRegistry:
         assert ag.take_task_term_cause("t_z") is None
 
 
-# ── ④ done(exit<0) 上报前缀：三路径 cause 可区分 ──────────────────────
 
 class TestDoneReportCausePrefix:
-    """task_term_cause_report_prefix / apply_term_cause_to_report。"""
 
     def test_registered_user_cancel(self):
         from src.domains.runtime.engine import agent as ag
@@ -189,7 +169,7 @@ class TestDoneReportCausePrefix:
         assert "cause=user_cancel" in prefix
         assert "SIGTERM" in prefix
         assert "exit_code=-15" in prefix
-        assert ag.take_task_term_cause("t_c1") is None  # 前缀构造即消费登记
+        assert ag.take_task_term_cause("t_c1") is None
 
     def test_registered_task_timeout(self):
         from src.domains.runtime.engine import agent as ag
@@ -215,7 +195,6 @@ class TestDoneReportCausePrefix:
         assert ag.task_term_cause_report_prefix("t_c6", 0, "ok", []) == ""
 
     def test_positive_exit_consumes_stale_registration(self):
-        """防泄漏：超时重试后成功（exit=0）的陈旧登记必须被消费清理。"""
         from src.domains.runtime.engine import agent as ag
         ag.record_task_term_cause("t_c7", "task_timeout")
         assert ag.task_term_cause_report_prefix("t_c7", 0, "ok", []) == ""
@@ -225,7 +204,7 @@ class TestDoneReportCausePrefix:
         from src.domains.runtime.engine import agent as ag
         text = "SIGTERM(cause=user_cancel) exit_code=-15 | partial output"
         prefix = ag.task_term_cause_report_prefix("t_c8", -15, text, [])
-        assert prefix == ""  # 文本已带 cause 标签 → 不重复前缀
+        assert prefix == ""
 
     def test_engine_errors_attached_when_no_text(self):
         from src.domains.runtime.engine import agent as ag

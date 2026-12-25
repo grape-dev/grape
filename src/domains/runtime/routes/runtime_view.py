@@ -1,38 +1,3 @@
-"""Runtime 视图路由（A 进程专用，Issue #596 P1）。
-
-三进程拆分（grape-three-process-split-design.md §4.1.2 / §4.2）后，
-`runtime.py` 按 HTTP 方法维度拆分：
-
-- 本文件 `runtime_view.py`：用户面查看端点（GET + 管理面 PUT 标签设置等），
-  由 **A 进程（grape_server.py :38080）** 加载；
-- `runtime.py`：Worker 协议端点（POST register/heartbeat/claim/report 等），
-  由 **C 进程（grape_worker_server.py :38082）** 加载，同时保留在单进程
-  `main.py` 模式下整体加载（`runtime.router` + `runtime_view.router` 一并
-  include，行为不变——路由前缀相同、路径不重叠，FastAPI 依次注册即可）。
-
-设计文档拆分原则（§4.2）：
-- GET 端点（machine-health / tasks 列表 / install 脚本分发 / engine-onboarding
-  / role-tags / scene-tags）→ 归 A（用户面查看 + 下载入口）；
-- POST 端点（register / heartbeat / claim / start / complete / fail / requeue
-  / skills-report / refresh-skills / recover-orphans）→ 归 C（Worker 执行态）；
-- PUT 端点（tags / max-concurrent / scene-tags / alias 设置）是用户面管理操作
-  → 归 A。
-
-注意：GET /runtimes/{id}/tags、GET /tasks/{id}/env、GET /tasks/{id}/state、
-GET /install/latest、GET /install/package 虽为 GET，但鉴权走 rta_ 凭据
-（worker 轮询用），属于 Worker 协议数据面。为保证 worker 只打 C 端口即可完成
-全部协议交互，这些「worker 数据面 GET」保留在 `runtime.py`（C 加载），
-同时本文件通过 **路由复用（同一函数对象注册）** 的方式让 A 也提供——
-`main.py` 单进程模式原本两端点合一，多进程模式 nginx 把 /api/runtime 的
-worker 协议路径分流到 C。本文件仅注册用户面端点；worker 数据面 GET 由
-`runtime.py` 的 router 提供，A 进程单进程兼容模式（main.py）同时 include
-两个 router，无冲突。
-
-实现方式：本文件不复制函数体——直接从 `runtime.py` **引用原函数**并在
-`view_router` 上重新注册，保证单一实现源（改一处两端生效），
-路径/operation_id 与原定义一致（FastAPI 依次注册，单进程模式下
-`main.py` 只 include 本 router 或原 router 之一，避免 405 歧义）。
-"""
 import importlib
 
 from fastapi import APIRouter
@@ -44,13 +9,6 @@ view_router = APIRouter(prefix="/api/runtime", tags=["runtime"],
 
 
 def _register_runtime_views() -> None:
-    """把 runtime.py 中的用户面端点注册到 view_router（单一实现源）。
-
-    - 使用原函数对象注册（同一 def），不复制代码；
-    - operation_id / summary / description 保持与原定义一致，
-      OpenAPI 契约不变（§4.1.1：A 进程落盘 openapi.json 供前端）；
-    - 注册顺序按 runtime.py 源码顺序，与原 include 顺序一致。
-    """
     from src.domains.runtime.routes import runtime as _rt
 
     _view_endpoints = [

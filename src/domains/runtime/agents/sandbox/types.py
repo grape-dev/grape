@@ -84,10 +84,10 @@ class AlertSeverity(Enum):
     def __new__(cls, label: str, weight: int):
         obj = object.__new__(cls)
         obj._value_ = label
-        obj.weight = weight        # type: ignore[attr-defined]
+        obj.weight = weight
         return obj
 
-    weight: int  # type hint for Pyright
+    weight: int
 
     def __lt__(self, other):
         if self.__class__ is other.__class__:

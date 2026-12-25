@@ -1,12 +1,3 @@
-"""Guard: hosting must accept the repository bot's invitation regardless of webhook path.
-
-GitCode is invite-based: the platform sends the collaborator invitation and the bot
-only becomes a member after that invitation is accepted. Accepting the invitation is
-therefore independent of which token builds the webhook (path B is a webhook-token
-choice only). The AST check below fails if the accept call drifts back under a
-``_use_path_b`` branch, which leaves the bot pending forever while hosting still
-reports success.
-"""
 
 import ast
 from pathlib import Path

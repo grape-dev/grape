@@ -1,8 +1,3 @@
-"""chat skill / task-handling 技能「仅澄清+回帖，不执行任务」看护。
-
-背景：#711 前，chat agent 在 task 场景（hello-html1 Issue #3）收到用户选"方式2"后
-**自己 clone + 起 http.server 部署**，违反 task-handling（应只澄清+回帖，交还 pipeline）。
-"""
 import os
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))

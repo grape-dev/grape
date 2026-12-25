@@ -1,15 +1,3 @@
-"""Issue #5370：codearts per-task 数据目录 TTL 回收（残留兜底）。
-
-per-task 目录（/var/cache/codearts-tasks/<task>/cli-data）正常由任务 dispose 删除；
-kill/重启/超时路径不触发 → 残留累积，per-task 真正生效后还会写 opencode.db/日志/
-checkpoint。这里固定三条安全边界：
-
-1. TTL（默认 3 天，SWEEPER_CODEARTS_TASKS_TTL_DAYS 可覆盖）内不删；
-2. queued/dispatched/running 的任务目录（活跃任务）即使超 TTL 也不删；
-3. 活跃任务探测真故障 → 本轮只统计不删除（fail-closed，宁漏删不误删）。
-
-并固定残留指标快照（grape_codearts_tasks_residual_dirs / _bytes 的数据源）。
-"""
 import os
 import sys
 import time
@@ -107,7 +95,6 @@ class TestResidualMetrics:
         assert snap["codearts_tasks_residual_bytes"] > 0
 
     def test_active_task_dir_not_counted_as_residual(self, tmp_path):
-        """PR #2856 QA Optional：活跃任务目录不计入 residual 残留指标。"""
         _make_task_dir(tmp_path, "t-active", age_days=10)
         _make_task_dir(tmp_path, "t-residual", age_days=10)
         cleaned = cleanup._sweep_codearts_task_dirs(
@@ -118,7 +105,6 @@ class TestResidualMetrics:
             "活跃目录（正常在场）不得计入 residual；唯一非活跃目录已被回收"
 
     def test_probe_failure_dirs_still_counted_as_residual(self, tmp_path):
-        """PR #2856 QA Optional：探测故障时无法区分活跃与否，保持计入（fail-closed）。"""
         _make_task_dir(tmp_path, "t-maybe-active", age_days=10)
         cleaned = cleanup._sweep_codearts_task_dirs(roots=[tmp_path], probe=(False, set()))
         assert cleaned == 0, "fail-closed：探测故障只统计不删除"
@@ -127,23 +113,19 @@ class TestResidualMetrics:
 
     def test_metrics_names_match_alert_contract(self):
         src = (ROOT / "deploy" / "alerts.yml").read_text(encoding="utf-8")
-        # 第 4 轮复审 F1：告警必须走心跳派生的节点序列（worker 进程内 gauge 不可达）
         assert "grape_node_codearts_tasks_residual_dirs" in src
         assert "grape_node_codearts_tasks_residual_bytes" in src
-        # 节点系列由 insight 模块注册（读心跳落库列），worker 侧只留进程内快照
         insight_src = (ROOT / "src" / "domains" / "insight" / "observability"
                        / "codearts_tasks.py").read_text(encoding="utf-8")
         assert "grape_node_codearts_tasks_residual_dirs" in insight_src
         assert "grape_node_codearts_tasks_residual_bytes" in insight_src
         cleanup_src = (ROOT / "src" / "domains" / "runtime" / "engine" / "cleanup.py").read_text(
             encoding="utf-8")
-        # worker 侧快照仍是数据源；不再有进程内 prometheus Gauge（worker 无 prometheus_client）
         assert "codearts_tasks_metrics_snapshot" in cleanup_src
 
 
 class TestSweepWiring:
     def test_disk_retention_runs_codearts_sweep(self, monkeypatch):
-        """持锁/未持锁两条分支都经 sweep_disk_retention_once → 每轮每节点都跑。"""
         calls = []
         monkeypatch.setattr(cleanup, "_prune_bundle_retention", lambda: (0, 0))
         monkeypatch.setattr(cleanup, "_prune_build_cache_retention", lambda: (0, 0))
@@ -155,7 +137,6 @@ class TestSweepWiring:
         assert out["cleaned"] >= 2
 
     def test_codearts_sweep_failure_does_not_mark_disk_pressure(self, monkeypatch):
-        """第三方目录清理失败不得把节点摘流（cleanup_failed）。"""
         monkeypatch.setattr(cleanup, "_prune_bundle_retention", lambda: (0, 0))
         monkeypatch.setattr(cleanup, "_prune_build_cache_retention", lambda: (0, 0))
         marked = []

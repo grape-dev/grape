@@ -1,18 +1,3 @@
-"""进程内 TTL 缓存（通用横切组件，零业务依赖）。
-
-为什么放 kernel：缓存是最典型的横切关注点，任何域都可能需要；把它写成
-可组合组件（组合优于在业务函数里内联 if/else），业务侧只表达「取或算」：
-
-    cache = TTLCache("vcs-spaces", ttl_provider=lambda: 1800,
-                     key_builder=lambda provider, token: f"{provider}:{fp(token)}")
-    value = cache.get_or_compute((provider, token), lambda: collect(provider, token))
-
-设计约束：
-- TTL 每次调用时读取（配置改了立即生效；<=0 直接绕过缓存，不残留旧值语义）。
-- 值深拷贝进出（缓存持有者与调用方互不影响）。
-- 键不含明文凭据时由调用方保证；本组件只负责存取。
-- 命中/未命中/清除计数暴露给 stats()，便于运维观测（不做埋点副作用）。
-"""
 from __future__ import annotations
 
 import copy
@@ -22,23 +7,20 @@ from typing import Any, Callable, Hashable
 
 
 class TTLCache:
-    """最小可行的进程内 TTL 缓存（线程安全，多进程各自持有）。"""
 
     __slots__ = ("name", "_ttl", "_clock", "_store", "_lock", "_hits", "_misses")
 
     def __init__(self, name: str, ttl_provider: Callable[[], int],
                  clock: Callable[[], float] = time.time) -> None:
         self.name = name
-        self._ttl = ttl_provider          # 秒；每次调用读取，支持运行时改配置
+        self._ttl = ttl_provider
         self._clock = clock
         self._store: dict[Hashable, tuple[float, Any]] = {}
         self._lock = threading.RLock()
         self._hits = 0
         self._misses = 0
 
-    # ── 存取 ────────────────────────────────────────────────────────
     def get(self, key: Hashable) -> Any | None:
-        """命中返回深拷贝；未命中/已过期返回 None。"""
         ttl = int(self._ttl())
         if ttl <= 0:
             return None
@@ -60,7 +42,6 @@ class TTLCache:
             return
         now = self._clock()
         with self._lock:
-            # 顺手清过期项，避免长期运行后字典无界增长
             for k, (ts, _v) in list(self._store.items()):
                 if now - ts >= ttl:
                     self._store.pop(k, None)
@@ -76,9 +57,7 @@ class TTLCache:
         self.set(key, value)
         return copy.deepcopy(value)
 
-    # ── 运维 ────────────────────────────────────────────────────────
     def invalidate(self, prefix: str = "") -> int:
-        """清缓存（prefix 空 = 全清）；返回清除条数。"""
         with self._lock:
             if not prefix:
                 n = len(self._store)

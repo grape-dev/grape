@@ -1,10 +1,3 @@
-"""Issue #3097 / #3054 QA：BusinessDataProbe 的「缺表」与「读不成」必须分开。
-
-定稿语义：
-- 缺表（MySQL 1146 / SQLite no such table）= 无数据（三库拓扑正常态）；
-- 表存在但读不成（连接/超时/权限/通道不可用）= 不可判定 → 保守当「有数据」，
-  不自动合并（一次抖动不得把有数据的占位账号判成无数据并自动合并）。
-"""
 from contextlib import contextmanager
 
 import pytest
@@ -47,7 +40,6 @@ def test_has_data_when_any_count_positive():
 
 
 def test_missing_table_counts_as_no_data():
-    """缺表 = 拓扑正常态 → 无数据（不能因此让占位账号合并永久失效）。"""
     warnings = []
     v = _probe(exc=RuntimeError("no such table: user_feedback"), warnings=warnings).probe("u1")
     assert v.has_data is False
@@ -56,7 +48,6 @@ def test_missing_table_counts_as_no_data():
 
 
 def test_transient_read_error_is_indeterminate_not_no_data():
-    """连接/超时类错误 → 不可判定 → 保守当有数据（不自动合并）。"""
     warnings = []
     v = _probe(exc=RuntimeError("connection refused (2003)"), warnings=warnings).probe("u1")
     assert v.has_data is True
@@ -66,7 +57,6 @@ def test_transient_read_error_is_indeterminate_not_no_data():
 
 
 def test_runtime_channel_failure_is_indeterminate():
-    """runtime 契约通道整体不可用（跨进程抖动）→ 不可判定，不得判无数据。"""
     def boom(uid):
         raise RuntimeError("runtime service unavailable")
 

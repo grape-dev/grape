@@ -1,16 +1,3 @@
-"""Issue #6621：issues detail.events[] 与 events detail 同 seq 状态口径一致。
-
-Seam（公开接口）：
-- `GET /api/issues/{owner}/{repo}/{number}`（issues_detail）：`events[]` 条目
-- `GET /api/events/detail/{seq}`（events_detail）：同一 seq 的权威读链
-
-两个写回时序都覆盖：
-- 事件行先落终态、任务行仍是 running（任务写回滞后）；
-- 任务行先落终态、事件行仍是 running（事件写回滞后）。
-
-两种时序下 events[] 的 status 一律取请求时 events 行值，task_status 只作对照；
-任务行与事件行不一致时 `status_conflict=true`，不得覆盖 events 行状态。
-"""
 import os
 import sys
 
@@ -166,10 +153,8 @@ def _event_detail(seq):
 
 
 class TestWriteBackOrderConsistency:
-    """两种写回时序下，同 seq 两端口 status/task_status 恒等，冲突以 events 为准。"""
 
     def test_event_terminal_first_task_still_running(self):
-        # 事件行已终态，任务行尚未写回终态（仍是 running）
         seq = _insert_event(f"#{NUM}", "completed")
         _set_event_times(seq, created_at="2026-12-11 01:00:00",
                          started_at="2026-12-11 01:00:01",
@@ -190,11 +175,9 @@ class TestWriteBackOrderConsistency:
         assert det["status_conflict"] is True
         assert ev["status_updated_at"] == normalize_event_time("2026-12-11 01:10:00")
         assert det["status_updated_at"] == ev["status_updated_at"]
-        # issues detail.events[] 与 events detail 同 seq 恒等
         assert (ev["status"], ev["task_status"]) == (det["status"], det["task_status"])
 
     def test_task_terminal_first_event_still_running(self):
-        # 任务行已终态，事件行尚未写回终态（仍是 running）
         seq = _insert_event(f"#{NUM}", "running")
         _set_event_times(seq, created_at="2026-12-11 02:00:00",
                          started_at="2026-12-11 02:00:01")
@@ -205,7 +188,6 @@ class TestWriteBackOrderConsistency:
         ev = _issue_event(seq)
         det = _event_detail(seq)
 
-        # events 行权威：事件仍 running，任务行的 completed 只通过 status_conflict 暴露
         assert ev["status"] == "running"
         assert det["status"] == "running"
         assert ev["task_status"] == "completed"
@@ -219,7 +201,6 @@ class TestWriteBackOrderConsistency:
 
 
 class TestStatusAgreement:
-    """两行一致时不误报冲突，且 completed/failed/cancelled/running 各态两端同值。"""
 
     @pytest.mark.parametrize("status", ["completed", "failed", "cancelled", "running"])
     def test_same_status_no_conflict(self, status):
@@ -245,7 +226,6 @@ class TestStatusAgreement:
 
 
 class TestNoTaskRow:
-    """无任务行时 task_status 为 null（不是空串），且不伪造状态来源。"""
 
     def test_missing_task_row_yields_null_task_status(self):
         seq = _insert_event(f"#{NUM}", "completed")

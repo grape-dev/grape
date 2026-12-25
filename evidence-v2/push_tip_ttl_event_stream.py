@@ -1,22 +1,3 @@
-"""MR !3108 Issue #5204: push→tip 可见性滞后——平台事件流推导口径（口径 A）。
-
-方法：拉取平台（grape API）本仓事件流，把 ``pull_request_updated`` 事件
-（payload.object_attributes.last_commit.id = push 侧新 head；事件 created_at =
-push 到达平台时间）与其后同 PR 最早一次 a2a 派发的 ``delivery_sha`` +
-``delivery_sha_resolved_at``（payload，来源 pulls.get:head.sha 的 provider 真实
-往返）配对：
-
-- ``delivery_sha == push 新 head`` → provider 已在该时点可见 → 该时点差为
-  可见性滞后的**上界**样本（含派发管线时延）；
-- ``delivery_sha != push 新 head`` → provider 仍返回旧 head → 该时点差为滞后
-  的**下界**样本（head 冻结现象，Issue #5204）。
-
-局限（如实）：派发侧时延叠加在上界样本里；且本仓 a2a 派发与 push 事件在
-时间上大量不相交，可配对样本远少于 push 事件总数——见输出 ``paired`` 计数。
-
-凭据：平台 API token 从环境变量 ``GRAPE_API_TOKEN`` 读取；API base、repo、
-输出路径均可 CLI 覆盖（无 /root 硬编码，无明文 token）。
-"""
 from __future__ import annotations
 
 import argparse
@@ -52,7 +33,6 @@ def _t(s: str):
 
 def collect(api: str, owner: str, repo: str, token: str,
             since_cutoff: str) -> tuple[list, list]:
-    """扫描事件列表页，返回 (push_events, a2a_sha_records)。"""
     pushes: list = []
     a2a: list = []
     page = 1
@@ -74,7 +54,6 @@ def collect(api: str, owner: str, repo: str, token: str,
         if stop:
             break
         page += 1
-    # payload 细节
     push_rows = []
     for p in pushes:
         try:

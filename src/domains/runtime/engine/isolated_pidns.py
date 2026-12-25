@@ -1,18 +1,3 @@
-"""隔离运行时 PID namespace 与 /proc 视图的一致性自检。
-
-隔离进程由 ``build_bwrap_cmd`` 装配（``--unshare-all`` 建 PID namespace 后
-``--proc /proc`` 挂载对应 procfs）。装配若漂移（漏 PID namespace、/proc 被宿主
-bind 覆盖），进程内 ``getpid()`` 与 procfs 编号不同源，父进程按 PID 读
-``/proc/<pid>/stat`` 找不到存活子进程，进程锁与重启判活用例会静默失真。
-
-本模块在真实隔离装配里运行探针并核验：
-- 自身 ``getpid()`` / ``/proc/self`` / ``/proc/<pid>/stat`` 编号一致；
-- 父进程可读存活子进程的 ``/proc/<pid>/stat``；
-- 进程锁竞争与按记录 PID 的重启判活用例可验证。
-
-worker 启动时调用 ``startup_selfcheck``：不一致按模式 fail-fast（strict）或
-写显式降级标记（degrade），不静默通过。
-"""
 from __future__ import annotations
 
 import json
@@ -36,9 +21,6 @@ MODE_STRICT = "strict"
 MODE_DEGRADE = "degrade"
 MODE_OFF = "off"
 
-# Max steps when resolving the probe interpreter symlink chain (see
-# _python_ro_paths): 16 covers the deepest observed chains; a visited set
-# guards against symlink loops on top of this hard cap.
 _SYMLINK_RESOLVE_MAX_STEPS = 16
 
 REASON_BWRAP_UNAVAILABLE = "bwrap_unavailable"
@@ -48,11 +30,6 @@ REASON_PROCESS_LOCK_FAILED = "process_lock_failed"
 REASON_RESTART_FAILED = "restart_liveness_failed"
 REASON_PROBE_FAILED = "probe_failed"
 
-# Startup preflight exit code shared by the agent and cloud_worker entry
-# points when the strict self-check blocks startup (named, not a literal).
-# 79 与 78（sysexits.h EX_CONFIG，root 拒绝）及通用 1 区分；79 无标准定名，
-# 来源在此登记（Issue #3490 预检约定），安装/升级脚本按该非零码中止并保留
-# 旧 worker。各入口 import 此常量，不再各自落裸字面量。
 EXIT_PREFLIGHT_FAILED = 79
 
 __all__ = [
@@ -72,7 +49,6 @@ __all__ = [
 
 
 class PidNsSelfCheckError(RuntimeError):
-    """strict 模式探针不一致：worker 启动 fail-fast。"""
 
     def __init__(self, reason: str, result: dict | None = None):
         self.reason = reason
@@ -83,39 +59,17 @@ class PidNsSelfCheckError(RuntimeError):
             + (f" ({detail})" if detail else ""))
 
 
-# 探针时序常量：具名登记（不落裸字面量），依据见各注释。探针以 `python -c`
-# 源码在隔离进程内执行、无法 import 本模块，故经 string.Template 注入下方
-# _PROBE_SOURCE。
 _PROBE_GONE_POLL_INTERVAL_S = 0.02
-# 依据：/proc/<pid> 消失判定的轮询节奏；对象已被 SIGKILL，删除通常在毫秒级，
-# 20ms 轮询既及时又不空转拖慢探针。
 _PROBE_WAIT_GONE_TIMEOUT_S = 3.0
-# 依据：SIGKILL 后 /proc 条目消失的宽松上界；超时即如实上报「未消失」，
-# 不做二次猜测。
 _PROBE_SETTLE_DELAY_S = 0.05
-# 依据：子进程 spawn 到其 /proc 条目在父视图可读的稳定窗口；50ms 覆盖
-# fork 完成与 procfs 条目落盘。
 _PROBE_CHILD_LIVENESS_SLEEP_S = 2.0
-# 依据：child_stat 可读性检查期间保持子进程存活的最短时长，远大于 settle 窗口。
 _PROBE_DETACHED_LIVENESS_SLEEP_S = 5.0
-# 依据：detached 进程需活过「记录 PID → reader 判活 → killpg」整段，5s 覆盖全部后续步骤。
 _PROBE_FRESH_LIVENESS_SLEEP_S = 1.0
-# 依据：fresh 进程仅需撑过一次 stat 读取（settle 窗口之后），1s 足够。
 _PROBE_SUBPROC_TIMEOUT_S = 5
-# 依据：locker/reader 均为秒级完成的一次性 `python -c` 脚本；5s 兜底防挂死。
 _PROBE_REAP_TIMEOUT_S = 3
-# 依据：SIGKILL 后 wait 收尸通常即时；3s 兜底防僵持阻塞探针收尾。
 
-# bwrap 启动余量：镜像拉起/命名空间创建的开销上界（保守取值，非测量值）。
 _BWRAP_STARTUP_MARGIN_S = 4.0
 
-# 默认超时由上方具名时序常量推导的最坏路径上界，不再写死 15.0：
-# 探针子进程超时两段(_PROBE_SUBPROC_TIMEOUT_S*2) + 僵尸回收(_PROBE_REAP_TIMEOUT_S)
-# + /proc 消失等待(_PROBE_WAIT_GONE_TIMEOUT_S) + 稳定延迟两段
-# (_PROBE_SETTLE_DELAY_S*2) + bwrap 启动余量(_BWRAP_STARTUP_MARGIN_S)，
-# 合计 5*2+3+3.0+0.05*2+4.0 = 20.1s（覆盖 16.1s 的常量最坏路径合计并含 bwrap 启动）。
-# 来源登记：保守上界而非测量值（<undecided: 待 p95/p99 探针时长分布测量收敛>）；
-# 可用 GRAPE_ISOLATED_PIDNS_PROBE_TIMEOUT 覆盖。
 _DEFAULT_TIMEOUT_S = (
     _PROBE_SUBPROC_TIMEOUT_S * 2
     + _PROBE_REAP_TIMEOUT_S
@@ -125,10 +79,7 @@ _DEFAULT_TIMEOUT_S = (
 )
 
 _PROBE_DETAIL_TAIL_CHARS = 400
-# 依据：失败详情仅取 stderr 尾部作归因线索，限长保证日志/告警载荷有界。
 
-# 探针在隔离进程内执行；只用标准库、只写自己的临时目录，
-# 输出单行 JSON 供宿主解析。
 _PROBE_SOURCE = string.Template(r'''
 import fcntl, json, os, signal, subprocess, sys, tempfile, time
 
@@ -272,21 +223,10 @@ print(json.dumps(out))
 
 
 def _python_ro_paths() -> tuple[str, ...]:
-    """探针解释器解析链上每一层目录（bwrap 内可执行被挂载的系统外 Python）。
-
-    venv 的 `bin/python` 常是多层 symlink（bin/python → cpython-3.12…/bin/python3.12，
-    其目录本身又是 uv 管理的 symlink 指向真实安装树）。只绑 realpath 终点目录时，
-    bwrap 内 execvp 解析链走不到终点（中间 symlink 段未挂载 → ENOENT），自检恒 degrade。
-    故对解析链逐段收集 dirname。
-    """
     candidates = [
         sys.prefix,
         sys.base_prefix,
     ]
-    # Named guard for the symlink resolution chain: 16 covers the deepest
-    # observed chains (venv bin/python -> cpython -> uv-managed install tree);
-    # `visited` additionally detects cycles so a symlink loop cannot silently
-    # burn the whole budget (QA CS2-01).
     resolved = sys.executable
     visited: set[str] = set()
     for _ in range(_SYMLINK_RESOLVE_MAX_STEPS):
@@ -346,7 +286,6 @@ def _judge_probe(data: dict) -> tuple[bool, str]:
 
 
 def run_isolated_probe(*, timeout: float | None = None) -> dict:
-    """在真实隔离装配里运行一致性探针，返回结构化结果。"""
     from src.domains.runtime.agents.sandbox._compat_module import build_bwrap_cmd
 
     workdir = ""
@@ -363,10 +302,6 @@ def run_isolated_probe(*, timeout: float | None = None) -> dict:
                 "isolated": False,
             }
         cmd = wrap + [sys.executable, "-c", _PROBE_SOURCE]
-        # venv 解释器是多层 symlink：pyvenv.cfg 的 home 指向中间 symlink 段，该段
-        # 在沙箱内不可整体 bind（bwrap 对 symlink 目录 bind 报 ENOENT），Python 会
-        # 回退到编译期前缀 /install 找不到 stdlib。显式 PYTHONHOME 指向已 ro-bind
-        # 的 base_prefix 真实树，stdlib 解析不经过 symlink 段。
         probe_env = dict(os.environ)
         probe_env["PYTHONHOME"] = sys.base_prefix
         proc = subprocess.run(
@@ -430,7 +365,6 @@ def run_isolated_probe(*, timeout: float | None = None) -> dict:
 
 
 def degradation_status() -> dict:
-    """当前进程是否处于隔离 PID/proc 能力降级标记。"""
     flag = (os.environ.get(DEGRADED_ENV) or "").strip()
     return {
         "degraded": flag in ("1", "true", "yes"),
@@ -448,12 +382,6 @@ def _resolve_mode(mode: str | None) -> str:
 
 def startup_selfcheck(*, mode: str | None = None, timeout: float | None = None,
                       log_sink=None) -> dict:
-    """worker 启动自检：ok / degraded / fail-fast。
-
-    strict：探针不一致（含隔离装配不可用）抛 PidNsSelfCheckError 阻断启动。
-    degrade（默认）：显式写降级标记与告警，继续启动，不静默通过。
-    off：显式关闭自检，清掉旧降级标记。
-    """
     resolved = _resolve_mode(mode)
     say = log_sink or (lambda msg: logger.warning(msg))
 
@@ -482,10 +410,6 @@ def startup_selfcheck(*, mode: str | None = None, timeout: float | None = None,
 
     os.environ[DEGRADED_ENV] = "1"
     os.environ[DEGRADED_REASON_ENV] = reason
-    # Surface the degradation through the startup metrics counter as well
-    # (not only the WARNING log + env markers), matching card_sources.py /
-    # skill_sync.py. No-op when the metrics collector is not installed
-    # (worker package without prometheus_client).
     record_startup_degraded("isolated_pidns", reason)
     say(f"[ISOLATED_PIDNS_DEGRADED] isolated pid namespace capability degraded: "
         f"reason={reason} detail={detail}")
@@ -495,20 +419,6 @@ def startup_selfcheck(*, mode: str | None = None, timeout: float | None = None,
 
 
 def run_startup_gate(log, *, exit_code=EXIT_PREFLIGHT_FAILED) -> dict:
-    """Shared startup gate for the agent and cloud_worker entry points.
-
-    Runs the isolated-pidns startup self-check once and routes the outcome:
-    strict-mode failures (``PidNsSelfCheckError``) exit with ``exit_code``;
-    degrade-mode failures carry the explicit degradation marker written by
-    ``startup_selfcheck`` itself.
-
-    Unexpected exceptions are deliberately NOT caught here: swallowing them
-    into a bare warning would start the process without either a fail-fast
-    exit or an explicit degradation marker. Genuine probe outcomes are already
-    classified (ok / degraded / fail-fast) by ``startup_selfcheck``; anything
-    else must propagate so startup fails loudly instead of running in an
-    undeclared state.
-    """
     try:
         status = startup_selfcheck(log_sink=lambda m: log.warning(m))
     except PidNsSelfCheckError as exc:

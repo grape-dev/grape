@@ -1,4 +1,3 @@
-"""VCS 角色映射的三平台 fixture：不依赖真实个人凭据。"""
 
 from __future__ import annotations
 

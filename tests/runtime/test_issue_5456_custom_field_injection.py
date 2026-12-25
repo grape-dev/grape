@@ -1,12 +1,3 @@
-"""Issue #5456：custom_fields 密文/非密一致注入 + 可区分缺失原因码 + 脱敏。
-
-契约：
-1. `is_secret=true` 与同级非密字段在场景注入/autopilot 注入链路中一致进 env；
-2. 缺失信号可区分「场景/任务未配置」（scene_custom_field_not_configured）与
-   「已配置但注入链路丢失」（scene_custom_field_injection_lost），附字段名；
-3. 审计/自查输出不含字段值（密文与非密同构脱敏）；
-4. autopilot 更新时密文占位/空值不得静默清空旧值（原始丢失根因）。
-"""
 import json
 import logging
 import sqlite3
@@ -106,7 +97,6 @@ class TestAuditClassification:
         assert by_name["LOST_TOKEN"]["status"] == FIELD_STATUS_INJECTION_LOST
 
     def test_reason_codes_are_not_dead_precheck_registration(self):
-        """静态 precheck 在注入前运行，不产出注入态原因码，故不登记死开关面。"""
         from src.domains.runtime.scene_precheck import REASON_CODES
         assert SCENE_CUSTOM_FIELD_NOT_CONFIGURED not in REASON_CODES
         assert SCENE_CUSTOM_FIELD_INJECTION_LOST not in REASON_CODES
@@ -125,7 +115,6 @@ class TestAuditClassification:
         assert "super-secret" not in text
 
     def test_dev_envelope_invalid_plaintext_returns_nonempty_status(self):
-        """开发模式信封内坏明文不得回 {} + 空 status（否则审计侧不触发 degraded）。"""
         from src.domains.runtime.engine.env_extra_security import (
             ENV_EXTRA_PLAINTEXT_INVALID,
             decrypt_env_extra_with_status,
@@ -311,7 +300,6 @@ class TestAutopilotSecretPreserve:
 
     def test_preserved_secret_survives_roundtrip_to_injection(self, env, monkeypatch,
                                                               tmp_path):
-        """原始丢失回归：更新时密文占位被清空 → 注入链路拿到空值表现为未注入。"""
         conn, ap, user = env
         ap.update_task(7, ap.UpdateTaskBody(custom_fields=[
             {"name": "SCAN_BRANCH", "value": "dev"},
@@ -342,7 +330,6 @@ class _Conn:
 
 
 def _fake_read_cursor(row):
-    """runtime 域读连接伪桩（归域后 _audit 走 _dbreg.read_cursor_for）。"""
     import contextlib
 
     @contextlib.contextmanager
@@ -361,7 +348,6 @@ class TestEnvAuditEndpoint:
         monkeypatch.setattr(rt._dbreg, "read_cursor_for",
                             _fake_read_cursor(row), raising=True)
         monkeypatch.setattr(rt, "ensure_task_access", lambda *a, **k: None, raising=True)
-        # 场景任务默认无 autopilot 关联，隔离 DB 探测；关联场景用例再覆盖。
         monkeypatch.setattr(rt, "_load_autopilot_custom_fields",
                             lambda _tid, _iid="": ([], False), raising=True)
         monkeypatch.setattr(store, "get_scene_advanced_options", lambda *a, **k: {
@@ -439,7 +425,6 @@ class TestEnvAuditEndpoint:
         assert out["injected_empty"] == ["EMPTY_FLAG"]
 
     def test_endpoint_marks_configured_unknown_on_env_decrypt_failure(self, monkeypatch):
-        """env 解密失败只回 {}：不得把已配置字段误报 injection_lost（Spec-High）。"""
         import src.domains.runtime.engine.env_extra_security as sec
         import src.domains.runtime.routes.runtime as rt
 
@@ -458,7 +443,6 @@ class TestEnvAuditEndpoint:
                    for a in out["custom_fields"])
 
     def test_endpoint_rejects_invalid_or_reserved_configured_names(self, monkeypatch):
-        """注入侧跳过的非法/保留名字段，审计侧不得报 injection_lost（Spec-Med）。"""
         import src.domains.runtime.routes.runtime as rt
 
         env = {"GRAPE_SCENE_ID": "scene-5456", "PLAIN_FLAG": "on"}
@@ -511,12 +495,10 @@ class TestEnvAuditEndpoint:
         assert exc.value.status_code == 400
 
     def test_endpoint_prefers_task_side_config_for_historical_autopilot(self, monkeypatch):
-        """历史 autopilot 行 issue_id 非合成键：有关联 agent_task_id 时任务侧权威。"""
         import src.domains.runtime.routes.runtime as rt
 
         env = {"GRAPE_SCENE_ID": "scene-5456", "REPORT_TOKEN": "super-secret"}
         self._patch_runtime(monkeypatch, rt, env)
-        # 默认场景回退解析出非空 scene_fields；任务侧关联配置必须覆盖它。
         monkeypatch.setattr(rt, "_load_autopilot_custom_fields",
                             lambda _tid, _iid="": ([
                                 {"name": "REPORT_TOKEN", "value": "x",
@@ -532,7 +514,6 @@ class TestEnvAuditEndpoint:
 
 
 class TestTerminalEnvAudit:
-    """QA 复审 Spec-Low(test)：失败/非 0 收尾必须回传 env_audit。"""
 
     def _patch_service(self, monkeypatch, rt):
         monkeypatch.setattr(rt, "ensure_task_access", lambda *a, **k: None, raising=True)
@@ -587,7 +568,6 @@ class TestTerminalEnvAudit:
 
 
 class TestAutopilotProvenance:
-    """QA 复审 Spec-High：autopilot 来源解析不得依赖 agent_task_id 回写/默认场景回退。"""
 
     def test_issue_ref_round_trips_task_id(self):
         from src.domains.runtime.engine import scheduler
@@ -600,7 +580,6 @@ class TestAutopilotProvenance:
         assert autopilot_task_id_from_issue_ref("autopilot-") == 0
 
     def test_load_does_not_depend_on_agent_task_id_writeback(self, monkeypatch):
-        """direct 历史行 agent_task_id 为空也不影响：直接由合成 issue 键还原。"""
         import src.domains.mgmt.public as mgmt_public
         import src.domains.runtime.routes.runtime as rt
 
@@ -629,7 +608,6 @@ class TestAutopilotProvenance:
         monkeypatch.setattr(rt._dbreg, "read_cursor_for",
                             _fake_read_cursor(row), raising=True)
         monkeypatch.setattr(rt, "ensure_task_access", lambda *a, **k: None, raising=True)
-        # 默认场景回退若被调用会返回非空 scene_fields：必须被 autopilot 来源短路。
         def _fail_resolve(*_a, **_k):
             raise AssertionError("autopilot 任务不应走默认场景回退")
         monkeypatch.setattr(store, "resolve_scene_id", _fail_resolve, raising=True)

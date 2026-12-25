@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""生成/校验内部端点契约快照（方案 §6.3）。
-
-对外契约（`/api/*`）走 `src/api/openapi.py` 的 `/openapi.json`，**内部端点不进对外契约**
-（`include_in_schema=False`，避免经 /docs 暴露）。因此内部端点需要独立快照：
-
-  docs/weekly-11/internal-contract.json
-    {"routes": [{domain, method, path, operation_id, summary}...]}
-
-命名约束：`operation_id` 必须形如 `<domain>_<resource>_<action>`（CLI 按 operationId 生成）。
-
-用法：
-  python3 scripts/gen_internal_contract.py            # 刷新快照
-  python3 scripts/gen_internal_contract.py --check    # 漂移即失败（CI）
-"""
 from __future__ import annotations
 
 import argparse
@@ -26,7 +12,6 @@ REPO = Path(__file__).resolve().parents[1]
 OUT = REPO / "docs" / "weekly-11" / "internal-contract.json"
 sys.path.insert(0, str(REPO))
 
-# 挂载口径必须与 src/api/server_common.attach_internal_routes 一致
 _DOMAIN_ROUTERS = (
     ("mgmt", "src.domains.mgmt.routes.internal", ("readonly_router", "xwrite_router")),
     ("runtime", "src.domains.runtime.routes.internal", ("router",)),
@@ -58,7 +43,6 @@ def collect() -> dict:
                         "summary": (getattr(r, "summary", None) or "").strip(),
                     })
     routes.sort(key=lambda r: (r["domain"], r["path"], r["method"]))
-    # 去重（同一 router 被两个 attr 导出时）
     seen, unique = set(), []
     for r in routes:
         key = (r["domain"], r["method"], r["path"])

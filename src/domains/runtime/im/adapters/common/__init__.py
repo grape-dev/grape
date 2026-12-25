@@ -1,4 +1,3 @@
-"""IM 渠道适配器共享实现（Issue #7360 / #7728）。"""
 
 from .outbound import redact_payload, retry_after_seconds
 from .seen import (

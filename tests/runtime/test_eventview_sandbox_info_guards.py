@@ -1,13 +1,3 @@
-"""[spec 2026-11-14-eventview-cred-uid8-fix] 前端源码守卫（防功能丢失/回退）。
-
-守卫 EventView.vue 沙箱引擎信息位（grape commit cbb62e7bb）：
-  - 必须消费 credential_uid8（条件 + 展示，≥2 处）；
-  - title 线索必须是真实服务名形态 sandbox-worker-<uid8>；
-  - 语义红线：不得回退到 info.credential_id 旧形态（id 不是服务名锚，
-    展示 id 会给运维一条 systemctl 查不到的断链线索——本次修正的本体）。
-
-dist（static-dist/viewjs/）是 gitignore 的本地产物，守卫锚在 .vue 源上。
-"""
 import os
 
 _REPO = os.path.join(os.path.dirname(__file__), "..", "..")

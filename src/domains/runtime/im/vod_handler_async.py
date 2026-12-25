@@ -11,9 +11,6 @@ from src.kernel.owner_db import db_pair
 from src.domains.runtime.im.reply_limits import MAX_REPLY_CHARS
 from src.kernel.user_ids import norm_uid
 
-# 本文件属 runtime 域，但 VOD IM 引擎由 mgmt 进程启动执行；devops_agent_session /
-# vod_conversations / agent_runtimes 都是 runtime 基表，进程本域连接会 1146。
-# 绑 runtime owner 代理（单库/无 DSN 自动回落 session_manager.db，零回归）。
 db, db_lock = db_pair("runtime")
 
 
@@ -52,17 +49,12 @@ def _repo_app_ids(repo_key: str) -> set:
     try:
         from src.domains.mgmt import public as _mgmt_public
         return _mgmt_public.installation_repo_app_ids_any(repo_key)
-    except Exception as exc:  # noqa: BLE001 - 安装表读不到不该阻断 VOD 会话解析
+    except Exception as exc:
         log.debug(f"VOD repo app ids unavailable (repo={repo_key}): {exc}")
         return set()
 
 
 def _decrypt_session_token(raw) -> str:
-    """devops_agent_session.repo_gitcode_token 读侧统一解密（明文/空串直通）。
-
-    迁移 202612190003 把存量就地加密；解不开（密钥环变更）按空串处理——调用方拿到
-    空 token 会走「运行时现取」路径，不会把密文当 token 发出去。
-    """
     val = str(raw or "")
     if not val:
         return ""
@@ -70,7 +62,7 @@ def _decrypt_session_token(raw) -> str:
         from src.domains.mgmt.public import repo_secret_decrypt as _dec
 
         return _dec(val) or ""
-    except Exception:  # noqa: BLE001 - 解密失败不得阻断 VOD 会话
+    except Exception:
         return ""
 
 
@@ -122,7 +114,7 @@ def _list_vod_repos(bot_app_id: str) -> list:
     try:
         from src.domains.mgmt import public as _mgmt_public
         return [{"repo_key": k} for k in _mgmt_public.installation_repo_keys_by_app_any(bot_app_id)]
-    except Exception as exc:  # noqa: BLE001 - 无候选不阻断 /repo，回退「无候选」卡片分支
+    except Exception as exc:
         log.debug(f"VOD repo list unavailable (app={bot_app_id}): {exc}")
         return []
 
@@ -263,8 +255,6 @@ def _build_vod_prompt(evt: dict, skill_name: str, skill_path: str = "") -> str:
     parts.append("## 角色定义")
     parts.append(_VOD_ROLE_DEFINITION)
 
-    # 替换服务基址占位符：{{SERVER_URL}} = 业务 API、{{RUNTIME_SERVER_URL}} = 回连基址
-    # （Issue #1577 / 架构审查 M3；worker 端会再替换一次，幂等）
     try:
         from src.kernel.prompt_builder import _apply_server_url_placeholders
         return _apply_server_url_placeholders("\n".join(parts))
@@ -284,13 +274,10 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
             skill_path = get_skill_path(agent_session.get("skill_id"))
         except Exception:
             pass
-    # R20.17.1: 不从 session 读旧 token，改为调 TokenResolver.resolve() 获取最新 token
-    # R20.17.2: session 中的 repo_gitcode_token 仍保留（兼容 A2A 鉴权），但 VOD handler 不直接使用
     from src.kernel.token_service import resolve_repo_token
     _token_result = resolve_repo_token(repo_key)
     repo_token = _token_result.token
     if not repo_token:
-        # R20.17.3: token 过期短路时 VOD handler 获取空 token → 不启动 agent
         log.warning(f"VOD handler: no token for {repo_key} (expired or not configured), agent will not start")
         return f"⚠️ 仓库 {repo_key} 的 Token 已过期，VOD Agent 无法启动，请在设置页重新绑定 Token"
 
@@ -305,11 +292,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
     exit_code = -1
     _error_detail = ""
     start_time = time.time()
-    # Issue #2395：VOD 路径同样注入运行时契约四变量（ACCOUNT/GRAPE_ISSUE_ID/
-    # DEVOPS_EVENT_TYPE/GRAPE_WORK_BRANCH）。ACCOUNT=触发人账号（≠ repo_key）；
-    # ISSUE_NUMBER 供 executor 解析内部 GRAPE_ISSUE_ID，work_branch 由 executor 按场景回退。
     _contract_env = {}
-    # Issue #6851：VOD 真实事件来源随快照下发（空 type 键不再吞掉真值，回退 vod_signal）。
     _vod_event_type = str(evt.get("type") or evt.get("event_type") or "vod_signal").strip()
     _contract_env["DEVOPS_EVENT_TYPE"] = _vod_event_type
     _vod_actor = str(evt.get("actor") or "").strip()
@@ -327,11 +310,10 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
     kind = runtime_execution_kind(engine_id)
     _mu = None
     if kind != EXEC_MODE_DIRECT:
-        # 入队 + 轮询：任务由远端 RuntimeAgent claim 执行（见 multi-runtime-instance-design）
         from src.domains.runtime.engine.service import enqueue_task, wait_task_terminal
         runtime_id = engine_id
         if runtime_id:
-            _queue_repo_token = ""  # D101（2026-12-19 补齐）：task 行 token 退役，claim 时服务端现取注入
+            _queue_repo_token = ""
             if _token_result.level == "user":
                 _queue_repo_token = ""
             from src.kernel.prompt_builder import resolve_task_server_env
@@ -347,8 +329,6 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
                 repo_gitcode_token=_queue_repo_token,
                 skill_path=skill_path or "",
                 skill_id=agent_session.get("skill_id", 0) or 0,
-                # Issue #1577：与事件/Web chat 同源注入两项服务基址，远端 VOD worker
-                # 的业务命令（issues/git-repo）免 --base-url 可用。
                 env_extra={**resolve_task_server_env(runtime_id),
                            **chat_repo_env(repo_key), **_contract_env},
             )
@@ -367,9 +347,6 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
             final_text = ""
             exit_code = -1
     else:
-        # Issue #95：direct 模式不走 worker 物化，手动替换占位符为实际路径
-        # _build_project_info_section 生成 {{PROJECT_INFO_DIR}}，新增 {{KNOWLEDGE_DIR}} 引导
-        # direct 模式不物化文件，替换为 ws 下的路径（agent 可读到本地原始文件）
         _ws_proj = os.path.join(wsd, ".project-info")
         _ws_know = os.path.join(wsd, ".knowledge")
         prompt = prompt.replace("{{PROJECT_INFO_DIR}}", _ws_proj)
@@ -377,7 +354,6 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
         _user_token = ""
         if _token_result.level == "user":
             _user_token = _token_result.token
-        # 用量采集（审计 2026-10-17）：VOD Bot 的 DIRECT 运行以前不记 token
         from src.domains.insight.public import master_run, new_run_id
         _mu = master_run("vod", new_run_id("vod"), engine=_be, cwd=wsd,
                         session_id=runtime_session_id,
@@ -427,7 +403,6 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
 
     duration = time.time() - start_time
 
-    # 仅当创建了 Issue 时才写入 events 审计记录
     if final_text and re.search(r'/issues/\d+', final_text):
         from src.domains.runtime.event_store import append_event, update_event_complete
         user_msg = evt.get("payload", {}).get("user_message", "")
@@ -462,10 +437,6 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
     except Exception:
         pass
 
-    # R20.9.5: direct 模式 agent 执行后 401 标记
-    # 核心目的不是提示，而是标记——不标记会导致下次 VOD agent 启动时
-    # TokenResolver 不短路 → 继续用过期 token → 401 → 不标记 → 死循环
-    # 基于 error 事件数据和 done 事件的 errors/stderr 字段判断，不扫 final_text
     if exit_code != 0 and repo_key and _error_detail:
         _err_lower = _error_detail.lower()
         _is_401 = is_auth_401_error(_err_lower)

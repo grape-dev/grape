@@ -1,18 +1,3 @@
-"""Issue #5931：pull_request_updated 任务 env 必须刷新为权威 PR head。
-
-回归现场：PR #2946 新 head `d1453e89…` 触发的 QA 任务，env 的
-`GRAPE_REVIEW_HEAD_SHA` / `GRAPE_DELIVERY_SHA` 仍是上一轮已归档的旧 head
-`6fc686f0…`。根因两层：
-
-1. `a2a_dispatch.apply_a2a_sha_authority` 已用 pulls.get 解析权威 delivery_sha，
-   但写 `evt["_env_extra"]` 用 `setdefault`，旧值存在时永不刷新；
-2. `event_pipeline._inject_issue_pr_env` 在 `_env_extra` 合并之后又用 webhook
-   payload 的 head 无条件覆盖，权威值被滞后的 payload 覆盖回去。
-
-覆盖：权威值覆盖旧 payload、注入侧不以 payload 覆盖权威、inspector（qa）在
-未经过 A2A 派发时以 pulls.get 为准、解析失败降级保留旧值并显式标注，以及
-`GRAPE_DELIVERY_SHA` 与 `GRAPE_REVIEW_HEAD_SHA` 同源。
-"""
 from __future__ import annotations
 
 import inspect
@@ -128,7 +113,6 @@ def test_inject_degrades_and_annotates_when_live_head_unresolved(monkeypatch):
 
 
 def test_qa_delivery_sha_full_chain_from_authoritative_a2a_head(monkeypatch):
-    """真实装配链：A2A 权威 head → env 注入 → QA 交付 env 落 GRAPE_DELIVERY_SHA。"""
     import src.domains.runtime.engine.repogit as repogit
     from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
     from src.domains.runtime.engine.repogit import (
@@ -144,7 +128,6 @@ def test_qa_delivery_sha_full_chain_from_authoritative_a2a_head(monkeypatch):
     }
     apply_a2a_sha_authority(RK, 0, "qa", evt, evt["payload"])
     env = dict(evt["_env_extra"])
-    # 注入侧收到的仍是滞后 payload head（OLD_SHA），不能被它覆盖权威值。
     _inject_issue_pr_env(env, _pr_updated_evt(sha=OLD_SHA), RK, "qa")
 
     assert env["GRAPE_REVIEW_HEAD_SHA"] == NEW_SHA
@@ -159,7 +142,6 @@ def test_qa_delivery_sha_full_chain_from_authoritative_a2a_head(monkeypatch):
 
 
 def test_qa_delivery_sha_empty_when_alignment_not_verified():
-    """未对齐时不得把 env 的 review head 兜底成交付 sha（防未核验 head 冒充）。"""
     from src.domains.runtime.engine.repogit import (
         _build_qa_delivery_env, _delivery_info)
 
@@ -173,7 +155,6 @@ def test_qa_delivery_sha_empty_when_alignment_not_verified():
 
 
 def test_inject_does_not_trust_existing_head_without_source(monkeypatch):
-    """缺 SOURCE 的旧 head 不得被反向标成权威，须重新 pulls.get。"""
     import src.domains.runtime.engine.repogit as repogit
 
     called = []
@@ -191,7 +172,6 @@ def test_inject_does_not_trust_existing_head_without_source(monkeypatch):
 
 
 def test_inject_marks_unverified_source_when_provenance_missing_and_query_fails(monkeypatch):
-    """缺 SOURCE 且实时解析失败：保留事件 head 但显式标记 unverified_source。"""
     import src.domains.runtime.engine.repogit as repogit
 
     monkeypatch.setattr(
@@ -205,7 +185,6 @@ def test_inject_marks_unverified_source_when_provenance_missing_and_query_fails(
 
 
 def test_inject_degrades_on_pr_query_rejection(monkeypatch):
-    """rejection（404/鉴权）不得与抖动混同，显式标注且不冒充已核验。"""
     import src.domains.runtime.engine.repogit as repogit
 
     monkeypatch.setattr(
@@ -234,7 +213,6 @@ def test_inject_degrades_on_invalid_pr_number(monkeypatch):
 
 
 def test_delivery_sha_readers_use_authoritative_review_head():
-    """审计：direct/worker 建树都以 `GRAPE_REVIEW_HEAD_SHA` 为交付 sha 来源。"""
     from src.domains.runtime.engine import agent, direct_executor
 
     direct_src = inspect.getsource(direct_executor._execute_agent_inner)

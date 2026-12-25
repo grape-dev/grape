@@ -1,4 +1,3 @@
-"""微信媒体射测试（Issue #1728 M2）——AES-128-ECB + PKCS#7 + CDN 上传。"""
 import base64
 import os
 

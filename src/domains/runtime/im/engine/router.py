@@ -144,7 +144,6 @@ class Router:
             self._dedup.mark(inst.installation_id, msg)
             return None
 
-            # P1：MediaWorkQueue.enqueue 非阻塞入队，VLM 理解在 worker 侧异步执行
         binding = self._bindings.get(inst.installation_id, binding_key(msg.source))
         route = resolve_route(inst, binding, self._explicit_agent(msg))
 
@@ -156,8 +155,6 @@ class Router:
             self.calls.append(("media_enqueued", msg.event_id))
 
         persisted = await self._append_message(session, msg)
-        # 仅 append_message 确认落库（含 dedup marked 同事务）后才撤销 claim 待写；
-        # 落库失败时保留待写，避免 dedup 位永久缺失导致重启重放。
         self._dedup.mark(inst.installation_id, msg, persisted=persisted is True)
 
         command = self._parse_command(msg.command_text or msg.text)

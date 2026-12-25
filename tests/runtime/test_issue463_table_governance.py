@@ -1,10 +1,3 @@
-"""Issue #463: agent_tasks 表体积治理测试（P0/P1/P2/P3）。
-
-- P0: cleanup_old_agent_tasks_fields 清理 10 个字段、保留期 7 天
-- P1: delete_old_agent_tasks 90 天终态分批整行删除（连带 task_messages）
-- P2: enqueue_task URL 优先单写（有 OBS URL 的文件不再内联 MEDIUMTEXT）
-- P3: agent_tasks 行数/体积指标 + 告警阈值规则
-"""
 import json
 import os
 import sys
@@ -15,17 +8,9 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-# 注意：session_manager 的 db/db_lock 一律在测试函数内导入（与 test_issue357_health.py 一致）——
-# conftest 会话级 fixture 会重建 session_manager.db，模块级绑定会拿到失效连接（conftest.py 注释）。
 
 
 def _align_db(*mod_names):
-    """把指定模块的 db/db_lock 对齐到当前 session_manager 单例。
-
-    混跑时其他测试模块（如 test_issue_337_list_handoff）会在收集期 reload(session_manager)
-    重绑全局 db 且不恢复，收集期捕获引用的模块会与之分裂（写 A 库读 B 库）；
-    先例见 test_issue_178_task_creator.py D43。
-    """
     import importlib
     from src.kernel.session_manager import db as _sm_db, db_lock as _sm_lock
     for name in mod_names:
@@ -86,7 +71,6 @@ def teardown_function():
     _clean()
 
 
-# ---------- P0 ----------
 
 def test_p0_retention_is_7_days():
     from src.domains.runtime.engine.table_maintenance import _AGENT_TASKS_RETENTION_DAYS
@@ -104,7 +88,7 @@ def test_p0_cleanup_nullifies_all_10_fields_for_old_completed():
         c = db.cursor()
         c.execute(f"SELECT {_COLS} FROM agent_tasks WHERE id='t463_old'")
         row = dict(zip(_ALL_FIELDS, c.fetchone()))
-    assert row["prompt"] == ""          # NOT NULL 列置空串
+    assert row["prompt"] == ""
     assert row["result_text"] == ""
     for k in ("skill_files", "project_info_files", "project_info_meta", "knowledge_files",
               "env_extra", "errors", "stderr", "usage_json"):
@@ -127,7 +111,6 @@ def test_p0_cleanup_keeps_recent_completed_and_running():
         assert c.fetchone()[0] == "old result"
 
 
-# ---------- P1 ----------
 
 def test_p1_delete_old_terminal_tasks_and_messages():
     from src.domains.runtime.engine.table_maintenance import delete_old_agent_tasks
@@ -141,7 +124,6 @@ def test_p1_delete_old_terminal_tasks_and_messages():
             c.execute("INSERT INTO task_messages (task_id, seq, type, content) VALUES (?,?,?,?)",
                       (tid, 1, "text", "m"))
             db.commit()
-    # 保留：90 天内的终态 / 90 天前的非终态
     recent = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
     _insert_task("t463_recent_c", "completed", recent)
     _insert_task("t463_running_old", "running", _OLD)
@@ -159,7 +141,6 @@ def test_p1_delete_old_terminal_tasks_and_messages():
         assert c.fetchone()[0] == 2
 
 
-# ---------- P2 ----------
 
 class _FakeStorage:
     def generate_file_urls(self, filtered_files):
@@ -191,7 +172,6 @@ def test_p2_enqueue_url_wins_over_inline_content():
             c.execute("SELECT project_info_files, knowledge_files, project_info_file_urls, "
                       "knowledge_file_urls FROM agent_tasks WHERE id=?", (tid,))
             pif, kf, pifu, kfu = c.fetchone()
-        # 有 URL 的键内联内容置空（URL 优先单写）；无 URL 的键保留内联兜底
         assert json.loads(pif)["project-graph.md"] == ""
         assert json.loads(pif)["member/extra.md"] == "M"
         assert json.loads(kf)["agent/tips.md"] == "K"
@@ -203,7 +183,6 @@ def test_p2_enqueue_url_wins_over_inline_content():
             db.commit()
 
 
-# ---------- P3 ----------
 
 def test_p3_seed_rules_cover_agent_tasks_metrics():
     from src.domains.insight.observability import alerts as al

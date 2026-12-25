@@ -1,15 +1,3 @@
-"""Issue #5214 — chat 文件附件（至少 .xlsx）上传/解析/读取回归。
-
-MR !3138 第 1 轮整改后口径（A5/A9/C1）：
-  1. ChatMessage 保留 file_data 字段（pydantic 不丢字段）
-  2. _parse_chat_file_items：合法 / 超限 / 不支持类型 / 非法 base64
-  3. _save_chat_files 经存储抽象写入（A5）：返回对象 key，本地 LocalStorage
-     显式降级；marker 只含 URL（不携带本地磁盘路径）
-  4. _understand_files：xlsx 内容注入 prompt；解析失败结构化错误
-  5. GET /api/chat/file/{conv_id}/{filename} 回读（A9 鉴权 + 会话归属）：
-     无凭据 → 401；他人会话 → 403；路径/扩展名非法 → 400；缺失 → 404
-  6. C1：落盘对象为 AES-GCM 密文（ENC1 前缀、非明文 zip），读回自动解密
-"""
 import base64
 import io
 import json
@@ -85,7 +73,6 @@ def _conv_id():
 
 
 def _ensure_conversation(conv_id: str, user_id: int) -> None:
-    """直接插行固定 conv_id（create_conversation 自生成 id，不适合本测试）。"""
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         db.cursor().execute(
@@ -124,16 +111,13 @@ def test_save_files_via_storage_abstraction_and_key_markers():
     conv_id = _conv_id()
     saved = _save_chat_files(_file_data(), conv_id)
     assert len(saved) == 1
-    # A5：记录携带对象 key（非本地路径）；URL 仍由 conv_id+filename 确定
     assert saved[0]["key"] == chat_file_key(conv_id, saved[0]["filename"])
     assert saved[0]["url"] == f"/api/chat/file/{conv_id}/{saved[0]['filename']}"
-    # 存储抽象可读回（本地 LocalStorage 显式降级形态）
     storage = get_chat_file_storage()
     assert storage.backend_name() == "local"
     assert storage.exists(saved[0]["key"])
     marker = _build_file_markers(saved)
     assert f"[chat_file:{saved[0]['url']}:{saved[0]['name']}]" in marker
-    # marker 不携带本地磁盘路径
     assert CHAT_FILE_STORAGE_DIR not in marker and "/root/" not in marker
 
 
@@ -163,14 +147,11 @@ def test_saved_object_is_encrypted_at_rest():
     assert os.path.isfile(local_path)
     with open(local_path, "rb") as f:
         blob = f.read()
-    # C1：AES-GCM 密文（ENC1 前缀），非明文 xlsx zip（PK 头）
     assert blob.startswith(b"ENC1")
     assert not blob.startswith(b"PK")
 
 
 def test_enc_key_survives_process_restart_roundtrip(monkeypatch):
-    """C1 第 4 轮：重启复现——清进程内 key 缓存 + 重新 _load_enc_key，
-    回读同一把 .enc_key，旧附件仍可解密读回。"""
     monkeypatch.delenv("GRAPE_CHAT_FILE_ENC_KEY", raising=False)
     chat_files.reset_chat_file_enc_key()
     conv_id = _conv_id()
@@ -183,14 +164,12 @@ def test_enc_key_survives_process_restart_roundtrip(monkeypatch):
     key_before = chat_files._load_enc_key()
     assert key_before is not None and len(key_before) == 32
 
-    # 模拟重启：进程内缓存清空，重新走 _load_enc_key（应回读而非重新生成）
     chat_files.reset_chat_file_enc_key()
     key_after = chat_files._load_enc_key()
     assert key_after == key_before
     with open(key_path, "rb") as f:
         assert f.read() == key_before
 
-    # 旧附件仍可解密读回
     from fastapi.testclient import TestClient
     client = TestClient(app)
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": UID, "username": "owner"}
@@ -200,7 +179,6 @@ def test_enc_key_survives_process_restart_roundtrip(monkeypatch):
 
 
 def test_enc_key_corrupt_file_raises_encryption_unavailable(monkeypatch):
-    """C1 第 4 轮：.enc_key 损坏（长度≠32）→ 统一 EncryptionUnavailable 错型。"""
     monkeypatch.delenv("GRAPE_CHAT_FILE_ENC_KEY", raising=False)
     os.makedirs(CHAT_FILE_STORAGE_DIR, exist_ok=True)
     key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
@@ -214,8 +192,6 @@ def test_enc_key_corrupt_file_raises_encryption_unavailable(monkeypatch):
 
 
 def test_obs_backend_without_env_key_writes_no_local_key_file(monkeypatch):
-    """C1 第 4 轮：OBS 后端缺 env key → 提前返回，不写本地 .enc_key
-    （旧实现会落到 f.write(None) 的 TypeError 错型）。"""
     monkeypatch.delenv("GRAPE_CHAT_FILE_ENC_KEY", raising=False)
     from unittest.mock import patch
     with patch("src.domains.runtime.storage.get_storage", return_value=object()):
@@ -253,17 +229,14 @@ def test_serve_file_endpoint_roundtrip_with_auth():
     client = TestClient(app)
     conv_id = _conv_id()
     _ensure_conversation(conv_id, UID)
-    # 确定性：raw 只生成一次，保存与断言共用同一份（避免 zip 时间戳导致读回比对漂移）
     raw = _xlsx_bytes()
     saved = _save_chat_files(_file_data(raw=raw), conv_id)
     url = saved[0]["url"]
 
-    # A9：无凭据 → 401
     app.dependency_overrides.pop(get_current_user_or_api_key, None)
     r = client.get(url)
     assert r.status_code == 401, (r.status_code, r.text[:200])
 
-    # 属主 → 200 + C1 解密 roundtrip
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": UID, "username": "owner"}
     r = client.get(url)
     assert r.status_code == 200, r.text
@@ -288,8 +261,6 @@ def test_serve_file_bad_path_and_missing():
     conv_id = _conv_id()
     _ensure_conversation(conv_id, UID)
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": UID, "username": "owner"}
-    # 路径穿越被 httpx 在 HTTP 层归一化（../evil/x.xlsx → /api/chat/evil/... 404 无路由），
-    # 400 分支用直接函数调用覆盖（与原第 1 轮测试口径一致）
     from fastapi import HTTPException
     from src.domains.runtime.routes.chat_files import serve_chat_file
     owner = {"id": UID, "username": "owner"}
@@ -302,6 +273,5 @@ def test_serve_file_bad_path_and_missing():
     assert exc.value.status_code == 404
     r = client.get(f"/api/chat/file/{conv_id}/missing.xlsx")
     assert r.status_code == 404
-    # 会话不存在 → 404（不暴露他人会话存在性）
     r = client.get(f"/api/chat/file/{_conv_id()}/missing.xlsx")
     assert r.status_code == 404

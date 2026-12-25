@@ -1,16 +1,3 @@
-"""global-bot-token 配置结构校验（纯逻辑，不读真实部署配置文件）。
-
-规则定义（配置结构契约）：
-  - 必填键：gitcode_api_token / gitcode_webhook_token / gitcode_oauth_client_id /
-            gitcode_oauth_client_secret / gitcode_oauth_redirect_uri / bot_usernames
-  - gitcode_api_token / oauth_client_id / oauth_client_secret 必须为非空字符串
-  - gitcode_webhook_token 必须为字符串（可空——未配置时按空串处理，不做密钥断言）
-  - gitcode_oauth_redirect_uri 必须是 http(s) 且 path 以 /api/auth/callback/gitcode 结尾
-  - bot_usernames 必须是非空列表
-
-真实部署文件 configs/global-bot-token.json 的密钥校验属部署预检职责，
-不在此处断言（测试不依赖/不读取含密钥的真实配置文件）。
-"""
 import urllib.parse
 
 REQUIRED_KEYS = [
@@ -24,7 +11,6 @@ REQUIRED_KEYS = [
 
 
 def _problems(cfg: dict) -> list[str]:
-    """返回配置中违反契约的所有问题列表（空 = 合法）。"""
     probs = []
     for key in REQUIRED_KEYS:
         if key not in cfg:

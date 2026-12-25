@@ -1,15 +1,3 @@
-"""Issue #6770：worker 会话（tk_）只读 runtime 任务/健康视图。
-
-巡检在 worker 会话下需要任务粒度统计，但 `runtime tasks list` / `machine health
-detail` 原被 `user_scope` 闸门拒绝（tk_ → 403）。本用例锁定方案 B 的授权边界：
-
-1. worker 会话读取**自身任务所在 runtime** 的整机任务列表与健康详情 → 200；
-2. 任务列表按 runtime 归属放行，同机跨账号任务可见（整机视图，与既有 task_detail
-   / task_logs 对 tk_ 的信任口径一致）；
-3. worker 会话语义目标指向他机 runtime → 403 `RUNTIME_READ_FORBIDDEN`；
-4. 会话尚未被设备认领（runtime_id=0 / 无任务）→ 403 `RUNTIME_READ_UNBOUND`；
-5. 无 user_scope 且非 worker 会话（接管 tko_ 语义）→ 403 `CAPABILITY_REQUIRED`。
-"""
 import pytest
 from fastapi.testclient import TestClient
 
@@ -48,7 +36,6 @@ def _insert_task(task_id, runtime_id, user_id, account, repo_key=_REPO,
 
 
 def _worker(user_id, session_key, repo_key=_REPO):
-    """Worker session user dict, matching get_current_user_or_api_key's tk_ shape."""
     return {"id": user_id, "username": "", "token": "tk_test",
             "token_type": "session_token", "auth_type": "session_token",
             "session_key": session_key, "repo_key": repo_key, "agent_type": "coding"}
@@ -81,9 +68,7 @@ def make_client():
 class TestWorkerSessionOwnRuntime:
     def test_list_tasks_own_runtime_returns_whole_device(self, make_client):
         rid = _insert_runtime(_PREFIX + "mine")
-        # 会话自身任务（worker 正在执行）
         _insert_task(_TASK_PREFIX + "self", rid, "0", "", _REPO)
-        # 同机跨账号任务：整机视图应可见（runtime 归属锚，非账户锚）
         _insert_task(_TASK_PREFIX + "other-acct", rid, "5005", "someone", _OTHER_REPO)
         client = make_client(_worker("0", _TASK_PREFIX + "self"))
         r = client.get(f"/api/runtime/runtimes/{rid}/tasks")
@@ -125,7 +110,6 @@ class TestWorkerSessionCrossRuntimeDenied:
 class TestWorkerSessionUnbound:
     def test_session_task_not_claimed_is_unbound(self, make_client):
         rid = _insert_runtime(_PREFIX + "unclaimed")
-        # 会话任务存在但未被设备认领（runtime_id=0）
         _insert_task(_TASK_PREFIX + "unclaimed", 0, "0", "")
         client = make_client(_worker("0", _TASK_PREFIX + "unclaimed"))
         r = client.get(f"/api/runtime/runtimes/{rid}/tasks")

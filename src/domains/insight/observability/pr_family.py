@@ -1,20 +1,3 @@
-"""Issue #6727：错误族修复 PR 滞留巡检（只读）。
-
-背景：生产高频错误族的修复 PR 全部滞留（无审核人 / 必需评审未过 / 冲突），其中多个
-子 PR 串行依赖同一出口 PR（dev-* → dev 同步）。逐 PR 并列告警会把一个真实卡点报成
-多条；同族错误按周复燃重复建单。本模块把「错误族 Issue → 修复 PR → 晋升 PR」三跳
-关联成一张表，先于建单做复发判定。
-
-数据与边界：
-- 数据源 = events 表 PR 生命周期事件 payload（opened/updated/merged/closed）。
-  取数走 runtime public 的 ``pr_lifecycle_rows_any``（events 归 runtime 域，
-  本模块不留 SQL）。
-- 只读铁律：不写 events / obs_alert_events，不 merge、不 assign、不改标签。
-- 阻塞码字段缺省按 unknown 处理（不出现该码，不误判为阻塞）：webhook payload 的
-  字段覆盖因平台而异，缺失只能说明「未知」，不能说明「通过」或「阻塞」。
-- 输出确定性：固定列序 + 稳定排序（父 PR 优先、age 倒序、pr 号升序），同输入
-  重复运行 rows/promotions/alerts 逐字节一致（generated_at 除外）。
-"""
 from __future__ import annotations
 
 import json
@@ -77,7 +60,6 @@ def _dt(raw: Any) -> Optional[datetime]:
 
 
 def _pr_object(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """PR 对象：优先嵌套（pull_request/merge_request/object_attributes），顶层即 PR 时回落自身。"""
     for key in ("pull_request", "merge_request", "object_attributes"):
         obj = payload.get(key)
         if isinstance(obj, dict) and any(obj.get(f) for f in ("number", "iid", "id")):
@@ -123,7 +105,6 @@ def _mergeable_state(payload: Dict[str, Any], obj: Dict[str, Any]) -> Dict[str, 
 
 
 def _normalize_issue(value: Any) -> str:
-    """issue 引用归一为纯数字（#3451 / 3451 / issue-3451 → 3451）。"""
     s = str(value or "").strip()
     if not s:
         return ""
@@ -162,12 +143,6 @@ def _blocking_codes(mergeable, approval_passed, reviewers,
 
 def _scan_open_prs(repo_keys: List[str], now: datetime,
                    threshold_hours: float) -> List[Dict[str, Any]]:
-    """在途 PR 内部行（含归并所需的全部内部字段；终态 PR 不进表）。
-
-    取数异常直接上抛：调用方据此返回 500，不能把「扫描坏了」降级成健康空表。
-    底层 ``pr_lifecycle_rows_any`` 默认按 seq 倒序 limit=20000 有界取数；
-    如后续需要更大历史窗口，应在底层 public 原语增加游标而不是在这里全量拉取。
-    """
     from src.domains.runtime.public import pr_lifecycle_rows_any
     raw = pr_lifecycle_rows_any(repo_keys)
 
@@ -233,11 +208,6 @@ def _scan_open_prs(repo_keys: List[str], now: datetime,
 
 
 def _attach_parents(rows: List[Dict[str, Any]]) -> None:
-    """父 PR 归并：子 PR 的 base = 某在途 PR 的 head → 后者是父（出口/晋升）PR。
-
-    关系完全由 base-head 推导，不依赖分支命名；未命中（base 分支没有在途出口 PR）
-    的 PR 保持 parent_pr=0，告警回退逐 PR。
-    """
     head_owner: Dict[tuple, Dict[str, Any]] = {}
     for r in rows:
         if not r["head"]:
@@ -258,11 +228,6 @@ def _attach_parents(rows: List[Dict[str, Any]]) -> None:
 
 
 def _is_promotion(r: Dict[str, Any]) -> bool:
-    """晋升 PR：dev-* 同步分支合入 dev。
-
-    base 是判据：只凭「head 被其它在途 PR 当作 base」会把普通特性栈的栈顶也标成晋升；
-    补上 base=dev 后，无子 PR 的 dev-*→dev 同步 PR 仍能单列。
-    """
     if str(r.get("base") or "").strip() != PROMOTION_BASE:
         return False
     return bool(r.get("is_parent")) or str(r.get("head") or "").startswith(PROMOTION_HEAD_PREFIX)
@@ -278,11 +243,6 @@ def _display_row(r: Dict[str, Any]) -> Dict[str, Any]:
 def patrol(user: Dict[str, Any], repo: str = "",
            age_hours: Optional[float] = None,
            promotion_age_hours: Optional[float] = None) -> Dict[str, Any]:
-    """错误族 PR 滞留巡检（只读）。返回 rows / promotions / alerts / columns。
-
-    rows：全部在途 PR（含父与子）；promotions：dev-* → dev 的晋升 PR 单列；
-    alerts：仅父 PR 一条升级告警 + 无父关系在途 PR 的逐 PR 告警。
-    """
     from src.domains.insight.observability.alerts import pr_family_alert_rows
     from src.domains.insight.observability.overview import _scope_keys
     repo_keys = _scope_keys(user, repo)
@@ -311,10 +271,6 @@ def patrol(user: Dict[str, Any], repo: str = "",
 
 
 def recurrence_check(user: Dict[str, Any], repo: str = "", issue: str = "") -> Dict[str, Any]:
-    """建单前复发判定（只读）：同族存量单名下在途 PR 未合入 → 回填存量单，不新建。
-
-    复用巡检的在途 PR 查询；命中返回存量单号 + 在途 PR 号，``create_new=false``。
-    """
     from src.domains.insight.observability.overview import _scope_keys
     want = _normalize_issue(issue)
     if not want:
