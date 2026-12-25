@@ -651,7 +651,6 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
     managed_org_name = {}
     managed_status = {}
     managed_webhook_url = {}
-    managed_bot_username = {}
     # Issue #3943 复审：托管表读取失败时组织归属未知，禁止把 org_id 置 0
     # （那会让组织隔离退化为不过滤，跨组织仓库被放行）。用哨兵标记并 fail-closed。
     _UNKNOWN_ORG = object()
@@ -690,7 +689,7 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
                 _ph = ",".join("?" * len(_chunk))
                 _c.execute(
                     "SELECT m.repo_key, m.webhook_id, m.org_id, m.host_status, COALESCE(o.name,''), "
-                    "COALESCE(m.webhook_url,''), COALESCE(m.bot_username,'') "
+                    "COALESCE(m.webhook_url,'') "
                     "FROM managed_repos m LEFT JOIN organization o ON o.id=m.org_id "
                     f"WHERE m.repo_key IN ({_ph})",
                     tuple(_chunk),
@@ -701,7 +700,6 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
                     managed_status[_r[0]] = _r[3] or ""
                     managed_org_name[_r[0]] = _r[4] or ""
                     managed_webhook_url[_r[0]] = _r[5] or ""
-                    managed_bot_username[_r[0]] = _r[6] or ""
         # Issue #4962 联调：仓库可能被「别的账号/别的组织」托管并带上对方 org_id，
         # 当前用户不是该组织成员。此时若把该 org_id 透给前端，前端会把它当作当前
         # 组织上下文（X-Org-ID）→ 整站 403「不是该组织的成员」，表现为「明明有仓库
