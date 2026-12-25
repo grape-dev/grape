@@ -87,3 +87,14 @@ def role_to_legacy(role):
         return role
     canonical = _ROLE_ALIASES.get(role, role)
     return _LEGACY_ROLES.get(canonical, canonical)
+
+
+def is_deploy_target_node(node) -> bool:
+    if not isinstance(node, dict):
+        return False
+    tokens = " ".join(str(node.get(k) or "").lower()
+                      for k in ("id", "tag", "skill", "name"))
+    if "sre" in tokens or "deploy" in tokens:
+        return True
+    return any(to_role(str(node.get(k) or "").strip().lower()) in DEPLOY_TARGET
+               for k in ("id", "tag", "skill", "name"))

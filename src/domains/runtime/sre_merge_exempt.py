@@ -12,8 +12,9 @@ _HUMAN_TERMINAL_REASONS = frozenset({
 
 _RESUMABLE_STATUSES = ("pending_review", "active", "failed", "processing")
 
-_EXEMPT_STAGES = frozenset({ROLE_VALIDATOR, "pending_review"})
-_EXEMPT_INACTIVE_STAGES = frozenset({ROLE_GENERATOR})
+_EXEMPT_STAGE_ROLES = frozenset({ROLE_VALIDATOR})
+_EXEMPT_PHASES = frozenset({"pending_review"})
+_EXEMPT_INACTIVE_STAGE_ROLES = frozenset({ROLE_GENERATOR})
 _INACTIVE_STATUSES = frozenset({"pending_review"})
 
 
@@ -165,8 +166,8 @@ def allow_sre_after_close(repo_key: str, issue_number, *,
     if not _release_pending(repo_key, issue_number):
         return False, "release_done"
     _stage_role = to_role(stage)
-    if _stage_role not in _EXEMPT_STAGES:
-        if not (_stage_role in _EXEMPT_INACTIVE_STAGES and status in _INACTIVE_STATUSES):
+    if _stage_role not in _EXEMPT_STAGE_ROLES and stage not in _EXEMPT_PHASES:
+        if not (_stage_role in _EXEMPT_INACTIVE_STAGE_ROLES and status in _INACTIVE_STATUSES):
             return False, f"stage_not_exempt:{stage or 'empty'}"
     if require_merge and not _read_merge_evidence(repo_key, issue_number):
         return False, "no_merge_evidence"

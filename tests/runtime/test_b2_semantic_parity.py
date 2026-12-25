@@ -1,6 +1,3 @@
-import inspect
-from pathlib import Path
-
 import pytest
 
 from src.kernel.agent_roles import (
@@ -96,18 +93,30 @@ def test_scene_precheck_terminal_sre_skip_role_and_legacy(monkeypatch, node):
 def test_sre_merge_exempt_stage_sets_are_role_based():
     from src.domains.runtime import sre_merge_exempt as se
 
-    assert ROLE_VALIDATOR in se._EXEMPT_STAGES
-    assert "pending_review" in se._EXEMPT_STAGES
-    assert ROLE_GENERATOR in se._EXEMPT_INACTIVE_STAGES
-    assert to_role("test") in se._EXEMPT_STAGES
+    assert ROLE_VALIDATOR in se._EXEMPT_STAGE_ROLES
+    assert "pending_review" in se._EXEMPT_PHASES
+    assert ROLE_GENERATOR in se._EXEMPT_INACTIVE_STAGE_ROLES
+    assert to_role("test") in se._EXEMPT_STAGE_ROLES
 
 
-def test_release_evidence_comparisons_use_role_symbol():
+def test_merged_pr_release_pending_routes_to_release_legacy(monkeypatch):
+    import src.api.session_store as ss
     import src.domains.runtime.pipeline.event_pipeline as ep
 
-    src = Path(ep.__file__).read_text(encoding="utf-8")
-    assert 'state.agent_type == "sre"' not in src
-    assert "RELEASE_EVIDENCE" in src
+    monkeypatch.setattr(ep, "is_native_issue_ident", lambda value: False)
+    monkeypatch.setattr(ep, "resolve_pr_issue_id", lambda *args, **kwargs: "8029")
+    monkeypatch.setattr(ep, "_merged_release_pending", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        ss, "get_issue_stage_read",
+        lambda repo_key, issue_id: ({"stage": "coding", "owner_agent": "coding"}, False))
+    assert ep._resolve_issue_stage_agent(
+        "gitcode:o/r", "pull_request_merged", {}, "issue") == "sre"
+
+    monkeypatch.setattr(
+        ss, "get_issue_stage_read",
+        lambda repo_key, issue_id: ({"stage": "pending_review", "owner_agent": ""}, False))
+    assert ep._resolve_issue_stage_agent(
+        "gitcode:o/r", "pull_request_merged", {}, "issue") == "sre"
 
 
 def test_deploy_target_skip_membership_is_role_based():
@@ -171,13 +180,24 @@ def test_attachment_injection_gate_uses_context_consumer_role(monkeypatch):
     assert calls == ["ui"]
 
 
-def test_attachment_gate_has_no_legacy_literal_membership():
-    import src.domains.runtime.pipeline.event_pipeline as ep
+def test_attachment_gate_uses_context_consumer_aliases(monkeypatch):
     import src.kernel.prompt_builder as pb
 
-    for module in (ep, pb):
-        src = Path(module.__file__).read_text(encoding="utf-8")
-        assert 'not in ("vod", "issue", "coding")' not in src
+    calls = []
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_comment_files_all",
+                        lambda *args, **kwargs: calls.append(args) or {})
+    for agent_type in ("vod", "issue", "coding", "sync", "plan", "code"):
+        calls.clear()
+        pb._COMMENT_FILE_CACHE.clear()
+        pb._collect_comment_files_for_injection(
+            "gitcode:o/r", "o", "r", "1", agent_type)
+        assert len(calls) == 1, agent_type
+    for agent_type in ("qa", "sre", "deploy", "release", "test"):
+        calls.clear()
+        pb._COMMENT_FILE_CACHE.clear()
+        pb._collect_comment_files_for_injection(
+            "gitcode:o/r", "o", "r", "1", agent_type)
+        assert calls == [], agent_type
 
 
 def test_write_repo_agent_membership_uses_repo_writers():
@@ -189,22 +209,26 @@ def test_write_repo_agent_membership_uses_repo_writers():
     assert is_write_repo_agent("qa") is False
 
 
-def test_routing_entry_role_derives_legacy_value(monkeypatch):
+def test_routing_entry_outputs_legacy_agent_value():
     import src.api.routing as routing
 
-    monkeypatch.setattr(routing, "ENTRY_ROLE", ROLE_GENERATOR, raising=False)
-    assert routing.get_domain_agent("issue_opened") == "coding"
-    assert routing.get_agent_skill_map()["issue_opened"] == "coding"
+    assert routing.get_domain_agent("issue_opened") == "vod"
+    assert routing.get_agent_skill_map()["issue_opened"] == "vod"
 
 
-def test_resume_issue_default_owner_derives_from_remediation_role():
-    from src.kernel.agent_roles import REMEDIATION_ROLE
+def test_resume_issue_defaults_owner_and_stage_to_coding_legacy(monkeypatch):
+    import src.domains.runtime.issues_center as issues_center
     from src.api.terminal_disposition import resume_issue
 
-    assert REMEDIATION_ROLE == ROLE_GENERATOR
-    params = inspect.signature(resume_issue).parameters
-    assert params["owner_agent"].default == role_to_legacy(REMEDIATION_ROLE) == "coding"
-    assert params["stage"].default == "coding"
+    captured = {}
+
+    def _resume(repo_key, issue_number, stage, owner_agent):
+        captured.update(stage=stage, owner_agent=owner_agent)
+        return True
+
+    monkeypatch.setattr(issues_center, "resume_issue_from_manual", _resume)
+    assert resume_issue("gitcode:o/r", "8029") is True
+    assert captured == {"stage": "coding", "owner_agent": "coding"}
 
 
 def test_task_type_required_nodes_role_values_and_legacy_outputs(monkeypatch):

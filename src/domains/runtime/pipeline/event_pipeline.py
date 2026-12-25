@@ -5,6 +5,7 @@ from src.domains.runtime.slotted_state import build_annotations, init_slotted
 from src.kernel.config import log, WORKSPACE_DIR, env_int
 from src.kernel.agent_roles import (
     CONTEXT_CONSUMERS, ENTRY_ROLE, RELEASE_EVIDENCE, REVIEW_OWNERS,
+    ROLE_ALIGNER, ROLE_GENERATOR, ROLE_PLANNER, ROLE_VALIDATOR,
     role_to_legacy, to_role,
 )
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
@@ -3584,21 +3585,43 @@ def resolve_merged_issue_id(payload: dict, repo_key: str = "",
 
 
 _STAGE_EVENT_AGENT_MAP = {
-    event_type: {
-        stage: (to_role(agent) if agent else "")
-        for stage, agent in row.items()
-    }
-    for event_type, row in {
-        "issue_opened":        {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
-        "issue_comment":       {"vod": "vod", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "issue", "done": ""},
-        "issue_updated":       {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
-        "issue_labeled":       {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
-        "pull_request_opened": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
-        "pull_request_updated": {"vod": "issue", "issue": "issue", "coding": "qa", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
-        "pull_request_merged": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "sre", "sre": "sre", "pending_review": "", "done": ""},
-        "note_hook_pr":        {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
-        "pull_request_review": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
-    }.items()
+    "issue_opened": {
+        "vod": ROLE_ALIGNER, "issue": ROLE_PLANNER, "coding": ROLE_PLANNER,
+        "qa": ROLE_PLANNER, "sre": ROLE_PLANNER, "pending_review": "", "done": "",
+    },
+    "issue_comment": {
+        "vod": ROLE_ALIGNER, "issue": ROLE_PLANNER, "coding": ROLE_GENERATOR,
+        "qa": ROLE_VALIDATOR, "sre": RELEASE_EVIDENCE,
+        "pending_review": ROLE_PLANNER, "done": "",
+    },
+    "issue_updated": {
+        "vod": ROLE_ALIGNER, "issue": ROLE_PLANNER, "coding": ROLE_PLANNER,
+        "qa": ROLE_PLANNER, "sre": ROLE_PLANNER, "pending_review": "", "done": "",
+    },
+    "issue_labeled": {
+        "vod": ROLE_ALIGNER, "issue": ROLE_PLANNER, "coding": ROLE_PLANNER,
+        "qa": ROLE_PLANNER, "sre": ROLE_PLANNER, "pending_review": "", "done": "",
+    },
+    "pull_request_opened": {
+        "vod": ROLE_PLANNER, "issue": ROLE_PLANNER, "coding": ROLE_GENERATOR,
+        "qa": ROLE_VALIDATOR, "sre": RELEASE_EVIDENCE, "pending_review": "", "done": "",
+    },
+    "pull_request_updated": {
+        "vod": ROLE_PLANNER, "issue": ROLE_PLANNER, "coding": ROLE_VALIDATOR,
+        "qa": ROLE_VALIDATOR, "sre": RELEASE_EVIDENCE, "pending_review": "", "done": "",
+    },
+    "pull_request_merged": {
+        "vod": ROLE_PLANNER, "issue": ROLE_PLANNER, "coding": ROLE_GENERATOR,
+        "qa": RELEASE_EVIDENCE, "sre": RELEASE_EVIDENCE, "pending_review": "", "done": "",
+    },
+    "note_hook_pr": {
+        "vod": ROLE_PLANNER, "issue": ROLE_PLANNER, "coding": ROLE_GENERATOR,
+        "qa": ROLE_VALIDATOR, "sre": RELEASE_EVIDENCE, "pending_review": "", "done": "",
+    },
+    "pull_request_review": {
+        "vod": ROLE_PLANNER, "issue": ROLE_PLANNER, "coding": ROLE_GENERATOR,
+        "qa": ROLE_VALIDATOR, "sre": RELEASE_EVIDENCE, "pending_review": "", "done": "",
+    },
 }
 
 
@@ -3650,7 +3673,7 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
             if _owner_role in REVIEW_OWNERS:
                 _agent = _owner
             elif not _owner:
-                _agent = "qa"
+                _agent = ROLE_VALIDATOR
             else:
                 _agent = ""
         elif _agent and _owner_role in REVIEW_OWNERS:
@@ -3659,12 +3682,12 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
             _agent = ""
 
     if event_type == "pull_request_merged" and _merged_release_pending(repo_key, issue_id, st):
-        if stage == "coding" and to_role(_agent) == to_role("coding"):
-            _agent = to_role("sre")
+        if stage == "coding" and to_role(_agent) == ROLE_GENERATOR:
+            _agent = RELEASE_EVIDENCE
             log.info(f"Pipeline: PR merged at coding stage + release pending "
                      f"→ route sre (issue={issue_id})")
         elif not _agent and stage == "pending_review":
-            _agent = to_role("sre")
+            _agent = RELEASE_EVIDENCE
             log.info(f"Pipeline: PR merged + auto-closed issue still pending release "
                      f"→ route sre (issue={issue_id})")
 

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from fastapi import HTTPException
 
 from src.kernel.config import log
-from src.kernel.agent_roles import DEPLOY_TARGET, to_role
+from src.kernel.agent_roles import is_deploy_target_node
 from src.kernel.issue_ident import native_issue_number, is_actionable_issue_number
 from src.kernel.repo_key import from_repo_key, parse_repo_key, repo_key_casefold, to_repo_key
 from src.kernel.session_manager import db, db_lock
@@ -581,13 +581,7 @@ def _resolve_target_scene(repo_key: str, requested_scene_id: str = "",
 
 
 def _is_sre_node(node: dict) -> bool:
-    if not isinstance(node, dict):
-        return False
-    tokens = " ".join(str(node.get(k) or "").lower()
-                      for k in ("id", "tag", "skill", "name"))
-    return ("sre" in tokens or "deploy" in tokens
-            or any(to_role(str(node.get(k) or "").strip().lower()) in DEPLOY_TARGET
-                   for k in ("id", "tag", "skill", "name")))
+    return is_deploy_target_node(node)
 
 
 def _scene_ends_with_sre(repo_key: str, scene_id: str) -> bool:

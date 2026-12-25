@@ -154,7 +154,7 @@ def is_legal_forward_skip(nodes, current_stage: str, target_agent: str,
                    if nid not in declared]
     if not intervening:
         return True
-if to_role(target) in DEPLOY_TARGET and is_deploy_class(labels, issue_title):
+    if to_role(target) in DEPLOY_TARGET and is_deploy_class(labels, issue_title):
         return True
     return False
 
