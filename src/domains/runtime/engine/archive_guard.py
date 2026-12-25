@@ -125,8 +125,9 @@ def unfinished_task_runtime_ids(c, runtime_ids) -> tuple[set, str]:
     for value in (runtime_ids or []):
         try:
             rid = int(value)
-        except (TypeError, ValueError):
-            continue
+        except (TypeError, ValueError) as exc:
+            log.debug(f"archive_guard skip non-numeric runtime id {value!r}: {exc}")
+            rid = 0
         if rid > 0 and rid not in ids:
             ids.append(rid)
     if not ids:
@@ -145,11 +146,12 @@ def unfinished_task_runtime_ids(c, runtime_ids) -> tuple[set, str]:
     out = set()
     for row in rows:
         if not row or row[0] is None:
+            log.debug("archive_guard skip empty unfinished task row")
             continue
         try:
             out.add(int(row[0]))
-        except (TypeError, ValueError):
-            continue
+        except (TypeError, ValueError) as exc:
+            log.debug(f"archive_guard skip non-numeric task runtime id {row[0]!r}: {exc}")
     return out, ""
 
 
