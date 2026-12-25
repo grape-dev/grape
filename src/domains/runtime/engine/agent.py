@@ -3498,10 +3498,10 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         else:
             from src.domains.runtime.engine.skill_materialize import materialize_skill_files_atomic
             skill_files = json.loads(task.get("skill_files") or "{}")
-            # Issue #463 P2 扩展（2026-10-27）：引用单写格式 {"<skill>": {"__obs_key__": ...}}
-            # —— 内容不内联 DB，按对象键现拉原始 zip（含二进制，优于文本物化）。
-            # 老 worker 不识别此标记时（物化出一个 __obs_key__ 文件，无害），实际任务
-            # 仍走 skill_obs_url 直连 / 服务端代拉，本分支只在 ①② 都失败时到达。
+            # 引用单写格式 {"<skill>": {"__obs_key__": ...}}：内容不内联 DB，
+            # 按对象键现拉原始 zip（含二进制，优于文本物化）。老 worker 不识别此
+            # 标记时（物化出一个 __obs_key__ 文件，无害），实际任务仍走
+            # skill_obs_url 直连 / 服务端代拉，本分支只在 ①② 都失败时到达。
             _ref_key = _select_obs_ref_key(skill_files, task.get("skill") or "")
             if _ref_key:
                 raw = _fetch_skill_zip_by_key(_ref_key, task_id=task.get("id", ""))
@@ -3712,7 +3712,7 @@ def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
         build_repull_fetch, repull_registered_skill)
     _name = (task.get("skill") or "").strip()
     _obs_url = str(task.get("skill_obs_url") or "")
-    # 与物化路径同一取键判据：多技能载荷只认绑定技能名，不取首个键（Issue #7463）。
+    # 与物化路径同一取键判据：多技能载荷只认绑定技能名，不取首个键。
     _obs_key = _select_obs_ref_key(task.get("skill_files"), _name)
     _task_id = str(task.get("id") or tid or "")
     _path = str(task.get("skill_path") or "")
@@ -6390,7 +6390,7 @@ def main():
     except Exception:
         pass
     _start_cli_env_check(log_sink=lambda m: log.warning(m))
-    # Issue #6422：运行时 jq 可用性自检——镜像内 jq 为 exit-3 占位桩时技能链路
+    # 运行时 jq 可用性自检：镜像内 jq 为 exit-3 占位桩时技能链路
     # `jq -r` 静默取空；启动期实测并在不可用时显式告警（warn-only，不阻断启动）。
     _start_jq_check(log_sink=lambda m: log.warning(m))
     _start_cli_version_check()

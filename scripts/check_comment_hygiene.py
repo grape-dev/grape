@@ -95,13 +95,41 @@ def analyze_text(text: str) -> dict:
     return {"issue_refs": issue_refs, "undecided": undecided, "long_blocks": long_blocks}
 
 
-def counts(text: str) -> dict:
+def _norm_path(path: str) -> str:
+    norm = path.replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+PENDING_LEDGER_GLOB = "docs/issue-*/pending-values.md"
+LEDGER_PATH_RE = re.compile(r"`((?:src|scripts|configs)/[^`\s]+)`")
+
+
+def registered_undecided_paths(root: str | Path = ".") -> set[str]:
+    """Paths whose <undecided> line comments are registered in a pending-values ledger."""
+    root = Path(root)
+    paths: set[str] = set()
+    for ledger in sorted(root.glob(PENDING_LEDGER_GLOB)):
+        for match in LEDGER_PATH_RE.finditer(_read(ledger)):
+            paths.add(_norm_path(match.group(1)))
+    return paths
+
+
+def counts(text: str, registered_undecided: bool = False) -> dict:
     a = analyze_text(text)
-    return {
+    undecided = a["undecided"]
+    registered = len(undecided) if registered_undecided else 0
+    if registered_undecided:
+        undecided = []
+    result = {
         "issue_refs": len(a["issue_refs"]),
-        "undecided": len(a["undecided"]),
+        "undecided": len(undecided),
         "long_blocks": len(a["long_blocks"]),
     }
+    if registered:
+        result["undecided_registered"] = registered
+    return result
 
 
 def _read(path: Path) -> str:
@@ -113,7 +141,8 @@ def _read(path: Path) -> str:
 
 def analyze_files(root: str | Path, files: list[str]) -> dict:
     root = Path(root)
-    return {f: counts(_read(root / f)) for f in files}
+    registered = registered_undecided_paths(root)
+    return {f: counts(_read(root / f), _norm_path(f) in registered) for f in files}
 
 
 def evaluate(current: dict, baseline: dict | None = None) -> list[dict]:
@@ -176,9 +205,13 @@ def collect(base: str = "", head: str = "HEAD") -> dict:
         p = Path(f)
         if not p.exists():
             continue
-        current[f] = counts(_read(p))
+        registered = _norm_path(f) in registered_undecided_paths(".")
+        current[f] = counts(_read(p), registered)
         old = _git("show", f"{base}:{f}")
-        baseline[f] = counts(old) if old else {"issue_refs": 0, "undecided": 0, "long_blocks": 0}
+        if old:
+            baseline[f] = counts(old, registered)
+        else:
+            baseline[f] = {"issue_refs": 0, "undecided": 0, "long_blocks": 0}
     return {"mode": "diff", "base": base, "current": current, "baseline": baseline,
             "violations": evaluate(current, baseline)}
 

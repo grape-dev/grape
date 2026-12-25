@@ -69,3 +69,43 @@ def test_governed_files_covers_device_domain():
     assert "src/domains/runtime/agents/executor.py" in files
     assert "src/domains/runtime/engine/agent.py" in files
     assert "src/domains/runtime/routes/runtime.py" in files
+
+
+def test_undecided_registered_in_pending_ledger_is_exempt(tmp_path):
+    ledger = tmp_path / "docs" / "issue-9999"
+    ledger.mkdir(parents=True)
+    (ledger / "pending-values.md").write_text(
+        "| v | 5 | `src/domains/runtime/engine/registered.py` | x | y | z |\n",
+        encoding="utf-8")
+    src = tmp_path / "src" / "domains" / "runtime" / "engine"
+    src.mkdir(parents=True)
+    registered = src / "registered.py"
+    registered.write_text(
+        "# 来源=五源登记：<undecided: pending measurement>。\nVALUE = 5\n",
+        encoding="utf-8")
+    unregistered = src / "unregistered.py"
+    unregistered.write_text("# <undecided: not registered>\nVALUE = 5\n",
+                           encoding="utf-8")
+    files = [
+        "src/domains/runtime/engine/registered.py",
+        "src/domains/runtime/engine/unregistered.py",
+    ]
+    current = gate.analyze_files(tmp_path, files)
+    assert current["src/domains/runtime/engine/registered.py"]["undecided"] == 0
+    assert current["src/domains/runtime/engine/registered.py"]["undecided_registered"] == 1
+    assert current["src/domains/runtime/engine/unregistered.py"]["undecided"] == 1
+    violations = gate.evaluate(current, {})
+    assert [v["path"] for v in violations] == [
+        "src/domains/runtime/engine/unregistered.py"
+    ]
+
+
+def test_real_governed_files_have_zero_violations(monkeypatch):
+    repo = Path(__file__).resolve().parents[2]
+    monkeypatch.chdir(repo)
+    result = gate.collect("")
+    assert result["violations"] == []
+    assert len(result["current"]) >= 262
+    assert "src/domains/runtime/engine/jq_guard.py" in result["current"]
+    assert result["current"]["src/domains/runtime/engine/jq_guard.py"]["undecided"] == 0
+    assert "src/domains/runtime/routes/runtime.py" in result["current"]

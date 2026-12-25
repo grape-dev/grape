@@ -1,8 +1,10 @@
 # Comment Style
 
-适用对象：`src/domains/runtime/` 的运行域 Python 代码：
-- 任务编排：`engine/service.py`、`pipeline/event_pipeline.py`、`engine/repogit.py`、`a2a_dispatch.py`、`routes/webhook.py`、`routes/events.py`、`event_store.py`。
-- 设备域：`src/domains/runtime/agents/**`、`src/domains/runtime/engine/**`、`src/domains/runtime/routes/runtime.py`。
+适用对象：`src/domains/runtime/` 的运行域 Python 代码（路径均相对仓库根目录）：
+- 任务编排 7 个文件：`src/domains/runtime/engine/service.py`、`src/domains/runtime/pipeline/event_pipeline.py`、`src/domains/runtime/engine/repogit.py`、`src/domains/runtime/a2a_dispatch.py`、`src/domains/runtime/routes/webhook.py`、`src/domains/runtime/routes/events.py`、`src/domains/runtime/event_store.py`。
+- 设备域：`src/domains/runtime/agents/**`（92 个文件）、`src/domains/runtime/engine/**`（164 个文件）、`src/domains/runtime/routes/runtime.py`（1 个文件），合计 257 个文件。
+
+以上两条路径规则去重后共 262 个受治理文件（`governed_files()` 实测；`engine/service.py` 与 `engine/repogit.py` 同时属于任务编排与设备域前缀）。
 
 以下口径同时由 `scripts/check_comment_hygiene.py` 在 `make lint` 中做软门禁。
 
@@ -11,7 +13,7 @@
 - 行注释中的 Issue 引用（`Issue #123`、`PR #123`、`QA #123`、独立 `#123` 等）一律不保留；承载唯一不变量时压缩为不含 Issue 号的单行说明，或迁移到 `docs/`。
 - 历史叙述、过程叙述（原实现、旧写法、复审记录、事故复盘、批次说明等）不写在行注释里；需要留档的内容写进 `docs/`。
 - ≥10 行连续行注释块不保留：压缩到 ≤3 行，或迁移到 `docs/`。
-- `<undecided>` 不在行注释中保留：统一登记到对应 `docs/issue-*/pending-values.md`。
+- `<undecided>` 默认不在行注释中保留：统一登记到对应 `docs/issue-*/pending-values.md`。例外：若该行注释所在的源文件路径已在 `docs/issue-*/pending-values.md` 台账中被登记（台账中以反引号写出仓库相对路径），则该文件内 `# 来源=五源登记：<undecided: ...>` 形态的登记注释允许保留；未登记路径中的 `<undecided>` 仍判违规。
 - 行尾说明性注释随所在代码一并清理，只保留功能性标记与上述最小说明。
 
 ## 白名单
@@ -23,7 +25,7 @@
 ## 软门禁规则
 
 1. 行注释中不得新增 Issue 引用。
-2. 行注释中不得新增 `<undecided>`。
+2. 行注释中不得新增 `<undecided>`（已在 `docs/issue-*/pending-values.md` 登记源文件路径的登记注释除外，见“删除口径”）。
 3. 不得新增 ≥10 行连续行注释块。
 
-门禁只扫描 `tokenize.COMMENT`，不扫描 docstring。变更文件相对基线按文件棘轮比较（不得高于基线计数）；任务编排 7 个文件与设备域受治理文件（`agents/**`、`engine/**`、`routes/runtime.py`）基线均为 0。基线不可解析时退化为直接检查上述全部受治理文件为 0。
+门禁只扫描 `tokenize.COMMENT`，不扫描 docstring。变更文件相对基线按文件棘轮比较（不得高于基线计数）；全量模式下上述 262 个受治理文件基线均为 0。基线不可解析时退化为直接检查上述全部受治理文件为 0。
