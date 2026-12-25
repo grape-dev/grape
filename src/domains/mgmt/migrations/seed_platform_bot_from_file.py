@@ -1,13 +1,3 @@
-"""把平台 bot 种子文件播进平台行（迁移 202611170037 / D110）。
-
-文件格式（两种并存，见 configs/platform-bots.example.json）：
-  1) 旧扁平键：gitcode_api_token / github_bot_token / github_bot_username / <p>_bot_token …
-  2) 新数组：platform_bot: [{provider, bot_name, bot_token}]（别名 platform_type / bit_token 兼容）
-
-配置文件只作初始化种子，运行时不读；凭据落库前加密；平台行对应列非空则不覆盖。
-
-表归 mgmt，迁移连同 SQL 住本域；注册仍由 api 层引导器做。
-"""
 from __future__ import annotations
 
 

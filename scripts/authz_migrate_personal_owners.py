@@ -1,4 +1,3 @@
-"""存量个人空间 owner：org-owner → personal-owner（幂等）。用法：--dry-run / 默认执行。"""
 from __future__ import annotations
 
 import argparse

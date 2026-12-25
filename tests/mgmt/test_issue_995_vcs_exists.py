@@ -1,4 +1,3 @@
-"""Issue #995：issues list VCS 存在性过滤 / include_deleted / fail-open / 跨 provider / 回填幂等。"""
 import os
 import sys
 
@@ -66,15 +65,6 @@ class TestIssue995VcsExists:
         return client.get(f"/api/issues/{self.P_OWNER}/{self.P_REPO}{qs}", headers=self._headers)
 
     def _patch_numbers(self, mapping, confirm_state="missing", sync_apply=True):
-        """mock VCS 索引 + 单条复核，并按产品模型同步回写一次。
-
-        产品模型（#995 实现即此形态）：vcs_issue_numbers 由后台任务调用 →
-        _apply_existence 回写 issue.vcs_exists/vcs_checked_at 列 → 列表按列
-        SQL 过滤（不实时调索引）。原测试假设"列表实时调索引过滤"，交互模型
-        自 #995 落地起即不匹配（8 用例从诞生起红，2026-11-13 对齐）：mock 后
-        同步触发一次回写，列表才有列值可依。unknown/None 索引跳过回写——
-        fail-open 语义正由"未回写=未核验"体现。
-        """
         vcs_index.clear_cache()
         import src.domains.runtime.pipeline.event_pipeline as event_pipeline
         original = (vcs_index.vcs_issue_numbers, event_pipeline.fetch_issue_via_vcs)
@@ -173,7 +163,6 @@ class TestIssue995VcsExists:
             self._restore(original)
 
     def test_stale_index_does_not_hide_new_card(self):
-        """索引缓存未包含新建卡片时，单条复核确认存在 → 不误标删除（Issue #995 risk）。"""
         self._mk(40)
         self._mk(41)
         original = self._patch_numbers({self.P_REPO_KEY: frozenset({40})}, confirm_state="exists")
@@ -203,7 +192,6 @@ class TestIssue995VcsExists:
             self._restore(original)
 
     def test_fetch_gitcode_short_page_not_treated_as_end(self):
-        """非空短页不代表末页：分页应继续到空页，避免索引截断导致批量误删。"""
         import src.domains.mgmt.user.repo_manager as repo_manager
         pages = {
             1: [{"number": "1"}, {"number": "2"}],
@@ -250,7 +238,6 @@ class TestIssue995VcsExists:
         assert len(calls) == 3
 
     def test_many_unresolved_candidates_fail_open_without_bulk_delete(self):
-        """候选 > _CONFIRM_LIMIT 时整体 unknown，绝不自动确认删除。"""
         for n in range(1, 102):
             self._mk(n)
         unresolved = vcs_index._apply_existence(self.P_REPO_KEY, frozenset({9999}))
@@ -262,11 +249,8 @@ class TestIssue995VcsExists:
             assert c.fetchone()[0] == 0
 
     def test_apply_write_failure_maps_unavailable_and_fail_open(self):
-        """回写被拦截（未核验）必须 fail-open，卡片不隐藏。"""
         self._mk(50)
         self._mk(51)
-        # sync_apply=False：本用例锁定"回写未发生"时的列表表现（回写失败→
-        # 未核验 → fail-open 不隐藏）；回写成功则 51 会被标删，语义不同。
         original = self._patch_numbers({self.P_REPO_KEY: frozenset({50})}, sync_apply=False)
         original_apply = vcs_index._apply_existence
         vcs_index._apply_existence = lambda rk, nums: None
@@ -279,7 +263,6 @@ class TestIssue995VcsExists:
             self._restore(original)
 
     def test_single_card_unknown_reports_unavailable_not_ok(self):
-        """provider ok 但单卡复核 unknown 时，该卡片 vcs_check=unavailable 且不隐藏。"""
         self._mk(60)
         self._mk(61)
         original = self._patch_numbers(

@@ -1,15 +1,3 @@
-"""Issue #1077-S/P：场景详情 · 相关流水线（场景维度 + SQL 下推）。
-
-演进：
-  S → 路由支持 scene_id，先建全仓流水线再过滤（不省成本，6k issue ≈ 12.9s）。
-  P → 下推 SQL：先算「要构建的 issue 窗口」（场景过滤 + 最新事件倒序 + LIMIT），
-      只构建当页流水线；history_total/failed_count 由聚合查询得出。
-
-覆盖：
-1. 源码级：窗口函数存在、场景过滤在 SQL 里、构建只跑窗口、统计来自聚合。
-2. 语义级：窗口分页（active + history）、场景隔离、未知场景、全仓兼容。
-3. 回归：不得再出现「先建全量再过滤」或 list 线性查找。
-"""
 import os
 import re
 
@@ -31,7 +19,6 @@ class TestPushdownSource:
         s = _src()
         assert "COALESCE(NULLIF(i.scene_id,''), e.scene_id) = ?" in s, \
             "场景过滤应下推到 SQL（issue.scene_id 权威 + 事件 scene_id 兜底）"
-        # 主路径不得「先建全量再过滤」；仅 fallback 分支允许按场景收口（见下一断言）
         s_main = s.split("if not _pushdown_ok and _scene_filter:")[0]
         assert 'pipelines = [p for p in pipelines if str(p.get("scene_id") or "") == _scene_filter]' not in s_main, \
             "主路径不应保留「先建全量再过滤」的旧实现"
@@ -51,7 +38,6 @@ class TestPushdownSource:
 
     def test_build_only_window(self):
         s = _src()
-        # 下推成功只用窗口；失败必须回落到完整 issue 列表（架构审查 M-1）
         assert "for iid in (_win_ids if _pushdown_ok else issue_ids)]" in s, \
             "流水线构建应只跑窗口内 issue，且下推失败时回落 issue_ids"
 
@@ -72,7 +58,6 @@ class TestPushdownSource:
 
 
 def _window(rows, scene, need):
-    """与 SQL 等价：rows=[(issue_id, max_seq, issue_scene)] → (窗口, 总数)。"""
     if scene:
         rows = [r for r in rows if r[2] == scene]
     rows = sorted(rows, key=lambda r: r[1], reverse=True)
@@ -80,8 +65,8 @@ def _window(rows, scene, need):
 
 
 def _rows():
-    rows = [(f"#{i}", 1000 - i, "A") for i in range(1, 26)]     # 场景 A：25 条
-    rows += [(f"#{i}", 1000 - i, "B") for i in range(26, 34)]   # 场景 B：8 条
+    rows = [(f"#{i}", 1000 - i, "A") for i in range(1, 26)]
+    rows += [(f"#{i}", 1000 - i, "B") for i in range(26, 34)]
     return rows
 
 

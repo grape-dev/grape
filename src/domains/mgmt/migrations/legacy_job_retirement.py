@@ -1,20 +1,3 @@
-"""legacy_job_retirement：旧 job 表备份 + 校验一致后 DROP（202612230008）。
-
-A5 口径：新代码只读写 ``worker_jobs`` / ``worker_job_events``；旧表停写，
-数据校验一致后备份并 DROP。本迁移是 **cleanup**（破坏性 DDL），受 meta
-``min_code_version`` 门槛约束：门槛未过则本迁移抛错不盖章，下次启动重试。
-
-DROP 清单：
-- ``grape_t_sandbox_scan_jobs``       → worker_jobs(job_type='scan', scan_*)
-- ``grape_t_sandbox_probe_jobs``      → worker_jobs(job_type='probe')（历史环境才存在）
-- ``grape_t_sandbox_probe_job_events``→ worker_job_events
-- ``grape_t_sandbox_probe_claim_rate``→ 不迁数据（窗口极短），限速改由 worker_jobs
-  ``(claim_credential_id, claimed_at)`` 纯派生
-
-每次执行：先跑 ``worker_core.verify_legacy_job_data``（计数/状态/计数列/事件 id
-逐项对齐），再逐表导出 JSON + 回滚 SQL 到 ``data/job-table-backup/``，备份失败
-拒绝 DROP。审计只记表名/行数/备份路径。
-"""
 from __future__ import annotations
 
 import contextlib
@@ -52,7 +35,6 @@ def _sql_literal(value) -> str:
 
 
 def _rollback_sql(c, table: str, cols: list, rows: list) -> str:
-    """生成可重放的建表 + INSERT 回滚 SQL（尽力而为；以 JSON 备份为准）。"""
     info = c.execute(f"PRAGMA table_info({table})").fetchall() or []
     defs = []
     for row in info:
@@ -104,7 +86,6 @@ def _count(c, sql: str) -> int:
 
 
 def drop_legacy_job_tables(conn=None, *, backup_dir: str = "", dry_run: bool = False) -> dict:
-    """校验一致后备份并 DROP 旧表；备份失败或门槛未过则不删、不盖章。"""
     from src.api.db_setup import _destructive_ddl
     from src.kernel.config import log
     from src.kernel.session_manager import db, db_lock
@@ -125,7 +106,7 @@ def drop_legacy_job_tables(conn=None, *, backup_dir: str = "", dry_run: bool = F
         for table in present:
             try:
                 report["backups"][table] = _backup_table(c, table, bdir)
-            except Exception as e:  # noqa: BLE001 - 备份失败必须拒绝 DROP
+            except Exception as e:
                 log.error(f"job table retirement: backup failed for {table}, refuse DROP: {e}")
                 raise RuntimeError(f"backup failed for {table}: {e}") from e
             if not _destructive_ddl(c, f"DROP TABLE {table}", kind_hint="cleanup",
@@ -141,7 +122,7 @@ def drop_legacy_job_tables(conn=None, *, backup_dir: str = "", dry_run: bool = F
             "tables": dict(report["tables"]),
             "backups": {k: v["rollback_sql"] for k, v in report["backups"].items()},
         })
-    except Exception as e:  # noqa: BLE001 - 审计失败不改写 DROP 事实
+    except Exception as e:
         log.warning(f"job table retirement audit failed: {e}")
     return report
 
@@ -159,7 +140,6 @@ def verify_legacy_job_tables_dropped(conn=None) -> None:
         raise RuntimeError(f"202612230008 post_check 未收敛：旧表仍存在 {remaining}")
     ensure_worker_core_schema(conn)
     verify_worker_core_schema(conn)
-    # 收敛后队列/事件表可读（空表也允许）。
     _count(conn.cursor(), f"SELECT COUNT(*) FROM {WORKER_JOBS}")
     _count(conn.cursor(), f"SELECT COUNT(*) FROM {WORKER_EVENTS}")
 

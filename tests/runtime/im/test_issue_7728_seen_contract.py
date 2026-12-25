@@ -1,4 +1,3 @@
-"""Issue #7728: unified IM seen/dedup contract regressions."""
 import time
 import uuid
 
@@ -102,7 +101,7 @@ def test_persisted_mark_adds_no_extra_flush_write(monkeypatch):
         assert store.try_claim(inst, mid, "tok", channel="feishu") is True
         assert store.mark(inst, mid, persisted=True, channel="feishu") is True
         assert store.flush() == 0
-        assert calls["batch"] == 0  # persisted mark drops claim pending -> no flush write
+        assert calls["batch"] == 0
     finally:
         store.close()
 
@@ -117,7 +116,6 @@ def test_seen_store_app_restart_no_replay_and_cross_app_isolation(monkeypatch):
         assert seen_store.check_and_mark_seen(app_a, mid, channel="slack") is False
         assert seen_store.check_and_mark_seen(app_b, mid, channel="telegram") is True
         assert seen_store.flush_seen_msg_ids(app_a, channel="slack") == 1
-        # Simulate process restart: in-memory state gone, DB retains seen ids.
         seen_store._reset_for_tests(app_a)
         assert mid in seen_store.load_seen_ids(app_a, channel="slack")
         assert seen_store.check_and_mark_seen(app_a, mid, channel="slack") is False
@@ -146,7 +144,6 @@ def test_shared_helper_ttl_and_bound():
 
 
 def test_outbox_idle_poll_caches_owner_and_throttles_expire(monkeypatch):
-    """Idle rounds reuse lease-owner lookup (5s cache) and expire sweep (10 rounds)."""
     import asyncio
     from types import SimpleNamespace
     import src.domains.runtime.im.outbox as OB
@@ -235,9 +232,6 @@ def test_dedup_normal_path_one_roundtrip_per_message(monkeypatch):
     finally:
         store.close()
         _cleanup_dedup(inst, *mids)
-    # 真实 DB 往返实测（按目标 installation 统计 mgmt 公共原语调用，不依赖拓扑）：
-    # 冷启动 1 次 load（装载分区）；之后正常路径每条消息仅 1 次原子 claim，
-    # 0 次热路径 load（分区刷新走后台线程），persisted mark 0 次 batch flush。
     assert calls == {"load": 0, "claim": len(mids), "batch": 0}
 
 
@@ -318,7 +312,6 @@ def test_refresh_stale_snapshot_does_not_override_concurrent_claim(monkeypatch):
         worker = threading.Thread(target=store.refresh_loaded)
         worker.start()
         assert entered.wait(1.0)
-        # 刷新已读到 claim 前的旧快照；同分区并发 claim 在返回快照前落库并写内存。
         assert store.try_claim(inst, mid, "tok-stale", channel="slack") is True
         assert store.seen(inst, mid, channel="slack") is True
         release.set()
@@ -368,7 +361,6 @@ def test_idle_partition_stops_refresh_and_is_evicted(monkeypatch):
         assert calls["load"] == 2
         assert store.seen(inst, mid, channel="slack") is False
         assert calls["load"] == 3
-        # 空闲淘汰后新消息仍走文档化冷启动例外：load + claim 共 2 次 DB 往返。
         time.sleep(0.15)
         assert store.refresh_loaded() == 0
         calls["load"] = 0
@@ -402,7 +394,6 @@ def test_failed_append_restart_does_not_replay(monkeypatch):
         dedup1.mark(inst, msg, persisted=False)
         assert store1.flush() == 0
         assert store1.seen(inst, mid, channel="slack") is True
-        # 进程在 flush 失败后重启：claim 行仍在 → 不重放；待写标记在 store1 保留。
         store2 = SqliteDedupStore()
         try:
             assert InboundDedup(store2).try_claim(inst, _msg(mid, Type.SLACK)) == Verdict.DROP
@@ -645,7 +636,7 @@ def test_outbox_run_keeps_wake_arriving_during_run_once():
         calls.append(time.time())
         if len(calls) == 1:
             OB.notify_outbox_wake()
-            await asyncio.sleep(0)  # 唤醒在本轮 run_once 内生效
+            await asyncio.sleep(0)
         return 0
 
     consumer.run_once = _run_once
@@ -666,7 +657,6 @@ def test_outbox_run_keeps_wake_arriving_during_run_once():
 def test_cross_process_release_becomes_visible(monkeypatch):
     import src.domains.runtime.im.engine.dedup as dedup_mod
     from src.domains.runtime.im.adapters.common.seen import SEEN_FLUSH_INTERVAL_SECS
-    # 生产默认刷新窗口与落库节拍一致；用例注入更短周期以验证后台刷新节拍本身。
     assert dedup_mod._LOAD_REFRESH_SECS == SEEN_FLUSH_INTERVAL_SECS
     monkeypatch.setattr(dedup_mod, "_LOAD_REFRESH_SECS", 0.05)
     inst, mid = _uid("xrelease"), _uid("m-xrelease")
@@ -703,12 +693,10 @@ def test_released_row_not_resurrected_by_flush_or_apply_batch(monkeypatch):
             store.close()
         assert mgmt_public.inbound_dedup_seen(inst, mid) is False
 
-        # 旧快照在跨进程 release 后到达：marked 不得把已删除的去重位复活。
         mgmt_public.inbound_dedup_claim(inst, mid, "tok-2")
         mgmt_public.inbound_dedup_release(inst, mid)
         mgmt_public.inbound_dedup_apply_batch([(inst, mid, "marked", "")])
         assert mgmt_public.inbound_dedup_seen(inst, mid) is False
-        # 入站保存 + marked 同样只推进已存在 claim，不复活已释放行。
         mgmt_public.inbound_dedup_claim(inst, mid, "tok-3")
         mgmt_public.inbound_dedup_release(inst, mid)
         mgmt_public.inbound_message_save_and_mark(inst, mid, "c1", "u1", "hi")

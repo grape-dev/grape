@@ -1,10 +1,3 @@
-"""启动期域表归属抽样的豁免名单（configs/table_ownership.json `_residency_sample_exclude`）。
-
-背景：grape_t_guard_check / grape_t_guard_finding 的写入方是本仓之外的巡检守护，
-在 dev / stage 的 grape* schema 里本来就不存在，却因为 insight 域字母序靠前被每次启动抽样，
-稳定产出两条无法消除的「不在 DSN 库」告警。豁免只作用于**抽样**，归属登记必须保留——
-否则 owner_of / foreign_owner / 副本审计会退化成静默。
-"""
 from __future__ import annotations
 
 import json
@@ -51,20 +44,18 @@ def _fake_conn(missing: set[str]):
 
 @pytest.fixture()
 def insight_only(monkeypatch):
-    monkeypatch.setenv("GRAPE_DSN_INSIGHT", "mysql://u:***@db-host:3307/grape_test_insight")  # secrets-check: allow (dummy DSN, placeholder password)
+    monkeypatch.setenv("GRAPE_DSN_INSIGHT", "mysql://u:***@db-host:3307/grape_test_insight")
     for k in ("GRAPE_DSN_MGMT", "GRAPE_DSN_RUNTIME"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("GRAPE_PROCESS_ROLE", "insight")
-    monkeypatch.setenv("GRAPE_DSN_MGMT", "mysql://u:***@db-host:3307/grape_test_mgmt")  # secrets-check: allow (dummy DSN, placeholder password)
-    monkeypatch.setenv("GRAPE_DSN_RUNTIME", "mysql://u:***@db-host:3307/grape_test_runtime")  # secrets-check: allow (dummy DSN, placeholder password)
-    # 清单是 mtime 缓存的：测试里强制重载，避免读到别的用例改过的缓存
+    monkeypatch.setenv("GRAPE_DSN_MGMT", "mysql://u:***@db-host:3307/grape_test_mgmt")
+    monkeypatch.setenv("GRAPE_DSN_RUNTIME", "mysql://u:***@db-host:3307/grape_test_runtime")
     table_ownership.reload_manifest()
     yield
     table_ownership.reload_manifest()
 
 
 def test_exempt_names_keep_their_ownership_but_leave_the_sample():
-    """豁免不是移除：两个名字仍在 tables 段（归属/副本审计生效），同时登记在豁免名单里。"""
     m = _manifest()
     for name in ("grape_t_guard_check", "grape_t_guard_finding"):
         assert m["tables"].get(name) == "insight", f"{name} 的归属不能丢（否则跨域守卫静默）"
@@ -74,17 +65,13 @@ def test_exempt_names_keep_their_ownership_but_leave_the_sample():
 def test_owner_of_still_answers_for_exempt_tables(monkeypatch):
     monkeypatch.setenv("GRAPE_DDL_OWNER_GUARD", "1")
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
-    """归属查询对豁免表仍然返回 owner——这是 F2 要求的覆盖不降级。"""
     assert table_ownership.owner_of("grape_t_guard_check") == "insight"
     assert table_ownership.owner_of("grape_t_guard_finding") == "insight"
-    # 守卫开启时对外域仍是"别家的表"，跨域约束/副本审计不因豁免而降级
     assert table_ownership.foreign_owner("grape_t_guard_check", "mgmt") == "insight"
-    # 对外域来说是"别家的表"，跨域约束仍在
     assert table_ownership.owner_of("grape_t_guard_check") == "insight"
 
 
 def test_startup_sample_skips_exempt_tables(insight_only, monkeypatch):
-    """两张豁免表在三库里的缺席不再产生告警（此前每次启动两条）。"""
     missing = {"grape_t_guard_check", "grape_t_guard_finding"}
     monkeypatch.setattr(db_registry, "new_connection",
                         lambda dom, autocommit=True: _fake_conn(missing))
@@ -93,7 +80,6 @@ def test_startup_sample_skips_exempt_tables(insight_only, monkeypatch):
 
 
 def test_startup_sample_still_flags_a_real_missing_table(insight_only, monkeypatch):
-    """豁免不是整体静音：真正缺表的抽样项照旧告警。"""
     missing = {f"{t}" for t in ("grape_t_merge_gate_log",)}
     monkeypatch.setattr(db_registry, "new_connection",
                         lambda dom, autocommit=True: _fake_conn(missing))
@@ -102,7 +88,6 @@ def test_startup_sample_still_flags_a_real_missing_table(insight_only, monkeypat
 
 
 def test_critical_sample_table_cannot_be_exempted_by_mistake(monkeypatch, tmp_path):
-    """谁把关键表写进豁免名单，关键表照旧强制抽样并照旧告警（真驱动被测函数，不是空断言）。"""
     import json as _json
     import shutil
 
@@ -113,7 +98,7 @@ def test_critical_sample_table_cannot_be_exempted_by_mistake(monkeypatch, tmp_pa
     target.write_text(_json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
     monkeypatch.setattr(table_ownership, "_MANIFEST", target)
-    monkeypatch.setenv("GRAPE_DSN_MGMT", "mysql://u:***@db-host:3307/grape_test_mgmt")  # secrets-check: allow (dummy DSN, placeholder password)
+    monkeypatch.setenv("GRAPE_DSN_MGMT", "mysql://u:***@db-host:3307/grape_test_mgmt")
     monkeypatch.setenv("GRAPE_PROCESS_ROLE", "mgmt")
     table_ownership.reload_manifest()
     try:

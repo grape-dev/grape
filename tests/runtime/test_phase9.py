@@ -1,4 +1,3 @@
-"""Phase 9 — 插件接口验证（runtime 注册 / IM 抽象 / VCS 归一化适配器）"""
 import json
 
 import pytest

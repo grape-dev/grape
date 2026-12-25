@@ -1,21 +1,12 @@
-"""Issue #3744: autopilot 合成 seq 无 events 行 → 场景校正入口按来源短路。
-
-覆盖 Spec 验收：
-1. autopilot 任务（issue_id 前缀 / 高位合成 seq）命中短路：不查 events、不告警、
-   保留任务快照场景值，并留 scene_reconciled=false + reason 的 debug 依据；
-2. 非 autopilot 真实缺行仍产生 1 条含 task_id/event_seq/repo_key 的可定位 WARNING；
-3. PR 订阅（#427）与普通 Issue 场景校正行为不变；
-4. `_pr_subscription_state` 的 None 保守语义不被修改。
-"""
 import os
 import sys
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:org/autopilot3744"
 N = 37441
@@ -74,7 +65,6 @@ def _capture(monkeypatch, ep):
     return warnings, debugs
 
 
-# ===== 1. autopilot 来源短路 =====
 
 def test_is_autopilot_task_recognizes_prefix_and_seq_namespace():
     from src.domains.runtime.pipeline.event_pipeline import _is_autopilot_task
@@ -127,7 +117,6 @@ def test_autopilot_seq_namespace_short_circuits_without_events_query(monkeypatch
     assert any("scene_reconciled=false" in m for m in debugs)
 
 
-# ===== 2. 非 autopilot 缺行告警保留且可定位 =====
 
 def test_non_autopilot_missing_event_warns_with_context(monkeypatch):
     from src.domains.runtime.pipeline import event_pipeline as ep
@@ -150,7 +139,6 @@ def test_non_autopilot_missing_event_warns_with_context(monkeypatch):
     assert "repo_key=" in msg
 
 
-# ===== 3. 回归：PR 订阅与普通 Issue 校正不变 =====
 
 def test_pr_subscription_pseudo_id_still_skips_without_warning(monkeypatch):
     from src.domains.runtime.pipeline import event_pipeline as ep
@@ -174,7 +162,6 @@ def test_normal_issue_task_still_corrects_snapshot():
     assert env["GRAPE_SCENE_ID"] == TARGET
 
 
-# ===== 4. None 保守语义不变（#427 防回退） =====
 
 def test_pr_subscription_state_none_semantics_unchanged():
     from src.domains.runtime.pipeline.event_pipeline import _pr_subscription_state

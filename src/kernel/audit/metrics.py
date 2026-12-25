@@ -1,8 +1,3 @@
-"""审计自身健康指标：emitted / skipped / errors / write / duration。
-
-收集器由 insight 可观测模块通过 `install(registry)` 注册（kernel 不 import
-domains）；未安装时只保留进程内计数，供测试/诊断读取。
-"""
 from __future__ import annotations
 
 import threading
@@ -14,7 +9,6 @@ _collectors: dict[str, Any] = {}
 _installed_registries: list[Any] = []
 
 def install(registry: Any) -> bool:
-    """把审计指标注册到给定 CollectorRegistry（按 registry 幂等）。"""
     with _lock:
         if any(existing is registry for existing in _installed_registries):
             return False

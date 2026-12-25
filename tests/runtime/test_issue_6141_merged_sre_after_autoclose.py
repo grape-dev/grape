@@ -1,15 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6141：PR 合入自动关单后 sre 发布任务仍可推进。
-
-覆盖：
-- S1 `issue_pending_release` 判定「阶段未到 sre 且未发布」；已发布/已到 sre/done/
-  cancelled 一律不放宽。
-- S2 路由：stage=pending_review + owner_agent=issue_closed（自动关单收口）且未发布 →
-  pull_request_merged 路由到 sre；普通 pending_review（owner=qa）维持原逻辑。
-- S3 集成：PR merged + 自动关单 + 未发布 → 产生 sre 事件且 stage 推进到 sre。
-- S4 幂等：已有已完成 sre 事件（已发布）→ 不重复派发 sre。
-- S5 A2A 门禁：合入自动关单 + 未发布的 sre 交办不被 issue_closed 拦截。
-"""
 from __future__ import annotations
 
 import json
@@ -109,7 +97,6 @@ def _stage():
 
 
 class TestIssuePendingRelease:
-    """S1：待发布判定口径。"""
 
     def setup_method(self, method):
         _clean()
@@ -144,7 +131,6 @@ class TestIssuePendingRelease:
 
 
 class TestMergedRouting:
-    """S2：路由放宽只针对自动关单形态。"""
 
     def setup_method(self, method):
         _clean()
@@ -196,7 +182,6 @@ def _run(monkeypatch):
 
 
 class TestMergedAfterAutoclose:
-    """S3/S4：自动关单后 sre 推进 + 幂等。"""
 
     def setup_method(self, method):
         _clean()
@@ -251,7 +236,6 @@ class TestMergedAfterAutoclose:
 
 
 class TestA2AGate:
-    """S5：合入自动关单 + 未发布的 sre 交办不被 issue_closed 拦截。"""
 
     def _clean_gate(self):
         from src.kernel.session_manager import db as kdb, db_lock as klock
@@ -310,7 +294,6 @@ class TestA2AGate:
         base = A2AGuardTestBase()
         client = base._setup()
         try:
-            # 无「合入自动关单」登记 → 人工关闭，sre 仍应被 issue_closed 拦截
             _seed_issue(stage="pending_review", owner="issue_closed",
                         repo_key="gitcode:owner/repo")
             resp = client.post("/api/a2a", json={

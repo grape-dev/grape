@@ -1,14 +1,3 @@
-"""Issue #6070 回归用例：事件提示附件段按真实附件条件渲染。
-
-覆盖分支：
-- 无附件：vod/issue/coding 均不出现「## User Attachments」或图片分析引导
-- _attach_list 图片附件：vod 输出附件段+数量+「- image <name>: <url>」+图片分析引导
-- #315 user-images 采集（collected）：vod 输出 user image 行与图片分析引导
-- 仅有文件：vod 输出文件引导且不出现图片分析引导；coding 不误报图片已分析
-- issue 角色有附件：输出数量+文件名清单，图片/非图片说明按实际类型出现
-- coding 仅有图片：显式提示图片已由 VOD 分析，且不注入图片 URL
-- coding 文件+图片：文件下载清单 + 图片已分析说明
-"""
 import os
 import sys
 

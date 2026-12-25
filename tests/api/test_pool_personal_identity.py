@@ -1,8 +1,3 @@
-"""Personal pool checks must use the same account identity as claim_by_tag.
-
-Exercise the real reachability function against isolated SQLite tables without
-starting the application's global database or background services.
-"""
 import ast
 from datetime import datetime, timezone
 from pathlib import Path

@@ -1,15 +1,3 @@
-"""Issue #990：会话 token 运行时进程与 shell 环境快照不一致。
-
-覆盖：
-- rotate_session_token：旧 token 失效、新 token 生效；失败回滚不产生半状态
-- sync_task_session_token：快照 token 有效时原样复用（不重复签发）
-- sync_task_session_token：快照 token 失效时轮换并回写 env_extra（快照==返回值）
-- sync_task_session_token：并发同步只产生一个有效 token
-- sync_task_session_token：快照回写失败时回滚，不返回未落库 token
-- session_token_for_execution：direct 路径复用快照；失败不签未回写 token
-- runtime_task_env：执行前 env 返回的快照 token 与 agent_tasks.env_extra 一致
-- 401 SESSION_TOKEN_INVALID message 带「从运行时进程环境重读 token」恢复指引
-"""
 import json
 import os
 import subprocess
@@ -69,7 +57,6 @@ def _task_env(task_id):
         return {}
     raw = row[0]
     if isinstance(raw, str):
-        # #2423：落库可能是 enc:v1 信封，明文 json.loads 读不出来（本文件长期红着的根因）
         from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
         return decrypt_env_extra(raw)
     return raw
@@ -104,7 +91,6 @@ def _cleanup(task_ids):
 
 @pytest.fixture(autouse=True)
 def _reset_lock_conn_state():
-    """Issue #990 复审：锁连接改为跨次复用，测试间必须清掉进程级连接。"""
     import src.domains.runtime.engine.service as _svc
     _svc._lock_conn_state["conn"] = None
     _svc._lock_conn_state["guard"] = threading.Lock()
@@ -113,7 +99,6 @@ def _reset_lock_conn_state():
     _svc._lock_conn_state["guard"] = threading.Lock()
 
 class _FakeLockCursor:
-    """模拟池外 MySQL 专用连接上的 GET_LOCK / RELEASE_LOCK。"""
 
     def __init__(self, state):
         self._state = state
@@ -128,7 +113,6 @@ class _FakeLockCursor:
             self._state["events"].append(("release", params[0]))
             self._row = (1,)
         elif upper.startswith("SELECT 1"):
-            # Issue #990 复审：复用锁连接前先做健康探测
             self._state["events"].append(("ping", ""))
             self._row = (1,)
         else:
@@ -154,7 +138,6 @@ class _FakeLockConn:
 
 
 class _DBWithDedicated:
-    """包装真实 db，仅补充 dedicated_connection（MySQL 命名锁通道）。"""
 
     def __init__(self, real, state):
         self._real = real
@@ -204,11 +187,9 @@ class TestRotateSessionToken:
             auth_token.rotate_session_token(
                 session_key=key, repo_key="o/r", agent_type="coding")
         monkeypatch.undo()
-        # 生成阶段失败：UPDATE 尚未执行，旧 token 自然保持有效
         assert auth_token.verify_session_token(old) is not None
 
     def test_rotation_rollback_after_update_keeps_old_valid(self, monkeypatch):
-        """在 UPDATE 已执行、INSERT 之前注入失败，验证事务真正回滚旧 token 过期。"""
         key = "i990-rot-rollback-%s" % uuid.uuid4().hex[:8]
         old = auth_token.issue_session_token(
             session_key=key, repo_key="o/r", agent_type="coding")
@@ -216,7 +197,6 @@ class TestRotateSessionToken:
         def _boom(_token):
             raise RuntimeError("insert failed after update")
 
-        # _sha256 在 INSERT 参数求值时调用，此时过期旧 token 的 UPDATE 已执行
         monkeypatch.setattr(auth_token, "_sha256", _boom)
         with pytest.raises(RuntimeError):
             auth_token.rotate_session_token(
@@ -224,7 +204,7 @@ class TestRotateSessionToken:
         monkeypatch.undo()
         assert auth_token.verify_session_token(old) is not None
         rows = _session_rows(key)
-        assert len(rows) == 1  # 只保留原始旧 token 行，未产生半状态新行
+        assert len(rows) == 1
 
 
 class TestSyncTaskSessionToken:
@@ -236,7 +216,7 @@ class TestSyncTaskSessionToken:
             got = sync_task_session_token(tid)
             assert got == snapshot
             assert _task_env(tid)["GRAPE_SESSION_TOKEN"] == snapshot
-            assert len(_session_rows(tid)) == before  # 未重复签发
+            assert len(_session_rows(tid)) == before
         finally:
             _cleanup([tid])
 
@@ -249,7 +229,6 @@ class TestSyncTaskSessionToken:
 
             new = sync_task_session_token(tid)
             assert new.startswith("tk_") and new != old
-            # 运行时注入值（返回值）与 shell 环境快照一致
             assert _task_env(tid)["GRAPE_SESSION_TOKEN"] == new
             assert auth_token.verify_session_token(new) is not None
             info = auth_token.verify_session_token(new)
@@ -258,12 +237,6 @@ class TestSyncTaskSessionToken:
             _cleanup([tid])
 
     def test_rotates_expired_snapshot_and_preserves_all_keys(self):
-        """#3649：轮换只替换 token，不得抹掉场景/仓库/凭据变量。
-
-        历史实现用 json.loads 读 enc:v1 信封 → 必然抛错 → env 被当成空 dict，
-        回写后整行只剩 GRAPE_SESSION_TOKEN，任务执行时 shell 里就没有
-        场景自定义变量（如 EXAMPLE_SCENE_PASSWORD）了。
-        """
         tid = _new_task(env_extra={
             "EXAMPLE_SCENE_PASSWORD": "pw-123456",
             "EXAMPLE_SCENE_HOST": "198.51.100.7",
@@ -283,7 +256,6 @@ class TestSyncTaskSessionToken:
             _cleanup([tid])
 
     def test_unreadable_envelope_is_never_overwritten(self):
-        """解密不出来时 fail-closed：返回空串且原快照一行不动（禁止抹平）。"""
         tid = _new_task()
         bogus = "enc:v1:AAAA:bm90LWEtdmFsaWQtZW52ZWxvcGU="
         try:
@@ -295,7 +267,7 @@ class TestSyncTaskSessionToken:
             with db_lock:
                 raw = db.cursor().execute(
                     "SELECT env_extra FROM agent_tasks WHERE id=?", (tid,)).fetchone()[0]
-            assert raw == bogus  # 未被覆盖成 {"GRAPE_SESSION_TOKEN": ...}
+            assert raw == bogus
         finally:
             _cleanup([tid])
 
@@ -336,7 +308,6 @@ class TestSyncTaskSessionToken:
             monkeypatch.setattr(service_mod, "db", _FailCommit(db))
             got = service_mod.sync_task_session_token(tid)
             monkeypatch.undo()
-            # 持久化失败 → 不返回未落库 token，轮换 INSERT 一并回滚，快照保持旧值
             assert got == ""
             assert _task_env(tid)["GRAPE_SESSION_TOKEN"] == old
             active = [r for r in _session_rows(tid) if int(r[1]) > auth_token._now()]
@@ -349,7 +320,6 @@ class TestSyncTaskSessionToken:
         assert sync_task_session_token("") == ""
 
     def test_mysql_path_uses_named_lock_and_rotates(self, monkeypatch):
-        """MySQL 后端走专用连接 GET_LOCK 串行化，且锁内轮换/回写成功。"""
         import src.domains.runtime.engine.service as service_mod
         import src.kernel.session_manager as sm
 
@@ -366,16 +336,13 @@ class TestSyncTaskSessionToken:
             kinds = [e[0] for e in state["events"]]
             assert kinds.count("get") == 1
             assert kinds.count("release") == 1
-            # Issue #990 复审：锁连接改为跨次复用，不再每次 close（实测省 97% 连接开销）
             assert kinds.count("close") == 0
             assert state["connects"] == 1
-            # GET_LOCK 先于临界区，RELEASE_LOCK 在临界区之后
             assert kinds[0] == "get" and kinds[-1] == "release"
         finally:
             _cleanup([tid])
 
     def test_mysql_lock_not_acquired_fails_closed(self, monkeypatch):
-        """MySQL 命名锁拿不到 → 不轮换、不改快照（fail-closed）。"""
         import src.domains.runtime.engine.service as service_mod
         import src.kernel.session_manager as sm
 
@@ -394,7 +361,6 @@ class TestSyncTaskSessionToken:
             _cleanup([tid])
 
     def test_mysql_dedicated_connection_unavailable_fails_closed(self, monkeypatch):
-        """MySQL 后端没有专用连接通道 → 不无锁轮换（fail-closed）。"""
         import src.domains.runtime.engine.service as service_mod
         import src.kernel.session_manager as sm
 
@@ -415,11 +381,6 @@ class TestSyncTaskSessionToken:
             _cleanup([tid])
 
     def test_multiprocess_sqlite_rotation_keeps_single_token(self, tmp_path):
-        """真跨进程（4 个独立解释器）并发同步：只产生一个有效 token，且与快照一致。
-
-        使用独立的临时 SQLite 文件（pytest 会话的测试库在 session fixture 中被 unlink，
-        子进程无法通过路径共享），子进程各自 import 时绑定该文件。
-        """
         import sqlite3
 
         tid = "t_i990_mp_%s" % uuid.uuid4().hex[:8]
@@ -480,7 +441,6 @@ class TestSyncTaskSessionToken:
         assert [r[0] for r in active] == [auth_token._sha256(token)]
 
     def test_sqlite_open_transaction_fails_closed(self):
-        """SQLite 已有未结束事务、无法取 BEGIN IMMEDIATE → fail-closed 且不回滚调用方事务。"""
         tid = _new_task()
         try:
             old = _task_env(tid)["GRAPE_SESSION_TOKEN"]
@@ -542,8 +502,6 @@ class TestSessionTokenForExecution:
 
 
 class TestRuntimeTaskEnvSync:
-    # Issue #4422：runtime_task_env 组装前新增凭据归属校验（独立 seam）；
-    # 本组用例只测 token 快照同步，任务种子未绑定真实凭据，mock 掉守卫以隔离
     @staticmethod
     def _env(task_id):
         from unittest.mock import patch
@@ -560,22 +518,18 @@ class TestRuntimeTaskEnvSync:
             token = got["env"]["GRAPE_SESSION_TOKEN"]
             assert token.startswith("tk_")
             assert token == _task_env(tid)["GRAPE_SESSION_TOKEN"]
-            # Issue #990 只同步 token，不向 runtime env 强制/覆盖 GRAPE_CLI_MODE
             assert "GRAPE_CLI_MODE" not in got["env"]
             assert auth_token.verify_session_token(token) is not None
         finally:
             _cleanup([tid])
 
     def test_env_extra_plain_returned_without_merging_into_env(self):
-        """新字段：/env 单独返回明文 env 快照，但不并进 env（Issue #990 契约不变）。"""
         tid = _new_task(env_extra={"FOO_SNAPSHOT": "bar", "GRAPE_CLI_MODE": "x"})
         try:
             got = self._env(tid)
             assert got.get("env_extra_included") is True
             plain = got.get("env_extra_plain") or {}
             assert plain.get("FOO_SNAPSHOT") == "bar"
-            # 快照里的键（如 GRAPE_CLI_MODE，服务端会更新其值）只在 env_extra_plain 里，
-            # 不并入 env（Issue #990 契约）。
             assert "GRAPE_CLI_MODE" in plain
             assert "FOO_SNAPSHOT" not in got["env"]
             assert "GRAPE_CLI_MODE" not in got["env"]

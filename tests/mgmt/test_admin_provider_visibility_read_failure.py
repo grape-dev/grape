@@ -1,10 +1,3 @@
-"""_require_global_provider 三态判定：归属读失败 fail-open，确属他人仍 fail-closed。
-
-回归：凭据归属查询抛异常时，update/delete/kill 曾把「读不出来」直接降级成
-「不可见 → 404」，让 DB 抖动/跨域读失败伪装成 Provider 不存在，悬空 Provider
-也失去清理入口。现在读失败必须放行并留 warning + audit；读取成功且确属
-user/repo scope 的 Provider 仍按 404 拒绝（安全边界不变）。
-"""
 from __future__ import annotations
 
 import logging

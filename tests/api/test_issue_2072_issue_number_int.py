@@ -1,17 +1,3 @@
-"""Issue #2072 回归测试：issue_number 全端点返回 JSON 整数（int）。
-
-复现：dev 实测 GET /api/issues/mine 的 issue_number 为字符串（DB 列/Pydantic/其他端点均为 int）。
-根因：`_query_tasks()` 与任务卡 `GET /{issue_id}/status` 响应构造处直出 DB 行值，
-DB 层（MySQL 兼容层 / GitCode 同步混入数据）产出的字符串编号未归一即泄漏到响应。
-
-两层防护：
-1. 契约层（HTTP）：四处公开端点断言 issue_number/number 为 int 且 JSON 序列化为 number
-   ——SQLite 测试库的 INTEGER affinity 会把可归一文本写回 integer，故该层注入 int 行，
-   锁定契约防回归；
-2. 归一层（单元）：monkeypatch `_query_tasks` 的 fetch 结果注入字符串编号行
-   （模拟 dev 上 MySQL 兼容层返回 str 的真实形态），断言响应构造层显式归一为 int
-   ——Issue #2072 的红测试（修复前直出 str → 断言失败）。
-"""
 import os
 import sys
 
@@ -38,18 +24,12 @@ def _db():
 
 
 def _user():
-    """创建临时测试账号（username 原样用于签 JWT——deps.py #343 一致性校验）。"""
     import uuid
     u = grape_account_db.create_grape_account(f"o2072_{uuid.uuid4().hex[:6]}", email=None, password="pw")
     return u["id"], u["username"]
 
 
 def _seed(uid: int) -> dict:
-    """注入 issue 行（编号 2071/2072），返回定位信息。
-
-    SQLite INTEGER affinity 会把可归一文本写回 integer，无法在存储层注入字符串
-    ——字符串形态由归一层单测（_StrRowFakeDB）直接在 fetch 边界注入。
-    """
     db, db_lock = _db()
     with db_lock:
         c = db.cursor()
@@ -62,7 +42,6 @@ def _seed(uid: int) -> dict:
             "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, status, org_id) "
             "VALUES (?, ?, ?, 2072, 'int row', 'active', 0)",
             (uid, "o2072_user", REPO_KEY))
-        # Issue #5413：detail 入口新增未托管前置校验，用例仓先登记为已托管。
         c.execute("INSERT OR REPLACE INTO managed_repos "
                   "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
                   (REPO_KEY, OWNER, REPO, f"{OWNER}/{REPO}"))
@@ -90,11 +69,6 @@ def seeded():
 
 
 class _StrRowFakeCursor:
-    """委托真实 cursor，仅对 `_query_tasks` 主查询注入字符串编号行。
-
-    dev 上 MySQL 兼容层/同步混入数据使 `issue.issue_number` 行以 str 形态返回；
-    SQLite 测试库因 INTEGER affinity 无法在存储层复现，故在 fetch 边界注入同构数据。
-    """
 
     _MAIN_SELECT = "SELECT id, assignee, repo_key, issue_number"
 
@@ -119,15 +93,9 @@ class _StrRowFakeCursor:
 
 
 def test_query_tasks_normalizes_string_issue_number(seeded, monkeypatch):
-    """归一层红测试（Issue #2072 主复现面）。
-
-    `_query_tasks` 响应构造层必须把 DB 返回的字符串编号归一为 int；
-    修复前 `"issue_number": r[3]` 直出 str → 本断言红。
-    """
     import src.domains.runtime.issues_center as ic
     db, db_lock = _db()
     uid, uname, info = seeded
-    # 与 _query_tasks SELECT 列序一致（include_user_id=False）：17 列
     injected = [
         (101, "o2072_user", REPO_KEY, "2071", "str-synced row", "", "conv1", "processing",
          "", "2026-11-12 01:00:00", "", 0, 0, "", "creator", 1, ""),
@@ -152,7 +120,6 @@ def test_query_tasks_normalizes_string_issue_number(seeded, monkeypatch):
 
 
 def test_issues_mine_issue_number_is_int(seeded):
-    """/api/issues/mine：issue_number 全为 int 且 JSON 序列化为 number（契约锁定）。"""
     uid, uname, info = seeded
     r = client.get("/api/issues/mine", headers=_auth(uid, uname))
     assert r.status_code == 200
@@ -165,7 +132,6 @@ def test_issues_mine_issue_number_is_int(seeded):
 
 
 def test_issues_list_issue_number_is_int(seeded):
-    """仓库列表 GET /{owner}/{repo}：issue_number 与 number 别名均为 int。"""
     uid, uname, info = seeded
     r = client.get(f"/api/issues/{OWNER}/{REPO}", headers=_auth(uid, uname))
     assert r.status_code == 200
@@ -178,7 +144,6 @@ def test_issues_list_issue_number_is_int(seeded):
 
 
 def test_issue_status_card_issue_number_is_int(seeded):
-    """任务卡轮询 GET /{issue_id}/status：issue_number 为 int（契约锁定）。"""
     uid, uname, info = seeded
     r = client.get(f"/api/issues/{info['card_id']}/status", headers=_auth(uid, uname))
     assert r.status_code == 200
@@ -186,24 +151,17 @@ def test_issue_status_card_issue_number_is_int(seeded):
 
 
 def test_issue_detail_number_is_int(seeded):
-    """详情 GET /{owner}/{repo}/{number}：number 为 int（契约锁定，防回归）。"""
     uid, uname, info = seeded
     r = client.get(f"/api/issues/{OWNER}/{REPO}/2072", headers=_auth(uid, uname))
     assert r.status_code == 200
     assert isinstance(r.json()["number"], int)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 非数字 ident 面（gitee IKSQ4O）：数值归一**不得**变成无条件 int() 强转。
-# 审查 Critical 回归：head faaadec1 的 `int(r[3])` 在 ident 行上抛 ValueError，
-# 把 GET /api/issues/mine、/{owner}/{repo}、/{id}/status 打成 500。
-# ─────────────────────────────────────────────────────────────────────────────
 
 IDENT = "IKSQ4O"
 
 
 def test_query_tasks_keeps_non_numeric_ident(seeded, monkeypatch):
-    """归一层：字母 ident 原样透传（不 int()、不抛错）。"""
     import src.domains.runtime.issues_center as ic
     db, db_lock = _db()
     uid, uname, info = seeded
@@ -242,7 +200,6 @@ def _insert_ident_row(uid: int) -> int:
 
 
 def test_issue_status_card_keeps_non_numeric_ident(seeded):
-    """任务卡轮询 GET /{issue_id}/status：ident 行 200 且原样透传（Critical 回归面）。"""
     uid, uname, info = seeded
     card_id = _insert_ident_row(uid)
     r = client.get(f"/api/issues/{card_id}/status", headers=_auth(uid, uname))
@@ -251,7 +208,6 @@ def test_issue_status_card_keeps_non_numeric_ident(seeded):
 
 
 def test_issues_mine_survives_non_numeric_ident(seeded):
-    """列表页混入 ident 行时整页仍 200；ident 原样、数值行仍为 int。"""
     uid, uname, info = seeded
     _insert_ident_row(uid)
     r = client.get("/api/issues/mine", headers=_auth(uid, uname))

@@ -1,4 +1,3 @@
-"""Issue #304: pull_request_review 事件阶段矩阵路由测试"""
 import pytest
 
 from src.kernel.session_manager import db, db_lock
@@ -33,7 +32,6 @@ PR_REVIEW_PAYLOAD = {"pull_request": {"number": 10, "title": "feat: fix #5"},
 
 
 class TestPRReviewStageRouting:
-    """Issue #304: pull_request_review 事件各阶段路由测试"""
 
     def test_map_contains_pull_request_review(self):
         assert "pull_request_review" in _STAGE_EVENT_AGENT_MAP
@@ -76,7 +74,6 @@ class TestPRReviewStageRouting:
 
 
 class TestNoteHookPRNoRegression:
-    """note_hook_pr 既有路由行为无回归"""
 
     def test_note_hook_pr_stage_coding_to_coding(self):
         ss.set_issue_stage(RK, "#5", "coding", "coding")

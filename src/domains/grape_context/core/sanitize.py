@@ -25,7 +25,6 @@ def sanitize_error(value, limit: int = 500) -> str:
 
 
 def sanitize_url(value, limit: int = 200) -> str:
-    """URL suitable for logs: scheme, host, port and path only (no userinfo/query)."""
     text = str(value or "").strip()
     try:
         from urllib.parse import urlsplit

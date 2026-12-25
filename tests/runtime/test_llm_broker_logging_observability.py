@@ -1,15 +1,3 @@
-"""llm-proxy 日志可诊断性回归（数据面归因/自拒/上游回绝落痕）。
-
-背景：排查「opencode 报 provider.auth 401 api key not found」时，主控侧只有转发
-前一条 INFO（不带凭据归属），上游 4xx 分支只进 meter 不落日志——被迫跨表解密
-逐行 curl 才定位到失效的仓库级凭据。本套钉面：
-
-  L1 上游 >=400 必须落 `llm-proxy upstream error:` 行（状态/耗时/body 摘要/key 指纹）
-  L2 转发 INFO 行必须带凭据归属（cred=<source>:<owner>/<tier> model= key_fp=）
-  L3 proxy 自拒各分支必须落 `llm-proxy reject:` 行且带 reason=<码>
-  L4 任何日志行不得出现真 key 明文（上游回显的 key 形态必须打码）
-  L5 select_llm_cred meta 出参：repo/user/system 三源归属正确
-"""
 
 import hashlib
 import logging
@@ -36,13 +24,11 @@ def _patch_only_tokens(monkeypatch, task_id="t_up", backend="llm-upstream.exampl
     monkeypatch.setattr(_tokens, "lookup_token", lambda t: (task_id, backend))
 
 
-# ===== L1 + L2 + L4：上游 401 落日志 + 归因行 + key 明文不进日志 =====
 
 async def test_upstream_401_logged_with_body_and_attribution(monkeypatch, caplog):
     import httpx as _httpx
     from src.domains.runtime.routes import llm_proxy as lp
 
-    # 桩域不在核心白名单（_ALLOWED_DOMAINS import 时求值，setenv 无效）：直接补集
     monkeypatch.setattr(lp, "_ALLOWED_DOMAINS",
                         lp._ALLOWED_DOMAINS | {"llm-upstream.example.com"})
 
@@ -64,7 +50,6 @@ async def test_upstream_401_logged_with_body_and_attribution(monkeypatch, caplog
     def _factory(*a, **kw):
         async def _handler(req):
             seen_auth["v"] = req.headers.get("authorization")
-            # 上游回显被提交的 key 形态（部分网关的 invalid api key 文案会带 key）
             return _httpx.Response(
                 401, json={"error": {"message": f"api key not found: {real_key}"}})
         kw.setdefault("transport", _httpx.MockTransport(_handler))
@@ -78,21 +63,17 @@ async def test_upstream_401_logged_with_body_and_attribution(monkeypatch, caplog
     assert seen_auth["v"] == f"Bearer {real_key}", "转发给上游的必须是真 key"
 
     text = caplog.text
-    # 成功转发不落 INFO 归因行（避免每消息一条刷屏）
     assert "llm-proxy: task=" not in text
-    # 上游回绝行（含 凭据归属 + 模型 + 状态/耗时/字节数 + key 指纹 + body 摘要）
     assert ("llm-proxy upstream error: task=t_up cred=repo:gitcode:And-ZJ2/hello-blog80/common "
             "model=deepseek-v4.1-flash-1017 domain=llm-upstream.example.com"
             in text)
     assert "upstream=401" in text
     assert f"key_fp={_fp(real_key)}" in text
     assert "api key not found" in text
-    # L4 真 key 明文绝不出现在任何日志行（连上游回显的都被打码）
     assert real_key not in text
 
 
 async def test_successful_forward_logs_nothing(monkeypatch, caplog):
-    """正常 200 转发不落任何 llm-proxy 逐请求日志（meter 记账仍在）。"""
     import httpx as _httpx
     from src.domains.runtime.routes import llm_proxy as lp
 
@@ -151,7 +132,6 @@ async def test_upstream_5xx_also_logged(monkeypatch, caplog):
     assert "upstream overloaded" in caplog.text
 
 
-# ===== L3：proxy 自拒各分支带 reason 码 =====
 
 async def test_reject_missing_token_logged(monkeypatch, caplog):
     from src.domains.runtime.routes import llm_proxy as lp
@@ -196,7 +176,6 @@ async def test_reject_credential_related_reasons_logged(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="devops-bot")
     _patch_only_tokens(monkeypatch, task_id="t_c")
 
-    # 1) 凭据解析失败（error 分支）
     monkeypatch.setattr(lp, "_resolve_task_llm", lambda task_id: {"error": "no cred for task"})
     async with AsyncClient(transport=ASGITransport(app=_app()), base_url="http://t") as c:
         r = await c.post("/api/llm-proxy/t1/t_c/chat/completions", json={},
@@ -205,7 +184,6 @@ async def test_reject_credential_related_reasons_logged(monkeypatch, caplog):
     assert ("llm-proxy reject: task=t_c reason=credential_resolve_failed "
             "status=502 detail=no cred for task") in caplog.text
 
-    # 2) 域名不在白名单
     monkeypatch.setattr(lp, "_resolve_task_llm", lambda task_id: {
         "_LLM_API_KEY": "sk-R", "_LLM_BASE_URL": "https://evil.example.com/v1",
         "llm_cred_meta": {"cred_source": "user", "cred_owner": "7", "cred_tier": "common",
@@ -217,7 +195,6 @@ async def test_reject_credential_related_reasons_logged(monkeypatch, caplog):
     assert ("llm-proxy reject: task=t_c reason=domain_blocked domain=evil.example.com "
             "cred=user:7/common model=m") in caplog.text
 
-    # 3) 凭据缺 key
     monkeypatch.setattr(lp, "_resolve_task_llm", lambda task_id: {
         "_LLM_API_KEY": "", "_LLM_BASE_URL": "https://api.deepseek.com/v1"})
     async with AsyncClient(transport=ASGITransport(app=_app()), base_url="http://t") as c:
@@ -242,7 +219,6 @@ async def test_reject_endpoint_not_allowed_logged(monkeypatch, caplog):
             "POST /v1/files") in caplog.text
 
 
-# ===== L5：select_llm_cred meta 出参 =====
 
 def test_select_llm_cred_meta_attribution(monkeypatch):
     from src.domains.runtime.agents.sandbox import llm_cred_selector as sel
@@ -250,7 +226,6 @@ def test_select_llm_cred_meta_attribution(monkeypatch):
 
     monkeypatch.setattr(sel, "decrypt", lambda s: "sk-decrypted")
 
-    # repo 档：引擎精确 → 否则 common 兜底
     def _repo_row(repo_key, engine_type):
         if engine_type == "common":
             return ("custom", "enc", "https://llm-upstream.example.com/v1", "m1")
@@ -265,7 +240,6 @@ def test_select_llm_cred_meta_attribution(monkeypatch):
                     "cred_tier": "common"}
     assert sel.cred_tag(meta) == "repo:gitcode:And-ZJ2/hello-blog80/common"
 
-    # user 档：引擎专属命中 → tier=engine:<et>
     def _user_row(uid, engine_type, any_user=False):
         if engine_type == "hermes" and not any_user:
             return ("custom", "enc", "https://api.deepseek.com/v1", "m2")
@@ -279,7 +253,6 @@ def test_select_llm_cred_meta_attribution(monkeypatch):
                      "cred_tier": "engine:hermes"}
     assert sel.cred_tag(meta2) == "user:7/engine:hermes"
 
-    # 系统级兜底（any_user）→ source=system owner=any
     monkeypatch.setattr(mg, "system_llm_credential_row", lambda engine_type: ())
     def _user_sys(uid, engine_type, any_user=False):
         if any_user and engine_type == "common":
@@ -294,14 +267,12 @@ def test_select_llm_cred_meta_attribution(monkeypatch):
                      "cred_tier": "common"}
     assert sel.cred_tag(meta3) == "system:any/common"
 
-    # 无 meta 调用不报错（既有调用点兼容）且返回值契约不变
     row4 = sel.select_llm_cred(None, 7, "opencode")
     assert row4 and len(row4) == 4
     assert sel.cred_tag(None) == "unknown"
 
 
 def test_user_id_truncated_to_16_chars_in_meta(monkeypatch):
-    """日志归因里 user_id(uuid) 只留前 16 位（够定位、少暴露完整 uuid）。"""
     from src.domains.runtime.agents.sandbox import llm_cred_selector as sel
     from src.domains.mgmt import public as mg
 
@@ -319,7 +290,6 @@ def test_user_id_truncated_to_16_chars_in_meta(monkeypatch):
     assert sel.cred_tag(meta) == f"user:{uid[:16]}/common"
 
 def test_sanitize_upstream_body_reuses_redaction_and_masks_secrets():
-    """错误体摘要复用统一脱敏规则表：精确值 + 规则表 + 无前缀长串兜底 + 截断。"""
     from src.domains.runtime.routes import llm_proxy as lp
 
     real_key = "sk-" + "real-" + "7f3a91c2d8e45b60a1b2c3d4"
@@ -339,8 +309,6 @@ def test_sanitize_upstream_body_reuses_redaction_and_masks_secrets():
                    "1111222233334444", opaque):
         assert secret not in out, secret
 
-    # 普通文案不误伤
     assert lp._sanitize_upstream_body(b"api key not found\n", real_key) == "api key not found"
-    # 超长摘要截断（300 + "..."）
     long_out = lp._sanitize_upstream_body(("err " * 200).encode(), real_key)
     assert long_out.endswith("...") and len(long_out) <= 304

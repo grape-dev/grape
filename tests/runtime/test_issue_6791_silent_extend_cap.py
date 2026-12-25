@@ -1,12 +1,3 @@
-"""Issue #6791：静默续期额度任务级化 + 工具/推理双阈值判死 + 判死终态快照。
-
-覆盖验收点：
-1. 任务级 ``AGENT_SILENT_EXTEND_CAP`` 与 ``AGENT_SILENT_WINDOW`` 同源
-   （任务 env > 进程 env > 档位派生），且由 ``apply_policy_env`` 注入 worker；
-2. executor 读取任务级 env，进程级兜底，缺省按 max_exec_seconds/档位默认；
-3. ``silence_verdict`` 双阈值：工具/推理任一仍在推进则不判死；
-4. 超时判死 result 含可解析的 ``progress_snapshot``，不再只剩半截 collected_text。
-"""
 import io
 import os
 import sys
@@ -61,7 +52,6 @@ class TestExtendCapResolution:
 
 class TestProgressInflightThreshold:
     def test_always_exceeds_process_alive_kill_point(self):
-        # 进程存活续期的实际判死点约 2×window；阈值必须显著更大，判据才可达。
         for window, cap in ((600.0, 600.0), (600.0, 50.0), (600.0, 4800.0)):
             thr = tp.progress_inflight_threshold(window, cap)
             assert thr > 2.0 * window
@@ -76,7 +66,7 @@ class TestProgressInflightThreshold:
 
 
 class TestDualThresholdVerdict:
-    THR = 1800.0  # 3×window：executor 可达阈值
+    THR = 1800.0
 
     def test_inflight_tool_keeps_alive_past_cap(self):
         v = tp.silence_verdict(
@@ -167,7 +157,6 @@ def _terminate_now(proc, label="", grace_seconds=10.0):
 
 class TestExecutorExtendCapAndSnapshot:
     def test_task_env_extend_cap_overrides_process_env(self, monkeypatch):
-        """任务级 cap=5 生效：首个超窗时续期额度未耗尽（旧实现读 os.environ=0 会立即判死）。"""
         import subprocess
         import src.domains.runtime.agents.executor as ex
 
@@ -217,12 +206,6 @@ class TestExecutorExtendCapAndSnapshot:
         assert "I will read the issue" in done["text"]
 
     def test_live_tool_progress_extends_past_extend_cap(self, monkeypatch):
-        """工具在途：cap 耗尽后仍判活跃，直到超过 progress 阈值才判死。
-
-        旧实现 progress_threshold 取 silent_window，进入判死分支时 tool age 恒
-        ≥ elapsed_silent > 阈值，progress_active 恒 False（判据不可达）。本用例走
-        executor 真实循环，断言 cap 耗尽后仍出现 progress_active=True。
-        """
         import subprocess
         import src.domains.runtime.agents.executor as ex
 

@@ -1,9 +1,3 @@
-"""Issue #516 M1：任务超时配置读取链单元测试。
-
-覆盖 resolve_task_timeout / timeout_retry_count / retry_backoff_sec / load_timeout_config：
-优先级（task-env > per-skill > per-repo > agent 默认 > 全局 env > 兜底 3600）、
-coding 默认 7200、其余 agent 不回退、非法配置回退。
-"""
 import json
 import os
 import sys
@@ -20,7 +14,6 @@ from src.domains.runtime.engine import task_timeout as tt
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    """隔离进程级 env，避免宿主环境干扰优先级断言。"""
     for k in ("RUNTIME_TASK_TIMEOUT", "RUNTIME_TASK_TIMEOUT_RETRIES",
               "RUNTIME_TASK_TIMEOUT_RETRY_BACKOFF", "GRAPE_TASK_TIMEOUT_CONFIG"):
         monkeypatch.delenv(k, raising=False)
@@ -37,7 +30,6 @@ CFG = {
 
 
 class TestResolvePriority:
-    """优先级链：task-env > per-skill > per-repo > agent 默认 > 全局 env > 兜底。"""
 
     def test_task_env_explicit_wins(self):
         t = {"agent_type": "coding", "skill": "s", "repo_key": "gitcode:foo/bar",
@@ -71,7 +63,6 @@ class TestResolvePriority:
 
 
 class TestCodingDefault:
-    """验收：coding 默认 ≥7200s；其余 agent 默认值不回退（3600）。"""
 
     def test_coding_default_7200(self):
         v, _ = tt.resolve_task_timeout({"agent_type": "coding"}, cfg={})
@@ -88,7 +79,6 @@ class TestCodingDefault:
 
 
 class TestRobustness:
-    """非法值/坏 JSON 静默回退，不抛。"""
 
     def test_invalid_task_env_ignored(self):
         t = {"agent_type": "coding", "env_extra": json.dumps({"RUNTIME_TASK_TIMEOUT": "abc"})}
@@ -107,14 +97,12 @@ class TestRobustness:
         assert v == 7200.0
 
     def test_cfg_invalid_values_ignored(self):
-        # skill/repo 覆盖非法 → 落到 agent 默认；coding 配置值非法 → 回退内置 7200
         cfg = {"per_skill": {"s": "oops"}, "per_repo": {"r": -1}, "agent_defaults": {"coding": "x"}}
         t = {"agent_type": "coding", "skill": "s", "repo_key": "r"}
         v, _ = tt.resolve_task_timeout(t, cfg=cfg)
         assert v == 7200.0
 
     def test_cfg_agent_default_invalid_falls_to_builtin(self):
-        # 配置里 coding 值非法 → 回退内置 AGENT_TIMEOUT_DEFAULTS（7200），行为不回退
         cfg = {"agent_defaults": {"coding": "bad"}}
         v, _ = tt.resolve_task_timeout({"agent_type": "coding"}, cfg=cfg)
         assert v == 7200.0
@@ -175,6 +163,6 @@ class TestRetryKnobs:
         assert tt.retry_backoff_sec(cfg={}) == 30.0
         monkeypatch.setenv("RUNTIME_TASK_TIMEOUT_RETRY_BACKOFF", "0.5")
         assert tt.retry_backoff_sec(cfg={}) == 0.5
-        assert tt.retry_backoff_sec(cfg=CFG) == 0.5  # env 优先于配置文件
+        assert tt.retry_backoff_sec(cfg=CFG) == 0.5
         monkeypatch.delenv("RUNTIME_TASK_TIMEOUT_RETRY_BACKOFF")
         assert tt.retry_backoff_sec(cfg=CFG) == 15.0

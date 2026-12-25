@@ -1,11 +1,3 @@
-"""Phase 5 acceptance tests — 契约接口填充（Issue #699 Phase 5）.
-
-TC-5.1: MgmtService Local provider 契约接口验证
-TC-5.2: RuntimeService Local provider 契约接口验证
-TC-5.3: InsightService Local provider 契约接口验证
-TC-5.4: 裸跨 schema SQL 消除验证（静态检查）
-+ GSB 注册表/客户端/令牌/Provider 工厂基本功能测试
-"""
 import os
 import sys
 import json
@@ -18,32 +10,25 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-# Ensure project root on sys.path
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 
-# ===== Test fixtures =====
 
 @pytest.fixture
 def temp_db(tmp_path, monkeypatch):
-    """Create a temporary SQLite DB and patch session_manager to use it."""
     db_path = str(tmp_path / "test_phase5.db")
-    # Set env before importing session_manager
     monkeypatch.setenv("DEVOPS_DB_PATH", db_path)
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "sqlite")
-    # Ensure schema mode is off (bare table names, zero regression)
     monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
     monkeypatch.delenv("GRAPE_MODE", raising=False)
     monkeypatch.delenv("GRAPE_PROVIDER_MODE", raising=False)
     monkeypatch.delenv("GRAPE_SERVICE_SECRET", raising=False)
 
-    # Create DB and tables
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
 
-    # Create core tables for testing
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS managed_repos (
         repo_key TEXT PRIMARY KEY,
@@ -242,7 +227,6 @@ def temp_db(tmp_path, monkeypatch):
     """)
     conn.commit()
 
-    # Insert test data
     conn.execute(
         "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
         "bot_gitcode_token, gitcode_webhook_token, bot_username, org_id) "
@@ -302,24 +286,17 @@ def temp_db(tmp_path, monkeypatch):
     conn.commit()
     conn.close()
 
-    # Patch session_manager db/db_lock to use our temp DB
     import src.kernel.session_manager as sm
-    # Reload to pick up new DEVOPS_DB_PATH
     importlib.reload(sm)
 
     yield sm
 
-    # Cleanup：先撤掉本 fixture 设的 env 再 reload —— 否则第二次 reload 仍读临时库路径，
-    # session_manager 会被永久绑在那个只有 5 张表的临时库上；同会话后续用例里凡是
-    # 懒解析 db 的 owner 域原语（_any_cursor 回落进程库）都会看到「no such table」。
     monkeypatch.undo()
     importlib.reload(sm)
 
 
-# ===== TC-5.1: MgmtService Local provider =====
 
 class TestTC51MgmtServiceLocal:
-    """TC-5.1: MgmtService Local provider 契约接口验证。"""
 
     def test_get_repo_webhook_config(self, temp_db):
         from src.domains.contracts.local.mgmt_local import MgmtServiceLocal
@@ -372,10 +349,8 @@ class TestTC51MgmtServiceLocal:
         assert skill["skill_name"] == "coding-cli-1"
 
 
-# ===== TC-5.2: RuntimeService Local provider =====
 
 class TestTC52RuntimeServiceLocal:
-    """TC-5.2: RuntimeService Local provider 契约接口验证。"""
 
     def test_get_events(self, temp_db):
         from src.domains.contracts.local.runtime_local import RuntimeServiceLocal
@@ -427,10 +402,8 @@ class TestTC52RuntimeServiceLocal:
         assert state["stage"] == "qa"
 
 
-# ===== TC-5.3: InsightService Local provider =====
 
 class TestTC53InsightServiceLocal:
-    """TC-5.3: InsightService Local provider 契约接口验证。"""
 
     def test_log_obs(self, temp_db):
         from src.domains.contracts.local.insight_local import InsightServiceLocal
@@ -443,7 +416,6 @@ class TestTC53InsightServiceLocal:
             "task_id": "task_1",
         })
         assert result["ok"] is True
-        # Verify it was written
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             c = db.cursor()
@@ -485,13 +457,10 @@ class TestTC53InsightServiceLocal:
         assert stats["tasks_by_status"].get("completed", 0) == 1
 
 
-# ===== TC-5.4: 裸跨 schema SQL 消除验证 =====
 
 class TestTC54NoRawCrossSchemaSQL:
-    """TC-5.4: contracts/ 外无裸跨 schema SQL。"""
 
     def test_no_raw_grape_runtime_in_mgmt(self):
-        """mgmt 域（排除 contracts/）不应有裸 grape_runtime. SQL。"""
         import subprocess
         mgmt_path = os.path.join(_REPO_ROOT, "src", "domains", "mgmt")
         result = subprocess.run(
@@ -499,13 +468,11 @@ class TestTC54NoRawCrossSchemaSQL:
              "--include=*.py", "--exclude-dir=contracts"],
             capture_output=True, text=True,
         )
-        # grep returns 1=not found (desired), 0=found (violation), 2=error
         assert result.returncode == 1, (
             f"mgmt 域发现裸 grape_runtime. SQL 引用（应走 contracts 层）：\n{result.stdout}"
         )
 
     def test_no_raw_grape_mgmt_in_runtime(self):
-        """runtime 域（排除 contracts/）不应有裸 grape_mgmt. SQL。"""
         import subprocess
         runtime_path = os.path.join(_REPO_ROOT, "src", "domains", "runtime")
         result = subprocess.run(
@@ -518,7 +485,6 @@ class TestTC54NoRawCrossSchemaSQL:
         )
 
     def test_contracts_use_t_mgmt_t_runtime_t_insight(self):
-        """contracts/local/ 实现类应使用 t_mgmt()/t_runtime()/t_insight() 映射。"""
         import subprocess
         for f in ["mgmt_local.py", "runtime_local.py", "insight_local.py"]:
             path = os.path.join(_REPO_ROOT, "src", "domains", "contracts", "local", f)
@@ -530,10 +496,8 @@ class TestTC54NoRawCrossSchemaSQL:
             assert count > 0, f"{f} should use t_mgmt()/t_runtime()/t_insight()"
 
 
-# ===== GSB framework tests =====
 
 class TestGSBRegistry:
-    """GSB 服务注册表功能测试。"""
 
     def test_register_and_discover(self, temp_db):
         from src.kernel.gsb import registry
@@ -568,7 +532,6 @@ class TestGSBRegistry:
 
 
 class TestServiceToken:
-    """服务令牌生成/验证测试。"""
 
     def test_generate_and_verify(self, monkeypatch):
         monkeypatch.setenv("GRAPE_SERVICE_SECRET", "test_secret_key_123")
@@ -607,34 +570,27 @@ class TestServiceToken:
 
 
 class TestProviderFactory:
-    """Provider 工厂切换测试。"""
 
     def test_single_mode_returns_local(self, monkeypatch, temp_db):
         monkeypatch.delenv("GRAPE_MODE", raising=False)
         monkeypatch.delenv("GRAPE_PROVIDER_MODE", raising=False)
-        # Import contracts to register providers
-        import src.domains.contracts  # noqa: F401
+        import src.domains.contracts
         from src.kernel.gsb.provider import get_mgmt_service, is_remote_mode
         assert is_remote_mode() is False
         svc = get_mgmt_service()
         assert svc.__class__.__name__ == "MgmtServiceLocal"
 
     def test_cluster_remote_mode_returns_remote(self, monkeypatch, temp_db):
-        """Issue #2479：remote 制式改为按方法路由代理（默认偏好 remote + 热路径 lib）。"""
         monkeypatch.setenv("GRAPE_MODE", "cluster")
         monkeypatch.setenv("GRAPE_PROVIDER_MODE", "remote")
-        import src.domains.contracts  # noqa: F401
+        import src.domains.contracts
         from src.kernel.gsb.provider import decide_mode, get_mgmt_service, is_remote_mode
         assert is_remote_mode() is True
-        # mgmt 作为被调方恒 lib（matrix 守卫）→ 拿到的是 Local 实例，不是路由代理
         mgmt_svc = get_mgmt_service()
         assert mgmt_svc.__class__.__name__ == "MgmtServiceLocal"
-        # 代理仍存在于允许 remote 的方向
         from src.kernel.gsb.provider import get_runtime_service
         svc = get_runtime_service()
         assert svc.__class__.__name__ == "_RoutedService"
-        # 内置基线（QA 审查修复 Required#1）：压测超阈值项（get_bot_config）
-        # 基线锁 lib；采样错误项默认偏好 remote；热路径方法锁 lib
         assert decide_mode("mgmt", "get_bot_config") == "lib"
         assert decide_mode("insight", "query_metrics") == "remote"
         assert decide_mode("mgmt", "verify_session_token") == "lib"
@@ -642,7 +598,7 @@ class TestProviderFactory:
     def test_cluster_without_remote_mode_returns_local(self, monkeypatch, temp_db):
         monkeypatch.setenv("GRAPE_MODE", "cluster")
         monkeypatch.delenv("GRAPE_PROVIDER_MODE", raising=False)
-        import src.domains.contracts  # noqa: F401
+        import src.domains.contracts
         from src.kernel.gsb.provider import get_runtime_service
         svc = get_runtime_service()
         assert svc.__class__.__name__ == "RuntimeServiceLocal"
@@ -654,10 +610,8 @@ class TestProviderFactory:
 
 
 class TestInternalEndpoints:
-    """/internal/* 端点基本结构测试。"""
 
     def test_mgmt_internal_router_exists(self):
-        # P2/D5 修订：mgmt 由"完全不开放"改为只读白名单 + xwrite/apply
         from src.domains.mgmt.routes.internal import readonly_router
         assert readonly_router.prefix == "/internal"
         routes = [r.path for r in readonly_router.routes]
@@ -679,29 +633,23 @@ class TestInternalEndpoints:
         assert any("/latency" in r for r in routes)
 
     def test_internal_routes_mounted_on_servers(self):
-        """四进程入口应挂载对应域的 /internal/* 路由（通过 TestClient 验证可达）。"""
         from starlette.testclient import TestClient
         from src.api.grape_worker_server import app as worker_app
         from src.api.grape_insight_server import app as insight_app
 
-        # Worker: /internal/tasks 路由应存在（非 404）
         worker_client = TestClient(worker_app)
         resp = worker_client.get("/internal/tasks?repo_key=test")
         assert resp.status_code != 404, "Worker should mount /internal/tasks"
 
-        # Insight: /internal/logs 路由应存在（非 404）
         insight_client = TestClient(insight_app)
         resp = insight_client.post("/internal/logs", json={})
         assert resp.status_code != 404, "Insight should mount /internal/logs"
 
     def test_cluster_empty_secret_rejects_internal(self, temp_db, monkeypatch):
-        """集群模式 + 空密钥 → /internal/* 请求被 fail-closed 拒绝（503）。"""
         monkeypatch.setenv("GRAPE_MODE", "cluster")
         monkeypatch.delenv("GRAPE_SERVICE_SECRET", raising=False)
-        # 重置 middleware 告警标志
         import src.kernel.auth_sdk.internal_middleware as mw_mod
         mw_mod._WARNED_NO_SECRET = False
-        # 重置 SERVICE_SECRET 模块级变量
         import src.kernel.auth_sdk.service_token as st_mod
         st_mod.SERVICE_SECRET = ""
 
@@ -723,10 +671,8 @@ class TestInternalEndpoints:
 
 
 class TestContractsRegistration:
-    """契约注册测试（惰性注册——首次调用 get_service 时触发）。"""
 
     def test_providers_registered_on_import(self, temp_db):
-        """惰性注册：调用 ensure_providers_registered() 后 Provider 入表。"""
         from src.domains.contracts import ensure_providers_registered
         ensure_providers_registered()
         from src.kernel.gsb.provider import _PROVIDERS

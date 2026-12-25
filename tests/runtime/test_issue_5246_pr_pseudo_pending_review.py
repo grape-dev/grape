@@ -1,12 +1,3 @@
-"""Issue #5246：PR 订阅伪 id（#pr_<pr_num>_<scene_id>）支持 pending-review 置位与读回。
-
-覆盖验收：
-- AC1 PR 伪 id 调用 pending-review → 2xx、changed=true、status/review_status=pending_review；
-- AC2 置位后 status get / detail.review_point / pipeline.review_status 均读回 pending_review；
-- AC3 重复置位幂等（changed=false）、内容变更 changed=true；
-- AC4 数字 issue_id 既有链路不回归；
-- AC5 非法伪 id 在入口 4xx（见 tests/test_issue_2695_pending_review_invalid_id.py 追加用例）。
-"""
 import asyncio
 import sqlite3
 import sys
@@ -46,8 +37,6 @@ def _mock_db(monkeypatch):
     _mg_db.init_db()
     _dbs.init_database()
 
-    # 请求路径只读走 bulk_read.reader（短连接）；生产短连接直连库文件，
-    # 本用例把 db 换成内存连接，故让 reader 复用同一内存连接，读到的才是种子数据。
     @contextlib.contextmanager
     def _fake_reader(domain=""):
         _c = _conn.cursor()
@@ -57,7 +46,6 @@ def _mock_db(monkeypatch):
             _c.close()
 
     monkeypatch.setattr(_bulk, "reader", _fake_reader)
-    # Issue #5413：detail 前置校验要求仓库已托管，测试种子最小 managed_repos 行。
     with _lock:
         _c = _conn.cursor()
         for _rk in ("gitcode:test/i5246", "test/i5246"):
@@ -69,8 +57,8 @@ def _mock_db(monkeypatch):
     _conn.close()
 
 
-from src.domains.runtime.routes import issues as issues_mod  # noqa: E402
-from src.domains.runtime import issues_center as ic  # noqa: E402
+from src.domains.runtime.routes import issues as issues_mod
+from src.domains.runtime import issues_center as ic
 
 
 class _DbProxy:
@@ -131,7 +119,6 @@ def _pending_review(body_points="审核点A", refs="PR#777"):
     return asyncio.run(issues_mod.issue_pending_review(REF, body, None, _user()))
 
 
-# ---------- AC1：占用/置位成功 ----------
 
 def test_parse_pr_pseudo_issue_id_valid_forms():
     assert issues_mod._parse_pr_pseudo_issue_id("#pr_12_scene-a") == {
@@ -158,7 +145,6 @@ def test_pending_review_pr_pseudo_sets_carrier():
     assert row[3] == "审核点A" and row[4] == "PR#777"
 
 
-# ---------- AC2：三类读回同源 ----------
 
 def test_status_get_reads_pr_pseudo_pending_review():
     _seed_pr_event()
@@ -191,7 +177,6 @@ def test_list_pr_card_surfaces_review_status():
     assert card["review_status"] == "pending_review"
 
 
-# ---------- AC3：幂等 / 内容变更 ----------
 
 def test_repeat_is_idempotent_and_content_change_reapplies():
     _seed_pr_event()
@@ -202,7 +187,6 @@ def test_repeat_is_idempotent_and_content_change_reapplies():
     assert row[3] == "审核点B" and row[4] == "PR#777b"
 
 
-# ---------- AC4：数字链路不回归 ----------
 
 def test_numeric_pending_review_unchanged():
     _seed_numeric_issue()
@@ -221,7 +205,6 @@ def _carrier_row_id_num():
             "SELECT id FROM issue WHERE repo_key=? AND issue_number=?", (RK, NUM)).fetchone()[0]
 
 
-# ---------- 边界：仓库作用域内的未知 PR 视为不存在 ----------
 
 def test_pending_review_rejects_unknown_pr_subscription():
     with db_lock:

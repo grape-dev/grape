@@ -1,13 +1,3 @@
-"""Issue #2792 切片 2：A2A 入口把 skipped_nodes 落库 + 回传 + 提醒用户（seam = POST /api/a2a）。
-
-Spec（评论 id 201190348）实现路径 2/3：
-- `skipped_nodes` 写入 A2A 事件 payload（缺省不写空数组）；
-- 响应体回传，便于调用方与前端消费；
-- `skipped_nodes` 非空时经既有 VCS 评论能力在 Issue 上提醒，失败不阻断交办。
-
-桩点：提醒评论的投递函数 `_post_issue_comment_ledgered` 被替换为记录器
-（不发真评论、不出网），既验证「有没有提醒」也验证「提醒失败不阻断交办」。
-"""
 from __future__ import annotations
 
 import json
@@ -24,7 +14,6 @@ ISSUE_NUM = "7"
 
 @pytest.fixture()
 def client(monkeypatch):
-    """干净托管仓库 + 场景绑定 Issue，端点走 queue_remote（不真起 agent）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks")
@@ -133,11 +122,6 @@ def _event_payload(seq: int) -> dict:
 
 @pytest.fixture()
 def posted(monkeypatch):
-    """截获提醒评论投递（不出网），返回收到的 (issue_num, body) 列表。
-
-    投递身份同样是桩：提醒只在能取到 bot 身份时才真的发评论，测试里补一个假 bot token，
-    否则「无 bot 身份 → 不发」的降级分支会先短路，提醒就发不出来。
-    """
     calls: list = []
 
     def _fake(repository, issue_num, comment, bot_token, repo_key="", origin_task=""):
@@ -151,7 +135,6 @@ def posted(monkeypatch):
 
 
 def test_forward_skip_is_persisted_echoed_and_notified(client, posted):
-    """vod 直交 qa（跳过 issue/coding）：payload 落库、响应回传、Issue 有提醒。"""
     r = client.post("/api/a2a", json=_body("qa"))
     assert r.status_code == 200, r.text
     data = r.json()
@@ -163,11 +146,6 @@ def test_forward_skip_is_persisted_echoed_and_notified(client, posted):
 
 
 def test_no_bot_identity_skips_notice_without_touching_vcs(client, monkeypatch):
-    """无 bot 身份时不发提醒、不出网：降级只告警，交办照常。
-
-    没有 bot token 时仍去调 VCS 评论接口，等于让一次异常交办同步触发一次无凭据
-    外呼（拖慢交办、在测试里制造真实网络依赖）；这里锁住「先判身份，无身份直接降级」。
-    """
     called = []
     monkeypatch.setattr(
         "src.domains.runtime.pipeline.event_pipeline._post_issue_comment_ledgered",
@@ -185,7 +163,6 @@ def test_no_bot_identity_skips_notice_without_touching_vcs(client, monkeypatch):
 
 
 def test_adjacent_hop_writes_no_skipped_nodes_key(client, posted):
-    """vod→issue 正常顺推：不落键、不回传、不发提醒（零语义变更）。"""
     r = client.post("/api/a2a", json=_body("issue"))
     assert r.status_code == 200, r.text
     data = r.json()
@@ -196,7 +173,6 @@ def test_adjacent_hop_writes_no_skipped_nodes_key(client, posted):
 
 
 def test_rollback_hop_is_not_annotated_and_not_rejected(client, posted):
-    """qa→coding 打回：合法回滚，事件照建、不标注、不拒绝（Spec 验收③）。"""
     _set_stage("qa")
     r = client.post("/api/a2a", json=_body("coding"))
     assert r.status_code == 200, r.text
@@ -209,7 +185,6 @@ def test_rollback_hop_is_not_annotated_and_not_rejected(client, posted):
 
 
 def test_notice_failure_does_not_block_handoff(client, monkeypatch):
-    """提醒投递失败只告警，不阻断交办（Spec：失败不阻断）。"""
     def _boom(*args, **kwargs):
         raise RuntimeError("vcs comment unavailable")
 
@@ -223,7 +198,6 @@ def test_notice_failure_does_not_block_handoff(client, monkeypatch):
 
 
 def test_forward_skip_switch_defaults_off(client, posted):
-    """规则开关默认关闭：本期零语义变更（前向越站照旧交办，只标注）。"""
     from src.domains.runtime.routes import webhook as _wh
 
     assert _wh._REJECT_FORWARD_SKIP is False
@@ -232,10 +206,6 @@ def test_forward_skip_switch_defaults_off(client, posted):
 
 
 def test_forward_skip_switch_rejects_when_enabled(client, posted, monkeypatch):
-    """Spec 案 1 开关位：打开后前向越站被 422 拒绝（不建事件、不发提醒）。
-
-    本期不启用（平台未决策），但开关位必须真的接线——只留一个没人读的常量等于没预留。
-    """
     monkeypatch.setattr(
         "src.domains.runtime.routes.webhook._REJECT_FORWARD_SKIP", True)
     r = client.post("/api/a2a", json=_body("qa"))
@@ -252,7 +222,6 @@ def test_forward_skip_switch_rejects_when_enabled(client, posted, monkeypatch):
 
 
 def test_rollback_hop_is_not_rejected_even_with_switch_on(client, posted, monkeypatch):
-    """案 1 只收窄「前向越站」：开关打开后 qa→coding 打回仍必须放行。"""
     monkeypatch.setattr(
         "src.domains.runtime.routes.webhook._REJECT_FORWARD_SKIP", True)
     _set_stage("qa")
@@ -261,11 +230,9 @@ def test_rollback_hop_is_not_rejected_even_with_switch_on(client, posted, monkey
     assert r.json()["seq"] > 0
 
 
-# ── Issue #5183：合法跳步白名单（部署/发布类前向跳步不发提醒评论） ──
 
 def test_legal_issue_to_sre_skip_annotates_but_suppresses_notice(
         client, posted, monkeypatch):
-    """issue→sre 且 deploy 标签：skipped_nodes 仍落事件链，但不发提醒评论。"""
     _set_stage("issue")
     monkeypatch.setattr(
         "src.api.watchdog_redispatch_guard.load_issue_labels",
@@ -280,7 +247,6 @@ def test_legal_issue_to_sre_skip_annotates_but_suppresses_notice(
 
 
 def test_non_deploy_issue_to_sre_still_notifies(client, posted, monkeypatch):
-    """非 deploy 类 issue→sre：组合本身不豁免，提醒照发（负向回归）。"""
     _set_stage("issue")
     monkeypatch.setattr(
         "src.api.watchdog_redispatch_guard.load_issue_labels",
@@ -293,7 +259,6 @@ def test_non_deploy_issue_to_sre_still_notifies(client, posted, monkeypatch):
 
 
 def test_deploy_label_upstream_to_sre_suppresses_notice(client, posted, monkeypatch):
-    """deploy 标签 + 上游节点直交 sre：合法跳步，标注可查、不发评论。"""
     _set_stage("vod")
     monkeypatch.setattr(
         "src.api.watchdog_redispatch_guard.load_issue_labels",
@@ -308,7 +273,6 @@ def test_deploy_label_upstream_to_sre_suppresses_notice(client, posted, monkeypa
 
 
 def test_non_deploy_upstream_to_sre_still_notifies(client, posted, monkeypatch):
-    """非 deploy 类、源节点非 issue 的 sre 越站：白名单不命中，提醒照发。"""
     _set_stage("vod")
     monkeypatch.setattr(
         "src.api.watchdog_redispatch_guard.load_issue_labels",
@@ -321,7 +285,6 @@ def test_non_deploy_upstream_to_sre_still_notifies(client, posted, monkeypatch):
 
 
 def test_illegal_forward_skip_still_notifies(client, posted):
-    """非法前向跳步（vod→qa）白名单不命中：提醒行为与 #2792 一致。"""
     r = client.post("/api/a2a", json=_body("qa"))
     assert r.status_code == 200, r.text
     assert r.json()["skipped_nodes"] == ["issue", "coding"]
@@ -329,7 +292,6 @@ def test_illegal_forward_skip_still_notifies(client, posted):
 
 
 def test_case1_switch_on_still_rejects_forward_skip(client, posted, monkeypatch):
-    """案 1 门本单不改：开关打开后所有前向越站仍 422（白名单只作用于提醒路径）。"""
     monkeypatch.setattr(
         "src.domains.runtime.routes.webhook._REJECT_FORWARD_SKIP", True)
     _set_stage("issue")

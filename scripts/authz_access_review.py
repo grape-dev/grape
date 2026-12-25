@@ -1,8 +1,3 @@
-"""authz_access_review：定期权限体检（只读 JSON；发现即非 0）。
-
-覆盖：停用主体仍有 active 绑定、过期绑定、重复 active 绑定、
-成员表角色与 authz 组织主角色不一致、自定义角色引用未知能力。
-"""
 
 from __future__ import annotations
 
@@ -68,7 +63,7 @@ def collect() -> dict:
         by_subject = {k: v for k, v in by_subject.items() if len(v) > 1}
         if by_subject:
             drift = [{"subject": k[0], "scope": k[1], "roles": sorted(v)} for k, v in by_subject.items()]
-    except Exception:  # noqa: BLE001 - 只读体检不能因视图缺失中断
+    except Exception:
         drift = []
     findings["role_drift"] = drift
 

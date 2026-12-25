@@ -1,4 +1,3 @@
-"""兼容修复：401/403 认证失效与 scan 软入队行为回归（Node 执行真实 composable）。"""
 from __future__ import annotations
 
 import json

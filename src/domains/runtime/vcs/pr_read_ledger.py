@@ -1,15 +1,3 @@
-"""PR 详情/评论读路径资源级失效台账（Issue #7549）。
-
-键为 ``(repo_key, pr_number, caller_subject, operation)``：只在具体 PR 资源上
-记 404/410 退避，同仓其它 PR/Issue 不受影响；连续失败达到阈值后标 ``pr_missing``
-并停止该资源的读取/轮询，重置（重绑）后恢复；读到 200 立即删除该行。凭据/权限域
-（401/403/422）仍由 ``issue_poll_breaker`` 的 ``(repo_key, operation)`` 键负责，
-本模块不写仓库级 ``vcs_missing``。
-
-台账行落 runtime 域 ``grape_t_pr_read_ledger``（迁移 202612190005）；写入按
-``NOTE_MIN_INTERVAL_SECONDS`` 节流并有进程内缓存。台账不可读/不可写时读路径按
-「无记录」放行（fail-open），不改变上游读写语义。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -66,7 +54,6 @@ _TABLE_ENSURED = False
 
 
 def _prune_state_cache_locked(now_mono: float) -> None:
-    """按 TTL 淘汰过期状态条目，并用最小时间戳兜底限制容量（调用方须持锁）。"""
     stale = [k for k, (ts, _st) in _STATE_CACHE.items()
              if now_mono - ts >= STATE_CACHE_TTL_SECONDS]
     for k in stale:
@@ -79,7 +66,6 @@ def _prune_state_cache_locked(now_mono: float) -> None:
 
 
 def _prune_note_throttle_locked(now_ts: float) -> None:
-    """按节流窗口淘汰写台账记录，并限制容量（调用方须持锁）。"""
     stale = [k for k, ts in _LAST_NOTE_AT.items()
              if now_ts - ts >= NOTE_MIN_INTERVAL_SECONDS]
     for k in stale:
@@ -121,7 +107,6 @@ def _pr_ident(pr_number: Any) -> str:
 
 def caller_subject(user: dict | None, *, provider: str = "",
                    owner: str = "", repo: str = "") -> str:
-    """调用方主体摘要（会话/用户/凭据维度），不保存原始 token。"""
     u = user if isinstance(user, dict) else {}
     parts: list[str] = []
     for key in ("session_key", "user_id", "id", "username", "login", "name",
@@ -293,7 +278,6 @@ def _delete_rows(repo_key: str, *, pr_number: Any = None,
                  caller: Optional[str] = None,
                  operation: Optional[str] = None,
                  row_id: str = "") -> int:
-    """按键删除台账行；DB 失败抛出，由调用方决定降级（读路径）或暴露（重置）。"""
     rk = str(repo_key or "").strip()
     if not rk:
         return 0
@@ -379,7 +363,6 @@ def _blocked_by_state(st: dict, now_ts: float) -> tuple[bool, Optional[int]]:
 
 def allow_pr_read(repo_key: Any, pr_number: Any, caller: Any, operation: Any, *,
                   now: Optional[datetime] = None) -> bool:
-    """退避期内返回 False（0 上游请求）；到点允许一次探测；pr_missing 必须显式重置。"""
     st = state(repo_key, pr_number, caller, operation)
     blocked, _status = _blocked_by_state(st, _now_ts(now))
     return not blocked
@@ -395,7 +378,6 @@ def pr_read_blocked_status(repo_key: Any, pr_number: Any, caller: Any,
 
 def blocked_pr_read(repo_key: Any, pr_number: Any, caller: Any, operation: Any, *,
                     now: Optional[datetime] = None) -> tuple[Optional[int], dict]:
-    """返回 ``(回放状态码或 None, 台账状态)``；HTTP 读路径据此短路。"""
     st = state(repo_key, pr_number, caller, operation)
     blocked, status = _blocked_by_state(st, _now_ts(now))
     return (status if blocked else None), st
@@ -413,7 +395,6 @@ def _throttled(row_id: str, now_ts: float) -> bool:
 
 def note_pr_failure(repo_key: Any, pr_number: Any, caller: Any, operation: Any,
                     status_code: Any, *, now: Optional[datetime] = None) -> dict:
-    """登记一次资源级永久失败（404/410）；非资源状态直接返回当前状态。"""
     if not is_resource_absence_status(status_code):
         return state(repo_key, pr_number, caller, operation)
     rk, pr, cs, op, row_id = _key_of(repo_key, pr_number, caller, operation)
@@ -468,11 +449,6 @@ def note_pr_failure(repo_key: Any, pr_number: Any, caller: Any, operation: Any,
 
 def note_pr_recovery(repo_key: Any, pr_number: Any, caller: Any, operation: Any, *,
                      now: Optional[datetime] = None) -> bool:
-    """读到 200 立即清除该资源键的失败台账与退避。
-
-    有无行以库内记录为准（直接读库，不用本进程缓存）：另一 worker 写的失败行在本
-    worker 缓存里看不到，缓存命中「无记录」就返回会让该行活到下一个 worker 重新短路。
-    """
     rk, pr, cs, op, row_id = _key_of(repo_key, pr_number, caller, operation)
     if not row_id:
         return False
@@ -496,7 +472,6 @@ def note_pr_recovery(repo_key: Any, pr_number: Any, caller: Any, operation: Any,
 
 
 def _ledger_rows(repo_key: str, pr_number: str) -> list[dict]:
-    """该 (repo, PR) 的台账行：DB 行 + 进程缓存行（写库失败时只落在缓存里）。"""
     rows = _list_rows(repo_key, pr_number=pr_number)
     seen = {(str(r.get("caller_subject") or ""), str(r.get("operation") or ""))
             for r in rows}
@@ -518,11 +493,6 @@ def _ledger_rows(repo_key: str, pr_number: str) -> list[dict]:
 
 def is_pr_missing(repo_key: Any, pr_number: Any, *, caller: Any = None,
                   operation: Any = None) -> bool:
-    """该 PR 是否已被标 pr_missing（可跨 caller/operation 查询，供轮询停用）。
-
-    给了 ``caller`` / ``operation`` 就按该条件过滤台账行（另一维不限），
-    两者都不给则任一调用路径标了 pr_missing 即算。
-    """
     rk = str(repo_key or "").strip()
     pr = _pr_ident(pr_number)
     if not rk or not pr:
@@ -542,24 +512,17 @@ def is_pr_missing(repo_key: Any, pr_number: Any, *, caller: Any = None,
 
 def pr_poll_should_skip(repo_key: Any, pr_number: Any, *, caller: Any = None,
                         operation: Any = None) -> bool:
-    """PR 轮询调用方跳过判据：任一调用路径已标 pr_missing 即跳过该 PR。"""
     return is_pr_missing(repo_key, pr_number, caller=caller, operation=operation)
 
 
 def list_pr_read_ledger(repo_key: Any, *, pr_number: Any = None,
                         status: Optional[str] = None) -> list[dict]:
-    """列出某仓库的读台账行（排障 / 控制台查询）。"""
     return _list_rows(repo_key, pr_number=pr_number, status=status)
 
 
 def reset_pr_read_ledger(repo_key: Any, *, pr_number: Any = None,
                          caller: Any = None, operation: Any = None,
                          reason: str = "ops_reset") -> dict:
-    """重绑/清理入口：删除匹配台账行，使该 PR 下一次读取重新探上游。
-
-    删除失败必须抛出（不返回 ``removed=0`` 成功）：DB 行残留而缓存被清，缓存到期后
-    同一资源会重新短路，调用方却以为已恢复。清缓存放在删除之后，失败时两者一致。
-    """
     rk = str(repo_key or "").strip()
     if not rk:
         return {"repo_key": "", "pr_number": "", "removed": 0, "reason": reason}

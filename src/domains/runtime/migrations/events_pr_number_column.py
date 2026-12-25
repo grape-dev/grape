@@ -1,19 +1,3 @@
-"""Issue #7715：events.pr_number 影子列 + (repo_key, pr_number, seq) 索引。
-
-QA/PR 账本查询此前在 payload JSON 上做 ``payload LIKE '%<pr>%'`` 全 payload 串扫。
-本迁移为存量库补 ``events.pr_number`` 影子列（应用写入时由同一提取函数填充，旧行
-按 payload 回填）并建 ``(repo_key, pr_number, seq)`` 索引，让结构化查询命中索引；
-``payload LIKE`` 仅在列缺失或影子列尚未回填时作为回退，Python 侧仍做精确复核。
-
-新装库由 ``src/domains/runtime/schema_ddl.py::_EVENTS_TABLE_DDL`` 直接带列；存量库
-（已盖 legacy-stamp）靠本登记式迁移补列/回填/建索引。归属 runtime，非 owner 库
-（表/视图）抛 ``_NonOwnerObject``，由 runtime owner 库执行。
-
-不在迁移函数内获取进程级 ``db_lock``：DDL/回填写操作走传入连接（测试可注入临时
-连接），独立运维脚本 ``scripts/migrations/012_events_pr_number_ledger.py`` 同样
-以独立连接直接执行，不持有应用进程锁。迁移幂等：补列/建索引判存在，回填只更新
-``pr_number`` 为空的行。回滚函数 ``rollback_events_pr_number`` 删除索引与列。
-"""
 from __future__ import annotations
 
 import json
@@ -26,7 +10,6 @@ TABLE = "events"
 COLUMN = "pr_number"
 COLUMN_DDL = "VARCHAR(32) DEFAULT ''"
 _PR_NUMBER_MAX_LEN = int(COLUMN_DDL.split("VARCHAR(", 1)[1].split(")", 1)[0])
-# 与 db_setup._backfill_in_batches 默认 batch_size 对齐（kind=backfill 契约）。
 _BACKFILL_BATCH_SIZE = 1000
 INDEX_NAME = "idx_events_repo_pr_seq"
 INDEX_SQLITE = (
@@ -54,14 +37,6 @@ def _normalize_pr_number(value) -> str:
 
 
 def event_pr_number_from_payload(payload) -> str:
-    """事件 payload 的 PR 号（与 QA 账本读取口径同一实现）。
-
-    顶层 ``pr_number`` 优先；兼容 PR/MR webhook 的嵌套对象
-    (``pull_request.number/iid`` / ``merge_request.number/iid`` /
-    ``object_attributes.iid/number``)。去除空白与前导 ``#`` 后仅接受 ASCII 数字
-    且不超过影子列宽；不合法值落空串，读侧仍由 ``payload LIKE`` 回退分支覆盖，
-    避免 MySQL 严格模式超长写入报 1406 而 SQLite 放行的双后端分歧。
-    """
     if not isinstance(payload, dict):
         return ""
     candidates = [payload.get("pr_number")]
@@ -111,7 +86,6 @@ def _assert_owner_base_table(c) -> None:
 
 
 def _backfill_pr_numbers(conn, c, batch: int = _BACKFILL_BATCH_SIZE) -> int:
-    """按 payload 回填 pr_number 为空的存量行（分批提交，幂等）。"""
     updated = 0
     last_seq = 0
     while True:
@@ -139,7 +113,6 @@ def _backfill_pr_numbers(conn, c, batch: int = _BACKFILL_BATCH_SIZE) -> int:
 
 
 def ensure_events_pr_number_column(conn=None) -> dict:
-    """幂等补列、建索引并按 payload 回填存量 PR 号。失败即抛错不盖章。"""
     from src.domains.runtime.schema_probe import bump_schema_epoch, invalidate_schema_cache
 
     ds = _db_setup()
@@ -159,7 +132,7 @@ def ensure_events_pr_number_column(conn=None) -> dict:
         try:
             c.execute(INDEX_MYSQL if _is_mysql() else INDEX_SQLITE)
             conn.commit()
-        except Exception as e:  # noqa: BLE001 - 并发建索引 1061/已存在视为建成
+        except Exception as e:
             msg = str(e)
             if not ("1061" in msg or "already exists" in msg.lower()):
                 conn.rollback()
@@ -174,7 +147,6 @@ def ensure_events_pr_number_column(conn=None) -> dict:
 
 
 def verify_events_pr_number_column(conn=None) -> None:
-    """后置校验：列与 (repo_key, pr_number, seq) 索引都在位才盖章。"""
     from src.domains.runtime.schema_probe import invalidate_schema_cache
 
     ds = _db_setup()
@@ -195,7 +167,6 @@ def verify_events_pr_number_column(conn=None) -> None:
 
 
 def rollback_events_pr_number(conn=None) -> dict:
-    """回滚：删除 (repo_key, pr_number, seq) 索引与 pr_number 影子列（幂等）。"""
     from src.domains.runtime.schema_probe import bump_schema_epoch, invalidate_schema_cache
 
     ds = _db_setup()

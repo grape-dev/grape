@@ -1,4 +1,3 @@
-"""Issue #7586：后端 install 原因自由文本收敛为稳定枚举码，供前端 i18n 映射。"""
 from src.domains.contracts.local.runtime_local import derive_install_reason_code
 
 
@@ -13,7 +12,6 @@ def test_derive_install_reason_codes():
 
 
 def test_runtimes_settings_rows_include_reason_code():
-    """settings 出口 _rows_to_runtimes 必须输出枚举 reason_code。"""
     from src.domains.mgmt.user.db import _rows_to_runtimes
     from src.domains.runtime.public import RUNTIME_COL_INDEX as rci
 

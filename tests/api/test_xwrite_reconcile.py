@@ -1,4 +1,3 @@
-"""P3-6 对账/归档脚本的单测：口径计算与 SQL 形状（不连库）。"""
 import time
 
 from scripts import xwrite_reconcile as xr
@@ -6,7 +5,7 @@ from scripts import xwrite_reconcile as xr
 
 class FakeCursor:
     def __init__(self, seq):
-        self.seq = list(seq)          # 每个 execute 依次消费 (rows, rowcount)
+        self.seq = list(seq)
         self.rowcount = 0
         self.executed = []
         self._rows = []

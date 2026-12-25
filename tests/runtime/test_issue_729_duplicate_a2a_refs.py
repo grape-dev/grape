@@ -1,12 +1,3 @@
-"""Issue #729 测试：duplicate_a2a 拦截响应携带原任务产物引用。
-
-覆盖验收标准：
-- 同 issue 同 agent 重复 A2A 拦截响应含 original_event.task_ref / result_ref
-- 跨流水线 duplicate_handoff 拦截返回值含 original_event 引用
-- result pending 边界：原任务在途 → result_ref.status=pending（仅 task_ref 可轮询）
-- result available：原任务有结论 → result_ref.status=available + 脱敏摘要
-- 无关联任务 / 事件缺失 → unavailable 显式标注，不阻断拦截响应
-"""
 import json
 from datetime import datetime, timezone
 
@@ -60,10 +51,8 @@ def _insert_task(task_id, event_seq, status="running", result_text="", created_a
 
 
 class TestOriginalRefsHelper:
-    """_duplicate_a2a_original_refs：原事件 + 任务引用回查。"""
 
     def test_pending_boundary_running_task(self):
-        """result pending 边界：原任务在途 → result_ref.status=pending，仅 task_ref 可轮询。"""
         from src.domains.runtime.routes.webhook import _duplicate_a2a_original_refs
         _insert_event(7301, status="running", agent_type="coding")
         _insert_task("task-729-run", 7301, status="running", result_text="")
@@ -82,7 +71,6 @@ class TestOriginalRefsHelper:
         assert "summary" not in rr, "pending 时不应携带摘要"
 
     def test_available_with_summary(self):
-        """原任务有结论 → available + 脱敏摘要。"""
         from src.domains.runtime.routes.webhook import _duplicate_a2a_original_refs
         _insert_event(7302, status="running", agent_type="qa")
         _insert_task("task-729-done", 7302, status="completed",
@@ -93,7 +81,6 @@ class TestOriginalRefsHelper:
         assert "审查通过" in refs["result_ref"]["summary"]
 
     def test_unavailable_when_no_task(self):
-        """无关联任务 → task_ref/result_ref 显式 unavailable。"""
         from src.domains.runtime.routes.webhook import _duplicate_a2a_original_refs
         _insert_event(7303, status="running")
         refs = _duplicate_a2a_original_refs(REPO, 7303)
@@ -103,7 +90,6 @@ class TestOriginalRefsHelper:
         assert refs["result_ref"]["status"] == "unavailable"
 
     def test_event_missing_still_returns_unavailable(self):
-        """事件缺失 → 不阻断，seq 保留 + unavailable 引用。"""
         from src.domains.runtime.routes.webhook import _duplicate_a2a_original_refs
         refs = _duplicate_a2a_original_refs(REPO, 7399)
         assert refs["seq"] == 7399
@@ -111,7 +97,6 @@ class TestOriginalRefsHelper:
         assert refs["result_ref"]["status"] == "unavailable"
 
     def test_sensitive_token_redacted_in_summary(self):
-        """摘要脱敏：token 类模式不出现在 result_ref.summary。"""
         from src.domains.runtime.routes.webhook import _duplicate_a2a_original_refs
         _insert_event(7304, status="running")
         _insert_task("task-729-leak", 7304, status="completed",
@@ -123,14 +108,12 @@ class TestOriginalRefsHelper:
 
 
 class TestSameAgentDedupResponse:
-    """同 agent duplicate_a2a 拦截响应体：original_event 透传（向后兼容）。"""
 
     def test_skip_response_contains_original_event(self):
         from src.domains.runtime.routes.webhook import _duplicate_a2a_skip_response
         _insert_event(7305, status="running", agent_type="sre")
         _insert_task("task-729-sre", 7305, status="dispatched")
         resp = _duplicate_a2a_skip_response("sre", REPO, 7305)
-        # oracle: platform A14 (MR !2638) - duplicate_a2a keeps HTTP 200.
         assert resp.status_code == 200
         body = json.loads(resp.body)
         assert body["skipped"] == "duplicate_a2a"
@@ -144,7 +127,6 @@ class TestSameAgentDedupResponse:
 
 
 class TestCrossPipelineDedup:
-    """跨流水线 duplicate_handoff 拦截：返回值携带 original_event。"""
 
     def test_duplicate_handoff_returns_original_event(self):
         from src.domains.runtime.routes.webhook import _cross_pipeline_handoff
@@ -164,14 +146,11 @@ class TestCrossPipelineDedup:
         assert "Spec" in oe["result_ref"]["summary"]
 
     def test_non_duplicate_handoff_unaffected(self):
-        """无活跃事件 → 不走 duplicate 拦截分支（不携带 original_event 字段）。"""
         from src.domains.runtime.routes.webhook import _cross_pipeline_handoff
         _insert_event(7307, status="completed", agent_type="issue", scene_id="default")
         res = _cross_pipeline_handoff(
             REPO, "729", "default", "vod",
             {}, "", None, "ctx", "test729/repo", "actor")
-        # 该分支语义保持 Issue #329 原行为（成功移交或其它 skip 原因），
-        # 断言仅约束：非 duplicate 拦截不伪造 original_event
         if res.get("ok") is False:
             assert res.get("error") != "duplicate_handoff"
             assert "original_event" not in res

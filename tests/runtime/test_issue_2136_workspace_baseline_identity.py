@@ -1,14 +1,3 @@
-"""Issue #2136：执行端工作区必须从基线重新物化并写入工作区身份。
-
-覆盖 Spec（评论 207895674）验收项：
-1. 任务开始事件/工作区标记包含 head_sha 与 submodule_status 字段；
-2. 工作区 HEAD 与 origin/<baseline> 不一致（陈旧快照）时不再静默复用——
-   纯落后（ahead==0）显式重物化到基线，重物化失败显式报错；
-3. submodule 状态按显式策略执行并记录（默认 empty，可选 init），无沉默沿用；
-4. 有本地未推送提交（ahead>0）不按陈旧快照重建，交给既有 preserve+rebase 自愈。
-
-夹具为真实本地 git（bare mirror + 本地源仓），零网络。
-"""
 import os
 import subprocess
 
@@ -96,7 +85,6 @@ class TestWorkspaceIdentity:
             "head_sha": "abc",
             "submodule_status": "",
         })]
-        # 空身份/无 event_seq 不得造出空审计字段，且返回 False 供调用方告警
         assert rt._merge_workspace_identity({"event_seq": 42}, {}) is False
         assert rt._merge_workspace_identity({}, ident) is False
         assert len(calls) == 1
@@ -130,7 +118,6 @@ class TestStaleBaselineRematerialize:
         old_head = repogit.worktree_head_sha(wt)
         base_tip = _advance(git_src, "v2")
         repogit.ensure_repo_base(REPO)
-        # 模拟跨任务复用的陈旧快照：HEAD 被人为退回旧基线段
         _git(["reset", "--hard", old_head], wt)
         st = repogit.ensure_workspace_baseline_materialized(
             REPO, wt, "main", issue_num="2136", agent_type="coding")
@@ -341,7 +328,6 @@ class TestUnknownAheadFailsClosed:
 
 class TestQaWorktreeSubmoduleSkip:
     def test_ensure_issue_worktree_qa_keeps_submodule_content(self, git_src, tmp_path):
-        """qa（inspector）重建工位不得 deinit 被审工作区 submodule 内容。"""
         _add_submodule(git_src, tmp_path)
         wt = _wt(agent="qa")
         init = _git(["-c", "protocol.file.allow=always", "submodule",
@@ -431,8 +417,6 @@ class TestQaWorktreeSubmoduleSkip:
         return asyncio.run(runtime_agent._execute_task(client, task, "oc-worker"))
 
     def test_worker_execute_task_delivers_identity_on_non_exec_event(self, git_src, tmp_path, monkeypatch):
-        """接线级：引擎只产出 reasoning（非 step_start/text/tool_use）时，
-        `_execute_task` 仍须在首个事件随 task_start 投递工作区身份。"""
         ident = {"head_sha": "abc123", "submodule_status": ""}
 
         class _Client:
@@ -457,8 +441,6 @@ class TestQaWorktreeSubmoduleSkip:
             f"首个非执行事件未投递身份，task_start 调用={client.start_calls}")
 
     def test_worker_execute_task_retries_identity_when_task_start_returns_none(self, git_src, tmp_path, monkeypatch):
-        """task_start 返回 None（网络/4xx 未抛异常）= 投递失败：不得置已投递，
-        收尾补投须重试成功，并显式告警避免身份静默丢失。"""
         ident = {"head_sha": "abc123", "submodule_status": ""}
 
         class _Client:
@@ -485,7 +467,6 @@ class TestQaWorktreeSubmoduleSkip:
             f"返回 None 后应保留未投递状态并在收尾补投，task_start 调用={client.start_calls}")
 
     def test_worker_execute_task_survives_identity_delivery_exception(self, git_src, tmp_path, monkeypatch):
-        """task_start 抛异常（身份写入失败）只告警，不得把任务判失败。"""
         ident = {"head_sha": "abc123", "submodule_status": ""}
 
         class _Client:

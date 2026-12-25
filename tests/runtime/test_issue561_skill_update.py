@@ -1,20 +1,3 @@
-"""Issue #561：按 skill_id 上传 ZIP 覆盖更新技能（卡片直接更新）测试。
-
-覆盖：
-- U1 成功更新：id 不变、content_hash 刷新、场景引用（scene_skill_ref）/点赞（skill_likes）保留、
-     存储对象被覆盖、zip 缓存与内存缓存失效（新字节可读）
-- U2 404：技能不存在
-- U3 403：official 不可更新 / user 非本人 / repo 非托管
-- U4 400：ZIP 内目录名与既有技能名不一致 / 坏 ZIP
-- U5 409 回滚：upsert 失败时恢复旧对象字节
-- U6 repo scope 成功（托管校验通过）
-
-Mock 策略（对齐 test_issue444_skill_cache_sync，不触真实外部依赖）：
-- DB：临时 SQLite（skill/scene_skill_ref/skill_likes 表，SQL 本身是测试对象）
-- 存储：内存 dict 后端（monkeypatch src.domains.runtime.storage.get_skill_storage）
-- 缓存：目录隔离 + 清空内存缓存
-- 路由直调（async 函数 + UploadFile 构造），权限依赖由 user dict 直接传入
-"""
 import asyncio
 import hashlib
 import io
@@ -120,8 +103,6 @@ def wdb(monkeypatch):
             conn.commit()
 
     db_obj = _DB()
-    # RLock（对齐生产 session_manager.db_lock）：log_audit 持锁内会再进
-    # _next_seq/_get_last_hash 重取同一把锁，非重入 Lock 会自死锁。
     db_lock = threading.RLock()
 
     import src.kernel.session_manager as sm
@@ -131,7 +112,6 @@ def wdb(monkeypatch):
     monkeypatch.setattr(user_db, "db", db_obj)
     monkeypatch.setattr(user_db, "db_lock", db_lock)
 
-    # 存储与缓存隔离
     storage = _MemStorage()
     import src.domains.runtime.storage as storage_mod
     monkeypatch.setattr(storage_mod, "get_skill_storage", lambda: storage)
@@ -154,7 +134,6 @@ def _make_zip(skill_name: str, content: str) -> bytes:
 
 
 def _seed_user_skill(wdb, user_id=7, name="my-skill", content="# v1", with_refs=True):
-    """预置一条 scope=user 技能 + 场景引用 + 点赞，返回 skill_id。"""
     conn = wdb["conn"]
     zip_bytes = _make_zip(name, content)
     h = hashlib.sha256(zip_bytes).hexdigest()
@@ -185,9 +164,6 @@ def _call_update(wdb, skill_id, zip_bytes, zip_name="s.zip", user_id=7, agent_ty
         summary="测试摘要", clear_category=False))
 
 
-# ---------------------------------------------------------------------------
-# U1 成功更新（核心）
-# ---------------------------------------------------------------------------
 
 def test_u1_update_success_keeps_id_refs_likes(wdb):
     sid, key = _seed_user_skill(wdb)
@@ -208,15 +184,11 @@ def test_u1_update_success_keeps_id_refs_likes(wdb):
     assert refs == 2 and likes == 1, "场景引用/点赞应保留"
     assert wdb["storage"].objects[key] != old_bytes, "存储对象应被覆盖"
 
-    # 两级缓存失效：zip 缓存读回新字节 + 新 hash
     from src.domains.runtime.storage import zip_cache_get_with_hash
     data, chash, csid = zip_cache_get_with_hash(key)
     assert data == stored and chash == row[0] and csid == sid
 
 
-# ---------------------------------------------------------------------------
-# U2/U3 权限与存在性
-# ---------------------------------------------------------------------------
 
 def test_u2_not_found(wdb):
     with pytest.raises(Exception) as ei:
@@ -278,9 +250,6 @@ def test_u6_repo_managed_success(wdb):
         monkey.undo()
 
 
-# ---------------------------------------------------------------------------
-# U7 会话 token（tk_/tko_）写口径：仅限绑定仓库下的仓库技能（Issue #219 parity）
-# ---------------------------------------------------------------------------
 
 def _tk(repo_key="gitcode:o/r"):
     return {"id": 0, "auth_type": "session_token", "session_key": "s1",
@@ -288,7 +257,6 @@ def _tk(repo_key="gitcode:o/r"):
 
 
 def _seed_repo_skill(wdb, name="r-1", owner="gitcode:o/r"):
-    """预置一条 scope=repo 技能并写入存储对象，返回 (skill_id, object_key, zip_bytes)。"""
     from src.domains.runtime.storage import skill_key
     conn = wdb["conn"]
     key = skill_key("repo", owner, name)
@@ -303,12 +271,11 @@ def _seed_repo_skill(wdb, name="r-1", owner="gitcode:o/r"):
 
 
 def test_u7_session_same_repo_success_without_membership_lookup(wdb):
-    """绑定仓库==技能归属仓库 → 放行；且不得依赖 get_user_repos（匿名 tk_ user_id=0）。"""
     import src.domains.mgmt.user.db as user_db
     sid, key, old_bytes = _seed_repo_skill(wdb)
     monkey = pytest.MonkeyPatch()
 
-    def _boom(uid):  # 会话路径不应走到「托管仓库」查询
+    def _boom(uid):
         raise AssertionError("session token path must not consult get_user_repos")
 
     monkey.setattr(user_db, "get_user_repos", _boom)
@@ -346,7 +313,6 @@ def test_u7_session_unbound_repo_forbidden(wdb):
 
 
 def test_u7_session_same_owner_other_provider_forbidden(wdb):
-    """同名 owner/repo 但 provider 不同也算跨仓（same_repo_key 不忽略 provider）。"""
     sid, key, old_bytes = _seed_repo_skill(wdb, owner="gitcode:o/r")
     with pytest.raises(Exception) as ei:
         _call_update(wdb, sid, _make_zip("r-1", "# v2"), user=_tk("github:o/r"))
@@ -361,7 +327,6 @@ def _takeover(repo_key="gitcode:o/r"):
 
 
 def test_u7_takeover_session_same_repo_success(wdb):
-    """接管会话（tko_，能力位 repo_session）与 worker 会话同权：绑定仓库内可更新。"""
     sid, key, old_bytes = _seed_repo_skill(wdb)
     r = _call_update(wdb, sid, _make_zip("r-1", "# v2 by takeover"), user=_takeover())
     assert r["skill_id"] == sid
@@ -377,7 +342,6 @@ def test_u7_takeover_session_cross_repo_forbidden(wdb):
 
 
 def test_u7_session_official_skill_keeps_official_message(wdb):
-    """会话写官方技能：文案必须是「官方技能不允许更新」，不能被 scope 判据盖掉。"""
     conn = wdb["conn"]
     key = "grape/skills/official/off-1/off-1.zip"
     cur = conn.execute(
@@ -391,7 +355,6 @@ def test_u7_session_official_skill_keeps_official_message(wdb):
 
 
 def test_u7_session_non_repo_scope_stable_error_code(wdb):
-    """个人技能对会话是稳定错误码，客户端不必匹配中文文案。"""
     sid, _key = _seed_user_skill(wdb)
     with pytest.raises(Exception) as ei:
         _call_update(wdb, sid, _make_zip("my-skill", "# v2"), user=_tk())
@@ -399,9 +362,6 @@ def test_u7_session_non_repo_scope_stable_error_code(wdb):
     assert getattr(ei.value, "detail", {}).get("error_code") == "REPO_SCOPE_NOT_SESSION_WRITABLE"
 
 
-# ---------------------------------------------------------------------------
-# U4 校验
-# ---------------------------------------------------------------------------
 
 def test_u4_name_mismatch_rejected(wdb):
     sid, key = _seed_user_skill(wdb)
@@ -428,9 +388,6 @@ def test_u4_invalid_agent_type_rejected(wdb):
     assert getattr(ei.value, "status_code", 0) == 400
 
 
-# ---------------------------------------------------------------------------
-# U5 upsert 失败回滚（409 + 恢复旧对象字节）
-# ---------------------------------------------------------------------------
 
 def test_u5_upsert_failure_rollback(wdb, monkeypatch):
     sid, key = _seed_user_skill(wdb)

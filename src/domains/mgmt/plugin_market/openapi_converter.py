@@ -1,17 +1,3 @@
-"""OpenAPI 转换器（Issue #1094，总纲 #1078 D3 M1）。
-
-设计依据：docs/issue-1094/plugin-market-import-design.md §6
-链路：解析 OpenAPI 文档 → 能力面分析（operations 按 tag 分组，对接 plugin-creator
-能力面输入口径）→ 生成插件封装包（manifest.json + openapi.json + CAPABILITY.md +
-wrapper/rest_client.py），产出经 package 校验后交 plugin-tester 契约校验（D1 #1092
-合入后接入，转换器只负责长出可上架插件形态）。
-
-公开 seam：
-- analyze_capabilities(openapi_doc) -> CapabilitySurface
-- convert_openapi_to_plugin(openapi_doc, name｜url, ..., out_dir=None) -> PluginPackage
-  （Issue #5518 起同一包同时产出 B1 manifest.json 与 A1 plugin.json，
-   A1 由 capabilities.tools 机械投影，见 plugin_market/compat.project_a1_manifest）
-"""
 from __future__ import annotations
 
 import json
@@ -40,7 +26,6 @@ _TOOL_NAME_RE = re.compile(r"[^a-zA-Z0-9_]+")
 
 @dataclass
 class Operation:
-    """能力面原子操作（一次 path×method 调用）。"""
 
     operation_id: str
     method: str
@@ -51,7 +36,6 @@ class Operation:
 
 @dataclass
 class CapabilitySurface:
-    """能力面分析结果：对接 plugin-creator 的能力面输入。"""
 
     title: str = ""
     version: str = ""
@@ -64,7 +48,6 @@ class CapabilitySurface:
 
 @dataclass
 class PluginPackage:
-    """插件封装包：B1 manifest + A1 plugin_json + 包内文件 + 生成期软提示。"""
 
     manifest: dict
     files: dict = field(default_factory=dict)
@@ -83,12 +66,10 @@ def _sanitize_tool_name(raw: str) -> str:
 
 
 def _py_literal(value: str) -> str:
-    """JSON 字符串即合法 Python 字面量；统一转义，禁止把外部文本拼进代码。"""
     return json.dumps(str(value), ensure_ascii=False)
 
 
 def _doc_text(value: str) -> str:
-    """写入三引号文档的文本：去换行并避免提前闭合。"""
     escaped_quotes = '\\' + '"' + '\\' + '"' + '\\' + '"'
     return (
         str(value)
@@ -103,7 +84,6 @@ def _fallback_id(method: str, path: str) -> str:
 
 
 def analyze_capabilities(openapi_doc: dict) -> CapabilitySurface:
-    """从 OpenAPI 文档提取能力面（operations/tags/base_url/auth）。"""
     info = openapi_doc.get("info") or {}
     servers = openapi_doc.get("servers") or []
     security_schemes = (openapi_doc.get("components") or {}).get("securitySchemes") or {}
@@ -188,9 +168,6 @@ def _generate_client(source: str, plugin_name: str, surface: CapabilitySurface) 
     methods = []
     seen = set()
     for op in surface.operations:
-        # 每方法只封装 HTTP 调用语义；参数拼装留给 plugin-creator 精化。
-        # 外部 OpenAPI 的 operationId/summary/path 全部经白名单/字面量转义，
-        # 绝不原样拼进 Python（Issue #5518 wrapper 注入整改）。
         safe_id = _sanitize_tool_name(op.operation_id)
         base_id = safe_id
         suffix = 2
@@ -250,16 +227,6 @@ def convert_openapi_to_plugin(
     description: str = "",
     out_dir: str | None = None,
 ) -> PluginPackage:
-    """从 OpenAPI 文档长出可上架插件封装包（B1 + A1 双清单）。
-
-    - manifest（B1）：source=openapi，entry=rest(base_url)，capabilities.tools=操作清单
-    - plugin_json（A1）：adapters=[http] + commands=capabilities.tools 机械投影
-      （Issue #5518；`contracts/plugin.schema.json` 只允许 https 远端端点，
-      非 https/相对 base_url 直接拒绝——不产出必然被 L0 拒的清单）
-    - files：manifest.json / plugin.json / openapi.json（原文档规范化落盘）/
-      CAPABILITY.md / wrapper/rest_client.py
-    - out_dir 提供时同步写盘（物料目录生成用）
-    """
     surface = analyze_capabilities(openapi_doc)
     if not HTTPS_ENDPOINT_RE.match(surface.base_url or ""):
         raise ManifestValidationError([
@@ -286,7 +253,6 @@ def convert_openapi_to_plugin(
         },
     )
 
-    # A1 由 B1 能力面机械投影；投影后过 schema（error 级）自检
     host = network_host(surface.base_url)
     plugin_json = project_a1_manifest(
         manifest,
@@ -301,8 +267,6 @@ def convert_openapi_to_plugin(
 
     normalized_doc = json.loads(json.dumps(openapi_doc, ensure_ascii=False, sort_keys=True))
     normalized_doc["_meta"] = {"generated_by": "grape-plugin-market"}
-    # 文档名可能与 A1 归一化后的插件名不同（A1 name 只允许小写连字符），
-    # wrapper 里的 class 注释跟随 A1 实名，保证两份清单口径一致
     plugin_name = plugin_json["name"]
 
     package = PluginPackage(
@@ -336,14 +300,6 @@ def convert_openapi_from_url(
     description: str = "",
     fetcher=None,
 ) -> PluginPackage:
-    """OpenAPI 文档 URL → 插件封装包（Issue #5518 无代码生成向导）。
-
-    链路：抓取文本（`source_fetch.fetch_text`：SSRF 门禁 + 10s 超时 + 2MB 上限 +
-    不跟随重定向）→ JSON/YAML 解析 → `convert_openapi_to_plugin` 双清单生成。
-
-    `fetcher` 可注入（测试/stub，签名 (url) -> text）；`name` 缺省时取文档
-    `info.title`，再回落文档地址主机名（A1 name 口径：小写连字符）。
-    """
     from src.domains.mgmt.plugin_market import source_fetch
 
     fetcher = fetcher or source_fetch.fetch_text

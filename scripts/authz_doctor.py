@@ -1,7 +1,3 @@
-"""authz_doctor：升级前体检 / 故障自检（只读）。
-
-退出码：0=PASS；1=有 warning；2=有 critical。`--preflight` 有 critical 即阻断。
-"""
 
 from __future__ import annotations
 
@@ -93,7 +89,7 @@ def run() -> dict:
             " FROM grape_t_auth_binding WHERE status='active'"
             " GROUP BY subject_id, scope_ref, bundle_id HAVING COUNT(*) > 1"
         ).fetchall()]
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         critical.append({"code": "DUPLICATE_CHECK_FAILED", "error": str(exc)[:200]})
     if dup:
         warning.append({"code": "DUPLICATE_ACTIVE_BINDING", "items": dup})
@@ -105,7 +101,7 @@ def run() -> dict:
             " LEFT JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
             " WHERE u.id IS NULL LIMIT 100"
         ).fetchall()]
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         critical.append({"code": "ORPHAN_CHECK_FAILED", "error": str(exc)[:200]})
     if orphans:
         warning.append({"code": "ORPHAN_BINDING", "items": orphans})
@@ -117,7 +113,7 @@ def run() -> dict:
     try:
         row = c.execute("SELECT v FROM grape_t_auth_meta WHERE k='binding_version'").fetchone()
         version = str(_val(row)) if row else ""
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         version = ""
         critical.append({"code": "BINDING_VERSION_UNREADABLE", "error": str(exc)[:200]})
     if not version:

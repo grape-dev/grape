@@ -1,10 +1,3 @@
-"""补充测试：会话 token（tk_）无 ?repo= 时 scenes detail 用 token 绑定的 repo_key 解析仓库级场景。
-
-新增三个用例（对齐 test_issue_502_scene_detail_repo_context.py 风格）：
-1. 会话 token + 不带 ?repo= → 200，返回仓库级场景真实节点；
-2. JWT / grape_ Key + 不带 ?repo= → 仍 404（行为不变）；
-3. 会话 token 仓库下场景真不存在 → 仍 404（不复活静默兜底）。
-"""
 import importlib
 import sys
 import os
@@ -16,10 +9,6 @@ from fastapi.testclient import TestClient
 
 
 def _fresh_imports():
-    # 混跑污染修复（D46/S68）：原实现清空全部 src.* 模块缓存——模块缓存/
-    # 单例/DB 句柄绑定被推倒重来，后续文件按"当时 env"重开连接，是全量
-    # 混跑 E 族连片（app ImportError ×56、no such table ×239 家族）的
-    # 放大器。保留函数名为空操作（兼容调用点），模块缓存一律不动。
     return
 
 
@@ -51,7 +40,6 @@ def _make_session_token():
     tk = at.create_session_token("k-1", "gitcode:acme/repo1", "vod", 1) if hasattr(at, "create_session_token") else None
     if tk:
         return tk
-    # fallback: 手工插行
     import hashlib, time, secrets
     tok = "tk_" + secrets.token_urlsafe(24)
     with __import__("src.kernel.session_manager", fromlist=["db"]).db_lock as _:
@@ -73,9 +61,6 @@ def _client():
     import src.kernel.auth_sdk.auth_token as at
     _fresh_imports()
     import src.api.main as m
-    # 混跑污染修复（D46/S68）：不再 reload(main)——reload 中途异常会留下
-    # 残缺模块，后续 56 个文件 `from src.api.main import app` 全炸；本文件
-    # 用例只依赖共享库行数据（_reset_db 清行），现有 app 即可。
     return TestClient(m.app)
 
 
@@ -92,7 +77,6 @@ def test_session_token_resolves_repo_scene_without_repo_param():
 def test_jwt_without_repo_param_still_404():
     _reset_db(); _seed()
     cl = _client()
-    # 伪 JWT（非 tk_/grape_ 前缀走 JWT 校验）→ 无效 token 401/403 都可，重点是不 200
     r = cl.get("/api/scenes/sess-scene-1", headers={"Authorization": "Bearer invalid.jwt.value"})
     assert r.status_code != 200
 

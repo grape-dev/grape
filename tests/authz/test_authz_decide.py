@@ -1,4 +1,3 @@
-"""authz 判定内核 · 模型 v2 的 14 条口径。"""
 
 import pytest
 
@@ -12,8 +11,6 @@ def svc(tmp_path, monkeypatch):
     db.init()
     service.seed_min()
     service.create_bundle("org-member", selector={"actions": ["org.member.read"]}, is_system=True)
-    # 默认档用例要一个「没有 repo 只读能力位」的成员身份：org-member 自 ORG-02 起自带
-    # repo.*.read（Issue #6981），会把默认档结论盖住，故另建只含 org.member.read 的成员包。
     service.create_bundle("org-member-bare", selector={"actions": ["org.member.read"]}, is_system=True)
     service.create_bundle("org-owner", selector={"actions": ["org.*"]}, is_system=True)
     service.create_bundle("platform-admin", selector={"actions": ["platform.*"]}, is_system=True)
@@ -135,7 +132,6 @@ def test_credential_deny_tier(svc):
 
 
 def test_org_default_all_requires_known_repo(svc):
-    """FR-06：all 也必须校验仓库归属；未登记仓 → fail-closed。"""
     svc.set_org_default("acme", "all")
     unknown = svc.decide({"subject": "grape:2", "capability": "repo.code.read",
                           "scope": "org:acme/repo:B", "credential": _cred()})
@@ -182,7 +178,6 @@ def test_global_scope_read_for_logged_in(svc):
 
 
 def test_bundle_version_pin_keeps_old_binding(svc):
-    """M8：绑定 pin 模板版本；改包不漂移旧绑定，新绑定才用新版本。"""
     svc.create_bundle("pin-me", selector={"actions": ["repo.code.read"]}, is_system=False)
     svc.grant("grape:2", "pin-me", "org:acme/repo:A")
     assert svc.decide({"subject": "grape:2", "capability": "repo.code.read",
@@ -191,7 +186,6 @@ def test_bundle_version_pin_keeps_old_binding(svc):
                        "scope": "org:acme/repo:A", "credential": _cred()})["allow"] is False
 
     svc.update_bundle("pin-me", selector={"actions": ["repo.*"]})
-    # 旧绑定仍按 v1 快照判——不因改包而漂移
     assert svc.decide({"subject": "grape:2", "capability": "repo.code.push",
                        "scope": "org:acme/repo:A", "credential": _cred()})["allow"] is False
 
@@ -201,7 +195,6 @@ def test_bundle_version_pin_keeps_old_binding(svc):
 
 
 def test_effective_explains_session_by_actor(svc):
-    """agent 的解释页必须按 actor 算，不能与真实判定分叉。"""
     res = svc.effective("agent:1", "repo.code.read", "org:acme/repo:A",
                         actor="grape:1", credential_kind="session")
     assert res["allow"] is True
@@ -244,7 +237,6 @@ def test_self_grant_owner_denied(svc):
         svc.grant("grape:1", "org-owner", "org:acme", granted_by="grape:1")
 
 def test_prune_decisions_drops_only_expired_rows(svc):
-    """判定流水按留存窗口回收：窗口外的删，窗口内的留（影子观察期数据仍可查）。"""
     import time
 
     from src.domains.authz import db

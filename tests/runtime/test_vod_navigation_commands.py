@@ -1,4 +1,3 @@
-"""VOD 命令卡片化测试（vod-navigation-commands-design.md V01-V10）。"""
 import os
 import sys
 import asyncio
@@ -42,7 +41,6 @@ def _seed(repos):
                 "VALUES (?,?,'vod','','vod','idle')",
                 (sid, rk))
         db.commit()
-    # A2 Phase B：/"repo 候选读 grape_t_channel_installation（devops_agent_session.im_app_id 已 DROP）
     from src.domains.runtime.im.engine_wiring import sync_installation
     for rk in repos:
         sync_installation("repo", repo_key=rk, app_id=APP, app_secret="sec", channel_type="feishu")
@@ -143,8 +141,8 @@ def test_v08_help_card():
 def test_v09_clean_no_longer_special():
     _seed(["gitcode:owner/vod-repo-a"])
     api = _run("/clean")
-    assert not api.reply_text.called        # 不再有旧文本回复
-    assert api.reply_card.called            # 走普通流程（自动绑定卡片或提示）
+    assert not api.reply_text.called
+    assert api.reply_card.called
     _clean()
 
 
@@ -160,10 +158,9 @@ def test_v10_chat_vod_pending_independent():
 
 
 def test_v11_rebind_updates_session_and_clears_runtime():
-    """V11：已绑定群 /repo 重选仓库 → agent_session_id 更新 + runtime_session_id 清空（防上下文污染）"""
     _seed(["gitcode:owner/vod-repo-a", "gitcode:owner/vod-repo-b"])
     _run("/repo")
-    _run("1")   # 绑 repo-a
+    _run("1")
     with db_lock:
         c = db.cursor()
         row = c.execute("SELECT agent_session_id FROM vod_conversations WHERE im_chat_id=?", (CHAT,)).fetchone()
@@ -171,17 +168,16 @@ def test_v11_rebind_updates_session_and_clears_runtime():
         c.execute("UPDATE vod_conversations SET runtime_session_id='ses_old_repo_a' WHERE im_chat_id=?", (CHAT,))
         db.commit()
     _run("/repo")
-    api = _run("2")   # 换绑 repo-b
+    api = _run("2")
     with db_lock:
         row = c.execute("SELECT agent_session_id, runtime_session_id FROM vod_conversations WHERE im_chat_id=?", (CHAT,)).fetchone()
     assert row and "vod-repo-b" in row[0]
-    assert row[1] == ""          # runtime_session_id 被清空
+    assert row[1] == ""
     assert "已绑定" in _card(api)
     _clean()
 
 
 def test_v12_immediate_ok_reaction():
-    """V12：进处理前加 add_reaction('OK') 即时反馈"""
     _seed(["gitcode:owner/vod-repo-a"])
     api = _run("你好")
     api.add_reaction.assert_called()
@@ -190,7 +186,6 @@ def test_v12_immediate_ok_reaction():
 
 
 def test_v13_no_engine_explicit_message():
-    """V13：无引擎时给明确提示（非静默无回应）"""
     _seed(["gitcode:owner/vod-repo-a"])
     api = _run("你好")
     texts = "".join(a[0][2] for a in api.reply_card.call_args_list)

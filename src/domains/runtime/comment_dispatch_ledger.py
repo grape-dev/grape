@@ -1,19 +1,3 @@
-"""Issue 评论派发账本。
-
-``issue_comment`` 派发前以 comment id 与来源 comment id 做幂等：同一
-``(repo, issue, agent, comment_id, source_comment_id)`` 只派发一次。comment id 在平台上
-不可变，因此账本**不设过期**——#4088 的 1h 窗口过期后同一条已被应答的评论仍会重新拉起
-Agent，正是本单的同链重复派发缺口。只有绑定事件处于 failed/cancelled/timeout 时允许本事件
-接管（与 #4088/#5480 的可重试口径一致）；事件行已不在按「已派发」处理——派发前
-事件行必已存在，行消失说明记录被清理，不能据此复活同一评论。
-
-同链陈旧件：每条 ``issue_comment`` 在入口登记评论事实（平台评论时间、作者、来源评论
-id、是否止链声明），派发判定时若同一评论链已有更晚的同作者或止链声明评论，则旧件派发判
-stale，不入队、不产生应答事件。评论链以来源评论 id 逐级回溯到根评论判定，跨链互不误伤。
-
-陈旧判定要求当前评论带有平台评论时间；时间戳缺失时不判陈旧（放行，不乱杀）。观察行
-登记时缺失时间则退化为观察时刻，仅用于同链观察行排序。
-"""
 from __future__ import annotations
 
 import os as _b2_os
@@ -23,12 +7,6 @@ from sqlite3 import IntegrityError as _SqliteIntegrityError
 
 
 def _is_duplicate_key_error(exc: Exception) -> bool:
-    """CS3-01: 判断是否为唯一键冲突——兼容 sqlite3 与 MySQL（pymysql）。
-
-    sqlite3 抛 ``sqlite3.IntegrityError``；MySQL 抛 ``pymysql.err.IntegrityError``，
-    其 ``args[0]`` 为 errno 1062（Duplicate entry）。此处不引 pymysql 依赖，
-    按 errno==1062 或异常类名匹配判定，确保生产 MySQL 幂等不失效。
-    """
     if isinstance(exc, _SqliteIntegrityError):
         return True
     args = getattr(exc, "args", None)
@@ -38,7 +16,6 @@ def _is_duplicate_key_error(exc: Exception) -> bool:
             return True
         if isinstance(first, str) and first.startswith("1062"):
             return True
-    # pymysql.err.IntegrityError 类名兜底（不 import，按名匹配）
     if type(exc).__name__ == "IntegrityError":
         return True
     return False
@@ -55,10 +32,6 @@ TABLE = "grape_t_comment_dispatch_ledger"
 DUPLICATE_REASON = "comment_dispatch_ledger_duplicate"
 STALE_REASON = "comment_dispatch_ledger_stale"
 
-# B2：epoch 秒/毫秒量级分界。POSIX.1-2017 §4.15 "Seconds Since the Epoch" 定义
-# epoch = 1970-01-01T00:00:00Z；2026 年秒级 ≈ 1.77e9、毫秒级 ≈ 1.77e12。
-# 1e11 = 1e8 s ≈ 1973-03-03T09:46:40Z，介于两量级之间：1973 年后的秒级 < 1e11、
-# 毫秒级 > 1e11，用于区分评论时间戳单位。env GRAPE_EPOCH_MS_THRESHOLD 可覆盖。
 _EPOCH_MS_THRESHOLD = float(
     _b2_os.environ.get("GRAPE_EPOCH_MS_THRESHOLD", "100000000000") or "100000000000")
 
@@ -211,7 +184,7 @@ def observe_comment(repo_key: str, issue_id: str, comment_id: str, *,
                      repo_key, issue, cid))
             db.commit()
         return True
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"comment dispatch ledger observe failed repo={repo_key} "
                     f"issue={issue or '-'} comment={cid}: {e}")
         return False
@@ -278,15 +251,11 @@ def _chain_root(comment_id: str, source_comment_id: str, parents: dict) -> str:
     return cur
 
 
-# B2：评论链分页大小。仓内同类先例：webhook_alignment.py:142 _PAGED_SCAN_SIZE=200
-# （存量扫描分页）、service.py:5106 GRAPE_CLAIM_SCAN_PAGE=200（env 可覆盖）、
-# scenes.py:3648 / knowledge.py:152 page_size 上限 200。env GRAPE_CHAIN_PAGE_SIZE 可覆盖。
 _CHAIN_PAGE_SIZE = int(
     _b2_os.environ.get("GRAPE_CHAIN_PAGE_SIZE", "200") or "200")
 
 
 def _load_chain_parents(db, repo_key: str, issue_id: str) -> dict:
-    """分页拉取评论链父级映射，避免单 issue 评论极多时全量加载。"""
     issue = canonical_issue_id(issue_id)
     parents = {}
     offset = 0
@@ -480,12 +449,12 @@ def claim_comment_dispatch(repo_key: str, issue_id: str, agent_type: str,
                 db, repo_key, issue, agent, cid, seq,
                 source_comment_id=source, comment_ts=comment_ts, author=author,
                 chain_terminal=chain_terminal, now=now)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         try:
             _db = locals().get("db")
             if _db is not None:
                 _db.rollback()
-        except Exception as _rb:  # noqa: BLE001
+        except Exception as _rb:
             log.debug(f"comment dispatch ledger rollback failed: {_rb}")
         log.warning(f"comment dispatch ledger claim failed (allow): repo={repo_key} "
                     f"issue={issue or '-'} comment={cid} agent={agent}: {e}")
@@ -521,7 +490,7 @@ def comment_dispatch_allows_redispatch(repo_key: str, issue_id: str, agent_type:
         if hit_seq == int(seq or 0):
             return {"allowed": True, "hit_seq": hit_seq, "decision": "dispatched"}
         return {"allowed": False, "hit_seq": hit_seq, "decision": "dispatched"}
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"comment dispatch ledger redispatch gate failed (allow): "
                     f"repo={repo_key} comment={comment_id}: {e}")
         return {"allowed": True, "hit_seq": 0, "decision": ""}

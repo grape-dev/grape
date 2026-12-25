@@ -1,4 +1,3 @@
-"""JSONL 调用审计：每次调用一行，凭据字段强制掩码（掩码规则统一出口 redact）。"""
 import json
 import os
 from pathlib import Path
@@ -7,7 +6,6 @@ from .credentials import redact
 
 
 def _redact_deep(value, secrets):
-    """递归掩码：嵌套 dict/list/tuple 内的所有字符串值都过 redact（不只顶层）。"""
     if isinstance(value, str):
         return redact(value, secrets)
     if isinstance(value, dict):
@@ -18,10 +16,6 @@ def _redact_deep(value, secrets):
 
 
 class JsonlAuditWriter:
-    """把审计记录追加写入 JSONL 文件（一调用一行）。
-
-    明文防线：写盘前对 record 的所有字符串值（含嵌套结构）做 redact(secrets)。
-    """
 
     def __init__(self, path):
         self.path = Path(path)

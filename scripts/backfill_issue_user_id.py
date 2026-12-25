@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""回填 issue.user_id=0 且 assignee 可映射的存量行（issues-mine-user-id-zero-fix-design.md §3.3）。
-
-- 目标：assignee 在 unified_user_mapping 可映射到已注册用户、但 issue.user_id=0 的行 → 回填真实 user_id。
-- 默认只打印候选（dry-run），`--apply` 才写库；幂等可重跑。
-- 环境：DEVOPS_DB_PATH 指向待处理库（默认 data/sessions.db）。
-- 验证：apply 后 `user_id=0 且 assignee 可映射` 计数应为 0。
-
-用法：
-    python scripts/backfill_issue_user_id.py            # dry-run：列出候选行
-    python scripts/backfill_issue_user_id.py --apply    # 执行回填
-    python scripts/backfill_issue_user_id.py --json     # 结构化输出候选（id/repo/number/assignee/待填 user_id）
-"""
 import argparse
 import json
 import os
@@ -18,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 _SQL_CANDIDATES = """
 SELECT i.id, i.repo_key, i.issue_number, i.assignee, i.created_by,
@@ -42,7 +30,6 @@ ORDER BY i.id
 
 
 def candidates() -> list[dict]:
-    """返回待回填候选行（assignee 不可映射时回退 created_by）。"""
     with db_lock:
         c = db.cursor()
         rows = c.execute(_SQL_CANDIDATES).fetchall()
@@ -54,10 +41,6 @@ def candidates() -> list[dict]:
 
 
 def apply() -> int:
-    """回填 user_id（0 → 映射 id），返回受影响行数；幂等。
-
-    Issue #827: assignee 不可映射时回退 created_by 作为 user_id 来源。
-    """
     affected = 0
     with db_lock:
         c = db.cursor()

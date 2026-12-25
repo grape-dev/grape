@@ -1,4 +1,3 @@
-"""Issue #6735：_resolve_repo_key 的 DB 查询异常不再静默吞掉，改落 warning。"""
 import logging
 
 from src.domains.mgmt.routes.scenes import _resolve_repo_key

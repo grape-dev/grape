@@ -1,8 +1,3 @@
-"""平台卡管理面用例服务（PlatformCardService）的单元测试。
-
-用例边界：一次保存 = 校验 → meta（定义/凭据/覆盖层）→ 行 → 缓存 → 审计。
-这里用契约替身验证「顺序 + 跨域只走契约」，不碰真库、不起应用。
-"""
 import pytest
 
 from src.domains.mgmt.admin.platform_cards import (
@@ -67,7 +62,6 @@ def test_save_validation_failure_maps_to_domain_error(monkeypatch):
 
 
 def test_save_writes_rows_not_card_meta(monkeypatch):
-    """A 方案：卡定义只落表；meta 仅承载凭据类键（不再有 vcs_providers_config/覆盖层）。"""
     import dataclasses as _dc
     import src.domains.runtime.public as runtime
 
@@ -92,13 +86,13 @@ def test_save_writes_rows_not_card_meta(monkeypatch):
         CardSaveRequest(cards={"gitcode": VALID_CARD}, operator_id=7))
 
     keys = [k for k, _ in recorded["meta"]]
-    assert "vcs_providers_config" not in keys      # 定义不再落 meta（表是唯一真源）
-    assert "vcs_platform_overrides" not in keys   # 覆盖层退役
-    assert all(k == "vcs_providers_config" or True for k in keys)   # 其余键允许（如凭据）
-    assert result.overrides == {"gitcode": {"ca_bundle": "/opt/x.pem"}}   # 仅用于展示 diff
+    assert "vcs_providers_config" not in keys
+    assert "vcs_platform_overrides" not in keys
+    assert all(k == "vcs_providers_config" or True for k in keys)
+    assert result.overrides == {"gitcode": {"ca_bundle": "/opt/x.pem"}}
     assert result.rows == {"gitcode": "promoted"}
     assert rows.calls == [["gitcode"]]
-    assert recorded["invalidated"] == 2          # meta 写后 + 行写后各一次
+    assert recorded["invalidated"] == 2
 
 
 def test_row_failure_is_reported_not_swallowed(monkeypatch):
@@ -144,11 +138,6 @@ def test_bot_token_for_unknown_provider_is_rejected(monkeypatch):
     assert "不在册平台" in exc.value.errors[0]
 
 def test_provider_id_must_be_instance_safe(monkeypatch):
-    """provider id 是实例标识（进 repo_key/webhook 路径/工作目录），服务端必须拦非法形态。
-
-    Issue #3580/PR#1854：管理台新增"自建实例卡"后，id 由用户输入 —— 前端正则只是
-    即时提示，权威判定在这里；`../x`、`a/b`、大写、超长都必须拒。
-    """
     recorded = {}
     import dataclasses as _dc
 

@@ -1,28 +1,18 @@
 #!/usr/bin/env python3
-"""Issue #1070：全量扫描活跃技能 SKILL.md，输出带跨技能前缀引用的技能清单。
-
-用法：
-  python scripts/scan_skill_cross_skill_refs.py <skills_root> [more_roots...]
-  # 例如：python scripts/scan_skill_cross_skill_refs.py data/skills /opt/grape/official-skills
-
-对每个 <root>/<skill_name>/SKILL.md 调用 src.domains.runtime.engine.skill_materialize.
-parse_skill_md_references（#1070 修复后口径），统计：
-  - 带跨技能前缀引用的技能（物化此前必然误判失败的清单，验证修复覆盖）；
-  - 引用了不存在自有 references 文件的技能（仍应判败，供物化巡检比对）。
-"""
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.domains.runtime.engine.skill_materialize import (  # noqa: E402
+from src.domains.runtime.engine.skill_materialize import (
     parse_skill_md_references,
     validate_skill_dir,
 )
 
+_USAGE = "Usage: python3 scripts/scan_skill_cross_skill_refs.py <skills_root> [more_roots...]"
+
 
 def _cross_skill_refs(skill_md_path: str, skill_name: str) -> list:
-    """返回该 SKILL.md 中带跨技能前缀的引用原文清单。"""
     import re
     refs = []
     try:
@@ -40,7 +30,7 @@ def _cross_skill_refs(skill_md_path: str, skill_name: str) -> list:
 def main():
     roots = sys.argv[1:]
     if not roots:
-        print(__doc__)
+        print(_USAGE)
         sys.exit(1)
     cross_skills, broken_own = [], []
     total = 0

@@ -1,15 +1,3 @@
-"""Issue #6807：派发期 head 对齐不可行时整树物化 + 显式诊断。
-
-覆盖：
-1. `materialize_delivery_tree` 不依赖工位 gitdir，按 tree/blob API 整树落盘，
-   逐 blob 校验内容，返回文件数与内容度量；
-2. 上游 error / truncated / 空树 / 内容不符 / 路径逃逸一律不伪装成功；
-3. `_build_qa_delivery_env` 下发 `GRAPE_DELIVERY_TREE` / `GRAPE_DELIVERY_ALIGN`，
-   旧轮次树路径/降级诊断被覆盖清空；
-4. 只读 / 脏工作区 / 无工作树三种形态产出显式 align 诊断；
-5. `apply_a2a_sha_authority` 新派发覆盖旧物化树并下发交付 ref；
-6. QA prompt 在 `GRAPE_DELIVERY_TREE` 非空时要求在该树跑 pytest。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -83,7 +71,6 @@ def test_materialize_writes_whole_tree_and_content_digest(tmp_path, fake_client)
     assert len(res["content_digest"]) == 64
     assert (target / "a.txt").read_text() == "alpha\n"
     assert (target / "src" / "m.py").read_text() == "print(1)\n"
-    # HEAD 是消费侧读 ref 的元数据（非完整性证据）；实测 sha 与服务端写入一致。
     assert _git(["rev-parse", "HEAD"], target).stdout.strip() == SHA
     manifest = json.loads((target / repogit.DELIVERY_TREE_MANIFEST).read_text())
     assert manifest["sha"] == SHA and manifest["files"] == 3
@@ -191,7 +178,6 @@ def test_delivery_env_carries_tree_and_align_and_clears_stale():
 
 
 def test_delivery_env_clears_stale_degradation_without_tree():
-    """上一轮只有 ALIGN/HEAD_CHECK（无 TREE）时本轮 aligned 必须一并清掉。"""
     out = repogit._build_qa_delivery_env(
         {repogit.DELIVERY_ALIGN_ENV: "unverified",
          repogit.DELIVERY_HEAD_CHECK_ENV: "degraded_unverified",

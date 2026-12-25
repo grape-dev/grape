@@ -1,13 +1,3 @@
-"""Issue #1615：评论族去重豁免 + 评论内容 ID 幂等回归测试。
-
-覆盖：
-- T1：有未终态事件时 note_hook_pr 仍建事件（活跃守卫不拦截评论族）
-- T2：不同评论 ID 的 note_hook_pr 均落库
-- T3：同评论 ID 重投仅 1 条事件 + duplicate_comment_delivery 留痕
-- T4：issue_comment 同规则（同 ID 幂等、不同 ID 均落库）
-- T5：issue_opened 60s 去重不回归（豁免未外溢）
-- T6：bot actor 的 note_hook_pr 仍在上游被拦为 self_loop
-"""
 import json
 from unittest.mock import patch, MagicMock
 

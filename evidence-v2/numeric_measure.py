@@ -1,15 +1,3 @@
-# -*- coding: utf-8 -*-
-"""架构闸 B2 第三轮：四个数值常量的微基准实测（evidence-v2）。
-
-对象：
-  1. _PERSISTED_BASELINE_SCAN_LIMIT = 500     （service.py 扫描上界）
-  2. COMMENT_ATTACHMENT_PROXY_TTL = 600       （api_client.py 代理短 TTL）
-  3. _COMMENT_FILE_CACHE_TTL = 300            （prompt_builder.py 缓存窗口）
-  4. _PENDING_REDIRECT_TTL_HIT = 3600.0       （issues_center.py 命中缓存）
-
-环境：本地 <workdir>，.venv 串行，sqlite test_sessions.db，模拟数据，
-网络打桩（VCS create_client / get_gitcode_token），不触生产/远端。
-"""
 import os
 import sys
 import time
@@ -63,7 +51,6 @@ def setup_db():
     ensure_issue_task(RK, NUM, "perf issue", "perf benchmark issue")
 
 
-# ---------- 实验 1：扫描上限 500（_PERSISTED_BASELINE_SCAN_LIMIT） ----------
 def exp1():
     from src.kernel.session_manager import db, db_lock
     now = time.time()
@@ -72,7 +59,6 @@ def exp1():
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE repo_key=?", (RK,))
-        # 满量 500 条失败记录（含 escalated 标记混入少量，模拟真实脏数据）
         for i in range(500):
             c.execute(
                 "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, skill_allow_user, "
@@ -93,7 +79,6 @@ def exp1():
     return r
 
 
-# ---------- 实验 2：代理 TTL 600s（COMMENT_ATTACHMENT_PROXY_TTL） ----------
 def exp2():
     import src.domains.runtime.vcs.api_client as ac
     n = 10000
@@ -114,14 +99,13 @@ def exp2():
     return r_sign, r_verify, r_forge
 
 
-# ---------- 实验 3：缓存 TTL 300s（_COMMENT_FILE_CACHE_TTL） ----------
 def exp3():
     import src.domains.runtime.vcs.api_client as ac
     import src.domains.mgmt.public as mgp
     from src.domains.runtime import issues_center as ic
     import src.kernel.prompt_builder as pb
 
-    DOWNLOAD_MS = 50.0  # 打桩模拟单次远端下载往返（含鉴权 + 传输）
+    DOWNLOAD_MS = 50.0
 
     class _SlowFakeClient:
         def list_issue_comments(self, num):
@@ -136,8 +120,6 @@ def exp3():
     comments = [{"id": "701", "body":
                  "见 https://gitcode.com/user-attachments/files/11461441/spec.md"}]
     try:
-        # 冷路径：缓存 + 转存幂等态（元数据清单 + 归档文件）全部清空，
-        # 每次真实走鉴权下载（含 50ms 模拟网络）
         meta_path = os.path.abspath(os.path.join(
             ic.WORKSPACE_DIR, "..", "data", ic._COMMENT_ATTACHMENT_META_OBJECT,
             OWNER, REPO, f"{NUM}.json"))
@@ -156,7 +138,6 @@ def exp3():
             return out != ""
         r_cold = bench("cold: full collect+auth download+transfer per call "
                        "(50ms simulated download)", cold, n=30)
-        # 热路径：缓存命中（TTL 窗口内复用）
         pb._COMMENT_FILE_CACHE.pop((RK, str(NUM)), None)
         pb._collect_comment_files_for_injection(RK, OWNER, REPO, str(NUM), "coding")
 
@@ -165,7 +146,6 @@ def exp3():
                 RK, OWNER, REPO, str(NUM), "coding")
             return out != ""
         r_warm = bench("warm: cache hit within TTL", warm, n=200)
-        # 半冷路径（真实更常见）：进程内缓存失效但转存幂等命中（无下载）
         def semi(i):
             pb._COMMENT_FILE_CACHE.pop((RK, str(NUM)), None)
             out = pb._collect_comment_files_for_injection(
@@ -178,13 +158,11 @@ def exp3():
         ac.create_client, mgp.get_gitcode_token = _real_cc, _real_tok
 
 
-# ---------- 实验 4：命中缓存 TTL 3600s（_PENDING_REDIRECT_TTL_HIT） ----------
 def exp4():
     from src.domains.runtime import issues_center as ic
     import uuid
     fname = "perf-" + uuid.uuid4().hex + ".md"
     base = ic._attach_base_dir(OWNER, REPO, "")
-    # 构造 50 个 issue 归档目录的本地存储（模拟单仓归档规模，重算需全量扫描）
     for d in range(1, 51):
         os.makedirs(os.path.join(base, str(d * 11)), exist_ok=True)
     fpath = os.path.join(base, "44", fname)

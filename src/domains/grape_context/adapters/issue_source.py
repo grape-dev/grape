@@ -89,7 +89,6 @@ class IssueSourceAdapter:
                 })
         linked_prs: list[dict[str, Any]] = []
         try:
-            # <undecided: linked PR page distribution; bound avoids unbounded upstream reads>
             prs = client.list_prs_for_issue(number, max_pages=2)
             if isinstance(prs, list):
                 for pr in prs:

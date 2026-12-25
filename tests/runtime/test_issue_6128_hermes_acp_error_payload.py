@@ -1,12 +1,3 @@
-"""Issue #6128：hermes ACP stopReason=error 必须消费引擎错误载荷。
-
-覆盖 T1/T2/T3/T4：
-① acp_client 的 prompt 错误回调携带 error.message/data，且 _pending_errors
-   可被消费清空（无静默残留）；
-② hermes ACP 收尾把 ACP error.message/data 写入 done.errors；
-③ failure_info 可检索该错误 message，且不归因为 SandboxEvicted/SIGHUP；
-④ worker 侧自报负退出码标注 self_reported_error，不合成信号前缀。
-"""
 import json
 import os
 import sys
@@ -18,15 +9,15 @@ if SRC_DIR not in sys.path:
 
 os.environ.setdefault("GITCODE_API_TOKEN", "test_token")
 
-from src.domains.runtime.engine.agent import _backend_for_engine  # noqa: F401,E402
-import src.domains.runtime.agents.hermes_acp as ha  # noqa: E402
-from src.domains.runtime.agents.acp_client import _ACPSimpleClient  # noqa: E402
-from src.domains.runtime.agents.failure_info import (  # noqa: E402
+from src.domains.runtime.engine.agent import _backend_for_engine
+import src.domains.runtime.agents.hermes_acp as ha
+from src.domains.runtime.agents.acp_client import _ACPSimpleClient
+from src.domains.runtime.agents.failure_info import (
     build_term_cause_text,
     failure_info_for_exit,
     failure_info_for_stream,
 )
-from src.domains.runtime.engine import agent as ag  # noqa: E402
+from src.domains.runtime.engine import agent as ag
 
 
 ERROR_MESSAGE = "provider opengw/glm-5.3 not registered"

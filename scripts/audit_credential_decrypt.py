@@ -1,23 +1,4 @@
 #!/usr/bin/env python3
-"""审计「凭据密文解不开」的行（只读）。
-
-背景（2026-11-18）：凭据密文由 `JWT_SECRET` 派生的密钥加密（kid 恒为 `derived`）。
-某段时间内的进程若用了另一份 `JWT_SECRET`，它写进去的凭据在换回正确密钥后就**永久
-解不开**——而读侧此前的实现把解密失败吞成 `{}`，用户面表现为"这个平台没配凭据"，
-项目列表整块消失（dev 实测：某账号 6 条 PAT + 81 条仓库缓存都在，页面却是引导页）。
-
-本脚本只做三件事（不写库）：
-  1. 统计 `user_credentials` / `external_identities` 里解不开的行；
-  2. 按账号/平台打印，并给出处置建议；
-  3. 提示可用的自愈路径（重配 PAT / 重新 OAuth 授权）。
-
-用法（必须在部署树上跑，且要带上运行时的环境变量，否则你自己也会 `Credential key not found`）：
-
-    set -a && . /etc/grape/grape.env && set +a
-    /root/grape/.venv/bin/python3 scripts/audit_credential_decrypt.py
-    # 只看某个账号：--user <user_id>
-    # 机器可读：--json
-"""
 from __future__ import annotations
 
 import argparse
@@ -29,8 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _db_config():
-    """拿当前进程该连的库（与运行中的 mgmt 进程同源）。"""
-    from src.kernel.session_manager import db  # noqa: F401  （导入即初始化连接配置）
+    from src.kernel.session_manager import db
     return None
 
 

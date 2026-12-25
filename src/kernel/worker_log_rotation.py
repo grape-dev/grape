@@ -1,17 +1,3 @@
-"""日志轮转原语（Issue #6708）。
-
-worker 宿主的 ``worker.log`` 由启动脚本以 ``>>`` 重定向写入，无法交给进程内 handler
-滚动；``devops-bot.log`` 由进程内 handler 直写。两类写盘的轮转方式不同：
-
-- **进程内 handler**：``DailySizeRotatingFileHandler``——按日（midnight）+ 按大小
-  双触发滚动，备份名带日期时间，``backupCount`` 限制总量（时间维度与大小上限并存）；
-- **copytruncate**：重定向到文件的 stdout/stderr fd 无法被 handler 重新打开，按
-  ``maxBytes`` 截断需先复制到 ``.1`` 再原地清零（``rotate_copytruncate``）——与
-  logrotate 的 ``copytruncate`` 同算法，进程无 fs 句柄可重开时是标准做法。
-
-两者共用 ``WORKER_LOG_MAX_BYTES`` / ``WORKER_LOG_BACKUP_COUNT``（默认 256MB / 5）。
-kernel 不依赖 domains；仅标准库。
-"""
 from __future__ import annotations
 
 import logging
@@ -46,7 +32,6 @@ def backup_count_default() -> int:
 
 
 def bot_backup_count_default() -> int:
-    """``devops-bot.log`` 备份份数（默认比 worker.log 的 5 份多，独立 env 可调）。"""
     try:
         raw = (os.environ.get(BOT_BACKUP_COUNT_ENV) or "").strip()
         val = int(raw) if raw else DEFAULT_BOT_BACKUP_COUNT
@@ -56,10 +41,6 @@ def bot_backup_count_default() -> int:
 
 
 class DailySizeRotatingFileHandler(logging.handlers.BaseRotatingHandler):
-    """按日（midnight）+ 按大小滚动；备份名带日期时间，超 ``backupCount`` 删最旧。
-
-    单日多轮大小滚动时备份名仍唯一（时间戳含秒）；按名排序即按时间序。
-    """
 
     def __init__(self, filename: str, *, backup_count: int | None = None,
                  max_bytes: int | None = None, encoding: str = "utf-8"):
@@ -124,18 +105,12 @@ class DailySizeRotatingFileHandler(logging.handlers.BaseRotatingHandler):
 def build_daily_rotating_handler(path: str, *, backup_count: int | None = None,
                                  max_bytes: int | None = None,
                                  encoding: str = "utf-8") -> DailySizeRotatingFileHandler:
-    """进程内日志文件 handler：midnight + maxBytes 双触发滚动（时间维度不丢）。"""
     return DailySizeRotatingFileHandler(
         path, backup_count=backup_count, max_bytes=max_bytes, encoding=encoding)
 
 
 def rotate_copytruncate(path: str, *, max_bytes: int | None = None,
                         backup_count: int | None = None) -> bool:
-    """对重定向写入的日志做 copytruncate 轮转；未超阈值或失败返回 False。
-
-    失败（stat/复制/截断异常）只返回 False，由调用方按需告警，不抛出——日志轮转
-    不得打断 sweeper。
-    """
     limit = max_bytes if max_bytes is not None else max_bytes_default()
     keep = max(1, backup_count if backup_count is not None else backup_count_default())
     try:

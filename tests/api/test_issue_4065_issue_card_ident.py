@@ -1,11 +1,3 @@
-"""Issue #4065：`/internal/issues/card` 对非数字 ident 的可读结果（不再裸 422）。
-
-生产：`GET /internal/issues/card?issue_number=autopilot-as` 恒 422（FastAPI 把
-`issue_number: int` 强转失败），244 条/小时、4 台主控全中——卡片刷新与 stage 解析全断。
-
-口径（与 #3999 收敛）：先归一，可归一（数字 / 平台 ident / `autopilot-*` 合成键）→ 正常卡片；
-无法归一（`pr_*` 订阅伪 id、空、含分隔文本、超长）→ 400 + 可读原因。
-"""
 
 import pytest
 from fastapi import FastAPI
@@ -13,7 +5,6 @@ from fastapi.testclient import TestClient
 
 
 class _FakeRuntime:
-    """替身 runtime 服务：只回答 get_issue_card。"""
 
     def __init__(self, cards=None):
         self.cards = cards or {}

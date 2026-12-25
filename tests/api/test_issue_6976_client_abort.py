@@ -1,15 +1,3 @@
-"""Issue #6976：客户端响应阶段中断（h11 LocalProtocolError Too little data for
-declared Content-Length）不再记 ERROR/5xx，与服务端真实故障可区分。
-
-生产形态是响应已 start 后 h11 在 EndOfMessage 抛错：starlette
-``ServerErrorMiddleware`` 先调用 handler、随后**始终** re-raise（只在响应未 start
-时才发 handler 响应），因此 499 响应体在真实形态下发不出去，能落地的是 WARNING
-日志。这里用 ``StreamingResponse`` 在 send 阶段抛同一形态来覆盖该阶段，断言
-WARNING + reason=client_abort + 无 ``API error`` 行，不断言 499 可达。
-
-- ClientDisconnect 既有 499 + INFO 行为不回归（该形态在响应前抛出，499 可发）。
-- 真实异常仍 ERROR + 500；``Too much data…`` 等同类型其他形态不得降级。
-"""
 
 import logging
 
@@ -25,7 +13,6 @@ _REVERSE_MSG = "Too much data for declared Content-Length"
 
 
 def _assembled_app(route, exc):
-    """按真实入口装配链建 app：build_app 注册 → 入口再调 install_exception_handlers。"""
     from src.api.exception_handlers import install_exception_handlers
     from src.api.server_common import build_app
 
@@ -40,7 +27,6 @@ def _assembled_app(route, exc):
 
 
 def _assembled_streaming_app(route, exc):
-    """响应 start 之后在 send 阶段抛 exc，复现生产 h11 形态。"""
     from src.api.exception_handlers import install_exception_handlers
     from src.api.server_common import build_app
 
@@ -73,7 +59,6 @@ def test_predicate_matches_client_disconnect_and_exact_h11_form():
 
 
 def test_h11_send_phase_abort_logs_warning_without_api_error(caplog):
-    """真实形态：响应已 start，499 响应体发不出，只断言 WARNING + 无 API error。"""
     app = _assembled_streaming_app("/issue6976-stream", h11.LocalProtocolError(_ABORT_MSG))
     client = TestClient(app, raise_server_exceptions=False)
 
@@ -127,7 +112,6 @@ def test_real_server_error_stays_error_500(caplog):
 
 
 def test_too_much_data_form_is_not_degraded(caplog):
-    """反向用例：同类型的服务端写超量形态仍 500 + ERROR。"""
     app = _assembled_app("/issue6976-toomuch", h11.LocalProtocolError(_REVERSE_MSG))
     client = TestClient(app, raise_server_exceptions=False)
 

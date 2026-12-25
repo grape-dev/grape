@@ -1,14 +1,3 @@
-"""Issue #461: 项目场景详情页登记场景访问地址（地球仪图标）测试。
-
-覆盖：
-- GET/PUT /api/scenes/{scene_id}/deploy-url 正常读写、清空
-- 服务端校验：http(s) 前缀、≤512 长度、javascript:/引号 XSS 拒绝（沿用 #446 规则）
-- 归属校验：bob 不可改 alice 仓库的场景（403）
-- 404（场景不存在/未激活）、400（缺 repo）
-- 场景级隔离：同仓库两场景互不影响；需求中心 managed_repos.deploy_url 不受影响
-
-模式：仿 test_repo_access_coverage.py（alice/bob 两用户 + dependency_overrides）。
-"""
 import os
 import sys
 
@@ -42,7 +31,6 @@ def client():
 
 @pytest.fixture(autouse=True)
 def _seed(client):
-    """托管仓库 + 归属关系 + 两个测试场景。"""
     from src.domains.mgmt.user import db as user_db
     from src.kernel.session_manager import db, db_lock
 
@@ -74,7 +62,6 @@ def _as(uid):
 _S1 = "/api/scenes/i461-s1/deploy-url?repo=alice/repo1"
 
 
-# ===== 正常读写 =====
 
 def test_scene_deploy_url_set_and_get(client):
     _as(1)
@@ -108,7 +95,6 @@ def test_scene_deploy_url_get_default_empty(client):
     assert r.json()["deploy_url"] == ""
 
 
-# ===== 校验（沿用 #446 XSS 防护规则） =====
 
 def test_scene_deploy_url_reject_javascript(client):
     _as(1)
@@ -135,7 +121,6 @@ def test_scene_deploy_url_strips_whitespace(client):
     assert r.json()["deploy_url"] == "http://x.example.com"
 
 
-# ===== 归属校验 =====
 
 def test_scene_deploy_url_cross_user_403(client):
     _as(2)
@@ -149,7 +134,6 @@ def test_scene_deploy_url_get_cross_user_403(client):
     assert r.status_code == 403, r.text
 
 
-# ===== 404 / 400 =====
 
 def test_scene_deploy_url_scene_not_found_404(client):
     _as(1)
@@ -184,7 +168,6 @@ def test_scene_deploy_url_inactive_scene_404(client):
             db.commit()
 
 
-# ===== 场景级隔离（与需求中心互不影响） =====
 
 def test_scene_deploy_url_scene_level_isolation(client):
     _as(1)
@@ -194,7 +177,6 @@ def test_scene_deploy_url_scene_level_isolation(client):
 
 
 def test_scene_deploy_url_does_not_touch_repo_level(client):
-    """场景级写不得影响需求中心 managed_repos.deploy_url。"""
     from src.kernel.session_manager import db, db_lock
     _as(1)
     with db_lock:
@@ -210,7 +192,6 @@ def test_scene_deploy_url_does_not_touch_repo_level(client):
 
 
 def test_repo_level_deploy_url_does_not_touch_scene(client):
-    """需求中心（仓库级）写不得影响场景级。"""
     from src.kernel.session_manager import db, db_lock
     _as(1)
     client.put("/api/repos/deploy-url", json={"full_name": "alice/repo1",
@@ -224,7 +205,6 @@ def test_repo_level_deploy_url_does_not_touch_scene(client):
 
 
 def test_db_migration_column_exists():
-    """init_database 后 devops_pipeline_scene 应有 deploy_url 列。"""
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()

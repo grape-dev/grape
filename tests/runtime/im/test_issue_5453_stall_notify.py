@@ -1,12 +1,3 @@
-"""Issue #5453：停滞通知卡片、渠道 MRU 优先、paused 降级注明、episode 幂等。
-
-覆盖：
- 1. `kind=stalled/runtime_stalled/runtime_blocked` 有专属标题 + WARNING 色；
- 2. 卡片含 阶段/时长/原因/问题原文/重派入口 四要素；
- 3. payload 往返（outbox 消费重投）保留上述字段；
- 4. 渠道 MRU 排序 + paused 降级事实写卡片 note；
- 5. `event_key`（停滞 episode）进幂等键：同 episode 不重发、新 episode 再提醒。
-"""
 import asyncio
 import os
 import sys
@@ -23,11 +14,6 @@ from tests.runtime.im.conftest import FakeChannel, FakeEngine
 
 @pytest.fixture(scope="module", autouse=True)
 def _ensure_outbox_schema():
-    """测试隔离（架构守护 MR !3290 条件 3）：本文件用例经 notify_user 直打真实
-    outbox 表，不得依赖其他测试/启动初始化先建 ``grape_t_channel_outbound_card``。
-
-    幂等跑启动迁移 001+004（建渠道表 + ensure_notify_outbox_schema 补列同源），
-    单独或靠前执行本文件时自建 schema，不再报 no such table。"""
     from src.domains.runtime.im import engine_wiring
     engine_wiring.run_startup_migration(engine_wiring.default_db_path())
     yield
@@ -146,7 +132,6 @@ def test_event_key_episode_dedup_and_recovery():
     assert recovered["sent"] == ["slack"]
 
 def test_sync_enqueue_path_records_degraded_delivery(monkeypatch):
-    """生产停滞路径（无事件循环 → enqueue_user_notify）也要落渠道降级记录（AC3）。"""
     from src.domains.runtime.im import channel_health
 
     class _SyncTracker:
@@ -183,7 +168,6 @@ def test_sync_enqueue_path_records_degraded_delivery(monkeypatch):
 
 
 def test_handoff_alert_keeps_scope_without_issue_link():
-    """Issue #5453 越界收敛：handoff_alert 仍只给事件详情，不新增 Issue 链接。"""
     card = N.build_card("handoff_alert", text="x", repo_key="gitcode:o/r",
                         issue_number=42, event_url="https://x/e/1")
     ids = [a.id for b in card.blocks if b.kind == "actions" for a in b.options]

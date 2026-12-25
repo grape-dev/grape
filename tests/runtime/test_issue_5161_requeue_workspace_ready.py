@@ -1,11 +1,3 @@
-"""Issue #5161：NO_PROGRESS_REQUEUE 重排拉起前重建工作区/技能并显式告警。
-
-验收对齐 Spec（重排路径「工作区/技能就绪」）：
-- 重排实例起跑前 cwd / AGENTS.md / .skills 已重建；
-- 就绪即跳过（不重复建树/物化，防 .skills 双重覆盖）；
-- 物化失败输出显式告警 + 结构化诊断，不静默降级；
-- 回炉成功后、执行实例被 claim 前触发预检。
-"""
 import json
 import os
 import sys
@@ -55,7 +47,6 @@ def _iso_ago(seconds):
 
 
 def _base_tree(tmp_path, with_agents=True):
-    """构造共享基线目录（含 AGENTS.md，模拟真实仓库检出）。"""
     base = tmp_path / "codebase"
     base.mkdir()
     if with_agents:
@@ -79,7 +70,6 @@ def _preflight(**kw):
     return scheduler._requeue_workspace_preflight(**args)
 
 
-# ── 预检核心语义 ─────────────────────────────────────────────
 
 class TestRequeueWorkspacePreflight:
     def test_skips_when_ready(self, tmp_path, monkeypatch):
@@ -126,9 +116,6 @@ class TestRequeueWorkspacePreflight:
         assert (ws / ".skills" / "sre-check" / "SKILL.md").is_file()
 
     def test_pr_dimension_env_decrypts_head_for_coding(self, tmp_path, monkeypatch):
-        """Issue #6038 QA：env_extra 为 enc:v1 信封（#2423）时也必须解出
-        PR_NUMBER/GRAPE_REVIEW_HEAD_*，requeue 重建 coding 工位才能进 PR 维度并按
-        head sha 对齐；若直接 json.loads 会退化为 {}，head 接线运行期失效。"""
         from src.domains.runtime.engine.env_extra_security import encrypt_env_extra
         base = _base_tree(tmp_path)
         ws = tmp_path / "issues/6038/coding"
@@ -211,7 +198,6 @@ class TestRequeueWorkspacePreflight:
         assert "REQUEUE_WORKSPACE_NOT_READY" in caplog.text
 
 
-# ── 回炉链路触发预检 ──────────────────────────────────────────
 
 def _seed_task(issue_id="#347", skill="sre-check", agent_type="sre"):
     with db_lock:
@@ -223,7 +209,6 @@ def _seed_task(issue_id="#347", skill="sre-check", agent_type="sre"):
             "event_seq, started_at, errors, attempts) "
             "VALUES (?,?,?,?,?,?, 'x', '', '{}', '{}', ?, ?, ?, ?, NULL, 1)",
             (TASK_ID, "sess-" + TASK_ID, 7, RK, agent_type, "running", skill, issue_id,
-             # Issue #6792：sre 属长耗时档（默认阈值 2400s），静默须越过该阈值才触发重派。
              SEQ_BASE + 1, _iso_ago(3000)))
         c.execute("DELETE FROM events WHERE seq=?", (SEQ_BASE + 1,))
         c.execute(
@@ -265,8 +250,6 @@ class TestRequeuePreparesBeforeClaim:
         assert seen["skill"] == "sre-check"
 
     def test_preflight_runs_before_pending_event_can_be_claimed(self, monkeypatch):
-        """QA M2：预检必须在 task→queued / event→pending 提交之前完成，
-        否则其它进程在提交瞬间即可 claim pending 事件，「拉起前重建」无保证。"""
         _seed_task()
         observed = {}
 
@@ -290,7 +273,6 @@ class TestRequeuePreparesBeforeClaim:
 
 class TestSkillReadinessNotFooledByStaleCache:
     def test_other_skill_does_not_count_as_ready(self, tmp_path, monkeypatch):
-        """QA S1：.skills/ 下任意异名/stale 技能含 SKILL.md 不得判绑定技能就绪。"""
         base = _base_tree(tmp_path)
         ws = tmp_path / "issues/347/sre"
         (ws / ".git").mkdir(parents=True)
@@ -344,8 +326,6 @@ class TestSkillReadinessNotFooledByStaleCache:
             (fb / "SKILL.md").write_text("# fallback", encoding="utf-8")
             evt["_skill_materialize"] = {"status": "fallback", "skill_name": "sre-fallback",
                                          "detail": "official checker", "skill_dir": str(fb)}
-            # Issue #6862：重派预检改吃物化入口写回的判定结论，stub 须与真实入口同契约
-            # （真实 _materialize_direct_workdir 在此处写 SKILL_CONSISTENCY_KEY）。
             evt["_skill_consistency"] = {"ok": True, "bound": skill, "actual": "sre-fallback",
                                          "source": "declared_fallback",
                                          "reason": "declared fallback accepted"}
@@ -379,7 +359,6 @@ class TestLiveWorkspaceAgentsRepair:
         assert not list(ws.glob("AGENTS.md.requeue.tmp"))
 
 def _bare_base_with_agents(tmp_path):
-    """生产形态基线：`git init --bare` + HEAD:AGENTS.md（无工作树文件）。"""
     import subprocess
     seed = tmp_path / "seed"
     seed.mkdir()
@@ -398,7 +377,6 @@ def _bare_base_with_agents(tmp_path):
 class TestBareBaseAgentsRepair:
     def test_bare_base_agents_detected_and_restored_from_object_db(
             self, tmp_path, monkeypatch):
-        """QA R2：生产 bare 基线没有 AGENTS.md 工作树文件，必须按 HEAD 对象库判定。"""
         base = _bare_base_with_agents(tmp_path)
         ws = tmp_path / "issues/347/sre"
         (ws / ".git").mkdir(parents=True)
@@ -432,7 +410,6 @@ class TestBareBaseAgentsRepair:
 
 class TestRemoteExecutionDeferred:
     def test_remote_runtime_defers_rebuild_to_claim_side(self, tmp_path, monkeypatch):
-        """QA R2：部署未共享卷，远端 claim 的工位必须在执行侧准备。"""
         ws = tmp_path / "issues/347/sre"
         monkeypatch.setattr(repogit, "ensure_issue_worktree",
                             lambda *a, **k: (_ for _ in ()).throw(
@@ -485,8 +462,6 @@ class TestClaimSideAgentsRepairHelper:
 
 
 def test_requeue_preflight_carries_skill_origin(tmp_path, monkeypatch):
-    """Issue #6233：requeue 预检自建 evt 必须带上技能来源，避免一致性校验
-    source 回退 bound 覆盖 context_named/explicit 标注。"""
     base = _base_tree(tmp_path)
     ws = tmp_path / "issues/6233/sre"
     monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))

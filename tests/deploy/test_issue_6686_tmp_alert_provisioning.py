@@ -1,17 +1,3 @@
-"""Issue #6686：/tmp 兜底告警 + 必载 alertname 清单自检的契约。
-
-生产曾出现 15 台 worker /tmp >85%（峰值 96.7%）完全无告警：规则只在
-`deploy/alerts.yml` 里（未进生产 `rule_files` 加载路径），Grafana provisioning
-也没兜底。这里钉住三件事：
-
-1. provisioning 必须有 /tmp 兜底（`GrapeWorkerTmpUsageHigh`，0.85 档、host 标签、
-   处置说明、退出条件）与元告警（`GrapeAlertRuleSetIncomplete`）；
-2. `expected-alertnames.txt` 的每个名字都必须有出处（`alerts.yml` 的 alert: 或
-   provisioning 的 title）——清单指向不存在的名字会让自检永远红；
-3. `import-dashboards.sh --check` 的必载集合自检：桩 Grafana + 桩 Prometheus
-   真实驱动脚本，全集 0 退出；两侧均缺一条 → 非 0 退出且逐条打印（fail-closed：
-   Prometheus 不可达同样非 0）。
-"""
 import http.server
 import json
 import os
@@ -78,10 +64,6 @@ def test_manifest_covers_core_names_without_duplicates():
 
 
 def test_manifest_names_all_have_origin():
-    """清单里每个名字必须有出处（alerts.yml 或 provisioning title）。
-
-    指向两侧都不存在的名字 = 自检永远红（告警疲劳），这是清单最要防的失效模式。
-    """
     origins = _alertnames_yml() | {r["title"] for r in _sre_rules()}
     dangling = [n for n in _manifest_names() if n not in origins]
     assert not dangling, f"清单名字在两侧都找不到出处：{dangling}"
@@ -113,7 +95,6 @@ def test_tmp_fallback_rule_keeps_host_label_and_runbook():
 
 
 def test_tmp_fallback_rule_aggregates_by_host():
-    """同指标实测 240 条 series / 15 台 —— 不按 host 聚合会一机多报。"""
     rule = _rule("GrapeWorkerTmpUsageHigh")
     exprs = [d["model"].get("expr", "") for d in rule["data"] if d["datasourceUid"] != "__expr__"]
     assert any("max by (host)" in e for e in exprs), "兜底表达式未按 host 去重"
@@ -132,17 +113,12 @@ def test_meta_alert_rule_watches_rule_group_presence():
 
 
 def test_tmp_rules_in_alerts_yml_unchanged():
-    """兜底是补充不是替代：alerts.yml 两档阈值保持 0.8/0.9（#4445 契约）。"""
     rules = _alertnames_yml()
     assert {"GrapeWorkerTmpUsageWarning", "GrapeWorkerTmpUsageCritical"} <= rules
 
 
 
 class _FakeAPI(http.server.BaseHTTPRequestHandler):
-    """同时扮演 Grafana（/api/*）与 Prometheus（/api/v1/rules）。
-
-    prom_alertnames / grafana_titles 由用例按场景注入。
-    """
 
     prom_alertnames = []
     grafana_titles = []

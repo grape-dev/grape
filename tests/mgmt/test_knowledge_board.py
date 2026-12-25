@@ -1,7 +1,3 @@
-"""项目知识看板测试（Issue #67 新 API）。
-
-覆盖：列表分页 + 搜索 + 排序、详情读取、路径穿越防护、创建/编辑/删除、context 合并、注入。
-"""
 import os, json, sys
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
@@ -39,7 +35,6 @@ def setup_module():
         c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, bot_gitcode_token) VALUES (?,?,?,?,?,?)",
                   (_REPO_KEY, "org", "test", _REPO, 1, "bot_kb_token"))
         db.commit()
-    # 关联用户到仓库（_check_repo_member 需要 user_repos 记录）
     user_db.mark_user_repo_join(_uid["id"], _REPO_KEY, is_join=True, is_admin=True)
 
 
@@ -75,7 +70,6 @@ def _seed_knowledge(scope="issue_agent", agent="vod", issue_num=5, content="验�
     from src.kernel.session_manager import db, db_lock
     write_knowledge(repo_key=_REPO_KEY, scope=scope, content=content,
                     agent_type=agent, issue_num=issue_num, source_seq=99, created_by="agent")
-    # write_knowledge 返回 task_id 非 knowledge_id，查 DB 拿真实 id
     with db_lock:
         row = db.cursor().execute(
             "SELECT id FROM agent_shared_knowledge WHERE repo_key=? ORDER BY id DESC LIMIT 1",
@@ -103,7 +97,6 @@ class TestKnowledgeList:
         assert r.status_code == 200, r.text
         d = r.json()
         assert d["total"] >= 1
-        # 列表不返回 content，通过详情验证
         kid = d["knowledge"][0]["id"]
         r2 = client.get(f"/api/knowledge/{kid}", headers=_headers)
         assert r2.status_code == 200, r2.text
@@ -124,7 +117,6 @@ class TestKnowledgeList:
         d = r.json()
         assert d["total"] >= 1
         entry = d["knowledge"][0]
-        # 详情接口可读到正文
         kid = entry["id"]
         r2 = client.get(f"/api/knowledge/{kid}", headers=_headers)
         assert r2.status_code == 200, r2.text
@@ -133,7 +125,6 @@ class TestKnowledgeList:
     def test_list_repo_isolation(self):
         _seed_knowledge(agent="vod")
         r = client.get("/api/knowledge?repo=org/other", headers=_headers)
-        # org/other 未关联用户 → 403
         assert r.status_code in (200, 403)
 
     def test_list_requires_auth(self):
@@ -153,7 +144,6 @@ class TestKnowledgeDetail:
         _clean()
 
     def test_read_markdown(self):
-        """Issue #190：废弃 GET /content 接口已删除，改用 GET /{id} 读知识详情。"""
         kid = _seed_knowledge(scope="issue", issue_num=1, content="## Architecture Overview\nhello")
         r = client.get(f"/api/knowledge/{kid}", headers=_headers)
         assert r.status_code == 200, r.text
@@ -165,7 +155,6 @@ class TestKnowledgeDetail:
 
 
 class TestKnowledgeEntry:
-    """Issue #67: POST /api/knowledge/entry (JSON body) 替代旧 upload。"""
     def setup_method(self):
         _clean()
 
@@ -217,12 +206,10 @@ class TestKnowledgeEntry:
         kid = r.json()["id"]
         r2 = client.delete(f"/api/knowledge/{kid}", headers=_headers)
         assert r2.status_code == 200, r2.text
-        # 确认删除
         r3 = client.get(f"/api/knowledge/{kid}", headers=_headers)
         assert r3.status_code == 404
 
 
-# Issue #190：GET /knowledge/context 接口已废弃删除，context 相关测试移除。
 
 
 class TestInjection:
@@ -233,8 +220,6 @@ class TestInjection:
         _clean()
 
     def test_member_doc_injected_into_prompt(self):
-        """Issue #95: member 知识不再内联到 chat prompt（_build_agent_knowledge_section source='agent'）。
-        member 知识走 member_files_pi 物化到 .project-info/member/，不内联到 prompt。"""
         r = client.post("/api/knowledge/entry", json={
             "name": "部署规范", "content": "部署走灰度发布", "description": "部署规范", "repo": _REPO
         }, headers=_headers)
@@ -244,12 +229,9 @@ class TestInjection:
         evt = {"seq": 1, "repo_key": _REPO_KEY, "issue_id": "#5", "agent_type": "vod",
                "event_type": "issue_opened", "title": "t", "status": "completed", "result": "r"}
         prompt, _ = build_event_chat_prompt(evt, "你好", [], "vod", 5)
-        # Issue #95: member 不内联到 chat prompt
         assert "灰度发布" not in prompt
 
     def test_project_info_files_include_member_docs(self):
-        """Issue #95: member 知识走 project_info_files（不再走 knowledge_files）。
-        knowledge_files 只存 agent 沉淀知识（source='agent'），member 存 project_info_files。"""
         r = client.post("/api/knowledge/entry", json={
             "name": "环境说明", "content": '{"env": "prod"}', "description": "环境说明", "repo": _REPO
         }, headers=_headers)
@@ -261,13 +243,11 @@ class TestInjection:
                            repo_key=_REPO_KEY, agent_type="vod", issue_id="#5")
         from src.domains.runtime.engine import service
         task = service.get_task(tid)
-        # Issue #95: member 知识在 project_info_files 里（不在 knowledge_files 里）
         pif = json.loads(task["project_info_files"] or "{}")
         assert any("env" in (v or "") for v in pif.values()), f"project_info_files 应含 member 知识: {list(pif)}"
 
 
 class TestAgentScopedUpload:
-    """Issue #95: agent_files 废弃，用户上传知识统一由 member_files_pi 走 ref 表注入。"""
 
     def setup_method(self):
         _clean()
@@ -286,8 +266,6 @@ class TestAgentScopedUpload:
         assert os.path.isfile(os.path.join(WORKSPACE_DIR, fp.replace("/", os.sep)))
 
     def test_enqueue_only_packs_own_agent_dir(self):
-        """Issue #95: agent_files 废弃，member 知识走 ref 表。"""
-        # 创建 member 知识 + ref 关联
         r = client.post("/api/knowledge/entry", json={
             "name": "coding专属", "content": "coding 专属", "repo": _REPO
         }, headers=_headers)
@@ -305,7 +283,6 @@ class TestAgentScopedUpload:
         assert any(rel.startswith("member/") for rel in pif), f"应含 member 文档: {list(pif)}"
 
     def test_prompt_tells_agent_dir(self):
-        """Issue #95: agent/{type}/ 引导已删除。"""
         _write_pi("project-graph.md", "# Graph")
         from src.kernel.prompt_builder import _build_project_info_section
         sec = _build_project_info_section(_REPO_KEY, agent_type="coding")
@@ -313,7 +290,6 @@ class TestAgentScopedUpload:
         assert "Project Graph" in sec
 
     def test_build_prompt_includes_agent_dir_guide(self):
-        """Issue #95: agent/{type}/ 引导已删除。"""
         from src.kernel.prompt_builder import build_devops_agent_prompt
         evt = {"type": "issue_opened", "repository": "org/test", "source": "gitcode",
                "payload": {"issue": {"title": "t", "body": "b"}}, "issue_id": "#5", "_skill_path": ""}
@@ -322,7 +298,6 @@ class TestAgentScopedUpload:
 
 
 class TestProjectScopedShared:
-    """Issue #95: member 知识走 ref 表，需要手动创建 ref 关联。"""
 
     def setup_method(self):
         _clean()
@@ -331,7 +306,6 @@ class TestProjectScopedShared:
         _clean()
 
     def _seed_member_doc_with_ref(self, agent_type="coding"):
-        """创建 member 知识 + ref 关联到 agent。"""
         r = client.post("/api/knowledge/entry", json={
             "name": "规范.md", "content": "alice 上传项目规范", "repo": _REPO
         }, headers=_headers)
@@ -363,7 +337,6 @@ class TestProjectScopedShared:
         assert any(rel.startswith("member/") for rel in pif)
 
     def test_prompt_tells_member_dir(self):
-        """Issue #95: member 引导条件输出——有 ref 关联才输出。"""
         self._seed_member_doc_with_ref(agent_type="coding")
         from src.kernel.prompt_builder import _build_project_info_section
         sec = _build_project_info_section(_REPO_KEY, agent_type="coding")

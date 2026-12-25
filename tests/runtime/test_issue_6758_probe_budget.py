@@ -1,8 +1,3 @@
-"""Issue #6758：cli_run 深探超时预算按引擎可配置、带上下界，报告预算/耗时并分类失败。
-
-回归背景：`_PROBE_TIMEOUT=30` 写死，Codex 真实探活 115.9s 返回 ok 被提前截断误判
-fail。本文件覆盖预算解析、边界 clamp、误判场景回归与失败原因分类。
-"""
 import os
 import subprocess
 import sys
@@ -13,7 +8,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("GITCODE_API_TOKEN", "test_token")
 
-import src.domains.runtime.engine.probe_dispatch as pd  # noqa: E402
+import src.domains.runtime.engine.probe_dispatch as pd
 
 
 class TestProbeTimeoutBudget:
@@ -81,7 +76,6 @@ class TestCliRunBudgetReported:
 
 
 class TestSlowModelNotMisjudged:
-    """原误判场景：响应 115.9s 的可用模型在 Codex 180s 预算下应返回 ok。"""
 
     def _run_takes_115s(self, monkeypatch):
         class _Res:
@@ -160,7 +154,6 @@ class TestFailureClassification:
         assert r["reason"] == pd._PROBE_FAIL_CLI
 
     def test_auth_codes_use_returncode(self, monkeypatch):
-        """退出码 401/403 是鉴权确证，与文本无关。"""
         class _Res:
             returncode = 401
             stdout = ""
@@ -170,12 +163,10 @@ class TestFailureClassification:
         assert pd.probe_deep("codex", cli_path="codex")["reason"] == pd._PROBE_FAIL_AUTH
 
     def test_numeric_code_in_text_needs_boundary(self, monkeypatch):
-        """文本里的裸数字不算鉴权证据：exit=4013 只是这个数出现过。"""
         r = self._fail_with(monkeypatch, stderr="probe exited with exit=4013")
         assert r["reason"] == pd._PROBE_FAIL_CLI
 
     def test_cli_reported_timeout_is_model_timeout(self, monkeypatch):
-        """CLI 自报超时是模型响应慢，指向网络/鉴权会把排查引向死路。"""
         r = self._fail_with(monkeypatch, stderr="request timed out after 900s")
         assert r["reason"] == pd._PROBE_FAIL_MODEL_TIMEOUT
 
@@ -184,7 +175,6 @@ class TestFailureClassification:
         assert r["reason"] == pd._PROBE_FAIL_NETWORK
 
     def test_oserror_errno_is_startup(self, monkeypatch):
-        """OSError 的 errno 是启动失败的结构化判据，不靠文本。"""
         import errno as _errno
 
         def _raise(cmd, **kw):
@@ -196,7 +186,6 @@ class TestFailureClassification:
 
 
 class TestBudgetExhaustedExit:
-    """总预算在引擎前已耗尽：不探、不 spawn，仍要报出原因与两个预算。"""
 
     def test_cli_run_deadline_exhausted(self, monkeypatch):
         import time
@@ -218,7 +207,6 @@ class TestBudgetExhaustedExit:
         assert r["reason"] == pd._PROBE_FAIL_BUDGET
 
     def test_worker_budget_exhausted_reports_reason(self, monkeypatch):
-        """worker 级预算耗尽（跨引擎总预算）同样是「失败但有原因」的出口。"""
         import time
         import src.domains.runtime.engine.agent as ag
 
@@ -237,7 +225,6 @@ class TestBudgetExhaustedExit:
 
 
 class TestDispatchExitReason:
-    """预检/钩子/ACP 出口也要带 reason：空串落库与「本机未上报」不可区分。"""
 
     def _engine(self, monkeypatch, probe, name="fake-engine"):
         import src.domains.runtime.engine.descriptor as desc
@@ -293,11 +280,6 @@ class TestDispatchExitReason:
 
 
 class TestProbeReasonPersisted:
-    """失败分类落库：心跳上报的 reason 必须能从 agent_runtimes 读回。
-
-    只到 worker 内存层等于对运维不可见（reason 是本单核心交付），故断言走公开
-    心跳端点（与线上 ingest 同一路径）后的库值。
-    """
 
     def test_heartbeat_persists_reason(self):
         sys.path.insert(0, os.path.dirname(__file__) + "/..")
@@ -317,7 +299,6 @@ class TestProbeReasonPersisted:
             ps.cleanup(cid)
 
     def test_heartbeat_persists_budget_exhausted(self):
-        """预算耗尽出口的 reason 走同一心跳路径可读回（不是只活在 worker 内存）。"""
         import time
 
         sys.path.insert(0, os.path.dirname(__file__) + "/..")
@@ -336,11 +317,6 @@ class TestProbeReasonPersisted:
 
 
 def test_probe_reason_migration_version_is_single_source():
-    """注册面（db_setup）与模块（MIGRATION）必须同号，且模块内不得残留旧号。
-
-    同名异号会让台账把该版本判成「已执行」而永久跳过补列 DDL；后者会让心跳
-    5 个 UPDATE 分支全失败且排障指向无关 issue（合规复审 R4）。
-    """
     from pathlib import Path
     from src.domains.runtime.migrations import probe_reason_column as m
     assert m.MIGRATION["version"] == "202612170001"

@@ -1,4 +1,3 @@
-"""开发者指令解析：评论/消息里由用户显式下达的 done / cancel / resume。"""
 
 import re
 
@@ -41,11 +40,6 @@ def parse_developer_command(text: "str | None", *,
 
 
 def is_report_comment(text: "str | None", issue_title: "str | None" = "") -> bool:
-    """汇报/纪要类评论不参与指令解析。
-
-    标题标记来自 Issue 台账（调用方先取标题），正文首行「纪要：」由作者显式声明。
-    两类正文都是状态罗列，不携带操作者意图，应交由普通事件派发。
-    """
     if any(marker in str(issue_title or "") for marker in _REPORT_TITLE_MARKERS):
         return True
     lines = str(text or "").splitlines()
@@ -54,9 +48,4 @@ def is_report_comment(text: "str | None", issue_title: "str | None" = "") -> boo
 
 
 def command_action(command: str) -> str:
-    """把指令名映射成动作名（confirm_done / cancel_task / resume_task）。
-
-    动作名只此一份：issue 评论路径与会话 chat 路径按它分派，各自负责不同的副作用
-    （前者记 skip 事件，后者回会话文案），新增指令先在这里登记再落到执行处。
-    """
     return _DEVELOPER_COMMAND_ACTIONS.get(str(command or ""), "")

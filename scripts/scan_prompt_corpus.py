@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Scan real repository issues/comments against prompt rules for false positives.
-
-Usage:
-  GITCODE_TOKEN=... python scripts/scan_prompt_corpus.py [owner/repo]
-
-The script reads repository data through the public API and does not persist it.
-It exits non-zero when any issue or comment is denied or flagged.
-"""
 from __future__ import annotations
 
 import json
@@ -27,18 +19,10 @@ from src.domains.runtime.agents.policy.types import InputDecision
 
 API = "https://gitcode.com/api/v5"
 
-# 五源注释（语料扫描单请求超时）：
-#   1. 取值来源：本批新增（安全语料扫描脚本），非既有配置迁移
-#   2. 上游约束：GitCode issues/comments API 为外部 HTTP 接口，无公开 SLA 契约
-#   3. 影响面：过短→大仓库分页扫描误报超时；过长→慢网络下脚本挂起
-#   4. 回退路径：改值须发版，无 env 覆盖
-#   5. 定案证据：<undecided: 需要语料扫描外部接口时延实测（大仓库分页 P99）>
-# 当前 60 为临时工作值，登记见 docs/security/untrusted-prompt-pending-values.md。
-SCAN_HTTP_TIMEOUT_SECONDS = 60  # <undecided: pending-values>
+SCAN_HTTP_TIMEOUT_SECONDS = 60
 
 
 def _get(url: str, token: str) -> list:
-    # Keep the token out of the URL so proxies and access logs cannot capture it.
     req = urllib.request.Request(
         url,
         headers={
@@ -69,8 +53,6 @@ def main() -> int:
         for item in batch:
             issues += 1
             raw = f"{item.get('title') or ''}\n{item.get('body') or item.get('description') or ''}"
-            # Mirror the production path: sanitize first, then detect; otherwise
-            # role tags that the prompt layer neutralizes are over-counted.
             text = sanitize_untrusted_issue_text(raw, DEFAULT_ISSUE_TEXT_MAX_CHARS)
             if injection_reasons(text) or detector.check(text).decision is InputDecision.DENY:
                 hits += 1

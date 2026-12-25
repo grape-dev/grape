@@ -1,11 +1,3 @@
-"""Issue #4103：pending-review 回执 prior_status/changed 对账语义测试。
-
-覆盖三类验收：
-1. 幂等：写入前 status=pending_review 且无并发事件时，changed=false 且不产生状态写入；
-2. 字段一致：回执 prior_status 与写入前 `issues status get` 的 status 完全一致；
-3. 并发挤出：审核点被派发挤出为 active 后复置，回执 prior_status=active /
-   status=pending_review / changed=true，调用方无需额外复读推断。
-"""
 import os
 import uuid
 from unittest.mock import patch
@@ -41,7 +33,6 @@ def _headers(agent_type="qa"):
 
 
 def _ensure_probe():
-    """状态写入探针：记录 issue.status 的真实 UPDATE（用于断言「无写入」）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -66,7 +57,6 @@ def setup_module():
 
 
 def teardown_module():
-    """清理探针触发器/表，避免全局 CREATE TRIGGER 污染共享 test_sessions.db。"""
     with db_lock:
         c = db.cursor()
         c.execute("DROP TRIGGER IF EXISTS trg_issue_status_probe")
@@ -129,7 +119,6 @@ class TestPendingReviewPriorStatus:
         assert data["status"] == "pending_review"
         assert data["changed"] is False
         assert data["idempotent"] is True
-        # 不放宽为「状态仍等于 pending_review」：要求本次真实零状态写入。
         assert _probe_rows() == []
         _ct.assert_not_called()
 
@@ -152,7 +141,6 @@ class TestPendingReviewPriorStatus:
 
     def test_concurrent_eviction_then_restore_is_self_explanatory(self):
         cid = _seed(status="pending_review")
-        # 模拟派发侧并发事件把审核点挤出为 active（#4103 复置场景）。
         with db_lock:
             c = db.cursor()
             c.execute("UPDATE issue SET status='active' WHERE id=?", (cid,))
@@ -172,11 +160,6 @@ class TestPendingReviewPriorStatus:
         assert _status() == "pending_review"
 
     def test_cas_miss_does_not_report_changed_or_notify(self):
-        """读后、UPDATE 前他进程抢先置位 → 本次条件更新命中 0 行。
-
-        必须以 rowcount 判定 changed：结果为 prior=active/status=pending_review
-        但本次零写入，changed=false 且不得重复触发待审核通知。
-        """
         cid = _seed(status="active")
         _clear_probe()
 
@@ -188,7 +171,6 @@ class TestPendingReviewPriorStatus:
             value = real_read(repo_key, issue_number, c=c)
             calls["n"] += 1
             if calls["n"] == 1:
-                # 模拟另一进程在 SELECT 与 UPDATE 之间把状态抢占为 pending_review。
                 with db_lock:
                     c2 = db.cursor()
                     c2.execute("UPDATE issue SET status='pending_review' WHERE id=?", (cid,))
@@ -208,5 +190,4 @@ class TestPendingReviewPriorStatus:
         assert data["changed"] is False
         assert data["idempotent"] is True
         _ct.assert_not_called()
-        # 仅外部抢占那一次写入，本次条件更新未命中 → 探针无第二条记录。
         assert _probe_rows() == [("active", "pending_review")]

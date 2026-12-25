@@ -1,11 +1,3 @@
-"""authz_simulate：只读模拟绑定增删对能力集合的影响（不写库）。
-
-用法：
-  python scripts/authz_simulate.py --subject grape:9 --scope org:acme \
-      --add-bundle repo-admin --json
-  python scripts/authz_simulate.py --subject grape:9 --scope org:acme \
-      --remove-bundle org-admin --json
-"""
 
 from __future__ import annotations
 

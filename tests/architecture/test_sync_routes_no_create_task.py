@@ -1,12 +1,3 @@
-"""回归护栏：同步路由（`def`）里不得出现 `asyncio.create_task` / `ensure_future`。
-
-背景（PR !1929 架构守护 F1/F2）：把 async 路由改成同步 `def` 后，路由会被
-FastAPI 丢进线程池执行，线程内没有运行中的事件循环，
-`asyncio.create_task(...)` 直接抛 `RuntimeError: no running event loop`
-→ 端点从 200 退化为 500，后台副作用（飞书通知 / 扫码协程）静默丢失。
-
-本测试纯 AST，不建库、不起应用，CI 里毫秒级完成。
-"""
 from __future__ import annotations
 
 import ast
@@ -17,7 +8,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 ROUTES_DIRS = [ROOT / "src" / "domains"]
 
-#: 线程池里调用必然失败的「起任务」写法
 _LOOP_ONLY_CALLS = {"create_task", "ensure_future", "run_coroutine_threadsafe"}
 
 
@@ -33,13 +23,6 @@ def _is_route_handler(node: ast.AST) -> bool:
 
 
 def _loop_only_hits(node: ast.AST) -> list[int]:
-    """按「被调用属性名」匹配，不限定接收者写法。
-
-    架构守护 N4：原实现只认 `asyncio.create_task` / `loop.create_task` 这类
-    「接收者是名字」的形式，`asyncio.get_running_loop().create_task(...)`、
-    `self.loop.create_task(...)` 都会漏判。名字匹配会把 `foo.create_task(...)`
-    也算上——同步路由里出现任何「起任务」调用都应当被人看一眼，宁可多报。
-    """
     lines = []
     for sub in ast.walk(node):
         if not isinstance(sub, ast.Call):
@@ -57,7 +40,6 @@ def _loop_only_hits(node: ast.AST) -> list[int]:
 
 
 def _offenders_in_source(src: str) -> list[int]:
-    """给护栏自身做单测用：返回同步路由里起任务的函数起始行。"""
     tree = ast.parse(src)
     out = []
     for node in ast.walk(tree):
@@ -93,7 +75,6 @@ def test_sync_route_must_not_start_asyncio_tasks(path: Path):
 
 
 def test_notify_and_onboard_routes_are_async():
-    """两条具体回归点：端点必须保持 async def（它们要 create_task 起后台协程）。"""
     import inspect
 
     from src.domains.runtime.routes.tasks import notify_task
@@ -104,7 +85,6 @@ def test_notify_and_onboard_routes_are_async():
 
 
 def test_guard_catches_indirect_loop_receivers():
-    """护栏自身：接收者不是名字的写法也必须命中（架构守护 N4）。"""
     src = '''
 @router.post("/a")
 def hack_a():

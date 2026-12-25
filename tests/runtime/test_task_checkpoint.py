@@ -1,8 +1,3 @@
-"""Issue #516 M2：任务进度快照（checkpoint）单元测试。
-
-覆盖 TaskCheckpoint 原子落盘/加载/清理/损坏降级、resume_context 格式化、
-inject_resume 注入语义、TaskResourceStack.dispose 清理快照。
-"""
 import json
 import os
 import sys
@@ -29,7 +24,7 @@ class TestFlushLoad:
         ck = TaskCheckpoint("t-1", interval=1e9)
         ck.feed("step_start", "step one")
         ck.feed("tool_use", {"tool": "bash", "cmd": "ls"})
-        ck.feed("text", "x" * 1000)  # 超长文本截断
+        ck.feed("text", "x" * 1000)
         assert ck.flush() is True
         snap = ck.load()
         assert snap is not None
@@ -40,7 +35,7 @@ class TestFlushLoad:
         assert len(snap["events"][2]["text"]) <= 400
 
     def test_interval_autoflush(self):
-        ck = TaskCheckpoint("t-2", interval=0.0)  # 每条都触发
+        ck = TaskCheckpoint("t-2", interval=0.0)
         ck.feed("text", "a")
         snap = ck.load()
         assert snap is not None and snap["event_count"] == 1
@@ -52,7 +47,7 @@ class TestFlushLoad:
         ck.flush()
         snap = ck.load()
         assert len(snap["events"]) == 5
-        assert snap["event_count"] == 20  # 总数仍全量计数
+        assert snap["event_count"] == 20
         assert snap["events"][-1]["text"] == "e19"
 
     def test_missing_file_load_none(self):
@@ -82,7 +77,6 @@ class TestFlushLoad:
 
     def test_path_sanitization(self):
         p = checkpoint_path("../../etc/passwd")
-        # 归一为目录内单文件名：不含路径分隔符（无目录穿越）
         assert "/" not in os.path.basename(p)
         assert "\\" not in os.path.basename(p)
         assert os.path.dirname(p) == os.path.dirname(checkpoint_path("safe-id"))
@@ -125,7 +119,7 @@ class TestInjectResume:
         assert env["GRAPE_RESUME_CHECKPOINT"] == ck.path
 
     def test_marker_without_snapshot_degrades(self):
-        ck = TaskCheckpoint("t-11", interval=1e9)  # 从未落盘
+        ck = TaskCheckpoint("t-11", interval=1e9)
         env, prompt = {}, "DO THE TASK"
         p2, resumed = inject_resume({"_grape_resume_attempt": 2}, env, prompt, ck)
         assert resumed is False and p2 == prompt and env == {}
@@ -151,4 +145,4 @@ class TestResourceStackCleanup:
 
     def test_dispose_without_checkpoint_is_noop(self):
         res = TaskResourceStack(task_id="t-14")
-        res.dispose()  # 不应抛
+        res.dispose()

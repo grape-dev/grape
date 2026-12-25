@@ -1,22 +1,3 @@
-"""迁移 001_channel（Issue #742 §5.1）—— 渠道 4 表 + 双轨安装回填（§5.3 第 1 步）。
-
-双方言：SQLite（DEVOPS_DB_BACKEND=sqlite，默认）与 MySQL（RDS）均可用——
-建表 SQL 写成 SQLite 方言，MySQL 侧经 src.kernel.mysql_compat.translate_sql 自动翻译
-（? → %s、TEXT 主键 → VARCHAR(191)、datetime('now') → CAST(NOW() AS CHAR) 等）；
-唯一的方言分叉是 uk_channel_installation_legacy 表达式索引，见
-_ensure_legacy_unique_index。幂等：可重复执行。
-
-表：
-  grape_t_channel_installation            渠道安装（统一 chat_bot 用户轨 + vod_bot 仓库轨）
-  grape_t_channel_chat_session_binding    会话绑定（合并 repo_im_group_binding + vod_conversations）
-  grape_t_channel_inbound_dedup           两阶段去重（bot_seen_messages 双写期保留只读 7 天）
-  grape_t_channel_sender_identity         身份绑定（external_identities 的 IM 视图）
-  grape_t_channel_outbound_card           出站卡片台账 + 通知 outbox（#2261 补列，见 004_notify_outbox.py）
-
-回填语义 = load_eligible_bots（feishu_async.py L1520-1617）：
-  chat_agent_session(repo_key='', user_id>0, im_app_id!='') → scope='user'（按 app_id 去重）
-  devops_agent_session(im_app_id!='')                       → scope='repo'（app 可跨仓库共享 → 按 (channel, repo_key) 一行）
-"""
 from __future__ import annotations
 
 import hashlib
@@ -34,37 +15,14 @@ def _config_fingerprint(config: dict) -> str:
 
 
 def ensure_channel_tables(conn) -> None:
-    # executescript 走连接级接口：sqlite3.Connection 与 MySQLCompatDB 都有，
-    # 而 cursor 级只有 sqlite3 有（MySQL 兼容层没实现 cursor.executescript）。
-    #
-    # #2261 outbox 状态列的 CHECK 约束：MySQL 8.0.16+ 原生支持，mysql_compat
-    # translate_sql 对 CHECK(...) 原样直译（实测保留）；8.0.16 前的 MySQL 不支持——
-    # 004 补列路径已备好裸列（无 CHECK）回退，方言失败不影响启动。
-    #
-    # A2 M3：grape_t_channel_lease 是安装级租约独立表（原租约寄生在 legacy 表 global_im_bot_config）。
-    #   lease_key = "<channel_type>:<installation_id>"，行在首次抢锁时惰性创建；
-    #   时间列存 Python UTC 字符串（bot_lease._now/_future），不要改成 NOW()：CST/UTC 差 8h
-    #   会让锁出生即过期（#869 踩过）；用 VARCHAR 而非 TEXT DEFAULT 字面量，规避
-    #   MySQL 8.0.13 前 TEXT 列不允许 DEFAULT 的限制。
-    # 注意：**不要在 SQL 字符串里写 -- 注释**。MySQLCompatDB.executescript 按 ";" 切句后
-    # 逐句翻译，行首注释会让 CREATE TABLE 不再是句首 → 列级方言翻译（TEXT 主键→VARCHAR(191)）
-    # 失效 → MySQL 报 1170 "BLOB/TEXT column used in key specification"。
     conn.executescript(";\n".join(ddl.strip() for _name, ddl in CHANNEL_TABLE_DDL) + ";")
     _ensure_legacy_unique_index(conn)
     conn.commit()
 
 
 def _ensure_legacy_unique_index(conn) -> None:
-    """uk_channel_installation_legacy：legacy_app_id+scope+COALESCE(repo_key,owner) 唯一。
-
-    双方言差异（MySQL 适配要点）：
-      - SQLite：表达式索引，直接 CREATE UNIQUE INDEX IF NOT EXISTS。
-      - MySQL 8.0.13+：函数索引要求键部件写成 (expr)；且不支持 IF NOT EXISTS，
-        不能走 mysql_compat 的通用 CREATE INDEX 特判（那里按逗号切列并加反引号，
-        会把 COALESCE(NULLIF(repo_key,''), owner_user_id) 拆坏），故显式判存在后直发。
-    """
     idx = "uk_channel_installation_legacy"
-    from src.kernel.db_health import is_sqlite_conn  # 自愈代理接入后 SQLite 判别统一走它
+    from src.kernel.db_health import is_sqlite_conn
     if is_sqlite_conn(conn):
         conn.execute(
             f"CREATE UNIQUE INDEX IF NOT EXISTS {idx} ON grape_t_channel_installation"
@@ -84,19 +42,12 @@ def _ensure_legacy_unique_index(conn) -> None:
             "(legacy_app_id, scope, (COALESCE(NULLIF(repo_key,''), owner_user_id)))"
         )
     except Exception as e:
-        # MariaDB 不支持 MySQL 8 函数索引语法 → 虚拟列降级（2026-11-14）
         _ensure_legacy_unique_index_maria(conn)
 
 _MARIA_VIRT_COL = "legacy_owner_key"
 
 
 def _ensure_legacy_unique_index_maria(conn, log=None) -> bool:
-    """MariaDB 降级路径：MySQL 8 函数索引语法 (expr) 在 MariaDB 上 1064
-    （4p E2E 实证：ensure_channel_schema 炸 → 同 try 的 outbox 补列连带没跑）。
-    MariaDB 等价语义 = 虚拟列 + 普通唯一索引；两步都幂等（列/索引判存在再建）。
-    虚拟列也失败（老 MariaDB <10.2 无 generated column）时放弃该唯一约束并告警
-    ——查询侧仍有 COALESCE 匹配兜底（001:258），只丢插入防重防御。返回是否成功。
-    """
     warn = (log.warning if log else (lambda *a, **k: None))
     row = conn.execute(
         "SELECT COUNT(*) FROM information_schema.columns "
@@ -121,32 +72,19 @@ def _ensure_legacy_unique_index_maria(conn, log=None) -> bool:
         )
     return True
 
-# grape_t_channel_installation.channel_type 取值域（与建表 CHECK 一致）
 _CHANNEL_TYPES = ("feishu", "dingtalk", "slack", "wecom", "telegram", "wechat")
 
 
 def _channel_type_of(provider: object, default: str) -> str:
-    """legacy 行的 im_provider → channel_type（Issue #1254）。
-
-    回填若恒按 feishu 写，企微/钉钉配置在进程重启后会以 feishu 安装行出现，
-    引擎就会用错适配器建连（企微 bot_id 被当飞书 app_id）。已知 provider 一律
-    按 provider 落行，未知/空值回落 default（历史脏值语义不变）。
-    """
     value = str(provider or "").strip().lower()
     return value if value in _CHANNEL_TYPES else default
 
 
 def backfill_installations(conn: sqlite3.Connection, channel_type: str = "feishu") -> dict:
-    """§5.3 第 1 步：load_eligible_bots 双轨语义 → grape_t_channel_installation 行。
-
-    返回 {'user': n, 'repo': m, 'installations': [(id, app_id, scope, repo_key)...]}
-    幂等：按 legacy_app_id+scope+repo 去重，已存在行更新 fingerprint。
-    """
     ensure_channel_tables(conn)
     c = conn.cursor()
     results = {"user": 0, "repo": 0, "installations": []}
 
-    # user 轨：chat_agent_session（repo_key='' 且 user_id>0），按 app_id 去重
     try:
         c.execute(
             "SELECT im_app_id, im_app_secret, user_id, COALESCE(im_provider,'') "
@@ -156,7 +94,6 @@ def backfill_installations(conn: sqlite3.Connection, channel_type: str = "feishu
         )
         user_rows = c.fetchall()
     except Exception:
-        # 旧库可能没有 im_provider 列（ALTER 之前）→ 回落纯 feishu 语义
         c.execute(
             "SELECT im_app_id, im_app_secret, user_id FROM chat_agent_session "
             "WHERE im_app_id!='' AND im_app_secret!='' AND user_id>0 "
@@ -167,7 +104,7 @@ def backfill_installations(conn: sqlite3.Connection, channel_type: str = "feishu
     seen_user_apps: set = set()
     for app_id, secret, user_id, provider in user_rows:
         if app_id in seen_user_apps:
-            continue  # app_id 去重语义（load_eligible_bots L1570 同款）
+            continue
         seen_user_apps.add(app_id)
         _upsert_installation(conn, _channel_type_of(provider, channel_type),
                              "user", str(user_id), "",
@@ -176,8 +113,6 @@ def backfill_installations(conn: sqlite3.Connection, channel_type: str = "feishu
         results["user"] += 1
         results["installations"].append((app_id, app_id, "user", ""))
 
-    # repo 轨：devops_agent_session（app 可共享 → 每仓库一行），同样按 im_provider 落 channel_type。
-    # 不按 provider 会重演「企微安装重启后被当飞书建连」的错适配器故障。
     try:
         c.execute(
             "SELECT im_app_id, im_app_secret, repo_key, agent_type, COALESCE(im_provider,'') "
@@ -186,7 +121,6 @@ def backfill_installations(conn: sqlite3.Connection, channel_type: str = "feishu
         )
         repo_rows = c.fetchall()
     except Exception:
-        # 旧库可能没有 im_provider 列（ALTER 之前）→ 回落到默认 channel_type 语义
         c.execute(
             "SELECT im_app_id, im_app_secret, repo_key, agent_type FROM devops_agent_session "
             "WHERE im_app_id!='' AND im_app_secret!=''"
@@ -207,11 +141,6 @@ def backfill_installations(conn: sqlite3.Connection, channel_type: str = "feishu
 
 def _upsert_installation(conn, channel_type, scope, owner_user_id, repo_key,
                          config: dict, legacy_app_id: str, update_existing: bool = True) -> None:
-    """幂等 upsert。
-
-    update_existing=False（启动回填用）：只补建缺失的安装行，绝不覆盖既有行的 config ——
-    legacy 列在 A2 收尾后不再随 UI 更新，用它覆盖会把新 secret 打回旧值。
-    """
     c = conn.cursor()
     fp = _config_fingerprint(config)
     row = c.execute(
@@ -240,7 +169,6 @@ def _upsert_installation(conn, channel_type, scope, owner_user_id, repo_key,
 
 def upsert_installation(conn, channel_type, scope, owner_user_id, repo_key,
                         config: dict, legacy_app_id: str) -> None:
-    """公开入口（供写穿桥复用）：按 legacy_app_id+scope+COALESCE(repo_key,owner) 幂等 upsert。"""
     _upsert_installation(conn, channel_type, scope, owner_user_id, repo_key,
                          config, legacy_app_id)
 
@@ -262,7 +190,7 @@ def list_installations(conn: sqlite3.Connection) -> list:
     return out
 
 
-if __name__ == "__main__":  # 运维手动执行：python scripts/migrations/001_channel_tables.py
+if __name__ == "__main__":
     from src.kernel.session_manager import db
     stats = backfill_installations(db)
     print(f"backfill done: user={stats['user']} repo={stats['repo']}")

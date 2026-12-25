@@ -1,12 +1,3 @@
-"""Issue #1545：agent 产出回帖策略（阻止引擎报错文本外泄）。
-
-覆盖：
-- B1 `_looks_like_error_text` 固定规则矩阵
-- B2/B3 `GRAPE_RESULT_POST_POLICY` 三模式语义（strict / clean / off）
-- A1/A3 `agent_result=False` 系统通知在三种模式下照常发送
-- C1/C2 抑制留痕（`RESULT_POST_SUPPRESSED`、幂等、DB 异常不影响主流程）
-- D3 7 个调用点全部显式传 `agent_result`
-"""
 import ast
 import inspect
 import json
@@ -52,13 +43,6 @@ def _suppressed_records(tid):
 
 
 def _make_mock_open(captured, existing_comments=None):
-    """上游唯一出口 open_with_policy 的替身（Issue #1545 回帖策略用例的打桩点）。
-
-    Issue #5407 复审 F1：回帖链路自 #3580 起经 `upstream_http.open_with_policy`
-    （`build_opener().open`），不再经过模块级 `urllib.request.urlopen`——打桩后者
-    等于打空，用例会发起真实连接。故统一在 `open_with_policy` 这一单一出口打桩，
-    传输实现再变也不会打空。
-    """
     _existing = json.dumps(existing_comments or []).encode()
 
     class _MockResp:
@@ -99,9 +83,6 @@ def _clean_policy_env(monkeypatch):
     monkeypatch.setattr(ep, "_RESULT_POST_POLICY_WARNED", False)
 
 
-# =====================================================================
-# B1 判定矩阵
-# =====================================================================
 
 class TestLooksLikeErrorText:
     @pytest.mark.parametrize("text", [
@@ -135,9 +116,6 @@ class TestLooksLikeErrorText:
         assert _looks_like_error_text(text) is False
 
 
-# =====================================================================
-# B2 策略读取
-# =====================================================================
 
 class TestPolicyReading:
     @pytest.mark.parametrize("value,expected", [
@@ -162,9 +140,6 @@ class TestPolicyReading:
         assert len(calls) == 1, "非法值进程内只告警一次"
 
 
-# =====================================================================
-# B3 三模式语义 + agent_result 来源区分
-# =====================================================================
 
 class TestPolicyModes:
     ERROR_TEXT = "HTTP 404: Model not found"
@@ -230,11 +205,6 @@ class TestPolicyModes:
         assert not _suppressed_records(tid)
 
     def test_off_restores_posting(self, monkeypatch):
-        """修复（2026-11-09）：off = 关闭抑制、恢复照贴。
-
-        原实现记录 policy_off 留痕后返回空串，等于把 off 做成「全量抑制」，与本开关语义相反；
-        现断言 agent 产出照常发评论、不留 RESULT_POST_SUPPRESSED 记录。
-        """
         tid = "t_1545_off_struct"
         _seed_task(tid=tid)
         captured = {}
@@ -243,7 +213,6 @@ class TestPolicyModes:
         assert not _suppressed_records(tid), "off 下不应留抑制记录"
 
     def test_off_posts_error_text_too(self, monkeypatch):
-        """off 连报错文本也照贴（操作者显式关闭抑制时的预期）。"""
         tid = "t_1545_off_err"
         _seed_task(tid=tid)
         captured = {}
@@ -264,9 +233,6 @@ class TestPolicyModes:
         assert not _suppressed_records(tid)
 
 
-# =====================================================================
-# C 抑制留痕：幂等 + DB 异常
-# =====================================================================
 
 class TestSuppressionLedger:
     def test_idempotent_same_task_same_text(self, monkeypatch):
@@ -298,13 +264,8 @@ class TestSuppressionLedger:
                                    "vod", "policy_off", "HTTP 404: Model not found")
 
 
-# =====================================================================
-# D3 调用点完整性（AST）
-# =====================================================================
 
 class TestCallSitesExplicit:
-    # 路径按 arch 布局（Issue #699 起 src/domains/runtime/pipeline/event_pipeline.py、src/token_resolver.py 均为
-    # sys.modules 别名 shim，实现分别在 domains/runtime/pipeline 与 kernel）。
     FILES = [
         "src/domains/runtime/pipeline/event_pipeline.py",
         "src/domains/runtime/engine/direct_executor.py",
@@ -335,21 +296,14 @@ class TestCallSitesExplicit:
                 kws = {k.arg for k in node.keywords if k.arg}
                 assert "agent_result" in kws, \
                     f"{rel}:{node.lineno} 调用 {name} 未显式传 agent_result"
-        # 7 = 上列文件当前全部调用点（逐点已显式传参；历史注释里的 9 是迁移期的口径，
-        # 后续收编重复入口时调用点数已收敛，此处与实测同步，Issue #5407 复审 F1）。
         assert total == 7, f"应为 7 个调用点，实际 {total}"
 
 
 class TestUpstreamSeam:
-    """回帖/上下游读写必须经 `upstream_http.open_with_policy` 单一出口（可打桩出口守卫）。
-
-    Issue #5407 复审 F1：绕过该出口直连 `urllib.request.urlopen` 会让既有测试的
-    打桩点再次失效，且丢失平台卡 CA / 重定向策略。
-    """
 
     @pytest.mark.parametrize("module_path,fn_name", [
         ("src.domains.mgmt.user.repo_manager", "_github_req_with_headers"),
-        ("src.domains.runtime.vcs.api_client", None),  # VcsApiClient._do_request
+        ("src.domains.runtime.vcs.api_client", None),
     ])
     def test_call_paths_use_open_with_policy(self, module_path, fn_name):
         import importlib

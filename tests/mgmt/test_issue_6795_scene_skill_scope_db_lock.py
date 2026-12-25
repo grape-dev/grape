@@ -1,17 +1,3 @@
-"""Issue #6795：db_lock 超时类瞬时异常不再被 scene_skill_scope 误判为 scope 冲突。
-
-覆盖：
-  T1 判官 ``evaluate``：瞬时锁异常默认仍 fail-closed（deny）；显式
-     ``on_transient="allow"`` 时仅对瞬时锁异常放行（source=db_error）；
-     非瞬时异常传 ``on_transient="allow"`` 仍 deny（降级通道只留给锁超时）。
-  T2 派发入口 ``scene_targets._node_scope_check``：锁超时 → resolvable=True
-     （降级放行）；非瞬时异常 → resolvable=False；真实 user 技能 scope
-     冲突 → resolvable=False（fail-closed 不放松）。
-  T3 ``resolve_scene_targets``：锁超时下 valid_targets 不塌缩；非瞬时
-     异常下仍按 skill_unresolvable 归因。
-  T4 指标：``grape_scene_skill_scope_db_error_total{policy}`` deny/allow
-     均可计数并从 registry 读回。
-"""
 import os
 import sqlite3
 import sys
@@ -56,7 +42,6 @@ def _lock_timeout():
 
 
 class TestEvaluateTransient:
-    """T1：判官的瞬时异常分类与显式降级通道。"""
 
     def test_transient_default_still_deny(self, monkeypatch):
         from src.api.scene_skill_scope import evaluate, is_transient_db_error
@@ -111,7 +96,6 @@ class TestEvaluateTransient:
 
 
 class TestDispatchEntry:
-    """T2：派发入口 `_node_scope_check` 的锁超时降级与双 deny 分支。"""
 
     def test_lock_timeout_degrades_resolvable(self, monkeypatch):
         from src.api.scene_targets import _node_scope_check
@@ -155,7 +139,6 @@ class TestDispatchEntry:
 
 
 class TestValidTargetsDuringDbJitter:
-    """T3：锁超时下派发 valid_targets 不塌缩。"""
 
     def test_lock_timeout_valid_targets_kept(self, monkeypatch):
         from src.api.scene_targets import resolve_scene_targets
@@ -191,7 +174,6 @@ class TestValidTargetsDuringDbJitter:
 
 
 class TestDbErrorMetric:
-    """T4：db_error 计数器按生效策略计数并可读回。"""
 
     def test_counter_records_deny_and_allow(self, monkeypatch):
         from prometheus_client import CollectorRegistry

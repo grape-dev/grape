@@ -1,13 +1,3 @@
-"""Issue #4254: 内测资格判定（自注册用户 OAuth/PAT 场景内测提示）。
-
-覆盖 `check_beta_eligibility` 的判定分支与 `/api/auth/beta-eligibility` 路由：
-- 判据只看白名单是否命中，与建号来源无关（OAuth 建号但未命中白名单同样提示）；
-- login_whitelist 启用时按绑定身份命中；
-- login_whitelist 关闭时按 signup_whitelist 邮箱/域名命中；
-- 白名单为空 = 无管控（不提示）；
-- 查询异常不误提示；
-- /auth/profile 返回 created_by_oauth。
-"""
 import uuid
 
 import pytest
@@ -32,7 +22,6 @@ def _eligibility(monkeypatch, account, identities=None,
 
 
 def test_oauth_registered_user_not_whitelisted_prompts(monkeypatch):
-    """OAuth 建号但没命中白名单，同样要提示去申请内测（与建号来源无关）。"""
     r = _eligibility(monkeypatch, {"created_by_oauth": 1, "email": "a@b.com"},
                      identities=[{"provider": "gitcode", "external_login": "bob"}],
                      login_enabled=True, login_allowed=False)
@@ -153,7 +142,6 @@ def test_api_route_self_registered_prompts(monkeypatch):
 
 
 def test_api_route_oauth_user_without_whitelist_prompts(monkeypatch):
-    """线上实测口径：created_by_oauth=1 但未命中白名单的账号同样要提示。"""
     monkeypatch.setattr(signup_policy, "_is_login_whitelist_enabled", lambda: True)
     u, h = _auth_headers(created_by_oauth=1)
     try:
@@ -168,7 +156,6 @@ def test_api_route_oauth_user_without_whitelist_prompts(monkeypatch):
 
 
 def test_api_route_identity_read_error_no_prompt(monkeypatch):
-    """身份读异常 → 未知态，不得当成"无绑定未命中"误提示。"""
     monkeypatch.setattr(signup_policy, "_is_login_whitelist_enabled", lambda: True)
 
     import src.domains.mgmt.auth.grape_account_db as gadb
@@ -190,7 +177,6 @@ def test_api_route_identity_read_error_no_prompt(monkeypatch):
 
 
 def test_api_route_account_read_error_no_prompt(monkeypatch):
-    """账号读异常（读失败 ≠ 不存在）→ 直接按已具备资格处理，不误提示。"""
     import src.domains.mgmt.routes.auth as auth_routes
 
     def _boom(*args, **kwargs):
@@ -223,7 +209,6 @@ def test_profile_returns_created_by_oauth():
         soft_delete_account(u["id"])
 
 def test_api_credentials_blocked_for_non_whitelisted(monkeypatch):
-    """未命中白名单用户不得保存凭据（Issue #4254 第二阶段：硬阻断）。"""
     monkeypatch.setattr(signup_policy, "_is_login_whitelist_enabled", lambda: True)
     u, h = _auth_headers(created_by_oauth=0)
     try:
@@ -238,7 +223,6 @@ def test_api_credentials_blocked_for_non_whitelisted(monkeypatch):
 
 
 def test_api_credentials_allowed_for_whitelisted(monkeypatch):
-    """命中白名单用户不受门禁影响（门禁只挡未授权）。"""
     monkeypatch.setattr(signup_policy, "is_beta_whitelisted_user", lambda user: True)
     u, h = _auth_headers(created_by_oauth=1)
     try:
@@ -260,12 +244,6 @@ def _fake_request(path="/api/auth/callback/gitcode"):
 
 
 def test_oauth_bind_refused_before_any_db_write(monkeypatch):
-    """未命中白名单、且无续期/资格豁免的第三方身份不得建立绑定。
-
-    拒绝必须发生在任何绑定写入与 status=1 绑定查询之前；`_bind_whitelist_allows`
-    的续期/资格判定是只读查询，允许发生在闸内（见
-    tests/api/test_oauth_bind_whitelist_renewal.py）。
-    """
     from src.domains.mgmt.routes import grape_auth
     from src.domains.mgmt.auth import grape_account_db, signup_policy
 
@@ -288,7 +266,6 @@ def test_oauth_bind_refused_before_any_db_write(monkeypatch):
 
 
 def test_oauth_bind_allowed_passes_the_gate(monkeypatch):
-    """命中白名单的身份通过闸（后续 DB 行为由绑定流程自己负责）。"""
     from src.domains.mgmt.routes import grape_auth
     from src.domains.mgmt.auth import grape_account_db
 
@@ -306,5 +283,5 @@ def test_oauth_bind_allowed_passes_the_gate(monkeypatch):
             {"external_login": "alice", "external_name": "Alice"}, "tok", "", "user-uuid", popup=False,
         )
     except Exception:
-        pass  # 后续写入用假 user id 必然失败，只要证明闸已放行到 DB 层即可
+        pass
     assert reached.get("db") is True

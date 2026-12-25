@@ -1,4 +1,3 @@
-"""Issue #3928：注册/心跳上报后端能力，缺 CLI 立即不可用并告警；恢复自动放行。"""
 import asyncio
 import logging
 import uuid
@@ -115,7 +114,6 @@ def test_heartbeat_unavailable_degrades_then_ok_recovers():
 
 
 def test_reregister_payload_includes_uninstalled_engine_for_marking(monkeypatch):
-    """根因回归：CLI 丢失后 must 仍把 installed=false 条目发给服务端标记 unavailable。"""
     from src.domains.runtime.engine import agent as ra
 
     class _FakeClient:
@@ -145,7 +143,6 @@ def test_reregister_payload_includes_uninstalled_engine_for_marking(monkeypatch)
 
 
 def test_reregister_keeps_snapshot_when_scan_returns_only_uninstalled(monkeypatch):
-    """QA 复审 Optional：多引擎主机瞬时全 installed=false 不得把整机 runtime 摘除。"""
     from src.domains.runtime.engine import agent as ra
 
     class _FakeClient:
@@ -175,7 +172,6 @@ def test_reregister_keeps_snapshot_when_scan_returns_only_uninstalled(monkeypatc
 
 
 def test_reregister_still_reports_single_engine_cli_removed(monkeypatch):
-    """单引擎主机唯一 CLI 被移除仍需上报（17641 根因链路，不能当扫描抖动放过）。"""
     from src.domains.runtime.engine import agent as ra
 
     class _FakeClient:
@@ -203,12 +199,6 @@ def test_reregister_still_reports_single_engine_cli_removed(monkeypatch):
 
 
 def test_reregister_keeps_snapshot_when_rescan_returns_nothing(monkeypatch):
-    """Issue #471 S3 回归：重扫整体为空（扫描异常）时沿用快照，单引擎主机也不例外。
-
-    Issue #3928 把注册载荷改成「discovered 全量（含 installed=false）」，判空随之收敛为
-    「按已安装数」；若把「distinguish 扫描为空」与「扫描到了但 installed=false」混同，
-    单引擎主机一次扫描抖动就会被注册成空列表、清空在线态（17641 的撤销方向）。
-    """
     from src.domains.runtime.engine import agent as ra
 
     class _FakeClient:
@@ -232,7 +222,6 @@ def test_reregister_keeps_snapshot_when_rescan_returns_nothing(monkeypatch):
 
 
 def test_reregister_registers_empty_scan_when_snapshot_was_also_empty(monkeypatch):
-    """Issue #471 C1 回归：启动起就无引擎（快照也为空）→ 仍正常注册空列表。"""
     from src.domains.runtime.engine import agent as ra
 
     class _FakeClient:

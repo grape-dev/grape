@@ -1,12 +1,3 @@
-"""Issue #5418：queue=true 且目标引擎不可达时事件入持久队列并自动续投。
-
-覆盖验收标准：
-- queue=true + 无可用引擎 → 事件原地 status=queued，响应 queued_count>0 / queue_seq；
-- 显式 queue=false → 保持即时失败语义（不产生排队行；Issue #6586：未声明 queue 的直投改为排队）；
-- 队列行带 TTL / dedup_key / 退避时点，超过 TTL 过期清理并留痕；
-- 引擎恢复后 reconcile 自动续投并记录 queued → delivered 状态流转；
-- 续投仍不可达时回 queued 并退避，不提前写终态失败。
-"""
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -112,7 +103,6 @@ def test_queue_false_no_engine_still_fails(monkeypatch):
     result = a2ad.run_a2a_dispatch(
         REPO_KEY, seq, "qa", {"payload": {"issue_number": "5"}},
         runtime_id=0, issue_number="", queue_requested=False,
-        # Issue #6586：未声明 queue 的直投与 queue=true 同口径排队，显式 false 才即时失败。
         queue_explicit=True)
     assert result.get("status") == "failed", result
     row = _row(seq)

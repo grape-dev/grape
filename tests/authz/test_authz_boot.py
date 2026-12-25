@@ -1,4 +1,3 @@
-"""authz 内嵌 mgmt · 库结构与本地点判定冒烟。"""
 
 import pytest
 

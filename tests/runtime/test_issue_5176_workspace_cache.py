@@ -1,13 +1,3 @@
-"""Issue #5176：coding 会话 Maven 缓存落 workspace + 工作区前置 fail-closed。
-
-覆盖：
-- Maven 本地仓库/wrapper home 收敛到 ``<workdir>/.m2``（可写、跨命令复用）；
-- 保留任务已有 MAVEN_OPTS，去重 ``-Dmaven.repo.local``；
-- 已声明且可写的 MAVEN_USER_HOME 沿用，只读的改落 workspace；
-- 种子缓存幂等预热常用依赖（复制缺失项、跳过已存在、缺失种子不阻断）；
-- 非 Maven 项目零副作用；
-- dependency_check 在 gitdir/Maven 缓存不可写时前置显式失败并给降级指引。
-"""
 import os
 
 import pytest
@@ -82,7 +72,6 @@ class TestInjectMavenEnv:
         env = {"MAVEN_USER_HOME": declared}
         wce.inject_maven_workspace_env(env, str(work))
         ws_home = str(work / ".m2")
-        # 进程级 MAVEN_USER_HOME 必须改写为可写的工作区，否则 ./mvnw 仍写只读 /root/.m2/wrapper
         assert env["MAVEN_USER_HOME"] == ws_home
         assert env["GRAPE_MAVEN_USER_HOME"] == ws_home
         assert f"-Dmaven.repo.local={work / '.m2' / 'repository'}" in env["MAVEN_OPTS"]
@@ -115,7 +104,6 @@ class TestPreseed:
             (d / "artifact.jar").write_text("jar", encoding="utf-8")
 
     def _seed_home(self, root, rels):
-        # 真实布局：wrapper 发行版缓存位于 <MAVEN_USER_HOME>/wrapper，不在 repository/ 下
         for rel in rels:
             d = root / rel
             d.mkdir(parents=True)
@@ -132,7 +120,6 @@ class TestPreseed:
         assert out["seeded"] is True
         assert sorted(out["copied"]) == ["com/h2database/h2", "wrapper"]
         assert (work / ".m2" / "repository" / "com/h2database/h2" / "artifact.jar").is_file()
-        # wrapper 落在 <workdir>/.m2/wrapper（= MAVEN_USER_HOME/wrapper），而非 repository/wrapper
         assert (work / ".m2" / "wrapper" / "wrapper.jar").is_file()
         assert not (work / ".m2" / "repository" / "wrapper").exists()
 
@@ -231,7 +218,6 @@ class TestWorkspacePreflight:
             {"GRAPE_GIT_WORKSPACE_MISSING": "true"})
 
 class TestWorkspaceLocalGitdir:
-    """Issue #5176：worktree gitdir 主动迁入会话工作区（sandbox workspace-write 友好）。"""
 
     def _git(self, args, cwd):
         import subprocess
@@ -266,7 +252,6 @@ class TestWorkspaceLocalGitdir:
         assert repogit._gitdir_outside_worktree(wt, gitdir)
 
     def test_relocation_failure_fails_closed(self, tmp_path, monkeypatch):
-        # 先在开关关闭时建树，使 gitdir 位于会话工作区之外（真实触发迁移的形态）。
         repogit, wt = self._make_worktree(tmp_path, monkeypatch, "0")
         gitdir = repogit.resolve_gitdir(wt)
         assert repogit._gitdir_outside_worktree(wt, gitdir)
@@ -277,13 +262,10 @@ class TestWorkspaceLocalGitdir:
 
         status = repogit.ensure_worktree_git_writable("gitcode:owner/repo", wt)
 
-        # 迁移失败后原 gitdir 仍在工作区外，sandbox 仍拒绝写入 → 必须 fail-closed，
-        # 不得继续标 writable=True/mode=native 放行（QA Should-fix / AC1/AC4）。
         assert status["writable"] is False
         assert status["mode"] == "readonly"
         assert "relocation failed" in status["reason"]
         assert status["hint"]
-        # 原始 gitdir 未被切换（迁移失败保持原布局）
         assert repogit.resolve_gitdir(wt) == gitdir
 
         env = {}
@@ -292,7 +274,6 @@ class TestWorkspaceLocalGitdir:
              "issue_id": "5176", "worktree_dir": wt}, env, "base prompt")
         assert env["GRAPE_GIT_WRITABLE"] == "false"
         assert env["GRAPE_GIT_READONLY"] == "true"
-        # 交付型 agent 的前置检查据 GRAPE_GIT_WRITABLE=false 显式失败并给降级指引。
         with pytest.raises(DependencyError) as exc:
             validate_workspace_execution_env(
                 {"id": "t-5176", "agent_type": "coding"}, env)

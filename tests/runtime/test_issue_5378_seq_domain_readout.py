@@ -1,17 +1,3 @@
-"""Issue #5378：issues detail/pipeline 读数域 + 读数时点 + 跨域合并/mismatch。
-
-Seam（公开接口）：
-- `GET /api/issues/{owner}/{repo}/{number}`（issues_detail）
-- `GET /api/issues/{owner}/{repo}/{number}/pipeline`（issues_pipeline）
-
-行为约定：
-- live（events 表，如 158xxx）与 archive（event.json 档案，如 35xxx）并存时，
-  默认 auto 走跨域合并（segments 各自保留 `seq_source`，顶层 `seq_source=merged`），
-  不再 archive 短路覆盖 live；detail 与 pipeline 同口径。
-- 顶层/ pipeline 均带 `as_of`（读数时点）与 `latest_seq`（所读域最新序号）。
-- 显式 `seq_domain=archive` 且仍有 live 事件时输出 `seq_domain_mismatch`。
-- 复现 external-project#87：detail 单次读数即可看到 live coding 段 → 判定 Issue→Coding 已发生。
-"""
 import os
 import sys
 
@@ -117,7 +103,6 @@ def _insert_event(agent, status="completed"):
 
 
 def _seed_live_coding():
-    """live 域：vod 已流转到 coding（复现 Issue→Coding 已发生）。"""
     vod = _insert_event("vod", "completed")
     coding = _insert_event("coding", "completed")
     return vod, coding
@@ -161,10 +146,8 @@ class TestDetailReadout:
         assert p["live_latest_seq"] == coding
         assert p["archive_latest_seq"] == _ARCHIVE_LATEST
         assert p["as_of"]
-        # 复现 external-project#87：单一读数即可见 live coding 段。
         assert any(s["agent"] == "coding" and s["seq_source"] == "live"
                    for s in p["segments"])
-        # 顶层读数时点/域标注
         assert d["seq_source"] == "live"
         assert d["latest_seq"] == coding
         assert d["as_of"]
@@ -182,8 +165,6 @@ class TestDetailReadout:
         assert p["latest_seq"] == _ARCHIVE_LATEST
         assert p["live_latest_seq"] is None
         assert d["seq_domain_mismatch"] is False
-        # Issue #5378 复审：无 live 事件时顶层 seq_source 跟随实际读数域（archive），
-        # 不得出现 `seq_source=live` 却回落 archive 序号的语义矛盾。
         assert d["seq_source"] == "archive"
         assert d["latest_seq"] == _ARCHIVE_LATEST
 
@@ -224,7 +205,6 @@ class TestPipelineReadout:
         assert d["seq_domain_mismatch"] is False
 
     def test_explicit_archive_without_archive_does_not_fall_back_to_live(self, monkeypatch):
-        # Issue #5378 复审：所选域为空 ⇒ latest_seq=None，不得串用另一域序号。
         _seed_live_coding()
         monkeypatch.setattr("src.api.event_archive.load_event_json",
                             lambda rk, num: None)
@@ -249,7 +229,6 @@ class TestPipelineReadout:
 
 
 class TestVcsFallbackReadout:
-    """Issue #5378 复审：[HARD] VCS 兜底出口与主路径同口径。"""
 
     def _fallback(self, monkeypatch, archive):
         from src.domains.runtime.routes import issues as issues_mod

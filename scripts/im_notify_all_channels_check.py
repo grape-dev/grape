@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""全渠道通知自检：一条通知打到**所有已连接渠道**，逐渠道看是否送达 + 总耗时。
-
-用法（在 /root/grape-oss 下）：
-    .venv/bin/python scripts/im_notify_all_channels_check.py            # 只做前置检查
-    .venv/bin/python scripts/im_notify_all_channels_check.py --fire     # 真发一条并验收
-
-前置检查会列出：每个安装的 channel_type / status / p2p 绑定（没有 p2p 的渠道必然
-skipped_no_binding —— 先私聊该机器人一次，再跑本脚本）。
-"""
 import argparse
 import asyncio
 import os
@@ -61,7 +52,6 @@ async def fire(text: str) -> None:
                 "SELECT channel_type, status, last_error, created_at, updated_at "
                 "FROM grape_t_channel_outbound_card ORDER BY rowid DESC LIMIT 12").fetchall()
         for r in rows:
-            # 每轮覆盖：只 setdefault 会永远停在第一次看到的 pending 快照
             seen[r["channel_type"]] = dict(r)
         if all(v["status"] in ("sent", "failed", "expired") for v in seen.values()) and len(seen) >= 2:
             break

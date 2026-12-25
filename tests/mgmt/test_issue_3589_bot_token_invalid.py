@@ -1,11 +1,3 @@
-"""Issue #3589：仓库 bot 凭据失效可探测/可识别/可区分。
-
-覆盖 Spec 验收：
-- 失效记忆命中 → git-credential 4xx + BOT_TOKEN_INVALID（不再 200 + 死 token）
-- 未命中 → 低频只读探测 + TTL 缓存 + 非 401 失败退避
-- bot_token_status 三态 ok/invalid/unknown（git-credential 与 bot-token 查询端点）
-- VCS 客户端写操作 401 → 写入失效记忆
-"""
 import uuid
 
 import pytest
@@ -84,9 +76,6 @@ def _get_cred(client):
     return client.get(f"/api/repos/{OWNER}/{REPO}/git-credential")
 
 
-# ---------------------------------------------------------------------------
-# 失效记忆命中：直接 4xx，不再返回死凭据
-# ---------------------------------------------------------------------------
 
 def test_invalid_memory_returns_4xx(client):
     _seed(row_status="invalid")
@@ -107,9 +96,6 @@ def test_legacy_expired_memory_normalized_to_invalid(client):
     assert r.json()["detail"]["bot_token_status"] == "invalid"
 
 
-# ---------------------------------------------------------------------------
-# 未命中记忆：主动探测 + 失效写入 + TTL 缓存 / 退避
-# ---------------------------------------------------------------------------
 
 def test_probe_401_marks_invalid_memory(client, monkeypatch):
     _seed(row_status="")
@@ -163,12 +149,8 @@ def test_probe_non_401_backs_off_and_returns_unknown(client, monkeypatch):
     assert _stored_status() == "", "网络类失败不得写入失效记忆"
 
 
-# ---------------------------------------------------------------------------
-# bot-token 查询端点三态
-# ---------------------------------------------------------------------------
 
 def test_bot_token_endpoint_status_tristate():
-    # bot-token 查询端点属账户/平台管理面，仅接受 API Key（不接受 session token）
     app.dependency_overrides[get_current_user_or_api_key] = lambda: {
         "id": UID, "username": "st3589_user", "auth_type": "api_key",
         "agent_type": "vod", "user_id": 0, "repo_key": REPO_KEY,
@@ -190,9 +172,6 @@ def test_bot_token_endpoint_status_tristate():
         app.dependency_overrides.clear()
 
 
-# ---------------------------------------------------------------------------
-# VCS 客户端 401 统一拦截 → 失效记忆
-# ---------------------------------------------------------------------------
 
 def _stub_401(monkeypatch):
     from src.domains.runtime.vcs.api_client import VcsApiClient
@@ -213,7 +192,6 @@ def test_vcs_client_bot_token_write_401_records_invalid(monkeypatch):
 
 
 def test_vcs_client_user_token_401_does_not_mark_bot_invalid(monkeypatch):
-    """用户 token 流 401 不得误标有效 bot token（Spec 严重项回归）。"""
     _seed(row_status="")
     from src.domains.runtime.vcs import api_client as _ac
     _stub_401(monkeypatch)
@@ -231,7 +209,6 @@ def test_vcs_client_user_token_401_does_not_mark_bot_invalid(monkeypatch):
 
 
 def test_vcs_client_readonly_401_does_not_mark_bot_invalid(monkeypatch):
-    """只读 GET 401 不写失效记忆（Spec 仅要求写操作拦截）。"""
     _seed(row_status="")
     from src.domains.runtime.vcs import api_client as _ac
     _stub_401(monkeypatch)
@@ -242,7 +219,6 @@ def test_vcs_client_readonly_401_does_not_mark_bot_invalid(monkeypatch):
 
 
 def test_vcs_client_bot_token_valid_write_401_permission_not_marked(monkeypatch):
-    """写操作 401 但 token 在线验证有效 → 权限类 401，不误标失效。"""
     _seed(row_status="")
     from src.domains.runtime.vcs import api_client as _ac
     _stub_401(monkeypatch)
@@ -264,10 +240,8 @@ def test_vcs_client_non_401_does_not_record(monkeypatch):
 
 
 def test_verify_token_live_delegates_to_provider(monkeypatch):
-    """_verify_token_live 真实体：委托 provider.verify_token（不 stub 实现本身）。"""
     import src.domains.mgmt.repo_bot_status as _rbs
     from src.domains.mgmt.vcs import factory as token_resolver
-    # conftest 的 autouse stub 会把 seam 换掉；此处恢复真实体再验证委派。
     monkeypatch.setattr(_rbs, "_verify_token_live", _ORIG_VERIFY_LIVE)
     seen = {}
 
@@ -282,7 +256,6 @@ def test_verify_token_live_delegates_to_provider(monkeypatch):
 
 
 def test_verify_bot_token_401_distinguishes_revoked_from_permission(monkeypatch):
-    """_verify_bot_token_401 真实体：仅在线验证也 401 才判凭据失效。"""
     import src.domains.mgmt.repo_bot_status as _rbs
     from src.domains.runtime.vcs import api_client as _ac
 
@@ -301,7 +274,6 @@ def test_verify_bot_token_401_distinguishes_revoked_from_permission(monkeypatch)
 
 
 def test_note_auth_failure_dependencies_broken_never_raises(monkeypatch):
-    """QA F4：_note_auth_failure 的 except 分支只吞不冒——记录失效凭据失败 ≠ 本次 VCS 请求失败。"""
     from src.domains.runtime.vcs.api_client import VcsApiClient
 
     client = VcsApiClient.__new__(VcsApiClient)
@@ -314,5 +286,4 @@ def test_note_auth_failure_dependencies_broken_never_raises(monkeypatch):
         raise RuntimeError("mgmt db down")
 
     monkeypatch.setattr("src.kernel.repo_key.to_repo_key", _boom)
-    # 直接调（不触发真实请求）：任何依赖异常都不得从 _note_auth_failure 冒出
     client._note_auth_failure({"status_code": 401}, "POST")

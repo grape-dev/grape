@@ -1,17 +1,3 @@
-"""Issue #1731：本机 runtime 场景业务 API 基址探测与回退测试。
-
-背景：`GRAPE_SERVER_URL` 在本机 runtime 分支曾被直接解析为
-`http://127.0.0.1:{GRAPE_PORT}`，当 GRAPE_PORT 指向 runtime 网关（如 8083）
-而非业务 API（如 8081）时，issues / knowledge / repos 等业务端点全量 404。
-
-覆盖：
-- 业务端口显式配置（task_business_api_port / GRAPE_BUSINESS_PORT）
-- 本机 runtime + 非业务端口：探测通过则用业务端口，失败回退 server_base_url
-- 显式 task_business_api_url 校验后仍最高优先（Issue #3766 起不再免探测）
-- 远程 runtime 行为不变、单地址部署等价
-- 探测 health 优先 / `/api/issues/mine` 兜底 / 进程内缓存（Issue #6023 起默认链路不探 openapi）
-- resolve_task_server_env 审计日志（地址 + 来源，不含 token）
-"""
 import logging
 import os
 from unittest.mock import patch
@@ -76,14 +62,12 @@ class TestLocalRuntimeProbeAndFallback:
         return url, _probe
 
     def test_uses_explicit_business_port_when_probe_passes(self):
-        """本机 runtime 8083 + 业务 API 8081：探测通过 → 返回业务端口。"""
         url, probe = self._resolve(lambda u: u == "http://127.0.0.1:8081",
                                    business_port="8081", local_port="8083")
         assert url == "http://127.0.0.1:8081"
         probe.assert_called_once_with("http://127.0.0.1:8081")
 
     def test_falls_back_to_server_base_url_when_local_probe_fails(self):
-        """未配业务端口（GRAPE_PORT=8083 为 runtime）：本机候选探测失败 → 回退 server_base_url。"""
         url, probe = self._resolve(
             lambda u: u == "https://api.grape.example.com",
             business_port="", local_port="8083")
@@ -91,14 +75,12 @@ class TestLocalRuntimeProbeAndFallback:
         assert probe.call_count == 2
 
     def test_tail_returns_degraded_when_all_probes_fail(self):
-        """本机与 server_base_url 均不可用：返回空基址（degraded），不回退被拒候选。"""
         url, probe = self._resolve(lambda u: False,
                                    business_port="8081", local_port="8083")
         assert url == ""
         assert probe.call_count == 2
 
     def test_explicit_business_api_url_is_guarded_and_wins(self):
-        """Issue #3766：显式配置不再免检，通过业务 API 探测后仍最高优先。"""
         from src import prompt_builder
         prompt_builder._clear_business_probe_cache()
         with patch("src.domains.mgmt.user.db.get_business_api_url_explicit",
@@ -110,7 +92,6 @@ class TestLocalRuntimeProbeAndFallback:
         probe.assert_called_once_with("https://biz.explicit.example.com")
 
     def test_remote_runtime_business_base_is_guarded(self):
-        """Issue #3766：远程 runtime 同样校验业务 API，通过后保持原基址。"""
         from src import prompt_builder
         prompt_builder._clear_business_probe_cache()
         with patch("src.domains.mgmt.user.db.get_business_api_url_explicit", return_value=""), \
@@ -127,7 +108,6 @@ class TestLocalRuntimeProbeAndFallback:
         probe.assert_called_once_with("https://api.grape.example.com")
 
     def test_single_address_deployment_equivalent(self):
-        """单地址部署：业务基址与 runtime 基址取值等价改造前行为。"""
         from src import prompt_builder
         prompt_builder._clear_business_probe_cache()
         with patch("src.kernel.config.read_server_config", return_value={}), \
@@ -141,7 +121,6 @@ class TestLocalRuntimeProbeAndFallback:
 
 
     def test_local_runtime_single_address_uses_only_configured_address(self):
-        """本机 runtime + 单地址部署：本机候选探测失败时回退唯一配置地址。"""
         url, probe = self._resolve(
             lambda u: u == "https://grape.example.com",
             business_port="", local_port="8083",
@@ -150,7 +129,6 @@ class TestLocalRuntimeProbeAndFallback:
         assert probe.call_count == 2
 
     def test_unknown_locality_probes_local_before_gateway_fallback(self):
-        """locality 查询异常（未知）也先探测本机业务端口，不直接落 runtime 网关。"""
         from src import prompt_builder
         prompt_builder._clear_business_probe_cache()
         with patch("src.domains.mgmt.user.db.get_business_api_url_explicit", return_value=""), \
@@ -164,7 +142,6 @@ class TestLocalRuntimeProbeAndFallback:
 
 class TestAuditSourceAccuracy:
     def test_unreachable_candidates_do_not_claim_local_source(self):
-        """本机与 server_base_url 均探测失败：来源不得标成 local_business_port。"""
         from src import prompt_builder
         prompt_builder._clear_business_probe_cache()
         with patch("src.domains.mgmt.user.db.get_business_api_url_explicit", return_value=""), \
@@ -193,7 +170,6 @@ class TestAuditSourceAccuracy:
         assert source == "degraded"
 
     def test_exception_path_probes_local_before_gateway_fallback(self):
-        """求值异常时也不直接落 localhost:local_port，先探测本机业务端口。"""
         from src import prompt_builder
         prompt_builder._clear_business_probe_cache()
         with patch("src.domains.mgmt.user.db.get_business_api_url_explicit",
@@ -252,7 +228,6 @@ class TestBusinessApiProbe:
             prompt_builder._clear_business_probe_cache()
 
     def test_health_failure_falls_back_to_issues_probe(self):
-        """Issue #6023：默认链路移除 /openapi.json，health 失败直接探 /api/issues/mine。"""
         from src import prompt_builder
         prompt_builder._clear_business_probe_cache()
         try:
@@ -297,7 +272,6 @@ class TestBusinessApiProbe:
             assert prompt_builder._probe_openapi_family("http://127.0.0.1:8081", 0.2) is True
 
     def test_openapi_family_rejects_runtime_gateway(self):
-        """runtime 网关 openapi 含 `/api/runtime/issues/...`，不得误判为业务 API。"""
         from src import prompt_builder
         gateway_paths = {
             "/api/runtime/issues/takeover-context": {},
@@ -309,7 +283,6 @@ class TestBusinessApiProbe:
             assert prompt_builder._probe_openapi_family("http://127.0.0.1:8083", 0.2) is False
 
     def test_openapi_family_requires_business_prefix(self):
-        """仅前缀匹配业务路由；近似的非业务路径（如 `/api/issuesfoo`）不算业务 API。"""
         from src import prompt_builder
         with patch.object(prompt_builder, "_http_get_json",
                           return_value={"paths": {"/api/issuesfoo": {},
@@ -331,7 +304,6 @@ class TestTaskServerEnvAuditLog:
                 env = prompt_builder.resolve_task_server_env(7)
         assert env["GRAPE_SERVER_URL"] == "https://api.grape.example.com"
         assert env["RUNTIME_SERVER_URL"] == "https://worker.grape.example.com"
-        # Issue #1858：三面基址追加注入，原两项语义不变。
         assert env["GRAPE_VCS_BASE_URL"] == "https://api.grape.example.com"
         assert env["GRAPE_ISSUE_BASE_URL"] == "https://api.grape.example.com"
         assert env["GRAPE_A2A_BASE_URL"] == "https://worker.grape.example.com"
@@ -342,7 +314,6 @@ class TestTaskServerEnvAuditLog:
         assert "tk_" not in text
 
     def test_audit_log_redacts_userinfo_and_query(self, caplog):
-        """显式基址含 userinfo/query token 时，审计日志必须脱敏。"""
         from src import prompt_builder
         explicit = "https://user:secret@biz.example.com/api?token=tk_abc"
         with patch("src.domains.mgmt.user.db.get_business_api_url_explicit", return_value=explicit), \
@@ -359,7 +330,6 @@ class TestTaskServerEnvAuditLog:
         assert "https://biz.example.com/api" in text
 
     def test_redact_url_masks_schemeless_base(self):
-        """无 scheme 基址无法结构化脱敏，整体返回 ***，避免 userinfo/query 泄漏。"""
         from src import prompt_builder
         assert prompt_builder._redact_url(
             "user:secret@host/api?token=tk_abc") == "***"

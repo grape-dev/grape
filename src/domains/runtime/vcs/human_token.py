@@ -11,7 +11,7 @@ def user_token(repo_key: str, user: dict | None) -> str:
     try:
         from src.api.deps import get_user_token_for_repo
         return get_user_token_for_repo(repo_key, username, user_id=user_id) or ""
-    except Exception as e:  # noqa: BLE001 - 取凭据失败按「无凭据」处理
+    except Exception as e:
         log.warning(f"human_token: user token for {repo_key} failed: {e}")
         return ""
 
@@ -20,7 +20,7 @@ def bot_token(repo_key: str) -> str:
     try:
         from src.domains.mgmt.public import get_repo_token_for
         return get_repo_token_for(repo_key=repo_key) or ""
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"human_token: bot token for {repo_key} failed: {e}")
         return ""
 
@@ -30,7 +30,7 @@ def refresh_user_token(user: dict | None, provider: str) -> str:
     try:
         from src.kernel.auth_sdk.provider_link import refresh_token_for
         return refresh_token_for(str(user.get("id") or ""), provider or "gitcode") or ""
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"human_token: refresh {provider} token failed: {e}")
         return ""
 
@@ -51,7 +51,7 @@ def bot_identity_label(repo_key: str) -> str:
         _c = resolve_credential_detailed(repo_key, probe=False)
         if _c is not None and _c.ok and _c.token:
             return identity_label(_c.source)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.debug(f"human_token: bot source label for {repo_key} unavailable: {e}")
     return "bot_chain"
 

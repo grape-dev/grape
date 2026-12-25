@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5119：同 Issue 同阶段跨通道（issue_updated / a2a_event）在跑互斥与去重。
-
-覆盖验收：
-- event_active_guard 阶段守卫的跨通道原子抢占与陈旧守卫自愈；
-- issue_updated 持有守卫时 a2a 派发被 cross_channel_active 跳过并返回 existing_seq；
-- a2a 持有守卫时同阶段 issue_updated 的守卫抢占失败（其 INSERT OR IGNORE 去重键）；
-- 并发多线程抢守卫只有一路成功；
-- 并发 running 重叠巡检写 event_skipped 审计。
-"""
 import threading
 
 from src.kernel.session_manager import db, db_lock
@@ -71,7 +61,6 @@ class TestStageGuardUnit:
         with db_lock:
             db.cursor().execute("UPDATE events SET status='completed' WHERE seq=?", (seq,))
             db.commit()
-        # 旁路直接 SQL 终态未释放守卫 → 下一次抢占应自愈回收。
         ok, holder = claim_stage_guard(REPO_KEY, "#5", "issue")
         assert ok is True, holder
 
@@ -115,8 +104,6 @@ class TestCrossChannelDispatch(A2AGuardTestBase):
         assert any(r[0].startswith("cross_channel_active") for r in self._skips_for())
 
     def test_a2a_holder_blocks_issue_updated_claim(self):
-        # 直接走 a2a 原子落库入口，避免 HTTP 派发在测试环境因引擎缺失被置 failed
-        # 后释放守卫，从而精确验证「a2a 持有守卫 → issue_updated 抢占失败」。
         from src.api.a2a_dispatch_guard import append_guarded_a2a_event
         from src.domains.runtime.event_store import (
             claim_event_guard, get_event_guard_holder)
@@ -130,7 +117,6 @@ class TestCrossChannelDispatch(A2AGuardTestBase):
         holder = get_event_guard_holder(REPO_KEY, "#5", "issue")
         assert holder["seq"] == a2a_seq
         assert holder["event_type"] == "a2a_event"
-        # issue_updated 落库侧所用的原子抢占必须失败 = 被 dedup skip。
         assert claim_event_guard(REPO_KEY, "#5", "issue") is False
 
     def test_concurrent_claims_single_winner(self):
@@ -172,7 +158,6 @@ class TestConcurrentRunningOverlapAudit(A2AGuardTestBase):
                 "AND event_type='dispatch_overlap' "
                 "AND reason='concurrent_running_overlap'", (REPO_KEY, "#5")).fetchone()
         assert row[0] >= 1, "并发 running 重叠必须落审计"
-        # 同窗口重复扫描不重复刷审计
         detect_concurrent_running_overlaps()
         with db_lock:
             row2 = db.cursor().execute(
@@ -181,8 +166,6 @@ class TestConcurrentRunningOverlapAudit(A2AGuardTestBase):
         assert row2[0] == row[0]
 
     def test_multiple_overlap_groups_all_audited(self):
-        # QA 复现缺陷：复用同一 cursor 跑组内计数会覆盖外层 GROUP BY 结果集，
-        # 多重叠组只审计首个。这里造 2 个重叠组，要求两组都落 event_skipped。
         from src.domains.runtime.event_store import append_event
         from src.domains.runtime.event_store import detect_concurrent_running_overlaps
 
@@ -227,7 +210,6 @@ class TestCrossChannelQueueAndForceOverride(A2AGuardTestBase):
         return seq
 
     def test_force_override_claims_or_records_exemption(self):
-        # P1：force=true 抢不到阶段守卫时必须显式落豁免审计，不得静默重叠。
         from src.api.a2a_dispatch_guard import (
             claim_stage_guard_or_record_override)
         holder_seq = self._seed_running_issue_updated()
@@ -241,9 +223,6 @@ class TestCrossChannelQueueAndForceOverride(A2AGuardTestBase):
         assert row[0] >= 1, "force 越过阶段守卫必须留豁免审计"
 
     def test_force_endpoint_dispatches_overlap_with_exemption_audit(self):
-        # P1 设计豁免（endpoint 级）：force=true 是显式人工越权，抢不到守卫时
-        # 不得静默拒绝，仍落第二条 running 事件；但必须留 force_stage_guard_override
-        # 审计，保证重叠可追溯。
         client = self._setup()
         holder_seq = self._seed_running_issue_updated()
         resp = client.post("/api/a2a", json={
@@ -262,7 +241,6 @@ class TestCrossChannelQueueAndForceOverride(A2AGuardTestBase):
         assert row[0] >= 1, "endpoint force 越过阶段守卫必须留豁免审计"
 
     def test_queue_true_enqueues_behind_cross_channel_holder(self):
-        # P2：显式 queue=true 时跨通道冲突应落 queued 行而非 409 硬拒。
         client = self._setup()
         holder_seq = self._seed_running_issue_updated()
         resp = client.post("/api/a2a", json={
@@ -291,7 +269,6 @@ class TestQueueDrainStageGuard(A2AGuardTestBase):
 
     def test_drain_keeps_queued_until_holder_terminal_and_dispatches_once(
             self, monkeypatch):
-        # P3：issue_updated 在跑时 drain 不得补派；前序终态后只补派一次。
         from src.domains.runtime.event_store import append_event, append_queued_a2a_event
         from src.domains.runtime.event_store import (
             claim_event_guard, update_event_guard_seq)

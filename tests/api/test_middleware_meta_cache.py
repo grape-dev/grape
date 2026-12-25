@@ -1,15 +1,3 @@
-# -*- coding: utf-8 -*-
-"""中间件 meta URL 缓存回归（压测下 UI 卡顿）。
-
-背景：`request_id_and_log_middleware` 对每个带登录态的请求同步查 2~3 次 meta
-（webhook_url / server_base_url），这些同步查询跑在事件循环上并共用进程级
-db_lock，压测时把整个进程串行化（实测 8 并发带 token 的 /api/health 8.2s）。
-
-契约：
-1. 缓存有效期内（默认 60s）只读一次库；
-2. 超过 TTL 才重新读库；
-3. TTL 可通过 GRAPE_META_URL_CACHE_TTL_S 覆盖。
-"""
 import asyncio
 import importlib
 
@@ -47,7 +35,7 @@ def test_cached_meta_urls_hit_db_once_within_ttl(monkeypatch):
 
 
 def test_cache_expires_after_ttl(monkeypatch):
-    mw = _load_middleware(monkeypatch, ttl="0.01")  # 10ms
+    mw = _load_middleware(monkeypatch, ttl="0.01")
     calls = []
 
     def _fake_read():
@@ -85,7 +73,6 @@ def test_reset_forces_reread(monkeypatch):
 
 
 def test_middleware_has_no_sync_meta_lookup_in_hot_path():
-    """静态守护：自愈探测不得再直接调用同步 get_meta_value。"""
     import inspect
 
     import src.api.middleware as mw

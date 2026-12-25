@@ -1,30 +1,3 @@
-"""Issue #4439：`grape git-repo pulls create/update` 的 PR body 与入参逐字节一致。
-
-缺陷：`create_pull` / `update_pull` 对非空 body 无条件追加
-`<!-- grape-auto-comment -->`（Issue #372 §30 旧行为），导致：
-- 建 PR 返回的 `description` 末尾带标记，与调用方传入 body 不一致；
-- `pulls update` 回写不含标记的 body 时又被补一次，多轮 update 反复补写，
-  回读永远带标记、逐轮累积。
-
-修复（与 Spec 一致）：删除 pulls create/update 两处写侧注入，令写入
-body == 入参 body；保留 `src/kernel/outbound_ledger.py` 的
-`strip_marker` / `content_hash_md5` 作为存量带标记正文的对账兼容。
-issues 写面（create_issue/update_issue）与评论写面
-（create_issue_comment/create_pull_comment）不在本 Issue 范围
-（#4331/#3598、#4289/#4060 独立跟踪），行为保持不变。
-
-Seams（公开接口，一 seam 一测试）：
-- S1 create_pull（POST /pulls）：转发上游的 body 与入参逐字节一致；
-  重复语义——含标记字面量的入参原样透传（不追加、不剥离、不改写）。
-- S2 update_pull（PATCH /pulls/{n}）：同口径；多轮回写不累积。
-- S3 CLI 路径（/api/git-repo 网关端点）：POST/PATCH body 逐字节一致
-  （Agent 实际调用面）。
-- S4 对账兼容：outbound_ledger 对「存量带标记正文」的指纹剥离口径不回归
-  ——content_hash_md5(带标记正文) == content_hash_md5(纯原文)，
-  存量 PR（含历史标记）回声判定不受本改动影响。
-- S5 范围边界：issues 写面（create_issue/update_issue）仍按原口径追加标记
-  （越界不动作的守护断言，防止本 PR 顺手改掉同族写点）。
-"""
 
 import sys
 import threading
@@ -32,8 +5,6 @@ from unittest.mock import patch
 
 import pytest
 
-# 测试隔离（与 test_issue_453_outbound_ledger.py 同款 mock 方案）：每测试独立
-# 内存库，防混跑时 reload(session_manager) 重绑全局 db 单例造成写读分裂。
 
 
 class _DbProxy:
@@ -64,7 +35,6 @@ _PATCH_DB_MODULES = (
 
 @pytest.fixture(autouse=True)
 def _mock_db(monkeypatch):
-    """每测试独立内存库：建表走真实 init_database（内部函数级 import 取到 mock）。"""
     import sqlite3
     import src.kernel.session_manager as _sm
     import src.api.db_setup as _dbs
@@ -131,12 +101,10 @@ def _clean():
 
 
 def _passthrough_translate(provider, resource, op, neutral, ctx=None):
-    """中性字典原样透传（空值过滤对齐网关语义），便于断言转发上游的 body 逐字一致。"""
     return {k: v for k, v in (neutral or {}).items() if v != ""}
 
 
 class _VcsRecorder:
-    """mock _vcs_req：记录每次调用的 (method, url, token, payload)。"""
 
     def __init__(self, resp=None):
         self.calls = []
@@ -148,7 +116,6 @@ class _VcsRecorder:
 
 
 def _create_pull_with_body(body_text, number=40):
-    """调 create_pull，返回 recorder（含全部上游调用）。"""
     _pb = gra.PRCreateBody()
     _pb.title = "feat: #4439"
     _pb.head = "feat/issue-4439"
@@ -163,7 +130,6 @@ def _create_pull_with_body(body_text, number=40):
 
 
 def _update_pull_with_body(body_text, number=21):
-    """调 update_pull 回填 body，返回 recorder。"""
     _pu = gra.PRUpdateBody(body=body_text)
     rec = _VcsRecorder(resp={"number": number, "title": "t"})
     with patch.object(gra, "_vcs_req", side_effect=rec), \
@@ -173,12 +139,8 @@ def _update_pull_with_body(body_text, number=21):
     return rec
 
 
-# ===========================================================================
-# S1: create_pull（POST /pulls）——建 PR 转发上游的 body 逐字等于入参
-# ===========================================================================
 
 def test_create_pull_body_verbatim_no_marker():
-    """S1-AC1：POST 转发上游的 body 与入参逐字节一致（无标记追加）。"""
     _clean()
     orig = "## Summary\n\n修复 PR body 漂移。\n\n## Evidence\n- Before: 带标记\n- After: 一致"
     rec = _create_pull_with_body(orig)
@@ -190,11 +152,6 @@ def test_create_pull_body_verbatim_no_marker():
 
 
 def test_create_pull_body_with_marker_literal_passthrough():
-    """S1-AC2：入参 body 本身含标记字面量 → 原样透传，不追加第二个标记。
-
-    防假通过：旧实现的 `not in _body` 守卫会让「入参已含标记」的用例静默
-    通过（守卫只防重复，不防改写）——本用例钉死透传语义。
-    """
     _clean()
     orig = f"正文开头\n{_MARKER}\n正文结尾"
     rec = _create_pull_with_body(orig, number=41)
@@ -203,12 +160,8 @@ def test_create_pull_body_with_marker_literal_passthrough():
     assert sent.count(_MARKER) == 1, "不得追加第二个标记"
 
 
-# ===========================================================================
-# S2: update_pull（PATCH /pulls/{n}）——回填后转发上游的 body 逐字等于入参
-# ===========================================================================
 
 def test_update_pull_body_verbatim_no_marker():
-    """S2-AC1：PATCH 转发上游的 body 与入参逐字节一致（无标记、无累积）。"""
     _clean()
     orig = "PR 原始描述\n\nMerge Danger: low"
     rec = _update_pull_with_body(orig)
@@ -220,16 +173,10 @@ def test_update_pull_body_verbatim_no_marker():
 
 
 def test_update_pull_repeated_backfill_no_accumulation():
-    """S2-AC2：多轮 update 回写不累积——回取值（纯原文）再回填，逐次逐字节一致。
-
-    复现原症状：旧实现对回写的不含标记 body 每次都补一个标记，
-    多轮写操作反复补写（长度逐轮 +28）。
-    """
     _clean()
     orig = "PR 原始描述"
     rec1 = _update_pull_with_body(orig)
     sent1 = [c for c in rec1.calls if c["method"] == "PATCH"][-1]["body"]["body"]
-    # 模拟回取：迁移后回读值即写入的纯原文 → Agent 把回取值再回填
     readback = sent1
     rec2 = _update_pull_with_body(readback)
     sent2 = [c for c in rec2.calls if c["method"] == "PATCH"][-1]["body"]["body"]
@@ -239,9 +186,6 @@ def test_update_pull_repeated_backfill_no_accumulation():
     assert len(sent3) == len(orig), "多轮回填不得变长（28 字符标记逐轮累积即回归）"
 
 
-# ===========================================================================
-# S3: CLI 路径（/api/git-repo 网关端点）——Agent 实际调用面逐字节一致
-# ===========================================================================
 
 @pytest.fixture
 def cli_client(monkeypatch):
@@ -260,7 +204,6 @@ def cli_client(monkeypatch):
 
 
 def test_cli_create_pull_body_verbatim(cli_client, monkeypatch):
-    """S3a：CLI POST /pulls 转发上游的 body 与入参逐字节一致。"""
     recorded = []
 
     def _fake_req(method, url, token="", body=None):
@@ -279,7 +222,6 @@ def test_cli_create_pull_body_verbatim(cli_client, monkeypatch):
 
 
 def test_cli_update_pull_body_verbatim(cli_client, monkeypatch):
-    """S3b：CLI PATCH /pulls/{n} 转发上游的 body 与入参逐字节一致（多轮不累积）。"""
     recorded = []
 
     def _fake_req(method, url, token="", body=None):
@@ -296,36 +238,19 @@ def test_cli_update_pull_body_verbatim(cli_client, monkeypatch):
         assert sent == orig, f"第 {i + 1} 轮回填后 body 漂移：{sent!r}"
 
 
-# ===========================================================================
-# S4: 对账兼容——outbound_ledger 对存量带标记正文的剥离口径不回归
-# ===========================================================================
 
 def test_outbound_ledger_strip_marker_keeps_legacy_reconciliation():
-    """S4：存量带标记正文（#372 §30 时期写入的 PR body）在指纹计算中仍被正确剥离。
-
-    content_hash_md5(带标记存量正文) == content_hash_md5(纯原文)——
-    存量 PR 编辑回声的编号+指纹双命中判定不受本改动影响。
-    """
     plain = "存量 PR 正文"
     legacy = f"存量 PR 正文\n{_MARKER}"
     assert ol.strip_marker(legacy) == plain, "strip_marker 须剥离标记与残留换行"
     assert ol.content_hash_md5(legacy) == ol.content_hash_md5(plain), \
         "存量带标记正文与新写入纯原文必须算出同一指纹（对账两侧同构）"
-    # 纯原文（迁移后写入形态）剥离后仍是自身：读侧回流 GitCode 净化形态同构
     assert ol.strip_marker(plain) == plain
     assert ol.content_hash_md5(plain) == ol.content_hash_md5(plain)
 
 
-# ===========================================================================
-# S5: 范围边界——issues 写面行为不变（防止顺手改掉同族写点）
-# ===========================================================================
 
 def test_issues_write_points_keep_current_contract():
-    """S5：create_issue / update_issue 仍按当前口径追加标记（#4331/#3598 独立跟踪）。
-
-    本 Issue 仅覆盖 pulls create/update 的 body 一致性；issues 写面的标记
-    行为属同族不同写入面，不在本次改动范围——用 inspect 守卫防止越界修改。
-    """
     import inspect
     for fn_name, fn in [("create_issue", gra.create_issue),
                         ("update_issue", gra.update_issue)]:
@@ -334,7 +259,6 @@ def test_issues_write_points_keep_current_contract():
             f"{fn_name} 不在 #4439 范围（issues 写面由 #4331/#3598 跟踪），"
             f"不得顺手移除其标记行为"
         )
-    # 评论写点同样不在范围（#4289/#4060 跟踪）
     assert _MARKER in inspect.getsource(gra.create_pull_comment), (
         "create_pull_comment 评论写点不在 #4439 范围（#4289/#4060 跟踪），不得顺手移除"
     )

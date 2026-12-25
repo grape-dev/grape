@@ -1,12 +1,3 @@
-"""Issue #4412：静默停摆可观测性与恢复（阻塞分类 / 三分进展 / stalled / 通知留痕 / 重试）。
-
-验收对齐 Spec（评论 203857745）：
-- 阻塞类错误（401/403/缺配置）分类为结构化 blocked_reason，含修复指引；
-- 三分进展（设备健康 / 日志连接 / 有效进展）+ 阶段链 + 最后有效进展 + 心跳；
-- stalled 只按有效进展信号判定，长耗时工具命令阈值放大（不误判长计算）；
-- 时间线留痕与多级通知幂等；retry_preview 保留 Issue/PR/输入/历史 attempt，
-  幂等键同轮稳定。
-"""
 import json
 import os
 import sys
@@ -102,7 +93,6 @@ def _task_errors(tid):
         return []
 
 
-# ── 阻塞分类 ──────────────────────────────────────────────────
 
 class TestBlockedClassification:
     def test_credential_401(self):
@@ -133,7 +123,6 @@ class TestBlockedClassification:
         assert so.classify_blocking_error("fixes #401 but build failed on tests") is None
 
     def test_bare_number_counts_not_blocking(self):
-        # QA #4412 第二轮：裸数字 401/403 不得判 blocked（瞬时构建/测试失败误判）。
         assert so.classify_blocking_error("401 tests failed") is None
         assert so.classify_blocking_error("pytest: 403 files failed") is None
 
@@ -155,7 +144,6 @@ class TestBlockedClassification:
         assert "任务已阻塞" in text and "修复指引" in text and "重新绑定" in text
 
 
-# ── 三分进展 / 阶段链 ─────────────────────────────────────────
 
 class TestProgressSnapshot:
     def _task(self, **kw):
@@ -187,11 +175,9 @@ class TestProgressSnapshot:
         snap = so.compute_progress_snapshot(self._task(), [])
         assert snap["effective_progress"]["count"] == 0
         assert snap["effective_silent_sec"] >= 890
-        # QA #4412 第二轮：无消息流证据不得冒充「日志通道已连接」。
         assert snap["log_connected"] is False
 
     def test_blocked_phase_chain_has_no_active(self):
-        # QA #4412 第二轮：blocked 是终态，阶段链不得固定停在 queued active。
         t = self._task(status="blocked", started_at=_iso_ago(900))
         snap = so.compute_progress_snapshot(t, [])
         phases = {p["phase"]: p["status"] for p in snap["phase_chain"]}
@@ -200,7 +186,6 @@ class TestProgressSnapshot:
         assert phases[so.PHASE_PICKED] == "completed"
 
     def test_stall_reason_distinguishes_signal_source(self):
-        # 仅日志连接（设备心跳未知/不健康）→ log_without_progress，不再恒 heartbeat。
         snap = {"status": "running", "effective_silent_sec": 900,
                 "device_health": {"known": True, "healthy": 0},
                 "log_connected": True,
@@ -209,7 +194,6 @@ class TestProgressSnapshot:
         assert r["stalled"] is True and r["reason"] == so.STALL_REASON_LOG_ONLY
 
 
-# ── stalled 判定 ─────────────────────────────────────────────
 
 class TestStalled:
     def _snap(self, silent, status="running", healthy=True, connected=True,
@@ -233,13 +217,11 @@ class TestStalled:
     def test_long_running_tool_extends_threshold(self):
         base = 600.0
         assert so.effective_threshold(self._snap(900, long_running=True), base) == base * 4.0
-        # 900s 在放大阈值（2400s）内 → 不误判长计算
         assert so.evaluate_stall(self._snap(900, long_running=True),
                                  threshold_sec=so.effective_threshold(
                                      self._snap(900, long_running=True), base))["stalled"] is False
 
 
-# ── 配置链 ───────────────────────────────────────────────────
 
 class TestConfig:
     def test_default(self):
@@ -265,7 +247,6 @@ class TestConfig:
         assert so.stall_observe_enabled(cfg={}) is False
 
 
-# ── 阻塞收口 / 时间线与通知 ──────────────────────────────────
 
 class TestBlockedHandling:
     def test_handle_writes_diagnostic_and_timeline(self, monkeypatch):
@@ -284,14 +265,12 @@ class TestBlockedHandling:
         errs = _task_errors(tid)
         assert any(e.get("error_code") == "BLOCKED_CREDENTIAL" for e in errs if isinstance(e, dict))
         assert [c[0] for c in calls] == ["timeline", "notify"]
-        # 幂等：第二次不再写诊断/重复留痕
         calls.clear()
         so.maybe_handle_blocked_failure(tid, {"id": tid, "repo_key": RK,
                                                "issue_id": "#4412"}, "401 Unauthorized", -1)
         errs2 = _task_errors(tid)
         assert sum(1 for e in errs2 if isinstance(e, dict)
                    and e.get("error_code") == "BLOCKED_CREDENTIAL") == 1
-        # QA #4412 第二轮：诊断已存在时不得重复留痕/通知（幂等自洽）。
         assert calls == []
 
     def test_extract_blocked_reason_from_errors(self):
@@ -301,7 +280,6 @@ class TestBlockedHandling:
         assert ps.extract_blocked_reason("not-json") == {}
 
 
-# ── stalled 巡检（观测不改派 + 同一停滞期幂等） ───────────────
 
 class TestStallSweep:
     def test_detects_and_is_idempotent(self, monkeypatch):
@@ -319,17 +297,12 @@ class TestStallSweep:
         codes = [e.get("error_code") for e in _task_errors(tid) if isinstance(e, dict)]
         assert "STALL_DETECTED" in codes
         assert len(notified) == 1
-        # QA #4412 第二轮：running 任务未失败，时间线 status 用 running（非终态），
-        # 不得计入失败节点/红卡统计。
         stalled_rows = _timeline_events(so.EVENT_TYPE_STALLED)
         assert stalled_rows and all(r[0] == "running" for r in stalled_rows)
-        # 同一停滞期（last_effective_at 未变）不重复留痕/通知
         assert so.sweep_stall_observability(now_epoch=time.time()) == 0
         assert len(notified) == 1
 
     def test_blocked_error_stream_observed_while_running(self, monkeypatch):
-        # QA #4412 第二轮 Spec 兜底：running 任务错误流出现 401 → ≤一个巡检周期
-        # 内留痕/通知一次（只观测，不改派、不写终态）。
         tid, seq = "t_i4412_blkhint", SEQ_BASE + 13
         _seed_task(tid, seq, started_secs_ago=90)
         _seed_message(tid, 1, 30, mtype="error", content="git push: HTTP 401 Unauthorized")
@@ -337,19 +310,17 @@ class TestStallSweep:
         notified = []
         monkeypatch.setattr(so, "dispatch_observability_notification",
                             lambda **kw: notified.append(kw) or {})
-        assert so.sweep_stall_observability(now_epoch=time.time()) == 0  # 非 stalled
+        assert so.sweep_stall_observability(now_epoch=time.time()) == 0
         rows = _timeline_events(so.EVENT_TYPE_BLOCKED)
         assert rows and all(r[0] == "running" for r in rows)
         assert len(notified) == 1
         with db_lock:
             st = db.cursor().execute(
                 "SELECT status FROM agent_tasks WHERE id=?", (tid,)).fetchone()
-        assert st and st[0] == "running"  # 不写终态
-        # 同一错误消息时间戳不重复留痕/通知
+        assert st and st[0] == "running"
         so.sweep_stall_observability(now_epoch=time.time())
         assert len(notified) == 1
         assert len(_timeline_events(so.EVENT_TYPE_BLOCKED)) == 1
-        # QA 复评判断项：同一轮内新增不同时间戳的同类错误不重复告警（无通知风暴）
         _seed_message(tid, 2, 5, mtype="error",
                       content="git push retry: HTTP 401 Unauthorized")
         so.sweep_stall_observability(now_epoch=time.time())
@@ -375,7 +346,6 @@ class TestStallSweep:
         assert so.sweep_stall_observability(now_epoch=time.time()) == 0
 
 
-# ── 重试预览 / 幂等 ──────────────────────────────────────────
 
 class TestRetryPreview:
     def test_preview_preserves_and_redos(self):
@@ -397,8 +367,6 @@ class TestRetryPreview:
         assert so.retry_idempotency_key(t) != so.retry_idempotency_key(t2)
 
     def test_preview_from_prior_task_preserves_history(self):
-        # QA #4412 第二轮：重派重建新任务后，预览必须基于被取代的旧任务生成
-        # ——historical_attempts 不归零、redo.task_id 指向新任务。
         prior = {"id": "t_old", "issue_id": "#4412", "event_seq": 10, "attempts": 3,
                  "prompt": "do work", "status": "failed", "cwd": "/tmp/ws",
                  "pr_number": "88", "started_at": "2026-01-01T00:00:00+00:00"}
@@ -408,14 +376,12 @@ class TestRetryPreview:
         assert p["redo"]["task_id"] == "t_new"
         assert p["idempotency_key"] == so.retry_idempotency_key(prior)
 
-# ── 阻塞终态（fail_task 落 blocked） ─────────────────────────
 
 class TestBlockedTerminal:
     def test_fail_task_blocked_for_401(self, monkeypatch):
         from src.domains.runtime.engine import service
         tid, seq = "t_i4412_blocked_term", SEQ_BASE + 20
         _seed_task(tid, seq, status="running", started_secs_ago=30)
-        # 观测派发在单测里不需要真正发通知（避免依赖 IM 绑定）
         monkeypatch.setattr(so, "maybe_handle_blocked_failure", lambda *a, **k: None)
         service.fail_task(tid, "git clone failed: 401 Unauthorized", exit_code=-1)
         with db_lock:
@@ -435,8 +401,6 @@ class TestBlockedTerminal:
         assert row and row[0] == "failed"
 
     def test_complete_task_cannot_override_blocked(self):
-        # QA #4412 第二轮 Spec-P1：迟到成功上报（含结构化产出）不得把 blocked
-        # 终态改写回 completed——违反「迟到上报不改写终态」。
         from src.domains.runtime.engine import service
         tid, seq = "t_i4412_blk_late", SEQ_BASE + 22
         structured = json.dumps({"actions": ["done"], "conclusion": "ok"})
@@ -447,7 +411,6 @@ class TestBlockedTerminal:
                 "SELECT status FROM agent_tasks WHERE id=?", (tid,)).fetchone()
         assert row and row[0] == "blocked"
 
-# ── 流水线视图可观测性 ────────────────────────────────────────
 
 class TestPipelineObservability:
     def test_blocked_reason_visible_in_pipeline(self):
@@ -466,8 +429,6 @@ class TestPipelineObservability:
         assert ps.derive_review_status("coding", "blocked") == "blocked"
 
     def test_attach_observability_marks_review_status_blocked(self):
-        # QA #4412 第二轮：issue.status 不扩散 blocked 枚举，review_status=blocked
-        # 由 attach_observability 叠加（三视图：pipeline / 详情内嵌 pipeline / 仓库级）。
         tid, seq = "t_i4412_pipe2", SEQ_BASE + 31
         _seed_task(tid, seq, status="blocked", started_secs_ago=120,
                    errors=[{"error_code": "BLOCKED_PERMISSION", "blocked": True,
@@ -489,4 +450,4 @@ class TestPipelineObservability:
                                               "error_code": "BLOCKED_CONFIG"}}])
         target = {"review_status": "cancelled"}
         ps.attach_observability(target, [RK], [{"seq": seq}])
-        assert target["review_status"] == "cancelled"  # 已终态不改写
+        assert target["review_status"] == "cancelled"

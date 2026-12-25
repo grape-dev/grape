@@ -1,13 +1,3 @@
-"""沙箱平台解耦契约测试套（Issue #5124 桶1）。
-
-L0 层：纯文件/纯内存，CI 恒跑、零环境依赖、恒不许 skip。
-覆盖 MANIFEST 必填字段/值域校验（test_L0_manifest.py）与判定形态防回潮
-（test_L0_no_scatter.py）。
-
-对象集按 pkgutil 自动发现 backends/*.py 的 ADAPTER+PROVIDER，直接遍历模块而非
-``_build_registries()``——后者按 GRAPESANDBOX_DISABLED_PLATFORMS 过滤 devbox，
-会让「下架平台的 MANIFEST」逃过守卫。
-"""
 from __future__ import annotations
 
 import os

@@ -1,15 +1,3 @@
-"""Mgmt 进程内部端点——P2 起改为**只读白名单 + 补偿应用端点**。
-
-历史：2026-11 架构收敛期 mgmt 完全关闭业务型 `/internal/*`，导致 runtime 侧
-`get_service("mgmt")` 的 webhook-config / bot-config 等调用 42 次 404（被 catch 后降级为空
-token）。三库独立化方案 §D5 修订：mgmt 开放**只读白名单**内部端点，字段与作用域受控。
-
-本文件只导出两个 router：
-  · `readonly_router`：GET 白名单（不含任何写操作；仓库作用域 + 字段白名单）
-  · `xwrite_router`：POST `/internal/xwrite/apply`（N13 补偿应用，幂等键必填，action 白名单）
-
-`attach_internal_routes("mgmt")` 只 include 这两个 router；原全量 `router` 已废弃。
-"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
@@ -20,12 +8,6 @@ from src.kernel.gsb.provider import get_local_service as _get_local
 
 
 def _mgmt_local():
-    """P2 新端点显式走 Local：服务端永远不 HTTP 回环调用自己（provider 可能被其它
-    进程的路由配置成 remote，不能用来判定"本进程实现"）。
-
-    走 kernel 的 ``get_local_service``（强制 Local、忽略 GRAPE_PROVIDER_MODE 与路由表），
-    不再直接 import ``contracts.local.mgmt_local``：跨域实现路径只经 kernel provider
-    这一个入口取，contracts 的 Local/Remote 仍是唯一实现。"""
     return _get_local("mgmt")
 
 router = APIRouter(prefix="/internal", tags=["internal-mgmt"], include_in_schema=False)
@@ -37,101 +19,80 @@ xwrite_router = APIRouter(prefix="/internal", tags=["internal-mgmt-xwrite"],
                           include_in_schema=False)
 
 
-# ---------- 只读白名单 ----------
 
 @readonly_router.post("/authz/check", operation_id="mgmt_authz_check")
 async def authz_check(body: dict) -> dict:
-    """A11：非 mgmt 进程经 GSB 调用的授权判定入口（本进程内 facade）。"""
     return _get_local("mgmt").authz_check(body or {})
 
 
 @readonly_router.get("/repos/{repo_key:path}/webhook-config",
                      operation_id="mgmt_repo_webhook_config")
 async def get_repo_webhook_config(repo_key: str) -> dict:
-    """供 MgmtServiceRemote.get_repo_webhook_config() 调用。"""
     return _get_local("mgmt").get_repo_webhook_config(repo_key)
 
 
 @readonly_router.get("/repos/{repo_key:path}/bot-config",
                      operation_id="mgmt_repo_bot_config")
 async def get_bot_config(repo_key: str) -> dict:
-    """供 MgmtServiceRemote.get_bot_config() 调用。"""
     return _get_local("mgmt").get_bot_config(repo_key)
 
 
 @readonly_router.get("/sessions/{repo_key:path}/{agent_type}",
                      operation_id="mgmt_agent_session_get")
 async def get_agent_session(repo_key: str, agent_type: str) -> dict:
-    """供 MgmtServiceRemote.get_agent_session() 调用。"""
     return _get_local("mgmt").get_agent_session(repo_key, agent_type)
 
 
 @readonly_router.get("/scenes/{repo_key:path}", operation_id="mgmt_scenes_list")
 async def get_scenes(repo_key: str) -> list:
-    """N7 场景配置（已定义，P2 起挂载）。"""
     return _get_local("mgmt").get_scene_config(repo_key)
 
 
 @readonly_router.get("/scenes/{scene_id}/engine-ids", operation_id="mgmt_scene_engine_ids")
 async def get_scene_engine_ids(scene_id: str) -> list:
-    """供 MgmtServiceRemote.get_scene_pool_engine_ids() 调用。"""
     return _get_local("mgmt").get_scene_pool_engine_ids(scene_id)
 
 
 @readonly_router.post("/tokens/verify", operation_id="mgmt_token_verify")
 @audited
 async def verify_token(body: dict) -> dict:
-    """会话令牌校验（只读语义：不落写；worker 鉴权链路必需）。"""
     return _get_local("mgmt").verify_session_token((body or {}).get("token_hash", ""))
 
 
 @readonly_router.get("/platform-cards", operation_id="mgmt_platform_cards")
 async def get_platform_cards(enabled_only: bool = True) -> list:
-    """Issue #3632：平台卡行（供 `MgmtServiceRemote.get_repo_platform_cards()`）。
-
-    只读白名单端点，语义等同于 `mgmt.public.repo_platform_cards`：
-    列白名单由 owner 域原语决定，凭据列不出域；不缓存、不投影，
-    避免与 `grape_t_repo_platforms` 真源漂移。
-    """
     return _get_local("mgmt").get_repo_platform_cards(bool(enabled_only))
 
 
 @readonly_router.get("/skills/{skill_id}", operation_id="mgmt_skill_get")
 async def get_skill(skill_id: str) -> dict:
-    """供 MgmtServiceRemote.get_skill() 调用。"""
     result = _get_local("mgmt").get_skill(skill_id)
     return result if isinstance(result, dict) else {"result": result}
 
 
 @readonly_router.get("/accounts/{account_id}", operation_id="mgmt_accounts_get")
 async def get_account(account_id: str) -> dict:
-    """N8 账号只读（限字段：id/username/display_name/status/org_id）。"""
     return _mgmt_local().get_account(account_id) or {}
 
 
 @readonly_router.get("/knowledge/{knowledge_id}", operation_id="mgmt_knowledge_get")
 async def get_knowledge(knowledge_id: int) -> dict:
-    """N9 知识条目元数据。"""
     return _mgmt_local().get_knowledge(knowledge_id) or {}
 
 
 @readonly_router.post("/user-mapping", operation_id="mgmt_user_mapping_batch")
 @audited
 async def get_user_mapping_batch(body: dict) -> list:
-    """N10 批量外部身份 → user_id（批量 ≤ 200）。"""
     return _mgmt_local().get_user_mapping_batch(list((body or {}).get("keys") or []))
 
 
 @readonly_router.get("/repos/{repo_key:path}", operation_id="mgmt_repo_bundle")
 async def get_repo_bundle(repo_key: str) -> dict:
-    """N6 仓库聚合（配置 + 凭据有无 + webhook + 场景）。"""
     return _mgmt_local().get_repo_bundle(repo_key)
 
 
-# ---------- N13 补偿应用（唯一写端点，幂等键必填） ----------
 
 def _xwrite_apply(action: str, payload: dict, idempotency_key: str) -> dict:
-    """mgmt 侧 action 白名单（只允许调用 public 写函数，不接受 SQL/表名）。"""
     from src.kernel import cross_write as xw
 
     handlers = {
@@ -171,11 +132,6 @@ def _xwrite_apply(action: str, payload: dict, idempotency_key: str) -> dict:
 @xwrite_router.post("/xwrite/apply", operation_id="mgmt_xwrite_apply")
 @audited
 async def xwrite_apply_http(request: Request, body: dict) -> dict:
-    """HTTP 入口：执行补偿应用并落审计（QA F2）。
-
-    路由注册在包装层，是为了让 `xwrite_apply(body)` 保持可被契约测试直接 await 的纯签名
-    （FastAPI 的 Request 参数必须无默认值，加了默认值会被当作 Pydantic 字段而注册失败）。
-    """
     result = await xwrite_apply(body)
     _audit_xwrite(request, str((body or {}).get("action") or ""),
                   str((body or {}).get("idempotency_key") or ""),
@@ -184,7 +140,6 @@ async def xwrite_apply_http(request: Request, body: dict) -> dict:
 
 
 async def xwrite_apply(body: dict) -> dict:
-    """N13 补偿应用（action 白名单 + 幂等键去重）。"""
     body = body or {}
     action = str(body.get("action") or "")
     key = str(body.get("idempotency_key") or "")
@@ -197,7 +152,6 @@ async def xwrite_apply(body: dict) -> dict:
 
 
 def _xwrite_digest(value) -> str:
-    """payload/结果摘要：只留 sha256 前 16 位，避免把跨域写内容（可能含业务标识）落进审计正文。"""
     import hashlib
     import json as _json
     try:
@@ -208,10 +162,6 @@ def _xwrite_digest(value) -> str:
 
 
 def _audit_xwrite(request, action: str, key: str, payload: dict, result: dict) -> None:
-    """跨域写审计（QA F2）：action / 幂等键 / 调用方 / 结果摘要 / 内容摘要。
-
-    审计失败不阻断业务（跨域写已落库，回滚反而会制造二次不一致），但必须留 warning。
-    """
     try:
         from src.domains.mgmt.auth.audit import log_audit
         from src.kernel.config import log as _log
@@ -234,6 +184,6 @@ def _audit_xwrite(request, action: str, key: str, payload: dict, result: dict) -
                 "service_token_seen": bool(_hdrs.get("X-Service-Token")) if _hdrs else False,
             },
         )
-    except Exception as exc:  # noqa: BLE001 - 审计失败不阻断跨域写
+    except Exception as exc:
         from src.kernel.config import log as _log2
         _log2.warning(f"xwrite audit failed (action={action}, key={key}): {exc}")

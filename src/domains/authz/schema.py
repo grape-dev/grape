@@ -1,20 +1,7 @@
-"""authz 域 · 授权真源表结构（grape_t_auth_* · 7 张业务表）。
-
-口径（与 permission-model-v2.2 对齐）：
-- 表名统一 `grape_t_auth_` 前缀；
-- 主键 VARCHAR(36)，应用侧生成 UUID，禁自增；
-- 时间列用 DOUBLE（epoch 秒），仅用于审计与 binding 有效期；
-- **subject 不存 valid_until**（M13：凭据有效期归认证侧）；
-- 无物理外键，靠唯一索引 + 应用层保证。
-
-DDL 语句同时兼容 SQLite（本地/测试）与 MySQL（部署）：MySQL 执行时逐条追加
-`ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`，SQLite 不加。
-"""
 
 from __future__ import annotations
 
 DDL_STATEMENTS: list[str] = [
-    # 主体（3 种 kind + 归属属性，无时间维度）
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_subject (
       id            VARCHAR(36)  NOT NULL,
@@ -29,7 +16,6 @@ DDL_STATEMENTS: list[str] = [
       CHECK (status IN ('active','disabled'))
     )
     """,
-    # 权限包：选择器 + 版本；不带 scope（M8 / M14）
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_bundle (
       id         VARCHAR(36) NOT NULL,
@@ -42,7 +28,6 @@ DDL_STATEMENTS: list[str] = [
       UNIQUE (org_id, code)
     )
     """,
-    # 静态能力清单（选择器包可作展开缓存）
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_bundle_capability (
       bundle_id       VARCHAR(36)  NOT NULL,
@@ -50,7 +35,6 @@ DDL_STATEMENTS: list[str] = [
       PRIMARY KEY (bundle_id, capability_code)
     )
     """,
-    # 能力目录：唯一授权单位
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_capability (
       code                VARCHAR(128) NOT NULL,
@@ -67,7 +51,6 @@ DDL_STATEMENTS: list[str] = [
       CHECK (lifecycle IN ('draft','active','deprecated','retired'))
     )
     """,
-    # 绑定：主体 × 包 × scope + 减项 + 有效期
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_binding (
       id               VARCHAR(36)  NOT NULL,
@@ -90,8 +73,6 @@ DDL_STATEMENTS: list[str] = [
       CHECK (valid_until IS NULL OR valid_until >= valid_from)
     )
     """,
-    # 组织仓库默认：放 meta（repo_default:<org>:<repo>），不再建投影表
-    # 键值元数据：binding_version / org_default:<org> / repo_default:<org>:<repo>
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_meta (
       k VARCHAR(128) NOT NULL,
@@ -99,7 +80,6 @@ DDL_STATEMENTS: list[str] = [
       PRIMARY KEY (k)
     )
     """,
-    # 判定流水（append-only）
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_decision_log (
       id              VARCHAR(36)  NOT NULL,
@@ -118,7 +98,6 @@ DDL_STATEMENTS: list[str] = [
     """,
 ]
 
-# 索引单独列（MySQL 与 SQLite 语法一致）
 INDEX_STATEMENTS: list[str] = [
     "CREATE INDEX IF NOT EXISTS idx_auth_bind_subject ON grape_t_auth_binding (subject_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_auth_bind_scope ON grape_t_auth_binding (scope_ref, status)",
@@ -127,7 +106,6 @@ INDEX_STATEMENTS: list[str] = [
     "CREATE INDEX IF NOT EXISTS idx_auth_dl_reason ON grape_t_auth_decision_log (reason, ts)",
 ]
 
-# MySQL 不支持 `CREATE INDEX IF NOT EXISTS`：执行器在 MySQL 侧逐条忽略 1061（重复索引）。
 MYSQL_INDEX_DUPLICATE_ERRNO = 1061
 MYSQL_DROP_UNKNOWN_TABLE_ERRNO = 1051
 MYSQL_DROP_DENIED_ERRNO = 1142

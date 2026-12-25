@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""运维一次性搬运：runtime.meta.security_keyring -> mgmt.grape_t_security_keyring（A11）。
-
-mgmt 服务启动迁移不再跨域读取 runtime 库；遗留密文行由本脚本在维护窗口显式执行：
-- 默认 dry-run，只读 runtime 遗留行并报告是否存在/长度，不打印密文；
-- ``--apply`` 在 mgmt 自有表无行时写入同一份 ``secenc1:`` 密文（不重新加密）；
-- 任何读取/目标库异常显式 exit 2，不静默回落派生或吞错；
-- 需在环境里配置三库连接（``GRAPE_DOMAIN_LIB=1`` + ``GRAPE_DSN_MGMT``/``GRAPE_DSN_RUNTIME``，
-  或单库拓扑共享连接）。
-"""
 from __future__ import annotations
 
 import argparse
@@ -46,7 +37,6 @@ def _is_missing_table_error(exc: Exception) -> bool:
 
 
 def _target_has_row(*, create: bool) -> bool:
-    """探测目标表是否已有行；只有 --apply 才允许建表（dry-run 必须只读）。"""
     from src.kernel import db_registry
     from src.kernel.security_keyring_store import META_KEY, TABLE_DDL, TABLE_NAME
     if create:
@@ -59,7 +49,7 @@ def _target_has_row(*, create: bool) -> bool:
         try:
             row = c.execute(
                 f"SELECT 1 FROM {TABLE_NAME} WHERE key_name=?", (META_KEY,)).fetchone()
-        except Exception as e:  # noqa: BLE001 - 表不存在按无行处理，其它异常显式失败
+        except Exception as e:
             if _is_missing_table_error(e):
                 return False
             raise
@@ -79,18 +69,16 @@ def _write_target(raw: str) -> None:
 
 
 def _register_audit_writer() -> None:
-    """复用 mgmt 审计 writer；失败仅告警，不阻断已开始的迁移流程。"""
     try:
         from src.kernel.security_audit import register_writer
         from src.domains.mgmt.auth.audit import log_audit
         register_writer(log_audit)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(f"[legacy-keyring] 警告：审计 writer 未注册：{type(e).__name__}: {e}",
               file=sys.stderr)
 
 
 def _audit_legacy_move() -> None:
-    """--apply 成功后写 security_keyring_import 审计与非敏感写入指标。"""
     from src.kernel.security_keyring_store import TABLE_NAME
     from src.kernel.security_audit import emit
     emit("security_keyring_import", {
@@ -101,7 +89,7 @@ def _audit_legacy_move() -> None:
     try:
         from src.kernel import security_rotation_metrics as _m
         _m.record_keyring_write("migration")
-    except Exception:  # pragma: no cover - 指标环境缺失不影响搬运
+    except Exception:
         pass
 
 
@@ -115,7 +103,7 @@ def main(argv=None) -> int:
             print("[legacy-keyring] mgmt 目标表已有 security_keyring 行，无需搬运")
             return 0
         raw = _read_legacy()
-    except Exception as e:  # noqa: BLE001 - 读取/目标库异常必须显式失败
+    except Exception as e:
         print(f"[legacy-keyring] 读取/检查失败：{type(e).__name__}: {e}", file=sys.stderr)
         return 2
     if not raw:
@@ -131,7 +119,7 @@ def main(argv=None) -> int:
     try:
         _write_target(raw)
         _audit_legacy_move()
-    except Exception as e:  # noqa: BLE001 - 写入失败退出 2，便于运维核查
+    except Exception as e:
         print(f"[legacy-keyring] 写入 mgmt 目标表失败：{type(e).__name__}: {e}", file=sys.stderr)
         return 2
     print("[legacy-keyring] 已搬运到 mgmt 目标表（旧 runtime 行保留便于回滚）")

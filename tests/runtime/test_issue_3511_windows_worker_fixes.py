@@ -1,12 +1,3 @@
-"""Issue #3511: Windows worker 实测反馈的代码侧修复回归。
-
-覆盖：
-1. AtomCode CLI 版本差异（5.0.4 无 `--output-format`）——按 help 能力探测传参；
-2. worker 侧引擎探针缺 atomcode → skip 恒不过健康检查；
-3. seccomp 架构归一（Windows 的 `AMD64` 不得落到 aarch64 syscall 号）；
-4. Windows 上 HERMES_HOME overlay 不可用（symlink 需特权）→ 复用原 home；
-5. 安装脚本依赖清单与 pyproject/WORKER_DEPS 同源（不许再漏 fastapi）。
-"""
 from __future__ import annotations
 
 import os
@@ -19,7 +10,6 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 
 
-# ── 1. AtomCode 参数能力探测 ───────────────────────────────────────────
 def test_atomcode_args_skip_output_format_when_cli_lacks_it(monkeypatch):
     from src.domains.runtime.engine import atomcode as mod
 
@@ -43,7 +33,6 @@ def test_atomcode_args_keep_output_format_when_supported(monkeypatch):
 
 
 def test_atomcode_args_unchanged_when_probe_unavailable(monkeypatch):
-    """探测失败（CLI 缺失）不收紧既有参数，老环境行为不回归。"""
     from src.domains.runtime.engine import atomcode as mod
 
     monkeypatch.setattr(mod, "cli_help_text", lambda binary="atomcode": "")
@@ -52,24 +41,18 @@ def test_atomcode_args_unchanged_when_probe_unavailable(monkeypatch):
     assert "--dangerously-skip-permissions" in args
 
 
-# ── 2. worker 侧探针覆盖 atomcode ─────────────────────────────────────
 def test_worker_probe_table_has_atomcode():
-    """[P0b B5 复审] 命令表已从 agent 模块级表消进 descriptor——atomcode 探活
-    配置单源在 descriptor（probe.command），不再有第二份手抄表。"""
     from src.domains.runtime.engine import agent as mod
     from src.domains.runtime.engine.descriptor import get_registry
 
-    # agent 模块级缓存表已删（死代码收尾，import 期不再触发 registry 加载）
     assert not hasattr(mod, "_PROBE_COMMANDS"), \
         "agent._PROBE_COMMANDS 已删——命令表单源在 descriptor，勿再回迁"
     probe = get_registry().get("atomcode")["probe"]
     assert probe["command"] == ["atomcode", "-p", "Reply OK"]
-    # 可选参数走 help 能力探测钩子（同文件 probe 分发细节见 test_probe_dispatch）
     assert probe.get("args_hook") == "atomcode_help_flags"
 
 
 def test_worker_probe_atomcode_adds_optional_flags_only_when_supported(monkeypatch):
-    """worker 探活链路端到端：可选开关仅当 CLI help 支持时追加（经 probe_deep）。"""
     from src.domains.runtime.engine import probe_dispatch as pmod
 
     seen: dict = {}
@@ -105,7 +88,6 @@ def test_worker_probe_atomcode_adds_optional_flags_only_when_supported(monkeypat
     assert "--ephemeral" in seen["cmd"] and "--no-tools" in seen["cmd"]
 
 
-# ── 3. seccomp 架构归一 ───────────────────────────────────────────────
 @pytest.mark.parametrize("arch,expected", [
     ("AMD64", 41), ("amd64", 41), ("x86_64", 41), ("X64", 41),
     ("arm64", 198), ("aarch64", 198), ("ARM64", 198),
@@ -124,18 +106,11 @@ def test_seccomp_open_disabled_outside_posix(monkeypatch):
     assert prog.open() == -1
 
 
-# ── 4. Windows 不建 overlay ───────────────────────────────────────────
 def test_overlay_attempted_on_windows_with_junction_tier(monkeypatch):
-    """Windows 也要尝试 overlay：symlink→junction→递归复制 三梯次 + 可用性自检。
-
-    2026-11-20 起的策略改成「先试、不行再回退共享 home」——直接禁用 overlay
-    会让 Windows 上 per-task 隔离永久缺失；而 junction 不需要提权。
-    """
     from src.domains.runtime.agents import hermes_acp as mod
 
     monkeypatch.setattr(mod.os, "name", "nt")
     assert mod._overlay_supported() is True
-    # 非 Windows 下 _junction_dir 恒 False（无 mklink/权限）
     assert callable(mod._junction_dir) and callable(mod._overlay_looks_usable)
 
 
@@ -146,7 +121,6 @@ def test_overlay_supported_true_on_posix(monkeypatch):
     assert mod._overlay_supported() is True
 
 
-# ── 5. 安装脚本依赖清单同源 ───────────────────────────────────────────
 def _worker_deps() -> list[str]:
     sys.path.insert(0, str(REPO))
     from src.kernel.worker_package import WORKER_DEPS
@@ -176,9 +150,7 @@ def test_install_worker_ps1_deps_cover_worker_deps():
     assert not missing, f"install-worker.ps1 缺依赖: {missing}"
 
 
-# ── 6. worker 无装配层：端口未绑定路径必须安静 ─────────────────────
 def test_token_service_degrades_when_port_unbound(monkeypatch):
-    """worker 进程没有 contracts_wiring → 端口未绑定，查询返回空级别不抛。"""
     from src.kernel.ports import tokens as _tokens_port
     from src.kernel import token_service
 
@@ -188,9 +160,6 @@ def test_token_service_degrades_when_port_unbound(monkeypatch):
         lambda *a, **k: (_ for _ in ()).throw(
             RuntimeError("kernel port 'tokens' is not bound. The assembly layer")),
         raising=False)
-    # 端口未绑定时 provider 构造/fetch 都会抛 PortNotBound，统一降级。
-    # 2026-11-23：实现在 token_service 内改走 ports.vcs_provider（符号已迁移），
-    # 老用例 patch 的 token_service.create_provider_from_repo_key 不再存在 → 改在这里打桩。
     from src.kernel.ports._base import PortNotBound
     import src.kernel.ports.vcs_provider as _vcs_port
     monkeypatch.setattr(

@@ -1,4 +1,3 @@
-"""UserRepoPlatformLink（用户↔代码托管平台）：GET 只读；DELETE=用户禁用（不动凭据）。"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 

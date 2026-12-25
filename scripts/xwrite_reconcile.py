@@ -1,23 +1,4 @@
 #!/usr/bin/env python3
-"""P3-6 跨域写对账与意图表归档。
-
-三个域库各有一份 `grape_t_xwrite_log`（mgmt / runtime / insight，有意为之）。
-本脚本**一次连三个域**做三件事：
-
-  report    按域汇总 pending/applied/failed/dead 计数、最老 pending 年龄、死信明细
-  archive   删除「applied 且最后更新早于 N 天」的行（分批，默认 dry-run）
-  requeue   把指定死信重置为 failed/attempts=0（人工定位原因后手动重试）
-
-为什么归档必须有上限：`cross_write.unique_key()` 之后每次真实调用都会新增一行
-（幂等改由目标域原语负责），applied 行只增不减 → 三个月就是几十万行，
-拖慢 drain 的 `status IN ('pending','failed')` 扫描。
-
-用法：
-  python scripts/xwrite_reconcile.py report
-  python scripts/xwrite_reconcile.py archive --days 7            # 预演
-  python scripts/xwrite_reconcile.py archive --days 7 --apply    # 执行
-  python scripts/xwrite_reconcile.py requeue --domain runtime --id 12345
-"""
 from __future__ import annotations
 
 import argparse
@@ -37,7 +18,6 @@ def _dsn(domain: str) -> str:
 
 
 def _connect(domain: str):
-    """直连该域库（不做域权限拦截：对账是运维动作，只读+归档）。"""
     import pymysql
     from urllib.parse import urlparse, unquote
 
@@ -52,11 +32,10 @@ def _connect(domain: str):
 
 
 def collect(domain: str, now: int | None = None) -> dict[str, Any] | None:
-    """汇总一个域的意图表；表不存在/连不上返回 None。"""
     now = int(now or time.time())
     try:
         conn = _connect(domain)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return {"domain": domain, "error": f"connect failed: {exc}"}
     if conn is None:
         return {"domain": domain, "error": "no DSN"}
@@ -85,24 +64,23 @@ def collect(domain: str, now: int | None = None) -> dict[str, Any] | None:
              "key": r[3], "last_error": (r[4] or "")[:160]} for r in c.fetchall()]
         c.close()
         return out
-    except Exception as exc:  # noqa: BLE001 - 表可能还没建
+    except Exception as exc:
         return {"domain": domain, "error": f"query failed: {exc}"}
     finally:
         try:
             conn.close()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
 def archive(domain: str, days: int, apply: bool = False, batch: int = 500,
             max_batches: int = 200, now: float | None = None) -> dict[str, Any]:
-    """删除 applied 且 updated_at 早于 N 天的行。默认预演，不动数据。"""
     now = time.time() if now is None else float(now)
     cutoff = int(now - days * 86400)
     res: dict[str, Any] = {"domain": domain, "cutoff": cutoff, "deleted": 0, "batches": 0}
     try:
         conn = _connect(domain)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return {**res, "error": f"connect failed: {exc}"}
     if conn is None:
         return {**res, "error": "no DSN"}
@@ -126,20 +104,19 @@ def archive(domain: str, days: int, apply: bool = False, batch: int = 500,
             time.sleep(0.05)
         c.close()
         return res
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return {**res, "error": f"archive failed: {exc}"}
     finally:
         try:
             conn.close()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
 def requeue(domain: str, intent_id: int) -> dict[str, Any]:
-    """把一条死信重置为待重试（人工确认原因后使用）。"""
     try:
         conn = _connect(domain)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return {"domain": domain, "error": f"connect failed: {exc}"}
     if conn is None:
         return {"domain": domain, "error": "no DSN"}
@@ -153,7 +130,7 @@ def requeue(domain: str, intent_id: int) -> dict[str, Any]:
     finally:
         try:
             conn.close()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -167,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("requeue")
     r.add_argument("--domain", required=True, choices=DOMAINS)
     r.add_argument("--id", type=int, required=True)
-    sub.add_parser("daily")  # 定时作业：归档 + 汇总，有死信则非零退出
+    sub.add_parser("daily")
     args = ap.parse_args(argv)
 
     if args.cmd == "daily":

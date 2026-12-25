@@ -1,12 +1,3 @@
-"""Issue #259：worker/引擎离线后任务不再调度到离线引擎。
-
-验证点：
-1. get_scene_pool_engine_ids 健康过滤：离线/心跳过期引擎不进 pool
-2. 全灭返回 None（方案A）；未配引擎返回 ""（全量广播，原行为）
-3. _check_pool_engines_reachable 心跳过期 → 不可达（窗口期防误判）
-4. pipeline_executor 直选定向：心跳过期 → 降级池任务
-5. reap_stale_runtimes：NULL 心跳幽灵行也标 offline；dispatched/running 回收分级
-"""
 import datetime
 import json
 import time
@@ -101,10 +92,8 @@ def _stale_ts(seconds_ago):
 
 
 class TestScenePoolHealthFilter:
-    """Issue #259 核心改动：get_scene_pool_engine_ids 健康过滤。"""
 
     def test_offline_engine_filtered_out(self):
-        """离线引擎不进 pool，在线引擎保留。"""
         ok_eng = _mk_engine("opencode-ok", credential_id=_mk_cred("c-ok"))
         dead_eng = _mk_engine("opencode-dead", credential_id=_mk_cred("c-dead"), status="offline")
         _mk_scene("sc259-a", "vod", [ok_eng, dead_eng])
@@ -112,9 +101,7 @@ class TestScenePoolHealthFilter:
         assert result is not None and json.loads(result) == [ok_eng]
 
     def test_stale_heartbeat_filtered_out(self):
-        """status=online 但心跳过期（刚断线窗口期）→ 不进 pool。"""
         ok_eng = _mk_engine("opencode-ok2", credential_id=_mk_cred("c-ok2"))
-        # 心跳 400s 前（阈值 100s）——status 仍是 online（reap 还没翻牌的窗口期）
         stale_eng = _mk_engine("opencode-stale", credential_id=_mk_cred("c-stale"),
                                status="online", last_seen=_stale_ts(400))
         _mk_scene("sc259-b", "vod", [ok_eng, stale_eng])
@@ -122,7 +109,6 @@ class TestScenePoolHealthFilter:
         assert result is not None and json.loads(result) == [ok_eng]
 
     def test_all_offline_returns_none(self):
-        """全灭 → None（方案A：调用方报错，不放开广播）。"""
         dead1 = _mk_engine("opencode-d1", credential_id=_mk_cred("c-d1"), status="offline")
         dead2 = _mk_engine("opencode-d2", credential_id=_mk_cred("c-d2"),
                            status="online", last_seen=_stale_ts(999))
@@ -131,13 +117,11 @@ class TestScenePoolHealthFilter:
         assert result is None
 
     def test_no_config_returns_empty_string(self):
-        """没配引擎 → ""（全量广播，原行为不变）。必须与 None 区分。"""
         _mk_scene("sc259-d", "vod", [])
         result = es.get_scene_pool_engine_ids("sc259-d", "vod", repo_key="owner/repo", user_id=1)
         assert result == ""
 
     def test_fresh_heartbeat_kept(self):
-        """心跳在阈值内（90s < 100s）→ 保留。"""
         fresh = _mk_engine("opencode-fresh", credential_id=_mk_cred("c-fresh"),
                            last_seen=_stale_ts(90))
         _mk_scene("sc259-e", "vod", [fresh])
@@ -146,16 +130,13 @@ class TestScenePoolHealthFilter:
 
 
 class TestCheckPoolEnginesReachable:
-    """Issue #259：兜底判定加心跳新鲜度。"""
 
     def test_stale_heartbeat_not_reachable(self):
-        """status=online + 心跳过期 → 不可达（原 bug：只看 status 会误判可达）。"""
         eng = _mk_engine("opencode-r1", credential_id=_mk_cred("c-r1"),
                          status="online", last_seen=_stale_ts(400))
         assert svc._check_pool_engines_reachable([eng], "vod", "owner/repo") is False
 
     def test_null_heartbeat_not_reachable(self):
-        """status=online + last_seen_at NULL → 不可达（幽灵行）。"""
         with db_lock:
             c = db.cursor()
             c.execute("UPDATE agent_runtimes SET last_seen_at=NULL WHERE id=?", (eng_id := _mk_engine("opencode-r2", credential_id=_mk_cred("c-r2")),))
@@ -168,7 +149,6 @@ class TestCheckPoolEnginesReachable:
 
 
 class TestReapStaleRuntimes:
-    """Issue #259：reap NULL 盲区 + dispatched/running 回收分级。"""
 
     def _mk_task(self, runtime_id, status, started_at=None, created=None):
         import uuid as _uuid
@@ -185,7 +165,6 @@ class TestReapStaleRuntimes:
             return tid
 
     def test_null_last_seen_reaped(self):
-        """NULL 心跳 + status=online 的幽灵行也被标 offline（原查询漏掉）。"""
         with db_lock:
             c = db.cursor()
             cid = _mk_cred("c-null")
@@ -202,32 +181,26 @@ class TestReapStaleRuntimes:
             assert c.fetchone()[0] == "offline"
 
     def test_dispatched_recovered_fast_running_not(self):
-        """心跳过期 → dispatched 立即回收；running 未满 3600s 不回收（防双跑）。"""
         eng = _mk_engine("opencode-rc", credential_id=_mk_cred("c-rc"),
                          status="online", last_seen=_stale_ts(400))
         t_disp = self._mk_task(eng, "dispatched")
-        t_run_fresh = self._mk_task(eng, "running", started_at=_now())  # 刚开始跑
+        t_run_fresh = self._mk_task(eng, "running", started_at=_now())
         t_run_old = self._mk_task(eng, "running",
                                   started_at=(datetime.datetime.now(datetime.timezone.utc)
-                                              - datetime.timedelta(seconds=3700)).isoformat())  # 超 3600s
+                                              - datetime.timedelta(seconds=3700)).isoformat())
         svc.reap_stale_runtimes()
         with db_lock:
             c = db.cursor()
             c.execute("SELECT status FROM agent_tasks WHERE id=?", (t_disp,))
-            assert c.fetchone()[0] == "queued"      # dispatched → 快速回收
+            assert c.fetchone()[0] == "queued"
             c.execute("SELECT status FROM agent_tasks WHERE id=?", (t_run_fresh,))
-            assert c.fetchone()[0] == "running"     # running 未超时 → 保留（防双跑）
+            assert c.fetchone()[0] == "running"
             c.execute("SELECT status FROM agent_tasks WHERE id=?", (t_run_old,))
-            assert c.fetchone()[0] == "queued"      # running 超过 3600s → 回收重派
+            assert c.fetchone()[0] == "queued"
             c.execute("SELECT status FROM agent_runtimes WHERE id=?", (eng,))
-            assert c.fetchone()[0] == "offline"     # 引擎被标 offline
+            assert c.fetchone()[0] == "offline"
 
     def test_recovered_count_multi_running(self):
-        """PR #722 审查修复：多条 running 回收时 recovered_tasks 逐条累计。
-
-        原 bug：`recovered += c.rowcount` 在 per-task UPDATE 循环外，只计入最后
-        一条（1）；循环零次时残留 SELECT 的 -1，导致 recovered_tasks 为负。
-        """
         eng = _mk_engine("opencode-rc2", credential_id=_mk_cred("c-rc2"),
                          status="online", last_seen=_stale_ts(400))
         old_ts = (datetime.datetime.now(datetime.timezone.utc)
@@ -236,10 +209,10 @@ class TestReapStaleRuntimes:
                     - datetime.timedelta(seconds=3800)).isoformat()
         t_old1 = self._mk_task(eng, "running", started_at=old_ts)
         t_old2 = self._mk_task(eng, "running", started_at=older_ts)
-        t_fresh = self._mk_task(eng, "running", started_at=_now())  # 未超时，不回收
+        t_fresh = self._mk_task(eng, "running", started_at=_now())
         result = svc.reap_stale_runtimes()
         entry = next(r for r in result["reaped"] if r["runtime_id"] == eng)
-        assert entry["recovered_tasks"] == 2  # 两条超时 running 逐条累计
+        assert entry["recovered_tasks"] == 2
         with db_lock:
             c = db.cursor()
             for tid in (t_old1, t_old2):
@@ -249,12 +222,8 @@ class TestReapStaleRuntimes:
             assert c.fetchone()[0] == "running"
 
     def test_recovered_count_zero_when_no_tasks(self):
-        """PR #722 审查修复：running 循环零次命中时 recovered_tasks 为 0 而非 -1
-        （原 bug：残留前一条 SELECT 的 rowcount=-1 被累加成负数）。"""
         eng = _mk_engine("opencode-rc3", credential_id=_mk_cred("c-rc3"),
                          status="online", last_seen=_stale_ts(400))
-        # 只有未超时的 running 任务：dispatched UPDATE rowcount=0，
-        # 宽口径 SELECT 命中 0 行（旧代码此处 recovered 会被累加 SELECT 的 -1）
         self._mk_task(eng, "running", started_at=_now())
         result = svc.reap_stale_runtimes()
         entry = next(r for r in result["reaped"] if r["runtime_id"] == eng)
@@ -262,37 +231,28 @@ class TestReapStaleRuntimes:
 
 
 class TestDirectDispatchStaleCheck:
-    """Issue #259：pipeline_executor 直选定向加心跳检查（通过 _enqueue_via_pipeline 验证降级）。"""
 
     def test_stale_direct_dropped_to_pool(self):
-        """runtime_id 心跳过期 → 降级为池任务（runtime_id=0 广播）。"""
         from src.api.pipeline_executor import _enqueue_via_pipeline
         stale_eng = _mk_engine("opencode-dd", credential_id=_mk_cred("c-dd"),
                                status="online", last_seen=_stale_ts(400))
         evt = {"repo_key": "owner/repo", "issue_id": "#1", "payload": {}, "actor": "",
                "repository": "owner/repo", "source": "gitcode"}
-        # legacy 模式（非 plugin）：runtime_id 传入过期引擎 → 应降级 0 后走 pick_engine
         import os
         os.environ["GRAPE_PIPELINE_MODE"] = "legacy"
         result = _enqueue_via_pipeline("owner/repo", 1, "vod", "test-skill", evt,
                                         stale_eng, "#1", "vod")
-        # legacy + runtime 降级 + pick_engine 无候选 → 应返回 error（no engine available）
-        # 而不是把任务钉在死引擎上
         assert result.get("error") == "no engine available"
 
     def test_fresh_direct_kept(self):
-        """runtime_id 心跳新鲜 → 正常定向（不降级）。"""
         from src.api.pipeline_executor import _enqueue_via_pipeline
         fresh_eng = _mk_engine("opencode-df", credential_id=_mk_cred("c-df"))
         evt = {"repo_key": "owner/repo", "issue_id": "#2", "payload": {}, "actor": "",
                "repository": "owner/repo", "source": "gitcode"}
         import os
         os.environ["GRAPE_PIPELINE_MODE"] = "legacy"
-        # skill 用可解析的官方 skill 名（vod）：pipeline skill gate 上线后，
-        # 'test-skill' 会被判 unresolvable 直接 BLOCK，任务根本不会入队（原断言因此取不到行）
         result = _enqueue_via_pipeline("owner/repo", 2, "vod", "vod", evt,
                                         fresh_eng, "#2", "vod")
-        # 正常入队：无 error；且任务 runtime_id 保持定向
         assert not result.get("error"), result
         with db_lock:
             c = db.cursor()

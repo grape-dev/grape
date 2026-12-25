@@ -1,4 +1,3 @@
-"""Global LLM credential isolation and CloudWorker guard tests."""
 from unittest.mock import patch
 
 from src.domains.runtime.agents.sandbox import llm_cred_selector as selector

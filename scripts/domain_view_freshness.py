@@ -1,43 +1,4 @@
 #!/usr/bin/env python3
-"""跨库视图新鲜度检查与修复（MySQL 分域部署的通用守卫）。
-
-动机：库按域拆分后，非归属库只持有跨库视图，而视图列清单是**建视图那一刻**的快照。
-owner 基表后续加列 / 删列 / 改列类型 / 新增表 / 删表时，非归属库不会跟随，表现为：
-  · 缺列        → (1054, Unknown column ...)
-  · 视图多余列  → (1054, Unknown column ...)（owner 已删列，视图仍引用）
-  · 缺视图      → (1146, Table ... doesn't exist)
-  · 孤儿视图    → (1146, ...)（owner 基表已被 DROP/RENAME，视图仍引用）
-  · 列类型变更  → 读写语义偏差（不报错，更隐蔽）
-
-判定口径（"谁拥有谁写"）：同名表在**一个**域库是 BASE TABLE（owner），其余域库必须是 VIEW，
-且列名集合与列类型都要与 owner 一致。
-
-安全边界（重要）：
-  · 只做 CREATE OR REPLACE VIEW；不删表、不改数据。注意该语句会**重置 DEFINER** 为执行账号，
-    若线上视图依赖特定 definer 授权，请用 `--definer user@host` 显式指定。
-  · owner 不确定（同名表在多个域库都是基表）→ 不判定、不修复，只登记。
-  · 默认**不补建**缺失视图；只有列入 `--create-missing-tables` 清单的表才补建。
-  · 视图列是 owner 列的子集时默认按"快照过期"重建（对齐到 owner 全列）；
-    若某视图是**有意收窄**，把表登记到 `--narrowed-tables`，脚本就不再补列。
-  · 只报告、不自动处理：孤儿视图（需人工确认后删视图/恢复基表）。
-
-执行顺序（部署）：
-    迁移 → 本脚本 --repair → 复核 → 重启进程
-  迁移发生在进程 import 期（init_database），因此修复必须在**迁移之后**、重启**之前**执行，
-  否则只能修到上一版 schema（见 deploy-after-migrate.sh）。
-
-用法：
-    python3 scripts/domain_view_freshness.py --check [--json]
-    python3 scripts/domain_view_freshness.py --repair [--dry-run]
-
-环境变量：DEVOPS_DB_HOST / DEVOPS_DB_USER / DEVOPS_DB_PASSWORD
-          DEVOPS_DB_NAME（当前进程库名，用于判定环境族）
-          GRAPE_DOMAIN_DATABASES（域库列表，优先于自动发现）
-
-退出码：0 新鲜/已修复；1 存在缺列/多余列/缺失视图/孤儿视图/类型漂移；
-        2 --strict-owner 且存在未登记的多份基表（优先于 1，先定 owner）；
-        3 环境不可用（无库/库族不确定/缺少 CREATE VIEW 权限）
-"""
 from __future__ import annotations
 
 import argparse
@@ -47,7 +8,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from view_ddl_builder import ViewDDLError, build_view_ddl, check_ident  # noqa: E402
+from view_ddl_builder import ViewDDLError, build_view_ddl, check_ident
 
 DB_NAME_RE = re.compile(r"^grape_(dev_)?(mgmt|runtime|insight)(_db)?$")
 VIEW_REF_RE = re.compile(r"\b(?:from|join)\s+`([^`]+)`\.`([^`]+)`", re.I)
@@ -58,7 +19,6 @@ _PROD_DB_RE = re.compile(r"^grape_(mgmt|runtime|insight)_db$")
 
 
 def load_view_allowlist(path: str) -> set[str]:
-    """读 `<库>.<视图>` 白名单；文件缺失 → 空集合（fail-closed）。"""
     allowed: set[str] = set()
     try:
         with open(path, encoding="utf-8") as f:
@@ -72,7 +32,6 @@ def load_view_allowlist(path: str) -> set[str]:
 
 
 def allowlist_applies(dbs) -> bool:
-    """白名单只约束三库现网命名；dev/测试库族（grape_dev_*）不套用，避免误拦部署。"""
     return bool(dbs) and all(_PROD_DB_RE.match(d) for d in dbs)
 
 
@@ -98,7 +57,6 @@ def _family(name: str) -> str:
 
 
 def discover_databases(conn, explicit: str = "") -> tuple[str, ...]:
-    """确定要比较的域库集合（不做数量启发式：两族共存时必须显式给定族）。"""
     explicit = (explicit or os.environ.get("GRAPE_DOMAIN_DATABASES", "")).strip()
     with conn.cursor() as c:
         c.execute("SELECT SCHEMA_NAME FROM information_schema.schemata")
@@ -137,11 +95,6 @@ def _columns(conn, db: str, table: str) -> dict[str, str]:
 
 
 def _view_refs(conn, db: str, view: str) -> list[tuple[str, str]] | None:
-    """解析视图定义引用的全部 库.表（含 JOIN）。
-
-    返回 None 表示定义不可见（缺少 SHOW VIEW 权限或非常规视图）——调用方必须显式告警，
-    不能当作"没有引用"而静默通过（否则孤儿视图检测会在真实权限模型下失效）。
-    """
     with conn.cursor() as c:
         c.execute("SELECT VIEW_DEFINITION FROM information_schema.views "
                   "WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s", (db, view))
@@ -152,16 +105,6 @@ def _view_refs(conn, db: str, view: str) -> list[tuple[str, str]] | None:
 
 
 def scan(conn, dbs: tuple[str, ...], narrowed: set[str] | None = None) -> dict:
-    """扫描各类不一致。
-
-    stale            : [(view_db, table, owner, missing_cols, extra_cols)]
-    type_drift       : [(view_db, table, owner, [(col, owner_type, view_type)])]
-    missing_view     : [(view_db, table, owner)]
-    orphan_view      : [(view_db, view, owner_db, owner_tbl)]   # owner 基表已不存在
-    duplicates       : [(table, [dbs_with_base_table])]
-    duplicate_drift  : [(table, {db: [cols...]})]               # 多份基表之间列不一致（仅告警）
-    total_views      : int
-    """
     narrowed = narrowed or set()
     ph = ",".join(["%s"] * len(dbs))
     with conn.cursor() as c:
@@ -185,7 +128,6 @@ def scan(conn, dbs: tuple[str, ...], narrowed: set[str] | None = None) -> dict:
             cols_by_db = {db: _columns(conn, db, tbl) for db in sorted(owners)}
             if len({frozenset(v) for v in cols_by_db.values()}) > 1:
                 duplicate_drift.append((tbl, {db: sorted(cols_by_db[db]) for db in cols_by_db}))
-            # 白名单表也要校验"非归属库视图"：只要缺了**所有副本都有**的列，就是确定过期
             common = set.intersection(*(set(v) for v in cols_by_db.values())) if cols_by_db else set()
             for (db, dup_tbl), typ in sorted(types.items()):
                 if dup_tbl != tbl or typ != "VIEW" or db in owners:
@@ -208,7 +150,6 @@ def scan(conn, dbs: tuple[str, ...], narrowed: set[str] | None = None) -> dict:
             missing = [c for c in owner_cols if c not in view_cols]
             extra = [c for c in view_cols if c not in owner_cols]
             if extra or (missing and tbl not in narrowed):
-                # narrowed 表：重建时保留"视图已有 ∩ owner 仍有"的投影，绝不补回被收窄的列
                 keep = [c for c in view_cols if c in owner_cols] if tbl in narrowed else None
                 stale.append((db, tbl, owner, [] if tbl in narrowed else missing, extra, keep))
                 continue
@@ -217,12 +158,11 @@ def scan(conn, dbs: tuple[str, ...], narrowed: set[str] | None = None) -> dict:
             if drift:
                 type_drift.append((db, tbl, owner, drift))
 
-    # 孤儿视图：非归属库里存在视图，但它引用的 owner 基表在所选域库中已不是 BASE TABLE
     known_views = {(db, tbl) for (db, tbl), typ in types.items() if typ == "VIEW"}
     unreadable_views = []
     for db, view in sorted(known_views):
         if view in base_by_name:
-            continue                       # 同名基表存在 → 走上面的正常判定
+            continue
         refs = _view_refs(conn, db, view)
         if refs is None:
             unreadable_views.append((db, view))
@@ -246,7 +186,6 @@ def scan(conn, dbs: tuple[str, ...], narrowed: set[str] | None = None) -> dict:
 
 
 def _has_create_view_privilege(conn, dbs: tuple[str, ...]) -> list[str]:
-    """返回缺少 CREATE VIEW 权限的库（root/SUPER 视为具备）。"""
     with conn.cursor() as c:
         c.execute("SELECT CURRENT_USER()")
         cur_user = (c.fetchone() or [""])[0]
@@ -269,11 +208,6 @@ def repair(conn, scan_result: dict, dry_run: bool = False,
            create_missing_tables: set[str] | None = None,
            definer: str = "", log=print,
            allowed: set[str] | None = None) -> dict:
-    """重建视图。owner 不确定 / 孤儿视图 / 未登记的缺失视图一律跳过。
-
-    `allowed` 为 `<库>.<视图>` 白名单（P0 冻结：只减不增）；不在名单内的视图
-    **不重建**，即使它已存在——这保证 sync 脚本之外的第二条建视图路径也受约束。
-    """
     create_missing_tables = create_missing_tables or set()
     ambiguous = {tbl for tbl, _dbs in scan_result["duplicates"]}
     plan: dict[tuple[str, str], set[str]] = {}
@@ -392,13 +326,12 @@ def main(argv=None) -> int:
     host_set = bool(os.environ.get("DEVOPS_DB_HOST", "").strip())
     try:
         conn = _connect()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         conn, err = None, str(exc)[:160]
     else:
         err = ""
 
     if conn is None:
-        # 区分两种"不可用"：没配（可跳过）vs 配了但连不上（按失败处理，不得伪装成功）
         if not host_set:
             msg = "skip: DEVOPS_DB_HOST 未设置（本环境不检查视图）"
             if strict:
@@ -474,7 +407,7 @@ def main(argv=None) -> int:
         if bad:
             rc = 1
         if unknown_dups and args.strict_owner:
-            rc = 2          # owner 未定优先于具体漂移，先定归属
+            rc = 2
 
         if args.json:
             _emit_json({

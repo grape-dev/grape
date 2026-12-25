@@ -1,9 +1,3 @@
-"""D30（S50）用例：外围第二批卡化——admin 面与路由解析点。
-
-全部单元测试：meta 卡 + mock 委托点 / 传输层，不触碰真实平台。
-覆盖：_provider_from_hint 候选集、_get_user_provider_and_token 平台顺序、
-config_store.verify_token 卡驱动、resolve_bot_username 来源链。
-"""
 import json
 from unittest.mock import patch
 
@@ -53,10 +47,8 @@ def _delete_managed_repo(repo_key: str):
         db.commit()
 
 
-# ------------------------------------------------------- S50 provider 解析
 
 def test_s50_provider_from_hint_gitee_registered(gitee_card):
-    """gitee 卡就位 + managed_repos 有 gitee 行 → 裸名解析出 gitee（双前缀硬编码消除）。"""
     from src.domains.mgmt.routes.repos import _provider_from_hint
     _insert_managed_repo("gitee:acme/web")
     try:
@@ -67,7 +59,6 @@ def test_s50_provider_from_hint_gitee_registered(gitee_card):
 
 
 def test_s50_provider_from_hint_legacy_regression():
-    """无 gitee 卡（默认三平台）：前缀/双候选查询行为与旧版一致。"""
     from src.domains.mgmt.routes.repos import _provider_from_hint
     _insert_managed_repo("github:octo/app")
     try:
@@ -81,21 +72,16 @@ def test_s50_provider_from_hint_legacy_regression():
 
 
 def test_s50_get_user_token_platform_order(gitee_card):
-    """login_provider 第 5 平台优先；未配卡平台不进优先序（防误判）。"""
     from src.domains.mgmt.routes.repos import _get_user_provider_and_token
     _toks = {"gitee": "tok-gitee", "github": "tok-github", "gitcode": "tok-gitcode"}
     with patch("src.domains.mgmt.routes.repos.get_user_token_for",
                side_effect=lambda u, user_id=0, provider="gitcode": _toks[provider]):
-        # gitee 已配卡且 login_provider=gitee → gitee 优先
         assert _get_user_provider_and_token("u", "gitee", 7) == ("gitee", "tok-gitee")
-        # 无 login 偏好 → github 优先（存量顺序保持）
         assert _get_user_provider_and_token("u", "", 7) == ("github", "tok-github")
-        # login_provider 非法/未配 → 跳过进 github
         assert _get_user_provider_and_token("u", "nope", 7) == ("github", "tok-github")
 
 
 def test_s50_get_user_token_no_platform_token():
-    """全平台无 token → ("", "")（降级语义保持）。"""
     from src.domains.mgmt.routes.repos import _get_user_provider_and_token
     with patch("src.domains.mgmt.routes.repos.get_user_token_for", return_value=""):
         assert _get_user_provider_and_token("u", "gitcode", 7) == ("", "")
@@ -107,10 +93,8 @@ def test_s50_provider_from_token_delegates():
         assert _provider_from_token({"username": "u", "id": 7}) == ("github", "tok-g")
 
 
-# ------------------------------------------------------- S50 admin 面
 
 def test_s50_config_store_verify_token_card_driven(gitee_card):
-    """config_store.verify_token 走 create_provider（卡驱动 /user），返回形态保持。"""
     from src.domains.mgmt.admin import config_store
 
     class _P:
@@ -124,7 +108,6 @@ def test_s50_config_store_verify_token_card_driven(gitee_card):
 
 
 def test_s50_config_store_verify_token_gitee_real_card(gitee_card):
-    """真实卡路径：gitee /user 命中卡 api_base + query_token（传输层 mock）。"""
     from src.domains.mgmt.admin import config_store
     seen = {}
 
@@ -142,8 +125,6 @@ def test_s50_config_store_verify_token_gitee_real_card(gitee_card):
 
 
 def test_s50_resolve_bot_username_gitee_from_card(gitee_card):
-    """resolve_bot_username：config-only 平台取卡 bot_identity（B2 语义）。"""
     from src.domains.mgmt.user.repo_manager import resolve_bot_username
     assert resolve_bot_username("gitee") == "g_grape_bot"
-    # gitcode 无卡场景下走全局 meta 链（存量行为，回归）
     assert isinstance(resolve_bot_username("gitcode"), str)

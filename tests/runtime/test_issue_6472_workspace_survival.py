@@ -1,11 +1,3 @@
-"""Issue #6472：workspace 生命周期与任务存活状态对齐。
-
-覆盖验收：
-- 非终态任务（含 pending_self_report）在上，工作区不进入回收判据；
-- 任务派生的后台子进程未退出时，回收闸门保留工作区与 .git-session；
-- 误删后经任务内 rebuild 入口重建 worktree（含凭据 gitdir）并恢复可执行状态。
-夹具为真实本地 git（bare mirror + 本地源仓），零网络；存活子进程用真实 sleep 进程组。
-"""
 import os
 import subprocess
 import sys
@@ -17,8 +9,8 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.engine import cleanup, repogit  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.engine import cleanup, repogit
 
 REPO = "gitcode:owner/repo"
 
@@ -62,7 +54,6 @@ def _wt(num="6472", task_id="t-6472"):
 
 
 class _SleepingGroup:
-    """独立进程组的真实后台进程（模拟长门禁）。"""
 
     def __init__(self):
         self.proc = subprocess.Popen(
@@ -111,7 +102,6 @@ class TestChildSurvivalReference:
         wt = _wt()
         g = _SleepingGroup()
         try:
-            # 登记后把 TTL 变成 0 → 引用按超期丢弃，即便进程组还在
             monkeypatch.setenv("GRAPE_WORKSPACE_CHILD_TTL_SECONDS", "0.0001")
             ts = time.time() - 10
             repogit._write_workspace_children(wt, {str(g.pgid): ts})
@@ -120,12 +110,10 @@ class TestChildSurvivalReference:
             g.stop()
 
     def test_unparseable_ts_skipped_at_read_layer(self, tmp_path, caplog):
-        """一条坏时间戳条目→该条跳过+告警+其余正常剪除。"""
         import json as _json
         wt = _wt()
         g = _SleepingGroup()
         try:
-            # 直接写一个含坏时间戳的 children 文件
             path = repogit._workspace_children_path(wt)
             good_ts = time.time()
             bad_payload = {"pgids": {str(g.pgid): good_ts, "99999": "not-a-number"}}
@@ -134,20 +122,16 @@ class TestChildSurvivalReference:
 
             with caplog.at_level("WARNING", logger=repogit.log.name):
                 pgids = repogit._read_workspace_children(wt)
-            # 坏条目被跳过，好条目保留
             assert str(g.pgid) in pgids
             assert "99999" not in pgids
-            # 告警已发出
             assert any("unparseable" in r.message for r in caplog.records)
 
-            # 好条目仍正常参与存活判定
             assert repogit.workspace_children_live(wt) is True
         finally:
             g.stop()
 
     @pytest.mark.parametrize("bad_pgids", [[1, 2], "abc", 42, True])
     def test_non_dict_pgids_returns_empty_with_warning(self, bad_pgids, caplog):
-        """pgids 字段非 dict（list/str/int/bool）→ 告警 + 返回 {}（读层守卫）。"""
         import json as _json
         wt = _wt()
         path = repogit._workspace_children_path(wt)
@@ -240,7 +224,6 @@ class TestRebuildEntry:
         assert result["git_session"] is True
         assert repogit.workspace_lease_live(wt), "重建后应重挂执行态租约"
 
-        # 凭据 gitdir 就位 → 目录内 git 可正常工作（可重跑失败用例）
         branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], wt)
         assert branch.returncode == 0, branch.stderr
         assert branch.stdout.strip() == "feat/issue-6472"
@@ -274,7 +257,6 @@ class _RouteDb:
 
 
 class TestWorkspaceRoutesEndToEnd:
-    """驱动 HTTP 路由处理器（而非直调 repogit 内部），暴露端点接线缺口。"""
 
     def _wire(self, monkeypatch):
         from src.domains.runtime.routes import issues as issues_routes
@@ -287,7 +269,6 @@ class TestWorkspaceRoutesEndToEnd:
         return issues_routes
 
     def test_reset_route_forces_through_surviving_child(self, monkeypatch):
-        """人工 reset 必须 force 越过存活子进程，否则误报 kept_archive_refused。"""
         issues_routes = self._wire(monkeypatch)
         wt = _wt(task_id="")
         g = _SleepingGroup()
@@ -301,7 +282,6 @@ class TestWorkspaceRoutesEndToEnd:
             g.stop()
 
     def test_rebuild_route_rearms_lease_from_body_task_id(self, monkeypatch):
-        """rebuild 路由必须把 body.task_id 透传，重挂执行态租约并报告恢复结果。"""
         issues_routes = self._wire(monkeypatch)
         wt = _wt(task_id="")
         assert repogit.cleanup_issue_worktree(
@@ -315,7 +295,6 @@ class TestWorkspaceRoutesEndToEnd:
         assert repogit.workspace_lease_live(wt), "路由重建后应重挂执行态租约"
 
     def test_rebuild_route_reports_gitdir_not_restored(self, monkeypatch):
-        """凭据 gitdir 未恢复时不得返回 200 ok（409 如实报告根因）。"""
         issues_routes = self._wire(monkeypatch)
         from fastapi import HTTPException
         monkeypatch.setattr(

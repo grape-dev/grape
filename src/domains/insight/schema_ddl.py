@@ -1,9 +1,3 @@
-"""DDL：insight 域基表建表语句（由 db_setup 拆分而来，归属本域）。
-
-搬迁原因见 scripts/split_schema_ddl.py：DDL 属表的归属域（方案 D9），
-放在 owner 域模块里才能让「跨域引用」统计反映真实依赖。
-行为不变：db_setup 仍按原顺序执行这些语句。
-"""
 
 _MERGE_GATE_LOG_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_merge_gate_log (
@@ -244,12 +238,6 @@ CREATE TABLE IF NOT EXISTS obs_log (
 """
 
 
-# ===== webhook 验签拒绝事实（Issue #3750）=====
-# 归 insight：每次 403 token 不匹配落一行，支撑两件现有链路做不到的事——
-#   1) 「同仓库 token mismatch 速率」告警（按 repo 60s 窗口计数，告警体在 alerts.py）；
-#   2) 按 (ip, token_fp) 反查是哪条残留旧 secret 的 webhook 在发事件。
-# 只存 sha256 短指纹，**绝不存明文 token / 任意长度前缀**（#860 脱敏口径，#3750 验收）。
-# created_at 由写入方统一写 ISO(UTC)：字符串比较即时间比较（SQLite/MySQL 同语义）。
 _OBS_WEBHOOK_REJECTS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_obs_webhook_rejects (
     id          VARCHAR(32) NOT NULL PRIMARY KEY,
@@ -265,14 +253,6 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_webhook_rejects (
 """
 
 
-# ===== runtime 凭据拒绝事实（Issue #3751）=====
-# 归 insight：每次 401 凭据拒绝落一行，支撑两件现有链路做不到的事——
-#   1) 「同凭据指纹 + 同来源 IP 拒绝速率」平台告警（告警体在 alerts.py，维度展开到此）；
-#   2) 按 (token_fp, ip, path) 反查是哪个残留 worker / 哪份失效凭据在重试。
-# 只存 sha256 短指纹，**绝不存明文 token / 任意长度前缀**（#860 脱敏口径，#3750 同族）。
-# created_at 由写入方统一写 ISO(UTC)：字符串比较即时间比较（SQLite/MySQL 同语义）。
-# 命名/主键口径随 PR #2157 架构复审 A6/A12 收敛：grape_t_ 前缀 + 写入方生成的
-# 32 位字符串 UUID 主键，禁自增 id。
 _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_rejects (
     id                VARCHAR(32) NOT NULL PRIMARY KEY,
@@ -323,10 +303,6 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_incident_issues (
 """
 
 
-# ===== 仓库凭据单表（S80/D55 + D99）=====
-# 归属 insight：读写语句全在 insight public（runtime public 转发）。DDL 原在
-# src/api/db_setup.py 的迁移函数里（2026-11-15 归位），建表仍由该迁移触发，
-# 但语句文本归 owner 域，避免「DDL 在 api、属主在 insight」的口径分裂。
 _REPO_CREDENTIALS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_repo_credentials (
     id VARCHAR(256) NOT NULL PRIMARY KEY,
@@ -338,11 +314,6 @@ CREATE TABLE IF NOT EXISTS grape_t_repo_credentials (
 )
 """
 
-# ===== LLM broker 控制面调用审计（阶段 1 加固，2026-12-09）=====
-# 为什么独立成表（spec §17.5 用户裁定）：obs_llm_usage 没有 kind/remote_ip/result
-# 等列，且其 broker 写入路径要求数字 seq、dedup_key 与计量行同键空间——审计行放进去
-# 会被丢弃或与 meter 行互相覆盖。审计的生命周期（留存/告警）也不该绑在计量表上。
-# 只存 key 指纹（sha256 前 8 位），永不存明文；ticket_fp 供「一次性覆盖率」指标使用。
 _OBS_BROKER_CTRL_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_obs_broker_ctrl (
     id          TEXT PRIMARY KEY,

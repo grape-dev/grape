@@ -1,4 +1,3 @@
-"""transfer_owner_atomic keeps owner_id and member roles consistent."""
 
 from __future__ import annotations
 

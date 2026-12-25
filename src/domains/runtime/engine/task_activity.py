@@ -1,27 +1,14 @@
 import time
 
-# claim 兜底回收活跃窗口（秒）：SRE 执行 terraform apply 等长命令可达 900s 无事件
-# 产出；600s 窗口让长命令有足够时间完成（数值沿用 service.py 现状，Spec 不调整）。
 CLAIM_ACTIVITY_WINDOW_SECONDS = 600
 
-# recover_orphans 活跃窗口（秒）：兼容 hermes 长命令静默窗口 + 分次等待策略
-# （数值沿用 runtime.py RECOVER_ACTIVITY_WINDOW 默认值，Spec 不调整）。
 RECOVER_ORPHANS_ACTIVITY_WINDOW_SECONDS = 1200
 
-# 每任务最多检查的最近消息行数：单任务窗口内消息极少，覆盖静默期前的尾部产出
-# 足够；行数上限防极端历史任务（万行消息）在 claim 循环内拖慢回收判定。
 _MAX_ROWS_PER_TASK = 50
 
-# Issue #3741：连续相同 tool+input 指纹的判据至少需要 2 步才有意义；上限用于防御
-# 异常配置（如 10^9）把扫描拖慢——只读取封顶行数，超过上限的阈值永远不可能命中。
 _MIN_REPEAT_STEPS = 2
 _MAX_REPEAT_STEPS = 200
 
-# Issue #5970：JSON 规范化后的「语义空入参」形态。这些入参不构成可区分指纹——
-# atomcode 上游 tool.started 的 arguments 缺省即 "{}"，若照常参与指纹，同前缀的正常
-# 命令序列会被判成同一步（repeated_step 误杀）。与 #5249 双空降级同域、为其超集。
-# 含 JSON 空串 `'""'`：上游把入参落成 JSON 空串时，`json.loads('""')` → `''` →
-# `json.dumps('')` 归一后仍是 `'""'`（字符串非空但语义为空），一并闭合。
 _SEMANTIC_EMPTY_INPUTS = frozenset(("", "{}", "[]", "null", '""'))
 
 
@@ -108,10 +95,6 @@ def has_no_recent_activity(cursor, task_id, window_seconds: int,
     return not has_recent_activity(cursor, task_id, window_seconds, now_epoch=now_epoch)
 
 
-# ── Issue #5222：有效进展（工具心跳 / 消息产出）时间戳读取 ───────────────────
-#: 多取几行让解析失败的脏行不至于抹掉真实进展（同类消息在窗口内本就很少）。
-#: B2 数值登记（docs/issue-5222/plan.md §2.2.1）：20 = 窗内单类消息量上界（工具类
-#: 实际个位数）+ 脏行容错余量；再大会无谓拉长单任务的逐行扫描。
 
 _PROGRESS_PROBE_ROWS = 20
 
@@ -139,13 +122,6 @@ def _latest_epoch_of(cursor, task_id, types=None) -> float | None:
 
 
 def _latest_tool_row(cursor, task_id, types):
-    """最近一条**工具**行（``(type, created_at)``，时间不可解析的行跳过往前看）。
-
-    工具类判据只需要一次扫描就能回答两个问题：
-    「最后一次工具调用是什么时候」（``type`` 无关）与「现在是不是有工具在飞」
-    （最新一行是 ``tool_use`` 即为在飞）。查询按 `id DESC` 首见即最新；脏时间行跳过
-    继续往前，与 `_latest_epoch_of` 同口径。返回 ``None`` 表示没有可用的工具行。
-    """
     _types = tuple(types)
     _ph = ",".join("?" * len(_types))
     try:
@@ -157,8 +133,6 @@ def _latest_tool_row(cursor, task_id, types):
     except Exception:
         return None
     for _row in rows or []:
-        # 只接受 (type, created_at) 两列：形如单列的游标（测试替身/旧调用点）无法判定
-        # 事件类型，按「没有工具行」保守返回，不臆测。
         if not _row or len(_row) < 2:
             return None
         mtype, created_at = _row[0], _row[1]
@@ -170,16 +144,6 @@ def _latest_tool_row(cursor, task_id, types):
 
 
 def open_tool_epoch(cursor, task_id) -> float | None:
-    """在飞工具的起点：最后一条工具行是 `tool_use` 时它的时刻，否则 None。
-
-    「工具在飞」= 该工具已有 `tool_use`、尚无 `tool_result`/`tool_finish`。这回答的是
-    「引擎是不是正在等一条命令」，与「有进展」（工具已经产出）是两个事实，判据据此把
-    长命令/长终端输出和模型流中断区分开（`liveness.classify_progress` 的 tool_running）。
-
-    **仅测试/兼容入口**：`progress_timestamps` 用 `_latest_tool_row` 的一次扫描
-    同时给出 `last_tool_call_at` 与 `tool_open_since`。保留本函数供用例与只看在飞
-    事实的调用方，语义与合并口径一致。
-    """
     from src.domains.runtime.engine import liveness as _lv
     _row = _latest_tool_row(
         cursor, task_id, _lv.TOOL_USE_EVENT_TYPES | _lv.TOOL_RESULT_EVENT_TYPES)
@@ -191,13 +155,6 @@ def open_tool_epoch(cursor, task_id) -> float | None:
 
 def progress_timestamps(cursor, task_id, tool_types=None, progress_types=None,
                         reasoning_types=None) -> dict:
-    """判据要的四类时间戳 + 在飞起点（**四条查询**，合并工具行扫描少一次查询）。
-
-    `last_tool_call_at` 与 `tool_open_since` 由同一次工具行扫描得出（Issue #6614 复审：
-    合并后与原语义完全一致——仍是「最后一条工具行」）。只读、不加锁：调用方提供
-    持锁游标或锁外免锁读游标（`bulk_read.reader`）均可。异常返回全 None（调用方按
-    「无进展数据」保守处理）。
-    """
     from src.domains.runtime.engine import liveness
     _tool_row = _latest_tool_row(cursor, task_id, tool_types or liveness.TOOL_CALL_EVENT_TYPES)
     _tool_epoch = None if _tool_row is None else _tool_row[1]
@@ -215,28 +172,11 @@ def progress_timestamps(cursor, task_id, tool_types=None, progress_types=None,
     }
 
 
-# ── Issue #7137：批量时间戳读取（一次 GROUP BY + 一次主键取行）──────────────────
-#: 单条批量查询覆盖的任务 id 上限。running 任务远小于此，分块只为防御异常积压把
-#: 单条 SQL 撑到超长；分块不改变「每类事件取最新行」的口径。第二段按主键取行最多
-#: 5×块长 个占位符，取 150 使 SQLite 老库（变量上限 999）也不会撞上限。
 _BATCH_TASK_CHUNK = 150
 
 
 def collect_task_timestamps(cursor, task_ids, *, tool_types=None, progress_types=None,
                             reasoning_types=None) -> dict | None:
-    """批量读各任务的心跳/活动/工具/推理/有效进展时间戳，替代逐任务单查。
-
-    与逐任务 ``last_heartbeat_epoch`` / ``progress_timestamps`` 同口径：每类事件取
-    「最新 id」那一行（id 自增，最新 id 即最近写入）。返回 ``{task_id: {...}}``：
-    ``last_heartbeat_at`` / ``last_activity_at`` / ``last_tool_call_at`` /
-    ``last_reasoning_at`` / ``last_effective_progress_at`` / ``tool_open_since``；
-    另带 ``needs_fallback``——某类事件的最新行时间不可解析（脏行）时为真，调用方
-    据此回退逐任务 ``progress_timestamps``（后者会向前多取几行找回可解析时刻）。
-
-    查询失败返回 ``None``（与「任务没有消息」的空结果区分），调用方必须整批回退
-    逐任务读取，不得把读失败当成「无进展数据」——那会把所有 running 任务误判停滞。
-    只读：用锁外免锁读游标（``bulk_read.reader``）或持锁游标均可，本函数不加锁。
-    """
     from src.domains.runtime.engine import liveness
     out: dict = {}
     ids = []
@@ -409,9 +349,6 @@ def repeated_tool_steps(cursor, task_id, window_seconds: int, min_repeats: int,
             break
         _fp = _tool_input_fingerprint(_tool, _input_json)
         if not _fp:
-            # Issue #5970：语义空入参（atomcode 恒 "{}"）不可比对 → 跳过该步、不计入连续
-            # 计数。不在此 break：break 会让「空入参与非空入参混排」提前截断计数，掩盖
-            # 真实空转；跳过只丢该步证据，同 tool+同非空入参的连续语义保持不变。
             _skipped += 1
             continue
         if not _base_fp:

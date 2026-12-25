@@ -1,4 +1,3 @@
-"""auth 内嵌 mgmt：facade 直调 + 模块级 enforce。"""
 
 import pytest
 

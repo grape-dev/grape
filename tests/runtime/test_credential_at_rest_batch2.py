@@ -1,11 +1,3 @@
-"""2026-12-19 批次 2：退役列清理 + 会话令牌加密（#5 家族收口）回归锁。
-
-覆盖：
-- T1 scrub_retired_plaintext_credentials：清空非空值、幂等、dry-run 不写
-- T2 encrypt_session_repo_tokens：明文就地加密、密文跳过、解密回环、幂等
-- T3 写侧 _enc_session_token：非空→密文，空串直通
-- T4 读侧 _decrypt_session_token：明文直通 / 密文解密 / 坏信封→空串
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -32,7 +24,6 @@ def rt_db(monkeypatch):
         conn.close()
 
 
-# ===== T1 退役列清理 =====
 
 def test_scrub_clears_retired_columns_and_is_idempotent(monkeypatch, rt_db):
     from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
@@ -50,7 +41,6 @@ def test_scrub_clears_retired_columns_and_is_idempotent(monkeypatch, rt_db):
 
     rep = scrub()
     assert rep["scrubbed"] == 2
-    # 死表一行不动（本迁移不写死表）
     assert rt_db.execute("SELECT gitcode_api_token FROM user_accounts WHERE id='u1'").fetchone()[0] == "pat-1"
     assert rt_db.execute("SELECT COUNT(*) FROM agent_tasks WHERE repo_gitcode_token!=''").fetchone()[0] == 0
 
@@ -91,11 +81,9 @@ def test_dead_table_retirement_is_dry_run_by_default(monkeypatch, rt_db):
     from src.domains.mgmt.migrations.dead_table_retirement import drop_dead_tables
 
     rep = drop_dead_tables(True)
-    # 本测试库无这两张表：只报告存在性，不报错
     assert rep["dry_run"] is True and rep["dropped"] == []
 
 
-# ===== T2 会话令牌加密迁移 =====
 
 def test_encrypt_session_tokens_roundtrip_and_idempotent(monkeypatch, rt_db):
     from src.domains.mgmt.auth.credential_crypto import decrypt, is_ciphertext
@@ -120,7 +108,6 @@ def test_encrypt_session_tokens_roundtrip_and_idempotent(monkeypatch, rt_db):
     assert rep["encrypted"] == 0 and rep["skipped"] == 1
 
 
-# ===== T3/T4 读写接缝 =====
 
 def test_enc_session_token_encrypts_and_passes_empty(monkeypatch):
     from src.domains.mgmt.auth.credential_crypto import decrypt, is_ciphertext
@@ -141,10 +128,8 @@ def test_decrypt_session_token_handles_plain_cipher_and_garbage(monkeypatch):
     assert _decrypt_session_token(None) == ""
     assert _decrypt_session_token("plain-tok") == "plain-tok"
     assert _decrypt_session_token(encrypt("secret-tok")) == "secret-tok"
-    # 坏信封 / 未知 kid：按空串（回落运行时现取），绝不把密文当 token
     assert _decrypt_session_token("no-such-kid:AAAA:BBBB") == ""
 
-# ===== 2026-12-19 第三轮复核：清理迁移失败语义 / 会话 token fail-closed =====
 
 def test_scrub_migration_is_runtime_owned():
     from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import MIGRATION
@@ -180,7 +165,6 @@ def test_enc_session_token_fails_closed_when_encrypt_unavailable(monkeypatch):
     assert rt_public._enc_session_token("tok-abc") == "", "加密失败不得回落明文落库"
 
 def test_scrub_and_session_probe_propagate_non_missing_db_error(monkeypatch):
-    """探测遇到锁超时/连接错误不得伪装成「表不存在」后盖章。"""
     from contextlib import nullcontext
     import src.kernel.session_manager as sm
     from src.domains.runtime.migrations.scrub_retired_plaintext_credentials import (
@@ -216,7 +200,6 @@ def test_scrub_and_session_probe_propagate_non_missing_db_error(monkeypatch):
 
 
 def test_dead_table_retirement_backup_before_drop_and_audit(monkeypatch, tmp_path):
-    """CS8-02：DROP 前必须落 JSON 备份；成功路径写审计且 detail 不含凭据值。"""
     from contextlib import contextmanager
     import json
     import src.kernel.db_registry as reg
@@ -268,7 +251,6 @@ def test_dead_table_retirement_backup_before_drop_and_audit(monkeypatch, tmp_pat
 
 
 def test_dead_table_retirement_backup_failure_refuses_drop(monkeypatch, tmp_path):
-    """CS8-02：备份失败必须拒绝 DROP，并写失败审计。"""
     from contextlib import contextmanager
     import src.kernel.db_registry as reg
     import src.api.db_setup as db_setup
@@ -306,7 +288,6 @@ def test_dead_table_retirement_backup_failure_refuses_drop(monkeypatch, tmp_path
 
 
 def test_dead_table_backup_plaintext_fallback_and_legacy_read(monkeypatch, tmp_path):
-    """CS3-08: encrypt 明文回落时仍可读回；旧版明文 JSON 备份也可读；不改已有目录权限。"""
     import json
     import os
     import src.domains.mgmt.auth.credential_crypto as cc

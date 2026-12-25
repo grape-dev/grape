@@ -1,8 +1,3 @@
-"""Issue #6933：pull_request_updated 的 pipeline QA 派发按「实际已审 head」去重。
-
-``run_a2a_dispatch`` 的 #6675 折叠只覆盖 A2A 端点与队列 drain；pipeline 阶段派发
-与 PR 订阅绕过它。同 head 的 PR 更新若不再折叠，就会再起一个 QA 会话空转。
-"""
 from src.domains.runtime.event_store import append_event
 from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY
 
@@ -81,8 +76,6 @@ class TestPipelineQaReviewDedupe(A2AGuardTestBase):
         assert self._fold(evt) == {}
 
     def test_enqueue_path_applies_dedupe_before_task_creation(self):
-        """行为断言：同 head 的 QA 派发经 _enqueue_pipeline_task 被去重折叠，
-        不创建 task（enqueue_task 未调用）；不同 head 放行（enqueue_task 调用）。"""
         from unittest.mock import patch
         from src.domains.runtime.pipeline.event_pipeline import _enqueue_pipeline_task
         from src.kernel.session_manager import db, db_lock
@@ -98,10 +91,8 @@ class TestPipelineQaReviewDedupe(A2AGuardTestBase):
         assert row, "seed should create a runtime"
         runtime_id = row[0]
 
-        # 种一条已完成的 QA 审查事件（同 head）
         self._seed_completed_qa()
 
-        # 同 head → 去重折叠，不创建 task
         evt_same = self._evt()
         seq_same = append_event(
             repo_key=REPO_KEY, event_type="pull_request_updated",
@@ -123,7 +114,6 @@ class TestPipelineQaReviewDedupe(A2AGuardTestBase):
         assert result == "", f"same-head QA should be deduped, got {result!r}"
         mock_enqueue.assert_not_called()
 
-        # 不同 head → 放行，创建 task
         evt_diff = self._evt(payload={
             "pull_request": {"number": int(PR), "head": {"sha": NEW_HEAD}}})
         seq_diff = append_event(

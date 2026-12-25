@@ -8,21 +8,13 @@ from datetime import datetime, timezone
 from src.kernel.config import log
 from src.kernel.env_values import env_float, env_int
 
-#: 观测去重窗口（秒）：窗口内同一仓库/来源/request-id 只完整告警一次。
-# <undecided: 需告警去重窗口的告警量/时效测量>（docs/issue-6045/pending-values.md）
-# 当前 60.0 为临时工作值，env GRAPE_REPO_ARCHIVE_ALERT_WINDOW_SECONDS 可覆盖。
 _ALERT_WINDOW_ENV = "GRAPE_REPO_ARCHIVE_ALERT_WINDOW_SECONDS"
 _ALERT_WINDOW_S = 60.0
-#: 去重状态表容量上限（超限淘汰过期键）。
-# <undecided: 需告警状态表容量与内存测量>（同上登记处）
-# 当前 4096 为临时工作值，env GRAPE_REPO_ARCHIVE_ALERT_STATE_CAP 可覆盖。
 _ALERT_STATE_CAP_ENV = "GRAPE_REPO_ARCHIVE_ALERT_STATE_CAP"
 _ALERT_STATE_CAP = 4096
 _ALERT_STATE: dict = {}
 _ALERT_LOCK = threading.Lock()
 
-#: 活跃态兜底：与 service.TASK_CLAIMABLE_STATUSES 对齐并补 dispatched（在途）。
-#: 实际取值优先从 service 单一来源派生，避免 pending 漏出告警清单。
 _ACTIVE_STATUSES_FALLBACK = ("queued", "pending", "dispatched", "running")
 
 
@@ -30,7 +22,7 @@ def _active_statuses() -> tuple:
     try:
         from src.domains.runtime.engine.service import TASK_CLAIMABLE_STATUSES
         return tuple(dict.fromkeys(tuple(TASK_CLAIMABLE_STATUSES) + ("dispatched",)))
-    except Exception:  # noqa: BLE001 - 导入失败保留兜底集合
+    except Exception:
         return _ACTIVE_STATUSES_FALLBACK
 
 
@@ -44,7 +36,7 @@ def _repo_key_candidates(repo_key: str) -> list:
         for candidate in repo_key_candidates(raw) or ():
             if candidate and candidate not in out:
                 out.append(candidate)
-    except Exception as e:  # noqa: BLE001 - 候选解析失败保留原文
+    except Exception as e:
         log.debug(f"repo_archive_watch: repo_key candidates fallback for {raw}: {e}")
     return out
 
@@ -72,8 +64,6 @@ def _should_emit(repo_key: str, source: str, request_id: str) -> bool:
         _ALERT_STATE[key] = now
         cap = _alert_state_cap()
         if len(_ALERT_STATE) > cap:
-            # 先淘汰窗口外过期键；仍超限则按最旧时间戳强制淘汰至 cap
-            # （CS-02：窗口内全新鲜也要淘汰最旧，防去重键无界增长）。
             for stale in [k for k, ts in _ALERT_STATE.items()
                           if now - ts > window]:
                 _ALERT_STATE.pop(stale, None)
@@ -103,7 +93,7 @@ def _active_tasks_for_repo(repo_key: str) -> list:
              "agent_type": r[3], "status": r[4]}
             for r in rows
         ]
-    except Exception as e:  # noqa: BLE001 - 观测链 DB 故障只降级
+    except Exception as e:
         log.warning(f"repo_archive_watch: active task probe failed repo={repo_key}: {e}")
         return []
 
@@ -132,12 +122,6 @@ def classify_write_failure(repo_key: str, text: str, *, evidence: str = "",
 
 def build_push_failure_entry(repo_key: str, push_result: dict, err: str,
                              evidence: str = "", warn=None) -> dict:
-    """推送失败 → 任务结果条目；两条 linked-PR 推送路径共用同一构造。
-
-    先取 ``guarded_push`` 回带的结构化 ``error_code``；再尝试把「仓库状态故障」
-    （归档/只读等）归一为结构化证据并观测——观测异常不改变失败语义，仅经 ``warn``
-    留痕。返回的条目最终进入任务结果，供归因面消费。
-    """
     entry = {"repo_key": repo_key, "status": "failed",
              "reason": f"push: {str(err or '')[:100]}"}
     _code = (push_result or {}).get("error_code")
@@ -154,14 +138,13 @@ def build_push_failure_entry(repo_key: str, push_result: dict, err: str,
                 "failed_at": archive.get("failed_at") or "",
                 "archive_reason": archive.get("reason") or "",
             })
-    except Exception as e:  # noqa: BLE001 - 观测失败不改变失败语义
+    except Exception as e:
         if warn:
             warn(f"repo_archive observe failed {repo_key}: {e}")
     return entry
 
 
 def _repo_key_identity_error(repo_key: str) -> str:
-    """结构合法性判据：复用 repo_key 的解析与出站校验（返回空串=合法）。"""
     from src.kernel.repo_key import parse_repo_key, validate_owner_repo
     provider, owner, repo = parse_repo_key(repo_key)
     return validate_owner_repo(owner, repo, provider=provider)
@@ -196,7 +179,7 @@ def observe_repo_archived(repo_key: str, *, source: str, payload: dict | None = 
             return result
         try:
             tasks = _active_tasks_for_repo(resolved_key)
-        except Exception as e:  # noqa: BLE001 - 任务探测故障只降级为空清单
+        except Exception as e:
             log.warning(f"repo_archive_watch: active task probe failed "
                         f"repo={resolved_key}: {e}")
             tasks = []
@@ -227,9 +210,9 @@ def observe_repo_archived(repo_key: str, *, source: str, payload: dict | None = 
                     "evidence": str(evidence or "")[:300],
                 },
             )
-        except Exception as e:  # noqa: BLE001 - 审计失败只降级
+        except Exception as e:
             log.warning(f"repo_archive_watch: audit failed repo={resolved_key}: {e}")
-    except Exception as e:  # noqa: BLE001 - 观测链整体 fail-open
+    except Exception as e:
         log.warning(f"repo_archive_watch: observe failed repo={resolved_key} "
                     f"source={source}: {e}")
     return result

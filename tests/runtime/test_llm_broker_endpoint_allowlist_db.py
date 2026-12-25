@@ -1,11 +1,3 @@
-"""白名单 DB 面（spec §C4.5 演进项）回归。
-
-钉面三件事：
-1. 写入口安全边界：DB 只能在代码底座上追加只读查询类端点——管理面/写方法
-   写入即 400（管理台被攻破≠白名单形同虚设）；
-2. 按任务快照：任务首请求取一次、任务期内不重取（变更对新任务生效）；
-3. external 传递：/resolve-token 响应带 allowed_endpoints，proxy 钉任务。
-"""
 
 from __future__ import annotations
 
@@ -23,7 +15,6 @@ from src.domains.runtime.routes.llm_proxy import (
 )
 
 
-# ===== 写入口校验 =====
 
 def test_validate_none_keeps_current():
     assert s.validate_allowed_endpoints(None) is None
@@ -70,24 +61,18 @@ def test_validate_rejects_malformed():
             s.validate_allowed_endpoints(json.dumps([ep]))
 
 
-# ===== 判定：extra 只能追加，不能收缩底座 =====
 
 def test_extra_appends_but_floor_unchanged():
-    extra = [("GET", "models/config"), ("POST", "moderations")]  # moderations 假设被放行(测试值)
-    # 底座照常
+    extra = [("GET", "models/config"), ("POST", "moderations")]
     assert allowed("chat/completions", "POST") is True
     assert allowed("models", "GET") is True
-    # extra 追加命中
     assert allowed("models/config", "GET", extra=extra) is True
     assert allowed("v1/models/config", "GET", extra=extra) is True
-    assert allowed("models/config/deep/x", "GET", extra=extra) is True  # 前缀族
-    # extra 方法不符 → 拒
+    assert allowed("models/config/deep/x", "GET", extra=extra) is True
     assert allowed("models/config", "POST", extra=extra) is False
-    # 管理面不在 extra（写入口已拦，这里是防御纵深）→ 拒
     assert allowed("files", "GET", extra=extra) is False
 
 
-# ===== 按任务快照 =====
 
 async def test_task_snapshot_fetched_once(monkeypatch):
     calls = []
@@ -106,13 +91,11 @@ async def test_task_snapshot_fetched_once(monkeypatch):
     e2 = await _task_endpoint_extra("t-snap")
     assert e1 == e2 == [("GET", "models/config")], (e1, calls)
     assert len(calls) == 1, "任务期内只取一次（快照语义）"
-    # 顺序请求/流结束不释放快照；仅显式释放或 TTL 到期才重建
     lp._TASK_STREAMS.clear()
     e3 = await _task_endpoint_extra("t-snap")
     assert e3 == e1 and len(calls) == 1
     _release_task_endpoints("t-snap")
     assert "t-snap" not in lp._TASK_ENDPOINTS
-    # 释放后新任务重新取（变更生效点）
     await _task_endpoint_extra("t-snap")
     assert len(calls) == 2
 
@@ -149,7 +132,6 @@ async def test_external_cache_hit_pins_snapshot_without_db(monkeypatch):
     out1 = await lp._resolve_token_via_control_plane("tok-ext")
     assert out1["task_id"] == "t-ext" and calls["n"] == 1
     assert await lp._task_endpoint_extra("t-ext") == [("GET", "models/config")]
-    # 缓存命中：即使快照被清（模拟进程内过期/释放），命中也会重新钉快照，且零 HTTP/零 DB
     lp._release_task_endpoints("t-ext")
     import src.domains.runtime.llm_broker_settings as _s
 
@@ -175,10 +157,8 @@ async def test_external_missing_snapshot_never_reads_settings_db(monkeypatch):
     assert await lp._task_endpoint_extra("t-missing") == []
 
 
-# ===== settings 管道 =====
 
 def test_update_settings_roundtrip_endpoint(monkeypatch):
-    """update_settings 写入 allowed_endpoints 并读回（真表）。"""
     import sqlite3
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     lock = threading.Lock()
@@ -189,21 +169,19 @@ def test_update_settings_roundtrip_endpoint(monkeypatch):
     s.update_settings("off", "", "tester", allowed_endpoints='["GET models/config"]')
     got = s.get_settings(force=True)
     assert json.loads(got["allowed_endpoints"]) == ["GET models/config"]
-    # None 保留 / "" 清空
-    s.update_settings("off", "", "tester")  # 未提交 → 保留
+    s.update_settings("off", "", "tester")
     assert s.get_settings(force=True)["allowed_endpoints"]
     s.update_settings("off", "", "tester", allowed_endpoints="")
     assert s.get_settings(force=True)["allowed_endpoints"] == ""
 
 
-# ===== CS1-14（PR #4547 第5轮）：写入口与转发判定共用一份段判定 =====
 
 @pytest.mark.parametrize("ep", [
-    "GET models\x00files",        # NUL：settings 旧实现漏拒，已并入共享判定
-    "GET %66iles",                # 编码黑名单首段（解码后 = files）
-    "GET files%2f",               # 编码斜杠分隔
-    "GET models/\\x00",           # 段内 NUL
-    "GET %2e%2e/%2e%2e/admin",    # 双重编码穿越
+    "GET models\x00files",
+    "GET %66iles",
+    "GET files%2f",
+    "GET models/\\x00",
+    "GET %2e%2e/%2e%2e/admin",
 ])
 def test_validate_rejects_encoded_or_nul_paths(ep):
     with pytest.raises(ValueError):
@@ -211,12 +189,10 @@ def test_validate_rejects_encoded_or_nul_paths(ep):
 
 
 def test_proxy_and_settings_share_segment_normalization():
-    """同一危险串在写入口与转发判定（safe_path_segments）必须同判。"""
     from src.domains.runtime.llm_broker_settings import safe_path_segments
     for ep in ("models\x00files", "%2e%2e/files", "models//x", "models/./x"):
         with pytest.raises(ValueError):
             s.validate_allowed_endpoints(json.dumps([f"GET {ep}"]))
         assert safe_path_segments(ep) is None
-    # 合法端点两处同放
     assert safe_path_segments("models/config") == ["models", "config"]
     s.validate_allowed_endpoints(json.dumps(["GET models/config"]))

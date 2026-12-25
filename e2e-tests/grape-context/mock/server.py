@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Local mock Git platform (GitHub-style API + smart HTTP git) and LLM endpoint."""
 from __future__ import annotations
 
 import base64

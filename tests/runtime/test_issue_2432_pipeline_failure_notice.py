@@ -1,11 +1,3 @@
-"""Issue #2432：流水线节点失败终态、路线图失败态与飞书群通知去重。
-
-覆盖：
-- 失败终态统一：执行失败 / 超时（timeout_failed）/ 重试耗尽均收敛为 failed；
-- 失败节点名落库（events.failed_node）；
-- 路线图失败态展示（node_status=3 + failed_node / failed_node_name）；
-- 通知去重：按「需求+节点」绑定节点状态周期，恢复后再次失败可再次通知。
-"""
 import os
 import sys
 
@@ -40,19 +32,15 @@ def _get_event(seq):
         return c.fetchone()
 
 
-# ---------------------------------------------------------------- 1. 失败终态统一
 
 def test_timeout_and_retry_exhausted_map_to_failed_terminal():
-    """超时 / 重试耗尽与执行失败统一收敛为事件 failed（失败判定口径一致）。"""
     from src.domains.runtime.engine.cascade import cascade_event_terminal_state
     assert cascade_event_terminal_state("failed")[0] == "failed"
     assert cascade_event_terminal_state("timeout_failed")[0] == "failed"
-    # 重试耗尽最终写任务 failed，事件终态同为 failed
     assert cascade_event_terminal_state("failed", exit_code=0)[0] == "failed"
 
 
 def test_failed_terminal_persists_failed_node():
-    """失败终态落库失败节点名（执行失败 / 超时 / 重试耗尽均走同一终态收口）。"""
     from src.domains.runtime.event_store import update_event_complete
     _seed_event(2432001, status="running")
     update_event_complete(2432001, "failed", exit_code=1, result="执行失败")
@@ -70,7 +58,6 @@ def test_timeout_failed_event_persists_failed_node():
     assert failed_node == "qa"
 
 
-# ---------------------------------------------------------------- 2. 路线图失败态
 
 def test_roadmap_node_shows_failed_status_and_node_name():
     from src.domains.runtime.pipeline_status import compute_node_statuses
@@ -84,7 +71,6 @@ def test_roadmap_node_shows_failed_status_and_node_name():
     assert statuses == [2, 3]
     assert nodes[1]["failed_node"] == "coding"
     assert nodes[1]["failed_node_name"] == "Coding"
-    # 失败原因不外露（节点仅输出失败节点名）
     assert "result" not in nodes[1]
     assert "reason" not in nodes[1]
 
@@ -100,7 +86,6 @@ def test_roadmap_node_not_failed_has_no_failed_node():
     assert nodes[0]["failed_node_name"] == ""
 
 
-# ---------------------------------------------------------------- 3. 通知去重
 
 def test_dedupe_by_node_state_cycle():
     from src.domains.runtime.pipeline_failure_notify import should_notify_for_cycle
@@ -121,7 +106,6 @@ def test_notify_skips_duplicate_failure_cycle(monkeypatch):
         return {"queued": 1, "reason": ""}
 
     monkeypatch.setattr(N, "notify_repo_group", _fake)
-    # 上一终态 failed → 同一失败周期，不重复通知
     _seed_event(2432010, status="failed")
     res = notify_node_failure(RK, "#2432", "coding", 2432011)
     assert res["notified"] is False
@@ -139,7 +123,6 @@ def test_notify_after_node_recovered(monkeypatch):
         return {"queued": 1, "reason": ""}
 
     monkeypatch.setattr(N, "notify_repo_group", _fake)
-    # 失败 → 恢复（completed）→ 再次失败：新周期需再次通知
     _seed_event(2432020, status="failed")
     _seed_event(2432021, status="completed")
     res = notify_node_failure(RK, "#2432", "coding", 2432022)
@@ -148,7 +131,6 @@ def test_notify_after_node_recovered(monkeypatch):
     text = calls[0][2]
     assert "#2432" in text
     assert "Coding" in text or "coding" in text
-    # 不含失败原因
     assert "失败原因" not in text
 
 
@@ -160,7 +142,6 @@ def test_failure_text_contains_issue_and_node_only():
     assert "失败节点：Coding Agent" in text
     assert "原因" not in text
 
-# ---------------------------------------------------------------- 4. 公共提取 helper
 
 def test_extract_failed_node_prefers_node_level_name():
     from src.domains.runtime.pipeline_status import extract_failed_node
@@ -172,12 +153,10 @@ def test_extract_failed_node_prefers_node_level_name():
          "failed_node": "qa", "failed_node_name": "QA Agent"},
     ]
     assert extract_failed_node(nodes) == ("coding", "Coding Agent")
-    # 兼容 statuses 列表调用（菜单流水线页）
     assert extract_failed_node(nodes, [2, 3, 3]) == ("coding", "Coding Agent")
     assert extract_failed_node([{"id": "vod", "node_status": 2}]) == ("", "")
 
 
-# ---------------------------------------------------------------- 5. 群通知范围/开关/机器人
 
 def test_notify_repo_group_only_feishu_enabled_and_matching_app(monkeypatch):
     from src.domains.runtime.im import notify as N
@@ -213,7 +192,6 @@ def test_notify_repo_group_only_feishu_enabled_and_matching_app(monkeypatch):
         res = N.notify_repo_group(rk, "pipeline_failed", "x", issue_number=1,
                                   discriminator="coding:1")
         assert res == {"queued": 1, "reason": ""}
-        # 仅飞书且通知开关开启的绑定；按绑定 im_app_id 选安装
         assert [c.get("app_id") for c in inst_calls] == ["app-feishu"]
         assert [c.get("channel_chat_id") for c in enqueued] == ["chat-feishu"]
     finally:

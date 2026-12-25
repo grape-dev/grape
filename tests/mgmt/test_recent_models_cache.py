@@ -1,10 +1,3 @@
-"""recent_models 进程级缓存的行为分支。
-
-缓存只喂一个展示字段，但它的键与返回值都容易静默出错：键做成「可见引擎集合」时，分页与
-筛选各自 miss 一次，缓存形同不存在；返回值不隔离时，调用方改一下就把别人看到的数据改掉；
-TTL 判定写反会永远返回陈旧值。这些都不抛异常，所以这里断言「聚合被调用了几次」与「返回值
-是否与缓存共享对象」，而不是断言响应文案。
-"""
 
 import pytest
 
@@ -13,7 +6,6 @@ from src.domains.mgmt.routes import settings as mgmt_settings
 
 @pytest.fixture()
 def fake_aggregate(monkeypatch):
-    """让聚合走 fallback 路径，并记录每次被查的引擎集合。"""
     calls = {"n": 0, "ids": []}
 
     def _fake(ids):
@@ -42,12 +34,10 @@ def test_subset_request_reuses_per_engine_entries(fake_aggregate):
     assert fake_aggregate["n"] == 1
     assert sorted(first) == [21, 22, 23]
 
-    # 同一页的子集：全部命中，不再聚合
     sub = mgmt_settings._recent_models_by_runtime([21, 22])
     assert fake_aggregate["n"] == 1
     assert sorted(sub) == [21, 22]
 
-    # 翻到下一页只多一个新引擎：只查缺的那一个，且命中与未命中都要出现在返回里
     mixed = mgmt_settings._recent_models_by_runtime([21, 22, 24])
     assert fake_aggregate["n"] == 2
     assert fake_aggregate["ids"][-1] == [24]
@@ -97,5 +87,5 @@ def test_cache_capacity_clear(fake_aggregate):
 
 def test_empty_input_bypasses_cache(fake_aggregate):
     assert mgmt_settings._recent_models_by_runtime([]) == {}
-    assert mgmt_settings._recent_models_by_runtime(None) == {}  # type: ignore[arg-type]
+    assert mgmt_settings._recent_models_by_runtime(None) == {}
     assert fake_aggregate["n"] == 0

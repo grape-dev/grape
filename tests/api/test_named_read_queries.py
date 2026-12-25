@@ -1,4 +1,3 @@
-"""runtime.public 命名查询白名单单测（P4 读路径）。"""
 import contextlib
 import pytest
 
@@ -62,14 +61,12 @@ def test_capability_query_keeps_all_wildcard():
 
 
 def test_account_queries_match_the_real_call_sites():
-    # 这两条必须与 engine_select._repo_user_id 里的 SQL 同形（曾因自己编列名 external_login 报 1054）
     login_sql = rt._READ_QUERIES["account_id_by_platform_login"]
     assert "NOT IN ('', '0')" in login_sql and "EXISTS (SELECT 1 FROM external_identities" in login_sql
     assert "LOWER(ei.external_login)=LOWER(%s)" in login_sql
     ext_sql = rt._READ_QUERIES["grape_user_id_by_external_id"]
     assert "FROM external_identities" in ext_sql and "external_id=%s" in ext_sql
 
-# ---------- mgmt 域命名查询（runtime 代码读 mgmt 表） ----------
 def test_mgmt_registry_exists_and_is_whitelisted(monkeypatch):
     from src.domains.mgmt import public as mp
 

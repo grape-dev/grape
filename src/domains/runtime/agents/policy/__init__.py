@@ -12,11 +12,6 @@ _policy_audit_lock = threading.Lock()
 
 
 def configure_policy_manager(*, detector=None, guard=None, audit=None):
-    """Install a real (non-Null) policy manager for this process.
-
-    Startup paths must call this (or ensure_policy_manager) before accepting
-    tasks; execution paths use ensure_policy_manager as a defensive fallback.
-    """
     from .guard.prompt_injection import RuleBasedDetector
     from .guard.command_guard import RegexCommandGuard
 
@@ -33,12 +28,6 @@ _policy_audit_logger = None
 
 
 def get_policy_audit_logger():
-    """Return a cached local policy audit logger; never block task execution.
-
-    Path is configurable via GRAPE_POLICY_AUDIT_PATH. If the audit file cannot
-    be initialized we log a warning and fall back to NullAuditLogger so logging
-    availability never changes normal task outcomes.
-    """
     global _policy_audit_logger
     if _policy_audit_logger is not None:
         return _policy_audit_logger
@@ -55,8 +44,6 @@ def get_policy_audit_logger():
                 candidates.append(os.path.join(LOG_DIR, "policy-audit.jsonl"))
             except Exception as exc:
                 log.debug("policy audit LOG_DIR unavailable (%s); trying home fallback", type(exc).__name__)
-            # Do not fall back to a shared world-writable temp directory; the
-            # local audit file stays under the user's home and is created 0700.
             _home_fallback = os.path.join(
                 os.path.expanduser("~"), ".grape", "policy-audit", "policy-audit.jsonl")
             try:
@@ -82,10 +69,6 @@ def get_policy_audit_logger():
 
 
 def ensure_policy_manager():
-    """Return a real policy manager, upgrading the default Null manager once.
-
-    Test doubles without ``is_null`` are preserved.
-    """
     global policy_manager
     if not getattr(policy_manager, "is_null", False):
         return policy_manager

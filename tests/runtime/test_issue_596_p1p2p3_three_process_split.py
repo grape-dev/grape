@@ -1,14 +1,3 @@
-"""P1-P3 tests for Issue #596: three-process split.
-
-Covers (design doc docs/weekly-09/grape-three-process-split-design.md):
-- P1: three entry modules exist and expose FastAPI apps with the right
-  route sets (A: user-facing; B: webhook+events ops; C: runtime+tasks)
-- P1: runtime_view.py re-registers user-facing GET/PUT endpoints from runtime.py
-- P1: events.py exposes ops_router with B-process operation endpoints
-- P1: nginx config routes the three upstreams; systemd units for 3 services
-- P2: sweep_once split — sweep_events_loop (B) + sweep_tasks_loop (C)
-- P3: table_maintenance split lock keys (tasks → C, messages → A)
-"""
 
 import asyncio
 
@@ -24,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]  # worktree root = repo root (tests/ sits at top level)
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 class TestProcessEntries:
     def test_grape_server_module_importable(self):
@@ -40,7 +29,6 @@ class TestProcessEntries:
         assert grape_worker_server.app is not None
 
     def test_a_process_routes_user_facing(self):
-        """A 进程包含用户面路由前缀，且不含 webhook（B 职责）。"""
         from src.api import grape_server
         prefixes = _app_paths(grape_server.app)
         for expect in ("/api/auth", "/api/repos", "/api/dashboard", "/api/chat",
@@ -50,25 +38,20 @@ class TestProcessEntries:
             "A process must not serve /webhook (B responsibility)"
 
     def test_b_process_routes_webhook_and_events_ops(self):
-        """B 进程包含 webhook + A2A + events 操作端点，且不含用户面查看端点。"""
         from src.api import grape_event_server
         prefixes = _app_paths(grape_event_server.app)
         assert any(p.startswith("/webhook/") for p in prefixes), "B missing /webhook/"
         assert any(p.startswith("/api/a2a") for p in prefixes), "B missing /api/a2a"
-        # events 操作端点在 B
         assert any(p.startswith("/api/events/") and p.endswith("/terminate")
                    for p in prefixes), "B missing events terminate"
         assert any(p.startswith("/api/events/") and p.endswith("/redispatch")
                    for p in prefixes), "B missing events redispatch"
-        # GET 详情查看端点不在 B
         assert not any(p == "/api/events/detail/{seq}" for p in prefixes), \
             "B must not serve GET /events/detail (A responsibility)"
-        # 用户面路由不在 B
         assert not any(p.startswith("/api/dashboard") for p in prefixes), \
             "B must not serve user-facing dashboard"
 
     def test_c_process_routes_runtime_and_tasks(self):
-        """C 进程包含 runtime Worker 协议 + tasks 自报端点。"""
         from src.api import grape_worker_server
         prefixes = _app_paths(grape_worker_server.app)
         for expect in ("/api/runtime/register", "/api/runtime/heartbeat",
@@ -102,13 +85,6 @@ class TestProcessEntries:
             "C must not run task_messages table maintenance (A responsibility)"
 
 def _iter_app_routes(app):
-    """产出 app 上全部注册的 APIRoute 对象（兼容 fastapi>=0.141 惰性 _IncludedRouter）。
-
-    fastapi>=0.141：include_router 产生惰性 _IncludedRouter（无 .path），旧写法
-    `[r.path for r in app.routes if hasattr(r, "path")]` 会漏掉全部子路由。
-    展开其 effective_candidates().original_route 取实际注册的 APIRoute
-    （路由确已注册，可用 app.openapi() 交叉验证）。
-    """
     for r in app.routes:
         if getattr(r, "path", None):
             yield r
@@ -122,14 +98,13 @@ def _iter_app_routes(app):
             pass
 
 def _app_paths(app) -> list[str]:
-    """收集 app 上全部注册路由的 path。"""
     return [r.path for r in _iter_app_routes(app)]
 
 class TestRuntimeViewRouter:
     def test_runtime_view_router_importable(self):
         from src.domains.runtime.routes import runtime_view
         assert runtime_view.view_router is not None
-        assert runtime_view.router is runtime_view.view_router  # backward-compat alias
+        assert runtime_view.router is runtime_view.view_router
 
     def test_runtime_view_has_user_facing_get_endpoints(self):
         from src.domains.runtime.routes import runtime_view
@@ -157,7 +132,6 @@ class TestRuntimeViewRouter:
             assert (path, ("PUT",)) in paths, f"runtime_view missing PUT {path}"
 
     def test_runtime_view_excludes_worker_protocol_endpoints(self):
-        """Worker 协议 POST 端点不在 runtime_view（归 runtime.py / C 进程）。"""
         from src.domains.runtime.routes import runtime_view
         paths = {r.path for r in runtime_view.view_router.routes}
         assert "/api/runtime/register" not in paths
@@ -167,7 +141,6 @@ class TestRuntimeViewRouter:
                 f"worker claim endpoints must stay in runtime.py: {p}"
 
     def test_runtime_view_registers_original_functions(self):
-        """视图端点复用 runtime.py 原函数对象（单一实现源）。"""
         from src.domains.runtime.routes import runtime_view, runtime
         by_path = {r.path: r.endpoint for r in runtime_view.view_router.routes}
         for path, fn_name in (
@@ -182,7 +155,6 @@ class TestRuntimeViewRouter:
     def test_a_process_includes_runtime_view_router(self):
         from src.api import grape_server
         from src.domains.runtime.routes import runtime_view
-        # include_router copies route objects, so compare (path, methods, endpoint)
         view = {(getattr(r, "path", ""), tuple(sorted(getattr(r, "methods", ()))),
                  id(getattr(r, "endpoint", None))) for r in runtime_view.view_router.routes}
         included = {(getattr(r, "path", ""), tuple(sorted(getattr(r, "methods", ()))),
@@ -190,7 +162,6 @@ class TestRuntimeViewRouter:
         assert view & included, "A process must include runtime_view router routes"
 
     def test_a_process_excludes_worker_protocol_endpoints(self):
-        """A 进程不含 Worker 协议端点（register/heartbeat/claim 归 C 进程）。"""
         from src.api import grape_server
         a = {(getattr(r, "path", ""), m) for r in _iter_app_routes(grape_server.app)
              for m in getattr(r, "methods", ())}
@@ -202,7 +173,7 @@ class TestEventsOpsRouter:
     def test_events_module_exposes_ops_router(self):
         from src.domains.runtime.routes import events
         assert events.ops_router is not None
-        assert events.router is not None  # 单进程模式完整 router 保留
+        assert events.router is not None
 
     def test_ops_router_contains_operation_endpoints(self):
         from src.domains.runtime.routes import events
@@ -222,7 +193,6 @@ class TestEventsOpsRouter:
             assert (path, methods) in got, f"ops_router missing {methods} {path}"
 
     def test_ops_router_excludes_view_endpoints(self):
-        """GET 查看端点不在 ops_router（归 A 的完整 router）。"""
         from src.domains.runtime.routes import events
         for r in events.ops_router.routes:
             assert "GET" not in r.methods, f"ops_router must not serve GET {r.path}"
@@ -234,7 +204,6 @@ class TestEventsOpsRouter:
         assert by_path.get("/api/events/{seq}/redispatch") is events.redispatch_event
 
     def test_full_router_still_has_both_view_and_ops(self):
-        """单进程完整 router 同时含 GET 详情与操作端点（兼容不变）。"""
         from src.domains.runtime.routes import events
         full = {(r.path, tuple(sorted(r.methods))) for r in events.router.routes}
         assert ("/api/events/detail/{seq}", ("GET",)) in full
@@ -243,7 +212,6 @@ class TestEventsOpsRouter:
     def test_b_process_includes_ops_router_not_full(self):
         from src.api import grape_event_server
         from src.domains.runtime.routes import events
-        # include_router copies route objects, so compare (path, methods, endpoint)
         def _route_ids(routes):
             return {(getattr(r, "path", ""), tuple(sorted(getattr(r, "methods", ()))),
                      id(getattr(r, "endpoint", None))) for r in routes}
@@ -251,7 +219,6 @@ class TestEventsOpsRouter:
         full_ids = _route_ids(events.router.routes)
         included = _route_ids(_iter_app_routes(grape_event_server.app))
         assert ops_ids & included, "B process must include events ops_router routes"
-        # B 不加载完整 router（含 GET 查看）；ops 与 full 无交集即可判定
         assert not (full_ids - ops_ids) & included, \
             "B process must not include events view routes (GET detail etc.)"
 
@@ -269,7 +236,6 @@ class TestNginxConfig:
     def test_nginx_webhook_to_b(self):
         conf = self.NGINX.read_text(encoding="utf-8")
         assert "location /webhook/" in conf
-        # /webhook/ 块应指向 38081（B）
         m = re.search(r"location /webhook/ \{[^}]*proxy_pass http://127\.0\.0\.1:(\d+);", conf, re.S)
         assert m and m.group(1) == "38081", "webhook must route to B (38081)"
 
@@ -344,7 +310,6 @@ class TestSystemdUnits:
             assert f"GRAPE_PROCESS_ROLE={role}" in content, f"{name} missing role {role}"
 
     def test_worker_and_event_disable_obs_log_db(self):
-        """§4.4：仅 A 进程落库可观测性日志（OBS_LOG_DB=1），B/C 关闭。"""
         for name in ("grape-event-server.service", "grape-worker-server.service"):
             content = (REPO_ROOT / "deploy/systemd" / name).read_text(encoding="utf-8")
             assert "OBS_LOG_DB=0" in content, f"{name} must set OBS_LOG_DB=0"
@@ -357,7 +322,6 @@ class TestSweepSplit:
             assert hasattr(cleanup, name), f"cleanup missing {name}"
 
     def test_sweep_once_composition(self):
-        """sweep_once（单进程兼容）= B 维度 + C 维度清理全集。"""
         import inspect
         from src.domains.runtime.engine import cleanup
         src_once = inspect.getsource(cleanup.sweep_once)
@@ -365,7 +329,6 @@ class TestSweepSplit:
         assert "sweep_stuck_agent_tasks_once" in src_once
 
     def test_sweep_events_once_scope(self):
-        """sweep_events_once（B 维度）含事件回收，不含 agent_tasks 回收。"""
         import inspect
         from src.domains.runtime.engine import cleanup
         src_b = inspect.getsource(cleanup.sweep_events_once)
@@ -375,7 +338,6 @@ class TestSweepSplit:
             "B sweep must not touch agent_tasks recycling (C dimension)"
 
     def test_sweep_tasks_once_scope(self):
-        """sweep_tasks_once（C 维度）只回收悬空 agent_tasks。"""
         import inspect
         from src.domains.runtime.engine import cleanup
         src_c = inspect.getsource(cleanup.sweep_tasks_once)
@@ -384,7 +346,6 @@ class TestSweepSplit:
             "C sweep must not touch events recycling (B dimension)"
 
     def test_sweep_loops_use_shared_interval(self):
-        """两个 loop 保持 15min（_SWEEP_INTERVAL，SWEEPER_INTERVAL_SECONDS 可配）。"""
         import inspect
         from src.domains.runtime.engine import cleanup
         for loop in (cleanup.sweep_events_loop, cleanup.sweep_tasks_loop):
@@ -394,14 +355,12 @@ class TestSweepSplit:
 
     def test_sweep_tasks_once_returns_int(self):
         from src.domains.runtime.engine import cleanup
-        # 无 DB 任务时应安全返回 0（worker 端无表场景 try/except 兜底）
         result = cleanup.sweep_tasks_once()
         assert isinstance(result, int)
         assert result >= 0
 
 class TestTableMaintenanceSplit:
     def test_main_uses_two_lock_keys(self):
-        """单进程模式 main.py 同样用两个独立锁 key（与 A/C 语义一致）。"""
         content = (REPO_ROOT / "src/api/main.py").read_text(encoding="utf-8")
         assert 'run_with_distributed_lock("table_maintenance_tasks"' in content
         assert 'run_with_distributed_lock("table_maintenance_messages"' in content
@@ -438,18 +397,13 @@ class TestTableMaintenanceSplit:
         assert "cleanup_old_task_messages" not in src
 
 class TestScheduledTaskOwnership:
-    """§6 分配表：A/B/C 各自的定时任务互不越界。"""
 
     def _entry_src(self, mod_name):
         mod = __import__(f"src.api.{mod_name}", fromlist=["x"])
         return Path(mod.__file__).read_text(encoding="utf-8")
 
-    # --- A 归属（§6：lease sweep / knowledge / skill sync / feedback /
-    #     upload cleanup / cooldown / server metrics / obs loops /
-    #     master logging / knowledge migrate / D32）---
     def test_a_starts_user_facing_schedulers(self):
         src = self._entry_src("grape_server")
-        # A2：legacy bot lease sweep 已下线，A 改为启动新 IM 引擎（start_im_engine）
         for marker in ("start_im_engine", "knowledge_sync_loop", "knowledge_write_worker",
                        "start_skill_sync_scheduler", "start_feedback_reconcile_scheduler",
                        "start_upload_cleanup_scheduler", "start_cooldown_scheduler",
@@ -491,7 +445,6 @@ class TestScheduledTaskOwnership:
             assert marker not in src, f"C entry must not start A-owned task: {marker}"
 
     def test_main_single_process_starts_everything(self):
-        """单进程兼容模式 main.py 保留全部定时任务（A+B+C 全集）。"""
         content = (REPO_ROOT / "src/api/main.py").read_text(encoding="utf-8")
         for marker in ("start_im_engine", "knowledge_sync_loop", "start_skill_sync_scheduler",
                        "start_upload_cleanup_scheduler", "start_cooldown_scheduler",
@@ -530,7 +483,6 @@ class TestSharedModules:
         return Path(mod.__file__).read_text(encoding="utf-8")
 
     def test_health_service_names_distinct(self):
-        """§4.7：三进程 /health 返回不同 service 标识。"""
         from src.api import grape_server, grape_event_server, grape_worker_server
         for mod, expect in ((grape_server, "server"),
                             (grape_event_server, "event-server"),
@@ -539,14 +491,12 @@ class TestSharedModules:
             assert f'service_name="{expect}"' in src, f"{mod.__name__} health service name mismatch"
 
     def test_legacy_bot_manager_registry_retired(self):
-        """A2（2026-11-10）：legacy BotManager 桥模块已删除，不再有 registry 槽位。"""
         import importlib
         with pytest.raises(ModuleNotFoundError):
             importlib.import_module("src.api.bot_manager_registry")
 
 class TestIMOwnership:
     def test_im_engine_only_in_a_and_main(self):
-        """§10.7 + A2：新 IM 引擎只在 A 进程 / 单进程入口启动。"""
         for mod_name in ("grape_event_server", "grape_worker_server"):
             mod = __import__(f"src.api.{mod_name}", fromlist=["x"])
             src = Path(mod.__file__).read_text(encoding="utf-8")
@@ -565,7 +515,6 @@ class TestIMOwnership:
         assert "set_bot_manager" not in content
 
 class TestReviewFixBotManagerMigration:
-    """审查 Required #1：多进程下 IM 动态增删 bot 的调用点必须走 registry。"""
 
     CALL_SITES = [
         ("src/domains/mgmt/routes/feishu_card.py", 2),
@@ -588,7 +537,6 @@ class TestReviewFixBotManagerMigration:
                 f"{rel} must call get_bot_manager() at {count} site(s), found {got}"
 
     def test_migrated_sites_still_work_with_registry_slot(self):
-        """registry 槽位注入 mock 后，迁移后的调用点语义等价（非 None 透传）。"""
         from src.api import bot_manager_registry
 
         class _FakeBM:
@@ -602,7 +550,6 @@ class TestReviewFixBotManagerMigration:
             bot_manager_registry.set_bot_manager(None)
 
 class TestReviewFixDirectTerminateStateDriven:
-    """审查 Required #2：direct 模式跨进程终止改为状态驱动取消（C 侧探测杀引擎）。"""
 
     SRC = REPO_ROOT / "src/domains/runtime/engine/direct_executor.py"
     EVENTS = REPO_ROOT / "src/domains/runtime/routes/events.py"
@@ -611,23 +558,19 @@ class TestReviewFixDirectTerminateStateDriven:
         src = self.SRC.read_text(encoding="utf-8")
         assert "_external_terminal" in src, "C-side streaming loop must probe external terminal state"
         assert "agent_tasks" in src and "events" in src
-        # 周期探测（而非每条事件查库）
         assert "_PROBE_INTERVAL" in src
 
     def test_direct_executor_kills_engine_on_terminal(self):
         src = self.SRC.read_text(encoding="utf-8")
         assert "_kill_stale_engine" in src, "probe hit must kill engine subprocess"
-        # 探测命中后 break 中断执行流（终态回写幂等，不会翻转状态）
         assert "externally terminated" in src
 
     def test_terminate_event_documents_state_driven_cancel(self):
         src = self.EVENTS.read_text(encoding="utf-8")
         assert "状态驱动取消" in src, "terminate_event must document state-driven cancel for multi-process"
-        # cancel_direct_task 保留（单进程模式兜底）
         assert "cancel_direct_task" in src
 
 class TestReviewFixLegacyBotManagerRemoved:
-    """A2（2026-11-10）：多进程 bot 动态增删链路整体下线，路由文件不得再引用 legacy 桥。"""
 
     ROUTE_FILES = [
         "src/domains/mgmt/routes/feishu_card.py",

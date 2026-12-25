@@ -1,8 +1,3 @@
-"""Tests for Windows worker support (Issue #201).
-
-验证 OS 路径抽象层、跨平台引擎探测、install.ps1 端点、
-skill 目录路径跨平台解析、cwd 路径映射等。
-"""
 import os
 import sys
 from unittest.mock import patch, MagicMock
@@ -17,7 +12,6 @@ os.environ.setdefault("GITCODE_API_TOKEN", "test_token")
 
 
 class TestOsAdapter:
-    """src/domains/runtime/engine/os_adapter.py 路径抽象层。"""
 
     def test_is_windows_returns_bool(self):
         from src.domains.runtime.engine.os_adapter import is_windows
@@ -156,7 +150,6 @@ class TestOsAdapter:
         from src.domains.runtime.engine.os_adapter import bun_cache_dir
         with patch("src.domains.runtime.engine.os_adapter._IS_WINDOWS", False):
             result = bun_cache_dir()
-            # issue #857: Unix 三级解析，默认用户级 ~/.cache/grape/bun-compile
             assert result == os.path.join(
                 os.path.expanduser("~"), ".cache", "grape", "bun-compile"
             )
@@ -188,7 +181,6 @@ class TestOsAdapter:
             assert supports_process_group() is False
 
     def test_remap_cwd_unix_home_grape_remapped(self):
-        """Unix 上 /home/grape 前缀应映射到本地 home（如果不同）。"""
         from src.domains.runtime.engine.os_adapter import remap_cwd
         with patch("src.domains.runtime.engine.os_adapter._IS_WINDOWS", False):
             with patch("src.domains.runtime.engine.os_adapter.home_dir", return_value="/home/testuser"):
@@ -196,7 +188,6 @@ class TestOsAdapter:
                 assert result == "/home/testuser/chat/test"
 
     def test_remap_cwd_unix_already_local(self):
-        """Unix 上已是本地 home 路径则不变。"""
         from src.domains.runtime.engine.os_adapter import remap_cwd
         with patch("src.domains.runtime.engine.os_adapter._IS_WINDOWS", False):
             local_home = __import__("os").path.expanduser("~")
@@ -235,7 +226,6 @@ class TestOsAdapter:
 
 
 class TestDiscoverBackends:
-    """discover_backends() 跨平台引擎探测。"""
 
     def test_discover_backends_returns_list(self):
         from src.domains.runtime.agents.executor import discover_backends
@@ -272,7 +262,6 @@ class TestDiscoverBackends:
 
 
 class TestInstallPs1Endpoint:
-    """/api/runtime/install.ps1 端点。"""
 
     def test_install_ps1_script_exists(self):
         script_path = os.path.join(
@@ -356,7 +345,6 @@ class TestInstallPs1Endpoint:
 
 
 class TestScanLocalSkills:
-    """_scan_local_skills() 跨平台 skill 目录解析。"""
 
     def test_scan_local_skills_returns_list(self):
         from src.domains.runtime.engine.agent import _scan_local_skills
@@ -371,7 +359,6 @@ class TestScanLocalSkills:
 
 
 class TestRemapCwd:
-    """_remap_cwd() 跨平台路径映射。"""
 
     def test_remap_cwd_empty(self):
         from src.domains.runtime.engine.agent import _remap_cwd
@@ -391,7 +378,6 @@ class TestRemapCwd:
 
 
 class TestOpencodeEnvWindows:
-    """opencode 引擎 get_env() 跨平台缓存目录。"""
 
     def test_opencode_get_env_uses_bun_cache_dir(self):
         import inspect
@@ -409,7 +395,6 @@ class TestOpencodeEnvWindows:
 
 
 class TestCodeArtsEnvWindows:
-    """codearts 引擎 get_env() 跨平台路径。"""
 
     def test_codearts_get_env_uses_home_dir(self):
         import inspect

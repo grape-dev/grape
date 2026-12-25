@@ -1,9 +1,3 @@
-"""refresh_token 读取口径回归：status=4（token 过期、绑定仍在）也须可读。
-
-过期后唯一的自动自愈路径是用行内 refresh_token 续期；只读 status=1 会让过期行
-永远读不到 refresh_token（日志表现为 "no refresh_token"），把可续期误报成
-「用户没给刷新权限」。本文件独立成篇，不追加到基线上已红的既有用例文件里。
-"""
 import os
 import sys
 import uuid
@@ -23,7 +17,6 @@ def _cleanup(account_id, external_id):
 
 
 def test_refresh_token_readable_after_identity_expired():
-    """mark_identity_expired 之后（status=4）仍能读到 refresh_token 明文。"""
     from src.domains.mgmt.user import db as user_db
     from src.domains.mgmt.auth.grape_account_db import (
         create_grape_account, create_external_identity, mark_identity_expired,
@@ -49,7 +42,6 @@ def test_refresh_token_readable_after_identity_expired():
 
 
 def test_refresh_token_readable_for_active_identity():
-    """status=1 的既有语义不回退。"""
     from src.domains.mgmt.user import db as user_db
     from src.domains.mgmt.auth.grape_account_db import (
         create_grape_account, create_external_identity,

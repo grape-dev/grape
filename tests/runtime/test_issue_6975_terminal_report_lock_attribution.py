@@ -1,10 +1,3 @@
-"""Issue #6975：终态回报遇 1205 行锁后的归因透传与退避重试。
-
-覆盖验收：
-- 事件此前已因锁等待被记为 cascade_converge 时，后续补偿带出该归因，
-  不再落成「原始回报丢失」，也不计入「无源补偿终态」；
-- 任务终态提交后，failure_phase 用独立事务写入，首写失败可短退避重试补齐。
-"""
 import json
 from datetime import datetime, timezone
 
@@ -80,7 +73,6 @@ def _event(seq):
 
 
 def test_lock_aborted_report_carries_converge_attribution():
-    """已记 cascade_converge 的事件再补偿 → 带未收敛原因，不落成原始回报丢失。"""
     _insert_event(69750, failure_info=_cascade_failure_info())
     _insert_task("task-6975-a", 69750, status="completed", exit_code=0, result_text="")
 
@@ -101,7 +93,6 @@ def test_lock_aborted_report_carries_converge_attribution():
 
 
 def test_failure_phase_persisted_after_terminal_commit_with_retry(monkeypatch):
-    """events 终态写始终失败：任务先提交，failure_phase 独立事务首试失败后重试补齐。"""
     _insert_event(69751)
     _insert_task("task-6975-b", 69751, status="running")
 
@@ -133,7 +124,6 @@ def test_failure_phase_persisted_after_terminal_commit_with_retry(monkeypatch):
 
 
 def test_cascade_converge_outranks_stall_phase():
-    """事件带 cascade_converge 时，即使同时有 stall 阶段，result 与 failure_info 同取该归因。"""
     _insert_event(69752, failure_info=_cascade_failure_info())
 
     with db_lock:
@@ -155,7 +145,6 @@ def test_cascade_converge_outranks_stall_phase():
 
 
 def test_converge_ignores_non_cascade_historical_phase():
-    """事件遗留的非 cascade_converge 历史 phase 不透传，不写成未收敛原因。"""
     _insert_event(69754, status="running", failure_info=failure_info_json(
         build_failure_info(error_type="Timeout", phase="recover", message="historical")))
     _insert_task("task-6975-d", 69754, status="completed", exit_code=0, result_text="")
@@ -167,7 +156,6 @@ def test_converge_ignores_non_cascade_historical_phase():
 
 
 def test_persist_skips_event_already_converged_by_sweeper():
-    """退避窗口内 sweeper 已收敛时，补写不得覆盖其原始归因。"""
     original = failure_info_json(build_failure_info(
         error_type="ProcessExitError", phase="stalled", message="real failure",
         error_code="PROCESS_EXIT"))
@@ -182,7 +170,6 @@ def test_persist_skips_event_already_converged_by_sweeper():
 
 
 def test_lock_wait_classified_as_lock_conflict(monkeypatch):
-    """补写遇 1205 行锁时耗尽重试记 lock_conflict，而非笼统 db_error。"""
     seen = {}
 
     def _boom(cursor, event_seq, **kw):
@@ -204,12 +191,6 @@ def test_lock_wait_classified_as_lock_conflict(monkeypatch):
 
 
 def test_stalled_reason_not_exempted_from_sourceless():
-    """stalled 原因不得被未收敛原因豁免宽收——仅 cascade_converge 豁免。
-
-    Issue CS3-08：cascade.py:288 的「未收敛原因」文本豁免仅对 cascade_converge
-    生效；stalled / no_progress_hang 须回落到原始错误 / notice 判定，不被
-    笼统豁免。带真实 failure_info（error_type/message）的 stalled → not sourceless。
-    """
     from src.domains.runtime.agents.failure_info import (
         build_failure_info,
         failure_info_json,
@@ -222,14 +203,10 @@ def test_stalled_reason_not_exempted_from_sourceless():
     _text = cascade.build_cascade_result(
         task_status="stalled", prev_event_status="running",
         triggered_by="sweeper", original_reason="stalled")
-    # stalled has a real reason in failure_info → not sourceless
     assert cascade.is_sourceless_compensation(
         result_text=_text, cascade_reason=cascade.REASON_SYNTHESIZED,
         failure_info=_info) is False
-    # stalled without failure_info but with real reason text → not sourceless
-    # (未收敛原因=stalled is NOT cascade_converge, falls through to notice check)
     assert "未收敛原因=stalled" in _text
-    # cascade_converge text still gets exempted
     _conv_text = cascade.build_cascade_result(
         task_status="completed", prev_event_status="running",
         triggered_by="sweeper", original_reason="cascade_converge")

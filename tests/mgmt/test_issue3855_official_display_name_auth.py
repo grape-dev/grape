@@ -1,15 +1,3 @@
-"""Issue #3855 官方技能改名「真实鉴权链路」回归（不 monkeypatch 鉴权判定）。
-
-覆盖：
-- 普通用户 PATCH 官方技能 → 403（display_name 不被写入）
-- 同名普通用户（username 与管理员相同，sub 为 grape_accounts id）→ 403
-- 真实管理员（JWT role=admin，sub=admin_accounts id）→ 200 且写入
-- 详情 can_edit_display_name：管理员 True、普通用户 False
-
-整条链路走 TestClient → 真实 JWT（create_access_token）→
-get_current_user_or_api_key_or_admin → admin_accounts id 复核，
-不使用 dependency_overrides 或 monkeypatch 伪造身份。
-"""
 import uuid
 
 import pytest
@@ -109,7 +97,6 @@ def test_normal_user_cannot_rename_official_skill():
 
 
 def test_same_username_user_cannot_rename_official_skill():
-    # grape_accounts 与 admin_accounts 独立：同名普通账号不得凭 username 取得改名权。
     admin_id, admin_name, _admin_tok = _mk_admin()
     uid, uname, utok = _mk_user(username=admin_name)
     assert uname == admin_name
@@ -152,8 +139,6 @@ def test_detail_can_edit_display_name_by_identity():
         _cleanup(sid, admin_id, [uid])
 
 def test_admin_cannot_patch_non_official_skill_on_id_collision():
-    # admin_accounts.id 与 grape_accounts.id 独立自增；用同号 owner_id 构造撞号场景，
-    # 管理台 JWT 不得借 owner_id 比较滑入 user 技能（非 official 一律 403）。
     admin_id, _admin_name, admin_tok = _mk_admin()
     sid, _name = _mk_private_skill(owner_id=str(admin_id), scope="user",
                                    display_name="受害者技能")

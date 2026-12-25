@@ -1,7 +1,3 @@
-"""请求级上下文（ContextVar）：中间件写入，显式审计与适配器读取。
-
-只存审计需要的坐标，不存任何业务内容；请求结束必须 reset，避免线程池串味。
-"""
 from __future__ import annotations
 
 import contextvars
@@ -24,7 +20,6 @@ _pending_events: dict[str, list] = {}
 
 
 def mark_explicit(request_id: str | None = None) -> None:
-    """显式审计已写：按当前（或指定）request_id 打标，供 L0 兜底去重。"""
     rid = request_id if request_id is not None else request_id_var.get()
     if not rid:
         return
@@ -55,7 +50,6 @@ def pop_deferred(request_id: str) -> list:
 
 
 def parse_traceparent(value: str) -> tuple[str, str]:
-    """W3C traceparent → (trace_id, span_id)；非法/缺失返回空串（与 grape 同口径）。"""
     parts = (value or "").strip().split("-")
     if len(parts) != 4 or parts[0] != "00":
         return "", ""
@@ -71,7 +65,6 @@ def parse_traceparent(value: str) -> tuple[str, str]:
 
 
 def current() -> dict[str, str]:
-    """给显式审计/适配器取当前坐标。"""
     return {
         "trace_id": trace_id_var.get(),
         "span_id": span_id_var.get(),

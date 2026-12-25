@@ -1,17 +1,3 @@
-"""Issue #6692：普通关联仓与目标实现仓的 GRAPE_LINKED_WORKTREES 注入。
-
-worker 与 direct 两条入口在建树成功后把目标实现仓与普通关联仓合并注入 env，
-目标仓按目录去重、不重复出现。目标仓列表只在 `if _targets:` 分支内绑定，普通
-关联仓场景 `_targets` 为空，去重推导读取未绑定变量抛 UnboundLocalError，被外层
-except 吞成 WARNING，任务 env 永远缺 GRAPE_LINKED_WORKTREES。
-
-用例覆盖：
-- 两入口「只有普通关联仓」→ env 注入且与建树结果一致；
-- 两入口「带 target」→ env 含目标仓一次、普通关联仓不重复；
-- 两入口建树函数抛错 → 任务 errors 留 LINKED_WORKTREES_INJECT_FAILED。
-摘掉入口里的 `_target_worktrees = []` / `_target_wts = []` 初始化后，普通关联仓
-用例因 UnboundLocalError 变红（阴性对照）。
-"""
 import asyncio
 import json
 
@@ -37,7 +23,6 @@ def _assert_target_once(entries, expected):
     assert sum(1 for e in entries if e == expected[0]) == 1, entries
 
 
-# ---------------------------------------------------------------- direct 入口
 
 
 def _run_direct(monkeypatch, tmp_path, *, linked_repos, target_repos,
@@ -98,7 +83,6 @@ def test_direct_entry_records_inject_failure(monkeypatch, tmp_path):
     assert "linked boom" in str(reason)
 
 
-# ---------------------------------------------------------------- worker 入口
 
 
 class _Client:

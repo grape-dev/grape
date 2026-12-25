@@ -1,13 +1,3 @@
-"""Issue #3891：`/pipeline` 与主资源共用 issue 解析链路（外部托管仓既有 issue 不再 404）。
-
-生产现象（Issue 正文实测）：外部托管仓 `songspace/flask-blog` 编号 42/119–125 的
-`GET /api/issues/{owner}/{repo}/{number}` 返回 200（`issue_id=null`），而
-`GET .../{number}/pipeline` 稳定 404「Issue #N 不存在」，端点自相矛盾、客户端轮询不自愈。
-
-本文件的 seam = HTTP 路由层（`TestClient`），与先例 `test_issue_672_dual_path_resolution.py`
-与 `test_issues_api.py::TestIssuePipeline` 同层；VCS 外呼在既有 seam
-（`_vcs_issue_lookup` / `fetch_issue_via_vcs`）处 patch，不外呼真实平台。
-"""
 import os
 import sys
 import uuid
@@ -30,7 +20,6 @@ REPO = "hosted"
 
 REPO_KEY = f"gitcode:{OWNER}/{REPO}"
 
-# Issue 正文复现编号：42 + 119..125
 ISSUE_NUMBERS = (42, 119, 120, 121, 122, 123, 124, 125)
 
 _uid = None
@@ -53,14 +42,11 @@ def setup_module():
         c.execute("DELETE FROM grape_accounts WHERE username='i3891_user'")
         db.commit()
     from src.domains.mgmt.auth import grape_account_db
-    # 测试账户口令用随机值（不写字面量）：避免开源增量敏感扫描把假口令误报为凭据
     _uid = grape_account_db.create_grape_account(
         "i3891_user", email=None, password=uuid.uuid4().hex)
     if not _uid:
         _uid = grape_account_db.get_grape_account_by_username("i3891_user")
     _cleanup()
-    # Issue #5413：detail 入口新增未托管前置校验；本用例验证的是「已托管仓」的
-    # 存在性解析语义，故先把仓库登记为已托管。
     with db_lock:
         db.cursor().execute(
             "INSERT OR REPLACE INTO managed_repos "
@@ -93,7 +79,6 @@ def _cleanup():
 
 
 def _mk_registered(number, stage="qa", with_event=True):
-    """在平台内部登记一条 issue（issue 单表权威路径），可选带一条事件。"""
     from src.api.session_store import set_issue_stage
     set_issue_stage(REPO_KEY, f"#{number}", stage, stage, assignee="grape_bot")
     if with_event:
@@ -107,7 +92,6 @@ def _mk_registered(number, stage="qa", with_event=True):
 
 
 def _hosted_issue(number):
-    """外部托管仓既有 issue 的 VCS 原文形状（内部无行、issue_id=null）。"""
     return {"provider": "gitcode",
             "issue": {"id": 4491800 + int(number), "number": int(number),
                       "title": f"外部托管仓既有需求 #{number}", "state": "open"}}
@@ -127,7 +111,6 @@ def _internal_row_count(number):
 
 class TestPipelineVcsFallback:
     def test_pipeline_vcs_fallback_returns_empty_pipeline(self):
-        """外部托管仓既有 issue：/pipeline 返回 200 空 pipeline + 可判别诊断字段。"""
         _cleanup()
         with patch.object(issues_mod, "_vcs_issue_lookup", side_effect=_vcs_lookup_by_number):
             r = client.get(f"/api/issues/{OWNER}/{REPO}/124/pipeline", headers=_session_headers())
@@ -144,7 +127,6 @@ class TestPipelineVcsFallback:
         }
 
     def test_eight_numbers_two_endpoints_agree(self):
-        """编号 42/119–125：主资源与 /pipeline 对同一编号的存在性/状态口径一致。"""
         _cleanup()
         with patch.object(issues_mod, "_vcs_issue_lookup", side_effect=_vcs_lookup_by_number):
             for n in ISSUE_NUMBERS:
@@ -163,7 +145,6 @@ class TestPipelineVcsFallback:
 
 class TestMissingSemantics:
     def test_truly_missing_404_is_discriminable(self):
-        """VCS 侧明确无此 issue：两端一致 404，且 reason/error_code 可与「无 pipeline 数据」区分。"""
         _cleanup()
         with patch.object(issues_mod, "_vcs_issue_lookup", return_value=None), \
              patch("src.domains.runtime.pipeline.event_pipeline.fetch_issue_via_vcs",
@@ -179,7 +160,6 @@ class TestMissingSemantics:
         assert _pd["error_code"] == "issue_not_found"
 
     def test_unverifiable_vcs_404_internal_sync_missing(self):
-        """VCS 无法核实（无 token/异常）：两端一致 404 internal_sync_missing，不伪装成 200 空段。"""
         _cleanup()
         with patch.object(issues_mod, "_vcs_issue_lookup", return_value=None), \
              patch("src.domains.runtime.pipeline.event_pipeline.fetch_issue_via_vcs",
@@ -193,7 +173,6 @@ class TestMissingSemantics:
 
 class TestRegisteredIssueUnchanged:
     def test_registered_issue_pipeline_shape_unchanged(self):
-        """回归：已登记 issue 的 /pipeline 结构与行为不变（有 segments、无 diagnostics 增量）。"""
         _cleanup()
         _mk_registered(42, stage="qa", with_event=True)
         with patch.object(issues_mod, "_vcs_issue_lookup", return_value=None) as _lookup:
@@ -203,10 +182,9 @@ class TestRegisteredIssueUnchanged:
         assert len(p["segments"]) >= 1
         assert "diagnostics" not in p
         assert "source" not in p
-        _lookup.assert_not_called()  # 已登记 issue 不触发 VCS 外呼
+        _lookup.assert_not_called()
 
     def test_registered_issue_without_events_unchanged(self):
-        """回归：已登记但无事件/档案的 issue 维持既有 200 空 pipeline（结构与基线一致）。"""
         _cleanup()
         _mk_registered(119, stage="vod", with_event=False)
         with patch.object(issues_mod, "_vcs_issue_lookup", return_value=None):
@@ -219,7 +197,6 @@ class TestRegisteredIssueUnchanged:
 
 class TestPipelineReadOnly:
     def test_pipeline_does_not_backfill_internal_row(self):
-        """/pipeline 只读解析：VCS 核实存在也不补建内部行（补建仅发生在主资源 detail 路径）。"""
         _cleanup()
         with patch.object(issues_mod, "_vcs_issue_lookup", return_value=None), \
              patch("src.domains.runtime.pipeline.event_pipeline.fetch_issue_via_vcs",

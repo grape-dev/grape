@@ -1,14 +1,3 @@
-"""Issue #4024：pending_review 审核点态读回口径统一（置位 → 立即读回 / 双 runtime 对账）。
-
-验收对应：
-- ① pending-review 置位后立即调用 `issues status get`，读数与置位响应一致；
-- ② `issues detail.pipeline.review_status` / pipeline 路由不滞留 in_progress；
-- ③ 双 runtime（status get 与 detail/pipeline 两侧）对账读数一致；
-- ④ 聚合口径来源：`derive_review_status(issue.stage, issue.status)` 单一事实源。
-
-测试不依赖账号/映射表，直接写入 issue 行（user_id=0 跳过会话/通知写侧），
-以 `issue.id` 为待审核系列端点定位键，覆盖 README 中的 tk_ 调用形态。
-"""
 import os
 import uuid
 from unittest.mock import patch
@@ -37,7 +26,6 @@ REPO_KEY = "gitcode:org/test4024"
 
 
 def setup_module():
-    # Issue #5413：detail 入口新增未托管前置校验，用例仓先登记为已托管。
     from src.api.db_setup import init_database
     init_database()
     with db_lock:
@@ -99,7 +87,6 @@ def _post_pending_review(issue_id, issue_number, headers=None):
 
 class TestPendingReviewReadbackUnified:
     def test_set_then_immediate_status_get_consistent(self):
-        """① 置位响应与紧随其后的 status get 读数逐字段一致。"""
         cid = _seed(issue_number=4101)
         set_resp = _post_pending_review(cid, 4101)
         assert set_resp.status_code == 200
@@ -116,7 +103,6 @@ class TestPendingReviewReadbackUnified:
         assert _persisted(cid)[0] == "pending_review"
 
     def test_pipeline_and_detail_review_status_not_in_progress(self):
-        """② 置位后 pipeline / detail 的 review_status 立即为 pending_review。"""
         cid = _seed(issue_number=4102)
         _post_pending_review(cid, 4102)
         h = _session_headers(4102)
@@ -132,7 +118,6 @@ class TestPendingReviewReadbackUnified:
         assert pipeline["issue_task_status"] == "pending_review"
 
     def test_multi_platform_alias_rows_single_source(self):
-        """⑤ 多平台别名行（同 number 不同 repo_key）下四处读数一致，不被别名终态行带偏。"""
         alias_key = "github:org/test4024"
         with db_lock:
             c = db.cursor()
@@ -163,13 +148,11 @@ class TestPendingReviewReadbackUnified:
         assert _alias_status == "completed"
 
     def test_multi_platform_alias_smaller_id_reverse_consistent(self):
-        """⑤-reverse 别名在途行 id 更小（规范行非最小 id 方向）时四处读数仍单源一致。"""
         alias_key = "github:org/test4024"
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", (alias_key, 4106))
             db.commit()
-        # 别名（在途）先入库 → id 更小；主平台（终态）后入库 → id 更大。
         alias = _seed(issue_number=4106, status="processing", stage="qa", repo_key=alias_key)
         primary = _seed(issue_number=4106, status="completed", stage="done")
         assert alias < primary
@@ -196,7 +179,6 @@ class TestPendingReviewReadbackUnified:
         assert _primary_status == "completed"
 
     def test_dual_runtime_reconciliation_two_sides_agree(self):
-        """③ 双 runtime 对账：status get 与 detail/pipeline 两侧 review_status 读数一致。"""
         cid = _seed(issue_number=4103)
         _post_pending_review(cid, 4103)
         h = _session_headers(4103)
@@ -209,7 +191,6 @@ class TestPendingReviewReadbackUnified:
         assert status_side == detail_side == pipeline_side == REVIEW_STATUS_PENDING_REVIEW
 
     def test_idempotent_set_keeps_readback_same(self):
-        """重复置位（已 pending_review）幂等，读回仍同源同值。"""
         cid = _seed(issue_number=4104)
         _post_pending_review(cid, 4104)
         again = _post_pending_review(cid, 4104).json()
@@ -223,7 +204,6 @@ class TestPendingReviewReadbackUnified:
 
 class TestReviewStatusAggregationSource:
     def test_status_get_derives_from_issue_row(self):
-        """④ status get 的 review_status 由同一 issue 行的 stage/status 派生。"""
         cases = [
             ("processing", "qa", REVIEW_STATUS_IN_PROGRESS),
             ("active", "qa", REVIEW_STATUS_IN_PROGRESS),
@@ -243,7 +223,6 @@ class TestReviewStatusAggregationSource:
             assert got["review_status"] == expected
 
     def test_derive_review_status_contract(self):
-        """锁定聚合口径优先级：pending_review > cancelled > completed/done > awaiting > 在途 > unknown。"""
         assert derive_review_status("qa", "pending_review") == REVIEW_STATUS_PENDING_REVIEW
         assert derive_review_status("qa", "cancelled") == REVIEW_STATUS_CANCELLED
         assert derive_review_status("done", "processing") == REVIEW_STATUS_COMPLETED

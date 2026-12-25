@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""沙箱侧 codearts wrapper。
-
-由声明了 `pty_wrapper_name()` 的 codearts 引擎驱动：executor 把本文件写到
-沙箱 `/tmp/` 后以 PTY 启动。未声明该入口的引擎不会消费本文件。
-"""
 import os
 import sys
 

@@ -1,11 +1,3 @@
-"""Issue #5294 — 不识别本机引擎开关（disable_recognize_local_engine / GRAPE_DISABLE_LOCAL_ENGINE）。
-
-覆盖三处收敛到同一判定的语义：
-- 取值解析安全：``1/true/on/yes`` 生效，``0/false/off/空/缺键`` 一律按现状处理；
-- 写路径短路：本机探测落库入口不新建、不刷新 ``credential_id=0`` 行；
-- 读路径过滤：引擎列表 / 设备视图 / 驾驶舱 / 场景候选 / 派发池零本机引擎；
-- 回退：移除开关后原识别恢复，无重复行、无状态残留。
-"""
 import datetime
 
 import pytest
@@ -22,7 +14,6 @@ def _clean(monkeypatch):
     monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
     monkeypatch.delenv(ENV, raising=False)
     monkeypatch.delenv("GRAPE_MODE", raising=False)
-    # P1 复核：现网只有 GRAPE_ENV=prod / GRAPE_PROVIDER_MODE=remote，也必须按集群处理。
     monkeypatch.delenv("GRAPE_ENV", raising=False)
     monkeypatch.delenv("GRAPE_PROVIDER_MODE", raising=False)
     with db_lock:
@@ -107,7 +98,6 @@ class TestFlagParsing:
 
 
     def test_cluster_mode_defaults_to_disabled(self, monkeypatch):
-        """多租户集群控制面 Pod 不得执行本机直连 agent（部署模式即安全缺省）。"""
         monkeypatch.setenv("GRAPE_MODE", "cluster")
         assert es.disable_recognize_local_engine({}) is True
         assert es.local_engine_recognition_enabled({}) is False
@@ -122,7 +112,6 @@ class TestFlagParsing:
         ("GRAPE_PROVIDER_MODE", "remote"),
     ])
     def test_production_deployment_defaults_to_disabled(self, monkeypatch, key, value):
-        """现网四主控没有 GRAPE_MODE=cluster，不能因此把本机直连放回来。"""
         monkeypatch.setenv(key, value)
         assert es.disable_recognize_local_engine({}) is True
         assert es.local_engine_recognition_enabled({}) is False
@@ -138,7 +127,6 @@ class TestFlagParsing:
         assert es.disable_recognize_local_engine({"disable_recognize_local_engine": False}) is True
 
     def test_env_overrides_config(self, monkeypatch):
-        """环境变量为真即关闭，即使配置文件写 false（部署级优先）。"""
         monkeypatch.setenv(ENV, "1")
         assert es.disable_recognize_local_engine({"disable_recognize_local_engine": False}) is True
         monkeypatch.setenv(ENV, "0")
@@ -146,7 +134,6 @@ class TestFlagParsing:
         assert es.disable_recognize_local_engine({"disable_recognize_local_engine": True}) is True
 
     def test_config_file_source(self, monkeypatch, tmp_path):
-        """真实读 configs/engine-selection.json：缺键=现状，显式 true=不识别。"""
         cfg_file = tmp_path / "engine-selection.json"
         cfg_file.write_text('{"enabled": true}', encoding="utf-8")
         monkeypatch.setattr(es, "_ENGINE_SELECTION_PATH", str(cfg_file))
@@ -162,7 +149,6 @@ class TestReadPaths:
         assert [m["runtime_id"] for m in es.query_engines("owner/repo", "local")] == [loc]
         monkeypatch.setenv(ENV, "1")
         assert es.query_engines("owner/repo", "local") == []
-        # 其它档位（远端）不受影响
         assert len(es.query_engines("owner/repo", "global")) == 1
 
     def test_apply_filters_drops_local(self, monkeypatch):
@@ -187,7 +173,6 @@ class TestReadPaths:
         assert loc not in rids and rem in rids
 
     def test_scene_binding_ids_drop_local(self, monkeypatch):
-        """场景 engine_runtime_ids 只绑本机引擎 → 候选集为空（下游走显式失败）。"""
         loc = _mk_engine("opencode", credential_id=0)
         assert [m["runtime_id"] for m in es._engines_by_ids([loc], "owner/repo",
                                                             es.load_engine_selection())] == [loc]
@@ -223,13 +208,11 @@ class TestDispatch:
         assert es._pick_local_engine(0) is None
 
     def test_default_engine_skips_local(self, monkeypatch):
-        """local 档在开关开启时零候选：落空后由 user/repo/global 档承接。"""
         loc = _mk_engine("opencode", credential_id=0)
         glob_eng = _mk_engine("opencode-g", credential_id=_mk_cred("c-g"))
-        assert es.resolve_default_engine("owner/repo") == glob_eng  # global 档先于 local
+        assert es.resolve_default_engine("owner/repo") == glob_eng
         monkeypatch.setenv(ENV, "1")
         assert es.resolve_default_engine("owner/repo") == glob_eng
-        # 只剩本机引擎时：关闭→选中本机；开启→无候选（显式 None，不静默换引擎）
         with db_lock:
             db.cursor().execute("DELETE FROM agent_runtimes WHERE id=?", (glob_eng,))
             db.commit()
@@ -242,7 +225,6 @@ class TestDispatch:
         assert es.resolve_default_engine("owner/repo") is None
 
     def test_resolve_local_engine_falls_back_to_global(self, monkeypatch):
-        """开启后 local 档不可用 → 回退全局 worker（不静默选中本机引擎）。"""
         loc = _mk_engine("opencode", credential_id=0)
         glob_eng = _mk_engine("opencode-g", credential_id=_mk_cred("c-g"))
         assert es.resolve_local_engine() == loc
@@ -292,18 +274,16 @@ class TestWritePathAndRollback:
         assert row[0] == 1
 
     def test_rollback_restores_without_duplicate_rows(self, monkeypatch):
-        """开 → 关 一轮：历史行不删不改，识别与绑定恢复且无重复行。"""
         monkeypatch.setenv(ENV, "1")
         rt_public.upsert_local_runtimes(self._probe_payload(), "global", "", "host-a", _now())
         monkeypatch.delenv(ENV, raising=False)
         out = rt_public.upsert_local_runtimes(self._probe_payload(), "global", "", "host-a", _now())
-        assert out["inserted"] == 1          # 首次真正建行（开关期间未建）
+        assert out["inserted"] == 1
         assert out["upserted"] == 0
         with db_lock:
             c = db.cursor()
             cnt = c.execute("SELECT COUNT(*) FROM agent_runtimes WHERE credential_id=0").fetchone()[0]
-        assert cnt == 1                       # 无重复行
-        # 再跑一轮开关：既有行仍在库、编号不变（不删不刷新）
+        assert cnt == 1
         rid = es._all_engines_snapshot()[0]["runtime_id"]
         monkeypatch.setenv(ENV, "1")
         rt_public.upsert_local_runtimes(self._probe_payload(), "global", "", "host-a", _now())
@@ -328,7 +308,6 @@ class TestWritePathAndRollback:
 
 class TestNumericFlagTightening:
     def test_numeric_values_other_than_one_keep_recognition(self):
-        """CS2-04：文档只认数字 1；2/-1/0.5 等脏数值按无法识别回落「不关闭」。"""
         assert es.disable_recognize_local_engine({"disable_recognize_local_engine": 1}) is True
         assert es.disable_recognize_local_engine({"disable_recognize_local_engine": 2}) is False
         assert es.disable_recognize_local_engine({"disable_recognize_local_engine": -1}) is False
@@ -337,7 +316,6 @@ class TestNumericFlagTightening:
 
 class TestExecutionPaths:
     def test_local_claimer_discovery_empty_when_disabled(self, monkeypatch):
-        """F1：常驻执行侧循环的引擎发现必须先过开关。"""
         from src.domains.runtime.engine import local_claimer as lc
 
         loc = _mk_engine("opencode", credential_id=0)
@@ -346,7 +324,6 @@ class TestExecutionPaths:
         assert lc._local_direct_engine_ids() == []
 
     def test_touch_direct_engines_noop_when_disabled(self, monkeypatch):
-        """F1：presence touch 停写——历史本机行 last_seen_at 不再被刷新。"""
         from src.domains.runtime.engine import local_claimer as lc
 
         old = "2020-01-01T00:00:00+00:00"
@@ -361,7 +338,6 @@ class TestExecutionPaths:
 
 class TestDeviceViewFilter:
     def test_runtime_devices_helper_drops_local(self, monkeypatch):
-        """F2：/runtime-devices 与 agent-runtimes 共用同一过滤出口。"""
         from src.domains.mgmt.routes import settings as st
 
         rows = [{"runtime_id": 1, "credential_id": 0},
@@ -373,7 +349,6 @@ class TestDeviceViewFilter:
 
 class TestMgmtCompatBypass:
     def test_get_local_direct_runtime_id_disabled(self, monkeypatch):
-        """F3：mgmt 兼容层按名解析本机直连 id 时先过开关。"""
         from src.domains.mgmt.user import db as user_db
 
         _mk_engine("opencode", credential_id=0)
@@ -382,7 +357,6 @@ class TestMgmtCompatBypass:
         assert user_db.get_local_direct_runtime_id("opencode") is None
 
     def test_ensure_default_runtime_disabled(self, monkeypatch):
-        """F3：已有同名本机行也不得被兼容层复用（不止「无历史行」时才 None）。"""
         from src.domains.mgmt.user import db as user_db
 
         loc = _mk_engine("opencode", credential_id=0)
@@ -395,7 +369,6 @@ class TestMgmtCompatBypass:
 
 
 class TestRuntimeIdByNameBypass:
-    """F1（Required）：按名解析（get_runtime_id_by_name）开关开启时不得命中本机直连行。"""
 
     def test_local_row_not_resolved_when_disabled(self, monkeypatch):
         from src.domains.mgmt.user import db as user_db
@@ -406,21 +379,18 @@ class TestRuntimeIdByNameBypass:
         assert user_db.get_runtime_id_by_name("opencode", "global", "") is None
 
     def test_same_name_worker_row_still_resolves(self, monkeypatch):
-        """排除本机行 ≠ 禁用按名解析：同名 worker 行仍可命中，不是整条返回 None。"""
         from src.domains.mgmt.user import db as user_db
 
         _mk_engine("opencode", credential_id=0, last_seen="2026-01-01T00:00:00+00:00")
         cid = _mk_cred("worker-opencode", scope="global", owner_id="")
         worker = _mk_engine("opencode", credential_id=cid, status="offline",
                             last_seen="2025-01-01T00:00:00+00:00")
-        # 关闭态：online 优先 → 命中本机行（现状不变）
         assert user_db.get_runtime_id_by_name("opencode", "global", "") != worker
         monkeypatch.setenv(ENV, "1")
         assert user_db.get_runtime_id_by_name("opencode", "global", "") == worker
 
 
 class TestDispatchFallbackBypass:
-    """F2（Medium）：pick_engine 的 legacy fallback 不回退到被隐藏的本机直连行。"""
 
     def test_fallback_local_engine_unavailable(self, monkeypatch):
         loc = _mk_engine("opencode", credential_id=0)
@@ -429,7 +399,6 @@ class TestDispatchFallbackBypass:
         assert es.pick_engine("grape-dev/grape", "coding", fallback_runtime_id=loc) is None
 
     def test_fallback_worker_engine_kept(self, monkeypatch):
-        """排除本机行不等于整条回退禁用：worker 引擎仍可被回退选中。"""
         cid = _mk_cred("worker-cred", scope="global", owner_id="")
         worker = _mk_engine("opencode", credential_id=cid, status="offline")
         monkeypatch.setenv(ENV, "1")
@@ -438,7 +407,6 @@ class TestDispatchFallbackBypass:
 
 
 class TestPipelineAutoPickGuard:
-    """F2（Medium）：engine_id=0 自动选机 SQL 与失败原因随开关同源。"""
 
     def test_sql_fragment_and_reason_default_off(self):
         from src.domains.runtime.pipeline import event_pipeline as ep
@@ -457,7 +425,6 @@ class TestPipelineAutoPickGuard:
         assert "disable_recognize_local_engine" in reason
 
     def test_auto_pick_queries_consume_fragment(self):
-        """源级守卫：绑定内选机 + org 隔离 + 智能推荐池共 4 处插入排除片段。"""
         import inspect
         from src.domains.runtime.pipeline import event_pipeline as ep
 
@@ -466,7 +433,6 @@ class TestPipelineAutoPickGuard:
 
 
 class TestScenePrecheckSameCriterion:
-    """F3（Medium）：场景预检与派发池同尺——开关开启时本机引擎不计入可用候选。"""
 
     @staticmethod
     def _rows():
@@ -487,7 +453,6 @@ class TestScenePrecheckSameCriterion:
         assert [r["runtime_id"] for r in sp._available_engines(self._rows())] == [2]
 
     def test_only_local_yields_no_candidates(self, monkeypatch):
-        """场景仅绑本机引擎：预检结论也必须为空（与派发池一致，不再通过）。"""
         from src.domains.runtime import scene_precheck as sp
 
         monkeypatch.setenv(ENV, "1")
@@ -495,11 +460,6 @@ class TestScenePrecheckSameCriterion:
 
 
 class TestFirstOnlineRuntimeBypass:
-    """F3（Required）：A2A ``engine_id=0`` 自动选机（first_online_runtime）不选本机行。
-
-    ``src/domains/runtime/a2a_dispatch.py`` 的 auto/direct 兜底经 ``first_online_runtime()`` 选机后
-    直接在本机执行；开关开启后本机行已停止认领/执行，选中它即绕过「不识别本机引擎」。
-    """
 
     def test_local_row_selected_when_off(self):
         loc = _mk_engine("opencode", credential_id=0)
@@ -511,7 +471,6 @@ class TestFirstOnlineRuntimeBypass:
         assert rt_public.first_online_runtime() is None
 
     def test_worker_row_kept_when_on(self, monkeypatch):
-        """排除本机行 ≠ 禁用自动选机：同名 worker 行仍可被选中。"""
         cid = _mk_cred("worker-opencode")
         worker = _mk_engine("opencode", credential_id=cid)
         _mk_engine("opencode", credential_id=0)
@@ -520,7 +479,6 @@ class TestFirstOnlineRuntimeBypass:
         assert row and row[0] == worker
 
     def test_a2a_empty_pick_reason_names_switch(self):
-        """源级守卫：A2A auto-select 空集文案随开关点明原因，不误报「机器掉线」。"""
         import inspect
         from src.domains.runtime import a2a_dispatch as ad
 
@@ -530,10 +488,8 @@ class TestFirstOnlineRuntimeBypass:
 
 
 class TestSmartRecommendBroadcastPool:
-    """F3（Required）：智能推荐广播池排除本机行；无远端可认领时显式失败（不留 queued 黑洞）。"""
 
     def test_pool_sql_excludes_local(self):
-        """源级守卫：opencode 池查询插入与自动选机同一排除片段。"""
         import inspect
         from src.domains.runtime.pipeline import event_pipeline as ep
 
@@ -543,7 +499,6 @@ class TestSmartRecommendBroadcastPool:
         assert "AND status='online'{_excl_local_5294}" in src
 
     def test_no_remote_online_engine_predicate(self, monkeypatch):
-        """开关关闭恒 False；开启且仅本机在线 → True；有远端在线 → False。"""
         from src.domains.runtime.pipeline import event_pipeline as ep
 
         _mk_engine("opencode", credential_id=0)
@@ -555,7 +510,6 @@ class TestSmartRecommendBroadcastPool:
         assert ep._no_remote_online_engine_5294() is False
 
     def test_pool_black_hole_fails_instead_of_enqueue(self):
-        """源级守卫：无远端可认领 → failed + 明确 reason（不得落池等认领）。"""
         import inspect
         from src.domains.runtime.pipeline import event_pipeline as ep
 
@@ -565,7 +519,6 @@ class TestSmartRecommendBroadcastPool:
 
 
 class TestFailureWordingMentionsSwitch:
-    """Optional：开关态失败文案点明开关，不再只报「全部离线 / 请配置本机引擎」。"""
 
     def test_pick_failure_reason_uses_single_source(self):
         import inspect
@@ -590,7 +543,6 @@ class TestFailureWordingMentionsSwitch:
         problems: list = []
         sp._check_engine_binding("coding", [loc], "scene-x", "grape-dev/grape",
                                  set(), set(), cfg, problems)
-        # 开关关闭：本机行可用 → 预检通过，无问题项（现状不变）
         assert problems == []
 
         problems = []
@@ -602,7 +554,6 @@ class TestFailureWordingMentionsSwitch:
         assert "worker" in problems[0]["suggestion"]
 
     def test_scene_precheck_offline_message_unchanged_for_worker_rows(self, monkeypatch):
-        """远端引擎真离线时保持原文案（不把开关塞进无关失败）。"""
         from src.domains.runtime import scene_precheck as sp
 
         cid = _mk_cred("worker-cred")
@@ -617,26 +568,18 @@ class TestFailureWordingMentionsSwitch:
 
 
 class TestByNameQueryRegistry:
-    """F6（复审 Optional）：按名解析的开关感知查询键必须实际登记。
-
-    这两条变体只有三库拓扑才走（`read_one_any` / lib `read_one`），sqlite 用例执行不到，
-    漏登记只会在生产拓扑抛 KeyError——用键存在性断言把死键/漏键挡在单测里。
-    """
 
     def test_excl_local_query_keys_registered(self):
-        # `_ANY_QUERIES` 由 `read_one_any` 取用；`_READ_QUERIES` 由三库 lib `read_one` 取用
         assert "runtime_id_by_name_scope_owner_excl_local" in rt_public._ANY_QUERIES
         assert "agent_runtimes_145cfe_excl_local" in rt_public._READ_QUERIES
 
     def test_no_unused_excl_local_variant(self):
-        """无调用方的同形变体不登记（避免三库拓扑下才暴露 KeyError 的死键）。"""
         unused = [k for k in rt_public._ANY_QUERIES
                   if k.endswith("_excl_local")
                   and k != "runtime_id_by_name_scope_owner_excl_local"]
         assert unused == []
 
     def test_excl_local_variant_excludes_local_row(self, monkeypatch):
-        """登记的变体本身行为正确：开关开启时不命中本机行、命中同名 worker 行。"""
         from src.domains.mgmt.user import db as user_db
 
         loc = _mk_engine("opencode", credential_id=0)
@@ -646,7 +589,6 @@ class TestByNameQueryRegistry:
 
 
 def test_disable_short_circuits_without_reading_config(monkeypatch):
-    """生产部署形态直接判真，不读 engine-selection.json（chat 热路径）。"""
     monkeypatch.setenv("GRAPE_ENV", "prod")
 
     def _boom():

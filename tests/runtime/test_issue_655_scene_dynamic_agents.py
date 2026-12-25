@@ -1,10 +1,3 @@
-"""Issue #655: pending-review / awaiting-input agent_type 白名单放宽为场景动态校验。
-
-自定义流水线节点角色（如「场景提取」scene-extract）经会话 tk_ 调用官方审核点接口：
-- Issue 绑定自定义场景 → 场景 nodes[].id 集合动态放行（pending-review / awaiting-input 200）
-- 场景未绑定（scene_id 空/default）或解析失败 → 回退原白名单（自定义 agent 403）
-- 原 vod/issue/coding/qa/sre 角色行为不变（向后兼容）
-"""
 import os
 import sys
 import uuid
@@ -24,7 +17,7 @@ client = TestClient(app)
 
 _REPO_KEY = "gitcode:org/test655"
 _REPO = "org/test655"
-_SCENE_NODE = "scene-extract"  # 自定义节点（场景提取）
+_SCENE_NODE = "scene-extract"
 
 _uid = None
 _BOT_TOKEN = "bot_655_test_token"

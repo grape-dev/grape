@@ -1,18 +1,9 @@
-"""PR #1507 arch-guard F6/C2 regression: cloud sandbox provider external platform
-calls must write interface audit events (op + outcome + duration) to the injected
-audit chain, and audit write failure must not break the main flow.
-
-Regression: before the fix, CloudProviderBase accepted `audit=` but never used it
-(zero write points in cloud_base.py), and CubeSandboxInstance external calls
-(_do_connect/_do_kill/_do_is_running/_do_run_command) had no request/result/duration
-logs — after a platform-side failure nothing could be reconstructed from logs.
-"""
 from __future__ import annotations
 
 import sys
 from unittest.mock import MagicMock, patch
 
-import src.api.main  # noqa: F401 — trigger full import chain
+import src.api.main
 from src.domains.runtime.agents.sandbox.backends.cubesandbox import CubeSandboxProvider
 
 
@@ -32,7 +23,6 @@ def _make_provider(audit):
 
 
 def _fake_sdk_module(state="RUNNING"):
-    """伪造 cubesandbox SDK 模块——无需真实 SDK 安装。"""
     mod = MagicMock()
     sdk = MagicMock()
     sdk.get_info.return_value = {"state": state}
@@ -59,7 +49,6 @@ class TestProviderExternalCallAudit:
     def test_audit_none_is_noop(self):
         p = _make_provider(None)
         p._audit_external_call("kill_sandbox", "t1", "allow", 5)
-        # 不抛异常即通过
 
     def test_connect_sandbox_success_writes_allow_audit(self):
         audit = FakeAudit()
@@ -116,4 +105,4 @@ class TestProviderExternalCallAudit:
                 raise RuntimeError("disk full")
 
         p = _make_provider(BoomAudit())
-        p._audit_external_call("kill_sandbox", "t1", "allow", 5)  # 不抛异常即通过
+        p._audit_external_call("kill_sandbox", "t1", "allow", 5)

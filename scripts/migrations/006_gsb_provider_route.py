@@ -1,19 +1,3 @@
-"""迁移 006_gsb_provider_route（2026-11-14，Issue #2479）—— GSB provider 路由配置表.
-
-背景：Issue #2479 把 GSB provider 从 ``GRAPE_PROVIDER_MODE`` 全局一刀切改为
-按 ``service.method`` / ``domain.primitive`` 两级 key 路由，配置落
-``gsb_provider_route`` 表（与 ``gsb_service_registry`` 同库，复用注册表连接），
-进程内 version+TTL 缓存（默认 30s，``GRAPE_GSB_ROUTE_TTL``），改表不重启生效。
-
-本迁移只做一件事（幂等）：建 ``gsb_provider_route`` 表。
-运行时路径（src/kernel/gsb/route_config.py::ensure_table）同样幂等建表——
-本脚本用于显式纳管 / 预建（与 001~005 的台账口径一致）。
-
-用法：
-    cd <repo-root>
-    python3 scripts/migrations/006_gsb_provider_route.py --dry-run
-    python3 scripts/migrations/006_gsb_provider_route.py
-"""
 from __future__ import annotations
 
 import logging
@@ -57,7 +41,6 @@ def main() -> int:
               f"-> {os.environ.get('DEVOPS_DB_PATH', '<session default>')}")
         return 0
 
-    # 表已存在也幂等通过；并验证 DDL 可执行
     route_config.ensure_table()
     rows = route_config.list_routes()
     print(f"[006] gsb_provider_route ready (existing rows: {len(rows)})")

@@ -1,12 +1,3 @@
-"""Probe 历史行模板字段的确定性回填（P1 2026-12-19）。
-
-只做能证明唯一的回填：probe task_id 尾部 ``-tpl-<token>``，在同 provider 的模板表里按
-``template_id`` 前缀 ``tpl-<token>`` 匹配；唯一命中才写 template_id/template_name，
-0 或多于 1 命中一律跳过并计数——不做模糊猜测。
-
-用法（在控制面环境执行，默认 dry-run）：
-    python -m src.domains.runtime.engine.sandbox_template_backfill [--apply]
-"""
 from __future__ import annotations
 
 import re
@@ -21,7 +12,6 @@ def extract_tpl_token(task_id: str) -> str:
 
 
 def match_unique_template(templates: Sequence[tuple[str, str]], token: str) -> tuple[str, str] | None:
-    """同 provider 模板表里按前缀唯一匹配；0/多义返回 None。"""
     token = str(token or "").strip()
     if not token:
         return None
@@ -34,11 +24,6 @@ def match_unique_template(templates: Sequence[tuple[str, str]], token: str) -> t
 def plan_backfill(rows: Iterable[tuple[str, str, str]],
                   templates_by_provider: dict[str, Sequence[tuple[str, str]]],
                   ) -> tuple[list[tuple[str, str, str]], list[tuple[str, str]]]:
-    """rows: (sandbox_id, provider_id, task_id)。
-
-    返回 (plan, skipped)：plan = [(sandbox_id, template_id, template_name)]，
-    skipped = [(sandbox_id, reason)]。
-    """
     plan: list[tuple[str, str, str]] = []
     skipped: list[tuple[str, str]] = []
     for sandbox_id, provider_id, task_id in rows:
@@ -71,7 +56,6 @@ def main(argv=None) -> int:
                   "AND (template_id IS NULL OR template_id='')")
         rows = [tuple(r) for r in c.fetchall()]
 
-    # 模板表归 mgmt：只经 mgmt.public 取行，runtime 不直查 mgmt 表。
     from src.domains.contracts.sandbox_registry_contract import sandbox_templates_for_backfill
 
     templates_by_provider: dict[str, list[tuple[str, str]]] = {}

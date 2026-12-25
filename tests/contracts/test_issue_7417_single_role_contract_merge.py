@@ -1,11 +1,3 @@
-"""Issue #7417：单容器 main:app 的 `single` 角色必须仍合并四进程契约。
-
-deploy/Dockerfile 的单容器 CMD 是 `src.api.main:app`，托管引导以 `GRAPE_PROCESS_ROLE=single`
-标识它。`single` 不是四进程 peer：若 openapi_merge 把它当 worker/event/insight 一样只出本进程
-spec，Railway 单容器部署的对外契约会从「合并全集」缩成 main:app 自身，CLI 与前端读到的组/端点
-随之缺失。四进程编排把 mgmt 进程的 `GRAPE_PROCESS_ROLE` 写成 `server`，同一个合并口径必须覆盖它。
-回归钉住：`server`/`single`（及无角色/`mgmt`）走合并，其余四进程角色仍只出自身 spec。
-"""
 from __future__ import annotations
 
 import pytest

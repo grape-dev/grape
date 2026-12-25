@@ -1,4 +1,3 @@
-"""Log context fields for Grafana/Loki: repo name, issue id, event seq."""
 from __future__ import annotations
 
 import json

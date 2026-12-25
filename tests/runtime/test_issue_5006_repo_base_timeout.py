@@ -1,13 +1,3 @@
-"""Issue #5006：repo_base clone/fetch 独立超时、错误码分流与半成品清理。
-
-覆盖验收：
-- 基线超时/网络失败 → `GIT_FETCH_TIMEOUT` / `GIT_FETCH_NETWORK`，不再冒充
-  `WORKSPACE_WORKTREE_CONFLICT`；
-- 超时关系自洽：clone/fetch 超时按生效的 no_progress 阈值收敛，且超时不重试；
-- 损坏/半成品 repo_base 才清理，有效缓存保留；
-- repo_base 起止/失败写入事件 agent_logs；
-- worktree add 真冲突仍由既有测试覆盖为 WORKSPACE_WORKTREE_CONFLICT。
-"""
 import os
 import subprocess
 
@@ -50,15 +40,12 @@ class TestCloneTimeoutConfig:
                 == repogit.DEFAULT_GIT_CLONE_TIMEOUT)
 
     def test_effective_window_stays_below_the_watchdog(self):
-        # 断言的是被测行为而不是配置算术：无论余量 env 调成多少，生效窗口都必须
-        # 短于任务侧生效阈值，否则看门狗先判死（配置算术相减不是保证）。
         info = repogit.git_clone_timeout_info({"repo_key": "gitcode:o/r"})
         threshold, _src = task_timeout.no_progress_timeout_sec(
             {"repo_key": "gitcode:o/r"}, task_timeout.load_timeout_config())
         assert info["effective"] < float(threshold)
 
     def test_margin_env_override_is_honoured(self, monkeypatch):
-        # 余量按调用解析（不在导入期定格）：调大余量必须立刻压缩生效窗口。
         monkeypatch.setenv("GRAPE_GIT_CLONE_WATCHDOG_MARGIN", "120")
         info = repogit.git_clone_timeout_info({"repo_key": "gitcode:o/r"})
         threshold, _src = task_timeout.no_progress_timeout_sec(
@@ -72,7 +59,6 @@ class TestCloneTimeoutConfig:
         assert repogit.git_clone_timeout({}) == 240.0
 
     def test_clamped_below_effective_watchdog(self, monkeypatch):
-        # 生效阈值 90s → 前置步骤最多 90-30=60s，保证先于看门狗失败
         monkeypatch.setenv("RUNTIME_NO_PROGRESS_TIMEOUT", "90")
         assert repogit.git_clone_timeout({}) == 60.0
 
@@ -125,7 +111,6 @@ class TestRepoBaseFailureCodes:
             return real_run(args, **kw)
 
         monkeypatch.setattr(repogit, "_run_git", _run)
-        # Enable retries for this integration test (default is 0 = disabled).
         monkeypatch.setattr(repogit, "DEFAULT_GIT_CLONE_TIMEOUT_RETRIES", 2)
         repogit.clear_worktree_failure()
         assert repogit.ensure_repo_base("gitcode:owner/repo") is None
@@ -217,7 +202,6 @@ class TestRepoBaseEventLogs:
 
 class TestRequeueHealsRepoBase:
     def test_requeue_no_progress_checks_repo_base_before_requeue(self, monkeypatch):
-        """Issue #5006 D：重排前按任务 repo_key 做 repo_base 完整性检查（损坏才清理）。"""
         import json
         from datetime import datetime, timezone
         from src.kernel.session_manager import db, db_lock

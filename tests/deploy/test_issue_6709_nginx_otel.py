@@ -1,15 +1,3 @@
-"""Issue #6709：nginx-gateway OTLP TRACE exporter 导出失败治理的配置契约。
-
-三类失败（连接重置 / 请求体不可重放 / collector 不可达）必须：
-- exporter 收敛到本机 Alloy（127.0.0.1:4318），由 Alloy 统一重试/批处理；
-- 从 nginx error.log 派生 `nginx_gateway_otlp_export_errors_total{reason}` 与
-  `nginx_gateway_otlp_dropped_spans_total`；
-- alarming + dashboard + 文档给出可执行排障/降级/恢复口径；
-- 下发脚本幂等、`nginx -t` 失败可回滚，且未装 ngx_otel_module 的构建不被误改。
-
-seam（配置契约）：直接断言仓库内可部署产物（nginx 片段 / alloy / 告警 / 看板 /
-安装脚本），任意一侧改名或规则漂移即变红。
-"""
 import json
 import os
 import re
@@ -48,7 +36,6 @@ def _yaml_rules(path):
 
 
 def _alloy_blocks(text, kind):
-    """按花括号配平切出 `kind "..." { ... }` 块（用于语义断言而非子串匹配）。"""
     out = []
     for m in re.finditer(kind + r"\s+\"[^\"]*\"\s*\{", text):
         i = m.end() - 1

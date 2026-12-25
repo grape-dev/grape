@@ -1,21 +1,3 @@
-"""worker_core：唯一 Worker 队列 + 唯一事件表 + Provider/Worker 绑定（202612230004）。
-
-收敛口径（docs/design/global-workers.md §10.22）：
-
-- 唯一队列 ``grape_t_sandbox_worker_jobs``：probe / scan / cleanup / validate_cred /
-  check_template / kill_sandbox / observe / health 全类型共用
-  ``job_type``；scan 台账的计数列（``scan_total``…``scan_updated``）与租约列
-  ``locked_until`` 并入；``source_table``/``legacy_id`` 记录历史行来源，
-  唯一索引 ``uq_worker_jobs_legacy`` 保证回填幂等（重跑不重行）。
-- 唯一事件表 ``grape_t_sandbox_worker_job_events``（由 ``probe_job_events`` 迁名）。
-- ``grape_t_sandbox_provider_workers`` 保留绑定事实，并落 Worker 能力声明三列
-  （``worker_version`` / ``supported_job_types`` / ``capabilities_updated_at``）。
-- 限速不建表：``probe_claim_rate`` 的语义由 worker_jobs 上
-  ``(claim_credential_id, claimed_at)`` 纯派生（见索引 idx_worker_jobs_claimed_at）。
-
-本迁移 kind=backfill：建表/补列/建索引 + 旧表数据幂等回填 + 后置一致性校验。
-旧表只在数据校验一致后由 202612230008 备份并 DROP；本迁移对旧表只读。
-"""
 from __future__ import annotations
 
 import logging
@@ -51,8 +33,6 @@ CREATE TABLE IF NOT EXISTS {PROVIDER_WORKERS} (
 )
 """
 
-# 能力声明三列：与 db_setup 的 provider_workers DDL 逐列一致（cappersist2 同步落地，
-# 合并时以 db_setup 为准核对；此处负责存量库补列，避免两处 DDL 漂移）。
 PROVIDER_WORKER_CAPABILITY_COLUMNS = (
     ("worker_version", "VARCHAR(64) DEFAULT ''"),
     ("supported_job_types", "TEXT DEFAULT '[]'"),
@@ -126,7 +106,6 @@ WORKER_JOB_COLUMNS = (
 SCAN_COUNT_COLUMNS = tuple(
     (name, ddl) for name, ddl in WORKER_JOB_COLUMNS if name.startswith("scan_"))
 
-# binding_repair 也 ensure 一次（spec B4「scan 租约」），常量只在这里定义，避免两处漂移。
 LEASE_COLUMNS = (("locked_until", "VARCHAR(64) DEFAULT ''"),)
 
 _WORKER_EVENTS_DDL = f"""
@@ -154,7 +133,6 @@ INDEXES = (
     ("idx_worker_jobs_type_status", WORKER_JOBS,
      f"CREATE INDEX IF NOT EXISTS idx_worker_jobs_type_status "
      f"ON {WORKER_JOBS}(job_type, status, created_at)"),
-    # 纯派生限速：COUNT(*) WHERE claim_credential_id=? AND claimed_at>cutoff
     ("idx_worker_jobs_claimed_at", WORKER_JOBS,
      f"CREATE INDEX IF NOT EXISTS idx_worker_jobs_claimed_at "
      f"ON {WORKER_JOBS}(claim_credential_id, claimed_at)"),
@@ -202,7 +180,6 @@ def _table_exists(c, table: str) -> bool:
 
 
 def ensure_worker_core_schema(conn=None) -> None:
-    """幂等建表/补列/建索引（worker_jobs / worker_job_events / provider_workers）。"""
     from src.kernel.ddl_safety import ensure_column
     from src.kernel.session_manager import db, db_lock
 
@@ -215,7 +192,6 @@ def ensure_worker_core_schema(conn=None) -> None:
             ensure_column(c, PROVIDER_WORKERS, col, ddl, allow_copy=True, strict=True)
         c.execute(_WORKER_JOBS_DDL)
         for col, ddl in WORKER_JOB_COLUMNS:
-            # TEXT 列带 DEFAULT 在 MySQL 只能走表达式/剥默认，allow_copy 放行 COPY 兜底
             ensure_column(c, WORKER_JOBS, col, ddl,
                           allow_copy=col in ("payload_json", "source_table", "legacy_id"))
         c.execute(_WORKER_EVENTS_DDL)
@@ -226,11 +202,6 @@ def ensure_worker_core_schema(conn=None) -> None:
 
 
 def _insert_ignore_prefix(conn) -> str:
-    """按实际连接/后端选 INSERT OR IGNORE（SQLite）或 INSERT IGNORE（MySQL）。
-
-    先按连接类型判定 SQLite，避免测试或脚本传入 SQLite 连接时被环境变量
-    ``DEVOPS_DB_BACKEND=mysql`` 误判成 MySQL 语法。
-    """
     import sqlite3
 
     if isinstance(conn, sqlite3.Connection):
@@ -241,7 +212,6 @@ def _insert_ignore_prefix(conn) -> str:
 
 
 def provider_workers_backfill_sql(prefix: str = "INSERT OR IGNORE") -> str:
-    """存量 Provider 回填 SQL（供迁移与单测共同断言双方言语句）。"""
     return (
         f"{prefix} INTO {PROVIDER_WORKERS} "
         "(provider_id, credential_id, role, created_by, created_at) "
@@ -252,15 +222,10 @@ def provider_workers_backfill_sql(prefix: str = "INSERT OR IGNORE") -> str:
 
 
 def provider_binding_promote_chunk() -> int:
-    """每批提升 primary 的绑定对数：env ``PROVIDER_BINDING_PROMOTE_CHUNK``（下限 1）。"""
     return env_int("PROVIDER_BINDING_PROMOTE_CHUNK", 200, minimum=1)
 
 
 def provider_shared_credential_groups(c) -> dict[int, list[str]]:
-    """存量脏数据：同一 runtime_credential_id 被多个 Provider 共用（唯一约束冲突源）。
-
-    公共入口（迁移模块可引用）：返回 ``credential_id -> [provider_id, ...]``。
-    """
     rows = c.execute(
         f"SELECT id, COALESCE(runtime_credential_id, 0) FROM {PROVIDER_CONFIG} "
         "WHERE COALESCE(runtime_credential_id, 0) > 0").fetchall() or []
@@ -271,16 +236,10 @@ def provider_shared_credential_groups(c) -> dict[int, list[str]]:
 
 
 def provider_shared_credential_ids(c) -> set[int]:
-    """共享 runtime_credential_id 集合（公共入口）。"""
     return set(provider_shared_credential_groups(c))
 
 
 def provider_shared_credential_unbound_groups(c) -> dict[int, list[str]]:
-    """共享凭据组里“组内没有任何归属绑定行”的组（单独校验，避免整组被静默跳过）。
-
-    正常共享冲突回填会插入/保留组内一条绑定；若组内一条都没有，说明唯一绑定位
-    已被组外 Provider 占用或插入失败，属真实不一致，不能按共享冲突放过。
-    """
     unbound: dict[int, list[str]] = {}
     for cid, pids in provider_shared_credential_groups(c).items():
         marks = ",".join("?" * len(pids))
@@ -294,17 +253,6 @@ def provider_shared_credential_unbound_groups(c) -> dict[int, list[str]]:
 
 
 def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
-    """把旧列 provider_config.runtime_credential_id 幂等补成 primary 绑定行。
-
-    缺失绑定行用 INSERT ... IGNORE 补 primary；已有同凭据的非 primary 绑定行在
-    provider 尚无其他 primary 时提升为 primary（旧列仍标记主凭据，不改其值）。
-    回填后校验：任何 runtime_credential_id > 0 的 Provider 缺绑定行即抛错，不静默丢绑定。
-    例外（存量脏数据不阻断启动）：同一 credential_id 被多个 Provider 共用时，
-    provider_workers 对 credential_id 的唯一约束只能保留先入库的一条；其余 Provider
-    记 ERROR 日志后跳过（不因此让整个迁移/启动失败）。
-    provider_config.created_at 在生产 MySQL 是 DATETIME，禁止与空串比较；
-    回填行显式写迁移时间参数到 VARCHAR 的 provider_workers.created_at。
-    """
     legacy_cfg = PROVIDER_CONFIG
     if not _table_exists(c, legacy_cfg):
         return 0
@@ -367,10 +315,6 @@ def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
 
 
 def ensure_provider_worker_bindings(conn=None) -> int:
-    """公共入口：幂等回填 provider_workers primary 绑定行（返回新增/提升行数）。
-
-    供 202612250001 版本化迁移调用，避免外部模块直接引用本文件的私有 helper。
-    """
     from src.kernel.session_manager import db, db_lock
 
     if conn is None:
@@ -383,7 +327,6 @@ def ensure_provider_worker_bindings(conn=None) -> int:
 
 
 def provider_config_columns(c) -> set:
-    """公共入口：旧 Provider 配置表现有列（缺表返回空集合）。"""
     if not _table_exists(c, PROVIDER_CONFIG):
         return set()
     return _cols(c, PROVIDER_CONFIG)
@@ -395,7 +338,6 @@ def _index_names(cursor, table: str) -> set:
 
 
 def verify_worker_core_schema(conn=None) -> None:
-    """post_check：三表列齐 + 索引在位（缺一不盖章）。"""
     from src.kernel.session_manager import db
 
     conn = conn if conn is not None else db
@@ -435,7 +377,6 @@ def _count(c, sql: str, params: tuple = ()) -> int:
 
 
 def _copy_rows(c, legacy: str, columns: str, select_exprs: str) -> dict:
-    """旧表行 → worker_jobs（按 source_table/legacy_id 幂等）；id 冲突时换新 uid。"""
     from src.kernel.sandbox_uid import new_row_uid
 
     c.execute(
@@ -532,7 +473,6 @@ def _backfill_events(c) -> dict:
 
 
 def converge_legacy_job_data(conn=None) -> dict:
-    """幂等回填：scan/probe 旧队列 → worker_jobs，probe 事件 → worker_job_events。"""
     from src.kernel.session_manager import db, db_lock
 
     conn = conn if conn is not None else db
@@ -571,7 +511,6 @@ def _parity(c, legacy: str) -> list:
 
 
 def verify_legacy_job_data(conn=None) -> list:
-    """数据一致性校验（计数/状态/计数列/事件 id）；返回问题清单，不 raise。"""
     from src.kernel.session_manager import db
 
     conn = conn if conn is not None else db
@@ -616,7 +555,6 @@ def verify_legacy_job_data(conn=None) -> list:
 
 
 def converge_worker_core(conn=None) -> dict:
-    """建表/补列/索引 → 幂等回填 → 后置校验（不一致即 raise，不盖章）。"""
     ensure_worker_core_schema(conn)
     report = converge_legacy_job_data(conn)
     verify_worker_core_schema(conn)

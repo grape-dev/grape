@@ -1,24 +1,13 @@
-"""Issue #1089 Slice B：scene.json node.plugins 挂点（① 流水线节点多选）测试。
-
-Spec：scene.json 节点 schema 扩展 node.plugins（数组多选），
-应用场景时触发凭据配置（credential_required 协商）。
-
-测试 seam（公开接口）：
-- scene_sync._validate_scene_nodes：node.plugins 合法/非法校验
-- 场景创建/查询 API：node.plugins 落库 round-trip（nodes_json）
-- apply_scene / 共享 helper：应用场景返回 credential_required
-  （节点插件凭据未配置时逐插件给出缺失字段；配置后消失）
-"""
 import os
 import uuid
 
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.storage.scene_sync import _validate_scene_nodes  # noqa: E402
-from src.domains.mgmt.plugins import registry  # noqa: E402
-from src.domains.mgmt.routes.scenes import (  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.storage.scene_sync import _validate_scene_nodes
+from src.domains.mgmt.plugins import registry
+from src.domains.mgmt.routes.scenes import (
     ApplySceneRequest, SceneNodeInput, CreateSceneRequest,
     apply_scene, create_scene, _collect_plugin_credential_requirements,
 )
@@ -28,7 +17,6 @@ _BASE_NODE = {"id": "coding", "tag": "coding", "mode": "emit", "next": "done",
 
 
 def _chain(nodes_spec):
-    """构建合法 next 链（每个节点串到 done）。"""
     nodes = []
     for i, spec in enumerate(nodes_spec):
         n = dict(_BASE_NODE)
@@ -154,7 +142,7 @@ class TestApplyCredentialNegotiation:
             entry = req[0]
             assert entry["plugin"] == "cred-req-plugin"
             missing_keys = {f["key"] for f in entry["missing_fields"]}
-            assert missing_keys == {"ak", "sk"}  # 均未配置（含可选字段）
+            assert missing_keys == {"ak", "sk"}
             assert entry["required_fields"] == ["ak"]
         finally:
             _cleanup_repo(repo_key)
@@ -183,7 +171,6 @@ class TestApplyCredentialNegotiation:
             _cleanup_repo(repo_key)
 
     def test_unknown_plugin_never_blocks_apply(self):
-        """未注册插件：软引用不阻塞应用场景，仅无凭据要求。"""
         repo = _unique_repo()
         repo_key = f"gitcode:o1089/{repo}"
         scene_id = f"custom-plug-{uuid.uuid4().hex[:6]}"
@@ -210,7 +197,7 @@ class TestCredentialRequirementHelper:
         reqs = _collect_plugin_credential_requirements(
             [{"plugins": ["cred-req-plugin"]}, {"plugins": ["cred-req-plugin"]}],
             user_id=991)
-        assert len(reqs) == 1  # 跨节点去重
+        assert len(reqs) == 1
         assert reqs[0]["plugin"] == "cred-req-plugin"
 
     def test_helper_empty_nodes(self):
@@ -218,10 +205,8 @@ class TestCredentialRequirementHelper:
 
 
 class TestCredentialNegotiationScopes:
-    """验收3：apply 凭据协商走继承链合并（node 多选 + agent 类型种子，A4 seam）。"""
 
     def test_agent_scope_seeds_join_negotiation(self, monkeypatch):
-        # 挂点③：节点 tag 对应 Agent 类型的种子默认插件参与协商（此前仅查节点级多选）
         monkeypatch.setattr(
             "src.domains.mgmt.plugins.resolver._load_agent_description",
             lambda: {"coding": {"name": "Coding", "plugins": ["agent-seed-plugin"]}})
@@ -233,7 +218,6 @@ class TestCredentialNegotiationScopes:
         assert reqs[0]["required_fields"] == ["token"]
 
     def test_node_and_agent_scope_merge_dedup_with_priority(self, monkeypatch):
-        # 同名插件同时出现在 node/agent 作用域 → merge_plugin_scopes 去重，单条协商
         monkeypatch.setattr(
             "src.domains.mgmt.plugins.resolver._load_agent_description",
             lambda: {"coding": {"name": "Coding", "plugins": ["cred-req-plugin"]}})
@@ -244,7 +228,6 @@ class TestCredentialNegotiationScopes:
         assert reqs[0]["plugin"] == "cred-req-plugin"
 
     def test_merged_credentials_via_resolve_cover_missing(self, monkeypatch):
-        # 凭据值经 resolve_plugin_credentials 键级合并（个人级已配置 → 不再要求）
         monkeypatch.setattr(
             "src.domains.mgmt.plugins.resolver._load_agent_description",
             lambda: {"qa": {"name": "QA", "plugins": ["cred-req-plugin"]}})
@@ -257,7 +240,6 @@ class TestCredentialNegotiationScopes:
         set_credential(991, "plugin:cred-req-plugin", {})
 
     def test_agent_scope_unknown_plugin_soft_skipped(self, monkeypatch):
-        # Agent 种子引用未注册插件：软引用口径不阻塞、不产生协商条目
         monkeypatch.setattr(
             "src.domains.mgmt.plugins.resolver._load_agent_description",
             lambda: {"sre": {"name": "SRE", "plugins": ["ghost-seed-plugin"]}})

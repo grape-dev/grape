@@ -1,13 +1,3 @@
-"""知识同步分页必须逐行推进游标。
-
-`_knowledge_sync_pass` 用 `id > cursor` 翻页，游标只在一行真正处理完成后才推进。
-文件不存在的行、已记入跳过集的行都会 `continue`：这条路径一旦绕过游标赋值，下一轮
-会取回同一批 500 行，页长恒等于上限、`if len(rows) < 500` 永不成立，于是单轮变成
-无限循环，每行每轮各进一次进程全局 db_lock（生产实测把 mgmt 锁占用推到 100%）。
-
-本用例把「整批文件都不可达」这一输入喂进去，断言分页查询次数有界：游标不推进时
-同一批行会被反复取回，查询次数越过分页次数上限。
-"""
 import os
 import sys
 import threading
@@ -77,8 +67,6 @@ def test_sync_pass_pagination_is_bounded(monkeypatch):
 
     assert len(counter) <= 3, "分页查询次数应为一页满 + 一页空: %r" % (counter,)
     assert counter == sorted(counter), "游标必须单调推进: %r" % (counter,)
-    # 基线补扫必须收到与本轮同一个截止时刻：它逐 repo 写 OBS，一旦跑在预算外，
-    # 一轮仍可能越过同步租期被另一实例判死抢跑。
     assert len(baseline_deadlines) == 1, "基线补扫应被调用一次: %r" % (baseline_deadlines,)
     _d = baseline_deadlines[0]
     assert isinstance(_d, float), "基线补扫必须收到截止时刻，不能走默认 None: %r" % (_d,)

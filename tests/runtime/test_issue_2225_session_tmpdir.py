@@ -1,4 +1,3 @@
-"""Issue #2225：会话级唯一暂存目录（注入/回退/并发隔离/清理）。"""
 import logging
 import os
 
@@ -11,7 +10,6 @@ def test_inject_env_only_declares_path(tmp_path):
     assert env[st.ENV_TASK_TMPDIR] == env[st.ENV_SESSION_DIR]
     assert "t_abc123" in env[st.ENV_TASK_TMPDIR]
     assert env[st.ENV_SESSION_KEY] == "t_abc123"
-    # 平台侧只下发路径，不在服务端创建目录（worker 可能在远端）
     assert not os.path.exists(env[st.ENV_TASK_TMPDIR])
 
 
@@ -29,8 +27,6 @@ def test_ensure_creates_writable_session_dir(tmp_path):
 
 
 def test_missing_vars_fall_back_to_worker_local_session_dir(tmp_path, caplog):
-    # QA 复审：docstring 声明三档优先级，实现只落 mkdtemp 一档——补齐第二档后，
-    # 平台变量缺失应落 worker 本地确定性会话目录（可被 sweeper 覆盖、按 key 清理）。
     caplog.set_level(logging.WARNING)
     out = st.ensure_session_tmpdir({}, "t_missing", root=str(tmp_path))
     assert out[st.ENV_TASK_TMPDIR] == os.path.join(str(tmp_path), "opencode", "t_missing")
@@ -91,7 +87,6 @@ def test_cleanup_removes_own_session_dir_only(tmp_path):
 
 
 def test_cleanup_by_key_covers_direct_path(tmp_path):
-    # QA 复审 Nice-to-have：落点收敛到 tmp_path，不再在共享 worker 的真实暂存根建删目录。
     out = st.ensure_session_tmpdir({}, "d_direct", root=str(tmp_path))
     assert out[st.ENV_TASK_TMPDIR].startswith(str(tmp_path))
     assert os.path.isdir(out[st.ENV_TASK_TMPDIR])
@@ -102,7 +97,6 @@ def test_cleanup_by_key_covers_direct_path(tmp_path):
 def test_sweeper_cleans_legacy_flat_files_and_stale_session_dirs(tmp_path, monkeypatch):
     base = os.path.join(str(tmp_path), "opencode")
     os.makedirs(os.path.join(base, "t_stale"), exist_ok=True)
-    # F6：会话目录归属标记——sweeper 只清理 grape 创建（带标记）的目录
     with open(os.path.join(base, "t_stale", ".grape-session-tmpdir"), "w") as f:
         f.write("")
     flat = os.path.join(base, "body.md")
@@ -110,8 +104,6 @@ def test_sweeper_cleans_legacy_flat_files_and_stale_session_dirs(tmp_path, monke
         f.write("stale")
     monkeypatch.setattr(sweeper, "_TASK_TMPDIR_TTL_SECONDS", 0)
     monkeypatch.setattr(sweeper, "_query_active_task_ids", lambda: (True, set()))
-    # QA 复审 R3：扫描根必须收敛到 tmp_path——共享 worker 上真实 /tmp/opencode 里
-    # 是其他会话的活跃暂存目录，直接调生产默认根会把它们删掉。
     import time
     cleaned = sweeper._sweep_opencode_tmpdirs(time.time(), roots=[base])
     assert cleaned >= 2
@@ -120,7 +112,6 @@ def test_sweeper_cleans_legacy_flat_files_and_stale_session_dirs(tmp_path, monke
 
 
 def test_sweeper_roots_override_confines_scan(tmp_path, monkeypatch):
-    """QA 复审 R3：显式 roots 时只动该根，根外目录（含真实暂存根）不受影响。"""
     import time
     base = os.path.join(str(tmp_path), "opencode")
     outside = os.path.join(str(tmp_path), "outside")
@@ -142,7 +133,6 @@ def test_sweeper_roots_override_confines_scan(tmp_path, monkeypatch):
 
 
 def test_sweeper_skips_session_dir_of_running_task(tmp_path, monkeypatch):
-    """QA 复审 Nice-to-have：超 TTL 但任务仍在跑 → 不清理其会话子目录。"""
     import time
     base = os.path.join(str(tmp_path), "opencode")
     running = os.path.join(base, "t_running")
@@ -163,7 +153,6 @@ def test_sweeper_skips_session_dir_of_running_task(tmp_path, monkeypatch):
 
 
 def test_sweeper_empty_roots_scans_nothing(tmp_path, monkeypatch):
-    """QA 复审 Nice-to-have：``roots=[]`` 表示「不扫任何根」，不得回落到生产扫描根。"""
     import time
     real = os.path.join(str(tmp_path), "opencode")
     os.makedirs(os.path.join(real, "stale_x"), exist_ok=True)
@@ -180,11 +169,9 @@ def test_sweeper_empty_roots_scans_nothing(tmp_path, monkeypatch):
 
 
 def test_sweeper_spares_foreign_names_and_unmarked_dirs(tmp_path, monkeypatch):
-    """QA round-2 F6：非约定文件名 / 无归属标记的目录超 TTL 也不得删除。"""
     import time
     base = os.path.join(str(tmp_path), "opencode")
     os.makedirs(base, exist_ok=True)
-    # 第三方工具的文件与目录（非约定名、无 grape 标记）
     foreign_file = os.path.join(base, "cache.bin")
     with open(foreign_file, "w") as f:
         f.write("third-party data")
@@ -195,7 +182,6 @@ def test_sweeper_spares_foreign_names_and_unmarked_dirs(tmp_path, monkeypatch):
     sweeper._sweep_opencode_tmpdirs(time.time(), roots=[base])
     assert os.path.exists(foreign_file), "non-whitelisted flat file must be spared"
     assert os.path.isdir(foreign_dir), "unmarked directory must be spared"
-    # 对照：约定名文件与带标记目录仍被清理
     flat = os.path.join(base, "req.json")
     with open(flat, "w") as f:
         f.write("stale")

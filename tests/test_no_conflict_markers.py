@@ -1,9 +1,3 @@
-"""守卫：仓库内任何被跟踪文件都不得包含 git 冲突标记（合并事故防线）。
-
-背景：2026-11-12 weekly-11 合并时 `src/api/static/index.html` 的一处版本号冲突
-未解就提交了，导致前端页面直接把 `<<<<<<< HEAD` 渲染出来。
-pytest 只跑 Python，静态资源/模板不在覆盖范围，因此单独加这条全仓扫描。
-"""
 import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent

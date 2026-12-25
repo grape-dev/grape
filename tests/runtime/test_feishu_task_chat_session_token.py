@@ -1,9 +1,3 @@
-"""飞书任务会话 chat 会话凭据注入测试（feishu-task-chat-direct-session-token-injection-design.md）。
-
-直接对齐 tests/test_feishu_chat_stream.py 的 _drive_inner 驱动方式：patch 隔离 DB/引擎/consume_stream_async，
-断言 direct 分支传给 consume_stream_async 的 env_extra 注入 GRAPE_SESSION_TOKEN（真实仓库任务会话），
-一般对话不注入；remote 分支 enqueue_task 的 env_extra 亦含会话凭据 + IM_CHAT_ID。
-"""
 import pytest
 import os
 import asyncio
@@ -27,7 +21,6 @@ def _make_ctx(app_id="cli_chat"):
 
 
 def _drive_inner(api=None, ctx=None, text="测试执行", **kwargs):
-    """驱动 _process_chat_inner_async 到直接执行；返回 api（AsyncMock 捕获调用）。"""
     from src.domains.runtime.im.handler_async import _process_chat_inner_async
     ctx = ctx or _make_ctx()
     api = api or AsyncMock()
@@ -55,14 +48,12 @@ def _fake_consume_done(final="LOCAL_OK", exit_code=0):
 
 
 def _last_conv_env(m_enq):
-    """从 enqueue_task 最后一次调用取 env_extra。"""
     kw = m_enq.call_args.kwargs if hasattr(m_enq.call_args, "kwargs") else m_enq.call_args[1]
     return kw.get("env_extra") or {}
 
 
 class TestFeishuDirectInjectsToken:
     def test_task_conv_real_repo_injects_token(self, monkeypatch):
-        """飞书 direct + 真实仓库 → consume_stream_async 收到含 GRAPE_SESSION_TOKEN 的 env_extra。"""
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         captured = {}
 
@@ -88,7 +79,6 @@ class TestFeishuDirectInjectsToken:
         assert verify_session_token_for_repo(tok, "github:other/repo") is None
 
     def test_general_conv_no_token(self, monkeypatch):
-        """飞书 direct + 无/伪仓库 → 不注入 token，仍含 USER_ID/CONVERSATION_ID/IM_CHAT_ID。"""
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         for rk in ("", "chat:1"):
             captured = {}
@@ -111,7 +101,6 @@ class TestFeishuDirectInjectsToken:
 
 class TestFeishuRemoteInjectsToken:
     def test_remote_env_extra_has_session_env_and_im_chat_id(self, monkeypatch):
-        """飞书 remote/queue 分支 → enqueue_task 收到含会话凭据 + IM_CHAT_ID 的 env_extra。"""
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "queue_remote")
         with patch("src.domains.runtime.engine.service.enqueue_task", return_value="t_x") as m_enq, \
              patch("src.domains.runtime.engine.service.wait_task_terminal",
@@ -127,12 +116,11 @@ class TestFeishuRemoteInjectsToken:
         assert env.get("IM_CHAT_ID") == "chat_1"
         assert env.get("USER_ID") == "0"
         assert env.get("CONVERSATION_ID")
-        assert "GRAPE_SESSION_TOKEN" in env or True  # enqueue_task 自行签发即可，无 401 缺口预期
+        assert "GRAPE_SESSION_TOKEN" in env or True
 
 
 class TestFeishuHelperUsed:
     def test_handler_uses_public_helper(self):
-        """handler_async 直接分支应通过公共 helper 注入，而非各自拼 env（防漂移）。"""
         import inspect
         import src.domains.runtime.im.handler_async as h
         src = inspect.getsource(h)

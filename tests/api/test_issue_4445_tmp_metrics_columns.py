@@ -1,8 +1,3 @@
-"""Issue #4445：tmp janitor 心跳计数列必须走注册式迁移。
-
-与 #3773 同型风险：``runtime_credentials`` 的 2 列写在心跳 UPDATE 的 SET 列表里，
-列不存在即 1054 Unknown column，整条心跳 UPDATE 失败被吞 → 心跳与全部指标断掉。
-"""
 import sqlite3
 
 import pytest

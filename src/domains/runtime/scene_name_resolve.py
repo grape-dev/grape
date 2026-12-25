@@ -27,7 +27,7 @@ def resolve_scene_name(scene_id: str = "", repo_key: str = "",
         from src.domains.mgmt.pipeline_config import get_pipeline_config
 
         cfg = get_pipeline_config(sid, repo_key=repo_key)
-    except Exception:  # noqa: BLE001 - display derivation must never break a card
+    except Exception:
         cfg = None
 
     if not cfg or cfg.get("fallback") or cfg.get("fallback_source"):

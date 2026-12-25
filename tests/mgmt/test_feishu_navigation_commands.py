@@ -1,4 +1,3 @@
-"""飞书导航命令卡片化测试（feishu-repo-navigation-commands-design.md §6 C01-C14）。"""
 import os
 import sys
 import asyncio
@@ -17,7 +16,6 @@ from src.kernel.session_manager import (
 
 @pytest.fixture(autouse=True)
 def _clear_repo_bind_cache():
-    """每个测试前清除 _repo_bind_cache，防止跨测试缓存污染。"""
     from src.domains.runtime.im.handler_async import _repo_bind_cache
     _repo_bind_cache.clear()
     yield
@@ -25,7 +23,6 @@ def _clear_repo_bind_cache():
 
 
 def _seed_chat_install(user_id, app_id, row_id=None, channel_type="feishu"):
-    """A2 Phase B：IM 凭证只认 grape_t_channel_installation（chat_agent_session.im_* 列已 DROP）。"""
     from src.domains.runtime.im.engine_wiring import sync_installation
     with db_lock:
         c = db.cursor()
@@ -72,7 +69,6 @@ def _seed():
             c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?, 'navuser', ?, ?)",
                       (rk, f"repo-{'a' if 'repo-a' in rk else 'b'}", f"navuser/repo-{'a' if 'repo-a' in rk else 'b'}"))
         db.commit()
-    # 绑定 repo-a 到 chat
     with db_lock:
         c = db.cursor()
         c.execute("INSERT OR REPLACE INTO repo_im_group_binding (im_chat_id, repo_key, source, bind_by, im_app_id) VALUES ('nav_chat', 'gitcode:navuser/repo-a', 'gitcode', 'sender_1', 'cli_nav')")
@@ -99,18 +95,15 @@ def _run_msg(text, chat_id="nav_chat", api=None, ctx=None):
 
 
 def _make_api_mock():
-    """创建一个支持 `async with session.post()` 的 api mock，记录最后发送的卡片文本"""
     from unittest.mock import AsyncMock
     api = AsyncMock()
     api._last_card_text = ""
 
     class _TrackingSession:
-        """模拟 session，记录 POST 调用中的卡片文本"""
         post_called = False
         last_payload = None
 
         def post(self, *a, **kw):
-            """返回 async context manager，不是 coroutine"""
             _TrackingSession.post_called = True
             _TrackingSession.last_payload = kw.get('json', {}) or (a[1] if len(a) > 1 else {})
             content = _TrackingSession.last_payload.get('content', '') if isinstance(_TrackingSession.last_payload, dict) else ''
@@ -129,9 +122,9 @@ def _make_api_mock():
     mock_session = _TrackingSession()
 
     async def _get_session():
-        return mock_session  # type: ignore
+        return mock_session
     api._get_session = _get_session
-    api._tracking_session = mock_session  # 供 _card_cmds 提取 payload
+    api._tracking_session = mock_session
 
     async def _ensure_token(ctx):
         return "mock_token"
@@ -141,7 +134,6 @@ def _make_api_mock():
 
 
 class _mock_response:
-    """模拟 HTTP 响应，支持 async with 和 resp.json()"""
     def __init__(self):
         self.status = 200
     async def __aenter__(self):
@@ -158,7 +150,6 @@ def _pending():
 
 
 def _as_card_dict(card):
-    """Issue #1095：handler 构造渠道中立 Card IR → 渲染回 lark dict 供既有断言。"""
     if isinstance(card, dict):
         return card
     from src.domains.runtime.im.channel.renderers.feishu import FeishuCardRenderer
@@ -170,35 +161,28 @@ def _card_text(api):
         return api.reply_card.call_args[0][2]
     if api.send_card_to_user.called:
         return api.send_card_to_user.call_args[0][2]
-    # Issue #1008 出站收敛：自定义卡片统一走 egress.send_raw_card（卡片体在调用参数里）
     src = getattr(api, "send_raw_card", None)
     if src is not None and getattr(src, "called", False):
         card = _as_card_dict(src.call_args[0][2] or {})
         for el in (card.get("elements") or (card.get("body") or {}).get("elements") or []):
             if isinstance(el, dict) and el.get("tag") == "div":
                 return (el.get("text") or {}).get("content", "")
-    # 通过 _send_card_reply / _send_bind_success_card / _send_repo_card 发送的卡片文本
     if getattr(api, '_last_card_text', None):
         return api._last_card_text
     return ""
 
 
 def _card_cmds(api):
-    """提取卡片中所有按钮的 cmd 值（send_quick_cmd_card 等按钮卡片用）"""
     import json as _j
     cmds = []
     ts = getattr(api, "_tracking_session", None)
     if not ts:
-        # send_quick_cmd_card 是 AsyncMock，检查是否被调用
         sqc = getattr(api, "send_quick_cmd_card", None)
         if sqc and getattr(sqc, "called", False):
-            # 卡片在 mock 的 session.post payload 中，但如果是 AsyncMock 则无法提取
-            # 直接返回已知的按钮命令列表（与 send_quick_cmd_card 中定义的按钮一致）
             return ["/help", "/new", "/repo", "/chat", "/task", "/where", "/clean", "/cancel"]
         return cmds
     payload = getattr(ts, "last_payload", None)
     if not payload:
-        # 兜底：send_quick_cmd_card 被调用但 tracking_session 未记录
         sqc = getattr(api, "send_quick_cmd_card", None)
         if sqc and getattr(sqc, "called", False):
             return ["/help", "/new", "/repo", "/chat", "/task", "/where", "/clean", "/cancel"]
@@ -214,7 +198,6 @@ def _card_cmds(api):
                         cmds.append(val["cmd"])
     except Exception:
         pass
-    # Issue #1095：Card IR 直读（egress.send_raw_card mock 收到 Card 对象时）
     src = getattr(api, "send_raw_card", None)
     if src is not None and getattr(src, "called", False):
         card = src.call_args[0][2]
@@ -227,14 +210,13 @@ def _card_cmds(api):
     return cmds
 
 
-# ---- C01/C02：/repo 卡片 + 编号绑定 ----
 
 def test_repo_lists_and_marks_bound():
     _seed()
     api = _run_cmd("/repo")
     text = _card_text(api)
     assert "repo-a" in text and "repo-b" in text
-    assert "【绑定中】" in text      # repo-a 已绑定
+    assert "【绑定中】" in text
     assert _pending() is not None and _pending()["action"] == "repo"
     _clean()
 
@@ -242,7 +224,7 @@ def test_repo_lists_and_marks_bound():
 def test_repo_number_selects_and_binds():
     _seed()
     _run_cmd("/repo")
-    api = _run_msg("2")   # 选 repo-b
+    api = _run_msg("2")
     with db_lock:
         row = db.cursor().execute("SELECT repo_key FROM repo_im_group_binding WHERE im_chat_id='nav_chat'").fetchone()
     assert row and "repo-b" in row[0]
@@ -252,11 +234,9 @@ def test_repo_number_selects_and_binds():
 
 
 def test_repo_only_shows_managed():
-    """C19：/repo 只显示已托管仓库；未托管仓库不进入候选"""
     _seed()
     with db_lock:
         c = db.cursor()
-        # 加一个未托管的用户仓库（只写 user_repos，不写 managed_repos）
         c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) VALUES (1, 'gitcode:navuser/repo-unmanaged', 'navuser', 'repo-unmanaged', 1, 1)")
         db.commit()
     api = _run_cmd("/repo")
@@ -268,7 +248,7 @@ def test_repo_only_shows_managed():
 
 def test_number_without_pending_goes_normal_chat():
     _seed()
-    _run_msg("5")   # 无 pending → 数字不被当选择吞掉，走正常消息处理
+    _run_msg("5")
     assert _pending() is None
     _clean()
 
@@ -279,7 +259,7 @@ def test_expired_pending_not_intercepted():
     _pending_selections["nav_chat"] = {"action": "repo", "repo_key": "", "items": [], "page": 1,
                                        "expires": 0, "page_size": 10}
     _run_msg("5")
-    assert _pending() is None          # 过期 pending 被清、不拦截
+    assert _pending() is None
     _clean()
 
 
@@ -288,13 +268,12 @@ def test_new_command_overwrites_old_pending():
     create_conversation(1, "gitcode:navuser/repo-a", title="会话A")
     _run_cmd("/repo")
     assert _pending()["action"] == "repo"
-    _run_cmd("/chat")     # 覆盖
+    _run_cmd("/chat")
     p = _pending()
     assert p is not None and p["action"] == "chat"
     _clean()
 
 
-# ---- C05：/chat 列表 + 编号加入 ----
 
 def test_chat_lists_and_joins():
     _seed()
@@ -303,13 +282,12 @@ def test_chat_lists_and_joins():
     api = _run_cmd("/chat")
     text = _card_text(api)
     assert "一般对话" in text and "Issue #3" in text
-    _run_msg("2")   # 选 Issue #3
+    _run_msg("2")
     conv = get_conversation_by_im("nav_chat", 1)
     assert conv and conv["id"] == cb and conv["conv_type"] == "task"
     _clean()
 
 
-# ---- C06：/task 列表 + 进入任务会话 ----
 
 def test_task_lists_and_enters_conversation():
     _seed()
@@ -326,13 +304,12 @@ def test_task_lists_and_enters_conversation():
     _clean()
 
 
-# ---- C07：翻页 ----
 
 def test_repo_pagination_page2():
     _seed()
     with db_lock:
         c = db.cursor()
-        for i in range(2, 24):   # +22 仓库 → 共 24 个，2 页（每页 20）
+        for i in range(2, 24):
             c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) VALUES (1, ?, 'navuser', ?, 0, 1)",
                       (f"gitcode:navuser/repo-{i}", f"repo-{i}"))
             c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?, 'navuser', ?, ?)",
@@ -341,16 +318,14 @@ def test_repo_pagination_page2():
     api = _run_cmd("/repo 2")
     text = _card_text(api)
     assert "第 2/2 页" in text
-    assert "repo-2" not in text      # 第 1 页首个不在第 2 页
+    assert "repo-2" not in text
     _clean()
 
 
-# ---- C08/C09/C10/C11/C12/C13/C14 ----
 
 def test_help_card():
     _seed()
     api = _run_cmd("/help")
-    # /help 现在发按钮卡片（send_quick_cmd_card），命令在按钮 value.cmd 中
     cmds = _card_cmds(api)
     assert cmds, f"no cmds extracted; send_quick_cmd_card.called={api.send_quick_cmd_card.called}"
     for cmd in ("/repo", "/chat", "/task", "/new", "/where", "/cancel", "/clean", "/help"):
@@ -404,26 +379,23 @@ def test_reply_zero_cancels():
     _clean()
 
 
-# ---- 绑定/会话发散修复（2026-08-16）----
 
 def test_rebind_clears_stale_conversation_pointer():
-    """绑定新仓库 → 旧会话 im_channel_id 被清空（下次消息在新仓库新建会话）"""
     _seed()
     old = create_conversation(1, "gitcode:navuser/repo-a", title="旧会话")
     join_feishu_chat("nav_chat", old, 1)
     assert get_conversation_by_im("nav_chat", 1) is not None
     _run_cmd("/repo")
-    _run_msg("2")   # 绑 repo-b
+    _run_msg("2")
     with db_lock:
         row = db.cursor().execute("SELECT repo_key FROM repo_im_group_binding WHERE im_chat_id='nav_chat'").fetchone()
     assert row and "repo-b" in row[0]
-    assert get_conversation(old)["im_channel_id"] == ""      # 旧指针已清
+    assert get_conversation(old)["im_channel_id"] == ""
     assert get_conversation_by_im("nav_chat", 1) is None
     _clean()
 
 
 def test_bind_intent_clears_stale_pointer():
-    """自然语言"绑定到 X" → 旧会话指针清空"""
     _seed()
     old = create_conversation(1, "gitcode:navuser/repo-a", title="旧会话")
     join_feishu_chat("nav_chat", old, 1)
@@ -436,9 +408,7 @@ def test_bind_intent_clears_stale_pointer():
 
 
 def test_where_warns_on_repo_mismatch():
-    """群绑定仓库 ≠ 会话所属仓库 → /where 卡片提示不一致"""
     _seed()
-    # 群绑定 repo-a（seed 已绑），但加入一个 repo-b 的会话 → 制造不一致
     cid = create_conversation(1, "gitcode:navuser/repo-b", title="repo-b 会话")
     join_feishu_chat("nav_chat", cid, 1)
     api = _run_cmd("/where")
@@ -458,14 +428,12 @@ def test_where_no_warning_when_consistent():
     _clean()
 
 
-# ---- 未绑定仓库兜底修复（2026-08-17，feishu-web-chat-unified-design.md §10）----
 
 def _seed_unbound():
     _seed()
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM repo_im_group_binding WHERE im_chat_id='nav_chat'")
-        # 残留全局 ws_feishu_app_id（历史 bug 触发条件）→ 指向 Jason7602
         c.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('ws_feishu_app_id', 'cli_jason')")
         _seed_chat_install(99, "cli_jason", row_id="nav-jason")
         c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) VALUES (99, 'gitcode:Jason7602/secret-repo', 'Jason7602', 'secret-repo', 1, 1)")
@@ -477,7 +445,6 @@ def _reply_text(api):
 
 
 def test_unbound_fallback_uses_current_bot_owner():
-    """W01：未绑定兜底列出当前 bot 属主（user1）的仓库，不再出现 Jason7602 仓库（自动 /repo 卡片）"""
     _seed_unbound()
     api = _run_msg("查询下情况")
     text = _card_text(api)
@@ -489,7 +456,6 @@ def test_unbound_fallback_uses_current_bot_owner():
 
 
 def test_unbound_fallback_works_without_meta_key():
-    """W02：meta 无 ws_feishu_app_id 时兜底仍按当前 bot 属主正常（自动 /repo 卡片）"""
     _seed_unbound()
     with db_lock:
         c = db.cursor()
@@ -502,7 +468,6 @@ def test_unbound_fallback_works_without_meta_key():
 
 
 def test_unbound_no_repos_guides_repo():
-    """W03：当前 bot 属主无托管仓库 → /repo 引导，不列仓库"""
     _seed()
     with db_lock:
         c = db.cursor()
@@ -517,7 +482,6 @@ def test_unbound_no_repos_guides_repo():
 
 
 def test_unbound_with_managed_repos_auto_repo_card():
-    """未绑定但名下有已托管仓库 → 自动触发 /repo 卡片（而非纯文本列表），pending=repo"""
     _seed()
     with db_lock:
         c = db.cursor()
@@ -531,7 +495,6 @@ def test_unbound_with_managed_repos_auto_repo_card():
     _clean()
 
 
-# ---- 飞书侧 prompt 按会话类型分流（2026-08-17，feishu-web-chat-unified-design.md §11）----
 
 def _build_prompt(conv_id, text="hi", repo="gitcode:navuser/repo-a", skills=None, account="navuser"):
     from src.domains.runtime.im.handler_async import _build_feishu_chat_prompt
@@ -539,7 +502,6 @@ def _build_prompt(conv_id, text="hi", repo="gitcode:navuser/repo-a", skills=None
 
 
 def test_feishu_task_conversation_uses_task_prompt():
-    """P01：飞书任务会话 → build_issue_chat_prompt（场景:issue + Issue 边界 + Issue#）"""
     _seed()
     cid = create_conversation(1, "gitcode:navuser/repo-a", title="Issue #5", conv_type="task", issue_number=5)
     prompt = _build_prompt(cid)
@@ -550,7 +512,6 @@ def test_feishu_task_conversation_uses_task_prompt():
 
 
 def test_feishu_general_conversation_uses_chat_prompt():
-    """P02：飞书 general 会话 → build_chat_prompt，无 issue 特征"""
     _seed()
     cid = create_conversation(1, "gitcode:navuser/repo-a", title="普通")
     prompt = _build_prompt(cid)
@@ -560,7 +521,6 @@ def test_feishu_general_conversation_uses_chat_prompt():
 
 
 def test_feishu_task_prompt_history_from_conversation_messages():
-    """P03：任务 prompt 历史用会话消息（chat_messages）"""
     _seed()
     from src.kernel.session_manager import add_message
     cid = create_conversation(1, "gitcode:navuser/repo-a", title="Issue #6", conv_type="task", issue_number=6)
@@ -573,7 +533,6 @@ def test_feishu_task_prompt_history_from_conversation_messages():
 
 
 def test_feishu_task_prompt_no_task_description():
-    """P04：任务会话不再注入 ## 任务描述（决策 R2，改由 Issue 上下文承担）"""
     _seed()
     cid = create_conversation(1, "gitcode:navuser/repo-a", title="Issue #7", conv_type="task", issue_number=7)
     with db_lock:
@@ -587,7 +546,6 @@ def test_feishu_task_prompt_no_task_description():
 
 
 class TestTaskOpenQuickAction:
-    """feishu-notification-card-quick-actions-design.md：通知卡「进入任务会话」按钮直通。"""
 
     def test_task_open_with_card_value_joins(self):
         _seed()
@@ -634,7 +592,6 @@ class TestTaskOpenQuickAction:
 
 
 class TestBuildNotifyActions:
-    """通知卡按钮组装（issues_center._build_notify_actions）。"""
 
     def test_gitcode_actions(self):
         from src.domains.runtime.issues_center import _build_notify_actions
@@ -661,7 +618,7 @@ class TestBuildNotifyActions:
     def test_empty_issue_no_url(self):
         from src.domains.runtime.issues_center import _build_notify_actions
         acts = _build_notify_actions("gitcode:navuser/repo-a", 0, "")
-        assert len(acts) == 1  # 无编号 → 只有主按钮
+        assert len(acts) == 1
 
     def test_malformed_repo_no_url(self):
         from src.domains.runtime.issues_center import _build_notify_actions

@@ -1,13 +1,3 @@
-"""Issue #6447：coding 长任务工作区回收前守卫与独立回收。
-
-覆盖 Spec v2 三条行为：
-- M1 长任务活跃期间 lease 心跳续期，工作区不被僵尸/巡检回收；
-- M2 自动回收前 git status：dirty/untracked → 跳过回收 + 告警（含人工释放路径）；
-- M3 同批多 issue 工作区按 issue 维度独立回收（脏保留 / 干净超期回收）；
-- M4 回归：长任务叠加未提交改动，工作区与改动均保留。
-
-夹具为真实本地 git（bare mirror + 本地源仓），零网络。
-"""
 import logging
 import os
 import shutil
@@ -79,7 +69,6 @@ def _write_skills(wt, name="coding-cli-1"):
 
 
 def test_long_task_lease_heartbeat_keeps_workspace(monkeypatch):
-    """M1：活跃长任务的租约随心跳续期，巡检/僵尸均不回收。"""
     monkeypatch.setenv("GRAPE_WORKSPACE_LEASE_HEARTBEAT_SECONDS", "0.05")
     wt = _wt("6447")
     assert repogit.begin_workspace_lease(wt, task_id="t-long", ttl_hours=0.001)
@@ -96,10 +85,9 @@ def test_long_task_lease_heartbeat_keeps_workspace(monkeypatch):
 
 
 def test_dirty_worktree_skips_reclaim_with_alert(caplog):
-    """M2：dirty/untracked 工作区跳过回收，告警含人工释放路径，改动原样保留。"""
     wt = _wt("6448")
-    _write(wt, "a.txt", "changed\n")      # tracked 改动
-    _write(wt, "helper.py", "h = 1\n")    # untracked 改动
+    _write(wt, "a.txt", "changed\n")
+    _write(wt, "helper.py", "h = 1\n")
     with caplog.at_level(logging.WARNING):
         decision = wg.workspace_reclaim_guard(wt)
     assert decision["allow"] is False and decision["reason"] == "dirty"
@@ -114,7 +102,6 @@ def test_dirty_worktree_skips_reclaim_with_alert(caplog):
 
 
 def test_reclaim_is_per_issue_dirty_kept_clean_removed():
-    """M3：同批两个 issue 独立判定——脏的保留、干净超期的单独回收。"""
     dirty_wt = _wt("6449")
     clean_wt = _wt("6450")
     _write(dirty_wt, "helper.py", "h = 1\n")
@@ -137,7 +124,6 @@ def test_reclaim_is_per_issue_dirty_kept_clean_removed():
 
 
 def test_patrol_keeps_dirty_reclaims_clean_independently():
-    """M2/M3：巡检对脏的超期工作区保留，对仅含平台物化目录的干净超期工作区回收。"""
     dirty_wt = _wt("6451")
     clean_wt = _wt("6452")
     _write_skills(clean_wt)

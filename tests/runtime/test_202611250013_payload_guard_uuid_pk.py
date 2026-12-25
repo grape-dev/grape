@@ -1,9 +1,3 @@
-"""迁移 202611250013（grape_t_autopilot_payload_guard UUID 主键）回归。
-
-与 202611250012 同批（PR #2245 复审 SUP-1）：建新表 → 搬行（uuid5 确定性主键）→
-DROP 被清理门槛拦截时 raise 不盖章 → 重试不重复。该表另有 UNIQUE(payload_hash)，
-本文件同时断言两条幂等来源都成立。
-"""
 import os
 import sys
 import uuid
@@ -12,8 +6,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.runtime.migrations import payload_guard_uuid_pk as mig  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.runtime.migrations import payload_guard_uuid_pk as mig
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:issue2245/payload"
 
@@ -122,7 +116,6 @@ def test_converged_detects_leftover_old_table():
 
 
 def test_converged_rejects_wrong_primary_key_shape():
-    """I1：主键不是 VARCHAR(32) 时 post_check 必须 raise。"""
     mig.migrate()
     with db_lock:
         c = db.cursor()

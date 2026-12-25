@@ -1,8 +1,3 @@
-"""Issue #6685：派发侧 /tmp 水位门新鲜度判定单元测试。
-
-覆盖四态：新鲜 / 过期 / 缺列 / 查询异常；并验证过期读数 fail-open 放行与
-WARNING 限频。
-"""
 import contextlib
 import logging
 import sqlite3
@@ -93,7 +88,6 @@ def test_query_exception_fails_open(monkeypatch):
 
 
 def test_stale_warning_rate_limited_per_runtime(monkeypatch, caplog):
-    """1 小时窗口内同一 runtime 的 skip WARNING ≤ 12 条（300s 窗口汇总）。"""
     clock = [0.0]
     monkeypatch.setattr(engine_select._time, "monotonic", lambda: clock[0])
     ratios = {11: {"ratio": 0.95, "last_seen_at": _ago(10), "stale": False}}
@@ -102,6 +96,6 @@ def test_stale_warning_rate_limited_per_runtime(monkeypatch, caplog):
             blocked = []
             engine_select._filter_by_tmp_headroom([_member(777, 11)], ratios, blocked)
             assert blocked, "fresh high reading must stay blocked"
-            clock[0] += 36.0  # 100 * 36s = 3600s
+            clock[0] += 36.0
     lines = [r for r in caplog.records if "engine_select: skip runtime 777" in r.getMessage()]
     assert 0 < len(lines) <= 12, [r.getMessage() for r in lines]

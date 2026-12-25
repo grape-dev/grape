@@ -1,10 +1,3 @@
-"""Issue #7041：runtimes.name 归一 + canonical engine 出口字段。
-
-判定源是 engines meta（canonical + aliases），不做前缀推断：
-- 写侧：name 引擎段归一到 canonical（AISHELL→hwcloud），display/uid 身份另置。
-- 读侧：每行补 canonical ``engine``；name 收敛为 canonical 键，复合名的 uid/身份
-  段只留在 instance_name/engine_uid；未命中时 engine 置空且 name 保持原值。
-"""
 import hashlib
 import os
 
@@ -36,17 +29,11 @@ def _seed():
             (hashlib.sha256(_CRED.encode()).hexdigest(), _CRED, "wc-7041", "global", "admin", "", "", ""))
         cid = c.lastrowid
         rows = [
-            # 17706 形态：display 名写进 name（DB 存量脏行）
             ("AISHELL", "AISHELL", "{}"),
-            # 沙箱 uid 串形态：首段 canonical，尾段是会话/凭据/Provider 身份
             ("hermes:session-x:cred-y:prov-1", "hermes:session-x:cred-y:prov-1",
              '{"engine_type": "hermes", "platform": "cubesandbox"}'),
-            # 只有 runtime_info.engine_type 权威锚、name 本身不可解析（空引擎上界）
             ("opencode:session-z:cred-w-prov", "opencode:session-z:cred-w-prov", "{}"),
-            # 探针名：既非 canonical 也非 alias → fail-closed
             ("gt_rnt40_qa_engine", "gt_rnt40_qa_engine", "{}"),
-            # 写侧归一后的复合名（首段 canonical、runtime_info 缺省 platform）：
-            # 沙箱三字段须按 canonical 首段解析，不能因白名单只认 CLI 名而失配
             ("hwcloud:tpl:cube:prov-1", "hwcloud:tpl:cube:prov-1", "{}"),
         ]
         for name, dn, ri in rows:
@@ -54,7 +41,6 @@ def _seed():
                 "INSERT INTO agent_runtimes (credential_id, name, display_name, installed, healthy, "
                 "scope, owner_id, org_id, status, runtime_info) VALUES (?,?,?,1,1,'global','','','online',?)",
                 (cid, name, dn, ri))
-        # 本机直连行（credential_id=0）：读时归一后，设备视图不得再把共享行 name 还原为展示名
         c.execute(
             "INSERT INTO agent_runtimes (credential_id, name, display_name, installed, healthy, "
             "scope, owner_id, org_id, status, runtime_info, host_name) "
@@ -63,7 +49,6 @@ def _seed():
     yield
     with db_lock:
         c = db.cursor()
-        # 先按凭据清行（测试内注册会改名，按 name 列表删不干净），再删凭据
         c.execute("DELETE FROM agent_runtimes WHERE credential_id IN "
                   "(SELECT id FROM runtime_credentials WHERE name=?)", (_CRED,))
         c.execute("DELETE FROM runtime_credentials WHERE name=?", (_CRED,))
@@ -96,7 +81,6 @@ class TestWriteNormalization:
         assert normalize_engine_name("AISHELL") == "hwcloud"
         assert normalize_engine_name("aishell:tpl:prov:1") == "hwcloud:tpl:prov:1"
         assert normalize_engine_name("hermes:tpl:prov:1") == "hermes:tpl:prov:1"
-        # 未命中原值返回（fail-closed）
         assert normalize_engine_name("gt_rnt40_qa_engine") == "gt_rnt40_qa_engine"
 
     def test_runtime_engine_prefers_validated_anchor(self):
@@ -146,7 +130,6 @@ class TestSettingsRuntimesResponse:
         assert card["name"] == "AISHELL", "设备卡片仍展示 display 形式"
 
     def test_composite_canonical_name_yields_sandbox_fields(self):
-        """首段 canonical 的复合名必须按同一归一命中沙箱白名单。"""
         from src.domains.mgmt.routes.settings import get_agent_runtimes
         d = get_agent_runtimes(user=_user())
         row = next(rt for rt in d["runtimes"]
@@ -159,7 +142,6 @@ class TestSettingsRuntimesResponse:
 
 
 class TestEngineUidSeedSingleSource:
-    """engine_uid 种子 = 落库的 canonical name：注册与重派生必须同一输入。"""
 
     def test_seed_is_canonical_form(self):
         from src.domains.runtime.engine.instances import engine_uid_seed_name
@@ -175,7 +157,6 @@ class TestEngineUidSeedSingleSource:
         assert alias == canonical, "别名上报与 canonical 上报须落到同一 engine_uid"
 
     def test_registration_uid_equals_rederive_of_stored_name(self):
-        """注册落库后，按库中 name 重派生（646/1011 迁移口径）得到同一 uid。"""
         import types
         from src.domains.runtime.routes.runtime import runtime_register, RuntimeRegBody
         from src.kernel.engine_uid import derive_engine_uid
@@ -187,7 +168,6 @@ class TestEngineUidSeedSingleSource:
 
         with db_lock:
             c = db.cursor()
-            # 凭据 uid 由注册链路首次生成，必须注册后再读
             cred_uid = c.execute("SELECT credential_uid FROM runtime_credentials WHERE id=?",
                                  (cid,)).fetchone()[0]
             name, engine_uid = c.execute(
@@ -199,7 +179,6 @@ class TestEngineUidSeedSingleSource:
 
 
 class TestProbeWriteConfinedToResolvedRow:
-    """F7：同一观测读一行就必须只写一行，别名拼写行不得被连带刷新。"""
 
     def test_one_observation_writes_only_canonical_row(self):
         from starlette.requests import Request
@@ -241,7 +220,6 @@ class TestProbeWriteConfinedToResolvedRow:
 
 
 class TestByNameResolutionConsumesCanonicalForm:
-    """F8：按名解析 seam 与 engine: 值域消费注册写侧同一归一口径。"""
 
     def test_alias_input_resolves_canonical_stored_row(self):
         from src.domains.mgmt.user.db import get_runtime_id_by_name
@@ -274,7 +252,6 @@ class TestByNameResolutionConsumesCanonicalForm:
 
 
 def test_register_without_display_keeps_old_hwcloud_display_name():
-    """Issue #7401：旧 hwcloud 未上报 display_name 时展示名落 aishell，不落 canonical。"""
     import types
 
     from src.domains.runtime.routes.runtime import RuntimeRegBody, runtime_register
@@ -295,7 +272,6 @@ def test_register_without_display_keeps_old_hwcloud_display_name():
 
 
 def test_register_repairs_preexisting_canonical_polluted_display_name():
-    """Issue #7401：存量被 canonical 名污染的展示名在再次注册时被纠正回 aishell。"""
     import types
 
     from src.domains.runtime.routes.runtime import RuntimeRegBody, runtime_register

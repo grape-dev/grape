@@ -1,31 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #6776：批量重新生成技能市场概览信息（official / repo / user）。
-
-用法：
-    python3 scripts/regenerate_skill_overviews.py                     # dry-run（默认）
-    python3 scripts/regenerate_skill_overviews.py --apply             # 落库
-    python3 scripts/regenerate_skill_overviews.py --scope official --limit 20
-    python3 scripts/regenerate_skill_overviews.py --only 12,my-skill --apply
-
-规则：
-- 生成内核与详情页「编辑信息 → 全部重新生成」（Issue #3976）同源：
-  提示词、规整、分类校验都调用 `src.domains.mgmt.routes.skills.generate_skill_meta`；
-- 默认 dry-run，只报告将变更的字段；`--apply` 才写库；
-- 生成成功后才写整组概览字段（description/summary/intro_override/tags/
-  custom_vars/cat_l1_id/cat_l2_id）一次 UPDATE；任一步失败保留旧值；
-- 未变化技能不写库、不计 updated；重复 `--apply` 第二次 updated=0；
-- 官方技能由本维护脚本直写，不放开线上 PATCH/ai-fill 的只读限制；
-- 分类树读取失败时中止整批（`--apply` 还要求分类树非空），不降级为空树——
-  空树会把全部技能的 cat_l1_id/cat_l2_id 清零，且无法自愈；
-- OBS 对象键存在而对象缺失时按失败记录并继续（official 先回退磁盘正文），
-  不当作空正文跳过。
-
-官方技能字段归属边界（Issue #6776 审查）：official 的 `description` 由 skill_sync
-只做空值回填，批量生成的非空值不会被周期同步回滚；`cat_l1_id/cat_l2_id` 由官方
-分类映射表 `skill_category_cutover` 在进程启动后的同步里钉住，批量写入的 official
-分类会被该权威映射覆盖；`tags` 同步只补 auto 标签、人工标签保留。`summary` /
-`intro_override` / `custom_vars` 属详情页可编辑字段，批量写入长期留存。
-"""
 from __future__ import annotations
 
 import argparse
@@ -50,7 +23,6 @@ def _int(value) -> int:
 
 
 def candidate_from_row(row) -> dict:
-    """把 `skill_overview_candidates` 行转为脚本内部技能描述（列序与 SQL 对齐）。"""
     if isinstance(row, dict):
         return {
             "id": _int(row.get("id")),
@@ -85,7 +57,6 @@ def candidate_from_row(row) -> dict:
 
 
 def select_candidates(rows, *, scope: str = "all", only=None, limit=None) -> list[dict]:
-    """按 scope / only(id 或技能名) / limit 过滤候选，保持 SQL 顺序。"""
     candidates = [candidate_from_row(r) for r in rows or []]
     if scope and scope != "all":
         candidates = [c for c in candidates if c["scope"] == scope]
@@ -99,11 +70,6 @@ def select_candidates(rows, *, scope: str = "all", only=None, limit=None) -> lis
 
 
 def read_skill_content(candidate: dict) -> str:
-    """按详情页同一口径读取 SKILL.md：OBS 对象键优先，官方技能回退代码库磁盘。
-
-    对象键存在而对象缺失不算空正文：official 回退磁盘，其它 scope 抛错交由 run
-    记 failed 并继续；磁盘也不存在同样抛错。空正文只来自真实存在的空文件。
-    """
     from src.domains.runtime.public import get_skill_storage, skill_md_content
 
     storage = get_skill_storage()
@@ -136,13 +102,11 @@ def read_skill_content(candidate: dict) -> str:
 
 
 def load_category_tree() -> list:
-    """技能分类树；读取失败直接抛出，由 run 中止本批（不降级空树清零分类）。"""
     from src.domains.mgmt.user.db import list_category_tree
     return list_category_tree("skill") or []
 
 
 def generate_overview(content: str, cat_tree=None, *, llm_chat=None) -> dict:
-    """调用共享生成内核，返回规整后的概览 meta（空 dict 表示模型无有效字段）。"""
     from src.domains.mgmt.routes.skills import generate_skill_meta
     if cat_tree is None:
         cat_tree = load_category_tree()
@@ -151,7 +115,6 @@ def generate_overview(content: str, cat_tree=None, *, llm_chat=None) -> dict:
 
 
 def build_fields(meta: dict) -> dict:
-    """把生成内核的 meta 转为落库列值，口径对齐详情页 PATCH 保存路径。"""
     from src.domains.mgmt.routes.skills import (
         _clean_custom_vars, _require_skill_summary, SKILL_MAX_TAGS)
     from src.kernel.tags import encode_tags
@@ -182,11 +145,6 @@ def _parse_json(raw: str, default):
 
 
 def plan_update(candidate: dict, fields: dict) -> tuple[list[str], dict]:
-    """对比现值，返回 (变化字段名, UPDATE 参数值)。
-
-    未变化字段取现值参与同一条 UPDATE，保证只在技能确实有变化时写库，
-    且整组概览字段原子落库（失败即整条不写，旧值保留）。
-    """
     from src.kernel.tags import parse_tags
     from src.domains.mgmt.routes.skills import SKILL_MAX_TAGS
 
@@ -243,7 +201,6 @@ def _audit_update(candidate: dict, changed: list[str]) -> None:
 def run(*, apply: bool = False, scope: str = "all", only=None, limit=None,
         read_candidates=None, load_content=None, generate=None,
         exec_update=None, audit=None, cat_tree=None) -> dict:
-    """执行一次批量概览生成，返回结构化报告（dry-run 与 apply 同一取数/对比口径）。"""
     read_candidates = read_candidates or _read_candidates
     load_content = load_content or read_skill_content
     generate = generate or (lambda content, tree: generate_overview(content, tree))
@@ -265,12 +222,10 @@ def run(*, apply: bool = False, scope: str = "all", only=None, limit=None,
         "aborted": "",
     }
 
-    # 分类树由 run 自行加载时：读取失败或（apply 下）为空都中止整批——空树会把
-    # 既有合法分类静默清零。调用方显式传入 cat_tree 视为已知输入，不在此拦截。
     if cat_tree is None:
         try:
             cat_tree = load_category_tree()
-        except Exception as exc:  # noqa: BLE001 - 分类树不可判定时中止，不降级空树
+        except Exception as exc:
             report["aborted"] = f"category_tree_unavailable: {exc}"
             return report
         if apply and not cat_tree:
@@ -284,7 +239,7 @@ def run(*, apply: bool = False, scope: str = "all", only=None, limit=None,
         name = candidate["skill_name"]
         try:
             content = load_content(candidate) or ""
-        except Exception as exc:  # noqa: BLE001 - 单技能读取失败不阻断整批
+        except Exception as exc:
             report["failed"] += 1
             report["failures"].append({"id": sid, "skill_name": name, "scope": candidate["scope"],
                                        "reason": f"read_failed: {exc}"})
@@ -298,7 +253,7 @@ def run(*, apply: bool = False, scope: str = "all", only=None, limit=None,
                 raise ValueError("模型未返回有效字段")
             fields = build_fields(meta)
             changed, values = plan_update(candidate, fields)
-        except Exception as exc:  # noqa: BLE001 - 生成/校验失败保留旧值
+        except Exception as exc:
             report["failed"] += 1
             report["failures"].append({"id": sid, "skill_name": name, "scope": candidate["scope"],
                                        "reason": f"generate_failed: {exc}"})
@@ -316,7 +271,7 @@ def run(*, apply: bool = False, scope: str = "all", only=None, limit=None,
         try:
             exec_update(values, sid)
             audit(candidate, changed)
-        except Exception as exc:  # noqa: BLE001 - 单技能写库失败不阻断整批
+        except Exception as exc:
             report["failed"] += 1
             report["failures"].append({"id": sid, "skill_name": name, "scope": candidate["scope"],
                                        "reason": f"write_failed: {exc}"})

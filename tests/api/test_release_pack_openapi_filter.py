@@ -1,10 +1,3 @@
-"""Issue #1931 A 项：发布包只过滤「启动期生成物」，入库的契约副本必须打包。
-
-口径（静态根迁移后）：`help/api/openapi.json` 是服务启动时落盘、被 .gitignore 的生成物，
-打包按目录遍历、gitignore 不生效 → 必须由 `_tar_filter()` 显式过滤；
-`src/api/frontend/shell/openapi.json` 是**入仓的部署即用副本**（/static/openapi.json 的
-实际下载源），必须留在包里，否则新装环境拿不到契约。
-"""
 import importlib.util
 import os
 import sys
@@ -59,9 +52,7 @@ def test_packed_tar_filters_generated_but_keeps_checked_in_copy(tmp_path):
     assert "src/api/frontend/shell/js/app.js" in names
 
 
-# ===================== Issue #3756：契约登记表必须随后端包落盘 =====================
 def test_backend_file_items_include_contracts_dir():
-    """后端包收集项必须纳入 contracts/ 整目录（登记表随产物发布）。"""
     items = rp._backend_file_items()
     arcnames = {arc for _src, arc in items}
     assert "contracts" in arcnames, f"后端包未纳入 contracts/: {sorted(arcnames)}"
@@ -72,7 +63,6 @@ def test_assert_contracts_ready_passes_on_repo():
 
 
 def test_contracts_required_files_share_single_source():
-    """打包与预检共用同一份必需文件清单（Issue #3756 审查 R1）。"""
     from src.domains.contracts.registry_files import CONTRACTS_REQUIRED_FILES
 
     assert rp.CONTRACTS_REQUIRED_FILES == CONTRACTS_REQUIRED_FILES
@@ -81,7 +71,6 @@ def test_contracts_required_files_share_single_source():
 
 
 def test_assert_contracts_ready_fatal_when_registry_missing(tmp_path, capsys):
-    """缺登记表 → 打包以 [FATAL] 失败（不得静默出包）。"""
     with pytest.raises(SystemExit) as exc:
         rp.assert_contracts_ready(tmp_path)
     assert exc.value.code == 1
@@ -91,7 +80,6 @@ def test_assert_contracts_ready_fatal_when_registry_missing(tmp_path, capsys):
 
 
 def test_assert_contracts_ready_fatal_when_released_empty(tmp_path, capsys):
-    """关键文件齐备但 released/ 无快照 → 同样 FATAL。"""
     import pytest
 
     contracts = tmp_path / "contracts"

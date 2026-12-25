@@ -1,8 +1,3 @@
-"""Issue #4619：超时自动重试前的 WIP 保活与恢复。
-
-覆盖超时接线端到端（_run_loop 超时自动重试触发快照）、失败 fail-closed、
-base 记录与校验、接管/requeue 保活、恢复后清理与陈旧归档回收。
-"""
 import asyncio
 import glob
 import json

@@ -1,12 +1,3 @@
-"""Issue #284: chat agent 会话标题优化测试。
-
-覆盖：
-1. 新建会话标题为「Issue #N · {需求标题}」
-2. 同一 Issue 重复 ensure 不产生重复会话
-3. 存量「Issue #N」会话复用时自动升级为新格式
-4. title 缺失时回退「Issue #N」
-5. 超长标题截断保护
-"""
 import os
 import sys
 
@@ -68,7 +59,6 @@ def _get_conv_count(user_id, repo_key, issue_number):
 
 
 def test_new_conversation_title_includes_issue_title():
-    """新建会话标题为「Issue #N · {需求标题}」"""
     with patch.object(ic, "_get_user_id_by_gitcode", return_value=USER_ID), \
          patch.object(ic, "_get_issue_title", return_value="chat agent里面的会话标题优化"):
         conv_id = ic._ensure_task_conversation(USER_ID, REPO, 284, title="chat agent里面的会话标题优化")
@@ -78,7 +68,6 @@ def test_new_conversation_title_includes_issue_title():
 
 
 def test_reuse_no_duplicate_conversation():
-    """同一 Issue 重复 ensure 不产生重复会话"""
     with patch.object(ic, "_get_user_id_by_gitcode", return_value=USER_ID), \
          patch.object(ic, "_get_issue_title", return_value="测试需求"):
         conv1 = ic._ensure_task_conversation(USER_ID, REPO, 100, title="测试需求")
@@ -88,7 +77,6 @@ def test_reuse_no_duplicate_conversation():
 
 
 def test_old_title_upgrade_on_reuse():
-    """存量「Issue #N」会话复用时自动升级为新格式"""
     from src.kernel.session_manager import create_conversation
     old_conv_id = create_conversation(USER_ID, REPO, title="Issue #200",
                                        conv_type="task", issue_number=200)
@@ -102,7 +90,6 @@ def test_old_title_upgrade_on_reuse():
 
 
 def test_empty_title_fallback():
-    """title 为空时回退「Issue #N」"""
     with patch.object(ic, "_get_user_id_by_gitcode", return_value=USER_ID), \
          patch.object(ic, "_get_issue_title", return_value=""):
         conv_id = ic._ensure_task_conversation(USER_ID, REPO, 300, title="")
@@ -112,7 +99,6 @@ def test_empty_title_fallback():
 
 
 def test_user_custom_title_not_overwritten():
-    """用户自定义标题不被覆盖（仅旧格式 Issue #N 才升级）"""
     from src.kernel.session_manager import create_conversation
     custom_conv_id = create_conversation(USER_ID, REPO, title="我的自定义标题",
                                           conv_type="task", issue_number=400)
@@ -125,7 +111,6 @@ def test_user_custom_title_not_overwritten():
 
 
 def test_long_title_truncated():
-    """超长标题截断保护"""
     long_title = "这是一个非常非常非常长的需求标题" * 10
     with patch.object(ic, "_get_user_id_by_gitcode", return_value=USER_ID), \
          patch.object(ic, "_get_issue_title", return_value=long_title):
@@ -138,7 +123,6 @@ def test_long_title_truncated():
 
 
 def test_build_task_conversation_title_unit():
-    """_build_task_conversation_title 单元测试"""
     assert ic._build_task_conversation_title(1, "hello") == "Issue #1 · hello"
     assert ic._build_task_conversation_title(1, "") == "Issue #1"
     assert ic._build_task_conversation_title(1, None) == "Issue #1"

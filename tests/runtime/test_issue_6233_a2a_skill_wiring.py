@@ -1,9 +1,3 @@
-"""Issue #6233：A2A 入口把 context 点名目标技能随 a2a_event / 任务书下发。
-
-本用例覆盖入口接线（选择层本身由 test_issue_6233_a2a_skill_selection 覆盖）：
-点名技能时，a2a_event payload 携带 skill_name / skill_id / skill_origin，
-且 `run_a2a_dispatch` 收到目标 skill（而非场景节点 bound 技能）。
-"""
 import json
 import os
 from unittest.mock import patch
@@ -116,12 +110,10 @@ def test_context_named_skill_carried_in_event_and_task_book():
     assert payload["skill_origin"] == "context_named"
     assert captured["evt"]["_skill_origin"] == "context_named"
     assert captured["evt"]["_env_extra"]["GRAPE_SKILL_ORIGIN"] == "context_named"
-    # 任务书（派发参数）使用点名技能，而非场景节点绑定的 flywheel-review。
     assert captured["kwargs"]["skill_name"] == "flywheel-gate"
     assert captured["kwargs"]["skill_id"] == 77
 
 def test_cross_pipeline_handoff_carries_context_named_skill():
-    # 跨流水线交办路径同样使用 context 点名技能，不退回目标节点 bound 技能。
     from src.domains.runtime.routes import webhook
 
     target = {"skill_name": "flywheel-gate", "skill_id": 77,

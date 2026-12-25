@@ -1,11 +1,3 @@
-"""Issue #6036：快照/检查点提交的敏感路径排除与凭据 fail-closed。
-
-覆盖：
-- 快照暂存排除 GIT_DIR（会话级 `.git-session`）、`.grape/` 运行时目录、
-  `.grape-sess-*.tok` 会话 token，分支历史不出现这些路径。
-- 暂存内容含凭据模式 → 扫描命中即中止（fail-closed），不产生提交。
-- 工作区 exclude 登记幂等，且覆盖 token / `.grape/` / 会话 gitdir。
-"""
 import json
 import os
 import subprocess
@@ -43,7 +35,6 @@ def _tree_paths(wt):
 
 
 def test_snapshot_commit_excludes_gitdir_runtime_and_token(repo):
-    # 模拟只读 gitdir 降级后工作区内自建/会话 gitdir 与运行时目录
     sess = repo / ".git-session"
     (sess / "objects").mkdir(parents=True)
     (sess / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
@@ -78,7 +69,6 @@ def test_snapshot_commit_fails_closed_on_credential(repo):
     assert res["reason"] == "credential_detected", res
     assert res["hits"] and res["hits"][0]["path"] == "src/leaked.py"
     assert _head(repo) == before, "credential hit must not create a commit"
-    # 暂存但不提交（保留现场，便于人工清理/轮换）
     assert "src/leaked.py" in _git(["diff", "--cached", "--name-only"], str(repo)).stdout
 
 
@@ -121,7 +111,6 @@ def test_snapshot_commit_allows_binary_files(repo):
 
 
 def test_scan_blocks_utf16_encoded_credential(repo):
-    """UTF-16 编码的 tk_ 凭据不能被 NUL 跳过（验收 #2 fail-closed）。"""
     before = _head(repo)
     (repo / "src").mkdir()
     leaked = repo / "src" / "leaked_utf16.py"
@@ -135,7 +124,6 @@ def test_scan_blocks_utf16_encoded_credential(repo):
 
 
 def test_scan_blocks_credential_past_five_mb(repo):
-    """>5MB 文本尾部的凭据也必须被扫到（旧实现截断 5MB 会漏检）。"""
     before = _head(repo)
     (repo / "src").mkdir()
     leaked = repo / "src" / "huge.txt"
@@ -150,7 +138,6 @@ def test_scan_blocks_credential_past_five_mb(repo):
 
 
 def test_scan_fails_closed_when_blob_exceeds_scan_limit(repo, monkeypatch):
-    """超出可完整扫描上限时阻断，而不是跳过内容放行。"""
     monkeypatch.setattr(wg, "_MAX_SCAN_BYTES", 16)
     (repo / "src").mkdir()
     (repo / "src" / "big.txt").write_text("x" * 64, encoding="utf-8")
@@ -161,7 +148,6 @@ def test_scan_fails_closed_when_blob_exceeds_scan_limit(repo, monkeypatch):
 
 
 def test_snapshot_commit_with_real_session_gitdir(tmp_path, monkeypatch):
-    """验收 #3：`.git` 指针文件 → 真实会话 gitdir 下快照仍可用（非假目录）。"""
     base = tmp_path / "base"
     base.mkdir()
     _git(["init", "-b", "main"], str(base))
@@ -230,7 +216,6 @@ def _linked_worktrees_env(repo, token):
 
 
 def test_worker_linked_pr_blocked_before_commit(tmp_path, monkeypatch, caplog):
-    """agent.py linked-repo 自动提交：凭据扫描阻断时不 commit/push。"""
     from src.domains.runtime.engine import agent
 
     repo = _linked_repo(tmp_path)
@@ -253,7 +238,6 @@ def test_worker_linked_pr_blocked_before_commit(tmp_path, monkeypatch, caplog):
 
 
 def test_direct_linked_pr_blocked_before_commit(tmp_path, caplog):
-    """event_pipeline.py linked-repo 自动提交：凭据扫描阻断时不 commit/push。"""
     from src.domains.runtime.pipeline import event_pipeline
 
     repo = _linked_repo(tmp_path)

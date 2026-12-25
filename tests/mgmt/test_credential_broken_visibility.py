@@ -1,24 +1,3 @@
-"""场景用例：凭据"在库里但读不出来"时，用户面必须区分「没配」与「配坏了」。
-
-实弹背景（2026-11-18 yangaiwu / dev）：
-  - `user_credentials` 里 gitcode/gitee/github 共 6 条 PAT 行，`user_repos` 里
-    58 + 7 + 16 条仓库缓存都在；
-  - 但密文是用**另一份 JWT_SECRET** 派生的密钥写的，当前进程 decrypt 抛
-    `ValueError: Decrypt failed:`；
-  - `_load_credential_json` 把异常吞成 `{}` → `list_platform_links` 认为"没有 token"
-    → `/repos/member` 早退 `_no_vcs_binding`，hint 还写成"绑定的登录渠道不是代码托管平台"；
-  - 用户看到的是"项目列表整块空了，而且系统说我绑错了平台"。
-
-口径（2026-11-18，用户拍板为口径乙）：
-  ① 凭据行在但解不开 → 平台仍出现在 `list_platform_links`，带
-     `token_usable=false` + `credential_error=decrypt_failed`；
-  ② 凭据失效平台的仓库**一律不返回**（缓存行也不返回，避免把旧数据当可操作仓库）；
-     但每个 200 出口必须带 `hint`（含"已隐藏其仓库"）+ `_credential_broken`，
-     `/repos/member` 与 `/repos/sync` 同口径，禁止静默剔除；
-  ③ `/repos/sync` 不再拿不可用平台去拉仓打成 502，而是 400 + `needs_reauth`；
-     部分平台失效时同步照常返回 200，但同样带 hint；
-  ④ `_prune_dangling_links` 在来源扫描失败（None）时**不得**剪枝。
-"""
 from __future__ import annotations
 
 import os
@@ -92,7 +71,6 @@ print("OK-VISIBLE")
 
 
 def test_unreadable_oauth_token_is_classified_as_decrypt_failed(tmp_path):
-    """OAuth 密文解不开（旧 kid / 换钥）不能只报"授权已失效"，必须归类为 decrypt_failed。"""
     db = tmp_path / "oauth-broken.db"
     r = _run(db, BOOT.format(db=str(db)) + """
 import sqlite3
@@ -120,7 +98,6 @@ LOSERS = [
 
 @pytest.fixture()
 def broken_client(monkeypatch):
-    """用户只声明了 gitee，但 gitee 的 PAT 解不开；gitcode 完全没有。"""
     from src.api.deps import require_org_member
     from src.api.main import app
     from src.domains.mgmt.auth import grape_account_db as gad
@@ -164,7 +141,6 @@ def test_member_hides_broken_platform_repos_but_warns(broken_client):
     r = client.get("/api/repos/member")
     assert r.status_code == 200, r.text
     body = r.json()
-    # 口径乙：坏平台的缓存行不当可操作仓库返回
     assert body["repos"] == [], body
     assert body.get("_stale") is not True, body
     assert body.get("_credential_broken") == ["gitee"], body
@@ -214,7 +190,6 @@ def test_sync_rejects_unusable_credentials_instead_of_502(broken_client):
 
 @pytest.fixture()
 def mixed_client(monkeypatch):
-    """gitcode 凭据可用、gitee 凭据解不开——坏平台仓库必须隐藏，且不得静默剔除。"""
     from src.api.deps import require_org_member
     from src.api.main import app
     from src.domains.mgmt.auth import grape_account_db as gad
@@ -266,12 +241,6 @@ def mixed_client(monkeypatch):
 
 
 def test_member_mixed_providers_hides_broken_and_warns(mixed_client):
-    """缓存过期 + 某平台凭据损坏：SWR 立即返回旧缓存，坏平台行剔除但必须带提示。
-
-    回归背景（2026-11-23 QA）：rebase 后新增的 SWR 早返回分支漏传 `**_notice`，
-    使这个「过期 + 凭据损坏」组合静默隐藏坏平台仓库。这里同时覆盖该组合，
-    并按 SWR 异步语义：先断言旧缓存响应带提示，再等后台刷新完成后断言回源/落库。
-    """
     from src.domains.mgmt.routes import repos as repos_route
 
     client, state = mixed_client
@@ -286,17 +255,14 @@ def test_member_mixed_providers_hides_broken_and_warns(mixed_client):
     r = client.get("/api/repos/member")
     assert r.status_code == 200, r.text
     body = r.json()
-    # SWR：过期缓存立即返回，不等后台刷新
     assert body.get("_cached") is True, body
     assert body.get("_stale") is True, body
-    # 口径乙：坏平台的缓存行不当可操作仓库返回，但每个 200 出口都必须带提示
     assert [x["repo_key"] for x in body["repos"]] == ["gitcode:u-mixed/alive"], body
     assert body.get("_credential_broken") == ["gitee"], body
     assert body.get("_reauth_provider") == "gitee", body
     hint = body.get("hint", "")
     assert "已隐藏其仓库" in hint, body
     assert "gitee" in hint, body
-    # 后台刷新为异步：等待 singleflight 完成后再断言回源与落库
     key = repos_route._member_refresh_key("u-mixed-route", ["gitcode"])
     assert repos_route._wait_member_refresh(key, 5), "后台刷新未在超时内结束"
     assert state["downloads"] == ["gitcode"], state
@@ -331,15 +297,12 @@ def test_prune_dangling_links_is_fail_safe_when_scan_unknown(monkeypatch):
     assert out == active, out
     assert revoked == [], revoked
 
-    # 对照：扫描正常且确实没有来源 → 照旧撤销（自愈语义不能被这条 fail-safe 抹掉）
     monkeypatch.setattr(auth_route, "_identity_providers", lambda uid: set())
     out2 = auth_route._prune_dangling_links("u-1", active, [])
     assert out2 == [], out2
 
 
 def test_prune_skipped_when_identity_query_raises(monkeypatch):
-    """真实失败形态（2026-11-18 dev 库实锤）：身份查询异常被 get_user_identities
-    内部吞成空列表，剪枝不能把它当成"没有身份行"→ 必须整轮跳过。"""
     from src.domains.mgmt.auth import grape_account_db as gad
     from src.domains.mgmt.routes import auth as auth_route
     from src.domains.platform import hooks
@@ -352,9 +315,7 @@ def test_prune_skipped_when_identity_query_raises(monkeypatch):
 
     monkeypatch.setattr(gad._iar, "list_by_user_statuses", _boom)
 
-    # 老语义不破：默认（strict=False）仍然把读失败吞成空列表
     assert gad.get_user_identities("u-1") == []
-    # 剪枝链路拿到的是"不知道"，不是"没有"
     assert auth_route._identity_providers("u-1") is None
 
     active = ["gitee", "gitcode"]
@@ -364,8 +325,6 @@ def test_prune_skipped_when_identity_query_raises(monkeypatch):
 
 
 def test_prune_skipped_when_pat_source_scan_degrades(monkeypatch):
-    """身份确实读到空集，但 PAT 来源扫描（list_platform_links 内部吞异常）失败 →
-    来源仍然是"未知"而不是"全无"，PAT-only 平台不得被撤销。"""
     from src.domains.mgmt.auth import grape_account_db as gad
     from src.domains.mgmt.routes import auth as auth_route
     from src.domains.mgmt.user import db as user_db
@@ -389,7 +348,6 @@ def test_prune_skipped_when_pat_source_scan_degrades(monkeypatch):
 
 @pytest.fixture()
 def settings_client(monkeypatch):
-    """凭据页（/api/settings/credentials）读口的可控桩：只打桩凭据读取与身份行。"""
     from src.api.deps import require_no_session_token
     from src.api.main import app
     from src.domains.mgmt.auth import grape_account_db as gad
@@ -416,7 +374,6 @@ def settings_client(monkeypatch):
 
 
 def test_settings_credentials_oauth_only_is_not_a_pat(settings_client):
-    """AC6：纯 OAuth 账号不得报"PAT 已配置"（"清不掉"的来源），令牌来源单列。"""
     client, state = settings_client
     state["identities"] = [{"provider": "github", "external_login": "demo-gh",
                             "has_oauth_token": True, "status": 1, "created_at": ""}]
@@ -431,7 +388,6 @@ def test_settings_credentials_oauth_only_is_not_a_pat(settings_client):
 
 
 def test_settings_credentials_broken_pat_is_reported_broken(settings_client):
-    """AC6：PAT 行在但解不开 → exists=false + broken，前端据此提示重配而不是"没配"。"""
     client, state = settings_client
     state["diag"] = {("gitee", "pat"): "decrypt_failed"}
     r = client.get("/api/settings/credentials")
@@ -443,7 +399,6 @@ def test_settings_credentials_broken_pat_is_reported_broken(settings_client):
 
 
 def test_transfer_with_token_sets_active_and_expiry(tmp_path):
-    """AC1 的另一半：有令牌 → status=1 且 token_expires_at 落库（调用方传 expires_in）。"""
     db = tmp_path / "transfer-token.db"
     r = _run(db, BOOT.format(db=str(db)) + """
 from src.domains.mgmt.auth.grape_account_db import db as _db, transfer_external_identity_in_tx

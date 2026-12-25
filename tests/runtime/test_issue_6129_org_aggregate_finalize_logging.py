@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6129：普通 Issue 末节点收口不再恒打 org aggregate skipped WARNING。
-
-覆盖三条路径：
-- 普通单本（非组织聚合）收口：返回 not_org_aggregate，不产生聚合 WARNING；
-- 组织聚合节点但无聚合批次：按普通单本收口，静默；
-- 确属聚合重排（payload aggregate_recheck/round）却丢失 dispatch_id：
-  返回独立 reason 并打 ERROR，可与普通路径区分；
-- 聚合重排正常路径：dispatch_id 可取到、批次终态时正常 finalized。
-"""
 from __future__ import annotations
 
 import os

@@ -1,8 +1,3 @@
-"""Issue #5416 复盘素材聚合入口接线回归。
-
-覆盖平台统一入口 `POST /api/git-repo/{owner}/{repo}/review-materials` 的接线：
-含 PR 时双路拉取、缺失显式提示、结论来源标注，以及无 PR 时存量行为不变。
-"""
 import pytest
 from fastapi import HTTPException
 

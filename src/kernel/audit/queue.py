@@ -1,10 +1,3 @@
-"""非 mgmt 进程的本地审计队列：只落盘，不调用 mgmt 服务。
-
-每个 caller 共用一个 `audit_queue_<caller>.jsonl` 活跃文件；生产者在跨进程锁内
-`O_APPEND` 单行写入，mgmt 消费者在锁内把活跃文件 rename 为独占 processing 文件后
-再流式消费，生产者随后写入新的活跃文件，避免轮转与并发追加丢行。
-队列目录可用 `GRAPE_AUDIT_SPOOL_DIR` 指向共享卷。
-"""
 from __future__ import annotations
 
 import json
@@ -27,7 +20,6 @@ _LOCKS_GUARD = threading.Lock()
 
 
 class _PathLock:
-    """进程内线程锁 + 跨进程文件锁（Linux flock / Windows msvcrt）。"""
 
     def __init__(self, path: str):
         self._path = os.path.abspath(path + ".lock")
@@ -105,7 +97,6 @@ def queue_path(spool_dir: str, caller: str) -> str:
 
 
 def append_line(path: str, line: str) -> None:
-    """锁内追加一行并 fsync；供入队、retry/dead-letter 共用。"""
     with _PathLock(path):
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
@@ -114,7 +105,6 @@ def append_line(path: str, line: str) -> None:
 
 
 def claim_queue_file(path: str) -> str | None:
-    """锁内把活跃文件 rename 为独占 processing 文件；不存在返回 None。"""
     with _PathLock(path):
         if not os.path.exists(path):
             return None
@@ -154,7 +144,6 @@ def enqueue_row(spool_dir: str, caller: str, row: dict[str, Any],
 
 
 class SpoolAuditStore:
-    """非 mgmt 写入器：事件进本 caller 的活跃队列文件，异步由 mgmt 消费者入库。"""
 
     def __init__(self, *, caller: str, spool_dir: str = "",
                  on_error: Callable[[str, Exception], None] | None = None) -> None:

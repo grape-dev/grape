@@ -1,12 +1,3 @@
-"""管理台字段说明（"?" 文案）的链路验收。
-
-单一来源 = 配置文件 `_fields`；接口透传 `docs`；前端 AGHelp 渲染。
-守卫：
-1) 两个配置文件的 `_fields` 每条三段式齐全（what / values / note，note 以 ⚠ 开头）
-2) 关键字段有说明（缺一条即红，防新增字段忘记写文案）
-3) 三个集合接口的响应里带 docs，且键与配置文件一致
-4) 前端组件与页面确实使用 AGHelp（含 aria-expanded 无障碍属性）
-"""
 from __future__ import annotations
 
 import json
@@ -25,13 +16,10 @@ FRONT = ROOT / "src" / "api" / "frontend" / "app" / "src"
 OAUTH_DOC_KEYS = {"type", "auth_url", "token_url", "user_url", "scope", "pkce_enabled",
                   "id_field", "login_field", "name_field", "avatar_field", "redirect_uri",
                   "accept_header"}
-# 易踩坑字段：note 必须以 ⚠ 开头（其余字段只要求非空，避免"处处警示"）
 HIGH_RISK = {"pkce_enabled", "scope", "oauth_requires_scope",
              "issue_write_form", "webhook_verify", "pr_head_filter", "type"}
 
-# 凭据能力表 / repo-credentials.json 已删除（2026-11-14），字段说明改为随平台卡
-# 渠道↔平台授权的说明落在独立配置文件（与表 grape_t_channel_repo_link 同名同构）
-LINK_DOC_KEYS = {"oauth_provider", "repo_provider"}  # relation 档位已取消（2026-11-14）
+LINK_DOC_KEYS = {"oauth_provider", "repo_provider"}
 
 
 def _load(name: str) -> dict:
@@ -57,7 +45,6 @@ def test_oauth_fields_docs_complete():
 
 
 def test_channel_repo_links_docs_complete():
-    """渠道↔平台授权的说明在独立文件里（oauth 卡已不含 repo_links）。"""
     _assert_three_part(_load("channel-repo-links.json").get("_fields") or {}, LINK_DOC_KEYS,
                        "channel-repo-links.json")
 
@@ -82,7 +69,6 @@ def test_api_passes_docs_through(wired):
         repo_platform_routes as rpr,
     )
 
-    # 表为空 → 走 fallback，但 docs 必须照样透传（否则前端"?"是空的）
     ch = ocr.list_channels(admin={})
     assert ch["docs"] and "pkce_enabled" in ch["docs"], "oauth-channels 未透传 docs"
     pf = rpr.list_platforms(admin={})
@@ -103,19 +89,16 @@ def test_frontend_uses_help_component():
         assert "import AGHelp" in text, f"{page} 未引入 AGHelp"
         assert "<AGHelp" in text, f"{page} 模板未使用 AGHelp（字段无 ? 提示）"
         assert "v-bind=\"docRow(" in text, f"{page} 未按字段渲染说明"
-        # 变量名随实现（field/key 均可），关键是用 i18n key 渲染 what 段
         assert re.search(r"t\(`field\.\$\{(field|key)\}\.what`", text), f"{page} 的 ? 文案未走 i18n"
         assert "t('page." in text, f"{page} 页面文案未走 i18n"
     admin = (FRONT / "views" / "AdminView.vue").read_text(encoding="utf-8")
     assert "AdminChannels" in admin and "AdminPlatforms" in admin, "AdminView 未接入两个对象页"
 
-# ---------- i18n：字段说明中英齐全（前端写，用户口径"简单点"）----------
 
 I18N_JS = ROOT / "src" / "api" / "frontend" / "shell" / "js" / "i18n.js"
 
 
 def _block(text: str, name: str, start: int = 0):
-    """按对象名定位块：缩进由首行自身决定（page=8 空格、field=10 空格）。"""
     i = text.index(f"{name}: {{", start)
     indent = i - text.rindex("\n", 0, i) - 1
     closer = "\n" + " " * indent + "},"
@@ -135,7 +118,6 @@ def test_i18n_covers_all_fields():
     zh, en = _keys(text[zi:zj]), _keys(text[ei:ej])
     assert zh == en, f"i18n field 键中英不一致: 缺 en {sorted(zh - en)} / 多 en {sorted(en - zh)}"
 
-    # 两页渲染的字段集合都必须有说明
     import re
 
     needed = {"client_id", "client_secret", "enabled"}
@@ -147,7 +129,6 @@ def test_i18n_covers_all_fields():
     missing = needed - zh
     assert not missing, f"页面渲染但 i18n 无说明的字段: {sorted(missing)}"
 
-    # 三段式：what / values / note 都非空（note 允许非 ⚠，但必须存在）
     for key in needed:
         for lang, seg in (("zh", text[zi:zj]), ("en", text[ei:ej])):
             row = re.search(r"^\s+" + key + r": (\{.*\}),\s*$", seg, re.M)
@@ -163,7 +144,6 @@ def test_i18n_page_keys_zh_en_parity():
     ei, ej = _block(text, "page", zj)
     zh, en = _keys(text[zi:zj]), _keys(text[ei:ej])
     assert zh == en, f"i18n page 键中英不一致: {sorted(zh ^ en)}"
-    # 页面里出现的每个 page.* 键都必须在 i18n 里
     import re
 
     used = set()

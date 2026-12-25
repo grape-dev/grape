@@ -1,4 +1,3 @@
-"""可选的官网静态站挂载：WEBSITE_DIR 设置时在 /website/* 提供静态内容（测试机预览用）。"""
 import os
 from fastapi.staticfiles import StaticFiles
 

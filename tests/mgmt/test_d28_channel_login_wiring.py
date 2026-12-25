@@ -1,8 +1,3 @@
-"""D28（S48）用例：登录路由按策略能力分派接线（registry 查找，不比 type 字符串）。
-
-全部为单元用例：fake Request + meta 卡 + mock 委托点，不触碰真实 IdP。
-SAML 实弹件（验签钩子、时钟偏移、重放、ACS 绑定）归 IdP 联调服务线。
-"""
 import json
 
 import pytest
@@ -12,7 +7,6 @@ from src.kernel.session_manager import db, db_lock
 
 
 class _FakeRequest:
-    """最小 Request 替身：headers/cookies/client 均为真实对象。"""
 
     def __init__(self, cookies=None, headers=None, client_host="127.0.0.1"):
         self.cookies = cookies or {}
@@ -45,7 +39,6 @@ _SAML_CARD = {
 }
 
 
-# ------------------------------------------------------- S48 发起：SAML 走策略层
 
 def test_s48_saml_login_redirect_via_strategy():
     from src.domains.mgmt.routes.grape_auth import oauth_login
@@ -63,10 +56,8 @@ def test_s48_saml_login_redirect_via_strategy():
         body = _j.loads(resp.body)
         url = body["redirect_url"]
         assert url.startswith("https://idp.example.com/sso?RelayState=")
-        # login flow → nonce cookie 下发（与 OAuth 同机制）
         setc = [v.decode() for k, v in resp.raw_headers if k.decode().lower() == "set-cookie"]
         assert any("oauth_nonce=" in c for c in setc)
-        # state 已由策略落库：从 RelayState 取回并校验（单次消费）
         state = url.split("RelayState=")[1]
         from src.domains.mgmt.user.db import validate_oauth_state
         sd = validate_oauth_state(state)
@@ -78,7 +69,6 @@ def test_s48_saml_login_redirect_via_strategy():
 
 
 def test_s48_oauth_login_legacy_regression():
-    """存量 oauth2 渠道：策略委托 build_auth_url，行为零改动（S48 回归锁）。"""
     from src.domains.mgmt.routes.grape_auth import oauth_login
     from unittest.mock import patch
 
@@ -91,13 +81,12 @@ def test_s48_oauth_login_legacy_regression():
          patch("src.domains.mgmt.routes.grape_auth._get_request_lang", return_value="zh"):
         resp = oauth_login("gitcode", request=_FakeRequest(cookies={}))
     assert resp.status_code == 200
-    ba.assert_called_once()                       # 委托存量机制，未被绕开
+    ba.assert_called_once()
     import json as _j
     assert _j.loads(resp.body)["redirect_url"] == "https://gitcode.com/oauth/authorize?x=1"
 
 
 def test_s48_saml_card_invalid_rejected_at_build():
-    """缺 idp_sso_url 的 SAML 卡 → 构建时拒绝（S45 前置，报字段名）。"""
     from src.domains.mgmt.routes.grape_auth import oauth_login
     from unittest.mock import patch
 
@@ -115,10 +104,8 @@ def test_s48_saml_card_invalid_rejected_at_build():
         _clear_providers_cfg()
 
 
-# ------------------------------------------------------- S48 POST 回调（SAML ACS）
 
 def test_s48_post_callback_gate_non_post_channel():
-    """非 POST binding 渠道（gitcode/oauth2）打 POST ACS → 400 能力拒绝。"""
     from src.domains.mgmt.routes.grape_auth import saml_callback
 
     with pytest.raises(HTTPException) as ei:
@@ -128,7 +115,6 @@ def test_s48_post_callback_gate_non_post_channel():
 
 
 def test_s48_post_callback_unverified_assertion_rejected():
-    """验签钩子未装配（无真实 IdP 元数据）→ 安全默认拒绝登录。"""
     from src.domains.mgmt.routes.grape_auth import saml_callback
     from src.domains.mgmt.user.db import save_oauth_state
 
@@ -144,7 +130,6 @@ def test_s48_post_callback_unverified_assertion_rejected():
 
 
 def test_s48_post_callback_login_dispatch():
-    """验签注入（mock）→ 归一声明走既有 _handle_oauth_login 分流（S43 复用）。"""
     from src.domains.mgmt.routes.grape_auth import saml_callback
     from src.domains.mgmt.user.db import save_oauth_state
     from unittest.mock import patch
@@ -152,7 +137,6 @@ def test_s48_post_callback_login_dispatch():
 
     _set_providers_cfg({"hw_sso": _SAML_CARD})
     try:
-        # login flow state：nonce 与 cookie 匹配（公共校验链）
         save_oauth_state("st-ok", "hw_sso",
                          {"login_flow": True, "session_nonce": "n1",
                           "redirect_uri": "https://cb/x"})
@@ -168,7 +152,6 @@ def test_s48_post_callback_login_dispatch():
                 SAMLResponse="b64", RelayState="st-ok")
         hlogin.assert_called_once()
         args, kwargs = hlogin.call_args
-        # (request, provider, external_id, user_info, access_token, refresh_token, ...)
         assert args[1] == "hw_sso" and args[2] == "77"
         assert args[3]["external_login"] == "bob" and args[3]["external_name"] == "Bob B"
         assert args[3]["external_id"] == "77" and args[3]["access_token"] == ""
@@ -178,7 +161,6 @@ def test_s48_post_callback_login_dispatch():
 
 
 def test_s48_post_callback_nonce_mismatch_rejected():
-    """login flow nonce 不匹配 → 公共校验链拒绝（与 GET 入口同一 helper）。"""
     from src.domains.mgmt.routes.grape_auth import saml_callback
     from src.domains.mgmt.user.db import save_oauth_state
 
@@ -187,7 +169,7 @@ def test_s48_post_callback_nonce_mismatch_rejected():
         save_oauth_state("st-bad", "hw_sso",
                          {"login_flow": True, "session_nonce": "n1",
                           "redirect_uri": "https://cb/x"})
-        resp = saml_callback(_FakeRequest(cookies={}), "hw_sso",   # 无 nonce cookie
+        resp = saml_callback(_FakeRequest(cookies={}), "hw_sso",
                              SAMLResponse="b64", RelayState="st-bad")
         assert resp.status_code == 302
         assert "state_mismatch" in str(resp.headers.get("location", ""))
@@ -195,10 +177,8 @@ def test_s48_post_callback_nonce_mismatch_rejected():
         _clear_providers_cfg()
 
 
-# ------------------------------------------------------- S48 能力契约（协议属性）
 
 def test_s48_capability_matrix():
-    """协议能力矩阵：oauth2/oidc 需 OAuth 应用、GET 回调；SAML 相反。"""
     from src.kernel.auth_sdk.channel_strategy import (OAuth2ChannelStrategy,
                                            OidcChannelStrategy,
                                            SamlChannelStrategy)
@@ -208,7 +188,6 @@ def test_s48_capability_matrix():
     assert not saml.needs_oauth_client and saml.post_callback
 
 
-# ------------------------------------------------------- S48 POST 回调错误分支
 
 def test_s48_post_callback_missing_response():
     from src.domains.mgmt.routes.grape_auth import saml_callback
@@ -239,7 +218,6 @@ def test_s48_post_callback_state_invalid():
 
 
 def test_s48_post_callback_provider_mismatch():
-    """state 属于 hw_sso，URL 打 hw_sso2 → 公共校验链拒绝（provider 一致性）。"""
     from src.domains.mgmt.routes.grape_auth import saml_callback
     from src.domains.mgmt.user.db import save_oauth_state
 
@@ -256,7 +234,6 @@ def test_s48_post_callback_provider_mismatch():
 
 
 def test_s48_post_callback_bind_dispatch():
-    """state 携带 binding_user_id → 走既有 _handle_oauth_bind 分流（S43 复用）。"""
     from src.domains.mgmt.routes.grape_auth import saml_callback
     from src.domains.mgmt.user.db import save_oauth_state
     from unittest.mock import patch
@@ -275,16 +252,13 @@ def test_s48_post_callback_bind_dispatch():
                           SAMLResponse="b64", RelayState="st-bind")
         hbind.assert_called_once()
         args, _kw = hbind.call_args
-        # (request, provider, external_id, user_info, access_token, refresh_token, binding_user_id)
         assert args[1] == "hw_sso" and args[2] == "77" and args[6] == 42
     finally:
         _clear_providers_cfg()
 
 
-# --------------------------------------------- S48 共享校验 helper（GET 语义保留）
 
 def test_s48_shared_helper_get_semantics_preserved():
-    """_validate_channel_callback 直测：GET 的 state 无效+error → auth_failed。"""
     from src.domains.mgmt.routes.grape_auth import _validate_channel_callback
 
     req = _FakeRequest(cookies={})

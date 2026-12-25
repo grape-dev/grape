@@ -1,9 +1,3 @@
-"""Issue #7014：CodeGraph 占位基线必须标记 degraded 并给出 degraded_reasons。
-
-覆盖：codegraph 1.6 实际占位文案（isn't available / no .codegraph index / not initialized）、
-分析副本缺 `.codegraph/` 目录的独立信号、索引存在但段内容缺失、正常索引不回归、
-既有降级分支的 reasons 契约。
-"""
 import json
 import os
 
@@ -45,7 +39,6 @@ def _patch_build(monkeypatch, work, explore, files):
 
 
 def _checkout(tmp_path, with_index: bool) -> str:
-    """模拟真实分析副本：git worktree add 产出 `.git` 标记，codegraph init 产出 `.codegraph/`。"""
     work = os.path.join(str(tmp_path), "analysis")
     os.makedirs(os.path.join(work, "src"), exist_ok=True)
     open(os.path.join(work, ".git"), "w", encoding="utf-8").write("gitdir: /bare/worktrees/x\n")
@@ -78,7 +71,6 @@ class TestPlaceholderDetection:
         assert meta["degraded_reasons"] == ["no_codegraph_index"]
 
     def test_index_dir_missing_on_checkout_marks_placeholder(self, _tmp_workspace, monkeypatch):
-        """命令输出看似正常但检出副本无 `.codegraph/` → 索引目录信号独立判定。"""
         work = _checkout(_tmp_workspace, with_index=False)
         _patch_build(monkeypatch, work,
                      lambda w, q, max_files=10: "real content",
@@ -92,7 +84,6 @@ class TestPlaceholderDetection:
         assert meta["degraded_reasons"] == ["no_codegraph_index"]
 
     def test_index_present_but_sections_missing(self, _tmp_workspace, monkeypatch):
-        """索引存在、只有 explore 无命中 → 内容缺失原因，baseline_kind 仍为 code。"""
         work = _checkout(_tmp_workspace, with_index=True)
         _patch_build(monkeypatch, work,
                      lambda w, q, max_files=10: "No relevant code found for query",
@@ -106,7 +97,6 @@ class TestPlaceholderDetection:
         assert meta["degraded_reasons"] == ["missing_sections"]
 
     def test_valid_index_not_degraded(self, _tmp_workspace, monkeypatch):
-        """有索引且各段真实内容 → 不回归。"""
         work = _checkout(_tmp_workspace, with_index=True)
         _patch_build(monkeypatch, work,
                      lambda w, q, max_files=10: f"explore:{q}",

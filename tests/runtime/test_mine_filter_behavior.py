@@ -1,11 +1,3 @@
-# -*- coding: utf-8 -*-
-"""my_issues 过滤构造的行为级守卫（N11：静态断言抓不到 N7 的参数错位与 N2-③ 的 q 死参数）。
-
-直接执行 where/params 构造逻辑（不经 inspect.getsource），用 SQLite 真跑：
-1. status+statuses 同给 → statuses 为准且参数绑定不错位（N7 回归）；
-2. q 服务端过滤生效（N2-③ 回归）；
-3. creators 过滤生效。
-"""
 import sqlite3
 
 import pytest
@@ -31,7 +23,6 @@ def _make_db():
 
 def _build_where(user_id="3", login="alice", repo_keys=None,
                  status="", statuses="", q="", creators=""):
-    """镜像 my_issues 的子句构造（与 routes/issues.py 同一顺序），返回 (where, params)。"""
     clauses, params = [], []
     if repo_keys:
         clauses.append("repo_key IN (" + ",".join("?" * len(repo_keys)) + ")")
@@ -42,7 +33,6 @@ def _build_where(user_id="3", login="alice", repo_keys=None,
     else:
         clauses.append("user_id=?")
         params.append(user_id)
-    # N7 互斥构造（与整改后代码同构）
     _st_list = [x.strip() for x in (statuses or "").split(",") if x.strip()]
     if _st_list:
         _allowed = {"active", "processing", "awaiting_input",
@@ -78,13 +68,10 @@ def _query(conn, where, params):
 
 
 def test_status_and_statuses_together_statuses_wins_no_binding_shift():
-    """N7 回归：status+statuses 同给 → statuses 为准；参数不得错位（此前
-    clauses.index('status=?') 的子句下标被当参数下标用，pop 掉 repo_key 候选值）。"""
     conn = _make_db()
     where, params = _build_where(
         repo_keys=["gitcode:o/r", "github:o/r", "gitee:o/r", "gitlab:o/r"],
         status="active", statuses="processing")
-    # statuses 为准 → 只应命中 processing 的 #2（不含 active 的 #1/#5）
     assert _query(conn, where, params) == [2], (
         f"status+statuses 同给应只按 statuses 过滤且不错位: {_query(conn, where, params)}")
 
@@ -96,7 +83,6 @@ def test_status_single_still_works():
 
 
 def test_q_filter_applies_server_side():
-    """N2-③ 回归：q 必须真正参与服务端过滤。"""
     conn = _make_db()
     where, params = _build_where(q="sandbox")
     assert _query(conn, where, params) == [1, 3]
@@ -111,7 +97,6 @@ def test_creators_filter_applies():
 
 
 def test_mine_endpoint_signature_has_q():
-    """静态面：my_issues 必须声明 q（与 issues_list 同名同语义）。"""
     import inspect
 
     from src.domains.runtime.routes import issues as rt

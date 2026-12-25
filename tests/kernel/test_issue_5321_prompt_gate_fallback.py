@@ -1,8 +1,3 @@
-"""Issue #5321 / #5409：QA 审查 prompt 不再携带门禁段。
-
-双轨审查只做静态合规与坏味道判定，门禁由场景/CI 独立承担；prompt 里因此
-不再出现门禁命令、复跑要求或 gate 记录格式。
-"""
 from __future__ import annotations
 
 

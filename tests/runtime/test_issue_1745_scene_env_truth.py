@@ -1,22 +1,12 @@
-"""Issue #1745: 跨场景转交后 GRAPE_SCENE_ID 以 Issue 归属场景为真值。
-
-覆盖 Spec 验收：
-1. 跨场景转交/重入：普通事件重派不再沿用事件行旧 scene_id 覆盖 Issue 归属场景；
-   注入侧最终 GRAPE_SCENE_ID = issue 当前归属场景（真值）。
-2. PR 订阅兼容（Issue #427）：PR 订阅伪 id / PR 事件类型 / 订阅事件标题仍保留订阅场景。
-3. 执行前校正：任务快照陈旧时，reconcile_task_scene_env 按 Issue 归属场景覆盖；
-   PR 订阅任务不校正（保留订阅语义）。
-4. 不一致诊断包含注入值、真实值与可操作恢复指引。
-"""
 import os
 import sys
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:org/scene1745"
 N = 17451
@@ -103,7 +93,6 @@ def _plain_evt(scene_id=STALE):
     }
 
 
-# ===== 1. 重派场景 override：普通事件不沿用源场景 =====
 
 def test_redispatch_drops_stale_scene_after_cross_scene_handoff():
     from src.domains.runtime.routes.events import _redispatch_scene_override
@@ -122,11 +111,9 @@ def test_redispatch_drops_scene_override_when_event_scene_matches_issue():
     from src.domains.runtime.routes.events import _redispatch_scene_override
     _seed_issue(N, TARGET)
     evt = _plain_evt(TARGET)
-    # 同场景事件不需要 override，按 issue_id 解析结果一致
     assert _redispatch_scene_override(evt) == ""
 
 
-# ===== 2. PR 订阅兼容（#427） =====
 
 def test_redispatch_keeps_pr_subscription_scene_for_pseudo_id():
     from src.domains.runtime.routes.events import _redispatch_scene_override
@@ -156,7 +143,6 @@ def test_pr_subscription_env_still_uses_subscription_scene():
     assert env["SUB_TOKEN"] == "v"
 
 
-# ===== 3. 执行前快照校正 =====
 
 def test_reconcile_task_scene_env_corrects_stale_snapshot():
     from src.domains.runtime.pipeline.event_pipeline import reconcile_task_scene_env
@@ -193,7 +179,6 @@ def test_reconcile_task_scene_env_skips_pr_event_main_route():
 
 
 def test_reconcile_task_scene_env_skips_pr_subscription_title_real_issue():
-    """#427 既有形态：真实关联 Issue 号 + a2a_event + 「PR 订阅」标题，执行前不得校正。"""
     from src.domains.runtime.pipeline.event_pipeline import reconcile_task_scene_env
     _seed_scene(TARGET)
     _seed_issue(N, TARGET)
@@ -212,12 +197,6 @@ def test_is_pr_subscription_task_event_seq_title_path():
 
 
 def test_reconcile_task_scene_env_unbound_falls_back_to_dev_scene():
-    """Issue 未绑定场景：与 DIRECT(`_resolve_scene_id`) 同源回退仓库默认场景。
-
-    #1745 复审口径变更：原实现清成空串，导致同一任务本机执行拿 dev_scene、
-    远端 worker 拿空串（口径分裂）。现两条路径统一回退 dev_scene；
-    dev_scene 也为空/场景已失效时才回到「未选定=空串」。
-    """
     from src.domains.runtime.pipeline.event_pipeline import reconcile_task_scene_env
     _seed_managed_repo(TARGET)
     _seed_scene(TARGET)
@@ -230,7 +209,6 @@ def test_reconcile_task_scene_env_unbound_falls_back_to_dev_scene():
 
 
 def test_reconcile_task_scene_env_unbound_without_dev_scene_clears():
-    """未绑定且仓库无默认场景 → 按「未选定=空串」清空陈旧快照。"""
     from src.domains.runtime.pipeline.event_pipeline import reconcile_task_scene_env
     _seed_managed_repo("")
     _seed_task("t_1745_unbound2", f"#{N}", event_type="issue_comment")
@@ -250,10 +228,8 @@ def test_reconcile_task_scene_env_noop_when_already_truth():
     assert env["GRAPE_SCENE_ID"] == TARGET
 
 
-# ===== 3b. 异常/事件行缺失的保守路径（复审修复） =====
 
 def test_is_pr_subscription_task_events_query_error_is_conservative(monkeypatch):
-    """events 查询异常时视为未判定/订阅，避免 PR 订阅任务被误校正（#427 回归）。"""
     from src.domains.runtime.pipeline.event_pipeline import _is_pr_subscription_task
 
     class _BoomCursor:
@@ -269,7 +245,6 @@ def test_is_pr_subscription_task_events_query_error_is_conservative(monkeypatch)
 
 
 def test_reconcile_task_scene_env_skips_when_event_row_missing():
-    """event_seq 存在但 events 行缺失：未判定，保留快照不清空。"""
     from src.domains.runtime.pipeline.event_pipeline import reconcile_task_scene_env
     _seed_issue(N, TARGET)
     _seed_task("t_1745_missing_evt", f"#{N}", event_type="a2a_event",
@@ -281,7 +256,6 @@ def test_reconcile_task_scene_env_skips_when_event_row_missing():
 
 
 def test_reconcile_task_scene_env_skips_subscription_via_prompt_snapshot():
-    """event_seq=0 时回退任务 prompt 快照识别 PR 订阅，跳过校正。"""
     from src.domains.runtime.pipeline.event_pipeline import reconcile_task_scene_env
     _seed_issue(N, TARGET)
     _seed_task("t_1745_prompt_sub", f"#{N}", event_type="a2a_event", event_seq=0,
@@ -293,7 +267,6 @@ def test_reconcile_task_scene_env_skips_subscription_via_prompt_snapshot():
 
 
 def test_reconcile_task_scene_env_skips_when_authoritative_lookup_fails(monkeypatch):
-    """Issue 归属查询异常：未判定，不得清空正确的 GRAPE_SCENE_ID。"""
     from src.domains.runtime.pipeline import event_pipeline
     _seed_issue(N, TARGET)
     _seed_task("t_1745_lookup_boom", f"#{N}", event_type="issue_comment")
@@ -308,7 +281,6 @@ def test_reconcile_task_scene_env_skips_when_authoritative_lookup_fails(monkeypa
     assert env["GRAPE_SCENE_ID"] == STALE
 
 
-# ===== 4. 可操作诊断 =====
 
 def test_scene_env_mismatch_diagnostic_is_actionable():
     from src.domains.runtime.pipeline.event_pipeline import scene_env_mismatch_diagnostic
@@ -321,7 +293,6 @@ def test_scene_env_mismatch_diagnostic_is_actionable():
 
 
 def test_reconcile_task_scene_env_logs_actionable_diagnostic(monkeypatch):
-    """AC3：校正时运行期输出含双方取值与恢复指引的诊断（非仅死代码文案）。"""
     from src.domains.runtime.pipeline import event_pipeline
     msgs = []
     monkeypatch.setattr(event_pipeline.log, "info",

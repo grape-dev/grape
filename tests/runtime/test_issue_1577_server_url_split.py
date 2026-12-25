@@ -1,9 +1,3 @@
-"""Issue #1577：任务派发 env 语义拆分测试。
-
-`GRAPE_SERVER_URL` 承载主控业务 API 基址（issues / git-repo 等全量端点），
-worker runtime / A2A 回连基址由 `RUNTIME_SERVER_URL` 独立承载。
-本机/内网 worker 覆盖只改 runtime 基址，不再覆盖业务基址；单地址部署回退等价旧行为。
-"""
 import os
 from unittest.mock import patch
 
@@ -64,7 +58,6 @@ class TestResolveBusinessServerUrl:
             assert prompt_builder._resolve_business_server_url(3) == "http://127.0.0.1:3456"
 
     def test_local_runtime_respects_explicit_business_base(self):
-        """Spec 优先级：显式 task_business_api_url > server_base_url > 本机 127.0.0.1。"""
         from src import prompt_builder
         with patch("src.domains.mgmt.user.db.get_business_api_url_explicit",
                    return_value="https://api.grape.example.com"), \
@@ -74,7 +67,6 @@ class TestResolveBusinessServerUrl:
             assert prompt_builder._resolve_business_server_url(3) == "https://api.grape.example.com"
 
     def test_runtime_lookup_error_keeps_localhost_fallback(self):
-        """DB 查询异常（未知）保留改造前 localhost 回退，不等同于「非本地」。"""
         from src import prompt_builder
         with patch.object(prompt_builder, "_runtime_is_local", return_value=None), \
              patch.object(prompt_builder, "_local_port", return_value="3456"), \
@@ -93,7 +85,6 @@ class TestResolveBusinessServerUrl:
             env = prompt_builder.resolve_task_server_env(7)
         assert env["GRAPE_SERVER_URL"] == "https://api.grape.example.com"
         assert env["RUNTIME_SERVER_URL"] == "https://worker.grape.example.com"
-        # Issue #1858：三面基址默认回退业务/回连基址，来源单独记录。
         assert env["GRAPE_VCS_BASE_URL"] == "https://api.grape.example.com"
         assert env["GRAPE_ISSUE_BASE_URL"] == "https://api.grape.example.com"
         assert env["GRAPE_A2A_BASE_URL"] == "https://worker.grape.example.com"
@@ -108,7 +99,6 @@ class TestResolveBusinessServerUrl:
             assert prompt_builder._resolve_server_url(7) == "https://worker.grape.example.com"
 
     def test_single_address_equivalence(self):
-        """单地址部署（未配拆分项）：业务基址与 runtime 基址取值等价旧行为。"""
         from src import prompt_builder
         with patch("src.kernel.config.read_server_config", return_value={}), \
              patch("src.domains.mgmt.user.db.get_meta_value", return_value=""), \
@@ -159,7 +149,6 @@ class TestLocalWorkerOverride:
         assert task["server_url"] == "http://127.0.0.1:3000"
 
     def test_single_address_overrides_business_base(self):
-        """单地址部署（业务基址与回连基址同主机）：业务基址仍覆盖为本机直连。"""
         from src.domains.runtime.engine.agent import _apply_local_worker_base_override
         env = {"GRAPE_SERVER_URL": "https://grape.example.com", "RUNTIME_SERVER_URL": "https://grape.example.com"}
         task = {"server_url": "https://grape.example.com"}
@@ -176,7 +165,6 @@ class TestLocalWorkerOverride:
         assert env["RUNTIME_SERVER_URL"] == "http://127.0.0.1:3000"
 
     def test_same_host_different_path_keeps_business_base(self):
-        """同 host:port、不同 path 前缀的双地址部署不得误判为单地址。"""
         from src.domains.runtime.engine.agent import _apply_local_worker_base_override
         env = {"GRAPE_SERVER_URL": "https://grape.example.com/api",
                "RUNTIME_SERVER_URL": "https://grape.example.com/runtime"}

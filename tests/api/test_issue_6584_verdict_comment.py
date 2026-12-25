@@ -1,11 +1,3 @@
-"""Issue #6584：评论假成功回读修复 + 合入终裁评论 + 存量幂等回填。
-
-覆盖验收核心：
-- create 返回 id 但按 id 回读不到 → 502（不得假成功）；
-- 405 回退跨对象写入 → 响应显式标注 target_object=issue / cross_issue=true；
-- 终裁评论正文带 verdict/reviewed_head/merge_head 与幂等标记；
-- 回填工具 dry-run 不写、apply 写入、重复 apply 幂等跳过。
-"""
 import importlib.util
 import os
 import types
@@ -252,11 +244,6 @@ def test_backfill_fake_success_is_reported_fail(monkeypatch):
 
 
 def test_pull_comment_405_fallback_reads_back_linked_issue(monkeypatch):
-    """405 回退写到关联 Issue 后，回读必须按关联 Issue 号。
-
-    旧实现按 PR 号回读 /issues/{PR}/comments，会把已成功写入关联 Issue 的评论判为
-    未落库（假 502）。列表回读是不可用单条通道时的真实分支。
-    """
     def _vcs(provider, method, url, token, body=None):
         if method == "POST" and url.endswith("/pulls/40/comments"):
             raise HTTPException(status_code=405, detail={"message": "merged"})
@@ -281,7 +268,6 @@ def test_pull_comment_405_fallback_reads_back_linked_issue(monkeypatch):
 
 
 def test_merge_verdict_comment_no_linked_issue_fails_closed(monkeypatch):
-    """终裁评论 405 回退无唯一关联 Issue → fail-closed，不写同号 Issue。"""
     posted = []
 
     def _vcs(provider, method, url, token, body=None):

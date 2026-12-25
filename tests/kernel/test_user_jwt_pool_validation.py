@@ -1,16 +1,3 @@
-"""用户 JWT 池配置 fail-closed：kid_current/语法/材料校验、热加载与启动门禁。
-
-覆盖：
-- security.json jwt 池非空时：kid_current 必须命中池内、每个 secret ≥32、池语法合法；
-  非法配置 → validate_jwt_secret() False、_get_signing_secret() 抛 RuntimeError（即使
-  JWT_SECRET 很强也不回退）、user_pool_config_error() 给出明确原因；
-- 只有 kid_current 无 secret_keys 同样报错；(secret_keys, kid_current) 均空保持
-  JWT_SECRET / 开发随机回退与既有 monkeypatch 模块变量 hook；
-- 非法配置仍保留已解析 _SECRET_KEYS 供旧 kid token 验签；
-- 热加载 好→坏→好；
-- main.py / grape_server.py 启动门禁（生产判据与 dev）输出明确池配置错误；
-- 用例结束恢复 security_config / jwt_utils 全局状态。
-"""
 from __future__ import annotations
 
 import importlib
@@ -30,7 +17,6 @@ _ENV_JWT = "j" * 64
 
 
 def _write_config(path, data=None, *, text=None):
-    """写 security.json 并推进 mtime_ns，确保热加载能感知指纹变化。"""
     try:
         prev_ns = path.stat().st_mtime_ns
     except FileNotFoundError:
@@ -44,7 +30,6 @@ def _write_config(path, data=None, *, text=None):
 
 @pytest.fixture
 def user_pool_config(monkeypatch, tmp_path):
-    """临时 security.json + 隔离/恢复 security_config 与 jwt_utils 全局状态。"""
     for name in ("JWT_SECRET", "ADMIN_JWT_SECRET", "GRAPE_LLM_TOKEN_SECRET",
                  "DEVOPS_DB_NAME", "DEVOPS_DB_URL", "GRAPE_DSN_RUNTIME",
                  "GRAPE_DSN_MGMT", "GRAPE_DSN_INSIGHT", "GRAPE_RUNTIME_DB_NAME",
@@ -60,7 +45,6 @@ def user_pool_config(monkeypatch, tmp_path):
                         ("_last_load_warn_key", "")):
         monkeypatch.setattr(sc, name, value)
 
-    # 用户 JWT 池恢复为「无池」初态；monkeypatch 记录原值并在 teardown 恢复
     for name, value in (("_POOL_SNAPSHOT", ("", "")),
                         ("_SECRET_KEYS_RAW", ""),
                         ("JWT_KID_CURRENT", ""),
@@ -78,12 +62,10 @@ def user_pool_config(monkeypatch, tmp_path):
 
 
 def _strong_env(monkeypatch):
-    """模拟强 JWT_SECRET env（模块变量 + env 同时设置，验证不会被池错误绕过）。"""
     monkeypatch.setenv("JWT_SECRET", _ENV_JWT)
     monkeypatch.setattr(ju, "JWT_SECRET", _ENV_JWT)
 
 
-# ── 池配置非法：fail-closed ────────────────────────────────────────────────
 
 @pytest.mark.parametrize("cfg,expect", [
     ({"jwt": {"secret_keys": f"k1:{_POOL_A}", "kid_current": "k-typo"}},
@@ -95,7 +77,6 @@ def _strong_env(monkeypatch):
     ({"jwt": {"secret_keys": "", "kid_current": "k1"}}, "jwt.secret_keys"),
 ])
 def test_invalid_pool_config_fails_closed(user_pool_config, monkeypatch, cfg, expect):
-    """kid_current 拼错/缺失/池语法错/短 secret/只有 kid_current：fail-closed 不回退 env。"""
     _strong_env(monkeypatch)
     _write_config(user_pool_config, cfg)
 
@@ -113,7 +94,6 @@ def test_invalid_pool_config_fails_closed(user_pool_config, monkeypatch, cfg, ex
 
 def test_short_other_key_invalidates_signing_but_keeps_old_kid_verify(
         user_pool_config, monkeypatch):
-    """池内任一 secret 过短都判配置错误；已解析的旧 kid 仍用于验签。"""
     _strong_env(monkeypatch)
     _write_config(user_pool_config, {"jwt": {"secret_keys": f"k1:{_POOL_A}", "kid_current": "k1"}})
     old_token = ju.create_access_token("1", "alice", 1)
@@ -129,7 +109,6 @@ def test_short_other_key_invalidates_signing_but_keeps_old_kid_verify(
     assert ju._SIGNING_KID == "" and ju._SIGNING_SECRET == ""
     assert ju.verify_access_token(old_token)["kid"] == "k1"
     assert ju.verify_refresh_token(refresh_token)["kid"] == "k1"
-    # 短于 32 字符的池 secret 即使 kid 命中也不得验签（伪造 token 拒绝）
     assert ju._get_verify_secret("k2") is None
     now = int(time.time())
     forged = jose_jwt.encode({
@@ -141,7 +120,6 @@ def test_short_other_key_invalidates_signing_but_keeps_old_kid_verify(
 
 def test_old_kid_tokens_still_verify_when_kid_current_broken(
         user_pool_config, monkeypatch):
-    """kid_current 拼错时签发 fail-closed，但池内已解析旧 kid 仍可验旧 token/refresh。"""
     _strong_env(monkeypatch)
     _write_config(user_pool_config, {"jwt": {"secret_keys": f"k1:{_POOL_A}", "kid_current": "k1"}})
     old_access = ju.create_access_token("1", "alice", 1)
@@ -162,10 +140,8 @@ def test_old_kid_tokens_still_verify_when_kid_current_broken(
     assert ju._get_verify_secret("k-unknown") is None
 
 
-# ── 无池回退与 monkeypatch hook 兼容 ──────────────────────────────────────
 
 def test_no_pool_strong_env_fallback(user_pool_config, monkeypatch):
-    """(secret_keys, kid_current) 均空：强 JWT_SECRET 回退保持原行为。"""
     _strong_env(monkeypatch)
     assert ju.validate_jwt_secret() is True
     assert ju.user_pool_config_error() == ""
@@ -179,7 +155,6 @@ def test_no_pool_strong_env_fallback(user_pool_config, monkeypatch):
 
 
 def test_no_pool_dev_random_fallback(user_pool_config):
-    """无池无 JWT_SECRET：开发/测试进程内随机兜底保持可用。"""
     assert ju.validate_jwt_secret() is True
     assert ju.user_pool_config_error() == ""
     secret, kid = ju._get_signing_secret()
@@ -194,7 +169,6 @@ def test_no_pool_dev_random_fallback(user_pool_config):
 ])
 def test_production_criteria_without_pool_fails_closed(
         user_pool_config, monkeypatch, cfg, env):
-    """生产判据（env=production / prod DSN / prod 主机）无池：强 JWT_SECRET 也不放行。"""
     _strong_env(monkeypatch)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
@@ -214,7 +188,6 @@ def test_production_criteria_without_pool_fails_closed(
         "kid": "k1", "iat": now, "exp": now + 600,
     }, _ENV_JWT, algorithm=ju.JWT_ALGORITHM)
     assert ju.verify_access_token(forged_kid) is None, "无池时 kid token 无验签密钥"
-    # 无 kid 旧 token 的 env 回退保留（迁移兼容）；但生产判据下不能借此签发新 token
     legacy = jose_jwt.encode({
         "sub": "1", "username": "alice", "type": "access", "ver": 0,
         "iat": now, "exp": now + 600,
@@ -224,7 +197,6 @@ def test_production_criteria_without_pool_fails_closed(
 
 def test_production_criteria_no_pool_no_env_no_ephemeral_verify(
         user_pool_config, monkeypatch):
-    """生产判据无池无强 env：无 kid 验签也不得回退开发随机密钥。"""
     _write_config(user_pool_config, {"env": "production"})
     assert ju.validate_jwt_secret() is False
     assert ju.user_pool_config_error() == ""
@@ -233,7 +205,6 @@ def test_production_criteria_no_pool_no_env_no_ephemeral_verify(
 
 
 def test_module_hook_compat_without_pool(user_pool_config, monkeypatch):
-    """只 monkeypatch 模块级 _SECRET_KEYS/_SIGNING_* 的既有测试不被覆盖/阻断。"""
     monkeypatch.setattr(ju, "_SIGNING_SECRET", "s" * 40, raising=False)
     monkeypatch.setattr(ju, "_SIGNING_KID", "k1", raising=False)
     monkeypatch.setattr(ju, "_SECRET_KEYS", {"k1": "s" * 40}, raising=False)
@@ -244,10 +215,8 @@ def test_module_hook_compat_without_pool(user_pool_config, monkeypatch):
     assert ju._get_verify_secret("k1") == "s" * 40
 
 
-# ── 热加载 好 → 坏 → 好 ───────────────────────────────────────────────────
 
 def test_hot_reload_good_bad_good(user_pool_config, monkeypatch):
-    """配置从合法到非法再到合法：错误状态随快照刷新，旧 kid 验签保持。"""
     _strong_env(monkeypatch)
     good = {"jwt": {"secret_keys": f"k1:{_POOL_A}", "kid_current": "k1"}}
     _write_config(user_pool_config, good)
@@ -273,17 +242,14 @@ def test_hot_reload_good_bad_good(user_pool_config, monkeypatch):
     assert ju.verify_access_token(t_old)["kid"] == "k1"
 
 
-# ── 启动门禁（main.py / grape_server.py）──────────────────────────────────
 
 @pytest.mark.parametrize("module_name", ["src.api.main", "src.api.grape_server"])
 @pytest.mark.parametrize("production", [True, False])
 def test_startup_gate_reports_user_pool_error(user_pool_config, monkeypatch,
                                               module_name, production):
-    """启动门禁优先输出明确池错误；生产与 dev 下非法池配置都阻止启动。"""
     from src.domains.mgmt.auth import providers as prov
     from src.api import db_setup as dbs
 
-    # 先按干净环境导入入口模块，避免模块级初始化吃到本用例的强密钥/坏配置
     mod = importlib.import_module(module_name)
     monkeypatch.setattr(prov, "list_providers", lambda: [])
     monkeypatch.setattr(prov, "get_provider", lambda _p: {})
@@ -310,7 +276,6 @@ def test_startup_gate_reports_user_pool_error(user_pool_config, monkeypatch,
 ])
 def test_startup_gate_requires_user_pool_under_production_criteria(
         user_pool_config, monkeypatch, module_name, cfg, env):
-    """R-04：env=production 以及 DB/主机生产判据下，无池都报明确池配置错误并拒绝启动。"""
     from src.domains.mgmt.auth import providers as prov
     from src.api import db_setup as dbs
 

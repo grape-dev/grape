@@ -1,16 +1,3 @@
-"""Issue #976：hermes ACP tool_call 入参（rawInput / content 块）保真 + 占位事件 + 裁剪契约。
-
-根因：hermes acp_adapter 对 write_file/patch 等 polished tools 的 tool_call 不携带
-rawInput（hermes 0.9-0.20 实测 rawInput=None），grape 侧 hermes_acp.py 只读
-rawInput/input/parameters → 任务日志 write/patch 入参恒为空。
-
-本文件验证：
-1. 57KB content 序列化保真（rawInput 路径 + content diff 块路径）
-2. name/title 皆空时产出占位 tool_use 事件（不静默丢弃）
-3. 端到端：tool_call 事件 → report_messages 落库 → GET /api/task-logs/{id}/messages
-   取回完整入参
-4. 超限裁剪带 truncated/original_bytes/sha256_prefix 元数据
-"""
 import json
 import os
 import sys
@@ -19,15 +6,15 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import src.domains.runtime.engine.registry  # noqa: E402,F401 先触发（绕开 src.domains.runtime.agents.__init__ 循环导入）
-from src.domains.runtime.agents.hermes_acp import (  # noqa: E402
+import src.domains.runtime.engine.registry
+from src.domains.runtime.agents.hermes_acp import (
     _HermesACPSimpleClient,
     _clip_tool_input,
     _extract_tool_call_input,
     _input_from_content_blocks,
 )
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.engine import service  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.engine import service
 
 
 BIG_CONTENT = ("line of file content for fidelity check\n" * 2100)[:57 * 1024]
@@ -61,9 +48,6 @@ def _tool_call_line(update: dict) -> str:
                        "params": {"sessionId": "s1", "update": update}})
 
 
-# ══════════════════════════════════════════════
-# 1. 入参提取保真（rawInput / input / content 块）
-# ══════════════════════════════════════════════
 
 class TestInputExtraction:
     def test_rawinput_57kb_write_fidelity(self):
@@ -83,7 +67,6 @@ class TestInputExtraction:
         assert _extract_tool_call_input({"input": json.dumps({"path": "x"})}) == {"path": "x"}
 
     def test_content_diff_block_write_fidelity_57kb(self):
-        """hermes 0.9-0.20 polished tools 无 rawInput，content diff 块是唯一载体。"""
         u = {"content": [{"type": "diff", "path": "docs/a.md",
                           "oldText": None, "newText": BIG_CONTENT}]}
         out = _extract_tool_call_input(u)
@@ -109,7 +92,6 @@ class TestInputExtraction:
         assert _extract_tool_call_input(u) == {"path": "real.md", "content": "raw"}
 
     def test_serialized_wire_roundtrip_57kb(self):
-        """完整 JSON-RPC 行（wire 格式）→ handle_line → tool_use 事件保真。"""
         client, messages = _make_client()
         client.handle_line(_tool_call_line({
             "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "write_file",
@@ -124,9 +106,6 @@ class TestInputExtraction:
         assert data["tool_call_id"] == "t1"
 
     def test_hermes_engine_build_tool_start_roundtrip(self):
-        """若本机装有 hermes 引擎，用真实 build_tool_start 验证 57KB 经
-        content diff 块序列化后仍可被 grape 完整还原（实测 hermes 0.20.0：
-        write_file 的 rawInput=None，content diff 块为唯一入参载体）。"""
         if "acp_adapter" not in sys.modules:
             for _p in ("/usr/local/lib/hermes-agent",
                        "/usr/local/lib/hermes-agent/venv/lib/python3.11/site-packages"):
@@ -134,7 +113,7 @@ class TestInputExtraction:
                     sys.path.append(_p)
         if "acp_adapter" not in sys.modules:
             try:
-                import acp_adapter  # noqa: F401
+                import acp_adapter
             except ImportError:
                 pytest.skip("hermes engine acp_adapter unavailable")
         try:
@@ -147,15 +126,12 @@ class TestInputExtraction:
                                  {"path": "docs/a.md", "content": BIG_CONTENT},
                                  edit_diff=proposal)
         u = json.loads(start.model_dump_json(by_alias=True))
-        assert u.get("rawInput") is None  # hermes polished tools 不携带 rawInput（本 Issue 根因）
+        assert u.get("rawInput") is None
         out = _extract_tool_call_input(u)
         assert out.get("path") == "docs/a.md"
         assert out.get("content") == BIG_CONTENT
 
 
-# ══════════════════════════════════════════════
-# 2. 占位事件（name/title 皆空不丢弃）
-# ══════════════════════════════════════════════
 
 class TestPlaceholderEvent:
     def test_no_name_no_title_yields_placeholder(self):
@@ -173,7 +149,6 @@ class TestPlaceholderEvent:
         assert data["tool_call_id"] == "t9"
 
     def test_checkmark_title_yields_placeholder_with_title(self):
-        """_tool_name_from_title("✅ ...") 返回空 → 占位事件，保留 title。"""
         client, messages = _make_client()
         client.handle_line(_tool_call_line({
             "sessionUpdate": "tool_call", "title": "✅ Tool 3",
@@ -195,9 +170,6 @@ class TestPlaceholderEvent:
         assert messages[0][1]["tool"] == "write_file"
 
 
-# ══════════════════════════════════════════════
-# 3. 裁剪契约（truncated / original_bytes / sha256_prefix）
-# ══════════════════════════════════════════════
 
 class TestClipContract:
     def test_under_limit_untouched(self):
@@ -227,9 +199,6 @@ class TestClipContract:
             importlib.reload(mod)
 
 
-# ══════════════════════════════════════════════
-# 4. 端到端：tool_call → task_messages → /api/task-logs/{id}/messages
-# ══════════════════════════════════════════════
 
 TASK_ID = "t_test_976"
 
@@ -261,25 +230,21 @@ class TestEndToEnd:
     def test_write_tool_call_reaches_task_log_messages(self):
         _make_task()
         client, messages = _make_client()
-        # 1) hermes ACP 事件流：write_file tool_call（57KB content，rawInput 路径）
         client.handle_line(_tool_call_line({
             "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "write_file",
             "rawInput": {"path": "docs/a.md", "content": BIG_CONTENT},
         }))
-        # 2) hermes ACP 事件流：write_file tool_call（57KB content，content diff 块路径）
         client.handle_line(_tool_call_line({
             "sessionUpdate": "tool_call", "toolCallId": "t2", "title": "write_file",
             "content": [{"type": "diff", "path": "docs/b.md",
                          "oldText": None, "newText": BIG_CONTENT}],
         }))
         assert len(messages) == 2
-        # 3) worker 上报 → task_messages 落库（同 agent.py 批量上报路径）
         service.report_messages(TASK_ID, [
             {"type": "tool_use", "data": {"tool": t, "input": i, "tool_call_id": tc}}
             for (_, (t, i, tc)) in [(m[0], (m[1]["tool"], m[1]["input"], m[1].get("tool_call_id", "")))
                                      for m in messages]
         ])
-        # 4) API 取回完整入参
         from fastapi.testclient import TestClient
         api = TestClient(__import__("src.api.main", fromlist=["app"]).app)
         from src.kernel.auth_sdk.jwt_utils import create_access_token

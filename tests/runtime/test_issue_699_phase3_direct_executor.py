@@ -1,12 +1,3 @@
-"""Issue #699 Phase 3 验收测试（TC-3.1 ~ TC-3.5）。
-
-设计依据：docs/weekly-09/grape-unified-implementation-design.md §6 + §Phase 3 验证用例。
-- TC-3.1 direct_executor.py 包含 _execute_agent 系列（源码 + 可导入 + 池提交行为）
-- TC-3.2 event_pipeline.py 无 start_direct_agent 调用、分派统一 _enqueue_pipeline_task
-- TC-3.3 local_claimer import 路径指向 direct_executor
-- TC-3.4 enqueue(queued) → local_claimer 确定性认领 → _execute_claimed_locally 直连执行通道
-- TC-3.5 _DIRECT_FUTURES 取消（cancel_direct_task 消费 direct_executor 的 Future 表）
-"""
 import asyncio
 import os
 import sys
@@ -29,20 +20,15 @@ def _read(path):
         return f.read()
 
 
-# ===========================================================================
-# TC-3.1：direct_executor.py 创建验证
-# ===========================================================================
 
 class TestTC31DirectExecutor:
     def test_file_contains_migrated_symbols(self):
-        """TC-3.1: _DIRECT_POOL/_DIRECT_FUTURES/_execute_agent/_execute_agent_inner/start_direct_agent 均已迁移。"""
         src = _read(DE_PATH)
         for sym in ("_DIRECT_POOL", "_DIRECT_FUTURES", "_DIRECT_FUTURES_LOCK",
                     "def start_direct_agent", "def _execute_agent", "def _execute_agent_inner"):
             assert sym in src, f"{sym} missing in direct_executor.py"
 
     def test_importable_and_shared_state(self):
-        """TC-3.1: 模块可导入；event_pipeline 与 direct_executor 共享同一份 _DIRECT_FUTURES。"""
         import src.domains.runtime.engine.direct_executor as de
         import src.domains.runtime.pipeline.event_pipeline as ep
         assert callable(de.start_direct_agent)
@@ -52,7 +38,6 @@ class TestTC31DirectExecutor:
         assert ep._DIRECT_FUTURES_LOCK is de._DIRECT_FUTURES_LOCK
 
     def test_start_direct_agent_registers_future(self):
-        """TC-3.1: start_direct_agent 提交有界池并按 seq 登记 Future（供 sweeper 取消）。"""
         import src.domains.runtime.engine.direct_executor as de
 
         ran = []
@@ -64,22 +49,16 @@ class TestTC31DirectExecutor:
         assert de._DIRECT_FUTURES.get(4321) is fut
         fut.result(timeout=10)
         assert ran == [("gitcode:o/r", 4321)]
-        # _execute_agent finally 会清理；此处同步清掉避免污染共享表
         de._DIRECT_FUTURES.pop(4321, None)
 
 
-# ===========================================================================
-# TC-3.2：event_pipeline.py direct 调用移除验证
-# ===========================================================================
 
 class TestTC32NoDirectCalls:
     def test_no_start_direct_agent_references(self):
-        """TC-3.2: event_pipeline.py 中不再出现 start_direct_agent（调用/导入均无）。"""
         src = _read(EP_PATH)
         assert "start_direct_agent" not in src, "event_pipeline.py still references start_direct_agent"
 
     def test_dispatch_sites_use_enqueue(self):
-        """TC-3.2: 5 个原 direct 分派函数均收敛到 _enqueue_pipeline_task（入队 enqueue_task）。"""
         src = _read(EP_PATH)
         for fn in ("def _dispatch_pr_subscription_extra",
                    "def _dispatch_pr_subscription_redispatch",
@@ -88,15 +67,12 @@ class TestTC32NoDirectCalls:
                    "def run_pipeline"):
             i = src.find(fn)
             assert i > 0, f"{fn} not found"
-            # 函数体内（到下一个顶层 def 为止）应包含 _enqueue_pipeline_task 调用
             nxt = src.find("\ndef ", i + 10)
             body = src[i:nxt if nxt > 0 else len(src)]
             assert "_enqueue_pipeline_task(" in body, f"{fn} does not enqueue"
-        # 入队最终走 service.enqueue_task（5 处分派共用同一入口）
-        assert src.count("_enqueue_pipeline_task(") >= 6  # 5 个分派点 + 定义引用
+        assert src.count("_enqueue_pipeline_task(") >= 6
 
     def test_run_pipeline_dispatch_not_create_direct_task(self):
-        """TC-3.2: run_pipeline 主分派段不再 _create_direct_task（queued 任务由 claim 创建语义取代）。"""
         src = _read(EP_PATH)
         i = src.find("Issue #372 §12.7")
         assert i > 0
@@ -106,27 +82,19 @@ class TestTC32NoDirectCalls:
         assert "_create_direct_task" not in seg
 
 
-# ===========================================================================
-# TC-3.3：local_claimer import 路径验证
-# ===========================================================================
 
 class TestTC33LocalClaimerImport:
     def test_imports_from_direct_executor(self):
-        """TC-3.3: local_claimer 从 direct_executor 导入 _execute_agent/start_direct_agent。"""
         src = _read(LC_PATH)
         assert "from src.domains.runtime.engine.direct_executor import _execute_agent, start_direct_agent" in src
         assert "from src.domains.runtime.pipeline.event_pipeline import _execute_agent" not in src
 
 
-# ===========================================================================
-# TC-3.4：webhook → enqueue → claim → execute 链路验证（内存 sqlite）
-# ===========================================================================
 
 @pytest.fixture()
 def phase3_env(monkeypatch):
-    """内存 sqlite：一台本机 direct 引擎（246）+ events/agent_tasks 基础表。"""
     import sqlite3
-    from src.kernel.session_manager import db as _db_mod  # noqa: F401
+    from src.kernel.session_manager import db as _db_mod
 
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -212,7 +180,6 @@ def _insert_task(cur, tid, runtime_id, seq, repo="gitcode:o/r", pool_agent_type=
 
 class TestTC34EnqueueClaimExecute:
     def test_deterministic_claim_binds_local_engine(self, phase3_env):
-        """TC-3.4: 入队任务（queued, runtime_id=本机引擎）→ claim(rid, deterministic_only=True) 认领。"""
         from src.domains.runtime.engine.service import claim
         cur = phase3_env.cursor()
         _insert_task(cur, "t_tc34a", 246, 9001)
@@ -222,19 +189,16 @@ class TestTC34EnqueueClaimExecute:
         assert task and task["id"] == "t_tc34a"
         cur.execute("SELECT status, runtime_id FROM agent_tasks WHERE id='t_tc34a'")
         assert cur.fetchone() == ("running", 246)
-        # 事件随认领置 running（方案 E）
         cur.execute("SELECT status FROM events WHERE seq=9001")
         assert cur.fetchone()[0] == "running"
 
     def test_claim_by_tag_does_not_steal_deterministic(self, phase3_env):
-        """TC-3.4: 确定性任务（runtime_id=246≠0）不属于广播池——claim_by_tag 不认领。"""
         from src.domains.runtime.engine.service import claim_by_tag
         cur = phase3_env.cursor()
         _insert_task(cur, "t_tc34b", 246, 9002)
         assert claim_by_tag("all", 246) is None
 
     def test_deterministic_only_skips_legacy_pool(self, phase3_env):
-        """TC-3.4: deterministic_only=True 只吃定向任务，不捞 legacy 池任务（池走 claim_by_tag）。"""
         from src.domains.runtime.engine.service import claim
         cur = phase3_env.cursor()
         _insert_task(cur, "t_tc34c", 0, 9003, pool_agent_type="qa")
@@ -243,7 +207,6 @@ class TestTC34EnqueueClaimExecute:
         assert cur.fetchone()[0] == "queued"
 
     def test_claim_default_behavior_unchanged(self, phase3_env):
-        """TC-3.4 回归：默认 claim（deterministic_only=False）仍可捞 legacy 池任务。"""
         from src.domains.runtime.engine.service import claim
         cur = phase3_env.cursor()
         _insert_task(cur, "t_tc34d", 0, 9004, pool_agent_type="qa")
@@ -251,7 +214,6 @@ class TestTC34EnqueueClaimExecute:
         assert task and task["id"] == "t_tc34d"
 
     def test_claimer_loop_deterministic_step(self, phase3_env, monkeypatch):
-        """TC-3.4: local_claimer 的确定性认领步骤（_claim_deterministic_locally）返回本机绑定任务。"""
         from src.domains.runtime.engine import local_claimer as lc
         cur = phase3_env.cursor()
         _insert_task(cur, "t_tc34e", 246, 9005)
@@ -259,7 +221,6 @@ class TestTC34EnqueueClaimExecute:
         assert task and task["id"] == "t_tc34e"
 
     def test_execute_claimed_locally_uses_direct_executor(self, phase3_env, monkeypatch):
-        """TC-3.4: 认领后 _execute_claimed_locally 走 direct_executor 的 start_direct_agent 通道。"""
         import src.domains.runtime.engine.direct_executor as de
         from src.domains.runtime.engine import local_claimer as lc
         cur = phase3_env.cursor()
@@ -281,13 +242,9 @@ class TestTC34EnqueueClaimExecute:
         assert args[6] == 246 and args[7] == "t_tc34f"
 
 
-# ===========================================================================
-# TC-3.5：_DIRECT_FUTURES 取消验证
-# ===========================================================================
 
 class TestTC35FutureCancel:
     def test_cancel_direct_task_cancels_queued_future(self):
-        """TC-3.5: cancel_direct_task 取消 direct_executor._DIRECT_FUTURES 中排队的 Future。"""
         import src.domains.runtime.engine.direct_executor as de
         import src.domains.runtime.pipeline.event_pipeline as ep
 
@@ -302,7 +259,6 @@ class TestTC35FutureCancel:
             de._DIRECT_FUTURES.pop(seq, None)
 
     def test_sweeper_cancel_chain_points_to_direct_executor(self):
-        """TC-3.5: sweeper 取消链（cleanup → cancel_direct_task → direct_executor._DIRECT_FUTURES）。"""
         cleanup_src = _read(os.path.join(SRC, "domains", "runtime", "engine", "cleanup.py"))
         assert "cancel_direct_task" in cleanup_src
         ep_src = _read(EP_PATH)

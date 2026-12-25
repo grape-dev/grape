@@ -1,10 +1,3 @@
-"""Issue #3169 — Chat 插件多选注入（P1-1 可红反馈环）
-
-Seam（用户可见行为）：
-1. /chat/submit 请求体的 plugins 字段不被丢弃（ChatMessage 显式声明字段）。
-2. 选中插件后会话 Prompt 含 `## Plugin Capabilities` 段，且列出所选插件
-   （其中插件能力明细来自 B5/C1 契约，读取失败时退化为仅列插件名，不阻塞）。
-"""
 import json
 import os
 import sys
@@ -15,7 +8,7 @@ os.environ.setdefault(
     os.path.join(os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"),
 )
 
-import pytest  # noqa: E402
+import pytest
 
 
 def test_chat_message_keeps_plugins_field():
@@ -86,7 +79,6 @@ def test_issue_chat_prompt_injects_selected_plugins(monkeypatch):
 
 
 def test_runtime_detail_exposes_desired_plugins(monkeypatch):
-    """P2：runtime 详情下发 desired_plugins（角色标签种子 ∪ 控制台远装期望）。"""
     from src.domains.mgmt.plugins import resolver
     from src.domains.mgmt.routes import settings
 
@@ -96,7 +88,6 @@ def test_runtime_detail_exposes_desired_plugins(monkeypatch):
 
 
 def test_chat_prompt_forwards_plugins():
-    """统一 prompt 构建入口必须把 plugins 透传到 prompt（防改一处漏三处）。"""
     from src.domains.runtime.routes.chat import _build_chat_prompt_for
 
     prompt, _ = _build_chat_prompt_for(

@@ -1,14 +1,3 @@
-"""Issue #3081 回归锁：按钮尺寸单一源（四代叠加 / 容器派生外溢）。
-
-背景（线上 CSS 实测）：app.css 里四代 `.bt*` 尺寸规则叠在 `!important` 上互相覆盖，
-最新一代（12px / 4-14 / 26px）整段是死代码；`:root .cd .bt-p` 与 `:root .srow ~ .bt`
-按容器位置把卡内小号主按钮放大到 36px。定稿口径：
-
-1. 尺寸只由 class 决定（`.bt` / `.bt.bt-s` / `.bt.bt-xs`），值走 CSS 变量；
-2. 容器/位置规则（`.cd .bt-p`、`.srow ~ .bt`）不得声明 padding/font-size/min-height；
-3. 模板里 `.bt*` 按钮不得用内联 font-size/padding（禁止第四/第五代补丁）；
-4. 无颜色修饰的裸 `.bt` / `bt bt-s` 不得存在（否则落回 UA 灰底）。
-"""
 import re
 from pathlib import Path
 
@@ -22,7 +11,6 @@ def _css() -> str:
 
 
 def _blocks(css: str, selector_re: str):
-    """按 selector 匹配返回 (selector, body) 列表（简易块解析，够用于本守卫）。"""
     out = []
     for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", css):
         sel, body = m.group(1).strip(), m.group(2)
@@ -79,11 +67,6 @@ def test_no_uncoloured_buttons():
 
 
 def test_row_container_single_source():
-    """第 5 条：行容器尺寸单一源（ac__prow / cred-row 共用 §23c 变量）。
-
-    回归背景：`.ac__prow` 14·16 vs `.cred-row` 12·16，同页两张卡行高永久差 4px。
-    定稿口径：尺寸只在 app.css §23c 的共用选择器里声明一次，scoped 侧不得再声明。
-    """
     css = _css()
     for var in ("--row-pad-y", "--row-pad-x", "--row-radius", "--row-gap", "--row-min-h"):
         assert var in css, f"行容器单一源缺少变量 {var}"
@@ -92,7 +75,6 @@ def test_row_container_single_source():
     body = shared.group(1)
     for prop in ("min-height", "padding", "gap", "border-radius"):
         assert prop in body, f"行容器单一源缺少 {prop}"
-    # scoped 侧不得再各自声明尺寸（否则又退回两套）
     for rel, cls in (("views/AccountView.vue", r"\.ac__prow \{"),
                      ("components/CredRepoRow.vue", r"\.cred-row \{")):
         m = re.search(cls + r"([^}]*)\}", (APP / rel).read_text(encoding="utf-8"))
@@ -103,11 +85,6 @@ def test_row_container_single_source():
 
 
 def test_account_row_four_states_have_avatar_slot():
-    """第 6 条：四态等高 —— 每个状态行都要有头像占位（grid 第一列），否则列错位。
-
-    过期态原先直接以内容 + 按钮开头（2 列），grid 化后第一列会被内容占住，
-    与其它三态的头像列错位；这里把「过期态必须有 avatar」锁死。
-    """
     text = (APP / "views" / "AccountView.vue").read_text(encoding="utf-8")
     start = text.index('class="ac__prow ac__prow--expired"')
     tail = text[start:]

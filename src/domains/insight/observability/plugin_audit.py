@@ -1,22 +1,3 @@
-"""可观测性 · 插件调用审计（`grape_t_plugin_call_logs`）——Issue #1091（插件市场-C3）。
-
-方案文档「五、Web 端开发清单 ⑥ 可观测扩展」：
-- 审计视图字段：插件 / 命令 / adapter / 耗时 / exit / 结论，支持组合筛选；
-- 用量与失败率统计接入 machine-health 健康分（health_scorer 消费 `runtime_stats`）。
-
-四条边界（复用 obs_log 模式，见 logs.py）：
-1. **入库前脱敏**：error_json 里的凭据类信息先打码再落库；
-2. **用户面只出可见仓库的调用**：repo_key 在可见集合内才可见；无 repo 维度的
-   机器级调用（如安装自检）不进用户面，但计入 per-runtime 健康分统计；
-3. **上报通道**：Runner/Runtime 侧经 POST /api/obs/plugins/calls/report 批量上报
-   （凭据鉴权，B5 #1088 落地后由 Plugin Runner 对齐调用）；
-4. **留存**：与 obs_log 相同的按天清理（默认 14 天）。
-
-数据契约（与 B5 并行开发，#1088 落地后对齐）：
-    {ts, plugin, command, adapter, duration_ms, exit_code, outcome,
-     runtime_id, task_id, repo_key, error_json}
-    outcome ∈ success | failed | timeout（exit_code=0 → success，超时 → timeout 计失败）
-"""
 
 from __future__ import annotations
 
@@ -30,29 +11,21 @@ from typing import Any, Dict, List, Tuple
 from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
 
-# 数值五源（架构守护 B2）——每条给出「依据来源」，避免无源魔鬼数字：
-#: 审计保留天数（明确业务要求：与月度发布节奏对齐，保留两个发布周期）
 RETENTION_DAYS = 14
-#: 清理任务间隔（明确业务要求：每小时一次；单批上限 MAX_LIMIT 保证单次窗口可控）
 CLEANUP_INTERVAL_SEC = 3600
-#: 单次查询返回上限（项目记录：控制台列表一次最多 500 条，超出走分页）
 MAX_LIMIT = 500
-#: 默认页大小（项目记录：与前端分页默认页一致）
 DEFAULT_LIMIT = 100
 
-# 失败口径：outcome ∈ FAILED_OUTCOMES（timeout 计失败——挂死同样拖累机器健康）
 FAILED_OUTCOMES = ("failed", "timeout")
 VALID_OUTCOMES = ("success", "failed", "timeout")
 
 
 def redact(text: str) -> str:
-    """凭据类信息打码（入库前调用，复用 obs_log 的脱敏规则）。"""
     from src.domains.insight.observability.logs import redact as _redact
     return _redact(text)
 
 
 def normalize_outcome(rec: Dict[str, Any]) -> str:
-    """outcome 归一：显式声明优先（timeout），否则按 exit_code 推导。"""
     oc = str(rec.get("outcome") or "").strip().lower()
     if oc in VALID_OUTCOMES:
         return oc
@@ -73,7 +46,6 @@ def _dedup_key(rec: Dict[str, Any]) -> str:
 
 
 def _norm_ts(ts: Any) -> str:
-    """统一成 ISO(UTC)（worker 上报可能是本地时间字符串，复用 obs_log 的归一通道）。"""
     s = str(ts or "").strip()
     if s:
         try:
@@ -94,15 +66,8 @@ def _to_int(v: Any, default: int = 0) -> int:
         return default
 
 
-# ---------------------------------------------------------------- 入库
 
 def ingest(records: List[Dict[str, Any]], default_runtime_id: int = 0) -> int:
-    """批量入库（幂等：同 dedup_key 跳过）。返回**新写入**行数。
-
-    每条记录字段（缺省即空）：ts/plugin/command/adapter/duration_ms/exit_code/
-    outcome/runtime_id/task_id/repo_key/error_json。
-    缺 plugin 名的行丢弃（无法归因的审计行没有价值）。
-    """
     if not records:
         return 0
     from src.kernel.session_manager import _is_mysql_backend, db, db_lock
@@ -155,7 +120,7 @@ def ingest(records: List[Dict[str, Any]], default_runtime_id: int = 0) -> int:
                     c.execute(ins, row)
                     n += int(c.rowcount if c.rowcount is not None else 1)
                 except Exception:
-                    pass                                # 单行冲突/超长不影响整批
+                    pass
             db.commit()
     except Exception as e:
         log.warning(f"grape_t_plugin_call_logs ingest failed ({len(rows)} rows): {e}")
@@ -163,7 +128,6 @@ def ingest(records: List[Dict[str, Any]], default_runtime_id: int = 0) -> int:
     return n
 
 
-# ---------------------------------------------------------------- 用户面查询
 
 def _visible_repo_keys(user: Dict[str, Any]) -> List[str]:
     from src.domains.insight.observability.overview import visible_repo_keys
@@ -175,15 +139,6 @@ def query(user: Dict[str, Any], plugin: str = "", command: str = "", adapter: st
           task_id: str = "", q: str = "", since: str = "", until: str = "",
           duration_min: int | None = None, duration_max: int | None = None,
           limit: int = DEFAULT_LIMIT, offset: int = 0) -> Dict[str, Any]:
-    """用户面审计查询：组合筛选 + **只返回可见仓库的调用**。
-
-    无 repo 维度的机器级调用（安装自检等）不进用户面（对齐 logs.py 边界 2）；
-    越权 `repo` → 抛 RepoNotVisible（路由转 404）。
-    duration_min/duration_max：耗时（毫秒）闭区间筛选，两端均可选（Spec-a 验收「可筛 耗时」）。
-    facets 携带筛选条下拉取值（plugins / adapters / outcomes 计数）。
-    since/until 先归一到 UTC（带偏移/相对时长），非法输入抛 InvalidTimeRange
-    （路由转 400）；响应携带生效 since/until，空结果可自证过滤正确。
-    """
     from src.domains.insight.observability.overview import RepoNotVisible
     from src.domains.insight.observability.time_window import resolve_window
     from src.kernel.repo_key import to_repo_key
@@ -259,7 +214,7 @@ def query(user: Dict[str, Any], plugin: str = "", command: str = "", adapter: st
             cols = [d[0] for d in c.description]
             for r in c.fetchall():
                 d = dict(zip(cols, r))
-                d["error_json"] = redact(d.get("error_json") or "")  # 兜底脱敏（老数据）
+                d["error_json"] = redact(d.get("error_json") or "")
                 items.append(d)
     except Exception as e:
         log.warning(f"grape_t_plugin_call_logs query failed: {e}")
@@ -284,27 +239,17 @@ def query(user: Dict[str, Any], plugin: str = "", command: str = "", adapter: st
             "since": since, "until": until}
 
 
-# ---------------------------------------------------------------- 统计（用量/失败率）
 
 def _failed_sum_sql() -> str:
-    """失败数聚合口径：outcome ∈ {failed, timeout}（timeout 计失败——挂死同样拖累机器健康）。"""
     ph = ",".join("?" * len(FAILED_OUTCOMES))
     return f"SUM(CASE WHEN outcome IN ({ph}) THEN 1 ELSE 0 END)", list(FAILED_OUTCOMES)
 
 
-#: 窗口小时数上限（与 stats 的 range_hours 钳制一致：720h = 30 天）
 MAX_RANGE_HOURS = 24 * 30
-#: 序列粒度自动切换阈值：≤72h 小时桶，>72h 天桶（Spec：按 range 自动选粒度）
 _SERIES_HOURLY_MAX_HOURS = 72
 
 
 def _series_width_seconds(range_hours: int, buckets: int) -> int:
-    """时间桶序列的桶宽（秒）：粒度下限自动选，buckets 只允许把桶变得更粗。
-
-    - 粒度（Spec 决策）：range ≤ 72h → 3600s；> 72h → 86400s；
-    - buckets>0 且自然桶数 span/width 超过请求桶数 → 桶宽加粗到 span/buckets
-      （请求更细的桶数不生效，粒度规则是权威）。
-    """
     span = max(1, int(range_hours)) * 3600
     width = 3600 if range_hours <= _SERIES_HOURLY_MAX_HOURS else 86400
     if buckets and buckets > 0:
@@ -317,19 +262,6 @@ def _series_width_seconds(range_hours: int, buckets: int) -> int:
 def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
           repo: str = "", include_last_called: bool = False,
           include_series: bool = False, buckets: int = 0) -> Dict[str, Any]:
-    """用户面用量/失败率统计：per-plugin 聚合（**只统计调用者可见仓库**）。
-
-    返回 {range_hours, plugins: [{plugin, calls, failed, failure_rate, avg_duration_ms}],
-          total_calls, total_failed}。机器级调用（无 repo）不进用户面统计（对齐 query 边界）。
-
-    Issue #5516 扩展（默认关闭，向后兼容——既有返回形状一字不动）：
-    - ``include_last_called=True`` → 每个插件条目新增 ``last_called_at``
-      （窗口内最近一次调用的 ts，MAX 聚合）；
-    - ``include_series=True`` 或 ``buckets>0`` → 每个插件条目额外携带
-      ``series: [{bucket, calls, failed}]``（全桶零填充）；
-      粒度按 range 自动选（≤72h 小时、>72h 天），``buckets`` 只允许把桶加粗
-      （见 ``_series_width_seconds``）。
-    """
     from src.domains.insight.observability.overview import RepoNotVisible
     from src.kernel.repo_key import to_repo_key
 
@@ -359,7 +291,6 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
            + (", MAX(ts)" if want_last_called else "")
            + " FROM grape_t_plugin_call_logs WHERE repo_key IN (" + ph + ") AND ts >= ? AND ts <= ?"
            " GROUP BY plugin ORDER BY 2 DESC")
-    # 占位符顺序：IN(?,?)（SELECT 聚合里）→ 仓库 IN → 时间窗两端
     params = fail_params + sorted(visible) + [start, end_dt.isoformat()]
     plugins: List[Dict[str, Any]] = []
     try:
@@ -417,7 +348,6 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
                 if str(outcome) in FAILED_OUTCOMES:
                     pl[idx]["failed"] += 1
         except Exception as e:
-            # 序列失败不连累聚合数：保持零填充序列（聚合口径仍来自上一条 SQL）
             log.warning(f"grape_t_plugin_call_logs stats series failed: {e}")
         for p in plugins:
             p["series"] = series_map.get(p["plugin"], [])
@@ -426,18 +356,11 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
             "total_failed": sum(p["failed"] for p in plugins)}
 
 
-# ---------------------------------------------------------------- 覆盖矩阵（Issue #5516）
 
-#: 自报单元格的来源常量（契约：不得据此断言安装事实，只作线索）
 SELF_REPORT_SOURCE = "runtime_self_report"
 
 
 def _parse_self_report(raw: Any) -> Dict[str, Dict[str, str]]:
-    """agent_runtimes.installed_plugins 自报 JSON → {插件名: {version}}。
-
-    条目宽松适配（与 plugin_state._read_self_report_plugins 同口径）：
-    dict 条目取 name/version；字符串条目 version 置空。损坏/空值 → 空字典。
-    """
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
@@ -462,20 +385,6 @@ def _parse_self_report(raw: Any) -> Dict[str, Dict[str, str]]:
 
 def coverage(user: Dict[str, Any], repo: str = "",
              include_disabled: bool = False) -> Dict[str, Any]:
-    """全引擎插件安装覆盖矩阵（Issue #5516；`GET /api/obs/plugin-coverage` 数据源）。
-
-    边界（#5431 / #5490 固化纪律）：
-    - **行集合 = 安装注册表** ``grape_t_plugin_registry``（安装事实唯一来源）；
-      引擎自报不答安装，格值只作线索（source=runtime_self_report）。
-    - **disabled 过滤单点**：``include_disabled=False`` 时经
-      ``plugin_state._read_disabled_plugin_names`` 剔除（#5490 单点语义，
-      不在本模块另写第二套过滤）；=True 时行保留并按注册表 status 原样标出。
-    - **可见性**：引擎列 = 调用者可见凭据下的已安装引擎（installed=1）；越权
-      ``repo`` 抛 RepoNotVisible（路由转 404）。行集合是平台侧安装事实，不受
-      引擎可见性影响（无可见引擎时 rows 仍在、cells 为空）。
-    - **自报缺格**：引擎自报未列出该插件（或 installed_plugins 列缺失，B5 #1088
-      契约未落库）→ presence=missing（不混淆「未自报」与「未安装」）。
-    """
     from src.domains.insight.observability.overview import _scope_keys
 
     repo_keys = _scope_keys(user, repo)
@@ -507,7 +416,6 @@ def coverage(user: Dict[str, Any], repo: str = "",
             from src.domains.runtime.engine.plugin_state import _read_disabled_plugin_names
             disabled = _read_disabled_plugin_names()
         except Exception as e:
-            # 名单读失败降级空集（fail-open 只影响展示，不阻塞端点）；#5490 单点仍唯一
             log.warning(f"plugin coverage disabled names failed: {e}")
 
     rows: List[Dict[str, Any]] = []
@@ -553,13 +461,6 @@ def coverage(user: Dict[str, Any], repo: str = "",
 
 
 def runtime_stats(runtime_id: int, window_hours: int = 1) -> Dict[str, Any]:
-    """per-runtime 窗口统计（health_scorer 插件因子消费）。
-
-    **机器级口径**：无 repo 维度也计入（安装自检/健康探测都是真实调用）；
-    窗口起点用 ISO UTC 字面量字符串比较（ingest 已把 ts 归一成同格式，
-    两供建表同格式比较，无 health_scorer 注释里那种混格式踩坑面）。
-    health_scorer 调用时传自己的窗口（_WINDOW_DAYS*24）保持口径一致。
-    """
     if not runtime_id:
         return {"calls": 0, "failed": 0, "failure_rate": 0.0}
     _range = max(1, min(int(window_hours or 1), 24 * 30))
@@ -571,7 +472,6 @@ def runtime_stats(runtime_id: int, window_hours: int = 1) -> Dict[str, Any]:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             c = db.cursor()
-            # 占位符顺序：IN(?,?)（SELECT 聚合里）→ runtime_id → 窗口起点
             c.execute(sql, tuple(fail_params + [int(runtime_id), start]))
             row = c.fetchone()
             calls = int(row[0] or 0) if row else 0
@@ -583,13 +483,11 @@ def runtime_stats(runtime_id: int, window_hours: int = 1) -> Dict[str, Any]:
         return {"calls": 0, "failed": 0, "failure_rate": 0.0}
 
 
-# ---------------------------------------------------------------- 留存
 
 _last_cleanup = 0.0
 
 
 def cleanup(days: int = RETENTION_DAYS) -> int:
-    """清理超过留存期的审计行。返回删除行数。"""
     from src.kernel.session_manager import db, db_lock
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     try:
@@ -605,7 +503,6 @@ def cleanup(days: int = RETENTION_DAYS) -> int:
 
 
 def maybe_cleanup(interval: int = CLEANUP_INTERVAL_SEC) -> int:
-    """按间隔限流清理（由采样循环每次调用，与 obs_log 同挂点）。"""
     global _last_cleanup
     now = time.time()
     if now - _last_cleanup < interval:

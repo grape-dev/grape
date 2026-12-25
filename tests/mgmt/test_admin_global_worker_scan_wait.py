@@ -1,11 +1,3 @@
-"""scan 等待：指数退避（0.2/0.4/0.8/1.6 封顶）、可取消、失败走审计留痕。
-
-回归口径（CS7-05 / CS7-07）：
-- 轮询不再是固定 0.5s 忙等，而是指数退避、1.6s 封顶；
-- 总超时口径仍是 ``WORKER_SCAN_TIMEOUT_SEC``（下限 5s），不被退避改变；
-- ``stop_event`` 置位立即退出，不再空转到超时；
-- 等待线程由统一后台包装启动（句柄/异常/审计），不再裸起 daemon 线程。
-"""
 from __future__ import annotations
 
 import logging
@@ -39,7 +31,7 @@ def test_wait_scan_job_uses_exponential_backoff(monkeypatch, caplog):
     def _record_sleep(seconds):
         if threading.current_thread() is main_thread:
             sleeps.append(seconds)
-            real_sleep(min(seconds, 0.05))   # 记录真实间隔，实际等待缩短以保持用例快速
+            real_sleep(min(seconds, 0.05))
         else:
             real_sleep(seconds)
 

@@ -1,29 +1,4 @@
 #!/usr/bin/env python3
-"""前端浏览器基线与产物语法门禁（Issue #4338）。
-
-问题：产物（`/static/js/**` 与 `/static-vue/viewjs/**`）含 ES2020+ 语法时，
-Chrome<80 等 UA 整页 SyntaxError + 30s boot-watchdog 重试死循环（生产 Faro：
-单会话 24 条、22 个资源）。本门禁把「基线声明」与「构建产物语法」绑在一起：
-
-1. 配置一致性（始终检查，不需要产物）：
-   - `frontend/app/browser-baseline.json` 是基线单一来源；
-   - `package.json` 的 `browserslist` 必须与之一致；
-   - `vite.config.js` 的 `build.target` 必须取自 `syntaxTarget`；
-   - `package.json` 的 build 链路必须包含 shell 转译脚本（否则 shell js 永远原样下发）；
-   - `spa.py` / `server_common.py` 必须挂载转译产物（`/static/js` 先于 `/static`）。
-2. 产物语法扫描（产物存在时失败即 FAIL）：
-   - 扫描 `static-dist/viewjs/**`、`static-dist/assets/**`、`shell-dist/js/**`（含
-     `vendor/`：vendor 也是线上实际下发资源，同样参与转译并被扫描）；
-   - 扫描 `.js` / `.mjs` / `.cjs`（构建链可能产出 ESM/CJS 后缀）；
-   - 字符串 / 注释 / 模板字面量（含 `${}` 插值内的表达式）/ 正则字面量先剥离
-     （避免文案里的 `?.` 误报，但插值是真代码必须继续扫）；
-   - `?.` / `??` / `??=` / `||=` / `&&=` 命中即 FAIL（这些语法 Chrome<80 解析不了）。
-
-产物缺失（干净 checkout 未构建）默认 SKIP（开发机 / lint 不需要先 npm build）；
-`--require-artifacts` 时改为 FAIL，并按每个产物根的哨兵文件分别断言（不能因为
-`static-dist` 存在就放过缺失的 `shell-dist`），供 CI 与部署线在构建之后使用。
-检查范围仅本次产物，不做全历史扫描。
-"""
 from __future__ import annotations
 
 import json
@@ -42,8 +17,6 @@ ARTIFACT_DIRS = (
     FRONTEND / "static-dist" / "assets",
     FRONTEND / "shell-dist" / "js",
 )
-# 每个产物根的「已构建」哨兵：--require-artifacts / 运行期 resolver 都以文件存在为准，
-# 空目录不算已构建（否则 shell-dist 缺失而 static-dist 存在会被误判为 PASS）。
 ARTIFACT_SENTINELS = (
     (FRONTEND / "shell-dist" / "js" / "api.js", "legacy shell js 转译产物"),
     (FRONTEND / "shell-dist" / "js" / "browser-check.js", "入口能力检测转译产物"),
@@ -51,7 +24,6 @@ ARTIFACT_SENTINELS = (
 )
 SCAN_SUFFIXES = (".js", ".mjs", ".cjs")
 
-# 最长优先：??= 先于 ??，避免 ??= 被拆成 ?? 命中
 BANNED_PATTERNS = (
     ("??=", re.compile(r"\?\?=")),
     ("||=", re.compile(r"\|\|=")),
@@ -71,7 +43,6 @@ def _blank(buf, start, end):
 
 
 def _regex_starts_here(src, i):
-    """`/` 在 i 位置是否开启正则字面量（而非除号）。启发式足够：只看前一个有效字符。"""
     j = i - 1
     while j >= 0 and src[j] in " \t\r\n":
         j -= 1
@@ -89,7 +60,6 @@ def _regex_starts_here(src, i):
 
 
 def _find_matching_brace(src: str, open_idx: int) -> int:
-    """从 `${` 的 `{` 位置起找匹配的 `}`（跳过字符串/模板/注释/嵌套花括号）。"""
     depth = 0
     i = open_idx
     n = len(src)
@@ -129,7 +99,6 @@ def _find_matching_brace(src: str, open_idx: int) -> int:
 
 
 def strip_literals(src: str) -> str:
-    """把字符串 / 注释 / 模板字面量 / 正则字面量替换为空格（保留换行，行号可对）。"""
     buf = list(src)
     i, n = 0, len(src)
     while i < n:
@@ -161,7 +130,7 @@ def strip_literals(src: str) -> str:
             i = j
         elif c == "`":
             j = i + 1
-            _blank(buf, i, j)  # 开引号
+            _blank(buf, i, j)
             while j < n:
                 if src[j] == "\\":
                     _blank(buf, j, min(j + 2, n))
@@ -172,7 +141,6 @@ def strip_literals(src: str) -> str:
                     j += 1
                     break
                 if src[j] == "$" and j + 1 < n and src[j + 1] == "{":
-                    # 插值里是代码：递归剥离后原样保留（长度不变），否则 ${a?.b} 会被漏检
                     k = _find_matching_brace(src, j + 1)
                     if k == -1:
                         _blank(buf, j, n)
@@ -210,7 +178,6 @@ def strip_literals(src: str) -> str:
 
 
 def scan_source(text: str):
-    """返回 [(token, line, col)]，行/列 1-based。"""
     stripped = strip_literals(text)
     hits = []
     for token, pat in BANNED_PATTERNS:
@@ -239,7 +206,6 @@ def artifact_files():
 
 
 def missing_artifacts():
-    """返回缺失的产物哨兵 [(path, label)]。空目录不算已构建。"""
     return [(path, label) for path, label in ARTIFACT_SENTINELS if not path.is_file()]
 
 

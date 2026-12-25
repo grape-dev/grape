@@ -1,7 +1,3 @@
-"""追踪回填移出请求路径的回归测试。
-
-覆盖：请求侧只读、批量硬上限、读/算/写锁段分离、指标暴露、后台循环注册与告警规则。
-"""
 import inspect
 import os
 import sys
@@ -58,7 +54,6 @@ def _insert_unstamped(tid, repo_key=REPO, issue_id="#7"):
 
 
 def _drain_legacy():
-    """把库里既有未回填行排空，避免干扰批量上限断言。"""
     for _ in range(50):
         if tr.stamp_missing(limit=200) == 0:
             return
@@ -73,7 +68,6 @@ def _setup():
 
 
 def test_pipeline_query_does_not_stamp_on_request():
-    """GET 路径（timeline/pipeline_by_issue）只读，不再顺手回填 trace_id。"""
     _grant(REPO)
     ptrace = tr.pipeline_trace_id(REPO, "#7", PREFIX + "000")
     _insert_unstamped(PREFIX + "000")
@@ -112,7 +106,6 @@ def test_stamp_missing_batch_is_capped_at_200():
 
 
 def test_ids_computed_outside_lock_and_read_write_use_separate_sections(monkeypatch):
-    """读与写各占一段锁，id 计算在锁外（避免请求/后台线程长持全局 db_lock）。"""
     import src.domains.runtime.public as rp
     import src.kernel.owner_db as owner_db
     import src.kernel.domain_read as domain_read
@@ -187,7 +180,6 @@ def test_metrics_exposed_after_stamp(monkeypatch):
 
 
 def test_background_stamp_failure_propagates_to_loop(monkeypatch):
-    """后台循环必须看到回填失败（否则 loops.fail 不触发、告警静默）。"""
     import src.domains.runtime.public as rp
     import src.kernel.domain_read as domain_read
     import src.kernel.owner_db as owner_db

@@ -1,4 +1,3 @@
-"""存量 VCS 角色快照回填：按上游角色收敛仓库级绑定（幂等）。用法：--dry-run / --limit N。"""
 from __future__ import annotations
 
 import argparse

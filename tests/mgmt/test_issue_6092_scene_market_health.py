@@ -1,8 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6092 B4：scene-market 场景引擎全离线可见标记。
-
-已应用仓库场景（scope=repo）返回 health.all_offline；官方模板无引擎绑定不探测。
-"""
 
 from __future__ import annotations
 
@@ -69,7 +64,6 @@ def test_official_scene_has_no_health_probe(monkeypatch):
 
 
 def test_repo_scope_without_repo_key_fails_closed(monkeypatch):
-    """scope=repo 但解析不出仓库上下文时返回空，禁止返回跨仓仓库场景。"""
     monkeypatch.setattr(scenes_route, "_resolve_scene_repo_key",
                         lambda repo, user: "")
     called = {"n": 0}
@@ -86,7 +80,6 @@ def test_repo_scope_without_repo_key_fails_closed(monkeypatch):
 
 
 def test_repo_scope_passes_repo_key_to_market_query(monkeypatch):
-    """scope=repo 时显式仓库上下文应透传给 list_scene_market。"""
     monkeypatch.setattr(scenes_route, "_resolve_scene_repo_key",
                         lambda repo, user: "gitcode:o/r")
     seen = {}

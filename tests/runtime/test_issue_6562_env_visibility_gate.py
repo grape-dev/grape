@@ -1,8 +1,3 @@
-"""Issue #6562：env 可见性闸门（派发准入）与迁移登记。
-
-闸门口径：只有「显式 fail 且结论未过期」才拦；未上报/unknown/过期/查无行一律放行
-（老 worker 不上报 → 行为零变化）。
-"""
 from __future__ import annotations
 
 import time
@@ -67,13 +62,11 @@ def test_runtime_id_zero_allows():
 
 @pytest.fixture(autouse=True)
 def _reset_gate_latch(monkeypatch):
-    """闸门闭锁标记是模块级状态，全量跑时会被别的用例/真实库置位；用例内固定为未闭锁。"""
     from src.domains.runtime.engine import service as _svc
     monkeypatch.setattr(_svc, "_env_vis_columns_missing", False, raising=False)
 
 
 def test_contract_fail_blocks(monkeypatch):
-    """verdict=fail（连续失败累计后的契约失败）→ 拒绝认领。"""
     now = time.time()
     row = ("fail", "2099-01-01T00:00:00+00:00",
            '{"verdict": "fail", "channel": "GRAPE_AUTH_FILE", "consecutive_fails": 3}')
@@ -81,14 +74,12 @@ def test_contract_fail_blocks(monkeypatch):
 
 
 def test_unknown_verdict_allows(monkeypatch):
-    """unknown（单次失败/无凭据任务）不拦。"""
     now = time.time()
     row = ("unknown", "2099-01-01T00:00:00+00:00", '{"verdict": "unknown"}')
     assert svc._env_visibility_allows(123, cursor=_Cur(row), now=now) is True
 
 
 def test_block_warning_is_throttled(caplog):
-    """worker 每 15s 轮询，被拦告警必须节流，否则一天几千条。"""
     import logging
     now = time.time()
     row = ("fail", "2099-01-01T00:00:00+00:00")
@@ -109,7 +100,6 @@ def test_metrics_helpers_accept_unknown_labels():
 
 
 def test_missing_columns_disable_gate(monkeypatch):
-    """存量库没有 env_* 列：闸门一次失败即休眠（fail-open），不再每单查/刷告警。"""
     class _BadCur:
         def execute(self, *a, **k):
             raise RuntimeError("no such column: env_probe_verdict")
@@ -126,7 +116,6 @@ def test_missing_columns_disable_gate(monkeypatch):
 
 
 def test_transient_error_does_not_latch_gate_off(monkeypatch):
-    """连接抖动 → fail-open 但不得永久闭锁（只有列缺失才闭锁）。"""
     monkeypatch.setattr(svc, "_env_vis_columns_missing", False, raising=False)
 
     class _Boom:
@@ -138,7 +127,6 @@ def test_transient_error_does_not_latch_gate_off(monkeypatch):
 
 
 def test_bound_claim_ignores_gate():
-    """显式定向认领（许可链/交棒链）不被闸门拦——拦它只会让链路卡 24h。"""
     assert _allow(("fail", "2099-01-01T00:00:00+00:00"), now=time.time()) is False
     assert svc._env_visibility_allows(123, cursor=_Cur(("fail", "2099-01-01T00:00:00+00:00")),
                                       now=time.time(), bound=True) is True
@@ -150,7 +138,6 @@ def test_gate_kill_switch_disables_blocking(monkeypatch):
 
 
 def test_sweep_extends_candidates_in_token_order(monkeypatch):
-    """续期候选由运行集合驱动：先取 running/dispatched，再问这些 key 谁将到期。"""
     from src.domains.runtime.engine import service as svc2
     from src.domains.runtime.engine import env_extra_security as ees
     from src.kernel.auth_sdk import auth_token as _at

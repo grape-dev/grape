@@ -1,8 +1,3 @@
-"""Issue #1084 插件市场 B1：点赞切片测试（seam：POST /api/plugins/{id}/like toggle）。
-
-覆盖：点赞 → liked=True + like_count+1；再点 → 取消点赞；插件不存在 404；
-列表/详情的 liked_by_me 联动。
-"""
 import os
 from src.kernel.id_gen import uuid7_str
 import sys
@@ -13,11 +8,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
 
-from src.api.main import app  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.main import app
+from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
 
@@ -62,14 +57,11 @@ def _insert_plugin(name, like_count=0):
 class TestPluginLike:
     def test_like_toggle_cycle(self):
         pid = _insert_plugin("plike-a")
-        # 点赞
         r = client.post(f"/api/plugins/{pid}/like", headers=_headers)
         assert r.status_code == 200, r.text
         assert r.json() == {"liked": True, "like_count": 1}
-        # 详情联动 liked_by_me
         d = client.get(f"/api/plugins/by-id/{pid}", headers=_headers).json()
         assert d["liked_by_me"] is True and d["like_count"] == 1
-        # 再点 → 取消
         r = client.post(f"/api/plugins/{pid}/like", headers=_headers)
         assert r.status_code == 200
         assert r.json() == {"liked": False, "like_count": 0}

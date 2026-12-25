@@ -1,17 +1,3 @@
-"""Issue #3648 回归守卫：台账已盖章但目标对象缺失时必须收敛，不能静默跳过。
-
-事故：分类收敛 / 技能分类列迁移经历多次 renumber，dev 三库的版本台账已被
-旧号（202611180003=`skill-intro-override-schema`、202611180004=
-`category-collapse-three-domains`）盖章。执行器只按 version 判 pending →
-本分支同号迁移被永久判「已执行」，老分类残留、skill 缺 cat_l1_id/cat_l2_id，
-而读路径又吞异常，最终表现为「分类树是旧的 + 技能列表为空」且无报错。
-
-本文件钉住四层：
-1. 撞号迁移 renumber 到未占用号（旧号不再注册）；
-2. 同号不同名且目标缺失 → 重跑幂等 fn + 后置校验通过后才改盖新名；
-3. 目标已经到位 → 不重跑；后置校验失败 → 不盖章；
-4. 分类收敛 / 技能列迁移自带后置校验；list_skills 不再吞 schema 异常。
-"""
 import sqlite3
 from pathlib import Path
 
@@ -56,7 +42,6 @@ def _ledger_name(conn, version):
     return row[0] if row else ""
 
 
-# ===== 1. renumber =====
 
 def test_issue_3648_versions_are_renumbered_and_registered():
     reg = {m.version: m for m in D._MIGRATIONS}
@@ -79,14 +64,11 @@ def test_issue_3648_versions_are_renumbered_and_registered():
     assert runtime.domains == ("runtime",)
     assert callable(runtime.post_check), "runtime 分类收敛必须带后置校验"
 
-    # 排序后必须是「先补列、后收敛」：runtime 收敛依赖 cat_l1_id 已存在
     assert NEW_SKILL_COLUMNS < NEW_CATEGORY_RUNTIME
 
 
-# ===== 2. 台账 applied 但目标缺失：旧逻辑跳过（红），新逻辑重跑（绿） =====
 
 def test_ledger_applied_target_missing_skips_without_postcheck(tmp_path):
-    """还原旧语义：同号不同名且无后置校验 → fn 不执行（这是本 Issue 的红）。"""
     conn = _fresh_sqlite(tmp_path)
     _stale_stamp(conn, "202611180003", "skill-intro-override-schema")
     conn.execute("CREATE TABLE demo_probe (id INTEGER)")
@@ -103,7 +85,6 @@ def test_ledger_applied_target_missing_skips_without_postcheck(tmp_path):
 
 
 def test_ledger_applied_target_missing_reconciles_with_postcheck(tmp_path, caplog):
-    """新语义：台账旧名已盖章但目标缺失 → 重跑 fn，后置校验通过后改盖新名。"""
     conn = _fresh_sqlite(tmp_path)
     _stale_stamp(conn, "202611180003", "skill-intro-override-schema")
     conn.execute("CREATE TABLE demo_probe (id INTEGER)")
@@ -136,7 +117,6 @@ def test_ledger_applied_target_missing_reconciles_with_postcheck(tmp_path, caplo
 
 
 def test_ledger_applied_target_present_does_not_rerun(tmp_path):
-    """目标已经到位：只校验、不重跑（避免每次启动重复 ALTER）。"""
     conn = _fresh_sqlite(tmp_path)
     _stale_stamp(conn, "202611180003", "skill-intro-override-schema")
     conn.execute("CREATE TABLE demo_probe (id INTEGER, cat_l1_id INTEGER DEFAULT 0)")
@@ -160,7 +140,6 @@ def test_ledger_applied_target_present_does_not_rerun(tmp_path):
 
 
 def test_postcheck_failure_does_not_stamp(tmp_path, caplog):
-    """后置校验仍失败 → ERROR 且不盖章（下次启动继续重试）。"""
     conn = _fresh_sqlite(tmp_path)
     _stale_stamp(conn, "202611180003", "skill-intro-override-schema")
     conn.execute("CREATE TABLE demo_probe (id INTEGER)")
@@ -184,7 +163,6 @@ def test_postcheck_failure_does_not_stamp(tmp_path, caplog):
         conn.close()
 
 
-# ===== 3. 两个收敛迁移自带后置校验 =====
 
 def test_category_collapse_postcheck_requires_three_active_l1(tmp_path):
     from src.domains.mgmt.migrations.category_collapse_dict import (
@@ -226,7 +204,6 @@ def test_skill_columns_postcheck_detects_missing(tmp_path):
 
 
 def test_skill_collapse_postcheck_flags_missing_columns(tmp_path):
-    """runtime 收敛后置校验分支 1：skill 缺分类列 → RuntimeError（不盖章）。"""
     from src.domains.runtime.migrations.skill_category_collapse import (
         verify_skill_category_collapse,
     )
@@ -240,8 +217,6 @@ def test_skill_collapse_postcheck_flags_missing_columns(tmp_path):
 
 
 def test_skill_collapse_postcheck_flags_stale_l1_rows(tmp_path):
-    """runtime 收敛后置校验分支 2：仍有行挂非保留一级 → RuntimeError；
-    收敛（重挂 1010）后校验通过。"""
     from src.domains.runtime.migrations.skill_category_collapse import (
         verify_skill_category_collapse,
     )
@@ -257,11 +232,10 @@ def test_skill_collapse_postcheck_flags_stale_l1_rows(tmp_path):
         verify_skill_category_collapse(conn=conn)
     conn.execute("UPDATE skill SET cat_l1_id=1010 WHERE cat_l1_id=2001")
     conn.commit()
-    verify_skill_category_collapse(conn=conn)  # 收敛后不再抛
+    verify_skill_category_collapse(conn=conn)
     conn.close()
 
 
-# ===== 4. list_skills 不再吞 schema 异常 =====
 
 def test_list_skills_propagates_schema_error(monkeypatch, caplog):
     from src.domains.mgmt.routes import skills as skills_route
@@ -278,14 +252,12 @@ def test_list_skills_propagates_schema_error(monkeypatch, caplog):
                for r in caplog.records), "list_skills 未落 ERROR 日志"
 
 
-# ===== 5. 前端分类缓存必须在进入视图时刷新 =====
 
 def test_skills_view_does_not_serve_session_cache_forever():
     src = (REPO / "src/api/frontend/app/src/views/SkillsView.vue").read_text(encoding="utf-8")
     assert "if (categories.value.length) return" not in src, \
         "loadCategories 的会话级缓存未失效，管理员更新分类后仍显示旧结构"
 
-# ===== 6. 启动期总校验（列在 + 仅 3 个活跃一级） =====
 
 def test_verify_migration_targets_flags_missing_skill_columns(tmp_path):
     conn = sqlite3.connect(str(tmp_path / "runtime.db"))
@@ -315,7 +287,6 @@ def test_verify_migration_targets_flags_extra_active_l1(tmp_path):
 
 
 def test_verify_migration_targets_flags_missing_target_tables(tmp_path):
-    """QA：目标表整张缺失不能被 _table_present 包裹后静默 log.info 通过。"""
     conn = sqlite3.connect(str(tmp_path / "empty.db"))
     conn.execute("CREATE TABLE unrelated (id INTEGER)")
     conn.commit()
@@ -326,7 +297,6 @@ def test_verify_migration_targets_flags_missing_target_tables(tmp_path):
     assert any("skill 表不存在" in f for f in failures), failures
     with pytest.raises(RuntimeError):
         D.verify_migration_targets(conn=conn, domain="runtime", raise_on_fail=True)
-    # 三处目标都到位且达标 → 通过（organization 是 202611230012 的补列目标）
     conn.execute(
         "CREATE TABLE grape_t_category_dict (id INTEGER PRIMARY KEY, level INTEGER, "
         "is_active INTEGER)")
@@ -345,22 +315,17 @@ def test_verify_migration_targets_flags_missing_target_tables(tmp_path):
     conn.close()
 
 
-# ===== 7. 契约常量单一真源守卫（QA C-1：三份真源漂移） =====
 
 def test_keep_l1_ids_and_column_lists_have_single_source():
-    """[1001,1002,1010] / 分类列清单不得在多个模块各自定义（防三处漂移）。"""
     import src.kernel.category as kcat
     from src.domains.mgmt.migrations import category_collapse_dict as m
     from src.domains.runtime.migrations import skill_category_collapse as r
     from src.domains.runtime.migrations import skill_detail_tables as s
 
-    # KEEP_L1_IDS：mgmt / runtime 两侧必须引用 kernel 同一对象
     assert m.KEEP_L1_IDS is kcat.KEEP_L1_IDS
     assert r.KEEP_L1_IDS is kcat.KEEP_L1_IDS
     assert list(kcat.KEEP_L1_IDS) == [1001, 1002, 1010]
 
-    # api 层启动校验必须委托属主域的校验函数，不再复制域内 SQL / id 字面量
-    # （字面量检查剥离 docstring：说明文字里的 1001/1002/1010 不算裸写）
     import inspect
     src_text = inspect.getsource(D.verify_migration_targets)
     body_text = src_text.replace(D.verify_migration_targets.__doc__ or "", "")

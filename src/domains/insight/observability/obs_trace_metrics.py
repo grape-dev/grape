@@ -1,14 +1,3 @@
-"""追踪回填的锁耗时与回填行数指标。
-
-回填由启动批次与后台循环承担（请求线程不再扫表写回）；这里暴露两件事：
-- ``grape_obs_trace_lock_hold_seconds{op}``：trace 相关锁段持锁时长，op 为
-  timeline / stamp_batch / manual_stamp；看门狗上限是 5s，告警阈值 2.5s；
-- ``grape_obs_trace_stamp_rows_total{trigger,outcome}``：每次回填尝试的行数与成败，
-  trigger 为 startup / background / manual。
-
-worker 包没有 prometheus_client 时退化为 no-op 桩（从 observability 取用），
-未 install 前记录函数同样是 no-op。
-"""
 from __future__ import annotations
 
 try:
@@ -30,7 +19,6 @@ _stamp_counter = None
 
 
 def install(registry) -> None:
-    """把两个指标注册进指定 registry（observability.__init__ 调用，幂等）。"""
     global _lock_hist, _stamp_counter
     if _lock_hist is not None:
         return
@@ -50,7 +38,6 @@ def install(registry) -> None:
 
 
 def observe_lock_hold(op: str, seconds: float) -> None:
-    """记录一次锁段持有时长；op 不在枚举内归 other 防高基数。"""
     if _lock_hist is None:
         return
     try:
@@ -63,7 +50,6 @@ def observe_lock_hold(op: str, seconds: float) -> None:
 
 
 def record_stamp_rows(trigger: str, outcome: str, rows: int = 0) -> None:
-    """记录一次回填尝试：成功按实际行数累加，失败也计数（outcome=failed）。"""
     if _stamp_counter is None:
         return
     try:

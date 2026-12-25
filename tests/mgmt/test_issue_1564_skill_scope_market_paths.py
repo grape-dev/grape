@@ -1,18 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #1564：场景市场（模板）保存/应用路径的技能 scope 校验 + 存量体检。
-
-回归背景（user feedback #2601）：A2A 派发应在流水线保存时校验技能作用域。
-Issue #657 已覆盖 repo 场景 create/update/apply 的保存期校验，但市场模板
-（scene_market）的保存与应用路径未校验，用户可通过模板应用绕过拦截，
-冲突仍在派发期才暴露；同时 400 缺结构化 violations[]，前端无法按节点标红，
-存量场景缺一次性只读体检。
-
-本文件覆盖：
-  R1 market create/update 强制拒绝 user scope（含创建者本人）；
-  R2 market apply 以应用者身份复核（user scope 一律 400，含本人）；
-  R3 400 一次性返回全部冲突节点 violations[]；
-  R5 GET /scenes/skill-scope-audit 只读体检与汇总计数。
-"""
 import json
 import os
 import sys
@@ -23,15 +8,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-import pytest  # noqa: E402
-from fastapi import HTTPException  # noqa: E402
+import pytest
+from fastapi import HTTPException
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache
 
 
 def _mk_skill_row(scope="user", owner="", sname="", agent_type="issue"):
-    """直接插 skill 表行（绕开 create_skill 的目录副作用）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -91,10 +75,8 @@ def _cleanup_repo(repo_key, scene_id=None):
 
 
 class TestMarketSaveScope:
-    """R1：市场模板 create/update 强制拒绝 user scope（含创建者本人）。"""
 
     def test_create_market_rejects_own_user_scope(self):
-        """创建者本人引用的 user 技能同样被拒绝（模板全仓共享）。"""
         from src.domains.mgmt.routes.scenes import (create_market_scene,
                                            CreateMarketSceneRequest)
         owner, repo = _unique_owner(), _unique_suffix()
@@ -123,7 +105,6 @@ class TestMarketSaveScope:
             _delete_skill(sname)
 
     def test_create_market_accepts_repo_scope(self):
-        """repo 级技能不触发拦截，模板正常创建。"""
         from src.domains.mgmt.routes.scenes import (create_market_scene,
                                            CreateMarketSceneRequest)
         owner, repo = _unique_owner(), _unique_suffix()
@@ -145,7 +126,6 @@ class TestMarketSaveScope:
             _delete_skill(sname)
 
     def test_update_market_rejects_user_scope_using_market_repo_key(self):
-        """update 无 repo 入参，repo_key 取市场行自身归属，user scope 一律拒绝。"""
         from src.domains.mgmt.routes.scenes import (update_market_scene,
                                            UpdateMarketSceneRequest)
         owner, repo = _unique_owner(), _unique_suffix()
@@ -174,7 +154,6 @@ class TestMarketSaveScope:
             _delete_skill(sname)
 
     def test_market_violations_return_all_conflicting_nodes(self):
-        """R3：一次返回全部冲突节点，而非命中即抛。"""
         from src.domains.mgmt.routes.scenes import (create_market_scene,
                                            CreateMarketSceneRequest)
         owner, repo = _unique_owner(), _unique_suffix()
@@ -213,7 +192,6 @@ class TestMarketSaveScope:
 
 
 class TestMarketApplyScope:
-    """R2：Issue #4041 起，市场应用把 user 档技能剥离为 skill_pending，不再 400。"""
 
     def _node_row(self, repo_key, scene_id):
         with db_lock:
@@ -251,7 +229,6 @@ class TestMarketApplyScope:
             _delete_skill(sname)
 
     def test_apply_market_strips_applicant_own_user_skill(self):
-        """应用者本人的 user 技能同样剥离（个人资产不随模板跨仓携带）。"""
         from src.domains.mgmt.routes.scenes import apply_market_scene
         owner, repo = _unique_owner(), _unique_suffix()
         repo_key = f"gitcode:{owner}/{repo}"
@@ -278,7 +255,6 @@ class TestMarketApplyScope:
 
 
 class TestSkillScopeAudit:
-    """R5：存量场景只读体检接口。"""
 
     def test_audit_lists_conflicts_and_is_read_only(self):
         from src.domains.mgmt.routes.scenes import audit_scene_skill_scope
@@ -316,7 +292,6 @@ class TestSkillScopeAudit:
             assert v["expected_scope"] == "repo"
             assert result["note"]
 
-            # 只读：nodes_json 未被改写
             with db_lock:
                 after = db.cursor().execute(
                     "SELECT nodes_json FROM devops_pipeline_scene "
@@ -354,10 +329,8 @@ class TestSkillScopeAudit:
 
 
 class TestAuditRouteAndFallback:
-    """R5 路由顺序守卫 + audit 兜底仅针对缺列（QA 判断项）。"""
 
     def test_audit_route_registered_before_scene_id_route(self):
-        """只读体检为固定路径，必须注册在 /{scene_id} 之前，否则被路径吞掉。"""
         import inspect
         from src.domains.mgmt.routes import scenes
         src = inspect.getsource(scenes)
@@ -366,7 +339,6 @@ class TestAuditRouteAndFallback:
         assert i_audit < i_detail, "skill-scope-audit 路由应在 /{scene_id} 之前注册"
 
     def test_audit_falls_back_only_on_missing_display_name_column(self, monkeypatch):
-        """缺 display_name 列时定向兜底，正常返回体检结果。"""
         import sqlite3
         import src.kernel.session_manager as sm
 
@@ -393,7 +365,6 @@ class TestAuditRouteAndFallback:
         assert result["total_conflicts"] == 0
 
     def test_audit_propagates_unrelated_db_error(self, monkeypatch):
-        """非缺列 DB 异常不得被吞成空/部分结果，应照常上抛。"""
         import src.kernel.session_manager as sm
 
         class _FakeCursor:

@@ -1,10 +1,3 @@
-"""Issue #3823: 熔断结构化告警必须携带离线时长（task id / 引擎 id / 离线时长）。
-
-背景：#3800 的熔断告警已含 `task` / `engine_ids` / `consecutive_failures`，
-但 #3823 的验收要求告警同时给出**离线时长**，值守才能据此判断引擎掉了多久。
-本用例锁定 `_alert_task_failure` 的结构化日志行与订阅者摘要两个出口；
-悬空绑定（`BINDING_STALE`）没有可度量的在线时长，须显式输出「未知」而非 0s。
-"""
 import json
 import os
 import sys
@@ -49,7 +42,6 @@ def test_alert_carries_task_engine_and_offline_duration(monkeypatch):
 
 
 def test_binding_stale_alert_reports_unknown_duration(monkeypatch):
-    """悬空绑定首派无在线时长：输出「未知」，不得让值守读成「刚掉线」（0s）。"""
     task = {"id": 83, "engine_runtime_uids": json.dumps(["ghost-uid"])}
     alerts, logs = _capture_alert(monkeypatch)
 

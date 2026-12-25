@@ -1,18 +1,3 @@
-"""skill_sync 调度器幂等 + 外层锁续期重抢（回归）。
-
-两个症状同源，都出在「同一进程里跑了不止一个 skill-sync 调度器」：
-
-1. `start_skill_sync_scheduler()` 被三个入口调用（`src/api/main.py`、
-   `src/api/server_tasks.py`、`src/api/grape_server.py`），而它此前每次调用都新建一个
-   asyncio 任务。同进程两个 worker 共用模块级的锁 holder，A 的 release 会按 holder
-   删掉 B 刚拿到的锁行。
-2. 于是 B 在下一轮续期必然失败，日志每轮一条
-   `outer lock lost before scene step`，并且场景同步步骤被跳过——场上其实只有一个
-   存活进程。
-
-这里锁住三件事：重复 start 只起一个任务；续期成功不碰 acquire；续期失败但可重新抢到时
-继续本轮（只 WARNING）；两边都失败才 ERROR 返回 False。
-"""
 import asyncio
 import logging
 import sys
@@ -55,7 +40,6 @@ def test_start_scheduler_is_idempotent(monkeypatch):
 
 
 def _install_lock_stub(monkeypatch, renew_ok, acquire_ok):
-    """替换 src.kernel.lock，记录调用次数（helper 在函数内 import，故走 sys.modules）。"""
     calls = {"renew": 0, "acquire": 0}
 
     def _renew(key, ttl):
@@ -99,7 +83,6 @@ def test_outer_lock_lost_when_taken_over(monkeypatch, caplog):
 
 
 def test_outer_lock_error_is_logged_as_error(monkeypatch, caplog):
-    """锁服务异常（renew/acquire 抛异常）→ ERROR 并跳过本轮。"""
     stub = types.ModuleType("src.kernel.lock")
 
     def _raise(key, ttl):

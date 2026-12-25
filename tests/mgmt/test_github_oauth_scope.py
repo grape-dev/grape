@@ -1,16 +1,3 @@
-# -*- coding: utf-8 -*-
-"""GitHub OAuth scope contract: repo (list/read private repos) + workflow (push .github/workflows).
-
-实测（grapedev-test / gt-load-1304 私仓案例）：
-scope 只有 read:user user:email 时，GitHub 对 /user/repos 返回空、
-对私仓按 404 处理（不泄露存在性）——登录建号正常，但仓库页永远为空，
-用户表现为「登录了却一个仓库都看不到」。
-
-Missing workflow (Issue #4301): any push containing .github/workflows/*.yml is refused
-(refusing to allow ... without workflow scope), and the Coding Agent can only park workflows
-under ci/ for manual hand-in. The 2026-11-25 owner decision added workflow/admin:repo_hook back
-to the login channel; this case pins that decision against the next minimal-scope sweep.
-"""
 import json
 from pathlib import Path
 
@@ -47,5 +34,3 @@ def test_github_scope_includes_repo_hook_admin(path):
         f"{path}: github OAuth scope 缺 admin:repo_hook → webhook 建/改失败。"
         f"当前 scope={scope!r}")
 
-# Note: offline_access is not pinned as "must be absent" - it only enables refresh-token issuance,
-# unrelated to repo writes; add it if a future decision enables expiring tokens + refresh.

@@ -1,9 +1,3 @@
-"""plugin_runner 加载插件 manifest（plugin.json）并做路由决策。
-
-仅消费 #1079 plugin.schema.json 已声明的字段（路由所需）；
-加载期做结构校验（transport/compat/auth/引用一致性），
-坏结构显式 ManifestError，不允许运行时 KeyError 绕过审计或门禁静默放行。
-"""
 import json
 from pathlib import Path
 
@@ -16,7 +10,6 @@ SUPPORTED_INJECTS = ("env", "query", "header", "argv")
 
 
 class Manifest:
-    """plugin.json 的运行时视图（只读）。"""
 
     def __init__(self, data: dict, *, validate: bool = True):
         self.data = data
@@ -25,7 +18,6 @@ class Manifest:
 
     @classmethod
     def load(cls, source) -> "Manifest":
-        """source 为 manifest dict 或 plugin.json 路径。"""
         if isinstance(source, dict):
             return cls(source)
         path = Path(source)
@@ -39,7 +31,6 @@ class Manifest:
         except json.JSONDecodeError as e:
             raise ManifestError(f"plugin.json 非法 JSON: {path}: {e}") from e
 
-    # ---- 结构校验 --------------------------------------------------------
     def validate(self) -> None:
         if not isinstance(self.data.get("name"), str) or not self.data.get("name"):
             raise ManifestError("manifest 缺少 name")
@@ -75,13 +66,6 @@ class Manifest:
             self._validate_auth(aid, a.get("auth"))
 
     def _validate_script_adapter(self, adapter_id: str, adapter: dict) -> None:
-        """script 型声明校验：脚本路径白名单 + 产物交付端点（url）必填。
-
-        - script：插件目录内相对路径（禁绝对路径/穿越/盘符/反斜杠），
-          白名单在加载期与运行时双重把关（script 是子进程执行入口）；
-        - url：脚本产物的交付端点（须 https，schema 层把关）；
-        - via：产物交付的传输通道（当前仅 http）。
-        """
         script = adapter.get("script")
         if not script:
             raise ManifestError(
@@ -141,7 +125,6 @@ class Manifest:
             self._validate_channels(c, adapter_ids)
 
     def _validate_channels(self, command, adapter_ids) -> None:
-        """commands[].channels 优先级声明校验（可选；未声明时 adapters 列表即通道序）。"""
         channels = command.get("channels")
         if channels is None:
             return
@@ -185,7 +168,6 @@ class Manifest:
                     f"credentials.{name}.inject={inject!r} 与 adapter 声明 {sorted(uses)} 漂移"
                 )
 
-    # ---- 查询 / 路由 ------------------------------------------------------
     @property
     def name(self) -> str:
         return self.data["name"]
@@ -207,7 +189,6 @@ class Manifest:
         return bool(spec.get("required", False))
 
     def resolve_route(self, command_name: str, adapter_id: str | None = None) -> tuple[dict, dict]:
-        """command -> (command 定义, adapter 定义)。不做引擎门禁（由 Runner 做，错误信息带引擎）。"""
         cmd = self.command(command_name)
         if cmd is None:
             raise UnknownCommand(f"命令未在 manifest.commands 声明: {command_name}")
@@ -218,14 +199,6 @@ class Manifest:
         return cmd, ad
 
     def resolve_channels(self, command_name: str, adapter_id: str | None = None) -> tuple[dict, list]:
-        """command -> (command 定义, 按优先级降序的通道列表)（failover 通道序，#1311）。
-
-        - 显式 adapter_id：单通道直选（不参与动态回落）；
-        - 声明 channels：按 channels 顺序（优先级降序）；
-        - 未声明 channels：沿用旧 adapters 列表顺序（旧单 adapter 写法等价单通道，
-          向后兼容，零行为变化）。
-        不做引擎门禁（由 Runner 做，错误信息带引擎）。
-        """
         cmd = self.command(command_name)
         if cmd is None:
             raise UnknownCommand(f"命令未在 manifest.commands 声明: {command_name}")

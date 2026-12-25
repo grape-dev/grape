@@ -1,11 +1,3 @@
-"""Issue #3855 技能显示名称独立化：后端校验 / 编辑 / 重新上传保留测试。
-
-覆盖：
-- 名称必填、去首尾空格、≤60 Unicode 码点（汉字/emoji）；
-- 同 scope 重名（空格/大小写变体）阻断、跨 scope 同名放行、自身排除；
-- PATCH 免传包编辑 display_name（官方仅放开名称、其余元信息仍 403）；
-- 重新上传/同步保留已录入名称，存量空名回填源名称（不清洗）。
-"""
 import asyncio
 import io
 import os
@@ -129,7 +121,6 @@ def _display(sdb, sid):
         "SELECT display_name FROM skill WHERE id=?", (sid,)).fetchone()[0]
 
 
-# ===== 必填 / 长度 / Unicode 计数 =====
 
 def test_validate_trims_and_accepts_twenty_chars():
     assert skills_route._validate_skill_display_name(
@@ -159,7 +150,6 @@ def test_validate_counts_emoji_as_one():
     assert getattr(ei.value, "status_code", 0) == 400
 
 
-# ===== 同 scope 重名 / 跨 scope 同名 =====
 
 def test_duplicate_same_scope_case_and_space_insensitive(sdb):
     _seed(sdb, name="dup-a", display_name="Alpha Team")
@@ -178,7 +168,6 @@ def test_cross_scope_same_name_allowed(sdb):
 
 
 def test_internal_spaces_are_significant(sdb):
-    # 需求口径：仅去首尾空格 + 大小写不敏感，内部空格不折叠。
     _seed(sdb, name="inner-space", display_name="a b")
     assert skills_route._validate_skill_display_name(
         "ab", scope="user", owner_id="7") == "ab"
@@ -190,7 +179,6 @@ def test_duplicate_excludes_self(sdb):
         "self name", scope="user", owner_id="7", exclude_id=sid) == "self name"
 
 
-# ===== PATCH 编辑 =====
 
 def test_patch_updates_display_name_and_returns_it(sdb):
     sid = _seed(sdb, display_name="Old Name")
@@ -217,7 +205,6 @@ def test_patch_boundary_and_unicode(sdb):
 
 
 def test_patch_official_allows_display_name_only(sdb, monkeypatch):
-    # 官方改名仅管理员：显式打 is_admin 标记，绕开真实 admin_accounts 依赖。
     monkeypatch.setattr(skills_route, "_is_official_skill_admin", lambda user: True)
     sid = _seed(sdb, name="official-skill", scope="official", owner="",
                 display_name="官方旧名", agent_type="official")
@@ -225,7 +212,6 @@ def test_patch_official_allows_display_name_only(sdb, monkeypatch):
     assert r["display_name"] == "官方新名"
     assert _display(sdb, sid) == "官方新名"
 
-    # 官方其余元信息维持 403
     with pytest.raises(Exception) as ei:
         _patch(sid, {"summary": "官方不能改摘要"}, user_id="7")
     assert getattr(ei.value, "status_code", 0) == 403
@@ -235,7 +221,6 @@ def test_patch_official_allows_display_name_only(sdb, monkeypatch):
 
 
 def test_patch_official_requires_admin(sdb):
-    # 不 monkeypatch 鉴权：普通用户身份（无 token_type=admin）必须被真实规则拒绝。
     sid = _seed(sdb, name="official-no-admin", scope="official", owner="",
                 display_name="官方旧名", agent_type="official")
     with pytest.raises(Exception) as ei:
@@ -245,7 +230,6 @@ def test_patch_official_requires_admin(sdb):
 
 
 def test_is_official_skill_admin_rejects_username_only_and_user_token():
-    # 仅凭同名 username 或普通 user token 不得取得官方改名权（不查库也应直接 False）。
     assert skills_route._is_official_skill_admin({"id": "7", "username": "admin",
                                                   "auth_type": "jwt"}) is False
     assert skills_route._is_official_skill_admin({"id": "7", "username": "admin",
@@ -253,7 +237,6 @@ def test_is_official_skill_admin_rejects_username_only_and_user_token():
 
 
 def test_official_duplicate_ignores_owner_id_variant(sdb):
-    # 官方行 owner_id 历史并存 '' 与 0，重名取数必须 scope-only。
     _seed(sdb, name="official-owner-empty", scope="official", owner="",
           display_name="官方同名")
     _seed(sdb, name="official-owner-zero", scope="official", owner="0",
@@ -271,7 +254,6 @@ def test_patch_cross_scope_same_name_allowed(sdb):
     assert r["display_name"] == "同名"
 
 
-# ===== 重新上传 / 同步保留名称 =====
 
 def test_upsert_default_preserves_existing_display_name(sdb):
     from src.domains.mgmt.user.db import upsert_skill_obs
@@ -281,12 +263,10 @@ def test_upsert_default_preserves_existing_display_name(sdb):
         "UPDATE skill SET display_name='用户命名' WHERE id=?", (sid,))
     sdb["conn"].commit()
 
-    # 未显式传名称（重新上传/同步路径）→ 保留
     assert upsert_skill_obs(
         "user", "7", "preserve-skill", "coding", "d", "key", "7", 0, "h2") == sid
     assert _display(sdb, sid) == "用户命名"
 
-    # 显式传入（新增/编辑录入）→ 覆盖
     assert upsert_skill_obs(
         "user", "7", "preserve-skill", "coding", "d", "key", "7", 0, "h3",
         display_name="  新名称  ") == sid
@@ -311,7 +291,6 @@ def test_upsert_backfills_source_name_for_legacy_empty_row(sdb):
 
 
 def test_upsert_preserves_legacy_padded_display_name_verbatim(sdb):
-    # 存量非空名称不清洗：历史 " Name " 不得被 strip 静默改写。
     from src.domains.mgmt.user.db import upsert_skill_obs
     sid = _seed(sdb, name="legacy-padded", display_name=" Name ")
     assert upsert_skill_obs(
@@ -362,7 +341,6 @@ def test_update_route_preserves_display_name(sdb, monkeypatch):
     assert _display(sdb, sid) == "保留名"
 
 
-# ===== 上传入口 =====
 
 def test_upload_requires_non_empty_display_name(sdb, monkeypatch):
     import src.domains.runtime.public as rt
@@ -417,7 +395,6 @@ def test_upload_persists_display_name(sdb, monkeypatch):
 
 
 def test_convert_preserves_source_display_name(sdb, monkeypatch):
-    # Issue #3855：复制/转换到新 scope 时保留源自定义名称，不再回退 skill_name。
     sid = _seed(sdb, name="convert-skill", display_name="自定义名",
                 file_path="obs/src.zip")
     storage = _MemStorage()
@@ -447,7 +424,6 @@ def test_convert_preserves_source_display_name(sdb, monkeypatch):
 
 
 def test_convert_clamps_overlong_legacy_source_name(sdb, monkeypatch):
-    # 存量源名称可超过 60 字：convert 回退时不得把超长名称写进新行 display_name。
     long_name = "存量超长技能名称" * 10
     assert len(long_name) > skills_route.SKILL_DISPLAY_NAME_MAX
     _seed(sdb, name=long_name, display_name="", file_path="obs/long.zip")
@@ -480,8 +456,6 @@ def test_convert_clamps_overlong_legacy_source_name(sdb, monkeypatch):
 
 
 def test_converted_display_name_exhausts_suffix_enumeration(monkeypatch):
-    # Issue #3855：去重后缀 ~2..~999 全部重名（枚举耗尽）时必须 409 失败，
-    # 不得静默返回一个已知与目标 scope 冲突的名称。
     monkeypatch.setattr(skills_route, "_skill_display_name_conflict",
                         lambda *a, **k: True)
     with pytest.raises(skills_route.HTTPException) as exc:
@@ -490,7 +464,6 @@ def test_converted_display_name_exhausts_suffix_enumeration(monkeypatch):
     assert "名称已存在" in str(exc.value.detail)
 
 
-# ===== 官方 30 分钟同步保留已录入名称 =====
 
 def _sync_official(monkeypatch, sdb, data):
     import threading as _threading
@@ -526,7 +499,6 @@ def test_official_sync_backfills_source_name_when_empty(sdb, monkeypatch):
 
 
 def test_official_sync_preserves_legacy_padded_display_name_verbatim(sdb, monkeypatch):
-    # 存量非空名称不清洗：30 分钟同步不得把 " Name " strip 成 "Name"。
     sid = _seed(sdb, name="official-padded-sync", scope="official", owner="",
                 display_name=" Name ", description="旧概述", agent_type="official")
     _sync_official(monkeypatch, sdb, {
@@ -535,7 +507,6 @@ def test_official_sync_preserves_legacy_padded_display_name_verbatim(sdb, monkey
     assert _display(sdb, sid) == " Name "
 
 
-# ===== 存量回退展示（display_name 为空 → 源名称） =====
 
 def test_legacy_empty_display_name_falls_back_to_source_name(sdb):
     sid = _seed(sdb, name="legacy-skill", display_name="")

@@ -1,15 +1,3 @@
-"""#2790 回归：会话 token 签发失败/派发上下文缺失必须留可诊断痕迹，不得静默降级。
-
-旧行为：`enqueue_task` 里签发异常只 `log.warning` 后继续入队，任务日志/errors
-看不到任何线索，agent 只能盲搜 `.grape-sess-*.tok` 自救。
-
-口径（QA 复审后拆分）：
-- 签发异常 → errors(error_code=SESSION_TOKEN_ISSUE_FAILED) + log.error；
-- 根本没尝试签发（repo_key/agent_type 为空）→ errors(SESSION_TOKEN_CONTEXT_MISSING)
-  + log.warning，避免正常任务（旧事件透传空值）被误记错误；
-- 诊断条目带 message/diagnostic，events_view 不再显示裸 code，
-  friendly_failure_hint 也不会把它当成真实失败原因。
-"""
 import json
 import uuid
 from unittest.mock import patch
@@ -80,7 +68,6 @@ def test_token_issue_failure_is_recorded_in_task_errors():
 
 
 def test_missing_dispatch_context_uses_separate_code_and_warning():
-    """else 分支（根本没尝试签发）不得复用签发失败 code，也不得打 log.error。"""
     _cleanup()
     sid, rid = _seed()
     with patch("src.domains.runtime.engine.service.log.error") as err_log, \
@@ -99,7 +86,6 @@ def test_missing_dispatch_context_uses_separate_code_and_warning():
 
 
 def test_token_diag_has_message_and_events_view_shows_it():
-    """T3：新 error_code 必须带 message，否则 events_view 显示裸 code。"""
     from src.domains.insight.observability.events_view import _err_text
     entry = _token_diag_entry(SESSION_TOKEN_ISSUE_FAILED, "signer boom")
     assert entry.get("diagnostic") is True
@@ -108,7 +94,6 @@ def test_token_diag_has_message_and_events_view_shows_it():
 
 
 def test_shared_helper_appends_diagnostic_to_existing_task_row():
-    """direct/event_pipeline 两路复用同一 helper，签发失败要落到既有任务行。"""
     _cleanup()
     sid, rid = _seed()
     tid = enqueue_task(
@@ -127,7 +112,6 @@ def test_shared_helper_appends_diagnostic_to_existing_task_row():
 
 
 def test_friendly_failure_hint_does_not_hijack_failure_reason():
-    """诊断在 errors 里，但真实失败原因优先（不得被 token 诊断抢占）。"""
     diag = _token_diag_entry(SESSION_TOKEN_ISSUE_FAILED, "signer boom")
     task = {
         "errors": json.dumps([diag, {"error_code": "REAL_FAIL", "reason": "db down"}],
@@ -145,7 +129,6 @@ def test_friendly_failure_hint_does_not_hijack_failure_reason():
 
 
 def test_direct_paths_use_shared_token_diagnostic_helper():
-    """静态守卫：event_pipeline / direct_executor / chat_session_env 不再各自静默 warning。"""
     import os
     root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
     targets = {

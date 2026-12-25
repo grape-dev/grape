@@ -1,12 +1,3 @@
-"""Issue #2121: user_repos 写后不失效 + 体验 host 失败静默。
-
-覆盖：
-1. invalidate_user_repos 置空 synced_at，保留缓存行与 is_join。
-2. /repos/member 默认命中缓存；refresh=1 跳过缓存强制回源并落库。
-3. 体验接口 host 失败时返回 hosted=False + host_error，不再误报成功。
-
-运行：python3 -m pytest tests/test_2121_repo_cache_invalidation.py -q
-"""
 import asyncio
 import os
 import sys
@@ -41,7 +32,6 @@ def test_invalidate_user_repos_marks_stale_and_preserves_data():
     assert repos[0]["full_name"] == "org/keep-a"
     assert repos[0]["is_join"] is True, "invalidate 不应丢失 is_join 状态"
 
-    # 再次落库后恢复新鲜
     user_db.save_user_repos(uid, repos)
     assert user_db.get_user_repos_synced_at(uid) != ""
     user_db.clear_user_repos(uid)
@@ -57,7 +47,6 @@ def _patch_member_deps(monkeypatch, cached_repos, fresh_repos, synced_at,
     with repos_route._REFRESH_GUARD:
         repos_route._REFRESH_INFLIGHT.clear()
 
-    # 缓存视图随落库更新：refresh=1 同步等待后重读缓存能看到刚回源的行（与线上一致）
     state = {"rows": list(cached_repos)}
     monkeypatch.setattr(repos_route.user_db, "get_user_repos",
                         lambda uid: list(state["rows"]))
@@ -114,8 +103,6 @@ def test_member_refresh_forces_vcs_and_persists(monkeypatch):
 
     result = repos_route.list_member_repos(USER, provider="", refresh=1)
 
-    # 已发布契约（docs/issue-2121）：refresh=1 跳过缓存同步回源并落库，
-    # 写操作（建仓/托管/解除托管）后立刻要准；默认/过期路径才是 SWR。
     assert result["_cached"] is False, "refresh=1 必须同步回源并返回最新列表"
     assert result["_refresh_requested"] is True
     assert [r["full_name"] for r in result["repos"]] == ["org/cached", "org/new"]
@@ -165,7 +152,6 @@ def test_experience_reports_host_failure(monkeypatch):
 
 
 def test_experience_host_error_extracts_dict_message(monkeypatch):
-    """host_repo 抛 dict detail 时只回传 message，不把原始字典透给用户。"""
     from fastapi import HTTPException
     from src.domains.mgmt.routes import scenes as scenes_route
     from src.domains.mgmt.routes import repos as repos_route
@@ -222,7 +208,6 @@ def test_experience_host_error_extracts_dict_message(monkeypatch):
 
 
 def test_experience_avoids_duplicate_host_warning_prefix(monkeypatch):
-    """create_from_template 的 host_warning 已含前缀时不再二次包装。"""
     from src.domains.mgmt.routes import scenes as scenes_route
     from src.domains.mgmt.routes import templates as templates_route
     from src.domains.mgmt.user import db as user_db
@@ -269,7 +254,6 @@ def test_experience_avoids_duplicate_host_warning_prefix(monkeypatch):
 
 @pytest.mark.parametrize("existing_webhook", [None, 7777])
 def test_host_repo_github_success_invalidates_cache(monkeypatch, existing_webhook):
-    """GitHub 两个成功返回（复用/新建 webhook）都必须失效 user_repos 缓存。"""
     from src.domains.mgmt.routes import repos as repos_route
     from src.domains.mgmt.user import db as user_db
     from src.domains.mgmt.user import repo_manager
@@ -317,7 +301,6 @@ def test_host_repo_github_success_invalidates_cache(monkeypatch, existing_webhoo
 
 
 def test_remove_managed_repo_resets_join_and_refreshes_list(monkeypatch):
-    """解除托管：复位 is_join、失效缓存，刷新后仓库回到未托管列表。"""
     from src.domains.mgmt.routes import repos as repos_route
     from src.domains.mgmt.user import db as user_db
     from src.domains.mgmt.user import repo_manager
@@ -361,7 +344,6 @@ def test_remove_managed_repo_resets_join_and_refreshes_list(monkeypatch):
         calls = _patch_member_deps(monkeypatch, cached, fresh, "",
                                    providers=("github",))
         member = repos_route.list_member_repos(USER, provider="", refresh=0)
-        # Issue #3356: 缓存失效先返回旧缓存（stale-while-revalidate），后台刷新
         assert member["_cached"] is True
         assert member["_stale"] is True
         target = next(r for r in member["repos"] if r["repo_key"] == repo_key)

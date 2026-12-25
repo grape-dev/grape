@@ -1,10 +1,3 @@
-"""内部端点契约快照守卫（方案 §6.3）。
-
-内部端点不进对外 `/openapi.json`（include_in_schema=False），因此单独用
-`docs/weekly-11/internal-contract.json` 做契约快照：
-  · 快照必须与当前 router 一致（漂移即红）；
-  · 每个端点必须有 `operation_id`，且满足 `<domain>_<resource>_<action>`。
-"""
 from __future__ import annotations
 
 import importlib.util

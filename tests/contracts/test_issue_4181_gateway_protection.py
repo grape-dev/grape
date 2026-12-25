@@ -1,18 +1,3 @@
-"""Issue #4181：公网入口网关通用防护——per-IP 限流 + 扫描特征直拦 + 4xx 降噪 + 封禁模板。
-
-事故（2026-11-24 10:59:54–11:00:31 CST，37 秒）：单 IP 203.0.113.44 打 1,334 次请求
-（≈35 req/s、1,181 条不同路径、1,291 个 404、0 次被拦），全部落到 mgmt/event/worker；
-其中 1,291 条探测 404 占该小时网关 404 的 55%，把「网关 404」指标打成噪声。
-
-seam（配置契约，三条都能失效即红）：
-1) **模板一致性 + 上下文位置**：四份可部署网关配置的扫描特征 map / limit_req_zone 必须
-   在 http 上下文（首个 server 之前，放进 server 会被 nginx 拒绝），且四份的 map 完全一致
-   （同一 server 逻辑的四种部署形态，漏改一份 = 该形态裸奔）。
-2) **正则真的拦得住**：把 map 里的正则当正则求值——本次事故的探测样本必须命中，业务路径
-   （/api/*、/static/*、/openapi.json、/health 等）必须一个都不命中（过宽 = 误拦用户）。
-3) **真实 nginx**：系统有 nginx 时（缺失则 skip）→ 模板过 `nginx -t`；再用真实进程验证
-   「扫描路径 444 且只落 scanner.log」「正常路径透传」「同 IP 突发超限 429」。
-"""
 import os
 import re
 import shutil
@@ -28,16 +13,13 @@ from nginx_map import gateway_prefixes, map_block, map_value
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 TEMPLATES = [
-    "deploy/nginx-grape.conf",              # 三进程（已废弃布局，仍在用，需同步）
-    "deploy/nginx-grape-cluster.conf",      # 四进程同机基线
-    "deploy/nginx-grape-four-process.conf",  # 四进程 + 443
-    "deploy/nginx-grape-compose.conf",      # docker compose 内网
+    "deploy/nginx-grape.conf",
+    "deploy/nginx-grape-cluster.conf",
+    "deploy/nginx-grape-four-process.conf",
+    "deploy/nginx-grape-compose.conf",
 ]
 SCANNER_LOG = "/var/log/nginx/scanner.log"
 
-# 事故 1,181 条样本里的典型形态（Issue 正文「典型样本」+ 同小时零散探测）。
-# //etc/passwd%00 不在列表内：nginx 在 URI 解析阶段就以 400 拒绝 %00（本文件末尾有专测），
-# 与网关 map 无关；/a.rar 也不在：archive 扩展名会误伤正当下载，本次不拦（已记入 PR 说明）。
 SCANNER_SAMPLES = [
     "/file:///etc/passwd",
     "/etc/passwd",
@@ -56,7 +38,6 @@ SCANNER_SAMPLES = [
     "/cgi-bin/.%2e/",
 ]
 
-# 业务路径：一个都不许命中扫描特征（误拦 = 用户直接不可用，比被扫描更严重）。
 BUSINESS_PATHS = [
     "/",
     "/index.html",
@@ -71,7 +52,7 @@ BUSINESS_PATHS = [
     "/api/issues/1/comments",
     "/api/runtime/heartbeat",
     "/api/runtime/runtimes/1/tasks/claim",
-    "/api/runtime/grape-worker.tar.gz",     # worker 安装包：.gz 故意不在拦截扩展名内
+    "/api/runtime/grape-worker.tar.gz",
     "/api/tasks/complete",
     "/api/tasks/awaiting-input",
     "/api/chat/conversations",
@@ -82,12 +63,12 @@ BUSINESS_PATHS = [
     "/api/dashboard/overview",
     "/api/obs/metrics",
     "/api/search?q=issue",
-    "/api/search?q=../etc",                 # query 里的穿越文本不是 path 特征，不得误拦
-    "/api/webhook/gitcode?url=file://x",    # 同理：file:// 仅在 path 段才是扫描特征
-    "/api/search?q=%00",                    # %00 在 query 里由 nginx 处理，不归扫描 map
+    "/api/search?q=../etc",
+    "/api/webhook/gitcode?url=file://x",
+    "/api/search?q=%00",
     "/api/latency",
     "/api/task-logs/1",
-    "/api/issue-4181/notes",                 # 路径里出现 issue 号不构成扫描特征
+    "/api/issue-4181/notes",
 ]
 
 
@@ -97,7 +78,6 @@ def _read(rel):
 
 
 def _map_patterns(conf, header):
-    """取出 map 块里的正则键（`"~*<pattern>" 1;`），转成可求值的 Python 正则。"""
     block = map_block(conf, header)
     assert block is not None, f"缺少 map 块：{header}"
     out = []
@@ -110,7 +90,6 @@ def _map_patterns(conf, header):
 
 
 def _hits(conf, sample):
-    """模拟 nginx map 求值：任一条 pattern 命中即视为被拦。"""
     for header in ("map $uri $grape_scan_path", "map $request_uri $grape_scan_raw"):
         for rx, _ in _map_patterns(conf, header):
             if rx.search(sample):
@@ -119,7 +98,6 @@ def _hits(conf, sample):
 
 
 def _alloy_blocks(conf, header):
-    """按花括号配平截取 alloy 里所有 `header { ... }` 块（同名块可能有多个）。"""
     out, idx = [], 0
     while True:
         start = conf.find(header, idx)
@@ -150,18 +128,14 @@ def _http_get(url, timeout=5):
         return resp.read().decode("utf-8", "replace")
 
 
-# --------------------------------------------------------------------------- 模板契约
 
 @pytest.mark.parametrize("rel", TEMPLATES)
 class TestTemplateContract:
     def test_maps_and_zone_live_in_http_context(self, rel):
-        """map / limit_req_zone 是 http 上下文指令：必须在首个 server 之前。"""
         conf = _read(rel)
         first_server = conf.index("server {")
         for token in ("map $uri $grape_scan_path {", "map $request_uri $grape_scan_raw {"):
             assert conf.index(token) < first_server, f"{token} 必须在 http 上下文（server 之前）"
-        # 限速 zone 键两代形态共存（four-process 用 map 键豁免 /llm-gw 前缀，
-        # 其余模板仍是 $binary_remote_addr 直键）——zone 行本体必须在 http 上下文
         zone_lines = [ln for ln in conf.splitlines()
                       if ln.strip().startswith("limit_req_zone ") and "zone=grape_perip" in ln]
         assert zone_lines, "必须有 grape_perip 限速 zone 声明"
@@ -170,27 +144,21 @@ class TestTemplateContract:
 
     def test_rate_limit_zone_and_status(self, rel):
         conf = _read(rel)
-        # 限速键两代形态（见 test_maps_and_zone_live_in_http_context）：直键或
-        # map 派生键（$grape_perip_key——/llm-gw 前缀空键免限速，见 four-process 注释）
         assert ("limit_req_zone $binary_remote_addr zone=grape_perip:10m rate=20r/s;" in conf
                 or "limit_req_zone $grape_perip_key zone=grape_perip:10m rate=20r/s;" in conf), \
             "必须有 grape_perip 限速 zone（直键或 map 派生键形态）"
         exempt_map = "map $uri $grape_perip_key"
         if exempt_map + " {" in conf:
-            # 豁免规则按 map 语义求值（书写顺序首条命中 + default 兜底）：改模式的写法
-            # 或对齐空格不该让契约失效，能失效的只有「网关前缀不再拿到空 key」本身。
             prefixes = gateway_prefixes(conf)
             assert prefixes, "map 键形态的模板必须有 LLM 网关前缀 location"
             for prefix in prefixes:
                 for uri in (prefix, prefix + "chat/completions"):
                     assert map_value(conf, exempt_map, uri) == "", \
                         f"{uri} 由 location {prefix} 转发却没拿到空 key——流式转发面会进 per-IP 限速"
-                # 豁免外沿：相邻前缀（/llm-gw-x/、/llm-gw-r-x/）不是网关转发面，必须仍限速
                 assert map_value(conf, exempt_map, prefix.rstrip("/") + "-x/") == \
                     "$binary_remote_addr", f"{prefix} 的豁免不得波及相邻前缀"
             assert map_value(conf, exempt_map, "/api/health") == "$binary_remote_addr", \
                 "map 键形态默认须回落直键（否则全站限速被豁免）"
-        # 超限对外可见、可重试；日志别占 warn 通道（事故里 warn 已被探测刷满）
         assert "limit_req_status 429;" in conf
         assert "limit_req_log_level error;" in conf
 
@@ -211,13 +179,11 @@ class TestTemplateContract:
         assert "access.log" not in block
 
     def test_server_level_if_runs_before_limit(self, rel):
-        """扫描特征在 rewrite 阶段就 444，不被 limit_req 抢先计入限速桶。"""
         conf = _read(rel)
         assert conf.index("if ($grape_scan_path)") < conf.index("limit_req zone=grape_perip")
 
 
 def test_all_templates_share_same_scanner_maps():
-    """四份形态必须同一套特征：漏改一份 = 该部署形态裸奔。"""
     ref = _read(TEMPLATES[0])
     ref_path = map_block(ref, "map $uri $grape_scan_path")
     ref_raw = map_block(ref, "map $request_uri $grape_scan_raw")
@@ -229,7 +195,6 @@ def test_all_templates_share_same_scanner_maps():
 
 @pytest.mark.parametrize("rel", TEMPLATES)
 def test_scanner_samples_are_blocked(rel):
-    """事故样本必须命中特征（正则按正则求值，不是字符串包含）。"""
     conf = _read(rel)
     missed = [s for s in SCANNER_SAMPLES if not _hits(conf, s)]
     assert not missed, f"这些事故样本没被拦：{missed}"
@@ -237,21 +202,16 @@ def test_scanner_samples_are_blocked(rel):
 
 @pytest.mark.parametrize("rel", TEMPLATES)
 def test_business_paths_are_not_blocked(rel):
-    """业务路径一个都不许命中（过宽的特征会把用户挡在门外）。"""
     conf = _read(rel)
     bad = [s for s in BUSINESS_PATHS if _hits(conf, s)]
     assert not bad, f"这些业务路径被误拦了：{bad}"
 
 
 def test_nul_byte_is_rejected_by_nginx_itself():
-    """//etc/passwd%00 不靠 map：nginx 在 URI 解析阶段回 400（真实进程测试覆盖）。"""
     conf = _read(TEMPLATES[1])
-    # %00 仍留在原始串 map 里做纵深防御（配置回退/非标准解析时生效）；
-    # 现在只匹配 path 段（^[^?]*），query 里的 %00 不误拦。
     assert '"~*^[^?]*%00" 1;' in map_block(conf, "map $request_uri $grape_scan_raw")
 
 
-# --------------------------------------------------------------------------- 真实 nginx
 
 def _nginx_bin():
     return shutil.which("nginx")
@@ -266,16 +226,6 @@ def _free_port():
 
 
 def _build_prefix(rel, port):
-    """把模板装进最小 prefix：公共片段落 conf.d，scanner.log 改到临时目录。
-
-    scanner.log 的真实路径 /var/log/nginx 在 CI/沙箱里不可写（nginx 启动即 [emerg]），
-    所以测试把它重定向到 prefix 内——测的是同一行配置的语法与行为，不是路径本身。
-    four-process 模板的 443 ssl 需要证书，测试降级为明文端口（TLS 不在本次契约范围）。
-
-    upstream peer 也重写到本用例独占的空端口：模板默认的 38081–38084 在装有本机
-    grape 栈的主机上可能有真实服务应答（如 38083 worker 对 GET 回 405），那样
-    「业务路径透传」就不再必然是 502。改成确定无监听端口，断言与环境无关。
-    """
     dead_port = _free_port()
     while dead_port == port:
         dead_port = _free_port()
@@ -294,7 +244,6 @@ def _build_prefix(rel, port):
     body = body.replace("listen 443 ssl;", f"listen {port};")
     for listen in ("listen 80;", "listen 38080;"):
         body = body.replace(listen, f"listen {port};")
-    # 只重写 upstream peer（server 127.0.0.1:3808x），listen 已在上面处理。
     body = re.sub(r"server 127\.0\.0\.1:3808\d\b", f"server 127.0.0.1:{dead_port}", body)
     for sub in ("logs", "tmp"):
         os.makedirs(os.path.join(tmp, sub), exist_ok=True)
@@ -320,8 +269,6 @@ http {{
     return tmp, conf
 
 
-# compose 模板的 upstream 是服务名（grape-server 等），nginx -t 会做 DNS 解析而必失败；
-# 语法面已由上面的文本契约覆盖，真实进程只测本机回环上游的三份。
 NGINX_TESTED = [rel for rel in TEMPLATES if not rel.endswith("compose.conf")]
 
 
@@ -341,7 +288,6 @@ def test_templates_pass_nginx_t(rel):
 
 @pytest.fixture()
 def live_gateway():
-    """真实网关进程（cluster 模板 + 无 upstream 监听 = 502 透传信号）。"""
     binary = _nginx_bin()
     if not binary:
         pytest.skip("nginx not installed")
@@ -371,7 +317,6 @@ def _connectable(port):
 
 
 def _closed_without_response(port, path):
-    """444 = 连接被直接关闭（没有任何响应字节）。"""
     sock = socket.create_connection(("127.0.0.1", port), timeout=2)
     try:
         sock.sendall(f"GET {path} HTTP/1.1\r\nHost: t\r\n\r\n".encode())
@@ -381,7 +326,6 @@ def _closed_without_response(port, path):
 
 
 def _status(port, path):
-    """返回状态码；连接被断（444/被丢）时返回 0。"""
     try:
         sock = socket.create_connection(("127.0.0.1", port), timeout=2)
     except OSError:
@@ -427,7 +371,6 @@ def test_live_burst_is_rate_limited_429(live_gateway):
     assert 0 not in codes, f"正常路径被 444 误断：{codes}"
 
 
-# --------------------------------------------------------------------------- 观测/告警
 
 class TestAlloyPipeline:
     def test_scanner_log_collected_for_metrics_only(self):
@@ -435,19 +378,16 @@ class TestAlloyPipeline:
         assert 'job = "nginx-scanner"' in conf
         assert '"/var/log/nginx/scanner.log"' in conf
         assert "nginx_scanner_blocks_total" in conf
-        # 只派生计数、不写 Loki：sink 必须是 loki.echo 而不是 loki.write
         proc = conf.split('loki.process "nginx_scanner"', 1)[1].split("loki.echo", 1)[0]
         assert "loki.echo" in conf
         assert "loki.write" not in proc, "探测行不得回流 Loki（Issue #4181 验收）"
 
     def test_status_counter_runs_before_path_label(self):
-        """状态码聚合计数必须在 path 入 label 之前，否则序列基数随探测/404 长尾爆炸。"""
         conf = _read("deploy/alloy-config.alloy")
         assert "nginx_gateway_status_total" in conf
         assert conf.index("nginx_gateway_status_total") < conf.index('expression = "(runtimes|tasks)/[^/]+"')
 
     def test_existing_502_pipeline_kept(self):
-        """#3969 的三条 seam 不能被本次改动挤掉。"""
         conf = _read("deploy/alloy-config.alloy")
         assert 'selector = "{job=\\"nginx-access\\", status=\\"502\\"}"' in conf
         assert "nginx_upstream_502_total" in conf
@@ -455,25 +395,17 @@ class TestAlloyPipeline:
         assert '"127.0.0.1:12345"' in conf
 
     def test_counters_without_source_must_match_all(self):
-        """无 `source` 的 metric.counter 必须 `match_all = true`，否则指标永不创建。
-
-        alloy/loki 的 `metric.counter` 在 `match_all = false` 时不是「统计到达该 stage 的
-        日志」，而是到 extracted map 里取 `source`（未设时缺省 = 指标名）；日志行里没有
-        同名 extracted 键 → 该 counter 一条序列都不产生（`stages/metric.go`）。本 PR 新增
-        的两条 counter 与 #3969 / #4081 既有的两条同因失效，告警因此成为死指标
-        （Issue #4181 复审 Required）。
-        """
         conf = _read("deploy/alloy-config.alloy")
         counters = _alloy_blocks(conf, "metric.counter")
         assert len(counters) >= 4, f"应至少 4 个 counter，实际 {len(counters)}"
         unfiltered, bad = [], []
         for block in counters:
-            code = re.sub(r"//[^\n]*", "", block)  # 去掉注释，避免注释里的字样干扰
+            code = re.sub(r"//[^\n]*", "", block)
             name_m = re.search(r'name\s*=\s*"([^"]+)"', code)
             assert name_m, f"counter 缺 name：{block[:80]}"
             name = name_m.group(1)
             if re.search(r"^\s*source\s*=", code, re.M):
-                continue  # 有 source 时才允许 match_all = false（按 extracted 键取值）
+                continue
             unfiltered.append(name)
             m = re.search(r"^\s*match_all\s*=\s*(\w+)", code, re.M)
             if not m or m.group(1) != "true":
@@ -487,13 +419,6 @@ class TestAlloyPipeline:
 
 @pytest.mark.skipif(not _ALLOY_BIN, reason="本机无 alloy 二进制（可用 ALLOY_BIN 指定）")
 def test_live_alloy_counters_are_created_and_selector_still_filters():
-    """真跑 deploy/alloy-config.alloy 的日志→指标链路：counter 必须出现序列并自增。
-
-    直接用仓库里的真实配置（不另写副本，避免转义/结构失真），只做三处部署期无害替换：
-    去掉 Prometheus/Tempo 段（不需要后端）、Loki sink 换成本地 `loki.echo`（不写存储）、
-    日志路径指向临时目录。断言面 = 本 PR 新增的两条 counter 是否被创建，以及
-    `{status=~"404|429|444"}` 选择子是否仍把 200 行排除（match_all = true 不等于全量统计）。
-    """
     conf = _read("deploy/alloy-config.alloy")
     conf = conf.split("// ============ 指标采集 → Prometheus ============", 1)[0]
     workdir = tempfile.mkdtemp(prefix="alloy-4181-")
@@ -609,7 +534,6 @@ class TestAlertRules:
         assert {"grape-business", "grape-gateway"} <= names
 
 
-# --------------------------------------------------------------------------- 封禁模板
 
 def _failregexes():
     conf = _read("deploy/fail2ban/filter.d/nginx-grape-gateway.conf")
@@ -619,7 +543,6 @@ def _failregexes():
         line = line.strip()
         if not line or not line.startswith("^"):
             continue
-        # fail2ban 的 <HOST> 是「任意可封禁地址」占位符，这里用 IPv4/IPv6 简化替代。
         out.append(re.compile(line.replace("<HOST>", r"[\w.:]+")))
     return out
 

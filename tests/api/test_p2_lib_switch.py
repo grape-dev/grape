@@ -1,4 +1,3 @@
-"""P2 新增测试：connection_for / RuntimeServiceLocal 表名策略 / list_runtimes_rows。"""
 import contextlib
 
 import pytest
@@ -16,7 +15,7 @@ def test_connection_for_bare_name_when_own_dsn(monkeypatch):
     monkeypatch.setattr(db_registry, "uses_own_dsn", lambda d: True, raising=True)
     conn, qual = db_registry.connection_for("runtime")
     assert isinstance(conn, FakeConn)
-    assert qual("agent_tasks") == "agent_tasks"  # 自有 DSN → 裸名
+    assert qual("agent_tasks") == "agent_tasks"
 
 
 def test_connection_for_schema_prefix_when_shared(monkeypatch):
@@ -40,7 +39,7 @@ def test_runtime_local_table_prefix_switch(monkeypatch):
     assert svc._t("events") == "events"
     monkeypatch.setattr(db_registry, "uses_own_dsn", lambda d: False, raising=True)
     from src.kernel.db import t_runtime
-    assert svc._t("events") == t_runtime("events")   # 跨 schema 路径与既有 helper 一致
+    assert svc._t("events") == t_runtime("events")
 
 
 def test_runtime_local_lock_switch(monkeypatch):
@@ -134,7 +133,6 @@ def test_mgmt_local_table_and_lock_switch(monkeypatch):
 
 
 def test_compat_cursor_translates_qmark(monkeypatch):
-    """自有 DSN 连接必须走方言翻译：? → %s 且字面 % 被转义。"""
     from src.kernel import db_registry as r
 
     class Raw:
@@ -156,7 +154,6 @@ def test_compat_cursor_translates_qmark(monkeypatch):
 
 
 def test_available_requires_own_dsn(monkeypatch):
-    """F2：未配自有 DSN 时 lib 不可用（sqlite 复用路径不再误判为可用）。"""
     from src.domains.runtime import public as rt
     from src.domains.mgmt import public as mg
 
@@ -170,7 +167,6 @@ def test_available_requires_own_dsn(monkeypatch):
 
 
 def test_available_ignores_process_db_reuse(monkeypatch):
-    """即使域连接可复用进程库，只要没有自有 DSN 也不应判为可用。"""
     from src.domains.runtime import public as rt
 
     monkeypatch.setattr(db_registry, "domain_db", lambda d: object())
@@ -179,19 +175,14 @@ def test_available_ignores_process_db_reuse(monkeypatch):
 
 
 def test_mgmt_lib_foreign_only_skips_own_domain(monkeypatch):
-    """写路径防同域误走 lib：当前进程就是 mgmt 时返回 None（留在本地事务）。
-
-    mgmt 进程也 include 了 runtime 路由（events/chat/pipeline），同一段代码可能
-    在 mgmt 进程里执行；此时走 lib 会换成独立连接（autocommit），丢事务回滚能力。
-    """
     from src.kernel import domain_read
 
     sentinel = object()
     monkeypatch.setattr(domain_read, "_lib", lambda d, f: sentinel)
     monkeypatch.setattr(db_registry, "current_domain", lambda: "mgmt")
 
-    assert domain_read.mgmt_lib() is sentinel              # 读侧不受影响
-    assert domain_read.mgmt_lib(foreign_only=True) is None  # 写侧同域 → 不委派
+    assert domain_read.mgmt_lib() is sentinel
+    assert domain_read.mgmt_lib(foreign_only=True) is None
 
 
 def test_mgmt_lib_foreign_only_allows_runtime_process(monkeypatch):

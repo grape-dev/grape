@@ -1,13 +1,3 @@
-"""A4 行为级看护：请求内等待上界（reply_wait_sec）到点即 additive queued。
-
-契约（评审允许的那条路径）：保留 HTTP 200 与既有字段，只新增
-``status=queued`` / ``reason=WORKER_REPLY_PENDING``；job 自身超时不变。
-三入口（admin scan-templates、settings scan-templates、settings template check）
-共用 ``run_sandbox_worker_job(pending_on_timeout=True)`` 这条 seam。
-
-这里断言的是**运行时行为**：等待耗时受限、pending 不落成失败、soft 提交映射为 queued，
-以及 admin 端点真的把 pending 透出为 200-shape 的 queued 响应。
-"""
 from __future__ import annotations
 
 import time
@@ -29,12 +19,10 @@ def test_run_job_pending_returns_within_reply_wait(monkeypatch):
     assert out["pending"] is True
     assert out["status"] == "queued" and out["job_id"] == "job-pending-1"
     assert out["reason"] == "WORKER_REPLY_PENDING"
-    # 1s 上界 + 3s 余量（0.5s 轮询粒度 + CI 抖动）
     assert elapsed <= 1 + 3, f"请求内等待超上界: {elapsed:.2f}s"
 
 
 def test_run_job_default_timeout_semantics_unchanged(monkeypatch):
-    """不传 pending_on_timeout 时保持既有语义：超时 → ok=False。"""
     from src.domains.mgmt import public as mg
 
     monkeypatch.setattr(mg, "enqueue_sandbox_worker_job",
@@ -46,12 +34,10 @@ def test_run_job_default_timeout_semantics_unchanged(monkeypatch):
     elapsed = time.monotonic() - t0
     assert out["ok"] is False and "timed out" in out["error"]
     assert not out.get("pending")
-    # 旧语义的界是 job timeout 的地板 5s，不是 reply_wait 上界
     assert elapsed >= 4.0
 
 
 def test_run_job_default_bounded_wait_for_published_contract(monkeypatch):
-    """默认口径（已发布 settings 端点）：有界等待 5s，成功路径仍返回真实结果（A14）。"""
     from src.kernel import worker_job_contract as wjc
     from src.domains.mgmt import public as mg
 
@@ -68,7 +54,6 @@ def test_run_job_default_bounded_wait_for_published_contract(monkeypatch):
 
 
 def test_run_job_admin_entry_zero_wait(monkeypatch):
-    """admin 内部入口显式 reply_wait_sec=0：入队即 queued（A4 结构要求）。"""
     from src.domains.mgmt import public as mg
 
     monkeypatch.setattr(mg, "enqueue_sandbox_worker_job",
@@ -84,7 +69,6 @@ def test_run_job_admin_entry_zero_wait(monkeypatch):
 
 
 def test_run_job_bounded_wait_is_opt_in(monkeypatch):
-    """env/参数显式开启有界等待时，Worker 快速回执仍拿得到结果（灰度回退路径）。"""
     from src.domains.mgmt import public as mg
 
     monkeypatch.setenv("WORKER_SYNC_REPLY_WAIT_SEC", "5")
@@ -99,7 +83,6 @@ def test_run_job_bounded_wait_is_opt_in(monkeypatch):
 
 
 def test_submit_soft_maps_pending_to_queued():
-    """settings 两入口共用这条 seam：pending → status=queued + reason。"""
     from src.domains.mgmt.job_submission import JobSubmissionService
 
     seen: dict = {}
@@ -118,7 +101,6 @@ def test_submit_soft_maps_pending_to_queued():
     assert sub.status == "queued" and sub.job_id == "job-soft-1"
     assert sub.reason == "WORKER_REPLY_PENDING"
     assert sub.response()["status"] == "queued"
-    # seam 必须显式请求 pending 语义，否则又会退化成 503
     assert seen.get("pending_on_timeout") is True
 
 
@@ -136,7 +118,6 @@ def test_submit_hard_maps_pending_to_queued():
 
 
 def test_admin_scan_templates_returns_queued_on_pending(monkeypatch):
-    """admin scan-templates：pending → 200-shape + status=queued（计数全 0）。"""
     import src.domains.mgmt.admin.global_workers_routes as routes
     import src.domains.mgmt.admin.global_workers_support as support
     import src.domains.mgmt.public as mg
@@ -164,7 +145,6 @@ def test_admin_scan_templates_returns_queued_on_pending(monkeypatch):
 
 
 def test_admin_kill_sandbox_returns_queued_on_pending(monkeypatch):
-    """admin kill_sandbox（第 4 入口）：pending → 200-shape queued，0 等待（A4）。"""
     import src.domains.contracts.sandbox_provider_contract as spc
     import src.domains.mgmt.admin.executor_precheck as ep
     import src.domains.mgmt.admin.global_workers_support as gws

@@ -1,12 +1,3 @@
-"""Issue #487 回归测试：智能推荐规则保存/读取（repo_key 前缀解析 + 落库兜底 + 显式失败）。
-
-覆盖：
-1. PUT 保存后 GET 能读回 fallback_scene 与 rules（gitcode: 与 github: 双前缀）；
-2. github: 托管仓（managed_repos 仅有 github: 行）读写使用真实前缀，不再错 key 假成功；
-3. 场景列表为空 → PUT 返回 400（不再静默丢保存）；
-4. managed_repos 无行时 UPDATE 0 行 → INSERT 兜底后成功落库（db 层直测）；
-5. 未保存时 GET 返回默认空配置。
-"""
 import os
 import json
 
@@ -99,13 +90,10 @@ def setup_function():
     _cleanup()
     with db_lock:
         c = db.cursor()
-        # github: 托管仓（仅 github: 行，验证 _resolve_repo_key 前缀解析）
         c.execute("INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
                   (REPO_GH, "sr", "repo-gh", "sr/repo-gh"))
-        # gitcode: 托管仓
         c.execute("INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
                   (REPO_GC, "sr", "repo-gc", "sr/repo-gc"))
-        # 有托管行但无场景
         c.execute("INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
                   (REPO_NO_SCENE, "sr", "no-scene", "sr/no-scene"))
         db.commit()
@@ -115,7 +103,7 @@ def setup_function():
     _set_scene(REPO_GH, "scene-a")
     _set_scene(REPO_GH, "scene-b")
     _set_scene(REPO_GC, "scene-gc")
-    _set_scene(REPO_NO_ROW, "scene-x")  # 场景存在但 managed_repos 无行（upsert 兜底用）
+    _set_scene(REPO_NO_ROW, "scene-x")
 
 
 def teardown_function():
@@ -133,13 +121,11 @@ def test_save_then_readback_github_prefix():
             "rules": [{"scene_id": "scene-a", "condition": "代码实现类任务"}]}
     r = client.put("/api/repos/sr/repo-gh/scene-recommend-config", json=body, headers=_headers)
     assert r.status_code == 200, r.text
-    # 保存后读回（读取路径与写入 key 对齐）
     g = client.get("/api/repos/sr/repo-gh/scene-recommend-config", headers=_headers)
     assert g.status_code == 200
     cfg = g.json()
     assert cfg["fallback_scene"] == "scene-b"
     assert cfg["rules"] == [{"scene_id": "scene-a", "condition": "代码实现类任务"}]
-    # DB 实际落库在 github: 前缀行（不再是 gitcode: 错 key 假成功）
     with db_lock:
         c = db.cursor()
         c.execute("SELECT scene_recommend_config FROM managed_repos WHERE repo_key=?", (REPO_GH,))
@@ -171,7 +157,6 @@ def test_empty_fallback_scene_returns_400():
 
 
 def test_db_upsert_fallback_when_no_managed_row():
-    """managed_repos 无行 → UPDATE 0 行 → INSERT 兜底后写入成功（#487 落库兜底）。"""
     ok = user_db.set_scene_recommend_config(REPO_NO_ROW, "scene-x", [{"scene_id": "scene-x", "condition": "c1"}])
     assert ok is True
     with db_lock:
@@ -208,6 +193,5 @@ def test_put_switch_on_roundtrip_includes_flag():
 
 
 def test_scene_recommend_config_set_event_registered():
-    """PUT 写入的审计事件类型必须登记进 EVENT_TYPES，否则 log_audit 静默丢弃。"""
     from src.domains.mgmt.auth.audit import EVENT_TYPES
     assert "repos_scene_recommend_config_set" in EVENT_TYPES

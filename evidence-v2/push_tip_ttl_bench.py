@@ -1,11 +1,3 @@
-"""MR !3108 Issue #5204: push→tip 可见性延迟微基准（本地模拟）。
-
-方法：裸仓+工作克隆在本机文件系统上模拟 provider 侧「push 投递后分支 tip 可查询」。
-每次迭代：追加提交并 push，随后立即 git ls-remote 解析 tip，测量 push 完成→
-ls-remote 返回该新 tip 的时间（不可见则轮询直至可见，计为滞后）。采样 100 次。
-本地文件系统为传播下界（真实 provider 网络/缓存只增不减），结论口径=「下界实测 +
-平台经验上界」，如实标注模拟环境。
-"""
 import subprocess
 import time
 import os
@@ -34,12 +26,10 @@ for i in range(N_SAMPLES):
         f.write(f"line {i}\n")
     sh(work, "add", "-A")
     sh(work, "commit", "-m", f"c{i}", "-q")
-    # 本地 tip（push 前）
     local_tip = sh(work, "rev-parse", "HEAD").stdout.strip()
     t0 = time.perf_counter()
     sh(work, "push", "-q", "origin", "HEAD:refs/heads/main")
     t_push_done = time.perf_counter()
-    # push 完成后立即查询远端 tip
     visible_after = None
     for _ in range(50):
         out = sh(tmp, "ls-remote", bare, "refs/heads/main").stdout.split()
@@ -52,7 +42,7 @@ for i in range(N_SAMPLES):
     if visible_after is None:
         latencies.append(None)
     else:
-        latencies.append((visible_after - t_push_done) * 1000.0)  # ms
+        latencies.append((visible_after - t_push_done) * 1000.0)
     lsremote_times.append((t1 - t_push_done) * 1000.0)
 
 vals = sorted(v for v in latencies if v is not None)

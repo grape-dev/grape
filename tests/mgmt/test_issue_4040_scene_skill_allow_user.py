@@ -1,15 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4040：场景技能解析单一化（按名禁个人档 + 显式 id 权威 + 存量回填修复）。
-
-覆盖：
-  R1 resolve_skill_id / resolve_skill_dispatch 的 allow_user 开关（默认 False 只认
-     repo→official；True 才回到 #367 的个人优先）；
-  R2 4 条名字通道（apply_scene 落 session / 市场模板应用 / Autopilot 入队预解析 /
-     派发名字降级）显式传 allow_user=False；
-  R3 幂等 migration：user 档 skill_id → 同名 repo/official 改写；否则清 id +
-     skill_pending；连跑两次结果一致；
-  R4 #979 backfill 改为 allow_user=False，不再自动回填个人档。
-"""
 import ast
 import json
 import os
@@ -19,14 +7,13 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.mgmt.user import db as udb  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.mgmt.user import db as udb
 
 
 def _call_kwargs_in_func(rel_path, outer_func, callee):
-    """读取 outer_func 函数体内对 callee 的调用 kwargs（按 AST，不跨函数）。"""
     path = os.path.join(os.path.dirname(__file__), "..", "..", rel_path)
     with open(path, encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=path)
@@ -48,7 +35,7 @@ def _call_kwargs_in_func(rel_path, outer_func, callee):
                     continue
                 try:
                     kwargs[kw.arg] = ast.literal_eval(kw.value)
-                except Exception:  # noqa: BLE001 - 非字面量参数只记录存在性
+                except Exception:
                     kwargs[kw.arg] = object()
             found.append(kwargs)
         break
@@ -56,11 +43,6 @@ def _call_kwargs_in_func(rel_path, outer_func, callee):
 
 
 def _call_kwargs(rel_path, func_name):
-    """按 AST 读取模块内对 func_name 的调用关键字（直接断言调用 kwargs）。
-
-    不用 ``inspect.getsource().count(...)``：注释/字符串中的同名文本会误命中，
-    且与具体调用点弱绑定。
-    """
     path = os.path.join(os.path.dirname(__file__), "..", "..", rel_path)
     with open(path, encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=path)
@@ -83,14 +65,13 @@ def _call_kwargs(rel_path, func_name):
                 continue
             try:
                 kwargs[kw.arg] = ast.literal_eval(kw.value)
-            except Exception:  # noqa: BLE001 - 非字面量参数只记录存在性
+            except Exception:
                 kwargs[kw.arg] = object()
         found.append(kwargs)
     return found
 
 
 def _mem_conn(scene_rows=(), market_rows=()):
-    """隔离迁移用例用的内存库（只放种子行，report 计数确定）。技能仍在主库。"""
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.executescript("""
     CREATE TABLE devops_pipeline_scene (
@@ -176,7 +157,6 @@ def _cleanup_scene(repo_key, scene_id):
 
 
 class TestAllowUserSwitch:
-    """R1：默认 False 只认 repo→official，个人档必须显式 allow_user=True。"""
 
     def test_default_excludes_user_scope(self):
         repo_key = _repo_key()
@@ -184,10 +164,8 @@ class TestAllowUserSwitch:
         try:
             sid_u = _mk_skill("user", "424242", sname)
             sid_o = _mk_skill("official", "", sname)
-            # 默认（漏传 allow_user）：不命中个人档，落到 official
             assert udb.resolve_skill_id(sname, repo_key=repo_key,
                                         user_id="424242") == sid_o
-            # 个人上下文显式开启：回到 #367 个人优先
             assert udb.resolve_skill_id(sname, repo_key=repo_key,
                                         user_id="424242", allow_user=True) == sid_u
             assert udb.resolve_skill_id(sname, repo_key=repo_key) == sid_o
@@ -242,7 +220,6 @@ class TestAllowUserSwitch:
             _rm_skills(sname)
 
     def test_dispatch_allow_user_true_wires_user_id(self):
-        """allow_user 不再是空转参数：显式 True 时 user_id 参与名字解析。"""
         repo_key = _repo_key()
         sname = f"au4040ut_{_unique()}"
         try:
@@ -255,7 +232,6 @@ class TestAllowUserSwitch:
             _rm_skills(sname)
 
     def test_detail_actual_scope_matches_dispatch(self):
-        """detail.scope_check.actual_scope 与实际派发口径对拍（R6）。"""
         from src.domains.mgmt.routes.scenes import get_scene_detail
         from src.domains.mgmt.pipeline_config import invalidate_scene_cache
         repo_key = _repo_key()
@@ -295,7 +271,6 @@ class TestAllowUserSwitch:
 
 
 class TestNameChannelsPassAllowUserFalse:
-    """R2：4 条场景名字通道都必须显式禁个人档。"""
 
     def test_apply_scene_channel(self, monkeypatch):
         import src.domains.mgmt.pipeline_config as pc
@@ -358,7 +333,6 @@ class TestNameChannelsPassAllowUserFalse:
             _rm_skills(sname)
 
     def test_autopilot_and_dispatch_channels_source_guard(self):
-        """AST 断言调用 kwargs（不用 getsource 文本计数）。"""
         sched_resolve = _call_kwargs(
             "src/domains/runtime/engine/scheduler.py", "resolve_skill_id")
         assert sched_resolve and all(
@@ -376,8 +350,6 @@ class TestNameChannelsPassAllowUserFalse:
         assert ep_dispatch and all(
             kw.get("allow_user") is False for kw in ep_dispatch), (
             "event_pipeline 派发名字通道须禁个人档")
-        # VOD 重派改为按节点显式 skill_id 派发（resolve_skill_dispatch 已在上一段守到），
-        # 这里守「不得再残留按名解析」——按名解析是个人档被静默放行/拦不住的源头。
         ep_redispatch = _call_kwargs_in_func(
             "src/domains/runtime/pipeline/event_pipeline.py",
             "_redispatch_vod_after_recommend", "resolve_skill_id")
@@ -403,7 +375,6 @@ class TestNameChannelsPassAllowUserFalse:
 
 
 class TestMigration:
-    """R3：存量 user 档 skill_id 幂等修复。"""
 
     def _run(self, conn=None):
         from src.domains.mgmt.migrations.scene_skill_pending_repair import (
@@ -419,7 +390,6 @@ class TestMigration:
             sid_repo = _mk_skill("repo", repo_key, s1)
             sid_u1 = _mk_skill("user", "424242", s1)
             sid_u2 = _mk_skill("user", "424242", s2)
-            # 隔离内存库：report 计数只被种子行影响（不随共享库存量行漂移）
             conn = _mem_conn(scene_rows=[(scene_id, repo_key, [
                 {"id": "issue", "tag": "issue", "skill": s1,
                  "skill_id": sid_u1, "enabled": True},
@@ -427,8 +397,6 @@ class TestMigration:
                  "skill_id": sid_u2, "enabled": True},
             ])])
             report = self._run(conn)
-            # oracle 更新依据 #4041 主人拍板（放行口径获胜）：有效 user 档 skill_id
-            # 是显式绑定，迁移不再改绑/剥离，只清悬空 id。
             assert report["rewritten"] == 0 and report["cleared"] == 0
             assert report.get("user_kept", 0) == 2
             nodes = _mem_nodes(conn, scene_id)
@@ -437,7 +405,6 @@ class TestMigration:
             assert issue.get("skill_id") == sid_u1
             assert qa.get("skill_id") == sid_u2
             assert not issue.get("skill_pending") and not qa.get("skill_pending")
-            # 幂等：第二次不变
             report2 = self._run(conn)
             assert report2["rewritten"] == 0 and report2["cleared"] == 0
             assert report2["filled"] == 0 and report2["pending_marked"] == 0
@@ -446,7 +413,6 @@ class TestMigration:
             _rm_skills(s1, s2)
 
     def test_already_cleared_history_row_gets_pending(self):
-        """202611240002 已清 id 的历史行：仅 user 同名 → 补 skill_pending。"""
         repo_key = _repo_key()
         scene_id = f"mig4040h_{_unique()}"
         sname = f"mig4040h_{_unique()}"
@@ -476,7 +442,6 @@ class TestMigration:
                     (name, json.dumps([
                         {"id": "issue", "tag": "issue", "skill": sname,
                          "skill_id": sid_u, "enabled": True},
-                        # 仅名字节点：user 市场行沿用 source_user_id 解析本人技能
                         {"id": "qa", "tag": "qa", "skill": sname, "enabled": True}])))
                 market_id = c.lastrowid
                 db.commit()
@@ -496,7 +461,6 @@ class TestMigration:
             _rm_skills(sname)
 
     def test_legacy_migration_only_clears_id(self):
-        """202611240002（旧迁移）只清 id，pending 语义统一由 202611260018 负责。"""
         from src.domains.mgmt.migrations.scene_nodes_skill_id_repo_scope import (
             backfill_scene_nodes_skill_id)
         from src.domains.mgmt.migrations.scene_skill_pending_repair import (
@@ -519,12 +483,9 @@ class TestMigration:
             issue = next(n for n in nodes if n["id"] == "issue")
             qa = next(n for n in nodes if n["id"] == "qa")
             assert issue.get("skill_id") == sid_repo
-            # 旧迁移不再维护 pending：已收敛节点保留历史 pending，交给新迁移清
             assert issue.get("skill_pending") == s_repo
-            # oracle 更新依据 #4041 主人拍板：有效 user 档显式绑定不再被剥离
             assert qa.get("skill_id") == sid_u
             assert not qa.get("skill_pending")
-            # 新迁移清已收敛节点的过期 pending，user 显式绑定保留
             repair_scene_user_skill_ids(conn)
             nodes = _mem_nodes(conn, scene_id)
             issue = next(n for n in nodes if n["id"] == "issue")
@@ -536,7 +497,6 @@ class TestMigration:
             _rm_skills(s_repo, s_user)
 
     def test_persist_scene_skill_ids_clears_pending(self):
-        """保存/应用链路 `_persist_scene_skill_ids` 收敛后清 pending。"""
         from src.domains.mgmt.routes.scenes import _persist_scene_skill_ids
         repo_key = _repo_key()
         sname = f"mig4040p_{_unique()}"
@@ -554,7 +514,6 @@ class TestMigration:
             _rm_skills(sname)
 
     def test_979_backfill_no_user(self):
-        """R4：#979 backfill 不再自动回填个人档（allow_user=False）。"""
         from src.api.db_setup import _backfill_scene_rows_skill_id
 
         repo_key = _repo_key()

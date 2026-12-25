@@ -1,17 +1,3 @@
-# -*- coding: utf-8 -*-
-"""架构闸 A3/A4 证据：新/改动端点本地压测（TestClient + 模拟数据，不触生产/远端）。
-
-业务阈值（Issue #2403）：A3 ≥ 50 tps；A4 p95 < 200ms。
-端点来源（本批 14 PR）：
-  1. POST /api/a2a                     —— #5357/#5339/#5379 改动
-  2. POST /api/events/{seq}/redispatch —— #4965 clear-self-loop/redispatch 新路由
-     （压测打自循环 409 护栏路径，即新代码路径本身；真实重派链路由
-      tests/runtime/test_issue_4965_self_loop_redispatch_e2e.py 覆盖）
-  3. GET /api/issues/{owner}/{repo}/{number}        —— #5378 出参改动
-  4. GET /api/issues/{owner}/{repo}/{number}/pipeline —— #5378 出参改动
-  5. 评论附件转存任务装配 _collect_issue_comment_file_attachments —— #5316 内部路径
-     （打桩 create_client / get_gitcode_token，本地落盘）
-"""
 import os
 import sys
 import time
@@ -22,7 +8,7 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-N = 200  # 每端点连打次数（业务要求 ≥200）
+N = 200
 
 RK = "gitcode:perf/repo"
 OWNER, REPO, NUM = "perf", "repo", "77"
@@ -86,7 +72,6 @@ def setup():
     ensure_issue_task(RK, NUM, "perf issue", "perf benchmark issue")
     ensure_issue_task(RK, 88, "perf a2a issue", "a2a benchmark issue")
 
-    # 种一条被 outbound_ledger 拦截的事件（#4965 409 护栏路径的稳定种子）
     from src.kernel import outbound_ledger as ol
     payload = {
         "object_kind": "note",
@@ -119,8 +104,6 @@ def main():
     tok = auth_token.issue_session_token(
         session_key="perf-" + "0" * 20, repo_key=RK, agent_type="qa", user_id=0)
     headers = {"Authorization": f"Bearer {tok}"}
-    # redispatch 属账号/管理域端点：session token 缺 user_scope（403 实测），
-    # 与 tests/runtime/test_event_conversation.py 同款改用 Web JWT。
     from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     from src.domains.mgmt.auth import grape_account_db as _gdb
@@ -131,7 +114,6 @@ def main():
 
     results = []
 
-    # ---- 3/4. issues detail / pipeline（#5378 出参改动）----
     def hit_detail(i):
         r = client.get(f"/api/issues/{OWNER}/{REPO}/{NUM}", headers=headers)
         return r.status_code == 200
@@ -143,14 +125,12 @@ def main():
     results.append(bench("GET /api/issues/{owner}/{repo}/{number}/pipeline (#5378)",
                          hit_pipeline))
 
-    # ---- 2. POST /api/events/{seq}/redispatch（自循环 409 护栏路径，#4965 新代码）----
     def hit_redispatch(i):
         r = client.post(f"/api/events/{seq}/redispatch", json={}, headers=jwt_headers)
         return r.status_code in (200, 409)
     results.append(bench("POST /api/events/{seq}/redispatch self-loop 409 guard (#4965)",
                          hit_redispatch))
 
-    # ---- 1. POST /api/a2a ----
     def hit_a2a(i):
         r = client.post("/api/a2a", json={
             "agent": "coding",
@@ -164,7 +144,6 @@ def main():
         return r.status_code in (200, 202, 409)
     results.append(bench("POST /api/a2a (#5357/#5339/#5379)", hit_a2a))
 
-    # ---- 5. 评论附件转存（#5316，内部路径，打桩网络）----
     import src.domains.runtime.vcs.api_client as ac
     import src.domains.mgmt.public as mgp
     from src.domains.runtime import issues_center as ic
@@ -181,7 +160,7 @@ def main():
 
     audit_before = 0
     try:
-        from src.domains.mgmt.auth.audit import _get_last_hash  # noqa: F401
+        from src.domains.mgmt.auth.audit import _get_last_hash
         from src.kernel.session_manager import db as _adb, db_lock as _alock
         with _alock:
             audit_before = int(_adb.execute(
@@ -208,7 +187,6 @@ def main():
     except Exception:
         pass
 
-    # ---- 报告 ----
     lines = [
         "# 端点压测证据（A3/A4）— evidence-v2",
         "",

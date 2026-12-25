@@ -1,10 +1,3 @@
-"""[pull worker 2026-12] machine-side functional tests (pure unit, no network).
-
-Covers the install-task execution contract of pull_worker._run_install_task:
-report payload shape (status/exit_code/log tail/redacted token) for success,
-script failure and download failure. Subprocess and script download are
-monkeypatched -- no controller, no bash, no files.
-"""
 import os
 import sys
 
@@ -22,7 +15,6 @@ def _fake_client():
 
 
 def _run_install_task(client, task):
-    """Sync harness for the async install-task entry (event-loop safe)."""
     import asyncio
     from src.domains.runtime.engine import pull_worker
     return asyncio.run(pull_worker._run_install_task(client, task))
@@ -71,14 +63,10 @@ def test_run_install_task_failure(monkeypatch):
         "record_id": 12, "token": "rta_user_abc", "server": "https://ctrl.test"})
     assert rep["status"] == "failed" and rep["exit_code"] == 3
     assert "exit code 3" in rep["failure_reason"]
-    # token must never appear in the report payload
     assert "rta_user_abc" not in str(rep)
 
 
 def test_run_install_task_failure_reason_comes_from_script_error(monkeypatch):
-    """失败原因取脚本自己打的 Error 行——控制台页面只读 failure_reason，
-    只报 "exit code 1" 等于把真因（今天实测：whoami 不可达）藏在 log_excerpt 里。
-    """
     from src.domains.runtime.engine import pull_worker
     _patch_download(monkeypatch)
     _patch_run(monkeypatch, rc=1, out=(
@@ -92,7 +80,6 @@ def test_run_install_task_failure_reason_comes_from_script_error(monkeypatch):
 
 
 def test_run_install_task_api_failure_has_no_error_line(monkeypatch):
-    """无 Error 行（或脚本只吐普通输出）时回落 exit code 文案，不静默成空。"""
     from src.domains.runtime.engine import pull_worker
     _patch_download(monkeypatch)
     _patch_run(monkeypatch, rc=2, out=b"step1\nstep2\n")
@@ -120,11 +107,8 @@ def test_log_tail_capped(monkeypatch):
     assert rep["log_lines"][-1] == "l199"
 
 
-# ---- dual-loop revision (spec 2026-12-05 rulings 6/7): heartbeat vs claim ----
 
 def test_heartbeat_loop_reuses_worker_heartbeat(monkeypatch):
-    """Loop 1 (15s): client.heartbeat([], metrics) + latest_version self-upgrade
-    check; never touches /api/install/pending."""
     import asyncio
     from src.domains.runtime.engine import pull_worker
 
@@ -147,20 +131,16 @@ def test_heartbeat_loop_reuses_worker_heartbeat(monkeypatch):
         task.cancel()
     asyncio.run(_one())
     assert calls and calls[0][0] == "hb"
-    assert calls[0][1] == []  # empty runtime_ids: pure presence heartbeat
-    assert isinstance(calls[0][2], dict)  # light metrics carried
+    assert calls[0][1] == []
+    assert isinstance(calls[0][2], dict)
 
 
 def test_heartbeat_self_upgrade_on_stale_version(monkeypatch, tmp_path):
-    """latest_version ahead of the local package VERSION -> bootstrap re-run
-    (detached subprocess), cooldown blocks a second trigger."""
     import asyncio
     from src.domains.runtime.engine import pull_worker
 
     spawned = []
     monkeypatch.setattr(pull_worker, "_local_version", lambda: "old")
-    # no systemd-run in this test -> plain bootstrap argv (the systemd path has its
-    # own test); both must download + spawn exactly once
     monkeypatch.setattr(pull_worker.shutil, "which", lambda _n: None)
     monkeypatch.setattr(pull_worker.subprocess, "Popen",
                         lambda cmd, **kw: spawned.append(cmd) or True)
@@ -185,7 +165,6 @@ def test_heartbeat_self_upgrade_on_stale_version(monkeypatch, tmp_path):
     real_tmp = tempfile.NamedTemporaryFile
     _body = b"#!/bin/bash\nexit 0\n"
     import hashlib
-    # 信任链：配置了 sha256 钉时必须匹配（未配置时 HTTPS 下载即可执行）。
     monkeypatch.setenv("GRAPE_PULL_WORKER_SHA256", hashlib.sha256(_body).hexdigest())
     monkeypatch.setattr(urllib.request, "urlopen",
                         lambda url, timeout=None, context=None: _Resp(_body))
@@ -203,16 +182,11 @@ def test_heartbeat_self_upgrade_on_stale_version(monkeypatch, tmp_path):
     pull_worker._maybe_self_upgrade(_C(), "new")
     assert len(spawned) == 1 and spawned[0][0] == "bash"
     assert "--token" in spawned[0] and "rta_machine_x" in spawned[0]
-    # cooldown: a second call inside the window does not respawn
     pull_worker._maybe_self_upgrade(_C(), "new")
     assert len(spawned) == 1
 
 
 def test_claim_loop_polls_without_resources(monkeypatch):
-    """Loop 2 (30s): pure claim -- install_pending() carries NO resource
-    params (ruling 6: no heartbeat semantics on the claim endpoint), except the
-    machine's own controller origin (2026-12-07 self-report: the address it was
-    bootstrapped with, i.e. the only one it is known to reach)."""
     import asyncio
     from src.domains.runtime.engine import pull_worker
 
@@ -231,21 +205,14 @@ def test_claim_loop_polls_without_resources(monkeypatch):
         task = asyncio.ensure_future(pull_worker._claim_loop(_C()))
         await asyncio.sleep(0.05)
         task.cancel()
-        # R2 收口（原子回归 F2）：取消后断言唯一结局是 CancelledError——claim
-        # loop 若因未捕获异常崩溃，await 抛的是该异常，本用例即红，下面的
-        # calls/resources 断言恢复有效看护。
         with pytest.raises(asyncio.CancelledError):
             await task
     asyncio.run(_one())
     assert seen["calls"] >= 1
-    # 只有自报地址一项；不得掺入心跳类字段（ruling 6）
     assert seen["resources"] == {"server_url": ""}, seen["resources"]
 
 
 def test_claim_loop_unwraps_idle_envelope(monkeypatch):
-    """e2e 2026-12-05 defect: the server answers the idle poll with the
-    envelope {"task": null}; the claim loop must treat it as idle, NOT pass
-    the envelope through as a claimed task (record_id=0 / empty token loop)."""
     import asyncio
     from src.domains.runtime.engine import pull_worker
 
@@ -256,23 +223,19 @@ def test_claim_loop_unwraps_idle_envelope(monkeypatch):
         token = "rta_machine_x"
 
         async def install_pending(self, resources=None):
-            return {"task": None}  # idle envelope
+            return {"task": None}
 
     async def _one():
         task = asyncio.ensure_future(pull_worker._claim_loop(_C()))
         await asyncio.sleep(0.05)
         task.cancel()
-        # R2 收口（原子回归 F2）：同上——断言唯一结局是取消，非内部崩溃。
         with pytest.raises(asyncio.CancelledError):
             await task
     asyncio.run(_one())
-    assert ran == []  # no install task attempted on idle envelope
+    assert ran == []
 
 
 def test_local_version_reads_install_root(tmp_path, monkeypatch):
-    """VERSION lives at the package root (5 dirnames up from this module), not at
-    <root>/src. A wrong depth yields "" for every shipped package -> the worker
-    re-runs the bootstrap on every heartbeat and stops its own unit."""
     from src.domains.runtime.engine import pull_worker
 
     mod_dir = tmp_path / "src" / "domains" / "runtime" / "engine"
@@ -282,14 +245,11 @@ def test_local_version_reads_install_root(tmp_path, monkeypatch):
     monkeypatch.setattr(pull_worker, "__file__", str(mod_dir / "pull_worker.py"))
 
     assert pull_worker._local_version() == "h-abc123"
-    # absent VERSION stays a soft "" (no exception, compare is skipped upstream)
     (tmp_path / "VERSION").unlink()
     assert pull_worker._local_version() == ""
 
 
 def test_upgrade_launch_cmd_escapes_unit_cgroup(monkeypatch, tmp_path):
-    """The upgrade bootstrap stops the very unit it runs under, so it must be
-    launched as a transient systemd unit (own cgroup) when systemd-run exists."""
     from src.domains.runtime.engine import pull_worker
 
     class _C:
@@ -306,14 +266,11 @@ def test_upgrade_launch_cmd_escapes_unit_cgroup(monkeypatch, tmp_path):
     assert cmd[-6:] == ["bash", script, "--token", "rta_machine_x",
                         "--server", "https://ctrl.test"]
 
-    # no systemd-run (dev/manual run) -> detached bash session fallback
     monkeypatch.setattr(pull_worker.shutil, "which", lambda _n: None)
     cmd = pull_worker._upgrade_launch_cmd(script, _C())
     assert cmd[0] == "bash" and cmd[1] == script
 
 def test_env_float_dirty_value_falls_back(monkeypatch):
-    """F2 (REQ-D02/D03): a dirty interval env must fall back to the default, not
-    raise at import time (systemd would respawn-loop a dead worker forever)."""
     from src.domains.runtime.engine import pull_worker
     monkeypatch.setenv("PULL_WORKER_POLL_INTERVAL", "30s")
     assert pull_worker._env_float("PULL_WORKER_POLL_INTERVAL", 30.0) == 30.0
@@ -324,9 +281,6 @@ def test_env_float_dirty_value_falls_back(monkeypatch):
 
 
 def test_run_install_task_does_not_block_heartbeat_loop(monkeypatch):
-    """REQ-D03/D04: 安装子进程必须在线程里跑——同事件循环的心跳协程在安装期间
-    仍按 15s 调度（同步 subprocess.run 会把心跳冻住最长 1h，主机被判离线）。
-    """
     import asyncio
     import time
     from src.domains.runtime.engine import pull_worker
@@ -357,5 +311,4 @@ def test_run_install_task_does_not_block_heartbeat_loop(monkeypatch):
         ticker.cancel()
 
     asyncio.run(_one())
-    # 300ms 安装期间 20ms 心跳节拍至少应跑到数次；同步实现下为 0
     assert len(ticks) >= 5, len(ticks)

@@ -1,16 +1,3 @@
-"""Issue #4362：run_id 只读反查端点（`GET /api/runs/{run_id}`）。
-
-反查链路（Spec D2）：PR body / commit trailer 里的 run_id → 本端点 →
-takeover session / event seq / commit / PR / artifacts 全链路可读。
-
-- 只读；鉴权复用 `require_repo_access`（会话 token 同仓、JWT/API key 需托管仓库）；
-  跨仓 403；run_id 未命中统一 404 字符串 code `run_not_found`；
-- 数据源：agent_tasks.run_id（迁移 202611260012）+ takeover_sessions.run_id +
-  events.payload.run_id（claim 时 merge，写读同一 JSON 序列化口径）；
-- 返回体严格对齐 Spec D2：``takeover_session_id``（单值）/
-  ``events[{seq,type,agent}]`` / ``commits[{sha,branch}]`` / ``artifacts``；
-- CLI 包装 `grape runs status --run_id <id>` 走本端点（grape-cli 侧命令随契约发布）。
-"""
 from fastapi import APIRouter, Depends, HTTPException
 
 from src.kernel.config import log
@@ -34,7 +21,6 @@ def _rt_pair():
 
 
 def _run_not_found(run_id: str, reason: str = "") -> HTTPException:
-    """统一 404 口径：字符串 code `run_not_found`（Spec D2 / QA S4）。"""
     msg = f"run 不存在（run_not_found）: {run_id}"
     if reason:
         msg += f"（{reason}）"
@@ -42,7 +28,6 @@ def _run_not_found(run_id: str, reason: str = "") -> HTTPException:
 
 
 def _is_missing_column_error(exc: Exception) -> bool:
-    """区分「旧库缺列（迁移未跑）」与代码错误：前者可降级 404，后者要留错误级日志。"""
     _m = str(exc).lower()
     return ("no such column" in _m or "unknown column" in _m
             or "1054" in _m or "1146" in _m)
@@ -61,11 +46,6 @@ def _load_sessions(c, run_id: str) -> list[dict]:
 
 
 def _load_events(c, repo_key: str, issue_id: str, run_id: str, event_seq: int) -> list[dict]:
-    """反查 event：payload 的 run_id + event_seq 双路兜底。
-
-    写侧（run_identity.dumps_event_payload）用紧凑 JSON；带空格形态兼容历史行，
-    两侧必须一致否则 LIKE 恒不匹配（QA S3）。
-    """
     from src.domains.runtime.engine.run_identity import event_run_id_like_patterns
     compact, spaced = event_run_id_like_patterns(run_id)
     c.execute("SELECT seq, event_type, agent_type, status, created_at FROM events "
@@ -77,7 +57,6 @@ def _load_events(c, repo_key: str, issue_id: str, run_id: str, event_seq: int) -
 
 
 def _collect_artifacts(all_tasks: list[dict]) -> tuple[list, list[str], list[int]]:
-    """从执行实例结构化结论里提取 artifacts / commit-branch refs / PR 编号。"""
     import json as _json
     from src.domains.runtime.engine.node_artifacts import (
         extract_commit_refs, extract_pr_numbers)
@@ -104,7 +83,6 @@ def _collect_artifacts(all_tasks: list[dict]) -> tuple[list, list[str], list[int
 
 
 def _shape_commits(refs: list[str]) -> list[dict]:
-    """Spec D2：commits 每项含 {sha, branch}（best-effort，缺一置空串）。"""
     import re as _re
     out = []
     for ref in refs:
@@ -120,7 +98,7 @@ def _issue_scene_id(repo_key: str, issue_id: str) -> str:
         from src.api.session_store import get_issue_scene
         sc = get_issue_scene(repo_key, issue_id)
         return (sc[0] if sc and sc[0] else "") or ""
-    except Exception as e:  # noqa: BLE001 - 场景信息为增强字段，失败不影响反查主体
+    except Exception as e:
         log.debug(f"runs status: scene lookup failed repo={repo_key} issue={issue_id}: {e}")
         return ""
 
@@ -135,10 +113,6 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
     run_id = str(run_id or "").strip()
     if not run_id:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "缺少 run_id"})
-    # 形态防护（架构闸 M-2）：LIKE 通配符（%/_) 会放宽 payload 匹配并触发宽扫描；
-    # 生成侧恒为 32 位 hex，存量历史行可能是其它无通配符形态（#4362 t12 AC：
-    # 任意无通配符 run_id 均可反查 events）。含通配符的输入只跳过 events LIKE
-    # 增强项（主体 task/session 精确匹配照常），不断言 404。
     import re as _re
     _form_ok = not _re.search(r"[%_]", run_id)
     db, lock = _rt_pair()
@@ -188,7 +162,7 @@ def get_run_status(run_id: str, user: dict = Depends(get_current_user_or_api_key
             with lock:
                 c = db.cursor()
                 events = _load_events(c, repo_key, issue_id, run_id, int(task.get("event_seq") or 0))
-        except Exception as e:  # noqa: BLE001 - events 为反查增强项，不阻断主体读取
+        except Exception as e:
             log.warning(f"runs status: events lookup failed run={run_id}: {e}")
 
     runs_inc("ok")

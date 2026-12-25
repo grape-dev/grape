@@ -1,10 +1,3 @@
-"""D109 启动装配守卫：两个入口都必须跑导入，且 lifespan 装饰器完整。
-
-反证：删掉 grape_server.lifespan 里的调用，或让 `@asynccontextmanager` 被别的函数
-劫持（装配函数插在装饰器与 `async def lifespan` 之间），本测试必红。
-两种形态都真实出现过：装配只加在 main.py（A 进程不执行）、装饰器绑到插入的
-同步函数上（lifespan 失去包装、装配本身也从未执行）。
-"""
 from __future__ import annotations
 
 import ast
@@ -23,7 +16,6 @@ def _lifespan(module_file: str) -> ast.AsyncFunctionDef:
 
 
 def _calls(node: ast.AsyncFunctionDef) -> set[str]:
-    """收集函数体里被调用的裸函数名（含 try/except 内），按精确名判，不做子串匹配。"""
     return {n.func.id for n in ast.walk(node)
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
 

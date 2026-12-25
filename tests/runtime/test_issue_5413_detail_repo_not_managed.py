@@ -1,12 +1,3 @@
-"""Issue #5413：`issues detail` 未托管仓库返回 403 REPO_NOT_MANAGED 而非误导性 404。
-
-覆盖：
-- 未托管/未关联仓库 → 403 `error_code=REPO_NOT_MANAGED`，文案明确「未托管/未关联」，
-  suggestion 提示先托管/关联或改用 `grape git-repo issues get` 直连；
-- 未托管判定发生在读台账聚合与 VCS 兜底之前（快速失败，不误报「GitCode 侧无此 Issue」）；
-- 已托管仓库 + 台账/VCS 确无该 Issue → 保持 404 `issue_not_found`（含 Retry-After 头）；
-- 已托管仓库 + 台账命中 → 正常 200 详情读取不受影响。
-"""
 import os
 import uuid
 from unittest.mock import patch
@@ -69,7 +60,6 @@ def setup_module():
         _uid = grape_account_db.get_grape_account_by_username("i5413_user")
     with db_lock:
         c = db.cursor()
-        # 已托管仓登记；未托管仓刻意不登记。
         c.execute("INSERT OR REPLACE INTO managed_repos "
                   "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
                   (MANAGED_KEY, MANAGED_OWNER, MANAGED_REPO,
@@ -100,7 +90,6 @@ def _seed_issue(number, repo_key=MANAGED_KEY):
 
 class TestUnmanagedRepo:
     def test_unmanaged_detail_returns_403_repo_not_managed(self):
-        # 断言未托管判定先于任何台账/VCS 读取：聚合助手若被调用则用例失败。
         with patch.object(issues_mod, "_issue_stage_map",
                           side_effect=AssertionError("must fail before ledger aggregate")), \
              patch.object(issues_mod, "_vcs_issue_lookup",
@@ -144,8 +133,6 @@ class TestManagedRepo:
 
     def test_managed_ledger_hit_returns_200_without_vcs(self):
         _seed_issue(9004)
-        # 台账命中：存在性解析不再走 VCS 兜底（`_issue_state_labels` 的 state/labels
-        # 读回是独立增强链路，给它一个空结果即可）。
         with patch.object(issues_mod, "_vcs_issue_lookup", return_value=None), \
              patch("src.domains.runtime.pipeline.event_pipeline.fetch_issue_via_vcs",
                    side_effect=AssertionError("ledger hit must not call vcs fallback")):
@@ -158,7 +145,6 @@ class TestManagedRepo:
 
 class TestHostedProbeFailure:
     def test_probe_exception_fails_open_instead_of_403(self):
-        """托管探针不可判定（非等锁异常）→ 失败开放，不新增 403（#4246 读兼容口径）。"""
         _seed_issue(9005, repo_key=UNMANAGED_KEY)
         with patch("src.domains.mgmt.user.db.managed_repo_exists_any_ci",
                    side_effect=RuntimeError("probe unavailable")), \
@@ -170,7 +156,6 @@ class TestHostedProbeFailure:
         assert r.status_code == 200, r.text
 
     def test_probe_lock_timeout_maps_to_503_retry_after(self):
-        """托管探针等锁超预算 → 原样上抛，交 #4295 处理器返回 503 + Retry-After。"""
         from src.kernel.db_lock_metrics import LockAcquireTimeout
         with patch("src.domains.mgmt.user.db.managed_repo_exists_any_ci",
                    side_effect=LockAcquireTimeout(timeout=0.01, waited=5.0)):

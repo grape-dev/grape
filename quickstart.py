@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""Grape 一键安装与启动 —— 跨平台单脚本（Windows / macOS / Linux）。
-
-    python quickstart.py              # 探测环境 → 安装 → 后台启动 → 等 /api/health
-    python quickstart.py --check      # 只探测与选路，不安装
-    python quickstart.py --foreground # 前台运行（Ctrl-C 停止）
-    python quickstart.py --docker     # 强制 Docker compose 路径
-    python quickstart.py --production # 生产形态（3000 + 8080），默认开发模式单端口
-    python quickstart.py --mirror     # 依赖走 PyPI 阿里云镜像
-    python quickstart.py --skip-doctor / --no-install / --strict
-
-纪律：不 sudo、不改系统环境；失败即停并打印确切命令与错误；幂等，不覆盖已有 .venv/.env/data。
-"""
 from __future__ import annotations
 
 import argparse
@@ -38,7 +26,6 @@ IS_WIN = sys.platform.startswith("win")
 MIRROR = "https://mirrors.aliyun.com/pypi/simple/"
 
 
-# 旧版 Windows 控制台可能不解析 ANSI 颜色，非 TTY / Windows 时退化为纯文本
 USE_COLOR = (not IS_WIN) and sys.stdout.isatty()
 
 
@@ -52,7 +39,7 @@ RESET = _c("0")
 def step(msg: str) -> None: print(f"\n{_c('1;34')}▶ {msg}{RESET}", flush=True)
 def ok(msg: str) -> None:   print(f"{_c('1;32')}  ✓ {msg}{RESET}", flush=True)
 def warn(msg: str) -> None: print(f"{_c('1;33')}  ! {msg}{RESET}", flush=True)
-def die(msg: str) -> "NoReturn":  # type: ignore[valid-type]
+def die(msg: str) -> "NoReturn":
     print(f"{_c('1;31')}  ✗ {msg}{RESET}", file=sys.stderr, flush=True)
     sys.exit(1)
 
@@ -75,7 +62,6 @@ def docker_cmd() -> list[str] | None:
 
 
 def compose_file() -> Path | None:
-    """定位 compose 文件：仓库根目录或 deploy/ 下（两种布局都支持）。"""
     for cand in (HERE / "docker-compose.yml", HERE / "docker-compose.yaml",
                  HERE / "deploy" / "docker-compose.yml", HERE / "deploy" / "docker-compose.yaml",
                  HERE / "compose.yaml", HERE / "compose.yml", HERE / "compose.dev.yaml"):
@@ -101,7 +87,6 @@ def layout_label(cf: Path | None) -> str:
 def docker_entry(dc: list[str], cf: Path | None) -> str:
     service = gateway_service(cf)
     if not service:
-        # 单服务布局直接发布应用端口，没有独立网关。
         return "http://localhost:8080"
 
     command = dc + ["port", service, "80"]
@@ -191,7 +176,6 @@ PY_CANDIDATES = ("python3.14", "python3.13", "python3.12", "python3.11", "python
 
 
 def find_newer_python() -> tuple[str, str] | None:
-    """在 PATH 里找一个 >= 3.10 的解释器（本机系统 Python 太旧时用它重新执行本脚本）。"""
     for name in PY_CANDIDATES:
         cand = shutil.which(name)
         if not cand or Path(cand).resolve() == Path(sys.executable).resolve():
@@ -231,7 +215,6 @@ def ensure_venv() -> Path:
 
 
 def metadata_digest(base: Path, paths: list[Path]) -> str:
-    # 目录时间无法反映已有文件的原地修改。
     digest = hashlib.sha256()
     for path in sorted(paths):
         try:
@@ -316,7 +299,6 @@ def frontend_inputs(frontend: Path) -> list[Path]:
 
 
 def frontend_outputs(frontend: Path) -> list[Path]:
-    # Vite 拆出的共享模块也会影响登录页，入口文件存在不足以证明构建完整。
     return [p for folder in ("static-dist", "shell-dist") for p in (frontend / folder).rglob("*")]
 
 
@@ -471,7 +453,6 @@ def stop_native(proc: subprocess.Popen, timeout: float) -> None:
 
 
 def start_native(vp: Path, production: bool, foreground: bool) -> None:
-    # 配置错误会退出启动器，必须在创建子进程前完成校验。
     timing = health_timing()
     stop_timeout = positive_seconds("GRAPE_QUICKSTART_STOP_TIMEOUT", 45)
     step("启动服务")
@@ -507,10 +488,6 @@ def start_native(vp: Path, production: bool, foreground: bool) -> None:
 
 
 def ensure_jwt(env: Path) -> str:
-    """确保 .env 里有可用的 JWT_SECRET：占位值/空值/过短视为缺失并就地替换。
-
-    返回 "generated" 或 "existing"。
-    """
     PLACEHOLDERS = {"your-jwt-secret-change-in-production", "your-jwt-secret", "change-me", "changeme"}
     text = env.read_text(encoding="utf-8") if env.exists() else ""
     cur = ""
@@ -543,7 +520,6 @@ def start_docker(dc: list[str]) -> None:
         ok("JWT_SECRET 已存在")
 
     step("Docker：构建并启动")
-    # compose 的 .env 插值按 compose 文件所在目录解析，必须显式指向仓库根的 .env
     dc = dc + ["--env-file", str(env)]
     up = dc + ["up", "-d", "--build"]
     r = subprocess.run(up, cwd=str(HERE))

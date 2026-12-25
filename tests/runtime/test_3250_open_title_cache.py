@@ -1,11 +1,3 @@
-"""Issue #3250：建单幂等查重的 open 标题索引缓存。
-
-原实现每次都把 `state=open` 全部翻完（330 open = 7 页 4.5s，2000 open ≈ 30s）。
-修复后按仓库缓存「标题 → number」索引（TTL 60s，可 env 调）：
-- 完整索引里没有该标题 → 直接判「不存在」，不再翻页；
-- 新建成单写回索引（remember_open_issue_title）；
-- 索引里的标题直接命中。
-"""
 import pytest
 
 from src.domains.runtime.vcs import api_client as ac
@@ -24,7 +16,7 @@ def _clear_cache():
 
 def _client(pages, calls):
     c = ac.VcsApiClient("gitcode", "tok", "o", "r")
-    c._platform_card = lambda: None   # 强制走分页遍历分支（非 search 平台）
+    c._platform_card = lambda: None
 
     def _req(_method, path, *a, **kw):
         calls.append(path)
@@ -37,14 +29,13 @@ def _client(pages, calls):
 
 def test_first_lookup_walks_all_pages_then_cache_answers():
     pages = {1: [_issue(i) for i in range(1, 51)],
-             2: [_issue(i) for i in range(51, 81)]}   # 第 2 页不足 50 → 索引完整
+             2: [_issue(i) for i in range(51, 81)]}
     calls = []
     c = _client(pages, calls)
 
     assert c._find_open_issue_impl("absent", 1000) is None
     assert len(calls) == 2, "首次必须翻到末页才能建立完整索引"
 
-    # 第二次同仓库不同标题：完整索引里没有 → 不翻页，直接判无
     assert c._find_open_issue_impl("absent-2", 1000) is None
     assert len(calls) == 2, "完整索引命中判无后不得再打 VCS"
 
@@ -64,7 +55,7 @@ def test_remember_after_create_makes_next_check_free():
     pages = {1: [_issue(1)]}
     calls = []
     c = _client(pages, calls)
-    c._find_open_issue_impl("warm", 1000)     # 建立索引（1 次请求）
+    c._find_open_issue_impl("warm", 1000)
     assert len(calls) == 1
 
     ac.remember_open_issue_title("gitcode", "o", "r", "just-created", 4321)
@@ -91,6 +82,5 @@ def test_early_hit_marks_index_incomplete():
     assert c._find_open_issue_impl("issue-3", 1000) == 3
     assert len(calls) == 1, "第 1 页就命中，允许早退"
 
-    # 早退留下的索引不完整：另一个不存在的标题必须继续翻页核验，不能直接判无
     assert c._find_open_issue_impl("issue-77", 1000) == 77
     assert len(calls) == 3

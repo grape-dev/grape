@@ -1,19 +1,3 @@
-"""D40（S60）用例：oauth_fill 根治——显式链接注册表 + 凭据撤销域服务。
-
-用户纠偏（"从根本上解决问题"）：不在解绑路由补一行 _pat 清理、不在
-刷新分派补一个 else——把两处根因各收敛为身份域的域概念：
-
-1. **显式链接注册表（src/kernel/auth_sdk/provider_link.py）**：渠道↔平台链接 =
-   渠道目录 ∩ 平台目录（目录派生，非字符串相等散落路由）；刷新能力 =
-   注册表声明（provider→refresh 实现），未注册返回 None。消灭
-   deps._try_refresh_user_token 的 provider=="gitcode"/"github" 字面量
-   二分（config-only 渠道无刷新能力是"未注册"的显式语义，不再是
-   else 兜底）。
-2. **凭据撤销域服务（grape_account_db.revoke_provider_credentials）**：
-   身份域拥有该 provider 名下用户级凭据形态清单（{p}_oauth 登录凭据 /
-   {p}_pat PAT 泛型凭据，键族规则集中一处），解绑/吊销单入口传播。
-   实锤缺口：解绑只清 _oauth，S52 写入的 _pat 残留可用（撤销不传播）。
-"""
 import ast
 import inspect
 import json
@@ -53,7 +37,6 @@ def gitee_platform_card():
 
 @pytest.fixture()
 def gitee_channel_card():
-    """gitee 同时配 OAuth 登录渠道卡 → oauth_fill 链接成立（无刷新实现）。"""
     cfg = {
         "gitee": {
             "name": "Gitee", "auth_url": "https://gitee.com/oauth/authorize",
@@ -76,24 +59,14 @@ def gitee_channel_card():
     invalidate_provider_cache()
 
 
-# ------------------------------------------------ S60 显式链接注册表
 
 def test_s60_oauth_fill_targets_default():
-    """默认目录：gitcode/github 链接成立（内置渠道+内置平台卡）。
-
-    环境无关化（D90 批）：断言依赖 meta 渠道配置——开发库只配 github 时
-    gitcode 不在目录 → 假红。自播种内置双渠道（对齐 gitee_channel_card
-    既有写法），跑后恢复。
-    并行注意：播种键 oauth_providers_config 是 meta 全局单键（与
-    gitee_channel_card 同键）——当前测试框架为串行 pytest（无 xdist），
-    安全；若未来引入 xdist，本文件需打 serial 标记。"""
     from src.kernel.auth_sdk.provider_link import oauth_fill_targets
     from src.kernel.session_manager import db, db_lock
     from src.domains.mgmt.auth.providers import invalidate_provider_cache
     import json as _json
 
     def _builtin_channel(provider):
-        """内置渠道卡精简形态（对齐 configs/auth-channels/*.json 关键字段）。"""
         if provider == "gitcode":
             return {"name": "GitCode", "auth_url": "https://gitcode.com/oauth/authorize",
                     "token_url": "https://gitcode.com/oauth/token",
@@ -122,21 +95,13 @@ def test_s60_oauth_fill_targets_default():
 
 
 def test_s60_pat_only_platform_not_linked(gitee_platform_card):
-    """PAT-only 平台（只配平台卡、无 OAuth 渠道）→ 不在 oauth_fill 映射
-    （链接=渠道∩平台目录，不是平台名单）。
-
-    D90-N5（2026-11-07）修正：gitee OAuth 渠道卡已在册（providers 内置默认），
-    gitee 变为渠道∩平台双卡链接平台——PAT-only 断言改用未注册渠道。"""
     from src.kernel.auth_sdk.provider_link import oauth_fill_targets
     targets = {t["provider"] for t in oauth_fill_targets()}
     assert "notarealplatform" not in targets
-    # 新格局：gitee 双卡链接成立（N5-1 渠道卡 + 平台卡）
     assert "gitee" in targets
 
 
 def test_s60_linked_when_both_cards(gitee_platform_card, gitee_channel_card):
-    """渠道卡+平台卡同时就位 → gitee 链接成立，supports_refresh=False
-    （未注册刷新实现，显式而非 else 兜底）。"""
     from src.kernel.auth_sdk.provider_link import oauth_fill_targets
     t = {x["provider"]: x for x in oauth_fill_targets()}
     assert "gitee" in t
@@ -144,8 +109,6 @@ def test_s60_linked_when_both_cards(gitee_platform_card, gitee_channel_card):
 
 
 def test_s60_refresh_dispatch_no_literals():
-    """结构守卫：_try_refresh_user_token 函数体禁平台名字面量（根治
-    provider==二分）。"""
     from src.api import deps
     banned = {"github", "gitcode", "gitee"}
     fn = deps._try_refresh_user_token
@@ -160,8 +123,6 @@ def test_s60_refresh_dispatch_no_literals():
 
 
 def test_s60_refresh_dispatch_parity():
-    """刷新分派存量等价：gitcode/github 走注册实现，未注册渠道返回 None。
-    （注册表持有函数引用，mock 打注册表本体。）"""
     from src.api import deps
     from src.kernel.auth_sdk import provider_link
     import unittest.mock as um
@@ -175,10 +136,8 @@ def test_s60_refresh_dispatch_parity():
     assert deps._try_refresh_user_token(5, "gitee") is None
 
 
-# ------------------------------------------------ S60 凭据撤销域服务
 
 def test_s60_revoke_clears_all_credential_forms():
-    """撤销传播：{p}_oauth 与 {p}_pat 两形态全清（键族规则集中域服务）。"""
     from src.domains.mgmt.auth.grape_account_db import revoke_provider_credentials
     from src.domains.mgmt.user import db as udb
     uid = 9_300_000 + int(uuid.uuid4().hex[:6], 16) % 100_000
@@ -196,7 +155,6 @@ def test_s60_revoke_clears_all_credential_forms():
 
 
 def test_s60_revoke_unknown_provider_no_side_effects():
-    """撤销服务对未知 provider 幂等安全：不存在的键返回 False 不抛错。"""
     from src.domains.mgmt.auth.grape_account_db import revoke_provider_credentials
     uid = 9_310_000 + int(uuid.uuid4().hex[:6], 16) % 100_000
     result = revoke_provider_credentials(uid, "nope")
@@ -204,7 +162,6 @@ def test_s60_revoke_unknown_provider_no_side_effects():
     assert result["nope_pat"] is False
 
 
-# ------------------------------------------------ S60 解绑路由接撤销服务
 
 _MOCK_USER = {"id": 1, "username": "testuser", "email": "test@example.com", "token_type": "jwt"}
 
@@ -231,7 +188,6 @@ def _mock_sm_db():
 
 
 def test_s60_unbind_gitee_revokes_pat_and_oauth(gitee_platform_card, client):
-    """实锤缺口修复：解绑 gitee → _pat 与 _oauth 都被撤销（传播闭合）。"""
     import contextlib
     mock_db, mock_lock, _cur = _mock_sm_db()
     with contextlib.ExitStack() as st:
@@ -254,7 +210,6 @@ def test_s60_unbind_gitee_revokes_pat_and_oauth(gitee_platform_card, client):
 
 
 def test_s60_unbind_gitcode_revokes_both(client):
-    """gitcode 解绑：撤销服务同样传播两形态（存量 _oauth 语义保持）。"""
     import contextlib
     mock_db, mock_lock, _cur = _mock_sm_db()
     with contextlib.ExitStack() as st:

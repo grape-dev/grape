@@ -1,4 +1,3 @@
-"""TC-1.1/1.3/1.5: kernel extraction, domains layout, re-export compat (Issue #699 Phase 1)."""
 import os
 import sys
 
@@ -43,7 +42,6 @@ def test_auth_sdk_roundtrip():
     tok = create_access_token(1, "alice")
     payload = verify_access_token(tok)
     assert payload and payload.get("sub") == "1" and payload.get("username") == "alice"
-    # old paths still importable
     from src.kernel.auth_sdk.jwt_utils import create_access_token as old_create
     assert old_create is create_access_token
 
@@ -58,10 +56,8 @@ def test_domain_new_and_old_import_paths():
 
 
 def test_legacy_dir_shims_removed():
-    """Issue #699 cleanup: legacy top-level shim dirs are gone; imports must fail."""
     import importlib
     import pytest
-    # 只校验「已删除的 legacy 顶层目录」；src.domains.* 是 canonical 实现，必须可导入。
     for legacy in ("src.auth", "src.user", "src.runtime", "src.project_info", "src.api.routes",
                    "src.im", "src.vcs", "src.agent", "src.storage", "src.admin", "src.observability"):
         with pytest.raises(ModuleNotFoundError):
@@ -92,12 +88,6 @@ LEGACY_MODULE_TARGETS = {
 
 
 def test_top_level_module_shims_still_work():
-    """Thin module-level compat shims kept for external callers.
-
-    Issue #2010 的 canonical 实现全部落在 src/kernel，旧路径（src.config、
-    src.lock 等）由 src/__init__.py 的懒加载别名一跳解析，
-    语义等价：别名指向同一个模块对象（monkeypatch 仍然有效）。
-    """
     import importlib
 
     for legacy, canonical in LEGACY_MODULE_TARGETS.items():

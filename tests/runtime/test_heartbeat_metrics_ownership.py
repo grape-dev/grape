@@ -1,15 +1,3 @@
-"""worker 的两种心跳不得互相覆盖指标。
-
-worker 有两个心跳循环：完整心跳带 metrics，`_presence_heartbeat_loop` 的最小在线态
-心跳**不带**。旧实现把 body 缺省值当 0.0 并无条件写库，于是最小心跳每 15~20s 就把
-真实 cpu/mem/disk 刷成 0 —— 看板几秒内「有数据 → 全 0 → 有数据」反复跳（实测：
-一台 dev worker 在 4.9% 与 0.0% 之间来回）。
-
-本例锁住服务端契约：
-- 不带 metrics 的心跳只刷新 last_seen/last_ip；
-- 带 metrics 的心跳照常写入（包括「真的是 0」的采样）；
-- v2 心跳（委托 v1）同一语义。
-"""
 import asyncio
 import os
 import sys
@@ -48,7 +36,6 @@ def test_presence_heartbeat_keeps_last_metrics(cid):
           tmp_percent=14.5, spec="4C7G")
     assert _metrics(cid)[:5] == (12.5, 41.2, 73.0, 14.5, "4C7G")
 
-    # 最小在线态心跳：不带任何 metrics
     before_seen = _metrics(cid)[5]
     _beat(cid)
     after = _metrics(cid)
@@ -58,7 +45,6 @@ def test_presence_heartbeat_keeps_last_metrics(cid):
 
 
 def test_reported_zero_is_written(cid):
-    """显式上报 0.0 是有效采样（真空闲 CPU），必须落库。"""
     _beat(cid, cpu_percent=12.5, memory_percent=41.2)
     _beat(cid, cpu_percent=0.0, memory_percent=0.0)
     assert _metrics(cid)[:2] == (0.0, 0.0)
@@ -66,7 +52,7 @@ def test_reported_zero_is_written(cid):
 
 def test_partial_metrics_only_update_reported_fields(cid):
     _beat(cid, cpu_percent=5.0, memory_percent=30.0, disk_percent=60.0)
-    _beat(cid, cpu_percent=7.0)  # 只报 cpu
+    _beat(cid, cpu_percent=7.0)
     assert _metrics(cid)[:3] == (7.0, 30.0, 60.0)
 
 

@@ -1,13 +1,3 @@
-"""Issue #701：worker 名称展示统一——后端展示名下发口径取 runtime_credentials.name。
-
-rc.name 唯一来源，空则下发空值（前端统一占位「未命名设备」），不回退
-rc.device_name / host_name。覆盖：
-  - dashboard ops/overview runtimes 行 device_name（#465 修复处：回退逻辑移除）
-  - task-logs /{id}/info device_name（原直接下发 rc.device_name）
-  - events 事件详情 engine_device（原直接下发 rc.device_name）
-
-测试 seam：各 API 出口字段的取值。
-"""
 import os
 import sys
 import uuid
@@ -15,7 +5,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 
 def _now_iso():
@@ -64,10 +54,8 @@ def _overview_runtimes():
 
 
 class TestWorkerNameDisplayUnification:
-    """后端展示名下发口径（Issue #701）。"""
 
     def test_runtimes_device_name_prefers_credential_name(self):
-        """远端引擎 device_name = rc.name（凭据自定义名）。"""
         cid = _insert_credential(name="我的工作机", device_name="worker-os-hostname")
         rid = _insert_runtime(cid)
         try:
@@ -78,7 +66,6 @@ class TestWorkerNameDisplayUnification:
             _cleanup(cid, [rid])
 
     def test_runtimes_empty_credential_name_yields_empty_string(self):
-        """rc.name 为空：下发空串（前端占位），不回退 device_name（#701 收口）。"""
         cid = _insert_credential(name="", device_name="legacy-os-host")
         rid = _insert_runtime(cid)
         try:
@@ -90,7 +77,6 @@ class TestWorkerNameDisplayUnification:
             _cleanup(cid, [rid])
 
     def test_runtimes_blank_credential_name_yields_empty_string(self):
-        """rc.name 为纯空白：视同空名，下发空串。"""
         cid = _insert_credential(name="   ", device_name="blank-host")
         rid = _insert_runtime(cid)
         try:
@@ -101,7 +87,6 @@ class TestWorkerNameDisplayUnification:
             _cleanup(cid, [rid])
 
     def test_task_logs_info_device_name_uses_credential_name(self):
-        """task-logs info：device_name 字段下发 rc.name（原为 rc.device_name）。"""
         from src.domains.runtime.routes.task_logs import get_task_runtime_info
         cid = _insert_credential(name="任务执行机", device_name="task-os-host")
         rid = _insert_runtime(cid)
@@ -112,7 +97,6 @@ class TestWorkerNameDisplayUnification:
                 "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, status, created_at) "
                 "VALUES (?, 'sess-701', ?, '', 'completed', ?)",
                 (task_id, rid, _now_iso()))
-            # 扫雷⑨-H5：task-logs info 有任务归属校验，任务归属调用者 uid=1
             c.execute("UPDATE agent_tasks SET user_id='1' WHERE id=?", (task_id,))
             db.commit()
         try:
@@ -128,7 +112,6 @@ class TestWorkerNameDisplayUnification:
             _cleanup(cid, [rid])
 
     def test_task_logs_info_empty_credential_name_yields_empty_string(self):
-        """task-logs info：rc.name 为空 → device_name 下发空串，不回退。"""
         from src.domains.runtime.routes.task_logs import get_task_runtime_info
         cid = _insert_credential(name="", device_name="task-os-host")
         rid = _insert_runtime(cid)
@@ -139,7 +122,6 @@ class TestWorkerNameDisplayUnification:
                 "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, status, created_at) "
                 "VALUES (?, 'sess-701', ?, '', 'completed', ?)",
                 (task_id, rid, _now_iso()))
-            # 扫雷⑨-H5：task-logs info 有任务归属校验，任务归属调用者 uid=1
             c.execute("UPDATE agent_tasks SET user_id='1' WHERE id=?", (task_id,))
             db.commit()
         try:
@@ -155,7 +137,6 @@ class TestWorkerNameDisplayUnification:
             _cleanup(cid, [rid])
 
     def test_event_detail_engine_device_uses_credential_name(self):
-        """events 事件详情：engine_device 下发 rc.name（原为 rc.device_name）。"""
         from src.domains.runtime.routes.events import get_event_detail
         cid = _insert_credential(name="事件执行机", device_name="evt-os-host")
         rid = _insert_runtime(cid)

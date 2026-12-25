@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""new-version2 本地部署预检脚本（开发机用，不碰生产）。
-
-在项目根目录执行：python3 verify-local.py
-- 用独立副本库验证迁移幂等 + WAL + 数据保全
-- 校验前端编码（UTF-8 无 BOM、无替换符，防 DEPLOYMENT-REMOTE §6.1 事故）
-"""
 import os, sys, sqlite3, shutil, glob, tempfile
 
 ROOT = os.path.abspath(".")
@@ -29,7 +23,7 @@ os.environ["DEVOPS_DB_PATH"] = tmp_db
 sys.path.insert(0, ROOT)
 from src.api.db_setup import init_database
 init_database()
-init_database()  # 幂等
+init_database()
 
 conn = sqlite3.connect(tmp_db)
 c = conn.cursor()

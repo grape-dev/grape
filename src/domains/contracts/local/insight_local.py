@@ -1,10 +1,3 @@
-"""InsightService LocalProvider — 同实例跨 schema SQL 实现（Issue #699 Phase 5）.
-
-设计依据：docs/weekly-09/grape-unified-implementation-design.md §7.5.
-
-同实例模式：直接查 grape_insight schema（SQLite 用 ins_ 前缀）。
-表名通过 t_insight() 映射，在 GRAPE_SCHEMA_MODE 未启用时返回裸表名（存量零回归）。
-"""
 from __future__ import annotations
 
 import json
@@ -18,13 +11,11 @@ _DOMAIN = "insight"
 
 
 def _t(name: str) -> str:
-    """表名：自有 DSN → 裸名；共享进程库 → 跨 schema 前缀（与 RuntimeServiceLocal 同口径）。"""
     return name if db_registry.uses_own_dsn(_DOMAIN) else t_insight(name)
 from src.domains.contracts.insight_service import InsightService
 
 
 class InsightServiceLocal(InsightService):
-    """同实例模式：直接查 grape_insight schema（SQLite 用 ins_ 前缀）。"""
 
     @property
     def _own_dsn(self) -> bool:
@@ -39,7 +30,6 @@ class InsightServiceLocal(InsightService):
         return db_registry.domain_lock(_DOMAIN) if self._own_dsn else session_manager.db_lock
 
     def log_obs(self, entry: dict) -> Any:
-        """Runtime 写可观测性日志（obs_log）。"""
         with self._lock:
             c = self._db.cursor()
             dedup_key = entry.get("dedup_key") or f"{entry.get('source', '')}:{entry.get('task_id', '')}:{time.time()}"
@@ -66,7 +56,6 @@ class InsightServiceLocal(InsightService):
             return {"ok": True}
 
     def log_llm_usage(self, usage: dict) -> Any:
-        """Runtime 写 LLM 用量（obs_llm_usage）。"""
         with self._lock:
             c = self._db.cursor()
             dedup_key = usage.get("dedup_key") or f"{usage.get('task_id', '')}:{usage.get('seq', 0)}"
@@ -104,7 +93,6 @@ class InsightServiceLocal(InsightService):
             return {"ok": True}
 
     def log_api_latency(self, entry: dict) -> Any:
-        """A 前端延迟上报（api_latency_log）。"""
         with self._lock:
             c = self._db.cursor()
             c.execute(
@@ -127,7 +115,6 @@ class InsightServiceLocal(InsightService):
             return {"ok": True}
 
     def query_metrics(self, repo_key: str, window: str = "1h") -> list:
-        """A 指标聚合查询（obs_metric_rollup）。"""
         with self._lock:
             c = self._db.cursor()
             c.execute(
@@ -143,7 +130,6 @@ class InsightServiceLocal(InsightService):
             return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
 
     def query_slo(self, repo_key: str) -> list:
-        """A SLO 状态查询（obs_slo / obs_slo_snapshots）。"""
         with self._lock:
             c = self._db.cursor()
             c.execute(
@@ -157,7 +143,6 @@ class InsightServiceLocal(InsightService):
             return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
 
     def query_alerts(self, repo_key: str) -> list:
-        """A 告警查询（obs_alert_rules / obs_alert_events）。"""
         with self._lock:
             c = self._db.cursor()
             c.execute(
@@ -177,18 +162,12 @@ class InsightServiceLocal(InsightService):
         return [list(r) for r in _agg(list(engine_ids or []))]
 
     def aggregate_runtime_stats(self) -> dict:
-        """聚合 runtime 数据（events/agent_tasks/agent_runtimes）。
-
-        lib 模式：跨域读必须走 runtime 域 lib（insight 连接在自己库里，读不到 runtime 表）；
-        共享模式：沿用跨 schema SQL（t_runtime 前缀）。
-        """
         from src.domains.runtime import public as _rt
         if _rt.available():
             return _rt.aggregate_counts()
         with self._lock:
             c = self._db.cursor()
             stats: dict[str, Any] = {}
-            # events 统计
             try:
                 c.execute(
                     f"SELECT status, COUNT(*) as cnt "
@@ -200,7 +179,6 @@ class InsightServiceLocal(InsightService):
                 }
             except Exception:
                 stats["events_by_status"] = {}
-            # agent_tasks 统计
             try:
                 c.execute(
                     f"SELECT status, COUNT(*) as cnt "
@@ -212,7 +190,6 @@ class InsightServiceLocal(InsightService):
                 }
             except Exception:
                 stats["tasks_by_status"] = {}
-            # 引擎统计
             try:
                 c.execute(
                     f"SELECT status, COUNT(*) as cnt "

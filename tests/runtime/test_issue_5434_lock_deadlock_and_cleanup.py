@@ -1,12 +1,3 @@
-"""Issue #5434：worker 持锁派发跨线程自死锁 + 90 天清理全表扫冻结。
-
-覆盖验收项：
-- `_dispatch_emit` 在调用方已持 db_lock 时同线程执行（tid 一致），未持锁才进线程池；
-- handoff 同步投递总超时兜底抛 `A2ADispatchTimeout`（不回退 legacy 二次派发）；
-- 排队事件派发超时回滚为 queued（`_requeue_queued_event`）；
-- 调用方持锁时终态 drain 卸载到后台线程（不在持锁线程内联派发）；
-- task_messages 90 天清理默认停用，可经环境变量恢复。
-"""
 import asyncio
 import threading
 import time
@@ -19,7 +10,6 @@ from src.domains.runtime.engine import table_maintenance as tm
 
 
 def test_enqueue_lock_aware_runs_same_thread_when_lock_held(monkeypatch):
-    """调用方持 db_lock → 同线程执行，避免线程池跨线程回取同一把 RLock。"""
     from src.kernel.session_manager import db_lock
 
     seen = []
@@ -38,7 +28,6 @@ def test_enqueue_lock_aware_runs_same_thread_when_lock_held(monkeypatch):
 
 
 def test_enqueue_lock_aware_uses_threadpool_when_no_lock(monkeypatch):
-    """未持锁 → 维持线程池执行（不阻塞事件循环）。"""
     seen = []
 
     def _fake_enqueue(*a, **kw):
@@ -64,7 +53,6 @@ def test_run_handoff_emit_bounded_raises_on_timeout(monkeypatch):
 
 
 def test_run_a2a_dispatch_propagates_timeout_not_fallback(monkeypatch):
-    """超时是「未确认派发」，必须抛出而非回退 legacy 再派一次。"""
     monkeypatch.setattr(
         "src.domains.runtime.pipeline.event_pipeline.is_plugin_mode", lambda: True)
     monkeypatch.setattr(
@@ -106,7 +94,6 @@ def test_requeue_queued_event_rolls_running_back_to_queued():
 
 
 def test_drain_hook_defers_when_caller_holds_lock(monkeypatch):
-    """终态 drain 在调用方持锁时不得内联执行（会压在锁内/自死锁）。"""
     import src.domains.runtime.event_store as es
     from src.kernel.session_manager import db_lock
 
@@ -144,9 +131,6 @@ def test_task_messages_cleanup_env_enables(monkeypatch):
     monkeypatch.setenv("GRAPE_TASK_MESSAGES_CLEANUP_ENABLED", "1")
     assert tm.task_messages_cleanup_enabled() is True
 
-# ---------------------------------------------------------------------------
-# Issue #5434 复审：_not_before 退避统一校验 / 幂等判据 / deferred 失败回滚
-# ---------------------------------------------------------------------------
 
 def _clean_repo(repo: str) -> None:
     from src.kernel.session_manager import db, db_lock
@@ -166,7 +150,6 @@ def _clean_repo(repo: str) -> None:
 
 
 def _insert_materialized_task(repo: str, seq: int, agent: str = "coding") -> None:
-    """写入一条以 queued 事件 seq 为 event_seq 的 agent_tasks（模拟派发已开始）。"""
     import uuid
 
     from src.kernel.session_manager import db, db_lock
@@ -216,7 +199,6 @@ def _make_due(seq: int) -> None:
 
 
 def test_claim_respects_not_before_backoff_then_dispatches(monkeypatch):
-    """带 blocking_seqs 的普通排队事件也必须等 `_not_before` 到期才可 claim。"""
     from datetime import datetime, timedelta, timezone
 
     from src.domains.runtime.event_store import append_event
@@ -256,7 +238,6 @@ def test_claim_respects_not_before_backoff_then_dispatches(monkeypatch):
 
 
 def test_requeue_skips_when_dispatch_already_materialized():
-    """超时只取消 wait_for；agent_tasks 已存在 = 派发已开始，不得回滚二次派发。"""
     from src.domains.runtime.event_store import append_event
     from src.domains.runtime.pipeline.event_pipeline import _requeue_queued_event
 
@@ -274,7 +255,6 @@ def test_requeue_skips_when_dispatch_already_materialized():
 
 
 def test_deferred_handoff_failure_requeues_running_event():
-    """deferred handoff 投递失败必须回滚 queued，不能留 running 空洞。"""
     from src.domains.runtime.event_store import append_event
 
     repo = "gitcode:owner/deferred-5434"
@@ -301,7 +281,6 @@ def test_deferred_handoff_failure_requeues_running_event():
 
 
 def test_lock_aware_dispatch_releases_lock_fast_no_watchdog_hit(monkeypatch):
-    """验收 1：持锁派发在同一线程重入，1s 内释放且看门狗无 held>5s。"""
     from src.kernel import db_lock_metrics as metrics
     from src.kernel.session_manager import db_lock
 
@@ -309,7 +288,7 @@ def test_lock_aware_dispatch_releases_lock_fast_no_watchdog_hit(monkeypatch):
     monkeypatch.setattr(metrics, "_WATCHDOG_REPORTED", {})
 
     def _fake_enqueue(*a, **kw):
-        with db_lock:  # 同线程 RLock 重入，不得跨线程等锁
+        with db_lock:
             pass
         return {"task_id": "t-lock"}
 
@@ -328,7 +307,6 @@ def test_lock_aware_dispatch_releases_lock_fast_no_watchdog_hit(monkeypatch):
 
 
 def test_lock_aware_dispatch_stress_no_acquire_timeout(monkeypatch):
-    """验收 3：20 条 × 3 轮持锁派发不出现 db_lock acquire timeout（同线程重入）。"""
     from src.kernel.session_manager import db_lock
 
     calls = []
@@ -352,7 +330,6 @@ def test_lock_aware_dispatch_stress_no_acquire_timeout(monkeypatch):
 
 
 def test_drain_clears_queue_and_keeps_handoff_count(monkeypatch):
-    """验收 5：drain 后排队清零、交棒次数等于入队条数（不降不重）。"""
     from src.domains.runtime.event_store import append_event
     from src.domains.runtime.pipeline.event_pipeline import drain_queued_a2a
 
@@ -373,7 +350,6 @@ def test_drain_clears_queue_and_keeps_handoff_count(monkeypatch):
 
     def _fake_dispatch(repo_key, seq, agent, evt, **kw):
         seen.append(seq)
-        # 模拟 listener 收敛该事件，释放 stage guard 供同批下一条 claim。
         from src.domains.runtime.event_store import update_event_complete
         update_event_complete(seq, "completed", result="ok")
         return {"status": "ok", "seq": seq, "agent": agent}

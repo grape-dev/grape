@@ -1,15 +1,3 @@
-"""场景用例：身份行在、但 token 不可用 → 不算「已接入仓库平台」。
-
-实弹（2026-11-16 yangaiwu）：清完 PAT 后账号仍被判「已接入 gitcode」——因为
-`external_identities` 里有一条 gitcode 身份行（status=1），但它的 access_token 是历史
-`derived:` 派生密钥、当前解不出来，`refresh_token` 为空。结果是：
-  - `/auth/platform-links` 说 has_any=true（关系/身份都在）
-  - `/repos/member` 去拉仓必然 401 → 页面报「gitcode 授权已过期」
-两处结论相反 = 用户看到的「显示不对」。
-
-口径（FR-33 R7）：入口判据 = 关系行 ∩ 凭据可用（身份 token 能解出非空，或有可用 PAT）。
-不可用的平台从 providers 里剔除，单独放进 `needs_reauth`，前端据此提示重新授权。
-"""
 from __future__ import annotations
 
 import os
@@ -74,7 +62,6 @@ print('DEAD_IDENTITY_OK')
 
 
 def test_live_pat_still_counts(tmp_path):
-    """同一身份行 + 可用 PAT → 必须算已接入（避免过度收紧）。"""
     db = tmp_path / "pat_ok.db"
     code = BOOT.format(db=str(db)) + """
 from src.domains.mgmt.user import db as user_db

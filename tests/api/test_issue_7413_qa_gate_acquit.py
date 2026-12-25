@@ -1,9 +1,3 @@
-"""Issue #7413：QA 放行与拦截结论经合入门禁路径的判定。
-
-放行覆盖显式放行/通过、零值、否定式零残留、历史闭环与已闭环计数，以及缺陷名词作
-产物修饰语的叙述；拦截覆盖真实未闭环、否定式放行、未达成放行条件、部分闭环差额、
-另起主语的限定、独立残余项与英文残余谓语。
-"""
 import json
 import os
 from unittest.mock import patch
@@ -13,8 +7,8 @@ import pytest
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.db_setup import init_database
+from src.kernel.session_manager import db, db_lock
 
 REPO = "gitcode:org/issue7413"
 NUM = 7413

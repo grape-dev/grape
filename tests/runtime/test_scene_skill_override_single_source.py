@@ -1,13 +1,3 @@
-"""场景节点的技能覆盖：任务行的技能名、id 与包必须来自同一条解析命中行。
-
-会话表里的 skill 属于 Agent 配置；节点只覆盖名字、id 仍取会话表时，
-任务按会话的 id 物化技能包、worker 又按节点的名字核对，开工自检即判
-技能与绑定不一致并拒绝执行。节点名字与 id 自相矛盾时同理。
-
-每条用例驱动 run_pipeline，断言它交给入队的 skill_name / skill_id /
-skill_path 三者同源——skill_path 决定物化出的包目录，skill_name 是
-worker 核对的名字。
-"""
 
 import json
 import os
@@ -16,11 +6,11 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
-import src.domains.runtime.pipeline.event_pipeline as ep  # noqa: E402
+import src.domains.runtime.pipeline.event_pipeline as ep
 
 SCENE = "scene-skill-bind"
 AGENT = "issue"
@@ -53,7 +43,6 @@ def _skill(name, path, package):
 
 
 def _seed(repo, node_skill, node_skill_id, session_skill, session_skill_id):
-    """会话带 runtime（backend 非空）——backend 为空时另一条 fallback 会掩盖覆盖分支。"""
     with db_lock:
         c = db.cursor()
         c.execute("INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
@@ -108,7 +97,6 @@ def _run(repo):
 
 
 def test_node_id_wins_and_name_follows_it(captured):
-    """节点名字与 id 指向不同技能行：名字跟着 id 那条走，任务不会名字 A + 包 B。"""
     repo = _repo()
     try:
         sid = _skill("sb-vod", "vod/vod", "sb-vod")
@@ -124,7 +112,6 @@ def test_node_id_wins_and_name_follows_it(captured):
 
 
 def test_node_name_resolves_when_node_has_no_id(captured):
-    """节点只给名字：按名降级命中该行，名字与 id 同源。"""
     repo = _repo()
     try:
         sid = _skill("sb-cli", "vod/sb-cli", "sb-cli")
@@ -140,7 +127,6 @@ def test_node_name_resolves_when_node_has_no_id(captured):
 
 
 def test_unresolved_node_skill_keeps_node_name_for_both(captured):
-    """节点技能解析不到：名字与路径都是节点名，不得回落到会话技能名。"""
     repo = _repo()
     try:
         sess = _skill("sb-session", "vod/sb-session", "sb-session")

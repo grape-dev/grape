@@ -1,11 +1,3 @@
-"""Issue #6586：A2A 直投（未带 queue）与 queue=true 的失败口径一致。
-
-覆盖验收：
-- 未声明 queue 的直投遇「目标引擎不可达」→ 与 queue=true 同口径持久排队；
-- 显式 queue=false 保留 #5418 即时失败语义，但失败事件必带结构化诊断；
-- listener 异步派发失败同样按上述口径收口；
-- 失败事件在 pipeline 视图无任务行时仍透出 failure_info / result_ref / 非空 logs。
-"""
 import asyncio
 import json
 
@@ -205,8 +197,6 @@ def test_failed_event_pipeline_has_diag_and_result_ref_without_task():
 
 
 def test_endpoint_top_level_queue_false_is_explicit(monkeypatch):
-    """端点 body 顶层 queue=false 视为显式（model_fields_set），保留即时失败；
-    同请求未声明 queue 则与 queue=true 同口径转持久排队。"""
     from fastapi.testclient import TestClient
     from src.api.main import app
 
@@ -242,11 +232,6 @@ def test_endpoint_top_level_queue_false_is_explicit(monkeypatch):
 
 
 def test_endpoint_top_level_exception_returns_failed_envelope(monkeypatch):
-    """Issue #7269：兜底 except 不得把内部异常吞成 status=ok+seq=0 假成功。
-
-    注入 TypeError 时响应体必须可机检出 `status=failed`、`error_code` 与
-    `reason`（异常类型:摘要）。
-    """
     from fastapi.testclient import TestClient
     from src.api.main import app
 

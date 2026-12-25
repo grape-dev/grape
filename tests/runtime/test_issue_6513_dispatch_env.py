@@ -1,9 +1,3 @@
-"""Issue #6513：任务派发环境变量装配缺陷回归。
-
-1. claim 时轮换出的新会话 token 必须回填进 claim 响应 env，否则执行端拿到刚被吊销的旧值；
-2. 执行时按 pulls head 对齐后，注入的 ``GRAPE_REVIEW_HEAD_SHA`` 必须与工作区同源，
-   并仅在执行时 pulls.get 真正核验时标注权威来源与取值时点。
-"""
 from __future__ import annotations
 
 import hashlib

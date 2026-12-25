@@ -1,24 +1,3 @@
-"""Mock-backed Playwright acceptance for the admin P0/P1 fixes.
-
-This intentionally does not need a live backend: a tiny static server serves the
-built admin document + assets and Playwright intercepts /api/admin/*. That makes
-the layout/contrast checks deterministic and keeps the test read-only.
-
-Covered:
-- 1440: System LLM delete confirmation is visible, centered, in-viewport, with
-  a real mask/panel z-index above the table (P0-1).
-- 390: sidebar is an off-canvas drawer; hamburger opens it; overlay/Esc close;
-  body scroll locks while open; the document has no horizontal overflow (P0-2).
-- Dark: health green, blue button text and active nav background meet AA 4.5:1
-  (P1-6).
-- /admin/global-workers keeps its URL and renders an overview (P1-8).
-- 500: list error state is independent from the empty state and offers retry
-  (P1-7).
-
-Run (after `pnpm run build`):
-    GRAPE_UX_BUILD_DIR=src/api/frontend/static-dist \
-      pytest tests/e2e/test_admin_ux_p0_mock_browser.py -q -m e2e_ui
-"""
 import json
 import os
 import threading
@@ -30,7 +9,7 @@ import pytest
 
 try:
     from playwright.sync_api import sync_playwright
-except ImportError as exc:  # pragma: no cover - explicit red, never a fake pass
+except ImportError as exc:
     pytest.fail(f"playwright 未安装，管理台 UI 验收未执行：{exc}", pytrace=False)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -121,7 +100,7 @@ class _StaticHandler(SimpleHTTPRequestHandler):
             return str(SHELL / p[len("/static/") :])
         return str(SHELL / "admin.html")
 
-    def log_message(self, *_args):  # silence the test server
+    def log_message(self, *_args):
         pass
 
 
@@ -130,7 +109,7 @@ def browser():
     with sync_playwright() as p:
         try:
             instance = p.chromium.launch()
-        except Exception as exc:  # pragma: no cover - environment without chromium
+        except Exception as exc:
             pytest.fail(f"chromium 不可用：{exc}", pytrace=False)
         try:
             yield instance
@@ -198,7 +177,6 @@ def _new_page(browser, base, width, height, dark=False, gw_error=False):
                 body=json.dumps(payload),
             )
             return
-        # telemetry/engine calls should never reach the network in this test
         route.fulfill(status=200, content_type="application/json", body="{}")
 
     ctx.route("**/api/**", handler)
@@ -297,8 +275,6 @@ def test_p0_2_sidebar_drawer_390_without_horizontal_scroll(browser, base_url):
 
         burger.click()
         page.locator(".sb.is-open").wait_for(state="visible", timeout=3000)
-        # The drawer slides in with a 280ms transition; assert it actually lands
-        # at x=0 instead of sampling the first animation frame.
         page.wait_for_function(
             """() => {
                 const el = document.querySelector('.sb');
@@ -383,7 +359,6 @@ def test_p1_6_dark_contrast_meets_aa(browser, base_url):
         ART.mkdir(exist_ok=True)
         page.screenshot(path=str(ART / "admin-global-workers-dark-1440.png"))
 
-        # P0-1 dark: the same modal must stay readable on the dark card.
         page.goto(base_url + "/admin/system-llm", wait_until="networkidle")
         page.wait_for_selector(".sysllm-table tbody tr", timeout=15000)
         page.locator(".sysllm-danger").first.click()

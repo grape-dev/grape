@@ -1,18 +1,3 @@
-"""Issue #3819 单测：tool_finish 工具名归因 + toolCallId 关联。
-
-根因：ACP tool_call_update 失败/超时场景常只带 toolCallId + status（无
-title/name），三适配器取名仅 title 兜底 → 空名拼出 "Tool  failed"。
-
-本文件验证（对齐 Issue 验收标准）：
-1. 三适配器（hermes / aishell / hwcloud）× {completed, failed} × {缓存命中, 缓存未命中}
-2. tool_call 缓存 toolCallId → 工具名；tool_call_update 取名优先级
-   缓存 → title 解析 → title 原文 → unknown（与 #976 口径一致）
-3. tool_finish 事件 dict 契约 {text, tool, tool_call_id}；tool_use 带 tool_call_id
-4. 缓存挂执行实例：跨 client 实例不串名
-5. 沙箱 acp_wrapper 同口径（内联实现，monkeypatch emit 捕获）
-6. task_log_stream._to_payload 透传 tool_call_id（SSE 前端可按 id join）
-7. 文案恒无双空格："Tool  failed" 匹配数为 0
-"""
 import json
 import os
 import sys
@@ -21,14 +6,14 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import src.domains.runtime.engine.registry  # noqa: E402,F401 先触发（绕开 src.domains.runtime.agents.__init__ 循环导入）
-from src.domains.runtime.agents.acp_tool_names import (  # noqa: E402
+import src.domains.runtime.engine.registry
+from src.domains.runtime.agents.acp_tool_names import (
     ACPToolNameCache,
     resolve_tool_name,
 )
-from src.domains.runtime.agents.hermes_acp import _HermesACPSimpleClient as _HermesClient  # noqa: E402
-from src.domains.runtime.agents.hwcloud_acp import _HwcloudACPSimpleClient as _HwcloudClient  # noqa: E402
-from src.domains.runtime.agents.aishell_acp import _AishellACPClient  # noqa: E402
+from src.domains.runtime.agents.hermes_acp import _HermesACPSimpleClient as _HermesClient
+from src.domains.runtime.agents.hwcloud_acp import _HwcloudACPSimpleClient as _HwcloudClient
+from src.domains.runtime.agents.aishell_acp import _AishellACPClient
 
 
 class _FakeStdin:
@@ -87,9 +72,6 @@ def _assert_no_double_space(text):
     assert "Tool  " not in text, f"empty tool name leaked double space: {text!r}"
 
 
-# ══════════════════════════════════════════════
-# 0. 公共 helper：缓存 + 取名优先级
-# ══════════════════════════════════════════════
 
 class TestResolveToolName:
     def test_priority_cache_over_title(self):
@@ -99,7 +81,6 @@ class TestResolveToolName:
         assert resolve_tool_name("", "write_file") == "write_file"
 
     def test_priority_title_raw(self):
-        # _tool_name_from_title 解析不出（✅ 前缀）但原文非空 → 原文兜底
         assert resolve_tool_name("", "✅ Tool 3") == "✅ Tool 3"
 
     def test_priority_unknown_on_all_empty(self):
@@ -124,17 +105,13 @@ class TestResolveToolName:
         c.remember("t1", "a")
         c.remember("t2", "b")
         c.remember("t3", "c")
-        assert c.lookup("t1") == ""      # 最旧被淘汰
+        assert c.lookup("t1") == ""
         assert c.lookup("t2") == "b" and c.lookup("t3") == "c"
 
 
-# ══════════════════════════════════════════════
-# 1. hermes 适配器
-# ══════════════════════════════════════════════
 
 class TestHermesAdapter:
     def test_update_failed_with_cached_name(self):
-        """验收①：仅 toolCallId+status=failed，同任务先前发过 tool_call → 缓存名归因。"""
         client, messages = _hermes_client()
         client.handle_line(_line(_tool_call(title="write_file")))
         client.handle_line(_line(_tool_call_update(title=None)))
@@ -146,7 +123,6 @@ class TestHermesAdapter:
         _assert_no_double_space(data["text"])
 
     def test_update_failed_without_cache_yields_unknown(self):
-        """验收②：无前置 tool_call 且无 title → unknown，无双空格。"""
         client, messages = _hermes_client()
         client.handle_line(_line(_tool_call_update(tool_call_id="tX", status="failed")))
         finishes = _finish_events(messages)
@@ -167,7 +143,6 @@ class TestHermesAdapter:
         assert _finish_events(messages)[0][1]["tool"] == "unknown"
 
     def test_update_title_wins_when_no_cache(self):
-        """无缓存时 title 原文兜底（非空即用）。"""
         client, messages = _hermes_client()
         client.handle_line(_line(_tool_call_update(tool_call_id="t9", title="read_file")))
         assert _finish_events(messages)[0][1]["tool"] == "read_file"
@@ -179,15 +154,11 @@ class TestHermesAdapter:
         assert uses[0][1]["tool_call_id"] == "t1"
 
     def test_empty_tool_call_update_not_emitted(self):
-        """status 非 completed/failed（如 in_progress）不发 tool_finish。"""
         client, messages = _hermes_client()
         client.handle_line(_line(_tool_call_update(status="in_progress", title=None)))
         assert _finish_events(messages) == []
 
 
-# ══════════════════════════════════════════════
-# 2. hwcloud 适配器
-# ══════════════════════════════════════════════
 
 class TestHwcloudAdapter:
     def test_update_failed_with_cached_name(self):
@@ -218,20 +189,15 @@ class TestHwcloudAdapter:
         assert _finish_events(messages)[0][1]["tool"] == "unknown"
 
     def test_tool_use_carries_tool_call_id(self):
-        """issue #3819：hwcloud tool_use 事件此前不带 tool_call_id，补齐。"""
         client, messages = _hwcloud_client()
         client.handle_line(_line(_tool_call(title="terminal")))
         uses = [m for m in messages if m[0] == "tool_use"]
         assert uses[0][1]["tool_call_id"] == "t1"
 
 
-# ══════════════════════════════════════════════
-# 3. aishell 适配器
-# ══════════════════════════════════════════════
 
 class TestAishellAdapter:
     def test_tool_call_collects_tool_call_id(self):
-        """issue #3819：aishell tool_call 分支此前缺 toolCallId 采集，补齐。"""
         client, messages = _aishell_client()
         client.handle_line(_line(_tool_call(title="bash_tool")))
         uses = [m for m in messages if m[0] == "tool_use"]
@@ -265,7 +231,6 @@ class TestAishellAdapter:
         assert _finish_events(messages)[0][1]["tool"] == "unknown"
 
     def test_update_output_still_extracted(self):
-        """aishell tool_call_update 输出在 content[] 内容块，改名不影响输出提取。"""
         client, messages = _aishell_client()
         client.handle_line(_line({
             "sessionUpdate": "tool_call_update", "toolCallId": "t1",
@@ -276,15 +241,11 @@ class TestAishellAdapter:
         assert results == [("tool_result", "done")]
 
 
-# ══════════════════════════════════════════════
-# 4. 缓存作用域：执行实例隔离（不跨任务串名）
-# ══════════════════════════════════════════════
 
 class TestCacheIsolation:
     @pytest.mark.parametrize("mk", [_hermes_client, _hwcloud_client, _aishell_client],
                              ids=["hermes", "hwcloud", "aishell"])
     def test_same_tool_call_id_does_not_leak_across_instances(self, mk):
-        """client A 缓存 t1=write_file；client B（新任务）同 id 无 title → unknown。"""
         client_a, _ = mk()
         client_a.handle_line(_line(_tool_call(tool_call_id="t1", title="write_file")))
         client_b, messages_b = mk()
@@ -294,9 +255,6 @@ class TestCacheIsolation:
                                               "tool": "unknown", "tool_call_id": "t1"})]
 
 
-# ══════════════════════════════════════════════
-# 5. 沙箱 acp_wrapper（独立脚本，内联同口径）
-# ══════════════════════════════════════════════
 
 class TestACPWrapper:
     @pytest.fixture()
@@ -354,7 +312,6 @@ class TestACPWrapper:
         assert uses[0]["tool_call_id"] == "t1"
 
     def test_update_completed_without_output_emits_tool_result(self, wrapper_env):
-        """Issue #5666：无 rawOutput 的 completed 也落 tool_result（status 摘要）。"""
         wrapper, emitted = wrapper_env
         self._notify(wrapper, _tool_call(title="terminal"))
         self._notify(wrapper, _tool_call_update(status="completed", title=None))
@@ -362,7 +319,6 @@ class TestACPWrapper:
         assert results == [{"kind": "tool_result", "content": "Tool terminal completed"}]
 
     def test_update_failed_without_output_emits_tool_result(self, wrapper_env):
-        """Issue #5666：无 rawOutput 的 failed 也落 tool_result（status 摘要）。"""
         wrapper, emitted = wrapper_env
         self._notify(wrapper, _tool_call(title="write_file"))
         self._notify(wrapper, _tool_call_update(status="failed", title=None))
@@ -370,7 +326,6 @@ class TestACPWrapper:
         assert results == [{"kind": "tool_result", "content": "Tool write_file failed"}]
 
     def test_update_with_output_keeps_single_result_no_duplicate(self, wrapper_env):
-        """有 rawOutput 时行为不回归：只落一条输出，不叠加 status 摘要帧。"""
         wrapper, emitted = wrapper_env
         self._notify(wrapper, _tool_call(title="terminal"))
         self._notify(wrapper, {
@@ -381,9 +336,6 @@ class TestACPWrapper:
         assert results == [{"kind": "tool_result", "content": "ok"}]
 
 
-# ══════════════════════════════════════════════
-# 5b. cloud_worker 转发白名单（Issue #5666）
-# ══════════════════════════════════════════════
 
 class TestCloudWorkerToolFinishForward:
     def test_whitelist_contains_tool_finish(self):
@@ -391,7 +343,6 @@ class TestCloudWorkerToolFinishForward:
         assert "tool_finish" in cw._FORWARD_EVENT_TYPES
 
     def test_tool_finish_payload_passes_through_intact(self):
-        """沙箱轮上报 messages 中 tool_finish 携带 tool/tool_call_id/text 原样透传。"""
         from src.domains.runtime.engine import cloud_worker as cw
         data = {"text": "Tool write_file completed", "tool": "write_file",
                 "tool_call_id": "call-1"}
@@ -406,9 +357,6 @@ class TestCloudWorkerToolFinishForward:
         assert cw._forward_event_message("usage", {"tokens": 1}) is None
 
 
-# ══════════════════════════════════════════════
-# 6. task_log_stream._to_payload 透传（SSE 前端按 id join）
-# ══════════════════════════════════════════════
 
 class TestToPayloadPassthrough:
     def test_tool_use_payload_carries_tool_call_id(self):
@@ -436,9 +384,6 @@ class TestToPayloadPassthrough:
         assert p["tool_call_id"] == ""
 
 
-# ══════════════════════════════════════════════
-# 7. 落库口径：工具名进 task_messages.tool 列
-# ══════════════════════════════════════════════
 
 class TestNormalizeMessage:
     def test_tool_finish_dict_lands_tool_column(self):
@@ -468,9 +413,6 @@ class TestNormalizeMessage:
         assert tool_call_id == ""
 
 
-# ══════════════════════════════════════════════
-# 8. 持久化回源：task_messages.tool_call_id（SSE 补发 / 跨 master 尾随 / /messages）
-# ══════════════════════════════════════════════
 
 class TestToolCallIdPersistence:
     def _persist(self, task_id="t3819"):
@@ -529,9 +471,6 @@ class TestToolCallIdPersistence:
             db.commit()
 
 
-# ══════════════════════════════════════════════
-# 9. direct 归档文案：agent_logs.msg 不出现 dict repr
-# ══════════════════════════════════════════════
 
 class TestArchiveLogMessage:
     def test_tool_finish_dict_uses_text(self):

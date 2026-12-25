@@ -1,8 +1,3 @@
-"""Codex → opengw proxy: strips unsupported tools (web_search) from responses API body.
-
-Run as a background service on port 18899.
-Codex config base_url should point to http://127.0.0.1:18899/v1
-"""
 import http.server, json, sys, requests, urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -14,10 +9,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get('Content-Length', 0))
         body = self.rfile.read(length) if length else b''
 
-        # Get auth from incoming request
         auth = self.headers.get('Authorization', '')
 
-        # Strip unsupported tools from body
         try:
             data = json.loads(body)
             tools = data.get('tools', [])
@@ -29,7 +22,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:
             pass
 
-        # Forward to opengw via requests (explicit headers, no auto-override)
         url = f"https://opengw.clouddeveloper.club{self.path}"
         fwd_headers = {
             'Authorization': auth,

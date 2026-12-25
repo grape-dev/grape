@@ -1,13 +1,3 @@
-"""Issue #6759: same-credential Worker instances must be visible and diagnosed.
-
-Two Workers started with the same runtime credential register one stable identity
-(credential + engine uid) and overwrite each other's device name and engine row. The
-register path now records each Worker process as a leased instance and returns a
-conflict diagnosis naming the instances and the working directories involved.
-
-These cases drive the real HTTP register/heartbeat path, so the lease bookkeeping and
-the conflict reply are proven through the route a Worker actually calls.
-"""
 import hashlib
 import os
 import sys
@@ -15,9 +5,9 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 
 def _client():
@@ -103,7 +93,6 @@ def test_second_instance_reports_conflict_and_keeps_first_device_name():
         assert "worker-a" in message and "worker-b" in message
         assert "/srv/worker-a" in message and "/srv/worker-b" in message
         assert "停用重复实例" in message and "配置独立凭据" in message
-        # 后注册实例不得静默覆盖既有设备名（执行环境标识保持稳定）。
         assert _device_name(cid) == "worker-a"
         assert len(_instance_rows(cid)) == 2
     finally:

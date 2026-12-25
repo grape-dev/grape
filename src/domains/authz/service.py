@@ -1,14 +1,3 @@
-"""authz 域 · 判定内核（模型 v3：授予并集 → 三轴收窄 → 结论）。
-
-对应 `permission-model-v2.md`：
-- 授予 = 绑定并集 ∪ 组织默认档 ∪ 系统授予；
-- 无 deny：错配靠改角色/撤销，紧急止损靠主体禁用（2026-12-07 决策）；
-- 收窄三轴：范围 → 档位（mutating）→ 凭据类型（requires_credential）；
-- 有效结果 = allow + reason + matched；
-- auth 不持有时间维度（凭据过期、任务终态归认证侧）。
-
-本模块只做数据与判定，不做 HTTP（见 routes.py）。
-"""
 
 from __future__ import annotations
 
@@ -21,10 +10,8 @@ from typing import Any
 
 from src.domains.authz import db
 
-# 五域闭集
 SCOPE_DOMAINS = ("platform", "org", "repo", "self", "global")
 
-# reason 码（与模型文档保持一致）
 ALLOW = "ALLOW"
 UNKNOWN_CAPABILITY = "UNKNOWN_CAPABILITY"
 CAPABILITY_RETIRED = "CAPABILITY_RETIRED"
@@ -42,7 +29,6 @@ CREDENTIAL_KIND_NOT_ALLOWED = "CREDENTIAL_KIND_NOT_ALLOWED"
 ACTOR_MISSING = "ACTOR_MISSING"
 SUBJECT_DISABLED = "SUBJECT_DISABLED"
 
-# 中文文案（配置页/解释页一律用中文；能力码只作副标题或 tooltip）
 REASON_LABELS_ZH: dict[str, str] = {
     ALLOW: "允许",
     UNKNOWN_CAPABILITY: "未知能力（未登记）",
@@ -234,7 +220,7 @@ def _json_list(raw: Any) -> list[str]:
         return []
     try:
         value = json.loads(raw) if isinstance(raw, str) else raw
-    except Exception:  # noqa: BLE001
+    except Exception:
         return []
     return [str(x) for x in value] if isinstance(value, list) else []
 
@@ -263,7 +249,6 @@ def scope_domain(scope_ref: str) -> str:
     return ""
 
 
-# ------------------------------------------------------------------ 读取
 
 def get_subject(ref: str) -> dict | None:
     if not ref:
@@ -304,14 +289,12 @@ def _bump() -> None:
     c.commit()
 
 
-# ------------------------------------------------------------------ 写入
 
 def _audit_change(event_type: str, detail: dict) -> None:
-    """认证/授权写入审计；失败只告警，不回滚已提交的权限变更。"""
     try:
         from src.domains.mgmt.auth.audit import log_audit
         log_audit(event_type, operator_id=str(detail.get("operator_id") or "system"), detail=detail)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         from src.kernel.config import log
         log.warning(f"authz audit failed event={event_type}: {exc}")
 
@@ -370,8 +353,6 @@ def _validate_selector(selector: dict) -> None:
         raise ValueError("SELECTOR_MUTATING_INVALID")
 
 
-# <undecided: 需要能力目录变更频率与陈旧容忍度测量>；目录写入时会主动失效。
-# 未显式配置 GRAPE_AUTHZ_CAPABILITY_CATALOG_TTL 时不启用缓存（每次查库）。
 def _capability_catalog_ttl_seconds() -> float | None:
     raw = os.environ.get("GRAPE_AUTHZ_CAPABILITY_CATALOG_TTL", "").strip()
     if not raw:
@@ -394,7 +375,6 @@ def _invalidate_capability_catalog() -> None:
 
 
 def _capability_catalog() -> dict[str, dict]:
-    """一次取回能力目录，短 TTL 缓存；目录写入时主动失效。"""
     conn = db.conn()
     cached = _capability_catalog_cache
     if (_CAPABILITY_CATALOG_TTL_SECONDS is not None
@@ -451,7 +431,6 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
           exclusions: list[str] | None = None, granted_by: str = "system",
           org_id: str = "", valid_until: float | None = None,
           layer: str = "") -> dict:
-    """授包：主体 × 包 × scope + 减项；同三元组仅一条 active（幂等）。"""
     subject = get_subject(subject_ref)
     if not subject:
         raise ValueError(f"UNKNOWN_SUBJECT: {subject_ref}")
@@ -475,8 +454,6 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
     layer = layer or _scope_layer(scope_ref)
 
     caps = bundle_caps(bundle)
-    # 组织包含其仓库：org 作用域绑定可携带 repo 域能力（成员只读位即按此授权）。
-    # 反向不成立——repo 作用域只承载 repo 域能力，免得组织能力借仓库作用域外溢。
     ok_domains = (domain, "repo") if domain == "org" else (domain,)
     for code in caps:
         cap = get_capability(code)
@@ -561,19 +538,9 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
 
 
 def backfill_legacy_api_keys() -> dict:
-    """One-time startup backfill for API keys created before explicit grants.
-
-    Copies the owner's currently active bindings to unbound legacy key subjects.
-    The meta marker makes this run once; keys created afterwards stay ungranted.
-    """
     c = db.conn()
-    # api_tokens belongs to the mgmt main DB; authz tables may live in their own
-    # sqlite connection in local/test setups, so read token facts from the main DB.
     from src.kernel import session_manager as _sm
     _main = _sm.db
-    # The cutoff freezes the legacy key set; later-created keys are never auto-granted.
-    # No completion marker: reconcile may add owner bindings after startup, so each
-    # startup retries keys still lacking active bindings.
     row = c.execute("SELECT v FROM grape_t_auth_meta WHERE k='api_key_legacy_backfill_cutoff'").fetchone()
     if row:
         cutoff = int(row["v"] or 0)
@@ -617,7 +584,7 @@ def backfill_legacy_api_keys() -> dict:
                      b["template_version"], b["caps_snapshot"], b["valid_from"], b["valid_until"], b["layer"]),
                 )
                 copied += 1
-            except Exception as exc:  # noqa: BLE001 - keep backfilling other rows, but surface failures
+            except Exception as exc:
                 failed += 1
                 from src.kernel.config import log as _log
                 _log.warning(
@@ -652,7 +619,6 @@ def org_default(org_id: str) -> str:
 
 
 def add_org_repo(org_id: str, repo_key: str, default_read: bool = True) -> None:
-    """记录单仓默认（selected/members 白名单）；真源仍是 managed_repos，这里只存开关。"""
     c = db.conn()
     key = f"repo_default:{org_id}:{repo_key}"
     value = "1" if default_read else "0"
@@ -665,7 +631,6 @@ def add_org_repo(org_id: str, repo_key: str, default_read: bool = True) -> None:
                                                   "default_read": bool(default_read)})
 
 
-# ------------------------------------------------------------------ 授予计算
 
 def _scope_layer(scope_ref: str) -> str:
     if scope_ref == "platform":
@@ -692,7 +657,6 @@ def _scope_candidates(scope_ref: str) -> set[str]:
 
 
 def _active_bindings_nearest(subject_id: str, scope_ref: str) -> list[dict]:
-    """最近一层：命中层整体接管；同层并集；管理员包始终叠加。"""
     rows = db.conn().execute(
         "SELECT b.*, u.code AS bundle_code, u.selector, u.version AS bundle_version"
         " FROM grape_t_auth_binding b JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
@@ -736,7 +700,6 @@ def _binding_caps(row: dict, cap_map: dict[str, dict] | None = None) -> set[str]
 
 
 def caps_for(subject_id: str, scope_ref: str) -> set[str]:
-    """按最近一层取绑定（v3 就近覆盖），返回能力集合。"""
     return _caps_from_rows(_active_bindings(subject_id, scope_ref))
 
 
@@ -748,7 +711,6 @@ def _caps_from_rows(rows: list[dict], cap_map: dict[str, dict] | None = None) ->
 
 
 def caps_for_pairs(scope_pairs: list[tuple[str, str]]) -> dict[tuple[str, str], set[str]]:
-    """一次查询多个 (subject_id, scope_ref) 的能力集合（与 caps_for 同语义）。"""
     pairs = sorted({(str(sid), str(scope)) for sid, scope in scope_pairs if sid and scope})
     if not pairs:
         return {}
@@ -829,7 +791,6 @@ def _is_member(subject: dict, org_id: str) -> bool:
 
 def default_caps(subject: dict, scope_ref: str,
                  cap_map: dict[str, dict] | None = None) -> set[str]:
-    """组织默认档：只读基线，只给 repo 域 mutating=0 的能力；服务主体不吃（FR-16）。"""
     if subject.get("kind") == "service":
         return set()
     parts = _parse_scope(scope_ref)
@@ -839,7 +800,6 @@ def default_caps(subject: dict, scope_ref: str,
     mode = org_default(org)
     if mode == "none":
         return set()
-    # FR-06：默认档必须校验仓库归属——归属未知即 fail-closed（all 也不放行）
     row = db.conn().execute(
         "SELECT v FROM grape_t_auth_meta WHERE k=?", (f"repo_default:{org}:{repo}",)
     ).fetchone()
@@ -871,7 +831,6 @@ def _credential_allowed(cap: dict, credential: dict) -> bool:
 
 def narrow(caps: set[str], scope_ref: str, credential: dict,
            cap_map: dict[str, dict] | None = None) -> tuple[set[str], str, str]:
-    """三轴收窄：范围 → 档位 → 凭据类型。返回 (caps, reason, matched)。"""
     scopes = credential.get("scopes") or []
     if scopes and scope_ref not in scopes:
         return set(), SCOPE_OUT_OF_CREDENTIAL, f"范围不在白名单：{scope_ref}"
@@ -893,10 +852,8 @@ def narrow(caps: set[str], scope_ref: str, credential: dict,
     return out, "", ""
 
 
-# ------------------------------------------------------------------ 判定
 
 def decide(req: dict) -> dict:
-    """判定链 0–6；外包 A13 可观测（Metrics + Tempo span + Pyroscope feature）。"""
     from src.domains.authz.observability import observe_decision
     from src.kernel.otel import annotate_current_span, feature_span
     from src.kernel.profiling import feature_profile
@@ -917,7 +874,6 @@ def decide(req: dict) -> dict:
 
 
 def _decide_impl(req: dict) -> dict:
-    """判定链 0–6。req: subject / actor? / capability / scope / credential? / task_id?"""
     cap_map = _capability_catalog()
     subject = get_subject(req.get("subject", ""))
     if not subject or subject.get("status") != "active":
@@ -955,15 +911,12 @@ def _decide_impl(req: dict) -> dict:
 
     rows = _active_bindings_nearest(eff["id"], scope_ref)
     caps = _caps_from_rows(rows, cap_map)
-    # 资源层绑定存在时，它就是最近一层，默认档不再并入；否则默认档兜底。
     repo_bound = any(_scope_layer(r["scope_ref"]) == "resource" for r in rows)
     has_binding = repo_bound
     if domain == "repo" and not repo_bound:
         caps |= default_caps(eff, scope_ref, cap_map)
 
     if cap["code"] not in caps:
-        # 只有「该 scope 一条绑定都没有 + 默认档 none」才归因到默认档；
-        # 有绑定但不够 → 档位/能力不足，不许把两种原因混报。
         if domain == "repo" and not has_binding and org_default(parts.get("org", "")) == "none":
             return _d(False, ORG_DEFAULT_NONE, "组织默认档为 none 且无匹配包")
         return _d(False, TIER_INSUFFICIENT, f"未命中包：{cap['code']}")
@@ -982,7 +935,6 @@ def _d(allow: bool, reason: str, matched: str = "") -> dict:
 
 
 def log_decision(req: dict, res: dict) -> None:
-    """写判定流水；外包 A13 可观测（Metrics + Tempo span + Pyroscope feature）。"""
     from src.domains.authz.observability import observe_decision_log_write
     from src.kernel.otel import feature_span
     from src.kernel.profiling import feature_profile
@@ -1013,9 +965,6 @@ def _log_decision_impl(req: dict, res: dict) -> None:
     db.conn().commit()
 
 
-# 判定流水留存窗口：<undecided: 需要业务留存要求或流水增长率实测>；
-# 未显式配置 GRAPE_AUTHZ_DECISION_RETENTION_DAYS 时不回收（无默认窗口），
-# mgmt 进程小时级回收仅在显式配置窗口后生效。
 def decision_retention_days() -> int | None:
     raw = os.environ.get("GRAPE_AUTHZ_DECISION_RETENTION_DAYS", "").strip()
     if not raw:
@@ -1028,7 +977,6 @@ def decision_retention_days() -> int | None:
 
 
 def prune_decisions(days: int | None = None) -> int:
-    """删除超过留存窗口的判定流水，返回删除行数；未配置或 <= 0 表示不回收。"""
     window = decision_retention_days() if days is None else int(days)
     if window is None or window <= 0:
         return 0
@@ -1040,7 +988,6 @@ def prune_decisions(days: int | None = None) -> int:
     return deleted
 
 
-# ------------------------------------------------------------------ 目录 / 包 / 绑定（配置面）
 
 ACTION_SET = {
     "read", "list", "create", "write", "delete", "push",
@@ -1065,7 +1012,6 @@ def validate_capability_code(code: str) -> tuple[str, str, str]:
 
 
 def registry_sync(module: str, capabilities: list[dict]) -> dict:
-    """manifest 同步：登记新能力码（幂等）；retired 不可复活。"""
     c = db.conn()
     applied: list[str] = []
     rejected: list[dict] = []
@@ -1137,7 +1083,7 @@ def list_bundles(org_id: str = "") -> list[dict]:
         if item.get("selector"):
             try:
                 item["selector"] = json.loads(item["selector"])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         item["name_zh"] = BUNDLE_LABELS_ZH.get(item["code"], item["code"])
         out.append(item)
@@ -1171,7 +1117,6 @@ def _bundle_detail(bundle: dict, cap_map: dict[str, dict],
 
 
 def bundle_capability_details(code: str, org_id: str = "") -> dict:
-    """角色详情：展开 selector 后的能力项（含中文名/分类/读写）。"""
     bundle = get_bundle(code, org_id) or get_bundle(code, "")
     if not bundle:
         raise ValueError("UNKNOWN_BUNDLE")
@@ -1179,7 +1124,6 @@ def bundle_capability_details(code: str, org_id: str = "") -> dict:
 
 
 def bundle_capability_details_batch(codes: list[str], org_id: str = "") -> dict[str, dict]:
-    """批量角色详情：角色与能力目录各查一次，避免逐角色 N 次查询。"""
     if not codes:
         return {}
     rows = db.conn().execute(
@@ -1293,7 +1237,6 @@ def list_bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None 
 
 def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None,
                               *, with_capabilities: bool = False) -> list[dict]:
-    """按一组 subject_ref 查询绑定（SQL IN，避免全量读取后过滤）。"""
     refs = [str(x) for x in subject_refs if str(x)]
     if not refs:
         return []
@@ -1318,7 +1261,6 @@ def list_bindings_for_subjects(subject_refs: list[str], limit: int | None = None
 
 
 def _attach_binding_capabilities(items: list[dict]) -> list[dict]:
-    """Resolve each binding's own bundle (by id) so callers never guess its org."""
     if not items:
         return items
     bundle_ids = sorted({str(it.get("bundle_id") or "") for it in items if it.get("bundle_id")})
@@ -1353,7 +1295,6 @@ def _attach_binding_capabilities(items: list[dict]) -> list[dict]:
     return items
 
 
-# <undecided: 需要单页规模实测>；limit 为 None 时不附加 LIMIT（不设默认上限）。
 def list_subjects(kind: str = "", q: str = "", limit: int | None = None) -> list[dict]:
     sql = "SELECT id,kind,external_ref,status,accountable,origin FROM grape_t_auth_subject WHERE 1=1"
     params: list[Any] = []
@@ -1386,7 +1327,6 @@ def set_subject_status(external_ref: str, status: str) -> dict:
     return {"updated": 1 if row else 0, "id": row["id"] if row else ""}
 
 
-# <undecided: 需要单页规模实测>；limit 为 None 时不附加 LIMIT（不设默认上限）。
 def list_decisions(scope: str = "", reason: str = "", since: float = 0.0,
                    limit: int | None = None, subject_ref: str = "") -> list[dict]:
     sql = (
@@ -1412,7 +1352,6 @@ def list_decisions(scope: str = "", reason: str = "", since: float = 0.0,
 
 def effective(subject_ref: str, capability: str, scope: str, actor: str = "",
               credential_kind: str = "jwt", tier: str = "write") -> dict:
-    """解释面：不写审计，只回答命中链路（支持按凭据类型/档位解释）。"""
     req = {
         "subject": subject_ref, "capability": capability, "scope": scope,
         "actor": actor or None, "credential": {"kind": credential_kind, "tier": tier},
@@ -1428,13 +1367,11 @@ def effective(subject_ref: str, capability: str, scope: str, actor: str = "",
     }
 
 
-# ------------------------------------------------------------------ 种子（测试与首启）
 
 SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("repo.code.read", "repo", "code", "read", 0, "any"),
     ("repo.code.push", "repo", "code", "push", 1, "any"),
     ("repo.code.delete", "repo", "code", "delete", 1, "any"),
-    # 标签 / 里程碑治理（maintainer 及以上）
     ("repo.label.write", "repo", "label", "write", 1, "jwt|key"),
     ("repo.milestone.write", "repo", "milestone", "write", 1, "jwt|key"),
     ("repo.issue.read", "repo", "issue", "read", 0, "any"),
@@ -1482,7 +1419,6 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("self.notification.write", "self", "notification", "write", 1, "jwt"),
     ("self.password.write", "self", "password", "write", 1, "jwt"),
     ("global.skill.read", "global", "skill", "read", 0, "any"),
-    # 项目场景（/api/scenes，repo 上下文在 query/会话里）
     ("repo.scene.read", "repo", "scene", "read", 0, "any"),
     ("repo.scene.create", "repo", "scene", "create", 1, "jwt|key"),
     ("repo.scene.update", "repo", "scene", "update", 1, "jwt|key"),
@@ -1490,36 +1426,28 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("repo.scene.copy", "repo", "scene", "copy", 1, "jwt|key"),
     ("repo.scene.apply", "repo", "scene", "apply", 1, "jwt|key"),
     ("repo.scene.reveal", "repo", "scene", "reveal", 1, "jwt"),
-    # 流水线（runtime 进程 /api/pipeline）
     ("repo.pipeline.read", "repo", "pipeline", "read", 0, "any"),
-    # 自动化（/api/autopilot）
     ("repo.autopilot.read", "repo", "autopilot", "read", 0, "any"),
     ("repo.autopilot.create", "repo", "autopilot", "create", 1, "jwt|key"),
     ("repo.autopilot.update", "repo", "autopilot", "update", 1, "jwt|key"),
     ("repo.autopilot.delete", "repo", "autopilot", "delete", 1, "jwt|key"),
     ("repo.autopilot.trigger", "repo", "autopilot", "trigger", 1, "jwt|key"),
     ("repo.autopilot.subscribe", "repo", "autopilot", "subscribe", 1, "jwt|key"),
-    # 项目知识库（/api/knowledge）
     ("repo.knowledge.read", "repo", "knowledge", "read", 0, "any"),
     ("repo.knowledge.create", "repo", "knowledge", "create", 1, "jwt|key"),
     ("repo.knowledge.update", "repo", "knowledge", "update", 1, "jwt|key"),
     ("repo.knowledge.delete", "repo", "knowledge", "delete", 1, "jwt|key"),
-    # 市场场景（/api/scenes/market，平台管理）
     ("platform.scene_market.read", "platform", "scene_market", "read", 0, "jwt|key"),
     ("platform.scene_market.write", "platform", "scene_market", "write", 1, "jwt|key"),
-    # IM 渠道（/api/im）
     ("self.im.read", "self", "im", "read", 0, "jwt|key"),
     ("self.im.write", "self", "im", "write", 1, "jwt|key"),
-    # Agent 运行时（/api/runtime）
     ("self.runtime.read", "self", "runtime", "read", 0, "jwt|key"),
     ("self.runtime.write", "self", "runtime", "write", 1, "jwt|key"),
-    # 可观测性（insight /api/obs）
     ("org.observability.read", "org", "observability", "read", 0, "jwt|key"),
 ]
 
 
 def seed_min() -> None:
-    """最小种子：能力目录 + 系统包（测试与首启用；生产走 registry/sync）。"""
     c = db.conn()
     ins = "INSERT IGNORE INTO" if c.dialect == "mysql" else "INSERT OR IGNORE INTO"
     for code, domain, resource, action, mutating, cred in SEED_CAPABILITIES:
@@ -1567,7 +1495,6 @@ def seed_min() -> None:
             "SELECT id, version FROM grape_t_auth_bundle WHERE code=? AND org_id=''", (code,)
         ).fetchone()
         if row:
-            # 已存在的系统角色：重写选择器并重建静态展开，保证部署/重启后自动吸收新能力
             if sel:
                 bid = row["id"] if isinstance(row, dict) else row[0]
                 c.execute(
@@ -1584,8 +1511,6 @@ def seed_min() -> None:
                         " VALUES(?,?)",
                         (bid, cap),
                     )
-                # 存量 binding 的 caps_snapshot 是授权时快照；系统 bundle 升级后必须同步，
-                # 否则 effective 仍按旧快照判 deny。
                 c.execute(
                     "UPDATE grape_t_auth_binding SET caps_snapshot=?, template_version=?"
                     " WHERE bundle_id=? AND status='active'",
