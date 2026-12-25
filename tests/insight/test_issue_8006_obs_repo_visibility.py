@@ -1,0 +1,103 @@
+import pytest
+
+HOSTED = "gitcode:grape-dev/grape"
+
+
+def _team_user():
+    return {"id": 8006, "username": "obs8006", "gitcode_id": "g8006", "org_id": "36"}
+
+
+def _personal_user():
+    return {"id": 8006, "username": "obs8006", "gitcode_id": "g8006", "org_id": ""}
+
+
+def test_team_org_hosted_repo_visible_when_projection_fails(monkeypatch):
+    from src.domains.insight.observability import overview as ov
+    from src.domains.mgmt import public as mgmt_public
+
+    monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: False)
+    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: [])
+    monkeypatch.setattr(mgmt_public, "_filter_repos", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("projection failed")))
+    monkeypatch.setattr(mgmt_public, "org_managed_repos", lambda uid, org="": [{"repo_key": HOSTED}])
+
+    assert ov.visible_repo_keys(_team_user()) == [HOSTED]
+
+
+def test_lock_timeout_visible_lookup_is_not_empty_scope(monkeypatch):
+    from src.domains.insight.observability import overview as ov
+    from src.domains.mgmt import public as mgmt_public
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
+
+    monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: False)
+    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: (_ for _ in ()).throw(LockAcquireTimeout(5.0, 5.0)))
+    with pytest.raises(LockAcquireTimeout):
+        ov.visible_repo_keys(_team_user())
+
+
+def test_personal_scope_uses_cache_keys_without_list_projection(monkeypatch):
+    from src.domains.insight.observability import overview as ov
+    from src.domains.mgmt import public as mgmt_public
+
+    monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: True)
+    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: [{"repo_key": HOSTED}])
+    monkeypatch.setattr(mgmt_public, "_filter_repos", lambda *a, **k: (_ for _ in ()).throw(AssertionError("list projection must not run in personal scope")))
+    monkeypatch.setattr(mgmt_public, "org_managed_repos", lambda uid, org="": [])
+    monkeypatch.setattr(mgmt_public, "list_owned_managed_repos", lambda names: [])
+
+    assert ov.visible_repo_keys(_personal_user()) == [HOSTED]
+
+
+def test_runtime_history_returns_200_for_hosted_repo_page_request(monkeypatch):
+    from fastapi.testclient import TestClient
+    from src.api.deps import require_org_member
+    from src.api.main import app
+    from src.domains.insight.observability import overview as ov
+    from src.domains.insight.observability import rollup
+    from src.domains.mgmt import public as mgmt_public
+    from src.domains.runtime import public as rt_public
+
+    monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: False)
+    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: [])
+    monkeypatch.setattr(mgmt_public, "_filter_repos", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("projection failed")))
+    monkeypatch.setattr(mgmt_public, "org_managed_repos", lambda uid, org="": [{"repo_key": HOSTED}])
+    monkeypatch.setattr(rt_public, "runtime_credentials_visible_rows", lambda **k: [])
+    monkeypatch.setattr(rollup, "runtime_history", lambda ids, range_str="6h": {
+        "range": range_str, "bucket_seconds": 300, "buckets": [], "series": {},
+    })
+
+    app.dependency_overrides[require_org_member] = lambda: _team_user()
+    try:
+        with TestClient(app) as cli:
+            r = cli.get(
+                "/api/obs/runtimes/history",
+                params={"range": "6h", "repo": "grape-dev/grape"},
+                headers={"X-Org-ID": "36", "X-Repo-Key": HOSTED},
+            )
+            assert r.status_code == 200, r.text
+    finally:
+        app.dependency_overrides.pop(require_org_member, None)
+
+
+def test_runtime_history_keeps_404_for_unauthorized_repo(monkeypatch):
+    from fastapi.testclient import TestClient
+    from src.api.deps import require_org_member
+    from src.api.main import app
+    from src.domains.mgmt import public as mgmt_public
+
+    monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: False)
+    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: [])
+    monkeypatch.setattr(mgmt_public, "_filter_repos", lambda *a, **k: [])
+    monkeypatch.setattr(mgmt_public, "org_managed_repos", lambda uid, org="": [])
+
+    app.dependency_overrides[require_org_member] = lambda: _team_user()
+    try:
+        with TestClient(app) as cli:
+            r = cli.get(
+                "/api/obs/runtimes/history",
+                params={"range": "6h", "repo": "grape-dev/grape"},
+                headers={"X-Org-ID": "36", "X-Repo-Key": HOSTED},
+            )
+            assert r.status_code == 404, r.text
+            assert r.json()["detail"]["message"] == "repo not found"
+    finally:
+        app.dependency_overrides.pop(require_org_member, None)
