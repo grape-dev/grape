@@ -28,8 +28,6 @@ import threading
 import time
 import weakref
 
-import pymysql
-
 from src.kernel.config import log
 
 # ── 长连接健活参数（2026-11 生产实测：mgmt 进程全站卡顿 40~100s）─────────────
@@ -177,9 +175,27 @@ def _enable_tcp_keepalive(conn) -> None:
         log.debug(f"mysql_compat: enable tcp keepalive failed: {e}")
 
 
+def _require_pymysql():
+    """按需导入 PyMySQL；缺失时给出明确安装提示。"""
+    try:
+        import pymysql
+    except ImportError as exc:
+        raise ImportError(
+            "PyMySQL is required for the MySQL backend but is not installed. "
+            'Install it with: pip install "pymysql>=1.1" or pip install -e ".[mysql]"'
+        ) from exc
+    return pymysql
+
+
+def __getattr__(name):
+    if name == "pymysql":
+        return _require_pymysql()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _pymysql_connect(**kwargs):
     """PooledDB creator：建连 + 打开 keepalive（池内每条连接都走这里）。"""
-    conn = pymysql.connect(**kwargs)
+    conn = _require_pymysql().connect(**kwargs)
     _enable_tcp_keepalive(conn)
     # 服务端版本决定 TEXT 默认值的表达形态（见 text_default_mode）：池里每条连接都会
     # 走这里，所以迁移/建表任何入口都拿得到真实版本，不依赖调用方先探测。
@@ -1537,7 +1553,7 @@ class MySQLCompatDB:
         调用方用完必须关闭（建议 with）；真断开即释放其上持有的所有连接级状态
         （命名锁、临时表、用户变量）。接口同 sqlite3.Connection 的最小子集。
         """
-        return DedicatedConnection(pymysql.connect(**_dedicated_connect_params(self._cfg)))
+        return DedicatedConnection(_require_pymysql().connect(**_dedicated_connect_params(self._cfg)))
 
 
 def _dedicated_connect_params(cfg: dict) -> dict:

@@ -11,8 +11,6 @@ import os
 import threading
 import logging
 
-import pymysql
-
 log = logging.getLogger(__name__)
 
 _lock = threading.Lock()
@@ -58,6 +56,9 @@ def _admin_db_config() -> dict:
 def _get_conn():
     """获取/复用 admin 库连接（线程安全，惰性创建）。"""
     global _conn
+    from src.kernel.mysql_compat import _require_pymysql
+
+    pymysql = _require_pymysql()
     if _conn is None:
         _conn = pymysql.connect(autocommit=True, **_admin_db_config())
     try:

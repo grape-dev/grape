@@ -36,7 +36,7 @@ install: ## Install package in editable mode (core deps only)
 install-dev: ## Install with dev dependencies (pytest, playwright, etc.)
 	$(PYTHON) -m pip install -e ".[dev]"
 
-install-all: ## Install with all optional dependencies (mysql, obs, im, dev)
+install-all: ## Install with all optional dependencies (mysql, obs, im)
 	$(PYTHON) -m pip install -e ".[all]"
 
 install-worker: ## Install worker-only dependencies
