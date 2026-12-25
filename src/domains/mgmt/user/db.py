@@ -26,6 +26,11 @@ from src.kernel.db_lock_metrics import LockAcquireTimeout
 from src.kernel.tags import MAX_TAGS, encode_tags, parse_tags
 from src.kernel.ttl_cache import TTLCache
 
+# 数值口径（Issue #7861，架构守护 B2 五源登记；待决策清单见 docs/issue-7861/pending-values.md）：
+#   SKILL_CATEGORY_CACHE_TTL   = 60s / 上界 600s <undecided: 技能分类变更频率与命中率/陈旧容忍度测量>；
+#   CATEGORY_DICT_CACHE_TTL    = 60s / 上界 600s <undecided: 分类字典命中率/陈旧容忍度测量>；
+#   SKILL_SCENE_STATS_CACHE_TTL = 30s / 上界 300s <undecided: 场景映射命中率/陈旧容忍度测量>。
+# 未实测前按占位值上线，env 可配且保留 10 倍上界防护；场景写路径经 invalidate_scene_cache 失效。
 SKILL_CATEGORY_CACHE = TTLCache(
     "skill-categories", ttl_provider=lambda: env_int("SKILL_CATEGORY_CACHE_TTL", 60, maximum=600))
 CATEGORY_DICT_CACHE = TTLCache(

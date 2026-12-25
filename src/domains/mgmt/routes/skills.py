@@ -47,6 +47,11 @@ router = APIRouter(prefix="/api/skills", tags=["skills"])
 
 from src.kernel.ttl_cache import TTLCache
 
+# 数值口径（Issue #7861，架构守护 B2 五源登记；待决策清单见 docs/issue-7861/pending-values.md）：
+#   SKILL_FEATURED_CACHE_TTL    = 30s / 上界 300s <undecided: 精选页命中率/陈旧容忍度测量>；
+#   SKILL_AGENT_STATS_CACHE_TTL = 30s / 上界 300s <undecided: agent-stats 命中率/陈旧容忍度测量>；
+#   SKILL_AI_FILL_CACHE_TTL     = 600s / 上界 3600s <undecided: ai-fill 重复请求率/陈旧容忍度测量>。
+# 未实测前按占位值上线，env 可配且保留 10 倍上界防护（ai-fill 为 6 倍上界）。
 SKILL_FEATURED_CACHE = TTLCache(
     "skills-featured", ttl_provider=lambda: env_int("SKILL_FEATURED_CACHE_TTL", 30, maximum=300))
 SKILL_AGENT_STATS_CACHE = TTLCache(

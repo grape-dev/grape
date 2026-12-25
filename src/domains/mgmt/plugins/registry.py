@@ -356,6 +356,10 @@ def _row_to_plugin(row) -> dict:
     }
 
 
+# 数值口径（Issue #7861，架构守护 B2 五源登记；待决策清单见 docs/issue-7861/pending-values.md）：
+#   SKILL_PLUGIN_SOURCE_CACHE_TTL = 30s / 上界 600s
+#     <undecided: 插件安装/启停写路径频率与来源映射命中率/陈旧容忍度测量>。
+# 未实测前按占位值上线，env 可配且保留 20 倍上界防护；安装/卸载/启停写路径仍主动失效。
 _PLUGIN_SOURCE_CACHE = TTLCache(
     "plugin-skill-source", ttl_provider=lambda: env_int("SKILL_PLUGIN_SOURCE_CACHE_TTL", 30, maximum=600))
 

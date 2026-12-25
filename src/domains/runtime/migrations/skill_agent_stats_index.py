@@ -1,11 +1,11 @@
-"""skill 按 agent_type 统计的查询索引（迁移 202612250005，Issue #7861）。
+"""skill 按 agent_type 统计的查询索引（迁移 202612250008，Issue #7861）。
 
 `GET /api/skills/agent-stats` 走 `SELECT agent_type, COUNT(*) FROM skill WHERE ... GROUP BY agent_type`，
 无覆盖索引时全表扫描并在全局 db_lock 上排队。本迁移幂等补建复合索引，post_check 校验在位。
 """
 from __future__ import annotations
 
-VERSION = "202612250005"
+VERSION = "202612250008"
 TABLE = "skill"
 INDEX_NAME = "idx_skill_agent_stats"
 

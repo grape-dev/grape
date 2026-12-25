@@ -17040,7 +17040,7 @@
           "plugins"
         ],
         "summary": "Current installed plugin capabilities (agent refresh)",
-        "description": "Returns the currently available plugin capability list (B5-materialized state, degrade-first). Used by the agent to refresh capabilities within the same task after a confirmed install; bypasses the TTL cache to reflect the latest materialized state. Session-token requests are repo-scoped by the token itself.",
+        "description": "Returns the currently available plugin capability list (B5-materialized state, degrade-first). Used by the agent to refresh capabilities within the same task after a confirmed install: pass refresh=true to bypass the TTL cache and read the latest materialized state; default uses the TTL cache. Session-token requests are repo-scoped by the token itself.",
         "operationId": "plugins_agent_installed",
         "parameters": [
           {
@@ -17071,6 +17071,16 @@
               "type": "string",
               "default": "",
               "title": "Scene Id"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh"
             }
           }
         ],

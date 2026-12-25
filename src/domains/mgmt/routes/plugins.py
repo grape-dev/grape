@@ -24,6 +24,11 @@ from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/plugins", tags=["plugins"])
 
+# 数值口径（Issue #7861，架构守护 B2 五源登记；待决策清单见 docs/issue-7861/pending-values.md）：
+#   PLUGIN_CATEGORY_CACHE_TTL = 60s / 上界 600s <undecided: 分类表变更频率 + 命中率/陈旧容忍度测量>；
+#   PLUGIN_USAGE_CACHE_TTL    = 60s / 上界 600s <undecided: 节点 usage 聚合命中率/陈旧容忍度测量>。
+# 未实测前按占位值上线，env 可配且保留 10 倍上界防护；写路径失效见 invalidate_plugin_usage_cache /
+# pipeline_config.invalidate_scene_cache。
 PLUGIN_CATEGORY_CACHE = TTLCache(
     "plugin-categories", ttl_provider=lambda: env_int("PLUGIN_CATEGORY_CACHE_TTL", 60, maximum=600))
 PLUGIN_USAGE_CACHE = TTLCache(
