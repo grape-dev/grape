@@ -216,21 +216,23 @@ def save_snapshot(uid, repo_key: str, snapshot: dict) -> bool:
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         exec_any("vcs_sync_snapshot_update", (role, state, ts, uid, rk))
         conn = db.conn()
-        cur = conn.execute(
-            "SELECT 1 FROM grape_t_auth_vcs_snapshot WHERE user_id=? AND repo_key=?",
-            (uid_s, rk),
-        ).fetchone()
-        if cur:
+        params = (uid_s, rk, state, role, ts)
+        if conn.dialect == "mysql":
             conn.execute(
-                "UPDATE grape_t_auth_vcs_snapshot SET state=?, role=?, captured_at=?"
-                " WHERE user_id=? AND repo_key=?",
-                (state, role, ts, uid_s, rk),
+                "INSERT INTO grape_t_auth_vcs_snapshot"
+                " (user_id, repo_key, state, role, captured_at) VALUES (?,?,?,?,?)"
+                " ON DUPLICATE KEY UPDATE state=VALUES(state),"
+                " role=VALUES(role), captured_at=VALUES(captured_at)",
+                params,
             )
         else:
             conn.execute(
                 "INSERT INTO grape_t_auth_vcs_snapshot"
-                " (user_id, repo_key, state, role, captured_at) VALUES (?,?,?,?,?)",
-                (uid_s, rk, state, role, ts),
+                " (user_id, repo_key, state, role, captured_at) VALUES (?,?,?,?,?)"
+                " ON CONFLICT(user_id, repo_key) DO UPDATE SET"
+                " state=excluded.state, role=excluded.role,"
+                " captured_at=excluded.captured_at",
+                params,
             )
         conn.commit()
         return True
@@ -532,8 +534,63 @@ def list_user_sync_candidates(uid) -> list[str]:
     return sorted(repos)
 
 
+_EXECUTOR_LOCK = threading.RLock()
+_EXECUTOR = None
+_INFLIGHT_NAMES: set[str] = set()
+_ASYNC_WORKERS = 4
+
+
+def _executor():
+    global _EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _EXECUTOR is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            _EXECUTOR = ThreadPoolExecutor(max_workers=_ASYNC_WORKERS,
+                                           thread_name_prefix="vcs-sync")
+        return _EXECUTOR
+
+
 def _spawn_async(fn, name: str) -> None:
-    threading.Thread(target=fn, name=name[:64], daemon=True).start()
+    key = str(name or "")
+    with _EXECUTOR_LOCK:
+        if key and key in _INFLIGHT_NAMES:
+            return
+        if key:
+            _INFLIGHT_NAMES.add(key)
+        ex = _executor()
+
+    def _run():
+        try:
+            fn()
+        finally:
+            if key:
+                with _EXECUTOR_LOCK:
+                    _INFLIGHT_NAMES.discard(key)
+
+    try:
+        ex.submit(_run)
+    except Exception:
+        if key:
+            with _EXECUTOR_LOCK:
+                _INFLIGHT_NAMES.discard(key)
+        raise
+
+
+def _cancel_pending_timers() -> None:
+    with _PENDING_LOCK:
+        for timer in _PENDING.values():
+            timer.cancel()
+        _PENDING.clear()
+
+
+def _shutdown_sync_executor(wait: bool = True) -> None:
+    global _EXECUTOR
+    with _EXECUTOR_LOCK:
+        ex, _EXECUTOR = _EXECUTOR, None
+        _INFLIGHT_NAMES.clear()
+    if ex is not None:
+        ex.shutdown(wait=wait)
 
 
 _PENDING_LOCK = threading.Lock()
@@ -1434,5 +1491,9 @@ def start_vcs_role_sync_scheduler(interval: float | None = None):
 
 
 async def stop_vcs_role_sync_scheduler():
+    import asyncio
+
+    _cancel_pending_timers()
     from src.domains.mgmt.user.periodic_worker import stop_periodic_tasks
     await stop_periodic_tasks(_SYNC_TASKS, "VCS role sync scheduler")
+    await asyncio.to_thread(_shutdown_sync_executor, True)
