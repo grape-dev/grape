@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import os
+import re
 import tempfile
 import zipfile
 from typing import Literal
@@ -33,6 +34,12 @@ router = APIRouter(prefix="/api/plugin-market", tags=["plugin-market"])
 MAX_PACKAGE_BYTES = int(os.environ.get("PLUGIN_MAX_PACKAGE_BYTES", str(50 * 1024 * 1024)))
 MAX_EXTRACT_BYTES = int(os.environ.get("PLUGIN_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
+MAX_PACKAGE_ENTRIES = int(os.environ.get("PLUGIN_MAX_PACKAGE_ENTRIES", "10000"))
+MAX_COMPRESSION_RATIO = float(os.environ.get("PLUGIN_MAX_COMPRESSION_RATIO", "100"))
+_ZIP_RATIO_MIN_BYTES = 1024 * 1024
+_ZIP_READ_CHUNK_BYTES = 64 * 1024
+_ZIP_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_ZIP_ALLOWED_TYPE_BITS = (0, 0o100000, 0o040000)
 
 
 class ManifestValidateBody(BaseModel):
@@ -110,6 +117,70 @@ def _read_upload_limited(file: UploadFile, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _validate_zip_entries(infos: list[zipfile.ZipInfo]) -> None:
+    if len(infos) > MAX_PACKAGE_ENTRIES:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": f"ZIP 条目数超过 {MAX_PACKAGE_ENTRIES} 上限"})
+    for info in infos:
+        name = info.filename
+        if not name or not name.strip() or "\x00" in name:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "非法 zip 包：包含非法条目名"})
+        if name.startswith(("/", "\\")) or _ZIP_DRIVE_RE.match(name):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "非法 zip 包：包含绝对路径条目"})
+        if ".." in re.split(r"[/\\]", name) or name == ".":
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "非法 zip 包：包含路径穿越条目"})
+        type_bits = (info.external_attr >> 16) & 0o170000
+        if type_bits not in _ZIP_ALLOWED_TYPE_BITS:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "非法 zip 包：包含符号链接或特殊文件条目"})
+
+
+def _check_zip_compression_ratio(infos: list[zipfile.ZipInfo]) -> None:
+    for info in infos:
+        size = int(info.file_size or 0)
+        compressed = int(info.compress_size or 0)
+        if size < _ZIP_RATIO_MIN_BYTES:
+            continue
+        if compressed <= 0 or size / compressed > MAX_COMPRESSION_RATIO:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "非法 zip 包：压缩比异常"})
+
+
+def _extract_zip_checked(zf: zipfile.ZipFile, infos: list[zipfile.ZipInfo],
+                         dest_dir: str) -> None:
+    real_root = os.path.realpath(dest_dir)
+    os.makedirs(real_root, exist_ok=True)
+    for info in infos:
+        target = os.path.realpath(os.path.join(real_root, info.filename))
+        if target != real_root and not target.startswith(real_root + os.sep):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "非法 zip 包：条目逃逸解压目录"})
+    total = 0
+    for info in infos:
+        target = os.path.join(real_root, info.filename)
+        if info.is_dir():
+            os.makedirs(target, exist_ok=True)
+            continue
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with zf.open(info, "r") as src, open(target, "wb") as dst:
+            while True:
+                chunk = src.read(_ZIP_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_EXTRACT_BYTES:
+                    raise HTTPException(status_code=400, detail={
+                        "code": 400,
+                        "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
+                dst.write(chunk)
+
+
 @router.post("/validate-package", operation_id="plugin_market_validate_package")
 @audited
 def validate_plugin_package(
@@ -120,19 +191,27 @@ def validate_plugin_package(
     content = _read_upload_limited(file, MAX_PACKAGE_BYTES)
     try:
         zf = zipfile.ZipFile(io.BytesIO(content))
-        if zf.testzip() is not None:
-            raise zipfile.BadZipFile("zip 内存在损坏条目")
     except zipfile.BadZipFile:
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "非法 zip 包：无法解压，请检查打包产物"})
-    with tempfile.TemporaryDirectory(prefix="plugin-validate-") as td:
-        total = sum((info.file_size or 0) for info in zf.infolist())
+    with zf:
+        infos = zf.infolist()
+        _validate_zip_entries(infos)
+        total = sum((info.file_size or 0) for info in infos)
         if total > MAX_EXTRACT_BYTES:
             raise HTTPException(status_code=400, detail={
                 "code": 400,
                 "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
-        zf.extractall(td)
-        return validate_for_publish(_locate_plugin_dir(td), probe=probe)
+        _check_zip_compression_ratio(infos)
+        try:
+            if zf.testzip() is not None:
+                raise zipfile.BadZipFile("zip 内存在损坏条目")
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "非法 zip 包：无法解压，请检查打包产物"})
+        with tempfile.TemporaryDirectory(prefix="plugin-validate-") as td:
+            _extract_zip_checked(zf, infos, td)
+            return validate_for_publish(_locate_plugin_dir(td), probe=probe)
 
 
 

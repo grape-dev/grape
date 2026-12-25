@@ -159,6 +159,59 @@ class TestPackageGate:
         assert r.status_code == 413
         assert "大小上限" in r.json()["detail"]["message"]
 
+    @pytest.mark.parametrize("entry_name", ["../evil.txt", "/tmp/evil.txt", "a/../../evil.txt"])
+    def test_unsafe_path_entries_rejected(self, entry_name):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("plugin.json", json.dumps(self._manifest_factory()))
+            zf.writestr(entry_name, "junk")
+        r = client.post(
+            "/api/plugin-market/validate-package",
+            files={"file": ("plugin.zip", buf.getvalue(), "application/zip")},
+            headers={"Authorization": f"Bearer {_token()}"})
+        assert r.status_code == 400
+
+    def test_symlink_entry_rejected(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("plugin.json", json.dumps(self._manifest_factory()))
+            info = zipfile.ZipInfo("link")
+            info.external_attr = 0o120777 << 16
+            zf.writestr(info, "/etc/passwd")
+        r = client.post(
+            "/api/plugin-market/validate-package",
+            files={"file": ("plugin.zip", buf.getvalue(), "application/zip")},
+            headers={"Authorization": f"Bearer {_token()}"})
+        assert r.status_code == 400
+
+    def test_entry_count_limit_rejected(self, monkeypatch):
+        from src.domains.mgmt.routes import plugin_market as pm
+
+        monkeypatch.setattr(pm, "MAX_PACKAGE_ENTRIES", 2)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("plugin.json", json.dumps(self._manifest_factory()))
+            zf.writestr("a.txt", "a")
+            zf.writestr("b.txt", "b")
+        r = client.post(
+            "/api/plugin-market/validate-package",
+            files={"file": ("plugin.zip", buf.getvalue(), "application/zip")},
+            headers={"Authorization": f"Bearer {_token()}"})
+        assert r.status_code == 400
+        assert "条目数" in r.json()["detail"]["message"]
+
+    def test_compression_ratio_rejected(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("plugin.json", json.dumps(self._manifest_factory()))
+            zf.writestr("blob.txt", b"0" * (2 * 1024 * 1024))
+        r = client.post(
+            "/api/plugin-market/validate-package",
+            files={"file": ("plugin.zip", buf.getvalue(), "application/zip")},
+            headers={"Authorization": f"Bearer {_token()}"})
+        assert r.status_code == 400
+        assert "压缩比" in r.json()["detail"]["message"]
+
 
 class TestRouteContract:
     def test_validate_package_route_is_sync_for_threadpool(self):
