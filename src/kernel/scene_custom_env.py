@@ -12,6 +12,8 @@
 """
 import re
 
+from src.kernel.agent_roles import ROLES, role_to_legacy
+
 # 系统保留环境变量（显式集合 + GRAPE_ 前缀兜底）
 _RESERVED_ENV_NAMES = {
     "PATH", "HOME", "USER", "USERNAME", "SHELL", "LANG", "LANGUAGE",
@@ -73,7 +75,7 @@ _UPPER_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _BIND_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 # 注入范围枚举（与场景 pipeline node agent 一致）
-_SCOPE_AGENTS = ("all", "vod", "issue", "coding", "qa", "sre")
+_SCOPE_AGENTS = ("all",) + tuple(role_to_legacy(r) for r in ROLES)
 _SCOPE_SET = set(_SCOPE_AGENTS)
 
 # 声明项类型（Issue #6890）：区分部署业务变量 / 组织上下文 / 模型配置 / 运行期变量。

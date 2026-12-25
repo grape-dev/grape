@@ -24,7 +24,7 @@ import threading
 from datetime import datetime, timezone
 
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
-from src.kernel.agent_roles import to_role
+from src.kernel.agent_roles import ROLES, role_to_legacy, to_role
 from src.kernel.config import CONFIG_DIR, log
 from src.kernel.session_manager import db
 from src.kernel.repo_key import repo_key_in_params, repo_key_claim_fold
@@ -59,7 +59,7 @@ _DEFAULT_ENGINE_ROLE_TAGS: dict = {}
 # 已知节点角色全集（认领侧守卫仅对角色类 pool_tag 生效；自定义路由 tag 如 "b520tag"
 # 不是角色，不受角色硬过滤约束）。Issue #955：节点 id 即角色名（agent_type），
 # 场景写侧/读侧统一引用该公开常量做枚举校验与 id 优先匹配（避免各模块重复定义漂移）。
-KNOWN_AGENT_ROLES = {"coding", "issue", "qa", "vod", "chat", "sre"}
+KNOWN_AGENT_ROLES = set(role_to_legacy(r) for r in ROLES) | {"chat"}
 
 # 兼容别名（既有内部引用保留；外部模块请使用 KNOWN_AGENT_ROLES）
 _KNOWN_AGENT_ROLES = KNOWN_AGENT_ROLES

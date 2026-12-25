@@ -1,6 +1,7 @@
 import asyncio, contextlib, fnmatch, json, os, re, shutil, tempfile, time
 
 from src.kernel import config, db_registry
+from src.kernel.agent_roles import ROLES, role_to_legacy
 from src.kernel.config import log, CHAT_CWD_BASE
 
 from src.kernel.session_manager import db, db_lock
@@ -212,7 +213,7 @@ def _restart_grace_minutes() -> float:
 # （tasks/complete 504、主控重启等）。这不是中断，必须收敛成 completed。
 _DUAL_SIGNAL_OK_TXT = "已完成：agent 自报成功（stream_ended+self_reported，sweeper 补偿收敛）"
 
-_GIT_AGENTS = ("vod", "issue", "coding", "qa", "sre")
+_GIT_AGENTS = tuple(role_to_legacy(r) for r in ROLES)
 
 # 任务终态集合——工作区回收的**唯一**放行条件（）。dispatched/running/
 # pending_self_report 与 NULL/空串 status 都说明任务仍占用工作区，一律保留，且不进
