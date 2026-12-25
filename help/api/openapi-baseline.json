@@ -49692,8 +49692,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "unknown",
-  "x-generated-at": "2026-12-25T06:11:15.160227+00:00",
-  "change_reason": "#7991 add sandbox template probe endpoint",
-  "updated_at": "2026-12-25T06:11:45.240590+00:00"
+  "x-source-commit": "3dccc85dccca9bd647c0c286f044c381e6dee2b6",
+  "x-generated-at": "2026-12-25T06:21:49.726354+00:00",
+  "change_reason": "#7991 include probe endpoint on latest dev",
+  "updated_at": "2026-12-25T06:22:11.589428+00:00"
 }

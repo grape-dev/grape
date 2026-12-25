@@ -44,6 +44,6 @@
     "track",
     "version"
   ],
-  "change_reason": "#7991 add sandbox template probe endpoint",
-  "source_commit": "unknown"
+  "change_reason": "#7991 include probe endpoint on latest dev",
+  "source_commit": "3dccc85dccca9bd647c0c286f044c381e6dee2b6"
 }
