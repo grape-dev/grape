@@ -11687,10 +11687,15 @@ def latest_archived_bundle(repo_key: str, issue_num, agent_type: str = "") -> st
             BUNDLE_NAME, load_reset_record, reset_archive_root)
         cands = []
         rec = load_reset_record(repo_key, issue_num, agent_type) if agent_type else None
-        if rec and rec.get("bundle_path"):
+        if rec is not None:
+            # 当前记录存在时以记录为准：skipped/空 bundle_path 表示本次无增量可恢复，
+            # 不得回退扫描历史归档目录（否则会把旧 worktree.bundle 回放进新工作树）。
+            _binfo = rec.get("bundle") or {}
+            if str(_binfo.get("status") or "") == "skipped" or not rec.get("bundle_path"):
+                return ""
             p = rec["bundle_path"]
-            if os.path.isfile(p):
-                cands.append((os.path.getmtime(p), p))
+            return p if os.path.isfile(p) else ""
+        # 仅在 reset record 缺失/损坏时才允许按归档目录扫描兜底。
         if agent_type:
             root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
             if os.path.isdir(root):

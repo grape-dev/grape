@@ -45,13 +45,12 @@ def _dir_size_and_newest(path: str) -> tuple:
     total, newest = 0, 0.0
     try:
         for dirpath, dirs, files in os.walk(path):
-            if dirpath != path:
-                for d in dirs:
-                    try:
-                        newest = max(newest, os.path.getmtime(os.path.join(dirpath, d)))
-                    except OSError as _e:
-                        log.debug(f"worktree archive gc stat skip {dirpath}/{d}: {_e}")
-                        continue
+            for d in dirs:
+                try:
+                    newest = max(newest, os.path.getmtime(os.path.join(dirpath, d)))
+                except OSError as _e:
+                    log.debug(f"worktree archive gc stat skip {dirpath}/{d}: {_e}")
+                    continue
             for name in files:
                 try:
                     p = os.path.join(dirpath, name)
@@ -62,6 +61,11 @@ def _dir_size_and_newest(path: str) -> tuple:
                     continue
     except Exception as _e:
         log.debug(f"worktree archive gc walk failed {path}: {_e}")
+    if newest <= 0:
+        try:
+            newest = os.path.getmtime(path)
+        except OSError:
+            newest = 0.0
     return total, newest
 
 
@@ -104,8 +108,6 @@ def archive_gc(archive_root: str, now: "float | None" = None) -> dict:
     for name in names:
         path = os.path.join(archive_root, name)
         size, newest = _dir_size_and_newest(path)
-        if newest <= 0:
-            newest = _now
         age = _now - newest
         if not deletions_allowed:
             entries.append((newest, path, size))

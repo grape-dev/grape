@@ -348,3 +348,23 @@ def test_archive_flow_reports_metric(repo, monkeypatch):
     assert (repo, "109", "skipped", 0) in seen
     rec = wg.load_reset_record(repo, "109", "coding")
     assert rec["bundle"]["status"] == "skipped"
+
+
+def test_latest_archived_bundle_skipped_record_does_not_restore_old_bundle(tmp_path, monkeypatch):
+    """当前归档 record 为 skipped 时不得回退扫描历史 bundle 目录。"""
+    from src.domains.runtime.engine import repogit
+    from src.domains.runtime.engine import worktree_guard as wg
+
+    archive_root = tmp_path / "archive"
+    old_snap = archive_root / "issue" / "1" / "20260101T000000Z-old"
+    old_snap.mkdir(parents=True)
+    (old_snap / wg.BUNDLE_NAME).write_bytes(b"old bundle")
+
+    monkeypatch.setattr(wg, "reset_archive_root", lambda repo_key: str(archive_root))
+    monkeypatch.setattr(
+        wg, "load_reset_record",
+        lambda repo_key, issue_num, agent_type: {
+            "bundle": {"status": "skipped", "bytes": 0},
+            "bundle_path": "",
+        })
+    assert repogit.latest_archived_bundle("gitcode:owner/repo", "issue", "coding") == ""
