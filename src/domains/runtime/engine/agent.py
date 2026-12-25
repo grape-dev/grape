@@ -7599,6 +7599,23 @@ def main():
     if _startup_credential_guard(token):
         raise SystemExit(42)
 
+    try:
+        from src.kernel.session_manager import db as _schema_db
+        from src.domains.runtime.distributed_locks_schema import (
+            REPAIR_HINT as _schema_hint, startup_selfcheck)
+        startup_selfcheck(_schema_db)
+    except Exception as _schema_e:
+        _schema_msg = (f"worker startup blocked: branch guard runtime schema not ready: "
+                       f"{_schema_e.__class__.__name__}: {_schema_e}")
+        try:
+            _schema_msg += f"; fix: {_schema_hint}"
+        except Exception:
+            _schema_msg += ("; fix: reinstall/upgrade the worker package and run "
+                            "python -m src.domains.runtime.distributed_locks_schema --ensure")
+        print(_schema_msg, file=sys.stderr)
+        log.error(_schema_msg)
+        sys.exit(1)
+
     # A13：runtime 进程内 Pyroscope feature 级采集入口（未设 GRAPE_PYROSCOPE_ENDPOINT
     # 时零开销 no-op）；重注册/健康分路径的 feature_profile 标签据此生效。
     try:
@@ -7831,8 +7848,23 @@ if __name__ == "__main__":
             for _line in _missing:
                 print(f"  - {_line}", file=sys.stderr)
             raise SystemExit(_EXIT_PREFLIGHT_FAILED)
+        try:
+            from src.kernel.session_manager import db as _schema_db
+            from src.domains.runtime.distributed_locks_schema import (
+                REPAIR_HINT as _schema_hint, startup_selfcheck)
+            startup_selfcheck(_schema_db)
+        except Exception as _schema_e:
+            print("self-check FAILED: branch guard runtime schema not ready:", file=sys.stderr)
+            print(f"  - {_schema_e.__class__.__name__}: {_schema_e}", file=sys.stderr)
+            try:
+                print(f"  fix: {_schema_hint}", file=sys.stderr)
+            except Exception:
+                print("  fix: reinstall/upgrade the worker package and run "
+                      "python -m src.domains.runtime.distributed_locks_schema --ensure "
+                      "in the worker install root", file=sys.stderr)
+            raise SystemExit(_EXIT_PREFLIGHT_FAILED)
         print(f"self-check ok: platform={sys.platform} euid_guard={'root' if _euid_is_root else 'nonroot'} "
-              f"task_path_imports=5")
+              f"task_path_imports=5 schema=ok")
         raise SystemExit(0)
     if _euid_is_root and os.environ.get("GRAPE_ALLOW_ROOT_ENGINE") != "1":
         print("refusing to run the engine as root: workspace files would be root-owned and "

@@ -726,7 +726,7 @@ PY
 # 失败则拒绝升级，旧进程仍在跑，零中断。
 _start_check() {
   [ -x "$VENV/bin/python" ] || return 0   # venv 未建（首次安装）：由第 6 步启动验证兜底
-  ( cd "$INSTALL_DIR" && "$VENV/bin/python" -m src.domains.runtime.engine.agent --self-check >/tmp/.grape-self-check.$$ 2>&1 )
+  ( cd "$INSTALL_DIR" && { if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; "$VENV/bin/python" -m src.domains.runtime.engine.agent --self-check; } >/tmp/.grape-self-check.$$ 2>&1 )
   _sc_rc=$?
   if [ "$_sc_rc" -eq 0 ]; then
     log "New code startup self-check passed: $(tail -1 /tmp/.grape-self-check.$$ 2>/dev/null)"
@@ -739,6 +739,35 @@ _start_check() {
   return 1
 }
 _start_check || fail "New worker code cannot start (startup self-check failed); upgrade aborted, old code untouched"
+
+_schema_flag_truthy() {
+  case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_db_schema_check() {
+  [ -x "$VENV/bin/python" ] || return 0
+  _db_skip="${GRAPE_SKIP_DB_INIT:-}"
+  if [ -f "$ENV_FILE" ]; then
+    _env_skip="$(sed -n -e "s/^[[:space:]]*export[[:space:]]*GRAPE_SKIP_DB_INIT=//p" -e "s/^[[:space:]]*GRAPE_SKIP_DB_INIT=//p" "$ENV_FILE" 2>/dev/null | tail -1 | sed 's/#.*$//' | tr -d "\"' \t\r" || true)"
+    [ -n "$_env_skip" ] && _db_skip="$_env_skip"
+  fi
+  if _schema_flag_truthy "$_db_skip"; then
+    log "Database schema self-check skipped: GRAPE_SKIP_DB_INIT is set (no DDL executed)"
+    return 0
+  fi
+  _db_rc=0
+  _db_out="$( ( if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; cd "$INSTALL_DIR" || exit 1; "$VENV/bin/python" -m src.domains.runtime.distributed_locks_schema --ensure ) 2>&1 )" || _db_rc=$?
+  if [ "$_db_rc" -eq 0 ]; then
+    log "Database schema self-check passed: $_db_out"
+    return 0
+  fi
+  log "!!! Database schema self-check failed (exit $_db_rc): $_db_out"
+  log "!!! Missing or drifted runtime tables distributed_locks / branch_guard_state; fix: reinstall/upgrade the worker package, or run: cd $INSTALL_DIR && $VENV/bin/python -m src.domains.runtime.distributed_locks_schema --ensure"
+  return 1
+}
 
 # restore_upgrade_backup <起服务方式>：恢复备份的旧代码并按传入方式重启 agent。
 # systemd: restore_upgrade_backup systemd；nohup: restore_upgrade_backup nohup
@@ -1870,6 +1899,8 @@ if [ -z "${GRAPE_MODEL_CHECK_DISABLED:-}" ] && [ -f "$ENV_FILE" ]; then
   unset _hg_disabled
 fi
 hermes_model_gate || log "Warning: model gate internal error (ignored, install continues; see Issue #4526)"
+
+_db_schema_check || fail "Worker runtime database schema self-check failed (missing or drifted distributed_locks / branch_guard_state); install/upgrade aborted before stopping the old worker, see the recovery fix above"
 
 # ===== 6. 生成启动脚本并启动（Issue #3418：只作用于本实例）=====
 # _has_systemd 已在第 0 节定义（容器环境 PID 1 非 systemd → root 也回退 nohup）。

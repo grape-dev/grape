@@ -7007,11 +7007,11 @@ def ensure_chat_session_schema(conn: Any) -> None:
 
 
 def ensure_distributed_locks_schema(conn: Any) -> str:
-    """在调用方本地库上确保 `distributed_locks` 在位（worker 启动自检入口）。
+    """在调用方本地库上确保 `distributed_locks` / `branch_guard_state` 在位（worker 启动自检入口）。
 
-    Issue #7196：worker 独立进程不跑域迁移，存量库盖章后老轨也不再建这张表 —— 守卫
-    抢锁时 `no such table` 后只能 fail-open。conn 必填（DDL 必须落在调用方所在的库），
-    ensure 实现与 DDL 各只有一份（`distributed_locks_schema` / `schema_ddl`）。
+    Issue #7196 / #8022：worker 独立进程不跑域迁移，存量库盖章后老轨也不再建这些表 ——
+    守卫抢锁/读写状态时 `no such table` 后只能 fail-closed。conn 必填（DDL 必须落在调用方
+    所在的库），ensure/verify 实现与 DDL 各只有一份（`distributed_locks_schema` / `schema_ddl`）。
     """
     if conn is None:
         raise ValueError("ensure_distributed_locks_schema 需要调用方连接（本地库引导）")
@@ -7020,7 +7020,7 @@ def ensure_distributed_locks_schema(conn: Any) -> str:
 
 
 def distributed_locks_repair_hint() -> str:
-    """distributed_locks 缺失时的修复指引（Issue #7196）。"""
+    """distributed_locks / branch_guard_state 缺失时的修复指引（Issue #7196 / #8022）。"""
     from src.domains.runtime.distributed_locks_schema import REPAIR_HINT
     return REPAIR_HINT
 

@@ -391,12 +391,12 @@ _schema_bootstrapped = False
 
 
 def _ensure_distributed_locks_schema() -> None:
-    """启动自检兜底：守卫依赖的 distributed_locks 在 worker 本地库也必须存在。
+    """启动自检兜底：守卫依赖的 distributed_locks / branch_guard_state 在 worker 本地库也必须存在。
 
-    Issue #7196：worker 独立进程不跑域迁移，存量库盖章后老轨也不再建这张表 ——
-    守卫经 `src.kernel.lock` 抢锁时 `no such table` 后只能 fail-open。这里复用
-    runtime 域的唯一 ensure（DDL 亦单一来源），DDL 落在调用方本地库；失败只记
-    ERROR + 修复指引，不阻断启动（缺表时守卫仍按既有 fail-open 语义运行）。
+    Issue #7196 / #8022：worker 独立进程不跑域迁移，存量库盖章后老轨也不再建这些表 ——
+    守卫抢锁/读写状态时 `no such table` 后只能 fail-closed。这里复用 runtime 域的唯一
+    ensure/verify（DDL 单一来源），DDL 落在调用方本地库；失败只记 ERROR + 修复指引，
+    由 worker 启动自检主体阻断启动。
     """
     try:
         state = _im.ensure_distributed_locks_schema(db)
@@ -408,8 +408,8 @@ def _ensure_distributed_locks_schema() -> None:
         except Exception:
             hint = "请重装/升级 worker 发行包后重试"
         log.error(
-            "schema self-check: distributed_locks 未就位"
-            f"（{e.__class__.__name__}: {e}）；分支守卫的租约/漂移校验会 fail-open，"
+            "schema self-check: distributed_locks / branch_guard_state 未就位"
+            f"（{e.__class__.__name__}: {e}）；分支守卫的租约/漂移校验将 fail-closed 阻断推送，"
             f"{hint}")
 
 

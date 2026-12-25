@@ -34,6 +34,13 @@ async def lifespan(app: FastAPI):
     # Issue #3969：清理上次停机残留的排空标记，避免重启后 /readyz 永久 not_ready。
     drain_state.clear_drain()
 
+    try:
+        from src.domains.runtime.distributed_locks_schema import startup_selfcheck
+        startup_selfcheck()
+    except Exception as _schema_e:
+        log.error(f"worker startup blocked: branch guard runtime schema selfcheck failed: {_schema_e}")
+        raise
+
     # A13：worker 进程内 Pyroscope feature 级采集入口（未设 GRAPE_PYROSCOPE_ENDPOINT
     # 时零开销 no-op）；健康分重算/跃迁的 feature_profile 标签据此生效。
     try:
