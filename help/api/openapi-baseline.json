@@ -49269,8 +49269,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "04fe82339f",
-  "x-generated-at": "2026-12-24T14:56:19.489002+00:00",
-  "change_reason": "absorb dev-ch contract baseline drift: pulls/{number}/materialize, obs/incident-issue, obs/lock-hold, obs/pr-family, obs/pr-family/recurrence (#7889)",
-  "updated_at": "2026-12-24T14:56:49.685576+00:00"
+  "x-source-commit": "db90510d41",
+  "x-generated-at": "2026-12-25T01:18:37.278129+00:00",
+  "change_reason": "re-align openapi artifact footers with dev-ch base for #7889",
+  "updated_at": "2026-12-25T01:19:12.154037+00:00"
 }
