@@ -302,22 +302,21 @@ def test_cached_probe_returns_http_200_and_force_keeps_202(provider):
     assert resp_force.status_code == 202, "force=true 仍是“已接受新任务”，保持 202"
     assert r2["job_id"] and r2["status"] == "queued"
 
-def test_scan_job_requires_online_executor(provider):
-    from fastapi import HTTPException
-
+def test_scan_job_soft_queues_when_no_executor_or_capability_mismatch(provider):
+    """兼容改造：管理台 scan-jobs 无在线执行器/能力不匹配均软入队，不直接 409。"""
     from src.domains.mgmt.admin.global_workers_routes import admin_create_scan_job
 
     pid, cid = provider
     _set_worker(cid, platform="cubesandbox", last_seen=None)
-    with pytest.raises(HTTPException) as ei:
-        admin_create_scan_job(pid, admin=_admin())
-    assert ei.value.status_code == 409
-    assert ei.value.detail["error_code"] == "NO_SCAN_EXECUTOR"
+    r1 = admin_create_scan_job(pid, admin=_admin())
+    assert r1["status"] == "queued" and r1["job_id"]
+    assert r1["reason"] == "NO_SCAN_EXECUTOR"
 
+    # 心跳超 TTL 同样软入队并复用已有 queued 行（不产生第二条）
     _set_worker(cid, platform="cubesandbox", last_seen=_iso(-600))
-    with pytest.raises(HTTPException) as ei2:
-        admin_create_scan_job(pid, admin=_admin())
-    assert ei2.value.detail["error_code"] == "NO_SCAN_EXECUTOR"
+    r2 = admin_create_scan_job(pid, admin=_admin())
+    assert r2["reused"] is True and r2["job_id"] == r1["job_id"]
+    assert r2["reason"] == "NO_SCAN_EXECUTOR"
 
     from src.kernel.session_manager import db, db_lock
 
@@ -325,13 +324,46 @@ def test_scan_job_requires_online_executor(provider):
         c = db.cursor()
         c.execute("SELECT COUNT(*) FROM grape_t_sandbox_worker_jobs "
                   "WHERE provider_id=? AND job_type='scan'", (pid,))
-        assert int(c.fetchone()[0] or 0) == 0, "409 不得创建 scan job 行"
+        assert int(c.fetchone()[0] or 0) == 1, "软入队应落 1 条 queued scan job"
 
+    # 能力不匹配仍入队（管理台内部端点），reason 为独立错误码
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM grape_t_sandbox_worker_jobs "
+                  "WHERE provider_id=? AND job_type='scan'", (pid,))
+        db.commit()
     _set_worker(cid, platform="cubesandbox", last_seen=_iso())
     _set_provider_platform(pid, "devbox")
-    with pytest.raises(HTTPException) as ei3:
-        admin_create_scan_job(pid, admin=_admin())
-    assert ei3.value.detail["error_code"] == "NO_MATCHING_CAPABILITY"
+    r3 = admin_create_scan_job(pid, admin=_admin())
+    assert r3["status"] == "queued" and r3["job_id"]
+    assert r3["reason"] == "NO_MATCHING_CAPABILITY"
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT COUNT(*) FROM grape_t_sandbox_worker_jobs "
+                  "WHERE provider_id=? AND job_type='scan'", (pid,))
+        assert int(c.fetchone()[0] or 0) == 1
+
+
+def test_scan_templates_soft_queues_when_no_executor(provider):
+    """兼容改造：管理台 scan-templates 无在线执行器时返回 200 形状 queued，不 409。"""
+    from src.domains.mgmt.admin.global_workers_routes import admin_scan_templates
+
+    pid, cid = provider
+    _set_worker(cid, platform="cubesandbox", last_seen=None)
+    res = admin_scan_templates(pid, admin=_admin())
+    assert res["status"] == "queued" and res["worker_job_id"]
+    assert res["job_id"] == res["worker_job_id"]
+    assert res["reason"] == "NO_SCAN_EXECUTOR"
+    assert res["scanned"] == 0 and res["valid"] == 0
+    res2 = admin_scan_templates(pid, admin=_admin())
+    assert res2["reused"] is True and res2["job_id"] == res["job_id"]
+    from src.kernel.session_manager import db, db_lock
+
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT COUNT(*) FROM grape_t_sandbox_worker_jobs "
+                  "WHERE provider_id=? AND job_type='scan'", (pid,))
+        assert int(c.fetchone()[0] or 0) == 1
 
 
 def test_observe_requires_online_executor(provider):
@@ -370,7 +402,7 @@ def test_observe_enqueue_writes_audit_log(monkeypatch, provider):
     assert out["job_id"] == "job-observe-1"
     assert captured["enqueue"][:2] == (pid, "observe")
     event, audit = captured["audit"]
-    assert event == "admin_config_saved"
+    assert event == "admin_provider_observe_enqueued"
     assert audit["operator_id"] == 9
     assert audit["detail"]["provider_id"] == pid
     assert audit["detail"]["action"] == "observe_enqueue"

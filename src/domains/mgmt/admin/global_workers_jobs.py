@@ -16,8 +16,10 @@ def _audit_redrive(admin: dict, job_id: str, *, provider_id: str = "",
         from src.domains.mgmt.auth.audit import log_audit
 
         _failed = str(outcome or "") != "ok" or bool(error)
+        _event_type = ("admin_job_redrive_failed" if _failed
+                       else "admin_job_redriven")
         detail = {
-            "action": "admin_job_redrive_failed" if _failed else "admin_job_redriven",
+            "action": _event_type,
             "job_id": str(job_id),
             "provider_id": str(provider_id or ""),
             "job_type": str(job_type or ""),
@@ -28,7 +30,7 @@ def _audit_redrive(admin: dict, job_id: str, *, provider_id: str = "",
         }
         if _failed:
             detail["error"] = _redact_audit_error(error)
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit(_event_type, operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""), detail=detail)
     except Exception as exc:
         log.warning("admin worker job redrive audit failed: %s", exc)

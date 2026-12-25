@@ -239,17 +239,20 @@ def test_admin_async_scan_job(monkeypatch):
                              max_sandboxes=5, template_governance="review"),
             request=None, admin=_admin())
         pid = str(out["provider_id"])
-        from fastapi import HTTPException
-        with pytest.raises(HTTPException) as _ei:
-            admin_create_scan_job(pid, admin=_admin())
-        assert _ei.value.status_code == 409
-        assert _ei.value.detail["error_code"] == "NO_SCAN_EXECUTOR"
+        # 兼容改造：无在线 Worker 时不在入队前 409，而是正常落 queued job，
+        # 返回 additive reason=NO_SCAN_EXECUTOR；mgmt 不 import adapter。
+        res = admin_create_scan_job(pid, admin=_admin())
+        assert res["status"] == "queued" and res["job_id"]
+        assert res["reason"] == "NO_SCAN_EXECUTOR"
+        # 同 Provider 已有 queued scan job 时复用，不重复落行。
+        res2 = admin_create_scan_job(pid, admin=_admin())
+        assert res2["reused"] is True and res2["job_id"] == res["job_id"]
         from src.kernel.session_manager import db as _db, db_lock as _db_lock
         with _db_lock:
             _c = _db.cursor()
             _c.execute("SELECT COUNT(*) FROM grape_t_sandbox_worker_jobs "
                        "WHERE provider_id=? AND job_type='scan'", (pid,))
-            assert int(_c.fetchone()[0] or 0) == 0, "409 不得建 scan job 行"
+            assert int(_c.fetchone()[0] or 0) == 1, "无 Worker 也要落 1 条 queued scan job"
     finally:
         _cleanup(provider_id=pid, names=(name,))
 
@@ -769,8 +772,10 @@ def _audit(action: str) -> dict:
 
     with db_lock:
         c = db.cursor()
-        c.execute("SELECT detail FROM audit_logs WHERE event_type='admin_config_saved' "
-                  "ORDER BY seq DESC LIMIT 200")
+        # 兼容改造：真实动作落 event_type，不再统一 admin_config_saved；
+        # 这里按 detail.action 查最近 admin 写操作（兼容新旧行）。
+        c.execute("SELECT detail FROM audit_logs WHERE event_type LIKE 'admin_%' "
+                  "ORDER BY seq DESC LIMIT 400")
         rows = c.fetchall() or []
     for row in rows:
         try:

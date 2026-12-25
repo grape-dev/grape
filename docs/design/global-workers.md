@@ -46,7 +46,9 @@ Grape 的沙箱能力由两类沙箱平台提供接入（下称"平台"）。设
 ```text
 执行面：唯一执行面 = Worker pull。mgmt 只入队 job、读 job 结果/台账。
   - scan / check_template / kill_sandbox / probe / health / observe / cleanup 全部由
-    Worker claim 执行；无在线 Worker → 409（NO_*_EXECUTOR），不回落控制面。
+    Worker claim 执行；任何入口都不回落控制面。无在线 Worker 时 probe/observe/kill 等
+    执行器闸入口仍 409（NO_*_EXECUTOR）；已发布 settings scan/check 与管理台 scan 按
+    向前兼容软入队（200/202 + status=queued + reason；settings 能力不匹配仍 409）。
   - 执行器选择开关（worker/mgmt/auto 三态、"仅 Worker 管理模式"开关）已删除，
     不存在可切回控制面直连的配置项。
   - settings 入口（scan/check_template）语义是"入队 + 有界等待（默认 5s）Worker 回执"；
@@ -57,7 +59,8 @@ Grape 的沙箱能力由两类沙箱平台提供接入（下称"平台"）。设
     （`WORKER_SCAN_TIMEOUT_SEC` 等）解耦：上界内拿到回执 → 200 + 结果；
     上界到点仍未回执 → 200 + additive `status=queued` + `reason=WORKER_REPLY_PENDING`
     （job 继续在队列/租约里跑，前端按 `worker_job_id` 轮询），**不再用 503/504 表达慢 Worker**；
-    无执行器仍是 409（`NO_*_EXECUTOR`），不静默直连。
+    无执行器：probe/observe/kill 等仍 409（`NO_*_EXECUTOR`）；scan 等软入队路径回
+    200/202 + `status=queued` + `reason`，不静默直连。
 
 DevBox 凭据校验也走 worker-pull（延迟校验）：
   DevBox 凭据签发只加密落库，Provider validation_status=pending（enabled 保留 1），
@@ -226,31 +229,32 @@ AK/SK、不换发（global 的唯一可行路径）。引用悬空/无 key → 4
 |---|---|---|---|
 | **已发布对外契约** | `/api/settings/...scan-templates`、`/api/settings/...check`、`/api/devbox/credentials` | **200** + `status=queued` + `reason`（job 留队列等 Worker claim） | 已发布状态码/字段不可 break |
 | 已发布对外契约 | `/api/runtime/tasks/{id}/cancel`、`.../converge-event` | 保持既有语义（跨账号/不存在不新增归属校验，兼容 2.3.0） | 兼容期保留旧 200，安全整改另单跟踪 |
-| 管理台内部异步入口 | `/api/admin/global-workers/...` 的 scan/probe job | **409** + `error_group=WORKER_OFFLINE`；已入队 **202** | 内部入口，未进入已发布快照 |
+| 管理台内部异步入口 | `/api/admin/global-workers/.../scan-templates`（**200**）、`.../scan-jobs`（保留既有 **202** 状态码声明） | `status=queued` + additive `reason`（`NO_SCAN_EXECUTOR` / `NO_MATCHING_CAPABILITY`）；已有 queued/running 复用到同一 job | #7887：向前兼容，不再因无在线 Worker/能力暂不匹配返回 409；scan-jobs 的 202 是既有内部契约、调用方只读 `job_id`/`status`；仍只由 Worker claim 执行 |
+| 管理台内部异步入口 | `/api/admin/global-workers/.../probe-jobs` | 无执行器 **409** + `error_group=WORKER_OFFLINE`；已入队 **202** | probe 仍走原有能力门禁 |
 
 已发布 settings 端点只在**能力不匹配**（在线 Worker 无该平台能力，属不可执行错误）时
 返回 409，且带稳定 `error_code=NO_MATCHING_CAPABILITY`（**不带** `error_group`——不是
 离线），调用方据此升级 Worker，而不是重试或换入口。
 
-下表 409 形状仅适用于**管理台内部入口**：入队前过同一执行器闸，`code` 保留入口细分码，
+下表 409 形状仅适用于**管理台内部 probe 入口**（scan 已改为软入队，见 #7887 说明）：入队前过同一执行器闸，`code` 保留入口细分码，
 并统一携带 `error_group=WORKER_OFFLINE`，前端/CLI 只需按 group 归类，不必枚举入口：
 
 | HTTP | error_code（入口细分） | error_group | 触发条件 | 前端/调用方动作 |
 |---|---|---|---|---|
-| 409 | `NO_SCAN_EXECUTOR` | `WORKER_OFFLINE` | 扫描：Provider 无在线 Worker | 提示"未绑定可执行 Worker"，不重试 |
+| ~~409~~ → **200 / 202 queued** | `reason=NO_SCAN_EXECUTOR` | — | 管理台 scan：Provider 无在线 Worker（#7887 兼容软入队；scan-templates 200、scan-jobs 保留 202） | 提示“已入队，等待可用 Worker”，不再置灰按钮/提示不可执行 |
 | 409 | `NO_TEMPLATE_CHECK_EXECUTOR` | `WORKER_OFFLINE` | 模板校验：无在线 Worker | 同上 |
 | 409 | `NO_PROBE_EXECUTOR` | `WORKER_OFFLINE` | Probe：无在线 Worker | 同上 |
-| 409 | `NO_MATCHING_CAPABILITY` | 不带（能力不匹配，非离线） | 在线 Worker 无该平台能力 | 提示"Worker 不支持该平台"，升级 Worker |
+| 409（probe） / **200 / 202 queued**（scan，`reason=NO_MATCHING_CAPABILITY`） | `NO_MATCHING_CAPABILITY` | 不带（能力不匹配，非离线） | 在线 Worker 无该平台能力 | probe 提示"Worker 不支持该平台"；scan 已入队等待能力匹配的 Worker/升级 Worker |
 | 409 | `PROVIDER_NOT_FOUND` / `TEMPLATE_NOT_FOUND` | — | 资源不存在 | 刷新列表 |
 | 202 | —（`job_id` + `status`） | — | 已入队 | 轮询 job，不阻塞请求 |
 
 响应体形状（409）：
 
 ```json
-{"code": "NO_SCAN_EXECUTOR", "error_code": "NO_SCAN_EXECUTOR",
+{"code": "NO_PROBE_EXECUTOR", "error_code": "NO_PROBE_EXECUTOR",
  "error_group": "WORKER_OFFLINE", "http_status": 409,
  "executor_count": 0, "executor_state": "none", "executor_mode": "worker",
- "message": "no online Worker bound to this provider; scan is Worker-pull only"}
+ "message": "no online Worker bound to this provider; probe is Worker-pull only"}
 ```
 
 #### cancel / converge 兼容期语义
@@ -414,7 +418,8 @@ sweeper：sandbox_orphan_sweep 保留（120s 宽限 + 15min 轮询），只处�
 | B | 同上 → `job_id` / `status` | 不存在 | additive：`job_id`（=`validation_job_id`）/ `status`（`queued`/`running`/…） | 纯新增字段，旧字段全保留 |
 | C | `POST /settings/sandbox-providers/{id}/scan-templates` | 控制面直连平台列举模板（同步） | Worker pull `scan` job；**始终 200**：无在线 Worker → 200 + `status=queued` + `reason=NO_SCAN_EXECUTOR` | 只增 additive `job_id`/`worker_job_id`/`status`/`reason`；409 仅用于能力不匹配（`NO_MATCHING_CAPABILITY`） |
 | C | `POST /settings/sandbox-templates/{id}/check` | 控制面建箱 + kill（同步） | Worker `check_template` job；**始终 200**：无在线 Worker → 200 + `status=queued` + `reason=NO_TEMPLATE_CHECK_EXECUTOR` | 同上；不在控制面回落直连 |
-| C | `/api/admin/global-workers/{id}/.../scan-jobs` / `probe-jobs` | 控制面直连探活 | **管理台内部入口（未进已发布快照）**：Worker `probe`/`scan` job；无执行器 → 409，已入队 → 202 | 内部契约保留 409/202（前端按状态码分支）；与已发布 settings 端点分开表述 |
+| C | `/api/admin/global-workers/{id}/.../scan-jobs` | 控制面直连 / 无执行器 409 | **202**（既有路由声明保留；scan-templates 为 200）+ `status=queued` + additive `reason`（无在线 Worker 或能力不匹配也软入队；同 Provider 已有 queued/running 复用原 job） | #7887：管理台 scan 与已发布 settings 对齐为向前兼容（状态码仅 scan-templates 保持 200）；仍只由 Worker claim 执行，mgmt 不回落 adapter |
+| C | `/api/admin/global-workers/{id}/.../probe-jobs` | 控制面直连探活 | **管理台内部入口（未进已发布快照）**：Worker `probe` job；无执行器 → 409，已入队 → 202 | 内部契约保留 409/202（前端按状态码分支） |
 | D | `POST /api/runtime/tasks/{task_id}/cancel` | 只校验任务行存在：跨账号 200 并把他人任务置 cancelled | 兼容期**保持旧语义不变**（存在即 200 取消）；安全归属校验另单跟踪 | 不新增 404，不在 2.3.1rc1 内破坏已发布契约 |
 | D | `POST /api/runtime/tasks/{task_id}/converge-event` | 只校验任务行存在：跨账号 200 可收敛他人事件 | 兼容期**保持旧语义不变**（存在即 200 收敛）；安全归属校验另单跟踪 | 同上 |
 
@@ -423,19 +428,74 @@ sweeper：sandbox_orphan_sweep 保留（120s 宽限 + 15min 轮询），只处�
 ```text
 当前契约版本  200 + additive job_id/status（settings scan/check 与 devbox 均保持 200，
               不改 202）；templates_detected 保留但 deprecated、类型 int 恒 0；
-              管理台内部 scan/probe 409 带 error_group=WORKER_OFFLINE
-              （已发布 settings 端点不再 409，仅能力不匹配例外）；
+              管理台内部 probe 409 带 error_group=WORKER_OFFLINE
+              （管理台 scan 已软入队 queued+reason；已发布 settings 端点不再 409，仅能力不匹配例外）；
               cancel/converge 保持既有 200 语义（安全归属校验另单跟踪）
 下一个不兼容版本  移除 templates_detected（届时按 breaking_changes 登记 + 契约版本递增）
 ```
 
 共同前提：新 job_type（check_template/kill_sandbox/validate_cred）只投递给
 显式声明 capability 且 worker_version 非空的 Worker；老 Worker 不会拿到不会执行的 job。
-无 Worker 时端点仍 200（queued），调用方按 status/reason 提示"等待 Worker 上线"，而不是
+无 Worker 时端点仍返回成功（queued；已发布 settings/scan-templates 为 200，管理台 scan-jobs 保留 202），调用方按 status/reason 提示"等待 Worker 上线"，而不是
 把 409 当契约分支。
 
 文案纪律：personal/repo 不存在手工 API key UI/API；提示只能是 `aksk_missing` →
 General Settings、凭据/配额/平台故障 → 管理员。
+
+### 10.22.13a 部署前置条件：内网/HTTP Provider、存量绑定与 Worker 升级顺序（#7887）
+
+- **内网 / HTTP 端点默认放宽（口径一致），保证存量部署服务正常**：`endpoint_guard` 默认策略
+  统一为「http 与 https 均可、主机不限（内网/本机/公网都行）」，结构校验仍在（仅 http/https、
+  必须带主机、禁止 userinfo、端口合法）；管理台写入、Worker 拉配置、建箱前校验与系统 LLM
+  基准 URL / 健康检查全部同口径，存量内网 HTTP 部署（内网 Provider、内网 LLM 网关）
+  升级重启即可用，**无需任何环境变量**。
+  出站仍禁止重定向、超时封顶；`require_public=True` / `assert_public_host` 保留为显式严格
+  选项但默认不启用。历史变量 `GRAPE_ALLOW_INSECURE_HTTP`、
+  `GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT` 保留兼容，已不再必需；`RUNTIME_CA_BUNDLE` 仍用于
+  私有 CA（HTTPS 自签/内网 CA）。
+- **存量 Provider 绑定回填（向前兼容）**：升级迁移会为 `runtime_credential_id > 0` 的旧
+  Provider 幂等补一行 `role=primary` 绑定到 `grape_t_sandbox_provider_workers`（SQLite/MySQL
+  均用各自 `INSERT OR IGNORE`，不覆盖已有绑定，不改旧 `runtime_credential_id` 字段语义）。
+  迁移版本号为 **202612250001**（由 202612240004 改号，避免与 dev 分支 issue #7799 的
+  202612240004 撞号导致迁移被跳过）。
+  旧库缺表/缺列时按启动迁移建表补列，不要求先升级 Worker；旧 Worker 仍通过原凭据匹配路径
+  工作。新绑定行只用于承载能力/版本上报，Worker 上报能力前保持空值，管理台按“未知/待上报”
+  处理，不误判为离线。
+  - **共享凭据脏数据不阻断启动**：若存量库存在多个 Provider 共用同一
+    `runtime_credential_id`（`provider_workers.credential_id` 唯一约束只能保留一条绑定），
+    回填与 `202612250001 post_check` 对该凭据的 Provider 记 `ERROR` 日志（含 credential_id）
+    并跳过，不抛错、不阻断迁移盖章与服务启动；其它原因造成的真实缺绑定行仍抛错。
+    但共享组至少要有组内 Provider 的归属绑定：若组内一条归属绑定都没有（例如唯一绑定行
+    被组外 Provider 占用），回填/`post_check` 单独校验并抛错，不静默放行。
+    上线前建议预检：
+    `SELECT runtime_credential_id, COUNT(*) FROM grape_t_sandbox_provider_config WHERE COALESCE(runtime_credential_id,0)>0 GROUP BY runtime_credential_id HAVING COUNT(*)>1;`
+    有结果先人工清理再升级；若迁移已盖章，清数据不会自动重跑该版本，需通过管理台重新绑定
+    或新增补跑迁移。
+- **Worker 升级顺序**：新 `job_type`（如 DevBox 首次 claim 入队的 `validate_cred`、新
+  `kill_sandbox`/`check_template`）只投递给声明对应 capability 且 `worker_version` 非空的
+  Worker；**老 Worker 不会 claim 不会执行的 job，旧有 Worker 逻辑保持可运行**。开启
+  DevBox 异步校验或使用新扫描/kill/check 前，先升级至少一个支持对应 capability 的 Worker；
+  在旧 Worker 仍在线期间，新 job 留在队列等待，管理台 scan 按 `queued + reason` 提示
+  （不把能力不匹配当成 409 失败；已发布 settings scan/check 对能力不匹配仍按既有契约 409）。
+  若需保留旧 Worker 只跑旧 job，不要批量替换其运行包与 systemd
+  配置；升级前先用只读方式确认 `worker_version`/capability 上报。
+- **内网 HTTP 控制面下的 Worker 自升级**：pull worker 自升级下载安装脚本的信任闸默认仍
+  只接受 HTTPS；但 Worker 已把控制面地址显式配置为 `http://` 的既有部署继续允许走 HTTP
+  （向后兼容，无需新增环境变量）。HTTPS 控制面不会因为 URL 变成 HTTP 而放行；也可用平台
+  已有的 `GRAPE_ALLOW_INSECURE_HTTP=1` 显式放行（与内网 Provider 共用同一变量；Provider 端点
+  默认放宽后该开关非必需，不新增第二个变量）。建议同时配置 `GRAPE_PULL_WORKER_SHA256` 校验
+  脚本完整性。普通 Worker 的
+  自动升级下载路径不变，旧 Worker 不受影响。
+- **管理台 401 / 403 语义分离**：401（会话过期）才清空 Provider/Worker 列表、停止轮询并
+  引导重新登录；403（权限不足）不清空已加载数据、不引导重登，仅展示错误文案（重登解决
+  不了权限问题，避免误清数据）。共享 helper `isAdminAuthError` 只判定 401，
+  `isAdminForbiddenError` 判定 403。
+- **发布说明（调用方兼容）**：管理台内部 `POST .../scan-templates`（200）与
+  `POST .../scan-jobs`（202）无在线 Worker 时返回 `status=queued + reason`，不再返回 409；
+  外部脚本/监控若以 409 判断无 Worker 需改为读 `status/reason`。已发布 settings 端点保持
+  既有 200/202 契约。审计 `event_type` 由统一 `admin_config_saved` 拆为真实动作码，
+  审计查询 API 对旧值 `admin_config_saved` 自动展开历史+新动作，接口/看板无需改；直接
+  查库的 BI 需把条件改为新动作码集合（或 `IN (...)` 覆盖历史别名），旧值不再写入新记录。
 
 ### 10.22.13 数值来源与调优
 
@@ -466,6 +526,8 @@ b) 标准或厂商文档 / c) 项目内既有同口径常量 / d) 实测数据 /
 | `ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC` | 8s（下限 1） | `ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC` | e) 四源未命中（LLM 健康检查共用同一来源，不再单独定义） | <undecided: 见“需要的测量”> | 公网端点请求默认超时；clamp_timeout(None/<=0) 使用 |
 | `ENDPOINT_GUARD_MAX_TIMEOUT_SEC` | 10s（下限 1） | `ENDPOINT_GUARD_MAX_TIMEOUT_SEC` | e) 四源未命中（LLM 健康检查共用同一上限，不重复定义常量） | <undecided: 见“需要的测量”> | 公网端点请求超时上限；clamp_timeout 在调用时读取 |
 | `SANDBOX_ORIGIN_BACKFILL_BATCH` | 500（下限 1） | `SANDBOX_ORIGIN_BACKFILL_BATCH` | e) 四源未命中（仅历史回填批大小） | <undecided: 需要大表回填锁持有时间实测> | 分批回填每条 SELECT/UPDATE 的行数上限 |
+| `PROVIDER_BINDING_PROMOTE_CHUNK` | 200（下限 1） | `PROVIDER_BINDING_PROMOTE_CHUNK` | b) SQLite 默认 999 参数上限留余量（200 对=400 参数） | <undecided: 需要批量回填耗时/锁持有时间实测> | 提升 primary 绑定的分片对数 |
+| `SCAN_SOFT_QUEUE_BACKOFF_MS` | 3000,6000,15000,30000（ms，逐项 >0） | `globalThis.__GRAPE_SCAN_BACKOFF_MS`（逗号分隔整条覆盖） | e) 四源未命中 | <undecided: 见“需要的测量”> | 软入队 queued 轮询退避；待测 Worker 上线延迟分布后定档，非法项过滤后保留有效项、无有效项回落默认 |
 | `WORKER_JOB_RETRY_BACKOFF_SEC` | 5,15,60,300（逐项下限 1） | `WORKER_JOB_RETRY_BACKOFF_SEC`（逗号分隔整条覆盖） | e) 四源未命中 | <undecided: 见“需要的测量”> | 失败后重试成功所需间隔分布 p95 定档；任一项非法 → 整条回落默认 |
 | `WORKER_JOB_RETRY_BACKOFF_CAP_SEC` | 600（下限 1） | `WORKER_JOB_RETRY_BACKOFF_CAP_SEC` | e) 四源未命中 | <undecided: 见“需要的测量”> | 须 ≥ 序列末档，否则退避被截平 |
 | `CLOUD_SANDBOX_DESYNC_GRACE_S` | 120s（下限夹紧到 `CLOUD_SANDBOX_DESYNC_GRACE_MIN_S`） | `CLOUD_SANDBOX_DESYNC_GRACE_S` | a) §10.22.8「sweeper 120s desync 宽限 + 15min 轮询」兜底口径 | 未测 | 收尾两跳（杀箱 → killed → complete）间隔 p95 |
@@ -490,6 +552,10 @@ b) 标准或厂商文档 / c) 项目内既有同口径常量 / d) 实测数据 /
 实测计划执行口径：全部为**只读采样**（Worker / 管理台日志里的耗时字段），不改业务
 代码；采样窗口至少覆盖一个完整工作日与一次平台限流事件，避免只取快时段。
 
+B2 补充（#7887）：`SYSTEM_LLM_CONNECT_TIMEOUT_SEC=8` 等表中默认值均为**初始保守值**，
+不是代码缺陷；全部支持 env 覆盖，管理台“测试连接”的 8s 只影响该按钮最长阻塞，不参与凭据
+可用性判定。实测前保持默认即可，实测完成后按上表只改 env；新增/已有调用点均有 env 覆盖回归测试。
+
 调整示例（不改代码、无需重启）：`WORKER_SCAN_TIMEOUT_SEC=180`、
 `SCAN_JOB_TIMEOUT_SEC=900`、`WORKER_JOB_MAX_ATTEMPTS=6`、
 `WORKER_JOB_RETRY_BACKOFF_SEC=10,30,120,600`、`DEVBOX_REISSUE_COOLDOWN_SEC=120`、
@@ -510,8 +576,9 @@ b) 标准或厂商文档 / c) 项目内既有同口径常量 / d) 实测数据 /
 I1 唯一入口：所有沙箱操作都必须先产生 job（probe/health/scan/observe/
    cleanup/check_template/kill_sandbox），控制面不直接调 adapter。
 I2 唯一 claim：job 只能由凭据匹配的 Worker claim；控制面进程没有 claim 路径。
-I3 无执行器即失败：没有在线 Worker / 能力不匹配 -> 409（NO_*_EXECUTOR），
-   不得回落控制面执行。
+I3 无执行器不回落控制面：probe 等入口无在线 Worker / 能力不匹配 -> 409（NO_*_EXECUTOR）；
+   管理台 scan（scan-templates 200、scan-jobs 202）与已发布 settings scan/check（200）按向前兼容软入队（queued + reason），等 Worker 上线领取；
+   任何情况下都不得回落控制面执行。
 I4 幂等：重复 claim/重复回报按 job 状态机处理；重复 kill 返回 already。
 I5 租约：claim 写 lease_until；Worker heartbeat 续租；过期回收 queued。
 I6 终态必须有证据：probe 成功必须有 probe:<job_id> 台账行；
@@ -534,7 +601,8 @@ health / observe / cleanup；"控制面执行器选择开关"的 mgmt/auto 回�
 
 ```text
 静态：grep 确认控制面侧无沙箱 adapter 直连（注释/类型除外）。
-运行时：停掉所有 Worker，调用 scan/check/kill -> 409，不产生沙箱。
+运行时：停掉所有 Worker，调用 probe/observe/kill -> 409；调用 settings scan/check 与管理台
+scan -> 200/202 + status=queued + reason（settings scan/check 能力不匹配仍 409）；不产生沙箱、不回落控制面。
 正向：起 Worker -> job 被 claim，结果回写，审计/trace 可关联。
 回归：删除任一 job_type 或改错 claim 条件，对应用例必须红。
 ```

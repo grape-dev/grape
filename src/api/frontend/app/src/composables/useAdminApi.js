@@ -22,6 +22,33 @@ export async function refreshAdminToken() {
   return ''
 }
 
+// 401（会话过期）：需清空陈旧数据并提示重登；403（权限不足）不是会话过期，
+// 重登解决不了，保留旧数据、按普通错误展示文案。
+export function isAdminAuthError(err) {
+  return !!err && err.status === 401
+}
+
+export function isAdminForbiddenError(err) {
+  return !!err && err.status === 403
+}
+
+// 401 写入 authError：两个 composable 共用同一判定与文案赋值。
+export function noteAdminAuthError(err, authError, tr) {
+  if (!isAdminAuthError(err)) return false
+  if (authError) authError.value = (err && err.message) || tr('err_session_expired')
+  return true
+}
+
+export function reloginAdmin() {
+  try { globalThis.localStorage.removeItem(ADMIN_TOKEN_KEY) } catch (e) { /* ignore */ }
+  try { globalThis.location.reload() } catch (e) { /* ignore */ }
+}
+
+// 统一错误映射：后端 detail 是结构化对象，前端只展示稳定可读文案。
+//
+// 401 / 403 必须分开：管理台会话过期（401）此前被 `includes('401')` 归到
+// err_api_key，界面上误报成「平台 API Key 无效」——管理员会去换 Provider 凭据，
+// 而真正要做的是重新登录；403 是权限不足，也不该说成凭据失效。
 export function humanizeAdminError(raw, tr) {
   const s = String(raw || '').trim()
   const low = s.toLowerCase()

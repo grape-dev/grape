@@ -71,6 +71,8 @@ def upsert_system_llm(body: SystemLLMBody, admin: dict = Depends(require_admin))
             raise HTTPException(400, detail={"code": 400, "error_code": "API_KEY_REQUIRED",
                                              "message": "首次配置必须提供 API key"})
         action = "update" if row else "create"
+        _audit_event = ("admin_system_llm_updated" if row
+                        else "admin_system_llm_created")
         if row:
             c.execute("UPDATE grape_t_system_llm_credentials SET provider=?, api_key_enc=?, "
                       "base_url=?, model=?, enabled=?, updated_by=?, updated_at=? WHERE id=?",
@@ -90,7 +92,7 @@ def upsert_system_llm(body: SystemLLMBody, admin: dict = Depends(require_admin))
              f"by={admin.get('username') or ''}")
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit(_audit_event, operator_id=admin.get("id") or 0,
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(rid), "engine": engine_type, "source": "system",
                           "action": action})
@@ -114,7 +116,9 @@ def toggle_system_llm(cred_id: str, body: ToggleBody, admin: dict = Depends(requ
         db.commit()
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        _event_type = ("admin_system_llm_enabled" if body.enabled
+                       else "admin_system_llm_disabled")
+        log_audit(_event_type, operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(cred_id), "engine": str(row[1] or ""), "source": "system",
                           "action": "enable" if body.enabled else "disable"})
@@ -138,7 +142,7 @@ def delete_system_llm(cred_id: str, admin: dict = Depends(require_admin)):
     log.info(f"system LLM credential deleted: id={cred_id} by={admin.get('username') or ''}")
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit("admin_config_saved", operator_id=admin.get("id"),
+        log_audit("admin_system_llm_deleted", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(cred_id), "engine": str(row[1] or ""), "source": "system",
                           "action": "delete"})

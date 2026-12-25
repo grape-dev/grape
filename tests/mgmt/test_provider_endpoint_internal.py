@@ -1,3 +1,12 @@
+"""Provider endpoint guard: default-relaxed structural checks with opt-in strictness.
+
+生产内网部署默认允许 http/https 与内网/回环主机（存量内网 Provider），
+仅做结构校验（scheme http/https、必须有 host、禁止 userinfo、端口合法）。
+`validate_endpoint_url(..., require_public=True)` / `assert_public_host`
+保留为显式严格选项；历史 `GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT` /
+`GRAPE_ALLOW_INSECURE_HTTP` 变量仅保留兼容、默认不再必需。
+"""
+# 夹具使用 RFC1918/回环地址仅用于验证私网拒绝，不对应任何真实资产
 import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock
@@ -19,19 +28,24 @@ INTERNAL = "http://10.0.0.10:31030"
 
 
 def _opt_in(monkeypatch):
+    """内网 Provider 只需一个开关：允许私网主机 + 其常用的 http 明文。"""
     monkeypatch.setenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, "1")
-    monkeypatch.setenv("GRAPE_ALLOW_INSECURE_HTTP", "1")
+    monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
 
 
-def test_default_gate_still_rejects_internal_http(monkeypatch):
+def test_default_gate_accepts_internal_http(monkeypatch):
+    """默认放宽且行为一致：内网 Provider/通用端点都接受内网 http，结构校验仍拦非法 scheme。"""
     monkeypatch.delenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, raising=False)
     monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
+    assert validate_provider_endpoint_url(INTERNAL) == INTERNAL
+    assert validate_provider_endpoint_url("https://10.0.0.10:31030") == \
+        "https://10.0.0.10:31030"
+    assert validate_endpoint_url(INTERNAL) == INTERNAL
+    assert validate_endpoint_url("http://192.168.0.17:3000/v1") == \
+        "http://192.168.0.17:3000/v1"
     with pytest.raises(EndpointGuardError) as exc:
-        validate_provider_endpoint_url(INTERNAL)
+        validate_endpoint_url("ftp://192.168.0.17:3000/v1")
     assert exc.value.code == eg.CODE_SCHEME
-    with pytest.raises(EndpointGuardError) as exc:
-        validate_provider_endpoint_url("https://10.0.0.10:31030")
-    assert exc.value.code == eg.CODE_PRIVATE
 
 
 def test_cluster_internal_opt_in_accepts_http_private(monkeypatch):
@@ -41,10 +55,22 @@ def test_cluster_internal_opt_in_accepts_http_private(monkeypatch):
         "https://10.0.0.10:31030"
 
 
-def test_opt_in_does_not_relax_generic_endpoint_guard(monkeypatch):
+def test_generic_endpoint_same_default_policy(monkeypatch):
+    """通用端点与 Provider 同口径放宽（内网部署 LLM 等流程不因默认严格而失败）。"""
     _opt_in(monkeypatch)
-    with pytest.raises(EndpointGuardError):
-        validate_endpoint_url(INTERNAL)
+    assert validate_endpoint_url(INTERNAL) == INTERNAL
+
+
+def test_public_http_accepted_by_default(monkeypatch):
+    """默认放宽对所有 http/https 主机一致生效，不再依赖开关。"""
+    monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
+    for _set in (False, True):
+        if _set:
+            monkeypatch.setenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, "1")
+        else:
+            monkeypatch.delenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, raising=False)
+        assert validate_provider_endpoint_url("http://example.com:3000") == \
+            "http://example.com:3000"
 
 
 def test_admin_write_boundary_allows_internal_under_opt_in(monkeypatch):
@@ -65,7 +91,8 @@ def test_worker_config_fetch_keeps_internal_provider_under_opt_in(monkeypatch):
     assert configs["11111111-1111-4111-8111-111111111111"]["api_url"] == INTERNAL
 
 
-def test_worker_config_fetch_drops_internal_without_opt_in(monkeypatch):
+def test_worker_config_fetch_keeps_internal_without_opt_in(monkeypatch):
+    """存量内网 Provider 无需任何 env：worker 拉配置默认保留。"""
     monkeypatch.delenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, raising=False)
     monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
     client = RuntimeClient.__new__(RuntimeClient)
@@ -74,7 +101,9 @@ def test_worker_config_fetch_drops_internal_without_opt_in(monkeypatch):
          "platform": "cubesandbox", "endpoint": INTERNAL, "api_key": "k",
          "extra_config": {}},
     ]})
-    assert asyncio.run(client.get_provider_configs()) == {}
+    configs = asyncio.run(client.get_provider_configs())
+    assert set(configs) == {"11111111-1111-4111-8111-111111111111"}
+    assert configs["11111111-1111-4111-8111-111111111111"]["api_url"] == INTERNAL
 
 
 def test_sandbox_manager_gate_accepts_internal_under_opt_in(monkeypatch, caplog):

@@ -536,6 +536,25 @@
   }
 }
 
+
+/* 兼容改造：管理台 401/403 显式登录失效提示（不静默保留旧数据）。
+   颜色复用既有 --gw-warn-* 令牌：深色/auto 深色档由令牌统一翻转，不落字面量。 */
+.gw .gw-auth-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border: 1px solid var(--gw-warn-line);
+  border-radius: 10px;
+  background: var(--gw-warn-bg-3);
+  color: var(--gw-warn-fg);
+}
+.gw .gw-auth-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.gw .gw-auth-copy span { font-size: 12px; word-break: break-word; }
+
+/* 独立文档里原先写死的深底浮层/遮罩：暗色下需要换成深色面，避免在深底上仍压白字或白蒙层。 */
 :root[data-theme-mode='dark'] .gw .gw-help-pop {
   background: #26303f;
   color: #e2e8f0;

@@ -226,7 +226,7 @@ def put_config(body: ConfigBody, admin: dict = Depends(require_admin)):
                if v is not None and v != "" and v != [] and v != 0}
     result = save_config(cleaned)
     from src.domains.mgmt.auth.audit import log_audit
-    log_audit("admin_config_saved", operator_id=admin["id"],
+    log_audit("admin_config_updated", operator_id=admin["id"],
               detail={"fields": sorted(cleaned.keys())})
     return {"message": "Config saved", "config": result}
 

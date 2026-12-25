@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import logging
+
+from src.kernel.env_values import env_int
+
+log = logging.getLogger(__name__)
+
 WORKER_JOBS = "grape_t_sandbox_worker_jobs"
 WORKER_EVENTS = "grape_t_sandbox_worker_job_events"
 PROVIDER_WORKERS = "grape_t_sandbox_provider_workers"
+PROVIDER_CONFIG = "grape_t_sandbox_provider_config"
 
 LEGACY_SCAN_JOBS = "grape_t_sandbox_scan_jobs"
 LEGACY_PROBE_JOBS = "grape_t_sandbox_probe_jobs"
@@ -190,7 +197,172 @@ def ensure_worker_core_schema(conn=None) -> None:
         c.execute(_WORKER_EVENTS_DDL)
         for _name, _table, ddl in INDEXES:
             c.execute(ddl)
+        _backfill_provider_worker_bindings(c, conn)
         conn.commit()
+
+
+def _insert_ignore_prefix(conn) -> str:
+    """按实际连接/后端选 INSERT OR IGNORE（SQLite）或 INSERT IGNORE（MySQL）。
+
+    先按连接类型判定 SQLite，避免测试或脚本传入 SQLite 连接时被环境变量
+    ``DEVOPS_DB_BACKEND=mysql`` 误判成 MySQL 语法。
+    """
+    import sqlite3
+
+    if isinstance(conn, sqlite3.Connection):
+        return "INSERT OR IGNORE"
+    from src.kernel.mysql_compat import get_db_backend
+
+    return "INSERT IGNORE" if get_db_backend() == "mysql" else "INSERT OR IGNORE"
+
+
+def provider_workers_backfill_sql(prefix: str = "INSERT OR IGNORE") -> str:
+    """存量 Provider 回填 SQL（供迁移与单测共同断言双方言语句）。"""
+    return (
+        f"{prefix} INTO {PROVIDER_WORKERS} "
+        "(provider_id, credential_id, role, created_by, created_at) "
+        "SELECT id, runtime_credential_id, 'primary', 'legacy-backfill', ? "
+        f"FROM {PROVIDER_CONFIG} "
+        "WHERE COALESCE(runtime_credential_id, 0) > 0"
+    )
+
+
+def provider_binding_promote_chunk() -> int:
+    """每批提升 primary 的绑定对数：env ``PROVIDER_BINDING_PROMOTE_CHUNK``（下限 1）。"""
+    return env_int("PROVIDER_BINDING_PROMOTE_CHUNK", 200, minimum=1)
+
+
+def provider_shared_credential_groups(c) -> dict[int, list[str]]:
+    """存量脏数据：同一 runtime_credential_id 被多个 Provider 共用（唯一约束冲突源）。
+
+    公共入口（迁移模块可引用）：返回 ``credential_id -> [provider_id, ...]``。
+    """
+    rows = c.execute(
+        f"SELECT id, COALESCE(runtime_credential_id, 0) FROM {PROVIDER_CONFIG} "
+        "WHERE COALESCE(runtime_credential_id, 0) > 0").fetchall() or []
+    groups: dict[int, list[str]] = {}
+    for r in rows:
+        groups.setdefault(int(r[1] or 0), []).append(str(r[0]))
+    return {cid: pids for cid, pids in groups.items() if len(pids) > 1}
+
+
+def provider_shared_credential_ids(c) -> set[int]:
+    """共享 runtime_credential_id 集合（公共入口）。"""
+    return set(provider_shared_credential_groups(c))
+
+
+def provider_shared_credential_unbound_groups(c) -> dict[int, list[str]]:
+    """共享凭据组里“组内没有任何归属绑定行”的组（单独校验，避免整组被静默跳过）。
+
+    正常共享冲突回填会插入/保留组内一条绑定；若组内一条都没有，说明唯一绑定位
+    已被组外 Provider 占用或插入失败，属真实不一致，不能按共享冲突放过。
+    """
+    unbound: dict[int, list[str]] = {}
+    for cid, pids in provider_shared_credential_groups(c).items():
+        marks = ",".join("?" * len(pids))
+        row = c.execute(
+            f"SELECT COUNT(*) FROM {PROVIDER_WORKERS} "
+            f"WHERE credential_id = ? AND provider_id IN ({marks})",
+            (cid, *pids)).fetchone()
+        if int((row or [0])[0] or 0) == 0:
+            unbound[cid] = pids
+    return unbound
+
+
+def _backfill_provider_worker_bindings(c, conn=None, *, now: str = "") -> int:
+    """把旧列 provider_config.runtime_credential_id 幂等补成 primary 绑定行。
+
+    缺失绑定行用 INSERT ... IGNORE 补 primary；已有同凭据的非 primary 绑定行在
+    provider 尚无其他 primary 时提升为 primary（旧列仍标记主凭据，不改其值）。
+    回填后校验：任何 runtime_credential_id > 0 的 Provider 缺绑定行即抛错，不静默丢绑定。
+    例外（存量脏数据不阻断启动）：同一 credential_id 被多个 Provider 共用时，
+    provider_workers 对 credential_id 的唯一约束只能保留先入库的一条；其余 Provider
+    记 ERROR 日志后跳过（不因此让整个迁移/启动失败）。
+    provider_config.created_at 在生产 MySQL 是 DATETIME，禁止与空串比较；
+    回填行显式写迁移时间参数到 VARCHAR 的 provider_workers.created_at。
+    """
+    legacy_cfg = PROVIDER_CONFIG
+    if not _table_exists(c, legacy_cfg):
+        return 0
+    if "runtime_credential_id" not in _cols(c, legacy_cfg):
+        return 0
+    if not _table_exists(c, PROVIDER_WORKERS):
+        return 0
+    if not now:
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc).isoformat()
+    _shared_creds = provider_shared_credential_ids(c)
+    if _shared_creds:
+        log.error(
+            "provider_workers 回填：发现共享 runtime_credential_id=%s（多个 Provider 共用），"
+            "唯一约束只保留先入库的一条绑定，其余 Provider 跳过且不阻断启动；"
+            "请人工清理 provider_config.runtime_credential_id 后重新绑定（已盖章迁移不会自动重跑）",
+            sorted(_shared_creds)[:20])
+    c.execute(provider_workers_backfill_sql(_insert_ignore_prefix(conn)), (now,))
+    changed = int(getattr(c, "rowcount", 0) or 0)
+    c.execute(
+        f"SELECT w.provider_id, w.credential_id FROM {PROVIDER_WORKERS} w "
+        f"JOIN {legacy_cfg} p ON p.id = w.provider_id "
+        "WHERE COALESCE(p.runtime_credential_id, 0) = w.credential_id "
+        "AND w.role <> 'primary' AND NOT EXISTS ("
+        f"SELECT 1 FROM {PROVIDER_WORKERS} w2 WHERE w2.provider_id = w.provider_id "
+        "AND w2.role = 'primary')")
+    to_promote = [(str(r[0]), r[1]) for r in (c.fetchall() or [])]
+    chunk = provider_binding_promote_chunk()
+    for _i in range(0, len(to_promote), chunk):
+        _chunk = to_promote[_i:_i + chunk]
+        _clause = " OR ".join("(provider_id=? AND credential_id=?)" for _ in _chunk)
+        _params = []
+        for _pid, _cid in _chunk:
+            _params.extend((_pid, _cid))
+        c.execute(
+            f"UPDATE {PROVIDER_WORKERS} SET role='primary' "
+            f"WHERE role <> 'primary' AND ({_clause})",
+            tuple(_params))
+        changed += int(getattr(c, "rowcount", 0) or 0)
+    c.execute(
+        f"SELECT p.id, COALESCE(p.runtime_credential_id, 0) FROM {legacy_cfg} p "
+        "WHERE COALESCE(p.runtime_credential_id, 0) > 0 AND NOT EXISTS ("
+        f"SELECT 1 FROM {PROVIDER_WORKERS} w WHERE w.provider_id = p.id "
+        "AND w.credential_id = p.runtime_credential_id)")
+    missing = [str(r[0]) for r in (c.fetchall() or [])
+               if int(r[1] or 0) not in _shared_creds]
+    if missing:
+        raise RuntimeError(
+            "provider_workers 回填未收敛：缺少绑定行的 Provider "
+            + ", ".join(missing[:20]))
+    unbound_shared = provider_shared_credential_unbound_groups(c)
+    if unbound_shared:
+        raise RuntimeError(
+            "provider_workers 回填未收敛：共享凭据组内无任何归属绑定 "
+            + ", ".join(
+                f"{cid}=[{','.join(pids[:5])}]"
+                for cid, pids in sorted(unbound_shared.items())[:10]))
+    return changed
+
+
+def ensure_provider_worker_bindings(conn=None) -> int:
+    """公共入口：幂等回填 provider_workers primary 绑定行（返回新增/提升行数）。
+
+    供 202612250001 版本化迁移调用，避免外部模块直接引用本文件的私有 helper。
+    """
+    from src.kernel.session_manager import db, db_lock
+
+    if conn is None:
+        conn = db
+    with db_lock:
+        c = conn.cursor()
+        added = _backfill_provider_worker_bindings(c, conn)
+        conn.commit()
+    return added
+
+
+def provider_config_columns(c) -> set:
+    """公共入口：旧 Provider 配置表现有列（缺表返回空集合）。"""
+    if not _table_exists(c, PROVIDER_CONFIG):
+        return set()
+    return _cols(c, PROVIDER_CONFIG)
 
 
 def _index_names(cursor, table: str) -> set:

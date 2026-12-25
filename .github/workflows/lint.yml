@@ -706,6 +706,18 @@ jobs:
       - name: "Windows task tmpdir native path normalization regression (issue #7691)"
         run: |
           python -m pytest -q tests/runtime/test_issue_7691_windows_tmpdir.py
+
+      - name: "Admin global workers compatibility regression (issue #7887)"
+        # 本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中：存量 Provider
+        # 回填绑定（202612250001）、审计动作码改为真实 event_type、claim_gate 五处
+        # fail-closed、pull worker 自升级信任链（含非法 URL/端口不得抛异常）都会静默回归。
+        # 前端 401/403 与 scan 软入队用例依赖 node_modules，登记在 frontend-browser-baseline。
+        run: |
+          python -m pytest -q tests/mgmt/test_provider_workers_backfill_7887.py \
+                            tests/mgmt/test_admin_audit_actions_7887.py \
+                            tests/runtime/test_claim_gate_7887_fail_closed.py \
+                            tests/runtime/test_pull_worker_trust.py
+
   frontend-browser-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -727,6 +739,12 @@ jobs:
       - name: Build (vue chunks + legacy shell translation)
         working-directory: src/api/frontend/app
         run: npm run build
+      - name: "Admin global workers auth/scan frontend regression (issue #7887)"
+        # 依赖 npm ci 安装的 vue/node_modules：401/403 认证失效停止轮询并展示重新登录，
+        # 以及 scan 无 Worker 时软入队（不再 409 置灰按钮）的真实 composable 行为。
+        run: |
+          node tests/api/js/test_admin_global_workers_auth_7887.mjs
+          python -m pytest -q tests/api/test_admin_global_workers_auth_error_7887.py
       - name: Permissions view no-read branch behavior regression (tests/js)
         run: node tests/js/test_authz_permissions_no_access_view.js
       - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)

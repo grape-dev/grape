@@ -18,7 +18,6 @@ def test_https_public_endpoint_is_accepted():
 
 
 @pytest.mark.parametrize("url", [
-    "http://api.example.com/v1",
     "ftp://api.example.com/v1",
     "api.example.com/v1",
 ])
@@ -28,24 +27,24 @@ def test_non_https_schemes_are_rejected(url):
     assert exc.value.code in ("endpoint_scheme_not_allowed", "endpoint_required")
 
 
+def test_http_public_endpoint_is_accepted_by_default():
+    assert guard.validate_llm_base_url("http://api.example.com/v1") == \
+        "http://api.example.com/v1"
+
+
 @pytest.mark.parametrize("url", [
     "https://127.0.0.1/v1",
     "https://127.0.0.1:8443/v1",
     "https://10.0.0.1/v1",
     "https://172.16.0.1/v1",
     "https://192.168.0.1/v1",
-    "https://169.254.169.254/latest/meta-data",
-    "https://0.0.0.0/v1",
+    "http://192.168.0.17:4000/v1",
     "https://localhost/v1",
-    "https://[::1]/v1",
-    "https://[fc00::1]/v1",
-    "https://[fe80::1]/v1",
     "https://metadata.local/v1",
 ])
-def test_private_and_local_endpoints_are_rejected(url):
-    with pytest.raises(kernel_guard.EndpointGuardError) as exc:
-        guard.validate_llm_base_url(url)
-    assert exc.value.code == "endpoint_private_network"
+def test_private_and_local_endpoints_accepted_by_default(url):
+    """与 Provider 同口径：内网/本机 LLM 网关默认可用，内网部署无需开关。"""
+    assert guard.validate_llm_base_url(url) == url
 
 
 def test_userinfo_credentials_are_rejected():

@@ -27,7 +27,7 @@
             <span v-if="appliedQ" class="gw-filter-chip">{{ tr('filter_search_chip', { q: appliedQ }) }}</span>
             <button class="gw-clear-filters" @click="clearProviderFilters">{{ tr('clear_all') }}</button>
           </div>
-          <div v-if="loadError && !loading" class="gw-error-state" role="alert" data-testid="providers-error">
+          <div v-if="loadError && !loading && !authError" class="gw-error-state" role="alert" data-testid="providers-error">
             <b>{{ tr('list_error_title') }}</b>
             <p>{{ loadError }}</p>
             <button class="btn btn-o btn-sm" @click="retryList">{{ tr('retry') }}</button>
@@ -52,7 +52,7 @@
             </div>
           </div>
           </div>
-          <div v-if="!loadError && !loading && !filteredProviders.length" class="gw-empty">
+          <div v-if="!loadError && !authError && !loading && !filteredProviders.length" class="gw-empty">
             <b>{{ tr((appliedQ || providerFilters.length) ? 'empty_provider_filter' : 'empty_provider') }}</b>
             <p>{{ tr((appliedQ || providerFilters.length) ? 'empty_provider_filter_hint' : 'empty_provider_hint') }}</p>
           </div>
@@ -64,6 +64,7 @@ import ProviderTable from '../ProviderTable.vue'
 defineProps([
   'appliedQ',
   'applySearch',
+  'authError',
   'clearProviderFilters',
   'filteredProviders',
   'gwTableHelpers',

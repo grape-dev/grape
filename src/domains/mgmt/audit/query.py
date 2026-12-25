@@ -5,10 +5,13 @@ from typing import Any
 
 from src.kernel.audit.config import QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT
 from src.kernel.audit.mask import mask_payload
+from src.domains.mgmt.auth.audit import ADMIN_CONFIG_LEGACY_EVENT_TYPES
 
 from .common import add_eq, add_eq_encrypted, as_int as _as_int, map_row, normalize_time
 
 _normalize_time = normalize_time
+_LEGACY_ADMIN_TYPES = tuple(sorted(ADMIN_CONFIG_LEGACY_EVENT_TYPES))
+_LEGACY_ADMIN_IN = ",".join("?" * len(_LEGACY_ADMIN_TYPES))
 MAX_LIMIT = QUERY_MAX_LIMIT
 DEFAULT_LIMIT = QUERY_DEFAULT_LIMIT
 _EXPORT_COLUMNS = (
@@ -45,7 +48,12 @@ def query(conn: Any, *, limit: int = DEFAULT_LIMIT, after_id: Any = None,
             if column in ("actor_id", "target_id"):
                 add_eq_encrypted(where, params, column, str(value))
             else:
-                add_eq(where, params, column, str(value))
+                if (column == "event_type"
+                        and str(value) == "admin_config_saved"):
+                    where.append("event_type IN (" + _LEGACY_ADMIN_IN + ")")
+                    params.extend(_LEGACY_ADMIN_TYPES)
+                else:
+                    add_eq(where, params, column, str(value))
     if q:
         like = f"{str(q).strip()}%"
         where.append(

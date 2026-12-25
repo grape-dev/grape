@@ -12,6 +12,13 @@
         <span v-if="helpOpen === 'workers'" class="gw-help-pop">{{ tr('tab_worker_pop') }}</span>
       </button>
     </div>
+    <div v-if="authError" class="gw-auth-banner" role="alert" data-testid="gw-auth-error">
+      <div class="gw-auth-copy">
+        <b>{{ tr('auth_expired_title') }}</b>
+        <span>{{ tr('auth_expired_hint') }} ({{ authError }})</span>
+      </div>
+      <button class="btn btn-o btn-sm" @click="reloginAdmin">{{ tr('relogin') }}</button>
+    </div>
     <div v-if="notice.text" :class="['gw-toast', 'is-' + notice.type]" :role="notice.type === 'error' ? 'alert' : 'status'" aria-live="polite">
       <div class="gw-toast-title">{{ notice.text }}</div>
       <button class="gw-toast-x" :aria-label="tr('close')" @click="setNotice('', '')">×</button>
@@ -34,14 +41,16 @@
 
     <OverviewLanding
       v-if="pview === 'overview'"
-      :online-workers="onlineWorkers"       :providers="providers"       :switch-tab="switchTab"
-      :workers="workers"
+      :auth-error="authError"       :load-error="loadError"       :loading="loading"
+      :online-workers="onlineWorkers"       :providers="providers"       :relogin="reloginAdmin"
+      :retry-list="retryList"       :switch-tab="switchTab"       :workers="workers"
     />
 
     <template v-else-if="tab === 'providers'">
       <ProviderList
         v-if="pview === 'list'"
-        :applied-q="appliedQ"         :apply-search="applySearch"         :clear-provider-filters="clearProviderFilters"
+        :applied-q="appliedQ"         :apply-search="applySearch"         :auth-error="authError"
+        :clear-provider-filters="clearProviderFilters"
         :filtered-providers="filteredProviders"         :gw-table-helpers="gwTableHelpers"         :load-error="loadError"
         :loading="loading"         :on-provider-row-menu="onProviderRowMenu"         :open-create-provider="openCreateProvider"
         :open-provider-detail="openProviderDetail"         :paged-providers="pagedProviders"         :provider-filters="providerFilters"
@@ -119,7 +128,8 @@
     <template v-else>
       <WorkerList
         v-if="wview === 'list'"
-        :applied-worker-q="appliedWorkerQ"         :apply-worker-search="applyWorkerSearch"         :busy="busy"
+        :applied-worker-q="appliedWorkerQ"         :apply-worker-search="applyWorkerSearch"         :auth-error="authError"
+        :busy="busy"
         :clear-worker-filters="clearWorkerFilters"         :filtered-workers="filteredWorkers"         :gw-worker-table-helpers="gwWorkerTableHelpers"
         :load-error="loadError"         :loading="loading"         :on-worker-row-menu="onWorkerRowMenu"
         :open-create-worker="openCreateWorker"         :open-edit-worker="openEditWorker"         :paged-workers="pagedWorkers"
@@ -198,6 +208,7 @@ import { useGlobalWorkersData } from '../composables/useGlobalWorkersData.js'
 import { useGlobalWorkersActions } from '../composables/useGlobalWorkersActions.js'
 import { createGlobalWorkersDisplay } from './components/AdminGlobalWorkers/display.js'
 import { useI18n } from '../composables/useI18n.js'
+import { reloginAdmin } from '../composables/useAdminApi.js'
 
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)
@@ -217,7 +228,7 @@ const activeDetailTab = computed(() => pview.value === 'templates' ? 'templates'
 const { api, humanizeErrorText, endpoints } = useGlobalWorkersApi({ tr })
 let actionsRef = null
 const {
-  providers, workers, loading, error, loadError, pageSize, providerPage, workerPage, providerPages,
+  providers, workers, loading, error, loadError, authError, pageSize, providerPage, workerPage, providerPages,
   workerPages, pagedProviders, pagedWorkers, filteredProviders, filteredWorkers,
   providerFilters, workerFilters, searchInput, appliedQ, providerPlatformFilter,
   providerStatusFilter, providerQuerying, workerSearch, appliedWorkerQ, workerPlatform,
@@ -259,7 +270,7 @@ const {
 } = display
 
 const data = useGlobalWorkersData({
-  api, tr, error, pageSize, selected, sandboxProvider, pview, refreshProviders, display,
+  api, tr, error, pageSize, selected, sandboxProvider, pview, refreshProviders, display, authError,
 })
 const {
   templates, templatesError, templatePage, templateSearch, appliedTemplateQ,
@@ -275,10 +286,12 @@ const {
 const actions = useGlobalWorkersActions({
   api, tr, humanizeErrorText, error, load, refreshProviders, providerWorkerCount,
   pview, wview, tab, selected, sandboxProvider, sandboxWorker, sandboxBack,
-  providers, workers, enterWorkersContext, data, display,
+  providers, workers, enterWorkersContext, data, display, authError,
 })
 actionsRef = actions
 data.setProbePollingEnsurer(actions.ensureProbePolling)
+// 登录失效后收掉 15s 执行器刷新定时器，避免空转（refresh 里虽会提前 return，但没必要继续定时）。
+watch(authError, (v) => { if (v) clearExecutorRefresh() })
 const {
   busy, copied, copiedField, editForm, pform, showApiKey, canCreateProvider,
   wform, createProviderOptions, wEdit, workerEditTarget,

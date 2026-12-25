@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 
 from src.kernel.config import log
@@ -19,6 +20,75 @@ def _allow() -> ClaimBlock:
 
 def _block(reason: str, detail: str = "") -> ClaimBlock:
     return ClaimBlock(False, reason, detail)
+
+
+_SESSION_CAPACITY_COLUMNS = ("session_circuit_until", "session_circuit_half_open",
+                              "llm_provider_ok")
+_CAPACITY_SELECT_COLUMNS = _SESSION_CAPACITY_COLUMNS + ("runtime_type", "runtime_info")
+
+
+def _is_missing_column_error(exc: Exception, columns) -> bool:
+    """只匹配「缺列」SQL 错误；其它 SQL/连接错误不得借老库降级掩盖。
+
+    按方言精确匹配报错里的列名：SQLite ``no such column: x``、
+    MySQL ``Unknown column 'x'``、PostgreSQL ``column "x" does not exist``。
+    """
+    text = str(exc or "").lower()
+    for col in columns:
+        name = re.escape(str(col).lower())
+        if re.search(
+                rf"no such column:?\s*['\"]?{name}(?:['\"]|\b)"
+                rf"|unknown column\s+['\"]?{name}(?:['\"]|\b)"
+                rf"|(?:column\s+)?['\"]?{name}['\"]?\s+(?:does not exist|doesn't exist)",
+                text):
+            return True
+    return False
+
+
+def _capacity_compat_defaults(rid) -> tuple:
+    """老库缺 session/容量列时的安全默认行：无熔断、llm 可用、容量字段空缺省。"""
+    return (rid, "", "{}", "", 0, 1)
+
+
+def _read_capacity_compat_rows(cursor, runtime_ids: list[int]):
+    """缺列时批量取仍存在的 runtime_type/runtime_info；二者也不存在则用默认值。
+
+    仅「缺列」错误可降级；锁/连接等其它读取失败返回 read_error，调用方按
+    fail-closed 拒绝认领，不能伪装成老库安全默认值。返回 (rows, read_error)，
+    rows 形态与 _SESSION_CAPACITY_SELECT 一致；缺行（runtime 不存在）不出现在 rows。
+    """
+    ids = [int(x) for x in runtime_ids]
+    if not ids:
+        return [], False
+    marks = ",".join("?" * len(ids))
+    try:
+        _rows = cursor.execute(
+            "SELECT id, COALESCE(runtime_type,''), COALESCE(runtime_info,'{}') "
+            f"FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall() or []
+    except Exception as _exc:
+        if _is_missing_column_error(_exc, ("runtime_type", "runtime_info")):
+            return [_capacity_compat_defaults(rid) for rid in ids], False
+        log.warning(f"claim gate: capacity compat bulk row read failed for "
+                    f"{len(ids)} runtimes: {_exc}")
+        return [], True
+    by_id = {}
+    for _row in _rows:
+        try:
+            _rid = int(_row[0])
+        except (TypeError, ValueError):
+            continue
+        by_id[_rid] = (_row[0], _row[1] or "", _row[2] or "{}", "", 0, 1)
+    return [by_id[rid] for rid in ids if rid in by_id], False
+
+
+def _read_capacity_compat_row(cursor, runtime_id: int):
+    """单条路径（老调用方/测试）复用批量实现，保证降级口径一致。"""
+    rows, read_error = _read_capacity_compat_rows(cursor, [runtime_id])
+    if read_error:
+        return None, True
+    if rows:
+        return rows[0], False
+    return None, False
 
 
 def _empty_probe_state(read_error: bool = False) -> dict:
@@ -83,8 +153,14 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
         crow = cursor.execute(
             "SELECT COALESCE(circuit_open_until,''), COALESCE(circuit_half_open,0) "
             "FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
-    except Exception:
-        crow = None
+    except Exception as _cexc:
+        if _is_missing_column_error(_cexc, ("circuit_open_until",
+                                             "circuit_half_open")):
+            crow = None
+        else:
+            log.warning(f"claim gate: circuit state read failed for {runtime_id}: {_cexc}")
+            out["read_error"] = True
+            crow = None
     if crow:
         out["circuit_open_until"] = crow[0] or ""
         try:
@@ -95,8 +171,18 @@ def _runtime_probe_state(cursor, runtime_id: int) -> dict:
         erow = cursor.execute(
             _SESSION_CAPACITY_SELECT + " FROM agent_runtimes WHERE id=?",
             (runtime_id,)).fetchone()
-    except Exception:
-        erow = None
+    except Exception as _sexc:
+        # 老库缺 session/容量列：安全默认值降级（不因缺列全量拒领）；
+        # 其它 SQL/连接错误必须 fail-closed，不能当「无 session 状态」放行。
+        if _is_missing_column_error(_sexc, _CAPACITY_SELECT_COLUMNS):
+            erow, _compat_read_error = _read_capacity_compat_row(cursor, runtime_id)
+            if _compat_read_error:
+                out["read_error"] = True
+        else:
+            log.warning(f"claim gate: session/capacity state read failed for "
+                        f"{runtime_id}: {_sexc}")
+            out["read_error"] = True
+            erow = None
     if erow:
         _apply_session_capacity_row(out, erow)
     return out
@@ -142,8 +228,16 @@ def runtime_probe_states(cursor, runtime_ids) -> dict:
         crows = cursor.execute(
             "SELECT id, COALESCE(circuit_open_until,''), COALESCE(circuit_half_open,0) "
             f"FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall()
-    except Exception:
-        crows = []
+    except Exception as _cexc:
+        if _is_missing_column_error(_cexc, ("circuit_open_until",
+                                             "circuit_half_open")):
+            crows = []
+        else:
+            log.warning(f"claim gate: circuit state bulk read failed for "
+                        f"{len(ids)} runtimes: {_cexc}")
+            for st in out.values():
+                st["read_error"] = True
+            crows = []
     for crow in crows or []:
         st = out.get(int(crow[0] or 0))
         if st is None:
@@ -157,8 +251,20 @@ def runtime_probe_states(cursor, runtime_ids) -> dict:
         erows = cursor.execute(
             _SESSION_CAPACITY_SELECT +
             f" FROM agent_runtimes WHERE id IN ({marks})", tuple(ids)).fetchall()
-    except Exception:
-        erows = []
+    except Exception as _sexc:
+        if _is_missing_column_error(_sexc, _CAPACITY_SELECT_COLUMNS):
+            # 老库缺 session/容量列：一次批量取仍存在的 runtime_type/runtime_info
+            # 回安全默认行（缺列时避免逐 runtime N 次查询）。
+            erows, _compat_read_error = _read_capacity_compat_rows(cursor, ids)
+            if _compat_read_error:
+                for st in out.values():
+                    st["read_error"] = True
+        else:
+            log.warning(f"claim gate: session/capacity bulk read failed for "
+                        f"{len(ids)} runtimes: {_sexc}")
+            for st in out.values():
+                st["read_error"] = True
+            erows = []
     for erow in erows or []:
         try:
             st = out.get(int(erow[0] or 0))
@@ -232,8 +338,10 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
                 return _block("session_circuit", detail="session channel circuit open")
         elif not session_guard.session_claim_allowed(runtime_id, now=now, cursor=cursor):
             return _block("session_circuit", detail="session channel circuit open")
-    except Exception as _se:
-        log.debug(f"claim gate: session gate unavailable for {runtime_id}: {_se}")
+    except Exception as _se:  # noqa: BLE001 - session 闸故障必须 fail-closed
+        log.warning(f"claim gate: session gate failed for {runtime_id}: {_se}")
+        return _block("session_read_error",
+                      detail="session gate check failed; claim denied (fail-closed)")
     from src.domains.runtime.engine.service import (
         _claim_reject_reason, _has_verified_executor,
     )
@@ -272,16 +380,20 @@ def engine_claim_block(cursor, runtime_id: int, *, now: float | None = None,
                 runtime_row=_runtime_row)
             if _cap_blocked:
                 return _block("sandbox_capacity", detail=_cap_detail or "")
-        except Exception as _ce:
+        except Exception as _ce:  # noqa: BLE001 - 容量判定故障必须 fail-closed
             log.warning(f"claim gate: capacity check failed for {runtime_id}: {_ce}")
+            return _block("capacity_read_error",
+                          detail="capacity check failed; claim denied (fail-closed)")
     if include_worker and int(state.get("credential_id") or 0):
         try:
             from src.domains.runtime.engine.service import _worker_saturated
             if _worker_saturated(cursor, int(state.get("credential_id") or 0)):
                 return _block("worker_saturated")
-        except Exception as _we:
+        except Exception as _we:  # noqa: BLE001 - 并发闸故障必须 fail-closed
             log.warning(f"claim gate: worker saturation check failed for "
                         f"{runtime_id}: {_we}")
+            return _block("worker_saturated_read_error",
+                          detail="worker saturation check failed; claim denied (fail-closed)")
     return _allow()
 
 
@@ -317,7 +429,9 @@ def _json_strs(raw) -> list:
 def task_block_reason(task: dict, runtime_id: int, *, allow_broadcast: bool = False,
                       engine_uid: str = "", tags=None,
                       disk_blocked: bool = False,
+                      disk_block_reason: str = "",
                       selector_blocked: bool | None = None,
+                      selector_block_reason: str = "",
                       provider_template_ready=None,
                       check_route: bool = True,
                       check_pool: bool = True) -> ClaimBlock:
@@ -342,9 +456,9 @@ def task_block_reason(task: dict, runtime_id: int, *, allow_broadcast: bool = Fa
     if selector_blocked:
         log.info(f"claim guard [selector]: engine {runtime_id} mismatch "
                  f"pool_selector={raw_sel} of task {task.get('id')}, skip")
-        return _block("selector")
+        return _block(selector_block_reason or "selector")
     if disk_blocked:
-        return _block("disk")
+        return _block(disk_block_reason or "disk")
     allowed_ids = _json_ids(task.get("pool_engine_ids"))
     if check_pool and allowed_ids and int(runtime_id) not in allowed_ids:
         uid = str(engine_uid or "").strip().lower()
@@ -384,18 +498,23 @@ def task_claim_block(cursor, runtime_id: int, task_id: str, *,
             "pool_engine_uids": row[5], "pool_selector": row[6]}
     from src.domains.runtime.engine import service as _svc
     disk_blocked = False
+    disk_block_reason = ""
     selector_blocked = None
+    selector_block_reason = ""
     try:
         disk_blocked = bool(_svc._disk_guard_blocks(cursor, task_id, runtime_id))
-    except Exception as exc:
-        log.debug(f"claim gate: disk decision failed {task_id}: {exc}")
+    except Exception as exc:  # noqa: BLE001 - 磁盘守卫异常必须 fail-closed
+        log.warning(f"claim gate: disk decision failed {task_id}: {exc}")
+        disk_blocked = True
+        disk_block_reason = "disk_read_error"
     if str(task.get("pool_selector") or "").strip():
         try:
             selector_blocked = bool(
                 _svc._selector_guard_blocks(cursor, task_id, runtime_id))
-        except Exception as exc:
-            log.debug(f"claim gate: selector decision failed {task_id}: {exc}")
-            selector_blocked = False
+        except Exception as exc:  # noqa: BLE001 - selector 守卫异常必须 fail-closed
+            log.warning(f"claim gate: selector decision failed {task_id}: {exc}")
+            selector_blocked = True
+            selector_block_reason = "selector_read_error"
     if tags is None:
         try:
             from src.domains.runtime.engine.agent_tags import load_engine_tags
@@ -412,5 +531,8 @@ def task_claim_block(cursor, runtime_id: int, task_id: str, *,
             engine_uid = ""
     return task_block_reason(
         task, runtime_id, allow_broadcast=allow_broadcast, engine_uid=engine_uid,
-        tags=tags, disk_blocked=disk_blocked, selector_blocked=selector_blocked,
+        tags=tags, disk_blocked=disk_blocked,
+        disk_block_reason=disk_block_reason,
+        selector_blocked=selector_blocked,
+        selector_block_reason=selector_block_reason,
         check_route=check_route, check_pool=check_pool)

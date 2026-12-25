@@ -130,7 +130,8 @@ def test_executor_dependent_actions_are_disabled_with_reason():
     src = _src()
     assert "function providerActionReady(p)" in src
     assert "function providerActionTip(p)" in src
-    assert ':disabled="busy || scanActive || !providerActionReady(selected)" :title="providerActionTip(selected)"' in src
+    # 兼容改造：scan 无 Worker 走软入队（200 queued），按钮不再被执行器门禁置灰。
+    assert ':disabled="busy || scanActive" :title="tr(\'scan_queue_tip\')"' in src
     assert ':disabled="busy || !providerActionReady(selected)" :title="providerActionTip(selected)"' in src
     assert ':disabled="sandboxLoading || sandboxQuerying || !providerActionReady(sandboxProvider)" :title="providerActionTip(sandboxProvider)"' in src
 
@@ -145,8 +146,9 @@ def test_menu_actions_share_the_same_gate():
 def test_function_level_guards_explain_reason():
     src = _src()
     scan = src.split("async function scan() {", 1)[1].split("async function pollJob", 1)[0]
-    assert "providerActionReady(selected.value)" in scan
-    assert "setNotice('error', providerActionTip(selected.value))" in scan
+    # 兼容改造：scan 入队不依赖在线 Worker；无执行器时服务端返回 queued+reason，前端提示等待。
+    assert "providerActionReady(selected.value)" not in scan
+    assert "NO_SCAN_EXECUTOR" in scan and "scan_queued_for_worker" in scan
     obs = src.split("async function observeSandboxes() {", 1)[1].split("async function applySandboxSearch", 1)[0]
     assert "providerActionReady(sandboxProvider.value)" in obs
     sandbox_open = src.split("async function openSandboxes(p) {", 1)[1].split("function openWorkerSandboxes", 1)[0]
