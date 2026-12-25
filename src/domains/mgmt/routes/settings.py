@@ -5427,9 +5427,10 @@ def create_sandbox_template(body: SandboxTemplateBody, user: dict = Depends(requ
         from src.kernel.sandbox_uid import new_row_uid as _nru_tpl
         tpl_id = _nru_tpl()
         from src.domains.mgmt import public as _mg_pub_del
+        from src.kernel.db_errors import DB_ERRORS
         try:
             _mg_pub_del.clear_sandbox_template_tombstone(body.provider_id, body.template_id, cursor=c)
-        except Exception as _cte:  # noqa: BLE001 - 旧库无墓碑表时保持可建
+        except DB_ERRORS as _cte:  # 旧库无墓碑表时保持可建
             log.warning(f"create template tombstone clear skipped: {_cte}")
         c.execute(
             # [删 provider 列] INSERT 去掉该列
@@ -5513,11 +5514,12 @@ def delete_sandbox_template(tpl_id: str, user: dict = Depends(require_no_session
         from src.domains.mgmt import public as _mg_pub_del
         from datetime import datetime as _dt, timezone as _tz
         _now_del = _dt.now(_tz.utc).isoformat()
+        from src.kernel.db_errors import DB_ERRORS
         try:
             _mg_pub_del.record_sandbox_template_tombstone(
                 str(tpl_row[0] or ""), str(tpl_row[1] or ""),
                 created_by=str(user.get("username") or ""), now=_now_del, cursor=c)
-        except Exception as _tomb_e:  # noqa: BLE001 - 墓碑写失败不阻断删除
+        except DB_ERRORS as _tomb_e:  # 墓碑写失败不阻断删除
             log.warning(f"delete template tombstone write failed tpl={tpl_id}: {_tomb_e}")
         c.execute("DELETE FROM grape_t_engine_template_binding WHERE template_id=?", (tpl_id,))
         c.execute("DELETE FROM grape_t_sandbox_templates WHERE id=?", (tpl_id,))
@@ -5977,9 +5979,10 @@ def probe_sandbox_template(tpl_id: str, body: dict | None = None,
             "code": 400, "error_code": "TEMPLATE_REQUIRED",
             "message": "template has no platform template_id; probe job not created"})
     from src.domains.mgmt.admin import global_workers_probe as _gp
+    from src.kernel.db_errors import DB_ERRORS
     try:
         _gp._recover_stale_probe_jobs(provider_id)
-    except Exception as _rec_e:  # noqa: BLE001 - 恢复陈旧租约失败不阻断入队
+    except DB_ERRORS as _rec_e:  # 恢复陈旧租约失败不阻断入队
         log.warning(f"owner probe stale recovery skipped provider={provider_id}: {_rec_e}")
     _gp._probe_capacity_admission(provider_id)
     from src.domains.mgmt import public as _mg_pub_probe

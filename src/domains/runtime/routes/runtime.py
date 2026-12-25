@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, NoReturn, Union
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
+from src.kernel.db_errors import DB_ERRORS
 # trace 中继入口读 body 阶段客户端断连的显式收口（异常类型唯一来源=starlette）
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, create_model, field_validator, model_validator
@@ -8408,7 +8409,7 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             from src.domains.runtime.public import credential_scope_owner
             _scope_info = credential_scope_owner(int(credential_id))
             _cred_scope = str((_scope_info or ("", ""))[0] or "").lower()
-        except Exception as _scope_e:
+        except DB_ERRORS as _scope_e:
             log.warning(f"sandbox report credential scope lookup failed: {_scope_e}")
             _cred_scope = ""
         from src.domains.mgmt.public import (
@@ -8586,7 +8587,7 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                         "WHERE runtime_type='cloud' AND provider_id=? "
                         "AND (template_id=? OR template_id=?) AND engine_type=?",
                         (_now_iso, str(pid), str(_tpl_db_id), str(_te_tid), _et))
-                except Exception as _pe:
+                except DB_ERRORS as _pe:
                     log.debug(f"sandbox provider report probe evidence update failed: {_pe}")
         db.commit()
     _probe_jobs_scheduled = 0
@@ -8595,7 +8596,7 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
         _probe_jobs_scheduled = int(
             (schedule_sandbox_template_probe_jobs(pid, scope=_cred_scope) or {})
             .get("scheduled") or 0)
-    except Exception as _sch_e:  # noqa: BLE001 - 自动排程失败不阻断上报响应
+    except (HTTPException, *DB_ERRORS) as _sch_e:  # 自动排程失败不阻断上报响应
         log.warning(f"sandbox provider report probe schedule failed provider={pid}: {_sch_e}")
     log.info(f"sandbox provider report: cred={credential_id} platform={platform} provider_id={pid} "
              f"templates={_tpl_upserted} engines_detected={_engines_bound} owner={_owner_name}")
