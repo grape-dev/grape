@@ -1,4 +1,23 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""修复差分 / 判别力 / 根因路径回读（D1–D3）。
+
+用法:
+    check_differential.py [--base DIR] [--head DIR] [--cmd CMD]
+                          [--base-sha SHA] [--head-sha SHA] [--timeout 600]
+                          [--claim KW]... [--claim-path PATH]...
+                          [--case FILE] [--package ZIP] [--selftest] [--json]
+
+退出码:
+    0  discriminative（base 失败、head 通过）/ claim 命中 / 包体自检通过
+    3  non_discriminative（含判别力失败）/ 包体自检失败
+    5  claim_unresolved（head 树命中 0）
+    6  deferred（超时、无法执行、目录缺失）
+    2  usage error
+
+约束: 仅 Python 标准库；无网络；不做 git 操作（工作树由调用方准备）。
+单次运行上限由 --timeout 控制（默认 600 秒）。
+"""
 import argparse
 import hashlib
 import json
@@ -53,6 +72,7 @@ def sha256_text(text):
 
 
 def run_in_tree(dir_path, cmd, timeout):
+    """返回 (exit_code, observation_text, elapsed_ms, deferred_reason)。"""
     if not dir_path or not os.path.isdir(dir_path):
         return None, "", 0, "目录不存在: %s" % dir_path
     if not cmd:
@@ -90,6 +110,7 @@ def iter_text_files(root):
 
 
 def claim_readback(head_dir, keywords, path_filters):
+    """在 head 树上做关键词 + 路径命中回读，返回 claim 证据对象。"""
     hits = 0
     evidence = []
     scanned = 0
@@ -131,6 +152,7 @@ def load_case(path):
 
 
 def check_package(package_path):
+    """C5 包体自检：zip 顶层目录 = proj-qa，含差分脚本且 SKILL.md 带 D1/D2 与差分步。"""
     result = {"result": "package_invalid", "package": package_path, "notes": []}
     if not os.path.isfile(package_path):
         result["notes"].append("包不存在: %s" % package_path)
@@ -164,12 +186,18 @@ def check_package(package_path):
 
 
 def portable_cmd(cmd):
+    """fixture 里的 `python3 …` 按当前解释器执行。
+
+    Windows 的 `python3` 常是应用商店占位程序（执行返回 9009），
+    所以这里不探测 PATH，直接用 sys.executable，保证自测在任何主机可跑。
+    """
     if not isinstance(cmd, str) or not cmd.startswith("python3"):
         return cmd
     return re.sub(r"^python3\b", lambda m: sys.executable, cmd)
 
 
 def run_fixture(fixture_path):
+    """自测：按 fixture 的 dirs 构造临时树并执行差分/回读。"""
     case = load_case(fixture_path)
     with tempfile.TemporaryDirectory(prefix="diff-fixture-") as tmp:
         dirs = {}

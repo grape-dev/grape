@@ -17,7 +17,6 @@
           "grape-auth"
         ],
         "summary": "Change Password",
-        "description": "修改密码（需登录态）。",
         "operationId": "change_password_api_auth_change_password_post",
         "requestBody": {
           "content": {
@@ -69,7 +68,6 @@
           "grape-auth"
         ],
         "summary": "Set Password Send Code",
-        "description": "发送设置密码验证码（无密码用户）。",
         "operationId": "set_password_send_code_api_auth_set_password_send_code_post",
         "responses": {
           "200": {
@@ -101,7 +99,6 @@
           "grape-auth"
         ],
         "summary": "Set Password",
-        "description": "设置密码（无密码用户）。",
         "operationId": "set_password_api_auth_set_password_post",
         "requestBody": {
           "content": {
@@ -153,7 +150,6 @@
           "grape-auth"
         ],
         "summary": "Change Email Send Code",
-        "description": "发送邮箱变更验证码。",
         "operationId": "change_email_send_code_api_auth_change_email_send_code_post",
         "requestBody": {
           "content": {
@@ -205,7 +201,6 @@
           "grape-auth"
         ],
         "summary": "Change Email",
-        "description": "邮箱变更（或首次设置邮箱）。",
         "operationId": "change_email_api_auth_change_email_post",
         "requestBody": {
           "content": {
@@ -257,7 +252,6 @@
           "grape-auth"
         ],
         "summary": "Delete Account Send Code",
-        "description": "发送账号注销验证码。",
         "operationId": "delete_account_send_code_api_auth_delete_account_send_code_post",
         "responses": {
           "200": {
@@ -289,7 +283,6 @@
           "grape-auth"
         ],
         "summary": "Delete Account Via Oauth",
-        "description": "需求 14 修正：无密码无邮箱用户通过 OAuth 重新授权发起注销认证。\n\n发起 OAuth 授权，state 携带 delete_account_user_id。\n回调后校验 external_id 与用户已有绑定匹配 → 认证通过 → 完成注销。\npopup=True 时 state 携带 popup 标记，回调重定向到中间页走 postMessage。\nprompt=login 时强制第三方平台重新认证（高危操作不允许复用浏览器会话）。",
         "operationId": "delete_account_via_oauth_api_auth_delete_account_oauth__provider__get",
         "parameters": [
           {
@@ -362,7 +355,6 @@
           "grape-auth"
         ],
         "summary": "Delete Account",
-        "description": "账号注销（软删除，进入 30 天冷静期）。",
         "operationId": "delete_account_api_auth_delete_account_post",
         "requestBody": {
           "content": {
@@ -414,7 +406,6 @@
           "grape-auth"
         ],
         "summary": "Bind Provider",
-        "description": "发起第三方绑定 OAuth。\n\nredirect_uri 使用分路径回调地址 /api/auth/callback/{provider}（需求 3）。\nstate 携带 binding_user_id，回调时通过 state 分流走绑定逻辑。\npopup=True 时 state 携带 popup 标记，回调重定向到中间页走 postMessage。\nprompt=login 时强制第三方平台重新认证（用于已绑定场景切换账号，避免复用浏览器会话）。",
         "operationId": "bind_provider_api_auth_bind__provider__get",
         "parameters": [
           {
@@ -485,7 +476,6 @@
           "grape-auth"
         ],
         "summary": "Unbind Provider",
-        "description": "解绑第三方平台。",
         "operationId": "unbind_provider_api_auth_bind__provider__delete",
         "parameters": [
           {
@@ -548,7 +538,6 @@
           "grape-auth"
         ],
         "summary": "Get Identities",
-        "description": "获取已绑定的第三方列表。",
         "operationId": "get_identities_api_auth_identities_get",
         "responses": {
           "200": {
@@ -612,7 +601,6 @@
           "grape-auth"
         ],
         "summary": "Get Me",
-        "description": "获取当前 Grape 账号信息（含绑定状态、是否有密码、token 是否过期）。",
         "operationId": "grape_auth_me",
         "responses": {
           "200": {
@@ -674,7 +662,6 @@
           "grape-auth"
         ],
         "summary": "Update Profile",
-        "description": "更新昵称/头像。",
         "operationId": "grape_auth_update_profile",
         "requestBody": {
           "content": {
@@ -726,7 +713,6 @@
           "grape-auth"
         ],
         "summary": "Get Transfer Context",
-        "description": "获取当前用户的待转移绑定信息（popup 模式专用）。\n\npopup 模式下 binding_ticket 不通过 URL 传递，\n父窗口收到 postMessage {need_transfer: true} 后调用此接口，\n用 JWT 从服务端获取待转移信息展示确认页。\n票据留在服务端，与用户 JWT 绑定，不暴露到 URL/Referer/浏览器历史。",
         "operationId": "grape_auth_transfer_context",
         "responses": {
           "200": {
@@ -758,7 +744,6 @@
           "grape-auth"
         ],
         "summary": "Transfer Bind",
-        "description": "转移第三方绑定到当前登录账号。\n\n前置条件：前端已通过 token 绑定 / oauth_associate 路径收到 409 + binding_ticket，\n用户确认后携带票据调用此接口完成转移。\n\n流程：\n1. 校验 binding_ticket（校验 initiating_user_id == 当前用户；票据在业务事务成功后才消费）\n2. 用户未确认 → 400\n3. 检查原账号是否还有其他登录方式（密码或其他第三方绑定）\n4. 原账号无其他登录方式 → 400（防止原账号无法访问）\n5. transfer_external_identity 原子转移\n6. 审计日志 + 清理缓存",
         "operationId": "transfer_bind_api_auth_transfer_bind_post",
         "requestBody": {
           "content": {
@@ -3587,7 +3572,6 @@
           "authz"
         ],
         "summary": "Update API key capability grants",
-        "description": "原子保存某个 API Key 在一个作用域上的能力项；空集 = 撤销。\n\n每个 scope 使用独立内部 bundle（key-<token>-<scope hash>），否则同一 Key\n在多仓库/多组织上的不同能力会互相覆盖。",
         "operationId": "authz_api_key_grants",
         "parameters": [
           {
@@ -3870,7 +3854,6 @@
           "authz"
         ],
         "summary": "Batch get role capabilities",
-        "description": "一次返回多个角色的能力详情，避免前端逐角色请求扇出。",
         "operationId": "authz_role_capabilities_batch",
         "parameters": [
           {
@@ -3934,7 +3917,6 @@
           "authz"
         ],
         "summary": "List API key bindings",
-        "description": "一次返回当前用户 API Key 的全部绑定，供前端在内存分组，替代逐 Key 请求。",
         "operationId": "authz_key_bindings",
         "responses": {
           "200": {
@@ -4088,7 +4070,6 @@
           "authz"
         ],
         "summary": "Simulate permission change impact",
-        "description": "权限变更影响模拟（只读，不写绑定）。",
         "operationId": "authz_simulate",
         "requestBody": {
           "content": {
@@ -4140,7 +4121,6 @@
           "authz"
         ],
         "summary": "Simulate role capability change impact",
-        "description": "角色能力变更影响：遍历该角色 active 绑定，返回受影响主体与能力增减。",
         "operationId": "authz_simulate_role",
         "requestBody": {
           "content": {
@@ -4243,7 +4223,6 @@
           "authz"
         ],
         "summary": "Get current user roles",
-        "description": "当前用户在某组织的主角色 + 自定义角色（侧栏展示用，只读）。",
         "operationId": "authz_my_roles",
         "parameters": [
           {
@@ -4297,7 +4276,6 @@
           "authz"
         ],
         "summary": "Get current user bindings",
-        "description": "当前用户自己的有效绑定；登录即可读，不要求组织管理能力。",
         "operationId": "authz_my_bindings",
         "responses": {
           "200": {
@@ -8865,7 +8843,6 @@
           "dashboard"
         ],
         "summary": "Probe Engines Now",
-        "description": "需登录：组织成员可见。手动触发引擎探测（60s 防抖：窗口内重复请求返回上次结果，不重新探测）。",
         "operationId": "dashboard_ops_probe_now",
         "responses": {
           "200": {
@@ -8897,7 +8874,6 @@
           "dashboard"
         ],
         "summary": "Get Error Log Sources",
-        "description": "需登录：组织成员可见。返回可用的日志来源列表（主控 + 各 worker）。",
         "operationId": "dashboard_ops_error_log_sources",
         "responses": {
           "200": {
@@ -8929,7 +8905,6 @@
           "dashboard"
         ],
         "summary": "Get Error Logs",
-        "description": "最近错误/警告日志。\n\n同时读取新旧两个日志文件：\n- data/logs/devops-bot.log（新 JSON 结构化日志）\n- data/devops-bot.log（旧纯文本日志 + 轮转文件）\n\n参数：\n- limit: 最多返回条数（默认 100）\n- level: 过滤级别 — \"\"（ERROR+WARNING）/\"ERROR\"/\"WARNING\"\n- repo: 仓库名（requiredsa/hello-flask），过滤仅该仓库的日志\n- user_id: 用户 ID，过滤仅该用户的日志\n\n需登录：组织成员可见。运维诊断数据。",
         "operationId": "dashboard_ops_error_logs",
         "parameters": [
           {
@@ -9023,7 +8998,6 @@
           "dashboard"
         ],
         "summary": "Get Ops Timeline",
-        "description": "任务时序图数据：按 issue 分组的事件链（参考 admin RepoService.timeline）。\n\n需登录：组织成员可见。运维只读数据。\n返回 {repoKey, issues: [{issueId, title, eventCount, firstAt, lastAt, events: [...]}]}",
         "operationId": "dashboard_ops_timeline",
         "parameters": [
           {
@@ -9077,7 +9051,6 @@
           "dashboard"
         ],
         "summary": "Get A2A Health",
-        "description": "A2A 健康检查：server_base_url 可达性 + 最近 A2A 调用记录。\n\n需登录：组织成员可见。运维诊断数据。\n\n探测是「经 server_base_url 打自己」的外网 HTTP，同步 requests 放在 async 函数里会把\n事件循环阻塞到超时（实测 5s：期间该进程所有请求排队，页面表现为断断续续）。这里改为\n线程池执行 + 2s 超时 + 30s 结果缓存——驾驶舱轮询不再拖慢整进程。",
         "operationId": "dashboard_ops_a2a_health",
         "responses": {
           "200": {
@@ -13800,7 +13773,6 @@
           "settings"
         ],
         "summary": "Create sandbox template",
-        "description": "v3：创建沙箱模板。权限按 Provider scope 校验（非 admin only）。写 provider_id + provider。",
         "operationId": "settings_sandbox_template_create",
         "requestBody": {
           "required": true,
@@ -13852,7 +13824,6 @@
           "settings"
         ],
         "summary": "Update sandbox template",
-        "description": "v3：更新沙箱模板。权限按 Provider scope 校验。",
         "operationId": "settings_sandbox_template_update",
         "parameters": [
           {
@@ -13913,7 +13884,6 @@
           "settings"
         ],
         "summary": "Delete sandbox template",
-        "description": "v3：删除沙箱模板。权限按 Provider scope 校验。",
         "operationId": "settings_sandbox_template_delete",
         "parameters": [
           {
@@ -14038,7 +14008,6 @@
           "settings"
         ],
         "summary": "Create a sandbox provider",
-        "description": "v3 §3.1.2：新增 Provider。不生成 credential（v3 生命周期独立）。",
         "operationId": "settings_sandbox_provider_create",
         "requestBody": {
           "required": true,
@@ -14092,7 +14061,6 @@
           "settings"
         ],
         "summary": "Update a sandbox provider",
-        "description": "v3 §3.1.3：更新 Provider。级别规则：全局(system)可降级为用户/仓库级；用户/仓库级不可升为全局。",
         "operationId": "settings_sandbox_provider_update",
         "parameters": [
           {
@@ -14157,7 +14125,6 @@
           "settings"
         ],
         "summary": "Toggle a sandbox provider",
-        "description": "v3 §3.1.5：启停 Provider。\n\n[沙箱凭据口径对齐 64a02adde] 沙箱凭据生成的 Provider（global 凭据 → scope=system），\n其 owner 判定走 _sb_cred_report_owner（凭据 owner_name=当前用户或 admin）——\n[删系统类别 2026-10-30] 权限单一条件：凭据 owner——系统预置类别已删除。",
         "operationId": "settings_sandbox_provider_toggle",
         "parameters": [
           {
@@ -14222,7 +14189,6 @@
           "settings"
         ],
         "summary": "Toggle a sandbox template",
-        "description": "启停模板。enabled=0 的模板不参与 cloud_worker 引擎展开（引擎不注册）。\n\n与 Provider toggle 同款权限语义（system scope 拒改 / owner 校验）。",
         "operationId": "settings_sandbox_template_toggle",
         "parameters": [
           {
@@ -14287,7 +14253,6 @@
           "settings"
         ],
         "summary": "Health check a sandbox provider",
-        "description": "v3 §3.1.6：健康检查。控制面只入队，Worker 执行并上报。",
         "operationId": "settings_sandbox_provider_health",
         "parameters": [
           {
@@ -14340,7 +14305,6 @@
           "settings"
         ],
         "summary": "Bind engine to template",
-        "description": "v3 §3.2.5：绑定引擎到模板。UNIQUE(provider_id, engine_type) DB 级保证。幂等。",
         "operationId": "settings_bind_engine",
         "parameters": [
           {
@@ -14405,7 +14369,6 @@
           "settings"
         ],
         "summary": "Unbind engine from template",
-        "description": "v3 §3.2.5：解绑引擎。",
         "operationId": "settings_unbind_engine",
         "parameters": [
           {
@@ -14461,84 +14424,12 @@
         "x-token-scope": "user_only"
       }
     },
-    "/api/settings/sandbox-templates/{tpl_id}/probe": {
-      "post": {
-        "tags": [
-          "settings",
-          "settings"
-        ],
-        "summary": "Queue an owner probe job for a sandbox template",
-        "operationId": "settings_sandbox_template_probe",
-        "parameters": [
-          {
-            "name": "tpl_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Tpl Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "additionalProperties": true
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Body"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
     "/api/settings/sandbox-providers/{provider_id}/scan-templates": {
       "post": {
         "tags": [
           "settings"
         ],
         "summary": "Scan platform templates and import new ones",
-        "description": "扫描 Provider 平台侧模板，自动导入未登记的有效模板。\n\n执行面（文档 §10.23）：Worker pull。控制面只入队 scan job 并有界等待回执，\n平台列表调用只发生在 Worker 侧；无在线 Worker 仍返回 HTTP 200 +\nstatus=queued + worker_job_id（additive，job 等 Worker 上线后 claim），\n不再用 409 改变既有调用方契约。\nWorker 回执后由 mgmt 侧 reconcile 落库（纯 DB 写，不触平台 API）。\n有效性 = status 为 ready/ok；已按 template_id 去重。",
         "operationId": "settings_sandbox_provider_scan_templates",
         "parameters": [
           {
@@ -14591,7 +14482,6 @@
           "settings"
         ],
         "summary": "Check template validity",
-        "description": "v3：手动触发模板校验。权限按 Provider scope 校验。",
         "operationId": "settings_sandbox_template_check",
         "parameters": [
           {
@@ -14805,7 +14695,6 @@
           "settings"
         ],
         "summary": "List repo LLM credentials",
-        "description": "列出仓库 LLM 凭据（不回明文——api_key 只报 has_key 布尔）。读权限=仓库可见即可。",
         "operationId": "settings_repo_llm_credentials_list",
         "parameters": [
           {
@@ -14857,7 +14746,6 @@
           "settings"
         ],
         "summary": "Create or update repo LLM credential",
-        "description": "新增/更新（repo_key+engine_type UPSERT）。api_key 留空=保留旧值。仅仓库管理员。",
         "operationId": "settings_repo_llm_credential_upsert",
         "requestBody": {
           "required": true,
@@ -14909,7 +14797,6 @@
           "settings"
         ],
         "summary": "Toggle Repo Llm Credential",
-        "description": "启停。仅仓库管理员。",
         "operationId": "settings_repo_llm_credential_toggle",
         "parameters": [
           {
@@ -14974,7 +14861,6 @@
           "settings"
         ],
         "summary": "Delete Repo Llm Credential",
-        "description": "删除仓库共享 LLM 凭据。不存在即成功（删除天然幂等，不新建任何记录）。",
         "operationId": "settings_repo_llm_credential_delete",
         "parameters": [
           {
@@ -15163,7 +15049,6 @@
           "settings"
         ],
         "summary": "List available engine types for LLM credentials",
-        "description": "返回引擎类型列表（common + ENGINE_REGISTRY keys）。",
         "operationId": "settings_llm_engine_types",
         "responses": {
           "200": {
@@ -15260,7 +15145,6 @@
           "settings"
         ],
         "summary": "Delete LLM credential",
-        "description": "删除 LLM 凭据。",
         "operationId": "settings_llm_credential_delete",
         "parameters": [
           {
@@ -16875,7 +16759,6 @@
           "plugin-market"
         ],
         "summary": "Validate Plugin",
-        "description": "上架前 manifest 门禁：schema 结构校验；probe=true 时附带免凭据命令探测。\n\n直接复用校验器公开入口 validate_manifest（探测 exec 白名单强制），\n路由层不自行拼装报告/反 import 校验器私有件。",
         "operationId": "plugin_market_validate",
         "requestBody": {
           "content": {
@@ -16927,7 +16810,6 @@
           "plugin-market"
         ],
         "summary": "Validate Plugin Package",
-        "description": "上传门禁：插件包 zip 解包后做 schema + 禁二进制（+ 可选探测）。\n\n同步 def 路由（FastAPI 自动进线程池）：zip 校验/解压/子进程探测均为阻塞\n操作，不占用事件循环；上传流分块读取，累计超限立即 413，不全量缓冲。",
         "operationId": "plugin_market_validate_package",
         "requestBody": {
           "content": {
@@ -16979,7 +16861,6 @@
           "plugin-market"
         ],
         "summary": "Preview generated plugin package (OpenAPI URL / MCP address / skill)",
-        "description": "无代码生成向导薄端点（Issue #5518）：源 → 插件包预览。\n\n同步 def（FastAPI 进线程池）：文档抓取/MCP 探测均为阻塞操作。纯预览：\n不入库、不落盘；上架仍走 `validate-package` + `plugins/upload`。\n源不可用 / 生成物不合规一律 4xx + `check/code/path/reason/hint` 结构化清单。",
         "operationId": "plugin_market_convert",
         "requestBody": {
           "content": {
@@ -26128,7 +26009,6 @@
           "runtime"
         ],
         "summary": "Event bus debug",
-        "description": "Debug endpoint: show event bus history and listeners.",
         "operationId": "runtime_event_bus",
         "responses": {
           "200": {
@@ -26307,7 +26187,6 @@
           "runtime"
         ],
         "summary": "Batch recover stale tasks",
-        "description": "Manually trigger batch stale task recovery (Phase 5).",
         "operationId": "runtime_batch_recover",
         "responses": {
           "200": {
@@ -27754,7 +27633,6 @@
           "runtime"
         ],
         "summary": "查询引擎维度沙箱开关",
-        "description": "[沙箱迁移] 查询沙箱开关配置（全局 + 引擎维度，2e13b015d）。\n\nThe route stays on the public contract (dependency chain unchanged); admin\nauthorization is enforced inside so the label matches the permission.",
         "operationId": "runtime_sandbox_engines",
         "responses": {
           "200": {
@@ -27957,7 +27835,6 @@
           "takeover"
         ],
         "summary": "Start takeover (atomic hand-off of a running task)",
-        "description": "开始接管：找任务 → 取消 → 标记 takeover → 签发 tko_ → 返回 bundle。",
         "operationId": "takeover_start",
         "requestBody": {
           "required": true,
@@ -28007,7 +27884,6 @@
           "takeover"
         ],
         "summary": "List takeover sessions for a repo/issue (active by default)",
-        "description": "面板\"接管中\"状态的服务端来源：浏览器刷新/换标签后仍能拿到 active 会话。",
         "operationId": "takeover_list",
         "parameters": [
           {
@@ -28276,7 +28152,6 @@
           "takeover"
         ],
         "summary": "Local agent reports completion (content only; user still confirms the hand-off)",
-        "description": "agent（tko_）提交完成内容；推进仍由用户点 finish（user_scope）授权。",
         "operationId": "takeover_request_finish",
         "parameters": [
           {
@@ -30136,7 +30011,6 @@
           "autopilot"
         ],
         "summary": "List Tasks",
-        "description": "列出自动化任务（按 repo_key 筛选，校验仓库归属）。",
         "operationId": "list_tasks_api_autopilot_tasks_get",
         "parameters": [
           {
@@ -30208,7 +30082,6 @@
           "autopilot"
         ],
         "summary": "Create Task",
-        "description": "创建自动化任务。",
         "operationId": "create_task_api_autopilot_tasks_post",
         "requestBody": {
           "required": true,
@@ -30260,7 +30133,6 @@
           "autopilot"
         ],
         "summary": "List Skill Candidates",
-        "description": "Autopilot 定时任务的技能候选（Issue #6274 问题 4）。\n\n与场景/节点技能下拉不同：定时任务是仓库级共享配置，候选**包含当前仓库 repo 级技能\n（不限 agent_type）** 与 official/本人 user 的通用技能（agent_type 空或 auto）。\n「留空 Skill」仍表示纯指令模式（仅 API 级写，无 git workflow）。",
         "operationId": "list_skill_candidates_api_autopilot_skill_candidates_get",
         "parameters": [
           {
@@ -30340,7 +30212,6 @@
           "autopilot"
         ],
         "summary": "Get Task",
-        "description": "获取单个自动化任务详情。",
         "operationId": "get_task_api_autopilot_tasks__task_id__get",
         "parameters": [
           {
@@ -30391,7 +30262,6 @@
           "autopilot"
         ],
         "summary": "Update Task",
-        "description": "更新自动化任务（部分更新）。",
         "operationId": "update_task_api_autopilot_tasks__task_id__put",
         "parameters": [
           {
@@ -30452,7 +30322,6 @@
           "autopilot"
         ],
         "summary": "Delete Task",
-        "description": "删除自动化任务（同时删除关联执行记录）。",
         "operationId": "delete_task_api_autopilot_tasks__task_id__delete",
         "parameters": [
           {
@@ -30505,7 +30374,6 @@
           "autopilot"
         ],
         "summary": "Trigger Task",
-        "description": "手动触发自动化任务执行。",
         "operationId": "trigger_task_api_autopilot_tasks__task_id__trigger_post",
         "parameters": [
           {
@@ -30558,7 +30426,6 @@
           "autopilot"
         ],
         "summary": "List Executions",
-        "description": "查询执行日志（可按 task_id / status 筛选，分页）。\n\nIssue #258: 响应增加 agent_task_ids 字段（老流水线任务，通过 issue_number + repo_key 关联）。\nIssue #261: 响应增加 agent_task_id 字段（单 agent 定时任务，日志查看入口）。\nIssue #1546: 关联按 agent_task_id 直连优先，历史空值按 event_type + started_at 兜底，\n不再裸用 event_seq 反查。",
         "operationId": "list_executions_api_autopilot_executions_get",
         "parameters": [
           {
@@ -30661,7 +30528,6 @@
           "autopilot"
         ],
         "summary": "Get Findings",
-        "description": "获取执行结果的问题列表。",
         "operationId": "get_findings_api_autopilot_executions__exec_id__findings_get",
         "parameters": [
           {
@@ -30714,7 +30580,6 @@
           "autopilot"
         ],
         "summary": "Dispatch Finding",
-        "description": "将某个 finding 派发为真实 Issue，走完整流水线。",
         "operationId": "dispatch_finding_api_autopilot_executions__exec_id__dispatch_post",
         "parameters": [
           {
@@ -30777,7 +30642,6 @@
           "autopilot"
         ],
         "summary": "Subscribe Task",
-        "description": "订阅任务飞书通知（幂等：UNIQUE 冲突=已订阅）。需对该任务仓库有权限。",
         "operationId": "subscribe_task_api_autopilot_tasks__task_id__subscribe_post",
         "parameters": [
           {
@@ -30828,7 +30692,6 @@
           "autopilot"
         ],
         "summary": "Unsubscribe Task",
-        "description": "退订任务飞书通知（幂等：不存在也返回成功）。",
         "operationId": "unsubscribe_task_api_autopilot_tasks__task_id__subscribe_delete",
         "parameters": [
           {
@@ -30881,7 +30744,6 @@
           "autopilot"
         ],
         "summary": "Get Subscription",
-        "description": "查询当前用户对此任务的订阅状态（详情页按钮渲染用）。",
         "operationId": "get_subscription_api_autopilot_tasks__task_id__subscription_get",
         "parameters": [
           {
@@ -30934,7 +30796,6 @@
           "autopilot"
         ],
         "summary": "Polish Instruction",
-        "description": "用 LLM 润色巡检指令，返回优化后的指令内容。",
         "operationId": "polish_instruction_api_autopilot_polish_post",
         "requestBody": {
           "content": {
@@ -31819,7 +31680,6 @@
           "orgs"
         ],
         "summary": "List repository namespaces",
-        "description": "创建组织弹窗的数据源：已绑定的 GitCode/GitHub 账号 + 可建仓的组织空间。\n\n每个 provider 返回 connected（是否已绑定 token）和 account/namespaces；\ntoken 失效仅影响该 provider（connected=false + error），不阻断另一平台。",
         "operationId": "orgs_repo_namespaces",
         "responses": {
           "200": {
@@ -32117,7 +31977,6 @@
           "orgs"
         ],
         "summary": "Upgrade a legacy organization to a full organization hub",
-        "description": "一键升级历史组织：补组织仓库、组织场景、分支与分析自动化。\n\n仅 owner/admin 可调用；不删除组织、成员、关联仓库或历史数据。\n建仓/托管仍走既有 provisioning，失败可从 provision_error 继续重试。",
         "operationId": "orgs_provision_upgrade",
         "parameters": [
           {
@@ -32170,7 +32029,6 @@
           "orgs"
         ],
         "summary": "Manually bind organization repository",
-        "description": "Issue #2258：自动 provisioning 失败时，owner/admin 可将已托管仓库指定为组织仓库。",
         "operationId": "orgs_provision_manual_bind",
         "parameters": [
           {
@@ -32233,7 +32091,6 @@
           "orgs"
         ],
         "summary": "Search users",
-        "description": "按用户名模糊搜索用户（用于添加成员时的实时搜索）。",
         "operationId": "orgs_search_users",
         "parameters": [
           {
@@ -32529,7 +32386,6 @@
           "orgs"
         ],
         "summary": "Transfer organization ownership",
-        "description": "唯一 owner 的转移入口：目标必须是 active 成员；原 owner 降为 admin。",
         "operationId": "orgs_transfer_owner",
         "parameters": [
           {
@@ -32941,7 +32797,6 @@
           "orgs"
         ],
         "summary": "List repositories available to link",
-        "description": "返回「可关联仓库清单」（Issue #2263 多选列表 + Issue #5231 组织全量枚举）。\n\n两部分合并（按 ``repo_key`` 去重，已托管优先）：\n\n1. **可勾选**：当前用户名下已托管、未归属/属个人组织/已属本组织的仓库\n   —— 与 ``/repos/batch`` 的放行条件一致，可直接多选关联；\n2. **组织可见**：该组织 VCS 命名空间下枚举到的仓库（``org_repo_map`` 落库，\n   Issue #5231）。未托管的不出现在旧版清单里，正是用户反馈「看不到组织下全部\n   代码仓」的直接原因；此处仍然列出，但 ``hosted``/``bindable``/``state``/\n   ``reason_code`` 按 ``managed_repos`` 的真实托管/归属派生：\n   - 真正未托管 → ``hosted=False``、``REPO_NOT_HOSTED``（先托管再关联）；\n   - 已托管到其它团队组织 → ``hosted=True``、``hosted_other_org`` /\n     ``REPO_HOSTED_OTHER_ORG``（先在源组织解绑/转移，去托管只会 conflict）；\n   - 已托管但调用者无访问权 → ``hosted=True``、``REPO_ACCESS_REQUIRED``。\n\n顶层 ``inventory`` 给组织级同步状态与计数，用于区分「组织未同步」\n「组织下无可见仓库」「权限不足」，避免无原因的空列表。\n``?refresh=1`` 同步穿透一次上游枚举（默认走后台 + 6h TTL）。",
         "operationId": "org_repos_available",
         "parameters": [
           {
@@ -33004,7 +32859,6 @@
           "orgs"
         ],
         "summary": "Batch link managed repositories",
-        "description": "批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。\n\n分支枚举是上游网络调用，先按小并发池预取（最多 4 路），再按输入顺序\n串行落库；避免 N 个仓库 × 上游超时 的串行放大（QA M-2）。",
         "operationId": "org_repos_bind_batch",
         "parameters": [
           {
@@ -33067,7 +32921,6 @@
           "orgs"
         ],
         "summary": "Update linked repository analysis branch",
-        "description": "切换已关联仓库的分析分支；分支变化时触发该仓库的 AI 重新分析。",
         "operationId": "org_repos_branch_update",
         "parameters": [
           {
@@ -33852,7 +33705,6 @@
           "orgs"
         ],
         "summary": "Read linked repository scene catalog for dispatch",
-        "description": "组织下派前的场景目录：只返回关联仓库的场景元数据，不返回敏感配置。\n\n``repo_key`` 为空返回全部关联仓库（排除组织自动仓库）；``include=executable``\n额外返回每个场景的可执行性预检查结果。",
         "operationId": "org_dispatches_scene_catalog",
         "parameters": [
           {
@@ -37374,7 +37226,6 @@
           "observability"
         ],
         "summary": "Token usage per engine (caller's visible engines/repos)",
-        "description": "每个引擎的 token 消耗（用户面：可见引擎 ∪ 可见仓库）。",
         "operationId": "obs_tokens_engines",
         "parameters": [
           {
@@ -37438,7 +37289,6 @@
           "observability"
         ],
         "summary": "Token usage per task/run",
-        "description": "每个任务/运行的 token 消耗（按 total 降序）。",
         "operationId": "obs_tokens_tasks",
         "parameters": [
           {
@@ -37522,7 +37372,6 @@
           "observability"
         ],
         "summary": "Token usage per stage event of one issue (e.g. vod -> issue)",
-        "description": "单个 issue 的阶段事件 token（一个 issue 走 vod→issue 就是两行）。",
         "operationId": "obs_tokens_issue_stages",
         "parameters": [
           {
@@ -37992,7 +37841,6 @@
           "observability"
         ],
         "summary": "Cloud sandbox setup failures/retries by reason and provider (visible scope)",
-        "description": "云沙箱建箱失败/重试指标（Issue #4449）：按 reason × provider 维度。\n\n数据源是 `agent_tasks.errors` 的累计条目 `SANDBOX_SETUP_STATS`（每次建箱尝试计数，\n容量类抖动被退避吸收的轮次也在内），因此能看到「抖动被吸收」与「持续容量不足」的区别。\n可见范围后端强制：只返回调用者可见仓库的行。",
         "operationId": "obs_sandbox_setup",
         "parameters": [
           {
@@ -38056,7 +37904,6 @@
           "observability"
         ],
         "summary": "Sandbox platform throttling/resource exhaustion requeues (visible repos only)",
-        "description": "沙箱平台限流/资源不足指标（Issue #4888）。\n\n- `rows`：`agent_tasks.errors` 累计条目 `SANDBOX_RESOURCE_STATS` 按\n  仓库 × reason × provider 聚合（回队次数 / throttled / 资源码），只返回调用者可见仓库。\n- Issue #4888 审查 F1（A9，2026-12-02）：原 `providers` 段（各 provider\n  active/max 容量水位）对任意登录用户可见且无任何前端消费者，属越权暴露\n  面——已按运维视角收窄移除；排障请走 admin 管理接口（provider-configs）。\n  仓库维度 rows 的 provider 列保留（调用者本就只看得到自己仓库的回队）。",
         "operationId": "obs_sandbox_resource",
         "parameters": [
           {
@@ -38345,7 +38192,6 @@
           "im"
         ],
         "summary": "Im Engine Status",
-        "description": "IM 引擎状态汇总——前端用来显示总开关与真连上的渠道数。\n\n注：旧 BotManager 已下线（A2 M2），active_engine 只剩 new/idle 两态。\nIssue #2261 C：新增 outbox 段（未送达计数 + 最近未送达明细）。",
         "operationId": "im_engine_status_api_im_status_get",
         "responses": {
           "200": {
@@ -38377,7 +38223,6 @@
           "im"
         ],
         "summary": "Im Outbound",
-        "description": "通知出站明细（#2261 C）：status 可筛（pending/sent/failed/expired），倒序。",
         "operationId": "im_outbound_api_im_outbound_get",
         "parameters": [
           {
@@ -38441,7 +38286,6 @@
           "im"
         ],
         "summary": "Im Outbound Retry",
-        "description": "手动重发（#2261 C）：failed/expired → pending（消费者 ≤1s 接力重投）。",
         "operationId": "im_outbound_retry_api_im_outbound__out_track_id__retry_post",
         "parameters": [
           {
@@ -38494,7 +38338,6 @@
           "im"
         ],
         "summary": "Im Installations",
-        "description": "安装列表：user 轨按 owner_user_id 过滤，repo 轨按仓库访问权限过滤；secret 掩码。\n\nIssue #3799：每条安装带渠道健康字段（`paused / last_pause_at / next_retry_at /\nconsecutive_pauses / alert_state`），前端渠道卡片直接消费，无需二次请求。",
         "operationId": "im_installations_api_im_installations_get",
         "parameters": [
           {
@@ -38548,7 +38391,6 @@
           "im"
         ],
         "summary": "Im Channel Health",
-        "description": "渠道健康面板（Issue #3799）：paused / last_pause_at / next_retry_at / 告警态。\n\n告警可检索入口之一：`alert_state=firing` + `alert_reason`（另见 ERROR 日志\n`[im-channel-health] alert=wechat_channel_unavailable`）。\n\n行级裁剪（PR #1983 审查 Critical）：只返回当前用户可见安装的行——\nuser 轨 owner 过滤、repo 轨仓库访问过滤，与 `/installations` 同口径。",
         "operationId": "im_channel_health_api_im_channels_health_get",
         "responses": {
           "200": {
@@ -38580,7 +38422,6 @@
           "im"
         ],
         "summary": "Im Installation Recover",
-        "description": "人工恢复入口（Issue #3799）：`relogin / clear_pause / retry_now`。\n\n- `retry_now`：唤醒渠道暂停等待，立即重新 getupdates（成功即 paused 清除）；\n- `relogin`：同 retry_now + 打断扫描窗口（重连重新执行 notifystart）；\n- `clear_pause`：只清暂停态/看板，不动连接。\n无引擎进程（B/C/D）返回 409 `engine_unavailable`——不改状态、不假装成功。",
         "operationId": "im_installation_recover_api_im_installations__installation_id__recover_post",
         "parameters": [
           {
@@ -38885,7 +38726,6 @@
           "im"
         ],
         "summary": "Im Notify Test",
-        "description": "通知扇出自检（A4 杠杆）：给当前用户的**全部已连接渠道**发一条通知，返回逐渠结果。\n\n用于真机验证「任务分配 / 待澄清 / 待审核 / 完成」通知是否各渠道都收到；\n走与线上完全相同的 notify_user 路径（不去重，方便重复点）。",
         "operationId": "im_notify_test_api_im_notify_test_post",
         "requestBody": {
           "content": {
@@ -38937,7 +38777,6 @@
           "im"
         ],
         "summary": "Im Set Installation Status",
-        "description": "引擎侧启停：active（引擎扫描会捡起来）/ disabled（下一轮扫描优雅让渡）。\n\n只改 grape_t_channel_installation.status，不动 legacy 表——所以重启后的启动回填不会把它改回去\n（回填的 upsert 只更新 config/fingerprint，不覆盖 status）。",
         "operationId": "im_set_installation_status_api_im_installations__installation_id__put",
         "parameters": [
           {
@@ -39000,7 +38839,6 @@
           "im"
         ],
         "summary": "Im Dingtalk Card Setup",
-        "description": "互动卡片接入状态（前端「卡片按钮」一栏读它）。",
         "operationId": "im_dingtalk_card_setup_api_im_dingtalk_card_setup_get",
         "parameters": [
           {
@@ -39053,7 +38891,6 @@
           "im"
         ],
         "summary": "Im Dingtalk Card Setup Save",
-        "description": "一键启用：校验模板 + 权限 → 写安装配置 → 引擎 ≤30s 热重建生效。\n\nA2（当前）：用户先在卡片平台导入 `docs/weekly-09/templates/im_card_v1.json` 并发布，\n把 cardTemplateId 交给这里；本接口调一次 create 探活，成功才算配置正确\n（探活只建实例不投放，用户侧无感知）。\nA1（后续增强）：template_id 传空 + `auto=true` 时改为调「卡片平台模板复制」自动开模板。",
         "operationId": "im_dingtalk_card_setup_save_api_im_dingtalk_card_setup_post",
         "requestBody": {
           "required": true,
@@ -39105,7 +38942,6 @@
           "track"
         ],
         "summary": "上报埋点批次（认证通道）",
-        "description": "认证收数：Bearer `grape_` API Key / JWT；`tk_` 会话 token 明确拒绝。",
         "operationId": "track_collect",
         "requestBody": {
           "content": {
@@ -39174,7 +39010,6 @@
           "track"
         ],
         "summary": "为设备换取上报令牌",
-        "description": "已认证宿主为设备换令牌：A9 口径——签发必须有 grape 认证，令牌绑 device+app+用户。",
         "operationId": "track_device_token",
         "requestBody": {
           "content": {
@@ -39511,8 +39346,7 @@
           }
         },
         "type": "object",
-        "title": "A2ABaseShaResolveBody",
-        "description": "Issue #6609：目标 base sha 重新解析请求（pr_number=0 的建 PR 卡闭环入口）。"
+        "title": "A2ABaseShaResolveBody"
       },
       "A2AHandoffBody": {
         "properties": {
@@ -39971,8 +39805,7 @@
           }
         },
         "type": "object",
-        "title": "AlertPolicyBody",
-        "description": "策略字段（局部更新：只传要改的字段）。"
+        "title": "AlertPolicyBody"
       },
       "AliasBody": {
         "properties": {
@@ -40268,6 +40101,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40282,6 +40116,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40296,6 +40131,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40315,6 +40151,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40359,6 +40196,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40409,6 +40247,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40423,6 +40262,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40483,6 +40323,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40564,6 +40405,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40578,6 +40420,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40607,8 +40450,7 @@
           }
         },
         "type": "object",
-        "title": "BotBody",
-        "description": "平台 bot 写入体（D110）：username 空=不改；token 空=不改；token 留空无法清除，清除走 DELETE。"
+        "title": "BotBody"
       },
       "BotTokenBindBody": {
         "properties": {
@@ -40621,8 +40463,7 @@
         "required": [
           "bot_token"
         ],
-        "title": "BotTokenBindBody",
-        "description": "Issue #3427：显式绑定接口请求体（PUT /{owner}/{repo}/bot-token）。"
+        "title": "BotTokenBindBody"
       },
       "BotTokenBody": {
         "properties": {
@@ -41221,8 +41062,7 @@
         "required": [
           "outcome"
         ],
-        "title": "ContractGuardSignalBody",
-        "description": "Issue #2085（#1297 移植）：worker contract_guard 失败信号上报。\n\noutcome=degraded（检出 CLI 契约缓存退化/缺失）| rebuild_failed（从主控重建失败）；\nhost/pid/ts 仅供服务端日志甄别（worker 侧 http_alert_sink 就地补充）。"
+        "title": "ContractGuardSignalBody"
       },
       "ConversationMessage": {
         "properties": {
@@ -41270,8 +41110,7 @@
           "source_type",
           "source"
         ],
-        "title": "ConvertBody",
-        "description": "生成向导入参：source_type 决定 source 语义（文档地址 / MCP 地址 / 技能 id）。"
+        "title": "ConvertBody"
       },
       "ConvertScopeRequest": {
         "properties": {
@@ -41370,8 +41209,7 @@
         "required": [
           "branch_name"
         ],
-        "title": "CreateBranchRequest",
-        "description": "建分支入参（Issue #3922）。\n\n- ``branch_name``：只收**分支名**（不收 ``refs/heads/x`` 全 ref）；非法即\n  400 ``INVALID_BRANCH_NAME``（field=branch_name）。\n- ``refs``：来源分支名**或提交 SHA**（commit-ish），默认 ``main``；非法即\n  400 ``INVALID_SOURCE_REF``（field=refs）。"
+        "title": "CreateBranchRequest"
       },
       "CreateCommentBody": {
         "properties": {
@@ -42347,8 +42185,7 @@
         "required": [
           "code"
         ],
-        "title": "ExchangeCodeBody",
-        "description": "P0-3: 一次性交换码换 JWT。"
+        "title": "ExchangeCodeBody"
       },
       "ExecBody": {
         "properties": {
@@ -42646,8 +42483,7 @@
           }
         },
         "type": "object",
-        "title": "GlobalCredBody",
-        "description": "小管理台发放全局级 worker 设备凭据（Issue #4422 global 收口的管理台 UI 通道）。"
+        "title": "GlobalCredBody"
       },
       "GlobalWorkerBody": {
         "properties": {
@@ -43228,8 +43064,7 @@
           }
         },
         "type": "object",
-        "title": "HeartbeatBody",
-        "description": "心跳 body。\n\nIssue（心跳双写覆盖指标）：worker 有两个心跳循环——完整心跳带 metrics，\n`_presence_heartbeat_loop` 的最小在线态心跳**不带**。旧模型把缺省值定为 0.0 并\n无条件 UPDATE，于是最小心跳每 15~20s 就把真实 cpu/mem/disk 刷成 0，看板来回跳\n「有数据 → 全 0」。现在缺省为 None，服务端只更新**真的上报了**的列。"
+        "title": "HeartbeatBody"
       },
       "HeartbeatBodyV2": {
         "properties": {
@@ -43754,8 +43589,7 @@
           }
         },
         "type": "object",
-        "title": "HeartbeatBodyV2",
-        "description": "v2 心跳 body：v1 字段 + engine_uids 数组（uid 优先解析，失效回退 runtime_ids）。"
+        "title": "HeartbeatBodyV2"
       },
       "HostRequestBody": {
         "properties": {
@@ -43766,8 +43600,7 @@
           }
         },
         "type": "object",
-        "title": "HostRequestBody",
-        "description": "Issue #7037 D3：申请托管人处理的说明（可选）。"
+        "title": "HostRequestBody"
       },
       "HostUserBindBody": {
         "properties": {
@@ -43778,8 +43611,7 @@
           }
         },
         "type": "object",
-        "title": "HostUserBindBody",
-        "description": "Issue #6425：补绑托管人请求体（缺省 = 当前登录账号）。"
+        "title": "HostUserBindBody"
       },
       "IncidentIssueBody": {
         "properties": {
@@ -43902,8 +43734,7 @@
           }
         },
         "type": "object",
-        "title": "IssueClosedAutocloseBody",
-        "description": "Issue #6020：源 Issue 关闭自动收口开关。\n\n``scene_id`` 非空 = 写场景级开关；为空 = 写仓库级开关。默认关闭。"
+        "title": "IssueClosedAutocloseBody"
       },
       "IssueCreateBody": {
         "properties": {
@@ -44093,7 +43924,6 @@
         },
         "type": "object",
         "title": "IssueUpdateBody",
-        "description": "Issue #621：state 契约对齐后端语义（GitHub state_event：reopen/close）。\n\n- 仅 schema 层收紧（enum/description/example），运行时校验行为不变（非法值仍由后端 400 拒绝）。\n- 请求示例见 model_config json_schema_extra（CLI help / openapi.json 随契约同步）。\n- Issue #707：入口层前置校验（update_issue）对非法 state 本地 400，文案指向 `state` 字段；\n  中性别名（open/opened/closed）被接受并映射到 reopen/close。",
         "examples": [
           {
             "state": "reopen"
@@ -44251,8 +44081,7 @@
           }
         },
         "type": "object",
-        "title": "LLMCredentialBody",
-        "description": "用户 LLM API key（加密存储）。"
+        "title": "LLMCredentialBody"
       },
       "LabelCreateBody": {
         "properties": {
@@ -44522,8 +44351,7 @@
         "required": [
           "title"
         ],
-        "title": "MilestoneCreateBody",
-        "description": "Issue #632：创建里程碑（对齐 #577 Spec）。title 必填；description/due_on 可选——\n但 gitcode/gitee 上游强制 due_on（空值 400 \"due_on must not be empty\"，本地以可读\n400 前置拦截，见 _milestone_due_on）；GitHub due_on 真可选（ISO datetime）。"
+        "title": "MilestoneCreateBody"
       },
       "MilestoneUpdateBody": {
         "properties": {
@@ -44549,8 +44377,7 @@
           }
         },
         "type": "object",
-        "title": "MilestoneUpdateBody",
-        "description": "Issue #632：更新里程碑。全字段可选（空值不透传，存量行为不受影响）。"
+        "title": "MilestoneUpdateBody"
       },
       "MissingPluginItem": {
         "properties": {
@@ -44826,8 +44653,7 @@
         "required": [
           "state"
         ],
-        "title": "OAuthAssociateBody",
-        "description": "OAuth 关联已有 Grape 账号。支持密码或邮箱验证码验证。"
+        "title": "OAuthAssociateBody"
       },
       "OAuthAssociateSendCodeBody": {
         "properties": {
@@ -44840,8 +44666,7 @@
         "required": [
           "email"
         ],
-        "title": "OAuthAssociateSendCodeBody",
-        "description": "关联页发送邮箱验证码。"
+        "title": "OAuthAssociateSendCodeBody"
       },
       "OAuthConfig": {
         "properties": {
@@ -44895,8 +44720,7 @@
           "state",
           "username"
         ],
-        "title": "OAuthRegisterBody",
-        "description": "OAuth 未绑定用户注册新 Grape 账号。"
+        "title": "OAuthRegisterBody"
       },
       "OrgDefault": {
         "properties": {
@@ -45001,8 +44825,7 @@
           }
         },
         "type": "object",
-        "title": "PRMergeBody",
-        "description": "Issue #558：merge 端点 body 参数（均可选，空值不透传，存量行为不变）。\n\n- merge_method：merge/squash/rebase；缺省空 → 不传（上游默认 merge）。\n- title：自定义合并提交标题。\n- target_base_sha：Issue #5514 派发卡片固化的目标 base 快照；仅用于本地\n  合并就绪判定（与实时 base tip 失配 → 阻断并提示重派），不透传上游。"
+        "title": "PRMergeBody"
       },
       "PRUpdateBody": {
         "properties": {
@@ -45083,8 +44906,7 @@
           "backend_name",
           "path"
         ],
-        "title": "PathsBody",
-        "description": "文件系统路径 body。"
+        "title": "PathsBody"
       },
       "PinSceneRequest": {
         "properties": {
@@ -45141,8 +44963,7 @@
         },
         "additionalProperties": true,
         "type": "object",
-        "title": "PluginInstallBody",
-        "description": "安装请求体 = plugin.json 清单透传（QA Standards-7：Pydantic body）。\n\nIssue #5509：新增 scope/repo（装到仓库/个人）。清单字段权威校验仍归\nregistry.parse_plugin_manifest（credentials/bundled_skills 等结构化字段\n由其校验），这里 extra=\"allow\" 保持 plugin.json 全字段透传。"
+        "title": "PluginInstallBody"
       },
       "PluginInstallRequestCreateBody": {
         "properties": {
@@ -45176,8 +44997,7 @@
           }
         },
         "type": "object",
-        "title": "PluginInstallRequestCreateBody",
-        "description": "控制台缺件请求安装（Issue #5490）：整体落队，按名去重。"
+        "title": "PluginInstallRequestCreateBody"
       },
       "PluginStatusBody": {
         "properties": {
@@ -45198,8 +45018,7 @@
           }
         },
         "type": "object",
-        "title": "PluginStatusBody",
-        "description": "启停插件（Issue #5490）：installed ↔ disabled，不卸载。\n\nIssue #5509：scope/repo 用于定位三档归属中的具体安装行。"
+        "title": "PluginStatusBody"
       },
       "PolishBody": {
         "properties": {
@@ -45243,8 +45062,7 @@
           }
         },
         "type": "object",
-        "title": "ProbeIn",
-        "description": "探测草稿：填了未保存的新配置时按草稿探（先验通再保存）。\n\n字段语义：None=调用方没带（回落已保存配置，兼容 API 老用法）；\n非空=草稿值；空串=**显式空着**——external 下拦住（「origin 未填」），\n与保存口径一致（保存时必填校验拦空串，探测也不该静默偷用旧 origin\n造成「不填也能探通→以为能保存」的假阳性）。"
+        "title": "ProbeIn"
       },
       "ProbeJobBody": {
         "properties": {
@@ -45454,8 +45272,7 @@
         },
         "additionalProperties": true,
         "type": "object",
-        "title": "ProjectInfoMeta",
-        "description": "meta 的已知字段显式入契约；其余构建期字段（build_ms 等）透传。"
+        "title": "ProjectInfoMeta"
       },
       "ProjectInfoResponse": {
         "properties": {
@@ -45626,8 +45443,7 @@
         "required": [
           "ov_api_key"
         ],
-        "title": "PutOVCredentialBody",
-        "description": "Issue #2423 M2b：管理端 OV 凭据格子配置体（明文仅入 vault，永不回显）。"
+        "title": "PutOVCredentialBody"
       },
       "RecoverBody": {
         "properties": {
@@ -45638,8 +45454,7 @@
           }
         },
         "type": "object",
-        "title": "RecoverBody",
-        "description": "人工恢复动作（Issue #3799）。"
+        "title": "RecoverBody"
       },
       "RecoverOrphansBody": {
         "properties": {
@@ -45653,8 +45468,7 @@
           }
         },
         "type": "object",
-        "title": "RecoverOrphansBody",
-        "description": "Issue #1750：worker 自报活跃任务白名单（可选）。\n\n调用方（worker）在请求体里显式携带内存 active_tasks 的 task id；命中白名单的\n任务视为「worker 自认仍在执行」，直接 skipped_active，优先于年龄闸门与活跃窗口。\n旧版 worker 发空 body → 默认空列表，行为等同现状（字段可选、平滑兼容）。"
+        "title": "RecoverOrphansBody"
       },
       "RedispatchBody": {
         "properties": {
@@ -45670,8 +45484,7 @@
           }
         },
         "type": "object",
-        "title": "RedispatchBody",
-        "description": "Issue #4965：重派可选请求体。\n\nclear_self_loop=True 表示调用方要求执行「owner 受控清除自循环标记并重派」；\nreason 为该动作的必填原因（写审计）。不传 body 时保持既有重派语义。"
+        "title": "RedispatchBody"
       },
       "RegisterSendCodeBody": {
         "properties": {
@@ -45793,8 +45606,7 @@
           }
         },
         "type": "object",
-        "title": "RepoConnectionBody",
-        "description": "Issue #3580/R11：实例 PAT 连接（只落 user_credentials kind=pat）。"
+        "title": "RepoConnectionBody"
       },
       "RepoLLMCredentialBody": {
         "properties": {
@@ -45837,8 +45649,7 @@
         "required": [
           "repo_key"
         ],
-        "title": "RepoLLMCredentialBody",
-        "description": "[repo-llm-credential] 仓库级 LLM 凭据（仓库资产，加密存储）。api_key 留空=保留旧值。"
+        "title": "RepoLLMCredentialBody"
       },
       "ReportMissingBody": {
         "properties": {
@@ -45945,8 +45756,7 @@
           }
         },
         "type": "object",
-        "title": "RequeueBody",
-        "description": "Issue #4449：容量预检排队回队。`force=True` 跳过 #1071 活跃度守卫。\n\n`run_token`（= 认领时刻 `started_at`，与 FailBody 同语义）：代次乐观条件，\n防止 requeue 的客户端重试（retries=4）在任务被重新 claim 后再次回队。"
+        "title": "RequeueBody"
       },
       "ResetPasswordBody": {
         "properties": {
@@ -46132,8 +45942,7 @@
         "required": [
           "version"
         ],
-        "title": "RollbackBody",
-        "description": "回滚请求体：目标版本号（版本族内唯一键 (name, version, scope, owner) 定位）。"
+        "title": "RollbackBody"
       },
       "RunAnalysisBody": {
         "properties": {
@@ -46185,8 +45994,7 @@
           }
         },
         "type": "object",
-        "title": "RuntimeClaimBody",
-        "description": "v3.0：worker 能力动态声明（零落库）——claim 每次携带"
+        "title": "RuntimeClaimBody"
       },
       "RuntimeClaimBodyV2": {
         "properties": {
@@ -46227,8 +46035,7 @@
           }
         },
         "type": "object",
-        "title": "RuntimeClaimBodyV2",
-        "description": "v2 claim body：v1 字段 + runtime_id 兜底锚（uid 失效时回退 id 认领）。"
+        "title": "RuntimeClaimBodyV2"
       },
       "RuntimeCredBody": {
         "properties": {
@@ -46418,8 +46225,7 @@
         "required": [
           "reason"
         ],
-        "title": "RuntimeTagsProbeSignalBody",
-        "description": "Issue #4082：worker 标签探活失败信号（按 host/reason 计数）。\n\nreason 取值见 `RUNTIME_TAGS_PROBE_REASONS`（id_missing/unauthorized/not_found/no_tags/other，\nother = worker 归并的契约外失败如 HTTP 403/422）；契约外 reason 服务端按 unknown 兜底计数\n（不丢数、不告警）；host/pid/ts 仅供服务端日志甄别（worker sink 就地补充）；runtime_id/detail 只进日志。"
+        "title": "RuntimeTagsProbeSignalBody"
       },
       "SandboxObservedBatchBody": {
         "properties": {
@@ -46539,8 +46345,7 @@
           }
         },
         "type": "object",
-        "title": "SandboxProviderReportBody",
-        "description": "「生成沙箱凭据」一键安装的 cloud_worker 启动上报体。\n\n对接效果与普通 worker 的 register 对称：沙箱 worker 启动时把\n平台端点、API key、SSL 证书、模板列表上报上来，服务端 UPSERT\nProvider + 登记模板——用户装完即见沙箱页有数据，无需手工配。"
+        "title": "SandboxProviderReportBody"
       },
       "SandboxStatusBody": {
         "properties": {
@@ -46732,8 +46537,7 @@
           "name",
           "template_id"
         ],
-        "title": "SandboxTemplateBody",
-        "description": "沙箱模板创建/编辑 body。v3：加 provider_id，engines 废弃写空。\n\nengines 前端现为三态对象 {et: 'preinstalled'|'install'}（绑定走 bind-engine API），\n此字段接收但忽略（str|dict|list 皆可，防 422）。"
+        "title": "SandboxTemplateBody"
       },
       "SceneAdvancedOptionsRevealBody": {
         "properties": {
@@ -46760,8 +46564,7 @@
           }
         },
         "type": "object",
-        "title": "SceneCommentRequest",
-        "description": "场景评论入参（Issue #6780，纯文本）。"
+        "title": "SceneCommentRequest"
       },
       "SceneDeployUrlBody": {
         "properties": {
@@ -46917,8 +46720,7 @@
           }
         },
         "type": "object",
-        "title": "SceneNodePluginsBody",
-        "description": "节点级插件改绑：只改一个节点的插件清单，其余节点与字段原样保留。"
+        "title": "SceneNodePluginsBody"
       },
       "SceneNodeSkillBody": {
         "properties": {
@@ -46941,8 +46743,7 @@
         "required": [
           "skill_id"
         ],
-        "title": "SceneNodeSkillBody",
-        "description": "节点级换技能：只改一个节点的 skill_id/skill，其余节点与字段原样保留。"
+        "title": "SceneNodeSkillBody"
       },
       "ScenePracticeRequest": {
         "properties": {
@@ -46968,8 +46769,7 @@
           }
         },
         "type": "object",
-        "title": "ScenePracticeRequest",
-        "description": "分享实践入参（Issue #6577，仅四项）。"
+        "title": "ScenePracticeRequest"
       },
       "SceneReactionRequest": {
         "properties": {
@@ -46982,8 +46782,7 @@
         "required": [
           "value"
         ],
-        "title": "SceneReactionRequest",
-        "description": "场景赞/踩入参（Issue #6577）：1=赞 / -1=踩 / 0=取消。"
+        "title": "SceneReactionRequest"
       },
       "SceneRecommendConfigBody": {
         "properties": {
@@ -47047,8 +46846,7 @@
           }
         },
         "type": "object",
-        "title": "SceneWishRequest",
-        "description": "市场留言入参（Issue #6577）。"
+        "title": "SceneWishRequest"
       },
       "SetDefaultSceneBody": {
         "properties": {
@@ -47059,8 +46857,7 @@
           }
         },
         "type": "object",
-        "title": "SetDefaultSceneBody",
-        "description": "scene_id 为空串 = 清空默认场景（回到智能推荐）。"
+        "title": "SetDefaultSceneBody"
       },
       "SetPasswordBody": {
         "properties": {
@@ -47326,8 +47123,7 @@
           }
         },
         "type": "object",
-        "title": "SreMergeExemptBody",
-        "description": "合入后 sre 关闭态豁免开关：``scene_id`` 非空写场景级，为空写仓库级。默认开启。"
+        "title": "SreMergeExemptBody"
       },
       "SubjectUpsert": {
         "properties": {
@@ -47672,8 +47468,7 @@
         "required": [
           "binding_ticket"
         ],
-        "title": "TransferBindBody",
-        "description": "绑定转移确认请求体。\n\naccess_token/refresh_token 可选：票据按设计不携带平台令牌（凭据不出库），\n因此正常的\"确认转移\"请求里它们是空的——此时服务端把新绑定落成\nstatus=4（已绑定、待重新授权）并在响应里回 needs_reauth，前端据此直接把\n用户送去再授权一次；不再产出\"status=1 但没有 token\"的僵尸绑定。"
+        "title": "TransferBindBody"
       },
       "TransferOwnerBody": {
         "properties": {
@@ -48253,8 +48048,7 @@
           }
         },
         "type": "object",
-        "title": "UsageBody",
-        "description": "LLM 用量上报。\n\n字段语义(设计文档 §3.2):一个任务可多轮、多模型 → 每次上报是一条记录,\n**追加**落 obs_llm_usage,不再覆盖 agent_tasks.usage_json(会话续接指针)。"
+        "title": "UsageBody"
       },
       "ValidationError": {
         "properties": {
@@ -48427,8 +48221,7 @@
           }
         },
         "type": "object",
-        "title": "_PrDispositionBody",
-        "description": "Issue #6789：处置登记请求体。reason 由 handler 校验必填，evidence 可选。"
+        "title": "_PrDispositionBody"
       },
       "_ProductionReleaseBody": {
         "properties": {
@@ -49027,8 +48820,7 @@
           }
         },
         "type": "object",
-        "title": "ConfigBody",
-        "description": "沙箱配置 body。"
+        "title": "ConfigBody"
       },
       "src__domains__mgmt__routes__sandbox_admin__WhitelistBody": {
         "properties": {
@@ -49066,8 +48858,7 @@
           "domain",
           "method"
         ],
-        "title": "WhitelistBody",
-        "description": "五维白名单规则 body。"
+        "title": "WhitelistBody"
       },
       "src__domains__mgmt__routes__takeover__ProgressBody": {
         "properties": {
@@ -49357,8 +49148,7 @@
           }
         },
         "type": "object",
-        "title": "DevBoxCredentialCreateResponse",
-        "description": "POST /api/devbox/credentials 响应（HTTP 200）。\n\n``templates_detected`` 是过渡期兼容字段——保留但标记\ndeprecated，固定返回 0（类型保持 int）（同步探活已改为 Worker validate_cred 异步校验，\n探测结果不再随签发同步返回），**2.4.0 移除**。新调用方读 ``job_id`` /\n``validation_status``。"
+        "title": "DevBoxCredentialCreateResponse"
       },
       "DevBoxRevalidateBody": {
         "properties": {
@@ -49374,8 +49164,84 @@
           }
         },
         "type": "object",
-        "title": "DevBoxRevalidateBody",
-        "description": "重校验入参（可选）：带 provider_id = admin 对指定 Provider 重校验。\n\ncredential_id 可覆盖 body 解析结果（诊断悬空引用时显式指定），缺省用\nProvider 已绑定的 runtime_credential_id。"
+        "title": "DevBoxRevalidateBody"
+      },
+      "FeedbackBody": {
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
+          },
+          "feedback_type": {
+            "type": "string",
+            "title": "Feedback Type",
+            "default": "create_issue"
+          },
+          "comment": {
+            "type": "string",
+            "title": "Comment",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "seq"
+        ],
+        "title": "FeedbackBody"
+      },
+      "ConfigBody": {
+        "properties": {
+          "sandbox_mode": {
+            "type": "string",
+            "title": "Sandbox Mode",
+            "default": "required"
+          },
+          "degrade_policy": {
+            "type": "string",
+            "title": "Degrade Policy",
+            "default": "compatible"
+          }
+        },
+        "type": "object",
+        "title": "ConfigBody"
+      },
+      "WhitelistBody": {
+        "properties": {
+          "backend_name": {
+            "type": "string",
+            "title": "Backend Name"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "method": {
+            "type": "string",
+            "title": "Method"
+          },
+          "path_prefix": {
+            "type": "string",
+            "title": "Path Prefix",
+            "default": "*"
+          },
+          "scheme": {
+            "type": "string",
+            "title": "Scheme",
+            "default": "https"
+          },
+          "port": {
+            "type": "integer",
+            "title": "Port",
+            "default": 443
+          }
+        },
+        "type": "object",
+        "required": [
+          "backend_name",
+          "domain",
+          "method"
+        ],
+        "title": "WhitelistBody"
       }
     },
     "securitySchemes": {
@@ -49494,7 +49360,6 @@
       "/api/settings/llm-credentials/{cred_id}/toggle",
       "/api/settings/runtime-credentials/{cid}/max-concurrent",
       "/api/settings/runtime-credentials/{cid}/repos",
-      "/api/settings/sandbox-templates/{tpl_id}/probe",
       "/api/skills/by-id/{skill_id}/copy-to-repo",
       "/api/tasks/commit-binding",
       "/api/tasks/preflight",
@@ -49721,7 +49586,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 514,
+  "x-endpoint-count": 513,
   "x-groups": [
     "a2a",
     "agents",
@@ -49764,6 +49629,11 @@
     "track",
     "version"
   ],
-  "x-source-commit": "4f0ac6b74905925da4647314d67b4d31fecac5e0",
-  "x-generated-at": "2026-12-25T08:40:03.274259+00:00"
+  "x-source-commit": "8183debf29",
+  "x-generated-at": "2026-12-25T09:53:02.344120+00:00",
+  "tags": [],
+  "x-contract-missing-groups": [],
+  "x-contract-missing-operations": 0,
+  "x-contract-complete": false,
+  "x-contract-degraded-reason": "OpenAPI contract degraded: endpoint_count=513 (baseline exact=520, baseline groups=40). Refusing to serve a contract that deviates from the baseline (see contracts/openapi_baseline.json and contracts/required_operations.json). For intentional changes, re-baseline: python scripts/regenerate_openapi.py --update-baseline --reason '<contract change note>'"
 }

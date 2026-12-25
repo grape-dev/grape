@@ -3687,8 +3687,8 @@ function loopRingHtml(nodes) {
     const on = phases[i].nodes.length > 0
     return (
       `<linearGradient id="lp-ring-${ringUid}-${i}" gradientUnits="userSpaceOnUse" x1="${g.x1}" y1="${g.y1}" x2="${g.x2}" y2="${g.y2}">` +
-      `<stop offset="0" stop-color="${on ? 'var(--scope-user-1)' : 'var(--b)'}"/>` +
-      `<stop offset="1" stop-color="${on ? 'var(--pu)' : 'var(--b-strong)'}"/></linearGradient>`
+      `<stop offset="0" stop-color="${on ? 'var(--loop-ring-on-1)' : 'var(--loop-ring-off-1)'}"/>` +
+      `<stop offset="1" stop-color="${on ? 'var(--loop-ring-on-2)' : 'var(--loop-ring-off-2)'}"/></linearGradient>`
     )
   }).join('')
   const arcs = RING_ARCS.map(

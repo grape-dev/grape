@@ -1,4 +1,27 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Deterministic gate for `.scene-build/preview.json` before qa runs any E2E.
+
+qa must run its end-to-end cases against the PREVIEW instance that the build
+station produced (the formal scene does not exist yet - it is the release
+station's job). This gate makes sure the evidence file is real, complete and
+usable, so qa never fabricates or guesses a scene_id.
+
+Checks (all deterministic, no network):
+  V1 schema == scene-preview/v1
+  V2 status == ready
+  V3 e2e_ready == true
+  V4 scene_id non-empty
+  V5 preview_name present and carries the -preview suffix
+  V6 nodes non-empty
+  V7 every node resolvable == true and scope_ok == true
+  V8 --repo matches the recorded repo (when passed)
+
+Usage:
+  check_preview.py --preview .scene-build/preview.json [--repo owner/repo] [--json-out]
+
+Exit 0 = PASS (no finding), 1 = FAIL, 2 = file unreadable.
+"""
 import argparse
 import json
 import sys

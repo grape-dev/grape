@@ -1,3 +1,17 @@
+"""i18n 语言包缓存版本 ratchet（架构守护第 2 轮复审 C-1）。
+
+回归背景：语言包的 URL 是 `/static/locales/<lang>/<mod>.json?v=<cacheVer>`
+（`shell/js/i18n.js`：`_cacheVer` ← 页面的 `window.__I18N_CACHE_VER__`，admin 走
+`I18N.init('<ver>')`）。语言包内容变了而 cacheVer 没动，老客户端会继续吃浏览器里
+的旧 JSON —— 新增 key 渲染成裸 key 或回退到 inline 最小包（templates 流水线阶段 /
+标签亮点键就是这么丢的）。
+
+人工纪律不可靠，本守卫把两个事实绑在一起、任一变都必须同时改：
+  1. `LOCALE_FINGERPRINT`：locales/{zh,en} 全量内容指纹 —— 内容一变就红；
+  2. `CACHE_VER`：四页当前 cacheVer + 历史下界 —— **只升不降**，即使四页一起降也拦。
+
+纪律：改 locales/** → bump 对应页面 cacheVer 并同步更新这里；改 cacheVer → 同步这里。
+"""
 import hashlib
 import pathlib
 import re
@@ -14,7 +28,11 @@ LOCALES = SHELL / "locales"
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧 runtimes 词条与 PR 侧 events 词条并集，四页 cacheVer 再抬一档（index 277→278 / admin 20261224-3→-4 / register,forgot 230→231），重算指纹。
 # 2026-12-24（同步 dev 65786e0183）：dev 侧语言包改动与本次 admin 词条并集成一棵树，
 # 四页 cacheVer 再抬一档（index 283→284 / admin -9→-10 / register,forgot 236→237），重算指纹。
-LOCALE_FINGERPRINT = '3582edb4a6b39dc5'
+# 2026-12-25 rebase onto dev f55d346503 (union of dev #7901 settings/delivery
+# keys and PR #4547 llm-broker admin keys): both sides bumped the four page
+# cacheVers independently -> union bumps one more step
+# (index 289 / admin 20261224-15 / register,forgot 242), fingerprint recomputed.
+LOCALE_FINGERPRINT = 'e44ff9f9eeb77b37'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -65,16 +83,17 @@ LOCALE_FINGERPRINT = '3582edb4a6b39dc5'
 # 四页再抬一档（index 281→282 / admin -7→-8 / register,forgot 234→235），重算指纹。
 # 2026-12-24（rebase dev-cdd-protal 到 dev 并集）：语言包内容与父提交合并后变化，四页 cacheVer 再抬一档
 # （index 282→283 / admin 20261224-8→-9 / register,forgot 235→236），指纹不变。
-# 2026-12-25：Runtimes 设备卡片新增「已下线」折叠词条、沙箱模板列表新增「无引擎」警示词条，
-# runtimes.json/sandbox.json 指纹变化，四页再抬一档（index 289→290 / admin -15→-16 / register,forgot 242→243）。
 # 2026-12-25：管理台 401/403 语义分离，admin.json 修正 auth_expired_hint 文案，四页再抬一档
 # （index 285→286 / admin 20261224-11→-12 / register,forgot 238→239），重算指纹。
+# 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
+# （admin 已在同 PR 抬至 20261224-13），指纹不变。
 CACHE_VER = {
-    'index.html': ('292', '53'),
-    'admin.html': ('20261224-18', '20261114-23'),
-    'register.html': ('245', '45'),
-    'forgot.html': ('245', '45'),
+    'index.html': ('291', '53'),
+    'admin.html': ('20261224-17', '20261114-23'),
+    'register.html': ('244', '45'),
+    'forgot.html': ('244', '45'),
 }
+# 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {
     "index.html": r"__I18N_CACHE_VER__\s*=\s*['\"]([^'\"]+)['\"]",
     "admin.html": r"I18N\.init\(\s*['\"]([^'\"]+)['\"]\s*\)",
@@ -84,6 +103,7 @@ PAGE_PATTERN = {
 
 
 def locale_fingerprint() -> str:
+    """locales/{zh,en}/*.json 的内容指纹（路径 + 字节全进哈希）。"""
     h = hashlib.sha256()
     for lang in ("zh", "en"):
         for f in sorted((LOCALES / lang).glob("*.json")):
@@ -93,6 +113,11 @@ def locale_fingerprint() -> str:
 
 
 def version_rank(v: str) -> tuple:
+    """把 cacheVer 归一化成可比较的序。
+
+    支持两种形态：纯数字（'43'）与日期序号（'20261113-1'）。
+    统一成 (0, 日期部分, 序号) / (1, 整数) —— 精度足够做「只升不降」判断。
+    """
     m = re.fullmatch(r"(\d{8})-(\d+)", v)
     if m:
         return (0, int(m.group(1)), int(m.group(2)))
@@ -109,6 +134,7 @@ def page_cache_ver(page: str) -> str:
 
 
 def test_locale_fingerprint_matches_recorded():
+    """语言包内容变了就必须 bump cacheVer 并更新指纹。"""
     actual = locale_fingerprint()
     assert actual == LOCALE_FINGERPRINT, (
         f"locales 内容指纹变化（记录的 {LOCALE_FINGERPRINT} vs 实际 {actual}）："
@@ -118,6 +144,11 @@ def test_locale_fingerprint_matches_recorded():
 
 
 def test_pages_keep_i18n_early_start_logic():
+    """D1 防回归（QA Informational 2）：三页必须保留 i18n 早启隐藏赋值点。
+
+    base 合并时曾把整段早启 IIFE 丢成裸 cacheVer 赋值（QA 架构守护 D1 BLOCKED），
+    本断言确保 lang 探测 + i18n-loading 类注入不再被合并悄悄丢掉。
+    """
     for page in ("index.html", "register.html", "forgot.html"):
         html = (SHELL / page).read_text(encoding="utf-8")
         assert "classList.add('i18n-loading')" in html, (
@@ -126,6 +157,14 @@ def test_pages_keep_i18n_early_start_logic():
 
 
 def test_locale_change_bumps_index_cachever():
+    """D1 防回归补强（QA 复评：棘轮守卫盲区）：语言包内容变更必须同提交抬 cacheVer。
+
+    既有守卫只比对「登记值 == 实际值」——指纹变了而渲染页 cacheVer 不动也能全绿，
+    浏览器会继续吃旧语言包缓存，新增 key 取不到。本断言对比 HEAD~1：语言包指纹
+    变了而 index.html 的 cacheVer 没变 → 红。浅克隆/单提交环境跳过。
+    """
+    # 仓库根：SHELL=repo/src/api/frontend/shell → 上溯 4 级；QA round-6 整改条件①
+    # （此前 -C src/api 使 ls-tree 的 pathspec 空转，_fp_at 恒为空串哈希，守卫形同虚设）
     REPO_ROOT = SHELL.parent.parent.parent.parent
 
     def _git(*args) -> bytes:
@@ -142,6 +181,8 @@ def test_locale_change_bumps_index_cachever():
         pytest.skip(f"浅克隆 / 无 git 环境跳过: {e}")
     if not parents:
         pytest.skip("无前一提交可对比")
+    # QA C-1（#2161 首轮）：merge 提交要对比全部 parent——base 侧 cacheVer 更高而
+    # 语言包指纹变化时，仅比 HEAD~1 会漏报（守卫盲区本体）
 
     def _fp_at(commit: str) -> str:
         h = hashlib.sha256()
@@ -154,12 +195,20 @@ def test_locale_change_bumps_index_cachever():
         return h.hexdigest()[:16]
 
     def _ver_at(commit: str) -> dict:
+        """四页 cacheVer 的逐页 rank——任何一页没抬档都会被 parent 对比抓住。
+
+        QA 架构守护补充观察 2：此前仅 index.html 参与 parent-bump 对比，
+        admin/register/forgot 只比对固定下界。第二轮整改曾用「四页取 min」，
+        但 version_rank 元组比较下日期形态 (0,…) 恒小于纯数字 (1,…)，
+        min 恒等于 admin 的 rank，三页纯数字页从未被比较（QA 16:31
+        Informational 指出）——现改为逐页 dict，断言逐页比较。
+        """
         ranks = {}
         for page, pattern in PAGE_PATTERN.items():
             try:
                 html = _git("show", f"{commit}:src/api/frontend/shell/{page}").decode("utf-8")
             except RuntimeError:
-                continue
+                continue  # 该提交无此页（历史新增页面），跳过
             m = re.search(pattern, html)
             if m:
                 ranks[page] = version_rank(m.group(1))
@@ -167,8 +216,12 @@ def test_locale_change_bumps_index_cachever():
         return ranks
 
     v_head = _ver_at(head)
+    # QA 16:31 Informational 修复的自证：构造「仅 admin 抬档、index 不动」
+    # 的伪场景必须能被逐页断言抓住（min 实现下会误绿）。
     assert isinstance(v_head, dict) and len(v_head) == len(PAGE_PATTERN), (
         f"逐页 rank 必须覆盖全部四页，实得 {sorted(v_head)}")
+    # QA round-6 整改条件②：自证断言——_fp_at(head) 必须非空（zh/en 至少各 1 个 json），
+    # 否则 fail 而非静默 continue，杜绝「空树哈希恒等」让守卫变成空转
     head_files = []
     for lang in ("zh", "en"):
         listed = _git("ls-tree", "-r", "--name-only", head,
@@ -180,7 +233,7 @@ def test_locale_change_bumps_index_cachever():
     fp_head = _fp_at(head)
     for parent in parents:
         if _fp_at(parent) == fp_head:
-            continue
+            continue  # 该 parent 侧语言包没变，无需抬档
         v_parent = _ver_at(parent)
         lagged = [page for page, rank in v_head.items()
                   if page in v_parent and rank <= v_parent[page]]
@@ -192,6 +245,7 @@ def test_locale_change_bumps_index_cachever():
 
 
 def test_page_cache_ver_is_current_and_monotonic():
+    """四页 cacheVer 必须等于登记值，且不低于基线分支的历史下界。"""
     bad = []
     for page, (current, floor) in CACHE_VER.items():
         got = page_cache_ver(page)
@@ -202,10 +256,13 @@ def test_page_cache_ver_is_current_and_monotonic():
     assert not bad, "i18n 语言包 cacheVer 校验失败: " + "; ".join(bad)
 
 
-I18N_JS_VER = ('20261120-5', '20261114-23')
+# shell/js/i18n.js 自身的脚本缓存键：日期型版本，同样「只升不降」
+# （复审 R-1：棘轮只认纯数字，这类版本此前没有任何下界检查）
+I18N_JS_VER = ('20261120-5', '20261114-23')  # (当前, base 下界)
 
 
 def test_i18n_js_script_version_monotonic():
+    """四页引用 shell/js/i18n.js 的 ?v= 必须等于登记值且不低于 base。"""
     current, floor = I18N_JS_VER
     bad = []
     for page in CACHE_VER:
@@ -219,6 +276,7 @@ def test_i18n_js_script_version_monotonic():
 
 
 def test_locale_url_carries_cache_ver():
+    """机制自证：语言包 URL 必须把 cacheVer 拼进 ?v=（否则上面的版本号无意义）。"""
     js = (SHELL / "js" / "i18n.js").read_text(encoding="utf-8")
     assert "/static/locales/" in js, "i18n.js 语言包基址不在 /static/locales/"
     assert re.search(r"'\?v='\s*\+\s*_cacheVer|_cacheVer\s*\?\s*'\?v=", js), (
