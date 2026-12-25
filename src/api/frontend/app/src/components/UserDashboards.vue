@@ -203,12 +203,21 @@ async function runGenerate() {
     const out = await G.API.post('/obs/dashboards/generate',
       { request: genRequest.value.trim(), repo_key: genRepo.value })
     if (!out || !out.layout) { genError.value = t('gen_failed'); return }
-    // 预览：直接落库一个新看板（生成结果已通过服务端校验，保存必成功）
-    const saved = await G.API.post('/obs/dashboards',
-      { name: out.name, repo_key: out.repo_key || genRepo.value, layout: out.layout })
+    // 预览/编辑：生成结果仅进编辑器，用户确认后再点保存落库
+    editorError.value = ''
+    editorName.value = out.name || genRequest.value.trim() || t('default_name')
+    editorRepo.value = out.repo_key || genRepo.value
+    editingId.value = 0
+    const comps = (out.layout && out.layout.components) || []
+    editorComponents.value = comps.map(c => ({
+      _key: 'k' + (++compSeq),
+      id: c.id, type: c.type,
+      binding: JSON.parse(JSON.stringify(c.binding || {})),
+      layout: c.layout ? { ...c.layout } : null
+    }))
+    if (!editorComponents.value.length) addComponent()
     genOpen.value = false
-    if (saved && saved.id) currentId.value = saved.id
-    await loadDashboards()
+    editorOpen.value = true
   } catch (e) {
     const msg = e && e.body && e.body.message ? e.body.message : (e && e.message || String(e))
     genError.value = t('gen_failed') + ': ' + msg

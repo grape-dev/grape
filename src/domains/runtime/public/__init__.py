@@ -4042,6 +4042,9 @@ _ANY_QUERIES: dict[str, str] = {
     "trace_task_messages": (
         "SELECT seq, type, tool, content, input_json, output, created_at "
         "FROM task_messages WHERE task_id=? ORDER BY seq LIMIT ?"),
+    "trace_task_messages_after": (
+        "SELECT seq, type, tool, content, input_json, output, created_at "
+        "FROM task_messages WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?"),
     "trace_runtime_label": (
         "SELECT COALESCE(NULLIF(r.name,''), NULLIF(r.provider,''), ''), "
         "COALESCE(rc.device_name, rc.name, '') FROM agent_runtimes r "
@@ -5424,9 +5427,13 @@ def trace_tasks_for_task(task_id: str) -> list[dict[str, Any]]:
         return _trace_dicts(_TRACE_TASK_COLS, c.fetchall())
 
 
-def trace_task_steps(task_id: str, limit: int) -> list[dict[str, Any]]:
+def trace_task_steps(task_id: str, limit: int, after_seq: "int | None" = None) -> list[dict[str, Any]]:
+    if after_seq is None:
+        return _trace_dicts(_TRACE_STEP_COLS,
+                            read_all_any("trace_task_messages", (str(task_id), int(limit))))
     return _trace_dicts(_TRACE_STEP_COLS,
-                        read_all_any("trace_task_messages", (str(task_id), int(limit))))
+                        read_all_any("trace_task_messages_after",
+                                     (str(task_id), int(after_seq), int(limit))))
 
 
 def trace_runtime_label(runtime_id: int) -> dict[str, str]:

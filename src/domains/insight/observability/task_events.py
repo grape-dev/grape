@@ -75,7 +75,7 @@ def _task_messages_after(task_id: str, after_seq: int, limit: int = 500) -> List
     """增量拉取 task_messages（runtime 域原语转发，seq 升序）。"""
     from src.domains.runtime import public as runtime_public
     try:
-        rows = runtime_public.trace_task_steps(task_id, limit)
+        rows = runtime_public.trace_task_steps(task_id, limit, after_seq)
     except Exception as e:
         log.warning(f"obs task events fetch failed task={task_id}: {e}")
         return []

@@ -3,7 +3,7 @@
 边界铁律（对所有 /api/obs/dashboards 生效）：
 - 布局声明只存查询意图，绝不存查询结果
 - 数据鉴权永远发生在查询侧（渲染时逐 binding 调 /api/obs/q/metrics）
-- 保存校验 400（metric 可见性 / binding 白名单 / 组件数 / 坐标 / 越权 repo 过滤值）
+- 保存校验 422（metric 可见性 / binding 白名单 / 组件数 / 坐标 / 越权 repo 过滤值）
 - 越权读改 → 404（不暴露存在性）
 
 作用域与可编辑性（§3.3 表）：
@@ -33,11 +33,10 @@ _BINDING_KEYS = {"metric", "range", "dims", "split_by", "reduce", "source"}
 _LEGAL_EXTRA_KEYS = {"link", "params"}   # 预留键位（§3.4-5）：保存时忽略内容
 _RANGE_VALUES = {"1h", "6h", "24h", "7d"}
 _REDUCE_VALUES = {"latest", "mean", "sum", "max"}
-_SPLITTABLE_HINT = {"user", "agent", "engine", "repo"}  # 提示集；实际以 catalog dims 为准
 
 
 class LayoutValidationError(ValueError):
-    """保存校验失败（路由层转 400 + 原因）。"""
+    """保存校验失败（路由层转 422 + 原因）。"""
 
     def __init__(self, reason: str):
         super().__init__(reason)
@@ -54,6 +53,37 @@ class LayoutForbidden(Exception):
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _layout_box(cid: str, comp: Dict[str, Any]) -> Dict[str, int]:
+    lay = comp.get("layout") or {}
+    try:
+        x, y, w, h = (int(lay.get(k)) for k in ("x", "y", "w", "h"))
+    except Exception:
+        raise LayoutValidationError("component.layout needs x/y/w/h integers")
+    if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > GRID_COLS:
+        raise LayoutValidationError(f"layout out of bounds: {cid}")
+    return {"x": x, "y": y, "w": w, "h": h}
+
+
+def _ensure_repo_visible(dv: str, visible_repos: set) -> None:
+    from src.kernel.repo_key import repo_key_candidates, to_repo_key
+    try:
+        want = set(repo_key_candidates(to_repo_key(dv)))
+    except Exception:
+        raise LayoutValidationError(f"repo not visible: {dv}")
+    if not (want & visible_repos):
+        raise LayoutValidationError(f"repo not visible: {dv}")
+
+
+def _repo_visible_in_set(repo_key: str, visible_repos: set) -> bool:
+    from src.kernel.repo_key import repo_key_candidates, to_repo_key
+    try:
+        want = set(repo_key_candidates(to_repo_key(repo_key)))
+    except Exception:
+        log.warning(f"dashboard_store: repo_key normalize failed for {repo_key}", exc_info=True)
+        return False
+    return bool(want & visible_repos)
 
 
 def _load_metric_catalog(user: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -146,15 +176,8 @@ def validate_layout(user: Dict[str, Any], layout: Dict[str, Any]) -> Dict[str, A
                 raise LayoutValidationError(f"unknown binding key: {k}")
 
         if ctype == "table":
-            tl = comp.get("layout") or {}
-            try:
-                tx, ty, tw, th = (int(tl.get(k)) for k in ("x", "y", "w", "h"))
-            except Exception:
-                raise LayoutValidationError("component.layout needs x/y/w/h integers")
-            if tx < 0 or ty < 0 or tw <= 0 or th <= 0 or tx + tw > GRID_COLS:
-                raise LayoutValidationError(f"layout out of bounds: {cid}")
-            norm_components.append(_validate_table_binding(user, binding, cid,
-                                                            {"x": tx, "y": ty, "w": tw, "h": th}))
+            tlay = _layout_box(cid, comp)
+            norm_components.append(_validate_table_binding(user, binding, cid, tlay))
             continue
 
         metric = str(binding.get("metric") or "")
@@ -179,10 +202,7 @@ def validate_layout(user: Dict[str, Any], layout: Dict[str, Any]) -> Dict[str, A
             if dk == "repo":
                 if visible_repos is None:
                     visible_repos = _visible_repo_keys(user)
-                from src.kernel.repo_key import repo_key_candidates, to_repo_key
-                want = set(repo_key_candidates(to_repo_key(dv)))
-                if not (want & visible_repos):
-                    raise LayoutValidationError(f"repo not visible: {dv}")
+                _ensure_repo_visible(dv, visible_repos)
 
         split_by = binding.get("split_by")
         if split_by is not None:
@@ -196,13 +216,7 @@ def validate_layout(user: Dict[str, Any], layout: Dict[str, Any]) -> Dict[str, A
             if reduce_ not in _REDUCE_VALUES:
                 raise LayoutValidationError(f"invalid reduce: {reduce_}")
 
-        lay = comp.get("layout") or {}
-        try:
-            x, y, w, h = (int(lay.get(k)) for k in ("x", "y", "w", "h"))
-        except Exception:
-            raise LayoutValidationError("component.layout needs x/y/w/h integers")
-        if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > GRID_COLS:
-            raise LayoutValidationError(f"layout out of bounds: {cid}")
+        lay = _layout_box(cid, comp)
 
         norm_components.append({
             "id": cid, "type": ctype,
@@ -210,7 +224,7 @@ def validate_layout(user: Dict[str, Any], layout: Dict[str, Any]) -> Dict[str, A
                         **({"dims": dims} if dims else {}),
                         **({"split_by": split_by} if split_by else {}),
                         **({"reduce": reduce_} if reduce_ else {})},
-            "layout": {"x": x, "y": y, "w": w, "h": h},
+            "layout": lay,
         })
 
     norm = {"schema_version": 1, "title": title,
@@ -251,10 +265,7 @@ def _validate_table_binding(user: Dict[str, Any], binding: Dict[str, Any],
         if dk == "repo":
             if visible_repos is None:
                 visible_repos = _visible_repo_keys(user)
-            from src.kernel.repo_key import repo_key_candidates, to_repo_key
-            want = set(repo_key_candidates(to_repo_key(dv)))
-            if not (want & visible_repos):
-                raise LayoutValidationError(f"repo not visible: {dv}")
+            _ensure_repo_visible(dv, visible_repos)
     return {"id": cid, "type": "table",
             "binding": {"source": src_, "range": rng, **({"dims": dims} if dims else {})},
             "layout": lay}
@@ -302,15 +313,9 @@ def _can_read(user: Dict[str, Any], d: Dict[str, Any]) -> bool:
 
 
 def visible_repo_of(user: Dict[str, Any], repo_key: str) -> bool:
-    """repo 成员可见性（复用查询层口径，不另造）。查询失败=unknown，按 False 处理但留痕。"""
-    try:
-        from src.domains.insight.observability.overview import _scope_keys
-        _scope_keys(user, repo_key)
-        return True
-    except Exception:
-        log.warning(f"dashboard_store: repo visibility check failed for {repo_key} "
-                    f"(treated as not visible)", exc_info=True)
-        return False
+    """repo 成员可见性（复用查询层公开口径，不访问私有函数）。"""
+    from src.domains.insight.observability.overview import is_repo_visible
+    return is_repo_visible(user, repo_key)
 
 
 def _can_write(user: Dict[str, Any], d: Dict[str, Any]) -> bool:
@@ -341,6 +346,7 @@ def list_dashboards(user: Dict[str, Any], repo_key: str = "") -> List[Dict[str, 
             f" WHERE deleted_at IS NULL AND (owner_user_id=? OR is_default=1)",
             (uid,))
         rows = c.fetchall()
+    visible_repos = _visible_repo_keys(user)
     out = []
     for r in rows or []:
         d = _row_to_dict(r)
@@ -350,7 +356,7 @@ def list_dashboards(user: Dict[str, Any], repo_key: str = "") -> List[Dict[str, 
             continue
         if not d["repo_key"] or d["is_default"]:
             out.append(d)
-        elif visible_repo_of(user, d["repo_key"]):
+        elif _repo_visible_in_set(d["repo_key"], visible_repos):
             out.append(d)
     out.sort(key=lambda d: (not d["is_default"], d["repo_key"], d["name"]))
     return out

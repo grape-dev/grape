@@ -3,7 +3,7 @@
 挂在 insight observability router 下（同前缀 /api/obs）：
 - GET  /api/obs/q/metrics/catalog     指标目录（含 visibility 裁剪）
 - GET  /api/obs/dashboards            列出可见看板
-- POST /api/obs/dashboards            新建（保存校验 400 带原因）
+- POST /api/obs/dashboards            新建（保存校验 422 带原因）
 - GET  /api/obs/dashboards/{id}       读取（含 can_edit；越权 404）
 - PUT  /api/obs/dashboards/{id}       修改（owner / repo admin；越权 404）
 - DELETE /api/obs/dashboards/{id}     软删（owner / repo admin；越权 404）
