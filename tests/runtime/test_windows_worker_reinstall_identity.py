@@ -91,7 +91,7 @@ def test_select_install_agents_only_descendants_of_own_daemon(tmp_path):
     body = _FAKE_SNAPSHOT + """
 $ids = @(Select-InstallAgentProcesses -Snapshot $script:snap -StartScript $startScript -InstallDir $Dir |
     ForEach-Object { [int]$_.ProcessId })
-$ids | Sort-Object | ConvertTo-Json -Compress
+ConvertTo-Json -InputObject @($ids | Sort-Object) -Compress
 """
     out = _run_ps(tmp_path, body, _FUNC_PREAMBLE + _installer_functions()).stdout.strip()
     assert json.loads(out) == [11], "只应命中本安装目录 daemon 进程树下的 agent（含 legacy src.runtime.agent 变体）"
@@ -106,7 +106,7 @@ $snap = @(
 )
 $ids = @(Select-InstallAgentProcesses -Snapshot $snap -StartScript $startScript -InstallDir $Dir |
     ForEach-Object { [int]$_.ProcessId })
-$ids | Sort-Object | ConvertTo-Json -Compress
+ConvertTo-Json -InputObject @($ids | Sort-Object) -Compress
 """
     out = _run_ps(tmp_path, body, _FUNC_PREAMBLE + _installer_functions()).stdout.strip()
     assert json.loads(out) == [21], "legacy 入口 src.runtime.agent 必须被接受，否则升级误判缺失"
@@ -170,7 +170,7 @@ $regFailedPattern = '{_failed_pattern()}'
 {fn}
 $out = @{{
     rereg = Get-RegistrationStateFromLog -NewLog @('RuntimeAgent re-registered successfully as worker')
-    reg = Get-RegistrationStateFromLog -NewLog @('RuntimeAgent registered: [\'1\']')
+    reg = Get-RegistrationStateFromLog -NewLog @('RuntimeAgent registered: [11]')
     failed = Get-RegistrationStateFromLog -NewLog @('Register failed (check RUNTIME_TOKEN)')
     none = Get-RegistrationStateFromLog -NewLog @('booting')
 }} | ConvertTo-Json -Compress
