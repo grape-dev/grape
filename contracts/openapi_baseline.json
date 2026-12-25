@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 520,
-  "min_endpoint_count": 468,
+  "endpoint_count": 525,
+  "min_endpoint_count": 472,
   "groups": [
     "a2a",
     "agents",
@@ -44,6 +44,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merge #4547 llm-broker admin/control/dataplane endpoints and node fingerprint fields with #7901 notify-prefs 5 operations",
-  "source_commit": "f55d3465033aee57c7955ec52fd8774b5c7f8f66"
+  "change_reason": "add user-defined observability dashboard and task event endpoints",
+  "source_commit": "39a706a018ba4c254014c75b35d92c8f85370312"
 }

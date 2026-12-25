@@ -80,6 +80,57 @@
 
 ---
 
+## Observability 自定义看板（/api/obs/dashboards）
+
+### GET/POST /api/obs/dashboards
+
+> scope（x-token-scope）：**dual**（用户级 API Key / Web JWT / `tk_` 会话 token 三通道可用）
+
+- **GET**：列出调用者可见的自定义看板（本人创建 + 平台默认 + 可见仓库级）；可选 query `?repo=` 过滤某仓库。CLI：`grape obs dashboards --json-out`（operation_id=`obs_dashboards_list`）。
+- **POST**：新建看板，Body `{"name", "repo_key"?, "layout"}`（`layout` 为组件布局声明）；服务端做布局校验（非法布局 422 + 原因），不入库不落盘的中间态不存在——通过即建。CLI：`grape obs dashboards create --json '{...}'`（operation_id=`obs_dashboards_create`）。
+
+| 返回 | 200（GET=看板数组 / POST=建好的看板对象）；422 布局校验失败 |
+
+### GET/PUT/DELETE /api/obs/dashboards/{dashboard_id}
+
+> scope（x-token-scope）：**dual**（用户级 API Key / Web JWT / `tk_` 会话 token 三通道可用）
+
+- **GET**：取单份看板；不可见（非本人 / 无仓库权限 / 已删）→ 404（operation_id=`obs_dashboards_get`）。
+- **PUT**：改看板 name/layout；仅创建者或仓库管理员可改，**平台默认看板不可改**（operation_id=`obs_dashboards_update`）。
+- **DELETE**：软删除；仅创建者或仓库管理员（operation_id=`obs_dashboards_delete`）。
+
+| Path | `{dashboard_id}` 看板 id |
+| 返回 | 200；404 不可见/不存在；403 非创建者且非仓库管理员 |
+
+### POST /api/obs/dashboards/generate — 自然语言生成看板布局（tier 2）
+
+> scope（x-token-scope）：**dual**（用户级 API Key / Web JWT / `tk_` 会话 token 三通道可用）
+> CLI：`grape obs dashboards generate --json '{"request":"按仓库看提测通过率"}'`（operation_id=`obs_dashboards_generate`）。
+
+Body `{"request", "repo_key"?}`：本地 LLM（hermes CLI）把自然语言请求转成**限定在调用者可见指标目录内**的布局声明。生成的布局必须通过与手工保存**完全相同**的服务端校验，失败 422（含原因，前端回落手工编辑器）。本端点**不落库**——客户端先预览，再经 `POST /api/obs/dashboards` 保存。
+
+| 返回 | 200 布局声明；422 生成/校验失败（含原因） |
+
+### GET /api/obs/q/metrics/catalog — 指标目录（可见性过滤）
+
+> scope（x-token-scope）：**dual**（用户级 API Key / Web JWT / `tk_` 会话 token 三通道可用）
+> CLI：`grape obs metrics catalog --json-out`（operation_id=`obs_metrics_catalog`）。
+
+枚举调用者可绑定到看板组件的指标：支持的维度（dims）、单位、聚合方式、可视化建议与可见性。管理员级指标（平台运维）仅组织 owner/admin 可见。目录**不含数据**，行级鉴权在查询时进行。
+
+| 返回 | 200 指标目录数组 |
+
+### GET /api/obs/tasks/{task_id}/events — 单任务 AG-UI 事件流（SSE）
+
+> scope（x-token-scope）：**dual**（用户级 API Key / Web JWT / `tk_` 会话 token 三通道可用）
+
+把任务的 `task_messages` 行按 AG-UI 1.0 事件流经 SSE 推送；鉴权同任务详情页（任务不可见 → 404）。断线重连带 `Last-Event-ID`（最后收到的 seq）即可增量续传；任务到达终态以 `RUN_FINISHED` 事件收尾（operation_id=`obs_task_events_sse`）。
+
+| Path | `{task_id}` 任务 id |
+| 返回 | 200 `text/event-stream`；404 任务不可见 |
+
+---
+
 ## Pipeline 流水线
 
 ### GET /api/pipeline/{owner}/{repo} — 仓库流水线路线图

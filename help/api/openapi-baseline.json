@@ -39378,6 +39378,417 @@
         ],
         "x-token-scope": "dual"
       }
+    },
+    "/api/obs/q/metrics/catalog": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Metric catalog for user-defined dashboards (visibility-filtered)",
+        "description": "Enumerates the metrics a caller may bind to dashboard components: supported dims, unit, aggregation, viz suggestions and visibility. Admin-level metrics (platform ops) are only visible to org owner/admin. The catalog contains no data; row-level authorization happens at query time.",
+        "operationId": "obs_metrics_catalog",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/dashboards": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "List visible dashboards (own + platform default + visible repo-level)",
+        "operationId": "obs_dashboards_list",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Create a dashboard (server-side layout validation)",
+        "operationId": "obs_dashboards_create",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DashboardBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/dashboards/{dashboard_id}": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Get one dashboard (404 when not visible)",
+        "operationId": "obs_dashboards_get",
+        "parameters": [
+          {
+            "name": "dashboard_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dashboard Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "put": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Update dashboard name/layout (owner or repo admin; platform default is immutable)",
+        "operationId": "obs_dashboards_update",
+        "parameters": [
+          {
+            "name": "dashboard_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dashboard Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DashboardBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "delete": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Soft-delete a dashboard (owner or repo admin)",
+        "operationId": "obs_dashboards_delete",
+        "parameters": [
+          {
+            "name": "dashboard_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dashboard Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/tasks/{task_id}/events": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "AG-UI event stream for one task (SSE; task-detail visibility applies)",
+        "description": "Streams a task's task_messages rows as AG-UI 1.0 events over SSE. Authorization follows the task-detail page (task not visible -> 404). Reconnect with Last-Event-ID = last received seq to resume incrementally. Stream ends with RUN_FINISHED once the task reaches a terminal status.",
+        "operationId": "obs_task_events_sse",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "last_event_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Last Event Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/dashboards/generate": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Generate a dashboard layout from a natural-language request (tier 2)",
+        "description": "LLM (local hermes CLI) turns the request into a layout declaration restricted to the caller's visible catalog. The generated layout must pass the exact same server-side validation as manual saves; failures return 422 with the reason (the client falls back to the manual editor). Does NOT persist the dashboard - the client previews it and saves via POST /obs/dashboards.",
+        "operationId": "obs_dashboards_generate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
     }
   },
   "components": {
@@ -39440,8 +39851,7 @@
           }
         },
         "type": "object",
-        "title": "A2ABaseShaResolveBody",
-        "description": "Issue #6609：目标 base sha 重新解析请求（pr_number=0 的建 PR 卡闭环入口）。"
+        "title": "A2ABaseShaResolveBody"
       },
       "A2AHandoffBody": {
         "properties": {
@@ -39900,8 +40310,7 @@
           }
         },
         "type": "object",
-        "title": "AlertPolicyBody",
-        "description": "策略字段（局部更新：只传要改的字段）。"
+        "title": "AlertPolicyBody"
       },
       "AliasBody": {
         "properties": {
@@ -40197,6 +40606,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40211,6 +40621,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40225,6 +40636,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40244,6 +40656,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40288,6 +40701,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40338,6 +40752,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40352,6 +40767,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40412,6 +40828,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -40493,6 +40910,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40507,6 +40925,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -40536,8 +40955,7 @@
           }
         },
         "type": "object",
-        "title": "BotBody",
-        "description": "平台 bot 写入体（D110）：username 空=不改；token 空=不改；token 留空无法清除，清除走 DELETE。"
+        "title": "BotBody"
       },
       "BotTokenBindBody": {
         "properties": {
@@ -40550,8 +40968,7 @@
         "required": [
           "bot_token"
         ],
-        "title": "BotTokenBindBody",
-        "description": "Issue #3427：显式绑定接口请求体（PUT /{owner}/{repo}/bot-token）。"
+        "title": "BotTokenBindBody"
       },
       "BotTokenBody": {
         "properties": {
@@ -41150,8 +41567,7 @@
         "required": [
           "outcome"
         ],
-        "title": "ContractGuardSignalBody",
-        "description": "Issue #2085（#1297 移植）：worker contract_guard 失败信号上报。\n\noutcome=degraded（检出 CLI 契约缓存退化/缺失）| rebuild_failed（从主控重建失败）；\nhost/pid/ts 仅供服务端日志甄别（worker 侧 http_alert_sink 就地补充）。"
+        "title": "ContractGuardSignalBody"
       },
       "ConversationMessage": {
         "properties": {
@@ -41199,8 +41615,7 @@
           "source_type",
           "source"
         ],
-        "title": "ConvertBody",
-        "description": "生成向导入参：source_type 决定 source 语义（文档地址 / MCP 地址 / 技能 id）。"
+        "title": "ConvertBody"
       },
       "ConvertScopeRequest": {
         "properties": {
@@ -41299,8 +41714,7 @@
         "required": [
           "branch_name"
         ],
-        "title": "CreateBranchRequest",
-        "description": "建分支入参（Issue #3922）。\n\n- ``branch_name``：只收**分支名**（不收 ``refs/heads/x`` 全 ref）；非法即\n  400 ``INVALID_BRANCH_NAME``（field=branch_name）。\n- ``refs``：来源分支名**或提交 SHA**（commit-ish），默认 ``main``；非法即\n  400 ``INVALID_SOURCE_REF``（field=refs）。"
+        "title": "CreateBranchRequest"
       },
       "CreateCommentBody": {
         "properties": {
@@ -41886,6 +42300,30 @@
         "type": "object",
         "title": "CredentialRevealBody"
       },
+      "DashboardBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key",
+            "default": ""
+          },
+          "layout": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Layout"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "layout"
+        ],
+        "title": "DashboardBody"
+      },
       "DeleteAccountBody": {
         "properties": {
           "password": {
@@ -42276,8 +42714,7 @@
         "required": [
           "code"
         ],
-        "title": "ExchangeCodeBody",
-        "description": "P0-3: 一次性交换码换 JWT。"
+        "title": "ExchangeCodeBody"
       },
       "ExecBody": {
         "properties": {
@@ -42524,6 +42961,24 @@
         ],
         "title": "ForgotPasswordSendCodeBody"
       },
+      "GenerateBody": {
+        "properties": {
+          "request": {
+            "type": "string",
+            "title": "Request"
+          },
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "request"
+        ],
+        "title": "GenerateBody"
+      },
       "GitCodeRepoConfig": {
         "properties": {
           "bot_token": {
@@ -42575,8 +43030,7 @@
           }
         },
         "type": "object",
-        "title": "GlobalCredBody",
-        "description": "小管理台发放全局级 worker 设备凭据（Issue #4422 global 收口的管理台 UI 通道）。"
+        "title": "GlobalCredBody"
       },
       "GlobalWorkerBody": {
         "properties": {
@@ -43157,8 +43611,7 @@
           }
         },
         "type": "object",
-        "title": "HeartbeatBody",
-        "description": "心跳 body。\n\nIssue（心跳双写覆盖指标）：worker 有两个心跳循环——完整心跳带 metrics，\n`_presence_heartbeat_loop` 的最小在线态心跳**不带**。旧模型把缺省值定为 0.0 并\n无条件 UPDATE，于是最小心跳每 15~20s 就把真实 cpu/mem/disk 刷成 0，看板来回跳\n「有数据 → 全 0」。现在缺省为 None，服务端只更新**真的上报了**的列。"
+        "title": "HeartbeatBody"
       },
       "HeartbeatBodyV2": {
         "properties": {
@@ -43683,8 +44136,7 @@
           }
         },
         "type": "object",
-        "title": "HeartbeatBodyV2",
-        "description": "v2 心跳 body：v1 字段 + engine_uids 数组（uid 优先解析，失效回退 runtime_ids）。"
+        "title": "HeartbeatBodyV2"
       },
       "HostRequestBody": {
         "properties": {
@@ -43695,8 +44147,7 @@
           }
         },
         "type": "object",
-        "title": "HostRequestBody",
-        "description": "Issue #7037 D3：申请托管人处理的说明（可选）。"
+        "title": "HostRequestBody"
       },
       "HostUserBindBody": {
         "properties": {
@@ -43707,8 +44158,7 @@
           }
         },
         "type": "object",
-        "title": "HostUserBindBody",
-        "description": "Issue #6425：补绑托管人请求体（缺省 = 当前登录账号）。"
+        "title": "HostUserBindBody"
       },
       "IncidentIssueBody": {
         "properties": {
@@ -43831,8 +44281,7 @@
           }
         },
         "type": "object",
-        "title": "IssueClosedAutocloseBody",
-        "description": "Issue #6020：源 Issue 关闭自动收口开关。\n\n``scene_id`` 非空 = 写场景级开关；为空 = 写仓库级开关。默认关闭。"
+        "title": "IssueClosedAutocloseBody"
       },
       "IssueCreateBody": {
         "properties": {
@@ -44022,7 +44471,6 @@
         },
         "type": "object",
         "title": "IssueUpdateBody",
-        "description": "Issue #621：state 契约对齐后端语义（GitHub state_event：reopen/close）。\n\n- 仅 schema 层收紧（enum/description/example），运行时校验行为不变（非法值仍由后端 400 拒绝）。\n- 请求示例见 model_config json_schema_extra（CLI help / openapi.json 随契约同步）。\n- Issue #707：入口层前置校验（update_issue）对非法 state 本地 400，文案指向 `state` 字段；\n  中性别名（open/opened/closed）被接受并映射到 reopen/close。",
         "examples": [
           {
             "state": "reopen"
@@ -44180,8 +44628,7 @@
           }
         },
         "type": "object",
-        "title": "LLMCredentialBody",
-        "description": "用户 LLM API key（加密存储）。"
+        "title": "LLMCredentialBody"
       },
       "LabelCreateBody": {
         "properties": {
@@ -44451,8 +44898,7 @@
         "required": [
           "title"
         ],
-        "title": "MilestoneCreateBody",
-        "description": "Issue #632：创建里程碑（对齐 #577 Spec）。title 必填；description/due_on 可选——\n但 gitcode/gitee 上游强制 due_on（空值 400 \"due_on must not be empty\"，本地以可读\n400 前置拦截，见 _milestone_due_on）；GitHub due_on 真可选（ISO datetime）。"
+        "title": "MilestoneCreateBody"
       },
       "MilestoneUpdateBody": {
         "properties": {
@@ -44478,8 +44924,7 @@
           }
         },
         "type": "object",
-        "title": "MilestoneUpdateBody",
-        "description": "Issue #632：更新里程碑。全字段可选（空值不透传，存量行为不受影响）。"
+        "title": "MilestoneUpdateBody"
       },
       "MissingPluginItem": {
         "properties": {
@@ -44755,8 +45200,7 @@
         "required": [
           "state"
         ],
-        "title": "OAuthAssociateBody",
-        "description": "OAuth 关联已有 Grape 账号。支持密码或邮箱验证码验证。"
+        "title": "OAuthAssociateBody"
       },
       "OAuthAssociateSendCodeBody": {
         "properties": {
@@ -44769,8 +45213,7 @@
         "required": [
           "email"
         ],
-        "title": "OAuthAssociateSendCodeBody",
-        "description": "关联页发送邮箱验证码。"
+        "title": "OAuthAssociateSendCodeBody"
       },
       "OAuthConfig": {
         "properties": {
@@ -44824,8 +45267,7 @@
           "state",
           "username"
         ],
-        "title": "OAuthRegisterBody",
-        "description": "OAuth 未绑定用户注册新 Grape 账号。"
+        "title": "OAuthRegisterBody"
       },
       "OrgDefault": {
         "properties": {
@@ -44930,8 +45372,7 @@
           }
         },
         "type": "object",
-        "title": "PRMergeBody",
-        "description": "Issue #558：merge 端点 body 参数（均可选，空值不透传，存量行为不变）。\n\n- merge_method：merge/squash/rebase；缺省空 → 不传（上游默认 merge）。\n- title：自定义合并提交标题。\n- target_base_sha：Issue #5514 派发卡片固化的目标 base 快照；仅用于本地\n  合并就绪判定（与实时 base tip 失配 → 阻断并提示重派），不透传上游。"
+        "title": "PRMergeBody"
       },
       "PRUpdateBody": {
         "properties": {
@@ -45012,8 +45453,7 @@
           "backend_name",
           "path"
         ],
-        "title": "PathsBody",
-        "description": "文件系统路径 body。"
+        "title": "PathsBody"
       },
       "PinSceneRequest": {
         "properties": {
@@ -45070,8 +45510,7 @@
         },
         "additionalProperties": true,
         "type": "object",
-        "title": "PluginInstallBody",
-        "description": "安装请求体 = plugin.json 清单透传（QA Standards-7：Pydantic body）。\n\nIssue #5509：新增 scope/repo（装到仓库/个人）。清单字段权威校验仍归\nregistry.parse_plugin_manifest（credentials/bundled_skills 等结构化字段\n由其校验），这里 extra=\"allow\" 保持 plugin.json 全字段透传。"
+        "title": "PluginInstallBody"
       },
       "PluginInstallRequestCreateBody": {
         "properties": {
@@ -45105,8 +45544,7 @@
           }
         },
         "type": "object",
-        "title": "PluginInstallRequestCreateBody",
-        "description": "控制台缺件请求安装（Issue #5490）：整体落队，按名去重。"
+        "title": "PluginInstallRequestCreateBody"
       },
       "PluginStatusBody": {
         "properties": {
@@ -45127,8 +45565,7 @@
           }
         },
         "type": "object",
-        "title": "PluginStatusBody",
-        "description": "启停插件（Issue #5490）：installed ↔ disabled，不卸载。\n\nIssue #5509：scope/repo 用于定位三档归属中的具体安装行。"
+        "title": "PluginStatusBody"
       },
       "PolishBody": {
         "properties": {
@@ -45172,8 +45609,7 @@
           }
         },
         "type": "object",
-        "title": "ProbeIn",
-        "description": "探测草稿：填了未保存的新配置时按草稿探（先验通再保存）。\n\n字段语义：None=调用方没带（回落已保存配置，兼容 API 老用法）；\n非空=草稿值；空串=**显式空着**——external 下拦住（「origin 未填」），\n与保存口径一致（保存时必填校验拦空串，探测也不该静默偷用旧 origin\n造成「不填也能探通→以为能保存」的假阳性）。"
+        "title": "ProbeIn"
       },
       "ProbeJobBody": {
         "properties": {
@@ -45383,8 +45819,7 @@
         },
         "additionalProperties": true,
         "type": "object",
-        "title": "ProjectInfoMeta",
-        "description": "meta 的已知字段显式入契约；其余构建期字段（build_ms 等）透传。"
+        "title": "ProjectInfoMeta"
       },
       "ProjectInfoResponse": {
         "properties": {
@@ -45555,8 +45990,7 @@
         "required": [
           "ov_api_key"
         ],
-        "title": "PutOVCredentialBody",
-        "description": "Issue #2423 M2b：管理端 OV 凭据格子配置体（明文仅入 vault，永不回显）。"
+        "title": "PutOVCredentialBody"
       },
       "RecoverBody": {
         "properties": {
@@ -45567,8 +46001,7 @@
           }
         },
         "type": "object",
-        "title": "RecoverBody",
-        "description": "人工恢复动作（Issue #3799）。"
+        "title": "RecoverBody"
       },
       "RecoverOrphansBody": {
         "properties": {
@@ -45582,8 +46015,7 @@
           }
         },
         "type": "object",
-        "title": "RecoverOrphansBody",
-        "description": "Issue #1750：worker 自报活跃任务白名单（可选）。\n\n调用方（worker）在请求体里显式携带内存 active_tasks 的 task id；命中白名单的\n任务视为「worker 自认仍在执行」，直接 skipped_active，优先于年龄闸门与活跃窗口。\n旧版 worker 发空 body → 默认空列表，行为等同现状（字段可选、平滑兼容）。"
+        "title": "RecoverOrphansBody"
       },
       "RedispatchBody": {
         "properties": {
@@ -45599,8 +46031,7 @@
           }
         },
         "type": "object",
-        "title": "RedispatchBody",
-        "description": "Issue #4965：重派可选请求体。\n\nclear_self_loop=True 表示调用方要求执行「owner 受控清除自循环标记并重派」；\nreason 为该动作的必填原因（写审计）。不传 body 时保持既有重派语义。"
+        "title": "RedispatchBody"
       },
       "RegisterSendCodeBody": {
         "properties": {
@@ -45722,8 +46153,7 @@
           }
         },
         "type": "object",
-        "title": "RepoConnectionBody",
-        "description": "Issue #3580/R11：实例 PAT 连接（只落 user_credentials kind=pat）。"
+        "title": "RepoConnectionBody"
       },
       "RepoLLMCredentialBody": {
         "properties": {
@@ -45766,8 +46196,7 @@
         "required": [
           "repo_key"
         ],
-        "title": "RepoLLMCredentialBody",
-        "description": "[repo-llm-credential] 仓库级 LLM 凭据（仓库资产，加密存储）。api_key 留空=保留旧值。"
+        "title": "RepoLLMCredentialBody"
       },
       "ReportMissingBody": {
         "properties": {
@@ -45874,8 +46303,7 @@
           }
         },
         "type": "object",
-        "title": "RequeueBody",
-        "description": "Issue #4449：容量预检排队回队。`force=True` 跳过 #1071 活跃度守卫。\n\n`run_token`（= 认领时刻 `started_at`，与 FailBody 同语义）：代次乐观条件，\n防止 requeue 的客户端重试（retries=4）在任务被重新 claim 后再次回队。"
+        "title": "RequeueBody"
       },
       "ResetPasswordBody": {
         "properties": {
@@ -46061,8 +46489,7 @@
         "required": [
           "version"
         ],
-        "title": "RollbackBody",
-        "description": "回滚请求体：目标版本号（版本族内唯一键 (name, version, scope, owner) 定位）。"
+        "title": "RollbackBody"
       },
       "RunAnalysisBody": {
         "properties": {
@@ -46114,8 +46541,7 @@
           }
         },
         "type": "object",
-        "title": "RuntimeClaimBody",
-        "description": "v3.0：worker 能力动态声明（零落库）——claim 每次携带"
+        "title": "RuntimeClaimBody"
       },
       "RuntimeClaimBodyV2": {
         "properties": {
@@ -46156,8 +46582,7 @@
           }
         },
         "type": "object",
-        "title": "RuntimeClaimBodyV2",
-        "description": "v2 claim body：v1 字段 + runtime_id 兜底锚（uid 失效时回退 id 认领）。"
+        "title": "RuntimeClaimBodyV2"
       },
       "RuntimeCredBody": {
         "properties": {
@@ -46347,8 +46772,7 @@
         "required": [
           "reason"
         ],
-        "title": "RuntimeTagsProbeSignalBody",
-        "description": "Issue #4082：worker 标签探活失败信号（按 host/reason 计数）。\n\nreason 取值见 `RUNTIME_TAGS_PROBE_REASONS`（id_missing/unauthorized/not_found/no_tags/other，\nother = worker 归并的契约外失败如 HTTP 403/422）；契约外 reason 服务端按 unknown 兜底计数\n（不丢数、不告警）；host/pid/ts 仅供服务端日志甄别（worker sink 就地补充）；runtime_id/detail 只进日志。"
+        "title": "RuntimeTagsProbeSignalBody"
       },
       "SandboxObservedBatchBody": {
         "properties": {
@@ -46468,8 +46892,7 @@
           }
         },
         "type": "object",
-        "title": "SandboxProviderReportBody",
-        "description": "「生成沙箱凭据」一键安装的 cloud_worker 启动上报体。\n\n对接效果与普通 worker 的 register 对称：沙箱 worker 启动时把\n平台端点、API key、SSL 证书、模板列表上报上来，服务端 UPSERT\nProvider + 登记模板——用户装完即见沙箱页有数据，无需手工配。"
+        "title": "SandboxProviderReportBody"
       },
       "SandboxStatusBody": {
         "properties": {
@@ -46661,8 +47084,7 @@
           "name",
           "template_id"
         ],
-        "title": "SandboxTemplateBody",
-        "description": "沙箱模板创建/编辑 body。v3：加 provider_id，engines 废弃写空。\n\nengines 前端现为三态对象 {et: 'preinstalled'|'install'}（绑定走 bind-engine API），\n此字段接收但忽略（str|dict|list 皆可，防 422）。"
+        "title": "SandboxTemplateBody"
       },
       "SceneAdvancedOptionsRevealBody": {
         "properties": {
@@ -46689,8 +47111,7 @@
           }
         },
         "type": "object",
-        "title": "SceneCommentRequest",
-        "description": "场景评论入参（Issue #6780，纯文本）。"
+        "title": "SceneCommentRequest"
       },
       "SceneDeployUrlBody": {
         "properties": {
@@ -46846,8 +47267,7 @@
           }
         },
         "type": "object",
-        "title": "SceneNodePluginsBody",
-        "description": "节点级插件改绑：只改一个节点的插件清单，其余节点与字段原样保留。"
+        "title": "SceneNodePluginsBody"
       },
       "SceneNodeSkillBody": {
         "properties": {
@@ -46870,8 +47290,7 @@
         "required": [
           "skill_id"
         ],
-        "title": "SceneNodeSkillBody",
-        "description": "节点级换技能：只改一个节点的 skill_id/skill，其余节点与字段原样保留。"
+        "title": "SceneNodeSkillBody"
       },
       "ScenePracticeRequest": {
         "properties": {
@@ -46897,8 +47316,7 @@
           }
         },
         "type": "object",
-        "title": "ScenePracticeRequest",
-        "description": "分享实践入参（Issue #6577，仅四项）。"
+        "title": "ScenePracticeRequest"
       },
       "SceneReactionRequest": {
         "properties": {
@@ -46911,8 +47329,7 @@
         "required": [
           "value"
         ],
-        "title": "SceneReactionRequest",
-        "description": "场景赞/踩入参（Issue #6577）：1=赞 / -1=踩 / 0=取消。"
+        "title": "SceneReactionRequest"
       },
       "SceneRecommendConfigBody": {
         "properties": {
@@ -46976,8 +47393,7 @@
           }
         },
         "type": "object",
-        "title": "SceneWishRequest",
-        "description": "市场留言入参（Issue #6577）。"
+        "title": "SceneWishRequest"
       },
       "SetDefaultSceneBody": {
         "properties": {
@@ -46988,8 +47404,7 @@
           }
         },
         "type": "object",
-        "title": "SetDefaultSceneBody",
-        "description": "scene_id 为空串 = 清空默认场景（回到智能推荐）。"
+        "title": "SetDefaultSceneBody"
       },
       "SetPasswordBody": {
         "properties": {
@@ -47255,8 +47670,7 @@
           }
         },
         "type": "object",
-        "title": "SreMergeExemptBody",
-        "description": "合入后 sre 关闭态豁免开关：``scene_id`` 非空写场景级，为空写仓库级。默认开启。"
+        "title": "SreMergeExemptBody"
       },
       "SubjectUpsert": {
         "properties": {
@@ -47601,8 +48015,7 @@
         "required": [
           "binding_ticket"
         ],
-        "title": "TransferBindBody",
-        "description": "绑定转移确认请求体。\n\naccess_token/refresh_token 可选：票据按设计不携带平台令牌（凭据不出库），\n因此正常的\"确认转移\"请求里它们是空的——此时服务端把新绑定落成\nstatus=4（已绑定、待重新授权）并在响应里回 needs_reauth，前端据此直接把\n用户送去再授权一次；不再产出\"status=1 但没有 token\"的僵尸绑定。"
+        "title": "TransferBindBody"
       },
       "TransferOwnerBody": {
         "properties": {
@@ -48182,8 +48595,7 @@
           }
         },
         "type": "object",
-        "title": "UsageBody",
-        "description": "LLM 用量上报。\n\n字段语义(设计文档 §3.2):一个任务可多轮、多模型 → 每次上报是一条记录,\n**追加**落 obs_llm_usage,不再覆盖 agent_tasks.usage_json(会话续接指针)。"
+        "title": "UsageBody"
       },
       "ValidationError": {
         "properties": {
@@ -48356,8 +48768,7 @@
           }
         },
         "type": "object",
-        "title": "_PrDispositionBody",
-        "description": "Issue #6789：处置登记请求体。reason 由 handler 校验必填，evidence 可选。"
+        "title": "_PrDispositionBody"
       },
       "_ProductionReleaseBody": {
         "properties": {
@@ -48956,8 +49367,7 @@
           }
         },
         "type": "object",
-        "title": "ConfigBody",
-        "description": "沙箱配置 body。"
+        "title": "ConfigBody"
       },
       "src__domains__mgmt__routes__sandbox_admin__WhitelistBody": {
         "properties": {
@@ -48995,8 +49405,7 @@
           "domain",
           "method"
         ],
-        "title": "WhitelistBody",
-        "description": "五维白名单规则 body。"
+        "title": "WhitelistBody"
       },
       "src__domains__mgmt__routes__takeover__ProgressBody": {
         "properties": {
@@ -49286,8 +49695,7 @@
           }
         },
         "type": "object",
-        "title": "DevBoxCredentialCreateResponse",
-        "description": "POST /api/devbox/credentials 响应（HTTP 200）。\n\n``templates_detected`` 是过渡期兼容字段——保留但标记\ndeprecated，固定返回 0（类型保持 int）（同步探活已改为 Worker validate_cred 异步校验，\n探测结果不再随签发同步返回），**2.4.0 移除**。新调用方读 ``job_id`` /\n``validation_status``。"
+        "title": "DevBoxCredentialCreateResponse"
       },
       "DevBoxRevalidateBody": {
         "properties": {
@@ -49303,8 +49711,7 @@
           }
         },
         "type": "object",
-        "title": "DevBoxRevalidateBody",
-        "description": "重校验入参（可选）：带 provider_id = admin 对指定 Provider 重校验。\n\ncredential_id 可覆盖 body 解析结果（诊断悬空引用时显式指定），缺省用\nProvider 已绑定的 runtime_credential_id。"
+        "title": "DevBoxRevalidateBody"
       }
     },
     "securitySchemes": {
@@ -49649,7 +50056,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 513,
+  "x-endpoint-count": 518,
   "x-groups": [
     "a2a",
     "agents",
@@ -49692,7 +50099,7 @@
     "track",
     "version"
   ],
-  "x-source-commit": "f55d3465033aee57c7955ec52fd8774b5c7f8f66",
+  "x-source-commit": "39a706a018ba4c254014c75b35d92c8f85370312",
   "x-generated-at": "2026-12-25T05:50:36.186894+00:00",
   "change_reason": "merge #4547 llm-broker admin/control/dataplane endpoints and node fingerprint fields with #7901 notify-prefs 5 operations",
   "updated_at": "2026-12-25T05:51:07.905676+00:00"
