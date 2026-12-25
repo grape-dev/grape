@@ -84,10 +84,13 @@ def normalize_repo_key(repo_key: Any) -> str:
         raise ValueError("repo_key 平台前缀无效")
     from src.kernel.repo_path import RepoPathError, validate_repo_path
     try:
-        validate_repo_path(bare)
+        normalized = validate_repo_path(bare)
     except RepoPathError as exc:
         raise ValueError(str(exc)) from exc
-    return rk
+    normalized_rk = f"{provider.lower()}:{normalized}"
+    if len(normalized_rk) > REPO_KEY_MAX_LEN:
+        raise ValueError(f"repo_key 过长（>{REPO_KEY_MAX_LEN}）")
+    return normalized_rk
 
 
 def _rows_for_pair(rows: list[dict] | None, repo_key: str = "") -> tuple[dict, dict]:

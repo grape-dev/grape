@@ -243,6 +243,7 @@ const PREF_FIELDS = PREF_FIELD_DEFS.map((f) => f.key)
 const prefData = ref(null)
 const prefLoading = ref(false)
 const prefSaving = ref(false)
+let prefLoadSeq = 0
 const globalPref = ref(emptyPrefForm())
 const repoOverrides = ref([])
 const newRepoKey = ref('')
@@ -286,12 +287,15 @@ function applyPrefData(d) {
 }
 function loadNotifyPrefs() {
   prefLoading.value = true
-  G.API.get('/im/notify-prefs')
+  const seq = ++prefLoadSeq
+  return G.API.get('/im/notify-prefs')
     .then((d) => {
+      if (seq !== prefLoadSeq) return
       applyPrefData(d)
       prefLoading.value = false
     })
     .catch(() => {
+      if (seq !== prefLoadSeq) return
       prefLoading.value = false
       G.app.showToast(t('settings.notify_pref.load_failed'), 'warning')
     })
@@ -314,7 +318,7 @@ function saveGlobalPrefs() {
     })
     .catch(() => {
       G.app.showToast(t('settings.notify_pref.save_failed'), 'warning')
-      loadNotifyPrefs()
+      return loadNotifyPrefs()
     })
     .then(() => {
       prefSaving.value = false
@@ -362,7 +366,7 @@ function addRepoOverride() {
     })
     .catch(() => {
       G.app.showToast(t('settings.notify_pref.save_failed'), 'warning')
-      loadNotifyPrefs()
+      return loadNotifyPrefs()
     })
     .then(() => {
       prefSaving.value = false
@@ -392,7 +396,7 @@ function saveRepoOverride(row) {
     })
     .catch(() => {
       G.app.showToast(t('settings.notify_pref.save_failed'), 'warning')
-      loadNotifyPrefs()
+      return loadNotifyPrefs()
     })
     .then(() => {
       prefSaving.value = false
@@ -413,7 +417,7 @@ function removeRepoOverride(repoKey) {
     })
     .catch(() => {
       G.app.showToast(t('settings.notify_pref.remove_failed'), 'warning')
-      loadNotifyPrefs()
+      return loadNotifyPrefs()
     })
     .then(() => {
       prefSaving.value = false

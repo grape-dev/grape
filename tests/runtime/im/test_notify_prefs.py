@@ -343,6 +343,20 @@ def test_repo_pref_rejects_invalid_repo_key(pref_db):
     assert IM.im_notify_prefs_get(user=_user(402))["master"] is None
 
 
+def test_repo_pref_normalizes_repo_key_variants(pref_db):
+    from src.domains.mgmt.routes import im as IM
+
+    for variant in ("gitcode:o/r/", "/o/r", "o/r/", "GitCode:o/r"):
+        view = IM.im_notify_pref_repo_put(variant, IM.NotifyPrefBody(master=False),
+                                          _Req(), user=_user(403))
+        assert view["repo_key"] == "gitcode:o/r"
+        assert _allow(403, "gitcode:o/r", "task")[0] is False
+
+    repos = IM.im_notify_prefs_get(user=_user(403))["repos"]
+    assert [r["repo_key"] for r in repos] == ["gitcode:o/r"]
+    assert IM.im_notify_pref_repo_get("o/r/", user=_user(403))["master"] is False
+
+
 def _load_migration_013():
     import importlib.util
     from pathlib import Path
