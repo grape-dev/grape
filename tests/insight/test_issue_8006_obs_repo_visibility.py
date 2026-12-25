@@ -16,7 +16,7 @@ def test_team_org_hosted_repo_visible_when_projection_fails(monkeypatch):
     from src.domains.mgmt import public as mgmt_public
 
     monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: False)
-    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: [])
+    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: [{"repo_key": "gitcode:grape-dev/other"}])
     monkeypatch.setattr(mgmt_public, "_filter_repos", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("projection failed")))
     monkeypatch.setattr(mgmt_public, "org_managed_repos", lambda uid, org="": [{"repo_key": HOSTED}])
 
@@ -57,7 +57,7 @@ def test_runtime_history_returns_200_for_hosted_repo_page_request(monkeypatch):
     from src.domains.runtime import public as rt_public
 
     monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: False)
-    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: [])
+    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: [{"repo_key": "gitcode:grape-dev/other"}])
     monkeypatch.setattr(mgmt_public, "_filter_repos", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("projection failed")))
     monkeypatch.setattr(mgmt_public, "org_managed_repos", lambda uid, org="": [{"repo_key": HOSTED}])
     monkeypatch.setattr(rt_public, "runtime_credentials_visible_rows", lambda **k: [])
@@ -101,3 +101,99 @@ def test_runtime_history_keeps_404_for_unauthorized_repo(monkeypatch):
             assert r.json()["detail"]["message"] == "repo not found"
     finally:
         app.dependency_overrides.pop(require_org_member, None)
+
+def test_personal_scope_lock_timeout_propagates(monkeypatch):
+    from src.domains.insight.observability import overview as ov
+    from src.domains.mgmt import public as mgmt_public
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
+
+    monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: (_ for _ in ()).throw(LockAcquireTimeout(5.0, 5.0)))
+
+    with pytest.raises(LockAcquireTimeout):
+        ov.visible_repo_keys(_team_user())
+
+
+def test_org_filter_join_lock_timeout_propagates(monkeypatch):
+    from src.domains.insight.observability import overview as ov
+    from src.domains.mgmt import public as mgmt_public
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
+
+    monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: False)
+    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: [{"repo_key": HOSTED}])
+    monkeypatch.setattr(mgmt_public, "_filter_repos", lambda *a, **k: (_ for _ in ()).throw(LockAcquireTimeout(5.0, 5.0)))
+
+    with pytest.raises(LockAcquireTimeout):
+        ov.visible_repo_keys(_team_user())
+
+
+def test_org_managed_fallback_lock_timeout_propagates(monkeypatch):
+    from src.domains.insight.observability import overview as ov
+    from src.domains.mgmt import public as mgmt_public
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
+
+    monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: False)
+    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: [])
+    monkeypatch.setattr(mgmt_public, "org_managed_repos", lambda *a, **k: (_ for _ in ()).throw(LockAcquireTimeout(5.0, 5.0)))
+
+    with pytest.raises(LockAcquireTimeout):
+        ov.visible_repo_keys(_team_user())
+
+
+def test_personal_owned_fallback_lock_timeout_propagates(monkeypatch):
+    from src.domains.insight.observability import overview as ov
+    from src.domains.mgmt import public as mgmt_public
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
+
+    monkeypatch.setattr(mgmt_public, "is_org_personal", lambda org: True)
+    monkeypatch.setattr(mgmt_public, "get_user_repos", lambda uid: [])
+    monkeypatch.setattr(mgmt_public, "org_managed_repos", lambda *a, **k: [])
+    monkeypatch.setattr(mgmt_public, "list_owned_managed_repos", lambda names: (_ for _ in ()).throw(LockAcquireTimeout(5.0, 5.0)))
+
+    with pytest.raises(LockAcquireTimeout):
+        ov.visible_repo_keys(_personal_user())
+
+
+def test_mgmt_visibility_lock_timeout_is_not_swallowed(monkeypatch):
+    from src.domains.mgmt import repo_visibility as rv
+    from src.domains.mgmt.routes import repos as repos_route
+    from src.domains.mgmt.user import db as user_db
+    from src.kernel import db_registry
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
+
+    def timeout(*args, **kwargs):
+        raise LockAcquireTimeout(5.0, 5.0)
+
+    monkeypatch.setattr(rv, "_mgmt_cursor", timeout)
+    for call in (
+        lambda: rv.member_org_ids("1"),
+        lambda: rv.org_managed_repos("1", "36"),
+        lambda: rv.repo_readable_by_membership("1", HOSTED),
+        lambda: rv.has_user_repo_relation("1", HOSTED),
+    ):
+        with pytest.raises(LockAcquireTimeout):
+            call()
+
+    monkeypatch.setattr(user_db, "get_user_repos", timeout)
+    with pytest.raises(LockAcquireTimeout):
+        rv.visible_repo_keys("1", "36")
+
+    monkeypatch.setattr(db_registry, "cursor_for", timeout)
+    with pytest.raises(LockAcquireTimeout):
+        repos_route._member_org_ids("1")
+
+
+def test_list_owned_managed_repos_lock_timeout_is_not_swallowed(monkeypatch):
+    from src.domains.mgmt.user import db as user_db
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
+
+    class _TimeoutLock:
+        def __enter__(self):
+            raise LockAcquireTimeout(5.0, 5.0)
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(user_db, "db_lock", _TimeoutLock())
+
+    with pytest.raises(LockAcquireTimeout):
+        user_db.list_owned_managed_repos(["obs8006"])
