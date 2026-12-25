@@ -4,6 +4,7 @@
     <div class="stabs sv__subtabs">
       <a :class="{ ac: curTab === 'gitcode' }" @click="curTab = 'gitcode'">{{ t('settings.host.title') }}</a>
       <a :class="{ ac: curTab === 'llm' }" @click="curTab = 'llm'">{{ t('settings.host.llm_tab') }}</a>
+      <a :class="{ ac: curTab === 'notify' }" @click="openNotifyTab">{{ t('settings.notify_pref.tab') }}</a>
     </div>
     <!-- llm 子页签 -->
     <div v-if="curTab === 'llm'" class="cd">
@@ -15,6 +16,67 @@
       </template>
       <template v-else>
         <LlmCredManager mode="repo" :repo-key="repoKey" />
+      </template>
+    </div>
+    <div v-if="curTab === 'notify'" class="cd sv__notify">
+      <div class="cd-h">
+        <h2>{{ t('settings.notify_pref.title') }}</h2>
+      </div>
+      <TinyLoadingTip v-if="prefLoading" :text="t('settings.common.loading')" />
+      <template v-else>
+        <div class="sv__pref-block">
+          <h3 class="sv__bot-title">{{ t('settings.notify_pref.scope_global') }}</h3>
+          <div v-for="f in PREF_FIELD_DEFS" :key="f.key" class="srow">
+            <label>{{ t(f.labelKey) }}</label>
+            <select
+              :disabled="prefSaving || (f.key !== 'master' && masterMuted)"
+              :class="{ 'sv__pref-mute': f.key !== 'master' && masterMuted }"
+              :value="triToSelect(globalPref[f.key])"
+              @change="onGlobalPrefChange(f.key, $event)"
+            >
+              <option value="">{{ t('settings.notify_pref.inherit') }}</option>
+              <option value="1">{{ t('settings.notify_pref.on') }}</option>
+              <option value="0">{{ t('settings.notify_pref.off') }}</option>
+            </select>
+            <span class="ts sv__pref-eff">{{ effectiveLabel(prefData && prefData.effective, f.key) }}</span>
+          </div>
+        </div>
+        <div class="sv__pref-block mt16">
+          <h3 class="sv__bot-title">{{ t('settings.notify_pref.repos_title') }}</h3>
+          <div class="srow">
+            <input
+              v-model="newRepoKey"
+              type="text"
+              :disabled="prefSaving"
+              :placeholder="t('settings.notify_pref.repo_placeholder')"
+            />
+            <button class="bt bt-p" :disabled="prefSaving" @click="addRepoOverride">
+              {{ t('settings.notify_pref.add_repo') }}
+            </button>
+          </div>
+          <p v-if="!repoOverrides.length" class="ts t2">{{ t('settings.notify_pref.empty_repos') }}</p>
+          <div v-for="row in repoOverrides" :key="row.repo_key" class="sv__pref-repo">
+            <div class="sv__pref-repo-head">
+              <strong>{{ row.repo_key }}</strong>
+              <button class="bt bt-r" :disabled="prefSaving" @click="removeRepoOverride(row.repo_key)">
+                {{ t('settings.notify_pref.remove') }}
+              </button>
+            </div>
+            <div v-for="f in PREF_FIELD_DEFS" :key="f.key" class="srow">
+              <label>{{ t(f.labelKey) }}</label>
+              <select
+                :disabled="prefSaving"
+                :value="triToSelect(row[f.key])"
+                @change="onRepoPrefChange(row, f.key, $event)"
+              >
+                <option value="">{{ t('settings.notify_pref.inherit') }}</option>
+                <option value="1">{{ t('settings.notify_pref.on') }}</option>
+                <option value="0">{{ t('settings.notify_pref.off') }}</option>
+              </select>
+              <span class="ts sv__pref-eff">{{ effectiveLabel(row.effective, f.key) }}</span>
+            </div>
+          </div>
+        </div>
       </template>
     </div>
     <div v-show="curTab === 'gitcode'" class="cd">
@@ -152,7 +214,7 @@ const G = globalThis
 const props = defineProps({ initialTab: { type: String, default: 'gitcode' } })
 const repo = ref(null)
 // B4：子 Tab（gitcode 默认；#settings/llm 深链由 app.js renderSettings('llm') 注入）
-const curTab = ref(props.initialTab === 'llm' ? 'llm' : 'gitcode')
+const curTab = ref(props.initialTab === 'llm' ? 'llm' : props.initialTab === 'notify' ? 'notify' : 'gitcode')
 const repoKey = computed(() => {
   const r = repo.value
   if (!r) return ''
@@ -166,6 +228,201 @@ const botToken = ref('')
 const saving = ref(false)
 const verifyOk = ref(null) // null=未验证 / true=通过 / false=失败
 const verifyNote = ref('')
+
+const PREF_FIELD_DEFS = [
+  { key: 'master', labelKey: 'settings.notify_pref.master' },
+  { key: 'kind_task', labelKey: 'settings.notify_pref.kind_task' },
+  { key: 'kind_awaiting', labelKey: 'settings.notify_pref.kind_awaiting' },
+  { key: 'kind_pending_review', labelKey: 'settings.notify_pref.kind_pending_review' },
+  { key: 'kind_done', labelKey: 'settings.notify_pref.kind_done' },
+  { key: 'kind_error', labelKey: 'settings.notify_pref.kind_error' },
+  { key: 'kind_handoff_alert', labelKey: 'settings.notify_pref.kind_handoff_alert' },
+  { key: 'kind_pipeline_failed', labelKey: 'settings.notify_pref.kind_pipeline_failed' },
+]
+const PREF_FIELDS = PREF_FIELD_DEFS.map((f) => f.key)
+const prefData = ref(null)
+const prefLoading = ref(false)
+const prefSaving = ref(false)
+let prefLoadSeq = 0
+const globalPref = ref(emptyPrefForm())
+const repoOverrides = ref([])
+const newRepoKey = ref('')
+
+function emptyPrefForm() {
+  const out = {}
+  PREF_FIELDS.forEach((k) => {
+    out[k] = null
+  })
+  return out
+}
+function pickPrefFields(src) {
+  const out = {}
+  PREF_FIELDS.forEach((k) => {
+    out[k] = src && src[k] !== undefined ? src[k] : null
+  })
+  return out
+}
+function triToSelect(v) {
+  if (v === null || v === undefined) return ''
+  return v ? '1' : '0'
+}
+// 总开关静音时细类不可操作（置灰禁用）——防止「改了细类却不见效」的疑问（2026-12-25 用户拍板）
+const masterMuted = computed(() => globalPref.value.master === false)
+function selectToTri(v) {
+  if (v === '') return null
+  return v === '1'
+}
+function effectiveLabel(effective, field) {
+  const v = effective && effective[field] !== undefined ? effective[field] : true
+  return v ? t('settings.notify_pref.effective_on') : t('settings.notify_pref.effective_off')
+}
+function applyPrefData(d) {
+  prefData.value = d
+  globalPref.value = pickPrefFields(d)
+  repoOverrides.value = ((d && d.repos) || []).map((r) => ({
+    repo_key: r.repo_key,
+    ...pickPrefFields(r),
+    effective: (r && r.effective) || {},
+  }))
+}
+function loadNotifyPrefs() {
+  prefLoading.value = true
+  const seq = ++prefLoadSeq
+  return G.API.get('/im/notify-prefs')
+    .then((d) => {
+      if (seq !== prefLoadSeq) return
+      applyPrefData(d)
+      prefLoading.value = false
+    })
+    .catch(() => {
+      if (seq !== prefLoadSeq) return
+      prefLoading.value = false
+      G.app.showToast(t('settings.notify_pref.load_failed'), 'warning')
+    })
+}
+function openNotifyTab() {
+  curTab.value = 'notify'
+  if (!prefData.value && !prefLoading.value) loadNotifyPrefs()
+}
+function saveGlobalPrefs() {
+  if (prefSaving.value) return
+  prefSaving.value = true
+  const body = {}
+  PREF_FIELDS.forEach((k) => {
+    body[k] = globalPref.value[k]
+  })
+  G.API.put('/im/notify-prefs', body)
+    .then((d) => {
+      applyPrefData(d)
+      G.app.showToast(t('settings.notify_pref.saved'))
+    })
+    .catch(() => {
+      G.app.showToast(t('settings.notify_pref.save_failed'), 'warning')
+      return loadNotifyPrefs()
+    })
+    .then(() => {
+      prefSaving.value = false
+    })
+}
+// 2026-12-25 用户拍板：切换即生效（免保存按钮）——每次下拉变更立即 PUT 全量字段，
+// 后端响应带 effective 同步刷新；失败回显 + 重载，防止 UI 与库内不一致。
+function onGlobalPrefChange(field, ev) {
+  globalPref.value[field] = selectToTri(ev && ev.target ? ev.target.value : '')
+  saveGlobalPrefs()
+}
+function bareRepoKey(value) {
+  const s = String(value || '').trim()
+  const i = s.indexOf(':')
+  return i >= 0 ? s.slice(i + 1) : s
+}
+function addRepoOverride() {
+  if (prefSaving.value) return
+  const rk = String(newRepoKey.value || '').trim()
+  if (!rk) {
+    G.app.showToast(t('settings.notify_pref.repo_invalid'), 'warning')
+    return
+  }
+  const target = bareRepoKey(rk).toLowerCase()
+  const existing = repoOverrides.value.find(
+    (r) => bareRepoKey(r.repo_key).toLowerCase() === target
+  )
+  if (existing) {
+    newRepoKey.value = ''
+    G.app.showToast(t('settings.notify_pref.repo_exists'), 'warning')
+    return
+  }
+  prefSaving.value = true
+  G.API.put('/im/notify-prefs/repos/' + encodeURIComponent(rk), emptyPrefForm())
+    .then((d) => {
+      newRepoKey.value = ''
+      const rowKey = (d && d.repo_key) || rk
+      const row = {
+        repo_key: rowKey,
+        ...pickPrefFields(d),
+        effective: (d && d.effective) || {},
+      }
+      repoOverrides.value = repoOverrides.value.concat([row])
+      G.app.showToast(t('settings.notify_pref.saved'))
+    })
+    .catch(() => {
+      G.app.showToast(t('settings.notify_pref.save_failed'), 'warning')
+      return loadNotifyPrefs()
+    })
+    .then(() => {
+      prefSaving.value = false
+    })
+}
+function saveRepoOverride(row) {
+  if (prefSaving.value) return
+  prefSaving.value = true
+  const body = {}
+  PREF_FIELDS.forEach((k) => {
+    body[k] = row[k]
+  })
+  G.API.put('/im/notify-prefs/repos/' + encodeURIComponent(row.repo_key), body)
+    .then((d) => {
+      const rowKey = (d && d.repo_key) || row.repo_key
+      const idx = repoOverrides.value.findIndex((r) => r.repo_key === rowKey)
+      if (idx >= 0) {
+        const next = repoOverrides.value.slice()
+        next[idx] = {
+          repo_key: rowKey,
+          ...pickPrefFields(d),
+          effective: (d && d.effective) || {},
+        }
+        repoOverrides.value = next
+      }
+      G.app.showToast(t('settings.notify_pref.saved'))
+    })
+    .catch(() => {
+      G.app.showToast(t('settings.notify_pref.save_failed'), 'warning')
+      return loadNotifyPrefs()
+    })
+    .then(() => {
+      prefSaving.value = false
+    })
+}
+// 2026-12-25 用户拍板：仓库覆盖行同样切换即生效（免保存按钮）。
+function onRepoPrefChange(row, field, ev) {
+  row[field] = selectToTri(ev && ev.target ? ev.target.value : '')
+  saveRepoOverride(row)
+}
+function removeRepoOverride(repoKey) {
+  if (prefSaving.value) return
+  prefSaving.value = true
+  G.API.del('/im/notify-prefs/repos/' + encodeURIComponent(repoKey))
+    .then(() => {
+      repoOverrides.value = repoOverrides.value.filter((r) => r.repo_key !== repoKey)
+      G.app.showToast(t('settings.notify_pref.saved'))
+    })
+    .catch(() => {
+      G.app.showToast(t('settings.notify_pref.remove_failed'), 'warning')
+      return loadNotifyPrefs()
+    })
+    .then(() => {
+      prefSaving.value = false
+    })
+}
 
 function t(key, params) {
   return G.I18N.t(key, params)
@@ -615,6 +872,7 @@ onMounted(() => {
   } catch (e) {
     repo.value = null
   }
+  if (curTab.value === 'notify') loadNotifyPrefs()
   const r = repo.value
   if (!r) return // no current repo → select_repo_first hint (legacy behavior)
   loadMigrateOrgs() // Issue #543：目标组织下拉数据
@@ -726,5 +984,29 @@ onMounted(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+.sv__pref-block {
+  margin-top: 4px;
+}
+.sv__pref-repo {
+  border: 1px solid var(--chip-bg);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-top: 10px;
+}
+.sv__pref-repo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.sv__pref-eff {
+  white-space: nowrap;
+}
+/* 总开关静音时细类置灰（2026-12-25 用户拍板） */
+select.sv__pref-mute {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 </style>

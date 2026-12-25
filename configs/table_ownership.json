@@ -76,6 +76,7 @@
     "grape_t_channel_installation": "mgmt",
     "grape_t_channel_lease": "mgmt",
     "grape_t_channel_outbound_card": "mgmt",
+    "grape_t_notify_pref": "mgmt",
     "grape_t_channel_repo_link": "mgmt",
     "grape_t_channel_sender_identity": "mgmt",
     "grape_t_credential_reveal_log": "mgmt",
