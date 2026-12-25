@@ -3239,7 +3239,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         detail: { repoKey: _rk, fullName: _val }
       }));
     } catch (e) { /* 老浏览器无 CustomEvent：提示晚一次刷新，不影响切换 */ }
-    nav('dash');
+    nav('chat');
   }
 
   // 点击 Grape Logo → 返回仓库选择页（与解除托管后跳转的页面完全一致：全屏卡片页）

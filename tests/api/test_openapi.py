@@ -139,6 +139,7 @@ EXPECTED_PUBLIC = {
     "settings_sandbox_template_check": ("post", "/api/settings/sandbox-templates/{tpl_id}/check"),
     "settings_sandbox_template_create": ("post", "/api/settings/sandbox-templates"),
     "settings_sandbox_template_delete": ("delete", "/api/settings/sandbox-templates/{tpl_id}"),
+    "settings_sandbox_template_probe": ("post", "/api/settings/sandbox-templates/{tpl_id}/probe"),
     "settings_sandbox_template_toggle": ("put", "/api/settings/sandbox-templates/{tpl_id}/toggle"),
     "settings_sandbox_template_update": ("put", "/api/settings/sandbox-templates/{tpl_id}"),
     "settings_unbind_engine": ("delete", "/api/settings/sandbox-templates/{tpl_id}/bind-engine/{engine_type}"),

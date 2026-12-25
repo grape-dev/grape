@@ -1964,6 +1964,11 @@ def _classify_poll_timeout(c, exec_id: int, task_id, status: str,
         if _probe_row:
             _tag = (_probe_row[0] or _probe_row[1] or "").strip()
             _repo = _probe_row[2] or ""
+            # Issue #6147 回归（PR 3112 followup）：user_id 可能是 UUID 字符串（D105），
+            # 裸 int() 抛 ValueError 会被下方 queue_starve 探测的整段 except 吞成
+            # warning，导致归因提前中断、_stuck_task_id 保持 None。与 queue_starve
+            # 已修口径一致：直接把原始串传给 probe_claim_candidates（其内部
+            # norm_uid 归一并经 has_user_id 拒空，UUID 原样保留供 scope=user 匹配）。
             _uid = _probe_row[3] or 0
             _created2 = _parse_iso_aware(_probe_row[4])
             if _created2:
@@ -2787,8 +2792,6 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
                                  issue_id: str, skill: str = "", skill_id: int = 0,
                                  skill_files: str = "", cwd: str = "",
                                  env_extra: str = "", exec_mode: str = "") -> dict:
-    import json as _json
-
     out = {"status": "skipped", "cwd": cwd or "", "detail": "", "missing": []}
     try:
         from src.domains.runtime.engine import repogit
@@ -2891,11 +2894,10 @@ delivery_info=_delivery_info if _delivery_ctx else None,
             if _skill_origin:
                 evt["_skill_origin"] = _skill_origin
             try:
-                _sf = _json.loads(skill_files or "{}")
-                for _sn, _files in (_sf or {}).items():
-                    if isinstance(_files, dict) and "__obs_key__" in _files:
-                        evt["_skill_obs_key"] = _files["__obs_key__"]
-                        break
+                from src.domains.runtime.engine.agent import _select_obs_ref_key
+                _okey = _select_obs_ref_key(skill_files, skill)
+                if _okey:
+                    evt["_skill_obs_key"] = _okey
             except Exception:
                 pass
             try:

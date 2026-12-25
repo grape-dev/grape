@@ -14461,6 +14461,77 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/settings/sandbox-templates/{tpl_id}/probe": {
+      "post": {
+        "tags": [
+          "settings",
+          "settings"
+        ],
+        "summary": "Queue an owner probe job for a sandbox template",
+        "operationId": "settings_sandbox_template_probe",
+        "parameters": [
+          {
+            "name": "tpl_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Tpl Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/settings/sandbox-providers/{provider_id}/scan-templates": {
       "post": {
         "tags": [
@@ -49423,6 +49494,7 @@
       "/api/settings/llm-credentials/{cred_id}/toggle",
       "/api/settings/runtime-credentials/{cid}/max-concurrent",
       "/api/settings/runtime-credentials/{cid}/repos",
+      "/api/settings/sandbox-templates/{tpl_id}/probe",
       "/api/skills/by-id/{skill_id}/copy-to-repo",
       "/api/tasks/commit-binding",
       "/api/tasks/preflight",
@@ -49649,7 +49721,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 513,
+  "x-endpoint-count": 514,
   "x-groups": [
     "a2a",
     "agents",
@@ -49692,8 +49764,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "f55d3465033aee57c7955ec52fd8774b5c7f8f66",
-  "x-generated-at": "2026-12-25T05:50:36.186894+00:00",
-  "change_reason": "merge #4547 llm-broker admin/control/dataplane endpoints and node fingerprint fields with #7901 notify-prefs 5 operations",
-  "updated_at": "2026-12-25T05:51:07.905676+00:00"
+  "x-source-commit": "035c1ddbe6cc1c3f4d729ae396c7404718554b04",
+  "x-generated-at": "2026-12-25T08:39:30.792834+00:00",
+  "change_reason": "sync latest dev into #7991 branch",
+  "updated_at": "2026-12-25T08:39:52.943482+00:00"
 }

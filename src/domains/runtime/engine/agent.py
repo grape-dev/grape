@@ -2910,6 +2910,16 @@ def _kill_stale_engine(task: dict, backend: str = "opencode",
         log.info(f"_kill_stale_engine({backend}): no matching process found for cwd={cwd}")
 
 
+def _select_obs_ref_key(skill_files, skill: str) -> str:
+    """引用单写格式按绑定技能名取 ``__obs_key__``（与 local_claimer 同源判定）。
+
+    多技能载荷下不能取首个键：那会拉到非绑定技能的包，随后校验失败并被归为
+    可重派（Issue #7463）。
+    """
+    from src.domains.runtime.engine.local_claimer import _obs_key_from_skill_files
+    return _obs_key_from_skill_files(skill_files, skill)
+
+
 def _fetch_skill_zip_by_key(obs_key: str, task_id: str = "") -> bytes | None:
     timeout = float(os.environ.get("RUNTIME_OBS_FETCH_TIMEOUT", "10"))
     server = os.environ.get("RUNTIME_SERVER_URL", "http://localhost:3000")
@@ -3488,11 +3498,11 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         else:
             from src.domains.runtime.engine.skill_materialize import materialize_skill_files_atomic
             skill_files = json.loads(task.get("skill_files") or "{}")
-            _ref_key = ""
-            for _sn, files in skill_files.items():
-                if isinstance(files, dict) and "__obs_key__" in files:
-                    _ref_key = str(files["__obs_key__"])
-                    break
+            # Issue #463 P2 扩展（2026-10-27）：引用单写格式 {"<skill>": {"__obs_key__": ...}}
+            # —— 内容不内联 DB，按对象键现拉原始 zip（含二进制，优于文本物化）。
+            # 老 worker 不识别此标记时（物化出一个 __obs_key__ 文件，无害），实际任务
+            # 仍走 skill_obs_url 直连 / 服务端代拉，本分支只在 ①② 都失败时到达。
+            _ref_key = _select_obs_ref_key(skill_files, task.get("skill") or "")
             if _ref_key:
                 raw = _fetch_skill_zip_by_key(_ref_key, task_id=task.get("id", ""))
                 if raw:
@@ -3699,18 +3709,11 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
 def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
                         engine_name: str = "") -> dict:
     from src.domains.runtime.engine.skill_materialize import (
-        build_repull_fetch, repull_registered_skill, split_obs_reference)
+        build_repull_fetch, repull_registered_skill)
     _name = (task.get("skill") or "").strip()
     _obs_url = str(task.get("skill_obs_url") or "")
-    _obs_key = ""
-    try:
-        for _sn, _f in (json.loads(task.get("skill_files") or "{}") or {}).items():
-            _body, _key = split_obs_reference(_f)
-            if _key:
-                _obs_key = _key
-                break
-    except Exception as _fe:
-        log.warning(f"[skill] task {tid}: skill_files parse failed: {_fe}")
+    # 与物化路径同一取键判据：多技能载荷只认绑定技能名，不取首个键（Issue #7463）。
+    _obs_key = _select_obs_ref_key(task.get("skill_files"), _name)
     _task_id = str(task.get("id") or tid or "")
     _path = str(task.get("skill_path") or "")
     if _path and os.path.isfile(_path):
@@ -3731,7 +3734,7 @@ def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
         from src.domains.runtime.engine.transient_retry import _append_task_error
         _append_task_error(_task_id, {
             "error_code": "SKILL_REPULL",
-            "ts": _datetime.datetime.utcnow().isoformat(),
+            "ts": _datetime.datetime.now(_datetime.timezone.utc).isoformat(),
             "skill": _name,
             "skill_id": int(_out.get("skill_id") or 0),
             "scope": _out.get("scope") or "",
@@ -6311,6 +6314,30 @@ def _ensure_policy_manager_or_exit():
         raise SystemExit(1)
 
 
+def _start_jq_check(log_sink=None):
+    """Issue #6422：运行时 jq 可用性自检，返回探活线程。
+
+    - 技能链路普遍以 `jq -r` 取字段；运行时镜像可能是仅 `exit 3` 的占位桩，
+      非零退出未上报 → 链路静默取空（PR_HEAD 为空 → fetch invalid refspec）。
+    - 实测 `jq --version` + 一次最小取值，不可用时打印显式告警（含退出码与修复建议）。
+    - 探活起子进程，走 daemon 线程不占启动关键路径；warn-only，不阻断 worker 启动。
+    """
+    say = log_sink or (lambda m: log.warning(m))
+
+    def _run():
+        try:
+            from src.domains.runtime.engine.jq_guard import check as _jq_check
+            out = _jq_check(log=say)
+            if out.get("status") == "ok":
+                log.info(f"jq runtime check ok: {out.get('version')}")
+        except Exception as e:  # 任何异常都不得影响 worker 启动
+            log.warning(f"jq runtime check failed (non-blocking): {e}")
+
+    t = _threading.Thread(target=_run, name="jq-runtime-check", daemon=True)
+    t.start()
+    return t
+
+
 def main():
     if sys.platform == "win32":
         try:
@@ -6363,6 +6390,9 @@ def main():
     except Exception:
         pass
     _start_cli_env_check(log_sink=lambda m: log.warning(m))
+    # Issue #6422：运行时 jq 可用性自检——镜像内 jq 为 exit-3 占位桩时技能链路
+    # `jq -r` 静默取空；启动期实测并在不可用时显式告警（warn-only，不阻断启动）。
+    _start_jq_check(log_sink=lambda m: log.warning(m))
     _start_cli_version_check()
 
     try:

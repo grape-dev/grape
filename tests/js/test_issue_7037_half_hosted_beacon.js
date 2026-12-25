@@ -232,7 +232,7 @@ check('工作区顶部提示复用 settings.host.half_hosted_hint 与同一跳�
 
 check('写仓前兜底 409 REPO_CREDENTIAL_INCOMPLETE 已落地', function () {
   assert.ok(/REPO_CREDENTIAL_INCOMPLETE/.test(GUARD), '守卫模块应有错误码');
-  assert.ok(/WRITE_REPO_AGENTS = frozenset\(\{"coding", "sre"\}\)/.test(GUARD),
+  assert.ok(/REPO_WRITERS/.test(GUARD) && /def is_write_repo_agent/.test(GUARD),
     '只拦写仓 Agent，只读分析不拦');
   assert.ok(/require_repo_credentials_complete/.test(PIPE), '流水线派发接入守卫');
   assert.ok(/require_repo_creds/.test(WEBHOOK), 'A2A 派发接入守卫');

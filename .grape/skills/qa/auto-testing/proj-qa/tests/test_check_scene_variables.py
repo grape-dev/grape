@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Tests for scripts/check_scene_variables.py (platform variable gate)."""
 import os
 import sys
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
-import check_scene_variables as cv
+import check_scene_variables as cv  # noqa: E402
 
 
 def stub(fields=None, exit_code=0):

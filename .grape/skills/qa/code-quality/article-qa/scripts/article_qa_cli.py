@@ -1,4 +1,19 @@
 #!/usr/bin/env python3
+"""article-qa CLI：文章归档 + QA 段 done（只建 PR，不合入）。
+
+Issue #13445：
+  - `done --stage qa` 只执行 `pulls list` / `pulls create`，删除自动 `pulls merge`；
+  - `git_archive` 在源与目标为同一文件（realpath/同 inode）时幂等跳过，
+    修复 `.grape/article` 作 workdir 时的 shutil.SameFileError。
+
+用法：
+    python3 article_qa_cli.py archive --workdir .grape/article --repo-root .
+    python3 article_qa_cli.py done --stage qa --workdir .grape/article \
+      --repo-root . --branch feat/article-x --base weekly-11-zhn \
+      --title "docs(article): x" --dry-run --json-out
+
+退出码：0 成功；1 业务失败；2 输入/环境错误。
+"""
 
 from __future__ import annotations
 
@@ -18,6 +33,11 @@ DEFAULT_ARCHIVE_DIR = os.path.join(".grape", "article")
 
 
 class Diagnostics:
+    """进程内诊断缓冲：异常回退分支必须留痕，禁止静默吞掉异常。
+
+    每次命中回退路径都写入一条结构化记录，并随 ArchiveResult 返回，
+    同时由 CLI 输出到 stderr，保证「异常被捕获」这件事本身可断言、可观测。
+    """
 
     def __init__(self):
         self._entries = []
@@ -68,22 +88,26 @@ def _norm(path):
 
 
 def _same_file(src, dst):
+    """源/目标是否指向同一文件或目录；realpath 或同 inode 任一命中即为真。"""
     try:
         if not (os.path.exists(src) and os.path.exists(dst)):
             return False
     except OSError as exc:
+        # 存在性探针失败（权限/挂载等）：留痕后继续走 realpath/inode 兜底比较。
         DIAGNOSTICS.record("same_file.exists_probe_failed", exc,
                            src=src, dst=dst, fallback="realpath")
     try:
         if os.path.samefile(src, dst):
             return True
     except (OSError, ValueError) as exc:
+        # 同 inode 探针不可用：留痕后由 realpath 比较兜底，语义不变。
         DIAGNOSTICS.record("same_file.samefile_probe_failed", exc,
                            src=src, dst=dst, fallback="realpath")
     return _norm(src) == _norm(dst)
 
 
 def _same_content(src, dst):
+    """目标已存在且内容一致时视为已归档，保证重复执行幂等。"""
     if not (os.path.isfile(src) and os.path.isfile(dst)):
         return False
     try:
@@ -91,6 +115,7 @@ def _same_content(src, dst):
             return False
         return filecmp.cmp(src, dst, shallow=False)
     except OSError as exc:
+        # 内容比对失败（读错误/竞态）：留痕并按「内容不一致」处理，走正常复制。
         DIAGNOSTICS.record("same_content.compare_failed", exc,
                            src=src, dst=dst, fallback="copy")
         return False
@@ -102,12 +127,14 @@ def _is_within(child, parent):
     try:
         return os.path.commonpath([child_n, parent_n]) == parent_n
     except ValueError as exc:
+        # 混合盘符/相对路径等无法比较：留痕并保守判定「不在内部」。
         DIAGNOSTICS.record("is_within.commonpath_failed", exc,
                            child=child_n, parent=parent_n, fallback="not_within")
         return False
 
 
 def git_archive(src, dst):
+    """把 src 归档到 dst；同路径/同 inode 幂等跳过，返回 ArchiveResult。"""
     start = DIAGNOSTICS.size()
 
     src = os.path.abspath(src)
@@ -193,6 +220,7 @@ def _parse_json_output(text):
 
 
 def build_done_plan(repo_owner, repo_name, branch, base, title, issue_number=None, body=None):
+    """返回 done --stage qa 的命令计划：只有列表与创建，绝无合并。"""
     payload = {
         "title": title,
         "head": branch,
@@ -238,6 +266,7 @@ def _open_pr_payload(list_output):
 
 
 def _has_more(data):
+    """判断列表结果是否还有下一页（has_more / _pagination / next）。"""
     if not isinstance(data, dict):
         return False
     if data.get("has_more") is True:
@@ -253,6 +282,7 @@ def _has_more(data):
 
 
 def _list_all_open_prs(runner, base_cmd, max_pages=100):
+    """按 has_more 翻页拉全量 open PR，避免 >per_page 时查重漏判。"""
     pulls = []
     page = 1
     while page <= max_pages:
@@ -334,6 +364,7 @@ def run_done(stage, workdir, repo_root, archive_dir=None, branch=None, base=None
 
 
 def _emit_diagnostics(entries):
+    """把异常回退留痕输出到 stderr，保证运行时同样可观测。"""
     for entry in entries or []:
         event = entry.get("event", "diagnostic")
         exc = entry.get("exception")

@@ -276,6 +276,15 @@ def _expand_templates(templates: list[dict]) -> list[dict]:
             _scope = "global"
         if not _platform or _platform == "disabled":
             continue
+        # 平台扫描已标记缺失/失败的模板不再展开；调用方若带统一模型派生字段，
+        # 以同一可用性口径兜底（旧 Worker 列表缺这些字段时仍按 source_status 过滤）。
+        if str(t.get("source_status") or "").strip().lower() in ("missing", "failed"):
+            continue
+        if t.get("available_for_task") is False:
+            continue
+        _eff_status = str(t.get("effective_status") or "").strip().lower()
+        if _eff_status and _eff_status != "published":
+            continue
         engines_raw = t.get("engines", "[]")
         try:
             _engines = json.loads(engines_raw) if isinstance(engines_raw, str) else (engines_raw or [])
@@ -3126,22 +3135,6 @@ def main():
                         template_engines=_tpl_engines,
                     )
                     if _rep and _rep.get("status", "ok") == "ok":
-                        if _auto_probe and _rep.get("auto_probe") and not _tpl_engines:
-                            try:
-                                _tpl_engines, _auto_failed = await _probe_templates_engines(
-                                    _adapter, _pcfg, _tpl_list, device)
-                                _failed += _auto_failed
-                                if _tpl_engines:
-                                    await client.sandbox_provider_report(
-                                        platform=_pcfg.get("platform", ""),
-                                        device_name=device,
-                                        templates=[],
-                                        template_engines=_tpl_engines,
-                                    )
-                                    log.info(f"user provisioning probe reported: "
-                                             f"engines={len(_tpl_engines)}")
-                            except Exception as _upe:
-                                log.warning(f"user provisioning probe failed: {_upe}")
                         log.info(f"sandbox provider reported: provider_id={_rep.get('provider_id', '')} "
                                  f"templates={_rep.get('templates_upserted', 0)} "
                                  f"engines_detected={_rep.get('engines_detected', 0)}")

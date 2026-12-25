@@ -2222,11 +2222,12 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     except ValueError:
         pass
 
+    from src.kernel.repo_key import account_from_repo_key, from_repo_key
     repo_key = evt.get("repo_key", "") or ""
-    repository = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
+    repository = from_repo_key(repo_key)
     actor = evt.get("actor") or ""
     if not actor:
-        actor = repository.split("/", 1)[0]
+        actor = account_from_repo_key(repo_key) or repository
     _redo_user = dict(user or {})
     _redo_user["auth_type"] = "jwt"
     from src.domains.runtime.routes.webhook import a2a_endpoint, A2AHandoffBody
