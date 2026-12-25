@@ -6,6 +6,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 _ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -123,6 +125,15 @@ def test_dependency_manifests_and_makefile_align():
     assert not ({"pymysql", "dbutils", "lark-oapi"} & local_names)
     assert {"sqlalchemy", "openpyxl", "jsonschema", "click", "cubesandbox"} <= local_names
 
+    req_specs = _requirement_specs(_ROOT / "requirements.txt")
+    req_names = {
+        re.split(r"[\[<>=!~; ]", spec, maxsplit=1)[0].lower().replace("_", "-") for spec in req_specs
+    }
+    core_names = {
+        re.split(r"[\[<>=!~; ]", spec, maxsplit=1)[0].lower().replace("_", "-") for spec in project["dependencies"]
+    }
+    assert core_names <= req_names
+
     makefile = (_ROOT / "Makefile").read_text(encoding="utf-8")
     install_all = re.search(r"^install-all:.*$", makefile, re.M)
     assert install_all and "dev" not in install_all.group(0)
@@ -136,5 +147,5 @@ def test_dependency_manifests_and_makefile_align():
 
 
 def _load_pyproject() -> dict:
-    tomllib = __import__("tomllib")
+    tomllib = pytest.importorskip("tomllib")
     return tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))

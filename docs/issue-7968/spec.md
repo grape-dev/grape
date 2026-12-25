@@ -8,6 +8,7 @@ Target Branch: dev-liufei
 ## Scope (In)
 - `pyproject.toml` 核心依赖与 `[otel]` extra 对齐 `requirements*.txt`：核心补 `openpyxl>=3.1`，对齐 `httpx>=0.27`、`SQLAlchemy>=2.0` 与 OpenTelemetry 版本上下限；`[worker]` 保持既有安装链声明并与 `requirements-worker.txt` 超集核对。
 - `requirements-local.txt` 注释与内容一致：移除与「不含 OBS/MySQL/飞书」冲突的 `pymysql` / `DBUtils` / `lark-oapi`，补齐核心依赖 `click` / `cubesandbox` / `jsonschema`。
+- `requirements.txt` 作为生产完整清单包含 `pyproject.toml` 全部核心依赖（已补 `click>=8.0` / `cubesandbox>=0.7`），并由回归测试锁定核心依赖名集合为其子集。
 - `Makefile` 的 `install-all` 帮助说明、`.PHONY` 与实际行为一致。
 - `src/kernel/mysql_compat.py` 与 `src/kernel/featured_order.py` 的 `pymysql` 改为建连时惰性导入，缺失时给出清晰安装提示。
 - 回归测试覆盖纯 SQLite 导入、缺失 `pymysql` 的 MySQL 提示、依赖清单与 Makefile 一致性。
@@ -24,11 +25,11 @@ Target Branch: dev-liufei
 - 保留 worker 安装链现有依赖集不变，`requirements-worker.txt` 仍作为离线超集（已含 `openpyxl` / otel）与 `pyproject [worker]` 核对。
 
 ## Acceptance Criteria
-- [ ] `pyproject.toml` 核心依赖及 `[worker]`/`[otel]` extra 与 `requirements*.txt` 对齐（含 `openpyxl>=3.1`），Docker 镜像安装链可带出 `openpyxl`
-- [ ] `requirements-local.txt` 注释与实际内容一致，`Makefile` 的 `install-all` 说明/`.PHONY`/行为一致
-- [ ] 未安装 `pymysql` 的纯 SQLite 环境下导入 `get_db_backend` 不抛 `ModuleNotFoundError`
-- [ ] 缺失 `pymysql` 且实际使用 MySQL 后端时报错信息包含明确安装提示
-- [ ] 现有测试通过，新增回归测试覆盖上述场景
+- [x] `pyproject.toml` 核心依赖及 `[worker]`/`[otel]` extra 与 `requirements*.txt` 对齐（含 `openpyxl>=3.1`），Docker 镜像安装链可带出 `openpyxl`
+- [x] `requirements-local.txt` 注释与实际内容一致，`Makefile` 的 `install-all` 说明/`.PHONY`/行为一致
+- [x] 未安装 `pymysql` 的纯 SQLite 环境下导入 `get_db_backend` 不抛 `ModuleNotFoundError`
+- [x] 缺失 `pymysql` 且实际使用 MySQL 后端时报错信息包含明确安装提示
+- [x] 现有测试通过，新增回归测试覆盖上述场景
 
 ## Risks & Mitigations
 - 依赖清单变更影响离线 worker 打包 → `requirements-worker.txt` 超集核对无缺失，未改动 worker 安装脚本与五处一致性守卫。

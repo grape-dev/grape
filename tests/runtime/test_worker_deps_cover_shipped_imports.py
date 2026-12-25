@@ -6,7 +6,7 @@ aiohttp/bcrypt/click/httpx → 按文档装 worker，一 import 就 ModuleNotFou
 
 钉两层：
 1. worker 启动/执行链上模块的**模块级**第三方 import 必须在依赖清单里；
-2. mysql_compat 的两处具体依赖：模块级 pymysql、懒加载 DBUtils（MySQL 连接池）。
+2. mysql_compat 的两处具体依赖：惰性导入 pymysql（不得模块级 import）、懒加载 DBUtils（MySQL 连接池）。
 
 注：MANIFEST 里 `src/agent/`、`src/domains/` 等还有若干模块级第三方 import（PIL / rapidocr /
 prometheus-client / fastapi 等），不在 worker 启动链上，属独立依赖面，不在本 issue 范围。
@@ -94,9 +94,32 @@ def test_worker_hot_path_imports_are_declared():
     )
 
 
+def _top_level_imports(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            names.update(a.name.split(".")[0] for a in stmt.names)
+        elif isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module:
+            names.add(stmt.module.split(".")[0])
+    return names
+
+
 def test_pymysql_declared_for_mysql_compat():
-    text = (ROOT / "src/kernel/mysql_compat.py").read_text(encoding="utf-8", errors="replace")
-    assert re.search(r"^import pymysql\b", text, re.M), "mysql_compat 仍是模块级 import pymysql（回归断言）"
+    path = ROOT / "src/kernel/mysql_compat.py"
+    tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    assert "pymysql" not in _top_level_imports(tree), "mysql_compat 不得在模块级 import pymysql（惰性导入契约）"
+    require_fn = next(
+        (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_require_pymysql"),
+        None,
+    )
+    assert require_fn is not None, "mysql_compat 需保留 _require_pymysql 惰性导入入口"
+    lazy_names = {
+        a.name.split(".")[0]
+        for node in ast.walk(require_fn)
+        if isinstance(node, ast.Import)
+        for a in node.names
+    }
+    assert "pymysql" in lazy_names, "_require_pymysql 需在函数内按需 import pymysql"
     assert "pymysql" in _declared_dists(), "requirements-worker.txt 必须声明 pymysql"
 
 
