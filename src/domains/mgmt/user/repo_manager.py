@@ -956,7 +956,7 @@ def _org_backfill_deadline() -> float | None:
     return value
 
 
-def fetch_repos_with_role(api_token: str) -> list[dict]:
+def fetch_repos_with_role(api_token: str, *, with_status: bool = False):
     """获取用户的项目成员仓库，标注 is_admin。
     仓库所有者 | 组织管理员 → is_admin=True
     维护者 → is_admin=False
@@ -965,9 +965,22 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
     优化（避免 N+1）：GitCode /user/repos 列表响应已含 `permission` 字段
     （{pull, push, admin} 布尔），直接用它判定管理员，不再对每个仓库单独调
     collaborator permission API。
+
+    ``with_status=True`` 时返回 ``(repos, status)``，``status`` 形如
+    ``{"degraded": bool, "reasons": [...]}``：组织补拉任何降级（组织发现异常、
+    单组织异常、deadline、page_limit、reported_total 未取满、orgs 非 list）都会
+    置 ``degraded=True``。默认 ``with_status=False`` 仍返回 list（向后兼容）。
     """
     if not api_token:
         raise RuntimeError("GitCode API Token 未配置")
+    # deadline 起算点前移到 /user/repos 拉取之前：外层 wait 预算从更早开始，
+    # 阶段内已用时间必须计入预算，否则内层尾部预算会被外层先截断。
+    stage_started = time.monotonic()
+    status: dict = {"degraded": False, "reasons": []}
+
+    def _mark_degraded(reason: str) -> None:
+        status["degraded"] = True
+        status["reasons"].append(reason)
     # 获取当前用户身份
     current_user = ""
     try:
@@ -980,12 +993,20 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
     expected = 0
     page = 1
 
-    def _absorb(items: list) -> None:
+    def _absorb(items: list, *, filter_no_pull: bool = False) -> None:
         for r in items:
             full_name = r.get("full_name", "")
             if not full_name or "/" not in full_name:
                 continue
             if full_name in seen:
+                continue
+            # 所有者或 permission.admin=true → 管理员（列表响应已含权限，无需额外 API）
+            perm = r.get("permission") or {}
+            # Issue #7871 权限反例：组织仓若显式声明无 pull 权限（如
+            # permission={pull:false,push:false,admin:false}）必须过滤，否则
+            # 无权限用户会多出可见仓；permission 缺失/非 dict 时保持兼容不误杀。
+            if (filter_no_pull and isinstance(perm, dict)
+                    and "pull" in perm and not perm.get("pull")):
                 continue
             seen.add(full_name)
             if not repos:
@@ -993,8 +1014,6 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
             owner_obj = r.get("owner", {})
             owner_login = owner_obj.get("login", "") if isinstance(owner_obj, dict) else ""
             release_owner = full_name.split("/", 1)[0]
-            # 所有者或 permission.admin=true → 管理员（列表响应已含权限，无需额外 API）
-            perm = r.get("permission") or {}
             is_admin = bool(perm.get("admin")) if isinstance(perm, dict) else False
             if current_user and owner_login and current_user == owner_login:
                 is_admin = True
@@ -1046,14 +1065,15 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
     max_orgs = _org_backfill_max_orgs()
     max_pages = _org_backfill_max_pages()
     deadline = _org_backfill_deadline()
-    stage_started = time.monotonic()
     try:
         orgs = fetch_user_orgs(api_token, login=current_user, limit=max_orgs)
     except Exception as e:
         log.warning(f"fetch_repos org backfill skipped: {type(e).__name__}: {e}")
         orgs = []
+        _mark_degraded("org_discovery_error")
     if not isinstance(orgs, list):
         orgs = []
+        _mark_degraded("orgs_not_list")
     deadline_hit = False
     deadline_org = ""
     for org in orgs[:max_orgs]:
@@ -1078,6 +1098,7 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
             except Exception as e:
                 log.warning(f"fetch_repos org backfill skipped org={org_login} page={org_page}: "
                             f"{type(e).__name__}: {e}")
+                _mark_degraded(f"org_error:{org_login}")
                 break
             org_items = (org_resp or {}).get("items") or []
             try:
@@ -1086,7 +1107,7 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
                 org_total = 0
             if org_total > reported_total:
                 reported_total = org_total
-            _absorb(org_items)
+            _absorb(org_items, filter_no_pull=True)
             fetched += len(org_items)
             if reported_total and fetched >= reported_total:
                 break
@@ -1102,14 +1123,19 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
             log.warning(f"fetch_repos org backfill page limit reached org={org_login} "
                         f"pages={max_pages} fetched={fetched} reported_total={reported_total} "
                         f"truncated=true")
+            _mark_degraded(f"page_limit:{org_login}")
         elif reported_total and fetched < reported_total:
             log.warning(f"fetch_repos org backfill incomplete org={org_login} "
                         f"fetched={fetched} reported_total={reported_total} truncated=true")
+            _mark_degraded(f"incomplete:{org_login}")
     if deadline_hit:
         log.warning(f"fetch_repos org backfill deadline reached after {deadline:.1f}s "
                     f"org={deadline_org or '-'} truncated=true (current_user={current_user})")
+        _mark_degraded("deadline")
 
     log.info(f"fetch_repos total: {len(repos)} repos (current_user={current_user})")
+    if with_status:
+        return repos, status
     return repos
 
 

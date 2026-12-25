@@ -403,22 +403,45 @@ def _drop_broken_platform_rows(rows, broken_providers, bound_providers=None) -> 
     return result
 
 
+class _FetchedRepos(list):
+    """_fetch_and_cache 返回的 list 子类，携带本次拉取状态。
+
+    Issue #7871：组织补拉降级（degraded=True）时，路由层不得把该平台的
+    部分结果当作完整结果覆盖/删除既有 user_repos 缓存行。保持 list 语义，
+    既有把返回值当列表的调用方与测试桩零改动。
+    """
+
+    degraded: bool = False
+    degraded_reasons: tuple = ()
+
+
 def _fetch_and_cache(user_id: int, api_token: str, provider: str = "gitcode") -> list[dict]:
     """从 VCS 拉取仓库列表，返回结果（不写缓存——由调用方合并后一次性写入）
 
     2026-11-12：走 S62 provider 端口（create_provider(provider).fetch_repos_with_role），
     平台差异由平台卡/Provider 子类承担，routes 不再持有平台分支；repo_key 前缀
     统一由 provider 派生（不再折叠 gitcode）。
+    Issue #7871：支持带状态变体的 provider（GitCode 组织补拉降级）时，把
+    degraded 标记挂在返回的 list 子类上，供 _fetch_member_repos_parallel 识别。
     """
-    from src.domains.mgmt.vcs import create_provider
-    repos = create_provider(provider).fetch_repos_with_role(api_token)
+    from src.domains.mgmt.vcs import RepoCapability, create_provider
+    prov = create_provider(provider)
+    status: dict = {}
+    if isinstance(prov, RepoCapability):
+        repos, status = prov.fetch_repos_with_role_with_status(api_token)
+    else:
+        repos = prov.fetch_repos_with_role(api_token)
     if not repos:
         # FR-5.4: 空结果可能是 token scope 受限，记 warning
         log.warning(f"_fetch_and_cache: {provider} returned empty for user (token may lack repo read scope)")
-    for r in repos:
+    out = _FetchedRepos(repos)
+    out.degraded = bool(isinstance(status, dict) and status.get("degraded"))
+    out.degraded_reasons = (
+        tuple(status.get("reasons") or ()) if isinstance(status, dict) else ())
+    for r in out:
         if not r.get("repo_key"):
             r["repo_key"] = f"{provider}:{r.get('full_name', '')}"
-    return repos
+    return out
 
 
 def _member_refresh_key(user_id, providers) -> tuple:
@@ -454,19 +477,22 @@ def _wait_member_refresh(key: tuple, timeout: float = 0) -> bool:
 def _fetch_member_repos_parallel(user: dict, providers: list[str]):
     """线程池并行回源所有 provider（原为 for 循环串行，回源耗时=各平台之和）。
 
-    返回 (all_repos, failed_providers, reauth_provider, fatal_errors)：
+    返回 (all_repos, failed_providers, reauth_provider, fatal_errors, degraded_providers)：
     - 401 reauth 为软失败（保留其他平台结果），与串行实现一致；
     - 非 401 HTTPException 记入 fatal_errors，由调用方决定是抛出（首次同步）
       还是按失败平台继续合并落库（后台刷新）；
     - 整轮回源受 `MEMBER_REFRESH_DEADLINE` 约束，超时未完成的平台按失败处理，
-      不会无限期占用 singleflight key。
+      不会无限期占用 singleflight key；
+    - degraded_providers：拉取成功但结果不完整（Issue #7871 gitcode 组织补拉降级），
+      只影响落库（保留该平台既有缓存行），不按失败处理。
     """
     all_repos: list[dict] = []
     failed_providers: list[str] = []
+    degraded_providers: list[str] = []
     reauth_provider = ""
     fatal_errors: list[tuple[str, HTTPException]] = []
     if not providers:
-        return all_repos, failed_providers, reauth_provider, fatal_errors
+        return all_repos, failed_providers, reauth_provider, fatal_errors, degraded_providers
 
     def _call(provider: str):
         def _fetch(token, _uid=user["id"], _p=provider):
@@ -492,6 +518,13 @@ def _fetch_member_repos_parallel(user: dict, providers: list[str]):
                 continue
             try:
                 repos = future.result()
+                if getattr(repos, "degraded", False):
+                    _reasons = getattr(repos, "degraded_reasons", ())
+                    log.warning(
+                        f"Fetch repos for {provider} degraded (user={user['username']}): "
+                        f"reasons={list(_reasons)}; keeping existing cache rows on save")
+                    if provider not in degraded_providers:
+                        degraded_providers.append(provider)
                 if repos:
                     all_repos.extend(repos)
             except HTTPException as exc:
@@ -510,12 +543,15 @@ def _fetch_member_repos_parallel(user: dict, providers: list[str]):
         # 不等待也不中断已在执行的线程（Python 无法强杀线程）；挂起线程只能等其
         # 自行结束，但不阻塞本函数返回 / 占用 singleflight key 的判断。
         pool.shutdown(wait=False, cancel_futures=True)
-    return all_repos, failed_providers, reauth_provider, fatal_errors
+    return all_repos, failed_providers, reauth_provider, fatal_errors, degraded_providers
 
 
 def _merge_member_repos(cached: list[dict], all_repos: list[dict],
-                        failed_providers: list[str]) -> list[dict]:
-    """按 repo_key 去重；失败平台用旧缓存补齐，避免覆盖成不完整缓存。"""
+                        failed_providers: list[str],
+                        degraded_providers: list[str] | None = None) -> list[dict]:
+    """按 repo_key 去重；失败/降级平台用旧缓存补齐，避免覆盖成不完整缓存。"""
+    keep_providers = list(failed_providers or []) + [
+        p for p in (degraded_providers or []) if p not in (failed_providers or [])]
     seen_keys = set()
     deduped: list[dict] = []
     for r in all_repos:
@@ -523,10 +559,10 @@ def _merge_member_repos(cached: list[dict], all_repos: list[dict],
         if rk not in seen_keys:
             seen_keys.add(rk)
             deduped.append(r)
-    if failed_providers and cached:
+    if keep_providers and cached:
         for r in cached:
             rk = r.get("repo_key", "")
-            for fp in failed_providers:
+            for fp in keep_providers:
                 if rk.startswith(fp + ":") and rk not in seen_keys:
                     seen_keys.add(rk)
                     deduped.append(r)
@@ -535,15 +571,25 @@ def _merge_member_repos(cached: list[dict], all_repos: list[dict],
 
 
 def _save_repos_with_self_heal(user: dict, repos: list[dict], providers: list[str],
-                               failed_providers: list[str], entry: str) -> None:
+                               failed_providers: list[str], entry: str,
+                               degraded_providers: list[str] | None = None) -> None:
     """两个清缓存入口的单一落库实现（CS1-14）：按刷新成功的平台替换 + strict 声明集合自愈。
 
     - 全部平台失败（``ok_providers`` 空）→ 保持旧缓存，不写库（避免把 synced_at 提前）；
     - 声明集合读不出来（``PlatformScanError``）→ 只做本次成功平台的行替换，不清缓存；
     - 声明集合为空 → 同上（空集不等于「全部解绑」）；
-    - 否则按声明集合删除从未绑定平台的残留行（Issue #6560 自愈）。
+    - 否则按声明集合删除从未绑定平台的残留行（Issue #6560 自愈）；
+    - degraded_providers（Issue #7871）：拉取成功但结果不完整（组织补拉降级），
+      不删除/覆盖该平台既有 user_repos 行（等价于该平台不参与本次替换）。
     """
-    ok_providers = [p for p in providers if p not in failed_providers]
+    degraded = list(degraded_providers or [])
+    if degraded:
+        from src.kernel.repo_key import parse_repo_key
+        degraded_set = set(degraded)
+        repos = [r for r in repos
+                 if parse_repo_key(r.get("repo_key") or "")[0] not in degraded_set]
+    ok_providers = [p for p in providers
+                    if p not in failed_providers and p not in degraded]
     if not ok_providers:
         log.info(f"{entry}: no provider refreshed, keep cache "
                  f"(user={user.get('username')})")
@@ -566,15 +612,19 @@ def _save_repos_with_self_heal(user: dict, repos: list[dict], providers: list[st
 
 
 def _save_member_repos(user: dict, providers: list[str], repos: list[dict],
-                       failed_providers: list[str]) -> None:
+                       failed_providers: list[str],
+                       degraded_providers: list[str] | None = None) -> None:
     """`/repos/member` 落库入口（口径见 ``_save_repos_with_self_heal``）。"""
-    _save_repos_with_self_heal(user, repos, providers, failed_providers, "member repos")
+    _save_repos_with_self_heal(user, repos, providers, failed_providers,
+                               "member repos", degraded_providers)
 
 
 def _save_synced_repos(user: dict, repos: list[dict], providers: list[str],
-                       failed_providers: list[str]) -> None:
+                       failed_providers: list[str],
+                       degraded_providers: list[str] | None = None) -> None:
     """`/repos/sync` 落库入口（同一实现，避免两入口对同一输入产生不同缓存）。"""
-    _save_repos_with_self_heal(user, repos, providers, failed_providers, "sync repos")
+    _save_repos_with_self_heal(user, repos, providers, failed_providers,
+                               "sync repos", degraded_providers)
 
 
 def _refresh_member_repos_cache(user: dict, providers: list[str]) -> None:
@@ -583,9 +633,10 @@ def _refresh_member_repos_cache(user: dict, providers: list[str]) -> None:
     失败语义：全部平台失败 / 401 且无任何结果 → 保留旧缓存并记日志，不写库
     （避免把 synced_at 提前变新鲜），待下次请求再次触发。非 401 硬错误（如单平台
     500）只把该平台记为失败并记 warning，健康平台结果照常合并落库，不冻结全平台缓存。
+    降级语义（Issue #7871）：组织补拉降级平台的结果不完整，保留其既有缓存行。
     """
     cached = user_db.get_user_repos(user["id"])
-    all_repos, failed_providers, reauth_provider, fatal_errors = \
+    all_repos, failed_providers, reauth_provider, fatal_errors, degraded_providers = \
         _fetch_member_repos_parallel(user, providers)
     for provider, exc in fatal_errors:
         log.warning(f"member background refresh: {provider} failed: {exc} "
@@ -598,8 +649,8 @@ def _refresh_member_repos_cache(user: dict, providers: list[str]) -> None:
         log.warning(f"member background refresh: all providers failed {failed_providers}, "
                     f"keep stale cache (user={user.get('username')})")
         return
-    repos = _merge_member_repos(cached, all_repos, failed_providers)
-    _save_member_repos(user, providers, repos, failed_providers)
+    repos = _merge_member_repos(cached, all_repos, failed_providers, degraded_providers)
+    _save_member_repos(user, providers, repos, failed_providers, degraded_providers)
     try:
         _start_stale_probe_async(user, providers)
     except Exception as e:
@@ -1463,7 +1514,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
         return result
 
     # 首次无缓存 → 并行回源一次后返回（不劣于原串行实现，且享受并行收益）
-    all_repos, failed_providers, _reauth_provider, fatal_errors = \
+    all_repos, failed_providers, _reauth_provider, fatal_errors, degraded_providers = \
         _fetch_member_repos_parallel(user, _providers)
     if fatal_errors:
         # 非 401 的 HTTPException 保持原语义直接抛出
@@ -1474,9 +1525,9 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
     #  工作台 check_repo_access 只认 user_repos 表 → 大厅可见但 403，缓存永不自愈)
     if _reauth_provider and all_repos:
         # 首次无缓存路径（cached 恒空），仅做去重
-        _deduped = _merge_member_repos([], all_repos, failed_providers)
+        _deduped = _merge_member_repos([], all_repos, failed_providers, degraded_providers)
         # 部分成功也落库（只替换取到数据的平台，失败平台旧缓存保留）
-        _save_member_repos(user, _providers, _deduped, failed_providers)
+        _save_member_repos(user, _providers, _deduped, failed_providers, degraded_providers)
         return {"repos": _filter_repos(user["id"], _drop_broken_platform_rows(_filter_by_provider(_deduped), _broken_providers, _bound_providers), org_id=_filter_org_id, q=q),
                 **_notice, "_partial": True, "_reauth_provider": _reauth_provider}
     # 有平台需要重新授权且无任何结果：
@@ -1508,8 +1559,8 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
     # 走与有结果一致的正常路径（去重→落库空列表→返回空数组），不误判为失败
 
     # 首次无缓存路径（cached 恒空）：合并=按 repo_key 去重，失败平台无旧缓存可补
-    repos = _merge_member_repos([], all_repos, failed_providers)
-    _save_member_repos(user, _providers, repos, failed_providers)
+    repos = _merge_member_repos([], all_repos, failed_providers, degraded_providers)
+    _save_member_repos(user, _providers, repos, failed_providers, degraded_providers)
 
     # 缓存过期/重建路径：异步 + 节流地启动失效托管探活（请求不等它）
     try:
@@ -1582,7 +1633,7 @@ def sync_repos(user: dict = Depends(require_org_member), request: Request = None
         except Exception as e:
             log.warning(f"sync: stale probe start failed (non-fatal): {e}")
 
-    all_repos, failed_providers, _reauth_provider, fatal_errors = \
+    all_repos, failed_providers, _reauth_provider, fatal_errors, degraded_providers = \
         _fetch_member_repos_parallel(user, _providers)
     if fatal_errors:
         raise fatal_errors[0][1]
@@ -1605,7 +1656,8 @@ def sync_repos(user: dict = Depends(require_org_member), request: Request = None
     repos = deduped
     # 只替换刷新成功的平台，失败平台旧缓存保留（与 member 同口径）；
     # 同时清掉用户从未绑定平台的残留缓存行（Issue #6560 写侧自愈）。
-    _save_synced_repos(user, repos, _providers, failed_providers)
+    # Issue #7871：组织补拉降级平台不参与替换，避免删除/覆盖其既有缓存行。
+    _save_synced_repos(user, repos, _providers, failed_providers, degraded_providers)
 
     org_id = user.get("org_id", "")
     # 个人组织不隔离（显示全量用户仓库），非个人组织才隔离

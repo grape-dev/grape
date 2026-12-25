@@ -64,6 +64,14 @@ def _repo(full_name, admin=None):
     return item
 
 
+def _repo_with_permission(full_name, permission):
+    item = {"full_name": full_name, "name": full_name.split("/", 1)[1],
+            "owner": {"login": full_name.split("/", 1)[0]}}
+    if permission is not None:
+        item["permission"] = permission
+    return item
+
+
 def test_org_repo_backfill_unions_and_keeps_user_repo_priority(monkeypatch):
     from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
 
@@ -75,6 +83,9 @@ def test_org_repo_backfill_unions_and_keeps_user_repo_priority(monkeypatch):
         _repo("orgx/shared", admin=False),
         _repo("orgx/transferred", admin=True),
         _repo("orgx/no-permission"),
+        _repo_with_permission("orgx/explicit-no-pull",
+                              {"pull": False, "push": False, "admin": False}),
+        _repo_with_permission("orgx/non-dict-permission", "unknown-shape"),
     ]
     _install_fake_gitcode(
         monkeypatch, login="me", user_repos=user_repos,
@@ -85,13 +96,18 @@ def test_org_repo_backfill_unions_and_keeps_user_repo_priority(monkeypatch):
     result = fetch_repos_with_role("tok")
 
     by_name = {r["full_name"]: r for r in result}
-    assert set(by_name) == {"me/personal", "orgx/shared", "orgx/transferred", "orgx/no-permission"}
-    assert len(result) == 4
+    assert set(by_name) == {
+        "me/personal", "orgx/shared", "orgx/transferred",
+        "orgx/no-permission", "orgx/non-dict-permission",
+    }
+    assert "orgx/explicit-no-pull" not in by_name
+    assert len(result) == 5
     assert by_name["orgx/shared"]["is_admin"] is True
     assert by_name["orgx/transferred"]["is_admin"] is True
     assert by_name["orgx/transferred"]["owner"] == "orgx"
     assert by_name["orgx/transferred"]["name"] == "transferred"
     assert by_name["orgx/no-permission"]["is_admin"] is False
+    assert by_name["orgx/non-dict-permission"]["is_admin"] is False
 
 
 def test_org_discovery_failure_degrades_to_user_repos(monkeypatch):
@@ -275,6 +291,217 @@ def test_org_backfill_stops_at_stage_deadline_with_warning(monkeypatch, caplog):
         orgs=[{"login": "orgx"}],
         org_pages={"orgx": {1: [_repo("orgx/repo", admin=True)]}},
     )
+
+    with caplog.at_level("WARNING"):
+        result = fetch_repos_with_role("tok")
+
+    assert [r["full_name"] for r in result] == ["me/personal"]
+    assert not any("/orgs/" in c["url"] for c in calls)
+    assert "deadline reached" in caplog.text
+
+
+def test_org_backfill_reports_degraded_status_on_org_discovery_failure(monkeypatch):
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    _install_fake_gitcode(
+        monkeypatch, login="me",
+        user_repos=[_repo("me/personal", admin=True)],
+        orgs=[{"login": "orgx"}],
+        orgs_error=RuntimeError("403 forbidden"),
+    )
+
+    result, status = fetch_repos_with_role("tok", with_status=True)
+
+    assert isinstance(result, list)
+    assert [r["full_name"] for r in result] == ["me/personal"]
+    assert status["degraded"] is True
+    assert status["reasons"]
+
+
+def test_org_backfill_reports_degraded_status_on_deadline(monkeypatch):
+    from src.domains.mgmt.user import repo_manager
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    class _FakeTime:
+        values = iter([0.0, 5.0, 5.0])
+
+        @classmethod
+        def monotonic(cls):
+            return next(cls.values, 5.0)
+
+    monkeypatch.setenv("USER_REPO_ORG_BACKFILL_DEADLINE", "1.0")
+    monkeypatch.setattr(repo_manager, "time", _FakeTime)
+    _install_fake_gitcode(
+        monkeypatch, login="me",
+        user_repos=[_repo("me/personal", admin=True)],
+        orgs=[{"login": "orgx"}],
+        org_pages={"orgx": {1: [_repo("orgx/repo", admin=True)]}},
+    )
+
+    result, status = fetch_repos_with_role("tok", with_status=True)
+
+    assert [r["full_name"] for r in result] == ["me/personal"]
+    assert status["degraded"] is True
+    assert any("deadline" in r for r in status["reasons"])
+
+
+def test_org_backfill_reports_degraded_status_on_page_limit(monkeypatch):
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    monkeypatch.setenv("USER_REPO_ORG_BACKFILL_MAX_PAGES", "1")
+    _install_fake_gitcode(
+        monkeypatch, login="me", user_repos=[],
+        orgs=[{"login": "orgx"}],
+        org_pages={"orgx": {
+            1: [_repo(f"orgx/r{i}") for i in range(100)],
+            "_total": 300,
+        }},
+    )
+
+    _result, status = fetch_repos_with_role("tok", with_status=True)
+
+    assert status["degraded"] is True
+    assert any("page_limit" in r for r in status["reasons"])
+
+
+def test_org_backfill_reports_degraded_status_when_total_not_fetched(monkeypatch):
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    _install_fake_gitcode(
+        monkeypatch, login="me", user_repos=[],
+        orgs=[{"login": "orgx"}],
+        org_pages={"orgx": {1: [_repo("orgx/a"), _repo("orgx/b")], "_total": 5}},
+    )
+
+    _result, status = fetch_repos_with_role("tok", with_status=True)
+
+    assert status["degraded"] is True
+    assert any("incomplete" in r for r in status["reasons"])
+
+
+def test_org_backfill_reports_degraded_status_when_orgs_not_list(monkeypatch):
+    from src.domains.mgmt.user import repo_manager
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    _install_fake_gitcode(
+        monkeypatch, login="me",
+        user_repos=[_repo("me/personal", admin=True)],
+        orgs=[],
+    )
+    monkeypatch.setattr(repo_manager, "fetch_user_orgs", lambda *a, **k: {"unexpected": "dict"})
+
+    result, status = fetch_repos_with_role("tok", with_status=True)
+
+    assert [r["full_name"] for r in result] == ["me/personal"]
+    assert status["degraded"] is True
+    assert any("orgs_not_list" in r for r in status["reasons"])
+
+
+def _setup_fake_user_repos_db(tmp_path, monkeypatch, rows):
+    import sqlite3
+    import threading
+
+    import src.domains.mgmt.user.db as udb
+
+    ddl = """
+    CREATE TABLE user_repos (
+      user_id TEXT NOT NULL, repo_key TEXT NOT NULL, owner TEXT, name TEXT, description TEXT,
+      role TEXT, is_admin INTEGER DEFAULT 0, is_join INTEGER DEFAULT 0, synced_at TEXT,
+      created_at TEXT, PRIMARY KEY (user_id, repo_key)
+    )
+    """
+    conn = sqlite3.connect(tmp_path / "repos_cache.db")
+    conn.execute(ddl)
+    conn.executemany(
+        "INSERT INTO user_repos (user_id, repo_key, owner, name, is_admin) VALUES (?,?,?,?,?)",
+        rows,
+    )
+    conn.commit()
+
+    class _FakeDB:
+        def cursor(self):
+            return conn.cursor()
+
+        def commit(self):
+            conn.commit()
+
+    fake = _FakeDB()
+    monkeypatch.setattr(udb, "db", fake, raising=False)
+    monkeypatch.setattr(udb, "_mg_db", fake, raising=False)
+    monkeypatch.setattr(udb, "db_lock", threading.RLock(), raising=False)
+    monkeypatch.setattr(
+        "src.domains.mgmt.user.repo_platform_binding.declared_platform_providers",
+        lambda uid: [],
+    )
+    return conn
+
+
+def test_degraded_org_backfill_preserves_existing_gitcode_cache_rows(tmp_path, monkeypatch):
+    """组织补拉降级时，不得删除/覆盖既有 user_repos 中的 gitcode 缓存行。"""
+    from src.domains.mgmt.routes import repos as routes
+    import src.domains.mgmt.user.db as udb
+
+    conn = _setup_fake_user_repos_db(
+        tmp_path, monkeypatch,
+        [("33", "gitcode:orgx/legacy", "orgx", "legacy", 1),
+         ("33", "gitcode:orgx/org-only", "orgx", "org-only", 0)],
+    )
+    cached_rows = [
+        {"repo_key": "gitcode:orgx/legacy", "full_name": "orgx/legacy",
+         "owner": "orgx", "name": "legacy", "is_admin": True, "is_join": False},
+        {"repo_key": "gitcode:orgx/org-only", "full_name": "orgx/org-only",
+         "owner": "orgx", "name": "org-only", "is_admin": False, "is_join": False},
+    ]
+    monkeypatch.setattr(udb, "get_user_repos", lambda uid, org_id="": list(cached_rows))
+    monkeypatch.setattr(routes, "with_oauth_token", lambda user, provider, fn: fn("tok"))
+    monkeypatch.setattr(routes, "_start_stale_probe_async", lambda *a, **k: None)
+
+    _install_fake_gitcode(
+        monkeypatch, login="me",
+        user_repos=[_repo("me/personal", admin=True)],
+        orgs=[{"login": "orgx"}],
+        orgs_error=RuntimeError("403 forbidden"),
+    )
+
+    routes._refresh_member_repos_cache({"id": 33, "username": "u"}, ["gitcode"])
+
+    keys = {r[0] for r in conn.execute(
+        "SELECT repo_key FROM user_repos WHERE user_id='33'")}
+    assert keys == {"gitcode:orgx/legacy", "gitcode:orgx/org-only"}, keys
+
+
+def test_org_backfill_deadline_counts_time_spent_before_org_stage(monkeypatch, caplog):
+    """deadline 起算点须前移到 /user/repos 拉取之前（已用时间计入预算）。"""
+    from src.domains.mgmt.user import repo_manager
+    from src.domains.mgmt.user.repo_manager import fetch_repos_with_role
+
+    class _Clock:
+        now = 0.0
+
+    clock = _Clock()
+
+    class _FakeTime:
+        @classmethod
+        def monotonic(cls):
+            return clock.now
+
+    monkeypatch.setenv("USER_REPO_ORG_BACKFILL_DEADLINE", "5.0")
+    monkeypatch.setattr(repo_manager, "time", _FakeTime)
+    calls = _install_fake_gitcode(
+        monkeypatch, login="me",
+        user_repos=[_repo("me/personal", admin=True)],
+        orgs=[{"login": "orgx"}],
+        org_pages={"orgx": {1: [_repo("orgx/repo", admin=True)]}},
+    )
+    _orig_req = repo_manager._req
+
+    def _slow_req(method, url, token="", body=None, with_headers=False):
+        if "/user/repos" in url:
+            # /user/repos 阶段已耗掉 10s，超过 5s 阶段预算
+            clock.now = 10.0
+        return _orig_req(method, url, token, body=body, with_headers=with_headers)
+
+    monkeypatch.setattr(repo_manager, "_req", _slow_req)
 
     with caplog.at_level("WARNING"):
         result = fetch_repos_with_role("tok")
