@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import threading
+from contextlib import contextmanager
 from urllib.parse import unquote, urlparse
 
 import pytest
@@ -304,3 +305,73 @@ def test_record_failure_upsert_and_promote_on_mysql(compat_db, monkeypatch):
         body=b'{"ref":"main"}', headers={}, delivery_id="d-upsert",
     )
     assert promoted["promoted"] is True and promoted["status"] == "pending"
+
+
+def test_scan_cursor_query_uses_created_id_range_on_mysql(compat_db, monkeypatch):
+    import src.domains.runtime.webhook_inbox as wi
+    from src.kernel import db_registry
+
+    wi.ensure_webhook_inbox_table()
+    repo_key = "gitcode:scan/mysql-cursor"
+    rows = []
+    for i in range(300):
+        ts = f"2026-12-25T08:{i // 60:02d}:{i % 60:02d}+00:00"
+        rows.append((
+            f"scan-mysql-{i}", repo_key, "gitcode", f"delivery-{i}",
+            "Membership Hook" if i % 10 == 0 else "Push Hook",
+            "{}", "{}", "consumed", 0, 5, "", "", ts, ts,
+        ))
+    c = compat_db.cursor()
+    c.executemany(
+        "INSERT INTO grape_t_webhook_inbox "
+        "(id, repo_key, provider, delivery_id, event_header, payload, headers, "
+        " status, attempts, max_attempts, next_attempt_at, last_error, "
+        " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        rows,
+    )
+    compat_db.commit()
+
+    executed: list[tuple[str, object]] = []
+
+    @contextmanager
+    def _cursor_for(_domain, write=False):
+        inner = compat_db.cursor()
+
+        class _SpyCursor:
+            def execute(self, sql, params=None):
+                executed.append((sql, params))
+                inner.execute(sql, params)
+                return self
+
+            @property
+            def description(self):
+                return inner.description
+
+            def fetchall(self):
+                return inner.fetchall()
+
+            def close(self):
+                inner.close()
+
+        try:
+            yield _SpyCursor()
+        finally:
+            inner.close()
+
+    monkeypatch.setattr(db_registry, "cursor_for", _cursor_for)
+    scan = wi.scan_inbox_events_after(
+        after_created_at="2026-12-25T08:02:00+00:00", after_id="scan-mysql-120",
+        tokens=("member",), limit=10)
+    assert scan["events"], "scan did not match rows beyond cursor"
+    assert executed, "scan did not issue inbox SELECT"
+    sql, params = executed[0]
+
+    ex = compat_db.cursor()
+    ex.execute("EXPLAIN " + sql, params)
+    cols = [d[0] for d in (ex.description or [])]
+    plan = dict(zip(cols, ex.fetchone() or ()))
+    compat_db.commit()
+
+    assert plan.get("type") == "range", plan
+    assert plan.get("key") == "idx_webhook_inbox_created_id", plan
+    assert plan.get("possible_keys"), plan
