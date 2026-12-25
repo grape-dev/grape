@@ -99,8 +99,15 @@ def sync_status() -> dict:
     unknown_ratio = (unknown_rows / snapshot_rows) if snapshot_rows else 0.0
     last_run_at = _meta_get("vcs_role_sync_last_run_at")
     last_result = _meta_get("vcs_role_sync_last_result")
+    from src.domains.authz.vcs_role_sync_webhook import _DEAD_TOTAL_KEY
+    try:
+        webhook_dead_letters = int(_meta_get(_DEAD_TOTAL_KEY) or 0)
+    except ValueError:
+        webhook_dead_letters = 0
     thresholds = _sync_thresholds()
     alerts: list[str] = []
+    if webhook_dead_letters > 0:
+        alerts.append("webhook_events_dead_lettered")
     if scan_failed:
         alerts.append("candidate_scan_failed")
     if snapshot_scan_failed:
@@ -132,6 +139,7 @@ def sync_status() -> dict:
         "unknown_ratio": round(unknown_ratio, 4),
         "last_run_at": last_run_at,
         "last_result": last_result,
+        "webhook_dead_letters": webhook_dead_letters,
         "thresholds": thresholds,
     }
     try:
