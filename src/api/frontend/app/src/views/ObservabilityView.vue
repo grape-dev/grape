@@ -3,7 +3,23 @@
     <!-- ═══ 头部：标题 + 刷新控制 ═══ -->
     <div class="cd obv-shell">
       <div class="obv-head">
-        <h2 class="obv-title">{{ t('workbench_title') }}</h2>
+        <div class="obv-headleft">
+          <h2 class="obv-title">{{ t('workbench_title') }}</h2>
+          <button
+            v-if="fbLoggedIn"
+            type="button"
+            class="bt bt-o bt-s obv-fb-entry"
+            :title="t('fb.entry')"
+            :aria-label="t('fb.entry')"
+            @click="openFeedback()"
+          >
+            <span class="obv-fb-ico" aria-hidden="true">💭</span>
+            <span class="obv-fb-full">
+              <span class="obv-fb-main">{{ t('fb.entry') }}</span>
+              <span class="obv-fb-sub">{{ t('fb.entry_sub') }}</span>
+            </span>
+          </button>
+        </div>
         <div v-if="section === 'overview'" class="obv-headtools">
           <span class="ts t3">{{ lastUpdate }}</span>
           <span v-if="ovStale" class="ts t3 obv-stale">{{ ovStaleText }}</span>
@@ -1534,6 +1550,50 @@
       </div>
     </div>
 
+    <div v-if="fbOpen" class="obv-fb-overlay" @click.self="closeFeedback()">
+      <div class="obv-fb-panel">
+        <div class="obv-fb-title">{{ t('fb.title') }}</div>
+        <div class="obv-fb-kinds">
+          <button
+            v-for="k in fbKinds"
+            :key="k.key"
+            type="button"
+            class="obv-fb-kind-btn"
+            :class="{ active: fbKind === k.key }"
+            @click="fbKind = k.key"
+          >
+            <span class="obv-fb-kind-ico" aria-hidden="true">{{ k.icon }}</span>
+            <span>{{ k.label }}</span>
+          </button>
+        </div>
+        <textarea
+          ref="fbTextarea"
+          v-model="fbText"
+          class="obv-fb-text"
+          rows="4"
+          :maxlength="FB_MAX_LEN"
+          :placeholder="t('fb.placeholder')"
+        ></textarea>
+        <div class="obv-fb-meta">
+          <span class="ts t3">{{ t('fb.count', { n: fbText.length, max: FB_MAX_LEN }) }}</span>
+          <span class="ts t3 obv-fb-url" :title="fbPageUrl">{{ fbPageUrl }}</span>
+        </div>
+        <div class="obv-fb-actions">
+          <button type="button" class="bt bt-o bt-s" @click="closeFeedback()">
+            {{ t('fb.cancel') }}
+          </button>
+          <button
+            type="button"
+            class="obv-fb-submit"
+            :disabled="!canSubmitFeedback(fbText, fbPending)"
+            @click="submitFeedback()"
+          >
+            {{ fbPending ? t('fb.submitting') : t('fb.submit') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- ═══ 任务日志弹窗 ═══ -->
     <div v-if="taskLog.open" class="rtv-modal-ov" @click.self="closeTaskLog()">
       <div class="obv-logmodal">
@@ -2475,6 +2535,168 @@ function currentRepo() {
 function repoFull() {
   const r = currentRepo()
   return r && r.fullName ? String(r.fullName) : ''
+}
+const FB_MAX_LEN = 500
+const fbLoggedIn = ref(false)
+const fbOpen = ref(false)
+const fbPending = ref(false)
+const fbKind = ref('missing_metric')
+const fbText = ref('')
+const fbTextarea = ref(null)
+const FB_KINDS = [
+  { key: 'missing_metric', icon: '📉' },
+  { key: 'want_content', icon: '🔍' },
+  { key: 'other', icon: '📝' },
+]
+const fbKinds = computed(function () {
+  return FB_KINDS.map(function (k) {
+    return { key: k.key, icon: k.icon, label: t('fb.kind_' + k.key) }
+  })
+})
+function isFbLoggedIn() {
+  try {
+    return !!G.localStorage.getItem('token')
+  } catch (e) {
+    return false
+  }
+}
+function trackFeedback(name, attrs) {
+  try {
+    const faro = G.__faro || (G.window && G.window.__faro)
+    if (faro && faro.api && typeof faro.api.pushEvent === 'function') {
+      faro.api.pushEvent('obs_feedback', Object.assign({ action: name }, attrs || {}))
+    } else {
+      console.info('[obs_feedback]', name, attrs || {})
+    }
+  } catch (e) {}
+}
+function buildObsFeedbackPageUrl(ctx) {
+  ctx = ctx || {}
+  const max = ctx.maxLen || FB_MAX_LEN
+  const q = ['view=observability']
+  if (ctx.section) q.push('section=' + encodeURIComponent(ctx.section))
+  if (ctx.tab) q.push('tab=' + encodeURIComponent(ctx.tab))
+  if (ctx.range) q.push('range=' + encodeURIComponent(ctx.range))
+  if (ctx.repo) q.push('repo=' + encodeURIComponent(ctx.repo))
+  if (ctx.user) q.push('user=' + encodeURIComponent(ctx.user))
+  let url = (ctx.hash || '') + '?' + q.join('&')
+  if (url.length > max) {
+    url = url.substring(0, max)
+    let m
+    while ((m = url.match(/%[0-9a-fA-F]{0,2}$/)) && m[0].length < 3) {
+      url = url.substring(0, url.length - m[0].length)
+    }
+  }
+  return url
+}
+function buildObsFeedbackPayload(description, kind, pageUrl, repoKey) {
+  return {
+    category: 'suggestion',
+    title: t('fb.title'),
+    description: description,
+    page_url: pageUrl,
+    repo_key: repoKey,
+    feedback_kind: kind,
+  }
+}
+function canSubmitFeedback(text, pending) {
+  const desc = String(text || '').trim()
+  return !pending && desc.length > 0 && desc.length <= FB_MAX_LEN
+}
+function feedbackPageUrl() {
+  let hash = ''
+  let repo = ''
+  let user = ''
+  try {
+    hash = G.location.hash || ''
+  } catch (e) {}
+  try {
+    const r = currentRepo()
+    if (r && r.fullName) repo = r.fullName
+  } catch (e) {}
+  try {
+    const u = JSON.parse(G.localStorage.getItem('user') || '{}')
+    if (u && u.username) user = u.username
+  } catch (e) {}
+  let range = ''
+  if (section.value === 'overview') range = ovRange.value
+  else if (section.value === 'devices') range = resRange.value
+  return buildObsFeedbackPageUrl({
+    hash: hash,
+    section: section.value,
+    tab: tab.value,
+    range: range,
+    repo: repo,
+    user: user,
+  })
+}
+const fbPageUrl = computed(feedbackPageUrl)
+function trackFbExposeOnce() {
+  if (!G.__obsFbExposed) {
+    G.__obsFbExposed = true
+    trackFeedback('expose', { section: section.value })
+  }
+}
+function openFeedback() {
+  if (!isFbLoggedIn()) {
+    if (G.app && G.app.showToast) G.app.showToast(t('fb.login_required'))
+    return
+  }
+  trackFeedback('click', { section: section.value })
+  fbKind.value = 'missing_metric'
+  fbText.value = ''
+  fbOpen.value = true
+  nextTick(function () {
+    const el = fbTextarea.value
+    if (el && typeof el.focus === 'function') el.focus()
+  })
+}
+function closeFeedback() {
+  fbOpen.value = false
+}
+function submitFeedback() {
+  if (fbPending.value) return Promise.resolve()
+  const desc = String(fbText.value || '').trim()
+  if (!desc) return Promise.resolve()
+  if (desc.length > FB_MAX_LEN) {
+    if (G.app && G.app.showToast) G.app.showToast(t('fb.failed'))
+    return Promise.resolve()
+  }
+  let repoKey = ''
+  try {
+    const r = currentRepo()
+    if (r) repoKey = (r.owner || '') + '/' + (r.name || '')
+  } catch (e) {}
+  fbPending.value = true
+  return API()
+    .post('/feedback', buildObsFeedbackPayload(desc, fbKind.value, feedbackPageUrl(), repoKey))
+    .then(function (resp) {
+      fbPending.value = false
+      if (resp && resp.error) {
+        if (G.app && G.app.showToast) G.app.showToast(resp.error)
+        trackFeedback('submit_fail', {
+          section: section.value,
+          kind: fbKind.value,
+          reason: String(resp.error),
+        })
+        console.error('[obs_feedback] submit failed:', resp.error)
+        return
+      }
+      fbOpen.value = false
+      if (G.app && G.app.showToast) G.app.showToast(t('fb.success'))
+      trackFeedback('submit_ok', { section: section.value, kind: fbKind.value })
+    })
+    .catch(function (err) {
+      fbPending.value = false
+      const msg = (err && err.message) || t('fb.failed')
+      if (G.app && G.app.showToast) G.app.showToast(msg)
+      trackFeedback('submit_fail', {
+        section: section.value,
+        kind: fbKind.value,
+        reason: msg,
+      })
+      console.error('[obs_feedback] submit failed:', msg)
+    })
 }
 function alertTime(iso) {
   if (!iso) return '—'
@@ -4921,6 +5143,8 @@ const ovKpiEngines = computed(() => {
 // ═══ 生命周期 ═══
 onMounted(function () {
   G.window._currentView = 'observability'
+  fbLoggedIn.value = isFbLoggedIn()
+  if (fbLoggedIn.value) trackFbExposeOnce()
   // Issue #2132 A3：可见性启停（后台停表、回前台立即刷一次）
   G.document.addEventListener('visibilitychange', _obsVisibilityHandler)
   // [B3 深链] #observability/sandboxes?provider_id=<id> —— SandboxView「查看沙箱实例」入口
@@ -5439,6 +5663,151 @@ onBeforeUnmount(function () {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+.obv-headleft {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.obv-fb-entry {
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.obv-fb-ico {
+  font-size: 14px;
+  line-height: 1;
+}
+.obv-fb-full {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.25;
+}
+.obv-fb-main {
+  display: block;
+  text-align: left;
+}
+.obv-fb-sub {
+  display: block;
+  text-align: left;
+  font-weight: 400;
+  opacity: 0.65;
+  font-size: 10px;
+}
+.obv-fb-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1001;
+  background: rgba(0, 0, 0, 0.25);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.obv-fb-panel {
+  width: 440px;
+  max-width: 92vw;
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--c, #fff);
+  border-radius: 16px;
+  padding: 20px 24px;
+  box-shadow: 0 12px 50px rgba(0, 0, 0, 0.18);
+}
+.obv-fb-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--t1, #1d1d1f);
+  margin-bottom: 12px;
+}
+.obv-fb-kinds {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.obv-fb-kind-btn {
+  flex: 1;
+  padding: 8px 4px;
+  border-radius: 10px;
+  border: 1.5px solid var(--b, rgba(0, 0, 0, 0.1));
+  background: var(--c, #fff);
+  color: var(--t2, #3a3a3c);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  font-family: inherit;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  transition: all 0.15s;
+}
+.obv-fb-kind-btn.active {
+  border-color: var(--a-text, var(--a, #0071e3));
+  background: rgba(0, 113, 227, 0.06);
+  color: var(--a-text, var(--a, #0071e3));
+}
+.obv-fb-kind-ico {
+  font-size: 16px;
+}
+.obv-fb-text {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1.5px solid var(--b, rgba(0, 0, 0, 0.12));
+  background: var(--c, #fff);
+  font-size: 13px;
+  color: var(--t1, #1d1d1f);
+  font-family: inherit;
+  outline: none;
+  resize: vertical;
+  line-height: 1.5;
+}
+.obv-fb-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 6px 0 12px;
+  gap: 8px;
+}
+.obv-fb-url {
+  max-width: 70%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.obv-fb-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}
+.obv-fb-submit {
+  padding: 8px 22px;
+  border-radius: 10px;
+  border: none;
+  background: var(--a, #0071e3);
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff;
+  cursor: pointer;
+  font-family: inherit;
+}
+.obv-fb-submit:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+@media (max-width: 768px) {
+  .obv-fb-entry .obv-fb-full {
+    display: none;
+  }
+  .obv-fb-entry {
+    padding: 4px 8px;
+  }
 }
 .obv-autolbl {
   display: flex;
