@@ -1152,7 +1152,6 @@ CREATE TABLE IF NOT EXISTS grape_t_install_hosts (
 )
 """
 
-"""grape_t_install_records.credential_id: see inline uid-guard exemption on the column line."""
 _INSTALL_RECORDS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_install_records (
     id                 TEXT PRIMARY KEY,   -- uuid7（Python 侧生成，禁自增；时间序可排序，ORDER BY id 即按入队序）

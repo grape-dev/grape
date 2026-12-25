@@ -1,3 +1,9 @@
+/*
+ * 权限页无组织读权限分支行为用例：
+ * 编译并渲染 PermissionsView，实际执行 setup/onMounted 与接口 mock，
+ * 断言无 org.member.read 时组织页展示 hint、隐藏角色/成员区块，
+ * 个人页签 API Key 区块仍渲染且初始化结果（token 列表/默认选中/授权范围）可见。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

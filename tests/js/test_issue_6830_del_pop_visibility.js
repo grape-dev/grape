@@ -1,3 +1,19 @@
+/*
+ * Issue #6830 — 删除会话/清空/删除项目确认弹窗不可见、不可见态仍可静默删除
+ *
+ * 缺陷：`.chat-del-pop` 默认态恒 `opacity:0`，只有 `.show` 恢复可见；
+ *   Vue 迁移后三处复用点（ChatView 删除会话、EventView 清空会话 / 删除项目）
+ *   均未挂 `.show`，点 ✕ 只见蒙板，且不可见的「确认」按钮仍可点。
+ *
+ * 前端无组件单测框架，沿用仓库 tests/js 源码+沙箱口径：
+ *   T1 CSS：默认态隐藏且不可交互（visibility:hidden / pointer-events:none），
+ *           `.show` 恢复可见可交互；入场动画 keyframes 齐备，居中弹窗有独立动画。
+ *   T2 三处复用点：弹窗绑定 `.show`，打开后经 nextTick+requestAnimationFrame 挂 `.show`。
+ *   T3 静默删除防护：三处确认处理在入场完成（ready）前直接返回。
+ *   T4 行为：抽 askDeleteConv 入沙箱，验证「隐藏帧 → 挂 show」时序。
+ *
+ * 运行：node tests/js/test_issue_6830_del_pop_visibility.js
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -39,6 +55,7 @@ function cssRule(selector) {
   return m[1];
 }
 
+// ── T1 CSS 可见性契约 ──
 check('T1a 默认态：隐藏且不可交互（opacity:0 + visibility:hidden + pointer-events:none）', function () {
   const body = cssRule('.chat-del-overlay .chat-del-pop');
   assert.ok(/opacity:\s*0\b/.test(body), '默认态应 opacity:0');
@@ -62,6 +79,7 @@ check('T1c 入场动画齐备，居中弹窗（ev__centerpop）保留 translate 
   assert.ok(/animation-name:\s*chatDelCenterPopIn/.test(centerShow), '居中弹窗入场须用含 translate 的动画，避免覆盖居中 transform');
 });
 
+// ── T2 三处复用点挂 .show ──
 check('T2a ChatView 删除会话弹窗绑定 show 并在打开后挂载', function () {
   assert.ok(/class="chat-del-pop cv__delpop"[^>]*:class="\{ show: delPopover\.show \}"/.test(CHAT),
     'ChatView 弹窗应绑定 delPopover.show');
@@ -84,6 +102,7 @@ check('T2b EventView 清空会话 / 删除项目弹窗绑定 show 并在打开�
   });
 });
 
+// ── T3 静默删除防护 ──
 check('T3 三处确认处理在入场完成前返回（ready 门禁）', function () {
   [['ChatView', CHAT, 'doDeleteConv'], ['EventView', EVENT, 'doClearConv'], ['EventView', EVENT, 'confirmProjectDelete']].forEach(
     function (row) {
@@ -91,6 +110,7 @@ check('T3 三处确认处理在入场完成前返回（ready 门禁）', functio
       assert.ok(/if\s*\(!\w+\.ready\)\s*return/.test(body), row[0] + ' ' + row[2] + ' 需在 ready 前直接返回，杜绝不可见态删除');
     }
   );
+  // 关闭路径需复位 ready，避免复用残留
   ['closeDelPopover', 'closeClearConv', 'closeProjectDel'].forEach(function (name) {
     const src = name === 'closeDelPopover' ? CHAT : EVENT;
     const body = fnBody(src, name);
@@ -99,6 +119,7 @@ check('T3 三处确认处理在入场完成前返回（ready 门禁）', functio
   });
 });
 
+// ── T4 行为：隐藏帧 → 挂 show ──
 check('T4 askDeleteConv：nextTick 帧仍隐藏，随后挂 show 并进入 ready', function () {
   const sandbox = {
     delPopover: { open: false, show: true, ready: true, convId: '', pos: {} },
@@ -129,6 +150,7 @@ check('T4 askDeleteConv：nextTick 帧仍隐藏，随后挂 show 并进入 ready
   assert.strictEqual(result.ready, true, '入场完成后应进入 ready');
 });
 
+// ── T5 行为：删除项目确认携带正确 scope ──
 check('T5 quickDeleteKnowledge 打开时绑定 scope，确认删除以该 scope 调用', function () {
   const sandbox = { projectDel: { open: false, show: false, ready: false, scope: '' } };
   let deletedScope = null;

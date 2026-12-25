@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
+# phase-1-skill-analysis.sh — 功能提取
+# 读取 SKILL.md，提取 metadata、commands、capabilities、resource_types
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 source "$SCRIPT_DIR/lib/utils.sh"
 source "$SCRIPT_DIR/lib/chain-verify.sh"
 
+# Load config and discover available services dynamically
 source "$SCRIPT_DIR/lib/config.sh"
-discover_hcloud_services >/dev/null
+discover_hcloud_services >/dev/null  # populate cache
 export SERVICES_CLI_COMMA
 
 PHASE_NUM=1
@@ -31,6 +34,7 @@ run_phase1() {
     return 1
   fi
 
+  # Extract metadata via Python (write to temp file to avoid bash escaping issues)
   local py_tmp; py_tmp=$(mktemp)
   cat > "$py_tmp" << 'PYANALYSIS'
 import json, re, os, sys
@@ -41,6 +45,7 @@ skill_dir = sys.argv[2]
 with open(sk_file, 'r', encoding='utf-8') as f:
     text = f.read()
 
+# Extract YAML frontmatter
 m = re.match(r'^---\s*\n(.*?)\n---', text, re.DOTALL)
 if not m:
     print(json.dumps({'error': 'No YAML frontmatter found'}))
@@ -65,6 +70,7 @@ for line in yaml_text.split('\n'):
     elif 'Triggers include:' in line:
         pass
 
+# Better approach: extract description block
 desc_match = re.search(r'description: \|(.*?)(?:^tags:|\Z)', text, re.DOTALL | re.MULTILINE)
 desc_text = ''
 if desc_match:
@@ -78,6 +84,7 @@ if desc_match:
         if not triggers:
             triggers = [t.strip().strip(',').strip().strip('"').strip("'") for t in trig_raw.replace(',', ' ').split() if t.strip()]
 
+# Also check frontmatter Trigger: / Triggers: field (some skills use this instead of "Triggers include:")
 if not triggers:
     _trig_line = re.search(r'^[Tt]rigger[s]?\s*:\s*(.+)$', yaml_text, re.MULTILINE)
     if _trig_line:
@@ -87,14 +94,17 @@ if not triggers:
         else:
             triggers = [t.strip().strip('"').strip("'") for t in re.split(r'[,;]', _trig_raw) if t.strip()]
 
+# Fallback: use tags as triggers if no explicit triggers found (ISSUE-003)
 if not triggers and tags:
     triggers = list(tags)
 
+# Fallback: extract keywords from description text if still no triggers
 if not triggers and desc_text:
     _desc_kw = re.findall(r'"([^"]{2,40})"', desc_text)
     if _desc_kw:
         triggers = _desc_kw[:10]
 
+# Extract capabilities by looking for sections
 cap_list = []
 cap_create = []
 cap_update = []
@@ -117,18 +127,23 @@ if overview:
                 elif '\u5220\u9664' in c or '\u56de\u6536' in c or 'delete' in c.lower() or 'reclaim' in c.lower():
                     cap_delete.append(c)
 
+# Extract commands from code blocks across ALL sections (not just Core Commands)
 commands = []
 cmd_id = 0
 
+# Helper: detect service from text
+# Uses dynamic service list from config.sh (SERVICES_CLI_FALLBACK covers 36+ services)
 _detect_svc_list = None
 def _get_svc_list():
     global _detect_svc_list
     if _detect_svc_list is None:
         import os
+        # Try comma-joined list from config.sh first
         comma_list = os.environ.get('SERVICES_CLI_COMMA', '')
         if comma_list:
             _detect_svc_list = comma_list.split(',')
         else:
+            # Fallback to comprehensive static list
             _detect_svc_list = [
                 'bss', 'ecs', 'vpc', 'evs', 'eip', 'iam', 'rds', 'dns', 'obs', 'ims', 'as', 'elb',
                 'nat', 'cdn', 'cce', 'scm', 'ces', 'rfs', 'ucs', 'dcs', 'kps', 'cfw', 'hss',
@@ -151,6 +166,7 @@ def _replace_bare_var(m):
     val = defaults.get(var, 0)
     return 'request.%s = %s' % (param, val)
 
+# Helper: build executable SDK snippet for a method
 def build_sdk_snippet(svc, method_name, request_class, code_block):
     snippet_lines = [
         'import os, json',
@@ -195,10 +211,13 @@ def build_sdk_snippet(svc, method_name, request_class, code_block):
             rl = re.sub(r'=\s*"ORDER_ID"', "= ''", rl)
             rl = re.sub(r'=\s*"CARD_ID"', "= ''", rl)
             rl = re.sub(r'=\s*"your_domain_id"', "= ''", rl)
+            # Replace bare variable assignments: request.offset = offset → request.offset = 0
             rl = re.sub(r'request\.(\w+)\s*=\s*(offset|limit|page|index|count|num|size|start|end)\s*$', _replace_bare_var, rl)
             snippet_lines.append(rl)
     else:
         snippet_lines.append('request = %s()' % request_class)
+    # Auto-fill common required parameters with safe defaults
+    # Read overrides from templates/test-defaults.json if it exists
     defaults_path = os.path.join(skill_dir, 'templates', 'test-defaults.json')
     param_defaults = {}
     if os.path.isfile(defaults_path):
@@ -207,6 +226,7 @@ def build_sdk_snippet(svc, method_name, request_class, code_block):
                 param_defaults = json.load(df).get('request_defaults', {})
         except Exception:
             pass
+    # Built-in safe defaults for common BSS parameters
     from datetime import datetime, timedelta
     _now = datetime.utcnow()
     builtin_defaults = {
@@ -216,11 +236,13 @@ def build_sdk_snippet(svc, method_name, request_class, code_block):
         'trade_time_end': (_now + timedelta(days=30)).strftime('%Y-%m-%dT23:59:59Z'),
     }
     builtin_defaults.update(param_defaults)
+    # Check which request.xxx assignments are already set
     set_params = set()
     for line in snippet_lines:
         m2 = re.match(r'request\.(\w+)\s*=', line)
         if m2:
             set_params.add(m2.group(1))
+    # Add missing parameters with defaults (guarded by hasattr to avoid AttributeError)
     for param, value in builtin_defaults.items():
         if param not in set_params:
             if isinstance(value, str):
@@ -235,6 +257,7 @@ def build_sdk_snippet(svc, method_name, request_class, code_block):
     snippet_lines.append('    print(str(response)[:2000])')
     return '\n'.join(snippet_lines)
 
+# 1. Extract from ALL code blocks (bash, python, etc.) across the entire SKILL.md
 bt = chr(96)
 bt3 = bt * 3
 all_code_blocks = re.findall(bt3 + r'(\w+)?\s*\n(.*?)' + bt3, text, re.DOTALL)
@@ -263,6 +286,8 @@ for lang, block in all_code_blocks:
             })
 
     elif lang == 'bash' or lang == 'sh' or lang == '':
+        # 合并反斜杠续行: "cmd \ 换行 --args" → "cmd --args" 单行完整命令,
+        # 避免多行命令被拆行后只保留 "cmd \" 导致用例不可执行。
         block = re.sub(r'\\\s*\n', ' ', block)
         for cl in block.strip().split('\n'):
             cl = cl.strip()
@@ -292,6 +317,7 @@ for lang, block in all_code_blocks:
                     'is_write': is_write
                 })
 
+# 2. Fallback: extract from markdown table rows in Core Commands section
 if not commands:
     core_section = re.search(r'##.*\u6838\u5fc3\u547d\u4ee4.*?(?=## |\Z)', text, re.DOTALL)
     if not core_section:
@@ -310,6 +336,9 @@ if not commands:
                 continue
             clean_cmd = re.sub(r'<[^>]+>', '', cmd_text).strip()
             clean_cmd = re.sub(r'\s+', ' ', clean_cmd)
+            # Skip entries that are not real executable commands (ISSUE-001:
+            # parameter names like kubectl, --bin-dir, bin in backticks were
+            # extracted as independent script paths, causing all test cases to fail)
             if not (clean_cmd.startswith('hcloud ') or clean_cmd.startswith('python3 ')
                    or clean_cmd.startswith('bash ') or clean_cmd.startswith('curl ')
                    or clean_cmd.startswith('from ') or clean_cmd.startswith('sh ')):
@@ -332,6 +361,8 @@ if not commands:
                 'is_write': is_write
             })
 
+# Scan references/*.md for additional commands (ISSUE-008: some skills put
+# command variants in references/ docs, not in SKILL.md body).
 _refs_dir = os.path.join(skill_dir, 'references')
 if os.path.isdir(_refs_dir):
     for _rf in sorted(os.listdir(_refs_dir)):
@@ -396,6 +427,7 @@ if os.path.isdir(_refs_dir):
                                 'is_write': any(kw in _cl.lower() for kw in ['create', 'delete', 'update', 'destroy'])
                             })
 
+# Detect resource types
 resource_types = []
 res_patterns = {
     'ecs': ['ecs', 'instance', '\u4e91\u670d\u52a1\u5668', '\u5f39\u6027\u4e91\u670d\u52a1\u5668'],
@@ -415,6 +447,7 @@ for rtype, patterns in res_patterns.items():
 
 has_write = any(c.get('is_write') for c in commands)
 
+# Scripts list
 scripts = []
 scripts_dir = os.path.join(skill_dir, 'scripts')
 if os.path.isdir(scripts_dir):
@@ -429,6 +462,7 @@ if os.path.isdir(refs_dir):
         if f.endswith('.md'):
             refs.append('references/%s' % f)
 
+# 文档一致性检查(#003): SKILL.md 中引用的 references/*.md 是否存在
 doc_checks = {'referenced_refs': [], 'missing_refs': []}
 _md_mentions = sorted(set(re.findall(r'references/([\w\-\.]+\.md)', text)))
 doc_checks['referenced_refs'] = ['references/%s' % m for m in _md_mentions]
@@ -436,9 +470,12 @@ for m in _md_mentions:
     if not os.path.isfile(os.path.join(skill_dir, 'references', m)):
         doc_checks['missing_refs'].append('references/%s' % m)
 
+# 禁用文件类型检查(issue#37): skill 包不应包含 .bak/.template/.orig/.rej 等
+# 残留/模板文件, 不符合 skill 编写要求。
 _FORBIDDEN_EXT = ('.bak', '.template', '.orig', '.rej', '.swp', '~')
 forbidden_files = []
 for _root, _dirs, _files in os.walk(skill_dir):
+    # 精确匹配路径段中的 .git(避免子串误伤, 如 my.git.repo)
     if '.git' in _root.split(os.sep):
         continue
     for _f in sorted(_files):
@@ -447,6 +484,7 @@ for _root, _dirs, _files in os.walk(skill_dir):
             forbidden_files.append(os.path.join(_root, _f).replace(skill_dir + os.sep, ''))
 doc_checks['forbidden_files'] = forbidden_files
 
+# Also read templates/test-vars.json for SDK/CLI test cases
 test_vars_path = os.path.join(skill_dir, 'templates', 'test-vars.json')
 if os.path.isfile(test_vars_path):
     try:
@@ -457,10 +495,11 @@ if os.path.isfile(test_vars_path):
             cmd_desc = tc.get('name', tc.get('command', ''))[:80]
             cmd_raw = tc.get('command', '')
             exe = tc.get('executor', 'sdk')
+            # Auto-detect executor from command content
             if cmd_raw.startswith('python3 scripts/') or cmd_raw.startswith('python3 ./scripts/'):
                 exe = 'script'
             elif cmd_raw.startswith('python3 -c '):
-                exe = 'cli'
+                exe = 'cli'  # one-liner SDK import check, run as bash
             elif cmd_raw.startswith('hcloud '):
                 exe = 'cli'
             is_write_cmd = any(kw in cmd_raw.lower() for kw in ['create', 'delete', 'update', 'activate', 'reclaim', 'destroy'])
@@ -475,6 +514,7 @@ if os.path.isfile(test_vars_path):
     except Exception:
         pass
 
+# Add scripts/ entries as executable commands
 for s in scripts:
     cmd_id_val = 'CMD-%02d' % (len(commands)+1)
     is_write = any(kw in s.lower() for kw in ['create', 'delete', 'cleanup', 'destroy'])
@@ -524,6 +564,7 @@ PYANALYSIS
   local end_ts; end_ts=$(date +%s)
   local duration=$((end_ts - start_ts))
 
+  # Count commands for summary
   local cmd_count
   cmd_count=$(echo "$analysis" | python3 -c "import json,sys; d=json.load(sys.stdin); print(len(d.get('commands', [])))")
   local trig_count
@@ -574,14 +615,17 @@ PYEOF
   echo ""
   info "提取结果: ${cmd_count} 条命令, ${trig_count} 个触发词, ${res_count} 种资源类型"
   info "写操作: $(echo "$analysis" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('has_write_operations', False))")"
+  # 触发词缺失提示: frontmatter triggers 为空会导致 Phase 1 partial
   if [ "$trig_count" -eq 0 ]; then
     warn "⚠️ 未提取到触发词 — SKILL.md frontmatter 缺少 triggers 或为空, Phase 1 判定为 partial"
   fi
+  # 文档一致性: SKILL.md 引用了但 references/ 下不存在的文件
   local missing_refs
   missing_refs=$(echo "$analysis" | python3 -c "import json,sys; d=json.load(sys.stdin); print(' '.join(d.get('doc_checks', {}).get('missing_refs', [])))" 2>/dev/null)
   if [ -n "$missing_refs" ]; then
     warn "⚠️ SKILL.md 引用了缺失的 references 文件: $missing_refs"
   fi
+  # 禁用文件检查(issue#37): .bak/.template 等残留文件
   local forbidden
   forbidden=$(echo "$analysis" | python3 -c "import json,sys; d=json.load(sys.stdin); print(' '.join(d.get('doc_checks', {}).get('forbidden_files', [])))" 2>/dev/null)
   if [ -n "$forbidden" ]; then
@@ -603,6 +647,7 @@ if trigs:
 "
 }
 
+# Parse args: getopts for -s, pre-filter --skill (getopts can't handle --long)
 SKILL_DIRS=()
 _rest=()
 while [ $# -gt 0 ]; do

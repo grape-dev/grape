@@ -1,3 +1,11 @@
+/*
+ * Issue #1310 — runtimes 引擎展示位（卡片 / 详情 / 复制）口径统一（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy runtimes.js；Vue 迁移后统一走 engineDisplayName。
+ *   1. 展示名优先级：display_name → engine_name → name → instance_name
+ *   2. 卡片、详情弹窗、复制/下拉标签都调用同一函数（不各自拼）
+ *   3. 有别名时「别名（原名）」双显；无值显示 —（不出现 undefined）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

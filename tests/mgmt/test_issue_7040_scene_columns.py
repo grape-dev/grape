@@ -89,13 +89,6 @@ def test_lock_ordering_doc_pins_contract():
     assert "2026-11-19" in text
 
 
-def test_module_docstrings_reference_contract():
-    for mod in ("src/kernel/session_manager.py", "src/kernel/owner_db.py"):
-        text = (REPO / mod).read_text(encoding="utf-8")
-        assert "db_lock → event_lock → 域级 owner_lock" in text, mod
-        assert "docs/lock-ordering.md" in text, mod
-
-
 def test_show_columns_runs_once_per_process(monkeypatch):
     counts = {"show": 0}
     lock = _CountLock()

@@ -1,3 +1,20 @@
+/*
+ * Issue #4707 — 「AGENT 节点状态」卡片按场景节点派生（前端源码级 + 纯函数行为回归）
+ *
+ * 运行：node tests/js/test_issue_4707_agent_status_card.js
+ *
+ * 缺陷：卡片原样遍历 `tk.agent_statuses`（/issues/mine 字段，后端此前固定 5 节点），
+ *   4 节点场景多画 SRE；且 `loadDetailExtras` 刷新把 `pipeline.data` 置 null，
+ *   卡片与「流水线场景」卡一起闪断、随视图/入口间歇消失。
+ *
+ * 验证点：
+ *   1. 状态码 0/1/2/3/4/5 → pending/running/completed/failed/cancelled/skipped。
+ *   2. 场景节点派生：4 节点 → 4 行无 sre，label 取 name||id||tag，seq 取 latest_event.seq。
+ *   3. 兜底过滤：pipeline.data 未就绪时按已知节点集合过滤 agent_statuses，绝不复活 sre；
+ *      从未加载过（无帧）→ 整卡不渲染。
+ *   4. 刷新不闪断：loadDetailExtras 只置 loading、不清空 data；旧帧带 task 身份。
+ *   5. 卡片接线：sm 补 skipped、两个挂载点共用同一 computed、双语文案齐备。
+ */
 'use strict'
 
 const assert = require('node:assert')
@@ -32,6 +49,7 @@ function readLocale(lang) {
   )
 }
 
+// lib 是 ESM（Vue 侧 import）——复制成临时 .mjs 后动态 import，与 test_issue_2649 同款做法。
 function loadLib() {
   assert.ok(fs.existsSync(LIB_PATH), '缺少纯函数模块 lib/agentStatusCard.js')
   const tmp = path.join(os.tmpdir(), 'agentStatusCard-' + process.pid + '.mjs')
@@ -49,6 +67,7 @@ const NODES_4 = [
   { id: 'qa', tag: 'qa', name: 'QA', node_status: 0, latest_event: null },
 ]
 
+// 后端旧口径（固定 5 节点）字段形态：4 节点场景会多一条 sre
 const STATUSES_5 = [
   { agent: 'vod', label: 'VOD', status: 'completed', status_num: 2, latest_seq: 11, latest_title: '' },
   { agent: 'issue', label: 'Issue', status: 'completed', status_num: 2, latest_seq: 12, latest_title: '' },

@@ -74,7 +74,7 @@ SPLIT_STAGE_MAX_LINES = 150
 SPLIT_ENTRY_MAX_LINES = 80
 SPLIT_LEGACY_LONG_FUNCS = {
     "src/domains/runtime/engine/service.py": frozenset({
-        "enqueue_task", "_check_stale_queued_tasks", "claim_by_tag", "_claim_by_tag_impl", "claim",
+        "enqueue_task", "_check_stale_queued_tasks", "claim_by_tag", "claim",
         "_update_task_status_once", "_cascade_event_terminal_impl",
         "_recover_stale_dispatched", "_create_auto_advance_a2a", "requeue_task",
         "report_messages", "_auto_advance_after_complete",
@@ -207,7 +207,7 @@ def _allow_kwarg(rel: str) -> set[str]:
 
 
 _LEGACY_LOCALS = {
-    "src/domains/runtime/engine/service.py": {"claim", "claim_by_tag", "_claim_by_tag_impl", "report_messages"},
+    "src/domains/runtime/engine/service.py": {"claim", "claim_by_tag", "report_messages"},
 }
 
 

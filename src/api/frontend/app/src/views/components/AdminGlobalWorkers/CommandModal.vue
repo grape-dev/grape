@@ -25,6 +25,8 @@ defineProps([
   'copy',
   'installResult',
 ])
+// 文案仍走 admin.global_workers 命名空间：组件内自取短键 tr()，
+// 语言切换由 useI18n 统一驱动，不复制页面语言状态。
 import { useI18n } from '../../../composables/useI18n.js'
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)

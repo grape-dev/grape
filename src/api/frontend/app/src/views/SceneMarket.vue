@@ -1,9 +1,9 @@
 <template>
-  
+  <!-- 单一根元素：fragment 根 + 根级 Teleport(AGModal) 组合会让 Vue unmount 遍历 anchor 撞 null -->
   <div :class="['sm', { 'sm--detail': !!detailId }]">
-    
+    <!-- ═══ 市场主页 ═══ -->
     <template v-if="!detailId">
-      
+      <!-- 一级 Tab：场景 / 技能 -->
       <div class="sm__top">
         <div class="seg-bar sm__seg">
           <a class="ac">{{ tt('scenes_tab') }}</a>
@@ -12,7 +12,7 @@
         </div>
       </div>
       <div class="sm__body">
-        
+        <!-- 精选场景 -->
         <section v-if="featured.length" class="wb-market-section">
           <div class="sec-title">
             {{ tt('featured_scenes') }}
@@ -34,7 +34,7 @@
           </div>
         </section>
 
-        
+        <!-- 全部场景 -->
         <section class="wb-market-section">
           <div class="cd-h apple-search sm__search">
             <h2>
@@ -118,7 +118,7 @@
                 @experience="onExperience(s)"
               />
             </div>
-            
+            <!-- 分页器 -->
             <div v-if="scenes.length" class="sm__pager">
               <button class="bt bt-o bt-s" :disabled="page <= 1" @click="goPage(page - 1)">
                 ‹
@@ -152,7 +152,7 @@
       </div>
     </template>
 
-    
+    <!-- ═══ 场景详情页 ═══ -->
     <template v-else>
       <AGBreadcrumb :items="detailCrumbs" />
       <TinyLoadingTip v-if="detailLoading" :text="tc('loading')" />
@@ -165,7 +165,7 @@
         </div>
       </div>
       <template v-else-if="detail">
-        
+        <!-- 头部卡片 -->
         <div class="sm__dhead">
           <div class="sm__dhead-top">
             <div :class="['scn-ic', catBg(detail), 'sm__dic']">
@@ -217,7 +217,7 @@
           </div>
         </div>
 
-        
+        <!-- 详情页签 -->
         <div class="sm__tabs">
           <a :class="['sm__tab', { ac: detailTab === 'ov' }]" @click="setDetailTab('ov')">{{
             tt('tab_overview')
@@ -235,7 +235,7 @@
         </div>
 
         <template v-if="detailTab === 'ov'">
-          
+          <!-- 执行流程 + 场景介绍 -->
           <div class="cd-h sm__sech">
             <h2>{{ tt('execution_flow') }}</h2>
           </div>
@@ -284,7 +284,7 @@
             </div>
           </div>
 
-          
+          <!-- 用户评论 -->
           <div class="cd-h sm__sech">
             <h2>
               {{ tt('user_comments') }}<span class="sm__count">{{ comments.total }}</span>
@@ -323,7 +323,7 @@
           </div>
         </template>
 
-        
+        <!-- 技能套件 -->
         <template v-else-if="detailTab === 'suite'">
           <div class="cd-h sm__sech2">
             <h2>{{ tt('tab_suite') }}</h2>
@@ -361,7 +361,7 @@
           </div>
         </template>
 
-        
+        <!-- 场景实践 -->
         <template v-else>
           <div class="cd-h sm__sech2">
             <h2>{{ tt('tab_practice') }}</h2>
@@ -394,10 +394,10 @@
       </template>
     </template>
 
-    
+    <!-- ═══ 应用场景弹窗（高级选项） ═══ -->
     <AGModal :open="applyCtx.open" :title="tt('apply_scene')" @close="applyCtx.open = false">
       <div class="sm__form sm__modal">
-        
+        <!-- 场景名称（weekly-09：每次应用可编辑，预填模板名） -->
         <div class="sm__fld">
           <label class="sm__lbl">{{ tt('apply_scene_name_label') }}</label>
           <input
@@ -411,12 +411,12 @@
             {{ applyCtx.sceneNameError }}
           </div>
         </div>
-        
+        <!-- 华为云提示 -->
         <div v-if="applyCtx.isHwCloud" class="sm__hwhint">
           ☁ {{ td('hw_hint') }}
           <a class="sm__hwlink" @click="G.app.nav('settings')">{{ td('hw_goto_settings') }}</a>
         </div>
-        
+        <!-- 工作分支 -->
         <div class="sm__fld">
           <label class="sm__lbl">{{ td2('dashboard.work_branch') }}</label>
           <div class="sm__row">
@@ -438,7 +438,7 @@
             <AGButton size="sm" @click="createBranch">{{ td2('common.create') }}</AGButton>
           </div>
         </div>
-        
+        <!-- 自定义配置项 -->
         <div class="sm__fld">
           <label class="sm__lbl">{{ td2('dashboard.custom_config') }}</label>
           <div class="sm__cf-list">
@@ -497,7 +497,7 @@
       </template>
     </AGModal>
 
-    
+    <!-- ═══ 场景名称冲突弹窗 ═══ -->
     <AGModal
       :open="conflict.open"
       :title="tt('scene_name_conflict_title')"
@@ -517,7 +517,7 @@
       </template>
     </AGModal>
 
-    
+    <!-- ═══ 体验确认弹窗 ═══ -->
     <AGModal
       :open="expConfirm.open"
       :title="
@@ -547,7 +547,7 @@
       </template>
     </AGModal>
 
-    
+    <!-- ═══ 体验进度弹窗 ═══ -->
     <AGModal :open="expModal.open" :title="tt('experience')" @close="cancelExperience">
       <div class="sm__exp sm__modal">
         <div class="sm__exp-txt">{{ expModal.text }}</div>
@@ -563,7 +563,7 @@
       </template>
     </AGModal>
 
-    
+    <!-- ═══ 分享我的实践 ═══ -->
     <AGModal
       :open="shareCtx.open"
       :title="tt('share_my_practice')"
@@ -597,7 +597,7 @@
       </template>
     </AGModal>
 
-    
+    <!-- ═══ 想要更多通用场景：留言弹窗 ═══ -->
     <AGModal
       :open="wishCtx.open"
       :title="tt('wish_cta_title')"
@@ -631,7 +631,7 @@
       </template>
     </AGModal>
 
-    
+    <!-- ═══ 应用后凭据/缺件引导（Issue #5515）═══ -->
     <SceneApplyGuideDialog
       :open="applyGuide.open"
       :guide="applyGuide.data"
@@ -658,11 +658,11 @@ import { nextSceneName as pickSceneName } from '@/lib/scene-name'
 import { sceneSummary } from '../lib/plainTextSummary.js'
 
 const G = globalThis
-
+// Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
 const showPlugins = pluginsEnabled()
 
-
-
+// ── I18N helpers（老壳 skills.* 命名空间为主）──
+// 陷阱：t(key) 找不到返回 key 本身（truthy），|| 兜底不生效——必须与完整 key 比对
 function tt(key, vars) {
   const full = 'skills.' + key
   const v = G.I18N.t(full, vars)
@@ -734,7 +734,7 @@ const keyDefaults = {
   exp_confirm_exists_warning: '已存在，体验将在此项目上应用 Loop 配置。',
   exp_confirm_btn: '继续体验',
 }
-
+// 详情页局部文案（老代码是硬编码中文，保持一致）
 const D = {
   deleted: '已删除',
   label_skill: '技能',
@@ -761,7 +761,7 @@ function td(key) {
   }
   return D[key]
 }
-
+// toast 类文案（skills.toast.*）——同样规避 I18N 返回 key 本身的陷阱
 function tf(key, def) {
   const full = 'skills.' + key
   const v = G.I18N.t(full)
@@ -789,7 +789,7 @@ function td2(key) {
   return v && v !== key ? v : map[key] || key
 }
 
-
+// ── Agent 图标+颜色映射（与老 _AGENT_META 一致；分类底色用壳里 sc-bg 渐变类）──
 const AGENT_META = {
   vod: { icon: '🔍', label: 'VOD', color: '#B07A8B' },
   issue: { icon: '📋', label: 'Issue', color: '#B8857A' },
@@ -824,8 +824,8 @@ function onIconErr(e) {
 function skillName(sk) {
   return sk.display_name || sk.name || sk.skill || ''
 }
-
-
+// 数字圆点/徽章配色：老代码 bgColor+'22' 十六进制拼 alpha，删除态用 var(--r)22 是非法 CSS（坑#5）
+// 这里统一改 color-mix，明暗主题都安全
 function numStyle(sk) {
   const bg = sk.skill_deleted ? 'var(--r)' : agentMeta(sk).color || 'var(--a)'
   return { background: 'color-mix(in srgb, ' + bg + ' 13%, transparent)', color: bg }
@@ -835,7 +835,7 @@ function badgeStyle(sk) {
   return { background: 'color-mix(in srgb, ' + bg + ' 9%, transparent)', color: bg }
 }
 
-
+// ── 市场列表状态 ──
 const cats = ref([])
 const catTree = ref([])
 const activeL1 = ref(0)
@@ -897,7 +897,7 @@ function stale() {
 }
 
 function loadFeatured() {
-  
+  // limit>0 才会应用管理台的精排顺序，并一次取回全部精选供前端轮换窗口
   G.API.get('/scenes/market?sort=latest&featured_only=1&scope=official&limit=50')
     .then(function (d) {
       if (!stale()) featuredAll.value = d.scenes || []
@@ -983,7 +983,7 @@ function setPageSize(v) {
 
 const props = defineProps({ initialDetailId: { type: String, default: '' } })
 
-
+// Issue #5002：过滤空值/字面量 undefined|null，避免把坏 id 当合法详情路由。
 function normalizeDetailId(v) {
   if (v === undefined || v === null) return null
   const s = String(v)
@@ -991,7 +991,7 @@ function normalizeDetailId(v) {
   return s
 }
 
-
+// ── 详情页状态 ──
 const detailId = ref(normalizeDetailId(props.initialDetailId))
 const detail = ref(null)
 const detailLoading = ref(false)
@@ -1008,7 +1008,7 @@ const isOfficial = computed(
 )
 const detailSkills = computed(() => (detail.value && detail.value.skills) || [])
 
-
+// ── Issue #6577 / #6780：详情页签 / 场景介绍 / 赞踩 / 实践 / 留言 / 评论 ──
 const detailTab = ref('ov')
 
 const fullSummary = computed(function () {
@@ -1018,7 +1018,7 @@ const fullSummary = computed(function () {
 const bannerSummary = computed(function () {
   return sceneSummary(fullSummary.value, 90)
 })
-
+// 变量来源 = scene_market.preset_custom_fields；敏感项不展示默认值。
 const sceneVariables = computed(function () {
   var raw = (detail.value && detail.value.preset_custom_fields) || '[]'
   var list = []
@@ -1297,7 +1297,7 @@ function openDetail(id) {
   resetSceneComments()
   loadDetailData(detailId.value)
 }
-
+// Issue #5002：卡片点击先校验场景对象，对齐 SkillsView.openScene 的 !s || !s.id 守卫。
 function onCardOpen(s) {
   if (!s || !s.id) return
   openDetail(s.id)
@@ -1321,7 +1321,7 @@ function loadDetailData(id) {
       detailError.value = (e && e.message) || ''
       detailErrorStatus.value = status
       detailLoading.value = false
-      
+      // 400/422 属入口参数缺失，自动回退场景列表；404/其他保留文案与重试入口。
       if (status === 400 || status === 422) {
         G.app.showToast(detailErrorText.value)
         backToMarket()
@@ -1345,10 +1345,10 @@ const detailCrumbs = computed(function () {
   ]
 })
 
+// renderSceneDetail 全局契约由入口 entries/scene-market.js 持有（fresh mount + initialDetailId），
+// 组件内不再覆盖——旧实例闭包在 unmount 后不会更新 DOM
 
-
-
-
+// ── 应用场景（高级选项弹窗）──
 const applyCtx = reactive({
   open: false,
   sceneId: 0,
@@ -1402,17 +1402,17 @@ function onApply(s) {
       : typeof s.skills === 'string' && s.skills
         ? s.skills.split(',')
         : []
-  
+  // weekly-09 修正：按技能集判断华为云场景（_applyScene 第二参已改 display_name，不能再比 name）
   var isHw = skillsArr.indexOf('huawei-cloud') >= 0
-  
-  
+  // weekly-09 修订：删除「已应用预检」——每次应用都是全新场景（后端 custom-{uuid}），
+  // 同一用户基于同一模板建多个场景是正当需求，没有覆盖语义
   showApplyModal(s, owner, repoName, s.display_name || s.name || '', isHw)
 }
-
-
-
+// 同名冲突时自动阶梯命名：通用开发 → 通用开发（副本）→ 通用开发（副本 2）…
+// 市场「应用」要求一步落到项目场景里，不能因为撞名让用户停在弹窗里猜原因。
+// 20 次上限与仓库内同名场景的容忍度对齐：超过则回退原名并显示冲突文案，避免无限尝试。
 var APPLY_NAME_SUFFIX_LIMIT = 20
-
+// 纯函数在 lib/scene-name.js（node 单测覆盖），这里只注入语言包文案与上限
 function nextSceneName(base, names) {
   return pickSceneName(base, names, {
     suffix: tt('apply_scene_copy_suffix'),
@@ -1427,7 +1427,7 @@ function fetchSceneNames(owner, repoName, cb) {
   var forSceneId = applyCtx.sceneId
   G.API.get('/scenes?repo=' + encodeURIComponent(repoFullOf(owner, repoName)))
     .then(function (d) {
-      
+      // 代次校验：快速切换场景时，上一轮的名单不得套到当前场景
       if (!applyCtx.open || applyCtx.sceneId !== forSceneId) return
       var names = ((d && d.scenes) || []).map(function (x) {
         return x.name || x.display_name || ''
@@ -1448,7 +1448,7 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
   applyCtx.sceneName = sceneName || ''
   applyCtx.sceneNameError = ''
   applyCtx.isHwCloudScene = !!isHwCloudScene
-  applyCtx.workBranch = 'main' 
+  applyCtx.workBranch = 'main' // 老代码语义：默认选中 main，分支列表回来后校正（含 catch 兜底，勿留空——select :value 空值匹配不到 option 会显示空白）
   applyCtx.branches = [{ name: 'main' }]
   applyCtx.showNewBranch = false
   applyCtx.newBranchName = ''
@@ -1458,7 +1458,7 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
   applyCtx.repoSceneNames = []
   applyCtx.autoRenamed = false
   applyCtx.open = true
-  
+  // 撞名预检：模板名在仓库里已存在时直接给出「（副本）」名字，避免 409 无感失败
   fetchSceneNames(owner, repoName, function (names) {
     if (!applyCtx.open || !applyCtx.sceneId) return
     var want = (applyCtx.sceneName || '').trim()
@@ -1467,11 +1467,11 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
     if (picked) {
       applyCtx.sceneName = picked
     } else {
-      
+      // 阶梯用尽（QA I-3）：保持原名并亮出冲突文案，交给用户手改，不得把输入框清空
       applyCtx.sceneNameError = tt('apply_scene_name_conflict_inline')
     }
   })
-  
+  // 加载分支列表
   G.API.get('/scenes/branches/' + owner + '/' + repoName)
     .then(function (b) {
       if (!applyCtx.open) return
@@ -1483,11 +1483,11 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
         : applyCtx.branches[0].name
     })
     .catch(function () {
-      
+      // 分支列表拉取失败（如仓库 bot token 失效 502）：保留 main 兜底且必须选中，否则下拉显示空白
       applyCtx.branches = [{ name: 'main' }]
       applyCtx.workBranch = 'main'
     })
-  
+  // 华为云场景：注入 AK/SK 只读配置项
   if (isHwCloudScene) {
     G.API.get('/settings/credentials')
       .then(function (credData) {
@@ -1500,7 +1500,7 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
         addField('HUAWEICLOUD_SDK_SK', '', { readOnlyKey: true })
       })
   }
-  
+  // weekly-09：无覆盖语义——每次应用都是全新场景，不再回填旧高级选项
 }
 function addField(name, value, opts) {
   opts = opts || {}
@@ -1570,7 +1570,7 @@ function confirmApply() {
     G.app.showToast(td2('dashboard.branch_required') || '工作分支不能为空')
     return
   }
-  
+  // 收集校验 custom fields（复用老壳共享校验器）
   for (var i = 0; i < applyCtx.fields.length; i++) {
     var f = applyCtx.fields[i]
     if (!f.name) continue
@@ -1595,7 +1595,7 @@ function confirmApply() {
         preset: !!f.preset,
       }
     })
-  
+  // weekly-09：场景名称必填（空名/撞名时弹窗保留，改名重试）
   var sceneDisplayName = (applyCtx.sceneName || '').trim()
   if (!sceneDisplayName) {
     applyCtx.sceneNameError = tt('apply_scene_name_empty')
@@ -1612,8 +1612,8 @@ function confirmApply() {
     sceneDisplayName
   )
 }
-
-
+// ── 应用后凭据/缺件引导（Issue #5515）──
+// 有缺件弹三段引导（可关闭不阻断，关闭即走原跳转）；无缺件保持原 toast + 跳转。
 const applyGuide = reactive({
   open: false,
   data: { credential: [], missing: [], empty: true },
@@ -1694,14 +1694,14 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
         })
     })
     .catch(function (e) {
-      
+      // weekly-09：失败时弹窗保留，用户改名重试（409 撞名直接落在名称输入框下方）
       applyCtx.busy = false
       applyCtx.open = true
       var msg = (e && (e.message || (e.detail && e.detail.message))) || ''
       if (e && e.status === 409 && !applyCtx.autoRenamed) {
         var base = (applyCtx.sceneName || '').trim()
         fetchSceneNames(applyCtx.owner, applyCtx.repoName, function (names) {
-          
+          // 弹窗已关闭或已自愈过 → 丢弃迟到回调，禁止静默重提
           if (!applyCtx.open || applyCtx.autoRenamed) return
           var fixed = nextSceneName(base, names)
           if (fixed && fixed !== base) {
@@ -1722,8 +1722,8 @@ function selectRepoAndNav(fullName) {
   return G.API.get('/repos/managed')
     .then(function (d) {
       var repos = d.repos || []
-      
-      
+      // 统一走 shell 的仓库下拉渲染：组织仓库只显示「组织仓库」，普通仓库按平台分组。
+      // 这里不能再手工拼 full_name，否则会把组织仓库的标签覆盖成真实仓库名。
       if (typeof G.app._updateSidebarRepos === 'function') {
         G.app._updateSidebarRepos(repos)
       }
@@ -1734,7 +1734,7 @@ function selectRepoAndNav(fullName) {
     })
 }
 
-
+// ── 场景名称冲突 ──
 const conflict = reactive({ open: false, message: '', fullName: '' })
 function showConflict(message, fullName) {
   conflict.message = message || ''
@@ -1747,7 +1747,7 @@ function gotoRepoScenes() {
   else G.app.nav('dash')
 }
 
-
+// ── 场景体验 ──
 const expConfirm = reactive({ open: false, applied: false, fullName: '', sceneId: 0 })
 const expModal = reactive({ open: false, pct: 0, text: '', done: false })
 let expTimer = null
@@ -1835,7 +1835,7 @@ onBeforeUnmount(function () {
 
 onMounted(function () {
   if (detailId.value) {
-    
+    // renderSceneDetail 入口路径：直接进详情（须先设 _currentView，否则 stale 守卫会丢弃加载结果）
     G.window._currentView = 'scene-detail'
     detailLoading.value = true
     detailError.value = ''
@@ -1843,7 +1843,7 @@ onMounted(function () {
   } else {
     loadMarket()
   }
-  
+  // popstate 回放 scene-detail（#scene-detail/xx）时重进详情
   var onPop = function (e) {
     if (e.state && e.state.view === 'scene-detail' && e.state.param != null) {
       const normalized = normalizeDetailId(e.state.param)
@@ -1855,15 +1855,15 @@ onMounted(function () {
     }
   }
   G.window.addEventListener('popstate', onPop)
-  
+  // app.js 每次 nav 都重挂载组件，无需自卸载 listener（壳整体换内容）
 })
 </script>
 
 <style scoped>
 .sm__top {
   margin-bottom: 20px;
-  
-
+  /* 2026-11-16：72% 玻璃叠在 --bg 页面上与背景同色，区块里的卡片没有轮廓；
+     改实心亮面 + 发丝描边（与 dashboard 场景详情同口径）。 */
   background: var(--c);
   border: 1px solid var(--hairline);
   border-radius: 18px;
@@ -1942,7 +1942,7 @@ onMounted(function () {
   outline: none;
 }
 
- 
+/* ── 详情页 ── */
 .sm__back {
   margin-bottom: 16px;
 }
@@ -1950,8 +1950,8 @@ onMounted(function () {
   padding: 28px 32px;
   margin-bottom: 20px;
   border-radius: 18px;
-  
-
+  /* 2026-11-16：72% 玻璃叠在 --bg 页面上与背景同色，区块里的卡片没有轮廓；
+     改实心亮面 + 发丝描边（与 dashboard 场景详情同口径）。 */
   background: var(--c);
   border: 1px solid var(--hairline);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
@@ -2055,8 +2055,8 @@ onMounted(function () {
   margin: 24px 0 12px;
 }
 .sm__flow-wrap {
-  
-
+  /* 2026-11-16：72% 玻璃叠在 --bg 页面上与背景同色，区块里的卡片没有轮廓；
+     改实心亮面 + 发丝描边（与 dashboard 场景详情同口径）。 */
   background: var(--c);
   border: 1px solid var(--hairline);
   border-radius: 18px;
@@ -2398,7 +2398,7 @@ onMounted(function () {
   border-radius: 999px;
 }
 
- 
+/* ── 弹窗内部 ── */
 .sm__form {
   display: flex;
   flex-direction: column;
@@ -2585,7 +2585,7 @@ onMounted(function () {
 .sm {
   min-height: 100%;
 }
- 
+/* weekly-09：应用弹窗的场景名称输入 */
 .sm__scenename {
   width: 100%;
   box-sizing: border-box;
@@ -2606,13 +2606,13 @@ onMounted(function () {
   color: var(--r);
   line-height: 1.5;
 }
- 
+/* Issue #5002：详情加载失败时提供返回/重试入口 */
 .sm__derror-actions {
   display: flex;
   gap: 8px;
   margin-top: 10px;
 }
- 
+/* ── Issue #6577：二轴分类 / 页签 / 赞踩 / 介绍 / 实践 / 留言 ── */
 .sm__axis {
   display: flex;
   flex-wrap: wrap;
@@ -2867,7 +2867,7 @@ onMounted(function () {
   justify-content: center;
 }
 
- 
+/* Loop 详情页对齐工作台视觉规范：扁平卡片（1px #e7e7e7 / 14px 圆角 / 无阴影）、下划线页签、13px 字阶 */
 .sm--detail .sm__dhead {
   margin-bottom: 14px;
   padding: 20px 24px;
@@ -2952,7 +2952,7 @@ onMounted(function () {
   color: var(--wb-subtle, #86868b);
 }
 .sm--detail .sm__dactions { gap: 8px; }
- 
+/* 详情「应用」按钮沿用市场卡片应用钮：墨色实底 28px、6px 圆角 */
 #mainView #pageContent .sm--detail .sm__dactions .sm__apply-btn {
   height: 28px !important;
   min-height: 28px !important;
@@ -3189,10 +3189,10 @@ onMounted(function () {
 }
 </style>
 
-
-
-
-
+<!-- 场景市场弹窗（应用 / 留言 / 分享 / 冲突 / 体验确认 / 体验进度）对齐工作台弹窗规范
+     （原型 .modal / .modal-head / .modal-body / .modal-foot / .field）。
+     AGModal 经 teleport 挂到 body，外壳只带组件自身 scopeId，scoped 规则命中不了外壳与 AG 控件内部元素，
+     因此这些覆盖只能放在非 scoped 块；选择器按弹窗内容块的 .sm__modal 标记限定。 -->
 <style>
 body .a-modal__mask:has(.sm__modal) {
   background: rgba(0, 0, 0, 0.28);
@@ -3240,7 +3240,7 @@ body .a-modal:has(.sm__modal) .a-modal__footer {
   gap: 8px;
   background: var(--c, #fff);
 }
- 
+/* 弹窗按钮取工作台通用按钮皮肤：32px 高、0 16 内距、10px 圆角、13px/400 字阶 */
 body .a-modal:has(.sm__modal) .a-btn {
   box-sizing: border-box;
   height: 32px;
@@ -3288,7 +3288,7 @@ body .a-modal:has(.sm__modal) .a-btn:focus-visible {
   outline: 2px solid rgba(0, 113, 227, 0.45);
   outline-offset: 1px;
 }
- 
+/* 表单字段：12px/600 灰标签 + 白底描边控件（原型 .field） */
 body .a-modal:has(.sm__modal) .sm__form {
   gap: 14px;
 }

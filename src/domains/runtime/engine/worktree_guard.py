@@ -1589,14 +1589,16 @@ def validate_workdir_issue_consistency(cwd: str, issue_id: str,
             f"workdir issue mismatch: cannot parse issue number from workdir "
             f"'{cwd}' (expected issues/{task_issue}/... layout) but task is for "
             f"issue #{task_issue} (agent={agent_type or 'unknown'}); aborting "
-            f"task start to prevent cross-issue worktree pollution"
+            f"task start to prevent cross-issue worktree pollution "
+            f"(see docs/issue-3441/workdir-pollution-baseline-rebuild.md)"
         )
     if workdir_issue != task_issue:
         return False, (
             f"workdir issue mismatch: workdir '{cwd}' belongs to issue "
             f"#{workdir_issue} but task is for issue #{task_issue} "
             f"(agent={agent_type or 'unknown'}); aborting task start to prevent "
-            f"cross-issue worktree pollution"
+            f"cross-issue worktree pollution "
+            f"(see docs/issue-3441/workdir-pollution-baseline-rebuild.md)"
         )
     return True, ""
 

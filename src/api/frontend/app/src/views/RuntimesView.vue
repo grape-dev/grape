@@ -7,7 +7,7 @@
         <div class="rtv-sunset-banner-text">{{ t('sunset_banner.text') }}</div>
       </div>
     </div>
-    
+    <!-- ═══ 顶部工具栏：tab + 刷新 + 搜索 + 添加设备 ═══ -->
     <div class="rtv-toolbar">
       <div class="wb-runtime-tabs">
         <button type="button" :aria-pressed="tab === 'engines'" @click="switchTab('engines')">{{ t('tab.engines') }}</button>
@@ -58,17 +58,17 @@
       </button>
     </div>
 
-    
+    <!-- ═══ 加载/错误/空态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
     <TinyLoadingTip v-else-if="!loaded" :text="tc('loading')" />
     <EmptyState v-else-if="isEmpty" :title="t('empty.no_engines_title')" :desc="t('empty.no_engines_sub')">
       <button class="rtv-addbtn" @click="openAddDevicePanel()">+ {{ t('action.add_device') }}</button>
     </EmptyState>
 
-    
+    <!-- ═══ 主内容 ═══ -->
     <template v-else>
-      
-      
+      <!-- 筛选标签栏 -->
+      <!-- 汇总统计栏（Issue #4952：总数/分布取服务端匹配结果集） -->
       <div v-if="summaryTotal > 0" class="wb-runtime-stats" :class="{ 'wb-runtime-stats--workers': tab === 'workers' }">
         <div class="wb-runtime-stat">
           <strong>{{ summaryTotal }}</strong>
@@ -90,9 +90,9 @@
       </section>
       <div class="rtv-filters">
         <span class="rtv-filter-lbl">{{ t('filter_label') }}</span>
-        
+        <!-- 分组标题（用户 2026-11-18 裁定：范围 / 类型 / 归属 三组各带标题，只改文案不改行为） -->
         <span class="rtv-fgrp">{{ t('fgrp_range') }}</span>
-        
+        <!-- Issue #473：范围筛选（全部/仓库/个人） -->
         <span
           v-for="opt in RT_RANGE_OPTIONS"
           :key="'rg' + opt.key"
@@ -100,8 +100,8 @@
           @click="setRange(opt.key)"
           >{{ t(opt.labelKey) }}</span
         >
-        
-
+        <!-- 类型组/范围组 → 归属组：竖线按归属组自身渲染条件挂，不能挂在 availTypes 上
+             （某些范围下没有已知类型档时，两根竖线会一起消失，两个「个人」就贴在一起了） -->
         <span v-if="availScopes.length" class="rtv-chip-sep"></span>
         <span v-if="availScopes.length" class="rtv-fgrp">{{ t('fgrp_scope') }}</span>
         <span
@@ -185,7 +185,7 @@
         >
       </div>
 
-      
+      <!-- 图例 -->
       <div class="rtv-legend">
         <span class="rtv-legend-lbl">{{ t('devspace.legend_label') }}</span>
         <span v-for="(v, k) in HEALTH_NAMES" :key="k" class="rtv-legend-item">
@@ -198,7 +198,7 @@
         </span>
       </div>
 
-      
+      <!-- Engines 卡片网格 -->
       <template v-if="tab === 'engines'">
         <div v-if="!filteredEngines.length">
           <EmptyState
@@ -253,13 +253,13 @@
                 class="rtv-vstale"
                 :title="t('label.worker_version_stale_hint')"
                 >⬆ {{ t('label.worker_version_stale') }}</span
-              >
+              ><!-- B5：沙箱平台禁用徽标（红边框警示，不再新建沙箱） -->
               <span
                 v-if="rt.is_sandbox && rt.platform_enabled === false"
                 class="rtv-pdisabled"
                 :title="t('label.platform_disabled_tip')"
                 >⏸ {{ t('label.platform_disabled') }}</span
-              >
+              ><!-- 角色标签全部停用：与「未分配」区分，否则会被误读成从未配置 -->
               <span
                 v-if="rt.roles_disabled"
                 class="rtv-rdisabled"
@@ -303,7 +303,7 @@
                 <span class="rtv-k">{{ t('label.tags') }}</span
                 ><span v-html="engineTagSummary(rt.agent_tags)"></span>
               </div>
-              
+              <!-- Issue #5326：网格卡片仅展示「参与广播」状态文本（只读），修改入口在详情弹窗 -->
               <div class="rtv-kv" :title="t('label.broadcast_enabled_hint')">
                 <span class="rtv-k">{{ t('label.broadcast_enabled') }}</span>
                 <span :class="isBroadcastEnabled(rt) ? 'rtv-bc-on' : 'rtv-bc-off'">{{
@@ -317,7 +317,7 @@
               <div class="rtv-kv">
                 <span class="rtv-k">{{ t('health_score') }}</span> <span v-html="healthScoreHtml(rt)"></span>
               </div>
-              
+              <!-- Issue #865：模型（配置模型优先，回退最近使用；title 说明来源） -->
               <div class="rtv-kv rtv-kv-full" :title="engineModelTooltip(rt)">
                 <span class="rtv-k">{{ t('label.model') }}</span>
                 <span class="rtv-vellipsis">{{ engineModelDisplay(rt) }}</span>
@@ -405,7 +405,7 @@
         </div>
       </template>
 
-      
+      <!-- Workers 卡片网格 -->
       <template v-else>
         <EmptyState
           v-if="!devices.length"
@@ -495,7 +495,7 @@
                       {{ rk }}
                     </span>
                   </span>
-                  
+                  <!-- 卡片的仓库芯片只读；绑定增删走「仓库」作用域弹窗 -->
                 </div>
               </div>
               <button
@@ -506,8 +506,8 @@
                 {{ t('action.revoke') }}
               </button>
             </div>
-            
-
+            <!-- B5：沙箱平台行（cred_type=sandbox）——平台名只读展示；进平台页走右侧「详情」按钮
+                 （2026-11-18 用户裁定：去掉带 ↗ 的平台链接，点详情按钮即可，避免同一行两个入口） -->
             <div v-if="d.cred_type === 'sandbox' && d.platform" class="rtv-wcard-plat">
               <span class="rtv-k">{{ t('label.sandbox_platform') }}</span>
               <span class="rtv-plat-name">☁ {{ d.platform }}</span>
@@ -619,7 +619,7 @@
       </template>
     </template>
 
-    
+    <!-- ═══ 引擎详情弹窗 ═══ -->
     <div v-if="engineDetail" class="rtv-modal-ov" @click.self="closeEngineDetail()">
       <div class="rtv-engdetail" role="dialog" aria-modal="true" :aria-label="engineDetail.alias || engineDisplayName(engineDetail)">
         <div class="rtv-ed-head">
@@ -673,7 +673,7 @@
             <span class="rtv-k">{{ t('label.worker') }}</span>
             {{ engineDetail.worker_name || (engineDetail.is_local ? t('label.local') : '—') }}
           </div>
-          
+          <!-- Issue #865：配置模型 + 最后使用 -->
           <div class="rtv-kv">
             <span class="rtv-k">{{ t('label.model_configured') }}</span>
             <span :title="engineModelTooltip(engineDetail)" class="rtv-vellipsis">{{
@@ -692,7 +692,7 @@
             <span class="rtv-k">IP</span>
             {{ engineDetail.worker_ip || '—' }}
           </div>
-          
+          <!-- Issue #4349：engine_uid 比对结果（DB 行 uid vs 引擎上报 uid，stale 标记） -->
           <div class="rtv-kv">
             <span class="rtv-k">{{ t('label.engine_uid') }}</span>
             <span
@@ -729,7 +729,7 @@
             </button>
           </div>
         </div>
-        
+        <!-- Issue #865：最近使用模型（按用量 Top 3，来源 agent_tasks 上报） -->
         <div class="rtv-ed-sec">
           <div class="rtv-ed-sechead">
             <span>{{ t('label.recent_models') }}</span>
@@ -749,9 +749,9 @@
             </div>
           </div>
         </div>
-        
-
-
+        <!-- Issue #5326：引擎级「是否参与广播」开关（默认开；无权限只读回显）。
+             裁定：开关只在详情弹窗内可改，网格卡片不再内嵌（卡片点击本身是打开详情，
+             内嵌 checkbox 与「点卡片开详情」手势互相干扰）。 -->
         <div class="rtv-ed-sec">
           <div class="rtv-ed-sechead">
             <span>{{ t('label.broadcast_enabled') }}</span>
@@ -770,7 +770,7 @@
             <span>{{ isBroadcastEnabled(engineDetail) ? t('label.broadcast_on') : t('label.broadcast_off') }}</span>
           </label>
         </div>
-        
+        <!-- 场景标签 -->
         <div class="rtv-ed-sec">
           <div class="rtv-ed-sechead">
             <span>{{ t('label.scene_tags') }}</span>
@@ -798,7 +798,7 @@
           </div>
           <div class="rtv-muted rtv-ed-desc">{{ edSceneTagsDesc }}</div>
         </div>
-        
+        <!-- 角色标签 -->
         <div class="rtv-ed-sec">
           <div class="rtv-ed-sechead">
             <span>{{ t('label.role_tags') }}</span>
@@ -836,7 +836,7 @@
             </label>
           </div>
         </div>
-        
+        <!-- 最大并发 -->
         <div class="rtv-ed-sec">
           <div class="rtv-ed-sechead">
             <span>{{ t('label.max_concurrent') }}</span>
@@ -855,7 +855,7 @@
             <span class="rtv-muted">{{ t('label.max_concurrent_desc') }}</span>
           </div>
         </div>
-        
+        <!-- 本地技能 -->
         <div class="rtv-ed-sec">
           <div class="rtv-ed-sechead">
             <span
@@ -895,7 +895,7 @@
             </div>
           </div>
         </div>
-        
+        <!-- Issue #3169 / #5490：插件面板（installed 启停 + desired 可编辑 + 缺件请求安装排队态） -->
                 <div v-if="showPlugins" class="rtv-ed-sec rtv-ed-last">
                   <div class="rtv-ed-sechead">
                     <span>
@@ -962,7 +962,7 @@
                         </div>
                       </div>
                     </div>
-                    
+                    <!-- desired_plugins 可编辑（整体覆盖 PUT） -->
                     <div class="rtv-plugin-desired">
                       <div class="rtv-plugin-desired-h">{{ t('label.plugin_desired') }}</div>
                       <span v-if="!rtvPluginDesired.length" class="rtv-muted">{{
@@ -999,7 +999,7 @@
                         {{ t('label.plugin_add') }}
                       </button>
                     </div>
-                    
+                    <!-- 缺件请求安装（落队后显示排队态） -->
                     <div v-if="rtvPluginMissing.length" class="rtv-plugin-missing">
                       <span class="rtv-plugin-missing-h">{{
                         t('label.plugin_missing_hint', { count: rtvPluginMissing.length })
@@ -1022,7 +1022,7 @@
               </div>
             </div>
 
-            
+            <!-- Issue #5490：期望插件选择弹窗（复用 #5461 分组/搜索/确定落库模式） -->
             <div v-if="rtvPluginPicker.open" class="rtv-modal-ov" @click.self="closeRtPluginPicker()">
               <div class="rtv-plugin-picker">
                 <div class="rtv-plugin-picker-head">
@@ -1074,7 +1074,7 @@
               </div>
             </div>
 
-    
+    <!-- ═══ 技能详情弹窗 ═══ -->
     <div v-if="skillDetail" class="rtv-modal-ov" @click.self="skillDetail = null">
       <div class="rtv-skilldetail">
         <div class="rtv-sd-head">
@@ -1107,7 +1107,7 @@
       </div>
     </div>
 
-    
+    <!-- ═══ scope 切换弹窗 ═══ -->
     <div v-if="scopeSwitcher.open" class="rtv-modal-ov" @click.self="scopeSwitcher.open = false">
       <div class="rtv-scopemodal">
         <div class="rtv-sm-title">{{ t('label.scope_short') }}</div>
@@ -1127,7 +1127,7 @@
           <span>{{ scopeShort(sc) }}</span>
         </label>
         <div v-if="scopeSwitcher.scope === 'repo'" class="rtv-sm-repo">
-          
+          <!-- Issue #5237：仓库作用域支持绑定多个仓库（逗号/换行分隔，首个为主仓库） -->
           <textarea
             v-model="scopeSwitcher.repoKeysText"
             class="rtv-sm-input rtv-sm-textarea"
@@ -1144,7 +1144,7 @@
       </div>
     </div>
 
-    
+    <!-- ═══ 添加设备侧边栏 ═══ -->
     <div v-if="addPanel.open" class="rtv-side-ov" @click.self="closeAddDevicePanel()">
       <div class="rtv-sidebar">
         <div class="rtv-sb-head">
@@ -1169,7 +1169,7 @@
           <button class="rtv-sb-close" @click="closeAddDevicePanel()">✕</button>
         </div>
         <div class="rtv-sb-body">
-          
+          <!-- 选项一：生成凭据 -->
           <div class="rtv-sb-sec">
             <div class="rtv-sb-opt" @click="toggleCredSection">
               <div class="rtv-sb-opt-ic">
@@ -1207,7 +1207,7 @@
               </svg>
             </div>
             <div v-if="credExpanded" class="rtv-sb-area">
-              
+              <!-- 凭据表单 / 生成结果 -->
               <template v-if="!credResult">
                 <div class="rtv-credbox">
                   <div class="rtv-cred-t">{{ t('credential.gen_title') }}</div>
@@ -1310,7 +1310,7 @@
               </template>
             </div>
           </div>
-          
+          <!-- 选项二：生成沙箱凭据（沙箱平台 worker，B1 移植） -->
           <div class="rtv-sb-sec">
             <div class="rtv-sb-opt" @click="toggleSbSection">
               <div class="rtv-sb-opt-ic">
@@ -1378,7 +1378,7 @@
                       placeholder="owner/repo"
                     />
                   </div>
-                  
+                  <!-- 沙箱平台（后台注册表驱动，不硬编码） -->
                   <div class="rtv-cred-fld">
                     <label>{{ t('credential.sandbox_platform') }}</label>
                     <select v-model="sbCredForm.platform" class="rtv-cred-input">
@@ -1388,7 +1388,7 @@
                       </option>
                     </select>
                   </div>
-                  
+                  <!-- 平台连接信息：装完 worker 启动时自动上报 Provider（端点/凭据/证书） -->
                   <div class="rtv-cred-fld">
                     <label>{{ t('credential.sandbox_conn_title') }}</label>
                     <label class="rtv-cred-lbl2">API URL <span class="rtv-req">{{ t('credential.sandbox_conn_required') }}</span></label>
@@ -1397,8 +1397,8 @@
                     <label class="rtv-cred-lbl2">API Key</label>
                     <input v-model="sbCredForm.apiKey" type="password" class="rtv-cred-input" autocomplete="new-password" :placeholder="t('credential.sandbox_key_ph')" />
                     <div class="rtv-cred-desc">{{ t('credential.sandbox_key_desc') }}</div>
-                    
-
+                    <!-- [DevBox 对接] 平台差异字段按所选平台 ui_schema 渲染（注册表驱动，不硬编码）：
+                         必填项/字段集随各平台 schema 声明（cubesandbox → SSL 证书；devbox → 网关/TLS 组） -->
                     <template v-for="grp in sbSchemaGroups" :key="grp.title">
                       <div v-if="grp.title" class="rtv-cred-desc" style="margin-top: 8px; font-weight: 600; color: var(--t2)">{{ grp.title }}</div>
                       <template v-for="f in grp.fields" :key="f.name">
@@ -1481,7 +1481,7 @@
               </template>
             </div>
           </div>
-          
+          <!-- 选项三：AI Devspace -->
           <div class="rtv-sb-sec">
             <div class="rtv-sb-opt dev" @click="toggleDevSection">
               <div class="rtv-sb-opt-ic dev">
@@ -1608,7 +1608,7 @@
               </div>
             </div>
           </div>
-          
+          <!-- 选项四：DevBox 沙箱（admin 配置 devbox_relay_url 才渲染；AK/SK 自动换发 API Key） -->
           <div v-if="devboxAutoEnabled" class="rtv-sb-sec">
             <div class="rtv-sb-opt dev" @click="dbxExpanded = !dbxExpanded">
               <div class="rtv-sb-opt-ic dev"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 12h4M18 9v6M16 9v6M8 9v2"/></svg></div>
@@ -1619,8 +1619,8 @@
               <svg class="rtv-sb-chev" :class="{ open: dbxExpanded }" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--t3)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
             </div>
             <div v-if="dbxExpanded" class="rtv-sb-area">
-              
-
+              <!-- [LLM 凭据来源提示 12-04] 创建前/后都常驻：沙箱内引擎按用户级两级路由取模型凭据
+                   （select_llm_cred：引擎专属→common），未配置黄底警示 + 深链 #account/llm。 -->
               <div
                 class="rtv-llm-hint"
                 :class="{ 'rtv-llm-hint--warn': dbxLlmReady === false }"
@@ -1633,9 +1633,9 @@
                   :title="t('devbox.go_config')"
                 >{{ t('devbox.go_config') }} ↗</a>
               </div>
-              
-
-
+              <!-- [DevBox 已生成态 12-03] 已有自动换发凭据时不再给生成表单（服务端 409 限一枚）：
+                   展示已生成凭据 + 限一枚提示 + 管理/吊销位置（Workers 设备卡）。
+                   生成成功当次仍优先展示 Token 结果（dbxResult），关闭后再展开走已生成视图。 -->
               <div v-if="dbxExisting && !dbxResult && !dbxInstall" class="rtv-credbox">
                 <div class="rtv-cred-t">{{ t('devbox.existing_title') }}</div>
                 <div class="rtv-cred-fld">
@@ -1648,12 +1648,12 @@
                   <label v-if="dbxExisting.relay_key_name" class="rtv-cred-lbl2">{{ t('devbox.existing_key_name') }}</label>
                   <code v-if="dbxExisting.relay_key_name" class="rtv-cred-code">{{ dbxExisting.relay_key_name }}</code>
                   <div v-if="dbxExisting.relay_key_name" class="rtv-cred-desc">{{ t('devbox.existing_key_desc') }}</div>
-
-
-
-
-
-
+<!-- [凭据探测 12-22] 已有 appkey 的可用性来自 Worker list_templates
+                       回报：pending/valid/invalid。invalid 时点「重新校验」会自动
+                       回收旧 Key 再换发（无手工 API key 入口，AK/SK 见 General Settings）。
+                       [P1-5] 展示 validation_status/validation_error/effective_state：
+                       unknown（历史空态）绝不渲染成「可用」；effective_state 为
+                       blocked_* 时优先按阻断态展示。 -->
                   <div
                     v-if="dbxExisting.validation_status || dbxExisting.validation_effective_state"
                     class="rtv-dbx-validation"
@@ -1704,9 +1704,9 @@
                   </div>
                 </div>
               </div>
-              
-              
-
+              <!-- [DevBox 第四卡] 表单/结果同盒：结果态展示 Token + worker 一键安装命令 -->
+              <!-- [二期 12-05] 一键安装轮询态最优先：排队后 5s 轮询 /api/devbox/credentials/install-status
+                   （排队中/安装机安装中 → 成功进已生成视图 / 失败红字+吊销重建指引，无重试按钮 spec §〇-17）。 -->
               <div v-else class="rtv-credbox">
                 <template v-if="dbxInstall">
                   <div class="rtv-cred-t">{{ t('devbox.auto_install_btn') }}</div>
@@ -1716,8 +1716,8 @@
                     </div>
                     <div v-else-if="dbxInstall.status === 'failed' || dbxInstall.status === 'aborted'">
                       <div class="rtv-cred-err">{{ t('devbox.install_failed', { reason: dbxInstall.failure_reason || dbxInstall.status }) }}</div>
-                      
-
+                      <!-- [12-07] 失败原因只是脚本末条 Error；完整 tail 折叠在这里，别让人
+                           只能看到 "exit code 1" 去猜。无 tail 时不渲染。 -->
                       <details v-if="dbxInstall.log_excerpt" style="margin-top: 8px">
                         <summary class="rtv-cred-desc" style="cursor: pointer">{{ t('devbox.install_details') }}</summary>
                         <pre class="rtv-cred-log" style="margin-top: 6px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; font-size: 11px; line-height: 1.5; padding: 8px; border-radius: 6px; background: var(--bg2, rgba(127,127,127,.08)); color: var(--t)">{{ dbxInstall.log_excerpt }}</pre>
@@ -1754,14 +1754,14 @@
                     <div class="rtv-cred-desc">{{ t('devbox.max_sandboxes_desc') }}</div>
                     <div class="rtv-cred-desc">{{ t('devbox.form_desc') }}</div>
                     <div class="rtv-cred-btns" style="margin-top: 12px">
-                      
-
+                      <!-- [二期 12-05] 池有健康安装机 → 主按钮即「一键安装」（凭据签发+自动排队装 worker）；
+                           无机 → 维持原「生成」+ 手动装命令形态（spec §三-4）。 -->
                       <button class="bt bt-p" :disabled="dbxBusy" @click="doDevboxAutoCreate()">{{ dbxPoolOk ? t('devbox.auto_install_btn') : t('devbox.create') }}</button>
                       <button class="bt bt-o" @click="dbxExpanded = false">{{ t('action.cancel') }}</button>
                     </div>
                     <div v-if="dbxPoolOk === false" class="rtv-cred-desc" style="margin-top: 6px">{{ t('devbox.manual_install_hint') }}</div>
-                    
-
+                    <!-- 生成失败就地展示（红字）——配额满等确定性错误转瞬即逝的 toast 留不住人；
+                         detail 带 console_url 时把控制台字样渲染成新页签超链接 -->
                     <div v-if="dbxError" class="rtv-cred-err">
                       <template v-if="dbxError.url && dbxError.text.includes(DBX_CONSOLE_LABEL)">
                         {{ dbxError.text.split(DBX_CONSOLE_LABEL)[0] }}<a
@@ -1842,19 +1842,19 @@ import { useDevboxCredentials } from '../composables/useDevboxCredentials.js'
 
 const G = globalThis
 const showSunsetBanner = Date.now() < Date.parse('2026-12-31T00:00:00+08:00')
-
+// Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
 const showPlugins = pluginsEnabled()
 
-
-
-
+// ═══ 常量（与老代码一致） ═══
+// 配色：Tailwind 600（亮色）/ 400（暗色）双档，全部走页面内 CSS 变量，
+// 药丸只用「基色 14% 淡底 + 基色实字」，一个公式吃两主题。
 const HEALTH_NAMES = {
   online: 'online',
   recently_lost: 'recently_lost',
   offline: 'offline',
   about_to_gc: 'about_to_gc',
 }
-
+// 徽章底色由 CSS 用 color-mix 现算（16% / 暗色 22%），这里只留一个基色给圆点用
 const HEALTH_BADGE = {
   online: { color: 'var(--rtv-ok)', bg: 'var(--rtv-ok)' },
   recently_lost: { color: 'var(--rtv-warn)', bg: 'var(--rtv-warn)' },
@@ -1883,7 +1883,7 @@ const SCENE_TAG_COLORS = {
   'api-skill-dev': 'var(--rtv-scn-api-skill-dev)',
   'blog-publish': 'var(--rtv-scn-blog-publish)',
 }
-
+// Issue #3396：chat 进角色标签值域（与后端 AGENT_TAGS 对账锁定，6 角色）
 const RT_TAG_COLORS = {
   all: 'var(--rtv-tg-all)',
   vod: 'var(--rtv-tg-vod)',
@@ -1894,9 +1894,9 @@ const RT_TAG_COLORS = {
   chat: 'var(--rtv-tg-chat)',
 }
 const RT_TAG_OPTIONS = ['all', 'vod', 'issue', 'coding', 'qa', 'sre', 'chat']
-
-
-
+// 不参与「场景可用角色」过滤的角色档（Issue #3396 复审 b 方案）：
+// all = 互斥哨兵；chat = 对话助手能力位，不属于任何流水线场景（场景节点的 tag 只有
+// vod/issue/coding/qa/sre），若让它参与场景过滤，绑了场景的引擎永远勾不上 Chat。
 const SCENE_FILTER_EXEMPT_TAGS = ['all', 'chat']
 const HEALTH_ORDER = { online: 0, recently_lost: 1, offline: 2, about_to_gc: 3 }
 const DEV_STATUS_COLORS = {
@@ -1916,13 +1916,13 @@ const DEV_STATUS_COLORS = {
   'cde.1004': 'var(--rtv-bad)',
 }
 const BUSY_STATES = ['cde.0001', 'cde.0003', 'cde.0005', 'cde.0006', 'cde.0007', 'cde.0008']
-
-
-
+// B2 待定数值：分页档位只读服务端下发的 window.__FEATURES__.ui（src/api/frontend_flags.py），
+// 未配置时为 <undecided: ...> 占位，前端不写入默认值/边界，此时一次拉取全部；登记见
+// docs/10-design/grape-context/pending-values.md。
 const _UI = uiConfig()
 const PAGE_SIZE_OPTIONS = _UI.pageSizes
 
-
+// ═══ 状态 ═══
 const tab = ref('engines')
 const loaded = ref(false)
 const loadError = ref('')
@@ -1930,10 +1930,10 @@ const runtimes = ref([])
 const devices = ref([])
 const rtTotal = ref(0)
 const devTotal = ref(0)
-
+// Issue #4952：统计口径改用服务端匹配结果集的健康分布（与分页解耦）
 const rtHealthStats = ref(null)
 const devHealthStats = ref(null)
-
+// Issue #4952：筛选档位改为服务端 facets（q/scope/range 后全量去重，翻页/选中不漂移）
 const rtFacets = ref(null)
 const devFacets = ref(null)
 const page = ref(1)
@@ -1946,14 +1946,14 @@ const filterType = ref('')
 const filterScope = ref('')
 const filterScene = ref([])
 const filterTag = ref([])
-
+// Issue #473：范围筛选（后端 range 参数 all/repo/user）——旧 runtimes.js _RT_RANGE_OPTIONS 移植
 const rtRange = ref('all')
 const RT_RANGE_OPTIONS = [
   { key: 'all', labelKey: 'rt_range_all' },
   { key: 'repo', labelKey: 'rt_range_repo' },
   { key: 'user', labelKey: 'rt_range_user' },
 ]
-
+// Issue #1167：是否存在用户激活的筛选（与 clearFilters 重置范围保持一致）
 const hasActiveFilters = computed(function () {
   return !!(
     filterScope.value ||
@@ -1964,8 +1964,8 @@ const hasActiveFilters = computed(function () {
     (rtRange.value && rtRange.value !== 'all')
   )
 })
-
-
+// Issue #475/#498：健康帮助提示 key —— 后端口径（health_abnormal/health_reason）优先，
+// 旧缓存无字段时回退派生信号推导（与旧 runtimes.js _healthHelpHint 完全同序）
 function healthHintKey(rt) {
   if (!rt) return ''
   const h = rt.health || rt.status || 'offline'
@@ -2002,7 +2002,7 @@ function abnormalBorderColor(rt) {
     return 'var(--bar-bad)'
   return ''
 }
-
+// Issue #498：worker 版本落后是独立提示（琥珀标签），不参与异常描边
 function workerVersionStale(rt) {
   return !!(rt && rt.worker_version_stale)
 }
@@ -2010,11 +2010,11 @@ const sceneDropdown = ref(false)
 const tagDropdown = ref(false)
 const devAvailScopes = ref([])
 const devAvailTypes = ref([])
-
+// 场景标签缓存（dashboard.js typeof 引用的契约——entry 桥到 window）
 const sceneTagsCache = ref(null)
-
+// 引擎多源索引（Issue #364）
 const engineIndex = reactive({})
-
+// 引擎详情
 const engineDetail = ref(null)
 const edSceneTags = ref([])
 const edAgentTags = ref([])
@@ -2023,13 +2023,13 @@ const edSkillQuery = ref('')
 const skillScanning = ref(false)
 const skillDetail = ref(null)
 let skillScanDirty = false
-
+// scope 切换
 const scopeSwitcher = reactive({ open: false, cid: 0, scope: 'repo', repoKey: '', repoKeysText: '' })
-
+// 添加设备侧边栏
 const addPanel = reactive({ open: false })
 const credExpanded = ref(false)
 const devExpanded = ref(false)
-
+// [DevBox 第四卡 12-02] admin 配置 devbox_relay_url 才渲染（feature flag 门控）
 const devboxAutoEnabled = isFeatureEnabled('devbox_auto', false)
 const {
   dbxExpanded, dbxBusy, dbxForm, dbxResult, dbxError, DBX_CONSOLE_LABEL,
@@ -2047,7 +2047,7 @@ const {
 })
 const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeysText: '', maxConcurrent: 0 })
 const credResult = ref(null)
-
+// AI Devspace
 const devspaces = ref([])
 const devspaceLoading = ref(false)
 const devspaceError = ref(null)
@@ -2060,8 +2060,8 @@ const app = () => G.app
 function t(key, vars) {
   return G.I18N.t('runtimes.' + key, vars)
 }
-
-
+// 后端 warnings 只回稳定 code（不回异常原文）：文案在前端本地化，
+// 未登记的 code 走兜底文案并把 code 带上，便于排查。
 const WARN_I18N = {
   sandbox_provider_registration_failed: 'credential.warn_sandbox_provider_registration_failed',
 }
@@ -2069,8 +2069,8 @@ function warnText(code) {
   const key = WARN_I18N[code]
   return key ? t(key) : t('credential.warn_unknown', { code: String(code) })
 }
-
-
+// Issue #4349：engine_uid 比对结果——引擎上报 uid 未命中平台记录（stale）时的
+// 提示文案：列出近期失效上报的 uid 与次数，指向重新注册回填。
 function engineUidStaleTitle(rt) {
   const reps = rt && rt.engine_uid_stale_reports ? rt.engine_uid_stale_reports : []
   const uids = reps
@@ -2113,8 +2113,8 @@ function repoQs() {
   const repo = currentRepo()
   return repo && repo.fullName ? '?repo=' + encodeURIComponent(repo.fullName) : ''
 }
-
-
+// Issue #3169 P1-2：插件端点按 repo_key 鉴权（JWT 空 repo_key → 403），
+// 与壳层 currentRepo 同源，不放宽后端作用域校验。
 function repoKeyValue() {
   const repo = currentRepo()
   return repo ? repo.repoKey || repo.fullName || '' : ''
@@ -2161,19 +2161,19 @@ function relTime(iso) {
     return iso
   }
 }
-
-
+// Issue #701：worker/设备显示名唯一来源 runtime_credentials.name；空名统一占位「未命名设备」，
+// 不回退边端自报 device_name（#465 的回退口径已废弃，避免同一机器在不同页面叫不同名字）。
 function workerDisplayName(wk) {
   const n = String((wk && wk.name) || '').trim()
   return n || tc('unnamed_worker')
 }
-
-
+// Issue #1310：引擎显示名统一「引擎名（凭据名）」——引擎名取 display_name/engine_name/name，
+// instance_name 仅作最后兼容，避免展示设备派生名。
 function engineDisplayName(rt) {
   if (!rt) return ''
   return rt.display_name || rt.engine_name || rt.name || rt.instance_name || ''
 }
-
+// Issue #865：模型展示——配置模型（worker 上报/本机配置）优先 → 最近使用模型 → —
 function engineModelDisplay(rt) {
   const configured = (rt && rt.model_name) || ''
   if (configured) return configured
@@ -2223,8 +2223,8 @@ function healthScoreHtml(rt) {
   )
 }
 function engineTagSummary(tags) {
-  
-  
+  // 引擎卡片标签行只展示能力标签；engine:/scope:/scene: 为派生匹配行（卡片上已有
+  // 「引擎类型」「场景」「范围」行可读，口径同 DashboardView.plainTags），不重复显示
   const shown = (tags || []).filter(function (x) {
     return String(x || '').indexOf(':') < 0
   })
@@ -2249,11 +2249,11 @@ function sceneTagSummary(tags) {
     .join('')
 }
 function gotoProviderDetail(providerId) {
-  
+  // B5：凭据卡「详情」→ #sandbox/provider/{id}（app.nav 触发视图切换+history）
   if (G.app && G.app.nav) G.app.nav('sandbox', 'provider/' + providerId)
 }
 function platformDisabled(x) {
-  
+  // B5：沙箱引擎卡看 is_sandbox，凭据卡看 cred_type（后端两路字段）
   return !!((x.cred_type === 'sandbox' || x.is_sandbox) && x.platform_enabled === false)
 }
 function cardAlertStyle(rt) {
@@ -2272,10 +2272,10 @@ function canManage(d) {
   return !!(d.credential_id && isOwner(d))
 }
 
-
-
-
-
+// ═══ 数据加载 ═══
+// Issue #1167（MR 1008 口径）：空数据只在「无任何激活筛选」时才算真·空组织。
+// 有筛选时保持主内容渲染（筛选栏 + ✕ 清除 + 列表区内联「暂无引擎」），
+// 否则整条筛选栏会被居中空态顶掉，用户只能 F5 才能撤销筛选。
 const isEmpty = computed(
   () =>
     loaded.value &&
@@ -2291,9 +2291,9 @@ function pagedQuery(currentPage, pageSize) {
 }
 function loadRuntimesData() {
   let qs = pagedQuery(page.value, enginePageSize.value)
-  
+  // Issue #4952：搜索条件下发服务端，在分页切片前对全量可见集匹配
   if (search.value) qs += '&q=' + encodeURIComponent(search.value)
-  
+  // Issue #4952：type/scene/tag 下发服务端，在分页切片前对全量可见集过滤
   if (filterType.value) qs += '&type=' + encodeURIComponent(filterType.value)
   if (filterScene.value.length) qs += '&scene=' + encodeURIComponent(filterScene.value.join(','))
   if (filterTag.value.length) qs += '&tag=' + encodeURIComponent(filterTag.value.join(','))
@@ -2322,8 +2322,8 @@ function loadRuntimesData() {
       loaded.value = true
     })
 }
-
-
+// Issue #2133：场景解绑 / spawn_failed 降级的兜底入口——按解绑记录重建场景绑定
+// 并做任务绑定对账（幂等，可重复点）。正式界面不暴露运维面板，只给这一颗按钮。
 function readdEngine(rt) {
   G.app.showConfirm(t('label.readd_confirm'), function () {
     G.API.post('/settings/agent-runtimes/' + rt.id + '/readd' + repoQs(), {})
@@ -2371,7 +2371,7 @@ function loadRuntimeDevices() {
       loaded.value = true
     })
 }
-
+// Issue #364: 引擎多源索引
 function rebuildEngineIndex() {
   runtimes.value.forEach(function (rt) {
     if (rt && rt.id !== undefined) engineIndex[rt.id] = rt
@@ -2408,7 +2408,7 @@ function ensureSceneTags(cb) {
     })
 }
 
-
+// ═══ 筛选/分页 ═══
 function switchTab(t) {
   if (tab.value === t) return
   tab.value = t
@@ -2500,7 +2500,7 @@ function pagerButtons(which) {
     })
   return out
 }
-
+// 引擎表格分页：首末固定 + 当前页前后各一页，其余折叠为省略号
 const enginePageButtons = computed(function () {
   return pagerButtons('engines')
 })
@@ -2521,7 +2521,7 @@ function setWorkerPageSize(v) {
   devPage.value = 1
   loadRuntimeDevices()
 }
-
+// 跳页输入：非数字回落到当前页码，越界夹到首末页
 function engineGoto(raw, el) {
   const n = parseInt(String(raw == null ? '' : raw).replace(/[^\d]/g, ''), 10)
   if (!isNaN(n)) {
@@ -2540,12 +2540,12 @@ function workerGoto(raw, el) {
   }
   if (el) el.value = String(devPage.value)
 }
-
+// 筛选选项
 const availTypes = computed(() => {
   if (tab.value === 'engines') {
-    
+    // Issue #4952：类型档位优先取服务端 facets（全量去重），无 facets 回退当前页
     if (rtFacets.value && Array.isArray(rtFacets.value.types)) return rtFacets.value.types
-    
+    // [B6 尾/C08-A2] 类型筛选标签=后端 annotate 的 page_type 单源派生，前端零引擎名判定
     const types = []
     runtimes.value.forEach((e) => {
       const tn = e.page_type || ''
@@ -2569,16 +2569,16 @@ const availScopes = computed(() =>
   tab.value === 'engines' ? engAvailScopes.value : devAvailScopes.value || []
 )
 const availScenes = computed(() => {
-  
+  // Issue #4952：场景档位优先取服务端 facets，无 facets 回退当前页
   if (rtFacets.value && Array.isArray(rtFacets.value.scenes)) return rtFacets.value.scenes
   return [...new Set(runtimes.value.flatMap((rt) => rt.scene_tags || []))].filter(Boolean)
 })
-
-
-
+// 「角色标签」筛选下拉 = 固定角色档（与引擎详情弹窗 edTagOptions 同源）；
+// 数据派生的 agent_tags 里混着 engine:/scope:/scene: 冒号行，不能当角色档展示（用户 2026-11-18 裁定）
+// Issue #4952：facets.tags 仅供服务端筛选口径核对，不覆盖该固定角色档组。
 const availTags = RT_TAG_OPTIONS
-
-
+// Issue #4952：search/type/scene/tag 均已在服务端对全量可见集过滤（分页切片前），
+// 此函数仅保留页内排序，不再做任何二次过滤，避免前后端口径漂移。
 function filterEngines(list) {
   return list.slice()
 }
@@ -2598,13 +2598,13 @@ const sortedDevices = computed(() => {
 const summaryList = computed(() =>
   tab.value === 'engines' ? filteredEngines.value : sortedDevices.value
 )
-
-
+// Issue #4952：统计栏总数/分布取服务端匹配结果集（total/health_stats），
+// 与分页解耦；接口未返回 health_stats 时回退本地计算当前页，保持兼容。
 const summaryStats = computed(() =>
   tab.value === 'engines' ? rtHealthStats.value : devHealthStats.value
 )
-
-
+// Issue #4952：type/scene/tag 已随 q 一起下发服务端，health_stats/total 即
+// 「筛选后整体结果」口径（与分页解耦）；仅接口未返回 health_stats 时回退当前页统计。
 const summaryTotal = computed(() => {
   const stats = summaryStats.value
   if (stats && typeof stats.total === 'number') return stats.total
@@ -2635,7 +2635,7 @@ function sortByHealth(list) {
     return ha - hb
   })
 }
-
+// Issue #1310/#701：引擎按「引擎名（凭据名）」排序、设备按显示名（workerDisplayName）排序
 function sortListName(x) {
   if (x && Array.isArray(x.runtimes)) return workerDisplayName(x) || ''
   return engineDisplayName(x) || x.instance_name || x.name || ''
@@ -2648,7 +2648,7 @@ function sortByName(list) {
   })
 }
 
-
+// ═══ 刷新 ═══
 function refreshRuntimes() {
   stopDevspaceAuto()
   loaded.value = false
@@ -2678,7 +2678,7 @@ function refreshRuntimes() {
     .catch((e) => app().showToast(t('toast.refresh_failed', { msg: e.message })))
 }
 
-
+// ═══ 引擎详情 ═══
 function openEngineDetail(runtimeId) {
   let rt = runtimes.value.find((r) => r.id === runtimeId)
   if (!rt) rt = engineIndex[runtimeId]
@@ -2687,7 +2687,7 @@ function openEngineDetail(runtimeId) {
     if (rt._partial) upgradeEngineDetail(runtimeId)
     return
   }
-  
+  // 异步拉取（loading 弹窗）
   engineDetail.value = { loading: true }
   API()
     .get('/settings/agent-runtimes/' + runtimeId + repoQs())
@@ -2717,24 +2717,24 @@ function upgradeEngineDetail(runtimeId) {
 function renderEngineDetail(rt) {
   engineDetail.value = rt
   edSceneTags.value = (rt.scene_tags || []).slice()
-  
+  // 'all' 展开成完整角色集合（UI 上全勾 + 全能勾）
   edAgentTags.value = initialRoles(rt.agent_tags || [])
   edMaxConcurrent.value = rt.max_concurrent || 20
   edSkillQuery.value = ''
   ensureSceneTags()
-  
+  // Issue #3169：打开引擎详情即拉插件 installed/desired 数据（协商面板）
   loadRtPlugins(rt)
 }
 
-
-
-
-
-
-
-
-
-
+// ═══ Issue #3169 / #5490：插件面板（installed 启停 + desired 可编辑 + 缺件排队）═══
+// 契约：
+//   - GET /api/plugins/agent/installed?runtime_id={id} → 能力注入链（已剔除 disabled），
+//     条目含 name/version/capabilities/hooks/status/health/fingerprint
+//   - GET /api/plugins/installed → 安装注册表全量（含 disabled，用于启停开关/可逆）
+//   - GET /api/plugins/install-requests → 缺件安装队列（排队态）
+//   - desired_plugins 由 runtime 详情接口下发（角色标签种子 ∪ 控制台声明）
+//   - 协商健康口径（对齐后端 derive_plugin_health）：missing = desired - 能力链 installed；
+//     healthy = missing 为空（多装 extra 不扣健康）
 const rtvPluginInstalled = ref([])
 const rtvPluginDesired = ref([])
 const rtvPluginDesiredSeed = ref([])
@@ -2758,7 +2758,7 @@ const rtvPluginPickerFiltered = computed(function () {
       .includes(q)
   })
 })
-
+// 真缺件（既不在注册表、也不在能力链）才可「请求安装」；disabled 仍在注册表 → 只走启停
 const rtvPluginMissing = computed(function () {
   return computeRtPluginMissing(
     rtvPluginDesired.value,
@@ -2783,8 +2783,8 @@ function isPluginQueued(name) {
     return r.plugin_name === name && r.status === 'queued'
   })
 }
-
-
+// 种子来源（角色标签 → agent-defaults）的期望不可从控制台移除：后端详情 GET
+// 恒做 seed ∪ console，删控制台列后种子仍会并回。仅控制台来源可增删。
 function isSeedRtDesired(name) {
   return (rtvPluginDesiredSeed.value || []).indexOf(name) >= 0
 }
@@ -2824,9 +2824,9 @@ function loadRtPlugins(rt) {
       loadErr = rk ? 'load_failed' : 'repo_required'
       return []
     })
-  
-  
-  
+  // desired_plugins 由 runtime 详情接口下发（Spec 四.4：身份标签种子 ∪ 控制台声明）；
+  // 同时下发 seed / console 分源，前端可把种子标为不可移除且只回写控制台列。
+  // 列表项未带分源字段时回查详情，避免前端自行按 agent-defaults 重算而漏控制台来源。
   const hasDesiredSources =
     Array.isArray(rt.desired_plugins) &&
     Array.isArray(rt.desired_plugins_seed) &&
@@ -2866,7 +2866,7 @@ function loadRtPlugins(rt) {
       return []
     })
   Promise.all([installedP, desiredP, registryP, queueP]).then(function (r) {
-    
+    // 先复位加载态，再做详情切换守卫（否则切走后按钮永久卡 ⟳）
     rtvPluginLoading.value = false
     if (!engineDetail.value || engineDetail.value.id !== rid) return
     rtvPluginError.value = loadErr
@@ -2882,7 +2882,7 @@ function loadRtPlugins(rt) {
   })
 }
 
-
+// desired 整体覆盖写（面板 pills 全量快照；后端名称白名单校验）
 function saveRtDesiredPlugins(names) {
   const rt = engineDetail.value
   if (!rt) return
@@ -2946,8 +2946,8 @@ function confirmRtPluginPicker() {
 }
 function toggleRtPlugin(p, ev) {
   const next = ev && ev.target && ev.target.checked ? 'installed' : 'disabled'
-  
-  
+  // 安装注册表按 (name, scope, owner_id) 分档（Issue #5509）：必须带 scope/repo，
+  // 否则同名插件的其它归属行会被一起改状态，破坏「同名并存互不干扰」。
   if (p.global && !window.confirm(t('label.plugin_global_confirm', { name: p.name }))) {
     if (ev && ev.target) ev.target.checked = p.status !== 'disabled'
     return
@@ -3002,9 +3002,9 @@ function closeEngineDetail() {
 function copyEngineName(rt) {
   copyText(engineDisplayName(rt))
 }
-
+// 场景可用角色
 function sceneAvailableRoles(sceneTags) {
-  
+  // 默认表含 chat（Issue #3396，与 RT_TAG_OPTIONS 同源）
   if (!sceneTagsCache.value || !sceneTags || sceneTags.length === 0)
     return ['all', 'vod', 'issue', 'coding', 'qa', 'sre', 'chat']
   const roles = []
@@ -3038,8 +3038,8 @@ const edTagOptions = computed(() => {
     ? RT_TAG_OPTIONS.filter((x) => SCENE_FILTER_EXEMPT_TAGS.indexOf(x) >= 0 || allowed.indexOf(x) >= 0)
     : RT_TAG_OPTIONS
 })
-
-
+// Issue #4917：角色标签修改权限来自服务端能力位（与写鉴权同源），
+// 字段缺失/非 true 一律按无权限保守处理，避免「显示可编辑但保存 403」。
 function canEditTags(rt) {
   return !!(rt && rt.can_edit_tags === true)
 }
@@ -3053,11 +3053,11 @@ function edTagDisabled(tg) {
   )
 }
 function onEdSceneTagChange() {
-  
+  // 角色标签选项随场景变化（v-model 已更新，选项 computed 自动联动）
 }
-
-
-
+// 角色联动规则集中在 views/runtime-tag-link.js（纯函数，有 node 行为回归看护）。
+// 判定基准是「当前可勾的角色集合」：场景过滤掉某角色时，全能 = 可见角色全勾，
+// 不会因为固定六档而永远点不亮（用户 2026-11-20 追问补充）。
 const edVisibleRoles = computed(() => visibleRoles(edTagOptions.value))
 function edTagChecked(tg) {
   return isChecked(edAgentTags.value, tg, edVisibleRoles.value)
@@ -3087,19 +3087,19 @@ function saveSceneTags(rt) {
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
 function saveEngineTags(rt) {
-  
+  // Issue #4917：入口再拦截一次无权限保存，绝不发起 PUT /runtime/runtimes/{id}/tags。
   if (!canEditTags(rt)) {
     app().showToast(t('toast.tags_no_permission'))
     return
   }
-  
-  
+  // 可见角色全勾 → 只下发全能（后端 _apply_tag_rules 亦会折叠，这里显式单一来源）；
+  // 否则只下发「当前场景可见」的已勾角色（2026-11-24 裁定：切场景后保存即按场景收窄）
   const _payload = toPayload(edAgentTags.value, edVisibleRoles.value)
-  
+  // 2026-11-23 裁定：不允许把所有角色都取消（空角色 = 该引擎对任何任务都不可选）
   const _dropped = droppedByScene(edAgentTags.value, edVisibleRoles.value)
   const _droppedLabels = _dropped.map((r) => rtTagLabel(r) || r).join('、')
   if (!_payload.length) {
-    
+    // 空载荷分两种：当前场景下一个角色都勾不到（收窄后为空） vs 用户本来就全取消
     app().showToast(_dropped.length
       ? t('toast.tags_scene_none', { roles: _droppedLabels })
       : t('toast.tags_need_one'))
@@ -3109,8 +3109,8 @@ function saveEngineTags(rt) {
   API()
     .put('/runtime/runtimes/' + rt.id + '/tags', { tags: _payload })
     .then(function (d) {
-      
-      
+      // I2：保存即写入 enabled=1 的角色行，服务端 roles_disabled 必然变 false；
+      // 这里同步清掉本地标记，否则「已停用」徽标与红框要等下次拉列表才消失。
       function syncRow(r) {
         if (!r) return
         r.agent_tags = d.tags
@@ -3125,8 +3125,8 @@ function saveEngineTags(rt) {
     })
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
-
-
+// Issue #5326：引擎级「是否参与广播」开关。字段缺失/旧后端按默认开（1）回显，
+// 避免刷新/重连后误显示为关闭。写权限与角色标签接口一致（复用 can_edit_tags 能力位）。
 function isBroadcastEnabled(rt) {
   if (!rt || rt.broadcast_enabled === undefined || rt.broadcast_enabled === null) return true
   return Number(rt.broadcast_enabled) !== 0
@@ -3167,7 +3167,7 @@ function toggleBroadcast(rt, ev) {
       app().showToast(t('toast.broadcast_saved'))
     })
     .catch(function (e) {
-      
+      // 失败回滚开关视觉状态，避免与服务端不一致
       if (ev && ev.target) ev.target.checked = isBroadcastEnabled(rt)
       app().showToast(t('toast.save_failed', { msg: e.message }))
     })
@@ -3231,7 +3231,7 @@ function editRuntimeAlias(rt) {
     },
   })
 }
-
+// ═══ 技能列表（Issue #335 搜索过滤） ═══
 const edSkillFiltered = computed(() => {
   const skills = (engineDetail.value && engineDetail.value.local_skills) || []
   const q = edSkillQuery.value.trim().toLowerCase()
@@ -3280,8 +3280,8 @@ function pollSkillScan(runtimeId, attempt, isFirst) {
     })
 }
 
-
-
+// ═══ scope 切换 ═══
+// Issue #5237：仓库作用域凭证可绑定多个仓库（逗号/换行分隔，首个为主仓库）
 function parseRepoKeys(text) {
   const out = []
   String(text || '')
@@ -3333,7 +3333,7 @@ function confirmScopeSwitch() {
     })
     .catch((e) => app().showToast(t('toast.save_failed', { msg: e.message })))
 }
-
+// ═══ 凭据操作 ═══
 function renameCredential(cid) {
   app().showPrompt({
     title: t('credential.rename_prompt'),
@@ -3349,12 +3349,12 @@ function renameCredential(cid) {
     },
   })
 }
-
+// Issue #6734：卡片展示凭据当前总并发上限；0 = 不限额。
 function workerMaxLabel(d) {
   const n = d && d.max_concurrent != null ? Number(d.max_concurrent) : 0
   return n > 0 ? String(n) : '∞'
 }
-
+// Issue #6734：设置 worker（凭据）维度总并发上限（0=不限额），独立于改名。
 function setWorkerMaxConcurrent(d) {
   const cur = d && d.max_concurrent != null ? d.max_concurrent : 0
   app().showPrompt({
@@ -3387,26 +3387,26 @@ function revokeCredential(cid) {
     { danger: true }
   )
 }
-
-
-
-
-
-
+// Issue #4453 S-C7：吊销被服务端活性门禁挡住（409）时的二次确认。
+// 此前 409 直接落到 toast_revoke_failed，用户只看到一句「吊销失败: 当前有 N 个活跃沙箱
+// （任务未结束）」却**无路可走**——门禁把人堵死（这正是 #4453 的吊销死锁在前端的一侧）。
+// 现在：409 = 已给出明确理由的**可强制**动作 → 弹二次确认，确认后带 ?confirm=true 重发，
+// 服务端识别该参数放行并留痕（强制吊销会把活跃箱留成孤儿，所以文案必须讲清后果）。
+// 注意：API().post 无 params 参数，强制标记只能走 query string。
 function doRevokeCredential(cid, force) {
   const url = '/settings/runtime-credentials/' + cid + '/revoke' + (force ? '?confirm=true' : '')
   API()
     .post(url)
     .then((d) => {
       app().showToast(t(force ? 'credential.toast_revoke_forced' : 'credential.toast_revoked'))
-
-      
+// [P1-5] 吊销的是当前 DevBox 卡持有的凭据时，立即退出已生成态并回到
+      // 生成表单（否则「重新生成（先吊销）」后卡上仍显示旧凭据）。
       if (dbxExisting.value && Number(dbxExisting.value.id) === Number(cid)) {
         dbxExisting.value = null
         loadDevboxStatus()
       }
-      
-      
+      // [DevBox 第四卡] relay Key 回收失败：模态弹窗（非 toast——清理是遗留待办，
+      // 一闪而过会吞掉）。名称标识 + 跳转链接，用户清理完回来手动关闭。
       const cleanup = d && d.relay_key_cleanup
       if (cleanup && cleanup.status === 'failed') {
         app().showConfirm(
@@ -3414,7 +3414,7 @@ function doRevokeCredential(cid, force) {
           t('devbox.cleanup_modal_body', { name: cleanup.key_name || '' }) +
           '<br><a href="' + (cleanup.cleanup_url || '') + '" target="_blank" rel="noopener">' +
           t('devbox.cleanup_modal_link') + '</a>',
-          function () {},   
+          function () {},   // 「知道了」——关闭弹窗仅存档，不重复弹（同一 Key 一次性）
           { danger: true }
         )
       }
@@ -3447,7 +3447,7 @@ function escapeHtml(s) {
     .replace(/>/g, '&gt;')
 }
 
-
+// ═══ 添加设备侧边栏 ═══
 function toggleCredSection() {
   credExpanded.value = !credExpanded.value
   devExpanded.value = false
@@ -3458,23 +3458,23 @@ function toggleDevSection() {
   credExpanded.value = false
   sbExpanded.value = false
 }
-
+// ═══ 生成沙箱凭据（选项二，B1 移植自 legacy runtimes.js toggleAddDeviceSandbox 族）═══
 const sbExpanded = ref(false)
 const sbCredForm = reactive({ name: '', scope: 'user', repoKey: '', platform: '', endpoint: '', apiKey: '', extra: {} })
 const sbPlatforms = ref([])
 const sbPlatformsLoaded = ref(false)
 const sbCredResult = ref(null)
-
-
-
-
-
+// [devbox 暂时下架 2026-12-08 用户裁定] 选项二「生成沙箱凭据」的平台下拉隐藏
+// devbox（DevBox 走选项四专用通道，此处手填 gateway/API Key 的旧路径先不开放）。
+// 只藏 UI 选择项：后端注册表/adapter 全链在架，存量 Provider 不受影响；恢复开放
+// = 删这一个 computed 的过滤。平台名过滤写在 script 侧 computed，模板不写死
+// 平台名判定（tests/js/test_sandbox_platform_buttons_manifest.js T2 拦模板形态）。
 const sbVisiblePlatforms = computed(function () {
   return (sbPlatforms.value || []).filter(function (p) { return p.platform !== 'devbox' })
 })
-
-
-
+// [DevBox 对接] 所选平台的 ui_schema 分组（含字段 required/类型/placeholder/help）——
+// 与 Provider 编辑弹窗同源（GET /settings/sandbox-platforms 注册表驱动），选 devbox 时
+// 表单自动变为 Gateway URL(必填)/Gateway IP/跳过 TLS 验证，选 cubesandbox 时为 SSL 证书。
 const sbSchemaGroups = computed(function () {
   const p = (sbPlatforms.value || []).find(function (x) { return x.platform === sbCredForm.platform })
   return (p && p.ui_schema && p.ui_schema.groups) || []
@@ -3486,7 +3486,7 @@ function toggleSbSection() {
   if (sbExpanded.value && !sbPlatformsLoaded.value) loadSbPlatforms()
 }
 function loadSbPlatforms() {
-  
+  // 平台列表从后端拉取（GET /settings/sandbox-platforms，注册表驱动，不硬编码）
   API()
     .get('/settings/sandbox-platforms')
     .then(function (d) {
@@ -3500,7 +3500,7 @@ function loadSbPlatforms() {
 watch(
   () => sbCredForm.scope,
   function (v) {
-    
+    // [F12 同款修复] 切到 repo 时实时回填当前仓库（仅空值时，不覆盖用户手输）
     if (v === 'repo' && !sbCredForm.repoKey.trim()) {
       sbCredForm.repoKey = (currentRepo() || {}).fullName || ''
     }
@@ -3509,11 +3509,11 @@ watch(
 watch(
   () => sbCredForm.platform,
   function () {
-    
-    
-    
-    
-    
+    // [DevBox 对接] 换平台即换字段集——按 schema 显式初始化每个字段（对齐
+    // SandboxView _initPlatformFields 惯例）。文本字段必须给 '' 而非留
+    // undefined：undefined 模型值会经 v-model 值同步链路（patchProp 的
+    // String(n) 材料化）串成字符串 "undefined"，随 payload 提交（11:48-11:51
+    // 浏览器实捕 3 次复现），后端 required 校验被非空 "undefined" 绕过。
     const extra = {}
     for (const grp of sbSchemaGroups.value) {
       for (const f of grp.fields || []) {
@@ -3541,7 +3541,7 @@ function doCreateSandboxCredential() {
     app().showToast(t('credential.sandbox_toast_endpoint_required'))
     return
   }
-  
+  // [DevBox 对接] 平台差异字段：required 前端先拦（后端 ui_schema 校验 fail-fast 兜底）
   const extra = {}
   for (const grp of sbSchemaGroups.value) {
     for (const f of grp.fields || []) {
@@ -3564,9 +3564,9 @@ function doCreateSandboxCredential() {
     return
   }
   sbCredResult.value = { loading: true }
-  
-  
-  
+  // [同机多实例 spec §4.2] 一键命令只有 --token/--server——凭据类型与平台经 whoami
+  // 按 token 派生（服务端是唯一事实源）。--server 用服务端权威地址：localStorage 5 分钟
+  // 缓存优先，未命中先问 /health 再渲染，失败/超时回退 origin（面板只渲染一次）。
   API()
     .post('/settings/runtime-credentials', {
       name: name,
@@ -3579,7 +3579,7 @@ function doCreateSandboxCredential() {
       platform_extra_config: extra,
     })
     .then(function (d) {
-      
+      // 平台登记失败会在响应里带 warnings（历史上这条失败被静默吞掉）
       const warns = (d && d.warnings) || []
       const token = d.token || ''
       let serverUrl = G.window.location.origin
@@ -3595,8 +3595,8 @@ function doCreateSandboxCredential() {
         const oneCmd =
           'curl -fsSL ' + serverUrl + '/api/runtime/install | bash -s -- --token ' + token + ' --server ' + serverUrl
         sbCredResult.value = { name: name, scope: scope, platform: platform, token: token, oneCmd: oneCmd }
-        
-        
+        // showToast 会先移除已有 toast：成功提示在前、登记告警在后，
+        // 否则告警会被紧随其后的成功提示覆盖掉，用户永远看不到。
         app().showToast(t('credential.toast_generated'))
         if (warns.length) app().showToast(warnText(warns[0]))
       }
@@ -3619,7 +3619,7 @@ function doCreateSandboxCredential() {
         .then(renderSb)
     })
     .catch(function (e) {
-      
+      // 生成失败：恢复表单（reactive 表单仍持有用户输入，等价 legacy _restoreSandboxForm）
       sbCredResult.value = null
       app().showToast(t('credential.toast_gen_failed', { msg: e.message }))
     })
@@ -3706,7 +3706,7 @@ function doCreateCredential() {
     })
 }
 
-
+// ═══ AI Devspace ═══
 function refreshDevspaceList() {
   devspaceLoading.value = true
   devspaceError.value = null
@@ -3804,7 +3804,7 @@ function doCreateEnvWithRetry(baseName, attempt) {
   const repo = currentRepo()
   const repoKey = repo ? repo.fullName : ''
   const credName = envName.slice(0, 20)
-  
+  // 服务端权威地址（5min localStorage 缓存）回退 origin
   let grapeServer = G.window.location.origin
   try {
     const cached = JSON.parse(G.localStorage.getItem('grape_server_base') || 'null')
@@ -3812,7 +3812,7 @@ function doCreateEnvWithRetry(baseName, attempt) {
       grapeServer = cached.url
     }
   } catch (e) {
-     
+    /* ignore */
   }
   const startCreate = function (server) {
     doCreateEnvWithCred(envName, credName, repoKey, server, baseName, attempt)
@@ -3826,7 +3826,7 @@ function doCreateEnvWithRetry(baseName, attempt) {
         try {
           G.localStorage.setItem('grape_server_base', JSON.stringify({ url: base, ts: Date.now() }))
         } catch (e) {
-           
+          /* ignore */
         }
       }
       startCreate(grapeServer)
@@ -3836,7 +3836,7 @@ function doCreateEnvWithRetry(baseName, attempt) {
     })
 }
 function doCreateEnvWithCred(envName, credName, repoKey, grapeServer, baseName, attempt) {
-  
+  // scope 默认个人级 user（2026-10-13 调整，与 SRE 个人机器语义对齐）
   API()
     .post('/settings/runtime-credentials', { name: credName, scope: 'user' })
     .then(function (d) {
@@ -3946,7 +3946,7 @@ function devActionDo(action, devstageId) {
   }
 }
 
-
+// devspace 展开/收起联动自动刷新
 watch(devExpanded, function (v) {
   if (v) {
     refreshDevspaceList()
@@ -3956,20 +3956,20 @@ watch(devExpanded, function (v) {
   }
 })
 
-
+// ═══ 下拉关闭（document 点击委托） ═══
 function onDocClick(e) {
   if (sceneDropdown.value && !e.target.closest('.rtv-ddwrap')) sceneDropdown.value = false
   if (tagDropdown.value && !e.target.closest('.rtv-ddwrap')) tagDropdown.value = false
 }
 
-
-
+// ═══ 生命周期 ═══
+// #3355 复审：插件市场保存凭据/参数后广播——已打开的插件面板即时重拉（无需手动 ⟳）
 function onPluginConfigSaved() {
   if (engineDetail.value) loadRtPlugins(engineDetail.value)
 }
 onMounted(function () {
-  loadEngineMeta() 
-  G.window._currentView = 'runtimes' 
+  loadEngineMeta() // [P0b B6] 引擎水印图标元数据（/api/engines/meta，descriptor 派生）
+  G.window._currentView = 'runtimes' // app.js nav 契约（已设，防御）
   document.addEventListener('click', onDocClick)
   G.window.addEventListener('grape:plugin-config-saved', onPluginConfigSaved)
   try {
@@ -3977,22 +3977,22 @@ onMounted(function () {
   } catch (e) {
     grapeUsername = ''
   }
-  
+  // Engines 端 avail_scopes 从返回数据取
   loadRuntimesData()
-  
+  // 异步拉一次 scene-tags（与老代码一致：先渲染骨架再补 display_name）
   ensureSceneTags()
 })
 onBeforeUnmount(function () {
   document.removeEventListener('click', onDocClick)
   G.window.removeEventListener('grape:plugin-config-saved', onPluginConfigSaved)
   stopDevspaceAuto()
-  stopDbxInstallPoll()  
+  stopDbxInstallPoll()  // DevBox 安装轮询（单挂载/卸载对，避免重复注册同生命周期钩子）
 })
 </script>
 
 <style scoped>
 .rtv {
-   
+  /* 旧风格（origin/weekly-11 legacy 页）调色板/几何：本页自锁，不跟随 apple 主题 token */
   --bg: #f5f6f8;
   --c: #fff;
   --b: #e3e6ee;
@@ -4010,9 +4010,9 @@ onBeforeUnmount(function () {
   --sh: 0 1px 3px rgba(0, 0, 0, 0.04);
   --on-accent: #fff;
   --chip-bg: #f5f6f8;
-  
-
-
+  /* 配色：Tailwind 600 档（亮色）/ 400 档（暗色），色相语义固定
+     （green=健康、amber=警告、red=异常、blue=全局、violet=仓库/qa、pink=vod、cyan=本机）。
+     药丸 = 基色实字 + color-mix(基色 14%, transparent) 淡底；暗色底抬到 20%。 */
   --rtv-ok: #059669;
   --rtv-warn: #d97706;
   --rtv-warn-soft-bg: #fef3c7;
@@ -4040,16 +4040,16 @@ onBeforeUnmount(function () {
   --rtv-tg-coding: #2563eb;
   --rtv-tg-qa: #7c3aed;
   --rtv-tg-sre: #ca8a04;
-   
+  /* 异常描边语义：浅色档与旧口径等价（整卡 1px 红环 + 3px 纯红条） */
   --ring: 0 0 0 1px var(--r);
   --bar-bad: var(--r);
   --rtv-tg-chat: #0c92d4;
   min-height: 100%;
 }
-
-
-
-
+/* 暗色档（2026-11-18 用户报「暗色下 Engines/Workers 卡片还是白底」）：
+ * 本页 token 是自锁的（S-01），不自锁一套暗色值就会永远停在浅色。
+ * 取值与 legacy apple-theme 暗色档逐项对齐；键位与 bridge.css 同源——
+ * data-theme-mode="dark" 无条件深色，"auto" 才跟随系统偏好。 */
 :root[data-theme-mode='dark'] .rtv {
   --bg: #232326;
   --c: #303033;
@@ -4092,14 +4092,14 @@ onBeforeUnmount(function () {
   --rtv-tg-coding: #60a5fa;
   --rtv-tg-qa: #a78bfa;
   --rtv-tg-sre: #facc15;
-   
+  /* 2026-11-20：深底上 #ff453a 全不透明 1px 环=霓虹，环降到 40%，左条 55%↔卡片 */
   --ring: 0 0 0 1px color-mix(in srgb, var(--r) 40%, transparent);
   --bar-bad: color-mix(in srgb, var(--r) 55%, var(--c));
   --rtv-tg-chat: #38bdf8;
 }
 
-
-
+/* 暗色档：危险按钮由实心红改成「卡片同色底 + 红描边 + 红字」，由 app.css 的按钮皮肤统一。
+ * 徽章/药丸不再各写一套暗色特例：统一 color-mix(基色, 提亮字 / 透明底)，基色由 --rtv-* 提档。 */
 
 @media (prefers-color-scheme: dark) {
   :root[data-theme-mode='auto'] .rtv {
@@ -4189,7 +4189,7 @@ onBeforeUnmount(function () {
 .rtv-sunset-banner-text {
   opacity: 0.9;
 }
- 
+/* 工具栏（按容器宽度自适应：宽屏单行，窄屏两行） */
 .rtv { container-type: inline-size; }
 .rtv-toolbar {
   display: grid;
@@ -4282,7 +4282,7 @@ onBeforeUnmount(function () {
   transform: translateY(-1px);
   box-shadow: 0 4px 20px rgba(59, 130, 246, 0.45);
 }
- 
+/* 空态 */
 .rtv-empty {
   display: flex;
   flex-direction: column;
@@ -4303,7 +4303,7 @@ onBeforeUnmount(function () {
   font-size: 13px;
   color: var(--t3);
 }
- 
+/* 筛选 */
 .rtv-hhelp {
   display: inline-flex;
   align-items: center;
@@ -4332,8 +4332,8 @@ onBeforeUnmount(function () {
   line-height: 1.5;
   white-space: nowrap;
 }
-
-
+/* 一键加回（2026-11-20）：原先实心 accent 药丸夹在一排「淡底+同色字」状态徽章中间，
+   不是一套语言（暗色下实心 #0a84ff 也最跳）。改回徽章同族：淡底 + 同色字 + 同色环。 */
 .rtv-readd {
   display: inline-flex;
   align-items: center;
@@ -4354,7 +4354,7 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--a) 20%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--a) 52%, transparent);
 }
- 
+/* B5：沙箱平台禁用徽标 */
 .rtv-pdisabled {
   font-size: 11px;
   line-height: 1.5;
@@ -4366,7 +4366,7 @@ onBeforeUnmount(function () {
   border: 1px solid color-mix(in srgb, var(--tag) 32%, transparent);
   font-weight: 500;
 }
- 
+/* 角色标签全部停用（enabled=0）——与沙箱平台禁用同色系，但语义是「角色被关掉」 */
 .rtv-rdisabled {
   font-size: 11px;
   line-height: 1.5;
@@ -4378,7 +4378,7 @@ onBeforeUnmount(function () {
   border: 1px solid color-mix(in srgb, var(--tag) 32%, transparent);
   font-weight: 500;
 }
- 
+/* B5：凭据卡沙箱平台行 */
 .rtv-wcard-plat {
   display: flex;
   align-items: center;
@@ -4390,8 +4390,8 @@ onBeforeUnmount(function () {
   line-height: 1.55;
   color: var(--wb-muted, var(--t2));
 }
-
-
+/* 平台名只读（进平台页走右侧「详情」按钮，不再做行内链接）。值色同其它字段：
+   次级文字色 + 500 字重；未绑定时追加的「未绑定」后缀再降一档。 */
 .rtv-plat-name {
   color: var(--wb-muted, var(--t2));
   font-weight: 500;
@@ -4416,7 +4416,7 @@ onBeforeUnmount(function () {
   border-radius: 999px;
   cursor: help;
 }
- 
+/* P1-5：DevBox 凭据校验徽标（invalid 失败态显著；unknown 不得伪装可用） */
 .rtv-dbx-validation {
   display: flex;
   align-items: center;
@@ -4492,7 +4492,7 @@ onBeforeUnmount(function () {
   font-weight: 500;
   margin-right: 2px;
 }
- 
+/* 分组标题（范围 / 类型 / 归属）：只做维度标注，不参与点击 */
 .rtv-fgrp {
   font-size: 11px;
   color: var(--t2);
@@ -4584,7 +4584,7 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--tag, var(--t3)) 14%, transparent);
 }
 
- 
+/* 汇总 */
 .rtv-summary {
   display: flex;
   align-items: center;
@@ -4608,7 +4608,7 @@ onBeforeUnmount(function () {
   border-radius: 50%;
   display: inline-block;
 }
- 
+/* 卡片网格 */
 .rtv-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
@@ -4671,7 +4671,7 @@ onBeforeUnmount(function () {
   border-radius: 50%;
   background: currentColor;
 }
- 
+/* 范围徽标：旧页口径 = 浅色底 + 同色系深字（不是实心底白字） */
 .rtv-sbadge {
   display: inline-flex;
   align-items: center;
@@ -4756,7 +4756,7 @@ onBeforeUnmount(function () {
   align-items: center;
   gap: 4px;
 }
- 
+/* Issue #5326：引擎卡片「是否参与广播」开关 */
 .rtv-broadcast {
   display: inline-flex;
   align-items: center;
@@ -4769,13 +4769,13 @@ onBeforeUnmount(function () {
 .rtv-broadcast input:disabled {
   cursor: not-allowed;
 }
- 
+/* Issue #5326：开关移入详情弹窗后的区块间距（对齐 rtv-ed-sec 内其他控件行） */
 .rtv-ed-broadcast {
   margin-top: 4px;
   font-size: 13px;
   color: var(--t2);
 }
- 
+/* Issue #5326：网格卡片只读状态文本（开=常规绿点语义，关=警示色，一眼区分） */
 .rtv-bc-on {
   color: var(--g);
   font-weight: 600;
@@ -4784,12 +4784,12 @@ onBeforeUnmount(function () {
   color: var(--rtv-warn);
   font-weight: 600;
 }
- 
+/* Issue #4349：引擎详情弹窗的 engine_uid stale 标记（引擎上报 uid 失效） */
 .rtv-uid-stale {
   color: var(--rtv-warn);
   font-weight: 600;
 }
- 
+/* Issue #865：模型行跨两列 + 值省略号 */
 .rtv-kv-full {
   grid-column: 1 / -1;
   min-width: 0;
@@ -4844,7 +4844,7 @@ onBeforeUnmount(function () {
   min-width: 46px;
   flex-shrink: 0;
 }
- 
+/* Worker 卡片 */
 .rtv-wcard {
   display: flex;
   flex-direction: column;
@@ -4969,7 +4969,7 @@ onBeforeUnmount(function () {
   border-color: color-mix(in srgb, var(--a) 30%, transparent);
 }
 
- 
+/* 图例 */
 .rtv-legend {
   display: flex;
   align-items: center;
@@ -4989,7 +4989,7 @@ onBeforeUnmount(function () {
   align-items: center;
   gap: 5px;
 }
- 
+/* 暗色下 14% 淡底在近黑卡片上看不清，抬到 20%（同色系，不加饱和） */
 :root[data-theme-mode='dark'] .rtv :is(.rtv-hbadge, .rtv-sbadge, .rtv-tagpill) {
   background: color-mix(in srgb, var(--tag, var(--t3)) 20%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tag, var(--t3)) 38%, transparent);
@@ -5000,10 +5000,10 @@ onBeforeUnmount(function () {
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tag, var(--t3)) 38%, transparent);
   }
 }
- 
-
-
-
+/* 弹窗通用 */
+/* 弹窗材质：实心白底（亮色 #fff / 暗色 #1c1c1e），与卡片同材质。
+   全局 §23 会把这三个弹窗刷成 --glass-strong + 28px 模糊，暗色下透出页面渐变、
+   跟卡片不是一个材质，看着发虚；这里用 :root 前缀 + !important 压回实心底。 */
 :root .rtv-engdetail,
 :root .rtv-skilldetail,
 :root .rtv-scopemodal {
@@ -5026,7 +5026,7 @@ onBeforeUnmount(function () {
   align-items: center;
   justify-content: center;
 }
- 
+/* 引擎详情 */
 .rtv-engdetail {
   background: var(--c);
   border-radius: 14px;
@@ -5040,7 +5040,7 @@ onBeforeUnmount(function () {
   box-sizing: border-box;
   padding: 0;
 }
- 
+/* Issue #4917：固定头部 + 正文独立滚动——弹窗内滚动到底部时关闭按钮仍可见 */
 .rtv-ed-head {
   display: flex;
   align-items: center;
@@ -5200,11 +5200,11 @@ onBeforeUnmount(function () {
   width: 14px;
   height: 14px;
 }
- 
+/* Issue #4917：无角色标签修改权限时，标签容器给出禁用光标（disabled input 不派发 hover）。 */
 .rtv-ed-taglbl-disabled {
   cursor: not-allowed;
 }
- 
+/* 引擎详情弹窗「场景标签/角色标签」药丸字号（用户 2026-11-18：9px 太小，放大一档） */
 .rtv-ed-tags .rtv-tagpill {
   font-size: 12px;
   padding: 2px 9px;
@@ -5294,7 +5294,7 @@ onBeforeUnmount(function () {
   margin-top: 3px;
   line-height: 1.5;
 }
- 
+/* Issue #3169：插件面板 */
 .rtv-plugin-badge {
   font-size: 11px;
   padding: 2px 8px;
@@ -5387,7 +5387,7 @@ onBeforeUnmount(function () {
   background: rgba(212, 156, 15, 0.12);
   color: var(--y);
 }
- 
+/* Issue #5490：期望编辑 / 启停 / 排队态 */
 .rtv-plugin-hbadge--off {
   background: rgba(142, 142, 147, 0.14);
   color: var(--t3);
@@ -5557,7 +5557,7 @@ onBeforeUnmount(function () {
   justify-content: flex-end;
   gap: 8px;
 }
- 
+/* 技能详情 */
 .rtv-skilldetail {
   background: var(--c);
   border-radius: 12px;
@@ -5603,7 +5603,7 @@ onBeforeUnmount(function () {
   border-radius: 4px;
   word-break: break-all;
 }
- 
+/* scope 切换 */
 .rtv-scopemodal {
   background: var(--c);
   border-radius: 12px;
@@ -5685,7 +5685,7 @@ onBeforeUnmount(function () {
   gap: 8px;
   margin-top: 4px;
 }
- 
+/* 添加设备侧边栏 */
 .rtv-side-ov {
   position: fixed;
   inset: 0;
@@ -5826,7 +5826,7 @@ onBeforeUnmount(function () {
 .rtv-sb-area {
   margin-top: 12px;
 }
- 
+/* [LLM 凭据来源提示 12-04] DevBox 第四卡内常驻；未配置黄底（与 SandboxView 模板页凭据徽章同语义） */
 .rtv-llm-hint {
   display: inline-block;
   padding: 4px 10px;
@@ -5867,7 +5867,7 @@ onBeforeUnmount(function () {
     transform: rotate(360deg);
   }
 }
- 
+/* 凭据表单 */
 .rtv-credbox {
   background: var(--bg);
   border: 1px solid var(--b);
@@ -5946,7 +5946,7 @@ onBeforeUnmount(function () {
   margin-bottom: 5px;
   text-transform: uppercase;
 }
- 
+/* 沙箱凭据平台连接信息块内的小节标签（B1 移植） */
 .rtv-cred-lbl2 {
   display: block;
   font-size: 12px;
@@ -5989,7 +5989,7 @@ onBeforeUnmount(function () {
   margin-bottom: 14px;
   line-height: 1.5;
 }
- 
+/* Devspace */
 .rtv-devbox {
   border: 1px solid var(--b);
   border-radius: 12px;
@@ -6134,13 +6134,13 @@ onBeforeUnmount(function () {
   flex-shrink: 0;
 }
 
-
-
-
-
-
-
-
+/* 暗色观感校准（2026-11-20）
+ * 浅色档的几何与蓝紫渐变是主人 11-12 亲口裁定的「旧页风格」，由
+ * tests/js/test_runtimes_legacy_style_guard.js 钉住 —— 本段一律用
+ * :root[data-theme-mode=…] .rtv 前缀只覆盖暗色档，浅色档一个字节都不动。
+ * 校准三件事：①卡片比页面底亮一档（#303033 on #232326），不再是「凹进去」；
+ * ②去掉暗底上的霓虹渐变+蓝色外发光，改实心 accent + 静音投影；
+ * ③压回两处硬编码浅底（#dbeafe / #f1f5f9）与蓝色描边，避免暗色下闪白块。 */
 :root[data-theme-mode='dark'] .rtv .rtv-addbtn,
 :root[data-theme-mode='dark'] .rtv .rtv-sb-ic,
 :root[data-theme-mode='dark'] .rtv .rtv-dev-head {
@@ -6164,7 +6164,7 @@ onBeforeUnmount(function () {
   border-color: var(--a);
 }
 :root[data-theme-mode='dark'] .rtv .rtv-readd {
-   
+  /* 深底上实心 #0a84ff 字色只有 2.9:1，按 iOS 深色 tinted chip 口径提亮字色 */
   background: color-mix(in srgb, var(--a) 20%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--a) 38%, transparent);
   color: color-mix(in srgb, var(--a) 55%, #fff);
@@ -6231,7 +6231,7 @@ onBeforeUnmount(function () {
   }
 }
 
- 
+/* 引擎列表对齐原型 .card / .table：白卡 14px 圆角、12.5px 表格、等宽设备/版本、标签化引擎类型与范围 */
 #pageContent .rtv .wb-runtime-list {
   border: 1px solid var(--wb-line, #ececee);
   border-radius: 14px;
@@ -6343,7 +6343,7 @@ onBeforeUnmount(function () {
     color: #9cc4ff;
   }
 }
- 
+/* 表格下方分页器（TinyVUE Pager 外观，与市场列表一致） */
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -6533,7 +6533,7 @@ onBeforeUnmount(function () {
   box-shadow: none;
 }
 
- 
+/* 添加设备抽屉：对齐工作台视觉规范（中性表面、细描边卡片、灰底图标盒、38px 输入 + 平台焦点环） */
 .rtv .rtv-side-ov {
   background: rgba(0, 0, 0, 0.28);
   backdrop-filter: none;

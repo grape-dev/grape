@@ -1,3 +1,17 @@
+/*
+ * Issue #6477 — 托管列表星标点击错位（行为级回归）。
+ *
+ * 根因：点击后立即改 is_favorite，列表按实时关注状态重排，目标行跳到首位，
+ * 点击位置换成别的仓库，继续点击表现为从首条起依次打星。
+ *
+ * 覆盖：
+ *   1. 点击一行后，用载入快照排序，列表次序不变，其余行星标不变；
+ *   2. 重新载入（重建快照）后，关注项置顶；
+ *   3. 同名仓跨平台（gitcode:/github: 同 full_name）各自独立，不串位；
+ *   4. ReposView 使用共享快照排序，星标写入键带平台前缀。
+ *
+ * 运行：node tests/js/test_issue_6477_favorite_click_order.js
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

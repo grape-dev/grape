@@ -5738,25 +5738,9 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
             return CASCADE_SKIPPED
         _orig_missing = (not _orig_terminal_errors
                          and not str(_orig.get("result_text") or "").strip())
-        _prev_phase = ""
-        _prev_error_code = ""
-        if not _real:
-            try:
-                from src.domains.runtime.agents.failure_info import parse_failure_info
-                _pf_row = cursor.execute(
-                    "SELECT failure_info FROM events WHERE seq=?",
-                    (event_seq,)).fetchone()
-                _prev_info = parse_failure_info(_pf_row[0] if _pf_row else None) or {}
-                _prev_phase = str(_prev_info.get("phase", "") or "")
-                _prev_error_code = str(_prev_info.get("error_code", "") or "")
-            except Exception:
-                _prev_phase = ""
-                _prev_error_code = ""
-        _prev_unconverged = (
-            _prev_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE
-            or _prev_error_code == _cascade.ERROR_CODE_CASCADE_CONVERGE)
-        _cascade_attr = bool(_prev_unconverged
-                             or failure_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE)
+        _prev_phase = _event_failure_phase(cursor, event_seq)
+        _cascade_attr = (failure_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE
+                         or _prev_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE)
         if _cascade_attr:
             _comp_reason = _cascade.FAILURE_PHASE_CASCADE_CONVERGE
         elif failure_phase:
@@ -6152,6 +6136,11 @@ def converge_event_to_task(task_id: str) -> dict:
     if _phase_pending_reason:
         _persist_cascade_failure_phase_deferred(_seq, reason=_phase_pending_reason)
     _after = (_after_row[0] if _after_row else before)
+    if _failure_phase_reason:
+        if not _persist_cascade_failure_phase_with_retry(
+                _seq, reason=_failure_phase_reason):
+            log.warning(f"converge_event_to_task: failure_phase attribution "
+                        f"not persisted for seq={_seq}")
     if converged:
         try:
             from src.domains.runtime.event_store import _drain_a2a_queue_after_terminal
@@ -6592,9 +6581,11 @@ def _update_task_status_once(task_id, status, **kw):
                 f"(attempt {_attempt}/{_cascade_attempts}), rolled back, retry in "
                 f"{_delay:.2f}s")
             time.sleep(_delay)
-    if _cascade_phase_pending_reason:
-        _persist_cascade_failure_phase_deferred(
-            _event_seq, reason=_cascade_phase_pending_reason)
+    if _cascade_failure_seq and _cascade_failure_phase_reason:
+        if not _persist_cascade_failure_phase_with_retry(
+                _cascade_failure_seq, reason=_cascade_failure_phase_reason):
+            log.warning(f"update_task_status: failure_phase attribution not persisted "
+                        f"for event {_cascade_failure_seq} (task {task_id})")
     if _cascade_retry_exhausted:
         log.error(f"update_task_status: terminal convergence retries exhausted for task "
                   f"{task_id} (event still active); committed task {status} with "

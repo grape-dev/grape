@@ -1,3 +1,4 @@
+/* Final values from grape-app-lofi.html. Existing dark mode keeps its own palette. */
 body {
   --wb-header: 52px;
   --wb-side: #f7f7f8;
@@ -37,6 +38,7 @@ html:not([lang^="en"]) .wb-label [lang="en"],
 html[lang^="en"] .wb-label [lang="zh"],
 [hidden].wb-discover-panel, [hidden].wb-project-settings { display: none; }
 
+/* Full-width toolbar over the repository sidebar and content. */
 #mainView:has(> #tb:not([style*="display: none"])) { padding-top: var(--wb-header); }
 body:has(#tb:not([style*="display: none"])) #sidebar {
   top: calc(var(--wb-header) + var(--wb-banner, 0px));
@@ -202,6 +204,7 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   font-weight: 700;
 }
 .wb-space-t { flex: 1; min-width: 0; }
+/* 名称自己省略，「当前」标记始终完整可见；名称过长时由 title 提供全名。 */
 .wb-space-t b {
   display: flex;
   align-items: center;
@@ -325,6 +328,8 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   overflow: visible;
 }
 #sidebar .wb-nav #wbPrimary { display: flex; flex-direction: column; gap: 4px; }
+/* 基础层用带 !important 的旧规则锁了字号、圆角、间距与内边距；这条以 ID 特异性
+   加同档 !important 把链接与按钮定在同一份声明里。 */
 #sidebar .wb-nav a, #sidebar .wb-nav button {
   display: flex;
   align-items: center;
@@ -347,6 +352,7 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
 }
 #sidebar .wb-nav a:hover, #sidebar .wb-nav button:hover { background: var(--wb-hover); color: var(--wb-ink); }
 #sidebar .wb-nav a.act, #sidebar .wb-nav button.act { background: var(--wb-hover) !important; color: var(--wb-nav-ink) !important; font-weight: 700; }
+/* 项目设置入口对齐原型 .nav-item.nav-foot：13px/500 次文字色、选中态 600 字重 */
 #sidebar .wb-nav .wb-settings-nav a {
   min-height: 34px;
   color: var(--wb-muted);
@@ -486,6 +492,7 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   background: var(--c);
   box-shadow: 0 10px 34px -8px rgba(0, 0, 0, .24), 0 0 0 1px rgba(0, 0, 0, .04);
 }
+/* 用户菜单项对齐原型 .um-item：12.5px 次级字色、15px 线框图标、悬浮浅灰、登出红色 */
 .um-item {
   display: flex;
   align-items: center;
@@ -517,6 +524,7 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
 .um-item:hover { background: var(--wb-hover); color: var(--wb-ink); }
 .um-item.danger { color: var(--wb-btn-danger, #ff3b30); }
 .um-item.danger:hover { background: var(--wb-btn-danger-hover, #fdf1f1); color: var(--wb-btn-danger, #ff3b30); }
+/* 用户菜单头部对齐原型 .um-head：头像 + 名称 + 邮箱/角色 */
 .um-head {
   display: flex;
   align-items: center;
@@ -557,6 +565,7 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 通用输入弹层（G.app.showPrompt）：对齐工作台弹窗规范 */
 .wb-app-modal-ov {
   position: fixed;
   inset: 0;
@@ -887,6 +896,7 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   #tb .wb-brand > b { display: none; }
 }
 
+/* 面包屑导航：详情/子页按进入路径返回上级 */
 .wb-crumb {
   display: flex;
   align-items: center;

@@ -1,7 +1,7 @@
 <template>
   <div class="cv">
     <div class="chat-wrap cv__wrap">
-      
+      <!-- 会话列表 -->
       <div id="convList" class="chat-convlist">
         <div class="cv__newbar">
           <button class="bt bt-p bt-s cv__newbtn" @click="newConversation">
@@ -21,7 +21,7 @@
         <div v-if="!convs.length" class="cv__emptylist">{{ t('conversation.empty_hint') }}</div>
       </div>
 
-      
+      <!-- 主区 -->
       <div class="chat-main" :class="{ 'cv__welcome-state': showWelcome }">
         <div v-if="!showWelcome" class="chat-hdr">
           <h2><span v-html="hdrTitle"></span></h2>
@@ -35,7 +35,7 @@
             <p>{{ t('workbench.subtitle') }}</p>
           </div>
           <template v-else>
-            
+            <!-- Issue #6427：跨天日期分隔线；同日不重复，首条（前一条为空）也标日期 -->
             <template v-for="m in messageRows" :key="m.id || m._i">
               <div v-if="m.showDay" class="chat-day-sep">
                 {{ m.day }}
@@ -49,7 +49,7 @@
                 <span class="cv__msg-who">{{ t('workbench.assistant') }}</span>
                 <span v-if="msgTime(m)" class="cv__msg-time">{{ msgTime(m) }}</span>
               </div>
-                
+                <!-- Issue #442：已撤回 → 原地提示 + 重新编辑；撤回入口只在有 id 的用户消息上悬停出现 -->
                 <template v-if="m.recalled">
                   <span>{{ t('recall.hint') }}</span>
                   <a v-if="m.id" href="javascript:void(0)" @click.prevent="reEditRecalled(m)">{{
@@ -70,9 +70,9 @@
                       <path d="M4 9h10a6 6 0 0 1 6 6v1" />
                     </svg>
                   </button>
-                  
+                  <!-- eslint-disable-next-line vue/no-v-html — 老代码用 renderMarkdown+chat_img 替换产出 HTML -->
                   <span v-html="renderMsg(m)"></span>
-                  
+                  <!-- Issue #5462：assistant 消息角标显示本条实际携带插件（历史回看仍可见） -->
                   <div
                     v-if="m.role !== 'user' && m.plugins && m.plugins.length"
                     class="chat-msg-plugins"
@@ -85,7 +85,7 @@
               </div>
             </template>
           </template>
-          
+          <!-- 进行中任务的流式气泡 -->
           <div v-if="streaming" :id="streaming.elId" class="msg l">
             <div class="cv__msg-hd">
               <img class="cv__msg-av" :src="welcomeLogo" alt="" />
@@ -95,7 +95,7 @@
             <span class="chat-dots"><span></span><span></span><span></span></span>
           </div>
 
-          
+          <!-- Issue #5445：离开底部时浮现，点击平滑回底并恢复自动跟随 -->
           <button
             v-show="showScrollBottom"
             class="cv__scrolldown"
@@ -112,7 +112,7 @@
           </button>
         </div>
 
-        
+        <!-- 图片/视频预览区 -->
         <div v-show="pendingImages.length || pendingVideo || pendingFiles.length" id="chatImgPreview" class="cv__preview">
           <div v-for="(img, i) in pendingImages" :key="'img' + i" class="cv__pv-item">
             <img :src="img.data" @click="G.window.open(img.data, '_blank')" />
@@ -167,7 +167,7 @@
           </div>
         </div>
 
-        
+        <!-- 输入区 -->
         <div class="chat-in">
           <textarea
             id="chatInput"
@@ -255,11 +255,11 @@
       </div>
     </div>
 
-    
+    <!-- ═══ 引擎选择浮层 ═══ -->
     <Teleport to="body">
-      
-
-
+      <!-- 不用全屏遮罩：它 inset:0 会把触发按钮自身的点击吃掉，
+           变成「先关闭、没弹出」，观感是没反应。
+           改成 document 捕获阶段监听：点浮层和触发按钮以外的地方才关。 -->
       <div v-if="pickerOpen" class="chat-picker-anchor">
         <div v-if="pickerOpen === 'model'" class="chat-picker-pop cv__pop show" :style="pickerStyle">
           <div class="cv__pop-label">{{ t('engine_label') }}</div>
@@ -274,7 +274,7 @@
               @click="saveModelConfig(b)"
             >
               <span class="cv__pop-name">{{ localEngineDisplayName(b.display_name || b.name) }}</span>
-              
+              <!-- I4（#3396 收尾）：离线/失联引擎灰显 + 状态徽标，当前选中项也如实展示（不静默） -->
               <span v-if="b.disabled" class="cv__pop-offline">{{ engineStatusText(b) }}</span>
               <span v-if="isBackendActive(b)" class="cv__pop-cur">
                 {{ t('current_engine') }}
@@ -380,7 +380,7 @@
       </div>
     </Teleport>
 
-    
+    <!-- ═══ 会话删除确认气泡 ═══ -->
     <Teleport to="body">
       <div v-if="delPopover.open" class="chat-del-overlay" @click.self="closeDelPopover">
         <div class="chat-del-pop cv__delpop" :class="{ show: delPopover.show }" :style="delPopover.pos">
@@ -393,7 +393,7 @@
       </div>
     </Teleport>
 
-    
+    <!-- ═══ 飞书扫码配置弹窗 ═══ -->
     <Teleport to="body">
       <div v-if="onboard.open" class="cv__onboard-mask" @click.self="cancelOnboard">
         <div class="cv__onboard">
@@ -457,10 +457,10 @@ import { POPOVER_READY_DELAY_MS } from '@/lib/constants.js'
 
 const G = globalThis
 const uid = Math.random().toString(36).slice(2, 8)
-
+// Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
 const showPlugins = pluginsEnabled()
 
-
+// ── I18N（chat.* 命名空间；规避 t(key) 返回 key 本身的陷阱）──
 function t(key, params) {
   const full = 'chat.' + key
   const v = G.I18N.t(full, params)
@@ -533,9 +533,9 @@ const DEFAULTS = {
   'plugin.set_default': '设为默认',
   'plugin.clear': '清除',
   current_engine: '当前',
-  
+  // D1: i18n 兜底——与 locales/{zh,en}/chat.json 平齐
   'chat_unavailable_guide_issue_label': 'Issue #{{number}}',
-  
+  // I4（#3396 收尾）：离线引擎状态文案兜底（与 locales/{zh,en}/chat.json 平齐）
   'engine.unavailable': '该引擎当前不可用，请选择在线引擎',
   'engine.status_offline': '已离线',
   'engine.status_recently_lost': '已失联',
@@ -555,7 +555,7 @@ const DEFAULTS = {
   load_failed: '加载失败',
   'config.saved': '已保存',
   'config.save_failed': '保存失败',
-  
+  // Issue #442：撤回
   'recall.action': '撤回',
   'recall.confirm': '撤回会删除该消息，并停止 agent 的执行',
   'recall.hint': '消息已撤回',
@@ -589,23 +589,23 @@ const DEFAULTS = {
   'onboard.waiting_countdown': '等待确认（{time}）',
 }
 
-
+// ── 老壳共享工具 ──
 function fmtLocalTime(utcStr) {
   return G.window.fmtLocalTime ? G.window.fmtLocalTime(utcStr) : String(utcStr || '')
 }
-
-
+// Issue #6427：跨天由日期分隔线区分，按本地日取 created_at。
+// 缺 created_at（流式占位/旧数据）返回空串，模板据此不渲染，不补造日期。
 function localTimeOf(m) {
   const formatted = String(fmtLocalTime(m && m.created_at) || '')
   const match = formatted.match(/^(\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2}$/)
   return match ? { day: match[1] } : { day: '' }
 }
-
-
-
-
-
-
+// CS4-25（架构守护 round-1）：流式 chunk 只改末位 agent 气泡的 _html，原
+// computed 每次把全部行 Object.assign 重建一遍，历史消息多时每 chunk 都是
+// 全量重建。这里按「消息引用」做行缓存：引用未变的行直接复用上一次的行对象，
+// 只有新增/替换（引用变化）才重算该行；末位行（流式气泡所在）不做拷贝、
+// 直接用源对象并就地补展示字段，让模板对 _html 的依赖落在响应式消息上，
+// chunk 到达只重渲染该行，不触发整表重建。非末位行保持拷贝语义不变。
 function rowExtras(list, i) {
   const times = localTimeOf(list[i])
   const prevDay = i > 0 ? localTimeOf(list[i - 1]).day : ''
@@ -652,10 +652,10 @@ function renderMarkdown(text) {
   return G.window.renderMarkdown ? G.window.renderMarkdown(text) : String(text || '')
 }
 
-
+// Issue 前缀剥离 + #N 链接化（与老 _stripIssuePrefix / linkifyIssueNumbers 等价）
 function stripIssuePrefix(title) {
-  
-  
+  // 后端标题有两种写法：「[Issue #12] 摘要」和「Issue #12 · 摘要」，
+  // 两种都要剥掉，否则列表里会先出现「Issue #12」再被 meta 的「#12」重复一遍。
   const m = String(title || '').match(/^\[?Issue\s*#(\d+)\]?\s*(?:[·:：\-—]\s*)?(.*)$/i)
   return m
     ? { issueNumber: parseInt(m[1], 10), title: (m[2] || '').trim() }
@@ -668,7 +668,7 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
 }
-
+// Issue #6099：PR#/Issue# 前缀分流 + 已渲染 <a> 保护（避免嵌套 <a> 与二次改写）
 function linkifyIssueNumbers(safeHtml, repoKey) {
   const html = String(safeHtml || '')
   if (!repoKey) return html
@@ -681,7 +681,7 @@ function linkifyIssueNumbers(safeHtml, repoKey) {
       return url ? '<a href="' + url + '" target="_blank" rel="noopener">' + m + '</a>' : m
     })
   }
-  
+  // 按已存在的 <a>…</a> 切分：奇数段原样保留，偶数段才做链接化，保证不产生嵌套 <a>
   return html
     .split(/(<a\b[^>]*>[\s\S]*?<\/a>)/i)
     .map(function (seg, i) {
@@ -690,19 +690,19 @@ function linkifyIssueNumbers(safeHtml, repoKey) {
     .join('')
 }
 
-
+// ── 会话状态 ──
 const props = defineProps({ openConvId: { type: String, default: '' } })
 const convs = ref([])
 const currentConvId = ref(null)
 const messages = ref([])
 const bodyLoading = ref(false)
 const bodyError = ref(false)
-
+// Issue #5445：滚动跟随条件化——仅当用户位于底部时自动跟随，上滑离开底部后锁定阅读位置。
 const SCROLL_BOTTOM_TOLERANCE = 32
-
-
-
-
+// Policy bound (arch gate B2, Issue #5445): 32px bottom-detection tolerance is
+// not a measured value. <undecided: needs measured sub-pixel/async height
+// drift on target browsers to tighten; env override not applicable for compiled
+// frontend constants. Tracked in docs/issue-5416/pending-values.md.>
 const followBottom = ref(true)
 const showScrollBottom = ref(false)
 let scrollRafId = 0
@@ -761,7 +761,7 @@ function useWelcomePrompt(prompt) {
   })
 }
 
-
+// props.openConvId 是外部导航参数：conv_id 直连 或 issue:N:repoKey
 let openTarget = props.openConvId || null
 let issueParam = null
 if (openTarget && openTarget.startsWith('issue:')) {
@@ -784,8 +784,8 @@ function repoKeyOf() {
 }
 function convTitle(c) {
   const s = stripIssuePrefix(c.title || '')
-  
-  
+  // 只有 Issue 号、没有摘要的会话（标题就是「Issue #12」）→ 标题直接用「Issue #12」，
+  // 这时 meta 不再重复号；有摘要则标题只放摘要。
   if (s.issueNumber && !s.title) return 'Issue #' + s.issueNumber
   return s.title || (c.title ? '' : t('conversation.default_title')) || 'Issue #' + s.issueNumber
 }
@@ -793,12 +793,12 @@ function convMeta(c) {
   const s = stripIssuePrefix(c.title || '')
   const issueNum = c.issue_number && c.issue_number > 0 ? c.issue_number : s.issueNumber
   const ts = fmtLocalTime(c.created_at).substring(0, 16)
-  
+  // 标题已经显示 Issue 号时不再重复
   if (issueNum > 0 && s.title) return '#' + issueNum + ' · ' + ts
   return ts
 }
 
-
+// ── 草稿持久化（Issue #407，sessionStorage 1h）──
 const DRAFT_TTL = 3600000
 function draftKey(convId) {
   return 'chatDraft_' + convId
@@ -815,7 +815,7 @@ function saveDraft(convId, text) {
       JSON.stringify({ text: String(text), ts: Date.now() })
     )
   } catch (e) {
-     
+    /* storage 不可用降级 */
   }
 }
 function restoreDraft(convId) {
@@ -838,7 +838,7 @@ function clearDraft(convId) {
     try {
       G.window.sessionStorage.removeItem(draftKey(convId))
     } catch (e) {
-       
+      /* ignore：与老代码同款静默降级 */
     }
   }
 }
@@ -850,14 +850,14 @@ function onChatInput(ev) {
   onDraftInput()
 }
 
-
+// 最后会话记忆（Issue #407）
 function saveLastConv(convId) {
   try {
     convId
       ? G.window.sessionStorage.setItem('chatLastConv', convId)
       : G.window.sessionStorage.removeItem('chatLastConv')
   } catch (e) {
-     
+    /* storage 不可用降级 */
   }
 }
 function getLastConv() {
@@ -868,7 +868,7 @@ function getLastConv() {
   }
 }
 
-
+// ── 任务状态持久化（v31，sessionStorage）──
 function getStoredTask(convId) {
   try {
     const s = G.window.sessionStorage.getItem('chat_task_' + convId)
@@ -881,21 +881,21 @@ function setStoredTask(convId, task) {
   try {
     G.window.sessionStorage.setItem('chat_task_' + convId, JSON.stringify(task))
   } catch (e) {
-     
+    /* storage 不可用降级 */
   }
 }
 function clearStoredTask(convId) {
   try {
     G.window.sessionStorage.removeItem('chat_task_' + convId)
   } catch (e) {
-     
+    /* storage 不可用降级 */
   }
 }
 
-
+// ── 图片/视频附件（Issue #407：IndexedDB 持久化 + 编辑守卫）──
 const MAX_IMAGES = 9
 const MAX_VIDEO_SIZE = 50 * 1024 * 1024
-
+// Issue #5214：chat 文件附件（至少 .xlsx），与后端 CHAT_FILE_* 白名单/上限对齐
 const MAX_FILES = 5
 const MAX_FILE_SIZE = 5 * 1024 * 1024
 const FILE_ACCEPT_EXTS = ['xlsx', 'xlsm', 'csv', 'txt', 'md', 'json']
@@ -908,10 +908,10 @@ function updateEditingGuard() {
     G.window._chatEditing =
       pendingImages.value.length > 0 || !!pendingVideo.value || pendingFiles.value.length > 0
   } catch (e) {
-     
+    /* storage 不可用降级 */
   }
 }
-
+// IndexedDB（grapeChatDB.chatImages）
 const IMG_TTL = 3600000
 let imgDB = null
 let imgDBPromise = null
@@ -952,7 +952,7 @@ function saveChatImages(convId, images) {
       if (!images || images.length === 0) store.delete(String(convId))
       else store.put({ convId: String(convId), images: images, ts: Date.now() })
     } catch (e) {
-       
+      /* ignore：与老代码同款静默降级 */
     }
   })
 }
@@ -990,7 +990,7 @@ function clearChatImages(convId) {
     try {
       db.transaction('chatImages', 'readwrite').objectStore('chatImages').delete(String(convId))
     } catch (e) {
-       
+      /* ignore：与老代码同款静默降级 */
     }
   })
 }
@@ -1101,13 +1101,13 @@ function clearFiles() {
   updateEditingGuard()
 }
 
-
+// ── 会话列表 ──
 function loadConversations(autoSelect) {
   const repoKey = issueParam && issueParam.repo ? issueParam.repo : openTarget ? '' : repoKeyOf()
   G.API.get('/chat/conversations' + (repoKey ? '?repo_key=' + encodeURIComponent(repoKey) : ''))
     .then(function (d) {
       convs.value = d.conversations || []
-      
+      // 首条消息创建会话后由后端自动命名，只有列表带得回来：当前会话的标题在这里补刷。
       const activeConv = convs.value.find(function (c) {
         return c.id === currentConvId.value
       })
@@ -1151,10 +1151,10 @@ function loadConversations(autoSelect) {
     })
     .catch(function () {})
 }
-
-
+// 点「新对话」只重置界面，会话由 sendChatStream 在首条消息发出时按需创建：
+// 提前建会话会让左侧列表堆满没有消息的空条目。
 function newConversation() {
-  if (streamAbort) { try { streamAbort.abort() } catch (e) {   } streamAbort = null }
+  if (streamAbort) { try { streamAbort.abort() } catch (e) { /* 已中止/不可中止则忽略 */ } streamAbort = null }
   streaming.value = null
   pendingStop = false
   stopping.value = false
@@ -1171,7 +1171,7 @@ function newConversation() {
   hdrTitle.value = ''
   bodyLoading.value = false
   bodyError.value = false
-  
+  // Issue #5445：新会话默认处于底部并恢复跟随。
   followBottom.value = true
   showScrollBottom.value = false
 }
@@ -1224,11 +1224,11 @@ function doDeleteConv() {
     })
 }
 
-
-
-const recallTexts = new Map() 
-
-
+// ── 消息渲染 ──
+// ═══════════ Issue #442：消息撤回（二次确认 → 终止该轮执行 → 原文可重新编辑） ═══════════
+const recallTexts = new Map() // msgId → 原文（剥离 [chat_img:] 标记，供「重新编辑」）
+// 飞书/Web 双通道同一条消息可能重复下发（同 id 或同 task 的 agent 回复）→ 渲染前去重，
+// 避免对话框出现两个气泡。规则：普通消息按 id 保留首条；agent 回复按 task_id 保留最新一条。
 function dedupeMessages(list) {
   const out = []
   const seenId = new Set()
@@ -1239,11 +1239,11 @@ function dedupeMessages(list) {
       if (seenId.has(k)) return
       seenId.add(k)
     }
-    
-    
-    
-    
-    
+    // Only agent messages that belong to an execution round carry a non-empty
+    // task_id. Session-synced Issue comments, task assignment cards and approval
+    // notices have an empty task_id (the backend normalizes NULL to ""), and
+    // folding them by task_id would collapse every such message into the last
+    // one, leaving a single bubble per conversation.
     if (m.role === 'agent' && m.task_id) {
       const idx = out.findIndex(function (x) {
         return x.role === 'agent' && x.task_id === m.task_id
@@ -1262,7 +1262,7 @@ function stripChatImgMarkers(content) {
     .replace(/\[chat_img:[^\]]+\]/g, '')
     .trim()
 }
-
+// 消息列表变化时登记用户消息原文（撤回后仍能重新编辑）
 watch(messages, function (list) {
   ;(list || []).forEach(function (m) {
     const id = m && parseInt(m.id, 10)
@@ -1271,7 +1271,7 @@ watch(messages, function (list) {
     if (text) recallTexts.set(id, text)
   })
 })
-
+// 当前 SSE 的 AbortController（必须先声明：switchConversation 在 setup 期间就会读它）
 let streamAbort = null
 
 function recallMessage(m, idx) {
@@ -1282,12 +1282,12 @@ function recallMessage(m, idx) {
     function () {
       G.API.post('/chat/messages/' + id + '/recall')
         .then(function () {
-          
+          // 原地换成撤回提示（服务端软删除，刷新后该条不再返回）
           const cur = messages.value[idx]
           if (cur && (parseInt(cur.id, 10) || 0) === id) {
             messages.value[idx] = recalledMessage(cur, id)
           }
-          
+          // 终止该轮的前端表现：中止 SSE + 移除三点占位（后端已终止任务）
           if (streamAbort) {
             streamAbort.abort()
             streamAbort = null
@@ -1301,7 +1301,7 @@ function recallMessage(m, idx) {
     { danger: true, confirmText: t('recall.action') }
   )
 }
-
+// 「重新编辑」：原文追加到输入框现有内容之后（不覆盖）
 function reEditRecalled(m) {
   const id = parseInt(m && m.id, 10) || 0
   const text = recallTexts.get(id) || ''
@@ -1318,7 +1318,7 @@ function reEditRecalled(m) {
 
 function renderMsg(m) {
   const repoKey = (convMeta2.value && convMeta2.value.repo_key) || ''
-  
+  // 流式转正气泡带 _html（SSE 阶段渲染好的 markdown），优先使用
   if (m._html) return linkifyIssueNumbers(m._html, repoKey)
   let rendered = renderMarkdown(m.content || '')
   rendered = rendered.replace(/\[chat_img:([^\]]+)\]/g, function (match, url) {
@@ -1330,7 +1330,7 @@ function renderMsg(m) {
       "','_blank')\">"
     )
   })
-  
+  // Issue #7346：刷新后已停止的回复仍带「已停止」标记（generate_status=4）
   if (m.role === 'agent' && Number(m.generate_status) === 4) {
     rendered += '<div class="chat-stopped-hint">' + esc(t('stopped')) + '</div>'
   }
@@ -1343,16 +1343,16 @@ function msgTime(m) {
   return date.length >= 16 ? date.slice(11, 16) : ''
 }
 
-
-
+// 头部标题唯一来源：会话元信息（列表项与详情同形状）。首条消息创建会话时只有列表有
+// 这条元信息，抽成独立入口才能让头部在发送后立刻有标题，而不是切走再切回才出现。
 function applyHdrTitle(conv) {
   const titleBase = conv.title || 'Personal Assistant'
   const stripped = stripIssuePrefix(titleBase)
   const issueNumber = conv.conv_type === 'task' && conv.issue_number ? conv.issue_number : 0
   if (issueNumber) {
     const url = vcsUrl(conv.repo_key || '', '/issues/' + issueNumber)
-    
-    
+    // 编号只由前缀链接承担。剥不出名称时（旧会话标题就是「Issue #N」）不能回填 titleBase，
+    // 否则同一个 Issue 编号在头部渲染成两个相同链接。
     const name = stripped.title || ''
     let html =
       '<a class="cv__hdr-issue" href="' +
@@ -1375,9 +1375,9 @@ function applyHdrTitle(conv) {
 
 function switchConversation(convId) {
   if (currentConvId.value !== convId) {
-    
-    
-    if (streamAbort) { try { streamAbort.abort() } catch (e) {   } streamAbort = null }
+    // 切会话即中止上一个会话的 SSE：不中止会白占连接与定时器（事件已被 isOwnerConv 丢弃）；
+    // 任务态留在 storedTask，切回时由 resume 逻辑重新订阅。
+    if (streamAbort) { try { streamAbort.abort() } catch (e) { /* 已中止/不可中止则忽略 */ } streamAbort = null }
     streaming.value = null
     pendingStop = false
     stopping.value = false
@@ -1402,11 +1402,11 @@ function switchConversation(convId) {
       applyHdrTitle(conv)
       messages.value = dedupeMessages(msgs)
       bodyLoading.value = false
-      
+      // Issue #5445：首次进入 / 切换会话强制定位最新消息（突破条件跟随）。
       nextTick(function () {
         scrollBody(true)
       })
-      
+      // v31: 最后一条 user 消息带 task_id → 检查运行中任务并 SSE 重连
       const lastMsg = msgs[msgs.length - 1]
       if (lastMsg && lastMsg.role === 'user' && lastMsg.task_id) {
         const hasAgentReply = msgs.some(function (m) {
@@ -1416,10 +1416,10 @@ function switchConversation(convId) {
           .then(function (st) {
             if (st.status === 'running' && !hasAgentReply) {
               if (currentConvId.value !== convId) return
-              
-              
-              
-              
+              // 复用上次的气泡 id，并**先立起 thinking 气泡**：startStream 只在首个
+              // text 事件才建气泡，agent 还在思考（无 text）时不会有任何指示，
+              // 表现就是「切走再切回来，流式气泡不见了」（走外部菜单回来时有
+              // resumeChatTask 帮忙立气泡，所以那条路径正常）。
               const _stored = getStoredTask(convId)
               const elId = (_stored && _stored.el_id) || 't' + Date.now()
               setStoredTask(convId, {
@@ -1447,10 +1447,10 @@ function switchConversation(convId) {
             clearStoredTask(convId)
           })
       }
-      
+      // 草稿回填
       const _draft = restoreDraft(convId)
       if (_draft) draft.value = _draft
-      
+      // 图片附件回填（守卫防竞态）
       loadChatImages(convId).then(function (imgs) {
         if (currentConvId.value !== convId) return
         if (imgs && imgs.length > 0) pendingImages.value = imgs.slice(0, MAX_IMAGES)
@@ -1463,7 +1463,7 @@ function switchConversation(convId) {
       bodyError.value = true
     })
 }
-
+// Issue #5445：底部判定（阈值容差），流式渲染存在亚像素/异步高度变化，用容差更稳定。
 function isNearBottom(el) {
   if (!el) return true
   return el.scrollHeight - el.scrollTop - el.clientHeight <= SCROLL_BOTTOM_TOLERANCE
@@ -1472,7 +1472,7 @@ function updateFollowState() {
   const el = document.getElementById('chatBody')
   if (!el) return
   const near = isNearBottom(el)
-  
+  // 平滑回底动画期间位置会短暂离开底部：到达底部或超时后再结算，避免按钮闪动。
   if (programmaticScroll) {
     if (!near) return
     programmaticScroll = false
@@ -1491,7 +1491,7 @@ function onBodyScroll() {
     updateFollowState()
   })
 }
-
+// force=true：首次进入 / 切换会话 / 主动发送，强制定位最新消息并恢复跟随。
 function scrollBody(force) {
   const el = document.getElementById('chatBody')
   if (!el) return
@@ -1503,7 +1503,7 @@ function scrollBody(force) {
   }
   el.scrollTop = el.scrollHeight
 }
-
+// 「回到底部」浮层按钮：平滑回底并恢复自动跟随。
 function scrollToBottom() {
   const el = document.getElementById('chatBody')
   if (!el) return
@@ -1516,10 +1516,10 @@ function scrollToBottom() {
     el.scrollTop = el.scrollHeight
   }
   if (programmaticScrollTimer) clearTimeout(programmaticScrollTimer)
-
-
-
-
+// Policy bound (arch gate B2, Issue #5445): 1000ms programmatic-scroll settle
+// window is not a measured value. <undecided: needs measured smooth-scroll
+// settle duration on target browsers; env override not applicable for compiled
+// frontend constants. Tracked in docs/issue-5416/pending-values.md.>
   programmaticScrollTimer = setTimeout(function () {
     programmaticScrollTimer = 0
     programmaticScroll = false
@@ -1533,12 +1533,12 @@ function autoResize(ev) {
   el.style.height = Math.min(el.scrollHeight, 120) + 'px'
 }
 
-
-const streaming = ref(null) 
+// ── 发送 + SSE 流式（v31 submit/stream 分离）──
+const streaming = ref(null) // {elId, stepText, taskId}
 const stopping = ref(false)
-let pendingStop = false 
+let pendingStop = false // submit 在途（无 task_id）时的停止意图，task_id 一到即补发取消
 function sendChatStream() {
-  
+  // Issue #7346：生成中按钮已切换为停止，键盘 Enter 不得绕开入口再发一轮
   if (streaming.value) return
   const text = (draft.value || '').trim()
   if (!text && pendingImages.value.length === 0 && !pendingVideo.value && pendingFiles.value.length === 0)
@@ -1570,18 +1570,18 @@ function doSend() {
   pendingImages.value = []
   clearVideo()
   clearFiles()
-  
+  // 用户消息立即上屏
   const userMsg = withCreatedAt({ role: 'user', content: msg })
   messages.value.push(userMsg)
-  
+  // 流式占位气泡
   const tid = 't' + Date.now()
   streaming.value = { elId: tid, stepText: '' }
-  
+  // Issue #5445：用户主动发送时强制回底并恢复跟随（发送动作即表达关注最新消息）。
   nextTick(function () {
     scrollBody(true)
   })
   const hasMedia = imgs.length > 0 || !!vid || files.length > 0
-  
+  // plugins=会话默认插件名数组，随消息提交后由后端注入 C2 能力清单
   const submitBody = {
     message: msg || t(files.length ? 'analyze_files_prompt' : 'analyze_images_prompt'),
     repo_key: repoKeyOf(),
@@ -1595,7 +1595,7 @@ function doSend() {
           )
         : '',
     video_data: vid || '',
-    
+    // Issue #5214：文件附件（[{name, data}]，与后端 file_data 契约一致）
     file_data:
       files.length > 0
         ? JSON.stringify(
@@ -1605,18 +1605,18 @@ function doSend() {
           )
         : '',
   }
-  
-  
+  // 始终显式携带 plugins：空数组表示本条消息不带插件。省略该键时后端按会话默认回退，
+  // 用户「本条取消全部」会被静默反转。
   if (showPlugins) submitBody.plugins = selectedPlugins.value.slice()
   G.API.post('/chat/submit', submitBody, hasMedia ? 120000 : undefined)
     .then(function (r) {
       const cid = r.conversation_id || convId
-      
+      // 未勾「设为会话默认」的选择只对本次消息生效，发送后回到会话默认
       if (showPlugins && !saveAsDefault.value) selectedPlugins.value = defaultPlugins.value.slice()
-      
+      // 未安装插件软引用引导（缺失仅告警，不阻塞）
       const missing = (r && r.plugin_warnings) || []
       if (missing.length) G.app.showToast(t('plugin.install_guide') + ': ' + missing.join(', '))
-      
+      // Issue #6840：task 会话回复在 Issue 待澄清时等价 clarify，直接回执不再起流。
       if (r.status === 'clarified') {
         finishStream(renderMarkdown(r.reply || t('clarified_sent')), cid)
         clearStoredTask(cid)
@@ -1655,7 +1655,7 @@ function engineErrorGuide(r) {
   return '\n\n' + guide
 }
 
-
+// Issue #6009：按服务端透传的稳定错误类别渲染专属提示（额度/上游超时/流式网络中断）。
 function modelErrorText(d) {
   const code = (d && (d.error_code || d.category)) || ''
   const keyMap = {
@@ -1674,8 +1674,8 @@ function modelErrorText(d) {
 }
 
 function finishStream(html, convId) {
-  
-  
+  // 流式气泡转正：追加为普通 agent 消息（submit 失败/立即错误路径）
+  // convId 给了且已切走 → 不写 UI（否则 A 会话的失败气泡会追加到 B 会话列表）
   if (convId && currentConvId.value !== convId) return
   if (streaming.value) {
     pushAgentBubble(messages.value)
@@ -1686,8 +1686,8 @@ function finishStream(html, convId) {
     stopping.value = false
   }
 }
-
-
+// Issue #7346：用户停止 → 定格已输出内容并标注「已停止」。服务端 cancelled 事件携带的
+// 落库文本优先（跨主控/重连后本地没有正文），否则回退本地流式累积。
 function stoppedBubbleHtml(serverText, localText) {
   const text = serverText || localText || ''
   return (
@@ -1695,13 +1695,13 @@ function stoppedBubbleHtml(serverText, localText) {
     '<div class="chat-stopped-hint">' + esc(t('stopped')) + '</div>'
   )
 }
-
+// Issue #7346：停止当前一轮生成（不删除消息）。cancelled SSE 负责定格气泡。
 async function stopChatStream() {
   if (stopping.value) return
   const task = currentConvId.value ? getStoredTask(currentConvId.value) : null
   const taskId = (streaming.value && streaming.value.taskId) || (task && task.task_id)
   if (!taskId) {
-    
+    // submit 尚未返回 task_id（在途窗口）：记下停止意图，startStream 拿到 id 后立即取消
     if (streaming.value) {
       pendingStop = true
       stopping.value = true
@@ -1724,15 +1724,15 @@ async function startStream(taskId, elId, convId) {
   }
   if (streaming.value) streaming.value.taskId = taskId
   if (pendingStop) {
-    
+    // 在途窗口的停止意图：task_id 一到手就补发取消
     pendingStop = false
     stopping.value = false
     stopChatStream()
   }
   const ac = new AbortController()
   streamAbort = ac
-  
-  
+  // 归属会话：切走后 SSE 仍在吐事件（后端继续执行），必须丢弃，否则思考日志/正文
+  // 会写进「当前」会话的消息列表——用户在 B 会话看到 A 会话的思考滚动。
   const isOwnerConv = () => currentConvId.value === convId
   let finalText = ''
   try {
@@ -1749,7 +1749,7 @@ async function startStream(taskId, elId, convId) {
     const reader = resp.body.getReader()
     const dec = new TextDecoder()
     let buf = ''
-    
+    // 单气泡流式：一个 agent 气泡，_html 随 chunk 更新（不重复 push）
     let bubbleIdx = -1
     function upsertBubble(html) {
       if (bubbleIdx < 0) {
@@ -1765,7 +1765,7 @@ async function startStream(taskId, elId, convId) {
       buf = lines.pop() || ''
       lines.forEach(function (line) {
         if (!line.startsWith('data: ')) return
-        if (!isOwnerConv()) return   
+        if (!isOwnerConv()) return   // 已切到别的会话：丢弃事件，不写 UI
         try {
           const d = JSON.parse(line.substring(6))
           if (d.type === 'done') {
@@ -1773,10 +1773,10 @@ async function startStream(taskId, elId, convId) {
             upsertBubble(renderMarkdown(finalText) || t('no_reply'))
             streaming.value = null
           } else if (d.type === 'cancelled') {
-            
-            
+            // Issue #7346：撤回（cause=recall）删除该轮回复，不追加「已停止」标记；
+            // 停止（cause=stop）定格已输出内容并标注。撤回先于 abort 到达也不误显示。
             if (d.cause !== 'recall') {
-              
+              // 优先用服务端 cancelled 携带的落库文本（跨主控/重连无本地累积）
               upsertBubble(stoppedBubbleHtml(d.text, finalText))
             }
             streaming.value = null
@@ -1789,46 +1789,46 @@ async function startStream(taskId, elId, convId) {
             finalText += d.text
             upsertBubble(renderMarkdown(finalText))
           } else if (d.text && streaming.value) {
-            
+            // 中间步骤 → ticker + dots 动画
             const prefix = d.type === 'step_start' ? '▸ ' : d.type === 'step_finish' ? '✓ ' : ''
             streaming.value.stepText = prefix + d.text
           }
         } catch (e) {
-           
+          /* ignore：与老代码同款静默降级 */
         }
       })
-      if (!isOwnerConv()) { try { ac.abort() } catch (e) {   } break }
+      if (!isOwnerConv()) { try { ac.abort() } catch (e) { /* 已中止/不可中止则忽略 */ } break }
       nextTick(scrollBody)
     }
-    
+    // SSE 结束仍无 done（异常断流）→ 保留任务态供切回恢复
     if (isOwnerConv() && streaming.value) streaming.value = null
     clearStoredTask(convId)
     if (isOwnerConv()) loadConversations()
   } catch (e) {
     if (e && e.name === 'AbortError') return
-    
+    // 连接断开 → 后端继续执行，保留任务态供切回恢复
     if (streaming.value && isOwnerConv()) streaming.value.stepText = ''
   }
 }
 
-
+// ── 引擎/技能选择 ──
 const pickerOpen = ref(null)
 const configData = ref({})
 const selectedEngine = computed(function () {
   return (configData.value && configData.value.selectedEngine) || {}
 })
-
+// 完整身份只用于 title 与选择浮层；按钮本体走 enginePrimary/engineQualifier 的主副表达
 const engineLabel = computed(function () {
   const sel = selectedEngine.value
   return localEngineDisplayName(sel.display_name || sel.name || '')
 })
-
+// 本机直连主名是引擎类型，远端主名是实例名（后端 name 已按此口径精简）
 const enginePrimary = computed(function () {
   const sel = selectedEngine.value || {}
   return localEngineDisplayName(sel.name || engineLabel.value || '')
 })
-
-
+// 副文本从后端已格式化的 display_name 取限定身份：本机形态「引擎（设备 直连）」取括号内，
+// 远端形态「实例 · 引擎」取中点末段；设备与连接词之间的末段空格统一换成中点节奏
 const engineQualifier = computed(function () {
   const sel = selectedEngine.value || {}
   const full = localEngineDisplayName(sel.display_name || '')
@@ -1846,23 +1846,23 @@ const engineAriaLabel = computed(function () {
   return engineLabel.value ? tip + '：' + engineLabel.value : tip
 })
 const backends = ref([])
-
-
-
+// Issue: chat engine picker showed "loading..." forever when the engine list
+// legitimately came back empty (pure-scheduler deployment with no engines at
+// all). Track request completion separately from list emptiness.
 const backendsLoaded = ref(false)
-
-
-
+// Issue #3857 (PR #2865 QA F1): "query failed" must not look like "no engines".
+// Backend sets engines_degraded=true when the runtime-domain read fails; the
+// picker then shows a retry hint instead of misleading "register a worker".
 const backendsError = ref(false)
-
-
+// QA round-4 O2: expose the structured reason code alongside the failure hint
+// so the field has a consumer (diagnostics in the picker, not just API surface).
 const enginesFailReason = ref('')
-
-
+// QA round-7 O1：reason 标签走 i18n（chat.engine_fail_reason.*，zh/en 双语包），
+// t() 自带 DEFAULTS 中文首屏兜底——en 界面不再显示中文诊断。
 function reasonLabel(code) {
   return t('engine_fail_reason.' + code) || code
 }
-
+// ── 选择浮层：引擎 / 技能 / 插件共用同一套定位与开合 ──
 const PICKER_BTN_IDS = { model: 'chatModelBtn', skill: 'chatSkillBtn', plugin: 'chatPluginBtn' }
 const SKILL_SCOPES = ['official', 'repo', 'user']
 const skillScope = ref('official')
@@ -1877,7 +1877,7 @@ function switchSkillScope(scope) {
   skillScope.value = scope
   loadSkillItems()
 }
-
+// 技能是会话级配置：选中即 PUT /chat/config，不随单条消息提交
 function loadSkillItems() {
   skillLoading.value = true
   const repo = repoKeyOf()
@@ -1921,7 +1921,7 @@ function positionPicker() {
   const W = 300
   const vw = G.window.innerWidth || 0
   const vh = G.window.innerHeight || 0
-  
+  // 贴按钮上方弹出：left 夹到视口内，bottom 以「按钮顶 - 10px」为基线
   pickerStyle.value = {
     left: Math.max(12, Math.min(r.left, vw - W - 12)) + 'px',
     bottom: Math.max(12, vh - r.top + 10) + 'px',
@@ -1935,10 +1935,10 @@ function togglePicker(type) {
   pickerOpen.value = pickerOpen.value === type ? null : type
   if (pickerOpen.value === 'skill') loadSkillItems()
   if (pickerOpen.value === 'plugin') loadPluginItems()
-  
-  
-  
-  
+  // PR #2865 QA round-3 O2：失败态给重试入口——重开引擎浮层时若上次取数失败，
+  // 重新拉一次 /chat/config（此前用户只能刷新整页）。
+  // QA round-4 O1：重取前复位 loaded/error，让重试期间回到 loading 分支，
+  // 用户能看到「重试已发起」而非一直停在旧失败文案。
   if (pickerOpen.value === 'model' && backendsError.value) {
     backendsLoaded.value = false
     backendsError.value = false
@@ -1946,7 +1946,7 @@ function togglePicker(type) {
   }
   if (pickerOpen.value) nextTick(positionPicker)
 }
-
+// 点浮层与触发按钮之外的地方关闭（捕获阶段，不阻挡按钮自身事件）
 function onPickerDocClick(ev) {
   const t = ev.target
   const inside = t && typeof t.closest === 'function'
@@ -1964,8 +1964,8 @@ function closePicker() {
   pickerOpen.value = null
 }
 function isBackendActive(b) {
-  
-  
+  // I1（#3396 收尾，方案 A）：uid 是唯一稳定选中键（D11 口径，后端 #868 T10 双读），
+  // runtime_id 仅为旧数据兜底；名字兜底分支删除——同实例多引擎会并列高亮并静默串台。
   const d = configData.value || {}
   const sel = d.selectedEngine || {}
   const selUid = String(sel.engine_uid || '').toLowerCase()
@@ -1976,7 +1976,7 @@ function isBackendActive(b) {
   return selRid > 0 && rid === selRid
 }
 function engineStatusText(b) {
-  
+  // I4：状态文案走 i18n；未映射的状态原样透出（t() 缺 key 时返回 key 本身，此处退回原始状态码）
   const s = String(b.status || 'offline').toLowerCase()
   const k = 'engine.status_' + s
   const v = t(k)
@@ -1989,9 +1989,9 @@ function loadConfigData() {
     .then(function (d) {
       configData.value = d
       backends.value = d._backends || []
-      
+      // Issue #5462：会话默认插件回显，发送时随消息提交
       defaultPlugins.value = Array.isArray(d.plugins) ? d.plugins.slice() : []
-      
+      // 用户还没在本轮会话里改过选择时，消息级选择跟随会话默认
       if (!selectedPlugins.value.length) {
         selectedPlugins.value = defaultPlugins.value.slice()
         saveAsDefault.value = defaultPlugins.value.length > 0
@@ -2003,17 +2003,17 @@ function loadConfigData() {
       enginesFailReason.value = String(d.engines_unavailable_reason || '')
     })
     .catch(function () {
-      
-      
-      
-      
+      // PR #2865 QA O1: request failure must not leave the picker stuck on
+      // "loading..." — mark as loaded with an explicit error state.
+      // QA round-6 Optional: also clear the stale reason code from the previous
+      // degraded response so it is not appended to this new failure.
       backendsLoaded.value = true
       backendsError.value = true
       enginesFailReason.value = ''
     })
 }
 
-
+// ── 插件：选择对单条消息生效，勾「设为默认」才写回服务端会话默认 ──
 const defaultPlugins = ref([])
 const pluginItems = ref([])
 const pluginLoading = ref(false)
@@ -2059,8 +2059,8 @@ const hasVisiblePlugins = computed(function () {
   return filteredPluginGroups.value.some(function (g) { return g.items.length > 0 })
 })
 
-
-
+// 双源合并：已安装列表为骨架（带 version 与来源徽标），市场列表补齐缺失条目；
+// 按 name 去重且已安装优先，市场补充项标注 _source='market'
 function mergePluginItems(installed, market) {
   const out = (installed || []).map(function (p) {
     return Object.assign({}, p, { _source: 'installed' })
@@ -2084,7 +2084,7 @@ function loadPluginItems() {
   G.API.get('/plugins/installed')
     .then(function (inst) {
       const installed = (inst && inst.plugins) || []
-      
+      // 市场列表补齐骨架（注册表未就绪时已安装列表可能为空）；带 repo 参数使仓库组随当前仓库过滤
       G.API.get(pluginMarketUrl())
         .then(function (mkt) {
           pluginItems.value = mergePluginItems(installed, (mkt && mkt.plugins) || [])
@@ -2096,7 +2096,7 @@ function loadPluginItems() {
         })
     })
     .catch(function () {
-      
+      // 已安装清单不可用 → 退到市场全量，来源徽标标出「市场」，用户仍可挑选
       G.API.get(pluginMarketUrl())
         .then(function (d) {
           pluginItems.value = mergePluginItems([], (d && d.plugins) || [])
@@ -2112,7 +2112,7 @@ function togglePlugin(name) {
   const i = selectedPlugins.value.indexOf(name)
   if (i >= 0) selectedPlugins.value.splice(i, 1)
   else selectedPlugins.value.push(name)
-  
+  // 选择已回到持久化默认 → 本次不再是一次性覆盖
   saveAsDefault.value =
     defaultPlugins.value.length > 0 && pluginListEquals(selectedPlugins.value, defaultPlugins.value)
 }
@@ -2140,14 +2140,14 @@ function onToggleDefault(ev) {
 }
 
 function saveModelConfig(b) {
-  
+  // I4（#3396 收尾）：离线/失联引擎不可选——前端短路，不再把失败延后到发消息
   if (b.disabled) {
     G.app.showToast(t('engine.unavailable'))
     return
   }
   const repo = currentRepo()
   const qs = repo ? '?repo=' + encodeURIComponent(repo.fullName) : ''
-  
+  // I1（方案 A，对齐后端 #868 T10 uid 优先口径）：engine_uid 优先提交，runtime_id 兜底旧数据
   const body = { backend: b.name }
   if (b.engine_uid) body.engine_uid = b.engine_uid
   if (b.runtime_id) body.runtime_id = parseInt(b.runtime_id, 10)
@@ -2162,7 +2162,7 @@ function saveModelConfig(b) {
     .finally(closePicker)
 }
 
-
+// ── 飞书扫码配置（复用组件：Chat/VOD）──
 const onboard = reactive({ open: false, status: 'pending', qrUrl: '', appId: '', error: '' })
 let onboardTimer = null
 let onboardTaskId = null
@@ -2336,7 +2336,7 @@ function closeOnboardModal(refresh) {
     countdownTimer = null
   }
   if (refresh) {
-    
+    // 按当前所处页面刷新对应数据源（im-channel 页 / VOD 页 / chat 页）
     if (
       G.window._currentView === 'im-channel' &&
       typeof G.window.loadImChannelConfig === 'function'
@@ -2350,10 +2350,10 @@ function closeOnboardModal(refresh) {
   }
 }
 
-
-
+// ── app.js nav 契约 ──
+// app.js nav('chat', param) 调 renderChat(param)；离开 chat 页时 app.js 直接 abort window._chatStreamAbort
 G.window.resumeChatTask = function () {
-  
+  // 切回 Chat 页恢复活跃查询（app.js nav('chat') 后 setTimeout 调用）
   if (!currentConvId.value) return
   const task = getStoredTask(currentConvId.value)
   if (task && task.task_id) {
@@ -2411,17 +2411,17 @@ G.window.resumeChatTask = function () {
       .catch(function () {})
   }
 }
-
+// app.js 离开 chat 页调用 _stopOnboardPoll / abort _chatStreamAbort（模块级变量在 Vue 域内，导出同名句柄）
 G.window._stopOnboardPoll = stopOnboardPoll
 try {
   G.window._chatStreamAbort = null
 } catch (e) {
-   
+  /* ignore：与老代码同款静默降级 */
 }
-
-
+// 让 app.js 的 abort 语句能触达本实例的 AbortController：
+// app.js 引用的是 window._chatStreamAbort，我们同步一个 setter 桥
 let _lastAbortRef = null
-
+// 同步 streamAbort 引用到 window._chatStreamAbort（app.js 离开 chat 页时 abort 它）
 function syncAbortBridge() {
   if (streamAbort !== _lastAbortRef) {
     _lastAbortRef = streamAbort
@@ -2450,7 +2450,7 @@ onBeforeUnmount(function () {
   try {
     G.window._chatEditing = false
   } catch (e) {
-     
+    /* storage 不可用降级 */
   }
 })
 
@@ -2460,7 +2460,7 @@ onMounted(function () {
   loadConfigData()
   G.window.addEventListener('resize', onPickerResize)
   G.document.addEventListener('click', onPickerDocClick, true)
-  
+  // Issue #5445：监听消息容器滚动，维护底部判定与「回到底部」按钮显隐。
   const chatBodyEl = document.getElementById('chatBody')
   if (chatBodyEl) chatBodyEl.addEventListener('scroll', onBodyScroll, { passive: true })
 })
@@ -2470,7 +2470,7 @@ onMounted(function () {
 .cv {
   min-height: 100%;
 }
- 
+/* 「已停止」标记由 v-html 注入（无 data-v），须经 :deep() 才能命中 scoped 样式。 */
 .msg :deep(.chat-stopped-hint) {
   margin-top: 6px;
   color: var(--t3);
@@ -2558,20 +2558,20 @@ onMounted(function () {
   color: var(--t3);
   align-self: center;
 }
- 
+/* 选择浮层（复用壳里 .chat-picker-* 类） */
 .chat-picker-anchor {
   position: static;
   width: 0;
   height: 0;
 }
 .cv__pop {
-   
+  /* 定位由 positionPicker() 内联给出（贴触发按钮上方），这里只保证内容可滚动 */
   left: auto;
   right: auto;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-   
+  /* 上弹起点在按钮上方 → 缩放从底部展开 */
   transform-origin: 50% 100%;
 }
 .cv__pop-label {
@@ -2625,7 +2625,7 @@ onMounted(function () {
   color: var(--wb-blue, var(--a));
   background: var(--wb-active, color-mix(in srgb, var(--a) 12%, transparent));
 }
- 
+/* I4（#3396 收尾）：离线/失联引擎灰显不可选 + 右侧状态徽标 */
 .chat-picker-item--disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -2645,7 +2645,7 @@ onMounted(function () {
   background: var(--c-danger-soft);
 }
 
- 
+/* 技能作用域分段控件 */
 .cv__pop-tabs {
   display: flex;
   gap: 2px;
@@ -2674,7 +2674,7 @@ onMounted(function () {
   box-shadow: 0 1px 2px #0002;
 }
 
- 
+/* 插件搜索与分组 */
 .cv__pop-search {
   display: flex;
   align-items: center;
@@ -2775,10 +2775,10 @@ onMounted(function () {
   color: var(--wb-ink, var(--t));
 }
 
- 
+/* 删除气泡（复用 .chat-del-* 壳类） */
 .cv__delpop {
 }
- 
+/* 飞书扫码弹窗 */
 .cv__onboard-mask {
   position: fixed;
   inset: 0;
@@ -2869,8 +2869,8 @@ onMounted(function () {
   font-family: monospace;
 }
 
-
-
+/* 链接（Issue #N、正文里的 #123）用 accent 文字档，别用浏览器默认的深蓝 #0000EE。
+   注意这些 <a> 是 v-html 生成的（没有 data-v），必须走 :deep() 才匹配得到。 */
 .chat-hdr :deep(a),
 .chat-body :deep(a),
 .conv-item :deep(a) {
@@ -2882,7 +2882,7 @@ onMounted(function () {
 .conv-item :deep(a:hover) {
   text-decoration: underline;
 }
- 
+/* 编号链接与需求名称之间的分隔点：v-html 注入无 data-v，必须 :deep() */
 .chat-hdr :deep(.cv__hdr-sep) {
   margin: 0 0.55em;
   font-weight: 400;
@@ -2903,7 +2903,7 @@ onMounted(function () {
   padding: 1px 6px;
   white-space: nowrap;
 }
- 
+/* Issue #6427：跨天日期分隔线 */
 .chat-day-sep {
   margin: 4px 0 10px;
   text-align: center;

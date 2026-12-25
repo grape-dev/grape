@@ -1,3 +1,12 @@
+/*
+ * Issue #187 — 工作台切 tab 记忆上次选择的仓库（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy repos.js；仓库选择与恢复在 app.js（Issue #82 语义）。
+ *   1. 已有 currentRepo 时不覆写（刷新/切 tab 保持用户选择，不跳回列表首位）
+ *   2. 仅当没有选中仓库时默认选 managedRepos[0]
+ *   3. 无托管仓库时清空 sessionStorage.currentRepo（不留脏值）
+ *   4. 选择结果写入 sessionStorage（页签级隔离）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -30,7 +39,7 @@ function check(name, fn) {
 }
 
 const LS = APP.indexOf('function loadRepos(');
-const REGION = APP.slice(LS, LS + 6000);
+const REGION = APP.slice(LS, LS + 6000); // loadRepos 体量 ~1.4k，取 6k 窗口足以覆盖守卫段
 
 check('仅在无选中仓库时才默认首选', function () {
   assert.ok(/if \(!current\) \{/.test(REGION), '应有 !current 守卫');

@@ -1,3 +1,11 @@
+/*
+ * Issue #163 / PR #175 — 事件详情页「返回需求详情」状态流（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy issues.js；Vue 迁移后为 _taskDetailFromScene 标记 + backFromDetail。
+ *   1. 从场景页进入详情：置 _taskDetailFromScene
+ *   2. 返回时：有标记 → 清标记并 history.back()（回到场景页）；无标记 → 关闭详情（回列表）
+ *   3. 标记一次性（消费后清空，不污染后续进入）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

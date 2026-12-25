@@ -1,3 +1,11 @@
+/*
+ * Issue #407 — 场景页签闲置返回不丢编辑内容（草稿持久化，源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy dashboard.js；Vue 迁移后为 saveDashDraft/clearDashDraft。
+ *   1. 草稿 key 含 owner/name/mode/sceneId（按场景 + 编辑/新建模式隔离）
+ *   2. 编辑输入即写草稿；保存成功/取消编辑后清除
+ *   3. 重新进入时按 key 回填草稿（编辑模式恢复）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

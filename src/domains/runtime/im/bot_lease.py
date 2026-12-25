@@ -187,14 +187,6 @@ class BotLeaseStore:
         if _rt_soon is not None:
             _rt_soon.heartbeat_instance(self.instance_id, hostname, ip)
             return
-        """上报本实例心跳（UPSERT grape_im_instance），供环 owner 计算与接管判定。
-
-        **时间基准必须与读侧一致**：`list_active_instances` 用 Python 的 UTC 计算 cutoff，
-        所以这里两个后端都写 **UTC**。历史上 MySQL 分支用 `NOW()`（服务器本地时间，CST=UTC+8），
-        导致存进去的值比读侧 cutoff 领先 8 小时 → 所有历史实例行永远"存活" → 一致性哈希环
-        被幽灵实例占满 → 真正在跑的实例永远算不到归属、**bot 永远不连接**（IM 与告警通知全哑）。
-        改回 UTC 后两个后端与读侧统一。
-        """
         try:
             from datetime import datetime, timezone
 
@@ -236,10 +228,6 @@ class BotLeaseStore:
         _rt_soon = _rt_lib_soon()
         if _rt_soon is not None:
             return _rt_soon.list_active_instances(timeout)
-        """返回心跳存活（last_heartbeat 距今 < timeout）且 im_enabled=1 的实例 id 列表。
-
-        上下界都要判：下界=失联超时，上界=忽略"未来时间"的心跳（CST 口径脏行/未修实例）。
-        """
         try:
             with db_lock:
                 c = db.cursor()
@@ -314,15 +302,3 @@ def split_lease_key(key: str) -> tuple[str, str]:
         return channel_type, installation_id
     return "", key
 
-"""安装级 Lease 分布式锁——保证同一（渠道 + 安装）同一时刻只有一个实例建连。
-
-A2 M3：锁从 legacy 表 `global_im_bot_config` 迁到独立表 `grape_t_channel_lease`，
-键为 lease_key = "<channel_type>:<installation_id>"（不再翻译成 bot_app_id）。
-
-基于 CAS（lease_token + lease_expires_at，Python UTC 字符串比较）。
-
-参数（config.py）：
-  BOT_LEASE_TTL=60             lease 存活时间（秒）
-  BOT_LEASE_RENEW_INTERVAL=20  续约间隔（秒）
-  BOT_LEASE_SWEEP_INTERVAL=10  sweep 扫描间隔（秒）
-"""

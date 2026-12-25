@@ -164,7 +164,7 @@ def test_cloud_worker_fails_closed_before_sandbox_with_credential_code():
     assert cw._normalize_error_code("credential_username_mismatch") == "credential_username_mismatch"
     src = inspect.getsource(cw._cloud_execute_task)
     guard_at = src.index("clone_identity_error")
-    prepare_at = src.index("sandbox_manager.prepare(", guard_at)
+    prepare_at = src.index("# 5. 走 prepare()")
     assert guard_at < prepare_at, "判定必须在建箱之前"
     assert '"_error_code": "credential_username_mismatch"' in src
     assert "refusing to create sandbox" in src

@@ -1,3 +1,13 @@
+/*
+ * Runtimes engine list: row click opens the detail modal, while inline action
+ * buttons (copy name, re-add, engine title) keep their own handler and must
+ * stop propagation so they do not toggle the row click.
+ *
+ * Source-level guard (CI runs tests/js through Node, without mounting Vue):
+ * the table row must bind openEngineDetail, every button inside the row must
+ * use @click.stop, and openEngineDetail must populate the detail modal while
+ * closeEngineDetail clears it.
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

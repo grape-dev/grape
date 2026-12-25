@@ -1,3 +1,17 @@
+/*
+ * Issue #3508 — 流程配置页（#tasks）引擎健康双指标展示与接口错误兜底
+ *
+ * 覆盖（对应 Spec 验收）：
+ *   1. IssuesView（#tasks 创建弹窗）：按需调用 /scenes/{id}/engine-status
+ *      （旧实现读 with-pipeline 的 all_offline，该字段 Issue #501 已迁出，
+ *      告警永远不显示——用户反馈「不好查看」的根因）；
+ *      区分「物理不可达」（offline_nodes）与「健康分不足」（low_score_nodes）；
+ *      接口失败展示可读错误 + 重试（retrySceneWarn），不白屏。
+ *   2. DashboardView（场景流程配置引擎区域）：engine-status 结构化字段
+ *      {health_score, reachability, reason} 双指标渲染（engineHealthChipHtml）；
+ *      场景详情页按产品要求只保留引擎徽章与「选择引擎」入口，不再渲染健康芯片，
+ *      也不再渲染健康查询失败提示；创建场景弹窗与引擎选择弹窗仍保留健康标签。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -12,6 +26,7 @@ const DASH = fs.readFileSync(
   'utf8'
 );
 
+// 文案已 key 化（架构复审 D1）：源文件只保留 t()/td() 调用，中文在语言包里
 const ZH_ISSUES = JSON.parse(
   fs.readFileSync(path.join(ROOT, 'src/api/frontend/shell/locales/zh/issues.json'), 'utf8')
 );
@@ -83,6 +98,8 @@ check('DashboardView 双指标文案：物理不可达 / 健康分不足分列',
 check('DashboardView 场景详情页只渲染引擎徽章与选择引擎入口，不渲染健康芯片', () => {
   const ENGINE_MODAL_ANCHOR = 'openEngineModal(node.id)';
   const start = DASH.indexOf('v-for="(node, i) in flowEditing ? editNodes : viewNodes"');
+  // 2026-12 布局调整（PR #3058）：nodePlugins 分组前移到节点段前部，不再能作切片
+  // 终点锚；切片终点锚定到段末稳定结构（引擎徽章 → 选择引擎按钮）收口。
   const badgeIdx = DASH.indexOf('engineBadgeHtml(node)', start);
   const modalIdx = DASH.indexOf(ENGINE_MODAL_ANCHOR, badgeIdx);
   assert.ok(start > 0 && modalIdx > start, '应定位到场景详情页的 Agent 节点渲染段');

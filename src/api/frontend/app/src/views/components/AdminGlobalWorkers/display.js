@@ -1,3 +1,6 @@
+// Global Workers 页面纯展示/只读推导函数（无状态，不发起请求）。
+// 从 AdminGlobalWorkersTabs.vue 原样抽出，行为不变：只把 tr/selected/providers/workers
+// 作为工厂参数注入，函数体与调用点契约保持完全一致（短键 tr() 仍由 page 命名空间解析）。
 export function createGlobalWorkersDisplay({ tr, selected, sandboxProvider, providers, workers }) {
   const CAPABILITY_JOB_TYPES = ['check_template', 'kill_sandbox', 'validate_cred']
   const WORKER_CAPABILITY_DOC_PATH = 'docs/design/global-workers.md'
@@ -82,6 +85,7 @@ function isSandboxResidual(s) {
 
 function sandboxTaskDisplay(s) {
   const raw = String((s && s.task_id) || '').trim()
+  // Probe 台账不再伪造 task_id；身份来自服务端 origin_kind/origin_job_id。
   const originJob = String((s && s.origin_job_id) || '').trim()
   if (String((s && s.origin_kind) || '') === 'probe' && originJob) {
     return { label: tr('sandbox_task_probe', { id: originJob.slice(0, 8) }), tag: '' }
@@ -101,6 +105,7 @@ function sandboxStateText(state) {
   if (!st) return '—'
   const key = `sandbox_state_${st}`
   const text = tr(key)
+  // 任何未登记状态也不回显英文原值：给中文兜底，原始键只作为筛选参数。
   return text === key ? tr('sandbox_state_unknown') : text
 }
 
@@ -115,6 +120,7 @@ function sandboxStatusTitle(s) {
 }
 
 function showSandboxError(s) {
+  // running/kill_failed/failed 为运行期失败；setup_failed 是建箱失败，用户更需要原因。
   return ['running', 'kill_failed', 'failed', 'setup_failed'].includes(sandboxState(s))
 }
 
@@ -135,6 +141,7 @@ function credStatusLabel(w) {
 }
 
 function probeLabel(t) {
+  // [G3] 历史合成记录不得显示成“正常探测成功”。
   if (t.probe_legacy_synthetic) return tr('probe_legacy_status')
   const s = String(t.probe_status || 'pending')
   if (s === 'ok') return 'ok'
@@ -283,6 +290,7 @@ function workerVersionRaw(w) {
 function workerVersionBuild(w) {
   const raw = workerVersionRaw(w)
   if (!raw) return ''
+  // 新格式 h-<12hex>、老格式 git-<12hex>、以及任何 7 位以上十六进制前缀。
   const m = raw.match(/^(?:h|git)-([0-9a-f]{7,})/i)
   if (m) return m[1].slice(0, 7)
   const plain = raw.replace(/^v/i, '')
@@ -385,6 +393,7 @@ function capabilitySourceText(w) {
       : (src === 'declaration' ? tr('cap_source_declaration')
         : (src === 'legacy' ? tr('cap_source_legacy')
           : (src === 'contract' ? tr('cap_source_contract') : tr('cap_source_unknown')))))
+  // 证据里的类型同样翻译成业务语言，避免把 job_type 泄回 tooltip。
   const observed = Array.isArray(ev.job_types_at_version)
     ? ev.job_types_at_version.filter((t) => CAPABILITY_TEXT_KEY[t]).map(capabilityName) : []
   return observed.length ? label + ' · ' + observed.join('、') : label
@@ -417,6 +426,8 @@ function workerStatusView(w) {
   const view = (key, tone, label, reason = '') => ({
     key, tone, label, reason, text: reason ? label + ' · ' + reason : label,
   })
+  // 悬空/缺失凭据（status=missing / orphan）本身就是「待修复」——不冒充「已禁用」；
+  // 显式禁用的 Worker 才走「已禁用 + 待修复副徽标」。
   if (workerCredMissing(w) && String((w && w.status) || '') !== 'disabled') {
     return view('broken', 'bad', tr('status_primary_broken'), tr('status_reason_cred_missing'))
   }
@@ -493,6 +504,7 @@ function workerStatusTip(w) {
   }
   const eff = effectiveState(w)
   if (eff === 'blocked_no_llm') parts.push(tr('effective_blocked_no_llm_tip'))
+  // 列表不再铺版本/能力：完整构建标识与能力明细只在这里（tooltip）和详情里给。
   const raw = workerVersionRaw(w)
   parts.push(tr('worker_version') + ': ' + workerVersionLabel(w))
   if (raw) parts.push(tr('worker_version_build_tip', { full: raw }))
@@ -526,6 +538,7 @@ function probeExecutorReady(p) {
   const prov = p || selected.value
   if (!prov) return false
   const st = executorState(prov)
+  // unknown = 服务端读不到运行域（不是「没有」）：前端不误锁，服务端仍会兜底 409。
   if (st === 'unknown') return true
   return executorCount(prov) > 0 && st !== 'capability_mismatch'
 }
@@ -542,6 +555,7 @@ function executorBlockedReason(p) {
   if (st === 'none') return tr('executor_blocked_none')
   if (st === 'capability_mismatch') return tr('executor_blocked_mismatch')
   if (st === 'unknown') return tr('executor_blocked_unknown')
+  // LLM 未配置不锁动作，但必须内联可见（黄色：任务将排队等待，不是 Worker 不可用）。
   if (effectiveState(p || selected.value) === 'blocked_no_llm') return tr('effective_blocked_no_llm_tip')
   return ''
 }
@@ -573,7 +587,9 @@ function providerOfWorker(w) {
 }
 
 function providerActionReady(p) {
+  // 依赖「Provider 网络 / 在线执行器」的动作统一门禁；provider 找不到时不误锁（服务端兜底）。
   if (!p) return true
+  // 凭据未校验/校验失败：平台只读动作（scan/probe/kill/查看沙箱）一律不可发。
   const vst = validationState(p)
   if (vst === 'pending' || vst === 'validating' || vst === 'invalid') return false
   return probeExecutorReady(p)

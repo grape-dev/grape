@@ -201,7 +201,6 @@ async def test_create_timeout_reconciled_counts_as_created(monkeypatch):
 
 async def test_retry_after_timeout_is_idempotent(monkeypatch):
     monkeypatch.setenv("ISSUE_EXTERNAL_SYNC", "0")
-    """超时 → 504；上游其实已建成（台账已同步）时重试 → 409 复用单号，不再二次建单。"""
     posts = []
 
     def _boom(*a, **k):
@@ -233,8 +232,6 @@ async def test_retry_after_timeout_is_idempotent(monkeypatch):
 
 async def test_refresh_retry_timeout_keeps_504_semantics(monkeypatch):
     monkeypatch.setenv("ISSUE_EXTERNAL_SYNC", "0")
-    """QA 审查（#3349）：401 刷新后的建单重试若超时，语义须与首次建单一致——
-    走有界对账探针；探不到 → 504 + retryable + 幂等键（不得落入 502 通用分支）。"""
     tokens = []
 
     def _post(*a, **k):

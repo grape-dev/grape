@@ -1,3 +1,12 @@
+/*
+ * 飞书扫码成功后按当前视图刷新（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy chat.js；Vue 迁移后在 closeOnboardModal(refresh)。
+ *   1. 关闭即清理：taskId 置空、定时器全部 clear、弹窗状态复位
+ *   2. refresh=true 时按当前视图刷新对应数据源：
+ *        im-channel → loadImChannelConfig / VOD bot → refreshVodOnboard / 其它 → loadConfigData
+ *   3. 不传 refresh（用户手动关闭/失败取消）不触发刷新
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

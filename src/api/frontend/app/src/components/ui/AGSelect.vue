@@ -14,7 +14,7 @@
 <script setup>
 defineProps({
   modelValue: { type: String, default: '' },
-  options: { type: Array, default: () => [] },
+  options: { type: Array, default: () => [] }, // [{ value, label }]
   placeholder: { type: String, default: '' },
   allowPlaceholder: { type: Boolean, default: false },
   disabled: { type: Boolean, default: false },

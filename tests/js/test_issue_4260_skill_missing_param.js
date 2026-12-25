@@ -1,3 +1,15 @@
+/*
+ * Issue #4260 — 技能详情缺 id 时按字面量请求 /api/skills/by-id/undefined
+ *
+ * 运行：node tests/js/test_issue_4260_skill_missing_param.js
+ *
+ * 验证点（前端路由层 / hash 生成侧 / 错误文案 / i18n / 缓存版本）：
+ *   1. _isMissingSkillParam 仅把 空/undefined/null 判为缺参，合法 id 与名称深链原样透传。
+ *   2. nav() 的 skill 分支在取数前守卫：命缺参 → 提示 + nav('skills') + return，不发请求。
+ *   3. _pushHistory 对 skill 缺参改写为 #skills，从源头消除半截 hash。
+ *   4. catch 对 e.status===400 使用参数错误文案，404 仍走「加载失败: 技能不存在」。
+ *   5. zh/en 语言包均有 common.invalid_param；index.html 缓存版本已 bump。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -17,11 +29,12 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
+// 从 app.js 抽取真实守卫函数，避免测试自造判定逻辑
 function extractFn(name) {
   const re = new RegExp('function ' + name + '\\(param\\) \\{[\\s\\S]*?\\n  \\}');
   const m = re.exec(appJs);
   assert.ok(m, 'app.js 应定义 ' + name + '()');
-  return eval('(' + m[0] + ')');
+  return eval('(' + m[0] + ')'); // eslint-disable-line no-eval
 }
 
 check('T1 缺参判定仅命中三个哨兵（合法 id/名称不误伤）', function () {

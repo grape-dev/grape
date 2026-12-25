@@ -1,3 +1,15 @@
+/*
+ * Issue #1564 — 场景保存失败按 skill scope 冲突 violations[] 标红
+ *
+ * 2026-11-11 修复：迁移后 saveSceneEdit 的 catch 只给一条通用 toast，
+ * 本次按旧 dashboard.js 规格补回：
+ *   A. violations[] 建索引：node_id 优先、回退 node_tag、跳过无键条目
+ *   B. 提示文案：i18n skill_scope_mismatch（第三参兜底），带 skill（actual → expected）
+ *   C. 选技能即清除该节点标红（就地修正后不再红）
+ *   D. 卡片：scope-bad 类（红框 + 红色光晕）+ 卡片内 violation 提示块
+ *   E. 保存 400 有 violations → 走标红分支；无 violations → 原通用失败 toast
+ *   F. zh/en dashboard.json 均有 skill_scope_mismatch
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

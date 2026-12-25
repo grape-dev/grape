@@ -1,7 +1,7 @@
 <template>
   <div class="admv-root">
     <GwIconSprite />
-    
+    <!-- ===== Login ===== -->
     <div v-if="!loggedIn" class="admv-login">
       <div class="lbox">
         <img class="logo" :src="'/static/img/grape-logo.jpg?v=1'" alt="Grape Admin" />
@@ -38,7 +38,7 @@
       </div>
     </div>
 
-    
+    <!-- ===== Main frame ===== -->
     <div v-else class="admv-main">
       <div
         id="adminSidebar"
@@ -64,7 +64,7 @@
           <a :class="{ act: view === 'platforms' }" @click="view = 'platforms'"
             ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-grid"/></svg></span><span>{{ t('nav.platforms') }}</span></a
           >
-          
+          <!-- [机器池二期 12-05] 安装机池管理：添加/容量/启停/吊销（spec §三-4） -->
           <a :class="{ act: view === 'ih' }" @click="showInstallHosts"
             ><span class="ic"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-worker"/></svg></span><span>{{ t('nav.install_hosts') }}</span></a
           >
@@ -122,7 +122,7 @@
         @click="closeSidebar"
       ></div>
       <div class="mn">
-        
+        <!-- topbar -->
         <div class="tb">
           <button
             type="button"
@@ -227,7 +227,7 @@
         </div>
         <AdminGlobalWorkers v-if="view === 'gworker'" />
         <AdminSystemLlm v-if="view === 'sysllm'" :api="api" />
-        
+        <!-- [机器池二期 12-05] 安装机池：表单 → 一次性 bootstrap 命令 → 池列表（在线 join 心跳链） -->
         <div v-if="view === 'ih'" class="ct admv-gcred">
           <p class="admv-gcred-tip">{{ t('ih.tip') }}</p>
           <div class="admv-gcred-form admv-ih-form">
@@ -254,7 +254,7 @@
             </button>
           </div>
           <p v-if="ihErr" class="admv-gcred-err">{{ ihErr }}</p>
-          
+          <!-- [机器池调度提示] 选择器算法口径（余量最多优先, 同容量 LRU 错峰, 满池确定性报错）-- admin 设容量前应看得见 -->
           <p class="admv-ih-sched-tip">{{ t('ih.sched_hint') }}</p>
           <div v-if="ihResult" class="admv-gcred-result">
             <p class="lbl">{{ t('ih.cmd_lbl') }}</p>
@@ -428,7 +428,7 @@
               />
             </div>
           </div>
-          
+          <!-- Issue #470：运行参数（超时 / DevSpace 规格）——改完当前实例即时生效 -->
           <div class="card">
             <div class="card-h">
               <h2>
@@ -468,13 +468,13 @@
             <div v-if="cfgP.runtime_task_timeout_effective" class="hint">
               {{ t('config.runtime_effective') }}: {{ cfgP.runtime_task_timeout_effective }}s
             </div>
-            
+            <!-- [DevBox 第四卡 12-02] 自动换发 relay 端点：admin 配置了才在用户侧渲染第四卡 -->
             <div class="f-row">
               <label>devbox_relay_url</label>
               <input v-model="cfg.devbox_relay_url" placeholder="https://devstation.myhuaweicloud.com" />
             </div>
             <div class="hint">{{ t('config.devbox_relay_hint') }}</div>
-            
+            <!-- DevBox 沙箱管理面端点（空=回落生产默认，回显 effective） -->
             <div class="f-row">
               <label>devbox_api_url</label>
               <input v-model="cfg.devbox_api_url" placeholder="https://devbox.developer.myhuaweicloud.com" />
@@ -489,7 +489,7 @@
           </div>
         </div>
 
-        
+        <!-- Users -->
         <div v-else-if="view === 'users'" class="ct">
           <table v-if="users.length" class="tbl">
             <thead>
@@ -555,7 +555,7 @@
           </div>
         </div>
 
-        
+        <!-- Whitelist（注册白名单）-->
         <div v-else-if="view === 'wl'" class="ct">
           <div class="card">
             <div class="card-h">
@@ -661,7 +661,8 @@
             </div>
             <div class="f-row">
               <label>{{ t('login_whitelist.provider') }}</label>
-              
+              <!-- 渠道目录驱动（D109：grape_t_oauth_channels 为真源）：新渠道注册即出现在下拉里，
+                   前端零平台字面量；provider key 是存储/判定键，name 只做展示。 -->
               <select v-model="lw.provider" class="ipt">
                 <option v-for="p in lwProviders" :key="p.provider" :value="p.provider">
                   {{ providerLabel(p.provider) }}
@@ -725,7 +726,7 @@
       </div>
     </div>
 
-    
+    <!-- ===== pwd modal ===== -->
     <div v-if="pwdModal.open" class="modal">
       <div class="mbox">
         <h3>{{ t('pwd_modal.title') }}</h3>
@@ -755,7 +756,7 @@
       </div>
     </div>
 
-    
+    <!-- ===== user modal ===== -->
     <div v-if="userModal.open" class="modal" @click.self="userModal.open = false">
       <div class="mbox">
         <h3>{{ userModalTitle }}</h3>
@@ -814,11 +815,16 @@
 </template>
 
 <script setup>
+// P10d（#406 同类）：密码最小长度口径统一，禁止在调用点散落长度阈值硬编码
 const PWD_MIN_LEN = 8
 function isPwdTooShort(p) {
   return !p || String(p).length < PWD_MIN_LEN
 }
 
+// Batch 17 (admin): standalone admin site (login + config center + users + whitelists)
+// migrated from legacy/js/admin.js. This page does NOT live in the app.js shell —
+// it is its own document (admin.html) with its own I18N namespace "admin.*".
+// Behavior-equivalent migration, no visual upgrades (visual debt tracked separately).
 import { reactive, ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import GwIconSprite from '../components/GwIconSprite.vue'
 import AdminChannels from './AdminChannels.vue'
@@ -826,12 +832,15 @@ import AdminPlatforms from './AdminPlatforms.vue'
 import AdminGlobalWorkers from './AdminGlobalWorkersTabs.vue'
 import AdminSystemLlm from './AdminSystemLlm.vue'
 import AdminAuthz from './AdminAuthz.vue'
+// 单一 refresh 入口：与 useAdminApi.js 的 401 兜底共用同一份实现（PR #4478 复审）。
 import { refreshAdminToken } from '../composables/useAdminApi.js'
+// Issue #4588：反馈管理页（渠道 / 系统 / 插件版本筛选与分组）
 
 const G = globalThis
 
 const TOKEN_KEY = 'grape_admin_token'
 
+// ---------- state ----------
 const loggedIn = ref(false)
 const loginUser = ref('')
 const loginPass = ref('')
@@ -839,6 +848,11 @@ const loginErr = ref('')
 const adminUser = ref('admin')
 const view = ref('cfg')
 
+// ---- Narrow-screen sidebar drawer ------------------------------------------
+// The admin console is used on phones to revoke workers / inspect alerts. At
+// <=900px the sidebar becomes an overlay drawer: off-canvas by default, a
+// hamburger opens it, overlay/Esc closes it, and the body scroll is locked
+// while it is open (same pattern as the main app shell).
 const sidebarOpen = ref(false)
 const sidebarNarrow = ref(false)
 
@@ -875,6 +889,10 @@ onUnmounted(() => {
   if (G.document && G.document.body) G.document.body.classList.remove('admv-sb-lock')
 })
 
+// ---- Admin resource routes -------------------------------------------------
+// The admin console is a standalone document. Global Worker resources and the
+// system LLM credential page use real path URLs so refresh / share / deep links
+// work; other admin views stay /admin.
 const GW_HOME = '/admin/global-workers/providers'
 const SYSLLM_PATH = '/admin/system-llm'
 function setAdminPath(v) {
@@ -886,6 +904,8 @@ function goView(v) {
   const same = view.value === v
   view.value = v
   setAdminPath(v)
+  // Already on the Global Workers view (e.g. its overview landing): the page
+  // component stays mounted, so tell it to re-apply the new resource URL.
   if (same && v === 'gworker') G.dispatchEvent(new Event('popstate'))
 }
 function applyAdminRoute() {
@@ -893,6 +913,9 @@ function applyAdminRoute() {
   if (path === SYSLLM_PATH) {
     view.value = 'sysllm'
   } else if (path === '/admin/global-workers' || path.startsWith('/admin/global-workers/')) {
+    // /admin/global-workers is the overview landing page; its own router keeps
+    // the URL and renders the overview instead of silently redirecting to the
+    // provider list.
     view.value = 'gworker'
   } else if (path === '/admin') {
     view.value = 'cfg'
@@ -916,7 +939,10 @@ const openMenuId = ref(null)
 
 const saving = ref(false)
 const cfg = reactive({
+  // 只放部署级配置：webhook_url + 运行参数。平台/渠道凭据归各自的菜单
+  // （登录渠道 → client_id/secret；仓库平台 → bot_username/bot 凭据）。
   webhook_url: '',
+  // Issue #470：运行参数（空 = 不改；数值字段由后端校验正整数）
   runtime_task_timeout: '',
   devstage_template_id: '',
   devstage_flavor_id: '',
@@ -926,7 +952,7 @@ const cfg = reactive({
   devbox_relay_url: '',
   devbox_api_url: '',
 })
-const cfgP = reactive({})
+const cfgP = reactive({}) // presence flags from server (placeholders only, never rendered value)
 const users = ref([])
 const usersTotal = ref(0)
 const userPage = ref(1)
@@ -945,11 +971,15 @@ const signupWl = ref([])
 const loginWlEnabled = ref('0')
 const lw = reactive({ provider: '', username: '', remark: '' })
 const loginWl = ref([])
+// 渠道目录（GET /admin/whitelist 的 providers）：D109 下真源是 grape_t_oauth_channels，
+// 新渠道注册即出现在下拉里——前端不再写死平台集合。
 const lwProviders = ref([])
 
+// Issue #4224：forced=服务端受限态（初始/默认口令未改密），弹窗不可跳过
 const pwdModal = reactive({ open: false, forced: false, old: '', new_: '', confirm: '' })
 const userModal = reactive({ open: false, mode: 'create', user: null })
 const um = reactive({ username: '', email: '', password: '', adminPassword: '', nickname: '' })
+// 关闭弹窗（成功/取消/点遮罩）都清空管理员确认密码，避免残留在内存里
 watch(
   () => userModal.open,
   (open) => {
@@ -971,10 +1001,12 @@ const userModalBtn = computed(() =>
       : t('users.edit_btn')
 )
 
+// ---------- i18n ----------
 function initLang() {
   return (G.localStorage.getItem('grapeLang') || 'zh') === 'en' ? 'en' : 'zh'
 }
 function t(key, params) {
+  // admin.* namespace; tOr pattern: key equality means miss
   const v = G.I18N.t('admin.' + key, params || {})
   return v === 'admin.' + key ? key : v
 }
@@ -996,6 +1028,7 @@ function statusLabel(s) {
   )
 }
 
+// ---------- toast ----------
 function toast(msg, ok) {
   let wrap = document.querySelector('.toast-wrap')
   if (!wrap) {
@@ -1012,6 +1045,7 @@ function toast(msg, ok) {
   }, 3500)
 }
 
+// ---------- api ----------
 function getToken() {
   return G.localStorage.getItem(TOKEN_KEY) || ''
 }
@@ -1024,11 +1058,16 @@ function errMsg(e) {
   return t('error.' + code)
 }
 
+// 管理台 access token 15 分钟有效；refresh_token 是 7 天滚动 cookie。
+// 用户面已有 refresh 逻辑，管理台这里补同样的主动续期 + 401 兜底。
 let adminRefreshTimer = null
 async function refreshAdminSession() {
   if (!getToken()) return
+  // 统一走 refreshAdminToken()（useAdminApi.js）：本页不再自己 fetch /api/admin/refresh，
+  // 否则同一条续期链在「401 兜底」与「主动续期」各有一份，失败口径会分叉。
   const token = await refreshAdminToken()
   if (token) setToken(token)
+  // 刷新失败不在这里跳登录：下一次 API 401 会走统一登出路径
 }
 function startAdminRefreshTimer() {
   if (adminRefreshTimer) return
@@ -1046,11 +1085,14 @@ async function api(path, opts) {
   const tk = getToken()
   if (tk && path.indexOf('/login') < 0) opts.headers['Authorization'] = 'Bearer ' + tk
   if (opts.body && typeof opts.body === 'object') opts.body = JSON.stringify(opts.body)
+  // 以 `/api/` 开头视为绝对路径：管理台之外的端点（自带鉴权）不能二次拼 /api/admin 前缀。
   const url = path.startsWith('/api/') ? path : '/api/admin' + path
   try {
     return await jsonFetch(url, opts)
   } catch (err) {
     if (err && err.status === 401 && path.indexOf('/login') < 0) {
+      // P1-2: 续期只走 refreshAdminToken() 这一个入口（与 useAdminApi.js 的 401 兜底同源），
+      // 失败再回登录态；不再在本页复制一份 /api/admin/refresh 调用。
       const token = await refreshAdminToken()
       if (token) {
         setToken(token)
@@ -1072,9 +1114,13 @@ async function jsonFetch(url, opts) {
   if (!r.ok) {
     const e = new Error((data && data.detail && data.detail.message) || 'UNKNOWN')
     e.status = r.status
+    // 401（会话过期）/ 403（权限不足）分开兜底：后端没给 error_code 时也要落到对应文案，
+    // 不能都塌成「操作失败」，更不能把 401 说成平台 API Key 无效。
     const _fallbackCode = r.status === 401 ? 'SESSION_EXPIRED' : (r.status === 403 ? 'FORBIDDEN' : 'UNKNOWN')
     e.error_code = (data && data.detail && data.detail.error_code) || _fallbackCode
+    // Issue #4224：受限管理员调管理接口 → 统一进强制改密弹窗，避免满屏“加载失败”
     if (e.error_code === 'PASSWORD_CHANGE_REQUIRED') { pwdModal.forced = true; pwdModal.open = true }
+    // 409 影响面预检要把统计读出来（关闭平台前弹窗展示），否则前端只能干瞪眼
     e.detail = (data && data.detail) || null
     e.payload = data
     throw e
@@ -1082,6 +1128,7 @@ async function jsonFetch(url, opts) {
   return data
 }
 
+// ---------- login / logout ----------
 function doLogin() {
   const u = loginUser.value.trim()
   const p = loginPass.value.trim()
@@ -1095,6 +1142,7 @@ function doLogin() {
       setToken(d.token)
       adminUser.value = d.user.username
       loggedIn.value = true
+      // Issue #4224：服务端在受限态下只签发 pwd_change 作用域 token，弹窗不可跳过
       if (d.pwd_initial) openPwdModal(true)
       applyAdminRoute()
       if (view.value === 'cfg') showCfg()
@@ -1113,6 +1161,7 @@ function doLogout() {
     })
 }
 
+// ---------- config ----------
 function showCfg() {
   view.value = 'cfg'
   setAdminPath('cfg')
@@ -1121,6 +1170,7 @@ function showCfg() {
       const c = d.config || {}
       Object.assign(cfgP, { webhook_url_present: c.webhook_url_present })
       cfg.webhook_url = c.webhook_url || ''
+      // Issue #470：运行参数（GET 已回显设置值/默认值 + 当前生效值）
       cfg.runtime_task_timeout =
         c.runtime_task_timeout === undefined || c.runtime_task_timeout === null
           ? ''
@@ -1147,7 +1197,9 @@ function showCfg() {
 function saveConfig() {
   saving.value = true
   const body = {}
+  // 只提交部署级配置；平台/渠道凭据一律不从这里写（各自菜单负责，避免双入口互相覆盖）
   if (cfg.webhook_url.trim()) body.webhook_url = cfg.webhook_url.trim()
+  // Issue #470：运行参数——非空才提交（空 = 保持现值）；数值字段转 int
   const _rtTimeout = String(cfg.runtime_task_timeout || '').trim()
   if (_rtTimeout) {
     const n = parseInt(_rtTimeout, 10)
@@ -1174,6 +1226,7 @@ function saveConfig() {
     })
 }
 
+// ---------- users ----------
 let searchTimer = null
 function searchUsersDebounced() {
   if (searchTimer) clearTimeout(searchTimer)
@@ -1182,6 +1235,7 @@ function searchUsersDebounced() {
   }, 300)
 }
 
+// ---------- global credential (admin console) ----------
 const gcredName = ref('')
 const gcredToken = ref('')
 const gcredErr = ref('')
@@ -1213,6 +1267,9 @@ function revokeGcred(r) {
     .catch((e) => { gcredErr.value = errMsg(e) })
 }
 
+// ---------- llm broker mode (阶段 1 P4) ----------
+// 形态的唯一权威是后端单行表（/api/admin/llm-broker），不是 env：
+// 这里只负责展示与提交，不在前端缓存任何"当前形态"判断。
 const brokerModeOptions = ['off', 'embedded', 'external']
 const broker = ref({})
 const brokerForm = reactive({ mode: 'embedded', broker_url: '', dataplane_path: '' })
@@ -1220,6 +1277,12 @@ const brokerBusy = ref(false)
 const brokerErr = ref('')
 const brokerProbe = ref(null)
 const brokerLoaded = ref(false)
+// 生效状态卡的完整入口 = 已保存 origin + 已保存前缀（与签票链同源；不吃表单草稿——
+// 配置页保存后生效，状态卡只反映已落库的事实）
+// 生效状态卡的入口行（三态按已保存 mode）：
+// external → 已保存 origin+前缀（完整 URL）；embedded → 「每任务派生」的示意模式
+// （入口=任务自身 server_url + /api/llm-proxy/，非全局值，写不了具体 URL）；
+// off → 不转发。
 const savedFullEntry = computed(() => {
   const b = broker.value || {}
   const m = b.mode
@@ -1243,6 +1306,7 @@ const brokerDirty = computed(() => {
     brokerForm.dataplane_path.trim() !== (cur.dataplane_path || '')
   return modeChanged || urlChanged || pathChanged
 })
+// 本块讲的是"这台机器上那个进程"，与形态无关；用状态标签回答"现在有没有在用"
 
 function showBroker() {
   view.value = 'broker'
@@ -1251,6 +1315,8 @@ function showBroker() {
   loadBroker()
 }
 
+// 探测结果只属于它被点击时那一刻的配置视图：切换形态（off/embedded 下探测
+// 无意义）或重新载入配置时，旧结果清掉，不留过期/不相关的红绿提示
 watch(() => brokerForm.mode, () => { brokerProbe.value = null })
 
 function loadBroker() {
@@ -1274,10 +1340,13 @@ function saveBroker() {
   if (brokerBusy.value) return
   const mode = brokerForm.mode
   const url = brokerForm.broker_url.trim()
+  // 客户端只做"明显不合法"的拦截；真正校验仍在后端（唯一权威）
   if (mode === 'external' && !/^https?:\/\//.test(url)) {
     brokerErr.value = t('broker.err_url')
     return
   }
+  // 路径校验前移到置位之前：置位后再早退不会经过 .finally 复位，
+  // 保存/探测/重载按钮会永久 disabled。
   const path = brokerForm.dataplane_path.trim()
   if (mode === 'external' && path && !/^\/[A-Za-z0-9-]{1,32}$/.test(path)) {
     brokerErr.value = t('broker.err_path')
@@ -1289,6 +1358,9 @@ function saveBroker() {
     method: 'PUT',
     body: {
       mode,
+      // 非 external 传当前表单值（而非空串）——库保留 origin：从 external 切到
+      // embedded/off 再切回来时，origin 还在表单里，保存不用重填（后端对
+      // 非 external 的 broker_url 只规整存储不校验必填，空值才清空）
       broker_url: mode === 'external' ? url : (brokerForm.broker_url.trim() || ''),
       dataplane_path: mode === 'external' ? path : '',
     },
@@ -1315,6 +1387,7 @@ function probeBroker() {
   brokerBusy.value = true
   brokerErr.value = ''
   brokerProbe.value = null
+  // 探表单草稿（未保存的新配置）——先验通再保存，避免坏配置落生效行
   const draft = brokerForm.mode === 'external'
     ? { broker_url: brokerForm.broker_url.trim(), dataplane_path: brokerForm.dataplane_path.trim() }
     : {}
@@ -1348,6 +1421,7 @@ function issueGcred() {
     .finally(() => { gcredBusy.value = false })
 }
 
+// ---------- install hosts (machine pool, phase-2 12-05) ----------
 const ihName = ref('')
 const ihMax = ref(10)
 const ihBusy = ref(false)
@@ -1407,9 +1481,12 @@ function revokeInstallHost(r) {
     .catch((e) => { ihErr.value = errMsg(e) })
 }
 
+// 复制：clipboard API 失败（非安全上下文/无焦点）→ textarea execCommand 回退
+// （RuntimesView copyText 同款；admin 台裸 clipboard 只会回「手动复制」提示）
 function copyWithFallback(txt, okMsg, failMsg) {
   const done = () => toast(okMsg, true)
   const fail = () => {
+    // execCommand 兜底也失败才算真失败
     const ta = document.createElement('textarea')
     ta.value = txt
     document.body.appendChild(ta)
@@ -1553,6 +1630,7 @@ function submitUserModal() {
   }
 }
 
+// ---------- change password ----------
 function openPwdModal(forced) {
   pwdModal.forced = !!forced
   pwdModal.open = true
@@ -1569,6 +1647,7 @@ function changePwd() {
     toast(t('pwd_modal.too_short'), false)
     return
   }
+  // P12b：弱口令预检（pwd-blocklist.js 提供 window.isWeakPassword），避免前端全绿后端 400
   if (typeof window !== 'undefined' && window.isWeakPassword && window.isWeakPassword(newP)) {
     toast(t('pwd_modal.too_common'), false)
     return
@@ -1592,12 +1671,14 @@ function changePwd() {
     })
 }
 
+// ---------- whitelists ----------
 function showWhitelist() {
   view.value = 'wl'
   loadWhitelist()
   loadAllowSignup()
 }
 
+// 登录白名单是独立页面（渠道维度）；注册白名单是邮箱/域名维度，两者语义不同不混排
 function showLoginWhitelist() {
   view.value = 'lwl'
   loadLoginWhitelist()
@@ -1663,6 +1744,8 @@ function loadLoginWhitelist() {
       loginWl.value = d.whitelist || []
       loginWlEnabled.value = d && d.enabled ? '1' : '0'
       lwProviders.value = d.providers || []
+      // 默认选中第一个在册渠道；当前选中项已不在目录里（渠道下线）也要纠正，
+      // 否则点"添加"必然 400 OAUTH_CHANNEL_NOT_CONFIGURED。
       const keys = lwProviders.value.map((p) => p.provider)
       if (!keys.includes(lw.provider)) lw.provider = keys[0] || ''
     })
@@ -1670,6 +1753,9 @@ function loadLoginWhitelist() {
       toast(t('login_whitelist.load_failed') + ': ' + errMsg(e), false)
     })
 }
+// provider key → 展示名（卡 name）；目录里没有就用 key 本身（存量列式条目的平台可能已下线）
+// 渠道显示名：优先 i18n 专有名词（华为云 / Huawei Cloud），其次渠道目录里的 name，
+// 最后回退 provider key。中文库里存的 name 是中文，英文界面直接用它会漏出中文。
 function providerLabel(key) {
   const loc = t('provider_name.' + key, '')
   if (loc) return loc
@@ -1700,6 +1786,8 @@ function addLoginWhitelist() {
     })
 }
 function deleteLoginWhitelist(w) {
+  // 老列式行按 provider 定向清列（一人多平台老行互不误伤，与后端 S11 口径一致）；
+  // 新模式行带 provider 也无副作用（按 (id, provider) 删）。
   const q = w.provider ? '?provider=' + encodeURIComponent(w.provider) : ''
   api('/whitelist/' + w.id + q, { method: 'DELETE' })
     .then(() => {
@@ -1720,10 +1808,14 @@ function toggleLoginWhitelist() {
     })
 }
 
+// ---------- init ----------
+// already-logged-in path (legacy init(): showApp + showCfg)
 if (getToken()) {
   api('/config')
     .then(() => {
       loggedIn.value = true
+      // Issue #4224：已登录重载时先问 /status——仍是初始/默认口令就直接进强制改密弹窗，
+      // 否则首屏一串 403 会先刷成“加载失败” toast（原 admin.js init 同款处理）。
       return api('/status')
         .then((s) => {
           if (s && s.pwd_initial) { openPwdModal(true); return false }
@@ -1741,9 +1833,19 @@ if (getToken()) {
 </script>
 
 <style>
+/* migrated from admin.html inline styles (unscoped: page is standalone, admin.css tokens live in tokens.css) */
+/* ── Auth 区（登录 / 二次校验）= 固定深色场景 ─────────────────────────
+   判定（2026-11-11）：apple-design-suite 的 scene 例外——登录页自带深色地面
+   （linear-gradient(180deg,#1d1d1f,#000)）+ 玻璃卡，两主题下都保持深色，不跟随
+   主题翻转。所以这里的 --auth-* 是「场景局部 token」，不是主题 token：
+   --auth-text/#f5f5f7、--auth-text-secondary/#86868b 是深色地面上的固定前景。
+   新增 auth 样式时继续用这套，别改成 var(--t)/var(--t3)。 */
 .admv-root {
   min-height: 100vh;
 }
+/* 登录面板是「固定深色场景」：把 auth 局部 token 钉死，不跟主题翻。
+   admin.html 里的 :root 映射写成 var(--t)/var(--glass)，浅色档会把登录框变成
+   白底深字（肉眼还行但跟深色地面冲突）。 */
 .admv-login {
   --auth-text: #f5f5f7;
   --auth-text-secondary: rgba(235, 235, 245, 0.62);
@@ -1753,6 +1855,7 @@ if (getToken()) {
   --auth-accent-hover: var(--ah);
   --auth-error: var(--r);
 }
+/* 可视觉隐藏但保留无障碍语义的 label（屏幕阅读器可读） */
 .admv-login .visually-hidden {
   position: absolute;
   width: 1px;
@@ -1764,6 +1867,7 @@ if (getToken()) {
   white-space: nowrap;
   border: 0;
 }
+/* 登录面板（固定深色场景）的输入框 */
 .admv-login .ipt {
   width: 100%;
   padding: 12px 14px;
@@ -1784,6 +1888,9 @@ if (getToken()) {
 .admv-login .ipt:focus {
   border-color: var(--auth-accent, #0071e3);
 }
+/* 控制台内的输入框/下拉（白名单/弹窗/搜索）：跟随主题的紧凑尺寸。
+   之前这里被 .admv-root .ipt（登录场景样式）通吃 → 15px 字号 + 半透明底，
+   在 flex 行里又被三个 200px 标签挤成 30px 宽。 */
 .ipt {
   width: 100%;
   flex: 1 1 200px;
@@ -1816,6 +1923,7 @@ if (getToken()) {
   text-decoration: none;
 }
 
+/* Login */
 .admv-login {
   position: fixed;
   inset: 0;
@@ -1926,10 +2034,12 @@ if (getToken()) {
   color: var(--on-accent);
 }
 
+/* Main frame */
 .admv-main {
   display: flex;
   min-height: 100vh;
 }
+/* 汉堡按钮只在 ≤900px 出现；桌面端保持原固定侧栏（不改变现有布局）。 */
 .sb-toggle {
   display: none;
   align-items: center;
@@ -2117,6 +2227,7 @@ if (getToken()) {
   box-sizing: border-box;
 }
 
+/* Card */
 .card {
   background: var(--c, #fff);
   border: 1px solid var(--b, #e3e6ee);
@@ -2131,6 +2242,7 @@ if (getToken()) {
   margin-top: 8px;
   padding: 14px 18px;
 }
+/* 空表 fail-closed 警示（S6 语义）：红边浅底，视觉上必须比普通卡更"响" */
 .card.card-warn {
   border-color: #f0b4ae;
   background: #fff5f4;
@@ -2190,6 +2302,7 @@ if (getToken()) {
 .f-row input:focus {
   border-color: var(--a, #3168e0);
 }
+/* 次要操作（校验/刷新）：白底 + 细描边 + 墨字，hover 底色略灰。 */
 .s-btn {
   padding: 4px 14px;
   border-radius: 10px;
@@ -2300,6 +2413,7 @@ if (getToken()) {
   color: #fff;
 }
 
+/* users view inputs */
 .search-wrap {
   position: relative;
   display: flex;
@@ -2525,6 +2639,7 @@ if (getToken()) {
   color: #b0651a;
 }
 
+/* Modal */
 .modal {
   position: fixed;
   inset: 0;
@@ -2576,6 +2691,7 @@ if (getToken()) {
     color 0.18s,
     border-color 0.18s;
 }
+/* `.mbox .m-actions button` 是组选择器，优先级高于单个类名，变体必须带同样前缀才能生效 */
 .mbox .m-actions .m-btn-o {
   background: var(--c, #fff);
   color: var(--t, #101724);
@@ -2607,7 +2723,9 @@ if (getToken()) {
 .admv-gcred-tbl { width: 100%; font-size: 13px; }
 .admv-gcred-tbl td { vertical-align: middle; }
 .admv-gcred-revoke { color: var(--r, #dc2828); border-color: var(--r, #dc2828); }
+/* 危险次要按钮：`.btn-o` 的 hover 是中性灰，红字压在中性底上不像危险操作，hover 单独走实心红 */
 .admv-gcred-revoke:hover { background: var(--r, #dc2828); border-color: var(--r, #dc2828); color: #fff; }
+/* [机器池二期 12-05] 安装机列表在线态/启停小件 */
 .admv-ih-form { align-items: center; }
 .admv-ih-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--t2, #374151); white-space: nowrap; }
 .admv-ih-lbl .ipt { width: 90px; }
@@ -2618,6 +2736,7 @@ if (getToken()) {
 .admv-ih-toggle.off { color: var(--t3, #9ca3af); }
 .admv-gcred-empty { font-size: 13px; color: var(--t2, #86868b); margin: 0; }
 
+/* ===== LLM Broker 形态（阶段 1）===== */
 .admv-broker-tip { font-size: 13px; color: var(--t2, #86868b); margin: 0 0 18px; line-height: 1.6; }
 .admv-broker .card { margin-bottom: 18px; }
 .admv-broker-modes { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
@@ -2655,6 +2774,10 @@ if (getToken()) {
 .admv-broker-kv b.ok { color: var(--g, #16a34a); }
 .admv-broker-kv b.bad { color: var(--r, #dc2828); }
 
+/* ── AGModal：管理台独立文档只加载 admin-view.css + tokens.css，Vite 把
+   AGModal.vue 的 scoped CSS 拆到了共享 AG 组件块（ag-ui.css），admin.html 未
+   引入它 → 确认弹窗完全没有样式并落到视口外（UX 审计 P0-1）。这里补一份
+   admin 兜底样式，admin.html 同时显式引入 ag-ui.css，双保险。 */
 .a-modal__mask {
   position: fixed;
   inset: 0;
@@ -2702,11 +2825,17 @@ if (getToken()) {
   gap: 8px;
   margin-top: 16px;
 }
+/* AGModal.vue 自己的 scoped 规则是 `.a-modal__mask[data-v-*]`（0,2,0），
+   会压过上面同优先级的兜底。重复写一个 class 把优先级提到同一档、靠加载
+   顺序（admin-view.css 在 ag-ui.css 之后）确保遮罩足够深、z-index 压过
+   .gw-pop（1400）和表格。 */
 .a-modal__mask.a-modal__mask {
   z-index: 2000;
   background: rgba(0, 0, 0, 0.46);
 }
 
+/* P1-6：深色下蓝字/激活导航对比度（原 #0a84ff on #303033 = 3.61:1、
+   白字 on #0a84ff = 3.65:1）。文本提亮、激活底压深到 ≥4.5:1。 */
 :root {
   --admv-link-text: var(--a, #3168e0);
   --admv-link-bg: var(--a, #3168e0);
@@ -2750,6 +2879,8 @@ if (getToken()) {
   color: #fff;
 }
 
+/* ── P0-2：≤900px 侧栏抽屉 ────────────────────────────────────────────
+   侧栏脱离文档流（fixed），内容区占满全宽；汉堡 + 遮罩 + body 滚动锁。 */
 @media (max-width: 900px) {
   .sb-toggle {
     display: inline-flex;

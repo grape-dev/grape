@@ -128,9 +128,11 @@
       </div>
     </template>
 
-    
+    <!-- 弹窗 Teleport 到 body：祖先 .lobby-main 带 z-index:2 形成独立层叠上下文，
+         留在原地时 overlay 的 z-index 再高也只能在该上下文内排序，压不过
+         .lobby-head 的 z-index:3（顶栏按钮会浮在遮罩上） -->
     <Teleport to="body">
-    
+    <!-- fork modal -->
     <div v-if="forkModal.open" class="tv-modal-overlay">
       <div class="cd tv-fork-modal">
         <div class="tv-modal-head">
@@ -163,7 +165,7 @@
       </div>
     </div>
 
-    
+    <!-- create-from-template modal (same structure as legacy, one template at a time) -->
     <div v-if="modal.open" class="tv-modal-overlay">
       <div class="cd tv-modal">
         <div class="tv-modal-head">
@@ -330,6 +332,8 @@
 </template>
 
 <script setup>
+// Batch 14 (templates): legacy templates.js gallery — rendered inside the ReposView lobby shell
+// (templates is a sub-tab of the repos lobby, one component so one vite chunk keeps the contract simple).
 import { computed, onMounted, reactive, ref } from 'vue'
 import { platformChoices, repoKeyOf } from '../lib/repo-provider.js'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
@@ -370,6 +374,7 @@ function catName(name) {
   return v !== 'templates.cat.' + name ? v : name
 }
 
+// categories: favorites + all + raw (same as legacy)
 const categories = computed(() => {
   const allT = rawCats.value.flatMap((cat) =>
     (cat.templates || []).map((x) => ({ ...x, _cat_name: cat.name, _cat_icon: cat.icon || '📦' }))
@@ -450,9 +455,11 @@ function toggleFav(id) {
   try {
     localStorage.setItem('grape_template_favs', JSON.stringify(favState))
   } catch (e) {
+    /* ignore */
   }
 }
 function platformLabel(x) {
+  // 模板来源平台名走平台目录（含 gitee/gitlab/未来平台），不再二分
   const p = x.source_platform || ''
   return (typeof window.platformLabel === 'function' && window.platformLabel(p)) || p || ''
 }
@@ -460,6 +467,7 @@ function fmtStars(n) {
   return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : n
 }
 
+// ── pipeline stages / tag highlights / local previews (data copied verbatim from legacy) ──
 const PIPELINE_STAGES = {
   default: ['require', 'issue_ops', 'coding', 'pr_review', 'deploy'],
   'hello-demo': ['require', 'issue_classify', 'coding', 'pr_review', 'deploy'],
@@ -588,6 +596,9 @@ function openUrl(u) {
   window.open(u, '_blank')
 }
 
+// 可一键创建的平台：不能只看 localStorage.user.bindings（那只有 OAuth 身份行，
+// 纯 PAT 平台永不出现 → 多仓库权限的用户在创建页看不到平台选择；2026-11-14 实锤）。
+// 口径 = 服务端 /auth/platform-links（关系 ∪ PAT）∪ 已加载仓库前缀。
 const linkProviders = ref([])
 const repos = ref([])
 const bindings = computed(() =>
@@ -599,15 +610,16 @@ const bindings = computed(() =>
 )
 const platformName = (k) => (typeof window.platformLabel === 'function' ? window.platformLabel(k) : k)
 
+// ── create modal ──
 const modal = reactive({
   open: false,
   t: {},
   repoName: '',
   provider: '',
-  space: '',
-  spaces: [],
+  space: '',            // 所属空间：'' = 个人空间；GitLab 组/子组填 full path
+  spaces: [],           // /repos/create-targets 返回的可建仓空间（仅 GitLab 类实例非空）
   spaceLoading: false,
-  private: false,
+  private: false,       // 可见性：false=公开 true=私有（与新建项目表单同语义）
   readme: '',
   fetchedPreview: '',
   highlights: [],
@@ -653,6 +665,7 @@ function openCreate(tp) {
         if (c) modal.fetchedPreview = c
       })
       .catch(() => {
+        /* ignore */
       })
   }
 }
@@ -681,6 +694,7 @@ function stopProgressTimer() {
 }
 
 function onProviderChange() {
+  // 换平台时空间必须重置：路径属于具体实例（与 ReposView 同口径）
   modal.space = ''
   modal.spaces = []
   loadSpaces(modal.provider)
@@ -692,7 +706,7 @@ function loadSpaces(provider) {
   const asked = provider
   G.API.get('/repos/create-targets?provider=' + encodeURIComponent(provider))
     .then((d) => {
-      if (modal.provider !== asked) return
+      if (modal.provider !== asked) return   // 期间切了平台：丢弃迟到响应
       modal.spaces = (d && d.spaces) || []
     })
     .catch(() => {
@@ -777,6 +791,8 @@ function doCreate() {
           stopProgressTimer()
           modal.submitting = false
           setProgress(0, t('templates.progress_failed', { msg: e.message }))
+          // Issue #3563（Spec v2 B3）：401 reauth——全局重授权流程已由 api.js
+          // 触发（provider 分流跳转/凭据页直达），不再透传「创建失败」文案
           if (e && e.status === 401 && e.detail && e.detail.action === 'reauth_required') return
           G.app.showToast(t('templates.create_failed', { msg: e.message }))
         })
@@ -785,8 +801,12 @@ function doCreate() {
       stopProgressTimer()
       modal.submitting = false
       modal.progress.pct = null
+      // Issue #3563（Spec v2 B3）：401 reauth（check-name 阶段）——同上走全局流程；
+      // 其它错误保持「检查失败」提示（err 可为字符串——auto rename 耗尽场景）
       if (err && typeof err === 'object' && err.status === 401 && err.detail
         && err.detail.action === 'reauth_required') return
+      // Issue #4231：后端 check-name 只回裸原因，这里统一补一次「检查失败」前缀；
+      // err 可为字符串（auto rename 耗尽场景，已是完整文案，直接展示）
       G.app.showToast(
         err && typeof err === 'object'
           ? t('templates.check_failed', { msg: err.message || '' })
@@ -796,6 +816,7 @@ function doCreate() {
   )
 }
 
+// one-click fork (git-source templates only)
 const forkModal = reactive({ open: false, t: {}, progress: { pct: null, text: '' } })
 let forkTimer = null
 function forkOne() {
@@ -874,6 +895,7 @@ function forkOne() {
 }
 
 onMounted(() => {
+  // 平台选择的数据源（两条都是轻量接口：platform-links 读关系表，repos/member 命中缓存）
   G.API.get('/auth/platform-links')
     .then((d) => { linkProviders.value = (d && d.providers) || [] })
     .catch(() => {})
@@ -910,11 +932,16 @@ defineExpose({ findTemplateById, openCreate })
   background: rgba(0, 0, 0, 0.5);
   backdrop-filter: blur(6px);
   display: flex;
+  /* 满高排版：弹窗贴满上下边缘、只在两侧居中（对齐迁移前 weekly-11 的口径），
+     内容多时不再把弹窗挤成"中间一块"，滚动的只有正文区。 */
   align-items: stretch;
   justify-content: center;
   padding: 0 24px;
   z-index: 1200;
 }
+/* 弹窗材质：实心白底（浅色 #fff / 暗色 #2c2c2e），与列表卡片同一材质。
+   不再吃 §23 的 --glass-strong 玻璃——玻璃在浅色下会把背后的卡片透出来，显脏。
+   全局 §23 的规则带 !important，这里用 :root 前缀 + !important 压过它。 */
 :root .tv-modal,
 :root .tv-fork-modal {
   border-radius: 16px !important;
@@ -938,6 +965,8 @@ defineExpose({ findTemplateById, openCreate })
   height: 100vh;
   max-height: 100vh;
 }
+/* 头部：图标+标题一块、关闭按钮固定在右上角。
+   原来 .tv-modal-head 是块级，关闭按钮被挤到第二行（120px 高的"排版错位"）。 */
 .tv-modal-head {
   position: relative;
   display: flex;
@@ -1158,6 +1187,10 @@ defineExpose({ findTemplateById, openCreate })
     'Microsoft YaHei', system-ui, sans-serif;
   letter-spacing: -0.01em;
 }
+/* ===== Apple 风：inset grouped 表单 =====
+   1) 平台/空间 一张分组卡，每行「标签左、控件右」，行间 hairline 分隔
+   2) 仓库名 + 按钮 第二行；按钮 pill 形状
+   窄屏（<640px）行内标签折叠为上下排，不挤压控件。 */
 .tv-create-form,
 .tv-create-row {
   background: var(--c);
@@ -1316,6 +1349,7 @@ select.tv-field-input {
   white-space: nowrap;
   flex-shrink: 0;
 }
+/* 输入框/下拉原来没写 color → 继承浏览器默认的纯黑，暗色下发黑看不清 */
 .tv-repo-input {
   flex: 1;
   min-width: 0;

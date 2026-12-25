@@ -1,3 +1,12 @@
+/*
+ * Issue #645 — 技能「上传更新」文案回退（源码级断言）
+ *
+ * 迁移说明：原实现用 I18N.t(key, null, '上传更新') 第三参兜底；Vue 版改为
+ * tt2(key) + KEY2_DEFAULTS 表实现同样语义（缺键时给中文兜底，绝不显示原始 key）。
+ *   1. tt2 命中语言包返回译文；未命中回退 KEY2_DEFAULTS[key]
+ *   2. update_skill 的兜底文案是「上传更新」
+ *   3. 模板通过 tt2 取值（不直接 G.I18N.t，避免显示 skills.action.update_skill）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

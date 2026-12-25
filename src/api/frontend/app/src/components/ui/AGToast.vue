@@ -12,7 +12,7 @@
 defineProps({
   open: { type: Boolean, default: false },
   message: { type: String, default: '' },
-  tone: { type: String, default: 'info' },
+  tone: { type: String, default: 'info' }, // info | success | danger
 })
 </script>
 

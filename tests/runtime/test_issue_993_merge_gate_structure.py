@@ -70,7 +70,7 @@ def test_python_annotations_and_assignments_not_metadata():
 
 
 def test_doc_prose_reference_not_hard_defect():
-    files = [{"filename": "docs/" "issue-993/spec.md", "patch": (
+    files = [{"filename": "docs/issue-993/spec.md", "patch": (
         "@@\n"
         "+- M3 结构校验：扫描 `pr_number: 0` 残留与元数据矛盾。\n")}]
     r = mg.scan_structure_files(files)

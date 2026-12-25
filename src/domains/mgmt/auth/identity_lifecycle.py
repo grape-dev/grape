@@ -249,7 +249,6 @@ class IdentityLifecycleService:
                     "external_name": "", "external_avatar": "", "status": 0,
                     "unbound_at": hit.get("unbound_at", "")}
 
-        """按墓碑反查归属行：换绑/过期解绑后旧平台账号回登用。"""
         target = str(external_id or "").strip()
         if not target:
             return None

@@ -162,7 +162,7 @@ M5 收尾（技能迁移与 3.4 协同，见 §三 M3 注）
 按里程碑提 MR 到 `weekly-02`，标题示例：
 
 ```bash
-create_mr.sh docs/plan-token-core      weekly-02 "feat(api): token auth core (M0)" "部 M0 Token 认证内核"
+create_mr.sh docs/issue-45-token-core      weekly-02 "feat(api): token auth core (M0)" "部 M0 Token 认证内核"
 create_mr.sh feat/issue-45-openapi         weekly-02 "feat(api): openapi exposure (M1)" "Closes #45 子任务 M1"
 create_mr.sh feat/issue-45-session-token   weekly-02 "feat(api): session token lifecycle (M2)" ...
 create_mr.sh feat/issue-45-git-repos       weekly-02 "feat(api): git repos unified api (M3)" ...

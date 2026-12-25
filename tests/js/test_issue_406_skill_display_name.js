@@ -1,3 +1,13 @@
+/*
+ * Issue #406 — 技能展示名 + 「VOD 技能内置 SRE 能力」联动（源码级断言）
+ *
+ * 2026-11-11 修复：Vue 版丢失了「选 VOD CLI 声音分析技能后禁用 SRE 节点」的联动，本次补回。
+ *   1. 技能展示：skill_display_name（有则优先）→ skill 名 → 占位文案
+ *   2. 选技能后：applySreLockForVodSkill 命中 VOD CLI 技能 → sre.enabled = false + toast
+ *   3. 切回普通技能 → 仅当是被该规则关掉的才恢复（lockedByVodSkill 标记）
+ *   4. 只对 vod 节点生效（其它节点选技能不受影响）
+ *   5. 文案走 i18n（zh/en 都有 sre_locked_by_vod_skill）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

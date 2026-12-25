@@ -1,3 +1,12 @@
+/*
+ * Issue #202 — 同名需求不应被本地查重阻断提交（源码级断言）
+ *
+ * 迁移说明（2026-11-11）：原测试从 legacy issues.js 提取 createTaskSubmit 在沙箱执行；
+ * Vue 迁移后提交逻辑收敛到 submitModal()。改为源码断言，保留原验收语义：
+ *   1. 提交路径不存在「同名标题」本地查重拦截（无 err_dup / dup_title 分支）
+ *   2. 必填校验仍保留：无 repo / 空标题 会阻断并给出对应错误
+ *   3. 正常提交调用 API.post('/issues/{owner}/{repo}')，body 含 repo_key/title/description/scene_id
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

@@ -303,7 +303,6 @@ def test_cached_probe_returns_http_200_and_force_keeps_202(provider):
     assert r2["job_id"] and r2["status"] == "queued"
 
 def test_scan_job_soft_queues_when_no_executor_or_capability_mismatch(provider):
-    """兼容改造：管理台 scan-jobs 无在线执行器/能力不匹配均软入队，不直接 409。"""
     from src.domains.mgmt.admin.global_workers_routes import admin_create_scan_job
 
     pid, cid = provider
@@ -312,7 +311,6 @@ def test_scan_job_soft_queues_when_no_executor_or_capability_mismatch(provider):
     assert r1["status"] == "queued" and r1["job_id"]
     assert r1["reason"] == "NO_SCAN_EXECUTOR"
 
-    # 心跳超 TTL 同样软入队并复用已有 queued 行（不产生第二条）
     _set_worker(cid, platform="cubesandbox", last_seen=_iso(-600))
     r2 = admin_create_scan_job(pid, admin=_admin())
     assert r2["reused"] is True and r2["job_id"] == r1["job_id"]
@@ -326,7 +324,6 @@ def test_scan_job_soft_queues_when_no_executor_or_capability_mismatch(provider):
                   "WHERE provider_id=? AND job_type='scan'", (pid,))
         assert int(c.fetchone()[0] or 0) == 1, "软入队应落 1 条 queued scan job"
 
-    # 能力不匹配仍入队（管理台内部端点），reason 为独立错误码
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM grape_t_sandbox_worker_jobs "
@@ -345,7 +342,6 @@ def test_scan_job_soft_queues_when_no_executor_or_capability_mismatch(provider):
 
 
 def test_scan_templates_soft_queues_when_no_executor(provider):
-    """兼容改造：管理台 scan-templates 无在线执行器时返回 200 形状 queued，不 409。"""
     from src.domains.mgmt.admin.global_workers_routes import admin_scan_templates
 
     pid, cid = provider

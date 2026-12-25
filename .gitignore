@@ -17,11 +17,13 @@ __pycache__/
 .grape-task-*.env
 .venv/
 .venv
+# Issue #6285：工作区 `<workspace>/.tmp/<task-key>` 持久性期望令牌目录（交付 diff 排除）
 .tmp/
 data/test_*
 data/backups/
 node_modules/
 configs/platform-bots.json
+# D110 旧名，兼容一版后删除
 configs/global-bot-token.json
 configs/login-whitelist.json
 configs/db-backend.json
@@ -36,6 +38,7 @@ configs/grape-context.json
 configs/SETUP-GUIDE.md
 skills/custom/
 skills/repo/
+# 官方技能由独立仓库供给（scripts/sync_skills.sh 铺入，不入 git）
 skills/vod/
 skills/issue/
 skills/coding/
@@ -44,7 +47,9 @@ skills/sre/
 skills/chat/
 skills/_template/
 configs/skill-description.json
+# 官方场景由独立仓库供给（scripts/sync_skills.sh 从 grape-skills scenes/ 铺入，不入 git）
 configs/scenes/
+# 官方项目模板由独立仓库供给（scripts/sync_templates.sh 铺入，不入 git）
 examples/hello-*
 configs/project-templates.json
 DEPLOYMENT-REMOTE.md
@@ -64,15 +69,19 @@ temp/
 .skills/
 .hermes/
 .venv/
+# CodeArts local credentials (keep local)
 .codeartsdoer/codearts_cli.json
 .codeartsdoer/.gitignore
 .codeartsdoer/package.json
 .codeartsdoer/AGENTS.md
+# Backup files
 *.bak
 *.bak-*
 *.rotation.lock
 
+# Duplicate skills (moved to skills/)
 .codeartsdoer/skills/
+# MCP installed marker (regenerated on use)
 .codeartsdoer/.installed
 python/
 wheels/*
@@ -82,8 +91,10 @@ VERSION
 *.swp
 *.swo
 
+# 本地开发启动脚本（不进仓库）
 start-dev.sh
 
+# === 临时调试脚本/备份（不进仓库）===
 _tmp_*.py
 query_*.py
 monitor_*.py
@@ -94,15 +105,22 @@ skills.bak.*/
 *.bak.2026082*
 *.bak2
 scripts/check_*.py
+# 例外：门禁脚本（Makefile lint / rds_gate.sh 引用），必须入库，否则别人 clone 后门禁直接红
 !scripts/check_undefined_names.py
 !scripts/check_async_blocking.py
+# Issue #7748：runtime→api 导入边界棘轮门禁（Makefile lint 引用）
 !scripts/check_import_boundaries.py
+# Issue #4158：Makefile lint / scripts/check-all.sh / .github/workflows/lint.yml 引用的门禁脚本
 !scripts/check_duplicate_defs.py
 !scripts/check_f811.py
+# Issue #5993 C 档：改动规模 / 指标可采集机检（Makefile lint / check-all.sh 引用）
 !scripts/check_change_size.py
 !scripts/check_metric_collectable.py
+# Issue #4295：db_lock 锁内外部 IO 门禁（Makefile lint 引用）
 !scripts/check_db_lock_external_io.py
+# Issue #4338：前端浏览器基线 + 产物语法门禁（check-all.sh / CI / 部署构建线引用）
 !scripts/check_frontend_syntax_target.py
+# Issue #4479：仓库级技能 Prerequisites 引用的 grape CLI 解释器环境自检/自修复脚本
 !scripts/check_grape_cli_env.py
 scripts/clean_*.py
 !scripts/clean_empty_strings_to_null.py
@@ -124,10 +142,15 @@ scripts/check-*-*.py
 !scripts/check-health-contract.py
 !scripts/check-destructive-ddl.py
 !scripts/check-openapi-endpoints.py
+# Issue #2837（等价 #2783）：文档面门禁（进入 check-all.sh，须入库）
 !scripts/check-api-docs.py
+# Issue #2462 A3：跨域读查询名闭包门禁（进入 check-all.sh，须入库）
 !scripts/check_lib_query_names.py
+# Issue #2227：grape CLI 能力漂移守卫（进入 check-all.sh，须入库）
 !scripts/check_grape_cli_drift.py
+# Issue #3796：场景分类 slug 门禁（linux-backend CI 引用，须入库）
 !scripts/check_category_slugs.py
+# Issue #7651：锁内重活门禁（Makefile lint 引用）
 !scripts/check_lock_heavy_ops.py
 !scripts/check_read_path_lock.py
 !scripts/check_im_seen_dedup.py
@@ -135,10 +158,14 @@ scripts/verify-*-*.py
 scripts/install-worker.sh.bak.*
 start-cluster.sh
 configs/admin.env
+# 只忽略仓库根的 admin 构建目录（2026-11-14 修正：裸 `admin/` 会连
+# src/domains/mgmt/admin/ 一起排除，导致 D109 管理面路由文件无法入库）
 /admin/
 logs/
 examples/
 skills/
+# .grape/skills 仅白名单化随仓库分发的资产（org 组织技能、qa/dev-workflow 存量技能）；
+# 运行时写入的 custom/、repo/ 等目录不落库，避免误提交（Issue #2118 复审）。
 !.grape/skills/
 .grape/skills/*
 !.grape/skills/dev-workflow/
@@ -147,6 +174,7 @@ skills/
 !.grape/skills/org/**
 !.grape/skills/qa/
 !.grape/skills/qa/**
+# 由 grape-skills 同步，源码在上游维护。
 /.grape/skills/qa/auto-testing/proj-qa/
 /.grape/skills/qa/code-quality/open-source-compliance-review/
 trace_*.py
@@ -154,31 +182,47 @@ diag_*.py
 configs/scene-sync.json
 .coverage
 
+# 生成物落 src/api/frontend/shell/（= STATIC_DIR，服务从这里出；旧的 src/api/static/ 已删除）。
+# src/api/frontend/shell/help.html 与 src/api/frontend/shell/openapi.json **直接入仓**（部署即用），
+# 仅由显式构建命令/生产服务启动刷新；测试期（pytest、TestClient(app) 的 lifespan）不写回（Issue #5179）。
+# help/api/openapi.json 是本地再生成的规范副本（构建/启动期由 write_openapi_contract 落盘），不入仓。
 help/api/openapi.json
 
+# grape-cli 已拆为独立仓库管理（本地 clone 目录不入仓）
 cli/
 src/api/frontend/shell/uploads/
 *.log
 
+# git askpass credential script (outputs token env vars, must not be committed)
 .git-askpass.sh
 venv/
 
+# review bot temp drafts
 .review-body-*.json
 configs/email.json
 configs/crypto.json
 configs/security.json
 configs/*.local.json
 
+# temp stage/e2e files
 _grape_stage2*
 _e2e_test.py
+# configs/oauth-providers.json 不在此列：它与 configs/platforms/*.json 同口径——
+# 运行必需的默认数据（渠道卡，不含凭据）随仓库发布，部署不需要手工复制；
+# 凭据（client_id/secret）走 DB meta / 管理面，永不入文件。
 .upgrade-backup/
 .project-info/
+# Vue refactor
 src/api/frontend/app/node_modules/
 src/api/frontend/static-dist/
+# Issue #4338：legacy shell js 的转译产物（npm run build 生成，部署时镜像）
 src/api/frontend/shell-dist/
 _uid_backup*.json
 
 
+# ── 合入 arch-weekly-11 新增忽略项（2026-11-13）──
+# 只保留既有规则未覆盖的项；指向已删除目录（src/api/static/）的条目已移除，
+# 与上文重复的 venv / dist/ 也已移除。
 !scripts/sync_domain_views.py
 src/**/data/
 *.pem
@@ -188,27 +232,37 @@ build/
 !.env.example
 !.env.docker.example
 !configs/*.env.example
+# llm-broker 数据面 env（systemd EnvironmentFile）：含 GRAPE_LLM_TOKEN_SECRET
 deploy/llm_broker.env
 
+# 运维快照：含内部库/视图真实名称，不入公开仓库
 docs/weekly-11/view-allowlist.txt
 docs/weekly-11/backup/
 
+# 内部运维文档（双活拓扑/事故复盘/验收记录）：只留本地，不入公开仓
 /docs/ops/
 
+# 内部运维文档（拓扑/事故复盘/主机操作记录）不入公开仓
 docs/nginx-dual-active-38080.md
 docs/engine-run-as-task-owner.md
 
+# 本地分析/部署产物（可能含凭据、日志或大文件）：不入仓
 /grape-analysis/
 /nginx-local/
 /tunnel/
 /.pipcache/
 
+# worker 运行时产物（引擎 uid 缓存），不入库（Issue #1011）
 worker-engine-uids.json
+# 本机部署脚本（含内部拓扑），属运维私有材料，不入公开仓（开源合规 §1.4-1-10）
 scripts/grape-arch-run.sh
 
+# openapi 生成本地产物（sqlite 迁移报告），不入库
 genapi.db*.json
 
+# 测试运行产物（sqlite 迁移报告/临时库），不入库
 tests/data/
 e2e-tests/**/.work/
 
+# e2e screenshots are runtime artifacts, not source
 tests/e2e/artifacts/

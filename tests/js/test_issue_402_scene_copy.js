@@ -1,3 +1,11 @@
+/*
+ * Issue #402 — 项目场景详情页「复制场景」（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy dashboard.js；Vue 迁移后为 copySceneFromDetail + generateCopySceneName。
+ *   1. 复制按钮打开命名弹窗，默认名 = 原名 + "-copy"（截断 40 字符）
+ *   2. 自动生成不重名（与已有场景去重，追加序号）
+ *   3. 纯前端生成场景名，提交走后端既有建场景接口（零新增端点）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

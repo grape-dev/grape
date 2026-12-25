@@ -1,3 +1,14 @@
+/*
+ * Issue #348 — Admin Bot Token 健康面板（源码级断言）
+ *
+ * D110（bot 身份归平台行）后的落点：全局单字段面板（github_bot_token + phToken 尾部 +
+ * 客户端 verifyToken）已随解耦退场，面板迁到 AdminPlatforms 的平台详情：
+ *   1. 每家 provider 一行 bot token 输入（password，写侧不回填、不回显任何 token 形态）
+ *   2. 保存即校验：PUT /repo-platforms/{provider}/bot 内用平台 /user 验令牌，
+ *      坏令牌 400 不入库 —— 客户端不再单点校验
+ *   3. 校验与巡检结果落到按 provider 的状态徽标（bot_token_health / bot 状态）
+ *   4. token 输入为空时不清空已存值（轮换留空=不改），清除单列走 DELETE
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

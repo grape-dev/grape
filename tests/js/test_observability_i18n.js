@@ -1,3 +1,13 @@
+/*
+ * 可观测性 i18n 审计（源码级，替代原「渲染后扫页面」的沙箱用例）
+ *
+ * 原用例把真实语言包塞进沙箱渲染全部视图，再扫 innerHTML 缺键；Vue 迁移后渲染层
+ * 换成模板，改为**静态闭包审计**——效果等价且更快：
+ *   1. 模板/脚本里出现的 t('key') 全部能在 zh 语言包解析到（不再显示原始 key）
+ *   2. td('key') 走 detail.* 命名空间，同样必须存在
+ *   3. 不允许出现明显拼接错误（'observability.observability.'）
+ *   4. 语言包缺失比例必须是 0（有缺失即报，逐条列出便于修）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -20,6 +30,8 @@ function lookup(obj, dotted) {
   return cur;
 }
 
+// 只取字面量 key（动态拼接的 key 无法静态判定，跳过）
+// 跳过动态拼接（结尾带点，如 t('section.' + x)）与其它命名空间（t('common.x')）
 const keys = new Set();
 for (const m of VIEW.matchAll(/\bt\('([a-zA-Z0-9_.]+)'/g)) {
   const k = m[1];

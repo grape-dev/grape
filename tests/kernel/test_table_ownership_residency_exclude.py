@@ -65,7 +65,6 @@ def test_exempt_names_keep_their_ownership_but_leave_the_sample():
 def test_owner_of_still_answers_for_exempt_tables(monkeypatch):
     monkeypatch.setenv("GRAPE_DDL_OWNER_GUARD", "1")
     monkeypatch.setenv("DEVOPS_DB_BACKEND", "mysql")
-    """归属查询对豁免表仍然返回 owner——这是 F2 要求的覆盖不降级。"""
     assert table_ownership.owner_of("grape_t_guard_check") == "insight"
     assert table_ownership.owner_of("grape_t_guard_finding") == "insight"
     assert table_ownership.foreign_owner("grape_t_guard_check", "mgmt") == "insight"

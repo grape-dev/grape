@@ -79,5 +79,6 @@ defineProps({
   desc: { type: String, default: '' },
 })
 
+// 同一页面会同时挂多个空态：每个实例的渐变 id 独立，避免 url(#id) 指向隐藏或已卸载的实例
 const uid = `wb-emp-${getCurrentInstance().uid}`
 </script>

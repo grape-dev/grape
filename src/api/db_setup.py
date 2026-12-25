@@ -11884,10 +11884,7 @@ register_migration(
     post_check=_post_worker_core,
 )
 
-# ===== Provider/Worker primary 绑定回填补号（202612250001）=====
-# 202612230004 已盖章的库不会再执行其函数体，回填需以新版本号补跑一次；
-# fn 复用 worker_core 的幂等回填，post_check 校验有凭据的 Provider 均有绑定。
-from src.domains.mgmt.migrations.provider_worker_bindings_backfill import (  # noqa: E402
+from src.domains.mgmt.migrations.provider_worker_bindings_backfill import (
     ensure_provider_worker_bindings_backfill as _fn_bindings_backfill,
     verify_provider_worker_bindings_backfill as _post_bindings_backfill,
 )
@@ -11899,7 +11896,7 @@ register_migration(
     fn=_fn_bindings_backfill,
     post_check=_post_bindings_backfill,
 )
-from src.domains.mgmt.migrations.template_governance import (  # noqa: E402
+from src.domains.mgmt.migrations.template_governance import (
     ensure_template_governance as _fn_template_governance,
     verify_template_governance as _post_template_governance,
 )

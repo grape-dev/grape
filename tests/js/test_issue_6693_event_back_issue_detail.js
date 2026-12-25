@@ -1,3 +1,13 @@
+/*
+ * Issue #6693 — 事件详情页「返回需求详情」打开事件所属 Issue 详情。
+ *
+ * 行为级（import 纯逻辑模块实测）：
+ *   1. 事件所属需求号解析：`#12`/`12` 取号，`#pr_<n>_<scene>`（PR 订阅伪 id）与
+ *      `#0`（非需求哨兵）一律视为无 Issue；nav_issue_id 回退同样排除伪 id。
+ *   2. 返回落点判定：有真实 Issue 号且带 repo_key → 直达该仓详情；否则任务在列表 →
+ *      任务详情；都没有 → 回列表（调用方须提示，不静默）。
+ * 接线级：EventView / IssuesView 引用该模块而非各自复制解析。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -41,6 +51,8 @@ async function main() {
   });
 
   check('eventIssueNumber: PR 事件的 nav_issue_id 回退不得解析出 PR 号', function () {
+    // 后端对 #pr_* 置 nav_scope='issue' 且 nav_issue_id=issue_id —— 必须同口径排除，
+    // 否则 PR 事件会 nav('tasks', 3666) 打开错误的 Issue 详情。
     assert.strictEqual(
       nav.eventIssueNumber({
         issue_id: '#pr_3666_abc',

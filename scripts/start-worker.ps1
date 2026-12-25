@@ -1,3 +1,5 @@
+# Grape Worker 启动脚本（Windows，支持崩溃自动重启 daemon 保护）
+# 等价 start-worker.sh，Windows 版用 Start-Process + WaitForExit 实现 daemon 循环。
 param([switch]$NoDaemon)
 
 $ErrorActionPreference = "Stop"
@@ -15,6 +17,10 @@ if (-not $Python) { $Python = Join-Path $WorkerDir ".venv\Scripts\python.exe" }
 $MaxRestarts = 10
 $RestartWindow = 3600
 $RestartDelay = 5
+# Issue #5371：进程存活 != 主循环活着。主协程被引擎探测挂住时进程一直活着、
+# 日志不再增长，旧 daemon 永不重启（实测 >16h 离线）。新增停滞看门狗：
+# worker 每轮在线态心跳刷新 data\logs\worker-heartbeat 的 mtime，超过窗口
+# 未刷新即判定停滞，树级终止后走重启。0 = 关闭看门狗。
 $StallTimeout = 180
 if ($env:GRAPE_WORKER_STALL_TIMEOUT) {
     try { $StallTimeout = [int]$env:GRAPE_WORKER_STALL_TIMEOUT } catch { $StallTimeout = 180 }
@@ -22,8 +28,12 @@ if ($env:GRAPE_WORKER_STALL_TIMEOUT) {
 $WorkerLog = Join-Path $WorkerDir "data\logs\devops-bot.log"
 $HeartbeatFile = Join-Path $WorkerDir "data\logs\worker-heartbeat"
 
+# ===== 公共路径：加载 runtime.env + 扩展 PATH =====
+# 必须在 daemon 分支之前执行，确保子进程能继承环境变量
 Set-Location $WorkerDir
+# #2789：清空外部继承的 PYTHONPATH，让 python -m 从本安装目录解析 src。
 if (Test-Path Env:PYTHONPATH) { Remove-Item Env:PYTHONPATH }
+# Issue #4479：清空外部继承的 PYTHONHOME，避免 venv 解释器加载异版本标准库（SRE module mismatch）。
 if (Test-Path Env:PYTHONHOME) { Remove-Item Env:PYTHONHOME }
 
 $envPath = $env:PATH
@@ -33,6 +43,14 @@ if (Test-Path $localBin) { $envPath = "$localBin;$envPath" }
 if (Test-Path $npmBin) { $envPath = "$npmBin;$envPath" }
 $env:PATH = $envPath
 
+# runtime.env 位置三口径（写侧事实键优先 → 脚本位置派生 → 共享家目录回落）：
+# ① GRAPE_WORKER_CONFIG_DIR：安装器注入的专有事实键（安装/自动升级路径；
+#    不复用仓内已有别语义消费者的 GRAPE_CONFIG_DIR）。
+# ② 脚本位置派生：本脚本随安装目录下发（<install>\start-worker.ps1），干净会话
+#    手工启动时无事实键——从脚本父目录推断实例配置目录 <install>\etc，
+#    存在即用（自定义 -Dir 实例）。start-worker.ps1 从服务端下载亦然（落地在
+#    安装目录内）。
+# ③ 共享家目录：默认目录/裸跑形态。与 Linux start-worker.sh 同口径。
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $scriptRootEtc = Join-Path $scriptDir "etc"
 $envFile = if ($env:GRAPE_WORKER_CONFIG_DIR) {
@@ -50,6 +68,11 @@ if (Test-Path $envFile) {
     }
 }
 
+# ===== 单实例守卫：按安装目录隔离 =====
+# 开机计划任务（S4U 会话）与人工登录可能在不同 Windows 会话，必须共用安装目录内的锁文件；
+# 独占句柄随进程退出由内核自动释放，重复启动直接退出并在 worker-boot-events.log 记录原因。
+# 守卫事件不能写入 worker-boot.log：daemon 模式下子进程经 cmd /c >> 独占持有该文件句柄，
+# 守卫恰发生在 daemon 存活期间，追加会撞共享冲突并被静默吞掉，故用同目录独立事件文件。
 $BootLogDir = Join-Path $WorkerDir "data\logs"
 if (-not (Test-Path $BootLogDir)) { New-Item -ItemType Directory -Force -Path $BootLogDir | Out-Null }
 $InstanceLockPath = Join-Path $BootLogDir "worker-instance.lock"
@@ -79,10 +102,15 @@ try {
     $script:WorkerInstanceLock.Flush()
 } catch {}
 
+# ===== daemon 模式（默认）=====
 if (-not $NoDaemon) {
+    # 子进程 stdout/stderr 落盘：Python logging 只覆盖 main() 之后的阶段；__main__ 早退
+    # （如平台不兼容、import 失败）发生在 logging 配置之前，隐藏窗口下 stderr 彻底丢失
+    # （2026-11-19：Windows worker 升级后 __main__ 抛 AttributeError 秒退，日志空白）。
     $BootLogDir = Join-Path $WorkerDir "data\logs"
     if (-not (Test-Path $BootLogDir)) { New-Item -ItemType Directory -Force -Path $BootLogDir | Out-Null }
     $BootLog = Join-Path $BootLogDir "worker-boot.log"
+    # 轮转阈值来源：Spec Issue #3490 §Scope.3（启动日志超 5MB 轮转）。
     if ((Test-Path $BootLog) -and ((Get-Item $BootLog).Length -gt 5MB)) {
         Move-Item -Force $BootLog "$BootLog.1"
     }
@@ -91,18 +119,30 @@ if (-not $NoDaemon) {
     while ($true) {
         $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
         Write-Host "[$ts] Starting worker (attempt $($RestartCount + 1))..."
+        # 用 cmd /c 做重定向：-WindowStyle Hidden 下 -RedirectStandardError 不可用
+        # （静默返回 $null），但 cmd 的 >> 重定向仍生效，且继承隐藏窗口、不阻塞。
         $inner = '/c ""' + $Python + '" -m src.domains.runtime.engine.agent >> "' + $BootLog + '" 2>&1"'
         $proc = Start-Process -FilePath $env:ComSpec -ArgumentList $inner `
             -WorkingDirectory $WorkerDir -WindowStyle Hidden -PassThru
+        # Issue #5371：WaitForExit() 只判「进程是否退出」；主协程挂住时进程一直活着，
+        # daemon 永远不重启。改为轮询 + 停滞看门狗：心跳文件（其次日志文件）超过
+        # $StallTimeout 秒未刷新 → 树级终止该 worker 进程树，落 STALL 日志并走重启。
         $LaunchUtc = [DateTime]::UtcNow
         $Stalled = $false
         while (-not $proc.HasExited) {
             Start-Sleep -Seconds 5
+            # 5s 轮询周期：远小于判活粒度（心跳 15s / 窗口 180s）即可，
+            # 每轮只做两次 Get-Item，成本可忽略；= StallTimeout/36，窗口内至少 36 次采样。
             if ($StallTimeout -le 0) { continue }
             $sigUtc = $null
             if (Test-Path $HeartbeatFile) { $sigUtc = (Get-Item $HeartbeatFile).LastWriteTimeUtc }
             elseif (Test-Path $WorkerLog) { $sigUtc = (Get-Item $WorkerLog).LastWriteTimeUtc }
+            # Issue #5371 复审 C-1：上一轮崩溃留下的心跳文件可能比本次启动还「新」
+            # （脚本既不清理也不与启动时刻比对），会把 idle 算成超窗 → 树级杀掉刚启动的
+            # 健康 worker。基线取 max(信号 mtime, 本次启动时刻)。
             if ($null -eq $sigUtc -or $sigUtc -lt $LaunchUtc) { $sigUtc = $LaunchUtc }
+            # 启动宽限：进程刚起来、worker 还没写出第一份信号时先给一个窗口自证活着
+            #（worker 侧同期在注册/探测期间每 15s 刷新心跳，见 agent._startup_heartbeat_ticker）。
             if (([DateTime]::UtcNow - $LaunchUtc).TotalSeconds -lt $StallTimeout) { continue }
             $idle = ([DateTime]::UtcNow - $sigUtc).TotalSeconds
             if ($idle -gt $StallTimeout) {
@@ -122,6 +162,8 @@ if (-not $NoDaemon) {
             }
         }
         if ($ExitCode -eq 42) {
+            # Credential revoked by server (revoke) - restarting is pointless,
+            # the token is dead. Stop the daemon; reinstall with a new credential.
             Write-Host "[$ts] Worker exited code=42 (credential revoked by server). Stopping daemon - reinstall with new credential to rejoin."
             exit 42
         }
@@ -145,4 +187,5 @@ if (-not $NoDaemon) {
     exit 0
 }
 
+# ===== 非 daemon 模式：前台直接运行 =====
 & $Python -m src.domains.runtime.engine.agent

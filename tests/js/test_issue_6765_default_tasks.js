@@ -1,3 +1,8 @@
+/*
+ * Issue #6765 — 无 hash 进入工作台默认落「需求中心」（tasks）的非行为面断言：
+ *   首帧导航高亮落在 nav-tasks，以及 tasks/深链视图仍留在路由表。
+ * 默认落点与深链直达的行为由 tests/js/test_app_deeplink.js 覆盖。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

@@ -1,6 +1,17 @@
+# Grape 本地与自部署编排：应用进程与 MySQL 容器同处一套编排。
+#
+#   docker buildx bake
+#   docker compose -f compose.dev.yaml up -d
+#   open http://localhost
+#
+# 与 compose.yaml 用同一批镜像与同一套启动方式，差异有两处：本文件自带 MySQL
+# 容器，且不设资源上限——本地开发受宿主限制即可，不必与生产共用一份配额。
+#
+# 数据库需要独立生命周期、或需要与生产一致的资源上限时，用 compose.yaml。
 
 name: grape-dev
 
+# 可观测采集栈与生产共用同一份定义。
 include:
   - docker/observability/compose.yaml
 
@@ -9,10 +20,14 @@ x-grape-app: &grape-app
   environment:
     TZ: Asia/Shanghai
     DEVOPS_DB_BACKEND: mysql
+    # 共用库时关闭建表归属守卫：守卫按 DEVOPS_DB_NAME 判定本进程域，
+    # 库名不含域后缀时回落到 GRAPE_PROCESS_ROLE，各进程会跳过别家的表，
+    # meta 表无人创建。
     GRAPE_DDL_OWNER_GUARD: "0"
     DEVOPS_DB_HOST: mysql
     DEVOPS_DB_PORT: "3306"
     DEVOPS_DB_USER: ${MYSQL_USER:-grape}
+    # 口令必须由 .env 提供，缺失时编排直接失败。
     DEVOPS_DB_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置，请在 .env 中填写}
     DEVOPS_DB_NAME: ${MYSQL_DATABASE:-grape_db}
   depends_on:
@@ -36,6 +51,7 @@ services:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_0900_ai_ci
       - --default-time-zone=+08:00
+      # 各进程各自持有连接池，默认 151 连接可能被占满并报 1040。
       - --max-connections=300
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD 未设置，请在 .env 中填写}
@@ -45,6 +61,8 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - grape-dev-mysql:/var/lib/mysql
+    # 默认只监听回环：库端口暴露到公网等于把数据库交给任何能访问宿主的人。
+    # 需要外部工具直连时在 .env 设置 MYSQL_PUBLISH=0.0.0.0:3306。
     ports:
       - "${MYSQL_PUBLISH:-127.0.0.1:3306}:3306"
     healthcheck:
@@ -146,6 +164,9 @@ services:
       RUNTIME_MAX_CONCURRENT_TASKS: ${RUNTIME_MAX_CONCURRENT_TASKS:-20}
     volumes:
       - grape-dev-data:/app/data
+      # Issue #7417（C5 灰度阶段一）：worker 跑 agent 执行环境，只读消费 configs。
+      # `:ro` 只收口写入面，容器内仍可 read 到凭据文件；读取面归 C5 第二阶段。
+      # entrypoint 对 worker 跳过写盘。
       - grape-dev-configs:/app/configs:ro
       - grape-dev-examples:/app/examples:ro
       - grape-dev-config:/home/grape/.config
@@ -155,6 +176,8 @@ services:
       - "38083:38083"
     tmpfs:
       - /tmp:size=2g,mode=1777
+    # Agent 文件系统沙箱默认关闭（GRAPE_AGENT_SANDBOX 缺省 off），无需额外 capability；
+    # 启用沙箱时按需放开用户命名空间相关权限。
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
@@ -216,6 +239,8 @@ services:
     tmpfs:
       - /tmp:size=64m
       - /var/cache/nginx:size=128m
+      # 日志目录可写：站点配置的扫描拦截分支写入 scanner.log。
+      # 根文件系统只读，不挂 tmpfs 时 nginx 启动即 [emerg] open() failed。
       - /var/log/nginx:size=64m
       - /var/run:size=16m
     healthcheck:
@@ -226,10 +251,16 @@ services:
       start_period: 30s
 
 volumes:
+  # 镜像内的 configs 是种子，卷初始化时复制过来；运维修改保存在卷上。
   grape-dev-configs:
   grape-dev-examples:
   grape-dev-mysql:
+  # 卷由镜像内容初始化，属主随 /app/data 与 /home/grape 的 chown 确定为 UID 10001。
+  # 已存在的卷若属主不符，entrypoint 启动时拒绝启动并报出路径。
   grape-dev-data:
+  # 引擎家目录按子目录作卷。家目录整体挂卷时，bind mount 覆盖的属主与容器
+  # UID 10001 不一致，写工作区报 EACCES。
   grape-dev-config:
   grape-dev-cache:
+  # 引擎在 PATH 里查找 ~/.local/bin，该目录需存在且可写。
   grape-dev-local:

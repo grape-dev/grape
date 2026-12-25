@@ -1,3 +1,14 @@
+/*
+ * Issue #5414 — 外观页/管理后台切换语言后，顶栏「中 / EN」选中态同步。
+ *
+ * 根因：G.I18N.setLang() 已派发 grape:langchange，但 shell/index.html 未订阅；
+ * 顶栏刷新只挂在 DOMContentLoaded 与 _setAppLang 内，设置页/管理后台直调
+ * G.I18N.setLang() 绕过了 _setAppLang，指示器滞后一拍。
+ *
+ * 修法约束（Spec）：顶层作用域注册一次监听；回调只调 _updateAppLangLabel()，
+ * 严禁使用 event.detail.lang（首个派发早于 loadPacks，语言包全失败时状态不提交，
+ * detail.lang 会点亮未生效语言）；_updateAppLangLabel 内部以 I18N.getLang() 为唯一来源。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -16,6 +27,7 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
+// 从给定左花括号起做配对扫描，返回匹配的 { start, end }（含两端括号）
 function braceRange(src, openIndex) {
   assert.strictEqual(src[openIndex], '{', '花括号定位失败');
   let depth = 0;
@@ -29,6 +41,7 @@ function braceRange(src, openIndex) {
   throw new Error('花括号不闭合');
 }
 
+// 按函数名锚定，不按行号（行号会随提交漂移）
 function functionBody(src, name) {
   const head = 'function ' + name + '(';
   const start = src.indexOf(head);
@@ -39,6 +52,7 @@ function functionBody(src, name) {
   return src.slice(range.start + 1, range.end);
 }
 
+// 定位 DOMContentLoaded 回调块的 [start, end]（用于验证监听在其之外注册）
 function domContentLoadedRange(src) {
   const marker = "document.addEventListener('DOMContentLoaded'";
   const start = src.indexOf(marker);
@@ -47,6 +61,7 @@ function domContentLoadedRange(src) {
   return { start: start, end: braceRange(src, brace).end };
 }
 
+// 提取 grape:langchange 监听注册（回调体单独返回，供“无 detail.lang”断言）
 function langchangeListener(src) {
   const re = /window\.addEventListener\(\s*['"]grape:langchange['"]\s*,\s*function\s*\(\s*\)\s*\{([\s\S]*?)\}\s*\)/g;
   const matches = [];
@@ -92,6 +107,7 @@ check('_updateAppLangLabel 以 I18N.getLang() 为唯一取色来源', function (
 check('行为：detail.lang 与 getLang 不一致时仍以 getLang 为准', function () {
   const listener = langchangeListener(HTML)[0];
   const updateBody = functionBody(HTML, '_updateAppLangLabel');
+  // 用真实的 _updateAppLangLabel + 监听回调运行：getLang()=zh，detail.lang=en
   const snippet =
     'function _updateAppLangLabel(){' + updateBody + '}\n' +
     "window.addEventListener('grape:langchange', function(){" + listener.body + '});';

@@ -1,3 +1,11 @@
+/*
+ * Issue #465 — 设备与引擎页 Worker 卡片名称与 runtimes 表「所属设备」列口径一致
+ *
+ * 迁移说明：原测试沙箱执行 legacy observability.js；Vue 迁移后统一走 workerDisplayName。
+ *   1. 唯一来源 workerDisplayName（Issue #701：runtime_credentials.name 为准）
+ *   2. 设备卡片、runtime 列表、runtimes 表「所属设备」列三处都调用同一函数
+ *   3. 空名统一占位（不出现 undefined / null / 空串直出）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

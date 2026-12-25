@@ -1,3 +1,31 @@
+# Grape 网关 502 告警规则（Loki ruler 格式）——Issue #3847
+#
+# 为什么放在 Loki 而不是 Prometheus（PR #1998 审查整改）：
+#   nginx 产生的 502 只进访问日志（deploy/alloy-config.alloy 的
+#   `{__path__ = "/var/log/nginx/access.log", job = "nginx-access"}` → Loki），
+#   不进应用侧 `grape_http_requests_total`（该指标只统计应用进程自己处理的请求）。
+#   原先把网关 502 规则挂在应用指标上，事故时段（1,173 次 502）该指标恒为 0 —— 规则
+#   结构上不可能触发。应用侧上游 5xx 分级规则仍保留在 deploy/alerts.yml。
+#
+# 使用方式（Loki ruler）：
+#   ruler:
+#     storage:
+#       type: local
+#       local:
+#         directory: /var/lib/loki/rules    # 规则存储目录：只扫 <directory>/<tenant>/ 下的文件
+#     rule_path: /var/lib/loki/scratch      # ruler 临时目录，不是规则存储位置
+#     ring: ...
+#   local storage 只从 <directory>/<tenant>/ 读取：拷贝到 /var/lib/loki/rules/<tenant>/grape.yml
+#   后 systemctl reload loki（或 SIGHUP）触发重扫；放根目录不会被加载。
+#   免登机下发走 ruler API：POST /loki/api/v1/rules/{namespace}，请求体必须是单个
+#   规则组 {name, interval, rules}（Content-Type: application/yaml）；本文件顶层是
+#   groups: 列表，需按组拆分逐个 POST（见 deploy/README.md「下发」）。
+#   校验：`promtool check rules` 不适用于 LogQL，可用 `logcli` 手工跑 expr 验证。
+#
+# 阈值口径：0.5% = 发布窗口可容忍上限（与 scripts/deploy-drain.sh 的
+# GATEWAY_502_THRESHOLD=0.005 同源），2% = 必须立即回滚。
+# 分母用 count_over_time 计数日志行（Loki 的 rate() 返回字节数，不能当请求数用）；
+# 低流量时段配合 `for:` 持续时间窗抑噪，单条偶发 502 不会立刻告警。
 groups:
   - name: grape-gateway
     rules:
@@ -75,8 +103,13 @@ groups:
           summary: "Runtime claim endpoints returning 405/422 (nginx access log)"
           description: "More than 60 requests to /api/runtime/ or /api/tasks/ answered 405/422 in 10m, stable for another 10m. 405 on a claim endpoint means the route exists but the method is rejected (claim link broken); 422 means the payload was rejected before dispatch. Ordinary client 4xx (400/401/403/404) is not counted. Check `sum by (status, path) (count_over_time({job=\"nginx-access\", status=~\"405|422\", path=~\"/api/runtime/.*|/api/tasks/.*\"}[10m]))` for the split, and whether the fix for #7000/#6624 is deployed."
 
+  # Issue #4458：进程退出归因 / webhook 5xx / bg 慢持有的日志口径（可与 #3847 网关规则并存）。
   - name: grape-lifecycle
     rules:
+      # 口径修正（#2328 审查 Required-2）：旧口径比较「启动行数量 > 服务退出行数量」，
+      # 对仍在运行的进程天然成立（1 条启动行、0 条退出行），长期误报。
+      # 现口径只看正向信号：上一个 boot 有 start 但无配对 exit 时，
+      # service_lifecycle 会落一条 `unpaired_previous_boot`（带两个 boot_id）。
       - alert: GrapeServiceExitPairingMissingLogs
         expr: |
           sum(count_over_time({job=~"grape-.*"} |= "unpaired_previous_boot" [1h])) > 0

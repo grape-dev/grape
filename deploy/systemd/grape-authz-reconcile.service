@@ -4,6 +4,8 @@ Documentation=file:/opt/grape/docs/AUTHZ-CAPABILITY-COVERAGE.md
 After=network-online.target grape@mgmt.service
 Wants=grape@mgmt.service
 
+# 只补缺失的 subject / 组织角色 / 个人空间 owner；不撤销、不改状态。
+# 全量清理请人工执行：python scripts/authz_reconcile.py --apply
 [Service]
 Type=oneshot
 User=root

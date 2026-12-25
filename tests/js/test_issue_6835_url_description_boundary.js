@@ -1,3 +1,19 @@
+/*
+ * Issue #6835 — 评论/PR 链接把中文括号说明拼入 URL 导致 404（渲染侧回归）
+ *
+ * 运行：node tests/js/test_issue_6835_url_description_boundary.js
+ *
+ * 做法：用 vendored marked 加载真实 src/api/frontend/shell/js/api.js，跑真实
+ * renderMarkdown，断言渲染后的 href 只含纯 URL、说明仍作为正文。
+ *
+ * 断言项：
+ *   T1 「URL（head=…，base=…，N 文件 +M 行）」→ href 仅纯 URL，说明在 <a> 之外
+ *   T2 URL 后直接跟中文/全角标点（破折号、省略号、间隔号、全角括号）均断开
+ *   T3 显式 markdown 链接 [文字](URL) 不被改写
+ *   T4 英文半角括号原样保留（是链接自身的合法字符，不能当边界）
+ *   T5 边界函数幂等；SSE 产出的 _html 与 renderMarkdown 共用同一实现
+ *   T6 Issues/Chat/事件 渲染入口都经 window.renderMarkdown 收口
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

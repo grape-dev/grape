@@ -1,3 +1,11 @@
+/*
+ * Issue #539 — 需求详情页流水线卡片：需求级状态横幅 + SRE 验收结论块（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy issues.js；Vue 迁移后为 review_status 相关模板 + i18n。
+ *   1. 待人工确认横幅：review_status.pending_review_hint（阶段完成 ≠ 需求完成）
+ *   2. SRE 结论三态：在途 / 无结论 / 任务引用
+ *   3. 数据来自 GET /issues/{id}/pipeline（review_status / sre_result），不是前端臆造
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

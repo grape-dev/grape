@@ -416,17 +416,3 @@ class TestAgentRuntimes:
 
 from src.domains.mgmt.auth import grape_account_db as gad
 
-"""用户/凭据/托管/技能/引擎 DB 层单元测试（src/domains/mgmt/domains/mgmt/user/db.py）。
-
-覆盖：OAuth state、凭据与云主机、托管仓库与 bot token、技能、用户仓库缓存、
-meta、agent_runtimes 缓存与默认引擎。全部走真实测试库（conftest 会话重置）。
-
-2026-11-07 user_accounts 写入冻结（铁律：废弃表零写入）：
-- 原 TestAccounts（create_user/verify_user/delete_user/update_password 死链路
-  用例）已删除——替代路径 grape_accounts 体系有自己的测试域（grape_account_db）
-- 测试辅助函数迁移到 grape_accounts（现行权威账号表）：
-  _mk_user → grape_account_db.create_grape_account
-  _cleanup_user → grape_accounts 硬删（测试库清理，生产走 soft_delete_account）
-- link_gitcode_user 用例已删除——替代 create_external_identity 的覆盖在
-  tests/test_issue_372_*.py（身份识别域）
-"""

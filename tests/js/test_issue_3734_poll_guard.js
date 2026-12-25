@@ -1,3 +1,19 @@
+/*
+ * Issue #3734：任务看板会话失效（401）后轮询不停机的行为回归。
+ *
+ * 运行：node tests/js/test_issue_3734_poll_guard.js
+ *
+ * 验证点：
+ *   1. pollGuard 纯函数：401/sessionExpired → stop；非 401 连续 3 次失败 → degrade；
+ *      成功即清零（resetPollGuard）；降频间隔 60s、常规 30s。
+ *   2. api.js handleResp 401 无 retryFn 分支：广播 grape:session-expired 且同一失效
+ *      周期只广播一次（去重）。
+ *   3. IssuesView.vue：监听会话失效事件 → stopPoll + 横幅 + 重新登录入口；
+ *      boardFetch 开头短路（每轮 5 列 401 压到 1 条）；catch 先行 401 判定；
+ *      连续失败降频；新增 _startScenePoll 桥与 _stopScenePoll 对称。
+ *   4. app.js：showLogin 停 tasks 轮询；登录恢复后显式回启 tasks 轮询。
+ *   5. zh/en 语言包含横幅文案键。
+ */
 const assert = require('assert')
 const path = require('path')
 const fs = require('fs')
@@ -21,6 +37,7 @@ function ok(cond, name) {
 }
 
 ;(async function main() {
+  // ---- 1. pollGuard 纯函数 ----
   const source = fs.readFileSync(LIB, 'utf8')
   const tmpFile = path.join(os.tmpdir(), 'pollGuard-' + process.pid + '.mjs')
   fs.writeFileSync(tmpFile, source)
@@ -63,6 +80,7 @@ function ok(cond, name) {
   const state = mod.createPollGuardState()
   ok(state.failures === 0 && state.sessionExpired === false, 'createPollGuardState 初值')
 
+  // ---- 2. api.js 401 广播（去重）----
   const api = fs.readFileSync(API, 'utf8')
   ok(/grape:session-expired/.test(api), 'api.js 广播会话失效事件')
   ok(/dispatchEvent\(\s*new CustomEvent\(\s*['"]grape:session-expired['"]/.test(api), '用 CustomEvent 广播')
@@ -75,6 +93,7 @@ function ok(cond, name) {
   )
   ok(/grape:session-expired/.test(api) && /showLogin/.test(api), '401 与 showLogin 在同一失效闭环')
 
+  // ---- 3. IssuesView.vue 接线 ----
   const vue = fs.readFileSync(VIEW, 'utf8')
   ok(/from ['"]\.\.\/lib\/pollGuard\.js['"]/.test(vue), 'IssuesView 引入 pollGuard')
   ok(/nextPollAction\(/.test(vue), '轮询决策使用 nextPollAction')
@@ -99,6 +118,7 @@ function ok(cond, name) {
     '挂表前清旧 timer（防双定时器）'
   )
 
+  // ---- 4. app.js 登录/登出收口 ----
   const app = fs.readFileSync(APP, 'utf8')
   ok(
     /_stopScenePoll/.test(app.slice(app.indexOf('function showLogin()'), app.indexOf('function showLogin()') + 4000)),
@@ -110,6 +130,7 @@ function ok(cond, name) {
     '登录恢复调用 _startScenePoll'
   )
 
+  // ---- 5. i18n 键 ----
   const zh = JSON.parse(fs.readFileSync(path.join(root, 'src/api/frontend/shell/locales/zh/tasks.json'), 'utf8'))
   const en = JSON.parse(fs.readFileSync(path.join(root, 'src/api/frontend/shell/locales/en/tasks.json'), 'utf8'))
   ok(zh.board && zh.board.session_expired && zh.board.relogin, 'zh 含会话失效横幅键')

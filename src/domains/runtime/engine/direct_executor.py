@@ -1774,14 +1774,6 @@ if (_delivery_ctx or _pr_num) else "",
 
 import os, threading, traceback
 
-"""本机 direct 执行器——从 event_pipeline.py 迁移（P0, Issue #596）。
-
-负责本机引擎的 Agent 执行（stream_devops_agent → 结果回写 → 事件更新）。
-迁移后 event_pipeline.py (B 进程) 只负责入队，不再直接执行；
-本模块由 C 进程的 local_claimer 认领后调用。
-
-设计文档：docs/weekly-09/grape-three-process-split-design.md §3
-"""
 
 
 def _mark_session_idle(repo_key: str) -> None:

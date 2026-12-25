@@ -2634,15 +2634,6 @@ def _card_bot_username(provider: str) -> str:
     from src.domains.mgmt.user.db import _card_bot_username as _impl
     return _impl(provider)
 
-"""GitCode 存量实现模块——平台通用能力请走 src/token_resolver 适配器端口。
-
-D105-17 治理定位：本模块只承载 GitCode 存量 API 实现（v5 家族请求、邀请制
-协作、webhook 增删查）与 GitHub 专属方言函数（github webhook 函数指针表）。
-跨平台通用能力（建仓/列仓/权限/webhook 端口）一律走 src/token_resolver 的
-VCSProvider 适配器端口（create_provider 工厂分派）。未知/未配卡平台
-fail-closed：不再静默回退 gitcode（_host_of_url / resolve_bot_username /
-get_hosting_provider_config / push_template 目标卡均为显式报错或卡派生）。
-"""
 
 _TEMPLATE_SOURCE_DOWNLOADERS = {
     "github": lambda source_repo, workdir, tmp, token: _download_and_extract_tarball(

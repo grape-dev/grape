@@ -1,3 +1,11 @@
+/*
+ * 组织关联仓库分析分支选择（源码级回归断言）
+ *
+ * 需求：
+ *   - 关联仓库时可选择分析分支，默认 main，其次 dev；
+ *   - 两者都不存在时必须由用户选择，未选择不能提交；
+ *   - 批量关联时把每个仓库的分支一起提交。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

@@ -1,25 +1,3 @@
-"""Install-script download trust gates shared by worker auto-upgrade paths.
-
-Two independent worker faces download an install script from the controller and
-execute it as root:
-
-- ``src/domains/runtime/engine/agent.py`` (full worker auto-upgrade);
-- ``src/domains/runtime/engine/pull_worker.py`` (machine-pool self-upgrade).
-
-Keeping the gates in one kernel module avoids a second, weaker copy: the same
-private-CA resolution and sha256 verification apply to both. Kernel level so
-neither runtime module has to import the other (or mgmt).
-
-Gates:
-- transport: HTTPS by default; plain HTTP is accepted when the worker's
-  configured controller base is already HTTP (backward compatibility) or with
-  the single explicit ``GRAPE_ALLOW_INSECURE_HTTP=1`` opt-in shared with
-  endpoint policy. HTTPS controllers and scheme mismatches stay denied.
-- integrity: caller-supplied sha256 pin (env names differ per face). Callers
-  decide whether a missing pin is fatal; both worker faces verify the pin when
-  present and refuse on mismatch (pull_worker proceeds without a pin over HTTPS,
-  matching the full-worker install-script download).
-"""
 from __future__ import annotations
 
 import hashlib
@@ -64,12 +42,6 @@ def curl_tls_args() -> list[str]:
 
 
 def allow_insecure_install_url() -> bool:
-    """Plain-HTTP download opt-in.
-
-    Reuse the platform's existing explicit HTTP switch
-    ``GRAPE_ALLOW_INSECURE_HTTP=1`` so operators have only one flag for
-    internal/plain-HTTP deployments. The default remains HTTPS-only.
-    """
     return _env_flag("GRAPE_ALLOW_INSECURE_HTTP")
 
 
@@ -81,9 +53,6 @@ def _http_origin(parts) -> "tuple[str, int]":
 
 
 def check_install_url(url: str, configured_base: str = "") -> "tuple[bool, str]":
-    """(allowed, reason). HTTPS always; HTTP only under explicit opt-in or when
-    the URL targets the same origin as an HTTP controller base the worker is
-    already configured with (backward compatible with plain-HTTP deployments)."""
     try:
         parts = urlsplit(str(url or ""))
     except ValueError:
@@ -94,8 +63,6 @@ def check_install_url(url: str, configured_base: str = "") -> "tuple[bool, str]"
     if scheme == "http":
         if allow_insecure_install_url():
             return True, "insecure_http_allowed"
-        # A malformed base or an unparsable port must deny, never raise:
-        # urlsplit/`.port` raise ValueError on e.g. "http://ctrl:99999".
         try:
             base = urlsplit(str(configured_base or ""))
             same_origin = (str(base.scheme or "").strip().lower() == "http"

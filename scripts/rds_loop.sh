@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# 跨域收口「磨」循环：每轮 = 门禁 → 余量 → 生成下一批作业单 → 等下一批改完再看。
+# 它不代替改代码（剩下的都是动态 SQL/迁移逻辑，必须逐处判断），但保证每次开工都从
+# 同一份数据出发：数字、排序、行号、验收口径都在 docs/weekly-11/next-batches.md 里。
+#
+# 用法：
+#   bash scripts/rds_loop.sh            # 跑到余量清零或轮数用尽（默认 20 轮，每轮间隔 300s）
+#   ROUNDS=1 SLEEP=0 bash scripts/rds_loop.sh   # 立刻跑一轮就退出（CI / 人工触发）
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 PY=${PY:-venv/bin/python}

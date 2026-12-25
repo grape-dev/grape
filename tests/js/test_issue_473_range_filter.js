@@ -1,3 +1,14 @@
+/*
+ * Issue #473 — 引擎/设备「范围筛选」（全部/仓库/个人）
+ *
+ * 2026-11-11 修复：该功能在 Vue 迁移时整块丢失（后端 range 参数一直在，前端不传），
+ * 本次按旧 runtimes.js 规格补回。本用例断言「前端已接上 + 后端仍支持」：
+ *   1. 前端有 rtRange 状态（默认 all）与三档选项（i18n rt_range_all/repo/user）
+ *   2. engines 与 devices 两个 loader 都在非 all 时传 &range=
+ *   3. chips 渲染 + 点击 setRange 触发重拉；清除筛选会重置 range
+ *   4. zh/en locales 三档文案齐全
+ *   5. 后端仍有 range 参数与 _rt_in_range 过滤
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

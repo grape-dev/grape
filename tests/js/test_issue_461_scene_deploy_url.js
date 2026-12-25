@@ -1,3 +1,11 @@
+/*
+ * Issue #461 — 场景详情「复制场景」按钮前的地球仪（登记场景访问地址）
+ *
+ * 迁移说明：原测试沙箱执行 legacy dashboard.js；Vue 迁移后为 dbv-deployglobe 区块。
+ *   1. 有地球仪图标位（🌐），已登记则渲染可点链接，未登记显示空态
+ *   2. 链接目标来自场景 deploy_url（后端字段），href 用属性绑定（不走 v-html）
+ *   3. 保存地址走 PUT /scenes/{id}/deploy-url（或 repos 同构接口）+ 前后端校验
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

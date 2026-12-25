@@ -1,3 +1,12 @@
+/*
+ * Issue #543 — 迁移目标组织下拉（PR #747 审查修复验证，源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy settings.js；Vue 迁移后为 migrateState + migrateOptions。
+ *   1. 目标组织选项来自后端（migrate_orgs 接口），不是前端硬编码
+ *   2. 四态文案：加载中 / 加载失败 / 空 / 可选
+ *   3. 个人档（personal）与组织并列展示
+ *   4. 失败时禁止提交（不拿空列表当可选项）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

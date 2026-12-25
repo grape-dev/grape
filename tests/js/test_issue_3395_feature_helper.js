@@ -1,3 +1,11 @@
+/*
+ * Issue #3395 — 前端功能开关：统一读取 helper 的双态行为
+ *
+ * Seam：src/api/frontend/app/src/lib/features.js 是前端唯一读取入口，
+ * 数据来自服务端 shell HTML 注入的 window.__FEATURES__。
+ *   - 缺省/非 false → 开启（默认零变化）
+ *   - plugins === false → 关闭
+ */
 const assert = require('assert');
 const path = require('path');
 const { pathToFileURL } = require('url');

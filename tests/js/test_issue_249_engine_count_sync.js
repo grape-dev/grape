@@ -1,10 +1,25 @@
+/*
+ * Issue #249: 引擎失联后场景设置引擎计数徽章未同步 — 前端测试
+ *
+ * 运行：node tests/js/test_issue_249_engine_count_sync.js
+ *
+ * 验证点：
+ *   1. _filterAvailableEngineIds 仅保留 online/recently_lost 引擎
+ *   2. offline/about_to_gc 引擎被过滤掉
+ *   3. agentEngines 为空时退回原始 engineIds（fallback）
+ *   4. agentType 不存在时退回原始 engineIds（fallback）
+ *   5. engineIds 为空时返回空数组
+ *   6. 引擎恢复后计数自动恢复
+ */
 
 const assert = require('assert');
 
+// ── 模拟引擎数据 ──
 function mkEngine(id, status) {
   return { id: id, name: 'eng-' + id, status: status || 'online', tags: ['coding'], scope: 'global' };
 }
 
+// ── 提取 _filterAvailableEngineIds 逻辑（与 dashboard.js 一致）──
 function _filterAvailableEngineIds(engineIds, agentEngines, agentType) {
   if (!agentEngines || !agentEngines[agentType] || !agentEngines[agentType].length) {
     return engineIds || [];
@@ -16,6 +31,7 @@ function _filterAvailableEngineIds(engineIds, agentEngines, agentType) {
   return (engineIds || []).filter(function(id) { return availMap[id]; });
 }
 
+// ── 测试 ──
 
 function testFiltersOfflineEngines() {
   const agentEngines = {
@@ -96,6 +112,7 @@ function testNullEngineIds() {
 }
 
 function testEngineRecoveryRestoresCount() {
+  // 场景：引擎 2 从 offline 恢复到 online，计数应自动恢复
   const agentEnginesBefore = {
     coding: [mkEngine(1, 'online'), mkEngine(2, 'offline')],
   };
@@ -111,6 +128,7 @@ function testEngineRecoveryRestoresCount() {
 }
 
 function testEngineIdNotInAgentEngines() {
+  // 场景：engineIds 包含一个不在 agentEngines 列表中的 ID（已删除的引擎）
   const agentEngines = { coding: [mkEngine(1, 'online')] };
   const result = _filterAvailableEngineIds([1, 99], agentEngines, 'coding');
   assert.deepStrictEqual(result, [1], 'engine id not in agentEngines should be filtered out');
@@ -126,6 +144,7 @@ function testAllOnline() {
   console.log('  PASS: all online engines kept');
 }
 
+// ── 运行所有测试 ──
 console.log('Issue #249: Engine Count Sync Tests\n');
 
 let passed = 0, failed = 0;

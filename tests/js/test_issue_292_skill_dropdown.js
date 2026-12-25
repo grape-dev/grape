@@ -1,6 +1,20 @@
+/*
+ * Issue #292: 场景编辑页 Agent 技能下拉分组 + 搜索 — 前端测试
+ *
+ * 运行：node tests/js/test_issue_292_skill_dropdown.js
+ *
+ * 验证点：
+ *   1. _skillGroupByScope 按 scope 分组且顺序 = 官方技能 → 仓库技能 → 个人技能
+ *   2. 空组不返回
+ *   3. 未知 scope 归 official 兜底前的行为（default: 'official'）
+ *   4. _skillFilterByQuery 不区分大小写、命中名称/显示名/描述
+ *   5. 清空关键字恢复完整列表（返回全量副本）
+ *   6. 无匹配时分组结果为空（空结果态）
+ */
 
 const assert = require('assert');
 
+// ── 与 dashboard.js 一致的实现（提取纯函数）──
 const _SKILL_SCOPE_GROUPS = [
   { key: 'official', label: '官方技能' },
   { key: 'repo', label: '仓库技能' },
@@ -27,6 +41,7 @@ function _skillGroupByScope(skills) {
     .map(function(g) { return { key: g.key, label: g.label, items: map[g.key] }; });
 }
 
+// ── 测试数据 ──
 function mk(name, display, scope, desc) {
   return { skill_name: name, display_name: display || name, scope: scope, description: desc || '' };
 }
@@ -89,12 +104,13 @@ function testFilterEmptyQueryRestoresAll() {
 function testNoMatchEmptyState() {
   const filtered = _skillFilterByQuery(SKILLS, '不存在的关键字xyz');
   assert.strictEqual(filtered.length, 0);
-  assert.strictEqual(_skillGroupByScope(filtered).length, 0);
+  assert.strictEqual(_skillGroupByScope(filtered).length, 0);  // 渲染层显示"无匹配技能"
   console.log('  PASS: 无匹配 → 空结果态');
 }
 
 function testFilterThenGroupCombo() {
   const groups = _skillGroupByScope(_skillFilterByQuery(SKILLS, '技能'));
+  // 命中：仓库技能A/B（名称）、我的技能（名称）；官方组被滤空不出现
   assert.deepStrictEqual(groups.map(g => g.key), ['repo', 'user']);
   console.log('  PASS: 过滤 + 分组组合，滤空分组不出现');
 }

@@ -49,7 +49,7 @@ def test_legacy_program_dir_is_migrated():
 def test_venv_is_dropped_after_move():
     src = _src()
     i = src.index('LEGACY_INSTALL_DIR="/opt/grape-pull/$CRED_KEY"')
-    j = src.index('PKG_URL="$SERVER/api/runtime/grape-worker.tar.gz"', i)
+    j = src.index("# ===== 1. download", i)
     block = src[i:j]
     assert 'rm -rf "$VENV"' in block, (
         "after moving the program dir the venv must be dropped -- its pyvenv.cfg home= and "

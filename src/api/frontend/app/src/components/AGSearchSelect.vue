@@ -1,4 +1,11 @@
+<!--
+  可搜索下拉：触发器默认只显示当前值，点击后才弹出面板，搜索框在面板里（Issue #5137）。
+  之前把搜索框常驻在下拉旁边，占掉整行、看着像独立输入框，用户会觉得「漏在外面」；
+  这里改成「点开才出现搜索」，与历史交互一致。
 
+  Props.options: [{ value, name, label }]，name 用于匹配、label 用于展示（可带 🔒 等装饰）。
+  过滤逻辑复用 lib/branchFilter.js 的 filterBranchesByKeyword，保证与其它入口同口径。
+-->
 <template>
   <span class="agss" :class="{ 'is-open': open }">
     <button
@@ -106,6 +113,8 @@ const selectedLabel = computed(() => {
 const filtered = computed(() => {
   return filterBranchesByKeyword(props.options, keyword.value)
 })
+// 平台分组（与工作台左上角仓库下拉同口径）：选项带 group 时按组展示，
+// 搜索到只剩一条时该所在的组标题仍然保留，用户能看出这条仓库来自哪个平台。
 const displayItems = computed(() => {
   const out = []
   let last = ''

@@ -516,24 +516,3 @@ def start_local_claimer():
     task = loop.create_task(local_claimer_loop(), name="local-claimer")
     return task
 
-"""本机 direct 引擎一等认领器（Local Claimer）。
-
-设计文档：docs/weekly-07/local-claimer-first-class-broadcast-design.md
-
-plugin 广播模式下，本机 direct 引擎（credential_id=0）此前不是认领者——
-依赖方案B/方案A的"入队即 self-run"兜底，绕过 pool_engine_ids 白名单，
-造成 2026-10-14 pvs-zombies-demo2 issue #4 全链路跑错引擎事故。
-
-本模块让本机引擎成为与远端 worker 完全同级的认领者：
-- 直接调用 service.claim_by_tag(tag, runtime_id)——tag 匹配、scope 隔离、
-  引擎满槽、pool_engine_ids 白名单、健康分拦截、会话引擎守卫，全部走
-  同一条检查链，不引入任何新认领规则；
-- 3s 轮询 + jitter，与 worker 的 claim 节奏一致；
-- 认领后复用 direct 执行通道（start_direct_agent + _execute_agent），
-  evt 从 events 表按 event_seq 忠实重建（payload/type/actor 落库齐全）。
-
-双主安全：claim_by_tag 的 UPDATE ... WHERE status='queued' 原子性保证
-不双跑（谁先 UPDATE 成功谁执行，另一方 rowcount=0 自然放弃）。
-
-开关：GRAPE_LOCAL_CLAIMER（默认开启；关闭时本机引擎不参与广播认领）。
-"""

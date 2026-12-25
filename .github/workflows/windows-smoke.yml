@@ -1,5 +1,14 @@
 name: windows-smoke
 
+# Issue #351: Windows 冒烟测试——覆盖多行提示词经 stdin 完整到达、
+# find_cli exe 优先解析、cmd/bat 壳兜底降级 WARN。
+# Issue #473 PR #668 审查修复（QA Nice-to-have）：新增 linux-backend job，
+# 运行本 Issue 的后端 pytest 与前端 node 源断言测试，回归不再只靠人工。
+# Issue #536 QA-Impt 修复：linux-backend 增加 DDL 安全带卡点——显式目标分支
+# 运行 scripts/check-destructive-ddl.py + Issue #536 新增 pytest 用例，
+# 危险 DDL 回归不再依赖人工本地执行。
+# Issue #3874 PR #2003 审查修复（Required）：Windows worker onboard 三段修复的
+# 新增用例接入 windows-smoke 门禁（依赖清单/wheels 平台覆盖 × 降级解析器 × ps1 软门）。
 on:
   push:
     branches: ["**"]
@@ -18,30 +27,50 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[all,dev]"
-      - name: Windows prompt smoke tests (issue
+      - name: Windows prompt smoke tests (issue #351 + #452)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_351_windows_prompt.py tests/runtime/test_os_adapter.py tests/runtime/test_issue_452_windows_install.py tests/runtime/test_windows_euid_guard.py tests/runtime/test_worker_windows_deps.py -v
       - name: "Worker onboard dependency + model gate tests (issue #3874)"
+        # Issue #3874 PR #2003 审查修复（Required）：三段修复的新增用例此前未接入
+        # 任何 CI job，回归只能靠人工 pytest（先例 #1613/#1982/#2133/#2245/#3490）。
+        # 覆盖依赖清单同源 + bundled wheels 平台标签（含 win_amd64）、YAML sequences
+        # 降级为非阻断 warning、install-worker.ps1 校验软门与 -SkipEngineCheck。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_3874_worker_onboard.py tests/test_engine_model_2545.py tests/test_worker_install_model_gate_2545.py -v
-      - name: Worker install register-window tests (issue
+      - name: Worker install register-window tests (issue #3892)
+        # Issue #3892 QA 审查修复（Required#3）：新增用例
+        # tests/runtime/test_issue_3892_install_worker_register_window.py 此前未接入 CI，
+        # 其中 15 条 pwsh 行为用例在没有 PowerShell 的环境恒 skip，回归等于无门禁。
+        # windows-latest 自带 pwsh，静态守卫 + 行为用例全部生效（历史日志水位、
+        # 硬失败跳过主控交叉验证、回滚提示分支都在此被拦截）。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_3892_install_worker_register_window.py -v
 
-      - name: Worker boot registration tests (issue
+      - name: Worker boot registration tests (issue #7690)
+        # 该用例带 skipif(win32)：Linux 恒 skip，只有本 job 能真正执行
+        # -RegisterAtStartup 的开机触发器、S4U 身份、旧任务迁移、单实例守卫，
+        # 以及真实 ScheduledTasks 注册/启动/清理（管理员 windows runner）。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_windows_worker_startup.py -v
 
       - name: "Post-registration probe budget + stall watchdog (issue #5371, PR #2859)"
+        # PR #2859 QA 复审 F1/F2：看门狗按 worker-heartbeat 的 mtime 判停滞，
+        # 而 open('a')+close 在 Windows 同样不保证刷新 mtime——本步骤在 Windows
+        # runner 上实跑心跳严格递增断言与 taskkill /T /F 树级终止源断言，避免
+        # 「健康 worker 每 180s 被误杀」只在 POSIX 绿、Windows 静默回归。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_5371_probe_budget.py -v
 
       - name: "Windows task tmpdir native path regression (issue #7691)"
+        # Issue #7691 QA REQ-D15：归一逻辑此前只靠 Linux 下的 monkeypatch 模拟验证，
+        # 真机 Windows 的临时根/盘符形态与 MSYS 声明值无人持续复算。本步在
+        # windows-latest 上实跑同一套件（用例已钉住 GetTempPathW 查询面，不依赖 runner 的
+        # 真实临时根），让「/tmp 落到不可写路径」类回归在 CI 变红。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_7691_windows_tmpdir.py -v
@@ -64,109 +93,129 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[all,dev]"
-      - name: Backend range-filter tests (issue
+      - name: Backend range-filter tests (issue #473)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_473_range_filter.py tests/runtime/test_issue_473_local_engine_range.py -v
-      - name: Event convergence regression tests (issue
+      - name: Event convergence regression tests (issue #587)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_587_event_convergence.py tests/runtime/test_terminate_event.py -v
-      - name: Runtime credential file regression tests (issue
+      - name: Runtime credential file regression tests (issue #2152)
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_dsh_runtime.py \
             tests/runtime/test_executor_token_env.py -v
-      - name: Labels dual-channel tests (issue
+      - name: Labels dual-channel tests (issue #581)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_581_labels_dual_channel.py -v
-      - name: Org dispatch & scene mgmt tests (issue
+      - name: Org dispatch & scene mgmt tests (issue #2112)
+        # Issue #2112 PR #1265 审查：tests/mgmt 下派用例此前未进门禁，回归只能靠人工。
+        # 显式接入下派 + 组织/场景相关用例，失败可阻断合并。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/mgmt/test_org_dispatch.py tests/mgmt/test_org_repo_binding.py \
             tests/mgmt/test_org_provisioning.py tests/mgmt/test_scene_env.py \
             tests/mgmt/test_linked_repos.py tests/runtime/test_org_aggregate_wait.py -v
-      - name: Org context & knowledge tests (issue
+      - name: Org context & knowledge tests (issue #2150)
+        # Issue #2150 PR #1278 审查：新用例此前未进门禁，回归只能靠人工。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/mgmt/test_org_context.py tests/mgmt/test_org_context_autoseed.py \
             tests/mgmt/test_org_context_retention.py \
             tests/mgmt/test_org_context_snapshot.py \
             tests/api/test_event_store_context_digest.py -v
-      - name: Org audit query tests (issue
+      - name: Org audit query tests (issue #2260)
+        # Issue #2260 PR #1344 审查：组织审计查询用例此前未进门禁，回归只能靠人工。
+        # 覆盖鉴权/隔离/事件过滤/分页/since/脱敏（含深层嵌套 fail-closed）。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/mgmt/test_org_audit.py -v
-      - name: Org pipeline end-to-end integration tests (issue
+      - name: Org pipeline end-to-end integration tests (issue #2153)
+        # Issue #2153：组织主体链路（provisioning → 关联仓库 → 下派 → 聚合）端到端集成用例。
+        # 独立 integration marker：真实 DB + mock VCS adapter，无外网、无真实 worker。
+        # 默认回归通过 pytest.ini addopts 排除 integration，此处单独门禁执行。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/integration -m integration -v
-      - name: Engine uid migration tests (issue
+      - name: Engine uid migration tests (issue #646)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_646_engine_uid.py -v
-      - name: Session engine uid dual-read tests (issue
+      - name: Session engine uid dual-read tests (issue #868)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_868_session_engine_uid.py -v
-      - name: Frontend engine uid consumption tests (issue
+      - name: Frontend engine uid consumption tests (issue #868 scope revision)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_868_frontend_uid.py -v
-      - name: Engine uid rename-follow anchor guard tests (issue
+      - name: Engine uid rename-follow anchor guard tests (issue #868 cross-warning)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_868_engine_uid_rename_guard.py -v
-      - name: Engine uid seed id-to-uid upgrade guard tests (issue
+      - name: Engine uid seed id-to-uid upgrade guard tests (issue #868 seed upgrade)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_868_seed_uid_upgrade.py -v
-      - name: claim-by-uid v2 endpoint tests (issue
+      - name: claim-by-uid v2 endpoint tests (issue #1011)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_1011_claim_v2.py -v
-      - name: engine_uid rederive backfill + report backfill migration tests (issue
+      - name: engine_uid rederive backfill + report backfill migration tests (issue #1011)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_1011_migrations.py -v
-      - name: autopilot engine binding uid sibling-field tests (issue
+      - name: autopilot engine binding uid sibling-field tests (issue #1011)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_1011_autopilot_uid.py -v
-      - name: worker v2-first/v1-fallback 404 semantics tests (issue
+      - name: worker v2-first/v1-fallback 404 semantics tests (issue #1011)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_1011_worker_v2.py -v
-      - name: full dispatch-chain integration tests (issue
+      - name: full dispatch-chain integration tests (issue #1011 acceptance #17)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_1011_integration.py -v
-      - name: Frontend source-assertion tests (issue
+      - name: Frontend source-assertion tests (issue #473)
         run: node tests/js/test_issue_473_range_filter.js
-      - name: Shell HTML script tag balance guard (PR
+      - name: Shell HTML script tag balance guard (PR #3405 QA follow-up)
+        # PR #3405: orphan </script> in shell/index.html serialized JS as page
+        # text and silently killed i18n auto-init; no existing gate parsed HTML.
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_shell_html_script_balance.py -v
       - name: Org pipeline page source-assertion tests (org detail split)
         run: node tests/js/test_org_pipeline_page.js
-      - name: IM adapter tests (issue
+      - name: IM adapter tests (issue #1613)
+        # Issue #1613 QA 审查：IM 适配器用例此前未被流水线执行，回归无法被门禁发现；
+        # 本仓测试树已按 src 对齐，IM 用例位于 tests/runtime/im/。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/im -q
       - name: AtomCode engine integration tests
+        # AtomCode CLI 接入的回归卡点：协议映射、用量拆分、空回复不重开会话、
+        # 取消/超时清理提示词文件、沙箱只读挂载、注册完整性、安装器行为。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_atomcode_runtime.py -v
-      - name: Frontend autopilot uid source-assertion tests (issue
+      - name: Frontend autopilot uid source-assertion tests (issue #1011)
         run: node tests/js/test_issue_1011_autopilot_uid.js
-      - name: Ledger dedupe + upstream timeout regression tests (issue
+      - name: Ledger dedupe + upstream timeout regression tests (issue #3349)
+        # Issue #3349 QA 审查：新增 tests/test_issue_3349_dedup_offload.py（台账查重/
+        # 有界探针/线程卸载/504 幂等/静态守卫）此前未被流水线执行，回归无门禁兜底；
+        # 此处接入 CI（仿 issue #1613 先例）。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/test_issue_3349_dedup_offload.py -v
-      - name: Destructive DDL guard + Issue
+      - name: Destructive DDL guard + Issue #536 migration safety tests
+        # Issue #536 QA-Impt：CI 显式接入 DDL 卡点与新增用例；base 显式传目标分支
+        # （GitCode 注入 CI_MERGE_REQUEST_TARGET_BRANCH_NAME，GitHub 用 PR base），
+        # 脚本对不可解析 base 按 FAIL 处理（不再 fail-open）。
         env:
           GITCODE_API_TOKEN: test_token
           DDL_BASE: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
@@ -174,24 +223,45 @@ jobs:
           python3 scripts/check-destructive-ddl.py "$DDL_BASE"
           python -m pytest tests/api/test_issue_536_migrations.py tests/kernel/test_check_destructive_ddl.py \
             tests/kernel/test_d105_org_user_text_migration.py tests/kernel/test_context_digest.py -v
-      - name: OpenAPI contract endpoint completeness guard (issue
+      - name: OpenAPI contract endpoint completeness guard (issue #897)
+        # Issue #897 P0：契约 v2.2.0 曾被 A 进程子集落盘覆盖，丢失 /api/a2a、
+        # /api/tasks/* 等核心工作流端点导致 CLI 命令组不渲染。CI 卡点：
+        # 1) 当前代码渲染的契约必须包含 7 个核心工作流端点；
+        # 2) 不得删除基线（help/api/openapi-baseline.json，checked-in 的上次
+        #    发布契约快照）中核心工作流前缀下端点。--require-baseline 保证
+        #    基线缺失时 FAIL，版本间比对不会静默跳过（QA 审查修复项）。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python3 scripts/check-openapi-endpoints.py --require-baseline
           python -m pytest tests/api/test_check_openapi_endpoints.py -v
-      - name: Recover-orphans active whitelist tests (issue
+      - name: Recover-orphans active whitelist tests (issue #1750)
+        # Issue #1750：worker 自报活跃白名单 + 回收时机收紧（周期/心跳重注册 rid
+        # 变化携带白名单，启动空白名单）；同时回归 recover_orphans 系列既有用例。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_1750_recover_orphans_active_whitelist.py tests/runtime/test_recover_orphans_slots.py tests/api/test_recover_orphans_optimization.py -v
-      - name: Reregister/client contract regression tests (issue
+      - name: Reregister/client contract regression tests (issue #1750)
+        # Issue #1750：_reregister 默认不回收 + client.recover_orphans 返回 dict 属契约
+        # 变更，须回归受影响既有用例（按 node 接入，避开该文件既有基线红灯）。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_runtime_agent.py::TestReregister -v
           python -m pytest tests/runtime/test_runtime_agent_concurrency.py::test_reregister_unpacks_register_tuple tests/runtime/test_runtime_agent_concurrency.py::test_reregister_default_does_not_recover -v
           python -m pytest tests/runtime/test_runtime_client.py -v
-      - name: Branch guard fail-open + worktree reset archive regression tests (issues
+      - name: Branch guard fail-open + worktree reset archive regression tests (issues #2028/#2041/#2292)
+        # Issue #2028（QA 第3/4轮）：branch_guard fail-open/fail-closed 边界、
+        # 存量钩子版本升级与幂等/自愈回归（17 项）+ worker 发布闭包回归（29 项）。
+        # Issue #2041：worktree 重置归档守卫回归（40 项）。两文件此前均未接入
+        # CI，回退只能靠人工 pytest；接入后同类回退由门禁拦截。
+        # Issue #2292（同 #2147）：canonical src.kernel.lock 导入/钩子模板版本/
+        # fail-open 修复指引/install-worker.sh 冒烟自检回归。
+        # Issue #2706（user feedback #7415，第 8 次同类复发终修）：租约层
+        # _lock_module() 收敛点 + 缺 lock 模块 fail-open 回归（两个测试文件：
+        # fail_open 为主干用例，fallback 增补端到端缺模块部署树 + 降级不吞
+        # 真实阻断）；并显式跑守卫/lock 模块 import 冒烟（含 src.lock 旧别名），
+        # 防「包缺文件、钩子启动即崩」在发布门禁静默通过。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
@@ -202,96 +272,186 @@ jobs:
           python -m pytest tests/runtime/test_issue_2706_branch_guard_lease_fallback.py -v
           python -m pytest tests/test_worktree_reset_archive.py -v
       - name: "Issue #1982 probe tri-state + fd regression tests"
+        # Issue #1982/#2134：fd 收口与探活三态/服务端分账回归用例此前未接入
+        # CI（PR !1202 遗留），回退只能靠人工 pytest；接入 linux-backend 门禁
+        # 拦截。fd 用例依赖 /proc/self/fd（文件内置 skipif），必须接 Linux
+        # 步骤才全量生效，Windows 步骤无效。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_1982_fd_leak.py tests/runtime/test_issue_1982_probe_state.py -v
-      - name: GSB per-method route matrix gate + routing tests (issue
+      - name: GSB per-method route matrix gate + routing tests (issue #2479)
+        # Issue #2479 QA 审查修复（Required#4）：禁止矩阵静态扫描与新增 23 路由
+        # 用例此前只挂在 scripts/check-all.sh，CI 实际不执行（漂移/绕过只能靠
+        # 人工）。接入 linux-backend 门禁：runtime|insight 引用 mgmt remote 通道
+        # （如 GsbClient("mgmt")）可被 CI 拦红，路由/热切换/fail-fast 回归有门禁。
+        # 门禁自身单测（别名负例/apps 入口/缺失根 fail-closed）同步骤接入，
+        # 防止门禁能力回退时 CI 仍绿。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python3 scripts/check_gsb_route_matrix.py
           python -m pytest tests/scripts/test_check_gsb_route_matrix.py tests/kernel/test_gsb_route.py -v
-      - name: Engine recovery loop regression tests (issue
+      - name: Engine recovery loop regression tests (issue #2133)
+        # Issue #2133 QA 审查修复（W1 Required）：新增用例 test_issue_2133_recovery.py
+        # 此前未接入 CI 门禁（先例 #1613：tests/im 未接入曾被 QA 要求补齐），闭环回归
+        # （认领闸门挡 spawn_failed / 时间窗告警降级 / 探活 ok 自动加回 / 任务绑定对账）
+        # 只能靠人工本地执行，重构可静默打破而 CI 不红；#1982 探活/fd 用例已由上方
+        # 1982 专项步骤接入（QA 建议一并接入已覆盖），此处跑 2133 闭环回归即可。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_2133_recovery.py -v
 
-      - name: Organization provisioning and repo binding tests (issue
+      - name: Organization provisioning and repo binding tests (issue #2090)
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/mgmt/test_org_provisioning.py tests/mgmt/test_org_repo_binding.py tests/mgmt/test_org_repo_picker.py tests/mgmt/test_repo_org_visibility.py tests/mgmt/test_org_delete_cleanup.py -q
-      - name: Takeover dispatch guard regression tests (issue
+      - name: Takeover dispatch guard regression tests (issue #3201)
+        # Issue #3201：接管 active 期间统一拦截自动派发（webhook/direct/A2A/过期自愈/
+        # 状态聚合/忽略计数边界）回归用例此前未接入 CI，回退只能靠人工本地执行。
+        # 本步骤把新用例与既有 takeover 守卫用例一起纳入门禁。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/test_takeover_dispatch_guard_3201.py tests/test_takeover_flow.py tests/test_takeover_event_guard.py tests/test_takeover_dispatch.py tests/test_takeover_mark.py tests/runtime/test_issue_1770_a2a_dispatch_guard.py -q
-      - name: Org unassigned int/str visibility tests (issue
+      - name: Org unassigned int/str visibility tests (issue #3167)
+        # Issue #3167 QA 审查修复（Required）：新增回归用例
+        # tests/mgmt/test_issue_3167_org_unassigned_int.py 此前未接入 CI，int org_id
+        # 导致的 500 与静默漏行回归只能靠人工本地 pytest；接入 linux-backend 门禁
+        # （先例 #1613/#1982/#2133/#2479 均由 QA 要求补齐）。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/mgmt/test_issue_3167_org_unassigned_int.py -v
-      - name: Coding worktree git writability regression tests (issue
+      - name: Coding worktree git writability regression tests (issue #2245)
+        # Issue #2245 QA 审查修复（W1 Required）：新增用例 test_issue_2245_git_writable.py
+        # 此前未接入 CI 门禁（先例 #1613/#2133），只读 gitdir 迁移、common 只读探测、
+        # detached HEAD 保真与 worktree add 失败门禁只能靠人工 pytest，回退无法被 CI 发现。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_2245_git_writable.py -v
-      - name: Session tmpdir isolation + release guard tests (issue
+      - name: Session tmpdir isolation + release guard tests (issue #2225)
+        # Issue #2225 QA 审查修复（R1 Required）：新增用例 test_issue_2225_session_tmpdir.py
+        # 与 test_issue_2225_release_guard.py 此前未接入 linux-backend 门禁（先例 #2133/
+        # #1982/#1613），并发暂存隔离与跨 Issue 写拦截回归只能靠人工 pytest，重构可静默
+        # 打破而 CI 不红。用例内 sweeper 扫描根已收敛到 tmp_path（R3 修复），不会触碰共享
+        # worker 的真实 /tmp/opencode。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_2225_session_tmpdir.py tests/runtime/test_issue_2225_release_guard.py -v
-      - name: Worker package cross-process build lock regression tests (issue
+      - name: Worker package cross-process build lock regression tests (issue #3490)
+        # Issue #3490 QA 审查修复（Required）：新增用例 test_worker_package_build_lock.py
+        # 此前未接入 CI 门禁（先例 #1613/#1982/#2133/#2245 均由 QA 要求补齐）。
+        # 用例依赖 fcntl.flock 串行化跨进程构建，Windows 无 fcntl 会退化为无锁，
+        # 必须放 linux-backend job 才有效。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/kernel/test_worker_package_build_lock.py -v
-      - name: Issues update labels type validation tests (issue
+      - name: Issues update labels type validation tests (issue #4323)
+        # Issue #4323：issues update labels 仅接受字符串数组（非数组 422、校验先于
+        # 落库零上游调用、数组入参行为不变）。新用例文件须接入 CI 门禁（先例
+        # #1613/#1982/#2133/#2245/#3490 均由 QA 要求补齐），否则本地绿、CI 永不执行。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_4323_labels_type_validation.py -v
 
-      - name: Worker package fingerprint reproducibility regression tests (issue
+      - name: Worker package fingerprint reproducibility regression tests (issue #4925)
+        # PR #2503 复审 Required（第 2 项）：新增用例
+        # test_issue_4925_worker_package_fingerprint.py 此前在 .github/workflows/ 下零命中，
+        # 未接入任何 CI step——`make lint` 只跑 AST 门禁、不跑用例，于是「legacy shim 段
+        # 按 packaging/ 取源 → 安装态计 0 条恒报 VERSION 不一致（固定方向可复现、误报
+        # 方向基线/既有用例均拦不住）」与「os.walk dirs 未排序 → 目录物理创建序进入 hash
+        # 输入」两条不变量回退都会静默通过（与 #4203/#4248/#3923/#2158/#2205/#4342 同一
+        # 复审判据）。与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/kernel/test_issue_4925_worker_package_fingerprint.py -v
 
-      - name: Worker install guard tests (PR
+      - name: Worker install guard tests (PR #2695 QA M1 / issue #2092)
+        # PR #2695 架构守护 M1（Required）：修复后的 ASCII/BOM/PYTHONUTF8 守护用例
+        # tests/runtime/test_runtime_install.py 此前未接入任何 CI step——守护只存在于
+        # 本地 pytest 中，后续提交再向 requirements-worker.txt 写入非 ASCII 注释时 CI
+        # 仍绿，会在 zh-CN Windows（GBK locale）上重演 #1409（pip auto_decode
+        # UnicodeDecodeError，worker 依赖安装失败）。接入 linux-backend 门禁（先例
+        # #1613/#1982/#2133/#2245/#3490 均由 QA 要求补齐）。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_runtime_install.py -v
 
-      - name: Skills repo param + auth route regression tests (issues
+      - name: Skills repo param + auth route regression tests (issues #1790/#1786)
+        # Issue #1790/#1786 移植用例（repo 参数三态校验）与 tests/api/test_auth_routes.py
+        # 此前未接入 linux-backend 门禁，回退只能靠人工 pytest；本 PR 修复 NameError 后
+        # 两者一并纳入门禁，防止「实现漂移但 CI 仍绿」。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/test_issue_1790_1786_port.py -v
           python -m pytest tests/api/test_auth_routes.py -v
-      - name: Trace relay disabled-state noise regression tests (issue
+      - name: Trace relay disabled-state noise regression tests (issue #3699)
+        # Issue #3699 QA 审查修复（Required）：新增用例 test_issue_3699_trace_relay_noise.py
+        # 此前未接入 linux-backend 门禁（先例 #1613/#2133/#2245/#3167/#3490 均由 QA
+        # 要求补齐），中继禁用态降噪与 exporter 退避策略回归只能靠人工 pytest。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_3699_trace_relay_noise.py -v
       - name: Trace relay observability + deploy config tests (issue 3749)
+        # Issue #3749 QA 审查修复（Required）：新增用例
+        # test_issue_3749_trace_relay_observability.py（禁用态 503 打点、启动自检、
+        # 指标单次注册与两个入口接线）与 test_issue_3749_trace_relay_deploy_config.py
+        # （五个配置面 + compose worker-server + 503 告警规则）此前未接入 linux-backend
+        # 门禁（先例 #2133/#2245/#3167/#3490/#3699/#3758）。本缺陷正是「CI 绿但指标
+        # 整体失效」类，无门禁断言则回归可静默复发。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_issue_3749_trace_relay_observability.py \
             tests/runtime/test_issue_3749_trace_relay_deploy_config.py -v
-      - name: A2A target scene work_branch validation tests (issue
+      - name: A2A target scene work_branch validation tests (issue #3758)
+        # Issue #3758 QA 审查修复（Required）：work_branch 存在性校验回退回归用例
+        # 此前未接入 linux-backend 门禁（先例 #2133/#2245/#3167/#3490/#3699），
+        # #1841 曾静默失效，重构可再次打破而无人发现。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_issue_1753_handoff_target_branch.py \
             tests/runtime/test_issue_329_cross_pipeline.py -v
-      - name: Scene node skill_id persist + dispatch degradation tests (issue
+      - name: Scene node skill_id persist + dispatch degradation tests (issue #3789)
+        # Issue #3789 QA 审查修复（Required）：新增用例
+        # tests/mgmt/test_issue_3789_scene_skill_id_persist_and_dispatch.py 此前未接入
+        # linux-backend 门禁（先例 #2133/#2245/#3167/#3490/#3699/#3758 均由 QA 要求补齐），
+        # 场景写入口固化 skill_id、repo→official 降级顺序、迁移回填收敛只能靠人工 pytest。
+        # 同时纳入 #979 既有派发用例，防止降级顺序回退而 CI 仍绿。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/mgmt/test_issue_3789_scene_skill_id_persist_and_dispatch.py \
             tests/mgmt/test_issue_979_scene_skill_id_dispatch.py -v \
             --deselect "tests/mgmt/test_issue_979_scene_skill_id_dispatch.py::TestLegacySceneCompat::test_migration_backfills_skill_id"
-      - name: Issues mine COUNT domain routing tests (issue
+        # deselect 说明：TestLegacySceneCompat::test_migration_backfills_skill_id 在本
+        # 基线同样失败（unified_user_mapping.user_id 为 INTEGER 主键，用例以 grape 账号
+        # 字符串 id 落库 → datatype mismatch；case body 未被本 PR 改动），属既有环境性
+        # 缺陷，不计入本门禁，避免掩盖 #3789 的真实回退。
+      - name: Issues mine COUNT domain routing tests (issue #3771)
+        # Issue #3771 QA 审查修复（Required）：新增用例 test_issue_3771_mine_count_domain.py
+        # 此前未接入 linux-backend 门禁（先例 #1613/#2112/#2260/#3490/#3699/#3758）。
+        # 用例锁 issue 表 COUNT 的 runtime 域路由、COUNT 失败 total=null 降级、
+        # per_page=0 零跨域读与 COUNT 单点收口静态守门；回退会让「我的需求」分页
+        # total/has_more 再次失真（生产 1,693 条/小时 WARNING），只能靠人工 pytest 发现。
+        #
+        # Issue #3826（#3771 回归未闭环，Required）：同一步追加
+        # test_issue_3826_count_no_fallback.py —— 三库拓扑缺 GRAPE_DSN_RUNTIME 时不得回落
+        # mgmt 主库（DomainUnavailable）、COUNT 失败日志必须自带 route/target_db/pid/host，
+        # 另含「代理只认 route_of」拓扑棘轮与全仓 COUNT 站点审计守门。旧实现的自有回落分支
+        # 是生产仍刷 `Table 'grape_mgmt.issue' doesn't exist` 的代码侧根因，回退即复发。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_issue_3771_mine_count_domain.py \
             tests/runtime/test_issue_3826_count_no_fallback.py -v
-      - name: Model config alert + prefix/fallback validation tests (issue
+      - name: Model config alert + prefix/fallback validation tests (issue #3822)
+        # Issue #3822 轨 C：新增 4 个用例文件此前未接入 linux-backend 门禁（先例
+        # #1613/#2133/#3758/#3771）。锁定：①首次 Model not found(count=1) 不计入配置故障
+        # 告警、仅 escalated 计；②未声明 provider 前缀时 default/probe 用裸 id；
+        # ③hermes fallback（含旧键标量）纳入校验；④24h 告警指标与种子规则。回退会让
+        # 单次抖动再次触发 critical、带前缀模型名探活 404 误判 unhealthy。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
@@ -299,7 +459,11 @@ jobs:
             tests/test_issue_3822_hermes_fallback.py \
             tests/runtime/test_issue_3822_model_config_alert.py \
             tests/insight/test_issue_3822_obs_model_config_alert.py -v
-      - name: Deploy gateway upstream guard (issue
+      - name: Deploy gateway upstream guard (issue #3764)
+        # Issue #3764 QA 复审（Required）：网关 /api/runtime* 上游端口守卫此前只存在于
+        # scripts/，未接任何自动路径；现网残留 8181 只能靠人工发现。本步骤把四套
+        # deploy/nginx-grape-*.conf 与守卫 pytest 一并纳入门禁。其中 nginx-grape.conf
+        # 是已废弃三进程 38080-38082 布局，按其自身端口口径校验（只防 runtime 漂移）。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
@@ -309,52 +473,118 @@ jobs:
           python3 scripts/verify_nginx_upstream.py --nginx-conf deploy/nginx-grape.conf \
             --ports mgmt=38080,event=38081,worker=38082,insight=38083
           python -m pytest tests/test_deploy_preflight_upstream.py tests/api/test_deploy_preflight.py -v
-      - name: Autopilot executions runtime-domain migration tests (issue
+      - name: Autopilot executions runtime-domain migration tests (issue #3763)
+        # Issue #3763 QA 审查修复（Required）：runtime 域 autopilot_executions 补建迁移
+        # 与缺表 fail-fast 用例此前未接入 linux-backend 门禁（先例 #1613/#2133/#2245/
+        # #3167/#3490/#3699/#3758/#3771），本 PR 修复的正是 MySQL 分库才复现的 1146，未门禁时
+        # 回归只能靠人工；同时接入迁移域归属守卫，防止登记域与 table_ownership 漂移。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_issue_3763_autopilot_exec_table.py \
             tests/api/test_issue_3763_autopilot_exec_domain.py \
             tests/api/test_migration_domains_match_ownership.py -v
-      - name: Startup port-binding order regression tests (issue
+      - name: Startup port-binding order regression tests (issue #3848)
+        # Issue #3848 QA 审查修复（Required）：新增用例 test_issue_3848_startup_order.py
+        # 此前未接入 linux-backend 门禁（先例 #1613/#2112/#2260/#3490/#3699/#3758/#3771）。
+        # 用例锁启动期端口依赖工作的次序：PortNotBound 不得再被吞成 WARNING、on_bind
+        # 钩子绑定即补跑且恰好一次、once 闸与 startup_degraded 打点不作废；回退会让
+        # 「每次启动空跑 + 刷 WARNING」重新出现，只能靠人工 pytest 发现。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_3848_startup_order.py -v
-      - name: Result comment ident routing tests (issue
+      - name: Result comment ident routing tests (issue #4065)
+        # Issue #4065 QA 审查修复（Required）：新增用例 test_issue_4065_result_comment_ident.py
+        # 与 test_issue_4065_issue_card_ident.py 此前未接入 linux-backend 门禁（先例
+        # #1613/#2133/#2245/#3167/#3490/#3699/#3758/#3771/#3848 均由 QA 要求补齐）。
+        # 用例锁结果回帖 ident 归一（autopilot-*/IK*/pr_* 零远程 400）、真实号双保险
+        # （执行完成调用路径传 task_id/seq、payload 带真实号凭真实号回帖）、
+        # 失败/跳过指标与卡片端点 int→str 契约；回退会让合成键任务结果评论恒 400，
+        # 只能靠人工 pytest 发现。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_issue_4065_result_comment_ident.py \
             tests/api/test_issue_4065_issue_card_ident.py -v
-      - name: Runtime id guard probe isolation regression tests (issue
+      - name: Runtime id guard probe isolation regression tests (issue #4082)
+        # Issue #4082 QA 复审修复（Required）：新增用例 test_issue_4082_runtime_id_guard.py
+        # 此前未接入 linux-backend 门禁（先例 #1613/#2112/#3490/#3699/#3758/#3771/#3848）。
+        # 用例锁 worker runtime_id=0 探活恒 401 的三条路径（客户端守卫/服务端非法 id 400/
+        # 探活失败指标告警）与多引擎探活上报器按 rid 隔离；回退会让探活失败告警对多引擎
+        # 主机静默失效、注册回填再次以 0 兜底，只能靠人工 pytest 发现。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_4082_runtime_id_guard.py -v
-      - name: Autopilot not-dispatchable state regression tests (issue
+      - name: Autopilot not-dispatchable state regression tests (issue #3733)
+        # Issue #3733 QA 复审（Optional）：空指令状态化的三组 pytest 与任务页 node 用例
+        # 此前未接入 linux-backend 门禁（该 workflow 只跑显式列举的用例集；先例
+        # #1613/#1982/#2133/#2245/#3167/#3490 均由 QA 要求补齐）。补列静默盖章、
+        # 读侧状态归一化、迁移幂等与任务页模板分叉的回退只能靠人工 pytest/node。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_autopilot_empty_instruction_guard.py tests/kernel/test_issue3733_autopilot_dispatch_state_migration.py tests/mgmt/test_issue3733_autopilot_dispatch_state_route.py -v
           node tests/js/test_issue_3733_autopilot_not_dispatchable.js
-      - name: VcsApiClient log redaction regression tests (issue
+      - name: VcsApiClient log redaction regression tests (issue #3737)
+        # Issue #3737 QA 审查修复（Required）：新增用例 test_vcs_api_client_log_redaction.py
+        # 此前未接入 linux-backend 门禁（先例 #1613/#2112/#2260/#3490/#3699/#3758/#3771/#3848/#4065）。
+        # 用例锁 query_token 鉴权的 6 处失败日志出口（400/401/超时/URLError/下载失败）
+        # 只写脱敏后的 method+path+状态码与截断后的 body，token 全文及任意 ≥8 位片段零出现；
+        # 同时守 `%26access_token%3D…` 编码形态、`access_key/api_key/password` 覆盖面与
+        # #558 返回语义不变。回退会让 bot 凭据重新以 WARNING 落 Loki（事故实测 923 条/日），
+        # 只能靠人工 pytest 发现。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_vcs_api_client_log_redaction.py -v
-      - name: Release guard domain routing regression tests (issue
+      - name: Release guard domain routing regression tests (issue #3811)
+        # Issue #3811 QA 审查修复（Required）：新增用例
+        # tests/runtime/test_issue_3811_release_guard_domain_routing.py 此前未接入
+        # linux-backend 门禁（先例 #1613/#1982/#2133/#2245/#3167/#3490/#3699/#3758
+        # 均由 QA 要求补齐）。三库拓扑下 release guard 若再次退化为裸 SQL 读 mgmt
+        # 库（1146 / 守卫 fail-open），CI 仍会绿而回归只能靠人工，故与既有 #2225
+        # release guard 用例一并纳入门禁；tests/kernel/test_db_registry_cross_domain_warning.py
+        # 锁 warn_if_cross_domain_fallback 的进程级去重语义（每进程每域一次），
+        # 本 PR 改动该去重机制，故同步纳入，避免 CI 绿而 make test 红。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_issue_3811_release_guard_domain_routing.py \
             tests/runtime/test_issue_2225_release_guard.py \
             tests/kernel/test_db_registry_cross_domain_warning.py -v
-      - name: Repo bot token denoise + credential backfill tests (issue
+      - name: Repo bot token denoise + credential backfill tests (issue #3740)
+        # Issue #3740 QA 审查修复（Required#4）：新增两套用例（历史列回落日志限频/缓存/
+        # 指标 + bot 凭据回填/验证/盖章）此前未接入 CI 门禁（先例
+        # #1613/#2133/#2245/#3167/#3490/#3699），回退只能靠人工本地 pytest。
+        # 第三项为基线 Issue #3897 的回落日志限频用例：本单在 _fetch 上加缓存后，
+        # 其 FIXTURE 必须显式关缓存（TTL=0）才能观察「每次存储读」的限频语义，
+        # 一并纳入门禁防回归。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/kernel/test_issue3740_repo_bot_denoise.py \
             tests/mgmt/test_issue3740_bot_cred_backfill.py \
             tests/kernel/test_issue_3897_repobot_fallback_log.py -v
-      - name: Gateway hardening + LLM gateway exempt tests (issues
+
+      - name: Gateway hardening + LLM gateway exempt tests (issues #3847, #4181, #7420)
+        # Issue #3847 QA 审查修复（Required）：本用例此前未接入 linux-backend 门禁
+        # （先例 #1613/#2133/#2245/#3167/#3490/#3699/#3758/#3771）。
+        # 用例覆盖 compose include 挂载、upstream peer 数量、每个反代 location 的
+        # Connection 重设、deploy-drain.sh 的 fail-closed 与失败率门禁失败语义；
+        # 其中 keepalive 复用 / Upgrade 映射 / 502 重试是**真实 nginx 行为断言**，
+        # 缺 nginx 时这些用例会 skip（门禁等于失效），故此处显式安装 nginx。
+        # Issue #4181 QA 复审（工作流审查·可靠交付 Required）：网关防护契约
+        # （map 规则、444 直拦、per-IP 限流、fail2ban 模板、alloy 计数与告警）
+        # 此前未接入任何 CI job，四份模板一致性只能靠人工 pytest；与本 step
+        # 同装 nginx，live 用例（444 只落 scanner.log、429 触发、业务路径透传）
+        # 在此可真实执行，文本契约用例跨平台恒绿。
+        # Issue #7420 QA 审查（设备域 REQ-D15 🔴 告警）：新增用例
+        # tests/deploy/test_issue_7420_llm_gw_exempt.py 此前未注册进任何 CI 步骤
+        # （该 workflow 只跑显式列举的用例集，无全量 pytest 兜底；先例
+        # #1613/#2133/#2245/#3167/#3490/#3699/#3758/#3771/#3848 均由 QA 要求补齐）。
+        # 用例按 map 语义（书写顺序首条命中 + default 兜底）对四进程 conf 的限速
+        # 豁免求值，并校验豁免前缀集合与 location 前缀集合一致；豁免正则退回
+        # `~^/llm-gw-r?/` 会让 /llm-gw 主前缀重新落 20r/s per-IP 限速（沙箱模型探测 +
+        # 流式对话同源 IP 即 429、长流被掐），只能靠人工 pytest 发现。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
@@ -364,7 +594,14 @@ jobs:
           python -m pytest tests/contracts/test_issue_3847_gateway_graceful.py \
             tests/contracts/test_issue_4181_gateway_protection.py \
             tests/deploy/test_issue_7420_llm_gw_exempt.py -v
-      - name: Branch guard runtime resolution tests (issue
+
+      - name: Branch guard runtime resolution tests (issue #3579)
+        # Issue #3579 QA 复审（工作流审查·变更验证 Required）：pre-push 守卫钩子的
+        # 运行时解释器/模块解析用例此前未接入 CI 门禁（先例 #1613/#1982/#2133/#2245
+        # 均由 QA 要求补齐），模板改动红/绿只能靠提交者自证。接入 branch_guard 全量
+        # 回归（fail-open/fail-closed 边界、部署态优先加载、存量模板升级）。
+        # 注：test_issue_993 的两个 linked-push 用例在基线上即失败（与 #3579 无关，
+        # 历史问题另行跟踪），显式 deselect 保持门禁可绿，其余用例全部进门禁。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
@@ -380,26 +617,47 @@ jobs:
             tests/runtime/test_issue_993_branch_guard.py -v \
             --deselect tests/runtime/test_issue_993_branch_guard.py::test_agent_linked_push_path_uses_guard \
             --deselect tests/runtime/test_issue_993_branch_guard.py::test_direct_linked_push_path_uses_guard
-      - name: Engine backend capability + claim gate + failover regression tests (issue
+      - name: Engine backend capability + claim gate + failover regression tests (issue #3928)
+        # Issue #3928 QA 复审修复（Required R5）：新增 5 个 test_issue_3928_*.py 与改写后的
+        # test_claim_executor_guard.py 此前未接入 linux-backend 门禁（先例 #2133/#2245/
+        # #3167/#3490/#3699/#3758/#3771/#3848 均由 QA 要求补齐）。缺 CLI 准入、degraded
+        # 冷却/半开、派发-认领同尺、重派熔断与跨引擎告警的实现漂移只能靠人工 pytest 发现。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_3928_*.py tests/runtime/test_claim_executor_guard.py -v
       - name: "Skill sync distributed-lock contract tests (issue #3742)"
+        # Issue #3742 QA 审查修复（Required）：新增用例 test_issue_3742_lock_contract.py
+        # 此前未接入 linux-backend 门禁（先例 #1613/#2133/#2245/#3167/#3490/#3699 均由
+        # QA 要求补齐）。契约用例覆盖 acquired 消费 / strict 模式 / TTL 单点派生 /
+        # 续期失败中止 OBS，并回归受影响的 skill sync 调度幂等用例。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_issue_3742_lock_contract.py -v
           python -m pytest tests/runtime/test_skill_sync_scheduler_idempotent.py -v
-      - name: Migration registry uniqueness gate tests (issue
+      - name: Migration registry uniqueness gate tests (issue #3846)
+        # Issue #3846：register_migration 注册表同一 version 重复登记即失败，
+        # 撞号迁移必须带 post_check 才能进 reconcile（无 post_check 仅 ERROR 永久跳过）。
+        # 注册表唯一性门禁此前只有 AST 静态守卫（test_migration_track_guard），
+        # 看不见 **dict 展开登记的域迁移；本步补运行时注册表唯一性 + 探针自证，
+        # 先例同 #3771/#3758/#3699。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/api/test_issue_3846_cloud_sandboxes_migration.py -v
-      - name: Domain-aware mgmt ORM session routing tests (issue
+      - name: Domain-aware mgmt ORM session routing tests (issue #3732)
+        # Issue #3732 QA 审查修复（Required）：新增用例 test_issue_3732_domain_session.py
+        # 此前未接入 linux-backend 门禁（先例 #1613/#1982/#2133/#2245/#3167/#3490 均由 QA
+        # 要求补齐）。域感知 engine/session 工厂、strict 失败通道、启动域表归属自检都是
+        # 结构性改动，实现漂移时无门禁会静默通过——此前只能靠人工 pytest。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/kernel/test_issue_3732_domain_session.py -v
 
       - name: "Scene category slug gate + alias/aggregation regression tests (issue #3796)"
+        # Issue #3796：分类收敛（#3202/#3648）后 scenes/*/scene.json 旧 slug 由
+        # kernel LEGACY_CATEGORY_ALIASES 过渡；「字典无此 slug 且无别名」的新坏 slug
+        # 由 CI 门禁（脚本）+ 回归用例拦截（先例 #2133/#2245/#3490：未接门禁只能
+        # 靠人工 pytest）。scenes/ 缺失时脚本降级退出 0（grape-skills 下发目录）。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
@@ -409,24 +667,43 @@ jobs:
             tests/scripts/test_check_category_slugs.py \
             tests/api/test_issue_3796_category_slug_startup.py \
             tests/mgmt/test_issue_3796_scene_category_backfill.py -v
+
       - name: "Event guard TTL purge + event_seq/status index regressions (issue #3794)"
+        # Issue #3794 QA 审查修复（Required）：新增用例 test_issue_3794_guard_purge.py
+        # （分批清理 / §33 复核 / 1205+1213 重试 / keyset 头阻塞）与组合索引注册式迁移
+        # 用例 test_issue_3794_event_seq_status_index.py 此前未接入 linux-backend 门禁
+        # （先例 #2133/#2245/#3167/#3490/#3699/#3758 均由 QA 要求补齐）；本 job 逐文件
+        # 列举、无全量 pytest 兜底，守卫自愈与索引落点回退只能靠人工发现。
+        # migration_track_guard 一并跑：本次新增「老轨索引 DDL 冻结」守卫。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_issue_3794_guard_purge.py \
             tests/api/test_issue_3794_event_seq_status_index.py \
             tests/api/test_migration_track_guard.py -v
-      - name: Env_extra plaintext heal + write-side regression tests (issue
+      - name: Env_extra plaintext heal + write-side regression tests (issue #3770)
+        # Issue #3770 QA 审查修复（Required）：新增用例 test_issue_3770_env_extra_plaintext.py
+        # 此前未接入 linux-backend 门禁（先例 #1790/#3699/#3758 均要求同 PR 补 step），
+        # 明文行自愈/写入侧收口/迁移失败保留策略回退只能靠人工 pytest，CI 绿≠用例执行。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_3770_env_extra_plaintext.py -v
 
       - name: "Env_extra periodic re-encrypt sweep regression tests (issue #4444)"
+        # PR #2302 QA 复审 Required（同 #3770 先例）：新增用例
+        # test_issue_4444_env_extra_cycle.py 此前未接入本门禁，本 job 逐文件列举、无全量
+        # pytest 兜底——周期 sweep 的原值 CAS（并发轮换不被旧快照覆盖）、失败行 id 可定位、
+        # 存量 Gauge、行级告警节流回退只能靠人工 pytest，CI 绿≠用例执行。
+        # 上一 step 的 #3770 套件路径随 tests 按域分目录（dfcb3f80a）同步修正。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_4444_env_extra_cycle.py -v
 
       - name: "Sweeper own-DSN dialect layer + restart grace window regressions (issue #4303)"
+        # Issue #4303：三库拓扑下 per-seq 回收的游标方言层回归（裸 pymysql 游标绕过
+        # ?→%s 翻译 → TypeError → 整段回落 bulk 一刀切判 failed）+ 重启恢复窗口护栏 +
+        # per-seq 逐条降级。本 job 逐文件列举、无全量 pytest 兜底（先例 #2133/#2245/
+        # #3490/#3699/#3758/#3794 均由 QA 要求补齐），未接线的用例 CI 永不执行。
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_4303_sweep_own_dsn.py -v

@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
+# phase-2-tech-research.sh — 技术调研
+# 对 Phase 1 提取的每条命令做 CLI→SDK→API 三级降级验证
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 source "$SCRIPT_DIR/lib/utils.sh"
 source "$SCRIPT_DIR/lib/chain-verify.sh"
 
+# Discover available hcloud CLI services dynamically
 source "$SCRIPT_DIR/lib/config.sh"
-discover_hcloud_services >/dev/null
+discover_hcloud_services >/dev/null  # populate cache
 SERVICES_CLI_JSON=$(get_cli_services_as_json)
 export SERVICES_CLI_JSON
 
@@ -25,6 +28,7 @@ run_phase2() {
   local start_ts; start_ts=$(date +%s)
   local p1_file; p1_file=$(phase_file "$skill_dir" 1)
 
+  # Read commands from Phase 1
   local cmds_json
   local cmds_py_tmp; cmds_py_tmp=$(mktemp)
   cat > "$cmds_py_tmp" << 'PYEOF'
@@ -36,9 +40,11 @@ PYEOF
   cmds_json=$(python3 "$cmds_py_tmp" "$p1_file")
   rm -f "$cmds_py_tmp"
 
+  # Write commands JSON to temp file
   local cmds_tmp; cmds_tmp=$(mktemp)
   echo "$cmds_json" > "$cmds_tmp"
 
+  # Write Python research script to temp file (avoids all heredoc quoting issues)
   local py_tmp; py_tmp=$(mktemp)
   cat > "$py_tmp" << 'PYRESEARCH'
 import json, subprocess, os, sys
@@ -47,6 +53,8 @@ cmds_f = sys.argv[1]
 cmds = json.load(open(cmds_f))
 results = []
 
+# #62-004: 纯本地工具检测 — 所有命令均不涉及 hcloud/云 API 时,
+# CLI→SDK→API 三级研究无意义, 直接标记 not_applicable, 不走研究流程。
 _cmd_texts = [c.get('command', '') or '' for c in cmds]
 _any_hcloud = any(t.strip().startswith('hcloud ') for t in _cmd_texts)
 _any_sdk = any(('huaweicloudsdk' in t) or ('client.' in t) for t in _cmd_texts)
@@ -92,14 +100,17 @@ for cmd in cmds:
         'risk_level': 'medium'
     }
 
+    # CLI check: try a simple help command
     hcloud_cmd = None
     desc_lower = desc.lower()
     cmd_lower = cmd_raw.lower()
     search_text = desc_lower + ' ' + cmd_lower
+    # BSS is NOT supported by hcloud CLI — skip CLI check for BSS
     bss_only = any(kw in search_text for kw in ['bss', 'coupon', 'voucher', 'stored_value', 'card', 'order_coupon', '\u4ee3\u91d1\u5238', '\u4f18\u60e0\u5238', '\u50a8\u503c\u5361'])
     if bss_only:
         entry['cli'] = {'available': False, 'command': None, 'reason': 'BSS not supported by hcloud CLI'}
     else:
+        # Load services dynamically from env (set by config.sh discovery)
         import json as _json
         cli_services = _json.loads(os.environ.get('SERVICES_CLI_JSON', '[]'))
         for svc in cli_services:
@@ -134,7 +145,10 @@ for cmd in cmds:
         else:
             entry['cli'] = {'available': False, 'command': None, 'reason': '无法从描述推断 hcloud 服务名'}
 
+    # If CLI not available, try SDK
     if not entry['cli']['available']:
+        # Extended SDK service map (service_name -> SDK package, Client class)
+        # Loaded from env or use comprehensive default
         import json as _json2
         _sdk_map_env = os.environ.get('SERVICES_SDK_MAP_JSON', '{"bss":"BssClient","ecs":"EcsClient","vpc":"VpcClient","evs":"EvsClient","eip":"EipClient","iam":"IamClient","rds":"RdsClient","dns":"DnsClient","obs":"ObsClient","nat":"NatClient","cdn":"CdnClient","cce":"CceClient","ces":"CesClient","dcs":"DcsClient","dds":"DdsClient","mrs":"MrsClient","dli":"DliClient","rfs":"RfsClient","apig":"ApigClient","functiongraph":"FunctionGraphClient","smn":"SmnClient"}')
         _sdk_map = _json2.loads(_sdk_map_env)
@@ -157,6 +171,7 @@ for cmd in cmds:
                     entry['risk_level'] = 'low'
                     sdk_avail += 1
 
+                    # Try to find _http_info for API path
                     try:
                         find_result = subprocess.run(
                             ['python3', '-c', f'''

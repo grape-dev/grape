@@ -427,7 +427,7 @@ class TestCompletionMismatch:
         assert "no_delivery" in p["mismatch_reasons"]
 
     def test_docs_and_dev_paths_are_not_delivery_evidence(self):
-        for artifact in ("docs/" "issue-4902/spec.md", "dev/foo"):
+        for artifact in ("docs/issue-4902/spec.md", "dev/foo"):
             p = ps.enrich_pipeline_business_status(
                 _pipeline([_coding_seg(artifacts=[artifact])]),
                 stage="coding", task_status="processing")

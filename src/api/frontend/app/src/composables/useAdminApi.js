@@ -1,3 +1,7 @@
+// Shared admin HTTP plumbing.
+//
+// 抽取自 AdminGlobalWorkersTabs.vue：token 读取、401 刷新重试、错误文案归一。
+// 调用路径与参数保持原样（`/api/admin` + path），只把重复实现收敛到一处。
 
 export const ADMIN_TOKEN_KEY = 'grape_admin_token'
 
@@ -5,6 +9,9 @@ export function adminToken() {
   return globalThis.localStorage.getItem(ADMIN_TOKEN_KEY) || ''
 }
 
+// 单一 refresh 入口：主动续期（AdminView 定时器）与 401 兜底（本文件的 api()）
+// 都只调这里，避免同一条 refresh 逻辑存在两条链、失败文案各说各话。
+// 成功返回新 token 并落 localStorage；失败返回 ''（调用方决定是否跳登录）。
 export async function refreshAdminToken() {
   try {
     const rr = await fetch('/api/admin/refresh', {
@@ -18,6 +25,7 @@ export async function refreshAdminToken() {
       return rd.token
     }
   } catch (e) {
+    // 网络/解析失败都当「刷新失败」，由调用方走 401 兜底或忽略。
   }
   return ''
 }
@@ -53,6 +61,7 @@ export function humanizeAdminError(raw, tr) {
   const s = String(raw || '').trim()
   const low = s.toLowerCase()
   if (!s) return tr('request_failed')
+  // Provider/平台凭据本身的问题优先（"Invalid API key" 可能来自 401 响应体）。
   if (low.includes('invalid api key') || low.includes('invalid token')) return tr('err_api_key')
   if (
     low.includes('403') ||
@@ -73,10 +82,12 @@ export function humanizeAdminError(raw, tr) {
   if (low.includes('scan failed') || low.includes('scan_failed')) return tr('err_scan')
   if (low.includes('too many connections') || low.includes('1040')) return tr('err_db_busy')
   if (low.includes('timeout') || low.includes('timed out')) return tr('err_timeout')
+  // 不允许把 502: {'code': ...} 这样的原始 JSON 直接丢给用户
   if (/^\d{3}\s*:/.test(s) || /^\{.*\}$/.test(s) || /^[45]\d{2}\b/.test(s)) return tr('err_generic')
   return s
 }
 
+// 就地红字错误（DevBox 等表单）：{ text, url }，url 来自 detail.console_url。
 export function apiErrorPayload(err, fallback) {
   return {
     text: (err && err.message) || fallback,
@@ -98,6 +109,7 @@ export function createAdminApi(tr) {
     })
     const data = await res.json().catch(() => ({}))
     if (res.status === 401 && !opts._refreshed) {
+      // 只续一次：refresh 成功才重放原请求，失败则按「管理台会话过期」收口。
       const token = await refreshAdminToken()
       if (token) return api(path, { ...opts, _refreshed: true })
       const e = new Error(tr('err_session_expired'))
@@ -123,6 +135,7 @@ export function createAdminApi(tr) {
   return { api, humanizeErrorText }
 }
 
+// Global Workers 的只读/写入口集中在这里，路径与参数与抽取前逐字一致。
 export function globalWorkersEndpoints(api) {
   return {
     list: () => api('/global-workers'),

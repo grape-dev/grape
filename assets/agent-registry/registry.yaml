@@ -1,3 +1,9 @@
+# Grape Agent Registry — single source of truth for the five working-agent duties
+# Read by prompt_builder when assembling the "Agent Directory" section;
+# edit this file to change wording — no code change needed.
+# `duty_en`/`seek_en`/`routing_rule_en` take precedence over the Chinese fields
+# when present (platform built-in templates are English-first since 2026-12).
+# The chain field is display-only; reachability is computed live from scene nodes.
 version: 2
 agents:
   vod:

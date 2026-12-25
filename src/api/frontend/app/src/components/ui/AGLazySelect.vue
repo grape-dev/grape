@@ -1,4 +1,11 @@
+<!--
+  懒加载下拉选择器：触发器默认可见，点击后才请求选项。
 
+  与 AGSelect 的区别：选项来源可能是远端 VCS API（组织仓库分支），
+  不能在页面加载时预取所有仓库的分支列表。这里把「打开」事件抛给父组件，
+  父组件在 `@open` 里按需加载；菜单用 Teleport + fixed 定位，避免被
+  overflow 容器裁切。
+-->
 <template>
   <span class="ag-lazy-select">
     <button
@@ -80,6 +87,8 @@ const btn = ref(null)
 const menu = ref(null)
 const menuStyle = ref({ top: '0px', left: '0px' })
 const pid = `aglazy-${Math.random().toString(36).slice(2, 9)}`
+// 与 .ag-lazy-select__menu 的 max-width / max-height（CSS 240px）保持一致，
+// 仅用于首帧定位；选项加载完成后菜单高度由内容决定。
 const MENU_W = 220
 const MENU_H_GUESS = 240
 

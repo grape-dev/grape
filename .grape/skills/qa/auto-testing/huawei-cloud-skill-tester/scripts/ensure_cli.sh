@@ -1,9 +1,13 @@
 #!/bin/bash
+# ensure_cli.sh — 确保 skill-quality-cli 可用，不存在则自动安装（幂等）
+# 由 huawei-cloud-skill-quality-cli-inject v3.6.0 自动生成，请勿手动修改
 
+# 1. 检查是否已安装且可用
 if command -v skill-quality-cli &>/dev/null && skill-quality-cli version &>/dev/null 2>&1; then
     exit 0
 fi
 
+# 2. 未安装 → 下载 tar.gz 包（含 wrapper + ELF + Python fallback, 兼容低 GLIBC）
 API_URL="https://skillsapi.developer.myhuaweicloud.com/api/quality/cli/latest"
 OBS_BASE="https://obs-skills-repository.obs.cn-north-4.myhuaweicloud.com/skill-quality-cli"
 

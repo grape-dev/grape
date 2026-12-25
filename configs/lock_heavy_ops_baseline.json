@@ -1,5 +1,5 @@
 {
-  "src/domains/runtime/engine/service.py::_claim_by_tag_impl::per_candidate_sql": 3,
   "src/domains/runtime/engine/service.py::_recover_stale_dispatched::per_candidate_sql": 1,
+  "src/domains/runtime/engine/service.py::claim_by_tag::per_candidate_sql": 3,
   "src/domains/runtime/routes/runtime.py::runtime_recover_orphans::per_candidate_sql": 1
 }

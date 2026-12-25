@@ -1,20 +1,4 @@
 from src.kernel.id_gen import uuid7_str
-"""缺插件协商（D1-a，Issue #1090 / 插件市场 C2）。
-
-职责（Spec In Scope）：
-- Agent 检测到任务所需插件不在能力清单中 → 生成结构化「缺插件报告」
-  （missing_plugin_report）；
-- 由报告构造「建议安装项」（plugin_install_request），对齐 B3（#1086）
-  统一插件卡片/确认单字段契约：name(@owner/name)/version/namespace/
-  credentials_required/reason/source_task；
-- 提交补装请求：契约对接市场服务端（src.api.plugin_market
-  .create_plugin_install_request，B3/B1 合入后生效）；未合入或提交失败 →
-  降级为 comment 通道（Agent 回帖协商，用户确认后走补装），不抛异常、
-  不阻塞任务核心链路（降级先行）。
-
-协商触发（Spec 决策）：Agent 主动报告（模型判断，依据 Prompt 注入的能力
-清单与任务需求比对），覆盖面广于硬编码能力探测。
-"""
 import json
 import logging
 from datetime import datetime, timedelta, timezone

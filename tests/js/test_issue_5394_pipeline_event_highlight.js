@@ -1,3 +1,8 @@
+/*
+ * Issue #5394：流水线阶段跳事件历史——seq 定位 / 返回入口 / 灰节点拦截（源码级断言）
+ *
+ * 运行：node tests/js/test_issue_5394_pipeline_event_highlight.js
+ */
 'use strict';
 
 const assert = require('node:assert');

@@ -70,5 +70,5 @@ class TestScenarioCoverageAutoInherited:
         import inspect
         from src.domains.runtime.im.feishu_async import FeishuAsync
         source = inspect.getsource(FeishuAsync.sync_repo_feishu_mapping)
-        assert "get_repo_bot_token" in source
-        assert "detect_and_mark_repo_token_expired" in source or "send_card_to_chat" in source
+        assert "get_github_token" in source or "get_repo_token_with_refresh" in source
+        assert "detect_and_mark_expired" in source or "send_card_to_chat" in source

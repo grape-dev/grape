@@ -97,29 +97,19 @@ class TestHelperInterpreterSelection:
         assert proc.stdout.strip() == explicit
 
 
-def _extract_f811_function() -> str:
+def _extract_segment(begin: str, end: str) -> str:
     text = _CHECK_ALL.read_text(encoding="utf-8")
-    start = text.index("_gr_f811_classify() {")
-    depth = 0
-    started = False
-    for j in range(start, len(text)):
-        ch = text[j]
-        if ch == "{":
-            depth += 1
-            started = True
-        elif ch == "}":
-            depth -= 1
-            if started and depth == 0:
-                return text[start:j + 1]
-    raise ValueError("_gr_f811_classify function not closed")
-
-
-_F811_SNIPPET = _extract_f811_function()
+    i = text.index(begin)
+    j = text.index(end) + len(end)
+    return text[i:j]
 
 
 def _run_bash(script: str) -> subprocess.CompletedProcess:
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                           env={**os.environ, "SEG": _F811_SNIPPET}, timeout=60)
+
+
+_F811_SNIPPET = _extract_segment("# >>> f811-classify:begin", "# <<< f811-classify:end")
 
 
 class TestF811ExitCodeClassification:

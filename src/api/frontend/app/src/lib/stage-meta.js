@@ -1,3 +1,7 @@
+// Shared pipeline stage metadata (Issue #5415).
+// Single source of truth for stage order, colors, display names and node status
+// semantics so EventView / Pipeline / AgentView do not drift apart (and stays
+// aligned with #5394 / PR #2877 which previously kept a private copy).
 
 export const STAGE_ORDER = ['vod', 'issue', 'coding', 'qa', 'sre']
 
@@ -82,6 +86,9 @@ export function stageLabel(stage, translate) {
   return STAGE_LABELS[id] || id
 }
 
+// statuses[i] follows the backend node status codes (0 pending, 1 running,
+// 2 done, 3 failed, 4 cancelled, 5 skipped, 6 failed but passed), same source
+// as Pipeline.nodeStatus.
 export function nodeStatusKind(statuses, index) {
   const status = (statuses || [])[index] || 0
   return STATUS_KIND[status] || 'dim'

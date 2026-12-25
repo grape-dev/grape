@@ -1848,14 +1848,6 @@ def _no_repo_card() -> Card:
         actions=(Action(id="repo", label="📁 选择仓库"), Action(id="help", label="❓ 帮助")),
     )
 
-"""异步飞书消息处理 — 支持 BotContext 隔离的多Bot消息分发
-
-核心改造:
-  - process_chat_async: 接收 (BotContext, parsed) 替代全局函数调用
-  - 所有飞书API调用通过 ctx + egress 实例方法，按Bot身份隔离
-  - 纯逻辑（bind/clean 意图、repo 解析、用户归属）内联本模块，无同步 HTTP；
-    IO 型命令（/bind、/refresh 的群成员↔协作者映射同步）走 await egress 异步方法。
-"""
 
 if TYPE_CHECKING:
     from src.domains.runtime.im.feishu_async import BotContext, FeishuAsync

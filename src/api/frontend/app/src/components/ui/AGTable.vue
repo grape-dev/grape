@@ -26,7 +26,7 @@
 
 <script setup>
 defineProps({
-  columns: { type: Array, required: true },
+  columns: { type: Array, required: true }, // [{ key, title, width? }]
   rows: { type: Array, default: () => [] },
   emptyText: { type: String, default: '—' },
 })

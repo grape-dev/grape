@@ -100,7 +100,7 @@ class TestStaticContract:
     def test_installer_installs_watchdog_after_worker_health(self):
         ins = _read(INSTALLER)
         enable_at = ins.index("systemctl enable --now $units")
-        health_at = ins.index("health_path() {", enable_at)
+        health_at = ins.index("# ── 5. 健康核对")
         call_at = ins.index("install_worker_watchdog", health_at)
         assert enable_at < health_at < call_at, "看门狗安装不能早于 worker enable/健康核对"
 

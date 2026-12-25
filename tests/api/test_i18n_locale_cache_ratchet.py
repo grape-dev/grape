@@ -9,64 +9,7 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-# 2026-12-23（复审）：locales/{zh,en}/admin.json 新增 system_llm.*（64 键
-# ×2 语言）与 error.FORBIDDEN，语言包指纹变化，四页 cacheVer 同步抬档。
-# 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧 runtimes 词条与 PR 侧 events 词条并集，四页 cacheVer 再抬一档（index 277→278 / admin 20261224-3→-4 / register,forgot 230→231），重算指纹。
-# 2026-12-24（同步 dev 65786e0183）：dev 侧语言包改动与本次 admin 词条并集成一棵树，
-# 四页 cacheVer 再抬一档（index 283→284 / admin -9→-10 / register,forgot 236→237），重算指纹。
 LOCALE_FINGERPRINT = '7d1ca35762d89d98'
-# 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
-# 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
-# skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
-# 2026-12-08：#5486 followup 同款抬档（162→163 / 20261208-6→-7 / 124→125×2）。
-# 2026-12-11：#3467 组织升级轮询到期文案 detail.upgrade_pending 入库（179 / 20261211-1 / 139×2）。
-# 2026-12-10：devbox 卡退役 llm_missing_short 词条（zh/en 各删一键）——删除型变更，
-# 旧缓存里多出的 key 不再被引用，cacheVer 取 dev 侧 12-11 抬档值即可。
-# 2026-12-17：#7105 events 词条（fail_*_hint / btn_contact_human）改动入库，四页同步抬档。
-# 2026-12-19：需求列表分页改用 TinyVUE 外观（tasks.pager.* 词条），四页同步抬档。
-# 2026-12-19：知识列表分页器新增 knowledge.pagination_total 词条，四页同步抬档。
-# 2026-12-19：知识概览去掉未关联统计卡，删除 knowledge.stats_unlinked 词条，四页同步抬档。
-# 2026-12-19：Loop 卡片环形图新增 skills.ring_* 词条，四页同步抬档。
-# 2026-12-20：事件工具栏搜索占位与按钮文案改为「检索事件…」「查找」，四页同步抬档。
-# 2026-12-20：能效首卡拆出「净流入」与「头条：」词条，四页同步抬档。
-# 2026-12-20：精选 Loop 新增换一换词条、仓库在用补量词「个」，四页同步抬档。
-# 2026-12-20：技能市场卡片新增「个 Loop / 仓库在用」计数词条，「全部 Agent」「查找技能」文案对齐原型，四页同步抬档。
-# 2026-12-20：技能市场分页器改为 TinyVUE 外观，新增 skills.pager_* 词条，四页同步抬档。
-# 2026-12-20：Loop 详情返回按钮文案改为「返回」，四页同步抬档。
-# 2026-12-20：插件市场分页器改为 TinyVUE 外观，新增 plugins.pager_* 词条，四页同步抬档。
-# 2026-12-20：插件详情返回按钮文案改为「返回」，四页同步抬档。
-# 2026-12-20：运行时引擎列表新增分页器词条（runtimes.pager.*），四页同步抬档。
-# 2026-12-20：复制 Loop 按钮文案改为「复制Loop」/「Copy Loop」，详情面包屑新增 loop_detail，四页同步抬档。
-# 2026-12-20：Loop 环图三阶段英文文案改为 Planner / Generactor / Validator，四页同步抬档。
-# 2026-12-20：Loop 卡片环心类别词新增 ring_center_ops（按领域显示 研发/运营），四页同步抬档。
-# 2026-12-21：工作台文案统一把「场景」改称「Loop」，四页同步抬档。
-# 2026-12-22：工作台页面级空态新增空态/搜索无结果文案，四页同步抬档。
-# 2026-12-22：知识页新增按钮文案前加 +，四页同步抬档。
-# 2026-12-22：对话页助手名称新增 workbench.assistant 词条，四页同步抬档。
-# 2026-12-23：Loop 阶段文案去掉「需求」前缀（理解/实施/验证），四页同步抬档。
-# 2026-12-23 轮1219-2 第3次吸收：dev 10ae4865ce（Loop 卡片/表格视图）合入后与
-# 本轮 1219-2 词条并集成一棵树（双侧独立抬档，并集再抬一档），重算指纹。
-# 2026-12-24（同步 dev e260c6bee3 基线）：dev 侧 269/…-3/222 与 PR 侧 271/…-7/224 的
-# 语言包并集成一棵树（双侧独立抬档 → 并集再抬一档）：index 271→272 / admin -7→-8 /
-# register,forgot 224→225，并重算 LOCALE_FINGERPRINT。
-# 2026-12-23：本轮 admin 全局 Worker 合入后 locales 相对 dev 2306b9b468 变化，
-# 四页 cacheVer 均相对 dev 侧抬一档（index 269→270 / admin -5→-6 / register,forgot 222→223）。
-# 2026-12-24（D1 全量迁移）：adminGlobalWorkersText.js 的 459 条 zh/en 文案迁进
-# locales/{zh,en}/admin.json 的 admin.global_workers.*，并顺带修掉 organizations.json
-# add_member 的两处重复键（删除被后写覆盖的死词条，语义不变）——语言包指纹变化，
-# 四页 cacheVer 同步抬档：index 272→273 / admin 20261223-8→-9 / register,forgot 225→226。
-# 2026-12-24（补齐未迁移词条）：dashboard/pipeline 补 4 个漏登记 key，四页再抬一档
-# （index 273→274 / admin -9→-10 / register,forgot 226→227），重算指纹。
-# 2026-12-24：管理台 system_llm/global_workers 面板残留硬编码文案迁入语言包，四页再抬一档
-# （index 274→275 / admin -10→-11 / register,forgot 227→228），重算指纹。
-# 2026-12-24：英文项目卡片无托管权限文案缩短，四页再抬一档
-# （index 280→281 / admin -6→-7 / register,forgot 233→234），重算指纹。
-# 2026-12-24：英文模板分类改为简洁筛选名并补「云原生开发 / IaC 开发」词条，
-# 四页再抬一档（index 281→282 / admin -7→-8 / register,forgot 234→235），重算指纹。
-# 2026-12-24（rebase dev-cdd-protal 到 dev 并集）：语言包内容与父提交合并后变化，四页 cacheVer 再抬一档
-# （index 282→283 / admin 20261224-8→-9 / register,forgot 235→236），指纹不变。
-# 2026-12-25：管理台 401/403 语义分离，admin.json 修正 auth_expired_hint 文案，四页再抬一档
-# （index 285→286 / admin 20261224-11→-12 / register,forgot 238→239），重算指纹。
 CACHE_VER = {
     'index.html': ('286', '53'),
     'admin.html': ('20261224-12', '20261114-23'),

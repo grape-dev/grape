@@ -1,11 +1,29 @@
+/*
+ * Issue #258: 定时任务详情页执行历史添加实时日志 — 前端测试
+ * Issue #261: 适配 _apRenderLogBtn 新签名（agent_task_id 单数优先 + agent_task_ids 回退 + inline 参数）
+ *
+ * 运行：node tests/js/test_issue_258_exec_log.js
+ *
+ * 验证点（老任务 issue_number 关联路径 — agent_task_ids 回退）：
+ *   1. agent_task_id 为空 + agent_task_ids 为空时显示 "—"（detail）/ 空（inline）
+ *   2. agent_task_id 为空 + agent_task_ids 非空时显示"查看日志"按钮（回退到 agent_task_ids[0]）
+ *   3. running/dispatched/pending/retrying 状态按钮文案含"执行中"
+ *   4. success/failed 状态按钮文案为"查看日志"
+ *   5. 按钮 onclick 调用 _apOpenTaskLog(agentTaskId, execId)
+ *   6. _apOpenTaskLog 调用 openTaskLog(agentTaskId, title)
+ *   7. 多个 agent_task_ids 时取第一个
+ *   8. agent_task_id HTML 转义
+ */
 
 const assert = require('assert');
 
+// ── 模拟 _esc（与 autopilot.js 一致）──
 function _esc(s) {
   s = String(s || '');
   return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
+// ── 提取 _apRenderLogBtn 逻辑（与 autopilot.js 一致）──
 function _apRenderLogBtn(execId, agentTaskId, agentTaskIds, status, inline) {
   var tid = agentTaskId || (agentTaskIds && agentTaskIds.length > 0 ? agentTaskIds[0] : '');
   if (!tid) return inline ? '' : '<span style="color:var(--t3)">—</span>';
@@ -15,6 +33,7 @@ function _apRenderLogBtn(execId, agentTaskId, agentTaskIds, status, inline) {
   return '<a href="javascript:void(0)" onclick="' + stopProp + '_apOpenTaskLog(\'' + _esc(tid) + '\',' + execId + ')" style="cursor:pointer;color:var(--a);text-decoration:underline;white-space:nowrap;font-size:12px;flex-shrink:0">' + label + '</a>';
 }
 
+// ── 提取 _apOpenTaskLog 逻辑（与 autopilot.js 一致）──
 var _lastOpenCall = null;
 function openTaskLog(taskId, title) {
   _lastOpenCall = { taskId: taskId, title: title };
@@ -25,6 +44,7 @@ function _apOpenTaskLog(agentTaskId, execId) {
   }
 }
 
+// ── 测试 ──
 
 function testEmptyBoth() {
   var html = _apRenderLogBtn(1, '', [], 'success', false);
@@ -123,6 +143,7 @@ function testInlineHasStopPropagation() {
   console.log('  PASS: inline button has stopPropagation, detail does not');
 }
 
+// ── 运行所有测试 ──
 console.log('Issue #258/#261: Autopilot Exec Log Button Tests\n');
 
 let passed = 0, failed = 0;

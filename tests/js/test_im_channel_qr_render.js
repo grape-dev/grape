@@ -1,3 +1,15 @@
+/**
+ * IM 渠道扫码路径回归锁（2026-11-18）
+ *
+ * 背景：cc117a17b（六渠道版）把扫码两个入口写坏且无人发现：
+ *   1. 飞书按钮调 `G.startFeishuOnboard(...)`，但该函数只是 ChatView 的 <script setup>
+ *      局部函数，从没挂到 window → 点击即 TypeError，弹窗根本不出现；
+ *   2. 微信读 `res.id`，后端返回的却是 `login_id` → 轮询立即 return，状态永远不动；
+ *      同时把 `qrcode_img_content`（一个扫码页 **链接**）直接塞 `<img src>` → 破图；
+ *   3. 六渠道新增的整段 CSS 被追加在 `</style>` 之后 → 全部样式失效（二维码框/引导列表
+ *      都是裸排版）。
+ * 本测试锁住：字段名、QRCode 渲染方式、飞书弹窗自持、以及 CSS 必须在 <style> 块内。
+ */
 'use strict';
 
 const test = require('node:test');

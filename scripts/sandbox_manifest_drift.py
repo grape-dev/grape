@@ -24,10 +24,7 @@ _FROZEN_PRIORITY: dict[str, int] = {
 }
 
 _SCATTER_WHITELIST: dict[str, dict[str, int]] = {
-    "src/domains/mgmt/admin/global_workers_workers.py": {"platform_eq": 1},
-    "src/domains/mgmt/admin/sandbox_providers.py": {"platform_eq": 1},
-    "src/domains/mgmt/public/__init__.py": {"platform_eq": 1},
-    "src/domains/mgmt/routes/settings.py": {"capability_hasattr": 1, "platform_eq": 4},
+    "src/domains/mgmt/routes/settings.py": {"capability_hasattr": 1},
     "src/domains/runtime/engine/cloud_worker.py": {"capability_hasattr": 2},
 }
 

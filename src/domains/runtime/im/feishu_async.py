@@ -1738,16 +1738,3 @@ class BotManager:
             "lease": lease_status,
         }
 
-"""纯异步飞书多Bot连接管理器 — 支持100+Bot单进程隔离运行
-
-架构:
-  BotContext  — 单Bot完整隔离上下文（token缓存/并发槽/指标/WS连接）
-  FeishuAsync — aiohttp 飞书API客户端（token/消息发送/WS端点获取）
-
-注：旧 `BotManager`（编排启动/停止/健康检查/热加载 + 自建 WS 帧泵）已于 2026-11-10
-（A2 M1/M2）下线；收发出站改由新引擎 FeishuChannel + Replier 承担，本模块只保留
-BotContext / FeishuAsync 两件基础设施。
-
-传输层使用 aiohttp + websockets 直连飞书 Connections OpenAPI；
-WS 协议帧解析复用 lark-oapi 的 protobuf 定义（Frame / FrameType / MessageType）。
-"""

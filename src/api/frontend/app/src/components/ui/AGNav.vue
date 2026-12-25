@@ -5,6 +5,7 @@
 </template>
 
 <style scoped>
+/* top nav bar on liquid glass */
 .a-nav {
   display: flex;
   align-items: center;
@@ -20,6 +21,7 @@
 </style>
 
 <style>
+/* nav link item (unscoped so router-link can be used directly inside) */
 .a-nav a {
   color: var(--c-text-2);
   text-decoration: none;

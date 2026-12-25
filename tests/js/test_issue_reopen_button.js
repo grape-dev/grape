@@ -1,3 +1,15 @@
+/*
+ * 「已完成需求 → 回到处理中」入口守卫（2026-11-20 主人需求，零依赖源码断言）
+ *
+ * 背景：误触「确认完成」后，前端对 completed 任务把确认完成/取消那排按钮整块隐藏
+ * （v-if="status !== 'completed'"），页面上没有任何入口能继续该需求 → 需求卡死在完成态。
+ *
+ * 口径 B（主人选定）：新增专用端点 POST /issues/{id}/reopen（只回 status=processing、
+ * 清完成信息、清空 stage），**不自动重派**；不把 completed→processing 放进通用流转表
+ * _TASK_STATUS_FLOWS（那条通用写路径不清 stage，会让 UI 继续显示「已完成」）。
+ *
+ * 本守卫钉住这几条契约，防止按钮/端点/文案被悄悄改回去：
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -22,6 +34,7 @@ function ok(cond, msg) {
   assert.ok(cond, msg);
 }
 
+// 1. 前端有回退函数，且打的是专用端点（不是通用 PUT /status）
 const fn = (() => {
   const i = VIEW.indexOf('function reopenTask(');
   assert.ok(i >= 0, '缺少 reopenTask()');
@@ -39,6 +52,7 @@ ok(
 ok(/grapeConfirm\(/.test(fn), '回到处理中必须二次确认（防误触）');
 ok(/withTaskLoading\(/.test(fn), 'reopenTask 必须走统一的 loading/toast 包装');
 
+// 2. 列表行 + 详情栏都要有入口（当前页面两处任务操作区）
 const reopenButtons = VIEW.match(/v-if="(sel|detailView)\.status === 'completed'"/g) || [];
 ok(
   reopenButtons.length >= 2,
@@ -49,6 +63,7 @@ ok(
   '两处按钮都要绑 reopenTask'
 );
 
+// 3. 通用流转表不得被放开 completed→processing（口径 B 只走专用端点）
 const flows = (() => {
   const i = FLOWS.indexOf('_TASK_STATUS_FLOWS = {');
   assert.ok(i >= 0, '未找到 _TASK_STATUS_FLOWS');
@@ -64,9 +79,11 @@ ok(
   'completed→pending_review（#1408 受控撤销）必须保留'
 );
 
+// 4. 后端端点：只认 completed、清 stage 与完成信息、不自动派发
 const ep = (() => {
   const i = ROUTES.indexOf('async def reopen_issue(');
   assert.ok(i >= 0, '缺少 reopen_issue 端点');
+  // 切到下一个 @router 装饰器为止，避免把相邻端点（pipeline 详情）算进来
   const j = ROUTES.indexOf('\n@router.', i);
   return ROUTES.slice(i, j < 0 ? i + 4000 : j);
 })();
@@ -82,6 +99,7 @@ ok(
 );
 ok(/user_id=\? OR user_id=0/.test(ep), '必须按 owner 过滤（他人需求 404）');
 
+// 5. 文案：zh/en 三键齐备，且中文文案要写明「不会自动重派」
 for (const lang of ['zh', 'en']) {
   const loc = JSON.parse(
     fs.readFileSync(

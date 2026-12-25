@@ -24,7 +24,7 @@
             t('status_pending_verify')
           }}</span>
           <span class="myfb__title">{{ item.title || '—' }}</span>
-          
+          <!-- Issue #673：反馈转换成需求后展示 Issue 链接（点击不触发整行跳详情） -->
           <a
             v-if="item.issue_url"
             :href="item.issue_url"
@@ -45,7 +45,7 @@
           <span v-if="item.issue_stage || item.issue_status" class="myfb__issue-state">{{
             t('issue_live_status', { state: issueStateLabel(item) })
           }}</span>
-          
+          <!-- Issue #4588：客户端上下文（渠道 · 系统 · 插件版本），旧反馈为空不渲染 -->
           <span v-if="clientLabel(item)" class="myfb__client">{{ clientLabel(item) }}</span>
           <span v-if="item.attachment_url" class="myfb__attach">
             <img v-if="isImg(item.attachment_url)" :src="item.attachment_url" alt="" />
@@ -107,12 +107,14 @@ function statusLabel(st) {
   }
   return map[st] || st
 }
+// Issue #5216：关联 Issue 实时状态，形如 "coding / processing"
 function issueStateLabel(it) {
   return [it.issue_stage, it.issue_status].filter(Boolean).join(' / ')
 }
 function catIcon(c) {
   return { bug: '🐛', suggestion: '💡', question: '❓', other: '📝' }[c] || '📝'
 }
+// Issue #4588：渠道 · 系统 · 插件版本（三者皆空的旧反馈返回空串，不占位）
 function clientLabel(it) {
   const parts = []
   if (it.client_channel) parts.push(it.client_channel)
@@ -257,6 +259,7 @@ onMounted(load)
 .myfb__status.st-closed {
   color: var(--c-text-3);
 }
+/* Issue #5216：resolved 但关联 Issue 未终态 → 待验证 */
 .myfb__verify {
   font-size: 10px;
   font-weight: 600;
@@ -282,6 +285,7 @@ onMounted(load)
   color: var(--c-text-3);
   flex-shrink: 0;
 }
+/* Issue #673：关联网 Issue 链接 */
 .myfb__issue {
   font-size: 12px;
   color: var(--c-accent, #0071e3);

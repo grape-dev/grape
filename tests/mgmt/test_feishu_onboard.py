@@ -499,13 +499,3 @@ def _clean_inst(pattern: str):
     finally:
         conn.close()
 
-"""飞书扫码一键建应用（feishu_onboard）测试
-
-覆盖 docs/new-version2/feishu-qr-app-onboarding-plan.md §10 的用例：
-- start 参数校验 / 并发限制
-- on_qr_code 回调 → waiting_confirm + qr_url 落库
-- 扫码成功 → connected + grape_t_channel_installation 落库（A2 收尾：legacy im_* 不再写）
-- 异常（用户拒绝 / 过期 / 通用错误）→ failed
-- status 端点权限（不存在 / 越权）
-- cancel 幂等
-"""

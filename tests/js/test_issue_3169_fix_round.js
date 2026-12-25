@@ -1,3 +1,13 @@
+/*
+ * Issue #3169 — 复审修复轮契约（QA 第二轮报告中可静态验证项）
+ *
+ * Seam（用户可见行为）：
+ *   1. i18n 契约：不存在对象被当文案渲染、{{msg}}/{count} 占位符全部插值、
+ *      英文语言包不缺扁平键、Chat 插件键进入语言包。
+ *   2. Runtime 插件面板：agent/installed 带 repo_key；desired 取详情接口下发字段；
+ *      刷新加载态不再早退卡 ⟳。
+ *   3. 状态：分页单一 total、上传表单统一重置。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

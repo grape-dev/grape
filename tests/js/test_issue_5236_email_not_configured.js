@@ -1,3 +1,21 @@
+/*
+ * Issue #5236 账号页邮箱未配置降级恢复 — 静态断言测试
+ *
+ * 运行：node tests/js/test_issue_5236_email_not_configured.js
+ *
+ * 覆盖（源码检查方式，前端 Vue 视图无法在 pytest 中执行，与
+ * test_issue_3469_change_email.js 同模式）：
+ *   - 统一提示函数 showEmailNotConfiguredToast 按入口文案键 + 配置帮助深链
+ *     调用 G.app.showToast(msg, t('email_not_configured_hint'), 6000, {text, url})，
+ *     desc 非空（showToast 仅在 desc 非空时渲染链接），深链指向
+ *     /static/help.html#/developer/04-storage-and-email；
+ *   - 三入口分别连接 reset_pwd_blocked_by_email / set_pwd_blocked_by_email /
+ *     change_email_blocked_by_email；
+ *   - showResetPassword 的「无 email / 不可投递」set_password_needs_email 分支保持原样；
+ *   - 邮箱卡未配置时渲染降级说明卡（email_service_not_configured_card + 同一深链），
+ *     不再整块隐藏；
+ *   - 5 个专用键在 zh/en 两份 locale 中齐备（0 死键）。
+ */
 
 const assert = require('assert');
 const path = require('path');
@@ -40,6 +58,7 @@ const EN = JSON.parse(read('src/api/frontend/shell/locales/en/app.json'));
 
 console.log('Issue #5236 账号页邮箱未配置降级 — 静态断言测试\n');
 
+// ── 统一提示函数 ──
 const HELPER = slice(ACCOUNT_VUE, 'const EMAIL_CONFIG_HELP_URL', 'function showResetPassword(');
 
 test('存在统一提示函数 showEmailNotConfiguredToast(msgKey)', () => {
@@ -55,6 +74,7 @@ test('提示函数沿用 showToast(msg, desc, 6000, {text,url}) 四参约定', (
   assert.ok(HELPER.indexOf(HELP_URL) >= 0, '缺少配置帮助深链 ' + HELP_URL);
 });
 
+// ── 三入口接线 ──
 const RESET = slice(ACCOUNT_VUE, 'function showResetPassword(', 'function showSetPassword(');
 const SET = slice(ACCOUNT_VUE, 'function showSetPassword(', 'function changeEmailErrText(');
 const CHANGE = slice(ACCOUNT_VUE, 'function showChangeEmail(', 'function showDeleteAccount(');
@@ -86,6 +106,7 @@ test('三入口不再退回通用 email_not_configured toast', () => {
   });
 });
 
+// ── 邮箱卡降级 ──
 const EMAIL_CARD = slice(ACCOUNT_VUE, '<!-- 邮箱管理（Issue #5236', '<!-- 第三方账号 -->');
 
 test('邮箱卡不再用 v-if="emailConfigured !== false" 整块隐藏', () => {
@@ -108,6 +129,7 @@ test('已配置态仍展示原邮箱与换绑按钮', () => {
   assert.ok(EMAIL_CARD.indexOf('betaEmailSynced') >= 0, '内测同步提示丢失');
 });
 
+// ── locale 键齐备 ──
 test('zh/en 均包含 5 个专用键（5 键齐备）', () => {
   ALL_KEYS.forEach((k) => {
     assert.ok(typeof ZH.account[k] === 'string' && ZH.account[k].length > 0, 'zh 缺 ' + k);

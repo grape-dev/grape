@@ -1,8 +1,11 @@
+// 引导页 view chunk（onboarding）：整页 Vue 化入口。
+// shell app.js 的 _renderOnboardingShell 只负责隐藏侧栏/顶栏并调用 window.renderOnboarding，
+// 卡片渲染、绑定弹层（OAuth + PAT 双模式）全部在组件内完成。
 ;(function () {
   ;['bridge.css', 'viewcss/onboarding-view.css', 'viewcss/bind-dialog.css'].forEach(function (f) {
     var link = document.createElement('link')
     link.rel = 'stylesheet'
-    link.href = '/static-vue/assets/' + f + '?v=04d77603'
+    link.href = '/static-vue/assets/' + f + '?v=f1928125'
     document.head.appendChild(link)
   })
 })()

@@ -8,8 +8,8 @@ import pytest
 REPO = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 PS1 = os.path.join(REPO, "scripts", "install-worker.ps1")
 
-REGION_START = "$regSoftDeadlineSec = 30"
-END_MESSAGE_MARK = "$rolledBackVer = if ($script:rolledBackVersion)"
+REGION_START = "# Issue #3892：注册等待窗口"
+END_MESSAGE_MARK = "# ===== 7. 结束提示"
 
 
 def _ps1() -> str:
@@ -180,7 +180,7 @@ class TestFastFailUnchanged:
         loop = region.find("while ($regElapsed -lt $regWindowSec)")
         hard = region.find('if ($regState -eq "hard_failed")', loop)
         assert hard != -1 and "stopping the wait early" in region[hard:hard + 400]
-        tail = region.find("$logContent = @(Get-NewAgentLogLines", loop)
+        tail = region.find("窗口末尾补检一次")
         thard = region.find('if ($regState -eq "hard_failed")', tail)
         assert thard != -1 and "$regHardFailed = $true" in region[thard:thard + 400], \
             "末尾补检发现硬失败必须置 $regHardFailed 以跳过交叉验证"
@@ -254,7 +254,10 @@ class TestMasterCrossCheckDegrades:
         assert "AddSeconds(-10)" not in region, "心跳容差应引用 $heartbeatToleranceSec"
         for name in ("$agentLogMaxLines", "$whoamiTimeoutSec", "$heartbeatToleranceSec"):
             line = next(l for l in text.splitlines() if l.startswith(name))
-            assert line.strip().startswith(f"{name} = "), f"{name} 应为独立具名常量赋值"
+            assert re.search(r"来源=五源登记：<undecided:\s*需要.+测量", line), \
+                f"{name} 行内注释必须按五源 undecided 形态登记（来源=五源登记：<undecided: 需要何种测量>）"
+            assert "运维约定" not in line and "实测" not in line, \
+                f"{name} 登记不得使用非五源口径或未测量的断言"
 
     def test_cross_check_never_blocks_rollback(self):
         region = _region()

@@ -13,7 +13,7 @@ const props = defineProps({
       try {
         const v = window.I18N && window.I18N.t('common.loading')
         if (v && v !== 'common.loading') return v
-      } catch (e) {   }
+      } catch (e) { /* ignore */ }
       return '加载中'
     },
   },

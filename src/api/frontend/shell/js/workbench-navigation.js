@@ -12,9 +12,9 @@
   const defaults = [primary, discovery].map(group => Array.from(group.children, link => link.id));
   const links = new Map(defaults.flat().map(id => [id, document.getElementById(id)]));
   const storageKey = 'grape.workbench.menu.v1';
-  
-  
-  
+  // B2 待定数值：唯一来源 = 服务端注入的 window.__FEATURES__.ui（src/api/frontend_flags.py）；
+  // 未配置时为 <undecided: ...> 占位，指针离开即关闭，不写入默认延迟，
+  // 登记见 docs/10-design/grape-context/pending-values.md。
   const UI_HOVER_CLOSE_DELAY_MS = (function () {
     const ui = window.__FEATURES__ && window.__FEATURES__.ui;
     const v = ui ? ui.hover_close_delay_ms : null;
@@ -89,6 +89,7 @@
 
   function openEditor() {
     let draft = readLayout();
+    // 普通遮罩而非原生模态 top layer，外部检查器的高亮层才能盖在弹层之上。
     dialog = document.createElement('div');
     dialog.className = 'wb-menu-dialog';
     dialog.setAttribute('role', 'dialog');
@@ -270,12 +271,15 @@
     return Boolean(current);
   }
 
+  // Loop 页头在场景、流水线两个视图常驻；视图归属与副标题中的当前页签名
+  // 由这里显式声明。
   const LOOP_VIEWS = ['dash', 'pipe'];
   const LOOP_VIEW_LABELS = {
     dash: { zh: 'Loop', en: 'Loops' },
     pipe: { zh: '流水线', en: 'Pipeline' },
   };
 
+  // 副标题尾部补「当前仓库 · 当前页签名」；仓库未选择时只保留 slogan。
   function syncLoopContext(section, view, active) {
     const ctx = section.querySelector('.wb-loop-context');
     if (!ctx) return;

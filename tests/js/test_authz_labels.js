@@ -1,3 +1,7 @@
+/*
+ * authz 配置页文案工具（authzLabels.js）——中文标签/分组/档位/有效期。
+ * 只断言纯函数；页面渲染由 build 与后续 UI 用例覆盖。
+ */
 const assert = require('assert');
 const path = require('path');
 const { pathToFileURL } = require('url');

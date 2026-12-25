@@ -1,3 +1,11 @@
+/*
+ * Issue #6378 — 市场中心的插件视图丢失左侧「市场」高亮
+ *
+ * Seam：app.nav() 在视图自身没有侧栏锚点时，把市场中心的页内页签视图
+ * （skills / skill / scene-detail / plugins）回指高亮左侧「市场」聚合入口
+ * （nav-scene-market）。用例用 DOM stub 驱动 nav() 的高亮分支本身，
+ * 覆盖反复切换不丢失/不错位，以及页内 param 与侧栏 onclick 撞名时不双重高亮。
+ */
 'use strict';
 
 const assert = require('node:assert');
@@ -30,6 +38,7 @@ function fnBody(src, name) {
   return out;
 }
 
+// 取「页内页签 → 回指市场高亮」的分支条件表达式
 function marketHighlightCondition() {
   const nav = fnBody(APP, 'nav');
   const m = nav.match(/if \(!navEl && \(([^)]*view === 'skills'[^)]*)\)\)/);
@@ -37,6 +46,7 @@ function marketHighlightCondition() {
   return m[1];
 }
 
+// 截取 nav() 中决定侧栏高亮的整段赋值逻辑（清空 → navEl → 市场回指 → param 匹配）
 function highlightBody() {
   const start = APP.indexOf("document.querySelectorAll('.sb-nav a').forEach(a => a.classList.remove('act'));");
   assert.ok(start > -1, '缺少侧栏高亮清空逻辑');
@@ -46,6 +56,7 @@ function highlightBody() {
   return APP.slice(start, end);
 }
 
+// 以 index.html 侧栏为准构造 anchor stub；onclick 取真实字面量
 function makeDom() {
   const anchors = [];
   function anchor(id, onclick) {

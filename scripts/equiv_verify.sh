@@ -1,8 +1,26 @@
 #!/usr/bin/env bash
+# Equivalent-proof verify: run the full test suite on a baseline worktree and a
+# candidate worktree, then diff the failure sets. Passes only if the candidate's
+# failure set is a strict subset of the baseline's (zero new failures).
+#
+# Usage:
+#   scripts/equiv_verify.sh --baseline <dir> --candidate <dir> [--out <dir>]
+#
+# Design notes (lessons learned from p0-verify v2, 2026-11-14):
+#   - pytest runs files in alphabetical order; a per-directory `timeout` that
+#     kills pytest mid-run silently drops every file after the cut-off point,
+#     and "never ran" looks identical to "passed" in the FAILED-grep. That gap
+#     let 4 stale tests (encoding the removed get_backend('') fallback
+#     contract) slip through full verification undetected.
+#   - Therefore: per-directory timeouts are generous and configurable, AND the
+#     collected-test count per directory is asserted equal on both sides and
+#     non-zero. A truncated run aborts loudly instead of faking green.
 set -u
 
 VENV_PY="${VENV_PY:-}"
 BASELINE="" CANDIDATE="" OUT="$(pwd)/equiv-verify-out"
+# Per-directory timeout in seconds (default 3000 = measured tests/runtime full
+# run ~35min on this host + headroom). Override via env for slower machines.
 DIR_TIMEOUT="${DIR_TIMEOUT:-3000}"
 
 while [ $# -gt 0 ]; do
@@ -19,6 +37,9 @@ done
 mkdir -p "$OUT"
 TOPS="tests/test_cloud_worker.py tests/test_codearts_bwrap_smoke.py tests/test_cubesandbox.py tests/test_llm_credential_multi_provider.py tests/test_no_conflict_markers.py tests/test_provider_config_dispatch.py tests/test_same_host_multi_worker.py tests/test_sandbox_alerts.py tests/test_sandbox_redact.py"
 
+# run_dir <worktree> <failures-out> <counts-out>
+#   failures-out: sorted unique "FAILED/ERROR" lines
+#   counts-out:   "  <collected>  <d>" per directory, for the equality check
 run_dir () {
   local wt="$1" fout="$2" cout="$3" d coll
   : > "$fout"; : > "$cout"
@@ -30,6 +51,7 @@ run_dir () {
     local raw="$OUT/raw_$(basename "$wt")_$d.log"
     timeout "$DIR_TIMEOUT" "$VENV_PY" -m pytest "tests/$d" -q -p no:randomly > "$raw" 2>&1
     local rc=$?
+    # Collected count from the summary line ("N passed, M failed..." tail).
     coll=$(grep -oE '[0-9]+ passed' "$raw" | tail -1 | grep -oE '[0-9]+')
     coll="${coll:-0}"
     if [ "$rc" -eq 124 ]; then
@@ -70,6 +92,7 @@ if diff "$OUT/base_failures.txt" "$OUT/new_failures.txt" > "$OUT/failures.diff";
 else
   cat "$OUT/failures.diff"
 fi
+# Subset check: every candidate failure must appear in the baseline set.
 comm -13 "$OUT/base_failures.txt" "$OUT/new_failures.txt" > "$OUT/new_only.txt"
 if [ -s "$OUT/new_only.txt" ]; then
   echo "FAIL: candidate has $(wc -l < "$OUT/new_only.txt") failure(s) absent from baseline:" >&2

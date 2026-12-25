@@ -1,3 +1,12 @@
+/*
+ * Issue #286 — Chat 气泡布局（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy chat.js 并断言注入 CSS；Vue 迁移后模板用
+ * `.msg .l/.r` 类，样式仍在全局 legacy/css/app.css（32 条 .msg 规则）。
+ *   1. 用户/助手气泡分别用 r / l 类区分左右
+ *   2. 气泡宽度受限（不拉满），长文本可换行
+ *   3. 撤回态类名仍挂在同一元素上
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

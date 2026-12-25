@@ -1,3 +1,22 @@
+/*
+ * Issue #4931 — 非仓库视图入口默认当前仓库
+ *
+ * 运行：node tests/js/test_issue_4931_default_repo_entry.js
+ *
+ * 现象：新标签页直接打开 /#autopilot（或 #scene-market 等）时，sessionStorage
+ * 无 currentRepo，仓库下拉停在占位态；首次点「项目场景/流水线」被 nav() 的仓库
+ * 守卫拦下并误报 pick_first，要等 loadRepos() 顺带选中后才正常（往返一次）。
+ *
+ * 修复约束：
+ *   1. ensureCurrentRepo() 是「无 currentRepo 时选中首个托管仓库」的唯一实现；
+ *   2. _restoreNavAfterLogin() 命中报告症状入口且无 currentRepo 时，先 ensure 再 nav；
+ *   3. 无托管仓库/接口失败时保持占位与原引导，不伪造默认仓库；
+ *   4. 已有 currentRepo 不被覆写（Issue #82 语义）；
+ *   5. QA Spec-1：两条入口统一按 full_name 排序选首个，避免数据源/排序不同选到不同仓；
+ *   6. QA Standards-1：默认仓库写入复用唯一上下文入口 _applyRepoState，不再分叉；
+ *   7. QA Spec-3：自动选中收敛到症状入口，不改变 #repos 大厅/settings/tasks 初始状态；
+ *   8. QA Standards-3：端到端覆盖 _restoreNavAfterLogin 的 ensure→nav 与下拉实际选中。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -35,8 +54,15 @@ function makeDom() {
       closest: () => null,
     };
   }
+  // Issue #4962 之后 `_paintSidebarRepoOptions` 用
+  // `option:not([value="__add__"])` 的数量判断「真实仓库是否一条都没有」；
+  // 默认 mock 返回空数组会让它误判为空并清掉 currentRepo（旧断言因此失败）。
+  // 这里让下拉至少有真实选项。
   elements.repoSelect.querySelectorAll = (sel) =>
     sel === 'option:not([value="__add__"])' ? [{}, {}] : [];
+  // 下拉选项由 `sel.innerHTML = '<option ...>'` 生成；mock 不解析 DOM，这里
+  // 按 option 标签解析出 value/data-rk，并让 selectedIndex 同步 value——
+  // `_selectRepoOption` 只写 selectedIndex（Issue #4962 起 value 用 repo_key）。
   const _rs = elements.repoSelect;
   let _rsHTML = '';
   Object.defineProperty(_rs, 'innerHTML', {
@@ -50,6 +76,7 @@ function makeDom() {
         selected: /\sselected(=|\s|$)/.test(m[2]),
         getAttribute(name) { return name === 'data-rk' ? this._rk : null; },
       }));
+      // 与真实浏览器一致：带 selected 的 option 成为当前选项。
       _rs._selectedIndex = _rs.options.findIndex((o) => o.selected);
       _rs.value = _rs._selectedIndex >= 0 ? _rs.options[_rs._selectedIndex].value : '';
     },
@@ -166,6 +193,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 async function main() {
   console.log('Issue #4931: 非仓库视图入口默认当前仓库 — 回归测试\n');
 
+  // ── 源码级：唯一实现 + 入口先 ensure 再 nav ──
   check('ensureCurrentRepo 是唯一选中实现（renderReposFromData 复用）', function () {
     assert.ok(/function ensureCurrentRepo\(repos\)/.test(APP), '应存在 ensureCurrentRepo');
     const renderIdx = APP.indexOf('function renderReposFromData(repos)');
@@ -214,6 +242,7 @@ async function main() {
     assert.ok(/console\.warn\('\[ensureCurrentRepo\]/.test(body), '拉取失败应留下日志线索');
   });
 
+  // ── 行为级：ensureCurrentRepo ──
   {
     const { dom, localStorage } = makeDom();
     const ss = makeSessionStore();
@@ -238,6 +267,7 @@ async function main() {
   {
     const { dom, localStorage } = makeDom();
     const ss = makeSessionStore();
+    // 后端 /repos/managed 按 full_name 排序；此处故意乱序验证选择器自身排序口径。
     const { app } = loadApp(dom, localStorage, {
       managed: { repos: [
         { full_name: 'z/bbb', repo_key: 'gitee:z/bbb' },
@@ -296,6 +326,7 @@ async function main() {
     check('传入托管列表 → 直接复用（renderReposFromData 路径）', function () {});
   }
 
+  // ── 端到端：_restoreNavAfterLogin → ensure → nav（Standards-3）──
   {
     const { dom, elements, localStorage } = makeDom();
     const ss = makeSessionStore();
@@ -307,6 +338,7 @@ async function main() {
     await tick(); await tick();
     const saved = JSON.parse(ss.getItem('currentRepo') || 'null');
     assert.ok(saved && saved.fullName === 'acme/alpha', '#autopilot 入口应自动确定默认仓库');
+    // Issue #4962 起下拉 value 用 repo_key（同名仓跨平台隔离），不再是裸 full_name。
     const _selOpt = elements.repoSelect.options[elements.repoSelect.selectedIndex] || {};
     assert.strictEqual(_selOpt._rk || _selOpt.value, 'gitcode:acme/alpha',
       '仓库下拉应实际选中默认仓库');

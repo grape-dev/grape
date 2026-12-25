@@ -1,12 +1,31 @@
+# Grape 生产编排：应用进程各一个容器，数据库在外部。
+#
+#   cp .env.docker.example .env   # 填数据库与密钥
+#   docker buildx bake            # 构建镜像
+#   docker compose up -d
+#
+# 数据库连接信息由 .env 的 DEVOPS_DB_* 提供，数据库独立于应用编排。
+# 本地拉起整套用 compose.dev.yaml。
+#
+# 建表由各进程启动期执行 init_database()：MySQL 下由 GET_LOCK 串行化，建表幂等。
+# 前提是所有进程看到同一个库名——库名无法判定域时，归属守卫会按进程角色推断，
+# 各进程都跳过别家的表，谁也建不出 meta 表。
 
 name: grape
 
+# 可观测采集栈独立成文件：它只依赖服务名与指标端口，不进业务编排的必选面。
 include:
   - docker/observability/compose.yaml
 
+# 各服务共享的编排属性。environment 与 image 在服务级是整体替换而非深合并，
+# 因此不放在这里：放进来不会生效，还会让人误以为改它能影响所有服务。
 x-grape-common: &grape-common
+  # 连接信息与密钥都在 .env 里；缺失时编排直接失败而不落到默认值。
   env_file: [.env]
+  # 各服务的 deploy.resources 只设上限，不设预留：上限防止单进程吃满宿主，
+  # 数值按实际负载调整。
   restart: unless-stopped
+  # SIGTERM 后给在途请求排空的时间。
   stop_grace_period: 45s
   read_only: true
   security_opt:
@@ -25,6 +44,9 @@ services:
     environment:
       TZ: Asia/Shanghai
       DEVOPS_DB_BACKEND: mysql
+      # 共用库时关闭建表归属守卫：守卫按 DEVOPS_DB_NAME 判定本进程域，
+      # 库名不含域后缀时回落到 GRAPE_PROCESS_ROLE，各进程会跳过别家的表，
+      # meta 表无人创建，种子数据写入报 1146。
       GRAPE_DDL_OWNER_GUARD: "0"
       GRAPE_PROCESS: mgmt
       GRAPE_MIGRATION_OWNER: mgmt
@@ -36,6 +58,7 @@ services:
       - grape-cache:/home/grape/.cache
       - grape-local:/home/grape/.local
     ports:
+      # 业务端口默认只绑回环：外部流量经网关进入，进程端口不直接对外。
       - "${GRAPE_MGMT_PUBLISH:-127.0.0.1:38081}:38081"
     tmpfs:
       - /tmp:size=256m,mode=1777
@@ -46,6 +69,7 @@ services:
           cpus: "1.0"
           memory: 512M
     healthcheck:
+      # /healthz 检查 DB 连通与表结构完整性，启动期需等建表完成。
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:38081/healthz"]
       interval: 30s
       timeout: 5s
@@ -72,6 +96,7 @@ services:
     ports:
       - "${GRAPE_EVENT_PUBLISH:-127.0.0.1:38082}:38082"
     tmpfs:
+      # tmpfs 占用计入内存上限，须留出进程自身的空间。
       - /tmp:size=128m,mode=1777
     cap_drop: [ALL]
     deploy:
@@ -95,10 +120,15 @@ services:
       DEVOPS_DB_BACKEND: mysql
       GRAPE_DDL_OWNER_GUARD: "0"
       GRAPE_PROCESS: worker
+      # worker 与 event 共库，迁移只由 event 执行，避免并发下发同一 DDL。
       GRAPE_MIGRATION_OWNER: ""
+      # 并发由执行池调节，entrypoint 固定单 uvicorn worker 以避免重复认领。
       RUNTIME_MAX_CONCURRENT_TASKS: ${RUNTIME_MAX_CONCURRENT_TASKS:-20}
     volumes:
       - grape-data:/app/data
+      # Issue #7417（C5 灰度阶段一）：worker 跑 agent 执行环境，只读消费 configs。
+      # `:ro` 只收口写入面，容器内仍可 read 到凭据文件；读取面归 C5 第二阶段。
+      # entrypoint 对 worker 跳过写盘。
       - grape-configs:/app/configs:ro
       - grape-examples:/app/examples:ro
       - grape-config:/home/grape/.config
@@ -107,12 +137,17 @@ services:
     ports:
       - "${GRAPE_WORKER_PUBLISH:-127.0.0.1:38083}:38083"
     tmpfs:
+      # 引擎与构建工具在 /tmp 写大量中间产物。tmpfs 占用计入容器的内存上限，
+      # 因此这里必须小于该服务的 memory limit，否则一写满就 OOM。
       - /tmp:size=1g,mode=1777
+    # Agent 文件系统沙箱默认关闭（GRAPE_AGENT_SANDBOX 缺省 off），无需额外 capability；
+    # 启用沙箱时按需放开用户命名空间相关权限。
     cap_drop: [ALL]
     deploy:
       resources:
         limits:
           cpus: "2.0"
+          # 需容纳 /tmp 的 tmpfs（1g）与进程自身开销。
           memory: 2G
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:38083/health"]
@@ -173,6 +208,8 @@ services:
     tmpfs:
       - /tmp:size=64m
       - /var/cache/nginx:size=128m
+      # 日志目录可写：站点配置的扫描拦截分支写入 scanner.log。
+      # 根文件系统只读，不挂 tmpfs 时 nginx 启动即 [emerg] open() failed。
       - /var/log/nginx:size=64m
       - /var/run:size=16m
     security_opt:
@@ -190,12 +227,19 @@ services:
       start_period: 30s
 
 volumes:
+  # 镜像内的 configs 是种子，卷初始化时复制过来；运维修改保存在卷上。
   grape-configs:
   grape-examples:
+  # 卷由镜像内容初始化，属主随 /app/data 与 /home/grape 的 chown 确定为 UID 10001。
+  # 已存在的卷若属主不符，entrypoint 启动时拒绝启动并报出路径。
   grape-data:
+  # 引擎家目录按子目录作卷。家目录整体挂卷时，bind mount 覆盖的属主与容器
+  # UID 10001 不一致，写工作区报 EACCES。
   grape-config:
   grape-cache:
+  # 引擎在 PATH 里查找 ~/.local/bin，该目录需存在且可写。
   grape-local:
+  # 采集栈的持久化数据。启用 observability profile 时才被创建。
   grape-prometheus:
   grape-loki:
   grape-alloy:

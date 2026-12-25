@@ -1,3 +1,16 @@
+/*
+ * Issue #3941「我的项目」托管筛选改为勾选框（源码级断言）
+ *
+ * 运行：node tests/js/test_issue_3941_hosted_filter_checkbox.js
+ *
+ * 锁 4 件事：
+ *   1. 并列切换按钮已移除，改为 .project-hosted-filter 下的 checkbox；
+ *   2. onlyHosted 默认不勾选（默认展示全部项目，含可托管候选），过滤沿用 isManaged
+ *      （Issue #7037 口径：托管行存在即已托管，不再用 is_hosted=凭据齐备）；
+ *   3. 勾选/搜索都走 resetPage 重置分页；
+ *   4. zh/en lobby 文案只保留一套 scope_hosted*，无重复键、无「点击切换」措辞，
+ *      空态不再引导已删除的「全部仓库」按钮。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

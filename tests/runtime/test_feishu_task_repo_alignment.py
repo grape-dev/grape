@@ -144,7 +144,6 @@ class TestRepoCardUnboundHint:
         from src.domains.runtime.im.channel.renderers.feishu import FeishuCardRenderer
         return FeishuCardRenderer().render(card).payload
 
-    """未绑定仓库时 `/repo` 卡片应带明确提示（feishu-task-session-repo-alignment-design.md 补充）。"""
 
     @staticmethod
     def _call(unbound_hint):

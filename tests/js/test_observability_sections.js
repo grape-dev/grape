@@ -1,3 +1,12 @@
+/*
+ * 可观测性分区路由（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy observability.js 的分区渲染；Vue 迁移后为 section 状态 + 模板分区。
+ *   1. 三个分区：overview / devices / inspect，默认 overview
+ *   2. switchSection 切分区时把子 Tab 复位到该分区第一个，并重置分页游标
+ *   3. subTabs 按分区派生：inspect → tasks/efficiency/events/errorlogs
+ *   4. 分区内容由 v-if 分派（无残留旧分区实现）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

@@ -1,3 +1,16 @@
+/*
+ * Issue #4230：场景卡片把 market_description 当纯文本渲染，Markdown 原样露出。
+ *
+ * 运行：node tests/js/test_issue_4230_plain_text_summary.js
+ *
+ * 验证点：
+ *   1. 标题/列表/强调/引用/HTML 标记被剥离，文字保留；
+ *   2. 链接与图片语法保留可见文字，代码围栏移除、行内代码去反引号；
+ *   3. 取首个非空段落，空白归一；
+ *   4. 空值/纯标记返回空串，供组件走本地化兜底；
+ *   5. 超长摘要优先在句末收口并加省略号，title 用不截断摘要；
+ *   6. 卡片接线：摘要工具 + DEFAULTS/tf() 兜底，且不改详情页纯文本渲染。
+ */
 const assert = require('assert')
 const path = require('path')
 const fs = require('fs')
@@ -23,6 +36,7 @@ function ok(cond, name) {
   const summary = mod.plainTextSummary
   const full = (s) => mod.plainTextSummary(s, 0)
 
+  // ---- 1. 标题 / 列表 / 强调 / 引用 ----
   ok(summary('# 场景标题\n\n这是正文。') === '场景标题', '标题符剥离，取首段标题文字')
   ok(summary('## 二级**标题**') === '二级标题', '标题符与强调符同时剥离')
   ok(
@@ -32,6 +46,7 @@ function ok(cond, name) {
   ok(summary('这是**重点**和*斜体*，还有~~删除~~。') === '这是重点和斜体，还有删除。', '强调/删除线标记剥离')
   ok(summary('> 引用内容\n> 第二行') === '引用内容 第二行', '引用符剥离')
 
+  // ---- 2. 链接 / 图片 / 代码 / HTML ----
   ok(summary('查看[文档](https://example.com)与![架构图](/a.png)。') === '查看文档与架构图。', '链接图片保留文字')
   ok(
     summary('```js\nconst a = 1\n```\n\n使用 `npm test` 运行。') === '使用 npm test 运行。',
@@ -40,13 +55,16 @@ function ok(cond, name) {
   ok(summary('<p>第一段<strong>重点</strong></p><br><p>第二段</p>') === '第一段重点 第二段', '简单 HTML 标签剥离并保留文字')
   ok(summary('A &amp; B &lt;C&gt;') === 'A & B <C>', 'HTML 实体解码')
 
+  // ---- 3. 首段 + 空白归一 ----
   ok(summary('第一段\n\n第二段') === '第一段', '取首个非空段落')
   ok(summary('  第一段   有   多余空格 \n\n第二段') === '第一段 有 多余空格', '空白归一')
 
+  // ---- 4. 空值 / 纯标记 ----
   for (const empty of ['', '   ', null, undefined, '##   ', '```\ncode\n```', '** **']) {
     ok(summary(empty) === '', '空值/纯标记返回空串: ' + JSON.stringify(empty))
   }
 
+  // ---- 5. 超长截断 ----
   const long = '甲'.repeat(200)
   const cut = summary(long)
   ok(Array.from(cut).length <= 141, '默认最大长度 140 + 省略号')
@@ -59,6 +77,7 @@ function ok(cond, name) {
   ok(sentenceCut.endsWith('…') && sentenceCut.includes('。'), '超长优先在句末收口')
   ok(Array.from(sentenceCut).length <= 141, '句末收口仍不超过上限')
 
+  // ---- 6. 组件与词条接线 ----
   const vue = fs.readFileSync(VIEW, 'utf8')
   ok(/from '\.\.\/lib\/plainTextSummary\.js'/.test(vue), 'SceneCard 引入摘要工具')
   ok(/plainTextSummary\(rawDesc\.value, 0\)/.test(vue), 'title 使用不截断摘要')

@@ -55,10 +55,9 @@ def test_pkill_lines_stop_both_flat_and_arch_layouts():
 
 def test_install_sh_cli_smoke_runs_with_polluted_pythonpath(tmp_path):
     content = _read(SH)
-    begin, end = "_mismatched_python_home() {", '\nif [ -x "$VENV/bin/grape" ]; then\n  _grape_version='
+    begin, end = "# #2789 CLI smoke begin", "# #2789 CLI smoke end"
     assert begin in content and end in content
-    start = content.index(begin)
-    block = content[start:content.index(end, start)]
+    block = content.split(begin, 1)[1].split(end, 1)[0]
 
     venv = tmp_path / ".venv"
     (venv / "bin").mkdir(parents=True)

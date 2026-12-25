@@ -1,3 +1,12 @@
+/*
+ * Issue #5463 — 捆绑技能展示（前端切片）
+ *
+ * Seam（用户可见行为）：
+ * 1. PluginMarketView 详情抽屉新增「捆绑技能」分区：loadDetail 成功后按插件名
+ *    调 GET /api/plugins/{name}/skills；分区含空态、安装/卸载联动提示，
+ *    逐项展示 skill_name/display_name、agent_type 徽标、来源与 annotated 降级标注。
+ * 2. SkillsView 技能卡仅在 source_plugin 非空时渲染「来自插件 X」角标。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

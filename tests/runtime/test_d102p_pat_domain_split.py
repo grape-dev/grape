@@ -10,7 +10,7 @@ GADB = Path(__file__).resolve().parent.parent.parent / "src" / "auth" / "grape_a
 def test_pat_write_does_not_enter_ei_token():
     src = SETTINGS.read_text(encoding="utf-8")
     i = src.find("_platform_tokens = explicit.get")
-    j = src.find("_user_db.invalidate_user_repos", i)
+    j = src.find("# 绑定/解绑平台后清理 user_repos 缓存", i)
     seg = src[i:j]
     assert "set_credential" in seg, "PAT 权威存储缺失（凭据域 <p>_pat）"
     for banned in ("create_external_identity", "update_external_identity_tokens",

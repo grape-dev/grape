@@ -1,3 +1,13 @@
+/*
+ * Issue #372（R13 UI 优化）— 源码级断言（2026-11-11 改写）
+ *
+ * 迁移说明：原用例按 legacy 函数名断言（submitCreateRepo / doCreateFromTemplate /
+ * forkTemplate / _accountManualBindForm / _accountBindProvider / !oauthConfigured）。
+ * Vue 迁移后这些能力仍在，只是落到 ReposView.vue / AccountView.vue 的新入口：
+ *   - 建仓/建模板：openCreateModal / submitCreate / onTemplateCreate
+ *   - 账号绑定：bindProvider + oauthConfigured 分支（含手动绑定弹窗）
+ *   - app.js 的 403 处理（T41-11..14）保持原断言（仍由 shell 负责）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -26,6 +36,8 @@ check('模板建仓 / 从模板创建（ReposView）', function () {
 });
 
 check('账号绑定入口与 OAuth 已配置分支（AccountView + BindDialog）', function () {
+  // 2026-11-14 组件化：绑定弹窗 = components/BindDialog.vue（allowPat 开关），
+  // 账号安全页传 allowPat=false（纯 OAuth），未开通渠道指路凭据管理。
   assert.ok(/function openBind\(/.test(ACCOUNT), '应有 openBind 入口');
   assert.ok(/function channelConfigured\(/.test(ACCOUNT), '应读 OAuth 配置态');
   const bind = fs.readFileSync(

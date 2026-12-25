@@ -4,8 +4,8 @@ import subprocess
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 SCRIPT_PATH = os.path.join(ROOT, "scripts", "install-worker.sh")
 
-INSTANCE_BLOCK_START = "regex_escape_path() {"
-INSTANCE_BLOCK_END = 'TARGET_ARCH="$(uname -m)"'
+INSTANCE_BLOCK_START = "# ===== 0. 实例身份"
+INSTANCE_BLOCK_END = "# 目标机架构"
 
 
 def script_text():

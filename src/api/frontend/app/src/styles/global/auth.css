@@ -1,4 +1,10 @@
+/* ═══════════════════════════════════════════════════════════
+   Auth Pages Shared CSS — Register / Forgot Password / Login
+   Apple HIG: clarity, deference, depth. Utility surface = restrained.
+   Light-first, one accent, type+space carries hierarchy.
+   ═══════════════════════════════════════════════════════════ */
 
+/* ── 0. CSS Variables — 深色认证页面（与工作台浅色刻意区分，营造聚焦感） ── */
 :root {
   --auth-accent: #0071e3;
   --auth-accent-hover: #0077ed;
@@ -17,6 +23,7 @@
   --auth-divider: rgba(255,255,255,0.1);
 }
 
+/* ── 1. Layout ── */
 .auth-page {
   position: fixed;
   inset: 0;
@@ -35,6 +42,7 @@
   text-align: center;
 }
 
+/* ── 2. Branding ── */
 .auth-card .logo {
   display: inline-block;
   width: 80px;
@@ -60,6 +68,7 @@
   margin-bottom: 28px;
 }
 
+/* ── 3. Step Indicator (D47: 带文字标注) ── */
 .step-indicator {
   display: flex;
   align-items: center;
@@ -68,6 +77,7 @@
   margin-bottom: 24px;
 }
 
+/* 旧版圆点（兼容） */
 .step-dot {
   width: 6px;
   height: 6px;
@@ -86,6 +96,7 @@
   background: var(--auth-success);
 }
 
+/* D47: 文字版步骤指示器 */
 .step-items {
   display: flex;
   align-items: center;
@@ -143,7 +154,7 @@
 }
 
 .step-item.done .step-item-circle {
-  font-size: 0;  
+  font-size: 0;  /* 隐藏数字 */
 }
 
 .step-line {
@@ -158,6 +169,7 @@
   background: var(--auth-success);
 }
 
+/* ── 4. Form Fields ── */
 .field-group {
   margin-bottom: 14px;
   text-align: left;
@@ -204,6 +216,7 @@
   outline-offset: 2px;
 }
 
+/* Error state */
 .field-input[aria-invalid="true"] {
   border-color: var(--auth-error);
   box-shadow: 0 0 0 4px rgba(255,59,48,0.1);
@@ -219,6 +232,7 @@
   cursor: not-allowed;
 }
 
+/* ── 5. Field Hints & Errors ── */
 .field-hint {
   font-size: 12px;
   color: var(--auth-text-tertiary);
@@ -226,6 +240,8 @@
   line-height: 1.4;
 }
 
+/* P2-9: 删除 .field-error[role="alert"] 冗余规则
+   显隐由 JS style.display 控制，CSS 不需要 role 选择器 */
 .field-error {
   font-size: 12px;
   color: var(--auth-error-text);
@@ -234,6 +250,7 @@
   line-height: 1.4;
 }
 
+/* ── 6. Password Visibility Toggle ── */
 .pwd-toggle {
   position: absolute;
   right: 8px;
@@ -269,6 +286,8 @@
   opacity: 1;
 }
 
+/* ── 7. Password Strength Meter ── */
+/* P-UX: 默认隐藏，聚焦密码字段时展开，失焦后如果有错误或密码太弱保持展开 */
 .pwd-strength {
   margin: 6px 0 0;
   display: none;
@@ -278,11 +297,13 @@
   display: block;
 }
 
+/* 聚焦密码字段时展开强度+要求 — 通过 .field-input:focus ~ .pwd-strength */
 .field-input:focus ~ .pwd-strength,
 .field-input:focus ~ .pwd-reqs {
   display: block !important;
 }
 
+/* pwd-strength-focus: 密码字段聚焦时自动展开（JS oninput 也控制 visible 类） */
 .pwd-strength-focus {
   display: none;
 }
@@ -328,6 +349,7 @@
 .pwd-strength-label.medium  { color: var(--auth-warning); }
 .pwd-strength-label.strong  { color: var(--auth-success); }
 
+/* Password requirements checklist */
 .pwd-reqs {
   margin: 6px 0 0;
   padding: 0;
@@ -366,6 +388,7 @@
   background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2334c759' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 11.08V12a10 10 0 1 1-5.93-9.14'/%3E%3Cpolyline points='22 4 12 14.01 9 11.01'/%3E%3C/svg%3E") no-repeat center / contain;
 }
 
+/* ── 8. Verification Code Row ── */
 .code-row {
   display: flex;
   gap: 8px;
@@ -405,6 +428,7 @@
   cursor: not-allowed;
 }
 
+/* ── 9. Primary Button (Apple pill) ── */
 .auth-btn {
   display: flex;
   align-items: center;
@@ -455,6 +479,7 @@
   to { transform: rotate(360deg); }
 }
 
+/* ── 10. Secondary / Text Button ── */
 .auth-btn-secondary {
   display: flex;
   align-items: center;
@@ -477,6 +502,7 @@
   color: var(--auth-text);
 }
 
+/* ── 11. Panel Transitions ── */
 .auth-panel {
   animation: panelFadeIn 0.35s cubic-bezier(0.25,0.1,0.25,1);
 }
@@ -486,6 +512,7 @@
   to   { opacity: 1; transform: translateY(0); }
 }
 
+/* ── 12. Success State ── */
 .auth-success {
   text-align: center;
   padding: 20px 0;
@@ -521,6 +548,7 @@
   font-size: 13px;
 }
 
+/* ── 13. Links Row ── */
 .auth-links {
   margin-top: 20px;
   display: flex;
@@ -553,6 +581,7 @@
   text-decoration: underline;
 }
 
+/* ── 14. OAuth Tabs ── */
 .oauth-tabs {
   display: flex;
   gap: 0;
@@ -603,6 +632,8 @@
   font-weight: 600;
 }
 
+/* D102-K: gitee 风格"其他方式登录"——纯 logo 圆形图标横排（icon-only），
+   hover 提亮+微浮，title 提示平台名；未配置仍走 aria-disabled 置灰 + 下方 hint */
 .oauth-btn.icon-only {
   flex: 0 0 auto;
   width: 46px;
@@ -612,6 +643,8 @@
   border-radius: 50%;
   gap: 0;
 }
+/* D105-5 用户裁定（2026-11-09）：取消品牌实底——中性圆标 + 品牌色图标。
+   品牌色经 --brand 变量只作用于图标，不再做按钮底色。 */
 .oauth-btn.icon-only {
   background: rgba(255,255,255,0.08);
   border-color: transparent;
@@ -634,14 +667,25 @@
   filter: none;
   transform: none;
 }
+/* 间距保障：容器 gap + 按钮间最小间距双保险（防 join('') 渲染挤压） */
 #oauthBtns { justify-content: space-evenly; gap: 14px !important; }
+/* 统一 logo 视觉尺寸（含 gitee 满圆镂空——不再 30px 突出，2026-11-08 用户反馈） */
 .oauth-btn.icon-only svg { width: 22px; height: 22px; }
+/* D105-5 用户裁定：gitee 同步取消实底特例——镂空 G 改品牌橙直接描画
+   （不再依赖白 G+红底），与其余渠道统一中性圆标。 */
+/* D105-13（2026-11-10）：gitee 与华为同款——官方双色在 SVG path 级
+   （红圆 #C71D23 + 白 G #FFFFFF），currentColor 染色置空 */
 .oauth-btn.icon-only[onclick*="oauthLogin('gitee')"] svg {
   color: transparent !important;
   fill: transparent !important;
   width: 26px !important;
   height: 26px !important;
 }
+/* 2026-11-12 修复（用户实弹，仅动 github 不碰其他渠道）：github 品牌色只有
+   黑/白两态——#24292f 近黑（深底隐没、浅底显灰，用户裁定不要），#0969DA 蓝
+   亦被否。github 图标恒白（章鱼猫白标，与红系渠道同等醒目）；!important 压过
+   light 模式的 var(--brand) 染色规则。brand_color=#24292f 保留在卡上供
+   其他消费点（引导页平台卡等）用正确品牌色。 */
 .oauth-btn.icon-only[onclick*="oauthLogin('github')"] svg {
   color: #fff !important;
 }
@@ -649,6 +693,7 @@
 
 
 
+/* P1-7: OAuth 按钮类 — 替代 inline style */
 .oauth-btn {
   flex: 1;
   padding: 12px 14px;
@@ -673,6 +718,8 @@
   border-color: rgba(255,255,255,0.15);
 }
 
+/* B+（Issue #535）：OAuth 未配置置灰态——不用真 disabled（保留点击可解释），
+   aria-disabled + 视觉弱化；说明常显在按钮组下方（.oauth-unconfigured-hint） */
 .oauth-btn[aria-disabled="true"] {
   opacity: 0.45;
   cursor: not-allowed;
@@ -681,6 +728,10 @@
   background: rgba(255,255,255,0.06);
   border-color: var(--auth-border);
 }
+/* FOUC 修复（#535，注册页同模式）：服务端在 <html> 注入按平台粒度的
+   oauth-<provider>-not-configured 类，CSS 在首帧（defer JS 运行前）即弱化
+   对应按钮——消除「先常亮后置灰」闪动，且单平台配置时已配置按钮不误灰。
+   app.js 同步块随后补 aria-disabled（视觉不变，仅语义补充）。 */
 html[class*="oauth-gitcode-not-configured"] #oauthBtns .oauth-btn[onclick*="oauthLogin('gitcode')"],
 html[class*="oauth-github-not-configured"] #oauthBtns .oauth-btn[onclick*="oauthLogin('github')"] {
   opacity: 0.45;
@@ -691,6 +742,8 @@ html[class*="oauth-github-not-configured"] #oauthBtns .oauth-btn[onclick*="oauth
   background: rgba(255,255,255,0.06);
   border-color: var(--auth-border);
 }
+/* 说明行同样 CSS 驱动：预置 DOM + 注入类首帧显示（内联 style display:none 被
+   类规则覆盖）；全部已配置（无任何 oauth-*-not-configured 类）时保持隐藏 */
 html[class*="oauth-gitcode-not-configured"] #oauthUnconfiguredHint,
 html[class*="oauth-github-not-configured"] #oauthUnconfiguredHint {
   display: block !important;
@@ -702,6 +755,7 @@ html.oauth-configured #oauthUnconfiguredHint {
   margin-top: 10px;
   font-size: 11px;
   line-height: 1.6;
+  /* 用主题次级文字色（登录卡片为浅色背景），不用 rgba(255,255,255,*)——浅底白字不可见 */
   color: var(--auth-text-tertiary, #6e6e73);
   text-align: center;
 }
@@ -716,9 +770,11 @@ html.oauth-configured #oauthUnconfiguredHint {
 }
 
 .oauth-btn svg {
+  /* 品牌色做图标 tint，但深色品牌色在深色背景上不可见，用 color-mix 提亮 */
   color: color-mix(in srgb, var(--brand, rgba(255,255,255,0.7)) 60%, rgba(255,255,255,0.7));
 }
 
+/* ── 15. Toast ── */
 .toast {
   position: fixed;
   top: 24px;
@@ -746,6 +802,7 @@ html.oauth-configured #oauthUnconfiguredHint {
   transition: opacity 0.3s;
 }
 
+/* ── 16. Mobile ── */
 @media (max-width: 420px) {
   .auth-card {
     width: 100%;
@@ -778,6 +835,7 @@ html.oauth-configured #oauthUnconfiguredHint {
   }
 }
 
+/* ── 17. Reduced Motion ── */
 @media (prefers-reduced-motion: reduce) {
   .auth-panel,
   .auth-success,
@@ -795,16 +853,18 @@ html.oauth-configured #oauthUnconfiguredHint {
   }
 }
 
+/* ── 18. Coarse Pointer (Touch) ── */
 @media (pointer: coarse) {
   .pwd-toggle {
     padding: 10px;
   }
 
   .field-input {
-    font-size: 16px; 
+    font-size: 16px; /* prevent iOS zoom on focus */
   }
 }
 
+/* ── 19. Language Switch ── */
 .lang-switch {
   position: fixed;
   bottom: 16px;
@@ -833,6 +893,9 @@ html.oauth-configured #oauthUnconfiguredHint {
   transform: scale(0.95);
 }
 
+/* ═══ 口径 v9（2026-11-09 用户采纳 gitee.com/login 口径）：裸品牌图标——
+   无圆底无边框（transparent），图标 28px 取各渠道品牌色（--brand，深色页浅色变体），
+   hover 完全不变（无 transform/box-shadow/背景变化）。 ═══ */
 #oauthBtns { justify-content: center; gap: 24px !important; }
 .oauth-btn.icon-only {
   width: auto;
@@ -847,6 +910,8 @@ html.oauth-configured #oauthUnconfiguredHint {
   border: none;
   gap: 0;
 }
+/* 键盘焦点环（HIG）：hover 零变化 ≠ focus 零变化——可访问性底线，
+   苹果式 accent 描边 ring，与输入框 focus 同语言。 */
 .oauth-btn.icon-only:focus-visible,
 .oauth-btn.has-label:focus-visible {
   outline: none;
@@ -864,11 +929,14 @@ html.oauth-configured #oauthUnconfiguredHint {
 .oauth-btn.icon-only svg {
   width: 28px;
   height: 28px;
+  /* 深色卡片：暗品牌色（gitee #C71D23 / huawei #C7000B）原值对比不足显黑，
+     白色提亮混合保色相；github 浅色变体 (#f0f6fc) 混白几乎不变。 */
   color: color-mix(in srgb, var(--brand, #fff) 75%, #fff);
 }
 html[data-theme-mode="light"] .oauth-btn.icon-only svg {
   color: var(--brand, #111);
 }
+/* 华为：图标 + 下方 huawei 小字（gitee.com/login 形态） */
 .oauth-btn.has-label {
   width: auto;
   min-width: 64px;
@@ -899,6 +967,8 @@ html[data-theme-mode="light"] .oauth-btn.icon-only svg {
   color: var(--t2, #86868b);
 }
 
+/* ═══ hover 零变化（用户终裁）：hover 不允许任何 transform / box-shadow /
+   背景变化；此处显式置 none，覆盖前段可能残留的 hover 效果。 ═══ */
 .oauth-btn.icon-only:hover,
 .oauth-btn.has-label:hover,
 #oauthBtns .oauth-btn:hover {
@@ -908,6 +978,7 @@ html[data-theme-mode="light"] .oauth-btn.icon-only svg {
   transform: none;
   box-shadow: none;
 }
+/* huawei logo: 深红在深卡上明度不足显黑（用户定版）——深色卡纯白；浅色卡保持品牌红 */
 .oauth-btn.icon-only svg[data-brand="huawei"] {
   color: #fff;
 }
@@ -915,6 +986,9 @@ html[data-theme-mode="light"] .oauth-btn.icon-only svg[data-brand="huawei"] {
   color: var(--brand, #C7000B);
 }
 
+/* ═══ D105-8（2026-11-10 用户对齐 Gitee 官方登录页口径）：全部第三方登录按钮统一
+   「裸品牌色图标」——无底无边框无字标（gitee.com/login .git-other-login-icon 形态）。
+   华为 = 纯红花瓣 iconfont 色 rgb(239,72,75)；gitee = 红 G；对齐既有 v9 裸图标层。 ═══ */
 .oauth-btn.icon-only[onclick*="oauthLogin('huawei')"] svg {
   color: #EF484B;
   fill: #EF484B;
@@ -925,6 +999,9 @@ html[data-theme-mode="light"] .oauth-btn.icon-only svg[data-brand="huawei"] {
   opacity: .45;
 }
 
+/* ═══ D105-12（2026-11-10 用户拍板）：华为按钮回归 icon-only 裸图标形态——
+   双色（红圈+白花瓣）在 SVG path 级自带，圈内的 HUAWEI 字形已在花瓣 path 里，
+   外部不再加字标 span。仅保留尺寸对齐（与 v9 层 22px 统一）。═══ */
 .oauth-btn.icon-only[onclick*="oauthLogin('huawei')"] svg {
   width: 26px !important;
   height: 26px !important;

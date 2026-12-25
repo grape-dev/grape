@@ -1,3 +1,18 @@
+/*
+ * Issue #6825 → #7037 口径修正 — 「我的项目」卡片状态与修复入口的断言
+ *
+ * 运行：node tests/js/test_issue_6825_half_hosted_card.js
+ *
+ * 锁住的行为（#7037 追加口径已覆盖 #6825 原口径，本守卫随之改判）：
+ *   1. 卡片主结论按「托管行存在」判定（isManaged → in_managed）：托管不完整的仓显示
+ *      「已托管」+ 感叹号信标，不再显示「未托管」+「加入并托管」（用户会读成被解绑）；
+ *   2. 卡片上不再有第二个凭据入口：「补绑凭据」按钮已收进设置页「仓库接入」；
+ *   3. 补绑弹窗能力仍在（openBindModal 由 Dashboard 深链交接消费）；
+ *   4. 徽标 title 复用感叹号信标词条，不新增状态词条；
+ *   5. zh/en 词条两侧齐备且键集合一致，status_credential_missing 不回填；
+ *   6. 视图不再引用已删除的 status_credential_missing 键（防裸 key 回流）；
+ *   7. 本守卫已登记进 CI（lint.yml），改回即红。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -20,6 +35,7 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
+// 按「函数/常量声明起点 → 下一条声明」切片：签名变化（去参、改箭头函数）不再假红。
 function funcBody(name) {
   const re = new RegExp('^\\s*(?:export\\s+)?(?:function\\s+' + name + '\\b|const\\s+' + name + '\\s*=)', 'm');
   const m = re.exec(VIEW);
@@ -36,6 +52,8 @@ function cardBlock() {
 }
 
 check('主结论按托管行存在判定（isManaged → lib/repos-managed 的 in_managed）', function () {
+  // CS1-14：判定本体收进 lib/repos-managed.js，视图只保留别名；这里同时确认
+  // 别名没被换成本地重新实现（否则又会出现三处兜底口径不一致）。
   const managed = funcBody('isManaged');
   assert.ok(managed, '应有 isManaged 单一判定');
   assert.ok(/isRepoManaged/.test(managed), 'isManaged 必须复用 lib/repos-managed');

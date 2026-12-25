@@ -1,5 +1,6 @@
 import { ref, computed, watch } from 'vue'
 
+/** 角色/成员授权与有效判定验证（组织权限页职责拆分）。 */
 export function useRoleAdmin({
   API, G, orgId, caps, roles, bindings, members, repos,
   loadOrg, scopeOf, memberAdditionalGrants, reasonText, t, call, error,
@@ -26,6 +27,8 @@ export function useRoleAdmin({
   const verifyResult = ref('')
 
   const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
+  // Grants from this page are repository roles only. Organization roles change through
+  // the member list (primary role) and ownership transfer; custom roles are repo-domain.
   const grantRoles = computed(() => roles.value.filter((r) => r.role_domain === 'repo'))
   function onGrantKindChange() {
     grantKind.value = 'repo'
@@ -158,6 +161,7 @@ export function useRoleAdmin({
         const text = String((e && e.message) || '')
         const retryable = status === 502 || status === 503 || /\(502\)|\(503\)/.test(text)
         if (!retryable || attempt === 1) break
+        // rationale: 502/503 瞬断重试前等待 300ms，避免连续打满网关。
         await new Promise((resolve) => setTimeout(resolve, 300))
       }
     }

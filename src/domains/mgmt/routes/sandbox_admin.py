@@ -82,7 +82,6 @@ def query_sandbox_audit(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """查询某任务的沙箱审计记录。"""
     _validate_task_id(task_id)
     events = _sandbox_audit_events(request, task_id)
     total = len(events)
@@ -98,7 +97,6 @@ def query_sandbox_alerts(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """查询某任务的安全告警。"""
     _validate_task_id(task_id)
     events = _sandbox_audit_events(request, task_id)
     alerts = [e for e in events if e.get("kind") == "security_alert"]
@@ -115,7 +113,6 @@ def query_external_api_audit(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """查询某任务的外部 API 调用审计记录。"""
     _validate_task_id(task_id)
     events = _external_api_audit_events(request, task_id)
     total = len(events)
@@ -169,7 +166,6 @@ def list_whitelist(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """列出白名单规则。"""
     from src.kernel.bulk_read import reader
     with reader() as _r:
         if backend_name:
@@ -199,7 +195,6 @@ def create_whitelist(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """新增白名单规则。"""
     method = body.method.upper()
     scheme = body.scheme.lower()
     if method not in _VALID_METHODS:
@@ -244,7 +239,6 @@ def update_whitelist(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """更新白名单规则。"""
     method = body.method.upper()
     scheme = body.scheme.lower()
     if method not in _VALID_METHODS:
@@ -289,7 +283,6 @@ def delete_whitelist(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """删除白名单规则。"""
     db, db_lock = _get_db()
     with db_lock:
         cursor = db.execute(
@@ -319,7 +312,6 @@ def list_paths(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """列出文件系统路径。"""
     from src.kernel.bulk_read import reader
     with reader() as _r:
         if backend_name:
@@ -348,7 +340,6 @@ def create_paths(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """新增文件系统路径。"""
     if body.access not in _VALID_ACCESS:
         raise HTTPException(status_code=400, detail=f"Invalid access: {body.access}")
     db, db_lock = _get_db()
@@ -378,7 +369,6 @@ def update_paths(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """更新文件系统路径。"""
     if body.access not in _VALID_ACCESS:
         raise HTTPException(status_code=400, detail=f"Invalid access: {body.access}")
     db, db_lock = _get_db()
@@ -412,7 +402,6 @@ def delete_paths(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """删除文件系统路径。"""
     db, db_lock = _get_db()
     with db_lock:
         cursor = db.execute("DELETE FROM grape_t_engine_sandbox_paths WHERE id=?", (path_id,))
@@ -431,7 +420,6 @@ def list_config(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """列出沙箱配置。"""
     from src.kernel.bulk_read import reader
     with reader() as _r:
         if runtime_id:
@@ -462,7 +450,6 @@ def update_config(
     user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """更新沙箱配置。"""
     if body.sandbox_mode not in _VALID_MODES:
         raise HTTPException(status_code=400, detail=f"Invalid sandbox_mode: {body.sandbox_mode}")
     if body.degrade_policy not in _VALID_DEGRADE:

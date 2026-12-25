@@ -1,3 +1,13 @@
+/*
+ * Issue #3355 — 切片3：详情抽屉参数段（A4 personal overlay）
+ *
+ * Seam（用户可见行为）：
+ *   抽屉内可编辑插件运行参数的个人默认值——manifest.commands 双格式解析出
+ *   参数表（string/number/boolean/enum 类型化控件）；GET
+ *   /api/plugins/{name}/config 回填个人覆盖值并标注来源；PUT
+ *   /api/plugins/{name}/config 仅提交被改动且非空的键（保存前 diff 原值，
+ *   不全量写回覆盖默认值）；保存后重开抽屉值持久。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

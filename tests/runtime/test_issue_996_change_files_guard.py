@@ -126,7 +126,7 @@ def _scope():
 def test_guard_hit_skips_cleanup_and_marks_impact():
     removed = []
     scripts = {
-        "scripts/check-docs.sh": "test -f docs/" "issue-996/spec.md\n",
+        "scripts/check-docs.sh": "test -f docs/issue-996/spec.md\n",
         "tests/check_other.sh": "echo ok\n",
     }
     scope = _scope()
@@ -150,7 +150,7 @@ def test_guard_hit_skips_cleanup_and_marks_impact():
 
 def test_no_guard_hit_cleans_normally_without_impact_field():
     removed = []
-    scripts = {"scripts/check-other.sh": "grep docs/" "issue-1/spec.md\n"}
+    scripts = {"scripts/check-other.sh": "grep docs/issue-1/spec.md\n"}
     result = clean_issue_artifacts(
         _scope(), targets=["docs/issue-996/spec.md"],
         scripts=scripts, remover=lambda items: removed.extend(items),
@@ -237,18 +237,18 @@ def test_guard_impact_helpers():
     assert not is_guard_script("scripts/deploy.sh")
     impact = scan_guard_impact(
         ["docs/issue-996/spec.md"],
-        {"tests/check-docs.sh": "cat docs/" "issue-996/*", "scripts/check-all.sh": "echo ok"},
+        {"tests/check-docs.sh": "cat docs/issue-996/*", "scripts/check-all.sh": "echo ok"},
     )
     assert impact == {"scripts": ["tests/check-docs.sh"], "breaking": True}
 
 def test_guard_matching_accepts_prefixed_references():
     target = ["docs/issue-996/spec.md"]
     for ref in (
-        "test -f ./docs/" "issue-996/spec.md",
-        "test -f $ROOT/docs/" "issue-996/spec.md",
-        "test -f /home/u/r/docs/" "issue-996/spec.md",
-        "rm -rf ./docs/" "issue-996/",
-        "cat ../repo/docs/" "issue-996/spec.md",
+        "test -f ./docs/issue-996/spec.md",
+        "test -f $ROOT/docs/issue-996/spec.md",
+        "test -f /home/u/r/docs/issue-996/spec.md",
+        "rm -rf ./docs/issue-996/",
+        "cat ../repo/docs/issue-996/spec.md",
     ):
         impact = scan_guard_impact(target, {"scripts/check-docs.sh": ref})
         assert impact == {"scripts": ["scripts/check-docs.sh"], "breaking": True}, ref
@@ -257,10 +257,10 @@ def test_guard_matching_accepts_prefixed_references():
 def test_guard_matching_rejects_unrelated_sibling_paths():
     target = ["docs/issue-996/spec.md"]
     for ref in (
-        "test -f docs/" "issue-996.md",
-        "test -f docs/" "issue-996.tar.gz",
-        "test -f docs/" "issue-9960/spec.md",
-        "test -f notdocs/" "issue-996/spec.md",
+        "test -f docs/issue-996.md",
+        "test -f docs/issue-996.tar.gz",
+        "test -f docs/issue-9960/spec.md",
+        "test -f notdocs/issue-996/spec.md",
     ):
         impact = scan_guard_impact(target, {"scripts/check-docs.sh": ref})
         assert impact == {"scripts": [], "breaking": False}, ref
@@ -273,7 +273,7 @@ def test_nested_guard_scripts_are_scanned():
     assert not is_guard_script("src/scripts/check-docs.sh")
     impact = scan_guard_impact(
         ["docs/issue-996/spec.md"],
-        {"scripts/ci/check-docs.sh": "cat ./docs/" "issue-996/spec.md"},
+        {"scripts/ci/check-docs.sh": "cat ./docs/issue-996/spec.md"},
     )
     assert impact == {"scripts": ["scripts/ci/check-docs.sh"], "breaking": True}
 

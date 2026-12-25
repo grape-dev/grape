@@ -1205,20 +1205,6 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
             sk_bits.append(f"### {_d}\n{_sub}")
     skagents = "\n\n".join(sk_bits)
 
-    doc_index = _scan_markdown(work)
-    docs_only = _is_docs_only(doc_index)
-    unindexed = _codegraph_unindexed([files, arch, modules, chains])
-    if docs_only:
-        arch, modules, chains, files = _docs_graph_sections(doc_index)
-        tech, features, api, skagents = _docs_capability_sections(doc_index)
-        bg = "文档型仓库，无后台任务调度信息"
-        errh = "文档型仓库，无错误处理实现"
-        auth = "N/A（文档型仓库，无鉴权实现）"
-        deploy = "N/A（文档型仓库，无部署配置）"
-        integ = "N/A（文档型仓库，无外部集成定义）"
-        dmodel = "N/A（文档型仓库，无数据模型定义）"
-        cfg = "N/A（文档型仓库，无配置项定义）"
-
     meta["branches_analyzed"] = branches or ["main", "master"]
     if default_branch:
         meta["default_branch"] = default_branch

@@ -548,8 +548,8 @@ class TestInstallWorkerServiceUnitName:
         import subprocess
         h = self._harness()
         text = h.script_text()
-        start = text.index("umask 077")
-        end = text.index("_bwrap_ok() {", start)
+        start = text.index("# ===== 5. 写入接入配置")
+        end = text.index("# ===== 5.5 安装 bwrap", start)
         block = text[start:end]
         install_dir = tmp_path / "grape"
         etc_dir = install_dir / "etc"

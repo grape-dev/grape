@@ -1,15 +1,3 @@
-"""评审第 4 组（3）：pull_worker 自升级信任链（HTTPS + sha256 + systemd-run）。
-
-The pull worker downloads /api/runtime/install-pull and executes it as root.
-These tests pin the gates added in ``_maybe_self_upgrade``:
-
-- plain HTTP follows an HTTP controller base, or the single explicit GRAPE_ALLOW_INSECURE_HTTP opt-in;
-- a configured GRAPE_PULL_WORKER_SHA256 that does not match is refused;
-- a missing pin still proceeds over HTTPS (matching the full-worker download),
-  so existing pull workers without the env keep self-upgrading;
-- a matching pin launches the bootstrap through systemd-run (mocked), preserving
-  the existing heartbeat self-upgrade semantics.
-"""
 from __future__ import annotations
 
 import hashlib

@@ -15,8 +15,8 @@ _FORBIDDEN_IMPORT_RE = re.compile(
 
 
 
-_WHOAMI_BLOCK_START = '_whoami_json=""'
-_WHOAMI_BLOCK_END = 'CRED_TYPE="$(printf'
+_WHOAMI_BLOCK_START = "# ===== whoami"
+_WHOAMI_BLOCK_END = "# 解析（不依赖 jq"
 
 
 def _split_whoami_block(src: str) -> "tuple[str, str, str]":

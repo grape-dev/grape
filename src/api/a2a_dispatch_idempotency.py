@@ -127,7 +127,6 @@ ISSUE_TASK_BLOCK_CODES = (
     A2A_TASK_FAILED_REASON,
     A2A_ISSUE_CLOSED_REASON,
 )
-"""A2A 因 Issue 任务/Issue 生命周期被拒的稳定原因码（task_failed 同族预留）。"""
 
 _VOLATILE_KEYS = frozenset({
     "source_seq", "source_event_seq", "ref_seq", "event_seq", "seq",

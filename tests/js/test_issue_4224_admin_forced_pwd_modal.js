@@ -1,3 +1,10 @@
+/*
+ * 管理台受限态强制改密弹窗（Issue #4224 源码级回归断言）
+ *
+ * 需求：
+ *   - 服务端在初始/默认口令未改密时只签发受限 token，其余管理接口 403 PASSWORD_CHANGE_REQUIRED；
+ *   - 管理台必须把 403/PASSWORD_CHANGE_REQUIRED 与 pwd_initial 两种来源都收敛到「不可跳过的改密弹窗」。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

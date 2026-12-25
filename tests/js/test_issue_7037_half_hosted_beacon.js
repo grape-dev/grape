@@ -1,3 +1,17 @@
+/*
+ * Issue #7037 — 半截托管感叹号信标 + 设置页「仓库接入」单一修复动作
+ *
+ * 运行：node tests/js/test_issue_7037_half_hosted_beacon.js
+ *
+ * 锁住的行为：
+ *   1. 半截托管卡片挂感叹号信标；点击写入 currentRepo 后跳设置页；
+ *   2. 信标渲染条件复用 isHalfHosted，并覆盖后端终态 admin_required；
+ *   3. 设置页按 credential_missing_fields 渲染缺失清单；
+ *   - 设置页把修复收成一个按钮（先平台自愈、再用我的账号托管），不再让人挑；
+ *   5. 动作接口落在 /repos/{owner}/{name}/webhook/rebuild|webhook/secret|rehost；
+ *   6. zh/en 新增词条两侧齐备且键集合一致；
+ *   7. credential-health 常量声明 admin_required（不写裸字面量）。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -56,6 +70,8 @@ function cardBlock() {
 check('半截托管卡片挂感叹号信标并跳设置页', function () {
   assert.ok(/project-card-beacon/.test(VIEW), '应有感叹号信标元素');
   assert.ok(VIEW.includes("t('repos.card.half_hosted_beacon')"), '信标应引用专属词条');
+  // 复审 CS1-14：交接收进 lib/repos-bind-handoff.js（setItem + 写库兜底单点），
+  // 视图侧只调 stashCurrentRepo，不再自己拼 state。
   assert.ok(/stashCurrentRepo/.test(HANDOFF), '交接实现在共享模块');
   assert.ok(/CURRENT_REPO_KEY = 'currentRepo'/.test(HANDOFF), '交接键名单源');
   assert.ok(/sessionStorage\.setItem\(CURRENT_REPO_KEY/.test(HANDOFF), '交接真正写入');
@@ -72,6 +88,8 @@ check('信标只在半截托管/需授权行出现', function () {
 });
 
 check('凭据齐备时残留流程态不再亮信标（列表与工作台结论一致）', function () {
+  // 齐备行即便 host_status 残留 'webhook_pending'/'partial'，列表信标也不得点亮；
+  // 工作台只认 webhook_state 时两者结论须一致，缺 webhook 由 missing[] 表达。
   const fn = funcBody(VIEW, 'isHalfHosted');
   assert.ok(/credential_complete === true/.test(fn), '凭据齐备必须先短路');
   const i0 = fn.indexOf('credential_complete === true');
@@ -83,6 +101,7 @@ check('凭据齐备时残留流程态不再亮信标（列表与工作台结论�
 });
 
 check('凭据齐备时信标行为上不亮（函数实跑，不只结构断言）', function () {
+  // 结构断言挡不住逻辑写反：这里把 isHalfHosted 抠出来在沙箱里真跑一遍。
   const body = funcBody(VIEW, 'isHalfHosted');
   const stub = [
     "const CREDENTIAL_HOST_STATUS={MISSING:'credential_missing',PARTIAL:'partial',",
@@ -172,6 +191,8 @@ check('主结论按「托管行存在」判定，半截托管不再渲染成未�
   const half = funcBody(VIEW, 'isHalfHosted');
   assert.ok(/isManaged\(r\)/.test(half), '信标要求托管行存在');
   assert.ok(/credential_complete/.test(half), '信标认后端 credential_complete');
+  // CS1-06（复审 Required）：实测失效（401/403 投影）与缺项同亮信号灯，
+  // 卡片不能把「已绑但用不了」渲染成绿色「已托管」。
   const invalid = funcBody(VIEW, 'isCredentialInvalid');
   assert.ok(/CREDENTIAL_HOST_STATUS\.EXPIRED/.test(invalid) && /CREDENTIAL_HOST_STATUS\.DENIED/.test(invalid),
     '失效判定必须同时认 expired 与 denied');
@@ -180,6 +201,7 @@ check('主结论按「托管行存在」判定，半截托管不再渲染成未�
   assert.ok(/status_credential_(expired|denied)/.test(title),
     '失效态要有自己的说明文案，不能套「凭据未补全」');
   const managed = funcBody(VIEW, 'isManaged');
+  // CS1-14：判定本体在 lib/repos-managed.js（in_managed 为权威），视图只保留别名。
   assert.ok(/isRepoManaged/.test(managed), '主结论必须复用 lib 的单一判定');
   const LIB = fs.readFileSync(
     path.join(ROOT, 'src/api/frontend/app/src/lib/repos-managed.js'), 'utf8');
@@ -219,14 +241,20 @@ check('写仓前兜底 409 REPO_CREDENTIAL_INCOMPLETE 已落地', function () {
 
 
 check('「一键修复」失败文案按错误码本地化（不留中文单语回退）', function () {
+  // 复审第6轮 D1：这条路径可达的码必须全部有词条，且末级要能落到全局 error.<code> 表；
+  // 否则 en 界面会回退后端中文 message。
   const fn = funcBody(SETTINGS, '_errText');
   assert.ok(/message_key/.test(fn), '优先消费后端本地化键');
   assert.ok(/_ERR_KEYS\[code\]/.test(fn), '按 error_code 映射词条');
   assert.ok(/tOr\('error\.' \+ code/.test(fn), '末级回退全局 error.<code> 表');
+  // 码集合不在这里手抄：那样后端新增码时本断言仍绿（真实发生过）。
+  // 「可达码 ⊆ 词条」由 tests/api/test_issue_7037_error_code_locale_coverage.py
+  // 从后端 raise 站点派生校验；这里只钉前端兜底链的形态与入口存在。
   assert.ok(_COVERAGE_GATE.indexOf('ACTION_ENDPOINTS') > 0,
     '覆盖门禁必须从四个动作入口出发派生可达码');
   assert.ok(_COVERAGE_GATE.indexOf('_closure') > 0,
     '必须沿调用图闭包抽取（入口自己通常不抛码）');
+  // 词条本身中英双语都要在（en 不能缺键）
   ['err_credential_rejected', 'err_webhook_action_failed', 'err_repo_key_invalid',
     'err_repo_moved', 'err_repo_deleted', 'err_not_repo_owner'].forEach(function (k) {
     assert.ok(ZH.host[k], 'zh 缺词条: ' + k);

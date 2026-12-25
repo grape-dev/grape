@@ -1,3 +1,83 @@
+# Grape Docker Compose——四容器 + nginx（Issue #699 Phase 6，TC-6.3）
+#
+# 改造自单容器 backend 布局：四个应用容器各跑一个进程
+#   grape-server         Mgmt    :38080（用户面 API / IM WS / 前端托管）
+#   grape-event-server   Event   :38081（webhook / A2A）
+#   grape-worker-server  Worker  :38082（runtime 协议 / tasks / chat 执行）
+#   grape-insight-server Insight :38083（可观测性 / 仪表盘）
+# 外加 nginx 容器按路径分流（nginx-grape-compose.conf）。
+#
+# 单机模式默认（SQLite，裸表名，grape-data 卷共享）；
+# 集群模式把 DEVOPS_DB_BACKEND=mysql + DEVOPS_DB_* 写入 .env 后 up。
+#
+# 跨进程共享的文件必须落在同一个命名卷上（容器之间不共享可写层）：
+#   grape-data   SQLite 库 + 沙箱审计路径事实（<data>/state/sandbox-audit-paths.json）
+#   grape-audit  沙箱审计 JSONL 本身（默认 /var/log/grape/，写侧在 worker 进程，
+#                读侧在 mgmt 进程）。漏挂时写侧在容器本地盘 makedirs 成功，读侧
+#                父目录不存在，/admin/sandbox/audit/* 恒 503 log_unreadable。
+#
+# 用法：cd deploy && docker compose up -d && sleep 30 && docker compose ps
+#      健康检查：curl -s http://localhost/api/health
+#
+# 安全配置与变量来源（生产部署必读）：
+#   - 密钥首选配在宿主机 configs/security.json（整目录挂进容器）：
+#       jwt.secret_keys + kid_current           用户面签名轮换池（生产判据下必填）
+#       admin_jwt.secret_keys + kid_current    管理端 token 签名轮换池（签发带 kid、验签按 kid 查池）
+#       llm_broker.secret_keys + kid_current   LLM broker 票据 HMAC 轮换池（tkh1 格式不变，验签 try-all）
+#       credential_keys / credential_kdf_salt  凭据信封密钥环与派生盐
+#       key_rotation                           自动轮换策略（默认全关；mode 必填；mgmt 内置调度）
+#     池格式 kid:secret（逗号分隔）；每个 secret ≥32 字符，不得等于 JWT_SECRET 或 jwt.secret_keys 任一
+#     secret；secret_keys 非空时 kid_current 必须在池内（只有 kid_current 无池也非法）；池内 <32 的 kid
+#     验签直接拒绝（即使 kid_current 命中）；无 kid 旧 token 保留 env 回退（生产下不能据此签发）。
+#     credential_keys：kid 先去空白且仅允许 [A-Za-z0-9_.-]、密钥须 32 字节 base64；独立 kid 不得复用
+#     JWT_SECRET/jwt.secret_keys 原文/base64/sha256/HKDF，也不得等于 dev 公钥 b"0"*32（运行时与 011 同样
+#     拒绝；空/非法 kid、坏 base64/长度 → 启动门禁报错、运行时签发整环拒绝，读侧/audit 保留有效项）。
+#     池与 key_rotation 策略约 1s 内热加载（容器读同一挂载文件，无需重启）；credential_keys、env（含
+#     GRAPE_FORBID_DERIVED_CREDENTIAL_READ）与启动门禁仍需重启相关容器。**last-known-good**：已成功加载
+#     后，读取/解析失败、缺失、顶层非对象或字段类型错误保留旧配置并告警（不清空/不降级）；首次启动无
+#     last-good 时缺失按空配置、坏 JSON 返回空并重试，生产判据需同时设 GRAPE_HOST_ENV/prod DB 标记兜底。
+#   - 仓库根目录 .env 经下面每个服务的 env_file: ../.env 注入容器：ADMIN_JWT_SECRET /
+#     GRAPE_LLM_TOKEN_SECRET（均为可选兼容回退：单密钥无 kid 轮换；首次上线直接用池时可省略；仅已上过
+#     env-only 版本或分支前已有旧 env 时用于兼容旧 token/旧票据）、GRAPE_HOST_ENV、DEVOPS_DB_*、OBS_* 等
+#     写在这里；environment 列表中的同名变量会覆盖 env_file。
+#   - JWT_SECRET 由下面 environment 的 ${JWT_SECRET:?JWT_SECRET required} 插值提供：手工执行
+#     `docker compose -f deploy/docker-compose.yml` 时必须 export 到运行 compose 的 shell（或写入
+#     deploy/.env），只写在仓库根 .env 不满足该插值；`quickstart.py --docker` 会用 `--env-file .env`
+#     读取仓库根 .env，无需手工 export。
+#   - 启动门禁只在 mgmt（grape-server）：**用户 jwt 池非法在任何环境都拒绝启动**（输出「JWT 密钥池配置
+#     错误：...」）；**生产判据（env=production 或 DB/主机 prod 标记）命中且无池 → 禁止签发/生产门禁要求
+#     池（强 JWT_SECRET 也不放行）；池内 <32 的 kid 验签直接拒绝**。生产判据下还校验管理端签名密钥
+#     （admin_jwt 池或 env）、credential_keys、密钥弱/复用/材料同源；管理端运行时签发/验签/热加载复用同一
+#     材料校验（热改池复用 JWT 材料后签发抛错、旧/伪造 admin token 验签拒绝）。worker-server（runtime）/
+#     event/insight 不跑启动门禁，缺 credential_keys 在首次读写任务快照时失败、credential 材料复用/dev 公钥/
+#     非法环在签发时抛 `KeyringConfigError`、jwt 池非法在首次签发/验签时 fail-closed；broker 密钥不在启动
+#     门禁内。上线前逐进程核对 security.json/env 一致（见 docs/security/credential-key-separation.md §3.5）。
+#   - 上线顺序：先配密钥（含用户 jwt 池）→ 升级代码（派生读开关保持关）→ 维护窗口停写跑迁移 011（默认
+#     未登记表列扫描；命中未接受 exit 2；--no-scan-unlisted 不再显示「自检通过」而明确覆盖未证明；目标 kid
+#     复用材料/dev 公钥/非法 kid → exit 2；DB 连接/拓扑/计划/备份/改写/复核异常统一 exit 2；--apply 后
+#     复核/dry-run 干净）→ 校验 → 逐台 canary 开启派生读开关 → 轮换 JWT_SECRET。
+#     首次上线：直接配 jwt / admin_jwt / llm_broker 池即可，无需 ADMIN_JWT_SECRET / GRAPE_LLM_TOKEN_SECRET env。
+#     管理端轮换：加新 kid → 切 admin_jwt.kid_current → 旧 token 过期（access 15 分钟 / refresh 7 天滚动）
+#     后移除旧 kid。仅 env-only 中间版本环境需短暂保留 env 验旧无 kid token。
+#     LLM broker 轮换：所有验签进程（含 external 数据面）先加新 key → 切 llm_broker.kid_current → 等最大票
+#     TTL（RUNTIME_TASK_TIMEOUT+300s，默认 3900s/65 分钟；ctrl 票 30s）→ 移除旧 key。分支前已在用 env 时，
+#     首次切池可把旧 secret 作为旧 kid 纳入池（无需 env）或短暂保留 env 至旧票过期；不是长期迁移窗口。
+#     自动轮换（可选，默认关）：configs/security.json 配 key_rotation（必须 enabled=true + 显式 mode +
+#     域 enabled + 该域已配池；single_host 单机原子且不等待传播，默认 --workers 2 请设单 worker 或改
+#     shared；多主/多实例须 shared 且所有签发/验签方共享同一份 security.json 同一 realpath/挂载，否则保持
+#     关闭；shared 用 DB leader + 两阶段 stage→等 propagation_seconds→finalize，leader TTL 按启用域数放大，
+#     抢不到/DB 锁异常 fail-safe 跳过只告警；独立 CLI shared 操作需先绑定 kernel ports，绑定失败/
+#     PortNotBound 退出 1；mgmt/grape-server 进程内调度、无需外部 cron；首轮只写基线、到期轮换、宽限后
+#     prune（llm_broker 省略时按票 TTL+余量推导 ≈70 分钟；显式 grace 小于票 TTL 拒绝轮换，--status 给 grace_ttl_error/warnings）；文件锁 POSIX 失败 fail-closed、原子写保留目标 uid/gid（无法保留拒绝
+#     替换）、pending 异常清理孤儿 staged key、锁内 mode/enabled 变化中止；credential_keys 不自动轮换）。
+#     查看/手动执行：scripts/rotate_security_keys.py --status/--run-due/--rotate/--prune；--run-due 在
+#     enabled=true 且 mode 未声明/非法时退出 1；通配 --rotate 全域名无池/security.json 缺失/非法 mode 退出 1；shared
+#     --prune 无到期 key 不抢 leader。**证据项未关闭**：B-01（011 回滚演练/规模测量）、B-02（轮换
+#     Metrics/Traces/告警）、C-05（shared 真实 DB leader/共享盘/多实例演练）；完成前不要声称已回滚演练/
+#     已监控/shared 已验收（详见 key-rotation §9 与 credential §4）。
+#     详见 SETUP.HUMAN.zh.md「生产与安全配置」、docs/security/key-rotation.md、
+#     docs/security/admin-auth-and-xff-hardening.md、docs/llm-broker-dataplane-contract-v1.md 与
+#     docs/security/credential-key-separation.md。
 services:
   grape-server:
     build:
@@ -14,17 +94,20 @@ services:
       - GRAPE_PROCESS_ROLE=server
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
       - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
     env_file:
       - path: ../.env
         required: false
     volumes:
       - grape-data:/app/data
+      # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
       - grape-audit:/var/log/grape
       - ../configs:/app/configs
       - ../.grape/skills:/app/.grape/skills
       - ../examples:/app/examples
     restart: unless-stopped
+    # Issue #3847：给 SIGTERM 排空留出窗口（与 systemd TimeoutStopSec=45 对齐）
     stop_grace_period: 45s
     logging: &default-logging
       driver: json-file
@@ -53,20 +136,24 @@ services:
       - GRAPE_PROCESS_ROLE=event
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
       - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
     env_file:
       - path: ../.env
         required: false
     volumes:
       - grape-data:/app/data
+      # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
       - grape-audit:/var/log/grape
       - ../configs:/app/configs
       - ../.grape/skills:/app/.grape/skills
     restart: unless-stopped
+    # Issue #3847：给 SIGTERM 排空留出窗口（与 systemd TimeoutStopSec=45 对齐）
     stop_grace_period: 45s
     logging: *default-logging
     healthcheck:
       <<: *app-healthcheck
+      # Event 进程只挂载 /health（server_common.attach_health），无 /api/health
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:38081/health')"]
 
   grape-worker-server:
@@ -84,21 +171,30 @@ services:
       - GRAPE_PROCESS_ROLE=worker
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
       - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
+      # Issue #3749：worker trace 中继上游（LGTM OTLP/HTTP 基址，不含 /v1/traces）。
+      # 仅本容器承接 POST /api/runtime/traces；留空 = 中继禁用（恒 503）。
       - OTLP_RELAY_TARGET=${OTLP_RELAY_TARGET:-}
     env_file:
       - path: ../.env
         required: false
     volumes:
       - grape-data:/app/data
+      # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
       - grape-audit:/var/log/grape
+      # Issue #7417（C5 灰度阶段一）：worker 跑 agent 执行环境，只读消费 configs。
+      # `:ro` 只收口写入面，容器内仍可 read 到凭据文件；读取面归 C5 第二阶段。
+      # entrypoint 对 worker 跳过写盘。
       - ../configs:/app/configs:ro
       - ../.grape/skills:/app/.grape/skills
     restart: unless-stopped
+    # Issue #3847：给 SIGTERM 排空留出窗口（与 systemd TimeoutStopSec=45 对齐）
     stop_grace_period: 45s
     logging: *default-logging
     healthcheck:
       <<: *app-healthcheck
+      # Worker 进程只挂载 /health（server_common.attach_health），无 /api/health
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:38082/health')"]
 
   grape-insight-server:
@@ -116,16 +212,19 @@ services:
       - GRAPE_PROCESS_ROLE=insight
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
+      # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
       - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
     env_file:
       - path: ../.env
         required: false
     volumes:
       - grape-data:/app/data
+      # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
       - grape-audit:/var/log/grape
       - ../configs:/app/configs
       - ../.grape/skills:/app/.grape/skills
     restart: unless-stopped
+    # Issue #3847：给 SIGTERM 排空留出窗口（与 systemd TimeoutStopSec=45 对齐）
     stop_grace_period: 45s
     logging: *default-logging
     healthcheck:
@@ -143,10 +242,22 @@ services:
     ports:
       - "80:80"
     volumes:
+      # 四进程分流配置（upstream 指向 compose 服务名）。
+      # 挂载目标故意取 `default.conf`：nginx:alpine 镜像自带 /etc/nginx/conf.d/default.conf
+      # （欢迎页，listen 80 + server_name localhost）。若按原名挂成 grape.conf，则
+      # conf.d/*.conf 按字母序 include，default.conf(d) 排在 grape.conf(g) 之前成为
+      # 「默认 server」，把 listen 80 的请求全劫走 → 访问首页只吐 nginx 欢迎页、
+      # 且健康检查 wget /api/health 落在 default.conf 上 404 → 容器永远 unhealthy。
+      # 用 default.conf 覆盖欢迎页后，grape 分流配置是唯一 server 块，诉求/探活才走得通。
       - ./nginx-grape-compose.conf:/etc/nginx/conf.d/default.conf:ro
+      # Issue #3847：grape.conf 内 include 的公共片段必须一并挂进容器，否则 nginx
+      # 启动即 [emerg] open() failed（include 路径相对 prefix /etc/nginx 解析）。
+      # 只能逐个挂载 .inc：整目录挂载会把 nginx-grape*.conf 一并纳入 conf.d/*.conf
+      # 的自动 include，产生重复 upstream / 重复 listen 冲突。
       - ./nginx-grape-upstream.inc:/etc/nginx/conf.d/nginx-grape-upstream.inc:ro
       - ./nginx-grape-upstream-keepalive.inc:/etc/nginx/conf.d/nginx-grape-upstream-keepalive.inc:ro
     restart: unless-stopped
+    # Issue #3847：给 SIGTERM 排空留出窗口（与 systemd TimeoutStopSec=45 对齐）
     stop_grace_period: 45s
     logging: *default-logging
     healthcheck:

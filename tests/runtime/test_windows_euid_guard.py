@@ -60,7 +60,7 @@ def test_windows_daemon_keeps_boot_log():
 def test_windows_installer_prechecks_before_stopping_old_worker():
     s = PS1_INSTALL.read_text(encoding="utf-8")
     check_at = s.find("--self-check")
-    stop_at = s.find("Get-CimInstance Win32_Process", check_at)
+    stop_at = s.find("停掉旧 daemon")
     assert check_at != -1, "install-worker.ps1 缺启动预检（--self-check）"
     assert stop_at != -1, "install-worker.ps1 结构变了：找不到停旧 daemon 段"
     assert check_at < stop_at, "启动预检必须在停旧 worker 之前执行，否则失败即离线"
@@ -71,6 +71,6 @@ def test_posix_installer_prechecks_before_stopping_old_worker():
     check_at = s.find("_start_check")
     assert check_at != -1, "install-worker.sh 缺 _start_check 启动预检"
     assert s.count("--self-check") >= 1
-    stop_at = s.find("stop_own_worker", s.find("--self-check"))
+    stop_at = s.find("stop_own_worker", s.find("# ===== 6."))
     assert stop_at != -1
     assert check_at < stop_at

@@ -21,7 +21,7 @@
       </div>
     </div>
 
-    
+    <!-- 无邮箱配置提示（预置 DOM，按注入状态显示，零闪动） -->
     <div id="forgotNotConfigured" class="auth-panel" v-show="!emailConfigured" style="text-align: center; padding: 40px 20px">
       <p style="color: var(--t2); font-size: 14px; line-height: 1.6">
         <span data-i18n="app.login.forgot_email_not_configured">邮箱服务未配置，请联系管理员重置密码</span>
@@ -29,7 +29,7 @@
       </p>
     </div>
 
-    
+    <!-- Step 1：输入邮箱 -->
     <div id="forgotStep1" class="auth-panel" v-show="emailConfigured && step === 1">
       <form @submit.prevent="sendForgotCode">
         <div class="field-group">
@@ -56,7 +56,7 @@
       </form>
     </div>
 
-    
+    <!-- Step 2：验证码 + 新密码 -->
     <div id="forgotStep2" class="auth-panel" v-show="emailConfigured && step === 2">
       <form @submit.prevent="resetPassword">
         <div class="field-group">
@@ -138,7 +138,7 @@
       </form>
     </div>
 
-    
+    <!-- Step 3：成功 -->
     <div id="forgotStep3" v-show="step === 3">
       <div class="auth-success">
         <div class="success-icon">

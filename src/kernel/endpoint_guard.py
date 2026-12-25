@@ -1,18 +1,3 @@
-"""Outbound endpoint guard for operator-supplied URLs (SSRF / scheme policy).
-
-Contract:
-- default policy: ``http`` and ``https`` are both accepted (operator-supplied
-  endpoints on internal deployments), any non-empty host is accepted, no
-  userinfo, port within 1..65535; non-http schemes and malformed URLs rejected.
-  Internal/private Host checks are available as an explicit strict option
-  (``require_public=True`` / ``assert_public_host``) but are off by default so
-  internal HTTP deployments run without extra env flags;
-- DNS answers can be checked right before a request when a caller opts into the
-  strict policy;
-- requests never follow redirects and time out within ``MAX_TIMEOUT_SEC``;
-- :class:`EndpointGuardError` carries a stable ``code`` for logs/clients. Messages
-  never echo credentials: URLs with userinfo are rejected before use.
-"""
 from __future__ import annotations
 
 import ipaddress
@@ -113,18 +98,6 @@ def _check_host_static(host: str) -> None:
 
 def validate_endpoint_url(url: str, *, allow_http: bool = True,
                           require_public: bool = False) -> str:
-    """Validate a user/admin supplied endpoint; returns the trimmed URL.
-
-    Default policy is deployment-friendly: ``http`` and ``https`` both accepted,
-    internal/private hosts accepted (存量内网 HTTP 部署不改任何配置即可运行).
-    ``allow_http=False`` / ``require_public=True`` remain available as explicit
-    strict options for callers that want them. Structural checks are always on
-    (scheme http/https, host required, no userinfo, valid port).
-
-    Static only (no DNS): safe for write paths. When a caller passes
-    ``require_public=True`` it should also call :func:`assert_public_host`
-    immediately before an outbound request to close DNS-rebinding gaps.
-    """
     raw = str(url or "").strip()
     if not raw:
         raise EndpointGuardError(CODE_REQUIRED, "endpoint is required")
@@ -160,15 +133,6 @@ def validate_endpoint_url(url: str, *, allow_http: bool = True,
 
 
 def validate_provider_endpoint_url(url: str, *, allow_http: bool = True) -> str:
-    """Validate a sandbox-provider endpoint (admin-configured, worker-consumed).
-
-    Same default-relaxed policy as :func:`validate_endpoint_url`: internal and
-    public hosts, ``http`` and ``https`` all accepted without env flags, so
-    existing internal HTTP Provider deployments keep working after upgrade.
-    Structural checks stay (scheme http/https, host required, no userinfo,
-    valid port). Legacy ``GRAPE_ALLOW_INSECURE_HTTP`` /
-    ``GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT`` are accepted as harmless no-ops.
-    """
     return validate_endpoint_url(url, allow_http=allow_http, require_public=False)
 
 

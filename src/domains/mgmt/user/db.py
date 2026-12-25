@@ -6155,18 +6155,6 @@ def get_repo_credential_value(repo_key: str, cred_type: str) -> str:
         return ""
 
 
-"""用户系统数据库：users/credentials/vms/skills 表管理
-
-D32 迁移完成后 user_accounts 表为死表，不再被业务代码读取。
-Issue #1588 B 批：老表包装函数（create_user/get_user/get_user_by_username/list_users/
-delete_user/update_password/verify_user/get_token_version/increment_token_version/
-save_user_account/delete_user_account 等 16 个包装、其私有别名与字段常量）
-已整体删除——新代码一律使用 src/domains/mgmt/auth/grape_account_db.py：
-  账号 CRUD → create_grape_account/get_grape_account_by_id/get_grape_account_by_username
-  密码/校验 → update_password/verify_grape_account
-  token_version → grape_account_db.get_token_version/increment_token_version
-  外部绑定 → create_external_identity/get_external_identity
-"""
 
 _SPLIT_KEY_USAGE = {
     "browser_callback_url": "浏览器回调",

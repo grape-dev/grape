@@ -174,18 +174,6 @@ from src.domains.mgmt.auth import grape_account_db
 
 from src.domains.mgmt.routes import scenes as scenes_mod
 
-"""Issue #542 回归测试：/api/scenes/branches TTL 缓存。
-
-覆盖：
-1. 命中：TTL 内第二次请求不穿透外部 API（mock 仅被调用一次），响应带 cached=True；
-2. refresh=1：绕过缓存强制穿透；
-3. 建分支成功后缓存失效（新分支立即可见）；
-4. TTL 过期后重新穿透；
-5. 失败（502）不入缓存。
-
-D44/S66 接缝：本路由分支传输已迁统一命令层 VcsApiClient（卡驱动），
-mock 目标按实现落点锚定（VcsApiClient._card_or_legacy_get / create_branch）。
-"""
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 

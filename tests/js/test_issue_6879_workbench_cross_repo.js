@@ -1,3 +1,14 @@
+/*
+ * Issue #6879：工作台跨仓库数据串用回归（需求详情 ↔ 看板 ↔ 需求中心）。
+ *
+ * 覆盖按仓库收敛的真实行为（lib/repo-scope.js 是唯一入口，视图只调用）：
+ *   1. 仓库归属判定区分平台前缀同名仓，容忍大小写与无前缀写法；
+ *   2. 列表/看板卡片按当前仓库收敛，别仓（含跨平台同名仓）不得进入；
+ *   3. 「仓库全部」只对记录归属的同一仓库生效；
+ *   4. 卡片/列表/详情展示带平台标识的仓库名。
+ *
+ * 运行：node tests/js/test_issue_6879_workbench_cross_repo.js
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -70,6 +81,8 @@ check('视图复用唯一收敛入口，不留判仓副本', function () {
   assert.ok(!/function sameRepo\(/.test(VIEW), '视图自写了 sameRepo');
   assert.ok(!/function taskInRepo\(/.test(VIEW), '视图自写了 taskInRepo');
   assert.ok(!/function scopeTasks\(/.test(VIEW), '视图自写了 scopeTasks');
+  // TDZ：setup 期经 currentRepo() 调用壳门户，const 箭头函数会在初始化前抛
+  // ReferenceError 使需求中心无法挂载；壳门户必须以提升的函数声明提供。
   assert.ok(/function app\(\)/.test(VIEW), 'app 必须是函数声明（避免 TDZ）');
   assert.ok(/function API\(\)/.test(VIEW), 'API 必须是函数声明（避免 TDZ）');
   assert.ok(!/const app = /.test(VIEW), 'app 不得退回 const 定义');

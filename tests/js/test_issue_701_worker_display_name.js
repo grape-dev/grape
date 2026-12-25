@@ -1,3 +1,13 @@
+/*
+ * Issue #701：worker 显示名统一取值函数 workerDisplayName 单测
+ *
+ * 运行：node tests/js/test_issue_701_worker_display_name.js
+ *
+ * 契约：rc.name（runtime_credentials.name）为唯一来源；
+ *   - 正常名：原样返回（trim）
+ *   - 空名/空白名：返回统一占位符「未命名设备」（i18n common.unnamed_worker）
+ *   - 不回退 wk.device_name / wk.host_name
+ */
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');

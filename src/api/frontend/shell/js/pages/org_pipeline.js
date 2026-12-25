@@ -1,3 +1,6 @@
+// 组织流水线页面（Issue #2261：从组织详情页拆出的独立页面）
+// 需求与下派 / 下发看板 / 组织上下文 / 关联仓库 只在此页展示；
+// 组织详情页（organizations.js）保持原版，仅保留关联仓库区块与入口按钮。
 
 var _orgWorkbench = {
   org: null,
@@ -10,6 +13,7 @@ var _orgWorkbench = {
   initialTab: 'overview',
   pendingIssueIndex: -1,
   transferRepoIndex: -1,
+  // Issue #2236：上下文 / 知识库双 Tab 状态
   contexts: [],
   contextsError: '',
   knowledge: [],
@@ -17,7 +21,9 @@ var _orgWorkbench = {
   contentTab: 'context',
   knowledgeFilters: {kind: '', status: '', tag: '', q: ''},
   knowledgeContentCache: {},
+  // 正文读取失败的知识 id：大小无法校验，预览标注「大小未知」并阻断提交（避免按 0 字节绕过 64KB 上限）
   knowledgeContentFailed: {},
+  // Issue #2236：下派向导选择与预览
   dispatchContexts: [],
   dispatchKnowledge: [],
   dispatchContextMeta: {},
@@ -26,7 +32,10 @@ var _orgWorkbench = {
   dispatchSelection: {ctxIds: [], knowledgeIds: []}
 };
 
+// Issue #2236：下派携带内容客户端估算上限。与 #2235 服务端预览接口契约对齐前，
+// 先按 64KB 阻断，避免超限下派失败。
 var ORG_DISPATCH_CONTEXT_LIMIT_BYTES = 64 * 1024;
+// 与后端 knowledge.MAX_CONTENT_BYTES 默认值一致，仅用于表单本地预校验提示。
 var ORG_CONTENT_LIMIT_BYTES = 5 * 1024 * 1024;
 
 function _orgpEsc(value) {
@@ -35,6 +44,7 @@ function _orgpEsc(value) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+// provision_error 只带稳定码；已知码走语言包，其余原样展示。
 function _orgpProvisionErr(msg) {
   var code = String(msg || '').split(':')[0].trim();
   if (code === 'REPO_ALREADY_BOUND') {
@@ -148,6 +158,7 @@ function _orgSetTab(tab, dispatchPreset) {
   tab = allowed.indexOf(tab) >= 0 ? tab : 'overview';
   var prevTab = _orgWorkbench.activeTab;
   _orgWorkbench.activeTab = tab;
+  // Issue #2236：离开 context Tab 时清掉子页深链，避免刷新又回到上下文页
   if (prevTab === 'context' && tab !== 'context') _orgClearContentTabHash();
   var tabs = document.getElementById('orgTabs');
   if (!tabs) return;
@@ -177,6 +188,7 @@ function _orgSetTab(tab, dispatchPreset) {
     }
   }
   else if (tab === 'context') {
+    // Issue #2236：context 占位页替换为「组织上下文 + 知识库」双子页
     _loadOrgContext();
   }
   else _orgPanel('<div style="border:1px dashed var(--b);border-radius:12px;padding:44px 20px;text-align:center;color:var(--t3)">' +
@@ -184,12 +196,16 @@ function _orgSetTab(tab, dispatchPreset) {
     '<div style="font-size:12px">' + I18N.t("organizations.workbench.context_hint") + '</div></div>');
 }
 
+// ===== Issue #2236：组织上下文 + 知识库 =====
 
 function _orgCanEditContent(org) {
+  // org 详情仅返回 owner/admin/member；组织仓库 repo admin（maintainer）写权限由后端
+  // `_require_writer` 兜底，前端 403 时降级只读（不新增 capability 接口）。
   return _orgCanWrite((org || {}).role);
 }
 
 function _orgCanPublish(org) {
+  // 发布/废弃/归档 = org owner/admin（与 #2150 路由 `_require_admin` 一致）
   return _orgCanWrite((org || {}).role);
 }
 
@@ -234,7 +250,7 @@ function _orgUtf8Bytes(text) {
   var s = text === null || text === undefined ? '' : String(text);
   try {
     if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(s).length;
-  } catch (e) {  }
+  } catch (e) { /* 降级到手工统计 */ }
   var bytes = 0;
   for (var i = 0; i < s.length; i++) {
     var c = s.charCodeAt(i);
@@ -257,15 +273,18 @@ function _orgFormatBytes(n) {
 function _orgFmtTime(value) {
   if (!value) return '—';
   var s = String(value);
+  // 后端 org_context/org_knowledge 时间为服务器本地时间（无时区），仅在 ISO/带偏移时转换，
+  // 避免把本地时间当 UTC 再 +8 显示。
   if (s.indexOf('T') >= 0 || /Z$|[+-]\d{2}:\d{2}$/.test(s)) {
     try {
       if (typeof fmtLocalTime === 'function') return fmtLocalTime(value);
-    } catch (e) {  }
+    } catch (e) { /* 保持原值 */ }
   }
   return s;
 }
 
 function _orgUserName(ownerId) {
+  // D105：user id 为 uuid7 字符串，不能用 Number() 比较（否则 UUID 全变 0/NaN）。
   var id = String(ownerId === null || ownerId === undefined ? '' : ownerId).trim();
   if (!id || id === '0') return '—';
   var members = _orgWorkbench.members || [];
@@ -370,7 +389,7 @@ function _orgSyncContentTabHash(sub) {
     if (window.history && window.history.replaceState) {
       window.history.replaceState(window.history.state, '', _orgHashForContentTab(org.id, sub));
     }
-  } catch (e) {  }
+  } catch (e) { /* 深链同步失败不影响页面 */ }
 }
 
 function _orgClearContentTabHash() {
@@ -380,7 +399,7 @@ function _orgClearContentTabHash() {
     if (window.history && window.history.replaceState) {
       window.history.replaceState(window.history.state, '', '#organizations/' + encodeURIComponent(String(org.id)));
     }
-  } catch (e) {  }
+  } catch (e) { /* ignore */ }
 }
 
 function _orgContentShell(loading) {
@@ -874,6 +893,7 @@ function _orgSaveKnowledge(knowledgeId) {
     valid_until: value('orgKnValidUntil'),
     review_interval_days: Number(value('orgKnReviewInterval')) || 0
   };
+  // 后端 KnowledgeUpdateBody 不含 kind（类型不可变更），仅创建时提交
   if (!Number(knowledgeId || 0)) payload.kind = value('orgKnKind');
   var button = document.getElementById('orgKnSave');
   if (button) { button.disabled = true; button.textContent = I18N.t('organizations.context.saving'); }
@@ -953,6 +973,7 @@ function _orgOpenSettings() {
     app.showToast(I18N.t("organizations.workbench.readonly"));
     return;
   }
+  // 编辑组织入口收敛在组织详情页（Vue organizations 视图），这里直接跳当前组织详情
   app.nav('organizations', org.id);
 }
 
@@ -1010,6 +1031,8 @@ function _orgOpenScene() {
       fullName: parts.full, owner: parts.owner, name: parts.name, repoKey: org.org_repo_key || ''
     }));
   }
+  // 组织场景是仓库级本地场景（custom-*），必须走 scene-detail-local；
+  // scene-detail 是市场场景详情（参数为 market id），误用会 422。
   app.nav('scene-detail-local', org.org_scene_id);
 }
 
@@ -1204,10 +1227,12 @@ function _loadOrgDemands() {
 }
 
 
+// Issue #2267：组织需求进度展示（intake → dispatch → aggregate）
 function _orgDemandProgress(issue) {
   var n = Number(issue.issue_number || 0);
   var all = _orgWorkbench.dispatches || [];
   var mine = all.filter(function(d) { return Number(d.org_issue_number || 0) === n; });
+  // dispatch 列表按 id DESC（最新在前），最新批次取 mine[0]
   var latest = mine.length ? mine[0] : null;
   var dstatus = String((latest && latest.status) || '');
   var taskStatus = String(issue.task_status || '').toLowerCase();
@@ -1351,7 +1376,9 @@ function _orgOpenDispatchWizard(index) {
     return;
   }
   _orgWorkbench.pendingIssueIndex = index;
+  // Issue #2236：每次打开向导重置携带选择，避免上一次选择串场
   _orgWorkbench.dispatchSelection = {ctxIds: [], knowledgeIds: []};
+  // 上一次读取失败的知识清掉失败标记与空正文，重新打开向导时重试
   var failed = _orgWorkbench.knowledgeContentFailed || {};
   var contentCache = _orgWorkbench.knowledgeContentCache || {};
   Object.keys(failed).forEach(function(id) {
@@ -1359,6 +1386,7 @@ function _orgOpenDispatchWizard(index) {
     delete contentCache[id];
   });
   _orgWorkbench.dispatchKnowledgeFilters = {kind: '', tag: '', q: ''};
+  // 组织自动仓库不作为下派目标（同仓库自派没有意义），其余已关联仓库默认勾选
   var repoOptions = _orgWorkbench.repos.filter(function(repo) {
     return String(repo.repo_key || '') !== String(org.org_repo_key || '');
   });
@@ -1401,6 +1429,7 @@ function _orgSelectableKnowledge(list) {
   });
 }
 
+// 下派预览纯函数：上下文列表自带正文，知识正文由调用方合并进 item.content。
 function _orgBuildDispatchContext(input) {
   input = input || {};
   var contexts = input.contexts || [];
@@ -1419,6 +1448,7 @@ function _orgBuildDispatchContext(input) {
   var knowledgeBytes = 0;
   var hasUnknown = false;
   var knowledgeRefs = selectedKnowledge.map(function(item) {
+    // 正文缺失（读取中/失败）时不能按 0 字节计入，否则会低估大小、绕过上限
     var unknown = !!item.bytes_unknown;
     var bytes = unknown ? 0 : _orgUtf8Bytes(item.content || '');
     if (unknown) hasUnknown = true;
@@ -1458,6 +1488,7 @@ function _orgDispatchPayloadContext(preview) {
   var text = String(p.text || '');
   var ctxIds = p.org_context_ids || [];
   var knIds = p.knowledge_ids || [];
+  // 无任何携带内容时保持纯字符串，兼容历史 dispatch payload 读取。
   if (!text && !ctxIds.length && !knIds.length) return '';
   return {
     text: text,
@@ -1650,6 +1681,7 @@ function _orgOnDispatchSelectionChange() {
     visibleIds[id] = true;
     if (nodes[i].checked) visibleSelected.push(id);
   }
+  // 过滤后不可见的知识保留原选择，避免筛选动作丢弃已选项
   var kept = (selection.knowledgeIds || []).filter(function(id) { return !visibleIds[Number(id)]; });
   _orgWorkbench.dispatchSelection = {
     ctxIds: ctxIds,
@@ -1688,6 +1720,7 @@ function _orgLoadKnowledgeContents(ids, done) {
         delete failed[id];
         if (item && item.name) _orgWorkbench.dispatchKnowledgeMeta[id] = item;
       }).catch(function() {
+        // 读取失败：正文为空但大小未知，不得当作 0 字节计入预览
         cache[id] = '';
         failed[id] = true;
       });
@@ -1705,6 +1738,7 @@ function _orgKnowledgeContentState(id) {
   return 'ready';
 }
 
+// 汇总选中知识的正文就绪情况：missing=仍在校验前读取，failed=读取失败（大小未知）
 function _orgDispatchContentStates(selection) {
   var ids = ((selection || {}).knowledgeIds || []);
   var states = {missing: [], failed: []};
@@ -1750,6 +1784,7 @@ function _orgRefreshDispatchPreview() {
   var selection = _orgWorkbench.dispatchSelection || {ctxIds: [], knowledgeIds: []};
   var states = _orgDispatchContentStates(selection);
   if (states.missing.length) {
+    // 正文未取回：先禁用提交，避免同步重算按 0 字节放行超限下派
     var button = document.getElementById('orgDispatchCreateBtn');
     if (button) button.disabled = true;
     el.innerHTML = '<div style="padding:10px 12px;border:1px dashed var(--b);border-radius:10px;color:var(--t3);font-size:12px">' +
@@ -1820,6 +1855,7 @@ function _createOrgDispatch() {
     app.showToast(I18N.t("organizations.workbench.demands.target_required"));
     return;
   }
+  // Issue #2236：正文未就绪/读取失败时不得提交（否则大小按 0 计会绕过 64KB 阻断）
   var contentStates = _orgDispatchContentStates(_orgWorkbench.dispatchSelection || {});
   if (contentStates.missing.length) {
     app.showToast(I18N.t('organizations.dispatch.preview_loading'));
@@ -1829,6 +1865,7 @@ function _createOrgDispatch() {
     app.showToast(I18N.t('organizations.dispatch.preview_unknown_hint'));
     return;
   }
+  // Issue #2236：超限阻断提交；payload 使用结构化 context（无选择时保持纯字符串）
   var preview = _orgDispatchSelectionPreview();
   if (preview.over_limit || preview.has_unknown) {
     app.showToast(I18N.t(preview.has_unknown
@@ -1846,6 +1883,7 @@ function _createOrgDispatch() {
     title: issue.title || '',
     description: issue.description || '',
     context: _orgDispatchPayloadContext(preview),
+    // 组织场景只用于组织仓库编排，不能当 target 场景；target 场景由服务端/AI 解析。
     scene_id: ''
   };
   var request = API.orgDispatches ? API.orgDispatches.create(org.id, payload) :
@@ -2100,6 +2138,7 @@ function _orgOverviewPanel() {
 window.renderOrgPipeline = renderOrgPipeline;
 
 
+// ===== Issue #2263：关联仓库多选列表 =====
 var _orgRepoPickerState = {orgId: '', repos: [], selected: {}, onDone: null, inventory: {}};
 
 function _showOrgRepoPicker(orgId, onDone) {
@@ -2187,8 +2226,12 @@ function _orgRepoPickerRender() {
   list.innerHTML = banner + repos.map(function(r) {
     var key = String(r.repo_key || '');
     var bound = !!r.bound_here;
+    // Issue #5231：组织下枚举到但未托管的仓库不可勾选——给出可执行提示，
+    // 而不是把它们从清单里抹掉（用户反馈的正是「看不到组织下全部代码仓」）。
     var unhosted = (r.hosted === false);
     var otherOrg = (r.state === 'hosted_other_org');
+    // hosted=true 但 bindable=false（已归属其它组织 / 当前账号无仓库权限）同样
+    // 不可勾选——否则用户勾选后提交必然 409 conflict（Issue #5231 复审 Required）。
     var disabled = bound || unhosted || (r.bindable === false);
     var checked = !!_orgRepoPickerState.selected[key];
     var note = bound

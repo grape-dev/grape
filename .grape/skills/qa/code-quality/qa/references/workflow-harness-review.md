@@ -46,7 +46,7 @@
 | 规范来源 | 等效候选（按优先级，命中即停） |
 |---------|------------------------------|
 | `AGENTS.md` / `CLAUDE.md` | `README.md` 的 Agent / 开发指引段（如 grape-cli 的 「Development & Testing」）→ `.clinerules` → `rules/` → `docs/AGENTS.md` |
-| `spec` / `DESIGN.md` / 需求文档 | `docs/` → `docs/<N>/` → `docs/specs/` → `design/` → `docs/*-design.md` |
+| `spec` / `DESIGN.md` / 需求文档 | `docs/` → `docs/issue-<N>/` → `docs/specs/` → `design/` → `docs/*-design.md` |
 | `tests/`、测试配置 | `test/` → `testing/` → `__tests__/` → `spec/`（RSpec 风格）→ 根层 `test_*.py` / `*_test.go` |
 | `.github/workflows` / `.gitlab-ci.yml` | `.gitcode-ci.yml` → `.gitcode/workflows/` → `Jenkinsfile` → `.github/workflows/`（R2 根层已见 `.github` 时只需下潜 `workflows`） |
 | `skills/` 目录 | `.claude/skills/` → `.agents/` → `prompts/` |

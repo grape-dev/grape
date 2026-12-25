@@ -1,3 +1,15 @@
+/*
+ * Issue #648 — 详情附件渲染（源码级断言）
+ *
+ * 迁移说明（2026-11-11）：原测试沙箱执行 legacy issues.js 的 _renderTaskAttachments。
+ * Vue 迁移后由 attachments 响应式状态 + 模板分段渲染；断言保留原语义：
+ *   1. 三段状态机：loading / error / 空数组文案
+ *   2. 列表按 filename 逐项渲染（图片缩略图与非图片条目同列表）
+ *   3. 上传 / 删除走 /issues/{id}/attachments 端点
+ *   4. 端点失败 → error 态（不白屏）
+ * 已知偏差（内部台账记录，不入公开仓）：原「卡片自带 attachments 直接内联渲染、
+ * 不发请求」的首屏优化未随 Vue 版移植，loadDetailExtras 一律 GET 端点（性能项，非功能缺陷）。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

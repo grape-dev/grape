@@ -1,3 +1,17 @@
+/*
+ * Source-level guard: a template `ref="x"` must never share a name with a
+ * reactive state declared as `const x = ref(<non-null>)`.
+ *
+ * Vue resolves a template ref by assigning the DOM node to the reactive
+ * binding of the same name. When the two collide, the state value is silently
+ * replaced by an HTMLElement: the list renders empty and the first array call
+ * (push/length) throws, so the action looks "dead" while the HTTP layer is
+ * never reached. This is exactly what happened on the event detail page chat
+ * panel (convMessages).
+ *
+ * Legitimate DOM refs (`const x = ref(null)` used with x.value.focus()) are
+ * excluded: those bindings are intentionally DOM holders.
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -14,6 +28,7 @@ function walk(dir) {
   return out;
 }
 
+// `(?<![:)\w-])` skips bound attributes such as `:ref="..."` and `v-ref`.
 function templateRefs(src) {
   return new Set([...src.matchAll(/(?<![:)\w-])ref="(\w+)"/g)].map((m) => m[1]));
 }
@@ -65,6 +80,8 @@ check('event view asset cache-busters are content-bound', function () {
     'utf8'
   );
   const shell = fs.readFileSync(path.resolve(__dirname, '../../src/api/frontend/shell/index.html'), 'utf8');
+  // 两类缓存键都是产物内容摘要（8 位十六进制）：摘要由产物内容决定，
+  // 键在场且为该口径即等价「内容变必有新键」。
   const cssV = (entry.match(/\?v=([0-9a-f]{8})'/) || [])[1];
   const jsV = (shell.match(/viewjs\/event-view\.js\?v=([0-9a-f]{8})/) || [])[1];
   assert.ok(cssV && jsV, 'both cache-busting keys must be 8-hex digests');

@@ -59,17 +59,9 @@ def _is_lock_expr(node: ast.AST, aliases: set[str]) -> bool:
 
 
 def _own_nodes(fn: ast.AST):
-    doc = None
-    body = getattr(fn, "body", None)
-    if (body and isinstance(body[0], ast.Expr)
-            and isinstance(body[0].value, ast.Constant)
-            and isinstance(body[0].value.value, str)):
-        doc = body[0]
     stack = list(ast.iter_child_nodes(fn))
     while stack:
         node = stack.pop()
-        if node is doc:
-            continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
         yield node

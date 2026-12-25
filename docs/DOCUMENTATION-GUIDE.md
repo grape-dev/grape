@@ -1,7 +1,7 @@
 # docs/ Documentation Security & Sensitive-Data Guide (repo-wide)
 
 > Purpose: set the security & quality bar for **all** design documents under `docs/`
-> (including `weekly-*`, `new-version*`, `spec-*` and every other subdirectory).
+> (including `weekly-*`, `new-version*`, `spec-*`, `issue-*` and every other subdirectory).
 > **No document may contain security/sensitive data.** Once a value lands in git history it is
 > almost impossible to scrub cleanly (requires git-filter-repo level rewriting) and is a common
 > source of leaks / open-source incidents.

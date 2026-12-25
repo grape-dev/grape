@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# 安装 Grape 的 nginx gzip drop-in（两台机器各跑一次，需 root）。
+#
+# 背景：nginx.conf 里 `gzip on;` 默认开着，但 `gzip_types` 被注释，只有 text/html 被压缩。
+# /api/issues 返回的 JSON（约 148KB）因此全程明文过公网，实测 EIP 上 1452-3271ms，
+# 压缩后 145-257ms —— 这个差距会把需求中心首屏推过前端 8s 看门狗。
+#
+# 用法：sudo bash deploy/install-nginx-gzip.sh
+# 幂等：重复执行只会覆盖同名 drop-in 并 reload。
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

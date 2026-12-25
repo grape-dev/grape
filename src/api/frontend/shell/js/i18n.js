@@ -1,3 +1,26 @@
+/**
+ * i18n.js — Grape Internationalization Core Module
+ *
+ * IIFE pattern (not self-executing). Call I18N.init(cacheVer) from index.html
+ * after the script loads, before app.js init.
+ *
+ * Features:
+ * - SUPPORTED = ['zh', 'en'], DEFAULT_LANG = 'zh'
+ * - URL pathname prefix detection (/en → en, else → zh)
+ * - localStorage + cookie dual-write for language persistence
+ * - Async fetch of 16 module JSON language packs
+ * - Inline minimal packs for synchronous first paint (common + app.login + app.repo)
+ * - {{name}} variable interpolation
+ * - Fallback to default language (zh) when key missing in current language
+ * - DOM element replacement via [data-i18n] attributes
+ *
+ * Usage:
+ *   I18N.init(cacheVer)  // sync init with inline packs, async load full packs
+ *   I18N.t('common.loading')
+ *   I18N.t('app.login.username')
+ *   I18N.setLang('en')  // switches language + reloads with /en prefix
+ *   I18N.getLang()      // returns 'zh' or 'en'
+ */
 var I18N = (function () {
   'use strict';
 
@@ -5,6 +28,7 @@ var I18N = (function () {
   var DEFAULT_LANG = 'zh';
   var STORAGE_KEY = 'grapeLang';
 
+  // 16 module names — each corresponds to a JSON file in locales/<lang>/
   var MODULES = [
     'common', 'app', 'settings', 'knowledge', 'skills',
     'chat', 'events', 'agents', 'pipeline', 'runtimes',
@@ -13,10 +37,12 @@ var I18N = (function () {
   ];
 
   var _currentLang = DEFAULT_LANG;
-  var _packs = {};
-  var _loadedLangs = {};
+  var _packs = {};          // { zh: {common: {...}, app: {...}, ...}, en: {...} }
+  var _loadedLangs = {};    // { zh: true, en: false } — whether full packs loaded
   var _cacheVer = '';
 
+  // ── Inline minimal packs for synchronous first paint ──
+  // Covers common.* + app.login.* + app.repo.* — enough for login screen + repo selection
   var _INLINE_PACKS = {
     zh: {
       common: {
@@ -625,18 +651,38 @@ var I18N = (function () {
     }
   };
 
+  // ── detectLang(): detect language from URL pathname or localStorage ──
+  // 语言状态传递机制（Issue #275 文档化结论）：
+  //   优先级 = URL /en/ 前缀（权威，刷新/分享安全）→ localStorage grapeLang（工作台自身
+  //   状态）→ localStorage grape-lang（官网首页写入的偏好，跨页面桥接）→ 默认 zh。
+  //   /en/ 前缀不是语言切换的必要条件：SPA 会话内 _currentLang 由本函数的 localStorage
+  //   fallback 维护，URL 无前缀也能正常显示英文；但 F5 刷新后内存状态丢失，会按本
+  //   优先级链重新检测——URL 无前缀且 grapeLang 无值时回退默认中文（#275 用户补充现象）。
+  //   官网首页与工作台是两个独立页面，首页用 grape-lang key、工作台用 grapeLang key；
+  //   grapeLang 未设置时兼容读取首页的 grape-lang，使「进入 Grape」继承首页语言选择。
+  //   仅读取不回写：init() 会把检测结果双写 cookie（grapeLang），工作台内 setLang()
+  //   正常写 grapeLang——一旦用户在工作台内切换过语言，grapeLang 有值，桥接不再参与
+  //   判定，两页面互不干扰。
   function detectLang() {
     var path = window.location.pathname || '';
+    // /en/ or /en at start → en
     if (path === '/en' || path.indexOf('/en/') === 0) return 'en';
+    // No URL prefix → check localStorage
     try {
       var stored = localStorage.getItem(STORAGE_KEY);
       if (stored && SUPPORTED.indexOf(stored) >= 0) return stored;
+      // Issue #275: 官网首页用 grape-lang key——grapeLang 未设置时兼容读取（桥接，
+      // 仅初始化时判定，不回写），首页切换语言后新打开的工作台继承该选择
       var siteLang = localStorage.getItem('grape-lang');
       if (siteLang && SUPPORTED.indexOf(siteLang) >= 0) return siteLang;
     } catch (e) {}
     return DEFAULT_LANG;
   }
 
+  // ── loadPacks(lang): async fetch 15 JSON packs for a language ──
+  // 注意：hotfix简化实现，部分包失败时标记语言未加载
+  // 用户切换到其他语言再切回来时重拉全部15个包；或点击当前语言按钮触发重试（selectLang 早退判断检查 isLangLoaded）
+  // 不做单包增量重试；存在极端场景：某个包永久404会反复触发全量请求，后续迭代可优化
   function loadPacks(lang) {
     if (!SUPPORTED.indexOf || SUPPORTED.indexOf(lang) < 0) lang = DEFAULT_LANG;
     if (_loadedLangs[lang]) return Promise.resolve({failed: 0, total: 0, cached: true});
@@ -647,6 +693,7 @@ var I18N = (function () {
     var total = MODULES.length;
 
     var promises = MODULES.map(function (mod) {
+      // 每个 fetch 加 15 秒超时——弱网下不让单个请求无限挂起
       var controller = new AbortController();
       var timer = setTimeout(function() {
         controller.abort();
@@ -662,18 +709,22 @@ var I18N = (function () {
           _packs[lang][mod] = data;
         })
         .catch(function (e) {
+          // 覆盖所有失败路径：fetch reject(网络错误)、!r.ok(HTTP 4xx/5xx)、r.json() parse 失败、超时 abort
           failedCount++;
           console.warn('[i18n] Failed to load pack: ' + lang + '/' + mod + '.json', e.message);
         })
         .finally(function () {
+          // 无论成功或失败，都清理定时器——与 api.js _fetchWithTimeout 模式一致
           clearTimeout(timer);
         });
     });
 
     return Promise.all(promises).then(function () {
+      // 只有全部成功才标记为已加载——部分失败保持 false，下次切回会重试缺失包
       if (failedCount === 0) {
         _loadedLangs[lang] = true;
       }
+      // Re-apply DOM translations after full packs load
       applyI18nToDOM();
       if (failedCount > 0) {
         console.warn('[i18n] lang=' + lang + ' load packs partial failed ' + failedCount + '/' + total);
@@ -682,6 +733,7 @@ var I18N = (function () {
     });
   }
 
+  // ── _lookup(pack, key): dot-separated key lookup in a pack object ──
   function _lookup(pack, key) {
     if (!pack || !key) return undefined;
     var parts = key.split('.');
@@ -693,6 +745,7 @@ var I18N = (function () {
     return cur;
   }
 
+  // ── _interpolate(str, vars): replace {name} and {{name}} placeholders ──
   function _interpolate(str, vars) {
     if (!str || typeof str !== 'string' || !vars) return str;
     return str.replace(/\{\{?(\w+)\}?\}/g, function (match, name) {
@@ -700,57 +753,85 @@ var I18N = (function () {
     });
   }
 
+  // ── t(key, vars, fallback): translate a key with optional variable interpolation ──
+  // Lookup order: current lang pack → default lang pack → fallback → key itself
   function t(key, vars, fallback) {
     var val;
 
+    // Try current language
     if (_packs[_currentLang]) {
       val = _lookup(_packs[_currentLang], key);
     }
 
+    // Fallback to default language if not found
     if (val === undefined && _currentLang !== DEFAULT_LANG && _packs[DEFAULT_LANG]) {
       val = _lookup(_packs[DEFAULT_LANG], key);
     }
 
+    // Not found: return fallback (if provided) or key itself
     if (val === undefined || val === null) {
       return fallback !== undefined ? fallback : key;
     }
 
+    // Interpolate variables
     return _interpolate(val, vars);
   }
 
+  // ── setLang(lang): switch language in-place (no page reload) ──
   function setLang(lang) {
+    // 通知 Vue 组件重渲染（switch in-place，组件内文案需重新取值）
     try { window.dispatchEvent(new CustomEvent('grape:langchange', { detail: { lang: lang } })); } catch (e) {}
 
     if (SUPPORTED.indexOf(lang) < 0) lang = DEFAULT_LANG;
     if (lang === _currentLang && _loadedLangs[lang]) return Promise.resolve({failed: 0, total: 0, skipped: true});
 
+    // 记录发起切换时的 view——loadPacks 完成后若用户已导航到其他页面，跳过整页重建
+    // 仅做 applyI18nToDOM 更新 data-i18n 元素，不打断用户在新页面的操作
     var prevView = (window.history.state && window.history.state.view) || '';
     var prevHash = window.location.hash || '';
 
+    // 状态变更（_currentLang/localStorage/cookie/URL）放在 loadPacks 成功之后
+    // 从源头避免"状态已改、视图未改"的中间态——全部失败时无需回滚
     return loadPacks(lang).then(function (result) {
+      // 全部成功(failed<total)、部分成功(failed<total)、缓存命中(cached) 都提交状态
+      // 全部失败(failed===total && !cached) 不提交
       if (result.failed < result.total || result.cached) {
         _currentLang = lang;
         try { localStorage.setItem(STORAGE_KEY, lang); } catch (e) {}
         _setCookie(STORAGE_KEY, lang, 31536000, '/');
         _updateUrlLang(lang);
-        applyI18nToDOM();
+        applyI18nToDOM();   // 含 document.documentElement.lang 更新
+        // 语言包已就位：再派发一次，让 Vue 组件（AdminView / AdminChannels / AdminPlatforms 等
+        // 用 langVer 计数的视图）在"新包可用"之后重渲染。开头那次派发发生在 loadPacks 之前，
+        // 组件拿到的是旧包 → 表现为"切了语言但页面不变"（2026-11-14 实锤：zh↔en 单向不生效）。
         try { window.dispatchEvent(new CustomEvent('grape:langchange', { detail: { lang: lang } })); } catch (e) {}
 
+        // 检查用户是否在 loadPacks 期间导航到其他页面
         var curView = (window.history.state && window.history.state.view) || '';
         var curHash = window.location.hash || '';
         if (curView === prevView && curHash === prevHash) {
+          // 仍在原页面——安全重渲染
           var rendered = _rerenderCurrentPage();
           if (!rendered) {
+            // rerender 失败——DOM 未更新，状态已提交（_currentLang 已切换）
+            // 返回部分失败而非全部成功，让 selectLang 弹警告而非成功 Toast
             return {failed: 1, total: result.total, rerenderFailed: true};
           }
         }
+        // else: 用户已导航——跳过 _rerenderCurrentPage，不打断新页面操作
+        // 语言切换已通过 applyI18nToDOM 更新了 data-i18n 元素，新页面下次渲染时自然用新语言
       }
+      // 全部失败：不提交任何状态变更，_currentLang/localStorage/cookie/URL 保持原值
+      // DOM 不重建，旧按钮仍禁用，selectLang 手动恢复
       return result;
     });
   }
 
+  // ── _updateUrlLang(lang): adjust URL prefix without reload ──
+  // Skip URL prefix change on /admin (independent page, no /en/ prefix routing)
   function _updateUrlLang(lang) {
     var path = window.location.pathname || '/';
+    // Admin page uses localStorage + applyI18nToDOM only — no URL prefix
     if (path === '/admin' || path.indexOf('/admin/') === 0) return;
     var hash = window.location.hash || '';
     var search = window.location.search || '';
@@ -772,7 +853,10 @@ var I18N = (function () {
     } catch (e) {}
   }
 
+  // ── _rerenderCurrentPage(): re-navigate to current view after lang switch ──
+  // 返回 true 表示成功重渲染，false 表示渲染失败（异常被 try/catch 吞掉）
   function _rerenderCurrentPage() {
+    // Recover current view from history state or hash
     var state = window.history.state;
     var view = null, param = null, seq = null;
     if (state && state.view) {
@@ -788,8 +872,9 @@ var I18N = (function () {
         seq = parts[2] ? decodeURIComponent(parts[2]) : null;
       }
     }
-    if (!view || typeof app === 'undefined' || !app.nav) return true;
+    if (!view || typeof app === 'undefined' || !app.nav) return true;  // 无视图不算失败
 
+    // For settings page, preserve the active sub-tab across re-render
     if (view === 'settings' && typeof renderSettings === 'function') {
       try {
         var activeTab = document.querySelector('.stabs a.ac');
@@ -803,6 +888,7 @@ var I18N = (function () {
       }
     }
 
+    // For account page, preserve the active sub-tab across re-render
     if (view === 'account' && typeof renderAccount === 'function') {
       try {
         var acctTab = document.querySelector('.stabs a.ac');
@@ -816,6 +902,9 @@ var I18N = (function () {
       }
     }
 
+    // For repos/lobby page, use cached data to re-render without API request
+    // 引导页/项目列表页大量文案是 JS 动态拼接（I18N.t），applyI18nToDOM 无法更新
+    // 用缓存数据重新调 renderRepoSelection，不发 API 请求、不闪烁 loading 遮罩
     if (view === 'repos' && typeof app !== 'undefined' && app._rerenderReposView) {
       try {
         app._rerenderReposView();
@@ -833,6 +922,7 @@ var I18N = (function () {
     }
   }
 
+  // ── _setCookie(name, value, maxAge, path) ──
   function _setCookie(name, value, maxAge, path) {
     try {
       document.cookie = name + '=' + value +
@@ -842,40 +932,51 @@ var I18N = (function () {
     } catch (e) {}
   }
 
+  // ── _applyUrlLang(lang): adjust URL prefix and reload ──
+  // Skip on /admin (independent page, no /en/ prefix routing)
   function _applyUrlLang(lang) {
     var path = window.location.pathname || '/';
+    // Admin page: no URL prefix change, just reload as-is
     if (path === '/admin' || path.indexOf('/admin/') === 0) return;
     var hash = window.location.hash || '';
     var search = window.location.search || '';
 
     if (lang === 'en') {
+      // Add /en prefix (if not already present)
       if (path !== '/en' && path.indexOf('/en/') !== 0) {
         path = '/en' + (path === '/' ? '' : path);
       }
     } else {
+      // Strip /en prefix for zh (default)
       if (path === '/en') {
         path = '/';
       } else if (path.indexOf('/en/') === 0) {
-        path = path.substring(3);
+        path = path.substring(3); // remove '/en'
       }
     }
 
+    // Reload with new URL (preserve hash + search)
     window.location.href = path + search + hash;
   }
 
+  // ── getLang(): return current language ──
   function getLang() {
     return _currentLang;
   }
 
+  // ── applyI18nToDOM(): set document lang + replace [data-i18n] elements ──
   function applyI18nToDOM() {
+    // Set <html lang="...">
     var html = document.documentElement;
     if (html) html.setAttribute('lang', _currentLang === 'en' ? 'en' : 'zh-CN');
 
+    // Replace text content for [data-i18n] elements
     var els = document.querySelectorAll('[data-i18n]');
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
       var key = el.getAttribute('data-i18n');
       if (!key) continue;
+      // Support data-i18n-vars for JSON variable map
       var varsAttr = el.getAttribute('data-i18n-vars');
       var vars = null;
       if (varsAttr) {
@@ -887,6 +988,7 @@ var I18N = (function () {
       }
     }
 
+    // Support [data-i18n-placeholder] for input placeholders
     var phEls = document.querySelectorAll('[data-i18n-placeholder]');
     for (var j = 0; j < phEls.length; j++) {
       var phEl = phEls[j];
@@ -898,11 +1000,14 @@ var I18N = (function () {
       }
     }
 
+    // Support [data-i18n-title] for title attributes
     var titleEls = document.querySelectorAll('[data-i18n-title]');
     for (var k = 0; k < titleEls.length; k++) {
       var titleEl = titleEls[k];
       var titleKey = titleEl.getAttribute('data-i18n-title');
       if (!titleKey) continue;
+      // 与 data-i18n 同款变量机制：title 也支持 data-i18n-vars JSON（登录按钮
+      // 「使用 {name} 账号登录」即用此通道，无 vars 时维持纯键翻译）。
       var titleVarsAttr = titleEl.getAttribute('data-i18n-vars');
       var titleVars = null;
       if (titleVarsAttr) {
@@ -917,17 +1022,22 @@ var I18N = (function () {
       }
     }
 
+    // Remove i18n loading flag — translations applied, reveal text
     var html = document.documentElement;
     if (html) {
+      // New: class-based (i18n-loading)
       html.classList.remove('i18n-loading');
+      // Legacy: attribute-based (data-i18n-pending) — for backward compat
       if (html.hasAttribute('data-i18n-pending')) {
         html.removeAttribute('data-i18n-pending');
       }
     }
   }
 
+  // ── _initialized: prevent duplicate init calls ──
   var _initialized = false;
 
+  // ── _deepMerge(target, source): recursively merge source into target ──
   function _deepMerge(target, source) {
     for (var key in source) {
       if (!source.hasOwnProperty(key)) continue;
@@ -940,13 +1050,16 @@ var I18N = (function () {
     }
   }
 
+  // ── init(cacheVer): synchronous init with inline packs + boost, then async load full packs ──
   function init(cacheVer) {
     if (_initialized) return;
     _initialized = true;
     _cacheVer = cacheVer || '';
 
+    // Detect language
     _currentLang = detectLang();
 
+    // 1. Fill _packs with inline minimal packs (synchronous)
     _packs[DEFAULT_LANG] = _INLINE_PACKS[DEFAULT_LANG] || {};
     if (_currentLang !== DEFAULT_LANG) {
       _packs[_currentLang] = _INLINE_PACKS[_currentLang] || {};
@@ -954,6 +1067,7 @@ var I18N = (function () {
     _loadedLangs[DEFAULT_LANG] = false;
     _loadedLangs[_currentLang] = false;
 
+    // 2. Merge server-injected boost data (synchronous, zero network delay)
     if (typeof window !== 'undefined' && window.__I18N_BOOST__) {
       var boost = window.__I18N_BOOST__;
       for (var lang in boost) {
@@ -963,22 +1077,29 @@ var I18N = (function () {
       }
     }
 
+    // 3. Apply DOM translations immediately (inline packs + boost cover critical UI)
     applyI18nToDOM();
 
+    // 4. Async load full packs for current language (fills in keys not in boost)
     loadPacks(_currentLang).then(function () {
+      // Re-apply after full packs load to cover keys not in boost
       applyI18nToDOM();
+      // Also load default language packs for fallback (if different)
       if (_currentLang !== DEFAULT_LANG) {
         loadPacks(DEFAULT_LANG);
       }
     }).catch(function () {});
 
+    // Set cookie to match detected language (ensures server-side consistency)
     _setCookie(STORAGE_KEY, _currentLang, 31536000, '/');
   }
 
+  // ── isLangLoaded(lang): check if language packs are fully loaded ──
   function isLangLoaded(lang) {
     return !!_loadedLangs[lang];
   }
 
+  // ── Public API ──
   return {
     t: t,
     setLang: setLang,
@@ -989,10 +1110,15 @@ var I18N = (function () {
     isLangLoaded: isLangLoaded,
     SUPPORTED: SUPPORTED,
     DEFAULT_LANG: DEFAULT_LANG,
+    // Expose for auto-init guard (read-only)
     get isInitialized() { return _initialized; }
   };
 })();
 
+// ── Auto-init for defer mode: if no one called init() yet, do it now ──
+// defer 脚本在 DOM 解析完成后、DOMContentLoaded 前执行
+// 此时 body 中所有 [data-i18n] 元素已解析，querySelectorAll 能找到
+// 仅在 defer 模式下自动 init（页面设置了 __I18N_CACHE_VER__ 标志）
 if (typeof I18N !== 'undefined' && I18N.init && typeof window !== 'undefined' && window.__I18N_CACHE_VER__) {
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', function () {

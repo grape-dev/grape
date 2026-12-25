@@ -619,12 +619,6 @@ def _clean_inst(*app_ids):
     finally:
         conn.close()
 
-"""Chat Agent 路由测试（src/domains/runtime/routes/chat.py）。
-
-覆盖：会话 CRUD、send/send-stream 各路径（无引擎/direct/queue/任务会话）、
-反馈、chat 配置（GET/PUT、app_id 占用校验、技能解析）、内部辅助函数。
-通过 patch get_chat_config 确定性控制 backend/runtime_id；stream_agent / BotManager 用 mock。
-"""
 
 class TestLocalDirectExecutionBoundary:
 

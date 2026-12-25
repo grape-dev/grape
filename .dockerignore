@@ -8,11 +8,22 @@ __pycache__
 .gitignore
 .env
 *.md
+# help/ 是 help.html 的生成源（src/kernel/help_page_gen.py 渲染 help/usage|api|reference|developer
+# 下的 markdown，启动期生成 /static/help.html）。上面的 *.md 会把源全部挡在镜像外，
+# 导致镜像里 COPY help 只得到一个空目录、帮助中心页面为空。
 !help/**/*.md
 docs/
 skills/tools/
 skills/huawei-cloud-ecs-servers/
 branches-backup-*.bundle
+# configs/ 整目录排除会让镜像里没有任何种子文件（agent_type 无法播种 → Agents 页全 404）。
+# 改为白名单：只放运行必需的种子，并集覆盖新老两代（多带几 KB 无害，少带就会 404）。
+# 刻意排除 global-bot-token.json：它是 .gitignore:19 忽略的运行时 bot token（入库的只有
+# global-bot-token.example.json）。放进白名单会让"跑过 bot 的工作目录"把真实 token 烘进镜像，
+# 随镜像分发泄漏；应用侧 config_store 对缺失该文件有兜底（返回空 dict）。
+# configs/platforms/*.json 必须保留：gitee 等"纯配置接入"的平台卡只存在于这些文件里
+# （src/domains/runtime/vcs/platform_card.py:442/497，优先级 meta > 文件；gitcode/github/gitlab
+# 另有代码内置默认，gitee 没有）。丢了它们，托管镜像的「仓库平台」里就看不到 gitee。
 configs/**
 !configs/agent-description.json
 !configs/agent-skill-mapping.json
@@ -22,6 +33,8 @@ configs/**
 !configs/credential-filter.json
 !configs/onboarding-templates.json
 !configs/scene-precheck.json
+# oauth 登录渠道卡（端点/scope/品牌色等定义，凭据不进文件——见 providers.py 的剥离守卫）。
+# 不带进镜像 → 登录页「或使用第三方登录」区永远空白。
 !configs/oauth-providers.json
 !configs/platforms/gitcode.json
 !configs/platforms/gitee.json

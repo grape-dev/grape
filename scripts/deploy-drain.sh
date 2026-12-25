@@ -1,4 +1,55 @@
 #!/usr/bin/env bash
+# Issue #3847：发布窗口「摘流 → 排空 → 退出」+ 5xx 率门禁（>0.5% 自动回滚）。
+#
+# 背景：发布/热加载时后端进程被直接重启/摘流，网关复用已关闭连接并切在途请求，
+# 10:12–10:14 三分钟回 1,173 次 502（5xx 率 1.63%，基线 0.077%）。本脚本把发布
+# 流程固化为：先摘流（不再分配新请求）→ 轮询在途归零（排空）→ 再重启（退出）；
+# 重启期间同步采样健康入口失败率，超过阈值立即执行回滚命令并以非 0 退出。
+#
+# 失败语义（fail-closed，Issue #3847 审查修复）：
+#   - 未配置 GATEWAY_DRAIN_CMD → 拒绝重启（exit 3）；确有无需摘流的场景（单实例直连）
+#     才显式设置 GATEWAY_ALLOW_UNDRAINED=1 放行；
+#   - 摘流/重启/回滚命令执行失败 → 立即非 0 退出，不再继续后续步骤；
+#   - 采样时连接失败（curl 退出非 0 或 000）、网关整体不可用 → 计入失败率，绝不当作
+#     「0 次 502」放行；
+#   - 失败率口径 = **5xx（502/503/504…）+ 连接失败**（审查 R1）：事故验收目标是
+#     「窗口内 5xx ≤0.5%」，只认 502 会把 503/504 风暴（上游过载/超时）当成健康。
+#     GATEWAY_502_THRESHOLD 是历史变量名，口径按 5xx 计。
+#   - 全样本失败（网关判死）优先于最小样本判定直接回滚（审查 O1）：缩窗/少路径采到
+#     3 个样本全失败时，不能因「样本不足 30」放行。
+#   - 单个偶发失败不回滚：比率达标还需失败样本数 >= GATEWAY_MIN_FAILURES（默认 3），
+#     避免 180 样本窗口下「1 次 502 = 0.56%」把 0.077% 基线误判成发布故障。
+#
+# 计时与短路（审查 R2）：
+#   - 采样窗口按**墙钟**截止（date +%s），不按「循环次数 × 间隔」——curl 每次最多
+#     -m 5s，按迭代计时会让配置的 60s 窗口在超时场景跑成约 16 分钟，回滚严重延迟；
+#   - 失败率与失败样本数已达标时**提前短路**，不必跑满窗口才判定。
+#
+# 采样覆盖（审查 O2）：
+#   - 采样器在 `stop_unit` **之前**后台启动、与重启并行，覆盖切流/重启瞬间的失败；
+#     采集结果由门禁统一判定（旧实现重启完成后才开始采样，切流 502 采不到）。
+#
+# 用法：
+#   GATEWAY_DRAIN_CMD='true' GATEWAY_STOP_CMD='systemctl restart grape-server' \
+#     bash scripts/deploy-drain.sh [--dry-run] [--gateway URL] [--unit NAME]
+#
+# --dry-run 只打印计划与阈值，不执行任何摘流/重启/回滚命令（用于发布前预演与 CI）。
+#
+# 可配置环境变量（均有安全默认值）：
+#   GATEWAY_BASE_URL            采样入口，默认 http://127.0.0.1:38080
+#   GATEWAY_HEALTH_PATHS        采样路径（空格分隔），默认 /api/health /api/runtime/heartbeat /static/openapi.json
+#   GATEWAY_502_THRESHOLD       失败率阈值（5xx + 连接失败），默认 0.005（=0.5%，与 deploy/alerts.yml 一致）
+#   GATEWAY_MIN_FAILURES        触发回滚所需的最小失败样本数，默认 3（防单个偶发 502 误回滚）
+#   GATEWAY_MIN_SAMPLES         最小样本量，低于此值不判定（全样本失败除外），默认 30
+#   GATEWAY_GATE_WINDOW_SECONDS 采样窗口墙钟秒数，默认 60
+#   GATEWAY_SAMPLE_INTERVAL     采样间隔秒数，默认 1
+#   GATEWAY_DRAIN_TIMEOUT       等待在途归零的最长秒数，默认 20
+#   GATEWAY_INFLIGHT_CMD        返回当前在途请求数的命令（如查 LB/nginx stub_status）；未设置则只按固定时间等待
+#   GATEWAY_DRAIN_CMD           摘流命令（从 LB/upstream 摘除本实例）；未设置时默认拒绝重启（fail-closed）
+#   GATEWAY_ALLOW_UNDRAINED     设为 1 才允许「未配置摘流命令」继续重启（显式豁免）
+#   GATEWAY_STOP_CMD            退出/重启命令；未设置且有 --unit 时默认 systemctl restart <unit>
+#   GATEWAY_ROLLBACK_CMD        失败率超阈值时的回滚命令；未设置则仅告警退出
+#   GATEWAY_NGINX_TEST=1        执行前先跑 nginx -t（若系统有 nginx）
 set -uo pipefail
 
 DRY_RUN=0
@@ -12,6 +63,7 @@ GATEWAY_GATE_WINDOW_SECONDS="${GATEWAY_GATE_WINDOW_SECONDS:-60}"
 GATEWAY_SAMPLE_INTERVAL="${GATEWAY_SAMPLE_INTERVAL:-1}"
 GATEWAY_DRAIN_TIMEOUT="${GATEWAY_DRAIN_TIMEOUT:-20}"
 
+# 并行采样器状态（O2）：启动于 stop_unit 之前，门禁取它的结果
 SAMPLER_PID=""
 SAMPLER_OUT=""
 
@@ -23,6 +75,7 @@ cleanup_sampler() {
 }
 trap cleanup_sampler EXIT
 
+# 解析带值参数（保持 POSIX 友好，不用 getopts 长选项）
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
@@ -34,11 +87,13 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+# 采样参数兜底：间隔为 0 会让采样循环空转，窗口至少 1s
 if ! [ "${GATEWAY_SAMPLE_INTERVAL:-0}" -ge 1 ] 2>/dev/null; then GATEWAY_SAMPLE_INTERVAL=1; fi
 if ! [ "${GATEWAY_GATE_WINDOW_SECONDS:-0}" -ge 1 ] 2>/dev/null; then GATEWAY_GATE_WINDOW_SECONDS=1; fi
 if ! [ "${GATEWAY_MIN_SAMPLES:-0}" -ge 0 ] 2>/dev/null; then GATEWAY_MIN_SAMPLES=30; fi
 if ! [ "${GATEWAY_MIN_FAILURES:-0}" -ge 1 ] 2>/dev/null; then GATEWAY_MIN_FAILURES=3; fi
 
+# 执行命令；失败时打印原因并返回非 0（调用方必须检查，禁止忽略退出码）
 run() {
   if [ "$DRY_RUN" = "1" ]; then
     echo "[dry-run] $*"
@@ -97,6 +152,9 @@ wait_inflight() {
   return 0
 }
 
+# 采样健康入口状态码，输出 "总样本 502 数 5xx 数 连接失败数"
+# 连接失败（curl 非 0 退出 / 000 / 无状态码）单独计数：网关整体不可用时不能算 0 次 502。
+# 窗口按墙钟截止；失败率与失败样本数达标时提前短路（不跑满窗口）。
 sample_codes() {
   local total=0 n502=0 n5xx=0 nconn=0 code rc raw path
   local deadline now remaining failures ratio stop=0
@@ -119,6 +177,7 @@ sample_codes() {
         case "$code" in 5??) n5xx=$((n5xx + 1)) ;; esac
       fi
 
+      # 提前短路（R2）：失败率 + 失败样本数达标，或网关整体判死（失败样本==总样本）
       failures=$((n5xx + nconn))
       if [ "$failures" -ge "$GATEWAY_MIN_FAILURES" ] \
          && { [ "$failures" -eq "$total" ] || [ "$total" -ge "$GATEWAY_MIN_SAMPLES" ]; }; then
@@ -134,6 +193,7 @@ sample_codes() {
           break
         fi
       fi
+      # 墙钟截止（curl 慢响应时也不能超窗太多）
       if [ "$(date +%s)" -ge "$deadline" ]; then stop=1; break; fi
     done
     [ "$stop" -eq 1 ] && break
@@ -149,6 +209,7 @@ sample_codes() {
   echo "$total $n502 $n5xx $nconn"
 }
 
+# 在重启之前启动后台采样器（O2）：覆盖 stop_unit 的切流瞬间。
 gate_start() {
   [ "$DRY_RUN" = "1" ] && return 0
   SAMPLER_OUT="$(mktemp "${TMPDIR:-/tmp}/grape-gate.XXXXXX")"
@@ -157,6 +218,8 @@ gate_start() {
   SAMPLER_PID=$!
 }
 
+# 取并行采样结果（在主 shell 内 wait，子 shell 无法 wait 父 shell 的后台进程）；
+# 采样器异常无输出时前台补采一次，避免门禁被跳过。
 gate() {
   echo "=== 门禁：采样健康入口失败率（5xx 含 502 + 连接失败；阈值 ${GATEWAY_502_THRESHOLD}，窗口 ${GATEWAY_GATE_WINDOW_SECONDS}s）==="
   local total n502 n5xx nconn ratio failures line=""
@@ -186,6 +249,7 @@ gate() {
     return 0
   fi
   failures=$((n5xx + nconn))
+  # O1：全样本失败优先于最小样本判定（缩窗/少路径时不能因样本不足放行）
   if [ "$total" -gt 0 ] && [ "$failures" -eq "$total" ]; then
     echo "[FAIL] ${total} 个样本全部失败（5xx=${n5xx} 连接失败=${nconn}）——网关不可用，无视最小样本/最小失败数，触发自动回滚" >&2
     rollback

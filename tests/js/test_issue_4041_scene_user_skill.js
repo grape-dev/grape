@@ -1,3 +1,12 @@
+/*
+ * Issue #4041 — 个人（user 档）技能前端风险提示（源码级断言）
+ *
+ * 覆盖：
+ *   1. 技能弹窗 user 分组风险条 + 「个人技能·所有者」徽标；
+ *   2. 选中个人技能落库前二次确认；
+ *   3. zh/en i18n 嵌套 key 齐备（dv2.skill_user_*）；
+ *   4. 节点级 is_user_skill 徽标渲染且编辑态透传。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

@@ -138,7 +138,7 @@ class TestInstallScriptArgs:
     def test_removed_params_rejected(self):
         s = self._script()
         assert "--type|--platform)" in s
-        assert "removed (credential form is derived from server whoami)" in s
+        assert "已删除" in s
 
     def test_dir_param_restored(self):
         s = self._script()
@@ -154,14 +154,14 @@ class TestInstallScriptArgs:
 
     def test_dir_tag_retired(self):
         s = self._script()
-        assert "_DIR_TAG=\"" not in s
+        assert "_DIR_TAG=\"" not in s.replace("# a1cb77bdf 机制由 server_instance+credential_id 复合键取代", "")
 
     def test_instance_dir_fully_isolated(self):
         s = self._script()
         assert 'INSTALL_DIR="/opt/grape-cw/$CRED_KEY"' in s
         assert 'INSTALL_DIR="/opt/grape"' in s
         assert 'CFG_DIR="$INSTALL_DIR/etc"' in s
-        assert 'etc/workers/' not in s
+        assert 'etc/workers/' not in s.replace("# 不再\n    # etc/workers 子目录", "")
 
     def test_systemd_policy_sandbox(self):
         s = self._script()

@@ -1,3 +1,18 @@
+/*
+ * Issue #6376 仓库下拉渲染时序：组织清单晚到时不得先画全量后不回改。
+ *
+ * 运行：node tests/js/test_issue_6376_sidebar_org_ready.js
+ *
+ * 缺陷：工作台仓库下拉首屏只显示部分仓库、刷新后变多。服务端 /repos/managed
+ * 返回的是同一份清单，差异出在前端——组织清单未就绪时 _scopedRepoList 直接
+ * fail-open 画全量，组织清单到达后又不重画。
+ *
+ * 修复：下拉可见集合由显式「组织是否就绪」状态决定（_scopeSidebarRepos）：
+ *   未就绪（含请求失败）→ 不画（等组织到达后由 _fetchOrgs 幂等重画）；
+ *   就绪              → 走唯一作用域入口 _scopedRepoList。
+ *
+ * 断言用真实源函数，回归点被改坏会变红。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -24,6 +39,7 @@ function extractFn(src, name) {
 const TEAM = 'org-team';
 const PERSONAL = 'org-personal';
 
+// _scopedRepoList 以 window.__orgsList 非空作为「可过滤」前提。
 global.window = {
   __orgsList: [{ id: TEAM }, { id: PERSONAL, is_personal: true }],
   _managedRepoOrgMap: {},
@@ -113,6 +129,7 @@ check('接线：绘制不再用 window.__orgsList 长度作隐式过滤开关', 
   const fetch = extractFn(APP, '_fetchOrgs');
   assert.ok(!/window\.__orgsList && window\.__orgsList\.length/.test(fetch),
     '_fetchOrgs 同样不得以清单长度冒充就绪');
+  // /repos/managed 请求前先落个人组织：让 X-Org-ID 与后续过滤同口径。
   const init = extractFn(APP, 'initSidebarRepos');
   const iSetOrg = init.indexOf("localStorage.setItem('current_org_id', _pid)");
   const iFetch = init.indexOf("API.get('/repos/managed')");

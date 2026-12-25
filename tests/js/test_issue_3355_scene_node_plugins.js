@@ -1,3 +1,12 @@
+/*
+ * Issue #3355 — 切片6：场景节点插件 display_name 展示 + 保存后标签不丢失
+ *
+ * Seam（用户可见行为）：
+ *   场景节点卡片显示其引用插件的中文名（display_name，缺失回落 name，映射取
+ *   installed ∪ 市场列表）；场景编辑保存不丢节点 plugins 字段（序列化/负载/
+ *   编辑节点/草稿全链携带）；保存成功 1.5s 自动 reload（防缺字段导致插件标签
+ *   渲染丢失，对齐老版线 dashboard.js:1864 行为）。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -61,6 +70,7 @@ check('i18n：插件标签区词条进入 zh/en 双包', function () {
   assert.ok(enDash.label_plugins, 'en dashboard.json 缺 label_plugins');
 });
 
+// ── 复审返工（QA 202045541 P1-1）：禁用节点不得清空插件绑定 ──
 check('禁用/重启节点保留 plugins 绑定（禁用不清空、不写草稿丢失）', function () {
   const seg = fnSeg('toggleAgent', 900);
   assert.ok(/node\.enabled = !node\.enabled/.test(seg), '仍应切换启用态');

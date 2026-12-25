@@ -1,3 +1,11 @@
+/*
+ * Issue #5068 — 失败卡片按 retryable 展示「重新派发」引导，旧事件降级原文案（源码级断言）
+ *
+ *   1. 读取 failure_info.retryable：true → 可重试提示 + 重新派发按钮文案
+ *   2. retryable=false → 需人工介入提示
+ *   3. 缺 retryable 字段（旧事件）不追加提示，保持 fail_legacy_hint 降级
+ *   4. zh/en locale 新增文案齐备
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

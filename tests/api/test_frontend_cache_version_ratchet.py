@@ -11,8 +11,8 @@ FROZEN = {
         '.min.js': '1',
         'all-views.css': '473',
         'api.js': '46',
-        'app.css': '19',
-        'app.js': '395',
+        'app.css': '18',
+        'app.js': '394',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -30,8 +30,8 @@ FROZEN = {
         'repo-search.js': '1',
         'tokens.css': '3',
         'vue.global.prod.min.js': '1',
-        'workbench-navigation.js': '20',
-        'workbench-views.css': '176',
+        'workbench-navigation.js': '19',
+        'workbench-views.css': '175',
         'workbench.css': '49',
         'worker-name.js': '2',
     },
@@ -43,14 +43,14 @@ FROZEN = {
     },
     'register.html': {
         'api.js': '46',
-        'app.css': '19',
+        'app.css': '18',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
     },
     'forgot.html': {
         'api.js': '46',
-        'app.css': '19',
+        'app.css': '18',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
@@ -128,21 +128,8 @@ def test_register_and_forgot_agree():
                 f"{chunk} 不应出现在 {other} 上")
 
 
-# —— all-views.css「内容指纹 + 版本」绑定——
-# `all-views.css` 是 vite 构建产物（不入库）：= bridge.css + ag-ui.css（AG 组件样式聚合）
-# + 各 view 的 scoped CSS 合并，`admin-view.css` 除外（AdminView.vue 的样式非 scoped、
-# 只进 admin.html，见 vite.config.js 的 viewCssMap 与合并逻辑）。此前它只有版本号冻结、
-# 无内容绑定——改了 scoped 样式却不动 `all-views.css?v=40` 时版本棘轮全绿，持缓存的
-# 客户端继续吃旧样式。本守卫直接指纹其**源**（仿 i18n 棘轮）：
-#   · 源集 = styles/bridge.css + 全部带 <style> 的 .vue（pages/ 未参与构建、admin 三件
-#     的 CSS 单独走 admin-view.css，均排除）；任一源文件内容变化 → 红。
-# 纪律：改上述任一源 → bump index.html 的 `all-views.css?v=`，并同步更新本处
-# （版本, 指纹）对与上方 FROZEN（同一次提交）。
 
-# all-views.css 与其源的（页面版本, 内容指纹）配对登记
-# 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧与 PR 侧各自改了 view 样式（双侧同号 453）→ 并集再抬一档 453→454，重算指纹。
 ALL_VIEWS = ('473', '6d064ea060ff8f72')
-# 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
 
@@ -170,7 +157,7 @@ def _all_views_fingerprint() -> str:
     return h.hexdigest()[:16]
 
 
-APP_JS = ('395', '5a295594e64603c1')
+APP_JS = ('394', '83a081ec3a85a4cd')
 
 def _app_js_fingerprint() -> str:
     import hashlib

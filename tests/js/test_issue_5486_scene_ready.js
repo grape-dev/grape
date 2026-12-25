@@ -1,3 +1,14 @@
+/*
+ * Issue #5486 — 未就绪组织场景在新建需求弹窗置灰不可选 + 替代路径提示可渲染。
+ *
+ * 后端 /scenes/with-pipeline 对组织场景输出 ready=false + missing_skills；
+ * 前端场景下拉消费 ready 并禁用未就绪项，同时把 hint 真正渲染到界面。
+ *
+ * 本测试不再只做源码 grep：
+ *   1. 抽取 loadScenes 真实执行，用后端样例驱动，断言映射出的 scene 行带 ready/hint；
+ *   2. 抽取场景 <option> / 选中提示 <div> 模板片段，按 Vue 绑定语义渲染，
+ *      断言未就绪项的 title 与选中提示文案确实出现在渲染结果里。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -44,6 +55,8 @@ function anonFnAfter(marker) {
   throw new Error(marker + ' 括号不闭合');
 }
 
+// 用例文案改从 locales tasks.json 取（e80340ea 起 IssuesView 的未就绪文案已移出组件，
+// 组件内自带「假文案」的兜底默认值已删，测试必须与 locales 单一事实源对齐）。
 const LOCALES_ZH = JSON.parse(
   fs.readFileSync(
     path.resolve(__dirname, '../../src/api/frontend/shell/locales/zh/tasks.json'),
@@ -60,6 +73,7 @@ function localeText(key) {
 const NOT_READY_TAG = localeText('create.scene_not_ready_suffix');
 const NOT_READY_HINT = localeText('create.scene_not_ready_hint');
 
+// ── 极简 Vue 模板绑定求值（只覆盖本片段用到的 {{ }} 与 :attr）──
 function evalExpr(expr, scope) {
   return new Function('s', 'selectedSceneHint', 'return (' + expr + ')')(scope.s, scope.selectedSceneHint);
 }
@@ -89,6 +103,7 @@ const FIXTURE = [
   assert.ok(OPTION_TPL, '缺少场景 option 模板');
   assert.ok(HINT_TPL, '缺少选中场景提示模板');
 
+  // 真实执行 loadScenes 映射逻辑（后端 ready=false 不得被前端吞掉）
   const modal = { scenes: [], sceneId: '', mode: 'create' };
   const API = function () {
     return {

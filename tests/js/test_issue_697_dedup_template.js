@@ -1,3 +1,11 @@
+/*
+ * Issue #697 — 自动巡检疑重模板提示（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy autopilot.js；Vue 迁移后为 dedup_level/dedup_note 渲染。
+ *   1. finding.dedup_level === 'suspected_duplicate' 时展示疑重标记
+ *   2. dedup_note 作为悬浮说明（title），无 note 不渲染空提示
+ *   3. 派单弹窗同样提示（两处入口一致）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

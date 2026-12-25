@@ -1,3 +1,11 @@
+/*
+ * Issue #341 — 需求中心深链 #tasks/<issue号> 直达详情（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy issues.js；Vue 迁移后在 loadTasks 的 deeplink 分支。
+ *   1. 消费 window._deeplinkIssueNumber，命中需求后打开详情
+ *   2. 命中后清空标记（一次性，刷新不重复弹出）
+ *   3. 未命中 → deeplink_not_found 提示并回到列表
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

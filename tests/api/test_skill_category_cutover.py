@@ -33,8 +33,8 @@ def test_migration_registration_contract():
 
 def test_migration_sql_lives_in_owner_domain():
     db_setup = (REPO / "src" / "api" / "db_setup.py").read_text(encoding="utf-8")
-    i = db_setup.find("技能分类切换（统一字典 l1/l2 收口）")
-    assert i > 0, "db_setup.py 缺 cutover 接线注释块"
+    i = db_setup.find("from src.domains.mgmt.migrations.skill_category_cutover_dict import")
+    assert i > 0, "db_setup.py 缺 cutover 接线"
     wiring = db_setup[i:i + 900]
     assert "from src.domains.mgmt.migrations.skill_category_cutover_dict import" in wiring
     assert "from src.domains.runtime.migrations.skill_category_cutover import" in wiring

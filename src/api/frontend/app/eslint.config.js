@@ -21,6 +21,7 @@ export default [
   },
 ]
 
+// keep parser default from plugin-vue; this stub only avoids double-import issues
 function vueTsEslitParserStub() {
   return vueTsEslintParser
 }

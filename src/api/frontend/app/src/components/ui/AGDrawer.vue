@@ -30,9 +30,13 @@
 defineProps({
   open: { type: Boolean, default: false },
   title: { type: String, default: '' },
+  // 标题下的小字（scope · 仓库 · 提示），编辑类抽屉的归属上下文
   subtitle: { type: String, default: '' },
+  // 宽抽屉：560px；默认 480px。长表单用宽档
   wide: { type: Boolean, default: false },
+  // 超宽档（900px）：字段多、需要行内左右分栏的编辑表单
   xwide: { type: Boolean, default: false },
+  // 点遮罩是否关闭：表单类抽屉默认关掉（防误点丢已填内容），只允许 ✕/取消关闭
   closeOnMask: { type: Boolean, default: false },
 })
 defineEmits(['close'])
@@ -122,6 +126,7 @@ defineEmits(['close'])
   flex-shrink: 0;
   background: var(--glass-bg-strong, #fff);
 }
+/* 滑入/滑出：mask 渐隐 + 抽屉右滑 */
 .a-drawer-enter-active,
 .a-drawer-leave-active {
   transition: opacity 0.18s ease;

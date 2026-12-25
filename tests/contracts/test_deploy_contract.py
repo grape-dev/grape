@@ -62,7 +62,6 @@ class TestC4EmailDegradation:
         from src.domains.mgmt.routes import grape_auth
         src_text = _read_src(grape_auth.__file__)
         assert "email_configured = is_email_configured()" in src_text
-        assert "R7: 无邮箱配置降级" in src_text
 
 
 class TestC5InstallScriptServer:

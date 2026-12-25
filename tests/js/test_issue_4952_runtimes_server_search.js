@@ -1,3 +1,14 @@
+/*
+ * Issue #4952 — Agent 运行时 Engines/Workers 搜索与筛选改为「服务端全量匹配后再分页」
+ *
+ * 验收：
+ *   1. Engines 加载请求补服务端 q/type/scene/tag，Workers 补 q（type 既有）
+ *   2. filterEngines 只保留排序，不再做 search/type/scene/tag 页内二次过滤
+ *   3. 统计/总数使用服务端匹配结果集 total/health_stats，而非当前页条数
+ *   4. applySearch 重置页码、翻页保留条件、清空恢复默认列表
+ *   5. 前端筛选档位优先取服务端 facets，无 facets 回退当前页
+ *   6. 后端 agent-runtimes / runtime-devices 在分页切片前完成筛选并返回 facets/health_stats
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

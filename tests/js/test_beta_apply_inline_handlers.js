@@ -1,3 +1,18 @@
+/*
+ * Issue #4481 补修：shell 里的内联事件处理器必须真的挂在 window.app 上。
+ *
+ * 事故形态（2026-12-02 线上）：登录页「申请内测」弹窗的
+ *   <button onclick="app.sendBetaApplyCode()">
+ * 有函数定义、有按钮绑定，但 app.js 末尾 return {...} 的导出列表里漏了
+ * sendBetaApplyCode —— 点下去 `app.sendBetaApplyCode is not a function`，
+ * 不发请求、不弹任何提示（用户体感=按钮坏了）。同一类漏导出对任何一个
+ * inline handler 都会重演，所以这里做机械盘点，而不是只钉这一个函数。
+ *
+ * 断言：
+ *   1. shell/js/app.js 与 shell/index.html 里所有 on*="app.X(" 的 X 都在导出列表里；
+ *   2. 导出列表解析不到（正则失配）直接失败，避免守卫本身静默失效；
+ *   3. 内测申请发码这条链路三个要素齐全（函数定义 / 按钮 onclick / 导出）。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -15,6 +30,7 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
+// app.js 末尾 window.app = app 之前那个 return {...} 就是对外契约
 function exportedNames(src) {
   const at = src.indexOf('window.app = app');
   assert.ok(at > 0, 'app.js 里应存在 window.app = app 赋值（导出契约锚点）');
@@ -34,6 +50,7 @@ function exportedNames(src) {
   return names;
 }
 
+// 内联 handler：onclick="app.foo(...)" / onchange="app.bar(event)"
 function inlineHandlerRefs(src) {
   const refs = new Set();
   const re = /\son[a-z]+\s*=\s*"\s*app\.([A-Za-z_$][\w$]*)\s*\(/g;

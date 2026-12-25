@@ -1,3 +1,15 @@
+/*
+ * Issue #1077 — 列表分页平滑加载（源码级断言）
+ *
+ * 迁移说明（2026-11-11）：原测试沙箱执行 legacy issues.js 的 _partialRenderTasks /
+ * _observeTaskSentinel；Vue 迁移后列表是响应式集合，局部更新天然成立，
+ * 断言改为校验「增量语义」是否存在：
+ *   1. loadTasks 支持 append / merge 两种增量模式（不再整页重建）
+ *   2. 追加去重：append 期间重复触发直接丢弃
+ *   3. 过期响应防护：taskReqSeq 递增，旧请求不覆盖新结果
+ *   4. 触底哨兵：IntersectionObserver + has_more 收尾
+ *   5. 看板分屏视图有独立游标重拉（不落回整页刷新）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

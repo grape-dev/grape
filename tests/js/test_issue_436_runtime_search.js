@@ -1,3 +1,11 @@
+/*
+ * Issue #436 — 运行驾驶舱「设备与引擎」页 runtime 列表搜索（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy observability.js；Vue 迁移后为 rtSearch + 本地过滤。
+ *   1. 有 rtSearch 绑定到搜索框（v-model）
+ *   2. 过滤对小写化后的名称/别名/设备名匹配（大小写不敏感）
+ *   3. 搜索结果参与渲染列表（computed 链路），不是只存状态不生效
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

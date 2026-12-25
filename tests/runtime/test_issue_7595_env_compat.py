@@ -173,7 +173,7 @@ printf '%s|%s' "$(_shell_path C:/tmp)" "$(_py_path /c/tmp)"
 def test_install_worker_temp_dir_stays_posix_under_msys(tmp_path):
     text = (SCRIPTS / "install-worker.sh").read_text(encoding="utf-8")
     fn = _extract_function(text, "_shell_path")
-    block = text.split("_shell_path() {")[-1].split("TMP_BASE=")[0]
+    block = text.split("# Issue #7595")[-1].split("TMP_BASE=")[0]
     assert "cygpath -u" in block and "cygpath -w" not in block
     bindir = tmp_path / "bin"
     bindir.mkdir()

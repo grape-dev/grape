@@ -1,3 +1,4 @@
+// commitlint: conventional types only (baseline enum, no repo-local additions)
 module.exports = {
   extends: ['@commitlint/config-conventional'],
   rules: {
@@ -6,5 +7,6 @@ module.exports = {
       'always',
       ['feat', 'fix', 'docs', 'style', 'refactor', 'test', 'chore', 'perf', 'ci', 'build', 'revert'],
     ],
+    // NOTE: repo gate requires English subjects; no scope-language rule enforced here.
   },
 }

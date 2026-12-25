@@ -1,3 +1,20 @@
+/*
+ * 系统留痕事件（runtime_retry / runtime_stalled / runtime_blocked / runtime_disposal）展示契约
+ *
+ * 背景：这类行由 record_observability_timeline 写入，天生没有引擎、没有任务、
+ * 没有执行日志；真正的执行挂在原事件上。此前前端把它当普通事件平铺渲染，
+ * 用户点进去看到「无引擎 / 无日志」，读成「派了个没人接的任务」。
+ *
+ * 口径单一来源（QA #5402 第二轮 CS1-11）：后端 attach_trace_origins 下发
+ * `is_trace` / `trace_kind` / `trace_marks` / `origin_event_seq`，前端只消费，
+ * 不再各自维护事件类型表。本守卫锁四条行为：
+ *   1. 前端判定只认后端字段（不再按 event_type + actor 自行推断）；
+ *   2. 需求时间线折叠：能定位原事件的留痕行不单独成行，原事件行尾按种类补徽标；
+ *      定位不到时降级成一条可跳转到原事件的紧凑行；
+ *   3. 事件详情页：留痕行直接重定向到原事件，且不提供「重新派发 / A2A 重做」；
+ *   4. 后端：留痕不进节点状态聚合、三类留痕都能定位原事件（event_seq 或
+ *      task_id 反查）、两个路由共用同一回填入口。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -5,7 +22,7 @@ const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '../..');
 const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
-const KERNEL = read('src/kernel/system_trace_events.py');
+const KERNEL = read('src/kernel/system_trace_events.py'); // 清单唯一口径
 
 const ISSUES = read('src/api/frontend/app/src/views/IssuesView.vue');
 const EVENT = read('src/api/frontend/app/src/views/EventView.vue');
@@ -24,6 +41,7 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
+// ── 1. 判定口径：前端只消费后端字段 ──
 function extractPredicate(src, label) {
   const fnMatch =
     src.match(/function isSystemTraceEvent\(e\) \{[\s\S]*?\n\}/) ||
@@ -58,6 +76,7 @@ check('两个视图都不再维护本地事件类型表', () => {
   assert.ok(!/TRACE_EVENT_TYPES/.test(EVENT), 'EventView 仍有本地事件类型表');
 });
 
+// ── 2. 需求时间线折叠 ──
 check('时间线折叠留痕行并给原事件补徽标', () => {
   assert.ok(/_visibleSeq\[String\(e\.seq\)\]/.test(ISSUES), '缺少可见事件索引');
   assert.ok(/if \(origin && _visibleSeq\[origin\]\) return/.test(ISSUES), '缺少折叠早退');
@@ -87,6 +106,7 @@ check('渲染行由折叠后的结果驱动（不用未折叠的事件数）', (
   assert.ok(!/i === events\.length - 1/.test(seg), '仍在使用未折叠的事件数');
 });
 
+// ── 3. 事件详情页：留痕页直接重定向到原事件 ──
 check('留痕事件页重定向到原事件（不渲染空页）', () => {
   assert.ok(/function redirectIfTrace\(d\)/.test(EVENT), '缺少 redirectIfTrace');
   const fn = EVENT.slice(EVENT.indexOf('function redirectIfTrace(d)'));
@@ -123,6 +143,7 @@ check('留痕行的引擎行不再显示「未派发引擎」', () => {
   assert.ok(/trace_no_engine/.test(head), '留痕行引擎文案缺失');
 });
 
+// ── 4. 语言包：zh/en 双包齐备 ──
 check('新增词条 zh/en 双包齐备', () => {
   ['retry_badge', 'stalled_badge', 'blocked_badge'].forEach((k) => {
     assert.ok(zhTasks[k], 'zh tasks.json 缺 ' + k);
@@ -138,7 +159,9 @@ check('新增词条 zh/en 双包齐备', () => {
   });
 });
 
+// ── 5. 后端契约 ──
 check('节点状态聚合排除系统留痕事件', () => {
+  // 清单与判定本体在 kernel（唯一口径），业务层只引用
   assert.ok(/SYSTEM_TRACE_EVENT_TYPES = \("runtime_retry", "runtime_stalled", "runtime_blocked", "runtime_disposal"\)/.test(KERNEL));
   assert.ok(/def is_system_trace_event\(/.test(KERNEL));
   assert.ok(/from src\.kernel\.system_trace_events import/.test(PIPELINE_STATUS), '未从 kernel 引用口径');

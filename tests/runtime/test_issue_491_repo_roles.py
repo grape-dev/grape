@@ -84,3 +84,4 @@ class TestAdapterPortShapes:
                    return_value="admin"):
             perm = create_provider("github").get_collaborator_permission("t", "org", "repo", "u")
             assert _is_admin_permission(perm) is True
+

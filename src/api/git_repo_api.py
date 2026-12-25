@@ -6084,8 +6084,8 @@ class ArtifactCleanBody(BaseModel):
 
 @router.post("/{owner}/{repo}/issues/{number}/artifacts/clean",
              operation_id="gitrepo_issue_artifacts_clean",
-             summary="Precheck and clean per-issue docs artifacts (Issue #996)",
-             description="Lists per-issue docs files under docs/, runs the committed-guard impact precheck, and only "
+             summary="Precheck and clean docs/issue-N artifacts (Issue #996)",
+             description="Lists `docs/issue-N/*`, runs the committed-guard impact precheck, and only "
                          "when no guard script references the paths deletes them via the contents "
                          "API. `dry_run` defaults to true, so a plain call reports impact and "
                          "deletions without touching the repo. Guard hits always skip deletion "

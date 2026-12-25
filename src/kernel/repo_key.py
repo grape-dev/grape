@@ -684,90 +684,54 @@ def _host_for_provider(provider: str) -> str:
 
 
 A2A_TARGET_NOT_MANAGED = "A2A_TARGET_NOT_MANAGED"
-"""目标仓不在 managed_repos（或无可达性正向证据）→ 解析失败，禁止出站。"""
 
 A2A_TARGET_ACCOUNT_OWNER = "A2A_TARGET_ACCOUNT_OWNER"
-"""owner 段是 bot/账号名形态（如 grape_dev_bot）→ 不是仓库属主维度，禁止出站。"""
 
 A2A_TARGET_INVALID_KEY = "A2A_TARGET_INVALID_KEY"
-"""repo_key 形态非法（空键 / 缺 owner 或 repo / 含空白或 @）。"""
 
 A2A_TARGET_INVALID_PROVIDER = "A2A_TARGET_INVALID_PROVIDER"
-"""provider 前缀不在平台注册表内（含自建平台卡）。"""
 
 A2A_TARGET_LOOKUP_FAILED = "A2A_MANAGED_LOOKUP_FAILED"
-"""managed_repos 读口异常 → 视为未注册（fail-closed），需正向证据才放行。"""
 
 A2A_UPSTREAM_NOT_FOUND = "A2A_UPSTREAM_NOT_FOUND"
-"""上游平台明确 404（仓库/Issue 不存在）→ 硬失败并落事件终态。"""
 
 A2A_UPSTREAM_FORBIDDEN = "A2A_UPSTREAM_FORBIDDEN"
-"""上游平台明确 403（仓库存在但无权限）→ 硬失败并落事件终态。"""
 
 A2A_UPSTREAM_UNREACHABLE = "A2A_UPSTREAM_UNREACHABLE"
-"""上游网络/异常，无法判定可达性 → 硬失败并落事件终态。"""
 
 A2A_ALREADY_TAKEN_OVER = "A2A_ALREADY_TAKEN_OVER"
-"""Issue 正被人工接管 → 409 拒绝派发（保留原始幂等键，不建议改键重试）。"""
 
 A2A_AGENT_NOT_IN_SCENE = "A2A_AGENT_NOT_IN_SCENE"
-"""目标 Agent 不在当前场景流水线节点内 → 409 拒绝派发（勿改仓库键重试）。"""
 
 A2A_GATE_DOWNSTREAM_RUNNING = "A2A_GATE_DOWNSTREAM_RUNNING"
-"""下游同 Issue 事件仍在运行 → 派发门禁跳过（可 queue=true 排队）。"""
 
 A2A_GATE_ACTIVE_DISPATCH = "A2A_GATE_ACTIVE_DISPATCH"
-"""同 Issue+场景+Agent 已有活跃派发 → 派发门禁跳过。"""
 
 A2A_GATE_DUPLICATE_KEY = "A2A_GATE_DUPLICATE_KEY"
-"""幂等时间窗内重复键 → 派发门禁跳过。"""
 
 A2A_TARGET_SCENE_NOT_FOUND = "A2A_TARGET_SCENE_NOT_FOUND"
-"""跨流水线交办的目标场景不存在 → 跳过（调用方需修正 target_scene_id）。"""
 
 A2A_TARGET_SCENE_NOT_IN_REPO = "A2A_TARGET_SCENE_NOT_IN_REPO"
-"""跨流水线交办的目标场景未在本仓库应用（仅存在于官方市场模板/他仓）→ 409 拒绝。
-
-与 A2A_TARGET_SCENE_NOT_FOUND 的区别：该 scene_id 在平台上能解析到（市场模板），
-但在本仓库 devops_pipeline_scene 没有应用副本，派发侧会降级为 scene_missing。
-交办必须在本仓库场景集合内闭环，禁止用模板名跨仓交办。
-"""
 
 A2A_TARGET_SCENE_MISSING_NODE = "A2A_TARGET_SCENE_MISSING_NODE"
-"""跨流水线交办的目标场景未配置 target_node 节点 → 跳过（调用方需修正 target_node）。"""
 
 A2A_MISSING_CROSS_PIPELINE_FIELDS = "A2A_MISSING_CROSS_PIPELINE_FIELDS"
-"""跨流水线交办缺少必填 payload 字段（target_scene_id / target_node）→ 400。"""
 
 A2A_ISSUE_SYNC_ALREADY_HANDED_OFF = "A2A_ISSUE_SYNC_ALREADY_HANDED_OFF"
-"""Issue #7007：生命周期锚在本轮 TTL 内已绑定活跃/完成交棒事件 → 不重派。
-
-与 ``duplicate_handoff``（目标场景已有前序交办在跑、前序终态后可重派）区分：
-本码表示「同一 PR→Issue 的生命周期交棒已经发生」，需 ``force=true`` 显式重派，
-不是等待前序完成的临时重复。
-"""
 
 A2A_GATE_DUPLICATE_FINGERPRINT = "A2A_GATE_DUPLICATE_FINGERPRINT"
-"""Issue #4909：同 payload fingerprint 窗口内已派发 → 派发门禁跳过。"""
 
 A2A_GATE_CROSS_CHANNEL_ACTIVE = "A2A_GATE_CROSS_CHANNEL_ACTIVE"
-"""Issue #5119：同 Issue 同阶段已有 issue_updated/a2a 在跑 → 跨通道互斥跳过并复用。"""
 
 A2A_TASK_CANCELLED = "A2A_TASK_CANCELLED"
-"""Issue #5357：Issue 任务已被人工终止（task_status=cancelled）→ 拒绝派发并回填上下文。"""
 
 A2A_TASK_FAILED = "A2A_TASK_FAILED"
-"""Issue #5357：Issue 任务已失败（task_status=failed）→ 同族原因码，拒绝派发并回填上下文。"""
 
 A2A_ISSUE_CLOSED = "A2A_ISSUE_CLOSED"
-"""Issue #5260 / #5357：Issue 本身已关闭（issue_state=closed）→ 拒绝派发并返回恢复指引。"""
 
 A2A_ISSUE_STATUS_DRIFT = "A2A_ISSUE_STATUS_DRIFT"
-"""Issue #5990：平台终态与 VCS open 不一致（同步漂移）→ 拒绝派发但 force=true 可重发恢复。"""
 
 A2A_ISSUE_TERMINAL_IGNORABLE = "A2A_ISSUE_TERMINAL_IGNORABLE"
-"""Issue #6181：Issue 已进入不可恢复终态（真实关闭/提前关闭/invalid）→ 自动化可识别并忽略，
-无需 fail-closed 重试；如需继续须人工 reopen。"""
 
 A2A_GATE_ERROR_CODES = {
     "downstream_running": A2A_GATE_DOWNSTREAM_RUNNING,
@@ -776,7 +740,6 @@ A2A_GATE_ERROR_CODES = {
     "duplicate_fingerprint": A2A_GATE_DUPLICATE_FINGERPRINT,
     "cross_channel_active": A2A_GATE_CROSS_CHANNEL_ACTIVE,
 }
-"""派发门禁 kind → 结构化错误码（禁止在调用点拼 ``A2A_GATE_{kind}``）。"""
 
 
 def a2a_gate_error_code(kind: str) -> str:
@@ -811,7 +774,6 @@ A2A_ERROR_CODES = (
     A2A_ISSUE_STATUS_DRIFT,
     A2A_ISSUE_TERMINAL_IGNORABLE,
 )
-"""全部 A2A 目标仓/门禁错误码（事件终态 / 响应 detail 的唯一枚举）。"""
 
 
 def outbound_repo_key_error(repo_key: str, account_names=(), *,

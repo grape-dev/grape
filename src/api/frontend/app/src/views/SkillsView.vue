@@ -1,8 +1,8 @@
 <template>
-  
+  <!-- 市场页挂 .sm：复用 Loop 市场页在 workbench-views.css 里的市场版式（页签、卡片、筛选胶囊） -->
   <div :class="['sk', { sm: !detail, 'sk--detail': !!detail }]">
-    
-    
+    <!-- ═══ 技能市场主页 ═══ -->
+    <!-- 一级 Tab：Loop / 技能 / 插件 -->
     <div v-if="!detail" class="sk__top sm__top">
       <div class="seg-bar sk__seg sm__seg">
         <a @click="G.app.nav('scene-market')">{{ tt('scenes_tab') }}</a>
@@ -12,7 +12,7 @@
     </div>
 
     <template v-if="!detail && !pkg && !subSkill">
-      
+      <!-- 二级子页签 -->
       <div class="sk__subtab">
         <div class="seg-bar sk__seg">
           <a :class="{ ac: tab === 'official' }" @click="switchTab('official')">{{
@@ -23,7 +23,7 @@
         </div>
       </div>
 
-      
+      <!-- 精选技能（仅 official） -->
       <section v-if="tab === 'official' && featured.length" class="wb-market-section">
         <div class="sec-title">{{ tt('featured_skills') }}</div>
         <div class="rgrid">
@@ -50,7 +50,7 @@
         </div>
       </section>
 
-      
+      <!-- 全部技能 -->
       <section class="wb-market-section">
         <div class="sec-title">
           {{ tt('all_skills') }}
@@ -159,7 +159,7 @@
         </div>
 
         <div class="sm__gridwrap">
-          
+          <!-- repo 无当前仓库提示 -->
           <EmptyState
             v-if="tab === 'repo' && !currentRepo"
             :title="tt2('empty.no_repo_title')"
@@ -201,7 +201,7 @@
               </div>
             </article>
           </div>
-          
+          <!-- 分页器（TinyVUE Pager 外观） -->
           <div
             v-if="!listLoading && skills.length"
             class="tiny-pager tiny-pager__number"
@@ -284,7 +284,7 @@
       </section>
     </template>
 
-    
+    <!-- ═══ 技能详情页（Issue #3168 五 Tab，D12 skd-* 隔离） ═══ -->
     <template v-else-if="detail">
       <AGBreadcrumb :items="skillDetailCrumbs" />
       <div class="skd-page">
@@ -315,10 +315,10 @@
               <span v-if="creatorLabel(detail)" class="skd-contributor">{{ creatorLabel(detail) }}</span>
             </div>
           </div>
-          
+          <!-- 操作栏独立成行：标题与摘要不再被按钮挤压 -->
           <div class="skd-head-foot">
             <div class="skd-head-actions">
-              
+              <!-- 下载为主动作；官方技能同样保留下载；♥ 收藏已移除 -->
               <button
                 v-if="detail.scope === 'official' || detail.is_obs || detail.zip_url"
                 class="skd-btn skd-btn-primary skd-dl"
@@ -369,7 +369,7 @@
           </button>
         </div>
 
-        
+        <!-- 概览 -->
         <div v-if="skdTab === 'overview'" class="skd-panel skd-ov-grid">
           <div class="skd-card skd-metatable skd-ov-side">
             <div class="skd-row"><span>{{ tt('info_category') }}</span><b>{{ catPath(detail) || detail.category_name || '—' }}</b></div>
@@ -436,7 +436,7 @@
           </div>
         </div>
 
-        
+        <!-- SKILL.md（个人技能可在线编辑，Issue #3976） -->
         <div v-else-if="skdTab === 'skillmd'" class="skd-panel">
           <div v-if="detail.scope === 'user'" class="skd-card skd-md-toolbar">
             <template v-if="!mdEdit.editing">
@@ -460,13 +460,13 @@
               <a v-for="h in skillToc" :key="'toc-' + h.id" @click="jumpToHeading(h.id)">{{ h.text }}</a>
             </aside>
             <div class="skd-md-body">
-              
+              <!-- eslint-disable-next-line vue/no-v-html — 复用既有 renderSkillContent 渲染链路 -->
               <div v-html="detailHtml"></div>
             </div>
           </div>
         </div>
 
-        
+        <!-- 资源 -->
         <div v-else-if="skdTab === 'resources'" class="skd-panel">
           <div class="skd-card skd-actions">
             <a class="skd-btn" :href="sourceUrl" target="_blank" rel="noopener">{{ tt('view_source') }}</a>
@@ -485,7 +485,7 @@
           </div>
         </div>
 
-        
+        <!-- 相关技能 -->
         <div v-else-if="skdTab === 'related'" class="skd-panel">
           <div v-if="!skdRelated.length" class="skd-card skd-empty">{{ tt('no_related') }}</div>
           <div v-else class="skd-related-grid">
@@ -500,7 +500,7 @@
           </div>
         </div>
 
-        
+        <!-- 版本历史 -->
         <div v-else-if="skdTab === 'versions'" class="skd-panel">
           <div class="skd-card">
             <div v-if="detail.scope !== 'official'" class="skd-ver-actions">
@@ -527,7 +527,7 @@
       </div>
     </template>
 
-    
+    <!-- ═══ 华为云技能包子技能列表 ═══（分支顺序：subSkill 优先于 pkg——查看子技能时 pkg 不卸载） -->
     <template v-else-if="subSkill">
       <AGBreadcrumb :items="subSkillCrumbs" />
       <div class="sk__subdet">
@@ -554,7 +554,7 @@
       </div>
     </template>
 
-    
+    <!-- ═══ 华为云包列表（subSkill 已在上面优先处理） ═══ -->
     <template v-else-if="pkg">
       <AGBreadcrumb :items="pkgCrumbs" />
       <div class="cd sk__pkg-head">
@@ -587,7 +587,7 @@
         </div>
       </div>
     </template>
-    
+    <!-- ═══ 上传技能弹窗：单次一个包 · 六态（初始/已选/上传中/AI/完成/失败） ═══ -->
     <AGModal :open="showUpload" :title="tt2('upload.title')" @close="closeUpload">
       <div class="up up-modal">
         <div class="up-ctx">
@@ -596,7 +596,7 @@
           <span>{{ tt2('v2.upload.subtitle') }}</span>
         </div>
 
-        
+        <!-- 模板下载：醒目条，置顶 -->
         <div v-if="uploadStage !== 'done'" class="up-tpl">
           <div class="up-tpl-ic">⤓</div>
           <div class="up-tpl-tx">
@@ -606,7 +606,7 @@
           <AGButton size="sm" variant="plain" @click="downloadTemplate">{{ tt2('v2.upload.tplBtn') }}</AGButton>
         </div>
 
-        
+        <!-- 选择文件：选中后此框消失 -->
         <div
           v-if="!uploadSelected"
           class="up-drop"
@@ -619,7 +619,7 @@
           <div class="up-drop-ic">⬆</div>
           <div class="up-drop-t1">{{ tt2('v2.upload.dropA') }} <em>.zip</em>{{ tt2('v2.upload.dropB') }}</div>
           <div class="up-drop-t2">{{ tt2('v2.upload.dropHint') }}</div>
-          
+          <!-- 覆盖整块的透明文件框：点击走原生选择（display:none 的 input 在部分环境 click() 会被拦） -->
           <input
             ref="upFileInput"
             type="file"
@@ -629,7 +629,7 @@
           />
         </div>
 
-        
+        <!-- 文件卡 -->
         <div v-if="uploadSelected" class="up-file" :class="{ 'up-file--bad': uploadFailed }">
           <div class="up-file-fz">ZIP</div>
           <div class="up-file-main">
@@ -643,7 +643,7 @@
           <button class="up-file-rm" :disabled="stageLocked" @click="resetUploadFile">{{ tt2('v2.upload.remove') }}</button>
         </div>
 
-        
+        <!-- 失败清单：先数量、再清单、最后支持格式 -->
         <div v-if="uploadErrors.length" class="up-err">
           <div class="up-err-h">{{ tt2('v2.upload.failTitle') }}<template v-if="uploadErrCount">{{ tt2('v2.upload.failCountPre') }}{{ uploadErrCount }}{{ tt2('v2.upload.failCountPost') }}</template></div>
           <div v-for="(line, i) in uploadErrors" :key="'ue' + i" class="up-err-line">{{ line }}</div>
@@ -653,7 +653,7 @@
         <template v-if="uploadSelected && uploadStage !== 'done'">
           <div class="up-divider"></div>
 
-          
+          <!-- 名称 + Agent 类型并排（均必填） -->
           <div class="up-grid">
             <div class="up-f">
               <label>{{ tt2('v2.upload.nameLabel') }} <span class="up-req">*</span></label>
@@ -676,7 +676,7 @@
             </div>
           </div>
 
-          
+          <!-- AI 分析勾选 -->
           <label class="up-ck" :class="{ 'up-ck--off': stageLocked }">
             <input type="checkbox" v-model="uploadForm.aiAnalyze" :disabled="stageLocked" />
             <span>
@@ -686,19 +686,19 @@
           </label>
         </template>
 
-        
+        <!-- 上传进度 -->
         <div v-if="uploadStage === 'uploading'" class="up-prog">
           <div class="up-prog-bar"><div :style="{ width: uploadPct + '%' }"></div></div>
           <span class="up-prog-t">{{ uploadPct }}%</span>
         </div>
 
-        
+        <!-- AI 分析中 -->
         <div v-if="uploadStage === 'ai'" class="up-ai">
           <span class="up-dots"><i></i><i></i><i></i></span>
           {{ tt2('v2.upload.aiAnalyzing') }}
         </div>
 
-        
+        <!-- 完成（含 AI 结果） -->
         <div v-if="uploadStage === 'done'" class="up-done">
           <div class="up-done-ic">✓</div>
           <div class="up-done-t">
@@ -732,7 +732,7 @@
       </template>
     </AGModal>
 
-    
+    <!-- ═══ Issue #561：上传更新技能（覆盖当前内容） ═══ -->
     <AGModal
       :open="updateCtx.open"
       :title="tt2('update.title') + (updateCtx.name ? ' — ' + updateCtx.name : '')"
@@ -796,7 +796,7 @@
       </template>
     </AGModal>
 
-    
+    <!-- ═══ Issue #3202：免传包编辑元信息（2026-11-22 方案一：右侧抽屉 + 分区卡片，摘要独立行、五槽逐行全宽） ═══ -->
     <AGDrawer
       :open="metaCtx.open"
       :title="tt('edit_meta') + (metaCtx.name ? ' — ' + metaCtx.name : '')"
@@ -805,7 +805,7 @@
       @close="metaCtx.open = false"
     >
       <div class="me">
-        
+        <!-- 顶部：AI 指令条（W1） -->
         <div class="me-cmd">
           <div class="me-cmd-ic">✦</div>
           <input
@@ -839,7 +839,7 @@
           <span class="me-tip">{{ tt2('v2.edit.tipPre') }}{{ aiCfg.instructionMax || '' }}{{ tt2('v2.edit.tipPost') }}</span>
         </div>
 
-        
+        <!-- 基本信息 -->
         <div class="me-card">
           <div class="me-hd">
             <span class="me-hd-t">{{ tt2('v2.edit.secBasic') }}</span>
@@ -887,7 +887,7 @@
           </div>
         </div>
 
-        
+        <!-- 分类与标签 -->
         <div class="me-card">
           <div class="me-hd">
             <span class="me-hd-t">{{ tt2('v2.edit.secGen') }}</span>
@@ -926,7 +926,7 @@
           </div>
         </div>
 
-        
+        <!-- 技能介绍五段：每段悬浮 ✦ -->
         <div class="me-card">
           <div class="me-hd">
             <span class="me-hd-t">{{ tt2('v2.edit.secIntro') }}</span>
@@ -986,7 +986,7 @@
       </template>
     </AGDrawer>
 
-    
+    <!-- ═══ 删除确认弹窗（标题带技能名插值；正文不再重复问句） ═══ -->
     <AGModal
       :open="deleteCtx.open"
       :title="tc2('skills.confirm.delete_skill', { name: deleteCtx.skill ? (deleteCtx.skill.display_name || deleteCtx.skill.name || '') : '' })"
@@ -1007,7 +1007,7 @@
       </template>
     </AGModal>
 
-    
+    <!-- ═══ 转换（复制）确认弹窗 ═══ -->
     <AGModal :open="convertCtx.open" :title="tt2('convert_title')" @close="convertCtx.open = false">
       <div class="sk__conf">
         <div class="sk__conf-ic sk__conf-ic--blue">🔄</div>
@@ -1026,7 +1026,7 @@
       </template>
     </AGModal>
 
-    
+    <!-- ═══ 包 SKILL.md 查看弹窗 ═══ -->
     <AGModal :open="mdModal.open" title="📄 SKILL.md" @close="mdModal.open = false">
       <pre class="sk__md-pre">{{ mdModal.content }}</pre>
     </AGModal>
@@ -1045,18 +1045,18 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 import { pluginsEnabled } from '@/lib/features'
 
 const G = globalThis
-
+// Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
 const showPlugins = pluginsEnabled()
 
-
+// app.js 契约：renderSkillDetail(d) 入口注入完整数据对象（含 huawei-cloud 分包）
 const props = defineProps({ initialDetail: { type: Object, default: null } })
 
-
+// ── I18N helpers（skills.* 命名空间；规避 t(key) 返回 key 本身的陷阱）──
 function tt(key, params) {
   const full = 'skills.' + key
   const v = G.I18N.t(full, params)
   let out = v && v !== full ? v : KEY_DEFAULTS[key] || key
-  
+  // 兜底串里的 {{name}} 占位符（语言包缺失时仍需渲染实参，Issue #5463）
   if (params && typeof out === 'string') {
     out = out.replace(/\{\{(\w+)\}\}/g, function (m, k) {
       return params[k] != null ? params[k] : m
@@ -1176,7 +1176,7 @@ const KEY_DEFAULTS = {
   delete_skill_tip: '删除后不可恢复，技能数据将被永久移除',
   deleting: '删除中...',
   confirm_delete: '确认删除',
-  
+  // Issue #5463：技能市场「来自插件 X」来源角标（source_plugin 非空时渲染）
   from_plugin: '来自插件 {{name}}',
 }
 const KEY2_DEFAULTS = {
@@ -1204,7 +1204,7 @@ const KEY2_DEFAULTS = {
   'upload.file_label': '技能 ZIP 包',
   'upload.format_req': 'ZIP 内含 SKILL.md',
   'upload.uploading': '上传中',
-  
+  // Issue #561：覆盖更新
   'action.update_skill': '上传更新',
   'action.edit_meta': '编辑信息',
   'action.save': '保存',
@@ -1216,7 +1216,7 @@ const KEY2_DEFAULTS = {
   'toast.select_zip': '请选择技能 ZIP 文件',
   'toast.update_success': '更新成功',
   'toast.update_failed': '更新失败',
-  
+  // Issue #3976：scope 互转 / SKILL.md 在线编辑 / AI 填写
   'action.convert_to_user': '转为个人技能',
   'action.convert_to_repo': '转为仓库技能',
   'action.convert_to_user_desc': '原地转为个人技能：技能 ID、历史版本与 Loop 引用保持不变',
@@ -1241,7 +1241,7 @@ const HUAWEI_DEFAULTS = {
 }
 
 
-
+// ── Agent meta / 渐变（与老 _AGENT_META / _FEAT_GRADIENT 一致）──
 const AGENT_META = {
   vod: { icon: '🔍', label: 'VOD' },
   issue: { icon: '📋', label: 'Issue' },
@@ -1260,18 +1260,18 @@ const FEAT_GRADIENT = {
   chat: { g1: '#45B8B8', g2: '#0A7A7A' },
 }
 const agentList = ['vod', 'issue', 'coding', 'qa', 'sre', 'chat', 'auto']
-
+//: 技能标签上限（Issue #3202；场景市场仍为 3）
 const SKILL_DISPLAY_NAME_MAX = 60
 const SKILL_MAX_TAGS = 5
 const SKILL_MAX_TAG_LEN = 12
 const SKILL_SUMMARY_MAX = 120
-
+// 横幅用：把 Agent 类型显示成完整叫法（Chat → Chat Agent）
 function agentLabel(detail) {
   var label = (agentMeta(detail) || {}).label || ''
   if (!label) return ''
   return /agent/i.test(label) ? label : label + ' Agent'
 }
-
+// 个人技能的 created_by 是 owner uuid（不是人名），不打出来污染横幅
 function creatorLabel(detail) {
   var v = String((detail && detail.created_by) || '').trim()
   if (!v) return ''
@@ -1284,7 +1284,7 @@ function agentMeta(s) {
 function agentMetaOf(at) {
   return AGENT_META[at] || {}
 }
-
+// 卡片分类标签配色沿用场景卡的 .scn-cat.bg-* 色板，按 Agent 类型分色
 const AGENT_CAT_CLASS = {
   vod: 'bg-agent',
   issue: 'bg-blog',
@@ -1370,7 +1370,7 @@ function categoryLabel(s) {
   return (s && (s.category_name || catPath(s))) || ''
 }
 
-
+// ── C1/C7：标签 chips 输入（≤5 个、每个 ≤12 字、去重、禁系统标签重名）──
 function systemTagNames() {
   var names = []
   Object.keys(AGENT_META).forEach(function (k) {
@@ -1434,12 +1434,12 @@ function onTagKeydown(e, form) {
 function removeTag(form, idx) {
   form.tagsArr.splice(idx, 1)
 }
-
+// C7：从技能包 SKILL.md frontmatter description 首句预填摘要（用户可改）
 function pickUploadFile() {
   if (stageLocked.value) return
   if (upFileInput.value) upFileInput.value.click()
 }
-
+// 拖拽落文件：只取第一个 .zip（单次一个包）
 function onDropFile(e) {
   dragOver.value = false
   if (stageLocked.value) return
@@ -1502,7 +1502,7 @@ function closeUpload() {
   _draftClear()
 }
 
-
+// ── 列表状态 ──
 const tab = ref('official')
 const sort = ref('latest')
 const qDraft = ref('')
@@ -1533,7 +1533,7 @@ const activeAgent = ref(-1)
 const listLoading = ref(false)
 const currentRepo = ref('')
 const totalPages = computed(() => Math.max(1, Math.ceil(pageTotal.value / pageSize.value)))
-
+// 页码序列：首末固定 + 当前页前后各一页，其余折叠为省略号（与原型 pgNums / TinyVUE 一致）
 const pageButtons = computed(function () {
   const pages = totalPages.value
   if (pages <= 7) {
@@ -1566,15 +1566,15 @@ function stale() {
 var catBusy = false
 var catAttempted = false
 function loadCategories(force) {
-  
-  
+  // Issue #3648：去掉会话级分类缓存；但同一只读契约不得由开详情反复触发。
+  // force=true 仅由显式导航（loadAll/切 tab）传入，失败后不随点击隐式重试。
   if (catBusy || (catAttempted && !force)) return
   catBusy = true
   G.API.get('/skills/categories')
     .then(function (d) {
       categories.value = d.categories || []
       catTree.value = d.tree || []
-      
+      // AI 填写契约由后端下发（instruction_max_chars / timeout_seconds），前端不写字面量
       var cfg = d.ai_fill || {}
       if (cfg.instruction_max_chars) aiCfg.instructionMax = Number(cfg.instruction_max_chars)
       if (cfg.timeout_seconds) aiCfg.timeoutMs = Number(cfg.timeout_seconds) * 1000
@@ -1704,7 +1704,7 @@ function setPageSize(v) {
   page.value = 1
   loadSkills()
 }
-
+// 跳页输入：非数字回落到当前页码，越界夹到首末页
 function applyGoto(raw, el) {
   const n = parseInt(String(raw == null ? '' : raw).replace(/[^\d]/g, ''), 10)
   if (!isNaN(n)) {
@@ -1720,7 +1720,7 @@ function tagStyle(on) {
     : 'padding:5px 12px;font-size:11px;color:var(--t2);border:1px solid var(--b);background:var(--c);cursor:pointer;border-radius:8px;transition:all .15s;white-space:nowrap;text-decoration:none'
 }
 
-
+// ── 点赞 ──
 function onLike(s) {
   G.API.post('/skills/' + s.id + '/like', {})
     .then(function (r) {
@@ -1734,7 +1734,7 @@ function onLike(s) {
     })
 }
 
-
+// ── 详情页 ──
 const detail = ref(null)
 const detailLoading = ref(false)
 const skdTab = ref('overview')
@@ -1813,14 +1813,14 @@ const detailHtml = computed(function () {
   })
 })
 const INTRO_SLOT_KEYS = ['scope', 'steps', 'products', 'constraints', 'review']
-
-
+// 技能介绍分条展示：AI 生成（或存量)文本常见「分号长句串」或「\n 分行」，统一
+// 归一为 1. 2. 3. 编号 + 换行；单段纯文本保持原样（不硬拆）。
 function formatOverviewText(text) {
   var t = String(text || '').trim()
   if (!t) return ''
   var lines = t.split(/\n+/).map(function (s) { return s.trim() }).filter(Boolean)
   if (lines.length <= 1) {
-    
+    // 单行：按分号拆句，只有 ≥2 段才编号（适用范围等散文不受影响）
     lines = t.split(/；/).map(function (s) { return s.trim() }).filter(Boolean)
     if (lines.length <= 1) return t
   }
@@ -1841,8 +1841,8 @@ const overviewSlots = computed(function () {
   slots.forEach(function (s) {
     byKey[s.key] = s
   })
-  
-  
+  // 人工改写优先：override 有值且与自动提取不同则以 override 为准；
+  // review 槽位即使自动提取为空，只要 override 有值也展示
   INTRO_SLOT_KEYS.forEach(function (k) {
     var txt = String(ov[k] || '').trim()
     if (!txt) return
@@ -1854,7 +1854,7 @@ const overviewSlots = computed(function () {
         text: txt,
       }
   })
-  
+  // 按固定顺序输出（scope → steps → products → constraints → review）
   return INTRO_SLOT_KEYS
     .map(function (k) {
       return byKey[k]
@@ -1878,7 +1878,7 @@ const skdTabs = computed(function () {
 const sourceUrl = computed(function () {
   var d = detail.value || {}
   if (d.scope === 'official') {
-    
+    // 仓库真实布局：skills/{agent_type}/{category}/{name}，与 DB skill_path 一致
     var segs = String(d.skill_path || '')
       .split('/')
       .filter(function (x) {
@@ -2244,7 +2244,7 @@ function setSkdTab(key) {
       )
     }
   } catch (e) {
-     
+    /* ignore */
   }
 }
 function jumpToHeading(id) {
@@ -2315,7 +2315,7 @@ function resetDetailPanels() {
 }
 function openDetail(id, tabKey) {
   G.window._currentView = 'skill'
-  
+  // 深链直接进详情时列表的 loadCategories 未跑，AI 契约缺失会让 ✦ 变灰；这里补拉一次
   if (!aiReady.value) loadCategories(false)
   detail.value = null
   pkg.value = null
@@ -2329,7 +2329,7 @@ function openDetail(id, tabKey) {
     .then(function (d) {
       if (G.window._currentView !== 'skill') return
       if (d.name === 'huawei-cloud') {
-        
+        // 华为云技能包 → 子技能页面
         pkg.value = d
         loadSubSkills(d.id)
       } else {
@@ -2349,8 +2349,8 @@ function openDetail(id, tabKey) {
       )
     })
 }
-
-
+// renderSkillDetail 全局契约由入口 entries/skills-view.js 持有（fresh mount + initialDetail 注入），
+// 组件内不覆盖——旧实例闭包在 unmount 后不会更新 DOM（批4同款坑）
 function backFromDetail() {
   const from = G.window._skillDetailFrom
   if (from && from.view === 'scene-detail' && from.param) {
@@ -2362,13 +2362,13 @@ function backFromDetail() {
         '#scene-detail/' + encodeURIComponent(from.param)
       )
     } catch (e) {
-       
+      /* replaceState 在隐私模式等场景可能抛错，忽略（与老代码一致） */
     }
     return
   }
-  
-  
-  
+  // 其余情况一律回技能市场列表（此前误跳 scene-market）：
+  // 列表筛选状态（领域/场景/Agent/搜索词/页码）是同一组件实例的 ref，未销毁，
+  // loadAll() 按原状态重拉，即回到进入详情前的分类筛选页面。
   detail.value = null
   pkg.value = null
   subSkill.value = null
@@ -2376,12 +2376,12 @@ function backFromDetail() {
   try {
     G.window.history.replaceState({ view: 'skills' }, '', '#skills')
   } catch (e) {
-     
+    /* ignore */
   }
   loadAll()
 }
 
-
+// ── 华为云包 ──
 const pkg = ref(null)
 const subSkills = ref([])
 const subLoading = ref(false)
@@ -2467,13 +2467,13 @@ function viewPkgMd() {
     .catch(function () {})
 }
 
-
-
+// Issue #3229：剥除首部 UTF-8 BOM（U+FEFF，可连续多个），避免 ^--- frontmatter 正则失配。
+// 无 BOM 时原样返回，行为不变。
 function stripLeadingBom(text) {
   return String(text || '').replace(/^\uFEFF+/, '')
 }
 
-
+// ── YAML front matter 解析（Issue #232，与老 _parseYAMLFrontMatter 等价）──
 function parseYAMLFrontMatter(text) {
   var lines = text.split(/\r?\n/)
   var entries = []
@@ -2559,7 +2559,7 @@ function renderSkillContent(rawContent) {
   return fmHtml + bodyHtml
 }
 
-
+// ── 上传 ──
 const showUpload = ref(false)
 const uploading = ref(false)
 const uploadDone = ref(false)
@@ -2568,15 +2568,15 @@ const uploadForm = reactive({
   agentType: '',
   displayName: '',
   file: null,
-  
+  // 单次上传只处理一个包；勾选后上传完成自动跑 AI 分析（复用详情页 AI 填写）
   aiAnalyze: true,
 })
 const uploadFileMeta = reactive({ name: '', sizeText: '' })
-
+// 整页刷新后 File 无法还原，只回填文件名；文件名在场即视为已选上传包，文件卡与字段必须保持可见
 const uploadSelected = computed(function () {
   return !!(uploadForm.file || uploadFileMeta.name)
 })
-
+// 六态：idle（未选文件）→ ready → uploading → ai → done；失败时 uploadFailed=true 回到 ready
 const uploadStage = ref('idle')
 const uploadFailed = ref(false)
 const uploadErrors = ref([])
@@ -2592,14 +2592,14 @@ const agentOpts = agentList.map(function (at) {
   return { value: at, label: (AGENT_META[at] ? AGENT_META[at].label : at) + ' Agent' }
 })
 function downloadTemplate() {
-  
-  
+  // 以 blob 方式触发浏览器下载（Content-Disposition attachment）；
+  // 不再 window.open 新开标签——部分环境会直接弹出 url 而不是落盘下载。
   var token = encodeURIComponent(G.window.localStorage.getItem('token') || '')
   fetch('/api/skills/template?token=' + token)
     .then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status)
-      
-      
+      // OBS 模式回 {"url","expires_in"} 签名地址而非 zip 字节，按 json 取 url 打开；
+      // local 模式回 zip 流，直接存盘。与 downloadZip 同一判定。
       var ct = r.headers.get('content-type') || ''
       if (ct.includes('application/json')) {
         return r.json().then(function (d) {
@@ -2625,7 +2625,7 @@ function downloadTemplate() {
       G.app.showToast(tt2('toast.download_failed'))
     })
 }
-
+// Issue #3855：显示名称统一口径——去首尾空格、按 Unicode 码点计数（emoji 计 1）。
 function displayNameLen(v) {
   return Array.from(String(v || '').trim()).length
 }
@@ -2700,30 +2700,30 @@ function doUpload() {
       var list = (e && e.errors && Array.isArray(e.errors)) ? e.errors.slice() : []
       var msg = (e && e.message) || tt('toast.upload_failed_plain')
       if (!list.length) list = [msg]
-      
+      // 后端错误行可能自带「；支持的文件格式：…」——格式清单由界面统一给，这里截掉避免重复
       uploadErrors.value = list.map(function (line) {
         var cut = String(line).split('；支持的文件格式')
         return cut[0]
       })
-      
+      // 数量：累加各行「共 N 个」；取不到时按条目数降级
       var total = 0
       uploadErrors.value.forEach(function (line) {
         var m = /共\s*(\d+)\s*个/.exec(line)
         if (m && /文件|类型|可执行/.test(line)) total += parseInt(m[1], 10)
       })
-      
+      // 非文件类错误（版本号、重名等）不报「N 个文件」
       uploadErrCount.value = total
-      
+      // 兼容旧接口：错误在 detail 内（{message, errors}）
       if (!uploadErrors.value.length && e && e.detail && e.detail.errors) {
         uploadErrors.value = e.detail.errors
       }
       G.app.showToast(msg)
     })
 }
-
+// 上传成功后：勾选了 AI 分析 → 先建议再写回（复用详情页 AI 填写 + 元信息 PATCH）
 function runUploadAiFill(sid) {
   if (!aiReady.value) {
-    
+    // 契约未就绪：不发起 AI 请求，直接进入完成态（技能已入库）
     uploadStage.value = 'done'
     G.app.showToast(tt2('v2.toast.aiUnavailable'))
     loadAll()
@@ -2751,7 +2751,7 @@ function runUploadAiFill(sid) {
       })
     })
     .catch(function () {
-      
+      // AI 失败不阻断上传本身：技能已入库，提示后可在详情页重试
       uploadStage.value = 'done'
       aiMeta.value = null
       G.app.showToast(tt2('v2.toast.uploadAiFail'))
@@ -2766,10 +2766,10 @@ function goUploadedDetail() {
   loadAll()
 }
 
-
-
-
-
+// ── 草稿保留（Issue #6916）──
+// renderSkills 每次调用都会新建 SkillsView，组件内 ref 不跨实例；草稿按仓库隔离，
+// 写 window.__grapeSkillsDraft（同页重挂载需保留 File 对象）与 sessionStorage
+// （整页刷新后 File 无法序列化，只回填文件名/字段）。
 const SKILLS_DRAFT_STORAGE_PREFIX = 'grape.skillsView.draft:'
 const SKILLS_DRAFT_MEM_KEY = '__grapeSkillsDraft'
 const SKILLS_DRAFT_TABS = ['official', 'repo', 'user']
@@ -2805,10 +2805,10 @@ function _draftRead() {
     return null
   }
 }
-
+// 已完成的上传不再是"未完成的操作"，只保留页签，不恢复完成态弹窗
 function _draftSnapshot() {
-  
-  
+  // 整页刷新后 file 为 null，选中态只剩 fileName（uploadSelected），必须计入 touched，
+  // 否则恢复后的 watcher 会把非空草稿当空覆盖掉
   var touched = !!(uploadSelected.value || uploadForm.displayName || uploadForm.agentType || stageLocked.value)
   var open = showUpload.value && uploadStage.value !== 'done' && touched
   return {
@@ -2824,7 +2824,7 @@ function _draftSnapshot() {
           fileSizeText: uploadFileMeta.sizeText || '',
         }
       : null,
-    
+    // File 无法 JSON 序列化，只由内存层持有；sessionStorage 回退时保留字段与文件名
     file: open ? uploadForm.file || null : null,
   }
 }
@@ -2841,7 +2841,7 @@ function _draftSave() {
     )
   } catch (e) {}
 }
-
+// 上传完成、显式关闭或重新开始时清掉本仓库草稿，避免 File 引用常驻与旧表单复活
 function _draftClear() {
   var key = _draftRepoKey()
   var all = G.window[SKILLS_DRAFT_MEM_KEY]
@@ -2864,11 +2864,11 @@ function _draftRestore() {
   uploadFileMeta.sizeText = u.fileSizeText || ''
   uploadedId.value = u.uploadedId || 0
   var stage = u.stage
-  
+  // 上传/分析中的请求已随原组件卸载断开，恢复成可再次操作的状态，避免按钮被永久锁死
   if (stage === 'uploading' || stage === 'ai') stage = uploadForm.file ? 'ready' : 'idle'
   if (stage === 'done' && !uploadedId.value) stage = uploadForm.file ? 'ready' : 'idle'
   uploadStage.value = SKILLS_DRAFT_STAGES.indexOf(stage) >= 0 ? stage : (uploadForm.file ? 'ready' : 'idle')
-  
+  // 只有草稿确实带着可展示的上传内容才重开弹窗，空草稿不复活
   showUpload.value = !!(uploadSelected.value || uploadForm.displayName || uploadForm.agentType)
 }
 watch(tab, _draftSave)
@@ -2878,7 +2878,7 @@ watch(uploadedId, _draftSave)
 watch(uploadForm, _draftSave, { deep: true })
 watch(uploadFileMeta, _draftSave, { deep: true })
 
-
+// ── Issue #561：上传更新技能（覆盖当前内容，ID/场景引用/点赞保留） ──
 const updateCtx = reactive({
   open: false,
   id: 0,
@@ -2947,7 +2947,7 @@ function doUpdate() {
     })
 }
 
-
+// ── C8：免传包编辑元信息（PATCH /api/skills/{id}） ──
 const INTRO_SLOTS = [
   { key: 'scope', labelKey: 'v2.edit.slotScope', rows: 5 },
   { key: 'steps', labelKey: 'v2.edit.slotSteps', rows: 5 },
@@ -2955,11 +2955,11 @@ const INTRO_SLOTS = [
   { key: 'constraints', labelKey: 'v2.edit.slotConstraints', rows: 5 },
   { key: 'review', labelKey: 'v2.edit.slotReview', rows: 5 },
 ]
-
+// W1 指令条的快捷示例
 const AI_QUICK_PROMPTS = ['语气更专业', '内容更精简', '内容更详细']
 const introSlots = INTRO_SLOTS
-
-
+// AI 填写契约：全部来自后端 GET /skills/categories 的 ai_fill 字段。
+// 未拿到契约时 fail-closed（按钮禁用 + 提示刷新），前端不写任何兜底数值或网络余量。
 const aiCfg = reactive({ instructionMax: null, timeoutMs: null })
 const aiReady = computed(function () {
   return !!(aiCfg.instructionMax && aiCfg.timeoutMs)
@@ -2983,7 +2983,7 @@ const metaCtx = reactive({
   aiTarget: '',
   aiPrompt: '',
 })
-
+// 抽屉头部的归属上下文：scope · 仓库 · 元信息编辑不覆盖 SKILL.md 正文
 const editMetaSubtitle = computed(function () {
   var scopeLabel = metaCtx.scope === 'repo' ? tt('scope_repo') : tt('scope_user')
   var repoPart = metaCtx.scope === 'repo' && currentRepo.value ? ' · ' + currentRepo.value : ''
@@ -3032,17 +3032,17 @@ function askEditMeta(s) {
   metaCtx.busy = false
   metaCtx.aiBusy = false
 }
-
+// Issue #3976：AI 填写——异步识别 SKILL.md，只回填当前为空的字段，失败不清空已填内容。
 function aiFillMeta(target, instruction) {
   var scope = target || 'all'
   var extra = String(instruction == null ? (scope === 'all' ? metaCtx.aiPrompt : '') : instruction || '').trim()
   if (metaCtx.scope === 'official' || metaCtx.aiBusy) return
   metaCtx.aiBusy = true
   metaCtx.aiTarget = scope
-  
-  
+  // 前端超时完全取后端契约 timeout_seconds（无前端自造余量）；
+  // glm 系模型完整产出实测 ~90s，默认契约 180s 足够，可用 env 调整
   var payload = extra ? { instruction: extra } : {}
-  
+  // 「全部重新生成」：先清空概述/描述/五段/标签，再回填；失败时原样恢复，避免白丢内容
   var snapshot = scope === 'all' ? {
     summary: metaCtx.summary,
     description: metaCtx.description,
@@ -3063,8 +3063,8 @@ function aiFillMeta(target, instruction) {
       metaCtx.aiTarget = ''
       if (!r) return
       var intro = r.intro || {}
-      
-      
+      // 领域/子领域也按 AI 建议回填（后端已按分类树校验，0=未选）
+      // 先落领域，等二级选项按新领域渲染出来后再落子领域，否则会被空格子值冲回 0
       if (r.cat_l1_id) {
         metaCtx.catL1 = String(r.cat_l1_id)
         metaCtx.catL2 = '0'
@@ -3079,13 +3079,13 @@ function aiFillMeta(target, instruction) {
         })
       }
       if (scope === 'all') {
-        
+        // 全部重新生成：清空过的内容整体回填（指令只影响生成口径，不改变覆盖范围）
         if (r.summary) metaCtx.summary = r.summary
         if (r.description) metaCtx.description = r.description
         Object.keys(intro).forEach(function (k) { if (intro[k]) metaCtx.intro[k] = String(intro[k]) })
         mergeAiTags(r.tags)
       } else if (scope === 'base') {
-        
+        // 本节：覆盖摘要与描述
         if (r.summary) metaCtx.summary = r.summary
         if (r.description) metaCtx.description = r.description
       } else if (scope === 'intro') {
@@ -3096,7 +3096,7 @@ function aiFillMeta(target, instruction) {
         metaCtx.tagsArr.length = 0
         mergeAiTags(r.tags)
       } else if (metaCtx.intro && Object.prototype.hasOwnProperty.call(metaCtx.intro, scope)) {
-        
+        // 单个槽位：只覆盖这一段
         if (intro[scope]) metaCtx.intro[scope] = String(intro[scope])
       }
       G.app.showToast(tt2('toast.ai_filled'))
@@ -3115,7 +3115,7 @@ function aiFillMeta(target, instruction) {
       G.app.showToast(tt2('toast.ai_fill_failed').replace('{{msg}}', (e && e.message) || ''))
     })
 }
-
+// AI 建议标签并入（去重、受上限约束）
 function mergeAiTags(tags) {
   ;(tags || []).forEach(function (t) {
     var name = String((t && t.name) || t || '').trim()
@@ -3130,7 +3130,7 @@ function doEditMeta() {
   var displayName = validateDisplayName(metaCtx.displayName)
   if (!displayName) return
   if (metaCtx.scope === 'official') {
-    
+    // 官方技能仅放开显示名称编辑（其余元信息后端维持 403）。
     metaCtx.busy = true
     G.API.patch('/skills/' + encodeURIComponent(metaCtx.id), { display_name: displayName })
       .then(function (r) {
@@ -3193,7 +3193,7 @@ function doEditMeta() {
     })
 }
 
-
+// ── Issue #3976：个人技能在线编辑 SKILL.md（保存不升版本） ──
 const mdEdit = reactive({ editing: false, content: '', busy: false })
 function startEditMd(d) {
   mdEdit.content = (d && d.content) || ''
@@ -3227,7 +3227,7 @@ function saveSkillMd() {
     })
 }
 
-
+// ── 删除 ──
 const deleteCtx = reactive({ open: false, skill: null, busy: false })
 function askDelete(s) {
   deleteCtx.skill = s
@@ -3249,7 +3249,7 @@ function confirmDelete() {
     })
 }
 
-
+// ── Issue #3976：原地互转 scope（user ↔ repo，保留 id/历史版本/场景引用） ──
 const convertCtx = reactive({ open: false, skill: null, targetScope: 'user', busy: false })
 const convertDesc = computed(function () {
   if (!convertCtx.skill) return ''
@@ -3291,7 +3291,7 @@ function confirmConvert() {
     })
 }
 
-
+// ── 下载技能包 ──
 function downloadZip(id) {
   G.API.getRaw('/skills/by-id/' + encodeURIComponent(id) + '/download')
     .then(function (r) {
@@ -3325,10 +3325,10 @@ function downloadZip(id) {
 }
 
 onMounted(function () {
-  
+  // renderSkillDetail 入口：mount 即持详情数据（含 huawei-cloud 分包）
   if (props.initialDetail) {
     G.window._currentView = 'skill'
-    
+    // 深链/服务端直出详情不会走 loadAll，AI 契约要在这里补
     if (!aiReady.value) loadCategories(false)
     if (props.initialDetail.name === 'huawei-cloud') {
       pkg.value = props.initialDetail
@@ -3341,13 +3341,13 @@ onMounted(function () {
     }
     return
   }
-  
+  // 场景详情跳转过来带的预填搜索词（老 _skillMarketSearchInit 契约）
   if (G.window._skillMarketSearchInit) {
     q.value = G.window._skillMarketSearchInit
     qDraft.value = G.window._skillMarketSearchInit
     G.window._skillMarketSearchInit = null
   }
-  
+  // Issue #6916：回填草稿（页签与上传表单）后再取数，避免默认 official / 空表单覆盖草稿
   _draftRestore()
   loadAll()
 })
@@ -3374,7 +3374,7 @@ onMounted(function () {
   padding: 20px;
   text-align: center;
 }
- 
+/* 分页器（TinyVUE Pager 外观，与原型 .tiny-pager 一致） */
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -3600,9 +3600,9 @@ onMounted(function () {
   color: var(--y);
 }
 
-
-
-
+/* D2 主题令牌（QA 审查）：压在 accent 渐变上的前景白/白玻璃与主题无关
+   （两主题下渐变同底色，恒定前景）；官方徽标 / 编辑 chip 走 --y、--a 琥珀/主色族
+   令牌 + color-mix，深色主题随 tokens.css 的 data-theme 重定义自动适配。 */
 .sk {
   --sk-on-accent: #fff;
   --sk-glass-16: rgba(255, 255, 255, 0.16);
@@ -3610,7 +3610,7 @@ onMounted(function () {
   --sk-glass-30: rgba(255, 255, 255, 0.3);
 }
 
- 
+/* Issue #3202：卡片布局/标签分层（C2–C6） */
 .sk .rc {
   transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
 }
@@ -3629,7 +3629,7 @@ onMounted(function () {
   flex: 0 1 auto;
   min-width: 0;
 }
- 
+/* 卡片 logo + LobeHub 字号口径（C2 卡片升级） */
 .sk__card-logo {
   width: 34px;
   height: 34px;
@@ -3710,7 +3710,7 @@ onMounted(function () {
   margin: 6px 0;
   min-height: 20px;
 }
- 
+/* Issue #5463：插件来源角标（仅 source_plugin 非空时渲染） */
 .sk__plugin-badge {
   align-self: flex-start;
   margin: 6px 0 0;
@@ -3797,11 +3797,11 @@ onMounted(function () {
 .sk__textarea:focus {
   border-color: var(--a);
 }
- 
+/* ── 编辑信息抽屉（2026-11-22 方案一）：分区卡片 + label 上置 ── */
 .sk__meta-form {
   gap: 14px;
 }
- 
+/* 抽屉内控件加大一档（2026-11-22 用户拍板：摘要单独一行、五槽逐行全宽、框加大） */
 .sk__meta-form .sk__textarea {
   padding: 10px 12px;
   font-size: 13px;
@@ -3835,7 +3835,7 @@ onMounted(function () {
   color: var(--t2);
   font-weight: 600;
 }
- 
+/* scoped 样式打不进子组件内部 select：必须 :deep() 穿透（AGSelect 内部原生 select） */
 .sk__meta-form :deep(.a-select select) {
   min-height: 40px;
   font-size: 13px;
@@ -3945,7 +3945,7 @@ onMounted(function () {
   border-color: var(--r);
 }
 
- 
+/* 华为云包 & 子技能 */
 .sk__back-btn {
   margin-bottom: 12px;
 }
@@ -4066,7 +4066,7 @@ onMounted(function () {
   margin-bottom: 10px;
 }
 
- 
+/* 弹窗内部 */
 .sk__form {
   display: flex;
   flex-direction: column;
@@ -4155,7 +4155,7 @@ onMounted(function () {
   white-space: pre-wrap;
 }
 
- 
+/* ===== Issue #3168 技能详情页（skd-* 隔离，D12 规范） ===== */
 .skd-page {
   display: flex;
   flex-direction: column;
@@ -4538,7 +4538,7 @@ onMounted(function () {
   line-height: 1.75;
   color: var(--t);
 }
- 
+/* ── SKILL.md 正文排版（对齐生产站阅读体验）── */
 .skd-md-body > :deep(*:first-child) {
   margin-top: 0;
 }
@@ -4738,7 +4738,7 @@ onMounted(function () {
   vertical-align: top;
 }
 
- 
+/* ═══ 上传技能弹窗（A 方案 · 六态） ═══ */
 .up {
   display: flex;
   flex-direction: column;
@@ -4761,7 +4761,7 @@ onMounted(function () {
 .up-ctx-dot {
   color: var(--t3);
 }
- 
+/* 模板下载条：置顶醒目 */
 .up-tpl {
   display: flex;
   align-items: center;
@@ -4796,7 +4796,7 @@ onMounted(function () {
   color: var(--t3);
   margin-top: 1px;
 }
- 
+/* 拖拽区（仅有未选文件时出现） */
 .up-drop {
   position: relative;
   border: 1.5px dashed var(--c-border);
@@ -4849,7 +4849,7 @@ onMounted(function () {
 .up-hidden {
   display: none;
 }
- 
+/* 文件卡 */
 .up-file {
   display: flex;
   align-items: center;
@@ -4920,7 +4920,7 @@ onMounted(function () {
   opacity: 0.45;
   cursor: not-allowed;
 }
- 
+/* 失败清单 */
 .up-err {
   border: 1px solid var(--c-danger-soft);
   background: var(--c-danger-soft);
@@ -4949,7 +4949,7 @@ onMounted(function () {
   background: var(--b);
   margin: 2px 0;
 }
- 
+/* 字段：名称 + Agent 并排 */
 .up-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -4995,7 +4995,7 @@ onMounted(function () {
   align-self: flex-end;
   margin-top: -2px;
 }
- 
+/* AI 勾选 */
 .up-ck {
   display: flex;
   gap: 9px;
@@ -5027,7 +5027,7 @@ onMounted(function () {
   line-height: 1.55;
   margin-top: 2px;
 }
- 
+/* 进度 */
 .up-prog {
   display: flex;
   align-items: center;
@@ -5052,7 +5052,7 @@ onMounted(function () {
   width: 42px;
   text-align: right;
 }
- 
+/* AI 分析中 */
 .up-ai {
   display: flex;
   align-items: center;
@@ -5090,7 +5090,7 @@ onMounted(function () {
     transform: scale(1);
   }
 }
- 
+/* 完成态 */
 .up-done {
   text-align: center;
   padding: 18px 4px 6px;
@@ -5156,7 +5156,7 @@ onMounted(function () {
     grid-template-columns: 1fr;
   }
 }
- 
+/* 上传技能弹窗对齐工作台弹窗规范（原型 .modal / .field）：13px 字阶、#ececee 描边、8px 圆角控件 */
 .up.up-modal {
   gap: 14px;
   color: var(--wb-ink, #1d1d1f);
@@ -5457,7 +5457,7 @@ onMounted(function () {
   font-size: 11px;
 }
 
- 
+/* ═══ 编辑信息 W2：Apple 瓦片 + 每节 AI ═══ */
 .me {
   display: flex;
   flex-direction: column;
@@ -5557,7 +5557,7 @@ onMounted(function () {
 .me-top .a-btn {
   margin-left: auto;
 }
- 
+/* 瓦片：24px 圆角、浅灰底、无边框（Apple 采样值） */
 .me-card {
   background: var(--c-bg);
   border-radius: 24px;
@@ -5575,7 +5575,7 @@ onMounted(function () {
   color: var(--c-text-3);
   letter-spacing: 0.03em;
 }
- 
+/* 每节 AI 胶囊 */
 .me-sec-ai {
   margin-left: auto;
   padding: 5px 12px;
@@ -5626,7 +5626,7 @@ onMounted(function () {
   grid-template-columns: 1fr 1fr;
   gap: 10px;
 }
- 
+/* 输入：白底、无边框、12px 圆角，聚焦出蓝光圈 */
 .me-i {
   width: 100%;
   background: var(--c-bg-elevated);
@@ -5650,7 +5650,7 @@ onMounted(function () {
   resize: vertical;
   line-height: 1.65;
 }
- 
+/* 五段介绍统一按 5 行高显示（min-height ≈ 5 × 13px × 1.65 + padding） */
 .me-ta--intro {
   min-height: 122px;
 }
@@ -5667,7 +5667,7 @@ onMounted(function () {
   margin-top: 4px;
   line-height: 1.45;
 }
- 
+/* 段落悬浮出现的单段 ✦ */
 .me-row-ai {
   position: absolute;
   right: 16px;
@@ -5693,7 +5693,7 @@ onMounted(function () {
   cursor: not-allowed;
 }
 
- 
+/* ═══ 详情页 E 方案：横幅 + bento 概览 ═══ */
 .skd-head.skd-head--banner {
   background: linear-gradient(150deg, var(--c-banner-grad-1) 0%, var(--c-banner-grad-2) 55%, var(--c-banner-grad-3) 100%);
   border: 1px solid var(--hairline);
@@ -5701,13 +5701,13 @@ onMounted(function () {
   padding: 20px 26px;
   display: flex;
   gap: 20px;
-   
+  /* 文字块与右侧操作列等高居中，避免底部一大片空白 */
   align-items: stretch;
 }
 .skd-head--banner .skd-head-main {
   display: flex;
   flex-direction: column;
-   
+  /* 名称固定在顶部与图标齐平；下面几行保持轻间隔 */
   justify-content: flex-start;
   gap: 2px;
 }
@@ -5728,7 +5728,7 @@ onMounted(function () {
   height: 72px;
   border-radius: 18px;
   font-size: 28px;
-   
+  /* 图标贴顶，与标题首行同高 */
   align-self: flex-start;
   margin-top: 2px;
   box-shadow: 0 6px 18px var(--c-accent-glow);
@@ -5743,7 +5743,7 @@ onMounted(function () {
 .skd-head--banner .skd-tags .skd-chip {
   background: var(--glass-bg-strong);
 }
- 
+/* 右上角操作：竖排、编辑信息置顶为主按钮 */
 .skd-head--banner .skd-head-actions {
   flex-direction: column;
   justify-content: center;
@@ -5769,12 +5769,12 @@ onMounted(function () {
   border-color: var(--c-danger);
   color: var(--on-accent);
 }
- 
+/* 概览：两块并排 + 通栏五段 + 通栏评论 */
 .skd-ov-grid {
   display: grid;
   grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
   gap: 14px;
-   
+  /* 两张卡等高：右侧信息卡随左侧概述一起拉满，边线对齐不突兀 */
   align-items: stretch;
 }
 .skd-ov-main,
@@ -5783,7 +5783,7 @@ onMounted(function () {
   display: flex;
   flex-direction: column;
 }
- 
+/* 信息栏行数少时均分高度，避免底部一大片空白 */
 .skd-ov-side.skd-metatable .skd-row {
   flex: 1;
   align-items: center;
@@ -5823,12 +5823,12 @@ onMounted(function () {
   }
 }
 
- 
+/* ═══ 详情页视觉对齐预览稿（更松、更圆、更轻） ═══ */
 .skd-page {
   gap: 18px;
 }
- 
- 
+/* 卡片：16px 圆角 + 更软的边线与阴影 */
+/* B 方案：近白卡 + 轻影无边框（灰底上自然浮起） */
 .skd-card {
   border-radius: 16px;
   border: 1px solid transparent;
@@ -5836,7 +5836,7 @@ onMounted(function () {
   box-shadow: var(--shadow-1);
   padding: 18px 20px;
 }
- 
+/* 横幅：更柔和的渐变 + 轻投影 */
 .skd-head.skd-head--banner {
   border-radius: 22px;
   border-color: var(--c-accent-soft);
@@ -5852,7 +5852,7 @@ onMounted(function () {
   color: var(--c-text-2);
   line-height: 1.6;
 }
- 
+/* 横幅内标签：白底胶囊，更干净 */
 .skd-head--banner .skd-chip,
 .skd-head--banner .skd-tags .skd-chip {
   background: var(--c-bg-elevated);
@@ -5869,7 +5869,7 @@ onMounted(function () {
   background: var(--c-success-soft);
   color: var(--c-success);
 }
- 
+/* 横幅内按钮：主按钮更醒目 */
 .skd-head--banner .skd-head-actions .skd-btn {
   border-radius: 10px;
   padding: 7px 14px;
@@ -5883,7 +5883,7 @@ onMounted(function () {
 .skd-head--banner .skd-head-actions .skd-btn-danger {
   border-color: var(--c-danger);
 }
- 
+/* Tab 条：胶囊容器 + 更轻的边界 */
 .skd-tabs {
   border-radius: 14px;
   border-color: var(--c-border);
@@ -5898,7 +5898,7 @@ onMounted(function () {
   color: var(--t);
   border-bottom-color: var(--t);
 }
- 
+/* 标题与正文排版 */
 .skd-h2 {
   font-size: 15px;
   font-weight: 650;
@@ -5911,7 +5911,7 @@ onMounted(function () {
   line-height: 1.8;
   color: var(--t2);
 }
- 
+/* 评论区：更宽松 */
 .skd-comments .skd-textarea {
   border-radius: 12px;
   background: var(--c-bg-elevated);
@@ -5935,7 +5935,7 @@ onMounted(function () {
 .me-cv-del { border: 0; background: transparent; color: var(--t3); cursor: pointer; }
 .me-add { border: 1px dashed var(--b); background: transparent; color: var(--a-text); border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
 
- 
+/* 技能详情页对齐工作台视觉规范：扁平卡片（1px #e7e7e7 / 14px 圆角 / 无阴影）、下划线页签、13px 字阶 */
 .sk--detail {
   color: var(--wb-ink, #1d1d1f);
   font-size: 13px;
@@ -6158,9 +6158,9 @@ onMounted(function () {
 }
 </style>
 
-
-
-
+<!-- 上传技能弹窗外壳对齐工作台弹窗规范（原型 .modal / .modal-head / .modal-body / .modal-foot）。
+     AGModal 经 teleport 挂到 body，外壳只带组件自身 scopeId，scoped 规则命中不了外壳与 AG 控件内部元素，
+     因此这些覆盖只能放在非 scoped 块；选择器按弹窗内容块的 .up-modal 标记限定。 -->
 <style>
 body .a-modal:has(.up-modal) {
   box-sizing: border-box;
@@ -6205,7 +6205,7 @@ body .a-modal:has(.up-modal) .a-modal__footer {
   gap: 8px;
   background: var(--c, #fff);
 }
- 
+/* 弹窗按钮取工作台通用按钮皮肤：32px 高、0 16 内距、10px 圆角、13px/400 字阶 */
 body .a-modal:has(.up-modal) .a-btn {
   box-sizing: border-box;
   height: 32px;

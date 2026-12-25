@@ -1,4 +1,16 @@
+# 可观测采集栈：Prometheus 抓指标、Loki 存日志、Alloy 采集容器日志。
+#
+# 由 compose.yaml 与 compose.dev.yaml 通过 include 引用，共用同一份定义。
+# 默认不启动：
+#   docker compose --profile observability up -d
+#
+# 指标由 Prometheus 直接抓各进程的 3908x 端口，目标在编排网络内按服务名解析，
+# 因此指标端口不映射到宿主。日志由 Alloy 通过 docker.sock 发现容器并读取其
+# 日志流写入 Loki。调用链需要 OTLP 接收端：设置 OTEL_EXPORTER_OTLP_ENDPOINT
+# 指向接收方，未设置时应用侧不导入 OTel。
 
+# 采集组件的版本固定为具体 tag，不用 latest：同一编排在不同时间拉起
+# 必须是同一套采集行为。
 
 services:
   prometheus:
@@ -40,11 +52,14 @@ services:
         max-size: "20m"
         max-file: "3"
 
+  # nginx 指标转换：stub_status 是纯文本，Prometheus 需要标准指标格式，
+  # 由 exporter 读取网关的 stub_status 端口并转换。
   nginx-exporter:
     profiles: [observability]
     image: nginx/nginx-prometheus-exporter:1.5.4
     command:
       - --nginx.scrape-uri=http://gateway:8080/stub_status
+    # 网关必须先于本服务存在：exporter 启动即开始抓取，名称解析不到会持续报错。
     depends_on:
       gateway:
         condition: service_healthy

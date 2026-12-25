@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# Grape 容器入口：按进程角色启动对应应用。
+#
+# 只做启动前的确定性校验。业务侧的降级语义留在应用内，
+# 在这里复刻一份会让入口与应用的判断在后续改动中分叉。
+#
+# 用法：entrypoint.sh {mgmt|event|worker|insight}
+# 追加 uvicorn 参数：GRAPE_EXTRA_ARGS="--log-level debug"
 set -euo pipefail
 
 ROLE="${1:-${GRAPE_PROCESS_ROLE:-mgmt}}"
@@ -6,14 +13,23 @@ ROLE="${1:-${GRAPE_PROCESS_ROLE:-mgmt}}"
 case "$ROLE" in
   mgmt)
     APP="src.api.grape_server:app";  PORT="${GRAPE_PORT:-38081}"
+    # lifespan 里执行建表迁移、加载账号缓存，并启动 lease sweep、知识同步、
+    # patrol、组织派发等周期任务。uvicorn 的每个 worker 各跑一次 lifespan，
+    # 多 worker 会让这些任务出现重复实例，因此保持单 worker；吞吐需要时加容器副本，
+    # 容器间由网关分流。
     WORKERS="${GRAPE_WORKERS:-1}"
     ;;
   event)
     APP="src.api.grape_event_server:app"; PORT="${GRAPE_PORT:-38082}"
+    # Event 进程持有 webhook 收件箱消费与事件 sweeper，多 worker 会让两套循环
+    # 争抢同一条队列。扩容由多个 event 容器承担，容器内保持单 worker。
     WORKERS="${GRAPE_WORKERS:-1}"
     ;;
   worker)
     APP="src.api.grape_worker_server:app"; PORT="${GRAPE_PORT:-38083}"
+    # Worker 进程内有本机认领器与有界执行池（RUNTIME_MAX_CONCURRENT_TASKS）。
+    # uvicorn 多 worker 会让每个子进程各起一套认领器与线程池，同一任务被重复认领；
+    # 并发调执行池，不调 uvicorn worker 数。
     WORKERS="${GRAPE_WORKERS:-1}"
     ;;
   insight)
@@ -29,6 +45,9 @@ esac
 export GRAPE_PROCESS_ROLE="$ROLE"
 export GRAPE_PORT="$PORT"
 
+# 指标端口：每个进程在独立端口暴露 Prometheus 指标，取业务端口 + 1000。
+# 绑定 0.0.0.0 而非回环：采集方是编排网络里的另一个容器，经服务名访问时目的地址
+# 是容器网络地址，绑回环收不到。指标端口不映射到宿主，对外只经网关的业务端口。
 export METRICS_ADDR="${METRICS_ADDR:-0.0.0.0:$((PORT + 1000))}"
 
 if [ -z "${JWT_SECRET:-}" ]; then
@@ -42,8 +61,15 @@ if [ "${DEVOPS_DB_BACKEND:-mysql}" = "mysql" ] && [ -z "${DEVOPS_DB_HOST:-}" ]; 
   exit 4
 fi
 
+# 跨域信任的代理来源：只信任负载均衡器/网关，不信任任意来源。
+# 应用侧 is_loopback() 会读 X-Forwarded-For 判定内网，代理地址放宽到任意来源
+# 等于让任何能直连容器的人伪造内网身份，绕过 /metrics 与内部端点。
+# 默认只信回环与 RFC1918，部署到别处时用 GRAPE_FORWARDED_ALLOW_IPS 显式覆盖。
 FORWARDED_IPS="${GRAPE_FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
 
+# 运行期目录在启动时创建。这些目录是应用启动的前提，缺一个就起不来
+# （/app/src/api/data 是指向 /app/data 的软链，父目录在卷上、子目录不在就
+# FileNotFoundError）。/app/data 是命名卷，卷内容独立于镜像，不能靠镜像层提供。
 mkdir -p \
   /app/data/workspaces \
   /app/data/chat_files \
@@ -53,6 +79,11 @@ mkdir -p \
   "${HOME}/.config/opencode" \
   "${HOME}/.cache"
 
+# 卷属主必须是本用户。Docker 首次创建命名卷时从镜像复制属主，但已存在的卷、
+# 或由其它容器创建的卷可能是 root，此时应用写入全部失败（EACCES）。
+# 只在本用户可以改属主时处理，否则说明卷由外部管理，交给运维。
+# /app/configs 仅 mgmt 需要写（server-config.json）；worker 的 configs 是只读挂载
+# （Issue #7417 C5 灰度阶段一），不可写是预期状态，不能据此拒绝启动。
 _WRITABLE_DIRS=(/app/data "${HOME}/.config" "${HOME}/.cache")
 if [ "$ROLE" = "mgmt" ]; then _WRITABLE_DIRS+=(/app/configs); fi
 for _d in "${_WRITABLE_DIRS[@]}"; do
@@ -62,6 +93,10 @@ for _d in "${_WRITABLE_DIRS[@]}"; do
   fi
 done
 
+# 对外基址写入 configs/server-config.json：应用只从该文件或 DB meta 读取，
+# 不识别环境变量。只在 mgmt 上生成——它是唯一对外提供页面与 OAuth 回调的进程；
+# 各进程共写同一文件会在卷上互相覆盖。已存在的配置保留运维的修改。
+# worker 跳过写盘（configs 只读，Issue #7417 C5 灰度阶段一）。
 if [ "$ROLE" = "mgmt" ] && [ -n "${PUBLIC_BASE_URL:-}" ] \
    && [ ! -f /app/configs/server-config.json ]; then
   _webhook="${PUBLIC_BASE_URL%/}/webhook/gitcode"
@@ -70,6 +105,7 @@ if [ "$ROLE" = "mgmt" ] && [ -n "${PUBLIC_BASE_URL:-}" ] \
   echo "[entrypoint] server-config.json written from PUBLIC_BASE_URL" >&2
 fi
 
+# shellcheck disable=SC2086
 exec uvicorn "$APP" \
   --host 0.0.0.0 \
   --port "$PORT" \

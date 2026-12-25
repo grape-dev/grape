@@ -80,7 +80,6 @@ def _fixture():
 class TestShutdownForceFail:
     def test_local_fail_reason_in_task_and_event(self):
         from src.domains.runtime.agents.executor import terminate_active_agents
-        """本机任务 force-fail：errors 注明系统重启中断，events.result 同步写入。"""
         _seed_runtime(RT_LOCAL, 0, busy=1)
         _seed_task_and_event("t_shdn_local", RT_LOCAL, 9001)
         terminate_active_agents(grace_seconds=0)
@@ -93,7 +92,6 @@ class TestShutdownForceFail:
 
     def test_local_releases_busy_slot(self):
         from src.domains.runtime.agents.executor import terminate_active_agents
-        """force-fail 的本机任务统一释放 busy 槽（busy=1 → 0）。"""
         _seed_runtime(RT_LOCAL, 0, busy=1)
         _seed_task_and_event("t_shdn_busy", RT_LOCAL, 9002)
         assert _busy(RT_LOCAL) == 1
@@ -102,7 +100,6 @@ class TestShutdownForceFail:
 
     def test_remote_skipped(self):
         from src.domains.runtime.agents.executor import terminate_active_agents
-        """REMOTE（worker 承载）任务跳过：状态不变、busy 不变、event 不变。"""
         _seed_runtime(RT_REMOTE, CRED_REMOTE, busy=1)
         _seed_task_and_event("t_shdn_remote", RT_REMOTE, 9003)
         terminate_active_agents(grace_seconds=0)

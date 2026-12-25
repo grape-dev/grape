@@ -1,3 +1,16 @@
+/*
+ * Issue #7037 CS1-14 — 「是否已托管」只留一处判定
+ *
+ * 运行：node tests/js/test_issue_7037_repo_managed_single_source.js
+ *
+ * 锁住的行为：
+ *   1. 判定本体在 lib/repos-managed.js：in_managed 为权威；
+ *      缺该字段的老接口按 is_joined 兜底，再退 is_hosted；
+ *   2. 三个消费点（卡片 ReposView、排序 repo-order、工作台 DashboardView）都调它，
+ *      没有各自的兜底拷贝——原先排序只认 is_hosted，卡片认 is_joined || is_hosted，
+ *      同一条响应会出现「卡片已托管 / 排序按未托管落位」；
+ *   3. 行为用例直接跑函数（结构匹配挡不住逻辑写反）。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -17,6 +30,7 @@ function check(name, fn) {
   console.log('✓ ' + name);
 }
 
+// ESM 源用 data: 方式加载，避免依赖构建产物
 async function loadLib() {
   const mod = await import('data:text/javascript;base64,' + Buffer.from(LIB_SRC).toString('base64'));
   return mod.isRepoManaged;

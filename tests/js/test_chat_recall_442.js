@@ -1,3 +1,13 @@
+/*
+ * Issue #442 — ChatAgent 消息撤回（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy chat.js；Vue 迁移后为 recallMessage/reEditRecalled。
+ *   1. 已撤回消息：气泡加 chat-msg-recalled 类 + 显示「重新编辑」入口
+ *   2. 未撤回用户消息：气泡带 data-msg-id（撤回按钮据此定位）
+ *   3. 原文剥离 [chat_img:] 标记后缓存，供「重新编辑」回填
+ *   4. reEditRecalled 把原文「追加」到现有输入，不覆盖用户已输入内容
+ *   5. recallMessage 走二次确认 → POST /chat/messages/{id}/recall
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

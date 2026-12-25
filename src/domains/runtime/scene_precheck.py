@@ -603,19 +603,3 @@ def precheck_scene(scene_id: str, repo_key: str, user=None, explicit: bool = Tru
         out["problems"] = []
     return out
 
-"""Issue #1245: 建单前场景可用性预校验（静态只读）。
-
-目标：在创建 Issue 之前，对所选场景中「存在且 enabled」的节点做四检：
-1) 绑定引擎在 agent_runtimes 存在；
-2) 至少一台可用（沿用派发链路的在线/心跳判定 + 健康分阈值）；
-3) 引擎归属合法（user 档属创建者本人，repo 档属当前仓库）；
-4) 节点技能与 repo 级场景 scope 兼容（Issue #1758 统一委托
-   `scene_skill_scope.evaluate`；显式有效 `skill_id` 的 user 技能放行，见
-   Issue #4041；按名引用的 user 技能 owner 对当前操作者/仓库属主可用时放行，
-   见 Issue #5187）。
-
-另有结构校验（next 悬空 / 节点 id 重复）与三类豁免（非 SRE 空绑定、
-enabled=false、skill 为空）。配置缺失/解析失败回落默认全开（不因缺配置跳过
-校验）；引擎查询/探测异常仍 fail-open，技能 scope 查询异常按单一判官
-fail-closed，避免与保存/派发结论漂移。
-"""

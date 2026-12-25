@@ -130,8 +130,3 @@ def test_ack_on_unknown_event():
     ack = _frame_from_bytes(_build_ack_frame(frame))
     assert json.loads(ack.payload.decode("utf-8")) == {"code": 200}
 
-"""飞书 WS ack 帧构造测试（原 run_bot 专用用例在旧 IM 下线 M1 时退役）。
-
-ack 帧 payload={"code":200} 的构造仍在用（新引擎 FeishuChannel 每帧 ack 先行）；
-该行为的链路级覆盖见 tests/domains/runtime/im/test_feishu_channel_lifecycle.py。
-"""

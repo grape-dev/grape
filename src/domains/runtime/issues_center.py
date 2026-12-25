@@ -7610,13 +7610,6 @@ def _collect_issue_comment_files_all(owner: str, repo: str, issue_number,
         log.warning(f"comment attachment receipt failed {owner}/{repo}/#{issue_number}: {e}")
     return result
 
-"""需求中心（Issues Center）领域逻辑（issues_center）。
-
-从 src/domains/runtime/routes/tasks.py 拆分（tasks-module-refactor-and-task-id-disambiguation-design.md）：
-- issue 建档/状态流转/VCS 创建/附件/任务对话/平台映射/需求列表查询等「需求中心」领域函数集中于此，
-- routes/tasks.py 只保留「执行实例」动作（complete/current），其他路由与业务模块均从本模块导入，
-- 本模块为叶子：**不得 import routes.tasks / routes.issues**（防环形依赖）。
-"""
 
 _AUTO_TRANSFER_PREFIXES = ("user-image-", "user-attachment-", "user-comment-attachment-")
 

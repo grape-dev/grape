@@ -1,4 +1,24 @@
 #!/usr/bin/env node
+/**
+ * fetch_specs.js — 动态拉取 common-skill-tester 的三份规范 JSON
+ *
+ *   lint  : 检查点（结构合规/安全基线/资源限制，common_skillslinter.json）
+ *   test  : 测试点（运行时功能验证，common_functions.json）
+ *   audit : 审计规则（恶意代码/CWE 漏洞，common_auditor.json）
+ *
+ * 策略：每份先尝试 raw URL，失败(403/网络)则回退到 gitcode API v5（base64 解码）
+ *
+ * 用法:
+ *   node fetch_specs.js                          # 拉取全部三份，输出合并 JSON 到 stdout
+ *   node fetch_specs.js --type lint              # 只拉 lint 检查点
+ *   node fetch_specs.js --type test              # 只拉功能测试点
+ *   node fetch_specs.js --type audit             # 只拉安全审计规则
+ *   node fetch_specs.js <url> --type lint        # 指定自定义 URL（不走 API 回退）
+ *   node fetch_specs.js --type lint -o "$RUN/checks.json"   # 拉取并保存到文件
+ *   node fetch_specs.js --help                   # 显示用法
+ *
+ * 退出码: 0=成功 1=失败
+ */
 const https = require("https");
 const http = require("http");
 const fs = require("fs");
@@ -56,10 +76,11 @@ function fetch(url) {
 }
 
 async function tryFetchJSON(spec, rawUrl, apiUrl) {
+  // 1) 尝试 raw URL
   try {
     process.stderr.write(`[common-skill-tester:${spec.label}] 尝试 raw URL: ${rawUrl}\n`);
     const raw = await fetch(rawUrl);
-    JSON.parse(raw);
+    JSON.parse(raw); // validate
     process.stderr.write(`[common-skill-tester:${spec.label}] raw URL 成功\n`);
     return raw;
   } catch (e1) {
@@ -67,11 +88,12 @@ async function tryFetchJSON(spec, rawUrl, apiUrl) {
       `[common-skill-tester:${spec.label}] raw URL 失败(${e1.message})，回退到 API v5\n`
     );
   }
+  // 2) 回退到 API v5 (base64)
   const apiRaw = await fetch(apiUrl);
   const apiJson = JSON.parse(apiRaw);
   if (apiJson.encoding === "base64" && apiJson.content) {
     const decoded = Buffer.from(apiJson.content, "base64").toString("utf-8");
-    JSON.parse(decoded);
+    JSON.parse(decoded); // validate
     process.stderr.write(`[common-skill-tester:${spec.label}] API v5 成功\n`);
     return decoded;
   }
@@ -112,7 +134,7 @@ async function main() {
     } else if (args[i] === "-o" && args[i + 1]) {
       outFile = args[++i];
     } else if (!args[i].startsWith("-")) {
-      customUrl[types[0]] = args[i];
+      customUrl[types[0]] = args[i]; // 自定义 URL 只作用于当前类型，不走 API 回退
     }
   }
 

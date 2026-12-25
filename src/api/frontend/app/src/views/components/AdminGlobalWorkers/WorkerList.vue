@@ -82,11 +82,16 @@ defineProps([
 const workerPlatform = defineModel('workerPlatform')
 const workerStatusFilter = defineModel('workerStatusFilter')
 const workerSearch = defineModel('workerSearch')
+// 文案仍走 admin.global_workers 命名空间：组件内自取短键 tr()，
+// 语言切换由 useI18n 统一驱动，不复制页面语言状态。
 import { useI18n } from '../../../composables/useI18n.js'
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)
 </script>
 
 <style scoped>
+/* ── Apple 风格 Worker 列表容器 + 编辑页（8pt 栅格 / 分组表单）────────
+   列表容器与编辑页共用同一套留白与 1px 低对比分隔线；颜色全部走 --gw-* 令牌，
+   深色档由 :root[data-theme-mode] 翻转。 */
 .gw-workers-page{padding:20px 24px 8px;border:1px solid var(--gw-line-5);border-radius:16px;box-shadow:0 10px 30px rgba(15,23,42,.045)}
 </style>

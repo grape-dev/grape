@@ -1,3 +1,11 @@
+// Issue #5515：场景应用后的凭据/缺件引导分组（纯函数，无副作用）。
+//
+// apply 响应两份清单：
+// - credential_required：已安装但凭据未配置（[{plugin, display_name, missing_fields, required_fields}]）
+// - missing_plugins：节点声明但未安装（[{name, display_name, scope, market_id, market_status}]）
+//
+// buildGuide 负责去重与分组：同一插件既缺凭据又未安装时只归入「未安装」，
+// 其凭据字段作为次要提示挂在 missing 条目上；两者皆空时 empty=true。
 
 function asArray(value) {
   return Array.isArray(value) ? value : []
@@ -59,6 +67,7 @@ export function buildGuide(payload) {
     const entry = normalizeCredential(item)
     credentialByName[name] = entry
     if (missingByName[name]) {
+      // 同插件已归入「未安装」，保留凭据字段作为次要提示，不重复列在「缺凭据」。
       missingByName[name].credential = entry
       return
     }

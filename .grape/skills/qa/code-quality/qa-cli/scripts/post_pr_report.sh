@@ -1,4 +1,20 @@
 #!/usr/bin/env bash
+# post_pr_report.sh — 将 QA 汇总报告发布为同一 PR 的**单槽**评论。
+#
+# 单槽语义（marker 固定为 `[QA Agent] 🧪`）：
+#   命中 1 条 → PATCH 更新该条；
+#   命中 0 条 → 新建；
+#   命中 >1 条 → 更新最早一条并显式告警（不删除任何既有评论）。
+#
+# fail-loud：token 缺失 / 定位失败 / PATCH 非 2xx / 回读未命中 → stderr 告警且退出码非 0，
+#            不存在「未找到 token，跳过旧报告清理」这类静默路径。
+#
+# 用法：
+#   printf '%s\n' "$REPORT_BODY" | scripts/post_pr_report.sh \
+#     --repo owner/name --pr 123 [--archive-note TEXT] [--dry-run]
+#   scripts/post_pr_report.sh --self-check
+#
+# 约束：只走 grape CLI；不写死 token / 仓库 / PR 号；临时文件写任务私有目录 `$RUN/...`。
 set -u
 
 MARKER='[QA Agent] 🧪'
@@ -21,6 +37,7 @@ fail() { printf '[post_pr_report][ERROR] %s\n' "$*" >&2; }
 warn() { printf '[post_pr_report][WARN] %s\n' "$*" >&2; }
 
 plan_action() {
+  # $@ = 命中的评论 id（升序）；输出 create / update id=<n> / update id=<n> duplicate=<m>
   local count=$#
   if [ "$count" -eq 0 ]; then
     echo "create"
@@ -78,17 +95,21 @@ NAME="${REPO#*/}"
 [ -n "$OWNER" ] && [ -n "$NAME" ] || { fail "--repo 不能是 owner/ 或 /name（实际：$REPO）"; exit 2; }
 
 if [ "$DRY_RUN" -eq 0 ]; then
+  # Issue #6562：三态判据——scrub 引擎下 GRAPE_SESSION_TOKEN 恒为空，凭据只在
+  # GRAPE_AUTH_FILE（0600 且非空）；READY 位为 1 也算已认证。
   { [ "${GRAPE_AUTH_READY:-}" = "1" ] \
     || [ -n "${GRAPE_SESSION_TOKEN:-}" ] \
     || { [ -n "${GRAPE_AUTH_FILE:-}" ] && [ -r "${GRAPE_AUTH_FILE}" ] && [ -s "${GRAPE_AUTH_FILE}" ]; }; } \
     || { fail "认证不可用（GRAPE_AUTH_READY / GRAPE_SESSION_TOKEN / GRAPE_AUTH_FILE 均不可用），拒绝在无凭据下发布报告"; exit 1; }
 fi
 
+# --- 临时目录统一片段：任务私有目录 + 每次运行唯一子目录 ---
 TMP="${TASK_TMPDIR:-${SESSION_DIR:-}}"
 [ -n "$TMP" ] || TMP="$(mktemp -d)" || { fail "无法创建临时目录"; exit 1; }
 mkdir -p "$TMP" 2>/dev/null || TMP="$(mktemp -d)" || { fail "无法创建临时目录"; exit 1; }
 RUN="$(mktemp -d "$TMP/run.XXXXXX")" || { fail "无法创建本次运行目录"; exit 1; }
 trap 'rm -rf "$RUN"' EXIT
+# --- 片段结束 ---
 
 BODY="$(cat)"
 [ -n "$BODY" ] || { fail "报告正文为空（从 stdin 读取）"; exit 1; }
@@ -108,6 +129,7 @@ if [ -n "$ARCHIVE_NOTE" ]; then
   esac
 fi
 
+# --- 主判据 review_head_sha：正文缺失时从平台 head.sha 注入，无法取得即 fail-loud ---
 case "$BODY" in
   *review_head_sha=*) : ;;
   *)
@@ -139,6 +161,7 @@ with open(sys.argv[2], "w", encoding="utf-8") as f:
 PY
 [ $? -eq 0 ] || { fail "报告 JSON 构造失败"; exit 1; }
 
+# --- 分页定位本 PR 内含 marker 的评论 id（升序）---
 locate_ids() {
   : > "$RUN/ids.txt"
   local page=1 per=100 n total=0
@@ -156,7 +179,7 @@ path, marker, out = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-except Exception as exc:
+except Exception as exc:  # noqa: BLE001
     print("PARSE_ERROR:%s" % exc, file=sys.stderr)
     sys.exit(2)
 items = data if isinstance(data, list) else (data.get("comments") or data.get("items") or [])
@@ -189,6 +212,7 @@ PY
 }
 
 IDS="$(locate_ids)" || exit 1
+# shellcheck disable=SC2086
 PLAN="$(plan_action $IDS)"
 COUNT="$(printf '%s\n' $IDS | sed '/^$/d' | wc -l | tr -d ' ')"
 
@@ -222,6 +246,7 @@ case "$PLAN" in
       fail "更新报告失败：comments update id=$TARGET_ID 返回非 0（$(tr '\n' ' ' < "$RUN/update.err")）"
       exit 1
     fi
+    # 回读核对：PATCH 成功但未落地时不得静默通过
     RECHECK="$(locate_ids)" || exit 1
     if ! printf '%s\n' "$RECHECK" | grep -qx "$TARGET_ID"; then
       fail "更新回读失败：id=$TARGET_ID 未在评论列表中命中（PATCH 未落地）"

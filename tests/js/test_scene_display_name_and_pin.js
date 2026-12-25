@@ -1,3 +1,13 @@
+/*
+ * Scene presentation in the project dashboard / pipeline page (source-level assertions).
+ *
+ *   1. Pipeline page must prefer the scene display name returned by the API and use the
+ *      built-in id label map only as a fallback, otherwise a repo scene that reuses a
+ *      built-in id renders the built-in label even when the repo renamed it.
+ *   2. Dashboard scene list must render the repo-shared pin flag and offer a toggle that
+ *      calls the existing pin endpoint, updating row state only after the request succeeds.
+ *   3. Both locale packs must carry the copy used by the toggle.
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

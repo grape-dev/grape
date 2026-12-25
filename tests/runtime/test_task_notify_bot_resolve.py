@@ -73,8 +73,3 @@ def _clean_install(app_id: str) -> None:
 def test_resolve_no_install_returns_none():
     assert _resolve_user_chat_bot(None, 1) is None
 
-"""_resolve_user_chat_bot 测试：notify 发送须用用户本人 chat bot（app 级 open_id）。
-
-2026-08-17 静默失败修复的回归点保留；A2 M2 后凭证来源从 legacy BotManager 内存表
-改为 grape_t_channel_installation（active 安装 + config 里的 app_id/app_secret 快照）。
-"""

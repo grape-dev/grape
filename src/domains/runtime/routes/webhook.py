@@ -1614,7 +1614,6 @@ _A2A_SKIP_REASON_CODES = {
     "sre_subscribed": "sre_subscribed",
     "dispatch_failed": "dispatch_failed",
 }
-"""跳过码 → 稳定 reason 枚举；未登记的码按原字面量透传（新增码不回退）。"""
 
 _A2A_NON_RETRYABLE_SKIPS = {
     "not_in_scene", "node_disabled", "skill_unresolvable",
@@ -1626,38 +1625,20 @@ _A2A_NON_RETRYABLE_SKIPS = {
     "qa_verdict_duplicate", "qa_verdict_head_aligned",
     "issue_sync_already_handed_off",
 }
-"""这些跳过原因需修正目标/单号/权限后才能重试，直接重试无意义。"""
 
 _A2A_QUEUEABLE_SKIPS = {"downstream_running", "active_dispatch", "duplicate_a2a",
                         "cross_channel_active"}
-"""可排队场景：响应 `queue=true` 仅作提示，绝不隐式调度（显式 queue=true 才入队）。
-
-Issue #5119 P2：`cross_channel_active` 也支持显式 queue=true 排队（落 queued 行，
-等持守卫的前序终态后由 drain 补派），避免跨流水线同 agent 的合法 handoff 被 409
-硬拒断链。
-"""
 
 
 _A2A_IDEMPOTENT_DISPATCH_KINDS = {
     "duplicate_key", "active_dispatch", "duplicate_fingerprint",
     "duplicate_dispatch_key",
 }
-"""Issue #6531：命中去重门禁时派发已达登记/进行中，按幂等成功返回而非失败。
-
-这三类的语义是「同一个 handoff 已经在册」——completed 的窗口重复、同上下文的
-活跃事件、同 payload 指纹。调用方据 `already_dispatched=true` + `retryable=false`
-判定「已派发、勿重试」，不再从 `active_dispatch` / `duplicate_key` 的失败语义猜测。
-不在此列的两类仍按失败/冲突处理：
-- `downstream_running`：目标 handoff 尚未派发（被下游挡住），可排队等待；
-- `cross_channel_active`：另一触发通道持有阶段守卫、复用其执行，本 handoff 并未派发，
-  静默当作成功会丢掉合法交办，保留 #5119 的 409 + queue 语义。
-"""
 
 _A2A_CONFLICT_SKIPS = {
     "not_in_scene",
     "cross_channel_active",
 }
-"""Issue #4811 envelope fields stay; legacy skip codes keep HTTP 200 per platform A14 ruling."""
 
 
 def _repo_key_to_repository(repo_key: str) -> str:

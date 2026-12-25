@@ -1,3 +1,6 @@
+// Global Workers 页面数据层：模板 / 沙箱 / 执行器刷新（拉取、轮询、缓存）。
+// 列表（Provider/Worker）仍由 useGlobalWorkersState 独占；本 composable 只接管
+// 原先内联在页面里的第二层数据，状态在这里声明一次，页面与子组件只解构使用。
 import { computed, reactive, ref } from 'vue'
 import { isAdminAuthError } from './useAdminApi.js'
 
@@ -46,6 +49,7 @@ export function useGlobalWorkersData({
   const EXECUTOR_REFRESH_MS = Number(globalThis.__GRAPE_EXECUTOR_REFRESH_MS) > 0
     ? Number(globalThis.__GRAPE_EXECUTOR_REFRESH_MS) : 15000
 
+  // 页面在创建 actions 之后回填「探测轮询续期」钩子，避免两个 composable 互相 import。
   let ensureProbePollingHook = () => {}
   function setProbePollingEnsurer(fn) { ensureProbePollingHook = fn }
   function ensureProbePolling() { return ensureProbePollingHook() }
@@ -92,7 +96,9 @@ async function loadTemplates() {
   templatesError.value = ''
   try {
     const d = await api(`/global-workers/${pid}/templates`)
+    // 过期响应（期间切了 Provider / 又发了新请求）：整段丢弃，连 engineDrafts/probeJobs 也不写。
     if (seq !== templatesSeq || !isSelectedProviderCurrent(pid)) return
+    // 行上绑定 provider_id：publish/delete 等写动作从当前行取值并校验，切 Provider 后旧行会被拒。
     templates.value = (d.templates || []).map((t) => ({ ...t, provider_id: pid }))
     let hasActive = false
     for (const t of templates.value) {
@@ -122,6 +128,8 @@ function retryTemplates() { return loadTemplates() }
 async function applyTemplateSearch() {
   if (templateQuerying.value) return
   templateQuerying.value = true
+  // Keep the same visible feedback as server-backed list searches. Filtering
+  // is local, but a click must never look like it did nothing.
   await new Promise((resolve) => setTimeout(resolve, 180))
   appliedTemplateQ.value = templateSearch.value.trim()
   templatePage.value = 1
@@ -160,6 +168,7 @@ async function loadSandboxes() {
       if (authError) authError.value = e.message
     }
   } finally {
+    // 过期请求不许关掉后来者的 loading。
     if (seq === sandboxesSeq) sandboxLoading.value = false
   }
 }

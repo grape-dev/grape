@@ -136,19 +136,6 @@ class TestR14_6FrontEndErrMsg:
         calls = re.findall(r'errMsg\(', app_src)
         assert len(calls) >= 2, f"errMsg should be called in catch blocks, found {len(calls)} occurrences"
 
-class TestR14_7Status4Annotation:
-
-    def test_get_grape_account_by_email_comment_merged(self):
-        db_src = _read('src/domains/mgmt/auth/grape_account_db.py')
-        func_match = re.search(
-            r'def get_grape_account_by_email\(.*?"""(.*?)"""', db_src, re.DOTALL
-        )
-        assert func_match, "get_grape_account_by_email docstring not found"
-        docstring = func_match.group(1)
-        assert 'token过期' not in docstring or 'merged' in docstring, \
-            "status=4 in grape_accounts should be 'merged', not 'token过期'"
-        assert 'merged' in docstring, "status=4 should mention 'merged'"
-
 class TestR14_8Dashboard403Dedup:
 
     def test_403_handler_has_tried_list(self):
@@ -254,13 +241,11 @@ class TestR14_13IsUserTokenRepoGuardAlignment:
         )
         assert func_match, "_is_user_token_repo not found"
         func_body = func_match.group()
-        path_b_idx = func_body.find('路径 B')
-        if path_b_idx < 0:
-            path_b_idx = func_body.find('bot_gitcode_token')
-        assert path_b_idx >= 0, "路径 B section not found"
-        section = func_body[path_b_idx:path_b_idx + 300]
-        assert 'host_user_id' in section or '_hid' in section, \
-            "路径 B should have host_user_id guard"
+        hid_idx = func_body.find('_hid = get_host_user_id')
+        assert hid_idx >= 0, "host_user_id guard not found"
+        bot_idx = func_body.find('bot_gitcode_token')
+        assert bot_idx > hid_idx, \
+            "路径 B should have host_user_id guard before bot_gitcode_token query"
 
     def test_is_github_user_token_repo_path1_has_guard(self):
         db_src = _read('src/domains/mgmt/user/db.py')

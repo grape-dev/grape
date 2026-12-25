@@ -1,22 +1,22 @@
 <template>
   <div class="tsk-page isk">
-    
+    <!-- Issue #3734：会话失效软横幅（保留页面，给明确重新登录入口） -->
     <div v-if="sessionExpired" class="isk-session-banner">
       <span>⚠ {{ t('board.session_expired') }}</span>
       <button class="tsk-btn tsk-btn-primary" @click="relogin">
         {{ t('board.relogin') }}
       </button>
     </div>
-    
+    <!-- ═══ 加载/错误态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
     <TinyLoadingTip v-else-if="!loaded" :text="t('loading')" />
 
-    
+    <!-- ═══ 主视图（列表/看板） ═══ -->
     <template v-else-if="!detailView">
-      
+      <!-- ═══ 顶部：标题 + 部署URL + 视图Tab + 工具栏 ═══ -->
       <div class="tsk-top">
         <h1>{{ t('page_title') }}</h1>
-        
+        <!-- 部署地址：仓库级属性，挂在标题旁；悬停/右键可改名，编辑态才展开输入 -->
         <div class="isk-deploy">
           <template v-if="deployEditing">
             <span class="isk-deploy-label">{{ t('board.deploy_url') }}</span>
@@ -68,7 +68,7 @@
               {{ t('view_repo_all') }}
             </button>
           </div>
-          
+          <!-- 筛选 popover：状态多选 + 创建人多选 + 时间排序 -->
           <div class="isk-pop-wrap">
             <button type="button" class="isk-filter-btn" :aria-expanded="filterPopover" @click="filterPopover = !filterPopover">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg> {{ t('filter') }}
@@ -186,7 +186,7 @@
         </div>
       </div>
 
-      
+      <!-- ═══ 列表模式 ═══ -->
       <div v-if="taskView === 'list'" class="tsk-layout isk-layout">
         <div ref="listScrollEl" class="tsk-list isk-list">
           <div v-if="pageRows.length" class="wb-table-scroll">
@@ -316,9 +316,9 @@
         </div>
       </div>
 
-      
+      <!-- ═══ 看板模式：六状态列 ═══ -->
       <div v-else class="isk-boardwrap" tabindex="0" :aria-label="t('view_board')">
-        
+        <!-- Issue #2649：整刷失败保留旧帧，给可重试软横幅（不清空看板） -->
         <div v-if="boardRefreshFailed" class="isk-board-banner">
           <span>⚠ {{ t('board.refresh_failed_keep') }}</span>
           <button class="tsk-btn tsk-btn-ghost" @click="retryBoardRefresh">
@@ -389,7 +389,7 @@
                 </div>
               </div>
             </div>
-            
+            <!-- 列底：分屏提示（仅「仓库全部」看板；列内触底加载该列下一页） -->
             <div v-if="boardPagedView && (boardCursorOf(col.k).loading || boardCursorOf(col.k).hasMore)" class="isk-board-foot">
               <span v-if="boardCursorOf(col.k).loading">{{ tc('loading') }}</span>
               <span
@@ -405,9 +405,9 @@
       </div>
     </template>
 
-    
+    <!-- ═══ 全屏任务详情（看板/深链进入） ═══ -->
     <div v-if="detailView" class="isk-detailpage">
-      
+      <!-- PR 详情 -->
       <template v-if="detailView.is_pr_event">
         <AGBreadcrumb :items="prDetailCrumbs" />
         <div class="isk-dp-head">
@@ -454,7 +454,7 @@
           <template v-else><div v-html="prQaHtml"></div></template>
         </div>
       </template>
-      
+      <!-- 普通任务详情 -->
       <template v-else>
         <AGBreadcrumb :items="detailCrumbs" />
         <div class="isk-dp-head">
@@ -522,7 +522,7 @@
               </svg>
               {{ t('resume_task') }}
             </button>
-            
+            <!-- 已完成需求回到处理中（误触完成的回退口，不自动重派） -->
             <button
               v-if="detailView.status === 'completed'"
               class="tsk-btn tsk-btn-ghost"
@@ -734,7 +734,7 @@
       </template>
     </div>
 
-    
+    <!-- ═══ 通用弹窗：新建/复制/PR介入/跨流水线移交 ═══ -->
     <div v-if="modal.open" class="isk-modal-ov">
       <div class="isk-modal">
         <div class="isk-modal-head">
@@ -748,7 +748,7 @@
           <div class="isk-modal-meta">
             {{ t('create.creator_label') }}<b>{{ currentUsername() || '—' }}</b>
           </div>
-          
+          <!-- 跨流水线移交 -->
           <template v-if="modal.mode === 'cross'">
             <div class="isk-modal-meta">
               {{ td('cross_pipeline.issue_label') }}:
@@ -778,7 +778,7 @@
               {{ td('cross_pipeline.assignee_hint') }}
             </div>
           </template>
-          
+          <!-- PR 介入：诊断 → 动作选择 → 建单/处置 -->
           <template v-if="modal.mode === 'pr'">
             <div class="isk-modal-meta">
               {{ 'PR' }}<b>#{{ modal.task ? modal.task.issue_number : '' }}</b>
@@ -920,7 +920,7 @@
               </template>
             </template>
           </template>
-          
+          <!-- 创建/复制 -->
           <template v-if="modal.mode === 'create' || modal.mode === 'copy'">
             <div class="isk-fld">
               <label>
@@ -960,7 +960,7 @@
                 ⚠️ {{ modal.sceneWarn.reason }}
                 <a @click="goSceneRebind">{{ td('go_rebind') }}</a>
               </div>
-              
+              <!-- Issue #3508：健康探测接口失败兜底——可读错误 + 重试，不白屏 -->
               <div v-else-if="modal.sceneHealth.error" class="isk-scene-warn">
                 ⚠️ {{ modal.sceneHealth.error }}
                 <a @click="retrySceneWarn">{{ td('retry') }}</a>
@@ -979,7 +979,7 @@
                 <span class="isk-fld-hint">{{ t('create.assignee_hint') }}</span>
               </label>
             </div>
-            
+            <!-- 附件（创建/PR介入） -->
             <div v-if="modal.mode !== 'copy'" class="isk-fld">
               <span style="font-size: 12px"
                 >{{ td('attachments') }} <span class="isk-fld-hint">{{ td('attach_create_hint') }}</span></span
@@ -1020,7 +1020,7 @@ import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
-
+// Issue #6879：按仓库收敛的唯一入口（卡片归属判定 / 列表过滤 / 仓库展示名）
 import {
   repoKeyOf,
   sameRepo,
@@ -1028,7 +1028,7 @@ import {
   resolveViewMode,
   repoLabel as formatRepoLabel,
 } from '../lib/repo-scope.js'
-
+// Issue #6693：事件返回落点判定（有真实 Issue 号且带仓库才直达详情）
 import { resolveBackTarget } from '../lib/event-issue-nav.js'
 import { buildPersonalOrgMap, isPersonalOrg } from '../lib/personalOrg.js'
 import { rowsFromNodes, rowsFromStatuses } from '../lib/agentStatusCard.js'
@@ -1039,16 +1039,16 @@ import {
   aggregateBoardTasks,
   decideBoardRound,
 } from '../lib/boardRound.js'
-
+// Issue #3734：轮询决策纯函数（401 立即停机 / 连续失败降频 / 成功复位）
 import { nextPollAction, pollIntervalFor, POLL_INTERVAL_MS } from '../lib/pollGuard.js'
-
+// Issue #6788：QA 结论以执行状态优先判定，避免过程正文关键词误判为「审查通过」
 import { qaVerdict, qaStatusLabel, qaConclusionLabel } from '../lib/qaVerdict.js'
-
+// Issue #7421：失败/挂起/阻塞回执与详情/列表共用同一展示映射
 import { eventDisplay, receiptOriginSeq } from '../lib/event-receipt-status.js'
 
 const G = globalThis
 
-
+// 看板列头与表格状态共用同一套状态图形，改其一即两处生效。
 const StatusIcon = (props) => {
   const k = props.k
   const filled = k === 'pending_review' || k === 'done'
@@ -1062,20 +1062,20 @@ const StatusIcon = (props) => {
   return h('svg', { class: ['isk-board-status', 'isk-status-' + k], viewBox: '0 0 16 16', 'aria-hidden': 'true' }, children)
 }
 
-
+// Issue #1740：「我的需求 / 仓库全部」视图模式持久化（刷新后保持上次选择）
 const VIEW_MODE_KEY = 'tasks_view_mode'
-
+// Issue #6879：模式选择记住归属仓库——换仓后不得沿用上一仓库的「仓库全部」范围。
 const VIEW_MODE_REPO_KEY = 'tasks_view_mode_repo'
 function loadViewMode() {
   try {
-    
+    // 无归属记录（旧会话）或归属其它仓库时，一律回退当前仓库的默认范围。
     return resolveViewMode(
       localStorage.getItem(VIEW_MODE_KEY),
       String(localStorage.getItem(VIEW_MODE_REPO_KEY) || ''),
       currentRepoKey(),
     )
   } catch (e) {
-     
+    /* localStorage 不可用 → 回退默认 */
   }
   return 'mine'
 }
@@ -1086,24 +1086,24 @@ function saveViewMode(mode) {
       localStorage.setItem(VIEW_MODE_REPO_KEY, currentRepoKey())
     }
   } catch (e) {
-     
+    /* ignore */
   }
 }
 
 const loaded = ref(false)
 const props = defineProps({ initialParam: { type: [String, Number], default: null } })
-const tasks = ref([]) 
-const detailView = ref(null) 
+const tasks = ref([]) // Issue #926：已加载卡片缓存（分屏增量追加，不是全量）
+const detailView = ref(null) // 全屏详情（看板/深链）
 const detailCardEl = ref(null)
 const descExpanded = ref(false)
 const descOverflow = ref(false)
 const query = ref('')
 const queryDraft = ref('')
-const page = ref(1) 
-const taskView = ref('board') 
-const viewMode = ref(loadViewMode()) 
-
-
+const page = ref(1) // 列表页码（服务端分页口径；非仓库分屏时本地切页）
+const taskView = ref('board') // 'board' | 'list'（老代码默认 board）
+const viewMode = ref(loadViewMode()) // 'mine' | 'repo_all'
+// Issue #6879：组件生命周期内当前查询归属的仓库键。仓库上下文在组件挂载期间变化
+// （关联仓库跳转 / 前进后退回放）时以此识别并一次性丢弃上一仓库的全部查询状态。
 const repoScopeKey = ref(currentRepoKey())
 const sortOrder = ref('desc')
 const filterStatuses = ref([])
@@ -1115,11 +1115,11 @@ const creatorExpanded = ref(false)
 const sceneExpanded = ref(false)
 const sceneQuery = ref('')
 const sceneOptions = ref([])
-
-
+// Issue #6843：选项多到一屏放不下时用搜索收窄；与后端全量返回配合，不靠分页截断。
+// 搜索框常显（无条数阈值），长列表由 .isk-pop-scroll 的 CSS max-height+滚动兜底。
 let sceneOptionsRepo = ''
 const loadError = ref('')
-
+// Issue #3734：会话失效态（横幅 + 停轮询）；连续失败计数与当前轮询节奏
 const sessionExpired = ref(false)
 let pollFailures = 0
 let pollIntervalMs = POLL_INTERVAL_MS
@@ -1141,20 +1141,20 @@ let deployLongPressTimer = null
 let pollTimer = null
 const PAGE_SIZES = [10, 20, 50, 100]
 const DEFAULT_PAGE_SIZE = 10
-const SERVER_PAGE = 20 
-const pageSize = ref(DEFAULT_PAGE_SIZE) 
-const gotoDraft = ref('1') 
-const tasksHasMore = ref(false) 
-const tasksTotal = ref(null) 
+const SERVER_PAGE = 20 // 看板列游标：每列一页 20 条
+const pageSize = ref(DEFAULT_PAGE_SIZE) // 列表每页条数（服务端分页同口径）
+const gotoDraft = ref('1') // 跳页输入框草稿
+const tasksHasMore = ref(false) // 服务端 has_more（total=null 时用于推下一页页码）
+const tasksTotal = ref(null) // 服务端 total；null = 未给精确值（q 模式省 COUNT）
 const tasksLoading = ref(false)
-let taskReqSeq = 0 
-
-
+let taskReqSeq = 0 // Issue #2984d027a：请求序号——重置类请求让旧在途响应失效
+// 首屏请求被 silent abort（导航取消）后自动重拉一次；重拉再被取消才转终态，
+// 避免「同 hash 重复点菜单 → abort 旧请求但视图不重挂载 → 无人重发」造成永久加载中。
 let _silentAbortRetried = false
-const listScrollEl = ref(null) 
+const listScrollEl = ref(null) // 列表滚动容器（翻页后回到顶部）
+// 深链/场景跳转：从 window 实时读（onMounted 已在 loadTasks 前设置，dashboard.js 场景跳转先设再 nav）
 
-
-
+// ═══════════ I18N ═══════════
 const TASK_DEFAULTS = {
   page_title: '需求',
   'board.refresh_failed_keep': '看板刷新失败，已保留上次数据',
@@ -1206,7 +1206,7 @@ const TASK_DEFAULTS = {
   'agent_status.skipped': '已跳过',
   pipeline_scene: '流水线',
   event_history: '事件历史',
-  
+  // 系统留痕折叠：原事件行尾的重派徽标 / 无法归属原事件时的紧凑行标签
   retry_badge: '已重派',
   stalled_badge: '停滞留痕',
   blocked_badge: '阻塞留痕',
@@ -1223,10 +1223,10 @@ const TASK_DEFAULTS = {
   task_cancelled_toast: '任务已取消',
   task_resumed_toast: '任务已恢复',
   operation_failed: '操作失败：{msg}',
-  
+  // Issue #4237（架构 I-1）：t() 的兜底只查本表，键必须落在 TASK_DEFAULTS 才生效
   'dispatch.personal_hint': '个人空间无组织派发',
-  
-  
+  // Issue #5486：场景未就绪提示已移 locales/{zh,en}/tasks.json（create.scene_not_ready_*），
+  // zh 兜底串随之删除（chinese_literal_ratchet 只减不增）。
 }
 const ISSUE_DEFAULTS = {
   detail_title: '需求详情',
@@ -1267,7 +1267,7 @@ const ISSUE_DEFAULTS = {
   'dispatch.issue': 'Issue',
   'dispatch.status': '状态',
   'dispatch.empty': '尚未派发',
-  
+  // D1 residual: PR intervention & PR detail zh fallbacks (keys in locales/{zh,en}/issues.json)
   'pr_intervention.pr_merged': '已合入',
   'pr_intervention.pr_open': '开放中',
   'pr_intervention.pr_closed': '已关闭',
@@ -1303,7 +1303,7 @@ const ISSUE_DEFAULTS = {
   'pr_intervention.err_dispose_failed': '处置登记失败，请重试',
   'pr_intervention.err_repo_unresolved': '无法确定仓库，不能读取失败诊断',
   'pr_intervention.err_diag_failed': '读取失败诊断失败',
-  
+  // D1: action/target/blocked/summary code → zh fallback
   'pr_intervention.action_verify_merged': '补验合入版本',
   'pr_intervention.action_investigate_schedule': '排查调度异常',
   'pr_intervention.action_mark_disposed': '已有补验证据，标记已处置',
@@ -1338,7 +1338,7 @@ function t(key, params) {
   const v = G.I18N.t(full, params)
   return v && v !== full ? v : TASK_DEFAULTS[key] || key
 }
-
+// 派发目标的 error 只带稳定码（sre_failed:<state>）；文案在此按当前语言映射。
 function dispatchTargetError(tgt) {
   const err = String((tgt && tgt.error) || '')
   const m = /^sre_failed:([a-z_]+)$/.exec(err)
@@ -1349,8 +1349,8 @@ function td(key, params) {
   const full = 'issues.' + key
   const v = G.I18N.t(full, params)
   if (v && v !== full) return v
-  
-  
+  // 默认表按 detail.* 命名；兼容未带 detail. 前缀的历史写法，两种都要能命中，
+  // 否则按钮会直接显示 view_issue 这种标识符（2026-11-12 主人报的「按钮显示函数名」）
   const alt = key.indexOf('.') === -1 ? 'detail.' + key : key.replace(/^detail\./, '')
   return ISSUE_DEFAULTS[key] || ISSUE_DEFAULTS[alt] || key
 }
@@ -1368,9 +1368,9 @@ function tc(key) {
   return v && v !== full ? v : key
 }
 
-
-
-
+// ═══════════ 工具函数 ═══════════
+// 函数声明而非 const：setup 期（loadViewMode / repoScopeKey）就会经 currentRepo()
+// 调用它们，const 箭头函数在初始化前调用会落进 TDZ 抛 ReferenceError，需求中心无法挂载。
 function API() {
   return G.API
 }
@@ -1386,23 +1386,23 @@ function vcsUrl(repoKey, path) {
 function bareRepo(rk) {
   return stripRepoPrefix(rk)
 }
-
-
+// Issue #6879：卡片/详情展示带平台标识的仓库名，跨平台同名仓仍能区分。
+// 比较与过滤口径见 lib/repo-scope.js（视图侧不重复实现）。
 function repoLabel(rk) {
   return formatRepoLabel(rk, G.window && G.window.platformLabel)
 }
 function currentRepoKey() {
   return repoKeyOf(currentRepo())
 }
-
-
+// Issue #805：卡片上展示的「人」——需求卡是创建人（creator），PR 伪卡是触发人（assignee）。
+// 回退链：creator → assignee，兼容旧库里 created_by 为空的行。
 function cardOwner(tk) {
   if (!tk) return ''
   if (tk.is_pr_event) return tk.assignee || tk.creator || ''
   return tk.creator || tk.assignee || ''
 }
-
-
+// Issue #6441：人员展示「昵称优先、账号兜底」——卡片展示的账号由 cardOwner 决定，
+// 其昵称必须取同一来源（PR 卡优先 assignee，需求卡优先 creator），账号缺失时回退 '—' 不留空。
 function cardOwnerNickname(tk) {
   if (!tk) return ''
   if (tk.is_pr_event) return tk.assignee ? tk.assignee_nickname || '' : tk.creator_nickname || ''
@@ -1429,11 +1429,11 @@ function esc(s) {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
 }
-
-
-
-
-
+// 系统留痕事件（重派/停滞/阻塞时间线）——由后端 record_observability_timeline 写入，
+// 天生没有引擎、没有执行日志；真正的执行挂在 payload.event_seq 指向的原事件上。
+// 列表里必须折叠到原事件上，否则用户会把它读成「派了一个没人接的任务」。
+// 口径单一来源：后端 attach_trace_origins 在事件上写 `is_trace` / `trace_kind` /
+// `trace_marks`，前端只消费，不再各自维护事件类型表（QA #5402 第二轮 CS1-11）。
 function isSystemTraceEvent(e) {
   return !!(e && e.is_trace === true)
 }
@@ -1442,17 +1442,17 @@ function traceKindLabel(kind) {
   if (kind === 'blocked') return t('blocked_badge')
   return t('retry_badge')
 }
-
+// 回执文案在 events 命名空间（与详情页同源），本视图的 t() 前缀是 tasks。
 function receiptLabel(key) {
   const full = 'events.' + key
   const v = G.I18N.t(full)
   return v && v !== full ? v : key
 }
-
+// 原事件行尾的留痕徽标：按种类分别计数（重派/停滞/阻塞），不再一律写成「已重派」。
 function traceBadges(e) {
   const marks = e && e.trace_marks
   if (!marks || typeof marks !== 'object') {
-    
+    // 兼容老响应：只有 retry_count 时仍按重派徽标渲染。
     return e && e.retry_count > 0
       ? ' <span class="isk-retry-badge">↻ ' + esc(t('retry_badge')) + ' ×' + Number(e.retry_count) + '</span>'
       : ''
@@ -1468,7 +1468,7 @@ function currentRepo() {
   const a = app()
   return a && a.currentRepo ? a.currentRepo() : null
 }
-
+// 事件时间友好格式（与老 _fmtEventTime 等价）
 function fmtEventTime(utcStr) {
   if (!utcStr) return ''
   const local = fmtLocal(utcStr)
@@ -1499,7 +1499,7 @@ function formatSize(bytes) {
   return (bytes / 1024 / 1024).toFixed(1) + 'MB'
 }
 
-
+// ═══════════ 排序偏好（localStorage per-repo，Issue #42） ═══════════
 function sortPrefKey() {
   const repo = currentRepo()
   return 'task_sort_' + (repo ? repo.fullName : 'all')
@@ -1509,14 +1509,14 @@ function loadSortPref() {
     const saved = JSON.parse(G.localStorage.getItem(sortPrefKey()) || '{}')
     if (saved.order === 'asc' || saved.order === 'desc') sortOrder.value = saved.order
   } catch (e) {
-     
+    /* ignore */
   }
 }
 function saveSortPref() {
   try {
     G.localStorage.setItem(sortPrefKey(), JSON.stringify({ order: sortOrder.value, mode: 'time' }))
   } catch (e) {
-     
+    /* ignore */
   }
 }
 function toggleSort() {
@@ -1526,11 +1526,11 @@ function toggleSort() {
   loadTasks()
 }
 
-
+// ═══════════ 状态映射（与老 _mapStatusL/_mapStatus 等价） ═══════════
 function mapStatusL(tk) {
   if (tk.status === 'cancelled') return 'cancelled'
   if (tk.status === 'failed') return 'failed'
-  
+  // Issue #6789：失败已全部处置的 PR 用独立状态，落在完成列但文案显示「已处置」。
   if (tk.status === 'disposed') return 'done'
   if (tk.status === 'completed' || tk.stage === 'done') return 'done'
   if (tk.status === 'pending_review' || tk.stage === 'pending_review') return 'pending_review'
@@ -1539,10 +1539,10 @@ function mapStatusL(tk) {
   if (tk.status === 'processing') return 'in_progress'
   return 'pending'
 }
-
-
-
-
+// Issue #4234：统一状态词表（单一事实来源）。每个视图状态在这里集中定义：
+//   api      → 看板列游标 / statuses= 筛选下发的服务端原始 status 集（行为不变：pending=active、in_progress=active,processing）
+//   labelKey → 列头、卡片、详情共用的展示名词条键（列名与卡片名从此同源，杜绝两套口径）
+//   fallback → 词条缺失时的兜底文案；strip=true 的词条过 stripTag（与旧 STATUS_LABELS 行为一致）
 const STATUS_VIEW_MAP = {
   pending: { api: ['active'], labelKey: 'status.tag_pending', fallback: '待处理', strip: true },
   in_progress: { api: ['active', 'processing'], labelKey: 'status.tag_processing', fallback: '处理中', strip: true },
@@ -1558,14 +1558,14 @@ function viewStatusLabel(k) {
   const raw = t(v.labelKey) || v.fallback
   return v.strip ? stripTag(raw) : raw
 }
-
+// Issue #4234：列游标 / statuses= 筛选的下发口径改由 STATUS_VIEW_MAP 派生（原字面量搬移，值不变）
 const TASK_STATUS_TO_API = Object.fromEntries(
   Object.entries(STATUS_VIEW_MAP).map(([k, v]) => [k, v.api])
 )
 function stripTag(v) {
   return String(v || '').replace(/<[^>]*>/g, '')
 }
-
+// 列头文案（看板列名、状态筛选选项、卡片/详情状态点共用）同样从 STATUS_VIEW_MAP 派生
 const STATUS_LABELS = computed(() => {
   const out = {}
   Object.keys(STATUS_VIEW_MAP).forEach((k) => {
@@ -1573,8 +1573,8 @@ const STATUS_LABELS = computed(() => {
   })
   return out
 })
-
-
+// #4234 状态色走主题语义 token（QA Medium：原硬编码 hex 不随暗色主题适配）：
+// 进行中=accent、待输入=橙、待审核/完成=绿、未开始/已取消=次级文本色。
 
 const STAGE_LABELS = computed(() => ({
   vod: 'VOD',
@@ -1587,8 +1587,8 @@ const STAGE_LABELS = computed(() => ({
   created: '—',
   '': '—',
 }))
-
-
+// 阶段标签色同走语义 token：vod=粉、issue=红、coding=accent、qa=紫、sre=橙、
+// 待审核/完成=绿。
 const STAGE_COLORS = {
   vod: 'var(--pk)',
   issue: 'var(--r)',
@@ -1599,7 +1599,7 @@ const STAGE_COLORS = {
   done: 'var(--g)',
   '': 'var(--t3)',
 }
-
+// Issue #4238：卡片终态判定单点（completed/cancelled/failed 均不可再走确认完成/管理员确认）。
 function isTerminal(status) {
   return status === 'completed' || status === 'cancelled' || status === 'failed' || status === 'disposed'
 }
@@ -1612,13 +1612,13 @@ function statusInfo(tk) {
     pending_review: { ic: '◉', cls: 'tsk-tag-pr', rIc: 'tsk-ic-pr' },
     done: { ic: '✓', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
     cancelled: { ic: '✕', cls: 'tsk-tag-d', rIc: 'tsk-ic-d' },
-    
+    // Issue #4238：失败待处置用独立失败样式，不再复用完成/取消的绿色完成态。
     failed: { ic: '!', cls: 'tsk-tag-f', rIc: 'tsk-ic-f' },
   }
   const c = m[ms] || m.pending
-  
-  
-  
+  // Issue #4234：卡片状态点文案与列头同源（STATUS_VIEW_MAP），列「处理中」卡「待处理」不再出现
+  // Issue #6789：「已处置」与「已完成」分开呈现，读感不混同 QA 通过。
+  // key 供列表状态取看板那套语义色（--isk-status-*），两处不再各写一份色值
   const disposed = tk.status === 'disposed'
   return {
     ic: disposed ? '⊘' : c.ic,
@@ -1629,7 +1629,7 @@ function statusInfo(tk) {
   }
 }
 
-
+// ═══════════ 过滤/分页 ═══════════
 const tasksById = computed(() => {
   const m = {}
   tasks.value.forEach((tk) => {
@@ -1637,7 +1637,7 @@ const tasksById = computed(() => {
   })
   return m
 })
-
+// 同步到 window（与老代码 window._tasksById 契约一致，跨模块引用）
 watch(
   tasksById,
   function (m) {
@@ -1651,7 +1651,7 @@ const filtered = computed(() => {
     list = list.filter((tk) => filterStatuses.value.includes(mapStatusL(tk)))
   }
   if (filterAssignees.value.length > 0) {
-    
+    // Issue #805：值域改为创建人（cardOwner），与后端 creators= 过滤同口径
     list = list.filter((tk) => filterAssignees.value.includes(cardOwner(tk)))
   }
   if (filterScene.value) {
@@ -1681,18 +1681,18 @@ const filtered = computed(() => {
   }
   return list
 })
-
-
-
-
+// Issue #926：分页模式判定
+// - 列表分屏：「仓库全部」+ 列表视图（服务端 per_page 滚动追加）
+// - 看板按列分屏：「仓库全部」+ 看板视图（每列一条游标，各拉各的）
+// 「我的需求」条数有限，保持全量拉取 + 客户端分页（与老口径一致）
 function repoOf() {
   return currentRepo()
 }
-
+// 列表分屏：mine 同样分页（N2-①：此前只认 repo_all → mine 列表第 2 屏不可达）
 const serverPagedView = computed(() => taskView.value === 'list' && !!repoOf())
-
+// 看板按列分页：仓库全部 / 我的需求 一视同仁（mine 也走列游标，各自一页懒加载）
 const boardPagedView = computed(() => taskView.value === 'board' && !!repoOf())
-
+// total 缺省（q 模式省 COUNT）时按 has_more 推下一页是否存在；其余按精确条数算页数
 const totalPages = computed(() => {
   if (serverPagedView.value) {
     if (tasksTotal.value !== null) return Math.max(1, Math.ceil(tasksTotal.value / pageSize.value))
@@ -1701,7 +1701,7 @@ const totalPages = computed(() => {
   return Math.max(1, Math.ceil(filtered.value.length / pageSize.value))
 })
 const pageRows = computed(() => {
-  if (serverPagedView.value) return filtered.value 
+  if (serverPagedView.value) return filtered.value // 服务端已按页返回，本地不再切页
   const s = (page.value - 1) * pageSize.value
   return filtered.value.slice(s, s + pageSize.value)
 })
@@ -1712,7 +1712,7 @@ const pagerTotal = computed(() => {
   return serverPagedView.value ? Number(tasksTotal.value || 0) : filtered.value.length
 })
 const pagerVisible = computed(() => pagerTotal.value > 0 || pageRows.value.length > 0)
-
+// 页码：不超过 7 页全展开，否则保留首页/末页/当前页及相邻页，缺口用省略号
 const pageNums = computed(() => {
   const tp = totalPages.value
   if (tp <= 7) return Array.from({ length: tp }, (_, i) => i + 1)
@@ -1739,12 +1739,12 @@ const statusOpts = computed(() => [
 const assignees = computed(() =>
   [...new Set(tasks.value.map((tk) => cardOwner(tk)).filter(Boolean))].sort()
 )
-
-
-
+// Issue #6832：筛选条件按仓库持久化（与排序 task_sort_* 同风格）。
+// 创建人选项来自已加载任务，首屏请求前拿不到，所以把选项快照随筛选一起落盘，
+// 恢复时据此校验创建人是否仍在该仓库出现；失效项丢弃，避免恢复出一个空看板。
 const FILTER_PREF_PREFIX = 'task_filter_'
 let filterCreators = new Set()
-
+// 恢复出的创建人需在首屏数据到齐后对账一次：快照只增不减，只能证明「历史上出现过」。
 let reconcilePending = false
 function filterPrefKey() {
   const repo = currentRepo()
@@ -1772,12 +1772,12 @@ function loadFilters() {
         ]
       : []
   } catch (e) {
-     
+    /* localStorage 不可用/内容损坏 → 保持空筛选，不阻断主流程 */
   }
   reconcilePending = filterAssignees.value.length > 0
 }
 function saveFilters() {
-  
+  // 创建人选项只增不减：当前选项受筛选影响，历史值仍需留在快照里参与下次校验
   assignees.value.forEach((a) => filterCreators.add(a))
   try {
     G.localStorage.setItem(
@@ -1789,12 +1789,12 @@ function saveFilters() {
       })
     )
   } catch (e) {
-     
+    /* ignore */
   }
 }
-
-
-
+// Issue #6832：快照只增不减，恢复校验只能证明创建人「历史上出现过」。仓库里已消失的
+// 创建人仍会通过校验，creators= 返回空即空看板。首屏数据到齐后丢弃结果中不存在的
+// 已恢复创建人并重拉一次，避免恢复出空看板。
 function reconcileRestoredFilters() {
   if (!reconcilePending) return
   reconcilePending = false
@@ -1825,7 +1825,7 @@ const filterSummary = computed(() => {
   }
   return parts.length ? t('filter_summary', { text: parts.join(' · ') }) : ''
 })
-
+// Issue #6843：选项来自服务端全量去重集，不从已加载 issue 行反推；本地只做搜索收窄。
 const sceneOptionRows = computed(() => {
   const needle = sceneQuery.value.trim().toLowerCase()
   const rows = sceneOptions.value.filter((s) => s && s.id)
@@ -1863,7 +1863,7 @@ function countScene(id) {
 function toggleFilterScene(id) {
   filterScene.value = filterScene.value === id ? '' : id
   page.value = 1
-  
+  // 场景过滤由服务端 scene_id= 下发，避免只对已加载分页做本地过滤而漏卡
   if (repoOf()) resetAndLoad()
   else loadTasks()
 }
@@ -1872,8 +1872,8 @@ function clearSceneFilter() {
   page.value = 1
   if (repoOf()) resetAndLoad()
 }
-
-
+// 场景选项随列表响应下发（服务端按仓库关联场景全量去重）；换仓库时清空旧选项与选中项，
+// 避免同名场景在另一个仓库被误用。
 function syncSceneOptions(list) {
   const repo = repoOf()
   const key = repo ? repo.repoKey || repo.fullName || '' : ''
@@ -1891,7 +1891,7 @@ function toggleFilterStatus(k) {
   else filterStatuses.value.push(k)
   saveFilters()
   page.value = 1
-  
+  // 状态筛选映射 statuses= 走服务端过滤；分页后本地只作用于当前页，须重置从第 1 页重拉
   resetAndLoad()
 }
 function toggleFilterAssignee(a) {
@@ -1900,7 +1900,7 @@ function toggleFilterAssignee(a) {
   else filterAssignees.value.push(a)
   saveFilters()
   page.value = 1
-  resetAndLoad() 
+  resetAndLoad() // 创建人过滤走后端参数
 }
 function clearAssigneeFilter() {
   filterAssignees.value = []
@@ -1926,7 +1926,7 @@ function clearAllFilters() {
 function switchTaskView(k) {
   taskView.value = k
   page.value = 1
-  
+  // 板↔列表切换 → 分页链路从头拉（列表按页请求，看板走列游标）
   resetAndLoad()
 }
 function scrollListTop() {
@@ -1971,22 +1971,22 @@ function onPageSizeChange(ev) {
 function applySearch() {
   query.value = queryDraft.value
   page.value = 1
-  
+  // 分屏列表带 q= 走服务端搜索
   if (serverPagedView.value) resetAndLoad()
 }
 function switchViewMode(mode) {
   if (viewMode.value === mode) return
   viewMode.value = mode
-  saveViewMode(mode) 
+  saveViewMode(mode) // Issue #1740：记住上次视图模式
   page.value = 1
-  
-  
+  // Issue #6832：视图切换保留筛选口径（筛选按仓库持久化，不随视图切换清空）
+  // Issue #6843：场景选项随仓库/视图取数刷新，切换视图时清掉选择避免沿用另一视图的取值域
   filterScene.value = ''
   sceneQuery.value = ''
   resetAndLoad()
 }
 
-
+// ═══════════ 看板 ═══════════
 const boardCols = computed(() => [
   { k: 'pending', lbl: STATUS_LABELS.value.pending },
   { k: 'in_progress', lbl: STATUS_LABELS.value.in_progress },
@@ -2007,11 +2007,11 @@ const boardGrouped = computed(() => {
   return grouped
 })
 
-
-
-
-
-
+// ═══════════ Issue #1077-F：看板按列独立分页 ═══════════
+// 每列一条游标，首屏 30 条；列内触底只拉该列下一页（不靠整页哨兵）。
+// 约束：服务端只能按 issue.status 过滤，而看板列是 status+stage 的派生映射，
+// 所以「待处理」「进行中」共享同一游标（statuses=active,processing），
+// 行最终落哪一列仍由 mapStatusL 决定（同一行不会重复渲染）。
 const BOARD_CURSOR_OF_COL = {
   pending: 'active_flow',
   in_progress: 'active_flow',
@@ -2021,8 +2021,8 @@ const BOARD_CURSOR_OF_COL = {
   cancelled: 'cancelled',
   failed: 'failed',
 }
-
-
+// Issue #4234：游标 statuses 口径同样由 STATUS_VIEW_MAP 派生（待处理+进行中共用一条
+// active_flow 游标 = 两列 api 集合并集，值仍为 'active,processing'，行为不变）
 const BOARD_CURSOR_STATUSES = {
   active_flow: [...new Set([...TASK_STATUS_TO_API.pending, ...TASK_STATUS_TO_API.in_progress])].join(','),
   awaiting_input: TASK_STATUS_TO_API.awaiting_input.join(','),
@@ -2031,12 +2031,12 @@ const BOARD_CURSOR_STATUSES = {
   cancelled: TASK_STATUS_TO_API.cancelled.join(','),
   failed: TASK_STATUS_TO_API.failed.join(','),
 }
-const colCursor = reactive({}) 
-
-const boardEpoch = ref(0) 
-const boardRound = shallowRef(null) 
-const boardRefreshFailed = ref(false) 
-const boardFrameId = ref('') 
+const colCursor = reactive({}) // cursor -> {page, hasMore, loading, total, seq}
+// Issue #2649：整刷回合化（旧前端 issues.js 的语义等价迁移）
+const boardEpoch = ref(0) // 全局回合序号：reset 自增，旧 epoch 的在途响应一律丢弃
+const boardRound = shallowRef(null) // 进行中的整刷回合（createBoardRound 产出）。必须 shallowRef：ref 会把 round 深度 reactive 化 → round !== boardRound.value 恒成立 → commitBoardRound 永早退、boardRound 永不清空 → 列内翻页(滚动/点击)全被 boardRound 守卫拦死（#2649 粘合层缺陷，浏览器内实测 identity=false）
+const boardRefreshFailed = ref(false) // 软失败态：保留旧帧 + 可重试提示
+const boardFrameId = ref('') // 帧身份：只有身份变化才允许清空旧帧
 function boardFrameIdNow() {
   const repo = repoOf()
   const repoKey = repo
@@ -2052,12 +2052,12 @@ function boardFrameIdNow() {
   ])
 }
 function resetBoardCursors() {
-  boardEpoch.value += 1 
+  boardEpoch.value += 1 // 乱序保护：旧 epoch 的响应不得回填新回合
   Object.keys(BOARD_CURSOR_STATUSES).forEach((k) => {
     colCursor[k] = { page: 1, hasMore: true, loading: false, total: null, seq: 0 }
   })
-  
-  
+  // 同身份（如确认完成同仓刷新）保留旧帧到回合 commit 原子替换，消除中间态空板；
+  // 身份变化（切仓/切视图/切搜索/切筛选）才清空，避免 A 仓卡片被当旧帧长期展示。
   const fk = boardFrameIdNow()
   if (fk !== boardFrameId.value) {
     boardFrameId.value = fk
@@ -2068,11 +2068,11 @@ function resetBoardCursors() {
   gotoDraft.value = '1'
   tasksHasMore.value = false
   tasksTotal.value = null
-  boardRefreshFailed.value = false 
+  boardRefreshFailed.value = false // 新回合开始即清软失败态（重试也走这条链路）
 }
-resetBoardCursors() 
-
-
+resetBoardCursors() // 先建空游标：看板分屏关闭时模板也能安全读取
+// Issue #6879：仓库上下文变化时一次性作废旧仓库的全部查询与展示状态。
+// 在途请求靠请求序号 / 看板 epoch 丢弃，无需等待；
 function resetRepoScopedState(nextRepoKey) {
   repoScopeKey.value = String(nextRepoKey || '')
   taskReqSeq += 1
@@ -2100,8 +2100,8 @@ function resetRepoScopedState(nextRepoKey) {
   sceneQuery.value = ''
   sceneOptions.value = []
   sceneOptionsRepo = ''
-  
-  
+  // 「仓库全部」不是跨仓范围：换仓即回到当前仓库默认范围，并持久化到新仓库名下，
+  // 否则返回原仓时 loadViewMode 仍会读回 repo_all（重置只活在内存里）。
   viewMode.value = 'mine'
   saveViewMode(viewMode.value)
   resetBoardCursors()
@@ -2118,7 +2118,7 @@ function boardCursorOf(colKey) {
 function mergeBoardItems(items) {
   const repoKey = currentRepoKey()
   const byId = {}
-  
+  // 先剔除不属于当前仓库的残留行：轮询/切仓交错时旧行不得留在新仓库看板上。
   tasks.value = scopeTasks(tasks.value, repoKey)
   tasks.value.forEach((t) => {
     byId[t.id] = t
@@ -2132,7 +2132,7 @@ function mergeBoardItems(items) {
     if (upd) detailView.value = upd
   }
 }
-
+// 取某游标的一页（merge=true 只刷新第 1 屏用于轮询对账；round=整刷回合，先缓冲后原子提交）
 function boardFetch(key, opts) {
   if (syncRepoContext()) return Promise.resolve()
   const repo = repoOf()
@@ -2141,16 +2141,16 @@ function boardFetch(key, opts) {
   if (!repo || !cur) return Promise.resolve()
   const merge = !!(opts && opts.merge)
   const round = (opts && opts.round) || null
-  
+  // Issue #3734：会话已失效时整轮短路（把每轮 5 条 401 压到 1 条），回合照常收敛。
   if (sessionExpired.value) {
     if (round) abandonBoardRound(round)
     return Promise.resolve()
   }
-  const epoch = boardEpoch.value 
+  const epoch = boardEpoch.value // Issue #2649：捕获回合序号，reset 后过期响应整体丢弃
   if (cur.loading) {
-    
-    
-    
+    // Issue #2649（QA 第 2 轮）：列在途时本次取数跳过，但回合必须收敛——否则
+    // pending 永不归零，boardRound 长期非空会静默挡住列内翻页且不提示。按 keep
+    // 处理：保留旧帧 + 可重试软横幅。
     if (round) {
       round.failed = true
       round.error = new Error('column still loading: ' + key)
@@ -2158,13 +2158,13 @@ function boardFetch(key, opts) {
     }
     return Promise.resolve()
   }
-  
+  // Issue #2649：回合在途时暂停列内滚动追加，防回合提交后跳页
   if (!merge && !round && boardRound.value) return Promise.resolve()
   if (!merge && !round && !cur.hasMore) return Promise.resolve()
   cur.loading = true
   const seq = ++cur.seq
   const page = merge ? 1 : cur.page
-  
+  // URL 按 viewMode 分支：仓库全部→仓库列表；我的需求→mine（statuses 下推同口径）
   const baseMine =
     viewMode.value === 'mine'
       ? '/issues/mine?status=&repo_key=' + encodeURIComponent(repo.repoKey || (repo.owner + '/' + repo.name))
@@ -2186,25 +2186,25 @@ function boardFetch(key, opts) {
   return API()
     .get(url)
     .then(function (d) {
-      if (epoch !== boardEpoch.value) return 
-      if (seq !== cur.seq) return 
+      if (epoch !== boardEpoch.value) return // Issue #2649：过期回合（then 侧丢弃）
+      if (seq !== cur.seq) return // 已被本列更新的请求取代
       if (repoKey !== currentRepoKey()) {
-        
+        // 在途期间仓库已切换：本响应属于旧仓库，丢弃并让组件按新仓库重建。
         syncRepoContext()
         return
       }
       cur.loading = false
-      notePollSuccess() 
+      notePollSuccess() // Issue #3734：任一列成功即复位失败计数与 30s 节奏
       syncSceneOptions(d.scene_options)
       const items = scopeTasks(d.issues || d.tasks || [], repoKey)
-      
+      // 游标推进：整刷（含渐进）与滚动追加都要推进——否则滚到底永远重拉 page=1
       if (!merge || round) cur.page = page + 1
       cur.hasMore = !!d.has_more
       cur.total = d.total === null || d.total === undefined ? null : d.total
       if (round) {
-        
-        
-        
+        // 整刷：先缓冲到回合，收敛后一次提交（无中间态空板）。
+        // 首屏例外：无旧帧时列到列渐进上屏——先到的列先渲染，最慢的列
+        // 不再阻塞整个看板（每列 header 的 loaded/total 也随本列响应到达）。
         round.items[key] = items
         if (round.progressive && items.length) {
           mergeBoardItems(items)
@@ -2219,7 +2219,7 @@ function boardFetch(key, opts) {
       loadError.value = ''
     })
     .catch(function (e) {
-      if (epoch !== boardEpoch.value) return 
+      if (epoch !== boardEpoch.value) return // 过期回合（catch 侧同样丢弃）
       if (seq !== cur.seq) return
       if (repoKey !== currentRepoKey()) {
         syncRepoContext()
@@ -2230,9 +2230,9 @@ function boardFetch(key, opts) {
         if (round) abandonBoardRound(round)
         return
       }
-      
-      
-      
+      // Issue #3734：401/会话失效 → 收敛回合并立即停轮询（不再等下一个 30s 周期）。
+      // 放在 left-view 守卫之前：api.js 先 showLogin 再广播，_currentView 已清空，
+      // 若被守卫拦掉就看板不会进入失效态（横幅丢失）。
       if (isAuthError(e) || sessionExpired.value) {
         if (round) abandonBoardRound(round)
         markSessionExpired()
@@ -2242,7 +2242,7 @@ function boardFetch(key, opts) {
         if (round) abandonBoardRound(round)
         return
       }
-      notePollFailure(e) 
+      notePollFailure(e) // Issue #3734：非 401 连续失败达 3 次 → 降频 60s
       if (round) {
         round.failed = true
         round.error = e
@@ -2253,9 +2253,9 @@ function boardFetch(key, opts) {
       loaded.value = true
     })
 }
-
-
-
+// ── 接管会话（Issue #2346 的前端状态面）──
+// 正式界面不建运维面板：任务卡/详情只打一枚「接管中」药丸（谁、在哪台机器），
+// 点它就是结束接管（abort；只停本节点，不重派）。
 const takeovers = ref({})
 function loadTakeovers() {
   const repo = currentRepo()
@@ -2302,15 +2302,15 @@ function abortTakeover(tk) {
   })
 }
 function loadBoardAll(opts) {
-  
+  // Issue #2649：整刷回合——列数即 pending，全部收敛后一次性原子替换旧帧
   const round =
     opts && opts.round
       ? opts.round
       : opts && opts.merge
         ? null
         : createBoardRound(Object.keys(BOARD_CURSOR_STATUSES))
-  
-  
+  // 首屏渐进：无旧帧的整刷，每列到即渲（列头 loaded/total 随各列响应到达）；
+  // 有旧帧的刷新保持 #2649 原子替换（无中间态空板）。
   if (round) {
     round.progressive = !tasks.value.length
     boardRound.value = round
@@ -2321,9 +2321,9 @@ function loadBoardAll(opts) {
     )
   )
 }
-
+// Issue #2649：回合收敛点——成功=单次赋值原子替换；失败=保留旧帧 + 可重试软横幅
 function commitBoardRound(round) {
-  if (round !== boardRound.value) return 
+  if (round !== boardRound.value) return // 已被更新的整刷取代
   boardRound.value = null
   const decision = decideBoardRound(round, {
     inBoardView: boardPagedView.value && G.window._currentView === 'tasks',
@@ -2338,12 +2338,12 @@ function commitBoardRound(round) {
     return
   }
   if (decision.action === 'keep') {
-    boardRefreshFailed.value = true 
+    boardRefreshFailed.value = true // 保留旧帧 + 软横幅，不清空看板
     return
   }
   const agg = aggregateBoardTasks(Object.keys(BOARD_CURSOR_STATUSES).map((k) => round.items[k]))
-  
-  tasks.value = agg.list 
+  // Issue #6879：回合缓冲可能跨仓落盘（提交前切仓），提交时再按当前仓库收敛一次。
+  tasks.value = agg.list // 原子替换：渲染一帧完成新旧切换
   tasks.value = scopeTasks(tasks.value, currentRepoKey())
   if (detailView.value) {
     const upd = agg.byId[detailView.value.id]
@@ -2354,7 +2354,7 @@ function commitBoardRound(round) {
   boardRefreshFailed.value = false
   reconcileRestoredFilters()
 }
-
+// Issue #2649：导航/切页导致回合作废——不视为刷新失败，收敛后由 commit 直接丢弃
 function abandonBoardRound(round) {
   if (!round || round !== boardRound.value) return
   round.aborted = true
@@ -2364,7 +2364,7 @@ function retryBoardRefresh() {
   resetBoardCursors()
   loadBoardAll()
 }
-
+// 列内滚到接近底部 → 只加载该列所属游标的下一页
 function onBoardScroll(colKey, ev) {
   if (!boardPagedView.value) return
   const el = ev && ev.target
@@ -2373,8 +2373,8 @@ function onBoardScroll(colKey, ev) {
     boardFetch(BOARD_CURSOR_OF_COL[colKey])
   }
 }
-
-
+// 列头计数：单列游标给「已加载/服务端总数」；共享游标（待处理+进行中）只给已加载数，
+// 因为一份 total 覆盖两列，直接展示会误导。
 function boardColCount(colKey) {
   const loadedN = boardGrouped.value[colKey] ? boardGrouped.value[colKey].length : 0
   if (!boardPagedView.value) return String(loadedN)
@@ -2392,7 +2392,7 @@ function isRunning(tk) {
     ['vod', 'issue', 'coding', 'qa', 'sre'].includes(tk.stage || '')
   )
 }
-
+// created 是待处理占位哨兵，需求尚未进入流水线，卡片不展示 Stage 胶囊。
 function hasStage(tk) {
   return !!tk.stage && tk.stage !== 'created'
 }
@@ -2408,8 +2408,8 @@ function stageStyle(tk) {
   return { color: c, background: 'color-mix(in srgb, ' + c + ' 9%, transparent)' }
 }
 function radarBg(tk) {
-  
-  
+  // R-Δ1：token 迁移后不得按位拼 alpha（var(--xx) 拼不上）；改 color-mix 生成半透明档，
+  // 明暗主题与 token 同源，雷达扫描在两主题下均可见（同 stageStyle 的既有先例）。
   const c = stageColor(tk)
   return {
     background:
@@ -2418,13 +2418,13 @@ function radarBg(tk) {
   }
 }
 
-
+// ═══════════ 详情卡 HTML（等价老 _detailHtml，computed 替代手工 DOM patch） ═══════════
 const detailTarget = computed(() => detailView.value)
 const detailCardHtml = computed(() => {
   const tk = detailTarget.value
   if (!tk || tk.is_pr_event) return ''
-  
-  
+  // Issue #4234：详情状态点改走 mapStatusL 派生口径（与看板列/卡片同源）——
+  // status=active 且 stage 已在流水线内时不再误显「待处理」
   const ms = mapStatusL(tk)
   const isDone = ms === 'done'
   const isProc = ms === 'in_progress'
@@ -2466,7 +2466,7 @@ const detailCardHtml = computed(() => {
     : ''
   const issueLink = vcsUrl(tk.repo_key, (tk.is_pr ? '/pull/' : '/issues/') + tk.issue_number)
   const stageC = stageColor(tk)
-  
+  // 状态胶囊的底色与字色取自看板同一组 isk-status-* 变量，文案沿用 tagText。
   return `
     <div class="isk-card isk-card-rel">
       <div class="isk-row"><span>${esc(td('detail.status'))}</span><b><span class="tsk-tag isk-status-${ms}">${esc(tagText)}</span></b></div>
@@ -2483,16 +2483,16 @@ const detailCardHtml = computed(() => {
     </div>`
 })
 
-
+// ═══════════ Agent 节点状态卡（Issue #126 等价） ═══════════
 const agentStatusCardHtml = computed(() => {
   const tk = detailTarget.value
-  
+  // PR 伪卡片仍不显示该卡（AC：PR 订阅卡无 AGENT 节点概念）
   if (!tk || tk.is_pr_event) return ''
-  
-  
-  
-  
-  
+  // Issue #4707：节点集合按本 Issue 实际场景派生——优先消费 pipeline.nodes（与下方
+  // 「流水线场景」卡同一批对象，天然按场景配置、任意视图/入口同一详情接口）；
+  // pipeline.data 未就绪（刷新在途/首帧）时，用该需求「上一帧」节点集合过滤
+  // tk.agent_statuses 兜底；从未成功加载过（无帧）→ 整卡不渲染，绝不回退固定 5 节点
+  // （否则 4 节点场景的 SRE 又被画回来）。
   const sameTask = !!pipeline.data && String(pipeline.taskId) === String(tk.id)
   const freshNodes = sameTask ? pipeline.data.nodes || [] : []
   const frameNodes =
@@ -2534,10 +2534,10 @@ const agentStatusCardHtml = computed(() => {
     const isRunningS = s.status === 'running'
     const isCompletedS = s.status === 'completed'
     const isFailedS = s.status === 'failed'
-    
-    
-    
-    
+    // Pulse via a class: Vue renames @keyframes inside a scoped style block
+    // (iskPulse-<hash>) and never rewrites an inline animation name, so an
+    // inline `animation:iskPulse ...` silently stops matching and the dot
+    // stops breathing.
     const pulseCls = isRunningS ? ' isk-pulse' : ''
     const seq = s.latest_seq
     const clickable = (isRunningS || isCompletedS || isFailedS) && seq
@@ -2555,10 +2555,10 @@ const agentStatusCardHtml = computed(() => {
   return html
 })
 
-
-
-
-
+// ═══════════ Issue #539：需求级业务状态 + SRE 验收结论 ═══════════
+// 数据来自 GET /issues/{id}/pipeline（review_status / sre_result）。
+// 目的：把「节点/事件执行结束」和「需求待人工确认 / 生产发布完成」分开说清，
+// 避免用户把节点 completed 误读成需求完成。
 const reviewBannerHtml = computed(() => {
   const data = pipelineData()
   const reviewStatus = data.review_status || ''
@@ -2606,10 +2606,10 @@ const reviewBannerHtml = computed(() => {
   return html
 })
 
-
+// ═══════════ 流水线卡片 ═══════════
 function pipelineData() {
-  
-  
+  // Issue #4707：data 若属于别的需求（切换详情时旧帧按「保留旧帧」策略仍在），对本需求视为空，
+  // 避免把上一条需求的流水线/节点画到当前卡片上；「保留旧帧」只服务本需求刷新在途/失败。
   const tk = detailTarget.value
   if (tk && pipeline.taskId !== null && String(pipeline.taskId) !== String(tk.id)) return {}
   return pipeline.data || {}
@@ -2620,11 +2620,11 @@ const pipelineCardHtml = computed(() => {
   const events = data.events || []
   if (!nodes.length && !events.length) return ''
   let html = ''
-  
+  // 流水线：节点推进状态（整卡可点进流水线页）
   if (nodes.length > 0 || data.failed_node_name) {
     html += '<div class="isk-card">'
     html += '<div class="isk-card-tt" data-isk-noop="1">' + esc(t('pipeline_scene')) + '</div>'
-    
+    // Issue #2432：失败节点提示（失败状态 + 失败节点名，不展示失败原因）
     if (data.failed_node_name) {
       html +=
         '<div style="font-size:11px;color:var(--r);background:rgba(255,59,48,.08);' +
@@ -2634,7 +2634,7 @@ const pipelineCardHtml = computed(() => {
         esc(String(data.failed_node_name)) +
         '</div>'
     }
-    
+    // 节点进度条
     if (nodes.length > 0) {
       html += '<div class="isk-flowbar">'
       nodes.forEach(function (n, i) {
@@ -2642,7 +2642,7 @@ const pipelineCardHtml = computed(() => {
         const isCompleted = ns === 'completed' || ns === 2
         const isCurrent = ns === 'current' || ns === 1
         const isFailed = ns === 'failed' || ns === 3
-        
+        // Issue #6539: failed earlier, later stages already advanced.
         const isPassedFail = ns === 'failed_passed' || ns === 6
         const isCancelledN = ns === 'cancelled' || ns === 4
         const isSkipped = ns === 'skipped' || ns === 5
@@ -2672,10 +2672,10 @@ const pipelineCardHtml = computed(() => {
                   : isSkipped
                     ? 'var(--t3)'
                     : 'var(--chip-bg)'
-        
+        // Pulse via a class, for the same reason as the agent-status dots above.
         const pulseCls = isCurrent ? ' isk-pulse' : ''
         const nodeSeq = (n.latest_event && n.latest_event.seq) || ''
-        
+        // Issue #566：failed/cancelled 终态节点也可点进事件详情执行重新派发
         const clickable = isCurrent || isCompleted || isFailed || isPassedFail || isCancelledN
         const jumpable = clickable && !!nodeSeq
         const clickAttr = jumpable ? ` data-isk-jump="${nodeSeq}"` : ' data-isk-noop="1"'
@@ -2710,7 +2710,7 @@ const pipelineCardHtml = computed(() => {
     }
     html += '</div>'
   }
-  
+  // 事件历史
   html += '<div class="isk-card">'
   html += '<div class="isk-card-tt">' + esc(t('event_history')) + '</div>'
   html += '<table class="isk-evtable"><thead><tr>'
@@ -2718,8 +2718,8 @@ const pipelineCardHtml = computed(() => {
   html += `<th>${esc(t('ev_col_time'))}</th>`
   html += `<th>${esc(t('ev_col_event'))}</th>`
   html += '</tr></thead><tbody>'
-  
-  
+  // 系统留痕行折叠：能定位到原事件的就整条隐藏（信息并到原事件行尾的「已重派」徽标），
+  // 原事件不在本次窗口内时降级成一条可跳转到原事件的紧凑行。
   const _visibleSeq = {}
   events.forEach(function (e) {
     if (!isSystemTraceEvent(e)) _visibleSeq[String(e.seq)] = true
@@ -2727,7 +2727,7 @@ const pipelineCardHtml = computed(() => {
   const _rows = []
   events.forEach(function (e) {
     if (isSystemTraceEvent(e)) {
-      
+      // 回执（失败/挂起）是用户要读的结论本身，不折叠进原事件（Issue #7421 并集移植）
       if (eventDisplay(e).isReceipt) {
         _rows.push({ e: e, trace: true })
         return
@@ -2742,8 +2742,8 @@ const pipelineCardHtml = computed(() => {
   _rows.forEach(function (row) {
     const e = row.e
     const isTrace = !!row.trace
-    
-    
+    // Issue #7421：回执行按业务结论着色，不把留痕写入完成的 status 当成功；
+    // 非回执行沿用表格原 status 色阶。
     const ds = eventDisplay(e)
     const statusCol = ds.isReceipt ? ds.color : (e.status === 'completed'
         ? 'var(--g)'
@@ -2767,14 +2767,14 @@ const pipelineCardHtml = computed(() => {
         ? ' <span class="isk-cross-badge">' + esc(e.scene_id) + '</span>'
         : ''
     const retryBadge = traceBadges(e)
-    
-    
+    // 留痕行点击落到它指向的原事件（那里才有引擎与执行日志）；
+    // 回执的跳转目标是失败原事件（failed_event_seq）——处置留痕的 failed_event_seq 不是原事件。
     const originSeq = isTrace
       ? (ds.isReceipt ? receiptOriginSeq(e) : Number(e.origin_event_seq) || 0)
       : 0
     const evSeq = originSeq > 0 ? originSeq : e.seq || ''
     const evAttr = evSeq ? ` data-isk-jump="${evSeq}"` : ''
-    
+    // 回执按业务结论（receipt_failed/…）显示，不能回落成 trace_kind 的「执行阻塞」
     const typeLabel = isTrace
       ? (ds.isReceipt ? receiptLabel(ds.labelKey) : traceKindLabel(e.trace_kind)) +
         (originSeq > 0 ? ' → #' + originSeq : '')
@@ -2798,8 +2798,8 @@ const pipelineCardHtml = computed(() => {
   html += '</tbody></table></div>'
   return html
 })
-
-
+// 区块保留：首帧在途/失败且没有可续显的旧帧时，Agent 节点状态与事件历史仍以卡片
+// 占位（加载/失败/空态），不让两个区块随一次请求失败整体消失。
 const detailPipelineError = computed(() => {
   const tk = detailTarget.value
   return (
@@ -2847,7 +2847,7 @@ const pipelineFallback = computed(() => {
   }
   return ''
 })
-
+// 流水线卡片内点击：委托分发（v-html 坑，批8同款）
 function onPipelineClick(ev) {
   if (ev.target.closest('[data-isk-noop]')) {
     ev.stopPropagation()
@@ -2894,13 +2894,13 @@ function currentDetailTask() {
   return detailView.value
 }
 
-
+// ═══════════ 任务派发详情（组织需求 → 目标仓库 / 场景 / 子 Issue） ═══════════
 const dispatchDetails = ref([])
 const dispatchLoading = ref(false)
-
-
+// Issue #6879：当前需求是否属于可展示派发详情的组织需求（组织归属 + 本仓 issue 编号）。
+// 可展示但查不到批次时渲染「暂无派发记录」，不回退上一条/其它仓库批次。
 const dispatchEligible = ref(false)
-
+// Issue #4237：当前组织的 is_personal 标记——个人空间下短路派发请求并渲染静态说明
 const dispatchPersonal = ref(false)
 let dispatchReqSeq = 0
 const DISPATCH_STATUS_LABELS = {
@@ -2922,18 +2922,18 @@ function dispatchStatusLabel(status) {
   return (v && v !== full ? v : DISPATCH_STATUS_LABELS[code]) || (code || '—')
 }
 function dispatchTaskOrgId(tk) {
-  
+  // 只认 Issue 自己的组织归属；不回退 localStorage，避免跨组织同号议题误读批次。
   return tk && tk.org_id ? String(tk.org_id) : ''
 }
-
+// profile/orgs 接口的 is_personal 标记缓存（短 TTL，组织切换后重新拉取）
 let personalOrgMapPromise = null
 let personalOrgMapAt = 0
 const PERSONAL_ORG_TTL_MS = 30000
-
-
-
-
-
+// Policy bound (arch gate B2, Issue #4237): cache window for the profile/orgs
+// is_personal map. Not a measured value — bounds the staleness of org personal
+// flags after an org switch. <undecided: needs A/B measurement of org-switch
+// latency vs /orgs request rate to tighten; override via env not applicable,
+// keep in-memory only. Tracked in MR "Pending decisions".
 function fetchPersonalOrgMap() {
   const now = Date.now()
   if (personalOrgMapPromise && now - personalOrgMapAt < PERSONAL_ORG_TTL_MS) {
@@ -2945,8 +2945,8 @@ function fetchPersonalOrgMap() {
       return buildPersonalOrgMap(orgs)
     })
     .catch(function () {
-      
-      
+      // Issue #4237（架构 I-2）：失败结果不缓存——清掉缓存让下次调用重试，
+      // 避免 30s 窗口内个人组织短路失效、退回必现 400
       personalOrgMapPromise = null
       personalOrgMapAt = 0
       return {}
@@ -2957,11 +2957,11 @@ function loadDispatchDetails(tk) {
   const seq = ++dispatchReqSeq
   dispatchDetails.value = []
   const orgId = dispatchTaskOrgId(tk)
-  
-  
+  // 派发批次归属由「需求所在仓库 + 需求编号」共同确定：同一组织下不同关联仓库
+  // 常有相同 issue_number，只用编号查询会把别仓批次当成本需求的派发。
   const repoKey = String((tk && tk.repo_key) || '')
-  
-  
+  // 只有「组织需求本身」（组织仓库里的父需求）才展示下派详情。
+  // 关联仓库里的子 Issue 带 parent_issue_id / parent_issue_number，不展示父需求的下派卡片。
   let _parentRaw = ''
   for (const _cand of [tk && tk.parent_issue_id, tk && tk.parent_issue_number]) {
     const _v = String(_cand || '').replace(/^#/, '')
@@ -2978,7 +2978,7 @@ function loadDispatchDetails(tk) {
     dispatchLoading.value = false
     return
   }
-  
+  // 无仓库标识就无法把批次绑定到本需求：宁可不展示，也不回退到同号其它仓库。
   if (!repoKey) {
     dispatchEligible.value = false
     dispatchPersonal.value = false
@@ -2987,8 +2987,8 @@ function loadDispatchDetails(tk) {
   }
   dispatchEligible.value = true
   dispatchLoading.value = true
-  
-  
+  // Issue #4237：个人组织不支持组织派发（后端 /orgs/{id}/dispatches 一律 400
+  // INVALID_ORG_CONTEXT），先按 is_personal 短路请求，区块渲染静态说明。
   fetchPersonalOrgMap().then(function (map) {
     if (seq !== dispatchReqSeq) return
     if (isPersonalOrg(orgId, map)) {
@@ -3009,7 +3009,7 @@ function loadDispatchDetails(tk) {
     )
       .then(function (d) {
         const items = (d && (d.items || d.dispatches)) || []
-        
+        // 服务端已按仓库过滤；此处再校验一次，防止旧后端/缓存把别仓批次带回。
         return Promise.all(
           items
             .filter(function (it) {
@@ -3058,15 +3058,15 @@ function openDispatchRepo(t) {
     }
   }
   try {
-    
+    // 关联仓库跳转必须保留当前组织上下文，不能落回个人空间。
     if (orgId) localStorage.setItem('current_org_id', orgId)
   } catch (e) {
-     
+    /* ignore */
   }
   const issueNumber = String((t && t.child_issue_number) || '')
-  
-  
-  
+  // 目标仓有子 Issue：切仓库上下文后直接进该仓的需求详情，不先落 Dashboard。
+  // setRepoContext 只改上下文不 nav，保证 history 只多一条；返回时按 history.repo
+  // 恢复来源组织仓库，回到组织需求详情。
   if (issueNumber && G.app && typeof G.app.setRepoContext === 'function') {
     G.app.setRepoContext({
       fullName: fullName,
@@ -3075,7 +3075,7 @@ function openDispatchRepo(t) {
       repoKey: repoKey,
       orgId: orgId,
     })
-    
+    // 同步侧边栏仓库/顶栏组织上下文，避免目标仓页面显示成个人空间。
     if (typeof G.app.initSidebarRepos === 'function') G.app.initSidebarRepos()
     if (typeof G.app.nav === 'function') G.app.nav('tasks', issueNumber)
     return
@@ -3108,7 +3108,7 @@ watch(
   { immediate: true }
 )
 
-
+// ═══════════ PR 详情 ═══════════
 const prLink = computed(() => {
   const tk = detailView.value
   if (!tk || !tk.repo_key) return ''
@@ -3137,7 +3137,7 @@ const prStatus = computed(() => {
               : td('review_status.pr_pending'),
   }
 })
-
+// QA 审查历史（等价老 qa_history 渲染）
 const prQaHtml = ref('')
 function qaBadgeHtml(info) {
   if (info.state === 'completed') {
@@ -3246,10 +3246,10 @@ function loadPrQa() {
     })
 }
 
-
+// ═══════════ 详情打开/关闭 ═══════════
 function openDetailFromBoard(tk) {
   detailView.value = tk
-  stopPoll() 
+  stopPoll() // 老代码进详情停轮询防覆盖
   loadDetailExtras(tk)
 }
 function closeDetail() {
@@ -3325,7 +3325,7 @@ function retryDetailDescription() {
 }
 function loadDetailExtras(tk) {
   hydrateDetailDescription(tk)
-  
+  // 附件
   attachments.state = 'loading'
   attachments.list = []
   API()
@@ -3337,9 +3337,9 @@ function loadDetailExtras(tk) {
     .catch(function () {
       attachments.state = 'error'
     })
-  
-  
-  
+  // 流水线
+  // Issue #4707：刷新只置 loading，不清空 pipeline.data —— 节点卡与「流水线场景」卡共用该帧，
+  // 置空会让两张卡随视图/入口闪烁甚至整段消失；请求失败保留旧帧（骨架退场后照常续显）。
   pipeline.loading = true
   pipeline.loadingTaskId = tk.id
   pipeline.error = false
@@ -3353,19 +3353,19 @@ function loadDetailExtras(tk) {
       pipeline.data = data
       pipeline.taskId = reqTaskId
       if (data && (data.nodes || []).length) {
-        
+        // 上一帧节点集合：pipeline.data 未就绪时按它过滤 agent_statuses 兜底（Issue #4707）
         pipeline.frame = { taskId: reqTaskId, nodes: data.nodes }
       }
     })
     .catch(function () {
-      
-      
+      // 失败保留旧帧：pipeline.data / pipeline.frame 都不动；错误归属单独记录，
+      // 供当前需求详情渲染失败空态（旧帧仍在时卡片照常续显，不落到空态）。
       pipeline.loading = false
       pipeline.loadingTaskId = null
       pipeline.error = true
       pipeline.errorTaskId = reqTaskId
     })
-  
+  // PR QA
   if (tk.is_pr_event) loadPrQa()
 }
 function retryDetailPipeline() {
@@ -3394,12 +3394,12 @@ watch(
   },
   { flush: 'post' }
 )
-
+// 详情目标变化时刷新异步区
 watch(detailTarget, function (tk) {
-  if (tk && !detailView.value) loadDetailExtras(tk) 
+  if (tk && !detailView.value) loadDetailExtras(tk) // 列表模式切换选中
 })
 
-
+// ═══════════ 附件上传/删除 ═══════════
 function onAttachSelect(e) {
   const file = e.target.files && e.target.files[0]
   if (!file) return
@@ -3442,7 +3442,7 @@ function deleteAttach(filename) {
   )
 }
 
-
+// ═══════════ 任务操作（确认/管理员确认/取消/恢复，_withTaskLoading 等价） ═══════════
 const actionBusy = ref(false)
 function withTaskLoading(apiCall, successMsg, errorFn) {
   actionBusy.value = true
@@ -3470,7 +3470,7 @@ function withTaskLoading(apiCall, successMsg, errorFn) {
       loadTasks()
     })
 }
-
+// Issue #393: 仓库管理员判定（repo_member_cache）
 const isRepoAdmin = computed(function () {
   const tk = detailTarget.value
   if (!tk) return false
@@ -3487,9 +3487,9 @@ const isRepoAdmin = computed(function () {
     return false
   }
 })
-
-
-
+// 后端 confirm-done 对不可确认项返回 reason（row_missing/not_owner/already_done/
+// cancelled/failed），据此给出可操作提示；withTaskLoading 已在失败分支刷新列表，
+// 陈旧卡片随之消失或按可见口径纠正。
 function confirmDoneError(e) {
   const det = (e && e.detail) || {}
   const reason = det.reason || ''
@@ -3577,7 +3577,7 @@ function resumeTask(tk) {
 }
 
 function reopenTask(tk, event) {
-  
+  // 2026-11-20：误触「确认完成」后的回退（主人口径 B：只回处理中，不自动重派）
   grapeConfirm(
     {
       title: t('reopen_task'),
@@ -3599,7 +3599,7 @@ function reopenTask(tk, event) {
   )
 }
 
-
+// ═══════════ grapeConfirm 等价（repos.js 跨模块引用 window._grapeConfirm！保留契约） ═══════════
 window._grapeConfirm = function (opts, event) {
   const { title, message, confirmText, cancelText, onConfirm, danger } = opts
   let posX = G.window.innerWidth / 2
@@ -3671,7 +3671,7 @@ function grapeConfirm(opts, event) {
   G.window._grapeConfirm(opts, event)
 }
 
-
+// ═══════════ 进入对话（openTaskConversation 等价） ═══════════
 function openTaskConversation(tk) {
   const issueNum = tk && tk.issue_number ? String(tk.issue_number) : ''
   const repoKey = tk && tk.repo_key ? tk.repo_key : ''
@@ -3695,17 +3695,17 @@ function openTaskConversation(tk) {
   }
 }
 function openIssueLink(tk) {
-  
+  // Issue #290：查看 Issue 入口统一 /issues/（PR 专属入口走 openPrLink）
   G.window.open(vcsUrl(tk.repo_key, '/issues/' + tk.issue_number), '_blank')
 }
 function openPrLink(tk) {
   G.window.open(vcsUrl(tk.repo_key, '/pull/' + tk.issue_number), '_blank')
 }
 
-
+// ═══════════ 弹窗（通用：创建/复制/PR介入/跨流水线移交） ═══════════
 const modal = reactive({
   open: false,
-  mode: 'create', 
+  mode: 'create', // 'create' | 'copy' | 'pr' | 'cross'
   task: null,
   title: '',
   desc: '',
@@ -3713,14 +3713,14 @@ const modal = reactive({
   assignee: '',
   members: [],
   scenes: [],
-  sceneWarn: null, 
-  sceneHealth: { loading: false, error: '' }, 
+  sceneWarn: null, // {reason, sceneId}（Issue #3508：由 engine-status 按需探测生成）
+  sceneHealth: { loading: false, error: '' }, // Issue #3508：健康探测请求态（可重试）
   error: '',
   submitting: false,
   crossTargets: [],
   crossHint: false,
-  
-  prStage: 'diagnose', 
+  // Issue #6789：PR 介入三态流程——诊断 → 动作选择 → 建单/处置确认。
+  prStage: 'diagnose', // 'diagnose' | 'actions' | 'create' | 'dispose'
   prDiag: null,
   prDiagLoading: false,
   prDiagError: '',
@@ -3731,7 +3731,7 @@ const modal = reactive({
   disposeReason: '',
   disposeEvidence: '',
 })
-
+// Issue #5486：选中未就绪场景时在下方常驻展示替代路径提示（option 的 title 仅悬停可见）
 const selectedSceneHint = computed(function () {
   const s = modal.scenes.find(function (x) {
     return x.id === modal.sceneId
@@ -3831,14 +3831,14 @@ function openCopyModal(tk) {
 }
 function openPrInterveneModal(tk) {
   if (!tk || !tk.is_pr_event) return
-  
+  // qa_history 提取去重场景
   const scenes = {}
   ;(tk.qa_history || []).forEach(function (qa) {
     const sid = qa.scene_id || ''
     if (sid && !scenes[sid]) scenes[sid] = qa.scene_name || qa.scene_id || ''
   })
   const sceneList = Object.keys(scenes)
-  
+  // 诊断可先于场景渲染：只要有失败诊断就进入，不以 qa_history 缺场景阻断只读诊断。
   if (sceneList.length === 0 && !tk.diagnosis) {
     app().showToast(td('no_scene_for_pr'))
     return
@@ -3865,7 +3865,7 @@ function openPrInterveneModal(tk) {
   modal.disposeReason = ''
   modal.disposeEvidence = ''
   createAttachments.value = []
-  
+  // 进入即只读诊断：只读端点不产生任何写入（验收：仅查看时新增需求/派工为 0）。
   loadPrDiagnosis(tk)
 }
 function prRepoParts(tk) {
@@ -3883,12 +3883,12 @@ function loadPrDiagnosis(tk, opts) {
     return
   }
   const params = []
-  
+  // 当前所选失败轮的场景/事件一并下发，后端按所选轮次返回事实，而非恒取默认事件。
   const sid = opts.sceneId != null ? opts.sceneId : prDiagSceneId()
   if (sid) params.push('scene_id=' + encodeURIComponent(sid))
   const seq = Number(opts.eventSeq || modal.prEventSeq || 0) || 0
   if (seq) params.push('event_seq=' + encodeURIComponent(seq))
-  
+  // 处置阶段手填的补关联介入单号一并下发，后端校验后带出其结论/证据供确认前核实。
   const linkIssue =
     opts.linkIssue != null
       ? String(opts.linkIssue || '')
@@ -3918,12 +3918,12 @@ function loadPrDiagnosis(tk, opts) {
       const f = d && d.facts
       if (f && f.event_seq) modal.prEventSeq = Number(f.event_seq) || 0
       if (keepStage) {
-        
+        // 切换失败轮次：保留当前阶段，但预填随所选事件刷新（失败原因/场景/介入结论）。
         syncPrStageFromFacts(f)
       } else {
         modal.prStage = 'actions'
       }
-      
+      // 手填介入单的结论/证据：确认前回填，供负责人核实后一键确认。
       const linked = d && d.linked_intervention
       if (linked) {
         if (linked.error) {
@@ -3962,10 +3962,10 @@ function syncPrStageFromFacts(f) {
 function onPrEventChange() {
   const seq = Number(modal.prEventSeq) || 0
   if (!seq) return
-  
+  // 换轮次后按所选事件重取诊断事实；create/dispose 阶段保持不变并同步预填。
   loadPrDiagnosis(modal.task, { eventSeq: seq, keepStage: true })
 }
-
+// 手填补关联介入单后取该单结论/证据，确认前即可核实（后端校验归属/办结）。
 function onLinkIssueChange() {
   const n = String(modal.linkIssue || '').replace(/^#/, '').trim()
   modal.linkIssueError = ''
@@ -4003,7 +4003,7 @@ function buildPrInterventionDesc(tk, action, f) {
 function prStatusLabel(st) {
   return { merged: td('pr_intervention.pr_merged'), open: td('pr_intervention.pr_open'), closed: td('pr_intervention.pr_closed'), unknown: td('pr_intervention.unknown') }[st] || td('pr_intervention.unknown')
 }
-
+// 诊断里无法核实的原始键映射为产品词；未覆盖的键统一归为「其他信息」，不直出内部字段名。
 function unknownLabel(k) {
   const m = {
     pr_status: td('pr_intervention.unknown_pr_status'),
@@ -4051,7 +4051,7 @@ function openPrDiagEvidence() {
   const seq = d && d.facts && d.facts.event_seq
   if (seq) G.app.nav('event', seq)
 }
-
+// 已有同事件的介入单：优先打开原单继续处理。
 function openExistingIntervention() {
   const n =
     modal.prDiag && modal.prDiag.facts && modal.prDiag.facts.existing_intervention_issue
@@ -4110,7 +4110,7 @@ function submitPrIntervention() {
       modal.submitting = false
       modal.open = false
       if (d && d.existing && d.issue_number) {
-        
+        // 已有同事件的介入单：打开原单继续处理，而不是只弹提示。
         app().showToast(td('pr_intervention.toast_existing_issue', { n: d.issue_number }))
         app().nav('pipe', String(d.issue_number))
       } else {
@@ -4164,7 +4164,7 @@ function submitPrDisposition() {
     })
     .catch(function (e) {
       modal.submitting = false
-      
+      // 写入失败保留待办：不关弹窗、不提示完成，只展示原因。
       modal.error =
         (e && e.detail && e.detail.message) || (e && e.message) || td('pr_intervention.err_dispose_failed')
     })
@@ -4175,7 +4175,7 @@ function openCrossPipelineModal(tk) {
   modal.mode = 'cross'
   modal.task = tk
   modal.error = ''
-  modal.submitting = true 
+  modal.submitting = true // targets 加载完前禁用提交
   modal.crossHint = false
   modal.crossTargets = []
   API()
@@ -4196,7 +4196,7 @@ function loadScenes(repoName, withOfflineWarn) {
     .get('/scenes/with-pipeline?repo=' + encodeURIComponent(repoName))
     .then(function (d) {
       modal.scenes = (d.scenes || []).map(function (s) {
-        
+        // Issue #5486：组织场景技能未就绪时置灰不可选，并标注替代路径。
         const notReady = s.ready === false
         return {
           id: s.id,
@@ -4211,13 +4211,13 @@ function loadScenes(repoName, withOfflineWarn) {
       updateSceneWarn()
     })
     .catch(function () {
-       
+      /* ignore */
     })
 }
-
-
-
-
+// ═══ Issue #3508：引擎健康按需探测（双指标 + 错误兜底可重试）═══
+// with-pipeline 自 Issue #501 起不再返回 all_offline——旧实现读不到字段导致
+// 健康告警永远不显示（用户反馈「不好查看」）。这里改为选中场景后按需
+// 调用 /scenes/{id}/engine-status，区分「物理不可达」与「健康分不足」双指标。
 function buildSceneWarn(sceneId, d) {
   if (d && d.degraded) {
     modal.sceneHealth.error = d.error || td('engine_health_error')
@@ -4225,7 +4225,7 @@ function buildSceneWarn(sceneId, d) {
   }
   const offline = (d && d.offline_nodes) || []
   const lowScore = (d && d.low_score_nodes) || []
-  
+  // Issue #3396：SRE 空绑定 = 广播模式，不再作为告警条件（sre_unbound 恒 False）。
   if (!offline.length && !lowScore.length) return null
   const parts = []
   if (offline.length) parts.push(td('engine_unreachable_nodes', { nodes: offline.join('、') }))
@@ -4235,8 +4235,8 @@ function buildSceneWarn(sceneId, d) {
       return e.reason
     })
     .map(function (e) {
-      
-      
+      // Issue #5208：后端 reason 已含实际值/阈值/差距（与派发错误体同口径），
+      // 无 reason 时回退结构化 reason_code 词条。
       if (e.reason) return e.name + ': ' + e.reason
       const code = e.health_reason
       return e.name + ': ' + (code ? td('engine_reason_' + code) : '')
@@ -4261,16 +4261,16 @@ function fetchSceneEngineWarn(sceneId) {
         encodeURIComponent(repoName)
     )
     .then(function (d) {
-      
+      // Issue #3508：快速切换场景时丢弃过期响应，避免告警挂到错误场景
       if (modal.sceneId !== sceneId) return
       modal.sceneHealth.loading = false
       const warn = buildSceneWarn(sceneId, d)
-      modal.sceneWarn = warn 
+      modal.sceneWarn = warn // 无异常时为 null（探测失败不阻塞创建）
     })
     .catch(function (e) {
-      
+      // Issue #3508：过期请求（已切换到别的场景）不覆盖当前场景的告警/错误
       if (modal.sceneId !== sceneId) return
-      
+      // 接口错误兜底：可读错误 + 重试入口，不白屏、不静默
       modal.sceneHealth.loading = false
       modal.sceneHealth.error =
         td('engine_health_error_prefix') +
@@ -4293,7 +4293,7 @@ function goSceneRebind() {
   modal.open = false
   app().nav('scene-detail-local', modal.sceneWarn ? modal.sceneWarn.sceneId : '')
 }
-
+// 创建弹窗附件
 function onModalAttachSelect(e) {
   const files = e.target.files ? Array.from(e.target.files) : []
   if (!files.length) return
@@ -4351,12 +4351,12 @@ function removeModalAttach(idx) {
       createAttachments.value.splice(idx, 1)
     })
 }
-
+// 提交
 function submitModal() {
   if (modal.mode === 'pr') {
     if (modal.prStage === 'dispose') return submitPrDisposition()
     if (modal.prStage === 'create') return submitPrIntervention()
-    
+    // 诊断/动作选择阶段：底部按钮只作关闭，不产生写入。
     modal.open = false
     return
   }
@@ -4469,7 +4469,7 @@ function doCrossPipelineSubmit(tk, targetSceneId, sceneName) {
     })
 }
 
-
+// ═══════════ 部署 URL ═══════════
 function loadDeployLink() {
   const repo = currentRepo()
   if (!repo) return
@@ -4518,13 +4518,13 @@ function deployLongPressEnd() {
   }
 }
 
-
-
-
-
-
-
-
+// ═══════════ 数据加载（loadTasks 等价，含深链/场景跳转链路） ═══════════
+// 列表按页取数（page/pageSize）；看板走列游标；opts.merge 仅轮询对账当前页，不切页。
+// 重置类请求由 taskReqSeq 让最新一发胜出，避免重复进页被 abort 后永久卡加载。
+// 状态 → 服务端 issue.status 多值映射（statuses= 参数）：Issue #4234 起由 STATUS_VIEW_MAP
+// 统一派生（见上方 mapStatusL 区块），此处不再重复定义；in_progress 下发 active+processing，
+//   服务端粗筛后仍由 filtered 按 stage 精筛（保持旧口径）。
+// 重置回第 1 页（筛选/搜索/板↔列表切换/换模式）：看板走列游标，列表走全局分页
 function resetAndLoad() {
   page.value = 1
   gotoDraft.value = '1'
@@ -4533,24 +4533,24 @@ function resetAndLoad() {
   return loadTasks()
 }
 function loadTasks(opts) {
-  
+  // Issue #6879：取数前先对齐仓库上下文，别用旧仓库的快照打新仓库的请求。
   syncRepoContext()
   const repo = repoOf()
   const repoKey = repoKeyOf(repo)
   loadSortPref()
   const merge = !!(opts && opts.merge)
-  
+  // 看板按列分屏：整体刷新一律走列游标重拉（各列各拉下一页）
   if (!merge && boardPagedView.value) {
     resetBoardCursors()
     return loadBoardAll()
   }
   const seq = ++taskReqSeq
-  
+  // 分屏列表按当前页请求；无仓库上下文时退回一次取一页客户端切页
   const reqPage = serverPagedView.value ? page.value : 1
   const perPage = serverPagedView.value ? pageSize.value : 100
-  
-  
-  
+  // 「仓库全部」视图：服务端分页 + q/statuses 过滤；「我的需求」同走服务端分页
+  // （需求量大的账号全量拉取要 4MB/3.6s —— _batch_* 富化 2935 条 + 巨型 JSON）。
+  // URL 按 viewMode 分支；分页响应处理共用。
   const repoAll = viewMode.value === 'repo_all' && !!repo
   let apiUrl
   if (repoAll) {
@@ -4578,8 +4578,8 @@ function loadTasks(opts) {
       apiUrl += '&creators=' + encodeURIComponent(filterAssignees.value.join(','))
     if (filterScene.value) apiUrl += '&scene_id=' + encodeURIComponent(filterScene.value)
   } else {
-    
-    
+    // 状态过滤必须下推服务端：本地 filtered 只作用于当前页，
+    // 否则当前页里没有该状态时显示成空列表（曾出现「只显示处理中，其余列全空」）
     const mineStatuses = [
       ...new Set(
         filterStatuses.value.reduce(function (acc, k) {
@@ -4606,22 +4606,22 @@ function loadTasks(opts) {
   return API()
     .get(apiUrl)
     .then(function (d) {
-      if (seq !== taskReqSeq) return 
+      if (seq !== taskReqSeq) return // 已被更新的请求取代：loading 旗标归最新请求所有
       if (repoKey !== currentRepoKey()) {
-        
+        // 在途期间仓库已切换：丢弃旧仓库响应，由仓库变更链重建当前视图。
         syncRepoContext()
         return
       }
       if (G.window._currentView !== 'tasks') {
         tasksLoading.value = false
-        return 
+        return // stale guard
       }
-      notePollSuccess() 
+      notePollSuccess() // Issue #3734：成功即复位失败计数与 30s 节奏
       tasksLoading.value = false
       syncSceneOptions(d.scene_options)
       const items = scopeTasks(d.issues || d.tasks || [], repoKey)
       if (merge) {
-        
+        // 轮询对账当前页：已有项原地更新（不整表重排），当前页已删除项随之移除
         const prevById = {}
         tasks.value.forEach(function (t) {
           prevById[t.id] = t
@@ -4641,11 +4641,11 @@ function loadTasks(opts) {
         tasksTotal.value = d.total === null || d.total === undefined ? null : d.total
         tasksHasMore.value = !!d.has_more
       } else {
-        
+        // 旧后端无分页元数据：按当前页返回量兜底
         tasksTotal.value = d.total !== undefined ? d.total : items.length
         tasksHasMore.value = d.has_more !== undefined ? !!d.has_more : false
       }
-      
+      // 删除后末页可能越界：回退到仍有数据的最后一页重拉
       if (items.length === 0 && page.value > 1) {
         const lastPage =
           tasksTotal.value !== null
@@ -4664,7 +4664,7 @@ function loadTasks(opts) {
         const updatedD = tasks.value.find((tk) => tk.id === detailView.value.id)
         if (updatedD) detailView.value = updatedD
       }
-      
+      // Issue #166/#341: pendingIssueNumber 深链匹配（从 window 实时读）
       const pendingIssueNumber = G.window._pendingIssueNumber
       const deeplinkIssueNumber = G.window._deeplinkIssueNumber
       const fromScene = G.window._taskDetailFromScene
@@ -4678,7 +4678,7 @@ function loadTasks(opts) {
           G.window._deeplinkIssueNumber = null
           openDetailFromBoard(match)
         } else if (repo && (serverPagedView.value || viewMode.value === 'repo_all')) {
-          
+          // Issue #926：分页后深链不再依赖全量已加载页 → 走详情接口直达
           G.window._taskDetailFromScene = null
           openDeeplinkDetailViaApi(repo, pinNum)
         } else if (fromScene && fromScene.latestSeq) {
@@ -4692,7 +4692,7 @@ function loadTasks(opts) {
           }
         }
       }
-      
+      // 事件页返回：_pendingTaskDetailId（批8 EventView 的 _backToTaskDetail 契约）
       if (G.window._pendingTaskDetailId) {
         const pid = G.window._pendingTaskDetailId
         G.window._pendingTaskDetailId = null
@@ -4700,33 +4700,33 @@ function loadTasks(opts) {
       }
     })
     .catch(function (e) {
-      if (seq !== taskReqSeq) return 
+      if (seq !== taskReqSeq) return // 已被更新的请求取代，静默丢弃
       tasksLoading.value = false
-      
-      
-      
-      
-      
-      
+      // silent abort 只允许一种含义：用户确实离开了这个视图。
+      // 之前这里无条件 return，于是「视图还在、但请求被 nav signal 取消」也被当成
+      // 静默丢弃 —— 而那一刻已经没有别的请求会来置 loaded，页面就永久停在「加载中」，
+      // 直到 18s 后看门狗兜底报「加载失败: request aborted or timed out」。
+      // 实测证据：请求已返回 200、signal 却已 abort（st=200 且 ab=1），then 不执行、
+      // catch 静默 return，加载终态无人写。
       if (e.name === 'AbortError' && e.silent) {
-        if (G.window._currentView !== 'tasks') return   
-        if (loaded.value) return                        
-        
+        if (G.window._currentView !== 'tasks') return   // 真离开了：静默丢弃
+        if (loaded.value) return                        // 已有数据：保留旧帧，不打扰
+        // 视图还在且首屏仍空 → 先自动重拉一次（此刻导航已结束，新 signal 是活的）
         if (!_silentAbortRetried) {
           _silentAbortRetried = true
-          
-          
+          // 3s 窗口内只自动重拉一次：既让「被取消的首屏」有机会落地，
+          // 又不会在确实反复被取消时打成死循环。
           setTimeout(function () { _silentAbortRetried = false }, 3000)
           loadTasks()
           return
         }
-        
+        // 重拉仍被取消 → 给可重试的终态，绝不让 loading 成为终态
         loadError.value = t('load_failed', { msg: 'request aborted or timed out' })
         loaded.value = true
         return
       }
-      
-      
+      // Issue #3734：401/会话失效 → 停轮询 + 会话失效横幅（不再裸发下个周期）。
+      // 置于 left-view 守卫之前：api.js 先 showLogin 再广播，_currentView 已清空。
       if (isAuthError(e) || sessionExpired.value) {
         G.window._pendingTaskDetailId = null
         G.window._deeplinkIssueNumber = null
@@ -4736,13 +4736,13 @@ function loadTasks(opts) {
       if (G.window._currentView !== 'tasks') return
       G.window._pendingTaskDetailId = null
       G.window._deeplinkIssueNumber = null
-      notePollFailure(e) 
+      notePollFailure(e) // Issue #3734：非 401 连续失败达 3 次 → 降频 60s
       loadError.value = t('load_failed', { msg: e.message })
       loaded.value = true
     })
 }
 
-
+// Issue #926：深链/待打开编号不在已加载分屏内 → 按详情接口构造卡片直达详情
 function openDeeplinkDetailViaApi(repo, issueNum) {
   const dn = G.window._deeplinkIssueNumber
   G.window._deeplinkIssueNumber = null
@@ -4777,7 +4777,7 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
         is_running: false,
       }
       if (card.id === null || card.id === undefined) {
-        
+        // 详情无内部卡片行（纯 VCS 兜底）→ 无法进详情交互，回退列表 + 提示
         giveUp()
         return
       }
@@ -4789,9 +4789,9 @@ function openDeeplinkDetailViaApi(repo, issueNum) {
     .catch(giveUp)
 }
 
-
-
-
+// ═══════════ 轮询（场景识别，30s） ═══════════
+// 加载看门狗：首屏数据若因「请求被静默取消」而永远不落地（loaded=false），
+// 页面会永久停在「加载中」。8s 兜底重拉一次；再 10s 仍空则显示错误+重试按钮。
 let _loadWatchdog = null
 function armLoadWatchdog() {
   if (_loadWatchdog) clearTimeout(_loadWatchdog)
@@ -4812,11 +4812,11 @@ function armLoadWatchdog() {
 function disarmLoadWatchdog() {
   if (_loadWatchdog) { clearTimeout(_loadWatchdog); _loadWatchdog = null }
 }
-
+// Issue #3734：401 判定（API 层把 401 挂在 e.status 上）
 function isAuthError(e) {
   return !!e && (e.status === 401 || e.status === '401')
 }
-
+// Issue #3734：会话失效收敛——停机 + 收敛在途回合 + 展示重新登录横幅（幂等）
 function markSessionExpired() {
   stopPoll()
   if (sessionExpired.value) return
@@ -4825,7 +4825,7 @@ function markSessionExpired() {
   loaded.value = true
   if (boardRound.value) abandonBoardRound(boardRound.value)
 }
-
+// Issue #3734：成功即复位失败计数；若已降频，恢复 30s 节奏（清旧 timer 防双跑）
 function notePollSuccess() {
   pollFailures = 0
   if (pollIntervalMs !== POLL_INTERVAL_MS) {
@@ -4833,7 +4833,7 @@ function notePollSuccess() {
     if (pollTimer) armPollTimer()
   }
 }
-
+// Issue #3734：失败计数 → 401 停机 / 连续 3 次降频 60s
 function notePollFailure(e) {
   if (isAuthError(e) || sessionExpired.value) {
     markSessionExpired()
@@ -4854,7 +4854,7 @@ function notePollFailure(e) {
     if (pollTimer) armPollTimer()
   }
 }
-
+// Issue #3734：按当前节奏挂表（先清旧 timer，确保任何路径都不会双定时器）
 function armPollTimer() {
   if (pollTimer) clearInterval(pollTimer)
   pollTimer = null
@@ -4865,7 +4865,7 @@ function pollTick() {
     stopPoll()
     return
   }
-  
+  // Issue #6879：轮询先识别仓库上下文漂移，命中即整表重建，绝不把新仓库行 merge 进旧仓库帧。
   if (syncRepoContext()) {
     loadTasks()
     loadTakeovers()
@@ -4886,7 +4886,7 @@ function pollTick() {
   }
 }
 function startPoll() {
-  
+  // Issue #3734：开场复位（重新登录后重启轮询不该继承旧的失效态/失败计数）
   pollFailures = 0
   pollIntervalMs = POLL_INTERVAL_MS
   sessionExpired.value = false
@@ -4898,15 +4898,15 @@ function stopPoll() {
     pollTimer = null
   }
 }
-
+// app.js 离开 tasks 时调用（typeof 判空安全，保持函数名契约）
 G.window._stopScenePoll = stopPoll
-
+// Issue #3734：与 _stopScenePoll 对称——重新登录后 app.js 无需重挂 Vue 组件即可回启轮询
 G.window._startScenePoll = startPoll
 
-
-
-
-
+// ═══════════ 跨模块桥接（window 契约） ═══════════
+// 批8 EventView「返回需求详情」按钮引用（legacy 从未定义——本批补齐）
+// Issue 事件返回：按事件携带的 Issue 号直达该需求详情（列表命中或 API 深链）。
+// 无 Issue 号 / 无仓库 / 任务不在列表时给出可见提示再回列表，不静默回落。
 G.window._backToTaskDetail = function (taskId, issueNum, repoKey) {
   G.window._eventFromTask = null
   G.window._eventNavFromTask = false
@@ -4925,21 +4925,21 @@ G.window._backToTaskDetail = function (taskId, issueNum, repoKey) {
   app().showToast(t('back_target_unavailable'))
   app().nav('tasks')
 }
-
+// 事件页跳流水线节点（老代码 _jumpToNodeEvent/_jumpToPipeline 全局契约）
 G.window._jumpToNodeEvent = jumpToNodeEvent
 G.window._jumpToPipeline = jumpToPipePage
 
-
+// Issue #3734：api.js 401 清 token 后广播；看板收到即停机并给出重新登录入口
 function onSessionExpired() {
-  
-  
+  // 不按 _currentView 过滤：api.js 先 showLogin（会清空 _currentView）再广播，
+  // 过滤会导致看板永远进不了失效态、横幅丢失；停机本身幂等且组件重挂会复位。
   markSessionExpired()
 }
 function relogin() {
   if (app() && app().showLogin) app().showLogin()
 }
-
-
+// Issue #6879：仓库上下文变化（关联仓库跳转 / 前进后退回放）广播到工作台，
+// 挂载期间即丢弃上一仓库的列表、看板列游标与详情派发查询，无需等下次轮询。
 function onRepoContextChanged() {
   if (syncRepoContext()) {
     loadTasks()
@@ -4947,11 +4947,11 @@ function onRepoContextChanged() {
   }
 }
 onMounted(function () {
-  G.window._currentView = 'tasks' 
+  G.window._currentView = 'tasks' // renderTasks 入口契约（app.js 已设，防御性再设）
   G.window.addEventListener('grape:session-expired', onSessionExpired)
   G.window.addEventListener('grape:repo-context-changed', onRepoContextChanged)
   G.window.addEventListener('resize', syncDescOverflow)
-  
+  // Issue #341: 纯数字 param 视为深链 issue_number
   if (
     props.initialParam !== undefined &&
     props.initialParam !== null &&
@@ -4959,20 +4959,20 @@ onMounted(function () {
   ) {
     G.window._pendingIssueNumber = String(props.initialParam)
     G.window._deeplinkIssueNumber = String(props.initialParam)
-    
-    
-    
-    
-    
-    
+    // 深链直达需求详情：两处视图前提（Issue #341 补齐）——
+    // ① viewMode=repo_all：默认 mine 只看用户级活跃卡，种子/他人需求的卡片
+    //   不在列表里，pending 匹配会 miss；
+    // ② taskView=list：pending 匹配段在 loadTasks 的 .then 里，而 board 模式
+    //   loadBoardAll() 直接 return（列分页），.then 根本不执行——看板下深链
+    //   永远打不开详情。列表模式（serverPagedView）才走匹配段 + API 兜底。
     viewMode.value = 'repo_all'
     taskView.value = 'list'
-    try { localStorage.setItem(VIEW_MODE_KEY, 'repo_all') } catch (e) {   }
+    try { localStorage.setItem(VIEW_MODE_KEY, 'repo_all') } catch (e) { /* 存储失败不阻断 */ }
   } else {
     G.window._deeplinkIssueNumber = null
   }
   G.window._pendingTaskDetailId = null
-  
+  // Issue #6832：首屏请求前恢复上次筛选，保证 statuses=/creators= 口径与上次一致
   loadFilters()
   loadTasks()
   loadTakeovers()
@@ -4991,7 +4991,7 @@ onBeforeUnmount(function () {
 </script>
 
 <style scoped>
- 
+/* ═══ IssuesView 局部样式（复用 legacy tsk-* 存量类 + 本视图增量） ═══ */
 .isk {
   max-width: none;
   height: calc(100vh - 52px);
@@ -5003,7 +5003,7 @@ onBeforeUnmount(function () {
   padding: 40px;
   text-align: center;
 }
- 
+/* 部署 URL：标题旁的仓库级链接，编辑态在行内展开 */
 .isk-deploy {
   display: flex;
   align-items: center;
@@ -5050,7 +5050,7 @@ onBeforeUnmount(function () {
 .isk-deploy-empty:hover {
   opacity: 1;
 }
- 
+/* 视图 Tab（我的需求/仓库全部） */
 .isk-viewtabs {
   display: inline-flex;
   gap: 2px;
@@ -5079,7 +5079,7 @@ onBeforeUnmount(function () {
   color: var(--t);
   background: var(--hover-row);
 }
- 
+/* 筛选 popover */
 .isk-pop-wrap {
   position: relative;
   display: inline-flex;
@@ -5198,7 +5198,7 @@ onBeforeUnmount(function () {
   gap: 3px;
   margin-bottom: 12px;
 }
- 
+/* 场景筛选等长选项列表：超出可视高度改为内部滚动，替代旧的条数阈值（SCENE_SEARCH_MIN） */
 .isk-pop-scroll {
   max-height: 40vh;
   overflow-y: auto;
@@ -5284,7 +5284,7 @@ onBeforeUnmount(function () {
   font-size: 9px;
   color: var(--t3, #86868b);
 }
- 
+/* 搜索 */
 .isk-searchwrap {
   display: flex;
   justify-content: center;
@@ -5320,7 +5320,7 @@ onBeforeUnmount(function () {
   border-color: rgba(59, 130, 246, 0.4);
   box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.08);
 }
- 
+/* 布局 */
 .isk-layout {
   flex: 1;
   min-height: 0;
@@ -5364,7 +5364,7 @@ onBeforeUnmount(function () {
 .isk-list > .tiny-pager {
   flex: 0 0 auto;
 }
- 
+/* ═══ 列表分页（对齐工作台原型 TinyVUE pager 样式） ═══ */
 .tiny-pager {
   display: flex;
   align-items: center;
@@ -5576,7 +5576,7 @@ onBeforeUnmount(function () {
     margin-right: 0;
   }
 }
- 
+/* PR 药丸 */
 .isk-pr-pill {
   font-size: 10px;
   font-weight: 500;
@@ -5586,7 +5586,7 @@ onBeforeUnmount(function () {
   color: #af52de;
   border: 1px solid rgba(175, 82, 222, 0.2);
 }
- 
+/* 详情卡（v-html 内容） */
 .isk :deep(.isk-card) {
   background: var(--c);
   border-radius: 14px;
@@ -5682,7 +5682,7 @@ onBeforeUnmount(function () {
   font-size: 12px;
   color: var(--t3, #86868b);
 }
- 
+/* 附件 */
 .isk-attach-card {
   background: var(--c);
   border-radius: 14px;
@@ -5751,7 +5751,7 @@ onBeforeUnmount(function () {
 .isk-upload-label:hover {
   background: rgba(0, 113, 227, 0.06);
 }
- 
+/* 操作按钮行 */
 .isk-actions {
   display: flex;
   gap: 6px;
@@ -5763,8 +5763,8 @@ onBeforeUnmount(function () {
   padding: 4px 14px;
   font-size: 12px;
 }
-
-
+/* 全局皮肤把 .tsk-btn-ghost 固定为白底墨字、把 .tsk-btn-primary 固定为墨色实底，
+   这里要压过它，才保得住管理员的绿灯与删除的红灯 */
 .tsk-btn.tsk-btn-primary.isk-admin-btn {
   background: var(--g-fill) !important;
   border-color: transparent !important;
@@ -5785,7 +5785,7 @@ onBeforeUnmount(function () {
   border-color: var(--r) !important;
   color: var(--on-accent) !important;
 }
- 
+/* 流水线卡片内部 */
 .isk-pipeline-card {
   margin-top: 12px;
 }
@@ -5805,7 +5805,7 @@ onBeforeUnmount(function () {
   font-size: 12px;
 }
 
- 
+/* Issue #539：需求级待审横幅（阶段执行完成 ≠ 需求/生产发布完成） */
 .isk :deep(.isk-review-banner) {
   font-size: 11px;
   color: #ff9f0a;
@@ -5821,7 +5821,7 @@ onBeforeUnmount(function () {
 .isk :deep(.isk-review-ic) {
   font-size: 13px;
 }
- 
+/* Issue #539：SRE 验收结论引用块 */
 .isk :deep(.isk-sre-summary) {
   font-size: 12px;
   color: var(--t2, #3a3a3c);
@@ -5883,7 +5883,7 @@ onBeforeUnmount(function () {
   border-radius: 1px;
   margin-top: -12px;
 }
- 
+/* 事件历史表：节点 / 时间 / 事件 */
 .isk :deep(.isk-evtable) {
   width: 100%;
   border-collapse: collapse;
@@ -5943,7 +5943,7 @@ onBeforeUnmount(function () {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
- 
+/* 列表「任务」列：编号与标题同格（编号弱化，标题为主） */
 .isk-cell-task {
   display: flex;
   align-items: baseline;
@@ -5963,16 +5963,16 @@ onBeforeUnmount(function () {
   border-radius: 999px;
   padding: 1px 6px;
 }
- 
+/* 系统留痕折叠后在原事件行留下的「已重派 N 次」徽标（与跨场景徽标同量级） */
 .isk :deep(.isk-retry-badge) {
   font-size: 9px;
   color: var(--t3, #86868b);
-   
+  /* 用既有灰阶令牌派生底色：暗色档与卡片同色，硬编码 rgba(0,0,0,.05) 会看不见 */
   background: color-mix(in srgb, var(--t3, #86868b) 12%, transparent);
   border-radius: 999px;
   padding: 1px 6px;
 }
- 
+/* Agent 节点状态卡 */
 .isk :deep(.isk-nodebar) {
   display: flex;
   align-items: center;
@@ -6014,7 +6014,7 @@ onBeforeUnmount(function () {
   border-radius: 1px;
   margin-top: -12px;
 }
- 
+/* 看板 */
 .isk-boardwrap {
   position: relative;
   flex: 1;
@@ -6025,7 +6025,7 @@ onBeforeUnmount(function () {
   flex-shrink: 0;
   min-height: 0;
 }
- 
+/* Issue #3734：会话失效横幅（顶部居中的可点击重新登录入口） */
 .isk-session-banner {
   position: relative;
   z-index: 6;
@@ -6042,7 +6042,7 @@ onBeforeUnmount(function () {
   padding: 1px 10px;
   font-size: 12px;
 }
- 
+/* Issue #2649：整刷失败的软横幅（绝对定位于看板顶部，不挤占列宽） */
 .isk-board-banner {
   position: absolute;
   z-index: 5;
@@ -6066,11 +6066,11 @@ onBeforeUnmount(function () {
   font-size: 12px;
 }
 .isk-board-col {
-  
-
-
-
-
+  /* Issue #5539: 7 status columns x min 240px = 1740px, while a 1440 viewport
+     gives the board ~1138px -- the last column is clipped in half with no
+     scroll hint, which reads as "broken layout". Narrow the base to 168px
+     (7 cols ~ 1124px) so 1440 fits on one screen; <=1280 still falls back
+     to horizontal scrolling. */
   min-width: 152px;
   max-width: 300px;
   flex: 1 1 152px;
@@ -6121,7 +6121,7 @@ onBeforeUnmount(function () {
   flex-direction: column;
   gap: 6px;
 }
- 
+/* Issue #1077-F：列底分屏提示 */
 .isk-board-foot {
   padding: 8px 4px 4px;
   text-align: center;
@@ -6158,9 +6158,9 @@ onBeforeUnmount(function () {
   z-index: 1;
 }
 .isk-bcard-top {
-  
-
-
+  /* Issue #5541: space-between pushed the open/closed badge to the middle of
+     the card. Keep it left, next to the issue number; stage/PR/takeover pills
+     stay right via the .isk-bcard-right wrapper (margin-left auto). */
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -6219,7 +6219,7 @@ onBeforeUnmount(function () {
   margin-left: auto;
   white-space: nowrap;
 }
- 
+/* 全屏详情页 */
 .isk-detailpage {
   padding: 0;
   max-width: 720px;
@@ -6227,7 +6227,7 @@ onBeforeUnmount(function () {
   flex: 1;
   overflow-y: auto;
 }
- 
+/* 任务派发详情 */
 .isk-dispatch-card {
   margin-top: 12px;
 }
@@ -6362,7 +6362,7 @@ onBeforeUnmount(function () {
   margin: 0 2px;
   background: var(--b, #e5e5ea);
 }
- 
+/* QA 审查 */
 .isk :deep(.isk-verdict) {
   display: inline-flex;
   align-items: center;
@@ -6441,7 +6441,7 @@ onBeforeUnmount(function () {
 .isk :deep(.isk-qa-small) {
   font-size: 12px;
 }
- 
+/* 通用弹窗（创建/复制/PR介入/跨流水线） */
 .isk-modal-ov {
   position: fixed;
   inset: 0;
@@ -6453,8 +6453,8 @@ onBeforeUnmount(function () {
 }
 .isk-modal {
   width: min(520px, 92vw);
-  
-
+  /* 2026-11-16：原来是 §23 统一玻璃（--glass-strong 85% 半透），跟输入框的实心白
+     撞在一起显得脏；按主人要求把两者对调 —— 弹窗改实心亮面（--c），输入框改浅底（--bg）。 */
   background: var(--c, #fff);
   border: 0.5px solid var(--b, #d2d2d7);
   border-radius: 18px;
@@ -6507,8 +6507,8 @@ onBeforeUnmount(function () {
   font-size: 13px;
   color: var(--t2, #333);
 }
-
-
+/* label 是 column flex：标题文字与红色 * 必须包在同一行（.isk-fld-lbl）里，
+   否则每个子节点各占一行，* 会另起一行（老页用 <div>13px</div> 包住这一行）。 */
 .isk-fld-lbl {
   display: flex;
   align-items: center;
@@ -6525,7 +6525,7 @@ onBeforeUnmount(function () {
   padding: 7px 10px;
   border: 1px solid var(--b, #ccc);
   border-radius: 6px;
-   
+  /* 与弹窗对调：弹窗实心亮面(--c)、输入框浅底(--bg)，避免两块同色糊成一片 */
   background: var(--bg, #f5f5f7);
   color: var(--t, #111);
   font-size: 13px;
@@ -6603,7 +6603,7 @@ onBeforeUnmount(function () {
   border-radius: 8px;
   padding: 8px 12px;
 }
- 
+/* 脉冲动画（老 _grapePulse 等价） */
 @keyframes iskPulse {
   0%,
   100% {
@@ -6615,14 +6615,14 @@ onBeforeUnmount(function () {
     box-shadow: 0 0 0 6px rgba(59, 130, 246, 0);
   }
 }
-
-
-
+/* Running-node pulse. The animation declaration must live in this scoped
+   block so the compiler renames it together with the @keyframes above; an
+   inline style would keep the unhashed name and match nothing. */
 .isk :deep(.isk-fdot.isk-pulse),
 .isk :deep(.isk-node-dot.isk-pulse) {
   animation: iskPulse 1.2s ease-in-out infinite;
 }
- 
+/* Issue #6789：PR 介入弹窗——诊断事实卡 + 动作卡片 + 处置表单 */
 .isk-pr-diag {
   margin-bottom: 12px;
 }

@@ -23,11 +23,6 @@ router = APIRouter()
 
 
 def _validated_provider_endpoint(endpoint: str) -> str:
-    """Fail-closed 结构校验：只接受 http/https 合法 URL（无 userinfo/坏端口）。
-
-    Provider 端点默认放宽（与全局端点策略一致）：内网/公网主机与 http 均可直接使用
-    （存量内网部署无需额外开关）。见 ``src/kernel/endpoint_guard.py``。
-    """
     try:
         return validate_provider_endpoint_url(endpoint)
     except EndpointGuardError as exc:

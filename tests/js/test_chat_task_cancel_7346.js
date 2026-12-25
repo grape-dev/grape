@@ -1,3 +1,12 @@
+/*
+ * Issue #7346 — chat 对话进行中停止生成（源码级断言）
+ *
+ *   1. streaming 非空时发送按钮切换为停止按钮（不再可发送新消息）
+ *   2. stopChatStream 调 POST /chat/tasks/{taskId}/cancel，失败提示 stop_failed
+ *   3. startStream 处理 SSE cancelled：upsertBubble 定格已输出内容 + 「已停止」标记并结束 streaming
+ *   4. 刷新后 generate_status=4 的 agent 回复仍带「已停止」标记
+ *   5. zh/en 词条 stop / stopped / stop_failed 齐全
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -71,12 +80,15 @@ check('已停止气泡以服务端落库文本为准，本地为空也不丢正�
     function (s) { return s; },
     function (k) { return k === 'stopped' ? '已停止' : k; }
   );
+  // 跨主控/重连：本地 finalText 为空，必须用服务端 cancelled 携带的 text
   const remote = build('服务端部分正文', '');
   assert.ok(remote.indexOf('MD:服务端部分正文') >= 0, '应渲染服务端文本');
   assert.ok(remote.indexOf('已停止') >= 0, '应带已停止标记');
+  // 同主控：服务端 text 为空 → 回退本地流式累积
   const local = build('', '本地部分正文');
   assert.ok(local.indexOf('MD:本地部分正文') >= 0, '空服务端文本应回退本地累积');
   assert.ok(local.indexOf('已停止') >= 0, '应带已停止标记');
+  // 两处都空 → 只剩标记
   assert.ok(build('', '').indexOf('已停止') >= 0, '无正文也应显示已停止');
 });
 

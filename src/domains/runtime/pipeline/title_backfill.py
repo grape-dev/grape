@@ -53,13 +53,6 @@ _TITLE_WRITEBACK_GUARD = "(title='' OR title IS NULL OR title=?)"
 _TITLE_MARKER_QUERY_CHUNK = 200
 
 _TITLE_NEG_CACHE_TTL_DEFAULT = 21600
-"""负缓存默认有效期（秒）= 6h。
-
-取值口径：按「一个工作日」量级取整 —— 热请求（同仓第二次起）在开启的会话内
-必然命中；上游事后改了标题，当天内也会自然重试一次。**该值未经命中率与陈旧容忍度
-实测**，属量级默认值而非测量结论；需要更严/更松时用 env 覆盖（见 .env.example），
-0 表示永久（只靠写回真实标题解除）。
-"""
 
 
 def _title_negative_ttl() -> int:

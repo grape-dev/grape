@@ -43,7 +43,6 @@ def test_http_public_endpoint_is_accepted_by_default():
     "https://metadata.local/v1",
 ])
 def test_private_and_local_endpoints_accepted_by_default(url):
-    """与 Provider 同口径：内网/本机 LLM 网关默认可用，内网部署无需开关。"""
     assert guard.validate_llm_base_url(url) == url
 
 

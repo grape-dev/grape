@@ -73,7 +73,7 @@ const closeText = computed(() => {
   try {
     const v = window.I18N && window.I18N.t('common.close')
     if (v && v !== 'common.close') return v
-  } catch (e) {   }
+  } catch (e) { /* ignore */ }
   return '关闭'
 })
 </script>
@@ -108,9 +108,9 @@ const closeText = computed(() => {
   font-weight: 600;
   margin-bottom: var(--s-3);
   flex-shrink: 0;
-  
-
-
+  /* #3694：标题可能带入超长名称，需在标题行内换行而非撑破弹窗。
+     放在组件自身样式里——Teleport 到 body 的根节点不继承调用方 scopeId，
+     调用方的 :deep(.a-modal__title) 选择器命中不了。 */
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -167,9 +167,9 @@ const closeText = computed(() => {
   opacity: 0;
 }
 
-
-
-
+/* ── lg：整页式表单弹窗（创建组织） ──
+   Teleport 到 body 后本组件根节点不带调用方 scopeId，调用方的 :deep() 命中不了外壳，
+   因此尺寸变体的外壳样式只能落在这里。 */
 .a-modal__mask--lg {
   background: rgba(0, 0, 0, 0.38);
 }

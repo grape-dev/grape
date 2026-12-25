@@ -1,3 +1,17 @@
+/*
+ * Issue #3355 — 切片2：详情抽屉凭据段
+ *
+ * Seam（用户可见行为）：
+ *   打开详情抽屉即可就地配置插件凭据——已配置字段绿✓+掩码占位回显；
+ *   manifest 声明凭据保存走 POST /api/plugins/{name}/credentials（仅提交
+ *   被改动且非空的键，掩码占位不回写）；➕ 自由增行保存走 PUT
+ *   /api/settings/credentials（provider=plugin:{name} 冒号格式）；👁 仅切换
+ *   输入框 type（明文回显不走任何端点）。
+ *
+ * 复审返工（QA 202045541 P1-2/P1-3/P2-5）：
+ *   自由增行保存后仍同屏可见（「已配置但未声明」行，可改可删），并明示
+ *   「本次会话生效/待后端迁移」；切换插件时迟到响应不得写入新插件表单。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -14,6 +28,7 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
+// 精确切片：从函数起点到下一个顶层 `function ` 之前，避免定长窗口跨进下一函数
 function fnSeg(name, len) {
   const i = MARKET.indexOf('function ' + name + '(');
   assert.ok(i >= 0, '应存在 ' + name);
@@ -87,6 +102,7 @@ check('关闭/切换抽屉复位凭据表单（脏态不泄漏到下一个插件
   assert.ok(/resetCredState\(\)/.test(close), '关闭时应复位凭据表单');
 });
 
+// ── 复审返工：自由增行保存后同屏可见（P1-2） ──
 check('自由增行保存后同屏可见：未声明的已配置行可改可删', function () {
   assert.ok(
     /credState\.savedFreeRows/.test(MARKET_TPL),
@@ -109,11 +125,16 @@ check('自由行真值明示：本次会话生效/待后端迁移（不再假称
   assert.ok(/cred_saved_session/.test(fnSeg('saveCreds')), '自由行保存提示应明示会话级生效');
 });
 
+// ── 复审返工：切插件竞态（P2-5） ──
 check('切换插件竞态守卫：迟到响应不写入新插件表单（loadCreds/loadParams）', function () {
   assert.ok(/sameDetail\(name\)|detail\.value\.name !== name|_currentView/.test(fnSeg('loadCreds')), 'loadCreds 应按插件名或视图哨兵丢弃迟到响应');
   assert.ok(/sameDetail\(name\)|detail\.value\.name !== name|_currentView/.test(fnSeg('loadParams')), 'loadParams 应按插件名或视图哨兵丢弃迟到响应');
 });
 
+// ── PR #3058 测试缺口补齐（#5430 A1 权威清单防回归）：
+// 市场详情的 manifest 是 B1 投影（无 credentials/commands/bundled_skills），
+// A1 原文随包透出为 plugin_json。凭据/参数声明解析与安装提交都必须消费 A1，
+// 否则恒显示「未声明凭据」且装出缺凭据/命令面的插件（回归形态见 PR #2871 P1-2）。
 check('A1 权威清单：凭据/参数声明从 plugin_json 解析（B1 仅为回退）', function () {
   assert.ok(/function authoritativeManifest\(/.test(MARKET), '应存在 A1 权威清单选择器');
   const seg = fnSeg('authoritativeManifest');

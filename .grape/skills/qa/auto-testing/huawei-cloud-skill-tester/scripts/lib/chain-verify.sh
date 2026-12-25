@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
+# chain-verify.sh — Chain verification functions for Huawei Cloud Skill Tester
 set -uo pipefail
 
+# utils.sh is sourced by the calling phase script before this file
 
+# === Core chain verification ===
 
+# check_phase_deps: Verify all required phase JSON files exist
+# Usage: check_phase_deps <skill_dir> <current_phase> [other_skills...]
 check_phase_deps() {
   local skill_dir="$1"
   local current_phase="$2"
@@ -12,6 +17,7 @@ check_phase_deps() {
 
   case "$current_phase" in
     0)
+      # Phase 0: no deps
       ;;
     1)
       [ ! -f "$(phase_file "$skill_dir" 0)" ] && missing+=("phase-0-summary.json")
@@ -27,6 +33,7 @@ check_phase_deps() {
       [ ! -f "$(phase_file "$skill_dir" 3)" ] && missing+=("phase-3-summary.json")
       ;;
      5)
+       # Phase 5 (Orchestration): needs ALL skills' phase-4
        for skill in "$@"; do
          local sd
          if [ -d "$skill" ]; then
@@ -41,6 +48,7 @@ check_phase_deps() {
        [ ! -f "$(phase_file "$skill_dir" 5)" ] && missing+=("phase-5-summary.json")
        ;;
      7)
+       # Phase 7 (Report): check ALL phase-0~6 exist
        for p in 0 1 2 3 4 5 6; do
          [ ! -f "$(phase_file "$skill_dir" $p)" ] && missing+=("phase-${p}-summary.json")
        done
@@ -67,6 +75,7 @@ check_phase_deps() {
   return 0
 }
 
+# === Resume / Fresh logic ===
 
 find_first_missing_phase() {
   local skill_dir="$1"
@@ -76,6 +85,7 @@ find_first_missing_phase() {
   echo "all_done"
 }
 
+# === Verdict helpers ===
 
 verdict_summary() {
   local pass_count="$1"
@@ -91,13 +101,19 @@ verdict_summary() {
   fi
 }
 
+# === Fresh mode cleanup ===
 
+# Archive (move, not delete) existing phase files to phases/archive/<timestamp>/
+# so --fresh can reset the chain check while keeping ALL run history.
+# Behavior contract: NEVER deletes. Always moves to archive.
 archive_phase_files() {
   local skill_dir="$1"
   [ -z "$skill_dir" ] && { fail "archive_phase_files: skill_dir 为空"; return 1; }
+  # Source the helpers if not already loaded
   type phases_dir &>/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/utils.sh"
   local phases; phases=$(phases_dir "$skill_dir")
 
+  # Nothing to archive? Done.
   if ! ls "$phases"/phase-*.json &>/dev/null; then
     info "🧹 --fresh: phases/ 已空，无需归档"
     return 0
@@ -115,6 +131,8 @@ archive_phase_files() {
   return 0
 }
 
+# Backward-compat alias: --fresh used to rm, now archives.
+# Keep the old name as a thin wrapper so any external caller doesn't break.
 cleanup_phase_files() {
   archive_phase_files "$@"
 }

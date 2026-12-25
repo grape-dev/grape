@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 
+/** 个人 API Key 授权编辑：加载绑定/范围、切换详情、保存/撤销授权。 */
 export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, scopeLabel, setTab }) {
   const keyId = ref('')
   const keyEditorOpen = ref(false)
@@ -38,6 +39,7 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     try {
       await loadKeyDetail(id, '')
     } catch (e) {
+      /* call() already surfaced the error */
     }
   }
   async function showKeyScope(id, scope) {
@@ -52,11 +54,13 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     keyDetailScope.value = scope
     try {
       if (!keyBindings.length) await fetchKeyBindings()
+      // Reuse freshly loaded bindings when possible; only refetch on a miss/cold cache.
       if (!keyBindings.some((b) => b.subject_ref === `key:${id}` && b.status === 'active')) {
         await fetchKeyBindings()
       }
       await loadKeyDetail(id, scope)
     } catch (e) {
+      /* call() already surfaced the error */
     }
   }
   async function loadKeyScopes(list) {
@@ -156,6 +160,7 @@ export function useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, s
     try {
       await loadKeySelection()
     } catch (e) {
+      /* call() already surfaced the error */
     }
   }
   return {

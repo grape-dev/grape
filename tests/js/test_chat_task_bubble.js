@@ -1,3 +1,13 @@
+/*
+ * 飞书消息在 Web Chat 不产生重复气泡（源码级断言）
+ *
+ * 2026-11-11：Vue 版 ChatView 没有任何去重逻辑（前后端 grep dedupe/duplicate 均为 0），
+ * 本次在渲染前加数据层去重 dedupeMessages：
+ *   1. 同 id 的普通消息只保留首条
+ *   2. 同 task_id 的 agent 回复只保留最新一条（流式重连后补的完整版）
+ *   3. 两处服务端赋值（打开会话 / 兜底重拉）都经过去重
+ *   4. 去重是纯函数，不修改入参顺序语义（非重复消息顺序不变）
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

@@ -1,4 +1,8 @@
 #!/bin/bash
+# R14 后端守卫测试：无邮件配置时 3 个发码接口返回 503
+# 用法: bash tests/api/curl/test_r14_backend_guard.sh <jwt_token>
+# 前置: 服务运行在 localhost:3000，未配置邮件服务
+# 获取 token: 登录后从浏览器 localStorage.getItem('token') 复制
 
 BASE="http://localhost:3000"
 TOKEN="${1:-}"

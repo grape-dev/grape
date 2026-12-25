@@ -1,3 +1,11 @@
+/*
+ * Issue #3355 — 插件详情契约（2026-12 整页化改造后的重写）
+ *
+ * 历史：切片1 原契约为右侧抽屉（pm__drawer-mask）。2026-12 导航/详情改造
+ * （PR #3058：63693ec44e 整页新开结构，替代 tab 化方案）后，详情改为
+ * 整页新开——点卡片 → 列表消失 → 详情页整页渲染，back 返回列表。
+ * 本测试断言重写为整页契约，并守护「抽屉残留不回潮」。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

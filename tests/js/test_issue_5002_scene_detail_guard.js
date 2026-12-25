@@ -1,3 +1,13 @@
+/*
+ * Issue #5002：场景详情缺 id 的入口判空 / hash 自愈 / 后端错误分类守卫。
+ *
+ * 源码级断言（前端为构建产物前的源文件）：
+ *   1. app.js nav() 对 scene-detail 缺参回退 scene-market，并 replaceState 改写 hash
+ *   2. entries/scene-market.js 不再把缺省 id String() 成 "undefined"
+ *   3. SceneMarket.vue detailId 过滤字面量 undefined/null、卡片 @open 守卫、
+ *      错误文案按 400/422、404、其他分层并提供返回/重试入口
+ *   4. mgmt scenes.py 详情路由按字符串接收，非法 400、不存在 404
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

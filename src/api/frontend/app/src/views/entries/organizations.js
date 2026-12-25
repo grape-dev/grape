@@ -1,6 +1,8 @@
 import { createApp } from 'vue'
 import Organizations from '../Organizations.vue'
 
+// Batch 2c (organizations): legacy shell contract — global renderOrganizations() mounts into #pageContent.
+// app.js also calls app.nav('organizations') which invokes this render; detail view is internal (no separate route).
 window.renderOrganizations = function (orgId, createOnly) {
   const el = document.getElementById('pageContent')
   if (!el) return
@@ -10,6 +12,8 @@ window.renderOrganizations = function (orgId, createOnly) {
   }).mount(el)
 }
 
+// 全局「创建组织」悬浮弹窗：任意页面点击「＋ 创建组织」直接在当前页面弹出，
+// 不切到 #organizations/__create__，关闭后原地留在当前页面。
 let _createApp = null
 let _createHost = null
 
@@ -22,6 +26,7 @@ function _closeCreateModal() {
     try {
       app.unmount()
     } catch (e) {
+      /* ignore */
     }
   }
   if (host && host.parentNode) host.parentNode.removeChild(host)

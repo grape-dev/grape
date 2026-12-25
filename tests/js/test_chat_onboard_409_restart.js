@@ -1,3 +1,11 @@
+/*
+ * 飞书扫码 409 确认重开（源码级断言）
+ *
+ * 迁移说明：原测试沙箱执行 legacy chat.js；Vue 迁移后在 startFeishuOnboard 的 catch 里。
+ *   1. 409 = 已有进行中的扫码任务 → 弹确认框（onboard.confirm_restart，danger 样式）
+ *   2. 确认后先取消旧任务（POST /feishu/onboard/cancel）再以 force=true 重开
+ *   3. 无 task_id 时直接 force 重开；非 409 走普通失败 toast
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

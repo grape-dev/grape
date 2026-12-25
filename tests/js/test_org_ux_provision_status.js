@@ -1,3 +1,18 @@
+/*
+ * 组织页体验整改（源码级回归断言）—— PR #3116 scope 1
+ *
+ * 现场问题：
+ *   1. 组织仓库创建失败时只有一次 toast，详情页无持久失败原因、无重试入口，
+ *      刷新后就退回“组织建成了但没有仓库”的观感；
+ *   2. 创建时 60s 轮询到期仍弹“创建成功”，把 pending/failed 误报成成功；
+ *   3. 关联仓库后自动分析去抖 10s，前端按钮置灰窗口 15s，用户体感“不自动分析”；
+ *   4. 同一 trigger="link" 在两条托管入口曾存在 1s / 10s 两套窗口。
+ *
+ * 约定：
+ *   - failed 必须在详情页持久可见，并给 owner/admin 提供重试；
+ *   - 轮询到期且状态非 ready/failed 时不得报成功；
+ *   - link 分析去抖只有一个共享常量，前后端宽限值有登记。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -34,12 +49,14 @@ check('branches_pending 有等待提示', () => {
 check('60s 轮询到期不再误报成功', () => {
   assert.match(ORGS_VUE, /create\.repo_provision_pending/);
   assert.match(ORGS_VUE, /pst !== 'ready' && pst !== 'none'/);
+  // 轮询耗尽（含连续 GET 失败）必须显式打标，空状态不得落回成功分支
   assert.match(ORGS_VUE, /_poll_exhausted: true/);
   assert.match(ORGS_VUE, /var exhausted = !!\(p && p\._poll_exhausted\)/);
   assert.match(ORGS_VUE, /exhausted \|\| \(pst && pst !== 'ready' && pst !== 'none'\)/);
 });
 
 check('升级路径轮询到期不报成功', () => {
+  // 升级复用 _waitProvision：60s 到期必须走 pending 提示，不能先报 upgrade_success
   assert.match(ORGS_VUE, /res && res\._poll_exhausted/);
   assert.match(ORGS_VUE, /detail\.upgrade_pending/);
 });

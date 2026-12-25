@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# 单仓安装：把 open-source-compliance-review 落到一个 Grape 托管仓，建单节点 qa 场景（--subscribe 时开 PR 订阅）。
+# 只读友好：--dry-run 只打印命令，不写平台、不落盘。
 set -euo pipefail
 
 OWNER=""; REPO=""; SKILL_ID=""; SCENE_NAME="代码合规检查"; BRANCH=""; SUBSCRIBE=0; DRY=0
@@ -25,6 +27,7 @@ command -v grape >/dev/null || { echo "grape CLI 未安装" >&2; exit 1; }
 grape --version
 grape refresh >/dev/null
 
+# --- 临时目录统一片段（references/temp-dir-snippet.md）---
 TMP="${TASK_TMPDIR:-${SESSION_DIR:-}}"
 [ -n "$TMP" ] || TMP="$(mktemp -d)" || exit 1
 mkdir -p "$TMP" 2>/dev/null || TMP="$(mktemp -d)" || exit 1
@@ -33,6 +36,7 @@ if ! ( : > "$TMP/.grape-write-probe.$$" ) 2>/dev/null; then
 fi
 rm -f "$TMP/.grape-write-probe.$$" 2>/dev/null
 RUN="$(mktemp -d "$TMP/run.XXXXXX")" || exit 1
+# --- 片段结束：后续临时文件一律写 "$RUN/..." ---
 trap 'rm -rf "$RUN"' EXIT
 NODES="$RUN/scene.json"; OPTS="$RUN/opts.json"
 

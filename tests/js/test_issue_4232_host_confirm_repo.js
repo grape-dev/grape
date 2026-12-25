@@ -1,3 +1,10 @@
+/*
+ * 托管确认框展示仓库全名（Issue #4232 源码级回归断言）
+ *
+ * 需求：
+ *   - 点击「托管」的确认弹窗正文必须写明目标仓库的 owner/repo 全名；
+ *   - 中英文案都要带 {{repo}} 占位符，避免多卡片浏览时点错仓库。
+ */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

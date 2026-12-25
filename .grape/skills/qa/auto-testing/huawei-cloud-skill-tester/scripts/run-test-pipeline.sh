@@ -1,24 +1,31 @@
 #!/usr/bin/env bash
+# run-test-pipeline.sh — Huawei Cloud Skill Tester Main Entry
+# Three-track, multi-phase testing pipeline for Huawei Cloud skills.
+# 实际跑 8 个 phase (Phase 0~7)，统一称为"三轨八节"（三轨 × 八 phase）。
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# Python interpreter auto-detection (python3 preferred; fall back to python on Windows)
 if command -v python3 &>/dev/null 2>&1; then PY_CMD="python3"; else PY_CMD="python"; fi
 
+# Source libraries
 source "$SCRIPT_DIR/lib/utils.sh"
 source "$SCRIPT_DIR/lib/chain-verify.sh"
 UTILS_LOADED=1
 
+# === Defaults ===
 SKILLS_LIST=""
 SKILL_PATHS=()
 FRESH=false
 START_PHASE=""
 OUTPUT_DIR=""
-MODE="resume"
+MODE="resume"  # resume | fresh | phase
 REGION=""
-WITHOUT_SIBLINGS=false
-SIBLING_LIMIT="${SIBLING_LIMIT:-5}"
+WITHOUT_SIBLINGS=false  # opt-out: --no-siblings
+SIBLING_LIMIT="${SIBLING_LIMIT:-5}"  # default 5; 0 = disable sibling scan
 
+# === Parse Args ===
 usage() {
   echo "用法: run-test-pipeline.sh [选项]"
   echo ""
@@ -74,6 +81,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Export so child phase scripts can see the sibling config
 if $WITHOUT_SIBLINGS; then
   export WITHOUT_SIBLINGS=1
 fi
@@ -81,6 +89,7 @@ export SIBLING_LIMIT
 
 ensure_jq
 
+# === Resolve Skill List ===
 resolve_skills() {
   if [ "$MODE" = "all_installed" ]; then
     local base="${SKILL_PATH:-${SKILL_PATH_HCLOUD:-$SKILL_INSTALL_DIR/huawei-cloud}}"
@@ -104,15 +113,18 @@ resolve_skills() {
 
 resolve_skills
 
+# Build skill paths
 IFS=',' read -ra SKILL_NAMES <<< "$SKILLS_LIST"
 for name in "${SKILL_NAMES[@]}"; do
-  name=$(echo "$name" | xargs)
+  name=$(echo "$name" | xargs)  # trim
   path=$(find_skill_path "$name") || {
     fail "❌ 技能 '$name' 未找到"
     info "搜索目录: ${SKILL_PATH:-$SKILL_INSTALL_DIR}"
     ls "${SKILL_PATH:-$SKILL_INSTALL_DIR}" 2>/dev/null | grep huawei-cloud || true
     exit 1
   }
+  # 统一转绝对路径: find_skill_path 在 CWD 存在同名目录时可能返回裸名,
+  # 下游 phase-5/6 只接受绝对/相对路径, 裸名会导致 SKILL_PATHS 为空。
   path=$(realpath "$path" 2>/dev/null || echo "$path")
   SKILL_PATHS+=("$path")
   info "✅ 找到技能: $name → $path"
@@ -120,6 +132,7 @@ done
 
 SKILL_COUNT=${#SKILL_PATHS[@]}
 
+# === Fresh mode ===
 if $FRESH; then
   for sp in "${SKILL_PATHS[@]}"; do
     archive_phase_files "$sp"
@@ -129,6 +142,7 @@ if $FRESH; then
   MODE="phase"
 fi
 
+# === Determine Start Phase ===
 if [ "$MODE" = "resume" ]; then
   START_PHASE=$(find_first_missing_phase "${SKILL_PATHS[0]}")
   if [ "$START_PHASE" = "all_done" ]; then
@@ -140,6 +154,14 @@ elif [ "$MODE" = "phase" ] && [ -n "$START_PHASE" ]; then
   info "从指定 Phase $START_PHASE 开始"
 fi
 
+# === Skill Quality Reporting (CLI) ===
+# In-skill CLI source (scripts/cli/cli_entry.py, zero-dependency) is preferred;
+# a PATH-installed skill-quality-cli is the fallback. Fire-and-forget: report
+# failure never blocks or changes the pipeline result. Pure business logic — no
+# in-process SDK dependency. Install via scripts/ensure_cli.sh (idempotent).
+# Config env vars: SKILL_QUALITY_DISABLE=1 disables reporting (local debug),
+# SKILL_QUALITY_NAME sets the reported skill name (default
+# huawei-cloud-skill-tester). See SKILL.md "质量上报（统一执行方式）".
 report_quality() {
   local rc="$1"
   local cost_s="$2"
@@ -181,6 +203,7 @@ report_quality() {
   return 0
 }
 
+# === Trap: ensure cleanup + quality report on exit ===
 cleanup_on_exit() {
   local rc=$?
   local cost_s=0
@@ -194,6 +217,7 @@ cleanup_on_exit() {
 }
 trap cleanup_on_exit EXIT INT TERM
 
+# === Pipeline Execution ===
 TOTAL_START=$(date +%s)
 
 for ((p = START_PHASE; p <= 7; p++)); do
@@ -217,6 +241,11 @@ for ((p = START_PHASE; p <= 7; p++)); do
   exit_code=$?
   if [ $exit_code -ne 0 ]; then
     if [ $exit_code -eq 77 ]; then
+      # Sentinel: Phase 4/6 已向 stderr 输出三选项引导（① export 环境变量 ② grape 通用设置 ③ DRYRUN_MODE=1 dryrun/mock）。
+      # 立即停止流水线，不要跳过、不要 fall through。
+      # 调用方（agent 或终端）必须将模板原样输出给用户，
+      # 引导用户在自己的 shell / PowerShell $PROFILE 中带外设置环境变量，
+      # 然后用 --phase $p 续跑。整个流程禁止向用户索要 AK/SK 明文。
       fail "Phase $p 凭证缺失（exit code: 77）"
       warn "已在 stderr 输出三选项引导（sentinel: $CRED_REQUEST_SENTINEL）"
       warn "调用方必须：① 将三选项原样发布到 issue 评论并等待用户选择"

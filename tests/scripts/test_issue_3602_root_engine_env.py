@@ -159,7 +159,7 @@ def test_sandbox_keep_disabled_platforms_preserves_old_value(tmp_path):
         r"fi\n", text)
     assert snap, "install-worker.sh should contain the _PREV_DISABLED_PLATFORMS snapshot block"
     reappend_idx = text.index("'GRAPESANDBOX_DISABLED_PLATFORMS=%s")
-    r1_start = text.rindex('if [ -n "${_PREV_DISABLED_PLATFORMS:-}" ]', 0, reappend_idx)
+    r1_start = text.rindex("# R1", 0, reappend_idx)
     r1_end = text.index("fi\n", reappend_idx) + 3
     r1_block = text[r1_start:r1_end]
 
