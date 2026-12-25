@@ -50,6 +50,16 @@ const { pathToFileURL } = require('url');
     assert.strictEqual(rows[0].bundle_code, 'custom-a');
   });
 
+  check('个人空间 owner 主角色映射 personal-owner 且不作为附加角色', () => {
+    const bindings = [
+      { subject_ref: 'grape:1', bundle_code: 'personal-owner', scope_ref: 'org:p1', status: 'active' },
+      { subject_ref: 'grape:1', bundle_code: 'custom-a', scope_ref: 'org:p1', status: 'active' },
+    ];
+    const rows = mod.memberAdditionalGrants({ user_id: '1', role: 'owner' }, bindings, true);
+    assert.deepStrictEqual(rows.map((r) => r.bundle_code), ['custom-a']);
+    assert.strictEqual(mod.memberOrgConflicts({ user_id: '1', role: 'owner' }, bindings, true).length, 0);
+  });
+
   check('key admin 使用 key-bindings 携带的能力且不需要跨组织批量查询', () => {
     const src = fs.readFileSync(
       path.resolve(__dirname, '../../src/api/frontend/app/src/views/permissions/useKeyAdmin.js'),

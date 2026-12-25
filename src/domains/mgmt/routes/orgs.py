@@ -15,11 +15,16 @@ from fastapi import APIRouter, Depends, HTTPException
 from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 from pydantic import BaseModel, Field  # Field：#2423 M2b 移植
 
-from src.api.deps import get_user_token_for, require_no_session_token, require_org_admin
+from src.api.deps import (
+    get_user_token_for,
+    require_no_session_token,
+    require_no_session_token_or_admin,
+    require_org_admin,
+)
 from src.domains.mgmt.user.org_db import (
     create_org, get_org, get_org_by_slug, list_user_orgs, update_org, delete_org,
     get_org_members, add_org_member, update_member_role, transfer_owner_atomic, remove_org_member,
-    claim_org_provision_retry, get_member_role, is_org_member,
+    restore_personal_owner, claim_org_provision_retry, get_member_role, is_org_member,
     update_org_provision_fields,
 )
 from src.domains.mgmt.org_provision import (
@@ -426,6 +431,96 @@ def get_organization(org_id: str, user: dict = Depends(require_no_session_token)
     }
 
 
+def _is_platform_admin_user(user: dict) -> bool:
+    return (str(user.get("token_type") or "") == "admin"
+            or bool(user.get("is_platform_admin")))
+
+
+def _authorize_personal_owner_access(user: dict, owner_id: str) -> None:
+    if _is_platform_admin_user(user):
+        return
+    uid = str(user.get("id") or "")
+    if uid and owner_id and uid == str(owner_id):
+        return
+    raise HTTPException(status_code=403, detail={
+        "code": 403,
+        "error_code": "PERMISSION_DENIED",
+        "message": "Only the personal space owner or a platform administrator can access this",
+    })
+
+
+def _personal_owner_binding_active(org_id: str, owner_id: str) -> bool:
+    if not org_id or not owner_id:
+        return False
+    from src.api import authz_local
+
+    rows = authz_local.list_bindings(scope_ref=f"org:{org_id}", subject_ref=f"grape:{owner_id}")
+    return any(
+        str(r.get("bundle_code") or "") == "personal-owner"
+        and str(r.get("status") or "") == "active"
+        for r in rows
+    )
+
+
+def _personal_owner_status(org: dict) -> dict:
+    org_id = str(org.get("id") or "")
+    owner_id = str(org.get("owner_id") or "")
+    has_owner_role = bool(owner_id and get_member_role(owner_id, org_id) == "owner")
+    has_binding = _personal_owner_binding_active(org_id, owner_id)
+    return {
+        "org_id": org_id,
+        "is_personal": bool(org.get("is_personal")),
+        "owner_id": owner_id,
+        "has_owner_role": has_owner_role,
+        "has_personal_owner_binding": has_binding,
+        "needs_restore": not (has_owner_role and has_binding),
+    }
+
+
+@router.get("/{org_id}/personal-owner", operation_id="orgs_personal_owner_get",
+            summary="Get personal space owner status")
+def get_personal_owner_status(org_id: str, user: dict = Depends(require_no_session_token_or_admin)):
+    org = get_org(org_id)
+    if not org:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "Organization not found"})
+    if not org.get("is_personal"):
+        raise _error(400, "ORG_NOT_PERSONAL", "Only personal spaces have a personal owner")
+    owner_id = str(org.get("owner_id") or "")
+    _authorize_personal_owner_access(user, owner_id)
+    status = _personal_owner_status(org)
+    status["can_restore"] = bool(owner_id and status["needs_restore"])
+    return status
+
+
+@router.post("/{org_id}/personal-owner/restore", operation_id="orgs_personal_owner_restore",
+             summary="Restore personal space owner")
+@audited
+def restore_personal_owner_endpoint(org_id: str, user: dict = Depends(require_no_session_token_or_admin)):
+    org = get_org(org_id)
+    if not org:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "Organization not found"})
+    if not org.get("is_personal"):
+        raise _error(400, "ORG_NOT_PERSONAL", "Only personal spaces have a personal owner")
+    owner_id = str(org.get("owner_id") or "")
+    _authorize_personal_owner_access(user, owner_id)
+    if not owner_id:
+        raise _error(400, "PERSONAL_OWNER_MISSING", "Personal space owner is not configured")
+    before = _personal_owner_status(org)
+    restore_personal_owner(org_id, owner_id)
+    after = _personal_owner_status(org)
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=owner_id, operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "restore_personal_owner",
+                          "operator_id": str(user.get("id") or ""),
+                          "restored": bool(before["needs_restore"])})
+    except Exception as exc:  # noqa: BLE001
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org personal owner restore audit failed: {exc}")
+    return {"ok": True, "restored": bool(before["needs_restore"]), **after,
+            "can_restore": bool(after["needs_restore"])}
+
+
 @router.get("/{org_id}/provision", operation_id="orgs_provision_get",
             summary="Get organization provisioning status")
 def get_org_provision(org_id: str, user: dict = Depends(require_no_session_token)):
@@ -684,7 +779,8 @@ def _grant_additional_roles(org_id: str, user_id: str, codes: list[str], granted
     except Exception:
         for code in granted:
             try:
-                facade.revoke(subject=ref, bundle=code, scope=f"org:{org_id}", org_id=org_id)
+                facade.revoke(subject=ref, bundle=code, scope=f"org:{org_id}", org_id=org_id,
+                              **facade.operator_identity(granted_by, "rollback:org_invite"))
             except Exception:  # noqa: BLE001 - 回滚尽力而为
                 pass
         raise
@@ -756,7 +852,14 @@ def update_member(org_id: str, user_id: str, body: UpdateMemberBody,
     if role != "owner":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "Only the owner can change member roles"})
     new_role = _validate_main_member_role(body.role)
-    ok = update_member_role(org_id, user_id, new_role)
+    if get_member_role(user_id, org_id) == "owner":
+        raise _error(400, "OWNER_ROLE_IMMUTABLE", "Organization owner role cannot be changed; transfer ownership instead")
+    try:
+        ok = update_member_role(org_id, user_id, new_role)
+    except ValueError as exc:
+        if str(exc) == "OWNER_ROLE_IMMUTABLE":
+            raise _error(400, "OWNER_ROLE_IMMUTABLE", "Organization owner role cannot be changed; transfer ownership instead")
+        raise
     if not ok:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Member not found"})
     try:
@@ -780,6 +883,9 @@ def transfer_owner(org_id: str, body: TransferOwnerBody,
             "code": 403, "error_code": "PERMISSION_DENIED",
             "message": "Only the current owner can transfer ownership",
         })
+    from src.domains.mgmt.user.org_db import is_org_personal as _is_p
+    if _is_p(org_id):
+        raise _error(400, "PERSONAL_OWNER_PROTECTED", "Personal space ownership cannot be transferred")
     target = str(body.user_id or "").strip()
     if not target or target == str(user["id"]):
         raise HTTPException(status_code=400, detail={
@@ -825,6 +931,10 @@ def remove_member(org_id: str, user_id: str, user: dict = Depends(require_no_ses
     # Issue #381/#395: 同因越权修复——路径 org_id 绑定鉴权
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)
+    if get_member_role(user_id, org_id) == "owner":
+        from src.domains.mgmt.user.org_db import is_org_personal as _is_p
+        if _is_p(org_id):
+            raise _error(400, "PERSONAL_OWNER_PROTECTED", "Personal space owner cannot be removed")
     ok = remove_org_member(org_id, user_id)
     if not ok:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Member not found or owner cannot be removed"})
@@ -845,6 +955,9 @@ def leave_org(org_id: str, user: dict = Depends(require_no_session_token)):
     if not role:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Not a member of this organization"})
     if role == "owner":
+        from src.domains.mgmt.user.org_db import is_org_personal as _is_p
+        if _is_p(org_id):
+            raise _error(400, "PERSONAL_OWNER_PROTECTED", "Personal space owner cannot leave the organization")
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Owner cannot leave the organization; transfer ownership first"})
     ok = remove_org_member(org_id, user["id"])
     if ok:

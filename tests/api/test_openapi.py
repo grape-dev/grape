@@ -379,6 +379,8 @@ EXPECTED_PUBLIC = {
     "orgs_delete": ("delete", "/api/orgs/{org_id}"),
     "orgs_detail": ("get", "/api/orgs/{org_id}"),
     "orgs_leave": ("post", "/api/orgs/{org_id}/leave"),
+    "orgs_personal_owner_get": ("get", "/api/orgs/{org_id}/personal-owner"),
+    "orgs_personal_owner_restore": ("post", "/api/orgs/{org_id}/personal-owner/restore"),
     "orgs_list": ("get", "/api/orgs"),
     "orgs_members_add": ("post", "/api/orgs/{org_id}/members"),
     "orgs_members_list": ("get", "/api/orgs/{org_id}/members"),
@@ -431,6 +433,7 @@ EXPECTED_PUBLIC = {
     "repos_repair_host": ("post", "/api/repos/{owner}/{repo}/repair-host"),
     # Issue #3759：孤儿仓库卡的 VCS 熔断运维入口（清除 vcs_missing 台账）
     "repos_vcs_health_reset": ("post", "/api/repos/{owner}/{repo}/vcs-health/reset"),
+    "repos_vcs_role_refresh": ("post", "/api/repos/{owner}/{repo}/vcs-role/refresh"),
     "repos_scene_recommend_config_get": ("get", "/api/repos/{owner}/{repo}/scene-recommend-config"),
     "repos_scene_recommend_config_set": ("put", "/api/repos/{owner}/{repo}/scene-recommend-config"),
     "repos_sync": ("post", "/api/repos/sync"),

@@ -21,6 +21,10 @@
         <div class="cd" v-if="isPersonal">
           <div class="cd-h"><h2>{{ t('personal_space_title') }}</h2></div>
           <p class="tx t2">{{ t('personal_space_owner_hint') }}</p>
+          <div v-if="personalOwner && personalOwner.needs_restore" class="perm-restore">
+            <p class="tx t2">{{ t('personal_owner_missing_hint') }}</p>
+            <button class="bt bt-p" :disabled="restoringOwner" @click="restorePersonalOwner">{{ t('restore_personal_owner') }}</button>
+          </div>
           <div v-if="repos.length" class="perm-caps">
             <span v-for="repo in repos" :key="repo" class="perm-chip">{{ repo }}</span>
           </div>
@@ -90,6 +94,7 @@
         <div class="cd" v-if="isPersonal || (canRead && (!canRole || orgSub === 'members'))">
           <div class="cd-h"><h2>{{ t('member_management') }}</h2></div>
           <p class="tx t2">{{ orgDesc }}</p>
+          <p v-if="isPersonal" class="tx t2">{{ t('personal_space_readonly_hint') }}</p>
           <div class="cd">
             <div class="cd-h"><h2>{{ t('member_list') }}</h2></div>
             <table class="tbl">
@@ -102,19 +107,19 @@
                     <span v-if="memberOrgConflicts(m).length" class="perm-chip perm-warn">{{ t('role_conflict') }}</span>
                     <span v-for="b in memberOrgExtras(m)" :key="b.scope_ref + b.bundle_code" class="perm-chip">
                       {{ b.bundle_code }}
-                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">{{ t('remove') }}</a>
+                      <a v-if="canMember && !isPersonal" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">{{ t('remove') }}</a>
                     </span>
                   </td>
                   <td>
                     <span v-for="b in memberRepoGrants(m)" :key="b.scope_ref + b.bundle_code" class="perm-chip">
                       {{ b.bundle_code }}<small class="perm-scope"> · {{ scopeRepo(b.scope_ref) }}</small>
-                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">{{ t('remove') }}</a>
+                      <a v-if="canMember && !isPersonal" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">{{ t('remove') }}</a>
                     </span>
                     <span v-if="!memberRepoGrants(m).length" class="tx t2">{{ t('none') }}</span>
                   </td>
                   <td>
-                    <button v-if="canMember" class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">{{ t('clear_additional_roles') }}</button>
-                    <button v-if="canChangeRole && m.role !== 'owner'" class="bt bt-s bt-o" @click="changeMemberRole(m)">
+                    <button v-if="canMember && !isPersonal" class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">{{ t('clear_additional_roles') }}</button>
+                    <button v-if="canChangeRole && !isPersonal && m.role !== 'owner'" class="bt bt-s bt-o" @click="changeMemberRole(m)">
                       {{ m.role === 'admin' ? t('set_as_member') : t('set_as_admin') }}
                     </button>
                   </td>
@@ -409,9 +414,11 @@ function scopeLabel(scope) {
 }
 const preselectKey = ref('')
 const preselectMember = ref('')
+const personalOwner = ref(null)
+const restoringOwner = ref(false)
 const scopeRepo = _scopeRepo
 const { grouped, scopeOf: _fallbackScopeOf, roleName, memberOrgExtras, memberOrgConflicts, memberRepoGrants } =
-  createPermissionHelpers({ t, bindings, orgId, categoryLabel })
+  createPermissionHelpers({ t, bindings, orgId, categoryLabel, isPersonal })
 const scopeOf = (kind, repo) => (
   (kind === 'repo' && repo && repoScopeMap.value[repo]) || _fallbackScopeOf(kind, repo)
 )
@@ -570,13 +577,38 @@ const {
   onVerifyKindChange, selectAllRoleCaps, previewRole, saveRole, removeRole, showRole, editRole,
   copyRole, previewGrant, grantSelected, changeMemberRole, removeMemberGrants, verifyOrg, revoke, verify,
 } = useRoleAdmin({
-  API, G, orgId, caps, roles, bindings, members, repos, loadOrg, scopeOf,
-  memberAdditionalGrants: _memberAdditionalGrants, reasonText, t, call, error,
+  API, G, orgId, caps, roles, bindings, members, repos, loadOrg, scopeOf, isPersonal,
+  memberAdditionalGrants: (m, b) => _memberAdditionalGrants(m, b, isPersonal.value),
+  reasonText, t, call, error,
 })
+async function loadPersonalOwnerState() {
+  if (!isPersonal.value || !orgId.value) {
+    personalOwner.value = null
+    return
+  }
+  try {
+    personalOwner.value = await API.get('/orgs/' + encodeURIComponent(orgId.value) + '/personal-owner')
+  } catch (e) {
+    personalOwner.value = null
+  }
+}
+async function restorePersonalOwner() {
+  if (restoringOwner.value) return
+  restoringOwner.value = true
+  error.value = ''
+  try {
+    await call('POST', '/orgs/' + encodeURIComponent(orgId.value) + '/personal-owner/restore', {})
+    if (G.app && typeof G.app.showToast === 'function') G.app.showToast(t('personal_owner_restored'))
+    await refreshAccess()
+  } catch (e) { /* error already set */ } finally {
+    restoringOwner.value = false
+  }
+}
 async function refreshAccess() {
   error.value = ''
   await loadAccess()
   accessChecked.value = true
+  await loadPersonalOwnerState()
   if (!canRead.value) {
     members.value = []
     roles.value = []
@@ -612,6 +644,7 @@ watch(orgId, () => { refreshAccess().catch(() => {}) })
 .stabs a.ac { flex: 0 0 auto; }
 .ac__back { margin-left: auto; font-size: 12px; padding: 4px 12px; }
 .perm-err { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; background: var(--c-danger-soft); color: var(--c-danger); font-size: 12px; }
+.perm-restore { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0; padding: 10px 12px; border: 1px solid var(--c-danger); border-radius: 10px; background: var(--c-danger-soft); }
 .perm-caps { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 2px 16px; max-height: 320px; overflow: auto; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); }
 .perm-cap { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; padding: 5px 2px; color: var(--t); }
 .perm-cap small { display: block; color: var(--t2); font-size: 11px; }

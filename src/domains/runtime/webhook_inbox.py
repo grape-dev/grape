@@ -680,15 +680,35 @@ def _consume_one(item: dict, owner: str, *, pipeline=None) -> dict:
     if not is_still_hosted(repo_key):
         log.info(f"webhook inbox skip unhosted id={item['id']} repo={repo_key}")
         return finish_claim(item["id"], owner, ok=True, error="unhosted: skipped")
-    if pipeline is None:
-        from src.domains.runtime.pipeline.event_pipeline import run_pipeline
-        pipeline = run_pipeline
     headers = {}
     try:
         headers = json.loads(item.get("headers") or "{}")
     except Exception:
         headers = {}
     body = (item.get("payload") or "").encode("utf-8")
+    try:
+        _payload = json.loads(body)
+    except Exception:
+        _payload = {}
+    try:
+        from src.domains.authz.vcs_role_sync import (
+            handle_member_event, parse_member_event,
+        )
+        _provider = str(item.get("provider") or repo_key.split(":", 1)[0] or "")
+        _event_header = str(item.get("event_header") or "")
+        _member = parse_member_event(_provider, repo_key, _event_header, _payload)
+        if _member is not None:
+            result = handle_member_event(_provider, repo_key, _event_header, _payload)
+            log.info(f"webhook inbox member event handled id={item['id']} "
+                     f"repo={repo_key} action={_member.get('action')} "
+                     f"enqueued={result.get('enqueued')} reason={result.get('reason', '')}")
+            return finish_claim(item["id"], owner, ok=True)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"webhook inbox member event failed id={item['id']}: {e}")
+        return finish_claim(item["id"], owner, ok=False, error=str(e))
+    if pipeline is None:
+        from src.domains.runtime.pipeline.event_pipeline import run_pipeline
+        pipeline = run_pipeline
     account = repo_key.split(":", 1)[-1]
     try:
         _launch_pipeline(pipeline, body, headers, account, repo_key)

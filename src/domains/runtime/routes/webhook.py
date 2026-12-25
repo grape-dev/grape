@@ -481,8 +481,15 @@ def _handle_repo_renamed(payload: dict, provider: str) -> dict:
     old_repo_key = f"{prov}:{old_full}"
     result = {"status": "repo_renamed", "repo_key": f"{prov}:{new_full}",
               "old_repo_key": old_repo_key, "new_full_name": new_full}
+    old_scope = ""
     try:
+        from src.domains.authz.vcs_role_sync import repo_scope_for
         from src.kernel.repo_key import to_repo_key
+
+        old_scope = repo_scope_for(to_repo_key(old_repo_key))
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"Webhook repo-renamed: resolve old scope failed {old_repo_key}: {e}")
+    try:
         from src.kernel.repo_migrate import migrate_repo_key
 
         stats = migrate_repo_key(to_repo_key(old_repo_key), new_owner, new_repo,
@@ -493,6 +500,22 @@ def _handle_repo_renamed(payload: dict, provider: str) -> dict:
                     f"{prov}:{new_full} failed: {e}")
         result.update({"status": "rename_refresh_failed", "message": str(e)[:200]})
         return result
+
+    new_repo_key = f"{prov}:{new_full}"
+    try:
+        from src.domains.authz.vcs_role_sync import (
+            enqueue_repo_users, migrate_repo_authz, repo_scope_for,
+        )
+        from src.kernel.repo_key import to_repo_key
+
+        new_scope = repo_scope_for(to_repo_key(new_repo_key))
+        if old_scope and new_scope and old_scope != new_scope:
+            result["authz_migrated"] = migrate_repo_authz(
+                old_repo_key, new_repo_key, old_scope=old_scope, new_scope=new_scope)
+        enqueue_repo_users(new_repo_key, trigger="org-rename")
+    except Exception as e:  # noqa: BLE001 - 权限同步不得阻断改名业务
+        log.warning(f"Webhook repo-renamed: authz sync failed {old_repo_key} -> "
+                    f"{new_repo_key}: {e}")
 
     repo_rename.remember_rename(prov, repo_id, old_full, new_full, source="webhook")
     log.info(f"Webhook repo-renamed: {old_repo_key} -> {prov}:{new_full} refreshed "
@@ -3068,6 +3091,29 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
 
     log.info(f"Webhook: token OK, repo={repo}, event={event_header}")
 
+    _repo_key = f"gitcode:{repo}"
+    try:
+        from src.domains.authz.vcs_role_sync import parse_member_event
+        _member = parse_member_event("gitcode", _repo_key, event_header, payload)
+    except Exception as _me:
+        log.warning(f"Webhook member parse failed repo={repo}: {_me}")
+        _member = None
+    if _member is not None:
+        try:
+            _enq = persist_webhook_event(_repo_key, "gitcode", event_header,
+                                         body, dict(request.headers))
+        except Exception as _e:
+            log.warning(f"Webhook member enqueue failed repo={repo}: {_e}")
+            return _webhook_5xx_response(
+                request, body, _e,
+                {"message": "event store failed, retry webhook"}, reason="enqueue_failed")
+        log.info(f"Webhook member event persisted: repo={repo} event={event_header} "
+                 f"action={_member.get('action')} inbox={_enq.get('id')}")
+        return {"status": "ok", "seq": 0, "inbox_id": _enq.get("id"),
+                "duplicate": bool(_enq.get("duplicate")),
+                "event_type": event_header, "action": _member.get("action", ""),
+                "member_sync": True, "message": "member event persisted"}
+
     if _is_repo_delete_event(event_header, payload):
         result = _handle_repo_deleted(repo, "gitcode", f"event={event_header}")
         if result.get("status") == "repo_deleted":
@@ -3201,6 +3247,28 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
             return JSONResponse(status_code=403, content={"code": 403, "message": "invalid token"})
 
     log.info(f"GitHub Webhook: verified, repo={repo}, event={event_header}")
+
+    _gh_repo_key = f"github:{repo}"
+    try:
+        from src.domains.authz.vcs_role_sync import parse_member_event
+        _member = parse_member_event("github", _gh_repo_key, event_header, payload)
+    except Exception as _me:
+        log.warning(f"GitHub Webhook member parse failed repo={repo}: {_me}")
+        _member = None
+    if _member is not None:
+        try:
+            _enq = persist_webhook_event(_gh_repo_key, "github", event_header,
+                                         body, dict(headers))
+        except Exception as _e:
+            log.warning(f"GitHub Webhook member enqueue failed repo={repo}: {_e}")
+            return JSONResponse(status_code=500, content={
+                "code": 500, "message": "event store failed, retry webhook"})
+        log.info(f"GitHub Webhook member event persisted: repo={repo} event={event_header} "
+                 f"action={_member.get('action')} inbox={_enq.get('id')}")
+        return {"status": "ok", "seq": 0, "inbox_id": _enq.get("id"),
+                "duplicate": bool(_enq.get("duplicate")),
+                "event_type": event_header, "action": _member.get("action", ""),
+                "member_sync": True, "message": "member event persisted"}
 
     try:
         _gh_payload = json.loads(body)

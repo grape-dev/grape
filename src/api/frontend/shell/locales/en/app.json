@@ -857,7 +857,10 @@
     "source_link_org": "Org link (legacy)",
     "source_personal": "Personal default",
     "source_system": "System",
-    "source_manual": "Manual grant"
+    "source_manual": "Manual grant",
+    "personal_owner_missing_hint": "The personal space owner permission is missing and can be restored here.",
+    "restore_personal_owner": "Restore owner permissions",
+    "personal_owner_restored": "Personal space owner permissions restored"
   },
   "error": {
     "TOKEN_EXPIRED": "Your token has expired or been revoked. Please re-bind your token in Settings.",

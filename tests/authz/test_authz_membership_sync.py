@@ -65,3 +65,39 @@ def test_purge_org_writes_registered_audit_event(tmp_path, monkeypatch):
         "detail": {"org_id": "org-9", "scope": "org:org-9",
                    "revoked_bindings": 2, "operator_id": "u-admin"},
     })]
+
+
+def test_membership_sync_revoke_records_system_operator(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRAPE_AUTHZ_DB", str(tmp_path / "authz.sqlite"))
+    from src.domains.authz import db, membership_sync, service
+    from src.domains.mgmt.audit import bridge
+
+    class _Writer:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    writer = _Writer()
+    monkeypatch.setenv("GRAPE_AUDIT_ENABLED", "1")
+    monkeypatch.setattr(bridge, "_STORE", writer)
+    db.reset()
+    db.init()
+    service.seed_min()
+    try:
+        membership_sync.sync_member("org-1", "u-2", "admin")
+        writer.events.clear()
+        membership_sync.sync_member("org-1", "u-2", "member")
+        membership_sync.remove_member("org-1", "u-2")
+    finally:
+        db.reset()
+
+    revokes = [e for e in writer.events if e.event_type == "authz_revoke"]
+    assert len(revokes) == 2
+    for event in revokes:
+        assert event.actor.id == "system"
+        assert event.actor.type == "system"
+        assert event.detail["operator_id"] == "system"
+        assert event.detail["operator_type"] == "system"
+        assert event.detail["operator_source"] == "system:membership_sync"

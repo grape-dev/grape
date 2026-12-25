@@ -403,6 +403,11 @@ async def start_mgmt_tasks(app) -> dict:
         h["webhook_rotation_started"] = bool(start_webhook_rotation_scheduler())
     except Exception as e:
         log.warning(f"Webhook rotation scheduler start failed: {e}")
+    try:
+        from src.domains.authz.vcs_role_sync import start_vcs_role_sync_scheduler
+        h["vcs_role_sync_started"] = bool(start_vcs_role_sync_scheduler())
+    except Exception as e:
+        log.warning(f"VCS role sync scheduler start failed: {e}")
 
     # 知识库 obs_key/file_path 归一化迁移（异步，不阻塞启动）
     try:
@@ -783,6 +788,11 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
         await stop_webhook_rotation_scheduler()
     except Exception as _rs:
         log.warning(f"Webhook rotation scheduler stop failed: {_rs}")
+    try:
+        from src.domains.authz.vcs_role_sync import stop_vcs_role_sync_scheduler
+        await stop_vcs_role_sync_scheduler()
+    except Exception as _vs:
+        log.warning(f"VCS role sync scheduler stop failed: {_vs}")
 
     _h5 = h.get("http_5xx_report_task")
     if _h5:

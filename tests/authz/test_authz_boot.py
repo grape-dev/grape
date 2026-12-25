@@ -10,6 +10,7 @@ EXPECTED_TABLES = {
     "grape_t_auth_binding",
     "grape_t_auth_meta",
     "grape_t_auth_decision_log",
+    "grape_t_auth_vcs_snapshot",
 }
 
 

@@ -362,6 +362,15 @@ def update_member_role(org_id: str, user_id: str, role: str) -> bool:
     with db_lock:
         c = db.cursor()
         c.execute(
+            "SELECT role FROM org_member WHERE org_id=? AND user_id=?",
+            (org_id, user_id)
+        )
+        row = c.fetchone()
+        if not row:
+            return False
+        if str(row[0] or "") == "owner":
+            raise ValueError("OWNER_ROLE_IMMUTABLE")
+        c.execute(
             "UPDATE org_member SET role=? WHERE org_id=? AND user_id=?",
             (role, org_id, user_id)
         )
@@ -372,6 +381,35 @@ def update_member_role(org_id: str, user_id: str, role: str) -> bool:
             if _sync:
                 _sync.sync_member(org_id, user_id, role)
         return ok
+
+
+def restore_personal_owner(org_id: str, owner_id: str) -> bool:
+    """幂等恢复个人空间 owner 的成员角色并收敛 personal-owner 绑定。"""
+    if not org_id or not owner_id:
+        return False
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT role FROM org_member WHERE org_id=? AND user_id=?",
+            (org_id, owner_id)
+        )
+        row = c.fetchone()
+        if row:
+            if str(row[0] or "") != "owner":
+                c.execute(
+                    "UPDATE org_member SET role='owner' WHERE org_id=? AND user_id=?",
+                    (org_id, owner_id)
+                )
+        else:
+            c.execute(
+                "INSERT OR IGNORE INTO org_member (org_id, user_id, role) VALUES (?, ?, 'owner')",
+                (org_id, owner_id)
+            )
+        db.commit()
+    sync = _authz_sync()
+    if sync:
+        sync.sync_owner(org_id, owner_id)
+    return True
 
 
 def transfer_owner_atomic(org_id: str, current_owner_id: str, target_user_id: str) -> str:

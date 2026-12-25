@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 518,
-  "min_endpoint_count": 466,
+  "endpoint_count": 521,
+  "min_endpoint_count": 468,
   "groups": [
     "a2a",
     "agents",
@@ -43,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "re-align openapi artifact footers with dev-ch base for #7889",
-  "source_commit": "db90510d41"
+  "change_reason": "merge dev-ch into fix/issue-7889-devch: align openapi artifacts to dev-ch source 83b5bba348 (#7889)",
+  "source_commit": "83b5bba348"
 }

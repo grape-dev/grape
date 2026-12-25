@@ -101,16 +101,22 @@ def converge_role(ref: str, org_id: str, bundle: str) -> dict:
     sub = _subject(ref)
     if not sub:
         return {"granted": False, "revoked": [], "protected": False}
+    current = _active_codes(sub["id"], scope)
+    if (bundle != "personal-owner"
+            and any(code in ("personal-owner", "org-owner") for code in current)
+            and _owner_bundle(org_id) == "personal-owner"):
+        return {"granted": False, "revoked": [], "protected": True}
     granted = False
     revoked: list[str] = []
     protected = False
-    for op, code in plan_converge(_active_codes(sub["id"], scope), bundle):
+    for op, code in plan_converge(current, bundle):
         if op == "grant":
             service.grant(ref, code, scope, granted_by="system")
             granted = True
             continue
         try:
-            service.revoke(ref, code, scope)
+            service.revoke(ref, code, scope, operator_id="system", operator_type="system",
+                           operator_source="system:membership_sync")
             revoked.append(code)
         except ValueError as exc:  # 最后 owner 不该被历史漂移绑定的清理带走
             if str(exc) != "LAST_OWNER_PROTECTED":
@@ -152,7 +158,8 @@ def remove_member(org_id: str, user_id: str) -> None:
             return
         for code in _ORG_BUNDLES:
             try:
-                service.revoke(ref, code, scope)
+                service.revoke(ref, code, scope, operator_id="system", operator_type="system",
+                               operator_source="system:membership_sync")
             except Exception as exc:  # noqa: BLE001
                 log.warning(f"authz remove_member revoke {code} org={org_id} user={user_id}: {exc}")
     except Exception as exc:  # noqa: BLE001

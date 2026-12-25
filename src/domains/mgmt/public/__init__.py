@@ -737,6 +737,13 @@ def repo_pr_url(repo_key: str, pr_number) -> str:
     return _impl(repo_key, pr_number)
 
 
+def repo_url(repo_key: str) -> str:
+    """平台卡驱动的仓库根浏览器地址（跨域只读口）。"""
+    from src.domains.mgmt.repo_web_urls import repo_url as _impl
+
+    return _impl(repo_key)
+
+
 def repo_issue_url(repo_key: str, issue_number) -> str:
     """平台卡驱动的 Issue 浏览器地址（runtime 收口评论跨域只读口）。"""
     from src.domains.mgmt.repo_web_urls import issue_url as _impl
@@ -2403,7 +2410,7 @@ _ANY_QUERIES: dict[str, str] = {
     # 原语，不再各自用 ORM 直连自己的库（拆库后那是另一份空/陈旧副本）。
     # 凭据列（bot_token_enc / client_*_enc）一律不出域。
     "repo_platform_cards": (
-        "SELECT provider, name, dialect, host, api_base, api_auth, webhook_path, event_header, "
+        "SELECT provider, name, dialect, host, scheme, pr_web_path, api_base, api_auth, webhook_path, event_header, "
         "webhook_verify, webhook_dialect, pr_head_filter, clone_auth, issue_write_form, "
         "branch_create_form, create_repo_options, issue_search, git_tree_family, "
         "pr_comment_endpoint, "
@@ -2414,7 +2421,7 @@ _ANY_QUERIES: dict[str, str] = {
         "webhook_redact_keys, webhook_object_family_paths "
         "FROM grape_t_repo_platforms WHERE enabled=1 ORDER BY provider"),
     "repo_platform_cards_all": (
-        "SELECT provider, name, dialect, host, api_base, api_auth, webhook_path, event_header, "
+        "SELECT provider, name, dialect, host, scheme, pr_web_path, api_base, api_auth, webhook_path, event_header, "
         "webhook_verify, webhook_dialect, pr_head_filter, clone_auth, issue_write_form, "
         "branch_create_form, create_repo_options, issue_search, git_tree_family, "
         "pr_comment_endpoint, "
@@ -2521,6 +2528,27 @@ _ANY_QUERIES: dict[str, str] = {
     "user_repo_keys_by_username": (
         "SELECT ur.repo_key FROM user_repos ur JOIN grape_accounts ua ON ua.id = ur.user_id "
         "WHERE LOWER(ua.username)=LOWER(?) AND ur.is_join = 1"),
+    # VCS 角色同步（authz 域读写 user_repos 快照列与候选集）
+    "vcs_sync_snapshot_row": (
+        "SELECT vcs_role, vcs_role_state, vcs_role_at FROM user_repos"
+        " WHERE user_id=? AND repo_key=?"),
+    "vcs_sync_snapshot_update": (
+        "UPDATE user_repos SET vcs_role=?, vcs_role_state=?, vcs_role_at=?"
+        " WHERE user_id=? AND repo_key=?"),
+    "vcs_sync_backfill_pairs_user": (
+        "SELECT DISTINCT repo_key, user_id FROM user_repos"),
+    "vcs_sync_backfill_pairs_host": (
+        "SELECT repo_key, COALESCE(host_user_id,'') FROM managed_repos"),
+    "vcs_sync_repo_member_ids": (
+        "SELECT DISTINCT user_id FROM user_repos WHERE LOWER(repo_key)=LOWER(?)"),
+    "vcs_sync_repo_host_user": (
+        "SELECT DISTINCT COALESCE(host_user_id,'') FROM managed_repos"
+        " WHERE LOWER(repo_key)=LOWER(?)"),
+    "vcs_sync_user_repo_keys": "SELECT repo_key FROM user_repos WHERE user_id=?",
+    "vcs_sync_user_host_repo_keys": (
+        "SELECT repo_key FROM managed_repos WHERE host_user_id=?"),
+    "vcs_sync_user_repo_states": (
+        "SELECT user_id, repo_key, COALESCE(vcs_role_state,'') FROM user_repos"),
     # 场景 / 自动化任务（管理域表；runtime 的引擎绑定维护读）
     "active_scene_nodes": "SELECT id, nodes_json FROM devops_pipeline_scene WHERE is_active=1",
     # 场景节点按行号覆写（runtime 引擎绑定维护的写：recovery / engine_select）。
@@ -3349,7 +3377,7 @@ def exec_any(name: str, params: tuple = (), commit: bool = True) -> int:
 
 
 _PLATFORM_CARD_COLUMNS = (
-    "provider", "name", "dialect", "host", "api_base", "api_auth", "webhook_path",
+    "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
     "event_header", "webhook_verify", "webhook_dialect", "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",
@@ -3799,6 +3827,50 @@ def repo_credential_targets_map(repo_keys) -> dict:
             ).fetchall() or []
         for r in rows:
             out[str(r[0])] = (str(r[1] or ""), str(r[2] or ""))
+    return out
+
+
+def repo_keys_by_org_scopes(pairs) -> dict:
+    """org 作用域 ``(org_id, repo_name)`` → ``managed_repos.repo_key`` 批量映射。
+
+    按分块 ``OR`` 条件一次取回；先按 ``managed_repos.org_id`` 精确匹配，剩余项再按
+    个人组织（``organization.is_personal=1``）匹配。未命中的组合不在返回字典里。
+    """
+    remaining = list(dict.fromkeys(
+        (str(org_id), str(repo_name))
+        for org_id, repo_name in (pairs or ()) if org_id and repo_name))
+    out: dict = {}
+    if not remaining:
+        return out
+    with _any_cursor() as c:
+        for personal in (False, True):
+            if not remaining:
+                break
+            matched: dict = {}
+            for start in range(0, len(remaining), 100):
+                chunk = remaining[start:start + 100]
+                if personal:
+                    clauses = " OR ".join("(m.repo_name=? AND o.id=?)" for _ in chunk)
+                    sql = ("SELECT m.repo_key, m.repo_name, o.id FROM managed_repos m"
+                           " JOIN organization o ON o.owner_id=m.host_user_id AND o.is_personal=1"
+                           f" WHERE {clauses}")
+                else:
+                    clauses = " OR ".join(
+                        "(repo_name=? AND COALESCE(org_id,'')=?)" for _ in chunk)
+                    sql = ("SELECT repo_key, repo_name, COALESCE(org_id,'') FROM managed_repos"
+                           f" WHERE {clauses}")
+                params = tuple(x for org_id, repo_name in chunk for x in (repo_name, org_id))
+                for r in c.execute(sql, params).fetchall() or []:
+                    if r and r[0] and len(r) >= 3:
+                        matched.setdefault((str(r[2] or ""), str(r[1] or "")), str(r[0]))
+            still = []
+            for org_id, repo_name in remaining:
+                rk = matched.get((org_id, repo_name))
+                if rk:
+                    out[(org_id, repo_name)] = rk
+                else:
+                    still.append((org_id, repo_name))
+            remaining = still
     return out
 
 
@@ -11119,3 +11191,43 @@ def grape_context_configured_repo_keys():
     from src.domains.mgmt.grape_context_store import grape_context_configured_repo_keys as _impl
 
     return _impl()
+
+
+
+def managed_repo_keys_lookup(keys) -> frozenset[str] | None:
+    """mgmt 归属 managed_repos 的定向 repo_key 查询（A11：查询只留 mgmt 域）。
+
+    返回命中的原始 repo_key 集合（保留存储写法，调用方自行做大小写归一）；
+    数据库异常返回 None（调用方按不可用处理）。
+    """
+    import logging as _logging
+    normalized = tuple(sorted({
+        str(k or "").strip().lower() for k in (keys or ()) if str(k or "").strip()
+    }))
+    if not normalized:
+        return frozenset()
+    try:
+        from src.kernel.owner_db import owner_db as _owner_db, owner_lock as _owner_lock
+        with _owner_lock("mgmt"):
+            cursor = _owner_db("mgmt").cursor()
+            placeholders = ",".join("?" * len(normalized))
+            rows = cursor.execute(
+                f"SELECT repo_key FROM managed_repos WHERE LOWER(repo_key) IN ({placeholders})",
+                normalized,
+            ).fetchall()
+        return frozenset(
+            str(row[0] or "").strip() for row in rows if str(row[0] or "").strip()
+        )
+    except Exception:
+        _logging.getLogger(__name__).warning(
+            "managed_repo_keys_lookup projection query failed", exc_info=True)
+        return None
+
+
+try:
+    from src.kernel.subgroup_routing import install_managed_repo_keys_loader as _install_loader
+    _install_loader(managed_repo_keys_lookup)
+except (ImportError, AttributeError, RuntimeError, TypeError) as _exc:
+    import logging as _logging
+    _logging.getLogger(__name__).warning(
+        "managed repo keys projection loader registration failed: %s", _exc)

@@ -22,6 +22,14 @@ _LOG_WRITES_ANCHOR = "_grape_authz_decision_log_writes_total"
 _DECISIONS_TOTAL: Any = None
 _DECISION_DURATION: Any = None
 _DECISION_LOG_WRITES: Any = None
+_VCS_SYNC_GAUGES: dict[str, Any] = {}
+_VCS_SYNC_ANCHORS = {
+    "coverage": "_grape_authz_vcs_sync_coverage",
+    "pending": "_grape_authz_vcs_sync_pending",
+    "unknown_ratio": "_grape_authz_vcs_sync_unknown_ratio",
+    "last_run_timestamp": "_grape_authz_vcs_sync_last_run_timestamp",
+    "ok": "_grape_authz_vcs_sync_ok",
+}
 
 
 def _install_metrics() -> None:
@@ -94,4 +102,49 @@ def observe_decision_log_write(ok: bool) -> None:
     try:
         _DECISION_LOG_WRITES.labels(result="ok" if ok else "error").inc()
     except Exception:  # noqa: BLE001 - 观测降级
+        return
+
+
+def _install_vcs_sync_metrics() -> None:
+    if _VCS_SYNC_GAUGES:
+        return
+    try:
+        from prometheus_client import Gauge
+
+        from src.domains.insight.observability import registry as _reg
+
+        specs = {
+            "coverage": ("grape_authz_vcs_sync_coverage", "repo-level vcs role sync coverage"),
+            "pending": ("grape_authz_vcs_sync_pending", "pending vcs role sync candidates"),
+            "unknown_ratio": ("grape_authz_vcs_sync_unknown_ratio", "unknown vcs role ratio"),
+            "last_run_timestamp": ("grape_authz_vcs_sync_last_run_timestamp", "last reconcile timestamp"),
+            "ok": ("grape_authz_vcs_sync_ok", "enforce gate readiness (1 ok, 0 blocked)"),
+        }
+        for key, (name, desc) in specs.items():
+            anchor = _VCS_SYNC_ANCHORS[key]
+            gauge = getattr(_reg, anchor, None)
+            if gauge is None:
+                gauge = Gauge(name, desc, registry=_reg)
+                setattr(_reg, anchor, gauge)
+            _VCS_SYNC_GAUGES[key] = gauge
+    except Exception as exc:  # noqa: BLE001 - 观测降级不影响业务
+        log.warning("authz vcs sync metrics unavailable: %s", exc)
+
+
+def observe_vcs_sync(status: dict) -> None:
+    _install_vcs_sync_metrics()
+    if not _VCS_SYNC_GAUGES:
+        return
+    try:
+        _VCS_SYNC_GAUGES["coverage"].set(float(status.get("coverage") or 0.0))
+        _VCS_SYNC_GAUGES["pending"].set(float(status.get("pending") or 0))
+        _VCS_SYNC_GAUGES["unknown_ratio"].set(float(status.get("unknown_ratio") or 0.0))
+        _VCS_SYNC_GAUGES["ok"].set(1.0 if status.get("ok") else 0.0)
+        from datetime import datetime, timezone
+        raw = str(status.get("last_run_at") or "")
+        if raw:
+            ts = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+            _VCS_SYNC_GAUGES["last_run_timestamp"].set(ts)
+    except Exception as exc:  # noqa: BLE001 - 观测降级
+        log.debug("authz vcs sync metrics update skipped: %s", exc)
         return

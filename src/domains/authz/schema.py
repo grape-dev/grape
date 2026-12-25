@@ -1,4 +1,4 @@
-"""authz 域 · 授权真源表结构（grape_t_auth_* · 7 张业务表）。
+"""authz 域 · 授权真源表结构（grape_t_auth_* · 8 张业务表）。
 
 口径（与 permission-model-v2.2 对齐）：
 - 表名统一 `grape_t_auth_` 前缀；
@@ -114,6 +114,17 @@ DDL_STATEMENTS: list[str] = [
       reason          VARCHAR(48)  NOT NULL,
       matched         VARCHAR(255) NOT NULL DEFAULT '',
       PRIMARY KEY (id)
+    )
+    """,
+    # VCS 角色快照：按 (user_id, repo_key) 独立于 user_repos 存储，覆盖无 user_repos 行的候选
+    """
+    CREATE TABLE IF NOT EXISTS grape_t_auth_vcs_snapshot (
+      user_id     VARCHAR(64)  NOT NULL,
+      repo_key    VARCHAR(160) NOT NULL,
+      state       VARCHAR(16)  NOT NULL DEFAULT '',
+      role        VARCHAR(32)  NOT NULL DEFAULT '',
+      captured_at VARCHAR(32)  NOT NULL DEFAULT '',
+      PRIMARY KEY (user_id, repo_key)
     )
     """,
 ]

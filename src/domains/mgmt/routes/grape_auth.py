@@ -491,6 +491,11 @@ def login(body: LoginBody, request: Request, response: Response):
     # 审计日志
     auth_audit.log_audit("login_success", user_id=account["id"], ip=ip,
                          detail={"method": "password"})
+    try:
+        from src.domains.authz.vcs_role_sync import enqueue_user_candidates
+        enqueue_user_candidates(str(account["id"]), trigger="login")
+    except Exception as _e:
+        log.warning(f"login vcs role backfill enqueue skipped: {_e}")
 
     return {
         "token": access,

@@ -142,7 +142,24 @@ def main() -> int:
     for module in stale:
         print(f"STALE_ALLOWLIST  {module} 已 enforce，白名单条目可移除")
 
-    if missing or uncovered or half_on:
+    gate_blocked = False
+    repo_enforce = (global_base == "enforce" or guard_base == "enforce"
+                    or any(m == "repo" or m.startswith("repo.") for m in enforce_modules))
+    if repo_enforce:
+        try:
+            from src.domains.authz.vcs_role_sync import enforce_gate
+            gate = enforce_gate()
+            print(f"VCS_SYNC_GATE ok={gate['ok']} coverage={gate['coverage']} "
+                  f"pending={gate['pending']} unknown_ratio={gate['unknown_ratio']} "
+                  f"last_run_at={gate['last_run_at'] or '-'} alerts={','.join(gate['alerts']) or '-'}")
+            if not gate["ok"]:
+                print("VCS_SYNC_GATE_BLOCKED  仓库级 VCS 角色同步覆盖率/对账状态未达标，禁止切 enforce")
+                gate_blocked = True
+        except Exception as exc:
+            print(f"VCS_SYNC_GATE_BLOCKED  gate evaluation failed: {exc}")
+            gate_blocked = True
+
+    if missing or uncovered or half_on or gate_blocked:
         print("RESULT: FAIL（先补能力码/白名单，或开启对应层开关，再启 enforce）")
         return 1
     print("RESULT: PASS")

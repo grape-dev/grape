@@ -310,7 +310,20 @@ def _audit_change(event_type: str, detail: dict) -> None:
     """认证/授权写入审计；失败只告警，不回滚已提交的权限变更。"""
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit(event_type, operator_id=str(detail.get("operator_id") or "system"), detail=detail)
+        payload = dict(detail)
+        operator_id = str(payload.get("operator_id") or "").strip() or "unknown"
+        payload["operator_id"] = operator_id
+        operator_type = str(payload.get("operator_type") or "").strip()
+        if operator_type:
+            payload["operator_type"] = operator_type
+            operator_source = str(payload.get("operator_source") or "").strip()
+            if operator_source:
+                payload["operator_source"] = operator_source
+            user_id = 0 if operator_type == "system" else operator_id
+            log_audit(event_type, user_id=user_id, operator_id=operator_id,
+                      operator_type=operator_type, detail=payload)
+            return
+        log_audit(event_type, operator_id=operator_id, detail=payload)
     except Exception as exc:  # noqa: BLE001
         from src.kernel.config import log
         log.warning(f"authz audit failed event={event_type}: {exc}")
@@ -523,7 +536,18 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
     return {"id": bid, "idempotent": False, "template_version": int(bundle["version"])}
 
 
-def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = "") -> dict:
+def operator_identity(operator_id: str = "", operator_source: str = "api") -> dict:
+    value = str(operator_id or "").strip() or "system"
+    return {
+        "operator_id": value,
+        "operator_type": "system" if value == "system" else "user",
+        "operator_source": str(operator_source or "").strip() or "api",
+    }
+
+
+def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = "",
+           operator_id: str = "", operator_type: str = "user",
+           operator_source: str = "api") -> dict:
     subject = get_subject(subject_ref)
     if not org_id and scope_ref.startswith("org:"):
         org_id = scope_ref.split("/repo:", 1)[0][4:]
@@ -539,14 +563,22 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
     if not cur:
         return {"revoked": 0}
     if _is_owner_bundle(bundle) and "/repo:" not in scope_ref:
+        target_kind = str(subject.get("kind") or "")
+        if (str(bundle.get("code") or "") == "personal-owner"
+                and str(scope_ref).startswith("org:") and target_kind == "human"):
+            raise ValueError("PERSONAL_OWNER_PROTECTED")
         row = c.execute(
             "SELECT COUNT(*) AS n FROM grape_t_auth_binding b"
             " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+            " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
             " WHERE b.scope_ref=? AND b.status='active'"
+            " AND s.kind='human'"
             " AND u.code IN ('org-owner','personal-owner')",
             (scope_ref,),
         ).fetchone()
-        if int((dict(row).get("n") if row else 0) or 0) <= 1:
+        human_owners = int((dict(row).get("n") if row else 0) or 0)
+        remaining = human_owners - (1 if target_kind == "human" else 0)
+        if remaining < 1:
             raise ValueError("LAST_OWNER_PROTECTED")
     t = now()
     c.execute(
@@ -555,8 +587,18 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
         (t, t, cur["id"]),
     )
     _bump()
+    operator_id = str(operator_id or "").strip()
+    if not operator_id:
+        from src.kernel.config import log
+        log.warning(
+            f"[AUTHZ] revoke missing operator_id subject={subject_ref} bundle={bundle_code} "
+            f"scope={scope_ref}; recording unknown")
+        operator_id = "unknown"
+    operator_type = "system" if operator_id == "system" else (str(operator_type or "").strip() or "user")
+    operator_source = str(operator_source or "").strip() or "api"
     _audit_change("authz_revoke", {"subject": subject_ref, "bundle": bundle_code, "scope": scope_ref,
-                                   "org_id": org_id, "operator_id": "system"})
+                                   "org_id": org_id, "operator_id": operator_id,
+                                   "operator_type": operator_type, "operator_source": operator_source})
     return {"revoked": 1, "id": cur["id"]}
 
 
