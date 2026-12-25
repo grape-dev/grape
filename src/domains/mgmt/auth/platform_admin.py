@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS
+from src.kernel.owner_db import owner_db, owner_lock
+
 
 def is_platform_admin_account(username: str = "", user_id: str = "") -> bool:
     uname = str(username or "").strip()
@@ -7,7 +11,6 @@ def is_platform_admin_account(username: str = "", user_id: str = "") -> bool:
     if not uname and not uid:
         return False
     try:
-        from src.kernel.owner_db import owner_db, owner_lock
         with owner_lock("mgmt"):
             c = owner_db("mgmt").cursor()
             if uname:
@@ -27,7 +30,8 @@ def is_platform_admin_account(username: str = "", user_id: str = "") -> bool:
                 )
                 row = c.fetchone()
                 return bool(row and row[0])
-    except Exception:
+    except DB_ERRORS as e:
+        log.warning(f"platform admin lookup failed user={uname or uid}: {type(e).__name__}: {e}")
         return False
     return False
 

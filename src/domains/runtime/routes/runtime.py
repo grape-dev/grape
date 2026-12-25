@@ -5518,13 +5518,11 @@ def _write_kill_failed_runtime_only(sandbox_id: str, now_iso: str, error: str = 
 
 
 def _is_platform_admin_user(user: dict) -> bool:
-    u = user or {}
-    if str(u.get("token_type") or "") == "admin" or bool(u.get("is_admin")):
-        return True
     try:
         from src.domains.mgmt import public as _mg_pa
-        return _mg_pa.is_platform_admin_user(u)
-    except Exception:
+        return _mg_pa.is_platform_admin_user(user)
+    except ImportError as _e:
+        log.warning(f"platform admin check unavailable: {_e}")
         return False
 
 

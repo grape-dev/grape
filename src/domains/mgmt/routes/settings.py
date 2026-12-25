@@ -4232,12 +4232,9 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
         search_conditions.append("provider_id=?")
         search_params.append(provider_id)
     if provider_id and not _is_cloud_worker and not _is_admin:
-        try:
-            from src.kernel.bulk_read import reader as _reader
-            with _reader() as _c:
-                _provider_exists = bool(_provider_repo.provider_row(_c, provider_id, ("id",)))
-        except Exception:
-            _provider_exists = False
+        from src.kernel.bulk_read import reader as _reader
+        with _reader() as _c:
+            _provider_exists = bool(_provider_repo.provider_row(_c, provider_id, ("id",)))
         if not _provider_exists:
             raise HTTPException(status_code=404, detail={
                 "code": 404, "error_code": "PROVIDER_NOT_FOUND",
@@ -4324,10 +4321,8 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
                     f"{full_where} ORDER BY t.id",
                     tuple(full_params))
         else:
-            base_where = ""
-            base_params = []
-            full_where = base_where + search_where if base_where else (search_where.replace(" AND ", "WHERE ", 1) if search_where else "")
-            full_params = base_params + search_params
+            full_where = search_where.replace(" AND ", "WHERE ", 1) if search_where else ""
+            full_params = list(search_params)
             
             if use_paging:
                 c.execute(f"SELECT COUNT(*) FROM grape_t_sandbox_templates {full_where}", tuple(full_params))
