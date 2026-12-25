@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -341,6 +342,14 @@ def test_duplicate_worker_credential_reuse_and_merge():
             assert c.fetchone() is None
             c.execute("SELECT status FROM runtime_credentials WHERE id=?", (sandbox,))
             assert c.fetchone() == ("active",)
+            c.execute("SELECT detail FROM audit_logs WHERE event_type='runtime_credentials_merged' "
+                      "AND detail LIKE ? ORDER BY seq DESC LIMIT 1", ("%t8062-shared-dev%",))
+            audit_row = c.fetchone()
+            assert audit_row
+            detail = json.loads(audit_row[0])
+            assert detail["keeper_uid"] == "uid-t8062-keep"
+            assert detail["dropped_uids"] == ["uid-t8062-dup"]
+            assert "keeper" not in detail and "dropped" not in detail
     finally:
         _clean()
         with db_lock:

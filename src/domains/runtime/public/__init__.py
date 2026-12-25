@@ -2091,6 +2091,7 @@ def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
            "deleted_repo_links": 0}
     if dry_run:
         return out
+    uid_by_id = {int(it[0]): str(it[9] or "") for it in rows}
     merged_groups = []
     with _any_tx() as c:
         for p in plan:
@@ -2119,8 +2120,8 @@ def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
                 group_deleted_credentials += deleted_creds
             merged_groups.append({
                 "device_name": p.get("device_name", ""),
-                "keeper": keeper_id,
-                "dropped": dropped_ids,
+                "keeper_uid": uid_by_id.get(keeper_id, ""),
+                "dropped_uids": [uid_by_id.get(int(did), "") for did in dropped_ids],
                 "reassigned_runtimes": int(p.get("runtimes") or 0),
                 "deleted_credentials": group_deleted_credentials,
                 "deleted_repo_links": group_deleted_repo_links,
