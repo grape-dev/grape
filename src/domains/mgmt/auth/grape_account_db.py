@@ -312,25 +312,51 @@ def release_failed_signup_account(user_id: str) -> bool:
         log.warning(f"release_failed_signup_account failed: {e}")
         return False
 
-def get_grape_account_by_id(user_id: str) -> "dict | None":
-    """按 ID 查询 Grape 账号。"""
+_ACCOUNT_COLUMNS = (
+    "id, username, email, password_hash, nickname, avatar_url, "
+    "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
+    "email_is_placeholder, created_by_oauth"
+)
+_ACCOUNT_SELECT = f"SELECT {_ACCOUNT_COLUMNS} FROM grape_accounts "
+
+
+def _fetch_account_locked(sql_tail: str, params: tuple, *,
+                          label: str, strict: bool = False) -> "dict | None":
     try:
         with db_lock:
             c = _mg_db.cursor()
-            c.execute(
-                "SELECT id, username, email, password_hash, nickname, avatar_url, "
-                "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
-                "email_is_placeholder, created_by_oauth "
-                "FROM grape_accounts WHERE id=?",
-                (user_id,),
-            )
+            c.execute(_ACCOUNT_SELECT + sql_tail, params)
             row = c.fetchone()
     except Exception as e:
-        log.warning(f"Get grape account failed: {e}")
+        log.warning(f"Get grape account{label} failed: {e}")
+        if strict:
+            raise
         return None
     if not row:
         return None
     return _row_to_account(row)
+
+
+def _fetch_account_read(sql_tail: str, params: tuple, *,
+                        label: str, strict: bool = False) -> "dict | None":
+    try:
+        from src.kernel.bulk_read import reader as _reader
+        with _reader("mgmt") as c:
+            c.execute(_ACCOUNT_SELECT + sql_tail, params)
+            row = c.fetchone()
+    except Exception as e:
+        log.warning(f"Get grape account{label} failed: {e}")
+        if strict:
+            raise
+        return None
+    if not row:
+        return None
+    return _row_to_account(row)
+
+
+def get_grape_account_by_id(user_id: str) -> "dict | None":
+    """按 ID 查询 Grape 账号。"""
+    return _fetch_account_locked("WHERE id=?", (user_id,), label="")
 
 
 def get_grape_account_by_id_read(user_id: str) -> "dict | None":
@@ -339,23 +365,7 @@ def get_grape_account_by_id_read(user_id: str) -> "dict | None":
     请求读路径用本函数，避免长事务持 ``db_lock`` 时把只读请求一起排队。写事务内
     需同事务可见性的调用仍用 :func:`get_grape_account_by_id`。
     """
-    try:
-        from src.kernel.bulk_read import reader as _reader
-        with _reader("mgmt") as c:
-            c.execute(
-                "SELECT id, username, email, password_hash, nickname, avatar_url, "
-                "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
-                "email_is_placeholder, created_by_oauth "
-                "FROM grape_accounts WHERE id=?",
-                (user_id,),
-            )
-            row = c.fetchone()
-    except Exception as e:
-        log.warning(f"Get grape account (read) failed: {e}")
-        return None
-    if not row:
-        return None
-    return _row_to_account(row)
+    return _fetch_account_read("WHERE id=?", (user_id,), label=" (read)")
 
 def get_grape_account_by_username(username: str, strict: bool = False) -> "dict | None":
     """按用户名查询 Grape 账号。
@@ -363,47 +373,15 @@ def get_grape_account_by_username(username: str, strict: bool = False) -> "dict 
     strict（2026-11-24，Issue #4254）：默认 False 保持"读失败 → None"的宽容语义；
     需要区分"确实不存在"与"读不出来"的调用方传 True，读失败时抛出原异常。
     """
-    try:
-        with db_lock:
-            c = _mg_db.cursor()
-            c.execute(
-                "SELECT id, username, email, password_hash, nickname, avatar_url, "
-                "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
-                "email_is_placeholder, created_by_oauth "
-                "FROM grape_accounts WHERE LOWER(username)=LOWER(?)",
-                (username,),
-            )
-            row = c.fetchone()
-    except Exception as e:
-        log.warning(f"Get grape account by username failed: {e}")
-        if strict:
-            raise
-        return None
-    if not row:
-        return None
-    return _row_to_account(row)
+    return _fetch_account_locked(
+        "WHERE LOWER(username)=LOWER(?)", (username,),
+        label=" by username", strict=strict)
 
 def get_grape_account_by_username_read(username: str, strict: bool = False) -> "dict | None":
     """按用户名查询 Grape 账号（只读免锁通道，供请求读路径使用）。"""
-    try:
-        from src.kernel.bulk_read import reader as _reader
-        with _reader("mgmt") as c:
-            c.execute(
-                "SELECT id, username, email, password_hash, nickname, avatar_url, "
-                "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
-                "email_is_placeholder, created_by_oauth "
-                "FROM grape_accounts WHERE LOWER(username)=LOWER(?)",
-                (username,),
-            )
-            row = c.fetchone()
-    except Exception as e:
-        log.warning(f"Get grape account (read) failed: {e}")
-        if strict:
-            raise
-        return None
-    if not row:
-        return None
-    return _row_to_account(row)
+    return _fetch_account_read(
+        "WHERE LOWER(username)=LOWER(?)", (username,),
+        label=" (read)", strict=strict)
 
 
 def get_grape_account_by_email(email: str) -> "dict | None":
@@ -413,26 +391,12 @@ def get_grape_account_by_email(email: str) -> "dict | None":
     status 值：0=禁用，1=活跃，2=已注销（硬删除保留记录），3=冷静期（软删除30天内可恢复），4=merged（占位账号合并后标记）。token 过期仅存在于 external_identities 表（status=4）。
     """
     email = email.lower().strip()
-    try:
-        with db_lock:
-            c = _mg_db.cursor()
-            c.execute(
-                "SELECT id, username, email, password_hash, nickname, avatar_url, "
-                "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
-                "email_is_placeholder, created_by_oauth "
-                # Issue #3469 复审 P1：历史/异常数据里同 email 可能有多行（如禁用行
-                # + 新注册行），必须确定性优先取"活跃/冷静期"那一行，而不是 LIMIT 1 撞运气。
-                "FROM grape_accounts WHERE email=? "
-                "ORDER BY CASE WHEN status IN (1, 3) THEN 0 ELSE 1 END, updated_at DESC",
-                (email,),
-            )
-            row = c.fetchone()
-    except Exception as e:
-        log.warning(f"Get grape account by email failed: {e}")
-        return None
-    if not row:
-        return None
-    return _row_to_account(row)
+    # Issue #3469 复审 P1：历史/异常数据里同 email 可能有多行（如禁用行
+    # + 新注册行），必须确定性优先取"活跃/冷静期"那一行，而不是 LIMIT 1 撞运气。
+    return _fetch_account_locked(
+        "WHERE email=? "
+        "ORDER BY CASE WHEN status IN (1, 3) THEN 0 ELSE 1 END, updated_at DESC",
+        (email,), label=" by email")
 
 def get_grape_account_by_identifier(identifier: str) -> "dict | None":
     """按标识符查询（自动识别邮箱或用户名）。"""
