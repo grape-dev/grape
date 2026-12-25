@@ -5319,6 +5319,9 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
             else:
                 base_where = "WHERE (pc.enabled IS NULL OR pc.enabled=1) AND t.enabled=1"
                 base_params = []
+            # Worker 只展开仍存在于平台、且当前可用的模板；扫描标记 missing/failed
+            # 的模板不再注册引擎，避免建箱必然失败。
+            base_where += " AND COALESCE(t.source_status,'') NOT IN ('missing','failed')"
             if runtime:
                 base_where += " AND t.review_status='published'"
             full_where = base_where + search_where
@@ -5449,6 +5452,11 @@ def create_sandbox_template(body: SandboxTemplateBody, user: dict = Depends(requ
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
         _brief = _sb_cred_brief_map()
         _provider_name = (_brief.get(int(_provider_cred), ("",))[0] if _provider_cred else "") or body.provider or ""
+        from src.domains.mgmt.sandbox_templates import (
+            sandbox_provider_scope as _sb_provider_scope,
+            sandbox_template_visibility_for_scope as _sb_visibility_for_scope,
+        )
+        _visibility = _sb_visibility_for_scope(_sb_provider_scope(body.provider_id, cursor=c))
         from src.kernel.sandbox_uid import new_row_uid as _nru_tpl
         tpl_id = _nru_tpl()
         from src.domains.mgmt import public as _mg_pub_del
@@ -5458,13 +5466,16 @@ def create_sandbox_template(body: SandboxTemplateBody, user: dict = Depends(requ
         except DB_ERRORS as _cte:  # 旧库无墓碑表时保持可建
             log.warning(f"create template tombstone clear skipped: {_cte}")
         c.execute(
-            # [删 provider 列] INSERT 去掉该列
+            # [删 provider 列] INSERT 去掉该列；治理/来源/可见性显式落库，
+            # 与 worker report/scan 的 scope 口径一致（不能依赖表默认值 global）。
             "INSERT INTO grape_t_sandbox_templates (id, name, provider_id, template_id, alias, description, "
-            "engines, preinstalled, disk_size_mb, enabled, template_uid, created_at, updated_at, created_by, updated_by) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "engines, preinstalled, disk_size_mb, enabled, template_uid, source, review_status, "
+            "visibility, created_at, updated_at, created_by, updated_by) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             # 新建模板默认 enabled=1（用户显式创建即生效；启用/禁用走操作栏 toggle）
             (tpl_id, body.name, body.provider_id, body.template_id, body.alias, body.description,
              "[]", body.preinstalled, body.disk_size_mb, 1, _nru_tpl(),
+             "manual", "published", _visibility,
              _now, _now, user.get("username", ""), user.get("username", "")))
         db.commit()
     # 异步校验（不阻塞创建）

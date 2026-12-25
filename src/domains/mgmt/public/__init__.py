@@ -4656,7 +4656,7 @@ def sandbox_template_row(provider_id: str, template_id: str) -> tuple:
     """(id, enabled) —— 探测上报要按启用态决定 binding 走向。"""
     with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT id, enabled FROM grape_t_sandbox_templates "
-                  "WHERE provider_id=%s AND template_id=%s", (provider_id, template_id))
+                  "WHERE provider_id=? AND template_id=?", (provider_id, template_id))
         row = c.fetchone()
         return tuple(row) if row else ()
 

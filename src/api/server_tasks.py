@@ -486,6 +486,7 @@ async def start_mgmt_tasks(app) -> dict:
         log.warning(f"GSB selftest start failed: {e}")
 
     # 模板源周期对账（Worker pull，文档 §10.23）：只入队 scan job，由 Worker 执行并回执；
+    # 同时顺带对已发布且 pending/stale 的模板补排 probe job（低频兜底，不依赖新上报）。
     # 控制面不直连平台 API、也不再读 WORKER_ONLY_MANAGEMENT（执行面固定 worker-only）。
     # 无在线 Worker 的 Provider 跳过入队（否则留下永不执行的 queued 行）。
     try:
@@ -500,6 +501,7 @@ async def start_mgmt_tasks(app) -> dict:
                             enqueue_sandbox_worker_job,
                             list_active_sandbox_worker_jobs,
                             sandbox_provider_ids_all,
+                            schedule_sandbox_template_probe_jobs,
                         )
                         from src.domains.runtime.engine.task_lock import run_with_distributed_lock
                         # Provider 台账归 mgmt：id 列表经公共原语取。
@@ -522,6 +524,20 @@ async def start_mgmt_tasks(app) -> dict:
                                     _info = (_snap or {}).get(str(_pid)) or {}
                                     if int(_info.get("executor_count") or 0) <= 0:
                                         continue
+                                    # 兜底扫描：worker 不再上报模板时，已发布且 pending/stale
+                                    # 的模板仍按同一个 probe 排程函数补建 job（容量/失败上限
+                                    # 沿用既有门禁，终态失败不重复排）。
+                                    try:
+                                        _pjob = await asyncio.to_thread(
+                                            schedule_sandbox_template_probe_jobs, _pid)
+                                        if (_pjob or {}).get("scheduled"):
+                                            log.info(
+                                                "Template probe sweep provider=%s scheduled=%s"
+                                                % (_pid, _pjob.get("scheduled")))
+                                    except Exception as _pje:
+                                        log.warning(
+                                            "Template probe sweep provider=%s failed: %s"
+                                            % (_pid, _pje))
                                     await asyncio.to_thread(
                                         enqueue_sandbox_worker_job, _pid, "scan",
                                         "system-template-reconcile")

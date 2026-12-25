@@ -332,6 +332,15 @@ def _expand_templates(templates: list[dict]) -> list[dict]:
             _scope = "global"
         if not _platform or _platform == "disabled":
             continue
+        # 平台扫描已标记缺失/失败的模板不再展开；调用方若带统一模型派生字段，
+        # 以同一可用性口径兜底（旧 Worker 列表缺这些字段时仍按 source_status 过滤）。
+        if str(t.get("source_status") or "").strip().lower() in ("missing", "failed"):
+            continue
+        if t.get("available_for_task") is False:
+            continue
+        _eff_status = str(t.get("effective_status") or "").strip().lower()
+        if _eff_status and _eff_status != "published":
+            continue
         engines_raw = t.get("engines", "[]")
         try:
             _engines = json.loads(engines_raw) if isinstance(engines_raw, str) else (engines_raw or [])
