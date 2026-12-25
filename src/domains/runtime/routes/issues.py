@@ -3931,10 +3931,13 @@ async def targets_issue(issue_id: int, user: dict = Depends(require_no_session_t
             "current_scene_id": out["current_scene_id"], "targets": out["targets"]}
 
 def _a2a_identity(repo_key: str, user: dict | None) -> tuple[str, str]:
-    repository = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
-    account = (user or {}).get("username") or ""
+    """从 repo_key / 用户派生 A2A payload 的 repository 与 account（handoff 与人工处置共用）。"""
+    from src.kernel.repo_key import account_from_repo_key, from_repo_key
+
+    repository = from_repo_key(repo_key)
+    account = str((user or {}).get("username") or "").strip()
     if not account:
-        account = (repository.split("/", 1)[0] if "/" in repository else repository)
+        account = account_from_repo_key(repo_key) or repository
     return repository, account
 
 

@@ -525,13 +525,29 @@
               <span class="rtv-wcard-clis">
                 <template v-if="(d.runtimes || []).length">
                   <span
-                    v-for="rt in d.runtimes"
+                    v-for="rt in hostedOnlineEngines(d)"
                     :key="rt.id"
                     class="rtv-cli"
                     @click.stop="openEngineDetail(rt.id)"
                     >{{ rt.alias || rt.name }} v{{ rt.version || ''
-                    }}{{ rt.healthy ? ' ✓' : ' ✗' }}</span
+                    }}{{ _runtimeEffective(rt) ? ' ✓' : ' ✗' }}</span
                   >
+                  <details
+                    v-if="hostedOfflineEngines(d).length"
+                    class="rtv-cli-offline"
+                  >
+                    <summary class="rtv-cli rtv-cli-off">
+                      {{ t('label.offline_engines') }} {{ hostedOfflineEngines(d).length }}
+                    </summary>
+                    <span
+                      v-for="rt in hostedOfflineEngines(d)"
+                      :key="rt.id"
+                      class="rtv-cli rtv-cli-off"
+                      @click.stop="openEngineDetail(rt.id)"
+                      >{{ rt.alias || rt.name }} v{{ rt.version || ''
+                      }}{{ healthLabel(rt.health || rt.status || 'offline') }}</span
+                    >
+                  </details>
                 </template>
                 <template v-else>—</template>
               </span>
@@ -2679,6 +2695,22 @@ function refreshRuntimes() {
 }
 
 // ═══ 引擎详情 ═══
+function _runtimeEffective(rt) {
+  if (!rt) return false
+  if (typeof rt.effective === 'boolean') return rt.effective
+  return rt.health === 'online'
+}
+
+function hostedOnlineEngines(d) {
+  const list = (d && d.runtimes) || []
+  return list.filter(_runtimeEffective)
+}
+
+function hostedOfflineEngines(d) {
+  const list = (d && d.runtimes) || []
+  return list.filter((rt) => !_runtimeEffective(rt))
+}
+
 function openEngineDetail(runtimeId) {
   let rt = runtimes.value.find((r) => r.id === runtimeId)
   if (!rt) rt = engineIndex[runtimeId]
@@ -4967,6 +4999,25 @@ onBeforeUnmount(function () {
 .rtv-cli:hover {
   background: color-mix(in srgb, var(--a) 14%, transparent);
   border-color: color-mix(in srgb, var(--a) 30%, transparent);
+}
+.rtv-cli-offline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 100%;
+}
+.rtv-cli-offline > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.rtv-cli-offline > summary::-webkit-details-marker {
+  display: none;
+}
+.rtv-cli-off {
+  border-color: color-mix(in srgb, var(--t3) 22%, transparent);
+  background: color-mix(in srgb, var(--t3) 8%, transparent);
+  color: var(--t3);
 }
 
 /* 图例 */

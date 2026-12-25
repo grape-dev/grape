@@ -1534,6 +1534,15 @@ def _runtime_health(rt: dict, now: float) -> str:
         return "online"
     return "offline"
 
+def _runtime_effective_online(rt: dict, now: float) -> bool:
+    _health = rt.get("health")
+    if not _health:
+        _health = _runtime_health(rt, now)
+    return (_health == "online"
+            and bool(rt.get("installed", True))
+            and bool(rt.get("healthy", True)))
+
+
 _DEVICE_ONLINE_WINDOW = 60
 
 def _device_health(cstatus: str, last_seen_at: str | None, now: float) -> str:
@@ -1733,6 +1742,8 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
         runtimes = [
             {"id": x[0], "name": _td2(x[1]), "version": x[2], "healthy": bool(x[3]),
              "installed": bool(x[4]),
+             "status": x[5] or "offline",
+             "last_seen_at": x[6] or "",
              "instance_name": instance_name(x[1], cred.get("device_name", ""), cid),
              "health": derive_runtime_health(x[5], x[6], now),
              "local_skills": _json.loads(x[7] or "[]") if x[7] else [],
@@ -1745,6 +1756,7 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
         from src.kernel.domain_read import runtime_lib as _runtime_lib_tags
         _rtl = _runtime_lib_tags()
         for rt in runtimes:
+            rt["effective"] = _runtime_effective_online(rt, now)
             if _rtl is not None:
                 try:
                     from src.kernel.gsb.provider import get_service as _gs_et
@@ -1796,6 +1808,7 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
             continue
         _dev_rt = dict(rt)
         _dev_rt["health"] = _runtime_health(_dev_rt, now)
+        _dev_rt["effective"] = _runtime_effective_online(_dev_rt, now)
         _hn = _dev_rt.get("host_name") or _local_hostname or ""
         _dev_rt["instance_name"] = instance_name(_dev_rt["name"], _hn, 0)
         from src.domains.runtime.public import to_display as _td
@@ -1808,6 +1821,9 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
             target_device["runtimes"].append({
                 "id": _dev_rt["id"], "name": _dev_rt["name"], "version": _dev_rt.get("version", ""),
                 "healthy": _dev_rt.get("healthy", False), "installed": _dev_rt.get("installed", False),
+                "status": _dev_rt.get("status") or "offline",
+                "last_seen_at": _dev_rt.get("last_seen_at") or "",
+                "effective": bool(_dev_rt.get("effective")),
                 "instance_name": _dev_rt.get("instance_name", _dev_rt.get("name", "")),
                 "health": _dev_rt.get("health", "offline"),
                 "local_skills": _dev_rt.get("local_skills", []),
@@ -1831,6 +1847,9 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
             _device_by_name[_local_dev_key]["runtimes"].append({
                 "id": _dev_rt["id"], "name": _dev_rt["name"], "version": _dev_rt.get("version", ""),
                 "healthy": _dev_rt.get("healthy", False), "installed": _dev_rt.get("installed", False),
+                "status": _dev_rt.get("status") or "offline",
+                "last_seen_at": _dev_rt.get("last_seen_at") or "",
+                "effective": bool(_dev_rt.get("effective")),
                 "instance_name": _dev_rt.get("instance_name", _dev_rt.get("name", "")),
                 "health": _dev_rt.get("health", "offline"),
                 "local_skills": _dev_rt.get("local_skills", []),
@@ -3990,10 +4009,10 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
     use_paging = page_size and page_size > 0
     total = 0
     _USER_TPL_COLS = ("id, template_id, provider_id, name, description, review_status, "
-                      "source_status, probe_status, enabled, created_at, updated_at")
+                      "source_status, probe_status, probe_error, enabled, created_at, updated_at")
     _WORKER_TPL_COLS = ("t.id, t.template_id, t.provider_id, t.name, t.description, "
                         "t.engines, t.preinstalled, t.disk_size_mb, t.enabled, "
-                        "t.review_status, t.source_status, t.probe_status, "
+                        "t.review_status, t.source_status, t.probe_status, t.probe_error, "
                         "t.template_uid, t.created_at, t.updated_at")
     
     from src.kernel.bulk_read import reader
@@ -4028,6 +4047,9 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
             else:
                 base_where = "WHERE (pc.enabled IS NULL OR pc.enabled=1) AND t.enabled=1"
                 base_params = []
+            # Worker 只展开仍存在于平台、且当前可用的模板；扫描标记 missing/failed
+            # 的模板不再注册引擎，避免建箱必然失败。
+            base_where += " AND COALESCE(t.source_status,'') NOT IN ('missing','failed')"
             if runtime:
                 base_where += " AND t.review_status='published'"
             full_where = base_where + search_where
@@ -4142,14 +4164,27 @@ def create_sandbox_template(body: SandboxTemplateBody, user: dict = Depends(requ
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
         _brief = _sb_cred_brief_map()
         _provider_name = (_brief.get(int(_provider_cred), ("",))[0] if _provider_cred else "") or body.provider or ""
+        from src.domains.mgmt.sandbox_templates import (
+            sandbox_provider_scope as _sb_provider_scope,
+            sandbox_template_visibility_for_scope as _sb_visibility_for_scope,
+        )
+        _visibility = _sb_visibility_for_scope(_sb_provider_scope(body.provider_id, cursor=c))
         from src.kernel.sandbox_uid import new_row_uid as _nru_tpl
         tpl_id = _nru_tpl()
+        from src.domains.mgmt import public as _mg_pub_del
+        from src.kernel.db_errors import DB_ERRORS
+        try:
+            _mg_pub_del.clear_sandbox_template_tombstone(body.provider_id, body.template_id, cursor=c)
+        except DB_ERRORS as _cte:  # 旧库无墓碑表时保持可建
+            log.warning(f"create template tombstone clear skipped: {_cte}")
         c.execute(
             "INSERT INTO grape_t_sandbox_templates (id, name, provider_id, template_id, alias, description, "
-            "engines, preinstalled, disk_size_mb, enabled, template_uid, created_at, updated_at, created_by, updated_by) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "engines, preinstalled, disk_size_mb, enabled, template_uid, source, review_status, "
+            "visibility, created_at, updated_at, created_by, updated_by) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (tpl_id, body.name, body.provider_id, body.template_id, body.alias, body.description,
              "[]", body.preinstalled, body.disk_size_mb, 1, _nru_tpl(),
+             "manual", "published", _visibility,
              _now, _now, user.get("username", ""), user.get("username", "")))
         db.commit()
     _enqueue_template_check(tpl_id)
@@ -4201,13 +4236,23 @@ def delete_sandbox_template(tpl_id: str, user: dict = Depends(require_no_session
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
-        c.execute("SELECT provider_id FROM grape_t_sandbox_templates WHERE id=?", (tpl_id,))
+        c.execute("SELECT provider_id, template_id FROM grape_t_sandbox_templates WHERE id=?", (tpl_id,))
         tpl_row = c.fetchone()
         if not tpl_row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "模板不存在"})
         _provider_cred = _sb_provider_credential_id(tpl_row[0], cursor=c)
         if not (_provider_cred and _sb_cred_report_owner(_provider_cred, user)):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
+        from src.domains.mgmt import public as _mg_pub_del
+        from datetime import datetime as _dt, timezone as _tz
+        _now_del = _dt.now(_tz.utc).isoformat()
+        from src.kernel.db_errors import DB_ERRORS
+        try:
+            _mg_pub_del.record_sandbox_template_tombstone(
+                str(tpl_row[0] or ""), str(tpl_row[1] or ""),
+                created_by=str(user.get("username") or ""), now=_now_del, cursor=c)
+        except DB_ERRORS as _tomb_e:  # 墓碑写失败不阻断删除
+            log.warning(f"delete template tombstone write failed tpl={tpl_id}: {_tomb_e}")
         c.execute("DELETE FROM grape_t_engine_template_binding WHERE template_id=?", (tpl_id,))
         c.execute("DELETE FROM grape_t_sandbox_templates WHERE id=?", (tpl_id,))
         db.commit()
@@ -4535,9 +4580,10 @@ def bind_engine(tpl_id: str, body: dict, user: dict = Depends(require_no_session
         _bind_cred = _sb_provider_credential_id(provider_id, cursor=c)
         if not (_bind_cred and _sb_cred_report_owner(_bind_cred, user)):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
-        from src.kernel.sandbox_uid import new_row_uid as _nru_bd
-        c.execute("INSERT OR IGNORE INTO grape_t_engine_template_binding (id, provider_id, engine_type, template_id, created_at, updated_at) VALUES (?,?,?,?,?,?)",
-                  (_nru_bd(), provider_id, engine_type, tpl_id, _now, _now))
+        from src.domains.mgmt import public as _mg_pub_bind
+        _mg_pub_bind.bind_manual_sandbox_template_binding(
+            provider_id, engine_type, tpl_id, _now,
+            clear_suppression=True, cursor=c)
         db.commit()
     return {"message": "引擎已绑定"}
 
@@ -4546,6 +4592,7 @@ def bind_engine(tpl_id: str, body: dict, user: dict = Depends(require_no_session
                 summary="Unbind engine from template")
 @audited
 def unbind_engine(tpl_id: str, engine_type: str, user: dict = Depends(require_no_session_token)):
+    from datetime import datetime, timezone
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -4557,9 +4604,18 @@ def unbind_engine(tpl_id: str, engine_type: str, user: dict = Depends(require_no
         _unbind_cred = _sb_provider_credential_id(provider_id, cursor=c)
         if not (_unbind_cred and _sb_cred_report_owner(_unbind_cred, user)):
             raise HTTPException(status_code=403, detail={"code": 403, "message": "无权限"})
-        c.execute("DELETE FROM grape_t_engine_template_binding WHERE provider_id=? AND engine_type=? AND template_id=?", (provider_id, engine_type, tpl_id))
+        from src.domains.mgmt import public as _mg_pub_unbind
+        _mg_pub_unbind.unbind_sandbox_template_binding(
+            provider_id, engine_type, tpl_id,
+            datetime.now(timezone.utc).isoformat(),
+            created_by=str(user.get("username") or ""), cursor=c)
         db.commit()
     return {"message": "引擎已解绑"}
+
+from src.domains.mgmt.routes.sandbox_template_probe import (
+    probe_sandbox_template, router as _sandbox_template_probe_router)
+
+router.include_router(_sandbox_template_probe_router)
 
 @router.post("/sandbox-providers/{provider_id}/scan-templates", operation_id="settings_sandbox_provider_scan_templates",
              summary="Scan platform templates and import new ones")

@@ -51,7 +51,7 @@
     "iac_desc": "基础设施即代码的项目模板"
   },
   "card": {
-    "enter_project": "进入项目",
+    "enter_project": "进入工作台",
     "join_and_host": "加入并托管",
     "status_hosted": "已托管",
     "status_joined": "已加入",

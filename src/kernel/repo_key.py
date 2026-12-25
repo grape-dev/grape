@@ -141,6 +141,16 @@ def split_owner_repo(owner_repo: str) -> tuple[str, str]:
     return owner, repo
 
 
+def account_from_repo_key(repo_key: str) -> str:
+    """repo_key → 账号形态的属主缺省值（取顶层一段）。
+
+    账号字段不接受含斜杠的路径值；GitLab 子组 owner 只取其顶层组，
+    与历史缺省口径一致。
+    """
+    owner = split_owner_repo(repo_key)[0]
+    return owner.split("/", 1)[0] if owner else ""
+
+
 def _warn(msg: str) -> None:
     _log.warning(msg)
 
