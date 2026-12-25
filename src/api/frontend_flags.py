@@ -14,6 +14,9 @@ env：
   ``GRAPE_FE_PAGE_SIZE_DEFAULT`` / ``GRAPE_FE_PAGE_SIZES``：
   前端交互阈值与分页档位（B2 待定数值）；未配置或非法时下发
   ``<undecided: ...>`` 占位，不写入具体默认值。
+- ``GRAPE_FE_SCENE_AI_POLL_INTERVAL_MS`` / ``GRAPE_FE_SCENE_AI_POLL_MAX_MS``：
+  Loop「AI 快速编辑」的轮询节奏（PR #4659 B2）；未配置时下发占位，前端把该能力
+  置为不可用，而不是按代码里的默认节奏硬跑未测量值。
 """
 from __future__ import annotations
 
@@ -39,7 +42,7 @@ def plugins_enabled() -> bool:
 def feature_flags() -> dict:
     """当前全局特性标记（前端统一从 ``window.__FEATURES__`` 读取）。"""
     flags = {"plugins": plugins_enabled(), "sidebar_fill": sidebar_fill_config(),
-             "ui": ui_config()}
+             "ui": ui_config(), "scene_ai": scene_ai_config()}
     # [DevBox 第四卡 12-02] admin 配置了 devbox_relay_url 才开第四卡（门控判据：
     # meta 有值；见 routes/devbox.py devbox_auto_provision_enabled）。fail-open False
     # 不合适（会把未配置实例的用户引到 404），这里 meta 读失败=视为未配置。
@@ -91,6 +94,28 @@ _UI_UNDECIDED_HOVER = "<undecided: 需要交互可用性测试/明确产品要�
 _UI_UNDECIDED_DRAG = "<undecided: 需要交互可用性测试/明确产品要求>"
 _UI_UNDECIDED_PAGE_DEFAULT = "<undecided: 需要列表页性能与可用性测试/明确产品要求>"
 _UI_UNDECIDED_PAGE_SIZES = "<undecided: 需要列表页性能与可用性测试/明确产品要求>"
+
+# ---- PR #4659 B2：Loop「AI 快速编辑」的轮询节奏 ----
+# 这两项原先写死在前端（1200ms / 90000ms），没有实测也没有带编号的产品要求支撑，
+# 架构守护按 B2 判 Critical。现改为**服务端下发配置项**：
+#   GRAPE_FE_SCENE_AI_POLL_INTERVAL_MS / GRAPE_FE_SCENE_AI_POLL_MAX_MS
+# 未配置时下发 <undecided: ...> 占位 → 前端据此把 AI 快速编辑整块置灰并提示，
+# 不落任何未测量的默认节奏（与传统 > 分页未配置即关闭同一口径）。
+# 待测量：<undecided: 需要单次 LLM 生成耗时分布（P50/P95）与网关限流阈值实测>。
+_UI_UNDECIDED_SCENE_AI_POLL = "<undecided: 需要单次 LLM 生成耗时分布与网关限流阈值实测>"
+_SCENE_AI_ENV = (
+    ("poll_interval_ms", "GRAPE_FE_SCENE_AI_POLL_INTERVAL_MS", _UI_UNDECIDED_SCENE_AI_POLL),
+    ("poll_max_ms", "GRAPE_FE_SCENE_AI_POLL_MAX_MS", _UI_UNDECIDED_SCENE_AI_POLL),
+)
+
+
+def scene_ai_config() -> dict:
+    """AI 快速编辑轮询节奏（env 覆盖；未配置/非法 → 占位串，前端视为不可用）。"""
+    out: dict = {}
+    for key, env_name, placeholder in _SCENE_AI_ENV:
+        value = _env_positive_int(env_name)
+        out[key] = value if value is not None else placeholder
+    return out
 
 _UI_INT_ENV = (
     ("hover_close_delay_ms", "GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS", _UI_UNDECIDED_HOVER),

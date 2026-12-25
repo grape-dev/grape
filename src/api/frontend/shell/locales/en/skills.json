@@ -541,6 +541,7 @@
   "loop_personal_tag": "Personal Loop",
   "loop_edit": "Edit info",
   "loop_ai_running": "Generating…",
+  "loop_ai_unavailable": "AI quick edit is not configured yet (awaiting measurement or a product requirement)",
   "loop_ai_done": "Filled from AI suggestions — tweak as needed",
   "loop_ai_failed": "AI edit failed, please retry",
   "loop_name_label": "Loop name",

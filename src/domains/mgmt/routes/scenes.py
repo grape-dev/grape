@@ -4902,23 +4902,26 @@ class CopySceneToPersonalRequest(BaseModel):
     copy_skills: bool = True  # 非官方技能是否复制到个人技能仓库
 
 
-# B2 数值五源（QA B2 / PR #4659）：
-# 1. Spec：scene_market.name 是 Loop 标识（URL/引用键），展示名是 display_name；
-#    复制时必须保证标识在「该用户个人仓库」内唯一，否则唯一索引直接 409。
-# 2. 实测：<undecided: 需要线上个人 Loop 标识长度分布实测，确认 40 不截断既有标识>
-#    （已知事实：`scene_market.name` 是 TEXT，无列长约束）
-# 3. 推导：40 留出「-copyN」后缀余量且与源标识可区分；后缀只用 ASCII，
-#    展示名的语言修饰交给前端。
-# 4. 运行期默认：40（字符，provisional：未测量、可调），超出按字符截断后再拼后缀。
-# 5. 覆盖：无（结构性上限，随列宽约束调整需同步改列定义与迁移）。
-PERSONAL_LOOP_NAME_MAX = 40
-# B2 数值五源（同上批次）：
-# 1. Spec：重名时要给出可读且唯一的候选，候选序列必须有限以免死循环。
-# 2. 实测：<undecided: 需要同一用户同名复制次数分布实测，确认候选上界够用>
-# 3. 推导：copy2…copy199 覆盖人工重试量级；耗尽后退化为 4 位随机 hex（仍保证唯一）。
-# 4. 运行期默认：200（候选上界，provisional：未测量、可调；不含随机兜底）。
-# 5. 覆盖：无。
-PERSONAL_LOOP_NAME_TRY_MAX = 200
+# B2（QA 第 10 轮 / PR #4659）：标识截断上界与确定性候选上界都没有实测或带编号业务要求
+# 支撑，因此改成配置项，未配置时不发明数字（台账见
+# docs/10-design/grape-context/pending-values.md）：
+#   GRAPE_PERSONAL_LOOP_NAME_MAX      未配置 → 不截断（源标识原样保留，唯一性由后缀/唯一索引兜底）
+#   GRAPE_PERSONAL_LOOP_NAME_TRY_MAX  未配置 → 不试确定性后缀，直接给随机后缀
+# 待测量：<undecided: 需要线上个人 Loop 标识长度分布与同名复制次数分布实测>
+def _env_optional_int(name: str) -> "int | None":
+    """读非负整数配置；缺省/非法返回 None（= 未配置）。"""
+    raw = str(os.environ.get(name, "")).strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+PERSONAL_LOOP_NAME_MAX: "int | None" = _env_optional_int("GRAPE_PERSONAL_LOOP_NAME_MAX")
+PERSONAL_LOOP_NAME_TRY_MAX: "int | None" = _env_optional_int("GRAPE_PERSONAL_LOOP_NAME_TRY_MAX")
 
 
 def _personal_scene_names(user_id: str) -> set[str]:
@@ -4942,14 +4945,25 @@ def _personal_tags(value) -> str:
 
 
 def _free_personal_name(base: str, taken: set[str]) -> str:
-    base = (base or "").strip()[:PERSONAL_LOOP_NAME_MAX] or "loop"
+    """取一个未被占用的个人 Loop 标识。
+
+    截断上界与确定性候选上界都来自配置（未配置则不截断 / 不试确定性后缀），
+    未配置时直接落到随机后缀兜底；唯一索引仍是最终保证。
+    """
+    base = (base or "").strip()
+    if PERSONAL_LOOP_NAME_MAX:
+        base = base[:PERSONAL_LOOP_NAME_MAX]
+    base = base or "loop"
     if base not in taken:
         return base
-    for i in range(2, PERSONAL_LOOP_NAME_TRY_MAX):
-        cand = f"{base}-copy{i if i > 2 else ''}"[:PERSONAL_LOOP_NAME_MAX]
+    for i in range(2, PERSONAL_LOOP_NAME_TRY_MAX or 0):
+        cand = f"{base}-copy{i if i > 2 else ''}"
+        if PERSONAL_LOOP_NAME_MAX:
+            cand = cand[:PERSONAL_LOOP_NAME_MAX]
         if cand not in taken:
             return cand
-    return f"{base[:PERSONAL_LOOP_NAME_MAX - 8]}-{os.urandom(2).hex()}"
+    stem = base[:max(0, PERSONAL_LOOP_NAME_MAX - 8)] if PERSONAL_LOOP_NAME_MAX else base
+    return f"{stem}-{os.urandom(2).hex()}"
 
 
 def _require_personal_scene_owner(scene: dict, user: dict, action: str) -> None:
@@ -5120,7 +5134,10 @@ def copy_scene_to_personal(scene_id: str, body: CopySceneToPersonalRequest | Non
     name = _free_personal_name(base_name, _personal_scene_names(uid))
     # 展示名只存用户可见原文：重名后缀属于「界面语言相关」的修饰，由前端按当前语言
     # 拼装（locale `apply_scene_copy_suffix`），后端不落中文（QA D1）。
-    display = (body.display_name or src.get("display_name") or name).strip()[:PERSONAL_LOOP_NAME_MAX] or name
+    display = (body.display_name or src.get("display_name") or name).strip()
+    if PERSONAL_LOOP_NAME_MAX:
+        display = display[:PERSONAL_LOOP_NAME_MAX]
+    display = display or name
     renamed = name != base_name
 
     tpl = _loop_market_template(src_market_id)
@@ -5291,7 +5308,8 @@ def _ai_fill_normalize(data: dict, valid_l2: dict) -> dict:
 def _ai_fill_generate(body: SceneAiFillRequest) -> dict:
     """生成 Loop 元信息（同步核心函数，只被异步作业调用）。
 
-    QA A4（PR #4659）：新增开放接口要求 <200ms 返回，而这里是一次 2–4s 的 LLM 调用，
+    QA A4（PR #4659）：新增开放接口要求 <200ms 返回，而这里是一次 LLM 往返
+    （耗时未测量，见 scene_ai_jobs 的 <undecided> 记录），
     因此对外只暴露「提交作业 + 轮询结果」两个端点，本函数不作为 HTTP 入口。
     """
     from src.kernel.llm import (AI_FILL_MAX_TOKENS, LLMConfigError, LLMRequestError,
@@ -5329,7 +5347,7 @@ def _ai_fill_generate(body: SceneAiFillRequest) -> dict:
                          "(display_name/description/tags/intro) from the current node skills and an "
                          "optional instruction. Returns 202 with a job id; poll "
                          "`GET /scenes/market/ai-fill/{job_id}` for the result. Async keeps the new "
-                         "endpoint well under the <200ms budget (one LLM round trip is 2–4s).",
+                         "endpoint well under the <200ms budget (one LLM round trip; latency is not measured).",
              status_code=202)
 @audited
 def market_ai_fill(body: SceneAiFillRequest, user: dict = Depends(require_no_session_token)):

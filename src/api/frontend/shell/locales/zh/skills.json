@@ -541,6 +541,7 @@
   "loop_personal_tag": "个人 Loop",
   "loop_edit": "编辑信息",
   "loop_ai_running": "生成中…",
+  "loop_ai_unavailable": "AI 快速编辑未配置（等待实测或产品要求）",
   "loop_ai_done": "已按 AI 建议填好，可直接微调",
   "loop_ai_failed": "AI 编辑失败，请稍后重试",
   "loop_name_label": "Loop 名称",

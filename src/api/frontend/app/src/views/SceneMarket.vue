@@ -626,7 +626,7 @@
           />
           <button
             class="me-cmd-run"
-            :disabled="aiFilling || editCtx.saving"
+            :disabled="!AI_FILL_ENABLED || aiFilling || editCtx.saving"
             @click="aiFillMeta('all')"
           >
             {{ aiFilling && editCtx.aiTarget === 'all' ? tt('loop_ai_running') : tt('loop_ai_regen_all') }}
@@ -639,7 +639,7 @@
             <span class="me-hd-t">{{ tt('loop_sec_basic') }}</span>
             <button
               class="me-sec-ai"
-              :disabled="aiFilling || editCtx.saving"
+              :disabled="!AI_FILL_ENABLED || aiFilling || editCtx.saving"
               @click="aiFillMeta('base')"
             >
               {{ aiFilling && editCtx.aiTarget === 'base' ? tt('loop_ai_running') : '✦ ' + tt('loop_ai_sec') }}
@@ -672,7 +672,7 @@
             <span class="me-hd-t">{{ tt('loop_sec_gen') }}</span>
             <button
               class="me-sec-ai"
-              :disabled="aiFilling || editCtx.saving"
+              :disabled="!AI_FILL_ENABLED || aiFilling || editCtx.saving"
               @click="aiFillMeta('tags')"
             >
               {{ aiFilling && editCtx.aiTarget === 'tags' ? tt('loop_ai_running') : '✦ ' + tt('loop_ai_retag') }}
@@ -711,7 +711,7 @@
             <span class="me-hd-t">{{ tt('loop_sec_intro') }}</span>
             <button
               class="me-sec-ai"
-              :disabled="aiFilling || editCtx.saving"
+              :disabled="!AI_FILL_ENABLED || aiFilling || editCtx.saving"
               @click="aiFillMeta('intro')"
             >
               {{ aiFilling && editCtx.aiTarget === 'intro' ? tt('loop_ai_running') : '✦ ' + tt('loop_ai_rewrite_intro') }}
@@ -732,7 +732,7 @@
             </div>
             <button
               class="me-row-ai"
-              :disabled="aiFilling || editCtx.saving"
+              :disabled="!AI_FILL_ENABLED || aiFilling || editCtx.saving"
               @click="aiFillMeta(slot.key)"
             >
               {{ aiFilling && editCtx.aiTarget === slot.key ? '…' : '✦' }}
@@ -790,7 +790,7 @@ import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import SceneApplyGuideDialog from './SceneApplyGuideDialog.vue'
 import { buildGuide } from './scene-apply-guide'
-import { pluginsEnabled } from '@/lib/features'
+import { pluginsEnabled, sceneAiConfig } from '@/lib/features'
 import { nextSceneName as pickSceneName } from '@/lib/scene-name'
 import { sceneSummary } from '../lib/plainTextSummary.js'
 
@@ -806,6 +806,7 @@ function tt(key) {
   return v && v !== full ? v : keyDefaults[key] || key
 }
 const keyDefaults = {
+  "loop_ai_unavailable": "AI 快速编辑未配置（等待实测或产品要求）",
   "loop_sec_basic": "基本信息",
   "loop_sec_gen": "分类与标签",
   "loop_sec_intro": "Loop 介绍",
@@ -1248,15 +1249,14 @@ const editL2Opts = computed(function () {
   })
 })
 const EDIT_MAX_TAGS = 6
-// AI 填写是后台作业（POST 202 + 轮询）。B2 数值五源（PR #4659）：
-// 1. Spec：一次点击的结果必须在用户可等待的时间内出现，超时要能明确失败重试。
-// 2. 实测：<undecided: 需要单次 LLM 生成耗时分布实测；1.2s 为可见进度与请求量的折中>
-// 3. 推导：90s ≈ 20 次 × 单次轮询间隔上限（单次生成的耗时上限未测量，按数秒量级假设），
-//    覆盖排队（后端 4 并发 + 32 排队）带来的等待。
-// 4. 运行期默认：1200ms / 90000ms（provisional：未测量、可调）。
-// 5. 覆盖：无（前端常量；后端作业 TTL 见 scene_ai_jobs.JOB_TTL_SECONDS 五源）。
-const AI_FILL_POLL_INTERVAL_MS = 1200
-const AI_FILL_POLL_MAX_MS = 90000
+// AI 填写是后台作业（POST 202 + 轮询）。B2（PR #4659）：轮询间隔与总超时都由服务端
+// 配置下发（window.__FEATURES__.scene_ai，见 src/api/frontend_flags.py）；未配置时
+// **不落默认值**，AI 快速编辑整块不可用并提示，避免按未测量的节奏硬跑。
+const sceneAi = sceneAiConfig()
+const AI_FILL_ENABLED = (typeof sceneAi.pollIntervalMs === 'number'
+  && typeof sceneAi.pollMaxMs === 'number')
+const AI_FILL_POLL_INTERVAL_MS = AI_FILL_ENABLED ? sceneAi.pollIntervalMs : 0
+const AI_FILL_POLL_MAX_MS = AI_FILL_ENABLED ? sceneAi.pollMaxMs : 0
 // 自定义 Loop 介绍的四个可编辑槽（与详情页介绍卡同口径，来自注册表）
 const editIntroSlots = computed(introSlotsWithTitles)
 function commitEditTag() {
@@ -1304,7 +1304,7 @@ function openEdit() {
   editCtx.aiNote = ''
   editCtx.open = true
 }
-// 轮询 AI 填写作业：1.2s 一次、最长 90s；作业过期（404）直接提示重试，不静默失败
+// 轮询 AI 填写作业：间隔/总超时来自服务端配置；作业过期（404）直接提示重试，不静默失败
 function pollAiFillJob(jobId, waited) {
   return G.API.get('/scenes/market/ai-fill/' + encodeURIComponent(jobId)).then(function (r) {
     if (!r) throw new Error(tt('loop_ai_failed'))
@@ -1321,6 +1321,10 @@ function pollAiFillJob(jobId, waited) {
 
 function aiFillMeta(target) {
   // target: all / base / tags / intro / <intro slot key>
+  if (!AI_FILL_ENABLED) {
+    G.app.showToast(tt('loop_ai_unavailable'))
+    return
+  }
   const d = detail.value || {}
   if (!d.id || aiFilling.value || editCtx.saving) return
   const scope = target || 'all'
@@ -1881,7 +1885,7 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
       applyCtx.sceneName = picked
     } else {
       // 阶梯用尽（QA I-3）：保持原名并亮出冲突文案，交给用户手改，不得把输入框清空
-      applyCtx.sceneNameError = tt('apply_scene_name_conflict')
+      applyCtx.sceneNameError = tt('apply_scene_name_conflict_inline')
     }
   })
   // 分支与自定义配置不再由弹窗维护：工作分支由系统在应用时自动生成
@@ -1986,7 +1990,7 @@ function doApplyScene(sceneId, owner, repoName, sceneDisplayName) {
             applyCtx.autoRenamed = true
             confirmApply()
           } else {
-            applyCtx.sceneNameError = msg || tt('apply_scene_name_conflict')
+            applyCtx.sceneNameError = msg || tt('apply_scene_name_conflict_inline')
           }
         })
         return

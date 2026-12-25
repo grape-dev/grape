@@ -26,17 +26,37 @@ from src.domains.mgmt.routes import scenes as S  # noqa: E402
 
 
 class PersonalNameTest(unittest.TestCase):
+    """B2（PR #4659 第 10 轮）：截断/候选上界来自配置，未配置时不发明数字。"""
+
+    def setUp(self):
+        self._max, self._tries = S.PERSONAL_LOOP_NAME_MAX, S.PERSONAL_LOOP_NAME_TRY_MAX
+
+    def tearDown(self):
+        S.PERSONAL_LOOP_NAME_MAX, S.PERSONAL_LOOP_NAME_TRY_MAX = self._max, self._tries
+
     def test_free_name_keeps_base_when_unused(self):
         self.assertEqual(S._free_personal_name("通用开发", set()), "通用开发")
 
-    def test_free_name_suffixes_when_taken(self):
+    def test_unconfigured_keeps_source_name_untruncated(self):
+        S.PERSONAL_LOOP_NAME_MAX, S.PERSONAL_LOOP_NAME_TRY_MAX = None, None
+        self.assertEqual(S._free_personal_name("x" * 60, set()), "x" * 60)
+
+    def test_unconfigured_conflict_falls_back_to_random_suffix(self):
+        S.PERSONAL_LOOP_NAME_MAX, S.PERSONAL_LOOP_NAME_TRY_MAX = None, None
+        got = S._free_personal_name("通用开发", {"通用开发"})
+        self.assertRegex(got, r"^通用开发-[0-9a-f]{4}$")
+        self.assertNotIn(got, {"通用开发"})
+
+    def test_configured_candidates_apply_truncation(self):
+        S.PERSONAL_LOOP_NAME_MAX, S.PERSONAL_LOOP_NAME_TRY_MAX = 40, 200
         self.assertEqual(S._free_personal_name("通用开发", {"通用开发"}), "通用开发-copy")
         self.assertEqual(S._free_personal_name("通用开发", {"通用开发", "通用开发-copy"}),
                          "通用开发-copy3")
-
-    def test_free_name_fallback_for_empty_and_long_base(self):
-        self.assertEqual(S._free_personal_name("", set()), "loop")
         self.assertEqual(len(S._free_personal_name("x" * 60, set())), 40)
+
+    def test_empty_base_falls_back_to_structural_name(self):
+        self.assertEqual(S._free_personal_name("", set()), "loop")
+        self.assertEqual(S._free_personal_name("   ", {"loop"})[:4], "loop")
 
 
 class PersonalTagsTest(unittest.TestCase):
@@ -219,7 +239,11 @@ class AiFillJobTest(unittest.TestCase):
         self.assertIsNone(scene_ai_jobs.result("nope"))
 
     def test_prune_never_evicts_running_jobs(self):
-        """CS7-07：超限淘汰只挑终态，进行中的作业必须保留（否则线程回来找不到登记项）。"""
+        """CS7-07：超限淘汰只挑终态，进行中的作业必须保留（否则线程回来找不到登记项）。
+
+        B2（第 10 轮）：并发/排队改成配置项后，本用例显式给出容量（未配置时默认串行
+        且不排队，第 2 条提交就会被 429 拒），再验证淘汰只挑终态。
+        """
         from src.domains.mgmt import scene_ai_jobs
 
         gate = threading.Event()
@@ -228,16 +252,19 @@ class AiFillJobTest(unittest.TestCase):
             gate.wait(timeout=5)
             return {"ok": True}
 
-        running_ids = [scene_ai_jobs.submit(_slow) for _ in range(3)]
+        saved = (scene_ai_jobs.JOB_MAX_RUNNING, scene_ai_jobs.JOB_MAX_PENDING,
+                 scene_ai_jobs.JOB_MAX_ENTRIES)
+        scene_ai_jobs.JOB_MAX_RUNNING, scene_ai_jobs.JOB_MAX_PENDING = 3, 3
         try:
-            original = scene_ai_jobs.JOB_MAX_ENTRIES
+            running_ids = [scene_ai_jobs.submit(_slow) for _ in range(3)]
             scene_ai_jobs.JOB_MAX_ENTRIES = 1  # 强制触发淘汰
             for _ in range(3):
                 scene_ai_jobs.submit(lambda: {"ok": True})
             for jid in running_ids:
                 self.assertIsNotNone(scene_ai_jobs.result(jid))
         finally:
-            scene_ai_jobs.JOB_MAX_ENTRIES = original
+            (scene_ai_jobs.JOB_MAX_RUNNING, scene_ai_jobs.JOB_MAX_PENDING,
+             scene_ai_jobs.JOB_MAX_ENTRIES) = saved
             gate.set()
         for _i in range(80):
             if all((scene_ai_jobs.result(j) or {}).get("status") == "done" for j in running_ids):
@@ -250,7 +277,7 @@ class AiFillJobTest(unittest.TestCase):
         """CS7-07：并发+排队超限必须明确拒绝（Busy → 429），而不是无界堆线程。"""
         from src.domains.mgmt import scene_ai_jobs
 
-        limit = scene_ai_jobs.JOB_MAX_RUNNING + scene_ai_jobs.JOB_MAX_PENDING
+        limit = scene_ai_jobs._running_limit() + scene_ai_jobs._pending_limit()
         gate = threading.Event()
         accepted = []
         with mock.patch.object(scene_ai_jobs, "_live_locked", return_value=limit):

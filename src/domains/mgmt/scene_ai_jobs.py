@@ -5,51 +5,65 @@
 必然超时并被判 A4 不符合。
 
 形态：POST 提交拿 `job_id`（202），GET 轮询取结果。作业表是**进程内**的短生命周期
-登记（默认保留 10 分钟、上限 200 条），只承载一次 UI 交互的结果：
+登记（保留期与容量来自 env 配置；**两者都未配置时不按时间过期、每次提交先清空
+终态作业**，见下面 `JOB_*` 配置项），只承载一次 UI 交互的结果：
 
 - 结果是可重新生成的（同一 Loop 再点一次即可），因此不做持久化，也不需要迁移表；
 - 多进程部署下轮询可能落到别的进程（job 查不到 → 前端重新提交一次，语义安全）；
 - 进程重启丢失进行中的作业，同样由前端重提交兜底。
 
-容量控制（QA CS7-07）：执行走**有界线程池**（默认 4 并发、最多 32 个排队），排队超限
+容量控制（QA CS7-07）：执行走**有界线程池**（并发/排队来自 env 配置；未配置时串行
+执行且不排队），排队超限
 直接拒绝（`Busy` → HTTP 429），避免高并发把线程与外部 LLM 打满；淘汰只挑**终态**
 作业，进行中的作业不会被清理，线程结束时也一定找得到自己的登记项。
 
 模块只依赖标准库，避免给场景路由带额外的 DB/异步框架依赖。
 """
+import os
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-# B2 数值五源（架构守护 PR #4659）：作业登记是进程内、只承载一次 UI 交互的结果。
-# 1. Spec：前端最多轮询 90s（SceneMarket.AI_FILL_POLL_MAX_MS），结果取走后即可丢弃。
-# 2. 来源：<undecided: 需要单次 LLM 生成的耗时分布（P50/P95）实测>；本文件不再声称任何
-#    「实测 N 秒」——此前写「实测 2–4s」但没有任何压测/生产指标记录支撑。
-# 3. 推导：TTL 取前端窗口的 ~6 倍（600s = 90s × 6.7），覆盖排队 + 用户切页回来再取；
-#    比这更长的保留只会占内存，短于 90s 会让轮询中的作业提前消失。
-# 4. 运行期默认：600.0 秒（provisional：未测量、可按实测调整；仓库既有事实只有
-#    「前端轮询窗口 90s」一条，比例来自它对 TTL 的推导，不是测量结论）。
-# 5. 覆盖：无（模块常量；如需调整须同时核对前端 90s 上限）。
-JOB_TTL_SECONDS = 600.0
-# 1. Spec：单进程只服务一次会话期的 UI 交互，登记表是内存兜底不是缓存层。
-# 2. 来源：<undecided: 需要单次 LLM 生成的耗时分布（P50/P95）与并发排队时长实测>
-# 3. 推导：200 条 ≈ 并发+排队（36）的 5.5 倍，覆盖连续重试而不持续增长。
-# 4. 运行期默认：200（条，provisional：未测量、可调；超出只淘汰终态里最旧的）。
-# 5. 覆盖：无。
-JOB_MAX_ENTRIES = 200
-# 1. Spec：LLM 是外部依赖，必须给并发设硬上限，避免拖垮进程与网关配额。
-# 2. 来源：<undecided: 需要 LLM 网关在该并发下的 P95 延迟与限流阈值实测>
-# 3. 推导：4 ≈ 单实例同时在编辑的人数上限（内部工具，弹窗编辑并非常驻操作）。
-# 4. 运行期默认：4（并发，provisional：未测量、可调）。
-# 5. 覆盖：无。
-JOB_MAX_RUNNING = 4
-# 1. Spec：排队必须有界，超限要明确拒绝（429）而不是无界堆线程。
-# 2. 来源：<undecided: 需要真实提交速率与平均排队时长实测>
-# 3. 推导：32 = 8 × 并发上限，吸收一次集中点击而不让内存随流量线性增长。
-# 4. 运行期默认：32（条，provisional：未测量、可调）。
-# 5. 覆盖：无。
-JOB_MAX_PENDING = 32
+# B2（架构守护 PR #4659 / QA 第 10 轮）：TTL / 容量 / 并发 / 排队 / 错误截断五项都没有
+# 实测或带编号的业务要求支撑，因此**代码里不再落最终值**——全部改成配置项，未配置时走
+# 保守语义（不发明数字）；台账见 docs/10-design/grape-context/pending-values.md。
+#
+#   GRAPE_SCENE_AI_JOB_TTL_SECONDS   未配置 → 不按时间淘汰终态作业
+#   GRAPE_SCENE_AI_JOB_MAX_ENTRIES   未配置 → 每次提交前清空全部终态作业（只留进行中）
+#   GRAPE_SCENE_AI_JOB_MAX_RUNNING   未配置 → 串行（线程池 max_workers=1）
+#   GRAPE_SCENE_AI_JOB_MAX_PENDING   未配置 → 不排队（饱和即 429）
+#   GRAPE_SCENE_AI_ERROR_MAX_CHARS   未配置 → 不截断错误文本
+#
+# 需要测量才能定的仍是同一件事：<undecided: 需要单次 LLM 生成耗时分布（P50/P95）、
+# 并发提交速率与 LLM 网关限流阈值实测>。
+def _env_number(name: str) -> "float | None":
+    """读非负数值配置；缺省/非法一律返回 None（= 未配置，走保守语义）。"""
+    raw = str(os.environ.get(name, "")).strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+JOB_TTL_SECONDS: "float | None" = _env_number("GRAPE_SCENE_AI_JOB_TTL_SECONDS")
+JOB_MAX_ENTRIES: "int | None" = None if (v := _env_number("GRAPE_SCENE_AI_JOB_MAX_ENTRIES")) is None else int(v)
+JOB_MAX_RUNNING: "int | None" = None if (v := _env_number("GRAPE_SCENE_AI_JOB_MAX_RUNNING")) is None else max(1, int(v))
+JOB_MAX_PENDING: "int | None" = None if (v := _env_number("GRAPE_SCENE_AI_JOB_MAX_PENDING")) is None else int(v)
+ERROR_MAX_CHARS: "int | None" = None if (v := _env_number("GRAPE_SCENE_AI_ERROR_MAX_CHARS")) is None else int(v)
+
+
+def _running_limit() -> int:
+    """并发上限；未配置 → 1（串行，结构性最小值，不是并发测量值）。"""
+    return JOB_MAX_RUNNING if JOB_MAX_RUNNING is not None else 1
+
+
+def _pending_limit() -> int:
+    """排队上限；未配置 → 0（不排队，饱和直接 429）。"""
+    return JOB_MAX_PENDING if JOB_MAX_PENDING is not None else 0
 
 _TERMINAL = ("done", "failed")
 
@@ -68,16 +82,24 @@ def _executor() -> ThreadPoolExecutor:
     if _EXECUTOR is None:
         with _LOCK:
             if _EXECUTOR is None:
-                _EXECUTOR = ThreadPoolExecutor(max_workers=JOB_MAX_RUNNING,
+                _EXECUTOR = ThreadPoolExecutor(max_workers=_running_limit(),
                                                thread_name_prefix="scene-ai-fill")
     return _EXECUTOR
 
 
 def _prune_locked(now: float) -> None:
     """清理过期与超限的**终态**作业；running 一律保留（否则线程回来找不到登记项）。"""
-    for k, v in list(_JOBS.items()):
-        if v.get("status") in _TERMINAL and now - float(v.get("updated_at") or 0) > JOB_TTL_SECONDS:
-            _JOBS.pop(k, None)
+    if JOB_TTL_SECONDS is not None:
+        for k, v in list(_JOBS.items()):
+            if (v.get("status") in _TERMINAL
+                    and now - float(v.get("updated_at") or 0) > JOB_TTL_SECONDS):
+                _JOBS.pop(k, None)
+    if JOB_MAX_ENTRIES is None:
+        # 未配置容量上限：提交前清空全部终态作业（只保留进行中的），不发明条数上限
+        for k, v in list(_JOBS.items()):
+            if v.get("status") in _TERMINAL:
+                _JOBS.pop(k, None)
+        return
     overflow = len(_JOBS) - JOB_MAX_ENTRIES
     if overflow > 0:
         finished = [(k, v) for k, v in _JOBS.items() if v.get("status") in _TERMINAL]
@@ -99,7 +121,7 @@ def submit(fn, *, kind: str = "") -> str:
     now = time.time()
     with _LOCK:
         _prune_locked(now)
-        if _live_locked() >= JOB_MAX_RUNNING + JOB_MAX_PENDING:
+        if _live_locked() >= _running_limit() + _pending_limit():
             raise Busy("AI 生成任务繁忙，请稍后重试")
         _JOBS[job_id] = {"job_id": job_id, "kind": kind, "status": "running",
                          "created_at": now, "updated_at": now,
@@ -115,10 +137,10 @@ def submit(fn, *, kind: str = "") -> str:
                 msg = str(detail.get("message") or detail.get("error_code") or detail)
             else:
                 msg = str(detail or exc)
-            # 错误文本截断（B2 五源）：1) Spec：失败原因要能回显给用户；2) 来源：
-            # <undecided: 需要网关/LLM 异常串长度分布实测>；3) 推导：500 覆盖多数
-            # cause 链且不撑爆轮询响应；4) 运行期默认：500（provisional，未测量、可调）；5) 覆盖：无。
-            payload = {"status": "failed", "result": None, "error": msg[:500]}
+            # 错误文本截断由 GRAPE_SCENE_AI_ERROR_MAX_CHARS 决定，未配置时不截断
+            # （<undecided: 需要网关/LLM 异常串长度分布实测> 才能定上界）。
+            payload = {"status": "failed", "result": None,
+                       "error": msg if ERROR_MAX_CHARS is None else msg[:ERROR_MAX_CHARS]}
         with _LOCK:
             job = _JOBS.get(job_id)
             if job is None:
