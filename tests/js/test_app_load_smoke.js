@@ -52,6 +52,7 @@ const sandbox = {
   API: { get: () => Promise.resolve({}), post: () => Promise.resolve({}), put: () => Promise.resolve({}), del: () => Promise.resolve({}) },
   I18N: { t: (k) => k, getLang: () => 'zh', init: () => {} },
   fmtLocalTime: () => '-',
+  fmtTimestamp8: () => '-',
   fetch: () => Promise.resolve({ json: () => Promise.resolve({}) }),
   console: { log: () => {}, error: () => {}, warn: () => {}, info: () => {} },
   setTimeout, clearTimeout, setInterval, clearInterval,

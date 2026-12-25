@@ -164,6 +164,7 @@ function loadApp(dom, localStorage, opts, sessionStore) {
     API,
     I18N: { t: (k) => k, getLang: () => 'zh' },
     fmtLocalTime: (v) => String(v || ''),
+    fmtTimestamp8: (v) => String(v || ''),
     console: { log() {}, error() {}, warn() {} },
     fetch: () => Promise.resolve({ json: () => Promise.resolve({}) }),
     setTimeout, clearTimeout, setInterval, clearInterval,
