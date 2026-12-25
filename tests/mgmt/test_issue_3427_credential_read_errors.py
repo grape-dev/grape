@@ -75,10 +75,16 @@ def _upsert_rc(repo_key: str, value: str):
 def _add_managed(repo_key: str, full_name: str, host_user_id: str = "0"):
     o, r = repo_key.split(":", 1)[1].split("/", 1)
     with db_lock:
-        db.cursor().execute(
+        c = db.cursor()
+        c.execute(
             "INSERT OR REPLACE INTO managed_repos "
             "(repo_key, repo_owner, repo_name, full_name, host_user_id) VALUES (?,?,?,?,?)",
             (repo_key, o, r, full_name, host_user_id))
+        # [P1-4 2026-12-19] API Key 现在必须走 managed_repos 归属校验：fixture 补
+        # user_repos 关联（测试身份 id=2），对齐真实租户事实。
+        c.execute(
+            "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+            "VALUES (?,?,?,?,0,1)", (2, repo_key, o, r))
         db.commit()
 
 
@@ -93,6 +99,7 @@ def _clean():
         c = db.cursor()
         for rk in (RK, RK2, RK_PATH_B, RK_GC):
             c.execute("DELETE FROM managed_repos WHERE repo_key=?", (rk,))
+            c.execute("DELETE FROM user_repos WHERE repo_key=? AND user_id=2", (rk,))
             c.execute("DELETE FROM grape_t_repo_credentials WHERE repo_key=?", (rk,))
         c.execute("DELETE FROM meta WHERE key IN "
                   "('global_bot_github_token','global_bot_github_status',"
@@ -109,6 +116,7 @@ def _clean():
         c = db.cursor()
         for rk in (RK, RK2, RK_PATH_B, RK_GC):
             c.execute("DELETE FROM managed_repos WHERE repo_key=?", (rk,))
+            c.execute("DELETE FROM user_repos WHERE repo_key=? AND user_id=2", (rk,))
             c.execute("DELETE FROM grape_t_repo_credentials WHERE repo_key=?", (rk,))
         c.execute("DELETE FROM meta WHERE key IN "
                   "('global_bot_github_token','global_bot_github_status',"
@@ -333,10 +341,16 @@ def _patch_host_network(monkeypatch, rec):
                         lambda *a, **k: 1000)
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager.find_existing_webhook",
                         lambda *a, **k: None)
-    monkeypatch.setattr(
-        "src.domains.mgmt.user.repo_manager._github_req",
-        lambda *a, **k: {"id": 999, "permissions": {"admin": True},
-                         "owner": {"login": "i3427-user"}})
+
+    def _fake_gh_req(method, url, token=None, *a, **k):
+        # Issue #7632：GET /hooks 在仓库没有 hook 时返回 []（合法响应）；旧 fake 对
+        # 所有 URL 返回 dict 属非真实形态，会让「空列表＝没有 hook」被判成查询失败。
+        if method == "GET" and str(url).endswith("/hooks"):
+            return []
+        return {"id": 999, "permissions": {"admin": True},
+                "owner": {"login": "i3427-user"}}
+
+    monkeypatch.setattr("src.domains.mgmt.user.repo_manager._github_req", _fake_gh_req)
 
 
 def test_host_no_credentials_400_token_missing_and_host_error(monkeypatch):
@@ -680,7 +694,7 @@ def test_create_task_missing_falls_back_to_legacy_user_token(monkeypatch):
                         lambda *a, **k: "legacy-user-token")
     captured = {}
 
-    from src.api import issues_center as _ic
+    from src.domains.runtime import issues_center as _ic
 
     def _fake_find(api_token, owner, repo, title, provider="", **kwargs):
         captured["token"] = api_token

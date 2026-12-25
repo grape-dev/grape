@@ -43,7 +43,8 @@ grape issues clarify --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"message":"..."
 # Issue 列表（历史全貌/判断重复）
 grape issues list --owner {owner} --repo {repo} --json-out
 # 澄清时显式声明待用户补充（置 awaiting_input + 触达；vod/issue 会话可用，changed:true=成功）。`--issue_id` 用注入的 `$GRAPE_ISSUE_ID`（未注入降级 `issues detail` 的 `id`），非 ISSUE_NUMBER
-grape issues awaiting-input --issue_id {issue_id} --json '{"questions":"...","reason":"..."}' --json-out
+# questions 收字符串或字符串数组（数组按换行拼接、去空项）
+grape issues awaiting-input --issue_id {issue_id} --json '{"questions":["问题1","问题2"],"reason":"..."}' --json-out
 # PUT   ✅ 可执行（`--issue_id/--json`，变更命令）
 grape issues status
 # GET   ✅ 可执行（`--json-out`）

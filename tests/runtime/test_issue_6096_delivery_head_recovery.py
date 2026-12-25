@@ -13,6 +13,7 @@ raise `WorkspaceBaselineError(reason=delivery_head_unrefreshable)`，任务在 a
 """
 from __future__ import annotations
 
+import os
 import subprocess
 
 import pytest
@@ -149,6 +150,60 @@ def test_unrefreshable_triggers_reset_and_recovers(src_repo, monkeypatch):
     assert len(resets) == 1, "重试前必须执行一次 workspace reset 同源动作"
     assert resets[0].get("reason") == "delivery_head_unrefreshable"
     assert resets[0].get("pr_number") == ""
+
+
+def _insert_running_task(task_id, cwd, issue_session_id):
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR IGNORE INTO issue_agent_session"
+            " (id, repo_key, agent_type, issue_id) VALUES (?,?,?,?)",
+            (issue_session_id, RK, "qa", ISSUE))
+        c.execute(
+            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt,"
+            " repo_key, agent_type, issue_session_id, status, cwd)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (task_id, "s-" + task_id, 1, "p", RK, "qa",
+             issue_session_id, "running", cwd))
+        db.commit()
+
+
+def _drop_task_rows(task_ids, session_ids=()):
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        for tid in task_ids:
+            c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
+        for sid in session_ids:
+            c.execute("DELETE FROM issue_agent_session WHERE id=?", (sid,))
+        db.commit()
+
+
+def test_unrefreshable_reset_allows_current_running_task_row(src_repo, monkeypatch):
+    """交付重置面自身排除：当前任务 running 行 cwd=工位时不得把 reset 自锁成拒绝。"""
+    init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
+    real_avail = repogit.ensure_delivery_commit
+    avail_calls = {"n": 0}
+
+    def _flaky_avail(base, sha, **kw):
+        avail_calls["n"] += 1
+        if avail_calls["n"] == 1:
+            return _fail_avail_result()
+        return real_avail(base, sha, **kw)
+
+    monkeypatch.setattr(repogit, "ensure_delivery_commit", _flaky_avail)
+    issue_dir = repogit.issue_dir_for(RK, "qa", ISSUE)
+    _insert_running_task("t-6096-self", issue_dir, ISSUE)
+    try:
+        wt = repogit.ensure_issue_worktree(
+            RK, "qa", ISSUE, delivery_sha=init_sha, delivery_ref="main",
+            task_id="t-6096-self")
+        assert wt and os.path.isdir(wt)
+        assert _head(wt) == init_sha
+        assert avail_calls["n"] == 2, "自身 running 行不得阻止自动 reset 后重试"
+    finally:
+        _drop_task_rows(["t-6096-self"], [ISSUE])
 
 
 def test_unrefreshable_reset_refused_stays_fail_closed(src_repo, monkeypatch):

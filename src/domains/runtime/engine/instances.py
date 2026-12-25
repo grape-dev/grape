@@ -43,6 +43,74 @@ def canonical_engine(engine_name: str | None) -> str:
     return best_val if best_key else "opencode"
 
 
+def canonical_engine_exact(engine_name: str | None) -> str:
+    """Canonical/alias normalization from the descriptor meta only.
+
+    The first colon segment is the engine slot of composite names (sandbox
+    ``engine:template:provider:id`` / legacy ``engine:session:credential``); the
+    whole string is matched exactly otherwise. No prefix inference — a name that
+    is neither a canonical id nor a declared alias yields ``""`` so callers can
+    fail closed and keep the original value.
+    """
+    from src.domains.runtime.engine.descriptor import get_registry
+    n = (engine_name or "").strip().lower()
+    if not n:
+        return ""
+    return get_registry().resolve(n.split(":", 1)[0])
+
+
+def normalize_engine_name(engine_name: str | None) -> str:
+    """Write-side normalization: canonicalize the engine slot, keep composite tail.
+
+    ``AISHELL`` -> ``hwcloud``; ``aishell:tpl:prov:1`` -> ``hwcloud:tpl:prov:1``.
+    Unresolvable values are returned unchanged (fail-closed, no guessing).
+    """
+    raw = (engine_name or "").strip()
+    if not raw:
+        return raw
+    canonical = canonical_engine_exact(raw)
+    if not canonical:
+        return raw
+    _, sep, tail = raw.partition(":")
+    return f"{canonical}{sep}{tail}" if sep else canonical
+
+
+def engine_uid_seed_name(engine_name: str | None) -> str:
+    """Name seed for ``engine_uid`` derivation: the canonical engine form.
+
+    Engines without cloud anchors derive ``engine_uid`` over the name, so every
+    derivation path — registration, local refresh, anchor rebase, and the
+    backfill/rederive migrations — must feed the same string. Registration
+    persists the canonical name, hence canonical is the seed: feeding the raw
+    reported alias instead makes one row derive two uids and rebase its
+    reference track on the next rederive.
+    """
+    return normalize_engine_name(engine_name)
+
+
+def canonical_engine_of_runtime(name: str | None, runtime_info=None) -> str:
+    """Canonical engine of a stored runtime row.
+
+    Registration writes ``runtime_info.engine_type`` as the authoritative engine
+    anchor; validate it against the descriptor meta before trusting it, then fall
+    back to the row ``name``. Empty means "cannot attribute" (fail-closed).
+    """
+    import json
+    ri = runtime_info
+    if isinstance(ri, str):
+        try:
+            ri = json.loads(ri) if ri.strip() else {}
+        except (ValueError, TypeError):
+            ri = {}
+    hint = ri.get("engine_type") if isinstance(ri, dict) else ""
+    from src.domains.runtime.engine.descriptor import get_registry
+    reg = get_registry()
+    resolved = reg.resolve(str(hint or ""))
+    if resolved:
+        return resolved
+    return canonical_engine_exact(name)
+
+
 def page_type_of_instance(engine_name: str | None) -> str:
     n = (engine_name or "").strip().lower()
     if not n:

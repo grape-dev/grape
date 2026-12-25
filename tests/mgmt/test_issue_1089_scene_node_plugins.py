@@ -137,7 +137,7 @@ class TestApplyCredentialNegotiation:
         repo = _unique_repo()
         repo_key = f"gitcode:o1089/{repo}"
         scene_id = f"custom-plug-{uuid.uuid4().hex[:6]}"
-        from src.api.pipeline_config import create_custom_scene
+        from src.domains.mgmt.pipeline_config import create_custom_scene
         create_custom_scene(
             scene_id=scene_id, name=scene_id, description="",
             repo_key=repo_key, nodes=_chain([
@@ -166,7 +166,7 @@ class TestApplyCredentialNegotiation:
         repo_key = f"gitcode:o1089/{repo}"
         set_credential(991, "plugin:cred-req-plugin", {"ak": "AK", "sk": "SK"})
         scene_id = f"custom-plug-{uuid.uuid4().hex[:6]}"
-        from src.api.pipeline_config import create_custom_scene
+        from src.domains.mgmt.pipeline_config import create_custom_scene
         create_custom_scene(
             scene_id=scene_id, name=scene_id, description="",
             repo_key=repo_key, nodes=_chain([
@@ -187,7 +187,7 @@ class TestApplyCredentialNegotiation:
         repo = _unique_repo()
         repo_key = f"gitcode:o1089/{repo}"
         scene_id = f"custom-plug-{uuid.uuid4().hex[:6]}"
-        from src.api.pipeline_config import create_custom_scene
+        from src.domains.mgmt.pipeline_config import create_custom_scene
         create_custom_scene(
             scene_id=scene_id, name=scene_id, description="",
             repo_key=repo_key, nodes=_chain([

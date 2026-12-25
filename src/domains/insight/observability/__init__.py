@@ -6,6 +6,7 @@
 启用方式：设置环境变量 METRICS_ADDR（如 127.0.0.1:9090）。
 默认禁用——不设置则不启动 metrics server，中间件也不挂载（零开销）。
 """
+import logging
 import os
 import time
 
@@ -109,6 +110,7 @@ from src.kernel.release_guard_metrics import install as _install_release_guard_m
 # Issue #4183：任务会话 get-or-create 失败指标（grape_task_conversation_ensure_failed_total{reason}）。
 # 旧 Issue 重派撞唯一索引后的「1062 兜底仍查不到」由 WARNING 升级为可巡检指标。
 from src.kernel.task_conversation_metrics import install as _install_task_conversation_metrics
+from src.kernel.chat_conv_index_metrics import install as _install_chat_conv_index_metrics
 # Issue #3999：stage 解析 ident 观测指标（grape_gsb_issue_card_invalid_ident_total{provider}）。
 # provider hop 420/422 的成因已由 #4065 消除，本指标把「ident 无法归一为卡片主键」
 # 从静默回落变成可巡检计数；收集器定义在 kernel，这里注册进本模块 registry。
@@ -117,6 +119,7 @@ from src.kernel.gsb.issue_card_metrics import install as _install_issue_card_met
 # grape_event_cascade_converge_degraded_total{missing}）。此前 1054 缺列导致收敛 100% 失败，
 # 只有一条被吞的 WARNING；收集器定义在 kernel，这里注册进本模块 registry。
 from src.kernel.cascade_converge_metrics import install as _install_cascade_converge_metrics
+from src.kernel.runtime_swallow_metrics import install as _install_runtime_swallow_metrics
 # Issue #6048：agent_tasks 创建/入队失败指标（grape_create_task_failed_total{reason} /
 # grape_create_task_consecutive_failures{repo_key}）。此前创建失败只有一条日志、事件停在
 # running 由 sweeper 判死；收集器定义在 kernel，这里注册进本模块 registry。
@@ -134,6 +137,11 @@ from src.kernel.issue_create_metrics import install as _install_issue_create_met
 # outcome=promoted|probe_failed）——「状态变更型投递被提级为创建」与
 # 「卡片探针失败导致提级不生效」此前都只能 grep 日志，这里变成可巡检的计数器。
 from src.kernel.issue_entry_metrics import install as _install_issue_entry_metrics
+# Issue #6814：caller 级 issue 读永久失败指标（grape_issue_read_caller_fail_total{repo_key,
+# status_code,operation}）。个人仓/跨组织仓 403 24h 4,561 条、窗口内 0 成功，此前只有
+# 窗口去重日志，无法按仓/状态/操作聚合；收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.issue_read_caller_metrics import install as _install_issue_read_caller_metrics
+from src.kernel.pr_read_metrics import install as _install_pr_read_metrics
 # Issue #6536：业务 API 注入守护探测指标（grape_business_api_probe_total{outcome,source} /
 # grape_business_api_guard_fallback_total{reason}），让守护是否命中成功路径可巡检。
 # 收集器定义在 kernel，这里注册进本模块 registry。
@@ -142,6 +150,9 @@ from src.kernel.business_api_probe_metrics import install as _install_business_a
 # 此前 sandbox-status 422 只被吞成 WARNING，一个窗口无人发现；收集器定义在 kernel，
 # 这里注册进本模块 registry。
 from src.kernel.sandbox_status_metrics import install as _install_sandbox_status_metrics
+# Issue #4809：云沙箱孤儿 / 任务状态错位 / 槽位泄漏三计数器。silent timeout 后终态
+# 上报丢失导致僵尸沙箱占死唯一并发槽，#metrics 需可查；收集器定义在 kernel，这里注册。
+from src.kernel.sandbox_orphan_metrics import install as _install_sandbox_orphan_metrics
 # db_lock 的等待/持锁直方图与持有者 gauge（owner = 归一化请求路径）。
 # 与 lock_instrument 的慢锁计数器互补：这里看「等了多久、谁在持」，那里看「临界区在哪」。
 from src.kernel.db_lock_metrics import install as _install_db_lock_metrics
@@ -163,11 +174,17 @@ from src.kernel.chat_queue_metrics import install as _install_chat_queue_metrics
 # （同 #4219 的教训）。install 前 record 是 no-op，worker 包不带 prometheus_client 也能 import。
 from src.kernel.beta_apply_metrics import install as _install_beta_apply_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
+# Issue #7100 R3：IM seen-message 批量落库结果（grape_im_seen_flush_total{outcome}）。
+# 落库失败与待写队列超界丢弃经计数暴露，DB 不可写时可巡检。
+from src.kernel.im_seen_metrics import install as _install_im_seen_metrics
+from src.kernel.im_dedup_metrics import install as _install_im_dedup_metrics
 # Issue #6090：codearts per-task 数据目录覆盖计数（grape_codearts_data_dir_overridden_total）。
 # #5370 的计数此前由 codearts 业务模块顶层自建并直接向本域取 registry——worker 包不带
 # prometheus_client 时每次启动刷一条 "counter unavailable" WARNING。收集器下沉 kernel
 # （kernel 不依赖 domains），在这里注册进本模块 registry，主控 /metrics 口径不变。
 from src.kernel.codearts_metrics import install as _install_codearts_metrics
+from src.kernel.audit.metrics import install as _install_audit_metrics
+from src.kernel.scene_skill_scope_metrics import install as _install_scene_skill_scope_metrics
 
 _install_gsb_metrics(registry)
 _install_org_metrics(registry)
@@ -179,47 +196,126 @@ from src.kernel.service_lifecycle import install_metrics as _install_service_lif
 _install_service_lifecycle_metrics(registry)
 
 _install_obs_metrics(registry)
+_install_audit_metrics(registry)
 _install_claim_metrics(registry)
 _install_chat_queue_metrics(registry)
 _install_beta_apply_metrics(registry)
 # Issue #4362/#4385：runs 反查端点 + PR 审查去重守卫（架构闸 B-4）。
 _install_runs_dedupe_metrics(registry)
+# Issue #7100 R3：IM 去重批量落库结果。
+_install_im_seen_metrics(registry)
+_install_im_dedup_metrics(registry)
 # Issue #3848：启动期降级（component/reason 两维度）——把「本来只能 grep 日志」的
 # 启动降级变成可巡检指标；未安装前 record 是 no-op。
 _install_startup_metrics(registry)
 _install_comment_metrics(registry)
 _install_release_guard_metrics(registry)
 _install_task_conversation_metrics(registry)
+_install_chat_conv_index_metrics(registry)
 _install_cascade_converge_metrics(registry)
+_install_runtime_swallow_metrics(registry)
 _install_create_task_metrics(registry)
 _install_session_scope_metrics(registry)
 _install_issue_create_metrics(registry)
 _install_issue_entry_metrics(registry)
+_install_issue_read_caller_metrics(registry)
+_install_pr_read_metrics(registry)
 _install_business_api_probe_metrics(registry)
 _install_sandbox_status_metrics(registry)
+_install_sandbox_orphan_metrics(registry)
 _install_issue_card_metrics(registry)
 # 交接校验（handoff guard）：自报完成的判定结果 + 巡检告警投递结果——
 # 两段能力都是「静默兜底」，不接指标就只能翻日志才知道是否真的在生效。
 from src.kernel.handoff_metrics import install as _install_handoff_metrics
 
 _install_handoff_metrics(registry)
+# Prompt/tool policy gate counters (untrusted content blocked, policy deny /
+# shadow / tool-deny / error). Collectors live in kernel; registered here so
+# shadow-rule tuning and fail-closed behaviour are visible on /metrics.
+from src.kernel.policy_metrics import install as _install_policy_metrics
+
+_install_policy_metrics(registry)
+from src.kernel.probe_stale_observability import install as _install_probe_stale_observability
+
+_install_probe_stale_observability(registry)
+# Issue #7178：A2A 同轮复用 / 取代计数（grape_a2a_dedup_hit_total{path} /
+# grape_a2a_superseded_total{reason}）。此前这两条路径只有 log.info，无法观测
+# 去重是否真的在收敛并列 running。收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.a2a_round_metrics import install as _install_a2a_round_metrics
+
+_install_a2a_round_metrics(registry)
 # Issue #6445：provider 空响应观测指标（grape_provider_empty_response_total{engine,outcome}）。
 # 此前只有进程内计数器 + ERROR 日志，/metrics 上看不到该失败类别；收集器定义在 kernel，
 # 这里注册进本模块 registry，/metrics 才能带出。
 from src.kernel.provider_empty_metrics import install as _install_provider_empty_metrics
 
 _install_provider_empty_metrics(registry)
+# Issue #7350：非法 REPO_FULL_NAME 注入指标
+# （grape_repo_identity_invalid_total{source,provider}）。注入侧把账号名/纯属主名
+# 当成仓库全名时，此前只有下游 derive_repo_identity 回退 WARNING，/metrics 上没有
+# 可按来源归因的序列；收集器定义在 kernel，这里注册进本模块 registry。
+from src.kernel.repo_identity_metrics import install as _install_repo_identity_metrics
+
+_install_repo_identity_metrics(registry)
 # Issue #3906：webhook 投递/拒绝指标（grape_webhook_deliveries_total{provider} /
 # grape_webhook_rejected_total{provider,reason}）。此前「某仓 42% 投递被 403」只存在于日志，
 # 没有分母就没有比率，告警无从下手；收集器定义在 kernel，这里注册进本模块 registry。
 from src.kernel.webhook_metrics import install as _install_webhook_metrics
 
 _install_webhook_metrics(registry)
+# 运行期故障面计数器（grape_batch_fault_total{kind,detail} —— wrapper 身份不一致 /
+# 物化等待超时），只落日志时 Grafana 无面板可观测。
+from src.kernel.batch_fault_metrics import install as _install_batch_fault_metrics
+
+_install_batch_fault_metrics(registry)
+# Issue #6125：需求归属解析指标（grape_user_attribution_total{outcome,provider,repo}）——
+# 「归因两跳全 miss → user_id 永久落 0」此前只有一行进程 WARNING，没有命中/未命中比例
+# 就没有告警；用户名不进 label（无界基数），明细落日志与待认领台账
+# `grape_t_user_attribution_pending`。deploy/alerts.yml 的两条归属告警以此为源。
+from src.kernel.user_attribution_metrics import install as _install_user_attribution_metrics
+
+_install_user_attribution_metrics(registry)
+# Issue #6677：推送凭据健康状态指标（grape_credential_health_total{provider,health}）——
+# 「凭据过期/撤权」此前只有逐仓 UI 徽标与 INFO 日志，无法聚合与告警；用户名与令牌
+# 不进 label。deploy/alerts.yml 的 GrapeCredentialHealthDegraded 以此为源。
+from src.kernel.credential_health_metrics import install as _install_credential_health_metrics
+
+_install_credential_health_metrics(registry)
+# Issue #7347（架构守护 A13）：PAT 403 → 同用户 OAuth 回落指标
+# （grape_pat_403_oauth_fallback_total{outcome}）。该回落是静默兜底——命中时错误码不变、
+# 换凭据再打一次上游、成功即把 403 吞成 200；审计行走异步队列且会丢最旧、只能到用户级，
+# 既有 credential_health 计数器又不覆盖 vcs 读路径，于是「是否真在生效」在 /metrics 上不可见。
+from src.kernel.pat_fallback_metrics import install as _install_pat_fallback_metrics
+
+_install_pat_fallback_metrics(registry)
+# Issue #6849：CloudWAF 拦截环境阻断指标（grape_waf_blocked_total{status,source}）——
+# 418 此前被上报降级层当批次级失败拆批后静默 dropped，/metrics 上没有该失败类别；
+# 收集器定义在 kernel，这里注册进本模块 registry，deploy/alerts.yml 的
+# GrapeWafBlockedBurst 以此为源。
+from src.kernel.waf_blocked_metrics import install as _install_waf_blocked_metrics
+
+_install_waf_blocked_metrics(registry)
 # Issue #3740：RepoBotToken 历史列回落 counter。降噪后日志不再承担全量计数，
 # 回落规模与仓库分布由 grape_repo_bot_legacy_fallback_total{provider,repo} 兜底。
 from src.kernel.repo_bot_observability import install as _install_repo_bot_observability
 
 _install_repo_bot_observability(registry)
+# Issue #7171：合入结果一致性（landed_sha）对账指标
+# （grape_landed_sha_status_total{status,decision} /
+# grape_landed_sha_source_snapshot_total{outcome}）——合入分叉/快照失配的比例与趋势
+# 在 /metrics 上按状态聚合；收集器定义在 kernel，这里注册进本模块 registry，
+# deploy/alerts.yml 的 GrapeLandedShaMismatch 以此为源。
+from src.kernel.landed_sha_metrics import install as _install_landed_sha_metrics
+
+_install_landed_sha_metrics(registry)
+
+from src.kernel.vcs_token_metrics import install as _install_vcs_token_metrics
+
+_install_vcs_token_metrics(registry)
+
+from src.kernel.grape_context_metrics import install as _install_grape_context_metrics
+
+_install_grape_context_metrics(registry)
 
 # Issue #4203：进程级内存指标（worker 主进程 + 引擎子进程 RSS + cgroup 限额）。
 # gauge 定义在 process_memory（install 模式，与 kernel metrics 一致），这里注册进
@@ -231,6 +327,10 @@ from src.domains.insight.observability.process_memory import (
 )
 
 _install_process_memory(registry)
+
+from src.domains.insight.observability.obs_trace_metrics import install as _install_trace_metrics
+
+_install_trace_metrics(registry)
 
 # Issue #4445：节点 /tmp（tmpfs）水位 + janitor 清理量指标（拉取时采样）。
 from src.domains.insight.observability.tmp_usage import (
@@ -248,6 +348,31 @@ from src.domains.insight.observability.codearts_tasks import (
 
 _install_codearts_tasks(registry)
 
+# Issue #6887（PR #3848 架构守护 A13）：进程 orphan 巡检计数指标（拉取时采样）。
+from src.domains.insight.observability.proc_orphan import (
+    install as _install_proc_orphan,
+    collect_proc_orphan_metrics,
+)
+
+_install_proc_orphan(registry)
+
+# Issue #7455 R5：worker 节点 legacy_env 通道 401/403 累计量（拉取时采样，心跳落库通路）。
+from src.domains.insight.observability.vcs_token_legacy import (
+    install as _install_vcs_token_legacy,
+    collect_vcs_legacy_auth_metrics,
+)
+
+_install_vcs_token_legacy(registry)
+
+# Worker-side prompt policy gate counters: heartbeat-carried cumulative sums in
+# grape_t_node_metrics, exported as grape_node_policy_* series at scrape time.
+from src.domains.insight.observability.node_policy import (
+    install as _install_node_policy,
+    collect_node_policy_metrics,
+)
+
+_install_node_policy(registry)
+
 # Issue #4374：worker 节点根分区容量水位（可用字节/总量/已用%/inode）。
 # gauge 定义在 node_disk（install 模式），采样在 on_metrics_scrape 拉取时执行；
 # 盘满节点因此能在 /metrics 与告警中心可见，而不是只留在任务 reasoning 里。
@@ -258,6 +383,17 @@ from src.domains.insight.observability.node_disk import (
 
 _install_node_disk(registry)
 
+# A13：Worker 拉取式管理任务（§10.23）+ Provider 凭据校验的指标。收集器定义在
+# kernel（mgmt 业务代码只调 record_*，install 前 no-op，worker 包不带
+# prometheus_client 也能 import）；这里注册进本模块 registry，队列积压与过期租约
+# 在 on_metrics_scrape 抓取时现算（只在 enqueue/claim 刷新会停在旧深度）。
+from src.domains.insight.observability.worker_jobs import (
+    install as _install_worker_jobs,
+    collect_sandbox_worker_job_metrics,
+)
+
+_install_worker_jobs(registry)
+
 # Issue #4374：claim 磁盘预检跳过计数（grape_claim_skip_disk_total{host,reason}）。
 # 收集器定义在 kernel（runtime engine 可直接调用，不反向依赖 insight）。
 from src.kernel.claim_disk_metrics import install as _install_claim_disk_metrics
@@ -266,6 +402,7 @@ _install_claim_disk_metrics(registry)
 
 # Issue #6090：codearts data-dir-overridden 计数器（未安装前 record 是 no-op）。
 _install_codearts_metrics(registry)
+_install_scene_skill_scope_metrics(registry)
 
 HTTP_IN_FLIGHT = Gauge(
     "grape_http_in_flight_requests",
@@ -509,6 +646,28 @@ TASK_QUEUE_STARVED = Counter(
     "grape_task_queue_starved_total",
     "Queued pool tasks whose tag+scope matched zero claimable engines (starved queue).",
     ["pool_tag", "repo_key"],
+    registry=registry,
+)
+
+# Issue #7400：tag→引擎映射空集——池内不存在任何绑定该 tag 的引擎（数学空集）。
+# 与 grape_task_queue_starved_total 区分：后者是「有该 tag 引擎但无候选」的宽信号，
+# 本指标只收窄到「该 tag 在池内没有任何引擎能力行」，归因口径与判死侧
+# tag_map_empty（capability_mismatch 家族）同源，不再混记 unclaimed。
+TASK_POOL_TAG_EMPTY = Counter(
+    "grape_task_pool_tag_empty_total",
+    "Queued pool tasks whose tag maps to zero engines (empty tag->engine set).",
+    ["pool_tag", "repo_key", "reason"],
+    registry=registry,
+)
+
+# Issue #4471：等待信号计数——任务在「已派发未认领」（waiting_claim）或
+# 「已认领未建会话」（claimed_no_session）段落越过阈值（900s / 600s）。
+# 这是**可观测性盲区补齐**：只告警不判死（默认），与 queue_starved 的「无候选」
+# 语义区分——本指标说明「有引擎/有认领方，但任务迟迟未启动」。
+TASK_WAITING_CLAIM = Counter(
+    "grape_task_waiting_claim_total",
+    "Tasks stuck in dispatched-but-unclaimed / claimed-without-session past their timeout.",
+    ["phase", "agent_type", "repo_key"],
     registry=registry,
 )
 
@@ -783,6 +942,40 @@ def record_task_queue_starved(pool_tag: str, repo_key: str) -> None:
         return
 
 
+def record_task_pool_tag_empty(pool_tag: str, repo_key: str,
+                               reason: str = "tag_map_empty") -> None:
+    """Issue #7400：观测一次「tag→引擎映射空集」判死/收敛。
+
+    reason 复用判死归因桶名（tag_map_empty），使 900s 安全网、入队闸门与 queued
+    sweeper 对同一事实使用同一词典；pool_tag/repo_key 缺失按 unknown 兜底，
+    异常一律吞掉（埋点不阻断 sweeper）。
+    """
+    try:
+        TASK_POOL_TAG_EMPTY.labels(
+            pool_tag=(pool_tag or "unknown"),
+            repo_key=(repo_key or "unknown"),
+            reason=(reason or "tag_map_empty"),
+        ).inc()
+    except Exception:  # noqa: BLE001
+        return
+
+
+def record_task_waiting_claim(phase: str, agent_type: str, repo_key: str) -> None:
+    """Issue #4471：观测一次等待信号（waiting_claim / claimed_no_session）。
+
+    去重由 ``waiting_claim.SIGNAL_MARKER`` 的持久化标记保证（每任务每阶段一次）；
+    phase/agent_type/repo_key 缺失按 unknown 兜底，异常一律吞掉（埋点不阻断 sweeper）。
+    """
+    try:
+        TASK_WAITING_CLAIM.labels(
+            phase=(phase or "unknown"),
+            agent_type=(agent_type or "unknown"),
+            repo_key=(repo_key or "unknown"),
+        ).inc()
+    except Exception:  # noqa: BLE001
+        return
+
+
 def record_repo_dispatch_lease_wait(repo_key: str, seconds: float):
     """Issue #3963：观测一次 repo-dispatch 租约等待的耗时（含排队）。
 
@@ -930,6 +1123,56 @@ RUNTIME_TAGS_PROBE_FAILURES = Counter(
     registry=registry,
 )
 
+
+ENGINE_PROBE_FAILURES_METRIC = "grape_engine_probe_failure_total"
+
+ENGINE_PROBE_REASONS = ("cli_missing", "enospc", "edquot", "disk_io_error", "other")
+
+ENGINE_PROBE_FAILURES = Counter(
+    ENGINE_PROBE_FAILURES_METRIC,
+    "Runtime backend capability probe failures classified by terminal/transient reason: "
+    "cli_missing = engine CLI permanently absent (terminal), others are transient.",
+    ["host", "reason"],
+    registry=registry,
+)
+
+
+def record_engine_probe_failure(reason: str = "other", host: str | None = None) -> None:
+    """记录一次引擎探活失败（reason 归一，未知桶按 other 计数，不丢数）。
+
+    ``host`` 传被观测 runtime 的 host_name（定位缺 CLI 的 worker）；缺省回退
+    观测服务端 hostname，仅为旧调用方保留。
+    """
+    r = (reason or "").strip().lower()
+    if r not in ENGINE_PROBE_REASONS:
+        r = "other"
+    h = (str(host or "").strip()[:120]) or _metric_host()
+    ENGINE_PROBE_FAILURES.labels(host=h, reason=r).inc()
+
+
+def _metric_host() -> str:
+    import socket
+    try:
+        return (socket.gethostname() or "").strip()[:120] or "unknown"
+    except Exception:
+        return "unknown"
+
+
+ENGINE_INSTALL_DENIED_METRIC = "grape_engine_install_denied_total"
+
+ENGINE_INSTALL_DENIED = Counter(
+    ENGINE_INSTALL_DENIED_METRIC,
+    "Engine claim denials because the remote runtime reports installed=0 "
+    "(shadow counter for the installed gate).",
+    registry=registry,
+)
+
+
+def record_engine_install_denied() -> None:
+    """记录一次远端 installed=0 认领拒绝。"""
+    ENGINE_INSTALL_DENIED.inc()
+
+
 # Issue #3772：no_progress 无进展检测扫描失败计数。
 # 扫描入口异常此前仅一条 WARNING 后 return 0（本轮不检测），生产上看不出检测停摆。
 # 由 runtime scheduler 记录，deploy/alerts.yml GrapeNoProgressScanFailing 规则消费。
@@ -941,6 +1184,43 @@ NO_PROGRESS_SCAN_FAILURES = Counter(
     "No-progress detection scan failures reported by the runtime scheduler.",
     registry=registry,
 )
+
+
+# Issue #6792：停摆重派次数与成功率。
+# 计数按是否换引擎打标签；成功率是「重派后已达终态 completed 的比例」，由
+# no_progress_policy 周期性刷新（聚合查询有成本，不按扫描逐次写）。
+NO_PROGRESS_REDISPATCH_TOTAL_METRIC = "grape_runtime_no_progress_redispatch_total"
+
+NO_PROGRESS_REDISPATCH_TOTAL = Counter(
+    NO_PROGRESS_REDISPATCH_TOTAL_METRIC,
+    "No-progress tasks re-dispatched after a stall, labelled by whether the engine switched.",
+    ["engine_switched"],
+    registry=registry,
+)
+
+NO_PROGRESS_REDISPATCH_SUCCESS_RATIO_METRIC = \
+    "grape_runtime_no_progress_redispatch_success_ratio"
+
+NO_PROGRESS_REDISPATCH_SUCCESS_RATIO = Gauge(
+    NO_PROGRESS_REDISPATCH_SUCCESS_RATIO_METRIC,
+    "Share of re-dispatched no-progress tasks that later reached status=completed.",
+    registry=registry,
+)
+
+
+def record_no_progress_redispatch(engine_switched: bool = False) -> None:
+    """记录一次停摆重派（engine_switched 反映本轮是否换到另一台引擎）。"""
+    NO_PROGRESS_REDISPATCH_TOTAL.labels(
+        engine_switched="1" if engine_switched else "0").inc()
+
+
+def set_no_progress_redispatch_success_ratio(ratio) -> None:
+    """刷新重派成功率（非数值/负数归 0）。"""
+    try:
+        value = max(0.0, float(ratio))
+    except (TypeError, ValueError):
+        value = 0.0
+    NO_PROGRESS_REDISPATCH_SUCCESS_RATIO.set(value)
 
 
 # ===== env_extra 存量明文行（Issue #3770）=====
@@ -1039,6 +1319,29 @@ ENV_EXTRA_DECRYPT_FAILURES = Counter(
 )
 
 
+# ===== repo/webhook 凭据解密失败 =====
+# 读取入口此前各自 try/except 后静默返回空串，密钥环变更时表现为「全平台 token
+# 变空、投递全 403」却无指标可告警。已迁移的读侧入口（webhook_secret/bot 配置、
+# rc 凭据、平台验签列等）走 decrypt_field_or_empty，失败按 (field, provider) 计数
+# 并打 WARNING；其余历史直接解密点仍需逐步收拢。field/provider 为低基数字典值。
+REPO_CREDENTIAL_DECRYPT_FAILURES_METRIC = "grape_repo_credential_decrypt_failures_total"
+
+REPO_CREDENTIAL_DECRYPT_FAILURES = Counter(
+    REPO_CREDENTIAL_DECRYPT_FAILURES_METRIC,
+    "Repo/webhook credential field decrypt failures handled as empty, by field/provider. "
+    "Increase after keyring change means tokens/webhook secrets are being read as unset.",
+    ["field", "provider"],
+    registry=registry,
+)
+
+
+def record_repo_credential_decrypt_failure(field: str = "unknown", provider: str = "unknown"):
+    """凭据字段解密失败计数（超长/未知标签归一，防高基数）。"""
+    f = (field or "").strip()[:40] or "unknown"
+    p = (provider or "").strip().lower()[:40] or "unknown"
+    REPO_CREDENTIAL_DECRYPT_FAILURES.labels(field=f, provider=p).inc()
+
+
 def record_env_extra_decrypt_failure(code: str = "env_extra_decrypt_failed", kid: str = ""):
     """env_extra 解密失败计数（契约外 code 归 unknown：不丢数、不加高基数标签）。"""
     c = (code or "").strip().lower()
@@ -1068,9 +1371,26 @@ RUNTIME_ENV_CONTRACT_MISSING = Counter(
 )
 
 
-def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
-                                        var: str = ""):
-    """记一次契约变量缺失（维度缺省归 unknown；名字不在契约内也照记，不丢数）。"""
+# Issue #5030（PR 架构复审 F1）：「不适用」与「真缺失」必须可区分。分级后
+# GRAPE_ISSUE_ID / GRAPE_WORK_BRANCH 的「结构性不适用」只打 debug、退出 missing 计数；
+# 若没有等价计数，生产日志等级 ≥ INFO 时 debug 不入 Loki，真缺失被误降级时监控上与
+# 不适用完全同形。独立 Counter 让「不适用」可聚合、可与 missing 对比观测。
+RUNTIME_ENV_CONTRACT_NOT_APPLICABLE_METRIC = "grape_runtime_env_contract_not_applicable_total"
+
+RUNTIME_ENV_CONTRACT_NOT_APPLICABLE = Counter(
+    RUNTIME_ENV_CONTRACT_NOT_APPLICABLE_METRIC,
+    "Runtime env contract variables judged structurally not applicable (PR pseudo card / "
+    "repo without scene branch), by backend / agent_type / variable name. Compare with "
+    "grape_runtime_env_contract_missing_total: a sudden rise here can indicate a real "
+    "lookup failure being graded as not applicable.",
+    ["backend", "agent_type", "var"],
+    registry=registry,
+)
+
+
+def _runtime_env_contract_labels(backend: str = "", agent_type: str = "",
+                                 var: str = "") -> tuple:
+    """契约指标三元组的标签规范化（缺失/不适用两个 Counter 共用，防口径漂移）。"""
     # 标签值截断（B2 五源 = 规范/契约）：Prometheus 标签值无长度上限，但每个唯一值都是
     # 一条独立时间序列；这里取「够放已知取值 + 留前缀余量」的长度——
     # · 40：backend / agent_type 为短枚举（backend ≤10、agent_type ≤12，实测见
@@ -1081,7 +1401,44 @@ def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
     b = (backend or "").strip().lower()[:40] or "unknown"
     a = (agent_type or "").strip().lower()[:40] or "unknown"
     v = (var or "").strip().upper()[:48] or "UNKNOWN"
-    RUNTIME_ENV_CONTRACT_MISSING.labels(backend=b, agent_type=a, var=v).inc()
+    return b, a, v
+
+
+def record_runtime_env_contract_missing(backend: str = "", agent_type: str = "",
+                                        var: str = ""):
+    """记一次契约变量缺失（维度缺省归 unknown；名字不在契约内也照记，不丢数）。"""
+    RUNTIME_ENV_CONTRACT_MISSING.labels(
+        *(_runtime_env_contract_labels(backend, agent_type, var))).inc()
+
+
+def record_runtime_env_contract_not_applicable(backend: str = "", agent_type: str = "",
+                                               var: str = ""):
+    """记一次契约变量「结构性不适用」（与 missing 同标签口径，便于对比观测）。"""
+    RUNTIME_ENV_CONTRACT_NOT_APPLICABLE.labels(
+        *(_runtime_env_contract_labels(backend, agent_type, var))).inc()
+
+
+ENGINE_EXIT_METRIC = "grape_engine_exit_total"
+
+ENGINE_EXIT = Counter(
+    ENGINE_EXIT_METRIC,
+    "Engine non-zero exits by kind (killed=-9/-15 platform kill vs crash=engine "
+    "own failure), backend and agent_type (Issue #6743). stderr_empty=true marks "
+    "the crash-without-last-words form (exit!=0 with empty stderr) — the "
+    "unattributable failure that needs its own alerting.",
+    ["kind", "backend", "agent_type", "stderr_empty"],
+    registry=registry,
+)
+
+
+def record_engine_exit_metric(backend: str = "", agent_type: str = "",
+                              kind: str = "", stderr_empty: bool = False) -> None:
+    """记一次引擎非零退出（标签截断 + 缺省归 unknown：不丢数、不加高基数标签）。"""
+    k = (kind or "").strip().lower()[:16] or "unknown"
+    b = (backend or "").strip().lower()[:40] or "unknown"
+    a = (agent_type or "").strip().lower()[:40] or "unknown"
+    ENGINE_EXIT.labels(kind=k, backend=b, agent_type=a,
+                       stderr_empty="true" if stderr_empty else "false").inc()
 
 
 # ===== 认证就绪标记发布（Issue #6562）=====
@@ -1410,6 +1767,33 @@ def collect_rollup_metrics():
         pass
 
 
+_log = logging.getLogger("devops-bot")
+_ROTATION_PENDING_WARN_INTERVAL_SECONDS = 300.0
+_rotation_pending_warn_last: float | None = None
+
+
+def _refresh_security_rotation_pending() -> None:
+    """刷新 shared pending 时长指标；失败按 5 分钟限频告警，不再静默吞掉。"""
+    global _rotation_pending_warn_last
+    stage = "rotation_status"
+    try:
+        from src.kernel.security_rotation import rotation_status
+        status = rotation_status()
+        stage = "record_pending_status"
+        from src.kernel.security_rotation_metrics import record_pending_status
+        record_pending_status(status)
+    except Exception as exc:  # noqa: BLE001 - 指标抓取不能拖垮 /metrics，但必须留信号
+        now = time.monotonic()
+        if (_rotation_pending_warn_last is not None
+                and now - _rotation_pending_warn_last < _ROTATION_PENDING_WARN_INTERVAL_SECONDS):
+            return
+        _rotation_pending_warn_last = now
+        _log.warning(
+            "security rotation pending metrics refresh failed at %s: %s: %s",
+            stage, type(exc).__name__, exc,
+        )
+
+
 def on_metrics_scrape():
     """在 /metrics 端点被 scrape 时调用，触发 MySQL 指标采集 + BusinessSampler。
 
@@ -1426,5 +1810,23 @@ def on_metrics_scrape():
     collect_tmp_usage()
     # Issue #5370（第 4 轮复审 F1）：codearts per-task 目录残留（拉取时采样，心跳落库通路）
     collect_codearts_tasks_metrics()
+    # Issue #6887：进程 orphan 巡检计数（拉取时采样，心跳落库通路）
+    collect_proc_orphan_metrics()
+    # Issue #7455 R5：worker 节点 legacy_env 通道 401/403（心跳落库通路）
+    collect_vcs_legacy_auth_metrics()
+    # Worker-side prompt policy gate counters (heartbeat DB path)
+    collect_node_policy_metrics()
     # Issue #4374：worker 节点根分区水位（陈旧/消失的 runtime 显式归零）
     collect_node_disk()
+    # A13：Worker 拉取式管理任务队列积压/租约过期（DB 现算，enqueue/claim 之外
+    # 还要在抓取时刷新，否则队列排空后 gauge 会停在旧深度）。
+    collect_sandbox_worker_job_metrics()
+    # A13（CS3-08）：/metrics 抓取时刷新 shared pending 时长，避免告警为死规则。
+    # rotation_status() 保持纯只读；这里只做单一刷新点，失败时按限频记录阶段与异常类型。
+    _refresh_security_rotation_pending()
+
+# A13：安全密钥轮换/密钥环写入指标（runs/errors/duration/last_success/pending/keyring_writes）——
+# 轮换此前只有日志；deploy/alerts.yml 的 GrapeSecurityRotationFailed / Stale / PendingStale 以此为源。
+from src.kernel.security_rotation_metrics import install as _install_security_rotation_metrics
+
+_install_security_rotation_metrics(registry)

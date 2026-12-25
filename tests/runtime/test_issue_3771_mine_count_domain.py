@@ -213,9 +213,12 @@ def test_issue_count_goes_through_single_helper():
     marker = "SELECT COUNT(*) FROM issue WHERE {where}"
     assert src.count(marker) == 1, (
         f"issue 表 COUNT 应只有一处（_count_issues），实际 {src.count(marker)} 处")
-    assert marker in inspect.getsource(rt._count_issues)
-    assert "_rt_db.cursor()" in inspect.getsource(rt._count_issues), (
-        "COUNT 收口必须走 runtime 域代理 _rt_db")
+    helper = inspect.getsource(rt._count_issues)
+    assert marker in helper
+    assert "runtime_read(_rt_db)" in helper, (
+        "COUNT 收口必须走 runtime_read(_rt_db) 单一读通道")
+    assert "_rt_db.cursor()" not in helper, (
+        "COUNT 不得另起库分支/裸游标（与 runtime_read 重复）")
 
 
 def test_no_bare_process_db_cursor_in_issues_routes():

@@ -14,10 +14,11 @@ import base64 as _b64
 import urllib.request as _urllib
 import shutil as _shutil
 
-# `--self-check` 任务路径 import 失败时的退出码：与 78（sysexits.h EX_CONFIG，
-# root 拒绝）区分；安装脚本按非零码中止升级并保留旧 worker。79 无标准定名，
-# 在此显式登记来源（Issue #3490 预检约定），仅供 scripts/install-worker.* 判定。
-_EXIT_PREFLIGHT_FAILED = 79
+# `--self-check` 预检失败退出码：复用 isolated_pidns.EXIT_PREFLIGHT_FAILED
+# （单一来源；来源登记见其定义处）。
+from src.domains.runtime.engine.isolated_pidns import (
+    EXIT_PREFLIGHT_FAILED as _EXIT_PREFLIGHT_FAILED,
+)
 
 _CODEARTS_ALLOW_PERMS = [
     {"permission": "browser", "pattern": "*", "action": "ask"},
@@ -31,12 +32,17 @@ _CODEARTS_ALLOW_PERMS = [
 ]
 
 from src.kernel.config import log, CHAT_CWD_BASE, log_context
+from src.kernel.security_audit import strip_keyring_local_admin_env
 from src.domains.runtime.engine.client import CredentialRevokedError
 from src.domains.runtime.engine.metrics_collect import (
     _unix_metrics_psutil_fill, _windows_metrics_fallback, disk_capacity_snapshot,
 )
 from src.domains.runtime.engine.runtime_id_guard import RuntimeIdMissingError, RUNTIME_ID_MISSING
 from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
+# Issue #6187：探活缺省间隔的唯一来源（worker 周期探测 / server 新鲜窗口 / insight
+# 探活循环共用）——两侧缺省漂移会让「新鲜窗口(2×间隔) 短于间隔」重现 #700 healthy 抖动。
+from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
+from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 # Issue #4423：worker 侧 QA 交付环境装配与 direct 共用 repogit 交付段的唯一实现
 # （顶层符号导入 → tests/test_import_symbol_integrity.py 覆盖缺符号；此前 worker 侧
 #  `delivery_info` / `GRAPE_DELIVERY_*` 全文 0 命中，交付环境只存在于 direct 的注释里）。
@@ -57,6 +63,13 @@ from src.domains.runtime.engine.result_flags import (
     result_failure_reason as _result_failure_reason,
     result_is_error as _result_is_error,
 )
+
+# Issue #6757：claim 后无法执行而回队时的原因码。任务从未执行、只是没抢到可用槽位，
+# 与 sandbox_capacity_queue 同语义：服务端据此保留 created_at（不乱序）、按连续
+# throttle 转停放退避，避免「领取-退回」热循环。会话冲突与容量不足共用回队契约，
+# 仅 reason 区分现场。
+_WORKER_CAPACITY_QUEUE_REASON = "worker_capacity_queue"
+_SESSION_BUSY_QUEUE_REASON = "session_busy_queue"
 
 
 def _get_task_token(task: dict) -> str:
@@ -414,7 +427,10 @@ def _probe_step_timeout(default: float, deadline) -> float:
 
 
 def _acp_default_deadline() -> float:
-    return _time_mod.monotonic() + _acp_probe_timeout() * 2 + _ACP_PROMPT_TIMEOUT
+    # 无外部 deadline 时自设单次总预算：initialize / session/resume / session/new
+    # 三步（_acp_probe_timeout）+ prompt。resume 静默超时会挤占回落 new 的预算，
+    # 把本可成功的 new 截断成 no response → false fail 并触发整轮重试（Issue #6187 F3）。
+    return _time_mod.monotonic() + _acp_probe_timeout() * 3 + _ACP_PROMPT_TIMEOUT
 
 
 def _acp_probe_deadline(deadline=None) -> float:
@@ -539,12 +555,16 @@ def _acp_stderr_tail(proc, timeout: float = 1.0) -> str:
         return ""
 
 
+# 引擎探测间隔。Issue #6187（D）：缺省 600s → 1800s（30 分钟）——探针会话复用后，
+# 剩余噪声（每轮一次 prompt / title_generation）与频率线性相关；缺省值与解析单源在
+# probe_defaults（server 新鲜窗口 = 2×本值、insight 循环同源）。RUNTIME_PROBE_INTERVAL
+# 覆盖语义不变；非法值统一回退并告警（复审 F2：不再在导入期 ValueError）。
+_PROBE_INTERVAL = resolve_probe_interval_seconds()
+
 # Issue #2791（P1-13）：首探时延窗口。worker 安装/启动完成（注册成功、或重注册拾起
 # 「起机后新装的引擎」）属于「安装完成事件」，必须立即探测，失败按指数退避重试，
 # 把「安装完成 → 首探 ok」压进 60s（P95）。此前只有注册时的一次性探测 + 600s 周期，
 # 新装引擎实测要等约 10 分钟才第一次被判 ok（母单 #2747 P1-13）。
-_PROBE_INTERVAL = int(os.environ.get("RUNTIME_PROBE_INTERVAL", "600"))
-
 _PROBE_RETRY_BASE = float(os.environ.get("RUNTIME_PROBE_RETRY_BASE", "4"))
 _PROBE_RETRY_MAX = float(os.environ.get("RUNTIME_PROBE_RETRY_MAX", "20"))
 _PROBE_FIRST_WINDOW = float(os.environ.get("RUNTIME_PROBE_FIRST_WINDOW", "60"))
@@ -631,6 +651,22 @@ def _failure_stderr_hint(result) -> str:
     return (_redact(_text) if _redact is not None else _text)[-2000:]
 
 
+def _report_error_evidence(result) -> list:
+    """失败/完成上报的错误证据：一手错误帧在前，合成诊断以 synthetic 标记在后。
+
+    旧 payload 只有文本 errors 时按合成诊断上报——没有结构化帧的文本不能冒充
+    一手失败证据，收口因此只按结构判断完成证据。
+    """
+    if not isinstance(result, dict):
+        return []
+    frames = list(result.get("error_frames") or [])
+    diagnostics = list(result.get("diagnostics") or [])
+    if not frames and not diagnostics:
+        diagnostics = [{"message": str(e), "synthetic": True}
+                       for e in (result.get("errors") or []) if str(e or "").strip()]
+    return frames + diagnostics
+
+
 def _probe_hermes_acp(cli_path: str, deadline=None) -> dict:
     if deadline is None:
         result = _probe_hermes_acp_once(cli_path)
@@ -647,14 +683,309 @@ def _probe_hermes_acp(cli_path: str, deadline=None) -> dict:
         else:
             retry = _probe_hermes_acp_once(cli_path, deadline=_retry_deadline)
         if retry.get("status") != "fail":
-            retry["output"] = (str(retry.get("output", "")) +
-                               " (retried after cold-start timeout)").strip()
+            _retry_suffix = (
+                " (retried after stale probe session reset)"
+                if result.get("retry_reason") == "stale_probe_session"
+                else " (retried after cold-start timeout)")
+            retry["output"] = (str(retry.get("output", "")) + _retry_suffix).strip()
             retry["latency"] = round(float(retry.get("latency", 0) or 0), 1)
             return retry
         # 两次都失败：把第一次的原因保留下来（第二次可能只是排队更久）
         retry["error"] = f"{retry.get('error', '')} | first attempt: {result.get('error', '')}"
         return retry
     return result
+
+
+def _probe_state_base() -> str:
+    """探针状态/工作目录的基址：实例配置目录（``os_adapter.config_dir()``）。
+
+    Issue #6187：探针会话与固定 cwd 是实例级状态，必须按实例限域——同一 HOME 上跑
+    多个 worker（不同安装根）时，机器级家目录路径会让它们串用同一条会话与同一个
+    cwd（不同 HERMES_HOME 时则每轮回落 ``session/new``，降噪静默失效）。因此路径
+    只从实例解析入口派生，不在此另推导安装根：
+
+    - 默认目录安装 → ``~/.grape``（非 root）或 ``/etc/grape``（root），与实例既有
+      配置/pid/version 同目录；
+    - 自定义 ``--dir`` 安装 → ``<install>/etc``；
+    - 取不到（异常）→ ``""``，调用点降级：不读不写状态、cwd 回落临时目录。
+    """
+    try:
+        from src.domains.runtime.engine.os_adapter import config_dir
+        return config_dir()
+    except Exception as _e:  # noqa: BLE001 - 解析失败也要能探活（降级为临时目录）
+        log.debug(f"probe state base unavailable: {type(_e).__name__}: {_e}")
+        return ""
+
+
+def _probe_session_state_path() -> str:
+    """探针会话持久化文件：``<config_dir>/state/probe-session.json``（Issue #6187）。
+
+    跨进程/重启保持探针会话复用；按 cli 维度分桶，多引擎互不串用；按实例分目录，
+    同机多实例互不串用。
+    """
+    base = _probe_state_base()
+    if not base:
+        return ""
+    return os.path.join(base, "state", "probe-session.json")
+
+
+def _probe_workspace_path() -> str:
+    """固定探针工作目录：``<config_dir>/probe-workspace``（Issue #6187 B 项）。
+
+    替代 ``mkdtemp(prefix="hermes-probe-")``：cwd 稳定，Hermes 侧可按该目录识别
+    探针会话（配合约定见 docs/issue-6187/hermes-acp-probe-session-contract.md）。
+    按实例分目录——同一 HOME 上的两个 worker 不共用同一 cwd。
+    """
+    base = _probe_state_base()
+    if not base:
+        return ""
+    return os.path.join(base, "probe-workspace")
+
+
+def _probe_session_key(cli_path: str) -> str:
+    """探针会话状态的分桶键（engine/cli 维度；空路径归 ``hermes``）。"""
+    return (cli_path or "").strip() or "hermes"
+
+
+def _probe_session_fingerprint(cli_path: str) -> str:
+    """探针会话的凭据/配置指纹：只随“当前 Hermes 实际读取的配置/凭据”变化。
+
+    指纹 = config.yaml/.env 原文 + Hermes 配置引用到的变量（以及常见 provider
+    API key）的当前环境值。无关环境变量抖动不会触发会话重建；config/env 变了
+    旧会话的 launch credentials 就不再有效，需要作废重建。
+    """
+    import hashlib as _hashlib
+    import re as _re
+    h = _hashlib.sha256()
+    h.update((cli_path or "").encode("utf-8", errors="replace"))
+    hermes_home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    h.update(hermes_home.encode("utf-8", errors="replace"))
+    names = {
+        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "QWEN_API_KEY",
+        "DASHSCOPE_API_KEY", "OPENROUTER_API_KEY",
+    }
+    for name in ("config.yaml", ".env"):
+        fp = os.path.join(hermes_home, name)
+        try:
+            with open(fp, "rb") as _f:
+                raw = _f.read()
+        except OSError:
+            continue
+        h.update(name.encode("ascii"))
+        h.update(raw)
+        text = raw.decode("utf-8", errors="replace")
+        for m in _re.finditer(
+                r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                text):
+            names.add(m.group(1) or m.group(2))
+        if name == ".env":
+            for line in text.splitlines():
+                m = _re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+                if m:
+                    names.add(m.group(1))
+    for k in sorted(names):
+        val = os.environ.get(k)
+        if val is not None:
+            h.update(k.encode("utf-8", errors="replace"))
+            h.update(b"=")
+            h.update(val.encode("utf-8", errors="replace"))
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def _probe_session_entry_load(cli_path: str) -> dict:
+    """读取某个 cli_path 的持久化会话条目（含 sessionId/fingerprint）；缺失→{}。"""
+    import json as _json
+    path = _probe_session_state_path()
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as _f:
+            data = _json.load(_f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as _e:
+        log.debug(f"probe session state unreadable ({path}): {type(_e).__name__}: {_e}")
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    buckets = data.get("sessions")
+    if not isinstance(buckets, dict):
+        return {}
+    entry = buckets.get(_probe_session_key(cli_path))
+    return entry if isinstance(entry, dict) else {}
+
+
+def _probe_extract_session_id(result) -> str:
+    """从 ACP 响应中提取 sessionId（对齐 hermes_acp._extract_session_id 口径）。
+
+    hermes 的 session/resume 成功时把 id 回放在
+    ``_meta.hermes.sessionProvenance.acpSessionId``；未知 id 则**不报错**并返回
+    不含 sessionId 的结果（`agents/hermes_acp.py` 事故注记）。因此调用方必须按
+    「无 id = 复用失败」处理，绝不能把陈旧 id 带进 prompt。
+    """
+    if not result or not isinstance(result, dict):
+        return ""
+    sid = result.get("sessionId") or result.get("session_id")
+    if sid:
+        return sid
+    meta = result.get("_meta", {})
+    if isinstance(meta, dict):
+        provenance = meta.get("hermes", {})
+        if isinstance(provenance, dict):
+            hp = provenance.get("sessionProvenance", {})
+            if isinstance(hp, dict):
+                sid = hp.get("acpSessionId") or hp.get("currentHermesSessionId")
+                if sid:
+                    return sid
+    return ""
+
+
+def _probe_session_id_load(cli_path: str) -> str:
+    """读取持久化的探针 sessionId；任何异常/缺失 → ``""``（静默降级）。"""
+    entry = _probe_session_entry_load(cli_path)
+    sid = entry.get("sessionId")
+    return sid if isinstance(sid, str) else ""
+
+
+def _probe_session_state_write(path: str, data: dict) -> bool:
+    """原子写回整个 probe-session.json；调用方需持有 ``_probe_session_state_lock``。"""
+    import json as _json
+    import tempfile as _tempfile
+    parent = os.path.dirname(path)
+    tmp = ""
+    try:
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        _fd, tmp = _tempfile.mkstemp(
+            dir=parent or ".", prefix=".probe-session-", suffix=".tmp")
+        os.close(_fd)
+        with open(tmp, "w", encoding="utf-8") as _f:
+            _json.dump(data, _f)
+        os.replace(tmp, path)
+        tmp = ""
+        return True
+    except (OSError, TypeError, ValueError) as _e:
+        log.debug(f"probe session state write failed ({path}): {type(_e).__name__}: {_e}")
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError as _ce:
+                log.debug(f"probe session state tmp cleanup skipped: {type(_ce).__name__}: {_ce}")
+        return False
+
+
+def _probe_session_state_lock(path: str):
+    """跨进程互斥锁（独立 .lock 文件 + flock），保护状态文件的读-改-写。"""
+    import contextlib as _contextlib
+    try:
+        import fcntl as _fcntl
+    except ImportError:
+        _fcntl = None
+
+    @_contextlib.contextmanager
+    def _locked():
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if _fcntl is None:
+            yield
+            return
+        fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    return _locked()
+
+
+def _probe_session_id_save(cli_path: str, session_id: str, fingerprint: str = "") -> bool:
+    """写回探针 sessionId（锁内读-改-写 + 原子替换）；失败只 debug 并返回 False。
+
+    ``fingerprint`` 可由调用方传入（单次探活只算一次）；不传时按当前配置计算。
+    """
+    import json as _json
+    if not session_id:
+        return False
+    path = _probe_session_state_path()
+    if not path:
+        return False
+    _fp = fingerprint or _probe_session_fingerprint(cli_path)
+    try:
+        with _probe_session_state_lock(path):
+            data: dict = {"version": 1, "sessions": {}}
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as _f:
+                        _existing = _json.load(_f)
+                    if isinstance(_existing, dict) and isinstance(_existing.get("sessions"), dict):
+                        data["sessions"].update(_existing["sessions"])
+                except (OSError, ValueError) as _e:
+                    log.debug(f"probe session state merge skipped ({path}): "
+                              f"{type(_e).__name__}: {_e}")
+            data["sessions"][_probe_session_key(cli_path)] = {
+                "sessionId": session_id,
+                "fingerprint": _fp,
+                "updatedAt": _time_mod.strftime("%Y-%m-%dT%H:%M:%SZ", _time_mod.gmtime()),
+            }
+            return _probe_session_state_write(path, data)
+    except OSError as _e:
+        log.debug(f"probe session state not writable ({path}): {type(_e).__name__}: {_e}")
+        return False
+
+
+def _probe_session_id_delete(cli_path: str) -> bool:
+    """删除状态文件里某个 cli_path 的会话桶（锁内读-改-写 + 原子替换）。"""
+    import json as _json
+    path = _probe_session_state_path()
+    if not path or not os.path.exists(path):
+        return False
+    key = _probe_session_key(cli_path)
+    try:
+        with _probe_session_state_lock(path):
+            try:
+                with open(path, "r", encoding="utf-8") as _f:
+                    data = _json.load(_f)
+            except FileNotFoundError:
+                return False
+            except (OSError, ValueError) as _e:
+                log.debug(f"probe session state unreadable on delete ({path}): "
+                          f"{type(_e).__name__}: {_e}")
+                return False
+            if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+                return False
+            if key not in data["sessions"]:
+                return False
+            data["sessions"].pop(key, None)
+            return _probe_session_state_write(path, data)
+    except OSError as _e:
+        log.debug(f"probe session state delete failed ({path}): {type(_e).__name__}: {_e}")
+        return False
+
+
+def _probe_workspace_ensure() -> tuple:
+    """确保固定探针 cwd 存在，返回 ``(cwd, is_temp)``（Issue #6187 B 项）。
+
+    - 正常：``<config_dir>/probe-workspace``（``exist_ok=True`` 幂等，同实例的并发探针共享）；
+    - 家目录只读/不可创建：回落 ``mkdtemp``，由调用方在 ``finally`` 清理（原来的行为）；
+    ``is_temp`` 决定 ``finally`` 是否回收目录——固定目录**不得**删除（复用会话的
+    cwd 必须稳定，且可能被并发探针共用）。
+    """
+    import tempfile as _tempfile
+    fixed = _probe_workspace_path()
+    if fixed:
+        try:
+            os.makedirs(fixed, exist_ok=True)
+            return fixed, False
+        except OSError as _e:
+            log.debug(f"probe workspace unavailable ({fixed}): {type(_e).__name__}: {_e}")
+    return _tempfile.mkdtemp(prefix="hermes-probe-"), True
 
 
 def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
@@ -667,10 +998,17 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
                 "retryable": False}
 
     start = _time_mod.time()
+    _probe_fp = _probe_session_fingerprint(agent_cmd)
     proc = None
-        # 属潜伏同款 bug，一并修复）。
+    # 探针 cwd（try 内赋值，finally 清理需判空）。Issue #6187：正常走固定目录
+    # （is_temp=False，绝不删除）；仅家目录不可写时回落临时目录并由 finally 回收。
     _probe_cwd = ""
+    _probe_cwd_is_temp = False
+    _session_step = "session/new"
     try:
+        # 二进制模式（同 _probe_hwcloud_acp 修复——TextIOWrapper 解码缓冲
+        # 会吞掉 select 之后的字节；hermes 暂未触发仅因无大块多字节通知，
+        # 属潜伏同款 bug，一并修复）。
         proc = _subprocess.Popen(
             [agent_cmd, "acp"],
             stdin=_subprocess.PIPE,
@@ -678,6 +1016,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
             stderr=_subprocess.PIPE,
             bufsize=0,
             start_new_session=True,
+            env=strip_keyring_local_admin_env(),
         )
         if os.name == "nt":
             _win_acp_drain_stderr(proc)
@@ -763,31 +1102,72 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
             return {"status": "fail", "latency": latency,
                     "error": f"ACP initialize error: {_err}", "retryable": False}
 
-        # 2. session/new — 获取真实 sessionId（Issue #441，对齐 _probe_hwcloud_acp）：
-        # hermes ACP 服务端对空/不存在的 sessionId 的 prompt 返回 stopReason=refusal，
-        # 旧探针 sessionId 写死 "" → 升级 #423 refusal 口径后监控全量 refused。
-        # cwd 用轻量临时目录（对齐 hwcloud 探针）：家目录在 devspace/网络挂载场景
-        # 可能不可写或初始化慢，探活不应受其拖累；mcpServers 必须空数组。
-        import tempfile as _tempfile
-        _probe_cwd = _tempfile.mkdtemp(prefix="hermes-probe-")
-        _send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
-               "params": {"cwd": _probe_cwd, "mcpServers": []}})
-        _new_resp = _read_response(2, _step_timeout)
-        if not _new_resp or "error" in _new_resp:
-            latency = round(_time_mod.time() - start, 1)
-            _err = "no response" if not _new_resp else _acp_error_detail(_new_resp)
-            return {"status": "fail", "latency": latency, "error": f"ACP session/new: {_err}",
-                    "retryable": not _new_resp}
-        _sid = (_new_resp.get("result") or {}).get("sessionId", "")
+        # 2. 会话复用（Issue #6187 A）：session/resume 优先，失败回落 session/new。
+        # 前置事实（Issue #441）：hermes ACP 服务端对空/不存在的 sessionId 的 prompt
+        # 返回 stopReason=refusal，旧探针 sessionId 写死 "" → 升级 #423 refusal 口径后
+        # 监控全量 refused；因此必须始终拿「真实可用」的 sessionId 才发 prompt。
+        # 复用链：持久化 id（<config_dir>/state/probe-session.json，实例级）存在 → session/resume
+        # （hermes 无 session/load，协议矩阵见 docs/issues/hwcloud-runtime-acp-design.md）；
+        # 仅「无 error 且能提取到 id」算复用成功。失败/无 id（hermes 对未知 id 静默
+        # 新建会话且不回 id）→ 回落 session/new 并写回新 id，绝不让陈旧 id 进 prompt
+        # （会把 session not found 的 refusal 误当真故障）。
+        # cwd 固定（B 项）——会话 cwd 稳定，Hermes 侧才可能按 cwd 识别探针会话。
+        _probe_cwd, _probe_cwd_is_temp = _probe_workspace_ensure()
+        _sid = ""
+        _persisted_sid = _probe_session_id_load(agent_cmd)
+        _persisted_entry = _probe_session_entry_load(agent_cmd) if _persisted_sid else {}
+        _persisted_fp = str(_persisted_entry.get("fingerprint") or "")
+        if _persisted_sid and _persisted_fp and _persisted_fp != _probe_fp:
+            # 凭据/配置已变，旧 session 的 launch credentials 不再有效；直接换新会话，
+            # 不去 resume 一个注定被拒的旧会话。
+            log.info(f"hermes probe credential/config fingerprint changed for {agent_cmd}; "
+                     f"discarding persisted session before resume")
+            _probe_session_id_delete(agent_cmd)
+            _persisted_sid = ""
+            _persisted_fp = ""
+        if _persisted_sid:
+            _send({"jsonrpc": "2.0", "id": 2, "method": "session/resume",
+                   "params": {"cwd": _probe_cwd, "sessionId": _persisted_sid,
+                              "mcpServers": []}})
+            _resume_resp = _read_response(
+                2, _probe_step_timeout(_acp_probe_timeout(), _deadline))
+            if _resume_resp and "error" not in _resume_resp:
+                _sid = _probe_extract_session_id(_resume_resp.get("result"))
+            if _sid:
+                _session_step = "session/resume"
+            else:
+                # 静默降级（本模块既有口径）：不阻断探活，只留调试线索
+                _why = "no response" if not _resume_resp else (
+                    _acp_error_detail(_resume_resp) if "error" in _resume_resp
+                    else "response missing sessionId")
+                log.debug(f"hermes probe session/resume unavailable ({_why}); "
+                          f"falling back to session/new")
         if not _sid:
-            latency = round(_time_mod.time() - start, 1)
-            return {"status": "fail", "latency": latency,
-                    "error": "ACP session/new: response missing sessionId", "retryable": False}
+            _send({"jsonrpc": "2.0", "id": 3, "method": "session/new",
+                   "params": {"cwd": _probe_cwd, "mcpServers": []}})
+            _new_resp = _read_response(
+                3, _probe_step_timeout(_acp_probe_timeout(), _deadline))
+            if not _new_resp or "error" in _new_resp:
+                latency = round(_time_mod.time() - start, 1)
+                _err = "no response" if not _new_resp else _acp_error_detail(_new_resp)
+                return {"status": "fail", "latency": latency,
+                        "error": f"ACP session/new: {_err}",
+                        "retryable": not _new_resp}
+            _sid = _probe_extract_session_id(_new_resp.get("result"))
+            if not _sid:
+                # session/new 成功但无 sessionId → 不把空 sessionId 带进 prompt（重蹈 #441 覆辙）
+                latency = round(_time_mod.time() - start, 1)
+                return {"status": "fail", "latency": latency,
+                        "error": "ACP session/new: response missing sessionId",
+                        "retryable": False}
+            # 持久化新 id：下一轮起走 resume（写失败静默降级为每轮新建，不影响本次结果）
+            _probe_session_id_save(agent_cmd, _sid, _probe_fp)
 
-        _send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+        # 3. session/prompt "hi" — 端到端验证 provider + 模型推理（真实 sessionId）
+        _send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
                "params": {"sessionId": _sid,
                           "prompt": [{"type": "text", "text": "hi"}]}})
-        _prompt_resp = _read_response(3, _probe_step_timeout(_ACP_PROMPT_TIMEOUT, _deadline))
+        _prompt_resp = _read_response(4, _probe_step_timeout(_ACP_PROMPT_TIMEOUT, _deadline))
         if not _prompt_resp:
             latency = round(_time_mod.time() - start, 1)
             _stderr = _acp_stderr_tail(proc)
@@ -801,8 +1181,24 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
             _tail = _acp_stderr_tail(proc)
             if _tail:
                 _err = f"{_err} | stderr: {_tail}"
-            return {"status": "fail", "latency": latency,
-                    "error": f"ACP prompt error: {_err}", "retryable": False}
+            _stale_reuse = _session_step == "session/resume"
+            _retry_fresh = False
+            if _stale_reuse:
+                if not _persisted_fp or _persisted_fp != _probe_fp:
+                    # 旧状态（无指纹）或指纹已变：允许清一次并回退 session/new；
+                    # 新桶会带上指纹，后续即使 provider 持续故障也不会每轮新建会话。
+                    log.info(f"hermes probe stale session/resume rejected ({_err[:160]}); "
+                             f"discarding bucket for {agent_cmd} and retrying fresh session")
+                    _probe_session_id_delete(agent_cmd)
+                    _retry_fresh = True
+                else:
+                    log.info("hermes probe resumed session prompt failed with matching "
+                             "credential fingerprint; keeping session to avoid session churn")
+            _fail = {"status": "fail", "latency": latency,
+                     "error": f"ACP prompt error: {_err}", "retryable": _retry_fresh}
+            if _retry_fresh:
+                _fail["retry_reason"] = "stale_probe_session"
+            return _fail
 
         latency = round(_time_mod.time() - start, 1)
         _stop = (_prompt_resp.get("result") or {}).get("stopReason", "unknown")
@@ -811,9 +1207,9 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
         # （spawn_failed 另有独立计数 probe_spawn_fail_count 兜底，连续超阈值才降级）。
         if _stop == "refusal":
             return {"status": "refused", "latency": latency, "error": "",
-                    "output": "ACP initialize+session/new+prompt refused (stopReason=refusal)"}
+                    "output": f"ACP initialize+{_session_step}+prompt refused (stopReason=refusal)"}
         return {"status": "ok", "latency": latency, "error": "",
-                "output": f"ACP initialize+session/new+prompt ok (stopReason={_stop})"}
+                "output": f"ACP initialize+{_session_step}+prompt ok (stopReason={_stop})"}
 
     except _ProbeIOTimeout as e:
         # Issue #5371：stdin 写入超出 deadline（子进程/孙进程不再消费 stdin）。
@@ -847,11 +1243,14 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
             # 必然可达，finally 不再因孙进程持管道句柄而失效。
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
-        # 探针临时 cwd 清理（hwcloud 探针同款；session 随子进程 terminate 终止）
-        try:
-            _shutil.rmtree(_probe_cwd, ignore_errors=True)
-        except Exception:
-            pass
+        # 探针 cwd 清理：只回收回落路径的临时目录（is_temp）。Issue #6187（B）：
+        # 固定目录 <config_dir>/probe-workspace 必须保留——复用会话的 cwd 要稳定，
+        # 且并发探针（worker 周期 + insight 循环）共用同一目录，删了会互相打穿。
+        if _probe_cwd_is_temp and _probe_cwd:
+            try:
+                _shutil.rmtree(_probe_cwd, ignore_errors=True)
+            except Exception as _ce:  # noqa: BLE001 - 清理失败不影响探活结论
+                log.debug(f"probe temp cwd cleanup skipped: {type(_ce).__name__}: {_ce}")
 
 
 
@@ -881,6 +1280,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
             stderr=_subprocess.PIPE,
             bufsize=0,
             start_new_session=True,
+            env=strip_keyring_local_admin_env(),
         )
         if os.name == "nt":
             _win_acp_drain_stderr(proc)
@@ -1046,6 +1446,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
             stderr=_subprocess.DEVNULL,
             bufsize=0,
             start_new_session=True,
+            env=strip_keyring_local_admin_env(),
         )
         lines: "_queue.Queue" = _queue.Queue()
 
@@ -1275,7 +1676,9 @@ def _probe_engines_first_window(engines, reason: str = "install", window: float 
                 try:
                     _res = dict(_probe(pending[_name]) or {})
                 except Exception as _pe:
-                    _res = {"status": "fail", "latency": 0, "error": str(_pe)[:200]}
+                    _res = {"status": "fail", "latency": 0,
+                            "reason": _probe_dispatch._classify_probe_failure(str(_pe)),
+                            "error": str(_pe)[:200]}
                 _attach_backend_capability(_res, _name)
                 _res["last_probe"] = _iso()
                 results[_name] = _res
@@ -1338,9 +1741,12 @@ def _probe_after_reregister(prev_installed, installed):
 
 def _scan_installed_cheap() -> list:
     from src.domains.runtime.engine.registry import discover_runtimes
+    from src.domains.runtime.agents.executor import local_discovery_bypass
+    with local_discovery_bypass():
+        rows = discover_runtimes() or []
     return [{"name": r.get("name"), "installed": bool(r.get("installed")),
              "cli_path": r.get("cli_path") or ""}
-            for r in (discover_runtimes() or []) if r.get("name")]
+            for r in rows if r.get("name")]
 
 
 def _is_cloud_worker_mode() -> bool:
@@ -1368,6 +1774,32 @@ def _empty_ids_warn_interval() -> float:
     return EMPTY_IDS_WARN_INTERVAL_DEFAULT
 
 
+# Issue #7470 QA（架构 A13）：重注册触发/成功/失败是设备重连可观测的核心事件，
+# 只有日志时无法按结果与触发原因做速率告警；补 Counter 可聚合序列。
+# 注册失败降级 None（worker 包无 prometheus_client），不阻断重注册主链路；
+# 重导入经 registry 锚点复用同一实例，避免 DuplicateTimeseries。
+_REREGISTER_ANCHOR = "_grape_runtime_reregister_event_total"
+_reregister_event_total = None
+
+
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _reregister_event_total = _obs_counter_mod.register(
+        _REREGISTER_ANCHOR,
+        "grape_runtime_reregister_event_total",
+        "worker re-register events by event/trigger/result (issue #7470)",
+        ["event", "trigger", "result"])
+except Exception as _e:  # noqa: BLE001
+    _reregister_event_total = None
+    log.warning(f"reregister event counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def metrics_reregister(event: str, trigger: str = "", result: str = "") -> None:
+    """重注册事件计数（event=reregister_trigger/reregistered/reregister_failed）。"""
+    _obs_counter_mod.increment(
+        _reregister_event_total, event=event, trigger=trigger or "unknown",
+        result=result or "unknown")
+
+
 def _fast_install_triggered(installed, scan_fn=None) -> list:
     if scan_fn is None and _is_cloud_worker_mode():
         return []
@@ -1384,11 +1816,51 @@ def _register_partial_ids(client) -> list:
     return [str(x) for x in raw] if isinstance(raw, (list, tuple, set)) else []
 
 
+async def _recover_orphans(client, rids, *, phase: str) -> None:
+    """启动/重注册时清扫该 runtime 遗留的 running 任务（Issue #6757）。
+
+    服务端按活跃度 / 年龄 / attempts 策略把真孤儿回队或判死；worker 只负责触发，
+    把回收计数落日志，使「重启后无悬空 running 残留」可观测、可核对。
+    """
+    for rid in rids:
+        try:
+            info = await client.recover_orphans(rid)
+        except Exception as e:
+            log.warning(f"{phase} orphan sweep rid={rid} failed: {e}")
+            continue
+        info = info if isinstance(info, dict) else {}
+        log.info(f"{phase} orphan sweep rid={rid}: recovered={info.get('recovered', 0)} "
+                 f"force_failed={info.get('force_failed', 0)} "
+                 f"skipped_active={info.get('skipped_active', 0)} "
+                 f"skipped_young={info.get('skipped_young', 0)}")
+
+
 async def _reregister_cycle(client, installed, device_name, *, now, last_reregister,
                             last_fast_scan, cli_version: str = "", force: bool = False,
                             fast_interval: float | None = None,
                             reregister_interval: float | None = None,
                             scan_fn=None, reregister_fn=None, probe_fn=None) -> dict:
+    # A13：一次重注册在 Tempo 是一条可检索 span，在 Pyroscope 按 feature 归因；
+    # 未启用 OTel/Pyroscope 时两者都是零开销空上下文。
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.reregister.cycle", {
+            "force": bool(force),
+            "engine_count": len(installed or []),
+    }), feature_profile({"feature": "runtime.reregister", "operation": "cycle"}):
+        return await _reregister_cycle_impl(
+            client, installed, device_name, now=now,
+            last_reregister=last_reregister, last_fast_scan=last_fast_scan,
+            cli_version=cli_version, force=force, fast_interval=fast_interval,
+            reregister_interval=reregister_interval, scan_fn=scan_fn,
+            reregister_fn=reregister_fn, probe_fn=probe_fn)
+
+
+async def _reregister_cycle_impl(client, installed, device_name, *, now, last_reregister,
+                                 last_fast_scan, cli_version: str = "", force: bool = False,
+                                 fast_interval: float | None = None,
+                                 reregister_interval: float | None = None,
+                                 scan_fn=None, reregister_fn=None, probe_fn=None) -> dict:
     _fast_iv = _FAST_DISCOVER_INTERVAL if fast_interval is None else fast_interval
     _rr_iv = _REREGISTER_INTERVAL if reregister_interval is None else reregister_interval
     _state = {"did": False, "triggered_by": "", "ok": True,
@@ -1409,6 +1881,13 @@ async def _reregister_cycle(client, installed, device_name, *, now, last_reregis
 
     _state.update({"did": True,
                    "triggered_by": "forced" if force else ("periodic" if _periodic else "install")})
+    from src.kernel.otel import annotate_current_span as _annotate_span
+    _annotate_span(trigger=_state["triggered_by"],
+                   engine_count=len(installed or []))
+    log.info("runtime_reregister_event: " + json.dumps({
+        "event": "reregister_trigger", "trigger": _state["triggered_by"],
+        "engine_count": len(installed or [])}))
+    metrics_reregister("reregister_trigger", trigger=_state["triggered_by"])
     _rereg = reregister_fn or _reregister
     # Issue #3878：按状态码分流。401（CredentialRevokedError）/ 403 是**不可恢复**
     # 认证拒绝——凭据撤权不会自愈，重试只会放大 401 风暴（实测 24h 1,190 条）。
@@ -1462,6 +1941,10 @@ async def _reregister_cycle(client, installed, device_name, *, now, last_reregis
     if _state.get("partial_invalid_ids"):
         # 部分回填：把「下次周期重注册到期时刻」提前到 backoff 之后（见常量注释）
         _state["last_reregister"] = now - _rr_iv + min(_rr_iv, _PARTIAL_ID_REREGISTER_BACKOFF)
+    from src.kernel.otel import annotate_current_span as _annotate_span
+    _annotate_span(ok=bool(_state.get("ok")),
+                   runtime_ids=_state.get("runtime_ids"),
+                   partial_invalid_ids=_state.get("partial_invalid_ids"))
     return _state
 
 
@@ -1536,9 +2019,15 @@ def _worker_probe_once(deadline=None):
                 continue
             _remaining = _probe_remaining(deadline)
             if _remaining is not None and _remaining <= 0:
+                # 预算是 worker 级的（跨引擎总预算），耗尽时这台引擎一次都没探：
+                # budget=0 表示没为它开出等待窗口，configured_budget 仍是它自己的配置值。
                 _budget_fail = {"status": "fail", "latency": 0,
                                 "last_probe": _datetime.datetime.now(
                                     _datetime.timezone.utc).isoformat() + "Z",
+                                "budget": 0.0,
+                                "configured_budget": _probe_dispatch.probe_timeout_budget(
+                                    eng["name"]),
+                                "reason": _probe_dispatch._PROBE_FAIL_BUDGET,
                                 "error": "probe budget exhausted before this engine was probed"}
                 log.warning(f"worker engine probe: {eng['name']} -> fail (probe budget exhausted)")
                 _attach_backend_capability(_budget_fail, eng["name"])
@@ -1619,6 +2108,9 @@ def _mark_unprobed_engines_failed(installed, round_started_iso: str) -> None:
             if _fresh:
                 continue
             _result = {"status": "fail", "latency": 0, "last_probe": _now,
+                       "budget": 0.0,
+                       "configured_budget": _probe_dispatch.probe_timeout_budget(_name),
+                       "reason": _probe_dispatch._PROBE_FAIL_BUDGET,
                        "error": "probe budget exhausted before this engine was probed"}
             _worker_probe_results[_name] = _result
         log.warning(f"worker engine probe: {_name} -> fail (probe budget exhausted, "
@@ -1703,6 +2195,30 @@ def _mark_probe_fingerprint_sent(sent: dict) -> None:
                 _last_sent_probe_fingerprint[eng] = lp
 
 
+def _merge_state_db_and_probe_metrics(metrics: dict) -> None:
+    """心跳附带的维护快照：状态库水位与探活失败归因计数。
+
+    两类快照均只做增量合并、失败静默跳过（心跳主体字段不受影响）；失败面由各自的
+    维护循环显式告警。本地 claimer 在 worker 进程内探活，故探活归因也随心跳上报
+    （Issue #6708）。
+    """
+    try:
+        from src.domains.runtime.engine.state_db_maintenance import worker_metrics_snapshot
+        metrics.update(worker_metrics_snapshot())
+    except Exception:
+        pass
+    try:
+        from src.domains.runtime.engine.backend_health import probe_failure_metrics_snapshot
+        metrics.update(probe_failure_metrics_snapshot())
+    except Exception:
+        pass
+    try:
+        from src.kernel import policy_metrics as _policy_metrics
+        metrics.update(_policy_metrics.heartbeat_snapshot())
+    except Exception as _pm_e:
+        log.debug("policy metrics heartbeat snapshot skipped: %s", type(_pm_e).__name__)
+
+
 def _collect_worker_metrics() -> dict:
     from src.domains.runtime.engine.os_adapter import is_windows, temp_dir as _os_temp
     metrics = {"cpu_percent": 0.0, "memory_percent": 0.0, "disk_percent": 0.0, "tmp_percent": 0.0, "bandwidth_percent": 0.0, "bandwidth_mbps": 0.0, "load_avg": "", "spec": ""}
@@ -1778,11 +2294,12 @@ def _collect_worker_metrics() -> dict:
         # 这里按 psutil → PowerShell CIM 兜底，只填仍然为 0 的字段。
         _windows_metrics_fallback(metrics)
 
+        _merge_state_db_and_probe_metrics(metrics)
         try:
-            from src.domains.runtime.engine.state_db_maintenance import worker_metrics_snapshot
-            metrics.update(worker_metrics_snapshot())
-        except Exception:
-            pass
+            from src.kernel import policy_metrics as _policy_metrics
+            metrics.update(_policy_metrics.heartbeat_snapshot())
+        except Exception as _pm_e:
+            log.debug("policy metrics heartbeat snapshot skipped (windows): %s", type(_pm_e).__name__)
         try:
             metrics.update(disk_capacity_snapshot())
         except Exception:
@@ -1899,11 +2416,7 @@ def _collect_worker_metrics() -> dict:
     except Exception:
         pass
 
-    try:
-        from src.domains.runtime.engine.state_db_maintenance import worker_metrics_snapshot
-        metrics.update(worker_metrics_snapshot())
-    except Exception:
-        pass
+    _merge_state_db_and_probe_metrics(metrics)
     # /proc 读取失败兜底：心跳正常但 memory/disk 恒为 0.0 的 Linux worker（内存占用不可能
     # 真的是 0），用 psutil 补同一口径的数字；已有值的字段不动。
     if not metrics.get("memory_percent") or not metrics.get("disk_percent"):
@@ -1931,6 +2444,11 @@ class _WorkerLogHandler(_logging_mod.Handler):
                     "ts": _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime(record.created)),
                     "level": record.levelname,
                     "message": self.format(record)[:500],
+                    # Issue #6492：任务执行期间 _execute_task 经 log_context 绑定的
+                    # task_id / runtime_id 逐行带出；非任务上下文（worker 自身告警）
+                    # 落空值/0，obs_log 侧按 field_coverage 计入缺失，不阻断落库。
+                    "task_id": str(getattr(record, "task_id", "") or ""),
+                    "runtime_id": int(getattr(record, "runtime_id", 0) or 0),
                 })
         except Exception:
             pass
@@ -2008,9 +2526,26 @@ def _progress_age_for_task(task_id: str):
         return None
 
 
+def _effective_progress_age_for_task(task_id: str):
+    try:
+        from src.domains.runtime.engine.checkpoint import (
+            last_effective_progress_age,
+        )
+        return last_effective_progress_age(task_id)
+    except Exception:
+        return None
+
+
+class _TaskTimeoutError(asyncio.TimeoutError):
+    def __init__(self, reason: str, timeout_snapshot: dict | None = None):
+        super().__init__(reason)
+        self.timeout_snapshot = dict(timeout_snapshot or {})
+
+
 async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
                                     policy: dict,
-                                    progress_age_provider=None):
+                                    progress_age_provider=None,
+                                    effective_progress_age_provider=None):
     loop = asyncio.get_running_loop()
     # Issue #5471（QA 复审 Required）：显式区分「键缺失/None」与「值为 0」。
     # 旧实现 ``policy.get("total_budget") or task_timeout`` 会把调用方跨 attempt
@@ -2033,15 +2568,25 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
     if progress_age_provider is None:
         def progress_age_provider():
             return _progress_age_for_task(task_id)
+    if effective_progress_age_provider is None:
+        def effective_progress_age_provider():
+            return _effective_progress_age_for_task(task_id)
 
-    from src.domains.runtime.engine.timeout_policy import decide_timeout_action
+    from src.domains.runtime.engine.timeout_policy import (
+        decide_timeout_action, resolve_renewal,
+    )
 
     start = loop.time()
     last_progress = start
     exec_task = asyncio.ensure_future(coro)
     try:
         if total_budget <= 0:
-            raise asyncio.TimeoutError("timeout_budget_exhausted")
+            raise _TaskTimeoutError(
+                "timeout_budget_exhausted",
+                {"renewal_count": 0,
+                 "renewal_cap": round(float(policy.get("renewal_cap")
+                                           or task_timeout)),
+                 "renewed_task_timeout": round(float(task_timeout))})
         while True:
             now = loop.time()
             wait_until = min(now + poll, start + max(total_budget, 0.0))
@@ -2057,12 +2602,32 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
                 age = None
             if age is not None:
                 last_progress = now - float(age)
+            try:
+                eff_age = effective_progress_age_provider()
+            except Exception:
+                eff_age = None
+            last_effective_at = ""
+            last_effective_elapsed = None
+            if eff_age is not None:
+                last_effective_elapsed = max(0.0, elapsed - float(eff_age))
+                last_effective_at = (
+                    _datetime.datetime.now(_datetime.timezone.utc)
+                    - _datetime.timedelta(seconds=float(eff_age))
+                ).isoformat()
+            renewal = resolve_renewal(
+                policy, last_progress_elapsed=last_effective_elapsed)
+            snapshot = {
+                "renewal_count": renewal["renewal_count"],
+                "renewal_cap": round(renewal["renewal_cap"]),
+                "renewed_task_timeout": round(renewal["renewed_task_timeout"]),
+                "last_effective_progress_at": last_effective_at,
+            }
             silent_elapsed = now - last_progress
             progress_active = (age is not None
                                and float(age) <= silent_window)
             decision = decide_timeout_action(
                 elapsed=elapsed,
-                task_timeout=float(task_timeout),
+                task_timeout=float(renewal["renewed_task_timeout"]),
                 total_budget=total_budget,
                 silent_elapsed=silent_elapsed,
                 silent_window=silent_window,
@@ -2070,7 +2635,7 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
             )
             if decision.get("action") == "continue":
                 continue
-            raise asyncio.TimeoutError(decision.get("reason") or "timeout")
+            raise _TaskTimeoutError(decision.get("reason") or "timeout", snapshot)
     finally:
         if not exec_task.done():
             exec_task.cancel()
@@ -2146,9 +2711,15 @@ def _model_alignment_payload(status: str, message: str) -> dict:
 
 def _discover_local_runtimes() -> list[dict]:
     from src.domains.runtime.engine.registry import discover_runtimes
+    from src.domains.runtime.agents.executor import local_discovery_bypass
     from src.domains.runtime.engine.acp_bootstrap import _ensure_hermes_acp
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_max_concurrent
     out = []
-    for r in discover_runtimes():
+    # Worker 的引擎发现由自身配置驱动，不接服务端 disable_recognize_local_engine
+    # （Issue #6736）。
+    with local_discovery_bypass():
+        rows = discover_runtimes() or []
+    for r in rows:
         version = ""
         healthy = False
         cli = r.get("cli_path") or ""
@@ -2157,7 +2728,8 @@ def _discover_local_runtimes() -> list[dict]:
                 import subprocess
                 # Windows 冷启动慢（hermes.exe 实测 8s+，注册表/WMI/插件扫描），5s 会误判
                 # healthy=False → 服务端 engine_select 不派任务。放宽到 20s（仍远小于探活超时）。
-                res = subprocess.run([cli, "--version"], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20)
+                res = subprocess.run([cli, "--version"], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
+                                     env=strip_keyring_local_admin_env())
                 healthy = res.returncode == 0
                 if healthy:
                     version = (res.stdout or "").strip().split("\n")[0][:60]
@@ -2208,10 +2780,26 @@ def _discover_local_runtimes() -> list[dict]:
         except Exception as _ce:
             _cap = {"status": "unknown", "reason": f"probe failed: {_ce}",
                     "engine": r["name"], "command": "", "executable": ""}
+        # 注册载荷带顶层 model（register API 落 agent_runtimes.model_name，事件详情
+        # 「配置回落」的唯一注册期来源）：本机配置探测；探测不到为空串——
+        # 服务端按「未上报」处理，不覆盖既有值。
+        _model = ""
+        try:
+            from src.domains.runtime.engine.engine_model import detect_engine_model
+            _model = detect_engine_model(r["name"])
+        except Exception as _e:
+            _logging_mod.getLogger("engine.agent").debug(
+                "model detect failed for %s: %s", r["name"], _e)
+            _model = ""
+        # max_concurrent 是 worker 全局认领预算，不是单引擎容量：同 worker 的每个本机
+        # 引擎行都带同一个值，实际并发由 worker 的认领闸门按全局预算截断（引擎行上的
+        # 值只用于服务端挑选未满引擎，多引擎时是容量上界而非可叠加的份额）。
+        _engine_mc = _resolve_max_concurrent()
         out.append({"name": r["name"], "display_name": (_dn.capitalize() if _dn else r["name"]),
                     "version": version, "healthy": healthy, "cli_path": cli,
                     "installed": r.get("installed", False), "backend_capability": _cap,
-                    "llm_provider": _llm_state, "model_alignment": _model_alignment})
+                    "llm_provider": _llm_state, "model_alignment": _model_alignment,
+                    "model": _model, "max_concurrent": _engine_mc})
     return out
 
 
@@ -2443,13 +3031,17 @@ def _same_url_host(a: str, b: str) -> bool:
 
 
 def _apply_local_worker_base_override(env: dict, task: dict, local_base: str):
+    from src.kernel.prompt_builder import is_task_business_base_degraded as _is_degraded
     _business_base = env.get("GRAPE_SERVER_URL") or ""
     _runtime_base = task.get("server_url") or env.get("RUNTIME_SERVER_URL") or ""
+    # Issue #6700：degraded 是「候选全部探测失败、已显式判定不可用」，并非单地址部署的
+    # 缺失；覆盖成 local_base 会把刚被拒的本机候选重新注入，等于抹掉 degraded 信号。
+    _degraded = _is_degraded(env)
     # 回环业务基址不是"显式业务基址"：远端 worker 的 pipeline 拿不到 worker 侧地址时
     # 会写 http://127.0.0.1（沙箱内 127.0.0.1 是沙箱自己 → 全 301/拒绝连接，实测
     # 2026-11-23 GitLab #9）。出现回环基址且本 worker 有非回环地址时必须覆盖。
     _loopback_business = ("127.0.0.1" in _business_base) or ("localhost" in _business_base)
-    _single_address = (_loopback_business or (not _business_base)
+    _single_address = (not _degraded) and (_loopback_business or (not _business_base)
                        or _same_url_host(_business_base, _runtime_base))
     env["RUNTIME_SERVER_URL"] = local_base
     task["server_url"] = local_base
@@ -2583,6 +3175,8 @@ def self_reported_error_report_prefix(exit_code) -> str:
 
 def apply_self_reported_error_to_report(tid: str, exit_code, text: str = "",
                                         errors=None) -> str:
+    # #6791：可续跑进度快照由 executor 生成时并入 done.text（单一渲染点），
+    # 本函数原样保留 text，不再二次渲染或按子串去重，避免两处各拼一遍。
     take_task_term_cause(tid)
     prefix = self_reported_error_report_prefix(exit_code)
     if not prefix:
@@ -2598,20 +3192,77 @@ def apply_self_reported_error_to_report(tid: str, exit_code, text: str = "",
     return f"{prefix} | {_body}" if _body else prefix
 
 
-def _kill_stale_engine(task: dict, backend: str = "opencode"):
-    from src.domains.runtime.engine.os_adapter import is_windows, find_process_by_cwd, kill_process_tree
-    import subprocess, signal, time as _time
-    cwd = _remap_cwd(task.get("cwd") or os.getcwd())
-    patterns = {
-        "hermes": ["hermes acp", "hermes chat", "hermes -z"],
-        "hwcloud": ["hwcloud serve --acp"],
-        "codearts": ["codearts run"],
-        "codex": ["codex exec"],
-        "dsh": ["dsh headless"],
-    }.get(backend, ["opencode run"])
+def _stale_engine_pids(task: dict, backend: str = "opencode") -> list[tuple[int, int | None]] | None:
+    """采集 task 工作区下匹配 backend 的引擎 (pid, start-ticks) 快照（锁外执行）。
 
+    调用方先在回收前快照旧进程，回收提交后再只终止这些 pid：回收把行置回
+    queued 后，别的 claimer 可在同一 cwd 启动新引擎，新 pid 不在快照内，不会被误杀。
+    start-ticks 随 pid 一并保存：快照与终止之间旧 pid 退出并被同 cwd 新进程复用时，
+    终止前比对 start-ticks 不一致即跳过，闭环 cwd 复核挡不住的 pid 复用。
+    返回 ``None`` 表示探测失败（pgrep/wmic 超时或异常）：调用方必须本轮跳过该行，
+    否则「没探测到」会被当成「没有旧进程」而回收，旧引擎仍在跑就会新旧并跑。
+    返回 ``[]`` 才是确认无匹配进程，此时回收无需杀进程。
+    """
+    from src.domains.runtime.engine.os_adapter import probe_process_snapshots_by_cwd
+    cwd = _remap_cwd(task.get("cwd") or "")
+    if not cwd:
+        # cwd 未知就没有归属判据：回落进程自身 cwd 会探测并终止宿主目录下的引擎。
+        log.warning(f"_stale_engine_pids({backend}) no cwd, skip this round")
+        return None
+    try:
+        return list(probe_process_snapshots_by_cwd(backend, cwd))
+    except Exception as e:
+        log.warning(f"_stale_engine_pids({backend}) probe failed, skip this round: {e}")
+        return None
+
+
+def _kill_engine_pid(pid: int, cwd: str, backend: str = "opencode", *,
+                     expected_start: int | None = None,
+                     rescan_workspace: bool = True) -> bool:
+    """终止单个已快照的引擎 pid；unix 上复核 cwd 命中后走统一进程树终止底层。
+
+    统一走 ``terminate_process_tree``：SIGTERM → ``TERM_GRACE_SECONDS`` 宽限 →
+    仅对「同 start-ticks」的 survivor 升级 SIGKILL。
+
+    ``expected_start`` 是快照探测时记录的 start-ticks：发初始终止信号前比对当前值，
+    不一致说明 pid 已被复用（旧引擎退出、同 cwd 新引擎占用同一 pid），跳过该 pid，
+    否则初始 SIGTERM 会打到复用进程。``None``（sweep 现探路径/Windows）不做该护栏。
+
+    ``rescan_workspace`` 决定是否让底层按 cwd 反查组外逃逸进程：sweep 路径按 cwd
+    枚举候选，需要反查补齐；pinned 路径只终止回收前快照到的 pid——回收把行置回
+    queued 后，同一 cwd 可能已起新引擎，按 cwd 反查会把新引擎并进终止名单。
+    Windows 探测按命令行匹配，不按 cwd 过滤（平台差异），故此处不做 cwd 复核。
+    """
+    from src.domains.runtime.engine.os_adapter import (
+        is_windows, terminate_process_tree, dir_within, proc_cwd, _proc_start_ticks,
+        TERM_GRACE_SECONDS)
+    if not is_windows():
+        # pid 复用护栏：快照 start-ticks 与当前不一致即跳过初始终止；进程已退出时
+        # 当前值为 None，同样判为不一致而跳过（无需再杀）。
+        if expected_start is not None and _proc_start_ticks(pid) != expected_start:
+            log.debug(f"skip pinned pid={pid}: start-ticks changed (pid reused)")
+            return False
+        proc_cwd_path = proc_cwd(pid)
+        if not (proc_cwd_path and dir_within(proc_cwd_path, cwd)):
+            log.debug(f"skip pinned pid={pid}: cwd mismatch")
+            return False
+    facts = terminate_process_tree(
+        pid, workspace=cwd, rescan_workspace=rescan_workspace,
+        grace_seconds=TERM_GRACE_SECONDS)
+    if facts["killed"]:
+        log.info(f"killed {backend} pid={pid} killed={facts['killed']} "
+                 f"escaped={facts['escaped']} escalated={facts['escalated']}")
+        return True
+    return False
+
+
+def _discover_stale_engine_pids(backend: str, cwd: str, patterns: list[str]) -> list[int]:
+    """未给定快照时按 cwd/命令行模式枚举当前引擎 pid（sweep 路径）。"""
+    from src.domains.runtime.engine.os_adapter import (
+        is_windows, dir_within, proc_cwd)
+    import subprocess
+    pids: list[int] = []
     if is_windows():
-        killed_any = False
         for pattern in patterns:
             try:
                 out = subprocess.run(
@@ -2622,24 +3273,11 @@ def _kill_stale_engine(task: dict, backend: str = "opencode"):
                 )
                 for line in (out.stdout or "").strip().split("\n"):
                     line = line.strip()
-                    if not line.isdigit():
-                        continue
-                    pid = int(line)
-                    kill_process_tree(pid, force=False)
-                    log.info(f"killed {backend} pid={pid} (pattern={pattern})")
-                    killed_any = True
-                    import threading
-                    def _force_kill_win(p, delay=3):
-                        _time.sleep(delay)
-                        kill_process_tree(p, force=True)
-                    threading.Thread(target=_force_kill_win, args=(pid,), daemon=True).start()
+                    if line.isdigit():
+                        pids.append(int(line))
             except Exception as e:
                 log.warning(f"_kill_stale_engine({backend}, pattern={pattern}) failed: {e}")
-        if not killed_any:
-            log.info(f"_kill_stale_engine({backend}): no matching process found for cwd={cwd}")
-        return
-
-    killed_any = False
+        return pids
     user = _current_username()
     for pattern in patterns:
         try:
@@ -2653,31 +3291,44 @@ def _kill_stale_engine(task: dict, backend: str = "opencode"):
                     continue
                 try:
                     pid = int(pid_str)
-                    proc_cwd = os.readlink(f"/proc/{pid}/cwd")
-                    if proc_cwd.startswith(cwd):
-                        pgid = os.getpgid(pid)
-                        os.killpg(pgid, signal.SIGTERM)
-                        log.info(f"killed {backend} pid={pid} pgid={pgid} cwd={proc_cwd}")
-                        killed_any = True
-                        # 3s 后检查进程是否还在，SIGKILL 兜底
-                        _time.sleep(0.1)
-                        try:
-                            os.killpg(pgid, 0)
-                            import threading
-                            def _force_kill(pg, delay=3):
-                                _time.sleep(delay)
-                                try:
-                                    os.killpg(pg, signal.SIGKILL)
-                                    log.warning(f"force killed pgid={pg} (SIGKILL after {delay}s)")
-                                except Exception:
-                                    pass
-                            threading.Thread(target=_force_kill, args=(pgid,), daemon=True).start()
-                        except ProcessLookupError:
-                            pass
+                    proc_cwd_path = proc_cwd(pid)
+                    if proc_cwd_path and dir_within(proc_cwd_path, cwd):
+                        pids.append(pid)
                 except Exception as e:
                     log.debug(f"skip pid={pid}: {e}")
         except Exception as e:
             log.warning(f"_kill_stale_engine({backend}, pattern={pattern}) failed: {e}")
+    return pids
+
+
+def _kill_stale_engine(task: dict, backend: str = "opencode",
+                       pids: list[tuple[int, int | None]] | None = None):
+    cwd = _remap_cwd(task.get("cwd") or os.getcwd())
+    patterns = {
+        "hermes": ["hermes acp", "hermes chat", "hermes -z"],
+        "hwcloud": ["hwcloud serve --acp"],
+        "codearts": ["codearts run"],
+        "codex": ["codex exec"],
+        "dsh": ["dsh headless"],
+    }.get(backend, ["opencode run"])
+
+    # pids 给定：只终止回收前快照到的旧 pid，回收后新启动的同 cwd 引擎不在快照内，
+    # 底层也不得按 cwd 反查（否则会把新引擎并进名单）。快照随 pid 带 start-ticks，
+    # 终止前据此识别 pid 复用。
+    # 未给定（sweep 路径）：先按 cwd/命令行枚举，再走同一终止底层并保留 cwd 反查。
+    _snapshot = pids is not None
+    if _snapshot:
+        _targets = list(pids)
+    else:
+        _targets = [(pid, None) for pid in _discover_stale_engine_pids(backend, cwd, patterns)]
+    killed_any = False
+    for pid, expected_start in _targets:
+        try:
+            if _kill_engine_pid(pid, cwd, backend, expected_start=expected_start,
+                                rescan_workspace=not _snapshot):
+                killed_any = True
+        except Exception as e:
+            log.debug(f"skip pid={pid}: {e}")
     if not killed_any:
         log.info(f"_kill_stale_engine({backend}): no matching process found for cwd={cwd}")
 
@@ -3067,21 +3718,11 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
             if not _r_push.get("ok"):
                 _err = _r_push.get("message") or "git push failed"
                 log.warning(f"linked PR: push failed {_rk}: {_err}")
-                _entry = {"repo_key": _rk, "status": "failed", "reason": f"push: {_err[:100]}"}
-                try:
-                    from src.domains.runtime.engine.repo_archive_watch import classify_write_failure
-                    _archive = classify_write_failure(
-                        _rk, _err, evidence=f"linked-pr push {_wt_branch}")
-                    if _archive:
-                        _entry.update({
-                            "error_code": _archive["error_code"],
-                            "request_id": _archive.get("request_id") or "",
-                            "failure_layer": _archive.get("failure_layer") or "",
-                            "failed_at": _archive.get("failed_at") or "",
-                            "archive_reason": _archive.get("reason") or "",
-                        })
-                except Exception as _oae:  # noqa: BLE001 - 观测失败不改变失败语义
-                    log.warning(f"linked PR: repo_archive observe failed {_rk}: {_oae}")
+                from src.domains.runtime.engine.repo_archive_watch import (
+                    build_push_failure_entry)
+                _entry = build_push_failure_entry(
+                    _rk, _r_push, _err, evidence=f"linked-pr push {_wt_branch}",
+                    warn=log.warning)
                 _results.append(_entry)
                 continue
 
@@ -3093,7 +3734,7 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
             _pr_result = create_pr_for_repo(
                 repo_key=_rk, token=_token,
                 title=_pr_title, head=_wt_branch, base=_base_branch,
-                body=_pr_body)
+                body=_pr_body, origin_task=str(task.get("id") or ""))
             if isinstance(_pr_result, dict) and "error" not in _pr_result:
                 _pr_num = _pr_result.get("number") or ""
                 _pr_url = _pr_result.get("html_url") or ""
@@ -3157,9 +3798,8 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
     物化成功路径不受影响。
     """
     from src.domains.runtime.engine.skill_materialize import (
-        cli_reference_pointer_line,
+        emit_cli_card_pointer,
         is_soul_only_task,
-        materialize_cli_reference_card,
         write_skill_fallback,
     )
     # Issue #5999 × #6523：soul-only 节点跳过技能物化与 #617 agent_type 回退（skill
@@ -3170,14 +3810,10 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
                  f"agent={task.get('agent_type') or '-'} "
                  f"soul_hash={env.get('GRAPE_SOUL_HASH') or '-'} "
                  f"reason=node has soul but no skill")
-        _card = materialize_cli_reference_card(skill_dir, task.get("agent_type") or "")
-        if _card.get("status") == "ok":
-            env["DEVOPS_SKILLS_DIR"] = skill_dir
-            prompt += cli_reference_pointer_line(_card["path"])
-        else:
-            log.warning(
-                f"cli_reference_card_missing agent_type={task.get('agent_type') or '-'} "
-                f"status={_card.get('status')} detail={_card.get('detail')}")
+        env["DEVOPS_SKILLS_DIR"] = skill_dir
+        # Issue #6722（CS1-14 四点收口）：soul-only 无条件发卡，单一出口共用。
+        prompt = emit_cli_card_pointer(prompt, skill_dir,
+                                       task.get("agent_type") or "")
         task["_skill_materialize_meta"] = {}
         return prompt
     try:
@@ -3429,6 +4065,14 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         # Issue #607：物化异常分支同样写 FALLBACK.md 降级指引 + 留痕
         write_skill_fallback(skill_dir, task.get("skill") or "",
                              f"materialize exception: {e}", stage="exception")
+    # Issue #6722：技能物化成功的外部 skill（未自带 CLI 指导文件）补发职责命令卡，
+    # 与 direct 链同判据、同留痕口径。CS5-16：判定入参用实际落盘的有效技能名
+    # （#617 异名回退时 _final_skill ≠ 请求名），保证官方回退场景 prompt 逐字节不变。
+    # 守卫 _final_skill 非空：老场景（无 skill 无 Soul）不得落入 soul-only 无条件发卡。
+    if env.get("DEVOPS_SKILLS_DIR") == skill_dir and _final_skill:
+        prompt = emit_cli_card_pointer(prompt, skill_dir,
+                                       task.get("agent_type") or "",
+                                       skill_name=_final_skill)
     return prompt
 
 
@@ -3579,12 +4223,72 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
         return prompt
 
 
+def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
+                        engine_name: str = "") -> dict:
+    """绑定技能未落地时按注册源重拉（Issue #6695，worker 侧取包通道）。
+
+    只复用本次 claim 已下发的通道（预签名 URL / ``__obs_key__`` 服务端代拉 /
+    注册目录），不新增取包路径；限速与失败归类在 ``repull_registered_skill``
+    内收口。重拉轨迹一并落进任务 errors——换引擎或换 worker 之后，逐轮的
+    尝试次数与结果仍需可反查。
+    """
+    from src.domains.runtime.engine.skill_materialize import (
+        build_repull_fetch, repull_registered_skill, split_obs_reference)
+    _name = (task.get("skill") or "").strip()
+    _obs_url = str(task.get("skill_obs_url") or "")
+    _obs_key = ""
+    try:
+        for _sn, _f in (json.loads(task.get("skill_files") or "{}") or {}).items():
+            _body, _key = split_obs_reference(_f)
+            if _key:
+                _obs_key = _key
+                break
+    except Exception as _fe:
+        log.warning(f"[skill] task {tid}: skill_files parse failed: {_fe}")
+    _task_id = str(task.get("id") or tid or "")
+    _path = str(task.get("skill_path") or "")
+    if _path and os.path.isfile(_path):
+        _path = os.path.dirname(_path)
+    if _path and not os.path.isdir(_path):
+        _path = ""
+
+    _out = repull_registered_skill(
+        skill_dir, _name, skill_id=int(task.get("skill_id") or 0),
+        scope=str(task.get("skill_scope") or task.get("scope") or ""),
+        fetch_zip=build_repull_fetch(
+            zip_url=_obs_url, obs_key=_obs_key,
+            fetch_url=lambda _u: _fetch_skill_zip(_u, task_id=_task_id),
+            fetch_key=lambda _k: _fetch_skill_zip_by_key(_k, task_id=_task_id)),
+        source_dir=_path, meta=task.get("_skill_materialize_meta") or {},
+        stage="consistency_gate")
+    try:
+        from src.domains.runtime.engine.transient_retry import _append_task_error
+        _append_task_error(_task_id, {
+            "error_code": "SKILL_REPULL",
+            "ts": _datetime.datetime.utcnow().isoformat(),
+            "skill": _name,
+            "skill_id": int(_out.get("skill_id") or 0),
+            "scope": _out.get("scope") or "",
+            "engine": engine_name or "",
+            "source": _out.get("source") or "",
+            "attempts": int(_out.get("attempts") or 0),
+            "result": _out.get("status") or "",
+            "cause": _out.get("cause") or "",
+            "rate_limited": bool(_out.get("rate_limited")),
+            "detail": (_out.get("detail") or "")[:200],
+        })
+    except Exception as _te:
+        log.warning(f"[skill] task {tid}: repull trail write failed: {_te}")
+    return _out
+
+
 async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, _res,
                                   env: dict | None = None,
                                   engine_name: str = "") -> dict | None:
     try:
         from src.domains.runtime.engine.skill_materialize import (verify_skill_execution_consistency,
-                                                   skill_mismatch_error)
+                                                   skill_mismatch_error,
+                                                   apply_repull_verdict)
         from src.domains.runtime.engine.task_log_stream import build_skill_source_message
         # 双源互校：task["skill"]（绑定基准权威源）vs env GRAPE_BOUND_SKILL（下发镜像）
         _bound_task = (task.get("skill") or "").strip()
@@ -3615,7 +4319,11 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
         except Exception as _ede:
             log.warning(f"task {tid}: engine skill dirs resolve failed: {_ede}")
         _mm = task.get("_skill_materialize_meta") or {}
-        _sv = verify_skill_execution_consistency(
+        # 一致性判定在「绑定未落盘」异常路径内含 time.sleep 有界等待（默认 3s，
+        # GRAPE_SKILL_VERIFY_WAIT_SEC 上限 30s）；本协程跑在 worker 事件循环上，
+        # 直接同步调用会让同循环任务的流式输出、心跳、日志整体停摆——等待交给线程。
+        _sv = await asyncio.to_thread(
+            verify_skill_execution_consistency,
             task.get("skill") or "", skill_dir, task.get("skill_fallback") or None,
             extra_scan_dirs=_extra_dirs,
             skill_origin=str((env or {}).get("GRAPE_SKILL_ORIGIN") or ""))
@@ -3651,8 +4359,39 @@ async def _skill_consistency_gate(client, tid: str, task: dict, skill_dir: str, 
                             log.warning(f"[skill] task {tid}: self-heal failed for '{_b}': {_hr}")
                 except Exception as _he:  # noqa: BLE001
                     log.warning(f"[skill] task {tid}: self-heal attempt raised: {_he}")
-            if not _healed:
-                _err = skill_mismatch_error(_sv)
+            # Issue #6695：自愈 ②——官方源没有这个技能（repo/user 绑定的技能只在注册源
+            # 里），上一步无从下手，按注册源重拉一次并原子物化。重拉失败按
+            # 「注册源在、本轮没落地」归类成可重试派发错误：换引擎或换 worker 重派，
+            # 新一轮 claim 会重新下发取包通道；绑定非法则维持 Issue #887 拒执行。
+            _repull: dict = {}
+            if not _healed and _b and skill_dir:
+                _repull = await asyncio.to_thread(
+                    _repull_bound_skill, task, skill_dir, tid, engine_name)
+            if _healed or _repull.get("status") == "ok":
+                # Issue #6862：自愈/重拉后重判定——来源以重物化后的事实为准，不让失败判定
+                # （ok=False）留在任务日志与拒跑诊断里。retries 仍是首次判定的等待重探
+                # 次数（自愈不是重探），不被重判覆盖。
+                _wait_retries = int(_sv.get("retries") or 0)
+                _sv = await asyncio.to_thread(
+                    verify_skill_execution_consistency,
+                    task.get("skill") or "", skill_dir, task.get("skill_fallback") or None,
+                    extra_scan_dirs=_extra_dirs,
+                    skill_origin=str((env or {}).get("GRAPE_SKILL_ORIGIN") or ""))
+                _sv["source"] = "rematerialized"
+                _sv["retries"] = _wait_retries
+                log.warning(f"[skill] task {tid}: bound skill '{_b}' re-materialised "
+                            f"(source={_repull.get('source') or 'official'}); consistency "
+                            f"re-checked -> ok={_sv.get('ok')}")
+                try:
+                    await client.report_messages(tid, [build_skill_source_message(
+                        _sv.get("bound", ""), _sv.get("actual", ""), _sv.get("source", ""),
+                        ok=_sv.get("ok", True), reason=_sv.get("reason", ""),
+                        source_info=_mm.get("source") or None,
+                        drift=_mm.get("drift") or None)])
+                except Exception as _rme2:
+                    log.warning(f"task {tid}: skill source log report failed: {_rme2}")
+            if not _sv.get("ok"):
+                _err = skill_mismatch_error(apply_repull_verdict(_sv, _repull))
                 log.error(f"[skill] task {tid} refused to execute: {_err}")
                 try:
                     _res.dispose()
@@ -3697,25 +4436,69 @@ def _persist_failed_batch(tid: str, batch: list) -> int:
     return persisted
 
 
+def _enqueue_blocked_placeholder(tid: str, placeholder: dict) -> bool:
+    """把 418 环境阻断占位入补报队列（不落被拦原文）。
+
+    补报队列 add 落盘失败只返回 False；未真正入队即事实未落地，返回 False 让调用方
+    保留下轮重投，绝不把「未送达」当「已处理」。占位本身不含原文，重放不会再触发 418。
+    """
+    import time as _time
+    from src.domains.runtime.engine.message_report import build_msg_entry_id
+    try:
+        ok = _report_queue().add({
+            "kind": "messages",
+            "task_id": build_msg_entry_id(tid, _time.time(), 0),
+            "task": tid,
+            "message": placeholder,
+        })
+    except Exception as e:
+        log.warning(f"task {tid} waf placeholder enqueue failed: {e}")
+        return False
+    if ok:
+        log.info(f"task {tid} waf placeholder persisted for replay")
+    return bool(ok)
+
+
 async def _flush_report_batch(client, tid: str, batch: list) -> str:
-    from src.domains.runtime.engine.client import ReportBatchError
-    from src.domains.runtime.engine.message_report import degrade_failed_batch
+    from src.domains.runtime.engine.client import ReportBatchError, WafBlockedError
+    from src.domains.runtime.engine.message_report import (
+        build_waf_blocked_placeholder,
+        degrade_failed_batch,
+    )
     global _msg_flush_retry_streak
     try:
         _resp = await client.report_messages(tid, batch)
     except ReportBatchError as e:
-        # 4xx 批次级失败（413/400）：拆批重发 → 单条仍失败发占位 + 落补报队列
+        # 4xx 批次级失败（413/400）：拆批重发 → 单条仍失败发占位 + 落补报队列。
+        # 418（CloudWAF 内容拦截）由 degrade_failed_batch 走专用分支：不拆批、不发
+        # dropped 占位、不入补报队列（Issue #6849）。
         try:
-            await degrade_failed_batch(
+            _degrade = await degrade_failed_batch(
                 lambda msgs: client.report_messages(tid, msgs), tid, batch, e,
                 enqueue=_report_queue().add)
+            # 418 占位两次都没送达且未能入补报队列：事实未落地，不能按 "ok" 清批。
+            # 保留的是 minimal 占位（不含被拦原文），不是原批次——原文重放必再次 418。
+            if _degrade.get("retry"):
+                _ph = _degrade.get("placeholder")
+                if _ph and _enqueue_blocked_placeholder(tid, _ph):
+                    return "ok"
+                _msg_flush_retry_streak[tid] = _msg_flush_retry_streak.get(tid, 0) + 1
+                return "retry"
+        except CredentialRevokedError:
+            _msg_flush_retry_streak.pop(tid, None)
+            raise
         except Exception as _de:
             # QA 复审修复（Spec #3）：降级链路自身抛错时绝不能仍返回 "ok"
             # 静默清空 batch（原缺陷换入口复现）。兜底：批量落本地持久化补报队列
             # （截断防 413），由 _report_replay_loop 后续重放；落盘不全才返回
             # "retry" 保留 batch 下个窗口重试——两条路径都不丢消息。
             log.warning(f"task {tid} report degrade failed: {_de}")
-            if await asyncio.to_thread(_persist_failed_batch, tid, batch) >= len(batch):
+            if isinstance(e, WafBlockedError):
+                # 418 原文不得落补报队列：只入队不含原文的最小占位。
+                if _enqueue_blocked_placeholder(
+                        tid, build_waf_blocked_placeholder(batch, e, minimal=True)):
+                    return "ok"
+            elif await asyncio.to_thread(_persist_failed_batch, tid, batch) >= len(batch):
                 return "ok"
             _msg_flush_retry_streak[tid] = _msg_flush_retry_streak.get(tid, 0) + 1
             return "retry"
@@ -3784,12 +4567,27 @@ def _task_span(task: dict, engine_name: str = ""):
 
 
 async def _execute_task(client, task, engine_name: str = ""):
+    """执行单个任务的外层包装：把 repo / issue / seq 绑进日志上下文。
+
+    绑定后，任务执行期间的所有日志行都会带上 repo_key / issue_id / seq 三个字段，
+    Grafana(Loki) 可以直接按仓库名、Issue 号或事件 seq 过滤排障。
+
+    Issue #6492：task_id / runtime_id 一并绑定——worker 侧 WARNING/ERROR 行经
+    _WorkerLogHandler → 心跳 log_lines 落 obs_log 时逐行带出归属键，`obs logs
+    --task_id` 下钻不再恒空。runtime_id 取 task 行值（claim 响应携带）。
+    """
     _seq = task.get("event_seq")
+    try:
+        _rid = int(task.get("runtime_id") or 0)
+    except (TypeError, ValueError):
+        _rid = 0
     with log_context(
         repo_key=task.get("repo_key") or "",
         issue_id=task.get("issue_id") or "",
         seq="" if _seq is None else _seq,
         user_id=task.get("user_id") if task.get("user_id") is not None else None,
+        task_id=task.get("id") or "",
+        runtime_id=_rid,
     ):
         with _task_span(task, engine_name):
             return await _execute_task_impl(client, task, engine_name)
@@ -3842,9 +4640,46 @@ def worktree_block_result(tid: str, repo_key: str, issue_num=None,
     return {"_error": reason, "_started": False}
 
 
+def _backfill_task_event_type(task: dict) -> bool:
+    """Issue #5030：worker 读侧兜底——任务行 event_type 为空时按 event_seq 回查 events。
+
+    远端 worker 只读 `task.event_type`（local_claimer 才有 `_rebuild_evt_from_task`
+    的重建逻辑），历史直派任务行恒为空 → 注入 `DEVOPS_EVENT_TYPE=""` → #2395 契约
+    校验判缺失，任务在降级环境下执行；`event_type == "chat"` 的用户身份判定也跟着失真。
+
+    回填写进本次任务的工作副本（``task["event_type"]``），日志标注 seq → 回填值，
+    供排查存量任务。回填失败（events 行已清理 / 查询异常）只记日志，不阻断执行。
+
+    Returns:
+        True = 本次发生了回填。
+    """
+    if (task.get("event_type") or "").strip():
+        return False
+    seq = task.get("event_seq") or 0
+    if not seq:
+        return False
+    from src.domains.runtime.event_store import resolve_event_type_for_seq
+    value, hit = resolve_event_type_for_seq(
+        seq, context=f"task {task.get('id') or ''}: event_type backfill")
+    if not hit:
+        log.info(f"task {task.get('id') or ''}: event_type empty and events seq={seq} has "
+                 f"no event_type; keep empty (degraded env)")
+        return False
+    task["event_type"] = value
+    log.info(f"task {task.get('id') or ''}: event_type backfilled from events seq={seq} "
+             f"-> {value} (was empty)")
+    return True
+
+
 async def _execute_task_impl(client, task, engine_name: str = ""):
     import os as _os
     tid = task.get("id", "")
+    # Issue #5030：读侧兜底——任务行 event_type 为空时按 event_seq 回填 events.event_type，
+    # 必须在 chat 身份判定与 stream_runtime 注入之前（否则空值一路传导成契约缺失）。
+    try:
+        _backfill_task_event_type(task)
+    except Exception as _bf_e:  # noqa: BLE001 - 回填是补偿逻辑，绝不影响主执行链路
+        log.warning(f"task {tid}: event_type backfill skipped: {_bf_e}")
     # Issue #3752：cwd 一律由任务目标仓派生，**不得**回退到 worker 自身进程 cwd
     # （旧实现 `task.get("cwd") or os.getcwd()` 在任务行 cwd 缺失时落到 worker 检出目录
     #  → coding 会话在 foreign repo 上跑 git，凭据注入 403 repo scope mismatch）。
@@ -3936,18 +4771,72 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     from src.domains.runtime.engine.context_compaction import should_compact, compact_messages
 
     env = {}
+    _fresh_env = {}
+    _claim_env_extra_error = str(task.get("env_extra_error") or "")
+    _env_snapshot_present = bool(task.get("env_extra")) or bool(_claim_env_extra_error)
+    _snapshot_ok = False
+    _snapshot_status = ""
+    _ee_plain = {}
+    _env_extra_included = False
     try:
-        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
-        env = decrypt_env_extra(task.get("env_extra"), task_id=str(task.get("id") or tid),
-                                credential_id=task.get("credential_id"))
-    except Exception:
-        pass
-    try:
-        _fresh_env = await client.get_task_env(tid)
+        _get_extra = getattr(client, "get_task_env_with_extra", None)
+        if _get_extra is not None:
+            _fresh_env, _env_extra_included, _ee_plain = await _get_extra(tid)
+        else:  # 兼容只实现旧 get_task_env 的调用方/测试 stub
+            _fresh_env, _env_extra_included, _ee_plain = await client.get_task_env(tid), False, {}
+        _fresh_env = _fresh_env or {}
+        _ee_plain = _ee_plain if isinstance(_ee_plain, dict) else {}
         if _fresh_env:
             env.update(_fresh_env)
     except Exception:
-        pass
+        _fresh_env, _env_extra_included, _ee_plain = {}, False, {}
+    from src.domains.runtime.engine.env_extra_security import use_api_env_snapshot
+    _api_snap, _use_api_snap = use_api_env_snapshot(_env_extra_included, _ee_plain)
+    if _use_api_snap:
+        # 新服务端已在 /env 里给明文 env 快照（空 dict 也是合法快照）：worker 不再本地解。
+        _snap = dict(_api_snap)
+        _snap.update(env)   # /env 的新鲜值优先，与旧顺序一致
+        env = _snap
+        # 下游（sandbox_context / deploy_evidence 等）读 task["env_extra"]：
+        # 换成明文 dict（它们的 decrypt_env_extra 收到 dict 会直接返回），不再需要密钥。
+        task["env_extra"] = dict(_api_snap)
+        task.pop("env_extra_error", None)  # /env 已给可用快照，claim 期错误不再适用
+        _snapshot_ok = True
+    elif _env_snapshot_present:
+        if _claim_env_extra_error and not task.get("env_extra"):
+            # claim 出口已把不可解的信封压成 env_extra={}；拿空值本地解密会被判成
+            # 合法空快照，跳过显式失败守卫，所以这里直接按 claim 失败处理。
+            _snapshot_status = f"claim:{_claim_env_extra_error}"
+        else:
+            # 旧服务端没有 env_extra_plain：仍本地解兜底（这条路径才需要 credential key）。
+            # 必须用 with_status 版本：decrypt_env_extra 会吞异常返回 {}，无法判定失败。
+            try:
+                from src.domains.runtime.engine.env_extra_security import resolve_env_extra_snapshot
+                _local_env, _local_ok, _snapshot_status = resolve_env_extra_snapshot(
+                    task.get("env_extra"), task_id=str(task.get("id") or tid),
+                    credential_id=task.get("credential_id"))
+                if _local_ok:
+                    _local_env.update(env)
+                    env = _local_env
+                    _snapshot_ok = True
+            except Exception as _se:
+                _snapshot_status = f"resolve_error:{type(_se).__name__}"
+    if _env_snapshot_present and not _snapshot_ok:
+        # 新 worker 不再必然持有 credential key：/env 没给 env_extra_plain，且本地
+        # 解不了或 claim 出口已解密失败时，不能带着空 env 继续跑（症状会是
+        # workspace baseline mismatch 之类难查的失败），必须显式失败。
+        try:
+            _res.dispose()
+        except Exception:
+            pass
+        _why = (f"claim 出口解密失败（env_extra_error={_claim_env_extra_error}）"
+                if _claim_env_extra_error else "本地解密失败")
+        _msg = (f"任务 env 无法获取：/env 未返回可用的 env_extra_plain，且{_why}"
+                f"（status={_snapshot_status or 'unknown'}）。"
+                f"请升级服务端到返回 env_extra_plain 的版本，或检查 claim/worker 侧凭据密钥"
+                f"（credential_keys）；task={tid}")
+        log.error(_msg)
+        return {"_error": _msg, "_started": False}
     # Issue #4479：任务 env 快照不得携带 PYTHONHOME/PYTHONPATH——子进程里的 grape 会按
     # 外部 PYTHONHOME 加载异版本标准库，启动即 SRE module mismatch（早于 CLI 用户代码）。
     # 进程级净化见 _start_cli_env_check；此处防 env_extra 显式下发污染变量。
@@ -4236,14 +5125,26 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     # 建树后的最终工作区，回退目录随 worktree 生命周期持久。
     try:
         from src.domains.runtime.engine.session_tmpdir import (
-            ensure_session_tmpdir, verify_session_tmpdir)
+            SessionTmpdirFallbackError, ensure_session_tmpdir, verify_session_tmpdir)
+        # Issue #7320：初始化/切换事件按引擎归属构建。
+        if engine_name:
+            env.setdefault("GRAPE_ENGINE_NAME", engine_name)
         ensure_session_tmpdir(env, tid, workspace=cwd)
         # Issue #6285 执行前校验：执行前再比一次工作区期望令牌与声明探针，块间清空即回退。
         verify_session_tmpdir(env, workspace=cwd)
+    except SessionTmpdirFallbackError as _tmp_e:
+        # Issue #7320：临时根声明失效且全部回退档不可用——任务无法在可用临时目录上执行。
+        # 显式置 failed，不再把已消失/不可写的 TASK_TMPDIR 交给下游，任由 cannot stat 成为现场。
+        _tmp_msg = f"[session_tmpdir_unavailable] task {tid} 任务临时目录不可用：{_tmp_e}"
+        log.error(_tmp_msg)
+        _res.dispose()
+        return {"_error": _tmp_msg, "_started": False}
     except Exception as _tmp_e:
         log.warning(f"task {tid}: ensure session tmpdir failed: {_tmp_e}")
     # Issue #4996：目标实现仓建树/可写性必须在物化与 Agent 执行前完成；
     # 任一仓库不可写均 fail-closed，降级交付方式是 Issue 评论内联补丁。
+    # 目标仓为空时关联仓去重仍会读取本变量，故先绑定为空列表（Issue #6692）。
+    _target_worktrees = []
     try:
         _targets = repogit.target_linked_repos_from_env(env)
         if _targets:
@@ -4296,23 +5197,38 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                     token=_get_task_token(task), env=env, task_id=tid,
                     pr_number=env.get("PR_NUMBER", ""))
                 if _wt_list:
-                    _preflight_dirs = {w.get("worktree_dir") for w in (_target_worktrees or [])}
-                    env["GRAPE_LINKED_WORKTREES"] = _json_lr.dumps(
-                        [{"repo_key": w["repo_key"], "branch": w["branch"], "dir": w["worktree_dir"]}
-                         for w in _wt_list if w.get("worktree_dir") not in _preflight_dirs],
-                        ensure_ascii=False)
+                    env["GRAPE_LINKED_WORKTREES"] = repogit.linked_worktrees_env_value(
+                        _wt_list, _target_worktrees)
                     log.info(f"linked repos: {len(_wt_list)} worktrees initialized for issue={_num_lr} agent={task.get('agent_type','')}")
     except Exception as e:
-        log.warning(f"linked repos worktree init failed: {e}")
+        log.error(f"task {tid} linked repos worktree init failed: "
+                  f"code=LINKED_WORKTREES_INJECT_FAILED repo_key={task.get('repo_key','')} "
+                  f"agent_type={task.get('agent_type','')} "
+                  f"issue_number={task.get('issue_id') or ''} reason={e}")
+        from src.domains.runtime.engine.transient_retry import record_linked_worktrees_inject_failed
+        record_linked_worktrees_inject_failed(
+            tid, task.get("repo_key", ""), task.get("agent_type", ""), e,
+            issue_number=task.get("issue_id") or "")
     skill_dir = _os.path.join(cwd, ".skills")
     prompt = (task.get("prompt") or "").replace("{{SKILL_DIR}}", skill_dir)
     # Issue #1577 / 架构审查 M3：worker 端残留占位符按同一语义兜底——
     # {{SERVER_URL}}=业务 API（env GRAPE_SERVER_URL）、{{RUNTIME_SERVER_URL}}=回连基址，
     # 不再把业务占位符填成 A2A 地址（先替换长占位符，避免子串误命中）。
-    _prompt_biz_url = env.get("GRAPE_SERVER_URL") or task.get("server_url") or ""
+    # Issue #6700：degraded 时不得用 task.server_url 兜底业务占位符，否则回填刚被拒的地址。
+    from src.kernel.prompt_builder import is_task_business_base_degraded as _is_biz_degraded
+    _prompt_biz_url = ("" if _is_biz_degraded(env)
+                       else (env.get("GRAPE_SERVER_URL") or task.get("server_url") or ""))
     _prompt_runtime_url = env.get("RUNTIME_SERVER_URL") or task.get("server_url") or ""
     prompt = (prompt.replace("{{RUNTIME_SERVER_URL}}", _prompt_runtime_url)
                     .replace("{{SERVER_URL}}", _prompt_biz_url))
+    # Issue #7358：GRAPE_SKIP_PRERENDER 显式降级——默认关闭；开启时在任务 env 与
+    # 提示词中标注降级原因，避免把跳过预渲染的产物当成正常构建结果。降级 env 随
+    # task 携带，供完成/失败终态上报时统一加前缀。
+    try:
+        from src.domains.runtime.engine.prerender_skip import apply_skip_prerender_logged
+        prompt = apply_skip_prerender_logged(task, env, prompt, log, f"task {tid}")
+    except Exception as _pre_e:
+        log.warning(f"task {tid}: prerender degrade marker skipped: {_pre_e}")
     # 本机 worker：prompt 里 build_prompt 已把 {{SERVER_URL}} 替换成公网 server_base_url
     # （worker 端此处 .replace("{{SERVER_URL}}") 是空操作），需把 prompt 里已硬编码的公网
     # 地址回改为 localhost，否则本机 worker 的 A2A 走公网 NAT 回环不通（超时）。
@@ -4336,6 +5252,12 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                         f"reset context injected into env/prompt")
     except Exception as _rge:
         log.warning(f"task {tid}: worktree reset context inject failed: {_rge}")
+    # Issue #4619：上一轮超时保活的 WIP 快照只注入恢复提示/入口，不自动应用。
+    from src.domains.runtime.engine.worktree_guard import inject_wip_context
+    prompt, _wip_notified = inject_wip_context(task, env, prompt, wt_dir=cwd)
+    if _wip_notified:
+        log.warning(f"task {tid}: WIP snapshot restore context injected into "
+                    f"env/prompt")
     # Issue #2245（M2）：git 写权限自检——只读会话注入标记与降级提示，避免编码中途失败
     # Issue #4353：日志口径走 repogit.describe_git_write_mode（与 direct 端同源）——
     # refuse degrade（真冲突 / error_code=WORKSPACE_WORKTREE_CONFLICT）与
@@ -4368,6 +5290,8 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             log.warning(f"task {tid}: workspace lease write failed {_wt}: {_lease_e}")
     # Issue #5176：Maven 本地仓库/wrapper home 落会话工作区（可写、跨命令复用），
     # 并从种子缓存预热常用依赖（如 h2）；非 Maven 项目零副作用。
+    # Issue #6568：JDK 候选清单一并注入（GRAPE_JAVA_HOME_CANDIDATES / GRAPE_JDK17_HOME），
+    # 显式 JAVA_HOME 不被覆盖；无 17 候选时提示会话自行提供。
     try:
         from src.domains.runtime.engine.workspace_cache_env import maybe_inject_maven_env
         _mvn = maybe_inject_maven_env(env, cwd)
@@ -4375,8 +5299,24 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             log.info(f"task {tid}: maven workspace cache wired "
                      f"repo={_mvn.get('repo_local') or '-'} "
                      f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
+            if _mvn.get("jdk17_home"):
+                log.info(f"task {tid}: jdk17 available: "
+                         f"JAVA_HOME={_mvn.get('jdk17_home')} "
+                         f"candidates={_mvn.get('jdk_candidates')}")
+            elif _mvn.get("jdk_candidates") is not None and not _mvn.get("jdk_java_home_respected"):
+                log.warning(f"task {tid}: no JDK>=17 candidate found on this host "
+                            f"(jvm root scan empty); target>=17 mvn builds will fail "
+                            f"with 'invalid target release' (Issue #6568)")
     except Exception as _mv_e:
         log.warning(f"task {tid}: maven workspace env inject failed: {_mv_e}")
+    # Issue #7358：原生二进制缓存按架构分目录，并清理与主机架构不符的存量分发副本。
+    try:
+        from src.domains.runtime.engine.workspace_cache_env import (
+            maybe_inject_native_cache_env_logged,
+        )
+        maybe_inject_native_cache_env_logged(env, cwd, log, f"task {tid}")
+    except Exception as _nc_e:
+        log.warning(f"task {tid}: native cache env inject failed: {_nc_e}")
     # Issue #5176：工作区/gitdir/Maven 缓存不可写 → 前置显式失败 + 降级指引
     # （fail-closed，对齐 #3482；不再中途才报底层 IO 错误）。
     try:
@@ -4396,14 +5336,17 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     try:
         from src.kernel.prompt_builder import (
             ensure_task_business_base_env as _ensure_biz_env,
+            is_task_business_base_degraded as _is_biz_degraded,
             SERVER_URL_MISSING_CODE as _SRV_MISSING,
+            SERVER_URL_DEGRADED_CODE as _SRV_DEGRADED,
         )
         _svc_ok, _svc_msg = _ensure_biz_env(env, where="worker")
         if not _svc_ok:
             log.error(f"task {tid} {_svc_msg}")
             _res.dispose()
             return {"_error": _svc_msg, "_started": False,
-                    "error_code": _SRV_MISSING}
+                    "error_code": (_SRV_DEGRADED if _is_biz_degraded(env)
+                                   else _SRV_MISSING)}
     except Exception as _sbe:
         log.warning(f"task {tid}: server base env guard skipped: {_sbe}")
     # Issue #607：技能物化块提取为 _materialize_worker_skill（可单测）；物化失败分支
@@ -4606,6 +5549,13 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                         user_token = get_user_token_with_refresh(_acc["username"], user_id=_task_user_id) or ""
                 except Exception as e:
                     log.warning(f"chat user token resolve failed: {e}")
+        # Issue #6889：仓库自声明的 E2E/前端验收 env 在 worktree 就绪后合入任务 env
+        # （cwd 此时是最终工作区），并经放行清单透传到 agent 拉起的 webServer 子进程。
+        try:
+            from src.domains.runtime.engine.task_env_declaration import apply_declared_env
+            apply_declared_env(env, cwd, label=f"task {tid}: ")
+        except Exception as _decl_env_err:
+            log.warning(f"task {tid}: repo declared env skipped: {_decl_env_err}")
         async for evt_type, data in _stream_runtime_async(
             prompt, cwd, session_id=task.get("runtime_session_id") or "",
             event_type=task.get("event_type") or "",
@@ -4615,6 +5565,8 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             user_token=user_token,
             agent_label=_agent_label,
             repo_key=task.get("repo_key") or "",
+            # Issue #5030：契约告警文案带 seq 便于定位（回填后 task.event_seq 即权威序号）
+            event_seq=task.get("event_seq") or 0,
         ):
             if evt_type == "done":
                 done = data
@@ -4679,7 +5631,9 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             if _outcome == "terminal":
                 return _abort_task_terminal(task, engine_name, env, _res, started,
                                             "at final flush")
-        if done is not None and not (isinstance(done, dict) and done.get("_error")):
+        _success = (done is not None
+                    and not (isinstance(done, dict) and done.get("_error")))
+        if _success:
             try:
                 await asyncio.to_thread(_submit_linked_repo_prs, task, env,
                                         task.get("repo_key") or "")
@@ -4688,6 +5642,16 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
         await _report_llm_usage(client, tid, _usage_col, done)
         # done/complete/fail 由调用方（_wrap）在 timeout 外处理，防止网络重试超时覆盖完成状态
         _res.dispose()
+        if _success:
+            try:
+                from src.domains.runtime.engine.worktree_guard import (
+                    clear_wip_snapshot_for_task,
+                )
+                if clear_wip_snapshot_for_task(
+                        task, token=_get_task_token(task), remap=_remap_cwd):
+                    log.info(f"task {tid}: WIP snapshot cleared after completion")
+            except Exception as _wce:
+                log.warning(f"task {tid}: WIP snapshot cleanup failed: {_wce}")
         _cleanup_task_workdir(task, env)
         return done
     except CredentialRevokedError:
@@ -4725,6 +5689,8 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
 
 
 def _usage_payload(u: dict, engine: str = "") -> dict:
+    from src.domains.runtime.engine.usage_collect import model_unknown
+
     def _n(v):
         try:
             return int(v or 0)
@@ -4739,7 +5705,9 @@ def _usage_payload(u: dict, engine: str = "") -> dict:
         src = eng
     return {
         "provider": str(u.get("provider") or ""),
-        "model": str(u.get("model") or ""),
+        # 取不到模型名归一哨兵（Issue #6456）：atomcode 事件流 usage 不带 model
+        # 字段、hermes 直报缺 model 时都会走到这里；记录自带真实模型名时以记录为准。
+        "model": str(u.get("model") or "") or model_unknown(),
         "input": _n(u.get("input")),
         "output": _n(u.get("output")),
         "cache_read": _n(u.get("cache_read")),
@@ -4852,10 +5820,13 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
         _payload = installed if _register_payload is None else _register_payload
         ids, _probe = await client.register(_payload, device_name=device_name, cli_version=cli_version, local_skills=_ls)
         if ids:
-            for rid in ids:
-                await client.recover_orphans(rid)
+            await _recover_orphans(client, ids, phase="reregister")
             engine_by_rid = _engine_by_rid_from_register(client, ids, installed, device_name)
             log.info(f"re-registered successfully, new runtime ids: {ids}")
+            log.info("runtime_reregister_event: " + json.dumps({
+                "event": "reregistered", "result": "ok",
+                "runtime_ids": ids, "engines": len(installed or [])}))
+            metrics_reregister("reregistered", result="ok")
             return ids, engine_by_rid, installed
         if not installed:
             # C1：无引擎为正常状态——注册成功，ids 为空。
@@ -4869,6 +5840,12 @@ async def _reregister(client, prev_installed, device_name, cli_version: str = ""
         raise
     except Exception as e:
         log.warning(f"re-register failed: {e}")
+        # 结构化字段易被聚合检索放大，只落异常族与 errno，不落原始文本。
+        log.warning("runtime_reregister_event: " + json.dumps({
+            "event": "reregister_failed", "result": "failed",
+            "error_type": type(e).__name__,
+            "errno": getattr(e, "errno", None)}))
+        metrics_reregister("reregister_failed", result="failed")
     return None
 
 
@@ -4985,26 +5962,108 @@ async def _startup_liveness():
                         f"{type(_e).__name__}: {_e}")
 
 
-async def _presence_heartbeat_loop(client, runtime_ids, interval: float) -> None:
+async def _presence_heartbeat_loop(client, runtime_ids, interval: float,
+                                   on_heartbeat=None) -> None:
     while True:
         _touch_liveness_heartbeat()
         try:
-            await client.heartbeat(runtime_ids)
+            _resp = await client.heartbeat(runtime_ids)
+            # Issue #7400：心跳回执可能携带服务端定向 bound-claim 请求
+            # （wake_claims），与主循环心跳同口径吸收，避免只由主循环节拍消费时丢唤醒。
+            if on_heartbeat is not None:
+                on_heartbeat(_resp)
         except Exception as _e:
             log.debug(f"presence heartbeat failed (will retry): {_e}")
         await asyncio.sleep(interval)
+
+
+# Issue #7186：空转时把 claim 节奏放慢到该上限 = 业务允许的最坏领取延迟（Spec R4：30s）。
+# 服务端 hold 已把一轮阻塞到 30s；无 hold（多引擎/关闭/旧服务端立即返回）时客户端退避
+# 也按此节律起步——两者都让 60s 空转窗口只发出 2 次请求，相对 3s 轮询基线（20 次）降 10 倍。
+CLAIM_IDLE_BACKOFF_MAX_SECONDS = 30.0
+
+
+def _claim_wait_seconds_env() -> float:
+    # 默认 30s 与退避上限同值：hold 到期即达到空转节流节律；0 关闭 hold，退回客户端退避。
+    try:
+        return max(0.0, float(os.environ.get("RUNTIME_CLAIM_WAIT_SECONDS", "30")))
+    except (TypeError, ValueError):
+        return 30.0
+
+
+def _claim_idle_interval(active: bool, poll_interval: float) -> float:
+    """空转轮次后的目标间隔：有任务/满载回到 poll_interval，否则直接到上限。"""
+    floor = max(float(poll_interval or 0), 0.0)
+    return floor if active else max(floor, CLAIM_IDLE_BACKOFF_MAX_SECONDS)
+
+
+async def _claim_directed_task(client, rid, spec, *, supports_obs_url=False,
+                               prefer_fallback=False):
+    """Issue #7400：对服务端定向请求执行一次 bound claim（认领即执行入口）。
+
+    spec 携带服务端补偿投递的 expected 身份（task_id + event_seq + tag）：有 tag 走
+    claim-by-tag-bound，无 tag 走 claim-bound，都是原子对号认领，不回退 FIFO。返回
+    与普通 claim 同形的响应（含 ``task``），由主循环复用既有执行链。
+    """
+    _tid = str((spec or {}).get("task_id") or "")
+    _seq = int((spec or {}).get("event_seq") or 0)
+    if not _tid or not _seq:
+        return None
+    _tag = str((spec or {}).get("tag") or "")
+    if _tag:
+        return await client.claim_by_tag_bound(
+            rid, _tag, expected_task_id=_tid, expected_event_seq=_seq,
+            supports_obs_url=supports_obs_url, prefer_fallback=prefer_fallback)
+    return await client.claim_bound(
+        rid, expected_task_id=_tid, expected_event_seq=_seq,
+        supports_obs_url=supports_obs_url, prefer_fallback=prefer_fallback)
 
 
 async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_concurrent,
                     engine_by_rid: dict | None = None, installed=None, device_name="",
                     _test_execute=None, _test_active=None, _test_active_tasks=None,
                     _test_active_task_objs=None, _execute_fn=None,
-                    _test_active_run_tokens=None):
+                    _test_active_run_tokens=None, claim_wait_seconds: float | None = None):
     # tid → 认领时的 started_at（执行代次 / run_token）。服务端每次回炉 + 重新派发都会刷新
     active_sessions = _test_active if _test_active is not None else set()
     active_tasks = _test_active_tasks if _test_active_tasks is not None else {}
     active_task_objs = _test_active_task_objs if _test_active_task_objs is not None else {}
     active_run_tokens = (_test_active_run_tokens if _test_active_run_tokens is not None else {})
+    # Issue #7400：服务端定向 bound-claim 请求（心跳回执 wake_claims）：rid → 待认领
+    # 身份列表。引擎从心跳回执取到后立即 bound claim 并执行，而不是等服务端替它认领
+    # （服务端认领后本进程不会执行，任务会停在 running 悬空）。
+    _wake_claims: dict[int, list[dict]] = {}
+    _wake_event = asyncio.Event()
+
+    def _absorb_wake_claims(resp) -> None:
+        if not isinstance(resp, dict):
+            return
+        _items = resp.get("wake_claims")
+        if not _items:
+            return
+        _added = False
+        for _it in _items:
+            if not isinstance(_it, dict):
+                continue
+            try:
+                _wrid = int(_it.get("runtime_id") or 0)
+            except (TypeError, ValueError):
+                continue
+            _wtid = str(_it.get("task_id") or "")
+            try:
+                _wseq = int(_it.get("event_seq") or 0)
+            except (TypeError, ValueError):
+                _wseq = 0
+            if _wrid <= 0 or not _wtid or not _wseq:
+                continue
+            _lst = _wake_claims.setdefault(_wrid, [])
+            if any(_x.get("task_id") == _wtid for _x in _lst):
+                continue
+            _lst.append({"task_id": _wtid, "event_seq": _wseq,
+                         "tag": str(_it.get("tag") or "")})
+            _added = True
+        if _added:
+            _wake_event.set()
     # 被回炉摘掉的旧执行轮标识 (tid, run_token)：旧协程稍后退出/上报时据此判定「已过期」，
     # 既不覆盖新一轮账本、也不把上一轮结果重复上报（服务端会按 run_token 409）。
     _restart_count = {}
@@ -5018,6 +6077,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     last_heartbeat = 0.0
     _empty_ids_warn_at = 0.0
     _empty_ids_warn_interval_s = _empty_ids_warn_interval()
+    # 初值回拨一个间隔，让「首次满载」当轮就出日志（含父子等待提示），之后按间隔节流。
+    _capacity_warn_at = -_empty_ids_warn_interval_s
+    if claim_wait_seconds is None:
+        claim_wait_seconds = _claim_wait_seconds_env()
+    claim_wait_seconds = max(0.0, float(claim_wait_seconds or 0))
 
     async def _purge_active_task(tid: str) -> None:
         _obj = active_task_objs.get(tid)
@@ -5041,6 +6105,56 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         except Exception as _qe:
             log.debug(f"purge {tid}: drop pending reports skipped: {_qe}")
 
+    def _has_free_slot(engine_name: str = "") -> bool:
+        """本 worker 是否还能再执行一个任务（领取前容量闸门，Issue #6757）。
+
+        满载时不 claim：服务端 claim 会把任务置 running，领了不执行就是悬空。
+        hermes 引擎额外限并发 1（模型 API 分钟限流，双开 429，见 #53）。
+        """
+        if len(active_sessions) >= max_concurrent:
+            return False
+        if engine_name == "hermes" and hermes_active_tids:
+            return False
+        return True
+
+    def _a2a_wait_parent_hint() -> str:
+        """满载时若在途含 chat 父任务，给出父子同 worker 死锁的显式线索（Issue #6757）。
+
+        父任务占满会话槽同步等 A2A 子任务时，子任务永远拿不到槽位——仅凭
+        「worker at capacity」看不出这层父子关系。据在途任务的 event_type/agent_type
+        识别 chat 父任务，把「父占槽 → 子不可调度」写进日志，而不是静默死等。
+        """
+        for _t in active_task_objs.values():
+            if (str(_t.get("event_type") or "") == "chat"
+                    or str(_t.get("agent_type") or "") == "chat"):
+                return ("; a chat parent task is holding a slot and may be waiting on an "
+                        "a2a child — the child cannot be scheduled until a slot frees")
+        return ""
+
+    async def _requeue_claimed(tid: str, sid: str, reason: str, *,
+                              run_token: str = "") -> None:
+        """claim 后无法执行时统一回队，避免任务停在 running 悬空（Issue #6757）。
+
+        各分支 reason 不同（会话冲突 / worker 容量 / hermes 串行），回队契约一致：
+        - force 跳过活跃度守卫——任务刚被本 worker claim、started_at 刚写入，守卫会
+          误判「仍在产出」而拒回，任务续悬空；
+        - run_token 做代次守卫——回队请求重试不会误伤已重新 claim 的新一轮；
+        - queue_wait 保留原始 created_at 并按连续 throttle 停放退避，杜绝领取-退回热循环。
+        """
+        try:
+            await client.requeue(tid, force=True, run_token=run_token,
+                                 queue_wait=reason)
+        except Exception as e:
+            log.warning(f"requeue task {tid} on {reason} failed: {e}")
+        # 仅在本任务确实是该 sid 的登记者时才释放会话槽：会话冲突分支里 sid 属于
+        # 另一活跃任务，误 release 会凭空放出一个槽。
+        if active_tasks.get(tid) == sid:
+            active_sessions.discard(sid)
+        active_tasks.pop(tid, None)
+        active_task_objs.pop(tid, None)
+        active_run_tokens.pop(tid, None)
+        hermes_active_tids.discard(tid)
+
     _start_worker_probe()
     # Step 4：补报队列重放后台任务（master 停机窗口完成/失败未上报，重连后自动补报）
     try:
@@ -5051,7 +6165,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     # 主循环里的心跳要等 claim/tags 跑完这一轮才轮到，于是 last_seen 的间隔等于主循环周期
     # （实测 18-79s，而同一端点直接压测只要 0.05s）；服务端按心跳间隔判活，漂到分钟级就是
     # 「凭据经常失联」。这里只发最小 payload 保活，日志/指标/probe/取消检查仍由主循环负责。
-    asyncio.create_task(_presence_heartbeat_loop(client, runtime_ids, heartbeat_interval),
+    asyncio.create_task(_presence_heartbeat_loop(client, runtime_ids, heartbeat_interval,
+                                                 on_heartbeat=_absorb_wake_claims),
                         name="worker-presence-heartbeat")
     heartbeat_fail_streak = 0
     HEARTBEAT_FAIL_THRESHOLD = 3
@@ -5122,6 +6237,16 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         random.shuffle(_shuffled_rids)
         # Issue #4082：本轮任一次 id_missing → 本轮结束后强制重注册（退避，见下方）
         _reregister_due = False
+        # Issue #7186：本轮耗时决定尾部还要不要补睡——服务端 hold 已消耗的时间不重复等待。
+        _round_t0 = asyncio.get_running_loop().time()
+        _claimed_any = False
+        # 满载跳过 claim 不是空转：退避会吃掉刚空出的并发槽，故与领取成功同样重置退避。
+        _capacity_skipped = False
+        # 多引擎串行 claim 时逐个 hold 会把整轮拉长到 N×hold（排后面的引擎最坏等 N×hold）；
+        # 单引擎多 tag 时逐 tag 再叠加 legacy claim 同样会 (N_tags+1)×hold。因此每轮只
+        # 保留一份 hold 预算，且只用在所有 tag 非阻塞探测之后（真有任务时立即返回，
+        # 无任务时才阻塞一次），领取延迟不超过一个轮询周期。
+        _round_claim_wait = claim_wait_seconds if len(runtime_ids) <= 1 else 0.0
         for rid in _shuffled_rids:
             try:
                 _claim_resp = None
@@ -5146,11 +6271,42 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     # id 非法时 claim/claim_by_tag 同样会被守卫拦下（零 HTTP），
                     # 本轮直接换下一个 rid，重注册由本轮末尾统一触发（退避）
                     continue
-                if _db_tags:
+                # Issue #6757：满载不 claim——claim 会把任务置 running，领了却执行不了
+                # 就是悬空。闸门放在探活之后：满载期间仍逐轮上报 tag/健康，避免调度侧
+                # 以探活新鲜度误判本引擎不健康。节流日志避免每轮 poll 刷屏。
+                if not _has_free_slot(engine_by_rid.get(rid, "")):
+                    _capacity_skipped = True
+                    if now - _capacity_warn_at >= _empty_ids_warn_interval_s:
+                        _capacity_warn_at = now
+                        log.info(
+                            f"worker at capacity (sessions {len(active_sessions)}/{max_concurrent}, "
+                            f"hermes_active={len(hermes_active_tids)}), skip claim this round"
+                            + _a2a_wait_parent_hint())
+                    continue
+                # Issue #7400：先处理服务端随心跳下发的定向 bound-claim 请求——
+                # 补齐「服务端判死前补偿」的最后一公里：补偿只投递 expected 身份，
+                # 由本引擎原子认领并走下方既有执行链；认领成功就不再走普通 claim。
+                for _spec in _wake_claims.pop(rid, []):
+                    try:
+                        _wresp = await _claim_directed_task(
+                            client, rid, _spec,
+                            supports_obs_url=_OBS_SUPPORT, prefer_fallback=_OBS_FALLBACK)
+                    except Exception as _we:
+                        log.warning(f"directed bound claim rid={rid} "
+                                    f"task={_spec.get('task_id')} failed: {_we}")
+                        _wresp = None
+                    if _wresp and _wresp.get("task"):
+                        _claim_resp = _wresp
+                        log.info(f"task {(_wresp.get('task') or {}).get('id')} claimed via "
+                                 f"directed bound claim (rid={rid}, Issue #7400)")
+                        break
+                if _db_tags and not (_claim_resp and _claim_resp.get("task")):
                     for _tag in _db_tags:
+                        # tag 探测保持非阻塞：逐 tag hold 会把一轮拉长到 N_tags×hold。
                         _resp = await client.claim_by_tag(rid, _tag,
                                                           supports_obs_url=_OBS_SUPPORT,
-                                                          prefer_fallback=_OBS_FALLBACK)
+                                                          prefer_fallback=_OBS_FALLBACK,
+                                                          wait_seconds=0.0)
                         if _resp and _resp.get("task"):
                             _claim_resp = _resp
                             break
@@ -5158,8 +6314,13 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                         if _resp and _resp.get("scan_request") and not _claim_resp:
                             _claim_resp = _resp
                 if not _claim_resp or not _claim_resp.get("task"):
+                    # 全部 tag 均无任务时才用掉本轮唯一的 hold 预算。
+                    _legacy_wait = (_round_claim_wait
+                                    if not (_claim_resp and _claim_resp.get("scan_request"))
+                                    else 0.0)
                     _legacy_resp = await client.claim(rid, supports_obs_url=_OBS_SUPPORT,
-                                              prefer_fallback=_OBS_FALLBACK)
+                                              prefer_fallback=_OBS_FALLBACK,
+                                              wait_seconds=_legacy_wait)
                     if _legacy_resp and _legacy_resp.get("task"):
                         _claim_resp = _legacy_resp
                     elif _legacy_resp and _legacy_resp.get("scan_request") and not _claim_resp:
@@ -5196,6 +6357,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             task = (_claim_resp or {}).get("task") if _claim_resp else None
             if not task:
                 continue
+            _claimed_any = True
             tid = task.get("id", "")
             e = engine_by_rid.get(rid, "")
             if tid in active_tasks:
@@ -5221,34 +6383,64 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             # 修复：此前一律用 agent_session_id，导致不同 Issue 的任务在客户端被误判冲突拒收
             #       （服务端已放行并标记 dispatched，客户端却 skip → 任务悬空卡死，见 seq#622）。
             sid = task.get("issue_session_id") or task.get("agent_session_id") or ""
+            _run_token = str(task.get("started_at") or "")
+            # 三态可观测之一：claimed（已领取，尚未进入执行）。executing 在执行启动成功后
+            # 打印，queued 由各 requeue 分支打印回队原因——三态口径对齐。
+            log.info(f"task {tid} claimed: rid={rid} engine={e or '-'} sid={sid or '-'}")
             if sid in active_sessions:
-                # D9 串行槽：同 session 已有【另一个】活跃任务，跳过（服务端 claim 已排除，防御双保险）。
-                # 回滚任务为 queued，避免 dispatched 悬空（skip 后无人执行也不重新排队）。
-                # 冷却：同 sid 60s 内只 requeue 一次，避免每轮 poll(3s) 都 claim→requeue 空转
-                # 饿死后面的任务（seq#1477 chat 任务空转 20min 阻塞 SRE）。
-                _now = asyncio.get_running_loop().time()
-                _last = _requeue_cooldown.get(sid, 0)
-                if _now - _last < 60:
-                    # 冷却期也必须回滚：服务端 claim 已把任务置 running，直接 continue 会让它
-                    # 永久悬空（事件 #9733：第一次冲突 requeue → 3s 后再 claim 到 → 冷却期
-                    # continue → 任务停在 running / runtime_session_id 空 / 零输出）。
-                    # requeue 是幂等的，冷却只用于抑制日志与重置计时，不是用来跳过回滚。
-                    try:
-                        await client.requeue(tid)
-                    except Exception as _e:
-                        log.warning(f"requeue task {tid} in cooldown failed: {_e}")
+                # 幽灵占位止血（Issue #6746）：sid 在槽上但已无活跃任务占据——
+                # 判定依据是登记表而非 active_sessions 本身（登记与加槽非原子，
+                # 只看槽位会把刚加槽的任务误清）。清掉后本任务可正常接管。
+                _occupants = [t for t, s in list(active_tasks.items()) if s == sid]
+                _live = [t for t in _occupants
+                         if t in active_task_objs and t in active_run_tokens]
+                if not _live:
+                    active_sessions.discard(sid)
+                    log.warning(f"claim conflict: session {sid} has no live task "
+                                 f"(ghost slot, occupants={_occupants}), clear stale slot "
+                                 f"and take over task {tid}")
+                else:
+                    # D9 串行槽：同 session 已有【另一个】活跃任务，跳过（服务端 claim 已排除，防御双保险）。
+                    # 回滚任务为 queued，避免 dispatched 悬空（skip 后无人执行也不重新排队）。
+                    # 冷却：同 sid 60s 内只 requeue 一次，避免每轮 poll(3s) 都 claim→requeue 空转
+                    # 饿死后面的任务（seq#1477 chat 任务空转 20min 阻塞 SRE）。
+                    _now = asyncio.get_running_loop().time()
+                    _last = _requeue_cooldown.get(sid, 0)
+                    if _now - _last < 60:
+                        # 冷却期也必须回滚：服务端 claim 已把任务置 running，直接 continue 会让它
+                        # 永久悬空（事件 #9733：第一次冲突 requeue → 3s 后再 claim 到 → 冷却期
+                        # continue → 任务停在 running / runtime_session_id 空 / 零输出）。
+                        # 冷却只抑制日志与重置计时，不是用来跳过回滚。
+                        await _requeue_claimed(tid, sid, _SESSION_BUSY_QUEUE_REASON,
+                                               run_token=_run_token)
+                        continue
+                    _requeue_cooldown[sid] = _now
+                    log.warning(f"claim conflict: session {sid} busy, requeue task {tid}")
+                    await _requeue_claimed(tid, sid, _SESSION_BUSY_QUEUE_REASON,
+                                           run_token=_run_token)
                     continue
-                _requeue_cooldown[sid] = _now
-                log.warning(f"claim conflict: session {sid} busy, requeue task {tid}")
-                try:
-                    await client.requeue(tid)
-                except Exception as _e:
-                    log.warning(f"requeue task {tid} failed: {_e}")
-                continue
+            # Issue #6757：claim 已把任务置 running。容量/引擎限并发二次校验不通过时
+            # 必须回队而不能 continue——否则任务停在 running，无人执行也不重排（悬空）。
+            # 与上面的会话冲突分支共用 _requeue_claimed，仅 reason 区分现场。
+            _block_reason = ""
             if len(active_sessions) >= max_concurrent:
-                continue
-            if e == "hermes" and hermes_active_tids:
+                _block_reason = "worker_capacity"
+            elif e == "hermes" and hermes_active_tids:
                 # hermes 引擎限并发 1（模型 API 分钟限流，双开实测 429 → 假完成，见 #53）
+                _block_reason = "hermes_serial"
+            if _block_reason:
+                _pc_hint = ""
+                if str(task.get("event_type") or "") == "a2a_event":
+                    # 父子同 worker 同步等待的显式提示：父任务占住槽位同步等 A2A 子任务时，
+                    # 子任务拿不到槽位就会无日志死等；这里至少把「父占槽 → 子不可调度」
+                    # 这一事实写进日志，而不是静默悬空。
+                    _pc_hint = ("; if a parent task on this worker is synchronously waiting "
+                                "for this a2a child, it cannot be scheduled until a slot frees")
+                log.warning(
+                    f"claimed task {tid} cannot execute ({_block_reason}: sessions "
+                    f"{len(active_sessions)}/{max_concurrent}), requeue{_pc_hint}")
+                await _requeue_claimed(tid, sid, _WORKER_CAPACITY_QUEUE_REASON,
+                                       run_token=_run_token)
                 continue
             active_sessions.add(sid)
             active_tasks[tid] = sid
@@ -5299,6 +6491,9 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     except Exception:
                         pass
                     return
+                # 三态可观测之二：executing（真正开始执行）。与 claimed 日志配对，
+                # claimed 后长时间没有这条即「已领取未执行」，可按日志搜出来告警。
+                log.info(f"task {_tid} executing: engine={e or '-'} sid={s or '-'}")
                 # 哨兵：区分「真的超时」与「执行函数返回 None」。旧实现两者共用
                 # None，导致 2 秒就结束的任务被上报成 "task timed out after 7200.0s"，
                 # 真实原因（引擎根本没给结果）被这句假超时掩埋。
@@ -5306,6 +6501,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 _result = _TIMED_OUT
                 _timeout_attempts = 0
                 _timeout_reason = ""
+                _timeout_snapshot = {}
                 try:
                     if _test_execute is not None:
                         await _test_execute(client, t, e)
@@ -5331,6 +6527,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                         except asyncio.TimeoutError as _te:
                             _timeout_attempts = 1
                             _timeout_reason = str(_te.args[0]) if _te.args else ""
+                            _timeout_snapshot = dict(
+                                getattr(_te, "timeout_snapshot", None) or {})
                             log.warning(
                                 f"cloud task {_tid} timed out after {task_timeout}s "
                                 f"(source={_timeout_src}, "
@@ -5392,6 +6590,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             except asyncio.TimeoutError as _te:
                                 _timeout_attempts = _attempt
                                 _timeout_reason = str(_te.args[0]) if _te.args else ""
+                                _timeout_snapshot = dict(
+                                    getattr(_te, "timeout_snapshot", None) or {})
                                 _remaining = _budget_deadline - _loop_time()
                                 _will_retry = (_attempt <= _retry_max
                                                and _remaining > 0
@@ -5403,6 +6603,13 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     f"child processes and failing" +
                                     (", will retry" if _will_retry else ""))
                                 _kill_stale_engine(t, _backend_for_engine(e))
+                                if _will_retry:
+                                    from src.domains.runtime.engine.worktree_guard import (
+                                        wip_snapshot_for_task,
+                                    )
+                                    wip_snapshot_for_task(
+                                        t, token=_get_task_token(t),
+                                        remap=_remap_cwd)
                                 # Issue #4448：超时终止点登记 cause（done 上报带因；
                                 # 超时走 fail(-1) 路径时由下方上报点显式清理登记）
                                 record_task_term_cause(
@@ -5441,6 +6648,14 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 _task_engine_uid = str((t or {}).get("engine_uid") or "").strip().lower()
 
                 async def _do_report(kind: str, text: str, exit_code: int, **kw):
+                    # 完成与失败终态都要带降级前缀：跨作用域从 task 取降级 env。
+                    try:
+                        from src.domains.runtime.engine.prerender_skip import (
+                            annotate_task_result_text,
+                        )
+                        text = annotate_task_result_text(t, text)
+                    except Exception as _ann_e:
+                        log.warning(f"task {_tid}: prerender degrade annotation failed: {_ann_e}")
                     _cur_tok = str(active_run_tokens.get(_tid, "") or "")
                     if (_tid, _run_token) in _stale_tokens or (_run_token and _cur_tok and _cur_tok != _run_token):
                         log.info(f"task {_tid}: drop stale report {kind} "
@@ -5512,8 +6727,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 # 服务端回填 failure_info，可枚举归因而非仅靠文本匹配。
                                 await _do_report("failed", _err_msg, -1,
                                                  error_code=_result.get("_error_code"),
-                                                 task_errors=(_result.get("error_frames")
-                                                              or _result.get("errors") or []))
+                                                 task_errors=_report_error_evidence(_result))
                         elif _result is _TIMED_OUT:
                             # 超时：透传负数 exit_code，服务端死 session 检测（连续3次负数）才能触发。
                             # Issue #516 M2：保留 "timed out after" 签名（M3 观测聚合依赖），
@@ -5546,7 +6760,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     retries=_retry_max,
                                     snapshot_text=_ps_txt,
                                     phase=_exec_phase,
-                                    timeout_reason=_timeout_reason)
+                                    timeout_reason=_timeout_reason,
+                                    timeout_snapshot=_timeout_snapshot)
                             except Exception:
                                 _to_msg = f"task timed out after {task_timeout}s"
                                 if _timeout_attempts > 1:
@@ -5560,7 +6775,21 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             # Issue #4448：超时语义已由 "timed out after" 签名承载（服务端
                             # classify_phase → timeout），登记消费清理防泄漏
                             take_task_term_cause(_tid)
-                            await _do_report("failed", _to_msg, -1)
+                            _timeout_diag = {
+                                "error_code": "TASK_TIMEOUT",
+                                "phase": _exec_phase,
+                                "message": _to_msg,
+                            }
+                            from src.domains.runtime.engine.timeout_policy import (
+                                TIMEOUT_SNAPSHOT_KEYS as _timeout_snapshot_keys,
+                            )
+                            for _k in _timeout_snapshot_keys:
+                                if _timeout_snapshot.get(_k) is not None:
+                                    _timeout_diag[_k] = _timeout_snapshot[_k]
+                            await _do_report(
+                                "failed", _to_msg, -1,
+                                error_code="TASK_TIMEOUT",
+                                task_errors=[_timeout_diag])
                         elif _result is None:
                             # 执行函数正常返回 None：引擎没有产出任何结果（未启动、提前
                             # 退出、沙箱执行函数没回包）。这不是超时，以前会被报成
@@ -5575,13 +6804,18 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _text = _result.get("text", "")
                             _errs = _result.get("errors") or []
                             _self_reported_error = bool(_result.get("self_reported_error"))
+                            # Issue #6696：信号终止归因的唯一生产点是 executor，error_frames
+                            # 与 errors 摘要由收口消费。
+                            # 一手错误帧与合成诊断结构化分列上报：收口据结构判断
+                            # 完成证据，不对诊断文本做匹配。
+                            _task_errors_report = _report_error_evidence(_result)
                             # exit_code=0 + 有文本 → 成功（含中间 error 告警）
                             # exit_code=0 + 无文本 + 有 error → 失败（引擎吞错如 IAM 报错）
                             # exit_code!=0 + 无文本 → 失败（崩溃/超时/启动失败）
                             # exit_code!=0 + 有文本 → 交服务端 complete_task 判断（有结构化输出覆盖逻辑）
                             if _exit == 0 and not _text and _errs:
                                 await _do_report("failed", f"engine errors: {'; '.join(_errs[:3])}", _exit,
-                                                 task_errors=_result.get("error_frames") or _errs)
+                                                 task_errors=_task_errors_report)
                             elif _exit != 0 and not _text:
                                 # seq#559 排障盲点：errors 空时 fail 消息只剩空壳
                                 # （"engine exit_code=-1, errors: "），真实原因不可见。
@@ -5611,7 +6845,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                                  # 无 assistant 文本：文案可能只有快照错误
                                                  # （无 ProviderError 标记），分类码随帧送达
                                                  # 服务端，空响应恢复才不依赖文本判据。
-                                                 task_errors=_result.get("error_frames") or _errs)
+                                                 task_errors=_task_errors_report)
                             else:
                                 # Issue #4448：exit!=0 有文本（引擎被 SIGTERM 后产出 done）
                                 # → 文本前置 cause 标签；服务端 parse_agent_output_json 为
@@ -5622,6 +6856,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                         _tid, _exit, _text, _errs)
                                 else:
                                     _text = apply_term_cause_to_report(_tid, _exit, _text, _errs)
+                                # Issue #6696：归因只经 error_frames 结构化帧与
+                                # failure_info 承载，不追加到 result_text——尾部散文会让
+                                # parse_agent_output_json 解析失败，结构化结论随之被
+                                # _revive_to_success 丢弃并重跑（违反 #4448）。
                                 # Issue #5281：exit!=0 但产出文本时，error 帧此前只进
                                 # cause 前缀、随即丢弃 → 服务端 failure_info 只能拿到进度
                                 # 叙述。此处把一手错误帧随 complete 上报，收口据此写失败原因。
@@ -5658,7 +6896,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 await _do_report("completed", _text, _exit,
                                                  session_id=_result.get("oc_session_id", ""),
                                                  work_dir=t.get("cwd") or ".", engine=e,
-                                                 task_errors=_result.get("error_frames") or _errs,
+                                                 task_errors=_task_errors_report,
                                                  write_denied=_write_denied)
                         else:
                             # Issue #4802：兜底消息附 result.keys()/sandbox_id 上下文，
@@ -5728,6 +6966,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             _metrics = _collect_worker_metrics()
             _probe_results = _collect_worker_probe_results()
             ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results)
+            # Issue #7400：服务端定向 bound-claim 请求随心跳回执下发，先吸收再判定。
+            _absorb_wake_claims(ok)
             if ok is not None and ok.get("status") == "ok":
                 heartbeat_fail_streak = 0
                 log.debug(f"heartbeat ok, ids={runtime_ids}")
@@ -5767,6 +7007,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             if heartbeat_fail_streak >= HEARTBEAT_FAIL_THRESHOLD or \
                     client.heartbeat_offline(HEARTBEAT_FAIL_THRESHOLD):
                 log.warning(f"heartbeat failed {heartbeat_fail_streak} times in a row, triggering re-register")
+                log.warning("runtime_reregister_event: " + json.dumps({
+                    "event": "reregister_trigger", "reason": "heartbeat_expired",
+                    "heartbeat_fail_streak": heartbeat_fail_streak}))
+                metrics_reregister("reregister_trigger", trigger="heartbeat_expired")
                 # Issue #2791：与周期档共用同一实现（force 档）；新装引擎同样立即进首探窗口
                 _hbrc = await _reregister_cycle(
                     client, installed, device_name, now=asyncio.get_running_loop().time(),
@@ -5971,7 +7215,23 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 else:
                     log.warning(f"sid watchdog: cleaned ghost tid={_tid} sid={_sid} (server status={_state}, no task obj for kill)")
 
-        await asyncio.sleep(poll_interval + random.uniform(0, poll_interval * 0.3))
+        # Issue #7186：有任务/满载立即回到下一轮；空转则放到空转节律，扣掉本轮 claim
+        # 已阻塞的时长（hold 生效时不再叠加 sleep）。
+        _idle_interval = _claim_idle_interval(_claimed_any or _capacity_skipped, poll_interval)
+        _idle_elapsed = asyncio.get_running_loop().time() - _round_t0
+        _idle_sleep = max(0.0, _idle_interval - _idle_elapsed)
+        # Issue #7400：收到定向 bound-claim 唤醒时立即进入下一轮 claim，不空等
+        # 空转节律；无唤醒时按 `_idle_sleep` 抖动等待。
+        if _wake_event.is_set():
+            _wake_event.clear()
+        elif _idle_sleep > 0:
+            try:
+                await asyncio.wait_for(
+                    _wake_event.wait(),
+                    timeout=_idle_sleep + random.uniform(0, poll_interval * 0.3))
+            except asyncio.TimeoutError:
+                pass
+            _wake_event.clear()
 
 
 def _read_local_worker_version() -> str:
@@ -6047,6 +7307,23 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
         install_script_url = f"{server.rstrip('/')}/api/runtime/install"
         suffix = ".sh"
 
+    # Issue #6696：升级窗口标记（读取侧按 TTL 失效，避免重启后永久抑制重派）。
+    from src.domains.runtime.agents.termination_attribution import (
+        begin_upgrade_window, end_upgrade_window)
+    begin_upgrade_window()
+    # Worker -> mgmt may be HTTPS; curl for bootstrap/download must trust the
+    # same CA as RuntimeClient. RUNTIME_TLS_INSECURE is test-only.
+    # Single trust-chain helper shared with the machine-pool pull worker
+    # self-upgrade (src/kernel/upgrade_trust.py): no second copy of the CA/env
+    # resolution.
+    from src.kernel.upgrade_trust import (
+        ca_bundle_path, curl_tls_args, expected_sha256 as _trust_sha256,
+        insecure_tls_allowed, verify_sha256_file,
+    )
+    _ca = ca_bundle_path()
+    _insecure = insecure_tls_allowed()
+    _curl_tls = curl_tls_args()
+
     fd, tmp_script = tempfile.mkstemp(suffix=suffix)
     try:
         os.close(fd)
@@ -6069,12 +7346,25 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
         else:
             r = await asyncio.to_thread(
                 subprocess.run,
-                ["curl", "-fsSL", "--connect-timeout", "15", install_script_url, "-o", tmp_script],
+                ["curl", "-fsSL", "--connect-timeout", "15"] + _curl_tls +
+                [install_script_url, "-o", tmp_script],
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30
             )
         if r.returncode != 0:
             log.error(f"Auto-upgrade: download install script failed: {r.stderr[-300:]}")
             return False
+
+        # Optional integrity pin for the downloaded install script. A full
+        # package signature needs a server-side artifact manifest; this gate
+        # stops an unsigned/mismatched script before it runs.
+        _expect = _trust_sha256("CLOUD_WORKER_UPGRADE_INSTALL_SHA256")
+        if _expect:
+            _matched, _actual = verify_sha256_file(tmp_script, _expect)
+            if not _matched:
+                log.error(f"Auto-upgrade: install script sha256 mismatch "
+                          f"expected={_expect} actual={_actual}; refusing to run")
+                return False
+            log.info("Auto-upgrade: install script sha256 verified")
 
         _install_dir = _own_install_dir()
 
@@ -6083,8 +7373,18 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
         # 安装进默认目录），避免把开发树当安装根。
         _install_has_version = os.path.isfile(os.path.join(_install_dir, "VERSION"))
 
-        _upgrade_env = dict(os.environ)
+        _upgrade_env = strip_keyring_local_admin_env()
         _upgrade_env["TOKEN"] = token
+        if _ca:
+            _upgrade_env["CURL_CA_BUNDLE"] = _ca
+            _upgrade_env["SSL_CERT_FILE"] = _ca
+        elif _insecure:
+            _upgrade_env["CURL_CA_BUNDLE"] = ""
+        # Issue #4515：安装器按宿主机内存推导 runtime.env 的并发上限。运行中的 worker
+        # 已把旧值（旧安装器写死的 20）读进 os.environ，原样传下去会被安装器当成显式
+        # 覆盖、存量节点升级后仍是 20——推导只认安装器读到的旧文件语义，这里摘掉本进程
+        # 继承的那一份。
+        _upgrade_env.pop("RUNTIME_MAX_CONCURRENT_TASKS", None)
 
         if is_win:
             log.info(f"Auto-upgrade: running install-worker.ps1 (dir={_install_dir})")
@@ -6102,7 +7402,8 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
             log.info(f"Auto-upgrade: running install-worker.sh (dir={_install_dir})")
             result = await asyncio.to_thread(
                 subprocess.run,
-                ["bash", tmp_script, "--server", server] + (["--dir", _install_dir] if _install_has_version else []),
+                ["bash", tmp_script, "--server", server] + (["--dir", _install_dir] if _install_has_version else [])
+                + (["--device", device_name] if device_name else []),
                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=600, env=_upgrade_env
             )
 
@@ -6123,6 +7424,7 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
                 os.unlink(tmp_script)
         except Exception:
             pass
+        end_upgrade_window()
 
 
 def _check_opencode_api_keys():
@@ -6209,7 +7511,9 @@ def _start_cli_version_check(log_sink=None):
     def _run():
         try:
             from src.domains.runtime.engine.cli_version_guard import check as _cli_version_check
-            out = _cli_version_check(log=say)
+            # Issue #7034：同时核对运行解释器下限（整条工具链基线），仍是 warn-only。
+            _py = "%d.%d.%d" % sys.version_info[:3]
+            out = _cli_version_check(log=say, python_version=_py)
             if out.get("status") == "ok":
                 log.info(f"grape CLI version check ok: {out.get('version')}")
         except Exception as e:
@@ -6244,6 +7548,17 @@ def _start_cli_env_check(log_sink=None):
     return t
 
 
+def _ensure_policy_manager_or_exit():
+    """Fail-closed policy initialisation for the local worker."""
+    try:
+        from src.domains.runtime.agents.policy import ensure_policy_manager
+        ensure_policy_manager()
+        log.info("policy manager initialized (non-Null)")
+    except Exception as _pe:
+        log.error("policy manager init failed (fail-closed): %s", type(_pe).__name__)
+        raise SystemExit(1)
+
+
 def main():
     if sys.platform == "win32":
         try:
@@ -6271,7 +7586,8 @@ def main():
     server = os.environ.get("RUNTIME_SERVER_URL", "http://localhost:3000")
     poll = _env_float("RUNTIME_POLL_INTERVAL", 3)
     heartbeat = _env_float("RUNTIME_HEARTBEAT_INTERVAL", 15)
-    max_concurrent = _env_int("RUNTIME_MAX_CONCURRENT_TASKS", 20)
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_mc
+    max_concurrent = _resolve_mc()
 
     if not token:
         print("RUNTIME_TOKEN not set", file=sys.stderr)
@@ -6282,6 +7598,16 @@ def main():
     # 的重启循环在服务端看到的是零 401，直到换新 token（hash 变化）或人工删终态。
     if _startup_credential_guard(token):
         raise SystemExit(42)
+
+    # A13：runtime 进程内 Pyroscope feature 级采集入口（未设 GRAPE_PYROSCOPE_ENDPOINT
+    # 时零开销 no-op）；重注册/健康分路径的 feature_profile 标签据此生效。
+    try:
+        from src.kernel.profiling import configure_from_env as _configure_profile
+        _configure_profile("grape-runtime")
+    except Exception as _pe:
+        log.warning(f"profiling setup skipped: {_pe}")
+
+    _ensure_policy_manager_or_exit()
 
     _check_opencode_api_keys()
     _check_opencode_model_alignment()
@@ -6315,6 +7641,12 @@ def main():
                 log.info(f"contract guard: {_guard.get('detail')}")
     except Exception as _ge:
         log.warning(f"contract guard startup check failed: {_ge}")
+
+    # Issue #7695: isolated runtime PID namespace / procfs consistency
+    # self-check; shared gate (strict fail-fast / explicit degrade marker
+    # handling lives in isolated_pidns.run_startup_gate).
+    from src.domains.runtime.engine.isolated_pidns import run_startup_gate
+    run_startup_gate(log)
 
     import shutil as _sh
     from src.domains.runtime.engine.os_adapter import is_windows, codearts_tasks_dir as _os_codearts_dir
@@ -6423,8 +7755,7 @@ def main():
                  f"poll={poll}s heartbeat={heartbeat}s max_concurrent={max_concurrent}")
         # 同 register 前的那次（见上方 CS 修）——孤儿回收也在 _startup_liveness() 块外，刷一次心跳。
         _touch_liveness_heartbeat()
-        for rid in ids:
-            await client.recover_orphans(rid)
+        await _recover_orphans(client, ids, phase="startup")
         # 注册成功后立即执行一轮引擎探测（线程池 + 总预算），
         # 确保第一次心跳上报时 probe_results 非空，使服务端及时纠正 healthy（ok→升级 / fail→降级）。
         # Issue #2791（P1-13）：注册 = 「启动完成事件」——没 ok 的引擎进首探窗口退避重试，

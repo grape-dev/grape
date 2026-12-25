@@ -1,38 +1,34 @@
-"""Issue #6518：`scripts/check-all.sh` 解释器探测叠加 ruff + F811 退出码分类。
+"""Issue #6495 / #6518：门禁解释器选择（scripts/grape-python.sh）+ F811 退出码分类。
 
-check-all.sh 主体不可整跑（F811 之前有大量其他守卫），可执行行为封装在
-`>>> …:begin / <<< …:end` 标记段内的两个函数中，本套用例按标记提取后在
-受控 bash 环境里执行：
+解释器选择统一由 scripts/grape-python.sh 实现，行为在真实子进程里验证：
+候选链固定为 GRAPE_PYTHON → /opt/grape/.venv → 仓库 .venv → ~/grape/.venv → python3。
+用例把候选项换成受控假解释器并把真实解释器探测挡掉，覆盖：
 
-1. 解释器选择偏好 fastapi+ruff 齐备者；无齐备者退回 fastapi-only（与旧口径等价）；
-   全缺时输出为空（上游 fail-loud 兜底不变）。
-2. F811 退出码分类：0=PASS、2=醒目 SKIP 并继续（rc=0）、1=失败（rc=1）。
+1. 运行期依赖（fastapi 等）齐备的候选里优先带 ruff 者；无 ruff 时退回仅依赖齐备者；
+2. 缺运行期依赖的候选即使带 ruff 也跳过；全部不可用时打印装包指引并 exit 1；
+3. GRAPE_PYTHON 显式指定优先于候选链；
+4. F811 退出码分类：0=PASS、2=醒目 SKIP 并继续（rc=0）、1=失败（rc=1）；
+5. check-all.sh 消费 helper 选出的解释器并接上 F811 分类。
 """
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
-import tempfile
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parent.parent.parent
-_SCRIPT = _REPO / "scripts" / "check-all.sh"
+_HELPER = _REPO / "scripts" / "grape-python.sh"
+_CHECK_ALL = _REPO / "scripts" / "check-all.sh"
 
 
-def _extract_segment(begin: str, end: str) -> str:
-    """从 check-all.sh 提取标记段（含标记行），交 bash eval 执行。"""
-    text = _SCRIPT.read_text(encoding="utf-8")
-    i = text.index(begin)
-    j = text.index(end) + len(end)
-    return text[i:j]
-
-
-def _make_fake_python(directory: Path, name: str, *, fastapi: bool, ruff: bool) -> str:
-    """假解释器：按参数回放 `-c "import fastapi"` 与 `-m ruff --version` 的探测结果。"""
+def _make_fake_python(directory: Path, name: str, *, adequate: bool, ruff: bool) -> str:
+    """假解释器：按参数回放运行期依赖探测与 `-m ruff --version` 的结果。"""
+    directory.mkdir(parents=True, exist_ok=True)
     path = directory / name
     body = f"""#!/bin/sh
-if [ "$1" = "-c" ]; then exit {0 if fastapi else 1}; fi
+if [ "$1" = "-c" ]; then exit {0 if adequate else 1}; fi
 if [ "$1" = "-m" ] && [ "$2" = "ruff" ]; then exit {0 if ruff else 1}; fi
 exit 1
 """
@@ -41,75 +37,126 @@ exit 1
     return str(path)
 
 
-def _run_bash(snippet: str, script: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
-                         env={**os.environ, "SEG": snippet}, timeout=60)
+def _sandbox(tmp_path: Path) -> Path:
+    """复制 helper 到临时仓库树：候选链里的仓库/家目录 venv 由用例控制。"""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy2(_HELPER, repo / "scripts" / "grape-python.sh")
+    return repo
 
 
-class TestInterpreterPicksRuffCapableCandidate:
-    SNIPPET = _extract_segment("# >>> pick-python:begin", "# <<< pick-python:end")
+def _run_helper(tmp_path: Path, repo: Path, *, home: Path, **env_extra):
+    # PYTHONPATH 注入 import fastapi 即失败的毒模块：真实解释器（/opt/grape、python3）
+    # 的探测随之失败，链上只剩用例放置的假解释器（shell 脚本不解析 import）。
+    poison = tmp_path / "poison"
+    poison.mkdir(exist_ok=True)
+    (poison / "fastapi.py").write_text("raise ImportError('blocked')\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("GRAPE_PYTHON", "PYTHONPATH")}
+    env["PATH"] = "/usr/bin:/bin"
+    env["HOME"] = str(home)
+    env["PYTHONPATH"] = str(poison)
+    env.update(env_extra)
+    return subprocess.run(["bash", str(repo / "scripts" / "grape-python.sh")],
+                          capture_output=True, text=True, cwd=repo, env=env, timeout=60)
 
-    def test_prefers_candidate_with_fastapi_and_ruff(self):
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            deploy = _make_fake_python(d, "deploy", fastapi=True, ruff=False)
-            full = _make_fake_python(d, "full", fastapi=True, ruff=True)
-            proc = _run_bash(self.SNIPPET, 'eval "$SEG"; _gr_pick "%s" "%s"' % (deploy, full))
+
+class TestHelperInterpreterSelection:
+    def test_prefers_adequate_candidate_with_ruff(self, tmp_path):
+        repo = _sandbox(tmp_path)
+        home = tmp_path / "home"
+        deploy = _make_fake_python(repo / ".venv" / "bin", "python", adequate=True, ruff=False)
+        full = _make_fake_python(home / "grape" / ".venv" / "bin", "python",
+                                 adequate=True, ruff=True)
+        proc = _run_helper(tmp_path, repo, home=home)
+        assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == full
+        assert proc.stdout.strip() != deploy
 
-    def test_falls_back_to_fastapi_only_when_no_ruff_anywhere(self):
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            deploy = _make_fake_python(d, "deploy", fastapi=True, ruff=False)
-            proc = _run_bash(self.SNIPPET, 'eval "$SEG"; _gr_pick "%s"' % deploy)
+    def test_falls_back_to_adequate_candidate_without_ruff(self, tmp_path):
+        repo = _sandbox(tmp_path)
+        home = tmp_path / "home"
+        deploy = _make_fake_python(repo / ".venv" / "bin", "python", adequate=True, ruff=False)
+        proc = _run_helper(tmp_path, repo, home=home)
+        assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == deploy
 
-    def test_skips_candidate_without_fastapi_even_if_ruff(self):
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            broken = _make_fake_python(d, "broken", fastapi=False, ruff=True)
-            usable = _make_fake_python(d, "usable", fastapi=True, ruff=False)
-            proc = _run_bash(self.SNIPPET, 'eval "$SEG"; _gr_pick "%s" "%s"' % (broken, usable))
+    def test_skips_candidate_without_runtime_deps_even_if_ruff(self, tmp_path):
+        repo = _sandbox(tmp_path)
+        home = tmp_path / "home"
+        broken = _make_fake_python(repo / ".venv" / "bin", "python",
+                                   adequate=False, ruff=True)
+        usable = _make_fake_python(home / "grape" / ".venv" / "bin", "python",
+                                   adequate=True, ruff=False)
+        proc = _run_helper(tmp_path, repo, home=home)
+        assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == usable
+        assert proc.stdout.strip() != broken
 
-    def test_no_usable_candidate_yields_empty(self):
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            bare = _make_fake_python(d, "bare", fastapi=False, ruff=False)
-            proc = _run_bash(self.SNIPPET, 'eval "$SEG"; _gr_pick "%s"' % bare)
+    def test_no_usable_candidate_fails_loud_with_install_guide(self, tmp_path):
+        repo = _sandbox(tmp_path)
+        home = tmp_path / "home"
+        _make_fake_python(repo / ".venv" / "bin", "python", adequate=False, ruff=False)
+        proc = _run_helper(tmp_path, repo, home=home)
+        assert proc.returncode == 1
         assert proc.stdout.strip() == ""
+        assert "pip install" in proc.stderr
+        assert "GRAPE_PYTHON=" in proc.stderr
+
+    def test_explicit_grape_python_wins_over_ruff_capable_candidate(self, tmp_path):
+        repo = _sandbox(tmp_path)
+        home = tmp_path / "home"
+        _make_fake_python(repo / ".venv" / "bin", "python", adequate=True, ruff=True)
+        explicit = _make_fake_python(tmp_path / "explicit" / "bin", "python",
+                                     adequate=True, ruff=False)
+        proc = _run_helper(tmp_path, repo, home=home, GRAPE_PYTHON=explicit)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == explicit
+
+
+def _extract_segment(begin: str, end: str) -> str:
+    """从 check-all.sh 提取标记段（含标记行），交 bash eval 执行。"""
+    text = _CHECK_ALL.read_text(encoding="utf-8")
+    i = text.index(begin)
+    j = text.index(end) + len(end)
+    return text[i:j]
+
+
+def _run_bash(script: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                          env={**os.environ, "SEG": _F811_SNIPPET}, timeout=60)
+
+
+_F811_SNIPPET = _extract_segment("# >>> f811-classify:begin", "# <<< f811-classify:end")
 
 
 class TestF811ExitCodeClassification:
-    SNIPPET = _extract_segment("# >>> f811-classify:begin", "# <<< f811-classify:end")
-
     def test_zero_passes_silently(self):
-        proc = _run_bash(self.SNIPPET, 'eval "$SEG"; _gr_f811_classify 0')
+        proc = _run_bash('eval "$SEG"; _gr_f811_classify 0')
         assert proc.returncode == 0
         assert proc.stdout.strip() == ""
 
     def test_exit_two_records_skip_and_continues(self):
-        proc = _run_bash(self.SNIPPET, 'eval "$SEG"; _gr_f811_classify 2')
+        proc = _run_bash('eval "$SEG"; _gr_f811_classify 2')
         assert proc.returncode == 0
         assert "[SKIP]" in proc.stdout
         assert "环境缺失" in proc.stdout
 
     def test_exit_one_fails_closed(self):
-        proc = _run_bash(self.SNIPPET, 'eval "$SEG"; _gr_f811_classify 1 || exit 9')
+        proc = _run_bash('eval "$SEG"; _gr_f811_classify 1 || exit 9')
         assert proc.returncode == 9
 
     def test_other_codes_fail_too(self):
-        proc = _run_bash(self.SNIPPET, 'eval "$SEG"; _gr_f811_classify 3 || exit 9')
+        proc = _run_bash('eval "$SEG"; _gr_f811_classify 3 || exit 9')
         assert proc.returncode == 9
 
 
-class TestCheckAllWiresFunctions:
-    def test_selection_loop_uses_pick_and_f811_step_classifies(self):
-        """主体装配：解释器选择走 _gr_pick（fastapi+ruff 双探测），F811 步骤按退出码分类。"""
-        text = _SCRIPT.read_text(encoding="utf-8")
-        assert "_gr_pick" in text
-        assert '"${GRAPE_PYTHON:-}"' in text
-        assert "scripts/check_f811.py" in text
+class TestCheckAllWiresHelperAndF811:
+    def test_check_all_consumes_helper_and_classifies_f811_step(self):
+        """主体装配：解释器取自 grape-python.sh，F811 步骤按退出码分类。"""
+        text = _CHECK_ALL.read_text(encoding="utf-8")
+        assert "grape-python.sh" in text
+        assert '"$PY" scripts/check_f811.py' in text
         assert "_gr_f811_classify" in text
-        # 旧的单探测口径（只看 fastapi 即选中）不应再作为唯一判据
-        assert 'if "$_cand" -c "import fastapi" >/dev/null 2>&1; then PY="$_cand"; break; fi' not in text
+        # 内联探测（只按 fastapi 选、直接读 GRAPE_PYTHON）已移入 helper
+        assert "_gr_pick" not in text
+        assert '"${GRAPE_PYTHON:-}"' not in text

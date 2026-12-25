@@ -1,12 +1,19 @@
-"""Session 管理：DB 初始化、Session CRUD、飞书绑定、Feishu 用户映射"""
+"""Session 管理：DB 初始化、Session CRUD、飞书绑定、Feishu 用户映射
+
+锁序契约（全仓权威说明见 `docs/lock-ordering.md`）：唯一顺序是
+`db_lock → event_lock → 域级 owner_lock`。已持 `event_lock` / `owner_lock` 的代码
+不得再回头获取 `db_lock`，否则与正向路径形成 ABBA（2026-11-19 两次全站卡死）。
+`db_lock` 是进程级互斥，临界区内只做 DB 短操作，外部 IO 一律放到锁外。
+"""
 from __future__ import annotations
 
 import sqlite3, json, threading, os, time, shutil
 from datetime import datetime
 from pathlib import Path
 from src.kernel.config import log
+from src.kernel.db_health import is_sqlite_conn, wrap_with_health_tracking
 from src.kernel.issue_ident import native_issue_number  # Issue #3055
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 # 能力端口：kernel 不 import src.domains；域实现在装配层 src/api/contracts_wiring.py 绑定。
 # 只在调用点解析（_accounts.x / _engines.x / _tokens.x），不在模块级取符号。
 from src.kernel.ports import _base as _ports_base
@@ -60,7 +67,8 @@ from src.kernel.db_lock_metrics import (  # noqa: E402
 )
 
 # bound_in_request=True：前台请求等它超预算即失败（→ 503），后台线程保持无界（#4295）
-db_lock = TrackedRLock(bound_in_request=True)
+# name="session"：锁族身份（Issue #6711 锁序护栏——全局锁与域 owner_lock 禁止互相嵌套）。
+db_lock = TrackedRLock(bound_in_request=True, name="session")
 
 # Issue #4295：持有看门狗随锁实体一起就位（守护线程，幂等）。慢持有日志只在 release
 # 之后出现，100s 级持有事后无法还原现场；看门狗在持有期间 dump 持锁线程栈。
@@ -254,7 +262,6 @@ class _LazyDB:
         # inode 周期校验双条件）后自动重建连接，factory=完整初始化（PRAGMA 与
         # Schema 包装随连接重放）。446 处调用点均为 `from session_manager import
         # db` 的对象引用传递，代理一经建立即全局生效。
-        from src.kernel.db_health import wrap_with_health_tracking
         return wrap_with_health_tracking(lambda: _build_sqlite_db(path), path)
 
     def get(self):
@@ -288,6 +295,11 @@ class _LazyDB:
         return f"<LazyDB {state}>"
 
 
+@is_sqlite_conn.register(_LazyDB)
+def _is_lazy_sqlite(conn: _LazyDB) -> bool:
+    return is_sqlite_conn(conn.raw)
+
+
 db = _LazyDB()
 
 
@@ -308,6 +320,41 @@ def new_sqlite_connection():
         except OSError:
             pass
     return _build_sqlite_db(path)
+
+
+def _build_mysql_readonly_connection():
+    """MySQL 只读会话：池外独立连接 + 会话级只读事务。
+
+    不走连接池，避免只读标记污染借出的共享连接；用完由调用方 close。
+    """
+    import pymysql
+    from src.kernel.mysql_compat import _dedicated_connect_params, mysql_config
+    conn = pymysql.connect(**_dedicated_connect_params(mysql_config()))
+    try:
+        conn.cursor().execute("SET SESSION TRANSACTION READ ONLY")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def new_readonly_connection():
+    """获取一条只读数据库连接（SQLite WAL / MySQL 只读会话）。
+
+    仅新增能力：不参与进程级 ``db_lock``，调用方用完自行 close，现有读写调用点不变。
+    SQLite 以 ``mode=ro`` URI 打开并置 ``query_only``；MySQL 以会话级只读事务打开。
+    写语句由数据库拒绝，读写分离的流量切换留给后续调用点。
+    """
+    if _is_mysql_backend():
+        return _build_mysql_readonly_connection()
+    path = os.path.abspath(os.environ.get("DEVOPS_DB_PATH", default_db_path()))
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=ON")
+    except Exception as e:  # pragma: no cover - pragma 失败不改变只读事实
+        log.warning(f"readonly sqlite pragma failed: {e}")
+    return conn
 
 
 def reset_db_connection() -> None:
@@ -343,8 +390,31 @@ except Exception:
 _schema_bootstrapped = False
 
 
+def _ensure_distributed_locks_schema() -> None:
+    """启动自检兜底：守卫依赖的 distributed_locks 在 worker 本地库也必须存在。
+
+    Issue #7196：worker 独立进程不跑域迁移，存量库盖章后老轨也不再建这张表 ——
+    守卫经 `src.kernel.lock` 抢锁时 `no such table` 后只能 fail-open。这里复用
+    runtime 域的唯一 ensure（DDL 亦单一来源），DDL 落在调用方本地库；失败只记
+    ERROR + 修复指引，不阻断启动（缺表时守卫仍按既有 fail-open 语义运行）。
+    """
+    try:
+        state = _im.ensure_distributed_locks_schema(db)
+        log.info(f"schema self-check: distributed_locks {state}")
+    except Exception as e:
+        hint = ""
+        try:
+            hint = _im.distributed_locks_repair_hint()
+        except Exception:
+            hint = "请重装/升级 worker 发行包后重试"
+        log.error(
+            "schema self-check: distributed_locks 未就位"
+            f"（{e.__class__.__name__}: {e}）；分支守卫的租约/漂移校验会 fail-open，"
+            f"{hint}")
+
+
 def _bootstrap_domain_schema(*_hook_args) -> None:
-    """按本进程所属域引导会话 / 群绑 / 用户映射三张表。
+    """按本进程所属域引导会话 / 群绑 / 用户映射与守卫依赖的锁表。
 
     建表、旧表改名、兼容列补齐语句只在 owner 域（runtime / mgmt public）各一份，
     这里经 kernel 端口调用，kernel 不 import domains。
@@ -361,6 +431,7 @@ def _bootstrap_domain_schema(*_hook_args) -> None:
     if _proc_dom in (None, "", "runtime"):
         _im.ensure_chat_session_schema(db)
         _im.ensure_repo_im_binding_schema(db)
+        _ensure_distributed_locks_schema()
     if _proc_dom in (None, "", "mgmt"):
         _accounts.ensure_user_mapping_schema(db)
     db.commit()
@@ -635,6 +706,11 @@ def _is_constraint_error(exc: Exception) -> bool:
     return 'integrity' in msg or 'constraint' in msg or 'duplicate' in msg or '1062' in str(exc)
 
 
+def _is_unique_key_violation(exc: Exception) -> bool:
+    msg = str(exc)
+    return "1062" in msg or "Duplicate" in msg or "UNIQUE" in msg
+
+
 # ====== chat_conversations CRUD ======
 
 class ConversationDuplicateUnresolved(RuntimeError):
@@ -642,15 +718,21 @@ class ConversationDuplicateUnresolved(RuntimeError):
 
     属不可静默的数据不一致（部分唯一索引与业务键查询结果互斥），调用方据此升级为
     可观测事件并保留旁路；不再复用「最近 N 条」窗口做二次查找。
+
+    Issue #6660：`code` / `retryable` 供路由映射成结构化可恢复错误，而不是把裸异常
+    抛成 HTTP 500。
     """
 
+    code = "conversation_create_conflict"
+
     def __init__(self, message: str = "", *, user_id: int = 0, repo_key: str = "",
-                 issue_number=0, conv_type: str = ""):
+                 issue_number=0, conv_type: str = "", retryable: bool = True):
         super().__init__(message or "conversation duplicate unresolved")
         self.user_id = user_id
         self.repo_key = repo_key
         self.issue_number = issue_number
         self.conv_type = conv_type
+        self.retryable = retryable
 
 
 def _conv_row_to_dict(r) -> dict:
@@ -662,6 +744,7 @@ def _conv_row_to_dict(r) -> dict:
         "created_at": normalize_event_time(r[9]),
         "updated_at": normalize_event_time(r[10]),
         "conv_type": r[11] or "general", "issue_number": r[12] or 0,
+        "deleted_at": normalize_event_time(r[13]), "deleted_by": r[14] or "",
     }
 
 
@@ -683,13 +766,45 @@ def get_conversation_by_repo_issue_type(user_id: int, repo_key: str = "",
     return _conv_row_to_dict(row) if row else None
 
 
+def _create_general_after_duplicate(exc: Exception, insert, *, user_id: int,
+                                    repo_key: str, issue_number, conv_type: str) -> str:
+    """Issue #6660：general 会话撞唯一键 → 结构化事件 + 新 cid 有界重试 → 可恢复错误。
+
+    重试换的是 cid，也就是唯一可能变的那个键：能过说明冲突与业务键无关（主键/瞬时
+    并发），过不去说明库上仍是旧的四列全列唯一索引（迁移 010 未执行），general 会话
+    必然撞键——此时显式失败，绝不复用旧会话（#5444：general 每次新建都是新窗口）。
+    """
+    import uuid
+    from src.kernel import chat_conv_index_metrics as _dup_metrics
+
+    log.error(
+        f"[chat_conversation_duplicate] general conversation hit unique key "
+        f"(user_id={user_id}, repo_key={repo_key}, issue_number={issue_number}, "
+        f"retry=1): {str(exc)[:200]}")
+    try:
+        new_cid = str(uuid.uuid4())
+        insert(new_cid)
+    except Exception as again:
+        if not _is_unique_key_violation(again):
+            raise
+        _dup_metrics.observe_duplicate(conv_type, "unresolved")
+        raise ConversationDuplicateUnresolved(
+            f"general conversation must not be deduplicated "
+            f"(user_id={user_id}, repo_key={repo_key}, "
+            f"issue_number={issue_number}, conv_type={conv_type})",
+            user_id=user_id, repo_key=repo_key,
+            issue_number=issue_number, conv_type=conv_type) from again
+    _dup_metrics.observe_duplicate(conv_type, "recovered")
+    return new_cid
+
+
 def create_conversation(user_id: int, repo_key: str = "", im_channel_id: str = "", title: str = "",
                         user_gitcode_token: str = "", agent_session_id: str = "",
                         conv_type: str = "general", issue_number: int = 0) -> str:
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo_key)
     import uuid
-    cid = str(uuid.uuid4())
+
     _conv_type = conv_type or "general"
     _issue_no = issue_number or 0
     # Issue #5444：只有 issue 绑定的任务会话才允许 get-or-create 防重复用；
@@ -698,24 +813,25 @@ def create_conversation(user_id: int, repo_key: str = "", im_channel_id: str = "
         _is_task_conv = _conv_type == "task" and int(_issue_no) > 0
     except (TypeError, ValueError):
         _is_task_conv = False
-    try:
+
+    def _insert(_cid: str) -> None:
         _im.exec_any("conversation_insert",
-                     (cid, user_id, agent_session_id, "", repo_key, im_channel_id, title,
+                     (_cid, user_id, agent_session_id, "", repo_key, im_channel_id, title,
                       user_gitcode_token, _conv_type, _issue_no))
+
+    cid = str(uuid.uuid4())
+    try:
+        _insert(cid)
         return cid
     except Exception as exc:
-        msg = str(exc)
-        if not ("1062" in msg or "Duplicate" in msg or "UNIQUE" in msg):
+        if not _is_unique_key_violation(exc):
             raise
         _want = native_issue_number(_issue_no)
         if not _is_task_conv:
             # general（及非 issue 绑定的）会话不允许复用：命中唯一键说明库上还
             # 残留错误的全列唯一索引（迁移 010 未执行），显式失败而非静默复用。
-            raise ConversationDuplicateUnresolved(
-                f"general conversation must not be deduplicated "
-                f"(user_id={user_id}, repo_key={repo_key}, "
-                f"issue_number={_want}, conv_type={_conv_type})",
-                user_id=user_id, repo_key=repo_key,
+            return _create_general_after_duplicate(
+                exc, _insert, user_id=user_id, repo_key=repo_key,
                 issue_number=_want, conv_type=_conv_type)
         # Issue #4183：1062 兜底复用同一具名查询（业务键精确检索），不得再走
         # get_user_conversations(limit=50) 窗口——旧 Issue 的会话已滑出窗口，
@@ -746,11 +862,7 @@ def get_user_conversations(user_id: int, repo_key: str = "", limit: int = 20) ->
 
 def get_conversation(conv_id: str) -> dict | None:
     row = _im.read_one_any("conversation_by_id", (conv_id,))
-    if not row:
-        return None
-    return {"id": row[0], "user_id": row[1], "agent_session_id": row[2] or "", "runtime_session_id": row[3] or "", "user_gitcode_token": row[4] or "", "repo_key": row[5] or "",
-            "im_channel_id": row[6], "title": row[7], "status": row[8], "created_at": normalize_event_time(row[9]), "updated_at": normalize_event_time(row[10]),
-            "conv_type": row[11] or "general", "issue_number": row[12] or 0}
+    return _conv_row_to_dict(row) if row else None
 
 
 def get_conversation_by_im(im_channel_id: str, user_id: str = "") -> dict | None:
@@ -761,9 +873,7 @@ def get_conversation_by_im(im_channel_id: str, user_id: str = "") -> dict | None
         row = _im.read_one_any("conversation_by_im", (im_channel_id,))
     if not row:
         return None
-    return {"id": row[0], "user_id": row[1], "agent_session_id": row[2] or "", "runtime_session_id": row[3] or "", "user_gitcode_token": row[4] or "", "repo_key": row[5] or "", "im_channel_id": row[6],
-            "title": row[7], "status": row[8], "created_at": normalize_event_time(row[9]), "updated_at": normalize_event_time(row[10]),
-            "conv_type": row[11] or "general", "issue_number": row[12] or 0}
+    return _conv_row_to_dict(row)
 
 
 def update_conversation(conv_id: str, **kwargs):
@@ -807,6 +917,13 @@ def join_feishu_chat(chat_id: str, conv_id: str, user_id: "int | str") -> bool:
 
 
 # ====== chat_messages CRUD ======
+
+# chat_messages.generate_status 取值（schema_ddl.py：1=生成中 2=成功 3=失败 4=中断/已停止）
+GEN_STATUS_RUNNING = 1
+GEN_STATUS_DONE = 2
+GEN_STATUS_FAILED = 3
+GEN_STATUS_STOPPED = 4
+
 
 def add_message(conversation_id: str, role: str, content: str, task_id: str = "", generate_status: int = None,
                 plugins=None) -> int:
@@ -859,6 +976,41 @@ def is_task_recalled(task_id: str) -> bool:
     return bool(row and row[0])
 
 
+def is_task_stopped(task_id: str) -> bool:
+    """该轮次是否已被用户停止（Issue #7346：generate_status=4，与撤回解耦）。
+
+    标记写在共享库，跨主控的归属主控轮询/收尾都能读到；撤回（deleted=1）不走这里。
+    """
+    if not task_id:
+        return False
+    row = _im.read_one_any("message_user_state", (task_id,))
+    return bool(row and int(row[1] or 0) == GEN_STATUS_STOPPED)
+
+
+def get_task_stop_state(task_id: str) -> tuple[bool, bool]:
+    """一次读出该轮用户消息的 (已撤回, 已停止)。
+
+    流式循环每个事件都要复查两个标记，分成两次读库会把每事件成本翻倍。
+    """
+    if not task_id:
+        return (False, False)
+    row = _im.read_one_any("message_user_state", (task_id,))
+    if not row:
+        return (False, False)
+    return (bool(row[0]), int(row[1] or 0) == GEN_STATUS_STOPPED)
+
+
+def mark_task_stopped(task_id: str) -> int:
+    """把该轮用户消息置为已停止（generate_status=4），供刷新后状态一致（Issue #7346）。
+
+    仅当用户行仍为生成中（1）且该轮尚无 done/failed 的回复行时转换，返回实际转换行数；
+    0 表示任务已终态或已停止，调用方据此幂等收口而非覆盖已完成结果。
+    """
+    if not task_id:
+        return 0
+    return _im.exec_any("message_user_stop_by_task", (task_id, task_id))
+
+
 def get_messages(conversation_id: str, limit: int = 50, before_id: int = 0) -> list[dict]:
     if before_id > 0:
         rows = _im.read_all_any("messages_page_before", (conversation_id, before_id, limit))
@@ -869,24 +1021,25 @@ def get_messages(conversation_id: str, limit: int = 50, before_id: int = 0) -> l
     return [_row_to_msg(r) for r in rows]
 
 
-def delete_messages_by_conv(conversation_id: str):
-    _im.exec_any("messages_delete_by_conversation", (conversation_id,))
+def soft_delete_conversation(conv_id: str, deleted_by: int | str) -> bool:
+    """软删除会话（Issue #7374）：记 deleted_at/deleted_by，保留消息与工作目录可恢复。
+
+    任务会话把 conv_type 置为 'deleted' 以释放 `idx_chat_conv_repo_issue` 的业务键槽位
+    （该索引只约束 conv_type='task'）。仅对未删除行生效，返回是否真正删除
+    （0 行 = 不存在或已删，供路由判 404）。
+    """
+    return _im.exec_any("conversation_soft_delete", (str(deleted_by), conv_id)) > 0
 
 
-def delete_conversation(conv_id: str):
-    """删除会话 DB 记录 + 清理文件系统工作目录（防孤儿目录堆积）。"""
-    # 先查 user_id（目录路径需要），删 DB 后就查不到了
-    conv = get_conversation(conv_id)
-    _im.exec_any("conversation_delete", (conv_id,))
-    # 清理 chat 工作目录：{CHAT_CWD_BASE}/chat/{user_id}/{conv_id}/
-    if conv and conv.get("user_id"):
-        try:
-            from src.kernel.config import CHAT_CWD_BASE
-            wsd = os.path.join(CHAT_CWD_BASE, "chat", str(conv["user_id"]), conv_id)
-            if os.path.isdir(wsd):
-                shutil.rmtree(wsd, ignore_errors=True)
-        except Exception as e:
-            log.warning(f"delete_conversation cleanup wsd failed: {e}")
+def has_deleted_task_conversation(user_id: int, repo_key: str = "", issue_number=0) -> bool:
+    """该 Issue 是否已有被软删的会话（Issue #7374：任务中心跳转不再静默重建）。"""
+    from src.kernel.repo_key import to_repo_key
+    rk = to_repo_key(repo_key) if repo_key else ""
+    if not rk:
+        return False
+    return _im.read_one_any(
+        "conversation_deleted_by_repo_issue",
+        (user_id, rk, native_issue_number(issue_number or 0))) is not None
 
 
 # ====== chat_config CRUD（合并进 chat_agent_session）======

@@ -1,37 +1,35 @@
-"""P2-4 沙箱审计查询 + P2-5 白名单管理 API。
+"""P2-4 沙箱审计查询 + P2-5 白名单管理 API（router prefix `/admin/sandbox`）。
 
 P2-4：审计查询
-- GET /api/admin/sandbox-audit/{task_id} — 查询沙箱审计记录
-- GET /api/admin/sandbox-audit/{task_id}/alerts — 查询告警
-- GET /api/admin/external-api-audit/{task_id} — 查询外部 API 审计
+- GET /admin/sandbox/audit/{task_id} — 查询沙箱审计记录
+- GET /admin/sandbox/audit/{task_id}/alerts — 查询告警
+- GET /admin/sandbox/external-api-audit/{task_id} — 查询外部 API 审计
 
 P2-5：白名单管理
-- GET/POST/PUT/DELETE /api/admin/sandbox/whitelist — 五维白名单 CRUD
-- GET/POST/PUT/DELETE /api/admin/sandbox/paths — 文件系统路径 CRUD
-- GET/PUT /api/admin/sandbox/config — 沙箱配置
+- GET/POST /admin/sandbox/whitelist，PUT/DELETE /admin/sandbox/whitelist/{rule_id}
+- GET/POST /admin/sandbox/paths，PUT/DELETE /admin/sandbox/paths/{path_id}
+- GET /admin/sandbox/config，PUT /admin/sandbox/config/{config_id}
 
-鉴权：require_no_session_token（禁止 session token，允许 API Key / JWT）。
+鉴权：require_no_session_token_or_admin（禁止 session token；允许 API Key / JWT，管理台 token_type=admin 或平台管理员放行）。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from typing import Optional
 
-from src.api.deps import require_no_session_token
+from src.api.deps import require_no_session_token_or_admin
 from src.kernel.config import log
 
 router = APIRouter(prefix="/admin/sandbox", tags=["sandbox-admin"])
 
 
 def _require_admin(user: dict):
-    """[沙箱迁移] 校验 admin 权限——兼容旧分支 user_accounts.is_admin 语义。
-
-    main 分支无 user_accounts.is_admin 列：user dict 带 is_admin 标记（测试/内部调用）
-    直接放行；否则查 admin_accounts（main 的独立 admin 表）。
-    """
-    if user.get("is_admin", 0):
+    """校验 admin 权限：管理台 JWT（token_type=admin）、平台管理员标记或 admin_accounts.is_super。"""
+    if (user.get("is_admin") or user.get("is_platform_admin")
+            or str(user.get("token_type") or "") == "admin"):
         return
     if not user.get("id") and not user.get("username"):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "admin only"})
@@ -61,20 +59,44 @@ def _validate_task_id(task_id: str) -> None:
         raise HTTPException(status_code=400, detail="Invalid task_id format")
 
 
-def _get_sandbox_audit(request: Request):
-    """从 app.state 获取 sandbox FileAuditLogger 实例。"""
-    audit = getattr(request.app.state, "sandbox_audit", None)
-    if audit is None:
-        raise HTTPException(status_code=503, detail="Sandbox audit not initialized")
-    return audit
+def _audit_events(request: Request, state_attr: str, readonly_query, label: str,
+                  task_id: str) -> list:
+    """审计记录取用——app.state 优先（同进程已注入），缺失回退跨域只读查询。
+
+    mgmt 进程不初始化沙箱组件（init_sandbox_components 会建 runtime 属主表），只按
+    写侧发布的路径事实读 JSONL。取不到或读不了都不折成 200/total=0：路径未发布
+    （path_unpublished）与日志不可读（log_unreadable）各带独立 reason 返回 JSON 503，
+    否则「读不到」会被读成「该任务无审计事件」。
+    """
+    audit = getattr(request.app.state, state_attr, None)
+    if audit is not None:
+        return audit.get_events_by_task(task_id)
+    from src.domains.runtime.public import AuditQueryError
+    try:
+        return readonly_query(task_id)
+    except AuditQueryError as exc:
+        log.warning(f"{label} query failed [{exc.reason}]: {exc}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503,
+            "reason": exc.reason,
+            "message": f"{label} unavailable: {exc}",
+            "path": exc.path,
+        })
 
 
-def _get_external_api_audit(request: Request):
-    """从 app.state 获取 external-api-audit FileAuditLogger 实例。"""
-    audit = getattr(request.app.state, "external_api_audit", None)
-    if audit is None:
-        raise HTTPException(status_code=503, detail="External API audit not initialized")
-    return audit
+def _sandbox_audit_events(request: Request, task_id: str) -> list:
+    """沙箱审计记录：app.state 优先，回退 runtime 只读查询。"""
+    from src.domains.runtime.public import readonly_sandbox_audit_events
+    return _audit_events(
+        request, "sandbox_audit", readonly_sandbox_audit_events, "Sandbox audit", task_id)
+
+
+def _external_api_audit_events(request: Request, task_id: str) -> list:
+    """外部 API 审计记录：app.state 优先，回退 runtime 只读查询。"""
+    from src.domains.runtime.public import readonly_external_api_audit_events
+    return _audit_events(
+        request, "external_api_audit", readonly_external_api_audit_events,
+        "External API audit", task_id)
 
 
 # ===== P2-4: 审计查询 =====
@@ -84,13 +106,12 @@ def query_sandbox_audit(
     task_id: str,
     request: Request,
     limit: int = Query(100, ge=1, le=500),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """查询某任务的沙箱审计记录。"""
     _validate_task_id(task_id)
-    audit = _get_sandbox_audit(request)
-    events = audit.get_events_by_task(task_id)
+    events = _sandbox_audit_events(request, task_id)
     # 分页
     total = len(events)
     page = events[:limit]
@@ -102,13 +123,12 @@ def query_sandbox_alerts(
     task_id: str,
     request: Request,
     limit: int = Query(100, ge=1, le=500),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """查询某任务的安全告警。"""
     _validate_task_id(task_id)
-    audit = _get_sandbox_audit(request)
-    events = audit.get_events_by_task(task_id)
+    events = _sandbox_audit_events(request, task_id)
     alerts = [e for e in events if e.get("kind") == "security_alert"]
     total = len(alerts)
     page = alerts[:limit]
@@ -120,13 +140,12 @@ def query_external_api_audit(
     task_id: str,
     request: Request,
     limit: int = Query(100, ge=1, le=500),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """查询某任务的外部 API 调用审计记录。"""
     _validate_task_id(task_id)
-    audit = _get_external_api_audit(request)
-    events = audit.get_events_by_task(task_id)
+    events = _external_api_audit_events(request, task_id)
     total = len(events)
     page = events[:limit]
     return {"total": total, "events": page, "has_more": total > limit}
@@ -184,7 +203,7 @@ def _admin_write_audit(request: Request, user: dict, event_type: str, detail: di
 @router.get("/whitelist", operation_id="sandbox_whitelist_list")
 def list_whitelist(
     backend_name: Optional[str] = Query(None),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """列出白名单规则。"""
@@ -210,10 +229,11 @@ def list_whitelist(
 
 
 @router.post("/whitelist", operation_id="sandbox_whitelist_create")
+@audited
 def create_whitelist(
     body: WhitelistBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """新增白名单规则。"""
@@ -255,11 +275,12 @@ def create_whitelist(
 
 
 @router.put("/whitelist/{rule_id}", operation_id="sandbox_whitelist_update")
+@audited
 def update_whitelist(
     rule_id: str,
     body: WhitelistBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """更新白名单规则。"""
@@ -300,10 +321,11 @@ def update_whitelist(
 
 
 @router.delete("/whitelist/{rule_id}", operation_id="sandbox_whitelist_delete")
+@audited
 def delete_whitelist(
     rule_id: str,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """删除白名单规则。"""
@@ -334,7 +356,7 @@ def delete_whitelist(
 @router.get("/paths", operation_id="sandbox_paths_list")
 def list_paths(
     backend_name: Optional[str] = Query(None),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """列出文件系统路径。"""
@@ -359,10 +381,11 @@ def list_paths(
 
 
 @router.post("/paths", operation_id="sandbox_paths_create")
+@audited
 def create_paths(
     body: PathsBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """新增文件系统路径。"""
@@ -387,11 +410,12 @@ def create_paths(
 
 
 @router.put("/paths/{path_id}", operation_id="sandbox_paths_update")
+@audited
 def update_paths(
     path_id: str,
     body: PathsBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """更新文件系统路径。"""
@@ -421,10 +445,11 @@ def update_paths(
 
 
 @router.delete("/paths/{path_id}", operation_id="sandbox_paths_delete")
+@audited
 def delete_paths(
     path_id: str,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """删除文件系统路径。"""
@@ -444,7 +469,7 @@ def delete_paths(
 @router.get("/config", operation_id="sandbox_config_list")
 def list_config(
     runtime_id: Optional[int] = Query(None),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """列出沙箱配置。"""
@@ -470,11 +495,12 @@ def list_config(
 
 
 @router.put("/config/{config_id}", operation_id="sandbox_config_update")
+@audited
 def update_config(
     config_id: str,
     body: ConfigBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
     """更新沙箱配置。"""

@@ -72,14 +72,16 @@ class TestProbeMetrics:
 
     def test_unreachable_candidates_and_fallback_are_counted(self, registry):
         url, source = _resolve_with(health=False, issues=False)
-        assert source == "unreachable_fallback"
-        assert url == ADMIN_FRONT
+        assert source == "degraded"
+        assert url == ""
         assert _value(registry, "grape_business_api_probe_total",
                       outcome=bm.OUTCOME_UNREACHABLE, source="explicit_config") == 1.0
         assert _value(registry, "grape_business_api_probe_total",
                       outcome=bm.OUTCOME_UNREACHABLE, source="server_base_url") == 1.0
         assert _value(registry, "grape_business_api_guard_fallback_total",
-                      reason=bm.REASON_UNREACHABLE_FALLBACK) == 1.0
+                      reason=bm.REASON_DEGRADED) == 1.0
+        assert _value(registry, "grape_business_api_guard_fallback_total",
+                      reason=bm.REASON_UNREACHABLE_FALLBACK) == 0.0
 
     def test_guard_off_is_counted(self, registry, monkeypatch):
         monkeypatch.setenv("GRAPE_BUSINESS_API_GUARD", "off")
@@ -152,7 +154,8 @@ class TestStartupSampling:
 
 
 class TestJudgementRules:
-    def test_slow_tls_within_budget_is_reachable(self):
+    def test_slow_tls_hands_over_to_issues_stage(self):
+        """慢于 health 阶段预算的 TLS 往返由 issues 阶段确认，仍判可达（#7602）。"""
         _clear()
 
         def slow_health(_base, timeout):
@@ -160,7 +163,7 @@ class TestJudgementRules:
 
         try:
             with patch.object(pb, "_probe_health", side_effect=slow_health), \
-                 patch.object(pb, "_probe_business_issues", return_value=False):
+                 patch.object(pb, "_probe_business_issues", return_value=True):
                 assert pb._probe_business_api(BIZ) is True
         finally:
             _clear()
@@ -168,9 +171,9 @@ class TestJudgementRules:
     def test_301_and_404_html_is_unreachable(self):
         for status, payload in ((301, None), (404, {"detail": "Not Found"})):
             with patch.object(pb, "_http_json_status", return_value=(status, payload)):
-                assert pb._probe_business_issues(ADMIN_FRONT, 0.2) is False, status
+                assert not pb._probe_business_issues(ADMIN_FRONT, 0.2), status
 
     def test_401_json_is_reachable(self):
         with patch.object(pb, "_http_json_status",
                           return_value=(401, {"detail": {"auth_code": "MISSING_TOKEN"}})):
-            assert pb._probe_business_issues(BIZ, 0.2) is True
+            assert pb._probe_business_issues(BIZ, 0.2)

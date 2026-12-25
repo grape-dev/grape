@@ -18,6 +18,11 @@ Fixed rule (Issue #1722 / #1758 / #4041 / #5187):
 Error policy: lookups default to fail-closed.  A caller that must stay
 available during a database hiccup may explicitly pass ``on_error="allow"``
 (the degradation is logged and reflected in ``source == "db_error"``).
+Issue #6795 adds ``on_transient``: a per-call override applied only when the
+exception is a transient db-lock timeout (:func:`is_transient_db_error`), so
+dispatch entries can ride out lock jitter without loosening the policy for
+genuine database failures.  Every db_error outcome is counted in
+``grape_scene_skill_scope_db_error_total{policy}``.
 """
 from src.kernel.config import log
 
@@ -30,6 +35,28 @@ ERROR_POLICIES = ("deny", "allow")
 #: ``deny`` 默认仍阻断派发；``warn`` 降级为一次性告警后放行；``allow`` 直接放行。
 SCOPE_MISMATCH_POLICIES = ("deny", "warn", "allow")
 DEFAULT_SCOPE_MISMATCH_POLICY = "deny"
+
+
+TRANSIENT_DB_LOCK_MARKERS = ("db_lock acquire timed out", "database is locked",
+                             "database is busy")
+
+
+def is_transient_db_error(exc: BaseException) -> bool:
+    """查询异常是否为 db_lock 锁超时类瞬时可用性异常（Issue #6795）。
+
+    锁超时只说明本轮查询没拿到进程级 ``db_lock``（如长持锁任务把预算耗尽），
+    不是技能/场景配置冲突：``LockAcquireTimeout``、消息含锁超时标记、或
+    sqlite 的 locked/busy 同类瞬时争用均归瞬时。其余异常（连接损坏、缺表等）
+    返回 False，维持各自入口的 fail-closed 口径。
+    """
+    try:
+        from src.kernel.db_lock_metrics import LockAcquireTimeout
+        if isinstance(exc, LockAcquireTimeout):
+            return True
+    except Exception:
+        pass
+    msg = str(exc)
+    return any(marker in msg for marker in TRANSIENT_DB_LOCK_MARKERS)
 
 
 def _env_error_policy() -> str:
@@ -446,7 +473,8 @@ def _no_scene_result(node: dict, repo_key: str, cache: dict | None) -> dict:
 
 def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
              *, scene_id: str = "", on_error: str = "",
-             operator_id: str | int = "", cache: dict | None = None) -> dict:
+             on_transient: str = "", operator_id: str | int = "",
+             cache: dict | None = None) -> dict:
     """Judge whether a scene node may reference its skill under scene scope.
 
     Returns ``{ok, skill, skill_id, actual_scope, skill_scope, owner,
@@ -471,6 +499,12 @@ def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
     ``expected_scope=""``、``source="no_scene"``。``""`` 与缺省仍回落
     ``SCENE_SCOPE_REPO``：保存/体检/详情/预检四个入口不传该入参，其 fail-closed
     口径（#1722/#1758）因此零改动，也不会被静默关闭。
+
+    Issue #6795 瞬时降级通道：``on_transient``（取值同 ``ERROR_POLICIES``，
+    空/非法回落 ``on_error``）仅在异常被判为 db_lock 锁超时类瞬时异常
+    （:func:`is_transient_db_error`）时生效——派发入口传 ``allow`` 即可在
+    DB 抖动期放行（``source="db_error"``），其余异常与真实 scope 冲突的
+    deny 语义不变。异常一律计数（按生效策略）。
     """
     node = node if isinstance(node, dict) else {}
     if scene_scope is None:
@@ -577,10 +611,15 @@ def evaluate(node, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
             reason=(f"技能 '{skill}' 不在 skill 表（官方内置包形态），"
                     f"按存量兼容放行"))
     except Exception as e:
+        policy = on_error
+        if on_transient in ERROR_POLICIES and is_transient_db_error(e):
+            policy = on_transient
+        from src.kernel.scene_skill_scope_metrics import record_db_error
+        record_db_error(policy)
         log.warning(
-            f"scene_skill_scope: lookup failed (policy={on_error}, "
+            f"scene_skill_scope: lookup failed (policy={policy}, "
             f"scene={scene_id or '-'} node={node_tag or '-'} skill={skill or skill_id}): {e}")
-        if on_error == "allow":
+        if policy == "allow":
             return _result(
                 node, expected_scope, ok=True, skill=skill, skill_id=skill_id,
                 source="db_error",

@@ -41,6 +41,22 @@ SEVERITY_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 AGG_MODES: Tuple[str, ...] = ("none", "rule", "period")
 
 
+JOINT_HTTP_5XX_THRESHOLD = 1000.0
+JOINT_LOCK_OVER_S = 120.0
+JOINT_LOCK_MIN_HITS = 3
+
+
+def joint_incident_hit(http_5xx: float, holds_over: float) -> bool:
+    """联合条件（AND）：5xx > 1,000/10min 且 held ≥120s 采样 ≥3 次/10min。"""
+    return (float(http_5xx or 0) > JOINT_HTTP_5XX_THRESHOLD
+            and float(holds_over or 0) >= JOINT_LOCK_MIN_HITS)
+
+
+def joint_dedup_key(bucket_start: str, first_upstream: str) -> str:
+    """事故去重键 = 10min 窗口桶 + 首个命中上游。"""
+    return f"{str(bucket_start or '')}|{str(first_upstream or '')}"
+
+
 # ---------------------------------------------------------------- 级别
 
 def normalize_severity(raw: Any) -> str:
@@ -267,7 +283,7 @@ def decide_notify(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> Tu
     if not chans:
         return "skip", "no_channel"
 
-    if ev.get("silenced_until"):
+    if silenced_active(ev, now):
         return "skip", "silenced"
 
     if not in_notify_window(parse_notify_window(rule.get("notify_window_json")), now):
@@ -275,9 +291,9 @@ def decide_notify(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> Tu
 
     repeat = int(rule.get("repeat_sec") or 0)
     last = (ev.get("last_notified_at") or "").strip()
-    if last and repeat <= 0:
-        return "skip", "already_notified"
-    if last and repeat > 0:
+    if last and not ev.get("escalated"):
+        if repeat <= 0:
+            return "skip", "already_notified"
         last_dt = ev.get("_last_notified_dt") or _parse_dt(last)
         if last_dt and (now - last_dt).total_seconds() < repeat:
             return "skip", "repeat_suppressed"
@@ -296,6 +312,18 @@ def _parse_dt(raw: Any) -> Optional[datetime]:
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except Exception:
         return None
+
+
+def silenced_active(ev: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    raw = str(ev.get("silenced_until") or "").strip()
+    if not raw:
+        return False
+    dt = _parse_dt(raw)
+    if dt is None:
+        return True
+    if now is None:
+        now = datetime.now(timezone.utc)
+    return dt > now
 
 
 def repeat_due(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> bool:
@@ -317,12 +345,27 @@ def repeat_due(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> bool:
     return bool(dt) and (now - dt).total_seconds() >= repeat
 
 
+def escalation_pending(rule: Dict[str, Any], ev: Dict[str, Any],
+                       now: Optional[datetime] = None) -> bool:
+    """该开放事件是否仍可进入升级链（配置了升级、未升级、未静默、锚点可解析）。"""
+    cfg = parse_escalation(rule.get("escalate_json"))
+    if not cfg:
+        return False
+    if (ev.get("escalated_at") or "").strip():
+        return False
+    if silenced_active(ev, now):
+        return False
+    return _parse_dt(ev.get("first_fired_at")) is not None
+
+
 def escalation_due(rule: Dict[str, Any], ev: Dict[str, Any], now: datetime) -> Optional[Dict[str, Any]]:
-    """该开放事件是否到了升级时机。返回升级配置或 None（未配置/未到点/已升级过）。"""
+    """该开放事件是否到了升级时机。返回升级配置或 None（未配置/未到点/已升级过/静默中）。"""
     cfg = parse_escalation(rule.get("escalate_json"))
     if not cfg:
         return None
     if (ev.get("escalated_at") or "").strip():
+        return None
+    if silenced_active(ev, now):
         return None
     first = _parse_dt(ev.get("first_fired_at"))
     if not first:
@@ -364,7 +407,8 @@ class Aggregator:
                  "severity": normalize_severity(rule.get("severity") or ev.get("severity")),
                  "metric": ev.get("metric") or rule.get("metric"), "threshold": ev.get("threshold"),
                  "mode": mode, "started_at": now, "window_end": now + timedelta(seconds=window),
-                 "event_ids": [], "dims": [], "repos": [], "max_value": None, "escalated": False}
+                 "event_ids": [], "escalated_ids": [], "escalate_channels": "",
+                 "dims": [], "repos": [], "max_value": None, "escalated": False}
             self._groups[key] = g
         if mode == "period":
             # 周期聚合固定节拍：窗口末 = 当前节拍结束
@@ -386,6 +430,16 @@ class Aggregator:
                 pass
         if ev.get("escalated"):
             g["escalated"] = True
+            g["severity"] = more_severe(g.get("severity"), ev.get("severity"))
+            ch = (ev.get("_escalate_channels") or "").strip()
+            if ch:
+                merged = [x.strip() for x in (g.get("escalate_channels") or "").split(",") if x.strip()]
+                for token in (x.strip() for x in ch.split(",")):
+                    if token and token not in merged:
+                        merged.append(token)
+                g["escalate_channels"] = ",".join(merged)
+            if eid and int(eid) not in g["escalated_ids"]:
+                g["escalated_ids"].append(int(eid))
 
     def due(self, now: datetime) -> List[Dict[str, Any]]:
         """取走已到期的汇总（窗口结束）。"""

@@ -1,0 +1,42 @@
+# Prometheus 抓取配置：按编排里的服务名抓各进程的指标端口。
+# 端口与 entrypoint 导出的 METRICS_ADDR 一致（业务端口 + 1000）。
+# 抓取目标在编排网络内解析，因此用服务名而非回环地址。
+
+global:
+  # 15s 与业务指标的产出节奏匹配（进程内采样循环以秒级为单位）。
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: grape-mgmt
+    static_configs:
+      - targets: ["mgmt:39081"]
+        labels:
+          service: mgmt
+
+  - job_name: grape-event
+    static_configs:
+      - targets: ["event:39082"]
+        labels:
+          service: event
+
+  - job_name: grape-worker
+    static_configs:
+      - targets: ["worker:39083"]
+        labels:
+          service: worker
+
+  - job_name: grape-insight
+    static_configs:
+      - targets: ["insight:39084"]
+        labels:
+          service: insight
+
+  # nginx 自身指标经 exporter 转换：stub_status 是纯文本，不能直接作为
+  # Prometheus 抓取目标。exporter 读取 stub_status 并暴露标准指标格式。
+  - job_name: nginx
+    static_configs:
+      - targets: ["nginx-exporter:9113"]
+        labels:
+          service: gateway

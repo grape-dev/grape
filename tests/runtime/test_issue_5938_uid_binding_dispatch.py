@@ -86,7 +86,7 @@ def _mk_scene(scene_id, agent_type, *, ids=None, uids=None, repo_key=_REPO):
         node["engine_runtime_ids"] = ids
     if uids is not None:
         node["engine_runtime_uids"] = uids
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene(scene_id=scene_id, name=scene_id, description="",
                         repo_key=repo_key, nodes=[node])
 
@@ -176,7 +176,7 @@ class TestUserSceneScope:
                       "source_user_id, is_active, scope) VALUES (?,?,?,?,?,1,'user')",
                       ("s5938-user", "s5938-user", json.dumps([node]), "user", 1))
             db.commit()
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s5938-user", "vod", repo_key=_REPO, user_id=1)
         assert b["status"] == "bound" and b["engine_uids"] == [uid]
         assert es.pick_engine(_REPO, "vod", scene_id="s5938-user", user_id=1) == rid
@@ -187,7 +187,7 @@ class TestRepoKeyScope:
         uid = "uid-5938-prefix"
         rid = _mk_engine("opencode-5938g", credential_id=_mk_cred("c-5938g"), uid=uid)
         _mk_scene("s5938-prefix", "vod", ids=[], uids=[uid])
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s5938-prefix", "vod",
                                      repo_key="gitcode:" + _REPO, user_id=1)
         assert b["status"] == "bound" and b["engine_uids"] == [uid]
@@ -254,7 +254,7 @@ class TestStageDiagnosisFourStates:
         def _boom(*_a, **_kw):
             raise RuntimeError("db down")
 
-        monkeypatch.setattr("src.api.pipeline_config.get_scene_engine_binding", _boom)
+        monkeypatch.setattr("src.domains.mgmt.pipeline_config.get_scene_engine_binding", _boom)
         diag = es.scene_binding_stage("s5938-queryfail", "vod",
                                       repo_key=_REPO, user_id=1)
         assert diag["stage"] == "query_failed"

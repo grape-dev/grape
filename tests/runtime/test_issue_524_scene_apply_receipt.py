@@ -26,7 +26,7 @@ from fastapi import HTTPException  # noqa: E402
 
 from src.kernel.session_manager import db, db_lock  # noqa: E402
 from src.domains.mgmt.routes.scenes import apply_scene, ApplySceneRequest  # noqa: E402
-from src.api.pipeline_config import create_custom_scene  # noqa: E402
+from src.domains.mgmt.pipeline_config import create_custom_scene  # noqa: E402
 from src.api.session_store import get_or_create_agent_session  # noqa: E402
 
 SCENE_NAME = "issue-524-scene"
@@ -90,7 +90,7 @@ def _cleanup(repo_key: str, scene_id: str, runtime_ids: list):
         for rid in runtime_ids:
             c.execute("DELETE FROM agent_runtimes WHERE id=?", (rid,))
         db.commit()
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     invalidate_scene_cache(scene_id, repo_key)
 
 

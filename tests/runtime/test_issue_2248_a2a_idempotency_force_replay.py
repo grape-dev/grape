@@ -41,7 +41,7 @@ class TestA2AIdempotencyForceReplay2248(A2AGuardTestBase):
                 " AND repo_key LIKE 'gitcode:owner/repo%'").fetchone()[0]
 
     def _complete(self, seq):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         update_event_complete(seq, "completed", result="首轮 QA 完成")
 
     def _age_event(self, seq, delta="-1 hour"):

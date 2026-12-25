@@ -22,6 +22,7 @@ _OUTBOX_TOTAL: Any = None
 _OUTBOX_ATTEMPTS: Any = None
 _OUTBOX_BACKLOG: Any = None
 _SRE_SKIP_TOTAL: Any = None
+_AUTHZ_SHADOW_TOTAL: Any = None
 
 _BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 600)
 
@@ -32,6 +33,7 @@ def install(registry: Any) -> None:
     global _PROVISION_DURATION, _INFLIGHT, _PIPELINE_ITEMS, _PIPELINE_RUNS
     global _DB_RECONNECTS, _DB_WAL_VALID
     global _OUTBOX_TOTAL, _OUTBOX_ATTEMPTS, _OUTBOX_BACKLOG, _SRE_SKIP_TOTAL
+    global _AUTHZ_SHADOW_TOTAL
     if _DISPATCH_TOTAL is not None:
         return
     from prometheus_client import Counter, Gauge, Histogram
@@ -103,6 +105,12 @@ def install(registry: Any) -> None:
             "grape_org_dispatch_sre_skip_total",
             "Terminal SRE skip decisions by stage/result.",
             ["stage", "result"],
+            registry=registry,
+        )
+        _AUTHZ_SHADOW_TOTAL = Counter(
+            "grape_org_dispatch_authz_shadow_total",
+            "Dispatch authz shadow samples by endpoint and legacy/decision outcome.",
+            ["endpoint", "legacy", "decision"],
             registry=registry,
         )
     except ValueError:  # pragma: no cover - 同一 registry 重复注册
@@ -207,6 +215,21 @@ def observe_sre_skip(stage: str, result: str = "skipped") -> None:
         return
     _SRE_SKIP_TOTAL.labels(stage=str(stage or "unknown"),
                            result=str(result or "unknown")).inc()
+
+
+def observe_authz_shadow(endpoint: str, legacy: str, decision: str) -> None:
+    """记录一次下派鉴权的 shadow 对拍样本（Issue #3832）。
+
+    每样本一行，标签为旧行为决策与新语义决策；分歧计数由查询侧对两列标签求差
+    得到（``legacy != decision``），不在指标里重复存一份派生值。
+    """
+    if _AUTHZ_SHADOW_TOTAL is None:
+        return
+    _AUTHZ_SHADOW_TOTAL.labels(
+        endpoint=str(endpoint or "unknown"),
+        legacy=str(legacy or "unknown"),
+        decision=str(decision or "unknown"),
+    ).inc()
 
 
 def observe_db_reconnect(db_label: str) -> None:

@@ -3,6 +3,9 @@
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_PATH="$SCRIPT_DIR/start-worker.sh"
 WORKER_DIR="${GRAPE_WORKER_DIR:-$SCRIPT_DIR}"
+if [ -z "${GRAPE_WORKER_DIR:-}" ] && [ -f "$SCRIPT_DIR/../quickstart.py" ]; then
+  WORKER_DIR="$(dirname "$SCRIPT_DIR")"
+fi
 PYTHON="${GRAPE_PYTHON:-$WORKER_DIR/.venv/bin/python}"
 MAX_RESTARTS=10
 RESTART_WINDOW=3600
@@ -13,7 +16,7 @@ if [ "$1" != "--no-daemon" ]; then
   WINDOW_START=$(date +%s)
   while true; do
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting worker (attempt $((RESTART_COUNT + 1)))..."
-    "$SCRIPT_PATH" --no-daemon &
+    bash "$SCRIPT_PATH" --no-daemon &
     WORKER_PID=$!
     wait $WORKER_PID
     EXIT_CODE=$?
@@ -48,7 +51,7 @@ unset PYTHONPATH
 # 启动前剥离，后续子进程不再继承。
 unset PYTHONHOME
 # .venv/bin 前置：agent shell 里的 `grape` 命中安装期生成的净化包装入口（#4479）。
-export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
+export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:${GRAPE_GO_BIN_DIR:-/usr/local/go/bin}:$PATH"
 # runtime.env 位置三口径（写侧事实键 → 脚本位置派生 → 共享家目录）：
 # ① GRAPE_WORKER_CONFIG_DIR：安装器注入的专有事实键（安装/自动升级路径；
 #   不复用仓内已有别语义消费者的 GRAPE_CONFIG_DIR）。
@@ -65,6 +68,7 @@ fi
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi
+# 单机混合部署可在 runtime.env 设置 OTLP_RELAY_TARGET，由 set -a 导出。
 # Issue #5370：每次启动自愈 codearts 安装器 wrapper（codearts 重装/镜像重建会覆盖）。
 # 与 install-worker.sh / systemd ExecStartPre 复用同一函数，单一实现：
 # scripts/codearts_cli_data_provision.sh。
@@ -77,5 +81,11 @@ if [ -f "$_CODEARTS_PROVISION" ]; then
     echo "[start-worker] warning: codearts KERNEL_DATA_DIR provisioning failed (worker still starts)"
 else
   echo "[start-worker] warning: codearts_cli_data_provision.sh missing, skip KERNEL_DATA_DIR provisioning"
+fi
+_GO_PROBE="$SCRIPT_DIR/go_toolchain_probe.py"
+[ -f "$_GO_PROBE" ] || _GO_PROBE="$WORKER_DIR/scripts/go_toolchain_probe.py"
+if [ -f "$_GO_PROBE" ]; then
+  _GO_PROBE_DIR="${DEVOPS_WORKSPACE_DIR:-$HOME/grape-workspaces}"
+  "$PYTHON" "$_GO_PROBE" --dir "$_GO_PROBE_DIR" 2>&1 | sed 's/^/[start-worker] /' || true
 fi
 exec "$PYTHON" -m src.domains.runtime.engine.agent

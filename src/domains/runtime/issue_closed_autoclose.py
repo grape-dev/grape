@@ -493,7 +493,8 @@ def _is_merge_commit_ancestor_of_baseline(merge_sha: str, baseline_branch: str,
         candidates.append(f"refs/remotes/origin/{baseline}")
     for ref in candidates:
         try:
-            res = _ancestor_relation(merge_sha, ref, repo_dir)
+            res = _ancestor_relation(merge_sha, ref, repo_dir,
+                                     repo_key=repo_key, target=baseline)
         except Exception as e:  # noqa: BLE001
             log.warning(f"issue-closed-autoclose: merge-base check failed "
                         f"{merge_sha[:12]}..{ref}: {e}")

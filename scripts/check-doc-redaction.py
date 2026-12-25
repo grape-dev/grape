@@ -6,6 +6,8 @@
 对齐 scripts/check-*.py 风格；由 scripts/check-all.sh 汇总调用。
 
 用法：python scripts/check-doc-redaction.py [--dir docs]
+      python scripts/check-doc-redaction.py --diff <base-sha>    # PR 门禁：只扫 base..HEAD 新增行
+      python scripts/check-doc-redaction.py --files a.md b.js    # 定向整文件扫描
 """
 import os
 import re
@@ -102,8 +104,13 @@ def scan_files(files: list) -> list:
     return hits
 
 
-def scan_diff(base: str) -> list:
+def scan_diff(base: str) -> tuple:
     """只扫描 git diff base..HEAD 的新增行（PR 门禁口径：只审本次引入内容）。
+
+    返回 (hits, stats)；stats = {"files": 变更文件数, "added": 新增行数}，供门禁回显
+    变更文件数取 diff --name-only，涵盖删除、二进制与纯重命名；新增行数只从
+    -U0 的新增行累计。扫描范围固定为 base..HEAD，与回显口径一致，不受工作区
+    未提交改动影响。
 
     全文件扫描会把文件里的存量行也算违规（历史代码本来就是内部仓库口径），
     反而让门禁无法接入 CI。这里用 `git diff -U0` 取新增行做精确判定。
@@ -112,7 +119,11 @@ def scan_diff(base: str) -> list:
 
     try:
         out = subprocess.run(
-            ["git", "diff", "-U0", base, "--", "."],
+            ["git", "diff", "-U0", base, "HEAD", "--", "."],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        changed = subprocess.run(
+            ["git", "diff", "--name-only", base, "HEAD", "--", "."],
             capture_output=True, text=True, check=True,
         ).stdout
     except Exception as e:  # pragma: no cover
@@ -122,6 +133,7 @@ def scan_diff(base: str) -> list:
     hits = []
     cur_file = ""
     new_ln = 0
+    added = 0
     for line in out.splitlines():
         if line.startswith("+++ b/"):
             cur_file = line[6:]
@@ -134,6 +146,7 @@ def scan_diff(base: str) -> list:
                 new_ln = 0
             continue
         if line.startswith("+") and not line.startswith("+++"):
+            added += 1
             if _exempt(cur_file):
                 new_ln += 1
                 continue
@@ -147,20 +160,27 @@ def scan_diff(base: str) -> list:
             continue
         else:
             new_ln += 1
-    return hits
+    return hits, {"files": len([p for p in changed.splitlines() if p.strip()]), "added": added}
 
 
 def main() -> int:
     args = sys.argv[1:]
-    # PR 门禁用法（推荐）：check-doc-redaction.py --diff <base-sha>  只扫新增行
     if args and args[0] == "--diff":
-        base = args[1] if len(args) > 1 else "HEAD~1"
+        if len(args) < 2 or not args[1].strip():
+            print(
+                "--diff 需要 base 引用（如 PR 的 base sha），缺参不扫描会让门禁空转：\n"
+                "  python3 scripts/check-doc-redaction.py --diff <base-sha>",
+                file=sys.stderr,
+            )
+            return 2
+        base = args[1].strip()
         try:
-            hits = scan_diff(base)
+            hits, stats = scan_diff(base)
         except Exception:
             print("docs-redaction: FAILED (cannot compute diff; check base ref / shallow clone)",
                   file=sys.stderr)
             return 2
+        print(f"docs-redaction: 扫描范围 diff {base}..HEAD 扫 {stats['files']} 个文件 / {stats['added']} 行新增")
     # 定向文件用法：check-doc-redaction.py --files docs/a.md ...
     elif args and args[0] == "--files":
         files = args[1:]

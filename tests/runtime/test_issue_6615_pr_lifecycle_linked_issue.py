@@ -64,6 +64,16 @@ def test_title_self_number_is_not_a_link():
     assert ic._pr_related_issue_nums(pr) == set()
 
 
+def test_same_number_structured_link_survives():
+    """PR #N + 结构化指向 Issue #N 时必须关联（同号碰撞只过滤标题自身编号）。"""
+    pr = {"number": 175, "title": "feat: add skill", "body": "",
+          "source_branch": "feat/issue-175"}
+    assert ic._pr_related_issue_nums(pr) == {175}
+    pr_issues = {"number": 175, "title": "feat: add skill", "body": "",
+                 "issues": [{"number": 175}]}
+    assert ic._pr_related_issue_nums(pr_issues) == {175}
+
+
 def test_title_ref_unions_with_structured_link():
     """标题 #N 与结构化关联并集去重，不因标题重复丢关联。"""
     pr = {"number": 700, "title": "feat: #175 需求", "body": "",

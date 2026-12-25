@@ -12,8 +12,9 @@ bash deploy/grafana/import-dashboards.sh
 # 指向兄弟机
 GRAFANA_URL=http://<sibling-host>:3000 bash deploy/grafana/import-dashboards.sh
 
-# 只查现状，不写
-GRAFANA_URL=http://<sibling-host>:3000 bash deploy/grafana/import-dashboards.sh --check
+# 只查现状，不写（Loki ruler 必载自检同批执行：Loki 不可达会非 0，见下「必载 alertname 自检」）
+GRAFANA_URL=http://<sibling-host>:3000 LOKI_URL=http://<loki-host>:3100 \
+  bash deploy/grafana/import-dashboards.sh --check
 ```
 
 脚本做三件事，都是幂等的：
@@ -34,21 +35,30 @@ GRAFANA_URL=http://<sibling-host>:3000 bash deploy/grafana/import-dashboards.sh 
 | `dashboards/grape-task-pipeline.json` | `grape-task-pipeline` | 任务流水线：入队/派发/终态漏斗、队列深度（按来源）、排队与运行时长分位、卡死任务、Runtime 在线。回答「任务卡在哪一段」 |
 | `dashboards/grape-entry-slo.json` | `grape-entry-slo` | 入口与 SLO：QPS、真实 5xx/4xx 比例、p95、错误预算（99.5%/7d）、未匹配路由占比、Top 路由速率/错误/延迟三张表。回答「用户看到的好不好」 |
 | `dashboards/grape-db-health.json` | `grape-db-health` | 数据库连接健康：连接数/活跃比、中断与新建连接速率、上限利用率、按 (节点,角色) 明细。回答「连接层是不是健康」 |
+| `dashboards/grape-authz.json` | `grape-authz` | 权限判定（PDP）：按 allow/reason 判定速率、拒绝率、decide p95 时延、判定流水落库结果。回答「权限判定是否正常」 |
 
 三张新看板共用变量 `env`（Prometheus 的 `env` 标签）与 `host`/`role`，同一份 JSON 可同时服务多环境，环境选择在顶栏。
 
 ## 告警规则
 
-`alerts/alerts-grape-sre.json` 是 Grafana 统一告警规则的导出（rule group `grape-sre`，label `severity`/`team`）。
+`alerts/alerts-grape-sre.json` 与 `alerts/alerts-grape-logstream.json`（Issue #6680 应用日志断流）是 Grafana 统一告警规则的导出（rule group `grape-sre`，label `severity`/`team`）。
 `import-dashboards.sh` 按 `(folder, title)` 幂等 upsert：缺的建、有的改。
 
-这里**只放 `deploy/alerts.yml` 没覆盖的规则**，避免同一指标出现两套阈值：
+这里原则上**只放 `deploy/alerts.yml` 没覆盖的规则**，避免同一指标出现两套阈值。
+Issue #6686 起允许两类例外，都登记退出条件：
+
+- **兜底规则**：`alerts.yml` 在生产未走 `rule_files` 加载、且该指标已构成在线风险时的临时占位。
+  退出条件：`alerts.yml` 进入生产加载路径后删除该规则。
+- **元告警**：守「必载规则集合本身完整」这条不变量（规则没被加载 ≠ 没人知道）。
 
 | 规则 | 条件 | 持续 | 级别 | 为什么放这里 |
 |---|---|---|---|---|
 | 业务进程不可达 | `min by (job,host)(up{job=~"grape-.+-(mgmt\|event\|worker\|insight)"}) < 1` | 1m | P1 | `alerts.yml` 只看业务指标，不看进程/scrape 存活 |
 | 节点指标抓取掉线 | `min by (host)(up{job=~"grape-.+-node"}) < 1` | 2m | P2 | 同上，主机层盲区 |
 | 入口 5xx 超阈值（排除 RUM 反代） | 排除 `/faro/collect` 与 `/api/faro/collect` 后 5xx 比例 ≥ 0.5% | 5m | P1 | 阈值与 `alerts.yml` 的 `GrapeHTTPErrorRateWarning`（0.5%）一致；差别只在于排除 RUM 反代双前缀（见下） |
+| `GrapeWorkerTmpUsageHigh` | `max by (host)(grape_node_tmp_used_ratio) > 0.85` | 10m | warning | 兜底（Issue #6686）：15 台 worker /tmp >85% 曾完全无告警（`alerts.yml` 未进生产 `rule_files`）。0.85 是 0.8/0.9 两档之间的兜底档；退出条件：`alerts.yml` 进入生产加载路径后删除本条 |
+| `GrapeAlertRuleSetIncomplete` | `sum(prometheus_rule_group_rules{rule_group=~"grape-(business\|gateway)"}) or vector(0) < 1` | 10m | warning | 元告警（Issue #6686）：`alerts.yml` 的两个规则组未被 Prometheus 加载（或自监控抓取缺失、无法证明已加载）时 firing，见下「必载 alertname 自检」 |
+| 应用日志断流 | beta/prod × 四服务的 Loki `absent_over_time(...[10m])` 并集，无序列=OK | 2m | P2 | 本行 `execErrState=Alerting` 为有意设计（Loki 查询失败不得读作健康），与同表其余规则的 execErrState=OK 相反；网关不纳入（有独立指标，取舍见 `deploy/README.md`）；触发/恢复验证见 `deploy/README.md`「日志采集链路与 Loki 自检」 |
 
 任务卡死、任务队列积压、任务失败率、DB 连接池使用率、DB 中断连接这五条已经在 `deploy/alerts.yml` 里，
 **不要在这里复制一份**（同一指标两套阈值必然漂移）。`alerts.yml` 没被加载的环境，按它的头部注释启用：
@@ -57,6 +67,34 @@ GRAFANA_URL=http://<sibling-host>:3000 bash deploy/grafana/import-dashboards.sh 
 promtool check rules deploy/alerts.yml
 # 在 prometheus.yml 里加 rule_files: [ /path/to/alerts.yml ]，然后 SIGHUP
 ```
+
+两条例外的 title 用 alertname（`GrapeWorkerTmpUsageHigh` / `GrapeAlertRuleSetIncomplete`）
+而不是中文描述：Grafana 侧 alertname 即规则 title，title 与 `expected-alertnames.txt` 的清单名
+不一致，自检就永远红。存量三条中文 title 不进清单，不受影响。
+
+## 必载 alertname 自检（expected-alertnames.txt）
+
+`alerts/expected-alertnames.txt` 登记「生产缺了必须立刻知道」的 alertname。`--check` 取
+Prometheus `/api/v1/rules`（已加载告警规则的 alertname）∪ Grafana
+`/api/v1/provisioning/alert-rules`（规则 title）的**并集**与清单求差：缺失逐条打印并以
+非 0 退出；任一 API 不可达同样非 0（fail-closed —— 无法证明完整不得算通过）。
+Loki ruler 的规则不在这个并集里（`expected-loki-alertnames.txt` 单独登记、单独求差，
+见 `deploy/README.md`「日志类故障告警」）。Prometheus 地址用 `PROM_URL` 覆盖（默认
+`127.0.0.1:9090`），Loki 地址用 `LOKI_URL` 覆盖（默认 `127.0.0.1:3100`），多租户用
+`LOKI_ORG_ID` 注入 `X-Scope-OrgID`：
+
+```bash
+GRAFANA_URL=http://<grafana-host>:3000 PROM_URL=http://<prom-host>:9090 \
+LOKI_URL=http://<loki-host>:3100 \
+  bash deploy/grafana/import-dashboards.sh --check
+```
+
+清单维护口径（详见文件头注释）：只登记必载名字，**不塞 `alerts.yml` 全量**——生产有意只加载
+一部分，全量清单会常报（告警疲劳）；Prometheus 侧名字对 `alerts.yml` 的 `alert:`，Grafana 侧
+名字对 provisioning title，拼错即永远红。
+
+分工：元告警 `GrapeAlertRuleSetIncomplete` 把「规则组未被加载」变成持续值守告警（能盯但只到
+规则组粒度）；`--check` 做逐条精确 diff（能定位但要人来跑）。两者互补不重复。
 
 看板里的数值口径都有出处，不是拍脑袋：
 
@@ -67,9 +105,8 @@ promtool check rules deploy/alerts.yml
 - `grape_db_*` 的聚合用 `max()`：这些值取自 MySQL `SHOW GLOBAL STATUS`，每个进程都会把同一份数字报一遍，
   用 `sum()` 会把真实值放大 N 倍（实测把 48/min 显示成 384/min）。
 
-注意：`/faro/collect` 与 `/api/faro/collect`（新旧前端产物）在 `GRAPE_FARO_UPSTREAM` 未配置时均固定返回 503（代码里的 feature-off 分支），属于设计行为。
-它会长期占据 5xx 的绝大部分，所以 5xx 面板与告警都用 `route!~"(/api)?/faro/collect"` 同时排除双前缀，另用「RUM 反代 503」面板（`route=~"(/api)?/faro/collect"`）单独跟踪：
-该面板为 0 表示反代已配置并在转发，持续 > 0 表示浏览器 RUM 数据在丢。
+注意：`/faro/collect` 与 `/api/faro/collect`（新旧前端产物）在 `GRAPE_FARO_UPSTREAM` 未配置时均回 204 + `X-Grape-Faro: disabled`（feature-off 分支），不再产生 5xx。
+5xx 面板与告警仍用 `route!~"(/api)?/faro/collect"` 同时排除双前缀，「RUM 反代 503」面板（`route=~"(/api)?/faro/collect"`）应为 0；持续 > 0 说明端点又回到了 5xx。
 
 ## 数据源 uid 不是固定的
 
@@ -89,7 +126,10 @@ bash deploy/grafana/import-dashboards.sh
 规则归属的 folder 由 `GRAFANA_FOLDER`（默认 `Grape`）决定，**导入不会回写 repo 里的 JSON**——
 仓库文件始终是「与环境无关的源」，环境差异只体现在运行时的映射参数上。
 
-`--check` 覆盖看板与规则两侧（只报存在/缺失，不比对内容）；任何一项导入失败，脚本以非 0 退出，
+`--check` 覆盖看板与规则两侧（只报存在/缺失，不比对内容），并做必载 alertname 清单自检
+（Prometheus∪Grafana 并集对 `expected-alertnames.txt`、Loki ruler 对
+`expected-loki-alertnames.txt` 分别求差；缺失或任一 API 不可达均非 0，Loki 地址用
+`LOKI_URL`/`LOKI_ORG_ID` 覆盖）；任何一项导入失败，脚本以非 0 退出，
 不会在失败后照样打印「完成」。
 
 ## 新增看板的做法

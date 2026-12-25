@@ -50,7 +50,7 @@ class TestDispatchInjectsDeclaredBaseline:
         }
         env = {}
         with mock.patch.object(pipe, "_resolve_scene_id", return_value="issue-scene"), \
-                mock.patch("src.api.pipeline_config.resolve_registered_scene_id",
+                mock.patch("src.domains.mgmt.pipeline_config.resolve_registered_scene_id",
                            return_value="sub-scene"), \
                 mock.patch("src.api.session_store.get_scene_advanced_options",
                            side_effect=lambda _rk, sid: opts_by_scene.get(sid, {})):

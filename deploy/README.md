@@ -95,6 +95,13 @@ systemctl restart grape-systemd@mgmt.service grape-systemd@event.service \
    —— 缺列 / 视图多余列 / 缺视图（仅清单内表）/ 类型漂移；孤儿视图只报告
 3. 复核（仍有漂移则非 0）
 
+Issue #6605 契约表点名：`grape_t_plugin_registry`（scope/owner_id，迁移
+202612040006，owner=mgmt）与 `grape_t_repo_credentials`（owner=insight）已登记
+`scripts/view_create_missing_allowlist.txt`；迁移 → `--repair` → 重启的顺序不可颠倒
+（进程 import 期跑迁移，先重启只能修到上一版 schema）。rc 回填（SRE 受控：
+dry-run → 备份 → apply → verify → stamp）用 `scripts/backfill_repo_bot_credentials.py`，
+不在本部署顺序内自动执行。
+
 失败语义：
 
 | 退出码 | 含义 | 处置 |
@@ -165,7 +172,7 @@ python3 /opt/grape/scripts/deploy_preflight.py \
   发布产物，随发布构建刷新；部署副本若不带 `help/`，`x-changelog.baseline_available`
   为 `false`、清单为空，属预期降级，不是故障。
 - 规则全文（禁跳版、预发布后缀、单一事实源、`x-changelog` 通知）见
-  [`CONTRIBUTING.md` §9.1「契约版本号策略」](../CONTRIBUTING.md)。
+  [`CONTRIBUTING.zh.md` §9.4「契约版本号策略」](../CONTRIBUTING.zh.md)。
 
 ## 三库模式冷启动（全新实例）
 
@@ -230,6 +237,21 @@ overlayfs copy-up 可能以「删旧建新」替换 `data/sessions.db-wal` / `-s
    指到卷内路径），不要让 WAL/SHM 落在容器可写层；
 2. 反复触发时可用 `DEVOPS_DB_JOURNAL_MODE=truncate|delete` 规避（默认 `wal` 不变）。
 
+## 跨进程共享卷（沙箱审计，Issue #6618）
+
+容器之间不共享可写层：被一个进程写、被另一个进程读的文件，必须两边挂同一个命名卷，
+否则两侧各自看到一份同名文件。沙箱审计就是这个形态——写入方是 worker 进程，读取方是
+mgmt 进程的 `/admin/sandbox/audit/{task_id}` 与 `/alerts`。
+
+| 卷 | 容器内路径 | 内容 |
+|---|---|---|
+| `grape-data` | `/app/data` | SQLite 库 + 审计路径事实 `<data>/state/sandbox-audit-paths.json` |
+| `grape-audit` | `/var/log/grape` | 沙箱审计 JSONL、外部 API 审计 JSONL |
+
+审计目录漏挂时，写入方在自己的容器里 `makedirs` 成功并写进容器本地盘，读取方父目录
+不存在，查询恒 503 `log_unreadable`（与 `path_unpublished` 是两个独立原因码）。裸容器
+部署需要自行把同一宿主目录挂到两类进程的 `/var/log/grape`。
+
 ## 滚动重启 SOP（Issue #3969）
 
 **目标**：单台 worker 重启/升级不再引发 `/api/runtime/*` 全量 502。基线事故为
@@ -285,6 +307,214 @@ promtool check rules deploy/alerts.yml
 # Prometheus 侧确认指标出现，且 2m 内 502 增量 >50 时 GrapeRuntime502Burst 触发；
 # 5m 率 >1% 时 GrapeRuntime502RateHigh 触发。
 ```
+
+## 生产启用 alerts.yml（rule_files）与必载 alertname 自检（Issue #6686）
+
+`deploy/alerts.yml` 里的告警只有被 Prometheus 真正加载才生效。曾出现 15 台 worker
+`/tmp` >85%（峰值 96.7%、tmpfs 占用即钉住物理内存）**完全无告警**：规则都在文件里，
+生产的 `prometheus.yml` 没配 `rule_files`。启用步骤：
+
+```bash
+promtool check rules deploy/alerts.yml        # 语法与表达式先过
+# prometheus.yml 里加 rule_files: [ /path/to/deploy/alerts.yml ]，然后
+kill -HUP <prometheus-pid>                     # 或 systemctl reload prometheus
+```
+
+加载是否真的生效，用必载 alertname 自检验证：`deploy/grafana/alerts/expected-alertnames.txt`
+登记生产必须可见的 alertname；`--check` 取 Prometheus `/api/v1/rules` ∪ Grafana
+provisioning alert-rules 的 alertname 并集与清单求差，另对 Loki ruler 与
+`expected-loki-alertnames.txt` 单独求差（见「日志类故障告警」），缺失逐条打印并 exit 1，
+任一 API 不可达同样 exit 1（fail-closed）：
+
+```bash
+GRAFANA_URL=http://<grafana-host>:3000 PROM_URL=http://<prom-host>:9090 \
+LOKI_URL=http://<loki-host>:3100 \
+  bash deploy/grafana/import-dashboards.sh --check
+# 多租户 Loki 用 LOKI_ORG_ID=<org> 注入 X-Scope-OrgID
+```
+
+清单里 Grafana 侧两条（`GrapeWorkerTmpUsageHigh`、`GrapeAlertRuleSetIncomplete`）由
+`deploy/grafana/import-dashboards.sh` 导入 provisioning 提供——前者是 `alerts.yml`
+未进生产加载路径前的 /tmp 兜底（进入加载路径后按登记的退出条件删除），后者是
+「规则组未被加载」的元告警。Grafana 侧地址/认证用 `GRAFANA_URL`/`GRAFANA_AUTH` 覆盖，
+Loki 侧用 `LOKI_URL`/`LOKI_ORG_ID` 覆盖（默认 `127.0.0.1:3100`）。
+
+## 日志类故障告警（Issue #7415）
+
+三类高频故障只有日志、没有指标可挂，原先全靠人工巡检：405 认领断链（≈12,041 次/小时）、
+1054 schema 漂移（≈1,055 条/小时）、release guard fail-open（≈625 条/小时）。
+`deploy/loki-rules.yml` 新增三条 Loki 规则（LogQL），由 **Loki ruler** 加载：
+
+| alert | 组 / severity | 阈值 | for |
+|---|---|---|---|
+| `GrapeRuntimeClaim4xxHigh` | grape-gateway / critical | > 60 次 / 10m | 10m |
+| `GrapeDbSchemaDrift1054Logs` | grape-lifecycle / warning | > 20 条 / 10m / 单 host | 10m |
+| `GrapeReleaseGuardFailOpenLogs` | grape-lifecycle / warning | > 0 条 / 10m | 5m |
+
+```logql
+# 认领链路 4xx-protocol（405 = 路由存在但方法被拒，claim 链断；422 = 派发前被拒）
+sum(count_over_time({job="nginx-access", status=~"405|422", path=~"/api/runtime/.*|/api/tasks/.*"}[10m])) > 60
+# MySQL 1054 schema 漂移（迁移未执行 → 读写侧恒失败），按实例聚合
+sum by (host) (count_over_time({job=~"grape-.*"} |= "Unknown column" |= "1054" [10m])) > 20
+# release guard 静默 fail-open（守卫禁用 = 门禁失效，PR 可能投到错的 Issue）
+sum(count_over_time({job=~"grape-.*"} |= "release guard: task issue lookup fail-open" [10m])) > 0
+```
+
+口径要点：
+
+- **4xx-protocol 只认 `405|422`**，path 限 `/api/runtime/`、`/api/tasks/`，选择子用 access.log 已解析出的
+  `status`/`path` label（`deploy/alloy-config.alloy` 把 `runtimes/<id>`、`tasks/<id>` 归一成 `<id>`，前缀不变）。
+  普通客户端 4xx（400/401/403/404）不计入；也不能用行过滤 `|~ " 405 "` —— combined 格式里
+  `bytes=405`、UA 含 `" 405 "` 的 2xx 会被算成 405。
+- **1054 按 `host` 聚合**：同一漂移在 30+ 安装实例各记一遍，`sum(...)` 会把实例数当倍数、阈值被稀释。
+  阈值按 `logcli` 实跑分布校准（校准命令见规则注释）。
+- **guard 窗口 10m**（原建议 30m）：修复后最多 10m 自动恢复，不因窗口残留反复 firing。
+
+### 下发
+
+ruler 未启用时这些规则一条都不会加载（与「生产启用 alerts.yml」同一类缺口：规则在文件里、
+没进加载路径）。local storage 的 ruler 只从 `<storage.local.directory>/<tenant>/` 读取规则文件，
+直接放规则根目录不会被扫描；二选一下发（Loki 的规则端点只提供 GET 查询与
+`/loki/api/v1/rules` 管理，没有「rules/reload」这类触发重载的调用）：
+
+```bash
+# 方式一：ruler API 写入（即时生效，免登 Loki 主机）
+# 端点只收单个规则组 {name, interval, rules} 且要求 Content-Type: application/yaml；
+# 整份 loki-rules.yml 顶层是 groups: 列表，需按组拆分逐个 POST（否则 ruler 拒收、规则不加载）。
+LOKI_URL="${LOKI_URL:-http://<loki-host>:3100}" LOKI_ORG_ID="${LOKI_ORG_ID:-<tenant>}" python3 - <<'PY'
+import os, urllib.request, yaml
+
+loki = os.environ["LOKI_URL"].rstrip("/")
+headers = {"Content-Type": "application/yaml"}
+if os.environ.get("LOKI_ORG_ID"):
+    headers["X-Scope-OrgID"] = os.environ["LOKI_ORG_ID"]
+for group in yaml.safe_load(open("deploy/loki-rules.yml"))["groups"]:
+    req = urllib.request.Request(
+        f"{loki}/loki/api/v1/rules/grape",
+        data=yaml.safe_dump(group).encode(),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req) as resp:
+        print(group["name"], resp.status)
+PY
+```
+
+```bash
+# 方式二：本地文件 + 重载（路径 = <storage.local.directory>/<tenant>/grape.yml）
+sudo install -D -o loki -g loki deploy/loki-rules.yml /var/lib/loki/rules/<tenant>/grape.yml
+sudo systemctl reload loki                      # 或 kill -HUP <loki-pid>；ruler 也会周期重扫
+
+# 确认已加载
+curl -s -H "X-Scope-OrgID: <tenant>" http://127.0.0.1:3100/prometheus/api/v1/rules | grep -c Grape
+```
+
+### 已加载自检（fail-closed）
+
+Loki 规则不进 Prometheus `/api/v1/rules`，也不进 Grafana provisioning —— 「生产启用 alerts.yml（rule_files）与必载 alertname 自检」
+的并集自检结构上证明不了它们已加载。`deploy/grafana/alerts/expected-loki-alertnames.txt` 单独登记这三个
+名字，`--check` 直接查 Loki ruler 并与该清单求差，缺名或 ruler 不可达都非 0 退出：
+
+```bash
+LOKI_URL=http://<loki-host>:3100 bash deploy/grafana/import-dashboards.sh --check
+# 多租户部署用 LOKI_ORG_ID=<org> 注入 X-Scope-OrgID
+```
+
+### 405 规则的静音与到期条件
+
+`GrapeRuntimeClaim4xxHigh` 在 #7000/#6624 修复上线前**会长期 firing**（基线 ≈1.2 万次/小时）。
+合并后立刻对它在 Grafana 建 silence，**到期条件 = #7000、#6624 关闭且 405/422 计数观察 1 小时
+回落到阈值以下**；复查满足后删除 silence。不要调高阈值或长期静音 —— 那样等于把这条告警退回人工巡检。
+
+### db_lock 背景慢持有的唯一阈值真源
+
+`GrapeDbLockBackgroundSlowHoldLogs`（`deploy/loki-rules.yml`，grape-lifecycle 组）是本现象
+**唯一真源**，阈值/窗口只改这一处；aliyun 侧 loki-rules 的同名规则与它保持一致。不要为本现象
+另加第二条规则：同现象同阈值的两条规则只会产生重复告警。
+## 日志采集链路与 Loki 自检（Issue #6680）
+
+背景：beta（compose 拓扑）四个应用容器日志曾在 Loki 静默 30 天——栈内无任何采集路径，
+而外围 alloy 只读宿主机文件，看板/告警呈「无数据」而非「不健康」。每种拓扑的
+应用日志链路必须有主，验收必须用 curl 打到 Loki 确认，不能只看采集器进程在跑。
+
+### 各拓扑链路
+
+| 拓扑 | 配置 | 应用日志来源 | Loki 标签口径 |
+|---|---|---|---|
+| compose（beta，master-005-x） | `alloy-config.compose.alloy`（栈内 alloy 容器） | `discovery.docker` + `loki.source.docker` 经 docker socket 直读五容器 json-file | `env`/`job` 由 `GRAPE_ENV`/`GRAPE_JOB` 注入（默认 beta/grape-beta，未设时配置内 coalesce 回落），`service_name` 按容器名映射 |
+| 四进程（宿主机 systemd） | `alloy-config.alloy` | `/tmp/grape-{mgmt,event,worker,insight}.log` + `/var/log/nginx/*.log`（`local.file_match` + `loki.source.file`） | `job`/`host`；断流告警依赖部署侧注入的 `env`/`service_name` |
+| cluster | 同四进程（端口整体 +1） | 同上 | 同上 |
+
+- compose 拓扑的 alloy 服务在 `docker-compose.yml` 内（挂 docker socket 与
+  `/var/lib/docker/containers` 均 `:ro`）。`GRAPE_ENV`/`GRAPE_JOB`/`GRAPE_LOKI_URL`
+  经栈级 `../.env` 注入（与四个应用服务同一 `env_file` 口径；beta 网段默认
+  `http://172.16.12.78:3100/loki/api/v1/push`，在 alloy 配置内 coalesce 回落）——
+  prod 网段等覆盖值写在栈级 `../.env`，不要写 compose 文件旁的 `deploy/.env`：
+  后者只参与 compose 插值，alloy 的覆盖路径是前者。
+- 两份 alloy 配置互不通用：compose 版不要挂到宿主机、宿主机版不要挂进容器栈。
+- json-file 轮转（`max-size 50m × 3`）对 socket 直读无影响（Docker API 跟随容器生命周期），
+  采集延迟为秒级。
+
+### curl 自检（部署后必须逐条跑，非 0 流才算过）
+
+```bash
+LOKI=http://172.16.12.78:3100   # 按环境替换；beta 网段即此默认
+
+# 1) 应用日志最近 1h 每服务新增行数——四个 service_name 均应为正数
+curl -sG "$LOKI/loki/api/v1/query" --data-urlencode \
+  'query=sum by (env, service_name)(count_over_time({env="beta", service_name=~"grape-(mgmt|event|worker|insight)"}[1h]))' \
+  | python3 -m json.tool
+
+# 2) 逐服务确认流存在（应看到 stream 非空）
+curl -sG "$LOKI/loki/api/v1/query_range" --data-urlencode \
+  'query={env="beta", service_name="grape-mgmt"}' \
+  --data-urlencode "since=1h" | python3 -m json.tool
+
+# 3) 网关流（对照组，beta 一直有流）
+curl -sG "$LOKI/loki/api/v1/query" --data-urlencode \
+  'query=sum(count_over_time({env="beta", service_name="nginx-gateway"}[1h]))' \
+  | python3 -m json.tool
+```
+
+判读：第 1 条结果 `result` 为空数组或某 `service_name` 缺行 = 该组合断流，先查
+`docker logs grape-alloy` 与 compose 环境变量，再按下方告警口径处置。
+
+### 断流告警（触发/恢复验证）
+
+`deploy/grafana/alerts/alerts-grape-logstream.json`：Grafana 统一告警（Loki 数据源，
+经 `import-dashboards.sh` 幂等导入），表达式为 beta/prod × 四服务的
+`absent_over_time({env=…, service_name=…}[10m])` 并集：
+
+- 连续 10 分钟无新增行 → 触发 `P2`，告警实例自带 `(env, service_name)`；
+- 全部正常流动 → 查询无序列 → `noDataState=OK`（无数据 ≠ 断流，两者显式区分）；
+- 查询失败（Loki 不可达等）→ `execErrState=Alerting`，不允许静默成 OK；
+- `for: 2m` 抑抖动，实际检测时延约 12 分钟。
+
+前置条件与覆盖范围：
+
+- **prod 标签注入是前置条件**：beta/prod 组合中的 `env`/`service_name` 标签由采集侧
+  （compose：alloy 容器；四进程：部署侧）注入，本仓只钉死 beta。prod 上线前必须先确认
+  prod 标签已在流上——注入缺失时 `absent_over_time({env="prod", …})` 恒为 1，四条 prod
+  组合会**永久误报**（把「没有 prod 流」当成断流）。自检命令把 `env="beta"` 换成
+  `env="prod"` 逐条跑过再开告警。
+- **网关不纳入断流告警**（有意取舍）：`nginx-gateway` 已有独立的入口 5xx /
+  `nginx_upstream_502_total` 等指标告警覆盖健康面，日志断流只盯四个应用服务。
+
+验证步骤：
+
+```bash
+# 1) 导入/核对规则（--check 只查不写）
+bash deploy/grafana/import-dashboards.sh --check
+
+# 2) 触发：停采某服务（compose 拓扑：docker stop grape-alloy 或改错 GRAPE_LOKI_URL；
+#    四进程：mv /tmp/grape-mgmt.log && touch /tmp/grape-mgmt.log）
+#    预期 ~12 分钟后「应用日志断流」对 (env, service_name) 触发
+
+# 3) 恢复：恢复采集路径，规则自动转 OK（无需手工 ack）
+```
+
+新增环境/服务名时须同步扩展 absent_over_time 组合，否则断流检测不覆盖新组合。
+
 
 ## 网关发布窗口优雅摘流（Issue #3847）
 
@@ -354,6 +584,80 @@ promtool check rules deploy/alerts.yml
 > 注意：生产 502 记录落在 `127.0.0.1:8081/8083`，而仓库模板为 `38081/38083`。
 > 下发前请先 `nginx -T` 确认生产实际加载的配置与端口映射；若生产另有旁路配置，
 > 需同时完成「生产配置与仓库模板对齐」，避免改到未被加载的文件。
+
+## 网关 OTLP TRACE 导出治理（Issue #6709）
+
+现象：nginx-gateway 的 OTel exporter 直连远端 collector，网络闪断时成对刷 ERROR
+（约 38 次/小时，详见 `{job="nginx-error"}`）：
+
+```text
+[OTLP TRACE HTTP Exporter] ERROR: Export N trace span(s) error: 1
+[OTLP HTTP Client] Session state: request send failed.necessary data rewind wasn't possible
+[OTLP HTTP Client] Session state: request send failed.Recv failure: Connection reset by peer
+```
+
+根因是「请求体已发送、连接被重置后 HTTP client 无法 rewind」，网关侧重试不可能成功；
+span 被丢弃 → Tempo 入口链路断链，且除 ERROR 日志外没有任何指标/告警。
+
+### 落点
+
+| 文件 | 作用 |
+|---|---|
+| `deploy/nginx-grape-otel.conf` | exporter 改指本机 Alloy（`127.0.0.1:4318`），短间隔 5s、小批量 256/2，只做轻量重试 |
+| `deploy/alloy-config.alloy` | `loki.process "nginx_otlp_errors"` 从 error.log 派生失败/丢弃 span 指标；Alloy 统一批处理、重试、有界队列转 Tempo |
+| `deploy/alerts.yml` | `GrapeNginxGatewayOtlp*` 三条规则（失败/丢弃/collector 不可达） |
+| `deploy/loki-rules.yml` | 三类原因各自的日志告警（Loki ruler） |
+| `deploy/grafana/dashboards/grape-nginx-otlp.json` | 失败速率、丢弃 span、错误日志看板 |
+| `deploy/install-nginx-grape-gateway.sh` | 幂等下发 `nginx-grape-otel.conf`，`nginx -t` 失败随其它片段一起回滚 |
+
+> ⚠️ Compose 用的 `nginx:1.27-alpine` 未内置 `ngx_otel_module`，因此该片段不挂进
+> compose 容器；容器化拓扑若需要网关 trace，需构建带模块的镜像后自行挂载该 conf。
+
+### 下发与验证
+
+前置：nginx 构建已加载 `ngx_otel_module`。脚本会自动探测
+（`nginx -V` / 主配置 `load_module ...otel`）；未检测到则跳过该片段，避免未知指令让
+`nginx -t` 失败。可用 `NGINX_OTEL_MODULE=1` 强制下发、`=0` 跳过。
+
+```bash
+# 1) 预演 / 下发（含 upstream、shutdown、otel 四个片段；失败自动回滚）
+sudo bash deploy/install-nginx-grape-gateway.sh --dry-run
+sudo bash deploy/install-nginx-grape-gateway.sh
+
+# 2) 确认 exporter 已指向本机 Alloy
+nginx -T | grep -E 'otel_(exporter|trace|service_name)|4318'
+ss -ltnp | grep -E ':4317|:4318'          # Alloy OTLP receiver
+
+# 3) 指标已创建（Alloy 自身 /metrics 由 alloy_self 抓取）
+curl -s http://127.0.0.1:12345/metrics \
+  | grep -E 'nginx_gateway_otlp_(export_errors_total|dropped_spans_total)'
+
+# 4) Prometheus / Loki 规则语法
+promtool check rules deploy/alerts.yml
+# LogQL 无 promtool，可在 Grafana Explore 手工跑 expr 验证
+
+# 5) 验收：连续 1h 无导出错误（应为 0）
+#    Loki: sum(count_over_time({job="nginx-error"} |~ "OTLP.*(ERROR|request send failed)" [1h]))
+```
+
+### 三类失败判定（reason 固定枚举，禁止高基数 label）
+
+| reason | 日志特征 | 处置 |
+|---|---|---|
+| `connection_reset` | `Recv failure: Connection reset by peer` | 已建连后被对端 RST；确认链路/keepalive，优先由本机 Alloy 承接 |
+| `body_not_replayable` | `necessary data rewind wasn't possible` | 请求体不可重放，网关侧重试无意义；改本机 Alloy 短批量 + 重试下沉 |
+| `collector_unreachable` | `Connection refused` / `Could not connect` / `timed out` | Alloy/Tempo 不可达；检查 :4318 在听、Alloy→Tempo :4317 网络 |
+
+### 降级与恢复
+
+- **降级（上游 Tempo 短期不可用）**：网关只向本机 Alloy 发送（小 body、短间隔），
+  Alloy 用有界内存队列按退避重试；队列满时丢弃最旧批次并计入
+  `nginx_gateway_otlp_dropped_spans_total`，网关侧不再逐条刷 ERROR。
+- **恢复判定**：连续 1 小时 `{job="nginx-error"} |~ "OTLP.*(ERROR|request send failed)"`
+  计数为 0，且 `nginx_gateway_otlp_dropped_spans_total` 增量回落到 0；此时 Tempo 中
+  `service.name=grape-nginx-gateway` 的入口 span 恢复可见、日志 `trace_id` 可跳转。
+- **回滚**：`nginx-grape-otel.conf` 由安装脚本与其它片段一并备份；`nginx -t` 失败会自动
+  恢复旧文件并删除本次新拷入的片段。手工回滚删除该文件后 `nginx -t && nginx -s reload`。
 
 ## 鉴权失败预算与 XFF 覆盖式部署次序（Issue #4347）
 
@@ -465,3 +769,38 @@ sum by (path) (count_over_time({job="nginx-access", status="429"}[5m]))
 20 次/60s 封 1h）与 `grape-gateway-ratelimit`（读 `access.log`，200 次/60s 封 10min），
 `ignoreip` 放行回环与内网段（worker/主控经内网访问网关，误封会断派发链路）。
 完整步骤见 `deploy/fail2ban/README.md`。
+
+## 前端 RUM（Faro）上报链路：启用 / 禁用（Issue #6619）
+
+前端 SDK 上报同源 `/faro/collect`（旧产物 `/api/faro/collect`），由页面进程反代到
+Grafana Alloy 的 `faro.receiver`。唯一开关是环境变量 `GRAPE_FARO_UPSTREAM`，
+**默认留空 = 未启用**，前端不初始化 SDK、服务端也不回 5xx。
+
+| 期望状态 | 操作 | 页面/网关表现 |
+|---|---|---|
+| 未启用（默认） | `GRAPE_FARO_UPSTREAM` 留空，重启页面进程 | shell HTML 不含 faro 脚本，`__FEATURES__.rum=false` / `__FARO_ENABLED__=false`；`POST /faro/collect` → 204 + `X-Grape-Faro: disabled` + `Retry-After`（缓存旧页面的客户端同样不会打出 5xx） |
+| 启用 | `GRAPE_FARO_UPSTREAM=http://127.0.0.1:12347/collect`（Alloy faro.receiver 地址），重启页面进程 | 脚本回注、上报生效；上游 5xx / 不可达 → 204 + `X-Grape-Faro: degraded` + `X-Grape-Faro-Reason: upstream_unavailable` + `Retry-After` |
+
+可选：`GRAPE_FARO_MAX_BODY`（单次上报体上限，默认 262144）、
+`GRAPE_FARO_STRICT_ORIGIN`（同源校验，默认开；本地调试可置 0）。
+详见 `.env.example` 的同名段落。
+
+### beta 启用步骤
+
+1. 确认 Alloy 侧已有 `faro.receiver`（未配置时先补，端口与 `GRAPE_FARO_UPSTREAM` 对齐）。
+2. 在 beta 的 env 文件写入 `GRAPE_FARO_UPSTREAM`，重启页面进程（A 进程 / 单进程）。
+3. 验证启用：`curl -i -X POST https://<beta-host>/faro/collect -H 'content-type: application/json' -d '{"events":[]}'`
+   → `204`，无 `X-Grape-Faro` 或值为 `degraded`；浏览器 devtools 里 `/faro/collect` 有数据入站。
+4. 验证禁用：注释掉该变量并重启 → 同上请求回 `204` + `X-Grape-Faro: disabled`，
+   shell HTML 中 `grep -c 'faro-web-sdk.iife.js'` 为 0。
+
+### 降噪与观测
+
+- 未启用是配置状态而非事故：请求全程 204，网关 access log 不会出现 5xx，错误率与告警不受影响。
+- 启用后的失败仍可定位，日志按 reason 检索（`upstream_unavailable` 为 warning 级）：
+  ```logql
+  {job="grape"} |= "faro collect" |~ "reason=upstream_unavailable"
+  ```
+  `faro_disabled` 仅在未启用时以 debug 级输出，不纳入上面的失败检索。
+- 启用后上游持续 5xx 属真故障，但按 best-effort 降级为 204，不会污染业务 5xx 率——
+  排查请走上面的日志，而不是网关状态码分布。

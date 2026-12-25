@@ -1,5 +1,6 @@
 """RepoPlatform（代码托管平台）：GET 集合/单条；写只走 enabled 子资源。"""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import json
 
@@ -157,6 +158,7 @@ def _provider_impact(provider: str) -> dict:
 
 @router.put("/{provider}/enabled",
             summary="平台开关（DB 权威，配置文件不覆盖）：关=用户面不提供该平台")
+@audited
 def set_enabled(provider: str, body: EnabledBody, confirm: int = 0,
                 admin: dict = Depends(require_admin)):
     """关闭平台前必须过影响面预检（`confirm=1` 才真关）。
@@ -216,6 +218,7 @@ def username_mismatch_blocks_save(provider: str) -> bool:
 
 
 @router.put("/{provider}/bot", summary="平台 bot（一平台一个）：写账号名/轮换 token（加密入库）")
+@audited
 def set_platform_bot(provider: str, body: BotBody, admin: dict = Depends(require_admin)):
     """写平台行上的 bot（D110）。
 
@@ -351,6 +354,7 @@ def set_platform_bot(provider: str, body: BotBody, admin: dict = Depends(require
 
 
 @router.delete("/{provider}/bot", summary="清除平台 bot token（账号名保留）")
+@audited
 def clear_platform_bot(provider: str, admin: dict = Depends(require_admin)):
     """只清 `bot_token_enc`（平台回落到"无全局 bot"），`bot_username` 保留用于身份展示/名单。"""
     from src.kernel.persistence.repositories_platform_object import RepoPlatformRepo

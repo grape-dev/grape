@@ -27,7 +27,7 @@ def _prompt():
 
 def test_prompt_has_no_gate_section():
     prompt = _prompt()
-    assert "## 被审 PR head（一致性锚点）" in prompt
+    assert "## Reviewed PR head (consistency anchor)" in prompt
     assert "## PR 审查门禁" not in prompt
     assert "gate_source:" not in prompt
     assert "在该 head 上复跑" not in prompt

@@ -43,7 +43,7 @@ def _clean():
 
 def _mk_event(*, agent_type="qa", status="running", scene_id="") -> int:
     """创建一条 events 行，返回 seq。"""
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=_REPO, event_type="a2a_event",
         title="issue368-test", issue_id="#0", source="a2a",
@@ -138,7 +138,7 @@ class TestFailEventUnit:
         """_fail_event 内部 update_event_complete 抛错时不外抛（派发主流程不污染）。"""
         from src.domains.runtime.pipeline.event_pipeline import _fail_event
         seq = _mk_event(status="running")
-        with patch("src.api.event_store.update_event_complete",
+        with patch("src.domains.runtime.event_store.update_event_complete",
                    side_effect=RuntimeError("模拟 DB 异常")):
             # 不得抛异常出去
             _fail_event(seq, "应被吞掉的异常")

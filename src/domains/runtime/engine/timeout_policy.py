@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -20,6 +21,10 @@ MIN_HEARTBEAT_INTERVAL_SECONDS = 10.0
 MAX_HEARTBEAT_INTERVAL_SECONDS = 120.0
 #: 无进展 stale 阈值 = N × 心跳周期（默认 3× = 90s）。
 STALE_HEARTBEAT_MULTIPLIER = 3.0
+#: 在途工具/推理的单次静默豁免倍数（相对 silent_window）。
+#: 与 liveness 的 reasoning 豁免（3× 进度阈值）同族：给单个长工具/长推理留出
+#: 完成窗口，又保证豁免本身有界、可判死。
+PROGRESS_INFLIGHT_FACTOR = 3.0
 
 #: 分档倍率表（静默窗口 / 任务超时同倍率）。
 TIER_MULTIPLIERS: Dict[str, float] = {
@@ -61,6 +66,169 @@ DEFAULT_TOTAL_BUDGET_CAP_MULTIPLIER = 4.0
 #: Issue #5471：进度轮询间隔上限（秒）——分段等待期间检查 progress_snapshot/心跳的粒度。
 DEFAULT_PROGRESS_POLL_INTERVAL_SECONDS = 30.0
 
+QA_ACTION_REVIEW = "review"
+QA_ACTION_READBACK = "readback"
+QA_ACTION_COMMENT = "comment"
+QA_ACTIONS = frozenset({QA_ACTION_REVIEW, QA_ACTION_READBACK, QA_ACTION_COMMENT})
+QA_ACTION_TIERS: Dict[str, str] = {
+    QA_ACTION_REVIEW: "long",
+    QA_ACTION_READBACK: "long",
+    QA_ACTION_COMMENT: "standard",
+}
+_ENV_QA_NODE_ACTION = "RUNTIME_QA_NODE_ACTION"
+_ENV_QA_ACTION = "RUNTIME_QA_ACTION"
+
+_QA_REVIEW_EVENTS = frozenset({
+    "pull_request_opened", "pull_request_updated", "pull_request_review",
+    "pull_request_merged", "pull_request_synchronize",
+})
+_QA_COMMENT_EVENTS = frozenset({"issue_comment", "note_hook_pr"})
+
+
+def normalize_qa_action(value: Any) -> str:
+    v = str(value or "").strip().lower().replace("-", "_")
+    aliases = {
+        "pr_review": QA_ACTION_REVIEW,
+        "pr": QA_ACTION_REVIEW,
+        "read_back": QA_ACTION_READBACK,
+        "comment_reply": QA_ACTION_COMMENT,
+    }
+    v = aliases.get(v, v)
+    return v if v in QA_ACTIONS else ""
+
+
+def classify_qa_action(event_type: Any = "", payload: Any = None,
+                       explicit: Any = "") -> str:
+    act = normalize_qa_action(explicit)
+    if act:
+        return act
+    data = payload if isinstance(payload, dict) else {}
+    act = normalize_qa_action(data.get("qa_action") or data.get("node_action"))
+    if act:
+        return act
+    evt = str(event_type or "").strip().lower()
+    if evt in _QA_REVIEW_EVENTS:
+        return QA_ACTION_REVIEW
+    if evt in _QA_COMMENT_EVENTS:
+        return QA_ACTION_COMMENT
+    if evt in ("a2a_event", "cross_scene_handoff"):
+        ctx = str(data.get("context") or data.get("summary") or "").lower()
+        if any(k in ctx for k in ("审查", "复审", "review")):
+            return QA_ACTION_REVIEW
+        if any(k in ctx for k in ("评论", "回复", "comment")):
+            return QA_ACTION_COMMENT
+        if data.get("pr_number"):
+            return QA_ACTION_REVIEW
+        return QA_ACTION_READBACK
+    if evt:
+        return QA_ACTION_READBACK
+    return ""
+
+
+def qa_action_tier(task: Optional[Dict[str, Any]] = None,
+                   task_env: Optional[Dict[str, str]] = None) -> str:
+    if not isinstance(task, dict):
+        return ""
+    agent = str(task.get("agent_type") or "").strip().lower()
+    skill = str(task.get("skill") or "").strip().lower()
+    if agent != "qa" and not (skill == "qa" or skill.startswith("qa-")):
+        return ""
+    tenv = task_env if task_env is not None else _task_env(task)
+    for key in (_ENV_QA_NODE_ACTION, _ENV_QA_ACTION):
+        act = normalize_qa_action(tenv.get(key))
+        if act:
+            return act
+    act = normalize_qa_action(task.get("qa_action") or task.get("node_action"))
+    if act:
+        return act
+    return classify_qa_action(task.get("event_type"), task)
+
+
+TIMEOUT_SNAPSHOT_KEYS = (
+    "last_effective_progress_at", "completed_nodes",
+    "renewal_count", "renewal_cap", "renewed_task_timeout",
+)
+TIMEOUT_SNAPSHOT_NUMERIC_KEYS = (
+    "renewal_count", "renewal_cap", "renewed_task_timeout",
+)
+
+
+def tier_max_task_timeout() -> float:
+    return float(DEFAULT_TASK_TIMEOUT_SECONDS) * max(TIER_MULTIPLIERS.values())
+
+
+def resolve_renewal(policy: Optional[Dict[str, Any]],
+                    last_progress_elapsed: Any = None) -> Dict[str, Any]:
+    p = policy if isinstance(policy, dict) else {}
+    try:
+        base = float(p.get("task_timeout") or DEFAULT_TASK_TIMEOUT_SECONDS)
+    except (TypeError, ValueError):
+        base = DEFAULT_TASK_TIMEOUT_SECONDS
+    try:
+        step = float(p.get("silent_window") or DEFAULT_SILENT_WINDOW_SECONDS)
+    except (TypeError, ValueError):
+        step = DEFAULT_SILENT_WINDOW_SECONDS
+    if step <= 0:
+        step = DEFAULT_SILENT_WINDOW_SECONDS
+    try:
+        cap = float(p.get("renewal_cap") or tier_max_task_timeout())
+    except (TypeError, ValueError):
+        cap = tier_max_task_timeout()
+    cap = max(cap, base)
+    try:
+        last = None if last_progress_elapsed is None else float(last_progress_elapsed)
+    except (TypeError, ValueError):
+        last = None
+    deadline = base
+    if last is not None and last >= 0:
+        deadline = min(cap, max(base, last + step))
+    count = 0 if deadline <= base else max(1, int(math.ceil((deadline - base) / step)))
+    return {
+        "renewal_count": count,
+        "renewal_cap": cap,
+        "renewed_task_timeout": deadline,
+    }
+
+# ── Issue #6705：终态根因枚举 ──────────────────────────────────────────────
+#: 收口诊断与事件 failure_info 共用一份口径，供事件视图区分「超时」「心跳存活但无
+#: 有效进展」「引擎死亡」「worker 死亡」。与 #6696 的 termination_source 衔接：
+#: 本单先覆盖调度侧可判定的两类，另外两类由显式证据写入，读侧按值原样透传。
+ROOT_CAUSE_TIMEOUT = "timeout"
+ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE = "no_progress_heartbeat_alive"
+ROOT_CAUSE_ENGINE_DEATH = "engine_death"
+ROOT_CAUSE_WORKER_DEATH = "worker_death"
+
+ROOT_CAUSES = frozenset({
+    ROOT_CAUSE_TIMEOUT,
+    ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE,
+    ROOT_CAUSE_ENGINE_DEATH,
+    ROOT_CAUSE_WORKER_DEATH,
+})
+
+
+def normalize_root_cause(value: Any) -> str:
+    """把诊断/归因里的 root_cause 收敛到枚举值；未知值返回空串（不污染读侧）。"""
+    v = str(value or "").strip().lower()
+    return v if v in ROOT_CAUSES else ""
+
+
+def root_cause_for_no_progress(*, heartbeat_alive: bool,
+                               runtime_heartbeat_age: Optional[float] = None,
+                               heartbeat_window: Optional[float] = None) -> str:
+    """无进展收口的根因：心跳存活证明执行流仍在，否则按运行时心跳证据拆 death 两类。
+
+    只有拿到 runtime 心跳且已过期才断言 worker_death（#5432：无证据不断言）；
+    心跳证据不可用时按执行流停止归 engine_death。
+    """
+    if heartbeat_alive:
+        return ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE
+    if runtime_heartbeat_age is None:
+        return ROOT_CAUSE_ENGINE_DEATH
+    _win = _positive_float(heartbeat_window) or DEFAULT_SILENT_WINDOW_SECONDS
+    if float(runtime_heartbeat_age) >= float(_win):
+        return ROOT_CAUSE_WORKER_DEATH
+    return ROOT_CAUSE_ENGINE_DEATH
+
 #: 单一来源的两个视图：skill 名命中 / 自定义 skill 未命中时的 agent_type 兜底。
 #: 用只读视图暴露，防止外部 import 后就地改写导致两张语义同时漂移（QA I-2）。
 SKILL_TIERS: Mapping[str, str] = MappingProxyType(_NAME_TIER_DEFAULTS)
@@ -78,6 +246,10 @@ _ENV_TASK_TIMEOUT = "RUNTIME_TASK_TIMEOUT"
 _ENV_HEARTBEAT_INTERVAL = "RUNTIME_HEARTBEAT_INTERVAL"
 _ENV_TIER = "RUNTIME_TIMEOUT_TIER"
 _ENV_STALE_WINDOW = "RUNTIME_STALE_WINDOW"
+#: 无输出静默续期额度上限（任务级 env 最高优先，旧短名兼容）。
+#: 与 AGENT_SILENT_WINDOW 同源解析，避免任务级续期额度被进程级默认旁路。
+_ENV_EXTEND_CAP = "AGENT_SILENT_EXTEND_CAP"
+_ENV_EXTEND_LIMIT = "AGENT_SILENT_LIMIT"
 #: Issue #5471：外层看门狗总预算 / 进度轮询间隔（任务级 env 最高优先）。
 #: 总预算同时接受 Spec §四 的 ``RUNTIME_TASK_TOTAL_BUDGET``（规范名）与历史短名
 #: ``RUNTIME_TOTAL_BUDGET``。任务级 env 中任一键命中即优先于进程级 env。
@@ -173,6 +345,10 @@ def resolve_tier(task: Optional[Dict[str, Any]] = None,
     if v:
         return v, "task-env"
 
+    _qa_action = qa_action_tier(task, tenv)
+    if _qa_action:
+        return QA_ACTION_TIERS[_qa_action], f"qa-action:{_qa_action}"
+
     skill = str((task or {}).get("skill") or "").strip().lower()
     tier_key = match_skill_tier(skill)
     if tier_key:
@@ -259,6 +435,22 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
         silent = DEFAULT_SILENT_WINDOW_SECONDS * TIER_MULTIPLIERS[tier]
         silent_src = f"tier:{tier}"
 
+    # 静默续期额度上限：与 silent_window 同源（任务 env > 进程 env > 档位派生）。
+    # 档位派生取基准静默窗口 × 档位倍率，让续期额度随分档放大；执行器再按
+    # max_exec_seconds 收口，避免派生值超过单次执行预算。
+    extend_cap = _positive_float(tenv.get(_ENV_EXTEND_CAP))
+    extend_cap_src = "task-env"
+    if extend_cap is None:
+        extend_cap = _positive_float(tenv.get(_ENV_EXTEND_LIMIT))
+    if extend_cap is None:
+        extend_cap = _positive_float(proc_env.get(_ENV_EXTEND_CAP))
+        extend_cap_src = "env"
+        if extend_cap is None:
+            extend_cap = _positive_float(proc_env.get(_ENV_EXTEND_LIMIT))
+    if extend_cap is None:
+        extend_cap = DEFAULT_SILENT_WINDOW_SECONDS * TIER_MULTIPLIERS[tier]
+        extend_cap_src = f"tier:{tier}"
+
     # 任务超时（单一来源）：任务 env > per-skill/per-repo/agent_defaults 显式配置
     # > 调用方已解析结果 > 进程 env > 基准 × 档位。
     # 说明：代码内写死的 agent 默认（``AGENT_TIMEOUT_DEFAULTS``，如 coding=7200）
@@ -325,8 +517,10 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
     if total_budget is None:
         # Spec §四：max 档硬顶 4× 基准，派生总预算不得突破该上限。
         total_budget_cap = DEFAULT_TASK_TIMEOUT_SECONDS * DEFAULT_TOTAL_BUDGET_CAP_MULTIPLIER
-        total_budget = min(float(task_timeout) * DEFAULT_TOTAL_BUDGET_MULTIPLIER,
-                           total_budget_cap)
+        total_budget = min(
+            max(float(task_timeout) * DEFAULT_TOTAL_BUDGET_MULTIPLIER,
+                max(float(task_timeout), tier_max_task_timeout())),
+            total_budget_cap)
         total_budget_src = "derived"
     # 总预算不得低于基础预算（显式配置过小时回退到基础值，避免配置把长任务瞬间判死）。
     if total_budget < float(task_timeout):
@@ -347,8 +541,11 @@ def resolve_policy(task: Optional[Dict[str, Any]] = None,
         "tier_source": tier_src,
         "silent_window": float(silent),
         "silent_window_source": silent_src,
+        "extend_cap": float(extend_cap),
+        "extend_cap_source": extend_cap_src,
         "task_timeout": float(task_timeout),
         "task_timeout_source": tt_src,
+        "renewal_cap": max(float(task_timeout), tier_max_task_timeout()),
         "heartbeat_interval": float(heartbeat),
         "stale_window": float(stale),
         "stale_window_source": stale_src,
@@ -375,9 +572,13 @@ def apply_policy_env(env: Dict[str, str],
         silent = int(round(p["silent_window"]))
         env.setdefault("RUNTIME_TIMEOUT_TIER", str(p["tier"]))
         env.setdefault("AGENT_SILENT_WINDOW", str(silent))
+        env.setdefault(_ENV_EXTEND_CAP, str(int(round(p["extend_cap"]))))
         env.setdefault("HERMES_SILENT_TIMEOUT", str(silent))
         env.setdefault("RUNTIME_TOOL_SILENT_TIMEOUT", str(silent))
         env.setdefault("RUNTIME_TASK_TIMEOUT", str(int(round(p["task_timeout"]))))
+        # Issue #6705：外层预算同步注入——worker 环内检查与服务端超时巡检同源，
+        # 避免环内先于/晚于外部执法产生口径分叉。
+        env.setdefault(_ENV_TOTAL_BUDGET_TASK, str(int(round(p["total_budget"]))))
         env.setdefault("RUNTIME_HEARTBEAT_INTERVAL",
                        str(int(round(p["heartbeat_interval"]))))
         env.setdefault("RUNTIME_STALE_WINDOW", str(int(round(p["stale_window"]))))
@@ -392,11 +593,31 @@ def heartbeat_enforce_after(env: Optional[Dict[str, str]] = None) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def progress_inflight_threshold(silent_window: float, extend_cap: float) -> float:
+    """单个在途工具/推理允许无 stdout 的时长阈值。
+
+    判死分支只在跨过一个 ``silent_window`` 后才复核，且进程存活续期把实际判死点
+    推到约 2×silent_window；阈值若不显著大于该点，在 cap 耗尽处 tool/reasoning
+    age 恒超阈值，双阈值判据结构性不可达（#6791 复审）。取
+    ``max(3×window, window + 2×cap)``：随 extend_cap 放大，且至少 3 个窗口，
+    保证默认档与任务级 cap（含 cap < window）下都可达。
+    """
+    win = _positive_float(silent_window) or DEFAULT_SILENT_WINDOW_SECONDS
+    cap = _positive_float(extend_cap)
+    base = float(win) * PROGRESS_INFLIGHT_FACTOR
+    if cap is None:
+        return base
+    return max(base, float(win) + 2.0 * float(cap))
+
+
 def silence_verdict(*, silent_elapsed: float, silent_window: float,
                     last_heartbeat_age: Optional[float] = None,
                     heartbeat_interval: Optional[float] = None,
                     process_alive: bool = False,
-                    extension_exhausted: bool = False) -> Dict[str, Any]:
+                    extension_exhausted: bool = False,
+                    last_tool_call_age: Optional[float] = None,
+                    last_reasoning_age: Optional[float] = None,
+                    progress_threshold: Optional[float] = None) -> Dict[str, Any]:
     try:
         win = float(silent_window)
     except (TypeError, ValueError):
@@ -415,7 +636,22 @@ def silence_verdict(*, silent_elapsed: float, silent_window: float,
     heartbeat_active = hb_age is not None and float(hb_age) <= hb * 1.5
     stdout_active = elapsed <= win
     liveness_active = bool(process_alive or heartbeat_active)
-    if extension_exhausted:
+    # 工具调用 / 推理事件是「进程存活但无 stdout」之外的真实推进信号：
+    # 二者只要有一个在阈值内，就证明执行流仍在工作，续期额度耗尽也不得判死。
+    # 缺失（旧引擎不上报该事件）时回落 process_alive + heartbeat 判据，不引入新误杀。
+    # 阈值由调用方按 ``progress_inflight_threshold`` 给出：它必须大于进程存活续期
+    # 的实际判死点，否则判死分支进入时 age 恒超阈值，progress_active 恒 False。
+    progress_active = False
+    if last_tool_call_age is not None or last_reasoning_age is not None:
+        thr = _positive_float(progress_threshold) or win
+        _tool = (float(last_tool_call_age) if last_tool_call_age is not None
+                 else float("inf"))
+        _reason = (float(last_reasoning_age) if last_reasoning_age is not None
+                   else float("inf"))
+        progress_active = _tool <= thr or _reason <= thr
+    if progress_active:
+        liveness_active = True
+    if extension_exhausted and not progress_active:
         # 进程/心跳只能有界续期：额度耗尽后不再算活跃（防无限续命）。
         liveness_active = False
     active = bool(stdout_active or liveness_active)
@@ -435,6 +671,9 @@ def silence_verdict(*, silent_elapsed: float, silent_window: float,
         "heartbeat_age": hb_age,
         "process_alive": bool(process_alive),
         "extension_exhausted": bool(extension_exhausted),
+        "progress_active": bool(progress_active),
+        "last_tool_call_age": last_tool_call_age,
+        "last_reasoning_age": last_reasoning_age,
     }
 
 
@@ -489,7 +728,8 @@ def timeout_task_type(task: Optional[Dict[str, Any]]) -> str:
 def timeout_attribution(task: Optional[Dict[str, Any]] = None,
                         base_task_timeout: Optional[float] = None,
                         cfg: Optional[Dict[str, Any]] = None,
-                        env: Optional[Dict[str, str]] = None) -> str:
+                        env: Optional[Dict[str, str]] = None,
+                        timeout_snapshot: Optional[Dict[str, Any]] = None) -> str:
     try:
         p = resolve_policy(task=task, env=env, cfg=cfg,
                            base_task_timeout=base_task_timeout)
@@ -517,9 +757,16 @@ def timeout_attribution(task: Optional[Dict[str, Any]] = None,
                 _explicit.append(_key)
         _override = (", overridden_by_env=" + ",".join(_explicit)
                      if _explicit else "")
+        _renewal = ""
+        if isinstance(timeout_snapshot, dict):
+            if timeout_snapshot.get("renewal_count") is not None:
+                _renewal += f", renewal_count={timeout_snapshot.get('renewal_count')}"
+            _lep = timeout_snapshot.get("last_effective_progress_at")
+            if _lep:
+                _renewal += f", last_effective_progress_at={_lep}"
         return (f", tier={p['tier']}, "
                 f"silent_window={int(round(p['silent_window']))}s{_override}, "
-                f"task_type={timeout_task_type(task)}")
+                f"task_type={timeout_task_type(task)}{_renewal}")
     except Exception:
         return f", task_type={timeout_task_type(task)}"
 
@@ -532,11 +779,12 @@ def build_timeout_failure_message(task: Optional[Dict[str, Any]],
                                   cfg: Optional[Dict[str, Any]] = None,
                                   env: Optional[Dict[str, str]] = None,
                                   phase: str = "timeout",
-                                  timeout_reason: str = "") -> str:
+                                  timeout_reason: str = "",
+                                  timeout_snapshot: Optional[Dict[str, Any]] = None) -> str:
     msg = f"task timed out after {task_timeout}s"
     if attempts > 1:
         msg += f" (attempts: {attempts}, retries: {retries})"
-    msg += f" (timeout attribution{timeout_attribution(task, base_task_timeout=task_timeout, cfg=cfg, env=env)})"
+    msg += (f" (timeout attribution{timeout_attribution(task, base_task_timeout=task_timeout, cfg=cfg, env=env, timeout_snapshot=timeout_snapshot)})")
     if phase:
         msg += f", phase={phase}"
     if timeout_reason:

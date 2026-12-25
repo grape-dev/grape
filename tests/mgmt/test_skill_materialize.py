@@ -360,7 +360,9 @@ def test_write_skill_fallback_creates_file(skills_root):
                                     "obs url expired", stage="obs_url")
     content = _read_fallback(skills_root)
     assert "demo-skill" in content
-    assert "grape skills detail --skill demo-skill" in content
+    # 恢复命令按名检索拿 id，再按 id 取内容（`--skill` 是 `--skill_id` 别名，传名字 404）
+    assert "grape skills search --q demo-skill" in content
+    assert "grape skills detail --skill_id" in content
     assert "obs url expired" in content
     assert "obs_url" in content
     # 首行声明非 SKILL.md，防误读
@@ -405,7 +407,9 @@ def test_direct_materialize_degraded_writes_fallback(skills_root, tmp_path, monk
     # direct 端 ws/.skills/ 下出现 FALLBACK.md，含技能名与权威取回指引
     content = _read_fallback(str(tmp_path / ".skills"))
     assert "demo-skill" in content
-    assert "grape skills detail --skill demo-skill" in content
+    # 恢复命令按名检索拿 id，再按 id 取内容（`--skill` 是 `--skill_id` 别名，传名字 404）
+    assert "grape skills search --q demo-skill" in content
+    assert "grape skills detail --skill_id" in content
 
 
 def test_direct_materialize_ok_no_fallback(skills_root, tmp_path, monkeypatch):
@@ -446,7 +450,9 @@ def test_worker_obs_fail_and_files_empty_writes_fallback(tmp_path, monkeypatch):
     out = ra._materialize_worker_skill(task, env, prompt, skill_dir)
     content = _read_fallback(skill_dir)
     assert "demo-skill" in content
-    assert "grape skills detail --skill demo-skill" in content
+    # 恢复命令按名检索拿 id，再按 id 取内容（`--skill` 是 `--skill_id` 别名，传名字 404）
+    assert "grape skills search --q demo-skill" in content
+    assert "grape skills detail --skill_id" in content
     # 不再静默空注入 DEVOPS_SKILLS_DIR
     assert "DEVOPS_SKILLS_DIR" not in env
     # prompt 降级说明与 FALLBACK.md 取回口径一致（均为 grape skills detail）
@@ -468,7 +474,9 @@ def test_worker_zip_without_skill_md_writes_fallback(tmp_path, monkeypatch):
     ra._materialize_worker_skill(task, env, prompt, skill_dir)
     content = _read_fallback(skill_dir)
     assert "demo-skill" in content
-    assert "grape skills detail --skill demo-skill" in content
+    # 恢复命令按名检索拿 id，再按 id 取内容（`--skill` 是 `--skill_id` 别名，传名字 404）
+    assert "grape skills search --q demo-skill" in content
+    assert "grape skills detail --skill_id" in content
 
 
 def test_worker_success_path_unchanged(tmp_path, monkeypatch):
@@ -489,7 +497,9 @@ def test_worker_exception_branch_writes_fallback(tmp_path):
     ra._materialize_worker_skill(task, env, prompt, skill_dir)
     content = _read_fallback(skill_dir)
     assert "demo-skill" in content
-    assert "grape skills detail --skill demo-skill" in content
+    # 恢复命令按名检索拿 id，再按 id 取内容（`--skill` 是 `--skill_id` 别名，传名字 404）
+    assert "grape skills search --q demo-skill" in content
+    assert "grape skills detail --skill_id" in content
     assert "exception" in content
 
 
@@ -554,3 +564,16 @@ def test_illegal_relative_path_rejected(skills_root, tmp_path, bad):
     assert not os.path.exists(os.path.join(tmp_path, "evil"))
     assert not os.path.exists(os.path.join(skills_root, "evil"))
     assert not [p for p in os.listdir(skills_root) if p.startswith(sm.TMP_PREFIX)]
+
+
+def test_unparseable_skill_files_degrades_without_raising():
+    """坏 skill_files 载荷必须走降级留痕(无载荷语义), 不得抛 NameError/未捕获异常。"""
+    from src.domains.runtime.agents.materializer.skill import SkillMaterializer
+
+    class _FakeMaterializer(SkillMaterializer):
+        def __init__(self):
+            self._log_tag = "[test] "
+
+    mat = _FakeMaterializer()
+    content, refs = mat._split_skill_files("not-a-json{payload")
+    assert content == {} and refs == {}

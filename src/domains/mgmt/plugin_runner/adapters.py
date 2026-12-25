@@ -75,8 +75,9 @@ def _resolve_command(adapter, venv_dir) -> str:
 
 
 def _child_env(inject_env=None, venv_dir=None) -> dict:
-    """cli/mcp-stdio 共用：子进程环境；venv 存在时把插件 venv bin/ 前置到 PATH。"""
-    env = {**os.environ, **(inject_env or {})}
+    """cli/mcp-stdio/script 共用：子进程环境；剥离本地运维标记并处理 venv PATH。"""
+    from src.kernel.security_audit import strip_keyring_local_admin_env
+    env = strip_keyring_local_admin_env({**os.environ, **(inject_env or {})})
     if venv_dir:
         from .venv import venv_bin_dir
         bin_dir = venv_bin_dir(venv_dir)

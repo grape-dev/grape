@@ -268,7 +268,7 @@ class TestRunnerPrPendingMerge:
 
 def _session_headers(agent_type="qa"):
     import uuid
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"prm-{uuid.uuid4().hex}", repo_key=REPO, agent_type=agent_type,
         user_id=(_uid["id"] if _uid else 0))
@@ -421,7 +421,7 @@ class TestAutoFinalizeHook:
         """非末节点 noop → 不扫描 PR、不通知。"""
         _clear_state()
         _seed_finalize_issue(issue_number=43)
-        with patch("src.api.pipeline_config.get_pipeline_config",
+        with patch("src.domains.mgmt.pipeline_config.get_pipeline_config",
                    return_value={"nodes": [{"id": "issue", "next": "vod"}, {"id": "vod", "next": "coding"},
                                            {"id": "coding", "next": "qa"}, {"id": "qa", "next": "sre"},
                                            {"id": "sre", "next": "dn"}]}):

@@ -12,6 +12,7 @@ Single source of truth for the pieces every Grape process needs:
 The legacy single-process entry (``src.api.main``) consumes this module too, so
 single-process and four-process mode share one implementation.
 """
+from src.kernel.audit.decorators import audited
 import os
 import time as _time
 import uuid as _uuid
@@ -29,13 +30,22 @@ from fastapi.routing import APIRoute
 from src.api.version_check import ensure_python_version
 # Issue #4248：全局异常处理器的唯一实现（本模块 build_app 只装配、不再内联一份）
 from src.api.exception_handlers import install_exception_handlers
+from src.api.startup_selfcheck import (
+    readiness_install_fields as _observability_readiness_fields,
+    mark_request_log_installed as _mark_request_log_installed,
+)
 # Issue #3395：前端功能开关单一下发源（shell HTML 注入 window.__FEATURES__）
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
+from src.api.frontend_rum import app_version, apply_rum_env
 # Issue #2784：契约版本号单一来源（健康探针与 /openapi.json 必须是同一个号）
 from src.api.contract_versioning import CONTRACT_VERSION
 from src.kernel.config import log
 from src.kernel.config import (issue_var, path_var, request_id_var, repo_var, seq_var,
                                span_id_var, trace_id_var, user_var)
+
+def _grape_version_script() -> str:
+    """window.GRAPE_VERSION：取值与 data-version 同源，避免遮蔽注入版本。"""
+    return f"window.GRAPE_VERSION={app_version()!r};"
 
 __all__ = [
     "ensure_python_version",
@@ -300,6 +310,21 @@ def _attach_request_log(app: FastAPI) -> None:
         健康探针路径跳过请求日志（但 request_id 仍注入）。"""
         rid = request.headers.get("X-Request-ID") or _uuid.uuid4().hex[:12]
         request.scope["request_id"] = rid
+
+        # Issue #4087：git-repo 畸形路径（空 owner/repo 段）预路由拦截。本中间件是
+        # 唯一生效的 request-log 中间件（入口的 install_request_middleware 幂等 no-op），
+        # 故守卫随日志一起收敛到这里，保持原 #4087 的 400 + INVALID_REPO_FULL_NAME 语义。
+        try:
+            from src.api.middleware import _git_repo_identity_guard as _repo_guard
+            _bad_identity = _repo_guard(path=request.url.path)
+        except Exception:  # noqa: BLE001 - 守卫失败不得挡住正常请求
+            _bad_identity = None
+        if _bad_identity is not None:
+            _log.warning(f"{request.method} {request.url.path} status=400 "
+                         f"[invalid repo identity] request_id={rid}")
+            return JSONResponse(status_code=400, content={"detail": _bad_identity},
+                                headers={"X-Request-ID": rid})
+
         token_rid = request_id_var.set(rid)
 
         # W3C traceparent 兜底：BaseHTTPMiddleware 的 call_next 之后已不在 span 上下文，
@@ -422,10 +447,7 @@ def _attach_request_log(app: FastAPI) -> None:
                     "duration_ms": round(duration),
                 }
                 msg = f"{request.method} {redacted_path} status={status} duration={duration:.0f}ms"
-                # 同 middleware.py：RUM 反代未配置时 /faro/collect 与 /api/faro/collect 固定 503（feature-off，非事故）
-                if redacted_path in ("/faro/collect", "/api/faro/collect") and status == 503:
-                    _log.debug(msg, extra=extra)
-                elif status >= 500:
+                if status >= 500:
                     # Issue #3699：中继禁用（配置缺失）是 feature-off，非事故 → debug；
                     # 其他 5xx（含上游 LGTM 故障透传）保持 ERROR，不被误抑制。
                     if relay_disabled:
@@ -464,6 +486,11 @@ def _attach_request_log(app: FastAPI) -> None:
             seq_var.reset(token_seq)
             trace_id_var.reset(token_tid)
             span_id_var.reset(token_sid)
+
+    _mark_request_log_installed(app)
+    from src.api.audit_boot import maybe_install_audit
+
+    maybe_install_audit(app)
 
 
 def _run_assembly_selfcheck() -> None:
@@ -540,6 +567,33 @@ def init_process_db() -> None:
     _run_assembly_selfcheck()
 
 
+def _gsb_selftest_snapshot() -> dict:
+    """GSB 自检快照：各服务最近结果、最近成功时间、连续失败轮数。
+
+    取不到（kernel 未加载/自检未启用）时返回空 dict——健康端点不因为读不到自检结果而失败。
+    """
+    try:
+        from src.kernel.gsb.selftest import selftest_snapshot
+        return selftest_snapshot()
+    except Exception as _e:
+        return {"error": str(_e)}
+
+
+def _gsb_selftest_strict_ready() -> bool:
+    """自检失败是否参与就绪判定（默认不参与）。"""
+    return os.environ.get("GRAPE_GSB_SELFTEST_STRICT_READY", "").strip().lower() in (
+        "1", "true", "on", "yes")
+
+
+def _gsb_selftest_failing() -> "list[str]":
+    """连续失败达阈值的服务名；阈值与轮次判定归自检模块，这里不重复算。"""
+    try:
+        from src.kernel.gsb.selftest import failing_services
+        return failing_services()
+    except Exception:
+        return []
+
+
 def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = False,
                   drain_file: "str | None" = None) -> None:
     """Liveness / readiness health endpoints.
@@ -578,6 +632,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             "started_at": _PROCESS_STARTED_AT,
             "database": _db,
             "db_pool": _pools,
+            "gsb_selftest": _gsb_selftest_snapshot(),
         }
 
     if not readiness:
@@ -651,9 +706,21 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             http_status = 503
         else:
             checks["migration"] = "ok"
+        # Issue #7244：可观测装配自检（request-log middleware + 全局异常处理器）。
+        # 漏装会让 5xx 应用侧静默；与索引自检同为非阻断信号（ok → degraded，不改 503）。
+        status, _observability_fields = _observability_readiness_fields(
+            app, checks, status)
+        if _gsb_selftest_strict_ready():
+            _failing = _gsb_selftest_failing()
+            if _failing:
+                checks["gsb_selftest"] = "error: " + ",".join(_failing)
+                if status == "ok":
+                    status = "not_ready"
+                http_status = 503
         resp = JSONResponse(
             status_code=http_status,
-            content={"status": status, "checks": checks},
+            content={"status": status, "checks": checks,
+                     "observability_install": _observability_fields},
         )
         _readiness_cache["result"] = resp
         _readiness_cache["expires_at"] = now + _READINESS_CACHE_TTL
@@ -707,7 +774,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
         # misses / evictions / truncated_files / truncated_batches / size / caps).
         # Truncation is no longer visible only through warning logs.
         try:
-            from src.api.knowledge import knowledge_cache_stats
+            from src.domains.mgmt.knowledge import knowledge_cache_stats
             result["knowledge_cache"] = knowledge_cache_stats()
         except Exception as e:
             result["knowledge_cache"] = {"error": str(e)}
@@ -720,11 +787,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
 
 
 def check_and_sync_templates() -> bool:
-    """检查 project-templates.json + examples/ 是否存在，缺失则自动从 grape-template 仓库拉取。
-
-    防止 git merge/pull 后模板文件被删除导致模板页变空（commit 838f2c98 事故）。
-    调用 scripts/sync_templates.sh 执行实际同步。（从 legacy main.py 迁移）
-    """
+    """Sync missing project templates from the configured repository."""
     from src.kernel.config import log as _log
 
     _repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -745,22 +808,26 @@ def check_and_sync_templates() -> bool:
         missing.append("examples/")
     _log.warning(f"Templates: missing {missing}, auto-syncing from grape-template repo...")
 
-    _sync_script = os.path.join(_repo_root, "scripts", "sync_templates.sh")
+    _sync_script = os.path.join(_repo_root, "scripts", "sync_templates.py")
     if not os.path.isfile(_sync_script):
         _log.error(f"Templates: sync script not found at {_sync_script}")
         return False
 
     import subprocess as _sp
+    import sys
+    from src.kernel.security_audit import strip_keyring_local_admin_env
+
     try:
         _result = _sp.run(
-            ["bash", _sync_script],
-            capture_output=True, text=True, timeout=60,
-            env={**os.environ, "TEMPLATES_REPO": "https://gitcode.com/grape-dev/grape-template.git"}
+            [sys.executable, _sync_script],
+            env=strip_keyring_local_admin_env(),
+            capture_output=True, encoding="utf-8", errors="replace", timeout=60,
         )
         if _result.returncode == 0:
             _log.info(f"Templates: auto-sync OK\n{_result.stdout}")
         else:
             _log.error(f"Templates: auto-sync failed (exit={_result.returncode})\n{_result.stderr}")
+            return False
     except Exception as e:
         _log.error(f"Templates: auto-sync exception: {e}")
         return False
@@ -782,6 +849,7 @@ def attach_internal_guard(app: FastAPI) -> None:
 
     @app.api_route("/internal/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                    include_in_schema=False)
+    @audited
     async def _internal_not_found(rest: str):  # noqa: ARG001
         raise HTTPException(status_code=404,
                             detail={"code": 404, "message": "internal endpoint not found"})
@@ -809,7 +877,11 @@ def attach_frontend(app: FastAPI) -> None:
     _api_dir = os.path.dirname(os.path.abspath(__file__))
     # Issue #4338：/static/js 单独挂转译产物（shell-dist/js），先于 /static 注册；
     # 其它资源（html/img/locales/vendor）仍来自 shell/。
-    from src.api.frontend_assets import resolve_frontend_static_dirs
+    from src.api.frontend_assets import (
+        resolve_frontend_static_dirs,
+        vue_dist_dir,
+        warn_missing_vue_dist,
+    )
     STATIC_DIR, STATIC_JS_DIR = resolve_frontend_static_dirs(_api_dir)
     if os.path.isdir(STATIC_DIR):
         if STATIC_JS_DIR and not any(getattr(r, "name", None) == "static_js" for r in app.routes):
@@ -817,8 +889,10 @@ def attach_frontend(app: FastAPI) -> None:
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     # Vue 构建产物（phase 1 Gate 0 方案 A 的临时挂载）：迁移前保持与 /static-vue 等价入口
-    _VUE_DIST_DIR = os.path.join(_api_dir, "frontend", "static-dist")
-    if os.path.isdir(_VUE_DIST_DIR):
+    _VUE_DIST_DIR = vue_dist_dir(_api_dir)
+    if not os.path.isdir(_VUE_DIST_DIR):
+        warn_missing_vue_dist(app, _VUE_DIST_DIR, log)
+    else:
         class _VueSPAStaticFiles(StaticFiles):
             async def get_response(self, path, scope):
                 # SPA 兜底只兜「路径不存在」：其余异常（权限/IO/磁盘错）必须冒泡，
@@ -962,7 +1036,7 @@ document.documentElement.classList.remove('i18n-loading');})();
 })();
 </script>'''
 
-        def _inject_email_configured(html: str) -> str:
+        def _inject_email_configured(html: str, request_host: str = "") -> str:
             from src.domains.mgmt.auth.providers import get_provider, list_providers
             from src.domains.mgmt.user.db import get_meta_value
             configured = _is_email_configured()
@@ -990,7 +1064,9 @@ document.documentElement.classList.remove('i18n-loading');})();
                 f'window.__OAUTH_CONFIGURED__={oauth_json};'
                 f'window.__OAUTH_PROVIDERS__={_json_mod.dumps(catalog)};'
                 f'window.__I18N_BOOST__={boost_json};'
-                f'window.__FARO_ENABLED__={"true" if faro_enabled() else "false"};</script>'
+                f'window.__FARO_ENABLED__={"true" if faro_enabled() else "false"};'
+                + _grape_version_script()
+                + '</script>'
             )
             html = html.replace('</head>', head_inject + '</head>', 1)
             html = html.replace('</body>', _EARLY_TRANSLATE_SCRIPT + '</body>', 1)
@@ -999,12 +1075,13 @@ document.documentElement.classList.remove('i18n-loading');})();
             html = apply_feature_flags(html)
             # 前端 RUM（Faro）：未配 GRAPE_FARO_UPSTREAM 时整块移除，配了自动恢复
             html = apply_faro_toggle(html)
+            html = apply_rum_env(html, request_host)
             return html
 
-        def _serve_auth_page(filename: str) -> HTMLResponse:
+        def _serve_auth_page(filename: str, request_host: str = "") -> HTMLResponse:
             with open(os.path.join(STATIC_DIR, filename), 'r', encoding='utf-8') as f:
                 html = f.read()
-            html = _inject_email_configured(html)
+            html = _inject_email_configured(html, request_host)
             return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
         # 官网落地页优先（114 预览形态，对齐生产 www：/=落地页，/app=平台）。
@@ -1035,31 +1112,31 @@ document.documentElement.classList.remove('i18n-loading');})();
                 full = os.path.join(full, "index.html")
             return full if os.path.isfile(full) else None
 
-        def _spa_response():
+        def _spa_response(request_host: str = ""):
             with open(os.path.join(STATIC_DIR, "index.html"), 'r', encoding='utf-8') as f:
                 html = f.read()
-            html = _inject_email_configured(html)
+            html = _inject_email_configured(html, request_host)
             return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
 
         @app.get("/")
-        async def serve_spa():
+        async def serve_spa(request: Request):
             _lf = _landing_file("index.html")
             if _lf:
                 from fastapi.responses import FileResponse as _LFR
                 return _LFR(_lf)
-            return _spa_response()
+            return _spa_response(request.url.hostname or "")
 
         @app.get("/register")
-        async def serve_register():
-            return _serve_auth_page("register.html")
+        async def serve_register(request: Request):
+            return _serve_auth_page("register.html", request.url.hostname or "")
 
         @app.get("/forgot")
-        async def serve_forgot():
-            return _serve_auth_page("forgot.html")
+        async def serve_forgot(request: Request):
+            return _serve_auth_page("forgot.html", request.url.hostname or "")
 
         @app.get("/en")
         @app.get("/en/{path:path}")
-        async def serve_spa_en(path: str = ""):
+        async def serve_spa_en(request: Request, path: str = ""):
             from fastapi import HTTPException
             if path.startswith("api/") or path.startswith("static/"):
                 raise HTTPException(status_code=404)
@@ -1068,15 +1145,15 @@ document.documentElement.classList.remove('i18n-loading');})();
                 from fastapi.responses import FileResponse as _LFR
                 return _LFR(_lf)
             if path == "register":
-                return _serve_auth_page("register.html")
+                return _serve_auth_page("register.html", request.url.hostname or "")
             if path == "forgot":
-                return _serve_auth_page("forgot.html")
+                return _serve_auth_page("forgot.html", request.url.hostname or "")
             if path == "admin" or path.startswith("admin/"):
                 _admin_html = os.path.join(STATIC_DIR, "admin.html")
                 if os.path.isfile(_admin_html):
                     return FileResponse(_admin_html,
                                         headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
-            return _spa_response()
+            return _spa_response(request.url.hostname or "")
 
     # Admin / Account / OAuth callback / SPA catch-all（必须在所有 API 路由与健康端点之后注册）
     from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -1142,7 +1219,7 @@ document.documentElement.classList.remove('i18n-loading');})();
         return full if os.path.isfile(full) else None
 
     @app.get("/{path:path}")
-    async def spa_catch_all(path: str):
+    async def spa_catch_all(request: Request, path: str):
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)
         _lf = _landing_candidate(path)
@@ -1153,7 +1230,7 @@ document.documentElement.classList.remove('i18n-loading');})();
             raise HTTPException(status_code=404)
         with open(os.path.join(STATIC_DIR, "index.html"), 'r', encoding='utf-8') as f:
             html = f.read()
-        html = _inject_email_configured(html)
+        html = _inject_email_configured(html, request.url.hostname or "")
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
 
 

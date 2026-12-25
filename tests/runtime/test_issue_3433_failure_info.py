@@ -187,7 +187,7 @@ class TestCascadeFailureInfo:
 
 class TestEventStoreFailureInfo:
     def test_failed_writes_structured_failure_info_and_fills_row(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         assert "failure_info" in _event_cols(), "events.failure_info 列缺失（需加列迁移）"
         _seed_event(34330)
         update_event_complete(
@@ -202,7 +202,7 @@ class TestEventStoreFailureInfo:
         assert fi["exit_code"] == -1
 
     def test_failed_without_failure_info_falls_back_to_result(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _seed_event(34331)
         update_event_complete(34331, "failed", exit_code=-9, result="进程被 SIGKILL 终止")
         fi = _failure_info(34331)
@@ -212,7 +212,7 @@ class TestEventStoreFailureInfo:
         assert fi["error_type"] == "ProcessKilled"
 
     def test_failed_empty_result_uses_explicit_message(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _seed_event(34332)
         update_event_complete(34332, "failed", exit_code=1, result="",
                               failure_info={"error_type": "ValueError",
@@ -224,7 +224,7 @@ class TestEventStoreFailureInfo:
         assert "bad input" in (row[0] or "")
 
     def test_completed_does_not_write_failure_info(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _seed_event(34333, failure_info="")
         update_event_complete(34333, "completed", exit_code=0, result="ok")
         with db_lock:
@@ -233,7 +233,7 @@ class TestEventStoreFailureInfo:
         assert not row[0], "成功事件不得写入 failure_info"
 
     def test_update_event_status_failed_writes_fallback(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _seed_event(34334)
         update_event_status(34334, "failed", result="派发失败：引擎离线")
         fi = _failure_info(34334)
@@ -330,7 +330,7 @@ def test_unhandled_exception_end_to_end_persists_failure_info(monkeypatch):
 
 
 def test_killed_exit_code_persists_terminated_failure_info():
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
     _seed_event(34340)
     fi = failure_info_for_stream("failed", ["killed by signal 9"], "", -9)

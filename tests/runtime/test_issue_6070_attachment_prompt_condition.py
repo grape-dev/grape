@@ -35,9 +35,9 @@ def _evt():
 
 def _inject(monkeypatch, agent_type, attachments=None, collected=None):
     import src.kernel.prompt_builder as pb
-    monkeypatch.setattr("src.api.issues_center._attach_list",
+    monkeypatch.setattr("src.domains.runtime.issues_center._attach_list",
                         lambda owner, repo, n: list(attachments or []), raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_user_images",
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_user_images",
                         lambda owner, repo, n, texts, repo_key="": collected or {"ok": [], "failed": []},
                         raising=False)
     pb._USER_IMAGE_CACHE.clear()

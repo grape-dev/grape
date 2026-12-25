@@ -118,7 +118,8 @@ def test_s58_update_repo_bot_token_gitee_columns(gitee_card):
         assert res["ok"] is True
         row = _row(rk)
         assert _dec(row["bot_gitee_token"]) == "bt1"
-        assert _dec(row["gitee_webhook_token"]) == "bt1"
+        # 随机密钥重建路径：webhook_token 列不再存访问 token（由 webhook_secret 优先）
+        assert _dec(row["gitee_webhook_token"]) == ""
         assert _rc_val(rk, "bot") == "bt1"
         assert (row.get("bot_gitcode_token") or "") == ""  # 不再折叠 gitcode 列
     finally:
@@ -136,7 +137,7 @@ def test_s58_update_repo_bot_token_gitcode_parity():
         assert res["ok"] is True
         row = _row(rk)
         assert _dec(row["bot_gitcode_token"]) == "bt2"
-        assert _dec(row["gitcode_webhook_token"]) == "bt2"
+        assert _dec(row["gitcode_webhook_token"]) == ""
         assert _rc_val(rk, "bot") == "bt2"  # D98：列+rc 同步
         assert row["webhook_id"] == 3
         assert row["webhook_secret"] == ""
@@ -221,13 +222,16 @@ def test_s58_rebuild_webhook_uses_provider_port(gitee_card):
         assert mcp.call_count == 2
         assert all(c.args == ("gitee",) for c in mcp.call_args_list)
         mock_prov.remove_webhook.assert_called_once_with("tok", "acme", "web", 11)
-        mock_prov.setup_repo_webhook.assert_called_once_with("tok", "acme", "web", "https://srv/webhook/gitee")
+        _call = mock_prov.setup_repo_webhook.call_args
+        assert _call.args == ("tok", "acme", "web", "https://srv/webhook/gitee")
+        # 2026-12-19：重建端口必须带仓库级随机密钥（禁止 token 当 password）
+        assert len(str(_call.kwargs.get("webhook_secret") or "")) > 20
     finally:
         _delete_managed_repo(rk)
 
 
 def test_s58_rebuild_webhook_gitcode_parity():
-    """gitcode：仍委托 repo_manager.setup_webhook，password=bot_token（形态不变）。"""
+    """gitcode：仍委托 repo_manager.setup_webhook，但 password=仓库级随机密钥（2026-12-19）。"""
     from src.domains.mgmt.user import db as udb
     rk = "gitcode:acme/legacy"
     _insert_managed_repo(rk, webhook_id=0)
@@ -236,14 +240,16 @@ def test_s58_rebuild_webhook_gitcode_parity():
                 patch("src.domains.mgmt.user.repo_manager.setup_webhook", return_value=7) as m_setup:
             got = udb._rebuild_webhook_with_bot_token(rk, "tok", "gitcode")
         assert got == "7"
-        m_setup.assert_called_once_with("tok", "acme", "legacy", "https://srv/webhook/gitcode",
-                                         webhook_password="tok")
+        _c = m_setup.call_args
+        assert _c.args[:4] == ("tok", "acme", "legacy", "https://srv/webhook/gitcode")
+        _pw = str(_c.kwargs.get("webhook_password") or "")
+        assert len(_pw) > 20 and _pw != "tok", "hook password 必须是随机密钥，不得等于 token"
     finally:
         _delete_managed_repo(rk)
 
 
 def test_s58_rebuild_webhook_github_parity():
-    """github：仍委托 setup_github_webhook，webhook_secret=""（形态不变）。"""
+    """github：仍委托 setup_github_webhook，secret 改为随机（2026-12-19，签名投递）。"""
     from src.domains.mgmt.user import db as udb
     rk = "github:acme/gh"
     _insert_managed_repo(rk, webhook_id=0)
@@ -252,7 +258,9 @@ def test_s58_rebuild_webhook_github_parity():
                 patch("src.domains.mgmt.user.repo_manager.setup_github_webhook", return_value=8) as m_setup:
             got = udb._rebuild_webhook_with_bot_token(rk, "tok", "github")
         assert got == "8"
-        m_setup.assert_called_once_with("tok", "acme", "gh", "https://srv/webhook/github", "")
+        _c = m_setup.call_args
+        assert _c.args[:4] == ("tok", "acme", "gh", "https://srv/webhook/github")
+        assert len(str(_c.args[4] or "")) > 20, "github 也必须是随机 secret"
     finally:
         _delete_managed_repo(rk)
 
@@ -292,3 +300,107 @@ def test_s58_provider_has_setup_repo_webhook_port():
         assert callable(getattr(create_provider(p), "setup_repo_webhook", None)), p
     from src.domains.mgmt.vcs import GenericVcsProvider
     assert callable(getattr(GenericVcsProvider, "setup_repo_webhook", None))
+
+
+def test_s58_update_bot_token_preserves_random_webhook_secret(gitee_card):
+    """F1: 写 bot token 重建 hook 后不得清空随机 webhook_secret，验签不回退 token。"""
+    from src.domains.mgmt.user import db as udb
+    _ensure_col("bot_gitee_token")
+    _ensure_col("gitee_webhook_token")
+    rk = f"gitee:acme/f1-{uuid.uuid4().hex[:4]}"
+    _insert_managed_repo(rk, webhook_id=0)
+    try:
+        mock_prov = MagicMock()
+        mock_prov.remove_webhook.return_value = True
+        mock_prov.setup_repo_webhook.return_value = 42
+        with patch("src.domains.mgmt.vcs.create_provider", return_value=mock_prov), \
+                patch("src.domains.mgmt.user.db.get_webhook_url",
+                      return_value="https://srv/webhook/gitee"):
+            res = udb.update_managed_repo_bot_token(rk, "BOT-TOKEN-VALUE")
+        assert res["ok"] is True
+        row = _row(rk)
+        secret = _dec(row.get("webhook_secret") or "")
+        assert secret and secret != "BOT-TOKEN-VALUE"
+        assert udb.get_webhook_verify_token(rk) == secret
+        assert udb.get_webhook_verify_token(rk) != "BOT-TOKEN-VALUE"
+        assert _dec(row.get("gitee_webhook_token") or "") == ""
+        assert _rc_val(rk, "webhook") == secret
+    finally:
+        _delete_managed_repo(rk)
+
+
+def test_s58_rebuild_old_hook_delete_false_aborts_before_create():
+    """F1: 删旧 hook 返回 False（未抛错）也必须中止，不得继续建新导致双 hook。"""
+    from src.domains.mgmt.user import db as udb
+    rk = f"gitcode:acme/del-{uuid.uuid4().hex[:4]}"
+    _insert_managed_repo(rk, webhook_id=11)
+    try:
+        mock_prov = MagicMock()
+        mock_prov.remove_webhook.return_value = False
+        with patch("src.domains.mgmt.vcs.create_provider", return_value=mock_prov), \
+                patch("src.domains.mgmt.user.db.get_webhook_url",
+                      return_value="https://srv/webhook/gitcode"):
+            got = udb._rebuild_webhook_with_bot_token(rk, "tok", "gitcode")
+        assert got == ""
+        mock_prov.setup_repo_webhook.assert_not_called()
+    finally:
+        _delete_managed_repo(rk)
+
+
+def test_s58_rebuild_secret_persist_failure_rolls_back_new_hook(monkeypatch):
+    """F1 残留：随机密钥回读失败必须删除刚建的新 hook 并返回空串。"""
+    from src.domains.mgmt.user import db as udb
+    rk = f"gitcode:acme/persist-{uuid.uuid4().hex[:4]}"
+    _insert_managed_repo(rk, webhook_id=0)
+    try:
+        mock_prov = MagicMock()
+        mock_prov.setup_repo_webhook.return_value = 42
+        mock_prov.remove_webhook.return_value = True
+        monkeypatch.setattr("src.domains.mgmt.vcs.create_provider", lambda p: mock_prov)
+        monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
+                            lambda: "https://srv/webhook/gitcode")
+        monkeypatch.setattr("src.domains.mgmt.user.db.set_managed_repo_webhook_secret",
+                            lambda *a, **kw: False)
+        got = udb._rebuild_webhook_with_bot_token(rk, "tok", "gitcode")
+        assert got == ""
+        mock_prov.remove_webhook.assert_called_once()
+        assert mock_prov.remove_webhook.call_args.args[3] == 42
+    finally:
+        _delete_managed_repo(rk)
+
+
+def test_s58_rebuild_persist_fail_and_rollback_false_logs_error(monkeypatch):
+    """Critical: 回滚删除新 hook 返回 False 时必须留下可观测 error 告警。"""
+    from src.domains.mgmt.user import db as udb
+    rk = f"gitcode:acme/rbf-{uuid.uuid4().hex[:4]}"
+    _insert_managed_repo(rk, webhook_id=0)
+    logs = []
+
+    class _Log:
+        def error(self, msg, *a, **k):
+            logs.append(("error", str(msg)))
+
+        def warning(self, msg, *a, **k):
+            logs.append(("warning", str(msg)))
+
+        def info(self, msg, *a, **k):
+            pass
+
+        def debug(self, msg, *a, **k):
+            pass
+
+    try:
+        mock_prov = MagicMock()
+        mock_prov.setup_repo_webhook.return_value = 42
+        mock_prov.remove_webhook.return_value = False
+        monkeypatch.setattr("src.domains.mgmt.vcs.create_provider", lambda p: mock_prov)
+        monkeypatch.setattr(udb, "get_webhook_url", lambda: "https://srv/webhook/gitcode")
+        monkeypatch.setattr(udb, "set_managed_repo_webhook_secret", lambda *a, **kw: False)
+        monkeypatch.setattr(udb, "log", _Log())
+        got = udb._rebuild_webhook_with_bot_token(rk, "tok", "gitcode")
+        assert got == ""
+        mock_prov.remove_webhook.assert_called_once()
+        assert any(lvl == "error" and "rollback new hook FAILED" in msg
+                   for lvl, msg in logs), logs
+    finally:
+        _delete_managed_repo(rk)

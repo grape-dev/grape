@@ -10,9 +10,11 @@
 import uuid
 from unittest.mock import patch
 
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.domains.runtime.engine.service import enqueue_task, update_task_status, complete_task, cancel_task
 from src.kernel.session_manager import db, db_lock
+
+REVOKE_GRACE_SECOND_ROUNDING_TOLERANCE_S = 2
 
 
 def _seed_session_and_runtime(repo_key="gitcode:o/r", agent_type="vod"):
@@ -33,8 +35,8 @@ def _seed_session_and_runtime(repo_key="gitcode:o/r", agent_type="vod"):
 def _task_env(task_id):
     with db_lock:
         row = db.cursor().execute("SELECT env_extra FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
-    import json
-    return json.loads(row[0]) if row else {}
+    from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+    return decrypt_env_extra(row[0]) if row else {}
 
 
 def _cleanup():
@@ -62,6 +64,22 @@ def _session_row(task_id):
         return db.cursor().execute(
             "SELECT session_key, repo_key, agent_type, user_id, token_sha256 "
             "FROM session_api_tokens WHERE session_key=?", (task_id,)).fetchone()
+
+
+def _assert_revoked_with_grace(task_id, plain):
+    assert auth_token.verify_session_token(plain) is not None
+    with db_lock:
+        row = db.cursor().execute(
+            "SELECT revoked_at, expires_at FROM session_api_tokens WHERE session_key=?",
+            (task_id,)).fetchone()
+    assert row is not None
+    revoked_at = int(row[0] or 0)
+    assert revoked_at > 0
+    assert int(row[1]) <= (
+        revoked_at
+        + int(auth_token.SESSION_TOKEN_REVOKE_GRACE)
+        + REVOKE_GRACE_SECOND_ROUNDING_TOLERANCE_S
+    )
 
 
 def test_enqueue_issues_token_and_injects_env():
@@ -97,8 +115,7 @@ def test_task_terminal_revokes_token():
     plain = _task_env(tid)["GRAPE_SESSION_TOKEN"]
     assert auth_token.verify_session_token(plain) is not None
     complete_task(tid, "done", exit_code=0)
-    assert auth_token.verify_session_token(plain) is None
-    assert _session_row(tid) is None
+    _assert_revoked_with_grace(tid, plain)
 
 
 def test_task_fail_revokes_token():
@@ -106,7 +123,7 @@ def test_task_fail_revokes_token():
     tid = _new_task()
     plain = _task_env(tid)["GRAPE_SESSION_TOKEN"]
     update_task_status(tid, "failed", exit_code=1)
-    assert auth_token.verify_session_token(plain) is None
+    _assert_revoked_with_grace(tid, plain)
 
 
 def test_task_cancel_revokes_token():
@@ -114,12 +131,12 @@ def test_task_cancel_revokes_token():
     tid = _new_task()
     plain = _task_env(tid)["GRAPE_SESSION_TOKEN"]
     cancel_task(tid)
-    assert auth_token.verify_session_token(plain) is None
+    _assert_revoked_with_grace(tid, plain)
 
 
 def test_direct_mode_issues_and_revokes():
     _cleanup()
-    from src.api import event_pipeline
+    from src.domains.runtime.pipeline import event_pipeline
 
     captured = {}
 
@@ -136,9 +153,9 @@ def test_direct_mode_issues_and_revokes():
         event_pipeline._execute_agent(
             "gitcode:o/r", 424242, "vod", "opencode", "m2skill",
             {"repository": "o/r", "type": "vod_signal", "issue_id": "#0"},
-            runtime_id=1, task_id="",
+            runtime_id=0, task_id="",
         )
 
     assert captured["token"].startswith("tk_")
     assert captured["verify"] is not None           # 执行期内有效
-    assert _session_row("d_424242") is None          # 执行结束 → 失效
+    _assert_revoked_with_grace("d_424242", captured["token"])

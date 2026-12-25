@@ -155,8 +155,10 @@ class Router:
                 enqueue(inst.installation_id, session.binding_key, msg.media_refs)
             self.calls.append(("media_enqueued", msg.event_id))
 
-        await self._append_message(session, msg)
-        self._dedup.mark(inst.installation_id, msg)
+        persisted = await self._append_message(session, msg)
+        # 仅 append_message 确认落库（含 dedup marked 同事务）后才撤销 claim 待写；
+        # 落库失败时保留待写，避免 dedup 位永久缺失导致重启重放。
+        self._dedup.mark(inst.installation_id, msg, persisted=persisted is True)
 
         command = self._parse_command(msg.command_text or msg.text)
         if command is not None:

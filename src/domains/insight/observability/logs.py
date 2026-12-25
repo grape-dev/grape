@@ -49,26 +49,57 @@ _DB_LOG_ENABLED = os.environ.get("OBS_LOG_DB", "1").strip() not in ("0", "false"
 
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
 
+# 检索条件：SQL 片段 + 该条件自己的参数（一个条件可承载多个参数，如 repo_key IN (?,…)）
+_Cond = Tuple[str, Tuple[Any, ...]]
+
 # 只打码"凭据类"，不动 IP/主机名：设备 IP 在设备页本来就对用户可见，打掉反而没法排障
 # Issue #6379：`$TOKEN` / `${TOKEN}` / `$(...)` 等 shell 变量引用与占位符不是真实密钥，
 # 展示时原样保留，否则会把 `Authorization: Bearer $TOKEN` 篡改成 `Bearer ***`；真实
 # 密钥字面量仍打码；字面量与变量混合、无法判定的值保留原文并在行尾加 `<redacted?>`。
+_SENSITIVE_KEYS = frozenset({
+    "access_token", "refresh_token", "session_token", "auth_token", "bearer_token",
+    "id_token", "client_secret", "secret_key", "private_key", "access_key",
+    "api_key", "apikey", "csrf_token", "xsrf_token",
+    "password", "passwd", "pwd", "secret", "token",
+    "my_password",
+    "db_password", "database_password", "mysql_password", "postgres_password",
+    "redis_password", "mongo_password",
+    "private_token", "gitlab_token", "amz_security_token",
+})
+_HEADER_PREFIX = "x_"
+_VALUE_END = r"\s\"',;()\[\]{}<>。，、；：）】」"
 _TOKEN_RES = [
-    re.compile(r"\b(grape_|gcw_|rta_|tk_|ghp_|glpat-)[A-Za-z0-9_\-]{6,}"),
-    re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[=:]\s*[\"']?"
-               r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|[^\s\"',;]+)"),
-    re.compile(r"://([^:/\s]+):(?P<value>[^@/\s]+)@"),             # scheme://user:pass@host
+    re.compile(r"\b(grape_|gcw_|rta_|tk_|ghp_|glpat_)[A-Za-z0-9_\-]{6,}"),
+    re.compile(r"(?P<key>[A-Za-z][A-Za-z0-9_-]*)(?P<sep>\s*[=:]\s*)[\"']?"
+               r"(?P<value>\$\{[^}\n]*\}|<[^>\n]*>|\$\([^()\n]*\)|`[^`\n]*`"
+               r"|[^" + _VALUE_END + r"]+)"),
+    re.compile(r"://([^:/\s]+):(?P<value>[^@/\s]+)@"),
     re.compile(r"(?i)(authorization:\s*(?:bearer|token)\s+)"
-               r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|\S+)"),
+               r"(?P<value>\$\{[^}\n]*\}|<[^>\n]*>|\$\([^()\n]*\)|`[^`\n]*`"
+               r"|[^" + _VALUE_END + r"]+)"),
 ]
+
+
+def _is_sensitive_key(ident: str) -> bool:
+    """标识符是否凭据 key（`-` 与 `_` 视为同一分隔符后整标识符等值，`X-` 头取其后缀）。"""
+    key = ident.lower().replace("-", "_")
+    if key in _SENSITIVE_KEYS:
+        return True
+    return key.startswith(_HEADER_PREFIX) and key[len(_HEADER_PREFIX):] in _SENSITIVE_KEYS
+
 
 _UNCERTAIN_MARKER = " <redacted?>"
 
 
-def _mask_keep_reference(pattern, masker, text, uncertain_lines):
-    """命中值若是变量引用/占位符则原样保留；若是混合不确定值则保留并登记行号待标记。"""
+def _mask_keep_reference(pattern, masker, text, uncertain_lines, interest=None):
+    """命中值若是变量引用/占位符则原样保留；若是混合不确定值则保留并登记行号待标记。
+
+    `interest` 为候选命中过滤：返回 False 的命中整段不动（不做引用判定，也不登记不确定行）。
+    """
 
     def _repl(m):
+        if interest is not None and not interest(m):
+            return m.group(0)
         value = m.groupdict().get("value")
         if value is not None:
             if is_reference_or_placeholder(value):
@@ -103,7 +134,10 @@ def redact(text: str) -> str:
     s = str(text)
     uncertain_lines = set()
     s = _TOKEN_RES[0].sub(lambda m: m.group(1) + "***", s)
-    s = _mask_keep_reference(_TOKEN_RES[1], lambda m: f"{m.group(1)}=***", s, uncertain_lines)
+    s = _mask_keep_reference(_TOKEN_RES[1],
+                             lambda m: f"{m.group('key')}{m.group('sep')}***",
+                             s, uncertain_lines,
+                             interest=lambda m: _is_sensitive_key(m.group("key")))
     s = _mask_keep_reference(_TOKEN_RES[2], lambda m: f"://{m.group(1)}:***@", s, uncertain_lines)
     s = _mask_keep_reference(_TOKEN_RES[3], lambda m: m.group(1) + "***", s, uncertain_lines)
     s = _mark_uncertain(s, uncertain_lines)
@@ -115,6 +149,24 @@ def _dedup_key(source: str, ts: str, level: str, component: str, task_id: str, m
 
 _TASK_RE = re.compile(r"\[task\s+(t_[0-9a-fA-F]{6,})\]")
 
+# 现网 worker 行不只用 `[task t_x]`：ACP/hermes 侧是 `(seq=N task_id=t_x ...)`，
+# 引擎起停行是 `task=t_x`。少认一种，任务号就进不了结构化列、`--task_id` 恒返 0。
+_TASK_RES = (
+    _TASK_RE,
+    re.compile(r"\btask_id[=:]\s*[\"']?(t_[0-9a-fA-F]{6,})"),
+    re.compile(r"\btask[=:]\s*[\"']?(t_[0-9a-fA-F]{6,})"),
+)
+
+# 裸 `runtime=` 在现网日志里既指引擎主键（`claim_by_tag: runtime=17590 ...`、`Task enqueued: ... runtime=1(<实例名>)`），
+# 也指版本号/耗时（`runtime=3.12`、`runtime: 1.5s`）。带小数或时间单位的数字不是主键：
+# 落进 runtime_id 列会让 `?runtime_id=` 误命中，心跳里还会压掉 `engine:<实例名>` 解析出的主键。
+_RUNTIME_RE = re.compile(
+    r"\b(?:runtime_id|engine_id|runtime)[=:]\s*(\d{1,10})(?![\d.])"
+    r"(?!\s*(?:us|µs|ns|ms|s|sec|secs|second|seconds|min|mins|minute|minutes"
+    r"|h|hr|hrs|hour|hours|d|day|days)\b)",
+    re.IGNORECASE,
+)
+
 def extract_context(msg: str) -> Tuple[str, str]:
     """从日志正文里抽 (task_id, repo_key)。
 
@@ -125,14 +177,29 @@ def extract_context(msg: str) -> Tuple[str, str]:
     if not msg:
         return "", ""
     task_id = ""
-    m = _TASK_RE.search(msg)
-    if m:
-        task_id = m.group(1)
+    for rx in _TASK_RES:
+        m = rx.search(msg)
+        if m:
+            task_id = m.group(1)
+            break
     repo_key = ""
     m2 = re.search(r"repo:((?:gitcode|github):)?([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)", msg)
     if m2:
         repo_key = (m2.group(1) or "gitcode:") + m2.group(2)
     return task_id, repo_key
+
+
+def extract_runtime_id(msg: str) -> int:
+    """从日志正文里抽引擎 id（`runtime_id=` / `engine_id=` / 裸 `runtime=` 的数字形态）；抽不到返回 0。"""
+    if not msg:
+        return 0
+    m = _RUNTIME_RE.search(msg)
+    if not m:
+        return 0
+    try:
+        return int(m.group(1))
+    except (TypeError, ValueError):
+        return 0
 
 def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int:
     """批量入库（幂等：同 dedup_key 跳过）。返回**新写入**行数。
@@ -158,7 +225,7 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
             # 统一成 ISO(UTC)：worker 上报的是本地时间字符串、主控是 ISO，混存会让
             # ORDER BY ts / since-until 范围过滤失真（实测踩到）。解析不了就用当前时间。
             try:
-                from src.api.time_utils import normalize_event_time
+                from src.kernel.time_utils import normalize_event_time
                 _n = normalize_event_time(ts)
                 ts = _n if isinstance(_n, str) and _n else ts
             except Exception:
@@ -177,6 +244,8 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
             runtime_id = int(r.get("runtime_id") or 0)
         except (TypeError, ValueError):
             runtime_id = 0
+        if not runtime_id:                              # 正文里带 engine_id=/runtime_id= 就补上
+            runtime_id = extract_runtime_id(msg)
         key = _dedup_key(src, ts, lvl, comp, task_id, msg)
         if key in seen:
             continue
@@ -238,13 +307,14 @@ class ObsLogHandler:
 
     def emit_record(self, level: str, component: str, msg: str,
                     repo_key: str = "", task_id: str = "", trace_id: str = "",
-                    ts: str = "", extra: Any = None) -> None:
+                    runtime_id: int = 0, ts: str = "", extra: Any = None) -> None:
         lvl = (level or "").upper()
         if lvl not in _LEVELS:
             return
         rec = {"ts": ts or datetime.now(timezone.utc).isoformat(), "level": lvl,
                "component": component, "source": "master", "msg": msg,
-               "repo_key": repo_key, "task_id": task_id, "trace_id": trace_id, "extra": extra}
+               "repo_key": repo_key, "task_id": task_id, "trace_id": trace_id,
+               "runtime_id": int(runtime_id or 0), "extra": extra}
         try:
             self.q.put_nowait(rec)
         except queue.Full:
@@ -300,6 +370,7 @@ class _LoggingBridge:
                         repo_key=str(getattr(record, "repo_key", "") or ""),
                         task_id=str(getattr(record, "task_id", "") or ""),
                         trace_id=str(getattr(record, "trace_id", "") or ""),
+                        runtime_id=int(getattr(record, "runtime_id", 0) or 0),
                     )
                 except Exception:
                     return
@@ -330,16 +401,30 @@ def _visible_repo_keys(user: Dict[str, Any]) -> List[str]:
     return visible_repo_keys(user)
 
 def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "",
-          task_id: str = "", trace_id: str = "", q: str = "", since: str = "",
-          until: str = "", limit: int = DEFAULT_LIMIT, offset: int = 0) -> Dict[str, Any]:
+          task_id: str = "", runtime_id: int = 0, trace_id: str = "", q: str = "",
+          since: str = "", until: str = "", limit: int = DEFAULT_LIMIT,
+          offset: int = 0) -> Dict[str, Any]:
     """用户面日志检索：**只返回可见仓库的日志**（无 repo 维度的主控日志不返回）。
 
     越权 `repo` → 抛 RepoNotVisible（路由转 404）。
+    since/until 先归一到 UTC（带偏移/相对时长），非法输入抛 InvalidTimeRange
+    （路由转 400）；响应携带生效 since/until，空结果可自证过滤正确。
+
+    主键不足的行按 `task_id=None` / `runtime_id=None` 返回：空串与 0 会被误读成「已落主键」，
+    下钻方据 null 才能区分「没有上下文」。
+
+
+    Issue #6492：响应附 `field_coverage`（task_id / runtime_id 非空行占比，口径与
+    本查询的可见范围 + 过滤条件一致，不含分页）；带 `task_id` 过滤且 0 行时以
+    `untagged` 区分「该 task 无日志」与「范围内日志尚未打 task_id」——空集合
+    单独出现会被误读为前者。
     """
     from src.domains.insight.observability.overview import RepoNotVisible
+    from src.domains.insight.observability.time_window import resolve_window
     from src.kernel.repo_key import to_repo_key
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
+    since, until = resolve_window(since, until)
     visible = set(_visible_repo_keys(user))
     if repo:
         want = set(repo_key_candidates(to_repo_key(repo)))  # S94/D69：候选集统一（S25 helper）
@@ -348,36 +433,42 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
             raise RepoNotVisible(repo)
         visible = set(hit)
     if not visible:
-        return {"total": 0, "items": [], "facets": {"levels": {}, "sources": []}}
+        return {"total": 0, "items": [], "facets": {"levels": {}, "sources": []},
+                "since": since, "until": until, "scoped_repos": 0,
+                "untagged": False,
+                "field_coverage": {"task_id": {"filled": 0, "total": 0, "ratio": 0.0},
+                                   "runtime_id": {"filled": 0, "total": 0, "ratio": 0.0}}}
+
 
     limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
     offset = max(0, int(offset or 0))
     ph = ",".join("?" * len(visible))
-    where = [f"repo_key IN ({ph})"]
-    params: List[Any] = sorted(visible)
+    # 条件以 (sql, params) 成对建模：一个条件可承载多个参数（repo_key IN 一项即 N 个），
+    # coverage / untagged 要整条剔除 task_id 条件，成对建模才剔得准（见 _scope_where_params）。
+    conds: List[_Cond] = [(f"repo_key IN ({ph})", tuple(sorted(visible)))]
+    task_cond_idx: Optional[int] = None
     if level:
         lv = level.strip().upper()
         if lv in ("WARNING", "ERROR", "CRITICAL"):
-            where.append("level=?")
-            params.append(lv)
+            conds.append(("level=?", (lv,)))
     if source:
-        where.append("source=?")
-        params.append(source)
+        conds.append(("source=?", (source,)))
     if task_id:
-        where.append("task_id=?")
-        params.append(task_id)
+        task_cond_idx = len(conds)
+        conds.append(("task_id=?", (task_id,)))
+    if runtime_id:
+        conds.append(("runtime_id=?", (int(runtime_id),)))
+
     if trace_id:
-        where.append("trace_id=?")
-        params.append(trace_id)
+        conds.append(("trace_id=?", (trace_id,)))
     if q:
-        where.append("msg LIKE ?")
-        params.append(f"%{q}%")
+        conds.append(("msg LIKE ?", (f"%{q}%",)))
     if since:
-        where.append("ts >= ?")
-        params.append(since)
+        conds.append(("ts >= ?", (since,)))
     if until:
-        where.append("ts <= ?")
-        params.append(until)
+        conds.append(("ts <= ?", (until,)))
+    where = [sql for sql, _ in conds]
+    params: List[Any] = [p for _, ps in conds for p in ps]
     wsql = " AND ".join(where)
 
     items: List[Dict[str, Any]] = []
@@ -395,6 +486,8 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
             for r in c.fetchall():
                 d = dict(zip(cols, r))
                 d["msg"] = redact(d.get("msg") or "")       # 兜底脱敏（老数据）
+                d["task_id"] = d.get("task_id") or None
+                d["runtime_id"] = int(d.get("runtime_id") or 0) or None
                 items.append(d)
     except Exception as e:
         log.warning(f"obs_log query failed: {e}")
@@ -409,8 +502,91 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
             facets["sources"] = sorted([r[0] for r in c.fetchall() if r[0]])
     except Exception:
         pass
+
+    field_coverage = _field_coverage(db, db_lock, conds, task_cond_idx)
+    untagged = False
+    if task_id and total == 0:
+        untagged = not _any_tagged_rows(db, db_lock, conds, task_cond_idx)
+
     return {"total": total, "items": items, "facets": facets,
-            "limit": limit, "offset": offset, "scoped_repos": len(visible)}
+            "limit": limit, "offset": offset, "scoped_repos": len(visible),
+            "since": since, "until": until,
+            "untagged": untagged, "field_coverage": field_coverage}
+
+
+def _scope_where_params(conds: List[_Cond],
+                        task_cond_idx: Optional[int] = None) -> Tuple[List[str], List[Any]]:
+    """去掉 task_id 过滤条件后的 where/params（coverage 与未打标判定共用同一范围口径）。
+
+    条件按 (sql, params) 成对承载：一个条件可对应多个参数（`repo_key IN (?,…)` 一项
+    即 N 个），剔除该条件时参数随之整段剔除，故不存在 where 下标与 params 下标错位
+    ——多可见仓库时范围口径与 where 写法一致收窄。
+
+    field_coverage 描述的是「范围内打标填充率」：带 task_id 过滤时行集恒等于该
+    task 的行，覆盖率恒 100%/0%，没有信息量——口径与全量查询一致才有意义
+    （保留 repo/level/source/trace_id/关键字/时间窗，仅剔除 task_id 等值条件）。
+    """
+    scoped = conds if task_cond_idx is None else [
+        c for i, c in enumerate(conds) if i != task_cond_idx]
+    return [sql for sql, _ in scoped], [p for _, ps in scoped for p in ps]
+
+
+def _field_coverage(db, db_lock, conds: List[_Cond],
+                    task_cond_idx: Optional[int] = None) -> Dict[str, Any]:
+    """可见范围内 task_id / runtime_id 的填充率（同一 where 除去 task_id 过滤，不含分页）。
+
+    聚合失败按全零返回（可观测字段缺数字比缺字段更糟）；行数口径即范围内全量，故不设限。
+    """
+    zero = {"task_id": {"filled": 0, "total": 0, "ratio": 0.0},
+            "runtime_id": {"filled": 0, "total": 0, "ratio": 0.0}}
+    scope_where, scope_params = _scope_where_params(conds, task_cond_idx)
+    if not scope_where:
+        return zero
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                f"SELECT COUNT(*),"
+                f" SUM(CASE WHEN task_id != '' THEN 1 ELSE 0 END),"
+                f" SUM(CASE WHEN runtime_id != 0 THEN 1 ELSE 0 END)"
+                f" FROM obs_log WHERE {' AND '.join(scope_where)}", tuple(scope_params))
+            row = c.fetchone()
+        total = int(row[0] or 0)
+        if not total:
+            return zero
+        task_filled = int(row[1] or 0)
+        rt_filled = int(row[2] or 0)
+        return {"task_id": {"filled": task_filled, "total": total,
+                            "ratio": round(task_filled / total, 4)},
+                "runtime_id": {"filled": rt_filled, "total": total,
+                               "ratio": round(rt_filled / total, 4)}}
+    except Exception as e:
+        log.warning(f"obs_log field coverage failed: {e}")
+        return zero
+
+
+def _any_tagged_rows(db, db_lock, conds: List[_Cond],
+                     task_cond_idx: Optional[int] = None) -> bool:
+    """可见范围内（去掉 task_id 条件）是否存在 task_id 非空的行。
+
+    存在 → 查的 task 确实无日志（无匹配）；不存在 → 范围内尚未打标（untagged）。
+    探测失败按 False 返回（→ untagged=False），与「无匹配」不可区分——刻意取舍：
+    探测异常时宁让空集合按更保守的「无匹配」解读，也不把故障放大成「全量未
+    打标」的诊断误导（与 _field_coverage 失败按全零返回同口径）。
+    """
+    scope_where, scope_params = _scope_where_params(conds, task_cond_idx)
+    if not scope_where:
+        return False
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                f"SELECT 1 FROM obs_log WHERE {' AND '.join(scope_where)} AND task_id != '' LIMIT 1",
+                tuple(scope_params))
+            return c.fetchone() is not None
+    except Exception as e:
+        log.warning(f"obs_log untagged probe failed: {e}")
+        return False
 
 _last_cleanup = 0.0
 

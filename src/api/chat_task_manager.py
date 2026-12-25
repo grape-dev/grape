@@ -45,24 +45,29 @@ class ChatTask:
         with self._lock:
             return self._cancelled
 
-    def cancel(self, reason: str = ""):
-        """撤回消息触发的任务终止（Issue #442）。
+    def cancel(self, reason: str = "", cause: str = "stop") -> bool:
+        """终止当前一轮任务（Issue #442 撤回 / Issue #7346 停止）。
 
         置 cancelled 标志 → 后续 push_event/publish 全部丢弃（不再输出状态更新）；
         推送一条 cancelled 终态事件供 SSE 订阅方感知，并通知完成。
+        cause 区分终止来源（stop/recall）：撤回删除回复、停止保留并标注，前端据 cause
+        决定是否定格「已停止」，避免撤回被误显示为停止。
+        仅当任务由 running 转入 cancelled 时返回 True；已终态或重复取消返回 False。
         """
         with self._lock:
             if self._cancelled:
-                return
-            self._cancelled = True
+                return False
             was_running = self.status == "running"
-            if was_running:
-                self.status = "cancelled"
-                if reason:
-                    self.error = reason
-        if not was_running:
-            return  # 已终态（done/error）→ 仅屏蔽后续事件，不改终态不发 cancelled
-        sse_line = json.dumps({"type": "cancelled", "text": reason or "cancelled"}, ensure_ascii=False)
+            if not was_running:
+                return False
+            self._cancelled = True
+            self.status = "cancelled"
+            if reason:
+                self.error = reason
+        # 仅通知终止；回复正文由调用方的 cancelled 事件（停止）或重连后的 DB 兜底携带，
+        # reason 只进 error 诊断，不在 text 里冒充正文。
+        sse_line = json.dumps({"type": "cancelled", "text": "", "cause": cause},
+                              ensure_ascii=False)
         self.events.append(sse_line)
         # push_event 已被 cancelled 屏蔽 → 手动 flush cancelled 事件给在线订阅者
         with self._lock:
@@ -74,6 +79,13 @@ class ChatTask:
                 pass
         self.notify_done()
         log.info(f"[ChatTaskManager] task cancelled task={self.task_id} reason={reason[:100]}")
+        return True
+
+    def mark_cancelled(self):
+        """把运行中的任务收敛为 cancelled 终态（不推送事件；终态事件由执行侧 yield）。"""
+        with self._lock:
+            if self.status == "running":
+                self.status = "cancelled"
 
     def add_subscriber(self, q: asyncio.Queue, loop: asyncio.AbstractEventLoop):
         with self._lock:
@@ -97,12 +109,16 @@ class ChatTask:
             payload = {"type": evt_type, "text": text}
             # Issue #6009：透传稳定错误类别/上游响应码/耗时，前端按类别渲染专属提示。
             for _k in ("error_code", "category", "upstream_status", "elapsed_ms",
-                       "retryable", "can_resume"):
+                       "retryable", "can_resume", "cause"):
                 if _k in data:
                     payload[_k] = data[_k]
         else:
             text = str(data)
             payload = {"type": evt_type, "text": text}
+        # Issue #7346：停止时 get_status/SSE 仍能拿到已输出的部分内容
+        if evt_type == "text" and text:
+            with self._lock:
+                self.final_text += text
         sse_line = json.dumps(payload, ensure_ascii=False)
         self.events.append(sse_line)
         with self._lock:
@@ -197,8 +213,8 @@ class ChatTaskManager:
         task.push_event(evt_type, data)
 
     @classmethod
-    def cancel(cls, task_id: str, reason: str = "") -> bool:
-        """终止一个运行中/已登记的任务（Issue #442 消息撤回）。
+    def cancel(cls, task_id: str, reason: str = "", cause: str = "stop") -> bool:
+        """终止一个运行中/已登记的任务（Issue #442 撤回 / Issue #7346 停止）。
 
         direct 模式：置 cancelled 标志，_run 迭代侧感知后 break + close generator；
         external 驱动（register_idle/publish）：publish 后续事件被丢弃。
@@ -208,8 +224,7 @@ class ChatTaskManager:
             task = cls._tasks.get(task_id)
         if not task:
             return False
-        task.cancel(reason)
-        return True
+        return task.cancel(reason, cause=cause)
 
     @classmethod
     def finish_external(cls, task_id: str, final_text: str = "", error: str = ""):
@@ -258,9 +273,11 @@ class ChatTaskManager:
         log.info(f"[ChatTaskManager] agent_worker starting task={task.task_id} conv={task.conv_id}")
         try:
             gen = agent_fn()
+            terminate = False
             for evt_type, data in gen:
                 # Issue #442: 消息撤回 → 停止消费事件，close 触发 agent_fn 的 finally（撤回感知收尾）
                 if task.cancelled:
+                    terminate = True
                     break
                 task.push_event(evt_type, data)
                 if evt_type == "done":
@@ -276,6 +293,16 @@ class ChatTaskManager:
                     else:
                         task.status = "done"
                     break
+                elif evt_type == "cancelled":
+                    # Issue #7346：跨主控停止由归属主控补发 cancelled 终态事件；
+                    # 状态收口与 ChatTask.cancel 同走 mark_cancelled（同一把锁、单一写入者）。
+                    if isinstance(data, dict) and data.get("text"):
+                        task.final_text = str(data.get("text"))
+                    elif isinstance(data, str) and data:
+                        task.final_text = data
+                    task.mark_cancelled()
+                    terminate = True
+                    break
                 elif evt_type == "error":
                     # 不 break — 让 agent_fn 继续执行到 done，
                     # 使 stream_agent 内部的 session 失效重试逻辑有机会生效。
@@ -287,13 +314,13 @@ class ChatTaskManager:
                         task.error_code = ""
                     if task.status != "done":
                         task.status = "error"
-            if task.cancelled:
+            if terminate:
                 try:
                     gen.close()
                 except Exception:
                     pass
-                if task.status != "done":
-                    task.status = "cancelled"
+            if task.cancelled:
+                task.mark_cancelled()
             # agent_fn 正常结束但未发 done → 收集到的文本作为结果
             if task.status == "running":
                 task.status = "done" if task.final_text else "error"

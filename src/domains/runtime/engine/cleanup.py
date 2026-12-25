@@ -18,7 +18,7 @@ _SESSION_DIR_TTL_DAYS = int(os.environ.get("SWEEPER_SESSION_DIR_TTL_DAYS", "3"))
 # queued 超时无人认领 / running·dispatched 所属 runtime 已离线或不存在且 started_at 超时 /
 # running·dispatched 超长未收敛（worker 侧任务超时 RUNTIME_TASK_TIMEOUT=1h，6h 仍运行必为孤儿）
 _QUEUED_STALE_MINUTES = int(os.environ.get("SWEEPER_QUEUED_STALE_MINUTES", "180"))
-# Issue #2225：会话暂存目录 / 存量平铺文件 TTL（默认 2h；worker 单任务超时 1h）。
+# 会话暂存目录 / 存量平铺文件 TTL（默认 2h；worker 单任务超时 1h）。
 _TASK_TMPDIR_TTL_SECONDS = int(os.environ.get("SWEEPER_TASK_TMPDIR_TTL_SECONDS", "7200"))
 _OPCODE_FLAT_RESIDUAL_NAMES = frozenset({
     "body.md", "req.json", "spec.md",
@@ -54,7 +54,7 @@ def _tmp_janitor_mode() -> str:
     return "dry"
 
 
-# Issue #4445：节点 /tmp（tmpfs，占用即钉住物理内存）任务派生残留回收。
+# 节点 /tmp（tmpfs，占用即钉住物理内存）任务派生残留回收。
 # 线上实测 1,032 项残留里绝大多数是 agent/技能自建的 qa*/pr*/verify* 等目录，既无
 # 会话标记也不在既有固定前缀内 → 永不过期。这里按「前缀 + mtime TTL」扩面清理，
 # 同时保留活跃任务、当前 TASK_TMPDIR、符号链接等豁免。
@@ -114,12 +114,12 @@ _tmp_janitor_items_total = 0
 _tmp_janitor_bytes_total = 0
 
 _DEAD_RUNTIME_MINUTES = int(os.environ.get("SWEEPER_DEAD_RUNTIME_MINUTES", "30"))
-# Issue #3352：有会话但长时间没有任何执行消息的 running 任务——worker 侧任务超时（1h）
+# 有会话但长时间没有任何执行消息的 running 任务——worker 侧任务超时（1h）
 # 早该收尾，仍挂着说明 complete/fail 回报丢了（网关 504/断网）。这类僵尸按 6h 长超时回收
 # 太慢，期间一直占 `_real_active_count` 并发槽；这里给一个独立的空闲阈值。
 _RUNNING_IDLE_MINUTES = int(os.environ.get("SWEEPER_RUNNING_IDLE_MINUTES", "120"))
 
-# Issue #2281：sweeper 清理判据的对比基线。worktree 的未推送判定应以场景开发基线
+# sweeper 清理判据的对比基线。worktree 的未推送判定应以场景开发基线
 # （GRAPE_WORK_BRANCH）为准，而不是恒为 origin/main——否则基线分支上的正常提交会被
 # 误计为「未推送」，反复归档/拒绝删除。取值与 ensure_issue_worktree 同源：
 # 进程 env（API 注入） → 本地 DB 场景配置（API 直连 MySQL 时有效）。
@@ -160,19 +160,19 @@ _IDLE_RUNNING_TXT = ("中断：running 任务长时间无执行消息（complete
 
 _DUAL_SIGNAL_TXT = "中断：双信号已齐（stream_ended+self_reported）但终态未收敛（sweeper 兜底回收）"
 
-# Issue #4303：sweeper 事件回收的两类兜底文案（原为 sweep_stuck_events_once
+# sweeper 事件回收的两类兜底文案（原为 sweep_stuck_events_once
 # 内局部变量，提升为模块常量以便降级路径与测试引用；文案逐字不变——
 # agent-tasks-direct-create-binding-fix-design.md §5.4 的结果契约）。
 # - 该事件在 agent_tasks 连一条记录都没有 → 极可能是 _create_direct_task/pre
-#   入队失败（INSERT 绑定数错误等），结果写明真实根因，避免一律误标「running 超时」。
+# 入队失败（INSERT 绑定数错误等），结果写明真实根因，避免一律误标「running 超时」。
 # - 有任务记录但非活跃（终态/缺失）→ 才是真正的 running 超时/执行中断。
 _NO_TASK_TXT = "中断：running 超时无任务执行记录，且 agent_tasks 无任何关联行——疑似创建任务失败（create_direct_task/enqueue 未落行，请查服务端日志）"
 _TIMEOUT_TXT = "中断：running 超时无活跃任务执行记录（sweeper 兜底回收）"
 
-#: 系统时间线留痕事件类型（stall_observe / 人工重派写入，actor=grape-runtime）。
-#: 「无任务 ⇒ 疑似创建任务失败」判死路径之外——否则创建满阈值就被改写成假原因
-#: 并置 failed（实测 runtime_retry/runtime_stalled 全部中招，而对应任务仍在跑）。
-#: 收敛由 _converge_timeline_events 按被引用任务的终态完成。
+#系统时间线留痕事件类型（stall_observe / 人工重派写入，actor=grape-runtime）。
+#「无任务 ⇒ 疑似创建任务失败」判死路径之外——否则创建满阈值就被改写成假原因
+#并置 failed（实测 runtime_retry/runtime_stalled 全部中招，而对应任务仍在跑）。
+#收敛由 _converge_timeline_events 按被引用任务的终态完成。
 _TIMELINE_EVENT_TYPES = SYSTEM_TRACE_EVENT_TYPES
 _TIMELINE_REF_TXT = ("时间线留痕（非执行事件）：关联任务 {tid} 终态 {st}；"
                      "本行只记录重派/停摆/阻塞/处置诊断，执行结果看该任务与原事件。")
@@ -181,7 +181,7 @@ _TIMELINE_REF_TXT = ("时间线留痕（非执行事件）：关联任务 {tid} 
 # pending_self_report（等 worker 自报），此后任务不再属于 queued/dispatched/running。
 # 事件层回收若只认这三个状态（见 sweep_stuck_events_once），就会把仍在产执行流的事件判
 # failed —— 实测 2026-11-24：coding 事件 18:12 被判失败，同一任务 18:15 仍在写消息。
-# 这里按 task_messages 活跃度 + 有效进展补判（Issue #5222：判定走 liveness.classify_progress，
+# 这里按 task_messages 活跃度 + 有效进展补判（：判定走 liveness.classify_progress，
 # 窗口与任务侧共用 liveness 模块单一来源），避免「任务侧 600 / 事件侧被 env 改成 900」判据分叉。
 # 别名保留：源级守卫（tests/runtime/test_pending_self_report_convergence.py）断言两侧同一对象。
 from src.domains.runtime.engine.liveness import (  # noqa: E402,F401
@@ -192,7 +192,7 @@ from src.domains.runtime.engine.liveness import (  # noqa: E402,F401
 # （MySQL 65535 / SQLite 999），分成 ≤200 一批并在异常时只影响该批。
 _PROBE_BATCH = 200
 
-# Issue #4303：sweeper 进程启动时刻（cleanup 在进程启动即被 import，各进程独立
+# sweeper 进程启动时刻（cleanup 在进程启动即被 import，各进程独立
 # 取值，≈ 进程启动时刻）。重启会把「执行到一半被切断」的在途事件留在 running——
 # 它们的 created_at 早于重启，恰是最不该在首轮巡检被一刀切回收的一批。
 _PROCESS_STARTED_AT = time.time()
@@ -214,11 +214,32 @@ _DUAL_SIGNAL_OK_TXT = "已完成：agent 自报成功（stream_ended+self_report
 
 _GIT_AGENTS = ("vod", "issue", "coding", "qa", "sre")
 
+# 任务终态集合——工作区回收的**唯一**放行条件（）。dispatched/running/
+# pending_self_report 与 NULL/空串 status 都说明任务仍占用工作区，一律保留，且不进
+# 任何回收候选清单。
+# 词表由 kernel 单一来源派生（与 model_state / event_store / public 同源）：域内副本
+# 会与词表分叉——kernel 新增终态（如 blocked）时本地元组把它留在「非终态」分支，
+# 该状态的 cwd 恒被保留、工作区永不回收。
+from src.kernel.task_states import TERMINAL_TASK_STATUSES  # noqa: E402
+
+
+def _non_terminal_status_sql(column: str = "t.status") -> tuple[str, tuple]:
+    """``column`` 处于非终态（含 NULL/空白串）的 SQL 谓词与占位符参数。
+
+    返回 ``(sql, params)``：``params`` 按谓词内 ``?`` 的出现顺序给出
+    ``TERMINAL_TASK_STATUSES`` 元组，调用方直接拼进自己的参数序列即可，
+    不再依赖「把终态参数放在最前」的位置约定。
+    """
+    marks = ",".join("?" * len(TERMINAL_TASK_STATUSES))
+    sql = (f"(COALESCE(TRIM({column}), '')='' "
+           f"OR TRIM({column}) NOT IN ({marks}))")
+    return sql, tuple(TERMINAL_TASK_STATUSES)
+
 
 # SWEEPER_LOCK_MODE:
-#   legacy（默认，行为与改造前一致）= 进程主连接 + 进程级 db_lock；
-#   own = 每次扫一轮用**自己的 runtime 域连接**（autocommit），完全不占 db_lock，
-#         业务侧（心跳/claim/tags）不再和批量扫描抢同一把锁。
+# legacy（默认，行为与改造前一致）= 进程主连接 + 进程级 db_lock；
+# own = 每次扫一轮用**自己的 runtime 域连接**（autocommit），完全不占 db_lock，
+# 业务侧（心跳/claim/tags）不再和批量扫描抢同一把锁。
 # 判据里要求 uses_own_dsn("runtime")：单库/SQLite/测试拓扑没有分域 DSN 时必须回落 legacy，
 # 否则 sqlite 单写者会被并发写打爆（database is locked）。
 _SWEEPER_LOCK_MODE = (os.environ.get("SWEEPER_LOCK_MODE", "legacy") or "legacy").strip().lower()
@@ -310,6 +331,11 @@ class _ReplicaLock:
             self._conn, self._held = None, False
 
 
+def replica_lock(key: str) -> _ReplicaLock:
+    """跨副本命名锁的公开入口：sweeper 之外的调用方不必依赖私有类。"""
+    return _ReplicaLock(key)
+
+
 _CHAT_STATUS_IDX_READY = False
 
 
@@ -396,36 +422,84 @@ def _issue_pr_numbers(repo_key: str, issue_num) -> list[str]:
 def _query_active_issue_sessions(where: str = "", params: tuple = ()) -> list:
     """未到终态任务的会话行（终态集合是唯一放行条件）。
 
-    终态 = completed/failed/cancelled/timeout_failed。其余状态都视为任务仍占用工作区：
+    终态 = ``TERMINAL_TASK_STATUSES``。其余状态都视为任务仍占用工作区：
     主控重启会把执行中的 REMOTE 任务转成 pending_self_report，此时工作区仍在被使用，
-    不得判成无活跃任务而回收。``status`` 为 NULL 的异常行同样按活跃处理（fail-closed，
-    宁保留工作区）；空串 status 沿用既有口径排除。
+    不得判成无活跃任务而回收。``status`` 为 NULL 或空串/空白的异常行同样按活跃处理
+    （fail-closed，宁保留工作区）——空串曾是「非活跃」口径，使这类行的工作区在
+    终态清扫里被当作无主目录回收（Issue #6875）。
 
     ``_active_issue_sessions`` / ``_active_issue_sibling_tasks`` 共用同一条 task↔session
     关联查询；``where`` 只追加调用方专属过滤（repo/agent/自身任务），由 SQL 下推，
     建树热路径不拉全库回内存。
     """
     with _sweep_cursor() as c:
+        status_sql, status_params = _non_terminal_status_sql("t.status")
         c.execute(
             "SELECT DISTINCT t.id, s.repo_key, s.agent_type, s.issue_id "
             "FROM agent_tasks t JOIN issue_agent_session s "
             "ON s.id=t.issue_session_id "
-            "WHERE (t.status IS NULL OR (t.status NOT IN "
-            "('completed','failed','cancelled','timeout_failed') AND t.status!='')) "
+            f"WHERE {status_sql} "
             "AND t.issue_session_id!=''" + (where or ""),
-            params)
+            status_params + tuple(params or ()))
         return c.fetchall()
+
+
+def _active_issue_sessions_full() -> set[tuple[str, str, str, str]]:
+    """有未到终态任务的 (repo_key, agent_type, issue_num, pr_number) 集合。"""
+    from src.api.session_store import split_issue_session_key
+    from src.kernel.pr_scope import normalize_pr_number
+    active = set()
+    for _tid, rk, ag, iid in _query_active_issue_sessions():
+        _issue_id, _pr = split_issue_session_key(iid or "")
+        active.add((rk, ag, str(_issue_id).lstrip("#"),
+                    normalize_pr_number(_pr)))
+    return active
+
+
+def _active_task_workdirs(exclude_task_id: str = "") -> set[str]:
+    """未终态任务的工作目录全集（真实路径）——保护白名单的路径判据。
+
+    会话集合按 (repo_key, agent_type, issue) 保护，直接/免会话任务
+    （``agent_tasks.issue_session_id`` 为空）与租约已被清理改写的现场不在其中；任务
+    行自身未终态即证明该 ``cwd`` 仍被使用，据此按路径保住工作区（Issue #6875）。
+
+    两个调用面对「自身」与「谁算占用」的口径不同，由 ``exclude_task_id`` 区分：
+
+    - 回收/扫描面（不传）：全量非终态任务，含 NULL/空白 status——扫描方不属于任何
+      在飞任务，任务行即证据，一律保留。
+    - 复用面（传 ``exclude_task_id``）：排除该任务自身，且只认 dispatched/running。
+      建树/终态重置时当前任务行本身已是非终态（running）且 cwd 就是待复用/待删的
+      工位，不排除即把「自己占用」判成「别人在写」，复用闸门自锁 WORKSPACE_REUSE_BUSY
+      并拒绝存档重建；queued 尚未落盘、pending_self_report 已结束执行，二者不阻塞复用，
+      口径与 ``_active_issue_sibling_tasks`` 一致。
+
+    探测失败只丢这一条附加判据（记 warning）：同一次扫描里会话探测与服务端 DB 同源，
+    DB 不可用时它会先一步 fail-closed 保留全部现场。
+    """
+    tid = str(exclude_task_id or "").strip()
+    status_sql, status_params = _non_terminal_status_sql("status")
+    sql = "SELECT cwd FROM agent_tasks WHERE " + status_sql
+    params = list(status_params)
+    if tid:
+        sql += " AND id!=? AND status IN ('dispatched','running')"
+        params.append(tid)
+    try:
+        with _sweep_cursor() as c:
+            rows = c.execute(sql, tuple(params)).fetchall()
+    except Exception as e:
+        log.warning(f"sweeper active task workdir probe failed: {e}")
+        return set()
+    out = set()
+    for row in rows:
+        cwd = str(row[0] or "").strip()
+        if cwd:
+            out.add(os.path.realpath(cwd))
+    return out
 
 
 def _active_issue_sessions() -> set[tuple[str, str, str]]:
     """有未到终态任务的 (repo_key, agent_type, issue_num) 集合（不清理）。"""
-    from src.api.session_store import split_issue_session_key
-    active = set()
-    for _tid, rk, ag, iid in _query_active_issue_sessions():
-        _issue_id, _pr = split_issue_session_key(iid or "")
-        active.add((rk, ag, str(_issue_id).lstrip("#")))
-    return active
-
+    return {(rk, ag, issue) for rk, ag, issue, _pr in _active_issue_sessions_full()}
 
 def _active_issue_sibling_tasks(repo_key: str, agent_type: str, issue_num,
                                 task_id: str, pr_number="") -> set | None:
@@ -479,24 +553,48 @@ def _resolve_repo_git_token(repo_key: str) -> str:
         return ""
 
 
+def _clear_deferred_reset_for_removed_workdir(path: str) -> None:
+    """僵尸 TTL 真正删除工作树后，清掉该工位的推迟记录（Issue #6508）。
+
+    推迟记录声称「重置将在占用者终态后执行」；若 successor 崩溃未走终态清理、Issue
+    未 done，TTL 兜底直接删目录却不清理记录，会留下一条永不兑现的待执行重置，误导
+    运维/agent 判断。只在目录确已移除后调用，删除失败保留记录以待下轮。
+    """
+    try:
+        from src.domains.runtime.engine.worktree_guard import (
+            clear_deferred_reset_for_workdir,
+        )
+        clear_deferred_reset_for_workdir(path)
+    except Exception as e:
+        log.debug(f"sweeper deferred reset record clear skipped {path}: {e}")
+
+
 def _zombie_issue_dirs(ttl: float) -> list[str]:
+    """超期工作区的回收候选清单（僵尸 TTL 兜底）。
+
+    候选池只收「过闸」目录：未终态任务、租约、存活子进程任一命中即不进池，也不占
+    任何回收配额（Issue #6875）。判据全部 fail-closed——探测异常按在飞处理。
+    """
     out = []
     now = time.time()
-    # Issue #5044：僵尸 TTL 是「超期兜底」，绝不能碰执行态工作区。两道判据：
-    # ① 执行态租约未过期；② DB 有 dispatched/running 任务。任一命中 → 跳过。
+    # 僵尸 TTL 是「超期兜底」，绝不能碰执行态工作区。三道判据：
+    # ① 执行态租约未过期；② DB 有 dispatched/running 任务；③ 未终态任务占用的 cwd。
+    # 任一命中 → 跳过。
     try:
         _active = _active_issue_sessions()
     except Exception as _ae:
         log.debug(f"sweeper zombie active-session probe skipped: {_ae}")
         _active = None
+    _task_dirs = _active_task_workdirs()
     from src.domains.runtime.engine import repogit as _rg
 
     def _in_flight(p: str) -> bool:
-        # 与 patrol 共用同一谓词（租约 + DB 活跃集合），异常统一 fail-closed。
+        # 与 patrol 共用同一谓词（租约 + DB 活跃集合 + 任务 cwd），异常统一 fail-closed。
         try:
             from src.domains.runtime.engine.worktree_guard import parse_issue_workdir
             rk, num, ag = parse_issue_workdir(p)
-            return _rg.workspace_in_flight(p, rk, num, ag, active=_active)
+            return _rg.workspace_in_flight(p, rk, num, ag, active=_active,
+                                           active_workdirs=_task_dirs)
         except Exception:
             return True
 
@@ -731,10 +829,10 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
     ids = list(dict.fromkeys(r[1] for r in pend))
     stamps = {}
     # ②b 任务 → 最近一条结构化心跳（type='heartbeat'）——「进程存活」信号，与四类
-    # 时间戳双轨独立（#5165：executor 周期写 heartbeat 行，只证明进程活着、不算进展）。
+    # 时间戳双轨独立（：executor 周期写 heartbeat 行，只证明进程活着、不算进展）。
     # 事件侧与任务侧同口径（scheduler._sweep_no_progress_tasks 的双轨判活：
     # 「无有效进展」且「无新心跳」才判死）——heartbeat-only 任务（长构建/静默期）事件侧
-    # 必须同样豁免，否则任务侧不回炉、事件侧被回收，两侧分叉（#1071/#5165 误判形态）。
+    # 必须同样豁免，否则任务侧不回炉、事件侧被回收，两侧分叉（/ 误判形态）。
     hb_latest = {}
     from src.domains.runtime.engine.timeout_policy import (
         DEFAULT_SILENT_WINDOW_SECONDS as _HB_SILENT,
@@ -787,7 +885,7 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
                 if _e is None:
                     continue
                 _d = stamps.setdefault(tid, {})
-                if len(_d) >= 4:
+                if len(_d) >= 5:
                     continue
                 _kind = _lv.classify_event(mtype)
                 if _kind == "unknown":
@@ -796,6 +894,10 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
                 if _kind == "tool_call":
                     _d.setdefault("last_tool_call_at", float(_e))
                     _d.setdefault("last_effective_progress_at", float(_e))
+                    if "tool_open_since" not in _d:
+                        _d["tool_open_since"] = (
+                            float(_e) if str(mtype or "").strip().lower()
+                            in _lv.TOOL_USE_EVENT_TYPES else None)
                 elif _kind == "progress":
                     _d.setdefault("last_effective_progress_at", float(_e))
                 elif _kind == "reasoning":
@@ -807,27 +909,53 @@ def _pending_self_report_live_seqs(cursor, seqs, batch: int | None = None) -> se
         _d = stamps.get(tid) or {}
         if not _d:
             continue
-        _verdict = _lv.classify_progress(
+        # Issue #7159：执法到期判据与任务侧同源（liveness.enforcement_due）——未判
+        # stalled（含工具在飞、reasoning 豁免窗内的真长推理）一律算活跃；判 stalled 后
+        # 心跳存活只在**判据未到期**时豁免，不再是无条件豁免。
+        # 确认轮次不跨侧继承：本侧面对的是 pending_self_report（执行权在 worker，可能
+        # 正在重启），拿运行期旧计数直接判死会重演 #1071「活着却被判死」，故只认时间下限。
+        _judge = _lv.enforcement_due(
             now_epoch=now_ts, since_epoch=since,
             threshold=_lv.progress_stall_window_seconds(),
             last_activity_at=_d.get("last_activity_at"),
             last_tool_call_at=_d.get("last_tool_call_at"),
             last_reasoning_at=_d.get("last_reasoning_at"),
-            last_effective_progress_at=_d.get("last_effective_progress_at"))
-        if _verdict["progress_verdict"] != _lv.PROGRESS_VERDICT_STALLED:
+            last_effective_progress_at=_d.get("last_effective_progress_at"),
+            tool_open_since=_d.get("tool_open_since"))
+        if _judge["progress_verdict"] != _lv.PROGRESS_VERDICT_STALLED:
             out.add(seq)
             continue
-        # 双轨判活（与任务侧 scheduler #6049/#5165 同口径）：无有效进展但心跳仍在
+        # 双轨判活（与任务侧 scheduler / 同口径）：无有效进展但心跳仍在
         # stale 窗口内（3× 心跳周期，timeout_policy 单一来源）→ 进程还活着，豁免；
         # 心跳也停了（或从未有过）→ 判死照旧回收。
         _hb = hb_latest.get(tid)
         _hb_alive = _hb is not None and (now_ts - _hb) <= _hb_stale_window()
-        if _hb_alive:
+        if _hb_alive and not _judge["due"]:
             out.add(seq)
     return out
 
 
 _ACTIVE_EVENT_STATUSES = ("pending", "running", "dispatched")
+
+
+def event_seqs_with_active_tasks(cursor, seqs) -> set:
+    """seqs 中仍有在途任务的集合。
+
+    「在途」= 任务仍占执行权（queued/dispatched/running），或处于 pending_self_report
+    且执行流仍活跃（``_pending_self_report_live_seqs`` 的四类时间戳 + 心跳双轨判活）。
+    事件回收（``sweep_stuck_events_once``）与单条在途超时巡检（Issue #7435）共用本
+    定义，避免「扫到的」与「判死的」两处口径分叉。
+    """
+    if not seqs:
+        return set()
+    seqs = list(seqs)
+    ph = ",".join("?" * len(seqs))
+    cursor.execute(
+        f"SELECT DISTINCT event_seq FROM agent_tasks WHERE event_seq IN ({ph}) "
+        "AND status IN ('queued','dispatched','running')", seqs)
+    live = {r[0] for r in cursor.fetchall()}
+    live |= _pending_self_report_live_seqs(cursor, seqs)
+    return live
 
 
 def _event_active(cursor, seq) -> bool:
@@ -952,7 +1080,9 @@ def _recover_one_stuck_event(cursor, seq, now_iso: str, *, has_task_row: bool) -
 
 def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> int:
     from src.domains.runtime.engine import cascade as _cascade
-    from src.domains.runtime.engine.service import CASCADE_SKIPPED, _cascade_event_terminal
+    from src.domains.runtime.engine.service import (
+        CASCADE_SKIPPED, _cascade_event_terminal, _cascade_retry_decision,
+        _cascade_retry_sleep)
     fixed = 0
     failed_seqs: list = []
     with _sweep_cursor() as _c:
@@ -973,7 +1103,7 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                         _c2, s, _st, exit_code=_ec, task_id=_tid,
                         triggered_by=_cascade.TRIGGER_SWEEPER)
                     if _out is CASCADE_SKIPPED:
-                        # Issue #4350 复审 R1 / #6669：退避跳过或让位活跃主控 ≠ 写失败。
+                        # 复审 R1 / ：退避跳过或让位活跃主控 ≠ 写失败。
                         # 只打 debug 且不进 failed_seqs——否则每轮固定 warning+error 两行，
                         # 恒定失败场景净日志量反而高于修复前；也不触发同轮降级重试。
                         log.debug(f"sweeper: seq={s} cascade skipped (backoff or active "
@@ -999,44 +1129,63 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
     if not failed_seqs:
         return fixed
     # ② 逐条降级：换新游标重读该 seq 的 agent_tasks 终态，能级联则级联，
-    #    确实无法级联才写 _NO_TASK_TXT/_TIMEOUT_TXT。
+    # 确实无法级联才写 _NO_TASK_TXT/_TIMEOUT_TXT。
     _bulk_seqs: list = []
     for s in failed_seqs:
-        try:
-            with _sweep_cursor() as _fc:
-                _fc.execute(
-                    "SELECT status, exit_code, id FROM agent_tasks WHERE event_seq=? "
-                    "AND status IN ('completed','failed','cancelled') "
-                    "ORDER BY created_at ASC", (s,))
-                _rows = _fc.fetchall()
-                if _rows:
+        # Issue #6869：与 update_task_status / converge_event_to_task 同一口径——行锁类
+        # 失败按墙钟预算同轮再试；退避在游标（及其 db_lock）关闭之后 sleep，不延长持锁。
+        _attempt = 0
+        _lock_deadline = 0.0
+        while True:
+            _attempt += 1
+            # 级联结果：None = 写路径异常（已降级到 bulk），CASCADE_SKIPPED = 让位退避，
+            # True/False = 级联是否收敛（布尔语义不与哨兵混用）。
+            _outcome = None
+            try:
+                with _sweep_cursor() as _fc:
+                    _fc.execute(
+                        "SELECT status, exit_code, id FROM agent_tasks WHERE event_seq=? "
+                        "AND status IN ('completed','failed','cancelled') "
+                        "ORDER BY created_at ASC", (s,))
+                    _rows = _fc.fetchall()
+                    if not _rows:
+                        _fc.execute("SELECT 1 FROM agent_tasks WHERE event_seq=? LIMIT 1", (s,))
+                        fixed += _recover_one_stuck_event(
+                            _fc, s, now_iso, has_task_row=bool(_fc.fetchone()))
+                        break
                     # 任务已终态：只级联；级联再失败保留 running 下一轮重试，
-                    # 绝不写兜底文案（completed/cancelled 被标 failed 即 #4303
+                    # 绝不写兜底文案（completed/cancelled 被标 failed 即
                     # 一刀切事故的复现）。
-                    # Issue #4350 复审 R2：#4303 的「换新游标同轮重试」必须穿透
+                    # 复审 R2： 的「换新游标同轮重试」必须穿透
                     # 主路径刚才写入的退避窗口，否则同一秒内必被 ≥60s 短路，
                     # 连接/游标级瞬时故障无法同轮恢复，恢复设计实际失效。
-                    _retry = _cascade_event_terminal(
+                    _outcome = _cascade_event_terminal(
                         _fc, s, _rows[-1][0], exit_code=_rows[-1][1],
                         task_id=_rows[-1][2], ignore_backoff=True,
                         triggered_by=_cascade.TRIGGER_SWEEPER)
-                    if _retry:
-                        fixed += 1
-                    else:
-                        # 复审 R1：impl 自身已按 reason+异常类名去重打结构化 ERROR +
-                        # 指标；此处每轮重复 ERROR 只会把恒定失败告警量翻倍，降 debug。
-                        log.debug(f"sweeper: cascade retry failed for terminal "
-                                  f"task of seq={s}, leave running for next round")
-                    continue
-                _fc.execute("SELECT 1 FROM agent_tasks WHERE event_seq=? LIMIT 1", (s,))
-                fixed += _recover_one_stuck_event(
-                    _fc, s, now_iso, has_task_row=bool(_fc.fetchone()))
-        except Exception as _de:
-            log.error(f"sweeper: degraded per-seq recovery failed for seq={s}: {_de}")
-            _bulk_seqs.append(s)
+                if _outcome is CASCADE_SKIPPED:
+                    # 退避让位：同事件仍有活跃主控，让位语义下重试无意义。
+                    log.debug(f"sweeper: seq={s} cascade skipped, retry next round")
+                    break
+                if _outcome:
+                    fixed += 1
+                    break
+            except Exception as _de:
+                log.error(f"sweeper: degraded per-seq recovery failed for seq={s}: {_de}")
+                _bulk_seqs.append(s)
+                break
+            _can_retry, _retry_delay, _lock_deadline = _cascade_retry_decision(
+                s, _attempt, _lock_deadline, 1)
+            if not _can_retry:
+                # 复审 R1：impl 自身已按 reason+异常类名去重打结构化 ERROR +
+                # 指标；此处每轮重复 ERROR 只会把恒定失败告警量翻倍，降 debug。
+                log.debug(f"sweeper: cascade retry failed for terminal "
+                          f"task of seq={s}, leave running for next round")
+                break
+            _cascade_retry_sleep(s, _attempt, _retry_delay, what="sweeper")
     # ③ 最后手段 bulk：降级也失败的 seq 才整批 UPDATE（占位符绑定文案，
-    #    不再 f-string 直拼 `result='{...}'`——文案含 ' 即崩），并显式告警；
-    #    bulk 也失败则保留事件原状（下一轮巡检重试），不吞异常误标。
+    # 不再 f-string 直拼 `result='{...}'`——文案含 ' 即崩），并显式告警；
+    # bulk 也失败则保留事件原状（下一轮巡检重试），不吞异常误标。
     if _bulk_seqs:
         _ph3 = ",".join("?" * len(_bulk_seqs))
         try:
@@ -1053,6 +1202,42 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
         except Exception as _be:
             log.error(f"sweeper: last-resort bulk recovery failed for seq(s) "
                       f"{_bulk_seqs}: {_be}")
+    return fixed
+
+
+def _recover_dead_events(dead: list) -> int:
+    """把已判定无在途任务的 running 事件回收为终态，返回回收行数。
+
+    任务已终态（completed/failed/cancelled）→ 级联到该终态（Issue #587 探活收敛，
+    保留业务结论语义）；无终态任务 → 按有无 agent_tasks 行区分「创建任务失败」与
+    「running 超时」文案。逐条精收 + 逐条降级，末段 bulk 只兜降级也失败的 seq
+    （占位符不经适配直送驱动会抛 TypeError，见 #4303/#4350）。
+    """
+    from datetime import datetime, timezone
+    if not dead:
+        return 0
+    ph = ",".join("?" * len(dead))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    _terminal_by_seq = {}
+    try:
+        with _sweep_cursor() as _tc:
+            _tc.execute(
+                f"SELECT event_seq, status, exit_code, id FROM agent_tasks "
+                f"WHERE event_seq IN ({ph}) AND status IN ('completed','failed','cancelled') "
+                f"ORDER BY created_at ASC", dead)
+            for _s, _st, _ec, _tid in _tc.fetchall():
+                _terminal_by_seq[_s] = (_st, _ec, _tid)
+    except Exception as _te:
+        log.warning(f"sweeper: terminal task lookup failed: {_te}")
+    fixed = _recover_stuck_events(dead, _terminal_by_seq, now_iso)
+    if fixed:
+        log.info(f"sweeper: recovered {fixed} stuck running event(s): {dead}")
+    try:
+        from src.domains.runtime.pipeline.event_pipeline import cancel_direct_task
+        for _seq in dead:
+            cancel_direct_task(_seq)
+    except Exception as e:
+        log.warning(f"sweeper: cancel_direct_task failed: {e}")
     return fixed
 
 
@@ -1151,21 +1336,15 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
         if not seqs:
             # 本轮没有别的待回收事件：已收敛的留痕事件数不能丢（只影响 cleaned 计数/日志）
             return fixed
-        ph = ",".join("?" * len(seqs))
         with _sweep_cursor() as c:
-            c.execute(
-                f"SELECT DISTINCT event_seq FROM agent_tasks WHERE event_seq IN ({ph}) "
-                "AND status IN ('queued','dispatched','running')",
-                seqs)
-            live = {r[0] for r in c.fetchall()}
-            live |= _pending_self_report_live_seqs(c, seqs)
+            live = event_seqs_with_active_tasks(c, seqs)
         dead = [s for s in seqs if s not in live]
         if dead:
             ph2 = ",".join("?" * len(dead))
             now_iso = now_utc.isoformat()
             # 文案区分「创建任务失败」（_NO_TASK_TXT）与「running 超时」（_TIMEOUT_TXT）
             # 见模块常量注释 / agent-tasks-direct-create-binding-fix-design.md §5.4。
-            # Issue #587：超时探活收敛——最近任务已终态时按任务终态映射收敛
+            # 超时探活收敛——最近任务已终态时按任务终态映射收敛
             # （cancelled 任务 → 事件 cancelled，不再是 failed；保留业务结论语义），
             # 而非一律标 failed。
             _terminal_by_seq = {}
@@ -1180,10 +1359,10 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
                         _terminal_by_seq[_s] = (_st, _ec, _tid)
             except Exception as _te:
                 log.warning(f"sweeper: terminal task lookup failed: {_te}")
-            # Issue #4303：按 seq 逐条精收 + 逐条降级，失败不再整段回落 bulk。
+            # 按 seq 逐条精收 + 逐条降级，失败不再整段回落 bulk。
             # 合并 arch-weekly-11-ljt 时保留本实现：基线侧的批量移植把此处换回了
             # 裸游标 + _recover_orphan_event_terminal 的旧路径（? 直送驱动必抛
-            # TypeError，正是 #4303/#4350 修掉的缺陷），本 PR 语义以逐条精收为准。
+            # TypeError，正是 / 修掉的缺陷），本 PR 语义以逐条精收为准。
             fixed += _recover_stuck_events(dead, _terminal_by_seq, now_iso)
             if fixed:
                 log.info(f"sweeper: recovered {fixed} stuck running event(s): {dead}")
@@ -1197,30 +1376,18 @@ def sweep_stuck_events_once(no_start_minutes: int = 10, stale_minutes: int = 30)
         log.warning(f"sweeper event recovery failed: {e}")
     return fixed
 
-def _dt_age_minutes(s: str | None, now: float | None = None) -> float | None:
-    if not s:
-        return None
-    from datetime import datetime
-    txt = str(s).strip()
-    dt = None
-    try:
-        dt = datetime.fromisoformat(txt)
-    except ValueError:
-        pass
-    if dt is None:
-        for _fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
-            try:
-                dt = datetime.strptime(txt, _fmt)
-                break
-            except ValueError:
-                continue
-    if dt is None:
-        return None
-    from datetime import timezone
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    _now = now if now is not None else time.time()
-    return max(0.0, (_now - dt.timestamp()) / 60.0)
+
+def recover_stale_running_events(seqs) -> int:
+    """把指定 running 事件按既有清扫器路径回收为终态（Issue #7435）。
+
+    调用方（``event_store.detect_stale_running_events``）已完成「无在途任务」判定，
+    这里不再重复探测，回收一律走 ``_recover_dead_events``——与
+    ``sweep_stuck_events_once`` 同一份实现，``failure_info``/结果文案/条件 UPDATE
+    幂等口径不出现第二套。返回实际回收行数。
+    """
+    return _recover_dead_events(list(dict.fromkeys(seqs)))
+# _dt_age_minutes 统一定义在 delivery_verify.py（CS1-14 去重），本模块导入复用。
+from src.domains.runtime.engine.delivery_verify import _dt_age_minutes
 
 def _task_idle_minutes(c, task_id, now: float) -> float | None:
     try:
@@ -1284,6 +1451,10 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                     if age is not None and age >= q_stale:
                         dead.append((tid, event_seq, _QUEUED_STALE_TXT, rid, False))
                 elif status in ("dispatched", "running"):
+                    # started_at=null 且**无会话**的 general 任务仍保守跳过
+                    # （不误杀本机 direct 自执行）；云沙箱「started_at=null + 沙箱陈旧」的
+                    # 卡死另由 sandbox_orphan_sweep 的沙箱侧双条件对账兜底。有会话的任务
+                    # 在下方 idle 分支回退 created_at 计龄（见 修复）。
                     age = _dt_age_minutes(started_at, now)
                     if age is not None and age >= l_stale:
                         dead.append((tid, event_seq, _LONG_RUNNING_TXT, rid, False))
@@ -1293,12 +1464,18 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                             dead_runtime_candidates.append((tid, event_seq, rid, age))
                         # 命中 dead-runtime 候选即保留原优先级：护栏窗口/待复查期间不再走
                         # idle 分支，避免同一任务被另一条判据在本轮直接置终态。
-                    elif str(rt_session or "").strip() and age is not None:
-                        _idle = _task_idle_minutes(c, tid, now)
-                        if _idle is None:
-                            _idle = age
-                        if _idle >= i_stale:
-                            dead.append((tid, event_seq, _IDLE_RUNNING_TXT, rid, False))
+                    elif str(rt_session or "").strip():
+                        # 有会话但长时间没有执行消息 —— 引擎在跑却不再产出，
+                        # 典型是 complete/fail 回报丢了（网关 504/断网），必须回收槽位。
+                        # started_at=null（建箱后未回填）时回退 created_at 计龄，
+                        # 否则 age=None 恒跳过 → 任务卡 running 超 1h（silent timeout 现场）。
+                        _age = age if age is not None else _dt_age_minutes(created_at, now)
+                        if _age is not None:
+                            _idle = _task_idle_minutes(c, tid, now)
+                            if _idle is None:
+                                _idle = _age   # 建会话后一条消息都没有 → 用任务年龄保守兜底
+                            if _idle >= i_stale:
+                                dead.append((tid, event_seq, _IDLE_RUNNING_TXT, rid, False))
     except Exception as e:
         log.warning(f"sweeper agent_tasks scan failed: {e}")
         return 0
@@ -1350,7 +1527,7 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
         # 批量告警以「二次复核确认离线」的 runtime 数计数（而非首轮候选数），日志口径
         # 如实标注 confirmed offline。真实离线任务仍按确认结果回收（否则只能等 6h
         # 长超时兜底，违背「真实离线超阈值 → failed 且原因明确」）；未确认的候选保持
-        # 非终态转下轮，控制面抖动不再批量误杀（Issue #5469 期望改动 3）。
+        # 非终态转下轮，控制面抖动不再批量误杀（期望改动 3）。
         _batch_threshold = _sweeper_env_int("SWEEPER_DEAD_RUNTIME_BATCH_THRESHOLD", 3, minimum=0)
         if _batch_threshold > 0 and len(_confirmed_runtime_ids) >= _batch_threshold:
             _summary = ", ".join(
@@ -1405,7 +1582,7 @@ def sweep_stuck_agent_tasks_once(queued_stale_minutes: int | None = None,
                  f"{[(t, 'completed' if ok else 'failed') for t, _, _, _, ok in dead]}")
     return fixed
 
-# ===== Issue #4374：bundle / 构建缓存保留上限与清理失败摘流 =====
+# ===== bundle / 构建缓存保留上限与清理失败摘流 =====
 # 只回收「归档副本 / 可重建缓存」，绝不触碰未推送 worktree（worktree 清理仍走
 # worktree_guard 保全闸）。任一轮清理失败 → 本节点凭据置 disk_pressure_state=
 # cleanup_failed，claim 守卫据此摘流；恢复由下一次成功清理或运维手动清除。
@@ -1487,6 +1664,7 @@ def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
     for issue_dir, _dirs in _iter_reset_archives(workspace):
         try:
             cleaned += worktree_guard._prune_archive_snapshots(issue_dir)
+            cleaned += worktree_guard.prune_wip_snapshots(issue_dir)
         except Exception as e:  # noqa: BLE001 - canonical 侧异常不阻断字节回收
             failed += 1
             log.warning(f"sweeper bundle keep prune failed {issue_dir}: {e}")
@@ -1604,14 +1782,15 @@ def _mark_local_disk_pressure(state: str) -> int:
         return 0
 
 
-# ===== Issue #5370：codearts per-task 数据目录残留回收 =====
+# ===== codearts per-task 数据目录残留回收 =====
 # per-task 目录（/var/cache/codearts-tasks/<task>/cli-data）正常由任务 dispose 删除，
 # kill/重启/超时路径不触发 → 存量已出现残留；per-task 目录真正生效后会开始产生
 # opencode.db/日志/checkpoint，不清理会持续累积。这里按 mtime TTL（默认 3 天）兜底回收。
 #
-# 残留指标通路（PR #2879 第 4 轮复审 F1 整改）：worker 最小依赖不含 prometheus_client
-# （Issue #2923）、agent 进程无 /metrics 端点——进程内 Gauge 在真实拓扑永不暴露。
-# 现改为 #4445（tmp janitor）同型：最近一轮扫描值存进程内快照，经
+# 残留指标通路（第 4 轮复审 F1 整改）：worker 最小依赖不含 prometheus_client
+# （）、agent 进程无 /metrics 端点——进程内 Gauge 在真实拓扑永不暴露。
+
+# 现改为 （tmp janitor）同型：最近一轮扫描值存进程内快照，经
 # state_db_maintenance 心跳指标快照随 /api/runtime/heartbeat 上报，控制面落
 # runtime_credentials.codearts_tasks_residual_*（迁移 202612030001），
 # insight 按 host 采样转 grape_node_codearts_tasks_residual_*{host} 序列
@@ -1677,7 +1856,7 @@ def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) 
             except OSError:
                 continue
             size = _codearts_dir_size(path)
-            # PR #2856 QA Optional：活跃任务目录不计入 residual 残留指标——
+            # QA Optional：活跃任务目录不计入 residual 残留指标——
             # 告警语义是「残留」（应被回收的堆积），活跃目录属正常在场，计入会让
             # 忙节点提前触达 >50 目录 / >20GiB 阈值。探测故障（_lookup_ok=False）
             # 无法区分活跃与否，保持计入（fail-closed：查不到 ≠ 没有活跃任务）。
@@ -1699,6 +1878,50 @@ def _sweep_codearts_task_dirs(now: float | None = None, roots=None, probe=None) 
     return cleaned
 
 
+def _sweep_opencode_state_db() -> dict:
+    """Issue #6708：opencode 共享状态库保留/回收（失败显式上报、不摘流）。"""
+    from src.domains.runtime.engine import opencode_state_maintenance as _oc
+    result = _oc.check_state_db_size()
+    cleaned = 1 if result.result == "ok" and result.freed_bytes > 0 else 0
+    return {"cleaned": cleaned, "result": result.result, "reason": result.reason,
+            "freed_bytes": result.freed_bytes}
+
+
+def _worker_log_files() -> list[str]:
+    """待 copytruncate 的重定向日志（无进程内 handler 持有）。
+
+    两类重定向目标：安装脚本写入的 ``<repo>/data/worker.log`` 与 nohup 托管写入的
+    ``~/grape-logs/*.log``。``LOG_DIR`` 内的文件由进程内 handler 持有滚动（滚动
+    offset 在进程手里），copytruncate 会与 handler 冲突 → 一律排除。
+    """
+    files: list[str] = [os.path.join(os.path.dirname(config.LOG_DIR), "worker.log")]
+    gl = os.path.expanduser("~/grape-logs")
+    try:
+        if os.path.isdir(gl):
+            files.extend(os.path.join(gl, n) for n in os.listdir(gl) if n.endswith(".log"))
+    except OSError:
+        pass
+    seen = set()
+    out = []
+    for f in files:
+        key = os.path.abspath(f)
+        if key in seen:
+            continue
+        seen.add(key)
+        if os.path.dirname(os.path.abspath(f)) == os.path.abspath(config.LOG_DIR):
+            continue
+        out.append(f)
+    return out
+
+
+def _sweep_worker_logs() -> None:
+    """Issue #6708：重定向写入的 worker 日志按 maxBytes/backupCount copytruncate 轮转。"""
+    from src.kernel.worker_log_rotation import rotate_copytruncate
+    for path in _worker_log_files():
+        if rotate_copytruncate(path):
+            log.info(f"sweeper rotated oversized worker log: {path}")
+
+
 def sweep_disk_retention_once() -> dict:
     cleaned = failed = 0
     for name, fn in (("bundle", _prune_bundle_retention),
@@ -1710,12 +1933,18 @@ def sweep_disk_retention_once() -> dict:
         except Exception as e:  # noqa: BLE001 - 单类失败不影响另一类，但要摘流
             failed += 1
             log.warning(f"sweeper {name} retention failed: {e}")
-    # Issue #5370：codearts per-task 目录 TTL 回收（本节点每轮照跑）。失败只告警，
+    # codearts per-task 目录 TTL 回收（本节点每轮照跑）。失败只告警，
     # 计入 cleaned，不计入 failed——第三方目录清理失败不得把节点摘流（cleanup_failed）。
     try:
         cleaned += _sweep_codearts_task_dirs()
     except Exception as e:  # noqa: BLE001
         log.warning(f"sweeper codearts tasks sweep failed: {e}")
+    try:
+        _oc = _sweep_opencode_state_db()
+        cleaned += int(_oc.get("cleaned") or 0)
+    except Exception as e:
+        log.warning(f"sweeper opencode state.db retention failed: {e}")
+    _sweep_worker_logs()
     state = "cleanup_failed" if failed else ""
     try:
         _mark_local_disk_pressure(state)
@@ -1733,6 +1962,34 @@ def _sweep_local_disk_once() -> dict:
     except Exception as e:  # noqa: BLE001 - 本机回收失败不得打断 sweeper 循环
         log.warning(f"sweeper local disk retention skipped: {e}")
         return {"cleaned": 0, "failed": 0, "state": ""}
+
+
+def _flush_deferred_terminal_writes_once() -> dict:
+    """Replay terminal writes deferred while the DB was write-locked (Issue #6784).
+
+    执行器进程退出后无法再用内存重试恢复终态，补写记录落在库文件旁由 sweeper
+    在锁释放后幂等重放；锁仍存在则保留到下一轮。
+    """
+    try:
+        from src.domains.runtime.engine.service import flush_deferred_terminal_writes
+        stats = flush_deferred_terminal_writes()
+    except Exception as e:
+        log.warning(f"sweeper terminal-writeback flush failed: {e}")
+        return {}
+    if stats.get("replayed") or stats.get("blocked"):
+        log.info(f"sweeper terminal-writeback: replayed={stats.get('replayed', 0)} "
+                 f"blocked={stats.get('blocked', 0)} failed={stats.get('failed', 0)}")
+    return stats
+
+
+# 交付核实超时只把任务降级为「待复核」，PR 可见性恢复后必须有人重跑
+# 查询，否则待复核记录永久停在 agent_tasks.errors。单轮限量是为了把上游查询的墙钟
+# 开销钉在清扫预算内；窗口外的记录保留为历史（任务的 PR 可见性仍可在详情里查）。
+# 五源：① 代码默认 ② 环境变量 ③ 配置文件（未接入）④ CLI flag（未接入）⑤ 运行时覆盖（未接入）
+# <undecided: 需要 单次反查耗时 P95 + 清扫轮预算 + 待复核结案时延分布（PR 可见性恢复滞后 P50/P95）>
+_PENDING_RECHECK_SWEEP_LIMIT = _env_int("GRAPE_PENDING_RECHECK_SWEEP_LIMIT", 5)
+_PENDING_RECHECK_WINDOW_HOURS = _env_int("GRAPE_PENDING_RECHECK_WINDOW_HOURS", 72)
+_PENDING_RECHECK_SCAN_LIMIT = _env_int("GRAPE_PENDING_RECHECK_SCAN_LIMIT", 200)
 
 
 def sweep_once() -> int:
@@ -1754,22 +2011,41 @@ def sweep_once() -> int:
         # 兜底回收卡 running 僵尸事件（入队/执行失败未更新终态的历史遗留）
         if _has_db_tables:
             try:
+                _rev = _reconverge_terminal_gaps_once()
+                cleaned += int((_rev or {}).get("converged") or 0)
+            except Exception as e:
+                log.warning(f"sweeper terminal-gap reconverge skipped: {e}")
+            try:
                 cleaned += sweep_stuck_events_once()
             except Exception as e:
                 log.warning(f"sweeper stuck-event sweep failed: {e}")
             # 兜底回收悬空 agent_tasks（queued 无 worker 认领 / runtime 已死的 running·dispatched），
-            # 否则需求中心 is_running=true 雷达动画永久亮（sweep_stuck_agent_tasks_once 见 #210 佐证）
+            # 否则需求中心 is_running=true 雷达动画永久亮（sweep_stuck_agent_tasks_once 见 佐证）
             # 「认领了但引擎会话从未建立」的任务：原先只由 agent 主动调 recover-orphans 处理，
-            # agent 一旦卡住任务就永远 running（#87/#88 永久「处理中」的直接原因）。
+            # agent 一旦卡住任务就永远 running（/ 永久「处理中」的直接原因）。
             try:
                 from src.domains.runtime.engine.sweep_no_session import sweep_claim_without_session_once
                 cleaned += sweep_claim_without_session_once()
             except Exception as e:
                 log.warning(f"sweeper claim-without-session sweep failed: {e}")
+            # 先补写被写锁挡下的终态，再判断僵死任务——避免把已 exit=0
+            # 只是没写回的任务误判为 failed（进而在别处被重派）。
+            _flush_deferred_terminal_writes_once()
             try:
                 cleaned += sweep_stuck_agent_tasks_once()
             except Exception as e:
                 log.warning(f"sweeper stuck-task sweep failed: {e}")
+            # 待复核的交付核实记录在此调度重跑，命中关联 PR 即结案。
+            try:
+                from src.domains.runtime.engine.delivery_verify import (
+                    recheck_pending_deliveries_once)
+                cleaned += recheck_pending_deliveries_once(
+                    cursor_factory=_sweep_cursor, commit=_commit,
+                    limit=_PENDING_RECHECK_SWEEP_LIMIT,
+                    window_hours=_PENDING_RECHECK_WINDOW_HOURS,
+                    scan_limit=_PENDING_RECHECK_SCAN_LIMIT)
+            except Exception as e:
+                log.warning(f"sweeper pending-delivery recheck failed: {e}")
         # IM 实例心跳表只增不减（每次重启留一行）→ 周期清理 24h 前的行；
         # 实例靠心跳 UPSERT 自愈（≤10s 重建），见 bot_lease.purge_stale_instances。
         # sqlite_master，MySQL 后端恒为 False，钩子会被整块跳过（实测踩过）。
@@ -1780,14 +2056,14 @@ def sweep_once() -> int:
         except Exception as e:
             log.debug(f"sweeper im-instance purge skipped: {e}")
 
-        # Issue #993 R9：分支守卫状态表只增不减（每分支一行），按 updated_at 做 TTL 清理。
+        # R9：分支守卫状态表只增不减（每分支一行），按 updated_at 做 TTL 清理。
         cleaned += _sweep_branch_guard_state()
         # A7/F4：IM 只增表（去重/入站流水/卡片台账）TTL 清理
         cleaned += _sweep_im_tables()
 
         from src.kernel.repo_key import split_owner_repo
         from src.domains.runtime.engine import repogit
-        # Issue #2041：未推送判定需远端事实复核（ls-remote 鉴权）；单次 sweep 内
+        # 未推送判定需远端事实复核（ls-remote 鉴权）；单次 sweep 内
         # 每仓只解析一次 token，失败降级空串（判定回退本地 ref 链）。
         _tok_cache: dict = {}
 
@@ -1799,6 +2075,9 @@ def sweep_once() -> int:
         if _has_db_tables:
             from src.domains.runtime.engine import repogit
             active = _active_issue_sessions()
+            # 未终态任务的 cwd 一轮探测一次，逐目录删除前比对（免会话
+            # 任务也能保住工作区），避免每个候选目录各查一次 DB。
+            _task_dirs = _active_task_workdirs()
             for repo_key, issue_id in _done_issues():
                 num = str(issue_id or "").lstrip("#")
                 if not num or num == "0":
@@ -1809,16 +2088,17 @@ def sweep_once() -> int:
                     issue_dir = repogit.issue_dir_for(repo_key, agent_type, num)
                     if os.path.isdir(issue_dir):
                         try:
-                            # Issue #2041：删除前过保全守卫（未推送/脏 → 先归档），
+                            # 删除前过保全守卫（未推送/脏 → 先归档），
                             # 守卫拒绝（归档失败）→ 返回 False，不计数（目录保留）。
                             if repogit.cleanup_issue_worktree(repo_key, agent_type, num,
                                                               token=_tok(repo_key),
                                                               base_branch=_sweep_base_branch(repo_key),
-                                                              reason="sweep_done_issue"):
+                                                              reason="sweep_done_issue",
+                                                              active_workdirs=_task_dirs):
                                 cleaned += 1
                         except Exception as e:
                             log.warning(f"sweeper cleanup failed {issue_dir}: {e}")
-                    # Issue #3375：同 Issue 多 PR 工位（issues/<n>/pr-<p>）逐个回收，
+                    # 同 Issue 多 PR 工位（issues/<n>/pr-<p>）逐个回收，
                     # 不再只依赖 zombie TTL 兜底。
                     for _pr in _issue_pr_numbers(repo_key, num):
                         _pr_dir = repogit.issue_dir_for(repo_key, agent_type, num,
@@ -1830,7 +2110,8 @@ def sweep_once() -> int:
                                     repo_key, agent_type, num,
                                     token=_tok(repo_key),
                                     base_branch=_sweep_base_branch(repo_key),
-                                    reason="sweep_done_issue", pr_number=_pr):
+                                    reason="sweep_done_issue", pr_number=_pr,
+                                    active_workdirs=_task_dirs):
                                 cleaned += 1
                         except Exception as e:
                             log.warning(f"sweeper cleanup failed {_pr_dir}: {e}")
@@ -1838,7 +2119,7 @@ def sweep_once() -> int:
         ttl = _ZOMBIE_TTL_DAYS * 86400
         for p in _zombie_issue_dirs(ttl):
             try:
-                # Issue #2041：workdir 删除前过保全闸（未推送/脏 → 先归档，
+                # workdir 删除前过保全闸（未推送/脏 → 先归档，
                 # 归档失败拒绝删除，目录保留待下轮重试）；非 worktree 残留照旧清理。
                 from src.domains.runtime.engine.worktree_guard import (
                     guard_issue_workdir_removal, parse_issue_workdir)
@@ -1849,6 +2130,8 @@ def sweep_once() -> int:
                     continue
                 shutil.rmtree(p, ignore_errors=True)
                 cleaned += 1
+                if not os.path.exists(p):
+                    _clear_deferred_reset_for_removed_workdir(p)
             except Exception as e:
                 log.warning(f"sweeper zombie cleanup failed {p}: {e}")
         # chat / feishu / vod / history 目录 TTL 清理
@@ -1866,7 +2149,7 @@ def sweep_once() -> int:
         # /tmp 全局兜底清理（2026-08-29 修复）：
         # worker /tmp 是 tmpfs（3.7G），被 hermes-acp-*/hermes-results/hermes-iso-*/
         # pytest-of-root/pip-unpack-* 等残留堆积撑满 → curl ENOSPC → 静默安装失败。
-        # issue #238: hermes 隔离目录已迁移到 ~/.cache，此处同步扫描新路径。
+        # hermes 隔离目录已迁移到 ~/.cache，此处同步扫描新路径。
         # _cleanup_task_tmp 在任务完成时清理已知的 agent 工作产物，但异常退出/进程被杀
         # 时残留不被清理。这里在 sweeper 周期（15min）兜底扫描清理过期文件。
         tmp_cleaned = _sweep_tmp_residuals()
@@ -1879,9 +2162,11 @@ def sweep_once() -> int:
         if ws_cleaned:
             log.info(f"sweeper cleaned {ws_cleaned} stale workspace repo dir(s)")
             cleaned += ws_cleaned
-        # Issue #4374：bundle / 构建缓存保留上限 + 清理失败摘流（本节点）。
+        # bundle / 构建缓存保留上限 + 清理失败摘流（本节点）。
         # 持锁分支与未持锁分支共用 _sweep_local_disk_once（见 sweep_loop）。
         cleaned += int((_sweep_local_disk_once() or {}).get("cleaned") or 0)
+        # 进程级 orphan 巡检不在这里跑：它逐候选等宽限期，挂在持锁路径上会把副本互斥锁的
+        # 持有期拉成候选数的倍数；由 sweep_loop 在释放锁之后单独调（本节点每轮一次）。
         if cleaned:
             log.info(f"sweeper cleaned {cleaned} issue workdir(s)")
         return cleaned
@@ -1902,21 +2187,31 @@ def _opencode_staging_roots() -> set:
     return bases
 
 
+def _active_task_status_sql() -> tuple[str, tuple]:
+    """活跃态集合的 SQL 占位符与入参：词表派生自 kernel 的 ``ACTIVE_TASK_STATUSES``。
+
+    域内手抄字面量在词表新增状态时会静默漏掉（``pending_self_report`` 即此类：远端任务
+    进程在 worker 上活着等自报，手抄集合漏掉它就把在跑的任务当孤儿回收）。
+    """
+    from src.kernel.task_states import ACTIVE_TASK_STATUSES
+    return ",".join("?" for _ in ACTIVE_TASK_STATUSES), tuple(ACTIVE_TASK_STATUSES)
+
+
 def _query_active_task_ids() -> tuple[bool, set]:
     ids: set = set()
     try:
         # G-01/A7 棘轮正解：读侧走免锁通道 bulk_read.reader()，不持 db_lock
         # （持锁 fetchall 会让心跳/claim 路径排队，check_async_blocking 拦截）。
         from src.kernel.bulk_read import reader
+        placeholders, statuses = _active_task_status_sql()
         with reader() as c:
-            c.execute("SELECT id FROM agent_tasks "
-                      "WHERE status IN ('queued','dispatched','running')")
+            c.execute(f"SELECT id FROM agent_tasks WHERE status IN ({placeholders})", statuses)
             ids = {str(r[0]) for r in c.fetchall() if r and r[0]}
         return True, ids
     except Exception as e:
         from src.kernel.db_errors import missing_schema
         if missing_schema(e):
-            # 缺表 = 本机无活跃任务概念（不是故障）：照 #2225 口径继续按 TTL 清理。
+            # 缺表 = 本机无活跃任务概念（不是故障）：照 口径继续按 TTL 清理。
             log.debug("sweeper: local agent_tasks unavailable, treating this round as "
                       f"'no active tasks': {e}")
             return True, ids
@@ -1973,7 +2268,7 @@ def _sweep_tmp_residuals() -> int:
     cleaned = 0
 
     # 目录类清理（按前缀 glob + mtime 判断）
-    # hermes 隔离目录已迁移到 ~/.cache（issue #238），同时保留 /tmp 旧路径兜底
+    # hermes 隔离目录已迁移到 ~/.cache（），同时保留 /tmp 旧路径兜底
     # 注意：~/.cache/hermes-acp-homes 是 ACP 模式持久化目录（state.db 续传），不清理；
     # 只清理 hermes-iso-*（executor 临时隔离目录，异常退出时残留）。
     _cache_home = os.path.expanduser("~/.cache")
@@ -2012,11 +2307,11 @@ def _sweep_tmp_residuals() -> int:
             except Exception:
                 pass
 
-    # Issue #2225 / #4445：两条本机 /tmp 清理共用同一次活跃任务探测（口径统一）
+    # / ：两条本机 /tmp 清理共用同一次活跃任务探测（口径统一）
     _active_probe = _query_active_task_ids()
-    # Issue #2225：/tmp/opencode 治理（平铺固定名文件 + 超 TTL 会话子目录）
+    # /tmp/opencode 治理（平铺固定名文件 + 超 TTL 会话子目录）
     cleaned += _sweep_opencode_tmpdirs(_now, probe=_active_probe)
-    # Issue #4445：/tmp 任务派生残留扩面回收（qa*/pr*/verify* 等无标记目录）
+    # /tmp 任务派生残留扩面回收（qa*/pr*/verify* 等无标记目录）
     cleaned += _sweep_tmp_task_residuals(_now, probe=_active_probe)
 
     _file_targets = [
@@ -2055,10 +2350,17 @@ def _sweep_tmp_residuals() -> int:
     return cleaned
 
 def tmp_janitor_metrics_snapshot() -> dict:
-    return {
+    snap = {
         "tmp_janitor_removed_items_total": int(_tmp_janitor_items_total),
         "tmp_janitor_removed_bytes_total": float(_tmp_janitor_bytes_total),
     }
+    # 会话临时根的空间前置探测与既有 /tmp janitor 指标同口径暴露——
+    # 回退/高占用/fail-fast 都是 /tmp 水位问题的前兆，巡检在一个 snapshot 里看全。
+    from src.domains.runtime.engine.session_tmpdir import (
+        session_tmpdir_metrics_snapshot,
+    )
+    snap.update(session_tmpdir_metrics_snapshot())
+    return snap
 
 
 def _tmp_janitor_match(name: str) -> bool:
@@ -2133,7 +2435,7 @@ def _sweep_tmp_task_residuals(now: float | None = None, roots=None, probe=None) 
         log.warning("tmp janitor: active-task lookup failed, skipping this round "
                     "(fail-closed, no deletion)")
         return 0
-    # OPS-1（PR #2245 复审）：worker 侧本进程库可能「表在但无 controller 侧任务行」
+    # OPS-1（复审）：worker 侧本进程库可能「表在但无 controller 侧任务行」
     # （独立 SQLite / 非 owner 库），此时空活跃集不代表没有在跑的任务。空集时把 TTL
     # 抬到 6h 下限并降级告警——仍在运行但 2h 未写盘的 qa*/pr* 目录因此不会被当残留删。
     _ttl = _TMP_JANITOR_TTL_SECONDS
@@ -2290,12 +2592,195 @@ def _sweep_stale_workspace_repos() -> int:
         log.warning(f"sweeper workspace repo scan failed: {e}")
     return cleaned
 
+# ── 进程级 orphan 巡检 ──
+# 任务被打断后 node/server 子进程留在工作区继续跑，目录清了进程还在。归属判据与 executor
+# 收尾同源（os_adapter.dir_within 的 cwd 判据），SIGTERM→SIGKILL 的宽限期取
+# os_adapter.TERM_GRACE_SECONDS，两处升级节奏不分裂。
+# 进程回收不进 `cleaned`（那是目录/文件口径）；计数单独出，经 proc_orphan_metrics_snapshot
+# 随心跳上报。
+# 巡检挂在本节点循环里、**不持副本锁**：逐候选要等一个宽限期，持锁跑会把副本互斥锁的
+# 持有期拉成候选数的倍数。
+_PROC_ORPHAN_MODES = ("on", "dry", "off")
+
+
+def _proc_orphan_mode() -> str:
+    """回收模式：off 不扫；dry 只统计不杀（先观察一轮再转 on）；取值非法按 dry。"""
+    raw = (os.environ.get("SWEEPER_PROC_ORPHAN_MODE") or "on").strip().lower()
+    if raw in _PROC_ORPHAN_MODES:
+        return raw
+    log.warning(f"sweeper: unknown SWEEPER_PROC_ORPHAN_MODE={raw!r}, "
+                "falling back to dry (统计但不回收)")
+    return "dry"
+
+
+_PROC_ORPHAN_MODE = _proc_orphan_mode()
+# 刚被 reparent 的进程可能正处在收尾途中，存活未满阈值的一律保留。
+# 默认 300 为暂定值，无来源：<undecided: 收尾/取消路径 SIGTERM→进程退出的 P99 实测>。
+_PROC_ORPHAN_MIN_AGE_SECONDS = _env_int("SWEEPER_PROC_ORPHAN_MIN_AGE_SECONDS", 300)
+# 单轮回收上限：每个候选要等一个宽限期，上限把一轮巡检的时长封在
+# SWEEPER_PROC_ORPHAN_MAX_PER_ROUND × (宽限 + 单候选扫描) 内，其余候选留到下一轮。
+# 20 为策略性初值，无来源：<undecided: 单轮候选数分布 P95 + 单轮巡检时长预算实测>。
+_PROC_ORPHAN_MAX_PER_ROUND = _env_int("SWEEPER_PROC_ORPHAN_MAX_PER_ROUND", 20)
+
+# 最近一轮巡检结果（worker 端唯一真源；心跳快照与单测直接读）
+_PROC_ORPHAN_SNAPSHOT = {
+    "proc_orphan_removed_total": 0,
+    "proc_orphan_kept_total": 0,
+    "proc_orphan_escalated_total": 0,
+    "proc_orphan_failed_total": 0,
+}
+
+
+def proc_orphan_metrics_snapshot() -> dict:
+    """最近一轮巡检计数（dry 模式的「本应回收」同样计入 removed，观察期才有信号）。"""
+    return dict(_PROC_ORPHAN_SNAPSHOT)
+
+
+def _query_active_task_cwds() -> tuple[bool, set]:
+    """活跃任务的 cwd 集合：落在其中的进程属正在跑的任务，巡检不得回收。"""
+    cwds: set = set()
+    try:
+        from src.kernel.bulk_read import reader
+        placeholders, statuses = _active_task_status_sql()
+        with reader() as c:
+            c.execute(f"SELECT cwd FROM agent_tasks WHERE status IN ({placeholders})", statuses)
+            for row in c.fetchall():
+                if row and row[0]:
+                    cwds.add(os.path.realpath(str(row[0])).rstrip(os.sep))
+        return True, cwds
+    except Exception as e:
+        # 探测失败一律 fail-closed(含 missing_schema: worker 本地库 schema 滞后是常态,
+        # 捷径放行会让唯一保护活跃任务的闸门整轮失效且 probe_failed 仍为 false)
+        from src.kernel.db_errors import missing_schema
+        if missing_schema(e):
+            log.warning("sweeper proc-orphan active-task lookup failed (schema lag): %s", e)
+        else:
+            log.warning(f"sweeper proc-orphan active-task lookup failed: {e}")
+        return False, cwds
+
+
+def _sweep_orphan_processes_once(workspace: str | None = None) -> dict:
+    """进程级 orphan 巡检：回收任务工作区内被遗弃的执行器/测试进程。
+
+    返回 {"removed", "kept", "escalated", "failed", "deferred", "kept_by_reason",
+    "probe_failed"}：removed 只含信号确实送达的进程（dry 模式下为本应回收数）；kept 按
+    保留原因分列，deferred 是本轮上限之外留到下一轮的候选，probe_failed 表示活跃任务
+    探测失败、当轮未回收任何进程。归属判据之外还要命令行佐证，是因为父进程已退出的进程
+    只剩「在同一目录跑过」这一条线索，同目录里人工开的 shell 与任务无关。宿主服务自身
+    进程树与工作区外的进程不进候选集。
+    """
+    result = _proc_orphan_round(workspace)
+    # 原子发布: 整树重建新 dict 一次性替换引用
+    global _PROC_ORPHAN_SNAPSHOT
+    _PROC_ORPHAN_SNAPSHOT = {
+        "proc_orphan_removed_total": int(result["removed"]),
+        "proc_orphan_kept_total": int(result["kept"]),
+        "proc_orphan_escalated_total": int(result["escalated"]),
+        "proc_orphan_failed_total": int(result["failed"]),
+    }
+    return result
+
+
+def _proc_orphan_round(workspace: str | None = None) -> dict:
+    result = {"removed": 0, "kept": 0, "escalated": 0, "failed": 0, "deferred": 0,
+              "kept_by_reason": {}, "probe_failed": False}
+
+    def _keep(reason: str) -> None:
+        result["kept"] += 1
+        result["kept_by_reason"][reason] = result["kept_by_reason"].get(reason, 0) + 1
+
+    if _PROC_ORPHAN_MODE == "off":
+        return result
+    from src.domains.runtime.engine import os_adapter
+    if os_adapter.is_windows():
+        return result
+    root = workspace or config.WORKSPACE_DIR
+    if not root or not os.path.isdir(root):
+        return result
+    probe_ok, active_cwds = _query_active_task_cwds()
+    if not probe_ok:
+        # 探测失败时无从判断谁在跑，当轮全部保留（fail-closed）。
+        result["probe_failed"] = True
+        log.warning("sweeper proc-orphan: active-task lookup failed, all candidates kept "
+                    "this round (fail-closed)")
+        return result
+    procs = os_adapter.task_workspace_processes(
+        root, exclude=os_adapter.ancestor_pids(os.getpid()))
+    # dry 树计数按需惰性取快照(on 路径不付 /proc 二次扫描的代价)。
+    _snap = None
+    _counted: set = set()
+    for pid, info in procs.items():
+        ppid = info.get("ppid") or 0
+        age = info.get("age")
+        if ppid > 1 and os_adapter.proc_alive(ppid):
+            _keep("parent_alive")
+            continue
+        if age is not None and age < _PROC_ORPHAN_MIN_AGE_SECONDS:
+            _keep("young")
+            continue
+        if not os_adapter.cmdline_has_task_marker(info.get("cmdline") or ""):
+            _keep("no_task_marker")
+            continue
+        if any(os_adapter.dir_within(info.get("cwd") or "", base) for base in active_cwds):
+            _keep("active_task")
+            continue
+        if result["removed"] >= _PROC_ORPHAN_MAX_PER_ROUND:
+            result["deferred"] += 1
+            continue
+        if _PROC_ORPHAN_MODE == "dry":
+            # dry 与 on 同量纲: 按共享快照递归数「本应回收的进程树成员数」
+            # (on 的 killed = pid + 递归逃逸 + cwd 反查, dry 用递归后代近似, 数字
+            # 观察期偏保守但同口径可比较)。快照惰性构建且单轮只取一次。
+            if _snap is None:
+                _snap = {q["pid"]: q for q in os_adapter.proc_snapshot()}
+            if pid in _counted:
+                # on 语义里它已被先前候选的整树回收带走(killpg 先收走),
+                # dry 同样只计一次——去重后与 on 的实际回收集合同量纲。
+                continue
+            _counted_before = set(_counted)
+            _seen = set(_counted)  # 先前已回收的不再入树(它们已死, 非本候选新收)
+            _stack = [pid]
+            _seen.add(pid)  # 候选本人也入树
+            while _stack:
+                _cur = _stack.pop()
+                for _q, _qinfo in _snap.items():
+                    if _q not in _seen and _qinfo.get("ppid") == _cur:
+                        _seen.add(_q)
+                        _stack.append(_q)
+            _counted |= _seen
+            _tree = len(_seen) - len(_counted_before)  # 本候选新收数
+            result["removed"] += _tree
+            log.info(f"proc-orphan(dry-run): would remove pid={pid} tree~{_tree} "
+                     f"cwd={info.get('cwd')} cmdline={(info.get('cmdline') or '')[:120]}")
+            continue
+        try:
+            # on 路径与 dry 同口径：单轮只取一次 /proc 快照，逐候选传入
+            # terminate_process_tree 复用，不再每候选付一次全机扫描。
+            if _snap is None:
+                _snap = {q["pid"]: q for q in os_adapter.proc_snapshot()}
+            facts = os_adapter.terminate_process_tree(
+                pid, grace_seconds=os_adapter.TERM_GRACE_SECONDS, workspace=info.get("cwd"),
+                snapshot=_snap)
+        except Exception as e:
+            result["failed"] += 1
+            log.warning(f"sweeper proc-orphan: terminate failed pid={pid}: {e}")
+            continue
+        if facts.get("escalated"):
+            result["escalated"] += 1
+        result["removed"] += len(facts.get("killed") or ())
+        result["failed"] += len(facts.get("failed") or ())
+    log.info(f"proc-orphan(mode={_PROC_ORPHAN_MODE}): removed {result['removed']} "
+             f"kept {result['kept']} escalated {result['escalated']} "
+             f"failed {result['failed']} deferred {result['deferred']}")
+    return result
+
+
 async def sweep_loop():
     import asyncio as _aio
     while True:
         _lock = _ReplicaLock("grape:sweeper:merged")
         if not await _aio.to_thread(_lock.acquire):
-            # Issue #4445 QA Optional + Issue #4374 第四轮 R1：节点本地资源治理
+            # QA Optional + 第四轮 R1：节点本地资源治理
             # （/tmp janitor、bundle/构建缓存保留与 cleanup_failed 摘流）不依赖集群锁。
             # SWEEPER_LOCK_MODE=own 时每轮只有一台节点拿到 `grape:sweeper:merged`，
             # 其余节点若只在本函数内跑，频率就降为 15min×N、摘流信号也只在轮到它持锁
@@ -2316,24 +2801,35 @@ async def sweep_loop():
             except Exception as e:
                 log.warning(f"sweeper(local) disk retention failed: {e}")
             log.debug("sweeper(merged): 另一副本正在清扫，本轮跳过")
-            await _aio.sleep(_SWEEP_INTERVAL)
-            continue
-        _t0 = time.time()
+        else:
+            _t0 = time.time()
+            try:
+                _n = await _aio.to_thread(sweep_once)
+                _el = time.time() - _t0
+                _log_round("merged", _n, _el)
+            except Exception as e:
+                log.warning(f"sweeper loop error: {e}")
+            finally:
+                await _aio.to_thread(_lock.release)
+        # 进程级 orphan 巡检：本节点治理，逐候选等宽限期，放在副本锁之外跑——持锁跑会把
+        # 互相排斥的副本等成候选数的倍数。单轮候选上限见 _PROC_ORPHAN_MAX_PER_ROUND。
         try:
-            _n = await _aio.to_thread(sweep_once)
-            _el = time.time() - _t0
-            _log_round("merged", _n, _el)
+            await _aio.to_thread(_sweep_orphan_processes_once)
         except Exception as e:
-            log.warning(f"sweeper loop error: {e}")
-        finally:
-            await _aio.to_thread(_lock.release)
-        await asyncio.sleep(_SWEEP_INTERVAL)
+            log.warning(f"sweeper(local) proc-orphan sweep failed: {e}")
+        await _aio.sleep(_SWEEP_INTERVAL)
 
 
 def _reconcile_failed_issue_statuses_once() -> dict:
     from src.domains.runtime.issues_center import reconcile_failed_issue_statuses
     with _sweep_cursor() as c:
         return reconcile_failed_issue_statuses(cursor=c)
+
+
+def _reconverge_terminal_gaps_once() -> dict:
+    """任务已终态、事件仍活跃（回报丢失）→ 收敛事件并补跑完成钩子。"""
+    from src.domains.runtime.engine.service import reconverge_terminal_gaps
+    return reconverge_terminal_gaps()
 
 
 async def sweep_events_loop() -> None:
@@ -2351,11 +2847,19 @@ async def sweep_events_loop() -> None:
             # 直接在事件循环里跑会把整个 loop 卡住（health 无响应、Grape 心跳停发 →
             # 引擎被判失联 → 健康分强制 0；py-spy 实证 MainThread 停在
             # sweep_stuck_events_once 的 SSLSocket.read）。
+            # /：先收敛「任务终态 + 事件活跃」的回报丢失缺口。
+            # 必须早于 stuck-event 判死：/converge 路径会按任务真实状态收敛并补跑
+            # auto-advance（A2A 交棒/需求收口），而不是等超时后一律判死。
+            try:
+                _rev = await _aio.to_thread(_reconverge_terminal_gaps_once)
+                cleaned += int((_rev or {}).get("converged") or 0)
+            except Exception as e:
+                log.warning(f"Event sweeper terminal-gap reconverge skipped: {e}")
             try:
                 cleaned += await _aio.to_thread(sweep_stuck_events_once)
             except Exception as e:
                 log.warning(f"Event sweeper stuck-event sweep failed: {e}")
-            # Issue #6669：发布校验——无原始错误的合成补偿仍出现即告警（不再只靠
+            # 发布校验——无原始错误的合成补偿仍出现即告警（不再只靠
             # 人工 grep 日志判断修复是否生效）。被审计的是窗口内已存在记录，不是本轮
             # 清理项，只度量/告警，不并入 cleaned（否则 cleaned 口径失真）。
             try:
@@ -2364,7 +2868,7 @@ async def sweep_events_loop() -> None:
                 await _aio.to_thread(_audit_cascade)
             except Exception as e:
                 log.warning(f"Event sweeper cascade release check failed: {e}")
-            # Issue #5087：失败终态存量自愈——把「最新流水线事件已 failed、无在跑节点、
+            # 失败终态存量自愈——把「最新流水线事件已 failed、无在跑节点、
             # 但 issue.status 仍 active/processing」的卡片回填为 failed，使列表/详情同源。
             try:
                 _rec = await _aio.to_thread(_reconcile_failed_issue_statuses_once)
@@ -2378,6 +2882,8 @@ async def sweep_events_loop() -> None:
                 log.debug(f"Event sweeper im-instance purge skipped: {e}")
 
             active = await _aio.to_thread(_active_issue_sessions)
+            # 未终态任务 cwd 一轮探测一次，供逐目录删除前比对。
+            _task_dirs = await _aio.to_thread(_active_task_workdirs)
             _tok_cache: dict = {}
 
             async def _tok(key: str) -> str:
@@ -2395,19 +2901,20 @@ async def sweep_events_loop() -> None:
                     issue_dir = repogit.issue_dir_for(repo_key, agent_type, num)
                     if os.path.isdir(issue_dir):
                         try:
-                            # Issue #2041：同 sweep_once——守卫拒绝时不计数（目录保留）。
+                            # 同 sweep_once——守卫拒绝时不计数（目录保留）。
                             # cleanup_issue_worktree 内含 git 子进程与 ls-remote，必须入线程池。
-                            # Issue #2281：未推送判定以场景开发基线（GRAPE_WORK_BRANCH）为对比 ref。
+                            # 未推送判定以场景开发基线（GRAPE_WORK_BRANCH）为对比 ref。
                             _gone = await _aio.to_thread(
                                 repogit.cleanup_issue_worktree, repo_key, agent_type, num,
                                 token=await _tok(repo_key),
                                 base_branch=_sweep_base_branch(repo_key),
-                                reason="event_sweep_done_issue")
+                                reason="event_sweep_done_issue",
+                                active_workdirs=_task_dirs)
                             if _gone:
                                 cleaned += 1
                         except Exception as e:
                             log.warning(f"Event sweeper cleanup failed {issue_dir}: {e}")
-                    # Issue #3375：同 Issue 多 PR 工位逐个回收（不再等 zombie TTL）。
+                    # 同 Issue 多 PR 工位逐个回收（不再等 zombie TTL）。
                     for _pr in await _aio.to_thread(_issue_pr_numbers, repo_key, num):
                         _pr_dir = repogit.issue_dir_for(repo_key, agent_type, num,
                                                         pr_number=_pr)
@@ -2419,7 +2926,8 @@ async def sweep_events_loop() -> None:
                                 repo_key, agent_type, num,
                                 token=await _tok(repo_key),
                                 base_branch=_sweep_base_branch(repo_key),
-                                reason="event_sweep_done_issue", pr_number=_pr)
+                                reason="event_sweep_done_issue", pr_number=_pr,
+                                active_workdirs=_task_dirs)
                             if _gone:
                                 cleaned += 1
                         except Exception as e:
@@ -2445,10 +2953,28 @@ async def sweep_tasks_loop() -> None:
         try:
             # 同 sweep_events_loop：同步 pymysql 回收必须入线程池，否则把 worker 的
             # 事件循环卡住 → 心跳停发 → 引擎被判失联（健康分强制 0）。
+            # 先补写被写锁挡下的终态，再判断僵死任务——避免本轮的
+            # 僵死回收把一个已 exit=0 只是没写回的任务误判为 failed。
+            await _aio.to_thread(_flush_deferred_terminal_writes_once)
             cleaned = await _aio.to_thread(sweep_stuck_agent_tasks_once)
             if cleaned:
                 log.info(f"Task sweeper: cleaned {cleaned} stuck tasks")
-            # Issue #4443：排队饿死收敛——queued ∧ runtime_id=0 的任务超软阈值告警一次
+            # 云沙箱双向对账——任务状态错位收敛 + 孤儿沙箱回收（杀箱+归还槽位）。
+            # 兜住 worker 崩溃/网络分区导致终态上报层自身失效的场景（silent timeout 现场）。
+            try:
+                from src.domains.runtime.engine.sandbox_orphan_sweep import (
+                    sweep_sandbox_orphans_once,
+                )
+                _orphan = await _aio.to_thread(
+                    sweep_sandbox_orphans_once,
+                    cursor_factory=_sweep_cursor, commit=_commit)
+                if any(_orphan.values()):
+                    log.info(f"Task sweeper: orphan reconcile {_orphan}")
+                    cleaned += (_orphan.get("task_desync", 0)
+                                + _orphan.get("orphan_sandbox", 0))
+            except Exception as e:
+                log.warning(f"Task sweeper orphan reconcile failed: {e}")
+            # 排队饿死收敛——queued ∧ runtime_id=0 的任务超软阈值告警一次
             # （WARN + 指标）、超硬阈值自动 cancelled，结构性空候选立即 failed；
             # 否则「无引擎可认领」的池任务只会在队列里静默堆积（生产实测 2h53m 零日志）。
             try:
@@ -2461,6 +2987,42 @@ async def sweep_tasks_loop() -> None:
                 cleaned += _starved
             except Exception as e:
                 log.warning(f"Task sweeper starved sweep failed: {e}")
+            # Issue #7405：上游不可达仓的任务兜底收敛——warn 档只按仓汇总告警，
+            # enforce 档经 fail_task 置 failed 并通知归属人；已终态任务不匹配（幂等）。
+            try:
+                from src.domains.runtime.vcs.unreachable_task_convergence import (
+                    sweep_unreachable_repo_tasks_once)
+                _unreach = await _aio.to_thread(sweep_unreachable_repo_tasks_once)
+                if _unreach.get("failed"):
+                    cleaned += int(_unreach.get("failed") or 0)
+            except Exception as e:
+                log.warning(f"Task sweeper unreachable-repo convergence failed: {e}")
+            # Issue #6917：交付核验超时落下的待复核记录按周期复核——查到关联 PR 即结案，
+            # 避免「待复核」只有写入没有闭合路径。
+            try:
+                from src.domains.runtime.engine.delivery_verify import (
+                    recheck_pending_deliveries_once)
+                _rc = await _aio.to_thread(
+                    recheck_pending_deliveries_once,
+                    cursor_factory=_sweep_cursor, commit=_commit,
+                    limit=_PENDING_RECHECK_SWEEP_LIMIT,
+                    window_hours=_PENDING_RECHECK_WINDOW_HOURS,
+                    scan_limit=_PENDING_RECHECK_SCAN_LIMIT)
+                if _rc:
+                    log.info(f"Task sweeper: resolved {_rc} pending delivery recheck(s)")
+            except Exception as e:
+                log.warning(f"Task sweeper pending delivery recheck failed: {e}")
+            # 等待段信号——「已派发未认领」(>900s) / 「已认领未建会话」(>600s)
+            # 只告警不判死（WAITING_CLAIM_FAIL_ENABLED 默认关）；同会话串行占槽只留痕。
+            try:
+                from src.domains.runtime.engine.waiting_claim import sweep_waiting_claim_once
+                _waiting = await _aio.to_thread(sweep_waiting_claim_once,
+                                                cursor_factory=_sweep_cursor,
+                                                commit=_commit)
+                if _waiting:
+                    log.info(f"Task sweeper: emitted {_waiting} waiting-claim signal(s)")
+            except Exception as e:
+                log.warning(f"Task sweeper waiting-claim sweep failed: {e}")
             _log_round("tasks", cleaned, time.time() - _t0)
         except Exception as e:
             log.warning(f"Task sweeper error: {e}")
@@ -2468,7 +3030,7 @@ async def sweep_tasks_loop() -> None:
             await _aio.to_thread(_lock.release)
         await _aio.sleep(_SWEEP_INTERVAL)
 
-# ── Issue #996：Issue 产物（docs/issue-N/*）清理预检 ─────────────────────────
+# ── Issue 产物（docs/issue-N/*）清理预检 ─────────────────────────
 # 由 weekly-10 迁入（原实现 src/domains/runtime/engine/cleanup.py）；守卫命中时保守跳过，绝不绕过。
 from dataclasses import dataclass as _dc
 
@@ -2526,8 +3088,6 @@ def clean_issue_artifacts(scope: ArtifactScope, *,
 from dataclasses import dataclass
 
 from datetime import datetime, timedelta, timezone
-
-from src import config
 
 def _sweep_im_tables() -> int:
     cleaned = 0
@@ -2587,6 +3147,11 @@ def sweep_events_once() -> int:
         # 兜底回收卡 running 僵尸事件（入队/执行失败未更新终态的历史遗留）
         if _has_db_tables:
             try:
+                _rev = _reconverge_terminal_gaps_once()
+                cleaned += int((_rev or {}).get("converged") or 0)
+            except Exception as e:
+                log.warning(f"sweeper terminal-gap reconverge skipped: {e}")
+            try:
                 cleaned += sweep_stuck_events_once()
             except Exception as e:
                 log.warning(f"sweeper stuck-event sweep failed: {e}")
@@ -2597,7 +3162,7 @@ def sweep_events_once() -> int:
             cleaned += purge_stale_instances(older_than_hours=24)
         except Exception as e:
             log.debug(f"sweeper im-instance purge skipped: {e}")
-        # Issue #993 R9：分支守卫状态表只增不减（每分支一行），按 updated_at 做 TTL 清理。
+        # R9：分支守卫状态表只增不减（每分支一行），按 updated_at 做 TTL 清理。
         cleaned += _sweep_branch_guard_state()
         # A7/F4：IM 只增表（去重/入站流水/卡片台账）TTL 清理
         cleaned += _sweep_im_tables()
@@ -2605,7 +3170,10 @@ def sweep_events_once() -> int:
         from src.domains.runtime.engine import repogit
         if _has_db_tables:
             active = _active_issue_sessions()
-            # Issue #2281：与 sweep_once / sweep_events_loop 同口径——清理前过
+            # 未终态任务的 cwd 一轮探测一次，逐目录删除前比对（免会话
+            # 任务也能保住工作区），避免每个候选目录各查一次 DB。
+            _task_dirs = _active_task_workdirs()
+            # 与 sweep_once / sweep_events_loop 同口径——清理前过
             # worktree_guard 保全闸，且未推送判定以场景开发基线为对比 ref。
             _tok_cache: dict = {}
 
@@ -2628,11 +3196,12 @@ def sweep_events_once() -> int:
                                     repo_key, agent_type, num,
                                     token=_tok(repo_key),
                                     base_branch=_sweep_base_branch(repo_key),
-                                    reason="event_sweep_done_issue"):
+                                    reason="event_sweep_done_issue",
+                                    active_workdirs=_task_dirs):
                                 cleaned += 1
                         except Exception as e:
                             log.warning(f"sweeper cleanup failed {issue_dir}: {e}")
-                    # Issue #3375：同 Issue 多 PR 工位逐个回收（不再等 zombie TTL）。
+                    # 同 Issue 多 PR 工位逐个回收（不再等 zombie TTL）。
                     for _pr in _issue_pr_numbers(repo_key, num):
                         _pr_dir = repogit.issue_dir_for(repo_key, agent_type, num,
                                                         pr_number=_pr)
@@ -2643,7 +3212,8 @@ def sweep_events_once() -> int:
                                     repo_key, agent_type, num,
                                     token=_tok(repo_key),
                                     base_branch=_sweep_base_branch(repo_key),
-                                    reason="event_sweep_done_issue", pr_number=_pr):
+                                    reason="event_sweep_done_issue", pr_number=_pr,
+                                    active_workdirs=_task_dirs):
                                 cleaned += 1
                         except Exception as e:
                             log.warning(f"sweeper cleanup failed {_pr_dir}: {e}")
@@ -2660,6 +3230,8 @@ def sweep_events_once() -> int:
                     continue
                 shutil.rmtree(p, ignore_errors=True)
                 cleaned += 1
+                if not os.path.exists(p):
+                    _clear_deferred_reset_for_removed_workdir(p)
             except Exception as e:
                 log.warning(f"sweeper zombie cleanup failed {p}: {e}")
         # chat / feishu / vod / history 目录 TTL 清理
@@ -2693,14 +3265,42 @@ def sweep_events_once() -> int:
 
 def sweep_tasks_once() -> int:
     cleaned = 0
+    # 僵死回收前先补写被写锁挡下的终态。
+    _flush_deferred_terminal_writes_once()
     try:
         cleaned += sweep_stuck_agent_tasks_once()
     except Exception as e:
         log.warning(f"sweeper stuck-task sweep failed: {e}")
-    # Issue #4443：排队饿死收敛（与 sweep_tasks_loop 同口径，供单次调用方复用）
+    # 排队饿死收敛（与 sweep_tasks_loop 同口径，供单次调用方复用）
     try:
         from src.domains.runtime.engine.queue_starve import sweep_queue_starved_once
         cleaned += sweep_queue_starved_once(cursor_factory=_sweep_cursor, commit=_commit)
     except Exception as e:
         log.warning(f"sweeper starved-task sweep failed: {e}")
+    # Issue #7405：上游不可达仓的任务兜底收敛（与 sweep_tasks_loop 同口径）。
+    try:
+        from src.domains.runtime.vcs.unreachable_task_convergence import (
+            sweep_unreachable_repo_tasks_once)
+        cleaned += int(sweep_unreachable_repo_tasks_once().get("failed") or 0)
+    except Exception as e:
+        log.warning(f"sweeper unreachable-repo convergence failed: {e}")
+    # Issue #6917：待复核记录周期复核结案（与 sweep_tasks_loop 同口径）。
+    try:
+        from src.domains.runtime.engine.delivery_verify import (
+            recheck_pending_deliveries_once)
+        cleaned += recheck_pending_deliveries_once(
+            cursor_factory=_sweep_cursor, commit=_commit,
+            limit=_PENDING_RECHECK_SWEEP_LIMIT,
+            window_hours=_PENDING_RECHECK_WINDOW_HOURS,
+            scan_limit=_PENDING_RECHECK_SCAN_LIMIT)
+    except Exception as e:
+        log.warning(f"sweeper pending delivery recheck failed: {e}")
+    # 等待段信号（waiting_claim / claimed_no_session），只告警不判死。
+    try:
+        from src.domains.runtime.engine.waiting_claim import sweep_waiting_claim_once
+        _waiting = sweep_waiting_claim_once(cursor_factory=_sweep_cursor, commit=_commit)
+        if _waiting:
+            log.info(f"sweeper emitted {_waiting} waiting-claim signal(s)")
+    except Exception as e:
+        log.warning(f"sweeper waiting-claim sweep failed: {e}")
     return cleaned

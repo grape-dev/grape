@@ -26,6 +26,7 @@ def _app_id():
 
 class TestSeenMsgIds:
     def _clean(self, app_id):
+        ss._reset_for_tests(app_id)
         with db_lock:
             db.cursor().execute("DELETE FROM bot_seen_messages WHERE app_id=?", (app_id,))
             db.commit()
@@ -33,17 +34,22 @@ class TestSeenMsgIds:
     def test_persist_then_load(self):
         app = _app_id()
         try:
-            ss._persist_seen_msg_id(app, "msg-1")
-            ss._persist_seen_msg_id(app, "msg-1")  # 幂等
-            ss._persist_seen_msg_id(app, "msg-2")
-            loaded = ss._load_seen_msg_ids(app)
-            assert loaded == {"msg-1", "msg-2"}
+            assert ss.check_and_mark_seen(app, "msg-1") is True
+            assert ss.check_and_mark_seen(app, "msg-1") is False  # 幂等
+            assert ss.check_and_mark_seen(app, "msg-2") is True
+            assert ss.flush_seen_msg_ids(app) == 2
+            ss._reset_for_tests(app)  # 模拟重启：清内存态后再从 DB 装载
+            loaded = ss.load_seen_ids(app)
+            assert set(loaded) == {"msg-1", "msg-2"}
         finally:
             self._clean(app)
 
     def test_load_returns_empty_when_none(self):
         app = _app_id()
-        assert ss._load_seen_msg_ids(app) == set()
+        try:
+            assert ss.load_seen_ids(app) == []
+        finally:
+            ss._reset_for_tests(app)
 
     def test_cleanup_removes_expired(self):
         app = _app_id()
@@ -51,12 +57,12 @@ class TestSeenMsgIds:
             with db_lock:
                 c = db.cursor()
                 c.execute("INSERT INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
-                          (app, "old", time.time() - fa._SEEN_MSG_TTL - 100))
+                          (app, "old", time.time() - ss._SEEN_MSG_TTL - 100))
                 c.execute("INSERT INTO bot_seen_messages (app_id, message_id, seen_at) VALUES (?,?,?)",
                           (app, "new", time.time()))
                 db.commit()
-            ss._cleanup_seen_msg_ids(app)
-            loaded = ss._load_seen_msg_ids(app)
+            ss.cleanup_seen_msg_ids(app)
+            loaded = ss.load_seen_ids(app)
             assert "old" not in loaded and "new" in loaded
         finally:
             self._clean(app)

@@ -41,7 +41,7 @@ def st_db(monkeypatch):
     import src.kernel.session_manager as sm
     monkeypatch.setattr(sm, "db", c)
     monkeypatch.setattr(sm, "db_lock", threading.RLock())
-    from src.api import pipeline_config as pc
+    from src.domains.mgmt import pipeline_config as pc
     monkeypatch.setattr(pc, "_SCENE_CACHE", {})
     yield c
     c.close()

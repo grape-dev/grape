@@ -177,6 +177,8 @@ def test_github_webhook_dispatch_via_provider_config(mock_vcs_http, fake_bot_sou
     monkey_src = rm._github_req
     try:
         rm._github_req = mock_vcs_http.req  # find_existing_github_webhook 走 _github_req
+        mock_vcs_http.script["https://api.github.com/repos/own/repo/hooks"] = [
+            {"id": 1, "config": {"url": "https://other/hook"}}]
         assert cfg["find_webhook"]("gh-tok", "own", "repo", "https://x/hook") is None
     finally:
         rm._github_req = monkey_src
@@ -222,6 +224,9 @@ def test_new_platform_reuses_webhook_family_via_card(mock_vcs_http, fake_bot_sou
     monkey_src = rm._github_req
     try:
         rm._github_req = mock_vcs_http.req
+        mock_vcs_http.script[
+            "https://gitea.example.com/api/v1/repos/own/repo/hooks"] = [
+            {"id": 1, "config": {"url": "https://other/hook"}}]
         assert cfg["find_webhook"]("gitea-tok", "own", "repo", "https://x/hook") is None
     finally:
         rm._github_req = monkey_src

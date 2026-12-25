@@ -56,7 +56,7 @@ def test_uc24_env_dispatch_chain():
     get_repo_bot_token（TokenResolver 包装）。SQL 直查 grape_t_repo_credentials /
     managed_repos 表即红（注释提及不触发；env 派发的 token 必须带级别/
     过期语义）。"""
-    # 路径锚定：canonical 模块（arch 布局 domains/runtime/pipeline/）；src/api/event_pipeline.py
+    # 路径锚定：canonical 模块（arch 布局 domains/runtime/pipeline/）；src/domains/runtime/pipeline/event_pipeline.py
     # 已是纯 sys.modules 别名 shim（Issue #699），文本面无函数体——按 shim 读会假红。
     ep_src = (_SRC / "domains" / "runtime" / "pipeline" / "event_pipeline.py").read_text(encoding="utf-8")
     body = _func_source(ep_src, "_inject_linked_repo_tokens")

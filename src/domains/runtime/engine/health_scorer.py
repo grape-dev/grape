@@ -33,6 +33,7 @@ import threading
 import time
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
+from typing import NamedTuple
 
 from src.kernel.config import log
 from src.kernel.lock_instrument import lock_owner
@@ -43,8 +44,19 @@ from src.domains.runtime.engine.finish_reason import counts_as_success
 from src.domains.runtime.engine.sandbox_resource import (
     PROBE_EVIDENCE_TTL_SECONDS as PROBE_EVIDENCE_TTL_SECONDS_SHARED,
 )
+# Issue #7470：并发占用的唯一判据与状态值登记在 health，健康分级只引用，不另持字面量。
+from src.domains.runtime.engine.health import (
+    PROBE_CONCURRENT_STATUS as _PROBE_CONCURRENT_STATUS,
+    is_concurrent_occupied as _is_concurrent_occupied,
+)
+from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 
 # ===== 配置（可环境变量调优）=====
+
+# Issue #6831：统计口径单一来源。machine_health_detail 要把「窗口/计入终态/
+# 排除类别」原样回带给调用方，路由不得另写字面量；快照 SQL 与聚合也引用这里。
+_COUNTED_STATUSES = ("completed", "failed", "cancelled", "timeout_failed")
+_EXCLUDED_FAILURE_CATEGORIES = ("sandbox_resource",)
 
 _WINDOW_DAYS = int(os.environ.get("HEALTH_WINDOW_DAYS", "7"))
 _CACHE_TTL = int(os.environ.get("HEALTH_CACHE_TTL", "60"))
@@ -61,6 +73,11 @@ _HEARTBEAT_STALE_SECONDS = int(os.environ.get("HEALTH_HEARTBEAT_STALE_SECONDS", 
 # max(100, 15×3)=100 保持现网行为不变。
 _HEARTBEAT_INTERVAL_SECONDS = float(os.environ.get("RUNTIME_HEARTBEAT_INTERVAL", "15"))
 _HEARTBEAT_MISSES_THRESHOLD = int(os.environ.get("HEALTH_HEARTBEAT_MISSES_THRESHOLD", "3"))
+# Issue #7470：探活单次/瞬时失败（启动并发占用、一次超时）不等于引擎不可用。
+# probe_fail_count 未达此数时只标 degraded 并保留原分；达到后视为结构性失败置 0。
+# 默认 2 与心跳落库 probe_fail_count+1>=2 → healthy=0 同尺。
+_HEARTBEAT_PROBE_TRANSIENT_FAILS = int(os.environ.get(
+    "HEALTH_PROBE_TRANSIENT_FAILS", "2"))
 
 
 def _heartbeat_stale_threshold() -> int:
@@ -297,6 +314,38 @@ def _snapshot_read_lock():
     return _lock()
 
 
+class _TaskStatsRow(NamedTuple):
+    status: object
+    completed_at: object
+    exit_code: object = None
+    failure_category: str = ""
+    task_id: object = ""
+    result_text: object = ""
+    errors: object = None
+
+
+def _normalize_task_row(raw) -> _TaskStatsRow:
+    if isinstance(raw, _TaskStatsRow):
+        return raw
+    it = iter(raw)
+    status = next(it, "")
+    completed_at = next(it, "")
+    exit_code = next(it, None)
+    category = next(it, "")
+    task_id = next(it, "")
+    result_text = next(it, "")
+    errors = next(it, None)
+    return _TaskStatsRow(
+        status=status,
+        completed_at=completed_at,
+        exit_code=exit_code,
+        failure_category=str(category or ""),
+        task_id=task_id if task_id is not None else "",
+        result_text=result_text if result_text is not None else "",
+        errors=errors,
+    )
+
+
 def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     """Issue #3927：短锁快照读——只取行，不做聚合。
 
@@ -315,13 +364,15 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     try:
         from src.domains.runtime.engine.result_validity import zero_delivery_categories
         _zc = zero_delivery_categories()
-        _old_cols = "status, completed_at, exit_code, failure_category, id"
-        _new_cols = "status, completed_at, exit_code, '' AS failure_category, id"
+        _seg_ph = ",".join("?" for _ in _COUNTED_STATUSES)
+        _base_cols = ("status", "completed_at", "exit_code")
+        _optional = ("failure_category", "id", "result_text", "errors")
+        from src.domains.runtime.schema_probe import available_columns
 
-        def _page_query(c, cursor) -> list:
-            where = ("WHERE runtime_id=? AND created_at >= ? "
-                     "AND status IN ('completed','failed','cancelled','timeout_failed') ")
-            params = [runtime_id, window]
+        def _page_query(c, cols, cursor) -> list:
+            where = (f"WHERE runtime_id=? AND created_at >= ? "
+                     f"AND status IN ({_seg_ph}) ")
+            params = [runtime_id, window, *_COUNTED_STATUSES]
             if cursor is not None:
                 _comp, _id = cursor
                 if _comp is None:
@@ -332,32 +383,40 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
                               "OR completed_at IS NULL) ")
                     params.extend([_comp, _comp, _id])
             params.append(_SNAPSHOT_PAGE_SIZE)
-            try:
-                c.execute(
-                    f"SELECT {_old_cols} FROM agent_tasks {where} "
-                    "ORDER BY completed_at DESC, id DESC LIMIT ?",
-                    params)
-                return list(c.fetchall() or [])
-            except Exception as e:
-                log.warning(
-                    f"health_scorer: snapshot page legacy-columns query failed "
-                    f"runtime={runtime_id}: {e}")
             c.execute(
-                f"SELECT {_new_cols} FROM agent_tasks {where} "
-                "ORDER BY completed_at DESC, id DESC LIMIT ?",
-                params)
-            return list(c.fetchall() or [])
+                "SELECT " + ", ".join(cols) + " FROM agent_tasks " + where +
+                "ORDER BY completed_at DESC, id DESC LIMIT ?", params)
+            out = []
+            for _row in list(c.fetchall() or []):
+                _data = dict(zip(cols, _row))
+                out.append(_TaskStatsRow(
+                    status=_data.get("status"),
+                    completed_at=_data.get("completed_at"),
+                    exit_code=_data.get("exit_code"),
+                    failure_category=_data.get("failure_category") or "",
+                    task_id=(_data.get("id")
+                             if _data.get("id") is not None else ""),
+                    result_text=(_data.get("result_text")
+                                 if _data.get("result_text") is not None else ""),
+                    errors=_data.get("errors"),
+                ))
+            return out
 
         _cursor = None
         with lock_owner(f"health:stats:{runtime_id}"):
+            with _snapshot_read_lock():
+                _c0 = _db().cursor()
+                _cols = list(_base_cols) + available_columns(
+                    _c0, "agent_tasks", _optional)
             while True:
                 with _snapshot_read_lock():
                     c = _db().cursor()
-                    _page = _page_query(c, _cursor)
+                    _page = _page_query(c, _cols, _cursor)
                 rows.extend(_page)
                 if len(_page) < _SNAPSHOT_PAGE_SIZE:
                     break
-                _cursor = (_page[-1][1], _page[-1][4])
+                _last = _page[-1]
+                _cursor = (_last.completed_at, _last.task_id)
             with _snapshot_read_lock():
                 c = _db().cursor()
                 c.execute(
@@ -407,56 +466,51 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
     failed_platform_effective = 0
     consec = 0
     last_failure_at = ""
+    last_failure_task_id = ""
     last_self_failure_at = ""
 
-    def _is_failed(st_row, exit_row):
-        if st_row in ("failed", "timeout_failed"):
+    def _is_failed(row):
+        if row.status in ("failed", "timeout_failed"):
             return True
-        # Issue #4902：completed 的成败统一复用终态模块的成功判据
-        # （completed + 非零退出不是成功交付），避免健康分与 finish_reason 分叉。
-        if st_row == "completed":
-            return not counts_as_success(status=st_row, exit_code=exit_row)
+        if row.status == "completed":
+            failure_info = ({"finish_reason": row.failure_category}
+                            if row.failure_category else None)
+            return not counts_as_success(
+                status=row.status, exit_code=row.exit_code, errors=row.errors,
+                result=row.result_text or "", failure_info=failure_info)
         return False
 
     from src.domains.runtime.engine.health import parse_dt
     _rows = []
     for raw in rows:
-        st, comp_at = raw[0], raw[1]
-        exit_row = raw[2] if len(raw) > 2 else None
-        # Issue #4888：failure_category 参与聚合；旧库缺列时 len(raw) <= 3，category 视为空。
-        category = str(raw[3] or "") if len(raw) > 3 else ""
-        _rows.append((st, comp_at, exit_row, category))
-        if category == "sandbox_resource":
-            # 沙箱平台限流/资源耗尽不是引擎失败——不参与 total/failed/连败统计
-            # （平台恢复后健康分立即回升，不占用失败预算）。
-            # Issue #4848：单独计数透出，平台侧拒绝不静默丢弃。
+        row = _normalize_task_row(raw)
+        _rows.append(row)
+        if row.failure_category in _EXCLUDED_FAILURE_CATEGORIES:
             failed_platform += 1
-            if comp_at and comp_at >= decay:
+            if row.completed_at and row.completed_at >= decay:
                 failed_platform_effective += 1
             continue
         total += 1
-        if _is_failed(st, exit_row):
+        if _is_failed(row):
             failed += 1
-            if comp_at and comp_at >= decay:
+            if row.completed_at and row.completed_at >= decay:
                 failed_effective += 1
-            if comp_at:
-                _ca_ts = parse_dt(comp_at)
+            if row.completed_at:
+                _ca_ts = parse_dt(row.completed_at)
                 _ls_ts = parse_dt(last_self_failure_at) if last_self_failure_at else None
                 if _ca_ts is not None and (_ls_ts is None or _ca_ts > _ls_ts):
-                    last_self_failure_at = comp_at
-        elif st == "completed":
+                    last_self_failure_at = row.completed_at
+        elif row.status == "completed":
             completed += 1
-    # rows 已按 completed_at DESC 排序：连续失败统计到第一个非失败为止
-    # （与原 SQL `ORDER BY completed_at DESC LIMIT 50` 口径一致，最多看 50 条）。
-    # sandbox_resource 行透明跳过（不打断连败链，也不增加连败计数）。
-    for idx, (st, comp_at, exit_row, category) in enumerate(_rows):
+    for idx, row in enumerate(_rows):
         if idx >= 50:
             break
-        if category == "sandbox_resource":
+        if row.failure_category in _EXCLUDED_FAILURE_CATEGORIES:
             continue
-        if _is_failed(st, exit_row):
-            if not last_failure_at and comp_at:
-                last_failure_at = comp_at
+        if _is_failed(row):
+            if not last_failure_at and row.completed_at:
+                last_failure_at = row.completed_at
+                last_failure_task_id = row.task_id
             consec += 1
         else:
             break
@@ -475,6 +529,7 @@ def _aggregate_task_rows(rows: list, decay: str, last_status: str = "",
         "failed_platform_effective": failed_platform_effective,
         "consecutive_failures": consec,
         "last_failure_at": last_failure_at,
+        "last_failure_task_id": last_failure_task_id,
         "last_self_failure_at": last_self_failure_at,
         "last_status": last_status or "",
         # Issue #6405：零有效交付计数（独立维度，不参与健康分公式）。
@@ -508,33 +563,32 @@ def _fetch_task_stats(runtime_id: int) -> dict:
     window = _to_sql_utc(_effective_window_start(runtime_id))
     decay = _decay_start()
     rows, last_status, zero_delivery = _snapshot_task_rows(runtime_id, window)
-    return _aggregate_task_rows(rows, decay, last_status=last_status,
-                                zero_delivery=zero_delivery)
+    stats = _aggregate_task_rows(rows, decay, last_status=last_status,
+                                 zero_delivery=zero_delivery)
+    # Issue #6831：透出本次实际使用的统计窗口起点（含重置赦免），供详情回带口径。
+    stats["window_start"] = window
+    return stats
 
 
-def _fetch_heartbeat(runtime_id: int) -> bool:
-    """查询 agent_runtimes 的可达性（心跳 + 状态 + 探活；Issue #135 / #5126）。
+def _heartbeat_state(runtime_id: int) -> dict:
+    """查询 agent_runtimes 的可达性分级（心跳 + 状态 + 探活；Issue #135 / #5126 / #7470）。
 
-    本机直连引擎（credential_id=0）与远端 worker（credential_id>0）判定口径不同：
-    - 本机 direct 引擎：其 last_seen_at 只由 local probe 每 600s 刷新一次，若按心跳超时
-      阈值（_HEARTBEAT_STALE_SECONDS，默认 100s）判定会长期误判失联 → 健康分强制 0 →
-      claim_by_tag 永不认领本机引擎（seq#2310 队列停摆根因）。localhost 探活写侧
-      （public.upsert_local_runtimes）无论成败都写 status=online，硬失败只落
-      healthy=0 + probe_status=failed——故此分支 6 列行可用时按 installed+healthy
-      真值判定并叠加探活硬失败闸（与远端同一 `PROBE_FAILURE_STATUSES` 口径）；
-      仅 3 列旧库回退保留 status==online 口径（不因列缺失判死）。
-    - 远端 worker：复用 `health.is_engine_reachable` 单一真源——status ∈ {online,active}
-      + healthy==1 + 心跳新鲜 + probe_status 非失败。旧实现只判 last_seen_at，
-      导致「status=offline / 探活失败 + last_seen 新鲜 → 心跳 True → total=0 → 100 分」
-      掩盖真实不可用（Issue #5126 现场 18049/18050）。
+    返回 {"alive": bool, "state": "online"|"degraded"|"offline", "reason": str}：
+    - `heartbeat_expired`：远端 last_seen 超过阈值（默认 max(100s, 15s×3)）→ 真离线，健康分置 0。
+    - `probe_transient`：心跳新鲜、探活单次失败（probe_fail_count 未达阈值）→ 瞬时不可达，
+      alive=True 保留原分。
+    - `concurrent_occupied`：探活失败原因是启动期并发占用 → 降级保留原分。
+    - `heartbeat_lost` / `probe_failed`：status 非在线、healthy≠1 或结构性探活失败 → 离线。
+    - `online`：可达。
 
-    返回 True 表示可达，False 表示失联/不可用。旧库缺 healthy/installed/probe_status
-    列时回退 3 列快照（只判心跳，行为与改动前一致），不因列缺失把全部引擎判死。
+    本机 direct 引擎（credential_id=0）的 last_seen_at 只由 local probe 每 600s 刷新，
+    不按远端心跳阈值判死；6 列以上行按 installed+healthy 真值判定（探活瞬时失败降级），
+    3 列旧库回退保留 status==online 口径。远端沿用 `health.is_engine_reachable` 的
+    status/healthy/last_seen 口径，并把探活失败按瞬时/结构性分流。
     """
     from src.domains.runtime.engine.health import (
         PROBE_FAILURE_STATUSES,
-        engine_health_ok,
-        is_engine_reachable,
+        parse_dt,
     )
     try:
         with _lock():
@@ -542,48 +596,96 @@ def _fetch_heartbeat(runtime_id: int) -> bool:
             try:
                 c.execute(
                     "SELECT credential_id, status, last_seen_at, healthy, installed, "
-                    "probe_status FROM agent_runtimes WHERE id=?",
-                    (runtime_id,))
-            except Exception:
-                c.execute(
-                    "SELECT credential_id, status, last_seen_at "
+                    "probe_status, COALESCE(probe_fail_count,0), "
+                    "COALESCE(probe_reason,''), COALESCE(probe_error,'') "
                     "FROM agent_runtimes WHERE id=?",
                     (runtime_id,))
+            except Exception:
+                try:
+                    c.execute(
+                        "SELECT credential_id, status, last_seen_at, healthy, installed, "
+                        "probe_status FROM agent_runtimes WHERE id=?",
+                        (runtime_id,))
+                except Exception:
+                    c.execute(
+                        "SELECT credential_id, status, last_seen_at "
+                        "FROM agent_runtimes WHERE id=?",
+                        (runtime_id,))
             row = c.fetchone()
         if not row:
-            return False  # 引擎不存在 → 失联
+            return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
         credential_id = row[0] or 0
         status = (row[1] or "") if row[1] is not None else ""
         last_seen_at = row[2]
-        # 旧库回退（3 列）→ healthy/installed/probe 未知，仅此旧口径补 healthy=1
-        # 跳过健康闸，维持改动前的 last_seen 心跳口径；新库列存在但值为 NULL 属
-        # 「列缺失值」而非「旧库」，交 engine_health_ok 判 unhealthy（Issue #5126
-        # Optional：避免 NULL 被 fail-open 归为健康）。
         if len(row) > 3:
             healthy = row[3]
             installed = row[4] if len(row) > 4 else None
             probe_status = row[5] if len(row) > 5 else None
         else:
             healthy, installed, probe_status = 1, None, None
+        # 探活失败计数/原因：旧库或缺列 → None 表示「不可知」，按结构性失败处理，
+        # 保持 #5126 的「探活失败优先于心跳」语义不被旧库降级悄悄放宽。
+        probe_fail_count = row[6] if len(row) > 6 else None
+        probe_reason = (row[7] or "") if len(row) > 7 else ""
+        probe_error = (row[8] or "") if len(row) > 8 else ""
+        probe_status_norm = (probe_status or "").strip().lower()
+        concurrent = _is_concurrent_occupied(probe_status_norm, probe_reason, probe_error)
+        probe_failed = probe_status_norm in PROBE_FAILURE_STATUSES or concurrent
+        if probe_fail_count is None:
+            transient = False
+        else:
+            transient = (probe_failed and not concurrent
+                         and int(probe_fail_count) < _HEARTBEAT_PROBE_TRANSIENT_FAILS)
+
+        def _degraded(reason: str) -> dict:
+            return {"alive": True, "state": "degraded", "reason": reason}
+
         if credential_id == 0:
-            # 本机直连引擎：last_seen_at 写节奏慢（local probe 600s），不按心跳超时判失联。
-            # 6 列行可用时改用 installed+healthy 真值（online 状态由 local probe 维护但
-            # 探活硬失败仍写 online，故不能只看 status），并叠加探活硬失败闸；3 列旧库
-            # 回退保留 status==online 口径，不因列缺失判死（Issue #5126 Required）。
+            # 本机直连：status 由 local probe 维护（失败也写 online），真值看 installed/healthy。
             if len(row) <= 3:
-                return status == "online"
-            if (probe_status or "").strip().lower() in PROBE_FAILURE_STATUSES:
-                return False
-            return engine_health_ok(
-                0, status, healthy, installed, last_seen_at,
-                stale_seconds=_heartbeat_stale_threshold())
-        return is_engine_reachable(
-            credential_id, status, healthy, installed, last_seen_at,
-            probe_status=probe_status,
-            stale_seconds=_heartbeat_stale_threshold())
+                ok = status == "online"
+                return {"alive": ok, "state": "online" if ok else "offline",
+                        "reason": "" if ok else "heartbeat_lost"}
+            if installed is not None and not installed:
+                return {"alive": False, "state": "offline", "reason": "probe_failed"}
+            if (healthy if healthy is not None else 0) != 1:
+                return {"alive": False, "state": "offline", "reason": "probe_failed"}
+            if probe_failed:
+                if concurrent:
+                    return _degraded(_PROBE_CONCURRENT_STATUS)
+                if transient:
+                    return _degraded("probe_transient")
+                return {"alive": False, "state": "offline", "reason": "probe_failed"}
+            return {"alive": True, "state": "online", "reason": ""}
+
+        # 远端 worker：status/healthy/心跳新鲜度是真离线判据。
+        if status not in ("online", "active"):
+            return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
+        if (healthy if healthy is not None else 0) != 1:
+            return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
+        ts = parse_dt(last_seen_at or "")
+        if ts is None:
+            return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
+        if (_utcnow().timestamp() - ts) > _heartbeat_stale_threshold():
+            return {"alive": False, "state": "offline", "reason": "heartbeat_expired"}
+        if probe_failed:
+            if concurrent:
+                return _degraded(_PROBE_CONCURRENT_STATUS)
+            if transient:
+                return _degraded("probe_transient")
+            return {"alive": False, "state": "offline", "reason": "probe_failed"}
+        return {"alive": True, "state": "online", "reason": ""}
     except Exception as e:
         log.warning(f"health_scorer: fetch_heartbeat failed for runtime={runtime_id}: {e}")
-        return False
+        return {"alive": False, "state": "offline", "reason": "heartbeat_lost"}
+
+
+def _fetch_heartbeat(runtime_id: int) -> bool:
+    """可达性布尔结果（分级判定见 `_heartbeat_state`）。
+
+    瞬时探活失败 / 并发占用属 degraded：alive=True，保留原分。
+    """
+    return bool(_heartbeat_state(runtime_id).get("alive"))
 
 
 def _derive_health_flag(data: dict) -> dict:
@@ -740,6 +842,48 @@ try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支�
 except Exception as _e:  # noqa: BLE001
     _sandbox_auto_reset_total = None
     log.warning(f"sandbox health auto-reset counter unavailable: {type(_e).__name__}: {_e}")
+
+
+# Issue #7470 QA（架构 A13）：健康态跃迁与强制重算都是会改变派发资格的生产事件，
+# 只有结构化日志时无法按事件/原因做速率与告警；这里补 Counter 可聚合序列。
+# 注册失败降级 None（worker 包无 prometheus_client），不阻断健康分主链路；
+# 重导入经 registry 锚点复用同一实例，避免 DuplicateTimeseries。
+_HEALTH_TRANSITION_ANCHOR = "_grape_runtime_health_transition_total"
+_RECALC_ANCHOR = "_grape_runtime_machine_health_recalc_total"
+_health_transition_total = None
+_health_recalc_total = None
+
+
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _health_transition_total = _obs_counter_mod.register(
+        _HEALTH_TRANSITION_ANCHOR,
+        "grape_runtime_health_transition_total",
+        "runtime health score/degraded transitions by event and reason (issue #7470)",
+        ["event", "reason"])
+except Exception as _e:  # noqa: BLE001
+    _health_transition_total = None
+    log.warning(f"health transition counter unavailable: {type(_e).__name__}: {_e}")
+
+try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+    _health_recalc_total = _obs_counter_mod.register(
+        _RECALC_ANCHOR,
+        "grape_runtime_machine_health_recalc_total",
+        "forced runtime health recalc calls by outcome (issue #7470)",
+        ["outcome"])
+except Exception as _e:  # noqa: BLE001
+    _health_recalc_total = None
+    log.warning(f"machine health recalc counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def metrics_health_transition(event: str, reason: str) -> None:
+    """健康跃迁计数（event=health_zeroed/health_recovered/...，reason=原因码）。"""
+    _obs_counter_mod.increment(
+        _health_transition_total, event=event, reason=reason or "unknown")
+
+
+def metrics_machine_health_recalc(outcome: str) -> None:
+    """强制重算入口调用计数（outcome=ok/not_found）。"""
+    _obs_counter_mod.increment(_health_recalc_total, outcome=outcome or "unknown")
 
 
 def _sandbox_auto_reset_enabled() -> bool:
@@ -904,7 +1048,80 @@ def _maybe_auto_reset_sandbox(runtime_id: int, stats: dict, heartbeat_alive: boo
     return _write_auto_reset(runtime_id, stats, score, probe_streak, reason)
 
 
+def _stats_caliber_fields(window_start: str = "") -> dict:
+    """Issue #6831：统计口径字段——窗口天数/实际起点、计入终态集合、整行排除的失败类别。
+
+    与 `_snapshot_task_rows` / `_aggregate_task_rows` 引用同一组常量，
+    详情路由只透传，不另立字面量。`window_start` 取本次快照实际使用的 SQL 窗口
+    （含健康分重置赦免），调用方不能据 `stats_window_days` 反推。
+    """
+    return {
+        "stats_window_days": _WINDOW_DAYS,
+        "stats_window_start": window_start or _to_sql_utc(_window_start()),
+        "counted_statuses": list(_COUNTED_STATUSES),
+        "excluded_failure_categories": list(_EXCLUDED_FAILURE_CATEGORIES),
+    }
+
+
+def _log_health_transition(runtime_id: int, data: dict) -> None:
+    """健康度跃迁写结构化日志（Issue #7470）。
+
+    只记录非 0↔0 的跃迁与 degraded 状态变化，打上原因码（heartbeat_expired /
+    probe_transient / concurrent_occupied 等），供重连与误清零排障检索。
+    """
+    with _cache_lock:
+        prev = dict(_cache.get(runtime_id, {}).get("data") or {})
+    if not prev:
+        return
+    try:
+        prev_score = int(prev.get("health_score") or 0)
+        new_score = int(data.get("health_score") or 0)
+        prev_degraded = bool(prev.get("health_degraded"))
+        new_degraded = bool(data.get("health_degraded"))
+    except (TypeError, ValueError):
+        return
+    if prev_score > 0 and new_score == 0:
+        event = "health_zeroed"
+    elif prev_score == 0 and new_score > 0:
+        event = "health_recovered"
+    elif prev_degraded != new_degraded:
+        event = "health_degraded" if new_degraded else "health_degraded_cleared"
+    else:
+        return
+    _reason = (data.get("health_degrade_reason")
+               or data.get("health_reason") or "")
+    # A13：一次健康跃迁在 Tempo 是一条可检索 span，在 Pyroscope 按 feature 归因；
+    # OTel/Pyroscope 未启用时两者都是零开销空上下文。
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.health.transition", {
+            "runtime_id": runtime_id,
+            "event": event,
+            "reason": _reason or "unknown",
+            "prev_score": prev_score,
+            "new_score": new_score,
+    }), feature_profile({"feature": "runtime.health", "operation": "transition"}):
+        log.warning("runtime_health_transition: " + json.dumps({
+            "event": event,
+            "runtime_id": runtime_id,
+            "prev_score": prev_score,
+            "new_score": new_score,
+            "reason": _reason,
+            "heartbeat_alive": bool(data.get("heartbeat_alive")),
+        }, ensure_ascii=False))
+        metrics_health_transition(event, _reason)
+
+
 def _compute_and_persist(runtime_id: int) -> dict:
+    """健康分重算的一次性 span/profile 包装（A13）；未启用时零开销。"""
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    with feature_span("runtime.health.compute", {"runtime_id": runtime_id}), \
+            feature_profile({"feature": "runtime.health", "operation": "compute"}):
+        return _compute_and_persist_impl(runtime_id)
+
+
+def _compute_and_persist_impl(runtime_id: int) -> dict:
     """计算健康分并持久化到 DB + 更新内存缓存。返回健康度数据 dict。
 
     Issue #135: 心跳判定优先于失败率计算。
@@ -921,7 +1138,10 @@ def _compute_and_persist(runtime_id: int) -> dict:
     当轮按新窗口重算；平台侧拒绝（failed_platform）单列透出，不计入失败预算。
     """
     stats = _fetch_task_stats(runtime_id)
-    heartbeat_alive = _fetch_heartbeat(runtime_id)
+    # Issue #7470：分级与计分共用同一次心跳读取。两次读会让 heartbeat_alive 与
+    # health_degraded 来自不同观测瞬间，data 内字段可自相矛盾。
+    _hb_state = _heartbeat_state(runtime_id)
+    heartbeat_alive = bool(_hb_state.get("alive"))
     # 自锁解除：consecutive_failures 是任务层面的连败，惩罚 + 拒领组合起来会形成死结 ——
     # 引擎因数次失败被判 unhealthy → claim 拒绝它 → 它永远拿不到任务 → 永远无法"成功一次"
     # 来清零连败。本机探测（probe）成功是引擎可用性的独立强证据：CLI 起得来、版本答得出。
@@ -996,13 +1216,19 @@ def _compute_and_persist(runtime_id: int) -> dict:
         "failure_rate": round(stats["failed"] / stats["total"], 4) if stats["total"] > 0 else 0.0,
         "last_status": stats["last_status"],
         "last_failure_at": stats.get("last_failure_at", ""),
+        # Issue #6831：连败链首个失败行 id，供 last_failure_at 回溯到可枚举任务行。
+        "last_failure_task_id": stats.get("last_failure_task_id", ""),
         "heartbeat_alive": heartbeat_alive,
         "window_days": _WINDOW_DAYS,
         "failure_decay_hours": _FAILURE_DECAY_HOURS,
         "updated_at": _utcnow().isoformat(),
     }
+    data.update(_stats_caliber_fields(stats.get("window_start", "")))
     data.update(_derive_health_flag(data))
+    data["health_degraded"] = _hb_state.get("state") == "degraded"
+    data["health_degrade_reason"] = _hb_state.get("reason", "") if data["health_degraded"] else ""
     data.update(_session_fields(runtime_id))
+    _log_health_transition(runtime_id, data)
     # 平台侧拒绝计数变化时留一条可检索日志（不逐轮刷屏：值未变不再打）。
     _plat = int(stats.get("failed_platform") or 0)
     if _plat > 0:
@@ -1069,6 +1295,88 @@ def _persist_score(data: dict):
 
 # ===== 公共接口 =====
 
+# ===== Issue #6864 审查整改（CS1-14 / CS3-02 / CS3-01）=====
+# 读档列集单点定义：主查询与缺列降级查询共用一份，新增列只改这里，
+# 避免「主查询加列、降级路径漏改」再次 1054 落回现算风暴。
+_SCORE_READ_COLS = (
+    "health_score", "total_tasks", "failed_tasks", "completed_tasks",
+    "consecutive_failures", "failure_rate", "last_status", "window_days",
+    "updated_at", "failed_tasks_effective", "last_failure_at",
+    "zero_delivery_tasks",
+)
+# 存量库未迁移（Issue #498 之前的列集）。显式列名而非主列集位置切片：主列集中间
+# 插列时，切片会静默改变降级列集（读错列或再次 1054），显式清单不受主列集顺序影响。
+_SCORE_READ_COLS_LEGACY = (
+    "health_score", "total_tasks", "failed_tasks", "completed_tasks",
+    "consecutive_failures", "failure_rate", "last_status", "window_days",
+    "updated_at",
+)
+# 缺列判定缓存：命中一次就短期直读旧列集，不再每次读都先打一条注定 1054 的 SELECT。
+# 取 300s：迁移落库通常几分钟内完成，过期后自动回到主列集，不会永久停留在降级态。
+_LEGACY_READ_TTL_SECONDS = 300
+_legacy_read_until = 0.0
+_legacy_read_lock = threading.Lock()
+
+
+def _is_missing_column_error(e: BaseException) -> bool:
+    """仅缺列错误走降级读（MySQL 1054 Unknown column / SQLite no such column）。"""
+    args = getattr(e, "args", None)
+    if args and isinstance(args[0], int) and args[0] == 1054:
+        return True
+    text = str(e).lower()
+    return "unknown column" in text or "no such column" in text
+
+
+def _legacy_read_active() -> bool:
+    with _legacy_read_lock:
+        return time.time() < _legacy_read_until
+
+
+def _mark_legacy_read(reason: str) -> None:
+    """登记缺列降级窗口，并按 TTL 限频打一条 WARNING（每窗口最多一条）。"""
+    global _legacy_read_until
+    with _legacy_read_lock:
+        if time.time() < _legacy_read_until:
+            return
+        _legacy_read_until = time.time() + _LEGACY_READ_TTL_SECONDS
+    log.warning(
+        f"health_scorer: runtime_health_scores missing column, degrade to legacy "
+        f"column set for {_LEGACY_READ_TTL_SECONDS}s ({reason})")
+
+
+def _score_row_to_dict(runtime_id: int, row, cols=_SCORE_READ_COLS,
+                       session: dict | None = None) -> dict:
+    """按列集把一行映射成读档 dict；旧列集缺的新列取 0/空（与写侧降级同口径）。
+
+    ``session`` 非空时用调用方批量预取的 session 态，不再逐行读 agent_runtimes
+    （Issue #6864：列表批量读路径已一次 IN 取回）；缺该 id（无行/批量失败）传
+    ``None``，回落单条 _session_fields。传空 dict 等同于缺该 id，不得吞掉 session 键。
+    """
+    raw = dict(zip(cols, row))
+    data = {
+        "runtime_id": runtime_id,
+        "health_score": raw.get("health_score"),
+        "total_tasks": raw.get("total_tasks"),
+        "failed_tasks": raw.get("failed_tasks"),
+        "completed_tasks": raw.get("completed_tasks"),
+        "consecutive_failures": raw.get("consecutive_failures"),
+        "failure_rate": raw.get("failure_rate"),
+        "last_status": raw.get("last_status") or "",
+        "heartbeat_alive": None,   # 读档不含实时心跳；失联判定由定时扫描落表
+        "window_days": raw.get("window_days"),
+        "updated_at": raw.get("updated_at") or "",
+        "failed_tasks_effective": int(raw.get("failed_tasks_effective") or 0),
+        "last_failure_at": raw.get("last_failure_at") or "",
+        # Issue #6831：读档未持久化任务 id（详情走 force_refresh 现算回带）。
+        "last_failure_task_id": "",
+        "zero_delivery_tasks": int(raw.get("zero_delivery_tasks") or 0),
+    }
+    data.update(_stats_caliber_fields())
+    data.update(_derive_health_flag(data))
+    data.update(session if session else _session_fields(runtime_id))
+    return data
+
+
 def get_health_score(runtime_id: int, force_refresh: bool = False,
                      allow_compute: bool = True) -> dict | None:
     """获取单个引擎的健康度数据。
@@ -1088,38 +1396,45 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
     if not runtime_id:
         return _empty_score(0)
     if not force_refresh:
+        # 缺列降级窗口内直接读旧列集：不再每次都先打一条注定 1054 的主查询
+        # （Issue #6864 审查 CS3-01：读放大一倍 + 缺列状态被静默长期化）。
+        _use_legacy = _legacy_read_active()
+        _cols = _SCORE_READ_COLS_LEGACY if _use_legacy else _SCORE_READ_COLS
         try:
             with _lock():
                 c = _db().cursor()
                 c.execute(
-                    "SELECT health_score, total_tasks, failed_tasks, completed_tasks, "
-                    "consecutive_failures, failure_rate, last_status, window_days, updated_at, "
-                    "failed_tasks_effective, last_failure_at, zero_delivery_tasks "
-                    "FROM runtime_health_scores WHERE runtime_id=?",
+                    "SELECT " + ", ".join(_cols) +
+                    " FROM runtime_health_scores WHERE runtime_id=?",
                     (runtime_id,))
                 row = c.fetchone()
             if row:
-                data = {
-                    "runtime_id": runtime_id,
-                    "health_score": row[0],
-                    "total_tasks": row[1],
-                    "failed_tasks": row[2],
-                    "completed_tasks": row[3],
-                    "consecutive_failures": row[4],
-                    "failure_rate": row[5],
-                    "last_status": row[6] or "",
-                    "heartbeat_alive": None,   # 读档不含实时心跳；失联判定由定时扫描落表
-                    "window_days": row[7],
-                    "updated_at": row[8] or "",
-                    "failed_tasks_effective": int(row[9] or 0),
-                    "last_failure_at": row[10] or "",
-                    "zero_delivery_tasks": int(row[11] or 0) if len(row) > 11 else 0,
-                }
-                data.update(_derive_health_flag(data))
-                data.update(_session_fields(runtime_id))
-                return data
+                return _score_row_to_dict(runtime_id, row, _cols)
         except Exception as e:
-            log.warning(f"health_scorer: read_score failed for runtime={runtime_id}: {e}")
+            # Issue #6864 审查 CS3-02：只有「缺列」才走降级。DB busy / 连接异常等
+            # 真实故障不得被降级读掩盖成「读到旧档」——维持原路径（记警告后回落现算）。
+            if _is_missing_column_error(e):
+                if _use_legacy:
+                    log.warning(f"health_scorer: legacy read_score failed for "
+                                f"runtime={runtime_id}: {e}")
+                else:
+                    _mark_legacy_read(f"runtime={runtime_id}: {e}")
+                    try:
+                        with _lock():
+                            c = _db().cursor()
+                            c.execute(
+                                "SELECT " + ", ".join(_SCORE_READ_COLS_LEGACY) +
+                                " FROM runtime_health_scores WHERE runtime_id=?",
+                                (runtime_id,))
+                            _old_row = c.fetchone()
+                        if _old_row:
+                            return _score_row_to_dict(
+                                runtime_id, _old_row, _SCORE_READ_COLS_LEGACY)
+                    except Exception as e2:  # noqa: BLE001 - 降级读也失败时维持原路径
+                        log.warning(f"health_scorer: legacy read_score failed for "
+                                    f"runtime={runtime_id}: {e2}")
+            else:
+                log.warning(f"health_scorer: read_score failed for runtime={runtime_id}: {e}")
         # 无记录/旧档列缺失 → 落到现算路径
     if not allow_compute:
         # Issue #3508 复审：GET 查询路径禁止现算落表（避免健康查询写入脏行）
@@ -1128,11 +1443,69 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
 
 
 def get_health_scores(runtime_ids: list[int], force_refresh: bool = False) -> dict[int, dict]:
-    """批量获取多个引擎的健康度。返回 {runtime_id: health_data}。"""
+    """批量获取多个引擎的健康度。返回 {runtime_id: health_data}。
+
+    Issue #6864：列表/总览路径（如 get_all_health_scores、引擎列表）逐台调
+    get_health_score 会把 N 次 runtime_health_scores 读 + N 次 session 态读
+    全排进全局 db_lock（实测 340 台 → 340 次/请求）。这里一次 IN 取档、
+    一次 session_states 批量取 session 态；无行/读失败的 id 回落单条路径，
+    返回口径与逐台调用完全一致。force_refresh 维持逐台现算。
+    """
+    from src.domains.runtime.engine.session_guard import (
+        normalize_runtime_ids, session_states,
+    )
+
+    ids = normalize_runtime_ids(runtime_ids)
+    if not ids:
+        return {}
+    if force_refresh:
+        return {rid: get_health_score(rid, force_refresh=True) for rid in ids}
+    # session 态批量取（一次 IN）；失败时留空 dict，逐行 _score_row_to_dict 回落单条
+    session_map = {}
+    try:
+        session_map = session_states(ids) or {}
+    except Exception as e:  # noqa: BLE001 - 观测字段缺失不得阻断健康度主链路
+        log.warning(f"health_scorer: bulk session read skipped for {len(ids)} ids: {e}")
+
+    _use_legacy = _legacy_read_active()
+    cols = _SCORE_READ_COLS_LEGACY if _use_legacy else _SCORE_READ_COLS
+    marks = ",".join("?" * len(ids))
+
+    def _fetch(use_cols):
+        q = ("SELECT runtime_id, " + ", ".join(use_cols) +
+             " FROM runtime_health_scores WHERE runtime_id IN (" + marks + ")")
+        with _lock():
+            c = _db().cursor()
+            c.execute(q, tuple(ids))
+            return {int(r[0]): tuple(r[1:]) for r in (c.fetchall() or [])}
+
+    rows = {}
+    try:
+        rows = _fetch(cols)
+    except Exception as e:
+        if _is_missing_column_error(e):
+            if _use_legacy:
+                log.warning(f"health_scorer: legacy bulk read failed: {e}")
+            else:
+                _mark_legacy_read(f"bulk health read: {e}")
+                cols = _SCORE_READ_COLS_LEGACY
+                try:
+                    rows = _fetch(cols)
+                except Exception as e2:  # noqa: BLE001 - 降级读也失败时逐台回落
+                    log.warning(f"health_scorer: legacy bulk read failed: {e2}")
+        else:
+            log.warning(f"health_scorer: bulk read failed: {e}")
+
     result = {}
-    for rid in runtime_ids:
-        if rid:
-            result[rid] = get_health_score(rid, force_refresh=force_refresh)
+    for rid in ids:
+        row = rows.get(rid)
+        if row is None:
+            # 无读档/读失败 → 单条路径兜底（含现算），保证与逐台调用同结果
+            result[rid] = get_health_score(rid) or _empty_score(rid)
+            continue
+        sess = session_map.get(rid) if isinstance(session_map, dict) else None
+        result[rid] = _score_row_to_dict(rid, row, cols,
+                                         session=sess if isinstance(sess, dict) else None)
     return result
 
 
@@ -1301,6 +1674,7 @@ def _empty_score(runtime_id: int) -> dict:
         "failure_decay_hours": _FAILURE_DECAY_HOURS,
         "updated_at": _utcnow().isoformat(),
     }
+    data.update(_stats_caliber_fields())
     data.update(_derive_health_flag(data))
     data.update(_session_fields(runtime_id))
     return data
@@ -1333,7 +1707,9 @@ def record_task_completion(runtime_id: int, status: str):
 def get_all_health_scores(force_refresh: bool = False) -> list[dict]:
     """获取所有已注册引擎的健康度（供 API 查询 / 前端展示）。
 
-    从 agent_runtimes 表读所有引擎 id，逐个计算健康分。
+    从 agent_runtimes 表读所有引擎 id，走 get_health_scores 批量读档 + 批量
+    session 态（Issue #6864：逐台调会把 N 次读排进全局 db_lock，列表/概览
+    接口每请求 N 次，实测 340 台 → 340 次/请求）。
     """
     try:
         with _lock():
@@ -1343,7 +1719,8 @@ def get_all_health_scores(force_refresh: bool = False) -> list[dict]:
     except Exception as e:
         log.warning(f"health_scorer: get_all_health_scores failed: {e}")
         return []
-    return [get_health_score(rid, force_refresh=force_refresh) for rid in rids]
+    scores = get_health_scores(rids, force_refresh=force_refresh)
+    return [scores[rid] for rid in rids if rid in scores]
 
 
 # ===== Issue #85: 定时刷新调度器 =====

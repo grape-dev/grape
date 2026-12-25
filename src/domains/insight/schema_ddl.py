@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS obs_llm_usage (
     reasoning_tokens   INTEGER NOT NULL DEFAULT 0,
     cost_usd           REAL DEFAULT NULL,           -- 引擎侧成本(可空,与自算成本交叉校验)
     cost_status        TEXT DEFAULT '',             -- ok/unknown/none
+    -- llm-broker 契约 §7 v1：数据面 meter 网络事实列（引擎行 NULL，source=llm_broker 行填充）
+    domain             TEXT DEFAULT '',             -- 实际转发上游域
+    status             INTEGER DEFAULT NULL,        -- 上游状态码
+    upstream_ms        INTEGER DEFAULT NULL,       -- 上游首字节耗时
+    stream_bytes       INTEGER DEFAULT NULL,        -- 流字节数
+    client_aborted     INTEGER DEFAULT NULL,        -- 客户端中断(0/1)
     created_at         TEXT DEFAULT (datetime('now')),
     updated_at         TEXT DEFAULT (datetime('now'))
 )
@@ -238,6 +244,24 @@ CREATE TABLE IF NOT EXISTS obs_log (
 """
 
 
+_OBS_LOG_SIGNATURES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
+    signature     VARCHAR(191) NOT NULL PRIMARY KEY,
+    issue_number  INTEGER NOT NULL DEFAULT 0,
+    first_seen    TEXT NOT NULL DEFAULT '',
+    last_seen     TEXT NOT NULL DEFAULT '',
+    recur_count   INTEGER NOT NULL DEFAULT 0,
+    baseline_rate REAL NOT NULL DEFAULT 0,
+    windows_seen  INTEGER NOT NULL DEFAULT 0,
+    last_count    INTEGER NOT NULL DEFAULT 0,
+    last_window   TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL DEFAULT '',
+    updated_by    TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL DEFAULT ''
+)
+"""
+
+
 # ===== webhook 验签拒绝事实（Issue #3750）=====
 # 归 insight：每次 403 token 不匹配落一行，支撑两件现有链路做不到的事——
 #   1) 「同仓库 token mismatch 速率」告警（按 repo 60s 窗口计数，告警体在 alerts.py）；
@@ -282,6 +306,41 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_rejects (
 """
 
 
+_OBS_INCIDENT_WINDOWS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_incident_windows (
+    id          VARCHAR(32) NOT NULL PRIMARY KEY,
+    bucket_start TEXT NOT NULL,
+    kind        TEXT NOT NULL DEFAULT '',      -- lock_hold | http_5xx
+    owner       TEXT NOT NULL DEFAULT '',      -- db_lock owner（lock_hold）
+    service     TEXT NOT NULL DEFAULT '',      -- 进程标签（GRAPE_PROCESS_ROLE）
+    cnt         INTEGER NOT NULL DEFAULT 0,    -- lock_hold: 样本数; http_5xx: 5xx 计数
+    p95         REAL NOT NULL DEFAULT 0,       -- 持有 p95（秒，lock_hold）
+    p99         REAL NOT NULL DEFAULT 0,       -- 持有 p99（秒，lock_hold）
+    over_cnt    INTEGER NOT NULL DEFAULT 0,    -- 持有 ≥120s 的采样数（lock_hold）
+    updated_at  TEXT DEFAULT '',
+    UNIQUE (bucket_start, kind, owner, service)
+)
+"""
+
+_OBS_INCIDENT_ISSUES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_incident_issues (
+    id             VARCHAR(32) NOT NULL PRIMARY KEY,
+    dedup_key      TEXT NOT NULL UNIQUE,       -- '{bucket_start}|{first_upstream}'
+    bucket_start   TEXT NOT NULL DEFAULT '',
+    first_upstream TEXT NOT NULL DEFAULT '',
+    http_5xx      INTEGER NOT NULL DEFAULT 0,  -- 该桶 5xx 计数
+    lock_over      INTEGER NOT NULL DEFAULT 0, -- 该桶 ≥120s 持有采样数
+    lock_p99      REAL NOT NULL DEFAULT 0,
+    event_id      INTEGER NOT NULL DEFAULT 0,  -- 对应 obs_alert_events.id
+    linked_issue  TEXT NOT NULL DEFAULT '',     -- 已覆盖该事故的 issue 链接
+    replay_count  INTEGER NOT NULL DEFAULT 0,   -- 同事故再次命中次数（只累计不新建）
+    source        TEXT NOT NULL DEFAULT 'joint', -- joint（联合告警）| fallback（6h 兜底）
+    created_at    TEXT DEFAULT '',
+    updated_at    TEXT DEFAULT ''
+)
+"""
+
+
 # ===== 仓库凭据单表（S80/D55 + D99）=====
 # 归属 insight：读写语句全在 insight public（runtime public 转发）。DDL 原在
 # src/api/db_setup.py 的迁移函数里（2026-11-15 归位），建表仍由该迁移触发，
@@ -296,3 +355,31 @@ CREATE TABLE IF NOT EXISTS grape_t_repo_credentials (
     UNIQUE (repo_key, cred_type)
 )
 """
+
+# ===== LLM broker 控制面调用审计（阶段 1 加固，2026-12-09）=====
+# 为什么独立成表（spec §17.5 用户裁定）：obs_llm_usage 没有 kind/remote_ip/result
+# 等列，且其 broker 写入路径要求数字 seq、dedup_key 与计量行同键空间——审计行放进去
+# 会被丢弃或与 meter 行互相覆盖。审计的生命周期（留存/告警）也不该绑在计量表上。
+# 只存 key 指纹（sha256 前 8 位），永不存明文；ticket_fp 供「一次性覆盖率」指标使用。
+_OBS_BROKER_CTRL_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_broker_ctrl (
+    id          TEXT PRIMARY KEY,
+    ts          TEXT NOT NULL DEFAULT '',
+    task_id     TEXT NOT NULL DEFAULT '',
+    node_id     TEXT NOT NULL DEFAULT '',
+    result      TEXT NOT NULL DEFAULT '',
+    ticket_fp   TEXT NOT NULL DEFAULT '',
+    key_fp      TEXT NOT NULL DEFAULT '',
+    remote_ip   TEXT NOT NULL DEFAULT '',
+    http_status INTEGER DEFAULT 0
+)
+"""
+
+_OBS_BROKER_CTRL_TS_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_grape_t_obs_broker_ctrl_ts "
+    "ON grape_t_obs_broker_ctrl (ts)"
+)
+_OBS_BROKER_CTRL_TASK_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_grape_t_obs_broker_ctrl_task "
+    "ON grape_t_obs_broker_ctrl (task_id, ts)"
+)

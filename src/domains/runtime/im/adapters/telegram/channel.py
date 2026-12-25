@@ -15,6 +15,7 @@ from ...channel.channel import (
 )
 from ...channel.message import OutboundMessage, SendResult
 from ...channel.types import Type
+from ..common.seen import SEEN_MAX, load_seen, mark_seen
 from .cards import TelegramCardLedger
 from .inbound import callback_query_to_inbound, update_to_inbound
 from .outbound import ALLOWED_UPDATES, LONG_POLL_TIMEOUT, TelegramApiError, TelegramClient, TelegramSender
@@ -22,16 +23,7 @@ from .resolvers import TelegramRouteRegistry, TelegramUserResolver
 
 log = logging.getLogger(__name__)
 
-SEEN_MAX = 2000
 _PERMANENT_CODES = frozenset({401, 404})
-
-
-def _trim_seen(seen: dict, max_size: int) -> None:
-    keep = max_size // 2
-    overflow = len(seen) - keep
-    if overflow > 0:
-        for key in list(seen)[:overflow]:
-            del seen[key]
 
 
 class TelegramChannel(Channel):
@@ -119,7 +111,7 @@ class TelegramChannel(Channel):
             self._offset = int(self._offset_loader() or 0)
         except Exception:
             self._offset = 0
-        self._seen = {key: None for key in (self._seen_loader() or set())}
+        self._seen = load_seen(self._seen_loader() or set())
 
         if not self.bot_username and self._client is not None:
             try:
@@ -208,7 +200,9 @@ class TelegramChannel(Channel):
         if msg.raw.get("media_too_large"):
             await self._reply_media_too_large(msg)
 
-        if not self._mark_seen(msg.event_id):
+        if not mark_seen(self._seen, msg.event_id, max_size=SEEN_MAX,
+                         persist=self._seen_persist):
+            log.info("[telegram] duplicate update dropped: %s", str(msg.event_id)[:24])
             return
         task = asyncio.get_running_loop().create_task(self._safe_handle(ctx, msg))
         self._handler_tasks.add(task)
@@ -235,7 +229,9 @@ class TelegramChannel(Channel):
             return
         self._remember_route(msg)
         self._remember_sender(msg)
-        if not self._mark_seen(msg.event_id):
+        if not mark_seen(self._seen, msg.event_id, max_size=SEEN_MAX,
+                         persist=self._seen_persist):
+            log.info("[telegram] duplicate update dropped: %s", str(msg.event_id)[:24])
             return
         task = asyncio.get_running_loop().create_task(self._safe_handle(ctx, msg))
         self._handler_tasks.add(task)
@@ -267,21 +263,6 @@ class TelegramChannel(Channel):
                 self._users.remember(msg.source.sender_id, name)
             except Exception:
                 pass
-
-    def _mark_seen(self, key: str) -> bool:
-        if not key:
-            return True
-        if key in self._seen:
-            log.info("[telegram] duplicate update dropped: %s", key[:24])
-            return False
-        self._seen[key] = None
-        try:
-            self._seen_persist(key)
-        except Exception:
-            pass
-        if len(self._seen) > SEEN_MAX:
-            _trim_seen(self._seen, SEEN_MAX)
-        return True
 
     async def _safe_handle(self, ctx: CancelContext, msg) -> None:
         handler = self._cfg.inbound_handler

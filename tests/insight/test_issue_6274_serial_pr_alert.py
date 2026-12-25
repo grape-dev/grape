@@ -88,3 +88,16 @@ def test_repo_metrics_carry_issue_and_reason_detail(monkeypatch):
     text = al._serial_pr_detail_text(m, RK)
     assert "issue=#900" in text
     assert "pr_pending_review" in text
+
+
+def test_repo_metrics_carry_max_age_hours(monkeypatch):
+    """Issue #6704：阻塞年龄派生指标（供 24h/72h/7d 分级规则求值）。"""
+    monkeypatch.delenv("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT", raising=False)
+    _insert_opened(102, _iso(time.time() - 30 * 3600))
+    m = al._repo_metrics()
+    assert m[RK]["serial_pr_max_age_hours"] == 30.0
+
+    # 超时解除串行开启 → 年龄指标一并归 0（分级规则随后走 resolved）
+    monkeypatch.setenv("GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT", "1")
+    m2 = al._repo_metrics()
+    assert m2[RK]["serial_pr_max_age_hours"] == 0.0

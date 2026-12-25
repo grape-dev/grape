@@ -9,31 +9,19 @@
 """
 import json
 
-from src.api.event_store import append_event
+from src.domains.runtime.event_store import append_event
 from src.kernel.session_manager import db, db_lock
-from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY
+from tests.runtime._a2a_guard_support import (
+    A2AGuardTestBase, REPO_KEY, append_qa_event,
+)
+
+_append_qa_event = append_qa_event
 
 PR = "564"
 HEAD = "708c1760aa11bb22cc33dd44ee55ff6677889900"
 OLD_HEAD = "1111222233334444555566667777888899990000"
 KEY_R5 = "coding-pr564-fix-qa-r5"
 KEY_R6 = "coding-pr564-fix-qa-r6"
-
-
-def _append_qa_event(result="QA 复审完成", head=HEAD, status="completed",
-                     key="", extra_payload=None):
-    payload = {"issue_number": "5", "pr_number": PR, "context": result}
-    if head:
-        payload["_review_head_sha"] = head
-    if key:
-        payload["idempotency_key"] = key
-    if extra_payload:
-        payload.update(extra_payload)
-    return append_event(
-        repo_key=REPO_KEY, event_type="a2a_event", title="A2A: qa",
-        issue_id="#5", source="a2a", agent_type="qa", summary="A2A: → qa",
-        payload=payload, status=status, result=result,
-        idempotency_key=(key or ""))
 
 
 class TestQAReviewRoundIdempotency(A2AGuardTestBase):

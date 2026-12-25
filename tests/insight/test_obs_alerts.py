@@ -39,6 +39,7 @@ def _clean():
         except Exception:
             pass
         db.commit()
+    al._short_cache_clear("firing")
 
 def _grant(repo_key):
     from src.kernel.session_manager import db, db_lock
@@ -87,6 +88,7 @@ def _set_rule(name, **fields):
         c = db.cursor()
         c.execute(f"UPDATE obs_alert_rules SET {sets} WHERE name=?", (*fields.values(), name))
         db.commit()
+        al._short_cache_clear("rules")
 
 @pytest.fixture(autouse=True)
 def _setup():
@@ -145,9 +147,39 @@ def test_seed_rules_idempotent_and_levels():
                           # Issue #5484：完成时点缺交接（仓库维度计数）
                           "completed_no_handoff",
                           # dev #6102 合并带入：沙箱建箱排队时长（用户面）
-                          "sandbox_setup_queued_long"}
-    assert len(al.list_rules()) == 25, \
-        "种子规则应为 25 条（#6274 新增 serial_pr_blocked）"
+                                                    "task_stuck",
+                          "task_failure_rate",
+                          "task_timeout",
+                          "task_model_config_alert",
+                          "sandbox_setup_failed",
+                          "sandbox_resource_requeued",
+                          "sandbox_setup_retry_exhausted",
+                          "sandbox_setup_queued_long",
+                          "serial_pr_blocked",
+                          "serial_pr_max_age_24h", "serial_pr_max_age_72h",
+                          "serial_pr_max_age_168h",
+                          "task_queue_backlog",
+                          "task_waiting_claim",
+                          "all_runtimes_offline",
+                          "runtime_disk_pressure_warning",
+                          "runtime_disk_pressure_critical",
+                          "db_pool_usage",
+                          "db_aborted_connects",
+                          "http_error_rate_5xx_warning",
+                          "http_error_rate_5xx_critical",
+                          "runtime_silent",
+                          "repo_silent",
+                          "task_success_rate_drop",
+                          "agent_tasks_rows_high",
+                          "agent_tasks_size_high",
+                          "webhook_token_mismatch_rate",
+                          "runtime_credential_rejected_repeat",
+                          "completed_no_handoff",
+                          "gsb_write_ambiguous_repeat",
+                          "gsb_write_ambiguous_brownout",
+                          "db_lock_5xx_joint"}
+    assert len(al.list_rules()) == 32, \
+        "种子规则应为 32 条（含 #6704 年龄分级三条）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
@@ -160,7 +192,12 @@ def test_seed_rules_idempotent_and_levels():
                           # dev #6102 合并带入：沙箱建箱排队时长（用户面）
                           "sandbox_setup_queued_long",
                           # Issue #6274：同段在途 PR 阻塞（用户面）
-                          "serial_pr_blocked"}
+                          "serial_pr_blocked",
+                          # Issue #4471：等待段超时盲区（派发未认领/认领未建会话，用户面）
+                          "task_waiting_claim",
+                          # Issue #6704：阻塞年龄分级升级三条（用户面）
+                          "serial_pr_max_age_24h", "serial_pr_max_age_72h",
+                          "serial_pr_max_age_168h"}
     for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
                  "http_error_rate_5xx_critical", "all_runtimes_offline",
                  "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"):
@@ -477,7 +514,7 @@ def test_notify_send_failure_counted_not_raised():
     import asyncio
     from src.domains.insight.observability import alerts as al2
     import src.api.main as api_main
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
 
     _set_rule("task_stuck", notify_channels="feishu")
     with _fake_feishu(_FakeApi(ok=False), open_id="ou_x"):
@@ -503,7 +540,7 @@ def test_test_notification_reports_reason():
     """测试通道：未绑定 open_id / 未配 bot 要给出**可操作的原因**，不能只说失败。"""
     import asyncio
     from src.domains.insight.observability import alerts as al2
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     import src.api.main as api_main
 
     # 1) 未绑定飞书身份
@@ -757,18 +794,32 @@ def test_admin_api_lists_global_rules_and_writes_policy():
     finally:
         app.dependency_overrides.pop(require_admin, None)
 
-def test_evaluate_escalates_long_running_event_once():
+def test_evaluate_escalates_long_running_event_once(monkeypatch):
     """开放事件持续超过 escalate_json.after_sec → 产生升级候选并把级别抬高（只升一次）。"""
+    import asyncio
     rid = _rules_by_name()["task_stuck"]["id"]
-    al.set_rule_policy(rid, {"escalate_json": '{"after_sec":60,"severity":"critical"}'})
+    al.set_rule_policy(rid, {"escalate_json": '{"after_sec":60,"severity":"critical"}',
+                             "notify_channels": "feishu"})
     old = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
     _insert_event(rid, "task_stuck", REPO, first_iso=old)
     r = al.evaluate_rules()
     esc = [e for e in r["new_events"] if e.get("escalated")]
     assert len(esc) == 1, r["new_events"]
     assert esc[0]["severity"] == "critical" and esc[0]["repo_key"] == REPO
+    assert not (_events(rule_id=rid)[0]["escalated_at"] or "").strip()
+
+    async def _fake_send(rule, ev, text, stats):
+        stats["sent"] += 1
+        return True
+
+    monkeypatch.setattr(al, "_send_event_text", _fake_send)
+    loop = asyncio.new_event_loop()
+    try:
+        s = loop.run_until_complete(al.notify_fired_events(esc))
+    finally:
+        loop.close()
+    assert s["sent"] == 1, s
     assert _events(rule_id=rid)[0]["escalated_at"], "escalated_at 未落库"
-    # 已升级过 → 不再重复产生升级候选
     r2 = al.evaluate_rules()
     assert [e for e in r2["new_events"] if e.get("escalated")] == []
 
@@ -834,7 +885,7 @@ def test_notify_repeat_suppression_and_state_writeback():
     import asyncio
     from src.domains.insight.observability.alert_policy import AGGREGATOR
     import src.api.main as api_main
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
 
     _bind_open_id(UID, "ou_test_open_id")
     fake_api = _FakeApi(ok=True)
@@ -869,7 +920,7 @@ def test_notify_aggregate_buffers_then_flushes_summary():
     import asyncio
     from src.domains.insight.observability.alert_policy import AGGREGATOR
     import src.api.main as api_main
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     from datetime import timedelta as _td
 
     _bind_open_id(UID, "ou_test_open_id")
@@ -927,7 +978,7 @@ def _fake_feishu(fake_api, open_id="ou_test_open_id", has_ctx=True):
       engine_wiring.feishu_api(app_id)  → 共享 FeishuAsync
     两个桩必须成对出现，否则会掉进"无 api → skipped/failed"分支。
     """
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     import src.domains.runtime.im.engine_wiring as ew
 
     orig = (ic._resolve_user_chat_bot, ic._get_feishu_open_id_by_user_id, ew.feishu_api)

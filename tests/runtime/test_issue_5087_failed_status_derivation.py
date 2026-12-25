@@ -80,7 +80,7 @@ def _mk_task(task_id, event_seq, status="running", issue_id=f"#{_NUM}"):
 
 def _mk_event(status="failed", issue_id=f"#{_NUM}", event_type="a2a_event",
               agent_type="coding", completed_at=None, entity_type="") -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     if status == "failed" and completed_at is None:
         completed_at = "2026-01-01T00:00:00+00:00"
     return append_event(

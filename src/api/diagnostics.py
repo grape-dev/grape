@@ -35,11 +35,12 @@ def install(log: logging.Logger | None = None) -> None:
     _installed = True
     log = log or logging.getLogger(__name__)
 
-    try:
-        faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
-        log.info("[diag] faulthandler ready: kill -USR1 <pid> dumps python stacks")
-    except Exception as e:                      # 非 POSIX / 信号被占用
-        log.warning(f"[diag] faulthandler register failed: {e}")
+    if hasattr(faulthandler, "register") and hasattr(signal, "SIGUSR1"):
+        try:
+            faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
+            log.info("[diag] faulthandler ready: kill -USR1 <pid> dumps python stacks")
+        except Exception as e:                      # 非 POSIX / 信号被占用
+            log.warning(f"[diag] faulthandler register failed: {e}")
 
     async def _heartbeat() -> None:
         global _beat

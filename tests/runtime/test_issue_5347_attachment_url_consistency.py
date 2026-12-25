@@ -17,7 +17,7 @@ import sys
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
-import src.api.issues_center as ic
+import src.domains.runtime.issues_center as ic
 import src.api.server_common as sc
 
 OWNER = "own5347"
@@ -220,7 +220,7 @@ def test_repair_retries_after_transient_failure(monkeypatch, tmp_path):
 def test_create_task_persisted_body_matches_attachment_list(monkeypatch, tmp_path):
     """端到端：create_task_via_issue 回写的正文 URL 与附件列表 URL 完全同源。"""
     import src.domains.runtime.vcs.api_client as vac
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
 
     _patch_local(monkeypatch, tmp_path)
     # 建单前附件先在 pending/（建单时迁移到 <issue_number>/ 并回写正文）

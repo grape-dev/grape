@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.api.event_store import (  # noqa: E402
+from src.domains.runtime.event_store import (  # noqa: E402
     append_event,
     get_issue_summary,
     get_latest_task_digest,
@@ -152,7 +152,7 @@ def test_issue_summary_keeps_coding_and_qa_memory_together():
     }, ensure_ascii=False), issue_id="#8",
         completed_at="2026-11-16 09:20:00", agent_type="qa")
 
-    from src.api.event_store import get_issue_task_digests
+    from src.domains.runtime.event_store import get_issue_task_digests
 
     memories = get_issue_task_digests(REPO, "#8", limit=3)
     assert [m["agent_type"] for m in memories] == ["qa", "coding"], memories
@@ -202,7 +202,7 @@ def test_non_org_repo_keeps_legacy_result_summary():
 
 def test_task_digest_selection_prefers_implementation_over_later_noop():
     """后续 PR 打开/无变更事件不能把真正的实现卡片挤掉。"""
-    from src.api.event_store import get_issue_task_digests
+    from src.domains.runtime.event_store import get_issue_task_digests
 
     _mark_org_repo()
     append_event(REPO, "push", "PR #11", issue_id="#11", agent_type="coding",

@@ -65,14 +65,15 @@ def _get_event_status(seq):
     return row
 
 
-def _insert_task(task_id, event_seq, status="dispatched", exit_code=None, created_at=None):
+def _insert_task(task_id, event_seq, status="dispatched", exit_code=None, created_at=None,
+                 user_id=""):
     with db_lock:
         c = db.cursor()
         c.execute(
-            "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, issue_id, "
-            "repo_key, agent_type, prompt, status, created_at, exit_code) "
-            "VALUES (?, ?, 0, ?, '#587', ?, 'coding', 'p', ?, ?, ?)",
-            (task_id, "sess-587", event_seq, REPO, status,
+            "INSERT INTO agent_tasks (id, user_id, agent_session_id, runtime_id, event_seq, "
+            "issue_id, repo_key, agent_type, prompt, status, created_at, exit_code) "
+            "VALUES (?, ?, ?, 0, ?, '#587', ?, 'coding', 'p', ?, ?, ?)",
+            (task_id, user_id, "sess-587", event_seq, REPO, status,
              created_at or datetime.now(timezone.utc).isoformat(), exit_code),
         )
         db.commit()
@@ -106,6 +107,48 @@ class TestTerminalCascade:
         row = _get_event_status(5803)
         assert row[0] == "completed"
 
+    def test_terminate_completed_task_converges_not_failed(self):
+        """任务已 completed、事件仍 running 时 terminate 必须收敛到 completed。
+
+        事件/需求不得被一次误点倒写成 failed，否则已发生的 A2A 交棒丢失。
+        """
+        from src.domains.runtime.routes.events import terminate_event
+        _insert_event(5860, status="running")
+        _insert_task("task-term-done", 5860, status="completed", exit_code=0)
+        res = terminate_event(
+            5860, user={"id": 1, "username": "ops-auditor",
+                        "auth_type": "session_token"})
+        assert res["cancelled"] is False
+        assert res["event_status"] == "completed"
+        assert _get_event_status(5860)[0] == "completed"
+        assert service.get_task("task-term-done")["status"] == "completed"
+
+    def test_terminate_terminal_task_does_not_rewrite_failed_task(self):
+        """任务已 failed 时 terminate 保留 failed，不额外制造一次终止终态。"""
+        from src.domains.runtime.routes.events import terminate_event
+        _insert_event(5861, status="running")
+        _insert_task("task-term-failed", 5861, status="failed", exit_code=1)
+        terminate_event(
+            5861, user={"id": 1, "username": "ops-auditor",
+                        "auth_type": "session_token"})
+        assert _get_event_status(5861)[0] == "failed"
+
+    def test_redispatch_converges_active_event_with_completed_task(self):
+        """事件 running + 任务 completed：重派收敛而非复制任务/重发交棒。"""
+        from src.domains.runtime.routes.events import redispatch_event
+        _insert_event(5862, status="running")
+        _insert_task("task-redisp-done", 5862, status="completed", exit_code=0)
+        res = redispatch_event(
+            5862, user={"id": 1, "username": "ops-auditor",
+                        "auth_type": "session_token"})
+        assert res["task_id"] == "task-redisp-done"
+        assert "未重建" in (res.get("note") or "")
+        assert _get_event_status(5862)[0] == "completed"
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT COUNT(*) FROM agent_tasks WHERE event_seq=?", (5862,))
+            assert c.fetchone()[0] == 1, "不得复制任务"
+
     def test_pending_event_also_converges(self):
         _insert_event(5804, status="pending")
         _insert_task("task-cancel-2", 5804, status="dispatched")
@@ -127,7 +170,7 @@ class TestTerminalCascade:
 
     def test_cascade_releases_event_active_guard(self):
         """Issue #587 审查修复：级联收敛须同步释放 event_active_guard（不再靠 TTL 兜底）。"""
-        from src.api.event_store import claim_event_guard, update_event_guard_seq
+        from src.domains.runtime.event_store import claim_event_guard, update_event_guard_seq
         _insert_event(5807, status="running")
         _insert_task("task-guard-1", 5807, status="dispatched")
         # 模拟派发时占用的活跃守卫（seq=0 占位后回填真实 seq）
@@ -174,7 +217,9 @@ class TestConvergeCompensation:
     def test_endpoint_converge_event(self):
         from src.domains.runtime.routes.runtime import converge_event
         _insert_event(5814, status="running")
-        _insert_task("task-ep-1", 5814, status="cancelled", exit_code=None)
+        # [P1-5 2026-12-19] 端点先校验任务归属（fail-closed）：任务行必须带 owner，
+        # 否则跨账号 404。补偿入口是用户侧操作，用与调用者一致的 user_id。
+        _insert_task("task-ep-1", 5814, status="cancelled", exit_code=None, user_id="1")
         res = converge_event("task-ep-1", user={"id": 1, "username": "ops", "auth_type": "session_token"})
         assert res["status"] == "converged"
         assert _get_event_status(5814)[0] == "cancelled"
@@ -183,7 +228,8 @@ class TestConvergeCompensation:
         """Issue #587 审查修复：补偿收敛端点与 terminate/redispatch 一致强制审计留痕。"""
         from src.domains.runtime.routes.runtime import converge_event
         _insert_event(5815, status="running")
-        _insert_task("task-ep-2", 5815, status="failed", exit_code=1)
+        # 同上：归属校验需要任务行 owner 与调用者一致。
+        _insert_task("task-ep-2", 5815, status="failed", exit_code=1, user_id="1")
         converge_event("task-ep-2", user={"id": 1, "username": "ops-auditor", "auth_type": "session_token"})
         with db_lock:
             c = db.cursor()

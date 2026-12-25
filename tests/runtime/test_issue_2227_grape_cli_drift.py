@@ -47,14 +47,14 @@ def _run_guard(binary: Path | str) -> subprocess.CompletedProcess:
 def test_pass_when_sha_supported(tmp_path):
     binary = _fake_grape(
         tmp_path,
-        'if [ "$1" = "--version" ]; then echo "grape 0.3.3"; exit 0; fi\n'
+        'if [ "$1" = "--version" ]; then echo "grape 0.3.4"; exit 0; fi\n'
         'echo "Options:"\n'
         'echo "  --sha TEXT     parameter sha"\n',
     )
     proc = _run_guard(binary)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "PASS" in proc.stdout
-    assert "0.3.3" in proc.stdout
+    assert "0.3.4" in proc.stdout
 
 
 def test_fail_when_sha_missing_reports_version_and_missing_item(tmp_path):
@@ -80,7 +80,7 @@ def test_skip_when_grape_missing(tmp_path):
 def test_fail_when_probe_errors(tmp_path):
     binary = _fake_grape(
         tmp_path,
-        'if [ "$1" = "--version" ]; then echo "grape 0.3.3"; exit 0; fi\n'
+        'if [ "$1" = "--version" ]; then echo "grape 0.3.4"; exit 0; fi\n'
         'echo "boom" >&2\nexit 2\n',
     )
     proc = _run_guard(binary)
@@ -91,7 +91,7 @@ def test_fail_when_probe_errors(tmp_path):
 def test_guard_matches_standalone_sha_option_only(tmp_path):
     binary = _fake_grape(
         tmp_path,
-        'if [ "$1" = "--version" ]; then echo "grape 0.3.3"; exit 0; fi\n'
+        'if [ "$1" = "--version" ]; then echo "grape 0.3.4"; exit 0; fi\n'
         'echo "  --sha-extra TEXT"\n',
     )
     proc = _run_guard(binary)

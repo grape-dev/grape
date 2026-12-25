@@ -63,7 +63,7 @@ def _seed_issue(status="pending_review", stage="pending_review", owner="qa"):
 
 
 def _seed_merged_event(issue_id=ISSUE_ID):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     append_event(
         RK, "pull_request_merged", title="merge carrier PR", issue_id=issue_id,
         agent_type="sre", source="gitcode", status="completed",
@@ -115,7 +115,7 @@ class TestTerminalPredicate:
         _clean()
         _seed_issue()
         _seed_merged_event()
-        from src.api.issues_center import is_issue_delivery_terminal
+        from src.domains.runtime.issues_center import is_issue_delivery_terminal
         with patch("src.domains.runtime.issues_center._pr_vcs_client", _fake_vcs("closed")):
             assert is_issue_delivery_terminal(RK, ISSUE_ID) is True
 
@@ -123,14 +123,14 @@ class TestTerminalPredicate:
         _clean()
         _seed_issue()
         _seed_merged_event()
-        from src.api.issues_center import is_issue_delivery_terminal
+        from src.domains.runtime.issues_center import is_issue_delivery_terminal
         with patch("src.domains.runtime.issues_center._pr_vcs_client", _fake_vcs("open")):
             assert is_issue_delivery_terminal(RK, ISSUE_ID) is False
 
     def test_closed_without_merged_pr_not_terminal(self):
         _clean()
         _seed_issue()
-        from src.api.issues_center import is_issue_delivery_terminal
+        from src.domains.runtime.issues_center import is_issue_delivery_terminal
         with patch("src.domains.runtime.issues_center._pr_vcs_client", _fake_vcs("closed")):
             assert is_issue_delivery_terminal(RK, ISSUE_ID) is False
 
@@ -138,7 +138,7 @@ class TestTerminalPredicate:
         _clean()
         _seed_issue()
         _seed_merged_event(issue_id=str(NUM))
-        from src.api.issues_center import is_issue_delivery_terminal
+        from src.domains.runtime.issues_center import is_issue_delivery_terminal
         with patch("src.domains.runtime.issues_center._pr_vcs_client", _fake_vcs("closed")):
             assert is_issue_delivery_terminal(RK, ISSUE_ID) is True
 
@@ -146,7 +146,7 @@ class TestTerminalPredicate:
         _clean()
         _seed_issue()
         _seed_merged_event()
-        from src.api.issues_center import is_issue_delivery_terminal
+        from src.domains.runtime.issues_center import is_issue_delivery_terminal
         with patch("src.domains.runtime.issues_center._pr_vcs_client", _fake_vcs("")):
             assert is_issue_delivery_terminal(RK, ISSUE_ID) is False
 
@@ -199,7 +199,7 @@ class TestTerminalResumeSuppression:
         _clean()
         _seed_issue(status="pending_review", stage="pending_review", owner="qa")
         _seed_merged_event()
-        from src.api.issues_center import _resume_issue_waiting
+        from src.domains.runtime.issues_center import _resume_issue_waiting
         with patch("src.domains.runtime.issues_center._pr_vcs_client", _fake_vcs("closed")):
             assert _resume_issue_waiting(RK, NUM) is False
         assert _issue_row() == ("pending_review", "pending_review", "qa")
@@ -208,7 +208,7 @@ class TestTerminalResumeSuppression:
         _clean()
         _seed_issue(status="pending_review", stage="pending_review", owner="qa")
         _seed_merged_event()
-        from src.api.issues_center import _resume_issue_waiting
+        from src.domains.runtime.issues_center import _resume_issue_waiting
         with patch("src.domains.runtime.issues_center._pr_vcs_client", _fake_vcs("open")):
             assert _resume_issue_waiting(RK, NUM) is True
         row = _issue_row()

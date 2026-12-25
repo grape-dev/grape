@@ -78,7 +78,7 @@ check('空态三态判定：仅无已托管且有未托管候选时引导空态'
     '仅在无已托管且有未托管候选时展示引导空态'
   );
   assert.ok(
-    /const hasUnhostedRepos = computed\(\(\) => repos\.value\.some\(\(r\) => !r\.is_hosted\)\)/.test(VIEW),
+    /const hasUnhostedRepos = computed\(\(\) => repos\.value\.some\(\(r\) => !isManaged\(r\)\)\)/.test(VIEW),
     '应存在 hasUnhostedRepos 判定'
   );
   assert.ok(

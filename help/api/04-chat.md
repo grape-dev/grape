@@ -137,6 +137,17 @@
 
 ---
 
+## POST /api/chat/tasks/{task_id}/cancel — 停止生成
+> scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
+
+| Path | `{task_id}`（该轮 `chat_submit` 返回的 `task_id`） |
+| 出参 | `{cancelled: true, task_id, terminated}`；已终态任务幂等返回 `{cancelled: false, ...}` 或 `{cancelled: true, terminated: false}` |
+| 返回 | 200；404（任务不存在 / 非本人会话） |
+
+说明（Issue #7346）：仅限本人会话；停止当前一轮回复生成但不删除消息，保留已输出部分并标注「已停止」；direct 模式经 ChatTaskManager 终止，远端模式复用任务取消（#136）。
+
+---
+
 ## POST /api/chat/feedback — 提交反馈
 > scope（x-token-scope）：**user_only**（`grape_` API Key / JWT；`tk_` → 403）
 

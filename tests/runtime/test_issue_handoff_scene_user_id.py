@@ -32,7 +32,7 @@ init_database()
 
 from src.api.session_store import set_issue_scene  # noqa: E402
 from src.domains.runtime.routes.webhook import _refresh_issue_scene_after_handoff  # noqa: E402
-from src.api.pipeline_config import invalidate_scene_cache  # noqa: E402
+from src.domains.mgmt.pipeline_config import invalidate_scene_cache  # noqa: E402
 
 REPO = "gitcode:handoff-uid/repo"
 SCENE_OLD = "handoff-uid-old-scene"

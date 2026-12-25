@@ -26,7 +26,7 @@ import pytest
 from src.api.db_setup import init_database
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime.routes.webhook import _cross_pipeline_handoff
-from src.api.event_store import append_event
+from src.domains.runtime.event_store import append_event
 
 init_database()
 

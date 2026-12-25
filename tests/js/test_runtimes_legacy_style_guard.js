@@ -1,10 +1,9 @@
 /*
- * Agent 运行时页「旧风格」看护（源码级断言，零依赖）
+ * Agent 运行时页样式看护（源码级断言，零依赖）
  *
- * 背景：该页视觉曾在 11-12 被整体改成 theme-lab 药丸语言（搜索框变整组药丸、
- * 添加设备变实心 accent、卡片改圆角），用户裁定回到 origin/weekly-11 的旧页风格。
- * 旧风格的口径（页内 scoped + 全局按钮语言两处）一旦被再次改动，页面会静默变回新风格，
- * 这里把三处关键形态钉成守卫。
+ * 本页自锁调色板，并保留若干自己的形态（搜索框、添加设备、卡片左侧状态条）。
+ * 按钮的几何与配色归 app.css 的按钮皮肤，页内不得再写 .bt 覆盖——
+ * 一旦回退成页内药丸/蓝色，工具栏会与全站脱节，这里钉成守卫。
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -75,18 +74,10 @@ ok(/boxShadow: ABNORMAL_RING/.test(clb), '异常/离线引擎卡应带整卡红�
 const wcb = fnBody('workerCardBorder');
 ok(wcb.indexOf('borderLeft: s.borderLeft') >= 0 && wcb.indexOf('boxShadow') < 0, '设备卡不得带整卡红圈');
 
-// 6. 工具栏按钮（Engines/Workers/刷新等）压回旧页 .bt 口径，且搜索占位符有实词条
-ok(/\.rtv :is\(\.bt, \.bt-p, \.bt-o/.test(VIEW) && /border-radius: 980px !important/.test(VIEW), '页内应有 .bt 旧几何覆盖（apple 药丸 980px）');
-ok(/\.rtv :is\(\.bt, \.bt-p, \.bt-o[^{]*\{[^}]*font-size: 13px !important/.test(VIEW), '按钮字号应与旧页一致（13px）');
-// .bt-p 选中态仍是「浅底非实心」：2026-11-18 起底色由 --a 派生（color-mix 8%），
-// 供暗色档复用同一规则（暗色另抬到 18%，见第 9 组）——不再钉死 #0071e3 的 rgba 字面量。
-const btP = (() => {
-  const i = VIEW.indexOf('\n.rtv .bt-p {');
-  assert.ok(i >= 0, '未找到 .rtv .bt-p 块');
-  return VIEW.slice(i, VIEW.indexOf('}', i) + 1);
-})();
-ok(btP.indexOf('color-mix(in srgb, var(--a) 8%, transparent)') >= 0, '.bt-p 选中态应为浅蓝底（--a 派生 8%）');
-ok(btP.indexOf('var(--a) !important') >= 0, '.bt-p 选中态字色应取 --a');
+// 6. 工具栏按钮不做页内覆盖：几何与配色走 app.css 的按钮皮肤，页内只保留布局
+ok(!/\.rtv :is\(\.bt/.test(VIEW), '页内不得再对 .bt 家族写几何/配色覆盖（皮肤归全局）');
+ok(!/\n\.rtv \.bt-p \{/.test(VIEW), '页内不得再改写主按钮配色');
+ok(!/\.rtv \.bt-r \{/.test(VIEW), '页内不得再改写危险按钮配色');
 const zh = fs.readFileSync(path.join(ROOT, 'src/api/frontend/shell/locales/zh/runtimes.json'), 'utf8');
 ok(/"search_placeholder"/.test(zh), 'zh 语言包必须含 runtimes.search_placeholder');
 
@@ -109,13 +100,9 @@ ok(
   'auto 模式缺 prefers-color-scheme:dark 的暗色变体',
 );
 
-// 10. 暗色档的徽章/危险按钮（2026-11-18 用户裁定）：
-//     pastel 徽章压成「同色系低透明度底 + 提亮字」；吊销按钮由实心红改成卡片底 + 红描边红字
-//    2026-11-20 改写：徽章实现已从「每条徽章一份 rgba 字面量暗色档」重构为 --tag 派生
-//     （--tag 在暗色档取 400 亮档色），老断言还在比对 rgba(48,209,88,.18) 这类字面量，
-//     与实现脱节 → 长期红。新契约：①徽章底色必须来自 --tag；②暗色两档淡底固定 20%（再抬会把 400 档字色对比压到 3.2 以下）
-//     并加同色 inset 环；③吊销按钮暗色仍是「卡片底 + 红字 + 红描边」。
-const DK = "(?:\\[data-theme-mode='dark'\\]|\\[data-theme-mode='auto'\\])";
+// 10. 暗色档的徽章：pastel 徽章压成「同色系低透明度底 + 提亮字」。
+//     契约：①徽章底色必须来自 --tag；②暗色两档淡底固定 20%（再抬会把 400 档字色对比压到 3.2 以下）
+//     并加同色 inset 环。
 ok(
   /\.rtv-hbadge\s*\{[\s\S]{0,220}background:\s*color-mix\(in srgb, var\(--tag/.test(VIEW),
   '健康徽章底色必须由 --tag 派生（暗色档靠 --rtv-ok 提档）',
@@ -134,16 +121,6 @@ ok(
 ok(
   /\.rtv-sbadge\.global\s*\{[^}]*--tag:\s*var\(--rtv-sc-global\)/.test(VIEW),
   '范围徽章 global 应取 --rtv-sc-global（暗色档由该变量提档到 #60a5fa）',
-);
-ok(
-  new RegExp(
-    DK + "\\s*\\.rtv\\s*\\.bt-r\\s*\\{[^}]*background:\\s*var\\(--c\\)[^}]*color:\\s*#ff453a",
-  ).test(VIEW),
-  '暗色吊销按钮应为「卡片同色底 + 红字」（不是实心红）',
-);
-ok(
-  new RegExp(DK + "\\s*\\.rtv\\s*\\.bt-r\\s*\\{[^}]*border:\\s*1px solid").test(VIEW),
-  '暗色吊销按钮应带红描边',
 );
 
 // 11. 凭据卡「沙箱平台」行（2026-11-18 用户两轮反馈：先说紫色不好看，再裁定「去掉链接，

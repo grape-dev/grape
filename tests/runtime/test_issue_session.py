@@ -98,7 +98,7 @@ class TestRepoLevelSessionPointerDeprecated:
     def test_exec_last_no_repo_level_write(self):
         """_execute_agent_inner 收尾不得写 devops_agent_session.runtime_session_id。"""
         import inspect
-        from src.api import event_pipeline
+        from src.domains.runtime.pipeline import event_pipeline
         src = self._trim_docstring(inspect.getsource(event_pipeline._execute_agent_inner))
         # 允许 update_issue_session（Issue 级），禁止 UPDATE devops_agent_session SET runtime_session_id
         forbidden = "UPDATE devops_agent_session SET runtime_session_id"

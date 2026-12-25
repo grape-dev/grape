@@ -8,12 +8,78 @@ _GRAPH_FILE = "project-graph.md"
 _CAP_FILE = "project-capabilities.md"
 _META_FILE = ".metadata.json"
 
+DEGRADED_REASON_NO_SOURCE = "no_source"
+DEGRADED_REASON_WORKTREE_PREPARE_FAILED = "worktree_prepare_failed"
+DEGRADED_REASON_CODEGRAPH_UNAVAILABLE = "codegraph_unavailable"
+DEGRADED_REASON_ANALYSIS_ERROR = "analysis_error"
+DEGRADED_REASON_UNKNOWN = "unknown"
+# Issue #3439：degraded_reasons 条目与上述原因码同表。branches_analyzed_empty 只作
+# 部分失败披露（degraded=false 时记录），不属于降级码。
+DEGRADED_REASON_BRANCHES_ANALYZED_EMPTY = "branches_analyzed_empty"
+_DEGRADED_REASON_CODES = (
+    DEGRADED_REASON_NO_SOURCE,
+    DEGRADED_REASON_WORKTREE_PREPARE_FAILED,
+    DEGRADED_REASON_CODEGRAPH_UNAVAILABLE,
+    DEGRADED_REASON_ANALYSIS_ERROR,
+    DEGRADED_REASON_UNKNOWN,
+    DEGRADED_REASON_BRANCHES_ANALYZED_EMPTY,
+)
+
+ENGINE_ERROR_MISSING = "engine_missing"
+ENGINE_ERROR_INDEX_MISSING = "engine_index_missing"
+ENGINE_ERROR_PROBE_FAILED = "engine_probe_failed"
+ENGINE_ERROR_HINTS = {
+    ENGINE_ERROR_MISSING: (
+        "codegraph 未安装：请安装 codegraph（见 scripts/install-codegraph.sh 或 "
+        "npm 包 @colbymchenry/codegraph），安装后下次刷新会重建完整基线。"
+    ),
+    ENGINE_ERROR_INDEX_MISSING: (
+        "codegraph 已安装但仓库未建立索引：请在仓库执行 `codegraph init` 后刷新基线。"
+    ),
+    ENGINE_ERROR_PROBE_FAILED: (
+        "codegraph 引擎探测失败：请检查运行环境中的 codegraph 可执行文件与 --version 输出。"
+    ),
+}
+
+
+def _degraded_reason_entry(code: str, stage: str, message: str) -> dict:
+    """Issue #3439：归一化单条降级原因 → {code, stage, message}。
+
+    code 不在枚举内回落 unknown，原始 code 保留在 message 便于取证。
+    """
+    code = (code or "").strip()
+    if code in _DEGRADED_REASON_CODES:
+        return {"code": code, "stage": stage or "", "message": message or code}
+    detail = message or "unknown degradation"
+    if code:
+        detail = f"{detail}（原始 code: {code}）"
+    return {"code": DEGRADED_REASON_UNKNOWN, "stage": stage or "", "message": detail}
+
+
+def _set_degraded_reasons(meta: dict, reasons: list):
+    """Issue #3439：写入 meta.degraded_reasons 与人类可读摘要 degraded_reason_text。
+
+    degraded_reason 保持 #2140 的机器码语义，本 helper 不改写；reasons 为空则清空
+    两字段，避免旧 meta 残留。
+    """
+    if reasons:
+        meta["degraded_reasons"] = reasons
+        meta["degraded_reason_text"] = "；".join(
+            str(r.get("message") or r.get("code") or "") for r in reasons)
+    else:
+        meta["degraded_reasons"] = []
+        meta["degraded_reason_text"] = ""
+
 # 各节内容上限（env 可调，便于按库/部署调节 token 预算）
 _SECTION_CAP = int(os.environ.get("PROJECT_INFO_SECTION_CAP", "3000"))
 _KEY_FILES_CAP = int(os.environ.get("PROJECT_INFO_KEY_FILES_CAP", "8000"))
 _KEY_FILES_MAX_DEPTH = int(os.environ.get("PROJECT_INFO_FILES_MAX_DEPTH", "5"))
 _GRAPH_VERSION = 2
-_CODEGRAPH_UNINDEXED_MARKERS = ("no files indexed", "run codegraph index", "no relevant code found")
+_CODEGRAPH_UNINDEXED_MARKERS = (
+    "no files indexed", "run codegraph index", "no relevant code found",
+    "run codegraph init", "run `codegraph init`", "no symbols indexed",
+    "index not found", "not indexed", "index is empty",
+)
 
 # Issue #6078：Markdown 轻量索引（文档型仓库基线）。
 # 仅抽取标题层级 / 章节锚点 / 文件间链接，不做全文语义检索，成本可控。
@@ -302,6 +368,21 @@ def _write_local_meta(repo_key: str, meta: dict):
         pass
 
 
+def _read_project_files(repo_key: str) -> dict:
+    """读取磁盘上现有的 graph/cap 基线（构建失败时判断旧内容是否仍在）。"""
+    out = {}
+    pi = _pi_dir(repo_key)
+    for name in (_GRAPH_FILE, _CAP_FILE):
+        p = os.path.join(pi, name)
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    out[name] = f.read()
+            except Exception as e:
+                log.warning(f"project-info baseline read failed {repo_key}/{name}: {e}")
+    return out
+
+
 def _write_file(repo_key: str, name: str, content: str):
     try:
         p = os.path.join(_pi_dir(repo_key), name)
@@ -477,10 +558,18 @@ def _ensure_analysis_worktree(repo_key: str, token: str = "", default_branch: st
         return None
 
 
-def _cap(text: str, limit: int) -> str:
+def _cap(text: str, limit: int, missing_reason: str = "") -> str:
+    """截断 helper：空串→占位（Issue #3439 区分降级与真空），超限→带标记。
+
+    - 空串且 missing_reason 非空（降级上下文）→ 「本节未生成：<原因>」；
+    - 空串且无降级（仓库确实无对应内容）→ 「N/A（无对应内容）」；
+    - 超限 → 截断 + 标记（提示用 grape knowledge 拉全量）。
+    """
     text = (text or "").strip()
     if not text:
-        return "N/A"
+        if missing_reason:
+            return f"本节未生成：{missing_reason}"
+        return "N/A（无对应内容）"
     if len(text) > limit:
         return text[:limit] + "\n...(已截断，完整内容用 `grape knowledge detail` 获取)"
     return text
@@ -520,9 +609,342 @@ def _codegraph_files_section(work: str, directory: str, max_depth: int = 3) -> s
     return (out or "").strip() if code == 0 and (out or "").strip() else ""
 
 
-def _codegraph_engine_version() -> str:
+_VERSION_TOKEN_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+)*)\b")
+
+
+def _sanitize_engine_version(raw: str) -> str:
+    # 异常文本（[Errno ...] / Traceback）会占用版本字段；只保留首个版本号，异常归 degraded_reason.detail
+    first = (raw or "").strip().splitlines()[0] if (raw or "").strip() else ""
+    m = _VERSION_TOKEN_RE.search(first)
+    return m.group(1) if m else ""
+
+
+def _probe_codegraph_version() -> tuple[str, str]:
+    """返回 (version, detail)。
+
+    version 只承载版本串（经 _sanitize_engine_version 过滤异常文本）；
+    detail 在探测失败时保留命令的真实错误摘要，供 degraded_reason.detail 使用。
+    """
     code, out, err = _run(["codegraph", "--version"], timeout=30)
-    return (out or err or "").strip()
+    if code != 0:
+        return "", (err or out or "").strip() or f"codegraph --version exited with code {code}"
+    return _sanitize_engine_version(out), ""
+
+
+def _engine_error_from_probe(version: str) -> str:
+    if version:
+        return ""
+    if not _codegraph_available():
+        return ENGINE_ERROR_MISSING
+    return ENGINE_ERROR_PROBE_FAILED
+
+
+_ENGINE_EXCEPTION_MARKERS = ("errno", "no such file or directory", "filenotfounderror", "traceback")
+
+
+def _clean_engine_detail(detail: str, code: str) -> str:
+    text = str(detail or "").strip()
+    low = text.lower()
+    if code == ENGINE_ERROR_MISSING or any(m in low for m in _ENGINE_EXCEPTION_MARKERS):
+        return "codegraph executable not found on PATH (install: scripts/install-codegraph.sh)"
+    if code == ENGINE_ERROR_PROBE_FAILED and not text:
+        return "codegraph --version probe failed"
+    return text
+
+
+def _apply_engine_error(meta: dict, code: str) -> None:
+    meta["engine_error_code"] = code or ""
+    meta["engine_error_hint"] = ENGINE_ERROR_HINTS.get(code or "", "")
+
+
+def _derive_engine_error_code(meta: dict, version: str) -> str:
+    reason = meta.get("degraded_reason")
+    if isinstance(reason, dict):
+        code = str(reason.get("code") or "").strip()
+        detail = str(reason.get("detail") or "")
+    else:
+        code = str(reason or "").strip()
+        detail = ""
+    if code not in ("codegraph_unavailable", "codegraph_index_missing"):
+        derived = _derive_degraded_reason(meta) if meta.get("degraded") else {}
+        code = str(derived.get("code") or code)
+        detail = f"{detail} {derived.get('detail') or ''}".strip()
+        if code not in ("codegraph_unavailable", "codegraph_index_missing"):
+            return ""
+    if version:
+        return ENGINE_ERROR_INDEX_MISSING
+    text = f"{detail} {meta.get('note') or ''}".lower()
+    if any(m in text for m in ("timeout", "exited with code", "traceback", "probe failed")):
+        return ENGINE_ERROR_PROBE_FAILED
+    return ENGINE_ERROR_MISSING
+
+
+def _project_info_files_unindexed(files) -> bool:
+    if not isinstance(files, dict) or not files:
+        return False
+    texts = []
+    for name in (_GRAPH_FILE, _CAP_FILE):
+        if name in files:
+            texts.append(_content_text(files.get(name)))
+    if not texts:
+        return False
+    return _codegraph_unindexed(texts)
+
+
+def normalize_project_info_meta(meta: dict, files: dict | None = None) -> dict:
+    """读取侧统一归一：净化 engine_version 并为旧基线派生结构化引擎原因。"""
+    if not isinstance(meta, dict) or not meta:
+        return meta
+    meta = dict(meta)
+    version = _sanitize_engine_version(str(meta.get("engine_version") or ""))
+    meta["engine_version"] = version
+    code = str(meta.get("engine_error_code") or "").strip()
+    legacy_unindexed = (
+        not bool(meta.get("degraded"))
+        and not code
+        and _project_info_files_unindexed(files)
+    )
+    if legacy_unindexed:
+        existing_note = str(meta.get("note") or "").strip()
+        if not existing_note or any(m in existing_note.lower() for m in _ENGINE_EXCEPTION_MARKERS):
+            existing_note = "codegraph index missing (no files listed)"
+        meta["degraded"] = True
+        meta["note"] = existing_note
+        meta["degraded_reason"] = {
+            "code": "codegraph_index_missing",
+            "detail": "codegraph listed no indexed files",
+            "stage": "index",
+        }
+        meta["fallback"] = _degraded_fallback()
+    if not code and bool(meta.get("degraded")):
+        if legacy_unindexed:
+            code = ENGINE_ERROR_INDEX_MISSING if version else ENGINE_ERROR_PROBE_FAILED
+        else:
+            code = _derive_engine_error_code(meta, version)
+    meta["engine_error_code"] = code
+    meta["engine_error_hint"] = ENGINE_ERROR_HINTS.get(code, "") if code else ""
+    reason = meta.get("degraded_reason")
+    if isinstance(reason, dict) and reason.get("detail"):
+        cleaned = _clean_engine_detail(str(reason.get("detail") or ""), code)
+        if cleaned != reason.get("detail"):
+            reason = dict(reason)
+            reason["detail"] = cleaned
+            meta["degraded_reason"] = reason
+    note = str(meta.get("note") or "").strip()
+    if note and any(m in note.lower() for m in _ENGINE_EXCEPTION_MARKERS):
+        meta["note"] = _clean_engine_detail(note, code)
+    return meta
+
+
+# 降级态推荐的替代取数指令，供消费方在 codegraph/索引不可用时自行替换占位符后执行。
+_DEGRADED_FALLBACK_COMMANDS = [
+    {"source": "git-tree",
+     "command": "grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single"},
+    {"source": "readme",
+     "command": "grape git-repo contents --owner <owner> --repo <repo> --path README.md --ref <branch>"},
+]
+
+_GRAPH_SECTION_TITLES = {
+    "Architecture Overview": "architecture",
+    "Module Dependency Graph": "modules",
+    "Core Call Chains": "chains",
+    "Background Work & Scheduling": "background_jobs",
+    "Error Handling & Observability": "error_handling",
+    "Auth & Security": "auth_security",
+    "Deployment & CI-CD": "deployment",
+    "Key Files": "key_files",
+}
+_CAP_SECTION_TITLES = {
+    "Tech Stack": "tech_stack",
+    "Supported Features": "features",
+    "API Endpoints": "api",
+    "External Integrations": "integrations",
+    "Skills & Agents": "skills_agents",
+    "Data Model": "data_model",
+    "Configuration": "config",
+}
+# 章节键由标题表派生，新增章节只维护一份映射。
+_GRAPH_SECTION_KEYS = tuple(_GRAPH_SECTION_TITLES.values())
+_CAP_SECTION_KEYS = tuple(_CAP_SECTION_TITLES.values())
+
+# 降级/空态占位文案：含这些标记的章节不是真实内容，available 必须为 False。
+_SECTION_UNAVAILABLE_PREFIXES = (
+    "n/a",
+    "codegraph 不可用，降级生成",
+    "无文件间 markdown 链接",
+    "未发现 skill.md / skills/ 文档",
+    "文档型仓库，无",
+    "文档型仓库：无",
+    "（降级：",
+)
+_SECTION_UNAVAILABLE_MARKERS = (
+    "module candidate, inferred",
+)
+
+
+def _section_available(text: str) -> bool:
+    # 章节是否含真实内容：空/占位/推断态文案视为不可用，避免调用方字符串匹配占位文案。
+    t = (text or "").strip()
+    if not t:
+        return False
+    lowered = t.lower()
+    if any(lowered.startswith(p) for p in _SECTION_UNAVAILABLE_PREFIXES):
+        return False
+    return not any(m in lowered for m in _SECTION_UNAVAILABLE_MARKERS)
+
+
+def _sections_available(graph: dict, caps: dict) -> dict:
+    # 始终输出完整键集：缺失章节按不可用处理，各分支键集一致。
+    out = {}
+    for k in _GRAPH_SECTION_KEYS:
+        out[f"graph.{k}"] = _section_available(graph.get(k))
+    for k in _CAP_SECTION_KEYS:
+        out[f"caps.{k}"] = _section_available(caps.get(k))
+    return out
+
+
+def _degraded_fallback() -> list[dict]:
+    return [dict(item) for item in _DEGRADED_FALLBACK_COMMANDS]
+
+
+def _content_text(content) -> str:
+    # files 值可能是 {content, obs_key} 字典（OBS 形态）或纯字符串（磁盘形态）。
+    if isinstance(content, dict):
+        content = content.get("content", "")
+    return content if isinstance(content, str) else ""
+
+
+def _mark_degraded(meta: dict, code: str, detail: str, stage: str,
+                   *, note: str | None = None,
+                   sections_available: dict | None = None) -> None:
+    """写入机器可读的降级原因。
+
+    调用方可传入实际 note / sections_available；缺省按故障终态（无章节内容）置全 False。
+    """
+    meta["degraded"] = True
+    meta["note"] = detail if note is None else note
+    meta["degraded_reason"] = {"code": code, "detail": detail, "stage": stage}
+    meta["fallback"] = _degraded_fallback()
+    meta["sections_available"] = (
+        _sections_available({}, {}) if sections_available is None else sections_available)
+
+
+def build_files_index(files: dict, meta: dict | None = None) -> list[dict]:
+    """project-info files 字典的有序列表投影（等价入口，不改变字典权威形态）。
+
+    按 path 升序遍历；`bytes` 为 UTF-8 字节数，`available` 表示是否有非空内容，
+    `reason_code` 在不可用时区分降级基线 / 空内容。字典消费方与列表消费方都能解析。
+    """
+    meta = meta or {}
+    degraded = bool(meta.get("degraded"))
+    index = []
+    for path in sorted(files or {}):
+        text = _content_text(files[path])
+        available = bool(text.strip())
+        if available:
+            reason = ""
+        elif degraded:
+            reason = "degraded_baseline"
+        else:
+            reason = "empty"
+        index.append({
+            "path": path,
+            "bytes": len(text.encode("utf-8")),
+            "available": available,
+            "reason_code": reason,
+        })
+    return index
+
+
+def _file_text(files: dict, path: str) -> str:
+    return _content_text((files or {}).get(path, ""))
+
+
+def _section_texts(content: str) -> dict:
+    out: dict = {}
+    current: str | None = None
+    body: list[str] = []
+    for line in (content or "").splitlines():
+        m = re.match(r"^##\s+(.+?)\s*#*\s*$", line)
+        if m:
+            if current is not None:
+                out[current] = "\n".join(body)
+            current = m.group(1).strip()
+            body = []
+        elif current is not None:
+            body.append(line)
+    if current is not None:
+        out[current] = "\n".join(body)
+    return out
+
+
+def _sections_available_from_files(files: dict) -> dict:
+    graph = _section_texts(_file_text(files, _GRAPH_FILE))
+    caps = _section_texts(_file_text(files, _CAP_FILE))
+    return _sections_available(
+        {key: graph.get(title, "") for title, key in _GRAPH_SECTION_TITLES.items()},
+        {key: caps.get(title, "") for title, key in _CAP_SECTION_TITLES.items()},
+    )
+
+
+def _derive_degraded_reason(meta: dict) -> dict:
+    note = (meta.get("note") or "").strip()
+    low = note.lower()
+    if "lock lost" in low:
+        return {"code": "lock_lost", "detail": note, "stage": "build"}
+    if "worktree" in low:
+        return {"code": "analysis_worktree_failed", "detail": note, "stage": "worktree"}
+    if "index missing" in low:
+        return {"code": "codegraph_index_missing", "detail": note, "stage": "index"}
+    if "codegraph" in low or meta.get("baseline_kind") == "none":
+        return {"code": "codegraph_unavailable", "detail": note, "stage": "index"}
+    return {"code": "baseline_degraded", "detail": note, "stage": "analysis"}
+
+
+def normalize_project_info_response(files: dict, meta: dict) -> tuple[dict, dict]:
+    """读取侧补齐：旧基线缺 degraded/结构化字段/章节可用性时按现有内容派生。
+
+    正常态必须显式补 degraded=false，否则 response_model_exclude_none 会把缺失字段
+    从响应里删掉，消费方无法与降级态区分。无基线同样补齐，保持字段形态稳定。
+    """
+    files = dict(files or {})
+    meta = dict(meta or {})
+    if not files and not meta:
+        return files, {
+            "degraded": False,
+            "degraded_reason": {},
+            "fallback": [],
+            "sections_available": _sections_available({}, {}),
+        }
+    meta["degraded"] = bool(meta.get("degraded"))
+    if meta["degraded"]:
+        reason = meta.get("degraded_reason")
+        if not isinstance(reason, dict) or not reason.get("code"):
+            reason = _derive_degraded_reason(meta)
+        else:
+            reason = dict(reason)
+        if not reason.get("detail"):
+            # 详情只承载降级原因，不得把健康版本串（如 0.9.0）当作原因。
+            reason["detail"] = (meta.get("note") or "").strip()
+        reason.setdefault("stage", "")
+        meta["degraded_reason"] = reason
+        if not isinstance(meta.get("fallback"), list) or not meta["fallback"]:
+            meta["fallback"] = _degraded_fallback()
+    else:
+        meta["degraded_reason"] = {}
+        meta["fallback"] = []
+    stored = meta.get("sections_available")
+    has_content = bool(_file_text(files, _GRAPH_FILE).strip()
+                       or _file_text(files, _CAP_FILE).strip())
+    # 全 False 但仍有真实文件内容，说明写入侧的可用性已与出参矛盾（如 worktree 失败
+    # 分支在旧文件仍在时覆写）；以实际出参 files 为准重新派生。
+    if (not isinstance(stored, dict) or not stored
+            or (has_content and not any(stored.values()))):
+        meta["sections_available"] = _sections_available_from_files(files)
+    meta = normalize_project_info_meta(meta, files)
+    if ".metadata.json" in files:
+        files[".metadata.json"] = json.dumps(meta, ensure_ascii=False)
+    return files, meta
 
 
 def _docs_scan_limits() -> tuple[int, int, int]:
@@ -667,14 +1089,17 @@ def _docs_note(doc_index: dict | None = None) -> str:
             f"{total_headings} 个章节、{total_links} 条文件间链接。"
         )
         alt = (
-            "如需源码级分析请执行 `grape git-repo tree --depth single` 或 "
-            "`grape git-repo contents <path>`；文档全文可用 `grape git-repo contents <path> --raw` 获取。"
+            "如需源码级分析请执行 "
+            "`grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single` 或 "
+            "`grape git-repo contents --owner <owner> --repo <repo> --path <path> --ref <branch>`；"
+            "文档全文由 contents 返回的 content 字段（base64）解码获取。"
         )
     else:
         body = f"{prefix}：codegraph 不可用，未能生成 Markdown 基线；"
         alt = (
-            "替代命令 `grape git-repo tree --depth single` 或 "
-            "`grape git-repo contents <path>`（全文加 `--raw`）。"
+            "替代命令 "
+            "`grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single` 或 "
+            "`grape git-repo contents --owner <owner> --repo <repo> --path <path> --ref <branch>`。"
         )
     return body + alt
 
@@ -735,26 +1160,42 @@ def _docs_capability_sections(doc_index: dict) -> tuple[str, str, str, str]:
     return tech, features, api, skills_agents
 
 
-def _fetch_branches(repo_key: str, owner: str, rname: str, token: str = "") -> tuple[list, str]:
+def _fetch_branches(repo_key: str, owner: str, rname: str, token: str = "") -> tuple[list | None, str]:
+    """拉真实分支列表 + 默认分支。
+
+    Issue #2140 三态：branches=None 表示探测失败或列表不完整（网络/权限/token 异常，
+    或超过页数上限未能取全，≠ 空仓，不得据此判 no_source）；[] 表示 API 确认无分支
+    （空仓信号）；非空列表=正常。default_branch 探测失败回落空串（best-effort，与历史行为一致）。
+    """
     try:
         from src.kernel.repo import Repo
         _repo = Repo(repo_key)
         tok = token or _repo.bot_token
         if not tok:
-            return [], ""
+            return None, ""
         import urllib.request, json as _json
         _api = _repo.api_base
         _headers = {"Authorization": "Bearer " + tok, "User-Agent": "Mozilla/5.0"}
-        req = urllib.request.Request(f"{_api}/repos/{owner}/{rname}/branches?per_page=100", headers=_headers)
-        data = _json.load(urllib.request.urlopen(req, timeout=20))
-        if isinstance(data, dict):
-            data = data.get("branches") or []
+        # 分支必须翻页取全：单页截断会让「默认分支不在首页」误判为空仓
+        per_page = 100
+        max_pages = 100
         branches = []
-        for b in data or []:
-            if isinstance(b, dict) and b.get("name"):
-                branches.append(b["name"])
-            elif isinstance(b, str) and b:
-                branches.append(b)
+        for page in range(1, max_pages + 1):
+            req = urllib.request.Request(
+                f"{_api}/repos/{owner}/{rname}/branches?per_page={per_page}&page={page}",
+                headers=_headers)
+            data = _json.load(urllib.request.urlopen(req, timeout=20))
+            if isinstance(data, dict):
+                data = data.get("branches") or []
+            for b in data or []:
+                if isinstance(b, dict) and b.get("name"):
+                    branches.append(b["name"])
+                elif isinstance(b, str) and b:
+                    branches.append(b)
+            if len(data or []) < per_page:
+                break
+        else:
+            return None, ""
         default_branch = ""
         try:
             req2 = urllib.request.Request(f"{_api}/repos/{owner}/{rname}", headers=_headers)
@@ -765,15 +1206,71 @@ def _fetch_branches(repo_key: str, owner: str, rname: str, token: str = "") -> t
             pass
         return branches, default_branch
     except Exception:
-        return [], ""
+        return None, ""
+
+
+def _fetch_latest_commit(repo_key: str, owner: str, rname: str, token: str = "") -> str | None:
+    """Issue #2140：拉默认分支最新 commit sha。
+
+    返回值三态（调用方据此区分「确认无提交」与「探测失败」）：
+    - sha 非空：默认分支有提交；
+    - ''（空串）：API 成功返回但 commits 列表为空（空仓信号）；
+    - None：探测失败（网络/权限/token 异常）——不等于空仓，不得据此判 no_source。
+    """
+    try:
+        import urllib.request
+        from src.kernel.repo import Repo
+        _repo = Repo(repo_key)
+        tok = token or _repo.bot_token
+        if not tok:
+            return None
+        import json as _json
+        _api = _repo.api_base
+        req = urllib.request.Request(
+            f"{_api}/repos/{owner}/{rname}/commits?per_page=1",
+            headers={"Authorization": "Bearer " + tok, "User-Agent": "Mozilla/5.0"})
+        commits = _json.load(urllib.request.urlopen(req, timeout=20))
+        if commits:
+            first = commits[0]
+            return first.get("sha", "") if isinstance(first, dict) else ""
+        return ""
+    except Exception:
+        return None
+
+
+def _is_empty_repo(branches: list | None, default_branch: str, latest_commit: str | None) -> bool:
+    """Issue #2140：空仓判定（三信号 OR 语义，用于 degraded_reason=no_source）。
+
+    信号（以 API 确认结果为准，非本地探测失败）：
+    - branches == []：API 确认无任何分支（新建空仓）；
+    - default_branch 非空但不在 branches 列表：远端初始化中/默认分支刚被删除；
+    - latest_commit == ''：API 确认默认分支无提交。
+    探测失败（branches is None / latest_commit is None）不算空仓信号：
+    仅按已确认的信号判定，防止网络抖动误判 no_source。
+    """
+    if branches == []:
+        return True
+    if branches is not None and default_branch and default_branch not in branches:
+        return True
+    if latest_commit == "":
+        return True
+    return False
+
+
+def _missing_reason(meta: dict) -> str:
+    """Issue #3439：降级上下文的空节占位原因（非降级返回空 → 占位走「N/A（无对应内容）」）。"""
+    if meta.get("degraded"):
+        return meta.get("degraded_reason_text") or meta.get("note") or "生成失败降级"
+    return ""
 
 
 def _build_graph_md(repo_key: str, meta: dict, arch: str, modules: str, chains: str, key_files: str,
                     extra: dict | None = None) -> str:
     owner, rname = split_owner_repo(repo_key)
     extra = extra or {}
+    _miss = _missing_reason(meta)
     _brs = meta.get("branches_analyzed", []) or []
-    branches_desc = "\n".join(f"- {b}" for b in _brs[:30]) if _brs else "N/A"
+    branches_desc = "\n".join(f"- {b}" for b in _brs[:30]) if _brs else _cap("", _SECTION_CAP, _miss)
     if len(_brs) > 30:
         branches_desc += f"\n- ...（共 {len(_brs)} 个分支，仅列前 30）"
     return _GRAPH_TEMPLATE.format(
@@ -781,15 +1278,15 @@ def _build_graph_md(repo_key: str, meta: dict, arch: str, modules: str, chains: 
         updated=meta.get("last_updated", ""),
         branches_list=", ".join(_brs),
         sha=meta.get("last_commit_sha", ""),
-        architecture=_cap(arch, _SECTION_CAP),
-        modules=_cap(modules, _SECTION_CAP),
-        chains=_cap(chains, _SECTION_CAP),
-        background_jobs=_cap(extra.get("background_jobs"), _SECTION_CAP),
-        error_handling=_cap(extra.get("error_handling"), _SECTION_CAP),
-        auth_security=_cap(extra.get("auth_security"), _SECTION_CAP),
-        deployment=_cap(extra.get("deployment"), _SECTION_CAP),
+        architecture=_cap(arch, _SECTION_CAP, _miss),
+        modules=_cap(modules, _SECTION_CAP, _miss),
+        chains=_cap(chains, _SECTION_CAP, _miss),
+        background_jobs=_cap(extra.get("background_jobs"), _SECTION_CAP, _miss),
+        error_handling=_cap(extra.get("error_handling"), _SECTION_CAP, _miss),
+        auth_security=_cap(extra.get("auth_security"), _SECTION_CAP, _miss),
+        deployment=_cap(extra.get("deployment"), _SECTION_CAP, _miss),
         branches_desc=branches_desc,
-        key_files=_cap(key_files, _KEY_FILES_CAP),
+        key_files=_cap(key_files, _KEY_FILES_CAP, _miss),
     )
 
 
@@ -797,16 +1294,17 @@ def _build_capabilities_md(repo_key: str, meta: dict, tech: str, features: str, 
                            extra: dict | None = None) -> str:
     owner, rname = split_owner_repo(repo_key)
     extra = extra or {}
+    _miss = _missing_reason(meta)
     return _CAP_TEMPLATE.format(
         owner=owner, repo=rname,
         updated=meta.get("last_updated", ""),
-        tech_stack=_cap(tech, _SECTION_CAP),
-        features=_cap(features, _SECTION_CAP),
-        api=_cap(api, _SECTION_CAP),
-        integrations=_cap(extra.get("integrations"), _SECTION_CAP),
-        skills_agents=_cap(extra.get("skills_agents"), _SECTION_CAP),
-        data_model=_cap(extra.get("data_model"), _SECTION_CAP),
-        config=_cap(extra.get("config"), _SECTION_CAP),
+        tech_stack=_cap(tech, _SECTION_CAP, _miss),
+        features=_cap(features, _SECTION_CAP, _miss),
+        api=_cap(api, _SECTION_CAP, _miss),
+        integrations=_cap(extra.get("integrations"), _SECTION_CAP, _miss),
+        skills_agents=_cap(extra.get("skills_agents"), _SECTION_CAP, _miss),
+        data_model=_cap(extra.get("data_model"), _SECTION_CAP, _miss),
+        config=_cap(extra.get("config"), _SECTION_CAP, _miss),
     )
 
 
@@ -817,25 +1315,49 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     meta["last_updated"] = now
     _build_start = time.perf_counter()
     meta["graph_version"] = _GRAPH_VERSION
-    if not meta.get("engine_version"):
-        meta["engine_version"] = _codegraph_engine_version()
+    # 每次重算：旧基线里的 [Errno]/Traceback 文本不得因 truthy 而跳过，
+    # 异常摘要只落在降级分支的 degraded_reason.detail。
+    _engine_version, _engine_detail = _probe_codegraph_version()
+    _engine_error = _engine_error_from_probe(_engine_version)
+    _engine_detail = _clean_engine_detail(_engine_detail, _engine_error)
+    meta["engine_version"] = _engine_version
+    _apply_engine_error(meta, _engine_error)
 
-    try:
-        import urllib.request
-        from src.kernel.repo import Repo
-        _repo = Repo(repo_key)
-        tok = token or _repo.bot_token
-        _api_base = _repo.api_base
-        if tok:
-            req = urllib.request.Request(
-                f"{_api_base}/repos/{owner}/{rname}/commits?per_page=1",
-                headers={"Authorization": "Bearer " + tok, "User-Agent": "Mozilla/5.0"})
-            import json as _json
-            commits = _json.load(urllib.request.urlopen(req, timeout=20))
-            if commits:
-                meta["last_commit_sha"] = commits[0].get("sha", meta.get("last_commit_sha", ""))
-    except Exception:
-        pass
+    # 获取 main HEAD sha（用于刷新判定）——Issue #2140 抽为 _fetch_latest_commit 复用；
+    # None=探测失败（保留旧值，不据此判空仓）；''=API 确认无提交（空仓信号）；sha=有提交
+    _latest = _fetch_latest_commit(repo_key, owner, rname, token)
+    if _latest:
+        meta["last_commit_sha"] = _latest
+
+    # 真实分支提前拉取：default_branch 驱动分析副本 checkout/fetch（候选分支优先用它）
+    branches, default_branch = _fetch_branches(repo_key, owner, rname, token)
+
+    # Issue #2140：空仓判定优先级最高（QA 复审：前置到 codegraph 门之前）——
+    # 空仓属正常可预期状态（no_source），不落入通用 worktree prepare failed 分支，
+    # 且不被 codegraph_unavailable 遮蔽（codegraph 缺失环境下空仓仍返回 no_source），
+    # 调用方（技能/Agent）凭 degraded_reason 即可确认空仓，无需额外 tree/contents 探测。
+    # 三信号 OR：branches 空 / default 不在 branches / API 确认无提交；
+    # _latest None（探测失败）不参与 commit 信号，防网络抖动误判。
+    if _is_empty_repo(branches, default_branch, _latest):
+        log.info(f"project-info: empty repo detected for {repo_key} (no source), skipping analysis worktree")
+        meta["degraded"] = True
+        meta["degraded_reason"] = DEGRADED_REASON_NO_SOURCE
+        note = "仓库为空（无分支/无提交），无可分析源码"
+        if default_branch:
+            note = f"仓库为空（默认分支 {default_branch} 无内容/无提交），无可分析源码"
+        meta["note"] = note
+        _set_degraded_reasons(meta, [_degraded_reason_entry(
+            DEGRADED_REASON_NO_SOURCE, "source", note)])
+        meta["branches_analyzed"] = branches or ([default_branch] if default_branch else [])
+        if default_branch:
+            meta["default_branch"] = default_branch
+        _apply_engine_error(meta, "")
+        meta["build_ms"] = int((time.perf_counter() - _build_start) * 1000)
+        _write_meta(repo_key, meta)
+        _write_file(repo_key, _GRAPH_FILE,
+                    _build_graph_md(repo_key, meta, "仓库为空，无架构信息", "", "", ""))
+        _write_file(repo_key, _CAP_FILE, _build_capabilities_md(repo_key, meta, "", "", ""))
+        return {"ok": True, "degraded": True, "reason": "no source (empty repo)"}
 
     if not _codegraph_available():
         # Issue #666（M1）：显式告警（首次 generate 完整告警，含影响与恢复指引）
@@ -844,27 +1366,42 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         arch_md, modules_md, key_files_md, cand_source = _degraded_candidates_md(repo_key, token)
         if not cand_source:
             arch_md = "codegraph 不可用，降级生成"
-        meta["degraded"] = True
         note = "codegraph unavailable, generated from README + GitCode API"
         if cand_source:
             note += f"; module candidates from {cand_source} (inferred)"
             if _is_docs_only(paths=_git_tree_paths_full(repo_key)):
                 note = _docs_note()
-        meta["note"] = note
+        _mark_degraded(
+            meta, "codegraph_unavailable",
+            _engine_detail or "codegraph executable not found on PATH "
+                              "(install: scripts/install-codegraph.sh)",
+            "index",
+            note=note,
+            sections_available=_sections_available(
+                {"architecture": arch_md, "modules": modules_md, "key_files": key_files_md},
+                {"tech_stack": "N/A", "features": "N/A", "api": "N/A"}))
         meta["baseline_kind"] = "none"
+        _apply_engine_error(meta, _engine_error or ENGINE_ERROR_MISSING)
+        _set_degraded_reasons(meta, [_degraded_reason_entry(
+            DEGRADED_REASON_CODEGRAPH_UNAVAILABLE, "codegraph",
+            "codegraph 不可用（未安装或不在 PATH），降级生成：基于 README + GitCode API"
+            + (f" + {cand_source} 候选（inferred）" if cand_source else ""))])
         _write_meta(repo_key, meta)
         _write_file(repo_key, _GRAPH_FILE,
-                    _build_graph_md(repo_key, meta, arch_md, modules_md, "N/A", key_files_md))
-        _write_file(repo_key, _CAP_FILE, _build_capabilities_md(repo_key, meta, "N/A", "N/A", "N/A"))
+                    _build_graph_md(repo_key, meta, arch_md, modules_md, "", key_files_md))
+        _write_file(repo_key, _CAP_FILE, _build_capabilities_md(repo_key, meta, "", "", ""))
         return {"ok": True, "degraded": True, "reason": "codegraph unavailable"}
-
-    # 真实分支提前拉取：default_branch 驱动分析副本 checkout/fetch（候选分支优先用它）
-    branches, default_branch = _fetch_branches(repo_key, owner, rname, token)
 
     work = _ensure_analysis_worktree(repo_key, token, default_branch=default_branch)
     if not work:
-        meta["degraded"] = True
-        meta["note"] = "analysis worktree prepare failed"
+        # 失败分支不重写 files，旧基线仍在；可用性须按实际保留下来的内容派生，
+        # 否则响应称全章节不可用而 files 仍有真实内容。
+        existing = _read_project_files(repo_key)
+        _mark_degraded(
+            meta, "analysis_worktree_failed",
+            "analysis worktree prepare failed", "worktree",
+            sections_available=(_sections_available_from_files(existing)
+                                if existing else None))
         _write_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "analysis worktree failed"}
 
@@ -873,40 +1410,35 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     modules = _codegraph_explore(work, "module import dependency", 15)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        meta["degraded"] = True
-        meta["note"] = "build aborted: distributed lock lost"
+        _mark_degraded(meta, "lock_lost", "build aborted: distributed lock lost", "build")
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     chains = _codegraph_explore(work, "API routes endpoints handlers", 10)
     files = _codegraph_files(work)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        meta["degraded"] = True
-        meta["note"] = "build aborted: distributed lock lost"
+        _mark_degraded(meta, "lock_lost", "build aborted: distributed lock lost", "build")
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     bg = _codegraph_explore(work, "background jobs scheduled tasks cron workers queue", 8)
     errh = _codegraph_explore(work, "error handling logging observability middleware", 8)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        meta["degraded"] = True
-        meta["note"] = "build aborted: distributed lock lost"
+        _mark_degraded(meta, "lock_lost", "build aborted: distributed lock lost", "build")
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     auth = _codegraph_explore(work, "authentication authorization security guard middleware", 8)
     deploy = _codegraph_explore(work, "deployment build ci cd dockerfile container k8s", 6)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        meta["degraded"] = True
-        meta["note"] = "build aborted: distributed lock lost"
+        _mark_degraded(meta, "lock_lost", "build aborted: distributed lock lost", "build")
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     tech = _codegraph_explore(work, "tech stack dependencies", 8)
     features = _codegraph_explore(work, "features capabilities", 8)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        meta["degraded"] = True
-        meta["note"] = "build aborted: distributed lock lost"
+        _mark_degraded(meta, "lock_lost", "build aborted: distributed lock lost", "build")
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     api = _codegraph_explore(work, "API endpoints", 8)
@@ -921,15 +1453,10 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
             sk_bits.append(f"### {_d}\n{_sub}")
     skagents = "\n\n".join(sk_bits)
 
-    meta["branches_analyzed"] = branches or ["main", "master"]
-    if default_branch:
-        meta["default_branch"] = default_branch
-
     doc_index = _scan_markdown(work)
     docs_only = _is_docs_only(doc_index)
     unindexed = _codegraph_unindexed([files, arch, modules, chains])
     if docs_only:
-        # 文档索引映射到 graph / capabilities 对应段（文件清单 + 章节层级 + 文件间链接）。
         arch, modules, chains, files = _docs_graph_sections(doc_index)
         tech, features, api, skagents = _docs_capability_sections(doc_index)
         bg = "文档型仓库，无后台任务调度信息"
@@ -939,9 +1466,18 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         integ = "N/A（文档型仓库，无外部集成定义）"
         dmodel = "N/A（文档型仓库，无数据模型定义）"
         cfg = "N/A（文档型仓库，无配置项定义）"
+
+    meta["branches_analyzed"] = branches or ["main", "master"]
+    if default_branch:
+        meta["default_branch"] = default_branch
+
+    if docs_only:
         meta["baseline_kind"] = "docs"
         meta["degraded"] = False
         meta["note"] = _docs_note(doc_index)
+        meta["degraded_reason"] = {}
+        meta["fallback"] = []
+        _apply_engine_error(meta, "")
         meta["doc_files_indexed"] = doc_index.get("doc_count", 0)
         meta["doc_headings_indexed"] = sum(len(d.get("headings", [])) for d in doc_index.get("docs", []))
         log.info(f"project-info: docs baseline for {repo_key} "
@@ -950,11 +1486,34 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         log.warning(f"project-info: codegraph index missing for {repo_key} (no files listed)")
         meta["degraded"] = True
         meta["note"] = "codegraph index missing (no files listed)"
+        _apply_engine_error(
+            meta,
+            ENGINE_ERROR_INDEX_MISSING if _engine_version
+            else (_engine_error or ENGINE_ERROR_PROBE_FAILED),
+        )
+        _set_degraded_reasons(meta, [_degraded_reason_entry(
+            DEGRADED_REASON_CODEGRAPH_UNAVAILABLE, "codegraph_index",
+            "codegraph 索引缺失（no files listed），各节仅占位内容")])
         meta["baseline_kind"] = "code"
+        meta["degraded_reason"] = {
+            "code": "codegraph_index_missing",
+            "detail": "codegraph listed no indexed files",
+            "stage": "index",
+        }
+        meta["fallback"] = _degraded_fallback()
     else:
         meta["degraded"] = False
         meta["note"] = ""
         meta["baseline_kind"] = "code"
+        meta["degraded_reason"] = {}
+        meta["fallback"] = []
+        _apply_engine_error(meta, "")
+    meta["sections_available"] = _sections_available(
+        {"architecture": arch, "modules": modules, "chains": chains,
+         "background_jobs": bg, "error_handling": errh, "auth_security": auth,
+         "deployment": deploy, "key_files": files},
+        {"tech_stack": tech, "features": features, "api": api, "integrations": integ,
+         "skills_agents": skagents, "data_model": dmodel, "config": cfg})
     meta["build_ms"] = int((time.perf_counter() - _build_start) * 1000)
     meta["sections_char_counts"] = {
         "graph_arch": len(arch), "graph_modules": len(modules), "graph_chains": len(chains),
@@ -988,19 +1547,14 @@ def should_refresh(repo_key: str) -> bool:
     last_sha = meta.get("last_commit_sha", "")
     if last_sha:
         try:
-            import urllib.request, json as _json
             from src.kernel.repo_key import split_owner_repo
             from src.kernel.repo import Repo
             _repo = Repo(repo_key)
             tok = _repo.bot_token
-            _api_base = _repo.api_base
             if tok:
                 owner, rname = split_owner_repo(repo_key)
-                req = urllib.request.Request(
-                    f"{_api_base}/repos/{owner}/{rname}/commits?per_page=1",
-                    headers={"Authorization": "Bearer " + tok, "User-Agent": "Mozilla/5.0"})
-                commits = _json.load(urllib.request.urlopen(req, timeout=20))
-                if commits and commits[0].get("sha", "") != last_sha:
+                latest = _fetch_latest_commit(repo_key, owner, rname, tok)
+                if latest and latest != last_sha:
                     return True
         except Exception:
             pass

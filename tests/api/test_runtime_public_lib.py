@@ -112,7 +112,7 @@ def test_append_task_message_inserts_when_missing(monkeypatch):
 
 
 def test_available_false_without_dsn(monkeypatch):
-    monkeypatch.setenv("DEVOPS_DB_NAME", "grape_dev_mgmt")
+    monkeypatch.setenv("DEVOPS_DB_NAME", "example_mgmt")
     monkeypatch.delenv("GRAPE_DSN_RUNTIME", raising=False)
     db_registry.reset(close=False)
     assert rt.available() is False
@@ -193,18 +193,18 @@ def test_task_brief_missing(monkeypatch):
 
 def test_list_credential_rows_columns_and_passthrough(monkeypatch):
     row = (1, "rt-cred", "dev-1", "global", "", "alice", "active", "t0", "1.2.3.4", "", 1,
-           "", "worker", "")
+           "", "worker", "", 4)
     cur = install(monkeypatch, FakeCursor(rows=[row], desc=[("id",)]))
     out = rt.list_credential_rows()
     assert out == [row]
     sql, _args = cur.executed[0]
     for col in ("id", "name", "device_name", "scope", "owner_id", "owner_name",
                 "status", "last_seen_at", "last_ip", "repo_key", "org_id", "spec",
-                "cred_type", "platform"):
+                "cred_type", "platform", "max_concurrent"):
         assert col in sql
     assert "FROM runtime_credentials" in sql
-    # 列序契约：mgmt._build_cred_map 按 14 列解包，列数少了整页 500
-    assert len(row) == 14
+    # 列序契约：mgmt._build_cred_map 按这些列解包，列数少了整页 500
+    assert len(row) == len(rt._CRED_COLS)
 
 
 def test_list_credential_rows_empty(monkeypatch):

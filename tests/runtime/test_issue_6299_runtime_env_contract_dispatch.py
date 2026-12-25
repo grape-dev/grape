@@ -164,7 +164,7 @@ def test_contract_missing_warning_carries_structured_fields():
 def test_inject_issue_pr_env_skips_empty_card_id():
     env = {}
     with patch.object(ep, "resolve_issue_card_id", return_value=""), \
-            patch("src.api.issues_center.ensure_issue_task", side_effect=RuntimeError("no row")):
+            patch("src.domains.runtime.issues_center.ensure_issue_task", side_effect=RuntimeError("no row")):
         ep._inject_issue_pr_env(env, {"type": "issue_opened", "issue_id": "#6299"},
                                 REPO, "issue")
     assert "GRAPE_ISSUE_ID" not in env, "卡片 id 解析失败不得写空值（会阻断回退）"

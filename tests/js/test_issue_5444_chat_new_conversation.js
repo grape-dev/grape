@@ -1,15 +1,16 @@
 /*
- * Issue #5444 — Chat 新建对话回归（源码级断言）。
+ * Chat 新建对话回归（源码级断言）。
  *
- * 后端修复（MySQL 部分唯一索引 + create_conversation）后，前端必须：
- *   1. 新建会话使用后端返回的新 conversation_id（而非清空当前窗口）；
- *   2. 新建后重载侧栏列表，旧会话保留；
+ * 「新对话」只重置界面，会话在首条消息发出时按需创建：
+ *   1. 点「新对话」不调用创建接口、不刷新侧栏，避免列表堆满空会话；
+ *   2. 首条消息发送时才创建会话，并用后端返回的 conversation_id 继续发送；
  *   3. 切换会话只按该 conv_id 拉取历史；
  *   4. 刷新时 lastConv 已不存在则回退列表首项，不串档。
  */
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 
 const VIEW = fs.readFileSync(
   path.resolve(__dirname, '../../src/api/frontend/app/src/views/ChatView.vue'),
@@ -40,13 +41,81 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-check('新建对话使用后端返回的新 id 并重载侧栏', function () {
-  const b = fnBody('newConversation');
-  assert.ok(/G\.API\.post\('\/chat\/conversations'/.test(b), '应调用创建会话接口');
+check('新建对话只重置界面，不产生空会话', function () {
+  const calls = { post: 0, load: 0, saveDraft: [], saveChatImages: [], clearVideo: 0, clearFiles: 0, abort: 0 };
+  const ctx = {
+    calls,
+    ref: v => ({ value: v }),
+    saveDraft: (id, v) => calls.saveDraft.push([id, v]),
+    saveChatImages: (id, v) => calls.saveChatImages.push([id, JSON.parse(JSON.stringify(v || []))]),
+    clearVideo: () => { calls.clearVideo += 1; },
+    clearFiles: () => { calls.clearFiles += 1; },
+    G: { API: { post: () => { calls.post += 1; } } },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `
+    let streamAbort = { abort: function () { calls.abort += 1; } };
+    const streaming = ref({ elId: 't-stream' });
+    let pendingStop = true;
+    const stopping = ref(true);
+    const currentConvId = ref('c-old');
+    const draft = ref('草稿');
+    const pendingImages = ref([{ name: 'a.png' }]);
+    const messages = ref([{ role: 'user', content: 'hi' }]);
+    const hdrTitle = ref('旧会话');
+    const bodyLoading = ref(true);
+    const bodyError = ref(true);
+    const followBottom = ref(false);
+    const showScrollBottom = ref(true);
+    function loadConversations() { calls.load += 1; }
+    ${fnBody('newConversation')}
+    newConversation();
+    globalThis.__result = JSON.stringify({
+      streamAbort: streamAbort,
+      streaming: streaming.value,
+      pendingStop: pendingStop,
+      stopping: stopping.value,
+      currentConvId: currentConvId.value,
+      draft: draft.value,
+      pendingImages: pendingImages.value,
+      messages: messages.value,
+      hdrTitle: hdrTitle.value,
+      bodyLoading: bodyLoading.value,
+      bodyError: bodyError.value,
+      followBottom: followBottom.value,
+      showScrollBottom: showScrollBottom.value,
+    });
+    `,
+    ctx
+  );
+  const result = JSON.parse(ctx.__result);
+  assert.strictEqual(calls.post, 0, '不应调用创建会话接口');
+  assert.strictEqual(calls.load, 0, '不应重载侧栏列表');
+  assert.strictEqual(calls.abort, 1, '应中止进行中的流式订阅');
+  assert.strictEqual(result.streamAbort, null, '应清空流式中止句柄');
+  assert.strictEqual(result.streaming, null, '应清除流式状态回到首页');
+  assert.strictEqual(result.pendingStop, false, '应清除待停止意图');
+  assert.strictEqual(result.stopping, false, '应复位停止按钮状态');
+  assert.strictEqual(result.currentConvId, null, '应清空当前会话');
+  assert.strictEqual(result.draft, '', '应清空草稿');
+  assert.deepStrictEqual(result.pendingImages, [], '应清空待发图片');
+  assert.deepStrictEqual(result.messages, [], '新会话主区应为空');
+  assert.strictEqual(result.hdrTitle, '', '应清空会话标题');
+  assert.strictEqual(result.bodyLoading, false, '应结束加载态回到首页');
+  assert.strictEqual(result.bodyError, false, '应清除错误态');
+  assert.strictEqual(result.followBottom, true, '应恢复跟随底部');
+  assert.strictEqual(result.showScrollBottom, false, '应隐藏回到底部按钮');
+  assert.deepStrictEqual(calls.saveDraft, [['c-old', '草稿']], '应保存旧会话草稿');
+  assert.deepStrictEqual(calls.saveChatImages, [['c-old', [{ name: 'a.png' }]]], '应保存旧会话图片');
+  assert.strictEqual(calls.clearVideo, 1, '应清除待发视频');
+  assert.strictEqual(calls.clearFiles, 1, '应清除待发文件');
+});
+
+check('首条消息发送时才创建会话', function () {
+  const b = fnBody('sendChatStream');
+  assert.ok(/G\.API\.post\('\/chat\/conversations'/.test(b), '应在发送时按需创建会话');
   assert.ok(/currentConvId\.value = d\.conversation_id/.test(b), '应切到新会话 id');
-  assert.ok(/saveLastConv\(d\.conversation_id\)/.test(b), '应记住新会话');
-  assert.ok(/loadConversations\(\)/.test(b), '应重载侧栏列表');
-  assert.ok(/messages\.value = \[\]/.test(b), '新会话主区应为空');
 });
 
 check('刷新/重载时 lastConv 不存在则回退列表首项', function () {
@@ -63,4 +132,4 @@ check('切换会话按 conv_id 拉取独立历史', function () {
   assert.ok(/saveLastConv\(convId\)/.test(b), '应持久化当前会话');
 });
 
-console.log('\n#5444-chat-new-conversation 全部通过 (' + passed + '/3)');
+console.log('\n#5444-chat-new-conversation 全部通过 (' + passed + '/4)');

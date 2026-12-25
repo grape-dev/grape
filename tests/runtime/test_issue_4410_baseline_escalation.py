@@ -446,9 +446,9 @@ class TestNeedsHumanLabelWiring:
 
 
 class TestPrecheckGuards:
-    """R1/R2 复审：预检在锁内、只作用于归属/分支校验通过后的工位，且豁免 inspector。"""
+    """R1/R2 复审：预检只作用于归属/分支校验通过后的工位，且豁免 inspector。"""
 
-    def test_precheck_runs_inside_repo_lock(self, git_env, monkeypatch):
+    def test_precheck_runs_with_repo_lock_released(self, git_env, monkeypatch):
         orig = repogit.precheck_baseline_alignment
         locked_at = []
 
@@ -459,7 +459,7 @@ class TestPrecheckGuards:
         monkeypatch.setattr(repogit, "precheck_baseline_alignment", _spy)
         _wt()
         assert locked_at, "预检必须被调用（clean 工位）"
-        assert all(locked_at), "预检的 git 写操作必须在 _repo_lock(base) 内串行化"
+        assert not any(locked_at), "预检慢操作必须在仓库锁释放期执行"
 
     def test_precheck_not_run_on_unowned_worktree(self, git_env, monkeypatch):
         wt = _wt()

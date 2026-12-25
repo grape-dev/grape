@@ -33,7 +33,7 @@ def _row(rid, name, cid, status, last_seen, healthy, installed, host="host-a"):
     return (
         rid, name, cid, status, last_seen, name, healthy, 0, 2, "1.0.0",
         None, None, None, None, host,
-        "ok", 0, "", "", 0, installed,
+        "ok", 0, "", "", 0, installed, "",
     )
 
 

@@ -29,6 +29,9 @@ REQUEST_MODELS = (
     ("src.domains.mgmt.routes.grape_auth", "ChangeEmailBody"),
     ("src.domains.mgmt.routes.grape_auth", "ChangeEmailSendCodeBody"),
     ("src.api.git_repo_api", "PRCreateBody"),
+    # Issue #7088：create 显式 priority/issue_type 必须能从契约里发现，防止请求体
+    # 字段再次只在实现侧存在而消费方无从填写。
+    ("src.api.git_repo_api", "IssueCreateBody"),
     # 基线原有三模型（org_repos），按模块显式解析后保留，防契约漂移断言被收窄
     ("src.domains.mgmt.routes.org_repos", "BindRepoBody"),
     ("src.domains.mgmt.routes.org_repos", "BindReposBatchBody"),
@@ -36,6 +39,22 @@ REQUEST_MODELS = (
     # #6174 复审：BotTokenBody 的 `bot_token` 改可空并新增 `requires_workflow_write`，
     # 两份契约副本必须同步再生——否则按契约填 `bot_token=""` 的调用会命中清除分支。
     ("src.domains.mgmt.routes.repos", "BotTokenBody"),
+    # Issue #7659：场景推荐配置请求体新增可选 `use_fallback_as_default`，两份契约副本
+    # 必须同步锁定——否则按 /static/openapi.json 生成的客户端发现不了仓库级默认开关。
+    ("src.domains.mgmt.routes.repos", "SceneRecommendConfigBody"),
+    # Issue #6778：workspace repush 请求体新增 `dry_run` 并收窄 `branch` 描述，两份契约
+    # 副本必须同步再生——否则按契约生成的客户端不知道有 dry_run 预览能力。
+    ("src.domains.runtime.routes.issues", "_WorkspaceRepushBody"),
+    # Issue #6926：qa 完成回执新增可选 `verdict`，写入 structured_output 供门禁取权威值。
+    # 契约副本漏该字段会让调用方按契约生成客户端时无法回传结构化 verdict。
+    ("src.domains.runtime.routes.tasks", "TaskSelfCompleteBody"),
+    # Issue #7395：`CreateTaskBody.repo_key` 由可选转必填，两份契约副本必须同步再生——
+    # 否则按契约生成客户端会漏传 `repo_key` 而吃 422。
+    ("src.domains.mgmt.routes.autopilot", "CreateTaskBody"),
+    # PR #4329：轮换任务 limit 语义更新为 0=服务端上限 200，契约副本必须同步锁住。
+    # 管理端 reset-password 新增必填 `admin_password` 二次确认字段，两份契约副本必须同步——
+    # 否则按契约生成客户端会漏传 `admin_password` 而吃 422。
+    ("src.domains.mgmt.admin.routes", "ResetPasswordBody"),
 )
 
 

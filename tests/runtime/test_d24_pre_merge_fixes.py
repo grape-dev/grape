@@ -53,7 +53,7 @@ def test_d24_probe_skips_unsupported_provider(gitee_card):
 def test_d24_tasks_shadow_removed():
     """tasks.py 本地影子已删：re-export 生效，#244 org 归属修复（校准为仓库 org）可用。"""
     from src.domains.runtime.routes import tasks
-    from src.api.issues_center import ensure_issue_task as canonical
+    from src.domains.runtime.issues_center import ensure_issue_task as canonical
     # 本地无同名定义（影子清除）
     src = inspect.getsource(tasks)
     assert "def ensure_issue_task" not in src

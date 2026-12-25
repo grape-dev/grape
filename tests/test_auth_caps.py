@@ -21,6 +21,7 @@ from src.api.auth_caps import (
     INTERACTIVE_ONLY,
     ISSUE_CLOSE,
     ISSUE_WRITE,
+    KNOWLEDGE_WRITE,
     PR_CREATE,
     PR_UPDATE,
     REPO_CRITERIA_WRITE,
@@ -157,6 +158,15 @@ class TestInteractiveGuard:
 
 class TestActionScopes:
     """S-2：动作级 scope 必须比四能力位更细。"""
+
+    def test_knowledge_write_only_for_worker_session(self):
+        """Issue #5974：知识登记写动作只登记给 tk_，user_scope 整类权限不放宽。"""
+        assert has_scope(_user("session_token"), KNOWLEDGE_WRITE) is True
+        for t in ("takeover", "api_key", "jwt", "internal", "some_new_type"):
+            assert has_scope(_user(t), KNOWLEDGE_WRITE) is False
+        for t in ALL_TYPES:
+            assert has_capability(_user(t), USER_SCOPE) is (
+                t in ("api_key", "jwt", "internal"))
 
     def test_worker_session_can_create_pr_push_and_act_on_own_issue(self):
         """端到端全 AI：tk_ 登记了关单/元数据写/合并三个动作（端点侧仍绑本任务目标）。"""

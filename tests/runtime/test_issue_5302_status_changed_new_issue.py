@@ -173,7 +173,7 @@ def test_all_self_loop_entries_share_one_event_set():
 def test_self_loop_skip_record_is_written(monkeypatch):
     """跳过副作用的行为覆盖：日志之外必须落 event_skipped(reason=self_loop)。"""
     calls = []
-    import src.api.event_store as store
+    import src.domains.runtime.event_store as store
 
     monkeypatch.setattr(
         store, "append_skipped_event",

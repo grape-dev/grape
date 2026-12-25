@@ -51,6 +51,33 @@ def install(registry: Any) -> None:
         return
     _COUNTERS.append(counter)
 
+    try:
+        judge = Counter(
+            "grape_credential_legacy_judge_degrade_total",
+            "Credential-completeness judgement ran without the legacy credential "
+            "columns because a dependency degraded (probe/card/statement).",
+            ["source"],
+            registry=registry,
+        )
+    except ValueError:  # pragma: no cover - 同一 registry 重复注册
+        return
+    _JUDGE_COUNTERS.append(judge)
+
+
+_JUDGE_COUNTERS: list = []
+
+
+def observe_judge_degrade(source: str) -> None:
+    """记录一次判定的降级（``source`` ∈ probe / card / statement；未安装为 no-op）。
+
+    降级不改变「判未托管」的方向，但会让只存历史列的存量仓重新落到
+    ``is_hosted=false``——线上只剩一条 warning 时无人察觉，故计数与 warning 同点落。
+    """
+    if not _JUDGE_COUNTERS:
+        return
+    for counter in _JUDGE_COUNTERS:
+        counter.labels(source=str(source or "")).inc()
+
 
 def observe_legacy_fallback(provider: str, repo: str) -> None:
     """记录一次真实的历史列回落（未安装指标时为 no-op）。

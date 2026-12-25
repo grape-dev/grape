@@ -67,7 +67,7 @@ def test_last_node_check_custom_terminal_node_name(monkeypatch):
 
 def test_org_dispatch_node_is_recognized_by_skill(monkeypatch):
     """下派节点换 id 但保持 org-dispatch-cli 语义时，仍必须等批次终态。"""
-    import src.api.pipeline_config as pipeline_config
+    import src.domains.mgmt.pipeline_config as pipeline_config
     import src.api.session_store as session_store
     from src.domains.runtime.engine.service import _auto_advance_after_complete
 
@@ -96,9 +96,9 @@ def test_org_dispatch_node_is_recognized_by_skill(monkeypatch):
 
 def test_org_aggregate_node_resolved_by_skill_in_custom_scene(monkeypatch):
     """自定义组织场景把聚合节点改名后，聚合事件仍能解析到 org-aggregate-cli。"""
-    import src.api.a2a_dispatch as ad
-    import src.api.event_store as event_store
-    import src.api.pipeline_config as pipeline_config
+    import src.domains.runtime.a2a_dispatch as ad
+    import src.domains.runtime.event_store as event_store
+    import src.domains.mgmt.pipeline_config as pipeline_config
 
     captured: dict = {}
     monkeypatch.setattr(event_store, "find_event_by_idempotency_key",

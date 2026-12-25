@@ -77,7 +77,7 @@ QA_PASS_TEXT = "报告 QA 8/8 通过放行（13-20 全 PASS；LLM 叙事复核�
 class TestQaGatePorted:
     def test_classification_contract(self):
         """判定契约：本批 #1963 修的正/反向样本在 arch 树上同样成立。"""
-        from src.api.qa_gate import classify_qa_conclusion
+        from src.domains.runtime.qa_gate import classify_qa_conclusion
         assert classify_qa_conclusion("completed", QA_PASS_TEXT) == "pass"
         assert classify_qa_conclusion("completed", QA_FAIL_TEXT) == "fail"
         assert classify_qa_conclusion("completed", "未发现任何阻塞项，全部通过") == "pass"
@@ -87,14 +87,14 @@ class TestQaGatePorted:
     def test_gate_check_blocks_failed_qa(self):
         _reset()
         _seed_events(ALL_COMPLETED, qa_result=QA_FAIL_TEXT)
-        from src.api.qa_gate import qa_gate_check
+        from src.domains.runtime.qa_gate import qa_gate_check
         info = qa_gate_check(REPO, NUM)
         assert info["blocked"] is True and info["conclusion"] == "fail", info
 
     def test_gate_check_allows_passed_qa(self):
         _reset()
         _seed_events(ALL_COMPLETED, qa_result=QA_PASS_TEXT)
-        from src.api.qa_gate import qa_gate_check
+        from src.domains.runtime.qa_gate import qa_gate_check
         info = qa_gate_check(REPO, NUM)
         assert info["blocked"] is False and info["conclusion"] == "pass", info
 
@@ -102,7 +102,7 @@ class TestQaGatePorted:
         """人工闸：agent 的 target=done 一律拒绝（不论 QA 结论），issue 不得 completed。"""
         _reset(stage="pending_review")
         _seed_events(ALL_COMPLETED, qa_result=QA_FAIL_TEXT)
-        from src.api.issues_center import _review_pass
+        from src.domains.runtime.issues_center import _review_pass
         rc = _review_pass(REPO, NUM, target="done", evidence="agent says pass")
         assert rc == "noop:agent_finalize_forbidden", rc
         row = _issue_row()
@@ -110,7 +110,7 @@ class TestQaGatePorted:
 
     def test_complete_issue_done_removed_from_surface(self):
         """人工闸：`_complete_issue_done` 已下线（无终态调用方），模块里不应再有它。"""
-        from src.api import issues_center as ic
+        from src.domains.runtime import issues_center as ic
         assert not hasattr(ic, "_complete_issue_done")
 
     def test_auto_finalize_blocked_moves_to_pending_review(self):
@@ -121,7 +121,7 @@ class TestQaGatePorted:
         """
         _reset(stage="sre")
         _seed_events(ALL_COMPLETED, qa_result=QA_FAIL_TEXT)
-        from src.api.issues_center import finalize_issue_to_pending_review
+        from src.domains.runtime.issues_center import finalize_issue_to_pending_review
         rc = finalize_issue_to_pending_review(REPO, f"#{NUM}", "sre", source="port-p1")
         assert rc in ("qa_failed_blocked", "qa_failed_blocked_stage_error"), rc
         row = _issue_row()
@@ -131,6 +131,6 @@ class TestQaGatePorted:
         """场景有 qa 节点但没有 qa 事件 → 门禁不阻断（fail-open，不误伤存量卡）。"""
         _reset(stage="sre")
         _seed_events({"vod": "completed", "issue": "completed", "coding": "completed"})
-        from src.api.qa_gate import qa_gate_check
+        from src.domains.runtime.qa_gate import qa_gate_check
         info = qa_gate_check(REPO, NUM)
         assert info["blocked"] is False, info

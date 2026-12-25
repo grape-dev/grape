@@ -89,7 +89,7 @@ def _mk_task(task_id, event_seq, status="running", issue_id=f"#{_NUM}"):
 
 
 def _mk_event(status="running", issue_id=f"#{_NUM}") -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=_REPO, event_type="a2a_event", title="issue4238-test",
         issue_id=issue_id, source="a2a", agent_type="coding", actor="tester",
@@ -158,7 +158,7 @@ class TestFailedStatus:
         assert _issue_status() == "processing"
 
     def test_update_event_complete_backfills_issue_failed(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _mk_issue("processing")
         seq = _mk_event("running")
         _mk_task("t4238-self", seq, "running")
@@ -198,10 +198,16 @@ class TestFailedStatus:
         """failed 走 POST /issues/{id}/resume → processing（QA X2）。"""
         import asyncio
         from unittest.mock import patch
+        from src.api import a2a_dispatch as a2ad
         from src.domains.runtime.routes.issues import resume_issue
         _mk_issue("failed")
         pk = _issue_pk()
-        with patch("urllib.request.urlopen"):
+        _target = {"base": "http://127.0.0.1:9100", "source": "test",
+                   "verified": True, "candidates": [],
+                   "candidate_base_url": "http://127.0.0.1:9100",
+                   "reason": "test"}
+        with patch.object(a2ad, "resolve_a2a_dispatch_target", return_value=_target), \
+             patch.object(a2ad, "dispatch_a2a", return_value={"status": "ok"}):
             res = asyncio.run(resume_issue(pk, user={"id": "u1"}))
         assert res["status"] == "processing"
         assert _issue_status() == "processing"

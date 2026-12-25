@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from src.api import event_store as es
+from src.domains.runtime import event_store as es
 from src.domains.runtime.engine import service as svc
 
 REPO = "gitcode:takeoverguard/repo"

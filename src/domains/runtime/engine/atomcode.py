@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from .base import AgentRuntime
 from .finish_reason_terms import FINISH_PROVIDER_EMPTY_RESPONSE
 from .provider_check import is_empty_provider_response
+from .session_tmpdir import ENV_STANDARD_TMP_KEYS
 
 
 @functools.lru_cache(maxsize=4)
@@ -22,7 +23,7 @@ def cli_help_text(binary: str = "atomcode") -> str:
         return ""
 
 
-ENV_TMPDIR_KEYS = ("TASK_TMPDIR", "SESSION_DIR")
+ENV_TMPDIR_KEYS = ("TASK_TMPDIR", "SESSION_DIR", *ENV_STANDARD_TMP_KEYS)
 
 
 def _is_within(child: str, parent: str) -> bool:
@@ -130,7 +131,7 @@ class AtomCodeRuntime(AgentRuntime):
             content = event.get("content") or ""
             return {"type": "tool_result", "text": ("Error: " if event.get("is_error") else "") + str(content)}
         if kind == "usage":
-            usage = self._split_usage(event)
+            usage = split_usage(event)
             return {"type": "step_finish", "tokens": usage["input"] + usage["output"] + usage["cache_read"],
                     "usage": usage}
         if kind in ("error", "run.failed"):
@@ -147,7 +148,7 @@ class AtomCodeRuntime(AgentRuntime):
                               f"AtomCode turn failed: {event.get('stop_reason')} "
                               f"(exit={event.get('exit_code')})")
                 out = {"type": "error", "terminal": True, "message": message,
-                       "usage_total": self._split_usage(event)}
+                       "usage_total": split_usage(event)}
                 kind_tag = self._classify_provider_empty(event, message)
                 if kind_tag:
                     out.update(error_kind=kind_tag, retriable=True)
@@ -155,7 +156,7 @@ class AtomCodeRuntime(AgentRuntime):
             # Totals repeat usage events; do not count them twice.
             # usage_total 仅作兜底：每轮 usage 事件缺失时才计入（如进程被提前终止）。
             return {"type": "other", "raw": kind, "terminal": True,
-                    "usage_total": self._split_usage(event)}
+                    "usage_total": split_usage(event)}
         return {"type": "other", "raw": kind}
 
     @staticmethod
@@ -179,18 +180,27 @@ class AtomCodeRuntime(AgentRuntime):
         return (FINISH_PROVIDER_EMPTY_RESPONSE
                 if is_empty_provider_response(raw + " " + message) else "")
 
-    @staticmethod
-    def _split_usage(event: dict) -> dict:
-        def number(key):
-            try:
-                return max(0, int(event.get(key) or 0))
-            except (ValueError, TypeError):
-                return 0
-        prompt = number("prompt_tokens")
-        cached = min(prompt, number("cached_tokens"))
-        return {"input": prompt - cached, "output": number("completion_tokens"),
-                "cache_read": cached}
-
     def get_env(self, account: str = "", user_id: int = 0) -> dict:
+        """子进程环境基线：全量 os.environ + 技能目录。
+
+        base.AgentRuntime.get_env 返回 {}——本类不提供时 atomcode 子进程
+        以空环境启动，HOME/PATH 与 DEVOPS_SKILLS_DIR 全部丢失。
+        """
         from src.kernel.config import SKILLS_DIR
         return {**os.environ, "DEVOPS_SKILLS_DIR": SKILLS_DIR}
+
+
+def split_usage(event: dict) -> dict:
+    """把 atomcode 的 token 字段拆成看板口径（input/output/cache_read）。
+
+    kernel 契约：prompt 是总输入，cached 是其中的缓存命中子集——两者不可相加。
+    """
+    def number(key):
+        try:
+            return max(0, int(event.get(key) or 0))
+        except (ValueError, TypeError):
+            return 0
+    prompt = number("prompt_tokens")
+    cached = min(prompt, number("cached_tokens"))
+    return {"input": prompt - cached, "output": number("completion_tokens"),
+            "cache_read": cached}

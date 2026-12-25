@@ -206,7 +206,8 @@ def _redispatch_takeover_node(info: dict) -> bool:
     try:
         from src.domains.runtime.routes.events import redispatch_event_internal
 
-        redispatch_event_internal(seq, _SYSTEM_USER)
+        # Issue #6820：重派默认按场景当前绑定自愈；这里显式固定意图，不依赖缺省值。
+        redispatch_event_internal(seq, _SYSTEM_USER, refresh_binding=True)
         log.info(f"takeover-lease sweeper: redispatched event {seq} "
                  f"(session={info.get('id')} agent={info.get('agent_type') or '-'})")
         return True

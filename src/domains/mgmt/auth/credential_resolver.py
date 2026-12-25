@@ -169,9 +169,10 @@ def resolve_credential_detailed(repo_key: str, provider: "VCSProviderPort | None
             if _tok:
                 try:
                     from src.domains.mgmt.public import repo_bot_token_status_any
-                    if repo_bot_token_status_any(rk) == "expired":
-                        log.info(f"credential resolve: rc token marked expired, "
-                                 f"skip repo={rk}")
+                    from src.domains.mgmt.user.credential_health import BOT_STATUS_INACTIVE
+                    if repo_bot_token_status_any(rk).strip().lower() in BOT_STATUS_INACTIVE:
+                        log.info(f"credential resolve: rc token marked inactive "
+                                 f"(expired/denied/invalid), skip repo={rk}")
                         _marked_expired = True
                         _note("rc", "marked_expired")
                         _tok = ""

@@ -22,7 +22,7 @@ os.environ.setdefault("DEVOPS_DB_PATH",
                       os.path.join(os.path.dirname(__file__), "..", "..",
                                    "data", "test_sessions.db"))
 
-from src.api import issues_center as ics
+from src.domains.runtime import issues_center as ics
 from src.api.db_setup import init_database
 from src.api.pipeline_constants import (DEDUP_TERMINAL_ISSUE_STATUSES,
                                         DEDUP_TERMINAL_TASK_STATUSES)

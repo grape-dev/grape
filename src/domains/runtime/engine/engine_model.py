@@ -608,6 +608,7 @@ def minimal_model_call(config: dict, timeout: float = GATEWAY_TIMEOUT, post=None
 MODEL_CHECK_DISABLED_ENV = "GRAPE_MODEL_CHECK_DISABLED"
 MODEL_CHECK_SKIPPED_MARKER = "模型检查已跳过（人工指定）"
 _OPENCODE_ENV_REF = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")
+_OPENCODE_FILE_REF = re.compile(r"^\{file:([^}]+)\}$")
 _TRUTHY = ("1", "true", "yes", "on")
 _MODEL_MISSING_RE = re.compile(r"model[\s_-]*(?:is\s+)?not[\s_-]*found", re.I)
 _MODEL_CODE_RE = re.compile(r"model[_\-]not[_\-]?found|model[_\-]?not[_\-]found", re.I)
@@ -667,7 +668,27 @@ def _strip_jsonc(text: str) -> str:
     return re.sub(r",(\s*[}\]])", r"\1", "\n".join(lines))
 
 
-def _resolve_opencode_key(raw, env) -> str:
+def _read_opencode_key_file(ref: str, config_dir: str | None, warnings: list | None) -> str:
+    """读取 `{file:path}` 引用的密钥文件内容。
+
+    相对路径按配置文件所在目录解析（opencode 自身规则）；读不到时与 opencode
+    一致按空密钥处理，并留一条可诊断告警——单个引用失败不阻断其余网关的校验。
+    """
+    path = os.path.expanduser(ref.strip())
+    if not os.path.isabs(path):
+        path = os.path.join(config_dir or "", path)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError) as e:
+        if warnings is not None:
+            warnings.append("opencode apiKey file %s cannot be read (%s); its gateway is not validated"
+                            % (path, e))
+        return ""
+
+
+def _resolve_opencode_key(raw, env, config_dir: str | None = None,
+                          warnings: list | None = None) -> str:
     if raw is None:
         return ""
     s = str(raw).strip()
@@ -675,6 +696,9 @@ def _resolve_opencode_key(raw, env) -> str:
         m = pattern.match(s)
         if m:
             return env.get(m.group(1), "")
+    m = _OPENCODE_FILE_REF.match(s)
+    if m:
+        return _read_opencode_key_file(m.group(1), config_dir, warnings)
     return s
 
 
@@ -759,7 +783,11 @@ def read_opencode_model_config(config_path: str | None = None,
         return {"config_path": path, "default_model": "", "targets": [], "local_issues": [],
                 "warnings": ["opencode config root is not an object; validation skipped"]}
 
-    providers_cfg = cfg.get("provider")
+    # V2 把 provider 表放在 `providers`（复数）、端点/密钥放在 provider 的 `settings`；
+    # V1 是 `provider`（单数）+ `options`。两者解析到同一份 providers/字段视图，下游一致。
+    providers_cfg = cfg.get("providers")
+    if not isinstance(providers_cfg, dict) or not providers_cfg:
+        providers_cfg = cfg.get("provider")
     providers: dict = providers_cfg if isinstance(providers_cfg, dict) else {}
     provider_ids = {str(k) for k in providers}
 
@@ -805,10 +833,16 @@ def read_opencode_model_config(config_path: str | None = None,
     for pid, provider in providers.items():
         if not isinstance(provider, dict):
             continue
+        settings_cfg = provider.get("settings")
+        settings: dict = settings_cfg if isinstance(settings_cfg, dict) else {}
         opts_cfg = provider.get("options")
         options: dict = opts_cfg if isinstance(opts_cfg, dict) else {}
-        base_url = str(options.get("baseURL") or options.get("base_url") or "").strip().rstrip("/")
-        api_key = _resolve_opencode_key(options.get("apiKey") or options.get("api_key"), env)
+        base_url = str(settings.get("baseURL") or settings.get("base_url")
+                       or options.get("baseURL") or options.get("base_url") or "").strip().rstrip("/")
+        api_key = _resolve_opencode_key(
+            settings.get("apiKey") or settings.get("api_key")
+            or options.get("apiKey") or options.get("api_key"),
+            env, os.path.dirname(path), warnings)
         raw_models = _opencode_models(provider)
         models: list[str] = []
         for raw_id in raw_models:
@@ -1040,7 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
             if a == "--hermes-home" and i + 1 < len(args):
                 hermes_home = args[i + 1]
     else:
-        print("usage: python -m src.runtime.engine_model --check [--hermes-home <dir>]")
+        print("usage: python -m src.domains.runtime.engine.engine_model --check [--hermes-home <dir>]")
         return 2
     # Issue #4526（A 档）：安装期逃生门必须在 CLI 入口生效。
     # 此前 GRAPE_MODEL_CHECK_DISABLED 只在 validate_engine_model / probe_engine_model_call
@@ -1137,14 +1171,21 @@ def _codearts_model() -> str:
     return _sanitize(cfg.get("model"))
 
 
-def _aishell_dsh_model() -> str:
-    import glob
-    home = os.environ.get("AISHELL_HOME", os.path.expanduser("~/.aishell"))
-    paths = sorted(glob.glob(os.path.join(home, "profiles", "acp", "*.patch.yml")),
-                   reverse=True)
+def _profile_patch_model(paths) -> str:
+    """patch-list profile 的 agent-default-model 段 → config.model（公共实现）。
+
+    aishell 的 acp profile 与 dsh 的 cordis profile 是同源格式：patch 列表里
+    id=agent-default-model 段的 config.model。多 profile 并存取调用方给定的
+    字典序最新（paths 已倒序）。只取模型名，apiKeyEnv/base_url 不进返回值
+    （Issue #865 安全约束）。worker 可能无 pyyaml——正则兜底：
+    [^\\S\\n]* 只吃行内空白，贪婪 \\s* 会吞掉换行+缩进使 (?:\\n...) 起点落空、
+    块匹配恒空（真机实证：worker 无 pyyaml 走此分支必得空串）。
+    """
     for path in paths:
         if not os.path.isfile(path):
             continue
+        # GBK 兼容：Windows 手工保存的 profile 可能是 ANSI/GBK（中文注释），
+        # utf-8 硬读会 UnicodeDecodeError——先 utf-8 后 gbk。
         with open(path, "rb") as f:
             raw_bytes = f.read()
         try:
@@ -1155,21 +1196,108 @@ def _aishell_dsh_model() -> str:
             import yaml  # type: ignore
             for item in (yaml.safe_load(raw) or []):
                 if isinstance(item, dict) and item.get("id") == "agent-default-model":
-                    cfg = item.get("config") or {}
-                    return _sanitize(cfg.get("model"))
+                    return _sanitize((item.get("config") or {}).get("model"))
         except Exception:
             pass
-        # 正则兜底（无 pyyaml）：agent-default-model 段内的 model。
-        # [^\S\n]* 只吃行内空白——贪婪 \s* 会吞掉换行+缩进使 (?:\n...) 起点落空，
-        # 块匹配恒空（真机实证 2026-11-10：worker 无 pyyaml 走此分支必得空串）
         m = re.search(r"- id:\s*agent-default-model[^\S\n]*(?:\n(?!\s*-\s+id:)[^\n]*)*",
                       raw)
         if m:
-            block = m.group(0)
-            mm = re.search(r"^\s+model:\s*([^\s#]+)", block, re.M)
+            mm = re.search(r"^\s+model:\s*([^\s#]+)", m.group(0), re.M)
             if mm:
                 return _sanitize(mm.group(1))
     return ""
+
+
+def _aishell_dsh_model() -> str:
+    """acp profile 的 agent-default-model 段 → 模型名。
+
+    路径：~/.aishell/profiles/acp/*.patch.yml（AISHELL_HOME 可覆盖）。
+    只取模型名，不带 provider 前缀（provider 名属内部网关标识，开源合规不外泄）。
+    """
+    import glob
+    home = os.environ.get("AISHELL_HOME", os.path.expanduser("~/.aishell"))
+    paths = sorted(glob.glob(os.path.join(home, "profiles", "acp", "*.patch.yml")),
+                   reverse=True)
+    return _profile_patch_model(paths)
+
+
+def _dsh_model() -> str:
+    """dsh profile 的 agent-default-model 段 → 模型名。
+
+    路径：~/.dsh/profiles/*/cordis.patch.yml（DSH_HOME 可覆盖）。
+    多 profile 并存取字典序最新。
+    """
+    import glob
+    home = os.environ.get("DSH_HOME", os.path.expanduser("~/.dsh"))
+    paths = sorted(glob.glob(os.path.join(home, "profiles", "*", "cordis.patch.yml")),
+                   reverse=True)
+    return _profile_patch_model(paths)
+
+
+def _atomcode_model() -> str:
+    """atomcode config.toml 的默认模型：default_model 标量或 default_provider 段内 model。
+
+    worker venv 3.11+ 有 tomllib（stdlib）；无 tomllib（3.10）时正则兜底读同样两种
+    形态——兜底只认顶层标量会让 3.10 部署在该配置形态下解析恒空。
+    解析失败返回空串（注册侧不写，不编造）。
+    """
+    path = os.path.expanduser("~/.atomcode/config.toml")
+    if not os.path.isfile(path):
+        return ""
+    with open(path, "rb") as f:
+        raw_bytes = f.read()
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raw = raw_bytes.decode("gbk", errors="replace")
+    try:
+        import tomllib  # type: ignore
+        cfg = tomllib.loads(raw)
+    except Exception:
+        cfg = None
+    if isinstance(cfg, dict):
+        dm = cfg.get("default_model")
+        if isinstance(dm, str) and dm.strip():
+            return _sanitize(dm)
+        dp = cfg.get("default_provider")
+        if isinstance(dp, dict):
+            m = dp.get("model")
+            if isinstance(m, str) and m.strip():
+                return _sanitize(m)
+        return ""
+    m = re.search(r'^\s*default_model\s*=\s*["\']([^"\'#\s]+)["\']', raw, re.M)
+    if m:
+        return _sanitize(m.group(1))
+    # [default_provider] 段内 model：段头到下一个段头（或文件尾）之间取值。
+    s = re.search(
+        r'^\s*\[default_provider\][^\S\n]*(?=\n)'                    # 段头
+        r'(?:\n(?!\s*\[)[^\n]*)*',                                  # 段体：非新段行
+        raw, re.M)
+    if s:
+        mm = re.search(r'^\s*model\s*=\s*["\']([^"\'#\s]+)["\']', s.group(0), re.M)
+        if mm:
+            return _sanitize(mm.group(1))
+    return ""
+
+
+def _codex_model() -> str:
+    """codex 本机默认模型：`~/.codex/config.toml` 顶层的 `model`，配合
+    `model_provider` 组成 `<provider>/<model>` 口径时只取 model 段（provider 名是
+    网关别名，不是模型 id）。
+    """
+    home = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
+    path = os.path.join(home, "config.toml")
+    if not os.path.isfile(path):
+        return ""
+    with open(path, "rb") as f:
+        raw_bytes = f.read()
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raw = raw_bytes.decode("gbk", errors="replace")
+    # 只认第一个顶层（无缩进）model = "..."；model_providers.* 段内的同名键都有缩进
+    m = re.search(r"^model\s*=\s*\"([^\"]+)\"", raw, re.M)
+    return _sanitize(m.group(1)) if m else ""
 
 
 _PARSERS = {
@@ -1177,6 +1305,9 @@ _PARSERS = {
     "opencode": _opencode_model,
     "codearts": _codearts_model,
     "aishell-dsh": _aishell_dsh_model,
+    "dsh": _dsh_model,
+    "atomcode": _atomcode_model,
+    "codex": _codex_model,
 }
 
 
@@ -1193,23 +1324,59 @@ _CONFIG_PATHS = {
 }
 
 
+def _sig_file(path: str) -> tuple:
+    """单文件指纹 (路径, mtime_ns, size)；stat 不到（未创建/被删）记 0。"""
+    try:
+        st = os.stat(path)
+        return (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (path, 0, 0)
+
+
+def _sig_glob(home: str, *pattern: str) -> tuple:
+    """多 profile 形态（dsh / aishell-dsh）指纹：逐文件 stat + env 覆盖值。"""
+    import glob
+    sig = [home]
+    for p in sorted(glob.glob(os.path.join(home, *pattern))):
+        sig.append(_sig_file(p))
+    return tuple(sig)
+
+
 def _config_signature(name: str) -> tuple:
     sig = []
     fn = _CONFIG_PATHS.get(name)
     if fn:
         path = fn()
-        try:
-            st = os.stat(path)
-            sig.append((path, st.st_mtime_ns, st.st_size))
-        except OSError:
-            sig.append((path, 0, 0))
+        sig.append(_sig_file(path))
     if name == "codearts":
         sig.append(os.environ.get("CODEARTS_MODEL", ""))
+    if name == "dsh":
+        sig.append(_sig_glob(os.environ.get("DSH_HOME", os.path.expanduser("~/.dsh")),
+                             "profiles", "*", "cordis.patch.yml"))
+    if name == "aishell-dsh":
+        sig.append(_sig_glob(os.environ.get("AISHELL_HOME", os.path.expanduser("~/.aishell")),
+                             "profiles", "acp", "*.patch.yml"))
+    if name == "atomcode":
+        sig.append(_sig_file(os.path.expanduser("~/.atomcode/config.toml")))
+    if name == "codex":
+        home = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
+        sig.append(home)
+        sig.append(_sig_file(os.path.join(home, "config.toml")))
     return tuple(sig)
+
+
+# 引擎别名 → 解析器主键。hwcloud 是 sandbox 引擎的 canonical 名，箱内 CLI 与旧登记
+# 都叫 aishell（descriptor hwcloud.json: aliases=["aishell"]），两者配置同源
+# （`~/.aishell/profiles/*`），不映射就会让注册上报恒空、面板只能显示"—"。
+_ENGINE_ALIASES = {
+    "hwcloud": "aishell-dsh",
+    "aishell": "aishell-dsh",
+}
 
 
 def detect_engine_model(name: str) -> str:
     key = str(name or "").strip().lower()
+    key = _ENGINE_ALIASES.get(key, key)
     fn = _PARSERS.get(key)
     if not fn:
         return ""

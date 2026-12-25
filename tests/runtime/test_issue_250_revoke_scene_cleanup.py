@@ -62,13 +62,13 @@ def _insert_engine_capability(rid: int, tag: str = "coding") -> None:
 
 def _insert_scene(scene_id: str, repo_key: str, nodes: list) -> None:
     """插入测试场景配置。"""
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene(scene_id, "测试场景", "", repo_key, nodes)
 
 
 def _get_scene_nodes(scene_id: str, repo_key: str) -> list:
     """读取场景 nodes。"""
-    from src.api.pipeline_config import _query_scene_by_id
+    from src.domains.mgmt.pipeline_config import _query_scene_by_id
     scene = _query_scene_by_id(scene_id, repo_key=repo_key)
     return scene.get("nodes", []) if scene else []
 

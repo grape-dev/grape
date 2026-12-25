@@ -14,11 +14,11 @@
   "src/domains/runtime/engine/plugin_state.py": 3,
   "src/domains/runtime/engine/sandbox_queue.py": 4,
   "src/domains/runtime/engine/sandbox_setup_retry.py": 13,
-  "src/domains/runtime/engine/scheduler.py": 21,
+  "src/domains/runtime/engine/scheduler.py": 22,
   "src/domains/runtime/engine/service.py": 3,
   "src/domains/runtime/engine/stall_observe.py": 3,
   "src/domains/runtime/engine/transient_retry.py": 11,
-  "src/domains/runtime/issues_center.py": 4,
+  "src/domains/runtime/issues_center.py": 3,
   "src/domains/runtime/migrations/skill_category_collapse.py": 2,
   "src/domains/runtime/migrations/skill_detail_tables.py": 2,
   "src/domains/runtime/onboarding.py": 7,
@@ -26,14 +26,14 @@
   "src/domains/runtime/pr_merged_sre_retry.py": 5,
   "src/domains/runtime/routes/chat.py": 2,
   "src/domains/runtime/routes/issues.py": 3,
-  "src/domains/runtime/routes/runtime.py": 66,
+  "src/domains/runtime/routes/runtime.py": 67,
   "src/domains/runtime/routes/tasks.py": 15,
   "src/domains/runtime/webhook_inbox.py": 21
  },
  "risk_domains": {
   "insight": 5,
-  "runtime": 231
+  "runtime": 232
  },
- "risk_sites": 236,
- "total_sites": 710
+ "risk_sites": 237,
+ "total_sites": 711
 }

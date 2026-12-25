@@ -42,7 +42,7 @@ def _seed_issue(status: str, stage: str = "coding",
 
 
 def _session_headers(issue_number=ISSUE_NUMBER):
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"i6181-{issue_number}-{uuid.uuid4().hex}", repo_key=REPO_KEY,
         agent_type="coding", user_id=0)

@@ -42,7 +42,7 @@ class TestIssue6386ClosedIssueFallback(A2AGuardTestBase):
                             lambda rk, n: (True, "closed", "vcs"))
 
     def _seed_merged_pr(self):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         append_event(
             REPO_KEY, "pull_request_merged", title="merge #2764",
             issue_id="#6386", source="gitcode", status="completed")

@@ -27,7 +27,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 from src.kernel.config import log
 from src.domains.insight.observability.overview import _p95   # 复用同一分位数实现，避免两套口径
 # 超时失败签名走 owner 域 public（原 import runtime.engine.task_timeout 内部模块）
@@ -57,6 +57,224 @@ GAUGE_METRICS = ("runtimes_online",)
 ALL_METRICS = SUM_METRICS + RATE_METRICS + AVG_METRICS + P95_METRICS + GAUGE_METRICS
 
 DIM_GLOBAL = "global"
+
+WINDOW_TEN_MIN_SEC = 600
+HTTP_5XX_WINDOW_THRESHOLD = 1000
+LOCK_HOLD_OVER_THRESHOLD_S = 120.0
+LOCK_OVER_MIN_HITS = 3
+FALLBACK_LOOKBACK_SEC = 6 * 3600
+
+_LOCK_SAMPLES_PER_BUCKET = 5000
+
+_INCIDENT_WINDOWS_TABLE = "grape_t_obs_incident_windows"
+_LOCK_BUCKETS: Dict[Tuple[str, str, str], List[float]] = {}
+_HTTP5XX_BUCKETS: Dict[Tuple[str, str], List[float]] = {}
+
+
+def floor_ten_min(ts: datetime) -> datetime:
+    ts = ts.astimezone(timezone.utc)
+    return ts.replace(minute=(ts.minute // 10) * 10, second=0, microsecond=0)
+
+
+def _pct(values: List[float], q: float) -> float:
+    """分位数（与 overview._p95 同一「就近取序」口径，返回 0 而非 None）。"""
+    if not values:
+        return 0.0
+    vs = sorted(values)
+    idx = max(0, min(len(vs) - 1, int(round(q * (len(vs) - 1)))))
+    return round(vs[idx], 3)
+
+
+def record_lock_hold_sample(sample: Dict[str, Any]) -> None:
+    """看门狗采样默认 sink：按 10min 桶累加（不落库，flush 由告警轮驱动）。"""
+    ts = _dt(sample.get("ts"))
+    held = float(sample.get("held_s") or 0.0)
+    if ts is None or held <= 0:
+        return
+    key = (_iso(floor_ten_min(ts)), str(sample.get("owner") or "-"),
+           str(sample.get("service") or ""))
+    vals = _LOCK_BUCKETS.get(key)
+    if vals is None:
+        vals = []
+        _LOCK_BUCKETS[key] = vals
+    if len(vals) < _LOCK_SAMPLES_PER_BUCKET:
+        vals.append(held)
+
+
+def observe_http_5xx_total(total: float, now: Optional[datetime] = None,
+                           upstream: Optional[str] = None) -> None:
+    """记录某个上游进程的 5xx 计数器总量到所在桶（min/max 差分）。
+
+    每个进程只观测**自身** HTTP_REQUESTS_TOTAL，upstream 缺省取本进程服务标签；
+    各进程在同一 10min 桶内各写一行，窗口桶因此带上游维度（不再恒为单一进程）。
+    """
+    now = now or _now()
+    key = (_iso(floor_ten_min(now)), upstream or http_5xx_service())
+    slot = _HTTP5XX_BUCKETS.get(key)
+    v = float(total)
+    if slot is None:
+        _HTTP5XX_BUCKETS[key] = [v, v]
+        return
+    slot[0] = min(slot[0], v)
+    slot[1] = max(slot[1], v)
+
+
+def http_5xx_totals_now() -> Optional[float]:
+    """进程 HTTP 5xx 计数器当前总量（读 prometheus 私有结构，失败返回 None）。"""
+    try:
+        from src.domains.insight.observability import HTTP_REQUESTS_TOTAL
+        c5x = 0
+        for labels, counter in list(HTTP_REQUESTS_TOTAL._metrics.items()):
+            st = str(labels[2]) if len(labels) > 2 else ""
+            if st.startswith("5"):
+                c5x += counter._value.get()
+        return float(c5x)
+    except Exception as e:
+        log.debug(f"incident windows: http 5xx totals skipped: {e}")
+        return None
+
+
+def flush_closed_windows(now: Optional[datetime] = None) -> int:
+    """把已闭合（早于当前桶）的窗口桶聚合值落库；写失败丢弃该桶样本不抛出。
+
+    返回写入行数。只在告警求值轮里被调（IO 不在看门狗/持锁线程）。
+    """
+    now = now or _now()
+    cur = _iso(floor_ten_min(now))
+    rows: List[Tuple[str, str, str, str, int, float, float, int]] = []
+    closed_lock = [k for k in _LOCK_BUCKETS if k[0] < cur]
+    for key in closed_lock:
+        bucket, owner, service = key
+        vals = _LOCK_BUCKETS.pop(key)
+        rows.append((bucket, "lock_hold", owner, service, len(vals),
+                     _pct(vals, 0.95), _pct(vals, 0.99),
+                     sum(1 for v in vals if v >= LOCK_HOLD_OVER_THRESHOLD_S)))
+    closed_http = [k for k in _HTTP5XX_BUCKETS if k[0] < cur]
+    for key in closed_http:
+        bucket, upstream = key
+        slot = _HTTP5XX_BUCKETS.pop(key)
+        cnt = int(max(0.0, slot[1] - slot[0]))
+        rows.append((bucket, "http_5xx", "", upstream, cnt, 0.0, 0.0, 0))
+    if not rows:
+        return 0
+    from src.kernel.owner_db import db_pair
+    now_iso = _iso(now)
+    import uuid as _uuid
+    written = 0
+    try:
+        db, db_lock = db_pair("insight")
+        with db_lock:
+            c = db.cursor()
+            for bucket, kind, owner, service, cnt, p95, p99, over in rows:
+                c.execute(
+                    "INSERT INTO grape_t_obs_incident_windows (id, bucket_start, kind, owner,"
+                    " service, cnt, p95, p99, over_cnt, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)"
+                    " ON CONFLICT(bucket_start, kind, owner, service) DO UPDATE SET"
+                    " cnt=excluded.cnt, p95=excluded.p95, p99=excluded.p99,"
+                    " over_cnt=excluded.over_cnt, updated_at=excluded.updated_at",
+                    (_uuid.uuid4().hex, bucket, kind, owner, service, int(cnt),
+                     float(p95), float(p99), int(over), now_iso))
+                written += 1
+            db.commit()
+    except Exception as e:
+        log.warning(f"incident windows flush failed (dropped {len(rows)} rows): {e}")
+        return 0
+    return written
+
+
+def http_5xx_service() -> str:
+    """5xx 计数所在上游进程标签。
+
+    优先 ``GRAPE_SERVICE_NAME``（三库部署按角色注入 mgmt/event/worker/insight，
+    是网关上游的真实粒度）；未注入时回落 ``GRAPE_PROCESS_ROLE``（event 与 worker
+    同属 runtime，粒度较粗但仍有别于 insight），再缺省 mgmt。
+    """
+    try:
+        import os
+        return ((os.environ.get("GRAPE_SERVICE_NAME")
+                 or os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower() or "mgmt")
+    except Exception:
+        return "mgmt"
+
+
+def sample_and_flush_http_5xx(now: Optional[datetime] = None) -> int:
+    """采样本进程 5xx 计数器并落库已闭合窗口桶（每个服务进程的周期上报入口）。
+
+    返回写入行数。worker/event 等不自带告警轮的进程靠它把自身 5xx 上报到
+    insight 的事故窗口表，使窗口桶覆盖网关后端的多进程上游。
+    """
+    total = http_5xx_totals_now()
+    if total is not None:
+        observe_http_5xx_total(total, now=now)
+    return flush_closed_windows(now=now)
+
+
+def lock_hold_windows(start: datetime, end: datetime, owner: str = "",
+                     service: str = "") -> List[Dict[str, Any]]:
+    """锁持有窗口桶查询：`[{bucket, owner, service, cnt, p95, p99, over_cnt}]`。
+
+    p95/p99 与看门狗日志同序列（同一批样本、同一分位数口径）。
+    """
+    from src.kernel.owner_db import db_pair
+    out: List[Dict[str, Any]] = []
+    try:
+        db, db_lock = db_pair("insight")
+        sql = ("SELECT bucket_start, owner, service, cnt, p95, p99, over_cnt"
+               f" FROM {_INCIDENT_WINDOWS_TABLE} WHERE kind='lock_hold'"
+               " AND bucket_start >= ? AND bucket_start <= ?")
+        params: List[Any] = [_iso(start), _iso(end)]
+        if owner:
+            sql += " AND owner=?"
+            params.append(str(owner))
+        if service:
+            sql += " AND service=?"
+            params.append(str(service))
+        sql += " ORDER BY bucket_start, owner, service"
+        with db_lock:
+            c = db.cursor()
+            c.execute(sql, tuple(params))
+            for b, o, s, cnt, p95, p99, over in c.fetchall():
+                out.append({"bucket": b, "owner": o, "service": s, "cnt": int(cnt or 0),
+                            "lock_hold_p95": round(float(p95 or 0), 3),
+                            "lock_hold_p99": round(float(p99 or 0), 3),
+                            "holds_over_threshold": int(over or 0)})
+    except Exception as e:
+        log.warning(f"incident windows lock query failed: {e}")
+    return out
+
+
+def http_5xx_windows(start: datetime, end: datetime,
+                     service: str = "") -> List[Dict[str, Any]]:
+    """网关 5xx 窗口桶查询：`[{bucket, service, cnt}]`（cnt = 该桶 5xx 计数）。"""
+    from src.kernel.owner_db import db_pair
+    out: List[Dict[str, Any]] = []
+    try:
+        db, db_lock = db_pair("insight")
+        sql = ("SELECT bucket_start, service, cnt"
+               f" FROM {_INCIDENT_WINDOWS_TABLE} WHERE kind='http_5xx'"
+               " AND bucket_start >= ? AND bucket_start <= ?")
+        params: List[Any] = [_iso(start), _iso(end)]
+        if service:
+            sql += " AND service=?"
+            params.append(str(service))
+        sql += " ORDER BY bucket_start"
+        with db_lock:
+            c = db.cursor()
+            c.execute(sql, tuple(params))
+            for b, s, cnt in c.fetchall():
+                out.append({"bucket": b, "service": s, "cnt": int(cnt or 0)})
+    except Exception as e:
+        log.warning(f"incident windows http query failed: {e}")
+    return out
+
+
+def reset_incident_accumulators() -> None:
+    """清空进程内累加器（测试用；生产不调用）。"""
+    _LOCK_BUCKETS.clear()
+    _HTTP5XX_BUCKETS.clear()
+
+
 
 #: 最近 N 个「任务/token 全 0」的分钟桶允许重算（Issue #4336：源抖动期间写死的 0
 #: 若永不重算，会长期冻结趋势）。只重算零值桶，正常有数据的桶不受影响。
@@ -606,9 +824,17 @@ def series(metrics: Iterable[str], dim_keys: Iterable[str], start: datetime, end
     except Exception as e:
         log.warning(f"obs rollup series failed: {e}")
         return out
+    agg = _aggregate_series_rows(rows)
+    for metric in mets:
+        out[metric] = agg.get(metric, [])
+    return out
+
+
+def _aggregate_series_rows(rows: Iterable[tuple]) -> Dict[str, List[Dict[str, Any]]]:
     agg: Dict[Tuple[str, str], List[Tuple[float, int]]] = {}
     for metric, b_start, value, cnt in rows:
         agg.setdefault((metric, b_start), []).append((float(value or 0), int(cnt or 0)))
+    out: Dict[str, List[Dict[str, Any]]] = {}
     for (metric, b_start), items in sorted(agg.items(), key=lambda kv: kv[0][1]):
         if metric in P95_METRICS:
             v = max(x[0] for x in items)
@@ -620,8 +846,82 @@ def series(metrics: Iterable[str], dim_keys: Iterable[str], start: datetime, end
         else:
             v = round(sum(x[0] for x in items), 3)
             n = sum(x[1] for x in items)
-        out[metric].append({"bucket": b_start, "value": v, "cnt": n})
+        out.setdefault(metric, []).append({"bucket": b_start, "value": v, "cnt": n})
     return out
+
+
+def series_multi(specs: List[Dict[str, Any]]) -> List[Dict[str, List[Dict[str, Any]]]]:
+    results: List[Dict[str, List[Dict[str, Any]]]] = []
+    norm: List[Dict[str, Any]] = []
+    all_mets: List[str] = []
+    all_dims: List[str] = []
+    all_res: List[str] = []
+    lo: Optional[str] = None
+    hi: Optional[str] = None
+    for spec in specs or []:
+        dims = [d for d in (spec.get("dim_keys") or []) if d]
+        mets = [m for m in (spec.get("metrics") or []) if m]
+        res = spec.get("resolution") or RES_MINUTE
+        start = spec.get("start")
+        end = spec.get("end")
+        norm.append({"dims": set(dims), "mets": set(mets), "resolution": res,
+                     "start": _iso(start) if start else "", "end": _iso(end) if end else ""})
+        for m in mets:
+            if m not in all_mets:
+                all_mets.append(m)
+        for d in dims:
+            if d not in all_dims:
+                all_dims.append(d)
+        if res not in all_res:
+            all_res.append(res)
+        if start:
+            s_iso = _iso(start)
+            lo = s_iso if lo is None or s_iso < lo else lo
+        if end:
+            e_iso = _iso(end)
+            hi = e_iso if hi is None or e_iso > hi else hi
+    if not norm:
+        return []
+    empty_result = lambda s: {m: [] for m in (s.get("metrics") or []) if m}
+    if not all_mets or not all_dims:
+        return [empty_result(s) for s in specs]
+    from src.kernel.owner_db import OwnerDomainUnavailable, db_pair_strict
+    try:
+        db, db_lock = db_pair_strict("insight")
+    except OwnerDomainUnavailable as e:
+        log.error(f"obs rollup series_multi: insight owner DB unavailable, refusing silence: {e}")
+        return [empty_result(s) for s in specs]
+    ph_d = ",".join("?" * len(all_dims))
+    ph_m = ",".join("?" * len(all_mets))
+    ph_r = ",".join("?" * len(all_res))
+    sql = (f"SELECT metric, bucket_start, value, cnt, dim_key, resolution FROM obs_metric_rollup"
+           f" WHERE resolution IN ({ph_r}) AND metric IN ({ph_m}) AND dim_key IN ({ph_d})")
+    args: List[Any] = [*all_res, *all_mets, *all_dims]
+    if lo is not None:
+        sql += " AND bucket_start >= ?"
+        args.append(lo)
+    if hi is not None:
+        sql += " AND bucket_start <= ?"
+        args.append(hi)
+    sql += " ORDER BY bucket_start"
+    rows: List[tuple] = []
+    try:
+        c = db.cursor()
+        with db_lock:
+            c.execute(sql, tuple(args))
+        rows = list(c.fetchall())
+    except Exception as e:
+        log.warning(f"obs rollup series_multi failed: {e}")
+        return [empty_result(s) for s in specs]
+    for spec, info in zip(specs, norm):
+        sel = [r[:4] for r in rows
+               if r[0] in info["mets"] and r[4] in info["dims"]
+               and r[5] == info["resolution"]
+               and r[1] and info["start"] <= r[1] <= info["end"]]
+        agg = _aggregate_series_rows(sel)
+        out = {m: agg.get(m, []) for m in (spec.get("metrics") or []) if m}
+        results.append(out)
+    return results
 
 
 def has_data(resolution: str, start: datetime, end: datetime) -> bool:

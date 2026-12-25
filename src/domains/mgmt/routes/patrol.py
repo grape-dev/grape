@@ -5,10 +5,12 @@ docs/weekly-09/a2a-chain-patrol-design.md §四：GET /api/patrol/findings——
 POST /api/patrol/scan——手动触发一轮检测（R12/D22，实现后审计补口）。
 """
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import asyncio
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 from pydantic import BaseModel
 
 from src.api.deps import require_no_session_token
@@ -69,7 +71,7 @@ def list_findings(status: str = Query("", description="filter by status (open/cl
             c.execute(sql, tuple(params))
             rows = c.fetchall()
         except Exception as e:
-            raise HTTPException(status_code=500, detail={"code": 500, "message": f"读取巡检清单失败: {e}"})
+            raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
     return {
         "status": "ok",
         "total": len(rows),
@@ -90,6 +92,7 @@ class DismissBody(BaseModel):
 @router.post("/findings/{finding_id}/dismiss", operation_id="grape_t_patrol_findings_dismiss",
              summary="Dismiss a patrol finding",
              description="Mark a finding as dismissed (false alarm acknowledged by the repo owner). Ownership enforced: only the finding owner or an admin can dismiss (unowned findings are admin-only). Read-only scan keeps re-detecting, but the unique constraint keeps the dismissed row stable.")
+@audited
 def dismiss_finding(finding_id: str, body: DismissBody = None, user: dict = Depends(require_no_session_token)):
     """人工核对的误报收敛入口（Phase 1 验收：误报=0 硬线的数据支撑）。
 
@@ -127,13 +130,14 @@ def dismiss_finding(finding_id: str, body: DismissBody = None, user: dict = Depe
         except HTTPException:
             raise
         except Exception as e:
-            raise HTTPException(status_code=500, detail={"code": 500, "message": f"更新失败: {e}"})
+            raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
     return {"status": "ok", "id": finding_id, "finding_status": "dismissed"}
 
 
 @router.post("/scan", operation_id="patrol_scan_run",
              summary="Trigger one patrol scan round manually",
              description="Manually run one detection round (scan-only: detection + findings insert + terminal-findings retention cleanup; NO compensation and NO leader claim — compensation stays on the automatic leader-gated loop). The synchronous scan runs off the event loop via asyncio.to_thread. Single-flight: a scan already in progress returns 409 (the automatic leader-gated loop is the symmetric gate for automatic rounds).")
+@audited
 async def scan_run(user: dict = Depends(require_no_session_token)):
     """手动触发一轮巡检（R12/D22：运营介入面——不等 5 分钟自动周期）。
 
@@ -174,6 +178,7 @@ class PipelineAdvanceBody(BaseModel):
 @router.post("/pipeline-advance", operation_id="patrol_pipeline_advance_run",
              summary="Run one deterministic pipeline advance round",
              description="Manually run the DB-driven convergence pass: completed tasks whose Issue stage is still the completed agent are advanced by scene next/handoff (idempotent, independent of skills or in-process completion hooks). Does not require an explicit agent handoff; safe to call repeatedly.")
+@audited
 async def pipeline_advance_run(body: PipelineAdvanceBody = None,
                                user: dict = Depends(require_no_session_token)):
     """手动触发「任务已完成 → 下一节点」确定性推进（运营/排障入口）。

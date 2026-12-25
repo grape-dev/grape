@@ -17,7 +17,7 @@ def _row(rid, name, cid, status, last_seen, healthy, installed, probe_status="pe
     return (
         rid, name, cid, status, last_seen, name, healthy, 0, 2, "1.0.0",
         None, None, cred_status, cred_pk, host,
-        probe_status, 0, "", probe_error, 0, installed,
+        probe_status, 0, "", probe_error, 0, installed, "",
     )
 
 

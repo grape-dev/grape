@@ -6,7 +6,7 @@ from src.domains.runtime import public as rt
 from src.domains.mgmt import public as mgmt
 from src.kernel.baseline_naming import is_local_baseline_sentinel
 from src.kernel.config import log
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 
 
 def get_agent_type_enable(agent_type: str) -> int:
@@ -178,6 +178,19 @@ def set_issue_stage(repo_key: str, issue_id: str, stage: str, owner_agent: str,
     建档由 `_sync_issue_fields` 的 ensure_row 保证（无卡片行建最小行）。
     scene_id 初始为空，由 Task Center set_issue_scene 或智能推荐写入。
     """
+    if stage == "done":
+        _num_guard = _issue_num_or_ident(issue_id)
+        _current_status = ""
+        if _num_guard:
+            try:
+                _row = rt.read_one_any("issue_status_by_repo_number", (repo_key, _num_guard))
+                _current_status = str((_row[0] if _row else "") or "").strip()
+            except Exception as _e:  # noqa: BLE001 - 读失败按非终态保守拒绝
+                log.warning(f"set_issue_stage: read status failed {repo_key}/{issue_id}: {_e}")
+        if _current_status not in ("completed", "cancelled"):
+            log.warning(f"set_issue_stage: refuse stage=done for {repo_key}/{issue_id}: "
+                        f"status={_current_status or 'empty'} not terminal")
+            return False
     # Phase C3：写 issue 单表（无卡片行则建档最小行）
     # Issue #3646：assignee 只在**显式传入**时写——A2A 推进路径（`set_issue_stage(rk, iid, next, next)`）
     # 只带角色不带责任人，原实现 `assignee or ""` 会把真实责任人一次推进就抹成空串，
@@ -186,7 +199,6 @@ def set_issue_stage(repo_key: str, issue_id: str, stage: str, owner_agent: str,
     if assignee:
         _fields["assignee"] = assignee
     _sync_issue_fields(repo_key, issue_id, _fields, ensure_row=True, assignee=assignee)
-    from src.kernel.config import log
     log.info(f"IssueState: repo={repo_key} issue={issue_id} stage={stage} owner={owner_agent} assignee={assignee}")
 
     # Issue #85: stage 推进时同步 task.status（不覆盖 awaiting_input/completed/cancelled/pending_review）
@@ -202,6 +214,7 @@ def set_issue_stage(repo_key: str, issue_id: str, stage: str, owner_agent: str,
             rt.exec_any("issue_status_sync", (_task_status, repo_key, _issue_num))
         except Exception as _e:
             log.warning(f"set_issue_stage: sync task.status failed: {_e}")
+    return True
 
 
 def get_issue_owner(repo_key: str, issue_id: str) -> str:
@@ -684,7 +697,7 @@ def ensure_default_agent_sessions(repo_key: str):
     try:
         _scene_count = mgmt.count_active_scenes_any(repo_key)
         if _scene_count == 0:
-            from src.api.pipeline_config import apply_market_scene_by_name
+            from src.domains.mgmt.pipeline_config import apply_market_scene_by_name
             apply_market_scene_by_name(repo_key, "default")
             log.info(f"ensure_default_agent_sessions: created default scene for {repo_key}")
     except Exception as _e:
@@ -941,7 +954,7 @@ def _scene_binding_active(repo_key: str, scene_id: str) -> bool:
     if not scene_id:
         return False
     try:
-        from src.api.pipeline_config import (
+        from src.domains.mgmt.pipeline_config import (
             scene_registration_status, scene_registration_is_active)
         _status = scene_registration_status(scene_id, repo_key)
     except Exception as _e:
@@ -968,7 +981,7 @@ def resolve_scene_id(repo_key: str, issue_id: str = "") -> str:
     # Issue #6007：场景重建后按注册表同名映射接续新 id（替代 id 已在统一入口复核）；
     # 无法映射再回退仓库默认场景。session_store 与 event_pipeline 共用同一解析入口。
     try:
-        from src.api.pipeline_config import resolve_registered_scene_id
+        from src.domains.mgmt.pipeline_config import resolve_registered_scene_id
         replacement = resolve_registered_scene_id(scene_id, repo_key)
     except Exception:
         replacement = ""

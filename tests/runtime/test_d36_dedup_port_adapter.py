@@ -9,7 +9,7 @@ import inspect
 
 def test_s56_find_open_issue_branchless_structure():
     """结构守卫：查重 wrapper 无平台分支、无直调 _github_req。"""
-    from src.api import issues_center as ic
+    from src.domains.runtime import issues_center as ic
     src = inspect.getsource(ic._find_open_issue_by_title)
     # 剥注释后断言（防 docstring 提及误命中）
     stripped = "\n".join(ln.split("#")[0] for ln in src.splitlines())

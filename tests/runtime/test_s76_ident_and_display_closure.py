@@ -47,8 +47,8 @@ _IDENT_PATTERNS = [
 ]
 
 _IDENT_FILES = [
-    "src/api/event_pipeline.py",
-    "src/api/issues_center.py",
+    "src/domains/runtime/pipeline/event_pipeline.py",
+    "src/domains/runtime/issues_center.py",
     "src/api/patrol.py",
     "src/api/patrol_compensate.py",
     "src/api/session_store.py",

@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 
 from typing import Any, Dict, List, Optional, Set
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
 
 from src.kernel.config import log
 
@@ -414,7 +414,11 @@ def _audit_events(state: str, limit: int, q: str = "") -> List[Dict[str, Any]]:
         log.warning(f"obs events: audit source failed: {e}")
         return []
     out: List[Dict[str, Any]] = []
+    from src.kernel.audit.privacy import unprotect_row
+
     for aid, etype, user_id, operator_id, ip, created_at, detail in rows:
+        plain = unprotect_row({"user_id": user_id, "operator_id": operator_id, "ip": ip})
+        user_id, operator_id, ip = plain["user_id"], plain["operator_id"], plain["ip"]
         out.append({
             "key": f"audit:{aid}", "source": "audit", "kind": str(etype or ""),
             "level": "info", "repo_key": "", "dim_key": "",

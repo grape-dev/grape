@@ -14,7 +14,7 @@ parse_dt 对带时区值不做 naive 回填，双后端 elapsed 均按真实 UTC
 4. 带时区值解析同源——parse_dt 单元级双后端；
 5. 无时区历史值（含空格格式）不崩溃、远期值仍可回收（历史值兼容单独评估，不在本次范围）。
 
-MySQL 分支通过 patch src.api.time_utils._db_backend 模拟（parse_dt 运行时导入该函数）。
+MySQL 分支通过 patch src.kernel.time_utils._db_backend 模拟（parse_dt 运行时导入该函数）。
 """
 import os
 import re
@@ -155,7 +155,7 @@ class TestT2FreshWriteNotTimeout:
         from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
         _seed_runtime(RT_REMOTE, CRED_REMOTE)
         _seed_task("t_i588_f_my", 9702, self._fresh_tz_value())
-        with patch("src.api.time_utils._db_backend", return_value="mysql"):
+        with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
             _sweep_pending_self_report_timeouts()
         assert _task_status("t_i588_f_my") == "pending_self_report", \
             "MySQL 后端刚写入 8s 的带时区值不得被判 1800s 超时（Issue #588）"
@@ -167,7 +167,7 @@ class TestT2FreshWriteNotTimeout:
         _seed_runtime(RT_REMOTE, CRED_REMOTE)
         _seed_task("t_i588_e2e", 9703, _iso(_utcnow()), status="running")
         terminate_active_agents(grace_seconds=0)
-        with patch("src.api.time_utils._db_backend", return_value="mysql"):
+        with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
             _sweep_pending_self_report_timeouts()
         assert _task_status("t_i588_e2e") == "pending_self_report"
 
@@ -193,7 +193,7 @@ class TestT3RealTimeoutStillSwept:
         from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
         _seed_runtime(RT_REMOTE, CRED_REMOTE)
         _seed_task("t_i588_x_my", 9705, self._expired_tz_value())
-        with patch("src.api.time_utils._db_backend", return_value="mysql"):
+        with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
             _sweep_pending_self_report_timeouts()
         assert _task_status("t_i588_x_my") == "timeout_failed"
 
@@ -207,9 +207,9 @@ class TestT4ParseDtSameEpoch:
 
     def test_tz_aware_epoch_identical_across_backends(self):
         from src.domains.runtime.engine.health import parse_dt
-        with patch("src.api.time_utils._db_backend", return_value="sqlite"):
+        with patch("src.kernel.time_utils._db_backend", return_value="sqlite"):
             ts_sql = parse_dt(self.VAL)
-        with patch("src.api.time_utils._db_backend", return_value="mysql"):
+        with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
             ts_my = parse_dt(self.VAL)
         assert ts_sql is not None and ts_my is not None
         assert abs(ts_sql - ts_my) < 1.0, \
@@ -218,16 +218,16 @@ class TestT4ParseDtSameEpoch:
     def test_tz_aware_matches_expected_utc_epoch(self):
         from src.domains.runtime.engine.health import parse_dt
         expected = datetime(2026, 10, 31, 1, 0, 0, tzinfo=timezone.utc).timestamp()
-        with patch("src.api.time_utils._db_backend", return_value="mysql"):
+        with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
             assert abs(parse_dt(self.VAL) - expected) < 1.0
 
     def test_naive_values_keep_backend_semantics(self):
         """无时区历史值维持既有口径（sqlite=UTC / mysql=CST）——本次不改 parse_dt。"""
         from src.domains.runtime.engine.health import parse_dt
         naive = "2026-10-31T01:00:00"
-        with patch("src.api.time_utils._db_backend", return_value="sqlite"):
+        with patch("src.kernel.time_utils._db_backend", return_value="sqlite"):
             ts_sql = parse_dt(naive)
-        with patch("src.api.time_utils._db_backend", return_value="mysql"):
+        with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
             ts_my = parse_dt(naive)
         assert abs((ts_sql - ts_my) - 28800.0) < 1.0, \
             "无时区值语义应保留 #512 口径（差 8h），本次修复不动该行为"
@@ -245,7 +245,7 @@ class TestT5NaiveHistoricalValues:
         _seed_task("t_i588_h_sq", 9706, "2026-01-01 00:00:00")
         _seed_task("t_i588_h_my", 9707, "2026-01-01T00:00:00")
         _sweep_pending_self_report_timeouts()
-        with patch("src.api.time_utils._db_backend", return_value="mysql"):
+        with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
             _sweep_pending_self_report_timeouts()
         assert _task_status("t_i588_h_sq") == "timeout_failed"
         assert _task_status("t_i588_h_my") == "timeout_failed"
@@ -255,7 +255,7 @@ class TestT5NaiveHistoricalValues:
         from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
         _seed_runtime(RT_REMOTE, CRED_REMOTE)
         _seed_task("t_i588_h_r", 9708, _t.strftime("%Y-%m-%d %H:%M:%S", _t.gmtime()))
-        with patch("src.api.time_utils._db_backend", return_value="mysql"):
+        with patch("src.kernel.time_utils._db_backend", return_value="mysql"):
             n = _sweep_pending_self_report_timeouts()
         assert isinstance(n, int)
         st = _task_status("t_i588_h_r")

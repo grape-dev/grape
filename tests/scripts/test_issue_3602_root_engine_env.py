@@ -166,7 +166,7 @@ def test_root_twice_keeps_single_line(env_file):
 def test_blocks_sit_snapshot_before_heredoc_write_after():
     text = script_text()
     snapshot_at = text.index(snapshot_block())
-    heredoc_at = text.index("RUNTIME_HEARTBEAT_INTERVAL=15\nEOF")
+    heredoc_at = text.index('cat > "$ENV_FILE" <<EOF')
     write_at = text.index(write_block())
     preserved_at = text.index('printf \'%s\\n\' "$_PRESERVED_KEYS" >> "$ENV_FILE"')
     chmod_at = text.index('chmod 600 "$ENV_FILE"')

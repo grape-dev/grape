@@ -314,22 +314,27 @@ def test_grant_identity_reaches_upstream_token_resolver(repo_key, monkeypatch):
     assert seen["user"]["repo_key"] == repo_key
 
 
-def test_grant_session_key_with_colons_preserves_original_key(monkeypatch):
+def test_grant_session_key_with_colons_preserves_original_key(repo_key, monkeypatch):
     """CS2-01：原会话键本身含冒号（conv:<id>）时不能被截断。
 
-    券 session_key 形如 ``gitcredential:<原会话键>:<随机>``；按 split(":", 2)[1]
+    券命名空间形如 ``gitcredential:<原会话键>:<随机>``；按 split(":", 2)[1]
     解析会把 ``conv:<id>`` 截成 ``conv``，导致 scene 关联仓判定落空并静默回落到
     券绑定仓（A9 fail-open），审计里的 session_key 也会记错。
     """
     from src.api import git_proxy as gp
 
+    token = grant.issue_git_credential(
+        session_key="conv:abc-123", repo_key=repo_key,
+        agent_type="chat", user_id=7,
+    )
+    info = grant.inspect_git_credential(token)["info"]
+    assert info["session_key"].startswith("gitcredential:conv:abc-123:")
+    assert info["task_session_key"] == "conv:abc-123"
+
     monkeypatch.setattr(gp, "session_repo_for_grant", lambda _k: "")
-    user = gp._grant_user({
-        "session_key": "gitcredential:conv:abc-123:deadbeef",
-        "user_id": 7, "repo_key": "gitcode:acme/repo", "agent_type": "chat",
-    })
+    user = gp._grant_user(info)
     assert user["session_key"] == "conv:abc-123"
-    assert user["repo_key"] == "gitcode:acme/repo"
+    assert user["repo_key"] == repo_key
 
 
 def test_terminal_revoke_invalidates_grant_before_ttl(repo_key, monkeypatch):

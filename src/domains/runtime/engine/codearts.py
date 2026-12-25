@@ -12,6 +12,7 @@ import subprocess
 import threading
 
 from .base import AgentRuntime
+from .prompt_argv import positional_prompt_args
 
 log = logging.getLogger("devops-bot")
 
@@ -73,13 +74,21 @@ def write_trust_settings(data_dir: str, trusted_dirs: list[str]) -> None:
 # record 入口，未安装即 no-op）——本模块顶层不再自建收集器、不再自取 insight
 # registry，worker 最小依赖下 import 不再产生 WARNING 噪声。
 CODEARTS_WRAPPER_ENV = "CODEARTS_WRAPPER"
+CODEARTS_INSTALL_DIR_ENV = "CODEARTS_INSTALL_DIR"
 CODEARTS_PER_TASK_DATA_ENV = "CODEARTS_PER_TASK_DATA"
 WRAPPER_STATE_MISSING = "missing"
 WRAPPER_STATE_NO_LINE = "no-line"
 WRAPPER_STATE_DEFAULT = "default"
 WRAPPER_STATE_OVERRIDDEN = "unconditional"
 CODEARTS_DATA_DIR_OVERRIDDEN_REASON = "codearts_data_dir_overridden"
+# Issue #6728：wrapper target 存在性三态——PATH 上的 wrapper 指向不存在的安装
+# target 时探活恒 exit=127，须与通用 backend degraded 区分。
+WRAPPER_TARGET_STATE_OK = "ok"
+WRAPPER_TARGET_STATE_MISSING = "missing_target"
+WRAPPER_TARGET_STATE_NO_LINE = "no_target_line"
 _WRAPPER_ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?KERNEL_DATA_DIR=(?P<value>.*)$")
+_WRAPPER_EXEC_RE = re.compile(
+    r'^\s*exec\s+(?:"(?P<dq>[^"]+)"|\'(?P<sq>[^\']+)\'|(?P<bare>\S+))')
 
 
 def codearts_per_task_data_enabled() -> bool:
@@ -87,12 +96,50 @@ def codearts_per_task_data_enabled() -> bool:
     return raw not in ("0", "false", "off", "no")
 
 
-def wrapper_path() -> str:
+def codearts_install_dir() -> str:
+    override = (os.environ.get(CODEARTS_INSTALL_DIR_ENV) or "").strip()
+    if override:
+        return override
     from src.domains.runtime.engine.os_adapter import home_dir
+    return os.path.join(home_dir(), ".codeartsdoer")
+
+
+def wrapper_path() -> str:
     override = (os.environ.get(CODEARTS_WRAPPER_ENV) or "").strip()
     if override:
         return override
-    return os.path.join(home_dir(), ".codeartsdoer", "installers", "codearts")
+    return os.path.join(codearts_install_dir(), "installers", "codearts")
+
+
+def _expand_home(token: str) -> str:
+    from src.domains.runtime.engine.os_adapter import home_dir
+    home = home_dir()
+    return token.replace("${HOME}", home).replace("$HOME", home)
+
+
+def probe_wrapper_target(path: str = "") -> dict:
+    wrapper = path or wrapper_path()
+    out = {"path": wrapper, "target": "", "status": WRAPPER_STATE_MISSING}
+    if not wrapper or not os.path.isfile(wrapper):
+        return out
+    out["status"] = WRAPPER_TARGET_STATE_NO_LINE
+    try:
+        with open(wrapper, encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                m = _WRAPPER_EXEC_RE.match(raw.rstrip("\n"))
+                if not m:
+                    continue
+                tok = m.group("dq") or m.group("sq") or m.group("bare") or ""
+                out["target"] = _expand_home(tok)
+                out["status"] = (WRAPPER_TARGET_STATE_OK
+                                 if (os.path.isfile(out["target"])
+                                     and os.access(out["target"], os.X_OK))
+                                 else WRAPPER_TARGET_STATE_MISSING)
+                break
+    except OSError as e:
+        log.warning(f"codearts wrapper target probe failed ({wrapper}): {e}")
+        return out
+    return out
 
 
 def probe_wrapper_kernel_data_dir(path: str = "") -> dict:
@@ -201,7 +248,7 @@ class CodeArtsRuntime(AgentRuntime):
         if model:
             args.extend(["--model", model])
         if prompt:
-            args.append(prompt)
+            args.extend(positional_prompt_args(prompt))
         return args
 
     def get_env(self, account: str = "", user_id: str = "") -> dict:

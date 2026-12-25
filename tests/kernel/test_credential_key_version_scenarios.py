@@ -4,7 +4,7 @@
 两台主机 JWT_SECRET 不同 → 同一 kid 不同字节 → 解不开却看不出原因；
 新代码又把“解不开”当硬失败 → gitee 流水线被判凭据不可用。
 口径：
-  ① derived 密钥 kid 必须能区分字节（derived-<8hex>）
+  ① derived 密钥 kid 必须能区分字节（旧 derived-<8hex> / 新 hkdf2-<8hex>）
   ② 未知 kid = 不可用 → 回落下一档，不硬失败
   ③ rc 表只有 insight 一个写口（其它域只能调契约）
 """
@@ -21,7 +21,8 @@ def test_s1_derived_kid_is_versioned(monkeypatch):
     monkeypatch.setattr(sc, "_load", lambda: {})
     monkeypatch.setenv("JWT_SECRET", "unit-test-secret-0123456789abcdef")
     kid, b64 = sc.get_credential_keys().split(":", 1)
-    assert kid.startswith("derived-") and len(kid) == len("derived-") + 8
+    # 2026-12-19 起派生改 HKDF-SHA256，kid 命名空间换到 hkdf2-<8hex>（见 test_credential_key_separation）
+    assert kid.startswith("hkdf2-") and len(kid) == len("hkdf2-") + 8
     assert b64
 
 

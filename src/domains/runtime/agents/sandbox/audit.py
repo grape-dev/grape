@@ -116,6 +116,79 @@ def _rotate(path: str):
             pass
 
 
+class AuditLogUnreadable(Exception):
+    """审计 JSONL 落在不可达路径上，或内容不可读。
+
+    只读查询面必须把它当独立状态返回：读失败静默成空集会与「该任务无审计事件」同形。
+    """
+
+
+def _scan_audit_events(path: str, task_id: str) -> list[dict]:
+    """线性扫描审计 JSONL，返回该 task_id 的记录（按 ts 升序）。
+
+    文件缺失按空集返回——写入方 init 时已建父目录，父目录在而文件不在即「尚无事件」；
+    父目录不存在或文件打不开时抛 AuditLogUnreadable：那说明读到的是另一份文件系统。
+    """
+    from .alert import _AlertConstants
+
+    if not task_id:
+        return []
+    if not os.path.exists(path):
+        parent = os.path.dirname(path) or "."
+        if not os.path.isdir(parent):
+            raise AuditLogUnreadable(f"audit log directory missing: {parent}")
+        return []
+
+    result: list[dict] = []
+    count = 0
+    try:
+        with open(path) as f:
+            for line in f:
+                count += 1
+                if count > _AlertConstants.MAX_EVENTS_SCAN:
+                    log.warning(
+                        f"audit scan truncated at {_AlertConstants.MAX_EVENTS_SCAN} "
+                        f"lines for task={task_id}")
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                # 合法 JSON 但不是对象（null / 123 / [] / "x"，来自文件损坏或异源写入）：
+                # 会让 record.get 抛 AttributeError，越出本层变成管理端 500、
+                # 绕过 path_unpublished / log_unreadable 的 503 原因码契约。
+                if not isinstance(record, dict):
+                    continue
+                if record.get("task_id") == task_id:
+                    result.append(record)
+    except (OSError, UnicodeDecodeError) as e:
+        raise AuditLogUnreadable(f"audit log unreadable ({type(e).__name__}): {path}") from e
+    result.sort(key=lambda r: r.get("ts", ""))
+    return result
+
+
+class ReadOnlyAuditLog:
+    """只读审计查询句柄——不建目录、不生成 HMAC 密钥、不起写线程。
+
+    FileAuditLogger 构造即写盘（mkdir 父目录、缺 .hmac 时铸新密钥、起 _AsyncWriter）。
+    跨进程只读消费若用它，mgmt 会改 runtime 属主的目录，并在写入方尚未建密钥时铸出
+    另一把密钥——后到者的哈希链 verify() 断链。
+    """
+
+    def __init__(self, log_path: str):
+        self._path = log_path
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    def get_events_by_task(self, task_id: str) -> list[dict]:
+        return _scan_audit_events(self._path, task_id)
+
+
 class FileAuditLogger:
 
     def __init__(self, log_path: str):
@@ -183,27 +256,10 @@ class FileAuditLogger:
         result: list[dict] = []
         count = 0
         try:
-            with open(self._path) as f:
-                for line in f:
-                    count += 1
-                    if count > _AlertConstants.MAX_EVENTS_SCAN:
-                        log.warning(
-                            f"audit scan truncated at {_AlertConstants.MAX_EVENTS_SCAN} "
-                            f"lines for task={task_id}")
-                        break
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                        if record.get("task_id") == task_id:
-                            result.append(record)
-                    except json.JSONDecodeError:
-                        continue
-        except Exception as e:
+            return _scan_audit_events(self._path, task_id)
+        except AuditLogUnreadable as e:
             log.error(f"get_events_by_task failed: {e}")
-        result.sort(key=lambda r: r.get("ts", ""))
-        return result
+            return []
 
     def _load_or_create_key(self) -> bytes:
         key_path = self._path + ".hmac"

@@ -75,7 +75,7 @@ def test_substr_prefix_is_the_documented_way():
         "src/domains/mgmt/routes/settings.py": {
             "substr(repo_key, 1, ?)": 1,          # 2634 _cascade_pat_clear
         },
-        # onboarding 实现随基线迁入 runtime 域（src/api/onboarding.py 只剩 alias）
+        # onboarding 实现随基线迁入 runtime 域（src/domains/runtime/onboarding.py 只剩 alias）
         "src/domains/runtime/onboarding.py": {
             "substr(`key`, 1, ?)": 1,             # cleanup_stale_repo_data
         },

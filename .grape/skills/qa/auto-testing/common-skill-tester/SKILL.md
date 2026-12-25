@@ -19,7 +19,7 @@ version: 2.4.1
 
 ## 一、安全硬约束（必须遵守）
 
-1. **流水线 QA 节点定位**：本技能对 Skill 目录做**只读三合一检查**（Lint 规范 / Test 功能 / Audit 安全），并在**流水线场景**承接 QA 门控——测试 → 双评论报告（Issue + PR）→ **✅/⚠️ 通过 → 自动合并 PR → A2A 交棒 sre；❌ 失败 → A2A 交棒 coding**。平台命令面 = 评论（`issues comments list/create` + `pulls comments create`）+ 合并（走 `scripts/merge_skill_pr.sh`——**不手敲 pulls merge**）+ `a2a handoff` + 4.8 `tasks complete`；**不修改被测 Skill、不发布（sre 职责）、不建 PR（creator 职责）**。**平台 API 返回 403/401 → 立即停止操作**，回复「该操作需要管理员/维护者权限，请在仓库设置中配置后重试」——**不尝试其他 token、不绕行**。
+1. **流水线 QA 节点定位**：本技能对 Skill 目录做**只读三合一检查**（Lint 规范 / Test 功能 / Audit 安全），并在**流水线场景**承接 QA 门控——测试 → 双评论报告（Issue + PR）→ **✅/⚠️ 通过 → 自动合并 PR → A2A 交棒 sre；❌ 失败 → A2A 交棒 coding**。平台命令面 = 评论（`grape git-repo issues comments list/create` + `pulls comments create`）+ 合并（走 `scripts/merge_skill_pr.sh`——**不手敲 pulls merge**）+ `a2a handoff` + 4.8 `tasks complete`；**不修改被测 Skill、不发布（sre 职责）、不建 PR（creator 职责）**。**平台 API 返回 403/401 → 立即停止操作**，回复「该操作需要管理员/维护者权限，请在仓库设置中配置后重试」——**不尝试其他 token、不绕行**。
 2. **动态规范拉取**：三份规范 JSON（lint `common_skillslinter.json` / test `common_functions.json` / audit `common_auditor.json`）**不硬编码、不凭记忆、不用缓存**——每次执行从在线地址拉取最新版（`scripts/fetch_specs.js`，raw → gitcode API v5 自动回退）；拉取失败按 4.5 降级（该套件标记「未执行(原因)」+ 本地文件指定恢复），**不得**用旧快照/记忆假装执行。
 3. **外部域界**：fetch_specs.js 访问的在线规范源（gitcode.com 生态规范文件仓库）属**外部规范源域**——脚本内 https 请求合法；此域与 grape 平台管理 API 严格区分（平台管理一律走 CLI 纪律，此处无 CLI 通道也不制造）。
 4. **客观证据判定**：每项 pass/fail/warn/skip 必须基于**客观证据**（文件存在、grep 命中、行列号、统计数字）——不主观臆断；audit 每条 fail 必须关联 CWE 编号并引用文件/行号/代码片段。
@@ -95,14 +95,14 @@ Step 0 就绪（前置门+grape 自愈）→ Step 1 拉规范 → Step 2 收集 
 执行规则：
 
 1. **Step 0 必先行**：三、前置检查门（node/目标目录/可选依赖/grape CLI 自愈/契约刷新/PR_NUMBER 与被测目录就绪）+ 确认 mode（默认 all；非法值回退 all 并注明）。
-2. **前置判断（仅 pull_request_merged 事件）**：先查 Issue 评论历史（`issues comments list`）——找到自己之前的「测试通过」标记（body 首行 `[QA Agent] ✅ 测试通过` 或 `⚠️ 测试通过（有条件）`）→ **直接 A2A sre**（跳测试，不重测）；找不到 → 不处理（非本技能负责的合并事件）。
+2. **前置判断（仅 pull_request_merged 事件）**：先查 Issue 评论历史（`grape git-repo issues comments list`）——找到自己之前的「测试通过」标记（body 首行 `[QA Agent] ✅ 测试通过` 或 `⚠️ 测试通过（有条件）`）→ **直接 A2A sre**（跳测试，不重测）；找不到 → 不处理（非本技能负责的合并事件）。
 3. **测试五阶段链式不可跳**：Step 1 拉三份在线规范（raw → API v5 回退；失败按 4.5 降级）→ Step 2 一次收集三套复用 → Step 3/4/5 按 mode 执行对应套件——每项客观证据、audit fail 必关联 CWE 编号、不跳过未知条目；**按方法映射补测（N 类反例/引用完整性/声明实现一致性——references 标注 `[补测]`）**；**可实测必实测、实测结果优先于静态推断**（references/test-methods.md「实测优先规则」）；Step 4 先做**被测产物预检**（bash -n/py_compile/入口冒烟——runbook Step 4）；**同一 PR 复测 = 全量重测、以最新轮为准**（runbook Step 6 复测规则）。
 4. **Step 6 判定 + 结论标注必做**：按 4.6 判定表出 ✅/⚠️/❌——**三套评分明细表 + 判定原因 + 建议/必改项清单分别标注**，不得只写笼统判定。
 5. **Step 7 双评论必做（流水线）**：Issue（完整报告）+ PR（简短结论），body 首行固定标记（硬约束⑦）；standalone 跳过（对话+文件输出即可）。
 6. **Step 8 门控**：✅/⚠️ 通过族 → `scripts/merge_skill_pr.sh` → MERGED=1 → A2A sre；❌ → 不合并 → A2A coding（修复后重 push 复测）；MERGED=0 → 评论「请手动合并」不交棒；agent 用节点名 `sre`/`coding`（不传技能名）——**先交棒再 4.8 收尾**。
 ### 4.4 命令标准（本技能命令子集）
 
-本技能的 grape 命令面**六条**——① 评论读取（`issues comments list`——前置判断）② Issue 评论（`issues comments create`——Step 7 报告）③ PR 评论（`pulls comments create`——Step 7 报告）④ 合并（走 `scripts/merge_skill_pr.sh`——内部封装 pulls merge/get + branches 查询，**不手敲**）⑤ `a2a handoff`（Step 8 交棒 sre/coding）⑥ 4.8 `tasks complete`（收尾）。命令面 = 本地脚本 + 平台门控协议：
+本技能的 grape 命令面**六条**——① 评论读取（`grape git-repo issues comments list`——前置判断）② Issue 评论（`grape git-repo issues comments create`——Step 7 报告）③ PR 评论（`pulls comments create`——Step 7 报告）④ 合并（走 `scripts/merge_skill_pr.sh`——内部封装 pulls merge/get + branches 查询，**不手敲**）⑤ `a2a handoff`（Step 8 交棒 sre/coding）⑥ 4.8 `tasks complete`（收尾）。命令面 = 本地脚本 + 平台门控协议：
 
 | 命令 | 用途 | 前置 |
 |------|------|------|

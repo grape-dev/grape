@@ -21,15 +21,28 @@ from starlette.requests import ClientDisconnect
 
 # Issue #3395：前端功能开关单一下发源（shell HTML 注入 window.__FEATURES__）
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
+from src.api.frontend_rum import app_version, apply_rum_env
+
+
+def _grape_version_script() -> str:
+    """window.GRAPE_VERSION：取值与 data-version 同源，避免遮蔽注入版本。"""
+    return f"window.GRAPE_VERSION={app_version()!r};"
+
 
 log = logging.getLogger(__name__)
 
 # Faro 上报反代上游（Alloy faro.receiver）。必须经 GRAPE_FARO_UPSTREAM 显式配置，
-# 无默认值：未配置时 /faro/collect 直接 503 disabled，避免把部署拓扑写进代码
-# （QA §1.1-1-5 / 架构审查 P2-1）。
+# 无默认值：未配置时 /faro/collect 回 204 + X-Grape-Faro: disabled（Issue #6619：503 会被
+# 网关 access log / 错误率记成事故，缓存了旧 HTML 的客户端还会按 5xx 反复重试），
+# 避免把部署拓扑写进代码（QA §1.1-1-5 / 架构审查 P2-1）。
 _FARO_UPSTREAM = os.environ.get("GRAPE_FARO_UPSTREAM", "").strip()
 # 单次上报体上限（SDK 批量上报通常 <64KB；公开端点防滥用）
 _FARO_MAX_BODY = int(os.environ.get("GRAPE_FARO_MAX_BODY", str(256 * 1024)))
+
+# 退避提示（Retry-After，秒）：未启用是配置状态，重试无意义 → 长退避；上游故障是
+# 瞬时状态，短退避即可。
+_FARO_RETRY_AFTER_DISABLED = "3600"
+_FARO_RETRY_AFTER_DEGRADED = "60"
 
 # 前端 RUM 脚本块的双向开关在 frontend_flags（与 feature flags 同一处下发源）：
 # 未配 GRAPE_FARO_UPSTREAM 时整块移除，配了自动恢复。
@@ -99,7 +112,11 @@ def install_spa_routes(app: FastAPI) -> None:
     # Vue refactor: static root moved to frontend/shell (phase 1); keep serving under /static
     # Issue #4338：/static/js 单独挂转译产物（shell-dist/js），必须先于 /static 挂载
     # （Starlette 按注册顺序匹配，更长的前缀先命中）；其它资源仍走 shell/。
-    from src.api.frontend_assets import resolve_frontend_static_dirs
+    from src.api.frontend_assets import (
+        resolve_frontend_static_dirs,
+        vue_dist_dir,
+        warn_missing_vue_dist,
+    )
     STATIC_DIR, STATIC_JS_DIR = resolve_frontend_static_dirs(_api_dir)
     if not os.path.isdir(STATIC_DIR):
         return
@@ -112,8 +129,10 @@ def install_spa_routes(app: FastAPI) -> None:
 
     # Vue refactor (phase 1): serve new Vue app build output under /static-vue/
     # (approved Gate 0 option A). Temporary mount — removed when migration completes.
-    _VUE_DIST_DIR = os.path.join(_api_dir, "frontend", "static-dist")
-    if os.path.isdir(_VUE_DIST_DIR) and "static_vue" not in _mounted:
+    _VUE_DIST_DIR = vue_dist_dir(_api_dir)
+    if not os.path.isdir(_VUE_DIST_DIR):
+        warn_missing_vue_dist(app, _VUE_DIST_DIR, log)
+    elif "static_vue" not in _mounted:
         class _VueSPAStaticFiles(StaticFiles):
             """StaticFiles with history-mode fallback: 只吞 404，其余异常必须上抛。
 
@@ -263,8 +282,8 @@ document.documentElement.classList.remove('i18n-loading');})();
 })();
 </script>'''
 
-    def _inject_email_configured(html: str) -> str:
-        """在 </head> 前注入邮箱/OAuth 配置状态 + i18n boost 翻译数据。"""
+    def _inject_email_configured(html: str, request_host: str = "") -> str:
+        """注入邮箱/OAuth 配置状态、i18n boost、功能开关与 RUM 环境/版本。"""
         from src.domains.mgmt.auth.providers import get_provider, list_providers
         from src.domains.mgmt.user.db import get_meta_value
         configured = _is_email_configured()
@@ -293,7 +312,9 @@ document.documentElement.classList.remove('i18n-loading');})();
             f'window.__OAUTH_CONFIGURED__={oauth_json};'
             f'window.__OAUTH_PROVIDERS__={_json_mod.dumps(catalog)};'
             f'window.__FARO_ENABLED__={faro_flag};'
-            f'window.__I18N_BOOST__={boost_json};</script>'
+            f'window.__I18N_BOOST__={boost_json};'
+            + _grape_version_script()
+            + '</script>'
         )
         html = html.replace('</head>', head_inject + '</head>', 1)
         html = html.replace('</body>', _EARLY_TRANSLATE_SCRIPT + '</body>', 1)
@@ -302,12 +323,13 @@ document.documentElement.classList.remove('i18n-loading');})();
         html = apply_feature_flags(html)
         # 前端 RUM（Faro）：未配 GRAPE_FARO_UPSTREAM 时整块移除，配了自动恢复
         html = apply_faro_toggle(html)
+        html = apply_rum_env(html, request_host)
         return html
 
-    def _serve_auth_page(filename: str) -> HTMLResponse:
+    def _serve_auth_page(filename: str, request_host: str = "") -> HTMLResponse:
         with open(os.path.join(STATIC_DIR, filename), 'r', encoding='utf-8') as f:
             html = f.read()
-        html = _inject_email_configured(html)
+        html = _inject_email_configured(html, request_host)
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
     # 官网落地页优先（同 server_common._landing_file；未配置时行为不变）
@@ -336,10 +358,10 @@ document.documentElement.classList.remove('i18n-loading');})();
             full = os.path.join(full, "index.html")
         return full if os.path.isfile(full) else None
 
-    def _spa_response():
+    def _spa_response(request_host: str = ""):
         with open(os.path.join(STATIC_DIR, "index.html"), 'r', encoding='utf-8') as f:
             html = f.read()
-        html = _inject_email_configured(html)
+        html = _inject_email_configured(html, request_host)
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
 
     # Issue #3743：双前缀兼容——同一处理器叠加两条路由键（禁止复制实现）。
@@ -352,7 +374,9 @@ document.documentElement.classList.remove('i18n-loading');})();
 
         同源路径，避免浏览器直连内部地址 + 硬编码 host。
         路由键两条：/faro/collect（新口径）与 /api/faro/collect（线上旧产物兼容）。
-        上游必须由 GRAPE_FARO_UPSTREAM 提供；未配置时返回 503 disabled。
+        上游必须由 GRAPE_FARO_UPSTREAM 提供；未配置时回 204 + X-Grape-Faro: disabled
+        （Issue #6619：503 会被网关 access log / 错误率记成事故，缓存了旧 HTML 的
+        客户端还会按 5xx 反复重试）。
         透传 JSON body（gzip 由 SDK 自带 transport 处理），非 2xx 原样透传状态码。
 
         公开端点防护（架构守护 Medium-2）：
@@ -362,8 +386,14 @@ document.documentElement.classList.remove('i18n-loading');})();
         - 无鉴权（浏览器 RUM 无法携带 token）；限速建议在 nginx 层配置
         """
         if not _FARO_UPSTREAM:
-            return Response(content='{"error":"faro relay disabled"}', status_code=503,
-                            media_type="application/json")
+            # 未启用 RUM（未配 GRAPE_FARO_UPSTREAM）：204 + 可识别 header + 长退避。
+            # 204 无响应体（HTTP 语义禁止带体），旧客户端按上报成功处理，不再重试/报错。
+            log.debug("faro collect skipped: reason=faro_disabled")
+            return Response(status_code=204, headers={
+                "X-Grape-Faro": "disabled",
+                "X-Grape-Faro-Reason": "faro_disabled",
+                "Retry-After": _FARO_RETRY_AFTER_DISABLED,
+            })
         # 同源校验（Origin 优先，其次 Referer）
         if _FARO_STRICT_ORIGIN:
             _origin = request.headers.get("origin") or request.headers.get("referer") or ""
@@ -407,36 +437,44 @@ document.documentElement.classList.remove('i18n-loading');})();
                 log.warning(
                     "faro collect upstream unavailable: status=%s reason=upstream_unavailable",
                     upstream.status_code)
-                return Response(status_code=204)
+                return Response(status_code=204, headers={
+                    "X-Grape-Faro": "degraded",
+                    "X-Grape-Faro-Reason": "upstream_unavailable",
+                    "Retry-After": _FARO_RETRY_AFTER_DEGRADED,
+                })
             return Response(content=upstream.content, status_code=upstream.status_code,
                             media_type="application/json")
         except Exception as e:
             # Issue #6292：上游不可达同样降级 204，不放大成 502；日志带 reason 字段供检索。
             log.warning(
                 f"faro collect proxy error: {type(e).__name__}: {e} reason=upstream_unavailable")
-            return Response(status_code=204)
+            return Response(status_code=204, headers={
+                "X-Grape-Faro": "degraded",
+                "X-Grape-Faro-Reason": "upstream_unavailable",
+                "Retry-After": _FARO_RETRY_AFTER_DEGRADED,
+            })
 
     @_spa_get(app, "/")
-    async def serve_spa():
+    async def serve_spa(request: Request):
         _lf = _landing_file("index.html")
         if _lf:
             from fastapi.responses import FileResponse as _LFR
             return _LFR(_lf)
-        return _spa_response()
+        return _spa_response(request.url.hostname or "")
 
     @_spa_get(app, "/register")
-    async def serve_register():
+    async def serve_register(request: Request):
         """注册页面 — 独立 HTML。"""
-        return _serve_auth_page("register.html")
+        return _serve_auth_page("register.html", request.url.hostname or "")
 
     @_spa_get(app, "/forgot")
-    async def serve_forgot():
+    async def serve_forgot(request: Request):
         """忘记密码页面 — 独立 HTML。"""
-        return _serve_auth_page("forgot.html")
+        return _serve_auth_page("forgot.html", request.url.hostname or "")
 
     @_spa_get(app, "/en")
     @_spa_get(app, "/en/{path:path}")
-    async def serve_spa_en(path: str = ""):
+    async def serve_spa_en(request: Request, path: str = ""):
         """英文国际化路由——返回同一个 index.html。"""
         from fastapi import HTTPException
         if path.startswith("api/") or path.startswith("static/"):
@@ -446,15 +484,15 @@ document.documentElement.classList.remove('i18n-loading');})();
             from fastapi.responses import FileResponse as _LFR
             return _LFR(_lf)
         if path == "register":
-            return _serve_auth_page("register.html")
+            return _serve_auth_page("register.html", request.url.hostname or "")
         if path == "forgot":
-            return _serve_auth_page("forgot.html")
+            return _serve_auth_page("forgot.html", request.url.hostname or "")
         if path == "admin" or path.startswith("admin/"):
             _admin_html = os.path.join(STATIC_DIR, "admin.html")
             if os.path.isfile(_admin_html):
                 return FileResponse(_admin_html,
                                     headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
-        return _spa_response()
+        return _spa_response(request.url.hostname or "")
 
     # SPA catch-all 延迟注册（不拦截 /health /healthz 等系统端点）
     @_spa_get(app, "/admin", include_in_schema=False)
@@ -499,7 +537,7 @@ document.documentElement.classList.remove('i18n-loading');})();
         return resp
 
     @_spa_get(app, "/{path:path}")
-    async def spa_catch_all(path: str):
+    async def spa_catch_all(request: Request, path: str):
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)
-        return _spa_response()
+        return _spa_response(request.url.hostname or "")

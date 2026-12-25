@@ -12,7 +12,7 @@ SEQ_71902 = (
 
 
 def _classify(text: str) -> str:
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     return classify_qa_conclusion("completed", text)
 
 
@@ -144,15 +144,16 @@ def test_unresolved_items_still_fail_after_reconciliation():
 
 def test_gate_prefers_explicit_issue_chain(monkeypatch):
     """PR 详情已有显式 issues 关联时，body 里的交叉引用 #214 不参与合门禁。"""
-    from src.api import git_repo_api, qa_gate
+    from src.domains.runtime import qa_gate
+    from src.api import git_repo_api
 
     captured = {}
 
     def _fake_collect(repo_key, nums):
         captured["nums"] = list(nums)
-        return []
+        return {"failures": [], "policy_blocks": []}
 
-    monkeypatch.setattr(qa_gate, "collect_qa_failures", _fake_collect)
+    monkeypatch.setattr(qa_gate, "collect_qa_gate_blockers", _fake_collect)
     detail = {
         "number": 183,
         "body": "口径同 Issue #214 + PR #178，本 PR 不实现 #214。",

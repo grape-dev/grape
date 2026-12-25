@@ -6,6 +6,7 @@ import time
 import urllib.request
 import urllib.error
 from src.kernel.config import log
+from src.kernel.url_boundary import separate_bare_url_description
 from src.domains.runtime.vcs.redact import redact_text, redact_url
 
 # Issue #3737：日志是凭据唯一泄露通道，URL 与上游 error body 写日志前一律先过
@@ -84,6 +85,7 @@ _REF_404_TTL_MAX = 300
 # 单进程负缓存常驻内存与命中率未实测 → <undecided: 10000 条常驻内存与 404 命中率实测>。
 _REF_404_MAX_ENTRIES_ENV = "GRAPE_VCS_REF_404_MAX_ENTRIES"
 _REF_404_MAX_ENTRIES_DEFAULT = 10000
+REF_404_PERMANENT_TTL = 24 * 60 * 60
 
 
 def _ref_404_max_entries() -> int:
@@ -126,8 +128,9 @@ def get_cached_ref_404(repo_key: str, ident) -> "dict | None":
     return None
 
 
-def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = True) -> dict:
-    ttl = ref_404_neg_cache_ttl()
+def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = True,
+                     ttl: "int | None" = None) -> dict:
+    ttl = ref_404_neg_cache_ttl() if ttl is None else max(_REF_404_TTL_MIN, int(ttl))
     payload = {"error": "HTTP 404", "status_code": 404, "error_code": "ref_not_found",
                "detail": str(detail or "")[:_LOG_BODY_MAX], "neg_cached": True}
     now = time.monotonic()
@@ -551,7 +554,8 @@ class VcsApiClient:
         return _q(f"{self.owner}/{self.repo}", safe="")
 
 
-    def _ledger(self, content_type: str, content_id, issue_number, body: str = "") -> None:
+    def _ledger(self, content_type: str, content_id, issue_number, body: str = "",
+                origin_task: str = "") -> None:
         try:
             from src.kernel.outbound_ledger import record_outbound, content_hash_md5
             from src.kernel.repo_key import to_repo_key
@@ -560,11 +564,15 @@ class VcsApiClient:
             _rk = to_repo_key(f"{self.owner}/{self.repo}", self.provider)
             record_outbound(self.provider, _rk, content_type, str(content_id),
                             issue_number=str(issue_number or ""),
+                            origin_task=origin_task or "",
                             content_hash=content_hash_md5(body) if body else "")
         except Exception as e:
             log.warning(f"VcsApiClient ledger record failed (non-blocking): {e}")
 
     def post_issue_comment(self, issue_number: int, body: str) -> dict:
+        # Issue #6835：系统回帖与 agent 直发同一条边界规则（URL 与中文说明断开），
+        # 平台侧 autolink 才能只把纯 URL 收进 href。
+        body = separate_bare_url_description(body)
         _resp = self._request("POST", self._generic_path(
             f"/repos/{self.owner}/{self.repo}/issues/{issue_number}/comments",
             f"/issues/{issue_number}/notes"), {"body": body})
@@ -623,7 +631,8 @@ class VcsApiClient:
 
 
     def create_issue(self, title: str, body: str = "", assignee: str = "",
-                     timeout: int = CREATE_ISSUE_HTTP_TIMEOUT) -> dict:
+                     timeout: int = CREATE_ISSUE_HTTP_TIMEOUT,
+                     priority: int | None = None, issue_type: str = "") -> dict:
         card = self._platform_card()
         if card is None:
             return self._unsupported()
@@ -636,6 +645,10 @@ class VcsApiClient:
             data = {"title": title, "body": body}
             if assignee:
                 data["assignee"] = assignee
+        if priority is not None or issue_type:
+            from src.domains.runtime.vcs.issue_create_fields import (
+                issue_create_native_fields)
+            data.update(issue_create_native_fields(self.provider, priority, issue_type))
         # D41/S61：issue 写端点形态按卡能力位派生（gitee 实弹观测：
         _form = card.api_auth == "query_token"
         if card.issue_write_form == "owner_param":
@@ -647,7 +660,9 @@ class VcsApiClient:
             f"/repos/{self.owner}/{self.repo}/issues", "/issues"), data,
             form=_form, timeout=timeout)
 
-    def get_issue(self, issue_number: int, timeout: float = 30.0) -> dict:
+    def get_issue(self, issue_number: int, timeout: float = 30.0, *,
+                  quiet_404: bool = False,
+                  neg_cache_ttl: "int | None" = None) -> dict:
         from src.kernel.repo_key import to_repo_key
         _rk = to_repo_key(f"{self.owner}/{self.repo}", self.provider)
         _cached = get_cached_ref_404(_rk, issue_number)
@@ -659,9 +674,9 @@ class VcsApiClient:
         if isinstance(d, dict) and "error" not in d:
             return d
         if isinstance(d, dict) and str(d.get("status_code", "")) == "404":
-            # 上游明确 404 = ref_not_found：写入负缓存（落 1 条可归因告警）
             return remember_ref_404(_rk, issue_number,
-                                    str(d.get("detail", "") or ""))
+                                    str(d.get("detail", "") or ""),
+                                    warn=not quiet_404, ttl=neg_cache_ttl)
         return d
 
     def _ability(self, name: str, default: bool = False) -> bool:
@@ -915,13 +930,15 @@ class VcsApiClient:
         return ""
 
 
-    def create_pr(self, title: str, head: str, base: str, body: str = "") -> dict:
+    def create_pr(self, title: str, head: str, base: str, body: str = "",
+                  origin_task: str = "") -> dict:
         data = {"title": title, "head": head, "base": base, "body": body}
         _resp = self._request("POST", self._generic_path(
             f"/repos/{self.owner}/{self.repo}/pulls", "/merge_requests"), data)
         if isinstance(_resp, dict) and "error" not in _resp:
             from src.kernel.outbound_ledger import extract_content_id
-            self._ledger("pr", extract_content_id(_resp, "issue"), "", body)
+            self._ledger("pr", extract_content_id(_resp, "issue"), "", body,
+                         origin_task=origin_task)
         return _resp
 
     def merge_pr(self, pr_number: int, merge_method: str = "", title: str = "") -> dict:
@@ -1002,14 +1019,16 @@ class VcsApiClient:
         return ""
 
     def list_prs(self, state: str = "all", head: str = "",
-                 max_pages: int = 20) -> list | dict:
+                 max_pages: int = 20, page: int = 0,
+                 per_page: int = 100) -> list | dict:
         _card = self._platform_card()
         if _card is None:
             return {"error": f"unsupported provider: {self.provider}"}
+        _size = max(1, int(per_page or 100))
         if self._dialect_is_gitlab():
-            def _fetch(page):
+            def _fetch(_page):
                 path = (f"/projects/{self._project_path}/merge_requests"
-                        f"?state={state}&per_page=100&page={page}")
+                        f"?state={state}&per_page={_size}&page={_page}")
                 return self._request("GET", path)
         else:
             # head 过滤形态按卡 pr_head_filter（owner_ref=GitHub "owner:branch" 缺省；
@@ -1019,11 +1038,75 @@ class VcsApiClient:
                          if getattr(_card, "pr_head_filter", "owner_ref") == "owner_ref"
                          else head)
             _head_q = f"&head={_head_val}" if head else ""
-            def _fetch(page):
+            def _fetch(_page):
                 path = (f"/repos/{self.owner}/{self.repo}/pulls?state={state}"
-                        f"{_head_q}&per_page=100&page={page}")
+                        f"{_head_q}&per_page={_size}&page={_page}")
                 return self._request("GET", path)
-        return paginate_pages(_fetch, page_size=100, max_pages=max_pages)
+        if page and int(page) > 0:
+            # 单页查询：调用方自行分页/早停（见 list_prs_for_issue）。默认 page=0
+            # 保持既有全量分页语义，其余调用方行为不变。
+            return _fetch(int(page))
+        return paginate_pages(_fetch, page_size=_size, max_pages=max_pages)
+
+    def list_prs_for_issue(self, issue_number, head: str = "",
+                           state: str = "all", max_pages: int = 20,
+                           per_page: int = 100) -> list | dict:
+        """按 Issue 定向反查关联 PR（优先 head 精确分支，再分页扫描命中即停）。
+
+        数万 PR 的仓库全量翻页会拖到墙钟超时，把已关联的 PR 漏成「无 PR」（Issue
+        #6813）。交付 PR 新建后坐落于列表最前，且多数 head 分支即 ``feat/issue-N``，
+        命中即停能把查询钉在极少请求内。未命中时回退有界分页扫描，覆盖与改造前
+        ``list_prs(state="all")`` 的全量路径（默认 20 页）一致，避免分支已合并/删除
+        或 head 非精确 ``feat/issue-N`` 的关联 PR 落在后页被漏判。PR↔Issue 关联口径
+        复用 ``extract_pr_issue_nums``（正文引用不参与），与通知/对账同源。
+
+        head 探测失败（平台过滤报错）降级为未命中并继续扫描，仅当扫描同样失败才
+        返回 error：head 过滤异常不应把已交付任务判成查询失败（同 #6813 误杀族）。
+        """
+        try:
+            issue_number = int(issue_number)
+        except (TypeError, ValueError):
+            return {"error": f"invalid issue number: {issue_number!r}"}
+        if issue_number <= 0:
+            return []
+        from src.domains.runtime.vcs.issue_ref_filter import extract_pr_issue_nums
+
+        def _linked(prs) -> list:
+            out = []
+            for pr in prs or []:
+                if isinstance(pr, dict) and issue_number in extract_pr_issue_nums(pr):
+                    out.append(pr)
+            return out
+
+        size = max(1, int(per_page or 100))
+        if head:
+            first = self.list_prs(state=state, head=head, max_pages=1,
+                                  page=1, per_page=size)
+            if isinstance(first, dict):
+                # 平台 head 过滤失败降级为未命中：继续走分页扫描，不因 head 探测
+                # 报错终止整条反查（否则已交付任务被误判 pr_query_failed）。
+                log.warning(f"list_prs_for_issue: head probe failed "
+                            f"head={head!r}, fallback to paged scan: "
+                            f"{str(first.get('error') or first)[:160]}")
+            else:
+                hit = _linked(first)
+                if hit:
+                    return hit
+        matched: list = []
+        for p in range(1, max(1, int(max_pages or 1)) + 1):
+            part = self.list_prs(state=state, page=p, per_page=size)
+            if isinstance(part, dict):
+                # 分页扫描是覆盖路径：它失败即无法确认「无 PR」。head 探测即便成功
+                # 但未命中，也只覆盖精确分支、证明不了其它分支，不能据此判 no_linked_pr。
+                return part
+            if not isinstance(part, list) or not part:
+                break
+            matched.extend(_linked(part))
+            if matched:
+                break
+            if len(part) < size:
+                break
+        return matched
 
     def _dialect_is_gitlab(self) -> bool:
         card = self._platform_card()
@@ -1094,6 +1177,10 @@ class VcsApiClient:
 
         if self._dialect_is_gitlab():
             rinfo = self._card_request("GET", f"/projects/{self._project_path}")
+            if isinstance(rinfo, dict) and rinfo.get("error"):
+                return {"content": "", "endpoint": "",
+                        "error": rinfo.get("error"),
+                        "status_code": rinfo.get("status_code")}
             default_branch = (
                 (rinfo or {}).get("default_branch", "main")
                 if isinstance(rinfo, dict) else "main"
@@ -1104,19 +1191,28 @@ class VcsApiClient:
                 f"/projects/{self._project_path}/repository/files/"
                 f"{quote(path, safe='')}?ref={branch}",
             )
+            if isinstance(data, dict) and data.get("error"):
+                return {"content": "", "endpoint": "",
+                        "error": data.get("error"),
+                        "status_code": data.get("status_code")}
             content = (data or {}).get("content", "") if isinstance(data, dict) else ""
             if content:
                 try:
                     return {"content": base64.b64decode(content).decode("utf-8"),
                             "endpoint": "gitlab_file"}
                 except Exception:
-                    return {"content": "", "endpoint": ""}
+                    return {"content": "", "endpoint": "",
+                            "error": "file decode failed"}
             return {"content": "", "endpoint": ""}
 
         suffix = f"?ref={ref}" if ref else ""
         data = self._card_request(
             "GET", f"/repos/{self.owner}/{self.repo}/contents/{path}{suffix}")
-        if not isinstance(data, dict) or data.get("error"):
+        if isinstance(data, dict) and data.get("error"):
+            return {"content": "", "endpoint": "",
+                    "error": data.get("error"),
+                    "status_code": data.get("status_code")}
+        if not isinstance(data, dict):
             return {"content": "", "endpoint": ""}
         content = data.get("content", "")
         if not content:
@@ -1125,7 +1221,60 @@ class VcsApiClient:
             return {"content": base64.b64decode(content).decode("utf-8"),
                     "endpoint": "contents"}
         except Exception:
-            return {"content": "", "endpoint": ""}
+            return {"content": "", "endpoint": "", "error": "file decode failed"}
+
+    def get_tree(self, sha: str, recursive: bool = False,
+                 page: int = 0, per_page: int = 0) -> dict:
+        """读取 git tree（Issue #6807：整树物化的目录层）。
+
+        v5/github 方言：``/repos/{owner}/{repo}/git/trees/{sha}``，``sha`` 可为
+        commit sha 或 tree sha。GitLab 方言的 tree 端点是 ``/repository/tree``
+        且以 ``ref`` + ``path`` 寻址，与 tree sha 递归不兼容——显式返回
+        unsupported，由调用方按平台能力降级，不静默拼一条不存在的路径。
+        """
+        if self._dialect_is_gitlab():
+            return {"error": "tree api unsupported for gitlab dialect",
+                    "unsupported": True}
+        from urllib.parse import quote
+        path = (f"/repos/{self.owner}/{self.repo}/git/trees/"
+                f"{quote(str(sha or ''), safe='')}")
+        params = []
+        if recursive:
+            params.append("recursive=1")
+        if page:
+            params.append(f"page={int(page)}")
+        if per_page:
+            params.append(f"per_page={int(per_page)}")
+        if params:
+            path += "?" + "&".join(params)
+        return self._card_request("GET", path)
+
+    def get_blob_bytes(self, blob_sha: str) -> bytes:
+        """按 blob sha 读取原始内容（Issue #6807：物化时二进制文件不丢字节）。
+
+        ``get_file`` 按文本解码，二进制/非 UTF-8 文件会丢内容；这里直接解 base64。
+        上游未给内容（大文件/错误）返回空 bytes，调用方按缺失显式记录。
+        """
+        if self._dialect_is_gitlab():
+            raise NotImplementedError("blob api unsupported for gitlab dialect")
+        from urllib.parse import quote
+        import base64 as _b64
+        data = self._card_request(
+            "GET", f"/repos/{self.owner}/{self.repo}/git/blobs/"
+                   f"{quote(str(blob_sha or ''), safe='')}")
+        if not isinstance(data, dict) or data.get("error"):
+            return b""
+        content = data.get("content") or ""
+        if not content:
+            return b""
+        if str(data.get("encoding") or "").lower() == "base64":
+            try:
+                return _b64.b64decode(content, validate=False)
+            except Exception:
+                return b""
+        if isinstance(content, str):
+            return content.encode("utf-8")
+        return b""
 
     def get_readme(self) -> dict:
         if self._dialect_is_gitlab():
@@ -1407,11 +1556,12 @@ class VcsApiClient:
 
 
 def create_pr_for_repo(repo_key: str, token: str, title: str, head: str, base: str,
-                        body: str = "") -> dict:
+                        body: str = "", origin_task: str = "") -> dict:
     from src.kernel.repo_key import parse_repo_key
     provider, owner, repo = parse_repo_key(repo_key)
     client = VcsApiClient(provider=provider, token=token, owner=owner, repo=repo)
-    return client.create_pr(title=title, head=head, base=base, body=body)
+    return client.create_pr(title=title, head=head, base=base, body=body,
+                            origin_task=origin_task)
 
 def create_client(repo_key: str, token: str = "") -> "VcsApiClient":
     from src.kernel.repo_key import parse_repo_key

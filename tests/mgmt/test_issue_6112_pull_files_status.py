@@ -304,7 +304,7 @@ def test_pull_files_status_consumes_item_level_flags(monkeypatch, _client):
 
 def test_fetch_all_applies_status_projection(monkeypatch):
     """CS8-02：分页全量出口（files_enrich / merge gate 入口）也必须回填 status。"""
-    import src.api.git_repo_api as gr
+    import src.domains.runtime.vcs.git_repo_support as gr
     upstream = [
         {"filename": "a.py", "additions": 1, "deletions": 0,
          "patch": {"diff": "@@ -1 +1,2 @@\n a\n+b"}},

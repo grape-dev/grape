@@ -65,7 +65,7 @@ def teardown_module():
 @pytest.fixture(autouse=True)
 def _clean_scenes():
     """每个用例前清空测试场景并失效场景缓存，保证幂等。"""
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     invalidate_scene_cache()
     with db_lock:
         c = db.cursor()
@@ -85,14 +85,14 @@ def _clean_scenes():
     invalidate_scene_cache()
 
 def _seed_repo_scene(scene_id, name="仓库自定义场景", nodes=None, repo_key=_TEST_REPO_KEY):
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     return create_custom_scene(
         scene_id=scene_id, name=name, description="desc", repo_key=repo_key,
         nodes=nodes or [{"id": "issue", "skill": "issue-v2", "mode": "emit", "next": "done"}],
     )
 
 def _seed_global_scene(scene_id, name="全局场景"):
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     return create_custom_scene(
         scene_id=scene_id, name=name, description="desc", repo_key="",
         nodes=[{"id": "issue", "skill": "issue-v2", "mode": "emit", "next": "done"}],
@@ -180,7 +180,7 @@ class TestSceneDetailRepoContext:
 class TestPipelineConfigResolution:
     def test_get_pipeline_config_empty_repo_key_queries_global_row(self):
         """repo_key 为空时允许按 scene_id 查全局/官方作用域行（devops_pipeline_scene repo_key=''）。"""
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         _seed_global_scene("global-xyz", name="全局场景行")
         cfg = get_pipeline_config("global-xyz", repo_key="")
         assert cfg is not None
@@ -190,7 +190,7 @@ class TestPipelineConfigResolution:
 
     def test_get_pipeline_config_repo_key_missing_falls_to_global_row(self):
         """repo 作用域无该场景时，仍可按 scene_id 解析到全局官方场景。"""
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         _seed_global_scene("global-abc", name="全局官方")
         cfg = get_pipeline_config("global-abc", repo_key=_TEST_REPO_KEY)
         assert cfg is not None
@@ -199,7 +199,7 @@ class TestPipelineConfigResolution:
 
     def test_get_pipeline_config_unknown_scene_marked_fallback(self):
         """不存在的 scene_id：get_pipeline_config 对内部调用方保留 default 兜底，但必须带 fallback 标记。"""
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config("totally-unknown-xyz", repo_key="")
         assert cfg is not None  # file default 兜底（内部执行链路兼容）
         assert cfg.get("fallback") is True
@@ -209,7 +209,7 @@ class TestPipelineConfigResolution:
 
     def test_get_pipeline_config_exact_file_scene_not_fallback(self):
         """configs/pipelines.json 中显式存在的场景名不是 fallback（精确解析）。"""
-        from src.api.pipeline_config import get_pipeline_config
+        from src.domains.mgmt.pipeline_config import get_pipeline_config
         cfg = get_pipeline_config("cloud-native", repo_key="")
         assert cfg is not None
         assert cfg["scene_id"] == "cloud-native"

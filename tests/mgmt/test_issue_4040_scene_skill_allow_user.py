@@ -171,7 +171,7 @@ def _cleanup_scene(repo_key, scene_id):
             "DELETE FROM devops_pipeline_scene WHERE scene_id=? AND repo_key=?",
             (scene_id, repo_key))
         db.commit()
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     invalidate_scene_cache(scene_id, repo_key)
 
 
@@ -257,7 +257,7 @@ class TestAllowUserSwitch:
     def test_detail_actual_scope_matches_dispatch(self):
         """detail.scope_check.actual_scope 与实际派发口径对拍（R6）。"""
         from src.domains.mgmt.routes.scenes import get_scene_detail
-        from src.api.pipeline_config import invalidate_scene_cache
+        from src.domains.mgmt.pipeline_config import invalidate_scene_cache
         repo_key = _repo_key()
         owner, name = repo_key.split(":", 1)[1].split("/")
         scene_id = f"sc4040cmp_{_unique()}"
@@ -298,7 +298,7 @@ class TestNameChannelsPassAllowUserFalse:
     """R2：4 条场景名字通道都必须显式禁个人档。"""
 
     def test_apply_scene_channel(self, monkeypatch):
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         import src.domains.mgmt.routes.scenes as sm
         import src.api.session_store as session_store
 

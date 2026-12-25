@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import sqlite3
 
 from src.kernel.session_manager import db, db_lock
-from src.api import event_store
+from src.domains.runtime import event_store
 
 GROUP_CHAT = "oc_test_repo_align"
 GROUP_BOUND = "gitcode:Jason7602/devops-bot"

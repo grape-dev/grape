@@ -390,3 +390,20 @@ def test_no_bare_int_issue_number_cast_in_reconcile_sites():
         for m in re.finditer(r"int\(issue_number\)", src):
             offenders.append(f"{path}: {m.group(0)}")
     assert not offenders, f"bare int(issue_number) crash sites remain: {offenders}"
+
+def test_skips_completed_with_errors_task(monkeypatch):
+    task = _task("coding")
+    task.update({
+        "exit_code": 0,
+        "failure_category": "completed_with_errors",
+        "result_text": "正常产出已恢复",
+    })
+    calls = _patch(
+        monkeypatch, task=task,
+        state={"status": "processing", "stage": "coding"},
+        result={"action": "a2a", "next_role": "qa", "seq": 9001})
+
+    stats = pr.reconcile_pipeline_progress()
+
+    assert stats["advanced"] == 0
+    assert calls == []

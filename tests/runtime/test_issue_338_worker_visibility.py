@@ -135,28 +135,39 @@ class TestWorkerDeviceVisibility:
         r = get_agent_runtimes(user=_bob())
         assert "t338-opencode" not in {rt["name"] for rt in r["runtimes"]}, r
 
-    def test_non_personal_org_keeps_strict_isolation(self):
-        """非个人组织视图：维持严格 org_id 隔离（行为不变，无越权）。
+    def test_owner_personal_follows_user_across_orgs(self):
+        """个人档跟人走：属主换到另一家非个人组织仍能看到自己的 worker。
 
-        songspace 的 user scope 凭据 org_id=公司组织 A；换到另一家非个人组织 B
-        的上下文时，该凭据（org_id=A ≠ B）按严格隔离不可见。
+        songspace 的 user scope 凭据 org_id=公司组织 A；在另一家非个人组织 B
+        的上下文下，属主本人可见，其他用户的个人凭据与 global（org_id=0）
+        仍按原隔离口径处理。
         """
         from src.domains.mgmt.routes.settings import get_runtime_devices
         user = {"id": 77, "username": "songspace", "auth_type": "jwt",
                 "org_id": _ORG_COMPANY_OTHER}
         d = get_runtime_devices(user=user, page=1, page_size=100)
         names = {dev["name"] for dev in d["devices"]}
-        assert _DEV_NAME not in names, f"非个人组织应严格隔离: {names}"
+        assert _DEV_NAME in names, f"属主应能看到自己的个人 worker: {names}"
         assert _GLOBAL_DEV not in names, f"org_id=0 设备在非个人组织仍严格隔离: {names}"
 
     def test_cred_map_filter_unit(self):
-        """单元级断言：个人组织分支允许 own user-scope 凭据跨 org_id（防回归）。"""
+        """单元级断言：own user-scope 凭据跨 org_id 可见（个人组织/团队组织同口径）。"""
         cred = {"scope": "user", "owner_name": "songspace", "org_id": _ORG_COMPANY}
-        org_id = _ORG_PERSONAL
-        kept = (cred.get("org_id") or 0) in (0, org_id) or (
-            cred.get("scope") == "user" and (cred.get("owner_name") or "") == "songspace")
+        kept = (cred.get("scope") == "user"
+                and (cred.get("owner_name") or "") == "songspace")
         assert kept
         cred_other = {"scope": "user", "owner_name": "bob", "org_id": _ORG_COMPANY}
-        kept_other = (cred_other.get("org_id") or 0) in (0, org_id) or (
-            cred_other.get("scope") == "user" and (cred_other.get("owner_name") or "") == "songspace")
+        kept_other = (cred_other.get("scope") == "user"
+                      and (cred_other.get("owner_name") or "") == "songspace")
         assert not kept_other
+
+
+def test_personal_engine_visible_only_to_owner():
+    """个人档引擎只对属主可见：org_id 为空或等于当前组织都不向他人放行。"""
+    from src.kernel.org_scope import engine_visible_for_org
+
+    eng = {"scope": "user", "owner_name": "songspace", "org_id": ""}
+    assert engine_visible_for_org(eng, "", viewer="songspace")
+    assert engine_visible_for_org(eng, _ORG_COMPANY, viewer="songspace")
+    assert not engine_visible_for_org(eng, "", viewer="bob")
+    assert not engine_visible_for_org(eng, _ORG_COMPANY, viewer="bob")

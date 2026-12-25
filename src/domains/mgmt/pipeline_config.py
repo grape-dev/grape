@@ -12,6 +12,7 @@ import threading
 from typing import Optional
 
 from src.kernel.config import CONFIG_DIR, log
+from src.kernel.scene_cache_defaults import SCENE_CACHE_TTL_SECONDS
 
 # File-based fallback (used during migration or if DB not ready)
 _PIPELINES_PATH = os.path.join(CONFIG_DIR, "pipelines.json")
@@ -32,54 +33,90 @@ NODE_COLORS = {
 # each doing SHOW COLUMNS + scene query + market fallback = ~1000 DB round-trips.
 # Cache TTL 60s (scenes are low-frequency config; write paths invalidate immediately).
 
-_SCENE_CACHE_TTL = 60.0  # seconds
+_SCENE_CACHE_TTL = SCENE_CACHE_TTL_SECONDS  # seconds
 _SCENE_CACHE: dict[tuple, tuple] = {}  # (scene_id, repo_key) → (result_dict|None, expiry_ts)
 _SCENE_CACHE_LOCK = threading.Lock()
 
-# SHOW COLUMNS result cached once per process (table structure only changes on migration)
+# SHOW COLUMNS result cached per process; re-probed when the domain connection
+# generation or the fallback mode changes (structure only changes on migration).
 _SCENE_COLUMNS_CACHE: set[str] | None = None
+# 缓存所属连接的进程级失效键（域连接代次 + 是否回落进程库）。db_pair("mgmt") 返回的
+# _OwnerDB 是进程内单例，reset_domain 重连或 DSN 回落/恢复都不换代理对象，代理身份
+# 无法感知换库；连接又是线程本地的，连接对象 id 会随工作线程变化把单槽缓存冲掉，
+# 故键只取进程级取值（详见 _OwnerDB.connection_identity）。
+_SCENE_COLUMNS_CACHE_KEY = None
 _SCENE_COLUMNS_LOCK = threading.Lock()
 
 
+def _columns_cache_key(db):
+    """列缓存失效键：优先取 db 暴露的进程级连接身份，取不到时退回对象身份。
+
+    ``_OwnerDB.connection_identity`` 返回（域连接代次, 是否回落进程库），不随工作
+    线程的连接变化。测试桩等非 _OwnerDB 的 db 没有该入口，此时以对象身份为键——
+    换掉 db 对象即重新探测，保持既有行为。
+    """
+    ident = getattr(db, "connection_identity", None)
+    if callable(ident):
+        try:
+            return ident()
+        except Exception:  # noqa: BLE001 - 解析失败退化为对象身份，最坏多探测一次
+            pass
+    return ("id", id(db))
+
+
 def _get_scene_columns() -> set[str]:
-    """Return column names of devops_pipeline_scene (cached once per process).
+    """Return column names of devops_pipeline_scene (cached per process).
 
     Lock order fix (deadlock 2026-11-03): previously acquired _SCENE_COLUMNS_LOCK
     first and then db_lock while holding it, which inverted against callers that
     already hold db_lock (e.g. dashboard sync paths) -> ABBA deadlock. Now the DB
     query runs with db_lock ONLY, and _SCENE_COLUMNS_LOCK guards just the cache
     write, so the two locks are never held simultaneously.
+
+    Only a confirmed probe is cached. A timeout or unreadable table degrades this
+    call and retries next time; publishing the empty set would pin every later
+    read to an empty column set for the life of the process (Issue #7040).
     """
-    global _SCENE_COLUMNS_CACHE
-    if _SCENE_COLUMNS_CACHE is not None:
+    global _SCENE_COLUMNS_CACHE, _SCENE_COLUMNS_CACHE_KEY
+    db, lock = _db()
+    key = _columns_cache_key(db)
+    if _SCENE_COLUMNS_CACHE is not None and _SCENE_COLUMNS_CACHE_KEY == key:
         return _SCENE_COLUMNS_CACHE
 
     # 1) DB query guarded by db_lock only (never nested with _SCENE_COLUMNS_LOCK).
     cols: set[str] = set()
-    db, lock = _db()
+    probed = False
     acquired = lock.acquire(timeout=30)
     try:
         if acquired:
             c = db.cursor()
             try:
-                try:
-                    c.execute("SHOW COLUMNS FROM devops_pipeline_scene")
-                    cols = {r[0] for r in c.fetchall()}
-                except Exception:
-                    cols = {r[1] for r in c.execute("PRAGMA table_info(devops_pipeline_scene)").fetchall()}
+                c.execute("SHOW COLUMNS FROM devops_pipeline_scene")
+                cols = {r[0] for r in c.fetchall()}
+                probed = True
             except Exception:
-                cols = set()
+                try:
+                    cols = {r[1] for r in c.execute(
+                        "PRAGMA table_info(devops_pipeline_scene)").fetchall()}
+                    probed = True
+                except Exception:
+                    probed = False
         else:
             log.warning("_get_scene_columns: db_lock acquire timed out (30s), returning empty column set")
     finally:
         if acquired:
             lock.release()
 
-    # 2) Publish to cache under the columns lock (no DB / no db_lock inside).
+    # 2) Publish only a confirmed, non-empty probe. Empty means the table is
+    # missing or the probe failed; caching it would make the degradation stick.
+    if not probed or not cols:
+        return cols
+
+    # 3) Publish to cache under the columns lock (no DB / no db_lock inside).
     with _SCENE_COLUMNS_LOCK:
-        if _SCENE_COLUMNS_CACHE is None:
-            _SCENE_COLUMNS_CACHE = cols
-        return _SCENE_COLUMNS_CACHE
+        _SCENE_COLUMNS_CACHE = cols
+        _SCENE_COLUMNS_CACHE_KEY = key
+        return cols
 
 
 def _cache_get(scene_id: str, repo_key: str):
@@ -113,20 +150,28 @@ def invalidate_scene_cache(scene_id: str = "", repo_key: str = ""):
     with _SCENE_CACHE_LOCK:
         if not scene_id and not repo_key:
             _SCENE_CACHE.clear()
-            return
-        keys_to_del = []
-        for key in _SCENE_CACHE:
-            if scene_id and repo_key:
-                if key == (scene_id, repo_key):
-                    keys_to_del.append(key)
-            elif repo_key:
-                if key[1] == repo_key:
-                    keys_to_del.append(key)
-            elif scene_id:
-                if key[0] == scene_id:
-                    keys_to_del.append(key)
-        for key in keys_to_del:
-            del _SCENE_CACHE[key]
+        else:
+            keys_to_del = []
+            for key in _SCENE_CACHE:
+                if scene_id and repo_key:
+                    if key == (scene_id, repo_key):
+                        keys_to_del.append(key)
+                elif repo_key:
+                    if key[1] == repo_key:
+                        keys_to_del.append(key)
+                elif scene_id:
+                    if key[0] == scene_id:
+                        keys_to_del.append(key)
+            for key in keys_to_del:
+                del _SCENE_CACHE[key]
+    # Issue #7100 R1：runtime 场景节点缓存与本缓存分处两域，写路径统一经
+    # runtime.public 门面失效，避免保存场景后派发在 TTL 窗口内读到未失效的 nodes_json。
+    # 失效失败仅告警，TTL 兜底；模块导入失败不影响主缓存。
+    try:
+        from src.domains.runtime.public import invalidate_scene_cache as _invalidate_runtime_scene_cache
+        _invalidate_runtime_scene_cache(scene_id, repo_key)
+    except Exception as exc:  # noqa: BLE001 - 失效失败仅告警，TTL 兜底
+        log.warning("invalidate runtime scene_cache failed: %s", exc)
 
 
 def _db():
@@ -261,25 +306,35 @@ def scene_is_org_scoped(scene_id: str) -> bool:
     return False
 
 
-def _scene_search_where(q: str, cols: set[str]) -> tuple[str, list]:
+def _scene_search_where(q: str, cols: set[str], created_by: str = "") -> tuple[str, list]:
     """Issue #501 检索 WHERE 片段单一来源（评审遗留提醒3）：
     q 非空时按 name/description/display_name（列存在时）三字段 LIKE 构建过滤，
     返回 (" AND (...)", [like 参数...])；_query_scenes_from_db 与
     _count_scenes_from_db 共用——改检索字段只需改这一处。
+    created_by 非空时按创建人精确过滤（「个人」作用域），与 q 同一片段，
+    列表与 COUNT 不会因两处条件不同步而让 total 与页内容错位。
     cols 为调用方探测的列集合（query 用行内探测，count 用进程级缓存）。
     """
-    if not q:
+    parts = []
+    params: list = []
+    if q:
+        like = f"%{q}%"
+        fields = ["name", "description"]
+        if "display_name" in cols:
+            fields.append("display_name")
+        parts.append("(" + " OR ".join(f"{f} LIKE ?" for f in fields) + ")")
+        params.extend([like] * len(fields))
+    if created_by and "created_by" in cols:
+        parts.append("created_by = ?")
+        params.append(created_by)
+    if not parts:
         return "", []
-    like = f"%{q}%"
-    fields = ["name", "description"]
-    if "display_name" in cols:
-        fields.append("display_name")
-    where = " AND (" + " OR ".join(f"{f} LIKE ?" for f in fields) + ")"
-    return where, [like] * len(fields)
+    return " AND " + " AND ".join(parts), params
 
 
 def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0,
-                          q: str = "", sort: str = "id", minimal: bool = False) -> list[dict]:
+                          q: str = "", sort: str = "id", minimal: bool = False,
+                          created_by: str = "") -> list[dict]:
     """Query repo-scoped scenes from DB (scenes only bound to repo_key).
 
     Official scenes are templates in scene_market, not shown as repo scenes.
@@ -306,16 +361,13 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
     _has_ca = False
     _has_pin = False
     _has_pinat = False
+    # 列集合走进程级缓存，且必须在 db_lock 之外取：SHOW COLUMNS 是网络往返，
+    # 放进临界区会把并发读串行化（Issue #7040，承 #3841）。
+    _cols = _get_scene_columns() if repo_key else set()
     with lock:
         c = db.cursor()
         try:
             if repo_key:
-                # PRAGMA 在 MySQL 上列不全，用 SHOW COLUMNS 替代
-                try:
-                    c.execute("SHOW COLUMNS FROM devops_pipeline_scene")
-                    _cols = {r[0] for r in c.fetchall()}
-                except Exception:
-                    _cols = {r[1] for r in c.execute("PRAGMA table_info(devops_pipeline_scene)").fetchall()}
                 _has_dn = "display_name" in _cols
                 _has_ao = "advanced_options" in _cols
                 _has_cb = "created_by" in _cols
@@ -338,7 +390,7 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
                 if _has_pinat: _extra += ", pinned_at"
                 if _has_ca and sort == "latest": _extra += ", created_at"
                 # 检索 WHERE：共享构建器（与 _count_scenes_from_db 单一来源）
-                _where_extra, _q_params = _scene_search_where(q, _cols)
+                _where_extra, _q_params = _scene_search_where(q, _cols, created_by)
                 _params = [repo_key] + _q_params
                 if _has_pin:
                     if _has_pinat:
@@ -436,13 +488,14 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
     """Query a specific repo-scoped scene from DB by scene_id + repo_key.
 
     仅仓库场景；找不到时回退到 scene_market 官方模板（_load_official_scene_from_market）。
-    Uses cached column set (P1-B: SHOW COLUMNS only once per process).
+    Uses the process-wide cached column set (see ``_get_scene_columns``).
     """
     _cols = _get_scene_columns()
     _has_dn = "display_name" in _cols
     _has_st = "scene_type" in _cols
     _has_pr_sub = "pr_subscription_enabled" in _cols
     _has_linked_repos = "linked_repos" in _cols
+    _has_ao = "advanced_options" in _cols
     _extra = ", display_name" if _has_dn else ""
     if _has_st:
         _extra += ", scene_type"
@@ -450,6 +503,8 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
         _extra += ", pr_subscription_enabled"
     if _has_linked_repos:
         _extra += ", linked_repos"
+    if _has_ao:
+        _extra += ", advanced_options"
     db, lock = _db()
     with lock:
         c = db.cursor()
@@ -468,6 +523,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                 _scene_type = "standard"
                 _pr_sub = 0
                 _linked_repos = []
+                _advanced_options: dict = {}
                 _col_idx = 5  # after onboarding (index 4)
                 if _has_dn:
                     _col_idx += 1  # display_name at index 5
@@ -482,6 +538,13 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                         _linked_repos = json.loads(row[_col_idx] or "[]") if row[_col_idx] else []
                     except Exception:
                         _linked_repos = []
+                    _col_idx += 1
+                if _has_ao and len(row) > _col_idx:
+                    try:
+                        _ao = json.loads(row[_col_idx] or "{}") if row[_col_idx] else {}
+                        _advanced_options = _ao if isinstance(_ao, dict) else {}
+                    except Exception:
+                        _advanced_options = {}
                 return {
                     "scene_id": row[0], "name": row[1], "description": row[2],
                     "display_name": (row[5] if _has_dn and len(row) > 5 else "") or row[1],
@@ -489,16 +552,17 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                     "scene_type": _scene_type,
                     "pr_subscription_enabled": _pr_sub,
                     "linked_repos": _linked_repos,
+                    "advanced_options": _advanced_options,
                 }
         except Exception as e:
             log.warning(f"_query_scene_by_id failed: {e}")
     return None
 
 
-def _count_scenes_from_db(repo_key: str = "", q: str = "") -> int:
+def _count_scenes_from_db(repo_key: str = "", q: str = "", created_by: str = "") -> int:
     """Count active repo-scoped scenes (Issue #501: 分页 total，不拉 nodes_json).
 
-    与 _query_scenes_from_db 同一 WHERE 条件（q 过滤两处必须同步），仅 COUNT；
+    与 _query_scenes_from_db 同一 WHERE 条件（q / created_by 过滤两处必须同步），仅 COUNT；
     查不到/异常返回 0。
     """
     if not repo_key:
@@ -508,7 +572,7 @@ def _count_scenes_from_db(repo_key: str = "", q: str = "") -> int:
         c = db.cursor()
         try:
             # 共享构建器（列集合走进程级缓存 _get_scene_columns，与列表降级口径一致）
-            _where_extra, _q_params = _scene_search_where(q, _get_scene_columns())
+            _where_extra, _q_params = _scene_search_where(q, _get_scene_columns(), created_by)
             c.execute(
                 "SELECT COUNT(*) FROM devops_pipeline_scene "
                 f"WHERE is_active=1 AND repo_key=?{_where_extra}",
@@ -520,8 +584,52 @@ def _count_scenes_from_db(repo_key: str = "", q: str = "") -> int:
             return 0
 
 
+def count_scene_scopes(repo_key: str = "", q: str = "", created_by: str = "",
+                       mine: str = "") -> dict:
+    if not repo_key:
+        return {"total": 0}
+    db, lock = _db()
+    cols = _get_scene_columns()
+    q_where, q_params = _scene_search_where(q, cols, "")
+    has_cb = "created_by" in cols
+    scope_user = created_by or mine
+    with lock:
+        c = db.cursor()
+        try:
+            if has_cb and scope_user:
+                c.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN created_by=? THEN 1 ELSE 0 END), 0) "
+                    "FROM devops_pipeline_scene "
+                    f"WHERE is_active=1 AND repo_key=?{q_where}",
+                    tuple([scope_user, repo_key] + q_params))
+                row = c.fetchone()
+                base = int(row[0] or 0) if row else 0
+                scoped = int(row[1] or 0) if row else 0
+            else:
+                c.execute(
+                    "SELECT COUNT(*) FROM devops_pipeline_scene "
+                    f"WHERE is_active=1 AND repo_key=?{q_where}",
+                    tuple([repo_key] + q_params))
+                row = c.fetchone()
+                base = int(row[0] or 0) if row else 0
+                scoped = base
+        except Exception as e:
+            log.warning(f"count_scene_scopes failed: {e}")
+            if created_by:
+                return {"total": 0, "all_total": 0}
+            if mine:
+                return {"total": 0, "mine_total": 0}
+            return {"total": 0}
+    if created_by:
+        return {"total": scoped, "all_total": base}
+    if mine:
+        return {"total": base, "mine_total": scoped}
+    return {"total": base}
+
+
 def get_scenes(repo_key: str = "", limit: int = None, offset: int = 0,
-               q: str = "", sort: str = "id", minimal: bool = False) -> list[dict]:
+               q: str = "", sort: str = "id", minimal: bool = False,
+               created_by: str = "") -> list[dict]:
     """Return scene list [{id, name, display_name, scope, description, work_branch, created_by, icon, nodes, onboarding}] for this repo.
 
     Issue #501: limit 非 None 时 SQL 层 LIMIT/OFFSET（分页调用方），
@@ -529,7 +637,7 @@ def get_scenes(repo_key: str = "", limit: int = None, offset: int = 0,
     Issue #501 增量：q（name/display_name/description LIKE 检索）与
     sort（id/latest）由路由层可选传入，默认行为不变。
     """
-    db_scenes = _query_scenes_from_db(repo_key=repo_key, limit=limit, offset=offset, q=q, sort=sort, minimal=minimal)
+    db_scenes = _query_scenes_from_db(repo_key=repo_key, limit=limit, offset=offset, q=q, sort=sort, minimal=minimal, created_by=created_by)
     return [{"id": s["scene_id"], "name": s["name"],
              "display_name": s.get("display_name") or s["name"],
              "scope": "repo",
@@ -618,6 +726,40 @@ def get_scenes_for_repos(repo_keys: list[str], *, minimal: bool = False) -> dict
     return out
 
 
+def get_scene_options_for_repos(repo_keys: list[str], q: str = "") -> list[dict]:
+    """仓库关联场景的全量去重选项（issue 列表场景筛选取值域）。
+
+    取值域必须与 issue 行分页解耦：按仓库键候选集（含跨平台/别名副本）批量取场景，
+    同一 ``scene_id`` 只保留首份副本，否则分页窗口决定了下拉能看见哪些场景。
+    ``q`` 按展示名/名称/描述做不区分大小写的子串过滤；不分页、不截断。
+    """
+    ordered = [str(k or "").strip() for k in (repo_keys or []) if str(k or "").strip()]
+    if not ordered:
+        return []
+    groups = get_scenes_for_repos(ordered, minimal=True)
+    needle = (q or "").strip().lower()
+    seen: dict[str, dict] = {}
+    for repo_key in ordered:
+        for s in groups.get(repo_key) or []:
+            scene_id = str(s.get("id") or "")
+            if not scene_id or scene_id in seen:
+                continue
+            display_name = s.get("display_name") or s.get("name") or scene_id
+            if needle:
+                haystack = " ".join((
+                    str(display_name), str(s.get("name") or ""),
+                    str(s.get("description") or ""),
+                )).lower()
+                if needle not in haystack:
+                    continue
+            seen[scene_id] = {
+                "id": scene_id,
+                "name": display_name,
+                "scene_name": s.get("name") or scene_id,
+            }
+    return sorted(seen.values(), key=lambda o: (o["name"].lower(), o["id"]))
+
+
 def get_pipeline_config(scene_id: str = "default", repo_key: str = "",
                         use_cache: bool = True) -> Optional[dict]:
     """Return pipeline config for a repo-scoped scene: {name, nodes: [...], onboarding}.
@@ -677,6 +819,7 @@ def get_pipeline_config(scene_id: str = "default", repo_key: str = "",
                 "nodes": file_scene.get("nodes", []),
                 "onboarding": file_scene.get("onboarding", "repo-onboarding"),
                 "scene_type": file_scene.get("scene_type", "standard"),
+                "advanced_options": file_scene.get("advanced_options") or {},
                 "scene_id": fallback_source.get("scene_id") or scene_id,
                 "fallback": fallback,
                 "fallback_source": fallback_source,
@@ -697,6 +840,7 @@ def get_pipeline_config(scene_id: str = "default", repo_key: str = "",
         "nodes": scene.get("nodes") or [],
         "onboarding": scene.get("onboarding", "repo-onboarding"),
         "scene_type": scene.get("scene_type", "standard"),
+        "advanced_options": scene.get("advanced_options") or {},
         "scene_id": scene.get("scene_id") or scene_id,
         "fallback": fallback,
         "fallback_source": fallback_source,
@@ -1352,6 +1496,40 @@ def fill_scene_nodes_skill_id(nodes: list, repo_key: str = "", user_id: int = 0,
     return out
 
 
+def _warn_scene_work_branch_missing(scene_id: str, repo_key: str, nodes: list) -> None:
+    """Issue #7005：场景注册期 work_branch 缺失告警。
+
+    含 coding/qa 节点的场景派发 Issue 域任务时依赖场景声明基线（#6419 不变量：
+    绝不静默回退仓库默认分支）；注册期 advanced_options 无 work_branch 会在运行时
+    落到「双缺失 → repo_default」留痕支。注册期只告警不拒绝——存量无基线场景
+    依赖该回落路径，阻断注册会造成不可回滚的破坏；补配置由人工决策。
+    """
+    try:
+        roles = {node_role(n) for n in nodes if isinstance(n, dict)}
+        if not roles & {"coding", "qa"}:
+            return
+        db, lock = _db()
+        with lock:
+            row = db.execute(
+                "SELECT advanced_options FROM devops_pipeline_scene "
+                "WHERE scene_id=? AND repo_key=? LIMIT 1",
+                (scene_id, repo_key),
+            ).fetchone()
+        opts = {}
+        try:
+            opts = json.loads((row[0] if row else "") or "{}")
+        except Exception:
+            opts = {}
+        if not str((opts or {}).get("work_branch") or "").strip():
+            log.warning(
+                f"scene registration: scene '{scene_id}' has coding/qa nodes but no "
+                f"work_branch in advanced_options (repo={repo_key}); Issue-domain "
+                f"tasks will record work_branch_source=repo_default — configure a "
+                f"baseline to keep #6419 invariant")
+    except Exception as exc:
+        log.debug(f"scene registration work_branch check skipped: {exc}")
+
+
 def create_custom_scene(scene_id: str, name: str, description: str,
                         repo_key: str, nodes: list, onboarding: str = "repo-onboarding",
                         display_name: str = "", created_by: str = "", icon: str = "",
@@ -1386,6 +1564,7 @@ def create_custom_scene(scene_id: str, name: str, description: str,
             _try_set_linked_repos(c, existing[0], linked_repos_json)
             db.commit()
             invalidate_scene_cache(scene_id, repo_key)
+            _warn_scene_work_branch_missing(scene_id, repo_key, nodes)
             return existing[0]
         # Insert new record
         c.execute(
@@ -1401,6 +1580,7 @@ def create_custom_scene(scene_id: str, name: str, description: str,
         _try_set_linked_repos(c, new_id, linked_repos_json)
         db.commit()
         invalidate_scene_cache(scene_id, repo_key)
+        _warn_scene_work_branch_missing(scene_id, repo_key, nodes)
         return new_id
 
 

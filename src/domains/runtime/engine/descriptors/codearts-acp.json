@@ -22,7 +22,7 @@
     ],
     "impl": "codearts_acp"
   },
-  "model_config_path": "~/.codeartsdoer/codearts_cli.json",
+  
   "usage_retry": false,
   "device_known": true,
   "capabilities": {

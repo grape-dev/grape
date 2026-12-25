@@ -273,7 +273,8 @@ def test_host_repo_github_success_invalidates_cache(monkeypatch, existing_webhoo
     from src.domains.mgmt.routes import repos as repos_route
     from src.domains.mgmt.user import db as user_db
     from src.domains.mgmt.user import repo_manager
-    from src.api import onboarding, session_store
+    from src.domains.runtime import onboarding
+    from src.api import session_store
 
     monkeypatch.setattr(repos_route, "get_user_github_token_with_refresh",
                         lambda *a, **kw: "gh-token")
@@ -294,8 +295,8 @@ def test_host_repo_github_success_invalidates_cache(monkeypatch, existing_webhoo
                         (lambda *a, **kw: existing_webhook,
                          lambda *a, **kw: 7778,
                          lambda *a, **kw: True))
-    monkeypatch.setattr(repos_route, "ensure_github_hook_consistent",
-                        lambda *a, **kw: {"action": "ok"})
+    monkeypatch.setattr(repo_manager, "ensure_github_hook_consistent",
+                        lambda *a, **kw: {"action": "healthy"})
     monkeypatch.setattr(user_db, "get_webhook_secret", lambda repo_key: "stored-secret")
     monkeypatch.setattr(repos_route, "_try_github_bot_collaborator",
                         lambda *a, **kw: {"bot_collaborator_needed": False})

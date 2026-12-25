@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from src.api.pipeline_status import EVENT_STATUS_MAP, STATUS_CANCELLED, STATUS_RUNNING
+from src.domains.runtime.pipeline_status import EVENT_STATUS_MAP, STATUS_CANCELLED, STATUS_RUNNING
 from src.domains.runtime.engine import service
 from src.kernel.session_manager import db, db_lock
 

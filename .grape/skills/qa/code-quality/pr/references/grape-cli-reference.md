@@ -89,7 +89,7 @@ grape --version      # 确认版本
 
 | Body schema | 使用命令 | 必填 | 可选 |
 |-------------|---------|------|------|
-| `CommentBody` | `pulls comments create` / `issues comments create` | `body` | — |
+| `CommentBody` | `pulls comments create` / `grape git-repo issues comments create` | `body` | — |
 | `IssueUpdateBody` | `git-repo issues update` | — | `assignee`, `body`, `labels`, `milestone_id`, `state` |
 | `A2AHandoffBody` | `a2a handoff` | — | `agent`, `payload` |
 | `CompleteBody` | `tasks complete` | — | `actions`, `artifacts`, `conclusion`, `issue_summary`, `next_step`, `result_text`, `task_id` |
@@ -174,7 +174,7 @@ v0.2.2 移除 `grape api` 通用兜底命令。契约未覆盖的端点无法通
 
 ## 6. 安全与边界
 
-- **token 使用范围**：只用 `$GRAPE_SESSION_TOKEN`（grape CLI 自动读取）。不得从数据库、配置文件、日志、历史中寻找其他 token。
+- **token 使用范围**：凭据只用 grape CLI 三通道（`GRAPE_AUTH_READY` / `$GRAPE_SESSION_TOKEN` / `$GRAPE_AUTH_FILE`，grape 自动读取；scrub 引擎下 token 为空≠未认证）。不得从数据库、配置文件、日志、历史中寻找其他 token。
 - **禁止访问的内部数据路径**：`data/sessions.db`、`user_accounts` 表、`managed_repos` 表、`configs/` 目录（含 `global-bot-token.json` 等）。`data/workspaces/` 项目知识文档除外。
 - **403/401 处理**：命令返回 403 或权限不足时，停止操作并回复「该操作需要管理员/维护者权限，请在 GitCode 仓库设置中手动配置后重试」，不尝试其他 token 或绕行手段。
 - **token 不写入文件**：不将 token 写进日志、脚本、Issue 评论或工具调用以外的地方。

@@ -406,8 +406,10 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 | `title` | string | ✅ | Issue 标题 |
 | `body` | string | ✅ | Issue 正文 |
 | `assignee` | string | 否 | 负责人用户名 |
+| `priority` | int | 否 | 企业空间优先级 ID（正整数）；仅 GitCode 企业空间支持（转发为 `issue_severity`），其它平台显式传值 422 |
+| `issue_type` | string | 否 | 企业空间 Issue 类型名（非空字符串）；仅 GitCode 企业空间支持，其它平台显式传值 422 |
 
-**返回（201）**：创建后的 Issue 对象（同 GET 单个结构）。
+**返回（201）**：创建后的 Issue 对象（同 GET 单个结构）。请求带 `priority`/`issue_type` 时写后回读核验，上游 200 未落地返回 422（附已建 Issue 号）。
 
 ### GET /api/git-repo/{owner}/{repo}/issues/{number}
 
@@ -510,6 +512,10 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 > ```
 > head 分支不存在时 `head_stale_reason=head_branch_missing`（不覆盖 sha）。远端 tip 与记录一致或无法判定时不附加 `stale`（向后兼容，不误标）。远端 tip 优先采用最近一次 push 事件记录（`GRAPE_PR_PUSH_TIP_TTL`，默认 300s），其次 branches / commits 查询。
 >
+> **Issue #7048（未同步标记与回源提示）**：head.sha **未**刷新时（分支缺失、tip 查询异常或无法解析）附加 `not_resynced=true` 与 `resync_hint`（提示核对分支或调用 `pulls refresh`）；成功按远端 tip 重解析时只以 `head_sha_refreshed=true` 表达，不置 `not_resynced`——两个标记互斥，消费方可据 `head_sha_refreshed` 判定「已回源」、据 `not_resynced` 判定「需回源」。
+>
+> **Issue #7255（缓存快照不得冒充远端 tip）**：`head_sha_source` 对可解析路径取二态——`remote_branch_tip`（来自 push 记录或实时 branches/commits 读取，可刷新 `head.sha`）与 `provider_snapshot_stale`（仅取到读侧缓存快照）。缓存快照与记录 `head.sha` 相等也不证明它就是远端 tip（两者可能一起落后分支），本接口仍会先回源实时分支：实时可用则按真实 tip 重解析；实时不可得时**保留记录 `head.sha`、不覆盖**，并附加 `head_sha_source=provider_snapshot_stale`、`head_stale_reason=provider_snapshot_stale`、`recorded_head_sha`、`remote_head_sha`（快照值）与 `not_resynced=true`。此时 `stale.head_stale_reason` 同样为 `provider_snapshot_stale`。若远端 tip 根本无法解析（详情不可取/查询异常），`head_sha_source` 与 `head_stale_reason` 取 `head_tip_unresolved`——既非实时 tip 也无缓存快照，不误标为 `provider_snapshot_stale`。
+>
 > `merge_readiness` 在 head.sha 重解析**之后**计算（不再基于旧快照）。provider 的 `mergeable`/`can_merge_check` 是平台内部字段、本地无法凭空重算：识别到 head 已重建后会重新读取一次 PR 详情，若 provider 已按新 tip 重解析（返回 head.sha == 远端 tip）则采纳其 `mergeable` 等字段并标记 `mergeable_source=provider_refreshed`；仍冻结旧快照时保留原值并标记 `mergeable_source=provider_snapshot_stale`（`stale` 块已显式告警，可改用 `pulls refresh`）。
 
 ### POST /api/git-repo/{owner}/{repo}/pulls/{number}/refresh
@@ -527,6 +533,29 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 `refreshed` **仅在 head.sha 真正被替换为新 tip 时为 true**；仅告警不刷新（如 `head_branch_missing`）时为 false。head 重建时还会用 `compare/{base}...{head}` 重取新 tip 的 `commits` 列表（`commits_refreshed=true`，compare 不可用时为 false/null）。该入口不写远端、不关闭/重开 PR。
 
 **触发条件摘要**：同名 head 分支删除重建、首次推送、force-push（push `after` 非零且 ≠ 记录 sha）→ push 事件记录 tip，后续 `pulls get/files` 自动重解析；若自动路径未覆盖（如 provider 分支查询滞后且无 push 记录），调用 `pulls refresh`。
+
+### POST /api/git-repo/{owner}/{repo}/pulls/{number}/materialize
+
+**Issue #6807**：按被审 PR head.sha 整树物化到可写目录，不依赖任何工位 gitdir 可写，供 QA 复审免手工 `git archive`。
+
+**Query 参数**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|:---:|------|
+| `sha` | string | 否 | PR head sha；空 = 按 `pulls get` 当前 head 解析 |
+| `dir` | string | ✅ | 目标目录（服务端绝对路径，须在工作区/临时目录或 `GRAPE_MATERIALIZE_ROOTS` 内） |
+
+**返回（200）**：
+
+```json
+{"ok": true, "sha": "<requested head>", "dir": "<absolute target>", "files": 123,
+ "bytes": 456789, "content_digest": "<sha256 over path/mode/blob entries>",
+ "skipped": 0, "content_verified": true,
+ "measured_sha": "<git rev-parse HEAD>", "live_head_sha": "<current pulls head>",
+ "head_drift": false, "reason": ""}
+```
+
+每个落盘文件的内容按 git blob 对象 id 校验，必须等于树条目 sha；`content_verified` 表示全部条目都已落盘且无跳过（submodule/commit 条目计入 `skipped`）。未通过内容度量的树不视为成功（409）。`measured_sha` 是 `.git/HEAD` 的 rev-parse 元数据（该 HEAD 由服务端按被审 sha 写入），供消费侧读 ref，不作为完整性证据。`sha` 参数与实时 `pulls get` head 不一致时 `head_drift=true` 并回带 `live_head_sha`。目标目录已存在且非空、非本 sha 的历史物化 → 409（不覆盖）。CLI 形态：`grape git-repo pulls materialize --number <N> --sha <head.sha> --dir <path>`。
 
 ### PATCH /api/git-repo/{owner}/{repo}/pulls/{number}
 
@@ -549,14 +578,49 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 | `merge_method` | string | 否 | 合并方式：`merge` / `squash` / `rebase`；缺省不传（上游默认 merge） |
 | `title` | string | 否 | 自定义合并提交标题，空值不透传 |
 
-**返回（200）**：`{"merged": true, "sha": "..."}`。
+**返回（200）**：`{"merged": true, "sha": "...", "landed_sha": "...", "head_sha_at_merge": "...", "recorded_head_sha": "...", "source_branch_tip_sha": "...", "landed_sha_status": "...", "landed_sha_mismatch": false, "landed_sha_reason": "..."}`。
+
+> **Issue #7171（landed_sha 口径）**：`landed_sha` 是**实际落树/合并的 sha**（等同上游返回的 `sha`），与
+> PR 对象记录的 `head.sha` 分开回传。合入发起时本接口重读源分支 tip 作为落树基准
+> （`source_branch_tip_sha`），`recorded_head_sha` 为 PR 对象记录的 head；两者不一致时
+> `source_snapshot_mismatch=true` 并记录 `source_snapshot_reason=head_snapshot_stale`。
+> 合入后按 `landed_sha` 与合入时刻 head（`head_sha_at_merge`）核对：sha 相同为 `matched`；
+> 提交图能判定 landed 包含 head（或两者提交树相同）为内容一致（`tree_matched`）；
+> landed 是 head 的祖先（落树是更旧快照）为 `mismatch`（`landed_sha_mismatch=true`，写合入
+> 日志并告警）；提交树不同不单独判 `mismatch`（merge/squash/rebase 落树建立在前进的 base
+> 上，tree 天然不同），无法判定为 `unverified`。提交图关系取自 compare：GitHub 用
+> `ahead_by`/`behind_by`/`status`，GitCode 只有 `merge_base_commit`，按其与两个 sha 的等值
+> 派生。合入日志按真实结论落 `alarmed`/`unverified`/`unknown`/`passed`，**未判定不记
+> `passed`**。
+> **`GRAPE_MERGE_LANDED_SHA_MODE=block`** 时，发起快照失配或源分支 tip 不可解析直接 409
+> （`gate.phase=pre_merge_landed_sha`），默认 `alarm` 只告警并继续；post-merge 的 `mismatch`
+> 无法回滚合入，只显式告警与回传。
+> 跨仓（fork）PR 按 `head.repo` 解析源分支 tip，不落到 base 仓同名分支。
+> **下游须以 `landed_sha` 为核对对象：PR 对象的 `head.sha` 不等于已合入内容**，审查、看板、
+> 审计、门禁不能用 `head.sha` 代替已合入内容。
+> 落树 sha 的来源随 provider 而异：合入响应同步返回 `sha`；PR 详情与合入事件仅在 provider
+> 显式给出 `merge_commit_sha`/`squash_commit_sha`（含对象形态）时回填 `landed_sha`。GitCode
+> 的已合并 PR 详情这些字段为空（实测 `merge_commit_sha=null`、`sha=null`），此时详情不追加
+> `landed_sha`、事件按 `unknown`/`unverified` 处理，**不伪造落树 sha**。
+
+**回填受控通道（Issue #7276）**：若调用方为 agent 会话，且目标 PR 的台账 `origin_task` 与本会话一致（同一任务回填 PR），合入会先过受控白名单「三键与」判定——同任务 **且** 变更文件全集（含改名/迁移条目的旧路径）⊆ 文件白名单 **且** `base.ref` ∈ 分支白名单。通过的合入响应在上述结构上追加 `backfill`：
+
+```json
+{"merged": true, "sha": "...",
+ "backfill": {"allowed": true, "whitelist_hit": ["weekly-*", "delivery.json"], "audit_ref": "..."}}
+```
+
+- 白名单来源：环境变量 `GRAPE_BACKFILL_MERGE_WHITELIST`，格式 `分支glob:文件glob,文件glob;另一条规则`（规则间 `;` 或换行分隔，分支/文件各自逗号分隔）。
+- **默认空 = 全部拦截**：未配置或解析不出规则时，同任务回填 PR 仍按原「禁止自审自合」返回 403，且不读取变更文件、不写审计（与既有行为逐字节一致）。
+- 文件模式不含 `/` 时按 basename 匹配（如 `delivery.json` 命中任意目录下的同名文件）；含 `/` 时按完整路径匹配。
+- 放行审计在合入成功后落终态（`pr_merge_backfill_allowed`）；拦截审计在判定 403 前落（`pr_merge_backfill_denied`）。任一键不成立即维持现行 403，QA 结论门禁 / merge readiness / 冲突标记扫描 / 本链绑定均不放宽。
 
 **错误（Issue #558 透传语义）**：上游平台拒绝合并（如 PR 不可自动合并返回 405）时，本接口**透传上游真实状态码与完整错误 message**（如 405/409，`detail.message` 为上游原文，不截断）；仅代理自身异常（超时/连接失败）返回 502。
 
 ### GET/POST /api/git-repo/{owner}/{repo}/pulls/{number}/comments
 
 - **GET**：返回 PR 行内评论数组 `[{"id":1,"body":"LGTM","path":"a.py","line":5,"user":{"username":"x"},"created_at":"..."}]`。Issue #3608：默认 `order=desc`（按时间倒序回读最新一页，`page=1` 即最新窗口）；显式 `order=asc` 保留旧升序透传行为（仅透传显式给定的分页参数）；环境变量 `GRAPE_PR_COMMENTS_ORDER_DEFAULT=asc` 可整体回切默认值（消费方过渡期通道，破坏性变更已登记 breaking_changes 第 4 条）
-- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。Issue #6615：PR 已合并时上游返回 405，本接口回退到关联 Issue 评论端点；无唯一关联 Issue 时返回 **422** + `error_code=pr_comment_no_linked_issue`；PR 详情拉取失败、无法解析关联 Issue 时返回 **422** + `error_code=pr_comment_linked_issue_unresolved`（PR 与 Issue 号段独立，不回退到同号 Issue）。Issue #3608/#6584：上游 2xx 后按 `comment_id` 回读验证，回读不到返回 **502** + `error_code=comment_not_persisted`（含脱敏 upstream 响应摘要供诊断）。
+- **POST**：Body `{body}`（必填）→ 返回（201）评论对象。Issue #6615：PR 已合并时上游返回 405，本接口可回退到关联 Issue 评论端点；Issue #7056 A14：该回退默认开启（`allow_merged_fallback` 默认 true，向后兼容）。默认行为：回退到关联 Issue 评论端点并返回 `degraded=true` / `degraded_reason=pr_merged_405` / `comment_target.used=true`；此时无法解析则返回 **422** + `error_code=pr_comment_no_linked_issue`（无唯一关联 Issue）或 `pr_comment_linked_issue_unresolved`（PR 详情拉取失败）。显式传 `allow_merged_fallback=false` 时改为 fail-closed：一律返回 **422** + `error_code=pr_comment_channel_closed`（body 明确「PR 评论未写入」），用 `linked_issue_status`（`resolved`/`none`/`lookup_failed`）与 `linked_issue_error_code` 区分原因：可解析唯一关联 Issue 时 `resolved` 并附 `linked_issue`（可改投的 Issue 号）；无唯一关联 Issue 时 `none` 且 `linked_issue_error_code=pr_comment_no_linked_issue`；PR 详情拉取失败时 `lookup_failed` 且 `linked_issue_error_code=pr_comment_linked_issue_unresolved`。PR 与 Issue 号段独立，不回退到同号 Issue。Issue #3608/#6584：上游 2xx 后按 `comment_id` 回读验证，回读不到返回 **502** + `error_code=comment_not_persisted`（含脱敏 upstream 响应摘要供诊断）。
 - **PUT /pulls/{number}/comments/{discussion_id}**：标记 resolved → 更新后的评论对象。
 
 ### GET /api/git-repo/{owner}/{repo}/pulls/{number}/files
@@ -571,7 +635,7 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 >
 > **Issue #750（单次解析保证）**：`.patch.diff` **恒为裸 diff 文本字符串**（非 JSON 字符串）。平台侧的双重 JSON 编码（patch 字段本身为 `"{\"diff\":\"...\"}"` 字符串）已在代理层 `list_pull_files` 出参归一化中内层解码；裸 diff 字符串按 `{"diff": <raw>}` 包裹。下游**单次** `json.loads(输出)[i]["patch"]["diff"]` 即可直接取到 diff 文本，无需二次解析。
 >
-> **Issue #5204（head 失配时的显式告警）**：head 分支 tip 与记录 `head.sha` 失配时，本接口不再静默返回旧 diff：优先按 `compare/{base}...{head}` 重新取新 diff；compare 不可用时保留 provider 结果。**响应 body 恒为 Issue #6022 的 `{files, _pagination}` 信封（契约不变）**，失配与刷新状态通过响应头并列携带：`X-PR-Head-Stale: true`、`X-PR-Head-Stale-Reason: head_sha_mismatch|head_branch_missing`、`X-PR-Recorded-Head-Sha`、`X-PR-Remote-Head-Sha`、`X-PR-Diff-Refreshed: true|false`。head 一致或无法判定时不带这些头。
+> **Issue #5204（head 失配时的显式告警）**：head 分支 tip 与记录 `head.sha` 失配时，本接口不再静默返回旧 diff：优先按 `compare/{base}...{head}` 重新取新 diff；compare 不可用时保留 provider 结果。**响应 body 恒为 Issue #6022 的 `{files, _pagination}` 信封（契约不变）**，失配与刷新状态通过响应头并列携带：`X-PR-Head-Stale: true`、`X-PR-Head-Stale-Reason: head_sha_mismatch|head_branch_missing|provider_snapshot_stale`、`X-PR-Recorded-Head-Sha`、`X-PR-Remote-Head-Sha`、`X-PR-Diff-Refreshed: true|false`。head 一致或无法判定时不带这些头。`provider_snapshot_stale` 表示只取到缓存快照（Issue #7255），不重取 diff。
 
 ---
 

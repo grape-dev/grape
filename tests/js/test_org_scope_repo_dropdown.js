@@ -10,8 +10,8 @@
  *      前端此前照单全收。
  *
  * 约定：
- *   - current_org_id 是唯一组织上下文：优先跟随当前仓库 org_id，其次沿用已选组织，
- *     最后回落到个人组织；
+ *   - current_org_id 是唯一组织上下文：已选组织优先，缺失时回落个人组织；
+ *     仓库归属只在选仓/深链入口反向对齐组织，不被 _ensureOrgContext 隐式改写；
  *   - 仓库下拉只展示当前组织作用域内的仓库：个人空间不混入团队组织仓库，
  *     团队组织只展示本组织仓库；
  *   - 切仓 / 切组织 / 深链落仓后，顶栏组织名必须同步重绘。
@@ -76,9 +76,11 @@ check('仓库下拉按组织作用域过滤', function () {
   const scoped = funcBody('_scopedRepoList');
   assert.ok(/_repoInOrgScope\(r, ctx\)/.test(scoped), '_scopedRepoList 应复用 _repoInOrgScope');
   const scope = funcBody('_repoInOrgScope');
-  // 个人：全部托管仓库（含被团队组织关联的普通仓库），只排除组织自动仓库
-  assert.ok(/if \(ctx\.isPersonal\) \{[\s\S]*return !isOrgRepo;/.test(scope),
-    '个人组织：托管仓库全部可见，仅排除组织自动仓库（组织项目）');
+  // 个人：只保留个人仓库——组织自动仓库与被团队组织关联的普通仓库都不出现
+  assert.ok(/if \(ctx\.isPersonal\) \{[\s\S]*if \(isOrgRepo\) return false;/.test(scope),
+    '个人组织：排除组织自动仓库（组织项目）');
+  assert.ok(/return !!\(owner && owner\.is_personal\);/.test(scope),
+    '个人组织：只保留个人仓库，归属团队组织的仓库不可选（跨组织选仓根因）');
   assert.ok(/return oid === String\(ctx\.id\);/.test(scope),
     '团队组织：只保留该组织仓库');
 });
@@ -93,7 +95,7 @@ check('切组织时按目标组织挑仓库', function () {
     '团队组织只从本组织仓库里找组织仓库');
   const personal = body.slice(body.indexOf('function _loadOrgReposForSwitch'));
   assert.ok(/_switchCtx = \{ id: String\(orgId\), isPersonal: !!_isPersonal \}/.test(personal),
-    '个人组织：排除组织自动仓库，但保留被团队组织关联的普通仓库');
+    '个人组织：经作用域过滤只从个人仓库里选，不选团队组织的仓库');
 });
 
 check('切仓 / 深链落仓后顶栏组织名同步重绘', function () {

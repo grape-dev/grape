@@ -33,16 +33,16 @@ def _patch_autopilot_deps(monkeypatch, tmp_path, mode, *, bot="grape_bot",
     monkeypatch.setattr("src.domains.runtime.engine.engine_select.pick_engine", lambda *a, **k: 1)
     monkeypatch.setattr("src.domains.runtime.engine.engine_select.engine_name", lambda _id: "engine-1")
     monkeypatch.setattr("src.domains.runtime.engine.instances.runtime_instance_name", lambda _id: "inst-1")
-    monkeypatch.setattr("src.api.event_pipeline.get_agent_workdir",
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.get_agent_workdir",
                         lambda *a, **k: str(tmp_path))
-    monkeypatch.setattr("src.api.event_pipeline.get_agent_display_name",
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.get_agent_display_name",
                         lambda _at: display_name)
     if bot is not None:
-        monkeypatch.setattr("src.api.event_pipeline._resolve_bot_username_info",
+        monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._resolve_bot_username_info",
                             lambda _rk: (bot, "global"))
-    monkeypatch.setattr("src.api.event_pipeline._validate_bot_username",
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._validate_bot_username",
                         lambda _rk, _u: (True, "ok"))
-    monkeypatch.setattr("src.api.event_pipeline._materialize_direct_workdir",
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._materialize_direct_workdir",
                         lambda *a, **k: "prompt")
     monkeypatch.setattr("src.kernel.prompt_builder.resolve_task_server_env",
                         lambda *a, **k: {})

@@ -37,7 +37,7 @@ def setup_module():
     _uid = create_grape_account(_uname, "", "test123") or get_grape_account_by_username(_uname)
     if not _uid:
         raise RuntimeError(f"create_grape_account({_uname}) failed")
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     _token = create_access_token(_uid["id"], _uid["username"], get_token_version(_uid["id"]))
     _headers = {"Authorization": f"Bearer {_token}"}

@@ -14,7 +14,7 @@ SEQ_156446 = (
 
 
 def _classify(text: str) -> str:
-    from src.api.qa_gate import classify_qa_conclusion
+    from src.domains.runtime.qa_gate import classify_qa_conclusion
     return classify_qa_conclusion("completed", text)
 
 
@@ -42,7 +42,7 @@ def test_zero_required_is_pass(text):
 
 def test_identifier_digits_not_counted_as_leading_qty():
     """#编号 内的数字不计入项数，只按关键词后的真实数量计数。"""
-    from src.api.qa_gate import _qa_unresolved_items
+    from src.domains.runtime.qa_gate import _qa_unresolved_items
     assert _qa_unresolved_items("PR #2815 Required 2") == 2
     assert _qa_unresolved_items("Issue #618 Required 1 项") == 1
     # 中文前导计数仍需识别
@@ -73,7 +73,7 @@ def test_unparseable_required_count_stays_fail():
 
 def test_gate_reason_keeps_original_conclusion(monkeypatch):
     """qa_gate_check 判 fail 时 reason 保留原始结论摘录。"""
-    from src.api import qa_gate
+    from src.domains.runtime import qa_gate
 
     monkeypatch.setattr(qa_gate, "pipeline_has_qa_node", lambda *a, **k: True)
     monkeypatch.setattr(qa_gate, "latest_qa_event", lambda *a, **k: {

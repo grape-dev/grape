@@ -70,7 +70,7 @@ def _post(body):
         patch("src.domains.runtime.routes.webhook._a2a_repo_fallback_check",
               return_value="ok"),
         patch("src.domains.runtime.routes.webhook._a2a_register_repo"),
-        patch("src.api.pipeline_config.get_pipeline_config",
+        patch("src.domains.mgmt.pipeline_config.get_pipeline_config",
               return_value={"display_name": "Default",
                             "nodes": [{"id": "coding", "tag": "coding",
                                        "skill": "flywheel-review"}]}),
@@ -137,7 +137,7 @@ def test_cross_pipeline_handoff_carries_context_named_skill():
     patches = [
         patch("src.domains.runtime.engine.a2a_skill_selection.select_target_skill",
               return_value=target),
-        patch("src.api.pipeline_config.get_pipeline_config",
+        patch("src.domains.mgmt.pipeline_config.get_pipeline_config",
               return_value={"display_name": "Vod",
                             "nodes": [{"id": "vod", "tag": "vod",
                                        "skill": "flywheel-review"}]}),
@@ -152,7 +152,7 @@ def test_cross_pipeline_handoff_carries_context_named_skill():
         patch.object(webhook, "_refresh_issue_scene_after_handoff",
                      return_value="target-scene"),
         patch("src.api.session_store._sync_issue_fields"),
-        patch("src.api.event_store.append_event", return_value=1),
+        patch("src.domains.runtime.event_store.append_event", return_value=1),
         patch.object(webhook, "_dispatch_handoff_a2a", side_effect=_fake_handoff),
     ]
     for _p in patches:
@@ -175,7 +175,7 @@ def test_cross_pipeline_handoff_carries_context_named_skill():
 
 
 def test_resolve_continuation_target_uses_context_named_skill():
-    from src.api import a2a_dispatch
+    from src.domains.runtime import a2a_dispatch
 
     target = {"skill_name": "flywheel-gate", "skill_id": 77,
               "skill_path": "flywheel-gate", "origin": "context_named",
@@ -187,7 +187,7 @@ def test_resolve_continuation_target_uses_context_named_skill():
               return_value={"owner_agent": "coding", "stage": "coding"}),
         patch("src.api.session_store.get_issue_scene",
               return_value=("default", 0)),
-        patch("src.api.pipeline_config.get_node_by_tag",
+        patch("src.domains.mgmt.pipeline_config.get_node_by_tag",
               return_value={"id": "coding", "skill": "flywheel-review"}),
     ]
     for _p in patches:

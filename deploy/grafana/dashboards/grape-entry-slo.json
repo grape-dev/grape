@@ -219,7 +219,7 @@
     },
     "overrides": []
    },
-   "description": "已排除 /faro/collect 与 /api/faro/collect 的 503（RUM 反代未配置时的 feature-off 状态，单独面板可见）"
+   "description": "已排除 /faro/collect 与 /api/faro/collect（未启用 RUM 时回 204，历史 503 单独面板可见）"
   },
   {
    "id": 28,
@@ -978,7 +978,7 @@
   {
    "id": 42,
    "type": "stat",
-   "title": "RUM 反代 503（feature-off）",
+   "title": "RUM 反代 503（未启用 RUM 时应为 0）",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1038,7 +1038,7 @@
     },
     "overrides": []
    },
-   "description": "GRAPE_FARO_UPSTREAM 未配置时 /faro/collect 与 /api/faro/collect 均固定 503（代码里的 feature-off 分支），不是故障；>0 说明前端在持续上报但数据被丢掉"
+   "description": "未配 GRAPE_FARO_UPSTREAM 时 /faro/collect 与 /api/faro/collect 回 204 + X-Grape-Faro: disabled，不再产生 503；本面板恒为 0 即正常，>0 说明端点又回到了 5xx"
   },
   {
    "id": 43,
@@ -1140,7 +1140,7 @@
    },
    "options": {
     "mode": "markdown",
-    "content": "**这张看板回答一个问题：用户从入口看到的东西到底好不好。**\n\n- 进程全绿但这里 5xx 高 → 问题在网关/入口层或某个已被摘流的接口，不在业务代码。\n- 「5xx 比例」已排除 `/faro/collect` 与 `/api/faro/collect` 双前缀：该路由在 `GRAPE_FARO_UPSTREAM` 未配置时固定返回 503，是 feature-off 而非故障，单独用「RUM 反代 503」面板跟踪。归因表里仍能看到它，那是刻意保留的原始口径。\n- 「未匹配路由占比」当前约 8%，拆状态码看：绝大多数是静态资源的 200/304，真 404 极低。占比突然升高且伴随 404 上升，才是新增接口没进路由标签。\n- 「RUM 反代 503」覆盖 `/faro/collect` 与 `/api/faro/collect` 双前缀（新旧前端产物），为 0 表示 Faro 反代已配置并工作；持续 >0 说明 GRAPE_FARO_UPSTREAM 没配上，浏览器 RUM 数据在丢。\n- 「错误预算剩余」按 7 天窗口滚动；负数 = 已经透支 SLO，优先处理不是加面板。",
+    "content": "**这张看板回答一个问题：用户从入口看到的东西到底好不好。**\n\n- 进程全绿但这里 5xx 高 → 问题在网关/入口层或某个已被摘流的接口，不在业务代码。\n- 「5xx 比例」已排除 `/faro/collect` 与 `/api/faro/collect` 双前缀：该路由未启用 RUM 时回 204 + `X-Grape-Faro: disabled`（feature-off 而非故障）。归因表里仍能看到它，那是刻意保留的原始口径。\n- 「未匹配路由占比」当前约 8%，拆状态码看：绝大多数是静态资源的 200/304，真 404 极低。占比突然升高且伴随 404 上升，才是新增接口没进路由标签。\n- 「RUM 反代 503」覆盖 `/faro/collect` 与 `/api/faro/collect` 双前缀（新旧前端产物），为 0 是正常状态（未启用 RUM 时也回 204）；持续 >0 说明端点又回到了 5xx。\n- 「错误预算剩余」按 7 天窗口滚动；负数 = 已经透支 SLO，优先处理不是加面板。",
     "code": {
      "language": "plaintext",
      "showLineNumbers": false,

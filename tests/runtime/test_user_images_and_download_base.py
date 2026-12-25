@@ -71,7 +71,7 @@ def test_d17_builtin_card_fields_present():
 
 def test_d17_issues_center_collect_threads_provider(gitee_card):
     """_collect_issue_user_images 按 repo_key 前缀取 provider（gitee 卡基址生效）。"""
-    from src.api.issues_center import _collect_issue_user_images
+    from src.domains.runtime.issues_center import _collect_issue_user_images
     # 无 token 路径：仅验证提取阶段按 gitee 基址命中（下载降级不外抛）
     out = _collect_issue_user_images("o", "r", 1,
                                      ["看图 https://attachments.example.org/uimg/1.png"],

@@ -291,6 +291,11 @@ def get_current_user_or_api_key(request: Request) -> dict:
         info = verify_api_token(token)
         if not info:
             raise HTTPException(status_code=401, detail={"code": 401, "error_code": "API_KEY_INVALID", "message": "Invalid or revoked API Key"})
+        if info.get("error") == "API_KEY_EXPIRED":
+            raise HTTPException(status_code=401, detail={
+                "code": 401, "error_code": "API_KEY_EXPIRED",
+                "message": "API Key has expired; create a new one",
+            })
         uid = info["user_id"]
         # SEC-3: API Key 路径也需校验用户 status
         db_ver, status, _ = get_user_status_cached(uid)
@@ -350,13 +355,19 @@ def require_admin(request: Request = None, authorization: str = Header(None)) ->
     token_ver = int(payload.get("ver", 0))
     if not uid:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "USER_NOT_FOUND", "message": "User not found"})
-    from src.domains.mgmt.admin.db import get_admin_token_version
-    db_ver = get_admin_token_version(uid)
-    if token_ver != db_ver:
+    from src.domains.mgmt.admin.db import get_admin_auth_state
+    try:
+        _astate = get_admin_auth_state(uid)
+    except Exception:
+        raise HTTPException(status_code=503, detail={"code": 503, "error_code": "ADMIN_AUTH_UNAVAILABLE", "message": "Admin auth backend unavailable"})
+    if not _astate:
+        raise HTTPException(status_code=401, detail={"code": 401, "error_code": "USER_NOT_FOUND", "message": "Admin not found"})
+    if token_ver != int(_astate.get("token_version") or 0):
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "SESSION_REVOKED", "message": "Session revoked"})
+    username = _astate.get("username") or username
     # Issue #4224：受限作用域闸门——放在版本校验之后（失效版本先 401，不暴露作用域语义）。
     # claim 缺省 = 全权（旧 token / 已改密环境零回归）；受限态仅豁免名单内路由。
-    from src.api.jwt_utils import is_restricted_admin_scope
+    from src.kernel.auth_sdk.jwt_utils import is_restricted_admin_scope
     scope = payload.get("scope", "")
     if is_restricted_admin_scope(scope) and not _admin_scope_exempt(request):
         raise _pwd_change_required_403()
@@ -419,14 +430,51 @@ def require_no_session_token(user: dict = Depends(get_current_user_or_api_key)) 
     session_token（tk_）与 takeover（tko_）都没有 user_scope → 403；API Key / JWT / internal 放行。
     保留函数名是为了不动 30+ 处既有 import 与路由签名。
     """
-    from src.api.auth_caps import USER_SCOPE, USER_SCOPE_MESSAGE, has_capability
+    from src.api.auth_caps import (USER_SCOPE, USER_SCOPE_MESSAGE,
+                                   capability_required_detail, has_capability)
     if not has_capability(user, USER_SCOPE):
-        raise HTTPException(status_code=403, detail={"code": 403,
-                                                     "error_code": "CAPABILITY_REQUIRED",
-                                                     "capability": USER_SCOPE,
-                                                     "auth_type": str(user.get("auth_type") or ""),
-                                                     "message": USER_SCOPE_MESSAGE})
+        raise HTTPException(status_code=403, detail=capability_required_detail(
+            USER_SCOPE, user, USER_SCOPE_MESSAGE))
     return user
+
+
+def require_knowledge_entry_writer(user: dict = Depends(get_current_user_or_api_key)) -> dict:
+    """知识条目写入鉴权（Issue #5974）：用户通道或任务会话的动作级 scope。
+
+    - 用户（JWT / grape_ API Key / internal）：沿用 `user_scope`（仓库成员校验仍在端点内）；
+    - 任务会话（tk_）：只认动作级 `knowledge:write`，端点再校验本任务 repo/scene 绑定；
+    - 接管会话（tko_）与未知类型：两者都没有，fail-closed。
+    """
+    from src.api.auth_caps import (KNOWLEDGE_WRITE, USER_SCOPE,
+                                   capability_required_detail, has_capability,
+                                   has_scope)
+
+    # knowledge:write 只对 worker 会话（tk_）生效，与端点内 `is_worker_session` 的身份
+    # 分支同一判据：否则未来给 tko_ 登记该 scope 时，端点会把接管会话误走用户成员分支。
+    if has_capability(user, USER_SCOPE) or (
+            is_worker_session(user) and has_scope(user, KNOWLEDGE_WRITE)):
+        return user
+    raise HTTPException(status_code=403, detail=capability_required_detail(
+        KNOWLEDGE_WRITE, user,
+        "需要 user_scope（用户凭据）或 knowledge:write（绑定本任务仓库的会话凭据）"))
+
+
+def require_runtime_read(user: dict = Depends(get_current_user_or_api_key)) -> dict:
+    """运行域任务/健康只读端点鉴权：user_scope 身份 + worker 会话（tk_）。
+
+    Issue #6770：定时巡检在 worker 会话下需要任务粒度视图。session_token（tk_）
+    原本被 user_scope 闸门拒绝 → 整链 403。这里放行 worker 会话，路由侧再用
+    `ensure_session_runtime_read` 把其视图收窄到**会话自身任务所在的 runtime**；
+    API Key / JWT / internal 保持账户级可见性不变；接管会话（tko_）既无 user_scope
+    也无 agent_self，仍拒绝。
+    """
+    from src.api.auth_caps import (USER_SCOPE, USER_SCOPE_MESSAGE,
+                                   capability_required_detail, has_capability,
+                                   is_worker_session)
+    if is_worker_session(user) or has_capability(user, USER_SCOPE):
+        return user
+    raise HTTPException(status_code=403, detail=capability_required_detail(
+        USER_SCOPE, user, USER_SCOPE_MESSAGE))
 
 
 def require_no_session_token_or_admin(
@@ -466,7 +514,7 @@ def _resolve_user_or_platform_admin(request: Request, authorization: str = Heade
     if authorization and authorization.startswith("Bearer "):
         token = authorization.replace("Bearer ", "").strip()
         try:
-            from src.api.jwt_utils import verify_access_token
+            from src.kernel.auth_sdk.jwt_utils import verify_access_token
             payload = verify_access_token(token)
         except Exception:
             payload = None
@@ -482,7 +530,7 @@ def _resolve_user_or_platform_admin(request: Request, authorization: str = Heade
                 # 否则「/api/admin/* 被 403」只挡住了一条身份链，settings/runtimes 等
                 # require_*_or_admin 写端点仍会把同一 token 按平台管理员放行。
                 # 与 require_admin 共用同一判据与 403 文案，两条链同口径。
-                from src.api.jwt_utils import is_restricted_admin_scope
+                from src.kernel.auth_sdk.jwt_utils import is_restricted_admin_scope
                 if (is_restricted_admin_scope(payload.get("scope", ""))
                         and not _admin_scope_exempt(request)):
                     raise _pwd_change_required_403()
@@ -873,19 +921,94 @@ def require_devops_token(user: dict = Depends(get_current_user)) -> dict:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "DevOps Bot Token not configured, please configure it in GitCode Repo page"})
     return user
 
-def check_repo_access(user: dict, repo_key: str) -> None:
-    """校验当前用户是否有权访问指定仓库（managed_repos 中存在该仓库）。
+#: API Key 读仓库归属未命中时的稳定错误码（客户端可据此区分能力缺失/未托管）。
+_API_KEY_REPO_DENIED_CODE = "API_KEY_REPO_NOT_MANAGED"
+
+
+def _api_key_repo_denied() -> HTTPException:
+    return HTTPException(status_code=403, detail={
+        "code": 403,
+        "error_code": _API_KEY_REPO_DENIED_CODE,
+        "message": "API Key 无权访问该仓库：仓库不在 Key 所有者的托管仓库清单内",
+    })
+
+
+def _api_key_must_own_repo(user: dict, repo_key: str) -> None:
+    """API Key 读闸门：仓库必须命中 Key 所有者的 `managed_repos`。
+
+    用户级 API Key（`grape_` / `ak_`）没有 repo 作用域，签发主体只是「谁」而不是
+    「能读哪个仓」；归属必须回到 `managed_repos`（与 JWT 通道同一张表、同一候选集
+    口径：大小写不敏感 + 平台前缀派生）。查不到归属/查询异常一律 fail-closed，返回
+    稳定 `API_KEY_REPO_NOT_MANAGED`，不按 `GRAPE_AUTHZ_MODE` 档位放行。
+    """
+    uid = str(user.get("id") or "")
+    if not uid or not repo_key:
+        raise _api_key_repo_denied()
+    from src.kernel.repo_key import to_repo_key, repo_key_candidates, repo_key_casefold
+    rk = to_repo_key(repo_key)
+    candidates = {repo_key_casefold(c) for c in repo_key_candidates(rk)}
+    try:
+        repos = user_db.get_managed_repos(uid) or []
+    except Exception as exc:  # noqa: BLE001 —— 归属查询失败必须 fail-closed（不得放行）
+        log.warning(f"[AUTHZ] api key managed_repos lookup failed user={uid}: {exc}")
+        raise _api_key_repo_denied() from exc
+    for r in repos:
+        if repo_key_casefold(str((r or {}).get("repo_key") or "")) in candidates:
+            return
+    raise _api_key_repo_denied()
+
+
+def check_repo_access(user: dict, repo_key: str) -> dict | None:
+    """校验当前用户是否有权**读**指定仓库。
     
     用于 dashboard/events/pipeline/agents 等按 repo_key 查询的接口，防止用户访问他人仓库的数据。
-    session_token / api_key 认证方式跳过校验（已由 token 作用域限定）——**该通道不产生
-    `code=unhosted`**：tk_ 的 403 语义由作用域校验（`scope_mismatch` 等）独占，托管判定
-    只作用于 JWT / API-key 用户通道，避免同一次请求出现两个来源的 403 错误码。
+    通道口径（P1-4 2026-12-19，2026-12-23 修正 off/shadow fail-open）：
+    - worker 会话（tk_，AGENT_SELF）按 token 作用域豁免；`session_token` 同理；
+    - 用户级 API Key（`grape_` / `ak_`）**没有 repo 作用域**：读权限先由 Key 所有者的
+      `managed_repos` 归属决定，off/shadow 模式同样不豁免（归属未命中 → 403 稳定
+      `error_code=API_KEY_REPO_NOT_MANAGED`）；能力绑定只在归属命中后再做一次 PDP 判定；
+    - 登录用户（JWT）/接管 token（tko_）：`managed_repos` 命中 ∪ 所属组织成员读可见。
+    只有 JWT 通道产生 `code=unhosted`：tk_ 的 403 语义由作用域校验（`scope_mismatch`
+    等）独占，避免同一次请求出现两个来源的 403 错误码。
     同时检查 gitcode: 和 github: 前缀——前端 URL 不含平台前缀，to_repo_key 默认加 gitcode:，
     但用户可能通过 GitHub OAuth 登录，仓库实际是 github: 前缀。
+
+    Issue #6981（ORG-02）：读可见 = `user_repos` 命中 ∪ 本人所属组织下的托管仓。组织成员
+    无 VCS 协作关系也能读本组织仓库；写权限不由此推导，写端点走 `check_repo_write_access`。
     """
     auth_type = user.get("auth_type", "jwt")
-    if is_worker_or_api_key(user):
+    # [P1-4 2026-12-19] 只有真正的 worker 会话（tk_，AGENT_SELF 能力）才按作用域
+    # 豁免；`grape_` 用户级 API Key 没有 repo 作用域，必须走 managed_repos 归属校验，
+    # 否则任意 API Key 可读写他人仓库数据。
+    if is_worker_session(user):
+        return  # tk_ 作用域已限定
+    if auth_type == "session_token":
         return  # 作用域已限定
+    if auth_type == "api_key":
+        from src.api import authz_pep
+        from src.api.authz_context import current_capability
+        from src.api.authz_pep_guard import guard_repo
+        from src.kernel.repo_key import split_owner_repo, to_repo_key
+        # [P1-4 fix 2026-12-23] 缺能力绑定不得 fail-open：API Key 的读权威来自
+        # 「Key 所有者托管了该仓」，不是「Key 没被绑定所以放行」。off/shadow 同样
+        # 走归属校验，未命中 → 403（稳定 error_code），与能力档位无关。
+        _api_key_must_own_repo(user, repo_key)
+        capability = str(current_capability.get() or "").strip()
+        if not capability:
+            if authz_pep.mode() == "enforce":
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "PERMISSION_DENIED",
+                    "message": "API Key 需要显式能力绑定才能访问仓库"})
+            log.warning("[AUTHZ] shadow api key capability missing; allow (observe only)")
+            if authz_pep.mode() == "shadow":
+                try:
+                    _repo_capability_grants(user, "", to_repo_key(repo_key))
+                except Exception as exc:  # noqa: BLE001 —— shadow 观察失败不得影响请求
+                    log.warning(f"[AUTHZ] shadow api key capability observe failed: {exc}")
+            return
+        owner, repo = split_owner_repo(repo_key)
+        guard_repo(user, capability, owner, repo)
+        return
     # ADR-2 注：takeover（tko_）**故意不在此列** → 走下面的真实 repo 校验。
     # 它带真实 user_id，managed_repos 可查；这样"接管 token 只能碰自己的仓库"由归属校验兜底，
     # 不需要额外的 admin 豁免（见设计文档 §5.6 / §13-4）。
@@ -900,7 +1023,10 @@ def check_repo_access(user: dict, repo_key: str) -> None:
     repos = user_db.get_managed_repos(uid)
     for r in repos:
         if repo_key_casefold(r["repo_key"]) in candidates:
-            return  # 用户有权访问
+            return r
+    # Issue #6981：组织成员读本组织托管仓（不看 user_repos），与上一步同一候选集口径。
+    if _mgmt_pub.repo_readable_by_membership(uid, rk):
+        return None
     # Issue #4246：区分「仓库未托管」与「已托管但无权访问」——前者统一 code=unhosted
     # （dashboard / pipeline 与 project-info / settings 同一错误体），后者保持通用 403。
     from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
@@ -908,39 +1034,324 @@ def check_repo_access(user: dict, repo_key: str) -> None:
         raise UnhostedRepoError(repo_key=repo_key)
     raise HTTPException(status_code=403, detail={"code": 403, "message": "No permission to access this repository"})
 
+
+
+# 读守卫影子观察缓存：仅用于 shadow 模式去重，不影响任何判定结果。
+# <undecided: 需要影子模式请求重复率与 PDP 延迟测量>；
+# 未显式配置去重窗口/容量时不启用缓存（每次观察，不保留去重状态）。
+_READ_SHADOW_TTL_S: float | None = None
+# <undecided: 需要影子缓存命中率与内存上限测量>。
+_READ_SHADOW_CACHE_MAX: int | None = None
+_READ_SHADOW_CACHE: dict[tuple[str, str, str], tuple[float, dict]] = {}
+_READ_SHADOW_LOCK = threading.Lock()
+
+
+def _observe_read_shadow(user: dict, capability: str, repo_key: str, source: str) -> None:
+    """关系/成员命中时记录“如按 authz 判定会怎样”，只观察不拦截。"""
+    from src.api import authz_pep
+    from src.api.authz_pep_guard import resolve_repo_scope, subject_for
+
+    if authz_pep.mode_for(capability) != "shadow":
+        return
+    subject, actor, credential = subject_for(user)
+    cache_key = (subject, capability, str(repo_key or "").lower())
+    ttl = _READ_SHADOW_TTL_S
+    max_items = _READ_SHADOW_CACHE_MAX
+    cache_enabled = (
+        ttl is not None and ttl > 0 and max_items is not None and max_items > 0
+    )
+    now = time.time()
+    if cache_enabled:
+        with _READ_SHADOW_LOCK:
+            cached = _READ_SHADOW_CACHE.get(cache_key)
+            if cached and cached[0] > now:
+                return
+    scope = resolve_repo_scope(repo_key)
+    if not scope:
+        log.warning(f"[AUTHZ_READ] shadow scope unresolved cap={capability} repo={repo_key} source={source}")
+        return
+    try:
+        res = authz_pep.check(
+            subject=subject, capability=capability, scope=scope,
+            actor=actor, credential=credential,
+        )
+    except Exception as exc:  # noqa: BLE001 —— 影子观察失败不得影响请求
+        log.warning(f"[AUTHZ_READ] shadow observe failed cap={capability} repo={repo_key}: {exc}")
+        return
+    if cache_enabled and ttl is not None and max_items is not None:
+        with _READ_SHADOW_LOCK:
+            if len(_READ_SHADOW_CACHE) >= max_items:
+                _READ_SHADOW_CACHE.clear()
+            _READ_SHADOW_CACHE[cache_key] = (now + ttl, res)
+    if not res.get("allow"):
+        log.warning(
+            f"[AUTHZ_READ] shadow would-deny subject={subject} cap={capability} "
+            f"scope={scope} source={source} reason={res.get('reason')}"
+        )
+
+
+def guard_repo_read(user: dict, capability: str, repo_key: str) -> None:
+    """仓库读统一守卫：关系 ∪ 组织成员 ∪ authz 绑定，影子期记录但不破坏现状。
+
+    顺序：
+    1. session_token / takeover：直接放行，仓库作用域由业务层
+       session_repo_scope / 读端点现有同仓校验负责（tko_ 与 session_token 同等处理，
+       auth 层不拦截）；
+    2. api_key：只走 authz 能力，不继承 user_repos / 成员关系；
+    3. user_repos 关系命中 → 放行（shadow 下额外观察 PDP 结论）；
+    4. 所属组织成员且本组织托管仓 → 放行（同上观察）；
+    5. 关系/成员未命中：已托管才解析 scope 走 authz；未托管报 unhosted；scope 解析失败 fail-closed。
+    """
+    from src.api import authz_pep
+    from src.api.authz_context import current_capability
+    from src.api.auth_caps import API_KEY, SESSION_TOKEN, TAKEOVER, auth_type_of
+    from src.api.authz_pep_guard import resolve_repo_scope, subject_for, _unresolved_scope_error
+    from src.kernel.repo_key import to_repo_key
+
+    auth = auth_type_of(user)
+    cap = str(capability or current_capability.get() or "").strip()
+    rk = to_repo_key(repo_key)
+
+    if auth in (SESSION_TOKEN, TAKEOVER):
+        # 会话/接管 token 的仓库作用域属于业务层：tk_ 由 session_repo_scope 负责
+        # 「会话仓 ∪ 场景关联仓」及历史空绑定兼容；tko_ 由读端点绑定仓校验负责。
+        return
+
+    if auth == API_KEY:
+        if not cap:
+            if authz_pep.mode() == "enforce":
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "API_KEY_CAPABILITY_REQUIRED",
+                    "message": "API Key 需要显式能力绑定才能访问仓库",
+                })
+            log.warning("[AUTHZ] shadow api key capability missing; allow (observe only)")
+            return
+        scope = resolve_repo_scope(rk)
+        if not scope:
+            if authz_pep.mode() == "off":
+                return
+            raise _unresolved_scope_error(cap)
+        # API Key 只走 authz，不继承关系/成员；沿用 authorize 的 off/shadow/enforce 档位。
+        subject, actor, credential = subject_for(user)
+        try:
+            allow, res = authz_pep.authorize(
+                subject=subject, capability=cap, scope=scope,
+                actor=actor, credential=credential,
+            )
+        except authz_pep.AuthzUnavailable as exc:
+            raise HTTPException(status_code=503, detail={
+                "code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+                "message": str(exc)[:200], "capability": cap, "scope": scope,
+            }) from exc
+        if not allow:
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "PERMISSION_DENIED",
+                "reason": res.get("reason") or "DENY",
+                "capability": cap, "scope": scope,
+            })
+        return
+
+    uid = str(user.get("id") or "")
+    if not uid or not repo_key:
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "No permission to access this repository",
+        })
+
+    if _mgmt_pub.has_user_repo_relation(uid, rk):
+        _observe_read_shadow(user, cap, rk, "user_repos")
+        return
+    if _mgmt_pub.repo_readable_by_membership(uid, rk):
+        _observe_read_shadow(user, cap, rk, "org_member")
+        return
+
+    from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
+    if not is_repo_hosted(rk):
+        raise UnhostedRepoError(repo_key=repo_key)
+    scope = resolve_repo_scope(rk)
+    if not scope:
+        raise _unresolved_scope_error(cap)
+    m = authz_pep.mode_for(cap)
+    if m == "off":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "No permission to access this repository",
+        })
+    subject, actor, credential = subject_for(user)
+    try:
+        res = authz_pep.check(
+            subject=subject, capability=cap, scope=scope,
+            actor=actor, credential=credential,
+        )
+    except authz_pep.AuthzUnavailable as exc:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+            "message": str(exc)[:200], "capability": cap, "scope": scope,
+        }) from exc
+    if not res.get("allow"):
+        if m == "shadow":
+            log.warning(
+                f"[AUTHZ_READ] shadow deny subject={subject} cap={cap} "
+                f"scope={scope} reason={res.get('reason')}"
+            )
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "reason": res.get("reason") or "DENY",
+            "capability": cap, "scope": scope,
+        })
+
+def check_repo_write_access(user: dict, repo_key: str, capability: str = "") -> None:
+    """仓库写闸门：可见不等于可写（Issue #6981 · ORG-02）。
+
+    写权威来自两处：`user_repos` 关系（托管人 / VCS 协作成员——与改动前 `check_repo_access`
+    同口径），或 authz 能力放行（`repo-admin` 等绑定，按 `org:<org>/repo:<repo>` 判定）。
+    只读的组织成员有读可见但没有写权威，落到 403 `PERMISSION_DENIED`。
+
+    `capability` 为空则只认关系行（调用方没有对应能力码时）。PDP 不可用 → 503：auth 故障
+    不得降级成「放行」，也不得混成 403。
+    """
+    auth_type = str(user.get("auth_type") or "")
+    if auth_type == "session_token":
+        return  # 会话 token 由 session_repo_scope 限定
+    uid = str(user.get("id") or "")
+    if not uid or not repo_key:
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "No permission to write this repository"})
+    from src.kernel.repo_key import to_repo_key
+    from src.api import authz_pep
+    rk = to_repo_key(repo_key)
+    from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
+    if not is_repo_hosted(rk):
+        raise UnhostedRepoError(repo_key=repo_key)
+    if auth_type == "api_key":
+        # API Key 的写权威只看 Key 自己的能力绑定，不继承所有者的人类仓库关系。
+        if not capability:
+            from src.api.authz_context import current_capability
+            capability = current_capability.get()
+        if not capability:
+            if authz_pep.mode() == "enforce":
+                raise _repo_write_denied("", rk, "API_KEY_CAPABILITY_REQUIRED")
+            log.warning("[AUTHZ] shadow api key write capability missing; allow")
+            if authz_pep.mode() == "shadow":
+                try:
+                    _repo_capability_grants(user, "", rk)
+                except Exception as exc:  # noqa: BLE001 —— shadow 观察失败不得影响请求
+                    log.warning(f"[AUTHZ] shadow api key write capability observe failed: {exc}")
+            return
+        _allow, _reason = _repo_capability_grants(user, capability, rk)
+        if _allow:
+            return
+        raise _repo_write_denied(capability, rk, _reason)
+    if _mgmt_pub.has_user_repo_relation(uid, rk):
+        return
+    if capability:
+        _allow, _reason = _repo_capability_grants(user, capability, rk)
+        if _allow:
+            return
+        raise _repo_write_denied(capability, rk, _reason)
+    if authz_pep.mode() != "enforce":
+        log.warning("[AUTHZ] shadow repo write without capability; allow")
+        if authz_pep.mode() == "shadow":
+            try:
+                _repo_capability_grants(user, "", rk)
+            except Exception as exc:  # noqa: BLE001 —— shadow 观察失败不得影响请求
+                log.warning(f"[AUTHZ] shadow repo write capability observe failed: {exc}")
+        return
+    raise _repo_write_denied("", rk, "")
+
+
+def _repo_write_denied(capability: str, repo_key: str, reason: str) -> HTTPException:
+    detail = {"code": 403, "error_code": "PERMISSION_DENIED",
+              "message": "只读可见不授予写权限：需要仓库管理员绑定或仓库协作关系"}
+    if capability:
+        detail["capability"] = capability
+        detail["scope"] = _repo_scope(repo_key)
+    if reason:
+        detail["reason"] = reason
+    return HTTPException(status_code=403, detail=detail)
+
+
+def _repo_scope(repo_key: str) -> str:
+    """repo_key → authz 作用域 `org:<org_id>/repo:<repo>`（唯一解析算法，失败返回空串）。"""
+    from src.api.authz_pep_guard import resolve_repo_scope
+    return resolve_repo_scope(repo_key)
+
+
+def _repo_capability_grants(user: dict, capability: str, repo_key: str) -> tuple[bool, str]:
+    """按 `GRAPE_AUTHZ_MODE` 判定写能力：off/shadow 放行（shadow 落流水），enforce 才按 PDP 结论。
+
+    写闸门与全接口 PEP 共用配置档位：观察期 shadow 不拦业务写，转为 enforce 后恢复拦截。
+    PDP 不可用：shadow 记日志放行；enforce 按 503 上抛（不混成 403/放行）。
+    """
+    from src.api import authz_pep
+    from src.api.authz_pep_guard import subject_for
+
+    subject, actor, credential = subject_for(user)
+    scope = _repo_scope(repo_key)
+    try:
+        allow, res = authz_pep.authorize(
+            subject=subject, capability=capability, scope=scope,
+            actor=actor, credential=credential,
+        )
+    except authz_pep.AuthzUnavailable as exc:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "AUTHZ_UNAVAILABLE",
+            "message": str(exc)[:200], "capability": capability,
+            "scope": scope,
+        }) from exc
+    return bool(allow), str(res.get("reason") or "")
+
 # D40/S60：刷新实现注册（渠道能力声明集中一处，替代调用点字符串相等；
 # 置于两个实现定义之后，模块导入时完成注册）
 from src.kernel.auth_sdk.provider_link import register_refresh_implementation as _register_refresh_impl
 
-def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcode") -> str:
-    """统一取用户平台 token（D3/K1 消除）：provider 无关，预刷新语义一致。
 
-    D105k 解耦收口：解析序 = ①凭据域 <p>_pat（用户显式配置=明确意图，命中即返，
-    PAT 无刷新语义）→ ② external_identities OAuth（带预刷新）。
-    - token 只从 external_identities 读（登录凭据域），不按登录身份全局匹配
-      旧凭据（K4 兜底已删，S22 检测工具负责存量错位数据的报告与人工修复）
-    - 无 refresh_token 的凭据（PAT/导入）不刷新（R2 语义，S3 用例锁）
-    - 临近过期预刷新（提前 10 分钟；无 token_expires_at 降级 fetched_at+30min）
-    - 刷新失败标记 identity expired（FR-7.1），返回旧 token
-    - 无 token 时尝试刷新一次（D32：不再 fallback 老表）
+class UserToken(str):
+    """用户级平台令牌：带上「令牌来自凭据域 PAT 还是登录域 OAuth」与同用户的备用令牌。
+
+    Issue #7347：平台解析序是「① 凭据域 PAT 优先 → ② 登录域 OAuth 兜底」，但两条令牌的
+    上游权限并**不等价**——用户手工建的 PAT 可能只带身份、没有仓库作用域（/user 200、
+    读 issue/评论 403），而同一账号的 OAuth 令牌能正常读。此时把 403 当成「账号没权限」
+    会把人引去改仓库成员关系。
+
+    做法：备用令牌随 token 一起往下传（``pat_fallback`` 惰性回调，正常路径零额外查询），
+    由最底层 HTTP（repo_manager._req）在 403 时用同一用户的 OAuth 令牌重试一次。
+    """
+
+    # 类型声明（str 子类实例属性；Pyright 需显式声明）
+    credential_kind: str
+    pat_fallback: object
+    identifier: str
+    user_id: str
+
+    def __new__(cls, token: str, *, credential_kind: str = "",
+                pat_fallback=None, identifier: str = "", user_id: str = ""):
+        obj = super().__new__(cls, token or "")
+        obj.credential_kind = credential_kind   # "pat" / "oauth" / ""（未标注）
+        obj.pat_fallback = pat_fallback         # callable() -> str；仅 403 时调用
+        obj.identifier = identifier             # 账号标识（排障用，不参与权限判定）
+        obj.user_id = str(user_id or "")         # 平台用户主键（回落日志用，不含凭据）
+        return obj
+
+
+def _resolve_oauth_token(username: str, user_id: str, provider: str) -> str:
+    """登录域 OAuth 令牌**带预刷新判定**的取用入口（``get_user_token_for`` 的唯一实现）。
+
+    Issue #7347 复审 CS1-11：PAT 的 403 备用令牌与常规取用必须同一口径——早前 PAT 分支
+    里直调 ``_get_oauth_token_from_identity``（只读库里的值，跳过预刷新判断），与 OAuth
+    分支形成了两处「怎么取 OAuth 令牌」的实现。现在这两处合并为本函数：正常取用与
+    PAT 403 回落都只调它。
+
+    CS2-05 复审（表述收窄）：本函数**不是**全仓「唯一」的登录令牌读取点，历史上还有两处
+    刻意保留的例外，改动它们会动到既有契约，因此按原样说明而不硬并入：
+
+    - ``get_user_github_token``：GitHub 专用遗留符号，语义是「只读 external_identities，
+      不做预刷新、不回落凭据域 PAT」（D32 契约），需要预刷新时走 ``get_user_token_for``；
+    - ``_legacy_token_resolver``：由平台卡的 ``legacy_token_symbol`` 声明的遗留符号，
+      语义与 arch 基线一致——库里已有 token 且无 refresh_token 时直接返回，其余委托
+      ``get_user_token_for``。
     """
     import time as _time
-    # D105：user_id 统一字符串化（UUID 主键），空串即"未提供"，替代旧 int <= 0 判定
     user_id = str(user_id or "").strip()
-    # D105k ①：凭据域 PAT（显式配置优先于 OAuth 供给——与 token_resolver
-    # fetch_user_token 单序口径一致）。无 user_id 无法定位凭据归属 → 跳过。
-    if user_id:
-        try:
-            from src.domains.mgmt.user.db import get_credential
-            _pat = str((get_credential(user_id, provider, kind="pat") or {}).get("token", "") or "")
-            if _pat:
-                return _pat
-        except Exception as e:
-            log.warning(f"get_user_token_for: credential-domain PAT lookup failed "
-                        f"(user={user_id}, provider={provider}): {e}")
-    # OAuth 与 PAT 两种模式并存（2026-11-14 用户口径）：PAT 缺席时正常回落登录令牌。
-    # 渠道↔平台关系配置（channel-repo-links.json）**不参与这里的判定**，它只决定
-    # "登录成功之后要不要写用户↔平台仓库关系"（hooks.on_oauth_login）。
     token = _get_oauth_token_from_identity(username, provider)
     if not token and user_id == "":
         return ""
@@ -948,15 +1359,10 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
         from src.domains.mgmt.auth.grape_account_db import _has_refresh_token
         if not _has_refresh_token(user_id, provider):
             return token
-        # D100（2026-11-08）R1：预刷新判定改读 external_identities.token_expires_at
-        # （权威存储；原读 user_credentials <p>_oauth 快照的 fetched_at/
-        # token_expires_at——快照已清退 W1 双写消灭，此处同步改道）。
-        # expires 格式为 gmtime UTC TEXT（update_external_identity_tokens 写入
-        # 口径），_parse_utc_timestamp 按 UTC 解释；解析失败=0 → 走 30 分钟
-        # fetched_at fallback 不可用（ei 无 fetched_at），退化为不预刷新
-        # （token 真实过期由 401 兜底链 oauth_401_retry 接管，语义安全）。
-        # 归位：external_identities 归 mgmt，走任意拓扑原语（api 进程库无该表，
-        # 视图 0 → 1146，被下方 except 吞成「不预刷新」）
+        # D100（2026-11-08）R1：预刷新判定读 external_identities.token_expires_at
+        # （权威存储；expires 为 gmtime UTC TEXT，由 _parse_utc_timestamp 按 UTC 解释）。
+        # 归位：external_identities 归 mgmt，走任意拓扑原语（api 进程库无该表时视图为 0，
+        # 被下方 except 吞成「不预刷新」，token 真实过期由 401 兜底链接管，语义安全）。
         from src.domains.mgmt.public import token_expires_at_any
         try:
             from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username as _gbau
@@ -982,6 +1388,64 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
     if user_id != "" and not token:
         return _try_refresh_user_token(user_id, provider) or ""
     return token
+
+
+def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcode") -> str:
+    """统一取用户平台 token（D3/K1 消除）：provider 无关，预刷新语义一致。
+
+    D105k 解耦收口：解析序 = ①凭据域 <p>_pat（用户显式配置=明确意图，命中即返，
+    PAT 无刷新语义）→ ② external_identities OAuth（带预刷新）。
+    - token 只从 external_identities 读（登录凭据域），不按登录身份全局匹配
+      旧凭据（K4 兜底已删，S22 检测工具负责存量错位数据的报告与人工修复）
+    - 无 refresh_token 的凭据（PAT/导入）不刷新（R2 语义，S3 用例锁）
+    - 临近过期预刷新（提前 10 分钟；无 token_expires_at 降级 fetched_at+30min）
+    - 刷新失败标记 identity expired（FR-7.1），返回旧 token
+    - 无 token 时尝试刷新一次（D32：不再 fallback 老表）
+    """
+    # D105：user_id 统一字符串化（UUID 主键），空串即"未提供"，替代旧 int <= 0 判定
+    user_id = str(user_id or "").strip()
+    # D105k ①：凭据域 PAT（显式配置优先于 OAuth 供给——与 token_resolver
+    # fetch_user_token 单序口径一致）。无 user_id 无法定位凭据归属 → 跳过。
+    if user_id:
+        try:
+            from src.domains.mgmt.user.db import get_credential
+            _pat = str((get_credential(user_id, provider, kind="pat") or {}).get("token", "") or "")
+            if _pat:
+                # Issue #7347：PAT 是显式意图但不是「更多权限」——同一用户的 OAuth 令牌可能
+                # 才是有仓库作用域的那条。把 OAuth 作为备用令牌随 token 传下去（惰性读取，
+                # 仅上游 403 时取），由最底层 HTTP 重试一次；此处不改解析优先级。
+                #
+                # 解析结果在闭包里记忆一次：一次逻辑读（如评论区全量翻页）由多次上游请求组成，
+                # 回落在最底层 HTTP 层触发，不记忆就是每页都查一次库、临近过期时每页都打一次
+                # 刷新接口，翻页越多放大越厉害。备用令牌在一次调用链内不会变（user_id +
+                # provider 固定），因此记忆与「每次重新解析」等价，只是不重复付费。
+                _fallback_memo: list[str] = []
+
+                def _pat_403_fallback(_u=user_id, _n=username, _p=provider, _own=_pat):
+                    if _fallback_memo:
+                        return _fallback_memo[0]
+                    try:
+                        _alt = str(_resolve_oauth_token(_n, _u, _p) or "")
+                    except Exception as _fe:
+                        log.warning(f"get_user_token_for: PAT 403 fallback lookup failed "
+                                    f"(user={_u}, provider={_p}): {_fe}")
+                        return ""     # 失败不记忆：下一次上层请求重新尝试
+                    _alt = "" if not _alt or _alt == _own else _alt
+                    _fallback_memo.append(_alt)
+                    return _alt
+
+                return UserToken(_pat, credential_kind="pat",
+                                 pat_fallback=_pat_403_fallback, identifier=username,
+                                 user_id=user_id)
+        except Exception as e:
+            log.warning(f"get_user_token_for: credential-domain PAT lookup failed "
+                        f"(user={user_id}, provider={provider}): {e}")
+    # OAuth 与 PAT 两种模式并存（2026-11-14 用户口径）：PAT 缺席时正常回落登录令牌。
+    # 渠道↔平台关系配置（channel-repo-links.json）**不参与这里的判定**，它只决定
+    # "登录成功之后要不要写用户↔平台仓库关系"（hooks.on_oauth_login）。
+    # 取用与预刷新统一走 _resolve_oauth_token（CS1-11 收敛后唯一入口），这里只标注凭据来源。
+    return UserToken(_resolve_oauth_token(username, user_id, provider),
+                     credential_kind="oauth", identifier=username, user_id=user_id)
 
 def get_user_token_with_refresh(username: str, user_id: int = 0) -> str:
     """兼容入口：GitCode token + 临近过期预刷新。

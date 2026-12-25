@@ -30,7 +30,6 @@
     "friend": "朋友",
     "welcome_back": "欢迎回来，{{name}}",
     "welcome_tip": "今天也要加油哟！Grape帮你打造超级团队!",
-    "unhost_help_link": "如何取消托管？",
     "welcome_to_grape": "欢迎使用 Grape",
     "ws_empty_title": "还没有已托管项目",
     "ws_empty_desc": "将仓库托管到 Grape，工作台会自动汇总你的 Agent 自动化和项目动态。",
@@ -58,8 +57,10 @@
     "status_joined": "已加入",
     "status_not_joined": "未托管",
     "status_webhook_stale": "需修复托管",
-    "status_credential_missing": "缺推送凭据",
     "bind_credential": "补绑凭据",
+    "status_credential_expired": "推送凭据已失效",
+    "status_credential_denied": "无该仓写权限",
+    "status_credential_expiring": "推送凭据即将到期",
     "repair_host": "修复托管",
     "repair_host_running": "修复中…",
     "repair_host_ok": "托管已修复",
@@ -69,11 +70,15 @@
     "no_description": "暂无描述",
     "favorite": "关注项目",
     "unfavorite": "取消关注",
-    "favorite_failed": "操作失败"
+    "favorite_failed": "操作失败",
+    "half_hosted_beacon": "该仓库凭据未补全，点击前往设置页「仓库接入」"
   },
   "bind": {
     "title": "补绑托管凭据",
     "desc": "该仓库已建立 webhook 但缺推送凭据，写仓任务无法执行。可补填仓库级 Token，或用当前账号作为托管人（需已绑定该平台的 PAT）。",
+    "desc_expired": "该仓库的推送凭据已被上游拒绝（令牌过期或被撤销），请重新绑定有效凭据。",
+    "desc_denied": "该仓库的推送凭据无权写入（缺少该仓库的写权限），请重新授权或加回协作者后再补绑。",
+    "desc_expiring": "该推送凭据登记的到期日为 {{date}}（按登记日期预计，不等于上游已失效）；可提前重新绑定以避免任务中断。",
     "token_label": "仓库级 Token",
     "token_placeholder": "粘贴该仓库可推送的 Token",
     "bind_token": "绑定 Token",
@@ -86,7 +91,6 @@
   "managed": {
     "no_hosted": "暂无已托管的仓库",
     "no_available": "没有可加入的仓库",
-    "unhost_btn": "解除托管",
     "th_repository": "仓库",
     "th_role": "角色",
     "th_description": "描述"
@@ -120,14 +124,6 @@
     "repo_not_found": "仓库 {{repo}} 不存在于对应代码托管平台或无权访问，请确认仓库归属与授权",
     "rate_limited": "操作过于频繁，请 {{minutes}} 分钟后重试",
     "upstream_error": "托管服务暂时不可用（{{msg}}），请稍后重试；若 webhook 已创建但托管未完成，可使用「修复托管」自愈"
-  },
-  "unhost": {
-    "confirm": "确定要解除托管 {{name}} 吗？\n\n解除托管会移除托管时为该仓库创建的 Webhook，并清理 Grape 上的仓库级凭据（不影响你的平台账号授权），同时删除其在 Grape 上的全部相关数据（需求中心 Issue 卡片、任务与流水线/事件记录、会话、Agent 配置、仓库技能、项目知识基线、场景关联、工作区文件），且不可恢复。\n\n如需保留历史数据，请谨慎操作。",
-    "confirm_title": "解除托管",
-    "confirm_btn": "解除托管",
-    "done": "已解除托管",
-    "failed": "解除托管失败: {{msg}}",
-    "select_repo": "选择仓库"
   },
   "create": {
     "title": "创建新项目",

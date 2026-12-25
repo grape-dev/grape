@@ -53,7 +53,7 @@ def _seed_issue(stage="pending_review", owner="issue_closed", status="completed"
 
 
 def _seed_sre_completed_event():
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     seq = append_event(
         _REPO, "a2a_event", title="A2A: sre", issue_id="#6141",
         source="a2a", agent_type="sre", summary="A2A: → sre",
@@ -184,7 +184,7 @@ class TestMergedRouting:
 def _run(monkeypatch):
     import src.domains.runtime.pipeline.event_pipeline as ep
     import src.domains.runtime.engine.engine_select as es
-    import src.api.pr_merged_sre_retry as retry_mod
+    import src.domains.runtime.pr_merged_sre_retry as retry_mod
     monkeypatch.setattr(es, "pick_engine", lambda *a, **kw: 0)
     monkeypatch.setattr(es, "get_scene_pool_engine_ids", lambda *a, **kw: None)
     monkeypatch.setattr(retry_mod, "schedule_pr_merged_sre_retry", lambda *a, **kw: True)
@@ -200,7 +200,7 @@ class TestMergedAfterAutoclose:
 
     def setup_method(self, method):
         _clean()
-        import src.api.pr_merged_sre_retry as mod
+        import src.domains.runtime.pr_merged_sre_retry as mod
         mod._reset_registry()
         self._mod = mod
 

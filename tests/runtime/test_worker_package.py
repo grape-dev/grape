@@ -8,6 +8,13 @@ except ImportError:  # Python 3.10（pyproject requires-python 下限）无 toml
 
 import pytest
 
+
+def _dep_wheel_version(dep):
+    """给依赖声明造一个满足其 >= 下限（且低于 <上限）的 wheel 版本号。"""
+    m = re.search(r">=\s*([0-9]+(?:\.[0-9]+)*)", dep)
+    ver = m.group(1) if m else "1.0"
+    return ver if "." in ver else ver + ".0"
+
 @pytest.fixture(autouse=True)
 def _clean_pkg_cache(monkeypatch, tmp_path):
     """隔离包缓存到临时目录，避免污染 data/cache。"""
@@ -48,6 +55,9 @@ class TestWorkerPackage:
         # （钩子进程懒加载），MANIFEST 漏列时 worker 端所有 grape git push 即
         # ImportError 被阻断/被迫 --no-verify——包内容断言固化，漏列即红。
         assert "grape-worker/src/kernel/lock.py" in names
+        # pre-push 守卫自检同源依赖（HOOK_DEP_MODULES 单源）：漏列时守卫租约/状态
+        # 路径不可用，worker 端 push 被依赖缺失 fail-closed 阻断。
+        assert "grape-worker/src/kernel/session_manager.py" in names
         # 守卫本体与别名入口（src.lock 由 src/__init__.py 一跳解析，老导入方仍可用）
         assert "grape-worker/src/domains/runtime/engine/branch_guard.py" in names
         assert "grape-worker/src/__init__.py" in names
@@ -179,6 +189,84 @@ class TestWorkerPackage:
         )
         assert "IMPORT_CLOSURE_OK" in r.stdout
 
+class TestPlatformVariant:
+    """Issue #4428：Windows 变体剥离 Linux 双架构 Python 运行时。
+
+    Windows 走宿主 Python + wheels，捆绑的 Linux ELF 解释器完全不可用，且其
+    symlink 成员在 Windows 无符号链接特权下导致 bsdtar 非零退出。变体必须在打包端
+    剥离 python-<arch>/，SHA256SUMS 随之按实际成员重生成（#3893 硬校验语义不变）。
+    """
+
+    @staticmethod
+    def _make_python(uv_dir, ver, arch):
+        d = os.path.join(str(uv_dir), f"cpython-{ver}-{arch}-unknown-linux-gnu")
+        lib = os.path.join(d, "lib", f"python3.{ver.split('.')[1]}")
+        os.makedirs(os.path.join(d, "bin"), exist_ok=True)
+        os.makedirs(lib, exist_ok=True)
+        py = os.path.join(d, "bin", "python3")
+        with open(py, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env bash\nexit 0\n")
+        os.chmod(py, 0o755)
+        with open(os.path.join(lib, "os.py"), "w", encoding="utf-8") as f:
+            f.write("")
+        return d
+
+    def _isolate(self, monkeypatch, tmp_path):
+        import src.kernel.worker_package as wp
+        uv = tmp_path / "uv_python"
+        uv.mkdir()
+        self._make_python(uv, "3.12.8", "x86_64")
+        self._make_python(uv, "3.12.8", "aarch64")
+        monkeypatch.setattr(wp, "UV_PYTHON_DIR", str(uv))
+        monkeypatch.setattr(wp.shutil, "which", lambda name: None)
+        monkeypatch.setattr(wp, "_ensure_grape_cli_wheel", lambda whl_dir: whl_dir)
+        monkeypatch.setattr(wp, "_cached_package_version", "")
+        monkeypatch.setattr(wp, "_cached_package_version_ts", 0.0)
+        return wp
+
+    def test_windows_variant_strips_python_and_regenerates_sha256sums(self, monkeypatch, tmp_path):
+        wp = self._isolate(monkeypatch, tmp_path)
+        linux_pkg = wp.build_package()
+        win_pkg = wp.build_package(platform="windows")
+        assert linux_pkg != win_pkg, "两个变体必须各自独立缓存，不能互相覆盖"
+
+        with tarfile.open(linux_pkg) as tf:
+            linux_names = tf.getnames()
+        assert "grape-worker/python-x86_64/bin/python3" in linux_names
+        assert "grape-worker/python-aarch64/bin/python3" in linux_names, \
+            "默认（Linux）变体应保持双架构捆绑"
+
+        with tarfile.open(win_pkg) as tf:
+            win_names = tf.getnames()
+            members = tf.getmembers()
+            sums = {}
+            for line in tf.extractfile("grape-worker/SHA256SUMS").read().decode().splitlines():
+                h, path = line.split("  ")
+                sums[path] = h
+            payload = {}
+            for name in win_names:
+                if name in ("grape-worker/SHA256SUMS", "grape-worker/VERSION"):
+                    continue
+                payload[name] = hashlib.sha256(tf.extractfile(name).read()).hexdigest()
+        assert not any(n.startswith("grape-worker/python-") for n in win_names), \
+            "Windows 变体不得含 python-<arch>/ 目录"
+        assert not any(m.issym() or m.islnk() for m in members), \
+            "Windows 变体不得含 symlink 成员（bsdtar 在无符号链接特权下必失败）"
+        assert not any("/python-" in p for p in sums), \
+            "SHA256SUMS 不得引用已剥离的 python 运行时"
+        assert "grape-worker/src/kernel/config.py" in win_names
+        # 裁剪后清单仍与包内容逐条一致（#3893 硬校验语义）
+        for name, digest in payload.items():
+            assert digest == sums.get(name), name
+
+    def test_install_ps1_requests_windows_variant(self):
+        root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        with open(os.path.join(root, "scripts", "install-worker.ps1"), encoding="utf-8") as f:
+            content = f.read()
+        assert "grape-worker.tar.gz?os=windows" in content, \
+            "install-worker.ps1 应以 ?os=windows 请求裁剪后的 Windows 变体"
+
+
 class TestEnsureWheelsMultiPlatform:
     """Issue #499: _ensure_wheels 按平台矩阵预置多平台 wheels（linux x86_64/aarch64 + win_amd64）。"""
 
@@ -191,7 +279,7 @@ class TestEnsureWheelsMultiPlatform:
             # 每次下载都产出覆盖 WORKER_DEPS 全部依赖的 wheel（完备性校验口径）
             for dep in wp.WORKER_DEPS:
                 base = wp._dep_base_name(dep)
-                name = f"{base}-1.0-py3-none-any.whl"
+                name = f"{base}-{_dep_wheel_version(dep)}-py3-none-any.whl"
                 with open(os.path.join(dest, name), "w", encoding="utf-8") as f:
                     f.write("dummy")
             return 0
@@ -243,7 +331,7 @@ class TestEnsureWheelsMultiPlatform:
                 return 1  # win_amd64 失败
             os.makedirs(dest, exist_ok=True)
             for dep in wp.WORKER_DEPS:
-                name = f"{wp._dep_base_name(dep)}-1.0-py3-none-any.whl"
+                name = f"{wp._dep_base_name(dep)}-{_dep_wheel_version(dep)}-py3-none-any.whl"
                 with open(os.path.join(dest, name), "w", encoding="utf-8") as f:
                     f.write("dummy")
             return 0
@@ -526,10 +614,12 @@ class TestGrapeCliWheel:
         assert stale.read_text(encoding="utf-8") == "fresh-bytes", \
             "旧 grape wheel 应在重建前被清除，不允许陈旧产物存活"
 
-    def test_stale_wheel_removal_failure_logs_warning_and_continues(self, monkeypatch, tmp_path, caplog):
-        """删除旧 grape wheel 失败 → 记录 warning 且不中断构建（#896 审查意见）。"""
-        import logging
+    def test_rebuild_does_not_remove_shared_wheels(self, monkeypatch, tmp_path):
+        """重建 grape-cli wheel 不得删除共享目录里的旧 wheel（并发快照会丢失该 wheel）。
 
+        准备改为 staging → ``os.replace`` 的非破坏性原子写入后，同名旧 wheel 由新内容
+        覆盖自愈，不再有「先删后建」的空窗。
+        """
         import src.kernel.worker_package as wp
         from types import SimpleNamespace
 
@@ -544,11 +634,11 @@ class TestGrapeCliWheel:
         monkeypatch.setattr(wp, "CACHE_DIR", str(tmp_path))
         monkeypatch.setattr(wp, "_git", lambda *a, **k: None)
         monkeypatch.setattr(wp.subprocess, "run", _fake_run)
-        monkeypatch.setattr(wp.os, "remove", lambda p: (_ for _ in ()).throw(OSError("busy")))
-        with caplog.at_level(logging.WARNING, logger=wp.log.name):
-            wp._ensure_grape_cli_wheel(str(tmp_path))
-        assert any("failed to remove stale grape wheel" in r.message for r in caplog.records), \
-            "删除失败必须 log.warning，不允许静默吞掉"
+        monkeypatch.setattr(
+            wp.os, "remove",
+            lambda p: (_ for _ in ()).throw(AssertionError(f"rebuild removed {p}")))
+        wp._ensure_grape_cli_wheel(str(tmp_path))
+        assert stale.read_text(encoding="utf-8") == "fresh-bytes"
 
 
 class TestInstallEndpoints:
@@ -590,6 +680,9 @@ class TestInstallEndpoints:
         r = client.get("/api/runtime/install/latest", headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 200
         assert r.json()["version"]
+        # Issue #6923：下载端点只读缓存产物——先预热缓存，端点不再请求内构建
+        import src.kernel.worker_package as wp
+        wp.build_package()
         r = client.get("/api/runtime/install/package", headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 200
         assert r.headers["content-type"] == "application/gzip"
@@ -599,8 +692,101 @@ class TestInstallEndpoints:
 
     def test_bad_token_rejected(self):
         client, _ = self._auth_client()
-        r = client.get("/api/runtime/install/latest", headers={"Authorization": "Bearer rta_wrong"})
+        r = client.get("/api/runtime/install/package", headers={"Authorization": "Bearer rta_wrong"})
         assert r.status_code == 401
+
+
+class TestWorkerPackageDownloadEndpointsReadOnly:
+    """Issue #6923：下载端点只读缓存产物（命中直出 / 冷启动 503+Retry-After / 失配发上一版+后台重建 / 错误体可区分构建中与失败）。"""
+
+    def _client(self):
+        from fastapi.testclient import TestClient
+        from src.api.main import app
+        return TestClient(app)
+
+    def _fake_pkg(self, monkeypatch, content=b"prev-good-package-bytes"):
+        import src.kernel.worker_package as wp
+        with open(wp.PKG_PATH, "wb") as f:
+            f.write(content)
+
+    def _no_bg_build(self, monkeypatch, status=None):
+        import src.kernel.worker_package as wp
+        started = []
+        monkeypatch.setattr(wp, "start_background_build",
+                            lambda: started.append(1) or (status or {"state": "building"}))
+        if status is not None:
+            monkeypatch.setattr(wp, "background_build_status", lambda: dict(status))
+        return started
+
+    def test_cold_start_no_package_returns_503_with_retry_after(self, monkeypatch):
+        import src.kernel.worker_package as wp
+        assert not os.path.exists(wp.PKG_PATH)
+        started = self._no_bg_build(monkeypatch, {"state": "building"})
+        c = self._client()
+        r = c.get("/api/runtime/grape-worker.tar.gz")
+        assert r.status_code == 503, r.text
+        assert "Retry-After" in r.headers, r.headers
+        assert started, "冷启动应登记后台构建"
+        body = r.json()
+        assert "构建中" in body["detail"]["message"] or "in progress" in body["detail"]["message"], body
+
+    def test_failed_build_error_body_is_distinguishable(self, monkeypatch):
+        self._no_bg_build(monkeypatch, {"state": "failed", "error": "boom"})
+        c = self._client()
+        r = c.get("/api/runtime/grape-worker.tar.gz")
+        assert r.status_code == 503, r.text
+        assert "Retry-After" in r.headers
+        body = r.json()
+        msg = body["detail"]["message"]
+        assert "失败" in msg or "failed" in msg, body
+        assert "构建中" not in msg and "in progress" not in msg, body
+
+    def test_cache_hit_serves_package_bytes_without_build(self, monkeypatch):
+        import src.kernel.worker_package as wp
+        payload = b"cached-pkg-payload-6923"
+        self._fake_pkg(monkeypatch, payload)
+        monkeypatch.setattr(wp, "cache_stamp_stale", lambda: False)
+        started = self._no_bg_build(monkeypatch)
+        c = self._client()
+        r = c.get("/api/runtime/grape-worker.tar.gz")
+        assert r.status_code == 200, r.text
+        assert r.headers["content-type"] == "application/gzip"
+        assert r.content == payload
+        assert not started, "缓存命中不应触发后台构建"
+
+    def test_stale_stamp_serves_last_good_package_and_kicks_bg_build(self, monkeypatch):
+        import src.kernel.worker_package as wp
+        payload = b"last-good-pkg-6923"
+        self._fake_pkg(monkeypatch, payload)
+        monkeypatch.setattr(wp, "cache_stamp_stale", lambda: True)
+        started = self._no_bg_build(monkeypatch)
+        c = self._client()
+        r = c.get("/api/runtime/grape-worker.tar.gz")
+        assert r.status_code == 200, r.text
+        assert r.content == payload, "失配时应优先下发上一版可用包"
+        assert started, "失配时应触发后台单飞重建"
+
+    def test_auth_endpoint_same_readonly_semantics(self, monkeypatch):
+        import src.kernel.worker_package as wp
+        payload = b"authed-last-good-pkg"
+        self._fake_pkg(monkeypatch, payload)
+        monkeypatch.setattr(wp, "cache_stamp_stale", lambda: True)
+        started = self._no_bg_build(monkeypatch)
+        client, token = TestInstallEndpoints()._auth_client()
+        r = client.get("/api/runtime/install/package", headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 200, r.text
+        assert r.content == payload
+        assert started, "鉴权端点失配时同样触发后台重建"
+
+    def test_auth_endpoint_cold_start_503(self, monkeypatch):
+        import src.kernel.worker_package as wp
+        assert not os.path.exists(wp.PKG_PATH)
+        started = self._no_bg_build(monkeypatch, {"state": "building"})
+        client, token = TestInstallEndpoints()._auth_client()
+        r = client.get("/api/runtime/install/package", headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 503, r.text
+        assert "Retry-After" in r.headers
+        assert started
 
 class TestNormalizeWorkerVersion:
     """B5: worker_package.normalize_worker_version 老版本串兼容。"""

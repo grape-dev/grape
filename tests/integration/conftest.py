@@ -91,7 +91,7 @@ def isolated_db(tmp_path, monkeypatch):
 
     # 清进程级场景缓存：避免上一用例的旧 DB 结果串到本用例的新库
     try:
-        from src.api.pipeline_config import invalidate_scene_cache
+        from src.domains.mgmt.pipeline_config import invalidate_scene_cache
 
         invalidate_scene_cache()
     except Exception:  # noqa: BLE001 - 缓存模块缺失不影响主流程
@@ -216,7 +216,7 @@ class OrgE2E:
     # -- 子任务真实状态迁移 ----------------------------------------------
     def complete_child_issue(self, repo_key: str, issue_number: int) -> None:
         """走真实完成迁移（issue → completed + stage=done），由 sweeper 汇总。"""
-        from src.api.issues_center import confirm_issue_done
+        from src.domains.runtime.issues_center import confirm_issue_done
 
         changed = confirm_issue_done(repo_key, issue_number, confirmed_by="e2e_test")
         assert changed == 1, f"child issue {repo_key}#{issue_number} not completed"
@@ -244,7 +244,7 @@ def org_e2e(isolated_db, monkeypatch):
     """TestClient + VCS adapter mock + 同步 provision 的组织 e2e 夹具。"""
     from fastapi.testclient import TestClient
 
-    from src.api import issues_center
+    from src.domains.runtime import issues_center
     from src.api.deps import get_current_user_or_api_key
     from src.api.main import app
     from src.domains.mgmt import org_provision

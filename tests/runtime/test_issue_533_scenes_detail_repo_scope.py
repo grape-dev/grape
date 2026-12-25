@@ -61,7 +61,7 @@ def _clean():
 
 
 def _purge():
-    from src.api.pipeline_config import invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     for rk in (REPO_A, REPO_B):
         invalidate_scene_cache("", rk)
         with db_lock:
@@ -73,7 +73,7 @@ def _purge():
 
 
 def _seed(scene_id, repo_key, nodes):
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     create_custom_scene(scene_id=scene_id, name=f"scene-{scene_id}", description="i533 test",
                         repo_key=repo_key, nodes=nodes)
 
@@ -100,8 +100,8 @@ def test_detail_without_repo_hits_session_scene(client):
 def test_detail_explicit_repo_takes_precedence(client):
     """显式 --repo 优先：指向无该场景的仓库仍 404；指向正确仓库命中（屏蔽文件/市场兜底以确定性复现 404）。"""
     _seed(SID, REPO_A, NODES)
-    with patch("src.api.pipeline_config._load_pipelines_file", return_value={}), \
-         patch("src.api.pipeline_config._load_official_scene_from_market", return_value=None):
+    with patch("src.domains.mgmt.pipeline_config._load_pipelines_file", return_value={}), \
+         patch("src.domains.mgmt.pipeline_config._load_official_scene_from_market", return_value=None):
         # 会话 token 显式 repo 指向别的仓 → 403（read-scope：tk_ 无跨仓能力）
         r = client.get(f"/api/scenes/{SID}", params={"repo": "i533/repo-b"})
         assert r.status_code == 403
@@ -114,8 +114,8 @@ def test_detail_explicit_repo_takes_precedence(client):
 
 def test_detail_nonexistent_scene_still_404_with_hint(client):
     """不存在的 scene_id 仍 404，报错附 --repo 变通提示（屏蔽文件/市场兜底以确定性复现 404）。"""
-    with patch("src.api.pipeline_config._load_pipelines_file", return_value={}), \
-         patch("src.api.pipeline_config._load_official_scene_from_market", return_value=None):
+    with patch("src.domains.mgmt.pipeline_config._load_pipelines_file", return_value={}), \
+         patch("src.domains.mgmt.pipeline_config._load_official_scene_from_market", return_value=None):
         r = client.get("/api/scenes/nope-i533")
     assert r.status_code == 404
     msg = r.json().get("detail", {}).get("message", "")
@@ -149,8 +149,8 @@ def test_a2a_target_judgment_not_distorted_on_degraded_path(client):
     assert hit_qa2 is False
 
     # ③ 404 → 视同未绑定走默认路由（不取空 nodes 判定）
-    with patch("src.api.pipeline_config._load_pipelines_file", return_value={}), \
-         patch("src.api.pipeline_config._load_official_scene_from_market", return_value=None):
+    with patch("src.domains.mgmt.pipeline_config._load_pipelines_file", return_value={}), \
+         patch("src.domains.mgmt.pipeline_config._load_official_scene_from_market", return_value=None):
         r3 = client.get("/api/scenes/unknown-i533")
     if r3.status_code == 404:
         # 降级路径：视同未绑定 → 默认链路含 QA → 可 A2A（不是 BLOCK）

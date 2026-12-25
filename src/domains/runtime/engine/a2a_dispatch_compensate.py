@@ -280,7 +280,7 @@ def record_dispatch_cancelled(seq: int, reason: str, *, target_agent: str = "",
         "recorded_at": _now_iso(),
     }
     try:
-        from src.api.event_store import update_event_complete, merge_event_payload
+        from src.domains.runtime.event_store import update_event_complete, merge_event_payload
         update_event_complete(_seq, "cancelled", exit_code=1, result=result[:1000])
         merge_event_payload(_seq, {
             CANCEL_DIAG_KEY: record,
@@ -297,7 +297,7 @@ def record_dispatch_cancelled(seq: int, reason: str, *, target_agent: str = "",
     except Exception as exc:  # noqa: BLE001 - 取消收口失败只留痕
         log.warning(f"A2A #6407: record dispatch cancelled failed seq={_seq}: {exc}")
         try:
-            from src.api.event_store import update_event_status
+            from src.domains.runtime.event_store import update_event_status
             update_event_status(_seq, "cancelled")
         except Exception as exc:  # noqa: BLE001 - 兜底失败也留痕，保持 fail-open
             log.warning(f"A2A #6407: fallback update_event_status failed "

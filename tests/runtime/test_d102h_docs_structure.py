@@ -65,5 +65,5 @@ def test_d102h_fragment_nav_same_dir():
 
 def test_d102h_uc39_doc_anchor():
     """文档消费方守卫：uc39 锚点路径指向新位置（归拢期唯一真回归防复活）。"""
-    src = (_REPO_ROOT / "tests" / "test_uc39_deploy_checklist.py").read_text(encoding="utf-8")
+    src = (_REPO_ROOT / "tests" / "mgmt" / "test_uc39_deploy_checklist.py").read_text(encoding="utf-8")
     assert 'multi-platform-decouple' in src, "uc39 文档锚点未指向新目录（归拢回归）"

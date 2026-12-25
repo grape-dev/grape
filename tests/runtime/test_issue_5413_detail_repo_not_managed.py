@@ -34,7 +34,7 @@ _uid = None
 
 
 def _jwt_headers():
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     return {"Authorization": "Bearer " + create_access_token(
         _uid["id"], _uid["username"], get_token_version(_uid["id"]))}

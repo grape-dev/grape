@@ -222,7 +222,7 @@ class TestStructureRoundtrip:
 
     def test_event_store_persists_source_and_strips_narration(self):
         """AC2/AC3：失败事件落库后 error_source 可读，message 不再是进度叙述。"""
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         _seed_event(528101)
         update_event_complete(528101, "failed", exit_code=1, result=PROGRESS_TEXT)

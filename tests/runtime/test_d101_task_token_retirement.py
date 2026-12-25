@@ -33,7 +33,7 @@ def test_d101_1_enqueue_writers_zeroed():
     RED=现状：这些位置传 _get_task_repo_token(repo_key) 的 resolve 快照值。
     改后：恒 ""（resolve_config_level 校验保留，传输值归零）。
     """
-    from src.api import event_pipeline as ep
+    from src.domains.runtime.pipeline import event_pipeline as ep
     import re
     src = inspect.getsource(ep)
     # W1/W2/W3：三处 _get_task_repo_token 结果不再赋给 repo_gitcode_token 落行

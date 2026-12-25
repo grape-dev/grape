@@ -22,7 +22,8 @@ from datetime import datetime, timedelta, timezone
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.api.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time
+from src.domains.insight.observability.llm_usage import effective_model
 
 # range → (窗口秒数, 分桶秒数)。桶数上限约 60，避免柱条细如发丝（见总览设计 §5「点数上限」）
 RANGE_SPECS: Dict[str, Tuple[int, int]] = {
@@ -148,8 +149,11 @@ def _cred_visibility(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[str, L
 _TASK_COLUMNS = ("id", "status", "repo_key", "agent_type", "created_at", "started_at", "completed_at")
 
 
-def _fetch_tasks(repo_keys: List[str]) -> List[Dict[str, Any]]:
-    """范围内任务（不分页，窗口在 Python 侧过滤：时间格式跨方言，交给 normalize 处理）。
+def _fetch_tasks(repo_keys: List[str], since: str = "") -> Tuple[List[Dict[str, Any]], bool]:
+    """范围内任务（窗口 SQL 粗筛在 runtime 原语完成，精确窗口在 Python 侧）。
+
+    第二个返回值 = 本次是否取到数据。失败不能只吞成空列表：空列表同时是「窗口内
+    真没有任务」，上层据此把任务段标 degraded 并把计数下发 null。
 
     `agent_tasks` 归 runtime：走 runtime public 基集原语（自有 DSN 打 runtime、单库回落
     进程库）。原实现用 insight 进程主库游标直查，三库独立后该库没有这张表（视图 0）→
@@ -157,17 +161,19 @@ def _fetch_tasks(repo_keys: List[str]) -> List[Dict[str, Any]]:
     列名映射是展示口径，留本域；`_TASK_COLUMNS` 与 owner 原语的列序逐字一致。
     """
     if not repo_keys:
-        return []
+        return [], True
     from src.domains.runtime.public import obs_overview_task_rows_any
     try:
-        rows = obs_overview_task_rows_any(repo_keys)
+        rows = obs_overview_task_rows_any(repo_keys, since=since)
     except Exception as e:
         log.warning(f"obs overview: task rows failed: {e}")
-        return []
-    return [dict(zip(_TASK_COLUMNS, r)) for r in rows]
+        return [], False
+    return [dict(zip(_TASK_COLUMNS, r)) for r in rows], True
 
-def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
+def _fetch_usage(repo_keys: List[str], since: str = "") -> Tuple[List[Dict[str, Any]], bool]:
     """范围内、**窗口内**的 LLM 用量台账行（table: obs_llm_usage）。
+
+    第二个返回值同 `_fetch_tasks`：读表失败必须与「窗口内没有用量」分开。
 
     `since` 必须是「存储层时间口径」的字符串（`time_utils.db_now_str` 生成）：
     `obs_llm_usage.created_at` 走 DDL 默认值，MySQL 下是 CST 本地墙钟、SQLite 下是 UTC，
@@ -178,32 +184,47 @@ def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
     刷新一次又把整表拉进内存 —— 页面越用越慢。
     """
     if not repo_keys:
-        return []
-    from src.kernel.owner_db import db_pair
-    db, db_lock = db_pair("insight")
-    ph = ",".join("?" * len(repo_keys))
-    sql = (
-        "SELECT model_key, source, created_at,"
-        " input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens"
-        f" FROM obs_llm_usage WHERE repo_key IN ({ph})"
-    )
-    args: List[Any] = list(repo_keys)
-    if since:
-        sql += " AND created_at >= ?"
-        args.append(since)
+        return [], True
     out: List[Dict[str, Any]] = []
     try:
+        # 取库句柄也在 try 内：句柄拿不到是「这一段没读到」，不该让整份总览 500。
+        from src.kernel.owner_db import db_pair
+        db, db_lock = db_pair("insight")
+        ph = ",".join("?" * len(repo_keys))
+        args: List[Any] = list(repo_keys)
+        sql = (
+            "SELECT substr(created_at, 1, 19) AS bk,"
+            " CASE WHEN substr(created_at, 11, 1) = 'T' THEN substr(created_at, 20) ELSE '' END AS tz,"
+            " model_key, model_raw, source,"
+            " COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),"
+            " COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),"
+            " COALESCE(SUM(reasoning_tokens), 0)"
+            f" FROM obs_llm_usage WHERE repo_key IN ({ph})"
+        )
+        if since:
+            sql += " AND created_at >= ?"
+            args.append(since)
+        sql += " GROUP BY bk, tz, model_key, model_raw, source"
         with db_lock:
             c = db.cursor()
             c.execute(sql, tuple(args))
-            cols = [d[0] for d in c.description]
-            out = [dict(zip(cols, r)) for r in c.fetchall()]
-    except Exception:
-        return []
-    return out
+            rows = c.fetchall()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"obs overview: usage rows failed: {e}")
+        return [], False
+    for bk, tz, model_key, model_raw, source, i_in, i_out, i_cr, i_cw, i_rz in rows:
+        out.append({
+            "created_at": f"{bk}{tz or ''}",
+            "model_key": model_key, "model_raw": model_raw, "source": source,
+            "input_tokens": i_in, "output_tokens": i_out,
+            "cache_read_tokens": i_cr, "cache_write_tokens": i_cw,
+            "reasoning_tokens": i_rz,
+        })
+    return out, True
 
-def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int]:
-    """(在线设备数, 总数) —— 按可见性口径过滤 runtime_credentials。
+
+def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int, bool]:
+    """(在线设备数, 总数, 是否取到) —— 按可见性口径过滤 runtime_credentials。
 
     `runtime_credentials` 归 runtime：可见性三口径（非个人组织按 org_id / 指定仓库
     global+本人+该仓 / 其余 global+本人）在归属域解析（`_cred_visibility_where` 同源，
@@ -224,7 +245,7 @@ def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int
             uname=user.get("username") or "", repo_keys=repo_keys)
     except Exception as e:
         log.warning(f"obs overview: credential rows failed: {e}")
-        return 0, 0
+        return 0, 0, False
     now = datetime.now(timezone.utc)
     _now_ts = now.timestamp()
     total = online = 0
@@ -238,7 +259,30 @@ def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int
                 pass
         elif (status or "") == "online":
             online += 1
-    return online, total
+    return online, total, True
+
+
+# stale 归因只看最近一段：rollup 是否新鲜取决于近期事件写，与展示 range 长度无关。
+_STALE_ATTRIBUTION_WINDOW_SECONDS = 600.0
+
+
+def _stale_reason() -> str:
+    """Issue #6742：rollup 回退 live 时的滞后归因。
+
+    近期（600s）有非幂等写读超时未落定 → ``event_write_failure``，否则归 rollup
+    作业自身（``rollup_lag``）。写歧义按窗口读取，滑出窗口即恢复，不会在历史任意
+    一次歧义后永久停在 event_write_failure。读数失败一律回退 rollup_lag，不虚构归因。
+    """
+    try:
+        from src.kernel.gsb import metrics as _gsb_metrics
+        snapshot = _gsb_metrics.write_ambiguous_snapshot(
+            window_seconds=_STALE_ATTRIBUTION_WINDOW_SECONDS)
+        if int(snapshot.get("total") or 0) > 0:
+            return "event_write_failure"
+    except Exception as e:  # noqa: BLE001 - 归因失败不影响总览返回
+        log.debug(f"obs overview: stale reason probe failed: {e}")
+    return "rollup_lag"
+
 
 def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAULT_RANGE) -> Dict[str, Any]:
     """总览聚合。越权仓库抛 RepoNotVisible（路由层转 404）。"""
@@ -249,12 +293,26 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     start = now - timedelta(seconds=span)
 
     repo_keys = _scope_keys(user, repo)
-    tasks = _fetch_tasks(repo_keys)
-    # 粗筛窗口：比精确窗口多留 1 天，兼容不同后端的墙钟口径差异（精确分桶/累加仍在 Python 侧）。
-    # 2026-12-03: 之前不带时间条件，Token 卡片与模型占比永远是全量累计，而且每次刷新拉整表。
     from src.kernel.time_utils import db_now_str
-    usage = _fetch_usage(repo_keys, since=db_now_str(-(span + 86400)))
-    engines_online, engines_total = _fetch_engines(user, repo_keys)
+    since = db_now_str(-(span + 86400))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_tasks = pool.submit(_fetch_tasks, repo_keys, since)
+        f_usage = pool.submit(_fetch_usage, repo_keys, since)
+        f_engines = pool.submit(_fetch_engines, user, repo_keys)
+        tasks, tasks_ok = f_tasks.result()
+        usage, usage_ok = f_usage.result()
+        engines_online, engines_total, engines_ok = f_engines.result()
+
+    # 读不到的段点名进 degraded，其聚合值下发 null —— 空数组/全 0 桶与「真 0」在前端
+    # 不可区分，前者会被画成「平台没有任务/没有设备」。
+    degraded: List[str] = []
+    if not tasks_ok:
+        degraded.append("tasks")
+    if not usage_ok:
+        degraded.append("tokens")
+    if not engines_ok:
+        degraded.append("engines")
 
     # ---- 任务：窗口内 + 分桶 ----
     nbuckets = max(1, span // bucket)
@@ -320,7 +378,8 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
             continue
         tot = i_in + i_out + i_c + i_r
         tokens_total += tot
-        mk = u.get("model_key") or "unknown"
+        mk = effective_model(u.get("model_key"), u.get("model_raw"))
+        # 无有效模型的 token 折算到哨兵行（Issue #6456）——占比可见即可观测缺模型名的量级。
         model_agg[mk] = model_agg.get(mk, 0) + tot
         t_in[_i] += i_in
         t_out[_i] += i_out + i_r          # reasoning 并入 output（多数厂商按 output 计价）
@@ -346,16 +405,35 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
         "source": "live",           # live=直查原始表；rollup=读聚合表（P1-2）
     }
     # P1-2：趋势优先读 rollup（跨机可见、重启不丢、表大了也不慢）；无数据则回退直查
+    _rollup_used = False
+    _rollup_considered = len(repo_keys) <= 200
     try:
         from src.domains.insight.observability import metric_rollup
-        dims = [_repo_dim(k) for k in repo_keys] if len(repo_keys) <= 200 else []
+        dims = [_repo_dim(k) for k in repo_keys] if _rollup_considered else []
         rolled = metric_rollup.overview_trends(dims, start, bucket, nbuckets) if dims else None
         if rolled:
             charts["task_outcome"] = rolled["task_outcome"]
             charts["token_trend"] = rolled["token_trend"]
             charts["source"] = "rollup"
+            _rollup_used = True
     except Exception as e:
         log.warning(f"obs overview: rollup trends failed, fallback to live: {e}")
+
+    # Issue #6742：回退 live 时显式标注滞后原因，避免把「事件写失败导致 rollup 停摆」
+    # 误判成 rollup 作业自身问题。写歧义计数是事件写未落定的直接证据。
+    # 仅「本可读 rollup 却回退」才算 stale；仓库过多主动跳过 rollup、或可见仓库为空
+    # 都属正常 live 口径（空结果不是 lag）。
+    if _rollup_considered and repo_keys and not _rollup_used:
+        charts["stale_reason"] = _stale_reason()
+
+    # 降级段整段下发 null。趋势已由 rollup 供给时（另一条数据源）不算降级，
+    # 但 model_share 只来自直查，直查失败就没有可信来源。
+    if not tasks_ok and not _rollup_used:
+        charts["task_outcome"] = None
+    if not usage_ok:
+        charts["model_share"] = None
+        if not _rollup_used:
+            charts["token_trend"] = None
 
     return {
         "range": range_str,
@@ -367,13 +445,14 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
             "restricted": True,
         },
         "kpis": {
-            "queue_depth": queue_depth,
-            "success_rate": success_rate,
-            "p95_duration_s": _p95(durations),
-            "engines_online": engines_online,
-            "engines_total": engines_total,
-            "tokens": tokens_total,
+            "queue_depth": queue_depth if tasks_ok else None,
+            "success_rate": success_rate if tasks_ok else None,
+            "p95_duration_s": _p95(durations) if tasks_ok else None,
+            "engines_online": engines_online if engines_ok else None,
+            "engines_total": engines_total if engines_ok else None,
+            "tokens": tokens_total if usage_ok else None,
         },
+        "degraded": degraded,
         "charts": charts,
     }
 

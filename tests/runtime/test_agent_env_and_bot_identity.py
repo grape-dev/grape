@@ -62,7 +62,7 @@ def test_s36_token_env_consistent_with_askpass(gitee_card):
 def test_s37_pipeline_bot_identity(gitee_card):
     """event_pipeline 提交身份走 resolve_bot_username 来源链（源码级 + 行为级）。"""
     import inspect
-    from src.api import event_pipeline
+    from src.domains.runtime.pipeline import event_pipeline
     src = inspect.getsource(event_pipeline)
     assert "resolve_bot_username(_prov)" in src
     assert 'from src.domains.mgmt.user.db import get_global_github_bot_username' not in \

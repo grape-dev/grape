@@ -67,32 +67,103 @@ def start_external_span(kind: str, target: str, attrs: dict | None = None):
     return span
 
 
+def current_trace_id(span=None) -> str:
+    """当前（或指定）span 的 32 hex trace id；未启用/无有效 span → ""。
+
+    与 ``snapshot_trace_context`` 的 trace 段同源：调用方用它给业务 ID
+    （如 worker job 的 ``_trace_id``）与 Trace 对齐，而不是另起随机值。
+    """
+    try:
+        if not otel_enabled():
+            return ""
+        from opentelemetry import trace
+        sc = (span.get_span_context() if span is not None
+              else trace.get_current_span().get_span_context())
+        if not sc or not sc.is_valid:
+            return ""
+        return format(sc.trace_id, "032x")
+    except Exception:
+        return ""
+
+
+def traceparent_header(span=None) -> str:
+    """W3C ``traceparent`` 头（``00-<trace_id>-<span_id>-<flags>``）；不可用 → ""。
+
+    与 ``snapshot_trace_context`` 的区别：这里返回**裸 header 值**，可直接写进
+    job payload（``_traceparent``）并由 ``feature_span(..., traceparent=...)``
+    恢复，不需要 ``"traceparent|"`` 前缀（task 行的存储格式）。
+    """
+    try:
+        if not otel_enabled():
+            return ""
+        from opentelemetry import trace
+        sc = (span.get_span_context() if span is not None
+              else trace.get_current_span().get_span_context())
+        if not sc or not sc.is_valid:
+            return ""
+        return "00-%s-%s-%s" % (
+            format(sc.trace_id, "032x"),
+            format(sc.span_id, "016x"),
+            format(sc.trace_flags, "02x"),
+        )
+    except Exception:
+        return ""
+
+
 @contextmanager
-def feature_span(name: str, attrs: dict | None = None):
+def feature_span(name: str, attrs: dict | None = None, *, traceparent: str = ""):
     """业务特性 span（A13：新增特性接入 Tempo 的最小切口）。
 
-    - name: span 名（如 ``org.provision`` / ``org.dispatch.create_child``）
-    - attrs: 业务属性（org_id/repo_key/action 等，不含凭据）
+    - name: span 名（如 ``worker_job.enqueue`` / ``org.dispatch.create_child``）
+    - attrs: 业务属性（provider_id/job_type/job_id 等，不含凭据）
+    - traceparent: 上游 W3C traceparent；给出且有效时本 span 挂到同一 trace 的该
+      span 之下（跨进程链路：mgmt → job payload → Worker → report）。
     - OTel 未启用时零开销空上下文；异常记录 error.type/error.message。
     """
     if not otel_enabled():
         yield None
         return
     from opentelemetry import trace
-    tracer = trace.get_tracer("grape.feature")
-    with tracer.start_as_current_span(name) as span:
-        for k, v in (attrs or {}).items():
+    token = None
+    if traceparent:
+        token = _attach_traceparent(traceparent)
+    try:
+        tracer = trace.get_tracer("grape.feature")
+        with tracer.start_as_current_span(name) as span:
+            for k, v in (attrs or {}).items():
+                try:
+                    span.set_attribute(str(k)[:60], str(v)[:200])
+                except Exception as _attr_err:  # noqa: BLE001 — 埋点失败不阻断业务
+                    logging.getLogger(__name__).debug(
+                        f"otel span attribute skipped: {_attr_err}")
             try:
-                span.set_attribute(str(k)[:60], str(v)[:200])
+                yield span
+            except Exception as e:
+                span.set_attribute("error.type", type(e).__name__)
+                span.set_attribute("error.message", str(e)[:200])
+                span.record_exception(e)
+                raise
+    finally:
+        if token is not None:
+            try:
+                from opentelemetry import context as _otel_ctx
+                _otel_ctx.detach(token)
             except Exception:
                 pass
-        try:
-            yield span
-        except Exception as e:
-            span.set_attribute("error.type", type(e).__name__)
-            span.set_attribute("error.message", str(e)[:200])
-            span.record_exception(e)
-            raise
+
+
+def _attach_traceparent(traceparent: str):
+    """把 W3C traceparent 恢复成上下文并 attach；无效/异常返回 None（fail-open）。"""
+    try:
+        from opentelemetry import context as _otel_ctx
+        from opentelemetry.trace import get_current_span
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+        ctx = TraceContextTextMapPropagator().extract({"traceparent": str(traceparent)})
+        if not get_current_span(ctx).get_span_context().is_valid:
+            return None
+        return _otel_ctx.attach(ctx)
+    except Exception:
+        return None
 
 
 def annotate_current_span(**attrs: object) -> None:
@@ -381,11 +452,98 @@ class _RelayBackoffPolicy:
             self._warned = False
 
 
+_CA_ENV_VARS = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE")
+_ca_warned: set = set()
+_ca_warn_lock = threading.Lock()
+
+
+def _warn_ca_fallback(rejected_var: str, rejected_path: str,
+                      target_var: str, target_path: str) -> None:
+    """对环境变量给出的无效 CA 路径告警一次：含实际解析路径、来源变量名、降级目标。"""
+    key = (rejected_var, rejected_path, target_var, target_path)
+    with _ca_warn_lock:
+        if key in _ca_warned:
+            return
+        _ca_warned.add(key)
+    target = f"{target_var}: {target_path}" if target_path else f"{target_var} (verify=True)"
+    try:
+        logging.getLogger(_RELAY_LOG_NAME).warning(
+            "OTel relay TLS CA ignored: %s=%s does not exist; falling back to %s",
+            rejected_var, rejected_path, target)
+    except Exception:
+        return
+
+
+def resolve_ca_bundle() -> dict:
+    """解析 relay POST 使用的可信 CA（惰性，kernel import 期不引入 requests/certifi）。
+
+    返回 ``{"verify", "path", "source_var", "exists", "fallback"}``：
+    - 环境变量（REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE / SSL_CERT_FILE）指向存在的文件时才采用；
+    - 否则退回运行机 ``certifi.where()``，再不可用则用 ``ssl.get_default_verify_paths()``
+      的 cafile/capath 显式路径（存在才用），仍不存在才回落 ``verify=True``；
+    - 每次因无效路径降级都告警一次，含解析路径与来源变量名（不静默）。
+
+    显式路径是硬要求：``verify=True`` 会让 requests 重新合并
+    REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE，宿主机注入的无效本机路径会再次触发 OSError。
+    """
+    rejected: list[tuple[str, str]] = []
+    for var in _CA_ENV_VARS:
+        value = (os.environ.get(var) or "").strip()
+        if not value:
+            continue
+        if os.path.isfile(value):
+            for bad_var, bad_path in rejected:
+                _warn_ca_fallback(bad_var, bad_path, var, value)
+            return {"verify": value, "path": value, "source_var": var,
+                    "exists": True, "fallback": False}
+        rejected.append((var, value))
+
+    try:
+        import certifi
+        cert_path = certifi.where() or ""
+    except Exception:
+        cert_path = ""
+    if cert_path and os.path.isfile(cert_path):
+        info = {"verify": cert_path, "path": cert_path, "source_var": "certifi",
+                "exists": True, "fallback": bool(rejected)}
+    else:
+        sys_path = _system_ca_path()
+        info = {"verify": sys_path or True, "path": sys_path,
+                "source_var": "system", "exists": bool(sys_path),
+                "fallback": bool(rejected)}
+    for bad_var, bad_path in rejected:
+        _warn_ca_fallback(bad_var, bad_path, info["source_var"], info["path"])
+    return info
+
+
+def _system_ca_path() -> str:
+    """运行机系统信任库的显式路径：cafile 存在优先，否则 capath 目录存在即用。
+
+    ``ssl.get_default_verify_paths()`` 同时读取 SSL_CERT_FILE/SSL_CERT_DIR，但无效
+    的环境路径不会让 cafile/capath 指向它（只有真实存在的文件才会填进 cafile），
+    这里再用 isfile/isdir 兜底过滤。
+    """
+    import ssl
+
+    paths = ssl.get_default_verify_paths()
+    if paths.cafile and os.path.isfile(paths.cafile):
+        return paths.cafile
+    if paths.capath and os.path.isdir(paths.capath):
+        return paths.capath
+    return ""
+
+
 def _default_relay_post(url: str, payload: bytes, headers: dict, timeout: float):
     """默认 POST 实现。requests 由 opentelemetry-exporter-otlp-proto-http 传递依赖提供
-    （该 exporter 的 HTTP transport 本身就是 requests），worker 包无需新增依赖。"""
+    （该 exporter 的 HTTP transport 本身就是 requests），worker 包无需新增依赖。
+
+    verify 显式取自 ``resolve_ca_bundle()``：路径有效时 requests 不再合并
+    REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE，宿主机注入的本机路径无法再劫持校验。
+    """
     import requests
-    return requests.post(url, data=payload, headers=headers, timeout=timeout)
+    verify = resolve_ca_bundle()["verify"]
+    return requests.post(url, data=payload, headers=headers, timeout=timeout,
+                         verify=verify)
 
 
 class _RelaySpanExporter:

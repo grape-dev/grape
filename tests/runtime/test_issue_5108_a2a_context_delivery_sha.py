@@ -84,7 +84,7 @@ def test_non_inspector_without_sha_is_untouched():
 
 
 def _seed_event(context="PR #39 以 477b9aa 为基准", pr_number="39"):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM events WHERE repo_key=?", (REPO_KEY,))
@@ -106,7 +106,7 @@ def _event_payload(seq):
 
 def test_dispatch_applies_authority_and_persists_echo(monkeypatch):
     import src.domains.runtime.engine.repogit as repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     monkeypatch.setattr(repogit, "resolve_pr_head_from_api",
                         lambda *a, **k: {"sha": NEW_SHA, "ref": "feat/issue-39", "reason": ""})
@@ -137,7 +137,7 @@ def test_dispatch_applies_authority_and_persists_echo(monkeypatch):
 
 def test_dispatch_annotation_survives_unreachable_pr(monkeypatch):
     import src.domains.runtime.engine.repogit as repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     monkeypatch.setattr(repogit, "resolve_pr_head_from_api",
                         lambda *a, **k: {"sha": "", "ref": "",

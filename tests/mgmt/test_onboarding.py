@@ -12,7 +12,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 
 from src.kernel.session_manager import db, db_lock
 from src.domains.mgmt.user import db as user_db
-from src.api import onboarding as ob_mod
+from src.domains.runtime import onboarding as ob_mod
 from src.api.session_store import get_issue_stage
 
 

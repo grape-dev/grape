@@ -40,7 +40,7 @@ def _ensure_tables():
 
 def test_get_pipeline_config_returns_display_name_from_db():
     """DB 场景：get_pipeline_config 返回 display_name，优先于 name。"""
-    from src.api.pipeline_config import create_custom_scene, get_pipeline_config
+    from src.domains.mgmt.pipeline_config import create_custom_scene, get_pipeline_config
     create_custom_scene(
         scene_id="test_dn_scene",
         name="内部名A",
@@ -57,7 +57,7 @@ def test_get_pipeline_config_returns_display_name_from_db():
 
 def test_get_pipeline_config_falls_back_to_name_when_no_display_name():
     """display_name 为空时回退 name，不报错不空白。"""
-    from src.api.pipeline_config import create_custom_scene, get_pipeline_config
+    from src.domains.mgmt.pipeline_config import create_custom_scene, get_pipeline_config
     create_custom_scene(
         scene_id="test_no_dn",
         name="只有name",
@@ -74,7 +74,7 @@ def test_get_pipeline_config_falls_back_to_name_when_no_display_name():
 
 def test_get_pipeline_config_returns_none_for_missing_scene():
     """不存在的 scene_id 且无 market/file 回退时返回 None。"""
-    from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
     cfg = get_pipeline_config("nonexistent_scene_xyz_12345", repo_key="gitcode:nonexistent/repo")
     # 可能回退到 default file scene，若返回非 None 则 display_name 必须有值
     if cfg is not None:
@@ -85,7 +85,7 @@ def test_get_pipeline_config_returns_none_for_missing_scene():
 def test_get_pipeline_config_market_template_has_display_name():
     """scene_market 官方模板分支返回 display_name。"""
     from src.kernel.session_manager import db, db_lock
-    from src.api.pipeline_config import get_pipeline_config
+    from src.domains.mgmt.pipeline_config import get_pipeline_config
 
     # 插入一条 official 模板
     with db_lock:

@@ -41,6 +41,11 @@ ENTRY_MODULES = {
 }
 
 _ROLE = (os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower()
+# `single` 是 deploy/Dockerfile 单容器 main:app 的角色：它没有 peer，自己就是 legacy 全集。
+# `server` 是 deploy/docker-compose.yml 与 systemd 单元给 mgmt 进程用的部署角色，入口模块
+# 仍是 `src.api.grape_server`。两者都必须像无角色的 main:app 一样合并四进程契约；
+# 其余四进程角色才只出本进程 spec。
+_MERGE_ROLES = ("", "mgmt", "server", "single")
 
 # Issue #4326：peer 是**局部渲染**（只出本进程 spec），不得校验全局基线——
 # 否则 worker/event/insight 单进程同样缺组 → custom_openapi 必抛 → peers 恒空。
@@ -212,7 +217,7 @@ def _prune_unmounted_whitelisted_paths(merged: dict,
 
 
 def compose_contract(own_app) -> dict:
-    """构造对外契约（无门禁）：非 mgmt 进程返回自身 spec；mgmt 合并四进程 + legacy 补齐。
+    """构造对外契约（无门禁）：`_MERGE_ROLES` 内角色合并四进程 + legacy 补齐，其余只返回自身 spec。
 
     Issue #4326：自身渲染与 peer 渲染都传 `check_baseline=False`（合并前不做门禁），
     合并后由 `build_contract` / `dump_contract` 对**合并结果**执行完整性校验。
@@ -220,7 +225,7 @@ def compose_contract(own_app) -> dict:
     from src.api.openapi import attach_contract_meta, custom_openapi, legacy_only_contract_spec
 
     own = custom_openapi(own_app, check_baseline=False)
-    if _ROLE and _ROLE != "mgmt":
+    if _ROLE not in _MERGE_ROLES:
         return own
 
     sources: list[dict] = []

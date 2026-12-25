@@ -9,6 +9,7 @@ from typing import Any
 from ...channel.capability import Capability
 from ...channel.message import OutboundMessage, SendResult
 from ...channel.types import MsgType
+from ..common.outbound import redact_payload, retry_after_seconds
 from .markdown import TELEGRAM_TEXT_LIMIT, format_html, split_text
 from .resolvers import (
     TelegramMediaFetcher,
@@ -83,20 +84,6 @@ async def _default_http_multipart(url: str, fields: dict, file_field: str,
     return resp.status_code, dict(resp.headers), (body if isinstance(body, dict) else {})
 
 
-def _retry_after_seconds(headers: dict, body: dict) -> float:
-    raw = None
-    if isinstance(body, dict):
-        params = body.get("parameters") if isinstance(body.get("parameters"), dict) else {}
-        raw = params.get("retry_after")
-    if raw is None:
-        raw = (headers or {}).get("Retry-After") or (headers or {}).get("retry-after")
-    try:
-        value = float(raw) if raw is not None else 1.0
-    except Exception:
-        value = 1.0
-    return max(0.0, min(value, 60.0))
-
-
 class TelegramClient:
 
     def __init__(self, token: str, *,
@@ -132,14 +119,14 @@ class TelegramClient:
         while True:
             status, headers, body = await self._http_post(
                 self._url(method), body_in, timeout or self._timeout)
-            self.calls.append({"method": method, "payload": _redacted_payload(body_in),
+            self.calls.append({"method": method, "payload": redact_payload(body_in),
                                "status": status})
             if status == 429 or (isinstance(body, dict) and body.get("error_code") == 429):
                 self.rate_limited += 1
                 if attempt >= self._max_retries:
                     raise TelegramApiError(
                         f"{method} rate limited after {attempt + 1} attempts", code=429)
-                delay = _retry_after_seconds(headers, body if isinstance(body, dict) else {})
+                delay = retry_after_seconds(headers, body if isinstance(body, dict) else {}, body_params=True)
                 log.info("[telegram] %s 429, retry in %.1fs (attempt %s)",
                          method, delay, attempt + 1)
                 await self._sleep(delay)
@@ -218,8 +205,8 @@ class TelegramClient:
                 if attempt >= self._max_retries:
                     raise TelegramApiError(
                         f"{method} rate limited after {attempt + 1} attempts", code=429)
-                delay = _retry_after_seconds(
-                    headers, body if isinstance(body, dict) else {})
+                delay = retry_after_seconds(
+                    headers, body if isinstance(body, dict) else {}, body_params=True)
                 log.info("[telegram] %s 429 (multipart), retry in %.1fs (attempt %s)",
                          method, delay, attempt + 1)
                 await self._sleep(delay)
@@ -239,17 +226,6 @@ def _as_int(value: Any) -> Any:
         return int(value)
     except Exception:
         return value
-
-
-def _redacted_payload(payload: dict) -> dict:
-    if not isinstance(payload, dict):
-        return {}
-    redacted = dict(payload)
-    for key in ("token", "bot_token"):
-        if key in redacted:
-            redacted[key] = "***"
-    return redacted
-
 
 
 class TelegramSender:

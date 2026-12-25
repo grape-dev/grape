@@ -34,6 +34,7 @@ configs/cubesandbox-config.json
 configs/runtime-config.json
 configs/patrol-config.json
 configs/vlm-config.json
+configs/grape-context.json
 configs/SETUP-GUIDE.md
 skills/custom/
 skills/repo/
@@ -75,6 +76,8 @@ temp/
 .codeartsdoer/AGENTS.md
 # Backup files
 *.bak
+*.bak-*
+*.rotation.lock
 
 # Duplicate skills (moved to skills/)
 .codeartsdoer/skills/
@@ -105,6 +108,8 @@ scripts/check_*.py
 # 例外：门禁脚本（Makefile lint / rds_gate.sh 引用），必须入库，否则别人 clone 后门禁直接红
 !scripts/check_undefined_names.py
 !scripts/check_async_blocking.py
+# Issue #7748：runtime→api 导入边界棘轮门禁（Makefile lint 引用）
+!scripts/check_import_boundaries.py
 # Issue #4158：Makefile lint / scripts/check-all.sh / .github/workflows/lint.yml 引用的门禁脚本
 !scripts/check_duplicate_defs.py
 !scripts/check_f811.py
@@ -113,10 +118,19 @@ scripts/check_*.py
 !scripts/check_metric_collectable.py
 # Issue #4295：db_lock 锁内外部 IO 门禁（Makefile lint 引用）
 !scripts/check_db_lock_external_io.py
+# Issue #5417：门禁环境前置探测（Makefile gate-env / lint / test 引用）
+!scripts/check_gate_env.py
 # Issue #4338：前端浏览器基线 + 产物语法门禁（check-all.sh / CI / 部署构建线引用）
 !scripts/check_frontend_syntax_target.py
+!scripts/check_shell_inline_handlers.py
 # Issue #4479：仓库级技能 Prerequisites 引用的 grape CLI 解释器环境自检/自修复脚本
 !scripts/check_grape_cli_env.py
+# Issue #7578：依赖清单驱动预检（check-all.sh / doctor.py 引用；审查环境缺包会让 pytest 收集整体中断）
+!scripts/check_declared_deps.py
+# Issue #7697：worker 运行期 Gradle/Android SDK 环境预检（entrypoint 与调用方引用，须入库）
+!scripts/check_gradle_android_env.py
+# Issue #7250：表归属清单 ↔ information_schema 比对（验收口径，运维/CI 需复现）
+!scripts/check_table_ownership_residency.py
 scripts/clean_*.py
 !scripts/clean_empty_strings_to_null.py
 scripts/batch_*.py
@@ -124,6 +138,7 @@ scripts/clear_*.py
 scripts/find_*.py
 scripts/phase1_*.py
 scripts/sync_*.py
+!scripts/sync_templates.py
 scripts/trigger_*.py
 scripts/upgrade_*.py
 !scripts/upgrade_autopilot_engine_uids.py
@@ -142,8 +157,14 @@ scripts/check-*-*.py
 !scripts/check_lib_query_names.py
 # Issue #2227：grape CLI 能力漂移守卫（进入 check-all.sh，须入库）
 !scripts/check_grape_cli_drift.py
+# Issue #7034：预装工具链基线一致性与下限门禁（进入 check-all.sh，须入库）
+!scripts/check_runtime_baseline.py
 # Issue #3796：场景分类 slug 门禁（linux-backend CI 引用，须入库）
 !scripts/check_category_slugs.py
+# Issue #7651：锁内重活门禁（Makefile lint 引用）
+!scripts/check_lock_heavy_ops.py
+!scripts/check_read_path_lock.py
+!scripts/check_im_seen_dedup.py
 scripts/verify-*-*.py
 scripts/install-worker.sh.bak.*
 start-cluster.sh
@@ -164,6 +185,9 @@ skills/
 !.grape/skills/org/**
 !.grape/skills/qa/
 !.grape/skills/qa/**
+# 由 grape-skills 同步，源码在上游维护。
+/.grape/skills/qa/auto-testing/proj-qa/
+/.grape/skills/qa/code-quality/open-source-compliance-review/
 trace_*.py
 diag_*.py
 configs/scene-sync.json
@@ -217,7 +241,10 @@ src/**/data/
 build/
 .env*
 !.env.example
+!.env.docker.example
 !configs/*.env.example
+# llm-broker 数据面 env（systemd EnvironmentFile）：含 GRAPE_LLM_TOKEN_SECRET
+deploy/llm_broker.env
 
 # 运维快照：含内部库/视图真实名称，不入公开仓库
 docs/weekly-11/view-allowlist.txt
@@ -246,3 +273,7 @@ genapi.db*.json
 
 # 测试运行产物（sqlite 迁移报告/临时库），不入库
 tests/data/
+e2e-tests/**/.work/
+
+# e2e screenshots are runtime artifacts, not source
+tests/e2e/artifacts/

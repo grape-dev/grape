@@ -48,8 +48,6 @@ export const STATUS_KIND = {
   3: 'failed',
   4: 'cancelled',
   5: 'skipped',
-  // Issue #6539: previous stage failed but later stages already advanced.
-  6: 'failed_passed',
 }
 
 export function normalizeStage(value) {

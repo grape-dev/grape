@@ -1,5 +1,6 @@
 """组织仓库 AI 分析与输出分支相关 API。"""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import hashlib
 import json
@@ -77,6 +78,7 @@ def context(org_id: str, repo_key: str,
 @router.post("/{org_id}/repo-map/{repo_key:path}/ai-result",
              operation_id="org_repo_map_ai_result",
              summary="Save AI repository analysis result")
+@audited
 def save_ai_result(org_id: str, repo_key: str, body: AIResultBody,
                    user: dict = Depends(require_org_api_user)):
     _require_team_org(org_id)
@@ -122,6 +124,7 @@ def docs(org_id: str, user: dict = Depends(require_org_api_user)):
 @router.post("/{org_id}/repo-analysis/run",
              operation_id="org_repo_analysis_run",
              summary="Trigger AI analysis (manual)")
+@audited
 def run_analysis(org_id: str, body: RunAnalysisBody,
                  user: dict = Depends(require_no_session_token)):
     org = _require_team_org(org_id)
@@ -164,6 +167,7 @@ def status(org_id: str, repo_key: str = "",
 @router.post("/{org_id}/repo-analysis/automation/ensure",
              operation_id="org_repo_analysis_automation_ensure",
              summary="Ensure the daily analysis automation task")
+@audited
 def ensure_automation(org_id: str, user: dict = Depends(require_no_session_token)):
     _require_team_org(org_id)
     _require_admin(user["id"], org_id)

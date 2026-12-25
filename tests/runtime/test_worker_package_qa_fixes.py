@@ -162,6 +162,9 @@ class TestBuildPackageVersionFreshness:
         monkeypatch.setattr(wp, "WHEELS_DIR", os.path.join(str(tmp_path), "wheels"))
         monkeypatch.setattr(wp, "_pip_download_wheels",
                             lambda dest, platform_args, py_version: 0)
+        # 本用例只校验版本戳新鲜度，不预置依赖 wheel：不实跑 git 源构建（否则快照含
+        # 单个 wheel 却缺依赖，触发 build_package 的快照完备性 fail-closed）。
+        monkeypatch.setattr(wp, "_build_local_wheel_git", lambda dest: True)
         monkeypatch.setattr(wp, "_ensure_grape_cli_wheel", lambda whl_dir: whl_dir)
         uv_dir = tmp_path / "uv_python"
         uv_dir.mkdir()

@@ -232,7 +232,7 @@ def test_workspace_reset_endpoint_idempotent_and_audited(tmp_path, monkeypatch):
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
 
     events = []
-    monkeypatch.setattr("src.api.event_store.append_event",
+    monkeypatch.setattr("src.domains.runtime.event_store.append_event",
                         lambda **kw: events.append(kw) or 1)
 
     # 不存在 → 幂等成功
@@ -308,7 +308,7 @@ def test_workspace_reset_endpoint_error_returns_non_2xx(tmp_path, monkeypatch):
     monkeypatch.setattr(repogit, "issue_dir_for", lambda *a, **kw: str(workdir))
     monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "4429")))
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.append_event", lambda **kw: 1)
+    monkeypatch.setattr("src.domains.runtime.event_store.append_event", lambda **kw: 1)
 
     def _boom(*a, **kw):
         raise RuntimeError("worktree busy")
@@ -330,7 +330,7 @@ def test_workspace_reset_endpoint_archive_refused_returns_409(tmp_path, monkeypa
     monkeypatch.setattr(repogit, "issue_dir_for", lambda *a, **kw: str(workdir))
     monkeypatch.setattr(issues_routes, "_rt_db", _FakeDb(("gitcode:owner/repo", "4429")))
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
-    monkeypatch.setattr("src.api.event_store.append_event", lambda **kw: 1)
+    monkeypatch.setattr("src.domains.runtime.event_store.append_event", lambda **kw: 1)
     monkeypatch.setattr(repogit, "cleanup_issue_worktree", lambda *a, **kw: False)
 
     with pytest.raises(HTTPException) as ei:

@@ -161,6 +161,48 @@ class TestAssessResultValidity:
         assert "empty_delivery" in rv.zero_delivery_categories()
 
 
+class TestIssue7140RoutingHandoffRelease:
+    """Issue #7140：成功 A2A 交办替代路由/门控节点的身份复述校验。"""
+
+    def test_issue_handoff_releases_identity_restatement(self):
+        out = {"actions": ["A2A handoff to coding"],
+               "conclusion": "已交办 coding 继续实现", "next_step": "a2a_coding"}
+        text = json.dumps(out, ensure_ascii=False)
+        released = rv.assess_result_validity(
+            text, issue_id="#7140", agent_type="issue",
+            structured_output=out, a2a_handoff_ok=True)
+        assert released["valid"] is True
+        # 未成功交办时同一输出仍按退化输出拦截（放行只认一手交办证据）。
+        blocked = rv.assess_result_validity(
+            text, issue_id="#7140", agent_type="issue",
+            structured_output=out, a2a_handoff_ok=False)
+        assert blocked["outcome"] == rv.OUTCOME_BLOCKED
+        assert blocked["code"] == rv.CODE_UNRELATED_OUTPUT
+
+    def test_issue_handoff_releases_plain_json_document(self):
+        payload = json.dumps({"message": "已交办下游"}, ensure_ascii=False)
+        r = rv.assess_result_validity(
+            payload, issue_id="#7140", agent_type="issue", a2a_handoff_ok=True)
+        assert r["valid"] is True
+
+    def test_coding_handoff_does_not_release_identity(self):
+        # coding 的交付物是代码/分支：交办 qa 不能替代本单身份匹配。
+        out = {"actions": ["handoff to qa"], "conclusion": "done", "next_step": "a2a_qa"}
+        text = json.dumps(out, ensure_ascii=False)
+        r = rv.assess_result_validity(
+            text, issue_id="#7140", agent_type="coding",
+            structured_output=out, a2a_handoff_ok=True)
+        assert r["outcome"] == rv.OUTCOME_BLOCKED
+        assert r["code"] == rv.CODE_UNRELATED_OUTPUT
+
+    def test_qa_handoff_does_not_release_identity(self):
+        payload = json.dumps({"review": "pass"}, ensure_ascii=False)
+        r = rv.assess_result_validity(
+            payload, issue_id="#7140", agent_type="qa", a2a_handoff_ok=True)
+        assert r["outcome"] == rv.OUTCOME_BLOCKED
+        assert r["code"] == rv.CODE_UNRELATED_OUTPUT
+
+
 class TestTokenBudgetCompaction:
     def _messages(self, n, size):
         return [{"type": "text", "data": "x" * size} for _ in range(n)]

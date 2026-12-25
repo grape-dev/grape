@@ -91,12 +91,12 @@ def test_s26_issue_web_url_from_card(gitee_card):
     assert issue_web_url("gitcode:o/r", 5) == "https://gitcode.com/o/r/issues/5"
     assert issue_web_url("github:o/r", 5) == "https://github.com/o/r/issues/5"
     assert issue_web_url("gitlab:o/r", 5) == "https://gitlab.com/o/r/-/issues/5"
-    assert pr_web_url("gitlab:o/r", 7) == "https://gitlab.com/o/r/merge_requests/7"
-    assert pr_web_url("github:o/r", 7) == "https://github.com/o/r/pulls/7"
+    assert pr_web_url("gitlab:o/r", 7) == "https://gitlab.com/o/r/-/merge_requests/7"
+    assert pr_web_url("github:o/r", 7) == "https://github.com/o/r/pull/7"
 
 
 def test_s26_issues_center_delegates(gitee_card):
-    from src.api.issues_center import _vcs_issue_url
+    from src.domains.runtime.issues_center import _vcs_issue_url
     assert _vcs_issue_url("gitee:o/r", 9) == "https://gitee.com/o/r/issues/9"
     assert _vcs_issue_url("gitlab:o/r", 9) == "https://gitlab.com/o/r/-/issues/9"
     assert _vcs_issue_url("gitcode:o/r", 9) == "https://gitcode.com/o/r/issues/9"

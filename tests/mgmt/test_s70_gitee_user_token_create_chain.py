@@ -55,7 +55,7 @@ def _cleanup_issues():
 
 def test_s70_gitee_user_token_derived(_no_preauth_user):
     """RED→GREEN：gitee 仓建单，用户 token 按 provider 派生（非 gitcode 链）。"""
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     _cleanup_issues()
     body = TaskCreateBody(repo_key=REPO_KEY, title="S70 gitee user token",
                           description="s70", assignee="", scene_id="",
@@ -73,9 +73,9 @@ def test_s70_gitee_user_token_derived(_no_preauth_user):
 
     with patch("src.api.deps._get_oauth_token_from_identity",
                side_effect=_identity_token_stub()), \
-         patch("src.api.issues_center._find_open_issue_by_title", side_effect=_fake_find), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", side_effect=_fake_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _fake_create), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=701):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=701):
         result = asyncio.run(create_task_via_issue(body, _no_preauth_user))
     assert result.get("ok") is True, f"create failed: {result}"
     # 修复后：token 来自 gitee 身份（非空即派生成功；当前实现取 gitcode 空串 → 400）
@@ -86,7 +86,7 @@ def test_s70_gitee_user_token_derived(_no_preauth_user):
 
 def test_s70_gitee_str_ident_preserved(_no_preauth_user):
     """RED→GREEN：gitee 字符串 issue ident（如 'IKSZ3I'）建单不 int() 崩、保原生形态。"""
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     _cleanup_issues()
     body = TaskCreateBody(repo_key=REPO_KEY, title="S70 gitee str ident",
                           description="s70", assignee="", scene_id="",
@@ -102,9 +102,9 @@ def test_s70_gitee_str_ident_preserved(_no_preauth_user):
 
     with patch("src.api.deps._get_oauth_token_from_identity",
                side_effect=_identity_token_stub()), \
-         patch("src.api.issues_center._find_open_issue_by_title", return_value=None), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", return_value=None), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _fake_create), \
-         patch("src.api.issues_center.ensure_issue_task", side_effect=_fake_ensure):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", side_effect=_fake_ensure):
         result = asyncio.run(create_task_via_issue(body, _no_preauth_user))
     assert result.get("ok") is True, f"create failed: {result}"
     assert result.get("issue_number") == "IKSZ3I"
@@ -113,7 +113,7 @@ def test_s70_gitee_str_ident_preserved(_no_preauth_user):
 
 def test_s70_gitcode_parity(_no_preauth_user):
     """特征锁：gitcode 仓（裸 key 同语义）仍走 gitcode 用户 token。"""
-    from src.api.issues_center import TaskCreateBody, create_task_via_issue
+    from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     _cleanup_issues()
     body = TaskCreateBody(repo_key=GC_REPO_KEY, title="S70 gitcode parity",
                           description="s70", assignee="", scene_id="",
@@ -129,9 +129,9 @@ def test_s70_gitcode_parity(_no_preauth_user):
 
     with patch("src.api.deps._get_oauth_token_from_identity",
                side_effect=_identity_token_stub()), \
-         patch("src.api.issues_center._find_open_issue_by_title", side_effect=_fake_find), \
+         patch("src.domains.runtime.issues_center._find_open_issue_by_title", side_effect=_fake_find), \
          patch("src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _fake_create), \
-         patch("src.api.issues_center.ensure_issue_task", return_value=702):
+         patch("src.domains.runtime.issues_center.ensure_issue_task", return_value=702):
         result = asyncio.run(create_task_via_issue(body, _no_preauth_user))
     assert result.get("ok") is True, f"create failed: {result}"
     assert seen.get("find_token") == "tok-gitcode-user"

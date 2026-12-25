@@ -12,3 +12,11 @@ grape_t_repo_credentials
 # 带 token 的身份解析、群成员映射、派发身份判定全部依赖这两张表的跨域视图。
 external_identities
 grape_accounts
+# Issue #6605：plugin 可见性（scope/owner_id，迁移 202612040006）与 rc 凭据
+# （owner=insight）的跨域视图——非 owner 库缺列/缺视图即读路径降级
+# （plugin_state 1054→registry-only；RepoBotToken rc miss→legacy 回落）。
+grape_t_plugin_registry
+# 插件调用审计（owner=mgmt，insight 只读视图）。insight 应用侧已改走 db_registry 的
+# mgmt 域路由连接，本视图只服务 insight 库上的直连 SQL（运维查询/报表）；
+# 实例的 docs/weekly-11/view-allowlist.txt 未登记时 --repair 会 DENY，只报告不补建。
+grape_t_plugin_call_logs

@@ -7,6 +7,7 @@ CLI `refresh --diff` 需要「版本 + 新增/删除/弃用端点」可读摘要
 """
 
 import json
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -179,6 +180,52 @@ def test_changelog_falls_back_to_checked_in_when_snapshot_missing(monkeypatch, t
     assert changelog["baseline_available"] is True
     assert changelog["added"] == sorted(current)
     assert changelog["removed"] == [checked_in_only]
+
+
+def test_changelog_degrades_when_checked_in_baseline_unreadable(monkeypatch, tmp_path):
+    """基线不可读（半截写盘/冲突残留）时按「不知道」降级，不得把错误桩写进契约根。
+
+    错误桩一旦落进 `help/api/openapi-baseline.json`，下一次渲染读它照样成功，新增清单
+    永久丢失且无从自愈；`refresh --diff` 也读不到 version/added/removed 三个键。
+    """
+    monkeypatch.setattr(app, "openapi_schema", None, raising=False)
+    target = tmp_path / "help" / "api"
+    target.mkdir(parents=True)
+    (target / "openapi-baseline.json").write_text('{"paths": {"api/a": ', encoding="utf-8")
+    monkeypatch.setattr(openapi_module, "_REPO_ROOT", str(tmp_path))
+
+    def _corrupt():
+        raise RuntimeError("released contract snapshot corrupt: (fixture)")
+
+    monkeypatch.setattr(deprecation_module, "latest_released_snapshot", _corrupt)
+
+    changelog = _render()["x-changelog"]
+
+    assert "error" not in changelog, f"基线不可读时写出了错误桩：{changelog.get('error')}"
+    assert changelog["baseline_available"] is False
+    assert changelog["version"]
+    assert changelog["added"] == [] and changelog["removed"] == []
+
+
+def test_checked_in_contract_copies_share_a_real_changelog():
+    """两份检入契约副本的 x-changelog 必须是真实变更对象且口径一致（CS8-05）。
+
+    重定基时基线损坏会让渲染层把 unreadable 桩写进基线；既有门禁只读 paths 与
+    可读性，审计面丢失不报错。基线与 download 副本不同批生成也会让两处 changelog
+    分叉（新增清单一边有一边没有）。
+    """
+    root = Path(__file__).resolve().parents[2]
+    changelogs = {}
+    for rel in ("help/api/openapi-baseline.json", "src/api/frontend/shell/openapi.json"):
+        data = json.loads((root / rel).read_text(encoding="utf-8"))
+        changelog = data.get("x-changelog")
+        assert isinstance(changelog, dict), f"{rel} 缺少 x-changelog"
+        assert "error" not in changelog, f"{rel} x-changelog 是渲染错误桩：{changelog['error']}"
+        for key in ("added", "removed", "deprecated"):
+            assert isinstance(changelog.get(key), list), f"{rel} x-changelog.{key} 必须是列表"
+        changelogs[rel] = changelog
+    baseline, copy = changelogs.values()
+    assert baseline == copy, "两份契约副本 changelog 口径分叉（未同批生成）"
 
 
 def test_changelog_marks_baseline_unavailable_when_both_sources_missing(monkeypatch, tmp_path):

@@ -63,7 +63,7 @@ def _clean():
 
 
 def _seed_source(payload, issue_id="#" + ISSUE, status="completed"):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=REPO, event_type="a2a_event", title="A2A: qa",
         issue_id=issue_id, source="a2a", agent_type="qa",

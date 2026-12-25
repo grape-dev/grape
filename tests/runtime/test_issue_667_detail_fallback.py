@@ -18,7 +18,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 from fastapi.testclient import TestClient
 from src.api.main import app
 from src.domains.runtime.routes import issues as issues_mod
-from src.api import event_pipeline as ep_mod
+from src.domains.runtime.pipeline import event_pipeline as ep_mod
 from src.kernel.session_manager import db, db_lock
 from src.domains.mgmt.auth import grape_account_db
 
@@ -31,14 +31,14 @@ REPO_KEY = f"gitcode:{OWNER}/{REPO}"
 
 
 def _jwt_access_token(user_id, username="test"):
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     return create_access_token(user_id, username, get_token_version(user_id))
 
 
 def _session_headers(repo_key=REPO_KEY, agent_type="vod"):
     import uuid
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"i667-{uuid.uuid4().hex}", repo_key=repo_key, agent_type=agent_type,
         user_id=(_uid["id"] if _uid else 0))
@@ -228,7 +228,7 @@ class TestInjectEnvBackfill:
 
     def test_inject_env_existing_row_no_extra_write(self):
         _clean(509)
-        from src.api.issues_center import ensure_issue_task
+        from src.domains.runtime.issues_center import ensure_issue_task
         cid = ensure_issue_task(REPO_KEY, 509, title="已有", event_type="issue_opened")
         env = {}
         evt = {"issue_id": "509", "event_type": "issue_comment", "payload": {}}
