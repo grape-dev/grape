@@ -4527,6 +4527,7 @@ def list_sandbox_providers(q: str = "", page: int = 1, page_size: int = 20,
     if use_paging:
         offset = (page - 1) * page_size
         rows = _filt[offset:offset + int(page_size)]
+    _is_admin = _is_platform_admin(user)
     result = []
     for r in rows:
         extra = json.loads(r[4]) if r[4] else {}
@@ -4536,7 +4537,7 @@ def list_sandbox_providers(q: str = "", page: int = 1, page_size: int = 20,
         _cred_missing = bool(cid and b is None)
         _scope = ((b[1] if b else "") or ("global" if (_is_system or _cred_missing) else ""))
         _mask_global = ((_scope == "global" or _cred_missing)
-                        and not _is_platform_admin(user))
+                        and not _is_admin)
         result.append({
             "id": r[0], "name": ((r[9] or "") or (b[0] if b else "")),
             "platform": r[1], "endpoint": ("" if _mask_global else r[2]),
@@ -4546,7 +4547,7 @@ def list_sandbox_providers(q: str = "", page: int = 1, page_size: int = 20,
             "user_id": (b[3] if b else ""),
             "repo_key": (b[4] if b else ""), "max_sandboxes": r[6] or 10,
             "updated_at": str(r[7]) if r[7] else "",
-            "runtime_credential_id": (0 if (_cred_missing or not _is_platform_admin(user))
+            "runtime_credential_id": (0 if (_cred_missing or not _is_admin)
                                       else (cid or 0)),
             "credential_ref_state": ("none" if not cid
                                     else ("missing" if _cred_missing else "ok")),
