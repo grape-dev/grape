@@ -675,6 +675,42 @@ def _launch_pipeline(pipeline, body: bytes, headers: dict, account: str,
     pipeline(body, headers, **kwargs)
 
 
+def list_inbox_events_after(*, after_created_at: str = "", after_id: str = "",
+                            tokens=(), limit: int = 0) -> list[dict]:
+    """按游标列出收件箱里命中 token 的事件行（mgmt 侧消费对账用只读口）。
+
+    runtime 仍是 `grape_t_webhook_inbox` 唯一 owner；mgmt 进程只读，不领取/不改状态。
+    """
+    toks = [str(t or "").strip().lower() for t in (tokens or ()) if str(t or "").strip()]
+    if not toks or int(limit or 0) <= 0:
+        return []
+    clauses: list[str] = []
+    params: list = []
+    for tok in toks:
+        like = f"%{tok}%"
+        clauses.append("(LOWER(event_header) LIKE ? OR LOWER(payload) LIKE ?)")
+        params.extend([like, like])
+    where = "(" + " OR ".join(clauses) + ")"
+    if after_created_at:
+        where += " AND (created_at > ? OR (created_at = ? AND id > ?))"
+        params.extend([after_created_at, after_created_at, str(after_id or "")])
+    params.append(int(limit))
+    from src.kernel import db_registry
+
+    with db_registry.cursor_for("runtime") as c:
+        c.execute(
+            "SELECT id, repo_key, provider, event_header, payload, created_at "
+            f"FROM grape_t_webhook_inbox WHERE {where} "
+            "ORDER BY created_at, id LIMIT ?",
+            tuple(params),
+        )
+        rows = c.fetchall()
+        cols = [d[0] for d in (c.description or [])] if c.description else []
+    if cols:
+        return [dict(zip(cols, row)) for row in rows]
+    return [dict(row) for row in rows]
+
+
 def _consume_one(item: dict, owner: str, *, pipeline=None) -> dict:
     repo_key = item["repo_key"]
     if not is_still_hosted(repo_key):
@@ -690,24 +726,14 @@ def _consume_one(item: dict, owner: str, *, pipeline=None) -> dict:
         _payload = json.loads(body)
     except Exception:
         _payload = {}
-    try:
-        from src.kernel.gsb.provider import get_service
+    from src.kernel.webhook_events import is_member_event, is_repo_rename_event
 
-        _mgmt = get_service("mgmt")
-        _provider = str(item.get("provider") or repo_key.split(":", 1)[0] or "")
-        _event_header = str(item.get("event_header") or "")
-        _member = _mgmt.vcs_role_parse_member_event(
-            _provider, repo_key, _event_header, _payload)
-        if _member is not None:
-            result = _mgmt.vcs_role_handle_member_event(
-                _provider, repo_key, _event_header, _payload)
-            log.info(f"webhook inbox member event handled id={item['id']} "
-                     f"repo={repo_key} action={_member.get('action')} "
-                     f"enqueued={result.get('enqueued')} reason={result.get('reason', '')}")
-            return finish_claim(item["id"], owner, ok=True)
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"webhook inbox member event failed id={item['id']}: {e}")
-        return finish_claim(item["id"], owner, ok=False, error=str(e))
+    _event_header = str(item.get("event_header") or "")
+    if is_member_event(_event_header, _payload) or is_repo_rename_event(_event_header, _payload):
+        log.info(f"webhook inbox authz event delegated to mgmt id={item['id']} "
+                 f"repo={repo_key} event={_event_header}")
+        return finish_claim(item["id"], owner, ok=True,
+                            error="delegated: mgmt authz event")
     if pipeline is None:
         from src.domains.runtime.pipeline.event_pipeline import run_pipeline
         pipeline = run_pipeline

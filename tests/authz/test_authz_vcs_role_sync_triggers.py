@@ -48,26 +48,20 @@ def test_authz_db_target_fails_closed_when_lib_topology_missing_mgmt_dsn(monkeyp
         azdb.target()
 
 
-def test_webhook_inbox_member_event_delegates_to_mgmt_service(monkeypatch):
+def test_webhook_inbox_member_event_delegated_without_mgmt_call_or_pipeline(monkeypatch):
     from src.domains.runtime import webhook_inbox as wi
     from src.kernel.gsb import provider
 
-    calls = []
+    def _forbidden_get_service(name):
+        raise AssertionError("runtime must not call mgmt service")
 
-    class _FakeMgmt:
-        def vcs_role_parse_member_event(self, prov, repo_key, eh, payload):
-            calls.append(("parse", prov, repo_key, eh))
-            return {"action": payload.get("action", "")}
-
-        def vcs_role_handle_member_event(self, prov, repo_key, eh, payload):
-            calls.append(("handle", prov, repo_key, eh, payload.get("action")))
-            return {"handled": True, "enqueued": True}
-
-    monkeypatch.setattr(provider, "get_service", lambda name: _FakeMgmt())
+    finishes = []
+    monkeypatch.setattr(provider, "get_service", _forbidden_get_service)
     monkeypatch.setattr(wi, "is_still_hosted", lambda rk: True)
     monkeypatch.setattr(wi, "finish_claim",
-                        lambda item_id, owner, *, ok, error="": {
-                            "id": item_id, "status": "consumed" if ok else "failed"})
+                        lambda item_id, owner, *, ok, error="": finishes.append(
+                            (item_id, owner, ok, error)
+                        ) or {"id": item_id, "status": "consumed" if ok else "failed"})
     item = {
         "id": "in1", "repo_key": "github:acme/R", "provider": "github",
         "event_header": "membership",
@@ -79,35 +73,45 @@ def test_webhook_inbox_member_event_delegates_to_mgmt_service(monkeypatch):
         raise AssertionError("pipeline must not run for member event")
 
     res = wi._consume_one(item, "owner", pipeline=no_pipeline)
-    assert calls == [
-        ("parse", "github", "github:acme/R", "membership"),
-        ("handle", "github", "github:acme/R", "membership", "added"),
-    ]
+    assert finishes == [("in1", "owner", True, "delegated: mgmt authz event")]
     assert res["status"] == "consumed"
 
 
-def test_rename_webhook_delegates_authz_to_mgmt_service(monkeypatch):
+def test_mgmt_webhook_consumer_handles_member_event(env, monkeypatch):
+    _, sync, _ = env
+    from src.domains.runtime import public as runtime_public
+
+    calls = []
+    monkeypatch.setattr(sync, "enqueue_sync",
+                        lambda uid, rk, *, trigger="": calls.append(
+                            (uid, rk, trigger)) or True)
+    monkeypatch.setattr(
+        "src.domains.mgmt.public.resolve_user_id_by_platform_login",
+        lambda provider, login: "uid-1" if (provider, login) == ("github", "alice") else 0,
+    )
+    monkeypatch.setattr(
+        runtime_public, "list_webhook_inbox_events",
+        lambda **kwargs: [{
+            "id": "evt-1", "repo_key": "github:acme/R", "provider": "github",
+            "event_header": "membership",
+            "payload": json.dumps({"action": "added", "member": {"login": "alice"}}),
+            "created_at": "2026-12-25T08:00:00+00:00",
+        }])
+    res = sync.consume_webhook_events(limit=10)
+    assert res["processed"] == 1 and res["handled"] == 1
+    assert calls == [("uid-1", "github:acme/R", "webhook-member:added")]
+    assert sync._meta_get("vcs_role_webhook_cursor_id") == "evt-1"
+
+
+def test_rename_webhook_does_not_touch_authz_or_mgmt_service(monkeypatch):
     from src.domains.runtime.routes import webhook as wh
     from src.kernel import repo_migrate, repo_rename
     from src.kernel.gsb import provider
 
-    calls = []
+    def _forbidden_get_service(name):
+        raise AssertionError("runtime must not call mgmt service")
 
-    class _FakeMgmt:
-        def vcs_role_repo_scope_for(self, rk):
-            scope = "org:acme/repo:New" if str(rk).endswith("/New") else "org:acme/repo:Old"
-            calls.append(("scope", rk, scope))
-            return scope
-
-        def vcs_role_migrate_repo(self, old_rk, new_rk, *, old_scope="", new_scope=""):
-            calls.append(("migrate", old_rk, new_rk, old_scope, new_scope))
-            return {"snapshots": 1, "bindings": 1, "conflicts": 0}
-
-        def vcs_role_enqueue_repo_users(self, rk, *, trigger="", extra_users=None):
-            calls.append(("enqueue", rk, trigger))
-            return 1
-
-    monkeypatch.setattr(provider, "get_service", lambda name: _FakeMgmt())
+    monkeypatch.setattr(provider, "get_service", _forbidden_get_service)
     monkeypatch.setattr(repo_migrate, "migrate_repo_key", lambda *a, **k: {"tables": 1})
     monkeypatch.setattr(repo_rename, "remember_rename", lambda *a, **k: None)
     payload = {
@@ -118,10 +122,7 @@ def test_rename_webhook_delegates_authz_to_mgmt_service(monkeypatch):
     }
     res = wh._handle_repo_renamed(payload, "gitcode")
     assert res["status"] == "repo_renamed"
-    assert res["authz_migrated"] == {"snapshots": 1, "bindings": 1, "conflicts": 0}
-    assert ("migrate", "gitcode:acme/Old", "gitcode:acme/New",
-            "org:acme/repo:Old", "org:acme/repo:New") in calls
-    assert ("enqueue", "gitcode:acme/New", "org-rename") in calls
+    assert "authz_migrated" not in res
 
 
 def _sync_codes(service, uid, scope="org:acme/repo:R"):
@@ -444,8 +445,7 @@ def test_login_backfill_consumes_matched_member_pending(env):
     assert sync._list_member_pending() == []
 
 
-def test_webhook_inbox_consumes_member_event_without_pipeline(monkeypatch):
-    from src.domains.authz import vcs_role_sync as sync
+def test_webhook_inbox_runs_pipeline_for_non_authz_event(monkeypatch):
     from src.domains.runtime import webhook_inbox as wi
 
     handled = []
@@ -453,22 +453,18 @@ def test_webhook_inbox_consumes_member_event_without_pipeline(monkeypatch):
     monkeypatch.setattr(wi, "finish_claim",
                         lambda item_id, owner, *, ok, error="": {
                             "id": item_id, "status": "consumed" if ok else "failed"})
-    monkeypatch.setattr(sync, "handle_member_event",
-                        lambda provider, rk, eh, payload: handled.append(
-                            (provider, rk, eh, payload.get("action"))
-                        ) or {"handled": True, "enqueued": True})
     item = {
         "id": "in1", "repo_key": "github:acme/R", "provider": "github",
-        "event_header": "membership",
-        "payload": json.dumps({"action": "added", "member": {"login": "alice"}}),
+        "event_header": "issues",
+        "payload": json.dumps({"action": "opened", "issue": {"number": 1}}),
         "headers": "{}",
     }
 
-    def no_pipeline(*a, **k):
-        raise AssertionError("pipeline must not run for member event")
+    def pipeline(body, headers, **kwargs):
+        handled.append((kwargs.get("repo_key_override"), kwargs.get("account")))
 
-    res = wi._consume_one(item, "owner", pipeline=no_pipeline)
-    assert handled == [("github", "github:acme/R", "membership", "added")]
+    res = wi._consume_one(item, "owner", pipeline=pipeline)
+    assert handled == [("github:acme/R", "acme/R")]
     assert res["status"] == "consumed"
 
 
@@ -515,7 +511,6 @@ def test_member_webhook_routes_persist_inbox_for_both_providers(monkeypatch):
 
     from starlette.requests import Request
 
-    from src.domains.authz import vcs_role_sync as sync
     from src.domains.runtime.routes import webhook as wh
 
     persisted = []
@@ -525,10 +520,6 @@ def test_member_webhook_routes_persist_inbox_for_both_providers(monkeypatch):
                         lambda rk, prov, eh, body, headers: persisted.append(
                             (rk, prov, eh)
                         ) or {"id": f"in-{prov}", "duplicate": False})
-    monkeypatch.setattr(sync, "parse_member_event",
-                        lambda provider, rk, eh, payload: (
-                            {"action": payload.get("action", "")}
-                            if eh in ("member", "membership") else None))
 
     body = json.dumps({"action": "added", "member": {"login": "alice"},
                        "repository": {"full_name": "acme/R"}}).encode()
@@ -538,13 +529,13 @@ def test_member_webhook_routes_persist_inbox_for_both_providers(monkeypatch):
         "client": ("127.0.0.1", 1234), "query_string": b"",
     }
     gitcode = asyncio.run(wh._gitcode_webhook_impl(Request(scope), body))
-    assert gitcode["member_sync"] is True
+    assert gitcode["status"] == "ok" and gitcode["event_type"] == "member"
     assert gitcode["inbox_id"] == "in-gitcode"
     assert persisted[0] == ("gitcode:acme/R", "gitcode", "member")
 
     github = asyncio.run(wh._process_github_webhook(
         body, {"X-GitHub-Event": "membership", "X-GitHub-Token": "tok"}))
-    assert github["member_sync"] is True
+    assert github["status"] == "ok" and github["event_type"] == "membership"
     assert github["inbox_id"] == "in-github"
     assert persisted[1] == ("github:acme/R", "github", "membership")
 
@@ -750,8 +741,9 @@ def test_scheduler_clamps_non_finite_interval_and_initial(env, monkeypatch):
     assert captured and all((i, s) == (300.0, 0.0) for i, s in captured)
 
 
-def test_rename_webhook_migrates_scope_and_enqueues_sync(env, monkeypatch):
+def test_rename_webhook_runtime_persists_and_mgmt_consumer_migrates_scope(env, monkeypatch):
     service, sync, _ = env
+    from src.domains.runtime import public as runtime_public
     old_rk, new_rk = "gitcode:acme/Old", "gitcode:acme/New"
     old_scope, new_scope = "org:acme/repo:Old", "org:acme/repo:New"
     monkeypatch.setattr(sync, "repo_scope_for",
@@ -768,6 +760,8 @@ def test_rename_webhook_migrates_scope_and_enqueues_sync(env, monkeypatch):
                             (rk, trigger, list(extra_users or []))))
     monkeypatch.setattr("src.kernel.repo_migrate.migrate_repo_key",
                         lambda *a, **k: {"tables": 1})
+    monkeypatch.setattr("src.kernel.repo_rename.remember_rename",
+                        lambda *a, **k: None)
     from src.domains.runtime.routes import webhook as wh
 
     payload = {
@@ -778,6 +772,20 @@ def test_rename_webhook_migrates_scope_and_enqueues_sync(env, monkeypatch):
     }
     res = wh._handle_repo_renamed(payload, "gitcode")
     assert res["status"] == "repo_renamed"
+    assert calls == []
+    assert _sync_codes(service, "u1", old_scope) == {
+        "repo-developer": "vcs-role-sync"}
+    assert sync.get_snapshot("u1", old_rk)["vcs_role"] == "developer"
+
+    monkeypatch.setattr(
+        runtime_public, "list_webhook_inbox_events",
+        lambda **kwargs: [{
+            "id": "evt-rename-1", "repo_key": old_rk, "provider": "gitcode",
+            "event_header": "repository", "payload": json.dumps(payload),
+            "created_at": "2026-12-25T08:00:00+00:00",
+        }])
+    consumed = sync.consume_webhook_events(limit=10)
+    assert consumed["handled"] == 1
     assert calls == [(new_rk, "org-rename", [])]
     assert _sync_codes(service, "u1", old_scope) == {}
     assert _sync_codes(service, "u1", new_scope) == {
@@ -1142,3 +1150,13 @@ def test_oauth_login_enqueues_vcs_role_backfill(monkeypatch):
     )
     hooks.on_oauth_login("u-oauth", "gitcode")
     assert calls == [("u-oauth", "oauth-login")]
+
+
+def test_runtime_webhook_paths_do_not_call_mgmt_vcs_role_contract():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    for rel in ("src/domains/runtime/routes/webhook.py",
+                "src/domains/runtime/webhook_inbox.py"):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "vcs_role_" not in text, rel

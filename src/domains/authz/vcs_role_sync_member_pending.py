@@ -9,25 +9,16 @@ import time
 from src.domains.authz import db
 from src.domains.authz.vcs_role_sync_common import _canonical_repo_key, _row_pair
 from src.kernel.config import log
-
-_MEMBER_EVENT_TOKENS = ("member", "membership", "repository_member", "repo_member")
-
-
-def _canon_event_header(event_header: str) -> str:
-    text = str(event_header or "").strip().lower()
-    if text.endswith(" hook"):
-        text = text[:-5].strip()
-    return text.replace(" ", "_")
+from src.kernel.webhook_events import (
+    MEMBER_EVENT_TOKENS as _MEMBER_EVENT_TOKENS,
+    canon_event_header as _canon_event_header,
+    is_member_event as _is_member_event,
+)
 
 
 def parse_member_event(provider: str, repo_key: str, event_header: str,
                        payload: dict) -> dict | None:
-    if not isinstance(payload, dict):
-        return None
-    canon = _canon_event_header(event_header)
-    object_kind = str(payload.get("object_kind") or "").strip().lower()
-    if not (any(tok in canon for tok in _MEMBER_EVENT_TOKENS)
-            or object_kind in _MEMBER_EVENT_TOKENS):
+    if not isinstance(payload, dict) or not _is_member_event(event_header, payload):
         return None
     obj = payload.get("object_attributes")
     obj = obj if isinstance(obj, dict) else {}

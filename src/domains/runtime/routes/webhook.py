@@ -403,93 +403,36 @@ def _handle_repo_deleted(repo: str, provider: str, trigger_detail: str) -> dict:
     return {"status": "repo_deleted", "message": "repository deleted, cascade cleanup done"}
 
 
-_REPO_RENAME_ACTION_EVENTS = {"renamed"}
-
-
 def _is_repo_rename_event(event_header: str, payload: dict) -> bool:
-    """识别 webhook 是否为仓库改名（Issue #5407）。
+    """识别 webhook 是否为仓库改名（Issue #5407）。"""
+    from src.kernel.webhook_events import is_repo_rename_event
 
-    与 ``_is_repo_delete_event`` 同族判据：
-    - GitHub：``X-GitHub-Event: repository`` + ``action=renamed``；
-    - 平台把动词放进头名（``repo.renamed`` / ``project.renamed``）同样命中；
-    - 头名是仓库族但动词在 body（GitCode 的 repo 事件）也认；
-    - 其它事件（push / issue_comment / pull_request…）一律不误判。
-    """
-    header = (event_header or "").strip().lower()
-    action = ""
-    if isinstance(payload, dict):
-        action = str(payload.get("action", "") or payload.get("event", "") or "").strip().lower()
-    if ("repo" in header or "project" in header) and "rename" in header:
-        return True
-    _repo_family = "repo" in header or "project" in header
-    if not _repo_family:
-        return False
-    return action in _REPO_RENAME_ACTION_EVENTS
+    return is_repo_rename_event(event_header, payload)
 
 
 def _handle_repo_renamed(payload: dict, provider: str) -> dict:
     """仓库改名事件处理：迁移托管登记并写「旧名→新名」缓存（Issue #5407）。
 
-    顺序有讲究（Issue #5407 复审 F4）：
-    1. **先迁移托管登记**（`migrate_repo_key`，与 #540 转仓同一条原子改写链路）——
-       登记是 `REPO_KEY` 的主键来源，先写缓存后迁移会在失败时留下「注入新名、
-       登记仍旧名」的并存窗口（凭据/登记按旧键，用户面按新名）；
-    2. 迁移成功后才写 id 主键改名缓存，新名从此刻起对任务注入与上游请求生效；
-    3. 迁移失败如实返回 ``rename_refresh_failed``，**不写缓存**：保持旧名一套口径，
-       不阻断 webhook 入队（下一次旧名请求由上游 3xx 跟随路径继续自愈）。
-
     旧名只从 ``changes.repository.name.from``（owner 变更时再拼
-    ``changes.repository.owner.from``）取——取不到宁可跳过，绝不猜（猜错会把别的
-    仓库的登记改写掉）。
+    ``changes.repository.owner.from``）取——取不到宁可跳过，绝不猜。
     """
-    repo_obj = payload.get("repository") if isinstance(payload, dict) else None
-    if not isinstance(repo_obj, dict):
-        return {"status": "repo_renamed_skipped", "message": "missing repository object"}
-    new_full = str(repo_obj.get("full_name") or "").strip()
-    repo_id = str(repo_obj.get("id") or "").strip()
-    if not new_full or "/" not in new_full:
-        return {"status": "repo_renamed_skipped", "message": "missing repository.full_name"}
-
-    changes = payload.get("changes") if isinstance(payload.get("changes"), dict) else {}
-    change_repo = changes.get("repository") if isinstance(changes.get("repository"), dict) else {}
-    old_name = ""
-    for key in ("name", "full_name"):
-        _val = change_repo.get(key)
-        if isinstance(_val, dict):
-            old_name = str(_val.get("from") or "").strip()
-            if old_name:
-                break
-    if not old_name:
-        return {"status": "repo_renamed_skipped",
-                "message": "missing changes.repository.name.from"}
-    if "/" in old_name:
-        old_full = old_name
-    else:
-        _owner_change = change_repo.get("owner") if isinstance(change_repo.get("owner"), dict) else {}
-        old_owner = str(_owner_change.get("from") or "").strip()
-        if not old_owner:
-            _owner_obj = repo_obj.get("owner") if isinstance(repo_obj.get("owner"), dict) else {}
-            old_owner = str(_owner_obj.get("login") or "").strip()
-        if not old_owner:
-            return {"status": "repo_renamed_skipped", "message": "missing old owner"}
-        old_full = f"{old_owner}/{old_name}"
-
-    prov = str(provider or "").strip().lower()
     from src.kernel import repo_rename
+    from src.kernel.repo_key import to_repo_key
+    from src.kernel.webhook_events import parse_repo_rename_payload
 
+    info = parse_repo_rename_payload(payload, provider)
+    if info.get("status") != "repo_renamed":
+        return {"status": info.get("status", "repo_renamed_skipped"),
+                "message": info.get("message", "")}
+
+    prov = info["provider"]
+    old_full = info["old_full_name"]
+    new_full = info["new_full_name"]
+    repo_id = info["repo_id"]
+    old_repo_key = info["old_repo_key"]
     new_owner, _, new_repo = new_full.partition("/")
-    old_repo_key = f"{prov}:{old_full}"
     result = {"status": "repo_renamed", "repo_key": f"{prov}:{new_full}",
               "old_repo_key": old_repo_key, "new_full_name": new_full}
-    old_scope = ""
-    try:
-        from src.kernel.gsb.provider import get_service
-        from src.kernel.repo_key import to_repo_key
-
-        old_scope = get_service("mgmt").vcs_role_repo_scope_for(
-            to_repo_key(old_repo_key))
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"Webhook repo-renamed: resolve old scope failed {old_repo_key}: {e}")
     try:
         from src.kernel.repo_migrate import migrate_repo_key
 
@@ -501,21 +444,6 @@ def _handle_repo_renamed(payload: dict, provider: str) -> dict:
                     f"{prov}:{new_full} failed: {e}")
         result.update({"status": "rename_refresh_failed", "message": str(e)[:200]})
         return result
-
-    new_repo_key = f"{prov}:{new_full}"
-    try:
-        from src.kernel.gsb.provider import get_service
-        from src.kernel.repo_key import to_repo_key
-
-        _mgmt = get_service("mgmt")
-        new_scope = _mgmt.vcs_role_repo_scope_for(to_repo_key(new_repo_key))
-        if old_scope and new_scope and old_scope != new_scope:
-            result["authz_migrated"] = _mgmt.vcs_role_migrate_repo(
-                old_repo_key, new_repo_key, old_scope=old_scope, new_scope=new_scope)
-        _mgmt.vcs_role_enqueue_repo_users(new_repo_key, trigger="org-rename")
-    except Exception as e:  # noqa: BLE001 - 权限同步不得阻断改名业务
-        log.warning(f"Webhook repo-renamed: authz sync failed {old_repo_key} -> "
-                    f"{new_repo_key}: {e}")
 
     repo_rename.remember_rename(prov, repo_id, old_full, new_full, source="webhook")
     log.info(f"Webhook repo-renamed: {old_repo_key} -> {prov}:{new_full} refreshed "
@@ -3140,29 +3068,6 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
     log.info(f"Webhook: token OK, repo={repo}, event={event_header}")
 
     _repo_key = f"gitcode:{repo}"
-    try:
-        from src.kernel.gsb.provider import get_service
-        _member = get_service("mgmt").vcs_role_parse_member_event(
-            "gitcode", _repo_key, event_header, payload)
-    except Exception as _me:
-        log.warning(f"Webhook member parse failed repo={repo}: {_me}")
-        _member = None
-    if _member is not None:
-        try:
-            _enq = persist_webhook_event(_repo_key, "gitcode", event_header,
-                                         body, dict(request.headers))
-        except Exception as _e:
-            log.warning(f"Webhook member enqueue failed repo={repo}: {_e}")
-            return _webhook_5xx_response(
-                request, body, _e,
-                {"message": "event store failed, retry webhook"}, reason="enqueue_failed")
-        log.info(f"Webhook member event persisted: repo={repo} event={event_header} "
-                 f"action={_member.get('action')} inbox={_enq.get('id')}")
-        return {"status": "ok", "seq": 0, "inbox_id": _enq.get("id"),
-                "duplicate": bool(_enq.get("duplicate")),
-                "event_type": event_header, "action": _member.get("action", ""),
-                "member_sync": True, "message": "member event persisted"}
-
     if _is_repo_delete_event(event_header, payload):
         result = _handle_repo_deleted(repo, "gitcode", f"event={event_header}")
         if result.get("status") == "repo_deleted":
@@ -3173,6 +3078,16 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
 
     if _is_repo_rename_event(event_header, payload):
         _rn_result = _handle_repo_renamed(payload, "gitcode")
+        if _rn_result.get("status") == "repo_renamed":
+            try:
+                _enq = persist_webhook_event(_repo_key, "gitcode", event_header,
+                                             body, dict(request.headers))
+                _rn_result["inbox_id"] = _enq.get("id")
+            except Exception as _e:
+                log.warning(f"Webhook repo-renamed enqueue failed repo={repo}: {_e}")
+                return _webhook_5xx_response(
+                    request, body, _e,
+                    {"message": "event store failed, retry webhook"}, reason="enqueue_failed")
         log.info(f"Webhook repo-renamed: repo={repo} provider=gitcode "
                  f"status={_rn_result.get('status')}")
         return JSONResponse(status_code=200, content=_rn_result)
@@ -3299,28 +3214,6 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
 
     _gh_repo_key = f"github:{repo}"
     try:
-        from src.kernel.gsb.provider import get_service
-        _member = get_service("mgmt").vcs_role_parse_member_event(
-            "github", _gh_repo_key, event_header, payload)
-    except Exception as _me:
-        log.warning(f"GitHub Webhook member parse failed repo={repo}: {_me}")
-        _member = None
-    if _member is not None:
-        try:
-            _enq = persist_webhook_event(_gh_repo_key, "github", event_header,
-                                         body, dict(headers))
-        except Exception as _e:
-            log.warning(f"GitHub Webhook member enqueue failed repo={repo}: {_e}")
-            return JSONResponse(status_code=500, content={
-                "code": 500, "message": "event store failed, retry webhook"})
-        log.info(f"GitHub Webhook member event persisted: repo={repo} event={event_header} "
-                 f"action={_member.get('action')} inbox={_enq.get('id')}")
-        return {"status": "ok", "seq": 0, "inbox_id": _enq.get("id"),
-                "duplicate": bool(_enq.get("duplicate")),
-                "event_type": event_header, "action": _member.get("action", ""),
-                "member_sync": True, "message": "member event persisted"}
-
-    try:
         _gh_payload = json.loads(body)
     except Exception:
         _gh_payload = {}
@@ -3331,6 +3224,15 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
 
     if _is_repo_rename_event(event_header, _gh_payload):
         _rn_result = _handle_repo_renamed(_gh_payload, "github")
+        if _rn_result.get("status") == "repo_renamed":
+            try:
+                _enq = persist_webhook_event(_gh_repo_key, "github", event_header,
+                                             body, dict(headers))
+                _rn_result["inbox_id"] = _enq.get("id")
+            except Exception as _e:
+                log.warning(f"GitHub Webhook repo-renamed enqueue failed repo={repo}: {_e}")
+                return JSONResponse(status_code=500, content={
+                    "code": 500, "message": "event store failed, retry webhook"})
         log.info(f"GitHub Webhook repo-renamed: repo={repo} status={_rn_result.get('status')}")
         return JSONResponse(status_code=200, content=_rn_result)
 
@@ -6006,6 +5908,16 @@ async def generic_vcs_webhook(provider: str, request: Request):
 
     if _is_repo_rename_event(event_header, _raw_payload if isinstance(_raw_payload, dict) else {}):
         _rn_result = _handle_repo_renamed(_raw_payload, provider)
+        if _rn_result.get("status") == "repo_renamed":
+            try:
+                _enq = persist_webhook_event(_repo_key, str(provider or "").lower(),
+                                             event_header, body, headers)
+                _rn_result["inbox_id"] = _enq.get("id")
+            except Exception as _e:
+                log.warning(f"generic webhook repo-renamed enqueue failed provider={provider} "
+                            f"repo={repo}: {_e}")
+                return JSONResponse(status_code=500, content={
+                    "code": 500, "message": "event store failed, retry webhook"})
         log.info(f"generic webhook: provider={provider} repo={repo} repo-renamed handled: "
                  f"{_rn_result.get('status')}")
         return JSONResponse(status_code=200, content=_rn_result)

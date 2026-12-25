@@ -51,6 +51,7 @@ from src.domains.authz.vcs_role_sync_snapshot import (
 from src.domains.authz.vcs_role_sync_status import (
     _sync_thresholds, enforce_gate, sync_status,
 )
+from src.domains.authz.vcs_role_sync_webhook import consume_webhook_events
 from src.kernel.config import log
 
 
@@ -219,6 +220,7 @@ def start_vcs_role_sync_scheduler(interval: float | None = None):
         with feature_span("vcs.sync.cycle", {"interval": interval_s}), \
                 feature_profile({"feature": "vcs.sync", "operation": "cycle"}):
             try:
+                await run_blocking_cycle(consume_webhook_events)
                 await run_blocking_cycle(reconcile_vcs_roles)
                 status = await run_blocking_cycle(sync_status)
                 if status.get("alerts"):

@@ -45,9 +45,6 @@ CONTRACT_METHODS: dict[str, tuple[str, ...]] = {
         "get_repo_platform_cards",
         # A11：runtime/insight → mgmt 的授权判定走 GSB 内部接口
         "authz_check",
-        "vcs_role_parse_member_event", "vcs_role_handle_member_event",
-        "vcs_role_repo_scope_for", "vcs_role_migrate_repo",
-        "vcs_role_enqueue_repo_users",
         # 既有 MgmtService 密钥环契约（matrix 恒 lib；补齐契约方法镜像）
         "get_security_keyring_raw", "save_security_keyring_raw",
         "verify_security_keyring_table", "ensure_security_keyring_table",
@@ -337,6 +334,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
     ),
     "runtime": (
         "list_runtimes", "list_runtimes_rows", "get_runtime", "task_stats",
+        "list_webhook_inbox_events",
         "append_task_message", "list_credential_rows", "latest_task_for_event",
         "task_brief", "get_skill_by_id", "get_skill_content_hash", "count_skills",
         "aggregate_counts", "list_repo_credentials", "has_engine_capability",

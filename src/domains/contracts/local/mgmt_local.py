@@ -142,32 +142,6 @@ class MgmtServiceLocal(MgmtService):
         from src.domains.authz import facade
         return facade.check(payload)
 
-    def vcs_role_parse_member_event(self, provider: str, repo_key: str,
-                                    event_header: str, payload: dict) -> dict | None:
-        from src.domains.authz import vcs_role_sync
-        return vcs_role_sync.parse_member_event(provider, repo_key, event_header, payload)
-
-    def vcs_role_handle_member_event(self, provider: str, repo_key: str,
-                                     event_header: str, payload: dict) -> dict:
-        from src.domains.authz import vcs_role_sync
-        return vcs_role_sync.handle_member_event(provider, repo_key, event_header, payload)
-
-    def vcs_role_repo_scope_for(self, repo_key: str) -> str:
-        from src.domains.authz import vcs_role_sync
-        return vcs_role_sync.repo_scope_for(repo_key)
-
-    def vcs_role_migrate_repo(self, old_repo_key: str, new_repo_key: str, *,
-                              old_scope: str = "", new_scope: str = "") -> dict:
-        from src.domains.authz import vcs_role_sync
-        return vcs_role_sync.migrate_repo_authz(
-            old_repo_key, new_repo_key, old_scope=old_scope, new_scope=new_scope)
-
-    def vcs_role_enqueue_repo_users(self, repo_key: str, *, trigger: str = "",
-                                    extra_users=None) -> int:
-        from src.domains.authz import vcs_role_sync
-        return vcs_role_sync.enqueue_repo_users(
-            repo_key, trigger=trigger, extra_users=extra_users)
-
     @property
     def _db(self):
         return db_registry.domain_db(_DOMAIN) or session_manager.db
