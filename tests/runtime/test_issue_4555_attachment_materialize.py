@@ -28,6 +28,7 @@ class _FakeStorage:
 class _FakeResp:
     def __init__(self, data):
         self._data = data
+        self._pos = 0
 
     def __enter__(self):
         return self
@@ -35,8 +36,14 @@ class _FakeResp:
     def __exit__(self, *exc):
         return False
 
-    def read(self):
-        return self._data
+    def read(self, size=-1):
+        if self._pos >= len(self._data):
+            return b""
+        if size is None or size < 0:
+            size = len(self._data) - self._pos
+        chunk = self._data[self._pos:self._pos + size]
+        self._pos += len(chunk)
+        return chunk
 
 
 def _att(filename="spec.md", **kw):
@@ -72,11 +79,12 @@ def test_materialize_local_path_copies_file(monkeypatch, tmp_path):
 
 def test_materialize_url_fallback_downloads(monkeypatch, tmp_path):
     monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: None)
+    monkeypatch.setattr(am, "assert_public_host", lambda host, port=None: ["93.184.216.34"])
 
-    def _urlopen(url, timeout=10):
+    def _open(req, timeout=None):
         return _FakeResp(b"from-url")
 
-    monkeypatch.setattr(am.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(am, "open_no_redirect", _open)
     dest = str(tmp_path / "attachments")
     res = am.materialize_attachments([_att()], dest)
     assert res["materialized"] == ["spec.md"]
@@ -86,11 +94,12 @@ def test_materialize_url_fallback_downloads(monkeypatch, tmp_path):
 
 def test_materialize_download_failure_degrades_without_dead_file(monkeypatch, tmp_path):
     monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: None)
+    monkeypatch.setattr(am, "assert_public_host", lambda host, port=None: ["93.184.216.34"])
 
-    def _urlopen(url, timeout=10):
+    def _open(req, timeout=None):
         raise OSError("network down")
 
-    monkeypatch.setattr(am.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(am, "open_no_redirect", _open)
     dest = str(tmp_path / "attachments")
     res = am.materialize_attachments([_att()], dest)
     assert res["materialized"] == []
