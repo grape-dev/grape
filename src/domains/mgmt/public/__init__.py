@@ -4709,13 +4709,24 @@ def clear_sandbox_template_tombstone(provider_id: str, template_id: str, *,
         return int(c.rowcount or 0)
 
 
+def _suppression_query_with(c, provider_id: str, engine_type: str, template_db_id) -> bool:
+    c.execute("SELECT 1 FROM grape_t_engine_template_binding_suppressions "
+              "WHERE provider_id=? AND engine_type=? AND template_id=? LIMIT 1",
+              (str(provider_id or ""), str(engine_type or ""), str(template_db_id or "")))
+    return bool(c.fetchone())
+
+
+def _suppression_clear_with(c, provider_id: str, engine_type: str, template_db_id) -> int:
+    c.execute("DELETE FROM grape_t_engine_template_binding_suppressions "
+              "WHERE provider_id=? AND engine_type=? AND template_id=?",
+              (str(provider_id or ""), str(engine_type or ""), str(template_db_id or "")))
+    return int(c.rowcount or 0)
+
+
 def sandbox_binding_suppressed(provider_id: str, engine_type: str,
                                template_db_id) -> bool:
     with db_registry.cursor_for("mgmt") as c:
-        c.execute("SELECT 1 FROM grape_t_engine_template_binding_suppressions "
-                  "WHERE provider_id=? AND engine_type=? AND template_id=? LIMIT 1",
-                  (str(provider_id or ""), str(engine_type or ""), str(template_db_id or "")))
-        return bool(c.fetchone())
+        return _suppression_query_with(c, provider_id, engine_type, template_db_id)
 
 
 def record_sandbox_binding_suppression(provider_id: str, engine_type: str,
@@ -4739,15 +4750,10 @@ def record_sandbox_binding_suppression(provider_id: str, engine_type: str,
 
 def clear_sandbox_binding_suppression(provider_id: str, engine_type: str,
                                       template_db_id, *, cursor=None) -> int:
-    _sql = ("DELETE FROM grape_t_engine_template_binding_suppressions "
-            "WHERE provider_id=? AND engine_type=? AND template_id=?")
-    _args = (str(provider_id or ""), str(engine_type or ""), str(template_db_id or ""))
     if cursor is not None:
-        cursor.execute(_sql, _args)
-        return int(cursor.rowcount or 0)
+        return _suppression_clear_with(cursor, provider_id, engine_type, template_db_id)
     with db_registry.cursor_for("mgmt", write=True) as c:
-        c.execute(_sql, _args)
-        return int(c.rowcount or 0)
+        return _suppression_clear_with(c, provider_id, engine_type, template_db_id)
 
 
 # ── 沙箱配置读侧（runtime 执行链读管理面配置）────────────────────────────
@@ -5381,10 +5387,7 @@ def count_manual_sandbox_bindings(provider_id: str, engine_type: str) -> int:
 
 
 def _binding_suppressed_with(c, provider_id: str, engine_type: str, template_db_id) -> bool:
-    c.execute("SELECT 1 FROM grape_t_engine_template_binding_suppressions "
-              "WHERE provider_id=? AND engine_type=? AND template_id=? LIMIT 1",
-              (provider_id, engine_type, template_db_id))
-    return bool(c.fetchone())
+    return _suppression_query_with(c, provider_id, engine_type, template_db_id)
 
 
 def _upsert_sandbox_binding_with(c, provider_id: str, engine_type: str, template_db_id,
@@ -5429,9 +5432,7 @@ def _bind_manual_sandbox_template_binding_with(c, provider_id: str, engine_type:
                                                template_db_id, now_iso: str,
                                                clear_suppression: bool) -> str:
     if clear_suppression:
-        c.execute("DELETE FROM grape_t_engine_template_binding_suppressions "
-                  "WHERE provider_id=? AND engine_type=? AND template_id=?",
-                  (provider_id, engine_type, template_db_id))
+        _suppression_clear_with(c, provider_id, engine_type, template_db_id)
     c.execute("SELECT id FROM grape_t_engine_template_binding "
               "WHERE provider_id=? AND engine_type=? AND template_id=?",
               (provider_id, engine_type, template_db_id))
