@@ -11194,7 +11194,6 @@ def reconcile_sandbox_scan_result(provider_id: str, live_templates, *,
     返回 {scanned, valid, added, updated, disabled, truncated}，供 scan job 与 API 回填。
     """
     from datetime import datetime, timezone
-    from src.kernel.mysql_compat import get_db_backend
     from src.kernel.sandbox_uid import new_row_uid
 
     _now = now or datetime.now(timezone.utc).isoformat()
