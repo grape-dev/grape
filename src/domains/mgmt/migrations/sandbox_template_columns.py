@@ -1,4 +1,4 @@
-"""sandbox_template_columns：模板治理三列补齐与删除/解绑保护表（202612250002）。
+"""sandbox_template_columns：模板治理三列补齐与删除/解绑保护表（202612250006）。
 
 存量库缺少 ``source`` / ``review_status`` / ``visibility`` 三列时，
 ``/api/settings/sandbox-templates`` 会因 ``Unknown column 't.review_status'`` 返回 500。
@@ -6,6 +6,7 @@
 post_check 缺列/缺表即抛，不盖章。
 
 已盖章的 202612230005 不改，本迁移使用更大版本号。
+202612250002 已被 dev 侧 IM 通知偏好表占用（#7901），本迁移 renumber 到 202612250006。
 """
 from __future__ import annotations
 
@@ -49,14 +50,14 @@ def verify_sandbox_template_columns(conn=None) -> None:
     present = set(table_columns(c, TEMPLATES))
     missing = [col for col, _ddl in TEMPLATE_COLUMNS if col not in present]
     if missing:
-        raise RuntimeError(f"202612250002 post_check 未收敛：{TEMPLATES} 缺列 {missing}")
+        raise RuntimeError(f"202612250006 post_check 未收敛：{TEMPLATES} 缺列 {missing}")
     missing_tables = [name for name in NEW_TABLES if not table_exists(c, name)]
     if missing_tables:
-        raise RuntimeError(f"202612250002 post_check 未收敛：缺表 {missing_tables}")
+        raise RuntimeError(f"202612250006 post_check 未收敛：缺表 {missing_tables}")
 
 
 MIGRATION = {
-    "version": "202612250002",
+    "version": "202612250006",
     "name": "sandbox-template-governance-columns-and-guards",
     "kind": "safe",
     "fn": ensure_sandbox_template_columns,

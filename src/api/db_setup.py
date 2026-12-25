@@ -15793,7 +15793,7 @@ from src.domains.mgmt.migrations.sandbox_template_columns import (  # noqa: E402
     verify_sandbox_template_columns as _post_sandbox_template_columns,
 )
 register_migration(
-    version="202612250002",
+    version="202612250006",  # dev 202612250002 已被 #7901 通知偏好表占用，renumber
     name="sandbox-template-governance-columns-and-guards",
     kind="safe",
     domains=("mgmt",),
