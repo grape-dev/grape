@@ -2096,7 +2096,11 @@ function loadEngineMeta() {
     if (ctx.isPersonal) {
       var isOrgRepo = !!(r && (r.is_org_repo || r.isOrgRepo ||
         (window._managedRepoFlags && r.full_name && window._managedRepoFlags[r.full_name])));
-      return !isOrgRepo;
+      if (isOrgRepo) return false;
+      if (!oid) return true;
+      var owner = (window._orgMetaById || {})[oid] ||
+        (window.__orgsList || []).find(function(o) { return String(o.id) === oid; }) || null;
+      return !!(owner && owner.is_personal);
     }
     return oid === String(ctx.id);
   }
@@ -2141,8 +2145,6 @@ function loadEngineMeta() {
     var curMeta = _meta(curId);
     var repoMeta = _meta(oid);
     if (!curMeta) return false;
-    // 当前已是个人空间：保留现行为（个人空间可见全部可访问仓库，不被仓库归属改写）。
-    if (curMeta.is_personal) return false;
     if (!repoMeta) return false;
     if (String(repoMeta.id) === curId) return false;
     // 个人空间本就可见全部可访问仓库：团队组织显式选中个人归属仓库时切到个人空间，
@@ -3652,8 +3654,9 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       // Issue #407: 编辑态下不重渲染（避免未保存的表单内容丢失）
       //   - _dashboardEditing: dashboard 场景编辑/创建模式（PR #598）
       //   - _chatEditing: ChatAgent 图片/视频附件 pending（本次扩展，附件闲置返回不丢）
-      if (Date.now() - _hiddenSince > 60000 && !(window._dashboardEditing || window._chatEditing)) {
-        var _v = window._currentView || '';
+      var _v = window._currentView || '';
+      var _isSkillsView = _v.split(':')[0] === 'skills';
+      if (!_isSkillsView && Date.now() - _hiddenSince > 60000 && !(window._dashboardEditing || window._chatEditing)) {
         var _baseView = _v.split(':')[0];
         setTimeout(function() { if (typeof app !== 'undefined' && app.nav) app.nav(_baseView, window._currentParam); }, 300);
       }
