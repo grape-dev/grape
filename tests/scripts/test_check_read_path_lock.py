@@ -47,6 +47,20 @@ def write_path(c):
     assert mod.main([]) == 0, "registered baseline passes; write path not flagged"
 
 
+def test_docstring_sql_words_do_not_mark_function_as_write(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    _write(src, "d.py", '''
+def stale_read(c):
+    """Legacy note: UPDATE events SET status='x' WHERE seq=?"""
+    with db_lock:
+        c.execute("SELECT 1 FROM events")
+        return c.fetchall()
+''')
+    mod = _load(monkeypatch, src, tmp_path / "baseline.json")
+    assert mod.main([]) == 1
+
+
 def test_duplicate_column_probe_in_same_function_fails(tmp_path, monkeypatch):
     src = tmp_path / "src"
     src.mkdir()
