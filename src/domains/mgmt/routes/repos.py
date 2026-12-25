@@ -8,6 +8,7 @@ import time
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
 from pydantic import BaseModel, ConfigDict, Field
 from src.kernel.config import log, WORKSPACE_DIR
+from src.kernel.db_lock_metrics import LockAcquireTimeout
 from src.domains.mgmt.user import db as user_db
 from src.domains.mgmt.user.repo_manager import (
     fetch_repos_with_role, setup_webhook, find_existing_webhook, create_repo,
@@ -718,6 +719,8 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             })
             managed_org_display.setdefault(_rk, _row["org_id"])
             managed_org_name_display.setdefault(_rk, _row["org_name"])
+    except LockAcquireTimeout:
+        raise
     except Exception as e:  # noqa: BLE001 - 兜底分支必须显式 fail-closed
         log.warning(f"_filter_repos managed lookup failed, failing closed: {e}")
         for r in user_db.get_all_managed_repos():
