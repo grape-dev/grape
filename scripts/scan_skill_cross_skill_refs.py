@@ -9,6 +9,8 @@ from src.domains.runtime.engine.skill_materialize import (
     validate_skill_dir,
 )
 
+_USAGE = "Usage: python3 scripts/scan_skill_cross_skill_refs.py <skills_root> [more_roots...]"
+
 
 def _cross_skill_refs(skill_md_path: str, skill_name: str) -> list:
     import re
@@ -28,7 +30,7 @@ def _cross_skill_refs(skill_md_path: str, skill_name: str) -> list:
 def main():
     roots = sys.argv[1:]
     if not roots:
-        print(__doc__)
+        print(_USAGE)
         sys.exit(1)
     cross_skills, broken_own = [], []
     total = 0

@@ -8,6 +8,7 @@ import sys
 REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 PATH_ENV_KEYS = frozenset({"GRAPE_SRC_DIR"})
+_USAGE = "Usage: python3 scripts/atom_selfcheck.py --env KEY=VALUE [--env KEY=VALUE ...] -- <command>"
 
 
 def anchor_env(extra_env: dict | None, repo_root: str = REPO_ROOT) -> dict:
@@ -89,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             i += 1
     if not command:
-        print(__doc__)
+        print(_USAGE)
         return 2
     result = run_case("cli", command, extra_env=extra_env)
     print(result["stdout"], end="")

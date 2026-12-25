@@ -6,6 +6,7 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 _VERSION_SHAPE_RE = re.compile(r"^(g-)?\d{4}(\.\d{1,2}){1,2}([.-].*)?$|^fp-[0-9a-f]{6,}$")
+_USAGE = "Usage: python3 scripts/set_min_code_version.py <target-version>"
 
 
 def _validate_version(value: str) -> str:
@@ -20,7 +21,7 @@ def _validate_version(value: str) -> str:
 
 def main(argv):
     if len(argv) != 2:
-        print(__doc__)
+        print(_USAGE)
         return 2
     value = argv[1].strip()
     reason = _validate_version(value)
