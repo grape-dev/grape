@@ -37,14 +37,14 @@ OTHER_REPO_KEY = "gitcode:i3944_org/other-repo"
 
 
 def _jwt_headers():
-    from src.api.jwt_utils import create_access_token
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
     return {"Authorization": f"Bearer {create_access_token(_uid['id'], _uid['username'], get_token_version(_uid['id']))}"}
 
 
 def _session_headers(repo_key=REPO_KEY, agent_type="qa"):
     """两个「runtime 会话」= 两个独立 tk_ 会话 token（不同 session_key，可同仓库）。"""
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"i3944-{uuid.uuid4().hex}", repo_key=repo_key, agent_type=agent_type,
         user_id=(_uid["id"] if _uid else 0))
@@ -254,7 +254,8 @@ class TestStatusGetSemantics:
     def test_404_reason_issue_id_not_found(self):
         """id 不存在 → 结构化 404（reason + suggestion），非裸 404。"""
         with db_lock:
-            missing = (db.cursor().execute("SELECT MAX(id) FROM issue").fetchone() or [0])[0] + 999999
+            _max = (db.cursor().execute("SELECT MAX(id) FROM issue").fetchone() or [0])[0]
+            missing = (int(_max) if _max is not None else 0) + 999999
         r = client.get(f"/api/issues/{missing}/status", headers=_session_headers())
         assert r.status_code == 404
         det = r.json()["detail"]
@@ -266,7 +267,8 @@ class TestStatusGetSemantics:
     def test_404_back_compat_message_field(self):
         """向后兼容（Spec#4）：原 code/message 文案逐字保留 —— message 仍为「需求不存在」。"""
         with db_lock:
-            missing = (db.cursor().execute("SELECT MAX(id) FROM issue").fetchone() or [0])[0] + 888888
+            _max = (db.cursor().execute("SELECT MAX(id) FROM issue").fetchone() or [0])[0]
+            missing = (int(_max) if _max is not None else 0) + 888888
         r = client.get(f"/api/issues/{missing}/status", headers=_session_headers())
         assert r.status_code == 404
         det = r.json()["detail"]
@@ -303,7 +305,8 @@ class TestStatusGetSemantics:
     def test_404_detail_structured_issue_id_field(self):
         """QA Spec#2（#3944 复审）：404 detail 附结构化 issue_id 字段（可编程判定，非仅内嵌 message）。"""
         with db_lock:
-            missing = (db.cursor().execute("SELECT MAX(id) FROM issue").fetchone() or [0])[0] + 777777
+            _max2 = (db.cursor().execute("SELECT MAX(id) FROM issue").fetchone() or [0])[0]
+            missing = (int(_max2) if _max2 is not None else 0) + 777777
         r = client.get(f"/api/issues/{missing}/status", headers=_session_headers())
         assert r.status_code == 404
         det = r.json()["detail"]
@@ -386,7 +389,7 @@ class TestDetailDataScope:
         字典，data_scope 由同一改动覆盖，不重复建桩。
         """
         _clean(9402)
-        from src.api import event_pipeline as ep_mod
+        from src.domains.runtime.pipeline import event_pipeline as ep_mod
         with patch.object(ep_mod, "fetch_issue_via_vcs",
                           return_value=("exists", {"title": "VCS 兜底 3944", "user": {"login": "u"}})):
             r1 = client.get(f"/api/issues/{OWNER}/{REPO}/9402", headers=_jwt_headers())
