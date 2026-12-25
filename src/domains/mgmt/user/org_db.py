@@ -178,9 +178,9 @@ def create_org(name: str, slug: str, owner_id: str, description: str = "",
 
 
 def get_org(org_id: str) -> dict | None:
-    """获取组织详情。"""
-    with db_lock:
-        c = db.cursor()
+    """获取组织详情（只读免锁通道）。"""
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute("SELECT * FROM organization WHERE id=?", (org_id,))
         row = c.fetchone()
         if not row:
@@ -194,9 +194,9 @@ def get_org(org_id: str) -> dict | None:
 
 
 def get_org_by_slug(slug: str) -> dict | None:
-    """按 slug 查组织。"""
-    with db_lock:
-        c = db.cursor()
+    """按 slug 查组织（只读免锁通道）。"""
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute("SELECT * FROM organization WHERE slug=?", (slug,))
         row = c.fetchone()
         if not row:
@@ -215,8 +215,8 @@ def get_org_ids_by_repo_key(repo_key: str) -> list[str]:
     rk = str(repo_key or "").strip()
     if not rk:
         return []
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT id FROM organization "
             "WHERE LOWER(COALESCE(org_repo_key,''))=LOWER(?) AND COALESCE(id,'')<>''",
@@ -226,9 +226,9 @@ def get_org_ids_by_repo_key(repo_key: str) -> list[str]:
 
 
 def list_user_orgs(user_id: str) -> list[dict]:
-    """列出用户加入的所有组织（含角色和成员数）。"""
-    with db_lock:
-        c = db.cursor()
+    """列出用户加入的所有组织（含角色和成员数；只读免锁通道）。"""
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT o.*, m.role as my_role, "
             "(SELECT count(*) FROM org_member WHERE org_id=o.id) as member_count "
@@ -319,9 +319,9 @@ def delete_org(org_id: str, operator_id: str = "system") -> bool:
 
 
 def get_org_members(org_id: str) -> list[dict]:
-    """列出组织成员（含用户信息）。"""
-    with db_lock:
-        c = db.cursor()
+    """列出组织成员（含用户信息；只读免锁通道）。"""
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT m.*, u.username, u.nickname "
             "FROM org_member m "
@@ -480,9 +480,9 @@ def remove_org_member(org_id: str, user_id: str) -> bool:
 
 
 def get_member_role(user_id: str, org_id: str) -> str:
-    """获取用户在组织中的角色。"""
-    with db_lock:
-        c = db.cursor()
+    """获取用户在组织中的角色（只读免锁通道）。"""
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT role FROM org_member WHERE org_id=? AND user_id=?",
             (org_id, user_id)
@@ -497,9 +497,9 @@ def is_org_member(user_id: str, org_id: str) -> bool:
 
 
 def get_personal_org_id(user_id: str) -> str:
-    """获取用户的个人组织 ID（未找到返回 ''）。D105 第三批：org_id 哨兵 0 → ''。"""
-    with db_lock:
-        c = db.cursor()
+    """获取用户的个人组织 ID（未找到返回 ''；只读免锁通道）。"""
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT id FROM organization WHERE owner_id=? AND is_personal=1",
             (str(user_id),)
@@ -548,19 +548,19 @@ def is_org_personal_read(org_id: str) -> bool:
 
 
 def org_exists(org_id: str) -> bool:
-    """判断组织是否仍存在；用于识别指向已删除组织的孤儿 org_id。"""
+    """判断组织是否仍存在（只读免锁通道）。"""
     if not org_id:
         return False
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute("SELECT 1 FROM organization WHERE id=?", (org_id,))
         return c.fetchone() is not None
 
 
 def get_org_id_by_repo_key(repo_key: str) -> str:
-    """通过 repo_key 查 managed_repos.org_id（未归属返回 ''）。"""
-    with db_lock:
-        c = db.cursor()
+    """通过 repo_key 查 managed_repos.org_id（只读免锁通道）。"""
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT org_id FROM managed_repos WHERE repo_key=?", (repo_key,)
         )
@@ -837,9 +837,9 @@ def has_running_org_dispatch(org_id: str, repo_key: str,
 
 
 def list_org_repos(org_id: str) -> list[dict]:
-    """列出组织关联的托管仓库（附带目录渲染所需的 dev_scene/推荐配置）。"""
-    with db_lock:
-        c = db.cursor()
+    """列出组织关联的托管仓库（附带目录渲染所需的 dev_scene/推荐配置；只读免锁通道）。"""
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT repo_key, repo_owner, repo_name, full_name, webhook_id, "
             "org_id, is_org_repo, linked_by, linked_at, created_at, "
@@ -865,8 +865,8 @@ def list_bindable_repos(org_id: str, user_id: str) -> list[dict]:
     - 排除组织自动仓库（is_org_repo=1 / organization.org_repo_key），它由
       provisioning 管理，不支持手工关联。
     """
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
             "m.org_id, COALESCE(m.is_org_repo, 0) AS is_org_repo, "
@@ -890,9 +890,9 @@ def list_bindable_repos(org_id: str, user_id: str) -> list[dict]:
 
 
 def count_org_repos(org_id: str) -> int:
-    """统计组织当前占用的仓库配额。"""
-    with db_lock:
-        c = db.cursor()
+    """统计组织当前占用的仓库配额（只读免锁通道）。"""
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         row = c.execute(
             "SELECT COUNT(*) FROM managed_repos WHERE org_id=?",
             (org_id,),

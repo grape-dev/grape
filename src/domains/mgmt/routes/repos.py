@@ -309,6 +309,14 @@ def _hosting_implemented_providers() -> frozenset:
 # 此前 ("gitcode","github") 硬编码导致已绑定 gitee 的用户永远拉不到仓库、
 # ?provider=gitee 被静默忽略（前端 Gitee Tab 恒空）。拉取走 token_resolver 端口
 # create_provider(p).fetch_repos_with_role（S62 契约），新增平台零 routes 改动。
+def _platform_links_read(uid):
+    from src.domains.mgmt.auth.grape_account_db import list_platform_links as _lpl
+    try:
+        return _lpl(uid, read_only=True)
+    except TypeError:
+        return _lpl(uid)
+
+
 def _repo_listable_providers() -> set:
     """可列仓平台集合 = 在册平台卡目录（读失败按空集，供只读判定使用）。"""
     from src.domains.mgmt.user.repo_platform_binding import (
@@ -469,10 +477,19 @@ def _fetch_member_repos_parallel(user: dict, providers: list[str]):
     pool = concurrent.futures.ThreadPoolExecutor(
         max_workers=max_workers, thread_name_prefix="repos-refresh")
     try:
-        futures = {pool.submit(_call, p): p for p in providers}
-        done, pending = concurrent.futures.wait(futures, timeout=MEMBER_REFRESH_DEADLINE)
-        for future in done:
-            provider = futures[future]
+        future_map = {p: pool.submit(_call, p) for p in providers}
+        _, pending = concurrent.futures.wait(
+            future_map.values(), timeout=MEMBER_REFRESH_DEADLINE)
+        for provider in providers:
+            future = future_map[provider]
+            if future in pending:
+                future.cancel()
+                _deadline_txt = ("no deadline" if MEMBER_REFRESH_DEADLINE is None
+                                 else f"{MEMBER_REFRESH_DEADLINE:.1f}s")
+                log.warning(f"Fetch repos for {provider} timed out after "
+                            f"{_deadline_txt} (user={user['username']})")
+                failed_providers.append(provider)
+                continue
             try:
                 repos = future.result()
                 if repos:
@@ -488,14 +505,6 @@ def _fetch_member_repos_parallel(user: dict, providers: list[str]):
             except Exception as exc:
                 log.warning(f"Fetch repos for {provider} failed (user={user['username']}): {exc}")
                 failed_providers.append(provider)
-        for future in pending:
-            provider = futures[future]
-            future.cancel()
-            _deadline_txt = ("no deadline" if MEMBER_REFRESH_DEADLINE is None
-                             else f"{MEMBER_REFRESH_DEADLINE:.1f}s")
-            log.warning(f"Fetch repos for {provider} timed out after "
-                        f"{_deadline_txt} (user={user['username']})")
-            failed_providers.append(provider)
     finally:
         # shutdown(wait=False, cancel_futures=True) 只取消未开始的任务并立即返回，
         # 不等待也不中断已在执行的线程（Python 无法强杀线程）；挂起线程只能等其
@@ -634,11 +643,9 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
     （repo not found）。mgmt 进程里两者同库，行为不变。
     """
     from src.kernel.repo_key import to_repo_key
-    from src.kernel.db_registry import cursor_for
     from src.domains.mgmt.repo_visibility import org_managed_repos
     repos = list(repos)
     favorites = user_db.get_user_repo_favorites(user_id) if user_id else {}
-    # 获取所有托管仓库及其 org_id
     managed = {}
     managed_org = {}
     managed_org_name = {}
@@ -647,44 +654,16 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
     # Issue #3943 复审：托管表读取失败时组织归属未知，禁止把 org_id 置 0
     # （那会让组织隔离退化为不过滤，跨组织仓库被放行）。用哨兵标记并 fail-closed。
     _UNKNOWN_ORG = object()
+    _my_orgs = _member_org_ids(user_id)
+    managed_org_display = {}
+    managed_org_name_display = {}
     try:
-        with cursor_for("mgmt") as _c:
-            _c.execute(
-                # Issue #6425 复审 N2：此处只做列表投影，托管人/密钥列由
-                # managed_repo_credential_states 统一判定；不要 SELECT 未消费的
-                # host_user_id / webhook_secret（后者是密钥列，读入内存即风险）。
-                "SELECT m.repo_key, m.webhook_id, m.org_id, m.host_status, COALESCE(o.name,''), "
-                # Issue #4241：实际注册 hook 地址（三态判定基线）
-                "COALESCE(m.webhook_url,'') "
-                "FROM managed_repos m LEFT JOIN organization o ON o.id=m.org_id")
-            for _r in _c.fetchall():
-                managed[_r[0]] = _r[1]
-                managed_org[_r[0]] = _r[2] or ""
-                managed_status[_r[0]] = _r[3] or ""
-                managed_org_name[_r[0]] = _r[4] or ""
-                managed_webhook_url[_r[0]] = _r[5] or ""
-        # Issue #4962 联调：仓库可能被「别的账号/别的组织」托管并带上对方 org_id，
-        # 当前用户不是该组织成员。此时若把该 org_id 透给前端，前端会把它当作当前
-        # 组织上下文（X-Org-ID）→ 整站 403「不是该组织的成员」，表现为「明明有仓库
-        # 却打不开工作台」。这里只对本人是成员的组织透出 org 归属，其余置空（前端
-        # 回落到个人组织）。
-        # 隔离用原始 org，展示用「成员校验后」的 org（非成员组织不下发，
-        # 但绝不能因此让组织隔离失效——隔离仍按原始 org_id 判定）。
-        _my_orgs = _member_org_ids(user_id)
-        managed_org_display = {}
-        managed_org_name_display = {}
-        for _rk0, _oid0 in list(managed_org.items()):
-            if _oid0 and str(_oid0) in _my_orgs:
-                managed_org_display[_rk0] = _oid0
-                managed_org_name_display[_rk0] = managed_org_name.get(_rk0, "")
-            else:
-                managed_org_display[_rk0] = ""
-                managed_org_name_display[_rk0] = ""
         # Issue #6981（ORG-02）：组织成员可见本组织全部托管仓。user_repos 缓存只装 VCS 侧
         # 协作仓，成员没有协作关系时整组织仓库缺席。这里按成员关系并入合成行（is_admin=False
         # ——可见不授予写权限）；组织隔离按原始 org_id，团队上下文只并入该组织的仓库。
         _scope_org = "" if not org_id or str(org_id) == "0" else str(org_id)
         _seen_keys = {to_repo_key(r.get("repo_key") or r.get("full_name") or "") for r in repos}
+        _seen_keys = {k for k in _seen_keys if k}
         for _row in org_managed_repos(user_id, _scope_org):
             _rk = _row["repo_key"]
             if not _rk or _rk in _seen_keys:
@@ -701,6 +680,42 @@ def _filter_repos(user_id: int, repos: list[dict], org_id: str = "", q: str = ""
             })
             managed_org_display.setdefault(_rk, _row["org_id"])
             managed_org_name_display.setdefault(_rk, _row["org_name"])
+        # 只读取本次列表涉及的托管行，避免每次列表请求全表扫描 managed_repos。
+        from src.kernel.bulk_read import SQL_IN_TERMS, reader
+        _scope_keys = sorted(_seen_keys)
+        with reader("mgmt") as _c:
+            for _start in range(0, len(_scope_keys), SQL_IN_TERMS):
+                _chunk = _scope_keys[_start:_start + SQL_IN_TERMS]
+                _ph = ",".join("?" * len(_chunk))
+                _c.execute(
+                    "SELECT m.repo_key, m.webhook_id, m.org_id, m.host_status, COALESCE(o.name,''), "
+                    "COALESCE(m.webhook_url,'') "
+                    "FROM managed_repos m LEFT JOIN organization o ON o.id=m.org_id "
+                    f"WHERE m.repo_key IN ({_ph})",
+                    tuple(_chunk),
+                )
+                for _r in _c.fetchall():
+                    managed[_r[0]] = _r[1]
+                    managed_org[_r[0]] = _r[2] or ""
+                    managed_status[_r[0]] = _r[3] or ""
+                    managed_org_name[_r[0]] = _r[4] or ""
+                    managed_webhook_url[_r[0]] = _r[5] or ""
+        # Issue #4962 联调：仓库可能被「别的账号/别的组织」托管并带上对方 org_id，
+        # 当前用户不是该组织成员。此时若把该 org_id 透给前端，前端会把它当作当前
+        # 组织上下文（X-Org-ID）→ 整站 403「不是该组织的成员」，表现为「明明有仓库
+        # 却打不开工作台」。这里只对本人是成员的组织透出 org 归属，其余置空（前端
+        # 回落到个人组织）。
+        # 隔离用原始 org，展示用「成员校验后」的 org（非成员组织不下发，
+        # 但绝不能因此让组织隔离失效——隔离仍按原始 org_id 判定）。
+        managed_org_display = {}
+        managed_org_name_display = {}
+        for _rk0, _oid0 in list(managed_org.items()):
+            if _oid0 and str(_oid0) in _my_orgs:
+                managed_org_display[_rk0] = _oid0
+                managed_org_name_display[_rk0] = managed_org_name.get(_rk0, "")
+            else:
+                managed_org_display[_rk0] = ""
+                managed_org_name_display[_rk0] = ""
     except Exception as e:  # noqa: BLE001 - 兜底分支必须显式 fail-closed
         log.warning(f"_filter_repos managed lookup failed, failing closed: {e}")
         for r in user_db.get_all_managed_repos():
@@ -829,9 +844,9 @@ def _member_org_ids(user_id) -> set:
     org_member 归 mgmt 域：走 cursor_for("mgmt")，不能用本进程主库——
     insight 进程主库无 org_member（Issue #5538，同 _filter_repos）。
     """
-    from src.kernel.db_registry import cursor_for
+    from src.kernel.bulk_read import reader
     try:
-        with cursor_for("mgmt") as _c2:
+        with reader("mgmt") as _c2:
             _c2.execute("SELECT org_id FROM org_member WHERE user_id=?", (str(user_id),))
             return {str(_row[0]) for _row in _c2.fetchall()}
     except Exception as exc:  # noqa: BLE001 - 组织成员查询失败只降级（不跨租户），但必须留痕
@@ -894,10 +909,9 @@ def operable_repo_keys(user: dict, org_id: str = "") -> set:
     # 与 GET /repos/member 的 _bound_providers 对齐：已声明但凭据不可用（token
     # 解不开/空 token）的平台，其缓存仓库不进可关联集合（member 同样不返回）。
     # 未声明平台不受影响，避免无身份行的历史账号被整体判空。
-    from src.domains.mgmt.auth.grape_account_db import list_platform_links
     _listable = _repo_listable_providers()
     _broken_providers = {
-        i.get("provider") for i in list_platform_links(uid)
+        i.get("provider") for i in _platform_links_read(uid)
         if i.get("provider") in _listable and not i.get("token_usable", True)
     }
     cached = user_db.get_user_repos(uid)
@@ -1287,13 +1301,12 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
 
     # Issue #343 修复: 不再预获取 token（with_oauth_token 内部获取+预刷新），
     # 只需确定用户绑定了哪些平台
-    from src.domains.mgmt.auth.grape_account_db import list_platform_links
     _listable = _repo_listable_providers()
     # 可列仓平台 = 身份行 ∪ 凭据域 <p>_pat（统一入口 list_platform_links，A 批）：
     # PAT 是仓库执行凭据、不是身份绑定，只配 PAT 的账号同样可列仓。
     # token 不可用的平台不算"可列仓"（历史派生密钥解不出来 / 空 token）：否则必 401 重授权，
     # 把本可渲染引导页的入口打成报错（2026-11-16 现场）。
-    _links = list_platform_links(user["id"])
+    _links = _platform_links_read(user["id"])
     # 2026-11-18：「用户声明过这个平台」与「这个平台的凭据现在可用」拆成两个集合。
     # 只用一个布尔会把"配置在但坏了"折叠成"没配置"，用户看到的是引导页 + 错误文案，
     # 而库里凭据行和仓库缓存其实都在（现场：6 条 PAT 解不开 → 整块列表失踪）。
@@ -1522,13 +1535,12 @@ def sync_repos(user: dict = Depends(require_org_member), request: Request = None
     （只返回该组织已托管的仓库 + 个人组织返回全量）。
     """
     # Issue #343 修复: 不再预获取 token（with_oauth_token 内部获取+预刷新）
-    from src.domains.mgmt.auth.grape_account_db import list_platform_links
     _listable = _repo_listable_providers()
     # 可同步平台 = 身份行 ∪ 凭据域 <p>_pat（统一入口 list_platform_links，A 批）
     # 2026-11-18：必须与 /repos/member 同口径只取 token_usable 的平台——
     # 否则凭据不可用的平台也会被拿去拉仓，全部失败后统一抛 502「同步失败」，
     # 用户点一次刷新只得到一句无关的错误（实测 12:51:16 两次）。
-    _links = list_platform_links(user["id"])
+    _links = _platform_links_read(user["id"])
     _providers = [i["provider"] for i in _links
                   if i.get("provider") in _listable and i.get("token_usable", True)]
     # 口径乙（2026-11-18）：部分平台凭据失效时也要显式提示「已隐藏其仓库」，
@@ -1570,26 +1582,10 @@ def sync_repos(user: dict = Depends(require_org_member), request: Request = None
         except Exception as e:
             log.warning(f"sync: stale probe start failed (non-fatal): {e}")
 
-    # 每个平台独立 try/catch
-    all_repos = []
-    failed_providers = []
-    _reauth_provider = ""  # P1-6 软失败: 记录需要重新授权的平台，不中断其他平台
-    for p in _providers:
-        try:
-            def _fetch(token, _uid=user["id"], _p=p):
-                return _fetch_and_cache(_uid, token, _p)
-            repos = with_oauth_token(user, p, _fetch)
-            all_repos.extend(repos)
-        except HTTPException as _he:
-            # P1-6 软失败: 401 reauth_required 不中断循环，记录后继续拉其他平台
-            if _he.status_code == 401 and not _reauth_provider:
-                _reauth_provider = p
-                failed_providers.append(p)
-            else:
-                raise
-        except Exception as e:
-            log.warning(f"Sync repos for {p} failed (user={user['username']}): {e}")
-            failed_providers.append(p)
+    all_repos, failed_providers, _reauth_provider, fatal_errors = \
+        _fetch_member_repos_parallel(user, _providers)
+    if fatal_errors:
+        raise fatal_errors[0][1]
 
     # P1-6 软失败: 有结果但某平台需要重新授权 → 继续保存+返回部分结果 + reauth 标记
     _has_reauth = bool(_reauth_provider)
@@ -1613,8 +1609,8 @@ def sync_repos(user: dict = Depends(require_org_member), request: Request = None
 
     org_id = user.get("org_id", "")
     # 个人组织不隔离（显示全量用户仓库），非个人组织才隔离
-    from src.domains.mgmt.user.org_db import is_org_personal
-    _filter_org_id = "" if is_org_personal(org_id) else org_id
+    from src.domains.mgmt.user.org_db import is_org_personal_read
+    _filter_org_id = "" if is_org_personal_read(org_id) else org_id
     if _has_reauth:
         _msg = f"同步成功（{_reauth_provider} 授权已过期，请重新登录授权）"
         if _filter_org_id:
@@ -4628,11 +4624,12 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     _personal_org = False
     if org_id:
         try:
-            from src.domains.mgmt.user.org_db import is_org_personal
-            _personal_org = bool(is_org_personal(org_id))
+            from src.domains.mgmt.user.org_db import is_org_personal_read
+            _personal_org = bool(is_org_personal_read(org_id))
         except Exception:
             _personal_org = False
-    repos = user_db.get_managed_repos(user["id"], org_id=org_id, personal_org=_personal_org)
+    repos = user_db.get_managed_repos(user["id"], org_id=org_id, personal_org=_personal_org,
+                                      include_secrets=False)
     # Issue #6981（ORG-02）：组织成员可见本组织全部托管仓。本接口是前端仓库选择器的主来源，
     # 只读成员缺了它就连本组织仓库都选不到。并入行 is_admin=False —— 可见不授予写权限。
     from src.domains.mgmt.repo_visibility import org_managed_repos
@@ -4675,6 +4672,12 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
     # Issue #6425：托管完整性标志。判定不可用（rc 读失败）时回退原 webhook 口径，
     # 避免把一条真实托管记录误判成缺凭据。
     _cred_flags = {}
+    _repo_keys = [r["repo_key"] for r in repos]
+    _bot_cred_map = {}
+    try:
+        _bot_cred_map = user_db.repo_has_bot_credential_bulk(_repo_keys)
+    except Exception as _bce:  # noqa: BLE001
+        log.warning(f"list_managed_repos bot credential bulk failed: {_bce}")
     for r in repos:
         _st = _cred_states.get(r["repo_key"])
         if _st is not None:
@@ -4735,7 +4738,7 @@ def list_managed_repos(user: dict = Depends(require_org_member), q: str = ""):
         "status": "Active" if r["is_admin"] else "Joined",
         # P9：卡派生两路径判定（gitee 无列平台查 rc 单表；gitcode/github 查列），
         # 与 /repos/bot-token 单仓接口同一口径——修复 gitee 仓凭据有值恒 false。
-        "has_bot_token": user_db.repo_has_bot_credential(r["repo_key"]),
+        "has_bot_token": bool(_bot_cred_map.get(r["repo_key"], False)),
         "host_status": _cred_flags[r["repo_key"]]["host_status"],
         # Issue #6677：推送凭据健康与到期登记/最近校验时间（只读投影）。
         "push_credential_health": _cred_flags[r["repo_key"]].get("push_credential_health", ""),

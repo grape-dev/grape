@@ -1209,7 +1209,8 @@ def beta_apply_verified_identities(user: dict = Depends(require_no_session_token
 @router.get("/me", operation_id="grape_auth_me")
 def get_me(user: dict = Depends(require_no_session_token)):
     """获取当前 Grape 账号信息（含绑定状态、是否有密码、token 是否过期）。"""
-    account = get_grape_account_by_id(user["id"])
+    from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id_read
+    account = get_grape_account_by_id_read(user["id"])
     if not account:
         # D32: 不 fallback 旧表
         raise HTTPException(status_code=404, detail={"code": 404, "message": "账号不存在"})

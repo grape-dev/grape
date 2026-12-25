@@ -254,7 +254,7 @@ def _host_pat_snapshot(host_uid: str, provider: str, cache: "dict | None" = None
     except DB_ERRORS + _FALLBACK_ERRORS as e:  # 读失败按未知
         log.warning(f"credential_health: read host health failed ({host_uid}/{provider}): {e}")
     try:
-        cfg = _userdb().get_credential(host_uid, provider, "pat") or {}
+        cfg = _userdb().get_credential(host_uid, provider, "pat", read_only=True) or {}
         snap["expires_at"] = str(cfg.get("expires_at") or "")
     except DB_ERRORS + _FALLBACK_ERRORS as e:  # pragma: no cover - 无到期登记
         log.debug(f"credential_health: read host expires_at failed ({host_uid}/{provider}): {e}")

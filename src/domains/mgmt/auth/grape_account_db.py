@@ -383,6 +383,29 @@ def get_grape_account_by_username(username: str, strict: bool = False) -> "dict 
         return None
     return _row_to_account(row)
 
+def get_grape_account_by_username_read(username: str, strict: bool = False) -> "dict | None":
+    """按用户名查询 Grape 账号（只读免锁通道，供请求读路径使用）。"""
+    try:
+        from src.kernel.bulk_read import reader as _reader
+        with _reader("mgmt") as c:
+            c.execute(
+                "SELECT id, username, email, password_hash, nickname, avatar_url, "
+                "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
+                "email_is_placeholder, created_by_oauth "
+                "FROM grape_accounts WHERE LOWER(username)=LOWER(?)",
+                (username,),
+            )
+            row = c.fetchone()
+    except Exception as e:
+        log.warning(f"Get grape account (read) failed: {e}")
+        if strict:
+            raise
+        return None
+    if not row:
+        return None
+    return _row_to_account(row)
+
+
 def get_grape_account_by_email(email: str) -> "dict | None":
     """按邮箱查询 Grape 账号。
 
@@ -626,8 +649,8 @@ def get_status_and_token_version(user_id: str) -> "tuple[int, int, str] | None":
     返回 (status, token_version, username) 或 None。
     """
     try:
-        with db_lock:
-            c = _mg_db.cursor()
+        from src.kernel.bulk_read import reader as _reader
+        with _reader("mgmt") as c:
             c.execute(
                 "SELECT status, token_version, username FROM grape_accounts WHERE id=?",
                 (user_id,),
@@ -1455,10 +1478,10 @@ def count_user_identities(grape_user_id: str, statuses: tuple = (1,)) -> int:
         return 0
 
 def has_password(grape_user_id: str) -> bool:
-    """检查用户是否已设置密码。"""
+    """检查用户是否已设置密码（只读免锁通道）。"""
     try:
-        with db_lock:
-            c = _mg_db.cursor()
+        from src.kernel.bulk_read import reader as _reader
+        with _reader("mgmt") as c:
             c.execute(
                 "SELECT password_hash FROM grape_accounts WHERE id=?",
                 (grape_user_id,),

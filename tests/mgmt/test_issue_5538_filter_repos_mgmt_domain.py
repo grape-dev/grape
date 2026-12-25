@@ -125,10 +125,29 @@ def split_topology(monkeypatch):
         local.execute(stmt)
     local.commit()
 
+    from contextlib import contextmanager
+
+    from src.kernel import bulk_read
     from src.kernel import db_registry
     from src.kernel import session_manager
 
     opened = {"mgmt": 0}
+    real_reader = bulk_read.reader
+
+    @contextmanager
+    def _reader(domain=""):
+        # bulk_read.reader("mgmt") 是 #7863 之后的 mgmt 域免锁读入口：
+        # 同域语义必须回 mgmt 库，且不得触碰进程主库替身。
+        if domain == "mgmt":
+            opened["mgmt"] += 1
+            cur = _CtxCursor(mgmt_raw.cursor())
+            try:
+                yield cur
+            finally:
+                cur.__exit__(None, None, None)
+            return
+        with real_reader(domain) as c:
+            yield c
 
     def _cursor(domain):
         assert domain == "mgmt", f"应只向 mgmt 域取连接，实际: {domain}"
@@ -144,6 +163,7 @@ def split_topology(monkeypatch):
     monkeypatch.setattr(db_registry, "route_of", lambda d: "domain")
     monkeypatch.setattr(db_registry, "cursor", _cursor)
     monkeypatch.setattr(db_registry, "new_connection", _new_connection)
+    monkeypatch.setattr(bulk_read, "reader", _reader)
     # 防线一：进程主库整条替身成 insight 形态库——绕过域连接直查主库时，
     # 读到的是空壳/缺表，断言红（不依赖是否持锁）。
     monkeypatch.setattr(session_manager, "db", _LazyLocal(local))

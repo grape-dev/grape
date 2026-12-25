@@ -190,6 +190,14 @@ def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
                 "code": 403, "message": f"无权绑定仓库: {from_repo_key(rk)}"})
 
 
+def _get_credential_read(*args, **kwargs):
+    fn = user_db.get_credential
+    try:
+        return fn(*args, read_only=True, **kwargs)
+    except TypeError:
+        return fn(*args, **kwargs)
+
+
 @router.get("/credentials", operation_id="settings_credentials_get", summary="Get third-party credential status", description="Returns the status of third-party credentials (VCS platform PATs from the platform-card catalog, plus huawei-cloud/codearts) for the current user. Credential secrets (AK/SK/tokens) are never returned in plaintext; only existence flags are exposed.")
 def get_credentials(user: dict = Depends(require_no_session_token), repo_key: str = ""):
     # 新 auth：凭据读属 self 域，只允许本人（off / shadow / enforce）
@@ -222,7 +230,7 @@ def get_credentials(user: dict = Depends(require_no_session_token), repo_key: st
         """
         try:
             if getattr(_vcs_module_for(p), "SETTINGS_TOKEN_FIELD_SUFFIX", "") == "token":
-                _cfg = user_db.get_credential(user["id"], p, kind="pat") or {}
+                _cfg = _get_credential_read(user["id"], p, kind="pat") or {}
                 return str(_cfg.get("token") or "")
         except Exception:
             pass
@@ -233,7 +241,7 @@ def get_credentials(user: dict = Depends(require_no_session_token), repo_key: st
         _diag: dict = {}
         _cfg = {}
         try:
-            _cfg = user_db.get_credential(user["id"], p, kind="pat", diagnostics=_diag) or {}
+            _cfg = _get_credential_read(user["id"], p, kind="pat", diagnostics=_diag) or {}
         except Exception:
             _cfg, _diag = {}, {}
         _pat_tok = str(_cfg.get("token") or _cfg.get("api_token") or "")
@@ -264,8 +272,8 @@ def get_credentials(user: dict = Depends(require_no_session_token), repo_key: st
             out["broken"] = _diag["credential_error"]
         return out
 
-    hw_cred = user_db.get_credential(user["id"], "huawei_cloud") or {}
-    codearts_cred = user_db.get_credential(user["id"], "codearts") or {}
+    hw_cred = _get_credential_read(user["id"], "huawei_cloud") or {}
+    codearts_cred = _get_credential_read(user["id"], "codearts") or {}
 
     # 存量契约键（前端凭据页 + tests/api 在用）：本批卡驱动改造不动响应契约。
     try:
