@@ -24,17 +24,23 @@ import time
 from collections import OrderedDict
 from datetime import datetime, timezone, timedelta
 
-_TOKEN_PREFIX = "tkh1"  # HMAC 票据版本前缀（阶段 1 抽独立进程前格式不再变）
+_TOKEN_PREFIX = "tkh1"  # HMAC 票据版本前缀（建箱链仍在用，P2 embedded 切换后退役）
+_RANDOM_TOKEN_PREFIX = "sk-grape-"  # 服务端换票随机串前缀（random-token spec §C S2）。
+# 平台实证（probe20/21）：CubeSandbox 不改写 env 值（长度/MD5 与原值一致），仅在
+# 输出读取层对 sk- 形态脱敏显示——真 key 历来经 env 传递即依赖此特性。sk- 前缀
+# 让票据同样落进该脱敏面：65min 一次性凭据不以明文进任务日志（无 sk- 前缀形态会原样透出）。
+# 「真 key 永久失效 vs 票 65min 失效」的形态区分不靠肉眼，靠 env 键名与 obs 日志 url=proxy。
 
 
 def is_ticket(value: str) -> bool:
-    """票据形态判定唯一权威（含前缀版本演进）。
+    """票据形态判定唯一权威（两种并存票面）。
 
-    服务端验签与 worker 侧建箱防御共用本谓词——消费面写死字面量前缀会在
-    换版本（tkh2…）后把新票误判成原始 key：worker fail-closed 拒建箱、
-    rebase_broker_url 被跳过。改前缀只改 _TOKEN_PREFIX 一处。
+    tkh1 HMAC 票（建箱链仍在发，P2 后退役）与 sk-grape- 随机串票（S2 服务端
+    换票）都是合法 task-scoped 票；消费面写死字面量前缀会在换版本后把新票误判成原始 key：
+    worker fail-closed 拒建箱、rebase_broker_url 被跳过。改前缀只改本文件一处。
     """
-    return bool(value) and value.startswith(_TOKEN_PREFIX)
+    return bool(value) and (value.startswith(_TOKEN_PREFIX)
+                            or value.startswith(_RANDOM_TOKEN_PREFIX))
 
 
 def _token_ttl() -> int:
@@ -366,10 +372,11 @@ class TokenManager:
             raise TokenError("revocation lookup failed") from _e
 
     def revoke(self, task_id: str) -> None:
-        """失效 token（写失效名单）。executor.py 在 task 结束时调用。
+        """失效 token（写失效名单 + 删随机串映射行）。executor.py 在 task 结束时调用。
 
-        阶段 3 C3：吊销动作=purge 票行 → 写名单行；失败 raise（调用方知道
-        token 仍未失效）。历史票行保留不动（停写后表只读）。
+        随机串方案（random-token spec §C S6）：映射行删除=即时吊销（数据面
+        查表即 401）；失效名单行仍写（审计/过渡期兼容）。失败 raise（调用方
+        知道 token 仍未失效）。
         """
         try:
             from src.domains.runtime import llm_broker_revocations as _rev
@@ -377,6 +384,12 @@ class TokenManager:
         except Exception as e:
             log.error(f"revoke proxy token failed: {e}")
             raise  # 不再静默吞——调用方需要知道 token 仍然有效
+        try:
+            from src.domains.runtime import llm_broker_tokens as _tokens
+            _tokens.revoke_task(task_id)
+        except Exception as e:
+            log.error(f"revoke random-token mapping failed: {e}")
+            raise
 
 
 # 全局实例——main.py 构造后注入 app.state。

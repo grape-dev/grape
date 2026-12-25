@@ -28,7 +28,11 @@ LOCALES = SHELL / "locales"
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧 runtimes 词条与 PR 侧 events 词条并集，四页 cacheVer 再抬一档（index 277→278 / admin 20261224-3→-4 / register,forgot 230→231），重算指纹。
 # 2026-12-24（同步 dev 65786e0183）：dev 侧语言包改动与本次 admin 词条并集成一棵树，
 # 四页 cacheVer 再抬一档（index 283→284 / admin -9→-10 / register,forgot 236→237），重算指纹。
-LOCALE_FINGERPRINT = 'b9d9aee68d2592a2'
+# 2026-12-25 rebase onto dev f55d346503 (union of dev #7901 settings/delivery
+# keys and PR #4547 llm-broker admin keys): both sides bumped the four page
+# cacheVers independently -> union bumps one more step
+# (index 289 / admin 20261224-15 / register,forgot 242), fingerprint recomputed.
+LOCALE_FINGERPRINT = 'f276c9dad12e1778'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -81,11 +85,13 @@ LOCALE_FINGERPRINT = 'b9d9aee68d2592a2'
 # （index 282→283 / admin 20261224-8→-9 / register,forgot 235→236），指纹不变。
 # 2026-12-25：管理台 401/403 语义分离，admin.json 修正 auth_expired_hint 文案，四页再抬一档
 # （index 285→286 / admin 20261224-11→-12 / register,forgot 238→239），重算指纹。
+# 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
+# （admin 已在同 PR 抬至 20261224-13），指纹不变。
 CACHE_VER = {
-    'index.html': ('288', '53'),
-    'admin.html': ('20261224-14', '20261114-23'),
-    'register.html': ('241', '45'),
-    'forgot.html': ('241', '45'),
+    'index.html': ('289', '53'),
+    'admin.html': ('20261224-15', '20261114-23'),
+    'register.html': ('242', '45'),
+    'forgot.html': ('242', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

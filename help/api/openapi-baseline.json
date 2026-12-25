@@ -44513,6 +44513,66 @@
         "type": "object",
         "title": "NewConversationBody"
       },
+      "NodeCreateIn": {
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 2,
+            "title": "Node Id"
+          },
+          "group_label": {
+            "type": "string",
+            "title": "Group Label",
+            "default": ""
+          },
+          "fp_sha256": {
+            "type": "string",
+            "title": "Fp Sha256",
+            "default": ""
+          },
+          "fp_exempt": {
+            "type": "boolean",
+            "title": "Fp Exempt",
+            "default": false
+          },
+          "note": {
+            "type": "string",
+            "title": "Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "node_id"
+        ],
+        "title": "NodeCreateIn"
+      },
+      "NodeFpBindIn": {
+        "properties": {
+          "fp_sha256": {
+            "type": "string",
+            "minLength": 16,
+            "title": "Fp Sha256"
+          }
+        },
+        "type": "object",
+        "required": [
+          "fp_sha256"
+        ],
+        "title": "NodeFpBindIn"
+      },
+      "NodeOpIn": {
+        "properties": {
+          "actor_note": {
+            "type": "string",
+            "title": "Actor Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "NodeOpIn"
+      },
       "NotificationPrefs": {
         "properties": {
           "issues": {
@@ -46970,6 +47030,17 @@
               }
             ],
             "title": "Dataplane Path"
+          },
+          "allowed_endpoints": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Endpoints"
           }
         },
         "type": "object",
@@ -49621,8 +49692,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "3ea9fa83b8",
-  "x-generated-at": "2026-12-25T03:51:32.905702+00:00",
-  "change_reason": "PR #7901 notify-prefs 5 operations; refresh contract copies on current tree for x-token-scope consistency",
-  "updated_at": "2026-12-25T03:52:23.842946+00:00"
+  "x-source-commit": "f55d3465033aee57c7955ec52fd8774b5c7f8f66",
+  "x-generated-at": "2026-12-25T05:50:36.186894+00:00",
+  "change_reason": "merge #4547 llm-broker admin/control/dataplane endpoints and node fingerprint fields with #7901 notify-prefs 5 operations",
+  "updated_at": "2026-12-25T05:51:07.905676+00:00"
 }

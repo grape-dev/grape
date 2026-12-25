@@ -2925,8 +2925,12 @@ def _record_env_assembly_failure(task_id: str, stage: str, exc, error_code: str)
         log.warning(f"task_env: env assembly failure record drop task_id={task_id}: {_re}")
 
 
-def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: str):
+def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: str,
+                              meta: dict | None = None):
     """LLM 凭据注入段（Issue #4767 从 runtime_task_env 拆出）。
+
+    ``meta`` 是可选出参：传入时回填本次命中的凭据归属（cred_source/cred_owner/
+    cred_tier + model/provider），供调用方日志归因；不改返回值语义、不含 key 明文。
 
     返回语义：
     - None：注入成功（env 原地更新 `_LLM_*`）；
@@ -2988,11 +2992,15 @@ def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: s
             with db_lock:
                 c = db.cursor()
                 _llm_row, _cred_source = select_llm_cred_ex(
-                    c, user_id, engine_type, mode=_llm_mode, repo_key=_llm_repo_key)
+                    c, user_id, engine_type, mode=_llm_mode, repo_key=_llm_repo_key,
+                    meta=meta)
             if _llm_row:
                 env["_LLM_PROVIDER"], env["_LLM_API_KEY"], env["_LLM_BASE_URL"], env["_LLM_MODEL"] = _llm_row
                 env["llm_cred_source"] = _cred_source or _llm_mode
                 env["llm_scope"] = _llm_mode
+                if meta is not None:
+                    meta["model"] = str(env.get("_LLM_MODEL") or "")
+                    meta["provider"] = str(env.get("_LLM_PROVIDER") or "")
                 return None
             # spec A：显式失败标记 + 指引（worker 据此不建箱）
             # 真缺凭据路径文案与行为不变，仅新增 error_code 供终态回填。
@@ -3040,17 +3048,14 @@ def _apply_broker_token_server_side(env: dict, task_id: str, engine_type: str) -
     grape 服务端进程内存，一次不进 worker——被篡改的 worker（用户可自装）拿到的
     env 里 `_LLM_API_KEY` 从一开始就是票据形态。
 
-    - 开关判定在服务端（本进程 env），worker env 的 GRAPE_LLM_BROKER 不再是生效变量；
-    - 签发由本函数完成（此前 worker 经 WorkerServices 回调服务端，多一次往返）；
+    - 换票随机串方案（random-token spec §C）：签发=生成不透明随机串+写映射表
+      （`llm_broker_tokens.issue_token`，库里只有 token_hash）；
     - env 打 `GRAPE_LLM_BROKER_ENABLED=1` 标记：worker 侧防御层据此校验
       （见 cloud_worker：见真实 key 且带标记 → fail-closed 上报）。
     - 失败语义与旧 worker 路径一致：票据签发失败 = llm_cred_missing（env_error），
       不下发真实 key 兜底。
     """
-    from src.domains.runtime.agents.sandbox.llm_broker import (
-        apply_broker_env, broker_enabled)
-    if not broker_enabled():
-        return False
+    from src.domains.runtime.agents.sandbox.llm_broker import apply_broker_env
     if not env.get("_LLM_API_KEY"):
         return False
     server_url = env.get("GRAPE_SERVER_URL", "")
@@ -3082,11 +3087,14 @@ def _apply_broker_token_server_side(env: dict, task_id: str, engine_type: str) -
         log.error(f"task_env: llm broker on but dataplane target unresolvable task={task_id} "
                   f"mode={mode} reason={reason or 'empty target'} — fail closed")
         return False
-    from src.domains.runtime.agents.sandbox.token import TokenIssueError, issue_proxy_token
+    # 随机串签发（random-token spec §C S2）：不透明随机串 + 写映射行（库里只有
+    # token_hash）。失败 fail-closed——映射写不进等于票据不可验，宁任务失败不
+    # 下发真 key。
+    from src.domains.runtime import llm_broker_tokens
     try:
-        proxy_token = issue_proxy_token(task_id, engine_type or "worker")
-    except TokenIssueError as _e:
-        log.error(f"task_env: proxy token issue failed task={task_id}: {_e}")
+        proxy_token = llm_broker_tokens.issue_token(task_id, engine_type or "worker")
+    except Exception as _e:
+        log.error(f"task_env: llm broker random token issue failed task={task_id}: {_e}")
         return False
     if apply_broker_env(env, proxy_token, target, task_id):
         env["GRAPE_LLM_BROKER_ENABLED"] = "1"
@@ -3217,14 +3225,13 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
             _engine_type = json.loads(_ri[0]).get("engine_type", "") or ""
     except Exception:
         pass
-    # broker=on 时换票/签发失败不得下发真实 key：cloud_worker 见 llm_cred_missing 直接
+    # 换票/签发失败不得下发真实 key：cloud_worker 见 llm_cred_missing 直接
     # fail-closed；本地 agent 拿不到 key 也无法直连。非敏感元数据（provider/model/base）
-    # 保留，便于定位。
-    _broker_requested = (
-        os.environ.get("GRAPE_LLM_BROKER", "").lower() in ("on", "1", "true")
-        or _broker_env_flag_on(env.get("GRAPE_LLM_BROKER_ENABLED")))
+    # 保留，便于定位。判定=「换票函数已进入且失败」：_apply 返回 False 而真实
+    # key 还在 env 里，唯一可能是形态非 off 下的失败路径（形态表读不了/签发
+    # 失败）——一律剥离，不下发真 key 兜底（random-token spec §A2-3）。
     if not _apply_broker_token_server_side(env, task_id, _engine_type):
-        if _broker_requested and env.get("_LLM_API_KEY"):
+        if env.get("_LLM_API_KEY"):
             env.pop("_LLM_API_KEY", None)
             return {"env": env, "env_extra_included": _env_extra_included, "env_extra_plain": _ee_env, "llm_cred_missing": True, "llm_cred_source": "env_error",
                     "env_error": True, "error_code": "LLM_BROKER_TOKEN_ISSUE_FAILED",
