@@ -741,6 +741,13 @@ jobs:
         run: |
           python -m pytest -q tests/kernel/test_issue_4295_*.py \
                             tests/api/test_issue_4295_*.py
+      - name: "Distributed locks table migration and startup self-check regression (issue #6380)"
+        # QA 复审 F1（REQ-D15）：本单新增回归套件此前只在本地跑过——本 job 逐文件
+        # 列举 pytest step、无目录级兜底，合入后「迁移幂等补建 distributed_locks 表 +
+        # post_check 盖章」「启动自检缺表 ERROR 并回传缺失表名」两条断言被改坏都不会
+        # 变红。缺表时分支守卫 fail-closed 由 tests/runtime/test_issue_7595_*.py 守护。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6380_branch_guard_lock_table.py
       - name: "Profile idempotent save / avatar keep regression (issue #4342)"
         # PR #2209 复审 Required：本单 8 例新增回归此前只在本地跑过，未接入任何 CI
         # 白名单——`make lint` 只跑 AST 门禁、不跑用例，于是「同值 UPDATE rowcount==0

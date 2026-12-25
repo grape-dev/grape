@@ -6107,6 +6107,9 @@ def init_database():
     _check_index_creation()
     # P2-9：别域 BASE TABLE 影子表自检（只发现不删；空影表裸读返回 0 行、不报错）。
     _check_foreign_table_shadowing()
+    # Issue #6380：启动期自检 runtime 域分布式锁表。缺表时租约无法建立、分支守卫
+    # fail-closed 阻断 push；把漂移在启动那一刻变成可 grep 的 ERROR，并供健康检查降级。
+    _check_distributed_locks()
 
 
 #启动自检覆盖的跨域身份关系（owner=mgmt；非 owner 库形态为跨域视图）。
@@ -6221,6 +6224,41 @@ def _check_index_creation() -> list[str]:
             "remediation: 按同进程 'Create index failed' 日志定位 SQL 并手工重建缺失索引",
             len(failed), ",".join(failed))
     return failed
+
+_DISTRIBUTED_LOCKS_REMEDIATION = (
+    "在 worker/主控进程执行启动迁移 "
+    "python3 -c \"from src.api.db_setup import init_database; init_database()\" "
+    "（迁移 202612250003 幂等补建），或重装/升级 worker 发行包使启动迁移自动执行")
+
+
+def _check_distributed_locks(present=None) -> list[str]:
+    """启动期自检 runtime 域分布式锁表（Issue #6380）。
+
+    表只在 ``_NEW_TABLES`` 登记过，存量 worker 库启动不跑建表 → 缺表时
+    ``branch_guard`` 租约抢锁抛 ``no such table``。本自检把漂移提前成一条可 grep 的
+    ERROR（含修复命令），readiness 据此把 ``distributed_locks`` 标缺失并降级。
+
+    ``present`` 供测试注入探针。返回缺失表名列表；探测不可用（``None``）只 WARN，
+    不误报缺失、绝不抛。
+    """
+    try:
+        if present is None:
+            from src.domains.runtime.schema_probe import distributed_locks_present as present
+        result = present()
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"schema self-check (distributed_locks) skipped: {_e}")
+        return []
+    if result is None:
+        log.warning("schema self-check: distributed_locks presence unknown "
+                    "（runtime 域不可路由或探测失败）")
+        return []
+    if not result:
+        log.error("schema self-check: distributed_locks missing in runtime db "
+                  "（分支守卫租约将 fail-closed 阻断 push）; remediation: %s",
+                  _DISTRIBUTED_LOCKS_REMEDIATION)
+        return ["distributed_locks"]
+    log.info("schema self-check: distributed_locks present in runtime db")
+    return []
 
 
 def _migrate_event_status_pending():
@@ -10130,7 +10168,14 @@ from src.domains.runtime.migrations.ensure_pr_review_dedupe_keys_table import (
     MIGRATION as _M_PR_REVIEW_DEDUPE_KEYS,
 )
 register_migration(**_M_PR_REVIEW_DEDUPE_KEYS)
-# agent_runtimes.desired_plugins 纳入新装库结构 + 缺件安装队列
+# Issue #6380：runtime 域分布式锁表。同 #4385 判例——只进冻结老轨 _NEW_TABLES
+# 对存量 worker 库无效，缺表时 branch_guard 租约抢锁抛 no such table 后 fail-open。
+# 注册式幂等补建，消除库间漂移。
+from src.domains.runtime.migrations.ensure_distributed_locks_table import (
+    MIGRATION as _M_DISTRIBUTED_LOCKS,
+)
+register_migration(**_M_DISTRIBUTED_LOCKS)
+# Issue #5490：agent_runtimes.desired_plugins 纳入新装库结构 + 缺件安装队列
 # plugin_install_requests 建表（存量库此前无该表，入队异常被吞 → 队列恒不可用）。
 from src.domains.runtime.migrations.plugin_desired_plugins_and_install_queue import (
     _ensure_desired_plugins_and_queue as _fn_issue5490_plugin_queue,
