@@ -346,6 +346,77 @@ def _normalize_task_row(raw) -> _TaskStatsRow:
     )
 
 
+def _task_row_from_mapping(data: dict) -> _TaskStatsRow:
+    return _TaskStatsRow(
+        status=data.get("status"),
+        completed_at=data.get("completed_at"),
+        exit_code=data.get("exit_code"),
+        failure_category=data.get("failure_category") or "",
+        task_id=(data.get("id") if data.get("id") is not None else ""),
+        result_text=(data.get("result_text")
+                     if data.get("result_text") is not None else ""),
+        errors=data.get("errors"),
+    )
+
+
+def _snapshot_index_hint() -> str:
+    try:
+        from src.kernel.session_manager import _is_mysql_backend
+        if _is_mysql_backend():
+            return " FORCE INDEX (idx_tasks_status_completed_id)"
+    except Exception:
+        return ""
+    return ""
+
+
+def _query_snapshot_page(cols: list, runtime_id: int, window: str, status: str,
+                         cursor, null_phase: bool) -> list:
+    where = "WHERE status=? AND runtime_id=? AND created_at >= ? "
+    params: list = [status, runtime_id, window]
+    if null_phase:
+        where += "AND completed_at IS NULL "
+        if cursor is not None:
+            where += "AND id < ? "
+            params.append(cursor[1])
+        order = "ORDER BY id DESC LIMIT ?"
+    else:
+        where += "AND completed_at IS NOT NULL "
+        if cursor is not None:
+            where += ("AND (completed_at < ? OR (completed_at = ? AND id < ?)) ")
+            params.extend([cursor[0], cursor[0], cursor[1]])
+        order = "ORDER BY completed_at DESC, id DESC LIMIT ?"
+    params.append(_SNAPSHOT_PAGE_SIZE)
+    sql = ("SELECT " + ", ".join(cols) + " FROM agent_tasks" +
+           _snapshot_index_hint() + " " + where + order)
+    with _snapshot_read_lock():
+        c = _db().cursor()
+        c.execute(sql, params)
+        return [_task_row_from_mapping(dict(zip(cols, row)))
+                for row in list(c.fetchall() or [])]
+
+
+def _collect_status_rows(cols: list, runtime_id: int, window: str,
+                         status: str) -> list:
+    collected: list = []
+    for null_phase in (False, True):
+        cursor = None
+        while True:
+            page = _query_snapshot_page(cols, runtime_id, window, status,
+                                        cursor, null_phase)
+            collected.extend(page)
+            if len(page) < _SNAPSHOT_PAGE_SIZE:
+                break
+            last = page[-1]
+            cursor = (last.completed_at, last.task_id)
+    return collected
+
+
+def _snapshot_order_key(row: _TaskStatsRow) -> tuple:
+    return (row.completed_at is not None,
+            str(row.completed_at or ""),
+            str(row.task_id or ""))
+
+
 def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     """Issue #3927：短锁快照读——只取行，不做聚合。
 
@@ -354,7 +425,8 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     逐行判断占用进程级 `_lock()`。MySQL 下快照读整体不持进程锁。
     异常时返回空快照。
 
-    Issue #6818：终态行按 `_SNAPSHOT_PAGE_SIZE` 以 (completed_at, id) 键集分页取全量，
+    Issue #6818：终态行按单 status 走既有 idx_tasks_status_completed_id
+    (status, completed_at, id) 键集分页（completed_at 非空键集 + 空值按 id 键集），
     每页独立进出快照锁（SQLite 单连接串行段按页截断），不引入新索引；聚合口径不变，
     `_aggregate_task_rows` 逐行判断不动。
     """
@@ -363,60 +435,18 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     zero_delivery = 0
     try:
         from src.domains.runtime.engine.result_validity import zero_delivery_categories
-        _zc = zero_delivery_categories()
-        _seg_ph = ",".join("?" for _ in _COUNTED_STATUSES)
-        _base_cols = ("status", "completed_at", "exit_code")
-        _optional = ("failure_category", "id", "result_text", "errors")
+        zero_categories = zero_delivery_categories()
+        base_cols = ("status", "completed_at", "exit_code")
+        optional_cols = ("failure_category", "id", "result_text", "errors")
         from src.domains.runtime.schema_probe import available_columns
-
-        def _page_query(c, cols, cursor) -> list:
-            where = (f"WHERE runtime_id=? AND created_at >= ? "
-                     f"AND status IN ({_seg_ph}) ")
-            params = [runtime_id, window, *_COUNTED_STATUSES]
-            if cursor is not None:
-                _comp, _id = cursor
-                if _comp is None:
-                    where += "AND completed_at IS NULL AND id < ? "
-                    params.append(_id)
-                else:
-                    where += ("AND (completed_at < ? OR (completed_at = ? AND id < ?) "
-                              "OR completed_at IS NULL) ")
-                    params.extend([_comp, _comp, _id])
-            params.append(_SNAPSHOT_PAGE_SIZE)
-            c.execute(
-                "SELECT " + ", ".join(cols) + " FROM agent_tasks " + where +
-                "ORDER BY completed_at DESC, id DESC LIMIT ?", params)
-            out = []
-            for _row in list(c.fetchall() or []):
-                _data = dict(zip(cols, _row))
-                out.append(_TaskStatsRow(
-                    status=_data.get("status"),
-                    completed_at=_data.get("completed_at"),
-                    exit_code=_data.get("exit_code"),
-                    failure_category=_data.get("failure_category") or "",
-                    task_id=(_data.get("id")
-                             if _data.get("id") is not None else ""),
-                    result_text=(_data.get("result_text")
-                                 if _data.get("result_text") is not None else ""),
-                    errors=_data.get("errors"),
-                ))
-            return out
-
-        _cursor = None
         with lock_owner(f"health:stats:{runtime_id}"):
             with _snapshot_read_lock():
-                _c0 = _db().cursor()
-                _cols = list(_base_cols) + available_columns(
-                    _c0, "agent_tasks", _optional)
-            while True:
-                with _snapshot_read_lock():
-                    c = _db().cursor()
-                    _page = _page_query(c, _cols, _cursor)
-                rows.extend(_page)
-                if len(_page) < _SNAPSHOT_PAGE_SIZE:
-                    break
-                _last = _page[-1]
-                _cursor = (_last.completed_at, _last.task_id)
+                probe_cursor = _db().cursor()
+                cols = list(base_cols) + available_columns(
+                    probe_cursor, "agent_tasks", optional_cols)
+            for status in _COUNTED_STATUSES:
+                rows.extend(_collect_status_rows(cols, runtime_id, window, status))
+            rows.sort(key=_snapshot_order_key, reverse=True)
             with _snapshot_read_lock():
                 c = _db().cursor()
                 c.execute(
@@ -426,17 +456,15 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
                 last = c.fetchone()
                 if last:
                     last_status = last[0] or ""
-                # Issue #6405：零有效交付独立计数——不进入 total/failed，不改写
-                # 健康分公式；仅作 runtime 维度可观测口径（旧库缺列时保持 0）。
                 try:
-                    _ph = ",".join("?" for _ in _zc)
+                    placeholders = ",".join("?" for _ in zero_categories)
                     c.execute(
                         "SELECT COUNT(*) FROM agent_tasks "
                         "WHERE runtime_id=? AND created_at >= ? "
-                        f"AND failure_category IN ({_ph})",
-                        (runtime_id, window, *_zc))
-                    _row = c.fetchone()
-                    zero_delivery = int(_row[0] or 0) if _row else 0
+                        f"AND failure_category IN ({placeholders})",
+                        (runtime_id, window, *zero_categories))
+                    row = c.fetchone()
+                    zero_delivery = int(row[0] or 0) if row else 0
                 except Exception:
                     zero_delivery = 0
     except Exception as e:

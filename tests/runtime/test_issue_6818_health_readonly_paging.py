@@ -216,3 +216,38 @@ def test_snapshot_task_rows_page_failure_returns_empty_snapshot(monkeypatch):
         assert zero_delivery == 0
     finally:
         _clean()
+
+
+def test_snapshot_task_rows_pages_all_statuses_and_null_completed(monkeypatch):
+    _clean()
+    rid = _seed_runtime()
+    base = datetime.now(timezone.utc) - timedelta(minutes=1)
+    statuses = ("completed", "failed", "cancelled", "timeout_failed")
+    with db_lock:
+        c = db.cursor()
+        for i in range(12):
+            status = statuses[i % len(statuses)]
+            created = (base - timedelta(seconds=i)).isoformat()
+            completed = None if i % 5 == 0 else created
+            c.execute(
+                "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, attempts, status, "
+                "created_at, prompt, completed_at, exit_code) "
+                "VALUES (?, 1, ?, 1, ?, ?, 'p', ?, 0)",
+                (f"i6818-mixed-{i}", rid, status, created, completed))
+        db.commit()
+    try:
+        monkeypatch.setattr(health_scorer, "_SNAPSHOT_PAGE_SIZE", 2, raising=False)
+        window = health_scorer._to_sql_utc(health_scorer._window_start())
+        rows, last_status, _zero = health_scorer._snapshot_task_rows(rid, window)
+        assert len(rows) == 12
+        assert {r.status for r in rows} == set(statuses)
+        completed_times = [r.completed_at for r in rows if r.completed_at is not None]
+        assert completed_times == sorted(completed_times, reverse=True)
+        assert rows[-1].completed_at is None
+        stats = health_scorer._fetch_task_stats(rid)
+        assert stats["total"] == 12
+        assert stats["failed"] == 6
+        assert stats["completed"] == 3
+        assert last_status is not None
+    finally:
+        _clean()

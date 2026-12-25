@@ -63,18 +63,32 @@ class TestDecimalCrashFix:
         旧实现靠 SQL COUNT/SUM（MySQL 返回 Decimal）；现在快照读原始行、Python
         计数，天然是 int。这里钉住返回类型契约，防止回退到 Decimal 混算。
         """
-        from datetime import datetime, timezone
-        _now = datetime.now(timezone.utc).isoformat()
+        from datetime import datetime, timedelta, timezone
+        _base = datetime.now(timezone.utc)
+        rows_by_status = {
+            "failed": [("failed", (_base + timedelta(seconds=2)).isoformat()),
+                       ("failed", (_base + timedelta(seconds=1)).isoformat())],
+            "completed": [("completed", _base.isoformat())],
+        }
 
         class _FakeCursor:
-            def execute(self, *a, **kw):
-                pass
+            def __init__(self):
+                self._rows = []
+
+            def execute(self, sql, params=()):
+                if "FROM agent_tasks" in sql and params:
+                    if "completed_at IS NULL" in sql:
+                        self._rows = []
+                    else:
+                        self._rows = rows_by_status.get(params[0], [])
+                else:
+                    self._rows = []
 
             def fetchone(self):
                 return ("completed",)
 
             def fetchall(self):
-                return [("failed", _now), ("failed", _now), ("completed", _now)]
+                return self._rows
 
         class _FakeDb:
             def cursor(self):
