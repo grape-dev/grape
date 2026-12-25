@@ -45,5 +45,5 @@
     "version"
   ],
   "change_reason": "settings agent-runtimes and runtime-devices add optional include_archived query parameter",
-  "source_commit": "8302fd0fad"
+  "source_commit": "e81241d60f"
 }

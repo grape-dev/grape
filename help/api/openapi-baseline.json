@@ -49634,8 +49634,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "8302fd0fad",
-  "x-generated-at": "2026-12-25T12:40:15.082212+00:00",
+  "x-source-commit": "e81241d60f",
+  "x-generated-at": "2026-12-25T13:06:49.493643+00:00",
   "change_reason": "settings agent-runtimes and runtime-devices add optional include_archived query parameter",
-  "updated_at": "2026-12-25T12:40:46.083326+00:00"
+  "updated_at": "2026-12-25T13:07:22.035357+00:00"
 }
