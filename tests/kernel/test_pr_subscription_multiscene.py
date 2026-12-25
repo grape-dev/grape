@@ -1,16 +1,3 @@
-# -*- coding: utf-8 -*-
-"""多场景 PR 订阅 — 人类用户主路由补派剩余场景（#318 回归修复）全拟真验证。
-
-设计文档: docs/internal-review/pr-subscription-multiscene-mainroute-design.md
-不 mock 派发函数，事件真实落库；只挡 pick_engine（无引擎时事件标 failed，不影响计数）。
-
-T1 人类开 PR 双场景 → 2 条(A主 + B a2a)，无重复
-T2 人类 PR update 带新 commit → 双场景都触发
-T3 bot 开 PR → 2 条 a2a_event，主路由无事件（#318 不回归）
-T4 单场景人类 PR → 恰 1 条 pull_request_opened，a2a_event=0（双重触发禁令）
-T5 同 skill 双场景 → 1 条（_filter 去重设计行为）
-T6 #318 原有 5 用例（另文件）不回归
-"""
 import pytest
 import json
 import uuid
@@ -35,7 +22,6 @@ def _clean():
 
 
 def _seed(scenes):
-    """scenes: [(scene_id, qa_skill), ...] 全部订阅 work_branch=branch-1"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -148,7 +134,6 @@ class TestMultiScene:
         assert len(rows) == 1, f"同 skill 去重应 1 条, 实际 {rows}"
 
     def test_acceptance_three_scenes(self):
-        """验收标准2: 三场景(A/B/C 不同skill) 人类PR → 恰 3 条, scene 集合={A,B,C}"""
         _seed([("scene-A", "qa-cli"), ("scene-B", "pr-reviewer"),
                ("scene-C", "openspec-reviewer")])
         _run_hook("songspace", "open")
@@ -160,10 +145,9 @@ class TestMultiScene:
         assert sum(1 for r in rows if r[0] == "a2a_event") == 2
 
     def test_acceptance_single_scene_lockdown(self):
-        """验收标准3: 单场景 → 恰 1 条 pull_request_opened, a2a_event=0"""
         _seed([("scene-A", "qa-cli")])
         _run_hook("songspace", "open")
-        _run_hook("songspace", "update", oldrev="def456")  # 连续两种事件形态都验
+        _run_hook("songspace", "update", oldrev="def456")
         rows = _events()
         a2a = [r for r in rows if r[0] == "a2a_event"]
         print(f"\n[验收] 单场景(open+update) → {len(rows)} 条: {rows}")

@@ -1,11 +1,3 @@
-"""obs_log（日志热数据）测试：脱敏 / 上下文抽取 / 入库幂等 / 用户面可见性 / 留存 / 路由。
-
-钉死四件容易回归的事：
-1. **只落 WARNING/ERROR**（INFO 丢弃），同批重复上报幂等（worker 心跳天然会重传）
-2. **凭据类信息入库前就打码**（token / 密码 / URL 里的口令），非凭据内容不动
-3. **用户面只出可见仓库的日志**：他人仓库不可见；无 repo 维度的主控/平台日志**不出现**
-4. 越权 repo → RepoNotVisible（路由 404）；留存按天清理
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -14,12 +6,12 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import logs as lg  # noqa: E402
+from src.domains.insight.observability import logs as lg
 
 UID = 9911
 REPO = "gitcode:org/log-mine"
 OTHER = "gitcode:org/log-theirs"
-MARK = "lgt"          # 本文件写入行的标记，便于清理
+MARK = "lgt"
 
 
 def _clean():
@@ -46,7 +38,6 @@ def _grant(repo_key):
 
 
 def _mk_cred(name, token, device="dev-lg"):
-    """创建主动上报用的 worker 凭据；返回凭据 id。"""
     import hashlib
     from src.kernel.session_manager import db, db_lock
     h = hashlib.sha256(token.encode()).hexdigest()
@@ -82,7 +73,6 @@ def _setup():
     _clean()
 
 
-# ---------------------------------------------------------------- 脱敏
 
 def test_redact_masks_credentials_only():
     s1 = "调用失败 token=grape_ABCdef123456 gcw_zzz999 handled"
@@ -93,7 +83,6 @@ def test_redact_masks_credentials_only():
     assert "://user:***@" in lg.redact("mysql://user:pass@10.0.0.1:3306/db")
     assert "Bearer ***" in lg.redact("Authorization: Bearer abc.def.ghi")
     assert lg.redact(lg.redact(s1)) == lg.redact(s1), "脱敏应幂等"
-    # 非凭据内容不动（IP 保留：设备页本来就对用户可见，打掉反而没法排障）
     plain = "worker 10.0.0.2 心跳失败 code=500"
     assert lg.redact(plain) == plain
 
@@ -104,13 +93,11 @@ def test_extract_context_from_worker_line():
     task_id, repo = lg.extract_context(line)
     assert task_id == "t_deadbeef00"
     assert repo == "gitcode:requiredsa/hello-html"
-    # 无 provider 前缀时补默认
     _, repo2 = lg.extract_context("... repo:owner/name ...")
     assert repo2 == "gitcode:owner/name"
     assert lg.extract_context("no context here") == ("", "")
 
 
-# ---------------------------------------------------------------- 入库
 
 def test_ingest_only_warning_error_and_is_idempotent():
     recs = [
@@ -121,7 +108,6 @@ def test_ingest_only_warning_error_and_is_idempotent():
     n = lg.ingest(recs)
     assert n == 2, "INFO 必须丢弃，只落 W/E"
     assert len(_rows(source=MARK + "s")) == 2
-    # 重放同批：幂等
     assert lg.ingest(recs) == 0
     assert len(_rows(source=MARK + "s")) == 2, "重复上报不得重复落行"
 
@@ -136,7 +122,6 @@ def test_ingest_redacts_and_extracts_context():
     assert "grape_SECRETVALUE12345" not in row["msg"], "入库前必须打码"
 
 
-# ---------------------------------------------------------------- 用户面可见性
 
 def _seed_scoped():
     lg.ingest([
@@ -182,7 +167,6 @@ def test_query_filters_level_keyword_and_scope():
     assert only_err["facets"]["levels"] == {"ERROR": 1}
     only_warn = lg.query(user, level="WARNING")
     assert only_warn["total"] == 1
-    # 分页
     page1 = lg.query(user, limit=1, offset=0)
     page2 = lg.query(user, limit=1, offset=1)
     assert page1["items"][0]["id"] != page2["items"][0]["id"]
@@ -194,7 +178,6 @@ def test_no_visible_repo_returns_empty():
     assert res["total"] == 0 and res["items"] == []
 
 
-# ---------------------------------------------------------------- 留存
 
 def test_cleanup_removes_expired_rows_only():
     old = (datetime.now(timezone.utc) - timedelta(days=lg.RETENTION_DAYS + 2)).isoformat()
@@ -210,7 +193,6 @@ def test_cleanup_removes_expired_rows_only():
     assert len(_rows(source=MARK + "new")) == 1
 
 
-# ---------------------------------------------------------------- 路由
 
 def test_routes_logs_query_ingest_and_auth():
     from fastapi.testclient import TestClient
@@ -226,21 +208,17 @@ def test_routes_logs_query_ingest_and_auth():
     app.dependency_overrides[require_org_member] = lambda: user
     try:
         with TestClient(app) as cli:
-            # 用户面检索：只出自己仓库
             r = cli.get("/api/obs/logs")
             assert r.status_code == 200, r.text
             body = r.json()
             assert body["total"] == 1 and body["items"][0]["repo_key"] == REPO
-            # 越权仓库 → 404
             r = cli.get("/api/obs/logs", params={"repo": "org/log-theirs"})
             assert r.status_code == 404, r.text
-            # 来源 facet
             r = cli.get("/api/obs/logs/sources")
             assert r.status_code == 200 and isinstance(r.json()["sources"], list)
     finally:
         app.dependency_overrides.pop(require_org_member, None)
 
-    # worker 上报：无凭据 401；带凭据成功且 source = device_name
     with TestClient(app) as cli:
         r = cli.post("/api/obs/logs/ingest", json={"records": [{"level": "ERROR", "msg": "x"}]})
         assert r.status_code == 401, r.text

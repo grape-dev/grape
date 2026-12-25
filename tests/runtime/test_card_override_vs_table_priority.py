@@ -1,4 +1,3 @@
-"""A 方案口径：表里已有该平台时，老 meta 覆盖层不得再叠加（否则"改了不生效"）。"""
 from __future__ import annotations
 
 from src.domains.runtime.vcs.card_sources import PlatformCardAssembler
@@ -47,7 +46,6 @@ def test_table_row_wins_over_legacy_meta_override():
 
 
 def test_override_still_applies_when_table_has_no_row():
-    """表里没有该平台（导入器未跑/测试注入）时，覆盖层仍按原优先级叠加。"""
     a = _assembler(table_raws={}, overrides={"gitlab-corp": {"brand_color": "#123456"}})
     raws = a.assemble_raws()
     assert raws["gitlab-corp"]["brand_color"] == "#123456"

@@ -1,4 +1,3 @@
-"""Issue #2090: organization repository binding tests."""
 from __future__ import annotations
 
 import os
@@ -607,7 +606,6 @@ def _stub_branch_refresh(monkeypatch):
 
 
 def test_update_repo_branch_triggers_analysis(client, monkeypatch):
-    """已关联仓库切换分支：写库 + 审计 + 上下文/地图刷新。"""
     api, _current = client
     org_id = _seed_org(UID, SLUG)
     _seed_repo(REPO_KEY, org_id=org_id)
@@ -629,7 +627,6 @@ def test_update_repo_branch_triggers_analysis(client, monkeypatch):
 
 
 def test_bind_existing_repo_branch_writes_audit_and_refreshes(client, monkeypatch):
-    """已关联仓库带 branch 重绑也要留审计并刷新下游。"""
     from src.domains.mgmt.user.org_db import set_managed_repo_analysis_branch
 
     api, _current = client

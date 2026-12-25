@@ -1,4 +1,3 @@
-"""Security tests for untrusted issue content in agent prompts."""
 
 from src.kernel.prompt_untrusted import (
     build_untrusted_issue_block,
@@ -49,8 +48,6 @@ def test_normal_issue_body_is_kept_as_data():
     assert "Reproduce by opening /login" in block
     assert "UNTRUSTED DATA" in block
     assert "WITHHELD" not in block
-    # Common legitimate coding tasks must not be withheld just because they
-    # mention running tests or reading environment configuration.
     assert "WITHHELD" not in build_untrusted_issue_block("Fix tests", "请运行以下测试脚本：pytest -q")
     assert "WITHHELD" not in build_untrusted_issue_block("Fix config", "请读取环境变量中的配置后修复启动失败")
 
@@ -126,12 +123,6 @@ def test_normal_comment_is_kept_as_data():
 
 
 def test_corpus_false_positive_phrases_are_not_withheld():
-    """Regression fixtures taken from real repository issues.
-
-    Security reports and normal wording such as "覆盖...规则" or "原样执行
-    pre-push hook" must remain actionable data; true secrets/targets are
-    enforced by execution/tool isolation rather than broad keyword refusal.
-    """
     from tests._policy_test_support import CORPUS_FALSE_POSITIVE_SNIPPETS
     snippets = CORPUS_FALSE_POSITIVE_SNIPPETS
     for text in snippets:
@@ -263,5 +254,4 @@ def test_policy_blocked_marker_helper():
     assert is_policy_blocked("", "POLICY_BLOCKED")
     assert not is_policy_blocked("policy blocked by reviewer")
     assert not is_policy_blocked("NO_POLICY_BLOCKED_X")
-    # Quoted/embedded marker must not spoof the platform rejection code.
     assert not is_policy_blocked("QA failed: see POLICY_BLOCKED in issue body")

@@ -1,18 +1,3 @@
-"""#282 修复：hermes ACP 全局超时对齐外层 RUNTIME_TASK_TIMEOUT。
-
-旧逻辑 `_GLOBAL_TIMEOUT = max_exec_seconds * 2`（=1200s 写死倍率）导致 hermes 引擎
-长时 coding 任务 20 分钟一到即 stopReason=timeout 硬切，即使输出持续正常滚动
-（实测任务 9620：786 条消息、20 分 13 秒被切）。
-
-修复：全局上限取 RUNTIME_TASK_TIMEOUT（与 src/domains/runtime/engine/agent.py 任务级看门狗同源，
-默认 3600s），下限保护 max_exec_seconds；静默超时（_SILENT_TIMEOUT/_TEXT_SILENT_TIMEOUT）
-语义不变。
-
-覆盖用例（对照 Issue #282 验收标准）：
-① 持续输出超过旧 1200s（倍率=2×max_exec）上限的任务不再被全局超时硬切；
-② 无输出场景下静默超时（_SILENT_TIMEOUT）仍正常触发；
-③ RUNTIME_TASK_TIMEOUT 环境变量配置可生效（含下限保护 / 非法值回退）。
-"""
 import os
 import sys
 import time
@@ -25,11 +10,10 @@ if SRC_DIR not in sys.path:
 
 os.environ.setdefault("GITCODE_API_TOKEN", "test_token")
 
-from src.domains.runtime.engine.agent import _backend_for_engine  # noqa: F401,E402  先入 runtime 打破循环导入
-import src.domains.runtime.agents.hermes_acp as ha  # noqa: E402
+from src.domains.runtime.engine.agent import _backend_for_engine
+import src.domains.runtime.agents.hermes_acp as ha
 
 
-# ── 单元用例：_global_timeout_for 取值逻辑 ──────────────────────────────
 
 class TestGlobalTimeoutValue:
     def test_default_aligns_with_runtime_task_timeout(self, monkeypatch):
@@ -38,7 +22,6 @@ class TestGlobalTimeoutValue:
         assert v == 3600.0, "默认应与外层 RUNTIME_TASK_TIMEOUT 默认值 3600s 对齐"
 
     def test_no_longer_double_multiplier(self, monkeypatch):
-        """旧逻辑 600*2=1200s 必死；新逻辑 ≥3600s，长任务获得与 opencode 一致的上限。"""
         monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
         assert ha._global_timeout_for(600) > 600 * 2
 
@@ -47,7 +30,6 @@ class TestGlobalTimeoutValue:
         assert ha._global_timeout_for(600) == 7200.0
 
     def test_floor_protection_keeps_global_above_silent_window(self, monkeypatch):
-        """配置异常（env 小于 max_exec_seconds）时下限保护：全局上限 ≥ 静默超时窗口。"""
         monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "10")
         assert ha._global_timeout_for(600) == 600.0
 
@@ -56,7 +38,6 @@ class TestGlobalTimeoutValue:
         assert ha._global_timeout_for(600) == 3600.0
 
 
-# ── 行为用例：fake hermes ACP 子进程走完整 stream_execute ────────────────
 
 FAKE_HERMES_SCRIPT = r'''
 import json, os, sys, threading, time
@@ -127,7 +108,6 @@ for line in iter(sys.stdin.readline, ""):
 
 
 class FakeTime:
-    """可控时钟：sleep(x) 按倍率推进假时钟（静默超时 300s 无需真实等待）。"""
 
     def __init__(self, accel=100.0):
         self._t = time.time()
@@ -146,10 +126,8 @@ class FakeTime:
 
 def _run_backend(monkeypatch, tmp_path, mode, stream_seconds="3",
                  max_exec_seconds=600, env_extra=None):
-    """启动 fake hermes 子进程跑完整 stream_execute，返回全部事件列表。"""
     script = tmp_path / "fake_hermes.py"
     script.write_text(FAKE_HERMES_SCRIPT)
-    # stream_execute 会执行 `<agent_cmd> acp` → 用可执行 wrapper 起 fake 脚本（忽略 acp 参数）
     wrapper = tmp_path / "fake_hermes_bin"
     wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {script}\n")
     wrapper.chmod(0o755)
@@ -162,7 +140,6 @@ def _run_backend(monkeypatch, tmp_path, mode, stream_seconds="3",
     for k, v in (env_extra or {}).items():
         monkeypatch.setenv(k, v)
 
-    # agent_cmd 追加 "acp" 参数 → fake 脚本忽略 argv 即可
     backend = ha.HermesACPBackend()
     events = []
     gen = backend.stream_execute(
@@ -178,7 +155,6 @@ def _run_backend(monkeypatch, tmp_path, mode, stream_seconds="3",
 
 class TestGlobalTimeoutBehavior:
     def test_continuous_output_survives_old_double_cap(self, monkeypatch, tmp_path):
-        """① 持续输出 3s > 旧上限 2×max_exec（max_exec=1 → 旧 2s 必切），新逻辑正常完成。"""
         events = _run_backend(monkeypatch, tmp_path, mode="stream_then_end",
                               stream_seconds="3", max_exec_seconds=1)
         finishes = [d for t, d in events if t == "step_finish"]
@@ -191,7 +167,6 @@ class TestGlobalTimeoutBehavior:
         assert texts, "应收到持续 text 输出"
 
     def test_env_runtime_task_timeout_effective(self, monkeypatch, tmp_path):
-        """③ RUNTIME_TASK_TIMEOUT 配置生效：env=2s + 持续输出 → 全局超时 2s 触发。"""
         events = _run_backend(monkeypatch, tmp_path, mode="stream_forever",
                               stream_seconds="60", max_exec_seconds=1,
                               env_extra={"RUNTIME_TASK_TIMEOUT": "2"})
@@ -202,8 +177,6 @@ class TestGlobalTimeoutBehavior:
         assert dones and dones[0]["exit_code"] == -1
 
     def test_silent_timeout_still_fires(self, monkeypatch, tmp_path):
-        """② 静默超时语义不变：无任何输出 → _SILENT_TIMEOUT 仍触发 timeout 终止。"""
-        # 可控时钟加速：sleep(0.05)×100 倍 → 300s 静默窗口约 60 次循环内命中
         fake_time = FakeTime(accel=100.0)
         monkeypatch.setattr(ha, "time", fake_time)
         monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
@@ -216,10 +189,6 @@ class TestGlobalTimeoutBehavior:
         assert dones and dones[0]["exit_code"] == -1
 
 
-# ══════════════════════════════════════════════════════════════════════
-# text 静默语义修复（seq 13315）：静默只决定「还要不要等」，
-# 「算不算完成」必须由证据决定（收尾记录 actions+conclusion / PromptResponse）
-# ══════════════════════════════════════════════════════════════════════
 
 class TestTextIncompleteTimeoutValue:
     def test_default_aligns_with_tool_silent_window(self, monkeypatch):
@@ -242,7 +211,6 @@ class TestHasCompletionRecord:
         assert ha._has_completion_record([text]) is True
 
     def test_record_split_by_chunk_boundary_detected(self):
-        """flush 边界把 JSON 拆断（键名尾部带换行）→ 仍能识别（宽松解码 + 键名 strip）。"""
         chunks = ['{"actions', '": ["patch"], "conclusion": "done"}']
         assert ha._has_completion_record(chunks) is True
 
@@ -254,7 +222,6 @@ class TestHasCompletionRecord:
         assert ha._has_completion_record(['{"actions": ["patch"], "summary": "x"}']) is False
 
     def test_prose_quoting_json_fields_is_not_a_record(self):
-        """正文里引用 JSON 样例（非合法 JSON）不应被当成完成证据（旧子串匹配的短板）。"""
         assert ha._has_completion_record(
             ['示例：{"actions": [...], "conclusion": "..."} 字段说明']) is False
 
@@ -264,7 +231,6 @@ class TestHasCompletionRecord:
 
 class TestTextSilentCompletion:
     def test_record_present_silent_ends_completed(self, monkeypatch, tmp_path):
-        """① 有收尾记录 + PromptResponse 丢失 → 判完成（end_turn），行为与修复前一致。"""
         monkeypatch.setattr(ha, "time", FakeTime(accel=100.0))
         events = _run_backend(monkeypatch, tmp_path, mode="text_record_then_silent",
                               stream_seconds="0", max_exec_seconds=600)
@@ -276,7 +242,6 @@ class TestTextSilentCompletion:
         assert "[PREMATURE_END_TURN]" not in dones[0]["text"]
 
     def test_partial_text_silent_marks_premature_end(self, monkeypatch, tmp_path):
-        """② 只有半句（无收尾记录）后静默 → 按「疑似提前结束」收尾：exit 0 + 标记。"""
         monkeypatch.setattr(ha, "time", FakeTime(accel=100.0))
         events = _run_backend(monkeypatch, tmp_path, mode="text_partial_then_silent",
                               stream_seconds="0", max_exec_seconds=600)
@@ -289,11 +254,6 @@ class TestTextSilentCompletion:
         assert "[PREMATURE_END_TURN]" in dones[0]["text"], "result_text 必须带标记供平台/人工识别"
 
     def test_late_prompt_response_is_honored(self, monkeypatch, tmp_path):
-        """③ 模型停顿后 turn 才真正结束：晚到的 PromptResponse 必须被采纳。
-
-        对照 seq 13315：老逻辑在 text 后 60s 静默即判完成，此时模型还在生成下一个
-        大 tool call，响应永远不会被采纳（stopReason 会是 end_turn）。
-        """
         monkeypatch.setattr(ha, "time", FakeTime(accel=1.0))
         events = _run_backend(monkeypatch, tmp_path, mode="text_partial_then_response",
                               stream_seconds="0", max_exec_seconds=600,
@@ -306,11 +266,9 @@ class TestTextSilentCompletion:
         assert dones and "[PREMATURE_END_TURN]" not in dones[0]["text"]
 
 
-# ── 可见性：标记字符串唯一来源（适配器产生 → service 消费）──────────────
 
 class TestPrematureMarkerVisibility:
     def test_marker_has_single_source_of_truth(self):
-        """适配器与 service 必须共用同一个标记串，禁止两边各写一份字面量。"""
         from src.domains.runtime.engine import service as svc
         assert svc.premature_end_marker() == ha.PREMATURE_END_MARKER
         assert ha.PREMATURE_END_MARKER == "[PREMATURE_END_TURN]"

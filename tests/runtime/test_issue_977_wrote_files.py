@@ -1,10 +1,3 @@
-"""Issue #977：task-logs /info 增补 wrote_files 产物清单。
-
-- 数据源：task_messages 的 write/patch tool_use 入参派生（path + content/new_string
-  的 utf-8 字节数），不扫工作区。
-- 验收：1) write(57KB)+patch 两条 tool_use → wrote_files 含 2 条且 bytes/seq 对得上；
-  2) 任务无 write → wrote_files == [] 且其余字段与现状逐字段一致。
-"""
 import json
 import os
 import sys
@@ -13,7 +6,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 
 def _now_iso():
@@ -52,7 +45,6 @@ def _cleanup(task_id: str):
 
 class TestWroteFiles:
     def test_write_and_patch_yield_two_entries(self):
-        """write(57KB) + patch 两条 tool_use → wrote_files 恰 2 条，bytes 与原文一致、seq 对得上。"""
         from src.domains.runtime.routes.task_logs import get_task_runtime_info
         task_id = _insert_task()
         big_content = "x" * 57 * 1024
@@ -76,7 +68,6 @@ class TestWroteFiles:
             _cleanup(task_id)
 
     def test_no_write_yields_empty_list_and_other_fields_intact(self):
-        """任务无 write 类消息 → wrote_files == []，其余字段与既有口径逐字段一致。"""
         from src.domains.runtime.routes.task_logs import get_task_runtime_info
         task_id = _insert_task()
         try:

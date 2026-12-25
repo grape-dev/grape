@@ -1,7 +1,3 @@
-"""project-info 会话 token（tk_）读取测试（issue-219：技能按需获取项目知识）。
-
-覆盖：tk_ 仓库作用域匹配 → 200；不匹配 → 403；openapi x-token-scope=dual。
-"""
 import os
 import sys
 
@@ -27,7 +23,6 @@ def _clean():
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         db.cursor().execute("DELETE FROM session_api_tokens WHERE id LIKE 'test_%' OR id LIKE 'sess_%' OR session_key LIKE 'test_%'")
-        # Issue #4246：project-info 现在要求仓库已托管；本文件的用例对象视为已托管仓库。
         db.cursor().execute(
             "INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
             "VALUES (?,?,?,?)", (REPO, "org", "pi-repo", "org/pi-repo"))
@@ -69,7 +64,6 @@ def test_openapi_scope_is_dual():
     assert op["x-token-scope"] == "dual"
 
 def test_project_info_response_normalizes_legacy_degraded_baseline(monkeypatch):
-    """Issue #7425：旧基线读取时也返回 files_index 与结构化降级字段（无需等下一次重建）。"""
     import json
     from src.domains.runtime import public as rt
 
@@ -100,7 +94,6 @@ def test_project_info_response_normalizes_legacy_degraded_baseline(monkeypatch):
 
 
 class TestIssue7425ProjectInfoContract:
-    """Issue #7425：路由级双态出参 + OpenAPI 契约显式声明。"""
 
     def _patch(self, monkeypatch, files, meta):
         monkeypatch.setattr(
@@ -154,7 +147,6 @@ class TestIssue7425ProjectInfoContract:
         assert data["files_index"][0]["reason_code"] == ""
 
     def test_normal_missing_degraded_defaults_false(self, monkeypatch):
-        """旧基线/损坏 .metadata.json 丢 degraded 字段时，正常态也须显式给出 false。"""
         files = {"project-graph.md": "graph", ".metadata.json": "not-json"}
         self._patch(monkeypatch, files, {})
         r = _get(_session_token())
@@ -177,7 +169,6 @@ class TestIssue7425ProjectInfoContract:
         assert data["meta"]["sections_available"]
 
     def test_all_false_sections_with_content_recomputed(self, monkeypatch):
-        """全 False 可用性但 files 仍有真实内容时，以出参 files 为准重新派生。"""
         files = {
             "project-graph.md": "# G\n\n## Architecture Overview\nreal content\n",
             "project-capabilities.md": "# C\n\n## Tech Stack\nreal content\n",

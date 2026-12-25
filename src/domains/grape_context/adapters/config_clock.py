@@ -8,91 +8,33 @@ from typing import Any
 
 from src.domains.grape_context.domain.models import SourceBinding, TargetConfig
 
-# Numeric rationale (B2 five-source gate): defaults are provisional until a concrete
-# measurement supports them; each value is overridable from the config file (or the
-# named environment variable) and its inline <undecided: ...> names the missing evidence.
 _DEFAULTS: dict[str, Any] = {
-    # Coalesces repeated issue webhooks into one pending regeneration.
-    # Override: config file or GRAPE_CONTEXT_MIN_REGENERATION_INTERVAL.
-    # <undecided: issue webhook burst interval and acceptable regeneration latency>
     "min_regeneration_interval": 60,
-    # Aggregate drift check cadence for similar.md consolidation.
-    # Override: config file or GRAPE_CONTEXT_AGGREGATE_INTERVAL_SECONDS.
-    # <undecided: required aggregate freshness and issue-set churn rate>
     "aggregate_interval_seconds": 86400,
-    # Published-file hash verification cadence.
-    # Override: config file or GRAPE_CONTEXT_GOVERNANCE_INTERVAL_SECONDS.
-    # <undecided: tolerated duration of undetected manual edits>
     "governance_interval_seconds": 3600,
-    # Configuration/rendering evolution check cadence.
-    # Override: config file or GRAPE_CONTEXT_EVOLUTION_INTERVAL_SECONDS.
-    # <undecided: tolerated propagation delay for config and rendering changes>
     "evolution_interval_seconds": 3600,
-    # Exponential backoff for source/extraction failures.
-    # Override: config file.
-    # <undecided: dependency failure recovery-time distribution>
     "retry_backoff_base": 30,
     "retry_backoff_cap": 3600,
-    # Exponential backoff for publish/merge failures.
-    # Override: config file.
-    # <undecided: VCS merge and commit failure recovery-time distribution>
     "publish_backoff_base": 60,
     "publish_backoff_cap": 3600,
-    # Distributed target lock; renewal runs at one third of the TTL so a renewal can
-    # fail twice before expiry. Override: config file or GRAPE_CONTEXT_LOCK_TTL.
-    # <undecided: P99 publish duration under production repository sizes>
     "lock_ttl": 120,
-    # Work lease must cover the longest single-unit evaluation; settings() raises this
-    # floor to 1.5x the configured extraction budget so a second scheduler cannot
-    # reclaim an in-flight unit before its backend timeout. Override: config file.
-    # <undecided: P99 end-to-end unit evaluation duration>
     "claim_lease_seconds": 900,
-    # Wall-clock budget for claiming new work in one due scan.
-    # Override: config file or GRAPE_CONTEXT_SCAN_TIME_LIMIT_SECONDS.
-    # <undecided: due-scan wall-clock P99 at production target volume>
     "scan_time_limit_seconds": 300,
-    # Per-target claim budget and ready-batch read limit.
-    # Override: config file.
-    # <undecided: publish batch size and per-scan throughput measurement>
     "per_target_scan_limit": 50,
     "list_ready_limit": 50,
-    # Maximum delivery attempts for the management webhook inbox before a row is
-    # dropped with an error log; matches the platform webhook inbox retry budget.
-    # Override: config file.
-    # <undecided: sustained webhook failure rate and dead-letter retention requirement>
     "webhook_max_attempts": 5,
-    # Retain consumed delivery IDs so a platform redelivery cannot re-run the same
-    # event; matches the platform webhook inbox dead/archive retention.
-    # Override: config file.
-    # <undecided: platform webhook replay window requirement>
     "webhook_retention_seconds": 604800,
-    # Number of issue images fetched and sent to the extractor.
-    # Override: config file.
-    # <undecided: issue image count distribution and vision token budget>
     "asset_max_images": 8,
-    # Image download timeout and byte cap.
-    # Override: config file.
-    # <undecided: image host response-time P99 and issue image size distribution>
     "asset_timeout_seconds": 20,
     "asset_max_bytes": 10 * 1024 * 1024,
-    # Parallel VCS reads while loading published files; bounded to avoid bursting
-    # upstream API rate limits. Override: config file.
-    # <undecided: VCS API rate-limit budget and published file count per target>
     "published_fetch_concurrency": 4,
-    # Timeout for git clone/fetch/push operations.
-    # Override: config file.
-    # <undecided: git operation P99 duration over target repository sizes>
     "git_timeout_seconds": 300,
     "extractor_backend": "llm",
     "llm": {
         "base_url": "",
         "model": "",
         "api_key_env": "GRAPE_CONTEXT_LLM_API_KEY",
-        # Override: config file.
-        # <undecided: configured LLM provider response-time P99>
         "timeout": 120,
-        # Override: config file.
-        # <undecided: vision token budget and issue image count distribution>
         "max_images": 8,
     },
     "worker": {
@@ -103,11 +45,7 @@ _DEFAULTS: dict[str, Any] = {
         "repo_key": "",
         "issue_id": "",
         "cwd": "",
-        # Override: config file.
-        # <undecided: worker extraction P99 duration and task timeout policy>
         "timeout_seconds": 600,
-        # Override: config file.
-        # <undecided: acceptable task-result latency versus poll load on agent_tasks>
         "poll_interval": 2,
     },
 }

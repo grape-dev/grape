@@ -1,8 +1,3 @@
-"""D32 迁移前置判定：_need_migration 的三条分支与失败语义。
-
-判定决定启动期是否执行历史用户数据迁移。判错任何一条，历史用户会被静默漏迁，
-因此每个分支都要有行为断言，而不是只验证函数可调用。
-"""
 import sys
 import os
 
@@ -10,11 +5,10 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "scripts"))
 
-from migrate_user_accounts_to_grape import _need_migration  # noqa: E402
+from migrate_user_accounts_to_grape import _need_migration
 
 
 class _Cursor:
-    """按预置结果应答的游标：table_exists / table_columns 走同一接口。"""
 
     def __init__(self, present: bool, columns=None, pending: bool = False,
                  raise_on_execute: bool = False):
@@ -37,7 +31,6 @@ class _Cursor:
 
 @pytest.fixture
 def patch_probe(monkeypatch):
-    """替换 db_lock/db 与 ddl_safety 的两个探测原语。"""
     import migrate_user_accounts_to_grape as mod
 
     class _Lock:
@@ -88,7 +81,6 @@ def test_pending_rows_require_migration(patch_probe):
 
 
 def test_probe_failure_raises_instead_of_reporting_nothing_to_do(patch_probe):
-    """库不可读必须上抛：与"无待迁数据"共用返回值会让漏迁变成一次静默成功。"""
     patch_probe(_Cursor(present=True, raise_on_execute=True),
                 present=True, columns=["id", "migrated"])
     with pytest.raises(RuntimeError, match="database unavailable"):

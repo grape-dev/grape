@@ -1,15 +1,3 @@
-"""事件详情 prev_seq/next_seq 导航口径测试。
-
-历史：#224 的口径是「同 repo_key + 同 agent_type」。真实仓库里这等于跨需求乱跳——
-同一 agent 在多个需求之间来回串，用户在 EVENT 详情页点左右箭头根本不知道会去哪。
-
-2026-11-20 主人口径（本文件的新契约）：
-- 事件有 issue_id 时，前后导航 = 同 repo_key + 同 issue_id 内的事件，**跨 agent_type 一起串**
-  （一个需求的事件本来就是 vod→issue→coding→qa→sre 一条链）；
-- issue_id 为空 / '#0'（非需求事件，如手工、管理类事件）时回退 #224 的旧口径，避免串成无意义链；
-- issue_id 既有 '#123' 也有历史裸 '123' 形态，两种都算同一需求；
-- 跨仓库永不相串（#224 的 repo_key 过滤保留）。
-"""
 import os
 import sys
 
@@ -51,7 +39,6 @@ def _clean_events():
 def _insert_event(seq, repo_key, agent_type, issue_id="#1", status="completed"):
     with db_lock:
         c = db.cursor()
-        # 测试库与手工数据共用一份 sessions.db：seq 是全局主键，先占位清理，免得撞既有行
         c.execute("DELETE FROM events WHERE seq=?", (seq,))
         c.execute(
             "INSERT INTO events (seq, repo_key, event_type, agent_type, title, issue_id, "
@@ -67,10 +54,8 @@ def _detail(seq):
 
 
 class TestSameIssueNavigation:
-    """主口径：箭头只在同需求内前后跳。"""
 
     def test_cross_agent_type_within_same_issue_is_navigable(self):
-        """同需求、不同 agent_type（vod→coding→qa）必须能串起来——这是需求的主诉求。"""
         _insert_event(300, _REPO_A, "vod", "#7")
         _insert_event(301, _REPO_A, "coding", "#7")
         _insert_event(302, _REPO_A, "qa", "#7")
@@ -81,7 +66,6 @@ class TestSameIssueNavigation:
         assert mid["nav_scope"] == "issue" and mid["nav_issue_id"] == "#7"
 
     def test_other_issue_same_repo_is_excluded(self):
-        """同仓库不同需求的事件不得出现在 arrows 里（旧口径的真实故障面）。"""
         _insert_event(400, _REPO_A, "coding", "#10")
         _insert_event(401, _REPO_A, "coding", "#11")
         _insert_event(402, _REPO_A, "coding", "#10")
@@ -98,7 +82,6 @@ class TestSameIssueNavigation:
         assert r["next_seq"] == 0
 
     def test_bare_and_hash_issue_id_are_same_issue(self):
-        """历史行有的存 '#9'、有的存裸 '9'，必须视为同一需求。"""
         _insert_event(600, _REPO_A, "vod", "#9")
         _insert_event(601, _REPO_A, "coding", "9")
         _insert_event(602, _REPO_A, "qa", "#9")
@@ -123,14 +106,13 @@ class TestSameIssueNavigation:
 
 
 class TestNonIssueFallback:
-    """非需求事件（issue_id 为空 / '#0'）回退 #224 口径：同 repo + 同 agent_type。"""
 
     @pytest.mark.parametrize("empty", ["", "#0", "0"])
     def test_empty_issue_id_falls_back_to_agent_scope(self, empty):
         _insert_event(900, _REPO_A, "coding", empty)
-        _insert_event(901, _REPO_A, "qa", empty)      # 同 repo 不同 agent，不该串
+        _insert_event(901, _REPO_A, "qa", empty)
         _insert_event(902, _REPO_A, "coding", empty)
-        _insert_event(903, _REPO_B, "coding", empty)  # 跨仓，不该串
+        _insert_event(903, _REPO_B, "coding", empty)
 
         r = _detail(902)
         assert r["nav_scope"] == "agent", "非需求事件必须回退旧口径"

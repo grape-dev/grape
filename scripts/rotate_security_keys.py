@@ -1,25 +1,3 @@
-"""安全密钥轮换 CLI（Grape 内置 security_rotation 组件的命令行入口）。
-
-用法：
-    python scripts/rotate_security_keys.py --status [--json]
-    python scripts/rotate_security_keys.py --rotate [DOMAIN] [--dry-run]
-    python scripts/rotate_security_keys.py --prune [DOMAIN] [--dry-run]
-    python scripts/rotate_security_keys.py --run-due [--dry-run]
-    python scripts/rotate_security_keys.py --import-db [--config <security.json>] [--dry-run] [--force]
-python scripts/rotate_security_keys.py --preflight [--config <security.json>] [--json]
-    可选：--now <ISO UTC 或 epoch 秒>、--config <security.json 路径>
-
-DOMAIN ∈ jwt / admin_jwt / llm_broker；`--rotate` / `--prune` 省略 DOMAIN 时作用于
-全部域（未配置轮换池的域跳过）。退出码：0 成功（含 no-op / fail-safe 跳过 / dry-run）；
-1 轮换/配置/写入错误；2 参数错误。输出永不包含 secret 值（只显示 kid / 时间 / 状态）。
-
-mode 行为：`--run-due` 在 enabled=true 但 mode 未声明/非法时报错退出 1；`--rotate` /
-`--prune` 在 mode 非法时报错，未声明时按单机原子，shared 时先抢 DB leader 锁并走
-两阶段（leader 忙/DB 异常 fail-safe 跳过并退出 0）。独立 CLI 进程所有动作（含只读
-status/preflight/dry-run 与 `--import-db`）先经 `src.api.contracts_wiring.ensure_bound()`
-绑定 kernel ports——密钥环存储统一走 MgmtService 契约，需要端口装配；绑定失败明确报错
-退出 1。`--status` / `--dry-run` / 无待办 prune 仍不加锁、不写、不等待。
-"""
 from __future__ import annotations
 
 import argparse
@@ -32,7 +10,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.kernel import security_rotation as rot  # noqa: E402
+from src.kernel import security_rotation as rot
 
 
 class _UsageError(Exception):
@@ -44,21 +22,14 @@ class _PortBindError(rot.RotationError):
 
 
 def _ensure_kernel_ports() -> None:
-    """独立 CLI 进程补齐 kernel port 装配。
-
-    密钥环存储经 MgmtService 契约读取，依赖 kernel 端口；因此所有 CLI 动作
-    （含只读 status/preflight/dry-run 与 --import-db）在读写前都必须先绑定。
-    参考 branch_guard：不在模块 import 期绑定，由每次 CLI 调用显式执行（幂等）。
-    """
     from src.api import contracts_wiring
     contracts_wiring.ensure_bound()
 
 
 def _ensure_ports_required() -> None:
-    """所有 CLI 动作执行前绑定 kernel ports；失败明确报错（由 main 转非 0）。"""
     try:
         _ensure_kernel_ports()
-    except Exception as e:  # noqa: BLE001 - 绑定失败必须转成明确 CLI 错误
+    except Exception as e:
         raise _PortBindError(
             f"密钥环读写需要 kernel ports，但端口装配失败：{type(e).__name__}: {e}；"
             "请确认可加载 src.api.contracts_wiring 且端口/DB 可用（ensure_bound 需成功）"
@@ -66,7 +37,6 @@ def _ensure_ports_required() -> None:
 
 
 def _needs_local_admin(args) -> bool:
-    """仅写/DDL 命令进入本地运维权限上下文；status/preflight/dry-run 只读不提升权限。"""
     if getattr(args, "dry_run", False):
         return False
     if getattr(args, "status", False) or getattr(args, "preflight", False):
@@ -122,7 +92,6 @@ def _run(args) -> dict:
             or getattr(args, "preflight", False)):
         raise _UsageError(
             "需要指定动作：--status / --rotate [DOMAIN] / --prune [DOMAIN] / --run-due / --import-db / --preflight")
-    # C3：CLI 轮换/prune/run-due 写操作通过审计桥落 audit_logs（trigger=cli）。
     try:
         from src.kernel.security_audit import register_writer as _register_audit
         from src.domains.mgmt.auth.audit import log_audit as _log_audit
@@ -134,8 +103,6 @@ def _run(args) -> dict:
     except rot.RotationError as e:
         raise _UsageError(str(e)) from e
 
-    # CS5-16：所有动作都可能经 MgmtService 契约读/写密钥环（含只读 status/preflight/dry-run
-    # 与 --import-db），先统一绑定 kernel ports；失败明确退出 1，不再静默回退文件版配置。
     _ensure_ports_required()
 
     if getattr(args, "preflight", False):
@@ -228,7 +195,6 @@ def _run(args) -> dict:
         trigger="cli")
 
 
-# ─────────────────────────── 人类可读输出（无 secret） ───────────────────────────
 
 def _print_status(payload: dict) -> None:
     print(f"config: {payload['config_path']} (exists={payload['config_exists']} "
@@ -382,7 +348,6 @@ def _print_run_due(payload: dict) -> None:
 
 
 def _preflight_report() -> dict:
-    """只读迁移/部署前配置检查；只输出状态/错误文本，绝不输出任何 secret。"""
     import os
     from src.kernel import security_config as sc
     from src.kernel.auth_sdk import jwt_utils as ju
@@ -394,7 +359,7 @@ def _preflight_report() -> dict:
     def _run(name, fn):
         try:
             err = fn()
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             err = f"{type(e).__name__}: {e}"
         checks[name] = "ok" if not err else "error"
         if err:
@@ -407,7 +372,6 @@ def _preflight_report() -> dict:
         checks["user_jwt_pool"] = "error"
         errors.append("user_jwt_pool: 生产环境缺少有效用户 JWT 密钥（需配置 jwt 池或强 JWT_SECRET）")
 
-    # llm_broker 不在 mgmt 启动门禁内：按首次签发/验签配置检查（仅报错/缺省，不打印值）
     try:
         from src.domains.runtime.agents.sandbox import token as _tok
         _tok._config_pool()
@@ -419,11 +383,10 @@ def _preflight_report() -> dict:
                             "GRAPE_LLM_TOKEN_SECRET（启用 LLM broker 时首次签发/验签会失败）")
         else:
             checks["llm_broker"] = "ok"
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         checks["llm_broker"] = "error"
         errors.append(f"llm_broker: {type(e).__name__}: {e}")
 
-    # 凭据密钥环历史家族只报 kid（不是 secret）
     try:
         ck_raw = str(sc._load().get("credential_keys") or "")
         ck_kids = [e.split(":", 1)[0].strip() for e in ck_raw.split(",") if ":" in e]
@@ -433,14 +396,13 @@ def _preflight_report() -> dict:
         if legacy_kids:
             warnings.append("credential_keys 环仍含历史派生/dev kid（需 011 清零+回滚窗口后再摘）: "
                             + ",".join(legacy_kids))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         warnings.append(f"credential_keys_legacy_kids: 检查失败 {type(e).__name__}: {e}")
 
     checks["jwt_secret_env"] = "ok" if (os.environ.get("JWT_SECRET") or "").strip() else "warning"
     if checks["jwt_secret_env"] != "ok":
         warnings.append("jwt_secret_env: 未设置 JWT_SECRET（历史无 kid token/011 解历史派生信封会失败）")
 
-    # 轮换/存储状态（rotation_status 本身不含 secret）
     try:
         st = rot.rotation_status()
         checks["storage"] = str(st.get("storage") or "file")
@@ -458,7 +420,7 @@ def _preflight_report() -> dict:
             if ds.get("pending"):
                 warnings.append(f"key_rotation.{domain}: pending kid={ds.get('pending_kid')} "
                                 f"since={ds.get('pending_since')}（先完成 finalize 或按文档回滚）")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         warnings.append(f"key_rotation: 状态检查失败 {type(e).__name__}: {e}")
         checks.setdefault("key_rotation", "warning")
 
@@ -514,8 +476,6 @@ def _fail(message: str, args, code: int) -> int:
 def main(argv=None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    # 显式本地运维入口：仅写/DDL 命令在本次调用期间进入能力上下文；
-    # 只读 status/preflight/dry-run 不提升权限（避免权限面大于实际需要）。
     from src.kernel.security_audit import local_admin_context
     ctx = local_admin_context() if _needs_local_admin(args) else contextlib.nullcontext()
     try:
@@ -527,7 +487,7 @@ def main(argv=None) -> int:
         return _fail(str(e), args, 1)
     except rot.RotationError as e:
         return _fail(str(e), args, 1)
-    except Exception as e:  # noqa: BLE001 - CLI 把意外错误收敛为可读失败
+    except Exception as e:
         return _fail(f"{type(e).__name__}: {e}", args, 1)
     if args.as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

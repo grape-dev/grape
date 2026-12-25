@@ -1,9 +1,3 @@
-"""Issue #2270: 组织下派节点必须等批次终态后才触发聚合节点。
-
-覆盖 _auto_advance_after_complete 对 org_dispatch 节点的等待语义：
-- 节点 id=org_dispatch 时返回 wait_for_dispatch，不自动 A2A 到 org_aggregate；
-- 不修改 issue stage（保持 coding），由批次终态钩子负责推进 qa。
-"""
 from __future__ import annotations
 
 import os
@@ -50,7 +44,6 @@ def test_org_dispatch_node_waits_for_terminal_batch(monkeypatch):
 
 
 def test_custom_demand_scene_wait_flag_waits(monkeypatch):
-    """用户自建需求下派场景：节点 wait_for_dispatch=true 也必须在 coding 停住。"""
     calls = {"set_stage": [], "a2a": []}
 
     monkeypatch.setattr(

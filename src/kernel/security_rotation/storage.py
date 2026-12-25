@@ -1,4 +1,3 @@
-"""security_rotation.storage — split module (facade: src.kernel.security_rotation)."""
 from __future__ import annotations
 
 import errno
@@ -26,11 +25,6 @@ def _get_process_lock(lock_path: str) -> threading.Lock:
 
 @contextmanager
 def _file_lock(config_path: str):
-    """同配置路径的互斥写锁：POSIX fcntl.flock 失败即 fail-closed；Windows 仅进程内锁。
-
-    DB 密钥环模式由 DB leader 锁串行（不在配置目录写 .rotation.lock，也不要求
-    本地存在 security.json 所在可写目录），这里直接放行。
-    """
     if _hooks.storage_is_db():
         yield
         return
@@ -88,7 +82,6 @@ def _fsync_dir(directory: str) -> None:
 
 
 def _existing_owner(path: str) -> tuple[int, int] | None:
-    """目标文件当前 uid/gid；不存在返回 None，其它 stat 失败视为错误。"""
     try:
         st = os.stat(path)
     except FileNotFoundError:
@@ -100,7 +93,6 @@ def _existing_owner(path: str) -> tuple[int, int] | None:
 
 def _apply_temp_owner(tmp_path: str, owner: tuple[int, int] | None,
                       target_label: str) -> None:
-    """把临时文件 chown 到目标原属主；无法保留时 fail-closed（不支持 chown 的平台跳过）。"""
     if owner is None:
         return
     if os.name == "nt" or not hasattr(os, "chown"):
@@ -159,26 +151,21 @@ def _atomic_write_bytes(path: str, data: bytes, mode: int) -> None:
 
 
 def _reload_runtime() -> str:
-    """写后热加载；reload 失败不撤销已落盘配置，返回错误文本供结果/日志。"""
     try:
         _sc.reload()
         return ""
-    except Exception as e:  # noqa: BLE001 - reload 失败不掩盖已成功写入
+    except Exception as e:
         log.warning(f"security rotation: security_config.reload() failed: {e}")
         return f"{type(e).__name__}: {e}"
 
 
 def _write_config_atomic(path: str, new_cfg: dict) -> tuple[str | None, str]:
-    """写权威配置：DB 密钥环模式经契约加密写 mgmt 密钥环表；文件模式备份 + 原子替换 + reload。
-
-    失败抛 RotationError 且不覆盖原配置。
-    """
     if _hooks.storage_is_db():
         try:
             _sc.write_db_security_config(new_cfg)
             _metrics.record_keyring_write("rotation")
             return None, ""
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             raise RotationError(f"写入 security_keyring DB 失败：{e}") from e
     try:
         with open(path, "rb") as f:

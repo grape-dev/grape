@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6944：PR→Issue 归属只承认可确证信号。
-
-payload / PR 详情的 ``issues`` 列表混有正文背景引用，原「取编号最大」回退会把
-无关的最大 Issue 注入 ``ISSUE_NUMBER``。本用例覆盖无信号 / 单关联 / 多关联 /
-仅背景引用 / 强信号回归，以及无关联 PR 的 env 显式置空。
-"""
 import logging
 
 from src.domains.runtime.pipeline.event_pipeline import (
@@ -57,7 +50,6 @@ class _FailingDetailClient(_Client):
         raise RuntimeError("detail fetch failed")
 
 
-# ===== 解析：无信号 / 背景引用 =====
 
 class TestNoLink:
     def test_no_signal_returns_empty_even_with_larger_issue_present(self):
@@ -76,7 +68,6 @@ class TestNoLink:
         assert resolve_issue_id(_payload(issues=[{"number": 3722}])) == ""
 
 
-# ===== 解析：平台关联端点唯一命中 =====
 
 class TestLinkedEndpoint:
     def test_single_candidate_adopted(self, monkeypatch):
@@ -128,7 +119,6 @@ class TestLinkedEndpoint:
         assert resolve_pr_issue_id(_payload(), api_token="tok", repo_key=REPO) == "#447"
 
 
-# ===== 强信号回归 =====
 
 class TestStrongSignals:
     def test_branch_signal(self):
@@ -162,7 +152,6 @@ class TestStrongSignals:
         assert _sole_linked_issue([]) == ""
 
 
-# ===== env 注入：无关联显式置空 =====
 
 class TestInjectNoLinkedIssue:
     def test_plain_pr_event_explicitly_empty(self):

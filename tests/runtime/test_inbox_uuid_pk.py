@@ -1,8 +1,3 @@
-"""收件箱主键必须是客户端 UUID（A12），且历史自增表能就地迁移。
-
-回归背景：id 是对外投递句柄（claim/renew/finish 全按它定位，入队响应也返回它），
-用 INTEGER AUTOINCREMENT 在搬迁/回绕后不再唯一；归档表已去自增，主表漏项。
-"""
 from __future__ import annotations
 
 import os
@@ -48,7 +43,6 @@ def test_enqueue_returns_client_generated_uuid(sqlite_db):
                              event_header="Push Hook", body=b"{}",
                              headers={"x-gitlab-event": "Push Hook"}, delivery_id="d-1")
     assert HEX32.match(str(res["id"])), res
-    # 第二次入队拿到不同 id（全局唯一，不靠自增）
     res2 = wi.enqueue_webhook(repo_key="gitlab:group-a/repo-b", provider="gitlab",
                               event_header="Push Hook", body=b"{}",
                               headers={"x-gitlab-event": "Push Hook"}, delivery_id="d-2")
@@ -80,7 +74,6 @@ def test_duplicate_delivery_returns_existing_uuid(sqlite_db):
 
 
 def test_legacy_autoincrement_table_is_migrated(sqlite_db):
-    """早期版本建出的 INTEGER AUTOINCREMENT 表，首次 ensure 时改写成 UUID。"""
     sqlite_db.execute(
         """
         CREATE TABLE grape_t_webhook_inbox (
@@ -105,7 +98,6 @@ def test_legacy_autoincrement_table_is_migrated(sqlite_db):
     assert len(rows) == 1
     assert HEX32.match(str(rows[0][0]))
     assert rows[0][1] == "d1" and rows[0][2] == "dead" and rows[0][3] == 3
-    # 幂等：再跑一次不再改写
     assert wi.migrate_inbox_ids_to_uuid() is False
 
 
@@ -114,7 +106,6 @@ def test_ensure_on_fresh_table_does_not_migrate(sqlite_db):
     assert wi.migrate_inbox_ids_to_uuid() is False
 
 def test_claims_follow_fifo_order_not_uuid_order(sqlite_db):
-    """UUID 主键不能把队列变成随机序：同仓事件必须按入队时间消费。"""
     wi.ensure_webhook_inbox_table()
     ids = []
     for i in range(6):
@@ -122,7 +113,6 @@ def test_claims_follow_fifo_order_not_uuid_order(sqlite_db):
                                event_header="Push Hook", body=b"{}", headers={},
                                delivery_id=f"fifo-{i}")
         ids.append(str(r["id"]))
-        # 拉开 created_at，避免同秒并列导致断言依赖 id
         import time as _t
         _t.sleep(0.01)
 

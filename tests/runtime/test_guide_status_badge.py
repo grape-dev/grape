@@ -1,11 +1,3 @@
-"""引导页绑定卡与弹层守卫（2026-11-14 引导页 Vue 化 + 双模式口径）。
-
-卡面基线（2026-11-08 用户裁定 v4）：logo + 平台名 + [绑定] 单按钮，无角标、不置灰。
-点击后弹层（共享 BindDialog，chrome=shell 保持原壳弹层外观）：
-  - 已开通 OAuth → [OAuth 授权](默认) + [手动令牌] 双页签；
-  - 未开通 OAuth → PAT 表单直达（引导页必须能配 PAT 起步）。
-账号安全页用同一组件但 allowPat=false（纯 OAuth，未开通渠道指路凭据管理）。
-"""
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent

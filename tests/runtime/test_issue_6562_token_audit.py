@@ -1,7 +1,3 @@
-"""Issue #6562：会话令牌生命周期审计（issue/extend/revoke/leak）。
-
-两条硬约束：审计表不能成为新泄漏源（明文必脱敏）、审计失败不得反噬业务。
-"""
 from __future__ import annotations
 
 from src.kernel.auth_sdk import audit as A
@@ -48,7 +44,6 @@ def test_detail_is_sanitized_and_truncated(monkeypatch):
 
 
 def test_mgmt_writer_uses_generic_audit_logs(monkeypatch):
-    """令牌事件走通用 audit_logs（event_type 前缀 + detail 结构化），不另建专表。"""
     from src.domains.mgmt import public as mp
 
     captured = {}
@@ -63,7 +58,6 @@ def test_mgmt_writer_uses_generic_audit_logs(monkeypatch):
 
 
 def test_event_lands_in_audit_logs_with_redaction():
-    """行为断言：事件真的写进 audit_logs（EVENT_TYPES 未登记时 log_audit 会直接 return）。"""
     import json as _json
     from src.kernel.auth_sdk import audit as A
     from src.kernel.session_manager import db, db_lock
@@ -82,7 +76,6 @@ def test_event_lands_in_audit_logs_with_redaction():
 
 
 def test_immediate_revoke_writes_exactly_one_audit_row():
-    """QA I-1：立即吊销只留一行审计（delete_by_session 自己写，调用侧不再重复写）。"""
     import uuid
     from src.kernel.auth_sdk import auth_token as at
     from src.kernel.session_manager import db, db_lock
@@ -109,7 +102,6 @@ def test_immediate_revoke_writes_exactly_one_audit_row():
 
 
 def test_revoke_and_rotate_emit_events():
-    """吊销/轮换也必须留痕（此前只有 issue/extend/leak 调审计）。"""
     import json as _json
     import uuid
     from src.kernel.auth_sdk import auth_token as at
@@ -140,10 +132,10 @@ def test_revoke_and_rotate_emit_events():
     assert "session_token_revoke" in types
     assert "session_token_rotate" in types
     details = " ".join(r[1] if isinstance(r[1], str) else _json.dumps(r[1]) for r in rows)
-    assert new_token not in details   # 明文不得入审计
+    assert new_token not in details
 
 
 def test_port_failure_does_not_raise(monkeypatch):
     cap = _PortCapture(raise_exc=True)
     monkeypatch.setattr(A, "_tokens", cap)
-    A.audit_session_token_event("revoke", "task-3")  # 不抛即通过
+    A.audit_session_token_event("revoke", "task-3")

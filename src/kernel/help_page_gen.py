@@ -1,14 +1,3 @@
-"""帮助文档静态页生成器（v2）：将 help/usage + help/api + help/reference + help/developer 的 markdown 渲染为 src/api/frontend/shell/help.html。
-
-v2 设计（见 docs/weekly-02/help-page-prototype.md）：
-- help.html 为轻量 SPA 壳：入口页(帮助中心)→ 使用文档 / Git事件统一模型 / API 文档 / 开发者文档 四个独立区块
-- 目录按区块隔离：使用页=仅使用指南；Git事件统一模型=参考文档；API 页=仅 API；开发者文档=自建/私有化部署配置指南；同一级小节同缩进（不互为父子）
-- 点击目录子项左目录常驻，仅右侧内容区替换渲染对应 markdown
-- 右侧单文档渲染，H2/H3 轻量标题，仅提示/代码块带框；当前章节/小节高亮 + scrollspy
-- 主题切换(🌓 localStorage) + 移动端抽屉目录 + 侧栏搜索
-
-数据流：help/*.md → 启动期生成 → /static/help.html（生成物，.gitignore）
-"""
 from __future__ import annotations
 
 import html as _html
@@ -25,10 +14,8 @@ _REPO_ROOT = Path(os.path.dirname(os.path.abspath(__file__))).parent.parent
 HELP_DIR = _REPO_ROOT / "help"
 USAGE_DIR = HELP_DIR / "usage"
 API_DIR = HELP_DIR / "api"
-# 本仓布局（Vue 迁移后）：静态产物落在 src/api/frontend/shell/help.html
 OUT_PATH = _REPO_ROOT / "src" / "api" / "frontend" / "shell" / "help.html"
 
-# 章节顺序与 tests/test_help_directory.py 的 EXPECTED_USAGE_FILES / EXPECTED_API_FILES 保持一致
 USAGE_ORDER = [
     "overview.md",
     "quickstart.md",
@@ -47,13 +34,11 @@ USAGE_ORDER = [
     "grape-kit.md",
 ]
 
-# 独立参考文档（首页独立入口，不归入使用文档或 API 文档）
 REFERENCE_DIR = HELP_DIR / "reference"
 REFERENCE_ORDER = [
     "event-mapping.md",
 ]
 
-# 开发者文档（Issue #373）：自建/私有化部署运维配置指南（在哪配→示例→验证 三件套）
 DEVELOPER_DIR = HELP_DIR / "developer"
 DEVELOPER_ORDER = [
     "00-overview.md",
@@ -65,7 +50,6 @@ DEVELOPER_ORDER = [
     "06-security-and-engine.md",
 ]
 
-# 区块中文标题（sideList / 首页卡片 / 顶栏统一取此表）
 _SECTION_TITLES = {
     "usage": "使用指南",
     "reference": "参考文档",
@@ -74,13 +58,9 @@ _SECTION_TITLES = {
 }
 _MD_EXTENSIONS = ["fenced_code", "tables", "toc", "sane_lists", "nl2br"]
 
-# OpenAPI 契约下载：固定 URL（内容随 API 版本刷新，路径不变）
 OPENAPI_STATIC_URL = "/static/openapi.json"
 OPENAPI_STATIC_PATH = _REPO_ROOT / "src" / "api" / "frontend" / "shell" / "openapi.json"
 OPENAPI_HELP_PATH = HELP_DIR / "api" / "openapi.json"
-# 契约基线快照（CI 版本间比对用，Issue #897；契约域弃用期门禁的
-# 观察期基准不取本文件——它与删除同 PR 刷新，对删除天然失明，见
-# src/domains/contracts/deprecation.py）
 OPENAPI_BASELINE_PATH = HELP_DIR / "api" / "openapi-baseline.json"
 
 _CSS = """\
@@ -405,7 +385,6 @@ _JS_APP = r"""
 
 
 def render_markdown(text: str) -> str:
-    """渲染单个 markdown 文档为 HTML 片段（不含页面壳）。"""
     md = markdown.Markdown(extensions=_MD_EXTENSIONS)
     return md.convert(text)
 
@@ -431,7 +410,6 @@ def _prefix_heading_ids(body: str, tokens: list, prefix: str) -> str:
 
 
 def _collect_toc(tokens: list, prefix: str) -> list[dict]:
-    """收集 level>=2 的标题（level1 即文档标题，单独存 title）。"""
     rows: list[dict] = []
 
     def walk(nodes: list):
@@ -446,10 +424,6 @@ def _collect_toc(tokens: list, prefix: str) -> list[dict]:
 
 
 def mark_overview(items: list[dict], section: str) -> None:
-    """标记总览文档（api 的 README），不分配任何编号（help-center-remove-auto-numbering-design.md 方案 B）。
-
-    系统不再为文档/小节生成序号：文档正文 H1 的手写编号为唯一正体，侧栏仅显示标题。
-    """
     for item in items:
         item["no"] = ""
         item["is_overview"] = (section == "api" and item["id"] == "README")
@@ -469,13 +443,6 @@ def _adorn_blockquotes(body: str) -> str:
 
 
 def _rewrite_md_hrefs(body: str, section: str) -> str:
-    """把文档内相对 .md 链接改写为 SPA 路由（#/{section}/{stem}）。
-
-    - 只改 <a href> 中相对路径且以 .md 结尾（含 .md#anchor）的链接
-    - 换行里生成 #/api/00-auth 等路由，点击即切换到对应文档（不再拼成 /static/xx.md 404）
-    - 外部（http/https）链接 / 绝对路径（/ 开头）/ 纯锚点（# 开头）保持原样
-    - md 源文件不动（GitHub/仓库预览仍是 .md 相对链接）
-    """
 
     def _repl(m):
         prefix, href = m.group(1), m.group(2)
@@ -484,7 +451,6 @@ def _rewrite_md_hrefs(body: str, section: str) -> str:
         path, _, frag = href.partition("#")
         if not path.endswith(".md"):
             return m.group(0)
-        # 跨区块相对链接（如 ../usage/overview.md）→ 目标区块 SPA 路由（#/usage/overview）
         xm = re.match(r"(?:\.\./)+(usage|api|reference|developer)/(.+)", path)
         route_section = xm.group(1) if xm else section
         if xm:
@@ -524,7 +490,6 @@ def _section_data(usage: bool) -> list[dict]:
 
 
 def _reference_data() -> list[dict]:
-    """独立参考文档（首页独立入口）"""
     items = []
     for fname in REFERENCE_ORDER:
         path = REFERENCE_DIR / fname
@@ -542,7 +507,6 @@ def _reference_data() -> list[dict]:
 
 
 def _developer_data() -> list[dict]:
-    """开发者文档（Issue #373）：自建/私有化部署配置指南，复用 reference 渲染管线。"""
     items = []
     for fname in DEVELOPER_ORDER:
         path = DEVELOPER_DIR / fname
@@ -590,28 +554,16 @@ def build_help_html(data: dict | None = None) -> str:
 
 
 def running_in_test() -> bool:
-    """是否运行在 pytest/unittest 进程中（测试期禁止写回受控生成物）。
-
-    测试会通过 `TestClient(app)` 触发 lifespan（启动链会刷新 help.html / openapi.json）；
-    生成物是受版本控制的文件，测试期写回会把工作区弄脏（Issue #5179）。这里用与
-    src/api/db_setup.py 相同口径的进程内探测，避免把「测试」误判为「服务启动」。
-    """
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return True
     return any("pytest" in _mod for _mod in list(sys.modules))
 
 
 def should_refresh_on_startup() -> bool:
-    """启动链是否应刷新受控生成物：测试期不刷新，仅显式服务启动/构建命令刷新。"""
     return not running_in_test()
 
 
 def generate(out_path: Path | str | None = None) -> int:
-    """渲染 help/ markdown 并写入生成物；返回渲染的 markdown 文件数。
-
-    `out_path` 可注入（测试/调用方重定向到临时目录）；缺省仍写受控路径
-    `src/api/frontend/shell/help.html`（显式构建命令/生产启动才用）。
-    """
     target = Path(out_path) if out_path is not None else OUT_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
     data = build_data()
@@ -624,18 +576,6 @@ _log = logging.getLogger(__name__)
 
 def write_openapi_contract(schema: dict, help_path: Path | None = None,
                            static_path: Path | None = None, allow_partial: bool = False) -> int:
-    """把 OpenAPI 契约 schema 落盘（固定下载 URL=/static/openapi.json）。
-
-    规范副本写 help/api/openapi.json（需求要求），提供副本写 frontend/shell/（= STATIC_DIR，
-    /static/openapi.json 实际由这里服务；写成 src/api/static/ 会让下载的契约永远是旧的）。
-    返回写入的架构 paths 数；被完整性保护拒绝时返回 0。
-
-    完整性保护（Issue #1931 / #897，架构守护 BLOCKED-1 回归）：四进程拆分后，任一进程的
-    schema 都只是并集的子集。若调用方误用单进程 schema 覆盖，磁盘上的全量契约会被静默缩小
-    （CLI 随之丢命令组、/static/openapi.json 缺端点）。
-    规则：**磁盘已有契约里存在本次 schema 缺失的路径时不覆盖**
-    （allow_partial=True 显式放行并告警）。
-    """
     import json as _json
 
     new_paths = set((schema.get("paths") or {}).keys())
@@ -645,7 +585,7 @@ def write_openapi_contract(schema: dict, help_path: Path | None = None,
             try:
                 disk_paths = set((_json.loads(p.read_text(encoding="utf-8")).get("paths") or {}).keys())
             except Exception:
-                disk_paths = set()      # 磁盘契约损坏 → 视为无对照物，正常写入
+                disk_paths = set()
             missing = sorted(disk_paths - new_paths)
             if missing:
                 _log.warning(
@@ -654,7 +594,6 @@ def write_openapi_contract(schema: dict, help_path: Path | None = None,
                     p, len(missing), ", ".join(missing[:3]))
                 continue
         p.parent.mkdir(parents=True, exist_ok=True)
-        # QA Informational 1：固定 LF 写盘，避免 Windows 渲染器把入仓契约副本写成 CRLF
         p.write_text(_json.dumps(schema, ensure_ascii=False, indent=2) + "\n",
                      encoding="utf-8", newline="\n")
         written_any = True
@@ -665,14 +604,6 @@ def write_openapi_contract(schema: dict, help_path: Path | None = None,
 
 def write_contract_baseline(schema: dict, path: Path | str | None = None,
                             change_reason: str = "") -> dict:
-    """把当前契约固化为基线快照（check-openapi-endpoints / regenerate 共用写盘口径）。
-
-    维护路径：有意增删端点后执行
-    `python scripts/regenerate_openapi.py --update-baseline --reason <契约变更说明>`
-    重写基线；`change_reason` 随 `updated_at` 一并写入基线文件留痕
-    （评审面），自由文本说明不是观察期放行口（判定在
-    src/domains/contracts/deprecation.py check_deprecation_gate）。
-    """
     from datetime import datetime, timezone
 
     target = Path(path) if path else OPENAPI_BASELINE_PATH

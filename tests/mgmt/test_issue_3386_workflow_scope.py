@@ -1,10 +1,3 @@
-"""Issue #3386：GitHub workflow scope 探测与推送前预检。
-
-覆盖 Spec 验收中可单测的两段：
-1. ``get_github_token_scopes`` 对 X-OAuth-Scopes 的三态解析（有/无/空 header）；
-2. 推送预检判定分支（非 GitHub、未触及 workflows、显式能力位、scope 有/无/未知）；
-3. 绑定 PAT 时缺 workflow → 响应回传 ``missing_scopes`` 并落下能力位。
-"""
 import pytest
 
 from src.domains.mgmt.user import repo_manager
@@ -142,8 +135,6 @@ def _bind_github_pat(monkeypatch, scopes):
     from src.domains.mgmt.routes.settings import UpdateCredentials, update_credentials
 
     class _P:
-        # Issue #3386 复审：github 校验路径走 verify_token_with_headers，
-        # 响应头直接带 X-OAuth-Scopes（None → 头缺失=未知）
         def verify_token(self, tok):
             return self.verify_token_with_headers(tok)[0]
 
@@ -197,7 +188,6 @@ def test_bind_explicit_declaration_kept_when_scope_unknown(monkeypatch):
             return self.verify_token_with_headers(tok)[0]
 
         def verify_token_with_headers(self, tok):
-            # 显式声明 workflows_write=True，但响应头缺 X-OAuth-Scopes（未知）
             return {"id": f"{NS}ext2", "login": "octo"}, {}
 
     monkeypatch.setattr("src.domains.mgmt.vcs.create_provider", lambda p: _P())
@@ -221,12 +211,8 @@ def test_parse_x_oauth_scopes_headers_directly():
 
 
 def test_workflow_files_changed_enumerates_all_unpushed_commits(monkeypatch):
-    """新分支无 remote_sha 且 origin/HEAD 不可用：枚举全部未推送提交（复审项 3）。
-
-    多提交新分支只看最后一提交（local_sha^）会漏判早先提交的 workflow 改动。
-    """
     diff_tree_out = {
-        "sha2": "src/a.py\n",            # 早先提交改了 workflow
+        "sha2": "src/a.py\n",
         "sha1": ".github/workflows/ci.yml\n",
     }
 
@@ -262,7 +248,6 @@ def test_workflow_files_changed_unpushed_enum_failure_is_empty(monkeypatch):
 
 
 def test_unknown_scope_advisory_is_nonblocking_stderr_warning(capsys):
-    """复审项 2：未知 scope fail-open 放行时必须输出非阻断 stderr 告警。"""
     verdict = branch_guard.decide_workflow_scope_push(
         "github", [".github/workflows/ci.yml"], None, None)
     assert verdict["allowed"] is True

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Second scheduler process used to exercise cross-process concurrency."""
 from __future__ import annotations
 
 import os
@@ -9,10 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HEALTH_HOST = "127.0.0.1"
 HEALTH_PORT = 18080
-# None = no scan has completed: freshness cannot be claimed before the first due_scan() succeeds.
 _last_scan_at: float | None = None
-# A single due_scan() may run up to scan_time_limit_seconds (300s in this stack), far beyond
-# _stale_seconds, so the in-flight scan itself has to count as fresh.
 _scan_in_progress = False
 _stale_seconds = 30.0
 

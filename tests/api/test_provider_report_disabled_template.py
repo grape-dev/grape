@@ -1,14 +1,3 @@
-"""F14 守卫：禁用模板 → 引擎下线传导（sandbox_provider_report 读 grape_t_sandbox_templates.enabled）。
-
-背景（2026-11-13 E2E 实证）：settings 的 sandbox-templates/{id}/toggle 只改
-grape_t_sandbox_templates.enabled，而 provider-report 的引擎注册链路不读该列——禁用
-75s+ 后 binding 仍 detected、云引擎行仍 online，「绑定引擎将下线」的 tooltip
-承诺无兑现端（凭据卡/引擎卡不同步的根因）。
-
-修复：provider-report 展开模板引擎时取 enabled；禁用模板 → binding 降级
-disabled + agent_runtimes（cloud, 同 provider+template）置 offline，并 continue
-不再 upsert 引擎。
-"""
 import inspect
 
 
@@ -34,7 +23,6 @@ def test_report_offlines_disabled_template_engines():
 
 def test_disabled_branch_skips_engine_upsert():
     src = _report_src()
-    # 禁用分支必须在 ENGINE_REGISTRY 引擎循环之前 continue（不再注册引擎）
     disabled_idx = src.find("UPDATE agent_runtimes SET status='offline'")
     continue_idx = src.find("continue", disabled_idx)
     registry_idx = src.find("ENGINE_REGISTRY", disabled_idx)

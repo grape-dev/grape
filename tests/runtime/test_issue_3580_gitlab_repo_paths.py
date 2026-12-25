@@ -1,12 +1,3 @@
-"""Issue #3580 复审（对齐 PR #1854）：GitLab 仓库树/文件内容端点。
-
-RED→GREEN 四点：
-1. GitLab 方言没有 `git/trees`、`contents` —— 模块钩子把网关照转换成
-   `/repository/tree?path=&ref=`、`/repository/files/{整路径编码}?ref=`；
-2. 条目归一成网关契约（type=tree|file、sha、size、content=base64）；
-3. `/contents/{path}` 先按文件取，上游 404 → 回落目录列表（文件/目录同端点语义）；
-4. 非 GitLab 平台零回归（仍走 /git/trees、/contents）。
-"""
 from __future__ import annotations
 
 import pytest
@@ -48,7 +39,6 @@ def test_url_builders_use_gitlab_dialect():
         "https://gl.corp/api/v4/projects/grp%2Fproj/repository/tree?ref=main&per_page=100&page=1"
     assert "recursive=true" in gl.tree_url(base, "grp", "proj", "main", recursive=True)
     assert "/repository/tree?path=src&ref=main" in gl.dir_url(base, "grp", "proj", "src", "main")
-    # 文件路径整条编码（含 /），不是逐段拼接
     assert gl.file_url(base, "grp", "proj", "src/a.py", "main") == \
         "https://gl.corp/api/v4/projects/grp%2Fproj/repository/files/src%2Fa.py?ref=main"
 
@@ -104,7 +94,6 @@ def test_other_platforms_keep_legacy_paths(fake_upstream):
 
 
 def test_default_ref_uses_project_default_branch_for_gitlab(monkeypatch):
-    """ref 空时 GitLab 族取项目 default_branch（HEAD/branches[0] 都会踩坑）。"""
     calls = []
 
     def fake_req(provider, method, url, token, body=None):
@@ -117,7 +106,6 @@ def test_default_ref_uses_project_default_branch_for_gitlab(monkeypatch):
     monkeypatch.setattr(gr, "_repo_token", lambda owner, repo, user, p: "tok")
     assert gr._default_ref("gitlab", "grp", "proj", USER) == "trunk"
 
-    # 根目录/文件端点：ref 空 → 用默认分支（不得发 ref=HEAD）
     gr.list_root_contents("grp", "proj", ref="", user=USER, p="gitlab")
     assert "ref=trunk" in calls[-1] and "ref=HEAD" not in calls[-1]
 

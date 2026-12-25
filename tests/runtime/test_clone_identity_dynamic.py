@@ -1,15 +1,3 @@
-"""clone 用户名动态解析（令牌 → 账号 login）+ 本地缓存的行为级用例。
-
-覆盖：
-- 命中缓存不二次出网；不同令牌各自缓存；
-- TTL 过期重解析；invalidate 生效；
-- 令牌被拒 → 显式异常且不写缓存；
-- 同一令牌并发首次解析只出网一次（single-flight）；
-- 非 basic_password 平台零出网（常量用户名）；
-- basic_password 有令牌 → token_derived（Issue #6100）；
-- 令牌不可用 → 显式抛 CloneUsernameUnresolved，不回退卡/owner；
-- 非 basic_password 的 `clone_username_source` 仍无网络。
-"""
 from __future__ import annotations
 
 import threading
@@ -111,7 +99,6 @@ def test_empty_token_raises(monkeypatch):
 
 
 def test_single_flight_concurrent(monkeypatch):
-    """8 线程同时首次解析同一令牌 → 只出网一次。"""
     started = threading.Event()
     calls = []
 
@@ -138,7 +125,6 @@ def test_single_flight_concurrent(monkeypatch):
 
 
 def test_scheme_const_no_network(monkeypatch):
-    """非 basic_password 平台：常量用户名，零出网。"""
     _patch_card(monkeypatch, provider="gitcode", scheme="x_access_token")
     monkeypatch.setattr(ci, "_fetch_login", lambda p, t: pytest.fail("不应出网"))
     assert ci.username_for_token("gitcode", "tok", "gitcode:o/r") == ("x-access-token", "scheme_const")
@@ -152,7 +138,6 @@ def test_basic_password_uses_token_derived(monkeypatch):
 
 
 def test_basic_password_never_falls_back_to_card_on_error(monkeypatch):
-    """派生失败显式抛错（Issue #6100），不回退卡 bot_username。"""
     _patch_card(monkeypatch, bot_username="card-user")
     monkeypatch.setattr(ci, "_fetch_login", lambda p, t: (_ for _ in ()).throw(
         ci.CloneIdentityError("gitee", "token_rejected")))
@@ -171,7 +156,6 @@ def test_basic_password_empty_token_raises_unresolved(monkeypatch):
 
 
 def test_non_basic_password_source_never_networks(monkeypatch):
-    """非 basic_password 常量派生保持无网络；basic_password 才走令牌派生。"""
     _patch_card(monkeypatch, provider="gitcode", scheme="x_access_token")
     monkeypatch.setattr(ci, "_fetch_login", lambda p, t: pytest.fail("不应出网"))
     assert ce.clone_username_source("gitcode", "gitcode:o/r") == (

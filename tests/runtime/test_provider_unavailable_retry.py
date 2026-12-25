@@ -1,17 +1,3 @@
-"""provider 锚 fail-closed（SandboxProviderUnavailable）的可重试语义回归。
-
-缺陷：manager 在有 provider 锚时 fail-closed 抛 ``SandboxProviderUnavailable``
-（``code="provider_unavailable"``），但 ``classify_setup_error`` 只按文案匹配
-template/user_config/no_more_resource/quota，未命中 → ``other`` + 不可重试 →
-``handle_task_failure`` 把任务判死。这与同类 ``SandboxProviderConfigError`` 的
-既定语义冲突（provider 作用域失效：任务换一个健康引擎可以继续，不得判死）。
-
-本用例锁定：
-- 类型优先分类：SandboxProviderUnavailable → provider_unavailable / retryable=True
-- 文案兜底：异常类型丢失、只剩 ``code=provider_unavailable`` 标记时同样可识别
-- 既有 reason（provider_template / user_config / quota / no_more_resource）不受影响
-- 端到端：fail-closed 文案进 fail_task → 退避回队（Timer），而不是终态 failed
-"""
 from __future__ import annotations
 
 import json
@@ -32,7 +18,6 @@ REPO = "gitcode:grape-dev/grape"
 
 
 class _FakeTimer:
-    """替身 threading.Timer：记录 (delay, fn, args)，不启动线程。"""
 
     fired = []
 
@@ -48,7 +33,6 @@ class _FakeTimer:
 
 
 def _provider_unavailable() -> SandboxProviderUnavailable:
-    #消息与 manager._raise_provider_unavailable 一致（不含 endpoint/凭据）。
     return SandboxProviderUnavailable(
         "cloud sandbox provider unavailable (fail-closed): "
         "provider_id=5 platform=devbox reason=health_failed",
@@ -112,18 +96,16 @@ def _stats_entry():
     return None
 
 
-# ── 分类：类型优先 ─────────────────────────────────────────────
 
 def test_classify_provider_unavailable_by_type():
     cls = ssr.classify_setup_error(_provider_unavailable())
     assert cls == {"reason": ssr.REASON_PROVIDER_UNAVAILABLE,
                    "retryable": True, "matched": "provider_unavailable"}
-    assert cls["reason"] == "provider_unavailable"      # 与 errors 里的 code 一致
+    assert cls["reason"] == "provider_unavailable"
     assert cls["reason"] in ssr.RETRYABLE_REASONS
 
 
 def test_classify_type_wins_over_text_branches():
-    """异常类型优先：即使文案里有 api_key/401 字样也不得判成 user_config 判死。"""
     err = SandboxProviderUnavailable(
         "code=provider_unavailable: invalid api key placeholder", provider_id="5")
     cls = ssr.classify_setup_error(err)
@@ -131,7 +113,6 @@ def test_classify_type_wins_over_text_branches():
     assert cls["retryable"] is True
 
 
-# ── 分类：文案兜底（类型丢失） ────────────────────────────────
 
 @pytest.mark.parametrize("text", [
     "sandbox setup failed: provider_unavailable",
@@ -151,7 +132,6 @@ def test_format_and_parse_roundtrip_provider_unavailable():
     assert ssr.parse_setup_reason(text) == ssr.REASON_PROVIDER_UNAVAILABLE
 
 
-# ── 既有 reason 不回退 ────────────────────────────────────────
 
 @pytest.mark.parametrize("text,reason,retryable", [
     ("template tpl-x not found", ssr.REASON_PROVIDER_TEMPLATE, True),
@@ -166,12 +146,10 @@ def test_existing_reasons_unchanged(text, reason, retryable):
     assert cls["retryable"] is retryable
 
 
-# ── 端到端：fail-closed → 失败钩子判可重试（退避回队，非终态） ──
 
 def test_provider_unavailable_failure_requeues_not_final():
     _seed_task()
     cls = ssr.classify_setup_error(_provider_unavailable())
-    #与 cloud_worker 建箱异常分支一致：分类一次 → 文案带 [reason=...] → fail_task。
     text = ssr.format_setup_error(_provider_unavailable(), cls["reason"])
     svc.fail_task(TID, text, exit_code=-1)
 
@@ -179,7 +157,7 @@ def test_provider_unavailable_failure_requeues_not_final():
     assert row[0] == "running", "provider_unavailable 不得把任务判死"
     assert row[1] is None, "未写 exit_code（未走终态 failed）"
     assert _FakeTimer.fired, "应排退避回队 Timer"
-    assert _FakeTimer.fired[0][0] == 5        # 第 1 次按 5s 梯度
+    assert _FakeTimer.fired[0][0] == 5
     st = _stats_entry()
     assert st and st["reason"] == ssr.REASON_PROVIDER_UNAVAILABLE
     assert st["retryable"] is True

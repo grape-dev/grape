@@ -1,11 +1,3 @@
-"""Issue #6715：trigger_pipeline=false 建单的 no-dispatch 标记全链生效回归测试。
-
-覆盖：
-1. false 建单：标记持久化、stage=created、无同步派发；
-2. VCS 回投 issue_opened 回声：派发入口读标记跳过、不落 events、写 event_skipped 审计；
-3. true 建单：不写标记、保持既有一路派发；
-4. 挂单显式触发：清除标记后正常入链。
-"""
 import os
 import sys
 
@@ -186,7 +178,6 @@ class TestIssueOpenedEchoSuppressed:
     @_fresh
     def test_webhook_echo_not_skipped_when_no_marker(self):
         assert _create({"trigger_pipeline": True})["created"] is True
-        # 标记为 0，守卫不命中；后续真实路由分支不在本用例断言范围（可能因无场景/引擎提前返回）。
         from src.domains.runtime.issues_center import is_issue_dispatch_suppressed
         assert is_issue_dispatch_suppressed(REPO, "#200") is False
 
@@ -236,7 +227,6 @@ class TestExplicitTriggerClearsMarker:
         assert _stage() == "vod"
         assert _events_count() == 1
 
-        # 触发成功后再来的回声不再被标记拦截（标记已清）。
         from src.domains.runtime.issues_center import is_issue_dispatch_suppressed
         assert is_issue_dispatch_suppressed(REPO, "#200") is False
 

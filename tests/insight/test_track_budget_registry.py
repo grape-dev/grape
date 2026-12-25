@@ -1,9 +1,3 @@
-"""B2 回归：代码里出现的每个 `retry_after` 取值都必须能在登记表找到一行。
-
-架构守护 3.0 复审 B2（Critical）：`routes.py` 里 `retry_after=5/60/3600/86400`
-的注释指向 `docs/track-ingest-budget.md`，但该文档此前没有任何对应行，属
-「数值无出处」。本用例把「代码取值 ⊆ 登记表」锁死，避免再出现注释指向空处。
-"""
 import pathlib
 import re
 

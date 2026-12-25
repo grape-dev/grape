@@ -1,9 +1,3 @@
-"""Issue #4965：受控清除审计类型登记与真实落库守卫（QA 第 7 轮 Standards）。
-
-- ``event_self_loop_cleared`` 必须登记进 ``EVENT_TYPES``，否则 ``log_audit`` 命中
-  ``Unknown audit event type`` 直接 return，调用成功但审计链没有任何行（写了等于没写）。
-- 断言必须验证真实落库，不能只用 monkeypatch 捕获调用掩盖 no-op。
-"""
 from src.domains.mgmt.auth.audit import EVENT_TYPES
 
 RK = "gitcode:test/i4965"

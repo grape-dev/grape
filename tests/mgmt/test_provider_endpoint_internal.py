@@ -1,12 +1,3 @@
-"""Provider endpoint guard: default-relaxed structural checks with opt-in strictness.
-
-生产内网部署默认允许 http/https 与内网/回环主机（存量内网 Provider），
-仅做结构校验（scheme http/https、必须有 host、禁止 userinfo、端口合法）。
-`validate_endpoint_url(..., require_public=True)` / `assert_public_host`
-保留为显式严格选项；历史 `GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT` /
-`GRAPE_ALLOW_INSECURE_HTTP` 变量仅保留兼容、默认不再必需。
-"""
-# 夹具使用 RFC1918/回环地址仅用于验证私网拒绝，不对应任何真实资产
 import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock
@@ -28,13 +19,11 @@ INTERNAL = "http://10.0.0.10:31030"
 
 
 def _opt_in(monkeypatch):
-    """内网 Provider 只需一个开关：允许私网主机 + 其常用的 http 明文。"""
     monkeypatch.setenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, "1")
     monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
 
 
 def test_default_gate_accepts_internal_http(monkeypatch):
-    """默认放宽且行为一致：内网 Provider/通用端点都接受内网 http，结构校验仍拦非法 scheme。"""
     monkeypatch.delenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, raising=False)
     monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
     assert validate_provider_endpoint_url(INTERNAL) == INTERNAL
@@ -56,13 +45,11 @@ def test_cluster_internal_opt_in_accepts_http_private(monkeypatch):
 
 
 def test_generic_endpoint_same_default_policy(monkeypatch):
-    """通用端点与 Provider 同口径放宽（内网部署 LLM 等流程不因默认严格而失败）。"""
     _opt_in(monkeypatch)
     assert validate_endpoint_url(INTERNAL) == INTERNAL
 
 
 def test_public_http_accepted_by_default(monkeypatch):
-    """默认放宽对所有 http/https 主机一致生效，不再依赖开关。"""
     monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
     for _set in (False, True):
         if _set:
@@ -92,7 +79,6 @@ def test_worker_config_fetch_keeps_internal_provider_under_opt_in(monkeypatch):
 
 
 def test_worker_config_fetch_keeps_internal_without_opt_in(monkeypatch):
-    """存量内网 Provider 无需任何 env：worker 拉配置默认保留。"""
     monkeypatch.delenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, raising=False)
     monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
     client = RuntimeClient.__new__(RuntimeClient)

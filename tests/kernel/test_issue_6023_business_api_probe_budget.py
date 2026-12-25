@@ -1,16 +1,3 @@
-"""Issue #6023：业务 API 注入守护在公网基址上稳定判定可达性。
-
-背景：旧实现用 1s 串行共享预算（health → openapi → issues）且失败一律 ERROR，
-公网 TLS + 网关往返常超出预算，导致守护恒判不可达、1 小时 18 条 ERROR 刷屏。
-
-覆盖：
-- 默认探测预算 ≥3s，慢 TLS/网关往返不再误判不可达；
-- 默认链路不依赖 `/openapi.json`，`/api/health` 2xx 即短路；
-- 失败默认 WARNING 且含候选基址/阶段/耗时/错误类型，同基址连续 N 次失败才 ERROR；
-- debug/诊断可按耗时区分 timeout 与 unreachable（地址误配）；
-- 同一 trace 多次构建复用结果、不重复输出失败日志；
-- admin 前端误配仍被明确报错（#3766 保护不丢失）。
-"""
 import logging
 from unittest.mock import patch
 
@@ -26,7 +13,6 @@ def _clear():
 
 def _resolve_with_failing_stages(runtime_id=7, explicit=ADMIN_FRONT,
                                  public=BIZ, server=BIZ, worker=BIZ):
-    """用真实链路（只把网络原语判失败）走一遍 _resolve_business_base。"""
     _clear()
     with patch("src.domains.mgmt.user.db.get_business_api_url_explicit",
                return_value=explicit), \
@@ -49,7 +35,6 @@ class TestProbeBudget:
         assert pb._BUSINESS_PROBE_DEFAULT_TIMEOUT >= 3.0
 
     def test_slow_public_health_within_budget_is_reachable(self):
-        """慢于旧 1s 预算的 TLS/网关往返仍判可达。"""
         _clear()
         seen = {}
 
@@ -66,7 +51,6 @@ class TestProbeBudget:
             _clear()
 
     def test_old_one_second_budget_would_misjudge_slow_probe(self):
-        """对照：把预算压回旧 1s 时，同一慢探针会被判不可达（回归锚点）。"""
         _clear()
 
         def slow_health(base_url, timeout):
@@ -83,7 +67,6 @@ class TestProbeBudget:
 
 class TestDefaultProbeChain:
     def test_default_chain_skips_openapi_family(self):
-        """默认链路不探 /openapi.json，health 失败直接兜底 /api/issues/mine。"""
         _clear()
         try:
             with patch.object(pb, "_probe_health", return_value=False), \

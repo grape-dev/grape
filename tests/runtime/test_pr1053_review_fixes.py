@@ -1,10 +1,3 @@
-"""架构审查 #1053 C1/M1/M2 的回归用例（纯本地，不连远端、不触碰生产库）。
-
-- M2：autopilot_executions.agent_task_id 列未落（MySQL 已盖章但列未建）时，
-  /api/autopilot/executions 必须降级为空串而不是 1054 -> 500；列存在时正常读取。
-- M1：ZOMBIE_YOUNG_GRACE_SECONDS 支持 env 覆盖（与相邻宽限常量同口径）。
-- C1：index.html 里 dashboard.js / app.js 的缓存版本号已 bump（静态断言）。
-"""
 import os
 import re
 import subprocess
@@ -49,7 +42,6 @@ def _find(result):
 
 
 def test_executions_degrades_when_agent_task_id_column_missing(monkeypatch):
-    """M2：模拟列缺失（探测返回的列集合不含 agent_task_id）→ 接口降级，不抛异常。"""
     _seed()
     try:
         real_cols = ["id", "task_id", "status", "retry_count", "result", "error",
@@ -62,7 +54,6 @@ def test_executions_degrades_when_agent_task_id_column_missing(monkeypatch):
 
 
 def test_executions_reads_agent_task_id_when_column_present():
-    """对照：真实 schema 有列 → 直接带出 agent_task_id。"""
     _seed()
     try:
         out = ap.list_executions(user={}, task_id=None, status=None, limit=50, offset=0)
@@ -72,7 +63,6 @@ def test_executions_reads_agent_task_id_when_column_present():
 
 
 def test_server_url_placeholders_use_matching_bases(monkeypatch):
-    """M3：{{SERVER_URL}} = 业务 API 基址，{{RUNTIME_SERVER_URL}} = 回连基址（先替换长占位符）。"""
     from src import prompt_builder as pb
 
     monkeypatch.setattr(pb, "_resolve_server_url", lambda runtime_id=0: "http://rt.example:8080")
@@ -81,12 +71,10 @@ def test_server_url_placeholders_use_matching_bases(monkeypatch):
         "A {{SERVER_URL}}/api/issues B {{RUNTIME_SERVER_URL}}/api/a2a C")
     assert out == ("A http://biz.example/api/issues "
                    "B http://rt.example:8080/api/a2a C")
-    # 无残留占位符
     assert "{{" not in out
 
 
 def test_zombie_young_grace_env_override():
-    """M1：常量可由 env 覆盖，默认 120。"""
     code = ("from src.domains.runtime.engine.scheduler import ZOMBIE_YOUNG_GRACE_SECONDS as v;"
             "print(v)")
     for env_value, expected in (("77", "77"), (None, "120")):
@@ -101,7 +89,6 @@ def test_zombie_young_grace_env_override():
 
 
 def test_index_html_js_cache_versions_bumped():
-    """C1：dashboard.js / app.js 版本号必须高于打回时的 111 / 213。"""
     html = open(os.path.join(ROOT, "src/api/static/index.html"), encoding="utf-8").read()
     dash_m = re.search(r"pages/dashboard\.js\?v=(\d+)", html)
     app_m = re.search(r"js/app\.js\?v=(\d+)", html)

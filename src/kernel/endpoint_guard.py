@@ -1,18 +1,3 @@
-"""Outbound endpoint guard for operator-supplied URLs (SSRF / scheme policy).
-
-Contract:
-- default policy: ``http`` and ``https`` are both accepted (operator-supplied
-  endpoints on internal deployments), any non-empty host is accepted, no
-  userinfo, port within 1..65535; non-http schemes and malformed URLs rejected.
-  Internal/private Host checks are available as an explicit strict option
-  (``require_public=True`` / ``assert_public_host``) but are off by default so
-  internal HTTP deployments run without extra env flags;
-- DNS answers can be checked right before a request when a caller opts into the
-  strict policy;
-- requests never follow redirects and time out within ``MAX_TIMEOUT_SEC``;
-- :class:`EndpointGuardError` carries a stable ``code`` for logs/clients. Messages
-  never echo credentials: URLs with userinfo are rejected before use.
-"""
 from __future__ import annotations
 
 import http.client
@@ -33,12 +18,10 @@ DEFAULT_TIMEOUT_SEC = 8.0
 
 
 def default_timeout_sec() -> float:
-    """默认端点请求超时（秒）：env ``ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC``（下限 1）。"""
     return env_float("ENDPOINT_GUARD_DEFAULT_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC, minimum=1.0)
 
 
 def max_timeout_sec() -> float:
-    """端点请求超时上限（秒）：env ``ENDPOINT_GUARD_MAX_TIMEOUT_SEC``（下限 1）。"""
     return env_float("ENDPOINT_GUARD_MAX_TIMEOUT_SEC", MAX_TIMEOUT_SEC, minimum=1.0)
 
 CODE_REQUIRED = "endpoint_required"
@@ -77,7 +60,6 @@ _BLOCKED_NETWORKS = tuple(
 
 
 class EndpointGuardError(ValueError):
-    """Rejected endpoint reference; ``code`` is the stable diagnostic identifier."""
 
     def __init__(self, code: str, message: str):
         self.code = str(code)
@@ -106,7 +88,6 @@ def _parse_ip(host: str):
 
 
 def _check_host_static(host: str) -> None:
-    """Reject literal private IPs and local-only names without touching DNS."""
     name = str(host or "").strip().strip("[]").rstrip(".").lower()
     if not name:
         raise EndpointGuardError(CODE_HOST, "endpoint host is required")
@@ -122,18 +103,6 @@ def _check_host_static(host: str) -> None:
 
 def validate_endpoint_url(url: str, *, allow_http: bool = True,
                           require_public: bool = False) -> str:
-    """Validate a user/admin supplied endpoint; returns the trimmed URL.
-
-    Default policy is deployment-friendly: ``http`` and ``https`` both accepted,
-    internal/private hosts accepted (存量内网 HTTP 部署不改任何配置即可运行).
-    ``allow_http=False`` / ``require_public=True`` remain available as explicit
-    strict options for callers that want them. Structural checks are always on
-    (scheme http/https, host required, no userinfo, valid port).
-
-    Static only (no DNS): safe for write paths. When a caller passes
-    ``require_public=True`` it should also call :func:`assert_public_host`
-    immediately before an outbound request to close DNS-rebinding gaps.
-    """
     raw = str(url or "").strip()
     if not raw:
         raise EndpointGuardError(CODE_REQUIRED, "endpoint is required")
@@ -169,23 +138,10 @@ def validate_endpoint_url(url: str, *, allow_http: bool = True,
 
 
 def validate_provider_endpoint_url(url: str, *, allow_http: bool = True) -> str:
-    """Validate a sandbox-provider endpoint (admin-configured, worker-consumed).
-
-    Same default-relaxed policy as :func:`validate_endpoint_url`: internal and
-    public hosts, ``http`` and ``https`` all accepted without env flags, so
-    existing internal HTTP Provider deployments keep working after upgrade.
-    Structural checks stay (scheme http/https, host required, no userinfo,
-    valid port). Legacy ``GRAPE_ALLOW_INSECURE_HTTP`` /
-    ``GRAPE_ALLOW_PRIVATE_PROVIDER_ENDPOINT`` are accepted as harmless no-ops.
-    """
     return validate_endpoint_url(url, allow_http=allow_http, require_public=False)
 
 
 def assert_public_host(host: str, port: int | None = None) -> list[str]:
-    """Resolve *host* and reject the request when any answer is non-public.
-
-    Fail-closed: resolution failure and malformed answers are rejected too.
-    """
     name = str(host or "").strip().strip("[]")
     if not name:
         raise EndpointGuardError(CODE_HOST, "endpoint host is required")
@@ -306,7 +262,6 @@ def open_pinned_connection(target: PinnedTarget, timeout: float | None = None):
 
 
 def clamp_timeout(timeout: float | None) -> float:
-    """Cap request timeouts so an endpoint cannot pin a caller indefinitely."""
     default = default_timeout_sec()
     cap = max_timeout_sec()
     try:
@@ -319,7 +274,6 @@ def clamp_timeout(timeout: float | None) -> float:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Redirect handler that refuses to follow any 3xx response."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise EndpointGuardError(
@@ -328,6 +282,5 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def open_no_redirect(request: urllib.request.Request,
                      timeout: float | None = None):
-    """Open *request* with redirects disabled and a capped timeout."""
     opener = urllib.request.build_opener(_NoRedirect())
     return opener.open(request, timeout=clamp_timeout(timeout))

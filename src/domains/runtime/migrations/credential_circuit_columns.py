@@ -1,9 +1,3 @@
-"""agent_runtimes credential 熔断窗口列（迁移 202612240012）。
-
-补齐 credential 维度 503/熔断的 open/close 可观测窗口，与 session 通道熔断列
-相互独立：open/opened_at/closed_at 由收尾写操作错误观测与后续成功收口更新。
-新装库由 runtime schema_ddl 直接带列，本迁移只服务存量库。
-"""
 from __future__ import annotations
 
 TABLE = "agent_runtimes"

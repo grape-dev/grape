@@ -1,23 +1,3 @@
-"""Issue #3892: install-worker.ps1 升级注册等待窗口回归。
-
-背景（实测）：Windows 冷盘 + Defender 实时扫描 + anaconda 冷启动时，新 agent 07:03:25.452
-才写出 `RuntimeAgent registered`，而旧的固定 30s 窗口在 07:03:15 就到期 →
-`restore_upgrade_backup` 把健康的新版本杀回旧代码，机器此后长期停留在旧版本；回滚之后脚本
-还统一打印 `Install complete!`，把回滚事实掩盖成「升级成功」。
-
-覆盖两层：
-1. 静态守卫（Linux CI 恒可跑）：窗口常量（30s 软到期 / 60s 硬上限 / 3s 粒度）、注册判据、
-   在途/硬失败迹象、快速失败路径未被放宽、结束提示分支（回滚路径不得出现 `Install complete!`）、
-   回滚前主控交叉验证的静默降级、日志水位（只读本轮新增行）与硬失败跳过交叉验证。
-2. 行为用例（本机有 pwsh 时才跑）：把脚本里的注册等待整段
-   （Issue #3892 标记 → 文件末尾）原样抽到 harness 里，用桩替换 Start-Sleep/Get-CimInstance/
-   Invoke-RestMethod，按秒推进模拟日志，验证四条验收：慢注册不被回滚、在途迹象续等到 60s、
-   无迹象/硬失败立即停等、回滚路径提示如实；以及 append-only 历史日志（上一轮 Traceback /
-   Register failed / registered）不参与本轮判定、硬失败不被主控心跳翻案。
-
-CI 门禁：本文件已接入 `.github/workflows/windows-smoke.yml` 的 `windows-smoke` job
-（windows-latest 自带 pwsh），否则 15 条行为用例在无 PowerShell 的环境恒 skip、回归无门禁。
-"""
 import os
 import re
 import shutil
@@ -28,7 +8,6 @@ import pytest
 REPO = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 PS1 = os.path.join(REPO, "scripts", "install-worker.ps1")
 
-# 注册等待整段的抽取边界（行为用例按标记抽取，不复制实现，避免与被测代码漂移）
 REGION_START = "# Issue #3892：注册等待窗口"
 END_MESSAGE_MARK = "# ===== 7. 结束提示"
 
@@ -46,7 +25,6 @@ def _region(text: str = None) -> str:
     return text[start:]
 
 
-# ── 1. 窗口常量 ────────────────────────────────────────────────────────
 class TestRegisterWindowWidth:
     def test_window_is_60s_with_30s_soft_deadline(self):
         text = _ps1()
@@ -72,14 +50,12 @@ class TestRegisterWindowWidth:
             "注册判定沿用日志读取，但只读本轮水位之后的新增行"
 
 
-# ── 2. 在途 / 硬失败迹象 ───────────────────────────────────────────────
 class TestInFlightJudgement:
     def test_in_flight_pattern_covers_register_and_heartbeat(self):
         region = _region()
         m = re.search(r"^\$regInFlightPattern\s*=\s*'([^']*)'", region, re.M)
         assert m, "应声明 $regInFlightPattern"
         pattern = m.group(1)
-        # 注册 RPC 已发出 / 心跳相关——验收要求的两类在途迹象
         assert "registering with" in pattern
         assert "heartbeat" in pattern
         assert "/register" in pattern
@@ -93,7 +69,6 @@ class TestInFlightJudgement:
         assert "register 401" in pattern
 
     def test_patterns_are_ascii_only(self):
-        """Windows PowerShell 5.1 的 Get-Content 无 BOM 时按 ANSI 解码，中文匹配不中。"""
         region = _region()
         for name in ("$regInFlightPattern", "$regFailedPattern"):
             line = next(l for l in region.splitlines() if l.strip().startswith(name))
@@ -110,7 +85,6 @@ class TestInFlightJudgement:
         assert "extending the wait to" in block or "extending the wait" in block
 
     def test_in_flight_falls_back_to_process_liveness(self):
-        """冷盘首扫时 30s 内可能一行日志都没落盘 → 以进程/daemon 存活为准。"""
         region = _region()
         fn = region[region.find("function Test-RegistrationInFlight"):]
         fn = fn[:fn.find("\n}\n") + 3]
@@ -121,10 +95,7 @@ class TestInFlightJudgement:
             "无日志线索时必须回落到进程/daemon 存活判定（否则 35s 慢注册仍会被误杀）"
 
 
-# ── 2b. 历史日志隔离（QA 审查 Required#1）─────────────────────────────
 class TestStaleLogIsolation:
-    """devops-bot.log 是 append-only（安装器不截断/不轮转），上一轮残留的 Traceback /
-    Register failed 必须被水位挡在本轮判定之外，否则新 agent 在 0s 就被判死回滚。"""
 
     def test_log_offset_sampled_before_agent_start(self):
         text = _ps1()
@@ -163,7 +134,6 @@ class TestStaleLogIsolation:
         assert "Register failed" in pattern and "credential revoked" in pattern
 
     def test_hard_failure_skips_master_cross_check(self):
-        """硬失败在 10s 内发生时，老 agent 的最后心跳仍在容差窗内 → 必须跳过交叉验证。"""
         region = _region()
         assert "$regHardFailed = $true" in region, "硬失败必须留下本轮标记"
         call = region.find("Test-MasterRuntimeRecentlySeen -SinceUtc")
@@ -181,7 +151,6 @@ class TestStaleLogIsolation:
             "同机可能有多份 grape 安装，只按 agent 命令行匹配会把别的安装判成本轮进程仍存活"
 
 
-# ── 3. 快速失败路径不变 ────────────────────────────────────────────────
 class TestFastFailUnchanged:
     def test_process_alive_loop_unchanged(self):
         text = _ps1()
@@ -199,8 +168,6 @@ class TestFastFailUnchanged:
 
     def test_hard_failure_short_circuits_wait(self):
         region = _region()
-        # 复审后等待循环与窗口末尾补检共用 Get-RegistrationStateFromLog 同一段判定（Issue #3892 复审 Required）：
-        # registered 优先、其次 hard_failed；两处调用点都必须经过它，不能各写各的 -match。
         assert "function Get-RegistrationStateFromLog" in region, "应抽出统一的注册状态判定函数"
         fidx = region.find("function Get-RegistrationStateFromLog")
         body = region[fidx:fidx + 700]
@@ -213,14 +180,12 @@ class TestFastFailUnchanged:
         loop = region.find("while ($regElapsed -lt $regWindowSec)")
         hard = region.find('if ($regState -eq "hard_failed")', loop)
         assert hard != -1 and "stopping the wait early" in region[hard:hard + 400]
-        # 末尾补检同样必须先判硬失败并置 $regHardFailed，再谈交叉验证（复审 Required 残留）。
         tail = region.find("窗口末尾补检一次")
         thard = region.find('if ($regState -eq "hard_failed")', tail)
         assert thard != -1 and "$regHardFailed = $true" in region[thard:thard + 400], \
             "末尾补检发现硬失败必须置 $regHardFailed 以跳过交叉验证"
 
 
-# ── 4. 结束提示分支 ────────────────────────────────────────────────────
 class TestEndMessageBranching:
     def test_install_complete_only_in_success_branch(self):
         text = _ps1()
@@ -269,7 +234,6 @@ class TestEndMessageBranching:
             "回滚函数应把恢复到的旧版本标识交给结尾提示"
 
 
-# ── 5. 主控交叉验证的静默降级 ─────────────────────────────────────────
 class TestMasterCrossCheckDegrades:
     def test_cross_check_uses_rta_header_and_short_timeout(self):
         region = _region()
@@ -281,18 +245,13 @@ class TestMasterCrossCheckDegrades:
             "whoami 超时应引用具名常量（数值证据 B2：来源见脚本内注释），不得内联裸字面量"
 
     def test_cross_check_numeric_constants_are_named_and_sourced(self):
-        """B2（数值证据）：三个新增数值必须具名登记 + 注释写明来源（五源之一）。"""
         text = _ps1()
         for name, value in (("$agentLogMaxLines", 400), ("$whoamiTimeoutSec", 5), ("$heartbeatToleranceSec", 10)):
             assert re.search(rf"^{re.escape(name)}\s*=\s*{value}\b", text, re.M), \
                 f"{name} 应为具名常量并保持现值 {value}"
         region = _region(text)
-        # 调用点不得再出现裸字面量形态
         assert "int]$MaxLines = 400" not in text, "param 默认值应引用 $agentLogMaxLines"
         assert "AddSeconds(-10)" not in region, "心跳容差应引用 $heartbeatToleranceSec"
-        # 每个常量的登记注释须按五源 undecided 形态登记（B2 复审整改条件 2：
-        # 来源=五源登记：<undecided: 需要何种测量>，先例 DEDUP_SUFFIX_MAX），
-        # 且不得再以「运维约定」等非五源口径登记、不得声称未经测量的「实测」。
         for name in ("$agentLogMaxLines", "$whoamiTimeoutSec", "$heartbeatToleranceSec"):
             line = next(l for l in text.splitlines() if l.startswith(name))
             assert re.search(r"来源=五源登记：<undecided:\s*需要.+测量", line), \
@@ -315,11 +274,9 @@ class TestMasterCrossCheckDegrades:
         assert loop != -1 and call > loop, "交叉验证只在等待窗口到期后调用"
         guard = region.rfind("if (-not $regOk)", 0, call)
         assert guard != -1 and guard < call, "仅在日志判定未注册时才做主控交叉验证"
-        # 调用点唯一：guard 之前不得再出现同一调用
         assert region.count("Test-MasterRuntimeRecentlySeen -SinceUtc") == 1
 
 
-# ── 6. 行为用例（需 pwsh）─────────────────────────────────────────────
 PWSH = shutil.which("pwsh")
 
 HARNESS_PRELUDE = r"""
@@ -406,7 +363,6 @@ def _build_harness(tmp_path, region: str) -> str:
         "$workerProc = [pscustomobject]@{ ProcessId = 4242 }\n"
         "$agentStartUtc = [datetime]::UtcNow\n"
         "$installOutcome = 'installed'\n"
-        # 真脚本在 Start-Process 之前采样水位；harness 在脚本启动时采样，等价于「上一轮日志已落盘」。
         "$agentLogOffset = if (Test-Path $env:HARNESS_LOG) { [long](Get-Item $env:HARNESS_LOG).Length } else { [long]0 }\n"
     )
     body = prefix + HARNESS_PRELUDE + "\n" + region + "\n"
@@ -421,7 +377,6 @@ def _run_harness(tmp_path, env_overrides: dict, pre_log=None):
         f.write(_build_harness(tmp_path, region))
     log_path = os.path.join(str(tmp_path), "devops-bot.log")
     if pre_log is not None:
-        # 上一轮运行残留的日志：harness 在启动时按文件长度采样水位，这些行本轮不应参与判定。
         with open(log_path, "w", encoding="utf-8") as f:
             f.write("".join(line + "\n" for line in pre_log))
     elif env_overrides.pop("_create_log", True):
@@ -455,7 +410,6 @@ pytestmark_pwsh = pytest.mark.skipif(PWSH is None, reason="pwsh not installed (C
 @pytestmark_pwsh
 class TestRegisterWindowBehaviour:
     def test_slow_registration_at_36s_is_not_rolled_back(self, tmp_path):
-        """验收 1：冷盘/杀软扫描导致 36s 才注册 → 不被回滚，输出 Install complete!。"""
         res = _run_harness(tmp_path, {"HARNESS_REGISTER_AT_SEC": 36})
         assert res["regOk"] is True
         assert res["elapsed"] >= 36
@@ -463,19 +417,16 @@ class TestRegisterWindowBehaviour:
         assert "Install complete!" in res["stdout"]
 
     def test_cold_start_without_log_lines_still_waits(self, tmp_path):
-        """验收 1 关键：30s 时日志一行都没有、进程仍存活 → 按在途续等到 48s 注册成功。"""
         res = _run_harness(tmp_path, {"HARNESS_REGISTER_AT_SEC": 48, "_create_log": False})
         assert res["regOk"] is True
         assert res["elapsed"] >= 48
 
     def test_in_flight_log_evidence_extends_to_60s(self, tmp_path):
-        """验收 2：窗口内出现注册在途迹象 → 续等，最终 57s 注册成功不被回滚。"""
         res = _run_harness(tmp_path, {"HARNESS_INFLIGHT_AT_SEC": 12, "HARNESS_REGISTER_AT_SEC": 57})
         assert res["regOk"] is True
         assert res["elapsed"] >= 57
 
     def test_no_evidence_and_dead_processes_stops_at_30s(self, tmp_path):
-        """验收 4：无迹象 + 进程与 daemon 都已消失 → 30s 即停，不等满 60s。"""
         res = _run_harness(tmp_path, {
             "HARNESS_PROC_ALIVE": "0", "HARNESS_DAEMON_ALIVE": "0", "_create_log": False})
         assert res["regOk"] is False
@@ -483,13 +434,11 @@ class TestRegisterWindowBehaviour:
         assert res["outcome"] == "rolled_back"
 
     def test_hard_failure_short_circuits(self, tmp_path):
-        """验收 4：日志出现硬失败（Register failed）→ 立即停等回滚。"""
         res = _run_harness(tmp_path, {"HARNESS_FAIL_AT_SEC": 9})
         assert res["regOk"] is False
         assert res["elapsed"] <= 12, "硬失败后不该继续空等到 60s"
 
     def test_expiry_rolls_back_with_honest_message(self, tmp_path):
-        """验收 3：回滚路径结尾无 Install complete!，含旧版本标识 + 备份 + 重试建议。"""
         res = _run_harness(tmp_path, {"HARNESS_REGISTER_AT_SEC": 0, "HARNESS_PROC_ALIVE": "1",
                                       "HARNESS_WHOAMI": "offline"})
         assert res["regOk"] is False
@@ -510,14 +459,12 @@ class TestRegisterWindowBehaviour:
         assert "Install complete!" not in res["stdout"]
 
     def test_registration_at_window_edge_is_not_missed(self, tmp_path):
-        """窗口末尾（60s）才落盘的注册行必须被最后一次补检捕获，不得回滚。"""
         res = _run_harness(tmp_path, {"HARNESS_REGISTER_AT_SEC": 60})
         assert res["regOk"] is True
         assert res["elapsed"] == 60
         assert "Install complete!" in res["stdout"]
 
     def test_master_fresh_heartbeat_prevents_rollback(self, tmp_path):
-        """交叉验证生效时（主控能看到窗口内心跳）不回滚；验收不依赖该项，故与降级分开验证。"""
         res = _run_harness(tmp_path, {"HARNESS_WHOAMI": "fresh"})
         assert res["regOk"] is True
         assert res["outcome"] == "installed"
@@ -527,11 +474,8 @@ class TestRegisterWindowBehaviour:
         assert res["regOk"] is False
         assert res["outcome"] == "rolled_back"
 
-    # ── QA 审查 Required#1/#2 的行为回归 ──────────────────────────────
 
     def test_previous_run_failure_lines_do_not_kill_this_round(self, tmp_path):
-        """Required#1：append-only 日志里上一轮残留的 Traceback / Register failed /
-        worker exiting 必须被水位挡掉——36s 才注册的新 agent 不得在 0s 被判死回滚。"""
         stale = [
             "Traceback (most recent call last):",
             '  File "agent.py", line 1, in <module>',
@@ -547,7 +491,6 @@ class TestRegisterWindowBehaviour:
         assert "stopping the wait early" not in res["stdout"]
 
     def test_stale_registered_line_is_not_accepted(self, tmp_path):
-        """Required#1 反向：历史 registered 行不得顶替本轮注册（否则回滚场景会误报升级成功）。"""
         res = _run_harness(tmp_path, {"HARNESS_REGISTER_AT_SEC": 0, "HARNESS_WHOAMI": "offline",
                                       "HARNESS_PROC_ALIVE": "1"},
                            pre_log=["RuntimeAgent registered: ['old'] -> http://master"])
@@ -556,14 +499,11 @@ class TestRegisterWindowBehaviour:
         assert "Install complete!" not in res["stdout"]
 
     def test_nonfatal_traceback_does_not_short_circuit_wait(self, tmp_path):
-        """Required#1：本轮新增的 Traceback（引擎探针失败等非致命）不再被当硬失败短路。"""
         res = _run_harness(tmp_path, {"HARNESS_TRACEBACK_AT_SEC": 6, "HARNESS_REGISTER_AT_SEC": 36})
         assert res["regOk"] is True, res["stdout"]
         assert "stopping the wait early" not in res["stdout"]
 
     def test_hard_failure_not_masked_by_master_heartbeat(self, tmp_path):
-        """Required#2：硬失败必须跳过主控交叉验证——老 agent 在 10s 容差窗内的心跳不得
-        把已失败的本轮翻成「已注册」并打印 Install complete!。"""
         res = _run_harness(tmp_path, {"HARNESS_FAIL_AT_SEC": 9, "HARNESS_WHOAMI": "fresh"})
         assert res["regOk"] is False, res["stdout"]
         assert res["elapsed"] <= 12
@@ -572,9 +512,6 @@ class TestRegisterWindowBehaviour:
         assert "Install complete!" not in res["stdout"]
 
     def test_hard_failure_at_window_edge_not_masked_by_master_heartbeat(self, tmp_path):
-        """复审 Required#2 残留：等待循环最后一次采样落在 57s，58-60s 才落盘的硬失败行
-        只能由窗口末尾补检看到——末尾补检必须同样置 $regHardFailed，绝不能让主控心跳
-        交叉验证把「Register failed」翻成「已注册」并打印 Install complete!。"""
         for fail_at in (59, 60):
             res = _run_harness(tmp_path, {"HARNESS_FAIL_AT_SEC": fail_at, "HARNESS_WHOAMI": "fresh"})
             assert res["regOk"] is False, f"FAIL_AT_SEC={fail_at}: {res['stdout']}"

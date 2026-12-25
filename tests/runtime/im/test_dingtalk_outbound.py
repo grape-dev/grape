@@ -1,4 +1,3 @@
-"""钉钉出站发送器测试（Issue #936 P2，§7.6 分块发送 + 能力位 + 错误包装）。"""
 import asyncio
 import time
 
@@ -37,11 +36,10 @@ def test_markdown_goes_markdown_channel_with_marker():
     res = asyncio.run(sender.send(
         OutboundMessage(chat_id="cid_1", text="# 标题\n- 列表\n- 项")))
     assert res.ok
-    assert calls[0][1] == ""            # 单块不带序号
+    assert calls[0][1] == ""
 
 
 def test_long_markdown_chunked_with_indices():
-    """超 15000 字节 markdown → 分块逐条发送，块序号 (i/n)。"""
     calls = []
 
     def send_markdown(chat_id, content, chunk_marker=""):
@@ -62,7 +60,6 @@ def test_long_markdown_chunked_with_indices():
 
 
 def test_chunk_fences_closed_in_send():
-    """分块发送的每块围栏闭合（渲染不塌方）。"""
     calls = []
 
     def send_markdown(chat_id, content, chunk_marker=""):
@@ -77,21 +74,15 @@ def test_chunk_fences_closed_in_send():
 
 
 def test_capabilities_declared():
-    """能力位真实反映 send() 实际支持。
-
-    Issue #1095 批4 后：钉钉有 DingtalkCardRenderer（lark 卡片 → actionCard），
-    因此 RICH_CARD 是真实能力；仍未实现 ATTACHMENT / CARD_ACTION。
-    """
     sender = DingtalkSender(lambda *a, **k: None, lambda *a, **k: None)
     caps = sender.capabilities()
     assert caps & Capability.TEXT
-    assert caps & Capability.RICH_CARD        # renderer 就绪（#1095 批4）
-    assert not (caps & Capability.ATTACHMENT)   # 未实现不声明
-    assert not (caps & Capability.CARD_ACTION)  # 回调需卡片实例 API（批5）
+    assert caps & Capability.RICH_CARD
+    assert not (caps & Capability.ATTACHMENT)
+    assert not (caps & Capability.CARD_ACTION)
 
 
 def test_plain_text_with_inline_pipe_stays_text_channel():
-    """正文含普通 "|" / "* " 等行内字符不得误判 markdown（启发式收紧）。"""
     calls = []
 
     def send_text(chat_id, text):
@@ -110,7 +101,6 @@ def test_plain_text_with_inline_pipe_stays_text_channel():
 
 
 def test_line_anchored_markdown_still_goes_markdown_channel():
-    """行首标题/列表/表格/代码块仍走 markdown 通道。"""
     for text in ("# 标题\n正文", "- 列表项\n- 另一项", "| a | b |\n|---|---|",
                  "```python\nx=1\n```"):
         calls = []
@@ -133,7 +123,6 @@ def test_send_error_wrapped_in_result():
     assert res.ok is False and "429" in res.error
 
 
-# ------------------------------------- #1008 Required：webhook 失败不得静默成功
 
 class _FakeResponse:
     def __init__(self, status: int, body: dict):
@@ -149,8 +138,8 @@ class _FakeResponse:
 
 
 class _FakeClientSession:
-    response = None   # 测试注入 _FakeResponse
-    raise_exc = None  # 测试注入传输异常
+    response = None
+    raise_exc = None
 
     def __init__(self, *a, **k):
         pass
@@ -196,7 +185,6 @@ def test_post_webhook_http_error_raises(monkeypatch):
 
 
 def test_post_webhook_errcode_nonzero_raises(monkeypatch):
-    """HTTP 200 但 errcode!=0（钉钉业务失败）→ raise，不得计成功。"""
     _install_fake_aiohttp(monkeypatch)
     _FakeClientSession.response = _FakeResponse(200, {"errcode": 310000, "errmsg": "sign error"})
     from src.domains.runtime.im.adapters.dingtalk.outbound import DingtalkWebhookError, _post_webhook
@@ -221,7 +209,6 @@ def test_post_webhook_success_returns_message_id(monkeypatch):
 
 
 def test_webhook_failure_counts_failed_via_sender(monkeypatch):
-    """传输层失败 → DingtalkSender 返回 ok=False（可被 CountingSender 计 failed）。"""
     _install_fake_aiohttp(monkeypatch)
     _FakeClientSession.raise_exc = OSError("boom")
     from src.domains.runtime.im.adapters.dingtalk.outbound import WebhookRegistry
@@ -235,12 +222,11 @@ def test_webhook_failure_counts_failed_via_sender(monkeypatch):
 
 
 def test_webhook_registry_evicts_oldest_beyond_capacity():
-    """容量上限：超出 max_entries 淘汰最早登记条目（QA #936 Nice-to-have）。"""
     from src.domains.runtime.im.adapters.dingtalk.outbound import WebhookRegistry
     reg = WebhookRegistry(max_entries=2)
     reg.register("c1", "https://w/1")
     reg.register("c2", "https://w/2")
-    reg.register("c3", "https://w/3")   # c1 被淘汰
+    reg.register("c3", "https://w/3")
     assert reg.lookup("c1") == ""
     assert reg.lookup("c2") == "https://w/2"
     assert reg.lookup("c3") == "https://w/3"
@@ -257,7 +243,6 @@ def test_registry_meta_and_webhook_ttl():
 
 
 def test_empty_text_is_failed_not_success():
-    """空正文必须显式失败（钉钉对空 text 返回 errcode!=0 / 400），不得假成功。"""
     calls = []
     async def send_text(chat_id, text):
         calls.append(text)
@@ -268,12 +253,10 @@ def test_empty_text_is_failed_not_success():
     from src.domains.runtime.im.channel.message import OutboundMessage
     res = asyncio.run(sender.send(OutboundMessage(chat_id="cid", text="")))
     assert res.ok is False and "empty" in res.error
-    assert calls == []          # 没有真的发出去
+    assert calls == []
 
 
 def test_string_card_kind_goes_action_card():
-    """kind="card" 的字符串卡片（egress.reply_card 路径，如 /where）必须按卡片发，
-    不能被当成普通文本丢掉标题（2026-11-05 钉钉实机：/where 回成一条纯文字）。"""
     calls = []
     async def send_text(chat_id, text):
         calls.append(("text", text))
@@ -290,12 +273,10 @@ def test_string_card_kind_goes_action_card():
                           metadata={"kind": "card", "title": "DevOps Bot"})
     res = asyncio.run(sender.send(out))
     assert res.ok and res.message_id == "mid_card"
-    # markdown 单换行不换行 → 发送前补「两空格硬换行」
     assert calls == [("card", "DevOps Bot", "**📍 当前位置**  \n仓库：XOcto/deepseek-harness", [])]
 
 
 def test_string_card_without_transport_is_failed():
-    """没有 actionCard 通道时必须显式失败，不得静默降级成文本。"""
     sender = DingtalkSender(send_text=lambda *a, **k: "mid", send_markdown=lambda *a, **k: "mid")
     import asyncio
     from src.domains.runtime.im.channel.message import OutboundMessage

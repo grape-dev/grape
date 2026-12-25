@@ -1,11 +1,3 @@
-"""Issue #3976 技能详情页：原地互转 scope / 在线保存 SKILL.md / AI 填写。
-
-覆盖：
-- 原地改 scope：保留 skill id、历史版本行、scene_skill_ref，scope/owner/file_path 原地变更；
-- 官方技能不提供互转（403）；
-- 个人技能保存 SKILL.md 后版本号不递增，zip 内正文被替换；repo/official 只读；
-- AI 填写返回规整后的 summary/description/intro/tags；模型输出不可解析时 502。
-"""
 import asyncio
 import io
 import os
@@ -180,7 +172,6 @@ def _patch_repos(monkeypatch, repo_keys):
                         lambda user_id, org_id="": [{"repo_key": k} for k in repo_keys])
 
 
-# ===== 原地互转 scope =====
 
 def test_convert_scope_moves_in_place_keeping_id_versions_and_scene_refs(sdb, monkeypatch):
     old_key = "obs/user-7/skill.zip"
@@ -204,7 +195,6 @@ def test_convert_scope_moves_in_place_keeping_id_versions_and_scene_refs(sdb, mo
     assert row[1] == "gitcode:org/cv-repo"
     assert row[2] != old_key
     assert row[2] in storage.objects and old_key not in storage.objects
-    # id/版本行/场景引用/点赞不变
     assert conn.execute("SELECT COUNT(*) FROM grape_t_skill_version WHERE skill_id=?",
                         (sid,)).fetchone()[0] == 1
     assert conn.execute("SELECT skill_id FROM scene_skill_ref").fetchone()[0] == sid
@@ -236,7 +226,6 @@ def test_convert_scope_rejects_same_scope_and_duplicate(sdb, monkeypatch):
     assert ei2.value.status_code == 409
 
 
-# ===== 在线保存 SKILL.md =====
 
 def test_save_skill_md_keeps_version_and_replaces_content(sdb, monkeypatch):
     key = "obs/user-7/md.zip"
@@ -254,9 +243,7 @@ def test_save_skill_md_keeps_version_and_replaces_content(sdb, monkeypatch):
     assert sdb["conn"].execute(
         "SELECT COUNT(*) FROM grape_t_skill_version WHERE skill_id=?", (sid,)).fetchone()[0] == 1
     assert _read_zip_member(storage.objects[key], "md-skill/SKILL.md") == new_md
-    # 其它包内文件保留
     assert _read_zip_member(storage.objects[key], "md-skill/references/api.md") == "api doc"
-    # content_hash 已刷新
     assert sdb["conn"].execute(
         "SELECT content_hash FROM skill WHERE id=?", (sid,)).fetchone()[0] != "oldhash"
 
@@ -280,7 +267,6 @@ def test_save_skill_md_rejects_empty_content(sdb):
     assert ei.value.status_code == 400
 
 
-# ===== AI 填写 =====
 
 def test_ai_fill_normalizes_and_filters_tags(sdb, monkeypatch):
     sid = _seed(sdb, name="ai-skill", scope="user", owner="7", file_path="obs/ai.zip")
@@ -323,7 +309,6 @@ def test_convert_scope_request_defaults_and_models():
     assert req.repo == ""
     assert skills_route.SkillContentRequest(content="x").content == "x"
 
-# ===== 补充覆盖（QA 复审：方向/鉴权/边界/回滚/不落库） =====
 
 def test_convert_scope_repo_to_user_moves_back_in_place(sdb, monkeypatch):
     old_key = "obs/repo-org/r/conv.zip"
@@ -396,7 +381,6 @@ def test_convert_scope_db_failure_rolls_back_new_object(sdb, monkeypatch):
             sid, skills_route.ConvertScopeRequest(target_scope="repo", repo="org/r"),
             user={"id": "7"})
     assert ei.value.status_code == 502
-    # 归属未改、源对象仍在、目标副本已回滚
     row = sdb["conn"].execute(
         "SELECT scope, owner_id, file_path FROM skill WHERE id=?", (sid,)).fetchone()
     assert tuple(row) == ("user", "7", old_key)
@@ -487,7 +471,6 @@ def test_ai_fill_all_five_slots_and_does_not_persist(sdb, monkeypatch):
     assert tuple(after) == tuple(before)
 
 
-# ===== AI 填写：实际模型 / 回退标记落 fill meta（Issue #6079） =====
 
 def test_ai_fill_meta_records_per_fill_model_and_model_used(sdb, monkeypatch):
     from src.kernel.llm import LLMCallResult

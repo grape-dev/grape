@@ -1,17 +1,3 @@
-"""Issue #4526 A/B/C 档：安装期模型门非阻断软门 + 逃生门 + 兜底告警。
-
-背景：`install-worker.sh` 把「hermes 模型名 vs 网关 /v1/models」接成整机硬门，
-一处 `custom_providers[*].model` 过期即中止安装 → 回滚 → 每小时重试，worker
-永久停版（实测 3 天 69 次 `Auto-upgrade gave up`）。
-
-本文件锁定修复后的四条 seam：
-  1. `engine_model.main()` 读取 `GRAPE_MODEL_CHECK_DISABLED`，命中时**显式**打印
-     「模型检查已跳过（人工指定）」并 return 0（不得静默通过）；
-  2. 失败文案声明「仅影响 hermes 引擎」+ 逃生门 + 文档路径（随包携带）；
-  3. `install-worker.sh` 的 `hermes_model_gate()` 任何分支都 return 0（WARN 继续），
-     不动 `fail`（fail 不回滚备份 → 新代码 + 旧进程混合态）；
-  4. C 档：同因连续第 3 次不对齐 → `[model-gate] ALERT` 显式告警，安装仍放行。
-"""
 import os
 import pathlib
 import shlex
@@ -24,16 +10,15 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from src.domains.runtime.engine import engine_model  # noqa: E402
+from src.domains.runtime.engine import engine_model
 
 SH = ROOT / "scripts" / "install-worker.sh"
 SYS = pathlib.Path(__file__).parent.parent
 if str(SYS) not in sys.path:
     sys.path.insert(0, str(SYS))
-import install_worker_harness as harness  # noqa: E402
+import install_worker_harness as harness
 
 
-# ===== 1. CLI 逃生门（engine_model.main）=====
 
 def test_cli_escape_hatch_prints_explicit_skip(monkeypatch, capsys):
     monkeypatch.setenv(engine_model.MODEL_CHECK_DISABLED_ENV, "1")
@@ -45,7 +30,6 @@ def test_cli_escape_hatch_prints_explicit_skip(monkeypatch, capsys):
 
 
 def test_cli_escape_hatch_not_set_still_validates(monkeypatch, tmp_path, capsys):
-    """未设逃生门时行为不变：无 config → 跳过日志，且不打印「人工指定」文案。"""
     monkeypatch.delenv(engine_model.MODEL_CHECK_DISABLED_ENV, raising=False)
     rc = engine_model.main(["--check", "--hermes-home", str(tmp_path)])
     out = capsys.readouterr().out
@@ -54,7 +38,6 @@ def test_cli_escape_hatch_not_set_still_validates(monkeypatch, tmp_path, capsys)
 
 
 def test_misaligned_failure_text_states_scope_and_bypass(tmp_path, capsys):
-    """失败文案必须声明只影响 hermes 引擎、给出逃生门与随包文档路径。"""
     cfg = {"config_path": str(tmp_path / "config.yaml")}
     result = {"status": "misaligned", "warnings": [], "detail": [{
         "base_url": "http://gw/v1", "status": "misaligned",
@@ -68,10 +51,8 @@ def test_misaligned_failure_text_states_scope_and_bypass(tmp_path, capsys):
     assert "docs/deployment/model-gateway-alignment.md" in out
 
 
-# ===== 2. install-worker.sh 行为级（抽取真函数执行）=====
 
 def _gate_script(tmp_path, python_body: str, runs: int = 1) -> pathlib.Path:
-    """把 install-worker.sh 的 hermes_model_gate() 原样抽出，配 stub python 运行。"""
     fn = harness.extract_function("hermes_model_gate", SH.read_text(encoding="utf-8"))
     venv = tmp_path / ".venv"
     (venv / "bin").mkdir(parents=True, exist_ok=True)
@@ -129,7 +110,6 @@ ALIGNED = 'echo "[model-check] OK: gateway http://gw/v1 has all configured model
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="POSIX shell required")
 def test_gate_warns_and_never_aborts_install(tmp_path):
-    """不对齐 → WARN 继续（混合态硬约束：函数不得 exit 非 0 / 调 fail）。"""
     script = _gate_script(tmp_path, MISALIGNED)
     log = tmp_path / "install.log"
     r, out = _run(script, log)
@@ -137,8 +117,6 @@ def test_gate_warns_and_never_aborts_install(tmp_path):
     assert "GATE_RC=0" in out, "函数返回 0，安装继续走停旧起新"
     assert "Warning: hermes model config validation FAILED" in out
     assert "non-blocking, install continues" in out
-    # 脚本自身输出全英文（tests/runtime/test_worker_install_ux.py 守卫）；
-    # 「仅影响 hermes 引擎」由 CLI 输出逐行转发进安装日志（验收要求的字样）
     assert "hermes engine only" in out
     assert "仅影响 hermes 引擎" in out
     assert "GRAPE_MODEL_CHECK_DISABLED=1" in out
@@ -150,7 +128,6 @@ def test_gate_warns_and_never_aborts_install(tmp_path):
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="POSIX shell required")
 def test_gate_alerts_on_third_consecutive_same_cause(tmp_path):
-    """C 档：同因连续第 3 次 → 显式 ALERT，安装仍放行。"""
     script = _gate_script(tmp_path, MISALIGNED, runs=3)
     log = tmp_path / "install.log"
     r, out = _run(script, log)
@@ -164,12 +141,10 @@ def test_gate_alerts_on_third_consecutive_same_cause(tmp_path):
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="POSIX shell required")
 def test_gate_resets_streak_on_aligned_run(tmp_path):
-    """对齐 → 清除状态文件（跨原因/恢复后不误累积）。"""
     script = _gate_script(tmp_path, MISALIGNED, runs=2)
     log = tmp_path / "install.log"
     _run(script, log)
     assert (tmp_path / "etc" / "model_gate_failures").read_text(encoding="utf-8").startswith("2\t")
-    # 第二轮：改用对齐的 stub（重写同一个测试脚本的 python 内容）
     py = tmp_path / ".venv" / "bin" / "python"
     py.write_text("#!/usr/bin/env bash\n" + ALIGNED + "\n", encoding="utf-8")
     script2 = _gate_script(tmp_path, ALIGNED, runs=1)
@@ -179,7 +154,6 @@ def test_gate_resets_streak_on_aligned_run(tmp_path):
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="POSIX shell required")
 def test_gate_logs_explicit_skip_when_escape_hatch_hit(tmp_path):
-    """逃生门：CLI 打印固定跳过文案 → 安装日志识别为 skipped 而非 passed。"""
     script = _gate_script(tmp_path, SKIPPED)
     log = tmp_path / "install.log"
     r, out = _run(script, log)

@@ -1,13 +1,3 @@
-"""跨域连接归属（根因修复）S1–S8。
-
-规则（全仓唯一判定 kernel.db_registry.route_of）：
-  单库拓扑 / 本域进程        → 进程主库（local）
-  三库拓扑 + 有该域 DSN      → 域连接（domain）
-  三库拓扑 + 缺该域 DSN      → DomainUnavailable（**绝不回落主库**）
-
-为什么：回落会让跨域读/写静默打到本进程库 —— 读到同名表/空壳，写入落到非 owner 库
-并用错的密钥加密，生成再也解不开的行（gitee rc 毒行事故）。
-"""
 from __future__ import annotations
 
 import pathlib
@@ -55,12 +45,11 @@ def test_s5_audit_lists_missing_dsns(topo):
 
 
 def test_s6_insight_write_never_falls_back_to_the_process_database(topo, monkeypatch):
-    """缺 DSN 时，insight 写口抛错且**完全不碰** session_manager.db（毒行就是这么产生的）。"""
     import src.kernel.session_manager as sm
     from src.domains.insight import public as ins
 
     class _Bomb:
-        def cursor(self, *a, **kw):  # pragma: no cover - 触达即失败
+        def cursor(self, *a, **kw):
             raise AssertionError("insight 写口回落到了进程主库（根因回归）")
 
     monkeypatch.setattr(sm, "db", _Bomb(), raising=False)
@@ -71,13 +60,13 @@ def test_s6_insight_write_never_falls_back_to_the_process_database(topo, monkeyp
 
 
 def test_s7_mgmt_proxy_never_falls_back_to_the_process_database(topo, monkeypatch):
-    topo["dsn"] = {}  # 跨域 + 缺 DSN
+    topo["dsn"] = {}
     import src.kernel.session_manager as sm
 
     from src.domains.mgmt.user import db as mdb
 
     class _Bomb:
-        def cursor(self, *a, **kw):  # pragma: no cover
+        def cursor(self, *a, **kw):
             raise AssertionError("mgmt 代理回落到了进程主库（根因回归）")
 
     monkeypatch.setattr(sm, "db", _Bomb(), raising=False)
@@ -86,7 +75,6 @@ def test_s7_mgmt_proxy_never_falls_back_to_the_process_database(topo, monkeypatc
 
 
 def test_s8_owner_modules_use_the_kernel_primitive():
-    """棘轮：域 public 不得再自写 `uses_own_dsn ? DSN : 主库` 的回落。"""
     base = pathlib.Path(__file__).resolve().parents[2] / "src"
     ins = (base / "domains/insight/public/__init__.py").read_text(encoding="utf-8")
     assert "cursor_for(\"insight\"" in ins and "transaction_for(\"insight\"" in ins

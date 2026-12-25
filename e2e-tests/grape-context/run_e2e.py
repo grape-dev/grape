@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Containerized end-to-end test for grape-context.
-
-Starts isolated MySQL, mgmt and event containers plus a local mock Git
-platform (GitHub-style API, smart HTTP git) and LLM endpoint, then exercises
-triggering, evaluation, generation, publishing, retries, locking, governance,
-evolution and source deletion through the real HTTP/DB/git surfaces.
-"""
 from __future__ import annotations
 
 import argparse
@@ -248,7 +241,6 @@ def write_env() -> None:
         f"DEVOPS_DB_PASSWORD={DB_PASSWORD}",
         f"DEVOPS_DB_NAME={DB_NAME}",
         "GRAPE_DDL_OWNER_GUARD=0",
-        # Single-database deployment matches compose.dev.yaml's shared MySQL layout.
         "GRAPE_SCHEMA_MODE=0",
         "GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS=1",
         "GRAPE_CONTEXT_LLM_BASE_URL=http://mock:8000/v1",
@@ -640,7 +632,6 @@ def step_auth_and_validation(ctx: ssl.SSLContext) -> None:
     assert unit_row("app-issue-1") is None
     status, body = webhook(issue_event(1), provider="other")
     assert status == 404, (status, body)
-    # Settle the aggregate schedule for an empty target before the first unit.
     scan = due_scan()
     assert isinstance(scan, dict), scan
     check("auth-and-validation")

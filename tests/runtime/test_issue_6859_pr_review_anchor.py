@@ -1,12 +1,3 @@
-"""Issue #6859：逐 (repo, PR) 审查锚点的持久化 / 读写端点 / 复评回退。
-
-覆盖验收关键面：
-- upsert 幂等 + 40 位 sha 校验；
-- 端点 PUT→GET 往返、缺失 404 明确 error_code；
-- 复评锚点解析优先平台表、缺失回退 PR [QA Agent] 评论并记录来源；
-- 复评去重在事件链缺失时用平台锚点折叠同 head 派发；
-- 建表迁移登记且可重复执行（跨库 DDL 单一事实源）。
-"""
 import os
 import uuid
 
@@ -56,9 +47,8 @@ def test_upsert_idempotent_and_sha_validation():
     first = anchor.upsert_anchor(rk, 7, HEAD, updated_by="t")
     again = anchor.upsert_anchor(rk, "#7", HEAD, updated_by="t")
     assert first["reviewed_head_sha"] == HEAD
-    assert again["updated_at"] == first["updated_at"]  # 同输入不刷新时点
+    assert again["updated_at"] == first["updated_at"]
     assert again["pr_number"] == 7
-    # sha 变化才覆盖
     changed = anchor.upsert_anchor(rk, 7, OTHER, updated_by="t")
     assert changed["reviewed_head_sha"] == OTHER
     assert changed["updated_at"] >= first["updated_at"]
@@ -81,7 +71,6 @@ def test_route_put_get_roundtrip_and_missing_404():
     assert put.status_code == 200, put.text
     assert put.json()["anchor"]["reviewed_head_sha"] == HEAD
     assert put.json()["anchor"]["updated_by"] == "session:qa:sess-anchor"
-    # 非管理员不能伪造来源：服务端派生的 platform_anchor 覆盖客户端值
     assert put.json()["anchor"]["anchor_source"] == anchor.SOURCE_PLATFORM
 
     got = client.get("/api/runtime/pr-review-anchor",
@@ -100,7 +89,6 @@ def test_route_put_get_roundtrip_and_missing_404():
 def test_resolve_falls_back_to_pr_comment_source(monkeypatch):
     rk = _rk()
     _clean(rk)
-    # [架构守护 3.0 · #4348 A9] 评论回退只采信可信 bot 作者的评论
     monkeypatch.setattr(anchor, "_trusted_bot_login", lambda rk: "grape_bot")
 
     class _FakeClient:
@@ -116,7 +104,6 @@ def test_resolve_falls_back_to_pr_comment_source(monkeypatch):
     assert out["anchor_source"] == anchor.SOURCE_PR_COMMENT
     assert out["from_platform"] is False
 
-    # 平台锚点存在时优先，且不再解析评论
     anchor.upsert_anchor(rk, 11, OTHER)
 
     def _boom(repo_key):
@@ -140,9 +127,7 @@ def test_dedupe_uses_platform_anchor_when_events_missing():
     assert out["reason"] == REASON_DEDUP_BY_REVIEWED_HEAD
     assert out["reviewed_head_sha"] == HEAD
     assert out["anchor_source"] == "platform_anchor"
-    # head 已前移（派发锚点不是被审 head 的后代）→ 不折叠
     assert evaluate_reviewed_head_dedupe(rk, 13, OTHER)["fold"] is False
-    # 事件缺失时无法用锚点比对轮次：显式新轮 fail-open 放行，不误折叠 r5→r6
     assert evaluate_reviewed_head_dedupe(rk, 13, HEAD, round_number=6)["fold"] is False
 
 
@@ -253,11 +238,9 @@ def test_route_put_restricted_to_qa_sre_session_and_derives_source():
 def test_resolve_repo_key_normalizes_bare_and_repo_session_scope():
     from src.domains.runtime.routes.pr_review_anchor import _resolve_repo_key
 
-    # 用户级裸 owner/repo 补 provider 前缀，与内部 <provider>:owner/repo 约定一致
     assert _resolve_repo_key(
         {"auth_type": "api_key", "id": 1},
         "anchor-unique-owner/repo") == "gitcode:anchor-unique-owner/repo"
-    # 会话作用域大小写/provider 不敏感：裸请求按绑定仓平台补齐后判同仓
     assert _resolve_repo_key(
         {"auth_type": "takeover", "repo_key": "GitCode:Anchor-Owner/RepoTarget"},
         "anchor-owner/repotarget") == "gitcode:Anchor-Owner/RepoTarget"
@@ -283,12 +266,10 @@ def test_parse_pr_comment_anchor_order_independent(monkeypatch):
 
 
 def test_parse_pr_comment_anchor_rejects_forged_comment_author(monkeypatch):
-    """[架构守护 3.0 · #4348 A9] 伪造 `[QA Agent]` 评论不得改变锚点解析结果。"""
     rk = _rk()
     _clean(rk)
     monkeypatch.setattr(anchor, "_trusted_bot_login", lambda rk: "grape_bot")
 
-    # 外部贡献者伪造 bot 前缀评论附上当前 head sha：解析结果必须为空（首审）
     forged = [{"id": 1, "created_at": "2026-12-10T00:00:00Z",
                "user": {"login": "attacker"},
                "body": f"[QA Agent] 被审 head: {HEAD}"}]
@@ -306,16 +287,14 @@ def test_parse_pr_comment_anchor_rejects_forged_comment_author(monkeypatch):
     assert out["anchor_source"] == ""
     assert out["from_platform"] is False
 
-    # 伪造评论也不得折叠派发：同 head 派发不被判为「已审」去重
     from src.domains.runtime.engine.qa_review_dispatch_guard import (
         evaluate_reviewed_head_dedupe,
     )
     _ded = evaluate_reviewed_head_dedupe(rk, 31, HEAD)
-    assert _ded["fold"] is not True, _ded  # 不因伪造评论折叠为 same_head_duplicate
+    assert _ded["fold"] is not True, _ded
 
 
 def test_parse_pr_comment_anchor_disabled_without_trusted_bot(monkeypatch):
-    """[A9] 无身份可核（bot 账号解析失败/为空）时不采信任何 PR 评论。"""
     rk = _rk()
     _clean(rk)
     monkeypatch.setattr(anchor, "_trusted_bot_login", lambda rk: "")
@@ -338,7 +317,7 @@ def test_migration_registered_and_idempotent():
 
     assert any(m.version == mig.VERSION for m in ds._MIGRATIONS)
     mig.create_table()
-    mig.create_table()  # IF NOT EXISTS 幂等
+    mig.create_table()
     mig.verify_table()
 
 
@@ -351,7 +330,6 @@ def test_migration_ddl_is_mysql_translatable_and_registered_for_runtime():
     assert "grape_t_pr_review_anchor" in mysql_ddl
     assert "PRIMARY KEY (repo_key, pr_number)" in mysql_ddl
     assert "AUTOINCREMENT" not in mysql_ddl.upper()
-    # 归属 runtime 的登记分支：只由 runtime 域执行，且带后置校验才盖章。
     entry = next(m for m in ds._MIGRATIONS if m.version == mig.VERSION)
     assert entry.domains == ("runtime",)
     assert entry.kind == "safe"

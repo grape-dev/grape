@@ -1,13 +1,3 @@
-"""Issue #6939：a2a 去重门禁纳入 QA 报告未闭环 Critical/must-fix。
-
-覆盖：
-- 放行：verdict=pass_with_mustfix（pass + 未闭环必修>0）同 head 派发 coding 不再被拒；
-- 拦截：干净 pass 同 head 仍按 qa_verdict_head_aligned 去重；
-- 幂等：同一轮（verdict_seq+head）必修修复已派发过 → qa_verdict_mustfix_duplicate；
-- 兼容：pass_with_mustfix 在统计/展示侧按 pass 计，干净 pass 仍为 pass；
-- 计数：commit 交接闭环不计未闭环，部分闭环计差额，同句未修复信号不被闭环吞掉；
-- 读取：按 PR + head 取最新 QA 事件及其未闭环必修摘要。
-"""
 import json
 
 from src.domains.runtime.event_store import append_event
@@ -141,11 +131,9 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
         assert clean["verdict"] == "pass", clean
         assert clean["mustfix_unresolved"] == 0, clean
 
-        # 统计/展示侧按 pass 计：底层取值仍为 pass，终裁词为「已通过」。
         assert _qa_verdict_source("completed", MUSTFIX_TEXT)[0] == "pass"
         assert verdict_from_qa("completed", MUSTFIX_TEXT) != "未通过"
 
-        # watchdog 终态判定把 pass_with_mustfix 按 pass 计。
         from src.api.watchdog_redispatch_guard import evaluate_pipeline_terminal
         _row = (1, "qa", "completed", MUSTFIX_TEXT, None, "2026-12-15T00:00:00")
         _term = evaluate_pipeline_terminal(
@@ -155,8 +143,6 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
     def test_commit_closed_mustfix_not_counted(self):
         from src.domains.runtime.qa_gate import count_unresolved_required
 
-        # 已由 commit 交接闭环的 Required 不得计为未闭环（干净 pass 误判防护）；
-        # 部分闭环的差额仍需计入。
         assert count_unresolved_required(
             "round 12 Required F1（a）已由 commit abc123 闭环；Required 0 项") == 0
         assert count_unresolved_required(
@@ -165,7 +151,6 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
     def test_commit_closed_with_unresolved_signal_same_sentence(self):
         from src.domains.runtime.qa_gate import count_unresolved_required, evaluate_qa_conclusion
 
-        # 同句既声明 commit 闭环又保留未修复信号时，闭环不得吞掉残留必修项。
         mixed = ("QA verdict=pass。A 模块断言已由 commit abc123 修复，"
                  "但 Required 2 项 B/C 仍未修复。")
         assert count_unresolved_required(mixed) == 2
@@ -174,8 +159,6 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
     def test_commit_closed_with_synonym_failure_signal_same_sentence(self):
         from src.domains.runtime.qa_gate import count_unresolved_required, evaluate_qa_conclusion
 
-        # commit 闭环承接语把 需/待/违/缺/失/不 声明为失败信号停接符，同句出现这
-        # 些同义信号时闭环同样不得吞掉残留项（Issue 原症状的同义表述回归）。
         cases = (
             "QA verdict=pass。Required 2 项已由 commit abc123 处理，剩余 1 项待处理。",
             "QA verdict=pass。Required 2 项已由 commit abc123 修复，但 B/C 仍需修改。",
@@ -190,7 +173,6 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
     def test_commit_closed_with_negated_signal_stays_clean(self):
         from src.domains.runtime.qa_gate import count_unresolved_required
 
-        # 被否定的失败信号（无待处理 / 未发现失败 / 无缺失）不构成残留。
         for text in (
                 "Required 2 项已由 commit abc123 修复，无任何待处理项。",
                 "Required 2 项已由 commit abc123 修复，未发现失败。",
@@ -200,8 +182,6 @@ class TestQAVerdictMustfixDispatch(A2AGuardTestBase):
     def test_descriptive_failure_word_not_counted(self):
         from src.domains.runtime.qa_gate import count_unresolved_required, evaluate_qa_conclusion
 
-        # 描述性命中的裸失败词（“违规样本”）不是残留必修：同句无残留指示时
-        # 不得计未闭环，干净 pass 不能被判 fail（#2429 回归）。
         text = ("复审通过，无 Critical/Required，PR #181 已自动合入 arch-weekly-11"
                 "（merge sha 16ca6a73c）；上轮 2 条 Required 均已闭环，"
                 "真跑 4 passed / 0 skipped，违规样本 2/2+2/2 会红。")

@@ -1,9 +1,3 @@
-"""S81b 用例（D57）：managed_repos 单列查询助手直接切 Repository
-（用户拍板：不加双路径开关，直接切）。
-
-覆盖：managed_repo_exists（Issue #671 自愈链路判据）与
-get_host_user_id（Issue #372 路径 B 降级链判据，17 调用点）。
-"""
 import pytest
 
 from src.kernel.session_manager import db, db_lock
@@ -54,7 +48,7 @@ def test_s81b_get_host_user_id():
     from src.domains.mgmt.user.db import get_host_user_id
     _insert("gitee:s81b:o2/r2", host_user_id=24)
     _insert("gitee:s81b:o3/r3", host_user_id=0)
-    assert get_host_user_id("gitee:s81b:o2/r2") == 24   # 路径 B
-    assert get_host_user_id("gitee:s81b:o3/r3") == 0    # 路径 A/未配置
-    assert get_host_user_id("gitee:s81b:o9/none") == 0  # 仓库不存在
+    assert get_host_user_id("gitee:s81b:o2/r2") == 24
+    assert get_host_user_id("gitee:s81b:o3/r3") == 0
+    assert get_host_user_id("gitee:s81b:o9/none") == 0
     assert get_host_user_id("") == 0

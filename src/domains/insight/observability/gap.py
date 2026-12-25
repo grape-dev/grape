@@ -1,26 +1,3 @@
-"""数据缺失（Data Gap）检测（P1-3）—— "**该报数却没报**"。
-
-为什么单独做：静默失效最危险 —— 一切看起来正常（没有指标、没有错误），只是**数据不再来了**。
-观测云把 Data Gap 单列为事件级别不是偶然。
-
-两类探测（规则 `kind='gap'`，由 `metric` 指定探测目标）：
-
-| `metric` | 判定 | 依据 |
-|---|---|---|
-| `gap_runtime` | 引擎/设备超过 `threshold` 秒没有心跳 | `runtime_credentials.last_seen_at` |
-| `gap_repo` | 近 `window_sec` 有任务活动的仓库，最近 `threshold` 秒**没有任何任务活动** | `agent_tasks` 的 created/started/completed |
-
-口径与取舍（避免变成噪音源）：
-
-1. **从未上报过**（`last_seen_at` 为空）→ 不算缺失（那是没装成/没用过，不是"停止上报"）
-2. 超过 `GAP_MAX_STALE_SEC`（7 天）没上报 → 视为**已退役凭证**，不再产生事件
-   （否则一条死凭证据会永久刷告警）；但 L2 的**静默名单仍会列出它们**（`silent_targets`），供运维清理
-3. `repo_silent` 种子规则**默认关闭**：低活跃仓库天然长期无任务，开启前先看该仓库的历史频率
-4. 事件与指标事件**同表同生命周期**（`obs_alert_events`，`source='gap'`）：`dim_key` 唯一
-   （`runtime:<id>` / `repo:<key>`），数据恢复即 `resolved`
-5. `first_fired_at` = **静默起点**（最后一次数据时间 + threshold），所以"已持续"就是静默时长；
-   `value` 记静默秒数（便于按严重度排序）
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -28,7 +5,6 @@ from typing import Any, Dict, List, Optional
 
 from src.kernel.config import log
 
-#: 超过这个时长没上报 → 视为已退役凭证，不再报缺失（仍出现在 L2 静默名单里）
 GAP_MAX_STALE_SEC = 7 * 24 * 3600
 
 
@@ -57,10 +33,8 @@ def _gap_rules() -> List[Dict[str, Any]]:
             if (r.get("kind") or "metric") == "gap" and int(r.get("enabled") or 0) == 1]
 
 
-# ---------------------------------------------------------------- 探测
 
 def probe_all(open_cache=None) -> Dict[str, int]:
-    """跑一轮数据缺失探测（由 30s 告警循环调用）。返回 {gap_fired, gap_resolved, gap_evaluated}。"""
     out = {"gap_fired": 0, "gap_resolved": 0, "gap_evaluated": 0}
     try:
         rules = _gap_rules()
@@ -89,7 +63,6 @@ def probe_all(open_cache=None) -> Dict[str, int]:
 
 
 def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
-    """设备/引擎静默：last_seen_at 落后超过 threshold 秒。"""
     from src.domains.insight.observability import alerts as al
     from src.domains.runtime import public as rt_public
     from src.kernel.owner_db import db_pair
@@ -99,8 +72,6 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
     fired = resolved = evaluated = 0
     rows: List[tuple] = []
     try:
-        # 基集归 runtime 域：任意拓扑原语（自有 DSN → runtime 库；单库 → 进程库）。
-        # 原实现在 insight 进程库直查 runtime_credentials，三库拓扑下必 1146。
         rows = rt_public.runtime_credentials_gap_rows_any()
     except Exception as e:
         log.warning(f"obs gap runtime list failed: {e}")
@@ -116,7 +87,6 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
             ls = _dt(last_seen)
             open_ev = al._open_event(c, int(rule["id"]), dim, open_cache)
             if ls is None:
-                # 从未上报过（没装成/没用过）→ 不算缺失
                 if al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
                     resolved += 1
                 continue
@@ -146,13 +116,12 @@ def _probe_runtimes(rule: Dict[str, Any], open_cache=None) -> tuple:
                   (int(rule["id"]),))
         for (dim_key,) in c.fetchall():
             if dim_key not in seen and al._resolve_open(c, int(rule["id"]), dim_key, now, open_cache):
-                resolved += 1        # 设备被删除/退役 → 相关事件收口
+                resolved += 1
         db.commit()
     return fired, resolved, evaluated
 
 
 def _probe_repos(rule: Dict[str, Any], open_cache=None) -> tuple:
-    """仓库静默（默认关闭）：近 window_sec 有活动，最近 threshold 秒完全没有任务活动。"""
     from src.domains.insight.observability import alerts as al
     from src.domains.runtime import public as rt_public
     from src.kernel.owner_db import db_pair
@@ -162,7 +131,6 @@ def _probe_repos(rule: Dict[str, Any], open_cache=None) -> tuple:
     now = _now()
     rows: List[tuple] = []
     try:
-        # 任务活动行归 runtime 域（同 _probe_runtimes 的口径）。
         rows = rt_public.agent_task_activity_rows_any()
     except Exception as e:
         log.warning(f"obs gap repo list failed: {e}")
@@ -214,22 +182,14 @@ def _probe_repos(rule: Dict[str, Any], open_cache=None) -> tuple:
     return fired, resolved, evaluated
 
 
-# ---------------------------------------------------------------- L2 静默名单
 
 def silent_targets(include_retired: bool = True) -> Dict[str, Any]:
-    """全局静默名单（管理台 T-A5 用）：不套 7 天退役窗口，全部列出（供运维清理死凭证）。
-
-    返回 {runtimes: [...], repos: [...], generated_at}；每项带 `beyond_retire_window`
-    标记（= 已超过 7 天，不会产生事件，但仍需人工处理）。
-    """
     from src.domains.runtime import public as rt_public
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     now = _now()
     runtimes: List[Dict[str, Any]] = []
     try:
-        # 基集归 runtime 域（与探测同一口径）：原实现在 insight 进程库直查
-        # runtime_credentials，三库拓扑下 1146 → L2 静默名单恒为空。
         for (rid, name, device, scope, owner, org_id, last_seen, status,
              repo_key) in rt_public.runtime_credentials_silent_rows_any():
             ls = _dt(last_seen)

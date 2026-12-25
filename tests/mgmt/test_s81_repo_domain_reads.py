@@ -1,9 +1,3 @@
-"""S81 用例（D56，先测后改）：仓库域查询族接 ManagedRepoRepository
-（GRAPE_PERSISTENCE_ORM 灰度，flag off=存量 raw SQL 语义）。
-
-收口点：get_webhook_secret_by_repo_key_any（W3 通用面 + S77 repair-host
-provider 反查的底层）。
-"""
 import pytest
 
 from src.kernel.session_manager import db, db_lock
@@ -12,7 +6,6 @@ from src.domains.runtime.vcs.platform_card import invalidate_platform_card_cache
 
 @pytest.fixture(autouse=True)
 def _gitee_card_and_columns():
-    """生产同款 onboarding：注册卡 → S64 补列（ORM 模型含派生列）。"""
     import json as _json
     from src.api.db_setup import _ensure_platform_storage_columns
     with db_lock:
@@ -48,7 +41,6 @@ def _insert(repo_key, secret):
 
 
 def test_s81_webhook_secret_any_flag_on_orm():
-    """flag on：走 Repository（同库同值——行为等价锁）。"""
     import os
     _insert("gitee:s81:o/r", "sec-1")
     from src.domains.mgmt.user.db import get_webhook_secret_by_repo_key_any
@@ -60,7 +52,6 @@ def test_s81_webhook_secret_any_flag_on_orm():
 
 
 def test_s81_webhook_secret_any_flag_off_parity():
-    """flag off：存量 raw SQL 路径语义不变（回归锁）。"""
     _insert("gitcode:s81:o2/r2", "sec-2")
     from src.domains.mgmt.user.db import get_webhook_secret_by_repo_key_any
     assert get_webhook_secret_by_repo_key_any("s81:o2/r2") == "sec-2"

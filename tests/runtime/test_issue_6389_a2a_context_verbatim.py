@@ -1,8 +1,3 @@
-"""Issue #6389：a2a handoff 的 payload.context 原样透传。
-
-正文里的 40-hex 串可能是评论 id，不是提交 sha。派发组装不得把它改写为被审 PR
-head sha；交付 head 只进独立字段 ``delivery_sha``，事件回读与入参逐字一致。
-"""
 from __future__ import annotations
 
 import json
@@ -81,7 +76,6 @@ def test_head_sha_and_comment_id_are_not_cross_rewritten(monkeypatch):
 
 
 def test_verdict_guard_head_reads_delivery_sha_not_stale_context(monkeypatch):
-    """context 原样保留后，下游门禁必须读权威 delivery_sha 而非正文旧 head。"""
     import src.domains.runtime.engine.repogit as repogit
     from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
     from src.domains.runtime.engine.qa_verdict_dispatch_guard import _event_head_sha

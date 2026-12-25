@@ -1,10 +1,3 @@
-"""Issue #1982：探活三态化与 fd 类 spawn_failed 不触发引擎摘除。
-
-Issue #1982 复审补充：spawn_failed 独立计数（probe_spawn_fail_count）——
-偶发资源紧张不摘除，但连续达到阈值（默认 50）后降级 healthy=0 并在
-probe_error 附修复指引；ok 清零恢复，fail/model_unreachable 断链清零；
-last_probe 重放幂等（不重复计数）。
-"""
 import errno
 import os
 import sys
@@ -14,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from probe_state_support import (  # noqa: E402  共用 #490/#1982/#2791 探活脚手架
+from probe_state_support import (
     STATE_COLUMNS_WITH_SPAWN,
     FakeRequest as _FakeRequest,
     cleanup as _cleanup,
@@ -26,12 +19,10 @@ from probe_state_support import (  # noqa: E402  共用 #490/#1982/#2791 探活�
 
 
 def _state(name, cid):
-    """#1982 观测面比 #2791 多一列 probe_spawn_fail_count。"""
     return _shared_state(name, cid, STATE_COLUMNS_WITH_SPAWN)
 
 
 def _spawn_failed_obs(name, i):
-    """一次独立的 spawn_failed 观测（last_probe 各不相同，不触发重放去重）。"""
     return {name: {"status": "spawn_failed", "latency": 0.1,
                    "last_probe": f"2026-11-12T00:{i // 60:02d}:{i % 60:02d}+00:00",
                    "error": "OSError: [Errno 24] Too many open files"}}
@@ -53,7 +44,6 @@ def test_spawn_failed_not_counted_as_consecutive_failure():
 
 
 def test_spawn_failed_below_threshold_keeps_healthy():
-    """49 次（阈值-1）连续 spawn_failed：独立计数累加，healthy 仍为 1。"""
     from src.domains.runtime.routes.runtime import _PROBE_SPAWN_FAIL_TRIP
     cid = _insert_credential()
     name = f"engine-1982-{uuid.uuid4().hex[:8]}"
@@ -72,7 +62,6 @@ def test_spawn_failed_below_threshold_keeps_healthy():
 
 
 def test_spawn_failed_trip_degrades_and_appends_fix_hint():
-    """第 50 次（达到阈值）：healthy=0 且 probe_error 附修复指引。"""
     from src.domains.runtime.routes.runtime import _PROBE_SPAWN_FAIL_TRIP
     cid = _insert_credential()
     name = f"engine-1982-{uuid.uuid4().hex[:8]}"
@@ -91,7 +80,6 @@ def test_spawn_failed_trip_degrades_and_appends_fix_hint():
 
 
 def test_ok_resets_spawn_fail_count_and_restores_healthy():
-    """阈值触发降级后一次 ok：计数清零、healthy 恢复 1。"""
     from src.domains.runtime.routes.runtime import _PROBE_SPAWN_FAIL_TRIP
     cid = _insert_credential()
     name = f"engine-1982-{uuid.uuid4().hex[:8]}"
@@ -113,7 +101,6 @@ def test_ok_resets_spawn_fail_count_and_restores_healthy():
 
 
 def test_fail_breaks_spawn_failed_streak():
-    """fail/model_unreachable 说明进程已成功 spawn → 独立计数断链清零。"""
     cid = _insert_credential()
     name = f"engine-1982-{uuid.uuid4().hex[:8]}"
     try:
@@ -133,7 +120,6 @@ def test_fail_breaks_spawn_failed_streak():
 
 
 def test_spawn_failed_replay_is_idempotent():
-    """相同 last_probe 重放：只刷新 probe_* 字段，独立计数不虚增。"""
     cid = _insert_credential()
     name = f"engine-1982-{uuid.uuid4().hex[:8]}"
     try:

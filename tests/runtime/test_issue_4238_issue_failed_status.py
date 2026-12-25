@@ -1,14 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4238：需求失败态（failed）与重派恢复回归。
-
-覆盖：
-1. 状态单源：failed 纳入 RESUMABLE_ISSUE_STATUSES，可恢复/可取消。
-2. 无其它在跑节点 → issue.status=processing 迁移为 failed。
-3. 仍有其它在跑节点 → issue.status 保持 processing（多节点中途失败口径）。
-4. completed / cancelled 不被失败回写覆盖。
-5. 失败事件重派成功 → failed 恢复为 processing，其它状态幂等不动。
-6. update_event_complete(failed) 全链路回写需求失败态。
-"""
 import os
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -145,11 +134,9 @@ class TestFailedStatus:
         assert _issue_status() == "failed"
         assert resume_issue_from_failed(_REPO, f"#{_NUM}") is True
         assert _issue_status() == "processing"
-        # 幂等：已是 processing 不再命中
         assert resume_issue_from_failed(_REPO, f"#{_NUM}") is False
 
     def test_redispatch_success_restores_processing(self):
-        """重派成功回执触发 failed -> processing（Issue #4238 验收项）。"""
         from src.domains.runtime.routes.events import _redispatch_success
         _mk_issue("failed")
         seq = _mk_event("failed")
@@ -168,7 +155,6 @@ class TestFailedStatus:
         assert _issue_status() == "failed"
 
     def test_statuses_failed_allowed_in_repo_list(self):
-        """看板失败列下发 statuses=failed 不得 400/静默丢过滤（QA X1）。"""
         from src.domains.runtime.routes.issues import list_repo_issues
         _mk_issue("failed")
         _mk_issue_row(8, "processing")
@@ -182,7 +168,6 @@ class TestFailedStatus:
         assert "8" not in nums, nums
 
     def test_statuses_failed_allowed_in_mine(self):
-        """mine 视图 statuses=failed 必须参与服务端过滤，不得静默丢弃（QA X1）。"""
         from src.domains.runtime.routes.issues import my_issues
         _mk_issue("failed")
         _mk_issue_row(8, "processing")
@@ -195,7 +180,6 @@ class TestFailedStatus:
         assert "8" not in nums, nums
 
     def test_resume_endpoint_accepts_failed(self):
-        """failed 走 POST /issues/{id}/resume → processing（QA X2）。"""
         import asyncio
         from unittest.mock import patch
         from src.api import a2a_dispatch as a2ad
@@ -213,14 +197,12 @@ class TestFailedStatus:
         assert _issue_status() == "processing"
 
     def test_stage_sync_does_not_overwrite_failed(self):
-        """set_issue_stage/issue_status_sync 不得把 failed 改回 processing（QA X3）。"""
         from src.api.session_store import set_issue_stage
         _mk_issue("failed")
         set_issue_stage(_REPO, f"#{_NUM}", "coding", "coding")
         assert _issue_status() == "failed"
 
     def test_late_event_does_not_revive_failed(self):
-        """ensure_issue_task 复用分支不得把 failed 重新武装为 active（QA X4）。"""
         from src.domains.runtime.issues_center import ensure_issue_task
         _mk_issue("failed")
         ensure_issue_task(_REPO, _NUM, title="late comment", assignee="tester",
@@ -228,7 +210,6 @@ class TestFailedStatus:
         assert _issue_status() == "failed"
 
     def test_patrol_issue_terminal_includes_failed(self):
-        """巡检终态判定须识别 failed，禁止自动补偿再派发（QA X5）。"""
         from src.api.patrol import issue_terminal
         from src.api.pipeline_constants import TERMINAL_TASK_STATUSES
         assert "failed" in TERMINAL_TASK_STATUSES
@@ -236,7 +217,6 @@ class TestFailedStatus:
         assert issue_terminal(_REPO, f"#{_NUM}") == "failed"
 
     def test_status_flows_and_pending_review_sources_include_failed(self):
-        """流转表与审核点来源口径补齐 failed（QA X6/X7）。"""
         from src.domains.runtime.issues_center import (
             _PENDING_REVIEW_SOURCE_STATUSES, _TASK_STATUS_FLOWS)
         assert "failed" in _TASK_STATUS_FLOWS
@@ -246,7 +226,6 @@ class TestFailedStatus:
         assert "completed" not in _TASK_STATUS_FLOWS["failed"]
         assert "failed" in _PENDING_REVIEW_SOURCE_STATUSES
     def test_recover_orphan_event_terminal_backfills_issue_failed(self):
-        """孤儿/超时 sweeper 判死（Issue #4238 原始复现路径）→ issue 落 failed（QA B1）。"""
         from src.domains.runtime.engine.service import _recover_orphan_event_terminal
         _mk_issue("processing")
         seq = _mk_event("running")
@@ -259,7 +238,6 @@ class TestFailedStatus:
         assert _issue_status() == "failed"
 
     def test_recover_orphan_event_terminal_keeps_processing_with_other_node(self):
-        """仍有其它在跑节点 → 孤儿判死不回写 failed（多节点中途失败口径）。"""
         from src.domains.runtime.engine.service import _recover_orphan_event_terminal
         _mk_issue("processing")
         seq = _mk_event("running")
@@ -273,7 +251,6 @@ class TestFailedStatus:
         assert _issue_status() == "processing"
 
     def test_cascade_event_terminal_backfills_issue_failed(self):
-        """update_task_status / converge 走的级联判死 → issue 落 failed（QA B1）。"""
         from src.domains.runtime.engine.service import _cascade_event_terminal
         _mk_issue("processing")
         seq = _mk_event("running")
@@ -285,7 +262,6 @@ class TestFailedStatus:
         assert _issue_status() == "failed"
 
     def test_cascade_event_terminal_not_write_failed_on_cancelled(self):
-        """任务 cancelled 级联 → 不把 issue 置 failed。"""
         from src.domains.runtime.engine.service import _cascade_event_terminal
         _mk_issue("processing")
         seq = _mk_event("running")
@@ -297,7 +273,6 @@ class TestFailedStatus:
         assert _issue_status() == "processing"
 
     def test_converge_event_to_task_backfills_issue_failed(self):
-        """补偿收敛入口 converge_event_to_task → issue 落 failed（QA B1 调用方）。"""
         from src.domains.runtime.engine.service import converge_event_to_task
         _mk_issue("processing")
         seq = _mk_event("running")
@@ -307,10 +282,8 @@ class TestFailedStatus:
         assert _issue_status() == "failed"
 
     def test_terminal_disposition_close_excludes_failed(self):
-        """terminal_disposition.close_issue 不得把 failed 旁路成 completed（QA X8）。"""
         from src.api.terminal_disposition import _CLOSABLE_ISSUE_STATUSES, close_issue
         assert "failed" not in _CLOSABLE_ISSUE_STATUSES
         _mk_issue("failed")
         close_issue(_REPO, _NUM)
-        # failed 不在可关闭集合 → 状态不被改为 completed
         assert _issue_status() == "failed"

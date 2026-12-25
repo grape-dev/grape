@@ -1,26 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""mock ACP 引擎（C05/A1 终极验收被测体，P0b）。
-
-用途: 「descriptor + 1 JSON 零改动接入」的第四个 ACP 引擎——不依赖厂商凭据、
-CI 可复跑。协议与生产侧 `_ACPSimpleClient` / `hermes_acp.py` 实测口径同构:
-
-  stdin/stdout NDJSON JSON-RPC:
-  - initialize            → result{protocolVersion:1, agentInfo}
-  - session/new           → result{sessionId}
-  - session/prompt        → 3 × notification session/update(agent_message_chunk)
-                          → result{stopReason:"end_turn"}
-  - session/cancel        → result{}（会话标记取消，后续 prompt 立即 end_turn）
-  - session/notification  忽略
-
-CLI:
-  --version   探活口径（descriptor probe.command），打印 "mock-acp <ver>" 退出 0
-  --chaos     I2 失败注入钩子: 在首条 chunk 前注入一行非法 NDJSON，进程不崩、
-              PromptResponse 照常返回（客户端侧不崩由 acp_client.parse 守卫测试覆盖）
-
-事件文本固定 3 段（"mock-acp chunk 1/3" 等），供 C05-A4 断言「结果文本确为 mock
-内容、未静默 fallback 到 opencode」。
-"""
 import json
 import sys
 import uuid
@@ -47,7 +25,6 @@ def _handle(line: str, chaos: bool, chaos_sent: list) -> None:
     try:
         msg = json.loads(line)
     except json.JSONDecodeError:
-        # 请求行本身非法: 不崩、不回应（无 id），静默跳过（I2 服务侧口径）
         return
     if not isinstance(msg, dict):
         return
@@ -69,7 +46,6 @@ def _handle(line: str, chaos: bool, chaos_sent: list) -> None:
             return
         for i, text in enumerate(_CHUNKS):
             if chaos and not chaos_sent:
-                # I2 失败注入: 一行非法 NDJSON（非 JSON 文本）
                 sys.stdout.write("{{{ NOT-JSON chaos line for I2\n")
                 sys.stdout.flush()
                 chaos_sent.append(True)
@@ -85,10 +61,9 @@ def _handle(line: str, chaos: bool, chaos_sent: list) -> None:
             _cancelled.add(sid)
         _reply(req_id, {})
     elif method:
-        pass  # 未知 method 的 notification（无 id）忽略；带 id 的回 -32601
+        pass
         if req_id is not None:
             _error(req_id, -32601, f"method not found: {method}")
-    # 无 method 的纯 response（对端回包）忽略
 
 
 def main() -> int:

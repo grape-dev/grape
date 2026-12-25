@@ -1,11 +1,3 @@
-"""Issue #5221：场景自定义环境变量仓库绑定契约。
-
-bind_repo 归一化 / 校验 / 伴生名：
-1. normalize_bind_repo 只接受 owner/repo 两段（大小写不敏感、容忍首尾斜杠）；
-2. bind_repo_error 校验非法输入并返回错误描述；
-3. companion_repo_name 生成 `<NAME>_REPO` 伴生变量名；
-4. normalize_custom_field 透传 bind_repo 字段。
-"""
 from __future__ import annotations
 
 import pytest

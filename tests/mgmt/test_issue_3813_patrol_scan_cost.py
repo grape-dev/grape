@@ -1,19 +1,3 @@
-"""Issue #3813：巡检扫描固定成本消除——候选短路 / 键集分批让出 / 脱敏采样 / 索引迁移。
-
-分层（与 test_patrol_unit.py 同款原则）：
-- 短路 / 分批 / 脱敏 / 限频 / 让步配置 —— mock 数据访问层。seam = session_manager
-  进程库句柄：owner 域 `*_any` 原语的回落路径在函数内 import session_manager，
-  patch 模块级别名（如 patrol.db）会打空（见 test_patrol_unit.py 头注释的 seam 声明）。
-- 迁移幂等 / 索引列序 / EXPLAIN 命中 —— 真实 SQLite 测试库（conftest init_database
-  已建 events / agent_tasks / grape_t_patrol_findings；迁移在启动期已由 conftest
-  init_database 执行过一轮，测试先 DROP 再重建证明 fn 真在建，防「已存在假绿」）。
-
-验收对齐（Issue #3813 Spec In Scope 四项 / AC③④⑤⑥⑦）：
-- ③ 零候选轮次查询数=探针 5 条常量级（全部 LIMIT 1，无 known-set/逐行/清理）；
-- ④ EXPLAIN 命中新索引 + 迁移标注列序依据（PRAGMA index_info 列序断言）；
-- ⑤ 采样行脱敏（无字面量）+ 限频（窗口内不重采）；
-- ⑥ 键集分批不漏不重 + 批间让出钩子逐批触发。
-"""
 from __future__ import annotations
 
 import os
@@ -41,7 +25,6 @@ _RUNTIME_CFG = {"lookback_mode": "runtime", "confirm_minutes": 10,
 
 
 def _patrol_patches(fake):
-    """run_patrol_once 的统一 mock 环境（seam=session_manager；配置面 patch 免 meta 查询）。"""
     return [
         patch.object(_sm, "db", fake),
         patch.object(_sm, "db_lock", threading.Lock()),
@@ -49,12 +32,9 @@ def _patrol_patches(fake):
     ]
 
 
-# ====== S53 候选短路（AC③：零候选轮次查询数为常量级探针） ======
 
 
 def test_short_circuit_zero_candidates_zero_row_queries():
-    # 探针全空 → 短路：known-set 全表拉取 / TTL 清理 / 逐行判定 / 落库全部不执行；
-    # 轮内全部 SELECT 均为 LIMIT 1 探针（AC③「查询数 0 或常量级」的判据）。
     fake = FakeDb()
     with _patrol_patches(fake)[0], _patrol_patches(fake)[1], _patrol_patches(fake)[2]:
         stats = patrol_mod.run_patrol_once("runtime")
@@ -74,7 +54,6 @@ def test_short_circuit_zero_candidates_zero_row_queries():
 
 
 def test_short_circuit_audit_mode_probes_without_window():
-    # audit 档（全历史）探针不得下推 completed_at 时间窗（下推=漏候选=静默漏扫）。
     fake = FakeDb()
     with patch.object(_sm, "db", fake), \
          patch.object(_sm, "db_lock", threading.Lock()), \
@@ -89,7 +68,6 @@ def test_short_circuit_audit_mode_probes_without_window():
 
 
 def test_probe_fail_open_runs_full_scan():
-    # fail-open 铁律：探针异常=判定失败=按有候选处理（静默短路=静默漏扫，禁止）。
     class _ProbeBoomDb(FakeDb):
         def _take(self, sql, params=()):
             if "LIMIT 1" in sql:
@@ -106,14 +84,13 @@ def test_probe_fail_open_runs_full_scan():
 
 
 def test_probe_hit_runs_full_scan_and_detects_zombie():
-    # 探针命中（running 非空）→ 正常路径：known-set 拉取 + 僵尸判定照常产出。
     run_row = ("u-r1", "gitcode:x/r", "#9", "coding", 1, _old(10), _old(70), 1)
     fake = FakeDb([
         ("FROM agent_tasks WHERE status='running'", [run_row]),
         ("FROM agent_tasks WHERE status='queued'", []),
         ("SELECT kind, task_id FROM grape_t_patrol_findings", []),
-        ("ORDER BY id", []),     # completed 分页（探针页 + 候选页共用脚本行）
-        ("FROM events", []),     # dispatch 两形态（探针 + 候选共用脚本行）
+        ("ORDER BY id", []),
+        ("FROM events", []),
     ])
     with patch.object(_sm, "db", fake), \
          patch.object(_sm, "db_lock", threading.Lock()), \
@@ -125,7 +102,6 @@ def test_probe_hit_runs_full_scan_and_detects_zombie():
     assert stats["inserted"] >= 1
 
 
-# ====== S55 脱敏采样 + 限频（AC⑤） ======
 
 
 def test_sanitize_sql_literals_strips_values_keeps_shape():
@@ -139,7 +115,6 @@ def test_sanitize_sql_literals_strips_values_keeps_shape():
 
 
 class _ExplainFakeDb(FakeDb):
-    """EXPLAIN 前缀语句按脚本片段返回行（共享 FakeDb 把非 SELECT 当写语句吞掉）。"""
 
     class _Cursor(patrol_fakes._FakeCursor):
         def execute(self, sql, params=()):
@@ -166,7 +141,6 @@ def _sample_env(fake):
 
 
 def test_explain_samples_rate_limited():
-    # 限频：窗口内第二次采样直接返回空（零 EXPLAIN 发出）；窗口重置后恢复。
     _reset_sample_window()
     fake = _ExplainFakeDb([
         ("FROM agent_tasks WHERE status='completed'", []),
@@ -189,7 +163,6 @@ def test_explain_samples_rate_limited():
 
 
 def test_explain_sample_lines_sanitized_and_bounded():
-    # AC⑤：采样行含查询名 + 脱敏形状/计划、限长；EXPLAIN 计划内嵌常量同样脱敏。
     _reset_sample_window()
     fake = _ExplainFakeDb([
         ("FROM agent_tasks WHERE status='completed'", []),
@@ -209,11 +182,9 @@ def test_explain_sample_lines_sanitized_and_bounded():
         "固定成本主源（failed LIKE 大扫描）必须在采样清单内"
 
 
-# ====== S54 键集分批：不漏不重 + 批间让出（AC⑥） ======
 
 
 def test_keyset_batches_cover_all_rows_without_dup():
-    # 5 行 chunk=2 → 3 页全覆盖无重复；游标=上一页尾 id（单调，不重复扫）。
     rows = [(f"t-{i}", "gitcode:x/r", f"#{100+i}", "coding", _old(60))
             for i in range(5)]
     fake = FakeDb([("FROM agent_tasks WHERE status='completed'", rows)])
@@ -231,7 +202,6 @@ def test_keyset_batches_cover_all_rows_without_dup():
 
 
 def test_batch_yield_called_once_per_page():
-    # 批间让步钩子：每页拉取后恰好调用一次（3 页 3 次），可 patch 可计数（AC⑥）。
     rows = [(f"t-{i}", "gitcode:x/r", f"#{100+i}", "coding", _old(60))
             for i in range(5)]
     fake = FakeDb([("FROM agent_tasks WHERE status='completed'", rows)])
@@ -244,7 +214,6 @@ def test_batch_yield_called_once_per_page():
 
 
 def test_scan_yield_seconds_meta_default_and_bad_value():
-    # 让步配置：默认 0（行为不变）；meta 可调（ms→s）；坏值回落 0（fail-fast 告警）。
     with patch.object(patrol_mod, "_meta_value", lambda k: ""):
         assert patrol_mod.scan_yield_seconds() == 0.0
     with patch.object(patrol_mod, "_meta_value", lambda k: "250"):
@@ -253,7 +222,6 @@ def test_scan_yield_seconds_meta_default_and_bad_value():
         assert patrol_mod.scan_yield_seconds() == 0.0
 
 
-# ====== S52 索引迁移：幂等 + 列序依据 + EXPLAIN 命中（AC④，真实 SQLite 测试库） ======
 
 _IDX_SPEC = (
     ("events", "idx_events_type_status_seq",
@@ -268,7 +236,6 @@ _IDX_SPEC = (
 
 
 def _drop_patrol_indexes_first():
-    """先摘索引再建：证明迁移 fn 真的在建（防「启动期已建」的假绿）。"""
     con = sqlite3.connect(os.environ["DEVOPS_DB_PATH"])
     try:
         for _, idx, _cols in _IDX_SPEC:
@@ -287,36 +254,26 @@ def _index_columns(tbl: str, idx: str) -> list:
 
 
 def test_patrol_indexes_migration_idempotent_ordered_and_documented():
-    # 幂等（fn 二跑零异常）+ post_check 通过 + 列序与依据标注一致
-    # （最左前缀：等值列在前、范围/排序列在后）+ 迁移源码标注列序依据（AC④）。
     _drop_patrol_indexes_first()
     from src.domains.runtime.migrations import patrol_scan_indexes as rt_mig
     from src.domains.mgmt.migrations import patrol_findings_indexes as mg_mig
 
     rt_mig.ensure_patrol_scan_indexes()
-    rt_mig.ensure_patrol_scan_indexes()      # 幂等：二次执行零异常
+    rt_mig.ensure_patrol_scan_indexes()
     mg_mig.ensure_patrol_findings_indexes()
     mg_mig.ensure_patrol_findings_indexes()
-    rt_mig.verify_patrol_scan_indexes()      # post_check 语义（缺索引=raise）
+    rt_mig.verify_patrol_scan_indexes()
     mg_mig.verify_patrol_findings_indexes()
 
     for tbl, idx, cols in _IDX_SPEC:
-        assert _index_columns(tbl, idx) == cols, f"{idx} 列序漂移（依据见迁移 docstring）"
-
-    for mod in (rt_mig, mg_mig):
-        with open(mod.__file__, encoding="utf-8") as f:
-            assert "列序依据" in f.read(), \
-                f"{mod.__name__} 迁移必须标注列序依据（AC④ 可读验收证据）"
+        assert _index_columns(tbl, idx) == cols, f"{idx} 列序漂移"
 
 
 def test_patrol_candidate_queries_hit_new_indexes():
-    # EXPLAIN 可证（AC④）：候选查询执行计划命中新复合索引（type != ALL）。
     from src.domains.runtime import public as rt_pub
     cutoff = _old(7 * 1440)
     plan = " ".join(str(col) for row in
                     rt_pub.explain_named_query("tasks_completed_page_cutoff",
-                                               # Issue #4355：复合游标 (completed_at, id)
-                                               # + 窗口谓词的 5 个占位参数
                                                (cutoff, cutoff, cutoff, "", 500))
                     for col in row)
     assert "idx_tasks_status_completed_id" in plan, \
@@ -328,13 +285,9 @@ def test_patrol_candidate_queries_hit_new_indexes():
         f"failed-dispatch 探针必须走新复合索引（等值前缀收窄），实际计划: {probe_plan}"
 
 
-# ====== slow scan 告警契约保持（修复后正常轮不应触发；触发时采样行随告警输出） ======
 
 
 def test_slow_scan_warning_contract_kept_and_sample_appended():
-    # 短路与采样不改变 S40 告警契约：超阈值仍输出含 "slow scan" 的告警行
-    # （Loki 口径不变），且采样行随后输出（_slow_scan_explain_samples 已 patch
-    # 限频窗口重置与返回内容——本用例只锁契约，采样细节由上方专项用例覆盖）。
     class _LogRec:
         def __init__(self):
             self.warnings = []

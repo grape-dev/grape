@@ -1,13 +1,3 @@
-"""Issue #1089 Slice D：agent-description.json agent.plugins（挂点③）测试。
-
-Spec：agent-description.json 新增 agent.plugins 默认插件（Agent 类型种子默认安装）；
-Runtime 注册响应按引擎角色标签下发 desired_plugins（种子默认安装的协商回路）。
-
-测试 seam（公开接口）：
-- resolver.get_agent_plugins：Agent 类型默认插件读取（configs/agent-description.json）
-- configs/agent-description.json：全部 agent 声明 plugins 字段（schema 扩展落地）
-- POST /api/runtime/register：响应 per-runtime desired_plugins（按角色标签并集）
-"""
 import hashlib
 import secrets
 
@@ -64,13 +54,11 @@ class TestAgentDescriptionPlugins:
         assert get_agent_plugins("ghost") == []
 
     def test_get_agent_plugins_real_config_is_list(self):
-        # 真实配置读取（schema 扩展后每个 agent 都有 plugins）
         for at in ("vod", "issue", "coding", "qa", "sre"):
             assert isinstance(get_agent_plugins(at), list)
 
 
 class TestAgentDefaultsApi:
-    """挂点③前端选择器数据源：GET /api/plugins/agent-defaults（QA Spec-a3）。"""
 
     @pytest.fixture
     def client(self):
@@ -115,8 +103,6 @@ class TestRegisterDesiredPlugins:
                      "vod": {"name": "VOD", "plugins": []}})
         token = _make_token("test_1089_dp")
         headers = {"Authorization": f"Bearer {token}"}
-        # 无显式角色标签 → 默认 'all' 能力 → 不注入种子默认（种子期望仅由
-        # 显式角色标签/控制台远程安装收敛，避免 device 级 installed 难以装齐全类型并集）
         r = client.post("/api/runtime/register", headers=headers, json={
             "device_name": "d1089", "cli_version": "1.0",
             "runtimes": [{"name": "plug-eng-all", "version": "v1", "healthy": True}]})
@@ -124,7 +110,6 @@ class TestRegisterDesiredPlugins:
         entry = r.json()["runtimes"][0]
         assert entry["desired_plugins"] == []
 
-        # 显式角色标签 → 对应 agent 默认插件并集去重排序
         r2 = client.post("/api/runtime/register", headers=headers, json={
             "device_name": "d1089", "cli_version": "1.0",
             "runtimes": [{"name": "plug-eng-coding", "version": "v1", "healthy": True,
@@ -132,7 +117,6 @@ class TestRegisterDesiredPlugins:
         entry2 = r2.json()["runtimes"][0]
         assert entry2["desired_plugins"] == ["git-pr"]
 
-        # 多显式标签 → 并集去重
         r3 = client.post("/api/runtime/register", headers=headers, json={
             "device_name": "d1089", "cli_version": "1.0",
             "runtimes": [{"name": "plug-eng-multi", "version": "v1", "healthy": True,

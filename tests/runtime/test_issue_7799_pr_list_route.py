@@ -1,10 +1,3 @@
-"""Issue #7799: route-level summary list paging, filters, versions and guards.
-
-Covers the list route contract end to end against a real SQLite schema:
-page-merged ordering vs legacy scan, q/statuses filtering, version diagnosis
-equivalence, read-your-writes via dirty triggers, fallback on summary failure,
-single-flight dedupe for concurrent page windows, and no full event payload scan.
-"""
 import contextlib
 import json
 import sqlite3

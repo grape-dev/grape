@@ -27,7 +27,6 @@ def is_card_channel(channel_type="") -> bool:
 
 
 def binding_guide_steps(channel_type="", group: bool = False) -> list[str]:
-    """绑定引导的组成句（对象/入口/两步/示例/群提示），未绑定引导与 /help 共用同一份。"""
     label = channel_label(channel_type)
     card = is_card_channel(channel_type)
     steps = [
@@ -46,7 +45,6 @@ def binding_guide_steps(channel_type="", group: bool = False) -> list[str]:
 
 
 def binding_guide_text(channel_type="", group: bool = False) -> str:
-    """未绑定用户的完整绑定引导；纯文本渠道按多行渲染，卡片渠道保留按钮入口。"""
     lines = [
         "我还没认出你是谁。绑定后我才能用 grape 账号的身份替你干活。",
         *binding_guide_steps(channel_type, group),
@@ -67,16 +65,10 @@ _BIND_FAILURE_NEXT = {
     "no_platform_user": "回复 /绑定 重新发起，或回复 /help 查看帮助。",
     "db_error": "回复 /绑定 重新发起，或回复 /help 查看帮助。",
 }
-# Issue #6574：连续绑定失败达到阈值时追加 /help 兜底提示。
-# <undecided: 需要用户重试行为分析确定「追加兜底提示」的最佳触发次数>
-# 暂作临时工作值 2（env GRAPE_BIND_FAIL_HINT_THRESHOLD 可覆盖）；
-# 定案所需证据：用户重试行为统计 + 兜底提示有效性测量；
-# 定案后本注释移除 <undecided> 占位，见 docs/issue-6574/pending-values.md。
 BIND_FAIL_HINT_THRESHOLD = int(os.environ.get("GRAPE_BIND_FAIL_HINT_THRESHOLD", "2") or "2")
 
 
 def bind_failure_text(channel_type: str, reason: str, fail_count: int = 1) -> str:
-    """按失败原因回显绑定失败；连续失败达到阈值时追加 /help 兜底。"""
     label = channel_label(channel_type)
     detail = _BIND_FAILURE_DETAIL.get(reason, _BIND_FAILURE_DETAIL["db_error"])
     next_step = _BIND_FAILURE_NEXT.get(reason, _BIND_FAILURE_NEXT["db_error"])
@@ -88,7 +80,6 @@ def bind_failure_text(channel_type: str, reason: str, fail_count: int = 1) -> st
 
 
 def binding_hint_text(channel_type="") -> str:
-    """命令被未绑定用户触发时的一句话绑定提示。"""
     label = channel_label(channel_type)
     entry = "点「绑定我」或回复 /绑定" if is_card_channel(channel_type) else "回复 /绑定"
     return (f"你的{label}账号还没绑定 grape 账号：{entry}，再回复「确认绑定」，"
@@ -115,7 +106,6 @@ class Replier:
     async def reply(self, out: OutboundMessage) -> SendResult:
         caps = self.caps()
         if out.text and not (caps & Capability.RICH_CARD):
-            # 渠道无富卡能力 → 降级纯文本（markdown 符号由适配器剥离）
             out = OutboundMessage(
                 chat_id=out.chat_id, text=_strip_markdown(out.text),
                 message_type=out.message_type, thread_root=out.thread_root,

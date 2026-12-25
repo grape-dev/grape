@@ -1,4 +1,3 @@
-"""Issue #7595：Windows/MSYS 环境兼容（临时目录/解释器/jq-free JSON 配方）。"""
 import json
 import os
 import pathlib
@@ -31,7 +30,6 @@ GUARD_ENV = SCRIPTS / "_guard_env.sh"
 
 
 def test_guard_scripts_source_shared_env_and_have_no_hardcoded_home():
-    """AC「脚本无写死 home 路径」：发现链只在共享库，两份脚本都 source 它。"""
     lib = GUARD_ENV.read_text(encoding="utf-8")
     assert "GRAPE_GUARD_PY" in lib
     assert "VIRTUAL_ENV/Scripts/python.exe" in lib
@@ -49,7 +47,6 @@ def test_guard_scripts_source_shared_env_and_have_no_hardcoded_home():
 
 
 def test_pre_commit_guard_sources_shared_env_from_relative_subdir(tmp_path):
-    """从子目录以相对路径调用时，共享库仍按脚本自身目录解析（Issue #7595）。"""
     import shutil
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
@@ -151,7 +148,6 @@ def test_pick_py_chain_grape_py_virtualenv_and_windows_py(tmp_path):
 
 
 def test_guard_temp_dir_stays_posix_under_msys(tmp_path):
-    """MSYS 下临时目录只交给 shell：必须转回 POSIX，原生 ``C:\\`` 只用于解释器参数。"""
     text = GUARD_ENV.read_text(encoding="utf-8")
     fns = (_extract_function(text, "_shell_path") + "\n"
            + _extract_function(text, "_py_path"))
@@ -175,7 +171,6 @@ printf '%s|%s' "$(_shell_path C:/tmp)" "$(_py_path /c/tmp)"
 
 
 def test_install_worker_temp_dir_stays_posix_under_msys(tmp_path):
-    """install-worker.sh 的临时目录只交给 shell：MSYS 下必须 cygpath -u 转回 POSIX。"""
     text = (SCRIPTS / "install-worker.sh").read_text(encoding="utf-8")
     fn = _extract_function(text, "_shell_path")
     block = text.split("# Issue #7595")[-1].split("TMP_BASE=")[0]

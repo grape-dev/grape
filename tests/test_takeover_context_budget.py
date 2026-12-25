@@ -1,10 +1,3 @@
-"""接管上下文预算：A2A 交办结构化、prompt 全文+护栏、日志头尾保留。
-
-对应 2026-11-10 决策：
-- prompt 全文，超 32k 字符走「头 16k + 标记 + 尾 16k」（旧实现只取尾 4000，A2A 段会被截掉）
-- 日志改成「字符预算 32k + 头 8k / 尾 24k + 条数 ≤400」，中间写省略标记
-- A2A 交办（payload.context / carried_context）单独结构化带上，不依赖 prompt 里的那段
-"""
 import json
 from datetime import datetime, timezone
 
@@ -16,13 +9,6 @@ from src.kernel.session_manager import db, db_lock
 
 @pytest.fixture(autouse=True)
 def _bind_db():
-    """每次用例前重新绑定「被测代码实际使用的」连接。
-
-    全树收集（pytest -k / 全量）时，其它测试模块会在导入期改 DEVOPS_DB_PATH 甚至
-    reload session_manager，模块级 `from ... import db` 会变成陈旧句柄 ——
-    种子写进旧库、被测代码读新库，表现为"表里查不到"。绑定到 takeover 模块的
-    globals 可以保证种子与读取指向同一个连接。
-    """
     global db, db_lock
     from src.domains.runtime.engine import takeover as _svc
     db, db_lock = _svc.db, _svc.db_lock
@@ -111,7 +97,6 @@ class TestContextBudget:
         assert "## 上一节点交办（A2A）" in prompt
         assert "上一节点（coding）交办" in prompt
         assert "feat/audio" in prompt
-        # 结构化字段同时落 persist（重启/重连后仍可查）
         assert "上一节点（coding）交办" in (_p["task"]["a2a_context"] or "")
 
     def test_history_head_and_tail_kept_middle_omitted(self):
@@ -139,7 +124,6 @@ class TestContextBudget:
         assert "省略" not in b["instructions"]["prompt"]
 
     def test_clone_command_derived_from_repo_key(self):
-        """接管引导的 clone 指令由 build_bundle 按 repo_key 接入完整 URL。"""
         _seed(prompt_len=1000, n_msgs=1, msg_len=50)
         b, _w, _p = _bundle()
         prompt = b["instructions"]["prompt"]
@@ -147,7 +131,6 @@ class TestContextBudget:
         assert "grape git clone ctxbudget/repo.git ." not in prompt
 
     def test_clone_command_falls_back_to_direct_when_proxy_fails(self, monkeypatch):
-        """代理地址解析异常时回落平台卡直连地址，接管引导仍给完整 URL。"""
         from src.domains.runtime.vcs import clone_endpoint as ce
 
         def _boom(*_args, **_kwargs):

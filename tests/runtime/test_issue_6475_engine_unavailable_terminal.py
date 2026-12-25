@@ -1,8 +1,3 @@
-"""Issue #6475 回归：派发可用性判定 + engine_unavailable 结构化错误 + 兜底终态收敛。
-
-复现 seq=202435 同类形态：引擎心跳在线，但旧健康档残留低分被当成不可用；以及
-派发失败落下的 0 秒 failed 快照在同一事件被兜底执行成功后仍与成功 event 并存。
-"""
 import json
 import os
 import sys
@@ -18,8 +13,8 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.engine import health_scorer  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.engine import health_scorer
 
 _PREFIX = "i6475-rt-"
 REPO = "gitcode:owner/test-issue-6475"
@@ -46,14 +41,11 @@ def engines():
                   (_PREFIX + tag + "-offline",
                    (_now() - timedelta(seconds=3600)).isoformat()))
         offline_rid = c.lastrowid
-        # 在线引擎：旧健康档残留 0 分（上次心跳失联时被强制 0）且已过期，
-        # 心跳现已恢复——派发不得拿这条过期 0 分拒派。
         c.execute("INSERT OR REPLACE INTO runtime_health_scores "
                   "(runtime_id, health_score, total_tasks, failed_tasks, completed_tasks, "
                   "consecutive_failures, failure_rate, last_status, window_days, updated_at) "
                   "VALUES (?, 0, 0, 0, 0, 0, 0.0, 'failed', 7, ?)",
                   (online_rid, (_now() - timedelta(hours=1)).isoformat()))
-        # 失联引擎：档内分数很高，但心跳超时。
         c.execute("INSERT OR REPLACE INTO runtime_health_scores "
                   "(runtime_id, health_score, total_tasks, failed_tasks, completed_tasks, "
                   "consecutive_failures, failure_rate, last_status, window_days, updated_at) "
@@ -71,22 +63,18 @@ def engines():
 
 
 def test_online_engine_with_stale_zero_score_is_healthy(engines):
-    """心跳在线时，旧档残留 0 分不得继续把引擎判成不可用（seq=202435 根因）。"""
     rid = engines["online"]
     assert health_scorer.is_healthy(rid) is True
-    # 现算后档内分数已按当前心跳/统计回升。
     data = health_scorer.get_health_score(rid, force_refresh=True)
     assert data["heartbeat_alive"] is True
     assert int(data["health_score"]) >= health_scorer._HEALTH_THRESHOLD
 
 
 def test_offline_engine_not_healthy_even_with_high_score(engines):
-    """可用性 = 心跳存活 AND 健康分达标：分数再高，心跳超时也不可用。"""
     assert health_scorer.is_healthy(engines["offline"]) is False
 
 
 def test_fresh_low_score_engine_stays_unhealthy(engines):
-    """新鲜落表的低分仍是写侧真实结论（如任务刚失败），不被心跳在线推翻。"""
     rid = engines["online"]
     with db_lock:
         c = db.cursor()
@@ -98,7 +86,6 @@ def test_fresh_low_score_engine_stays_unhealthy(engines):
 
 
 def test_engine_unavailable_errors_carry_candidates_and_reasons(engines):
-    """engine_unavailable 的 errors 必须列出候选 runtime 与各自排除原因。"""
     from src.domains.runtime.engine.dispatch_decision import (
         build_dispatch_failure_detail, build_engine_unavailable_errors)
     rid = engines["offline"]
@@ -121,7 +108,6 @@ def _clean_repo():
 
 
 def test_create_failed_task_persists_structured_errors(engines):
-    """失败快照 errors 落结构化候选判定，而非只有一句笼统文案。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.runtime.engine.dispatch_decision import build_dispatch_failure_detail
     _clean_repo()
@@ -150,7 +136,6 @@ def test_create_failed_task_persists_structured_errors(engines):
 
 
 def test_compensation_dispatched_reconciles_failed_snapshot(engines):
-    """兜底成功后回写原 failed 快照为 superseded 终态，消除失败/成功并存。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.runtime.engine.a2a_dispatch_compensate import (
         record_compensation_outcome)
@@ -177,7 +162,6 @@ def test_compensation_dispatched_reconciles_failed_snapshot(engines):
 
 
 def test_compensation_failed_keeps_failed_snapshot(engines):
-    """补偿未成功不得改判失败快照（只有兜底成功才收敛终态）。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
     from src.domains.runtime.engine.a2a_dispatch_compensate import (
         record_compensation_outcome)

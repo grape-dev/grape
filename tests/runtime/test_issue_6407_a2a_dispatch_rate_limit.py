@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6407：A2A 出站派发批量准入限流 + 取消回滚/可重试语义。
-
-覆盖验收：
-1. 同一 (repo, issue, agent) 窗口内超过上限 → 事件原地转持久 queued，不落 failed；
-2. queued 行带批间隔 _not_before，未到期不补派、到期由巡检续投；
-3. 下游返回 task_cancelled / dispatch is cancelled → 事件收敛 cancelled + retryable
-   并可定位 seq 与建议重派命令（无半创建任务）；
-4. 准入决策返回窗口/上限/剩余与延后建议。
-"""
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
@@ -107,7 +97,6 @@ def test_admission_boundary_and_defer(monkeypatch):
     assert third["retry_after_ms"] >= 500, third
     assert third["limit"] == 2 and third["window_sec"] == 60
 
-    # 窗口滑过后重新放开（不依赖批间隔本身）。
     later = rl.admit(REPO_KEY, "#9", "qa", now=1061.0)
     assert later["allowed"], later
     rl.reset()
@@ -125,7 +114,6 @@ def test_run_dispatch_over_limit_requeues_in_place(monkeypatch):
     rl.reset()
 
     seq = _append_event()
-    # 先占满窗口，令本次派发超限。
     assert rl.admit(REPO_KEY, "#9", "qa")["allowed"]
 
     result = a2ad.run_a2a_dispatch(
@@ -232,7 +220,6 @@ def test_cancelled_status_does_not_write_failed(monkeypatch):
     assert (row["payload"].get("_a2a_dispatch_cancelled") or {}).get("retryable") is True
 
 def test_burst_of_318_is_bounded_by_window(monkeypatch):
-    """同规模回归：318 次同键突发，窗口内只放行上限，其余全部可续投，取消/失败为 0。"""
     import src.api.a2a_dispatch_rate_limit as rl
     monkeypatch.setenv("A2A_DISPATCH_MAX_PER_WINDOW", "50")
     monkeypatch.setenv("A2A_DISPATCH_WINDOW_SEC", "60")
@@ -248,7 +235,6 @@ def test_burst_of_318_is_bounded_by_window(monkeypatch):
             admitted += 1
             items.append({"seq": i + 1, "status": "dispatched"})
         else:
-            # 超限必须带非零延后，事件转 queued（可重试、可定位 seq）。
             assert decision["retry_after_ms"] > 0, decision
             items.append({"seq": i + 1, "status": "queued",
                           "reason": "rate_limited"})
@@ -259,18 +245,12 @@ def test_burst_of_318_is_bounded_by_window(monkeypatch):
     assert summary["queued"] == 318 - limit, summary
     assert summary["cancelled"] == 0 and summary["failed"] == 0, summary
 
-    # 窗口滑过一个 window_sec 后重新放行一批，突发被逐窗约束而非集中放行。
     next_admit = rl.admit(REPO_KEY, "#9", "qa", now=1000.0 + 60.0 + 318 * 0.001)
     assert next_admit["allowed"], next_admit
     rl.reset()
 
 
 def test_burst_of_318_events_end_to_end(monkeypatch):
-    """端到端回归：318 条真实排队事件经 reconcile → run_a2a_dispatch 准入续投。
-
-    覆盖 admit()/build_summary() 之外的 claim → 准入 → 原地回 queued 路径：窗口内只
-    放行上限，其余保持 rate_limited queued 可重试可定位，取消/失败为 0。
-    """
     _clean()
     import src.domains.runtime.a2a_dispatch as a2ad
     import src.api.a2a_dispatch_rate_limit as rl
@@ -285,7 +265,6 @@ def test_burst_of_318_events_end_to_end(monkeypatch):
     seqs = [_append_event(status="queued", payload=_rate_queued_payload(
         next_attempt_at=due, _not_before=due)) for _ in range(318)]
 
-    # 同键突发会先被阶段守卫串行化；本用例隔离守卫，验证准入窗口对突发的约束。
     monkeypatch.setattr(ep, "_rt_claim_stage_guard", lambda *a, **k: (True, 0))
 
     def _dispatch(repo_key, qseq, agent, evt, **kwargs):
@@ -314,7 +293,6 @@ def test_burst_of_318_events_end_to_end(monkeypatch):
 
 
 def test_reconcile_drains_multiple_due_rows(monkeypatch):
-    """多行 drain：多个不同 (repo,issue,agent) 到期行在同一轮被补派，全部成功、无 failed。"""
     _clean()
     import src.domains.runtime.a2a_dispatch as a2ad
     import src.domains.runtime.pipeline.event_pipeline as ep
@@ -338,7 +316,6 @@ def test_reconcile_drains_multiple_due_rows(monkeypatch):
 
 
 def test_reconcile_keeps_rejected_rate_limited_queued(monkeypatch):
-    """drain 被准入拒绝 → 行回 queued（不落 running/failed），不计入已派发。"""
     _clean()
     import src.domains.runtime.a2a_dispatch as a2ad
     import src.api.a2a_dispatch_rate_limit as rl
@@ -351,7 +328,6 @@ def test_reconcile_keeps_rejected_rate_limited_queued(monkeypatch):
     seq = _append_event(status="queued", payload=_rate_queued_payload())
 
     def _fake_dispatch(repo_key, qseq, agent, evt, **kwargs):
-        # admit=True 且窗口已满 → 复刻真实契约：原地回 queued。
         if kwargs.get("admit") and not rl.admit(repo_key, "#9", agent)["allowed"]:
             return a2ad.requeue_a2a_on_rate_limited(
                 repo_key, qseq, agent, evt, {"retry_after_ms": 500})
@@ -374,7 +350,6 @@ def _requeue_dispatch(repo_key, seq, agent, evt, **kwargs):
 
 
 def test_auto_advance_preserves_queued(monkeypatch):
-    """内部自动推进：限流回 queued 不得被覆盖为 failed，事件保留排队。"""
     _clean()
     import src.domains.runtime.a2a_dispatch as a2ad
     import src.domains.runtime.engine.service as svc
@@ -394,7 +369,6 @@ def test_auto_advance_preserves_queued(monkeypatch):
 
 
 def test_terminal_replay_preserves_queued(monkeypatch):
-    """终态追补：限流回 queued 不得标 failed，源消息保持待补投。"""
     _clean()
     import src.domains.runtime.a2a_dispatch as a2ad
     import src.domains.runtime.engine.terminal_replay as tr
@@ -412,7 +386,6 @@ def test_terminal_replay_preserves_queued(monkeypatch):
 
 
 def test_clarify_continuation_preserves_queued(monkeypatch):
-    """clarify 续跑：限流回 queued 不得落失败分支。"""
     import src.domains.runtime.a2a_dispatch as a2ad
     import src.api.a2a_dispatch_guard as guard
     import src.domains.runtime.issues_center as ic

@@ -1,12 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4972：coding 预置/复用 worktree 的 gitdir 只读 + push lease 基线不一致。
-
-覆盖：
-- `.git` 为目录（独立克隆/预置形态）时也能迁移到会话可写 gitdir，工作区文件不动；
-- `.git` 目录位于不可改名只读挂载时降级为明确只读提示（含迁移/克隆/显式 lease 路径）；
-- 本地 remote-tracking ref 与真实远端不一致时按真实远端对齐（避免 stale info）；
-- 远端不可达无法对齐时错误信息指引显式 `--force-with-lease=refs/heads/<branch>:<sha>`。
-"""
 import errno
 import os
 import subprocess
@@ -33,7 +24,6 @@ def _init_repo(path, branch="main"):
 
 
 def _make_standalone_worktree(tmp_path):
-    """独立克隆：`.git` 是目录（非指针文件），模拟预置 worktree 形态。"""
     src = _init_repo(tmp_path / "src")
     wt = str(tmp_path / "wt")
     _git(["clone", src, wt], str(tmp_path))
@@ -57,7 +47,6 @@ class TestGitDirDirectoryRelocation:
             self, tmp_path, monkeypatch):
         src, wt = _make_standalone_worktree(tmp_path)
         monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: src)
-        # 迁移前存在未提交改动：迁移不得丢工作区内容
         with open(os.path.join(wt, "local-change.txt"), "w", encoding="utf-8") as f:
             f.write("keep-me")
         _mock_probe_readonly(monkeypatch, os.path.join(wt, ".git"))
@@ -68,16 +57,13 @@ class TestGitDirDirectoryRelocation:
         assert status["mode"] == "relocated"
         session = status["gitdir"]
         assert session == os.path.join(wt, repogit._SESSION_GITDIR_NAME)
-        # .git 由目录切换为指向会话 gitdir 的指针文件
         assert os.path.isfile(os.path.join(wt, ".git"))
         with open(os.path.join(wt, ".git"), encoding="utf-8") as f:
             assert session in f.read()
-        # 原 .git 目录留存在工作区内（不删除）
         originals = [n for n in os.listdir(wt)
                      if n.startswith(repogit._SESSION_GITDIR_NAME + "-original-")]
         assert originals, "只读 .git 目录必须改名留存，不得删除"
         assert os.path.isfile(os.path.join(wt, "local-change.txt"))
-        # objects 通过 alternates 共享原对象库
         with open(os.path.join(session, "objects", "info", "alternates"),
                   encoding="utf-8") as f:
             assert "objects" in f.read()
@@ -110,7 +96,6 @@ class TestGitDirDirectoryRelocation:
         assert "read-only mount" in status["reason"]
         assert "ensure_worktree_git_writable" in status["hint"]
         assert "--force-with-lease=refs/heads/" in status["hint"]
-        # 未迁移成功：工作区原文件仍在
         assert os.path.isfile(os.path.join(wt, "a.txt"))
 
 
@@ -150,7 +135,6 @@ class TestPushLeaseBaseline:
         _git(["checkout", "-b", "feat/issue-4972"], wt)
         _git(["update-ref", "refs/remotes/origin/feat/issue-4972",
               _git(["rev-parse", "HEAD"], wt).stdout.strip()], wt)
-        # 远端查询失败（指向不存在的路径）
         monkeypatch.setattr(repogit, "clone_url_for",
                             lambda repo_key: str(tmp_path / "missing"))
 
@@ -200,10 +184,8 @@ class TestReadOnlySessionPrompt:
 
         assert status["mode"] == "readonly"
         assert env["GRAPE_GIT_READONLY"] == "true"
-        # 只读分支必须给出可执行降级路径（迁移 → 受控目录克隆 → 显式 lease）
         assert "controlled writable directory" in prompt
         assert "--force-with-lease=refs/heads/feat/issue-4972" in prompt
-        # 不得再出现与新降级路径冲突的旧措辞
         assert "do NOT retry git writes" not in prompt
         assert "re-clone the repository into another directory" not in prompt
         assert "Deliver a read-only conclusion" not in prompt
@@ -315,7 +297,6 @@ class TestRelocateFailureRecovery:
         _mock_probe_readonly(monkeypatch, os.path.join(wt, ".git"))
         real_run_git = repogit._run_git
         self._fail_clone(monkeypatch, real_run_git, fail_reset=True)
-        # clone 不能被拦，只让 reset 失败：单独覆盖 clone 分支
         def _fake(args, *a, **kw):
             if args and args[0] == "clone":
                 return real_run_git(args, *a, **kw)
@@ -334,7 +315,6 @@ class TestRelocateFailureRecovery:
         assert status["writable"] is False
         assert status["mode"] == "readonly", status
         assert "rebuild index failed" in status["reason"]
-        # .git 目录回滚成功，无残留会话 gitdir（alternates 不会悬空）
         assert os.path.isdir(os.path.join(wt, ".git"))
         assert not os.path.isdir(os.path.join(wt, repogit._SESSION_GITDIR_NAME))
         assert os.path.isfile(os.path.join(wt, "a.txt"))

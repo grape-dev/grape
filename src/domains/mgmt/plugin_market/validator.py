@@ -1,14 +1,3 @@
-"""Grape 插件市场 L0 校验器（Issue #1079，总纲 #1078 A1）。
-
-L0 = 纯静态校验：不依赖凭据、不依赖沙箱，作为上传/上架前的发布门禁。
-三个子检查：
-- check_schema    ① schema 结构校验（contracts/plugin.schema.json，draft 2020-12，错误定位到字段路径）
-- check_binaries  ② 禁二进制扫描（magic bytes / 文件后缀 / 命令路径白名单核验）
-- check_commands  ③ 命令有效性免凭据探测（方法名探测 + 401 分层）
-
-错误统一为 ValidationError：check / code / path / reason / hint / severity，
-path 采用 `adapters[0].compat.engines` 风格，根对象记为 `(root)`。
-"""
 from __future__ import annotations
 
 import http.client
@@ -31,7 +20,6 @@ SEVERITY_WARNING = "warning"
 
 @dataclass
 class ValidationError:
-    """结构化校验错误：路径 + 原因 + 修复提示。"""
 
     check: str
     code: str
@@ -52,7 +40,6 @@ class ValidationError:
 
 
 def _friendly_path(json_path: str) -> str:
-    """jsonschema 的 $.adapters[0].id → adapters[0].id；根 → (root)。"""
     if not json_path or json_path == "$":
         return "(root)"
     p = json_path
@@ -87,7 +74,6 @@ def _hint_for(message: str) -> str:
 
 
 def _raw_schema_errors(manifest: dict) -> list[ValidationError]:
-    """纯 JSON Schema（draft 2020-12）校验，错误映射为 ValidationError。"""
     import re
 
     from jsonschema import Draft202012Validator
@@ -98,7 +84,6 @@ def _raw_schema_errors(manifest: dict) -> list[ValidationError]:
     for err in sorted(validator.iter_errors(manifest), key=lambda e: (list(e.absolute_path), e.message)):
         base = _friendly_path(err.json_path)
         if err.validator == "required":
-            # 对象级 required 错误 → 定位到缺失字段本身（name / adapters[0].command）
             for prop in re.findall(r"'([^']+)' is a required property", err.message):
                 path = prop if base == "(root)" else f"{base}.{prop}"
                 out.append(ValidationError(
@@ -107,7 +92,6 @@ def _raw_schema_errors(manifest: dict) -> list[ValidationError]:
                 ))
             continue
         if err.validator == "additionalProperties":
-            # 对象级 additionalProperties 错误 → 定位到多余字段本身
             for prop in re.findall(r"\('([^']+)' was unexpected\)", err.message) or \
                     re.findall(r"\('([^']+)'", err.message):
                 path = prop if base == "(root)" else f"{base}.{prop}"
@@ -129,7 +113,6 @@ def _raw_schema_errors(manifest: dict) -> list[ValidationError]:
 
 
 def _duplicate_adapter_id_errors(adapters: list) -> list[ValidationError]:
-    """adapter id 唯一性。"""
     out: list[ValidationError] = []
     seen_ids: set[str] = set()
     for i, ad in enumerate(adapters):
@@ -146,7 +129,6 @@ def _duplicate_adapter_id_errors(adapters: list) -> list[ValidationError]:
 
 
 def _command_reference_errors(commands: list, adapter_ids: set[str]) -> list[ValidationError]:
-    """command 名唯一 + adapters/channels 引用完整性（引用必须指向已声明的 adapter id）。"""
     out: list[ValidationError] = []
     seen_cmds: set[str] = set()
     for i, cmd in enumerate(commands):
@@ -168,7 +150,6 @@ def _command_reference_errors(commands: list, adapter_ids: set[str]) -> list[Val
                     hint=f"可用的 adapter id: {', '.join(sorted(adapter_ids)) or '（无）'}",
                 ))
         for j, ref in enumerate(cmd.get("channels") or []):
-            # channels 优先级声明（Issue #1311 failover）：引用完整性与 adapters 同语义
             if ref not in adapter_ids:
                 out.append(ValidationError(
                     check=CHECK_SCHEMA, code="schema.semantic",
@@ -180,7 +161,6 @@ def _command_reference_errors(commands: list, adapter_ids: set[str]) -> list[Val
 
 
 def _credential_reference_errors(adapters: list, credentials: dict) -> list[ValidationError]:
-    """adapter.auth.credential 必须引用 credentials 表键。"""
     out: list[ValidationError] = []
     for i, ad in enumerate(adapters):
         cred = (ad.get("auth") or {}).get("credential")
@@ -195,7 +175,6 @@ def _credential_reference_errors(adapters: list, credentials: dict) -> list[Vali
 
 
 def _network_whitelist_warnings(adapters: list, permissions: dict) -> list[ValidationError]:
-    """http/mcp-remote 出网域名白名单覆盖（声明性提示）。"""
     out: list[ValidationError] = []
     network = permissions.get("network") or []
     for i, ad in enumerate(adapters):
@@ -221,7 +200,6 @@ def _network_whitelist_warnings(adapters: list, permissions: dict) -> list[Valid
 
 
 def _semantic_errors(manifest: dict) -> list[ValidationError]:
-    """跨字段语义检查（JSON Schema 难以表达的引用完整性等）。"""
     adapters = manifest.get("adapters") or []
     commands = manifest.get("commands") or []
     adapter_ids = {a.get("id", "") for a in adapters}
@@ -245,10 +223,6 @@ def _host_allowed(host: str, whitelist: list[str]) -> bool:
 
 
 def check_schema(manifest: dict) -> list[ValidationError]:
-    """① schema 结构校验：JSON Schema（draft 2020-12）+ 跨字段语义检查。
-
-    返回 ValidationError 列表（severity=error 拒绝；warning 仅提示）；空列表表示通过。
-    """
     if not isinstance(manifest, dict):
         return [ValidationError(
             check=CHECK_SCHEMA, code="schema.type", path="(root)",
@@ -260,7 +234,6 @@ def check_schema(manifest: dict) -> list[ValidationError]:
 
 CHECK_BINARY = "binary"
 
-# 可执行/二进制产物后缀黑名单：插件包应为纯文本分发（脚本 + manifest + skills）
 BINARY_SUFFIXES = (
     ".exe", ".dll", ".so", ".dylib", ".bin", ".o", ".obj", ".a", ".lib",
     ".pyc", ".pyo", ".class", ".jar", ".wasm", ".node",
@@ -268,19 +241,17 @@ BINARY_SUFFIXES = (
     ".7z", ".zip", ".tar", ".gz", ".bz2", ".xz", ".rar",
 )
 
-# 常见可执行二进制 magic bytes（shebang/UTF-8 文本不受影响）
 BINARY_MAGICS = (
-    b"\x7fELF",        # Linux ELF
-    b"MZ",             # Windows PE
-    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",   # Mach-O 32
-    b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",   # Mach-O 64
-    b"\xca\xfe\xba\xbe",                        # Mach-O fat / Java class
-    b"\x00\x00\x01\x00",                        # ICO
+    b"\x7fELF",
+    b"MZ",
+    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\x00\x00\x01\x00",
 )
 
 
 def _is_binary_file(path: str) -> str | None:
-    """返回判定原因；非二进制返回 None。先查后缀，再查 magic bytes。"""
     lower = path.lower()
     for suffix in BINARY_SUFFIXES:
         if lower.endswith(suffix):
@@ -314,11 +285,6 @@ def _scan_binaries(plugin_dir: str) -> list[ValidationError]:
 
 
 def _check_command_paths(manifest: dict) -> list[ValidationError]:
-    """命令路径白名单核验：adapter.command 禁止路径穿越；须落入 permissions.exec 白名单。
-
-    cli/mcp-stdio 适配器的 command 会被免凭据探测（probe）以子进程真实执行，
-    因此 permissions.exec 未声明时同样拒绝（不做静默跳过），强制 command ∈ 白名单。
-    """
     out: list[ValidationError] = []
     adapters = manifest.get("adapters") or []
     exec_list = (manifest.get("permissions") or {}).get("exec") or []
@@ -354,10 +320,6 @@ def _check_command_paths(manifest: dict) -> list[ValidationError]:
 
 
 def _check_bundled_skill_paths(manifest: dict) -> list[ValidationError]:
-    """bundled_skills 路径安全核验：拒绝绝对路径/盘符/.. 穿越/反斜杠（D1 纵深防御）。
-
-    schema 层已用 pattern 拦截，这里独立复核，避免未来 schema 放松后校验器失守。
-    """
     out: list[ValidationError] = []
     for i, skill in enumerate(manifest.get("bundled_skills") or []):
         path = (skill or {}).get("path", "") if isinstance(skill, dict) else ""
@@ -379,21 +341,10 @@ def _check_bundled_skill_paths(manifest: dict) -> list[ValidationError]:
     return out
 
 
-# script 路径段白名单（与 plugin.schema.json script pattern /
-# plugin_runner.adapters.SCRIPT_SEGMENT_RE 同一口径；
-# 跨实现对拍钉扎：tests/test_plugin_market_l0.py::TestScriptPathRuleParity）
 _SCRIPT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def _check_script_paths(manifest: dict) -> list[ValidationError]:
-    """script adapter 路径安全核验（Issue #1311）：拒绝绝对路径/盘符/.. 穿越/
-    反斜杠/空段/`.` 段/段内非法字符。
-
-    schema 层已用 pattern 拦截，这里独立复核（与 bundled_skills 同纵深防御口径）——
-    script 是子进程执行入口，路径越界 = 任意代码执行面。
-    与 plugin_runner.script_path_allowed 同口径（TestScriptPathRuleParity 对拍
-    钉扎，防三处实现规则漂移）。
-    """
     out: list[ValidationError] = []
     for i, ad in enumerate(manifest.get("adapters") or []):
         path = (ad or {}).get("script", "") if isinstance(ad, dict) else ""
@@ -420,10 +371,6 @@ def _check_script_paths(manifest: dict) -> list[ValidationError]:
 
 
 def check_binaries(plugin_dir: str, manifest: dict) -> list[ValidationError]:
-    """② 禁二进制扫描：包内文件 magic bytes/后缀扫描 + 命令路径白名单核验。
-
-    plugin_dir 为插件包目录（含 plugin.json 与随包产物）；返回 ValidationError 列表。
-    """
     errors: list[ValidationError] = []
     if plugin_dir and os.path.isdir(plugin_dir):
         errors.extend(_scan_binaries(plugin_dir))
@@ -433,7 +380,6 @@ def check_binaries(plugin_dir: str, manifest: dict) -> list[ValidationError]:
     return errors
 
 
-# ============================== ③ 免凭据命令探测 ==============================
 
 CHECK_PROBE = "probe"
 PROBE_OK = "ok"
@@ -443,7 +389,6 @@ PROBE_INVALID = "invalid"
 
 @dataclass
 class ProbeResult:
-    """单次命令探测结果：ok=命令有效；auth_required=命令存在仅缺凭据（401 分层）；invalid=命令无效。"""
 
     status: str
     evidence: str = ""
@@ -452,13 +397,6 @@ class ProbeResult:
 
 
 def classify_probe_status(http_status: int) -> str:
-    """HTTP 状态 → 探测结论（白名单式严格判定，401 分层保留）。
-
-    2xx / 405 → ok（405=方法不被支持但端点存在）；
-    401/403 → auth_required（命令存在仅缺凭据）；
-    404 → invalid；其余（3xx/400/5xx 等）→ invalid（无法确认命令有效，
-    3xx 重定向不跟随、5xx 不能证明命令存在）。
-    """
     if http_status in (401, 403):
         return PROBE_AUTH_REQUIRED
     if http_status == 404:
@@ -468,7 +406,6 @@ def classify_probe_status(http_status: int) -> str:
     return PROBE_INVALID
 
 
-# —— 私网/环回防护（默认拒绝探测内网地址，防 SSRF）——
 _PRIVATE_NETS = (
     ipaddress.ip_network("0.0.0.0/8"), ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("169.254.0.0/16"),
@@ -484,11 +421,6 @@ def _addr_is_private(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
 
 def probe_cli(command: str, args: list | None = None, cwd: str | None = None,
               timeout: float = 10.0) -> ProbeResult:
-    """cli 方法名探测：`command --help`。
-
-    命令能在超时内响应 --help → ok；进程能启动但超时无响应/不存在/不可执行 → invalid
-    （挂死进程不能证明命令有效，与 http 探测白名单式严格判定一致）。
-    """
     argv = [command, *(args or []), "--help"]
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd)
@@ -516,11 +448,6 @@ def _looks_like_jsonrpc(text: str) -> bool:
 
 def probe_mcp_stdio(command: str, args: list | None = None, cwd: str | None = None,
                     timeout: float = 10.0) -> ProbeResult:
-    """mcp-stdio 方法名探测：stdin 发送 `tools/list` JSON-RPC。
-
-    有 JSON-RPC 响应 → ok；启动失败/异常退出无响应/超时无响应 → invalid
-    （常驻但未响应 tools/list 不能证明命令可用，与 exit=0 无响应同口径）。
-    """
     req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     try:
         proc = subprocess.Popen([command, *(args or [])], stdin=subprocess.PIPE,
@@ -550,7 +477,6 @@ def probe_mcp_stdio(command: str, args: list | None = None, cwd: str | None = No
 
 @dataclass
 class RemoteTarget:
-    """已解析并钉定的远端目标：连接用 pinned_ip，Host/TLS SNI 用原主机名。"""
 
     url: str
     scheme: str
@@ -561,16 +487,10 @@ class RemoteTarget:
     request_path: str
 
 
-# 旧名兼容（探测内部沿用 _ProbeTarget）
 _ProbeTarget = RemoteTarget
 
 
 class TargetRejected(Exception):
-    """远端目标被拒（scheme 不支持 / 主机不可解析 / 私网环回链路本地）。
-
-    携带 ValidationError（check=probe，code=probe.*），让「探测」与「生成向导
-    远程抓取」两条出口共用同一套 SSRF 规则与结构化错误口径。
-    """
 
     def __init__(self, code: str, reason: str, hint: str):
         self.error = ValidationError(CHECK_PROBE, code, "source", reason, hint)
@@ -578,14 +498,6 @@ class TargetRejected(Exception):
 
 
 def resolve_remote_target(url: str, allow_private: bool = False) -> RemoteTarget:
-    """URL 解析 + DNS 解析 + 私网比对 + IP 钉定；被拒抛 TargetRejected。
-
-    SSRF 防护前两段在这里完成（探测与生成向导抓取共用，禁止两套规则：
-    ① getaddrinfo 解析后对全部解析结果做私网/环回比对（默认拒绝内网，
-       十进制/IPv6 变体均在解析后拦截）；
-    ② 解析结果 → 连接一一对应：调用方直接连接已解析 IP（消除「校验后连接」
-       之间的 DNS 重绑定 TOCTOU 窗口；Host/SNI 仍用原主机名）。
-    """
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
@@ -622,20 +534,17 @@ def resolve_remote_target(url: str, allow_private: bool = False) -> RemoteTarget
 
 
 def _resolve_probe_target(url: str, allow_private: bool) -> RemoteTarget | ProbeResult:
-    """URL 解析 + DNS 解析 + 私网比对 + IP 钉定；失败返回 ProbeResult(invalid)。"""
     try:
         return resolve_remote_target(url, allow_private)
     except TargetRejected as e:
         return ProbeResult(PROBE_INVALID, reason=e.error.reason, hint=e.error.hint)
 
 
-# 公开别名（Issue #5518）：生成向导的远程源抓取复用同一 TLS 上下文（含进程内缓存）
 probe_ssl_context = default_ssl_context
 
 
 def _probe_request_once(target: _ProbeTarget, method: str,
                         timeout: float) -> tuple[int | None, str]:
-    """单方法探测请求：http.client 直连已钉定 IP，不跟随重定向；返回 (status, error)。"""
     try:
         if target.scheme == "https":
             conn = PinnedHTTPSConnection(
@@ -661,7 +570,6 @@ def _probe_request_once(target: _ProbeTarget, method: str,
 
 def _probe_verdict(target: _ProbeTarget, statuses: list[tuple[str, int]],
                    last_error: str) -> ProbeResult:
-    """按 OPTIONS/HEAD 实测状态合并出探测结论（auth_required > ok > invalid）。"""
     if not statuses:
         return ProbeResult(PROBE_INVALID, reason=f"连接失败: {last_error}",
                            hint="确认端点可达（连接失败/404 视为命令无效）")
@@ -683,16 +591,6 @@ def _probe_verdict(target: _ProbeTarget, statuses: list[tuple[str, int]],
 
 
 def probe_http(url: str, timeout: float = 10.0, allow_private: bool = False) -> ProbeResult:
-    """http/mcp-remote 方法名探测：OPTIONS·HEAD（端点存在性 + 401 分层）。
-
-    SSRF 防护（三段）：
-    ① getaddrinfo 解析后对全部解析结果做私网/环回比对（默认拒绝内网，
-       十进制/IPv6 变体均在解析后拦截）；
-    ② 解析结果 → 连接一一对应：直接连接已解析 IP（Host 头保留原主机名，
-       https 下 TLS SNI/证书校验仍针对原主机名），消除「校验后连接」之间的
-       DNS 重绑定 TOCTOU 窗口；
-    ③ http.client 直连，不跟随 3xx 重定向（重定向目标不再隐式可达）。
-    """
     resolved = _resolve_probe_target(url, allow_private)
     if isinstance(resolved, ProbeResult):
         return resolved
@@ -708,10 +606,6 @@ def probe_http(url: str, timeout: float = 10.0, allow_private: bool = False) -> 
 
 
 def _make_default_prober(allow_private: bool = False, timeout: float = 10.0):
-    """默认探测器：按 transport 方法名探测（cli --help / mcp tools list / http OPTIONS·HEAD）。
-
-    同一 URL 结果在单次 check_commands 内缓存（多条命令共享端点不重复探测）。
-    """
     url_cache: dict[str, ProbeResult] = {}
 
     def _prober(command: dict, adapter: dict) -> ProbeResult:
@@ -722,7 +616,6 @@ def _make_default_prober(allow_private: bool = False, timeout: float = 10.0):
             return probe_mcp_stdio(adapter.get("command", ""), adapter.get("args"), timeout=timeout)
         url = adapter.get("url")
         if transport in ("http", "mcp-remote", "script") and url:
-            # script（Issue #1311）：签名脚本产物交付端点，免凭据探测与 http 同口径
             if url not in url_cache:
                 url_cache[url] = probe_http(url, timeout=timeout, allow_private=allow_private)
             return url_cache[url]
@@ -734,14 +627,6 @@ def _make_default_prober(allow_private: bool = False, timeout: float = 10.0):
 
 def check_commands(manifest: dict, prober=None, allow_private: bool = False,
                    timeout: float = 10.0) -> list[ValidationError]:
-    """③ 命令有效性免凭据探测：对每个 command × adapter 组合做方法名探测。
-
-    prober 可注入（上架前自检/测试用 stub）；缺省用默认探测器。
-    安全门禁：cli/mcp-stdio 的 command 会被探测器以子进程真实执行，
-    permissions.exec 白名单未声明或未覆盖该 command 时拒绝探测（不调用探测器）。
-    401 分层：401/403 → 命令存在仅缺凭据 → 视为通过（warning 提示补凭据）；
-    连接失败/404 → 命令无效 → 拒绝（error）。
-    """
     if prober is None:
         prober = _make_default_prober(allow_private=allow_private, timeout=timeout)
     adapters = {a.get("id"): a for a in (manifest.get("adapters") or [])}
@@ -751,7 +636,7 @@ def check_commands(manifest: dict, prober=None, allow_private: bool = False,
         for j, ref in enumerate(cmd.get("adapters") or []):
             ad = adapters.get(ref)
             if not ad:
-                continue  # 引用完整性已由 schema 校验报告
+                continue
             path = f"commands[{i}].adapters[{j}]"
             transport = ad.get("transport")
             command = ad.get("command")
@@ -784,11 +669,9 @@ def check_commands(manifest: dict, prober=None, allow_private: bool = False,
     return out
 
 
-# ============================== L0 validate 入口（发布门禁） ==============================
 
 def _split_errors_warnings(
         findings: list[ValidationError]) -> tuple[list[ValidationError], list[ValidationError]]:
-    """findings 按 severity 分流为 (errors, warnings)，validate 与 validate_manifest 共用。"""
     errors = [f for f in findings if f.severity == SEVERITY_ERROR]
     warnings = [f for f in findings if f.severity != SEVERITY_ERROR]
     return errors, warnings
@@ -796,7 +679,6 @@ def _split_errors_warnings(
 
 def _report_dict(errors: list[ValidationError],
                  warnings: list[ValidationError]) -> dict:
-    """结构化报告 dict（valid + as_dict 清单），ValidationReport.to_dict 与 validate_manifest 共用。"""
     return {
         "valid": not errors,
         "errors": [e.as_dict() for e in errors],
@@ -806,7 +688,6 @@ def _report_dict(errors: list[ValidationError],
 
 @dataclass
 class ValidationReport:
-    """L0 校验报告：errors（error 级，拒绝）与 warnings（提示级）分开。"""
 
     valid: bool
     errors: list[ValidationError] = field(default_factory=list)
@@ -837,7 +718,6 @@ def _load_manifest(plugin_dir: str) -> tuple[dict | None, ValidationError | None
 
 
 def _make_skip_prober():
-    """跳过探测的空探测器（probe=False 时使用，仅做静态校验）。"""
 
     def _prober(command: dict, adapter: dict) -> ProbeResult:
         return ProbeResult(PROBE_OK, evidence="探测未启用（仅静态校验）")
@@ -847,11 +727,6 @@ def _make_skip_prober():
 
 def validate(plugin_dir: str, prober=None, allow_private: bool = False,
              timeout: float = 10.0) -> ValidationReport:
-    """L0 validate 入口：合并 ① schema ② 禁二进制 ③ 命令探测 三个子检查。
-
-    plugin_dir 为插件包目录（根含 plugin.json）；prober 可注入（测试/自检 stub），
-    None 时使用默认探测器（方法名探测 + 401 分层）。
-    """
     manifest, err = _load_manifest(plugin_dir)
     if err is not None:
         return ValidationReport(valid=False, errors=[err])
@@ -864,11 +739,6 @@ def validate(plugin_dir: str, prober=None, allow_private: bool = False,
 
 def validate_for_publish(plugin_dir: str, probe: bool = True,
                          allow_private: bool = False, timeout: float = 10.0) -> dict:
-    """发布门禁（上传/上架前强校验）：返回结构化报告 dict。
-
-    probe=False 时仅静态校验（schema + 禁二进制），适合上传阶段快速拒绝；
-    上架/发布前建议 probe=True（方法名探测 + 401 分层，免凭据自检）。
-    """
     prober = None if probe else _make_skip_prober()
     report = validate(plugin_dir, prober=prober, allow_private=allow_private, timeout=timeout)
     return report.to_dict()
@@ -876,12 +746,6 @@ def validate_for_publish(plugin_dir: str, probe: bool = True,
 
 def validate_manifest(manifest: dict, probe: bool = False,
                       allow_private: bool = False, timeout: float = 10.0) -> dict:
-    """manifest 级门禁公开入口（上架前 manifest 自检/HTTP /validate 背后实现）。
-
-    schema 结构校验；probe=true 时附带免凭据命令探测（exec 白名单强制，
-    探测器会以子进程真实执行 command，见 check_commands）。
-    返回 {"valid", "errors", "warnings"}，错误为 ValidationError.as_dict 结构。
-    """
     findings = check_schema(manifest)
     if probe:
         findings += check_commands(manifest, allow_private=allow_private, timeout=timeout)

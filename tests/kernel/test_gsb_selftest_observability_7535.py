@@ -1,11 +1,3 @@
-"""Issue #7535：GSB 自检失败必须进指标、告警规则与健康视图.
-
-覆盖：
-- 失败一轮 `gsb_selftest_failures_total{service,method}` 递增、连续失败轮数进 Gauge；
-- 进程内快照含最近结果 / 最近成功时间 / 连续失败轮数；
-- `/health` 暴露 `gsb_selftest` 且不改 liveness 200；
-- `deploy/alerts.yml` 里连续失败达阈值的服务命中告警规则。
-"""
 from __future__ import annotations
 
 from pathlib import Path

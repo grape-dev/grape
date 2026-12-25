@@ -1,10 +1,3 @@
-"""Issue #3580 复审（对齐 PR #1854）：GitLab 按用户名指派。
-
-GitLab 写接口只认数值 `assignee_ids`：基线把用户名字符串塞进 `assignee_id`
-（上游 400/静默忽略），translate 层则直接 drop。本次解析序：
-纯数字直接采用 → `GET /users?username=` 精确匹配取 id → 解析不到只告警不阻断。
-其它平台（github/gitcode）保持原 `assignee` 字段语义，零回归。
-"""
 from __future__ import annotations
 
 import pytest

@@ -1,13 +1,3 @@
-"""Issue #3635：排队/认领判死治本——900s 硬超时与 600s 无会话超时都先核查占槽与可认领性。
-
-覆盖 Spec 验收：
-1. 同 issue_session 存在 running 兄弟、排队兄弟已等 3600s → 不判死，result_text 含
-   waiting_serialized_session=<holder>。
-2. 同会话无兄弟、池内可达但无人认领 → 900s 判死，文案为「未被认领」而非笼统排队超时。
-3. 同会话查询条件与 claim SQL 单一来源（`_session_serial_conds` / `_session_serial_guard_sql`），
-   且有行为/源级断言。
-4. 600s「认领后无会话」自动重派一次（限 1 次、审计留痕），重派仍无会话才终态。
-"""
 import inspect
 import json
 import os
@@ -20,7 +10,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 SID = "is3635"
 EVT_BASE = 36350
@@ -104,7 +94,6 @@ def _event(seq: int):
             "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
 
 
-# ===== 1. 同会话兄弟占槽 → 不判死，记 waiting_serialized_session =====
 
 def test_sibling_running_skips_judgement_at_3600s(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -123,26 +112,22 @@ def test_sibling_running_skips_judgement_at_3600s(monkeypatch):
         f"必须留下占槽审计，实际 result_text={result_text!r}")
 
 
-# ===== 2. 无兄弟、池内可达但无人认领 → 900s 判死，文案为「未被认领」 =====
 
 def test_reachable_pool_unclaimed_at_hard_window(monkeypatch):
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
-    # 隔离 #7400 服务端补偿，覆盖宽限→判死链。
     monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
 
     _mk_engine(36352)
     _mk_task("t_i3635_idle", "queued", ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
              pool=[36352], isid=SID + "-idle", seq=EVT_BASE + 2)
 
-    # Issue #5360：硬窗口命中 unclaimed 时先给一次宽限（空闲引擎存在），不立即判死。
     svc._check_stale_queued_tasks()
     assert _row("t_i3635_idle")[0] == "queued", "unclaimed 应先给一次宽限再判死"
     assert svc._UNCLAIMED_GRACE_MARKER in (_row("t_i3635_idle")[2] or ""), (
         "授予宽限必须留下持久化标记")
 
-    # 宽限用尽仍无人认领 → 才判死，文案明确且不误报不可达。
     monkeypatch.setattr(svc, "_UNCLAIMED_GRACE_SECONDS", 0)
     svc._check_stale_queued_tasks()
 
@@ -166,7 +151,6 @@ def test_hard_window_waits_before_expiry(monkeypatch):
     assert _row("t_i3635_wait")[0] == "queued", "硬窗口内应继续等待"
 
 
-# ===== 3. 同会话查询与 claim SQL 单一来源 =====
 
 def test_claim_and_judgement_share_one_session_source():
     from src.domains.runtime.engine import service as svc
@@ -176,8 +160,6 @@ def test_claim_and_judgement_share_one_session_source():
     holder_src = inspect.getsource(svc._session_serial_holder)
     assert "_session_serial_conds" in holder_src, "判死前核查必须复用同一条件"
     claim_src = inspect.getsource(svc.claim_by_tag)
-    # 2026-11-30：候选 SQL 收敛到 _claim_candidate_sql（锁外枚举与锁内 bound 校验共用），
-    # 串行槽条件仍必须来自公共 helper，故按调用链校验。
     cand_src = inspect.getsource(svc._claim_candidate_sql)
     assert "_session_serial_guard_sql" in cand_src, "候选 SQL 必须走公共 helper"
     assert "_claim_candidate_sql" in claim_src, "claim_by_tag 必须经 _claim_candidate_sql 构建候选 SQL"
@@ -191,7 +173,6 @@ def test_claim_and_judgement_share_one_session_source():
 
 
 def test_claim_uses_session_serial_helper():
-    """claim() 的串行槽判定必须与判死侧同源，不得再手工复制 NOT EXISTS SQL。"""
     from src.domains.runtime.engine import service as svc
 
     claim_src = inspect.getsource(svc.claim)
@@ -201,7 +182,6 @@ def test_claim_uses_session_serial_helper():
 
 
 def test_claim_blocked_by_running_sibling_then_allowed(monkeypatch):
-    """真实 claim 行为：兄弟 running → 认领不到；兄弟终态 → 可认领。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
@@ -224,7 +204,6 @@ def test_claim_blocked_by_running_sibling_then_allowed(monkeypatch):
 
 
 def test_sibling_terminal_resets_hard_window(monkeypatch):
-    """占槽命中会重置计时基线：兄弟终态后仍给满 900s，不得用原始 created_at 立即判死。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
@@ -236,7 +215,6 @@ def test_sibling_terminal_resets_hard_window(monkeypatch):
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 3600,
              pool=[36356], isid=SID + "-reset", seq=EVT_BASE + 6)
 
-    # 第一轮：兄弟占槽 → 跳过并写专用计时基线 serial_wait_since（created_at 保持原值 3600s+）
     svc._check_stale_queued_tasks()
     _r0 = _row("t_i3635_sib3")
     assert _r0[0] == "queued"
@@ -250,7 +228,6 @@ def test_sibling_terminal_resets_hard_window(monkeypatch):
     assert _pdt(_ca) and _pdt(_ca) < datetime.now(timezone.utc).timestamp() - 3000, (
         f"占槽命中不得改写 created_at（FIFO/年龄语义），实际 {_ca!r}")
 
-    # 兄弟终态；模拟重置基线后已过 500s（低于 900s 硬窗口）→ 不得判死
     with db_lock:
         c = db.cursor()
         c.execute("UPDATE agent_tasks SET status='completed' WHERE id='t_i3635_hold3'")
@@ -261,7 +238,6 @@ def test_sibling_terminal_resets_hard_window(monkeypatch):
     assert _row("t_i3635_sib3")[0] == "queued", (
         "兄弟终态后应重新给满 900s 硬窗口，不得立即判死")
 
-    # 从重置基线起超过 900s 仍无人认领 → 先给一次宽限（Issue #5360），宽限用尽才判死
     with db_lock:
         db.cursor().execute(
             "UPDATE agent_tasks SET serial_wait_since=? WHERE id='t_i3635_sib3'",
@@ -275,7 +251,6 @@ def test_sibling_terminal_resets_hard_window(monkeypatch):
 
 
 def test_scope_ruler_uses_has_user_id_not_numeric():
-    """D105：user_id 为 TEXT/UUID，scope 判定必须走 has_user_id，禁止数值比较。"""
     from src.domains.runtime.engine import service as svc
 
     src = inspect.getsource(svc._engine_scope_ok)
@@ -284,7 +259,6 @@ def test_scope_ruler_uses_has_user_id_not_numeric():
 
 
 def test_pool_unreachable_classifier_uuid_user_scope(monkeypatch):
-    """UUID user_id + user-scope 不匹配 → scope_mismatch（不得因 TypeError 被归 offline）。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
@@ -308,7 +282,6 @@ def test_pool_unreachable_classifier_uuid_user_scope(monkeypatch):
 
 
 def test_passing_engine_never_classified_offline(monkeypatch):
-    """所有尺子都通过的引擎不得被兜底归 offline（无 tag 时归 no_tag）。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
@@ -323,7 +296,6 @@ def test_passing_engine_never_classified_offline(monkeypatch):
 
 
 def test_backend_degraded_bucket_not_offline(monkeypatch):
-    """后端 claim_allowed 拒绝 → 归 backend_degraded，不得标 offline / unclaimed。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.backend_health as bh
 
@@ -355,7 +327,6 @@ def test_session_holder_query_matches_claim_semantics(monkeypatch):
         c = db.cursor()
         assert svc._session_serial_holder(c, "t_i3635_next") == "t_i3635_mate"
 
-    # 兄弟终态后不再占槽，任务可（由 claim 路径）认领
     with db_lock:
         db.cursor().execute("UPDATE agent_tasks SET status='completed' WHERE id='t_i3635_mate'")
         db.commit()
@@ -365,7 +336,6 @@ def test_session_holder_query_matches_claim_semantics(monkeypatch):
 
 
 def test_requeue_old_task_gets_full_hard_window(monkeypatch):
-    """旧任务经 requeue_task 回 queued 后仍获完整 900s，不得用陈旧 created_at 立即判死。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
@@ -382,12 +352,10 @@ def test_requeue_old_task_gets_full_hard_window(monkeypatch):
     assert _pdt(_r[8]) and abs(_pdt(_r[8]) - datetime.now(timezone.utc).timestamp()) < 60, (
         f"回炉必须刷新专用计时基线 serial_wait_since，实际 {_r[8]!r}")
 
-    # 回炉后下一轮 sweep：created_at 已是 7200s 前，但基线刚刷新 → 不得判死
     svc._check_stale_queued_tasks()
     assert _row("t_i3635_req")[0] == "queued", (
         "旧任务回炉后应重新获得完整 900s，不得被陈旧 created_at 立即误判死")
 
-    # 从刷新后的基线起超过 900s 仍无人认领 → 先给一次宽限（Issue #5360），宽限用尽才判死
     with db_lock:
         db.cursor().execute(
             "UPDATE agent_tasks SET serial_wait_since=? WHERE id='t_i3635_req'",
@@ -401,12 +369,10 @@ def test_requeue_old_task_gets_full_hard_window(monkeypatch):
 
 
 def test_reap_stale_runtime_old_task_gets_full_hard_window(monkeypatch):
-    """旧任务经 reap_stale_runtimes 回 queued 后仍获完整 900s，不得立即判死。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
 
-    # 36371 心跳过期将被 reap（credential_id>0 才纳入 reap 扫描）；36372 健康，作为回炉后可认领的池
     _mk_engine(36371, tag="coding", seen=_iso(7200), cred=36371)
     _mk_engine(36372, tag="coding")
     _mk_task("t_i3635_reap", "dispatched", ago=7200, pool=[36372], tag="coding",
@@ -425,7 +391,6 @@ def test_reap_stale_runtime_old_task_gets_full_hard_window(monkeypatch):
 
 
 def test_claim_running_clears_queued_baseline(monkeypatch):
-    """claim→running 必须清空 serial_wait_since，避免旧基线下轮复活。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
@@ -443,7 +408,6 @@ def test_claim_running_clears_queued_baseline(monkeypatch):
 
 
 def test_selector_track_has_hard_window_safety_net(monkeypatch):
-    """selector 轨可达但无人认领，超过 900s 也必须判死（不能永久 continue）。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.engine_select as es
 
@@ -451,7 +415,6 @@ def test_selector_track_has_hard_window_safety_net(monkeypatch):
     monkeypatch.setattr(svc, "_check_pool_selector_reachable", lambda *a, **kw: True)
     monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False, raising=False)
 
-    # Issue #5360：分类尺子依赖真实候选引擎，空闲引擎存在才判为 unclaimed（可宽限）。
     _mk_engine(36356, tag="coding")
 
     _mk_task("t_i3635_sel", "queued",
@@ -462,7 +425,6 @@ def test_selector_track_has_hard_window_safety_net(monkeypatch):
             (json.dumps({"tags": ["coding"]}),))
         db.commit()
 
-    # Issue #5360：selector 轨可达（存在空闲引擎）→ 先给一次宽限，宽限用尽才判死。
     svc._check_stale_queued_tasks()
     status, _rt, errors, *_ = _row("t_i3635_sel")
     assert status == "queued", f"selector 可达时硬窗口命中应先给一次宽限，实际 {status}"
@@ -479,11 +441,9 @@ def test_selector_track_has_hard_window_safety_net(monkeypatch):
         f"判死原因必须说明已复查/宽限，实际 errors={errors!r}")
 
 
-# ===== 4. 600s 无会话自动重派一次（限 1 次，审计留痕） =====
 
 def _seed_no_session(tid, seq, *, ago=700, errors="", attempts=0, isid=SID + "-ns",
                      pool=None, redispatch_count=0):
-    # busy=1：模拟该引擎已认领任务（占 1 槽），重派归还后应归零——否则「归还槽位」是空断言
     _mk_engine(36355, tag="coding", busy=1)
     _mk_task(tid, "pending_self_report", seq=seq, ago=ago, pool=pool, tag="coding",
              isid=isid, runtime_id=36355, pending_since=_iso(ago), errors=errors,
@@ -516,7 +476,6 @@ def test_no_session_redispatched_once_then_terminal():
             "SELECT busy_slots FROM agent_runtimes WHERE id=36355").fetchone()[0]
     assert busy == 0, "重派必须归还 busy slot"
 
-    # 模拟再次被认领后仍无会话：已带重派标记 → 第二次直接终态
     with db_lock:
         c = db.cursor()
         c.execute("UPDATE agent_tasks SET status='pending_self_report', pending_since=?, "
@@ -534,7 +493,6 @@ def test_no_session_redispatched_once_then_terminal():
 
 
 def test_no_session_redispatch_limited_to_one():
-    """已带重派标记的任务不会再次重派（限 1 次），直接终态。"""
     from src.domains.runtime.engine.scheduler import (
         NO_SESSION_REDISPATCH_CODE, _sweep_pending_self_report_timeouts,
     )
@@ -549,10 +507,8 @@ def test_no_session_redispatch_limited_to_one():
 
 
 def test_no_session_redispatch_ignores_unrelated_attempts():
-    """通用 attempts 被无关回收路径自增，不得抑制 AC3 的自动重派。"""
     from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
 
-    # dispatched/running 回收与 _do_requeue 会把 attempts 抬到 >= MAX，但无 NO_SESSION 标记
     _seed_no_session("t_i3635_ns3", EVT_BASE + 12, errors="[]", attempts=5)
 
     _sweep_pending_self_report_timeouts()
@@ -564,7 +520,6 @@ def test_no_session_redispatch_ignores_unrelated_attempts():
 
 
 def test_no_session_redispatch_dedicated_count_blocks_second():
-    """专用计数已达到上限（即使 errors 标记被挤出窗口）仍阻止二次重派。"""
     from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
 
     _seed_no_session("t_i3635_ns4", EVT_BASE + 13, errors="[]", attempts=0,
@@ -578,13 +533,11 @@ def test_no_session_redispatch_dedicated_count_blocks_second():
 
 
 def test_redispatch_clears_pool_and_other_engine_claims(monkeypatch):
-    """重派清空 pool_engine_ids 后，另一健康引擎可真实认领（AC3 闭环）。"""
     from src.domains.runtime.engine.scheduler import _sweep_pending_self_report_timeouts
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
 
-    # 原池绑定到故障引擎 36355；重派后应降级广播
     _mk_engine(36355, tag="coding", busy=1)
     _mk_engine(36356, tag="coding")
     _mk_task("t_i3635_pool", "pending_self_report", seq=EVT_BASE + 14, ago=700,
@@ -601,8 +554,6 @@ def test_redispatch_clears_pool_and_other_engine_claims(monkeypatch):
     got = svc.claim_by_tag("coding", 36356)
     assert got and got["id"] == "t_i3635_pool", (
         f"重派后另一健康引擎必须能认领，实际 {got!r}")
-    # AC3 链路：认领即进入执行通道（running + 绑定新引擎 + started_at）。
-    # 会话建立/执行发生在 worker 侧（ACP session/new），非服务端单测边界。
     _after = _row("t_i3635_pool")
     assert _after[0] == "running", f"认领后应转 running 进入执行通道，实际 {_after[0]}"
     assert _after[6] == 36356, f"认领后 runtime_id 应绑定新引擎，实际 {_after[6]}"
@@ -610,7 +561,6 @@ def test_redispatch_clears_pool_and_other_engine_claims(monkeypatch):
 
 
 def test_batch_recover_stale_task_gets_full_hard_window(monkeypatch):
-    """batch_recover_stale_tasks 回收 dispatched → 同样刷新基线并重算 900s（补齐路径覆盖）。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
@@ -637,11 +587,6 @@ def test_batch_recover_stale_task_gets_full_hard_window(monkeypatch):
 
 
 def test_manual_redispatch_refreshes_queued_baseline_source_guard():
-    """Issue #3635：events.py 手工重派回队必须刷新 serial_wait_since 基线。
-
-    该路径仅在 plugin mode 下执行且依赖大量路由上下文，行为级覆盖成本高；
-    用源级守卫锁定 helper 调用，避免回队路径漏刷新后被陈旧 created_at 立即误判死。
-    """
     from src.domains.runtime.pipeline import redispatch_flow
 
     src = "".join(inspect.getsource(f) for f in (

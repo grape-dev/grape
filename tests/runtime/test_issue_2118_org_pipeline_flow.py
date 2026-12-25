@@ -1,15 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #2118 复审修复：组织节点 A2A / 建单预校验 / 自动推进 / 模板隔离。
-
-覆盖：
-- A2A 节点校验按 id 或 tag 命中组织节点（org_* / issue|coding|qa）。
-- 阶段推进表同时提供 id 与 tag 别名。
-- 建单前 scene_precheck 对 sid=0 的 org-* 技能复用官方内置包门禁。
-- 组织场景真实建单走通（不触发 skill_unresolvable）。
-- complete_task 按场景 next/handoff 自动推进（stage 未变时补 A2A）；
-  已显式交办（stage 已变）不重复派发；末节点置 pending_review。
-- org 官方模板不向普通仓库解析。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -54,7 +42,6 @@ ORG_NODES = [
 
 
 def _with_vod_node(nodes):
-    """在旧 3 节点模板前补 org_vod，模拟 Issue #2321 的 4 节点组织场景。"""
     vod = {
         "id": "org_vod", "tag": "vod", "skill": "vod-cli",
         "mode": "emit", "next": "org_intake", "handoff": "a2a",
@@ -78,7 +65,6 @@ def _patch_scene(monkeypatch, nodes=None, scene_id=SCENE_ID, scene_type="org"):
     return cfg
 
 
-# ---------------------------------------------------------------- A2A nodes
 
 def test_scene_node_check_matches_org_tag(monkeypatch):
     _patch_scene(monkeypatch)
@@ -99,11 +85,9 @@ def test_scene_node_order_exposes_id_and_tag_aliases(monkeypatch):
 
     order = _scene_node_order(ORG_REPO, 42)
 
-    # tag 键用于 A2A 阶段推进（stage 记录的是 tag）
     assert order["issue"] == "coding"
     assert order["coding"] == "qa"
     assert order["qa"] == "done"
-    # id 键保留兼容，值同样归一为下一节点角色
     assert order["org_intake"] == "coding"
     assert order["org_dispatch"] == "qa"
     assert order["org_aggregate"] == "done"
@@ -115,17 +99,11 @@ def test_scene_entry_role_bootstraps_first_node(monkeypatch):
     evt = {"issue_id": "#42", "payload": {"issue": {"number": 42}}}
     assert _scene_entry_role(ORG_REPO, evt) == "issue"
 
-    # 场景类型不再参与判定：标准场景同样按首节点启动（org_intake 的 tag=issue）
     _patch_scene(monkeypatch, nodes=ORG_NODES, scene_type="standard")
     assert _scene_entry_role(NORMAL_REPO, evt) == "issue"
 
 
 def test_scene_entry_role_standard_scene_non_vod_first_node(monkeypatch):
-    """标准场景首节点不是 vod（sre-only / qa 开头 / issue 开头）时按首节点启动。
-
-    旧实现在非 org 场景一律回落 vod，随后被 3.4 场景节点校验判 not_in_scene
-    静默丢弃（建单后零事件、零任务、卡片无提示）。
-    """
     evt = {"issue_id": "#7", "payload": {"issue": {"number": 7}}}
 
     for nodes, expect in (
@@ -140,7 +118,6 @@ def test_scene_entry_role_standard_scene_non_vod_first_node(monkeypatch):
 
 
 def test_scene_entry_role_skips_disabled_leading_node(monkeypatch):
-    """首节点被禁用时取下一个可派发节点，避免落到必然被 not_in_scene 拦下的角色。"""
     nodes = [
         {"id": "vod", "tag": "vod", "enabled": False},
         {"id": "qa", "tag": "qa", "next": "done", "handoff": "complete"},
@@ -152,7 +129,6 @@ def test_scene_entry_role_skips_disabled_leading_node(monkeypatch):
 
 
 def test_issue_opened_routes_standard_scene_first_node(monkeypatch):
-    """建单入口回归：标准场景首节点是 sre 时按 sre 起跑，不再回落 vod 被静默丢弃。"""
     nodes = [{"id": "sre", "tag": "sre", "next": "done", "handoff": "complete"}]
     cfg = {"scene_id": "sre-only-scene", "scene_type": "standard", "nodes": nodes}
     monkeypatch.setattr(pipeline_config, "get_pipeline_config", lambda *a, **kw: cfg)
@@ -169,7 +145,6 @@ def test_issue_opened_routes_standard_scene_first_node(monkeypatch):
 
 
 def test_scene_entry_role_routes_vod_for_four_node_template(monkeypatch):
-    """Issue #2321：4 节点组织场景首节点是 org_vod，入口必须路由 vod。"""
     _patch_scene(monkeypatch, nodes=ORG_NODES_V4)
 
     evt = {"issue_id": "#42", "payload": {"issue": {"number": 42}}}
@@ -186,7 +161,6 @@ def test_scene_entry_role_routes_vod_for_four_node_template(monkeypatch):
 
 
 def test_org_four_node_transition_vod_to_intake(monkeypatch):
-    """Issue #2321：org_vod 完成后自动推进到 org_intake（tag=issue）。"""
     _patch_scene(monkeypatch, nodes=ORG_NODES_V4)
 
     tr = pipeline_config.get_pipeline_transition(SCENE_ID, "vod", repo_key=ORG_REPO)
@@ -200,7 +174,6 @@ def test_org_four_node_transition_vod_to_intake(monkeypatch):
 
 
 def test_issue_opened_waits_scene_binding_before_org_routing(monkeypatch):
-    """issue_opened 不能在 set_issue_scene 落库前判定：等待后按 org 首节点启动。"""
     cfg = {"scene_id": SCENE_ID, "scene_type": "org", "nodes": ORG_NODES}
     monkeypatch.setattr(pipeline_config, "get_pipeline_config", lambda *a, **kw: cfg)
     _seq = iter(["", "", SCENE_ID])
@@ -217,7 +190,6 @@ def test_issue_opened_waits_scene_binding_before_org_routing(monkeypatch):
 
 
 def test_issue_opened_without_binding_stays_vod(monkeypatch):
-    """无场景绑定（普通 Issue）保持 vod 路由与推荐模式。"""
     monkeypatch.setattr(session_store, "get_issue_scene", lambda *a, **kw: ("", 0))
 
     evt = {"issue_id": "#43", "payload": {"issue": {"number": 43}}}
@@ -229,7 +201,6 @@ def test_issue_opened_without_binding_stays_vod(monkeypatch):
     assert is_recommend is True
 
 
-# ------------------------------------------------------------ precheck gate
 
 def _precheck_nodes():
     return [dict(n) for n in ORG_NODES]
@@ -259,16 +230,13 @@ def test_scene_precheck_still_blocks_unknown_skill(monkeypatch):
     assert any(p["reason_code"] == "skill_unresolvable" for p in out["problems"])
 
 
-# ------------------------------------------------------------- real create
 
 def test_org_scene_real_issue_creation_passes_precheck(monkeypatch):
-    """真实走 create_task_via_issue：预校验不 mock，org 技能靠内置包放行。"""
     import src.domains.runtime.issues_center as ic
 
     _patch_scene(monkeypatch)
     monkeypatch.setattr(ic, "_find_open_issue_by_title", lambda *a, **kw: None)
     monkeypatch.setattr(ic, "_post_gitcode_issue", lambda *a, **kw: {"number": 2188})
-    # D21/S32 收口后建单走 VcsApiClient.create_issue（_post_gitcode_issue 仅存量委托）
     from src.domains.runtime.vcs.api_client import VcsApiClient
     monkeypatch.setattr(VcsApiClient, "create_issue",
                         lambda self, title, body="", assignee="": {"number": 2188})
@@ -292,7 +260,6 @@ def test_org_scene_real_issue_creation_passes_precheck(monkeypatch):
     assert captured.get("called") is True
 
 
-# -------------------------------------------------------- auto advancement
 
 def _patch_advance(monkeypatch, *, stage, transition, events, stages, stage_sets,
                    dispatch_result=None):
@@ -354,7 +321,6 @@ def _transition_to(node, next_role="sre", next_id="sre", terminal=False):
 
 
 def test_auto_advance_requires_node_opt_in(monkeypatch):
-    """Issue #3688：节点未声明 auto_advance → 不兜底派发（回到技能自行交办语义）。"""
     events, stages, stage_sets = [], [], []
     dispatched = _patch_advance(
         monkeypatch, stage="qa",
@@ -369,7 +335,6 @@ def test_auto_advance_requires_node_opt_in(monkeypatch):
 
 
 def test_auto_advance_runs_when_node_opts_in(monkeypatch):
-    """节点显式 auto_advance=True 时保留 #2118 兜底派发。"""
     events, stages, stage_sets = [], [], []
     node = _plain_node(auto_advance=True)
     dispatched = _patch_advance(
@@ -387,7 +352,6 @@ def test_auto_advance_runs_when_node_opts_in(monkeypatch):
 
 
 def test_auto_advance_accepts_string_flag(monkeypatch):
-    """场景编辑页/接口可能以字符串下发，"true"/1 同样视为开启。"""
     events, stages, stage_sets = [], [], []
     node = _plain_node(auto_advance="true")
     _patch_advance(monkeypatch, stage="qa", transition=_transition_to(node),
@@ -399,7 +363,6 @@ def test_auto_advance_accepts_string_flag(monkeypatch):
 
 
 def test_terminal_pending_review_is_not_gated_by_opt_in(monkeypatch):
-    """末节点置 pending_review 属 Issue #656 既有语义，不受 auto_advance 开关影响。"""
     events, stages, stage_sets = [], [], []
     node = _plain_node(id="sre", skill="sre-cli", next="done", handoff="complete")
     _patch_advance(monkeypatch, stage="sre",
@@ -446,7 +409,6 @@ def test_auto_advance_terminal_node_goes_pending_review(monkeypatch):
 
 
 def test_auto_advance_aggregate_remaining_schedules_recheck(monkeypatch):
-    """聚合未全终态：不提前 pending_review，安排下一轮聚合。"""
     events, stages, stage_sets = [], [], []
     _patch_advance(
         monkeypatch, stage="qa",
@@ -472,7 +434,6 @@ def test_auto_advance_aggregate_remaining_schedules_recheck(monkeypatch):
 
 
 def test_aggregate_recheck_fast_path_dispatches_persisted_seq(monkeypatch):
-    """定时器快派：把已持久化的 queued 重排事件按 seq 推送（真源仍是持久化事件）。"""
     events, stages, stage_sets = [], [], []
     _patch_advance(
         monkeypatch, stage="qa",
@@ -498,7 +459,6 @@ def test_aggregate_recheck_fast_path_dispatches_persisted_seq(monkeypatch):
 
 
 def test_auto_advance_dispatch_failure_keeps_stage(monkeypatch):
-    """自动推进派发 failed：不回写 stage 到未运行的下游，并显式失败留痕。"""
     events, stages, stage_sets = [], [], []
     dispatched = _patch_advance(
         monkeypatch, stage="issue",
@@ -520,7 +480,6 @@ def test_auto_advance_dispatch_failure_keeps_stage(monkeypatch):
     assert fails and fails[0][0] == 777 and dispatched
 
 
-# --------------------------------------------------------- pipeline dispatch
 
 def test_pipeline_executor_resolves_org_node_by_tag(monkeypatch):
     import src.api.pipeline_executor as pe
@@ -549,7 +508,6 @@ def test_pipeline_executor_resolves_org_node_by_tag(monkeypatch):
     assert seen["node"]["tag"] == "coding"
 
 
-# ------------------------------------------------------- template isolation
 
 def test_org_official_template_not_resolved_for_normal_repo(monkeypatch):
     monkeypatch.setattr(pipeline_config, "_repo_is_org_repo", lambda repo_key: False)
@@ -570,10 +528,8 @@ def test_org_template_resolves_for_org_repo(monkeypatch):
     ]
 
 
-# --------------------------------------------- 本地 direct 收尾钩子对齐
 
 def test_run_auto_advance_hook_assembles_task_and_parses_output(monkeypatch):
-    """本地收尾入口：任务上下文装配 + 结构化产出解析后交给同一判定函数。"""
     captured = {}
 
     def _fake(task, output=None, result_text=""):
@@ -594,7 +550,6 @@ def test_run_auto_advance_hook_assembles_task_and_parses_output(monkeypatch):
 
 
 def test_local_executors_call_auto_advance_hook():
-    """本地 direct 两条收尾路径（event_pipeline / direct_executor）都必须调用钩子。"""
     root = os.path.join(os.path.dirname(__file__), "..", "..")
     for rel in ("src/domains/runtime/pipeline/event_pipeline.py",
                 "src/domains/runtime/engine/direct_executor.py"):
@@ -623,9 +578,7 @@ def test_official_market_lookup_excludes_org_scope(monkeypatch):
             db.commit()
 
 
-# ---------------------------------------------------- Issue #3688 opt-in
 def test_org_official_template_declares_auto_advance():
-    """组织官方模板必须显式声明 auto_advance，否则 #2118 兜底会在组织链条上失效。"""
     from src.domains.mgmt.pipeline_config import ORG_SCENE_NODES
     import json
     import os
@@ -637,6 +590,5 @@ def test_org_official_template_declares_auto_advance():
     cfg = json.load(open(cfg_path, encoding="utf-8"))
     org_nodes = cfg["scenes"]["org"]["nodes"]
     assert all(node.get("auto_advance") is True for node in org_nodes)
-    # 标准模板保持缺省（回到技能自行交办语义），交付类节点不得隐式自动推进
     default_nodes = cfg["scenes"]["default"]["nodes"]
     assert all(node.get("auto_advance") is None for node in default_nodes)

@@ -1,15 +1,3 @@
-"""#2789 回归：安装/启动链路必须清除外部 PYTHONPATH，且进程匹配用 arch 布局模块名。
-
-P0-1：容器注入 PYTHONPATH=/app 后 python -m 抢到错误 src，`grape --version` /
-worker 启动报 ModuleNotFoundError。安装脚本、启动脚本、生成的 START_SCRIPT 都要
-unset PYTHONPATH，Windows 版移除进程级 Env:PYTHONPATH；安装段还要显式带污染环境
-做一次 CLI smoke（顶部 unset 会抹掉前置条件，故 smoke 命令行自带 PYTHONPATH=/app）。
-
-附带回归：install-worker.sh 回滚/存活判定仍按旧扁平模块名 `src.runtime.agent`
-匹配，而本分支实际入口是 `src.domains.runtime.engine.agent` → pgrep 永不命中，
-安装每次都误判启动失败并回滚。pgrep 认新入口；pkill 必须新旧各杀一次
-（从旧扁平布局升级时旧 worker 不能被留下 → 双 worker）。
-"""
 import os
 import re
 import subprocess
@@ -30,7 +18,6 @@ def _read(path):
 
 
 def _cmd_lines(content, cmd):
-    """只取真实命令行的行（注释里提到命令名不算）。"""
     return [ln for ln in content.splitlines() if re.search(rf"(^|\s){cmd}\s+-f\b", ln)]
 
 
@@ -67,7 +54,6 @@ def test_pkill_lines_stop_both_flat_and_arch_layouts():
 
 
 def test_install_sh_cli_smoke_runs_with_polluted_pythonpath(tmp_path):
-    """显式带 PYTHONPATH=/app 跑安装后 CLI smoke（不是靠脚本顶部 unset）。"""
     content = _read(SH)
     begin, end = "# #2789 CLI smoke begin", "# #2789 CLI smoke end"
     assert begin in content and end in content
@@ -94,17 +80,12 @@ def test_install_sh_cli_smoke_runs_with_polluted_pythonpath(tmp_path):
 
 
 def test_empty_engines_is_warning_not_normal():
-    """#2789 验收②：engines=[] 必须英文 WARNING + 下一步指引。"""
     content = _read(SH)
     assert "which is normal" not in content
     assert "WARNING: RuntimeAgent registered with no execution engines" in content
     assert "install at least one engine" in content
 
 
-# ===== #2789 验收② 探针：日志来源 + 本次启动段 =====
-# root+systemd 分支的 unit 没有 StandardOutput，worker 日志只在 journal；
-# 末段只 grep data/worker.log 永不命中 → engines=[] 告警失效（QA 第二轮）。
-# 另：grep 必须只看本次启动之后的新行，旧残留不能误报。
 
 PROBE_BEGIN = "# #2789 engines probe begin"
 PROBE_END = "# #2789 engines probe end"
@@ -121,11 +102,6 @@ def _block(content, begin, end):
 
 
 def _run_engines_check(tmp_path, *, worker_log="", fresh_log="", journal="", systemd=True):
-    """把安装脚本的探针/判定区块抽出来真跑一遍，返回 CompletedProcess。
-
-    `worker_log` 是启动前就存在的旧内容（上一个版本写入的），`fresh_log` 在 boot 标记
-    之后追加——模拟「本次启动新写的行」，用来验证偏移量是否生效。
-    """
     content = _read(SH)
     boot = _block(content, BOOT_BEGIN, BOOT_END)
     probe = _block(content, PROBE_BEGIN, PROBE_END)
@@ -156,7 +132,6 @@ def _run_engines_check(tmp_path, *, worker_log="", fresh_log="", journal="", sys
 
 
 def test_systemd_path_reads_journal_for_empty_engines(tmp_path):
-    """root+systemd：日志在 journal（worker.log 为空），engines=[] 仍必须告警。"""
     r = _run_engines_check(
         tmp_path, journal="RuntimeAgent registered: engines=[] device=w1", systemd=True)
     assert r.returncode == 0, r.stderr
@@ -164,7 +139,6 @@ def test_systemd_path_reads_journal_for_empty_engines(tmp_path):
 
 
 def test_nohup_path_still_reads_worker_log(tmp_path):
-    """普通用户/容器：worker.log 是权威来源，行为保持不变。"""
     r = _run_engines_check(
         tmp_path, fresh_log="RuntimeAgent registered: engines=[] device=w1\n", systemd=False)
     assert r.returncode == 0, r.stderr
@@ -172,7 +146,6 @@ def test_nohup_path_still_reads_worker_log(tmp_path):
 
 
 def test_stale_worker_log_does_not_trigger_warning(tmp_path):
-    """升级场景：worker.log 里上一轮的 engines=[] 残留不得冒充本次启动结果。"""
     stale = "RuntimeAgent registered: engines=[] device=w1\n"
     r = _run_engines_check(
         tmp_path, worker_log=stale, journal="RuntimeAgent registered: engines=[opencode]",
@@ -182,7 +155,6 @@ def test_stale_worker_log_does_not_trigger_warning(tmp_path):
 
 
 def test_stale_worker_log_ignored_in_nohup_path(tmp_path):
-    """nohup 分支同样只认本次启动后的新行。"""
     stale = "RuntimeAgent registered: engines=[] device=w1\n"
     r = _run_engines_check(
         tmp_path, worker_log=stale,
@@ -192,7 +164,6 @@ def test_stale_worker_log_ignored_in_nohup_path(tmp_path):
 
 
 def test_engines_check_wiring_uses_probe_and_boot_marker():
-    """静态守卫：判定走统一探针；systemd 分支标注日志来源；启动前落 boot 标记。"""
     content = _read(SH)
     check = _block(content, CHECK_BEGIN, CHECK_END)
     assert "_worker_log_has" in check, "engines 判定必须走日志探针，不能只 grep worker.log"

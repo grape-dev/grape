@@ -1,9 +1,3 @@
-"""评审收敛项守卫（不回退）。
-1. 自检阈值必须是「0 条」才清 currentRepo（<2 会误伤单仓账号）；
-2. 诊断只打 console，不再把客户端缓存写进 /api/health 查询串；
-3. getAccountWide 死 API 已删除；
-4. 0 托管仓库账号的看门狗不得空转重试。
-"""
 import os
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")

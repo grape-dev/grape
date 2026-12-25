@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""存量空 result failed 事件打 legacy 标记（Issue #476 一次性脚本）。
-
-背景：历史失败事件（#476 修复前产生）result 为空/缺失，事件列表出现"无法解释的红"。
-原始失败信息已丢失，无法回填真实原因，统一标记 legacy 以区分存量/增量口径：
-- result 置 `[legacy] 历史失败事件未记录原因（#476 存量标记）`
-- payload 追加 {"_legacy_fail": true, "_legacy_marked_at": "<ts>"}（幂等：已标记跳过）
-
-用法：
-    python3 scripts/backfill_legacy_failed_events.py --dry-run       # 只统计不写
-    python3 scripts/backfill_legacy_failed_events.py --apply         # 实际标记
-    python3 scripts/backfill_legacy_failed_events.py --apply --repo gitcode:owner/repo  # 限定仓库
-
-口径：status='failed' AND (result IS NULL OR TRIM(result)='') AND result NOT LIKE '[legacy]%'
-"""
 import argparse
 import json
 import os
@@ -24,7 +10,7 @@ sys.path.insert(0, ROOT)
 
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 LEGACY_REASON = "[legacy] 历史失败事件未记录原因（#476 存量标记）"
 
@@ -68,7 +54,7 @@ def main():
             except Exception:
                 payload = {}
             if payload.get("_legacy_fail"):
-                continue  # 幂等：已标记跳过
+                continue
             payload["_legacy_fail"] = True
             payload["_legacy_marked_at"] = ts
             c.execute(

@@ -1,12 +1,3 @@
-"""Issue #7455 R5：legacy_env 通道计数的心跳写侧行为回归。
-
-worker 无 /metrics，legacy_env 的 401/403 累计量只能随心跳落列（迁移 202612180001）
-再由 insight 转节点序列。本测试钉住两态（harness 同 #6887 proc orphan 心跳写侧）：
-
-- 携带 ``vcs_legacy_auth_failures_*`` → 落 ``runtime_credentials``；
-- 字段为 ``None``（最小在线态心跳不上报）→ **不覆盖**旧值，否则每 15~20s 的在线态
-  心跳就把累计量刷成 0。
-"""
 import asyncio
 import sqlite3
 import threading

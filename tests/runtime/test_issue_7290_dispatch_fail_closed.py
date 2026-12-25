@@ -1,12 +1,3 @@
-"""Issue #7290：target_base_sha_unresolved 派发 fail-closed + 同 Issue 派发互斥。
-
-覆盖验收路径：
-- 基线不可解析 → 派发在建会话前阻断，事件落 failed/failure_info 并带原因码；
-- 真实 ``apply_a2a_sha_authority`` 解析失败把 unresolved 写回卡片后闸门阻断，
-  重新解析成功写回 sha 后放行并只产生单个会话；
-- 同 Issue 已有一条 coding 派发在跑 → 后到者 skipped=duplicate_dispatch_inflight
-  并指向在跑会话，不产生第二个会话（含高 seq 先跑、低 seq 后补派的乱序）。
-"""
 import uuid
 
 from src.kernel.session_manager import db, db_lock
@@ -79,8 +70,6 @@ class TestBaseShaGate:
         assert len(enqueued) == 1, enqueued
 
     def test_undeclared_base_is_not_blocked(self, patch_dispatch):
-        """未声明目标分支（target_branch_unresolved）不是「已知基线解析失败」，
-        不拦下正常派发；只对已声明基线的解析失败 fail-closed。"""
         enqueued = []
         patch_dispatch(enqueued=enqueued)
         repo = _repo("nobase")
@@ -115,7 +104,6 @@ class TestBaseShaGate:
         assert enqueued == [1], "未声明基线的解析结果不应被基线闸阻断"
 
     def test_non_coding_agent_is_not_blocked_by_base_gate(self, patch_dispatch):
-        """qa 等非建 PR 卡不因 base 解析失败被拦（避免误伤正常移交）。"""
         enqueued = []
         patch_dispatch(enqueued=enqueued)
         from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
@@ -133,8 +121,6 @@ class TestBaseShaGate:
         assert enqueued == [1], "非 coding 卡不应被基线闸阻断"
 
     def test_real_apply_unresolved_then_resolved(self, monkeypatch, patch_dispatch):
-        """不 stub apply：解析失败 → 真实 apply 写 unresolved → 闸门阻断；
-        重新解析成功 → apply 写回 sha → 放行，只产生单个会话。"""
         enqueued = []
         patch_dispatch(enqueued=enqueued, stub_apply=False)
         calls = {"n": 0}
@@ -195,7 +181,6 @@ class TestIssueDispatchLease:
         assert skips and f"existing_seq={s1}" in skips[-1][0], skips
 
     def test_late_lower_seq_yields_to_running_higher_seq(self, patch_dispatch):
-        """乱序/补派：高 seq 先拿到会话，低 seq 随后派发也必须让位（≤1 会话）。"""
         enqueued = []
         patch_dispatch(enqueued=enqueued)
         repo = _repo("reorder")

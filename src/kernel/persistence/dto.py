@@ -1,9 +1,3 @@
-"""Repository 出入 DTO（D53 评审项：ORM 实体不出口）。
-
-形态标准（业界 lotus-core Output-Shape 先例）：Repository 公开方法只返回
-本模块 dataclass / primitive；ORM row 仅在仓储内部使用。守卫用例静态
-扫描返回注解。
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -66,16 +60,10 @@ class RepoCredentialDTO:
 
 @dataclass(frozen=True)
 class SystemCredentialDTO:
-    """D100 批 1：系统/组织级凭据记录。
-
-    value 字段为**解密后明文**——DTO 只由门面构造（repositories 层拿到的是
-    ORM 密文，解密在门面完成），任何绕过门面的读取点都会拿到密文而非明文，
-    这是刻意的失败形态（错用立刻可见，不会静默泄露也不会静默误用）。
-    """
     id: str
     scope_type: str
     scope_id: str
     cred_type: str
-    value: str = ""          # 解密后明文（仅门面构造路径）
+    value: str = ""
     created_at: str = ""
     updated_at: str = ""

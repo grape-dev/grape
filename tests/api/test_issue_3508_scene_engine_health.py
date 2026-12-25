@@ -1,15 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #3508 回归：场景引擎健康双指标（健康分不足 / 物理不可达）与报错兜底。
-
-覆盖（对应 Spec 验收）：
-1. 物理不可达：离线引擎 → engines[].reachability=unreachable、reason 含「物理不可达」，
-   节点计入 offline_nodes。
-2. 健康分不足：引擎在线可达但健康分低于派发阈值 → reason 含「健康分不足」，
-   节点计入 low_score_nodes（与 offline_nodes 分列）。
-3. 接口报错兜底：get_pipeline_config 抛异常 → 2xx {degraded, error}，不再裸 500。
-4. 绑定修改校验：非法/悬空 engine id 落库前被清洗（_sanitize_scene_engine_ids）；
-   QA 节点提取对非 dict 脏节点不再 AttributeError（_scene_node_field）。
-"""
 import os
 import sys
 import uuid
@@ -38,7 +26,6 @@ def client():
     now = datetime.now(timezone.utc).isoformat()
     with db_lock:
         c = db.cursor()
-        # 两个测试引擎：一台离线（物理不可达）、一台在线低分（健康分不足）
         c.execute("DELETE FROM runtime_health_scores WHERE runtime_id IN "
                   "(SELECT id FROM agent_runtimes WHERE name LIKE 'i3508-rt-%')")
         c.execute("DELETE FROM engine_capabilities WHERE runtime_id IN "
@@ -53,17 +40,14 @@ def client():
         db.commit()
         c.execute("SELECT id, name FROM agent_runtimes WHERE name LIKE 'i3508-rt-%'")
         ids = {r[1]: r[0] for r in c.fetchall()}
-        # 能力标签：两台测试引擎均登记 all 通配（写侧角色能力校验用）
         for _rid in ids.values():
             c.execute("INSERT OR REPLACE INTO engine_capabilities "
                       "(runtime_id, tag, enabled) VALUES (?, 'all', 1)", (_rid,))
-        # 健康分：低分引擎 10 分（阈值默认 30）
         c.execute("INSERT OR REPLACE INTO runtime_health_scores "
                   "(runtime_id, health_score, total_tasks, failed_tasks, completed_tasks, "
                   "consecutive_failures, failure_rate, last_status, window_days, updated_at) "
                   "VALUES (?, 10, 50, 40, 10, 0, 0.8, '', 7, ?)",
                   (ids["i3508-rt-lowscore"], now))
-        # 离线引擎给一个满分档（健康分高但物理不可达——两类异常语义必须分列）
         c.execute("INSERT OR REPLACE INTO runtime_health_scores "
                   "(runtime_id, health_score, total_tasks, failed_tasks, completed_tasks, "
                   "consecutive_failures, failure_rate, last_status, window_days, updated_at) "
@@ -90,7 +74,6 @@ def _scene_status(scene_id, nodes, repo_key=_REPO_KEY):
 
 
 class TestPhysicallyUnreachable:
-    """回归①：物理不可达（健康分达标但引擎不可达，对应线上事件，序号已脱敏）。"""
 
     def test_offline_engine_unreachable_with_reason(self, client):
         rid = client["ids"]["i3508-rt-offline"]
@@ -103,14 +86,11 @@ class TestPhysicallyUnreachable:
         entry = next(e for e in status["engines"] if e["id"] == rid)
         assert entry["reachability"] == "unreachable"
         assert "物理不可达" in entry["reason"]
-        # 健康分字段恒在（结构化返回 {health_score, reachability, reason}）
         assert entry["health_score"] == 100
-        # 全离线节点不误入「健康分不足」口径（双指标分列）
         assert status["low_score_nodes"] == []
 
 
 class TestHealthScoreLow:
-    """回归②：健康分不足（引擎在线可达但健康分低于派发阈值，对应线上事件，序号已脱敏）。"""
 
     def test_reachable_low_score_node_classified(self, client):
         rid = client["ids"]["i3508-rt-lowscore"]
@@ -122,13 +102,11 @@ class TestHealthScoreLow:
         assert entry["reachability"] == "reachable"
         assert entry["health_score"] == 10
         assert "健康分不足" in entry["reason"]
-        # 双指标分列：健康分不足计入 low_score_nodes，不计入 offline_nodes
         assert status["low_score_nodes"] == ["sre"]
         assert status["offline_nodes"] == []
 
 
 class TestDegradedNot500:
-    """回归③：配置读取异常 → 2xx {degraded, error}，不再裸 500（接口错误兜底）。"""
 
     def test_route_degrades_on_config_error(self, client):
         from fastapi.testclient import TestClient
@@ -146,7 +124,6 @@ class TestDegradedNot500:
 
 
 class TestSanitizeAndNodeField:
-    """回归④：绑定修改候选范围清洗 + QA 节点提取不再对脏节点 500。"""
 
     def test_sanitize_drops_invalid_and_missing_ids(self, client):
         from src.domains.mgmt.routes.scenes import _sanitize_scene_engine_ids
@@ -158,7 +135,6 @@ class TestSanitizeAndNodeField:
         ]
         out = _sanitize_scene_engine_ids(nodes)
         assert out[0]["engine_runtime_ids"] == [good]
-        # 非 dict 节点原样保留（历史数据兼容）
         assert out[1] == "legacy-dirty-node"
 
     def test_scene_node_field_safe_for_dirty_nodes(self, client):
@@ -174,7 +150,6 @@ class TestSanitizeAndNodeField:
 
 
 class TestUpdateSceneBindingSanitize:
-    """回归⑤：绑定修改——悬空引擎 ID 清洗 + SRE 清洗后为空显式 400（保存生效语义）。"""
 
     def test_update_scene_drops_dangling_engine_ids(self, client):
         from fastapi.testclient import TestClient
@@ -191,21 +166,18 @@ class TestUpdateSceneBindingSanitize:
             db.commit()
         try:
             with TestClient(app) as tc:
-                # 非 SRE 节点全部悬空：显式 400（不允许静默清空为空绑定=广播）
                 r = tc.put("/api/scenes/i3508-s3?repo=i3508/repo1", json={
                     "nodes": [{"id": "coding", "tag": "coding", "skill": "",
                                "engine_runtime_ids": [999999, "abc"]}],
                 })
                 assert r.status_code == 400, r.text
                 assert "不存在" in (r.json().get("detail") or {}).get("message", "")
-                # SRE 节点全部悬空：同样显式 400 让用户重选
                 r2 = tc.put("/api/scenes/i3508-s3?repo=i3508/repo1", json={
                     "nodes": [{"id": "sre", "tag": "sre", "skill": "",
                                "engine_runtime_ids": [999999]}],
                 })
                 assert r2.status_code == 400
                 assert "不存在" in (r2.json().get("detail") or {}).get("message", "")
-                # 部分悬空 + 部分有效：保存成功，落库仅保留有效 ID（真实生效）
                 good = client["ids"]["i3508-rt-lowscore"]
                 r3 = tc.put("/api/scenes/i3508-s3?repo=i3508/repo1", json={
                     "nodes": [{"id": "coding", "tag": "coding", "skill": "",
@@ -227,7 +199,6 @@ class TestUpdateSceneBindingSanitize:
                 db.commit()
 
 class TestMultiEngineClassification:
-    """回归⑥：多引擎节点双指标分类完整 + reason 采用结构化 health_reason。"""
 
     def test_mixed_reachable_low_and_unreachable_classified_low_score(self, client):
         offline = client["ids"]["i3508-rt-offline"]
@@ -235,7 +206,6 @@ class TestMultiEngineClassification:
         nodes = [{"id": "qa", "tag": "qa", "enabled": True,
                   "engine_runtime_ids": [offline, low]}]
         status = _scene_status("i3508-mix", nodes)
-        # 有可达低分引擎 → 归入健康分不足；不是全部物理不可达
         assert status["low_score_nodes"] == ["qa"]
         assert status["offline_nodes"] == []
 
@@ -274,7 +244,6 @@ class TestMultiEngineClassification:
             db.commit()
             c.execute("SELECT id FROM agent_runtimes WHERE name='i3508-rt-cf'")
             rid = c.fetchone()[0]
-            # 分数满分但连败超限 → health_reason=consecutive_failures（非低分）
             c.execute("INSERT OR REPLACE INTO runtime_health_scores "
                       "(runtime_id, health_score, total_tasks, failed_tasks, completed_tasks, "
                       "consecutive_failures, failure_rate, last_status, window_days, updated_at) "
@@ -304,7 +273,6 @@ class TestMultiEngineClassification:
 
 
 class TestUidBindingPreserved:
-    """回归⑦：engine_runtime_ids 内的合法 36 位 UID 不被清洗丢弃（#646 兼容）。"""
 
     def test_update_scene_preserves_uid_string_binding(self, client):
         from fastapi.testclient import TestClient
@@ -322,7 +290,6 @@ class TestUidBindingPreserved:
                 "VALUES ('i3508-s4', 'I3508 S4', ?, '[]', 1, 0)", (_REPO_KEY,))
             db.commit()
         try:
-            # uid→id 解析成功（模拟 #646 UID 绑定）；升格 uid 回读不可用 → 保留 ids 落库
             with patch("src.domains.mgmt.user.db.get_runtime_id_by_engine_uid",
                        return_value=good), \
                  patch("src.domains.mgmt.user.db.get_engine_uid_by_runtime_id",
@@ -349,7 +316,6 @@ class TestUidBindingPreserved:
 
 
 class TestHealthQueryFailure:
-    """回归⑧：健康行查询异常 → unknown 降级，不误报物理不可达 / 不计入 offline_nodes。"""
 
     def test_query_failure_not_counted_as_offline(self, client):
         rid = client["ids"]["i3508-rt-lowscore"]
@@ -366,7 +332,6 @@ class TestHealthQueryFailure:
         assert "暂不可用" in entry["reason"]
 
     def test_health_read_is_side_effect_free(self, client):
-        """GET 查询路径不现算落表：无健康档时 health_score=None 且不写 runtime_health_scores。"""
         from src.domains.mgmt.routes.scenes import _engine_health_entry
         from src.kernel.session_manager import db, db_lock
 

@@ -1,20 +1,8 @@
-"""Issue #4362：finish artifact 服务端权威校验 + run_id 贯穿——单测。
-
-覆盖（Spec 验收第 5 条）：
-- 声明解析：分组 schema / 字符串简写 / 未知键忽略 / 未知 source warning /
-  空声明与未声明 → 不校验 / 同组重复 key（运行侧 warning + 保存端 strict 400）；
-- validate：pass / missing 两分支；commit.trailer / pr.marker 回读缺失回指；
-- 灰度降级：客户端版本低于门槛 → active=False（不 409），enforce=false 同；
-- artifact_required 与 stale_run code 区分（409 detail.code 为字符串命名空间）；
-- fail-open：场景 fallback / 节点未匹配 / 场景解析失败 → 不拦截；
-- run 标记解析：trailer 双写法、PR body HTML 注释块、纯文本退化、generation。
-"""
 import pytest
 
 from src.domains.runtime.engine import node_artifacts as na
 
 
-# --------------------------------------------------------------------- 声明解析
 
 class TestParseDeclaration:
     def test_undeclared_node_not_validated(self):
@@ -30,7 +18,7 @@ class TestParseDeclaration:
             "required": [{"key": "branch", "source": "git", "desc": "目标分支"},
                          {"key": "commit", "source": "git"}],
             "optional": [{"key": "pr", "source": "vcs"}],
-            "future_field": {"x": 1},  # 未知键忽略
+            "future_field": {"x": 1},
         }})
         assert decl["enforce"] is True
         assert [e["key"] for e in decl["required"]] == ["branch", "commit"]
@@ -72,12 +60,10 @@ class TestParseDeclaration:
         nodes = [{"id": "coding", "artifacts": {"required": ["branch", "branch"]}}]
         with pytest.raises(ValueError, match="重复 key"):
             na.strict_check_nodes(nodes)
-        # 不同组同 key 合法
         assert na.strict_check_nodes(
             [{"id": "coding", "artifacts": {"required": ["branch"], "optional": ["branch"]}}]) is None
 
 
-# --------------------------------------------------------------------- 校验主体
 
 class TestValidate:
     DECL = {"enforce": True,
@@ -129,11 +115,9 @@ class TestValidate:
         assert na.check_commit_trailer(msg, "r1", 1) == ["commit.trailer"]
         assert na.check_commit_trailer(msg, "r1", 2) == []
         assert na.check_commit_trailer(msg, "other", 2) == ["commit.trailer"]
-        # 无 run_id（未生成）→ 跳过
         assert na.check_commit_trailer(msg, "", 0) == []
 
 
-# --------------------------------------------------------------------- run 标记
 
 class TestRunMarker:
     def test_commit_trailer_format(self):
@@ -146,7 +130,6 @@ class TestRunMarker:
         assert na.extract_run_marker(body)["generation"] == 3
 
     def test_plain_text_degraded_match(self):
-        # GitCode 剥离 HTML 注释后：纯文本 Grape-Run-Id 行 / 下划线写法仍命中
         assert na.extract_run_marker("Grape-Run-Id: xyz")["run_id"] == "xyz"
         assert na.extract_run_marker("grape_run_id=xyz")["run_id"] == "xyz"
         assert na.extract_run_marker("GRAPE-RUN-ID: xyz")["run_id"] == "xyz"
@@ -156,7 +139,6 @@ class TestRunMarker:
         assert na.extract_run_marker("nothing here")["run_id"] == ""
 
 
-# --------------------------------------------------------------------- 灰度/fail-open
 
 class TestGateEvaluation:
     TASK = {"id": "t1", "repo_key": "gitcode:o/r", "agent_type": "coding", "issue_id": "#1"}
@@ -175,7 +157,7 @@ class TestGateEvaluation:
         out = na.evaluate_finish_gate(task=self.TASK, scene_cfg=self.SCENE,
                                       artifacts=[], client_version="0.0.1")
         assert out["active"] is False
-        assert out["missing"]  # 有缺项但不拦截（artifacts_warnings 附加）
+        assert out["missing"]
 
     def test_enforce_false_degrades(self):
         scene = {"fallback": False, "nodes": [
@@ -217,11 +199,9 @@ class TestGateEvaluation:
         monkeypatch.setenv("GRAPE_ARTIFACT_GATE_VERSION", "9.9.9")
         assert na.client_version_ok("0.0.1") is False
         assert na.client_version_ok("9.9.9") is True
-        # 未上报版本 → 视为旧客户端（只警告）
         assert na.client_version_ok("") is False
 
 
-# --------------------------------------------------------------------- 提取器
 
 class TestExtractors:
     def test_extract_pr_numbers(self):
@@ -231,15 +211,13 @@ class TestExtractors:
     def test_extract_commit_refs(self):
         arts = ["commit abcdef1234567890", {"sha": "0123456789abcdef"}, "branch feat/x"]
         refs = na.extract_commit_refs(arts)
-        assert refs[0] == "abcdef1234567890"  # sha 优先
+        assert refs[0] == "abcdef1234567890"
         assert "feat/x" in refs and "0123456789abcdef" in refs
 
 
-# --------------------------------------------------------------------- 409 code 命名空间
 
 class TestCodeNamespace:
     def test_artifact_required_code_is_string_not_stale_run(self):
-        """artifact_required 与 #4361 的 stale_run 同为 409 字符串 code，必须可区分。"""
         detail = {"code": "artifact_required", "missing": ["branch"],
                   "required": ["branch"], "node": "coding"}
         assert detail["code"] == "artifact_required"
@@ -247,7 +225,6 @@ class TestCodeNamespace:
 
 
 class TestRouteGatePlumbing:
-    """路由层闸门封装：场景解析 + 回读上下文组装 + 409 detail 口径。"""
 
     def test_evaluate_finish_artifacts_409_detail(self, monkeypatch):
         from src.domains.runtime.routes import tasks as tasks_mod
@@ -262,14 +239,12 @@ class TestRouteGatePlumbing:
         out = tasks_mod._evaluate_finish_artifacts(
             task, tasks_mod.TaskSelfCompleteBody(client_version="9.9.9", artifacts=[]))
         assert out["active"] is True and out["missing"] == ["branch", "commit"]
-        # 409 body 与 stale_run 同字符串命名空间、按 code 可分派
         detail = {"code": "artifact_required", "message": "产物声明校验未通过",
                   "missing": out["missing"], "required": out["required"],
                   "node": out["node"]}
         assert detail["code"] == "artifact_required"
 
     def test_external_report_path_records_artifacts_missing_not_409(self, monkeypatch):
-        """外部结论上报不 409：缺项写入 events.payload.artifacts_missing。"""
         from src.domains.runtime.routes import tasks as tasks_mod
         captured = {}
 
@@ -309,7 +284,6 @@ class TestRouteGatePlumbing:
         assert captured["payload"].get("artifacts_missing") == ["decision"]
 
 
-# --------------------------------------------------------------------- run_identity
 
 class TestRunIdentity:
     def test_new_run_id_shape(self):
@@ -323,10 +297,8 @@ class TestRunIdentity:
         assert ensure_task_run("") == ("", 0)
 
 
-# --------------------------------------------------------------------- S5 启发式精度
 
 class TestPresenceHeuristic:
-    """QA S5：branch 关键字优先、commit 仅接受 commit/sha 语义或完整 40 位 sha。"""
 
     def test_branch_with_numeric_suffix_not_commit(self):
         key, _ = na._presence_from_entry("branch release/20261125")
@@ -338,7 +310,6 @@ class TestPresenceHeuristic:
     def test_commit_requires_semantics_or_full_sha(self):
         assert na._presence_from_entry("commit abcdef1")[0] == "commit"
         assert na._presence_from_entry("a" * 40)[0] == "commit"
-        # 裸 8 位 hex（如分支名片段）不再被当成 commit
         assert na._presence_from_entry("deadbeef")[0] == ""
 
     def test_validate_branch_present_commit_missing(self):
@@ -350,12 +321,10 @@ class TestPresenceHeuristic:
         assert "branch" not in out["missing"] and "commit" in out["missing"]
 
 
-# --------------------------------------------------------------------- S1 deploy_evidence by-source
 
 class TestDeployEvidenceBySource:
     def test_by_source_skips_skill_gate(self):
         from src.domains.runtime.engine.deploy_evidence import check_deploy_evidence
-        # 非部署 skill 名，但节点显式声明 source=deploy_evidence → 仍执行校验
         res = check_deploy_evidence(
             {"skill": "qa", "prompt": "review code", "result_text": "ok",
              "env_extra": {"EXPECTED_VERSION": "1.0"}, "runtime_id": 0},
@@ -382,7 +351,6 @@ class TestDeployEvidenceBySource:
         assert "deploy_evidence.evidence" in out["missing"]
 
 
-# --------------------------------------------------------------------- S3 event payload 序列化
 
 class TestEventPayloadSerialization:
     def test_compact_dump_matches_like_pattern(self):
@@ -402,7 +370,6 @@ class TestEventPayloadSerialization:
         assert spaced.strip("%") in legacy
 
 
-# --------------------------------------------------------------------- S2 runs 返回体整形
 
 class TestRunsResponseShape:
     def test_shape_commits_has_sha_and_branch(self):
@@ -423,9 +390,6 @@ class TestRunsResponseShape:
 
 
 def test_undeclared_node_no_vcs_readback_call():
-    """架构闸 Critical-1 回归：节点未声明 artifacts（存量场景绝大多数）时，
-    finish 闸门不得发起任何外部 VCS 回读——readback 惰性化后 validate
-    对无 commit/pr required 的声明根本不解析可调用。"""
     from src.domains.runtime.engine import node_artifacts as na
     calls = []
     scene_cfg = {"nodes": [{"id": "vod", "next": []}]}

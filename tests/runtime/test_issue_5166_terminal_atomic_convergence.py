@@ -1,11 +1,3 @@
-"""Issue #5166：任务终态与事件终态同事务收敛。
-
-覆盖验收（Issue #5166 Spec v2 comment 205525580）：
-- AC1 任务先写终态、事件仍 running → 同事务收敛，事件 result 无补偿文案；
-- AC2 模拟回报写 DB 失败 1 次 → 短退避重试后成功收敛，不产生「原始回报丢失」；
-- AC3 重复触发收敛 → 幂等 noop，无重复写入；
-- AC4 重试耗尽 → failure_phase=cascade_converge 精确归因。
-"""
 import json
 from datetime import datetime, timezone
 
@@ -78,11 +70,9 @@ def _failure_info(raw):
     return json.loads(raw) if raw else {}
 
 
-# ------------------------------------------------------------------ AC1
 
 
 def test_same_transaction_converges_with_real_result_not_compensation():
-    """任务终态写与事件终态写同事务；有真实结论时不写补偿文案。"""
     _insert_event(51660, status="running")
     _insert_task("task-5166-a", 51660, status="running")
     service.update_task_status("task-5166-a", "completed", exit_code=0,
@@ -96,11 +86,9 @@ def test_same_transaction_converges_with_real_result_not_compensation():
     assert int(row[3]) == 1
 
 
-# ------------------------------------------------------------------ AC2
 
 
 def test_transient_cascade_failure_retries_and_converges(monkeypatch):
-    """首次级联写失败 → 事务回滚并短退避重试，第二次成功收敛。"""
     _insert_event(51661, status="running")
     _insert_task("task-5166-b", 51661, status="running")
     _real = service._cascade_event_terminal
@@ -123,11 +111,9 @@ def test_transient_cascade_failure_retries_and_converges(monkeypatch):
     assert not row[1].startswith(cascade.CASCADE_NOTICE)
 
 
-# ------------------------------------------------------------------ AC3
 
 
 def test_repeated_convergence_is_idempotent_noop():
-    """事件已终态后重复收敛 → noop，不重写结果。"""
     _insert_event(51662, status="running")
     _insert_task("task-5166-c", 51662, status="completed", exit_code=0,
                  result_text="Agent 结论：幂等基线")
@@ -141,11 +127,9 @@ def test_repeated_convergence_is_idempotent_noop():
     assert row_after[5] == row_before[5], "completed_at 不得被二次写入"
 
 
-# ------------------------------------------------------------------ AC4
 
 
 def test_retry_exhaustion_records_failure_phase(monkeypatch):
-    """级联始终失败 → 任务终态仍提交，事件侧写 failure_phase=cascade_converge。"""
     _insert_event(51663, status="running")
     _insert_task("task-5166-d", 51663, status="running")
     calls = {"n": 0}
@@ -167,7 +151,6 @@ def test_retry_exhaustion_records_failure_phase(monkeypatch):
 
 
 def test_converge_exhaustion_returns_failed_with_failure_phase(monkeypatch):
-    """converge_event_to_task 重试耗尽 → status=failed 且 failure_phase 可读。"""
     _insert_event(51664, status="running")
     _insert_task("task-5166-e", 51664, status="completed", exit_code=0,
                  result_text="Agent 结论：补偿基线")
@@ -182,11 +165,9 @@ def test_converge_exhaustion_returns_failed_with_failure_phase(monkeypatch):
     assert info.get("phase") == cascade.FAILURE_PHASE_CASCADE_CONVERGE
 
 
-# ------------------------------------------------------------------ T4
 
 
 def test_synthesized_compensation_remains_structured_not_agent_conclusion():
-    """无真实结论的补偿仍保留可观测文案，但语义由结构化字段承载。"""
     _insert_event(51665, status="running")
     _insert_task("task-5166-f", 51665, status="completed", exit_code=0,
                  result_text="")
@@ -201,15 +182,9 @@ def test_synthesized_compensation_remains_structured_not_agent_conclusion():
     assert meta["result_kind"] == "system_compensation_synthesized"
     assert meta["is_agent_conclusion"] is False
 
-# --------------------------------------------------- 复审 Required-1/Required-2
 
 
 def test_last_attempt_success_does_not_carry_cascade_phase(monkeypatch):
-    """末次尝试成功时不得预传 cascade_converge 归因（Required-1）。
-
-    failed 任务 + 真实结论，首次级联失败、末次成功：事件已真实收敛，
-    failure_info.phase 不能是 cascade_converge。
-    """
     _insert_event(51666, status="running")
     _insert_task("task-5166-g", 51666, status="running")
     _real = service._cascade_event_terminal
@@ -233,7 +208,6 @@ def test_last_attempt_success_does_not_carry_cascade_phase(monkeypatch):
 
 
 def test_converge_last_attempt_success_has_no_cascade_phase(monkeypatch):
-    """converge_event_to_task 末次成功同样不得带 cascade_converge（Required-1）。"""
     _insert_event(51667, status="running")
     _insert_task("task-5166-h", 51667, status="failed", exit_code=1,
                  result_text="Agent 结论：失败但真实结论已补偿回填")
@@ -255,7 +229,6 @@ def test_converge_last_attempt_success_has_no_cascade_phase(monkeypatch):
 
 
 def test_atomic_retry_delay_applies_jitter(monkeypatch):
-    """短退避必须带抖动，避免多副本同相位重试再次撞锁（Required-2）。"""
     monkeypatch.setenv("CASCADE_ATOMIC_RETRY_BASE_SECONDS", "0.1")
     monkeypatch.setenv("CASCADE_ATOMIC_RETRY_JITTER_RATIO", "0.5")
     delays = {cascade.atomic_retry_delay(1) for _ in range(100)}
@@ -264,7 +237,6 @@ def test_atomic_retry_delay_applies_jitter(monkeypatch):
 
 
 def test_atomic_retry_delay_jitter_can_be_disabled(monkeypatch):
-    """抖动比例 0 时保持确定性指数值（可运维关闭抖动）。"""
     monkeypatch.setenv("CASCADE_ATOMIC_RETRY_BASE_SECONDS", "0.1")
     monkeypatch.setenv("CASCADE_ATOMIC_RETRY_JITTER_RATIO", "0")
     assert cascade.atomic_retry_delay(1) == pytest.approx(0.1)

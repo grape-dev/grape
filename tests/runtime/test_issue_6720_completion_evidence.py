@@ -1,10 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6720：完成证据判定器的边界用例。
-
-端到端收尾（覆盖行为）在 test_issue_6720_completion_end_to_end.py 验证；
-本文件只保留纯判定器上、端到端难以构造的边界：合成诊断不算一手错误帧、
-未知 next_step 不构成完成证据、空自述维持 none、自指 next_step 不推进。
-"""
 from __future__ import annotations
 
 import os
@@ -12,7 +5,7 @@ import os
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
 
-from src.domains.runtime.engine import completion_evidence as ce  # noqa: E402
+from src.domains.runtime.engine import completion_evidence as ce
 
 
 def test_synthetic_diagnostics_not_real_error():

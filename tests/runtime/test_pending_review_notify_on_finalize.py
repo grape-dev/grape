@@ -1,9 +1,3 @@
-"""待审核通知：末节点全绿收口必须主动触达用户。
-
-全绿收口只写 status/stage 不进任何通知通道时，结论里带阻塞
-（如「部署未完全成功：公网访问地址未生成」）的单会静默躺在待审核列。
-本用例覆盖该路径的通知调度与幂等。
-"""
 import json
 import os
 from unittest.mock import patch
@@ -11,8 +5,8 @@ from unittest.mock import patch
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock          # noqa: E402
-from src.api.db_setup import init_database                  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.api.db_setup import init_database
 
 _REPO = "gitcode:org/notifygate"
 _NUM = 9701
@@ -72,7 +66,6 @@ def _seed(status="processing", stage="sre"):
 
 
 def _finalize_with_notify_spy(calls, issue_number=_NUM):
-    """跑一次收口，把通知调度替换成记录器（只替换 core 侧调用点）。"""
     import src.domains.runtime.issues_center as _ic_core
 
     def _spy(repo_key, issue_number, review_points="", references=""):
@@ -84,7 +77,6 @@ def _finalize_with_notify_spy(calls, issue_number=_NUM):
 
 
 def _seed_ident(status="processing", stage="sre"):
-    """按 gitee 字符串 ident 建档与落事件（events.issue_id='#IK*'）。"""
     from src.api.session_store import set_issue_stage
     with db_lock:
         c = db.cursor()
@@ -118,7 +110,6 @@ def test_finalize_schedules_pending_review_notify_with_conclusion():
 
 
 def test_finalize_schedules_notify_for_string_ident():
-    """gitee 字符串 ident（IK*）流经收口：归一与投递走真实调度入口，不替换掉被测函数。"""
     _seed_ident()
     seen = {}
 
@@ -139,8 +130,6 @@ def test_finalize_schedules_notify_for_string_ident():
         _res = _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_IDENT}", "sre", source="test")
 
     assert _res == "pending_review", _res
-    # 归一后按原生 ident 透传给目标解析——改回 int() 会在这一步之前抛异常，
-    # 两个断言同时变红
     assert seen.get("num") == _IDENT, seen
     assert seen.get("fired") is True, seen
 
@@ -155,7 +144,6 @@ def test_second_finalize_does_not_renotify():
     assert len(calls) == 1, calls
 
 def test_summary_takes_final_node_conclusion_not_later_events():
-    """正文取末棒自己的结论：末节点之后更高 seq 的其它 agent 事件不得顶替。"""
     _seed()
     with db_lock:
         c = db.cursor()
@@ -177,7 +165,6 @@ def test_summary_takes_final_node_conclusion_not_later_events():
 
 
 def test_qa_gate_blocked_schedules_notify_once():
-    """QA 门禁拦截同样要触达：命中 blocked 时调度一次，重复收口不再重发。"""
     _seed()
     calls = []
 
@@ -193,15 +180,12 @@ def test_qa_gate_blocked_schedules_notify_once():
         second = _ic_core.finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
 
     assert first == "qa_failed_blocked", first
-    # 第二次进入时 stage 已是 pending_review，不再属于「末节点收口」——无论返回什么，
-    # 通知都不得重发
     assert second != "qa_failed_blocked", second
     assert len(calls) == 1, calls
     assert "QA 门禁" in calls[0][2], calls[0][2]
 
 
 def test_qa_gate_blocked_notifies_even_if_stage_setter_fails():
-    """stage 二次写失败不得吞掉这次通知：claim 已翻转，下一次不会再给它机会。"""
     _seed()
     calls = []
 
@@ -222,7 +206,6 @@ def test_qa_gate_blocked_notifies_even_if_stage_setter_fails():
 
 
 def test_empty_conclusion_falls_back_to_fact_text():
-    """末棒 completed 但没有结论：正文传事实文案，不传空串让包装器去补引导语。"""
     _seed()
     with db_lock:
         c = db.cursor()
@@ -238,14 +221,12 @@ def test_empty_conclusion_falls_back_to_fact_text():
 
 
 def test_claim_failure_notifies_but_reports_stage_error():
-    """claim 未落地（异常）时仍要通知，但返回值只认真实写入，不能报「已落库」。"""
     _seed()
     calls = []
 
     import src.domains.runtime.issues_center as _ic_core
 
     class _PoisonClaim:
-        """只让 claim 的那条条件写抛异常，其它查询照常走真实连接。"""
 
         class _Cur:
             def __init__(self, cur):

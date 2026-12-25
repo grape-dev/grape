@@ -1,18 +1,3 @@
-"""Issue #3963：同仓 enqueue 撞 repo-dispatch 租约 → 排队等待，busy 归为瞬态不判死。
-
-覆盖验收（Spec/AC）：
-- `acquire_lock_with_retry` 支持总等待预算 `wait_seconds`，默认（None）路径 `attempts×interval` 语义不变；
-- enqueue 调用点的有效等待预算 ≥ 租约 TTL；预算耗尽抛结构化 `REPO_DISPATCH_BUSY`
-  （文案保留 `task enqueue busy for repo` 供既有 Loki 查询）；
-- 同仓 5 并发 enqueue（其一持锁 2s）→ 其余 4 个 ≤TTL 全部入队，0 次 busy 失败；
-- busy 不消耗 attempt：`max_retry=0` 的任务遇 busy 仍成功派发；永久错误仍按原语义落 failed；
-- busy 预算耗尽 → requeue 下一 tick（不置 failed、不推进失败计数/退避熔断、日志无 `failed after 0 retries`）；
-- 指标/告警：`grape_repo_dispatch_busy_total{repo}`、`grape_repo_dispatch_lease_wait_seconds`、
-  `deploy/alerts.yml` 连续 busy 告警。
-
-全部走 sqlite 测试库（tests/conftest.py 初始化），持锁/释放用真实 `distributed_locks`，
-调度侧执行全部打桩，不连生产库、不起 agent。
-"""
 import asyncio
 import os
 import re
@@ -37,7 +22,6 @@ LEASE_KEY = L.repo_dispatch_lease_key(RK)
 BUSY = "REPO_DISPATCH_BUSY"
 
 
-# ---------------------------------------------------------------- 夹具
 
 
 def _clean_tasks():
@@ -79,11 +63,9 @@ def _clean():
     _clean_tasks()
 
 
-# ---------------------------------------------------------------- 切片 1：抢锁等待预算
 
 
 def test_wait_seconds_budget_waits_for_holder_and_succeeds():
-    """给定总预算时按需等待持锁者，抢到立刻返回（不是空转耗尽预算）。"""
     assert L.acquire_lock(LEASE_KEY, ttl=30) is True
     holder = threading.Thread(target=lambda: (time.sleep(0.6), L.release_lock(LEASE_KEY)))
     holder.start()
@@ -100,7 +82,6 @@ def test_wait_seconds_budget_waits_for_holder_and_succeeds():
 
 
 def test_wait_seconds_budget_exhausted_returns_false():
-    """预算内抢不到 → 返回 False（调用方据此判 busy），耗时应贴近预算。"""
     assert L.acquire_lock(LEASE_KEY, ttl=30) is True
     t0 = time.monotonic()
     ok = L.acquire_lock_with_retry(LEASE_KEY, ttl=30, wait_seconds=0.4)
@@ -112,7 +93,6 @@ def test_wait_seconds_budget_exhausted_returns_false():
 
 
 def test_default_path_keeps_legacy_attempts_interval_semantics(monkeypatch):
-    """未传 wait_seconds 的调用点行为不变：attempts 次尝试、attempts-1 次间隔睡眠。"""
     calls = []
 
     def _never(key, ttl=60, holder=""):
@@ -128,7 +108,6 @@ def test_default_path_keeps_legacy_attempts_interval_semantics(monkeypatch):
 
 
 def test_budget_path_ends_with_final_attempt(monkeypatch):
-    """给定预算时末尾补一次尝试（预算耗尽的边界重试），attempts 参数不再约束次数。"""
     calls = []
 
     def _never(key, ttl=60, holder=""):
@@ -141,17 +120,14 @@ def test_budget_path_ends_with_final_attempt(monkeypatch):
     assert len(calls) >= 3, f"预算期内应多次重试 + 末尾补一次，实际 {len(calls)}"
 
 
-# ---------------------------------------------------------------- 切片 2：enqueue 排队等待 + 结构化 busy
 
 
 def test_enqueue_lease_budget_covers_ttl():
-    """AC：enqueue 调用点的有效等待预算 ≥ 租约 TTL。"""
     assert service._REPO_DISPATCH_LEASE_TTL >= 30
     assert service._REPO_DISPATCH_LEASE_WAIT_SECONDS >= service._REPO_DISPATCH_LEASE_TTL
 
 
 def test_enqueue_passes_budget_to_lock_primitive(monkeypatch):
-    """调用点把预算/抖动传给原语（不是只改常量不接线）。"""
     seen = {}
 
     def _spy(key, ttl=60, attempts=20, interval=0.05, wait_seconds=None, jitter_ratio=0.0):
@@ -166,7 +142,6 @@ def test_enqueue_passes_budget_to_lock_primitive(monkeypatch):
 
 
 def test_enqueue_waits_for_two_second_holder_then_succeeds():
-    """同仓 enqueue 遇到持锁 2s → 等锁后正常入队（修复前 0.95s 即抛 busy）。"""
     assert L.acquire_lock(LEASE_KEY, ttl=30) is True
     holder = threading.Thread(target=lambda: (time.sleep(2.0), L.release_lock(LEASE_KEY)))
     holder.start()
@@ -180,7 +155,6 @@ def test_enqueue_waits_for_two_second_holder_then_succeeds():
 
 
 def test_enqueue_busy_raises_structured_error_and_counts_metric(monkeypatch):
-    """预算耗尽 → 结构化 REPO_DISPATCH_BUSY 异常，文案兼容旧 Loki 查询，busy_total 自增。"""
     monkeypatch.setattr(service, "_REPO_DISPATCH_LEASE_WAIT_SECONDS", 0.2)
     before = _busy_counter_value()
     assert L.acquire_lock(LEASE_KEY, ttl=30) is True
@@ -198,21 +172,19 @@ def test_enqueue_busy_raises_structured_error_and_counts_metric(monkeypatch):
 
 
 def test_lease_wait_histogram_observed():
-    """抢锁耗时进直方图（repo 维度）。"""
     before = _count_histogram_samples()
     _enqueue(seq=14)
     assert _count_histogram_samples() > before, "repo_dispatch_lease_wait_seconds 未观测到样本"
 
 
 def test_five_concurrent_enqueues_one_holds_lease_two_seconds():
-    """AC：同仓 5 并发（其一持锁 2s）→ 其余 4 个 ≤TTL 全部入队，0 次 busy 失败。"""
     assert L.acquire_lock(LEASE_KEY, ttl=30) is True
     results, errors = [], []
 
     def _worker(seq):
         try:
             results.append(_enqueue(seq=seq))
-        except Exception as exc:  # noqa: BLE001 - 测试要看到任何 busy 失败
+        except Exception as exc:
             errors.append(exc)
 
     threads = [threading.Thread(target=_worker, args=(100 + i,)) for i in range(4)]
@@ -228,7 +200,6 @@ def test_five_concurrent_enqueues_one_holds_lease_two_seconds():
     assert _task_count() == 4
 
 
-# ---------------------------------------------------------------- 切片 3：调度侧瞬态通道
 
 TID_BASE = 3963001
 CLOCK_START = datetime(2026, 11, 23, 3, 5, 30, tzinfo=timezone(timedelta(hours=8)))
@@ -277,7 +248,6 @@ def _task_dict(tid):
 
 
 def _fake_agent_busy_then(calls, busy_times, then="success", fail_error=""):
-    """模拟远端派发：前 busy_times 次入队撞锁（skipped + busy 分类），之后成功/失败。"""
 
     def _fake(repo_key, task, exec_id):
         calls.append(exec_id)
@@ -295,9 +265,7 @@ def _fake_agent_busy_then(calls, busy_times, then="success", fail_error=""):
 
 
 def test_busy_is_not_env_failure_code():
-    """busy 不得复用环境性失败通道（60s 退避 + 连续 3 次熔断会把秒级争用升级成任务停用）。"""
     assert S.ERROR_REPO_DISPATCH_BUSY == BUSY
-    # 跨模块字面量漂移看护：service 抛出码与 scheduler 判定码必须是同一个
     assert service.REPO_DISPATCH_BUSY == S.ERROR_REPO_DISPATCH_BUSY
     assert service.RepoDispatchBusyError.error_code == S.ERROR_REPO_DISPATCH_BUSY
     assert BUSY not in S._ENV_FAILURE_CODES
@@ -305,20 +273,17 @@ def test_busy_is_not_env_failure_code():
 
 
 def test_classify_enqueue_error_from_structured_exception():
-    """入队异常分类：结构化 busy → REPO_DISPATCH_BUSY；其它异常不误分类。"""
     assert S._enqueue_failure_code(service.RepoDispatchBusyError(RK)) == BUSY
     assert S._enqueue_failure_code(RuntimeError(f"task enqueue busy for repo {RK}")) == BUSY
     assert S._enqueue_failure_code(RuntimeError("boom")) == ""
 
 
 def test_classify_env_error_recovers_busy_from_fingerprint():
-    """存量库缺 error_code 列时按文案指纹回推 busy（与 #3827 同机制）。"""
     assert S._classify_env_error("", f"入队异常: task enqueue busy for repo {RK}") == BUSY
     assert S._classify_env_error("", "入队异常: other") == ""
 
 
 def test_remote_dispatch_writes_busy_error_code(monkeypatch):
-    """AC：入队撞锁时执行记录落 error_code=REPO_DISPATCH_BUSY，且状态是 skipped（非 failed）。"""
     _mk_task(TID_BASE + 3, max_retry=0)
     import src.api.session_store as store
     monkeypatch.setattr(store, "get_or_create_agent_session", lambda *a, **k: {"id": "sess-i3963"})
@@ -341,7 +306,6 @@ def test_remote_dispatch_writes_busy_error_code(monkeypatch):
 
 
 def test_busy_does_not_consume_attempt_with_max_retry_zero(monkeypatch):
-    """AC：max_retry=0 的任务遇 busy 仍成功派发（busy 走独立预算，不吃掉唯一 attempt）。"""
     _mk_task(TID_BASE, max_retry=0)
     monkeypatch.setattr(S, "_BUSY_RETRY_DELAYS", (0.01, 0.01, 0.01))
     calls = []
@@ -359,7 +323,6 @@ def test_busy_does_not_consume_attempt_with_max_retry_zero(monkeypatch):
 
 
 def test_busy_budget_exhausted_defers_to_next_tick(monkeypatch, caplog):
-    """busy 预算耗尽 → requeue 下一 tick：不置 failed、不推进失败计数/退避、无 `failed after 0 retries`。"""
     import logging
     _mk_task(TID_BASE + 1, max_retry=0)
     monkeypatch.setattr(S, "_BUSY_RETRY_DELAYS", (0.01, 0.01, 0.01))
@@ -390,11 +353,6 @@ def test_busy_budget_exhausted_defers_to_next_tick(monkeypatch, caplog):
 
 
 def test_permanent_failure_still_fails_with_max_retry_zero(monkeypatch, caplog):
-    """回归：非 busy 的普通失败仍按原语义落 failed（瞬态通道不得吞掉真失败）。
-
-    `error` 为空的失败正是线上 `failed after 0 retries` 的来源（#3963 现象行），
-    这里锁定它会照旧出现——证明修复只吞掉 busy，不是把失败面整片消音。
-    """
     import logging
     _mk_task(TID_BASE + 2, max_retry=0)
     calls = []
@@ -405,18 +363,14 @@ def test_permanent_failure_still_fails_with_max_retry_zero(monkeypatch, caplog):
         asyncio.run(S._execute_task(task))
     rows = _exec_rows(TID_BASE + 2)
     assert len(rows) == 1 and rows[0][1] == "failed", rows
-    # 该行恒带 cause/attempts/retry_skip（#3897）；空错误码打
-    # EXEC_FAILED_UNCLASSIFIED 占位（#6694）——失败留痕可归因。
     assert "status=failed" in caplog.text, caplog.text
     assert "EXEC_FAILED_UNCLASSIFIED" in caplog.text, caplog.text
     _drop_task(TID_BASE + 2)
 
 
-# ---------------------------------------------------------------- 告警契约
 
 
 def test_alerts_rule_for_repeated_busy():
-    """deploy/alerts.yml 有「连续 busy」告警，且引用本单指标名。"""
     path = os.path.join(ROOT, "deploy", "alerts.yml")
     with open(path, encoding="utf-8") as f:
         text = f.read()
@@ -426,13 +380,6 @@ def test_alerts_rule_for_repeated_busy():
     block = text[m.start():]
     assert "increase(grape_repo_dispatch_busy_total" in block[:800], block[:800]
 
-# ------------- 切片 4：direct 派发共用租约入口（复审 Required）
-#
-# 复审 Required：同一把 repo-dispatch 租约在 enqueue_task 之外还有两条调用点
-# （autopilot DIRECT 引擎派发 / P1D-SRE 引擎恢复重派）仍走原语默认
-# attempts=20x0.05s（约 0.95s）——撞锁即判死。共用 acquire_repo_dispatch_lease
-# 入口（预算 = TTL+5s）后，busy 必须落瞬态分类（skipped + error_code /
-# SRE 收口 failed 留指纹可复重试），不得再退回 failed / raise RuntimeError。
 
 
 def _create_direct(seq, repo_key=RK):
@@ -444,11 +391,6 @@ def _create_direct(seq, repo_key=RK):
 
 
 def test_direct_task_waits_for_two_second_holder_then_succeeds():
-    """复审验收：持锁 2s 时 _create_direct_task 预算内等到租约并建任务。
-
-    修复前 direct 派发用原语默认 0.95s 抢同一把租约，持锁 2s 即返回空串（autopilot
-    记 failed「创建任务记录失败」、SRE 重试直接 raise），撞锁即判死。
-    """
     assert L.acquire_lock(LEASE_KEY, ttl=30) is True
     holder = threading.Thread(target=lambda: (time.sleep(2.0), L.release_lock(LEASE_KEY)))
     holder.start()
@@ -465,7 +407,6 @@ def test_direct_task_waits_for_two_second_holder_then_succeeds():
 
 
 def test_direct_task_busy_raises_structured_transient(monkeypatch):
-    """预算耗尽 -> _create_direct_task 抛 RepoDispatchBusyError（瞬态），不再静默返回空串。"""
     monkeypatch.setattr(service, "_REPO_DISPATCH_LEASE_WAIT_SECONDS", 0.2)
     assert L.acquire_lock(LEASE_KEY, ttl=30) is True
     try:
@@ -479,7 +420,6 @@ def test_direct_task_busy_raises_structured_transient(monkeypatch):
 
 
 def test_direct_task_uses_shared_lease_entry(monkeypatch):
-    """direct 派发走共用租约入口：预算/抖动/TTL 与 enqueue 同口径传给原语（防退回默认 0.95s）。"""
     seen = {}
 
     def _spy(key, ttl=60, attempts=20, interval=0.05, wait_seconds=None, jitter_ratio=0.0):
@@ -496,7 +436,6 @@ def test_direct_task_uses_shared_lease_entry(monkeypatch):
 
 
 def test_autopilot_direct_busy_writes_skipped_error_code(monkeypatch):
-    """调用点1（LOCAL 引擎）：autopilot DIRECT 派发撞锁 -> execution 落 skipped + error_code（非 failed）。"""
     _mk_task(TID_BASE + 4, max_retry=0)
     import src.domains.runtime.pipeline.event_pipeline as EP
 
@@ -517,7 +456,6 @@ def test_autopilot_direct_busy_writes_skipped_error_code(monkeypatch):
 
 
 def test_sre_redispatch_direct_busy_fails_with_fingerprint(monkeypatch):
-    """调用点2（SRE 重试）：直连派发撞锁 -> 收口文案保留 busy 指纹（failed 态可被下一轮 claim 复试）。"""
     import src.domains.runtime.pr_merged_sre_retry as R
     seq = 900_000_396
     with db_lock:
@@ -550,6 +488,5 @@ def test_sre_redispatch_direct_busy_fails_with_fingerprint(monkeypatch):
 
 
 def test_busy_fingerprint_is_shared_constant():
-    """复审 Optional 落地：busy 文案指纹两侧同源（scheduler 判定串 = service 异常文案子串）。"""
     assert S._BUSY_LOG_FINGERPRINT == service.REPO_DISPATCH_BUSY_LOG_FINGERPRINT
     assert S._BUSY_LOG_FINGERPRINT in str(service.RepoDispatchBusyError(RK))

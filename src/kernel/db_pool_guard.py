@@ -1,29 +1,3 @@
-"""连接池/线程池对齐 + 池饱和巡检（2026-11-23 mgmt 进程全站僵死事故治本）。
-
-事故形状（现场证据：py-spy + api_latency_log + MySQL processlist）：
-
-1. ``DB_POOL_MAX_CONNECTIONS=16``（连接池上限）比 anyio 工作线程上限（40）小。
-2. 每个进程的池是**独立的**，但慢语句（需求列表动辄数十秒）会长时间占住连接。
-3. 池满后 dbutils ``blocking=True`` 让所有后到线程无限期挂起 —— 包括跑事件
-   循环的主线程（后台 outbox 也要借连接）。主线程一卡，uvicorn 连静态文件都
-   不再响应：进程活着、日志除了巡检线程外全静默，表现成「整台机器挂了」。
-4. 出事后没有任何水位/等待时间日志，只能靠 py-spy 现场抓栈才能看出是池饥饿。
-
-本模块提供三件事（都可用环境变量关掉）：
-
-- ``align_threads_and_pool()``：把 anyio 线程上限收敛到 ≤ 连接池上限，
-  从算术上消灭「线程比连接多」的饥饿；
-- 请求收尾中间件：每个请求结束后归还本线程借的池连接（兜底防粘）；
-- 巡检线程：池连续饱和时打 ERROR + 用 faulthandler dump 全线程栈，
-  下次同类事故能在日志里直接看到「谁占着连接」。
-
-环境变量：
-- ``DB_POOL_MAX_CONNECTIONS`` 池上限（默认 32，需与 DB_POOL_MAX_CONNECTIONS
-  在实际部署的 EnvironmentFile 里对齐）
-- ``DB_THREAD_LIMIT`` 期望的 anyio 线程上限（默认 24，最终取 min(它, 池上限)）
-- ``DB_POOL_WATCHDOG`` 1/0 是否启用巡检（默认 1）
-- ``DB_POOL_WATCH_INTERVAL`` 巡检间隔秒（默认 30）
-"""
 import faulthandler
 import os
 import sys
@@ -49,22 +23,15 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _apply_anyio_limiter(limit: int) -> bool:
-    """在当前事件循环里设置 anyio 默认线程上限（必须在 async 上下文调用）。"""
     try:
         import anyio.to_thread as _anyio_thread
         _anyio_thread.current_default_thread_limiter().total_tokens = limit
         return True
-    except Exception:  # noqa: BLE001 - 老 anyio / 非 anyio 环境：交给 lifespan 再试
+    except Exception:
         return False
 
 
 def align_threads_and_pool() -> dict:
-    """把 anyio 工作线程上限收敛到不超过连接池上限，返回生效值。
-
-    注意：anyio 4 只允许在运行中的事件循环里取 default limiter，模块导入期
-    （build_app 时）通常拿不到 —— 返回 ``anyio_applied=False`` 属正常，
-    ``install_guard`` 会在 lifespan 启动时再应用一次。
-    """
     pool_max = max(4, _env_int(_POOL_MAX_ENV, _DEFAULT_POOL_MAX))
     want_threads = max(4, _env_int(_THREAD_ENV, _DEFAULT_THREAD_LIMIT))
     effective = min(want_threads, pool_max)
@@ -81,7 +48,6 @@ def align_threads_and_pool() -> dict:
 
 
 def _install_lifespan_align(app) -> None:
-    """在 FastAPI lifespan 启动处再应用一次线程上限（此时事件循环已存在）。"""
     from contextlib import asynccontextmanager
 
     orig = app.router.lifespan_context
@@ -99,7 +65,6 @@ def _install_lifespan_align(app) -> None:
 
 
 class _ReleasePooledConnMiddleware:
-    """纯 ASGI 中间件：请求收尾把本线程借的池连接还回去（幂等、无额外开销）。"""
 
     def __init__(self, app):
         self.app = app
@@ -113,10 +78,8 @@ class _ReleasePooledConnMiddleware:
                     from src.kernel.mysql_compat import release_all_thread_connections
                     released = release_all_thread_connections()
                     if released:
-                        # 正常路径上只读语句已自动 commit 归还，这里有值说明
-                        # 有路径把连接粘住了 —— 记一笔便于事后定位。
                         log.debug(f"db-pool-guard: 请求收尾归还 {released} 条被粘住的池连接")
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
 
 
@@ -130,7 +93,7 @@ def _watch_loop() -> None:
         time.sleep(interval)
         try:
             stats = pool_stats_all()
-        except Exception:  # noqa: BLE001
+        except Exception:
             continue
         worst = 0.0
         worst_db = ""
@@ -155,14 +118,13 @@ def _watch_loop() -> None:
                     threads = {t.ident: t.name for t in threading.enumerate()}
                     log.error(f"db-pool-guard: 线程清单 {threads}")
                     faulthandler.dump_traceback(file=sys.stderr)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     log.error("db-pool-guard: " + traceback.format_exc())
         else:
             streak = 0
 
 
 def start_watchdog() -> bool:
-    """启动池饱和巡检线程（幂等）。"""
     global _WATCHDOG_STARTED
     if _WATCHDOG_STARTED:
         return False
@@ -175,15 +137,14 @@ def start_watchdog() -> bool:
 
 
 def install_guard(app) -> dict:
-    """在 FastAPI app 上装载：线程/池对齐 + 收尾归还 + 饱和巡检。"""
     align = align_threads_and_pool()
     try:
         app.add_middleware(_ReleasePooledConnMiddleware)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"db-pool-guard: 中间件装载失败（{e}）")
     try:
         _install_lifespan_align(app)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"db-pool-guard: lifespan 对齐装载失败（{e}）")
     align["watchdog"] = start_watchdog()
     return align

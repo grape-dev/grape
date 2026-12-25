@@ -1,9 +1,3 @@
-"""git 传输凭据按平台派生 S1–S5（评审②）。
-
-修复前所有 fetch/push/ls-remote 都用默认 x-access-token：
-  gitee 要求 Basic <令牌账号>:<token>；gitlab 要求 oauth2；github/gitcode 用 x-access-token。
-用例抓 git 组装出的 Authorization 头，逐平台断言。
-"""
 from __future__ import annotations
 
 import base64
@@ -83,7 +77,6 @@ def test_s6_network_call_sites_pass_the_repository_key():
 
 
 def test_s7_retry_path_forwards_the_repository_key(monkeypatch):
-    """重试路径必须把 repo_key 传到底层 _run_git（旧实现签名有、调用没有 → 死参数）。"""
     seen = {}
 
     class _R:

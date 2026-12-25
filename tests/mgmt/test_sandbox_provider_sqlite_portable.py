@@ -1,4 +1,3 @@
-"""Portable placeholders for the sandbox-provider-report write path on single-DB SQLite."""
 from __future__ import annotations
 
 import contextlib

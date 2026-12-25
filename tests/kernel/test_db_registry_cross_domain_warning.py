@@ -1,12 +1,3 @@
-"""跨域读缺 DSN 的告警守卫（2026-11-20 500 事故的机制化收口）。
-
-事故链：三库四进程下 `/etc/grape/*.env` 没配 `GRAPE_DSN_<DOMAIN>` →
-`db_registry.domain_db()` 返回 None / mgmt 代理回落进程主库 →
-跨域读到同名 **VIEW**（建视图时的列快照）→ 基表加列后非 owner 侧 1054 →
-`/api/dashboard/{owner}/{repo}` 直接 500，页面上只显示「加载失败: 请求失败 (500)」。
-
-这里锁两件事：单库/共库拓扑（库名相同）不告警；三库缺 DSN 时必须响亮，且每域只报一次。
-"""
 import logging
 
 import pytest
@@ -19,8 +10,6 @@ def _clean(monkeypatch):
     for key in ("DEVOPS_DB_NAME", "GRAPE_MGMT_DB_NAME", "GRAPE_RUNTIME_DB_NAME",
                 "GRAPE_INSIGHT_DB_NAME", "GRAPE_DSN_MGMT", "GRAPE_PROCESS_ROLE"):
         monkeypatch.delenv(key, raising=False)
-    # 告警节流标记是进程级 set（每进程每域一次），逐用例替换为空 set；
-    # 不重置会让上一用例写入的域跨用例残留，后续断言「静默通过」而掩盖漏告警。
     monkeypatch.setattr(db_registry, "_warned_cross_domains", set())
     yield
 
@@ -51,7 +40,7 @@ def test_warning_is_throttled_per_domain(monkeypatch, caplog):
     monkeypatch.setenv("GRAPE_MGMT_DB_NAME", "grape_mgmt_db")
     assert len(_run(monkeypatch, caplog)) == 1
     caplog.clear()
-    assert _run(monkeypatch, caplog) == []          # 同一进程内不刷屏
+    assert _run(monkeypatch, caplog) == []
 
 
 def test_no_warning_when_dsn_present(monkeypatch, caplog):

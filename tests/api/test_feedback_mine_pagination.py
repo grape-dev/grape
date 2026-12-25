@@ -1,15 +1,3 @@
-"""Issue #5012 — `GET /api/feedback/mine` 分页基数 1-based 回归。
-
-缺陷：page 原为 0-based 且无基数标注，调用方按 1..total_pages 遍历会整页
-漏掉最新 feedback（page 0）。本用例锁定：
-
-- size=100 / total=220：page=1 最新 100 条（items[0] 为全库最新）、
-  page=2 次新 100 条、page=3 剩余 20 条、page=4 空且不越界读取；
-- total_pages=3 与合法范围 1..3 一致，page 回显请求值；
-- page=0 / page<0 → 422；
-- OpenAPI `page` 参数 minimum=1、default=1、description 标注 1-based；
-- 同文件 `feedback/list`（admin）保持 0-based，并在描述中显式标注基数。
-"""
 import os
 import uuid
 from datetime import datetime, timedelta
@@ -54,7 +42,6 @@ def _admin_jwt():
 
 
 def _seed(uid, username, n=TOTAL):
-    """按 created_at 递增写入 n 条反馈，返回 id 列表（升序 = 由旧到新）。"""
     base = datetime(2026, 11, 1, 0, 0, 0)
     fids = []
     with db_lock:
@@ -93,7 +80,6 @@ class TestFeedbackMinePagination:
         return r.json()
 
     def test_page_bases_are_1_based(self):
-        """page=1 是最新页，page 回显 1，total_pages 与 total 正确。"""
         body = self._get(page=1, size=SIZE)
         newest_first = list(reversed(self.fids))
         assert body["page"] == 1
@@ -104,7 +90,6 @@ class TestFeedbackMinePagination:
         assert [it["id"] for it in body["items"]] == newest_first[:SIZE]
 
     def test_pages_cover_all_rows_without_gap(self):
-        """1..total_pages 遍历恰好覆盖全部记录，无遗漏无重复。"""
         total_pages = self._get(page=1, size=SIZE)["total_pages"]
         seen = []
         for p in range(1, total_pages + 1):
@@ -139,7 +124,6 @@ class TestFeedbackMinePagination:
             assert r.status_code == 422, f"page={bad} 应被拒: {r.text}"
 
     def test_degraded_branch_keeps_page_and_total_pages(self, monkeypatch):
-        """降级分支（DB 异常）也必须回 `page`/`total_pages`——遍历式调用方拿得到边界。"""
         from src.domains.mgmt.routes import feedback as feedback_routes
 
         class _BoomLock:
@@ -169,14 +153,12 @@ class TestFeedbackMineOpenAPIContract:
         assert "1..total_pages" in (op.get("description") or "")
 
     def test_feedback_list_stays_0_based_and_documented(self):
-        """管理端点不进公开契约，但必须显式标注 0-based 与合法范围。"""
         from src.domains.mgmt.routes import feedback as feedback_routes
         assert "/api/feedback/list" not in client.get("/openapi.json").json()["paths"]
         route = next(r for r in feedback_routes.router.routes
                      if getattr(r, "path", "") == "/api/feedback/list")
         description = route.description or ""
         assert "0-based" in description
-        # total=0 时 `0..ceil(total/size)-1` 会退化为 `0..-1`；合法范围必须对空集仍可达最后一页
         assert "max(1,ceil(total/size))-1" in description
         page_param = next(p for p in route.dependant.query_params if p.name == "page")
         assert "max(1,ceil(total/size))-1" in (page_param.field_info.description or "")

@@ -1,15 +1,3 @@
-"""Issue #1579: note_hook_pr 事件注入 PR_NUMBER
-
-复现场景：qa 任务 t_2da97c2d28cf（events seq 59972，issue #1412 / PR #1011）
-env_extra 仅注入 ISSUE_NUMBER，PR_NUMBER 缺失，Agent 只能从标题猜号。
-
-验收：
-1. Note Hook payload 的 noteable_iid / merge_request.iid → PR_NUMBER 注入。
-2. payload 无 PR 字段时从结构化 URL（.../merge_requests/<N>、.../pulls/<N>）兜底。
-3. 事件标题是 MR/Issue 标题（如 `fix: #1412 ...`），不含 note_hook_pr 标记 → 不从标题猜号。
-4. 解析失败 → PR_NUMBER_PARSE_FAILED=1 + 告警，禁止用 ISSUE_NUMBER 顶替。
-5. 非 note_hook_pr 事件（含 a2a_event）注入逻辑不回归。
-"""
 from src.domains.runtime.pipeline.event_pipeline import _inject_issue_pr_env
 
 _TEST_REPO = "gitcode:owner/repo"
@@ -47,7 +35,6 @@ class TestNoteHookPayloadSources:
         assert env.get("PR_NUMBER") == "1011"
 
     def test_note_iid_not_used_as_pr_number(self):
-        """Note Hook 的 object_attributes.iid 是评论 id，不得当 PR 号。"""
         env = {}
         _inject_issue_pr_env(env, _note_event(
             payload={"object_attributes": {"noteable_type": "MergeRequest",
@@ -58,7 +45,6 @@ class TestNoteHookPayloadSources:
 
 class TestNoteHookUrlFallback:
     def test_object_attributes_url_fallback(self):
-        """payload 无 PR 字段时，从 object_attributes.url 的 merge_requests/<N> 兜底。"""
         env = {}
         _inject_issue_pr_env(env, _note_event(payload={
             "object_attributes": {
@@ -70,7 +56,6 @@ class TestNoteHookUrlFallback:
         assert "PR_NUMBER_PARSE_FAILED" not in env
 
     def test_merge_request_web_url_with_note_anchor(self):
-        """merge_request.web_url 带 #note_ 锚点仍能提取 PR 号。"""
         env = {}
         _inject_issue_pr_env(env, _note_event(payload={
             "merge_request": {
@@ -80,7 +65,6 @@ class TestNoteHookUrlFallback:
         assert env.get("PR_NUMBER") == "1011"
 
     def test_pull_request_web_url_pulls_form(self):
-        """pulls/<N> 形态的 URL 同样可提取。"""
         env = {}
         _inject_issue_pr_env(env, _note_event(payload={
             "pull_request": {"web_url": "https://gitcode.com/owner/repo/pulls/1011"},
@@ -88,7 +72,6 @@ class TestNoteHookUrlFallback:
         assert env.get("PR_NUMBER") == "1011"
 
     def test_title_marker_not_used_for_guessing(self):
-        """事件标题是 MR 标题，不含 note_hook_pr 标记，不得从标题猜 PR 号。"""
         env = {}
         _inject_issue_pr_env(env, _note_event(
             title="fix: #1412 renumber issue865 migration and detect version collision",
@@ -137,7 +120,6 @@ class TestNonNoteHookNoRegression:
         assert "PR_NUMBER_PARSE_FAILED" not in env
 
     def test_pull_request_event_url_fallback(self):
-        """普通 PR 事件也走统一解析链：嵌套键缺失时 URL 兜底。"""
         env = {}
         _inject_issue_pr_env(env, {
             "type": "pull_request_opened",

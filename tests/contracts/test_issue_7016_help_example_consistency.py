@@ -1,13 +1,3 @@
-"""Issue #7016：issues_create 的 help 字段与示例来源一致性守护。
-
-CLI help 同屏展示两段信息，来源不同：
-- `Body fields:` 取自 requestBody schema 的 properties；
-- `Examples:` 取自 grape-cli 包内的 examples.json（按 operationId 索引，独立仓），
-  该处的内置示例是 `title`+`body`。
-服务端 `create_issue` 只消费 `description`；`body` 作为等价别名与 `description`
-同源落库。这里把「内置示例字段 ⊆ schema ⊆ description 声明字段」以及「body 别名
-与 description 等价」钉成可执行断言，任一处漂移都会红。
-"""
 import json
 import re
 from pathlib import Path
@@ -18,7 +8,6 @@ _REPO = Path(__file__).resolve().parents[2]
 _SHELL_OPENAPI = _REPO / "src" / "api" / "frontend" / "shell" / "openapi.json"
 _OP_ID = "issues_create"
 _BODY_SPLIT_STOP = "Issue #"
-# grape-cli 内置 examples.json 的 issues_create 示例键（独立仓维护，此处按其口径守卫）。
 _CLI_EXAMPLE_KEYS = {"title", "body"}
 
 
@@ -62,14 +51,12 @@ def test_example_is_subset_of_schema_and_omits_body():
 
 
 def test_cli_example_keys_are_declared_in_schema():
-    """grape-cli 内置示例（title+body）必须整体落在 schema 内，否则同屏字段与示例脱节。"""
     props = set(_request_body(_route().openapi_extra)["schema"]["properties"])
     missing = _CLI_EXAMPLE_KEYS - props
     assert not missing, f"CLI example keys not declared in schema: {sorted(missing)}"
 
 
 def test_body_is_equivalent_alias_of_description():
-    """body 与 description 等价：任一落库为 Issue 正文，同时给定时 description 优先。"""
     assert _issue_description_from_body({"title": "t", "body": "legacy"}) == "legacy"
     assert _issue_description_from_body({"title": "t", "description": "canonical"}) == "canonical"
     assert _issue_description_from_body(
@@ -83,7 +70,6 @@ def test_checked_in_artifact_matches_route_contract():
     assert op["operationId"] == _OP_ID
     artifact = op["requestBody"]["content"]["application/json"]
     live = _request_body(_route().openapi_extra)
-    # 落盘契约是 CLI 下载的静态源；路由改了而工件没重生成时这里红。
     assert artifact.get("example") == live["example"]
     assert "body" not in artifact.get("example", {})
     assert set(artifact["schema"].get("properties") or {}) == set(live["schema"]["properties"])

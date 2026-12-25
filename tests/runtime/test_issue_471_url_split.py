@@ -1,9 +1,3 @@
-"""Issue #471 E1：server_base_url 双语义拆分。
-
-browser_callback_url（浏览器回调：OAuth/附件/前端展示）与
-worker_connect_url（worker 回连：devstage RUNTIME_SERVER_URL、任务 server_url、
-远程 worker 地址）拆分为两个配置项；未配新项时回退旧 server_base_url（向前兼容）。
-"""
 import os
 from unittest.mock import patch
 
@@ -41,7 +35,6 @@ class TestUrlSplitGetters:
             assert get_browser_callback_url() == "https://grape.example.com"
 
     def test_fallback_to_server_base_url_when_unconfigured(self):
-        """向前兼容：未配新项时两个 getter 均回退 server_base_url。"""
         from src.domains.mgmt.user.db import get_browser_callback_url, get_worker_connect_url
         with patch("src.kernel.config.read_server_config", return_value={}), \
              patch("src.domains.mgmt.user.db.get_meta_value", return_value=""), \
@@ -99,7 +92,6 @@ class TestHealthEndpoint:
 
 
 class TestConsumers:
-    """消费端切换：worker 面走 get_worker_connect_url，浏览器面走 get_browser_callback_url。"""
 
     def test_devstage_uses_worker_connect_url(self):
         src = _src("src/domains/mgmt/routes/devstage.py")

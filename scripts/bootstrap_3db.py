@@ -1,31 +1,4 @@
 #!/usr/bin/env python3
-"""三库模式冷启动（新实例 bootstrap）。
-
-背景（2026-11-20 实测，部署四进程 + 三库时踩到）：
-三库运行时（`GRAPE_DOMAIN_LIB=1` + 每进程 `GRAPE_MIGRATION_OWNER`）**只跑登记的增量迁移**，
-基表由历史单库时代的 legacy 轨道建出来。于是「三个全新空库」直接起四进程会立刻失败：
-
-    init_database → run_pending_migrations → 版本表为空 → 退回全量 _run_all_migrations
-    → _create_tables 被表归属守卫跳过别家域的表（meta 属 runtime，本进程是 mgmt）
-    → _seed_from_json 写 meta → (1146) Table '...meta' doesn't exist → 启动失败
-
-本脚本把「先按单库一次建齐，再切三库」这条唯一可行路径固化下来：
-
-1. 对每个域库，用**单库模式**（不带 GRAPE_DSN_* / GRAPE_MIGRATION_OWNER）+ `GRAPE_DDL_OWNER_GUARD=0`
-   跑一次 `db_setup.init_database()`：基表、版本台账、种子数据一次建齐（幂等，可重复跑）；
-2. 之后按 GRAPE_DSN_* + 每进程 owner 起四进程（mgmt/event/worker/insight）。
-
-同时会拒绝另一类"看起来能用其实会炸"的库：被 `scripts/migrate_schemas.py`（旧 schema-split
-工具）改过的库，其 `grape_t_schema_migrations` 是 `(table_name, target_schema, migrated_at)`，
-与应用要的 `(version, name, ...)` 形状不同；`CREATE TABLE IF NOT EXISTS` 会静默跳过，版本表读不了
-→ 退回 legacy → 同样死在 meta。这类库必须换新库（或人工处理后）再 bootstrap。
-
-用法：
-    # 三个库都建（DSN 从 env 文件读，建议 600 权限）
-    python scripts/bootstrap_3db.py --env-file ~/.grape-3db.env
-    # 只查三个库的状态，不动数据
-    python scripts/bootstrap_3db.py --env-file ~/.grape-3db.env --check
-"""
 import argparse
 import os
 import subprocess
@@ -34,12 +7,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 LEDGER = "grape_t_schema_migrations"
-# 应用版本台账的形状（src/domains/mgmt/schema_ddl.py::_SCHEMA_MIGRATIONS_DDL）
 REQUIRED_LEDGER_COLUMNS = {"version", "name", "kind", "applied_at"}
 
 
 def load_env_file(path: str) -> dict:
-    """读 env 文件（只认 `export K=V` / `K=V`，值两端的引号去掉）。"""
     env = {}
     for raw in Path(path).read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -55,17 +26,12 @@ def load_env_file(path: str) -> dict:
 
 
 def _parse_dsn(dsn: str) -> dict:
-    """DSN 解析复用 kernel 单源（``src/kernel/db_registry.py::parse_dsn``）。
-
-    返回键：host/port/user/password/database/charset——pymysql 直收。
-    """
     sys.path.insert(0, str(REPO))
     from src.kernel.db_registry import parse_dsn
     return parse_dsn(dsn)
 
 
 def _mask_secrets(text: str, conn_kwargs: dict) -> str:
-    """落盘前掩掉口令：先替换明文口令，再兜底掩 mysql://user:pass@ 形态的 DSN。"""
     import re
     out = text
     _pw = str(conn_kwargs.get("password") or "")
@@ -75,7 +41,6 @@ def _mask_secrets(text: str, conn_kwargs: dict) -> str:
 
 
 def _db_state(conn_kwargs: dict) -> dict:
-    """库状态：表数、版本台账形状/条数、是否被旧 split 工具改过。"""
     import pymysql
     state = {"database": conn_kwargs["database"], "tables": 0, "ledger": None,
              "ledger_rows": 0, "incompatible": False}
@@ -129,7 +94,6 @@ def bootstrap_one(env: dict, dsn_key: str, dry_run: bool) -> int:
         "DEVOPS_DB_USER": conn_kwargs["user"],
         "DEVOPS_DB_PASSWORD": conn_kwargs["password"],
         "DEVOPS_DB_NAME": conn_kwargs["database"],
-        # 单库模式：不带三库 DSN / owner；归属守卫关掉，否则别家域的表被跳过 → 种子写 meta 失败
         "GRAPE_DDL_OWNER_GUARD": "0",
         "PYTHONPATH": str(REPO),
     }
@@ -151,7 +115,6 @@ def bootstrap_one(env: dict, dsn_key: str, dry_run: bool) -> int:
                        capture_output=True, text=True)
     Path("/tmp").mkdir(exist_ok=True)
     log = Path(f"/tmp/grape-bootstrap-{conn_kwargs['database']}.log")
-    # 子进程 traceback 可能带出 DSN/口令：落盘前掩码 + 0600 限权（PR 人工复核项）
     log.write_text(_mask_secrets(r.stdout + r.stderr, conn_kwargs), encoding="utf-8")
     try:
         os.chmod(log, 0o600)

@@ -1,21 +1,7 @@
 #!/usr/bin/env python3
-"""Grape 运营管理台发布包打包脚本。
-
-产物: grape-admin-<YYYYMMDDHHMM>.tar
-  ├── INSTALL.md          (agent 可读安装指南)
-  ├── SHA256SUMS
-  ├── frontend/           (grape-admin 前端 dist)
-  ├── backend/            (grape-admin 后端 jar + ai_hermes_query.py + deploy 脚本)
-  └── database/           (admin 相关 MySQL DDL + 种子数据)
-
-admin 已独立项目: https://gitcode.com/grape-dev/grape-admin
-本脚本从 /opt/grape-admin/ 读取源码并构建。
-"""
 import hashlib, os, subprocess, sys, tarfile, datetime, gzip, json
 
-# admin 独立项目路径（clone 自 grape-dev/grape-admin）
 ADMIN_ROOT = os.environ.get("GRAPE_ADMIN_ROOT", "/opt/grape-admin")
-# grape 主仓库路径（读取 DB 配置）
 GRAPE_ROOT = "/opt/grape"
 OUT_DIR = "/root/release"
 BUCKET = "obs-grape-release"
@@ -75,13 +61,11 @@ def pack_database(ts):
                           user=mysql.get("user","root"), password=mysql.get("password",""),
                           database=mysql.get("database","grape-dev-db"), charset="utf8mb4")
     cur = conn.cursor()
-    # admin 相关表（DDL + 种子数据）
     seed_tables = ["admin_users", "admin_roles", "admin_permission_menus",
                    "admin_role_menu_rel", "flyway_schema_history"]
     lines = [f"-- Grape Admin Database Export {ts}",
              f"-- Generated: {datetime.datetime.now().isoformat()}",
              "SET FOREIGN_KEY_CHECKS=0;", "SET NAMES utf8mb4;", ""]
-    # 获取所有 admin_ 开头的表
     cur.execute("SHOW TABLES")
     all_tables = [r[0] for r in cur.fetchall()]
     admin_tables = [t for t in all_tables if t.startswith("admin_")]
@@ -223,8 +207,6 @@ systemctl is-active admin-backend
 """
 
 def build_admin():
-    """构建 admin 前端 + 后端（在独立项目目录内执行）"""
-    # 1. 前端 npm build
     print("[build] admin frontend npm build...")
     r = subprocess.run(["npm", "run", "build"], cwd=os.path.join(ADMIN_ROOT, "frontend"),
                        capture_output=True, text=True, timeout=180)
@@ -237,7 +219,6 @@ def build_admin():
         sys.exit(1)
     print("[build] frontend build OK")
 
-    # 2. 后端 mvn package
     print("[build] admin backend mvn package...")
     r = subprocess.run(["mvn", "-B", "-q", "package", "-DskipTests"],
                        cwd=os.path.join(ADMIN_ROOT, "backend"),
@@ -262,7 +243,6 @@ def main():
     print(f"[pack] admin 项目: {ADMIN_ROOT}")
     os.makedirs(os.path.join(OUT_DIR, "staging-admin"), exist_ok=True)
 
-    # 0. 构建 admin 前后端
     build_admin()
 
     print("[pack] 1/3 构建前端子包...")
@@ -277,13 +257,11 @@ def main():
     dp = pack_database(ts)
     if dp: print(f"  -> {dp} ({os.path.getsize(dp)//1024}KB)")
 
-    # INSTALL.md
     md = gen_install_md(ts)
     md_path = os.path.join(OUT_DIR, "staging-admin", "INSTALL.md")
     with open(md_path, "w") as f:
         f.write(md)
 
-    # 打外层 tar
     pkg_name = f"grape-admin-{ts}.tar"
     pkg_path = os.path.join(OUT_DIR, pkg_name)
     pkg_dir = f"grape-admin-{ts}"
@@ -306,7 +284,6 @@ def main():
 
     print(f"[pack] 产物: {pkg_path} ({os.path.getsize(pkg_path)//1024//1024}MB)")
 
-    # 自检
     with tarfile.open(pkg_path) as tar:
         names = tar.getnames()
     for check in ["INSTALL.md", "SHA256SUMS", "frontend/", "backend/", "database/"]:
@@ -317,8 +294,6 @@ def main():
         print("[pack] --skip-upload, 跳过上传"); return
 
     print(f"[pack] 上传到 obs://obs-grape-release/{PREFIX}/{pkg_name}...")
-    # 凭据不在代码里（2026-10-21 起）：读环境变量或非入库配置，见 scripts/obs_credentials.py
-    # 与守卫 scripts/check-secrets.py（禁止把 AK/SK 明文写回本文件）。
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
         from obs_credentials import release_obs_credentials

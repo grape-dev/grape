@@ -1,10 +1,3 @@
-"""Issue #1547：codegraph 未建索引时 project-info 应标记 degraded。
-
-覆盖：未索引判定（占位文案 + files 空串双信号）、正常内容防误判、单段缺失不触发、
-既有降级分支（二进制缺失 / worktree 失败 / 锁丢失）行为不变。
-Issue #3439：meta.degraded_reasons/degraded_reason_text 归一化透出（degraded_reason
-保留 Issue #2140 机器码）、渲染区分「本节未生成：<原因>」与「N/A（无对应内容）」、meta 字段透传。
-"""
 import json
 import os
 
@@ -15,7 +8,6 @@ import pytest
 def _tmp_workspace(tmp_path, monkeypatch):
     monkeypatch.setattr("src.config.WORKSPACE_DIR", str(tmp_path))
     monkeypatch.setattr("src.domains.runtime.project_info.builder.WORKSPACE_DIR", str(tmp_path))
-    # 隔离网络探测：默认按非空仓、有提交处理，需要其它分支语义的用例自行覆盖。
     monkeypatch.setattr("src.domains.runtime.project_info.builder._fetch_latest_commit",
                         lambda repo_key, owner, rname, token="": "abc123")
     monkeypatch.setattr("src.domains.runtime.project_info.builder._fetch_branches",
@@ -89,7 +81,6 @@ class TestUnindexedDetection:
 
 
 class TestStructuredDegradedContract:
-    """Issue #7425：降级态 machine-readable 原因 + 可执行替代取数 + 版本字段解耦。"""
 
     def test_codegraph_unavailable_reason_and_fallback(self, _tmp_workspace, monkeypatch):
         monkeypatch.setattr("src.domains.runtime.project_info.builder._codegraph_available", lambda: False)
@@ -154,7 +145,6 @@ class TestExistingDegradedBranchesUnchanged:
         assert "lock lost" in meta.get("note", "")
 
 class TestReadSideNormalization:
-    """Issue #7425：旧基线（无新字段）在读取侧补齐降级语义与章节可用性。"""
 
     def test_legacy_degraded_meta_normalized_from_files(self):
         from src.domains.runtime.project_info.builder import normalize_project_info_response
@@ -186,7 +176,6 @@ class TestReadSideNormalization:
 
 
 class TestSectionAvailability:
-    """Issue #7425：占位/推断态文案从落盘文件读取时判为不可用，且键集固定。"""
 
     def test_placeholders_are_unavailable_from_files(self):
         from src.domains.runtime.project_info.builder import normalize_project_info_response
@@ -222,7 +211,6 @@ class TestSectionAvailability:
 
 
 class TestStaleEngineVersionCleared:
-    """Issue #7425：旧基线 engine_version 的异常文本必须每次重算并清空。"""
 
     def test_old_exception_text_is_cleared(self, _tmp_workspace, monkeypatch):
         pi = _pi_dir()

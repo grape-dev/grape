@@ -1,9 +1,3 @@
-"""Issue #345 方向2：全局 bot token DB 迁移 + 统一入口测试。
-
-F-C（Issue #5302）后语义：平台行（grape_t_repo_platforms）是唯一可写事实；
-legacy meta / 种子文件只在平台行为空时做一次性「首次种子」回填。
-本文件按新语义重写解析类用例（原「DB → 文件」两段回落链已删除）。
-"""
 import json
 import pytest
 from types import SimpleNamespace
@@ -12,12 +6,10 @@ from unittest.mock import patch, MagicMock
 
 @pytest.fixture
 def fresh_db():
-    """每个测试用独立内存 SQLite。"""
     import src.kernel.session_manager as sm
     sm.db = MagicMock()
     sm.db_lock = MagicMock()
     sm.db.cursor.return_value = sm.db.cursor.return_value or MagicMock()
-    # 模拟 meta 表读写
     _meta = {}
     cursor = MagicMock()
     def _execute(sql, params=()):
@@ -34,12 +26,10 @@ def fresh_db():
 
 
 def _platform_rows(*usernames):
-    """构造 RepoPlatformRepo.list_all 的返回行（只带 bot_username）。"""
     return [SimpleNamespace(bot_username=u) for u in usernames]
 
 
 class TestGlobalGitcodeBotToken:
-    """统一入口：平台行 → legacy 首次种子（60s 缓存）。"""
 
     def setup_method(self):
         from src.domains.mgmt.user.db import _invalidate_global_bot_cache
@@ -71,30 +61,26 @@ class TestGlobalGitcodeBotToken:
         assert result == ""
 
     def test_cache_hits_within_ttl(self):
-        """60s 内只查一次 DB。"""
         from src.domains.mgmt.user.db import get_global_gitcode_bot_token
         with patch("src.domains.mgmt.user.db.get_meta_value", return_value="cached_tok") as mock_get:
             get_global_gitcode_bot_token()
             get_global_gitcode_bot_token()
             get_global_gitcode_bot_token()
-            assert mock_get.call_count == 1  # 只查了一次 DB
+            assert mock_get.call_count == 1
 
     def test_cache_expires_after_ttl(self):
-        """TTL 过期后重新查 DB。"""
         import time as _t
         from src.domains.mgmt.user.db import get_global_gitcode_bot_token, _global_bot_cache
         with patch("src.domains.mgmt.user.db.get_meta_value", return_value="first") as mock_get:
             get_global_gitcode_bot_token()
-            # 模拟过期：把缓存时间戳改为过去
             for k in list(_global_bot_cache.keys()):
                 _global_bot_cache[k] = (_global_bot_cache[k][0], _t.time() - 1)
             with patch("src.domains.mgmt.user.db.get_meta_value", return_value="second"):
                 result = get_global_gitcode_bot_token()
             assert result == "second"
-            assert mock_get.call_count == 1  # 第一次调用
+            assert mock_get.call_count == 1
 
     def test_cache_invalidation(self):
-        """admin 改配置后清缓存，下次读走 DB。"""
         from src.domains.mgmt.user.db import get_global_gitcode_bot_token, _invalidate_global_bot_cache
         with patch("src.domains.mgmt.user.db.get_meta_value", return_value="old") as mock_get:
             get_global_gitcode_bot_token()
@@ -102,10 +88,9 @@ class TestGlobalGitcodeBotToken:
             with patch("src.domains.mgmt.user.db.get_meta_value", return_value="new"):
                 result = get_global_gitcode_bot_token()
             assert result == "new"
-            assert mock_get.call_count == 1  # 清缓存后又查了一次
+            assert mock_get.call_count == 1
 
     def test_no_seed_file_fallback_after_migration(self):
-        """迁移完成后（migrated=1）：meta 空值不再回落到种子文件。"""
         import src.domains.mgmt.user.db as d
         _meta_values = {"global_bot_token_migrated": "1", "global_bot_gitcode_token": ""}
         with patch.object(d, "_platform_bot_row", return_value={}), \
@@ -116,7 +101,6 @@ class TestGlobalGitcodeBotToken:
         seed.assert_not_called()
 
     def test_seed_file_fallback_before_migration(self):
-        """迁移未完成时（无 migrated 标记）：meta 空值回落到种子文件。"""
         import src.domains.mgmt.user.db as d
         _meta_values = {"global_bot_token_migrated": "", "global_bot_gitcode_token": ""}
         with patch.object(d, "_platform_bot_row", return_value={}), \
@@ -157,7 +141,6 @@ class TestGlobalGithubBotToken:
 
 
 class TestGlobalBotUsernames:
-    """F-C：名单 = 平台行 ∪ 卡 bot_username；不再回落跨平台 pool。"""
 
     def setup_method(self):
         from src.domains.mgmt.user.db import _invalidate_global_bot_cache
@@ -230,10 +213,8 @@ class TestGetGlobalBotCredential:
 
 
 class TestMigrateGlobalBotTokenToDb:
-    """启动迁移逻辑测试。"""
 
     def test_skip_if_already_migrated(self):
-        """DB 已有迁移标记时跳过迁移。"""
         with patch("src.kernel.lock.acquire_lock", return_value=True), \
              patch("src.domains.mgmt.user.db.get_meta_value", return_value="1"), \
              patch("src.domains.mgmt.user.db.set_meta_value") as mock_set:
@@ -242,7 +223,6 @@ class TestMigrateGlobalBotTokenToDb:
             mock_set.assert_not_called()
 
     def test_skip_if_lock_not_acquired(self):
-        """其他实例持锁时跳过。"""
         with patch("src.kernel.lock.acquire_lock", return_value=False), \
              patch("src.domains.mgmt.user.db.get_meta_value") as mock_get:
             from src.api.db_setup import _migrate_global_bot_token_to_db
@@ -250,7 +230,6 @@ class TestMigrateGlobalBotTokenToDb:
             mock_get.assert_not_called()
 
     def test_migrate_from_file(self, tmp_path):
-        """文件有值、DB 无值时迁移。"""
         config_file = tmp_path / "global-bot-token.json"
         config_data = {
             "gitcode_api_token": "gc_tok_valid_token_1234567890",
@@ -282,11 +261,10 @@ class TestMigrateGlobalBotTokenToDb:
         assert set_calls.get("global_bot_token_migrated") == "1"
 
     def test_skip_placeholder_token(self, tmp_path):
-        """占位符 token（含省略号/过短）不迁移。"""
         config_file = tmp_path / "global-bot-token.json"
         config_data = {
-            "gitcode_api_token": "ghp_zG...uUef",  # 占位符
-            "github_bot_token": "short",  # 过短
+            "gitcode_api_token": "ghp_zG...uUef",
+            "github_bot_token": "short",
         }
         config_file.write_text(json.dumps(config_data))
 
@@ -302,12 +280,11 @@ class TestMigrateGlobalBotTokenToDb:
             from src.api.db_setup import _migrate_global_bot_token_to_db
             _migrate_global_bot_token_to_db()
 
-        assert "global_bot_gitcode_token" not in set_calls  # 占位符没迁
-        assert "global_bot_github_token" not in set_calls  # 过短没迁
-        assert set_calls.get("global_bot_token_migrated") == "1"  # 迁移标记照写
+        assert "global_bot_gitcode_token" not in set_calls
+        assert "global_bot_github_token" not in set_calls
+        assert set_calls.get("global_bot_token_migrated") == "1"
 
     def test_db_has_value_skip_overwrite(self, tmp_path):
-        """DB 已有值时不覆盖（admin 已配置的值不被文件旧值覆盖）。"""
         config_file = tmp_path / "global-bot-token.json"
         config_data = {
             "gitcode_api_token": "file_old_token_1234567890",
@@ -319,12 +296,11 @@ class TestMigrateGlobalBotTokenToDb:
         def mock_set(key, val):
             set_calls[key] = val
 
-        # DB 已有 gitcode token，没有 github token
         def mock_get(key):
             if key == "global_bot_gitcode_token":
                 return "db_admin_set_token"
             if key == "global_bot_token_migrated":
-                return ""  # 未迁移
+                return ""
             return ""
 
         with patch("src.kernel.lock.acquire_lock", return_value=True), \
@@ -335,13 +311,10 @@ class TestMigrateGlobalBotTokenToDb:
             from src.api.db_setup import _migrate_global_bot_token_to_db
             _migrate_global_bot_token_to_db()
 
-        # gitcode token: DB 有值 → 不覆盖
         assert "global_bot_gitcode_token" not in set_calls
-        # github token: DB 无值 → 从文件迁移
         assert set_calls.get("global_bot_github_token") == "file_gh_old_token_9876543"
 
     def test_skip_if_no_file(self, tmp_path):
-        """文件不存在时跳过。"""
         with patch("src.kernel.lock.acquire_lock", return_value=True), \
              patch("src.kernel.lock.release_lock"), \
              patch("src.domains.mgmt.user.db.get_meta_value", return_value=""), \
@@ -352,7 +325,6 @@ class TestMigrateGlobalBotTokenToDb:
             mock_set.assert_not_called()
 
     def test_lock_always_released(self):
-        """异常时锁也要释放。"""
         with patch("src.kernel.lock.acquire_lock", return_value=True), \
              patch("src.kernel.lock.release_lock") as mock_release, \
              patch("src.domains.mgmt.user.db.get_meta_value", side_effect=Exception("DB error")):

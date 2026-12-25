@@ -1,8 +1,3 @@
-"""收件箱队列指标必须反映真实状态词表与 ISO 时间戳（A13 可观测性）。
-
-回归背景：生产者写 processing/failed，指标却查 claimed；created_at 是 ISO 字符串，
-却按 float() 解析 —— 结果最老等待时长、租约过期、重试总量长期恒为 0。
-"""
 from __future__ import annotations
 
 import os
@@ -71,10 +66,8 @@ def test_metrics_use_real_status_vocabulary(inbox_db):
     assert m["failed"] == 1
     assert m["dead"] == 1
     assert m["consumed"] == 1
-    # 打开行 = pending + processing + failed
     assert m["open_rows"] == 4
     assert m["retries_total"] == 1 + 3
-    # 已过期租约（lease 在两分钟前）
     assert m["lease_expired"] == 1
 
 

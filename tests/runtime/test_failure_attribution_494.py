@@ -1,12 +1,3 @@
-"""Issue #494：超时类失败必须有明确归因（errors/事件流/前端透出）。
-
-覆盖：
-① timeout_error_text / process_exit_attribution / failure_summary 单元行为；
-② hermes ACP stopReason=timeout（静默超时）→ done.errors 含「执行超时（Ns）」；
-③ 回归：非超时失败（exit!=0、stderr 空）归因不丢失（#309/#416 口径对齐）。
-
-fake 子进程 harness 复用 tests/test_hermes_stderr_tail_and_init_retry.py 模式。
-"""
 import os
 import sys
 
@@ -18,20 +9,18 @@ if SRC_DIR not in sys.path:
 
 os.environ.setdefault("GITCODE_API_TOKEN", "test_token")
 
-from src.domains.runtime.engine.agent import _backend_for_engine  # noqa: F401,E402  先入 runtime 打破循环导入
-import src.domains.runtime.agents.hermes_acp as ha  # noqa: E402
-from src.domains.runtime.agents.failure_attribution import (  # noqa: E402
+from src.domains.runtime.engine.agent import _backend_for_engine
+import src.domains.runtime.agents.hermes_acp as ha
+from src.domains.runtime.agents.failure_attribution import (
     failure_summary,
     process_exit_attribution,
     timeout_error_text,
 )
 
 
-# ── ① 归因文案 helper 单元 ─────────────────────────────────────────────
 
 class TestTimeoutErrorText:
     def test_contains_explicit_timeout_phrase(self):
-        """验收口径：errors 含「执行超时（600s）」明确归因。"""
         msg = timeout_error_text(600, "hermes ACP stopReason=timeout")
         assert "执行超时（600s）" in msg
         assert "stopReason=timeout" in msg
@@ -46,7 +35,6 @@ class TestTimeoutErrorText:
 
 class TestProcessExitAttribution:
     def test_returncode_124_is_timeout(self):
-        """timeout 命令杀死（rc=124）→ 执行超时归因（Issue #494 实测形态）。"""
         attr = process_exit_attribution(124)
         assert attr and "执行超时" in attr and "124" in attr
 
@@ -55,7 +43,6 @@ class TestProcessExitAttribution:
         assert attr and "SIGTERM" in attr
 
     def test_non_timeout_returns_none(self):
-        """回归：非超时退出码不构造超时归因（#309 遗言补采口径不受影响）。"""
         assert process_exit_attribution(0) is None
         assert process_exit_attribution(1) is None
         assert process_exit_attribution(-9) is None
@@ -76,7 +63,6 @@ class TestFailureSummary:
         assert "另有 3 条" in s and "e5" not in s.split("；")[-1]
 
 
-# ── ② fake hermes ACP：静默超时 → errors 显式归因 ─────────────────────
 
 FAKE_HERMES_SCRIPT = r'''
 import json, os, sys
@@ -142,7 +128,6 @@ def _run_backend_494(monkeypatch, tmp_path, mode, env_extra=None):
 
 class TestHermesTimeoutAttribution:
     def test_silent_timeout_errors_contain_explicit_reason(self, monkeypatch, tmp_path):
-        """#494 验收：stopReason=timeout 时 errors 非空且含「执行超时（Ns）」。"""
         done = _run_backend_494(monkeypatch, tmp_path, mode="silent_hang",
                                 env_extra={"HERMES_SILENT_TIMEOUT": "2"})
         assert done["exit_code"] == -1
@@ -151,7 +136,6 @@ class TestHermesTimeoutAttribution:
             f"errors 应含明确超时归因，实际: {done['errors']}"
 
     def test_non_timeout_failure_attribution_not_lost(self, monkeypatch, tmp_path):
-        """回归：非超时失败（rc=1、stderr 空）仍走 #309/#416 遗言归因，不被超时文案淹没。"""
         done = _run_backend_494(monkeypatch, tmp_path, mode="non_timeout_die",
                                 env_extra={"HERMES_SILENT_TIMEOUT": "30"})
         assert done["exit_code"] != 0

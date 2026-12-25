@@ -1,12 +1,3 @@
-"""Issue #6514：issues list / mine 出口 number 与 state 恒非 null。
-
-覆盖：
-- 合成卡（issue_number=0）以持久化卡片主键派生稳定引用 `synthetic:<kind>:<id>`，
-  真实卡保留平台原生编号；
-- state 恒有值（真实卡 open/closed，合成卡 synthetic）；
-- 编号不可用于真实查重/关联时 incomplete=true，供 CLI 告警；
-- 列表端点不覆盖 _query_tasks 已回填的合成 number。
-"""
 import os
 import sys
 

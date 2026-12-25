@@ -20,10 +20,6 @@ __all__ = [
     "IssueRepoLookupError",
 ]
 
-#: 解析来源（``resolution_source``，与 Issue #4091 Spec 的枚举对齐）。
-#: ``explicit`` = 调用方显式给出带 provider 前缀的 repository（Spec 的 caller_param 同义）；
-#: ``managed_repos`` = 裸 owner/repo 候选键命中已注册仓库；
-#: ``""`` = 解析失败（未注册 / 读口异常），禁止出站。
 RESOLUTION_SOURCE_EXPLICIT = "explicit"
 RESOLUTION_SOURCE_MANAGED = "managed_repos"
 RESOLUTION_SOURCE_NONE = ""
@@ -173,11 +169,7 @@ def outbound_target_error(repo_key: str, account_names=None, *,
 
 
 class IssueRepoLookupError(RuntimeError):
-    """跨仓归属反查不可用（读口异常 / 域库未就绪）。
-
-    与「本仓确无同号他仓 Issue」（返回 ``""``）区分：调用方据此 fail-close，
-    不得把数据库错误当成「无此 Issue」放行（Issue #7399）。
-    """
+    pass
 
 
 class IssueRepoScope:
@@ -194,9 +186,6 @@ class IssueRepoScope:
             return ""
         num = native_issue_number(issue_number)
         try:
-            # issue 表归 runtime 域：读必须走该域 public 读口（与 get_issue_bound_scene
-            # 的 rt.read_one_any 同源）。直连 kernel.session_manager 在 mgmt 进程里
-            # 打的是本进程主库，三库拓扑下恒 1146 → 反查恒空（Issue #7399）。
             from src.domains.runtime import public as rt
             row = rt.read_one_any(
                 "issue_other_repo_by_number",

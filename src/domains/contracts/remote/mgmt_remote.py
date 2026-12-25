@@ -1,9 +1,3 @@
-"""MgmtService RemoteProvider — HTTP API 调用 Mgmt 进程（Issue #699 Phase 5）.
-
-设计依据：docs/weekly-09/grape-unified-implementation-design.md §7.3 RemoteProvider.
-
-集群模式：通过 HTTP API 调用 Mgmt 进程的 /internal/* 端点。
-"""
 from __future__ import annotations
 
 from typing import Any, NoReturn
@@ -14,23 +8,10 @@ from src.domains.contracts.mgmt_service import MgmtService
 
 
 def _raise_keyring_remote_unavailable(msg: str) -> NoReturn:
-    """密钥环 Remote 契约 fail-closed 统一抛出；延迟导入避免 provider 初始化环。"""
     from src.kernel.security_keyring_store import SecurityKeyringRemoteUnavailable
     raise SecurityKeyringRemoteUnavailable(msg)
 
 class MgmtServiceRemote(MgmtService):
-    """集群模式：通过 HTTP API 调用 Mgmt 进程的 /internal/* 端点。
-
-    **当前不投入使用**：``matrix_forces_lib("mgmt")`` 恒为 True，``get_service("mgmt")``
-    永远返回 MgmtServiceLocal，任何进程（mgmt / event / worker / runtime / insight）
-    都不会经由本类远程调用 mgmt。保留本类只是为了让 Provider 工厂保持 (Local, Remote)
-    成对注册的形态。
-
-    注意 base_url 仍是字面占位符 `${GRAPE_MGMT_URL}`（历史遗留，未接服务发现）——
-    这正好意味着即便有人直接实例化本类，也打不出一次成功的 /internal 调用。
-    真要恢复 mgmt 的远程调用，需要三件事一起做：解除矩阵守卫、把 base_url 接到
-    GSB 服务发现、并确认 mgmt 自身的 /internal 不会形成回环。
-    """
 
     def __init__(self):
         self.client = ServiceHttpClient("mgmt", base_url="${GRAPE_MGMT_URL}")
@@ -60,7 +41,6 @@ class MgmtServiceRemote(MgmtService):
         return self.client.get(f"/internal/skills/{skill_id}")
 
 
-    # ---- P2 服务接口补齐（N6/N8/N9/N10，mgmt 只读白名单） ----
 
     def get_repo_bundle(self, repo_key: str) -> dict:
         return self.client.get(f"/internal/repos/{repo_key}")
@@ -74,15 +54,11 @@ class MgmtServiceRemote(MgmtService):
     def get_user_mapping_batch(self, keys: list) -> list:
         return self.client.post("/internal/user-mapping", json_data={"keys": list(keys or [])})
 
-    # ---- Issue #3632：平台卡跨域只读 ----
 
     def get_repo_platform_cards(self, enabled_only: bool = True) -> list:
         return self.client.get("/internal/platform-cards",
                                params={"enabled_only": "1" if enabled_only else "0"}) or []
 
-    # ---- 安全密钥环跨域契约（A11）；mgmt Remote 未启用，全部显式失败 ----
-    # 不在 mgmt /internal/* 暴露密钥环密文端点：mgmt 恒走 Local，远程开放只会
-    # 无谓扩大高敏配置的 HTTP 攻击面（cluster 共享 service token、单机回环免鉴权）。
 
     def get_security_keyring_raw(self) -> dict:
         _raise_keyring_remote_unavailable(

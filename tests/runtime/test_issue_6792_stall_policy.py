@@ -1,14 +1,3 @@
-"""Issue #6792：引擎无关停摆策略——任务类型分档、reasoning 豁免、先重派后收口。
-
-停摆判定按任务类型分档（推理型 600s / 长耗时 2400s），reasoning 仍在流式输出的合法
-阶段进入豁免态而非判死；重派先换引擎、达上限才收口，重派成功率可统计。本用例锁定
-公共层的契约：
-
-1. 阈值按任务类型分档（推理型 600s / 长耗时 2400s / 未归类回落 600s）；
-2. reasoning 在全部引擎命名下（reasoning / thinking / thought）都进入豁免态，
-   任务侧经 task_messages 的三种命名同样豁免；
-3. 停摆未达上限先重派并换引擎，达上限才收口；重派成功率只统计已达终态的任务。
-"""
 
 import json
 import os
@@ -22,11 +11,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.engine import liveness as lv  # noqa: E402
-from src.domains.runtime.engine import no_progress_policy as npp  # noqa: E402
-from src.domains.runtime.engine import scheduler  # noqa: E402
-from src.domains.runtime.engine import task_timeout as tt  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.engine import liveness as lv
+from src.domains.runtime.engine import no_progress_policy as npp
+from src.domains.runtime.engine import scheduler
+from src.domains.runtime.engine import task_timeout as tt
 
 _RK = "gitcode:issue6792/stall-policy"
 _SEQ = 96792
@@ -137,7 +126,6 @@ def _diag(raw, code):
     return None
 
 
-# ── 1. 任务类型分档 ────────────────────────────────────────────────────────
 
 class TestTaskTierThresholds:
     def test_reasoning_tier_uses_base_threshold(self):
@@ -149,7 +137,6 @@ class TestTaskTierThresholds:
         assert npp.task_tier({"agent_type": "sre"}) == npp.TASK_TIER_LONG_RUNNING
         assert tt.no_progress_timeout_sec({"agent_type": "sre"}, cfg={}) == \
             (2400.0, "tier:long_running")
-        # skill 命中同样分档（iac-sre 场景）
         assert npp.task_tier({"skill": "iac-sre"}) == npp.TASK_TIER_LONG_RUNNING
 
     def test_unknown_tier_falls_back_to_default(self):
@@ -163,12 +150,10 @@ class TestTaskTierThresholds:
             (900.0, "agent-default:sre")
 
     def test_long_running_factor_not_double_applied(self):
-        # 长耗时任务基础阈值已含放大 → 命中长命令关键字时不再二次 4x
         assert npp.long_running_factor({"agent_type": "sre"}) == 1.0
         assert npp.long_running_factor({"agent_type": "coding"}) == 4.0
 
 
-# ── 2. reasoning 豁免覆盖全引擎命名 ────────────────────────────────────────
 
 class TestReasoningExemptionAllEngines:
     @pytest.mark.parametrize("etype", ["reasoning", "thinking", "thought"])
@@ -190,7 +175,6 @@ class TestReasoningExemptionAllEngines:
         assert snap["reasoning_active"] is True
 
 
-# ── 3. 先重派+换引擎，达上限才收口 ─────────────────────────────────────────
 
 class TestRedispatchDisposition:
     def test_reasoning_active_holds(self):
@@ -306,7 +290,6 @@ class TestSweepRedispatchSwitchesEngine:
         assert "NO_PROGRESS_REQUEUE" not in _codes(errors)
 
 
-# ── 4. 重派成功率可观测 ────────────────────────────────────────────────────
 
 class TestRedispatchObservability:
     def test_success_rate_counts_completed_after_redispatch(self):
@@ -331,7 +314,6 @@ class TestRedispatchObservability:
                     (tid, "sess-" + tid, _RT, _RK, st, _iso_ago(10), errs))
             db.commit()
         stats = npp.redispatch_success_stats(task_id_prefix="t_i6792_stats_")
-        # 在飞（running）任务不计入分母：成功率衡量已终态任务是否恢复。
         assert stats["redispatched"] == 2
         assert stats["succeeded"] == 1
         assert stats["rate"] == 0.5
@@ -344,7 +326,6 @@ class TestRedispatchObservability:
         monkeypatch.setattr(npp, "redispatch_success_stats",
                             lambda *a, **k: {"redispatched": 2, "succeeded": 1, "rate": 0.5})
         monkeypatch.setattr(npp, "_success_metric_refreshed_at", 0.0, raising=False)
-        # 节流窗口过期后刷新，Gauge 必须拿到与统计一致的比率
         npp.refresh_redispatch_success_metric(now=time.time() + 3600)
         assert captured.get("rate") == 0.5
 

@@ -1,13 +1,3 @@
-"""Telegram Channel 生命周期测试（Issue #1613 批 1/3/4）。
-
-替身：假 update_fetcher + 假 sender，不触网。覆盖：
-  - getUpdates offset 推进并持久化（重启从 last+1 继续，不重投）；
-  - `edited_message` 忽略但 offset 仍推进；
-  - `callback_query` **先 answerCallbackQuery 再派发**；
-  - 重复 update 只处理一次；坏 update 不穿透（parse_fail 计数）；
-  - 凭证缺失 → PermanentChannelError；401 → PermanentChannelError；
-  - lease 失配 → 优雅让渡（不建连）。
-"""
 import asyncio
 
 import pytest

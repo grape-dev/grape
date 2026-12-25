@@ -1,14 +1,3 @@
-"""Issue #3563 B 侧：三入口 401 reauth_required 分流用例（Spec v2）。
-
-三入口（check-name / 模板一键创建 / 托管权限判断）在令牌失效且刷新不可用时
-统一 401 + detail={action=reauth_required, provider, message}（不新增 error_code，
-Issue 评论 202381001/202380151 裁定）；响应不含内部 API URL。
-
-附带：
-- check-name 上游 5xx 脱敏短消息（502 语义保留，仅剥 URL）；
-- repo_manager get_user_{gitcode,github}_login_status (login, status) 变体；
-- oauth_token 统一出口 helper 契约（含 raise_reauth_required / sanitize）。
-"""
 
 import os
 import uuid
@@ -53,7 +42,6 @@ def _cleanup(user: dict):
 
 @pytest.fixture()
 def patched_refresh_failure(monkeypatch):
-    """刷新不可用（预刷新与被动刷新都失败）+ 调用记录。"""
     calls = []
 
     def _fake(user_id, provider):
@@ -66,7 +54,6 @@ def patched_refresh_failure(monkeypatch):
     return calls
 
 
-# ─────────────────────────── 入口 1：check-name ───────────────────────────
 
 class TestCheckRepoNameReauth:
     def setup_method(self):
@@ -86,7 +73,6 @@ class TestCheckRepoNameReauth:
         monkeypatch.setattr(GitHubProvider, "verify_token", _boom)
 
     def test_expired_token_returns_401_reauth_required(self, monkeypatch, patched_refresh_failure):
-        """过期令牌 + 刷新不可用 → 401 reauth_required（provider=github），不再 502 零信息文案。"""
         self._patch_verify_401(monkeypatch)
         r = client.get("/api/repos/check-name", params={"name": "some-repo"})
         assert r.status_code == 401, r.text
@@ -96,12 +82,10 @@ class TestCheckRepoNameReauth:
         assert detail.get("message") == "GitHub 授权已过期，请重新登录授权"
         assert "error_code" not in detail
         assert "api.github.com" not in r.text, "响应不得含内部 API URL"
-        # 失败链顺带验证：mark_identity_expired 落 status=4
         from src.domains.mgmt.auth.grape_account_db import is_identity_expired
         assert is_identity_expired(self.user["id"], "github") is True
 
     def test_valid_token_repo_exists_200(self, monkeypatch, patched_refresh_failure):
-        """正常令牌回归：200 exists=true（现路径经 with_oauth_token，行为不变）。"""
         from src.domains.mgmt.vcs import GitHubProvider
         monkeypatch.setattr(GitHubProvider, "verify_token",
                             lambda self_, token: {"login": "gh_user_3563"})
@@ -113,7 +97,6 @@ class TestCheckRepoNameReauth:
         assert r.json() == {"exists": True, "full_name": "gh_user_3563/some-repo"}
 
     def test_upstream_5xx_stays_502_sanitized(self, monkeypatch, patched_refresh_failure):
-        """非 401 上游错误保留 502 语义，message 脱敏（剥内部 URL）。"""
         from src.domains.mgmt.vcs import GitHubProvider
         monkeypatch.setattr(GitHubProvider, "verify_token",
                             lambda self_, token: {"login": "gh_user_3563"})
@@ -129,7 +112,6 @@ class TestCheckRepoNameReauth:
         assert "(500)" in msg
 
     def test_repo_404_means_not_exists(self, monkeypatch, patched_refresh_failure):
-        """404 → exists=false（存在性语义回归）。"""
         from src.domains.mgmt.vcs import GitHubProvider
         monkeypatch.setattr(GitHubProvider, "verify_token",
                             lambda self_, token: {"login": "gh_user_3563"})
@@ -140,7 +122,6 @@ class TestCheckRepoNameReauth:
         assert r.json() == {"exists": False}
 
 
-# ─────────────────────────── 入口 2：模板一键创建 ───────────────────────────
 
 class TestCreateFromTemplateReauth:
     def setup_method(self):
@@ -160,7 +141,6 @@ class TestCreateFromTemplateReauth:
             "scene_id": ""})
 
     def test_expired_token_returns_401_reauth_required(self, monkeypatch, patched_refresh_failure):
-        """过期令牌 + 刷新不可用 → 401 reauth_required（此前 get_user_login 吞 401 → 502）。"""
         self._fake_template(monkeypatch)
         from src.domains.mgmt.vcs import GitHubProvider
 
@@ -180,7 +160,6 @@ class TestCreateFromTemplateReauth:
         assert "api.github.com" not in r.text
 
     def test_create_success_uses_refreshed_token(self, monkeypatch, patched_refresh_failure):
-        """成功路径回归：身份经 verify_token、建仓用实际生效 token，200。"""
         self._fake_template(monkeypatch)
         from src.domains.mgmt.vcs import GitHubProvider
         seen_tokens = []
@@ -199,11 +178,9 @@ class TestCreateFromTemplateReauth:
                               "provider": "github"})
         assert r.status_code == 200, r.text
         assert r.json()["full_name"] == "gh_user_3563/repo-3563"
-        # 身份与建仓两次调用看到的 token 一致（同一生效 token 贯穿链路）
         assert seen_tokens[0] == seen_tokens[1]
 
     def test_create_repo_5xx_sanitized_502(self, monkeypatch, patched_refresh_failure):
-        """建仓 5xx：502 语义保留 + 消息脱敏（剥内部 URL）。"""
         self._fake_template(monkeypatch)
         from src.domains.mgmt.vcs import GitHubProvider
         monkeypatch.setattr(GitHubProvider, "verify_token",
@@ -222,7 +199,6 @@ class TestCreateFromTemplateReauth:
         assert "api.github.com" not in r.text
 
     def test_create_repo_conflict_reuses_repo(self, monkeypatch, patched_refresh_failure):
-        """同名冲突（422/already exists）→ 复用仓库继续 push/host → 200（冲突检测语义不变）。"""
         self._fake_template(monkeypatch)
         from src.domains.mgmt.vcs import GitHubProvider
         monkeypatch.setattr(GitHubProvider, "verify_token",
@@ -243,11 +219,9 @@ class TestCreateFromTemplateReauth:
         assert r.status_code == 200, r.text
 
 
-# ─────────────────────────── 入口 3：托管权限判断 ───────────────────────────
 
 class TestHostedPermissionReauth:
     def test_ensure_vcs_maintainer_401_detail_contract(self, monkeypatch):
-        """_ensure_vcs_maintainer（repos 托管权限判断）：上游 401 + 刷新失败 → 401 reauth 三字段。"""
         user = _mk_github_oauth_user()
         try:
             def _login_401(provider, token):
@@ -272,8 +246,6 @@ class TestHostedPermissionReauth:
             _cleanup(user)
 
     def test_host_repo_gitcode_identity_401_detail_contract(self, monkeypatch):
-        """host_repo GitCode 托管身份段（repos.py 内联 with_oauth_token）：
-        上游 401 + 刷新失败 → 401 reauth（detail 带 provider，统一出口生效）。"""
         from src.domains.mgmt.auth.grape_account_db import (
             create_external_identity, create_grape_account)
         uname = "s3563c_" + uuid.uuid4().hex[:6]
@@ -289,14 +261,12 @@ class TestHostedPermissionReauth:
                 raise RuntimeError("GitCode API GET https://gitcode.com/api/v5/user failed (401): unauthorized")
 
             monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _get_user_401)
-            # 过 host_repo 前置的 webhook_url 配置检查（与 test_repos_host_provider 同款 mock）
             monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                                 lambda: "https://grape.example.com/webhook/gitcode")
             monkeypatch.setattr("src.api.deps._try_refresh_user_token",
                                 lambda user_id, provider: None)
             monkeypatch.setattr("src.domains.mgmt.user.db.refresh_oauth_token",
                                 lambda user_id, provider: None)
-            # host_repo 的身份探测经 routes.repos 内联 with_oauth_token → _req
             app.dependency_overrides[require_no_session_token] = lambda: {
                 "id": uid, "username": uname, "login_provider": "gitcode"}
             try:
@@ -318,7 +288,6 @@ class TestHostedPermissionReauth:
                 db.commit()
 
 
-# ─────────────────────── repo_manager 状态码透出变体 ───────────────────────
 
 class TestRepoManagerLoginStatus:
     def test_gitcode_login_status_success(self, monkeypatch):
@@ -364,7 +333,6 @@ class TestRepoManagerLoginStatus:
         assert rm.get_user_github_login("") == ""
 
 
-# ─────────────────────── oauth_token 统一出口 helper 契约 ───────────────────────
 
 class TestOauthTokenHelpers:
     def test_reauth_required_detail_contract(self):

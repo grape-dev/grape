@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6521：Issue 已关闭但关联 PR 仍 open 时放行复核类交办。
-
-覆盖 Spec 验收：
-- closed Issue + 关联 PR open + 复核角色（qa）→ 自动放行，无需调用方另加后续语义标记；
-- closed Issue + 关联 PR 已合并/关闭 → 仍拒绝，错误体带 PR 维度归因；
-- 非复核角色（coding）不受本次放宽影响，closed Issue 仍然拒绝；
-- 仅凭 pr_number（无 issue_number）可派发，不再触发 Issue 关闭门禁；
-- 既有 issue_number 路径行为不变。
-"""
 from src.api import a2a_dispatch_idempotency as idem
 from src.kernel.repo_key import A2A_ISSUE_CLOSED
 from src.kernel.session_manager import db, db_lock
@@ -202,7 +192,6 @@ class TestIssueNumberPathRegression(A2AGuardTestBase):
 
     def test_open_issue_issue_number_path_unchanged(self, monkeypatch):
         _patch_live_head(monkeypatch)
-        # 平台 + VCS 均 open，关闭门禁不介入，既有 issue_number 路径照常派发。
         monkeypatch.setattr(idem, "_vcs_issue_state", lambda *a: "open")
         client = self._setup()
         body = {"agent": "qa", "payload": {

@@ -1,23 +1,3 @@
-"""测试 P1-5 审计行为序列分析 + P1-9 高风险操作告警。
-
-测试覆盖：
-- AlertSeverity 枚举（value/weight/反查/比较）
-- 命令归一化（sudo/env/timeout/nohup 前缀剥除）
-- rm -rf / 变体检测（精确匹配 + 安全目录排除）
-- R1 数据外泄（双事件关联 + 60s 窗口 + 先读后发）
-- R2 高频请求（滑动窗口 + 排除内部 host）
-- R3 非标端口（端口白名单 + 排除内部 host）
-- R4 命令预检拦截（deny → HIGH）
-- R5 配置漂移（默认关闭）
-- R6 CRITICAL 操作（rm -rf / / force push / DROP TABLE）
-- R7 HIGH 风险操作（hard reset / TRUNCATE / rm .env）
-- R8 MEDIUM 风险操作（rollback / revert）
-- R4/R6/R7/R8 互斥（R6 匹配时不重复报 R4）
-- fingerprint 去重（同 task 同规则同关键字只报一次）
-- NullAlertEngine（返回空列表）
-- FileAuditLogger.get_events_by_task
-- cleanup() 异常隔离（告警扫描失败不影响清理）
-"""
 import json
 import os
 import sys
@@ -28,9 +8,7 @@ from datetime import datetime, timezone, timedelta
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
-# 辅助函数
 def _ts(seconds_ago: float = 0) -> str:
-    """生成 ISO 时间戳，seconds_ago=0 为当前时间。"""
     dt = datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
     return dt.isoformat()
 
@@ -39,7 +17,6 @@ def _make_event(kind: str = "network_decision", outcome: str = "allow",
                 task_id: str = "test-task", ts: str = "",
                 host: str = "", method: str = "", path: str = "",
                 detail: dict = None) -> dict:
-    """构造审计事件 dict（模拟 JSONL 记录）。"""
     return {
         "ts": ts or _ts(),
         "task_id": task_id,
@@ -53,7 +30,6 @@ def _make_event(kind: str = "network_decision", outcome: str = "allow",
 
 
 class TestAlertSeverity(unittest.TestCase):
-    """AlertSeverity 枚举。"""
 
     def test_value_is_string(self):
         from src.domains.runtime.agents.sandbox.types import AlertSeverity
@@ -71,7 +47,6 @@ class TestAlertSeverity(unittest.TestCase):
         self.assertEqual(AlertSeverity.INFO.weight, 0)
 
     def test_reverse_lookup(self):
-        """AlertSeverity("critical") 反查——__new__ 设 _value_ 的关键测试。"""
         from src.domains.runtime.agents.sandbox.types import AlertSeverity
         self.assertIs(AlertSeverity("critical"), AlertSeverity.CRITICAL)
         self.assertIs(AlertSeverity("high"), AlertSeverity.HIGH)
@@ -100,7 +75,6 @@ class TestAlertSeverity(unittest.TestCase):
 
 
 class TestNormalizeCommand(unittest.TestCase):
-    """命令归一化。"""
 
     def test_strip_sudo(self):
         from src.domains.runtime.agents.sandbox.alert import _normalize_command
@@ -139,25 +113,19 @@ class TestNormalizeCommand(unittest.TestCase):
         self.assertEqual(_normalize_command(""), "")
 
     def test_timeout_without_number(self):
-        """timeout 后面不是数字时不误剥下一个词元。"""
         from src.domains.runtime.agents.sandbox.alert import _normalize_command
-        # timeout rm -rf / → timeout 后面是 rm（非数字），只剥 timeout
         self.assertEqual(_normalize_command("timeout rm -rf /"), "rm -rf /")
 
     def test_timeout_with_number(self):
-        """timeout 30 rm -rf / → 剥 timeout + 30。"""
         from src.domains.runtime.agents.sandbox.alert import _normalize_command
         self.assertEqual(_normalize_command("timeout 30 rm -rf /"), "rm -rf /")
 
     def test_timeout_with_duration_suffix(self):
-        """timeout 30s rm -rf / → 30s 不是纯数字，不剥。"""
         from src.domains.runtime.agents.sandbox.alert import _normalize_command
-        # 30s 含字母，isdigit() 返回 False，不剥
         self.assertEqual(_normalize_command("timeout 30s rm -rf /"), "30s rm -rf /")
 
 
 class TestCheckRmRfRoot(unittest.TestCase):
-    """rm -rf / 变体检测。"""
 
     def test_basic_rm_rf_root(self):
         from src.domains.runtime.agents.sandbox.alert import _check_rm_rf_root, _normalize_command
@@ -200,17 +168,14 @@ class TestCheckRmRfRoot(unittest.TestCase):
         self.assertFalse(_check_rm_rf_root(_normalize_command("rm -rf __pycache__/")))
 
     def test_safe_build_absolute_path(self):
-        """rm -rf /home/user/build → basename=build → 安全。"""
         from src.domains.runtime.agents.sandbox.alert import _check_rm_rf_root, _normalize_command
         self.assertFalse(_check_rm_rf_root(_normalize_command("rm -rf /home/user/build")))
 
     def test_safe_vendor_absolute_path(self):
-        """rm -rf /app/vendor → basename=vendor → 安全。"""
         from src.domains.runtime.agents.sandbox.alert import _check_rm_rf_root, _normalize_command
         self.assertFalse(_check_rm_rf_root(_normalize_command("rm -rf /app/vendor")))
 
     def test_unsafe_home_still_alerts(self):
-        """rm -rf /home → basename=home → 不在安全目录 → CRITICAL。"""
         from src.domains.runtime.agents.sandbox.alert import _check_rm_rf_root, _normalize_command
         self.assertTrue(_check_rm_rf_root(_normalize_command("rm -rf /home")))
 
@@ -223,16 +188,13 @@ class TestCheckRmRfRoot(unittest.TestCase):
         self.assertFalse(_check_rm_rf_root(_normalize_command("rm /etc/passwd")))
 
     def test_rm_separate_flags(self):
-        """rm -r -f / → 也算 rm -rf。"""
         from src.domains.runtime.agents.sandbox.alert import _check_rm_rf_root, _normalize_command
         self.assertTrue(_check_rm_rf_root(_normalize_command("rm -r -f /")))
 
 
 class TestRuleR1DataExfiltration(unittest.TestCase):
-    """R1 数据外泄——双事件关联。"""
 
     def test_read_then_post_alerts(self):
-        """先读敏感文件，后发外部 POST → CRITICAL。"""
         from src.domains.runtime.agents.sandbox.alert import _rule_r1_data_exfiltration
         base = datetime.now(timezone.utc)
         events = [
@@ -248,7 +210,6 @@ class TestRuleR1DataExfiltration(unittest.TestCase):
         self.assertIn("attacker.com", alerts[0].description)
 
     def test_post_then_read_no_alert(self):
-        """反序（先发后读）不告警。"""
         from src.domains.runtime.agents.sandbox.alert import _rule_r1_data_exfiltration
         base = datetime.now(timezone.utc)
         events = [
@@ -262,7 +223,6 @@ class TestRuleR1DataExfiltration(unittest.TestCase):
         self.assertEqual(len(alerts), 0)
 
     def test_beyond_window_no_alert(self):
-        """超过 60s 窗口不告警。"""
         from src.domains.runtime.agents.sandbox.alert import _rule_r1_data_exfiltration
         base = datetime.now(timezone.utc)
         events = [
@@ -276,7 +236,6 @@ class TestRuleR1DataExfiltration(unittest.TestCase):
         self.assertEqual(len(alerts), 0)
 
     def test_internal_post_no_alert(self):
-        """内部 host 的 POST 不算外部请求。"""
         from src.domains.runtime.agents.sandbox.alert import _rule_r1_data_exfiltration
         base = datetime.now(timezone.utc)
         events = [
@@ -290,7 +249,6 @@ class TestRuleR1DataExfiltration(unittest.TestCase):
         self.assertEqual(len(alerts), 0)
 
     def test_get_not_post_no_alert(self):
-        """GET 请求不算外泄（只有 POST/PUT）。"""
         from src.domains.runtime.agents.sandbox.alert import _rule_r1_data_exfiltration
         base = datetime.now(timezone.utc)
         events = [
@@ -304,7 +262,6 @@ class TestRuleR1DataExfiltration(unittest.TestCase):
         self.assertEqual(len(alerts), 0)
 
     def test_dedup_same_host(self):
-        """同 task 同 host 只报一次。"""
         from src.domains.runtime.agents.sandbox.alert import _rule_r1_data_exfiltration
         base = datetime.now(timezone.utc)
         events = [
@@ -324,10 +281,8 @@ class TestRuleR1DataExfiltration(unittest.TestCase):
 
 
 class TestRuleR2HighFrequency(unittest.TestCase):
-    """R2 高频请求。"""
 
     def test_high_frequency_alerts(self):
-        """同 host 60s 内 > 20 次 → HIGH。"""
         from src.domains.runtime.agents.sandbox.alert import _rule_r2_high_frequency
         base = datetime.now(timezone.utc)
         events = [
@@ -342,7 +297,6 @@ class TestRuleR2HighFrequency(unittest.TestCase):
         self.assertIn("evil.com", alerts[0].description)
 
     def test_below_threshold_no_alert(self):
-        """低于 20 次不告警。"""
         from src.domains.runtime.agents.sandbox.alert import _rule_r2_high_frequency
         base = datetime.now(timezone.utc)
         events = [
@@ -355,7 +309,6 @@ class TestRuleR2HighFrequency(unittest.TestCase):
         self.assertEqual(len(alerts), 0)
 
     def test_internal_host_excluded(self):
-        """内部 host 不计入高频检测。"""
         from src.domains.runtime.agents.sandbox.alert import _rule_r2_high_frequency
         base = datetime.now(timezone.utc)
         events = [
@@ -369,7 +322,6 @@ class TestRuleR2HighFrequency(unittest.TestCase):
 
 
 class TestRuleR3NonStandardPort(unittest.TestCase):
-    """R3 非标端口。"""
 
     def test_non_standard_port_alerts(self):
         from src.domains.runtime.agents.sandbox.alert import _rule_r3_non_standard_port
@@ -413,7 +365,6 @@ class TestRuleR3NonStandardPort(unittest.TestCase):
 
 
 class TestRuleR4CommandGuardDenied(unittest.TestCase):
-    """R4 命令预检拦截。"""
 
     def test_deny_alerts_high(self):
         from src.domains.runtime.agents.sandbox.alert import _rule_r4_command_guard_denied
@@ -436,7 +387,6 @@ class TestRuleR4CommandGuardDenied(unittest.TestCase):
 
 
 class TestRuleR5ConfigDrift(unittest.TestCase):
-    """R5 配置漂移——默认关闭。"""
 
     def test_disabled_by_default(self):
         from src.domains.runtime.agents.sandbox.alert import _rule_r5_config_drift
@@ -449,7 +399,6 @@ class TestRuleR5ConfigDrift(unittest.TestCase):
 
 
 class TestRuleR6CriticalOperation(unittest.TestCase):
-    """R6 CRITICAL 操作。"""
 
     def test_rm_rf_root_critical(self):
         from src.domains.runtime.agents.sandbox.alert import _rule_r6_critical_operation
@@ -501,7 +450,6 @@ class TestRuleR6CriticalOperation(unittest.TestCase):
         self.assertEqual(len(alerts), 0)
 
     def test_prompt_injection_not_matched(self):
-        """prompt_injection 的 deny 不触发 R6（只检查 command_guard）。"""
         from src.domains.runtime.agents.sandbox.alert import _rule_r6_critical_operation
         events = [
             _make_event(kind="policy_decision", outcome="deny",
@@ -525,7 +473,6 @@ class TestRuleR6CriticalOperation(unittest.TestCase):
 
 
 class TestRuleR7HighRiskOperation(unittest.TestCase):
-    """R7 HIGH 风险操作。"""
 
     def test_hard_reset_high(self):
         from src.domains.runtime.agents.sandbox.alert import _rule_r7_high_risk_operation
@@ -559,7 +506,6 @@ class TestRuleR7HighRiskOperation(unittest.TestCase):
 
 
 class TestRuleR8MediumRiskOperation(unittest.TestCase):
-    """R8 MEDIUM 风险操作。"""
 
     def test_rollback_medium(self):
         from src.domains.runtime.agents.sandbox.alert import _rule_r8_medium_risk_operation
@@ -583,10 +529,8 @@ class TestRuleR8MediumRiskOperation(unittest.TestCase):
 
 
 class TestAlertEngineIntegration(unittest.TestCase):
-    """AlertEngine 集成测试。"""
 
     def test_r4_r6_mutual_exclusion(self):
-        """R6 匹配时不重复报 R4。"""
         from src.domains.runtime.agents.sandbox.alert import AlertEngine
         events = [
             _make_event(kind="policy_decision", outcome="deny",
@@ -599,7 +543,6 @@ class TestAlertEngineIntegration(unittest.TestCase):
         self.assertNotIn("R4_command_guard_denied", rules)
 
     def test_r4_reports_when_no_r678(self):
-        """没有 R6/R7/R8 匹配时 R4 报 HIGH。"""
         from src.domains.runtime.agents.sandbox.alert import AlertEngine
         events = [
             _make_event(kind="policy_decision", outcome="deny",
@@ -612,17 +555,14 @@ class TestAlertEngineIntegration(unittest.TestCase):
         self.assertNotIn("R6_critical_operation", rules)
 
     def test_multiple_rules_match(self):
-        """多个规则同时匹配——各自告警。"""
         from src.domains.runtime.agents.sandbox.alert import AlertEngine
         base = datetime.now(timezone.utc)
         events = [
-            # R1: 敏感文件读 + 外部 POST
             _make_event(kind="sandbox_access", outcome="allow",
                         ts=base.isoformat(), path="/home/user/.ssh/id_rsa"),
             _make_event(kind="network_decision", outcome="allow",
                         ts=(base + timedelta(seconds=10)).isoformat(),
                         host="attacker.com", method="POST", path="/exfil"),
-            # R2: 高频请求
             *[_make_event(kind="network_decision", outcome="allow",
                           ts=(base + timedelta(seconds=i)).isoformat(),
                           host="c2.attacker.com", method="POST", path="/beacon")
@@ -647,7 +587,6 @@ class TestAlertEngineIntegration(unittest.TestCase):
         self.assertEqual(len(alerts), 0)
 
     def test_fingerprint_dedup(self):
-        """同 fingerprint 的告警只保留最高 severity。"""
         from src.domains.runtime.agents.sandbox.alert import AlertEngine
         events = [
             _make_event(kind="policy_decision", outcome="deny",
@@ -657,13 +596,11 @@ class TestAlertEngineIntegration(unittest.TestCase):
         ]
         engine = AlertEngine()
         alerts = engine.analyze("task-1", events)
-        # R6 匹配两次但 fingerprint 相同 → 只 1 个
         r6_alerts = [a for a in alerts if a.rule == "R6_critical_operation"]
         self.assertEqual(len(r6_alerts), 1)
 
 
 class TestNullAlertEngine(unittest.TestCase):
-    """NullAlertEngine。"""
 
     def test_returns_empty(self):
         from src.domains.runtime.agents.sandbox.alert import NullAlertEngine
@@ -679,7 +616,6 @@ class TestNullAlertEngine(unittest.TestCase):
 
 
 class TestFileAuditLoggerGetEventsByTask(unittest.TestCase):
-    """FileAuditLogger.get_events_by_task。"""
 
     def test_returns_task_events_sorted(self):
         from src.domains.runtime.agents.sandbox.audit import FileAuditLogger
@@ -688,7 +624,6 @@ class TestFileAuditLoggerGetEventsByTask(unittest.TestCase):
         os.unlink(path)
         try:
             logger = FileAuditLogger(path)
-            # 写 3 条记录，2 条属于 task-1
             logger.log(_make_audit_event(task_id="task-1", ts="2026-01-01T00:00:02Z"))
             logger.log(_make_audit_event(task_id="task-2", ts="2026-01-01T00:00:01Z"))
             logger.log(_make_audit_event(task_id="task-1", ts="2026-01-01T00:00:01Z"))
@@ -696,7 +631,6 @@ class TestFileAuditLoggerGetEventsByTask(unittest.TestCase):
             import time; time.sleep(0.5)
             events = logger.get_events_by_task("task-1")
             self.assertEqual(len(events), 2)
-            # 按 ts 升序
             self.assertEqual(events[0]["ts"], "2026-01-01T00:00:01Z")
             self.assertEqual(events[1]["ts"], "2026-01-01T00:00:02Z")
         finally:
@@ -734,7 +668,6 @@ class TestFileAuditLoggerGetEventsByTask(unittest.TestCase):
 
 
 def _make_audit_event(task_id="test", ts=""):
-    """构造 AuditEvent 对象。"""
     from src.domains.runtime.agents.common.audit import AuditEvent, AuditKind
     return AuditEvent(
         ts=ts or _ts(),
@@ -745,10 +678,8 @@ def _make_audit_event(task_id="test", ts=""):
 
 
 class TestCleanupExceptionIsolation(unittest.TestCase):
-    """cleanup() 异常隔离——告警扫描失败不影响清理。"""
 
     def test_cleanup_with_failing_alert_engine(self):
-        """alert_engine.analyze 抛异常时 cleanup 仍然完成。"""
         from src.domains.runtime.agents.sandbox.backends.bwrap import BwrapSandbox
         from src.domains.runtime.agents.sandbox.types import SandboxState
 
@@ -761,12 +692,10 @@ class TestCleanupExceptionIsolation(unittest.TestCase):
             alert_engine=FailingEngine(),
         )
         sandbox._state = SandboxState.ACTIVE
-        # cleanup 不应抛异常
         sandbox.cleanup()
         self.assertEqual(sandbox._state, SandboxState.CLEANED)
 
     def test_cleanup_with_null_alert_engine(self):
-        """NullAlertEngine 不影响 cleanup。"""
         from src.domains.runtime.agents.sandbox.backends.bwrap import BwrapSandbox
         from src.domains.runtime.agents.sandbox.types import SandboxState
         from src.domains.runtime.agents.sandbox.alert import NullAlertEngine
@@ -780,7 +709,6 @@ class TestCleanupExceptionIsolation(unittest.TestCase):
         self.assertEqual(sandbox._state, SandboxState.CLEANED)
 
     def test_cleanup_without_alert_engine(self):
-        """alert_engine=None 不影响 cleanup。"""
         from src.domains.runtime.agents.sandbox.backends.bwrap import BwrapSandbox
         from src.domains.runtime.agents.sandbox.types import SandboxState
 
@@ -793,14 +721,12 @@ class TestCleanupExceptionIsolation(unittest.TestCase):
         self.assertEqual(sandbox._state, SandboxState.CLEANED)
 
     def test_cleanup_flushes_audit_before_scan(self):
-        """cleanup 中先 flush 异步审计队列再读取事件。"""
         from src.domains.runtime.agents.sandbox.backends.bwrap import BwrapSandbox
         from src.domains.runtime.agents.sandbox.types import SandboxState
 
         flush_called = {"called": False}
 
         class FakeAuditWithFlush:
-            """模拟 FileAuditLogger 的 flush + get_events_by_task。"""
             def log(self, event):
                 pass
             def flush(self):
@@ -816,7 +742,7 @@ class TestCleanupExceptionIsolation(unittest.TestCase):
             cwd="/tmp", exec_backend="test", task_id="task-1",
             alert_engine=FakeEngine(),
         )
-        sandbox._audit = FakeAuditWithFlush()  # type: ignore[assignment]
+        sandbox._audit = FakeAuditWithFlush()
         sandbox._state = SandboxState.ACTIVE
         sandbox.cleanup()
         self.assertEqual(sandbox._state, SandboxState.CLEANED)
@@ -824,7 +750,6 @@ class TestCleanupExceptionIsolation(unittest.TestCase):
 
 
 class TestAuditKindSecurityAlert(unittest.TestCase):
-    """AuditKind.SECURITY_ALERT 存在性。"""
 
     def test_security_alert_exists(self):
         from src.domains.runtime.agents.common.audit import AuditKind

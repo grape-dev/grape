@@ -1,4 +1,3 @@
-"""web→飞书推送主事件循环投递测试（web-to-feishu-push-cross-loop-fix.md §7.1）"""
 import pytest
 pytest.skip("arch 分支已重构：_dispatch_push_to_main_loop（weekly chat.py 内部符号，arch 已重构）", allow_module_level=True)
 import asyncio
@@ -21,7 +20,6 @@ def _fake_bm(loop):
 
 @pytest.fixture
 def fake_main_bm(monkeypatch):
-    """mock src.api.main（chat.py helper 经 `from src import api` 取 api.main）"""
     m_main = mock.MagicMock()
     monkeypatch.setattr("src.api.main", m_main, raising=False)
     m_main.bot_manager = None
@@ -29,7 +27,6 @@ def fake_main_bm(monkeypatch):
 
 
 def _fake_running_loop():
-    """返回一个有 is_running=True 的假 loop（避免真实 asyncio loop 生命周期问题）"""
     loop = mock.MagicMock()
     loop.is_running.return_value = True
     return loop
@@ -49,7 +46,7 @@ def test_dispatch_uses_run_coroutine_threadsafe_when_main_loop(monkeypatch, fake
 
 
 def test_dispatch_fallback_asyncio_run_when_no_loop(monkeypatch, fake_main_bm):
-    fake_main_bm.bot_manager = _fake_bm(None)  # loop = None
+    fake_main_bm.bot_manager = _fake_bm(None)
 
     async def coro():
         pass

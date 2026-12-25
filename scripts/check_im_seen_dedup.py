@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""IM 渠道私有 seen 集合复制门禁（Issue #7728，棘轮）。
-
-所有渠道 `channel.py`（扫描 adapters 目录，不绑定渠道名单）的入站去重统一走
-`adapters/common/seen.py`：
-  - 禁止再定义 `_trim_seen` / `_mark_seen`（存量已清零，任何新增即失败）；
-  - 禁止在 channel.py 再手写 `in seen` / `not in seen` 会员判断；
-  - 禁止在 channel.py 对 `seen` / `_seen` 直接调用 `.get` / `.pop` / `.setdefault`；
-  - 各 channel.py 里 `seen` / `_seen` 字典占位数量按棘轮登记（存量在
-    `configs/im_seen_dedup_baseline.json`），只允许减少，新增私有 seen 集合即失败。
-
-用法：
-  python3 scripts/check_im_seen_dedup.py
-  python3 scripts/check_im_seen_dedup.py --list
-"""
 from __future__ import annotations
 
 import argparse

@@ -1,7 +1,3 @@
-"""Issue #46 onboarding 重构测试：模板驱动任务创建 + 幂等/自愈 + result_text 单写。
-
-见 issue-46-onboarding-task-notification-fix-design.md §四。
-"""
 import os
 import json
 import pytest
@@ -22,7 +18,6 @@ def parts():
 
 
 def _write_default_template(tmp_path, monkeypatch, tasks_list):
-    """把默认模板文件指向 tmp 下的 onboarding-templates.json。"""
     cfg = {"default": {"tasks": tasks_list}}
     f = tmp_path / "onboarding-templates.json"
     f.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
@@ -30,7 +25,6 @@ def _write_default_template(tmp_path, monkeypatch, tasks_list):
 
 
 def _write_repo_template(tmp_path, tasks_list):
-    """在仓库根目录（WORKSPACE_DIR/{owner}/{repo}）写自定义模板。"""
     repo_root = tmp_path / "repo_root"
     repo_root.mkdir(parents=True, exist_ok=True)
     (repo_root / "onboarding-tasks.json").write_text(
@@ -54,7 +48,6 @@ class TestLoadOnboardingTemplate:
             {"type": "experience", "title": "引导·快速部署体验", "description": "体验"},
             {"type": "dev", "title": "引导·二次开发", "description": "开发"},
         ])
-        # 仓库根 = {WORKSPACE_DIR}/{provider}/{owner}/{repo}（provider 默认 gitcode）
         repo_root = tmp_path / "gitcode" / "owner" / "repo"
         repo_root.mkdir(parents=True, exist_ok=True)
         (repo_root / "onboarding-tasks.json").write_text(
@@ -87,7 +80,6 @@ class TestLoadOnboardingTemplate:
             {"type": "custom", "title": "", "description": "自定义"},
         ])
         tasks = ob._load_onboarding_template("owner/repo")
-        # 未知类型无 title → 跳过（不在 _DEFAULT_TITLES）
         assert tasks == []
 
 
@@ -108,13 +100,11 @@ class TestOnboardingTaskMarkers:
 
 
 class TestCreateStandardTask:
-    """create_standard_task：真实 Issue 创建 + 建档，幂等 + 复用。"""
 
     def _patch_http(self, parts, monkeypatch):
-        """桩掉 _find_open_issue_by_title / _post_gitcode_issue，模拟 GitCode API。"""
         created = {"issues": [], "calls": 0}
 
-        def fake_find(token, owner, repo, title, provider="gitcode", **kwargs):  # #3349: accept timeout kwarg
+        def fake_find(token, owner, repo, title, provider="gitcode", **kwargs):
             for it in created["issues"]:
                 if it["title"] == title:
                     return it["number"]
@@ -127,8 +117,6 @@ class TestCreateStandardTask:
             return {"number": n}
 
         monkeypatch.setattr(parts, "_find_open_issue_by_title", fake_find)
-        # 接缝迁移：create_standard_task 直接走 VcsApiClient.create_issue（D21），
-        # 桩挂类方法上（保持"模拟建单"语义，不打真实 API）
         from src.domains.runtime.vcs.api_client import VcsApiClient as _VCS
         monkeypatch.setattr(_VCS, "create_issue",
                             lambda self, title, body="", assignee="": fake_post(
@@ -139,7 +127,6 @@ class TestCreateStandardTask:
     def test_create_and_then_reuse(self, parts, monkeypatch):
         from src.domains.runtime.issues_center import create_standard_task
         created = self._patch_http(parts, monkeypatch)
-        # 桩 ensure_issue_task：隔离真实 DB
         monkeypatch.setattr(parts, "ensure_issue_task", lambda *a, **k: 1)
         repo_key = "owner/repo"
         r1 = create_standard_task(repo_key, "引导·快速部署体验", "体验描述", "bot-token", assignee="owner")
@@ -147,19 +134,16 @@ class TestCreateStandardTask:
         assert r1.get("created") is True
         r2 = create_standard_task(repo_key, "引导·快速部署体验", "体验描述", "bot-token", assignee="owner")
         assert r2.get("ok") is True
-        assert r2.get("created") is False  # 复用已有 Issue
-        assert created["calls"] == 1  # 只 POST 一次
+        assert r2.get("created") is False
+        assert created["calls"] == 1
 
 
 class TestPostResultToIssueNoMessage:
-    """Issue #46：_post_result_to_issue 不再写 task conversation（result_text 单写）。"""
 
     def test_no_add_message_call_in_function(self):
         import inspect
         from src.domains.runtime.pipeline import event_pipeline
         src = inspect.getsource(event_pipeline._post_result_to_issue)
-        # 剥离 docstring：源码前两段三引号之间是 docstring，之后为函数体
         if '"""' in src:
             src = '"""'.join(src.split('"""')[2:])
-        # 函数体不允许出现 add_message 调用
         assert "add_message(" not in src

@@ -1,20 +1,3 @@
-"""Issue #3846 回归守卫：撞号迁移必须收敛，renumber 后注册契约必须钉死。
-
-事故：runtime 域 202611180001（ensure-cloud-sandboxes-in-runtime）在存量库被
-issue2761-skill-classification-columns 盖章，而该迁移无 post_check —— db_setup
-撞号守卫的 `post_check is None` 分支只 log.error + continue，建表 DDL 永不执行，
-`grape_t_cloud_sandboxes` 只能靠 mgmt 域误建的空表顶替（#3527 空表遮蔽）。
-
-本文件钉住四层：
-1. renumber：旧号 202611180001 不再注册；新号 202611240004 以
-   name=ensure-cloud-sandboxes-in-runtime、domains=("runtime",)、post_check 注册；
-2. post_check 三态：缺表 / 缺索引 → raise（不盖章）；表 + 三索引在位 → 通过；
-3. 撞号对照（对照 db_setup 守卫语义）：带 post_check 的同号不同名迁移进
-   reconcile（重跑幂等 fn + 校验通过后改盖新名）；无 post_check 仅 ERROR 不进
-   reconcile（fail-safe 保持，但必须报出）；
-4. CI 门禁：register_migration 注册表同一 version 重复登记即失败（探针自证：
-   重复登记必须被守卫报 ERROR 且能被唯一性检查检出）。
-"""
 import sqlite3
 from collections import Counter
 from pathlib import Path
@@ -56,7 +39,6 @@ def _ledger_name(conn, version):
 
 
 def _apply_real_ddl(conn):
-    """用迁移模块的真实 DDL/_INDEXES 建齐表与三索引（不复制 SQL 字面量）。"""
     c = conn.cursor()
     c.execute(mig._DDL)
     for idx in mig._INDEXES:
@@ -64,7 +46,6 @@ def _apply_real_ddl(conn):
     conn.commit()
 
 
-# ===== 1. renumber 注册契约 =====
 
 def test_old_version_not_registered():
     reg = {m.version for m in D._MIGRATIONS}
@@ -81,12 +62,10 @@ def test_new_version_registered_with_postcheck():
 
 
 def test_migration_module_docstring_and_logs_use_new_version():
-    """文件头 docstring 与日志文案不得再引用旧号（防止排查时按旧号 grep 误导）。"""
     src = Path(mig.__file__).read_text(encoding="utf-8")
     assert OLD_VERSION not in src, "迁移文件内仍残留旧版本号 202611180001"
 
 
-# ===== 2. post_check 三态 =====
 
 def test_postcheck_flags_missing_table():
     conn = sqlite3.connect(":memory:")
@@ -100,7 +79,7 @@ def test_postcheck_flags_missing_table():
 def test_postcheck_flags_missing_indexes():
     conn = sqlite3.connect(":memory:")
     try:
-        conn.execute(mig._DDL)   # 只建表、不建索引
+        conn.execute(mig._DDL)
         conn.commit()
         with pytest.raises(RuntimeError, match="索引"):
             mig._postcheck_cloud_sandboxes(conn=conn)
@@ -119,10 +98,8 @@ def test_postcheck_passes_when_table_and_indexes_present():
         conn.close()
 
 
-# ===== 3. 撞号对照：带 post_check 进 reconcile；无 post_check 仅 ERROR =====
 
 def test_collision_with_postcheck_reconciles(tmp_path):
-    """同号不同名且目标缺失 → 重跑幂等 fn，后置校验通过后改盖新名。"""
     conn = sqlite3.connect(str(tmp_path / "mig.db"))
     try:
         conn.execute(D._SCHEMA_MIGRATIONS_DDL)
@@ -144,7 +121,6 @@ def test_collision_with_postcheck_reconciles(tmp_path):
 
 
 def test_collision_without_postcheck_errors_and_skips(tmp_path, caplog):
-    """无 post_check：保持 fail-safe 跳过，但必须 ERROR 报出（禁止静默）。"""
     conn = sqlite3.connect(str(tmp_path / "mig.db"))
     try:
         conn.execute(D._SCHEMA_MIGRATIONS_DDL)
@@ -162,25 +138,20 @@ def test_collision_without_postcheck_errors_and_skips(tmp_path, caplog):
         conn.close()
 
 
-# ===== 4. CI 门禁：同一 version 重复登记即失败 =====
 
 def test_registry_versions_unique():
-    """注册表（含 **dict 展开登记的域迁移）version 必须全局唯一。"""
     dups = {v: c for v, c in Counter(m.version for m in D._MIGRATIONS).items() if c > 1}
     assert not dups, f"register_migration 注册表版本号重复: {dups}"
 
 
-# ===== 5. 验收主场景：存量库旧行保留，新号 pending 执行后盖章 =====
 
 def test_existing_ledger_old_row_preserved_new_row_stamped(tmp_path, monkeypatch):
-    """存量库（202611180001=issue2761 旧行在）启动：新号 pending 执行、旧行保留、
-    台账新增 202611240004=ensure-cloud-sandboxes-in-runtime，表与三索引真实在位。"""
     conn = sqlite3.connect(str(tmp_path / "mig.db"))
     try:
         conn.execute(D._SCHEMA_MIGRATIONS_DDL)
-        _stale_stamp(conn, OLD_VERSION, STAMPED_OTHER_NAME)   # 存量库历史盖章行
+        _stale_stamp(conn, OLD_VERSION, STAMPED_OTHER_NAME)
         from src.kernel import session_manager as sm
-        monkeypatch.setattr(sm, "db", conn)   # fn/post_check 缺省走模块级连接
+        monkeypatch.setattr(sm, "db", conn)
         D._run_migrations_with_conn(conn, registry=[D.Migration(**mig.MIGRATION)])
         assert _ledger_name(conn, OLD_VERSION) == STAMPED_OTHER_NAME, "存量旧行被误改/误删"
         assert _ledger_name(conn, NEW_VERSION) == MIG_NAME, "新号未盖章"
@@ -191,7 +162,6 @@ def test_existing_ledger_old_row_preserved_new_row_stamped(tmp_path, monkeypatch
 
 
 def test_duplicate_registration_reports_error_and_is_detectable(caplog):
-    """门禁探针：人为重复登记同号 → 守卫报 ERROR，且唯一性检查能检出（CI 判红）。"""
     snapshot = list(D._MIGRATIONS)
     dup_version = snapshot[0].version
     prev_name = snapshot[0].name
@@ -206,5 +176,5 @@ def test_duplicate_registration_reports_error_and_is_detectable(caplog):
                 if c > 1}
         assert dups == {dup_version: 2}, f"唯一性门禁未检出重复登记: {dups}"
     finally:
-        D._MIGRATIONS[:] = snapshot   # 探针还原，不留痕
+        D._MIGRATIONS[:] = snapshot
     assert len(D._MIGRATIONS) == len(snapshot)

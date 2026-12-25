@@ -1,12 +1,3 @@
-"""Issue #7632 复审整改的回归用例（本轮 QA/架构守护发现项）。
-
-覆盖：
-- A13：失败对账三态进入 `webhook_metrics` 枚举（不再折成 ``other``）；GitLab hooks
-  出站带 ``external_call_span`` client span。
-- CS7-10：冷却「判定 + 占位」原子化——同仓第二个并发失败出口直接 ``cooled``，
-  且「不冷却」的结论会归还占位，不会把后续令牌重试挡在窗外。
-- CS1-14：三态解析共用 `src.kernel.hook_lookup.pick_hook_id`（四家 finder 同口径）。
-"""
 
 from unittest.mock import patch
 
@@ -15,7 +6,6 @@ import pytest
 from src.kernel.hook_lookup import HookLookupUncertain, pick_hook_id
 
 
-# ---------------------------------------------------------------- CS1-14 共享契约
 class TestSharedHookLookupContract:
 
     def test_non_list_payload_raises(self):
@@ -36,7 +26,6 @@ class TestSharedHookLookupContract:
         assert pick_hook_id(payload, lambda h: h.get("url") == "https://none", label="probe") is None
 
 
-# ------------------------------------------------------- A13 指标枚举 + GitLab span
 class TestObservabilityGate:
 
     def test_reconcile_outcomes_not_folded_into_other(self):
@@ -103,7 +92,6 @@ class TestObservabilityGate:
         assert "api/v4/projects" in seen[0][1]
 
 
-# ------------------------------------------------------------ CS7-10 冷却槽原子化
 class TestReconcileSlotAtomicity:
 
     def test_second_call_within_cooldown_is_cooled(self):
@@ -122,7 +110,6 @@ class TestReconcileSlotAtomicity:
         wa._FAILURE_RECONCILE_AT.clear()
         assert wa._acquire_reconcile_slot("gitcode:o/r", 2000.0) is True
         wa._release_reconcile_slot("gitcode:o/r", 2000.0)
-        # 占位已归还：同仓另一把令牌可以立刻再对账
         assert wa._acquire_reconcile_slot("gitcode:o/r", 2000.0) is True
         assert wa._failure_reconcile_last("gitcode:o/r") == pytest.approx(2000.0)
         wa._FAILURE_RECONCILE_AT.clear()
@@ -132,35 +119,25 @@ class TestReconcileSlotAtomicity:
 
         wa._FAILURE_RECONCILE_AT.clear()
         assert wa._acquire_reconcile_slot("gitcode:o/r", 3000.0) is True
-        wa._mark_failure_reconcile("gitcode:o/r", 3005.0)  # 并发路径把冷却推后
-        wa._release_reconcile_slot("gitcode:o/r", 3000.0)  # 只该回收自己那一次
+        wa._mark_failure_reconcile("gitcode:o/r", 3005.0)
+        wa._release_reconcile_slot("gitcode:o/r", 3000.0)
         assert wa._failure_reconcile_last("gitcode:o/r") == pytest.approx(3005.0)
         wa._FAILURE_RECONCILE_AT.clear()
 
-# ------------------------------------------------ CS3-08 / CS6-01 二轮复审收口
 class TestSecondRoundRequiredFixes:
 
     def test_cs3_08_all_non_dict_page_is_uncertain_not_absent(self):
-        """整页都是非 dict 项 → 无法判定（抛），绝不能落到「确认无」的 None。
-
-        None 在调用方语义里是「上游确认没有 hook」，会走 missing 分支清掉本地
-        webhook_id —— 与三态契约「无法判定不得清凭据」直接冲突。
-        """
         with pytest.raises(HookLookupUncertain):
             pick_hook_id([1, "x", None], lambda h: True, label="probe",
                          owner="o", repo="r")
 
     def test_cs3_08_mixed_page_is_also_uncertain(self):
-        """混合页里出现脏项同样判「无法判定」——跳过脏项会漏掉真实匹配项，
-        并把「解析不了」悄悄变成「确认上游没有」。"""
         with pytest.raises(HookLookupUncertain):
             pick_hook_id([1, {"id": 7, "url": "https://wh"}],
                          lambda h: h.get("url") == "https://wh",
                          label="probe")
 
     def test_cs6_01_align_one_failure_never_escapes_as_unbound_local(self, monkeypatch):
-        """对账所需的 _owner/_repo/_url/_candidates 在赋值前抛错时，仍要走
-        pending 分支返回，而不是 UnboundLocalError 逃出去拖垮整批。"""
         from src.domains.mgmt.user import webhook_alignment as wa
 
         monkeypatch.setattr(
@@ -180,8 +157,6 @@ class TestSecondRoundRequiredFixes:
 
 
 def test_cs5_16_reconcile_never_registers_unmanaged_repo():
-    """CS5-16：失败对账不得给未注册仓 INSERT managed_repos 行——那会让
-    managed_repo_exists 由 False 变 True，短路 #671 未注册仓自愈与 bind 的 404 守卫。"""
     from src.domains.mgmt.user import webhook_alignment as wa
     from src.domains.mgmt.user.db import managed_repo_exists
 

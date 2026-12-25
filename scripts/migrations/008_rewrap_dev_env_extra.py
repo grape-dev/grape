@@ -1,40 +1,3 @@
-"""迁移 008_rewrap_dev_env_extra（2026-11-21）——agent_tasks 存量 dev 信封重加密。
-
-背景
-----
-security_config._load() 并发首读会短暂把空 dict 发布成模块缓存，
-get_credential_keys() 于是回落到内置 ``dev`` 常量（= base64 的 32 个 '0'，
-公开常量），落库信封变成 ``enc:v1:dev:<nonce>:<ct>``。执行侧（配了
-credential_keys=cred1 的 worker）解不开 → 按空 env 跑 → 场景 work_branch
-丢失 → 回落到不存在的 main 比基线 → 任务 1~3 秒 failed，报
-``workspace baseline mismatch ... reason=head_unreachable``。
-
-代码侧已修（security_config._load 原子发布 + credential_crypto._load_keys
-不 latch/生产拒 dev）。本脚本修存量：把 dev 信封解开，用当前密钥重新封。
-
-口径
-----
-* 只处理 ``env_extra LIKE 'enc:v1:dev:%'``（其它 kid 一律不动）；
-* 解开的是当时的完整 env（明文 JSON），重封用 credential_crypto.encrypt，
-  即当前 kid（正常为 cred1）；解不开或重封失败的行原样保留并计入 failed；
-* 幂等：跑完第二次 dry-run 应为 0 行；
-* 先整批备份到 ``agent_tasks_env_extra_bak_<UTC>``（id, env_extra），再改。
-
-三库拓扑（必读）
-----------------
-agent_tasks 在 **runtime 库**，脚本连的是 DEVOPS_DB_* 指的库；只给
-GRAPE_DSN_* 会回落本地 SQLite（连错库且不报错）。生产执行（占位符按环境替换）：
-
-    DEVOPS_DB_BACKEND=mysql DEVOPS_DB_HOST=<mysql-host> DEVOPS_DB_PORT=3306 \\
-    DEVOPS_DB_USER=<runtime-db-user> DEVOPS_DB_PASSWORD=<password> \\
-    DEVOPS_DB_NAME=<runtime-db> \\
-    .venv/bin/python scripts/migrations/008_rewrap_dev_env_extra.py [--apply]
-
-用法
-----
-    python3 scripts/migrations/008_rewrap_dev_env_extra.py          # dry-run
-    python3 scripts/migrations/008_rewrap_dev_env_extra.py --apply  # 备份+改写
-"""
 from __future__ import annotations
 
 import argparse
@@ -52,12 +15,10 @@ if _REPO_ROOT not in sys.path:
 TABLE = "agent_tasks"
 ENVELOPE_PREFIX = "enc:v1:"
 DEV_KID = "dev"
-# kid=dev 的内置密钥（公开常量，等同明文）——只用于把存量旧信封解开
 _DEV_KEY = b"0" * 32
 
 
 def _dev_decrypt(raw: str) -> str:
-    """解开 enc:v1:dev:<nonce>:<ct> → 明文（AES-256-GCM，内置常量密钥）。"""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     body = raw[len(ENVELOPE_PREFIX):]
@@ -79,7 +40,6 @@ def _rows(conn, dev_only: bool = True):
 
 
 def _plan(rows):
-    """分类：可重封 / 解不开 / 重封失败。纯函数，dry-run 与 apply 共用。"""
     from src.domains.mgmt.auth.credential_crypto import encrypt
 
     ready, undecodable, rewrite_failed, samples = [], [], [], []
@@ -99,7 +59,6 @@ def _plan(rows):
             rewrite_failed.append(rid)
             continue
         if new_kid == DEV_KID:
-            # 密钥环仍坏（当前进程也只会写 dev）→ 拒绝落库，先修进程
             rewrite_failed.append(rid)
             continue
         ready.append((rid, ENVELOPE_PREFIX + sealed, len(env)))

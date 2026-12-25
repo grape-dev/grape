@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""Find configuration numbers in a codebase that have no documented origin.
-
-Read-only. Standard library only.
-
-This implements the mechanical half of the Numerical Evidence Gate. It cannot
-decide whether a value is correct: it finds the candidates and reports whether
-anything nearby explains where the number came from. Judging each hit is the
-audit's job, and a hit is a question, not a verdict.
-
-Usage:
-    python magic_number_audit.py [path] [--json] [--all] [--min-severity high]
-"""
 
 import argparse
 import json
@@ -40,8 +28,6 @@ CONFIG_FILENAMES = {
     "compose.yaml", "nginx.conf", "caddyfile", ".env.example", ".env.sample",
 }
 
-# Categories of configuration value, with the concrete risk of getting them wrong.
-# Ordered most to least severe so the first match wins.
 CATEGORIES = [
     ("connection_pool", r"(pool[_.]?(size|max|min)|max[_.]?connections|min[_.]?connections|"
                        r"connection[_.]?limit|maxpoolsize|max_overflow|pool_recycle)",
@@ -104,29 +90,20 @@ CATEGORIES = [
      "medium", "Silent message loss, or unbounded memory growth"),
 ]
 
-# Values that carry their own meaning. Only filtered for lower-severity
-# categories: 100 is a perfectly ordinary rate limit and must not be dropped.
 BENIGN_VALUES = {"0", "1", "-1", "true", "false"}
 
-# Identifiers that are the whole key and mean something other than a tuning
-# decision. Compared against the key with separators stripped, NOT as a
-# substring: "port" inside "EXPORT_TIMEOUT" and "id" inside "idleTimeout" are
-# exactly the false negatives that let real timeouts through unnoticed.
 BENIGN_EXACT = {
     "port", "status", "statuscode", "code", "httpcode", "version", "index",
     "id", "width", "height", "zindex", "opacity", "radius", "margin",
     "padding", "fontsize", "color", "rgb", "left", "top", "right", "bottom",
 }
 
-# Contexts where a number is scaffolding rather than production configuration.
-# Word-boundary anchored, and also matched against camelCase word splits.
 BENIGN_WORDS = re.compile(
     r"\b(test|tests|spec|mock|stub|fixture|example|sample|demo|seed|"
     r"placeholder|dummy|fake)\b",
     re.I,
 )
 
-# A number is considered explained if any of these appear near it.
 EVIDENCE_HINTS = re.compile(
     r"(https?://|docs?\.|per\s+(the\s+)?docs|vendor\s+limit|rfc\s?\d|"
     r"measured|benchmark|load\s?test|p9[59]|SLO|SLA|rationale|"
@@ -135,9 +112,6 @@ EVIDENCE_HINTS = re.compile(
     re.I,
 )
 
-# Phrases that cancel an apparent citation. A comment saying the value is
-# undocumented, or that someone should look it up later, is the absence of
-# evidence, and counting it as evidence inverts the whole point of the gate.
 EVIDENCE_NEGATION = re.compile(
     r"(TODO|FIXME|XXX|HACK|no\s+documentation|not\s+documented|undocumented|"
     r"unclear|unknown|not\s+sure|guess|arbitrary|random|magic|why\?|"
@@ -147,7 +121,6 @@ EVIDENCE_NEGATION = re.compile(
 
 
 def split_words(key: str):
-    """Split an identifier into words across camelCase, snake_case and kebab-case."""
     parts = re.split(r"[_.\-]+", key)
     words = []
     for p in parts:
@@ -163,16 +136,11 @@ ASSIGN = re.compile(
     re.X,
 )
 
-# Bare numeric arguments in calls that are almost always durations.
 CALL_ARG = re.compile(
     r"\b(setTimeout|setInterval|sleep|delay|wait|time\.sleep|asyncio\.sleep)\s*\(\s*[^,)]*,?\s*(\d{3,})",
     re.I,
 )
 
-# An environment variable with a hard-coded literal fallback. This is where
-# configuration values hide most often: the value looks externalised, but the
-# number after the fallback operator is the one that actually runs whenever the
-# variable is unset, which in practice is most environments.
 ENV_FALLBACK = re.compile(
     r"""(?:process\.env\.(?P<k1>[A-Za-z0-9_]+)
         |process\.env\[['"](?P<k2>[A-Za-z0-9_]+)['"]\]
@@ -197,20 +165,12 @@ def walk(root: Path):
 
 
 def categorize(key: str, line: str = ""):
-    """Classify a configuration key, using the surrounding line for context.
-
-    The line matters for short generic keys: `max` means nothing alone, but
-    `max` inside a pool literal is a connection pool size.
-    """
     k = key.lower()
     for name, pattern, severity, risk in CATEGORIES:
         if re.search(pattern, k):
             return name, severity, risk
 
     if line and k in {"max", "min", "size", "limit", "count"}:
-        # Substring rather than word-boundary matching: pool variables are
-        # routinely named dbPool, pgPool or connectionPool, and requiring a
-        # boundary before "pool" misses all of them.
         ctx = line.lower()
         if re.search(r"pool|connection", ctx):
             return ("connection_pool", "high",
@@ -226,27 +186,16 @@ def categorize(key: str, line: str = ""):
 
 
 def is_benign_key(key: str) -> bool:
-    """Filter noise without swallowing real configuration.
-
-    Matches only whole words, never substrings, so EXPORT_TIMEOUT and
-    idleTimeoutMillis survive.
-    """
     flat = re.sub(r"[_.\-]", "", key).lower()
     if flat in BENIGN_EXACT:
         return True
     words = split_words(key)
     if words and BENIGN_WORDS.search(" ".join(words)):
         return True
-    # A key that is only a benign word plus a qualifier, such as "defaultPort".
     return bool(words) and all(w in BENIGN_EXACT or w in {"default", "the", "a"} for w in words)
 
 
 def has_evidence(lines, idx: int) -> str:
-    """Look for a source or rationale on the line itself and the two above it.
-
-    A nearby TODO or an admission that the value is undocumented cancels the
-    match: that text is evidence of absence, not a citation.
-    """
     window = lines[max(0, idx - 2): idx + 1]
     for w in window:
         if EVIDENCE_NEGATION.search(w):
@@ -258,9 +207,6 @@ def has_evidence(lines, idx: int) -> str:
 
 
 def is_env_backed(line: str) -> bool:
-    """A value read from the environment with a literal fallback is still a
-    decision, but a value read from the environment with no fallback is not a
-    magic number: it has been externalised."""
     return bool(re.search(r"(process\.env|os\.environ|os\.getenv|System\.getenv|ENV\[)", line)) \
         and not re.search(r"(\|\||\?\?|,\s*\d|or\s+\d|default\s*[=:]\s*\d)", line)
 
@@ -291,14 +237,10 @@ def scan_file(path: Path, root: Path, include_all: bool):
             cat, severity, risk = categorize(key, line)
             if cat is None:
                 continue
-            # Only drop trivially self-explaining values, and never for the
-            # high-severity categories where 0 or 1 is itself a real decision.
             if value in BENIGN_VALUES and severity != "high" and not include_all:
                 continue
             if is_env_backed(line):
                 continue
-            # Normalise whitespace inside a multiplier chain so the reported value
-            # reads as written. A truncated or mangled value defeats the purpose.
             unit = re.sub(r"\s*\*\s*", " * ", (m.group("unit") or "").strip())
             hits.append({
                 "file": rel,
@@ -357,7 +299,6 @@ def scan(root: Path, include_all: bool = False):
     for f in walk(root):
         all_hits.extend(scan_file(f, root, include_all))
 
-    # Same key and value repeated across files is one decision, not many.
     seen = {}
     for h in all_hits:
         sig = (h["key"].lower(), h["value"], h["category"])
@@ -477,49 +418,34 @@ setTimeout(doThing, 5000);
         hits = scan(root)
         by_key = {h["key"]: h for h in hits}
 
-        # Real configuration decisions must be caught.
         assert "poolMax" in by_key, by_key.keys()
         assert by_key["poolMax"]["category"] == "connection_pool"
         assert by_key["poolMax"]["severity"] == "high"
         assert "requestTimeout" in by_key
         assert "maxRetries" in by_key
 
-        # A nearby measurement note counts as evidence.
         assert by_key["paymentTimeout"]["evidence"], "measurement comment not detected"
         assert not by_key["requestTimeout"]["evidence"], "false evidence attributed"
 
-        # Noise must stay out: ports and HTTP status codes are not decisions.
         assert "port" not in by_key, "port should be filtered as benign context"
         assert "statusCode" not in by_key, "status code should be filtered"
 
-        # Regression: substring filtering used to swallow these. "port" appears
-        # inside EXPORT_TIMEOUT and "id" inside idleTimeoutMillis. Both are real
-        # timeouts and missing them defeats the purpose of the tool.
         assert "EXPORT_TIMEOUT" in by_key, "substring filter swallowed a real timeout"
         assert "idleTimeoutMillis" in by_key, "substring filter swallowed a real timeout"
 
-        # Regression: 100 was treated as benign, which dropped every rate limit
-        # set to the single most common rate limit value.
         assert "RATE_LIMIT_MAX" in by_key, "common value 100 was filtered as benign"
 
-        # A generic key gains meaning from its line: `max` inside a pool literal.
         assert by_key["max"]["category"] == "connection_pool", by_key.get("max")
 
-        # A TODO admitting the value is undocumented is not a citation.
         assert not by_key["guessedTtl"]["evidence"], "TODO counted as evidence"
 
-        # Test scaffolding stays out.
         assert "testTimeout" not in by_key, "test scaffolding should be filtered"
 
-        # An env var with a literal fallback is still a decision and must be caught,
-        # under the environment variable's own name.
         assert "CACHE_TTL" in by_key, f"env fallback literal missed: {sorted(by_key)}"
         assert by_key["CACHE_TTL"]["value"] == "300"
 
-        # A plain env read with no literal fallback is externalised, not a magic number.
         assert "DATABASE_URL" not in by_key
 
-        # Bare durations in timer calls must be caught.
         assert any(h["key"] == "setTimeout" for h in hits), "setTimeout literal missed"
 
     print("magic_number_audit self-check: OK")

@@ -1,13 +1,3 @@
-"""Issue #3469 邮箱变更领域服务单测（无 DB / 无邮件服务）。
-
-设计口径：领域服务只依赖端口协议（AccountPort / VerificationPort / NotificationPort），
-所以这里全部用假实现，验证的是**领域规则**，不是 SQL：
-
-- G：二次因子"有则要求、无则放行"，占位/私有中转邮箱不得被加固锁死（验收 11）。
-- P：失败原因结构化（NEED_SECOND_FACTOR / PASSWORD_INVALID / CODE_EXPIRED / EMAIL_*）。
-- Q：验证码存储键 = ``user:<id>``，``new_email`` 作 target 入盐，校验时必须同 target。
-- F：通知只在库写成功后发；失败只通知原邮箱。
-"""
 from __future__ import annotations
 
 import pytest
@@ -23,7 +13,6 @@ from src.domains.mgmt.auth.email_change import (
 
 
 class FakeAccounts:
-    """AccountPort 假实现（记录调用 + 可编排冲突）。"""
 
     def __init__(self, account=None, registered=None, update_result: bool | str = True):
         self.account = account
@@ -36,7 +25,7 @@ class FakeAccounts:
 
     def update_email(self, user_id, new_email):
         self.updates.append((user_id, new_email))
-        if self.update_result != True:  # noqa: E712 - 保留 True/"conflict"/False 三态
+        if self.update_result != True:
             return self.update_result
         self.account = dict(self.account or {}, email=new_email)
         return True
@@ -46,7 +35,6 @@ class FakeAccounts:
 
 
 class FakeVerification:
-    """VerificationPort 假实现：`verdicts` 按 (scene) 编排校验结果。"""
 
     def __init__(self, count=0, verdicts=None, send_ok=True):
         self.count = count
@@ -71,7 +59,6 @@ class FakeVerification:
         return self.count
 
     def check_rate_limit(self, rl_key, scene, ip=""):
-        # Issue #3469 E：新地址维度限流（默认放行，专项用例在 review_fixes 里覆盖）
         return {"ok": True, "message": "OK"}
 
 
@@ -85,7 +72,6 @@ class FakeNotifier:
         return True
 
     def notify_user(self, user_id, subject, body):
-        # Issue #3469 F：不可投递邮箱的降级通道
         self.inapp.append((user_id, subject))
         return True
 
@@ -104,7 +90,6 @@ def _service(account, verification=None, notifier=None, update_result=True):
     )
 
 
-# ── 策略判定（纯函数） ────────────────────────────────────────────────
 def test_required_factor_matrix():
     assert EmailChangePolicy.required_factor(_ACCOUNT_WITH_PWD) is EmailFactor.PASSWORD
     assert EmailChangePolicy.required_factor(_ACCOUNT_NO_PWD) is EmailFactor.OLD_EMAIL_CODE
@@ -119,7 +104,6 @@ def test_deliverable_rejects_private_relay_and_literals():
     assert EmailChangePolicy.is_deliverable({}) is False
 
 
-# ── Q：key=user:<id> + target 入盐 ──────────────────────────────────
 def test_request_code_uses_user_key_and_binds_target():
     v = FakeVerification()
     svc = _service(_ACCOUNT_WITH_PWD, verification=v)
@@ -127,7 +111,7 @@ def test_request_code_uses_user_key_and_binds_target():
 
     sent = v.sends[0]
     assert sent["rate_limit_key"] == "user:u1"
-    assert sent["target"] == "new@example.com"      # 小写归一
+    assert sent["target"] == "new@example.com"
     assert sent["scene"] == "change_email"
     assert result.require_factor is EmailFactor.PASSWORD
 
@@ -154,7 +138,6 @@ def test_commit_verifies_with_target_and_user_key():
     assert confirm["key"] == "user:u2" and confirm["target"] == "old@example.com"
 
 
-# ── P：结构化失败原因 ─────────────────────────────────────────────
 @pytest.mark.parametrize("verdict,expected", [
     ({"ok": False, "error_code": "CODE_EXPIRED", "message": "验证码无效或已过期"}, "CODE_EXPIRED"),
     ({"ok": False, "error_code": "CODE_INVALID", "message": "验证码无效或已过期"}, "CODE_INVALID"),
@@ -168,7 +151,6 @@ def test_commit_passes_structured_verify_error(verdict, expected):
     assert ei.value.status == 400 and ei.value.error_code == expected
 
 
-# ── G：二次因子 ─────────────────────────────────────────────────
 def test_password_factor_required_then_validated():
     svc = _service(_ACCOUNT_WITH_PWD)
     with pytest.raises(EmailChangeError) as ei:
@@ -196,7 +178,6 @@ def test_old_email_code_required(monkeypatch):
 
 
 def test_escape_hatch_for_undeliverable_mailbox():
-    """验收 11：无密码 + 原邮箱不可投递 → 不得要求二次因子，改绑必须能走通。"""
     notifier = FakeNotifier()
     accounts = FakeAccounts(account=dict(_ACCOUNT_NOREPLY))
     svc = EmailChangeService(accounts=accounts, verification=FakeVerification(), notifier=notifier)
@@ -204,11 +185,9 @@ def test_escape_hatch_for_undeliverable_mailbox():
     result = svc.commit(EmailChangeCommand(user_id="u4", new_email="real@example.com", code="123456"))
     assert result.require_factor is EmailFactor.NONE
     assert accounts.updates == [("u4", "real@example.com")]
-    # F：成功后只给可投递的新邮箱发通知，不再向 noreply 地址发
     assert [to for to, _ in notifier.sent] == ["real@example.com"]
 
 
-# ── E：每用户每小时上限 ─────────────────────────────────────────
 def test_hourly_cap_rejects_before_sending():
     v = FakeVerification(count=5)
     svc = _service(_ACCOUNT_WITH_PWD, verification=v)
@@ -218,7 +197,6 @@ def test_hourly_cap_rejects_before_sending():
     assert v.sends == []
 
 
-# ── 校验前置：格式 / 同址 / 已占用 ───────────────────────────────
 def test_request_code_format_same_and_taken():
     svc = _service(dict(_ACCOUNT_WITH_PWD))
     for new_email, expected in [("a@b", "EMAIL_FORMAT"),
@@ -235,7 +213,6 @@ def test_request_code_format_same_and_taken():
     assert ei.value.error_code == "EMAIL_TAKEN"
 
 
-# ── F：通知时机 ─────────────────────────────────────────────────
 def test_no_success_notification_when_update_conflicts(monkeypatch):
     monkeypatch.setattr("src.domains.mgmt.auth.password.verify_password",
                         lambda raw, hashed: True, raising=False)
@@ -264,7 +241,6 @@ def test_success_notifies_old_and_new(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def noop_login_throttle(monkeypatch):
-    """领域服务单测里不落 login_failures（专项节流用例单独覆盖）。"""
     from src.domains.mgmt.auth import login_throttle
 
     monkeypatch.setattr(login_throttle, "check_throttle", lambda *a, **k: {"allowed": True} if False else {"allowed": True}, raising=False)

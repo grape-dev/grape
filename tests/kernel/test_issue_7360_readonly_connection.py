@@ -1,4 +1,3 @@
-"""Issue #7360 R4：session_manager 只读连接获取能力。"""
 
 import sqlite3
 

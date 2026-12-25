@@ -1,8 +1,3 @@
-"""Issue #1770 / #1973 A2A 派发门禁测试共享夹具。
-
-两个测试模块此前各自复制约百行 `_clean/_seed/_setup/_body/_seed_event`
-（#1973 复审 Standards 判断项），此处抽出共享基类，避免两处夹具发散。
-"""
 import os
 import shutil
 import uuid
@@ -17,7 +12,6 @@ QA_HEAD = "708c1760aa11bb22cc33dd44ee55ff6677889900"
 
 def append_qa_event(result="QA 复审完成", head=QA_HEAD, status="completed",
                     key="", extra_payload=None, pr=QA_PR):
-    """落一条 completed QA a2a 事件，供同 head 判重门禁用例复用。"""
     from src.domains.runtime.event_store import append_event
 
     payload = {"issue_number": "5", "pr_number": pr, "context": result}
@@ -35,7 +29,6 @@ def append_qa_event(result="QA 复审完成", head=QA_HEAD, status="completed",
 
 
 class A2AGuardTestBase:
-    """提供清理、seed、客户端与事件查询等公共夹具方法。"""
 
     def _clean(self):
         with db_lock:
@@ -59,12 +52,6 @@ class A2AGuardTestBase:
                 "(SELECT id FROM runtime_credentials WHERE name LIKE 'guard-cred-%')")
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'guard-cred-%'")
             c.execute("DELETE FROM skill WHERE skill_name='implementation' AND scope='repo'")
-            # Issue #7007 引入的派发指纹台账（issue-sync 锚等）跨用例残留会
-            # 让后续文件的 /api/a2a 命中 duplicate 409（载荷无 existing_seq），
-            # 同 repo 一并清理保证夹具密闭（PR 1218-2 门禁发现）。
-            # 同上：7007 用例种的场景流水线（devops_pipeline_scene，nodes 仅
-            # ['issue']）残留会让后续 qa/coding 派发命中 A2A_AGENT_NOT_IN_SCENE
-            # 409（7018/7120 顺序污染实测），随 repo 一并清理。
             try:
                 c.execute(
                     "DELETE FROM devops_pipeline_scene "
@@ -82,9 +69,6 @@ class A2AGuardTestBase:
             except Exception:
                 pass
             db.commit()
-        # 进程级场景缓存（TTL 60s）与本夹具的直插 SQL 不走写路径失效，
-        # 7007 种的场景会跨文件残留（A2A_AGENT_NOT_IN_SCENE 409），
-        # 清库时一并全量失效两个缓存实现。
         try:
             from src.domains.mgmt.pipeline_config import (
                 invalidate_scene_cache as _inv_cfg)
@@ -165,7 +149,6 @@ class A2AGuardTestBase:
             status=status, scene_id=scene_id)
 
     def _seed_caller_session(self, event_seq, agent="qa", session_key="task-1973"):
-        """为调用方签发会话 token，并把 agent_tasks.event_seq 指到其自身事件。"""
         from src.kernel.auth_sdk.auth_token import issue_session_token
         with db_lock:
             c = db.cursor()

@@ -1,11 +1,3 @@
-"""Issue #3396 改动⑤：Chat 两条兜底路径 chat 角色过滤测试。
-
-- resolve_local_engine（本机直连 + global 回退）：agent_type="chat" 时候选必须
-  勾了 chat/all（engine_capabilities），无合规候选 → None（A6/A7）。
-- _resolve_chat_runtime_id（实例名 → 本机直连 → 末级按名/默认兜底）：各级解析
-  结果必须过 chat 角色过滤，不合规落下一级，全不合规 → 0（明确不静默）。
-- agent_type 为空（非 chat 调用面）保持旧行为不做角色过滤。
-"""
 import datetime
 
 import pytest
@@ -81,7 +73,6 @@ def _mk_engine(name, *, credential_id, cap_tags=None, status="online", healthy=1
         return rid
 
 
-# ===== resolve_local_engine：本机直连 + global 回退 =====
 
 class TestResolveLocalEngineChatFilter:
     def test_local_with_chat_cap_returned(self):
@@ -93,31 +84,26 @@ class TestResolveLocalEngineChatFilter:
         assert es.resolve_local_engine(44, agent_type="chat") == oc
 
     def test_local_coding_only_falls_back_to_global_chat(self):
-        """本机直连只勾 coding → 被 chat 过滤；global 回退命中勾了 all 的远端 worker。"""
         _mk_engine("opencode", credential_id=0, cap_tags=["coding"])
         oc = _mk_engine("opencode", credential_id=_mk_cred("b3396-g1"), cap_tags=["all"])
         assert es.resolve_local_engine(44, agent_type="chat") == oc
 
     def test_all_candidates_without_chat_return_none(self):
-        """A6：本机+global 全不勾 chat/all → None（明确无引擎，不静默调度）。"""
         _mk_engine("opencode", credential_id=0, cap_tags=["coding"])
         _mk_engine("opencode", credential_id=_mk_cred("b3396-g2"), cap_tags=["sre"])
         assert es.resolve_local_engine(44, agent_type="chat") is None
         assert es.resolve_local_engine(0, agent_type="chat") is None
 
     def test_cleared_engine_excluded(self):
-        """A7：手动清空标签（无 capabilities 行）的本机直连不被 chat 兜底选中。"""
         _mk_engine("opencode", credential_id=0, cap_tags=[])
         assert es.resolve_local_engine(44, agent_type="chat") is None
 
     def test_no_agent_type_keeps_legacy_behavior(self):
-        """agent_type 为空（非 chat 调用面）不过滤——保持旧行为。"""
         _mk_engine("opencode", credential_id=0, cap_tags=[])
         rid = es.resolve_local_engine(0)
         assert rid is not None
 
 
-# ===== _resolve_chat_runtime_id：实例名 → 本机 → 末级兜底 =====
 
 class TestResolveChatRuntimeIdChatFilter:
     def test_user_instance_with_chat_cap(self):
@@ -128,7 +114,6 @@ class TestResolveChatRuntimeIdChatFilter:
         assert _resolve_chat_runtime_id(ins) == rid
 
     def test_user_instance_cleared_returns_zero(self):
-        """A7：个人引擎手动清空标签 → 实例名解析被拒 → 0（明确不静默）。"""
         cid = _mk_cred("b3396-u2", scope="user", owner_id="44", owner_name="tester")
         _mk_engine("opencode", credential_id=cid, cap_tags=[], scope="user", owner_id="44")
         from src.domains.runtime.engine.instances import instance_name
@@ -136,7 +121,6 @@ class TestResolveChatRuntimeIdChatFilter:
         assert _resolve_chat_runtime_id(ins) == 0
 
     def test_bare_name_local_without_chat_falls_to_global(self):
-        """裸名：本机直连未勾 chat → 落末级按名兜底命中勾 all 的远端 worker。"""
         _mk_engine("opencode", credential_id=0, cap_tags=["coding"])
         oc = _mk_engine("opencode", credential_id=_mk_cred("b3396-g3"), cap_tags=["all"])
         assert _resolve_chat_runtime_id("opencode") == oc

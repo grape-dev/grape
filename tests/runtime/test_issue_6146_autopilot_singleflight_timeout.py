@@ -1,12 +1,3 @@
-"""Issue #6146：autopilot 重复派发 / 排队误判 / 最小运行时长 / 密文注入回归。
-
-覆盖：
-- 库级单飞：同一 autopilot task_id 存在非终态 execution 时拒绝新建，终态后可再建；
-- 轮询超时三类归因：queue_wait_timeout / tool_call_hung / task_runtime_timeout；
-- 认领后最小运行时长保护（<60s 不杀）；
-- 阈值分层：排队硬阈值 < 轮询超时；
-- is_secret 自定义字段经显式放行清单进入 hermes ACP 环境。
-"""
 import asyncio
 import json
 import os
@@ -120,7 +111,6 @@ def test_queue_threshold_layering_before_poll_timeout(monkeypatch):
     warn, cancel, _min_age = QS.thresholds()
     assert warn < cancel
     assert cancel < S._autopilot_poll_timeout()
-    # 长尾巡检轮询单独一档，且允许部署级覆盖
     monkeypatch.setenv("AUTOPILOT_POLL_TIMEOUT_SECONDS", "6000")
     assert S._autopilot_poll_timeout() == 6000
 
@@ -139,8 +129,6 @@ def test_create_execution_single_flight_blocks_until_terminal():
 
 
 def test_single_flight_sql_mysql_compatible_and_uses_named_lock(monkeypatch):
-    """Issue #6146 QA P1：MySQL 上必须带派生表（无 FROM 的 WHERE 会 1064），
-    且并发单飞靠连接级 GET_LOCK 串行化「查重+插入」。"""
     import src.kernel.mysql_compat as _mc
     import src.kernel.db_registry as _db_reg
 
@@ -192,9 +180,6 @@ def test_single_flight_sql_mysql_compatible_and_uses_named_lock(monkeypatch):
 
 
 def test_single_flight_mysql_single_db_uses_dedicated_connection(monkeypatch):
-    """Issue #6146 QA P1：单库 MySQL（仅 DEVOPS_DB_*、无 GRAPE_DSN_RUNTIME）不得走
-    db_registry.new_connection（会抛 RuntimeError: domain 'runtime' 无自有 DSN），
-    应回落到 session_manager.db.dedicated_connection() 并显式 commit。"""
     import src.kernel.mysql_compat as _mc
     import src.kernel.db_registry as _db_reg
     import src.kernel.session_manager as _sm
@@ -253,9 +238,6 @@ def test_single_flight_mysql_single_db_uses_dedicated_connection(monkeypatch):
 
 
 def test_poll_timeout_queue_wait_timeout_with_candidate_count():
-    # Issue #6146 QA P2：未认领（回炉/queued，started_at 空）不在此终止——否则
-    # expected_started_at 为空会丧失乐观条件、误杀归因后瞬间被认领的新执行。
-    # 排队饿死交由 queue_starve 硬阈值收口；轮询只写 exec failed 诊断。
     _seed_task(status="queued", started_secs_ago=None)
     _seed_exec(status="dispatched")
     assert _run_poll() == "failed"
@@ -270,7 +252,6 @@ def test_poll_timeout_queue_wait_timeout_with_candidate_count():
 
 
 def test_queue_wait_timeout_text_uses_queue_hard_threshold(monkeypatch):
-    """Issue #6146 QA P2：文案中的硬阈值必须是排队硬阈值(1800)，不是轮询超时(5400)。"""
     seen = {}
 
     def _fake_timeout_text(probe, waited, cancel_seconds):
@@ -327,21 +308,17 @@ def test_secret_custom_field_forwarded_via_explicit_allowlist():
         "REPORT_PAT": "secret-value",
         "REPO_OWNER": "grape-dev",
     }
-    # 无放行清单：_PAT 不在上下文前缀，仍不进入 ACP（保持默认收敛）
     assert "REPORT_PAT" not in _build_acp_envs({}, proc_env)
-    # 新版清单登记 name→value，executor 取登记值放行
     proc_env["GRAPE_CUSTOM_ENV_ALLOW"] = json.dumps({"REPORT_PAT": "secret-value"})
     env = _build_acp_envs({}, proc_env)
     assert env["REPORT_PAT"] == "secret-value"
     assert env["REPO_OWNER"] == "grape-dev"
-    # Issue #6146 QA P3：放行清单本身（name→value，含明文密文）不得整包注入沙箱。
     assert "GRAPE_CUSTOM_ENV_ALLOW" not in env
     from src.domains.runtime.agents.executor import is_acp_context_env
     assert not is_acp_context_env("GRAPE_CUSTOM_ENV_ALLOW")
 
 
 def test_bounded_json_list_drops_earliest_keeps_latest_parseable():
-    """Issue #6146 QA P3：errors 超限按条目丢弃最早项，绝不从 JSON 中间截断。"""
     items = [{"error_code": "OLD", "reason": "x" * 1000} for _ in range(20)]
     items.append({"error_code": "NEW", "reason": "latest"})
     out = QS._bounded_json_list(items)
@@ -352,13 +329,10 @@ def test_bounded_json_list_drops_earliest_keeps_latest_parseable():
 
 
 def test_secret_allowlist_rejects_reserved_and_unregistered_sensitive_keys():
-    """Issue #6146 QA P3：清单不得成为敏感键旁路——保留名与未登记的 proc_env
-    大写敏感键（如 *_KEY/BOT_*）都不得进入 ACP。"""
     proc_env = {
-        "MY_API_KEY": "should-not-leak",   # 敏感后缀、未在清单登记
-        "HOME": "/root",                    # 系统保留名
+        "MY_API_KEY": "should-not-leak",
+        "HOME": "/root",
         "REPORT_PAT": "ok",
-        # 清单登记 REPORT_PAT，并故意塞入保留名；保留名必须被 executor 再拒一次
         "GRAPE_CUSTOM_ENV_ALLOW": json.dumps({
             "REPORT_PAT": "ok", "HOME": "/root",
         }),
@@ -370,7 +344,6 @@ def test_secret_allowlist_rejects_reserved_and_unregistered_sensitive_keys():
 
 
 def test_secret_allowlist_legacy_list_still_filters_reserved_names():
-    """旧版 name 数组清单兼容，但仍排除保留名（纵深防御）。"""
     proc_env = {
         "REPORT_PAT": "ok",
         "HOME": "/root",

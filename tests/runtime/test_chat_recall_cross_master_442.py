@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #442 跨主控撤回兜底（双主场景）回归测试。
-
-背景：ChatTaskManager 与 _CHAT_ENQUEUE_MAP 都是**进程内**状态；nginx 轮询下撤回请求
-可能打到另一台主控 → 本地 cancel 不会触发 → 在跑的引擎照跑（只丢输出、白烧算力）。
-
-修复后由**任务归属主控**自己感知共享库里的撤回标记并终止：
-- direct 模式：生成循环内逐事件复查撤回标记 → 立即 break（终止生成）
-- remote 模式：轮询循环内复查 → service.cancel_task(enqueue_tid) → worker 心跳杀引擎
-"""
 import time
 import uuid
 from unittest.mock import patch
@@ -74,7 +64,6 @@ class _no_push:
 
 
 def _long_stream_agent(prompt, cwd, session_id="", **kw):
-    """长事件流（200×0.05s ≈ 10s）：用来证明"感知撤回后立即中断"（而非跑完）。"""
     for i in range(200):
         time.sleep(0.05)
         yield ("text", f"chunk{i}")
@@ -92,7 +81,6 @@ def _wait(cond, timeout=10, interval=0.05):
 
 class TestCrossMasterRecall:
     def test_direct_mode_aborts_generation_when_recalled(self, _client):
-        """direct 模式：撤回标记写在共享库 → 生成循环感知后立即中断（不再跑完全部事件）。"""
         from src.api.chat_task_manager import ChatTaskManager
         rid = _local_engine_id()
         cid = _new_conv()
@@ -107,8 +95,6 @@ class TestCrossMasterRecall:
 
             assert _wait(lambda: (ChatTaskManager.get_status(task_id) or {}).get("status") == "running", timeout=5)
 
-            # 模拟“另一台主控”的撤回：直接写共享库的撤回标记（本进程内存状态完全不变，
-            # 即本进程 ChatTaskManager 根本不知道撤回过）
             t0 = time.time()
             from src.kernel.session_manager import recall_message
             recall_message(mid)
@@ -119,10 +105,8 @@ class TestCrossMasterRecall:
                     return bool(t and t.finished_at > 0)
             assert _wait(_finished, timeout=5), "生成循环应感知撤回并结束"
             elapsed = time.time() - t0
-            # 事件流总长约 10s：若没有逐事件复查，至少要跑完剩余事件（>5s）
             assert elapsed < 3.0, f"应在感知撤回后立即中断，实际耗时 {elapsed:.1f}s"
 
-        # 撤回消息本身（模拟端）已软删除；且不会写入 agent 回复
         assert get_message(mid)["deleted"] == 1
         with db_lock:
             n = db.cursor().execute(
@@ -131,7 +115,6 @@ class TestCrossMasterRecall:
         assert n == 0, "撤回后不得落库 agent 回复"
 
     def test_remote_mode_owner_loop_cancels_task_when_recalled(self, _client):
-        """remote 模式（跨主控）：归属主控的轮询循环感知撤回 → service.cancel_task(enqueue_tid)。"""
         cid = _new_conv()
         with patch("src.domains.runtime.routes.chat._get_chat_config",
                    return_value={"backend": "opencode", "runtime_id": 4321}), \
@@ -146,12 +129,10 @@ class TestCrossMasterRecall:
             r = _client.post("/api/chat/submit", json={"message": "远端长任务", "conversation_id": cid})
             assert r.status_code == 200, r.text
 
-            # 归属主控的轮询循环应在 0.5s 周期内感知并终止远端任务
             assert _wait(lambda: mock_cancel.called, timeout=5), \
                 "跨主控撤回必须由任务归属主控的轮询循环终止远端任务"
             mock_cancel.assert_any_call("t_rcxm12345")
 
-        # 已撤回 → 不落库 agent 回复
         with db_lock:
             n = db.cursor().execute(
                 "SELECT COUNT(*) FROM chat_messages WHERE conversation_id=? AND role='agent'",
@@ -159,11 +140,6 @@ class TestCrossMasterRecall:
         assert n == 0
 
     def test_cross_master_map_miss_is_logged(self, _client):
-        """跨主控撤回（本机无映射）必须留下可排障的日志锚点。
-
-        真跑发现：该日志原被写在 `if enqueue_tid:` 块内，而跨主控恰恰是 enqueue_tid 为空
-        的分支 → 永远不会打印（死代码）。本用例锁死该行为。
-        """
         from unittest.mock import MagicMock
         from src.domains.runtime.routes import chat as chat_mod
 
@@ -174,7 +150,6 @@ class TestCrossMasterRecall:
         with patch.object(chat_mod, "log", fake_log):
             r = _client.post(f"/api/chat/messages/{mid}/recall")
         assert r.status_code == 200
-        # 本机无映射 → 无法本地终止（terminated=False），但必须打印跨主控锚点
         assert r.json()["terminated"] is False
         msgs = [str(c.args[0]) for c in fake_log.info.call_args_list if c.args]
         assert any("cross-master recall" in m for m in msgs), f"缺少跨主控日志锚点: {msgs}"

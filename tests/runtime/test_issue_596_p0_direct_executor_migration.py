@@ -1,12 +1,3 @@
-"""P0 tests for Issue #596: _execute_agent migration to direct_executor.py.
-
-Verifies:
-- direct_executor.py module imports correctly (no circular import)
-- Migrated symbols are defined in direct_executor and re-exported by event_pipeline
-- event_pipeline no longer defines the migrated functions
-- local_claimer imports from direct_executor (not event_pipeline)
-- event_pipeline no longer calls start_direct_agent(_execute_agent, ...)
-"""
 import ast
 import importlib
 import inspect
@@ -124,21 +115,8 @@ class TestBackwardCompatibility:
 
 
 class TestFailureFinalizationRuntimePath:
-    """Runtime failure-finalization path tests (PR #781 review Required).
-
-    The prior 14 tests are import/AST static assertions and never execute the
-    _execute_agent_inner failure-finalization path, so they missed the NameError
-    caused by verbatim migration omitting original module-level imports.
-
-    - :599 is_auth_401_error (not in try) -> NameError -> exec crash
-    - :300/:669 json, :545/:717 db/db_lock (silent except) -> silent failure
-
-    These tests construct an exit_code!=0 done event, run the finalization path
-    with mocked external deps, and assert no NameError escapes.
-    """
 
     def test_failure_done_event_finalization_no_name_error(self):
-        """Construct exit_code=1 done event, run finalization, assert no NameError."""
         import sys
         from unittest import mock
 
@@ -258,7 +236,6 @@ class TestFailureFinalizationRuntimePath:
                     sys.modules.pop(k, None)
 
     def test_failure_finalization_imports_present_in_inner(self):
-        """Verify lazy imports present in _execute_agent_inner source."""
         import inspect
         from src.domains.runtime.engine.direct_executor import _execute_agent_inner
         src = inspect.getsource(_execute_agent_inner)

@@ -1,21 +1,3 @@
-"""统一 authz 覆盖清单：模块 → 能力 → 路由/守卫 → enforce/shadow/off。
-
-复用运行时同一个 `authz_global.build_registry`（含延迟 include 的路由展开），
-再叠加 `authz_capability_coverage` 的守卫能力门禁与 shadow 白名单。
-
-路由覆盖与守卫覆盖分列，因为两者由不同开关驱动：`GRAPE_AUTHZ_GLOBAL` 决定全接口
-PEP 中间件（ROUTE 列），`GRAPE_AUTHZ_MODE` 决定 BFF 显式守卫（GUARD 列），
-`GRAPE_AUTHZ_ENFORCE_MODULES` 只在对应层已装 PEP 时把命中模块提升为 enforce。
-合成一列会把「守卫已拦」当成「全接口已拦」，按清单删白名单会放掉实际仍未被拦的面。
-
-- 守卫里用到但目录未登记的能力码 → FAIL（否则 enforce 后会 UNKNOWN_CAPABILITY）；
-- shadow 模块必须出现在 `configs/authz-shadow-allowlist.json`，理由与复核日期可查；
-- 模块在 `GRAPE_AUTHZ_ENFORCE_MODULES` 里但对应层开关为 off → FAIL（提升不生效，仍全放行）；
-- 未映射路由只告警不阻断（未登记能力码不进 PEP，不会变成 UNKNOWN_CAPABILITY）。
-
-用法：`python scripts/authz_enforce_coverage.py`
-退出码 0=能力门禁通过且白名单齐备；1=有缺口。
-"""
 
 from __future__ import annotations
 
@@ -48,7 +30,6 @@ def _blank() -> dict[str, set[str]]:
 
 
 def _listed(module: str, wanted: list[str]) -> bool:
-    """与 `authz_pep.module_enforced` 同口径：模块名或子模块前缀命中。"""
     return any(module == m or module.startswith(m + ".") for m in wanted)
 
 

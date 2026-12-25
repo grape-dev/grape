@@ -1,12 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #7267：pull_request_opened 只按结构化关联绑定 Issue。
-
-样本 PR #4090 的正文提到「PR #4078」，而 #4078 是已关闭的无关 Issue。正文里的
-任意 ``#N`` 是背景引用，只能作提示，不得成为绑定依据；绑定来源收敛为结构化关联
-（``inner_issue_nums`` / ``close_related_issue`` 关系 / closing、linked 列表）与
-声明式回退（``fixes/closes #N``）。无结构化关联时显式降级：不注入 ISSUE_NUMBER、
-不派发 issue 场景、不按正文编号准备工作区，并记录降级原因。
-"""
 import json
 import logging
 import uuid
@@ -150,12 +141,6 @@ class TestDeclarativeFallback:
 
 
 class TestStructuredSignalUnion:
-    """结构化信号（inner/关系/源分支）取并集，冲突即 fail-closed，不按来源短路。
-
-    创建侧已不再把正文顺带提及的 ``#N`` 自动登记进 ``inner_issue_nums``
-    （``create_pull`` 只自动采纳声明式引用，见 Issue #7267），因此 inner 与源分支
-    指向不同 Issue 时，两者都是已声明的关联，无法区分谁正确 → fail-closed。
-    """
 
     def test_inner_conflicting_with_branch_fails_closed(self, caplog):
         payload = _payload(branch="feat/issue-7267")
@@ -270,7 +255,6 @@ def _run_pr_opened(*, description="", inner="", branch="feat/x",
               return_value=(True, "", 0)),
         patch("src.domains.mgmt.user.db.get_agent_bot_token", return_value=""),
         patch("src.domains.mgmt.user.db.get_all_bot_usernames", return_value=["grape_bot"]),
-        # 不做 PR 详情 API 网络兜底：本用例只验证派发口径。
         patch("src.domains.runtime.pipeline.event_pipeline._repo_token_for_linked_issue",
               return_value=""),
     ]

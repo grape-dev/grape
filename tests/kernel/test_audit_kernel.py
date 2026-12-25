@@ -1,4 +1,3 @@
-"""审计内核规则：写路由分类、只读 POST 豁免、脱敏与关联摘要。"""
 import importlib
 import json
 

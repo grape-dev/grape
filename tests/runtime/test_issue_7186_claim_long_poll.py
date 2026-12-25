@@ -1,9 +1,3 @@
-"""Issue #7186：claim 长轮询、云沙箱工作区复用、队列阻塞消费的行为守卫。
-
-- R1：空转窗口内 claim 请求数受控，wait_seconds 缺省 0 兼容旧 worker；
-- R2：同一 repo 增量 fetch 更新既有工作区，origin 不符时重建，未推送提交保留；
-- R3：队列消费走事件循环直连，取消即传播。
-"""
 import asyncio
 import gc
 import os
@@ -17,9 +11,6 @@ from src.domains.runtime.agents.sandbox.backends import devbox as devbox_mod
 from src.domains.runtime.agents.sandbox.backends.devbox import DevBoxSandbox
 
 
-# ---------------------------------------------------------------------------
-# R1 · 服务端 hold 语义
-# ---------------------------------------------------------------------------
 
 def test_wait_seconds_default_is_zero_and_clamped(monkeypatch):
     assert rt._claim_wait_seconds(None) == 0.0
@@ -93,9 +84,6 @@ def test_wait_seconds_zero_short_circuits_hold():
     assert len(calls) == 1, "wait_seconds=0 必须与旧 worker 一样只查一次"
 
 
-# ---------------------------------------------------------------------------
-# R1 · 客户端透传 + 超时对齐 + 空转退避守卫
-# ---------------------------------------------------------------------------
 
 class _CaptureClient(RuntimeClient):
     def __init__(self):
@@ -122,7 +110,6 @@ def test_client_passes_wait_seconds_and_aligns_timeout():
 
 
 def _idle_claims_in_cold_window(round_seconds, poll=3.0, window=60.0):
-    """模拟空转：每轮消耗 round_seconds，再补睡到目标间隔。"""
     elapsed = 0.0
     requests = 0
     while elapsed < window:
@@ -135,7 +122,6 @@ def _idle_claims_in_cold_window(round_seconds, poll=3.0, window=60.0):
 def test_idle_claims_in_cold_window_drop_tenfold():
     poll = 3.0
     baseline = 60.0 / poll
-    # 两条路径都要满足：服务端 hold 生效（轮次阻塞 30s）与 hold 关闭/多引擎（轮次立即返回）。
     for round_seconds in (agent_mod.CLAIM_IDLE_BACKOFF_MAX_SECONDS, 0.0):
         requests = _idle_claims_in_cold_window(round_seconds, poll)
         assert baseline / requests >= 10.0, (
@@ -156,9 +142,6 @@ def test_claim_wait_seconds_env_default(monkeypatch):
     assert agent_mod._claim_wait_seconds_env() == 0.0
 
 
-# ---------------------------------------------------------------------------
-# R2 · 工作区复用：首任务 clone，次任务 only shallow fetch
-# ---------------------------------------------------------------------------
 
 class _Files:
     def write(self, path, content):
@@ -329,7 +312,6 @@ def test_workspace_origin_mismatch_rebuilds_clone(tmp_path):
     bare_b = tmp_path / "other.git"
     _git(tmp_path, "clone", "-q", "--bare", str(other), str(bare_b))
 
-    # 固定工作区被另一个 repo 复用：origin 仍指向 A，必须重建而不是增量拉旧仓库。
     box._repo_url = str(bare_b)
     box.commands.clear()
     box._clone_repo()
@@ -360,7 +342,7 @@ def test_same_repo_clone_is_serialized():
         with counter_lock:
             active -= 1
 
-    box._clone_repo_locked = _locked  # type: ignore[method-assign]
+    box._clone_repo_locked = _locked
     threads = [threading.Thread(target=box._clone_repo) for _ in range(4)]
     for t in threads:
         t.start()
@@ -402,9 +384,6 @@ def test_unpushed_local_commit_is_kept(tmp_path):
     assert "rm -rf " not in joined
 
 
-# ---------------------------------------------------------------------------
-# R3 · 队列消费走事件循环直连，取消即传播
-# ---------------------------------------------------------------------------
 
 def test_dispatch_async_streams_events_in_order(monkeypatch):
     def _fake_dispatch(*args, **kwargs):

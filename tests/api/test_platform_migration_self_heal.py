@@ -1,12 +1,3 @@
-"""平台对象表「台账说谎」自愈迁移（202611170041）场景用例。
-
-实弹背景（2026-11-16）：存量快照库首跑时 202611170030 被盖章（duration 2 ms），
-四张平台对象表却不存在，后续 backfill 迁移未盖章；用户配 PAT 后钩子写
-`grape_t_user_repo_platform_link` 报 `no such table`，平台关系永远不出现。
-本用例锁两件事：
-  1. 迁移已登记且版本号在 040 之后（renumber 纪律：新号必须更大）；
-  2. 在「台账已盖章但表缺失」的库上执行该迁移后四表齐备，且重复执行幂等。
-"""
 from __future__ import annotations
 
 import os
@@ -26,7 +17,7 @@ def _py(code: str, db_path: Path) -> subprocess.CompletedProcess:
     env.update({
         "DEVOPS_DB_PATH": str(db_path),
         "DEVOPS_DB_BACKEND": "sqlite",
-        "GRAPE_PROCESS_ROLE": "mgmt",   # 四表 owner
+        "GRAPE_PROCESS_ROLE": "mgmt",
         "OBS_LOG_DB": "0",
         "JWT_SECRET": "preflight-test-secret-0123456789abcdef0123456789abcdef",
     })
@@ -78,7 +69,6 @@ print('SELF_HEAL_OK')
 
 
 def test_self_heal_is_noop_on_healthy_db(tmp_path):
-    """表已在：自愈迁移不得报错、不得改动数据。"""
     db = tmp_path / "healthy.db"
     code = f"""
 import sqlite3

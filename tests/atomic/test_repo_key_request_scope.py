@@ -1,15 +1,3 @@
-"""Atomic tests: request-scoped repo platform isolation (X-Repo-Key).
-
-Behavior contract of ``src/kernel/repo_key.py``:
-
-- No request context -> legacy behavior (bare key defaults to ``gitcode:``,
-  candidates still span every registered platform).
-- Request context carries ``<provider>:<owner>/<repo>`` -> a bare or prefixed
-  key for that same repo resolves to that provider only, so a repository view
-  reads/writes the repository of its own platform instead of merging with a
-  same-named repository on another platform.
-- Request context for repo A must not change resolution for repo B.
-"""
 import os
 import sys
 
@@ -34,7 +22,6 @@ OTHER = "acme/other"
 
 @pytest.fixture
 def scope():
-    """（进入请求级平台上下文；退出时复位，避免上下文泄漏到后续用例）"""
     tokens = []
 
     def _enter(repo_key):

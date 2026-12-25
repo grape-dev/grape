@@ -1,14 +1,3 @@
-"""Issue #6913：场景节点声明插件 → 目标 runtime 期望插件 reconcile + declared-not-loaded 信号。
-
-Seam（用户可见行为）：
-1. `reconcile_declared_plugins`：派发时把节点声明合并进 `agent_runtimes.desired_plugins`，
-   幂等去重，保留既有控制台声明与角色标签种子，跳过 `plugin_pending`；
-2. `declared_not_loaded_plugins` / `get_declared_plugins`：以目标 runtime 自报的
-   `installed_plugins` 判定已装载，未装载声明给出 `declared_not_loaded`（reconcile 后仍
-   保持，直到 worker 真正装载）；未绑定节点按角色广播候选解析目标集；
-3. 场景节点 plugins PATCH 响应用节点角色 tag（不是节点 id）解析，标准场景 id≠tag 时
-   不会再把已绑定引擎误判为角色无候选。
-"""
 import json
 import os
 from datetime import datetime, timezone
@@ -24,7 +13,6 @@ from src.kernel.session_manager import db, db_lock
 PREFIX = "recon6913-"
 REPO = "gitcode:org/recon6913"
 SCENE = "scene-recon6913"
-# 标准场景节点 id≠tag：id 是场景内唯一键，tag 才是派发角色（engine_capabilities 标签）。
 NODES = [
     {"id": "org_dispatch", "tag": "coding",
      "plugins": ["loop_case_list", "loop_case_search"]},
@@ -64,7 +52,6 @@ def _set_last_seen(rid, value):
 
 
 def _install_plugin(name, scope="org", owner_id=""):
-    """写安装注册表（唯一安装事实）——证明目标 runtime 已装载/可装载某插件。"""
     with db_lock:
         db.cursor().execute(
             "INSERT OR REPLACE INTO grape_t_plugin_registry "
@@ -135,14 +122,12 @@ def test_reconcile_is_idempotent_and_preserves_console():
     assert first["reconciled"] == 2
     assert _desired(rid) == ["console-a", "loop_case_list", "loop_case_search"]
 
-    # 重复派发：不重复追加，既有控制台声明不丢
     second = reconcile_declared_plugins([rid], SCENE, repo_key=REPO, agent_type="coding")
     assert second["reconciled"] == 0
     assert _desired(rid) == ["console-a", "loop_case_list", "loop_case_search"]
 
 
 def test_signal_tracks_installed_not_desired():
-    """reconcile 后仍保持 declared-not-loaded，直到安装事实出现（已装载）。"""
     from src.domains.runtime.engine.plugin_state import (
         declared_not_loaded_plugins,
         get_declared_plugins,
@@ -155,14 +140,12 @@ def test_signal_tracks_installed_not_desired():
     assert set(not_loaded) == {"loop_case_list", "loop_case_search"}
 
     reconcile_declared_plugins([rid], SCENE, repo_key=REPO, agent_type="coding")
-    # 声明已进期望列，但尚未装载 → 信号不消除，状态转为 pending_load
     assert set(declared_not_loaded_plugins(
         SCENE, "coding", repo_key=REPO, runtime_ids=[rid])) == {
         "loop_case_list", "loop_case_search"}
     items = get_declared_plugins(SCENE, REPO, runtime_id=rid, agent_type="coding")
     assert all(i["status"] == "pending_load" and i["declared_not_loaded"] for i in items)
 
-    # 安装事实落库（注册表口径）→ 信号消除
     _install_plugin("loop_case_list")
     _install_plugin("loop_case_search")
     assert declared_not_loaded_plugins(
@@ -172,7 +155,6 @@ def test_signal_tracks_installed_not_desired():
 
 
 def test_unknown_install_state_is_not_reported_as_not_loaded(monkeypatch):
-    """已装事实无法判定（未知）时不得冒充「未装载」（Issue #6913 Spec-1）。"""
     from src.domains.runtime.engine import plugin_state
 
     rid = _mk_runtime("unknown")
@@ -209,13 +191,11 @@ def test_reconcile_skips_pending_and_keeps_seed_out_of_column(monkeypatch):
     assert _desired(rid) == ["loop_case_list"]
     assert "seed-only" not in _desired(rid)
     assert "pending_case" not in _desired(rid)
-    # 未装载的已保存声明仍显式标记；pending 由 plugin_pending 单独承载
     assert declared_not_loaded_plugins(
         SCENE, "coding", repo_key=REPO, runtime_ids=[rid]) == ["loop_case_list"]
 
 
 def test_bound_engine_resolves_by_role_tag_not_node_id(monkeypatch):
-    """节点 id≠角色 tag 且引擎已绑定：按 tag 命中绑定与角色，不再 bound_unresolved。"""
     from src.domains.mgmt import pipeline_config
     from src.domains.runtime.engine import plugin_state
 
@@ -231,13 +211,11 @@ def test_bound_engine_resolves_by_role_tag_not_node_id(monkeypatch):
     _install_plugin("loop_case_list")
     _install_plugin("loop_case_search")
 
-    # tag 作角色：绑定解析到 rid，已装载 → 无信号
     assert plugin_state._scene_target_runtime_ids(
         SCENE, "coding", REPO, "1") == ([rid], False)
     assert plugin_state.declared_not_loaded_plugins(
         SCENE, "coding", repo_key=REPO, user_id="1") == []
 
-    # 用节点 id 充当角色（旧缺陷）：角色过滤无候选 → bound_unresolved，声明被误报
     assert plugin_state._scene_target_runtime_ids(
         SCENE, "org_dispatch", REPO, "1") == ([], True)
     assert set(plugin_state.declared_not_loaded_plugins(
@@ -246,7 +224,6 @@ def test_bound_engine_resolves_by_role_tag_not_node_id(monkeypatch):
 
 
 def test_unbound_scene_uses_role_broadcast_candidates():
-    """未绑定节点：目标集取可认领该角色的广播候选；无可装载目标时显式报全部声明。"""
     from src.domains.runtime.engine import plugin_state
 
     rid = _mk_runtime("broadcast")
@@ -260,7 +237,6 @@ def test_unbound_scene_uses_role_broadcast_candidates():
 
 
 def test_broadcast_candidates_respect_scope_isolation():
-    """跨仓库（repo 档他人 owner）的同角色引擎不进入目标集（Issue #6913 Spec-3）。"""
     from src.domains.runtime.engine import plugin_state
 
     mine = _mk_runtime("scope-mine", credential_id=9101)
@@ -275,7 +251,6 @@ def test_broadcast_candidates_respect_scope_isolation():
 
 
 def test_broadcast_candidates_share_claim_health_and_broadcast_ruler():
-    """健康不足/关闭广播的引擎认领不到池任务，不能算作目标集。"""
     from src.domains.runtime.engine import plugin_state
 
     healthy = _mk_runtime("ruler-healthy", credential_id=9301)
@@ -294,7 +269,6 @@ def test_broadcast_candidates_share_claim_health_and_broadcast_ruler():
 
 
 def test_reconcile_reports_all_declared_when_no_target(monkeypatch):
-    """目标集无法解析 → 全部声明未装载，与 declared_not_loaded_plugins 同口径。"""
     from src.domains.runtime.engine import plugin_state
 
     monkeypatch.setattr(plugin_state, "_scene_target_runtime_ids",
@@ -313,7 +287,6 @@ def test_reconcile_reports_all_declared_when_no_target(monkeypatch):
 
 
 def test_reconcile_bound_unresolved_does_not_fall_back_to_broadcast(monkeypatch):
-    """绑定节点全离线：声明不得回落写进未绑定的广播候选引擎。"""
     from src.domains.runtime.engine import plugin_state
 
     decoy = _mk_runtime("bound-unresolved-decoy")
@@ -330,7 +303,6 @@ def test_reconcile_bound_unresolved_does_not_fall_back_to_broadcast(monkeypatch)
 
 
 def test_reconcile_falls_back_to_role_broadcast_for_unbound_scene():
-    """默认未绑定场景（无 id 池）reconcile 按角色广播候选写期望列（Issue #6913 Spec-2）。"""
     from src.domains.runtime.engine.plugin_state import reconcile_declared_plugins
 
     rid = _mk_runtime("unbound-reconcile")
@@ -379,7 +351,6 @@ def test_scene_node_patch_uses_node_role_tag(monkeypatch):
 
 
 def test_scene_node_patch_marks_resolve_failure_as_unknown(monkeypatch):
-    """解析失败 → plugin_declared_not_loaded=None + 错误位，不与「全部已装载」同形。"""
     from src.domains.mgmt import pipeline_config
     from src.api import deps
     from src.domains.mgmt.auth import audit

@@ -1,14 +1,3 @@
-"""Issue #1858：任务环境按服务注入 VCS / Issue / A2A 基址的回归测试。
-
-覆盖：
-- 显式 `task_<service>_api_url` 优先，来源可追溯；
-- 可选聚合网关按 `/vcs` `/issue` `/a2a` 前缀路由；
-- 未配置时 vcs/issue 回退业务基址、a2a 回退回连基址（不互冒充）；
-- `resolve_task_server_env` 注入三面基址 + `GRAPE_BASE_URL_SOURCES`；
-- `build_task_env` / worker env 重拉 / direct 执行同源；
-- 本机 worker 覆盖策略（单地址跟随、显式分服务保留）；
-- 404/405 候选 base_url 诊断文案。
-"""
 import json
 import os
 from contextlib import nullcontext
@@ -72,7 +61,6 @@ class TestExplicitServiceBases:
             env = prompt_builder.resolve_service_base_env(7)
         assert env["GRAPE_VCS_BASE_URL"] == BIZ
         assert env["GRAPE_ISSUE_BASE_URL"] == BIZ
-        # A2A 回退回连基址（控制面），不是业务基址
         assert env["GRAPE_A2A_BASE_URL"] == RT
         sources = json.loads(env["GRAPE_BASE_URL_SOURCES"])
         assert sources["vcs"].startswith("business_api_fallback")
@@ -108,7 +96,6 @@ class TestResolveTaskServerEnv:
         assert env["GRAPE_A2A_BASE_URL"] == RT
 
     def test_worker_env_refresh_injects_three_bases(self):
-        """worker 执行前重拉 env：按任务 runtime 下发三面基址（覆盖旧快照）。"""
         from src.domains.runtime.routes.runtime import runtime_task_env
 
         class _Cur:
@@ -122,8 +109,6 @@ class TestResolveTaskServerEnv:
             def cursor(self):
                 return _Cur()
 
-        # Issue #4422：env 组装前的凭据归属校验属独立 seam（DB 真形依赖），
-        # 本用例只测三面基址注入，mock 掉守卫以隔离
         with patch("src.kernel.session_manager.db", _Db()), \
              patch("src.kernel.session_manager.db_lock", nullcontext()), \
              patch("src.domains.runtime.routes.runtime.ensure_task_access"), \
@@ -140,14 +125,12 @@ class TestResolveTaskServerEnv:
         assert got["env"]["GRAPE_A2A_BASE_URL"] == RT
 
     def test_direct_executor_uses_unified_task_env(self):
-        """direct 执行路径复用 resolve_task_server_env（与 enqueue/重派同源）。"""
         import inspect
         from src.domains.runtime.engine import direct_executor
         src = inspect.getsource(direct_executor)
         assert "resolve_task_server_env(runtime_id)" in src
 
     def test_legacy_snapshot_env_backfill(self):
-        """旧快照缺失三面基址时，executor 仅补缺失键（A2A 用回连基址）。"""
         from src.domains.runtime.agents.executor import _assemble_env
         env = {"GRAPE_SERVER_URL": BIZ, "RUNTIME_SERVER_URL": RT}
         _assemble_env(env, kind="devops", label="t")
@@ -192,7 +175,6 @@ class TestLocalWorkerOverride:
         assert env["RUNTIME_SERVER_URL"] == "http://127.0.0.1:8083"
 
     def test_same_host_different_port_vcs_issue_preserved(self):
-        """分端口部署（业务 8081 / runtime 8083，同 host）不得把 VCS/Issue 改成 8083。"""
         from src.domains.runtime.engine.agent import _apply_local_worker_base_override
         env = {
             "GRAPE_SERVER_URL": "http://127.0.0.1:8081",
@@ -206,12 +188,10 @@ class TestLocalWorkerOverride:
         assert env["GRAPE_SERVER_URL"] == "http://127.0.0.1:8081"
         assert env["GRAPE_VCS_BASE_URL"] == "http://127.0.0.1:8081"
         assert env["GRAPE_ISSUE_BASE_URL"] == "http://127.0.0.1:8081"
-        # A2A 仍跟随 runtime 直连
         assert env["GRAPE_A2A_BASE_URL"] == "http://127.0.0.1:8083"
         assert env["RUNTIME_SERVER_URL"] == "http://127.0.0.1:8083"
 
     def test_missing_service_bases_follow_effective_business_base(self):
-        """缺失三面基址时，VCS/Issue 回退生效业务基址，A2A 回退 runtime 直连。"""
         from src.domains.runtime.engine.agent import _apply_local_worker_base_override
         env = {"GRAPE_SERVER_URL": "https://biz.example.com:8081"}
         _apply_local_worker_base_override(
@@ -223,7 +203,6 @@ class TestLocalWorkerOverride:
 
 class TestServiceDiagnosticsModule:
     def test_a2a_base_skips_business_probe(self):
-        """公开 resolve_a2a_base 不得为取 A2A 基址触发业务 API 探测。"""
         from src import prompt_builder
         with patch("src.kernel.prompt_builder._resolve_business_base",
                    side_effect=AssertionError("business probe must not run")), \
@@ -239,7 +218,6 @@ class TestServiceDiagnosticsModule:
             assert prompt_builder.resolve_a2a_base(7) == GW + "/a2a"
 
     def test_gateway_config_read_once_per_env_build(self):
-        """_build_service_base_env 只解析一次聚合网关基址。"""
         from src import prompt_builder
         with _patch_bases(), \
              patch("src.domains.mgmt.user.db.get_task_service_api_url_explicit", return_value=""), \

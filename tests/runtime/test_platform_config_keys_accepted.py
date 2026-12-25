@@ -1,15 +1,3 @@
-"""守卫：`configs/platforms/*.json` 必须能被平台对象导入器整条接受。
-
-2026-11-20 事故（线上现象：托管仓库"不见了"，仓库页整页空，库里一行没少）：
-上游把能力位 `create_repo_options` 同时写进了 `configs/platforms/*.json` 和
-`src/domains/runtime/vcs/platform_card.py`，但 `RepoPlatformModel`（表模型）没有这列。
-`importer._apply_fields` 遇到模型里没有的键会抛「未知配置键 …整条拒绝」
-→ 平台行停在 `source='orphaned'` / `enabled=0` → `is_platform_visible()` 为假 →
-`/api/repos/member` 把该平台的仓库全部剔除 → 用户看到的是"仓库没了"。
-
-这类"配置键先于模型列落地"的漂移只在**启动导入**里报错，业务请求全 200，排查成本极高。
-所以这里直接跑导入器自己的校验路径（preview，不写库），并单独钉住已知能力位落表。
-"""
 import os
 import sys
 
@@ -23,7 +11,6 @@ if SRC not in sys.path:
 
 
 def test_platform_configs_are_accepted_by_the_importer():
-    """导入器 preview 必须 0 failed —— 有 failed 即整条平台配置被拒、平台会被判 orphaned。"""
     from sqlalchemy.orm import Session
     from src.kernel.persistence.engine import get_engine
     from src.domains.platform import importer
@@ -34,17 +21,10 @@ def test_platform_configs_are_accepted_by_the_importer():
         "平台配置被整条拒绝（该平台会 orphaned/enabled=0，用户面仓库列表整页为空）："
         + "; ".join(report.failed)
     )
-    # 三张平台卡都应在场（少一张即配置目录被改坏）
     assert {"gitcode", "github"} <= set(report.platforms and [c.provider for c in report.platforms])
 
 
 def test_channel_login_capability_keys_are_tolerated_by_importer():
-    """渠道卡 existence_url / org_existence_url 是登录域能力位，不是 OAuthChannelModel 列。
-
-    importer 必须在写表前剥离（与 pat_create_url 同处理），否则 `_validate` 会「未知配置键」
-    整条拒绝渠道 → 启动导入后 mark_orphaned 把 gitcode/github/gitee 登录渠道置
-    orphaned/enabled=0（Issue #5297 复审硬阻塞）。
-    """
     from sqlalchemy.orm import Session
     from src.kernel.persistence.engine import get_engine
     from src.domains.platform import importer
@@ -70,21 +50,17 @@ def test_channel_login_capability_keys_are_tolerated_by_importer():
      "pr_comment_endpoint", "pr_labels_via_issues", "workflows_write", "webhook_dialect"],
 )
 def test_card_capability_flags_are_persisted_columns(column):
-    """卡构建器读的能力位必须在表模型里，否则导入器会「未知配置键」整条拒绝。"""
     from src.kernel.persistence.models_platform_object import RepoPlatformModel
 
     cols = {c.name for c in RepoPlatformModel.__table__.columns}
     assert column in cols, f"卡能力位 {column} 未落表（importer 会整条拒绝平台配置）"
 
-# ── F1 回归：能力位必须贯通「表 → 跨域读 → 卡构建」整条读链路 ──────────────────
 _CARD_SRC = os.path.join(ROOT, "src", "domains", "runtime", "vcs", "platform_card.py")
 _MGMT_SRC = os.path.join(ROOT, "src", "domains", "mgmt", "public", "__init__.py")
-# raw 键 → 表列 的历史别名（importer 侧做同名语义映射）
 _RAW_ALIAS = {"owner_identity_token_fallback": "owner_fallback"}
 
 
 def _raw_read_keys() -> set:
-    """`build_platform_card` 实际从 raw 里读的键。"""
     import re
 
     src = open(_CARD_SRC, encoding="utf-8").read()
@@ -113,13 +89,6 @@ def _cross_domain_selects() -> tuple:
 
 
 def test_card_capabilities_reach_the_table_read_path():
-    """表真源模式下卡能力位必须能读到 —— 列建了但白名单/SELECT 没带上，能力位恒 False。
-
-    事故（PR #1878 review F1）：`create_repo_options` 写进了表与卡构建器，却没进两侧
-    `_PLATFORM_CARD_COLUMNS` 与两条跨域具名 SELECT，于是 `_raws_from_table()` 整卡替换后
-    该键天然缺失 → `build_platform_card` 走默认 False → 建仓的 auto_init/default_branch
-    被静默丢弃。
-    """
     from src.kernel.persistence.models_platform_object import RepoPlatformModel
 
     cols = {c.name for c in RepoPlatformModel.__table__.columns}
@@ -141,20 +110,12 @@ def test_card_capabilities_reach_the_table_read_path():
 
 
 def test_allowlists_stay_in_sync():
-    """runtime 与 mgmt 两份白名单必须同序同集合（一方改了一方没改 = 跨域读错列）。"""
     runtime_cols, mgmt_cols = _allowlists()
     assert runtime_cols == mgmt_cols, (
         f"两份白名单不一致：runtime-only={sorted(runtime_cols - mgmt_cols)} "
         f"mgmt-only={sorted(mgmt_cols - runtime_cols)}")
 
 def test_every_platform_config_builds_a_card_from_table_truth():
-    """配置 → 导入器字段 → 卡构建必须能走通（表真源模式下这是唯一路径）。
-
-    事故（PR #1878 复现）：`configs/platforms/gitcode.json` 没写 `branch_create_form` /
-    `issue_write_form`，导入器按 '' 落库，于是表行整卡替换后 `build_platform_card` 直接抛
-    `branch_create_form 必须是 form/refs_sha: ''` —— 读链路退回文件卡，能力位（含
-    create_repo_options）等于白建。缺键必须显式声明，不能靠卡构建器的默认值蒙混。
-    """
     from src.domains.platform import importer
     from src.domains.runtime.vcs.platform_card import build_platform_card
 
@@ -165,8 +126,6 @@ def test_every_platform_config_builds_a_card_from_table_truth():
 
     from src.kernel.persistence.models_platform_object import RepoPlatformModel
 
-    # 关键：模拟**落库后的行**，不是配置文件本身 —— 导入器只写配置里出现的键，
-    # 缺键的列保持模型默认值（Text→''），表真源读到的就是 ''（不是卡构建器的 form/repo_path 兜底）。
     model_defaults = {}
     for col in RepoPlatformModel.__table__.columns:
         default = getattr(col.default, "arg", "") if col.default is not None else ""
@@ -179,7 +138,7 @@ def test_every_platform_config_builds_a_card_from_table_truth():
         row["provider"] = provider
         try:
             card = build_platform_card(provider, row)
-        except Exception as e:  # noqa: BLE001 - 任何构建失败都算配置缺键
+        except Exception as e:
             problems.append(f"{provider}: {e}")
             continue
         if not getattr(card, "branch_create_form", ""):
@@ -188,13 +147,11 @@ def test_every_platform_config_builds_a_card_from_table_truth():
             problems.append(f"{provider}: issue_write_form 为空")
     assert not problems, "平台配置缺键，表真源卡构建会失败：\n  " + "\n  ".join(problems)
 
-# ── G1 回归：建表 DDL 必须与 ORM 模型列一致（新列只加模型 = 建库缺列，ORM 直读即 1054）──
 _DDL_SRC = os.path.join(ROOT, "src", "api", "platform_object_ddl.py")
 _DDL_DOC = os.path.join(ROOT, "docs", "weekly-09", "multi-platform-decouple", "d109-schema.sql")
 
 
 def _ddl_text(path: str) -> str:
-    """取 grape_t_repo_platforms 的建表块（两处文本：Python 常量 / 设计文档 SQL）。"""
     import ast
     import re
 
@@ -224,11 +181,6 @@ def _ddl_columns(path: str) -> set:
 
 
 def test_create_table_ddl_covers_every_model_column():
-    """建表唯一来源（DDL 文本 + 设计文档 SQL）必须包含 ORM 的每一列。
-
-    G1（PR #1878 review）：`create_repo_options` 只加进了模型与迁移，初始建表 DDL 没跟上，
-    于是用该 DDL 直建 schema 的用例（d109/d110 系列）在 ORM SELECT 时 1054。
-    """
     from src.kernel.persistence.models_platform_object import RepoPlatformModel
 
     model_cols = {c.name for c in RepoPlatformModel.__table__.columns}

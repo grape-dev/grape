@@ -1,16 +1,3 @@
-"""Issue #4219：本机直连引擎单次探活失败不再封锁认领一整轮 + 拒绝日志限流 + 可观测。
-
-现场（2026-11-24 13:47:34–13:57:36 CST，<master-node>）：
-  `claim_by_tag: runtime=17590 has no verified executor (probe=failed, ...)` 10 分钟内
-  2,353 条（3.9 条/秒，占本小时 worker WARNING 10.9%），17590 认领断档 14 分 12 秒，
-  而此前 `probe_ok_streak=557`——一次最小模型调用抖动被整轮放大。
-
-本文件锁定四件事：
-  1. 探活失败分级（硬/软）与 `probe_fail_class`；
-  2. 落库阈值口径（软失败 N 次才 healthy=0；硬失败首轮即 0；恢复清零并写 probe_last_ok_at）；
-  3. 认领闸门识别本机 degraded（可认领），远端 degraded/failed 仍必拒；
-  4. 拒绝日志按 (runtime_id, reason) 限流 + 计数器指标。
-"""
 import sqlite3
 import subprocess
 import threading
@@ -28,7 +15,6 @@ from src.domains.runtime.engine.service import (
 from src.domains.runtime.public import _local_probe_verdict
 
 
-# ===== 1. 探活失败分级 =====
 
 def _eng(name="hermes", installed=True, acp=True):
     return {"name": name, "installed": installed, "cli_path": "/usr/bin/fake",
@@ -122,18 +108,16 @@ def test_healthy_probe_has_no_fail_class(monkeypatch):
     assert out["hard"] is False
 
 
-# ===== 2. 落库阈值口径 =====
 
 def test_soft_failure_below_threshold_keeps_healthy():
     v = _local_probe_verdict((0, 1, ""), {"healthy": False, "hard": False,
                                           "probe_fail_class": "acp"}, 2)
-    assert v["healthy"] == 1          # 单次软失败不摘除
+    assert v["healthy"] == 1
     assert v["probe_status"] == "degraded"
     assert v["probe_fail_count"] == 1
 
 
 def test_unhealthy_row_never_degrades_without_healthy():
-    """不变量：healthy=0 时 probe_status 必须是 failed（不能在未达阈值时留 degraded）。"""
     v = _local_probe_verdict((0, 0, ""), {"healthy": False, "hard": False,
                                           "probe_fail_class": "acp"}, 5)
     assert (v["healthy"], v["probe_status"]) == (0, "failed")
@@ -145,7 +129,7 @@ def test_soft_failure_at_threshold_degrades():
     assert v["healthy"] == 0
     assert v["probe_status"] == "failed"
     assert v["probe_fail_count"] == 2
-    assert v["probe_last_ok_at"] == "2026-11-24T00:00:00+00:00"   # 历史通过时间不被抹掉
+    assert v["probe_last_ok_at"] == "2026-11-24T00:00:00+00:00"
 
 
 def test_hard_failure_trips_immediately():
@@ -157,7 +141,6 @@ def test_hard_failure_trips_immediately():
 
 
 def test_unclassified_failure_is_conservative():
-    """老调用方不带分级 → 按硬失败处理，保持改动前的保守语义。"""
     v = _local_probe_verdict((0, 1, ""), {"healthy": False}, 2)
     assert v["healthy"] == 0
     assert v["probe_status"] == "failed"
@@ -168,7 +151,7 @@ def test_recovery_resets_counters_and_stamps_last_ok():
     assert v["healthy"] == 1
     assert v["probe_status"] == "ok"
     assert v["probe_fail_count"] == 0
-    assert v["probe_last_ok_at"] is None      # None = 写本次探活时间
+    assert v["probe_last_ok_at"] is None
 
 
 def test_trip_threshold_env_override(monkeypatch):
@@ -181,7 +164,6 @@ def test_trip_threshold_env_override(monkeypatch):
     assert (v2["healthy"], v2["probe_status"]) == (0, "failed")
 
 
-# ===== upsert 端到端（真实 sqlite 表） =====
 
 @pytest.fixture()
 def local_db(monkeypatch):
@@ -253,14 +235,14 @@ def test_upsert_single_soft_failure_keeps_claimable(local_db):
     rt.upsert_local_runtimes([_agent(healthy=False, fail_class="acp")],
                              "global", "", "host-a", _now_iso())
     healthy, status, fails, _streak, _last_ok, err = _row(local_db)
-    assert (healthy, status, fails) == (1, "degraded", 1)   # 单次软失败仍可认领
+    assert (healthy, status, fails) == (1, "degraded", 1)
     assert "probe_fail_class=acp" in err
 
     rt.upsert_local_runtimes([_agent(healthy=False, fail_class="acp")],
                              "global", "", "host-a", _now_iso())
     healthy, status, fails, _streak, last_ok2, _err = _row(local_db)
-    assert (healthy, status, fails) == (0, "failed", 2)     # 连续第 2 次才摘除
-    assert last_ok2 == last_ok                              # 最近通过时间保留
+    assert (healthy, status, fails) == (0, "failed", 2)
+    assert last_ok2 == last_ok
 
     rt.upsert_local_runtimes([_agent()], "global", "", "host-a", _now_iso())
     healthy, status, fails, streak, last_ok3, err = _row(local_db)
@@ -270,7 +252,6 @@ def test_upsert_single_soft_failure_keeps_claimable(local_db):
 
 
 def test_upsert_first_discovery_soft_failure_keeps_claimable(local_db):
-    """首次发现即软失败：新行按健康起点走阈值，单次软失败 healthy=1 仍可认领。"""
     from src.domains.runtime import public as rt
 
     out = rt.upsert_local_runtimes([_agent(healthy=False, fail_class="acp")],
@@ -278,7 +259,7 @@ def test_upsert_first_discovery_soft_failure_keeps_claimable(local_db):
     assert out["inserted"] == 1
     healthy, status, fails, _streak, last_ok, _err = _row(local_db)
     assert (healthy, status, fails) == (1, "degraded", 1)
-    assert last_ok == ""                    # 从未成功过，最近通过时间保持空
+    assert last_ok == ""
     assert _has_verified_executor("degraded", "", credential_id=0,
                                   installed=True, healthy=1) is True
 
@@ -311,7 +292,6 @@ def test_upsert_hard_failure_trips_in_one_round(local_db):
 
 
 def test_upsert_falls_back_when_columns_missing(local_db):
-    """老库缺 probe_fail_count/probe_last_ok_at → 回落改动前口径（不因缺列整批不落库）。"""
     from src.domains.runtime import public as rt
 
     local_db.executescript("""
@@ -329,12 +309,10 @@ def test_upsert_falls_back_when_columns_missing(local_db):
     );
     """)
     assert rt._read_local_probe_state(local_db, 1) is None
-    # 缺列时直接调用仍可用（upsert 里 SELECT 失败即回落旧 SQL，此处验证读侧判定）
     local_db.execute("INSERT INTO legacy_runtimes (name, healthy) VALUES ('hermes', 1)")
     assert rt._read_local_probe_state(local_db, 1) is None
 
 
-# ===== 3. 认领闸门口径 =====
 
 def test_local_degraded_engine_can_claim():
     assert _has_verified_executor("degraded", "", credential_id=0,
@@ -365,7 +343,6 @@ def test_local_failed_and_unhealthy_still_rejected():
                                   installed=True, healthy=0) is False
 
 
-# ===== 4. 拒绝日志限流 + 指标 =====
 
 def test_reject_log_throttled_to_one_warning_per_window(caplog, monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -391,7 +368,6 @@ def test_reject_log_window_summary_and_recovery(caplog, monkeypatch):
         for _ in range(4):
             _log_claim_reject_throttled(17590, "probe_failed")
         assert len([r for r in caplog.records if "has no verified executor" in r.getMessage()]) == 1
-        # 模拟窗口过期（把首条时间回拨）
         cache[(17590, "probe_failed")]["ts"] -= 61
         _log_claim_reject_throttled(17590, "probe_failed")
     msgs = [r.getMessage() for r in caplog.records if "has no verified executor" in r.getMessage()]
@@ -414,7 +390,6 @@ def test_reject_reason_enumeration():
     assert _claim_reject_reason("pending", 9, True, 1) == "probe_pending"
     assert _claim_reject_reason("ok", 0, True, 0) == "unhealthy"
     assert _claim_reject_reason("", 9, True, 1, backend_status="unavailable") == "backend_unavailable"
-    # 远端 degraded 由 backend 分支判定，不能误记为本机 degraded_denied
     assert _claim_reject_reason("degraded", 9, True, 1, backend_status="degraded") == "backend_degraded"
     assert _claim_reject_reason("degraded", 0, False, 1) == "degraded_denied"
 
@@ -443,7 +418,6 @@ def test_claim_metrics_counters():
 
 
 def test_claim_metrics_install_is_idempotent_per_registry():
-    """同一 registry 二次 install 不抛 ValueError；换 registry 则重新绑定。"""
     from prometheus_client import CollectorRegistry
 
     from src.kernel import claim_metrics
@@ -452,11 +426,11 @@ def test_claim_metrics_install_is_idempotent_per_registry():
     reg1, reg2 = CollectorRegistry(), CollectorRegistry()
     try:
         claim_metrics.install(reg1)
-        claim_metrics.install(reg1)          # 幂等：不重复注册、不抛异常
+        claim_metrics.install(reg1)
         claim_metrics.record_rejected(1, "probe_failed")
         assert reg1.get_sample_value("grape_claim_rejected_total",
                                      {"runtime_id": "1", "reason": "probe_failed"}) == 1
-        claim_metrics.install(reg2)          # 新 registry：collector 重新绑定
+        claim_metrics.install(reg2)
         claim_metrics.record_rejected(2, "probe_failed")
         assert reg2.get_sample_value("grape_claim_rejected_total",
                                      {"runtime_id": "2", "reason": "probe_failed"}) == 1
@@ -465,7 +439,6 @@ def test_claim_metrics_install_is_idempotent_per_registry():
 
 
 def test_claim_metrics_noop_before_install():
-    """install 前调用必须静默 no-op（worker 包无 prometheus_client 也不能炸）。"""
     from src.kernel import claim_metrics
 
     saved = (claim_metrics._REJECTED, claim_metrics._DEGRADED)

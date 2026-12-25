@@ -33,7 +33,6 @@ class _AsyncWriter:
         try:
             self._q.put_nowait((path, line))
         except queue.Full:
-            # 队列满时加锁同步写入（不丢审计）
             with _write_lock:
                 with open(path, "a") as f:
                     f.write(line)
@@ -55,7 +54,6 @@ class _AsyncWriter:
                 self._q.task_done()
                 continue
 
-            # 攒 batch：最多 100 条或 10ms 超时
             batch: list[tuple[str, str]] = []
             if isinstance(item, tuple):
                 batch.append(item)
@@ -117,18 +115,10 @@ def _rotate(path: str):
 
 
 class AuditLogUnreadable(Exception):
-    """审计 JSONL 落在不可达路径上，或内容不可读。
-
-    只读查询面必须把它当独立状态返回：读失败静默成空集会与「该任务无审计事件」同形。
-    """
+    pass
 
 
 def _scan_audit_events(path: str, task_id: str) -> list[dict]:
-    """线性扫描审计 JSONL，返回该 task_id 的记录（按 ts 升序）。
-
-    文件缺失按空集返回——写入方 init 时已建父目录，父目录在而文件不在即「尚无事件」；
-    父目录不存在或文件打不开时抛 AuditLogUnreadable：那说明读到的是另一份文件系统。
-    """
     from .alert import _AlertConstants
 
     if not task_id:
@@ -157,9 +147,6 @@ def _scan_audit_events(path: str, task_id: str) -> list[dict]:
                     record = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                # 合法 JSON 但不是对象（null / 123 / [] / "x"，来自文件损坏或异源写入）：
-                # 会让 record.get 抛 AttributeError，越出本层变成管理端 500、
-                # 绕过 path_unpublished / log_unreadable 的 503 原因码契约。
                 if not isinstance(record, dict):
                     continue
                 if record.get("task_id") == task_id:
@@ -171,12 +158,6 @@ def _scan_audit_events(path: str, task_id: str) -> list[dict]:
 
 
 class ReadOnlyAuditLog:
-    """只读审计查询句柄——不建目录、不生成 HMAC 密钥、不起写线程。
-
-    FileAuditLogger 构造即写盘（mkdir 父目录、缺 .hmac 时铸新密钥、起 _AsyncWriter）。
-    跨进程只读消费若用它，mgmt 会改 runtime 属主的目录，并在写入方尚未建密钥时铸出
-    另一把密钥——后到者的哈希链 verify() 断链。
-    """
 
     def __init__(self, log_path: str):
         self._path = log_path

@@ -1,11 +1,3 @@
-"""只读游标 read_cursor_for 的回落、复用与恢复语义（全程不连真实库）。
-
-覆盖 QA 架构审查（PR #2472）指出的四类分支：
-- 单库/SQLite 拓扑（含「仅配置文件声明 sqlite」口径）必须回落原锁路径；
-- 本域进程的 DSN 库名与进程主库名不一致时必须回落（宁可拿锁，不读错库）；
-- 两条都满足时用线程本地只读连接，且第二次调用复用同一条（不重复建连）；
-- 探活失败即丢弃重建；db_lock_held() 能正确区分持锁/未持锁。
-"""
 import contextlib
 
 from src.kernel import db_registry as R
@@ -61,7 +53,6 @@ def _stub_new_conn(monkeypatch, ledger, tag="read"):
 
 
 def test_single_db_topology_falls_back_to_locked(monkeypatch):
-    """后端不是 MySQL（含默认 sqlite 与仅配置文件口径）→ 回落锁路径。"""
     ledger = {"locked": 0, "new": 0}
     _stub_locked(monkeypatch, ledger)
     _stub_new_conn(monkeypatch, ledger)
@@ -75,7 +66,6 @@ def test_single_db_topology_falls_back_to_locked(monkeypatch):
 
 
 def test_lib_disabled_falls_back_to_locked(monkeypatch):
-    """显式关闭跨域能力（GRAPE_DOMAIN_LIB=0）→ 回落锁路径。"""
     ledger = {"locked": 0, "new": 0}
     _stub_locked(monkeypatch, ledger)
     _stub_new_conn(monkeypatch, ledger)
@@ -89,7 +79,6 @@ def test_lib_disabled_falls_back_to_locked(monkeypatch):
 
 
 def test_own_dsn_mismatch_with_primary_falls_back(monkeypatch):
-    """本域进程 DSN 指向的库名与 DEVOPS_DB_NAME 不一致 → 回落（不读错库）。"""
     ledger = {"locked": 0, "new": 0}
     _stub_locked(monkeypatch, ledger)
     _stub_new_conn(monkeypatch, ledger)
@@ -106,7 +95,6 @@ def test_own_dsn_mismatch_with_primary_falls_back(monkeypatch):
 
 
 def test_matching_dsn_uses_read_conn_and_reuses_it(monkeypatch):
-    """库名一致 → 用只读连接；第二次调用复用同一条（不重复建连）。"""
     ledger = {"locked": 0, "new": 0}
     _stub_locked(monkeypatch, ledger)
     _stub_new_conn(monkeypatch, ledger)
@@ -125,7 +113,6 @@ def test_matching_dsn_uses_read_conn_and_reuses_it(monkeypatch):
 
 
 def test_cross_domain_route_does_not_require_primary_match(monkeypatch):
-    """跨域读取（route=domain）按该域 DSN 建连，不受主库名一致性约束。"""
     ledger = {"locked": 0, "new": 0}
     _stub_locked(monkeypatch, ledger)
     _stub_new_conn(monkeypatch, ledger)
@@ -142,7 +129,6 @@ def test_cross_domain_route_does_not_require_primary_match(monkeypatch):
 
 
 def test_ping_failure_rebuilds_connection(monkeypatch):
-    """探活失败 → 丢弃旧连接并重建（不复用死连接）；时间戳不与域连接池共用。"""
     ledger = {"locked": 0, "new": 0}
     _stub_locked(monkeypatch, ledger)
     conns = []
@@ -173,7 +159,6 @@ def test_ping_failure_rebuilds_connection(monkeypatch):
 
 
 def test_db_lock_held_detects_ownership():
-    """db_lock_held() 在临界区内为真、区外为假（供读路径回落判定）。"""
     from src.kernel.session_manager import db_lock
 
     assert R.db_lock_held() is False

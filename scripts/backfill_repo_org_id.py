@@ -1,11 +1,3 @@
-"""一次性回填空 `managed_repos.org_id`：仅按 host_user_id → 托管人个人空间组织。
-
-规则（设计 §6.2）：
-- 只处理 org_id 为空的行；
-- host_user_id 非空且非 0 时，查 is_personal=1 且 owner_id=host_user_id 的个人组织；
-- host_user_id 为空/0 或查不到个人组织的行不猜、不写，输出清单交人工确认；
-- 默认 dry-run，显式 --apply 才更新（幂等：只更新仍为空的行）。
-"""
 from __future__ import annotations
 
 import argparse
@@ -15,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 
 def main() -> int:

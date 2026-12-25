@@ -1,15 +1,3 @@
-"""Issue #7025 — 反馈建单写 `issue_url` + 只读回填。
-
-缺陷：`POST /api/feedback` 的 INSERT 列集不含 `issue_url`，只有「反馈另开新单」的
-转换器会回写它；反馈本就挂在既有 Issue（agent 反馈常态）时 url 恒空，列表显示
-「有单号无链接」。本用例锁定：
-
-- 建单侧：上下文带 issue_number 且 repo_key 可解析 → 入库 url = repo_issue_url()；
-  repo_key 解析不出平台卡 → 空串（保持「未转换」哨兵语义，绝不写 NULL）；
-- 只读侧：历史行 `issue_url=''` 且 repo_key+issue_number 有值 → mine / list 现算
-  回填，库里保持空串（转换器 claim / release / mark_converted 的独占哨兵）；
-  已有非空 url 的行原样返回。
-"""
 import os
 import uuid
 from unittest import mock
@@ -60,7 +48,6 @@ def _cleanup(*fids):
 
 def _insert_legacy(user_id, username, repo_key, issue_number, issue_url="",
                    source="user", skill_scope="", feedback_kind=""):
-    """历史行：有单号、url 为空（模拟 806 行存量）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -112,7 +99,6 @@ class TestSubmitWritesIssueUrl:
         assert _db_issue_url(fid) == "https://gitcode.com/o/r/issues/123"
 
     def test_unresolvable_repo_key_stores_empty_not_null(self):
-        """平台卡缺失 → 空串（未转换哨兵），不写 NULL。"""
         ctx = _ctx("nosuchplatform:o/r", "9")
         with mock.patch.object(fb, "_collect_feedback_context", return_value=ctx):
             r = self._submit()
@@ -128,7 +114,6 @@ class TestSubmitWritesIssueUrl:
             return self._submit(feedback_kind=feedback_kind)
 
     def test_official_agent_feedback_keeps_url_empty(self):
-        """官方技能反馈不预填当前任务 Issue 链接（其链接由官方单回写）。"""
         ctx = _ctx("gitcode:o/r", "123")
         ctx["skill"] = {"skill_id": 1, "skill_name": "grape-cli", "skill_scope": "official"}
         tok = {"repo_key": "gitcode:o/r", "task_id": "", "event_seq": 1,
@@ -141,7 +126,6 @@ class TestSubmitWritesIssueUrl:
         assert _db_issue_url(fid) == ""
 
     def test_cli_kind_agent_feedback_keeps_url_empty(self):
-        """feedback_kind=cli 同属官方支路，不预填当前任务 Issue 链接。"""
         ctx = _ctx("gitcode:o/r", "123")
         ctx["skill"] = {"skill_id": 2, "skill_name": "sk", "skill_scope": "repo"}
         tok = {"repo_key": "gitcode:o/r", "task_id": "", "event_seq": 1,
@@ -185,7 +169,6 @@ class TestReadOnlyBackfill:
 
         assert self._mine_item(fid)["issue_url"] == want
         assert self._list_item(fid)["issue_url"] == want
-        # 只读路径不写库：占位哨兵必须仍是空串
         assert _db_issue_url(fid) == ""
 
     def test_existing_url_not_rewritten(self):
@@ -198,7 +181,6 @@ class TestReadOnlyBackfill:
         assert _db_issue_url(fid) == keep
 
     def test_official_rows_not_backfilled(self):
-        """官方支路不拿当前任务 Issue 回填（其链接来自官方单，非本仓 Issue）。"""
         fid = _insert_legacy(self.user["id"], self.user["username"], self.repo, "321",
                              source="agent", skill_scope="official")
         self.fids.append(fid)
@@ -207,7 +189,6 @@ class TestReadOnlyBackfill:
         assert _db_issue_url(fid) == ""
 
     def test_cli_kind_rows_not_backfilled(self):
-        """feedback_kind=cli 同属官方支路，同样不回填。"""
         fid = _insert_legacy(self.user["id"], self.user["username"], self.repo, "321",
                              source="agent", skill_scope="repo", feedback_kind="cli")
         self.fids.append(fid)

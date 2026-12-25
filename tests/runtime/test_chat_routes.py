@@ -1,9 +1,3 @@
-"""Chat Agent 路由测试（src/domains/runtime/routes/chat.py）。
-
-覆盖：会话 CRUD、send/send-stream 各路径（无引擎/direct/queue/任务会话）、
-反馈、chat 配置（GET/PUT、app_id 占用校验、技能解析）、内部辅助函数。
-通过 patch get_chat_config 确定性控制 backend/runtime_id；stream_agent / BotManager 用 mock。
-"""
 
 import asyncio
 
@@ -50,7 +44,6 @@ def _client():
         db.commit()
 
 def _local_engine_id():
-    """确保存在健康本机 opencode 引擎（credential_id=0），返回其 id。"""
     with db_lock:
         c = db.cursor()
         row = c.execute("SELECT id FROM agent_runtimes WHERE credential_id=0 AND lower(name)='opencode' AND healthy=1").fetchone()
@@ -62,7 +55,6 @@ def _local_engine_id():
         return c.lastrowid
 
 def _remote_engine_id():
-    """创建远端引擎（credential_id>0），返回其 id。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'chat_cred%'")
@@ -84,7 +76,6 @@ def _new_conv(client):
     return r.json()["conversation_id"]
 
 def _sse_done_text(body):
-    """从 SSE body 提取 done 事件的 text。"""
     for line in body.splitlines():
         if line.startswith("data: "):
             evt = json.loads(line[len("data: "):])
@@ -115,8 +106,6 @@ class TestConversations:
         def _other():
             return {"id": 99002, "username": "other"}
 
-        # 删除路由鉴权走 require_no_session_token → get_current_user_or_api_key，
-        # 仅覆盖 get_current_user 不生效（fixture 的 owner 覆盖残留会放行 → 200）
         app.dependency_overrides[get_current_user] = _other
         app.dependency_overrides[get_current_user_or_api_key] = _other
         try:
@@ -148,10 +137,9 @@ class TestConversations:
                 (conv_id,)).fetchone()
             msg_count = c.execute(
                 "SELECT COUNT(*) FROM chat_messages WHERE conversation_id=?", (conv_id,)).fetchone()[0]
-        # 软删留痕：操作人/时刻/会话仍在，消息保留可恢复
-        assert row[0]  # deleted_at set
+        assert row[0]
         assert str(row[1]) == str(UID)
-        assert row[2] == "deleted"  # 任务会话释放业务键槽位
+        assert row[2] == "deleted"
         assert msg_count == 1
 
         listed = [cv["id"] for cv in _client.get("/api/chat/conversations").json()["conversations"]]
@@ -207,7 +195,6 @@ class TestConversations:
 
         assert _client.delete(f"/api/chat/conversations/{conv_id}").status_code == 200
 
-        # 软删后 IM 接入指针解绑，按旧指针查不到已删会话
         assert get_conversation_by_im(chat_id, UID) is None
         with db_lock:
             row = db.cursor().execute(
@@ -231,7 +218,6 @@ class TestConversations:
 
         assert _client.delete(f"/api/chat/conversations/{conv_id}").status_code == 200
 
-        # 任务管线按 issue.conversation_id 追加结果；引用未清理就会继续写入已删会话
         with db_lock:
             c = db.cursor()
             row = c.execute(
@@ -295,7 +281,6 @@ class TestSend:
         assert r.status_code == 404
 
     def test_deleted_conv_write_paths_404(self, _client):
-        """Issue #7374：已软删会话不接受任何读写，统一 404（不让已删会话被继续写入）。"""
         cid = _new_conv(_client)
         with db_lock:
             db.cursor().execute("INSERT INTO chat_messages (conversation_id, role, content) VALUES (?,?,?)",
@@ -309,7 +294,6 @@ class TestSend:
         assert _client.post("/api/chat/submit", json={"message": "hi", "conversation_id": cid}).status_code == 404
         assert _client.post("/api/chat/send/async", json={"message": "hi", "conversation_id": cid}).status_code == 404
 
-        # 已删会话不再新增消息
         with db_lock:
             n = db.cursor().execute(
                 "SELECT COUNT(*) FROM chat_messages WHERE conversation_id=?", (cid,)).fetchone()[0]
@@ -377,19 +361,14 @@ class TestSendStream:
         assert "联通成功" in _sse_done_text(r.text)
 
     def test_stream_worker_persists_reply_and_new_session_even_if_disconnected(self, _client):
-        """看护：即使 SSE 流被客户端提前掐断（event_stream 生成器被取消），agent_worker 的
-        finally 仍会把回复落库 + 新 session 回写 conv（根治会话失效后新 session 永驻问题，
-        见 chat-prompt-history-injection-design.md §5.3 / d8f0592b）。"""
         rid = _local_engine_id()
         cid = _new_conv(_client)
-        # 预置一个"过期" session，模拟陈旧 conv（应被新 session 覆盖）
         with db_lock:
             c = db.cursor()
             c.execute("UPDATE chat_conversations SET runtime_session_id='ses_stale_old' WHERE id=?", (cid,))
             db.commit()
 
         def _fake_with_new_session(prompt, cwd, session_id="", **kw):
-            # 模拟 session 失效→retry→成功，产出新 session
             yield ("done", {"exit_code": 1, "text": "", "oc_session_id": session_id or ""})
             yield ("text", "重试后的回复内容")
             yield ("done", {"exit_code": 0, "text": "重试后的回复内容", "oc_session_id": "ses_brand_new"})
@@ -397,13 +376,11 @@ class TestSendStream:
         with patch("src.domains.runtime.routes.chat._get_chat_config",
                           return_value={"backend": "opencode", "runtime_id": rid}), \
              patch("src.domains.runtime.engine.executor.stream_chat_agent", side_effect=_fake_with_new_session):
-            # 客户端在读 SSE 流前就 abort：仅发出请求即关闭连接（testclient 用 stream=True 断开前读第一段）
             with _client.stream("POST", "/api/chat/send/stream", json={"message": "hi", "conversation_id": cid}) as resp:
                 assert resp.status_code == 200
-                for _ in resp.iter_lines():  # 只消费开头几行后中断
+                for _ in resp.iter_lines():
                     break
 
-        # agent_worker.finally 已在此前完成（async 后台线程）；等待其落库完成
         import time as _t
         for _ in range(50):
             with db_lock:
@@ -416,7 +393,6 @@ class TestSendStream:
             if row and row[0] == "ses_brand_new" and n_agent >= 1:
                 break
             _t.sleep(0.1)
-        # 断言：过期 session 被替换、回复已落库（即使流被掐断）
         with db_lock:
             row = db.cursor().execute(
                 "SELECT runtime_session_id FROM chat_conversations WHERE id=?", (cid,)).fetchone()
@@ -452,11 +428,6 @@ class TestConfig:
         assert "backend" in data and "_backends" in data and "_skills" in data and "im" in data
 
     def test_get_config_filters_user_scope_engines(self, _client):
-        """Issue #37：get_chat_config 个人引擎必须只显示当前用户 + active。
-
-        构造 4 条 scope=user 凭据：当前用户 active / 当前用户 revoked / 他人 active / 他人 revoked，
-        以及全局 active 凭据（不应出现在 _backends 的 user scope 列表中）。
-        """
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'chat_cred%'")
@@ -479,14 +450,12 @@ class TestConfig:
         assert r.status_code == 200
         user_backends = [b for b in r.json()["_backends"] if b.get("scope") == "user"]
         names = [b.get("name") for b in user_backends]
-        # 只应出现：当前用户 + active 的那条
         assert any("chat_cred_u_act" in n for n in names), f"缺少当前用户 active 引擎: {names}"
         assert not any("chat_cred_u_rev" in n for n in names), f"当前用户 revoked 不应出现: {names}"
         assert not any("chat_cred_o_act" in n for n in names), f"他人 active 不应出现: {names}"
         assert not any("chat_cred_o_rev" in n for n in names), f"他人 revoked 不应出现: {names}"
 
     def test_put_config_vod_conflict(self, _client):
-        """A2 收尾：独占校验查 active 安装行——repo 轨已占用的 app_id 不能绑 Chat。"""
         try:
             assert _seed_inst("cli_conflict", scope="repo", repo_key="gitcode:org/rv", uid="")
             r = _client.put("/api/chat/config", json={"im": {"feishu": {"app_id": "cli_conflict", "app_secret": "s"}}})
@@ -519,7 +488,6 @@ class TestConfig:
         assert row and row[0] == sid
 
     def test_put_config_clear_im(self, _client):
-        """Issue #431：body 无 im 键的普通保存不再清空 IM 字段（原断言的是缺陷行为，已修正）。"""
         app_id = "cli_keep_%s" % uuid.uuid4().hex[:6]
         try:
             assert _seed_inst(app_id, secret="sec")
@@ -531,7 +499,6 @@ class TestConfig:
             _clean_inst(app_id)
 
     def test_put_config_unbind_cleans_im(self, _client):
-        """Issue #294：解绑（app_id 置空）→ 安装置 revoked + 删渠道会话 + 映射对账。"""
         app_id = "cli_unbind_%s" % uuid.uuid4().hex[:6]
         try:
             assert _seed_inst(app_id, secret="sec")
@@ -563,7 +530,6 @@ class TestConfig:
             _clean_inst(app_id)
 
     def test_put_config_unbind_then_rebind(self, _client):
-        """Issue #294：绑定 → 解绑 → 再绑定（同一凭证）循环无残留。"""
         app_id = "cli_cycle_%s" % uuid.uuid4().hex[:6]
         try:
             r = _client.put("/api/chat/config", json={"im": {"feishu": {"app_id": app_id, "app_secret": "sec"}}})
@@ -588,18 +554,15 @@ class TestHelpers:
 
     def test_resolve_token_returns_user_token(self):
         from src.domains.runtime.routes.chat import _resolve_gitcode_token
-        # Issue #344: no conv cache, user_token non-empty → return directly
         assert _resolve_gitcode_token("new_tok") == "new_tok"
 
     def test_resolve_token_fallback_repo_token(self):
-        # user_token empty + repo_key → 走 token_service 策略链（R18.6.14 起）
         from types import SimpleNamespace
 
         from src.domains.runtime.routes.chat import _resolve_gitcode_token
         with patch("src.kernel.token_service.resolve_repo_token",
                    return_value=SimpleNamespace(token="repo_tok")):
             assert _resolve_gitcode_token("", "owner/repo") == "repo_tok"
-        # 策略链拿不到 token → 标记过期并返回空串，不抛异常
         with patch("src.kernel.token_service.resolve_repo_token",
                    return_value=SimpleNamespace(token="")), \
              patch("src.kernel.token_service.detect_and_mark_repo_token_expired", return_value="NO_TOKEN_AVAILABLE"):
@@ -610,7 +573,6 @@ class TestHelpers:
         asyncio.run(_push_reply_to_feishu({"id": "c1", "im_channel_id": ""}, {"id": 1, "username": "u"}, "text"))
 
     def test_push_to_feishu_with_channel(self):
-        """web→飞书推送：旧 IM 下线 M2 后改为读 grape_t_channel_installation + FeishuAsync 直发。"""
         from src.domains.runtime.routes import chat as chat_mod
         from src.domains.runtime.routes.chat import _push_reply_to_feishu
         from src.domains.runtime.im.engine_wiring import revoke_installation, sync_installation
@@ -618,7 +580,7 @@ class TestHelpers:
         try:
             run_startup_migration(default_db_path())
         except Exception:
-            pass  # 测试库可能缺 legacy 表（回填步骤会跳过），只要建出 grape_t_channel_installation 即可
+            pass
         app_id = "cli_push_%s" % uuid.uuid4().hex[:6]
         assert sync_installation("user", owner_user_id="1", app_id=app_id, app_secret="s")
         try:
@@ -657,15 +619,8 @@ def _clean_inst(*app_ids):
     finally:
         conn.close()
 
-"""Chat Agent 路由测试（src/domains/runtime/routes/chat.py）。
-
-覆盖：会话 CRUD、send/send-stream 各路径（无引擎/direct/queue/任务会话）、
-反馈、chat 配置（GET/PUT、app_id 占用校验、技能解析）、内部辅助函数。
-通过 patch get_chat_config 确定性控制 backend/runtime_id；stream_agent / BotManager 用 mock。
-"""
 
 class TestLocalDirectExecutionBoundary:
-    """报告链 #1：集群模式不得从控制面 Pod 直接执行本机 chat 引擎。"""
 
     @staticmethod
     def _cluster(monkeypatch):
@@ -673,7 +628,6 @@ class TestLocalDirectExecutionBoundary:
         monkeypatch.delenv("GRAPE_DISABLE_LOCAL_ENGINE", raising=False)
 
     def test_send_rejects_local_direct_in_prod_env(self, _client, monkeypatch):
-        """现网只有 GRAPE_ENV=prod / GRAPE_PROVIDER_MODE=remote，也必须拒绝本机直连。"""
         monkeypatch.delenv("GRAPE_MODE", raising=False)
         monkeypatch.delenv("GRAPE_DISABLE_LOCAL_ENGINE", raising=False)
         monkeypatch.setenv("GRAPE_ENV", "prod")
@@ -702,7 +656,6 @@ class TestLocalDirectExecutionBoundary:
         m_stream.assert_not_called()
 
     def test_guard_fails_closed_when_credential_lookup_raises(self, monkeypatch):
-        """凭据反查异常不可判定时必须 fail-closed（不能放行本机直连）。"""
         self._cluster(monkeypatch)
         from src.domains.runtime.routes import chat as chat_mod
         import src.domains.runtime.engine.service as svc

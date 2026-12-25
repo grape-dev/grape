@@ -1,14 +1,3 @@
-"""D102-O 续：引导页必须是全屏独立壳——任何入口都不得嵌在工作区壳内渲染。
-
-实弹现象（2026-11-08 用户报告）：首次登录（_no_vcs_binding 经 loadRepos 入口）
-与语言切换重渲染（_rerenderReposView 入口）进引导页时，引导页嵌在工作区壳内
-（顶栏+侧栏可见）——因为只有 goToRepos 三个入口做了壳隐藏（sidebar/tb display:none
-+ mainView fixed inset:0），_renderOnboardingShell 本身不做。
-
-修复口径：壳隐藏收口到 _renderOnboardingShell 函数体内——幂等（goToRepos 入口
-先隐藏一次无害），四个入口行为归一。本测试用沙箱真执行 shell 函数，断言其对
-sidebar/tb/mainView 的壳操作（行为断言，非源码字符串断言——d102e 教训）。
-"""
 import json
 import subprocess
 from pathlib import Path
@@ -82,7 +71,6 @@ def _run_shell() -> dict:
 
 
 def test_guide_shell_hides_workspace_chrome():
-    """引导壳渲染必须自带壳隐藏：sidebar/tb 隐藏 + mainView 全屏（四入口归一）。"""
     out = _run_shell()
     assert out["sidebarHidden"], (
         "引导壳未隐藏 sidebar——loadRepos/_rerenderReposView 入口会把引导页嵌在工作区壳内"

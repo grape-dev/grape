@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""hermes ACP state.db 一次性清理脚本（Issue #3773）。
-
-流程：integrity_check → 备份 → 按保留窗口裁剪旧 session/message → VACUUM →
-再次 integrity_check。清理后仍超阈值时归档重建（默认开启），失败自动回滚备份。
-支持 dry-run 与重复执行；结果以 JSON 行输出，退出码 0=全部成功/跳过，1=存在失败。
-
-示例：
-    python3 scripts/ops/hermes_acp_state_db_cleanup.py --dry-run
-    python3 scripts/ops/hermes_acp_state_db_cleanup.py --db-path ~/.hermes/state.db
-    python3 scripts/ops/hermes_acp_state_db_cleanup.py --all --retention-days 7
-    # 归档重建会删线上 state.db：须先停 worker 并显式确认
-    python3 scripts/ops/hermes_acp_state_db_cleanup.py --yes-worker-stopped
-"""
 from __future__ import annotations
 
 import argparse
@@ -24,7 +11,7 @@ _REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__fil
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from src.domains.runtime.engine import state_db_maintenance as m  # noqa: E402
+from src.domains.runtime.engine import state_db_maintenance as m
 
 
 def _default_roots(args) -> list[str]:
@@ -72,7 +59,6 @@ def _process_one(path: str, args) -> dict:
     if args.dry_run or cleanup.result != "ok":
         return payload
     if m.db_size_bytes(path) > max_bytes and args.archive:
-        # 归档会删除线上正在使用的 state.db；未显式确认 worker 已停止时拒绝。
         if not getattr(args, "yes_worker_stopped", False):
             payload["archive"] = {
                 "result": "skipped", "reason": "worker_running_unconfirmed",
@@ -120,7 +106,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     for path in targets:
         try:
             payload = _process_one(path, args)
-        except Exception as exc:  # noqa: BLE001 - 单库失败不阻断其余库
+        except Exception as exc:
             payload = {"db_path": path, "result": "failed", "error": str(exc)[:300]}
         if payload.get("result") == "failed":
             failed += 1

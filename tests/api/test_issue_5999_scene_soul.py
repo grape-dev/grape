@@ -1,12 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5999：场景节点 Soul —— 保存校验与展示口径。
-
-覆盖：
-- SceneNodeInput 放行 soul / soul_name（nodes 原样落 nodes_json，不动表结构）；
-- 三个不变式：skill 或 soul 至少其一；soul ≤20000 字符；空白 soul 视为未配置；
-- soul-only 节点在 scene_targets 判定为 resolvable（不报红点）；
-- 场景技能解析仅取 skill，不把 soul 当技能。
-"""
 import os
 import sys
 
@@ -102,7 +93,5 @@ def test_scene_precheck_treats_soul_only_as_configured():
 
 
 def test_skill_pending_node_exempt_from_presence_check():
-    """Issue #1844 × #5999：复制剥离个人技能后的 skill_pending 待重选节点，
-    skill 为空是合法中间态——保存不得被 400 卡死。"""
     _validate([{"id": "coding", "tag": "coding", "skill": "",
                 "skill_pending": "theirs-user-skill"}])

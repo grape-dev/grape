@@ -1,11 +1,3 @@
-"""Issue #1660：Agent 任务 env 注入中 REPO_OWNER/REPO_NAME 必须由 REPO_FULL_NAME 派生。
-
-覆盖多路径一致性：
-- derive_repo_identity 单一派生入口（REPO_FULL_NAME 权威、缺失回退 repo_key 并告警）；
-- build_task_env（事件重派）；
-- direct 执行分支（_execute_agent_inner 不再用触发人账号充当 REPO_OWNER）；
-- chat/IM/VOD 共用 chat_repo_env（真实仓库注入，伪仓库不注入）。
-"""
 import os
 import sys
 
@@ -13,12 +5,11 @@ SRC = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, SRC)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(SRC, "data", "test_sessions.db"))
 
-from src.kernel.repo_key import derive_repo_identity  # noqa: E402
+from src.kernel.repo_key import derive_repo_identity
 
 
 class TestDeriveRepoIdentity:
     def test_repository_is_authoritative_over_trigger_account(self):
-        """反馈 2874 场景：REPO_FULL_NAME=acme-org/demo-portal，触发人≠owner → 取 REPO_FULL_NAME。"""
         full, owner, name = derive_repo_identity("acme-org/demo-portal", "gitcode:alice/demo-portal")
         assert (full, owner, name) == ("acme-org/demo-portal", "acme-org", "demo-portal")
 
@@ -50,7 +41,6 @@ class TestBuildTaskEnvDerivesFromFullName:
         assert env["REPO_FULL_NAME"] == "acme-org/demo-portal"
         assert env["REPO_OWNER"] == "acme-org"
         assert env["REPO_NAME"] == "demo-portal"
-        # ACCOUNT 语义仍是触发人，不得污染 REPO_OWNER
         assert env["ACCOUNT"] == "alice"
         assert env["REPO_OWNER"] != env["ACCOUNT"]
 

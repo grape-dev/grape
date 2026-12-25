@@ -1,11 +1,3 @@
-"""Admin 沙箱 Provider 管理：Provider 列表 / 创建 / 更新 / observe / 删除。
-
-Provider 是通用能力（global / personal / repo scope 共用同一张表与 CRUD），
-不是「global worker」专属；模块名与函数名只描述 Provider 管理本身。
-拆分自 global_workers_routes.py（A8）。只允许 ``src/domains/mgmt/admin/routes.py``
-通过 facade（``global_workers_routes.router``）挂载，不自带 prefix。
-HTTP 路径 / operationId / 响应字段保持不变（/admin/global-workers 是外部契约）。
-"""
 from __future__ import annotations
 
 import json
@@ -31,11 +23,6 @@ router = APIRouter()
 
 
 def _validated_provider_endpoint(endpoint: str) -> str:
-    """Fail-closed 结构校验：只接受 http/https 合法 URL（无 userinfo/坏端口）。
-
-    Provider 端点默认放宽（与全局端点策略一致）：内网/公网主机与 http 均可直接使用
-    （存量内网部署无需额外开关）。见 ``src/kernel/endpoint_guard.py``。
-    """
     try:
         return validate_provider_endpoint_url(endpoint)
     except EndpointGuardError as exc:
@@ -46,7 +33,7 @@ def _validated_provider_endpoint(endpoint: str) -> str:
 class ProviderUpdateBody(BaseModel):
     name: str | None = None
     endpoint: str | None = None
-    api_key: str | None = None           # None=保留；""=清除；非空=覆盖
+    api_key: str | None = None
     extra_config: dict | None = None
     max_sandboxes: int | None = None
     template_governance: str | None = None
@@ -55,12 +42,6 @@ class ProviderUpdateBody(BaseModel):
 
 def _audit_sandbox_kill(admin: dict, provider_id: str, sandbox_id: str, *,
                         result: dict | None = None, error: str = "") -> None:
-    """杀箱审计：actor / 对象（provider+sandbox）/ 结果（status+job_id/错误）。
-
-    成功 action=``admin_sandbox_kill_enqueued``（kill 是 Worker 作业，入队即业务成功），
-    失败 action=``admin_sandbox_kill_failed``；失败错误脱敏后入 detail。
-    审计失败只告警，不回滚已执行/已入队的杀箱动作（与其它 admin 写操作同口径）。
-    """
     try:
         from src.domains.mgmt.auth.audit import log_audit
 
@@ -87,7 +68,7 @@ def _audit_sandbox_kill(admin: dict, provider_id: str, sandbox_id: str, *,
                                 if k in _res}
         log_audit(_event_type, operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""), detail=detail)
-    except Exception as exc:  # noqa: BLE001 - 审计失败不阻断杀箱
+    except Exception as exc:
         log.warning("admin sandbox kill audit failed: %s", exc)
 
 
@@ -96,17 +77,8 @@ def _audit_sandbox_kill(admin: dict, provider_id: str, sandbox_id: str, *,
              summary="Kill a sandbox on a global provider via a worker job")
 def admin_global_sandbox_kill(provider_id: str, sandbox_id: str,
                               admin: dict = Depends(require_admin)):
-    """Admin kill: enqueue a worker-pull kill job.
-
-    The control plane never calls the sandbox API; the Worker bound to the
-    provider executes and reports back. This avoids relying on admin JWT auth
-    inside the runtime/worker process.
-    """
     from src.domains.mgmt.admin.global_workers_support import _require_global_provider
     _require_global_provider(provider_id, admin=admin)
-    # R2: kill 也是 Worker pull 作业——没有在线 Worker 时必须在入队前 fail-fast，
-    # 否则会留下一行 queued job 并让请求空等 WORKER_KILL_TIMEOUT_SEC（120s）才 503。
-    # 只读现有执行器快照（与 Probe 预检同源）；读路径失败按 unknown 放行，由 claim 兜底。
     from src.domains.mgmt.admin.executor_precheck import (
         EXECUTOR_CAPABILITY_MISMATCH,
         EXECUTOR_NONE,
@@ -122,9 +94,6 @@ def admin_global_sandbox_kill(provider_id: str, sandbox_id: str,
             "message": "no online worker can execute kill for this provider",
             "executor_state": _exec_state,
             "executor_count": int(_snap.get("executor_count") or 0)})
-    # [收敛 2026-12-22] 箱不存在 → 404 且不建 job（与 runtime 侧 DELETE kill 的
-    # "sandbox not found" 语义一致）。预检放在执行器之后：无执行器仍优先 409，
-    # 既有错误码顺序不变。只读 runtime 台账（经 contracts.sandbox_provider_contract），不跨域直查。
     from src.domains.contracts.sandbox_provider_contract import (
         cloud_sandbox_kill_target,
     )
@@ -135,8 +104,6 @@ def admin_global_sandbox_kill(provider_id: str, sandbox_id: str,
         raise HTTPException(status_code=404, detail={
             "code": 404, "error_code": "SANDBOX_NOT_FOUND",
             "message": "sandbox not found in runtime ledger"})
-    # 收敛是写终态：URL 里的 provider 必须与台账归属一致，否则杀 A 平台的箱会
-    # 把 B 平台同名 sandbox_id 的行写成 killed。空 provider_id 是历史行，放行。
     _ledger_pid = str(_target.get("provider_id") or "")
     if _ledger_pid and _ledger_pid != str(provider_id):
         _audit_sandbox_kill(admin, provider_id, sandbox_id,
@@ -150,8 +117,6 @@ def admin_global_sandbox_kill(provider_id: str, sandbox_id: str,
         created_by=(admin.get("username") or "admin"),
         timeout_sec=WORKER_KILL_TIMEOUT_SEC,
         payload={"sandbox_id": str(sandbox_id)},
-        # A4：管理台内部入口——请求内零等待，入队即 additive status=queued；
-        # kill 的完整等待窗口只留在 job 自身（WORKER_KILL_TIMEOUT_SEC）。
         pending_on_timeout=True, reply_wait_sec=0)
     if _r.get("pending"):
         _resp = {"sandbox_id": str(sandbox_id), "status": "queued",
@@ -173,10 +138,7 @@ def admin_global_sandbox_kill(provider_id: str, sandbox_id: str,
     _resp = {"sandbox_id": str(sandbox_id),
              "status": _status,
              "worker_job_id": _r.get("job_id"),
-             # 收敛字段始终存在，调用方不必为 non-killed 另写分支。
              "sandbox_state": "", "task_state": "", "already": False}
-    # [收敛 2026-12-22] 平台已杀 → 立即收敛台账/任务，不再等 orphan sweeper 兜底。
-    # 收敛异常只降级为 converge_error：kill 是主结果，不得把成功杀箱改成 5xx。
     if _status == "killed":
         from src.domains.contracts.sandbox_provider_contract import (
             converge_admin_sandbox_kill,
@@ -185,7 +147,7 @@ def admin_global_sandbox_kill(provider_id: str, sandbox_id: str,
             _conv = converge_admin_sandbox_kill(
                 str(sandbox_id), actor=str(admin.get("username") or ""),
                 reason="admin_killed")
-        except Exception as _ce:  # noqa: BLE001 - 平台箱已删，收敛失败只降级为字段
+        except Exception as _ce:
             log.warning(f"admin kill converge failed sandbox={sandbox_id}: {_ce}")
             _resp["converge_error"] = str(_ce)[:300]
         else:
@@ -197,11 +159,6 @@ def admin_global_sandbox_kill(provider_id: str, sandbox_id: str,
 
 
 def _inventory_provider_payloads(c, q: str) -> list:
-    """Provider 行 + Worker 绑定的读模型（一次 IN 取全，禁止逐 Provider 发 SQL）。
-
-    只拼装「事实」：不判断可见性、不读运行时表。返回顺序与
-    ``provider_inventory_rows`` 的排序一致，后续过滤保持相对顺序。
-    """
     rows = _provider_repo.provider_inventory_rows(c, q)
     _pids = [str(r[0]) for r in rows]
     _worker_map = _provider_repo.provider_worker_rows_bulk(c, _pids)
@@ -219,8 +176,6 @@ def _inventory_provider_payloads(c, q: str) -> list:
         from src.domains.mgmt.provider_validation import (
             display_status as _display_status,
         )
-        # 有效凭据：primary 映射优先，回退旧列（与 resolve_provider_credential_ids 同序；
-        # 两个事实本函数已一次取全，不再为此发第二条 SQL）。
         _primary_cred = 0
         for _w in workers:
             if (str(_w.get("role") or "") == "primary"
@@ -246,11 +201,6 @@ def _inventory_provider_payloads(c, q: str) -> list:
 
 
 def _inventory_credential_scopes(out) -> "tuple[dict, bool]":
-    """凭据 scope/owner 一条 IN（可见性前置与 LLM scope 共用同一份结果）。
-
-    返回 ``(scopes, ok)``；读失败 ``ok=False``，调用方据此把「读不出来」当 unknown，
-    不得误判成悬空或非全局。
-    """
     _all_cids = set()
     for p in out:
         _cid0 = int(p.get("primary_credential_id") or 0)
@@ -267,14 +217,13 @@ def _inventory_credential_scopes(out) -> "tuple[dict, bool]":
             credential_scope_owners,
         )
         _scopes = credential_scope_owners(sorted(_all_cids)) if _all_cids else {}
-    except Exception as _ref_e:  # noqa: BLE001 - 读失败按 unknown，不误判为悬空
+    except Exception as _ref_e:
         _scope_ok = False
         log.warning(f"admin global worker list credential refs unavailable: {_ref_e}")
     return _scopes, _scope_ok
 
 
 def _inventory_apply_credential_ref_state(out, scopes: dict, scope_ok: bool) -> None:
-    """凭据引用状态（ok / missing / none / unknown）：悬空判定只来自读到的 scope。"""
     for p in out:
         _cid0 = int(p.get("primary_credential_id") or 0)
         if _cid0 <= 0:
@@ -284,16 +233,10 @@ def _inventory_apply_credential_ref_state(out, scopes: dict, scope_ok: bool) -> 
         elif scope_ok:
             p["credential_ref_state"] = "missing"
         else:
-            p["credential_ref_state"] = ""   # 读失败 → unknown（不把未知当悬空）
+            p["credential_ref_state"] = ""
 
 
 def _inventory_filter_visible(out, scopes: dict, scope_ok: bool) -> list:
-    """按凭据 scope 的 admin_visible 策略收窄 Provider（可见性过滤前置）。
-
-    悬空 Provider 必须留在「待修复」桶：否则悬空 runtime_credential_id 永远没有
-    清理入口（评审既有不变量，过滤前置不得改变它）；读失败沿用旧口径逐条判定
-    （同一 helper，不复制策略）。
-    """
     from src.domains.mgmt.template_policy import policy_for_scope as _policy_for_scope
     _visible = []
     for p in out:
@@ -307,10 +250,9 @@ def _inventory_filter_visible(out, scopes: dict, scope_ok: bool) -> list:
         _ids.extend(int(_w.get("credential_id") or 0) for _w in (p.get("workers") or []))
         _ids = [_x for _x in _ids if _x > 0]
         if not _ids:
-            _visible.append(p)   # admin 直建、尚未接入 Worker 的全局 Provider
+            _visible.append(p)
             continue
         if not scope_ok:
-            # 读失败：沿用旧口径逐条判定（同一 helper，不复制策略）。
             if _provider_visible_in_admin(
                     _cid0, [_w.get("credential_id") for _w in (p.get("workers") or [])]):
                 _visible.append(p)
@@ -327,17 +269,10 @@ def _inventory_filter_visible(out, scopes: dict, scope_ok: bool) -> list:
 
 
 def _inventory_runtime_enrichment(out, pids) -> dict:
-    """凭据清单 / 在线引擎 / 容量快照各一次批量读，并把容量写回 Provider。
-
-    返回 ``{"cred_map", "online", "runtime_ok"}``；运行面读失败时 ``runtime_ok=False``
-    （调用方把不可判定的事实留在 unknown，不伪造在线/悬空）。
-    """
     _cred_map: dict = {}
     _online: dict = {}
     _runtime_ok = True
     if pids:
-        # 只有可见 Provider 存在时才做运行时 enrich：过滤前置的另一个含义是
-        # 「没有可见 Provider 时一条运行时表都不碰」。
         try:
             from src.domains.contracts.runtime_credentials_contract import (
                 list_runtime_credentials,
@@ -348,21 +283,19 @@ def _inventory_runtime_enrichment(out, pids) -> dict:
             from src.domains.contracts.sandbox_provider_contract import (
                 cloud_sandboxes_capacity_counts,
             )
-            # list_runtime_credentials 全列表一次（executor 预检复用同一份，不再二次读）。
             _cred_map = {int(x.get("id") or 0): x
                          for x in (list_runtime_credentials() or [])}
             _online = count_online_engines_by_credential() or {}
             _capacity = cloud_sandboxes_capacity_counts(pids) or {}
             for p in out:
                 p["active_sandboxes"] = int(_capacity.get(p["provider_id"], 0) or 0)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _runtime_ok = False
             log.warning(f"admin global worker list runtime enrich skipped: {exc}")
     return {"cred_map": _cred_map, "online": _online, "runtime_ok": _runtime_ok}
 
 
 def _inventory_apply_live_credential_state(out, cred_map: dict, runtime_ok: bool) -> None:
-    """运行时凭据清单可用时，用真实存在性覆盖 scope 读到的引用状态。"""
     if not runtime_ok:
         return
     for p in out:
@@ -372,7 +305,6 @@ def _inventory_apply_live_credential_state(out, cred_map: dict, runtime_ok: bool
 
 
 def _inventory_template_engine_rows(pids) -> dict:
-    """模板引擎一次 IN：DevBox 引擎藏在模板里 + LLM 判定都需要同一份事实。"""
     _tpl_rows: dict = {}
     if not pids:
         return _tpl_rows
@@ -386,17 +318,13 @@ def _inventory_template_engine_rows(pids) -> dict:
             for _tpid, _eng_raw, _ps in (_tc.fetchall() or []):
                 _tpl_rows.setdefault(str(_tpid), []).append(
                     (_eng_raw, str(_ps or "")))
-    except Exception as _ee:  # noqa: BLE001
+    except Exception as _ee:
         log.debug(f"admin template engine rows skipped: {_ee}")
     return _tpl_rows
 
 
 def _inventory_apply_devbox_engine_fallback(out, cred_map: dict, online: dict,
                                             tpl_rows: dict) -> None:
-    """DevBox 引擎回退：Worker 主机没有 agent_runtimes 行，用已 probe ok 的模板引擎补在线数。
-
-    CubeSandbox 等平台必须走真实心跳（不许拿模板引擎伪造可用执行器）。
-    """
     try:
         from datetime import datetime as _dt
         from datetime import timedelta as _td
@@ -419,12 +347,11 @@ def _inventory_apply_devbox_engine_fallback(out, cred_map: dict, online: dict,
                     continue
                 if _peng:
                     online[_cid2] = len(_peng)
-    except Exception as _ee:  # noqa: BLE001
+    except Exception as _ee:
         log.debug(f"devbox engine fallback skipped: {_ee}")
 
 
 def _inventory_apply_display_names(out, cred_map: dict) -> None:
-    """Provider 展示名：取 primary Worker 的 credential name；没有则回落平台名。"""
     for p in out:
         _primary = next((w for w in p["workers"] if w.get("role") == "primary"),
                         p["workers"][0] if p["workers"] else None)
@@ -433,13 +360,11 @@ def _inventory_apply_display_names(out, cred_map: dict) -> None:
 
 
 def _inventory_flat_workers(out, cred_map: dict, online: dict) -> list:
-    """把 Provider 下的 Worker 摊平成响应里的 ``workers`` 行（含悬空标记）。"""
     _flat = []
     for p in out:
         for w in p["workers"]:
             cid = int(w["credential_id"])
             cr = cred_map.get(cid)
-            # P2-6：悬空映射（provider_workers 指向已删凭据）不得伪装成正常 Worker。
             if cr is None:
                 w.update({"name": "", "status": "missing", "device_name": "",
                           "last_seen_at": "", "online_engines": 0,
@@ -462,12 +387,6 @@ def _inventory_flat_workers(out, cred_map: dict, online: dict) -> list:
 
 
 def _inventory_apply_executor_fields(out, pids, cred_map: dict, runtime_ok: bool):
-    """执行器快照（一次批量预检）并写回 Provider 展示字段。
-
-    返回快照映射供后续 LLM 判定复用；预检不可用时退回空字段（展示降级），返回
-    ``None`` 表示「没有可用快照」，调用方跳过依赖它的状态派生。
-    """
-    # ── 派生状态（执行器 / LLM / 能力）：prefetch 已取全，不再逐 Provider 读 ──
     _meta = {p["provider_id"]: {"platform": p.get("platform") or "",
                                 "primary_credential_id": int(p.get("primary_credential_id") or 0)}
              for p in out}
@@ -484,7 +403,7 @@ def _inventory_apply_executor_fields(out, pids, cred_map: dict, runtime_ok: bool
             bindings=_bindings)
         for _p in out:
             _p.update(executor_public_fields(_exec_snaps.get(str(_p.get("provider_id") or ""))))
-    except Exception as _exec_err:  # noqa: BLE001 - 展示降级，不阻断列表
+    except Exception as _exec_err:
         log.warning(f"executor snapshot for provider list skipped: {_exec_err}")
         from src.domains.mgmt.admin.executor_precheck import (
             executor_public_fields as _epf,
@@ -496,14 +415,11 @@ def _inventory_apply_executor_fields(out, pids, cred_map: dict, runtime_ok: bool
 
 def _inventory_apply_status_fields(out, flat, pids, exec_snaps,
                                    scopes: dict, tpl_rows: dict) -> None:
-    """LLM / 校验状态派发（一次批量），同时写回 Provider 与其 Worker 行。"""
     if exec_snaps is None:
-        # 等价于旧实现的「执行器快照未就绪 → 状态派生整段跳过」：不写入任何字段。
         log.warning("worker/llm status for provider list skipped: executor snapshot unavailable")
         return
     try:
         from src.domains.mgmt.admin.executor_precheck import provider_status_fields
-        # LLM 判定输入与可见性判定共用同一份 scope（一次 IN），模板引擎复用 tpl_rows。
         _llm_inputs = {}
         for _p in out:
             _primary_cid = int(_p.get("primary_credential_id") or 0)
@@ -534,7 +450,7 @@ def _inventory_apply_status_fields(out, flat, pids, exec_snaps,
         try:
             from src.domains.mgmt.public import system_llm_configured_engine_types
             _sys_llm = system_llm_configured_engine_types()
-        except Exception as _sys_e:  # noqa: BLE001 - 读失败回退逐条判定（结果仍是 unknown）
+        except Exception as _sys_e:
             log.debug(f"system llm engine types unavailable: {_sys_e}")
         _status = provider_status_fields(pids, exec_snaps, llm_inputs=_llm_inputs,
                                         validations=_validations,
@@ -545,22 +461,12 @@ def _inventory_apply_status_fields(out, flat, pids, exec_snaps,
             _st = _status.get(str(_w.get("provider_id") or "")) or {}
             if _st:
                 _w.update(_st)
-    except Exception as _st_err:  # noqa: BLE001 - 展示降级：缺字段不阻断列表
+    except Exception as _st_err:
         log.warning(f"worker/llm status for provider list skipped: {_st_err}")
 
 
 def _inventory_apply_worker_states(flat, cred_map: dict,
                                    runtime_ok: bool) -> None:
-    """Worker 行四层状态按 Worker 维度派生（不继承 Provider 聚合结论）。
-
-    字段来源统一收敛在 ``executor_precheck.worker_row_status_fields``：
-      · worker_state / executor_state / worker_available = 本 Worker 的 credential
-        status + last_seen 心跳窗口 + 平台能力；
-      · effective_state / reason：离线或心跳过期 -> blocked_no_worker / NO_EXECUTOR，
-        在线 -> 凭据校验闸（pending / invalid），**不继承 blocked_no_llm**
-        （LLM 属 Provider/执行面维度，Provider 行由 provider_status_fields 负责）。
-    WebUI 主徽标只读 worker_state，语义仍是「该 Worker 在线/离线」。
-    """
     try:
         from datetime import datetime as _wdt
         from datetime import timezone as _wtz
@@ -572,7 +478,7 @@ def _inventory_apply_worker_states(flat, cred_map: dict,
             _w.update(worker_row_status_fields(
                 _cr_w, platform=str(_w.get("platform") or ""), runtime_ok=runtime_ok,
                 validation_status=str(_w.get("validation_status") or ""), now=_now))
-    except Exception as _wst_err:  # noqa: BLE001 - 展示降级：unknown，不阻断列表
+    except Exception as _wst_err:
         log.warning(f"worker row status derivation skipped: {_wst_err}")
         for _w in flat:
             _w.update({"worker_state": "unknown", "executor_state": "unknown",
@@ -581,10 +487,6 @@ def _inventory_apply_worker_states(flat, cred_map: dict,
 
 
 def _inventory_apply_capability_fields(out, flat) -> None:
-    """Worker 能力/版本与 Provider 聚合能力字段（一次 IN 查询，不逐条）。
-
-    读失败按 unknown 降级，不阻断列表；Provider 聚合复用 Worker 行结果。
-    """
     try:
         from src.domains.mgmt.admin.executor_precheck import (
             _empty_worker_capability_fields,
@@ -597,7 +499,7 @@ def _inventory_apply_capability_fields(out, flat) -> None:
                       or _empty_worker_capability_fields())
         for _p in out:
             _p.update(provider_capability_fields(_p.get("workers") or []))
-    except Exception as _cap_err:  # noqa: BLE001 - 展示降级：unknown，不阻断列表
+    except Exception as _cap_err:
         log.warning(f"worker capability fields for provider list skipped: {_cap_err}")
         for _w in flat:
             _w.update(_empty_worker_capability_fields())
@@ -614,35 +516,14 @@ def _inventory_apply_capability_fields(out, flat) -> None:
 @router.get("/global-workers", operation_id="admin_global_workers_list",
             summary="List global providers and worker credentials")
 def admin_list_sandbox_inventory(q: str = "", admin: dict = Depends(require_admin)):
-    """列出 Provider 与其绑定 Worker 的库存（HTTP /admin/global-workers 不变）。
-
-    Provider 是通用能力：global / personal / repo scope 共用本接口的读模型；
-    admin 管理面只展示「可管理」的 Provider（见 ``_provider_visible_in_admin``）。
-    模板页签 15s 轮询会反复打这个读模型，因此读路径按「一次查询一批事实」组织，
-    禁止逐 Provider 发 SQL（评审：SQL 条数必须收敛到常数级）：
-      1) Provider 行 + Worker 绑定各一条 IN；
-      2) 凭据 scope/owner 一条 IN（可见性前置与 LLM scope 共用同一份结果）；
-      3) 容量快照按 Provider 批量聚合（cloud_sandboxes/agent_runtimes）；
-      4) 模板引擎一次 IN；执行器/状态/能力证据各一次批量读。
-    可见性过滤**前置**在容量/凭据/状态派生之前：不可见 Provider 不再产生任何
-    运行时读，避免管理面把用户级 Provider 的开销也背在身上。
-
-    拆分后的实现按职责分段落（读模型 / 可见性 / 运行时 enrich / 派生状态），
-    各段顺序与原单体函数一致（同一事务、同一批查询）。
-    """
     from src.kernel.db_registry import cursor_for
     with cursor_for("mgmt") as c:
         _q = (q or "").strip()
-        # Provider 行与 Worker 绑定各一条 IN（唯一数据访问口，列/排序只写一次）。
         out = _inventory_provider_payloads(c, _q)
-    # ── 可见性过滤前置 ────────────────────────────────────────────────────
-    # 先按凭据 scope 的 admin_visible 策略收窄 Provider（凭据 scope/owner 一条 IN），
-    # 再算容量/凭据/状态：不可见 Provider 不再产生运行时读。
     _scopes, _scope_ok = _inventory_credential_scopes(out)
     _inventory_apply_credential_ref_state(out, _scopes, _scope_ok)
     out = _inventory_filter_visible(out, _scopes, _scope_ok)
     _pids = [p["provider_id"] for p in out]
-    # ── 批量 enrich：凭据清单 / 在线引擎 / 容量 / 模板引擎（各一次）──────────
     _enrich = _inventory_runtime_enrichment(out, _pids)
     _cred_map = _enrich["cred_map"]
     _online = _enrich["online"]
@@ -671,7 +552,6 @@ class ProviderCreateBody(BaseModel):
 @router.post("/sandbox-providers", operation_id="admin_sandbox_provider_create",
              summary="Create a sandbox provider without a worker")
 def admin_create_provider(body: ProviderCreateBody, admin: dict = Depends(require_admin)):
-    """Provider 与 Worker 解耦：只创建平台连接，不生成 credential/安装命令。"""
     from src.domains.contracts.sandbox_provider_contract import (
         get_cloud_registry,
         validate_sandbox_provider_extra_config,
@@ -720,13 +600,10 @@ def admin_create_provider(body: ProviderCreateBody, admin: dict = Depends(requir
         log_audit("admin_provider_created", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"provider_id": pid, "action": "create_provider_only"})
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning("admin provider create audit failed: %s", exc)
     validation_info: dict = {}
     if platform == "devbox":
-        # 新建 DevBox Provider 也从 pending 起步（Worker 校验前不得当 valid 派发）；
-        # 非 DevBox（Cube 等）不做强制校验，行为不变。pending + 立即幂等入队
-        # validate_cred，入队失败 log.error 并在响应体体现（不静默）。
         validation_info = queue_devbox_validation(
             pid, 0, created_by=str(admin.get("username") or ""))
     resp = {"provider_id": pid, "name": name, "platform": platform, "endpoint": endpoint,
@@ -745,9 +622,6 @@ def admin_create_provider(body: ProviderCreateBody, admin: dict = Depends(requir
             summary="Update a global sandbox provider")
 def admin_update_provider(provider_id: str, body: ProviderUpdateBody,
                           admin: dict = Depends(require_admin)):
-    """修改 Provider 连接/容量/治理；对该 Provider 下所有 Worker 生效。"""
-    # 管理面只管「平台可见的 global Provider」：用户级/隐藏 Provider 一律 404，
-    # 否则 admin 端点可改别人的 endpoint/api_key_enc（横向越权）。
     from src.domains.mgmt.admin.global_workers_support import _require_global_provider
     _require_global_provider(provider_id, admin=admin)
     from src.domains.contracts.sandbox_provider_contract import (
@@ -792,8 +666,6 @@ def admin_update_provider(provider_id: str, body: ProviderUpdateBody,
         max_sb = max(1, min(20, max_sb))
         governance = _validate_governance(
             body.template_governance if body.template_governance is not None else (row[5] or "legacy"))
-        # [旧 valid 失效] DevBox 接入配置实际变更 → 旧校验结论作废。Cube 等非
-        # DevBox 平台不做强制校验，状态机行为不变（只改名称/治理/上限不触发）。
         _conn_changed = (endpoint != str(row[1] or "")
                          or key_enc != str(row[2] or ""))
         _revalidate_needed = bool(str(platform or "").strip().lower() == "devbox"
@@ -810,10 +682,9 @@ def admin_update_provider(provider_id: str, body: ProviderUpdateBody,
                   user_id=str(admin.get("id") or ""),
                   detail={"provider_id": provider_id, "platform": platform,
                           "max_sandboxes": max_sb, "template_governance": governance})
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning("admin provider update audit failed: %s", exc)
     if _revalidate_needed:
-        # pending + 幂等入队 validate_cred（无 Worker 时保持 queued，不伪造 valid）。
         from src.domains.mgmt.public import requeue_provider_validation
         requeue_provider_validation(provider_id, _cred_id,
                                     created_by=str(admin.get("username") or ""))
@@ -839,7 +710,6 @@ def admin_provider_sandboxes(provider_id: str, page: int = 1, page_size: int = 2
              summary="Queue a Worker observe job for sandbox instances")
 def admin_global_provider_observe(provider_id: str, admin: dict = Depends(require_admin)):
     _support.facade()._require_global_provider(provider_id, admin=admin)
-    # [能力门禁 2026-12-18] observe 也要 Worker 去平台列沙箱：同一套 executor 预检。
     from src.domains.mgmt.admin.executor_precheck import probe_executor_gate
     probe_executor_gate(provider_id)
     from src.kernel.session_manager import db, db_lock
@@ -861,7 +731,7 @@ def admin_global_provider_observe(provider_id: str, admin: dict = Depends(requir
                   user_id=str(admin.get("id") or ""),
                   detail={"provider_id": provider_id, "action": "observe_enqueue",
                           "job_id": jid, "job_type": "observe"})
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning("admin provider observe audit failed: %s", exc)
     return {"job_id": jid, "provider_id": provider_id, "job_type": "observe"}
 
@@ -875,10 +745,6 @@ class ProviderDeleteBody(BaseModel):
                summary="Delete an empty sandbox provider")
 def admin_delete_provider(provider_id: str, body: ProviderDeleteBody = None,
                           admin: dict = Depends(require_admin)):
-    """删除 Provider：必须先吊销/移除所有 Worker；有活跃沙箱 409/confirm。
-
-    Provider 删除只允许在无 Worker 绑定时执行，模板与 engine binding 一并清理。
-    """
     from src.domains.mgmt.admin.global_workers_support import _require_global_provider
     _require_global_provider(provider_id, admin=admin)
     from src.domains.contracts.sandbox_provider_contract import (
@@ -898,7 +764,7 @@ def admin_delete_provider(provider_id: str, body: ProviderDeleteBody = None,
                               "workers": workers})
     try:
         active = int(cloud_sandboxes_capacity_count([provider_id]))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning(f"provider delete active-sandbox check unavailable: {exc}")
         active = 0
     if active and not bool(body and body.confirm):
@@ -917,6 +783,6 @@ def admin_delete_provider(provider_id: str, body: ProviderDeleteBody = None,
         log_audit("admin_provider_deleted", operator_id=admin.get("id"),
                   user_id=str(admin.get("id") or ""),
                   detail={"id": str(provider_id), "source": "provider", "action": "delete"})
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning("admin provider delete audit failed: %s", exc)
     return {"provider_id": provider_id, "deleted": True, "active_sandboxes": active}

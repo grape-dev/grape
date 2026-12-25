@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4413 S5：技能上传/更新 502 兜底——ERROR 日志 + 脱敏可诊断 body。
-
-验证点：
-  1. 存储 403（StorageError 携带 op/status/errorCode/requestId）→ HTTP 502；
-  2. body.detail 保留 status / errorCode / requestId / obs_error 白名单字段（可诊断）；
-  3. body 内不出现 AccessKey / SecretKey / Signature 原值（脱敏器生效）；
-  4. 非 StorageError（普通异常）→ 502 且 message 脱敏、无 obs_error（不伪造字段）；
-  5. 上传与 by-id update 两条兜底同口径。
-"""
 import io
 import os
 import zipfile
@@ -16,13 +6,13 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_skill_4413.db"))
 os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
 
-from src.api.main import app  # noqa: E402
-from src.api.db_setup import init_database  # noqa: E402
-from src.domains.runtime.storage import StorageError  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.main import app
+from src.api.db_setup import init_database
+from src.domains.runtime.storage import StorageError
+from src.kernel.session_manager import db, db_lock
 
 init_database()
 
@@ -42,7 +32,6 @@ def _zip_bytes(skill_name: str) -> bytes:
 
 
 class DeniedStorage:
-    """模拟 OBS 403：写失败抛带结构字段的 StorageError。"""
 
     def backend_name(self):
         return "obs"
@@ -62,7 +51,6 @@ class DeniedStorage:
 
 
 class PlainBrokenStorage:
-    """非 StorageError 的存储故障（应走通用脱敏分支，不伪造 obs_error）。"""
 
     def backend_name(self):
         return "obs"
@@ -90,7 +78,6 @@ def _auth_override():
 
 @pytest.fixture(autouse=True)
 def _patch_storage(monkeypatch):
-    """默认让技能域存储返回 403 后端；用例可覆盖。"""
     import src.domains.runtime.storage as storage_mod
 
     monkeypatch.setattr(storage_mod, "get_skill_storage", lambda: DeniedStorage())
@@ -137,11 +124,9 @@ class TestUpload502:
         assert r.status_code == 502, r.text[:300]
         payload = r.json()["detail"]
         _assert_diagnosable(payload, "put", "rid-4413-upload")
-        # 脱敏：凭据原值不得出现在响应体
         body_text = r.text
         assert SECRET_AK not in body_text and SECRET_SK not in body_text
         assert "Signature=FAKESIG4413" not in body_text
-        # ERROR 级日志（含 exc_info）可定位
         assert any(rec.levelno == 40 and "skill upload storage failed" in rec.getMessage()
                    for rec in caplog.records)
 
@@ -178,7 +163,6 @@ class TestByIdUpdate502:
                 db.commit()
 
 class _PreReadStorage:
-    """可编排预读三态的存储替身：save_bytes 记录调用，便于断言「覆盖前失败」。"""
 
     def __init__(self, kind: str, detail: dict | None = None):
         self.kind = kind
@@ -205,7 +189,6 @@ def _pre_read_denied_detail():
 
 
 class TestPreReadRollbackSafety:
-    """Issue #4413 review Required：预读 denied/upstream 不得折叠成 None 后继续覆盖。"""
 
     def test_upload_denied_pre_read_fails_before_overwrite(self, monkeypatch):
         import src.domains.runtime.storage as storage_mod
@@ -255,10 +238,10 @@ class TestPreReadRollbackSafety:
 
         sname = "obsprereadmissing"
         sid = _mk_skill_row(sname)
-        fake = _PreReadStorage("missing", None)  # missing 是唯一允许无旧值的档
+        fake = _PreReadStorage("missing", None)
         monkeypatch.setattr(storage_mod, "get_skill_storage", lambda: fake)
         monkeypatch.setattr(user_db, "upsert_skill_obs",
-                            lambda *a, **kw: sid + 100000)  # 冲突：返回不同 id
+                            lambda *a, **kw: sid + 100000)
         try:
             r = _client.post(f"/api/skills/by-id/{sid}/update",
                              data={"agent_type": "vod"},

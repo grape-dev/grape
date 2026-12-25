@@ -1,9 +1,3 @@
-"""A2 MR 评审整改回归：IM 安装变更审计（C3） + IM 只增表 TTL 清理（A7/F4）。
-
-审计断言不依赖真实 DB 落库：把 src.domains.mgmt.auth.audit.log_audit 替换成记录器，
-验证「启停 / 卡片配置 / 凭证保存解绑」这几条写路径确实产生审计事件，
-且 detail 里绝不出现 secret 明文。
-"""
 import os
 import sys
 import uuid
@@ -34,7 +28,6 @@ def client():
 
 @pytest.fixture()
 def audit_recorder(monkeypatch):
-    """捕获 log_audit 调用（事件类型 + detail），不落真实审计表。"""
     import src.domains.mgmt.auth.audit as audit
     calls = []
 
@@ -116,7 +109,6 @@ def test_chat_config_save_writes_audit(client, audit_recorder):
 
 
 def test_sweep_im_tables_purges_old_rows():
-    """A7/F4：三张 IM 只增表的过期行会被 sweeper 清掉，新行保留。"""
     from src.domains.runtime.engine import cleanup
     from src.kernel.session_manager import db, db_lock
 
@@ -124,11 +116,9 @@ def test_sweep_im_tables_purges_old_rows():
         c = db.cursor()
         for table in ("grape_t_channel_inbound_dedup", "grape_t_channel_inbound_message", "grape_t_channel_outbound_card"):
             try:
-                # 只清本用例自己的种子行（M4：不做无 WHERE 全表 DELETE）
                 c.execute(f"DELETE FROM {table} WHERE installation_id='i1'")
             except Exception:
                 pass
-        # dedup / inbound_message：旧行 + 新行
         try:
             c.execute("INSERT INTO grape_t_channel_inbound_dedup (installation_id, message_id, created_at)"
                       " VALUES ('i1','old',datetime('now','-48 hours'))")
@@ -163,7 +153,6 @@ def test_sweep_im_tables_purges_old_rows():
         db.commit()
 
 def test_wechat_qr_bind_writes_audit(audit_recorder):
-    """C-2：微信 ilink 扫码绑定写凭证也必须落审计（detail 不含 bot_token）。"""
     from src.domains.runtime.routes.chat import _persist_wechat_login
     ok = _persist_wechat_login({"id": UID}, {"bot_token": "tok_secret_abc",
                                              "ilink_bot_id": "wx_bot_" + uuid.uuid4().hex[:6],

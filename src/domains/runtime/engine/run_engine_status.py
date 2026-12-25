@@ -1,28 +1,3 @@
-"""Engine lifecycle state on the run record (Issue #4827).
-
-A run's ``run.json`` keeps ``status=running`` after its engine subprocess dies
-(OOM, kill, service restart). The record then has no pusher, so a controller
-that only polls ``run.status`` waits for a terminal state that never arrives
-while the stage artifacts may already be on disk.
-
-This module gives the run record an explicit engine lifecycle and derives from
-it the two questions a downstream controller actually asks:
-
-- ``can_chain``: the artifacts are on disk and valid, so chain the next stage;
-- ``needs_rerun``: the engine is gone and no usable artifacts exist, so rerun.
-
-``artifacts_landed`` is authoritative when the exit hook wrote it. When it is
-absent (SIGKILL / service restart give the engine no chance to write it), the
-flag is derived from the stage ``meta.json`` through ``read_stage_status`` /
-``chain_all_success``; with no run directory available the answer stays
-``unknown`` instead of being defaulted to ``False`` — a dead engine after
-``01_clean`` landed must not read as "rerun".
-
-The run/stage files (``run.json``, stage ``meta.json``) and the
-``GET /api/vod/runs/{id}`` route are produced by the task runtime (vod
-service), not by this repository. This module is the shared implementation the
-runtime wires in; see ``docs/issue-4827/integration.md``.
-"""
 from __future__ import annotations
 
 import logging
@@ -114,17 +89,6 @@ REASON_STATUS_UNKNOWN = "engine_status_unknown"
 _TRUE_TEXTS = ("1", "true", "yes", "on")
 _FALSE_TEXTS = ("0", "false", "no", "off")
 
-# 进程启动时间与记录启动时间的允许偏差：同一主机两次读时钟的正常抖动远小于此值；
-# 复用 pid 的新进程必然晚于记录时刻，用这一阈值把「pid 存在」误当「引擎存活」挡掉。
-# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
-#   1. 取值来源：既有常量（引擎存活判定 PID 时钟偏差阈值），非本批新增
-#   2. 上游约束：无——本服务自管；无 env 覆盖，改值须发版
-#   3. 影响面：进程启动时间与记录启动时间的允许偏差窗口；窗口内 pid 存在视为
-#      引擎存活，窗口外视为 pid 复用的新进程
-#   4. 回退路径：无 env 覆盖——模块导入期常量，改值须发版
-#   5. 定案证据：<undecided: 需要同一主机 PID 复用间隔与时钟抖动分布实测来收敛
-#      阈值（过小→正常抖动误判引擎失联触发误重派，
-#      过大→pid 复用新进程误判存活漏掉重派）>
 _PID_START_SKEW_SECONDS = 120.0
 
 
@@ -157,7 +121,6 @@ def _coerce_exit_code(value):
 
 
 def _coerce_optional_bool(value):
-    """Return True/False, or None when the flag is absent or unrecognised."""
     if value is None or value == "":
         return None
     if isinstance(value, bool):
@@ -186,13 +149,6 @@ def _parse_epoch(value):
 
 
 def _process_start_epoch(pid: int):
-    """Wall-clock start time of a live pid, read from /proc; None if unknown.
-
-    ``/proc/<pid>/stat`` field 22 is start ticks since boot; adding ``btime``
-    from ``/proc/stat`` gives an absolute time comparable to the recorded
-    engine start. Non-Linux hosts have no /proc, so the check degrades to the
-    kill(0) probe.
-    """
     try:
         clk = os.sysconf("SC_CLK_TCK")
     except (ValueError, OSError):
@@ -208,7 +164,6 @@ def _process_start_epoch(pid: int):
             return None
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as fh:
             data = fh.read()
-        # comm 字段可含空格/括号，最后一个 ')' 之后才是可切分的定长字段。
         tail = data[data.rfind(")") + 2:].split()
         start_ticks = int(tail[19])
         return btime + start_ticks / clk
@@ -217,14 +172,6 @@ def _process_start_epoch(pid: int):
 
 
 def pid_alive(pid, *, started_at=None) -> bool:
-    """Best-effort liveness for a recorded engine pid.
-
-    ``os.kill(pid, 0)`` probes without signalling; ``PermissionError`` means the
-    process exists but belongs to another user, so it is alive. ``ESRCH`` is the
-    only proof of death. When ``started_at`` is given, a process that started
-    clearly after the recorded engine start is a reused pid, not the engine, so
-    it reads dead instead of masking a dead engine across a restart.
-    """
     p = _coerce_pid(pid)
     if p is None:
         return False
@@ -248,12 +195,6 @@ def pid_alive(pid, *, started_at=None) -> bool:
 
 
 def build_engine_fields(record) -> dict:
-    """Project engine lifecycle fields from a run record with legacy defaults.
-
-    Records written before this field set existed expose ``unknown`` and empty
-    identifiers instead of raising, so old runs stay readable. ``artifacts_landed``
-    stays ``None`` when absent so derive can tell "not landed" from "not known".
-    """
     rec = _as_record(record)
     return {
         FIELD_ENGINE_STATUS: normalize_engine_status(rec.get(FIELD_ENGINE_STATUS)),
@@ -269,14 +210,6 @@ def build_engine_fields(record) -> dict:
 
 def resolve_artifacts_landed(record, *, run_dir=None, stage=None,
                              stages=None):
-    """Resolve whether this run's artifacts are on disk.
-
-    An explicit ``artifacts_landed`` wins (the exit hook is authoritative).
-    Otherwise the stage ``meta.json`` answers it: ``stage`` checks the single
-    current stage through ``read_stage_status``; ``stages`` checks the whole
-    chain through ``chain_all_success``. With no run directory the answer is
-    ``None`` (unknown), never a defaulted ``False``.
-    """
     explicit = _coerce_optional_bool(
         _as_record(record).get(FIELD_ARTIFACTS_LANDED))
     if explicit is not None:
@@ -305,15 +238,6 @@ def _verdict(can_chain: bool, needs_rerun: bool, reason: str) -> dict:
 
 def derive_engine_verdict(record, *, process_alive=None, run_dir=None,
                           stage=None, stages=None) -> dict:
-    """Derive ``can_chain`` / ``needs_rerun`` from the engine lifecycle.
-
-    ``process_alive`` lets the caller supply liveness for a still-``running``
-    record; ``None`` means liveness is unknown and the record stays "running"
-    rather than being declared lost. A dead engine whose artifacts are landed
-    keeps the run chainable — the issue's core case: ``status.json=failed``
-    after ``01_clean`` landed. When the artifacts cannot be judged, the verdict
-    stays unknown rather than guessing "rerun".
-    """
     fields = build_engine_fields(record)
     status = fields[FIELD_ENGINE_STATUS]
     artifacts = resolve_artifacts_landed(
@@ -342,7 +266,6 @@ def derive_engine_verdict(record, *, process_alive=None, run_dir=None,
 
 def expose_engine_state(record, *, process_alive=None, run_dir=None,
                         stage=None, stages=None) -> dict:
-    """Return engine fields plus derived verdict for the run detail response."""
     out = build_engine_fields(record)
     out[FIELD_ARTIFACTS_LANDED] = resolve_artifacts_landed(
         record, run_dir=run_dir, stage=stage, stages=stages)
@@ -372,14 +295,6 @@ def apply_engine_started(record, *, engine_task_id=None, engine_pid=None,
 def apply_engine_exit(record, *, status, exit_code=None, exit_at=None,
                       engine_pid=None, engine_task_id=None,
                       artifacts_landed=None) -> dict:
-    """Write a terminal engine status, preserving an already-landed artifact flag.
-
-    ``status`` must be ``failed`` or ``exited``: a live or unknown process is
-    not an exit, so callers cannot accidentally write ``running`` as terminal.
-    ``exit_at`` is only written when the caller observed the exit; a scan that
-    merely discovers the engine gone leaves it untouched rather than stamping
-    its own clock as the exit time.
-    """
     st = normalize_engine_status(status)
     if st not in ENGINE_TERMINAL_STATUSES:
         raise ValueError(
@@ -406,13 +321,6 @@ def apply_engine_exit(record, *, status, exit_code=None, exit_at=None,
 
 
 def _is_tracked_running(record, fields) -> bool:
-    """Whether the record is still engine-live and needs liveness judgement.
-
-    ``engine_status=running`` is the explicit case. A legacy record that only
-    has ``run.status=running`` (written before the engine fields existed) is
-    also tracked — its engine may be long gone — so a sweep backfills it
-    instead of leaving it stuck on a field that never existed.
-    """
     status = fields[FIELD_ENGINE_STATUS]
     if status == ENGINE_RUNNING:
         return True
@@ -432,13 +340,6 @@ def _liveness(record, fields, alive_check):
 
 
 def mark_engine_lost(record, *, artifacts_landed=None) -> dict:
-    """Idempotently turn a dead-but-``running`` record into ``engine_status=failed``.
-
-    A record that already reached a terminal engine status is returned
-    unchanged, so repeated sweeps do not clobber an observed exit code/time.
-    The lost record carries no ``exit_at``: no observable exit happened, and a
-    scan's own clock is not the engine's exit time.
-    """
     fields = build_engine_fields(record)
     if not _is_tracked_running(record, fields):
         return _as_record(record)
@@ -449,12 +350,6 @@ def mark_engine_lost(record, *, artifacts_landed=None) -> dict:
 
 def reconcile_record(record, *, alive_check=None, run_dir=None, stage=None,
                      stages=None) -> tuple[dict, bool]:
-    """Return ``(record, changed)``; mark a running record lost when its engine died.
-
-    ``alive_check(record)`` may return ``True`` (alive), ``False`` (dead) or
-    ``None`` (cannot decide). ``None`` leaves the record untouched so a runtime
-    without liveness data never marks a live run as lost.
-    """
     fields = build_engine_fields(record)
     if not _is_tracked_running(record, fields):
         return _as_record(record), False
@@ -519,16 +414,6 @@ class RunEngineRecordFile:
 
 def sweep_lost_runs(runs_root, *, alive_check=None, stages=None,
                     stage_of=None) -> dict:
-    """Sweep ``runs/<id>/run.json`` marking dead running engines, idempotently.
-
-    Only records that are engine-runnable (``engine_status=running``, or a
-    legacy ``run.status=running`` without engine fields) and have a positive
-    death verdict are rewritten; alive, terminal, or unknown-liveness records
-    are left untouched. Read, judge and write happen under one file lock, so a
-    concurrent start/exit is never overwritten by a stale snapshot. When
-    ``stages`` (or a per-record ``stage``) is available, the landed-artifact
-    flag is derived before the lost mark is written.
-    """
     counts = {"scanned_ok": True, "scanned": 0, "marked_lost": 0,
               "alive": 0, "skipped": 0, "failed": 0, "run_ids": []}
     root = str(runs_root or "").strip()
@@ -575,7 +460,7 @@ def sweep_lost_runs(runs_root, *, alive_check=None, stages=None,
                     path, mark_engine_lost(rec, artifacts_landed=artifacts))
             counts["marked_lost"] += 1
             counts["run_ids"].append(name)
-        except Exception as exc:  # noqa: BLE001 - one bad run must not stop the sweep
+        except Exception as exc:
             log.warning("run_engine_status: sweep failed run=%s: %s", name, exc)
             counts["failed"] += 1
     return counts

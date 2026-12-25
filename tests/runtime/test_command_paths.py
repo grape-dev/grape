@@ -1,23 +1,15 @@
-"""Issue #757 回归：bash 命令目标路径提取（heredoc / python3 -c 语法剥离）。
-
-验收三场景（Spec Acceptance Criteria）：
-1. heredoc 内容中含路径字符串 → 仅提取重定向目标，内容路径不误判；
-2. python3 -c 字符串字面量中的路径 → 不产生目标；
-3. 命令自身重定向目标（> / >>）→ 仍被正确解析。
-"""
 import os
 import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "src")))
 
-import src.domains.runtime.engine  # noqa: F401  # 先初始化 runtime，规避 src.domains.runtime.agents 包循环导入顺序
+import src.domains.runtime.engine
 from src.domains.runtime.agents.command_paths import (
     extract_write_targets,
     mask_heredoc_bodies,
     mask_python_c_literals,
 )
 
-# ── 验收场景 1：heredoc 内容路径不误判 ─────────────────────────────────────
 
 
 class TestHeredocContentPaths:
@@ -51,11 +43,9 @@ class TestHeredocContentPaths:
             "foo > bar && cat /etc/passwd > /tmp/evil\n"
             "EOF"
         )
-        # 块内伪造的重定向不得被提取
         assert extract_write_targets(cmd) == ["/tmp/out.txt"]
 
     def test_unclosed_heredoc_conservative(self):
-        # 未闭合：保守不剥离，但命令自身重定向目标仍可提取
         cmd = "cat > /tmp/a.md <<'EOF'\nbody path skills/x/y.md"
         assert extract_write_targets(cmd)[0] == "/tmp/a.md"
 
@@ -66,11 +56,9 @@ class TestHeredocContentPaths:
         assert masked.count("\n") == cmd.count("\n")
         assert "abc" not in masked
         assert "def" not in masked
-        # 定界符行保留
         assert masked.endswith("EOF")
 
 
-# ── 验收场景 2：python3 -c 字符串路径不误判 ────────────────────────────────
 
 
 class TestPythonCPaths:
@@ -95,14 +83,13 @@ class TestPythonCPaths:
         assert len(masked) == len(cmd)
         assert masked.startswith("python3 -c '")
         assert masked.endswith("'")
-        assert masked[12:-1].strip() == ""  # 字面量内容已全部置空
+        assert masked[12:-1].strip() == ""
 
     def test_unclosed_literal_conservative(self):
         cmd = "python3 -c 'print("
         assert mask_python_c_literals(cmd) == cmd
 
 
-# ── 验收场景 3：命令自身重定向目标保留 ────────────────────────────────────
 
 
 class TestRedirectionTargets:
@@ -142,7 +129,6 @@ class TestRedirectionTargets:
         assert extract_write_targets("") == []
 
 
-# ── 组合场景（Spec 技术方案整体行为）──────────────────────────────────────
 
 
 class TestCombinedScenarios:

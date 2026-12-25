@@ -1,9 +1,3 @@
-"""S94 用例（D69，先测后改）：observability 可见性候选集统一 + health 聚合动态化。
-
-1. 结构守卫：observability 族零 to_repo_key(·, "github") 双键字面量
-   （统一 repo_key_candidates——gitee 等卡平台仓此前被可见性过滤排除）；
-2. health 聚合：遍历全部已巡检平台（config-only 不再漏计）。
-"""
 import pathlib
 
 
@@ -25,7 +19,6 @@ def test_s94_health_aggregation_covers_all_platforms():
 
 
 def test_s94_health_results_includes_config_only():
-    """行为锁：配了全局 token 的 config-only 平台进 results（D19 语义保持）。"""
     from src.kernel.session_manager import db, db_lock
     from src.domains.runtime.vcs.platform_card import invalidate_platform_card_cache
     with db_lock:

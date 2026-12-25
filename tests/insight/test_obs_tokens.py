@@ -1,13 +1,12 @@
-"""Token 三级归因单测（引擎 / 任务 / 阶段事件）。"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.domains.insight.observability import tokens as T  # noqa: E402
+from src.domains.insight.observability import tokens as T
 
 UID = 7801
 REPO = "gitcode:org/tok-x"
@@ -49,35 +48,29 @@ def _mk(task_id, engine_id=1, issue_id="#1", stage="vod", minutes_ago=30, inp=10
 
 
 def test_total_math_and_engine_split():
-    """total = input+output+cache_read+cache_write（**不含 reasoning**）。"""
     _mk("t_tok_a", engine_id=1, inp=100, out=50, cache_r=10, cache_w=5, reason=7)
     _mk("t_tok_b", engine_id=2, inp=200, out=20, cache_r=0, cache_w=0, reason=999)
     d = T.engine_totals(global_scope=True, range_str="24h", now=NOW)
     assert d["rows"] == 2, d
-    # 165 = 100+50+10+5；220 = 200+20+0+0 → 合计 385；reasoning(7+999) 不进 total
     assert d["total"]["total"] == 385, d["total"]
     assert d["total"]["reasoning"] == 1006, d["total"]
     by_id = {e["engine_id"]: e for e in d["engines"]}
     assert by_id[1]["total"] == 165 and by_id[2]["total"] == 220, by_id
     assert by_id[1]["tasks"] == 1 and by_id[1]["engine_id"] == 1
-    # 引擎降序
     assert [e["engine_id"] for e in d["engines"]] == [2, 1], d["engines"]
 
 
 def test_cst_style_row_excluded_by_exact_window():
-    """CST 口径写入的行（naive 时间 = UTC+8h，落在"未来"）不得被算进窗口。"""
     from src.kernel.time_utils import normalize_event_time
     _mk("t_tok_ok", engine_id=1, minutes_ago=30)
-    # naive "现在" → 解释成 CST → UTC 视角是 now+8h（未来）
     naive = (datetime.now() ).strftime("%Y-%m-%d %H:%M:%S")
     _mk("t_tok_cst", engine_id=9, minutes_ago=0, ts=naive)
-    assert normalize_event_time(naive)  # 有解析
+    assert normalize_event_time(naive)
     d = T.engine_totals(global_scope=True, range_str="24h", now=NOW)
     assert {e["engine_id"] for e in d["engines"]} == {1}, d["engines"]
 
 
 def test_scope_empty_never_degrades():
-    """可见集合为空 → 空结果（不降级成全量）。"""
     _mk("t_tok_any", engine_id=1)
     d = T.engine_totals(user={"id": 424242, "org_id": 0, "org_role": "viewer"},
                         range_str="24h", now=NOW)
@@ -87,7 +80,6 @@ def test_scope_empty_never_degrades():
 
 
 def test_stage_grouping_one_issue_two_stages():
-    """阶段事件 = issue × agent_type：#1 走 vod → issue 是两行。"""
     rows = [
         {"task_id": "t1", "agent_type": "vod", "issue_id": "#1", "engine_id": 1, "repo_key": REPO,
          "run_kind": "task", "run_id": "t1", "created_at": NOW.isoformat(),
@@ -112,7 +104,6 @@ def test_stage_grouping_one_issue_two_stages():
         assert {s["stage"] for s in one["stages"]} == {"vod", "issue"}, one
         t = T.task_totals(global_scope=True, range_str="24h", now=NOW)
         assert t["total"]["total"] == 66, t["total"]
-        # 三层合计相等（验收硬断言口径）
         s = T.summary(global_scope=True, range_str="24h", now=NOW)
         assert s["engines"] == s["tasks"] == s["stages"] == 66 and s["equal"], s
     finally:

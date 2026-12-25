@@ -1,8 +1,3 @@
-"""高信号上下文摘要行为锁（src/kernel/context_digest.py）。
-
-目标：上下文只保留结论/关键动作/验证证据/产物/风险/可复用经验，不再退化成
-「任务是否完成」的状态行；同时按字段上限裁剪，避免上下文预算被日志挤爆。
-"""
 from __future__ import annotations
 
 import os
@@ -10,7 +5,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.kernel.context_digest import (  # noqa: E402
+from src.kernel.context_digest import (
     build_digest,
     digest_has_content,
     render_compact,

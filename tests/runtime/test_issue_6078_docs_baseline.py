@@ -1,12 +1,3 @@
-"""Issue #6078：文档型仓库 Markdown 轻量索引与文档基线。
-
-覆盖：
-- 文档型仓库（仅有 Markdown）产出文档基线：baseline_kind=docs、degraded=false，
-  graph/capabilities 非空且含文件清单与章节层级，degraded note 给出替代命令；
-- 代码/文档混合仓库保持代码索引路径（不回归）；
-- Markdown 解析单元行为（标题层级 / 锚点 / 文件间链接 / 围栏跳过）；
-- 代码文件存在时不被误判为文档型仓库。
-"""
 import json
 import os
 
@@ -96,16 +87,15 @@ class TestDocsOnlyBaseline:
         assert "README.md" in graph
         assert "docs/guide.md" in graph
         assert "Getting Started" in graph
-        assert "getting-started" in graph          # 章节锚点
-        assert "→ `docs/guide.md`" in graph        # 文件间链接
+        assert "getting-started" in graph
+        assert "→ `docs/guide.md`" in graph
 
         caps = open(os.path.join(pi, "project-capabilities.md"), encoding="utf-8").read()
         assert "文档型仓库" in caps
-        assert "Getting Started" in caps           # 文档化特性段
-        assert "SKILL.md" in caps                  # Skills & Agents 段
+        assert "Getting Started" in caps
+        assert "SKILL.md" in caps
 
     def test_docs_baseline_even_when_codegraph_tree_nonempty(self, _tmp_workspace, monkeypatch):
-        """codegraph files 返回非空树但实际无代码文件 → 仍判文档型仓库。"""
         work = _docs_repo(_tmp_workspace)
         _patch_docs_codegraph(monkeypatch, work, explore="CodeGraph isn't available here",
                               files="README.md\ndocs/\n")
@@ -144,7 +134,6 @@ class TestMixedAndCodeReposUnchanged:
         assert "文档型仓库（无代码文件）" not in graph
 
     def test_mixed_repo_unindexed_stays_degraded(self, _tmp_workspace, monkeypatch):
-        """有代码文件但 codegraph 未索引 → 保持 degraded（不误判为文档型仓库）。"""
         work = _docs_repo(_tmp_workspace)
         _write(os.path.join(work, "app", "worker.ts"), "export {}\n")
         _patch_docs_codegraph(monkeypatch, work, explore="",
@@ -154,7 +143,6 @@ class TestMixedAndCodeReposUnchanged:
         assert r == {"ok": True, "degraded": True, "reason": "codegraph index missing"}
         meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
         assert meta["degraded"] is True
-        # 无索引占位 → baseline_kind=placeholder（degraded 与内容语义一致，Issue #7014）
         assert meta["baseline_kind"] == "placeholder"
         assert meta["degraded_reasons"] == ["no_codegraph_index"]
 
@@ -210,7 +198,6 @@ class TestMarkdownIndexer:
         assert files == 200
 
 class TestClassificationRegressions:
-    """QA 复审回归：代码扩展名补全 / 未知扩展名 / .github 扫描 / 完整 tree 判定。"""
 
     @pytest.mark.parametrize("code_file", [
         "main.tf", "vars.hcl", "model.jl", "solver.f90", "kernel.cu", "notebook.ipynb",
@@ -259,7 +246,6 @@ class TestClassificationRegressions:
 
 class TestDegradedDocsNote:
     def test_codegraph_unavailable_docs_note(self, _tmp_workspace, monkeypatch):
-        """codegraph 不可用且仅文档 → degraded note 明确文档结构并给替代命令。"""
         import src.domains.runtime.project_info.builder as b
         monkeypatch.setattr(b, "_codegraph_available", lambda: False)
         monkeypatch.setattr(b, "_git_tree_paths_full", lambda repo_key: ["README.md", "docs/guide.md"])
@@ -274,7 +260,6 @@ class TestDegradedDocsNote:
         assert "grape git-repo" in meta["note"]
 
     def test_codegraph_unavailable_code_note_unchanged(self, _tmp_workspace, monkeypatch):
-        """有代码文件时 degraded note 保持原语义（不被文档 note 覆盖）。"""
         import src.domains.runtime.project_info.builder as b
         monkeypatch.setattr(b, "_codegraph_available", lambda: False)
         monkeypatch.setattr(b, "_git_tree_paths_full", lambda repo_key: ["src", "src/main.py", "README.md"])
@@ -288,7 +273,6 @@ class TestDegradedDocsNote:
         assert "无代码文件，仅文档结构" not in meta["note"]
 
     def test_multilayer_code_repo_not_docs(self, _tmp_workspace, monkeypatch):
-        """QA 复审：完整 tree 下多层代码仓（cmd/internal/go.mod）不得被判 docs-only。"""
         import src.domains.runtime.project_info.builder as b
         monkeypatch.setattr(b, "_codegraph_available", lambda: False)
         monkeypatch.setattr(b, "_git_tree_paths_full", lambda repo_key: [
@@ -303,7 +287,6 @@ class TestDegradedDocsNote:
         assert "无代码文件，仅文档结构" not in meta["note"]
 
     def test_docs_under_subdir_still_docs(self, _tmp_workspace, monkeypatch):
-        """QA 复审：完整 tree 下仅 docs/ 子目录有 Markdown 也应命中 docs note。"""
         import src.domains.runtime.project_info.builder as b
         monkeypatch.setattr(b, "_codegraph_available", lambda: False)
         monkeypatch.setattr(

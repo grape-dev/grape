@@ -1,14 +1,3 @@
-"""Issue #7789: paged issues_list narrows aggregation to the returned page.
-
-Covers the three behaviors that keep repo-level list queries from scanning the
-whole repository on large repos:
-1. attachment batch reads reuse the repo-level map (one OBS list shared by the
-   page and all board columns) rather than N per-issue prefix lists;
-2. paged list fetches PR subscription cards in light mode for merge/sort, then
-   hydrates only PR numbers that land on the page;
-3. fields=basic returns the check-dup projection without event/stage/attachment
-   enrichment or PR heavy hydration.
-"""
 from __future__ import annotations
 
 import contextlib
@@ -60,7 +49,6 @@ def test_repo_attachment_map_shared_across_board_columns(monkeypatch):
     monkeypatch.setattr(storage_mod, "get_storage", lambda: fake)
     ri._ATTACH_CACHE.clear()
 
-    # 7 board columns open concurrently: all must share ONE repo-level OBS scan
     results = []
     errs = []
     barrier = threading.Barrier(7)
@@ -69,7 +57,7 @@ def test_repo_attachment_map_shared_across_board_columns(monkeypatch):
         try:
             barrier.wait(timeout=5)
             results.append(ri._issue_attachments_batch([REPO]))
-        except Exception as exc:  # pragma: no cover
+        except Exception as exc:
             errs.append(exc)
 
     threads = [threading.Thread(target=_col) for _ in range(7)]

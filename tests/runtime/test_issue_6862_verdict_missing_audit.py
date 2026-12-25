@@ -1,11 +1,3 @@
-# -*- coding: utf-8 -*-
-"""设备域闸 F2：requeue 预检 skill 一致性 verdict 缺失时的任务级留痕。
-
-旧口径（就地 verify）不存在「结论缺失」形态；#6862 改为直接消费物化入口写回的
-结论后，物化异常未写结论时 requeue 会静默放行。本套件钉住：留痕原语把
-skill_consistency_verdict_missing 落进 agent_tasks.errors（静默放行可审计），
-scheduler 分支存在该 code 的留痕与 fail-open 日志。
-"""
 import os
 import sys
 
@@ -15,7 +7,6 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 
 
 def test_verdict_missing_leaves_error_entry(tmp_path):
-    # 留痕原语语义：_append_task_error 把 entry 落进 agent_tasks.errors 且可解析回读
     from src.domains.runtime.engine.transient_retry import (
         parse_task_errors, _append_task_error, db_lock, db)
     with db_lock:
@@ -49,11 +40,6 @@ def test_verdict_missing_leaves_error_entry(tmp_path):
 
 
 def test_scheduler_branch_writes_entry():
-    """钉 scheduler 真实分支: verdict 缺失时调用 _append_task_error 留痕。
-
-    分支在 no_progress preflight 深层内联，最小驱动不可行，以源码静态断言钉住
-    code 存在 + fail-open 日志保留；行号漂移由字面量断言弹性吸收。
-    """
     import src.domains.runtime.engine.scheduler as sched
     src = open(sched.__file__, encoding="utf-8").read()
     assert "skill_consistency_verdict_missing" in src, (

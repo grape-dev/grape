@@ -1,9 +1,3 @@
-"""Issue #6903：uid 绑定场景的事件引擎归因不得回落到 session 的陈旧 runtime。
-
-场景节点的 engine_runtime_uids 是绑定权威（#1208 D11），id 列表恒空。`EventEngineAttribution`
-旧读法只读 engine_ids，uid-only 场景因此落到 session 主引擎，把 runtime_stalled /
-runtime_blocked / runtime_retry 事件标成已下线的陈旧 id。这里锁定 uid 解析路径。
-"""
 from src.domains.runtime.routes import events as events_route
 from src.domains.runtime.engine import engine_select as engine_select_mod
 

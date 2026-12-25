@@ -1,13 +1,3 @@
-"""Tests for help directory structure (Issue #97 / #96).
-
-Verifies:
-- help/ directory exists with usage/ and api/ subdirectories
-- help/usage/ contains 9 expected markdown files
-- help/usage/ files contain no residual HTML tags
-- help/api/ contains 18 files matching docs/openapi/ source
-- help.html retained with migration comment
-- file naming is lowercase + hyphens
-"""
 from __future__ import annotations
 
 import re
@@ -15,7 +5,6 @@ from pathlib import Path
 
 import pytest
 
-# Repository root = tests/ parent
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 HELP_DIR = REPO_ROOT / "help"
 USAGE_DIR = HELP_DIR / "usage"
@@ -46,7 +35,6 @@ EXPECTED_REFERENCE_FILES = [
     "event-mapping.md",
 ]
 
-# Issue #373: 开发者文档（自建/私有化部署配置指南，00~06 七篇）
 EXPECTED_DEVELOPER_FILES = [
     "00-overview.md",
     "01-gitcode-integration.md",
@@ -81,15 +69,12 @@ EXPECTED_API_FILES = [
     "README.md",
 ]
 
-# help/api 面向用户，允许与 docs/openapi 源文件不一致（docs 保留完整设计/实现说明，help 只留 API 参考）。
-# 对这类文件仍校验存在性 + 非空，但不要求字节一致。
 API_FILES_DIVERGENT_FROM_SOURCE = {
-    "10-git-repos.md",  # GitHub 等都透传；docs 版含方案③/token 不可感知等内部实现，help 版精简为纯 API 参考
+    "10-git-repos.md",
 }
 
 
 class TestHelpDirectoryStructure:
-    """Verify help/ directory structure."""
 
     def test_help_dir_exists(self):
         assert HELP_DIR.is_dir(), f"{HELP_DIR} does not exist"
@@ -102,7 +87,6 @@ class TestHelpDirectoryStructure:
 
 
 class TestUsageFiles:
-    """Verify help/usage/ markdown files."""
 
     def test_all_nine_files_exist(self):
         files = {f.name for f in USAGE_DIR.iterdir() if f.is_file()}
@@ -116,20 +100,10 @@ class TestUsageFiles:
 
     @pytest.mark.parametrize("filename", EXPECTED_USAGE_FILES)
     def test_no_residual_html_tags(self, filename):
-        """Markdown files must not contain residual HTML tags.
-
-        We strip fenced code blocks AND inline code (backtick segments)
-        before scanning, because ``<owner>`` / ``<repo>`` style placeholders
-        inside inline code are content, not HTML.
-        """
         content = (USAGE_DIR / filename).read_text(encoding="utf-8")
-        # Strip fenced code blocks
         cleaned = re.sub(r"```.*?```", "", content, flags=re.DOTALL)
-        # Strip inline code spans
         cleaned = re.sub(r"`[^`]*`", "", cleaned)
-        # Find HTML tags (not markdown)
         tags = re.findall(r"<(?!/)[a-zA-Z][^>]*>", cleaned)
-        # Allow none — markdown should be pure
         assert not tags, f"{filename} contains residual HTML tags: {tags[:5]}"
 
     @pytest.mark.parametrize("filename", EXPECTED_USAGE_FILES)
@@ -146,7 +120,6 @@ class TestUsageFiles:
 
 
 class TestApiFiles:
-    """Verify help/api/ matches docs/openapi/."""
 
     def test_all_expected_files_exist(self):
         files = {f.name for f in API_DIR.iterdir() if f.is_file()}
@@ -154,17 +127,11 @@ class TestApiFiles:
             assert name in files, f"Missing {name} in help/api/"
 
     def test_file_count(self):
-        # 仅统计 markdown 文档（help/api/openapi.json 为启动期生成的契约生成物，不计入）
         files = [f for f in API_DIR.iterdir() if f.is_file() and f.suffix == ".md"]
         assert len(files) == len(EXPECTED_API_FILES), f"Expected {len(EXPECTED_API_FILES)} md files, got {len(files)}"
 
     @pytest.mark.parametrize("filename", EXPECTED_API_FILES)
     def test_api_matches_openapi_source(self, filename):
-        """help/api/ files must be identical to docs/openapi/ source.
-
-        豁免 API_FILES_DIVERGENT_FROM_SOURCE：这些文件 help 版面向用户、docs 版含完整设计/实现说明，
-        仅校验存在性 + 非空（见 _test_api_help_usable）。
-        """
         if filename in API_FILES_DIVERGENT_FROM_SOURCE:
             self._test_api_help_usable(filename)
             return
@@ -184,7 +151,6 @@ class TestApiFiles:
 
 
 class TestDeveloperFiles:
-    """Issue #373: Verify help/developer/ markdown files."""
 
     def test_all_expected_files_exist(self):
         files = {f.name for f in DEVELOPER_DIR.iterdir() if f.is_file()}
@@ -218,7 +184,6 @@ class TestDeveloperFiles:
 
     @pytest.mark.parametrize("filename", EXPECTED_DEVELOPER_FILES)
     def test_triple_structure_where_example_verify(self, filename):
-        """Issue #373 验收：每篇含「在哪配→示例→验证」三件套标记。"""
         content = (DEVELOPER_DIR / filename).read_text(encoding="utf-8")
         assert "在哪配" in content, f"{filename} missing 在哪配"
         assert "配置示例" in content or "**配置示例**" in content or "配置示例：" in content, \
@@ -226,13 +191,11 @@ class TestDeveloperFiles:
         assert "如何验证" in content, f"{filename} missing 如何验证"
 
     def test_im_bot_contains_lease_log_keyword(self):
-        """Issue #373 验收：03-im-bot.md 必须含 connected after acquiring lease 验证项。"""
         content = (DEVELOPER_DIR / "03-im-bot.md").read_text(encoding="utf-8")
         assert "connected after acquiring lease" in content
 
 
 class TestHelpHtmlMigration:
-    """Verify help.html retained with migration comment."""
 
     def test_help_html_exists(self):
         assert HELP_HTML.exists(), "help.html was deleted"

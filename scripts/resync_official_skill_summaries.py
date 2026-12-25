@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #3202 C7：批量重梳官方技能摘要（≤50 字，description 零改动）。
-
-用法：
-    python3 scripts/resync_official_skill_summaries.py            # dry-run（默认）
-    python3 scripts/resync_official_skill_summaries.py --apply    # 落库
-
-规则：
-- 仅处理 scope='official' 且 is_active=1 的技能；
-- 摘要取 description 首句，经 `_clean_summary` 压空白、去流程链、截断 ≤50 字；
-- 只 UPDATE skill.summary（及 updated_at），**绝不改 description**；
-- 无 description / 摘要已一致的行跳过。
-"""
 from __future__ import annotations
 
 import argparse
@@ -22,7 +10,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def build_summary(description: str) -> str:
-    """由概述生成 ≤50 字用途摘要（首句优先，禁流程链）。"""
     from src.domains.mgmt.routes.skills import _clean_summary
 
     text = (description or "").strip()
@@ -33,7 +20,6 @@ def build_summary(description: str) -> str:
 
 
 def collect(rows):
-    """返回需要更新的 (skill_id, skill_name, new_summary)。"""
     todo = []
     for row in rows:
         sid, name, description, summary = row[0], row[1], row[2] or "", row[3] or ""

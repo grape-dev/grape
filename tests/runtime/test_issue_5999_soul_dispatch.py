@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5999：Soul 派发链路 —— PR 订阅匹配/去重、soul-only 物化跳过（AC4/AC6）。"""
 import json
 import os
 import sys
@@ -45,7 +43,6 @@ def test_pr_dedupe_keeps_different_souls_and_merges_same_soul():
     keys = [m[1] for m in out]
     assert a in keys and b in keys, "不同 Soul 不得被合并"
     assert keys.count(same) == 1, "同一 Soul 重复订阅仍要去重"
-    # 绑定 Issue 时按同伪键排除 Issue 场景 QA
     out2 = _filter_pr_sub_matches(matches, "s1", True, a)
     assert all(m[0] != "s1" for m in out2)
     assert all(m[1] != a for m in out2)
@@ -67,8 +64,6 @@ def test_worker_materialize_skips_soul_only_with_log(tmp_path, caplog):
     env = {"GRAPE_SOUL_NODE": "1", "GRAPE_SOUL_HASH": "soul:abcd1234"}
     prompt = "PROMPT"
     out = _materialize_worker_skill(task, env, prompt, str(tmp_path))
-    # Issue #6523 合并后：soul-only 仍跳过技能物化（meta 为空、skip 日志在），
-    # 但会物化本职责 CLI 命令卡并追加一行指针——prompt 以原文本开头且带指针行。
     assert out.startswith(prompt)
     assert "cli-reference" in out
     assert task["_skill_materialize_meta"] == {}
@@ -80,7 +75,6 @@ def test_direct_materialize_skip_branch_present():
     import src.domains.runtime.pipeline.event_pipeline as ep
     src = inspect.getsource(ep._materialize_direct_workdir)
     assert "soul_node_skip_materialize" in src
-    # agent_type_fallback 只在 `if skill_name:` 分支内安装 → soul-only 不会触发回退
     i_skill = src.index("if skill_name:")
     i_soul = src.index('elif str(evt.get("_soul") or "").strip():')
     segment = src[i_skill:i_soul]
@@ -110,10 +104,8 @@ def test_a2a_legacy_path_resolves_soul_and_avoids_agent_type_skill_source_guard(
 def test_webhook_a2a_soul_only_skips_default_skill_fallback_source_guard():
     import inspect
     import src.domains.runtime.routes.webhook as wh
-    # a2a endpoint is an inner function; scan module source for the guard.
     src = inspect.getsource(wh)
     assert "Issue #5999：场景节点 Soul 解析" in src
-    # soul-only 跳过默认技能回退按解析出的局部变量判定，不得读构建前的 evt。
     assert "if not skill_name and not _a2a_soul:" in src
     _i_resolve = src.index("_a2a_soul, _pair_name = _rsoul_pair")
     _i_evt = src.index("evt = {", _i_resolve)

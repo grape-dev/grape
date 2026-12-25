@@ -1,10 +1,3 @@
-"""Issue #528 集成回归：PR 订阅事件全链路 → agent_tasks.env_extra 注入校验
-
-走 run_pipeline（webhook 入口）→ 事件创建 → 任务入队，断言最终落入
-agent_tasks.env_extra 的 ISSUE_NUMBER/PR_NUMBER：
-1. 无关联 Issue 的 PR 订阅事件 → 无非数字 ISSUE_NUMBER，PR_NUMBER 为纯数字。
-2. 关联 Issue 的 PR 事件（issue_id 解析为真实编号）→ ISSUE_NUMBER 为真实数字（不回归）。
-"""
 import json
 import uuid
 from unittest.mock import patch
@@ -89,7 +82,6 @@ def _make_pr_opened_raw(actor_username, pr_num=257, target_branch="mys-local", t
 
 
 def _run_hook(actor, pr_num=257, title="feature update", resolve_pr_issue=None):
-    """走 run_pipeline 主路由 → _enqueue_pipeline_task，捕获 enqueue_task 的 env_extra。"""
     import src.domains.runtime.pipeline.event_pipeline as ep
     captured = []
 
@@ -105,7 +97,6 @@ def _run_hook(actor, pr_num=257, title="feature update", resolve_pr_issue=None):
         patch("src.domains.runtime.pipeline.event_pipeline.is_plugin_mode", return_value=True),
         patch("src.domains.runtime.engine.service.get_execution_mode", return_value="remote"),
         patch("src.domains.runtime.engine.service.enqueue_task", side_effect=_fake_enqueue),
-        # Issue #5468：本用例只校验 env 注入，不依赖官方技能包是否已上传（CI/本地一致）。
         patch("src.domains.runtime.engine.service.verify_skill_materializable",
               return_value=(True, "", 0)),
         patch("src.domains.mgmt.user.db.get_agent_bot_token", return_value=""),
@@ -142,7 +133,6 @@ class TestPRSubEnvIntegration:
         _clean()
 
     def test_pr_sub_without_linked_issue_env(self):
-        """无关联 Issue 的 PR 订阅事件：env 无非数字 ISSUE_NUMBER，PR_NUMBER 纯数字"""
         envs = _run_hook("human_user", pr_num=257)
         assert envs, "应产生 qa 任务（PR 订阅派发）"
         for env in envs:
@@ -156,7 +146,6 @@ class TestPRSubEnvIntegration:
             assert pr_num == "257", f"PR_NUMBER 应为纯数字 PR 号 257, 实际 {pr_num!r}"
 
     def test_pr_with_linked_issue_env_not_regressed(self):
-        """关联 Issue 的 PR 事件（resolve_pr_issue_id 解析出真实编号）：ISSUE_NUMBER 仍为数字"""
         envs = _run_hook("human_user", pr_num=258, resolve_pr_issue="#66")
         assert envs, "应产生 qa 任务"
         linked = [e for e in envs if e.get("ISSUE_NUMBER", "").isdigit()]

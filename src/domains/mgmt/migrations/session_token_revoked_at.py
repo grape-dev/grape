@@ -1,20 +1,3 @@
-"""session_api_tokens 显式撤销标记（Issue #6562 / QA O-1）。
-
-背景：`revoke_session_token` 用「把 expires_at 缩短到 now+180s」表达撤销，表上没有
-撤销态；`extend_session_token` 对整行只改 expires_at，滑动续期会把被作废的令牌重新
-推到 now+TTL —— 撤销退化成建议值。
-
-本迁移补一列（新装库由 `db_setup` 的 session_api_tokens DDL 直接带列，本迁移只服务存量库）：
-
-- ``revoked_at``：撤销时间（epoch 秒），0/NULL = 未撤销。续期只延长未撤销的行
-  （`session_token_extend_active`），立即吊销仍走 DELETE（行消失即不可复活）。
-
-归属：session_api_tokens 归 mgmt 域（configs/table_ownership.json），补列 SQL 住本域
-migrations 下；注册由 src/api/db_setup.py 引导器做（字面量登记）。失败语义对齐既有迁移：
-非 owner 库 → `_NonOwnerObject` 跳过不盖章；属主域守卫命中 → 显式抛错；post_check 探列齐全才盖章。
-
-版本号 202612130001：按 #3759 口径取当日序号 001（20261212 已用 001）。
-"""
 from __future__ import annotations
 
 TABLE = "session_api_tokens"
@@ -38,7 +21,6 @@ def _assert_owner_base_table(c) -> None:
 
 
 def add_session_token_revoked_at(conn=None) -> None:
-    """幂等补列（存量库首跑/重跑都安全；失败即抛，不盖章）。"""
     from src.api import db_setup as ds
     from src.kernel.session_manager import db, db_lock
 
@@ -53,7 +35,6 @@ def add_session_token_revoked_at(conn=None) -> None:
 
 
 def verify_session_token_revoked_at(conn=None) -> None:
-    """后置校验：列齐全才盖章（缺列/非属主抛错，下次启动重试）。"""
     from src.kernel.session_manager import db
 
     conn = conn if conn is not None else db

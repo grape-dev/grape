@@ -1,34 +1,4 @@
 #!/usr/bin/env python3
-"""异步阻塞静态检查（棘轮）。
-
-背景：这套代码里同一个故障反复出现四次 —— 同步 DB / git / 网络调用跑在 asyncio 事件循环里，
-把整个进程卡死，表现却不是「变慢」而是**远端引擎失联**（worker 不响应 → 心跳落不了库 →
-引擎被判 offline）。已修过的位置：event sweeper、task sweeper、local claimer、
-autopilot scheduler、grape_server 模块级迁移。
-
-每次都是等故障出现、抓 py-spy 才定位。这个脚本让它在**提交前**就暴露。
-
-检查项（高精度，只报确定会造成阻塞/丢弃的形态）：
-  A1  async def 内直接 time.sleep(...)
-  A2  async def 内直接 subprocess.run / check_output / check_call / Popen(...)
-  A3  async def 内直接 requests.get/post/put/delete(...)
-  A4  async def 内直接 urllib.request.urlopen(...)
-  A5  非 async 上下文调用 X.get_event_loop() 后 .create_task(...) —— 无运行中 loop 时
-      task 会被静默丢弃（事件写库却无人派发，2026-11-15 seq=9755 实测）
-
-判定「在 async def 内」时只看该函数体自身，不跨嵌套 def/async def/lambda（那些各自判定）。
-
-棘轮：现有违规数记在 configs/async_blocking_baseline.json。新增即失败；
-清零或下降需要 --update-baseline 收紧（参考 foreign_table_refs.py 的做法）。
-基线计数与实测不等（上升或下降）都按漂移报错：基线陈旧时笼统报「新增 N 处」会把
-基线漂移误报成本任务引入的违规（Issue #5177）。抬升基线需显式 --allow-increase。
-
-用法：
-  python3 scripts/check_async_blocking.py                 # 检查（棘轮）
-  python3 scripts/check_async_blocking.py --update-baseline
-  python3 scripts/check_async_blocking.py --update-baseline --allow-increase  # 显式抬升
-  python3 scripts/check_async_blocking.py --list          # 打印全部命中明细
-"""
 from __future__ import annotations
 
 import argparse
@@ -50,12 +20,10 @@ SUBPROCESS_FUNCS = {"run", "check_output", "check_call", "call", "Popen"}
 HTTP_MODULES = {"requests"}
 URLOPEN_FUNCS = {"urlopen"}
 
-# A7 作用域外：只跑在进程启动（import 期 / lifespan 之前）的引导模块。
 _A7_STARTUP_ONLY_FILES = {"src/api/db_setup.py"}
 
 
 def _call_name(node: ast.Call) -> tuple[str, str]:
-    """(dotted owner, func name)。owner 取到倒数第二段，兼容 a.b.c()。"""
     f = node.func
     if isinstance(f, ast.Attribute):
         name = f.attr
@@ -73,7 +41,6 @@ def _call_name(node: ast.Call) -> tuple[str, str]:
 
 
 def _walk_body(node: ast.AST):
-    """遍历函数体，跳过嵌套的函数/类定义（它们各自单独判定）。"""
     for child in ast.iter_child_nodes(node):
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
@@ -101,14 +68,9 @@ def _scan_function(fn: ast.AST, rel: str, out: list[dict], *, in_async: bool) ->
 
 
 def _scan_dropped_task(tree: ast.AST, rel: str, out: list[dict]) -> None:
-    """A5：非 async 上下文里 get_event_loop().create_task(...)。
-
-    等价形态：loop = asyncio.get_event_loop(); loop.create_task(...)
-    只报「赋值来自 get_event_loop」或「直接链式调用」两种，避免误报。
-    """
     for fn in ast.walk(tree):
         if isinstance(fn, ast.AsyncFunctionDef):
-            continue  # async 内 get_event_loop == running loop，安全
+            continue
         if not isinstance(fn, (ast.FunctionDef, ast.Module)):
             continue
         loops: set[str] = set()
@@ -131,7 +93,6 @@ def _scan_dropped_task(tree: ast.AST, rel: str, out: list[dict]) -> None:
 
 
 def _is_db_lock(expr: ast.AST) -> bool:
-    """识别 `with db_lock:` / `with foo.db_lock:`。"""
     if isinstance(expr, ast.Name):
         return expr.id == "db_lock"
     if isinstance(expr, ast.Attribute):
@@ -140,7 +101,6 @@ def _is_db_lock(expr: ast.AST) -> bool:
 
 
 def _with_has_bulk(node: ast.With) -> bool:
-    """with 块内是否有批量扫描（fetchall / executemany / fetchmany）。"""
     for sub in ast.walk(node):
         if isinstance(sub, ast.Call):
             _, name = _call_name(sub)
@@ -150,23 +110,7 @@ def _with_has_bulk(node: ast.With) -> bool:
 
 
 def _scan_db_lock(tree: ast.AST, rel: str, out: list[dict]) -> None:
-    """A6 / A7：进程级 db_lock 的使用位置。
-
-    这把锁是 SQLite 时代的单文件串行化手段。MySQL 后端上它纯属自伤：任何持锁的长扫描
-    （sweeper 整表扫 agent_tasks/events）都会让心跳、claim、/tags、tasks/complete、
-    tasks/current 一起排队 —— 实测表现为 nginx 504 与「引擎失联」，而不是“变慢”。
-
-    A6  async def 里 `with db_lock:` —— 直接卡事件循环，一定报。
-    A7  同步函数里 `with db_lock:` 且块内含 fetchall/executemany —— 长扫描持锁，报。
-
-    `_A7_STARTUP_ONLY_FILES` 里的模块只跑在进程启动（import 期 / lifespan 之前）：
-    那时事件循环还没有可拖垮的心跳，A7 的故障语义不成立。请求路径确实要跑迁移时，
-    调用方必须显式 `asyncio.to_thread`（server_tasks 里的迁移调用已全部如此）。
-    曾靠「整表上调基线」把这批启动期命中记进棘轮（QA G-7：上调等于豁免，不得随手抬），
-    改为在此显式声明作用域，基线随之收紧到真实请求路径命中数。
-    """
     if rel in _A7_STARTUP_ONLY_FILES:
-        # 只做 A6 判定（async def 里持锁在启动期同样会卡住启动流程，照样报）
         for fn in ast.walk(tree):
             if not isinstance(fn, (ast.AsyncFunctionDef, ast.FunctionDef, ast.Module)):
                 continue
@@ -229,11 +173,6 @@ def load_baseline() -> dict:
 
 
 def write_baseline(hits: list[dict]) -> None:
-    """基线存条目快照（file:line:kind），这样新增项能被精确指出。
-
-    只存 total 的话，失败信息只能把全部 278 条倒出来，看不出新加的是哪一处 ——
-    棘轮就退化成“知道变红了但不知道为什么”。
-    """
     by_kind: dict[str, int] = {}
     for h in hits:
         by_kind[h["kind"]] = by_kind.get(h["kind"], 0) + 1

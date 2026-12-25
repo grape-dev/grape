@@ -1,22 +1,4 @@
 #!/usr/bin/env python3
-"""P4 搬迁校验：源/目标实例的 schema + 行数 + 校验和基线对比。
-
-用途（方案 §8.1/§8.3）：
-  1) 搬迁前对**源实例**取基线：
-       python3 scripts/rds_cutover_check.py --mode baseline \
-         --host <mgmt-rds> --user root --out /tmp/rds-baseline.json
-  2) 全量+增量同步后，对**目标实例**复核：
-       python3 scripts/rds_cutover_check.py --mode verify \
-         --host <target> --user root --baseline /tmp/rds-baseline.json
-
-校验口径：
-  · 每库基表清单（表名集合）；
-  · 每表行数（COUNT(*)）+ CHECKSUM TABLE（全表，非抽样）；
-  · 每库视图数（搬迁后目标应为 0——视图跨实例不可能存在）；
-  · schema 指纹（列名/类型/可空/默认值的有序哈希），避免"行数对了 schema 飘了"。
-
-退出码：0 一致；1 存在差异（逐条打印）；2 参数/连接错误。
-"""
 from __future__ import annotations
 
 import argparse
@@ -33,9 +15,6 @@ def connect(host: str, port: int, user: str, password: str):
 
     return pymysql.connect(host=host, port=port, user=user, password=password,
                            charset="utf8mb4", connect_timeout=10,
-                           # read_timeout=120s：切库核对只跑 information_schema 聚合与行数
-                           # 抽样（无全表扫描），实测 <3s；保留与 verify_domain_isolation 同一
-                           # 数值，便于把「慢」和「不可达」区分开。
                            read_timeout=120)
 
 
@@ -112,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         conn = connect(args.host, args.port, args.user, args.password)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         print(f"[FATAL] 连接失败：{exc}", file=sys.stderr)
         return 2
     data = collect(conn)

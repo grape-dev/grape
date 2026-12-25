@@ -1,12 +1,3 @@
-"""PR #4478 P1：Worker scan 截断显式标记 + 沙箱台账终态回写（runtime 侧）。
-
-覆盖：
-1. ``cloud_worker.scan`` 不再静默 ``[:500]``：全量上报；超过安全上限时
-   ``templates_truncated=True`` + ``templates_total``（mgmt reconcile 据此跳过
-   missing/禁用判定）；
-2. ``admin_mark_sandbox_terminal``：kill_sandbox 结果按 sandbox_id 写
-   state=killed/kill_failed + terminal_reason，幂等（已终态/他 provider 不改写）。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -109,16 +100,13 @@ def test_mark_sandbox_terminal_is_idempotent_and_scoped(_ledger_setup):
 
     assert admin_mark_sandbox_terminal(
         SID, "killed", _now(), "", PID, terminal_reason="worker_kill_succeeded") == 1
-    # 已终态：重复回报不改写（含 terminal_reason）
     assert admin_mark_sandbox_terminal(
         SID, "kill_failed", _now(), "", PID, terminal_reason="late_retry") == 0
     row = _row(SID)
     assert row[0] == "killed" and row[1] == "worker_kill_succeeded"
-    # 他 provider 的行不允许改写
     assert admin_mark_sandbox_terminal(
         SID, "killed", _now(), "", "other-provider",
         terminal_reason="worker_kill_succeeded") == 0
-    # kill_failed（待重试态）允许被后续成功 kill 推进为 killed
     assert admin_mark_sandbox_terminal(
         SID2, "kill_failed", _now(), "platform timeout", PID,
         terminal_reason="worker_kill_failed") == 1

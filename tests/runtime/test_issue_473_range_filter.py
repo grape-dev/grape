@@ -1,18 +1,3 @@
-"""Issue #473：设备与引擎页 runtime 列表范围筛选（全部/仓库/个人）。
-
-验证点：
-1. range=user → 仅当前登录用户名下 user scope 引擎/设备（不含 repo/global/他人 user scope）
-2. range=repo → 仅 repo scope 引擎/设备（配合 #277 repo 参数时仅当前仓库）
-3. range 空 / all → 恢复现有全量口径（全局 + 个人 + 我所在仓库的仓库级）
-4. 范围与搜索(q)/scope 标签/分页组合正确，total 为组合筛选后总数
-5. 组合筛选空结果返回空列表（不回退 #436 空结果修复）
-
-数据种子（对齐 tests/test_issue_371_scope_change_visibility.py 风格）：
-- user scope 凭据（owner=songspace）+ 引擎 t473-opencode
-- repo scope 凭据（repo_key=gitcode:songspace/blog-team）+ 引擎 t473-hermes
-- global scope 凭据 + 引擎 t473-codex
-- 他人 user scope 凭据（owner=bob）+ 引擎 t473-aishell
-"""
 import os
 import sys
 import hashlib
@@ -31,7 +16,7 @@ from src.kernel.session_manager import db, db_lock
 init_database()
 
 _ORG_PERSONAL = 947101
-_ORG_COMPANY = 947102       # 社区博客团队（非个人组织，Issue #371 场景：repo scope 豁免）
+_ORG_COMPANY = 947102
 _ORG_REPO_OWNER = 947104
 
 _USER_ID = 87
@@ -73,7 +58,6 @@ def _seed():
 
 
 def _user():
-    """当前登录用户（社区博客团队非个人组织视图：global + 个人 + 所在仓库可见，Issue #371 口径）。"""
     return {"id": _USER_ID, "username": _USER_NAME, "auth_type": "jwt", "org_id": _ORG_COMPANY}
 
 
@@ -97,7 +81,6 @@ def _create_cred(name, scope, owner_name, repo_key="", org_id=0):
 
 @pytest.fixture()
 def seeded_all():
-    """种入四种范围凭据，返回 (cid, engine) 列表。"""
     return [
         _create_cred("t473-worker-user", "user", _USER_NAME, org_id=_ORG_COMPANY),
         _create_cred("t473-worker-repo", "repo", _USER_NAME, repo_key=_REPO_KEY, org_id=_ORG_REPO_OWNER),
@@ -107,7 +90,6 @@ def seeded_all():
 
 
 class TestRangeUser:
-    """range=user：仅当前登录用户名下 user scope 引擎/设备。"""
 
     def test_engines_only_own_user_scope(self, seeded_all):
         from src.domains.mgmt.routes.settings import get_agent_runtimes
@@ -129,7 +111,6 @@ class TestRangeUser:
 
 
 class TestRangeRepo:
-    """range=repo：仅 repo scope 引擎/设备（复用 #277 口径）。"""
 
     def test_engines_only_repo_scope(self, seeded_all):
         from src.domains.mgmt.routes.settings import get_agent_runtimes
@@ -144,9 +125,7 @@ class TestRangeRepo:
         assert names == {"t473-worker-repo"}, f"range=repo 应仅 repo scope 设备: {names}"
 
     def test_repo_param_narrows_to_current_repo(self, seeded_all):
-        """range=repo + repo 参数组合：仅当前仓库（#277 口径不回退）。"""
         from src.domains.mgmt.routes.settings import get_agent_runtimes, get_runtime_devices
-        # 种入另一个仓库的 repo scope 凭据
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -171,7 +150,6 @@ class TestRangeRepo:
 
 
 class TestRangeDefault:
-    """range 空 / all：恢复现有全量口径。"""
 
     def test_no_range_returns_all_visible(self, seeded_all):
         from src.domains.mgmt.routes.settings import get_agent_runtimes
@@ -189,10 +167,8 @@ class TestRangeDefault:
 
 
 class TestRangeCombined:
-    """范围与搜索/scope 标签/分页组合 + #436 空结果不回退。"""
 
     def test_range_repo_with_search(self, seeded_all):
-        """range=repo + q 搜索：命中当前仓 repo 引擎，total 正确。"""
         from src.domains.mgmt.routes.settings import get_runtime_devices
         d = get_runtime_devices(user=_user(), range="repo", q="hermes", page=1, page_size=10)
         names = {dev["name"] for dev in d["devices"]}
@@ -200,17 +176,14 @@ class TestRangeCombined:
         assert d["total"] == 1
 
     def test_range_user_with_search_no_result(self, seeded_all):
-        """range=user + q 搜索无命中 → 空列表 + total=0（#436 不回退，不误报）。"""
         from src.domains.mgmt.routes.settings import get_runtime_devices, get_agent_runtimes
         d = get_runtime_devices(user=_user(), range="user", q="not-exist-keyword", page=1, page_size=10)
         assert d["devices"] == []
         assert d["total"] == 0
         r = get_agent_runtimes(user=_user(), range="user")
-        # 引擎端点 q 过滤在前端，此处验证范围后列表非空且口径正确
         assert "t473-opencode" in {rt["name"] for rt in r["runtimes"]}
 
     def test_range_repo_with_scope_filter_and_pagination(self, seeded_all):
-        """range=repo + scope=repo + 分页：total 为组合筛选后总数。"""
         from src.domains.mgmt.routes.settings import get_runtime_devices
         d = get_runtime_devices(user=_user(), range="repo", scope="repo", page=1, page_size=1)
         assert d["total"] == 1

@@ -1,10 +1,3 @@
-"""Issue #6835 — 评论写出前断开「裸 URL + 中文说明」边界。
-
-平台把裸 URL 与紧随的全角括号说明（`.../pull/1（head=…，base=…）`）整体收进
-href，点击后按整串路径解析 → 404。写出侧必须在 URL 与 CJK/全角/中文标点之间
-补空格：链接仍是纯 URL，说明原样留在正文。显式 markdown 链接与英文半角括号
-不能改写（半角括号是链接自身的合法字符/收尾符）。
-"""
 from src.kernel.url_boundary import separate_bare_url_description
 
 

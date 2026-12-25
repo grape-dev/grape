@@ -1,13 +1,3 @@
-"""静态闸：唯一执行面 = Worker pull（文档 §10.22 / §10.23）。
-
-守住三件事：
-1. mgmt 侧不得有任何沙箱执行直连（get_adapter / create_sandbox / kill_sandbox /
-   adapter.list_templates / DevBoxAdapter 探活）——白名单为 0 处。
-   DevBox 凭据签发改为延迟校验：Provider pending + validate_credential Worker job
-   （文档 §10.22.0 / §10.23.5），控制面不再调平台 API。
-2. 执行面开关 PROBE_EXECUTOR / WORKER_ONLY_MANAGEMENT 已删除（固定 worker-only）。
-3. scan/check/kill 的入口都走 job + 无执行器 409，不回落。
-"""
 from __future__ import annotations
 
 import os
@@ -15,8 +5,6 @@ import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# 白名单已清空（2026-12-22）：DevBox 凭据签发不再直连平台；校验由 Worker 的
-# validate_credential job 执行（§10.22.0）。任何新增直连都必须先改本用例。
 _DEVBOX_ISSUE_ALLOWLIST: tuple = ()
 
 
@@ -31,7 +19,6 @@ def _py_files(rel_dir: str):
 
 
 def _calls(patterns, allow_text=None):
-    """在 mgmt 源码里找执行直连调用；返回 [(rel, lineno, line)]。"""
     hits = []
     for path in _py_files("src/domains/mgmt"):
         rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
@@ -60,11 +47,6 @@ def test_no_control_plane_sandbox_execution_calls():
 
 
 def test_devbox_issuance_has_no_direct_platform_call():
-    """DevBox 签发不再探活：全 mgmt 直连 0 处，白名单为空（只允许 0 处）。
-
-    校验走 validate_credential Worker job（延迟校验）：Provider pending 落库后
-    入队；无 Worker 时 job 保持 queued，不直连、不伪造成功。
-    """
     assert _DEVBOX_ISSUE_ALLOWLIST == ()
     hits = _calls([
         r"\.list_templates\(",
@@ -135,7 +117,6 @@ def test_runtime_kill_has_no_provider_direct_call():
 
 
 def test_worker_pull_routes_are_registered():
-    """路由装饰器守卫：重构/替换函数体不得把 @router.post 丢掉（静态测试会漏）。"""
     import ast
     import os
 
@@ -172,7 +153,6 @@ def test_worker_pull_routes_are_registered():
                "runtime_report_probe_job"):
         _expect(runtime, fn, "router.post(")
 
-    # mgmt 代执行 Probe 的路由必须不存在
     tree = ast.parse(open(os.path.join(root, probe), encoding="utf-8").read())
     probe_ops = [ast.unparse(d) for n in tree.body
                  if isinstance(n, ast.FunctionDef) for d in n.decorator_list]

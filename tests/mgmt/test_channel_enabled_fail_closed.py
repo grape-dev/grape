@@ -1,8 +1,3 @@
-"""P2-4 守卫：渠道 enabled=0 必须 fail-closed（直达登录入口不能绕过开关）。
-
-原实现：`_catalog_from_object(enabled_only=True)` 只过滤登录**目录**，
-`GET /api/auth/login/<provider>` 直达链接照样发起授权 → 关掉渠道形同虚设。
-"""
 from __future__ import annotations
 
 import sys
@@ -42,7 +37,6 @@ def test_unknown_provider_still_400(monkeypatch):
 
 
 def test_enabled_check_uses_table_flag(monkeypatch):
-    """真源是表里的 enabled 位：读到 0 → False；读到 1 → True；异常 → fail-open。"""
 
     class _Row:
         def __init__(self, enabled):

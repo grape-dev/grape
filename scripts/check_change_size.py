@@ -1,23 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""改动规模门禁（Issue #5993 C 档）。
-
-规则（Spec）：
-- 单个**新增文件**超过新增文件阈值 → 拒绝（避免把整块实现塞进一个文件）；
-- 本次 diff 总改动（新增 + 删除）超过总改动阈值 → 拒绝（大改必须拆批，便于审查）。
-
-阈值是**未决数值**（见 ``docs/issue-5993/pending-values.md``）：默认未配置
-（``None``）时对应检查不启用、不硬拦；需要阻断时用 ``--new-file-limit`` /
-``--total-limit`` 或 env ``GRAPE_CHANGE_SIZE_NEW_FILE_LIMIT`` /
-``GRAPE_CHANGE_SIZE_TOTAL_LIMIT`` 显式给出。
-
-默认按 ``base...HEAD`` 取数；``--warn`` 为告警模式（先跑一周再阻断），
-真实退出码始终在 stderr/ stdout 里显式打印。
-
-用法：
-    python scripts/check_change_size.py --base origin/dev
-    python scripts/check_change_size.py --base origin/dev --warn
-"""
 from __future__ import annotations
 
 import argparse
@@ -36,8 +17,6 @@ def _env_limit(name: str) -> int | None:
         return None
 
 
-#: <undecided: 需要新增文件/总改动规模的生产实测（审查负担与拆批成本）>。
-#: 未配置 env 时为 None，对应检查不启用；见 docs/issue-5993/pending-values.md。
 NEW_FILE_LIMIT = _env_limit("GRAPE_CHANGE_SIZE_NEW_FILE_LIMIT")
 TOTAL_LIMIT = _env_limit("GRAPE_CHANGE_SIZE_TOTAL_LIMIT")
 
@@ -111,12 +90,6 @@ def _ref_exists(ref: str) -> bool:
 
 
 def _default_base() -> str:
-    """解析可审计的默认基线（Issue #5993 QA Required）。
-
-    优先 ``GRAPE_PR_DIFF``，其次 ``GRAPE_WORK_BRANCH`` / CI 的 ``GITHUB_BASE_REF``，
-    最后 origin/HEAD。解析不到返回空串——由 ``collect`` 显式报错，禁止静默回退
-    ``HEAD~1``（只会审最后一个提交，PR 全量超限被漏掉）。
-    """
     explicit = (os.environ.get("GRAPE_PR_DIFF") or "").strip()
     if explicit:
         return explicit
@@ -134,7 +107,6 @@ def _default_base() -> str:
 
 
 def collect(base: str = "", head: str = "HEAD") -> dict:
-    """读取 git diff；缺少可比基线时显式报错（禁止静默 HEAD~1 降级）。"""
     if not base:
         raise RuntimeError("无可比基线（未指定 --base 且无法从 GRAPE_WORK_BRANCH/"
                            "GITHUB_BASE_REF/origin HEAD 解析）")
@@ -165,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
             result = evaluate(_git("diff", "--numstat", rng),
                               _git("diff", "--name-status", rng),
                               args.new_file_limit, args.total_limit)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(f"check-change-size: 无法计算 diff：{e}", file=sys.stderr)
         return 0 if args.warn else 1
 

@@ -1,4 +1,3 @@
-"""场景节点写原语接线单测（P3-4b）：lib 可用 / 不可用 / 并发不一致 / 失败补偿。"""
 import json
 
 import pytest
@@ -16,7 +15,6 @@ class _FakeCursor:
 
 
 class _FakeLib:
-    """最小 mgmt lib 替身：按预设行为返回 set_scene_nodes 结果。"""
 
     def __init__(self, result=None, raises=None):
         self.result = result or {"action": "updated", "changed": 1, "hash": "h"}
@@ -33,7 +31,6 @@ class _FakeLib:
 
 
 def _patch_lib(monkeypatch, lib):
-    # 写路径会传 foreign_only=True；替身需接受该关键字
     monkeypatch.setattr("src.kernel.domain_read.mgmt_lib", lambda **kw: lib)
 
 
@@ -41,7 +38,6 @@ def _clean_key(key: str) -> None:
     from src.kernel.session_manager import db
     cw.ensure_log_table()
     db.cursor().execute(f"DELETE FROM {cw.LOG_TABLE} WHERE idempotency_key=?", (key,))
-    # 键现在带唯一后缀（unique_key），按前缀清理旧行
     db.cursor().execute(f"DELETE FROM {cw.LOG_TABLE} WHERE idempotency_key LIKE ?",
                         (f"{key}:%",))
 
@@ -77,7 +73,6 @@ def test_lib_skipped_when_content_unchanged(monkeypatch):
 
 
 def test_lib_mismatch_is_not_retried(monkeypatch):
-    """expected_hash 不一致 = 并发写已生效：跳过且不留待补偿意图（不回写陈旧快照）。"""
     key = f"scene-nodes:13:{snw.content_hash('[]')}"
     _clean_key(key)
     _patch_lib(monkeypatch, _FakeLib({"action": "mismatch", "changed": 0, "hash": "h"}))
@@ -86,7 +81,7 @@ def test_lib_mismatch_is_not_retried(monkeypatch):
     from src.kernel.session_manager import db
     row = db.cursor().execute(
         f"SELECT status FROM {cw.LOG_TABLE} WHERE idempotency_key LIKE ?", (f"{key}:%",)).fetchone()
-    assert row[0] == "applied"       # 不进入重试队列
+    assert row[0] == "applied"
 
 
 def test_lib_failure_queues_and_drain_replays(monkeypatch):
@@ -110,7 +105,6 @@ def test_lib_failure_queues_and_drain_replays(monkeypatch):
 
 
 def test_same_content_twice_submits_each_call(monkeypatch):
-    """键不再跨调用去重（状态往复必须能重放），幂等由 lib 原语负责（第二次 skipped）。"""
     lib = _FakeLib()
     _patch_lib(monkeypatch, lib)
     assert snw.write_scene_nodes('[]', 15, "", _FakeCursor(), "now-iso", None) == snw.UPDATED

@@ -1,9 +1,3 @@
-"""云沙箱 claim 门：不可执行任务不消费；local worker 完全不受影响。
-
-用户裁定（2026-12-23）：
-- 只有 runtime_type='cloud' 受此门约束；
-- provider 不可用 / 容量满 / 无可用 LLM → 任务保持 queued（不 claim、attempts 不变）。
-"""
 import pytest
 
 from src.domains.runtime.engine import claim_cloud_gate as g

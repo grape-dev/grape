@@ -1,13 +1,3 @@
-"""Issue #7178：同轮 A2A 派发去重与 supersede/cancel 出口。
-
-覆盖验收：
-- 同 issue + 同目标 agent 同源段（source_seq）在途事件复用，不再并列派发；
-- 新源段落新事件并取代旧在途事件（superseded_by_seq 回填）；
-- a2a status 默认返回全量 events（架构守护 A14/MR !4448：不传参的既有调用方
-  语义回全量），latest_only=true 时每个 (issue, agent) 收敛为一条当前尝试，
-  include_superseded 返回全量并带 effective；
-- supersede/cancel：非终态可写；终态 409；同 seq 重复调用幂等；跨 agent 拒绝。
-"""
 from __future__ import annotations
 
 import json
@@ -20,18 +10,18 @@ for _k in ("DEVOPS_DB_HOST", "DEVOPS_DB_USER", "DEVOPS_DB_PASSWORD",
            "DEVOPS_DB_NAME", "DEVOPS_DB_PORT"):
     os.environ.pop(_k, None)
 
-import pytest  # noqa: E402
+import pytest
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.domains.mgmt.auth.grape_account_db import create_grape_account  # noqa: E402
-from src.domains.runtime.event_store import (  # noqa: E402
+from src.api.db_setup import init_database
+from src.domains.mgmt.auth.grape_account_db import create_grape_account
+from src.domains.runtime.event_store import (
     append_event,
     find_event_by_seq,
     link_superseded_by,
     mark_event_superseded,
     prepare_a2a_round_dedup,
 )
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 init_database()
 
@@ -127,8 +117,7 @@ def test_same_round_active_event_is_reused():
 
 
 def test_no_source_seq_leaves_legacy_dedup_untouched():
-    """无源段 seq 时不得把全部在途事件当新一轮取代（#1667 duplicate/queue 回归）。"""
-    _running("qa")  # source_seq=0
+    _running("qa")
     dedup = prepare_a2a_round_dedup(
         REPO_KEY, f"#{ISSUE}", "qa", {"context": "same context"})
     assert dedup["round"] == 0, dedup
@@ -156,7 +145,6 @@ def test_new_round_supersedes_previous_active_event(client):
     assert [e["seq"] for e in events] == [new], events
     assert events[0]["effective"] is True
 
-    # A14 回归（MR !4448）：不传 latest_only 的既有调用方拿到全量 events。
     default = client.get("/api/a2a/status", headers=_headers,
                          params={"repository": REPO, "issue": ISSUE, "agent": "qa"})
     assert default.status_code == 200, default.text
@@ -236,9 +224,7 @@ def test_cancel_sets_terminal_and_clears_queue(client):
     assert find_event_by_seq(REPO_KEY, running)["status"] == "cancelled"
     assert find_event_by_seq(REPO_KEY, queued)["status"] == "cancelled"
 
-# ── 端到端：走真实 /api/a2a handoff → /api/tasks/complete next_hop ──────────
 def _fake_dispatch(repo_key, seq, *args, **kwargs):
-    """隔离下游 agent 执行：只确认事件已派发，验证派发/去重链路本身。"""
     return {"status": "ok", "seq": int(seq or 0)}
 
 
@@ -294,7 +280,6 @@ def _status(client, include_superseded=False, latest_only=False):
 
 
 def test_handoff_then_next_hop_same_round_reuses(client, monkeypatch):
-    """验收 1：handoff 与同源段 next_hop 收敛为一条在途事件。"""
     _patch_dispatch(monkeypatch)
     source_seq = _source_event()
     hand = _handoff(client, source_seq, "round reuse")
@@ -316,7 +301,6 @@ def test_handoff_then_next_hop_same_round_reuses(client, monkeypatch):
 
 
 def test_next_hop_new_round_supersedes_handoff(client, monkeypatch):
-    """验收 4：不同源段的 next_hop 落新事件并将旧在途事件置 superseded。"""
     _patch_dispatch(monkeypatch)
     old_source = _source_event()
     new_source = _source_event()
@@ -338,7 +322,6 @@ def test_next_hop_new_round_supersedes_handoff(client, monkeypatch):
 
     body = _status(client, latest_only=True).json()
     assert [e["seq"] for e in body["events"]] == [new_seq], body
-    # A14（MR !4448）：默认（不带 latest_only）回全量，含被取代旧事件。
     body_full = _status(client).json()
     assert sorted(e["seq"] for e in body_full["events"]) == sorted([old_seq, new_seq]), body_full
     full = _status(client, include_superseded=True).json()
@@ -349,10 +332,8 @@ def test_next_hop_new_round_supersedes_handoff(client, monkeypatch):
 
 
 def test_next_hop_idempotent_conflict_reports_actual_superseded(client, monkeypatch):
-    """幂等键命中返回负 seq 时锁内仍取代了在途旧事件，回执须回传实际取代列表。"""
     _patch_dispatch(monkeypatch)
     old = _running("qa", source_seq=120)
-    # 预先落一条同幂等键的已完成事件：重试交棒会撞键返回其负 seq。
     settled = append_event(
         repo_key=REPO_KEY, event_type="a2a_event", title="A2A: qa",
         issue_id=f"#{ISSUE}", source="a2a", agent_type="qa",
@@ -373,7 +354,6 @@ def test_next_hop_idempotent_conflict_reports_actual_superseded(client, monkeypa
 
 
 def test_same_round_different_intent_is_not_reused():
-    """Spec: 同源段不同诉求不得复用，应把旧事件列为待取代。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM events WHERE repo_key=?", (REPO_KEY,))
@@ -399,7 +379,6 @@ def test_same_round_different_intent_is_not_reused():
 
 
 def test_handoff_same_round_same_context_reuses(client, monkeypatch):
-    """同源段同上下文二次 handoff 命中 guard 同轮复用，回传 reused=true。"""
     _patch_dispatch(monkeypatch)
     source_seq = _source_event()
     first = _handoff(client, source_seq, "same requirement")
@@ -417,7 +396,6 @@ def test_handoff_same_round_same_context_reuses(client, monkeypatch):
 
 
 def test_handoff_new_round_supersedes_active_with_superseded_old(client, monkeypatch):
-    """同上下文新源段 handoff 落新事件并取代旧在途事件，回传 superseded_old。"""
     _patch_dispatch(monkeypatch)
     old_source = _source_event()
     new_source = _source_event()
@@ -438,7 +416,6 @@ def test_handoff_new_round_supersedes_active_with_superseded_old(client, monkeyp
 
 
 def test_handoff_same_round_updated_context_supersedes(client, monkeypatch):
-    """同源段诉求更新时不得复用，落新事件并取代旧在途事件。"""
     _patch_dispatch(monkeypatch)
     source_seq = _source_event()
     first = _handoff(client, source_seq, "first requirement")
@@ -456,7 +433,6 @@ def test_handoff_same_round_updated_context_supersedes(client, monkeypatch):
 
 
 def test_explicit_handoff_over_auto_event_same_round_supersedes(client):
-    """显式 handoff 覆盖同轮既有 auto_advance 事件时 context 差异须判冲突。"""
     auto = append_event(
         repo_key=REPO_KEY, event_type="a2a_event", title="A2A: qa",
         issue_id=f"#{ISSUE}", source="a2a", agent_type="qa",
@@ -488,7 +464,6 @@ def test_supersede_timeout_terminal_409(client):
 
 
 def test_next_hop_dispatch_failed_reports_superseded_old(client, monkeypatch):
-    """派发失败路径同样回传锁内已实际取代的旧事件 seq。"""
     import src.domains.runtime.a2a_dispatch as dispatch_mod
     old = _running("qa", source_seq=111)
     new_source = _source_event()

@@ -1,22 +1,14 @@
-"""迁移登记守卫：`src/**/migrations/*.py` 的 MIGRATION 必须被 `db_setup` 引用。
-
-不变式：登记缺失的迁移模块是死代码 —— 新装库与升级库都不建表，写路径把失败吞成 WARNING，
-端到端表现为 `no such table`；既有「同号异名」检查拦不住这类缺失，因此单列此守卫。
-
-纪律：新增迁移模块必须同时登记；确属历史遗留（已废弃且不入库）的模块进 LEGACY_ALLOWLIST 并写明原因。
-"""
 import pathlib
 import re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 DB_SETUP = ROOT / "src/api/db_setup.py"
 
-#: 历史遗留：模块仍在树里但登记已撤（拆/弃用），不入库、不建表。
 LEGACY_ALLOWLIST = {
-    "src/domains/runtime/migrations/ensure_pr_review_dedupe_guard_table.py",  # 建表并入 schema_ddl
-    "src/domains/runtime/migrations/sandbox_lifecycle_events_table.py",       # 同上
-    "src/domains/mgmt/migrations/drop_same_domain_links.py",                  # 破坏性 DDL 已回滚
-    "src/domains/mgmt/migrations/seed_platform_bot_from_file.py",             # 启动期 seed 取代
+    "src/domains/runtime/migrations/ensure_pr_review_dedupe_guard_table.py",
+    "src/domains/runtime/migrations/sandbox_lifecycle_events_table.py",
+    "src/domains/mgmt/migrations/drop_same_domain_links.py",
+    "src/domains/mgmt/migrations/seed_platform_bot_from_file.py",
 }
 
 
@@ -33,12 +25,6 @@ def _migrations():
 
 
 def test_post_check_logs_use_the_registered_version():
-    """`post_check` 日志里的迁移号必须与登记的 `version` 一致。
-
-    改号时只改 `db_setup.register_migration` 一处，会留下 post_check 日志里的旧号：
-    排障时按日志认错迁移。模块注释里引用历史号属正常，因此只守 post_check 这层
-    功能性字符串。
-    """
     stale = []
     for rel, (ver, _name) in _migrations().items():
         src = (ROOT / rel).read_text(encoding="utf-8")
@@ -63,14 +49,12 @@ def test_every_migration_module_is_registered():
 
 
 def test_allowlist_entries_still_exist():
-    """白名单只允许「模块仍在树里但不登记」，模块被删了就把条目删掉。"""
     paths = set(_migrations())
     stale = [p for p in LEGACY_ALLOWLIST if p not in paths]
     assert not stale, f"LEGACY_ALLOWLIST 有过期条目（模块已不存在）：{stale}"
 
 
 def test_no_duplicate_version_with_different_name():
-    """同号异名会让版本表判「已执行」而永久跳过后者（既有守卫只记 ERROR，不阻断）。"""
     src = DB_SETUP.read_text(encoding="utf-8")
     seen = {}
     clashes = []

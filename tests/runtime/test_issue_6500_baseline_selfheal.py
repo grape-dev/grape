@@ -1,11 +1,3 @@
-"""Issue #6500：workspace baseline mismatch 自动恢复（决定/应用分离）+ 派发前预检。
-
-覆盖 Spec（Issue 评论 208558372）验收：
-1. baseline mismatch 时自动重置/重放 dirty patch，重试一次再判死（决定/执行分离）；
-2. 派发前工作区一致性预检：head 可解析、无占用（Windows 占用/残留锁走重建而非判死）；
-3. mismatch 文案全量透出 ahead/behind（消除 200 字符截断误读）；
-4. 重置保留 dirty.patch/untracked 快照（对齐 #6372）。
-"""
 import os
 import subprocess
 
@@ -83,9 +75,6 @@ def _corrupt_head(wt):
         f.write("ref: refs/heads/nonexistent\n")
 
 
-# --------------------------------------------------------------------------
-# 1) 派发前一致性预检
-# --------------------------------------------------------------------------
 
 def test_precheck_ok_for_healthy_worktree(git_src):
     wt = _wt("6500a")
@@ -115,27 +104,21 @@ def test_precheck_detects_occupied_lock(git_src):
     assert res["lock_files"], "必须报告占用的锁文件"
 
 
-# --------------------------------------------------------------------------
-# 2) 决定/执行分离：head 篡改 → 自动重建成功而非 failed
-# --------------------------------------------------------------------------
 
 def test_ensure_recovers_corrupted_head_instead_of_failing(git_src):
     wt = _wt("6500d")
     _corrupt_head(wt)
     _advance_base(git_src, "v2")
-    # 旧行为：直接抛 WorkspaceBaselineError（head_unreachable）判死。
     got = repogit.ensure_issue_worktree(REPO, "coding", "6500d")
     assert got == wt, "head 篡改后应自动重建并返回工作区"
     assert _git(["rev-parse", "HEAD"], wt).returncode == 0, "HEAD 必须已修复可解析"
     ahead, behind = _counts(wt)
     assert behind == 0, "重建后必须对齐基线"
-    # 自动恢复由「预检→重建」或「决定/应用→重建」其一完成，二者都不得判死。
     _m = repogit.workspace_metrics()
     assert (_m["precheck_rebuild"] >= 1 or _m["baseline_recovery_succeeded"] >= 1)
 
 
 def test_try_baseline_recovery_dirty_worktree(git_src):
-    """包装层恢复：脏工作区 mismatch → 存档+重置+重放后返回工作区（重试一次）。"""
     wt = _wt("6500r")
     with open(os.path.join(wt, "a.txt"), "w", encoding="utf-8") as f:
         f.write("local-edit")
@@ -164,9 +147,6 @@ def test_ensure_recovers_stale_lock_by_rebuild(git_src):
     assert _git(["rev-parse", "HEAD"], wt).returncode == 0
 
 
-# --------------------------------------------------------------------------
-# 3) 重置保留 dirty.patch/untracked 快照并重放
-# --------------------------------------------------------------------------
 
 def test_decide_reset_replay_for_dirty_worktree(git_src):
     wt = _wt("6500f")
@@ -188,7 +168,7 @@ def test_apply_dirty_reconcile_preserves_snapshot_and_replays(git_src):
         f.write("local-edit")
     with open(os.path.join(wt, "untracked.txt"), "w", encoding="utf-8") as f:
         f.write("u")
-    _advance_base(git_src, "v2")  # 基线只新增文件，不触碰 a.txt → 补丁可干净重放
+    _advance_base(git_src, "v2")
     _git(["fetch", "origin", "main"], wt)
 
     dec = wg.decide_baseline_recovery_reconcile(
@@ -198,19 +178,13 @@ def test_apply_dirty_reconcile_preserves_snapshot_and_replays(git_src):
         wt, REPO, "6500g", "coding", dec, reason="baseline_mismatch_rebuild")
     assert res["ok"], res
     assert res["behind"] == 0
-    # 未提交改动被重放（内容保留）
     with open(os.path.join(wt, "a.txt"), encoding="utf-8") as f:
         assert f.read() == "local-edit"
-    # 未跟踪文件不受 reset 影响，仍在现场
     assert os.path.isfile(os.path.join(wt, "untracked.txt"))
-    # 归档快照（dirty.patch / manifest）已落盘（对齐 #6372）
     assert res["dirty_patch"] and os.path.isfile(res["dirty_patch"])
     assert res["archive_dir"] and os.path.isdir(res["archive_dir"])
 
 
-# --------------------------------------------------------------------------
-# 4) 边界：有未推送本地提交的真分叉仍 fail-closed（不因新逻辑丢提交）
-# --------------------------------------------------------------------------
 
 def test_committed_divergence_still_fails_closed(git_src):
     wt = _wt("6500h")
@@ -231,9 +205,6 @@ def test_decide_unrecoverable_for_committed_divergence(git_src):
     assert dec["action"] == wg.BASELINE_RECOVERY_UNRECOVERABLE
 
 
-# --------------------------------------------------------------------------
-# 5) mismatch 文案全量透出 ahead/behind（消除 200 字符截断）
-# --------------------------------------------------------------------------
 
 def test_baseline_error_full_ahead_behind_no_truncation():
     err = WorkspaceBaselineError(6500, "/tmp/wt", "weekly-mys",

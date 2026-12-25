@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""流水线窗口下推在 MySQL 上不得 1248（派生表缺别名 → fallback 全仓 → 4s）。
-
-现象：/api/pipeline/{owner}/{repo} 每次 3.8~4.5s；日志 60 次
-``pipeline window pushdown failed, fallback to full load:
-(1248, 'Every derived table must have its own alias')``
-——`_pipeline_window` 的 COUNT 子查询没给派生表起别名，MySQL 直接拒绝，
-调用方 except 捕获后 `_pushdown_ok=False`，退化成全仓加载
-（该仓 6381 行 events、1611 个 issue 逐条构建流水线）。
-"""
 import sqlite3
 
 import pytest
@@ -29,14 +19,12 @@ def _make_db():
 
 
 def test_pipeline_window_count_sql_has_derived_table_alias():
-    """COUNT 子查询必须带别名（MySQL 1248 守护）。"""
     import inspect
     import re
 
     from src.domains.runtime.routes import pipeline as pl
 
     src = inspect.getsource(pl._pipeline_window)
-    # 派生表必须收口为 ") AS total_window"（MySQL 1248 守护）
     assert "GROUP BY e.issue_id) AS total_window" in src or re.search(
         r"GROUP BY e\.issue_id\)\s+AS\s+\w+", src), (
         "COUNT 派生表缺别名 → MySQL 1248 → fallback 全仓加载（4s）")
@@ -66,5 +54,4 @@ def test_pipeline_window_returns_without_exception(monkeypatch):
     win, total, failed = pl._pipeline_window(["gitcode:o/r"], "", 10)
     assert sorted(win) == ["#1", "#2", "#3"], f"窗口应含 3 个非审计 issue: {win}"
     assert total == 3
-    # 第三返回值是 (issue_id, agent_type) 失败对，供调用方按场景节点集合收口
     assert ("#2", "vod") in failed

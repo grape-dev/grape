@@ -1,18 +1,3 @@
-"""Issue #3348: BOT_USERNAME 注入值收敛 + 平台有效性校验。
-
-背景：任务 t_c2a24ae42f99 注入 BOT_USERNAME=my_grape_bot（来自 host_user
-external_login 兜底），GitCode 上不存在该用户，issues update assignee 返回
-404 USER_NOT_FOUND，labels+body+assignee 单请求整体失败。
-
-验收（Issue 评论 Spec）：
-1. 取值仅两级：managed_repos.bot_username → 全局 bot username；host_user
-   external_login 不再是来源。
-2. 注入前平台校验：用户存在、类型 User（Organization 拒绝）、可被分配；
-   无效 → 注入空串 + WARN，不透传下游。
-3. agent_logs 写入 BOT_USERNAME_SOURCE=managed_repo|global|none。
-4. 覆盖：两级命中、host_user 不再作为来源、组织名拒绝、不存在用户拒绝、
-   网络异常 fail-open、60s TTL 缓存生效、无效值不触发下游 assignee update。
-"""
 import logging
 
 import pytest
@@ -35,7 +20,6 @@ def _clear_validation_cache():
 
 
 def _patch_platform(monkeypatch, *, data=None, exc=None, token="bot-token"):
-    """替换 bot token 与平台客户端，返回调用计数。"""
     calls = {"user": 0}
 
     monkeypatch.setattr(
@@ -55,7 +39,6 @@ def _patch_platform(monkeypatch, *, data=None, exc=None, token="bot-token"):
     return calls
 
 
-# ─────────────────────────── 取值收敛：两级来源 ───────────────────────────
 
 class TestResolveBotUsernameSource:
     def test_managed_repo_level_hit(self, monkeypatch):
@@ -89,7 +72,6 @@ class TestResolveBotUsernameSource:
         assert _resolve_bot_username_info(REPO_KEY) == ("grape_bot", "global")
 
     def test_host_user_external_login_not_source(self, monkeypatch):
-        """Issue #3348 核心回归：全局缺失时不再回落 host_user external_login。"""
         import src.domains.mgmt.auth.grape_account_db as gdb
         import src.domains.mgmt.user.db as udb
         from src.kernel.session_manager import db, db_lock
@@ -109,7 +91,6 @@ class TestResolveBotUsernameSource:
         assert calls == {"host": 0, "links": 0}
 
 
-# ─────────────────────────── 平台校验 ───────────────────────────
 
 class TestValidateBotUsername:
     def test_user_exists_and_is_user_type(self, monkeypatch):
@@ -131,13 +112,11 @@ class TestValidateBotUsername:
         assert _validate_bot_username(REPO_KEY, "grape_bot") == (False, "not_assignable")
 
     def test_platform_assignable_flag_false_rejected(self, monkeypatch):
-        """复审 Spec②：平台返回可指派标记时按标记判定，而非只看 blocked/state。"""
         _patch_platform(monkeypatch,
                         data={"login": "grape_bot", "type": "User", "assignable": False})
         assert _validate_bot_username(REPO_KEY, "grape_bot") == (False, "not_assignable")
 
     def test_typeless_user_response_not_rejected(self, monkeypatch):
-        """Gitee/GitCode 部分响应无 type 字段时不应误判为组织。"""
         _patch_platform(monkeypatch, data={"login": "grape_bot"})
         assert _validate_bot_username(REPO_KEY, "grape_bot") == (True, "ok")
 
@@ -155,7 +134,6 @@ class TestValidateBotUsername:
         assert calls["user"] == 0
 
     def test_blocked_string_false_not_rejected(self, monkeypatch):
-        """复审 Spec②：blocked 为字符串 "false" 时不得误判为不可指派。"""
         _patch_platform(monkeypatch,
                         data={"login": "grape_bot", "type": "User", "blocked": "false"})
         assert _validate_bot_username(REPO_KEY, "grape_bot") == (True, "ok")
@@ -166,7 +144,6 @@ class TestValidateBotUsername:
         assert _validate_bot_username(REPO_KEY, "grape_bot") == (False, "not_assignable")
 
     def test_network_error_fail_open_not_cached(self, monkeypatch):
-        """复审 Spec④：fail-open 结果不缓存，瞬时故障后下一次立即重试。"""
         calls = _patch_platform(monkeypatch, exc=RuntimeError("connection reset"))
         valid, reason = _validate_bot_username(REPO_KEY, "grape_bot")
         assert valid is True and reason.startswith("fail_open:")
@@ -191,7 +168,6 @@ class TestValidateBotUsername:
         assert calls["user"] == 2, "TTL 过期后应重新校验"
 
 
-# ─────────────────────────── 注入 + 可观测 ───────────────────────────
 
 class TestInjectAndObservability:
     def test_invalid_username_injects_empty_and_warns(self, monkeypatch, caplog):
@@ -209,11 +185,6 @@ class TestInjectAndObservability:
         assert any("my_grape_bot" in m and "user_not_found" in m for m in messages), messages
 
     def test_invalid_username_contract_degrades_to_empty(self, monkeypatch):
-        """无效候选值 → 注入空串（issue-cli 对空值降级，不再发起 assignee update）。
-
-        复审：不再用本地复刻的下游实现做自证式断言，只断言注入契约本身——
-        空 BOT_USERNAME 即下游技能文档化的降级输入。
-        """
         monkeypatch.setattr(ep, "_resolve_bot_username_info",
                             lambda _rk: ("my_grape_bot", "global"))
         monkeypatch.setattr(ep, "_validate_bot_username",
@@ -240,7 +211,6 @@ class TestInjectAndObservability:
 
     @pytest.mark.parametrize("source", ["managed_repo", "global"])
     def test_source_env_recorded_without_agent_logs(self, monkeypatch, source):
-        """复审 Spec③：worker/autopilot 注入点不传 agent_logs，也须能从 env 快照查到来源。"""
         monkeypatch.setattr(ep, "_resolve_bot_username_info",
                             lambda _rk: ("grape_bot", source))
         monkeypatch.setattr(ep, "_validate_bot_username", lambda _rk, _u: (True, "ok"))
@@ -278,7 +248,6 @@ class TestInjectAndObservability:
         assert any("BOT_USERNAME_SOURCE=explicit" in (e.get("msg") or "") for e in logs), logs
 
     def test_empty_explicit_env_not_marked_explicit(self, monkeypatch):
-        """复审：复用 env 里残留的空 BOT_USERNAME 应为 none，而非 explicit。"""
         monkeypatch.setattr(ep, "get_agent_display_name", lambda _at: "Issue Agent")
         env = {"BOT_USERNAME": ""}
         source = _inject_bot_agent_env(env, REPO_KEY, "issue")
@@ -287,7 +256,6 @@ class TestInjectAndObservability:
         assert source == "none"
 
     def test_stale_source_refreshed(self, monkeypatch):
-        """复审：env 残留旧来源时按本次结果刷新（不再 setdefault 保留旧值）。"""
         monkeypatch.setattr(ep, "_resolve_bot_username_info",
                             lambda _rk: ("grape_bot", "global"))
         monkeypatch.setattr(ep, "_validate_bot_username", lambda _rk, _u: (True, "ok"))
@@ -298,7 +266,6 @@ class TestInjectAndObservability:
         assert env["BOT_USERNAME_SOURCE"] == "global"
 
     def test_cache_prunes_expired_entries(self, monkeypatch):
-        """复审：过期缓存项需回删，避免 repo×username 组合无限增长。"""
         calls = _patch_platform(monkeypatch, data={"login": "grape_bot", "type": "User"})
         clock = {"now": 1000.0}
         monkeypatch.setattr(ep.time, "time", lambda: clock["now"])

@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 
 log = logging.getLogger("devops-bot")
 
-# 对外接入契约：消费方只依赖 __all__ 列出的符号。
 __all__ = [
     "STATUS_RUNNING",
     "STATUS_SUCCESS",
@@ -44,7 +43,6 @@ FIELD_UPDATED_AT = "updated_at"
 FIELD_STATUS = "status"
 FIELD_STATE = "state"
 
-# 内部字段：只用于审计/回溯上一轮，``expose_stage_meta`` 不下发，避免被当作本轮结果。
 PREV_FIELD_OUTPUT_HASH = "prev_output_hash"
 PREV_FIELD_UPDATED_AT = "prev_updated_at"
 
@@ -153,7 +151,7 @@ def read_json(path, default=None) -> dict:
             data = json.load(f)
     except FileNotFoundError:
         return fallback
-    except (ValueError, OSError) as e:  # noqa: BLE001 - 读失败降级为空快照
+    except (ValueError, OSError) as e:
         log.warning(f"run_stage_meta: read failed path={path}: {e}")
         return fallback
     return data if isinstance(data, dict) else fallback

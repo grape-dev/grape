@@ -1,11 +1,3 @@
-"""Issue #697：巡检重复判定双维度（根因对比 + 疑似重复降级 + owner 确认门禁）回归测试。
-
-覆盖（prompt 侧规则已按运维决定回退，本文件只锁代码侧行为）：
-1. parse_findings 透传 dedup_level/dedup_note（疑似重复差异说明），未知级别 fail-closed。
-2. dispatch 门禁：suspected_duplicate 未确认 → 409；owner 确认后放行并落标记。
-3. 派发描述追加判定级别与差异说明（证据链）。
-4. 级别归一/门禁判定辅助函数（scheduler 单一事实源）。
-"""
 import importlib.util
 import logging
 import os
@@ -20,14 +12,12 @@ sys.path.insert(0, SRC_DIR)
 
 _log = logging.getLogger("test_issue_697")
 
-# ===== 2/3. scheduler：执行 prompt 注入 + findings 透传 =====
 
 _SCHED = None
 
 
 @pytest.fixture(scope="module")
 def sched():
-    """Load scheduler.py standalone with stubbed config/session_manager（同 test_autopilot_feishu_notify）."""
     global _SCHED
     if _SCHED is not None:
         yield _SCHED
@@ -76,7 +66,6 @@ class TestSchedulerDedupRule:
         assert f["dedup_note"] == ""
 
     def test_parse_findings_unknown_level_fail_closed(self, sched):
-        """LLM 拼错 dedup_level（非法枚举）→ 解析层即降级 suspected_duplicate（fail-closed）。"""
         out = ('<!-- autopilot-findings\n'
                '{"result":"warning","summary":"s1","findings":[{"id":"f1","title":"t","description":"d",'
                '"dedup_level":"suspected"}]}\n-->')
@@ -84,7 +73,6 @@ class TestSchedulerDedupRule:
         assert f["dedup_level"] == "suspected_duplicate"
 
     def test_parse_findings_truncates_long_note(self, sched):
-        """dedup_note 在解析层限长（写入公开 Issue 描述前的防线）。"""
         import json as _json
         payload = {"result": "warning", "summary": "s1", "findings": [
             {"id": "f1", "title": "t", "description": "d",
@@ -97,13 +85,11 @@ class TestSchedulerDedupRule:
         assert sched.normalize_dedup_level("") == ""
         assert sched.normalize_dedup_level(None) == ""
         assert sched.normalize_dedup_level("Exact_Duplicate") == "exact_duplicate"
-        assert sched.normalize_dedup_level("suspected") == "suspected_duplicate"  # 未知 fail-closed
-        # 并入门禁：疑似未确认拒绝，确认放行
+        assert sched.normalize_dedup_level("suspected") == "suspected_duplicate"
         assert sched.dedup_auto_merge_allowed("suspected_duplicate", False) is False
         assert sched.dedup_auto_merge_allowed("suspected_duplicate", True) is True
         assert sched.dedup_auto_merge_allowed("", False) is True
 
-# ===== 4/5. routes/autopilot.py：dispatch 门禁 + 描述证据链 =====
 
 @pytest.fixture(scope="module")
 def ap():
@@ -122,7 +108,7 @@ class TestDispatchGuard:
     def test_suspected_confirmed_passes(self, ap):
         finding = {"id": "f1", "dedup_level": "suspected_duplicate", "dedup_note": "根因不一致",
                    "dedup_confirmed": True}
-        ap._dedup_dispatch_guard(finding, dedup_confirmed=False)  # 已确认 → 不抛
+        ap._dedup_dispatch_guard(finding, dedup_confirmed=False)
 
     def test_exact_duplicate_passes_without_confirmation(self, ap):
         finding = {"id": "f1", "dedup_level": "exact_duplicate"}
@@ -132,7 +118,6 @@ class TestDispatchGuard:
         ap._dedup_dispatch_guard({}, dedup_confirmed=False)
 
     def test_unknown_level_fail_closed(self, ap):
-        """LLM 拼错/漏发非空 dedup_level → fail-closed 按 suspected 处理（409）。"""
         for bad in ("suspected", "SUSPECTED_DUPLICATE ", "duplicate?", "exact"):
             finding = {"id": "f1", "dedup_level": bad}
             with pytest.raises(Exception) as ei:
@@ -152,7 +137,6 @@ class TestDispatchGuard:
         assert len(seg) == 200
 
     def test_confirmation_persisted_even_if_issue_create_fails(self, ap, monkeypatch):
-        """Issue #697：owner 确认标记先于建 Issue 落库，建 Issue 失败（issue_number=0）不丢确认。"""
         import asyncio
         import sqlite3
         import json as _json
@@ -180,7 +164,6 @@ class TestDispatchGuard:
         assert not f.get("dispatched_issue_number")
 
     def test_confirmed_by_sanitized(self, ap):
-        """dedup_confirmed_by 非自由文本：压平限长。"""
         assert ap.sanitize_dedup_confirmed_by(" a\n b " + "x" * 100) == "a b " + "x" * 60
 
     def test_append_dedup_note_evidence_chain(self, ap):

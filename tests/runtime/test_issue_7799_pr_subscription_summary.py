@@ -1,9 +1,3 @@
-"""Issue #7799: PR subscription summary materialization invariants.
-
-Covers: dirty-queue rebuild (raw SQL inserts/updates caught by SQLite triggers),
-one summary row per PR independent of event volume, recent/failure aggregates,
-and disposal-driven card status refresh.
-"""
 import json
 import sqlite3
 
@@ -131,7 +125,6 @@ def test_one_summary_row_independent_of_event_volume(conn):
     assert len(meta["recent"]) == 50
     assert meta["latest"]["status"] == "completed"
 
-    # Doubling event volume keeps the summary row count at one (O(PR), not O(events)).
     for i in range(50):
         _insert(conn, "completed", f"extra-{i}")
     _flush_summary(cur, [RK])
@@ -355,8 +348,6 @@ def test_migration_ensure_backfills_and_raises_on_failure(conn, monkeypatch):
 
 
 def test_flush_backfills_existing_schema_when_state_uninitialized(conn):
-    # Schema/tables already exist (fixture created them), but no state row: the
-    # dirty event must still trigger a full backfill instead of being skipped.
     _insert_under(conn, RK, 7820, "completed")
     c = conn.cursor()
     conn.execute("DELETE FROM grape_t_pr_subscription_state WHERE repo_key=?", ("test/i7799",))
@@ -371,7 +362,6 @@ def test_multi_key_alias_merges_history_and_disposition(conn):
     fail_seq = _insert_under(conn, RK, PR, "failed", payload={"head_sha": "abc1234"})
     _insert_under(conn, RK_ALIAS, PR, "failed", payload={"head_sha": "abc1234"})
     cur = conn.cursor()
-    # Disposition lands on the other candidate key; rebuild must still see it.
     conn.execute(
         "INSERT INTO grape_t_pr_failure_disposition (id, repo_key, pr_number, event_seq) "
         "VALUES (?,?,?,?)", ("d-alias-1", RK_ALIAS, PR, fail_seq))

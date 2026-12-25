@@ -1,12 +1,3 @@
-"""scan 租约修复回归：未过期不回收 / 过期回队列或 DLQ / 等待线程超时不落 failed / 成功回报触发 reconcile。
-
-用真实 SQLite + mgmt public 函数，不启动 Worker。覆盖本轮 review 里的 scan 租约修复：
-- ``_expire_stale_scan_jobs`` 只看 running 且 lease 已过期（或无 lease 且创建超时）的 scan job，
-  未过期 lease 不得被回收；
-- 过期 lease 回 queued（再次 claim 时 attempt+1），attempt 已耗尽则进 dead_letter；
-- ``_wait_scan_job`` 超时只等待租约回收，不得把 job 改成 failed；
-- Worker 回报 scan 成功时调用 ``reconcile_sandbox_scan_result``，计数落库走同一跳。
-"""
 from __future__ import annotations
 
 import time
@@ -60,7 +51,6 @@ def _row(job_id: str) -> dict:
 
 
 def test_unexpired_lease_is_not_reclaimed(monkeypatch):
-    """running 且 lease 尚未过期 -> 保持 running，不回收、不改 attempt。"""
     monkeypatch.setattr(tpl, "_maybe_purge_scan_jobs", lambda: None)
     job_id = "scan-lease-unexpired"
     _insert(job_id, lease_until=_now(3600), attempt=1, claimed_by="w-live")
@@ -77,7 +67,6 @@ def test_unexpired_lease_is_not_reclaimed(monkeypatch):
 
 
 def test_expired_lease_requeues_and_reclaim_bumps_attempt(monkeypatch):
-    """running 且 lease 已过期 -> 回 queued；下一次 claim 时 attempt+1。"""
     monkeypatch.setattr(tpl, "_maybe_purge_scan_jobs", lambda: None)
     job_id = "scan-lease-expired"
     _insert(job_id, lease_until=_now(-3600), attempt=1, claimed_by="w-dead")
@@ -97,7 +86,6 @@ def test_expired_lease_requeues_and_reclaim_bumps_attempt(monkeypatch):
 
 
 def test_expired_lease_exhausted_attempts_goes_dead_letter(monkeypatch):
-    """租约过期且 attempt 已达 max_attempts -> dead_letter，不再回队列空转。"""
     monkeypatch.setattr(tpl, "_maybe_purge_scan_jobs", lambda: None)
     job_id = "scan-lease-exhausted"
     _insert(job_id, lease_until=_now(-3600), attempt=5, max_attempts=5,
@@ -112,7 +100,6 @@ def test_expired_lease_exhausted_attempts_goes_dead_letter(monkeypatch):
 
 
 def test_wait_scan_job_timeout_does_not_mark_failed(monkeypatch):
-    """等待线程超时只返回，状态交给租约回收，不得单方面落 failed。"""
     job_id = "scan-lease-wait-timeout"
     _insert(job_id, lease_until=_now(-3600), attempt=1, claimed_by="w-slow")
     before = _row(job_id)
@@ -134,7 +121,6 @@ def test_wait_scan_job_timeout_does_not_mark_failed(monkeypatch):
 
 
 def test_report_scan_success_calls_reconcile(monkeypatch):
-    """Worker 回报 scan succeeded -> 调 reconcile_sandbox_scan_result 并标记 succeeded。"""
     job_id = "scan-lease-report-ok"
     _insert(job_id, status="running", lease_until=_now(3600), attempt=1,
             claimed_by="w-scan")
@@ -157,7 +143,6 @@ def test_report_scan_success_calls_reconcile(monkeypatch):
 
 
 def test_wait_scan_job_skips_job_already_written_back(monkeypatch):
-    """report 侧已 reconcile（result 带 scan 计数快照）→ 等待线程不得再跑一次。"""
     job_id = "scan-lease-wait-written"
     _insert(job_id, status="succeeded", attempt=1, claimed_by="w-scan")
     import json as _json
@@ -175,7 +160,6 @@ def test_wait_scan_job_skips_job_already_written_back(monkeypatch):
 
 
 def test_wait_scan_job_reconciles_succeeded_without_writeback_marker(monkeypatch):
-    """没有 writeback 标记的 succeeded 行（旁路写终态/历史行）仍兜底 reconcile 一次。"""
     job_id = "scan-lease-wait-legacy"
     _insert(job_id, status="succeeded", attempt=1, claimed_by="w-scan")
     calls = []

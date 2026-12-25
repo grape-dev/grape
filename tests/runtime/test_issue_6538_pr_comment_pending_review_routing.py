@@ -1,10 +1,3 @@
-"""pending_review 阶段 PR 评论按审核点 owner 路由（Issue #6538）。
-
-- 人类 PR 评论（note_hook_pr）在 pending_review → review point owner_agent；owner 缺省 qa
-- 哨兵 owner（非 agent 值）保持不分发
-- Issue 评论原行为不变
-- bot 自循环与订阅去重不在本改动路径内，由既有端到端用例覆盖
-"""
 import os
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")

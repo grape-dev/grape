@@ -1,15 +1,3 @@
-"""Issue #6811：release guard 只读查询在 MySQL 后端下必须用游标协议取句柄。
-
-`_runtime_read` 选出的包装/未包装连接没有 `.execute`，仅 `cursor().execute`
-可用；回调里直调 `conn.execute` 会抛 `'Connection' object has no attribute
-'execute'`，被 fail-open 捕获后跨单写守卫被静默关闭。各用例分别守住：
-- own_dsn=true（MySQL 路由）且句柄只有 `cursor().execute` 时查询成功、不进入 fail-open；
-- 同源句柄的 issue 卡存在性探测同样走游标协议；
-- 守卫恢复后越单写不再放行（reason 命中 target，且有 reason_hint）；
-- fail-open 以 ERROR 上报并计入指标，避免降级无声；
-- 跨单审计在 cursor-only 句柄下写入成功且只提交一次；
-- 审计缺列回退时先回滚、另取游标写旧列，而非复用已报错的游标。
-"""
 import logging
 
 import pytest
@@ -29,7 +17,6 @@ class _NullLock:
 
 
 class _CursorOnlyCursor:
-    """只有 execute/fetchone/close 的游标；按 SQL 返回预置结果。"""
 
     def __init__(self, conn):
         self._conn = conn
@@ -61,7 +48,6 @@ class _CursorOnlyCursor:
 
 
 class _CursorOnlyHandle:
-    """模拟 MySQL 后端拿到的连接：没有 execute，只能 cursor()。"""
 
     def __init__(self):
         self.executed = []
@@ -86,7 +72,7 @@ class _CursorOnlyHandle:
 @pytest.fixture
 def mysql_cursor_only(monkeypatch):
     handle = _CursorOnlyHandle()
-    monkeypatch.setattr(sm, "_db_path", "")  # 跳过 sqlite 只读快路径
+    monkeypatch.setattr(sm, "_db_path", "")
     monkeypatch.setattr(sm, "_is_mysql_backend", lambda: True, raising=False)
     monkeypatch.setattr(db_registry, "uses_own_dsn", lambda d: d == "runtime")
     monkeypatch.setattr(db_registry, "domain_db", lambda d: handle if d == "runtime" else None)
@@ -117,7 +103,6 @@ def test_task_issue_card_exists_on_cursor_only_handle(mysql_cursor_only):
 
 
 def test_resolved_task_issue_still_blocks_mismatched_write(mysql_cursor_only):
-    """守卫恢复后：任务 Issue 能解析 → 越单写判定为 target 冲突且带 reason_hint。"""
     task_issue = release_guard.resolve_session_task_issue(_worker_user())
     assert task_issue == 6811
 

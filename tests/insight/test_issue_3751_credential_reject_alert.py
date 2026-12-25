@@ -1,19 +1,11 @@
-"""Issue #3751：同 (凭据指纹, 来源 IP) 拒绝速率告警（指标 + 种子规则 + 生命周期）。
-
-钉死四件事：
-1. 指标 `runtime_credential_rejected` 只数近 10 分钟、按 (token_fp, ip) 维度（不跨维聚合）；
-2. 种子规则 `runtime_credential_rejected_repeat` 字段与需求一致（gt 5 / 600s / platform / warning）；
-3. 平台规则「每维一条事件」：dim_key=`cred:<fp>@ip:<ip>`，不同 IP / 不同指纹各开一条；
-4. **能回落**：拒绝停掉后指标归 0，已 firing 的事件转 resolved（存在期 30 分钟 > 窗口 10 分钟）。
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import alerts as al  # noqa: E402
-from src.domains.insight.observability import runtime_credential_rejects as rr  # noqa: E402
+from src.domains.insight.observability import alerts as al
+from src.domains.insight.observability import runtime_credential_rejects as rr
 
 RULE = "runtime_credential_rejected_repeat"
 FP = "sha256:0123456789ab"
@@ -55,7 +47,6 @@ def _insert(n, token_fp=FP, ip=IP, seconds_ago=0, reason="not_found"):
 
 
 def _age_all(minutes):
-    """把全部拒绝行的时间推到 `minutes` 分钟前（模拟「重试已停止」）。"""
     from src.kernel.session_manager import db, db_lock
     ts = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
     with db_lock:
@@ -146,7 +137,7 @@ class TestLifecycle:
 
     def test_fires_per_dimension_and_ignores_low_volume(self):
         _insert(11, FP, IP)
-        _insert(5, FP2, IP2)                       # 未达阈值
+        _insert(5, FP2, IP2)
         al.evaluate_rules()
         firing = [e for e in _events(status="firing")]
         assert len(firing) == 1, firing
@@ -167,7 +158,6 @@ class TestLifecycle:
         _insert(11, FP, IP)
         al.evaluate_rules()
         assert len(_events(status="firing")) == 1
-        # 重试停止：滑出 10 分钟统计窗口，但仍在 30 分钟维度存在期内
         _age_all(minutes=15)
         al.evaluate_rules()
         assert len(_events(status="firing")) == 0, "拒绝停掉后必须收口"
@@ -180,7 +170,6 @@ class TestLifecycle:
         assert len(_events(status="firing")) == 1
 
     def test_field_rate_of_8_to_9_per_10min_fires(self):
-        """现场 48–52 次/小时 ≈ 8.0–8.7 次/10min：默认阈值 5 必须 firing（阈值 10 会漏）。"""
         _insert(9, FP, IP)
         al.evaluate_rules()
         firing = _events(status="firing")
@@ -201,7 +190,6 @@ class TestLifecycle:
         assert "@ 平台" not in text
 
 class TestDimensionCap:
-    """维度键由请求方（token 指纹 / X-Forwarded-For）可任意构造：事件数必须封顶。"""
 
     def setup_method(self):
         _setup()
@@ -218,7 +206,6 @@ class TestDimensionCap:
         assert any("folded" in e["dim_key"] for e in firing), "超限维度必须折叠成一条注明维度数"
 
     def test_folded_dimension_key_is_stable_across_rounds(self):
-        """溢出错位数 N 每轮变化不得新建折叠事件（键稳定，N 只进通知正文）。"""
         for i in range(500):
             _insert(9, f"sha256:{i:012x}", f"203.0.{i // 256}.{i % 256}")
         al.evaluate_rules()
@@ -226,7 +213,7 @@ class TestDimensionCap:
         assert len(folded) == 1, folded
         ev_id = folded[0]["id"]
 
-        for i in range(500, 600):                     # 溢出错位数从 301 变 401
+        for i in range(500, 600):
             _insert(9, f"sha256:{i:012x}", f"203.0.{i // 256}.{i % 256}")
         al.evaluate_rules()
         folded2 = [e for e in _events(status="firing") if e["dim_key"] == al.FOLDED_DIM_KEY]
@@ -238,7 +225,6 @@ class TestDimensionCap:
 
 
 class TestOpenEventReconcile:
-    """开放事件必须能收口：维度滑出存在期 / 被折叠后不能再永久停在 firing。"""
 
     def setup_method(self):
         _setup()
@@ -250,7 +236,7 @@ class TestOpenEventReconcile:
         _insert(9, FP, IP)
         al.evaluate_rules()
         assert len(_events(status="firing")) == 1
-        _age_all(minutes=45)          # 滑出 30 分钟存在期 → 本轮维度集合里不再出现
+        _age_all(minutes=45)
         al.evaluate_rules()
         assert _events(status="firing") == [], "维度消失后开放事件必须收口"
         assert len(_events(status="resolved")) == 1

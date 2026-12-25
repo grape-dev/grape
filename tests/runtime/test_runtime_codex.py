@@ -1,8 +1,3 @@
-"""Codex Runtime 测试：注册 / build_args / parse_output / get_env / discover_backends / is_known_engine_name。
-
-覆盖 Issue #65 验收标准 1~3 + 事件解析映射。
-JSONL 事件格式参照 codex-rs/exec/src/exec_events.rs（ThreadEvent / ThreadItemDetails）。
-"""
 import json
 import os
 import sys
@@ -41,7 +36,6 @@ class TestCodexRuntimeRegistration:
         assert b.binary == "codex"
 
     def test_prompt_via_stdin_true(self):
-        """issue #351: codex prompt 经 stdin 传输，规避 argv 多行截断。"""
         b = CodexRuntime()
         assert b.prompt_via_stdin is True
 
@@ -76,7 +70,6 @@ class TestIsKnownEngineName:
 
 class TestBuildArgs:
     def test_basic_args(self):
-        """issue #351: prompt 不进 argv，以 '-' 占位从 stdin 读取。"""
         b = CodexRuntime()
         args = b.build_args("hello world")
         assert args == ["exec", "--json", "--sandbox", "danger-full-access", "--skip-git-repo-check", "-"]
@@ -99,7 +92,6 @@ class TestBuildArgs:
         assert args == ["exec", "--json", "--sandbox", "danger-full-access", "--skip-git-repo-check"]
 
     def test_session_id_ignored(self):
-        """codex exec 不支持 --session（resume 走 exec resume，首期不做）。"""
         b = CodexRuntime()
         args = b.build_args("test", "sess_abc")
         assert "--session" not in args
@@ -323,8 +315,6 @@ class TestGetEnv:
             if _saved is not None:
                 os.environ["DEVOPS_EVENT_TYPE"] = _saved
         assert "DEVOPS_SKILLS_DIR" in env
-        # Issue #2395：DEVOPS_EVENT_TYPE 改由 executor 按真实任务 event_type 注入，
-        # get_env() 不再预置空串（历史空值导致 VOD/技能误判事件类型）。
         assert "DEVOPS_EVENT_TYPE" not in env
 
     def test_env_copies_os_environ(self):
@@ -336,7 +326,6 @@ class TestGetEnv:
 
 
 class TestFullEventStream:
-    """模拟完整 codex exec --json 事件流，验证端到端解析链路。"""
 
     def test_full_stream_parses_all_events(self):
         rt = CodexRuntime()

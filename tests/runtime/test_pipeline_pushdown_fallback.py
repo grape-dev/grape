@@ -1,9 +1,3 @@
-"""架构审查 M-1：SQL 下推异常时必须回落完整加载，而不是返回空流水线。
-
-下推（_pipeline_window）失败后 `_win_ids` 为空；旧实现无条件 `for iid in _win_ids`，
-于是「有数据」直接变「暂无 Issue」（静默清空）。用内存 sqlite 走真实 get_pipeline
-代码路径（打桩窗口函数抛错 / 正常返回），断言两条分支的产出。
-"""
 import contextlib
 import os
 import sqlite3
@@ -95,7 +89,6 @@ def test_pushdown_success_still_uses_window(monkeypatch):
 
 
 def _seed_two_scenes():
-    """两个场景各一条 issue/事件，用于验证 fallback 的场景收口。"""
     conn = sqlite3.connect(":memory:")
     for ddl in _SCHEMA:
         conn.execute(ddl)
@@ -113,9 +106,7 @@ def _seed_two_scenes():
 
 
 def test_pushdown_failure_still_scopes_to_scene(monkeypatch):
-    """下推失败（如 MySQL 5.7 语法错）回落全仓时，场景页不得串出别的场景。"""
     _patch_common(monkeypatch, _seed_two_scenes())
-    # 场景配置查询会摸真实 db_lock（本测试用 nullcontext 替换），这里直接打桩
     monkeypatch.setattr("src.domains.mgmt.pipeline_config.get_pipeline_config", lambda *a, **k: None)
 
     def _boom(*a, **k):

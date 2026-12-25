@@ -1,13 +1,3 @@
-"""组织下派/快照保留策略（A7 整改：大表分区/归档的等价实现）。
-
-设计口径（docs/org-pipeline/org-runtime-budget.md §4）：
-- 下派批次/目标/聚合台账是事件类大表，组织存活期内会随每次需求下派增长；
-  终态批次超过保留期的行按「聚合 → 目标 → 快照 → 批次」顺序清理；
-- 组织上下文快照正文在磁盘 `WORKSPACE_DIR/context-snapshots/` 下，DB 只存
-  manifest；清理 DB 行时同步删除对应目录，避免磁盘无界增长；
-- 非终态批次永不清理（仍在推进/可人工取消），批次 id 被 issue 引用时保留；
-- 全部操作幂等，可被周期任务/运维脚本重复执行。
-"""
 from __future__ import annotations
 
 import os
@@ -18,14 +8,9 @@ from datetime import datetime, timedelta, timezone
 from src.kernel.config import WORKSPACE_DIR, log
 from src.kernel.session_manager import db, db_lock
 
-# rationale（数值登记 docs/org-pipeline/org-runtime-budget.md §4）：保留 90 天与
-# patrol findings 默认保留期一致，覆盖「月度复盘 + 季度审计」窗口；组织删除时的
-# 即时清理仍由 org_provision.delete_org_with_cleanup 承担，本策略只处理存活组织。
-_RETENTION_DAYS = int(os.environ.get("ORG_DISPATCH_RETENTION_DAYS", "90") or 90)  # rationale: docs/org-pipeline/org-runtime-budget.md §4
-# rationale：清理扫描不需要高频——每天一次即可；与 60s sweeper 解耦，避免每小时
-# 全表扫描。0 表示关闭周期清理（仍可手工调用 purge_expired_org_records）。
+_RETENTION_DAYS = int(os.environ.get("ORG_DISPATCH_RETENTION_DAYS", "90") or 90)
 _RETENTION_INTERVAL_SECONDS = int(
-    os.environ.get("ORG_RETENTION_INTERVAL_SECONDS", "86400") or 86400)  # rationale: 同 doc §4（每日一次）
+    os.environ.get("ORG_RETENTION_INTERVAL_SECONDS", "86400") or 86400)
 
 _TERMINAL_STATUSES = ("completed", "needs_review", "partial_failed", "failed", "cancelled")
 _last_purge_at = 0.0
@@ -53,11 +38,6 @@ def _remove_snapshot_dirs(paths: list[str]) -> int:
 
 
 def purge_expired_org_records(retention_days: int = -1) -> dict:
-    """清理超过保留期的终态下派批次、目标/聚合行与快照（含磁盘目录）。
-
-    ``retention_days < 0`` 读 env（ORG_DISPATCH_RETENTION_DAYS，默认 90）。
-    返回清理统计；幂等。
-    """
     days = _RETENTION_DAYS if retention_days < 0 else int(retention_days)
     if days <= 0:
         return {"skipped": True, "reason": "retention_disabled"}
@@ -105,8 +85,6 @@ def purge_expired_org_records(retention_days: int = -1) -> dict:
                 f"DELETE FROM grape_t_org_dispatch WHERE id IN ({marks})",
                 tuple(dispatch_ids)).rowcount
             db.commit()
-    # 孤儿快照：批次行已被更早的清理删除，或 dispatch_id 为空的历史快照。
-    # 单独按 created_at 清理，避免这些行/目录永远留在库里与磁盘。
     with db_lock:
         c = db.cursor()
         orphan_rows = c.execute(
@@ -165,7 +143,6 @@ def purge_expired_org_records(retention_days: int = -1) -> dict:
 
 
 def maybe_purge_expired_org_records() -> dict:
-    """sweeper 内节流调用：距上次清理不足间隔则跳过（默认每天一次）。"""
     global _last_purge_at
     if _RETENTION_INTERVAL_SECONDS <= 0:
         return {"skipped": True, "reason": "interval_disabled"}

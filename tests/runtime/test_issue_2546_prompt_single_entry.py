@@ -1,17 +1,3 @@
-"""Issue #2546：build_general_chat_prompt 收敛为单一调用点——结构看护 + 五路径透传回归锁。
-
-结构 seam（本切片可红看护）：全仓 src/ 直接调用 build_general_chat_prompt 的点
-必须恰好 1 处，且位于 src/domains/runtime/routes/chat.py 的 _build_chat_prompt_for
-内。收敛后 prompt 新增参数（runtime_id / installing_plugins 等）只改 helper 一处
-即可覆盖全部 chat 端点，杜绝「改一处漏三处」（2026-11-14 chat 插件能力清单误报
-的根因形态，见 Issue #2546）。
-
-行为 seam（公开 HTTP 接口）：/api/chat/send（direct）、/send/stream、/submit、
-/send/async、/send 队列模式（_enqueue_chat）五条路径经 TestClient 驱动，mock
-prompt_builder 捕获组参，断言 message / skill / backend_name / user_info /
-has_valid_session / task 分支 runtime_id 透传与收敛前一致；task 会话仍走
-build_issue_chat_prompt。
-"""
 
 import ast
 import json
@@ -35,7 +21,6 @@ REPO_KEY = "gitcode:org/lock"
 
 
 def _direct_calls_of(name: str):
-    """全仓 src/ 内对 name 的直接调用点（ast.Call；import/别名赋值不算）。"""
     hits = []
     for py in sorted(SRC_ROOT.rglob("*.py")):
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
@@ -51,10 +36,6 @@ def _direct_calls_of(name: str):
 
 
 def _enclosing_toplevel_func(py: Path, node: ast.Call):
-    """定位 ast.Call 所在的顶层函数名（按行号区间包含判定；不在任何顶层函数内则返回 None）。
-
-    顶层函数互不重叠；模块级/类内调用不落在任何顶层函数区间 → None（断言判红）。
-    """
     tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
     for top in tree.body:
         if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -65,7 +46,6 @@ def _enclosing_toplevel_func(py: Path, node: ast.Call):
 
 
 class TestPromptSingleEntry:
-    """Spec 验收 ①：全仓 build_general_chat_prompt 直接调用点仅 1 处（chat.py helper 内）。"""
 
     def test_build_general_chat_prompt_single_direct_call_site(self):
         calls = _direct_calls_of("build_general_chat_prompt")
@@ -90,7 +70,6 @@ class TestPromptSingleEntry:
 
 @pytest.fixture()
 def client():
-    """TestClient seam：沿用 test_chat_routes 的依赖覆盖 + 隔离清理。"""
 
     def _fake_user():
         return {"id": UID, "username": USERNAME}
@@ -165,8 +144,6 @@ def _sse_done_text(body):
 
 
 class TestPromptPassthroughAcrossPaths:
-    """Spec 验收 ②⑤：五条路径统一走 helper，透传 backend_name / user_info / has_valid_session，
-    task 会话仍走 build_issue_chat_prompt（runtime_id 语义分 cfg 默认 / enqueue 解析值两源）。"""
 
     CFG = {"backend": "opencode", "skill": "codereview", "skill_id": 77}
 
@@ -249,15 +226,12 @@ class TestPromptPassthroughAcrossPaths:
         assert r.status_code == 200 and r.json()["queued"] is True
         m_enq.assert_called_once()
         assert m_enq.call_args.kwargs["prompt"] == "P"
-        # 队列路径为既有双构建形态：send_message 先构建一次（被丢弃，backend_name=
-        # opencode），_enqueue_chat 再构建一次（真正入队，不注入引擎名 → 空串）
         assert m_build.call_count == 2
         first_args, first_kwargs = m_build.call_args_list[0]
         assert first_args[0] == "hi" and first_args[3] == "codereview" and first_args[4] == 77
         assert first_kwargs["backend_name"] == "opencode"
         args, kwargs = m_build.call_args_list[-1]
         assert args[0] == "hi" and args[3] == "codereview" and args[4] == 77
-        # _enqueue_chat 原路径不注入引擎名 → 有效值为空串（收敛前后一致）
         assert kwargs.get("backend_name", "") == ""
         assert USERNAME in kwargs["user_info"]
         assert kwargs["has_valid_session"] is False
@@ -298,8 +272,6 @@ class TestPromptPassthroughAcrossPaths:
 
     def test_task_conv_queue_routes_to_issue_prompt_with_resolved_runtime_id(self, client):
         rid = _remote_engine_id()
-        # task 会话 + 空 repo_key：绕开 send_message 的 task-token 闸（无 token 早退），
-        # 直达 _enqueue_chat 的 task 分支
         cid = _new_conv(client, repo_key="")
         _task_conv(cid)
         cfg = {**self.CFG, "runtime_id": rid}
@@ -312,13 +284,10 @@ class TestPromptPassthroughAcrossPaths:
         m_enq.assert_called_once()
         assert m_enq.call_args.kwargs["prompt"] == "task-prompt"
         m_build.assert_not_called()
-        # 队列路径既有双构建形态：send_message 的 task 构建（runtime_id=cfg 指针）
-        # + _enqueue_chat 的 task 构建（runtime_id=解析值）——两源均须命中 cfg 引擎
         assert m_issue.call_count == 2
         first_kwargs = m_issue.call_args_list[0].kwargs
         last_kwargs = m_issue.call_args_list[-1].kwargs
         assert first_kwargs["runtime_id"] == rid
         assert first_kwargs["account"] == USERNAME
-        # _enqueue_chat 的 task 分支注入解析后的 runtime_id（cfg 指针命中的远端引擎）
         assert last_kwargs["runtime_id"] == rid
         assert last_kwargs["account"] == USERNAME

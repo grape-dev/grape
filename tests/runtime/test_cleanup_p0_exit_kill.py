@@ -1,9 +1,5 @@
-"""P0 回归：云沙箱正常退出必须收敛台账，不得再留下永久 running 行。
-
-并入 cleanup_p0_killed_terminal：killed 是权威终态，低代次不得回退，缺行不报 applied。"""
 from src.domains.runtime.agents.sandbox.backends.cloud_base import CloudSandboxBase
 
-# 合并导入（来自并入的同族测试文件）
 import contextlib
 
 import sqlite3
@@ -83,7 +79,7 @@ def test_exit_kill_exception_reports_kill_failed_and_still_cleans_up():
     sb = _FakeSandbox(kill_raises=True, reporter=rep)
     sb._sandbox_id = "sid-2b"
 
-    sb.__exit__(None, None, None)  # 不得抛出
+    sb.__exit__(None, None, None)
 
     assert states[-1] == "kill_failed"
     assert "running" not in states
@@ -120,7 +116,7 @@ def test_exit_cleanup_exception_is_isolated():
     sb = _FakeSandbox(ok=True, reporter=rep, cleanup_raises=True)
     sb._sandbox_id = "sid-4"
 
-    sb.__exit__(None, None, None)  # cleanup 异常不得外泄
+    sb.__exit__(None, None, None)
 
     assert sb.do_kill_calls == 1
     assert sb.cleanup_calls == 1
@@ -128,7 +124,6 @@ def test_exit_cleanup_exception_is_isolated():
 
 
 def test_exit_returns_none_so_task_exception_propagates():
-    """__exit__ 返回 None：主体异常继续上抛，不被收尾逻辑吞掉。"""
     _states, rep = _recorder()
     sb = _FakeSandbox(ok=True, reporter=rep)
     sb._sandbox_id = "sid-5"
@@ -136,7 +131,6 @@ def test_exit_returns_none_so_task_exception_propagates():
 
 
 def test_explicit_kill_failure_keeps_p2_6_running_report():
-    """显式 kill（非退出路径）保留 P2-6：失败报 running 交 idle reaper。"""
     states, rep = _recorder()
     sb = _FakeSandbox(ok=False, reporter=rep)
     sb._sandbox_id = "sid-6"
@@ -157,7 +151,6 @@ def test_kill_is_idempotent_after_success():
 
 
 def test_cube_cleanup_close_only_is_safe_because_exit_kills():
-    """Cube cleanup 保持「只 close」可接受，但前提是 __exit__ 已先 kill。"""
     from src.domains.runtime.agents.sandbox.backends.cubesandbox import CubeSandboxInstance
 
     calls: list[str] = []
@@ -187,9 +180,6 @@ def test_cube_cleanup_close_only_is_safe_because_exit_kills():
     assert inst._sandbox is None
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/runtime/test_cleanup_p0_killed_terminal.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 def _db(state="running", generation=3, desired="creating", worker="credential:1"):
     conn = sqlite3.connect(":memory:")
@@ -220,7 +210,6 @@ def _wire(monkeypatch, conn):
 
     monkeypatch.setattr(rt, "db", _FakeDb())
     monkeypatch.setattr(rt, "db_lock", contextlib.nullcontext())
-    # 授权前置：这组用例覆盖台账状态机；凭据 1 绑定 provider 1（绑定表读取不在本用例范围）。
     monkeypatch.setattr(rt, "_credential_provider_ids", lambda cred: {"1"})
 
 
@@ -243,7 +232,6 @@ def _row(conn):
 
 
 def test_killed_wins_over_lower_generation_on_live_row(monkeypatch):
-    """worker gen=2 < 台账 gen=3：live 行仍必须落 killed（terminal 权威）。"""
     conn = _db(state="running", generation=3)
     _wire(monkeypatch, conn)
     events = []
@@ -277,7 +265,6 @@ def test_killed_is_idempotent_and_does_not_duplicate_events(monkeypatch):
 
 
 def test_terminal_row_not_revived_by_lower_generation_running(monkeypatch):
-    """terminal 不被低代次续租覆盖：killed 行收到 running（gen=0）保持 killed。"""
     conn = _db(state="killed", generation=5, desired="killed")
     _wire(monkeypatch, conn)
     monkeypatch.setattr(rt, "_record_lifecycle_event_safely", lambda *a, **k: None)
@@ -293,7 +280,6 @@ def test_terminal_row_not_revived_by_lower_generation_running(monkeypatch):
 
 
 def test_killed_on_missing_row_is_not_reported_as_applied(monkeypatch):
-    """rowcount=0 且行缺失：applied=False（不静默冒充成功）。"""
     conn = _db()
     _wire(monkeypatch, conn)
     monkeypatch.setattr(rt, "_record_lifecycle_event_safely", lambda *a, **k: None)
@@ -305,7 +291,6 @@ def test_killed_on_missing_row_is_not_reported_as_applied(monkeypatch):
 
 
 def test_killed_generation_never_regresses(monkeypatch):
-    """上报 gen=10 > 台账 3：generation 取 10；上报 gen=2 时单调 +1，不回退。"""
     conn = _db(state="running", generation=3)
     _wire(monkeypatch, conn)
     monkeypatch.setattr(rt, "_record_lifecycle_event_safely", lambda *a, **k: None)
@@ -323,6 +308,5 @@ def test_killed_generation_never_regresses(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _task_owner_rows(monkeypatch):
-    """P0-1 后任务访问走真实 runtime 库；本文件测状态机，用最小归属桩。"""
     import src.domains.runtime.routes.runtime as _rr
     monkeypatch.setattr(_rr, "_get_task_row", lambda tid: (1, ""))

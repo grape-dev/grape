@@ -1,11 +1,3 @@
-"""Issue #7120：同 Issue 编码在途互斥 + 在途 task id/分支提示。
-
-覆盖（真实 ``append_guarded_a2a_event`` + 真实 events / event_skipped 表）：
-- 排队中的编码事件（不占阶段守卫）同样拦截新的编码派发；
-- 运行中的编码事件命中互斥，holder/审计带在途 task id 与分支；
-- 已终态（failed）编码事件不吞正常重派；
-- 命中留痕 reason=coding_node_inflight_mutex，detail 含 task id / branch。
-"""
 from src.kernel.session_manager import db, db_lock
 
 from tests.runtime._a2a_guard_support import A2AGuardTestBase
@@ -26,7 +18,6 @@ def _clean():
             except Exception:
                 pass
         db.commit()
-    # 进程级场景缓存跨文件残留清失（同 _a2a_guard_support._clean）。
     try:
         from src.domains.mgmt.pipeline_config import (
             invalidate_scene_cache as _inv_cfg)
@@ -81,7 +72,6 @@ def _skips():
 
 
 def test_queued_coding_event_blocks_new_dispatch():
-    """排队编码事件不占阶段守卫，新编码派发仍必须被互斥拦截。"""
     _clean()
     try:
         seq = _seed_coding_event(status="queued")
@@ -96,7 +86,6 @@ def test_queued_coding_event_blocks_new_dispatch():
 
 
 def test_running_coding_event_holder_carries_task_and_branch():
-    """运行中编码事件命中互斥，holder 带在途 task id 与分支。"""
     _clean()
     try:
         seq = _seed_coding_event(status="running")
@@ -111,7 +100,6 @@ def test_running_coding_event_holder_carries_task_and_branch():
 
 
 def test_pr_dimension_coding_event_hints_pr_branch():
-    """在途编码事件带 pr_number 时，分支提示取 PR 维度 feat/issue-N-pr-P。"""
     _clean()
     try:
         _seed_coding_event(status="running", pr_number="3996")
@@ -124,7 +112,6 @@ def test_pr_dimension_coding_event_hints_pr_branch():
 
 
 def test_terminal_coding_event_allows_redispatch():
-    """已终态（failed）编码事件不应吞掉正常重派。"""
     _clean()
     try:
         _seed_coding_event(status="failed")
@@ -136,7 +123,6 @@ def test_terminal_coding_event_allows_redispatch():
 
 
 def test_skip_audit_records_mutex_with_task_and_branch():
-    """命中互斥写 event_skipped，reason 与 detail 携带在途 task/branch。"""
     _clean()
     try:
         seq = _seed_coding_event(status="running")
@@ -151,7 +137,6 @@ def test_skip_audit_records_mutex_with_task_and_branch():
         _clean()
 
 class TestWebhookCodingMutexResponse(A2AGuardTestBase):
-    """webhook 响应层：编码在途互斥命中时顶层 action 不得仍指引排队。"""
 
     def _body(self, context="new-coding"):
         return {

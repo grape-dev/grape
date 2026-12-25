@@ -1,8 +1,3 @@
-"""Issue #5370（PR #2879 第 4 轮复审 F1）：codearts 残留指标心跳列必须走注册式迁移。
-
-与 #3773/#4445 同型风险：``runtime_credentials`` 的 2 列写在心跳 UPDATE 的 SET 列表里，
-列不存在即 1054 Unknown column，整条心跳 UPDATE 失败被吞 → 心跳与全部指标断掉。
-"""
 import sqlite3
 
 import pytest
@@ -81,9 +76,7 @@ def test_second_run_is_idempotent(stamped_db):
 
 
 def test_post_check_fails_when_column_missing(stamped_db):
-    """缺任一列 → post_check 抛错，迁移不盖章（下次启动重试）。"""
     mig = _mig()
-    # 只补一列再跑 post_check 应抛错（另一列缺失）
     stamped_db.execute(f"ALTER TABLE {TABLE} ADD COLUMN {COLUMNS[0]} INT DEFAULT 0")
     stamped_db.commit()
     with pytest.raises(RuntimeError):

@@ -1,4 +1,3 @@
-"""S30/S31/S10a/S11a/S19 补充用例（扫雷第六轮）。"""
 import json
 import time
 import uuid
@@ -63,12 +62,8 @@ def _capture(monkeypatch):
     return captured
 
 
-# ---------------------------------------------------------------- S30
 
 def test_s30_whitelist_column_from_card(gitee_card, monkeypatch):
-    """登录名变更白名单联动（2026-11-12 行式化：新行按 provider+username
-    行式 UPDATE + 老列按派生列名 UPDATE 双写；此用例锁老列 gitee_username
-    联动——列由用例手动补列模拟存量部署）。"""
     from src.domains.mgmt.auth.providers import invalidate_provider_cache
     _oauth = {"gitee": {"name": "Gitee", "auth_url": "https://gitee.com/oauth/authorize",
                         "token_url": "https://gitee.com/oauth/token",
@@ -79,8 +74,6 @@ def test_s30_whitelist_column_from_card(gitee_card, monkeypatch):
         db.cursor().execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('oauth_providers_config', ?)",
             (json.dumps(_oauth),))
-        # login_whitelist 需要 gitee_username 列（_ensure_whitelist_columns 启动时建；
-        # 测试直接手动补列，模拟启动迁移后状态）
         cols = [r[1] for r in db.cursor().execute("PRAGMA table_info(login_whitelist)").fetchall()]
         if "gitee_username" not in cols:
             db.cursor().execute("ALTER TABLE login_whitelist ADD COLUMN gitee_username TEXT DEFAULT ''")
@@ -103,15 +96,8 @@ def test_s30_whitelist_column_from_card(gitee_card, monkeypatch):
         invalidate_provider_cache()
 
 
-# ---------------------------------------------------------------- S31
 
 def test_s31_create_issue_gitee_form_semantics(gitee_card, monkeypatch):
-    """gitee 建 issue：query_token + form-encoded + owner_param 写形态。
-
-    Gitee 官方 swagger 5.4.93：POST /repos/{owner}/issues（repo 进 form body），
-    /repos/{o}/{r}/issues 只有 GET；写形态由卡能力位 issue_write_form=owner_param
-    派生（D41/S61 实弹观测，见 test_s61_gitee_issue_write_dialect.py）。
-    """
     from src.domains.runtime.vcs.api_client import VcsApiClient
     captured = _capture(monkeypatch)
     c = VcsApiClient("gitee", "TK", "o", "r")
@@ -149,11 +135,6 @@ def test_s31_create_issue_gitlab_dialect_json(monkeypatch, gitee_card):
 
 
 def test_s31_builtin_providers_card_path(monkeypatch):
-    """D22 统一：存量两平台建 issue 走卡路径，请求形态与存量序列逐字节一致。
-
-    github = JSON + Authorization: token <t>；gitcode = form + access_token query
-    （即 _post_github_issue / _post_gitcode_issue 的实测语义，平移到统一命令层）。
-    """
     from src.domains.runtime.vcs.api_client import VcsApiClient
     captured = _capture(monkeypatch)
     VcsApiClient("github", "TK", "o", "r").create_issue("T", "b")
@@ -168,7 +149,6 @@ def test_s31_builtin_providers_card_path(monkeypatch):
     assert b"title=T" in req2.data
 
 
-# ---------------------------------------------------------------- S19 补：GenericVcsProvider 命令层
 
 def test_s19_generic_provider_collaborator_and_webhook(gitee_card, monkeypatch):
     from src.domains.mgmt.vcs import create_provider
@@ -179,13 +159,12 @@ def test_s19_generic_provider_collaborator_and_webhook(gitee_card, monkeypatch):
     assert req.url == "https://gitee.com/api/v5/repos/o/r/collaborators/botuser?access_token=TK"
     assert req.method == "PUT"
     wid = p.setup_webhook("TK", "o", "r", "http://cb/webhook/gitee", "sec")
-    assert wid == 11  # mock 返回 id
+    assert wid == 11
     wh = captured[-1]
     assert wh.url == "https://gitee.com/api/v5/repos/o/r/hooks?access_token=TK"
     assert json.loads(wh.data)["url"] == "http://cb/webhook/gitee"
 
 
-# ---------------------------------------------------------------- S10a/S11a 显式化
 
 def _mk_user(prefix):
     from src.domains.mgmt.auth.grape_account_db import create_grape_account, create_external_identity
@@ -198,7 +177,6 @@ def _mk_user(prefix):
 
 
 def test_s10_password_revocation_does_not_touch_repo_creds(gitee_card):
-    """改密码吊销全部 JWT（token_version+1）→ PAT/OAuth token 可用性不受影响。"""
     from src.domains.mgmt.auth.grape_account_db import increment_token_version, get_token_version
     from src.api.deps import get_user_token_for
     acc = _mk_user("s10")
@@ -211,7 +189,7 @@ def test_s10_password_revocation_does_not_touch_repo_creds(gitee_card):
         db.commit()
     try:
         increment_token_version(acc["id"])
-        assert get_token_version(acc["id"]) == v0 + 1       # JWT 域确实吊销了
+        assert get_token_version(acc["id"]) == v0 + 1
         assert get_user_token_for(acc["username"], acc["id"], "gitcode") == "at_oauth"
         from src.domains.mgmt.vcs import create_provider
         assert create_provider("gitee").fetch_user_token(acc["username"], acc["id"]) == "pat_s10"
@@ -222,7 +200,6 @@ def test_s10_password_revocation_does_not_touch_repo_creds(gitee_card):
 
 
 def test_s11_pat_delete_does_not_touch_login(gitee_card):
-    """删除 gitee PAT → JWT 版本与 OAuth 身份零改动。"""
     from src.domains.mgmt.auth.grape_account_db import get_token_version, get_user_identities_with_tokens
     from src.api.deps import get_user_token_for
     acc = _mk_user("s11")
@@ -235,7 +212,7 @@ def test_s11_pat_delete_does_not_touch_login(gitee_card):
         db.cursor().execute("DELETE FROM user_credentials WHERE user_id=? AND provider='gitee_pat'",
                             (acc["id"],))
         db.commit()
-    assert get_token_version(acc["id"]) == v0                      # 登录域零改动
+    assert get_token_version(acc["id"]) == v0
     assert get_user_token_for(acc["username"], acc["id"], "gitcode") == "at_oauth"
     idents = get_user_identities_with_tokens(acc["id"])
     assert any(i.get("provider") == "gitcode" for i in idents)

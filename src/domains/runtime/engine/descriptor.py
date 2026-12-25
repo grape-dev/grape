@@ -1,10 +1,3 @@
-"""引擎 descriptor 注册表：canonical/别名、发现命令、探活、用量模式、能力声明。
-
-模型配置的**位置**不在 descriptor 里声明：各引擎配置格式与定位方式不同
-（yaml/json/toml、单文件/多 profile glob、`*_HOME` 环境变量覆盖），解析与
-文件指纹都由 `engine_model` 的解析器与 `_config_signature` 承担。descriptor
-再写一份路径只会与实现分叉——改声明不改代码时探测静默返回空串。
-"""
 from __future__ import annotations
 
 import json
@@ -20,9 +13,9 @@ _PROTOCOLS = ("acp", "ndjson", "uhp", "ghost")
 _PROBE_MODES = ("cli_run", "acp_handshake", "none")
 _USAGE_MODES = ("none", "event_stream", "hermes_cumulative",
                 "hwcloud_offset", "opencode_watermark",
-                "aishell_dsh_watermark",   # arch 基线二期解析轨（M1 记录水位），融合保留
-                "atomcode_session",        # Issue #6456：会话 .events 账本（账本优先、直报兜底）
-                "dsh_session")             # Issue #6456：dsh 会话账本（~/.dsh/sessions，账本优先）
+                "aishell_dsh_watermark",
+                "atomcode_session",
+                "dsh_session")
 
 _singleton: "EngineDescriptorRegistry | None" = None
 
@@ -43,8 +36,6 @@ class EngineDescriptorRegistry:
         self._dir = directory
         self._by_canonical: dict[str, dict] = {}
         self._by_alias: dict[str, str] = {}
-        # 逐文件校验失败的记录（canonical/文件名 → 错误消息），供运维侧
-        # 可见性消费；加载不再因单份坏 descriptor 整体中断。
         self.invalid: dict[str, str] = {}
         self._load()
 
@@ -56,12 +47,6 @@ class EngineDescriptorRegistry:
             if not fname.endswith(".json"):
                 continue
             path = os.path.join(self._dir, fname)
-            # Issue #5126 复审 Required：单份 descriptor 校验失败只隔离该
-            # 引擎（log.error + invalid 记录 + 跳过），不得中断整个
-            # _load()——get_registry() 单例构造失败会让 discover_backends/
-            # 探活/mgmt engines meta 全灭，把「单引擎探活失败」放大成
-            # 「全机引擎不可用」，比修复前的症状更糟（现场形态恰好是
-            # 部署树里有坏 descriptor）。
             try:
                 with open(path, encoding="utf-8") as f:
                     d = json.load(f)
@@ -82,10 +67,6 @@ class EngineDescriptorRegistry:
             for alias in d.get("aliases", []):
                 self._by_alias[self._alias_key(alias)] = canonical
         if self.invalid:
-            # 启动汇总告警（#5126 QA Required）：坏 descriptor 只有一行
-            # error 易被淹没，汇总成一条 WARN 让「哪些引擎因配置坏被隔离」
-            # 在日志里一次可读。worker 侧上报不在本 PR（避免一次性改动面
-            # 过大），见 docs/issue-5126/plan.md 缺口记录。
             log.warning("descriptor registry: %d engine(s) skipped as invalid: %s"
                         % (len(self.invalid), self.invalid))
 
@@ -125,12 +106,8 @@ class EngineDescriptorRegistry:
             expect = probe["expect_stdout_contains"]
             if not isinstance(expect, str) or not expect.strip():
                 _err("probe.expect_stdout_contains 须为非空字符串")
-        # probe.timeout 只被 cli_run 分支消费（probe_dispatch.probe_timeout_budget）；
-        # acp_handshake 引擎的超时由 ACP deadline 链路承担，在此声明不生效。
         if probe.get("timeout") is not None:
             _t = probe["timeout"]
-            # JSON 的 1e999 解析为 inf，只查 int/float 与 >0 会让它过校验、再被
-            # 消费侧 isfinite 静默回退缺省——声明值被忽略而无人得知。
             if (isinstance(_t, bool) or not isinstance(_t, (int, float))
                     or not math.isfinite(_t) or _t <= 0):
                 _err("probe.timeout 须为正的有限数（秒）")
@@ -156,13 +133,6 @@ class EngineDescriptorRegistry:
         return self._by_canonical.get(canonical) if canonical else None
 
     def resolve(self, name: str | None) -> str:
-        """Exact canonical/alias resolution (case-insensitive).
-
-        Returns the canonical engine only when ``name`` equals a canonical id or a
-        declared alias. Unlike ``prefix_map``/``canonical_engine`` there is no
-        prefix inference: any other string (instance names, uid strings, probe
-        names) resolves to ``""`` so callers can fail closed instead of guessing.
-        """
         n = self._alias_key(name)
         if not n:
             return ""
@@ -229,13 +199,6 @@ class EngineDescriptorRegistry:
         return out
 
     def sandbox_engine_names(self) -> frozenset:
-        """Names that identify a sandbox-installable engine.
-
-        Holds the canonical engine id as well as the in-box CLI name
-        (``sandbox.probe_cli``): registration stores the canonical engine slot in
-        runtime names, so a whitelist of CLI names alone never matches a
-        ``hwcloud:...`` composite name.
-        """
         out = set(self.sandbox_probe_engines())
         for canonical, d in self._by_canonical.items():
             if d.get("capabilities", {}).get("sandbox_installable"):
@@ -283,7 +246,7 @@ def supports_session_resume(engine_name: str | None) -> bool:
 
     try:
         return get_registry().supports_session_resume(canonical_engine(engine_name))
-    except Exception:  # noqa: BLE001 - 能力判定失败一律按不可续跑（升级告警兜底）
+    except Exception:
         return False
 
 

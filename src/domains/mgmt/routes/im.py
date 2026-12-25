@@ -1,17 +1,3 @@
-"""IM 渠道引擎路由（Issue #825 前端接入）。
-
-前端「IM 渠道」页看的是新引擎的真实状态（`grape_t_channel_installation` + Supervisor）；
-本路由提供三个测试杠杆：
-
-  GET  /api/im/status                       引擎总开关/实例/已连接渠道数/安装统计
-  GET  /api/im/installations?repo=          安装列表（secret 掩码 + 是否已连上）
-  PUT  /api/im/installations/{id}           引擎侧启停（active | disabled）
-  POST /api/im/notify-test                  通知扇出自检（给当前用户所有已连接渠道发一条）
-
-说明：本路由**只动新引擎侧**（grape_t_channel_installation）。配置的保存/解绑仍走既有
-/chat/config、/agents/vod/*（它们直写 grape_t_channel_installation）。
-A2 收尾（Phase B）后 legacy 三列与 `global_im_bot_config` 整表已 DROP，不存在"双轨"。
-"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
@@ -23,9 +9,6 @@ from pydantic import BaseModel
 from src.api.deps import get_current_user_or_api_key, check_repo_access, check_repo_write_access
 from src.kernel.config import log
 
-# src.auth 只存在于主控（审计实现归主控）；worker 包不含该目录。
-# 少数构建会把 mgmt 路由装进 worker：此时审计必须静默跳过，不能每个 IM 请求
-# 都刷一条 WARNING（下游日志实测会被淹没）。按模块名去重，只记一次 debug。
 _IM_AUDIT_MISSING_WARNED: set[str] = set()
 
 router = APIRouter(prefix="/api/im", tags=["im"])
@@ -38,10 +21,7 @@ class InstallationStatusBody(BaseModel):
 def _audit_im(user: dict, request: Request | None, action: str, *,
               installation_id: str = "", channel_type: str = "", scope: str = "",
               extra: dict | None = None) -> None:
-    """IM 安装变更审计（F3/C3）：只记动作与标识，绝不记 secret/模板明文。"""
     try:
-        # 2026-12：`src.auth` 已随 domains 分层下线（模块不存在 → 每次变更都
-        # ImportError 被吞掉，IM 启停/凭证变更审计静默丢失）。改走现行真源。
         from src.domains.mgmt.auth import audit as auth_audit
         ip = ""
         try:
@@ -57,11 +37,11 @@ def _audit_im(user: dict, request: Request | None, action: str, *,
                              user_id=norm_uid(user.get("id") or 0),
                              operator_id=norm_uid(user.get("id") or 0),
                              ip=ip, detail=detail)
-    except ImportError as _ie:  # 审计模块不在本构建（worker 包无 src.auth）
+    except ImportError as _ie:
         if "src.auth" not in _IM_AUDIT_MISSING_WARNED:
             _IM_AUDIT_MISSING_WARNED.add("src.auth")
             log.debug(f"IM audit unavailable in this build ({_ie}); audit skipped")
-    except Exception as e:      # 审计失败不得阻断业务
+    except Exception as e:
         log.warning(f"IM audit log failed (action={action}): {e}")
 
 
@@ -71,11 +51,6 @@ def _db_conn():
 
 
 def _engine():
-    """本进程的 IM 引擎（4 进程口径：只有 A/mgmt 进程有；B/C/D 返回 None）。
-
-    不再 import src.api.main（四进程部署下不跑单进程入口），统一走 notify.resolve_engine
-    的 注册点 → A 进程模块属性 → app.state 顺序。
-    """
     from src.domains.runtime.public import resolve_engine
     return resolve_engine()
 
@@ -93,7 +68,6 @@ def _masked_config(raw: str) -> dict:
 
 
 def _connected_ids() -> set:
-    """Supervisor._channels 的 key 就是 installation_id（真连上的渠道）。"""
     eng = _engine()
     sup = getattr(eng, "supervisor", None) if eng else None
     try:
@@ -103,20 +77,11 @@ def _connected_ids() -> set:
 
 
 def _instance_id() -> str:
-    """本进程 IM 引擎实例 id（与 /api/im/status 的 instance_id 同源）。"""
     eng = _engine()
     return str(getattr(eng, "instance_id", "") or "") if eng else ""
 
 
 def _lease_connected_owners() -> dict:
-    """全集群口径：租约活着 = 某台主控正在维护这条渠道。
-
-    四台主控按 `grape_t_channel_lease` 分片，每条安装只在一台上连；只按
-    本进程 `supervisor._channels` 判 connected，会让连在另外三台的渠道在
-    本机页面上显示成「已配置 · 未连接」（Issue：IM 页误报）。租约表是跨
-    进程唯一真源：`live_channel_lease_owners()` 已按「owner 非空 + 未过期」
-    过滤，两种到期文本口径（空格 / ISO 8601）的判定收口在那里。
-    """
     try:
         from src.domains.mgmt.public import live_channel_lease_owners
         owners = live_channel_lease_owners()
@@ -128,11 +93,6 @@ def _lease_connected_owners() -> dict:
 
 @router.get("/status")
 def im_engine_status(user: dict = Depends(get_current_user_or_api_key)):
-    """IM 引擎状态汇总——前端用来显示总开关与真连上的渠道数。
-
-    注：旧 BotManager 已下线（A2 M2），active_engine 只剩 new/idle 两态。
-    Issue #2261 C：新增 outbox 段（未送达计数 + 最近未送达明细）。
-    """
     from src.domains.runtime.public import engine_mode
     eng = _engine()
     mode = engine_mode()
@@ -151,18 +111,15 @@ def im_engine_status(user: dict = Depends(get_current_user_or_api_key)):
         conn.close()
     counts = {str(r[0]): int(r[1]) for r in rows or []}
     health_rows = _channel_health_map()
-    # Issue #3799 审查：暂停总览同样按可见安装裁剪（不泄露全局其它用户渠道状态）
     visible = _visible_installation_ids(user)
     unbound = _unbound_installation_ids()
     scoped_health = [r for r in health_rows.values()
                      if str(r.get("installation_id") or "") in visible]
-    # 占位符行（未完成扫码）不是风控暂停：其历史 pause/firing 是早期连接尝试的残留，
-    # 计入暂停/告警总览会让「未完成绑定」长期占用风控位（Issue #5100）。
     bound_health = [r for r in scoped_health
                     if str(r.get("installation_id") or "") not in unbound]
     return {
-        "mode": mode,                                   # on | off（data/im_engine_mode 优先）
-        "active_engine": "new" if eng is not None else "idle",  # 旧 legacy 链路已下线
+        "mode": mode,
+        "active_engine": "new" if eng is not None else "idle",
         "instance_id": health.get("instance_id", ""),
         "running": bool(health.get("running")),
         "channels": int(health.get("channels", 0) or 0),
@@ -174,7 +131,6 @@ def im_engine_status(user: dict = Depends(get_current_user_or_api_key)):
         "scan_interval_sec": 30,
         "notify": _notify_stats(),
         "outbox": _outbox_status(),
-        # Issue #3799：渠道风控暂停总览（明细见 GET /api/im/channels/health）
         "channel_health": {
             "paused": sum(1 for r in bound_health if r.get("paused")),
             "firing": sum(1 for r in bound_health
@@ -186,7 +142,6 @@ def im_engine_status(user: dict = Depends(get_current_user_or_api_key)):
 
 
 def _outbox_status() -> dict:
-    """通知 outbox 状态（#2261 C）：计数 + 最近 20 条未送达。读失败降级空段。"""
     try:
         from src.domains.runtime.public import outbox_counts, outbox_recent_undelivered
         return {
@@ -200,15 +155,12 @@ def _outbox_status() -> dict:
 @router.get("/outbound")
 def im_outbound(status: str = "", limit: int = 50,
                 user: dict = Depends(get_current_user_or_api_key)):
-    """通知出站明细（#2261 C）：status 可筛（pending/sent/failed/expired），倒序。"""
     status = (status or "").strip().lower()
     if status and status not in ("pending", "sending", "sent", "failed", "expired"):
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "status 只支持 pending/sending/sent/failed/expired 或留空"})
     from src.domains.runtime.public import outbox_list_rows
     rows = outbox_list_rows(status=status, limit=limit)
-    # PR #1983 审查 Critical（同 /channels/health）：按可见安装裁剪，
-    # 不暴露其他用户/仓库渠道的投递明细。
     visible = _visible_installation_ids(user)
     rows = [r for r in rows if str(r.get("installation_id") or "") in visible]
     return {"outbound": rows, "total": len(rows)}
@@ -218,7 +170,6 @@ def im_outbound(status: str = "", limit: int = 50,
 @audited
 def im_outbound_retry(out_track_id: str,
                       user: dict = Depends(get_current_user_or_api_key)):
-    """手动重发（#2261 C）：failed/expired → pending（消费者 ≤1s 接力重投）。"""
     from src.domains.runtime.public import outbox_get_row, outbox_requeue_for_retry
     row = outbox_get_row(out_track_id)
     visible = _visible_installation_ids(user)
@@ -242,7 +193,6 @@ def im_outbound_retry(out_track_id: str,
 
 
 def _notify_stats() -> dict:
-    """通知扇出计数（A4：任务分配/待澄清/待审核/完成 全渠道）。"""
     try:
         from src.domains.runtime.public import notify_stats
         return notify_stats()
@@ -255,11 +205,6 @@ def im_installations(
     repo: str = "",
     user: dict = Depends(get_current_user_or_api_key),
 ):
-    """安装列表：user 轨按 owner_user_id 过滤，repo 轨按仓库访问权限过滤；secret 掩码。
-
-    Issue #3799：每条安装带渠道健康字段（`paused / last_pause_at / next_retry_at /
-    consecutive_pauses / alert_state`），前端渠道卡片直接消费，无需二次请求。
-    """
     uid = str(user.get("id") or "")
     conn = _db_conn()
     try:
@@ -307,7 +252,6 @@ def im_installations(
                                 else lease_owners.get(str(inst_id), "")),
             "updated_at": str(updated or ""),
             "unbound": _wechat_unbound(ctype, config),
-            # Issue #3799：渠道健康（未记录过的安装 → 默认 active）
             "paused": bool(health.get("paused")),
             "last_pause_at": health.get("last_pause_at", ""),
             "next_retry_at": health.get("next_retry_at", ""),
@@ -317,13 +261,11 @@ def im_installations(
 
 
 def _wechat_unbound(channel_type: str, config: str) -> bool:
-    """Placeholder-binding judgment, shared with the runtime channel loop."""
     from src.domains.runtime.public import wechat_installation_unbound as _impl
     return _impl(channel_type, config)
 
 
 def _unbound_installation_ids() -> set[str]:
-    """安装表里未完成扫码的微信行 id（健康聚合据此剔除其残留暂停/告警）。"""
     conn = _db_conn()
     try:
         rows = conn.execute(
@@ -336,7 +278,6 @@ def _unbound_installation_ids() -> set[str]:
 
 
 def _channel_health_map() -> dict:
-    """渠道健康快照（Issue #3799）：表归 runtime，跨域只经 runtime public 读。"""
     try:
         from src.domains.runtime.public import channel_health_rows
         rows = channel_health_rows() or []
@@ -347,13 +288,6 @@ def _channel_health_map() -> dict:
 
 
 def _visible_installation_ids(user: dict) -> set:
-    """当前用户可见的安装 id 集合（Issue #3799 审查 Critical：行级裁剪共用口径）。
-
-    user 轨按 `owner_user_id` 过滤（与 `im_installations` 一致），repo 轨按
-    `check_repo_access` 过滤（同仓库访问一次缓存）。`/channels/health` 与
-    `/outbound` 都用它裁剪结果——渠道健康/投递明细含安装级元数据，
-    不得对无权用户暴露（installation_id、暂停时间、告警原因等）。
-    """
     uid = str(user.get("id") or "")
     conn = _db_conn()
     try:
@@ -389,26 +323,15 @@ def _visible_installation_ids(user: dict) -> set:
 
 
 class RecoverBody(BaseModel):
-    """人工恢复动作（Issue #3799）。"""
 
     action: str = "retry_now"
 
 
 @router.get("/channels/health")
 def im_channel_health(user: dict = Depends(get_current_user_or_api_key)):
-    """渠道健康面板（Issue #3799）：paused / last_pause_at / next_retry_at / 告警态。
-
-    告警可检索入口之一：`alert_state=firing` + `alert_reason`（另见 ERROR 日志
-    `[im-channel-health] alert=wechat_channel_unavailable`）。
-
-    行级裁剪（PR #1983 审查 Critical）：只返回当前用户可见安装的行——
-    user 轨 owner 过滤、repo 轨仓库访问过滤，与 `/installations` 同口径。
-    """
     rows = _channel_health_map()
     visible = _visible_installation_ids(user)
     unbound = _unbound_installation_ids()
-    # 未完成扫码的占位符行不进入风控面板（Issue #5100）：它们没有可暂停的会话，
-    # 历史 pause/firing 只是早期连接尝试的残留，单列 unbound 计数即可。
     values = sorted((r for r in rows.values()
                      if str(r.get("installation_id") or "") in visible
                      and str(r.get("installation_id") or "") not in unbound),
@@ -427,13 +350,6 @@ def im_channel_health(user: dict = Depends(get_current_user_or_api_key)):
 def im_installation_recover(installation_id: str, body: RecoverBody,
                             request: Request,
                             user: dict = Depends(get_current_user_or_api_key)):
-    """人工恢复入口（Issue #3799）：`relogin / clear_pause / retry_now`。
-
-    - `retry_now`：唤醒渠道暂停等待，立即重新 getupdates（成功即 paused 清除）；
-    - `relogin`：同 retry_now + 打断扫描窗口（重连重新执行 notifystart）；
-    - `clear_pause`：只清暂停态/看板，不动连接。
-    无引擎进程（B/C/D）返回 409 `engine_unavailable`——不改状态、不假装成功。
-    """
     action = (body.action or "").strip().lower()
     if action not in ("relogin", "clear_pause", "retry_now"):
         raise HTTPException(status_code=400, detail={
@@ -574,11 +490,6 @@ class NotifyTestBody(BaseModel):
 @router.post("/notify-test")
 @audited
 async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_user_or_api_key)):
-    """通知扇出自检（A4 杠杆）：给当前用户的**全部已连接渠道**发一条通知，返回逐渠结果。
-
-    用于真机验证「任务分配 / 待澄清 / 待审核 / 完成」通知是否各渠道都收到；
-    走与线上完全相同的 notify_user 路径（不去重，方便重复点）。
-    """
     from src.domains.runtime.public import notify_stats, notify_user
     from src.kernel.user_ids import norm_uid
     kind = body.kind if body.kind in ("task", "awaiting", "pending_review", "done", "error") else "task"
@@ -594,11 +505,6 @@ async def im_notify_test(body: NotifyTestBody, user: dict = Depends(get_current_
 def im_set_installation_status(installation_id: str, body: InstallationStatusBody,
                                request: Request,
                                user: dict = Depends(get_current_user_or_api_key)):
-    """引擎侧启停：active（引擎扫描会捡起来）/ disabled（下一轮扫描优雅让渡）。
-
-    只改 grape_t_channel_installation.status，不动 legacy 表——所以重启后的启动回填不会把它改回去
-    （回填的 upsert 只更新 config/fingerprint，不覆盖 status）。
-    """
     new_status = (body.status or "").strip().lower()
     if new_status not in ("active", "disabled"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "status 只支持 active / disabled"})
@@ -630,14 +536,11 @@ def im_set_installation_status(installation_id: str, body: InstallationStatusBod
     return {"installation_id": installation_id, "status": new_status}
 
 
-# 旧 IM（legacy BotManager）已下线（A2 M2）：不再提供 on/off 双链路切换。
-# 引擎总开关仍可用文件/env（data/im_engine_mode / GRAPE_IM_ENGINE）→ 5s watcher 生效。
 
-# ---------------------------------------------------------------- 钉钉互动卡片（批 5 · A2）
 
 class DingtalkCardSetupBody(BaseModel):
     installation_id: str
-    template_id: str = ""       # 空 = 关闭互动卡片（回落文字卡 + 回数字）
+    template_id: str = ""
 
 
 def _load_dingtalk_install(conn, installation_id: str, user: dict) -> dict:
@@ -682,7 +585,6 @@ def im_dingtalk_card_setup(
     installation_id: str = Query(..., description="钉钉安装 id"),
     user: dict = Depends(get_current_user_or_api_key),
 ):
-    """互动卡片接入状态（前端「卡片按钮」一栏读它）。"""
     conn = _db_conn()
     try:
         cfg = _load_dingtalk_install(conn, installation_id, user)
@@ -698,13 +600,6 @@ async def im_dingtalk_card_setup_save(
     request: Request,
     user: dict = Depends(get_current_user_or_api_key),
 ):
-    """一键启用：校验模板 + 权限 → 写安装配置 → 引擎 ≤30s 热重建生效。
-
-    A2（当前）：用户先在卡片平台导入 `docs/weekly-09/templates/im_card_v1.json` 并发布，
-    把 cardTemplateId 交给这里；本接口调一次 create 探活，成功才算配置正确
-    （探活只建实例不投放，用户侧无感知）。
-    A1（后续增强）：template_id 传空 + `auto=true` 时改为调「卡片平台模板复制」自动开模板。
-    """
     conn = _db_conn()
     try:
         cfg = _load_dingtalk_install(conn, body.installation_id, user)
@@ -740,7 +635,6 @@ async def im_dingtalk_card_setup_save(
             (json.dumps(cfg, ensure_ascii=False), installation_fingerprint(cfg), body.installation_id),
         )
         conn.commit()
-        # 全局开关：还有别的安装启用着就不能关（订阅 topic 是进程级/渠道级）
         enabled_other = False
         if not body.template_id.strip():
             for (raw_cfg,) in conn.execute(

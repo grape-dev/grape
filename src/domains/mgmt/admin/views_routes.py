@@ -1,4 +1,3 @@
-"""派生视图（非实体，独立域 /views/*）：能力总览与用户维度可用性。"""
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException

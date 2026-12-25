@@ -1,14 +1,3 @@
-"""组织记忆保留与滚动归档（防止上下文随运行次数无限膨胀）。
-
-分层策略（参考 Anthropic/OpenAI context engineering）：
-- 热记忆：最近 N 条下派 decision / 经验知识保持 active，进入 UI、仓库镜像与注入候选；
-- 温记忆：更早的批次压缩成一条「历史下派经验归档」，只保留一行结论 + 去重经验；
-- 冷记忆：原始 decision/knowledge 置为 deprecated/archived，保留在 DB 可查，但不再
-  进入组织仓库镜像与默认注入路径；
-- 所有列表/渲染路径仍有硬上限，避免一次请求把全部历史拉进内存。
-
-全部函数幂等：重复执行只会在有新增超限条目时产生变更。
-"""
 from __future__ import annotations
 
 import os
@@ -74,7 +63,6 @@ def _decision_reusable(content: str) -> list[str]:
 
 
 def _build_archive(cold: list[dict]) -> str:
-    """把冷 decision 压缩成有界归档：一行批次结论 + 全局去重经验。"""
     lines = [
         "# 历史下派经验归档", "",
         "> 系统自动滚动归档：只保留批次一行结论与去重后的可复用经验；"
@@ -109,7 +97,6 @@ def _build_archive(cold: list[dict]) -> str:
 
 
 def compact_org_memory(org_id: str) -> dict:
-    """按保留策略归档旧 decision / retrospective knowledge（幂等）。"""
     from src.domains.mgmt import org_context_store as ctx
     from src.domains.mgmt import org_knowledge as kn
 
@@ -118,7 +105,6 @@ def compact_org_memory(org_id: str) -> dict:
         return {}
     keep = _keep_decisions()
     archive_entries = _archive_entries()
-    # 多取一点：其中可能混有手工 decision / 已 deprecated 行。
     window = keep + archive_entries + 50
     all_rows = [
         r for r in ctx.list_contexts(org_id, kind="decision", limit=window)

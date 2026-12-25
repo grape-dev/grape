@@ -1,15 +1,3 @@
-"""Issue #6019：bash 写入正文的 JS 代码文本不得被误判为服务类命令/长驻进程。
-
-缺陷：用 heredoc / `cat >>` / `tee` / `printf` 写 JS 源码时，正文中的
-`newGame()`、`re` 前缀启动方法调用等代码文本被命令路径/长驻进程关键字扫描
-误命中，命令报「从命令中解析目标路径失败」或长驻 hint 误置位，正常写代码失败。
-
-修复原则（Spec）：
-- 区分「写入文件内容」与「执行命令」：写文件型调用只保留命令主体、目标路径与
-  重定向，正文（heredoc body / 数据字面量）不参与路径/长驻进程判定；
-- 真实服务启动命令（`npm run dev`、`node server.js`、`python3 -m http.server`）
-  与长耗时命令（`pytest`、`npm install`）识别能力不回退。
-"""
 import json
 import os
 import sys
@@ -18,7 +6,7 @@ from datetime import datetime, timezone
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
-import src.domains.runtime.engine  # noqa: F401  先初始化 runtime，规避循环导入顺序
+import src.domains.runtime.engine
 from src.domains.runtime.agents.command_paths import (
     command_for_process_scan,
     extract_write_targets,
@@ -27,7 +15,6 @@ from src.domains.runtime.agents.command_paths import (
 from src.domains.runtime.engine import stall_observe as so
 
 
-# ── 写文件型调用识别 ─────────────────────────────────────────────────
 
 class TestFileWriteIntent:
     def test_heredoc_write_is_write(self):
@@ -58,7 +45,6 @@ class TestFileWriteIntent:
             assert is_file_write_command(cmd) is False, cmd
 
 
-# ── 写入正文剥离：代码文本不参与命令/进程扫描 ─────────────────────────
 
 class TestCommandForProcessScan:
     def test_heredoc_js_body_masked_target_kept(self):
@@ -117,8 +103,6 @@ class TestCommandForProcessScan:
             assert token not in scanned
 
     def test_multi_heredoc_body_may_contain_next_delimiter(self):
-        # 第一个正文里出现与第二个定界符同名的独立行：仍须顺序消费，不能提前
-        # 收尾而把真正的第二个正文泄漏进扫描文本。
         cmd = (
             "cat > /tmp/game.js <<A <<B\n"
             "B\n"
@@ -166,7 +150,6 @@ class TestCommandForProcessScan:
             assert command_for_process_scan(cmd) == cmd, cmd
 
     def test_interpreter_heredoc_body_kept_for_scan(self):
-        # 回归 P1：heredoc 正文是解释器执行的脚本，不是写入数据，必须保留。
         cases = (
             "bash <<'EOF' > /tmp/run.log\nnpm install\nEOF",
             "sh <<'EOF' > /tmp/run.log\npytest -q\nEOF",
@@ -189,7 +172,6 @@ class TestCommandForProcessScan:
         assert "pytest -q" in scanned
 
 
-# ── 反馈提交：引用同一段代码文本也不误拦 ─────────────────────────────
 
 class TestFeedbackSubmit:
     def test_feedback_json_referencing_code_has_no_write_target(self):
@@ -199,7 +181,6 @@ class TestFeedbackSubmit:
         )
         assert extract_write_targets(cmd) == []
         assert is_file_write_command(cmd) is False
-        # --json 值是数据：正文中的代码文本不进扫描，不得置位长驻 hint。
         scanned = command_for_process_scan(cmd)
         for token in ("newGame", "reStart", "src/game.js"):
             assert token not in scanned
@@ -207,7 +188,6 @@ class TestFeedbackSubmit:
         assert snap["effective_progress"]["long_running_hint"] is False
 
     def test_feedback_json_with_long_running_words_not_hinted(self):
-        # 反馈正文引用 test/build/npm install 等字样仍是数据，不置位长驻 hint。
         cmd = (
             "grape git-repo issues comments create --owner o --repo r --number 1 "
             "--json '{\"body\": \"pytest、npm install、npm run build 都在写文件正文里\"}'"
@@ -216,7 +196,6 @@ class TestFeedbackSubmit:
         assert snap["effective_progress"]["long_running_hint"] is False
 
     def test_feedback_heredoc_referencing_code_not_scanned(self):
-        # 反馈用 heredoc 提交正文（含代码片段）时，正文是数据。
         cmd = (
             "cat > /tmp/feedback.md <<'EOF'\n"
             "newGame() { this.reStart(); this.reload(); }\n"
@@ -228,7 +207,6 @@ class TestFeedbackSubmit:
             assert token not in scanned
 
 
-# ── 长驻进程识别：写正文不误报，真实命令不回退 ─────────────────────────
 
 def _task():
     now = datetime.now(timezone.utc).isoformat()
@@ -279,7 +257,6 @@ class TestLongRunningHint:
         assert snap["effective_progress"]["long_running_hint"] is True
 
     def test_interpreter_heredoc_with_redirect_still_detected(self):
-        # 回归 P1：bash/sh heredoc + 重定向/tee、cat heredoc|bash 都是真实执行。
         cases = (
             "bash <<'EOF' > /tmp/run.log\nnpm install\nEOF",
             "sh <<'EOF' > /tmp/run.log\npytest -q\nEOF",
@@ -291,12 +268,9 @@ class TestLongRunningHint:
             assert snap["effective_progress"]["long_running_hint"] is True, cmd
 
 
-# ── 用户可见写入路径：目标路径解析成功 + 长驻扫描不置位 ────────────────
 
 class TestUserVisibleWriteAcceptance:
     def test_newgame_heredoc_write_parses_target_and_not_hinted(self):
-        # 现场命令：写入含 newGame()/re- 前缀方法调用的 JS 代码。目标路径解析
-        # 成功（不触发「从命令中解析目标路径失败」），长驻扫描不置位。
         cmd = (
             "cat >> src/game.js <<'EOF'\n"
             "class Game { newGame() { this.reStart(); this.reload(); } }\n"
@@ -320,7 +294,6 @@ class TestUserVisibleWriteAcceptance:
         assert extract_write_targets(cmd) == ["src/game.js"]
 
 
-# ── 仓内真实消费方：command_audit（extract_write_targets 唯一运行时接线）──
 
 class TestCommandAuditConsumer:
     def test_audit_command_heredoc_js_write_target(self, monkeypatch):

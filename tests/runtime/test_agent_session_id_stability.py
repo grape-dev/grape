@@ -1,17 +1,3 @@
-"""回归测试：devops_agent_session.id 稳定性 + 飞书绑定（im 三字段）保留。
-
-背景（2026-08 事故）：scenes.apply_scene / session_store.ensure_default_agent_sessions /
-agents.update_agent_config 三处原本用「新 uuid + INSERT OR REPLACE」写 devops_agent_session，
-REPLACE 遇 UNIQUE(repo_key, agent_type) 冲突会删旧行插新行 → id 每次重存都换新，
-导致 vod_conversations.agent_session_id 悬空，飞书 VOD 收到消息时报
-"[VOD:...] agent_session_id=... not found, auto-rebind"。
-且 apply_scene 的 INSERT 不含用户级开关/订阅，REPLACE 会清空这些配置。
-（A2 Phase B 起 devops_agent_session.im_* 三列已 DROP，IM 绑定只认 grape_t_channel_installation，
-  本文件只覆盖会话 id / 开关 / 订阅的稳定性。）
-
-修复：新增 session_store.upsert_agent_session 统一「已存在→UPDATE 保留 id；不存在→INSERT」，
-im 三字段仅显式传值才写。三处全部改用它。
-"""
 import asyncio
 import os
 import sys
@@ -21,8 +7,8 @@ import uuid
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.api.session_store import upsert_agent_session  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.api.session_store import upsert_agent_session
 
 
 def _unique() -> str:
@@ -49,7 +35,6 @@ def _get_session(repo_key: str, agent_type: str):
 
 class TestUpsertKeepsSessionId:
     def test_update_preserves_id(self):
-        """已存在会话：重复 upsert 保留 id，仅更新显式传入的字段"""
         repo = _unique()
         try:
             sid1 = upsert_agent_session(
@@ -67,7 +52,6 @@ class TestUpsertKeepsSessionId:
             _cleanup(repo)
 
     def test_conversation_stays_valid_after_reupsert(self):
-        """核心回归：会话重复保存后，vod_conversations 外键引用仍有效"""
         repo = _unique()
         try:
             sid = upsert_agent_session(repo_key=repo, agent_type="vod")
@@ -76,7 +60,6 @@ class TestUpsertKeepsSessionId:
                 c.execute("INSERT INTO vod_conversations (agent_session_id, im_chat_id) VALUES (?,?)",
                           (sid, "oc_regression"))
                 db.commit()
-            # 模拟 apply_scene / ensure_default 再写一次（不传 im）
             upsert_agent_session(repo_key=repo, agent_type="vod", runtime_id=3, skill="vod")
             with db_lock:
                 c = db.cursor()
@@ -92,29 +75,24 @@ class TestApplySceneKeepsSessionId:
         return apply_scene(owner, repo, ApplySceneRequest(scene_id="default"), {})
 
     def test_apply_twice_keeps_id_and_settings(self):
-        """apply_scene 重复应用：id 不变、enable/订阅保留"""
         owner, repo = "sessowner", _unique()
         repo_key = f"gitcode:{owner}/{repo}"
         try:
-            # 先通过 upsert 建立带飞书绑定的 vod 会话 + 用户自定 enable/订阅
             sid = upsert_agent_session(
                 repo_key=repo_key, agent_type="vod", runtime_id=1, skill="vod",
                 enable=0, subscribe_events='[{"event_type":"push"}]')
-            # 场景应用不应换 id / 清开关
             self._apply(owner, repo)
             self._apply(owner, repo)
             row = _get_session(repo_key, "vod")
             assert row[0] == sid, "apply_scene 后会话 id 应保持不变"
             assert row[1] == 0, "apply_scene 不得重置仓库级 enable（用户开关为准）"
             assert row[2] == '[{"event_type":"push"}]', "apply_scene 不得清空订阅配置"
-            # 其余 agent 也应创建
             for at in ("issue", "coding", "qa", "sre"):
                 assert _get_session(repo_key, at) is not None, f"{at} 会话未创建"
         finally:
             _cleanup(repo_key)
 
     def test_fresh_repo_creates_sessions(self):
-        """新仓库应用场景：各 agent 会话创建且 id 稳定（二次应用同一 id）"""
         owner, repo = "sessowner", _unique()
         repo_key = f"gitcode:{owner}/{repo}"
         try:
@@ -139,7 +117,6 @@ class TestEnsureDefaultKeepsSessionId:
             session_store.ensure_default_agent_sessions(repo_key)
 
     def test_ensure_twice_keeps_id(self):
-        """ensure_default_agent_sessions 重复执行（重新托管）：id 不变"""
         repo_key = f"gitcode:ensowner/{_unique()}"
         try:
             sid = upsert_agent_session(repo_key=repo_key, agent_type="vod")

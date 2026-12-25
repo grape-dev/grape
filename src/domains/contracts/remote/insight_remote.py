@@ -1,9 +1,3 @@
-"""InsightService RemoteProvider — HTTP API 调用 Insight 进程（Issue #699 Phase 5）.
-
-设计依据：docs/weekly-09/grape-unified-implementation-design.md §7.5 RemoteProvider.
-
-集群模式：通过 HTTP API 调用 Insight 进程的 /internal/* 端点。
-"""
 from __future__ import annotations
 
 from typing import Any
@@ -13,7 +7,6 @@ from src.domains.contracts.insight_service import InsightService
 
 
 class InsightServiceRemote(InsightService):
-    """集群模式：通过 HTTP API 调用 Insight 进程的 /internal/* 端点。"""
 
     def __init__(self):
         self.client = ServiceHttpClient("insight", base_url="${GRAPE_INSIGHT_URL}")

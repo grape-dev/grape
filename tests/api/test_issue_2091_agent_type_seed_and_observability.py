@@ -1,10 +1,3 @@
-"""Issue #2091（上游 #10）回归：存量库补种 agent_type + Agent 路由异常不再静默。
-
-1. 补种迁移 `_fn_seed_agent_types_from_config()`：空表补齐、幂等、不覆盖用户改过的行、
-   种子文件缺失只告警；
-2. 路由可观测（同时覆盖 #2096/上游 #15 的核心验收）：agent_type 查询失败必须 500 +
-   明确 error_code，而不是 200 空数组 / 404「未配置」。
-"""
 import json
 import os
 import sys
@@ -43,7 +36,6 @@ def _rows(dbs, agent_type=PROBE_TYPE):
 
 
 def _meta_seeded_keys(dbs) -> set:
-    """读 meta.seeded_keys（无/空 → 空 set）。"""
     with dbs.db_lock:
         c = dbs.db.cursor()
         c.execute("SELECT value FROM meta WHERE key='seeded_keys'")
@@ -52,7 +44,6 @@ def _meta_seeded_keys(dbs) -> set:
 
 
 def test_seed_syncs_meta_seeded_keys_when_absent(probe_config):
-    """Spec 要求：新轨补种成功后必须同步 meta.seeded_keys（QA 第 1 项缺漏）。"""
     dbs = probe_config
     with dbs.db_lock:
         c = dbs.db.cursor()
@@ -68,7 +59,6 @@ def test_seed_syncs_meta_seeded_keys_when_absent(probe_config):
 
 
 def test_seed_preserves_existing_seeded_keys_entries(probe_config):
-    """同步不得改写既有记账：其他 seed key 保留，已含 agent_type 时不重复写。"""
     dbs = probe_config
     with dbs.db_lock:
         c = dbs.db.cursor()
@@ -78,7 +68,6 @@ def test_seed_preserves_existing_seeded_keys_entries(probe_config):
     seeded = _meta_seeded_keys(dbs)
     assert "other_seed" in seeded and "agent_type" in seeded, f"应合并记账，实得 {seeded}"
 
-    # 幂等：再跑一次，0 行新增，记账保持不变
     with dbs.db_lock:
         c = dbs.db.cursor()
         c.execute("DELETE FROM agent_type WHERE agent_type=?", (PROBE_TYPE,))
@@ -119,7 +108,6 @@ def test_seed_skips_when_config_missing(probe_config, tmp_path, monkeypatch):
 
 
 def test_agents_types_returns_500_not_empty_list_on_query_failure(monkeypatch):
-    """核心验收：查询失败 → 5xx 且带 error_code，不再返回 200 空数组。"""
     from fastapi.testclient import TestClient
     from src.api.main import app
 

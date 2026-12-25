@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Check whether THIS scene carries the platform variables the work needs.
-
-Why: building a platform scene, publishing it, or writing推荐规则 needs a
-user-level API key injected as a scene variable (``TOKEN``; ``GRAPE_*`` is a
-reserved namespace so the injectable carrier cannot be named that). A scene
-without it can still produce repository assets (scene definition + skill packs
-+ PR) but must NOT promise a live platform scene. VOD therefore treats a
-missing variable as a human review point, not a silent failure.
-
-Usage:
-  check_scene_variables.py --scene-id {id} --repo owner/repo
-                           [--require TOKEN,OTHER] [--json-out]
-
-Exit codes: 0 = all required variables present, 3 = missing (human gate),
-1 = could not read the scene (CLI/credential error).
-"""
 import argparse
 import json
 import os

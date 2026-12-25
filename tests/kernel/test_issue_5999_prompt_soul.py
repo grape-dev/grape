@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5999：prompt_builder Soul 注入（AC3）+ 老场景 prompt 不变（AC5）。"""
 import os
 import sys
 
@@ -37,7 +35,6 @@ def test_soul_only_has_no_skill_reference_but_keeps_platform_contract():
     assert "## Skill:" not in p
     assert "{{SKILL_DIR}}" not in p
     assert "SKILL.md" not in p or "your current skill / Soul" in p
-    # 平台契约仍在：7 条 SECURITY + 输出契约 + 收尾流程
     for i in range(1, 8):
         assert f"\n{i}. " in p
     assert "## SECURITY (MUST FOLLOW):" in p
@@ -54,7 +51,6 @@ def test_soul_does_not_replace_role_or_output_contract():
 
 
 def test_no_soul_prompt_unchanged_surface():
-    """AC5：无 Soul 时输出契约原措辞与位置不变（老场景逐字节口径的守卫用例）。"""
     from src.kernel.prompt_builder import _build_output_contract
     p = _build(skills=["coding-cli-1"])
     assert "## Soul:" not in p
@@ -63,7 +59,6 @@ def test_no_soul_prompt_unchanged_surface():
     assert "your current skill / Soul" not in p
     assert "## Skill: coding-cli-1" in p
     assert "{{SKILL_DIR}}/coding-cli-1/SKILL.md" in p
-    # 输出契约本体（无 soul）保持旧字符串
     oc = _build_output_contract("gitcode:grape-dev/grape")
     assert "follow the closing flow of your current skill (SKILL.md)." in oc
     assert "skill / Soul" not in oc

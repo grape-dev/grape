@@ -1,15 +1,3 @@
-"""Issue #6887：进程 orphan 巡检计数的心跳写侧行为回归。
-
-巡检计数通路三段（worker 快照 → 心跳落列 → 控制面采样）中，「携带才写 / None 不覆盖」
-（routes/runtime.py 心跳 UPDATE 的动态 SET）用独立 sqlite 库直调 ``runtime_heartbeat``
-钉住两态：
-
-- 心跳携带 ``proc_orphan_*`` → 落 ``runtime_credentials``（迁移 202612160006 补的列）；
-- 字段为 ``None``（最小在线态心跳不上报）→ **不覆盖**旧值，否则每 15~20s 的在线态心跳
-  就把巡检计数清零（口径同 #4445/#5370）。
-
-harness 同 ``tests/api/test_issue_5370_codearts_heartbeat_write.py``。
-"""
 import asyncio
 import sqlite3
 import threading
@@ -92,7 +80,6 @@ def _cols(conn):
 
 
 def test_carried_values_are_persisted(rt_db, monkeypatch):
-    """携带 → 落列（worker 巡检最近一轮计数随心跳落库）。"""
     monkeypatch.setattr("src.worker_package.worker_code_version", lambda: "abc")
     from src.domains.runtime.routes import runtime as rt
     monkeypatch.setattr(rt, "_client_ip", lambda r: "127.0.0.1")
@@ -106,7 +93,6 @@ def test_carried_values_are_persisted(rt_db, monkeypatch):
 
 
 def test_none_fields_do_not_overwrite(rt_db, monkeypatch):
-    """None（最小心跳未携带）→ 不覆盖旧值。"""
     monkeypatch.setattr("src.worker_package.worker_code_version", lambda: "abc")
     from src.domains.runtime.routes import runtime as rt
     monkeypatch.setattr(rt, "_client_ip", lambda r: "127.0.0.1")

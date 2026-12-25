@@ -1,13 +1,3 @@
-"""Issue #340：解除托管/仓库删除级联清空全部关联数据 — 测试。
-
-覆盖（docs/issue-340/spec.md 验收标准）：
-- 触发路径一（平台解除托管）：cascade_cleanup_repo_data(trigger=platform) 全表清理；
-- 触发路径二（代码仓删除）：webhook 仓库删除事件 → _handle_repo_deleted 等价清理；
-- 事务化：DB 删除中途失败 → 回滚，无半清理，RepoCleanupError 可重试；
-- dry-run 预检；
-- 审计日志（audit_logs）；
-- 文件清理补偿（meta pending 标记 + retry_pending_file_cleanups）。
-"""
 import json
 import os
 import sys
@@ -28,9 +18,6 @@ REPO = "owner/issue340-repo"
 REPO_KEY = "gitcode:" + REPO
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 _TABLES = ("issue", "issue_state", "issue_agent_session", "events", "event_skipped",
            "event_thread", "event_route_config", "agent_tasks", "task_messages",
@@ -41,7 +28,6 @@ _TABLES = ("issue", "issue_state", "issue_agent_session", "events", "event_skipp
 
 
 def _clean():
-    """容错清空：个别历史表可能不存在（老库），逐条 try。"""
     stmts = [
         "DELETE FROM issue WHERE repo_key IN (?, ?)",
         "DELETE FROM issue_state WHERE repo_key IN (?, ?)",
@@ -87,7 +73,7 @@ def _insert(table, cols, vals):
         try:
             c.execute(f"INSERT INTO {table} ({','.join(cols)}) VALUES ({ph})", vals)
         except Exception:
-            pass  # 历史表可能不存在
+            pass
         db.commit()
 
 
@@ -98,8 +84,6 @@ def _count(table, where, params):
 
 
 def _seed_all():
-    """按全部关联表造数据（含前缀双写）。"""
-    # 需求中心
     _insert("issue", ["user_id", "assignee", "repo_key", "issue_number", "title"],
             (1, "bot", REPO_KEY, 5, "卡片A"))
     _insert("issue", ["user_id", "assignee", "repo_key", "issue_number", "title"],
@@ -107,7 +91,6 @@ def _seed_all():
     _insert("issue_state", ["repo_key", "issue_id", "stage"], (REPO_KEY, "#5", "coding"))
     _insert("issue_agent_session", ["id", "repo_key", "agent_type", "issue_id"],
             ("ias-340", REPO_KEY, "coding", "#5"))
-    # 事件流水线
     _insert("events", ["repo_key", "event_type", "title", "payload", "status"],
             (REPO_KEY, "issue_opened", "t", "{}", "completed"))
     _insert("event_skipped", ["repo_key", "event_type", "reason"], (REPO_KEY, "x", "no_route"))
@@ -120,7 +103,6 @@ def _seed_all():
             ("task-340-1", "sess-340", 1, REPO_KEY, "coding", "do work"))
     _insert("task_messages", ["task_id", "seq", "type", "content"],
             ("task-340-1", 1, "text", "msg"))
-    # 知识 + 场景关联
     _insert("agent_shared_knowledge", ["scope", "repo_key", "file_path"],
             ("project", REPO_KEY, "project-info/knowledge.md"))
     with db_lock:
@@ -130,22 +112,17 @@ def _seed_all():
         db.commit()
     _insert("scene_knowledge_ref", ["knowledge_id", "scene_id"], (kn_id, "sc-340"))
     _insert("devops_pipeline_scene", ["scene_id", "name", "repo_key"], ("sc-340", "s", REPO_KEY))
-    # 会话
     _insert("chat_conversations", ["id", "user_id", "repo_key"], ("conv-340", 1, REPO_KEY))
     _insert("chat_messages", ["conversation_id", "role", "content"], ("conv-340", "user", "hi"))
     _insert("chat_agent_session", ["id", "repo_key"], ("cas-340", REPO_KEY))
     _insert("devops_agent_session", ["id", "repo_key", "agent_type"], ("sess-340", REPO_KEY, "vod"))
     _insert("vod_conversations", ["agent_session_id", "im_chat_id"], ("sess-340", "v340"))
     _insert("repo_im_group_binding", ["im_chat_id", "repo_key"], ("g340", REPO_KEY))
-    # 技能 + onboarding 标记
     _insert("skill", ["skill_name", "scope", "owner_id"], ("sk-340", "repo", REPO_KEY))
     _insert("meta", ["key", "value"], (f"onboarded:{REPO_KEY}", "1"))
     return kn_id
 
 
-# ---------------------------------------------------------------------------
-# 触发路径一：平台解除托管 → 级联清理
-# ---------------------------------------------------------------------------
 
 class TestPlatformUnhostCascade:
     def test_clears_all_related_tables(self):
@@ -153,29 +130,24 @@ class TestPlatformUnhostCascade:
         _seed_all()
         stats = cascade_cleanup_repo_data(REPO_KEY, "owner", "issue340-repo", trigger="platform")
         assert stats["dry_run"] is False
-        # 需求中心卡片清空
         assert _count("issue", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("issue_state", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("issue_agent_session", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
-        # 流水线/事件
         assert _count("events", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("event_skipped", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("event_thread", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("event_route_config", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("agent_tasks", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("task_messages", "task_id LIKE 'task-340-%'", ()) == 0
-        # 知识 + 场景关联
         assert _count("agent_shared_knowledge", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("scene_knowledge_ref", "scene_id='sc-340'", ()) == 0
         assert _count("devops_pipeline_scene", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
-        # 会话
         assert _count("chat_conversations", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("chat_messages", "conversation_id='conv-340'", ()) == 0
         assert _count("chat_agent_session", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("devops_agent_session", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("vod_conversations", "agent_session_id='sess-340'", ()) == 0
         assert _count("repo_im_group_binding", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
-        # 技能 + onboarding 标记
         assert _count("skill", "scope='repo' AND owner_id IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("meta", "`key` IN (?, ?)",
                       (f"onboarded:{REPO}", f"onboarded:{REPO_KEY}")) == 0
@@ -205,7 +177,6 @@ class TestPlatformUnhostCascade:
                                           trigger="platform", dry_run=True)
         assert stats["dry_run"] is True
         assert stats["tables"] > 0
-        # 数据未动
         assert _count("issue", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 2
         assert _count("events", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 1
 
@@ -215,12 +186,9 @@ class TestPlatformUnhostCascade:
         assert stats["tables"] == 0
 
     def test_transaction_rollback_no_half_cleanup(self, monkeypatch):
-        """DB 删除中途失败 → 全量回滚 + RepoCleanupError（可重试）"""
         _clean()
         _seed_all()
         import src.kernel.repo_cleanup as rc
-        # 强制事务中后段失败：把假表加入清理表清单 + 探测结果，
-        # 前面的表（issue 等）删除成功后，DELETE 假表报错 → 整体回滚
         real_existing = rc._existing_tables
 
         def _fake_existing(c):
@@ -231,29 +199,21 @@ class TestPlatformUnhostCascade:
                             rc._REPO_KEY_TABLES + ("__bogus_table_340__",))
         with pytest.raises(RepoCleanupError):
             cascade_cleanup_repo_data(REPO_KEY, "owner", "issue340-repo", trigger="platform")
-        # 回滚后无半清理：全部数据仍在
         assert _count("issue", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 2
         assert _count("events", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 1
         assert _count("agent_tasks", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 1
         assert _count("chat_conversations", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 1
-        # 失败也留审计（error 记录）
         assert _count("audit_logs", "detail LIKE '%issue340-repo%'", ()) >= 1
 
 
-# ---------------------------------------------------------------------------
-# 触发路径二：代码仓删除 → webhook 事件 → 等价清理
-# ---------------------------------------------------------------------------
 
 class TestWebhookRepoDeletedCascade:
     def test_is_repo_delete_event_variants(self):
         from src.domains.runtime.routes.webhook import _is_repo_delete_event
-        # GitCode 头
         assert _is_repo_delete_event("repo.destroyed", {}) is True
         assert _is_repo_delete_event("Repository Deleted", {}) is True
         assert _is_repo_delete_event("repo.destroy", {}) is True
-        # GitHub：repository + action=deleted
         assert _is_repo_delete_event("repository", {"action": "deleted"}) is True
-        # 非删除事件
         assert _is_repo_delete_event("issue_comment", {"action": "created"}) is False
         assert _is_repo_delete_event("push", {}) is False
         assert _is_repo_delete_event("repository", {"action": "created"}) is False
@@ -269,14 +229,11 @@ class TestWebhookRepoDeletedCascade:
         from src.domains.runtime.routes.webhook import _handle_repo_deleted
         result = _handle_repo_deleted(REPO, "gitcode", "event=repo.destroyed")
         assert result["status"] == "repo_deleted"
-        # 等价清理完成
         assert _count("issue", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("events", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("agent_tasks", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
         assert _count("devops_pipeline_scene", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
-        # 托管记录移除（webhook 订阅解除）
         assert _count("managed_repos", "repo_key IN (?, ?)", (REPO, REPO_KEY)) == 0
-        # 审计
         assert _count("audit_logs", "detail LIKE '%issue340-repo%'", ()) >= 1
 
     def test_github_delete_event_header_path(self):
@@ -285,9 +242,6 @@ class TestWebhookRepoDeletedCascade:
         assert _is_repo_delete_event("repository", {"action": "transferred"}) is False
 
 
-# ---------------------------------------------------------------------------
-# 文件清理补偿（pending 标记 + 重试）
-# ---------------------------------------------------------------------------
 
 class TestFileCleanupCompensation:
     def test_retry_pending_file_cleanups(self, tmp_path, monkeypatch):
@@ -297,7 +251,6 @@ class TestFileCleanupCompensation:
         ws_dir.mkdir(parents=True)
         (ws_dir / "project-info.md").write_text("knowledge baseline")
         monkeypatch.setattr("src.kernel.config.WORKSPACE_DIR", str(tmp_path / "ws"))
-        # 模拟历史失败残留：pending 标记 + 目录仍在
         _insert("meta", ["key", "value"], (f"cleanup_pending:{REPO_KEY}", "1"))
         remaining = retry_pending_file_cleanups()
         assert remaining == 0

@@ -1,4 +1,3 @@
-"""Policy gate fail-closed startup and observability counter coverage."""
 from __future__ import annotations
 
 import pytest

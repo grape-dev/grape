@@ -1,14 +1,3 @@
-"""Issue #4446：发布前一致性断言的跨 Issue 显式放行通道（allow_cross_issue）。
-
-覆盖三件事：
-1. 开关真正可达：4 个请求模型带该字段，7 个 `_release_guard_reject` 调用点透传；
-2. 放行收敛：`flag=true` 且目标 Issue 在本仓存在 且 token 属本仓会话才放行，
-   探测失败 fail-closed，放行落审计（DB 行 + INFO 日志，写失败不阻断）；
-3. 409 文案按因由分流：target/related 提示显式开关，title/anchor 保留原措辞，
-   detail 带 `reason`/`hint`。
-补充用例（本次 Issue 运营实测）：任务单自身回填正文、正文里引用了别的单（锚点 ≠ 任务）
-也会被 anchor 分支 409，带开关后必须能放行。
-"""
 import sqlite3
 
 from fastapi import HTTPException
@@ -32,7 +21,6 @@ def _user(**kw):
 
 
 def _wire(monkeypatch, task_issue=TASK):
-    """端点用例公共接线：记录上游调用，session 任务 Issue 固定可解析。"""
     calls = []
 
     def _fake_vcs_req(*a, **k):
@@ -53,8 +41,6 @@ def _client(user=None):
 
 
 def _audit_db(monkeypatch):
-    """把审计写入指到临时 sqlite（表来自迁移模块的真实 DDL），返回连接。"""
-    # TestClient 在工作线程里跑端点，审计写入跨线程 → 必须放开 check_same_thread
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.execute(_DDL)
     for idx in _INDEXES:
@@ -67,7 +53,6 @@ def _audit_db(monkeypatch):
 
 
 class _LogSpy:
-    """收集 release_guard 的结构化日志（INFO 放行行 / WARNING 审计降级行）。"""
 
     def __init__(self):
         self.messages = []
@@ -91,7 +76,6 @@ def _rows(conn):
         "FROM grape_t_release_guard_cross_issue_audit").fetchall()
 
 
-# ---------- 契约字段可达 ----------
 
 def test_request_models_expose_allow_cross_issue():
     from src.api.git_repo_api import (
@@ -104,7 +88,6 @@ def test_request_models_expose_allow_cross_issue():
 
 
 def test_all_call_sites_pass_allow_cross_issue():
-    """7 个 guard 调用点都必须透传开关（否则又是「能力存在但不可达」）。"""
     import inspect
 
     src = inspect.getsource(git_repo_api)
@@ -113,7 +96,6 @@ def test_all_call_sites_pass_allow_cross_issue():
                'operation="pulls create"', 'operation=f"pulls update #{number}"',
                'operation=f"pulls comment #{number}"'):
         assert op in src, f"缺少 guard 调用点 {op}"
-    # 每个调用点两行内必须出现开关透传
     lines = src.splitlines()
     wired = 0
     for i, ln in enumerate(lines):
@@ -124,7 +106,6 @@ def test_all_call_sites_pass_allow_cross_issue():
     assert wired == 7, f"仅 {wired}/7 个调用点透传 allow_cross_issue"
 
 
-# ---------- 未带开关：仍然 409，但文案按因由分流 ----------
 
 def test_comment_on_child_issue_without_flag_is_409_with_target_reason(monkeypatch):
     calls = _wire(monkeypatch)
@@ -137,7 +118,6 @@ def test_comment_on_child_issue_without_flag_is_409_with_target_reason(monkeypat
         assert detail["error_code"] == "ISSUE_ASSERT_MISMATCH"
         assert detail["reason"] == "target"
         assert detail["hint"]
-        # target 分支不再归因「暂存被其他会话覆写」
         assert "暂存" not in detail["message"]
         assert "allow_cross_issue" in detail["message"]
         assert calls == []
@@ -146,7 +126,6 @@ def test_comment_on_child_issue_without_flag_is_409_with_target_reason(monkeypat
 
 
 def test_anchor_reason_keeps_original_wording(monkeypatch):
-    """补实测用例：本单回填正文（目标=任务）但正文锚点是他单 → anchor 409。"""
     calls = _wire(monkeypatch)
     client = _client()
     try:
@@ -185,7 +164,6 @@ def test_title_reason_and_related_reason(monkeypatch):
         app.dependency_overrides.clear()
 
 
-# ---------- 带开关：收敛条件 ----------
 
 def test_flag_true_with_existing_target_allows_and_audits(monkeypatch):
     conn = _audit_db(monkeypatch)
@@ -210,7 +188,6 @@ def test_flag_true_with_existing_target_allows_and_audits(monkeypatch):
 
 
 def test_flag_true_but_target_missing_is_409(monkeypatch):
-    """目标 Issue 不在本仓（探测 404）→ 不放行，文案说明不存在。"""
     _wire(monkeypatch)
 
     def _not_found(*a, **k):
@@ -249,12 +226,6 @@ def test_flag_true_but_probe_failure_is_fail_closed(monkeypatch):
 
 
 def test_flag_true_with_foreign_scope_is_cross_repo_denied(monkeypatch):
-    """token 的会话作用域不是本仓 → 跨仓语义（Issue #4844 起独立错误码 403）。
-
-    #4446 时该场景统一 409 `ISSUE_ASSERT_MISMATCH`，与跨单一致性冲突不可区分；
-    #4844 把「未授权跨仓」拆成 403 `CROSS_REPO_DENIED`（`reason=cross_repo`），
-    文案仍写明会话作用域，便于调用方定位。
-    """
     _wire(monkeypatch)
     client = _client(_user(repo_key="gitcode:o/other"))
     try:
@@ -270,7 +241,6 @@ def test_flag_true_with_foreign_scope_is_cross_repo_denied(monkeypatch):
 
 
 def test_flag_true_on_own_issue_allows_anchor_backfill(monkeypatch):
-    """实测回归：本单元数据回填带正文（含他单锚点）→ 开关放行，不做存在性探测。"""
     conn = _audit_db(monkeypatch)
     calls = _wire(monkeypatch)
     probed = []
@@ -314,7 +284,6 @@ def test_audit_write_failure_does_not_block_write(monkeypatch):
 
 
 def test_pull_create_flag_is_wired(monkeypatch):
-    """pulls create 无「目标 Issue」维度：开关即本请求显式不校验（title/related 全放行）。"""
     conn = _audit_db(monkeypatch)
     _wire(monkeypatch)
     client = _client()
@@ -333,7 +302,6 @@ def test_pull_create_flag_is_wired(monkeypatch):
     assert _rows(conn) == []
 
 
-# ---------- authorize_cross_issue 单元语义 ----------
 
 def test_authorize_allows_when_target_is_task_itself():
     allow, msg, reason = release_guard.authorize_cross_issue(
@@ -392,10 +360,8 @@ def test_409_detail_always_carries_reason_and_hint(monkeypatch):
 
 
 class TestMissingColumnClassification:
-    """`_is_missing_column` 的三条分支：只有「真缺列」才允许回退旧列插入。"""
 
     def test_message_containing_1054_but_not_missing_column_is_false(self):
-        # 行号/ID 里出现 1054 不能被当成缺列信号（旧实现裸子串匹配会误判）
         exc = Exception("row 1054 failed: duplicate entry for key")
         assert release_guard._is_missing_column(exc) is False
 

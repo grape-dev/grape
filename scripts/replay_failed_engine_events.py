@@ -1,9 +1,4 @@
 #!/usr/bin/env python
-"""Re-run failed engine_unavailable events by replaying stored payload through run_pipeline.
-
-Same path as the webhook handler (run_pipeline), bypassing HTTP auth.
-Only re-runs events whose issue is still pending (no later success for that issue).
-"""
 import sys, json
 sys.path.insert(0, '/opt/grape')
 import pymysql
@@ -15,7 +10,6 @@ conn = pymysql.connect(host=cfg['host'], port=cfg['port'], user=cfg['user'],
                        charset='utf8mb4', autocommit=True, cursorclass=pymysql.cursors.DictCursor)
 cur = conn.cursor()
 
-# (seq, repo_key, issue_id) — engine_unavailable + still pending
 targets = [
     (562, 'gitcode:songspace/shelldev', '#8'),
     (574, 'gitcode:songspace/shelldev', '#9'),

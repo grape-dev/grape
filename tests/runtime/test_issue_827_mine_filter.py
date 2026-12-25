@@ -1,7 +1,3 @@
-"""Issue #827: 「我的需求」过滤口径扩展回归测试。
-
-覆盖：user_id=0 但 created_by 或 assignee 命中当前用户 GitCode 用户名时，卡片在 /mine 可见。
-"""
 import os, sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -47,7 +43,6 @@ def setup_module():
         c.execute("DELETE FROM external_identities WHERE provider='gitcode' AND external_login=?",
                   (MINE_GC_LOGIN,))
         db.commit()
-    # D105/身份域口径：user_id 反查登录名走 external_identities（unified_user_mapping 仅存量兜底）
     grape_account_db.create_external_identity(
         _uid["id"], "gitcode", external_id=f"mine827-{MINE_GC_LOGIN}", external_login=MINE_GC_LOGIN)
 
@@ -72,7 +67,6 @@ def _insert_issue(num, user_id, assignee, created_by, title="test card"):
 
 
 class TestMineFilterCreatedByFallback:
-    """user_id=0 但 created_by 命中当前用户 → /mine 可见。"""
 
     def test_card_with_zero_user_id_but_matching_created_by_visible(self):
         _insert_issue(200, 0, "someone_else", MINE_GC_LOGIN, "created_by me")
@@ -83,7 +77,6 @@ class TestMineFilterCreatedByFallback:
 
 
 class TestMineFilterAssigneeFallback:
-    """user_id=0 但 assignee 命中当前用户 → /mine 可见。"""
 
     def test_card_with_zero_user_id_but_matching_assignee_visible(self):
         _insert_issue(201, 0, MINE_GC_LOGIN, "someone_else", "assigned to me")
@@ -94,7 +87,6 @@ class TestMineFilterAssigneeFallback:
 
 
 class TestMineFilterUserIdStillPrimary:
-    """user_id 直接命中仍然可见（不退化）。"""
 
     def test_card_with_matching_user_id_visible(self):
         _insert_issue(202, _uid["id"], "someone_else", "someone_else", "my user_id")

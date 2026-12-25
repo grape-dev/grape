@@ -23,22 +23,11 @@ ST_FINISHED = "finished"
 ST_ABORTED = "aborted"
 ST_EXPIRED = "expired"
 
-# Issue #3244：非 finished 终态 → (code, message)；其它未知状态走 session_not_finishable 兜底。
 _NON_FINISHABLE_CONFLICTS = {
     ST_EXPIRED: ("session_expired", "接管会话已过期，本次收尾未生效；请重新发起接管或等待平台回派该节点"),
     ST_ABORTED: ("session_aborted", "接管会话已放弃，本次收尾未生效；请重新发起接管或等待平台回派该节点"),
 }
 
-# Issue #4361：接管租约与运行代际。
-#   · 租约 = 15min 滚动续租（progress/status/renew/attach 任一心跳刷新），
-#     上限恒为会话 token 的到期时间（token 一失效，租约不得越界）；
-#     把被回收会话 +1，旧 LocalRun 带旧代写回即 409 stale_run。
-# 环境变量仅用于运维调参；默认值即验收口径。
-# request-finish 后的确认等待窗口（秒）：超过该窗口仍未由用户 finish，
-# finish-wait sweeper 写 overdue 提醒；等待期间租约 sweeper 不回收该会话。
-# Issue #4361：request-finish 等待用户确认的窗口（超窗仅提醒，不吊销不重派）。
-# 1800 为内部设计默认值，人工确认响应时长未实测 →
-# <undecided: request-finish 人工确认响应时长实测>（已登记 .env.example 接管收尾段）。
 _TAKEOVER_SESSION_ID_PREFIX = "tkos_"
 
 TAKEOVER_LEASE_TTL = int(os.environ.get("GRAPE_TAKEOVER_LEASE_TTL", "900"))
@@ -85,7 +74,6 @@ def _issue_num(issue_id: str) -> str:
     return str(issue_id or "").lstrip("#")
 
 
-# ----------------------------------------------------------------------------- 租约 / 代际
 
 def _lease_expires_at(*, now: int | None = None, token_expires_at: int | None = None) -> int:
     _now_i = int(now if now is not None else _now())
@@ -107,7 +95,7 @@ def _sessions_generation_ceil(repo_key: str, event_seq: Any) -> int:
             )
             row = c.fetchone()
             return int((row[0] if row else 0) or 0)
-    except Exception as e:  # noqa: BLE001 - 代际查询失败降级（新会话从 1 起，不阻断接管）
+    except Exception as e:
         log.warning(f"takeover: generation ceil query failed (degrade): {e}")
         return 0
 
@@ -155,7 +143,7 @@ def renew_takeover_lease(sess: dict, *, now: int | None = None,
                     log.info(f"takeover: lease heartbeat skipped (not active) session={sid}")
                     return {}
             db.commit()
-    except Exception as e:  # noqa: BLE001 - 续租失败不阻断主业务
+    except Exception as e:
         log.warning(f"takeover: renew lease failed session={sess.get('id')}: {e}")
         return {}
     return {"lease_expires_at": lease, "last_heartbeat_at": _now_i}
@@ -194,7 +182,7 @@ def _revert_finish_claim(session_id: str, sess: dict) -> None:
                 (ST_ACTIVE, sess.get("active_key"), _now_iso(), session_id, ST_FINISHED),
             )
             db.commit()
-    except Exception as e:  # noqa: BLE001 - 还原失败仅告警；事件未写，会话待巡检
+    except Exception as e:
         log.warning(f"takeover: revert finish claim failed session={session_id}: {e}")
 
 
@@ -223,12 +211,11 @@ def _backfill_finished_event_terminal(sess: dict, outcome: str, *, summary: str 
         update_event_complete(seq, outcome, result=(summary or "")[:4000],
                               structured_output=_structured, allow_from_takeover=True)
         if outcome == "completed":
-            # 与主路径同口径：补偿事件回填真实结论后改判归因（改判仅补空缺）。
             mark_backfilled_conclusion(seq, prev=snap, prev_task_status="cancelled")
         log.info(f"takeover: backfilled event {seq} terminal ({outcome}) for finished "
                  f"session {sess.get('id')} (half-state heal)")
         return "written"
-    except Exception as e:  # noqa: BLE001 - 补写失败仅告警，由调用方披露 partial
+    except Exception as e:
         log.warning(f"takeover: backfill event terminal failed session={sess.get('id')}: {e}")
         return "failed"
 
@@ -287,14 +274,13 @@ def _wip_task_token(task: dict) -> str:
 
 
 def _wip_snapshot_for_task(task: dict) -> dict:
-    """同机接管/重排前保活该任务 worktree 的未提交改动；失败只记录不阻断。"""
     try:
         from src.domains.runtime.engine.agent import _remap_cwd
         from src.domains.runtime.engine import worktree_guard
         task = task or {}
         return worktree_guard.wip_snapshot_for_task(
             task, token=_wip_task_token(task), remap=_remap_cwd)
-    except Exception as e:  # noqa: BLE001 - 保活失败不得阻断接管/重派
+    except Exception as e:
         log.warning(f"takeover: WIP snapshot exception "
                     f"task={(task or {}).get('id') or '-'}: {e}")
         return {}
@@ -313,7 +299,7 @@ def get_task(task_id: str) -> dict | None:
 
 
 def get_session(session_id: str) -> dict | None:
-    from src.kernel.domain_db import cursor as _domain_cursor  # noqa: PLC0415
+    from src.kernel.domain_db import cursor as _domain_cursor
     with _domain_cursor("runtime") as c:
         c.execute("SELECT * FROM takeover_sessions WHERE id=?", (session_id,))
         return _row_dict(c, c.fetchone())
@@ -327,8 +313,6 @@ def active_takeover_for(repo_key: str, issue_id: str, agent_type: str = "",
     if agent_type:
         where += " AND agent_type=?"
         args.append(agent_type)
-    # 先把匹配范围内的过期会话转 expired（与 list_takeovers 同口径），
-    # 再只取未过期的 active；避免"最新一条恰好过期"时漏掉仍在有效期内的接管。
     if not readonly:
         try:
             with db_lock:
@@ -481,8 +465,6 @@ def list_takeovers(repo_key: str, issue_id: str = "", status: str = "active",
         args.append(status)
     sql += " ORDER BY created_at DESC LIMIT ?"
     args.append(max(1, int(limit or 20)))
-    # 顺手清理过期会话：token 过期后本地会话已经不可能再发指令，
-    # 留着 active_key 会让"接管中"永久挂在面板上（实测 #17 coding 就是这样卡的）
     try:
         with db_lock:
             c = db.cursor()
@@ -566,7 +548,6 @@ def downstream_event_exists(repo_key: str, issue_id: str, agent_type: str, since
         return None
 
 
-#: 接管 finish 回填真实结论时的补偿归因触发路径（cascade.py 展示层按此区分来源）
 TRIGGER_TAKEOVER_FINISH = "takeover_finish"
 
 
@@ -622,9 +603,6 @@ def mark_backfilled_conclusion(event_seq: int, *, prev: dict,
         with db_lock:
             c = db.cursor()
             cols = _event_columns(c)
-            # #3834 复审④：cascade_task_status / cascade_prev_event_status 属于
-            # cancel 收敛时记录的「原始现场」，改判只补空缺、不覆盖既有值——
-            # 避免把 cancel 时记录的 running/dispatched 冲成快照期的 takeover/cancelled。
             _values = (
                 ("cascade_reason", _cascade.REASON_BACKFILLED),
                 ("report_missing", 1),
@@ -649,7 +627,6 @@ def mark_backfilled_conclusion(event_seq: int, *, prev: dict,
                 _sets.append(f"{k}=?")
                 _params.append(v)
             if not _sets:
-                # 归因列一个都不缺时也视为成功（幂等）
                 return True
             c.execute(f"UPDATE events SET {', '.join(_sets)} WHERE seq=?",
                       _params + [int(event_seq)])
@@ -750,9 +727,6 @@ def _skill_zip_max_bytes() -> int:
 
 SKILL_ZIP_MAX_BYTES = _skill_zip_max_bytes()
 
-#: 技能资产 warnings 的**对外稳定 code 契约**（客户端按 code 映射文案，勿随意改名）。
-#: 契约维护：把「客户端消费面」显式登记成单一常量，改名必须同步改这里（测试守护），
-#: 而不是散落在各处字符串里靠 review 记。
 SKILL_ASSET_WARNING_CODES = frozenset({
     "skill_not_found",
     "skill_inline_only",
@@ -848,9 +822,6 @@ def _zip_files(zf: zipfile.ZipFile, name: str, warnings: list[str]) -> dict[str,
             if not rel:
                 _warn_once(warnings, "skill_files_rejected")
                 continue
-        # 设计说明：zip 中央目录的 file_size 只是声明值，
-        # `zf.read` 不受它约束——声明写小、实际解压大仍会把整条读进内存绕过上限。
-        # 这里按「声明值与剩余预算中较小者 + 1」读取，用**实际字节数**判限。
         want = max(min(SKILL_FILE_MAX_BYTES, budget), 0)
         try:
             with zf.open(info) as fp:
@@ -963,9 +934,6 @@ def _obs_key_assets(assets: dict, files: dict, name: str, warnings: list[str]) -
     assets.update({"mode": "inline" if obs_files else "zip", "zip_url": url,
                    **_flat_assets(obs_files, warnings)})
     if url and not obs_files:
-        # 设计说明：zip 未解析出任何文件时无从判断 references，不再凭空认定
-        # 已核验。has_references 保持 True（worker 仍需下载 zip，旧行为不回退），同时显式
-        # 标 references_verified=false + 稳定告警码。
         assets["has_references"] = True
         assets["references_verified"] = False
         _warn_once(warnings, "skill_references_unverified")
@@ -1125,7 +1093,6 @@ def _knowledge_assets(task: dict, scene_id: str, warnings: list[str]) -> dict:
     return out
 
 
-# prompt / 日志的字符预算（≈ 8k tokens 量级；实测单任务 prompt 最大 7.8k、日志最大 60k）
 PROMPT_CHAR_LIMIT = 32768
 HISTORY_CHAR_BUDGET = 32000
 HISTORY_HEAD_CHARS = 8000
@@ -1612,11 +1579,6 @@ def _derive_task_cwd(repo_key: str, agent_type: str, task: dict) -> str:
 
 
 def _sanitize_env_repo_full_name(env: dict, repo_key: str) -> str:
-    """拒绝注入 env 里的非法 ``REPO_FULL_NAME``（Issue #7350），返回写入后的值。
-
-    账号名/纯属主名按 ``repo_key`` 回退合法全名；repo_key 也拆不出时落空串（拒绝
-    注入），不再保留原非法值。空/伪仓库原样返回，不计入指标。
-    """
     if not isinstance(env, dict):
         return ""
     current = str(env.get("REPO_FULL_NAME") or "").strip()
@@ -1637,8 +1599,6 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     agent_type = task.get("agent_type") or ""
     warnings: list[str] = []
     if cancel_ok:
-        # 取消是即时的，但远端引擎要等下一次上报收到 410 才 kill（实测可达数分钟）→
-        # 这期间它可能还在写同一个 worktree。不阻塞用户，改成显式警告 + prompt 规则。
         warnings.append("remote_may_still_run")
 
     if not (task.get("cwd") or "").strip():
@@ -1681,7 +1641,6 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     except Exception as _ae:
         log.warning(f"takeover: expected_artifacts resolve failed (ignored): {_ae}")
 
-    # —— env：入队快照 + 服务端 fresh env + 接管专用覆盖 ——
     env: dict[str, Any] = {}
     try:
         from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
@@ -1698,16 +1657,8 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
         log.warning(f"takeover: fresh env failed: {e}")
         warnings.append("fresh_env_error")
 
-    # 优先用调用方实际访问的地址（request.base_url）：配置里的 worker_connect_url 是给
-    # 远端 worker 的（本机常写成 3000），本地接管会话用它必然 connection refused。
     base = (base_url or "").rstrip("/") or env.get("GRAPE_SERVER_URL") or _internal_base_url(0)
-    # Issue #4087：REPO_OWNER/REPO_NAME 与事件/chat/autopilot 同源——一律由
-    # derive_repo_identity 派生，禁止在此用 repo_key.split 临时拼装：GitLab 子组路径
-    # gitlab:grp/sub/proj 会切成 owner=grp、name=sub/proj，gitcode:owner/ 会得到空
-    # REPO_NAME（正是 #4087 的 404/405 根因）。env 内已有值（入队快照）时不覆盖。
     from src.kernel.repo_key import derive_repo_identity, from_repo_key
-    # Issue #7350：快照里的 REPO_FULL_NAME 可能是账号名/纯属主名（旧任务的非法注入），
-    # 注入前拒绝该值并登记指标：由 repo_key 派生合法全名，派不出时落空串。
     _sanitize_env_repo_full_name(env, repo_key)
     _tko_full, _tko_owner, _tko_name = derive_repo_identity(from_repo_key(repo_key), repo_key)
     env.update({
@@ -1725,15 +1676,12 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     })
     if scene_id:
         env["GRAPE_SCENE_ID"] = scene_id
-    # Issue #4362：run_id 贯穿——claim 侧已生成，这里幂等回填并注入执行环境
-    # （GRAPE_RUN_ID / GRAPE_GENERATION）；客户端据此写 commit trailer / PR body 标记块。
     try:
         from src.domains.runtime.engine.run_identity import inject_run_env
         inject_run_env(env, task.get("id") or "")
     except Exception as _rie:
         log.warning(f"takeover: inject run env failed (ignored): {_rie}")
 
-    # —— history：字符预算 + 头尾保留（不是「最近 200 条」硬上限） ——
     messages: list[dict] = []
     history_meta: dict = {"total_items": 0, "included_items": 0, "omitted_items": 0,
                           "total_chars": 0, "included_chars": 0, "truncated": False}
@@ -1747,7 +1695,6 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
         log.warning(f"takeover: messages failed: {e}")
         warnings.append("history_error")
 
-    # —— A2A 交办：从事件 payload 结构化取（prompt 里那段在长 prompt 中可能被护栏截断） ——
     payload = _load_event_payload(task)
     a2a_context = _clip_text(str(payload.get("context") or ""), A2A_CONTEXT_LIMIT)
     _cc = payload.get("carried_context")
@@ -1761,14 +1708,11 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     skill_assets = _skill_assets(task, user, warnings)
     knowledge = _knowledge_assets(task, scene_id, warnings)
 
-    # clone 地址与指令同走 runtime public 单一派生入口（平台卡 host）；代理不可用时
-    # 回落直连地址，直连也失败则留空，由 prompt 渲染转只读提示。
     _proxy_base = str(os.environ.get("GRAPE_GIT_PROXY_BASE") or "").strip()
     try:
         from src.domains.runtime.public import bootstrap_clone_command as _bootstrap_clone_command
         from src.domains.runtime.public import resolve_clone_url as _resolve_url
 
-        # P0-1：配置了代理地址时，客户端 clone/push 只走代理，不直连上游、不拿 bot PAT。
         _bundle_clone_url = _resolve_url(repo_key, _proxy_base)
         _bundle_clone_command = _bootstrap_clone_command(repo_key, url=_bundle_clone_url)
     except Exception as _clone_err:
@@ -1796,8 +1740,6 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     )
     scripts = build_script_assets(host_os=host_os, env=env, takeover_id=session_id)
 
-    # clone 用户名：basic_password 平台（gitee）只能由本次令牌派生（Issue #6100）；
-    # 失败显式留空并记录 error code，不再回退卡 bot_username / owner。
     _bundle_clone_user = ""
     try:
         from src.domains.runtime.vcs.clone_endpoint import bot_token_from_env as _bot_from_env
@@ -1813,12 +1755,10 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
     except _CloneEndpointError as _cu_err:
         log.error(f"takeover: clone username unresolved ({repo_key}): "
                   f"code={getattr(_cu_err, 'code', '') or '-'} err={_cu_err}")
-    except Exception as _cu_err:  # noqa: BLE001
+    except Exception as _cu_err:
         log.warning(f"takeover: clone username resolve failed ({repo_key}): {_cu_err}")
     if _proxy_base:
         _bundle_clone_user = "tko"
-        # P0-1：代理模式下客户端不再需要上游 bot PAT；从下发 env 中剔除同类键，
-        # 避免“代理已开、旧 env 仍把 PAT 带到客户端”的假收口。
         for _k in list(env):
             _ku = str(_k).upper()
             if (_ku.startswith("BOT_") or _ku.endswith("_BOT_TOKEN")
@@ -1846,8 +1786,6 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
                       "cwd_hint": task.get("cwd") or ""},
         "instructions": {"prompt": prompt, "mode": "interactive", "template_version": "1",
                          "finish_rules": "完成后由用户点「完成并交回流水线」；不要自行 A2A"},
-        # Issue #4362：前置提示（非闸门）——expected_artifacts 只披露、不拦截；
-        # 真正的权威校验在 POST /tasks/complete 的 finish 闸门。
         "expected_artifacts": expected_artifacts,
         "env": env,
         "platform": {"host_os": normalize_host_os(host_os),
@@ -1863,7 +1801,6 @@ def build_bundle(*, task: dict, session_id: str, token: str, token_expires_at: i
         "warnings": warnings,
     }
 
-    # 落库版本：去掉 secrets（env 里的 token / fresh AK SK、签名 URL、messages 保留）
     safe_env = {k: v for k, v in env.items() if "TOKEN" not in k.upper() and "SECRET" not in k.upper()
                 and "KEY" not in k.upper()}
     persist = {
@@ -1895,7 +1832,7 @@ def start_takeover(*, repo_key: str, issue_number: str, user: dict,
         )
     except TakeoverError:
         raise
-    except Exception as exc:  # noqa: BLE001 - 兜底：对外统一错误面，异常写日志
+    except Exception as exc:
         log.exception(
             f"takeover: unexpected failure repo={repo_key} issue=#{issue_number} "
             f"agent={agent_type or '-'}: {exc}"
@@ -1916,7 +1853,6 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
         raise TakeoverError(400, "bad_request", "需要 repo_key 与 issue_number")
     issue_id = f"#{issue_number}"
 
-    # ① 已有进行中的接管 → 幂等返回（重新组装 fresh bundle）
     sess = active_takeover_for(repo_key, issue_id, agent_type)
     if sess:
         if not _same_user(sess.get("user_id"), user):
@@ -1939,14 +1875,11 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
 
     task_id = task["id"]
     lock_key = f"takeover:{task_id}"
-    # 锁不是硬依赖：kernel 端口未绑定（PortNotBound）/锁表不可达等异常一律降级，
-    # 并发窗口最终由 takeover_sessions.active_key 唯一索引兜住（冲突 → 409）。
-    # 硬依赖的旧行为是锁一抛就冒泡成裸 500（会话未写、任务未取消），现象为通用「服务器内部错误」。
     lock_held = False
     lock_degraded = False
     try:
         lock_held = bool(acquire_lock(lock_key, ttl=60))
-    except Exception as exc:  # noqa: BLE001 - 锁不可用不阻断接管
+    except Exception as exc:
         lock_degraded = True
         log.warning(f"takeover: distributed lock unavailable for {lock_key}, "
                     f"degrade to active_key unique index: {exc}")
@@ -1960,24 +1893,14 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
         if not tok:
             raise TakeoverError(503, "token_issue_failed", "接管 token 签发失败")
 
-        # ③ 占位：同一任务只能一个 active（唯一索引兜底跨进程）
-        # Issue #4361：会话创建即写租约三字段——lease 从 now+15min 起、以 token 到期封顶；
-        # last_heartbeat_at 记起点。
         _evt_seq = int(task.get("event_seq") or 0)
         _now_i = _now()
         _lease = _lease_expires_at(now=_now_i, token_expires_at=int(tok["expires_at"]))
-        # Issue #4361：会话 generation 严格按同事件 MAX+1 单调分配（围栏语义，保持 base 口径）。
         _gen = next_takeover_generation(repo_key, _evt_seq)
-        # Issue #4362：run_id 在 claim（start_takeover）时服务端生成（uuid4，幂等），
-        # 落 agent_tasks.run_id + takeover_sessions.run_id + 执行环境 GRAPE_RUN_ID
-        # （build_bundle 内注入）；agent_tasks.generation 的口径独立于会话 generation，
-        # 任何异常不阻断 claim。
         _run_id = ""
         try:
             from src.domains.runtime.engine.run_identity import (
                 RunIdConflictError, ensure_task_run)
-            # Issue #4913：claim 侧要求 run_id 唯一；冲突显式映射 RUN_ID_CONFLICT，
-            # 禁止静默降级为空 run_id 复用。
             _run_id = ensure_task_run(task_id, strict=True)[0]
         except RunIdConflictError as _rc:
             revoke_takeover_token(task_id)
@@ -2014,7 +1937,6 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
                 raise TakeoverError(409, "taken_by_other", "该任务已被他人接管")
             raise TakeoverError(500, "start_failed", f"接管会话写入失败：{e}")
 
-        # S-3：接管建会话落审计（哈希链），便于按 session/task/host 追溯。
         try:
             from src.domains.mgmt.public import log_audit as _log_audit
             _log_audit("takeover_started", user_id=_user_key(user.get("id")), operator_id=_user_key(user.get("id")),
@@ -2022,10 +1944,9 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
                                "task_id": task_id, "issue_id": issue_id,
                                "agent_type": task.get("agent_type") or "",
                                "host": host or "", "generation": _gen})
-        except Exception as _ae:  # noqa: BLE001 - 审计失败不阻断接管
+        except Exception as _ae:
             log.warning(f"takeover start audit failed session={session_id}: {_ae}")
 
-        # Issue #4362：run_id 落 takeover session（列缺失/异常静默降级，不阻断 claim）
         if _run_id:
             try:
                 from src.domains.runtime.engine.run_identity import bind_takeover_session
@@ -2039,7 +1960,6 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
             except Exception as _pe:
                 log.warning(f"takeover: merge event run payload failed (ignored): {_pe}")
 
-        # ④ 同机接管前保活原任务未提交改动，再取消原任务
         wip_snapshot = _wip_snapshot_for_task(task)
         cancel_ok, cancel_err = True, ""
         try:
@@ -2060,7 +1980,6 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
             log.warning(f"takeover: mark task {task_id} failed: {e}")
             mark_status = "error"
 
-        # ⑥ bundle（cancel_ok 决定 prompt 里的告警文案）
         meta = {"platform": platform, "workspace_created": False, "supports": supports or {},
                 "arch": host_arch or "", "shell": host_shell or ""}
         bundle, warnings, persist = build_bundle(
@@ -2068,16 +1987,10 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
             token_expires_at=int(tok["expires_at"]), user=user,
             platform_meta=meta, cancel_ok=cancel_ok, cancel_error=cancel_err,
             base_url=base_url, host_os=host_os)
-        # ⑥' 竞态探测（Issue #2517 补充发现 #2 / #2678 复审）：必须在 cancel（④）之后执行。
-        # 复现 trace 里下游 a2a 是 cancel 之后约 0.5s 才入库的——放在 cancel 之前查会漏掉
-        # 整个窗口；这里落在 cancel → bundle 组装之后、落库之前，覆盖 start 全过程的晚到事件。
-        # 残余窗口（探测之后才入库）由 finish 侧 downstream_event_exists/already_dispatched
-        # 与重连时的同函数复算兜住，不硬拒（对齐平台既有语义）。
         attach_node_advanced(
             node_advanced_detail(repo_key, issue_id, task.get("event_seq")),
             warnings, bundle, persist)
 
-        # ⑦ 回填 bundle 快照（不含 secrets）+ warnings
         try:
             with db_lock:
                 c = db.cursor()
@@ -2098,7 +2011,7 @@ def _start_takeover(*, repo_key: str, issue_number: str, user: dict,
         if lock_held:
             try:
                 release_lock(lock_key)
-            except Exception as exc:  # noqa: BLE001 - 释放失败只告警：此时事务已提交，不能把成功回滚成 500
+            except Exception as exc:
                 log.warning(f"takeover: release_lock({lock_key}) failed (ignored): {exc}")
 
 
@@ -2108,7 +2021,6 @@ def takeover_reconnect_ttl(sess: dict, *, now: int | None = None) -> int:
     _now_i = int(now if now is not None else _now())
     issued = int(sess.get("token_issued_at") or 0)
     if issued <= 0:
-        # 兼容历史/异常会话：没有首次签发时间时按新会话处理，不能凭空截断。
         return int(TAKEOVER_TOKEN_TTL)
     remaining = issued + int(TAKEOVER_TOKEN_MAX_TTL) - _now_i
     return max(0, min(int(TAKEOVER_TOKEN_TTL), remaining))
@@ -2119,13 +2031,10 @@ def _rebuild_for_session(sess: dict, user: dict) -> dict:
     task = get_task(sess.get("task_id") or "")
     if not task:
         raise TakeoverError(404, "task_missing", "原任务已不存在")
-    # Issue #4361/P0：重连不是无上限续期。先按首次签发时间算剩余窗口；
-    # 已到 24h 上限则拒绝，未到则只签发剩余 TTL（而不是固定 12h）。
     _ttl = takeover_reconnect_ttl(sess)
     if _ttl <= 0:
         raise TakeoverError(409, "max_ttl_reached",
                             "接管 token 已达 4h 总上限，请重新发起接管")
-    # 旧 token 撤销后重签（同 session_key 会覆盖语义，简单起见直接换一把新的）
     revoke_takeover_token(task["id"])
     tok = issue_takeover_token(task_id=task["id"], repo_key=task.get("repo_key") or "",
                                agent_type=task.get("agent_type") or "",
@@ -2136,15 +2045,10 @@ def _rebuild_for_session(sess: dict, user: dict) -> dict:
         task=task, session_id=sess["id"], token=tok["token"],
         token_expires_at=int(tok["expires_at"]), user=user,
         platform_meta={"platform": sess.get("platform") or "", "workspace_created": False})
-    # 重连复算（#2678 复审 Spec 可疑 2）：build_bundle 会重新产出一份 warnings 并覆盖
-    # warnings_json —— 若不在重连时重算，start 时披露的 node_already_advanced 重连即丢失，
-    # 与「必须披露」的语义和 PR 正文「含持久化 warnings_json」不符。
-    # 这里按当前库状态复算一次（事件只会越积越多，重算不会漏掉首次 start 的披露）。
     attach_node_advanced(
         node_advanced_detail(task.get("repo_key") or "", sess.get("issue_id") or "",
                              task.get("event_seq")),
         warnings, bundle, persist)
-    # 重连同样是一次心跳：刷新租约（以重签后的 token 到期封顶，Issue #4361）。
     _hb = _now()
     _lease = _lease_expires_at(now=_hb, token_expires_at=int(tok["expires_at"]))
     try:
@@ -2170,7 +2074,6 @@ def attach_client_session(*, session_id: str, user: dict, client_session: str,
     if not _same_user(sess.get("user_id"), user):
         raise TakeoverError(403, "not_owner", "该接管会话不属于当前用户")
     cs = (client_session or "").strip()[:128]
-    # Issue #4361：attach 也是心跳——同一事务内刷新租约（active 会话才刷新）。
     _now_i = _now()
     _is_active = str(sess.get("status") or "") == ST_ACTIVE
     _lease = _lease_expires_at(now=_now_i,
@@ -2222,11 +2125,9 @@ def renew_takeover_session(*, session_id: str, user: dict) -> dict:
                 "reason": "max_ttl_reached", **_lease}
 
     renew_takeover_token(sess.get("task_id") or "", new_exp)
-    # token 新到期时间与租约同一条 UPDATE 原子落库；复用租约函数的状态守卫 + rowcount 口径。
     _lease = renew_takeover_lease(sess, now=now, persist_token_expires_at=int(new_exp))
     if _lease:
         return {"renewed": True, "remaining": new_exp - now, "expires_at": new_exp, **_lease}
-    # 会话在续期过程中被并发收尾/回收：token 已续但租约未写，如实返回未续租。
     log.info(f"takeover: renew session={session_id} raced to inactive; lease not persisted")
     return {"renewed": False, "remaining": remaining, "expires_at": exp,
             "reason": "not_active"}
@@ -2266,9 +2167,7 @@ def _advance_stage(repo_key: str, issue_number: str, current_agent: str) -> tupl
     return next_agent, False
 
 
-# 业务/general 内部基址（health-only；bundle env 的 GRAPE_SERVER_URL 回退用）。
 _BUSINESS_BASE_CACHE = ""
-# A2A 派发基址：只缓存「/api/health 可达 + POST /api/a2a 路由可用」双重校验通过的基址。
 _A2A_DISPATCH_BASE_CACHE = ""
 
 
@@ -2322,9 +2221,6 @@ def _internal_base_url(runtime_id: int = 0) -> str:
             except Exception as _e:
                 log.debug(f"takeover best-effort skipped: {_e}")
                 continue
-        # 本机任务：探活全失败也只用本机地址，绝不回退公网/配置域名
-        # （实测 config 的 worker_connect_url = http://localhost:3000，本机没人监听）
-        # 兜底端口取本部署的既定端口 8000（systemd uvicorn --port 8000）。
         _BUSINESS_BASE_CACHE = "http://127.0.0.1:8000"
         log.warning(f"takeover: health probe all failed, fallback {_BUSINESS_BASE_CACHE}")
         return _BUSINESS_BASE_CACHE
@@ -2451,12 +2347,10 @@ def _a2a_internal_base(runtime_id: int = 0, exclude: set[str] | None = None) -> 
                     log.info(f"takeover: a2a dispatch base = {base} ({detail})")
                     return base
                 log.warning(f"takeover: skip a2a dispatch candidate {base} ({detail})")
-                # 远程 worker：本机 127.0.0.1 候选不可达，仍按回连基址最佳努力派发（不缓存）
                 log.warning(f"takeover: a2a dispatch base {base} unverified; "
                             "best-effort use remote server_url (not cached)")
                 return base
             return f"http://127.0.0.1:{_local_port()}"
-        # 本机 worker 回环：回连基址并入候选，扫描重选而不是 best-effort 打坏地址
         return _select_local_a2a_base([base] if base else [], excluded)
     return _select_local_a2a_base([], excluded)
 
@@ -2466,7 +2360,7 @@ def _a2a_dispatch_base(runtime_id: int = 0, exclude: set[str] | None = None) -> 
         from src.domains.runtime.a2a_dispatch import resolve_a2a_dispatch_target
         return resolve_a2a_dispatch_target(int(runtime_id or 0),
                                            exclude=exclude)["base"]
-    except Exception as _e:  # noqa: BLE001 — 共享解析器异常仍须回退本机候选
+    except Exception as _e:
         log.debug(f"takeover: shared a2a resolver unavailable: {_e}")
         return _a2a_internal_base(int(runtime_id or 0), exclude=exclude)
 
@@ -2499,7 +2393,6 @@ def _dispatch_next(*, repo_key: str, issue_number: str, next_agent: str, context
                 return {"ok": True, "seq": seq, "status": r.status_code}
             last_err = f"HTTP {r.status_code}: {r.text[:200]}"
             if int(r.status_code) == 405 and attempt == 1:
-                # 缓存/竞态导致仍命中无 a2a 路由的基址：清缓存，排除坏基址后重选重试一次
                 _A2A_DISPATCH_BASE_CACHE = ""
                 new_base = _a2a_dispatch_base(int(runtime_id or 0),
                                               exclude={base}).rstrip("/")
@@ -2536,9 +2429,6 @@ def request_finish(*, session_id: str, user: dict, summary: str = "", evidence: 
 
     import json as _json
     files = [str(f)[:256] for f in (files_written or [])][:50]
-    # 结构化结论（与 worker 的 POST /api/tasks/complete 同构）：
-    #   conclusion / actions / artifacts / next_step / issue_summary
-    # agent 没显式给 actions/artifacts 时，从 evidence 按行拆出来兜底，保证详情页不是一片空白。
     _acts = [str(a)[:300] for a in (actions or [])][:30]
     if not _acts and evidence:
         _acts = [ln.strip(" -•\t")[:300] for ln in str(evidence).splitlines() if ln.strip()][:30]
@@ -2555,9 +2445,6 @@ def request_finish(*, session_id: str, user: dict, summary: str = "", evidence: 
     try:
         with db_lock:
             c = db.cursor()
-            # Issue #4361/P1：request-finish 之后进入“等用户确认”窗口。
-            # 把租约至少延长到 FINISH_WAIT（封顶 token 到期），避免 15min
-            # 租约 sweeper 把还在等用户确认的会话当成失联重派。
             _now_i = _now()
             _tok_exp = int(sess.get("token_expires_at") or 0)
             _finish_lease = _now_i + max(0, TAKEOVER_FINISH_WAIT)
@@ -2593,14 +2480,11 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
     if not _same_user(sess.get("user_id"), user):
         raise TakeoverError(403, "not_owner", "该接管会话不属于当前用户",
                             {"required_auth": "user", "session_id": session_id})
-    # Issue #4361：代际围栏必须在任何事件/会话写入之前（含幂等分支之前）：
-    # 被新 run / sweeper 取代的旧代 finish = 409 stale_run，绝不覆盖事件。
     assert_run_generation(sess, generation)
 
     _skipped_count = skipped_dispatch_count(sess)
     _skipped_message = skipped_dispatch_message(_skipped_count)
 
-    # agent 已经用 request-finish 提交过内容 → 用户点确认时直接沿用（不被空 body 覆盖）
     if not summary and sess.get("summary"):
         summary = str(sess.get("summary") or "")
     if not evidence and sess.get("evidence"):
@@ -2626,14 +2510,10 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
     if not next_agent:
         next_agent = str(_stored.get("next_step") or "")
 
-    # 幂等：已结束 → 先补写事件终态（kill 半状态收敛，复审 Spec#2），再按需补派发。
-    # 「无接管中悬挂」：sweeper 只扫 active 不回收 finished，半状态只能在此收敛。
     if sess.get("status") != ST_ACTIVE:
         _bf_outcome = (outcome or "completed").lower()
         if _bf_outcome not in ("completed", "failed"):
             raise TakeoverError(400, "bad_request", "outcome 只能是 completed / failed")
-        # Issue #3244：仅 finished 会话可走幂等成功；expired/aborted 等非法终态
-        # 必须返回结构化冲突错误与恢复指引，不得零动作假成功（客户端据此误判已交回）。
         _status = str(sess.get("status") or "")
         if _status != ST_FINISHED:
             _recovery = {
@@ -2660,7 +2540,6 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
                    "skipped_message": _skipped_message,
                    "event_terminal_backfill": _terminal_backfill}
             if _terminal_backfill == "failed":
-                # 事件仍非终态：不得呈现为干净成功（半状态未收敛，需人工/后续重试）
                 out["partial"] = True
                 out["warnings"] = ["event_terminal_backfill_failed"]
             return out
@@ -2686,8 +2565,6 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
     if outcome not in ("completed", "failed"):
         raise TakeoverError(400, "bad_request", "outcome 只能是 completed / failed")
 
-    # Issue #4361（QA 复审 Spec#1）：先把会话以 CAS 抢占为 finished 再写事件终态——
-    # 与 sweeper 抢占互斥，保证「旧代 finish 不覆盖新 run 事件」在窄竞态窗口内也成立。
     sess = _claim_finish_slot(sess, generation)
 
     repo_key = sess.get("repo_key") or ""
@@ -2703,8 +2580,6 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
         "issue_summary": (issue_summary or summary or "")[:2000],
     }
 
-    # ① 事件终态
-    # 先快照让渡阶段的补偿状态：finish 写入真实结论后据此把归因改判为「已回填」
     _pre_conclusion = event_conclusion_snapshot(event_seq) if event_seq else {}
     event_status = ""
     _backfilled = False
@@ -2715,26 +2590,17 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
                                   allow_from_takeover=True)
             event_status = outcome
         except Exception as e:
-            # 事件未写成功 → 还原会话抢占，允许幂等重试（不留「已收尾但事件未终态」半状态）。
             _revert_finish_claim(session_id, sess)
             raise TakeoverError(500, "event_finalize_failed", f"事件终态写入失败：{e}")
         if outcome == "completed":
-            # Issue #3834：让渡补偿事件不再以「系统合成补偿（is_agent_conclusion=false）」身份
-            # 留在链上——真实结论由接管 finish 回填，归因改判 REASON_BACKFILLED。
-            # 复审⑥：结果可观测——非补偿事件为 False（无需改判）；补偿事件改判失败也如实
-            # 返回 False，调用方/审计可据此发现「completed 但归因仍 synthesized」的半状态。
             _backfilled = bool(mark_backfilled_conclusion(
                 event_seq, prev=_pre_conclusion, prev_task_status="cancelled"))
 
-    # ② stage 推进 / Issue 完成（stage 写入与派发目标必须同源）
     next_agent_resolved, is_done = "", False
     if outcome == "completed":
         next_agent_resolved, is_done = _advance_stage(repo_key, issue_number, agent_type)
-        # 场景节点写法非标准（id/tag 对不上）时补一次节点链解析，避免 stage 推进成功
-        # 却因为没有下一节点而静默断链（Issue #3834 断链点）；末节点会在此收敛为完成。
         if not next_agent_resolved and not is_done:
             next_agent_resolved, is_done = _next_agent_from_scene(repo_key, issue_number, agent_type)
-        # 场景链与请求都无目标时才回落到请求 next_agent；一旦回落，stage 与派发目标同步落库。
         if not next_agent_resolved and not is_done:
             _req_target = (next_agent or "").strip()
             if _req_target and _req_target != "done":
@@ -2746,8 +2612,6 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
                                 next_agent_resolved)
             except Exception as e:
                 log.warning(f"takeover: set_issue_stage({next_agent_resolved}) failed: {e}")
-    # next_step 只有推进后才知道 → 补一次 events.structured_output（update_event_complete
-    # 对终态事件是幂等跳过，不能二次覆盖，所以这里直接改结构化列）
     if event_seq and next_agent_resolved and _structured.get("next_step") != next_agent_resolved:
         try:
             _structured["next_step"] = next_agent_resolved[:200]
@@ -2759,8 +2623,6 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
         except Exception as e:
             log.warning(f"takeover: patch structured_output next_step failed: {e}")
 
-    # ③ 回填会话结论（状态/active_key/finished_at 已由 ② 前的 CAS 抢占落下）——
-    # 必须先落 finished 再派发，否则会被"接管中禁止派发"守卫挡住。
     try:
         with db_lock:
             c = db.cursor()
@@ -2803,7 +2665,6 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
                                             auth_headers=auth_headers, base_url=base_url)
             if not handoff_result.get("ok"):
                 log.warning(f"takeover: handoff to {target} failed: {handoff_result.get('error')}")
-        # 派发成功 或 "下游已自己派发过" 都把真实 seq 记下来（幂等键 & 审计）
         if handoff_result.get("ok") and int(handoff_result.get("seq") or 0):
             try:
                 with db_lock:
@@ -2814,7 +2675,6 @@ def finish_takeover(*, session_id: str, user: dict, outcome: str = "completed",
             except Exception as _e:
                 log.debug(f"takeover.py best-effort skipped: {_e}")
 
-    # ⑤ 外层失败语义：真实派发失败时不得返回干净成功（降级 partial + 强 warnings）
     out_warnings: list[str] = []
     out_ok = True
     if handoff_attempted and not handoff_result.get("ok"):
@@ -2862,7 +2722,6 @@ def _retry_handoff(sess: dict, user: dict, *, next_agent: str = "", summary: str
     if res.get("ok"):
         seq = int(res.get("seq") or 0)
         if seq > 0:
-            # 只有真实 seq 才算派发进展：seq=0 无进展，若落库会让幂等键误以为已交接。
             with db_lock:
                 c = db.cursor()
                 c.execute("UPDATE takeover_sessions SET handoff_seq=? WHERE id=?", (seq, sess["id"]))
@@ -2890,14 +2749,14 @@ def abort_active_takeover_for_task(task_id: str, *, reason: str = "task_cancelle
                 ("id", "repo_key", "issue_id", "event_seq", "agent_type"),
                 row if row else ("", "", "", 0, ""),
             ))
-    except Exception as e:  # noqa: BLE001 - 回收失败不阻断取消主路径
+    except Exception as e:
         log.warning(f"takeover: external cancel lookup failed task={task_id}: {e}")
         return False
     if not sid:
         return False
     try:
         revoke_takeover_token(task_id)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"takeover: external cancel revoke failed task={task_id}: {e}")
     try:
         payload = json.dumps({"cancelled_reason": str(reason or "task_cancelled")[:200],
@@ -2913,8 +2772,6 @@ def abort_active_takeover_for_task(task_id: str, *, reason: str = "task_cancelle
             db.commit()
         if getattr(cur, "rowcount", 0):
             log.info(f"takeover: external cancel aborted session={sid} task={task_id} reason={reason}")
-            # QA round-9 F3（C3）：外部取消回收与租约过期回收（sweep_takeover_lease
-            # 的 _audit_reclaim）同口径补 admin_action 审计——回收类状态迁移必须可查。
             try:
                 from src.domains.runtime.event_store import append_event
                 _issue_id = str(sess_ctx.get("issue_id") or "")
@@ -2937,7 +2794,6 @@ def abort_active_takeover_for_task(task_id: str, *, reason: str = "task_cancelle
                         "target_event_seq": sess_ctx.get("event_seq"),
                     },
                 )
-                # S-3：除事件流外，再落 mgmt audit_logs（哈希链、默认 90 天），便于安全审计按 session/task 检索。
                 from src.domains.mgmt.public import log_audit as _log_audit
                 _log_audit(
                     "takeover_aborted", user_id=0, operator_id=0,
@@ -2946,15 +2802,14 @@ def abort_active_takeover_for_task(task_id: str, *, reason: str = "task_cancelle
                             "event_seq": sess_ctx.get("event_seq"),
                             "reason": str(reason or "task_cancelled")[:200],
                             "actor": "system/task_cancel"})
-            except Exception as e:  # noqa: BLE001 - 审计失败不阻断回收主路径
+            except Exception as e:
                 log.warning(f"takeover: external cancel audit failed session={sid}: {e}")
             return True
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"takeover: external cancel persist failed session={sid}: {e}")
     return False
 
 
-# Issue #5273：非人工重派/接管路径的终止原因（审计/事件 payload 可查询）。
 REQUEUE_TERMINATE_ACTION = "takeover_requeue_terminate"
 REQUEUE_TERMINATE_DEFAULT_REASON = "requeue_redispatch"
 
@@ -3009,7 +2864,7 @@ def _terminate_local_engine(cwd: str, engine_name: str) -> tuple[bool, bool | No
         for pid in find_process_by_cwd(backend, cwd):
             kill_process_tree(pid, force=True)
         return True, not bool(find_process_by_cwd(backend, cwd))
-    except Exception as e:  # noqa: BLE001 - 本机 reap 失败不阻断重派
+    except Exception as e:
         log.warning(f"takeover: requeue terminate local engine reap failed cwd={cwd}: {e}")
         return False, None
 
@@ -3057,17 +2912,13 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
                 (tid, ST_ACTIVE)).fetchone()
             sess_ctx = dict(zip(("id", "repo_key", "issue_id", "event_seq", "agent_type",
                                  "generation"), srow)) if srow else {}
-    except Exception as e:  # noqa: BLE001 - 只读失败不阻断重派
+    except Exception as e:
         log.warning(f"takeover: requeue terminate lookup failed task={tid}: {e}")
         return out
     if not task_ctx:
         return out
     _cur_status = str(task_ctx.get("status") or "")
     _cur_started = task_ctx.get("started_at")
-    # 闸门复核：执行代次已变 / 任务已终态 → 不产生任何终止副作用。
-    # - ``EXPECT_NO_GENERATION``：回炉快照时任务无代次（started_at=NULL），要求当前仍无代次；
-    # - ``None``：调用方不校验代次（兼容既有直调）；
-    # - 字符串：要求当前 started_at 与该代次一致。
     if expected_started_at is EXPECT_NO_GENERATION:
         if _cur_started not in (None, ""):
             out["skipped"] = "execution_changed"
@@ -3091,7 +2942,7 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
         try:
             from src.kernel.auth_sdk.auth_token import revoke_takeover_token
             revoke_takeover_token(tid)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.warning(f"takeover: requeue terminate revoke tko_ failed task={tid}: {e}")
         try:
             payload = json.dumps({"cancelled_reason": out["reason"],
@@ -3113,40 +2964,32 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
                                          else int(sess_ctx.get("generation") or 0) + 1)
                     log.info(f"takeover: requeue terminate aborted session={sid} task={tid} "
                              f"reason={out['reason']}")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.warning(f"takeover: requeue terminate persist failed session={sid}: {e}")
-    # 3) 即时吊销旧 worker 会话 token（tk_）——不给 180s 宽限，旧实例平台调用立即失效。
     if revoke_worker:
         try:
             from src.kernel.auth_sdk.auth_token import revoke_session_token_immediate
             out["worker_token_revoked"] = bool(revoke_session_token_immediate(tid))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.warning(f"takeover: requeue terminate revoke tk_ failed task={tid}: {e}")
-    # 3b) 重派前的旧 tk_ 已被即时吊销，requeue 的新执行必须换发并回写新 token
-    # （Issue #7006）。重签失败时快照里的废 token 由共享实现移除（结果记入
-    # token_snapshot），token_reissued=False 让调用方/上游可见；下一次执行前 sync
-    # 上下文完整则补签自愈，缺上下文则不带废 token 起跑，首个平台调用失败即被归因。
     if revoke_worker and reissue_token:
         try:
             from src.domains.runtime.engine.service import reissue_task_session_token
             _reissue = reissue_task_session_token(tid)
             out["token_reissued"] = bool(_reissue.get("token"))
             out["token_snapshot"] = str(_reissue.get("snapshot") or "")
-        except Exception as e:  # noqa: BLE001 - 换发失败不阻断重派，但必须留痕
+        except Exception as e:
             out["token_reissued"] = False
             log.warning(f"takeover: requeue terminate reissue tk_ failed task={tid}: {e}")
         if not out["token_reissued"]:
             log.warning(f"takeover: requeue terminate task={tid} has no reissued token "
                         f"(snapshot={out['token_snapshot'] or 'unknown'}); next execution "
                         "self-heals via env sync or fails fast without a usable token")
-    # 4) 同机重排/终止前保活未提交改动，再尽力终止本机旧引擎进程并等待退出
-    # （远端 worker 由 token/run_token 失效兜底）。
     out["wip_snapshot"] = _wip_snapshot_for_task(
         {"id": tid, **task_ctx})
     if revoke_worker:
         out["process_killed"], out["process_exited"] = _terminate_local_engine(
             str(task_ctx.get("cwd") or ""), str(task_ctx.get("engine_name_snapshot") or ""))
-    # 5) scratch 显式交接：把旧实例快照登记为交接来源，供新实例 load_handoff 显式读取。
     try:
         from src.domains.runtime.engine.checkpoint import record_handoff
         handoff = record_handoff(
@@ -3154,13 +2997,11 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
             repo_key=repo_key, issue_id=issue_id, agent_type=agent_type)
         if handoff:
             out["handoff_path"] = str(handoff.get("snapshot_path") or "")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"takeover: requeue terminate scratch handoff failed task={tid}: {e}")
     if repo_key:
         try:
             from src.domains.runtime.event_store import append_event
-            # 幂等键绑定「执行代次」（started_at）而非 event_seq：event_seq=0 时不再因
-            # 同一个 0 把后续接管/重派的审计事件全部吃掉；同一代次重复调用仍只一条。
             _exec_key = str(_cur_started or event_seq or "")
             out["event_seq"] = int(append_event(
                 repo_key=repo_key,
@@ -3196,7 +3037,7 @@ def terminate_for_requeue(task_id: str, *, reason: str = REQUEUE_TERMINATE_DEFAU
             ) or 0)
             if out["event_seq"] < 0:
                 out["event_seq"] = abs(out["event_seq"])
-        except Exception as e:  # noqa: BLE001 - 审计失败不阻断重派
+        except Exception as e:
             log.warning(f"takeover: requeue terminate broadcast failed task={tid}: {e}")
     return out
 
@@ -3209,7 +3050,7 @@ def terminate_for_requeue_safe(task_id: str, *, reason: str = REQUEUE_TERMINATE_
         return terminate_for_requeue(
             task_id, reason=reason, actor=actor, revoke_worker=revoke_worker,
             expected_started_at=expected_started_at, reissue_token=reissue_token)
-    except Exception as e:  # noqa: BLE001 - 终止失败不阻断调用方重派主路径
+    except Exception as e:
         log.warning(f"takeover: terminate_for_requeue_safe failed task={task_id}: {e}")
         return {"task_id": str(task_id or ""), "terminated": False, "skipped": "error",
                 "error": str(e)}
@@ -3248,12 +3089,11 @@ def abort_takeover(*, session_id: str, user: dict, reason: str = "", redispatch:
     if redispatch and event_seq:
         try:
             from src.domains.runtime.routes.events import redispatch_event_internal
-            # Issue #6820：重派默认按场景当前绑定自愈；这里显式固定意图，不依赖缺省值。
             res = redispatch_event_internal(event_seq, user, refresh_binding=True) or {}
             redispatch_info = {"ok": True, **{k: res.get(k) for k in ("status", "task_id", "event_seq")}}
             log.info(f"takeover: aborted {session_id} → redispatch seq={event_seq} "
                      f"task={redispatch_info.get('task_id')} status={redispatch_info.get('status')}")
-        except HTTPException as e:  # noqa: F821  (imported below)
+        except HTTPException as e:
             redispatch_info = {"ok": False, "error": str(getattr(e, "detail", e))[:500]}
             log.warning(f"takeover: abort redispatch failed for seq={event_seq}: {e}")
         except Exception as e:
@@ -3263,9 +3103,6 @@ def abort_takeover(*, session_id: str, user: dict, reason: str = "", redispatch:
     log.info(f"takeover: aborted {session_id} issue={sess.get('issue_id')} reason={reason[:120]} "
              f"redispatch={redispatch}")
     out = {"ok": True, "changed": True, "status": ST_ABORTED, "session": get_session(session_id)}
-    # Issue #2517 / #2678：重派结果顶层披露，且四态可区分——只看 redispatched=false 无法区分
-    # 「我没要求重派」「没有事件可重派」「重派失败、链已断」。端侧据此决定是提示「无需处理」
-    # 还是显著告警「链未恢复，请手动重派」。
     if not redispatch:
         out["redispatch_status"] = "not_requested"
     elif not event_seq:
@@ -3275,7 +3112,6 @@ def abort_takeover(*, session_id: str, user: dict, reason: str = "", redispatch:
     else:
         out["redispatch_status"] = "failed"
         out["redispatch_error"] = str(redispatch_info.get("error") or "")[:500]
-    # redispatched 保留给既有端侧（grape-kit 等）消费，语义收敛为「本次回执确实恢复了链」
     out["redispatched"] = out["redispatch_status"] == "redispatched"
     if redispatch_info:
         out["redispatch"] = redispatch_info

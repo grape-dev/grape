@@ -1,9 +1,3 @@
-"""Issue #2233：事件列表投影 completed_at（读层，「终态 ⇔ completed_at」在接口可见）。
-
-复现口径：`GET /api/events/{owner}/{repo}` 的终态事件必须带非空 completed_at。
-投影缺失时该字段整体不存在，按「status 终态 且 completed_at 为空」过滤恒命中全部
-终态事件——即使库里写层已补值，接口侧仍表现为缺陷复现。
-"""
 from fastapi.testclient import TestClient
 
 OWNER, REPO = "org", "e2233"
@@ -61,7 +55,6 @@ BACKFILL_MIGRATION_VERSION = "202612240003"
 
 
 def _backfill():
-    """走注册表里的 2233 迁移执行回填（未登记即失败，不直接调私有 helper）。"""
     from src.api.db_setup import _MIGRATIONS
     from src.kernel.session_manager import db
     entries = [m for m in _MIGRATIONS if m.name == BACKFILL_MIGRATION_NAME]
@@ -71,7 +64,6 @@ def _backfill():
 
 
 def test_terminal_events_listed_with_completed_at():
-    """终态事件（completed/failed/cancelled/timeout）在列表行带非空 completed_at。"""
     _seed(TERMINAL_SEQS[0], "completed", "2026-12-01 10:05:00")
     _seed(TERMINAL_SEQS[1], "failed", "2026-12-01 10:06:00")
     _seed(TERMINAL_SEQS[2], "timeout", "2026-12-01 10:07:00")
@@ -85,14 +77,12 @@ def test_terminal_events_listed_with_completed_at():
 
 
 def test_active_event_listed_with_empty_completed_at():
-    """未终态事件照旧投影该字段，值为空串（只增字段，语义不冒充结束时间）。"""
     _seed(ACTIVE_SEQ, "running", "")
     row = _list_events()[ACTIVE_SEQ]
     assert row["completed_at"] == ""
 
 
 def test_legacy_terminal_row_visible_after_backfill():
-    """存量终态行缺 completed_at：回填后列表立刻可见非空值（回填 → 投影闭环）。"""
     _seed(LEGACY_EMPTY_SEQ, "completed", "")
     assert _list_events()[LEGACY_EMPTY_SEQ]["completed_at"] == "", \
         "回填前该行 completed_at 为空（复现条件）"
@@ -102,7 +92,6 @@ def test_legacy_terminal_row_visible_after_backfill():
 
 
 def test_admin_confirm_convergence_writes_completed_at_visible_in_list():
-    """写入层：admin-confirm 收敛 running→completed 同点落 completed_at，列表立即可见。"""
     running_seq = 22336
     _seed(running_seq, "running", "")
     from src.domains.runtime.routes.issues import _sync_issue_pipeline_terminal
@@ -114,11 +103,6 @@ def test_admin_confirm_convergence_writes_completed_at_visible_in_list():
 
 
 def test_timeout_convergence_writes_completed_at_visible_in_list():
-    """写入层：timeout 属终态，经统一出口收敛后同样落 completed_at 并在列表可见。
-
-    `from_statuses` 传生成器：占位符与参数须取自同一份物化结果，否则 `IN ()`
-    匹配不到行、completed_at 留空。
-    """
     running_seq = 22337
     _seed(running_seq, "running", "")
     from src.domains.runtime.event_terminal import finalize_events_terminal

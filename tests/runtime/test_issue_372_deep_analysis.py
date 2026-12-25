@@ -1,18 +1,3 @@
-"""Issue #372: 深度分析发现的问题与修复 — 测试用例
-
-对应需求文档第六章（深度分析发现的问题与修复）和第八章（验收标准）的测试场景：
-- 6.1 A2A 鉴权 bot token 通道断裂（P0）
-- 6.2 BOT_USERNAME 为空导致 git commit author 异常（P1）
-- 6.3 status=4 token 过期后 _get_oauth_token_from_identity 不返回 token（P1）
-- 6.4 多用户托管同一仓库时 host_user_id 被覆盖（P1）
-- 6.5 grape CLI 发评论不带 grape-auto-comment 标记（P1）
-- 6.6 remove_managed_repo 路径 B 冗余 bot 协作者移除（P2）
-- 6.7 host_repo 缺 webhook_url 空值校验（P2）
-- 6.8 repair_host GitHub 用错 bot token（P1）
-- 6.9 token 刷新竞态（P2，已知 limitation）
-- R10 token 过期检测与 error_code
-- error_code 国际化
-"""
 
 import json
 
@@ -23,38 +8,28 @@ from fastapi.testclient import TestClient
 import pytest
 
 class TestA2ABotTokenPathB:
-    """验收标准 7：路径 B 走 session token 通道 + host 用户 token 兜底。
-
-    R18 改造后 get_repo_bot_token_no_global 委托 TokenResolver.read_stored_token()，
-    测试直接 mock TokenResolver 层，不 mock 底层 DB（策略链内部 import 路径会变）。
-    """
 
     def test_get_repo_bot_token_no_global_path_b_returns_host_user_token(self):
-        """路径 B 仓库（无 bot token，有 host_user_id）→ get_repo_bot_token_no_global 降级返回 host 用户 token。"""
         from src.domains.mgmt.user.db import get_repo_bot_token_no_global
         with patch("src.kernel.token_resolver.TokenResolver.read_stored_token", return_value="USER_TOKEN"):
             result = get_repo_bot_token_no_global("gitcode:owner/repo")
             assert result == "USER_TOKEN"
 
     def test_get_repo_bot_token_no_global_path_a_returns_bot_token(self):
-        """路径 A 仓库（有 bot token）→ get_repo_bot_token_no_global 返回 bot token，不触发 host 用户降级。"""
         from src.domains.mgmt.user.db import get_repo_bot_token_no_global
         with patch("src.kernel.token_resolver.TokenResolver.read_stored_token", return_value="BOT_TOKEN"):
             result = get_repo_bot_token_no_global("gitcode:owner/repo")
             assert result == "BOT_TOKEN"
 
     def test_get_repo_bot_token_no_global_path_b_no_host_user_returns_empty(self):
-        """路径 B 仓库无 host_user_id → 返回空。"""
         from src.domains.mgmt.user.db import get_repo_bot_token_no_global
         with patch("src.kernel.token_resolver.TokenResolver.read_stored_token", return_value=""):
             result = get_repo_bot_token_no_global("gitcode:owner/repo")
             assert result == ""
 
 class TestBotUsernamePathB:
-    """验收标准 12（Issue #3348 修正）：host 登录名不再是 BOT_USERNAME 来源。"""
 
     def test_bot_username_does_not_fallback_to_host_user_external_login(self):
-        """全局/仓库级 bot 均缺失 → 返回空来源 none，不回落 host_user external_login。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
 
         calls = {"host": 0}
@@ -67,7 +42,6 @@ class TestBotUsernamePathB:
         assert calls["host"] == 0
 
     def test_bot_username_uses_global_when_available(self):
-        """有全局 bot username → 返回 global 来源。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
 
         with patch("src.domains.mgmt.user.db.get_global_bot_usernames_for",
@@ -75,24 +49,21 @@ class TestBotUsernamePathB:
             assert ep._resolve_bot_username_info("gitcode:owner/repo") == ("global_bot", "global")
 
 class TestStatus4TokenAccess:
-    """验收标准 10：PAT 被撤销后 status=4，_get_oauth_token_from_identity 仍返回 token（R10 回帖需要）。"""
 
     def test_get_oauth_token_returns_token_for_status_4(self):
-        """status=4（token 过期）时 _get_oauth_token_from_identity 仍返回 token。"""
         with patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_username",
                    return_value={"id": 1}), \
              patch("src.kernel.session_manager.db") as mock_db, \
              patch("src.kernel.session_manager.db_lock"), \
              patch("src.domains.mgmt.auth.credential_crypto.decrypt", return_value="EXPIRED_TOKEN"):
             cursor = MagicMock()
-            cursor.fetchone.return_value = ("encrypted_token", 4)  # status=4
+            cursor.fetchone.return_value = ("encrypted_token", 4)
             mock_db.cursor.return_value = cursor
             from src.api.deps import _get_oauth_token_from_identity
             result = _get_oauth_token_from_identity("testuser", "gitcode")
             assert result == "EXPIRED_TOKEN"
 
     def test_get_oauth_token_returns_token_for_status_1(self):
-        """status=1（活跃）时正常返回 token。"""
         with patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_username",
                    return_value={"id": 1}), \
              patch("src.kernel.session_manager.db") as mock_db, \
@@ -106,68 +77,58 @@ class TestStatus4TokenAccess:
             assert result == "ACTIVE_TOKEN"
 
     def test_get_oauth_token_returns_empty_for_status_0(self):
-        """status=0（解绑）时不返回 token。"""
         with patch("src.domains.mgmt.auth.grape_account_db.get_grape_account_by_username",
                    return_value={"id": 1}), \
              patch("src.kernel.session_manager.db") as mock_db, \
              patch("src.kernel.session_manager.db_lock"):
             cursor = MagicMock()
-            cursor.fetchone.return_value = None  # status=0 not in (1,4)
+            cursor.fetchone.return_value = None
             mock_db.cursor.return_value = cursor
             from src.api.deps import _get_oauth_token_from_identity
             result = _get_oauth_token_from_identity("testuser", "gitcode")
             assert result == ""
 
 class TestAddManagedRepoHostUserIdPreserved:
-    """验收标准 13：用户 A 托管后用户 B 再托管，host_user_id 不被覆盖。"""
 
     def test_update_preserves_existing_host_user_id(self):
-        """已有记录（host_user_id=42）→ UPDATE 时调用方传 host_user_id=0 → 保留 42。"""
         from src.domains.mgmt.user.db import add_managed_repo
         with patch("src.domains.mgmt.user.db.db") as mock_db, \
              patch("src.domains.mgmt.user.db.db_lock"), \
              patch("src.kernel.repo_key.to_repo_key", return_value="gitcode:owner/repo"), \
              patch("src.kernel.repo_key.from_repo_key", return_value="owner/repo"):
             cursor = MagicMock()
-            # SELECT existing → host_user_id=42, webhook_secret="", bot_gitcode_token="", bot_github_token=""
-            # R14.12: SELECT 现在返回 4 列
             cursor.fetchone.return_value = (42, "", "", "")
             mock_db.cursor.return_value = cursor
-            # 调用方传 host_user_id=0（路径 A 默认）
             result = add_managed_repo("gitcode:owner/repo", "owner", "repo",
                                       webhook_id=123, host_user_id=0)
             assert result is True
-            # 验证执行的是 UPDATE（不是 INSERT）
             executed_sql = [call[0][0] for call in cursor.execute.call_args_list]
             assert any("UPDATE" in sql for sql in executed_sql)
             assert not any("INSERT" in sql for sql in executed_sql)
 
     def test_update_overwrites_when_caller_passes_nonzero(self):
-        """已有记录（host_user_id=42）→ 调用方传 host_user_id=99 → 用 99。"""
         from src.domains.mgmt.user.db import add_managed_repo
         with patch("src.domains.mgmt.user.db.db") as mock_db, \
              patch("src.domains.mgmt.user.db.db_lock"), \
              patch("src.kernel.repo_key.to_repo_key", return_value="gitcode:owner/repo"), \
              patch("src.kernel.repo_key.from_repo_key", return_value="owner/repo"):
             cursor = MagicMock()
-            cursor.fetchone.return_value = (42, "", "", "")  # R14.12: 4 列
+            cursor.fetchone.return_value = (42, "", "", "")
             mock_db.cursor.return_value = cursor
             result = add_managed_repo("gitcode:owner/repo", "owner", "repo",
                                       webhook_id=123, host_user_id=99)
             assert result is True
-            # 检查 UPDATE 参数中 host_user_id=99
             update_calls = [c for c in cursor.execute.call_args_list if "UPDATE" in str(c)]
             assert len(update_calls) > 0
 
     def test_insert_when_no_existing_record(self):
-        """无已有记录 → INSERT。"""
         from src.domains.mgmt.user.db import add_managed_repo
         with patch("src.domains.mgmt.user.db.db") as mock_db, \
              patch("src.domains.mgmt.user.db.db_lock"), \
              patch("src.kernel.repo_key.to_repo_key", return_value="gitcode:owner/repo"), \
              patch("src.kernel.repo_key.from_repo_key", return_value="owner/repo"):
             cursor = MagicMock()
-            cursor.fetchone.return_value = None  # 无已有记录
+            cursor.fetchone.return_value = None
             mock_db.cursor.return_value = cursor
             result = add_managed_repo("gitcode:owner/repo", "owner", "repo",
                                       webhook_id=123, host_user_id=42)
@@ -176,16 +137,8 @@ class TestAddManagedRepoHostUserIdPreserved:
             assert any("INSERT" in sql for sql in executed_sql)
 
 class TestGrapeAPICommentMarker:
-    """验收标准 14：agent 通过 grape API 发 issue/PR 评论，评论自动带标记。"""
 
     def test_create_issue_comment_appends_marker(self):
-        """issue 建单自动追加 <!-- grape-auto-comment --> 标记。
-
-        D97 语义对齐重写：marker 的 API 侧写入点是 create_issue（#372 §30，
-        git_repo_api.py L573-576）；create_issue_comment 端点在写侧语义净化后
-        **有意不加** marker（评论台账本质是系统自回帖对账，用户代发评论非
-        agent 回帖——agent 回帖链的 marker 在 token_resolver.post_issue_comment
-        L1443）。旧预期"评论端点也加 marker"为语义演进前行为。"""
         from src.api.main import app
         from src.api.git_repo_api import get_current_user_or_api_key, _provider
         app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": 1, "username": "test"}
@@ -203,7 +156,6 @@ class TestGrapeAPICommentMarker:
         app.dependency_overrides.clear()
 
     def test_create_issue_comment_no_double_marker(self):
-        """已有标记的评论不重复追加。"""
         from src.api.main import app
         from src.api.git_repo_api import get_current_user_or_api_key, _provider
         app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": 1, "username": "test"}
@@ -221,7 +173,6 @@ class TestGrapeAPICommentMarker:
         app.dependency_overrides.clear()
 
     def test_create_pull_comment_appends_marker(self):
-        """PR 评论也自动追加标记。"""
         from src.api.main import app
         from src.api.git_repo_api import get_current_user_or_api_key, _provider
         app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": 1, "username": "test"}
@@ -239,10 +190,8 @@ class TestGrapeAPICommentMarker:
         app.dependency_overrides.clear()
 
 class TestWebhookUrlValidation:
-    """验收标准 16：系统未配 webhook_url 时托管返回 400 + error_code=WEBHOOK_URL_NOT_CONFIGURED。"""
 
     def test_host_repo_empty_webhook_url_returns_400_with_error_code(self):
-        """host_repo webhook_url 为空 → 400 + error_code=WEBHOOK_URL_NOT_CONFIGURED。"""
         from src.api.main import app
         from src.api.deps import require_no_session_token
         app.dependency_overrides[require_no_session_token] = lambda: {"id": 1, "username": "test"}
@@ -259,25 +208,15 @@ class TestWebhookUrlValidation:
         app.dependency_overrides.clear()
 
     def test_repair_host_empty_webhook_url_returns_400_with_error_code(self):
-        """repair_host webhook_url 为空 → 400 + error_code=WEBHOOK_URL_NOT_CONFIGURED。
-        repair_host 的 webhook_url 校验逻辑与 host_repo 完全相同（同一行代码模式），
-        host_repo 测试已覆盖端到端验证。此处验证代码中 repair_host 包含校验。"""
         import src.domains.mgmt.routes.repos as repos_mod
         import inspect
-        # 验证 repair_host 函数源码包含 webhook_url 空值校验
         source = inspect.getsource(repos_mod.repair_host)
         assert "if not webhook_url" in source
         assert "WEBHOOK_URL_NOT_CONFIGURED" in source
 
 class TestHostingProviderConfig:
-    """验收标准 17：GitHub 仓库 repair_host 用 GitHub bot token + GitHub webhook 函数。"""
 
     def test_github_provider_config_returns_github_bot_token(self):
-        """provider='github' → 返回 get_global_bot_token_for + GitHub webhook 函数。
-
-        D97 缝迁移：S87 统一入口后 bot_token 走 get_global_bot_token_for(provider)、
-        bot_username 走 resolve_bot_username——旧符号 get_global_github_bot_token/
-        get_global_github_bot_username 已退役，patch 旧缝读不到值（假空）。"""
         with patch("src.domains.mgmt.user.db.get_global_bot_token_for", return_value="GH_BOT_TOKEN"), \
              patch("src.domains.mgmt.user.repo_manager.resolve_bot_username", return_value="gh_bot"):
             from src.domains.mgmt.user.repo_manager import get_hosting_provider_config
@@ -289,7 +228,6 @@ class TestHostingProviderConfig:
             assert cfg["db_bot_token_field"] == "bot_github_token"
 
     def test_gitcode_provider_config_returns_gitcode_bot_token(self):
-        """provider='gitcode' → 返回 get_global_bot_token_for + GitCode webhook 函数（缝同上）。"""
         with patch("src.domains.mgmt.user.db.get_global_bot_token_for", return_value="GC_BOT_TOKEN"), \
              patch("src.domains.mgmt.user.repo_manager.resolve_bot_username", return_value="gc_bot"):
             from src.domains.mgmt.user.repo_manager import get_hosting_provider_config
@@ -301,36 +239,30 @@ class TestHostingProviderConfig:
             assert cfg["db_bot_token_field"] == "bot_gitcode_token"
 
     def test_github_provider_config_uses_github_webhook_functions(self):
-        """GitHub config 的 find/setup/remove webhook 函数是 GitHub 版本。"""
         from src.domains.mgmt.user.repo_manager import get_hosting_provider_config, \
             find_existing_github_webhook, setup_github_webhook, remove_github_webhook, \
             find_existing_webhook, setup_webhook, remove_webhook
         with patch("src.domains.mgmt.user.db.get_global_github_bot_token", return_value=""), \
              patch("src.domains.mgmt.user.db.get_global_github_bot_username", return_value=""):
             cfg = get_hosting_provider_config("github")
-            # D105-19：github_web 方言 → github 家族三件套（partial 绑定卡 api_base）
             assert cfg["find_webhook"].func is find_existing_github_webhook
             assert cfg["setup_webhook"].func is setup_github_webhook
             assert cfg["remove_webhook"].func is remove_github_webhook
 
     def test_gitcode_provider_config_uses_gitcode_webhook_functions(self):
-        """GitCode config 的 find/setup/remove webhook 函数是 GitCode 版本。"""
         from src.domains.mgmt.user.repo_manager import get_hosting_provider_config, \
             find_existing_github_webhook, setup_github_webhook, remove_github_webhook, \
             find_existing_webhook, setup_webhook, remove_webhook
         with patch("src.domains.mgmt.user.db.get_global_gitcode_bot_token", return_value=""), \
              patch("src.domains.mgmt.user.db.get_global_bot_usernames", return_value=[]):
             cfg = get_hosting_provider_config("gitcode")
-            # D105-19：gitee_v5 方言 → v5 家族三件套（partial 绑定卡 api_base）
             assert cfg["find_webhook"].func is find_existing_webhook
             assert cfg["setup_webhook"].func is setup_webhook
             assert cfg["remove_webhook"].func is remove_webhook
 
 class TestR10TokenExpiryDetection:
-    """验收标准 10：PAT 被撤销后 401 → task failed + error_code=TOKEN_EXPIRED。"""
 
     def test_mark_identity_expired_sets_status_4(self):
-        """mark_identity_expired 将 status 从 1 改为 4。"""
         with patch("src.domains.mgmt.auth.grape_account_db.db") as mock_db, \
              patch("src.domains.mgmt.auth.grape_account_db.db_lock"):
             cursor = MagicMock()
@@ -341,10 +273,9 @@ class TestR10TokenExpiryDetection:
             assert result is True
             executed_sql = cursor.execute.call_args[0][0]
             assert "status=4" in executed_sql
-            assert "status=1" in executed_sql  # WHERE status=1
+            assert "status=1" in executed_sql
 
     def test_is_identity_expired_true_for_status_4(self):
-        """is_identity_expired 检测 status=4 返回 True。"""
         with patch("src.domains.mgmt.auth.grape_account_db.db") as mock_db, \
              patch("src.domains.mgmt.auth.grape_account_db.db_lock"):
             cursor = MagicMock()
@@ -354,7 +285,6 @@ class TestR10TokenExpiryDetection:
             assert is_identity_expired(42, "gitcode") is True
 
     def test_is_identity_expired_false_for_status_1(self):
-        """is_identity_expired 检测 status=1 返回 False。"""
         with patch("src.domains.mgmt.auth.grape_account_db.db") as mock_db, \
              patch("src.domains.mgmt.auth.grape_account_db.db_lock"):
             cursor = MagicMock()
@@ -364,16 +294,11 @@ class TestR10TokenExpiryDetection:
             assert is_identity_expired(42, "gitcode") is False
 
     def test_create_external_identity_restores_status_4_to_1(self):
-        """create_external_identity 恢复 status=4 记录到 status=1。
-
-        D97 行为级重写：S79 ORM 化后三分支走 _iar（Repository），裸 SQL cursor
-        断言失效。改为真库播种 status=4 行 → 调 create → 断言恢复 status=1
-        且 token 更新（对齐 test_s79 对账形态——行为断言而非 SQL 文本断言）。"""
         import uuid as _uuid
         from src.domains.mgmt.auth.grape_account_db import create_external_identity
         from src.kernel.session_manager import db as _db, db_lock as _dl
 
-        uid = 420000 + (_uuid.uuid4().int % 100000)  # 隔离 user_id 防撞
+        uid = 420000 + (_uuid.uuid4().int % 100000)
         ext_id = "uc39r10_" + _uuid.uuid4().hex[:8]
         with _dl:
             _db.cursor().execute(
@@ -403,11 +328,6 @@ class TestR10TokenExpiryDetection:
                 _db.commit()
 
     def test_fail_task_401_triggers_token_expired(self):
-        """fail_task 检测到 401 + 路径 D → 标记 status=4 + 写 error_code。
-
-        R18 改造后 fail_task 委托 TokenResolver.detect_and_mark_expired()，
-        测试 mock detect_and_mark_expired 返回 TOKEN_EXPIRED（等价于内部标记了 status=4）。
-        """
         from src.domains.runtime.engine.service import fail_task
         with patch("src.domains.runtime.engine.service.get_task", return_value={
             "repo_key": "gitcode:owner/repo", "issue_id": "#123",
@@ -428,18 +348,11 @@ class TestR10TokenExpiryDetection:
             cursor = MagicMock()
             mock_db.cursor.return_value = cursor
             fail_task("task-1", "HTTP 401 Unauthorized", exit_code=-1)
-            # detect_and_mark_expired 返回 TOKEN_EXPIRED → error_code 写入 task errors
             m_update.assert_called_once()
 
 class TestErrorCodeI18n:
-    """验收标准 11：后端返回 error_code，前端映射 i18n 文案。"""
 
     def test_auth_me_returns_token_expired_providers(self):
-        """/auth/me 返回 token_expired_providers 含 error_code。
-
-        D97 mock 对齐：S96 后 expired 遍历的是 get_user_identities 返回的实际
-        绑定平台（dict.fromkeys(bindings)）——旧 mock 返回 [] 则恒空（自相矛盾）。
-        改为返回一条 status=4 绑定行 + is_identity_expired=True → 该平台入列。"""
         from src.api.main import app
         from src.api.deps import require_no_session_token
         app.dependency_overrides[require_no_session_token] = lambda: {"id": 1, "username": "test"}
@@ -465,7 +378,6 @@ class TestErrorCodeI18n:
         app.dependency_overrides.clear()
 
     def test_locale_files_have_error_namespace(self):
-        """en/zh app.json 都有 error namespace。"""
         import os
         en_path = os.path.join(os.path.dirname(__file__), "..", "..", "src", "api", "frontend", "shell", "locales", "en", "app.json")
         zh_path = os.path.join(os.path.dirname(__file__), "..", "..", "src", "api", "frontend", "shell", "locales", "zh", "app.json")
@@ -480,7 +392,6 @@ class TestErrorCodeI18n:
             assert code in zh["error"], f"Missing zh error.{code}"
 
     def test_host_repo_permission_denied_has_error_code(self):
-        """host_repo 权限不足 → 403 + error_code=PERMISSION_DENIED。"""
         from src.api.main import app
         from src.api.deps import require_no_session_token
         app.dependency_overrides[require_no_session_token] = lambda: {"id": 1, "username": "test"}
@@ -500,22 +411,19 @@ class TestErrorCodeI18n:
         app.dependency_overrides.clear()
 
 class TestIsUserTokenRepo:
-    """验收标准：_is_user_token_repo 正确判断路径 D。"""
 
     def test_is_user_token_repo_true_when_all_bot_empty_and_host_user_exists(self):
-        """前三级全空 + host_user_id > 0 → True。"""
         with patch("src.domains.mgmt.user.db.db") as mock_db, \
              patch("src.domains.mgmt.user.db.db_lock"), \
              patch("src.domains.mgmt.user.db._get_global_bot_token", return_value=""), \
              patch("src.domains.mgmt.user.db.get_host_user_id", return_value=42):
             cursor = MagicMock()
-            cursor.fetchone.return_value = None  # 所有 DB 查询返回空
+            cursor.fetchone.return_value = None
             mock_db.cursor.return_value = cursor
             from src.domains.mgmt.user.db import _is_user_token_repo
             assert _is_user_token_repo("gitcode:owner/repo") is True
 
     def test_is_user_token_repo_false_when_global_bot_exists(self):
-        """前三级全空 + host_user_id=0 + 全局 bot token 存在 → False。"""
         with patch("src.domains.mgmt.user.db.db") as mock_db, \
              patch("src.domains.mgmt.user.db.db_lock"), \
              patch("src.domains.mgmt.user.db._get_global_bot_token", return_value="GLOBAL_BOT"), \
@@ -527,7 +435,6 @@ class TestIsUserTokenRepo:
             assert _is_user_token_repo("gitcode:owner/repo") is False
 
     def test_is_user_token_repo_true_when_path_b_with_global_bot(self):
-        """R12.11: 路径 B 仓库（host_user_id > 0）即使全局 bot token 存在也返回 True。"""
         with patch("src.domains.mgmt.user.db.db") as mock_db, \
              patch("src.domains.mgmt.user.db.db_lock"), \
              patch("src.domains.mgmt.user.db._get_global_bot_token", return_value="GLOBAL_BOT"), \
@@ -539,7 +446,6 @@ class TestIsUserTokenRepo:
             assert _is_user_token_repo("gitcode:owner/repo") is True
 
     def test_is_user_token_repo_false_when_no_host_user(self):
-        """前三级全空 + host_user_id=0 → False。"""
         with patch("src.domains.mgmt.user.db.db") as mock_db, \
              patch("src.domains.mgmt.user.db.db_lock"), \
              patch("src.domains.mgmt.user.db._get_global_bot_token", return_value=""), \
@@ -551,13 +457,8 @@ class TestIsUserTokenRepo:
             assert _is_user_token_repo("gitcode:owner/repo") is False
 
 class TestGetTaskRepoToken:
-    """验收标准：路径 D 用户 token → task 行写空，运行时实时获取。"""
 
     def test_bot_token_written_to_task_row(self):
-        """Bot token（路径 A/B/C）→ 写入 task 行。
-
-        优化后 _get_task_repo_token 用 TokenResolver.resolve() 一次拿 token + level。
-        """
         from src.kernel.token_resolver import TokenResult
         _mock_result = MagicMock()
         _mock_result.token = "BOT_TOKEN"
@@ -568,7 +469,6 @@ class TestGetTaskRepoToken:
             assert result == "BOT_TOKEN"
 
     def test_user_token_writes_empty_to_task_row(self):
-        """用户 token（路径 D）→ 写空。"""
         from src.kernel.token_resolver import TokenResult
         _mock_result = MagicMock()
         _mock_result.token = "USER_TOKEN"
@@ -579,7 +479,6 @@ class TestGetTaskRepoToken:
             assert result == ""
 
     def test_github_user_token_writes_empty(self):
-        """GitHub 用户 token → 写空。"""
         _mock_result = MagicMock()
         _mock_result.token = "GH_USER_TOKEN"
         _mock_result.level = "user"
@@ -589,6 +488,5 @@ class TestGetTaskRepoToken:
             assert result == ""
 
     def test_empty_repo_key_returns_empty(self):
-        """空 repo_key → 空字符串。"""
         from src.domains.runtime.pipeline.event_pipeline import _get_task_repo_token
         assert _get_task_repo_token("") == ""

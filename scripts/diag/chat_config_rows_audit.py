@@ -1,56 +1,16 @@
 #!/usr/bin/env python3
-"""chat_agent_session 配置行重复/错位 —— 只读诊断脚本（第一步：迁移前基线）
-
-背景
-----
-`chat_agent_session` 同时承载两类行：
-  * 用户级 Chat 配置行（`repo_key=''`）—— runtime_id / skill / im_* 都在这行上；
-  * repo 级会话行（`repo_key='<repo>'`）—— 飞书 Chat 会话用。
-用户级配置行的 id 规则是 `sess-cfg-{user_id}`（写路径 `session_manager._write_chat_config_row`），
-但读路径是 `SELECT ... WHERE user_id=? AND (repo_key='' OR repo_key IS NULL) LIMIT 1`——
-**没有 ORDER BY，且该表历史上的 UNIQUE(repo_key) 约束已被移除**，于是当同一用户存在多行时，
-"读到哪一行"由存储/主键顺序决定，而写入只落 `sess-cfg-{user_id}`：
-对"老行 id 排在 sess-cfg-{user_id} 之前"的用户（字符串序，如 'sess-cfg-112' < 'sess-cfg-3'），
-界面改配置**确定性地不生效**（写新行、读老行）。
-
-本脚本
-------
-严格只读（仅 SELECT/SHOW/DESC，且尽力开启会话只读），输出：
-  1) 总览计数
-  2) 每个用户的配置行明细（含"预计被读到的那行"与"改配置是否生效"判定）
-  3) 冲突统计：引擎冲突 / IM 冲突 / 幽灵引擎 / id 不合规 / repo_key NULL 与空串
-  4) 可选交叉验证：若有 obs_llm_usage，比对 chat 用量行的 engine_id 与"会读到的行"
-
-用法
-----
-直连（本机 .venv 有 pymysql）：
-
-    GRAPE_DB_HOST=127.0.0.1 GRAPE_DB_PORT=3306 GRAPE_DB_USER=... \
-    GRAPE_DB_PASSWORD=... GRAPE_DB_NAME=grape_test_db \
-    .venv/bin/python scripts/diag/chat_config_rows_audit.py
-
-远端（目标机只有 mysql 客户端，如云端 master）——先出 SQL 再管道执行：
-
-    .venv/bin/python scripts/diag/chat_config_rows_audit.py --emit-sql > /tmp/audit.sql
-    ssh <host> "mysql -h<dbhost> -u<user> -p<pass> -t <db>" < /tmp/audit.sql
-
-凭据一律通过环境变量/命令行传入，脚本内不存任何口令。
-"""
 from __future__ import annotations
 
 import argparse
 import os
 import sys
 
-# 让 `--with-current-read` 能 import 主服务代码（脚本在 scripts/diag/ 下，需把仓库根加进 sys.path）
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 CANONICAL = "sess-cfg-"
 
-# ---------------------------------------------------------------- SQL 定义
-# 注意：全部为只读语句；不含字面量 '%'（避免 pymysql 参数绑定时的 Python 格式化问题）。
 Q_OVERVIEW = [
     ("配置行总数（repo_key 为空/NULL 的用户级配置行）",
      "SELECT COUNT(*) AS v FROM chat_agent_session WHERE repo_key='' OR repo_key IS NULL"),
@@ -95,7 +55,6 @@ Q_OVERVIEW = [
     ("runtime_id 指向不存在引擎（幽灵引擎）的配置行数",
      "SELECT COUNT(*) AS v FROM chat_agent_session c WHERE (c.repo_key='' OR c.repo_key IS NULL)"
      " AND c.runtime_id>0 AND NOT EXISTS (SELECT 1 FROM agent_runtimes ar WHERE ar.id=c.runtime_id)"),
-    # 自检：明细表的过滤条件是否真的生效（防 "A OR B AND C" 优先级静默失效这类坑）
     ("自检：明细过滤是否生效（ok=生效）",
      "SELECT CASE WHEN"
      "  (SELECT COUNT(DISTINCT c.user_id) FROM chat_agent_session c"
@@ -110,10 +69,6 @@ Q_OVERVIEW = [
 
 Q_INDEXES = "SHOW INDEX FROM chat_agent_session"
 
-# 每个用户的配置行明细 + 读/写路径判定
-#   predict_read_id  : 读路径返回的行（模拟：与 InnoDB 全表扫描主键序一致，取 id 最小者，用库内排序规则计算）
-#   write_target_id  : 写路径会写/替换的行
-#   change_effective : 写进去的行是否就是会被读到的那行（否则"改配置不生效"）
 Q_PER_USER = """
 SELECT
     c.user_id,
@@ -159,9 +114,6 @@ SELECT c.id, c.user_id, c.runtime_id
  ORDER BY c.user_id
 """
 
-# 身份对照：配置行的 user_id 可能处在**旧 id 空间**（账号体系迁移/事故留下的错位）。
-# 旧空间靠 unified_user_mapping 认人，新空间靠 user_accounts；两边都缺时标"(无账号/无映射)"。
-# 注意：不同环境的这两张表可能不存在（本地测试库就没有 mapping），查询失败可忽略。
 Q_IDENTITY = """
 SELECT c.user_id,
        COUNT(*) AS 配置行数,
@@ -180,10 +132,6 @@ SELECT c.user_id,
  ORDER BY c.user_id
 """
 
-# 交叉验证（可选，库里有 obs_llm_usage 才有意义）：chat 用量行的 engine_id
-# 是否等于该用户"会被读到的那行"的 runtime_id —— 不等即说明运行用的引擎与配置读到的不是同一行。
-# 注意：这里的 predict_read_* 是**修复前**口径（按主键字符串序取 MIN(id)）。
-# 修复后的口径请用 direct 模式（末尾会调真实的 `_pick_chat_config_row` 补打"当前读法"）。
 Q_CROSSCHECK = """
 SELECT u.user_id,
        COUNT(*) AS chat_rows,
@@ -209,7 +157,6 @@ def _assert_read_only(sql: str) -> str:
 
 
 def emit_sql(dbname: str) -> None:
-    """输出可直接喂给 mysql 客户端的只读 SQL（每条前有注释标题，便于人工核对）。"""
     print(f"-- chat_agent_session 配置行只读诊断 @ {dbname}")
     print("-- 严格只读：仅 SELECT/SHOW；不修改任何数据\n")
     print("SET SESSION TRANSACTION READ ONLY;\n")
@@ -226,7 +173,6 @@ def emit_sql(dbname: str) -> None:
     print(_assert_read_only(Q_GHOST).strip() + ";\n")
     print("-- 身份对照（配置行 user_id → 旧 id 空间映射 / 新 id 空间账号；表不存在时报错可忽略）")
     print(_assert_read_only(Q_IDENTITY).strip() + ";\n")
-    # 放在**最后**：mysql 客户端遇到错误会中止后续语句，而这张表在部分库不存在
     print("-- 交叉验证：chat 用量 engine_id vs 会读到的行（无 obs_llm_usage 时本语句报错，"
           "已是最后一条，不影响前面的输出；或给 mysql 加 --force）")
     print(_assert_read_only(Q_CROSSCHECK).strip() + ";\n")
@@ -234,7 +180,7 @@ def emit_sql(dbname: str) -> None:
 
 def run_direct(args) -> int:
     try:
-        import pymysql  # noqa: WPS433
+        import pymysql
     except ImportError:
         print("缺少 pymysql：请用 .venv/bin/python 运行，或改用 --emit-sql 模式。", file=sys.stderr)
         return 2
@@ -243,7 +189,6 @@ def run_direct(args) -> int:
                            cursorclass=pymysql.cursors.Cursor)
     print(f"== chat_agent_session 配置行只读诊断 ==\n   目标：{args.user}@{args.host}:{args.port}/{args.db}\n")
     with conn.cursor() as c:
-        # 只读会话（尽力而为；不支持时忽略）
         try:
             c.execute("SET SESSION TRANSACTION READ ONLY")
         except Exception:
@@ -279,8 +224,6 @@ def run_direct(args) -> int:
                     print("  " + " | ".join("" if v is None else str(v) for v in r))
             except Exception as e:
                 print(f"  查询失败（{str(e)[:100]}）—— 若为表不存在可忽略")
-        # 修复后口径：直接调**真实函数**（同一份逻辑，避免口径漂移）补打"当前读法"
-        # 默认关闭：import 主服务模块会触发其 import 期自检（例如"清理废弃列"），而本脚本承诺只读。
         if not args.with_current_read:
             print("\n--- 当前读法（修复后口径）--- 需加 --with-current-read 才会用真实函数计算（见脚本说明）")
             conn.close()
@@ -288,7 +231,6 @@ def run_direct(args) -> int:
         print("\n--- 当前读法（修复后：优先写路径行 + 跳过引擎不可用的行；真实函数，非预测）---")
         print("    注意：本项会 import 主服务代码，可能触发其 import 期自检（如清理废弃列）")
         try:
-            # 用**主服务自己的 DB 句柄**（pymysql 直连不认 `?` 占位符，必须走 compat 层）
             from src.kernel.session_manager import db as appdb, db_lock, _pick_chat_config_row
             print(f"      （用主服务配置的库计算：{getattr(appdb, 'backend', '') or 'configs/db-backend.json'}）")
             with db_lock:
@@ -309,7 +251,6 @@ def run_direct(args) -> int:
 
 
 def db_cursor_engines(c, runtime_id):
-    """取引擎名（小工具，供上面的"当前读法"打印用）。"""
     if not runtime_id:
         return ""
     try:

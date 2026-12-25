@@ -1,10 +1,3 @@
-"""场景自定义配置识别：契约召回 / 名称解析 / 返回结构 守卫测试。
-
-不调模型（_judge 打桩），只守三类易回归的点：
-1. detect() 返回 4 元组（items, skipped, trace, warnings）——曾因返回 2 元组导致路由 502；
-2. 节点只写技能名（无 skill_id）时按名称解析，不跳过；
-3. 脚本内赋值的变量归入 skipped(internal)，不进 required。
-"""
 from __future__ import annotations
 
 import src.domains.mgmt.pipeline_config as pipeline_config
@@ -40,7 +33,6 @@ def test_detect_returns_four_tuple_and_resolves_name_only_nodes(monkeypatch):
     items, skipped, trace, warnings = detect_mod.detect("s1", "gitcode:o/r", user_id=1)
 
     assert isinstance(trace, dict) and trace["skills"] == 2
-    # 技能引用凭据类变量 → 直接进配置行（不再出提示）
     names = {i["name"] for i in items}
     assert {"HUAWEICLOUD_SDK_AK", "HUAWEICLOUD_SDK_SK"} <= names, names
     assert all(i.get("example") for i in items), [i for i in items if not i.get("example")]
@@ -53,13 +45,11 @@ def test_recall_keeps_documented_contract_only():
     md = "| `HUAWEI_AK` | 华为云 AK | 场景自定义配置添加 |\n临时变量 `LOOP_IDX` 由脚本赋值。\nLOOP_IDX=0\n"
     cands = detect_mod.recall_candidates(md)
     assert "HUAWEI_AK" in cands
-    # LOOP_IDX 被赋值定义，应判定为平台/内部而不是"没有出现"
     kinds = {x["name"]: x["kind"] for x in detect_mod._classify_other(md, cands, {"HUAWEI_AK"})}
     assert kinds["LOOP_IDX"] in ("internal", "platform")
 
 
 def test_credential_rows_get_specific_placeholder(monkeypatch):
-    """模型给的 fill 为空或「X 的值」时，凭据类变量必须回退到固定文案。"""
     monkeypatch.setattr(
         pipeline_config, "get_pipeline_config",
         lambda *a, **k: {"nodes": [{"id": "sre", "skill": "deploy-cli"}]},
@@ -80,7 +70,6 @@ def test_credential_rows_get_specific_placeholder(monkeypatch):
 
 
 def test_declared_vars_take_priority(monkeypatch):
-    """技能页声明的自定义变量优先：直接成行，不调用模型。"""
     monkeypatch.setattr(
         pipeline_config, "get_pipeline_config",
         lambda *a, **k: {"nodes": [{"id": "qa", "skill": "regression-gate", "skill_id": 84}]},
@@ -107,7 +96,6 @@ def test_declared_vars_take_priority(monkeypatch):
 
 
 def test_declared_vars_filter_platform_and_localize(monkeypatch):
-    """声明通道：非法/平台名剔除；lang=en 不得回中文文案。"""
     monkeypatch.setattr(
         pipeline_config, "get_pipeline_config",
         lambda *a, **k: {"nodes": [{"id": "qa", "skill": "regression-gate", "skill_id": 84}]},
@@ -131,7 +119,6 @@ def test_declared_vars_filter_platform_and_localize(monkeypatch):
 
 
 def test_detect_job_runs_and_reports(monkeypatch):
-    """POST 立即拿 job_id，GET 轮询拿到结果。"""
     monkeypatch.setattr(detect_mod, "detect",
                         lambda *a, **k: ([{"name": "DEPLOY_PORT", "fill": "端口"}], [], {"skills": 1}, []))
     job_id = detect_mod.start_detect_job("s1", "gitcode:o/r", 1, "zh")
@@ -144,14 +131,12 @@ def test_detect_job_runs_and_reports(monkeypatch):
         _time.sleep(0.05)
     assert job["status"] == "done"
     assert job["result"]["count"] == 1 and job["result"]["items"][0]["name"] == "DEPLOY_PORT"
-    # 任务归属：场景/用户不匹配按不存在处理
     assert detect_mod.get_detect_job(job_id, scene_id="other-scene", user_id=1) is None
     assert detect_mod.get_detect_job(job_id, scene_id="s1", user_id=2) is None
     assert detect_mod.get_detect_job(job_id, scene_id="s1", user_id=1) is not None
 
 
 def test_assigned_script_vars_are_not_sent_to_the_model(monkeypatch):
-    """脚本内赋值的 RUN 不该出现在模型 prompt 里（它是 mktemp 出来的）。"""
     import src.domains.mgmt.scene_env_detect as m
 
     content = (
@@ -172,7 +157,6 @@ def test_assigned_script_vars_are_not_sent_to_the_model(monkeypatch):
 
 
 def test_model_may_not_invent_variables(monkeypatch):
-    """模型凭空补的 TASK_ID / BUILD_ENV 不在候选集里，必须丢弃。"""
     import src.domains.mgmt.scene_env_detect as m
 
     content = "| `VODTOKEN` | Grape 用户 API key |\n"
@@ -187,7 +171,6 @@ def test_model_may_not_invent_variables(monkeypatch):
 
 
 def test_stripped_platform_alias_is_reserved():
-    """文档里的 $WORK_BRANCH 是 GRAPE_WORK_BRANCH 的解析别名，不能当成用户输入。"""
     import src.domains.mgmt.scene_env_detect as m
 
     assert m._is_platform("WORK_BRANCH")
@@ -195,7 +178,6 @@ def test_stripped_platform_alias_is_reserved():
 
 
 def test_credential_candidate_survives_assignment_example(monkeypatch):
-    """凭据类变量同时出现在表格行与 `VAR=` 示例里时，仍应保留（不能按脚本内部值剔除）。"""
     import src.domains.mgmt.scene_env_detect as m
 
     content = (
