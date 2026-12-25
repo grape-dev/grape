@@ -121,6 +121,10 @@ def _download_url(url: str, *, max_bytes: int | None = None):
                     "attachment_materialize", "download", "allowed", "ok")
                 if span is not None:
                     span.set_attribute("guard.outcome", "allowed")
+                log.info(
+                    "attachment materialize: interface call allowed "
+                    f"feature=attachment_materialize operation=download "
+                    f"status={resp.status} bytes={total}")
                 return b"".join(chunks)
             finally:
                 conn.close()

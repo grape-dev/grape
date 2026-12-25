@@ -162,6 +162,9 @@ def _check_health(url: str) -> Optional[bool]:
                 "deploy_evidence", "health_check", "allowed", "ok")
             if span is not None:
                 span.set_attribute("guard.outcome", "allowed")
+            log.info(
+                "deploy_evidence: interface call allowed "
+                f"feature=deploy_evidence operation=health_check status={status}")
             return True
         guard_metrics.record(
             "deploy_evidence", "health_check", "failed", "http_status")

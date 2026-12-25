@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import os
 import re
@@ -146,7 +147,14 @@ def _with_query(path: str, params) -> str:
 
 
 def _pinned_request(target: PinnedTarget, method: str, *, path: str,
-                    headers=None, body=None, timeout=None):
+                    headers=None, body=None, timeout=None, max_bytes=None):
+    """Send a pinned request and return (status, headers, raw).
+
+    3xx responses are not followed: the body is discarded without reading and
+    an empty bytes payload is returned. When max_bytes is set, the body is read
+    in io.DEFAULT_BUFFER_SIZE chunks and TransportError is raised once the
+    accumulated size exceeds the limit.
+    """
     conn = open_pinned_connection(target, timeout=timeout)
     try:
         hdrs = {str(k): v for k, v in (headers or {}).items()
@@ -155,8 +163,23 @@ def _pinned_request(target: PinnedTarget, method: str, *, path: str,
         hdrs.setdefault("Connection", "close")
         conn.request(method, path or target.request_path, body=body, headers=hdrs)
         resp = conn.getresponse()
-        raw = resp.read()
-        return resp.status, resp.headers, raw
+        if 300 <= resp.status < 400:
+            return resp.status, resp.headers, b""
+        if max_bytes is None:
+            raw = resp.read()
+            return resp.status, resp.headers, raw
+        chunks = []
+        total = 0
+        while True:
+            chunk = resp.read(io.DEFAULT_BUFFER_SIZE)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise TransportError(
+                    f"插件响应体超过上限 {max_bytes} 字节，已中断读取")
+            chunks.append(chunk)
+        return resp.status, resp.headers, b"".join(chunks)
     finally:
         conn.close()
 
@@ -196,7 +219,17 @@ def call_cli(adapter, params, *, inject_env=None, inject_argv=None, timeout_seco
 
 
 def call_http(adapter, params, *, inject_headers=None, inject_query=None,
-              timeout_seconds=None):
+              timeout_seconds=None, max_bytes=None):
+    """Call an HTTP plugin endpoint over a pinned connection.
+
+    Returns (status, text, error). 3xx responses are not followed and their
+    body is discarded before reading: returns (status, "", "HTTP {status}")
+    while recording a blocked metric. Other non-2xx responses return
+    (status, text, "HTTP {status}") and record a failed metric. Rejected
+    endpoints and transport failures raise TransportError; timeouts raise
+    CallTimeout. When max_bytes is set, reading stops with TransportError once
+    the body exceeds that limit.
+    """
     method = str((adapter.get("method") or "GET")).upper()
     with feature_span("outbound_guard.plugin_runner.call_http", {
             "feature": "plugin_runner", "operation": "call_http"}) as span, \
@@ -216,7 +249,7 @@ def call_http(adapter, params, *, inject_headers=None, inject_query=None,
                 path = _with_query(target.request_path, query)
             status, resp_headers, raw = _pinned_request(
                 target, method, path=path, headers=headers, body=body,
-                timeout=timeout_seconds)
+                timeout=timeout_seconds, max_bytes=max_bytes)
         except TimeoutError as e:
             guard_metrics.record(
                 "plugin_runner", "call_http", "failed", "timeout")
@@ -242,6 +275,9 @@ def call_http(adapter, params, *, inject_headers=None, inject_query=None,
                 "plugin_runner", "call_http", "allowed", "ok")
             if span is not None:
                 span.set_attribute("guard.outcome", "allowed")
+            log.info(
+                "plugin_runner: interface call allowed "
+                f"feature=plugin_runner operation=call_http status={status}")
         else:
             guard_metrics.record(
                 "plugin_runner", "call_http", "failed", "http_status")
@@ -338,7 +374,17 @@ def _recv_json(proc, deadline, timeout_seconds, redact_secrets=()):
         raise TransportError(f"mcp-stdio 响应非法 JSON: {e}") from e
 
 
-def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeout_seconds=None):
+def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeout_seconds=None,
+                    max_bytes=None):
+    """Run an MCP initialize + tools/call session over a pinned connection.
+
+    Returns (status, text, error) for the tools/call response, where error is
+    the MCP error message or None. 3xx responses for either request are not
+    followed and raise TransportError without reading the body; non-2xx
+    initialize responses raise TransportError; transport failures and invalid
+    JSON raise TransportError; timeouts raise CallTimeout. When max_bytes is
+    set, reading stops with TransportError once a body exceeds that limit.
+    """
     with feature_span("outbound_guard.plugin_runner.call_mcp_remote", {
             "feature": "plugin_runner", "operation": "call_mcp_remote"}) as span, \
             feature_profile({"feature": "plugin_runner", "operation": "call_mcp_remote"}):
@@ -357,7 +403,7 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
             status, resp_headers, raw = _pinned_request(
                 target, "POST", path=target.request_path, headers=headers,
                 body=json.dumps(_initialize_request()).encode("utf-8"),
-                timeout=remaining())
+                timeout=remaining(), max_bytes=max_bytes)
             if 300 <= status < 400:
                 guard_metrics.record(
                     "plugin_runner", "call_mcp_remote", "blocked", "redirect_blocked")
@@ -384,7 +430,8 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
             }}
             status2, _resp_headers2, raw2 = _pinned_request(
                 target, "POST", path=target.request_path, headers=headers,
-                body=json.dumps(payload).encode("utf-8"), timeout=remaining())
+                body=json.dumps(payload).encode("utf-8"), timeout=remaining(),
+                max_bytes=max_bytes)
             if 300 <= status2 < 400:
                 guard_metrics.record(
                     "plugin_runner", "call_mcp_remote", "blocked", "redirect_blocked")
@@ -421,6 +468,9 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
                 "plugin_runner", "call_mcp_remote", "allowed", "ok")
             if span is not None:
                 span.set_attribute("guard.outcome", "allowed")
+            log.info(
+                "plugin_runner: interface call allowed "
+                f"feature=plugin_runner operation=call_mcp_remote status={status2}")
         else:
             guard_metrics.record(
                 "plugin_runner", "call_mcp_remote", "failed", "http_status")

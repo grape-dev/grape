@@ -262,6 +262,46 @@ def test_outbound_guard_records_metrics_and_profile(monkeypatch):
         metrics.reset_for_tests()
 
 
+def test_allowed_paths_emit_interface_log(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setenv("ATTACHMENT_ALLOW_PRIVATE_ENDPOINT", "1")
+    monkeypatch.setenv("EVIDENCE_ALLOW_PRIVATE_ENDPOINT", "1")
+    monkeypatch.setenv("PLUGIN_RUNNER_ALLOW_PRIVATE_ENDPOINT", "1")
+
+    class _Ok(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            return
+
+    srv = _start_server(_Ok)
+    try:
+        port = srv.server_address[1]
+        with caplog.at_level(logging.INFO):
+            assert am._download_url(
+                f"http://127.0.0.1:{port}/spec", max_bytes=100) == b"ok"
+            assert de._check_health(f"http://127.0.0.1:{port}/health") is True
+            assert ad.call_http(
+                {"url": f"http://127.0.0.1:{port}/call"}, {},
+                inject_headers={"X-Auth": "cred-9"}) == (200, "ok", None)
+    finally:
+        srv.shutdown()
+    lines = [r.getMessage() for r in caplog.records
+             if "interface call allowed" in r.getMessage()]
+    assert any("feature=attachment_materialize operation=download status=200" in m
+               for m in lines), lines
+    assert any("feature=deploy_evidence operation=health_check status=200" in m
+               for m in lines), lines
+    assert any("feature=plugin_runner operation=call_http status=200" in m
+               for m in lines), lines
+    joined = " ".join(lines)
+    assert "cred-9" not in joined and "/spec" not in joined and "/health" not in joined
+
+
 def test_outbound_guard_wires_traces(monkeypatch):
     pytest.importorskip("opentelemetry.sdk.trace")
     from opentelemetry import trace

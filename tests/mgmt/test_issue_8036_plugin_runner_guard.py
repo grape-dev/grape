@@ -81,6 +81,75 @@ def test_call_http_sends_query_and_json_on_pinned_host(monkeypatch):
     assert json.loads(seen[1][4].decode()) == {"x": 1}
 
 
+def test_call_http_3xx_discards_body_without_reading(monkeypatch):
+    from src.kernel.endpoint_guard import PinnedTarget
+
+    class _RedirectResp:
+        status = 302
+        headers = {}
+
+        def read(self, *args):
+            raise AssertionError("redirect body must not be read")
+
+    class _Conn:
+        def request(self, *args, **kwargs):
+            return None
+
+        def getresponse(self):
+            return _RedirectResp()
+
+        def close(self):
+            return None
+
+    target = PinnedTarget(
+        url="https://plugin.example/call", scheme="https", host="plugin.example",
+        port=443, netloc="plugin.example", pinned_ip="93.184.216.34",
+        request_path="/call")
+    monkeypatch.setattr(ad, "open_pinned_connection", lambda *a, **k: _Conn())
+    status, headers, raw = ad._pinned_request(target, "GET", path="/call")
+    assert status == 302
+    assert raw == b""
+
+
+def test_call_http_enforces_max_bytes(monkeypatch):
+    from src.kernel.endpoint_guard import PinnedTarget
+
+    class _LargeResp:
+        status = 200
+        headers = {}
+
+        def __init__(self):
+            self.chunks = [b"1234", b"567890"]
+            self.reads = 0
+
+        def read(self, size=-1):
+            self.reads += 1
+            return self.chunks.pop(0) if self.chunks else b""
+
+    resp = _LargeResp()
+
+    class _Conn:
+        def request(self, *args, **kwargs):
+            return None
+
+        def getresponse(self):
+            return resp
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(ad, "open_pinned_connection", lambda *a, **k: _Conn())
+    monkeypatch.setattr(
+        ad, "_plugin_target",
+        lambda url, *, operation="call_http", span=None: PinnedTarget(
+            url=url, scheme="https", host="plugin.example", port=443,
+            netloc="plugin.example", pinned_ip="93.184.216.34",
+            request_path="/call"))
+    with pytest.raises(TransportError):
+        ad.call_http({"url": "https://plugin.example/call"}, {}, max_bytes=6)
+    assert resp.reads == 2
+
+
 def test_call_http_blocks_redirect_to_private(monkeypatch):
     monkeypatch.setenv("PLUGIN_RUNNER_ALLOW_PRIVATE_ENDPOINT", "1")
     target_hits = []
@@ -115,6 +184,7 @@ def test_call_http_blocks_redirect_to_private(monkeypatch):
         status, body, err = ad.call_http(
             {"url": f"http://127.0.0.1:{rport}/start"}, {})
         assert status == 302
+        assert body == ""
         assert err is not None
         assert redirect_hits == ["/start"]
         assert target_hits == []
@@ -205,7 +275,9 @@ def test_call_mcp_remote_blocks_redirect(monkeypatch):
         target_srv.shutdown()
 
 
-def test_call_mcp_remote_pins_dns_and_completes_session(monkeypatch):
+def test_call_mcp_remote_pins_dns_and_completes_session(monkeypatch, caplog):
+    import logging
+
     monkeypatch.setenv("PLUGIN_RUNNER_ALLOW_PRIVATE_ENDPOINT", "1")
     real_getaddrinfo = socket.getaddrinfo
     calls = []
@@ -245,15 +317,21 @@ def test_call_mcp_remote_pins_dns_and_completes_session(monkeypatch):
     srv = _start_server(_Mcp)
     try:
         port = srv.server_address[1]
-        status, text, err = ad.call_mcp_remote(
-            {"url": f"http://mcp.example:{port}/mcp"}, {"q": "x"},
-            command_name="echo", inject_headers={"X-Auth": "cred-2"},
-            timeout_seconds=5)
+        with caplog.at_level(logging.INFO):
+            status, text, err = ad.call_mcp_remote(
+                {"url": f"http://mcp.example:{port}/mcp"}, {"q": "x"},
+                command_name="echo", inject_headers={"X-Auth": "cred-2"},
+                timeout_seconds=5)
         assert (status, text, err) == (200, "mcp-ok", None)
         assert calls == ["mcp.example"]
         assert sessions_seen == [None, "sid-1"]
         assert requests_seen[0]["method"] == "initialize"
         assert requests_seen[1]["method"] == "tools/call"
         assert requests_seen[1]["params"]["arguments"] == {"q": "x"}
+        lines = [r.getMessage() for r in caplog.records
+                 if "interface call allowed" in r.getMessage()]
+        assert lines, [r.getMessage() for r in caplog.records]
+        assert "operation=call_mcp_remote status=200" in lines[-1]
+        assert "cred-2" not in lines[-1] and "/mcp" not in lines[-1]
     finally:
         srv.shutdown()

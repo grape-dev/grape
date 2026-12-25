@@ -8,8 +8,8 @@
 - `plugin_market/validator.py` 公开的 `PinnedHTTPSConnection` / `probe_ssl_context` 改为复用 kernel 实现，删除本地重复连接类。
 - `attachment_materialize._download_url(url, max_bytes=...)` 使用 `resolve_pinned_target` + `open_pinned_connection` 直连钉扎 IP，3xx 显式拦截，按 `io.DEFAULT_BUFFER_SIZE`（Python 标准库默认缓冲 8 KiB）分块读取并在超限时立即中断；外层降级原因保留 size limit 语义。
 - `deploy_evidence._is_blocked_target` 复用 `resolve_pinned_target` 返回布尔拦截结果；`_check_health` 直接复用同一钉扎目标与 `open_pinned_connection`，3xx 不跟随。
-- `plugin_runner/adapters.py` 的 `call_http` / `call_mcp_remote` 改用钉扎连接发送请求，不跟随重定向；端点拒绝与网络错误统一归一 `TransportError` / `CallTimeout`。
-- 三处出网防护统一接入 `feature_span` / `feature_profile` 低基数标签（仅 `feature` / `operation`）与 `grape_outbound_guard_events_total`，拦截/降级路径输出结构化 warning 日志（不记录凭据与完整 URL）。
+- 三处出网防护统一接入 `feature_span` / `feature_profile` 低基数标签（仅 `feature` / `operation`）与 `grape_outbound_guard_events_total`，允许路径与拦截/降级路径均输出结构化接口日志（`feature` / `operation` / `status`，不记录凭据与完整 URL）。
+- `plugin_runner/adapters.py::_pinned_request` 在读取响应体前判断 3xx 并返回空 body；`call_http` / `call_mcp_remote` 支持可选 `max_bytes` 并补充 docstring 写明 3xx 契约差异。
 
 ## 改动文件
 
