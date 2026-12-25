@@ -167,6 +167,7 @@ def _apply_plan(plan: list, rows: list, out: dict) -> list:
             keeper_owner_id = str(p.get("keeper_owner_id") or "")
             group_deleted_credentials = 0
             group_deleted_repo_links = 0
+            group_reassigned_runtimes = 0
             for did in dropped_ids:
                 c.execute("SELECT COUNT(*) FROM agent_runtimes WHERE credential_id=?",
                           (int(did),))
@@ -180,6 +181,7 @@ def _apply_plan(plan: list, rows: list, out: dict) -> list:
                         f"merge_duplicate_worker_credentials runtime reassign incomplete "
                         f"dropped={did} expected={expected_runtimes} reassigned={reassigned}")
                 out["reassigned_runtimes"] += reassigned
+                group_reassigned_runtimes += reassigned
                 handled_links = _repoint_dropped_repo_links(c, keeper_id, did)
                 out["deleted_repo_links"] += handled_links
                 group_deleted_repo_links += handled_links
@@ -191,7 +193,7 @@ def _apply_plan(plan: list, rows: list, out: dict) -> list:
                 "device_name": p.get("device_name", ""),
                 "keeper_uid": uid_by_id.get(keeper_id, ""),
                 "dropped_uids": [uid_by_id.get(int(did), "") for did in dropped_ids],
-                "reassigned_runtimes": int(p.get("runtimes") or 0),
+                "reassigned_runtimes": group_reassigned_runtimes,
                 "deleted_credentials": group_deleted_credentials,
                 "deleted_repo_links": group_deleted_repo_links,
             })

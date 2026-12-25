@@ -2111,7 +2111,8 @@ _ANY_QUERIES: dict[str, str] = {
     "active_scene_bindings": (
         "SELECT id, repo_key, scene_id, nodes_json FROM devops_pipeline_scene WHERE is_active=1"),
     "enabled_autopilot_engine_ids": (
-        "SELECT id, name, engine_runtime_ids FROM autopilot_tasks WHERE enabled=1"),
+        "SELECT id, name, engine_runtime_ids, engine_runtime_uids "
+        "FROM autopilot_tasks WHERE enabled=1"),
     "autopilot_engine_ids_nonempty": (
         "SELECT id, engine_runtime_ids FROM autopilot_tasks WHERE engine_runtime_ids != ''"),
     "autopilot_engine_ids_set": "UPDATE autopilot_tasks SET engine_runtime_ids=? WHERE id=?",

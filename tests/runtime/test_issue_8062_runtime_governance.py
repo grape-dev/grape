@@ -673,6 +673,7 @@ def test_merge_skips_group_referenced_by_provider_worker(monkeypatch):
 
 
 def test_archive_skips_referenced_runtime_and_reference_query_failure(monkeypatch):
+    import sqlite3
     from src.domains.runtime.engine.engine_select import soft_archive_zombie_runtime
     from src.domains.mgmt import public as mgmt_pub
     _clean()
@@ -692,15 +693,75 @@ def test_archive_skips_referenced_runtime_and_reference_query_failure(monkeypatc
             assert not c.fetchone()[0]
             c.execute("UPDATE agent_tasks SET status='completed' WHERE id=?", ("t8062-arc-task",))
             db.commit()
+            c.execute("UPDATE agent_runtimes SET engine_uid=? WHERE id=?",
+                      ("T8062-ARC-UID", rid))
+            c.execute(
+                "INSERT INTO autopilot_tasks (name, repo_key, agent_type, instruction, "
+                "engine_runtime_ids, engine_runtime_uids, enabled) VALUES (?,?,?,?,?,?,?)",
+                ("t8062-arc-task-row", "gitcode:grape-dev/grape", "coding", "work",
+                 "[]", json.dumps(["t8062-arc-uid"]), 1))
+            db.commit()
+            assert soft_archive_zombie_runtime(c, rid, "t8062-arc-engine") is False
+            c.execute("UPDATE autopilot_tasks SET enabled=0 WHERE name=?",
+                      ("t8062-arc-task-row",))
+            c.execute(
+                "INSERT INTO autopilot_tasks (name, repo_key, agent_type, instruction, "
+                "engine_runtime_ids, engine_runtime_uids, enabled) VALUES (?,?,?,?,?,?,?)",
+                ("t8062-arc-bad-row", "gitcode:grape-dev/grape", "coding", "work",
+                 "[]", "{bad", 1))
+            db.commit()
+            assert soft_archive_zombie_runtime(c, rid, "t8062-arc-engine") is False
+            c.execute("DELETE FROM autopilot_tasks WHERE name=?", ("t8062-arc-bad-row",))
+            db.commit()
+            assert soft_archive_zombie_runtime(c, rid, "t8062-arc-engine") is True
+            c.execute("SELECT detached_from_scenes_at FROM agent_runtimes WHERE id=?", (rid,))
+            assert c.fetchone()[0]
+            c.execute("UPDATE agent_runtimes SET detached_from_scenes_at='' WHERE id=?", (rid,))
+            db.commit()
 
             def _boom():
-                raise RuntimeError("scene query failed")
+                raise sqlite3.OperationalError("scene query failed")
 
             monkeypatch.setattr(mgmt_pub, "list_active_scene_bindings", _boom)
             assert soft_archive_zombie_runtime(c, rid, "t8062-arc-engine") is False
             c.execute("SELECT detached_from_scenes_at FROM agent_runtimes WHERE id=?", (rid,))
             assert not c.fetchone()[0]
     finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM autopilot_tasks WHERE name LIKE 't8062-%'")
+            db.commit()
+        _clean()
+
+
+def test_detach_dead_engine_bindings_skips_autopilot_uid_reference(monkeypatch):
+    from src.domains.runtime.engine.engine_select import _detach_dead_engine_bindings
+    _clean()
+    monkeypatch.setenv("ENGINE_DETACH_AFTER_SECONDS", "60")
+    try:
+        cid = _cred("t8062-barc-ref", "t8062-barc-dev")
+        rid = _runtime(cid, "t8062-barc-engine", status="offline",
+                       last_seen=_ts(timedelta(hours=2)))
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE agent_runtimes SET engine_uid=? WHERE id=?",
+                      ("t8062-barc-uid", rid))
+            c.execute(
+                "INSERT INTO autopilot_tasks (name, repo_key, agent_type, instruction, "
+                "engine_runtime_ids, engine_runtime_uids, enabled) VALUES (?,?,?,?,?,?,?)",
+                ("t8062-barc-task", "gitcode:grape-dev/grape", "coding", "work",
+                 "[]", json.dumps(["t8062-barc-uid"]), 1))
+            db.commit()
+        _detach_dead_engine_bindings()
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT detached_from_scenes_at FROM agent_runtimes WHERE id=?", (rid,))
+            assert not c.fetchone()[0]
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM autopilot_tasks WHERE name LIKE 't8062-%'")
+            db.commit()
         _clean()
 
 
