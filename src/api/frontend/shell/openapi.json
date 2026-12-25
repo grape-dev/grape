@@ -22157,7 +22157,7 @@
           "scenes"
         ],
         "summary": "Submit loop AI fill job",
-        "description": "Internal UI channel: the web app calls this endpoint directly; no grape CLI command is exposed in this change. Submits an async job that generates personal-loop metadata (display_name/description/tags/intro) from the current node skills and an optional instruction. Returns 202 with a job id; poll `GET /scenes/market/ai-fill/{job_id}` for the result. Async keeps the new endpoint well under the <200ms budget (one LLM round trip is 2–4s).",
+        "description": "Internal UI channel: the web app calls this endpoint directly; no grape CLI command is exposed in this change. Submits an async job that generates personal-loop metadata (display_name/description/tags/intro) from the current node skills and an optional instruction. Returns 202 with a job id; poll `GET /scenes/market/ai-fill/{job_id}` for the result. Async keeps the new endpoint well under the <200ms budget (one LLM round trip; latency is not measured).",
         "operationId": "scenes_market_ai_fill",
         "requestBody": {
           "content": {
@@ -50014,6 +50014,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "03921b07dc",
-  "x-generated-at": "2026-12-25T08:13:03.216852+00:00"
+  "x-source-commit": "609821c5ff",
+  "x-generated-at": "2026-12-25T09:01:50.512237+00:00"
 }
