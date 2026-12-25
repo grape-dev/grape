@@ -123,7 +123,7 @@ def test_hook_template_fail_closed_warning_mentions_no_verify():
 
 
 def test_hook_template_version_bumped():
-    assert bg.HOOK_TEMPLATE_VERSION == "2028-15"
+    assert bg.HOOK_TEMPLATE_VERSION == "2028-16"
     assert bg.HOOK_VERSION_LINE == "# hook-template-version: " + bg.HOOK_TEMPLATE_VERSION
 
 

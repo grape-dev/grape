@@ -9,7 +9,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '473',
+        'all-views.css': '477',
         'api.js': '46',
         'app.css': '18',
         'app.js': '394',
@@ -36,7 +36,7 @@ FROZEN = {
         'worker-name.js': '2',
     },
     'admin.html': {
-        'admin-view.css': '10',
+        'admin-view.css': '13',
         'ag-ui.css': '1',
         'pwd-blocklist.js': '3',
         'tokens.css': '3',
@@ -129,7 +129,7 @@ def test_register_and_forgot_agree():
 
 
 
-ALL_VIEWS = ('473', '6d064ea060ff8f72')
+ALL_VIEWS = ('477', 'eef6e7e8aebe690d')
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
 

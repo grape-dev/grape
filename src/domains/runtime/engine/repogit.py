@@ -4,6 +4,7 @@ from functools import partial
 from datetime import datetime, timezone
 
 from src.kernel import config
+from src.kernel.agent_roles import ROLE_GENERATOR, ROLE_RELEASER, ROLE_VALIDATOR, role_to_legacy
 from src.kernel.git_limits import (
     DEFAULT_GIT_CLONE_TIMEOUT,
     GRAPE_GIT_CLONE_TIMEOUT_ENV,
@@ -20,7 +21,7 @@ from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swall
 
 _HOSTS = {"gitcode": "gitcode.com", "github": "github.com"}
 
-_GIT_AGENTS = ("coding", "qa", "sre")
+_GIT_AGENTS = tuple(role_to_legacy(r) for r in (ROLE_GENERATOR, ROLE_VALIDATOR, ROLE_RELEASER))
 
 _REUSE_CLEAN_AGENTS = ("qa", "sre")
 
@@ -752,7 +753,7 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
                             preset_gitdir_relocation_error: str = "",
                             pr_head_ref: str = "", pr_head_sha: str = "",
                             pr_head_available=None, pr_head_head_check: str = "",
-                            pr_head_hint: str = "",
+                            pr_head_hint: str = "", branch: str = "",
                             workspace_identity: dict | None = None,
                             baseline_source: str = "",
                             pr_number: str = "") -> None:
@@ -772,6 +773,10 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
             "task_id": task_id or marker.get("task_id", ""),
             "created_at": marker.get("created_at") or datetime.now(timezone.utc).isoformat(),
         })
+        if branch:
+            marker["branch"] = branch
+        else:
+            marker.pop("branch", None)
         if pr_number or "pr_number" not in marker:
             from src.kernel.pr_scope import normalize_pr_number
             marker["pr_number"] = normalize_pr_number(pr_number)
@@ -2295,9 +2300,14 @@ def _pr_dir_key(pr_number) -> str:
     return pr_dir_key(pr_number)
 
 
-def _issue_branch(issue_num, pr_number="") -> str:
+def _issue_branch(issue_num, pr_number="", pr_head_ref="") -> str:
     _pr_key = _pr_dir_key(pr_number)
-    return f"feat/issue-{issue_num}-{_pr_key}" if _pr_key else f"feat/issue-{issue_num}"
+    if not _pr_key:
+        return f"feat/issue-{issue_num}"
+    _ref = (pr_head_ref or "").strip()
+    if _ref:
+        return _ref
+    return f"feat/issue-{issue_num}-{_pr_key}"
 
 
 def issue_dir_for(repo_key: str, agent_type: str, issue_num, pr_number="") -> str:
@@ -7051,6 +7061,7 @@ DELIVERY_REASON_READONLY_UNREFRESHABLE = "readonly_unrefreshable"
 DELIVERY_REASON_PR_QUERY_FAILED = "pr_query_failed"
 DELIVERY_REASON_NO_WORKTREE = "no_worktree"
 DELIVERY_REASON_UNREFRESHABLE = "delivery_head_unrefreshable"
+DELIVERY_REASON_HEAD_DIVERGED = "delivery_head_diverged"
 
 DELIVERY_ALTERNATIVE_KIND_ENV = "GRAPE_DELIVERY_ALTERNATIVE_KIND"
 DELIVERY_HEAD_CHECK_ENV = "GRAPE_DELIVERY_HEAD_CHECK"
@@ -7370,19 +7381,74 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
               "anchor_expected_sha": injected, "anchor_actual_sha": "",
               "anchor_drift": False,
               "anchor_redispatch_count": int(anchor_attempt or 0)}
+    _head_diverged = False
     if pr_number and strict_delivery:
         _pr_head = resolve_pr_head_from_api(repo_key, pr_number, token=token)
         _live_sha = (_pr_head.get("sha") or "").strip()
         _live_ref = (_pr_head.get("ref") or "").strip()
         api_reason = _pr_head.get("reason") or ""
         pr_query_failed = str(api_reason).startswith(DELIVERY_REASON_PR_QUERY_FAILED)
-        _eval = _ra.evaluate_anchor(injected, _live_sha, api_reason)
+        _authority_sha = _live_sha
+        _reconcile = {}
+        if _live_sha and not pr_query_failed:
+            def _read_live_tip():
+                try:
+                    from src.api.git_repo_api import resolve_live_pr_head_tip
+                    return resolve_live_pr_head_tip(
+                        repo_key, pr_number, token=token) or {}
+                except Exception as _te:
+                    log.warning(
+                        f"repogit delivery branch tip unresolved issue={issue_num} "
+                        f"pr=#{pr_number}: {_te}")
+                    return {}
+
+            def _recheck_sources():
+                _tip2 = _read_live_tip()
+                try:
+                    _pulls2 = resolve_pr_head_from_api(
+                        repo_key, pr_number, token=token, attempts=1) or {}
+                except Exception as _pe:
+                    log.warning(
+                        f"repogit delivery recheck pulls head failed issue={issue_num} "
+                        f"pr=#{pr_number}: {_pe}")
+                    _pulls2 = {}
+                return {"branch_tip_sha": _tip2.get("sha") or "",
+                        "pulls_head_sha": _pulls2.get("sha") or ""}
+
+            _tip = _read_live_tip()
+            _reconcile = _ra.reconcile_head_sources(
+                str(_tip.get("sha") or ""), _live_sha,
+                current_sha=injected,
+                tip_source=str(_tip.get("source") or ""),
+                recheck=_recheck_sources)
+            anchor["head_reconcile"] = _reconcile["status"]
+            anchor["head_evidence"] = _reconcile["evidence"]
+            if _reconcile["status"] == _ra.HEAD_RECONCILE_TIP_UNRESOLVED:
+                log.warning(
+                    f"repogit delivery head reconcile tip unresolved issue={issue_num} "
+                    f"pr=#{pr_number} pulls_head={_live_sha[:12] or '-'} "
+                    f"(fallback to pulls head, not cross-checked)")
+            elif _reconcile["pass"]:
+                _authority_sha = (_reconcile["authoritative_sha"] or _live_sha).strip()
+                if _reconcile["status"] == _ra.HEAD_RECONCILE_PULLS_LAG:
+                    live_verified = False
+                    sha_source = "remote_branch_tip"
+                log.info(
+                    f"repogit delivery head reconcile issue={issue_num} "
+                    f"pr=#{pr_number} status={_reconcile['status']} "
+                    f"tip={_reconcile['evidence'].get('branch_tip_sha', '')[:12] or '-'} "
+                    f"pulls={_live_sha[:12] or '-'} "
+                    f"current={injected[:12] or '-'} rechecked={_reconcile['rechecked']}")
+            else:
+                _head_diverged = True
+        _eval = _ra.evaluate_anchor(injected, _authority_sha, api_reason)
         anchor.update({"live_sha": _eval["live_sha"], "drift": _eval["drift"],
                        "anchor_actual_sha": _eval["live_sha"],
                        "anchor_drift": _eval["drift"]})
         if _live_sha:
-            expected = _live_sha
-            live_verified = True
+            expected = _live_sha if _head_diverged else _authority_sha
+            if not _head_diverged:
+                live_verified = True
             _ref = _live_ref or _ref
             if _eval["drift"]:
                 _obs = _ra.drift_observation(
@@ -7392,7 +7458,7 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
                 _ra.record_anchor_observation(event_seq, _ra.OBS_KEY_ANCHOR_DRIFT, _obs)
                 log.warning(
                     f"repogit review anchor drift issue={issue_num} pr=#{pr_number} "
-                    f"enqueued_sha={injected[:12] or '-'} live_head={_live_sha[:12] or '-'} "
+                    f"enqueued_sha={injected[:12] or '-'} live_head={_authority_sha[:12] or '-'} "
                     f"-> refresh worktree/env anchor to live head")
         elif pr_query_failed:
             log.warning(
@@ -7415,6 +7481,9 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
         return WorkspaceBaselineError(
             issue_num, issue_dir, expected, _wt_head,
             None, None, reason=reason, anchor=_a)
+
+    if _head_diverged:
+        raise _anchor_failure(DELIVERY_REASON_HEAD_DIVERGED)
 
     if (not issue_dir
             or (not os.path.exists(os.path.join(issue_dir, ".git"))
@@ -7600,6 +7669,10 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
     _info["anchor_actual_sha"] = sha
     _info["anchor_drift"] = bool(anchor.get("anchor_drift"))
     _info["anchor_redispatch_count"] = int(anchor_attempt or 0)
+    if anchor.get("head_reconcile"):
+        _info["head_reconcile"] = anchor.get("head_reconcile")
+    if anchor.get("head_evidence"):
+        _info["head_evidence"] = dict(anchor.get("head_evidence") or {})
     _info["live_verified"] = live_verified
     if sha_source:
         _info["sha_source"] = sha_source
@@ -8913,6 +8986,8 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 _pr_head_mode = False
                 _pr_head_available = False
                 _pr_head_reason = _pr_head_reason or "pr_head_unreachable_after_lock"
+            if _pr_head_mode and _pr_head_ref:
+                branch = _issue_branch(issue_num, pr_number, _pr_head_ref)
             if _pr_head_available is not None and not _pr_head_mode:
                 _pr_head_unresolved_hint = (
                     f"PR #{pr_number} head 未能解析/拉取（{_pr_head_reason or 'unknown'}）；"
@@ -9223,10 +9298,24 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     if _pdirty == 0 and _pbranch == branch:
                         _preserve_diverged_branch(base, branch, issue_num, token=token)
                         _reset_pr_head_lock_released(base, issue_dir, branch, _pr_head_sha, token=token)
+
+                        _pr_align = _align_author_worktree_to_sha(
+                            issue_dir, _pr_head_sha, base=base, token=token,
+                            repo_key=repo_key, issue_num=issue_num,
+                            agent_type=agent_type, base_branch=base_branch,
+                            task_id=task_id)
+                        if not _pr_align.get("ok") and _pr_align.get("reason") not in (
+                                "already_aligned", "dirty_skip"):
+                            raise WorkspaceBaselineError(
+                                issue_num, issue_dir, _pr_head_sha,
+                                worktree_head_sha(issue_dir, token=token) or "",
+                                None, None,
+                                reason=f"delivery_align_{_pr_align.get('reason') or 'failed'}")
                         _cur_pr_head = worktree_head_sha(issue_dir, token=token)
                         log.warning(f"issue5241: worktree reset to pr head issue={issue_num} "
                                     f"pr=#{pr_number} path={issue_dir} "
-                                    f"head={_cur_pr_head[:12] or '-'}")
+                                    f"head={_cur_pr_head[:12] or '-'} "
+                                    f"reason={_pr_align.get('reason') or 'aligned'}")
                     else:
                         log.warning(f"issue5241: worktree head != pr head, dirty/unreadable, "
                                     f"skip reset issue={issue_num} pr=#{pr_number} "
@@ -9260,6 +9349,42 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     return None
                 if _guard.get("branch_delivered_hint"):
                     _branch_delivered_hint = _guard["branch_delivered_hint"]
+                _ref_err = _ensure_baseline_tracking_ref(
+                    issue_dir, base, base_branch, token=token)
+                if _ref_err:
+                    log.warning(f"issue5139: baseline tracking ref unavailable "
+                                f"issue={issue_num} agent={agent_type} "
+                                f"path={issue_dir}: {_ref_err[:200]}")
+                _reuse_sha, _reuse_err = _resolve_baseline_commit(
+                    base, base_branch, token=token, repo_key=repo_key)
+                if _reuse_sha:
+                    with _repo_lock_released(base):
+                        _co = _run_git(["-C", issue_dir, "checkout", "--detach",
+                                        _reuse_sha], token=token)
+                    _co_err = ((_co.stderr if _co is not None else "git exec failed")
+                               or "").strip()
+                else:
+                    _co = None
+                    _co_err = _reuse_err
+                if _co is None or _co.returncode != 0:
+                    log.warning(f"issue5139: reused inspector baseline checkout failed "
+                                f"issue={issue_num} agent={agent_type} path={issue_dir}: "
+                                f"{_co_err[:300]}")
+                    if not readonly_errno_reason(issue_dir, base):
+                        _record_worktree_failure(
+                            repo_key, WORKTREE_STAGE_BUILD_EXCEPTION,
+                            f"ensure_issue_worktree baseline checkout failed: {_co_err}",
+                            issue_num=issue_num, agent_type=agent_type)
+                        return None
+                    _branch_delivered_hint = (
+                        f"远端目标分支 {_delivery_branch} 不存在；工作区 gitdir 只读，"
+                        f"未能检出基线分支 {base_branch}，HEAD 保持原样，请勿视为已交付。")
+                    if isinstance(delivery_info, dict):
+                        delivery_info["branch_delivered"] = False
+                        delivery_info["branch_delivered_hint"] = _branch_delivered_hint
+                else:
+                    log.info(f"issue5139: reused inspector checked out baseline "
+                             f"issue={issue_num} agent={agent_type} baseline={base_branch}")
             _write_askpass(issue_dir, repo_key)
             _askpass_script = _configure_worktree_askpass(issue_dir, repo_key)
             if agent_type == "coding":
@@ -9522,6 +9647,7 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                         pr_head_available=_pr_head_available,
                                         pr_head_head_check=_pr_head_head_check,
                                         pr_head_hint=_pr_head_hint,
+                                        branch=branch,
                                         workspace_identity=_ws_identity,
                                         pr_number=pr_number)
                 _exclude_marker_in_git(issue_dir, token=token)
@@ -9557,14 +9683,61 @@ _REV_PARSE_TIMEOUT = 15
 _LS_REMOTE_TIMEOUT = 30
 
 
+_BUNDLE_BASE_REF_CANDIDATES = ("@{upstream}", "refs/remotes/origin/HEAD",
+                               "refs/remotes/origin/main", "refs/remotes/origin/master")
+
+
+def bundle_base_ref(wt_dir: str, token: str = "") -> str:
+    for ref in _BUNDLE_BASE_REF_CANDIDATES:
+        r = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
+                      f"{ref}^{{commit}}"], token=token)
+        if r is None or r.returncode != 0:
+            continue
+        if ref == "refs/remotes/origin/HEAD":
+            s = _run_git(["-C", wt_dir, "symbolic-ref", "--quiet",
+                          "refs/remotes/origin/HEAD"], token=token)
+            if s is not None and s.returncode == 0 and (s.stdout or "").strip():
+                pointed = (s.stdout or "").strip()
+                if pointed.startswith("refs/remotes/"):
+                    return pointed[len("refs/remotes/"):]
+        return ref
+    return ""
+
+
 def bundle_create(wt_dir: str, bundle_path: str, token: str = "") -> tuple:
-    r = _run_git(["-C", wt_dir, "bundle", "create", bundle_path, "HEAD"],
+    info = {"status": "created", "mode": "incremental", "bytes": 0,
+            "unpushed": 0, "base_ref": ""}
+    base = bundle_base_ref(wt_dir, token=token)
+    info["base_ref"] = base
+    rev_args = None
+    if base:
+        cnt = _run_git(["-C", wt_dir, "rev-list", "--count", f"{base}..HEAD"],
+                       token=token)
+        if cnt is not None and cnt.returncode == 0:
+            try:
+                n = int((cnt.stdout or "0").strip() or 0)
+            except ValueError:
+                n = -1
+            if n == 0:
+                info["status"] = "skipped"
+                return True, "", info
+            if n > 0:
+                info["unpushed"] = n
+                rev_args = [f"{base}..HEAD"]
+    if rev_args is None:
+        info["mode"] = "full-fallback"
+        rev_args = ["HEAD"]
+    r = _run_git(["-C", wt_dir, "bundle", "create", bundle_path] + rev_args,
                  token=token, timeout=_BUNDLE_CREATE_TIMEOUT)
     if r is None:
-        return False, "git exec failed"
+        return False, "git exec failed", info
     if r.returncode != 0:
-        return False, (r.stderr or "")[:300]
-    return True, ""
+        return False, (r.stderr or "")[:300], info
+    try:
+        info["bytes"] = os.path.getsize(bundle_path)
+    except Exception:
+        info["bytes"] = 0
+    return True, "", info
 
 
 def bundle_verify(wt_dir: str, bundle_path: str, token: str = "") -> bool:
@@ -9588,10 +9761,12 @@ def latest_archived_bundle(repo_key: str, issue_num, agent_type: str = "") -> st
             BUNDLE_NAME, load_reset_record, reset_archive_root)
         cands = []
         rec = load_reset_record(repo_key, issue_num, agent_type) if agent_type else None
-        if rec and rec.get("bundle_path"):
+        if rec is not None:
+            _binfo = rec.get("bundle") or {}
+            if str(_binfo.get("status") or "") == "skipped" or not rec.get("bundle_path"):
+                return ""
             p = rec["bundle_path"]
-            if os.path.isfile(p):
-                cands.append((os.path.getmtime(p), p))
+            return p if os.path.isfile(p) else ""
         if agent_type:
             root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
             if os.path.isdir(root):
@@ -10509,15 +10684,21 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
                 repo_key, agent_type, issue_num, task_id=task_id,
                 pr_number=pr_number, reason="task_terminal"):
             return False
+
         archive_label = _archive_workspace_label(issue_num, agent_type, task_id)
         dirty, _cur_branch, _cur_head = _worktree_state(issue_dir, token=token)
         branch = (_cur_branch or "").strip()
         if not branch or branch == "HEAD":
-            _marker_head_ref = str(
-                _read_workspace_marker(issue_dir).get("pr_head_ref") or "").strip()
-            if _marker_head_ref.startswith("refs/heads/"):
-                _marker_head_ref = _marker_head_ref[len("refs/heads/"):].strip()
-            branch = _marker_head_ref or _issue_branch(issue_num, pr_number)
+            _marker_branch = str(
+                _read_workspace_marker(issue_dir).get("branch") or "").strip()
+            if _marker_branch:
+                branch = _marker_branch
+            else:
+                _marker_head_ref = str(
+                    _read_workspace_marker(issue_dir).get("pr_head_ref") or "").strip()
+                if _marker_head_ref.startswith("refs/heads/"):
+                    _marker_head_ref = _marker_head_ref[len("refs/heads/"):].strip()
+                branch = _marker_head_ref or _issue_branch(issue_num, pr_number)
         if dirty > 0:
             if not _archive_workspace_patch(issue_dir, repo_key, task_id=archive_label,
                                             token=token, issue_num=issue_num,

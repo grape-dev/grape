@@ -3,6 +3,7 @@ import time
 from fastapi import APIRouter, Depends, Query
 from src.api.deps import require_no_session_token
 from src.kernel.time_utils import normalize_event_time
+from src.kernel.agent_roles import ROLES, role_to_legacy
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number, is_native_issue_ident
 from src.domains.runtime.pipeline.owner_display import resolve_human_owner
@@ -75,7 +76,7 @@ _rt_db = _DomainDbProxy()
 
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
 
-AGENT_ORDER = ["vod", "issue", "coding", "qa", "sre"]
+AGENT_ORDER = [role_to_legacy(r) for r in ROLES]
 AGENT_LABELS = ["VOD", "Issue", "Coding", "QA", "SRE"]
 
 

@@ -4,7 +4,7 @@ import hashlib
 import re
 from typing import Any
 
-from .config import MASK_TEXT_MAX_CHARS
+from .config import MASK_MAX_DEPTH, MASK_TEXT_MAX_CHARS
 
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _SPLIT = re.compile(r"[^a-z0-9]+")
@@ -22,6 +22,10 @@ TOKEN_QUALIFIERS = frozenset({
     "verify", "verification", "oauth", "personal", "device", "worker", "proxy",
     "admin", "jwt", "client",
 })
+KEY_QUALIFIERS = TOKEN_QUALIFIERS | frozenset({
+    "bot", "app", "client", "license", "encryption", "publish", "deploy",
+    "webhook", "master", "platform", "provider", "service", "signing",
+})
 CONTENT_TOKENS = frozenset({"content", "body", "text", "markdown", "prompt", "result",
                             "comment", "message", "msg", "props"})
 CONTENT_SUFFIXES = ("content", "body", "markdown", "prompt", "resulttext", "result_text")
@@ -33,7 +37,7 @@ IP_TOKENS = frozenset({"ip", "ipaddr", "ipaddress"})
 _EMAIL_RE = re.compile(r"^([^@\s])([^@\s]*)@([^@\s]+)$")
 _PHONE_RE = re.compile(r"^(\+?\d{2,3})?(\d{3,4})(\d{4})$")
 _REDACTED = "[REDACTED]"
-MAX_DEPTH = 3
+_REQUEST_REDACTED = "***"
 PBKDF2_ITERATIONS = 120_000
 _SUBJECT_CONTEXT = b"grape-audit:subject:v1:"
 
@@ -121,11 +125,10 @@ def mask_value(kind: str, value: Any, *, hmac_secret: bytes | None) -> Any:
     if kind == "phone":
         return mask_phone(value)
     if kind == "ip":
-        from .privacy import encrypt_field
-        return encrypt_field(value)
+        from .privacy import mask_ip
+        return mask_ip(value)
     if kind == "identifier":
-        from .privacy import encrypt_field
-        return encrypt_field(value)
+        return mask_identifier(value)
     return value
 
 
@@ -133,7 +136,7 @@ def mask_payload(value: Any, *, hmac_secret: bytes | None = None, _depth: int = 
                  redacted: set[str] | None = None) -> Any:
     if redacted is None:
         redacted = set()
-    if _depth > MAX_DEPTH:
+    if _depth > MASK_MAX_DEPTH:
         return _REDACTED
     if isinstance(value, dict):
         out: dict[str, Any] = {}
@@ -154,25 +157,71 @@ def mask_payload(value: Any, *, hmac_secret: bytes | None = None, _depth: int = 
     return value
 
 
-_SECRET_PAIR = re.compile(
-    r"(?i)(password|passwd|pwd|secret|token|credential|api[_-]?key|authorization)"
-    r"(\s*[=:]\s*)(\"?)([^\s\",}&]+)(\"?)")
-_EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_IPV4_IN_TEXT = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+def _request_kind(key: Any, value: Any, *, mask_identifiers: bool = False) -> str:
+    kind = _kind(key, value)
+    if kind in ("sensitive", "email", "phone", "ip", "content"):
+        return kind
+    if mask_identifiers and kind == "identifier":
+        return "identifier"
+    toks = _tokens(key)
+    if toks and toks[-1] in ("key", "keys") and any(t in KEY_QUALIFIERS for t in toks[:-1]):
+        return "sensitive"
+    if "".join(toks) in ("key", "keys"):
+        return "sensitive"
+    return ""
 
 
-def mask_text(value: Any, *, max_chars: int = MASK_TEXT_MAX_CHARS) -> str:
+def mask_request_payload(value: Any, *, _depth: int = 0,
+                         mask_identifiers: bool = False) -> Any:
+    if _depth > MASK_MAX_DEPTH:
+        return _REQUEST_REDACTED
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, sub in value.items():
+            kind = _request_kind(key, sub, mask_identifiers=mask_identifiers)
+            if kind == "content":
+                out[str(key)] = sub if isinstance(sub, dict) and "sha256_12" in sub \
+                    else content_digest(sub)
+            elif kind == "sensitive" or kind in ("email", "phone", "ip") \
+                    or (mask_identifiers and kind == "identifier"):
+                out[str(key)] = _REQUEST_REDACTED
+            else:
+                out[str(key)] = mask_request_payload(sub, _depth=_depth + 1,
+                                                     mask_identifiers=mask_identifiers)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [mask_request_payload(v, _depth=_depth + 1,
+                                     mask_identifiers=mask_identifiers) for v in value]
+    if isinstance(value, str):
+        return mask_request_text(value)
+    return value
+
+
+def _mask_text_impl(value: Any, *, max_chars: int, request: bool) -> str:
     text = str(value)
-    text = _SECRET_PAIR.sub(lambda m: m.group(1) + m.group(2) + m.group(3)
-                            + _REDACTED + m.group(5), text)
-    text = _EMAIL_IN_TEXT.sub(lambda m: mask_email(m.group(0)), text)
-    text = _IPV4_IN_TEXT.sub(_REDACTED, text)
+    text = _SECRET_PAIR.sub(
+        lambda m: m.group(1) + m.group(2) + m.group(3)
+        + (_REQUEST_REDACTED if request else _REDACTED) + m.group(5), text)
+    if request:
+        text = _EMAIL_IN_TEXT.sub(_REQUEST_REDACTED, text)
+        text = _IPV4_IN_TEXT.sub(_REQUEST_REDACTED, text)
+        text = _IPV6_IN_TEXT.sub(_REQUEST_REDACTED, text)
+        text = _PHONE_IN_TEXT.sub(_REQUEST_REDACTED, text)
+    else:
+        text = _EMAIL_IN_TEXT.sub(lambda m: mask_email(m.group(0)), text)
+        text = _IPV4_IN_TEXT.sub(_REDACTED, text)
+        text = _IPV6_IN_TEXT.sub(_REDACTED, text)
+        text = _PHONE_IN_TEXT.sub(lambda m: mask_phone(m.group(0)), text)
     if len(text) > max_chars:
         return text[:max_chars] + "...(truncated)"
     return text
 
 
-def mask_body(raw: Any, *, max_chars: int = MASK_TEXT_MAX_CHARS) -> Any:
+def mask_request_text(value: Any, *, max_chars: int = MASK_TEXT_MAX_CHARS) -> str:
+    return _mask_text_impl(value, max_chars=max_chars, request=True)
+
+
+def mask_request_body(raw: Any, *, max_chars: int = MASK_TEXT_MAX_CHARS) -> Any:
     if raw is None:
         return None
     if isinstance(raw, (bytes, bytearray)):
@@ -185,12 +234,45 @@ def mask_body(raw: Any, *, max_chars: int = MASK_TEXT_MAX_CHARS) -> Any:
     if stripped[:1] in "{[":
         try:
             import json
-            return mask_payload(json.loads(stripped))
+            return mask_request_payload(json.loads(stripped))
         except Exception:
             digest = content_digest(text)
             digest["unparsed"] = True
             return digest
-    return mask_text(text, max_chars=max_chars)
+    return mask_request_text(text, max_chars=max_chars)
+
+
+def mask_detail_payload(value: Any, *, hmac_secret: bytes | None = None) -> Any:
+    if not isinstance(value, dict):
+        return mask_payload(value, hmac_secret=hmac_secret)
+    out: dict[str, Any] = {}
+    for key, sub in value.items():
+        if key == "path_params":
+            out[str(key)] = mask_request_payload(sub, mask_identifiers=True)
+        elif key in ("query", "req", "resp"):
+            out[str(key)] = sub
+        else:
+            out.update(mask_payload({str(key): sub}, hmac_secret=hmac_secret))
+    return out
+
+
+_SECRET_PAIR = re.compile(
+    r"(?i)(password|passwd|pwd|secret|token|credential|api[_-]?key|authorization)"
+    r"(\s*[=:]\s*)(\"?)([^\s\",}&]+)(\"?)")
+_EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_IPV4_IN_TEXT = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_IPV6_IN_TEXT = re.compile(
+    r"(?<![0-9A-Fa-f:])(?:"
+    r"(?:[0-9A-Fa-f]{1,4}:){3,7}[0-9A-Fa-f]{0,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,7}:[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){0,6}"
+    r"|::(?:[0-9A-Fa-f]{1,4})(?::[0-9A-Fa-f]{1,4}){0,6}"
+    r")(?![0-9A-Fa-f:])"
+)
+_PHONE_IN_TEXT = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)")
+
+
+def mask_text(value: Any, *, max_chars: int = MASK_TEXT_MAX_CHARS) -> str:
+    return _mask_text_impl(value, max_chars=max_chars, request=False)
 
 
 def response_payload(rv: Any) -> Any:
@@ -198,9 +280,9 @@ def response_payload(rv: Any) -> Any:
         return None
     body = getattr(rv, "body", None)
     if isinstance(body, (bytes, bytearray)):
-        return mask_body(body)
+        return mask_request_body(body)
     if isinstance(rv, (dict, list)):
-        return mask_payload(rv)
+        return mask_request_payload(rv)
     if isinstance(rv, (str, int, float, bool)):
-        return mask_text(rv)
+        return mask_request_text(rv)
     return content_digest(rv)

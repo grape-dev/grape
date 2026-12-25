@@ -81,6 +81,14 @@ SEED_RULES: List[Dict[str, Any]] = [
                        "持续出现说明 provider 容量缺口或泄漏沙箱，需扩容排查",
     },
     {
+        "name": "sandbox_capacity_inconsistent", "kind": "metric", "level": "user",
+        "metric": "sandbox_capacity_inconsistent",
+        "comparator": "gt", "threshold": 0, "window_sec": SANDBOX_SETUP_WINDOW_SEC, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeSandboxCapacityInconsistent",
+        "description": "近 5 分钟 provider 声明 max_sandboxes 与实际池容量不一致（声明有余量却"
+                       "仍 no_more_resource），需核对 max_sandboxes 或扩容 CubeMaster 池",
+    },
+    {
         "name": "serial_pr_blocked", "kind": "metric", "level": "user",
         "metric": "serial_pr_blocked",
         "comparator": "gt", "threshold": 0, "window_sec": 1800, "for_sec": 1800,
@@ -609,6 +617,18 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                     m.get("sandbox_resource_requeued", 0.0) + float(_rq or 0))
         except Exception as _e:
             log.warning(f"obs sandbox resource metrics skipped: {_e}")
+        try:
+            _ci_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
+            for (repo_key, _provider, _n) in \
+                    _rt_alerts.alerts_sandbox_capacity_inconsistent(_ci_cutoff):
+                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
+                                              "_done": 0.0, "_bad": 0.0,
+                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m["sandbox_capacity_inconsistent"] = (
+                    m.get("sandbox_capacity_inconsistent", 0.0) + float(_n or 0))
+        except Exception as _e:
+            log.warning(f"obs sandbox capacity inconsistent metrics skipped: {_e}")
         for repo_key, status, n0, n1 in _rt_alerts.alerts_task_mutation(mut0_cutoff, mut1_cutoff):
             m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
                                           "_done": 0.0, "_bad": 0.0,
@@ -1738,7 +1758,8 @@ def _aggregate_text(g: Dict[str, Any]) -> str:
 
 
 async def send_test_notification(user: Dict[str, Any]) -> Dict[str, Any]:
-    uid = int(user.get("id") or 0)
+    from src.kernel.user_ids import norm_uid
+    uid = norm_uid(user.get("id") or 0)
     from src.domains.runtime.issues_center import _get_feishu_open_id_by_user_id, _resolve_user_chat_bot
     open_id = ""
     try:

@@ -161,6 +161,8 @@ def _side_process_openapi_paths(router, prefixes) -> tuple[dict, dict]:
     for r in getattr(router, "routes", []) or []:
         if not isinstance(r, APIRoute):
             continue
+        if not getattr(r, "include_in_schema", True):
+            continue
         sc = token_scope(r)
         for m in (getattr(r, "methods", None) or set()):
             if m.lower() in _METHODS:
@@ -631,7 +633,7 @@ def custom_openapi(app, check_baseline: bool = True):
     public_ops = {
         (_openapi_path(r.path), m.lower(), token_scope(r))
         for route in app.routes for r in _iter_routes(route)
-        if route_is_public(r)
+        if route_is_public(r) and getattr(r, "include_in_schema", True)
         for m in (getattr(r, "methods", None) or set())
         if m.lower() in _METHODS
     }

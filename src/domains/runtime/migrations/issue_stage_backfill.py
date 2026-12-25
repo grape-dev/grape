@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from src.kernel.agent_roles import ROLES, role_to_legacy
+
 TABLE = "issue"
 STAGE_COLUMN = "stage"
 
@@ -7,7 +9,7 @@ STAGE_COLUMN_DDL = "TEXT DEFAULT 'vod'"
 
 STAGE_FALLBACK = "vod"
 
-STAGE_WHITELIST = ("vod", "issue", "coding", "qa", "sre", "done")
+STAGE_WHITELIST = tuple(role_to_legacy(r) for r in ROLES) + ("done",)
 
 BATCH_SIZE = 500
 

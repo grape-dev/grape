@@ -156,6 +156,9 @@ EVENT_TYPES = frozenset({
     "webhook.rebuild",
     "webhook.stale_clear",
     "im_installation_change",
+    "notify_pref_update",
+    "notify_pref_repo_update",
+    "notify_pref_repo_delete",
     "org_repo_bind",
     "org_repo_bind_reclaim",
     "knowledge_entry_create",
@@ -529,6 +532,7 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
 
     matched_total = 0
     page: list = []
+    from src.kernel.audit.privacy import unprotect_row
     with db_lock:
         c = db.cursor()
         c.execute(sql, params)
@@ -545,10 +549,7 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
                 matched_total += 1
                 if matched_total <= offset or len(page) >= limit:
                     continue
-                rec = dict(zip(cols, row))
-                from src.kernel.audit.privacy import unprotect_row
-
-                rec = unprotect_row(rec)
+                rec = unprotect_row(dict(zip(cols, row)))
                 rec["detail"] = mask_detail(detail)
                 page.append(rec)
 

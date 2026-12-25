@@ -76,7 +76,7 @@
 | D21 | get_grape_account_by_id 等 SELECT 缺 last_login_at 列 | 已修复：3 个 SELECT 统一补列 + _row_to_account 适配 | 需求 21 |
 | D22 | 生产环境未校验 GRAPE_CREDENTIAL_KEYS，凭据加密密钥可能降级为开发默认值 | 已修复：_startup_security_check 增加密钥校验 | 需求 5/6/9 |
 | D23 | 固定验证码使用时无审计日志 | 已修复：verify_code 中使用固定验证码时记录 dev_verification_code_used 审计日志 | 需求 8/16 |
-| D24 | 审计日志无保留期限管理，表无限增长 | 已修复：cooldown.py 新增 _cleanup_audit_logs，每天清理 180 天前记录 | 需求 16 |
+| D24 | 审计日志无保留期限管理，表无限增长 | 已修复：cooldown.py 新增 _cleanup_audit_logs，默认清理 90 天前记录（可用 GRAPE_AUDIT_RETENTION_DAYS 覆盖；2026-12-24 运营口径取代旧 180 天口径） | 需求 16 |
 | D25 | 账号注销缺少管理员权限转移检查 | 已修复：delete_account 前检查 admin_accounts，管理员需先转移权限 | 需求 14 |
 | D26 | OAuth 回调地址按平台分路径（/api/auth/login/{provider}/callback），每个平台需要配不同的回调地址，新增平台需额外配置 | 已修复（D31）：统一回调地址 /api/auth/oauth/callback，所有平台共用，回调后从 state 恢复 provider 和业务上下文（登录/绑定） | 需求 4/5 |
 | D27 | meta 表残留旧 OAuth redirect_uri 配置 | 已修复：删除 meta 表 oauth_gitcode_redirect_uri 旧值，redirect_uri 由代码从 Host header 自动构造，不存 meta |
@@ -1502,7 +1502,7 @@ v1 设计文档建议"将 user_accounts 表改名为 user_accounts_deprecated"�
 - [x] D21 修复：get_grape_account_by_id 等 SELECT 补 last_login_at
 - [x] D22 修复：生产环境 GRAPE_CREDENTIAL_KEYS 启动门禁
 - [x] D23 修复：固定验证码使用时记录审计日志（需求 8/16）
-- [x] D24 修复：审计日志保留期限管理——cooldown.py 清理 180 天前记录（需求 16）
+- [x] D24 修复：审计日志保留期限管理——cooldown.py 默认清理 90 天前记录（可用 GRAPE_AUDIT_RETENTION_DAYS 覆盖；需求 16）
 - [x] D25 修复：账号注销管理员权限转移检查（需求 14）
 - [x] D26 修复：统一回调地址 /api/auth/oauth/callback，所有平台共用，从 state 恢复 provider 和业务上下文（需求 4/5，D31）
 - [x] D27 修复：meta 表删除旧 oauth_gitcode_redirect_uri，redirect_uri 由代码自动构造（需求 4/5）
@@ -1657,7 +1657,7 @@ v1 设计文档建议"将 user_accounts 表改名为 user_accounts_deprecated"�
 | SELECT 字段完整性 | 未考虑 | D21：3 个 SELECT 补 last_login_at（已修复） |
 | 凭据密钥门禁 | 未考虑 | D22：生产环境校验 GRAPE_CREDENTIAL_KEYS（已修复） |
 | 固定验证码审计 | 未考虑 | D23：verify_code 使用固定验证码时记录审计日志（已修复） |
-| 审计日志保留期限 | 未考虑 | D24：cooldown.py 清理 180 天前 audit_logs（已修复） |
+| 审计日志保留期限 | 未考虑 | D24：cooldown.py 默认清理 90 天前 audit_logs（可用 GRAPE_AUDIT_RETENTION_DAYS 覆盖，已修复） |
 | 注销管理员检查 | 未考虑 | D25：delete_account 检查 admin_accounts，管理员需先转移权限（已修复） |
 | OAuth 配置职责分离 | OAuth 配置混入 global-bot-token.json，与 Bot 配置耦合 | D29：OAuth 配置分离到独立 configs/oauth-providers.json + migrate 统一入口 + admin 配置分流（已修复，详见 oauth-provider-plugin-design.md v5） |
 | OAuth token 读取走老表 | 业务代码 get_user_token 只查 user_accounts 老表，登录走 grape_accounts 新表，两表 username 不一致导致 token 读不到 | D30：deps.py 新增 _get_oauth_token_from_identity 从 external_identities 读 token，优先新表 fallback 老表（已修复） |
@@ -1946,9 +1946,9 @@ issues_center.py:1128 和 handler_async.py:1109 import 的是 user/db.py 版本�
 
 **确认：** 设计正确。两个请求同时验证同一验证码时，都查到 used=0，都通过 hmac 比较，但 _mark_used 的原子 UPDATE 只有一个成功，另一个返回 False 被拒绝。无需修改。
 
-#### 10.1.5 audit_logs 哈希链与 180 天清理的兼容性
+#### 10.1.5 audit_logs 哈希链与 90 天清理的兼容性
 
-**现状：** D24 修复中 cooldown.py 清理 180 天前 audit_logs 记录。审计日志使用哈希链（每条记录 prev_hash 指向前一条 curr_hash）。
+**现状：** D24 修复中 cooldown.py 默认清理 90 天前 audit_logs 记录（可用 GRAPE_AUDIT_RETENTION_DAYS 覆盖）。审计日志使用哈希链（每条记录 prev_hash 指向前一条 curr_hash）。
 
 **确认：** 删除旧日志不影响新日志的链式完整性。新日志的 prev_hash 指向删除前最后一条的 curr_hash，删除后该 curr_hash 仍在 prev_hash 字段中保留——链式验证时遇到 prev_hash 指向不存在的记录即视为链起点（与空表首条记录行为一致）。无需修改。
 
@@ -2087,7 +2087,7 @@ Grape 账号体系涉及 5 个进程内状态，在多实例部署下存在不�
    - 如果 UNIQUE 冲突（IntegrityError），重新获取 seq + prev_hash，重试
 
 **为什么不直接用 DB AUTOINCREMENT 替代 seq：**
-seq 是业务序号，用于哈希链排序和 180 天清理后保持连续。id 是物理自增主键，D24 清理 180 天前记录后 id 会断续。seq UNIQUE + 重试方案在无冲突时零开销，冲突时才重试。
+seq 是业务序号，用于哈希链排序和默认 90 天清理后保持连续。id 是物理自增主键，D24 清理过期记录后 id 会断续。seq UNIQUE + 重试方案在无冲突时零开销，冲突时才重试。
 
 **为什么不加 distributed_lock：**
 审计日志是高频操作（每次登录/注册/改密码都写），加分布式锁会显著增加延迟。SELECT-then-INSERT 重试方案在无冲突时零开销。
@@ -3744,4 +3744,3 @@ if not user_has_password and identity_count <= 1:
 | src/api/static/js/app.js | _renderOnboardingShell + renderOAuthButtons 加 _brandOverride；app.js v158 |
 | src/api/static/css/app.css | .ob-bind-icon 深色提亮 + .platform-icon 深色 brightness；app.css v80 |
 | src/api/static/index.html | 登录页 OAuth 按钮 inline --brand 色值更新；重置密码提示 IIFE 重写（i18n 时序+Toast+URL 清理）|
-

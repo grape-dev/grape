@@ -12,6 +12,7 @@ from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 from pydantic import BaseModel
 
 from src.kernel.domain_db import cursor as _domain_cursor
+from src.kernel.user_ids import norm_uid
 from src.kernel.org_scope import engine_visible_for_org
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.api.auth_caps import bound_repo_key, is_repo_session, is_worker_or_api_key
@@ -1202,7 +1203,7 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
             try:
                 _st = _scene_engine_status_cached(
                     str(s["id"]), _nodes, repo_key=repo_key,
-                    user_id=int(user.get("id", 0) or 0),
+                    user_id=norm_uid(user.get("id") or 0),
                     viewer_name=(user or {}).get("username") or "")
                 _health = {
                     "all_offline": bool(_st.get("all_offline")),
@@ -2827,7 +2828,7 @@ def repair_scene_skill_scope(repo: str = "",
             nodes, violations, mode, repo_display, user)
         if actions and not dry_run:
             update_custom_scene(scene_id, repo_key, nodes=repaired_nodes,
-                                user_id=int(user.get("id") or 0))
+                                user_id=norm_uid(user.get("id") or 0))
         total_actions += len(actions)
         scenes.append({"scene_id": scene_id, "scene_name": scene_name,
                        "actions": actions})

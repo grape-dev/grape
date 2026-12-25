@@ -64,7 +64,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert data.get("skipped") not in ("downstream_running", "duplicate_key"), data
         assert data["seq"] > 0
 
-    def test_duplicate_key_within_window_is_dropped(self):
+    def test_completed_within_window_dispatches_new_event(self):
         client = self._setup()
         first = client.post("/api/a2a", json=self._body(agent="coding"))
         first_seq = first.json()["seq"]
@@ -72,15 +72,12 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         from src.domains.runtime.event_store import update_event_complete
         update_event_complete(first_seq, "completed", result="空跑完成")
 
-        dup = client.post("/api/a2a", json=self._body(agent="coding"))
-        assert dup.status_code == 200, dup.text
-        data = dup.json()
-        assert data["dedup_kind"] == "duplicate_key", data
-        assert data["already_dispatched"] is True, data
-        assert data["handoff_result"] == "ok", data
-        assert data["existing_seq"] == first_seq
-        assert len(self._events_for("coding")) == 1, "时间窗内重复派发不应创建新事件"
-        assert any(r[0] == f"duplicate_key:{first_seq}" for r in self._skips_for())
+        nxt = client.post("/api/a2a", json=self._body(agent="coding"))
+        assert nxt.status_code == 200, nxt.text
+        data = nxt.json()
+        assert data["seq"] > 0 and data["seq"] != first_seq, data
+        assert not data.get("idempotent"), data
+        assert len(self._events_for("coding")) == 2
 
     def test_force_bypasses_dispatch_guard(self):
         client = self._setup()
@@ -150,8 +147,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
 
     def test_active_different_context_is_intercepted(self):
         client = self._setup()
-        first = client.post("/api/a2a", json=self._body(agent="coding")).json()
-        first_seq = first["seq"]
+        first_seq = self._seed_event(agent="coding", status="running")
         assert first_seq > 0
 
         second = client.post(
@@ -251,8 +247,8 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert first_seq > 0
         self._complete(first_seq)
 
-        dup = client.post("/api/a2a", json=self._body(agent="coding")).json()
-        assert dup["dedup_kind"] == "duplicate_key", dup
+        nxt = client.post("/api/a2a", json=self._body(agent="coding")).json()
+        assert nxt["seq"] > 0 and nxt["seq"] != first_seq, nxt
 
         forced = client.post("/api/a2a", json=self._body(agent="coding", force=True))
         assert forced.status_code == 200, forced.text
@@ -266,8 +262,8 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert first_seq > 0
         self._complete(first_seq)
 
-        dup = client.post("/api/a2a", json=self._body(agent="coding")).json()
-        assert dup["dedup_kind"] == "duplicate_key", dup
+        nxt = client.post("/api/a2a", json=self._body(agent="coding")).json()
+        assert nxt["seq"] > 0 and nxt["seq"] != first_seq, nxt
 
         body = self._body(agent="coding")
         body.pop("force", None)
@@ -278,7 +274,7 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert data.get("skipped") not in ("duplicate_key", "active_dispatch"), data
         assert data["seq"] > 0 and data["seq"] != first_seq
 
-    def test_changing_idempotency_key_still_duplicate(self):
+    def test_changing_idempotency_key_after_completed_dispatches_new_event(self):
         client = self._setup()
         first = self._body(agent="coding")
         first["idempotency_key"] = "task-42:coding"
@@ -291,10 +287,8 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         resp = client.post("/api/a2a", json=second)
         assert resp.status_code == 200, resp.text
         data = resp.json()
-        assert data["dedup_kind"] == "duplicate_key", data
-        assert data["already_dispatched"] is True, data
-        assert data["seq"] == first_seq
-        assert len(self._events_for("coding")) == 1
+        assert data["seq"] > 0 and data["seq"] != first_seq, data
+        assert len(self._events_for("coding")) == 2
 
     def test_guard_message_documents_force_position(self):
         import json as _json
@@ -310,11 +304,15 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
             assert "idempotency_key" in msg and "issue+scene+agent" in msg, (kind, msg)
 
     def test_duplicate_key_message_contains_recovery_hint(self):
-        client = self._setup()
-        first_seq = client.post("/api/a2a", json=self._body(agent="coding")).json()["seq"]
-        self._complete(first_seq)
-        data = client.post("/api/a2a", json=self._body(agent="coding")).json()
-        assert data["dedup_kind"] == "duplicate_key", data
+        import json as _json
+        from unittest.mock import patch
+        from src.domains.runtime.routes.webhook import _a2a_guard_skip_response
+        with patch("src.api.a2a_dispatch_guard.record_skip"), \
+                patch("src.api.a2a_dispatch_guard.detect_dispatch_storm"):
+            resp = _a2a_guard_skip_response(
+                "gitcode:owner/repo", "5", "coding", "default",
+                "duplicate_key", {"seq": 7, "status": "running"})
+        data = _json.loads(bytes(resp.body).decode())
         msg = data["message"]
         assert "force=true to dispatch immediately" in msg
         assert "payload.force=true" in msg

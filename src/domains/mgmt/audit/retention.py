@@ -11,8 +11,8 @@ from src.kernel.audit.config import (
 )
 
 RETENTION_ENV = "GRAPE_AUDIT_RETENTION_DAYS"
-RETENTION_RATIONALE = "requirement: 等保 2.0 最低 6 个月保留要求"
-DEFAULT_RETENTION_DAYS = 180
+RETENTION_RATIONALE = "requirement: 2026-12-24 产品运营口径，审计日志默认保留 90 天，可用 GRAPE_AUDIT_RETENTION_DAYS 覆盖"
+DEFAULT_RETENTION_DAYS = 90
 
 
 def retention_days(default: int = DEFAULT_RETENTION_DAYS) -> int:

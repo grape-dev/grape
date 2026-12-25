@@ -8,7 +8,7 @@ from .config import QUERY_VALUE_MAX_CHARS, QUERY_VALUES_MAX_ITEMS
 
 from . import contexts
 from .kinds import classify
-from .mask import mask_body, mask_payload
+from .mask import mask_request_body, mask_request_payload
 from .model import Actor, AuditEvent, Target, result_from_status
 
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -106,7 +106,7 @@ def query_values(scope: dict, *, max_items: int = QUERY_VALUES_MAX_ITEMS,
             out[key] = prev + [value] if isinstance(prev, list) else [prev, value]
         else:
             out[key] = value
-    return mask_payload(out) if out else {}
+    return mask_request_payload(out) if out else {}
 
 
 def domain_of_module(module: str) -> str:
@@ -190,23 +190,23 @@ def build_event(scope: dict, *, method: str, path: str, status: int, error: bool
     if query:
         payload["query"] = query
     if params:
-        payload["path_params"] = mask_payload(params)
+        payload["path_params"] = mask_request_payload(dict(params), mask_identifiers=True)
     if detail:
         payload.update(detail)
     captured = scope.get("_audit_capture") or {}
     if captured:
-        req = mask_body(captured.get("req"))
+        req = mask_request_body(captured.get("req"))
         if req is not None:
             payload["req"] = req
             if captured.get("req_truncated"):
                 payload["req_truncated"] = True
-        resp = mask_body(captured.get("resp"))
+        resp = mask_request_body(captured.get("resp"))
         if resp is not None:
             payload["resp"] = resp
             if captured.get("resp_truncated"):
                 payload["resp_truncated"] = True
     if not actor or not (actor.id or actor.type):
-        actor = Actor(id="", type="anonymous")
+        actor = Actor(id="", type="system")
     return AuditEvent(
         event_type=event_type or "http_write",
         actor=actor or Actor(),

@@ -175,10 +175,11 @@ def _cleanup_audit_logs():
                          f"cutoff={result['cutoff']}")
             return
         except Exception as e:
-            log.warning(f"Cooldown: audit retention unavailable, fallback 180d: {e}")
+            log.warning(f"Cooldown: audit retention unavailable, fallback to direct cleanup: {e}")
 
-    import time
-    cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 15552000))
+    from src.domains.mgmt.audit.retention import cutoff_local, retention_days
+    days = retention_days()
+    cutoff = cutoff_local(days)
     try:
         with db_lock:
             c = db.cursor()
@@ -189,7 +190,7 @@ def _cleanup_audit_logs():
             db.commit()
             deleted = c.rowcount
         if deleted:
-            log.info(f"Cooldown: cleaned {deleted} expired audit_logs records (>180 days)")
+            log.info(f"Cooldown: cleaned {deleted} expired audit_logs records (>{days} days)")
     except Exception as e:
         log.warning(f"Cooldown: cleanup audit_logs failed: {e}")
 

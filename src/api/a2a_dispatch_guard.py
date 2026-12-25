@@ -19,7 +19,7 @@ CODING_NODE_INFLIGHT_REASON = "coding_node_inflight_mutex"
 _CODING_AGENT = "coding"
 
 _ACTIVE_STATUS = ("running", "dispatched")
-_WINDOW_DEDUP_STATUS = ("completed",)
+_WINDOW_DEDUP_STATUS = ()
 
 
 def _parse_ts(value):
@@ -506,9 +506,13 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
             _guard_claimed = True
         _fp_kind, _fp_info = "claimed", 0
         if fingerprint and not _supersede_seqs:
-            from src.api.a2a_dispatch_idempotency import claim_dispatch_fingerprint
+            from src.api.a2a_dispatch_idempotency import (
+                A2A_ACTIVE_FINGERPRINT_STATUSES,
+                claim_dispatch_fingerprint,
+            )
             _fp_kind, _fp_info = claim_dispatch_fingerprint(
-                repo_key, issue_number, target_agent, fingerprint)
+                repo_key, issue_number, target_agent, fingerprint,
+                hit_statuses=A2A_ACTIVE_FINGERPRINT_STATUSES)
             if _fp_kind == "duplicate":
                 if _guard_claimed:
                     from src.domains.runtime.event_store import release_event_guard

@@ -101,6 +101,26 @@ class TestRegexPatterns(unittest.TestCase):
         types = [m["type"] for m in result.matches]
         self.assertIn("huawei_ak", types)
 
+    def test_vendor_tokens_and_grape_ticket(self):
+        from src.domains.runtime.agents.sandbox.redact import RedactEngine
+        body = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4"
+        fixtures = {
+            "github_pat": "ghp_" + body,
+            "github_fine_pat": "github_" + "pat_" + body,
+            "slack_token": "xoxb-" + body,
+            "google_api_key": "AIza" + body,
+            "grape_ticket": "sk-" + "grape-" + body,
+        }
+        engine = RedactEngine()
+        for want, val in fixtures.items():
+            r = engine.redact("leak: " + val)
+            self.assertNotIn(val, r.text)
+            self.assertIn(want, [m["type"] for m in r.matches], want)
+        for legacy in ("rbt_" + body, "tkh1.abc.def.ghi"):
+            r = engine.redact("ticket=" + legacy)
+            self.assertNotIn(legacy, r.text)
+            self.assertIn("grape_ticket", [m["type"] for m in r.matches])
+
     def test_private_key(self):
         from src.domains.runtime.agents.sandbox.redact import RedactEngine
         engine = RedactEngine()

@@ -1,5 +1,7 @@
 import re
 
+from src.kernel.agent_roles import ROLES, role_to_legacy
+
 _RESERVED_ENV_NAMES = {
     "PATH", "HOME", "USER", "USERNAME", "SHELL", "LANG", "LANGUAGE",
     "LC_ALL", "LC_CTYPE", "PWD", "OLDPWD", "HOSTNAME", "HOST", "TERM",
@@ -42,7 +44,7 @@ _UPPER_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
 _BIND_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
-_SCOPE_AGENTS = ("all", "vod", "issue", "coding", "qa", "sre")
+_SCOPE_AGENTS = ("all",) + tuple(role_to_legacy(r) for r in ROLES)
 _SCOPE_SET = set(_SCOPE_AGENTS)
 
 _DECLARATION_KINDS = ("deploy", "org", "model", "runtime")

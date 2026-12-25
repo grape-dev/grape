@@ -116,6 +116,9 @@ def test_flush_embedded_calls_public_record(monkeypatch):
 def test_flush_external_posts_to_control_plane(monkeypatch):
     monkeypatch.setattr(llm_proxy, "_dataplane_is_external", lambda: True)
     monkeypatch.setenv("GRAPE_LLM_BROKER_CONTROL_URL", "http://ctrl-test")
+    monkeypatch.setenv("GRAPE_BROKER_NODE_ID", "node-1")
+    monkeypatch.setenv("GRAPE_BROKER_NODE_SECRET", "node-secret-xyz")
+    monkeypatch.setenv("GRAPE_BROKER_NODE_FINGERPRINT", "fp" * 32)
     sent = {}
 
     class _Resp:
@@ -129,11 +132,11 @@ def test_flush_external_posts_to_control_plane(monkeypatch):
 
     import httpx as _hx
     monkeypatch.setattr(_hx, "post", fake_post)
-    from src.domains.runtime.routes import llm_broker_control
-    monkeypatch.setattr(llm_broker_control, "issue_ctrl_ticket", lambda task_id: "ctr1.1.x")
     assert llm_proxy._meter_deliver("t_m4", [{"seq": 1}]) == 1
     assert sent["url"].endswith("/api/runtime/llm-broker/usage")
-    assert sent["headers"]["Authorization"] == "Bearer ctr1.1.x"
+    assert sent["headers"]["Authorization"] == "Bearer node-secret-xyz"
+    assert sent["headers"]["X-Broker-Node-Id"] == "node-1"
+    assert sent["headers"]["X-Broker-Node-Fp"] == "fp" * 32
     assert sent["json"]["task_id"] == "t_m4"
 
 
@@ -150,39 +153,31 @@ async def test_ctrl_usage_endpoint_auth_and_write(monkeypatch):
     from src.domains.runtime.routes import llm_broker_control as ctl
     import src.domains.insight.public as insight_pub
 
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "meter-secret")
     app = FastAPI()
     app.include_router(ctl.control_router)
+    nh = {"X-Broker-Node-Id": "node-1", "Authorization": "Bearer node-secret-xyz"}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
         r = await c.post("/api/runtime/llm-broker/usage", json={"task_id": "t", "events": []})
-        assert r.status_code == 401, "无票拒"
+        assert r.status_code == 401, "无节点凭据拒"
 
         got = {}
         monkeypatch.setattr(insight_pub, "record_broker_usage",
                             lambda task, events: got.update(task=task, n=len(events)) or 2)
-        ticket = ctl.issue_ctrl_ticket("t_m6")
+        import src.domains.runtime.llm_broker_nodes as _nodes
+        monkeypatch.setattr(_nodes, "require_node_auth", lambda nid, sec, fp="": (True, ""))
+
         r = await c.post("/api/runtime/llm-broker/usage",
-                         headers={"Authorization": f"Bearer {ticket}"},
+                         headers=nh,
                          json={"task_id": "t_m6", "events": [{"seq": 1}, {"seq": 2}]})
         assert r.status_code == 200
         assert r.json() == {"ok": True, "written": 2}
         assert got == {"task": "t_m6", "n": 2}, "控制面经 public 跨域落账"
 
         r = await c.post("/api/runtime/llm-broker/usage",
-                         headers={"Authorization": f"Bearer {ticket}"},
-                         json={"task_id": "t_m6", "events": [{"seq": 3}]})
-        assert r.status_code == 401 and "used" in r.json()["detail"], "同票二次必须拒"
-
-        r = await c.post("/api/runtime/llm-broker/usage",
-                         headers={"Authorization": f"Bearer {ctl.issue_ctrl_ticket('t_m6')}"},
+                         headers=nh,
                          json={"events": []})
         assert r.status_code == 422, "缺 task_id 拒"
-
-        r = await c.post("/api/runtime/llm-broker/usage",
-                         headers={"Authorization": f"Bearer {ctl.issue_ctrl_ticket('t_a')}"},
-                         json={"task_id": "t_b", "events": [{"seq": 1}]})
-        assert r.status_code == 403, "对象不符拒"
 
 
 

@@ -59,7 +59,7 @@ class TestReverseDispatchAndWindow:
     def test_window_and_payload_exclusion(self):
         from src.api.a2a_dispatch_guard import find_window_duplicate
         recent = _seed("coding", status="completed", offset=60)
-        assert find_window_duplicate(REPO, NUM, "coding", SCENE).get("seq") == recent
+        assert find_window_duplicate(REPO, NUM, "coding", SCENE) == {}
         assert find_window_duplicate(REPO, NUM, "coding", SCENE, exclude_seq=recent) == {}
         _seed("coding", status="completed", offset=7200)
 

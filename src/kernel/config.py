@@ -3,6 +3,7 @@ import ssl
 
 from src.kernel.ports import accounts as _accounts
 from src.kernel.ports import tokens as _tokens
+from src.kernel.agent_roles import NON_ROLE_AGENTS, ROLES, role_to_legacy
 
 _ssl_ctx = ssl.create_default_context()
 _ssl_ctx.check_hostname = False
@@ -705,7 +706,7 @@ def is_user_allowed(provider: str, login: str) -> bool:
 
 
 
-_OFFICIAL_AGENT_TYPES = ("vod", "issue", "coding", "qa", "sre", "chat", "auto", "org")
+_OFFICIAL_AGENT_TYPES = tuple(role_to_legacy(r) for r in ROLES) + NON_ROLE_AGENTS
 
 
 def resolve_official_skill_path(skill_name: str) -> str:

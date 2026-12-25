@@ -90,8 +90,7 @@ def test_coding_pr_branch_tracks_pr_head_ref(src_repo, monkeypatch):
     wt = repogit.ensure_issue_worktree(RK, "coding", ISSUE, pr_number=PR)
 
     branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
-    assert branch == "feat/issue-5241", \
-        "Issue #6873：PR 优化工位分支名必须等于 PR head ref"
+    assert branch == "feat/issue-5241"
     assert _upstream(wt) == "origin/feat/issue-5241", \
         "tracking 必须指向 PR head，而不是 origin/main"
     assert _git(["merge-base", "--is-ancestor", pr_sha, "HEAD"], wt).returncode == 0

@@ -23,6 +23,8 @@ RETRYABLE_REASONS = (REASON_NO_MORE_RESOURCE, REASON_QUOTA_EXCEEDED,
 
 STATS_CODE = "SANDBOX_SETUP_STATS"
 EXHAUSTED_CODE = "SANDBOX_SETUP_RETRY_EXHAUSTED"
+QUEUE_STATE_CODE = "SANDBOX_QUEUE_STATE"
+INCONSISTENT_CODE = "SANDBOX_CAPACITY_INCONSISTENT"
 
 METRIC_LOG_TAG = "[SANDBOX_SETUP_METRIC]"
 ALERT_LOG_TAG = "[SANDBOX_SETUP_ALERT]"
@@ -220,6 +222,87 @@ def retries_used(task: Optional[dict]) -> int:
         return int((entry or {}).get("retry_count") or 0)
     except Exception:
         return 0
+
+
+def capacity_wait_reason(task: Optional[dict], now: Optional[datetime] = None) -> str:
+    entries = parse_task_errors((task or {}).get("errors"))
+    _now = now or datetime.now(timezone.utc)
+    now_iso = _now.isoformat()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        code = entry.get("error_code")
+        if code == STATS_CODE:
+            reason = str(entry.get("reason") or "")
+            if reason not in RETRYABLE_REASONS or not entry.get("retry_pending"):
+                continue
+            until = str(entry.get("retry_pending_until") or "")
+            if until and until <= now_iso:
+                continue
+            return reason
+        if code == QUEUE_STATE_CODE:
+            try:
+                streak = int(entry.get("throttle_streak") or 0)
+            except (TypeError, ValueError):
+                streak = 0
+            if streak > 0:
+                return str(entry.get("reason") or "")
+    return ""
+
+
+def note_capacity_inconsistency(task_id: str, *, provider: str, active: Any,
+                                max_sandboxes: Any, error: str = "") -> bool:
+    try:
+        _active = int(active or 0)
+        _max = int(max_sandboxes or 0)
+    except (TypeError, ValueError):
+        return False
+    if _max <= 0 or _active >= _max:
+        return False
+    from src.kernel import sandbox_status_metrics as _metrics
+    try:
+        _metrics.record_capacity_inconsistent(provider=provider)
+    except Exception:
+        log.warning(f"{ALERT_LOG_TAG} failed to record capacity inconsistency "
+                    f"for provider {provider or '-'}", exc_info=True)
+    log.warning(f"{ALERT_LOG_TAG} provider {provider or '-'} declared max_sandboxes={_max} "
+                f"but only active={_active} and pool still returned no_more_resource "
+                f"(task {task_id}) — declared capacity exceeds real pool capacity; "
+                f"verify max_sandboxes or expand the pool")
+    if not task_id:
+        return True
+    from src.kernel.session_manager import db, db_lock
+
+    now = _now_iso()
+    try:
+        with db_lock:
+            c = db.cursor()
+            row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            entries = parse_task_errors(row[0] if row else None)
+            prior: Dict[str, Any] = {}
+            kept: List[Any] = []
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("error_code") == INCONSISTENT_CODE:
+                    prior = entry
+                else:
+                    kept.append(entry)
+            kept.append({
+                "error_code": INCONSISTENT_CODE,
+                "provider": provider or "",
+                "active_count": _active,
+                "max_sandboxes": _max,
+                "inconsistent_count": int(prior.get("inconsistent_count") or 0) + 1,
+                "first_seen_at": prior.get("first_seen_at") or now,
+                "last_seen_at": now,
+                "last_error": str(error or "")[:300],
+            })
+            c.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
+                      (json.dumps(kept[-5:], ensure_ascii=False), task_id))
+            db.commit()
+    except Exception as e:
+        log.warning(f"sandbox_setup_retry: record capacity inconsistency failed "
+                    f"for {task_id}: {e}")
+    return True
 
 
 def record_setup_failure(task_id: str, *, reason: str, provider: str, error: str = "",
@@ -453,7 +536,8 @@ def _requeue_for_retry(task_id: str, reason: str, attempt: int,
                             "UPDATE events SET status='pending', result=? "
                             "WHERE seq=? AND status IN ('running','pending')",
                             (f"云沙箱建箱容量不足（{reason}），正在自动重试"
-                             f"（第 {attempt}/{max_retries()} 次）", event_seq))
+                             f"（第 {attempt}/{max_retries()} 次）[queue_reason={reason}]",
+                             event_seq))
                     except Exception as e:
                         log.warning(f"sandbox_setup_retry: sync event pending failed {task_id}: {e}")
             db.commit()
@@ -573,6 +657,17 @@ def handle_task_failure(task_id: str, task: Optional[dict], error: Any,
         return _handle_provider_template_failure(task_id, task, error)
 
     retryable = reason in RETRYABLE_REASONS
+    if retryable and reason == REASON_NO_MORE_RESOURCE and _provider:
+        try:
+            from src.domains.runtime.engine import sandbox_capacity as _cap
+            note_capacity_inconsistency(
+                task_id, provider=_provider,
+                active=_cap.provider_active_count(_provider),
+                max_sandboxes=_cap.provider_max_sandboxes(_provider),
+                error=str(error))
+        except Exception as _ce:
+            log.warning(f"sandbox_setup_retry: capacity consistency check failed "
+                        f"for {task_id}: {_ce}")
     if not retryable:
         stats = record_setup_failure(task_id, reason=reason, provider=_provider,
                                      error=str(error), retryable=False)

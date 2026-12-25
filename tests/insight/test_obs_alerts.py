@@ -150,7 +150,7 @@ def test_seed_rules_idempotent_and_levels():
                           "gsb_write_ambiguous_brownout",
                           "db_lock_5xx_joint"}
     assert len(al.list_rules()) == 29, \
-        "种子规则应为 29 条"
+        "种子规则应为 29 条（#6274 serial_pr_blocked + #6742 写歧义两条 + #4471 task_waiting_claim + #6924 sandbox_capacity_inconsistent）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
@@ -161,7 +161,8 @@ def test_seed_rules_idempotent_and_levels():
                           "sandbox_resource_requeued",
                           "sandbox_setup_queued_long",
                           "serial_pr_blocked",
-                          "task_waiting_claim"}
+                          "task_waiting_claim",
+                          "sandbox_capacity_inconsistent"}
     for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
                  "http_error_rate_5xx_critical", "all_runtimes_offline",
                  "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"):

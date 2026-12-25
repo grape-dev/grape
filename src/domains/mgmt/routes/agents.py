@@ -12,6 +12,7 @@ from src.domains.mgmt.user import db as user_db
 
 from src.api.deps import get_current_user_or_api_key, get_bot_token, require_no_session_token
 
+from src.kernel.agent_roles import ROLES, role_to_legacy
 from src.kernel.config import log
 from src.kernel.db_registry import DomainUnavailable
 
@@ -23,7 +24,7 @@ from src.kernel.subgroup_routing import add_subgroup_routes
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 
 
-AGENT_TYPES = ["vod", "issue", "coding", "qa", "sre"]
+AGENT_TYPES = [role_to_legacy(r) for r in ROLES]
 
 EVENT_STATUSES = ("pending", "completed", "running", "failed", "cancelled")
 

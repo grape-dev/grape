@@ -245,15 +245,15 @@ class TestQAReviewRoundIdempotency(A2AGuardTestBase):
 
 class TestWindowRoundAwareness(A2AGuardTestBase):
 
-    def test_window_duplicate_is_round_aware(self):
+    def test_window_duplicate_releases_completed(self):
         from src.api.a2a_dispatch_guard import find_window_duplicate
 
         self._clean()
         self._seed()
         seq_r5 = _append_qa_event("r5", key=KEY_R5, extra_payload={"round": 5})
-        hit = find_window_duplicate(
-            REPO_KEY, "5", "qa", "", idempotency_key=KEY_R5)
-        assert hit.get("seq") == seq_r5, hit
+        assert seq_r5 > 0
+        assert find_window_duplicate(
+            REPO_KEY, "5", "qa", "", idempotency_key=KEY_R5) == {}
         assert find_window_duplicate(
             REPO_KEY, "5", "qa", "", idempotency_key=KEY_R6) == {}
 

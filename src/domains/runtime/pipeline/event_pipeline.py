@@ -8286,6 +8286,48 @@ def _reconcile_scene_plugin_declarations(seq, scene_id, agent_type, repo_key,
         log.warning(f"Pipeline: scene plugin reconcile failed (allow) seq={seq}: {_rec_e}")
     return out
 
+def _qa_review_pipeline_dedupe(repo_key: str, seq: int, evt: dict,
+                               env_extra: dict) -> dict:
+    if str(evt.get("type") or evt.get("event_type") or "") != "pull_request_updated":
+        return {}
+    payload = evt.get("payload")
+    if not isinstance(payload, dict):
+        return {}
+    from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        event_round, pr_review_meta_from_payload,
+    )
+    _pr, _payload_head = pr_review_meta_from_payload(payload)
+    if not _pr:
+        _pr, _ = _extract_pr_number(evt, payload, "pull_request_updated")
+    if not _pr:
+        return {}
+    _anchor = str((env_extra or {}).get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
+    if not _anchor:
+        _anchor = str(_payload_head or "").strip()
+    if not _anchor:
+        return {}
+    from src.api.a2a_dispatch_idempotency import detect_comment_only_rectification
+    if detect_comment_only_rectification(payload):
+        return {}
+    from src.domains.runtime.engine.qa_review_dispatch_guard import (
+        evaluate_reviewed_head_dedupe,
+    )
+    _round = event_round(payload, str(evt.get("idempotency_key") or ""))
+    try:
+        from src.domains.runtime.engine.repogit import repo_base_dir
+        _repo_dir = repo_base_dir(repo_key) or ""
+    except Exception:
+        _repo_dir = ""
+    try:
+        _out = evaluate_reviewed_head_dedupe(
+            repo_key, _pr, _anchor, exclude_seq=int(seq or 0),
+            repo_dir=_repo_dir, round_number=_round)
+    except Exception as e:
+        log.warning(f"Pipeline enqueue: qa review dedupe failed (fail-open) "
+                    f"seq={seq} pr=#{_pr}: {e}")
+        return {}
+    return _out if isinstance(_out, dict) and _out.get("fold") else {}
+
 
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                            skill_id, skill_path, runtime_id, issue_id="", pool_engine_ids="", user_id=0,
@@ -8632,6 +8674,28 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                                     agent_type=agent_type)
     _inject_baseline_resolution_env(env_extra, evt, repo_key, issue_id, agent_type,
                                     where="enqueue")
+
+    if (seq > 0 and str(agent_type or "").strip().lower() == "qa"):
+        _qa_fold = _qa_review_pipeline_dedupe(repo_key, seq, evt, env_extra)
+        if _qa_fold:
+            _fold_head = str(_qa_fold.get("reviewed_head_sha") or "")
+            _fold_anchor = str(_qa_fold.get("anchor_sha") or "")
+            _fold_covered = int(_qa_fold.get("covered_by_seq") or 0)
+            _fold_reason = str(_qa_fold.get("reason") or "qa_review_same_head_duplicate")
+            try:
+                from src.domains.runtime.event_store import update_event_complete
+                update_event_complete(
+                    int(seq), "cancelled", exit_code=0,
+                    result=(f"{_fold_reason}: anchor={_fold_anchor[:12]} "
+                            f"covered_by_seq={_fold_covered} "
+                            f"reviewed_head={_fold_head[:12]}"))
+            except Exception as _fold_e:
+                log.warning(f"Pipeline enqueue: mark qa dedupe skipped failed "
+                            f"seq={seq}: {_fold_e}")
+            log.info(f"Pipeline enqueue: qa review dedupe folded seq={seq} "
+                     f"anchor={_fold_anchor[:12]} covered_by_seq={_fold_covered} "
+                     f"reviewed_head={_fold_head[:12] or '-'}")
+            return ""
     _inject_task_python_env(env_extra, agent_type)
     if _soul_text and not skill_name:
         env_extra["GRAPE_SOUL_NODE"] = "1"

@@ -129,3 +129,32 @@ def test_faro_disconnect_access_log_is_warning_not_error(install, monkeypatch, c
     assert "status=499" in rec.getMessage()
     assert rec.levelno == logging.WARNING, (rec.levelname, rec.getMessage())
     assert not any("status=500" in x.getMessage() for x in records)
+
+
+@pytest.mark.parametrize("install", [_install_server_common, _install_middleware])
+def test_llm_proxy_2xx_access_log_is_debug_but_errors_kept(install, caplog):
+    app = FastAPI()
+
+    @app.post("/api/llm-proxy/t1/t_abc/chat/completions")
+    def _ok():
+        return {"ok": True}
+
+    @app.post("/api/llm-proxy/t1/t_abc/other")
+    def _bad():
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"e": 1}, status_code=502)
+
+    install(app)
+    client = TestClient(app)
+
+    with caplog.at_level(logging.DEBUG, logger=_LOG):
+        assert client.post("/api/llm-proxy/t1/t_abc/chat/completions").status_code == 200
+        assert client.post("/api/llm-proxy/t1/t_abc/other").status_code == 502
+
+    ok = [r for r in caplog.records
+          if "chat/completions" in r.getMessage() and "status=200" in r.getMessage()]
+    assert ok, [r.getMessage() for r in caplog.records]
+    assert all(r.levelno == logging.DEBUG for r in ok), [r.levelname for r in ok]
+    bad = [r for r in caplog.records
+           if "t_abc/other" in r.getMessage() and "status=502" in r.getMessage()]
+    assert any(r.levelno == logging.ERROR for r in bad), [r.levelname for r in bad]

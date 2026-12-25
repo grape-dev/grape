@@ -10,10 +10,12 @@ from collections import OrderedDict
 from datetime import datetime, timezone, timedelta
 
 _TOKEN_PREFIX = "tkh1"
+_RANDOM_TOKEN_PREFIX = "sk-grape-"
 
 
 def is_ticket(value: str) -> bool:
-    return bool(value) and value.startswith(_TOKEN_PREFIX)
+    return bool(value) and (value.startswith(_TOKEN_PREFIX)
+                            or value.startswith(_RANDOM_TOKEN_PREFIX))
 
 
 def _token_ttl() -> int:
@@ -254,6 +256,12 @@ class TokenManager:
             _rev.revoke_task(task_id)
         except Exception as e:
             log.error(f"revoke proxy token failed: {e}")
+            raise
+        try:
+            from src.domains.runtime import llm_broker_tokens as _tokens
+            _tokens.revoke_task(task_id)
+        except Exception as e:
+            log.error(f"revoke random-token mapping failed: {e}")
             raise
 
 

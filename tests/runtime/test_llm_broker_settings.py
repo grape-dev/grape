@@ -10,6 +10,12 @@ from httpx import ASGITransport, AsyncClient
 from src.domains.runtime import llm_broker_settings as s
 
 
+@pytest.fixture(autouse=True)
+def _ready_node(monkeypatch):
+    import src.domains.runtime.llm_broker_nodes as nodes
+    monkeypatch.setattr(nodes, "has_ready_node", lambda: True)
+
+
 @pytest.fixture()
 def memdb(monkeypatch):
     conn = sqlite3.connect(":memory:", check_same_thread=False)
@@ -22,12 +28,12 @@ def memdb(monkeypatch):
     s.invalidate_cache()
 
 
-def test_ensure_seeds_embedded_default(memdb):
+def test_ensure_seeds_off_default(memdb):
     assert s.ensure_table() is True
     cur = s.get_settings(force=True)
-    assert cur["mode"] == "embedded" and cur["broker_url"] == ""
+    assert cur["mode"] == "off" and cur["broker_url"] == ""
     mode, target, reason = s.resolve_target("https://main.example.com")
-    assert (mode, target, reason) == ("embedded", "https://main.example.com", "")
+    assert (mode, target, reason) == ("off", "", "off")
 
 
 def test_switch_to_external_takes_effect(memdb):
@@ -52,6 +58,15 @@ def test_external_requires_url(memdb):
         s.update_settings("bogus", "", "admin")
 
 
+def test_external_refuses_signing_without_confirmed_node(memdb, monkeypatch):
+    import src.domains.runtime.llm_broker_nodes as nodes
+    s.ensure_table()
+    s.update_settings("external", "https://main.example.com", "admin")
+    monkeypatch.setattr(nodes, "has_ready_node", lambda: False)
+    mode, target, reason = s.resolve_target("https://main.example.com")
+    assert mode == "external" and target == "" and reason == "external_node_unconfirmed"
+
+
 def test_off_mode_refuses(memdb):
     s.ensure_table()
     s.update_settings("off", "", "admin")
@@ -65,7 +80,7 @@ def test_missing_row_is_fail_closed(memdb):
     memdb.commit()
     s.invalidate_cache()
     cur = s.get_settings(force=True)
-    assert cur["mode"] == "embedded", "空表应自动补种默认行，而不是拒签全站"
+    assert cur["mode"] == "off", "空表应自动补种默认行（P1 seed=off），而不是拒签全站"
 
     s.invalidate_cache()
     s._seed_attempted = True
@@ -90,10 +105,10 @@ def test_missing_table_falls_back_to_env(memdb, monkeypatch):
 def test_cache_is_used_until_invalidated(memdb):
     s.ensure_table()
     s.get_settings(force=True)
-    memdb.execute(f"UPDATE {s.TABLE} SET mode='off' WHERE id=?", (s.ROW_ID,))
+    memdb.execute(f"UPDATE {s.TABLE} SET mode='embedded' WHERE id=?", (s.ROW_ID,))
     memdb.commit()
-    assert s.get_settings()["mode"] == "embedded"
-    assert s.get_settings(force=True)["mode"] == "off"
+    assert s.get_settings()["mode"] == "off"
+    assert s.get_settings(force=True)["mode"] == "embedded"
 
 
 

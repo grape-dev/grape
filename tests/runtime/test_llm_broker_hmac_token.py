@@ -129,41 +129,42 @@ def test_issue_writes_no_ticket_rows(monkeypatch):
 
 
 
-async def test_ctrl_cache_ttl_hit_and_sent_ticket_fp(monkeypatch):
+async def test_token_cache_ttl_hit_and_sent_ticket_fp(monkeypatch):
     import time as _time
+    import hashlib as _hashlib
     import httpx as _hx
     import src.domains.runtime.routes.llm_proxy as lp
-    from src.domains.runtime.routes import llm_broker_control as ctl
 
     lp._CTRL_CACHE.clear()
     monkeypatch.setattr(lp, "_dataplane_is_external", lambda: True)
     monkeypatch.setenv("GRAPE_LLM_BROKER_CONTROL_URL", "http://ctrl-c1")
-    monkeypatch.setattr(ctl, "issue_ctrl_ticket", lambda t: f"ctr1.{t}.99.sig")
 
     calls = {"n": 0}
 
     class _Resp:
         status_code = 200
         def json(self):
-            return {"ok": True, "_LLM_API_KEY": "sk-x", "_LLM_BASE_URL": "http://u"}
+            return {"ok": True, "task_id": "task-c1", "_LLM_API_KEY": "sk-x",
+                    "_LLM_BASE_URL": "http://u", "llm_cred_meta": {}}
 
     class _Client:
         def __init__(self, *a, **k): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *a): return False
-        async def get(self, *a, **k):
+        async def post(self, *a, **k):
             calls["n"] += 1
             return _Resp()
 
     monkeypatch.setattr(_hx, "AsyncClient", _Client)
-    out1 = await lp._resolve_task_llm_via_control_plane("task-c1")
+    out1 = await lp._resolve_token_via_control_plane("tok-c1")
     assert out1["_LLM_API_KEY"] == "sk-x" and calls["n"] == 1
-    out2 = await lp._resolve_task_llm_via_control_plane("task-c1")
+    out2 = await lp._resolve_token_via_control_plane("tok-c1")
     assert out2["_LLM_API_KEY"] == "sk-x" and calls["n"] == 1
-    hit = lp._CTRL_CACHE.get("task-c1")
-    assert hit[2] == ctl._ticket_fp("ctr1.task-c1.99.sig")
-    lp._CTRL_CACHE["task-c1"] = (_time.time() - lp._CTRL_CACHE_TTL - 1,) + hit[1:]
-    await lp._resolve_task_llm_via_control_plane("task-c1")
+    th = _hashlib.sha256(b"tok-c1").hexdigest()
+    hit = lp._CTRL_CACHE.get(th)
+    assert hit and hit[2] == th[:16]
+    lp._CTRL_CACHE[th] = (_time.time() - lp._CTRL_CACHE_TTL - 1,) + hit[1:]
+    await lp._resolve_token_via_control_plane("tok-c1")
     assert calls["n"] == 2
     lp._CTRL_CACHE.clear()
 
@@ -191,14 +192,3 @@ def test_revocations_module_roundtrip():
     finally:
         rev.clear_task("task-r1")
     _ = _sdb
-
-
-def test_ctrl_secret_is_derived_from_single_authority(monkeypatch):
-    from src.domains.runtime.agents.sandbox import token as tk
-    from src.domains.runtime.routes import llm_broker_control as ctrl
-
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "kx-local-qa-single-authority")
-    assert tk.shared_secret() == ctrl._ctrl_secret()
-
-    monkeypatch.delenv("GRAPE_LLM_TOKEN_SECRET", raising=False)
-    assert tk.shared_secret() == ctrl._ctrl_secret()

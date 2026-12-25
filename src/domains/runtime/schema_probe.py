@@ -217,3 +217,13 @@ def relation_kind(cursor, table: str) -> str | None:
         return "view" if str(row[0]).lower() == "view" else "table"
     except Exception:
         return None
+
+
+def distributed_locks_present() -> bool | None:
+    try:
+        from src.kernel.owner_db import db_pair
+        db, lock = db_pair("runtime")
+        with lock:
+            return relation_kind(db.cursor(), "distributed_locks") is not None
+    except Exception:
+        return None

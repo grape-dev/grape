@@ -145,6 +145,10 @@ def audited(func: Callable | None = None, *, event_type: str = "",
                     pass
 
     def decorate(fn: Callable) -> Callable:
+        try:
+            sig = inspect.signature(fn, eval_str=True)
+        except (NameError, TypeError, ValueError):
+            sig = inspect.signature(fn)
         if inspect.iscoroutinefunction(fn):
             @functools.wraps(fn)
             async def async_wrapper(*args, **kwargs):
@@ -162,6 +166,7 @@ def audited(func: Callable | None = None, *, event_type: str = "",
                     raise
                 finally:
                     finalize(scope, started, rv, exc)
+            setattr(async_wrapper, "__signature__", sig)
             return async_wrapper
 
         @functools.wraps(fn)
@@ -180,6 +185,7 @@ def audited(func: Callable | None = None, *, event_type: str = "",
                 raise
             finally:
                 finalize(scope, started, rv, exc)
+        setattr(sync_wrapper, "__signature__", sig)
         return sync_wrapper
 
     if func is not None:

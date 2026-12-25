@@ -956,39 +956,6 @@ def auth_channels_put(body: AuthChannelsBody, admin: dict = Depends(require_admi
             "providers": sorted(merged.keys())}
 
 
-@router.get("/audit", operation_id="admin_audit_query", summary="Audit log query (L2)")
-def query_audit_logs(
-    domain: str = "", actor: str = "", event_type: str = "", operation_id: str = "",
-    result: str = "", target_type: str = "", target_id: str = "", trace_id: str = "",
-    q: str = "", since: str = "", until: str = "", after_id: str = "", limit: int = 50,
-    admin: dict = Depends(require_admin),
-):
-    try:
-        from src.domains.mgmt.audit.query import query as _query
-    except Exception:
-        raise HTTPException(status_code=503, detail={
-            "code": 503, "error_code": "AUDIT_UNAVAILABLE",
-            "message": "audit query unavailable (audit layer not installed)"})
-    from src.domains.mgmt.auth import audit as _audit
-
-    try:
-        with _audit.db_lock:
-            return _query(
-                _audit.db, limit=limit, after_id=after_id, since=since, until=until,
-                domain=domain, actor=actor, event_type=event_type,
-                operation_id=operation_id, result=result, target_type=target_type,
-                target_id=target_id, trace_id=trace_id, q=q,
-            )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "error_code": "INVALID_AUDIT_QUERY", "message": str(exc)})
-    except Exception as exc:
-        log.warning(f"admin audit query failed: {exc}")
-        raise HTTPException(status_code=503, detail={
-            "code": 503, "error_code": "AUDIT_QUERY_FAILED",
-            "message": "audit query failed"})
-
-
 from src.domains.mgmt.admin import (
     channel_repo_link_routes as _channel_repo_link_routes,
     oauth_channel_routes as _oauth_channel_routes,

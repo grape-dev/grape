@@ -7250,6 +7250,40 @@ def alerts_sandbox_resource_metrics(cutoff: str,
     return [(k[0], k[1], k[2], v[0], v[1], v[2]) for k, v in out.items()]
 
 
+SANDBOX_CAPACITY_INCONSISTENT_CODE = "SANDBOX_CAPACITY_INCONSISTENT"
+
+
+def alerts_sandbox_capacity_inconsistent(cutoff: str,
+                                         signature: str = SANDBOX_CAPACITY_INCONSISTENT_CODE
+                                         ) -> list[tuple]:
+    like = f"%{signature}%"
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key, errors FROM agent_tasks"
+            " WHERE repo_key IS NOT NULL AND repo_key != ''"
+            "   AND errors IS NOT NULL AND errors != '' AND errors LIKE ?"
+            "   AND ((completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?)"
+            "        OR (created_at IS NOT NULL AND created_at != '' AND created_at >= ?))",
+            (like, cutoff, cutoff))
+        rows = [tuple(r) for r in (c.fetchall() or [])]
+    out: dict[tuple, int] = {}
+    for repo_key, raw in rows:
+        try:
+            entries = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        except Exception:
+            continue
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("error_code") != signature:
+                continue
+            if str(entry.get("last_seen_at") or "") < cutoff:
+                continue
+            key = (str(repo_key), str(entry.get("provider") or ""))
+            out[key] = out.get(key, 0) + int(entry.get("inconsistent_count") or 0)
+    return [(k[0], k[1], v) for k, v in out.items()]
+
+
 def sandbox_provider_ids_visible_to_org(org_id) -> list:
     _org = str(org_id or "").strip()
     if not _org or _org == "0":
@@ -9057,6 +9091,42 @@ def outbox_requeue_for_retry(out_track_id: str) -> bool:
     from src.domains.runtime.im.outbox import requeue_for_retry as _impl
 
     return _impl(out_track_id)
+
+
+def notify_pref_allow(user_id, repo_key: str = "", kind: str = "task") -> tuple[bool, str]:
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.allow(user_id, repo_key, kind)
+
+
+def notify_pref_get(user_id) -> dict:
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.get_prefs(user_id)
+
+
+def notify_pref_get_repo(user_id, repo_key: str) -> dict:
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.get_repo_pref(user_id, repo_key)
+
+
+def notify_pref_put(user_id, fields: dict, repo_key: str = "") -> dict:
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.put_prefs(user_id, fields, repo_key)
+
+
+def notify_pref_delete_repo(user_id, repo_key: str) -> bool:
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.delete_repo_pref(user_id, repo_key)
+
+
+def notify_pref_normalize_repo_key(repo_key: str) -> str:
+    from src.domains.runtime.im import notify_pref
+
+    return notify_pref.normalize_repo_key(repo_key)
 
 
 def channel_health_rows() -> list:

@@ -9,12 +9,12 @@ SHELL = pathlib.Path(__file__).resolve().parent.parent.parent / "src" / "api" / 
 LOCALES = SHELL / "locales"
 
 
-LOCALE_FINGERPRINT = '7d1ca35762d89d98'
+LOCALE_FINGERPRINT = 'f276c9dad12e1778'
 CACHE_VER = {
-    'index.html': ('286', '53'),
-    'admin.html': ('20261224-12', '20261114-23'),
-    'register.html': ('239', '45'),
-    'forgot.html': ('239', '45'),
+    'index.html': ('289', '53'),
+    'admin.html': ('20261224-15', '20261114-23'),
+    'register.html': ('242', '45'),
+    'forgot.html': ('242', '45'),
 }
 PAGE_PATTERN = {
     "index.html": r"__I18N_CACHE_VER__\s*=\s*['\"]([^'\"]+)['\"]",

@@ -8,7 +8,7 @@ from typing import Any, Callable
 from . import contexts
 from .eventing import (WRITE_METHODS, build_event, client_ip, header, route_info)
 from .kinds import classify
-from .mask import mask_body
+from .mask import mask_request_body
 from .config import REQUEST_CAPTURE_BYTES, RESPONSE_CAPTURE_BYTES
 from .metrics import inc as _metric_inc
 from .model import Actor
@@ -171,12 +171,12 @@ class AuditMiddleware:
         for event in pending:
             try:
                 if capture:
-                    req = mask_body(capture.get("req"))
+                    req = mask_request_body(capture.get("req"))
                     if req is not None and "req" not in event.detail:
                         event.detail["req"] = req
                     if capture.get("req_truncated"):
                         event.detail["req_truncated"] = True
-                    resp = mask_body(capture.get("resp"))
+                    resp = mask_request_body(capture.get("resp"))
                     if resp is not None:
                         event.detail["resp"] = resp
                     if capture.get("resp_truncated"):

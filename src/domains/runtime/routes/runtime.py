@@ -2162,7 +2162,8 @@ def _record_env_assembly_failure(task_id: str, stage: str, exc, error_code: str)
         log.warning(f"task_env: env assembly failure record drop task_id={task_id}: {_re}")
 
 
-def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: str):
+def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: str,
+                              meta: dict | None = None):
     import time as _time
     _backoff = max(0.0, float(os.environ.get("GRAPE_ENV_ASSEMBLY_RETRY_BACKOFF_SECONDS", "1.5")))
     _attempt = 0
@@ -2205,11 +2206,15 @@ def _assemble_llm_credentials(env: dict, task_id: str, user_id, task_repo_key: s
             with db_lock:
                 c = db.cursor()
                 _llm_row, _cred_source = select_llm_cred_ex(
-                    c, user_id, engine_type, mode=_llm_mode, repo_key=_llm_repo_key)
+                    c, user_id, engine_type, mode=_llm_mode, repo_key=_llm_repo_key,
+                    meta=meta)
             if _llm_row:
                 env["_LLM_PROVIDER"], env["_LLM_API_KEY"], env["_LLM_BASE_URL"], env["_LLM_MODEL"] = _llm_row
                 env["llm_cred_source"] = _cred_source or _llm_mode
                 env["llm_scope"] = _llm_mode
+                if meta is not None:
+                    meta["model"] = str(env.get("_LLM_MODEL") or "")
+                    meta["provider"] = str(env.get("_LLM_PROVIDER") or "")
                 return None
             _src_zh = "仓库设置" if _llm_mode == "repo" else ("管理台 → 系统 LLM 凭据" if _llm_mode == "global" else "用户设置")
             _source_out = "repo" if _llm_mode == "repo" else ("system" if _llm_mode == "global" else "user")
@@ -2243,10 +2248,7 @@ from src.kernel.env_values import env_flag_on as _broker_env_flag_on
 
 
 def _apply_broker_token_server_side(env: dict, task_id: str, engine_type: str) -> bool:
-    from src.domains.runtime.agents.sandbox.llm_broker import (
-        apply_broker_env, broker_enabled)
-    if not broker_enabled():
-        return False
+    from src.domains.runtime.agents.sandbox.llm_broker import apply_broker_env
     if not env.get("_LLM_API_KEY"):
         return False
     server_url = env.get("GRAPE_SERVER_URL", "")
@@ -2269,11 +2271,11 @@ def _apply_broker_token_server_side(env: dict, task_id: str, engine_type: str) -
         log.error(f"task_env: llm broker on but dataplane target unresolvable task={task_id} "
                   f"mode={mode} reason={reason or 'empty target'} — fail closed")
         return False
-    from src.domains.runtime.agents.sandbox.token import TokenIssueError, issue_proxy_token
+    from src.domains.runtime import llm_broker_tokens
     try:
-        proxy_token = issue_proxy_token(task_id, engine_type or "worker")
-    except TokenIssueError as _e:
-        log.error(f"task_env: proxy token issue failed task={task_id}: {_e}")
+        proxy_token = llm_broker_tokens.issue_token(task_id, engine_type or "worker")
+    except Exception as _e:
+        log.error(f"task_env: llm broker random token issue failed task={task_id}: {_e}")
         return False
     if apply_broker_env(env, proxy_token, target, task_id):
         env["GRAPE_LLM_BROKER_ENABLED"] = "1"
@@ -2366,11 +2368,8 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
             _engine_type = json.loads(_ri[0]).get("engine_type", "") or ""
     except Exception:
         pass
-    _broker_requested = (
-        os.environ.get("GRAPE_LLM_BROKER", "").lower() in ("on", "1", "true")
-        or _broker_env_flag_on(env.get("GRAPE_LLM_BROKER_ENABLED")))
     if not _apply_broker_token_server_side(env, task_id, _engine_type):
-        if _broker_requested and env.get("_LLM_API_KEY"):
+        if env.get("_LLM_API_KEY"):
             env.pop("_LLM_API_KEY", None)
             return {"env": env, "env_extra_included": _env_extra_included, "env_extra_plain": _ee_env, "llm_cred_missing": True, "llm_cred_source": "env_error",
                     "env_error": True, "error_code": "LLM_BROKER_TOKEN_ISSUE_FAILED",

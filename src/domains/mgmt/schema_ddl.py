@@ -529,8 +529,8 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     seq          INTEGER NOT NULL UNIQUE,
     event_type   VARCHAR(64) NOT NULL,
     user_id      TEXT DEFAULT 0,
-    operator_id  TEXT DEFAULT '0',
-    ip           VARCHAR(64) DEFAULT '',
+    operator_id  VARCHAR(512) NOT NULL DEFAULT '0',
+    ip           VARCHAR(255) DEFAULT '',
     detail       TEXT DEFAULT '{}',
     prev_hash    VARCHAR(64) DEFAULT '',
     curr_hash    VARCHAR(64) DEFAULT '',
@@ -733,6 +733,23 @@ CREATE TABLE IF NOT EXISTS grape_t_channel_inbound_message (
     text            TEXT NOT NULL DEFAULT '',
     created_at      TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (installation_id, message_id)
+)
+"""
+
+_NOTIFY_PREF_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_notify_pref (
+    user_id              VARCHAR(64) NOT NULL,
+    repo_key             VARCHAR(191) NOT NULL DEFAULT '',
+    master               INTEGER DEFAULT NULL,
+    kind_task            INTEGER DEFAULT NULL,
+    kind_awaiting        INTEGER DEFAULT NULL,
+    kind_pending_review  INTEGER DEFAULT NULL,
+    kind_done            INTEGER DEFAULT NULL,
+    kind_error           INTEGER DEFAULT NULL,
+    kind_handoff_alert   INTEGER DEFAULT NULL,
+    kind_pipeline_failed INTEGER DEFAULT NULL,
+    updated_at           TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (user_id, repo_key)
 )
 """
 

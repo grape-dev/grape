@@ -11,10 +11,6 @@ LLM_DOMAINS = frozenset({
 })
 
 
-def broker_enabled() -> bool:
-    return os.environ.get("GRAPE_LLM_BROKER", "").lower() in ("on", "1", "true")
-
-
 def broker_mode() -> str:
     mode = (os.environ.get("GRAPE_LLM_BROKER_MODE", "") or "embedded").strip().lower()
     return mode if mode in ("embedded", "external") else "embedded"
@@ -32,7 +28,7 @@ def broker_target_base(server_url: str) -> str:
 
 def broker_base_url(task_id: str, target: str) -> str:
     server = target.rstrip("/")
-    return f"{server}/api/llm-proxy/t1/{task_id}"
+    return f"{server}/api/llm-proxy/t1/{task_id}/v1"
 
 
 def rebase_broker_url(url: str, new_base: str) -> str:
@@ -50,7 +46,7 @@ def rebase_broker_url(url: str, new_base: str) -> str:
 
 
 def apply_broker_env(env: dict, token: str, server_url: str, task_id: str) -> bool:
-    if not broker_enabled() or not token or not server_url:
+    if not token or not server_url:
         return False
     if not env.get("_LLM_API_KEY"):
         return False

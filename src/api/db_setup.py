@@ -68,6 +68,7 @@ from src.domains.mgmt.schema_ddl import (
     _COMMUNITY_COMMENTS_DDL,
     _COMMUNITY_LIKES_DDL,
     CHANNEL_TABLE_DDL,
+    _NOTIFY_PREF_DDL,
     _ORG_DISPATCH_DDL,
     _ORG_DISPATCH_TARGET_DDL,
     _ORG_DISPATCH_AGGREGATE_DDL,
@@ -540,6 +541,7 @@ CREATE TABLE IF NOT EXISTS user_feedback (
 ]
 
 _NEW_TABLES.extend(CHANNEL_TABLE_DDL)
+_NEW_TABLES.append(("grape_t_notify_pref", _NOTIFY_PREF_DDL))
 
 _NEW_TABLES.extend([
     ("organization", _ORGANIZATION_DDL),
@@ -4479,6 +4481,7 @@ def init_database():
     _finalize_index_failures()
     _check_index_creation()
     _check_foreign_table_shadowing()
+    _check_distributed_locks()
 
 
 _IDENTITY_RELATIONS = ("external_identities", "grape_accounts")
@@ -4560,6 +4563,32 @@ def _check_index_creation() -> list[str]:
             "remediation: 按同进程 'Create index failed' 日志定位 SQL 并手工重建缺失索引",
             len(failed), ",".join(failed))
     return failed
+
+_DISTRIBUTED_LOCKS_REMEDIATION = (
+    "在 worker/主控进程执行启动迁移 "
+    "python3 -c \"from src.api.db_setup import init_database; init_database()\" "
+    "（迁移 202612250003 幂等补建），或重装/升级 worker 发行包使启动迁移自动执行")
+
+
+def _check_distributed_locks(present=None) -> list[str]:
+    try:
+        if present is None:
+            from src.domains.runtime.schema_probe import distributed_locks_present as present
+        result = present()
+    except Exception as _e:
+        log.warning(f"schema self-check (distributed_locks) skipped: {_e}")
+        return []
+    if result is None:
+        log.warning("schema self-check: distributed_locks presence unknown "
+                    "（runtime 域不可路由或探测失败）")
+        return []
+    if not result:
+        log.error("schema self-check: distributed_locks missing in runtime db "
+                  "（分支守卫租约将 fail-closed 阻断 push）; remediation: %s",
+                  _DISTRIBUTED_LOCKS_REMEDIATION)
+        return ["distributed_locks"]
+    log.info("schema self-check: distributed_locks present in runtime db")
+    return []
 
 
 def _migrate_event_status_pending():
@@ -7663,6 +7692,10 @@ from src.domains.runtime.migrations.ensure_pr_review_dedupe_keys_table import (
     MIGRATION as _M_PR_REVIEW_DEDUPE_KEYS,
 )
 register_migration(**_M_PR_REVIEW_DEDUPE_KEYS)
+from src.domains.runtime.migrations.ensure_distributed_locks_table import (
+    MIGRATION as _M_DISTRIBUTED_LOCKS,
+)
+register_migration(**_M_DISTRIBUTED_LOCKS)
 from src.domains.runtime.migrations.plugin_desired_plugins_and_install_queue import (
     _ensure_desired_plugins_and_queue as _fn_issue5490_plugin_queue,
     _verify_desired_plugins_and_queue as _postcheck_issue5490_plugin_queue,
@@ -12120,6 +12153,111 @@ _NEW_TABLES.extend([
 ])
 from src.domains.runtime.llm_broker_revocations import DDL as _REVOCATIONS_DDL
 _NEW_TABLES.append(("grape_t_llm_broker_revocations", _REVOCATIONS_DDL))
+from src.domains.runtime.llm_broker_tokens import (
+    ensure_table_migration as _fn_llm_broker_tokens_ensure,
+    verify_table_migration as _post_llm_broker_tokens_verify,
+    DDL as _LLM_BROKER_TOKENS_DDL,
+    TABLE as _LLM_BROKER_TOKENS_TABLE,
+)
+register_migration(
+    version="202612210002",
+    name="llm-broker-random-token-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_llm_broker_tokens_ensure,
+    post_check=_post_llm_broker_tokens_verify,
+)
+_NEW_TABLES.append((_LLM_BROKER_TOKENS_TABLE, _LLM_BROKER_TOKENS_DDL))
+from src.domains.runtime.llm_broker_nodes import (
+    ensure_table_migration as _fn_llm_broker_nodes_ensure,
+    verify_table_migration as _post_llm_broker_nodes_verify,
+    ensure_pending_fp_column as _fn_llm_broker_nodes_pending_fp,
+    DDL as _LLM_BROKER_NODES_DDL,
+    TABLE as _LLM_BROKER_NODES_TABLE,
+)
+def ensure_endpoints_column_migration() -> None:
+    from src.api import db_setup as ds
+    from src.kernel.session_manager import db, db_lock
+    from src.domains.runtime import llm_broker_settings as _s
+
+    conn = ds._migration_conn("runtime", default=db)
+    from src.kernel.owner_db import owner_lock
+    with (db_lock if conn is db else owner_lock("runtime")):
+        c = conn.cursor()
+        _s.ensure_endpoints_column(conn)
+        conn.commit()
+
+
+def verify_endpoints_column_migration() -> None:
+    from src.api import db_setup as ds
+    from src.kernel.session_manager import db, db_lock
+
+    conn = ds._migration_conn("runtime", default=db)
+    from src.kernel.owner_db import owner_lock
+    with (db_lock if conn is db else owner_lock("runtime")):
+        c = conn.cursor()
+        c.execute("PRAGMA table_info(grape_t_llm_broker_settings)")
+        cols = {r[1] for r in c.fetchall()}
+        if "allowed_endpoints" not in cols:
+            raise RuntimeError("202612240005 post_check 未收敛："
+                               "grape_t_llm_broker_settings.allowed_endpoints 缺列")
+
+
+register_migration(
+    version="202612240005",
+    name="llm-broker-settings-allowed-endpoints",
+    kind="safe",
+    domains=("runtime",),
+    fn=ensure_endpoints_column_migration,
+    post_check=verify_endpoints_column_migration,
+)
+
+register_migration(
+    version="202612250006",
+    name="llm-broker-nodes-table",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_llm_broker_nodes_ensure,
+    post_check=_post_llm_broker_nodes_verify,
+)
+_NEW_TABLES.append((_LLM_BROKER_NODES_TABLE, _LLM_BROKER_NODES_DDL))
+
+
+def ensure_node_pending_fp_column_migration() -> None:
+    from src.api import db_setup as ds
+    from src.kernel.session_manager import db, db_lock
+
+    conn = ds._migration_conn("runtime", default=db)
+    from src.kernel.owner_db import owner_lock
+    with (db_lock if conn is db else owner_lock("runtime")):
+        _fn_llm_broker_nodes_pending_fp(conn)
+        conn.commit()
+
+
+def verify_node_pending_fp_column_migration() -> None:
+    from src.api import db_setup as ds
+    from src.kernel.session_manager import db, db_lock
+
+    conn = ds._migration_conn("runtime", default=db)
+    from src.kernel.owner_db import owner_lock
+    with (db_lock if conn is db else owner_lock("runtime")):
+        c = conn.cursor()
+        from src.kernel import ddl_safety as _ddl_safety2
+        cols = set(_ddl_safety2.table_columns(c, _LLM_BROKER_NODES_TABLE))
+        if "pending_fp_sha256" not in cols:
+            raise RuntimeError(
+                "202612250007 post_check 未收敛："
+                f"{_LLM_BROKER_NODES_TABLE}.pending_fp_sha256 缺列")
+
+
+register_migration(
+    version="202612250007",
+    name="llm-broker-nodes-pending-fingerprint-column",
+    kind="safe",
+    domains=("runtime",),
+    fn=ensure_node_pending_fp_column_migration,
+    post_check=verify_node_pending_fp_column_migration,
+)
 def _fn_fill_org_scene_template_nodes() -> None:
     if _owned_skip("devops_pipeline_scene", "fill org scene template nodes"):
         return
@@ -12303,3 +12441,28 @@ register_migration(
 
 from src.domains.runtime.pr_subscription_summary import MIGRATION as _M_PR_SUB_SUMMARY
 register_migration(**_M_PR_SUB_SUMMARY)
+from src.domains.mgmt.migrations.notify_preferences_table import (
+    MIGRATION as _M_NOTIFY_PREFERENCES,
+)
+register_migration(**_M_NOTIFY_PREFERENCES)
+
+from src.domains.mgmt.migrations.audit_sensitive_width import (
+    AuditOperatorWidthMigration,
+    AuditSensitiveWidthMigration,
+    migrate_audit_operator_width,
+    migrate_audit_sensitive_width,
+)
+register_migration(
+    version="202612250004",
+    name=AuditSensitiveWidthMigration.NAME,
+    kind="safe",
+    domains=("mgmt",),
+    fn=migrate_audit_sensitive_width,
+)
+register_migration(
+    version="202612250005",
+    name=AuditOperatorWidthMigration.NAME,
+    kind="safe",
+    domains=("mgmt",),
+    fn=migrate_audit_operator_width,
+)

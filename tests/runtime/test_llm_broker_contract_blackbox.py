@@ -18,6 +18,7 @@ BACKEND = "hermes:contract:eng"
 CRED_ENV = {"_LLM_API_KEY": "sk-CONTRACT-KEY",
             "_LLM_BASE_URL": "https://api.deepseek.com/v1"}
 SHARED_SECRET = "contract-secret"
+RT_TOKEN = "rt-" + "a" * 43
 PY = sys.executable
 _CTRL_URL = ""
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -38,33 +39,36 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 import uvicorn
 
-# 2026-12-09 加固：桩必须**真验签**，否则票加固全挂它也全绿（评审指出的假通过）。
-# 与控制面同实现（同一模块 + 同一 secret），并保留「只认 t_contract」的对象白名单
-# 用于模拟 revoked。
-from src.domains.runtime.routes.llm_broker_control import verify_ctrl_ticket
+# 随机串契约：桩只认 CONTRACT_TOKEN（模拟「库里只有 hash，拿不出明文换不到 key」）；
+# 节点凭据鉴权由 ctrl_channel 真库用例覆盖，数据面真实发送该头。
 
 app = FastAPI()
-STATE = {{"key": "sk-EXT-TEST", "base": {base!r}, "revoked": False}}
+STATE = {{"key": "sk-EXT-TEST", "base": {base!r}, "revoked": False, "nocred": False}}
 
 
-@app.get("/api/runtime/llm-broker/resolve")
-def resolve(task_id: str, request: Request):
-    auth = request.headers.get("authorization", "")
-    ticket = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    ok, reason = verify_ctrl_ticket(ticket, task_id)
-    if not ok:
-        code = 403 if reason == "object_mismatch" else 401
-        return JSONResponse(status_code=code, content={{"detail": f"control-plane ticket {{reason}}"}})
-    if task_id not in ("t_contract",):
-        return {{"ok": False, "revoked": True, "reason": "task proxy token revoked or absent"}}
+@app.post("/api/runtime/llm-broker/resolve-token")
+async def resolve_token(request: Request = None):
+    try:
+        _b = await request.json()
+    except Exception:
+        _b = {{}}
+    token = str((_b or {{}}).get("token") or "")
+    # 随机串契约（spec §C S3）：桩只认 CONTRACT_TOKEN（模拟「库里只有 hash，
+    # 拿不出明文换不到 key」）；其余一律拒。吊销语义同 resolve。
+    if token != {contract_token!r}:
+        return JSONResponse(status_code=401, content={{"detail": "token unknown or expired"}})
     if STATE["revoked"]:
-        return {{"ok": False, "revoked": True, "reason": "task proxy token revoked or absent"}}
-    return {{"ok": True, "revoked": False, "_LLM_API_KEY": STATE["key"], "_LLM_BASE_URL": STATE["base"]}}
+        return {{"ok": False, "revoked": True, "reason": "token revoked"}}
+    if STATE["nocred"]:
+        return {{"ok": False, "revoked": False, "reason": "llm credential unavailable"}}
+    return {{"ok": True, "revoked": False, "task_id": "t_contract",
+             "_LLM_API_KEY": STATE["key"], "_LLM_BASE_URL": STATE["base"]}}
 
 
 @app.get("/set")
-def set_state(key: str = "", revoked: str = "no", base: str = ""):
+def set_state(key: str = "", revoked: str = "no", base: str = "", nocred: str = "no"):
     STATE["revoked"] = (revoked == "yes")
+    STATE["nocred"] = (nocred == "yes")
     if key:
         STATE["key"] = key
     if base:
@@ -130,6 +134,7 @@ class ExternalStack:
     def start(self):
         upstream = _UPSTREAM_STUB.format(port=self.upstream_port)
         ctrl = _CTRL_STUB.format(repo=_REPO_ROOT,
+                                 contract_token=RT_TOKEN,
                                  base="https://api.deepseek.com/v1",
                                  port=self.ctrl_port)
         self.procs.append(_spawn(upstream))
@@ -137,6 +142,9 @@ class ExternalStack:
         env = dict(os.environ)
         env.update({
             "GRAPE_LLM_TOKEN_SECRET": SHARED_SECRET,
+            "GRAPE_BROKER_NODE_ID": "test-node",
+            "GRAPE_BROKER_NODE_SECRET": "test-node-secret-0123456789",
+            "GRAPE_BROKER_NODE_FINGERPRINT": "f" * 64,
             "GRAPE_LLM_BROKER_PORT": str(self.broker_port),
             "GRAPE_LLM_BROKER_MODE": "external",
             "GRAPE_LLM_BROKER_CONTROL_URL": f"http://127.0.0.1:{self.ctrl_port}",
@@ -181,16 +189,8 @@ def base_url(request, monkeypatch):
         finally:
             stack.stop()
         return
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", SHARED_SECRET)
-    rows = {}
-    monkeypatch.setattr(
-        "src.domains.mgmt.public.upsert_task_proxy_token",
-        lambda *a: rows.__setitem__(a[2], (a[1], a[3], a[4])))
-    monkeypatch.setattr("src.domains.mgmt.public.task_proxy_token_row",
-                        lambda h: rows.get(h))
-    monkeypatch.setattr("src.domains.mgmt.public.purge_task_proxy_tokens",
-                        lambda tid: 1)
-    monkeypatch.setattr(llm_proxy, "verify_proxy_token", lambda t: (TASK_ID, BACKEND))
+    from src.domains.runtime import llm_broker_tokens as _tokens
+    monkeypatch.setattr(_tokens, "lookup_token", lambda t: (TASK_ID, BACKEND))
     monkeypatch.setattr(llm_proxy, "_resolve_task_llm", lambda task_id: dict(CRED_ENV))
     app = FastAPI()
     app.include_router(llm_proxy.router)
@@ -198,9 +198,8 @@ def base_url(request, monkeypatch):
 
 
 @pytest.fixture()
-def contract_token(monkeypatch):
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", SHARED_SECRET)
-    return tk._build_token(TASK_ID, BACKEND, 4102444800)
+def contract_token():
+    return RT_TOKEN
 
 
 def _client(base):
@@ -247,18 +246,19 @@ async def test_c2_missing_token_401(base_url):
 
 
 async def test_c3_tampered_ticket_401(base_url, contract_token, monkeypatch):
-    import base64 as b64
-    parts = contract_token.split(".")
-    fake_task = b64.urlsafe_b64encode(b"t_other").decode().rstrip("=")
-    tampered = ".".join([parts[0], fake_task, parts[2], parts[3], parts[4]])
+    bad = contract_token[:-1] + ("b" if contract_token[-1] != "b" else "c")
     if not _is_external(base_url):
-        from src.domains.runtime.agents.sandbox.token import verify_proxy_token as _real
-        monkeypatch.setattr(llm_proxy, "verify_proxy_token", _real)
+        from src.domains.runtime import llm_broker_tokens as _tokens
+        from src.domains.runtime.llm_broker_tokens import TokenInvalidError
+
+        def _deny(t):
+            raise TokenInvalidError("unknown token")
+        monkeypatch.setattr(_tokens, "lookup_token", _deny)
     async with _client(base_url) as c:
         r = await c.post(f"/api/llm-proxy/t1/{TASK_ID}/chat/completions",
-                         json={}, headers={"Authorization": f"Bearer {tampered}"})
+                         json={}, headers={"Authorization": f"Bearer {bad}"})
     assert r.status_code == 401
-    assert "Invalid proxy token" in r.text, "篡改票必须死于本地验签（TOKEN_INVALID），非上游 401"
+    assert "invalid or expired token" in r.text or "rejected" in r.text or "expired" in r.text
 
 
 async def test_c4_bearer_and_x_api_key_both_accepted(base_url, contract_token):
@@ -284,10 +284,10 @@ async def test_c5_path_task_mismatch_403(base_url, contract_token):
 
 async def test_c6_credential_unavailable_502(base_url, contract_token, monkeypatch):
     if _is_external(base_url):
-        tok2 = tk._build_token("t_nonexistent", BACKEND, 4102444800)
+        httpx.get(f"{_CTRL_URL}/set", params={"nocred": "yes"})
         async with _client(base_url) as c:
-            r = await c.post(f"/api/llm-proxy/t1/t_nonexistent/chat/completions",
-                             json={}, headers={"Authorization": f"Bearer {tok2}"})
+            r = await c.post(f"/api/llm-proxy/t1/{TASK_ID}/chat/completions",
+                             json={}, headers={"Authorization": f"Bearer {contract_token}"})
         assert r.status_code == 502, r.text[:200]
         return
     monkeypatch.setattr(llm_proxy, "_resolve_task_llm", lambda t: {"error": "no cred"})

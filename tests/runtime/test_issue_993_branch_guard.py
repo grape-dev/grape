@@ -365,7 +365,7 @@ def test_installed_hook_feeds_stdin_to_local_and_guard(tmp_path, monkeypatch):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake_py = fake_bin / "python3"
-    fake_py.write_text('#!/bin/sh\ncat > "$GUARD_SEEN"\n')
+    fake_py.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Python 3.12.0"; exit 0; fi\ncat > "$GUARD_SEEN"\n')
     fake_py.chmod(0o755)
     assert bg.install_pre_push_hook(str(base), REPO_KEY) is True
     hooks = Path(bg._hooks_dir(str(base)))

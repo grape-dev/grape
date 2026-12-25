@@ -591,6 +591,7 @@ class FeishuAsync:
                 {"tag": "button", "text": {"tag": "plain_text", "content": "📋 任务列表"}, "value": {"cmd": "/task"}},
                 {"tag": "button", "text": {"tag": "plain_text", "content": "📍 当前位置"}, "value": {"cmd": "/where"}},
                 {"tag": "button", "text": {"tag": "plain_text", "content": "🧹 清除缓存"}, "value": {"cmd": "/clean"}},
+                {"tag": "button", "text": {"tag": "plain_text", "content": "🔔 通知偏好"}, "value": {"cmd": "/notify"}},
                 {"tag": "button", "text": {"tag": "plain_text", "content": "❌ 取消"}, "value": {"cmd": "/cancel"}},
             ]
             card = {

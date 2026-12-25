@@ -37,7 +37,7 @@ class TestDispatchFingerprintDedup4913(A2AGuardTestBase):
             },
         }
 
-    def test_same_payload_across_window_merges_with_dup_of(self):
+    def test_same_payload_after_completed_dispatches_new_event(self):
         client = self._setup()
         first = client.post("/api/a2a", json=self._body())
         first_seq = first.json()["seq"]
@@ -54,23 +54,11 @@ class TestDispatchFingerprintDedup4913(A2AGuardTestBase):
                       (REPO_KEY,))
             db.commit()
 
-        dup = client.post("/api/a2a", json=self._body())
-        data = dup.json()
-        assert data["already_dispatched"] is True, data
-        assert data["handoff_result"] == "ok", data
-        assert data["dedup_kind"] in ("duplicate_key", "duplicate_fingerprint"), data
-        assert data["dup_of"] == first_seq, data
-        assert data["handoff_seq"] == first_seq, data
-        assert data["dedup_reason"] == "fingerprint", data
-        assert len(self._events_for("coding")) == 1, "同一 payload 跨窗也只允许一个事件"
-        skips = self._skips_for()
-        detail = [d for r, d in skips
-                  if r in (f"duplicate_key:{first_seq}",
-                           f"duplicate_fingerprint:{first_seq}")][-1]
-        assert f"dup_of={first_seq}" in detail, detail
-        assert "dedup_reason=fingerprint" in detail, detail
-        assert ("fingerprint=fp:" in detail
-                or "fingerprint=a2afp:" in detail), detail
+        replay = client.post("/api/a2a", json=self._body())
+        data = replay.json()
+        assert data["seq"] > 0 and data["seq"] != first_seq, data
+        assert not data.get("idempotent"), data
+        assert len(self._events_for("coding")) == 2
 
     def test_same_payload_beyond_window_starts_new_event(self):
         client = self._setup()

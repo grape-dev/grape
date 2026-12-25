@@ -513,6 +513,11 @@ def record_broker_ctrl(task_id: str, result: str, node_id: str = "", ticket_fp: 
                        key_fp=key_fp, remote_ip=remote_ip, http_status=http_status)
 
 
+def broker_node_alert_counts() -> dict:
+    from src.domains.insight.observability.broker_ctrl_audit import node_alert_counts as _impl
+    return _impl()
+
+
 def task_model_summary(task_id: str, runtime_id: int = 0) -> dict:
     from src.domains.insight.observability.llm_usage import task_model_summary as _impl
     return _impl(task_id, runtime_id)

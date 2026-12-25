@@ -73,7 +73,7 @@ def _stub_runtime_env(monkeypatch, real_key: str, extra_env: dict | None = None)
 
     monkeypatch.setattr(rt, "ensure_task_access", lambda *_a, **_k: None)
 
-    def _inject(env, task_id, user_id, repo_key):
+    def _inject(env, task_id, user_id, repo_key, meta=None):
         env["_LLM_PROVIDER"] = "deepseek"
         env["_LLM_API_KEY"] = real_key
         env["_LLM_BASE_URL"] = "https://api.deepseek.com/v1"
@@ -100,12 +100,14 @@ def _call_runtime_task_env(task_id: str):
 def test_prod_broker_token_issue_failure_strips_real_llm_key(monkeypatch):
     import src.domains.runtime.llm_broker_settings as lbs
 
-    real_key = "sk-REAL-BROKER-ISSUE-FAIL"
-    monkeypatch.setenv("GRAPE_LLM_BROKER", "on")
+    real_key = "sk-REA...FAIL"
     _prod_dsn(monkeypatch)
     monkeypatch.setattr(lbs, "resolve_target",
                         lambda _server_url: ("embedded", "https://g.example.com", ""))
     _stub_runtime_env(monkeypatch, real_key)
+    from src.domains.runtime.routes import runtime as rt
+    monkeypatch.setattr(rt, "_apply_broker_token_server_side",
+                        lambda *_a, **_k: False)
 
     got = _call_runtime_task_env("task-broker-issue-fail")
 
@@ -121,8 +123,11 @@ def test_prod_broker_token_issue_failure_strips_real_llm_key(monkeypatch):
 
 
 def test_broker_off_passes_direct_key_unchanged(monkeypatch):
-    real_key = "sk-REAL-DIRECT-MODE"
-    monkeypatch.setenv("GRAPE_LLM_BROKER", "off")
+    import src.domains.runtime.llm_broker_settings as lbs
+
+    real_key = "sk-REA...MODE"
+    monkeypatch.setattr(lbs, "resolve_target",
+                        lambda _server_url: ("off", "", "off"))
     _stub_runtime_env(monkeypatch, real_key)
 
     got = _call_runtime_task_env("task-broker-off")
@@ -131,54 +136,34 @@ def test_broker_off_passes_direct_key_unchanged(monkeypatch):
     assert "llm_cred_missing" not in got
 
 
-@pytest.mark.parametrize("flag", ["0", "false", "False", "off", "no"])
-def test_broker_env_flag_false_keeps_direct_key(monkeypatch, flag):
+@pytest.mark.parametrize("flag", ["0", "false", "False", "off", "no", "1", "true", True])
+def test_broker_env_flag_irrelevant_to_strip(monkeypatch, flag):
     from src.domains.runtime.routes import runtime as rt
 
-    real_key = "sk-REAL-FLAG-OFF"
+    real_key = "***"
     _stub_runtime_env(monkeypatch, real_key, {"GRAPE_LLM_BROKER_ENABLED": flag})
     monkeypatch.setattr(rt, "_apply_broker_token_server_side", lambda *_a, **_k: False)
 
-    got = _call_runtime_task_env("task-broker-flag-off")
-
-    assert got["env"].get("_LLM_API_KEY") == real_key
-    assert "llm_cred_missing" not in got
-
-
-@pytest.mark.parametrize("flag", ["1", "true", "True", "on", "yes", True])
-def test_broker_env_flag_true_strips_real_key_on_failure(monkeypatch, flag):
-    from src.domains.runtime.routes import runtime as rt
-
-    real_key = "sk-REAL-FLAG-ON"
-    _stub_runtime_env(monkeypatch, real_key, {"GRAPE_LLM_BROKER_ENABLED": flag})
-    monkeypatch.setattr(rt, "_apply_broker_token_server_side", lambda *_a, **_k: False)
-
-    got = _call_runtime_task_env("task-broker-flag-on")
+    got = _call_runtime_task_env("task-broker-flag")
 
     assert "_LLM_API_KEY" not in got["env"]
     assert got.get("llm_cred_missing") is True
     assert got.get("error_code") == "LLM_BROKER_TOKEN_ISSUE_FAILED"
 
 
-@pytest.mark.parametrize("switch,triggers", [
-    ("on", True), ("1", True), ("true", True), ("yes", False), ("off", False),
-])
-def test_process_broker_switch_keeps_on_1_true_semantics(monkeypatch, switch, triggers):
+@pytest.mark.parametrize("switch", ["on", "1", "true", "yes", "off", ""])
+def test_process_broker_switch_no_longer_decides(monkeypatch, switch):
     from src.domains.runtime.routes import runtime as rt
 
     monkeypatch.setenv("GRAPE_LLM_BROKER", switch)
-    real_key = "sk-REAL-SWITCH"
+    real_key = "***"
     _stub_runtime_env(monkeypatch, real_key)
     monkeypatch.setattr(rt, "_apply_broker_token_server_side", lambda *_a, **_k: False)
 
     got = _call_runtime_task_env("task-broker-switch")
 
-    if triggers:
-        assert "_LLM_API_KEY" not in got["env"]
-        assert got.get("llm_cred_missing") is True
-    else:
-        assert got["env"].get("_LLM_API_KEY") == real_key
-        assert "llm_cred_missing" not in got
+    assert "_LLM_API_KEY" not in got["env"]
+    assert got.get("llm_cred_missing") is True
 
 
 
@@ -385,18 +370,19 @@ def test_dev_short_config_pool_secret_stays_usable(monkeypatch):
     assert tk._verify_local(t) == ("task-dev-pool", "hermes")
 
 
-def test_admin_secret_configured_reflects_config_pool(monkeypatch):
+def test_admin_secret_configured_reflects_node_credentials(monkeypatch):
     from src.domains.mgmt.routes import llm_broker_admin as adm
+    import src.domains.runtime.llm_broker_settings as lbs
+    import src.domains.runtime.llm_broker_nodes as nodes
 
-    assert adm._secret_configured() is False
-    _llm_pool(monkeypatch, "k1:" + "s" * 40, "k1")
+    monkeypatch.delenv("GRAPE_LLM_TOKEN_SECRET", raising=False)
+    monkeypatch.setattr(lbs, "get_settings", lambda *a, **k: {"mode": "embedded", "broker_url": ""})
     assert adm._secret_configured() is True
 
-
-def test_admin_secret_configured_reflects_env(monkeypatch):
-    from src.domains.mgmt.routes import llm_broker_admin as adm
-
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "short")
+    monkeypatch.setattr(lbs, "get_settings", lambda *a, **k: {"mode": "external", "broker_url": ""})
+    monkeypatch.setattr(nodes, "has_ready_node", lambda: False)
+    assert adm._secret_configured() is False
+    monkeypatch.setattr(nodes, "has_ready_node", lambda: True)
     assert adm._secret_configured() is True
 
 
@@ -547,21 +533,6 @@ def test_reset_material_cache_forces_reparse(monkeypatch):
     assert calls["parse"] == 2
 
 
-def test_ctrl_ticket_hot_path_uses_material_cache(monkeypatch):
-    from src.domains.runtime.routes import llm_broker_control as ctl
-
-    secret = "c" * 40
-    _llm_pool(monkeypatch, f"k1:{secret}", "k1")
-    calls = _count_parse(monkeypatch)
-    ctl.reset_used_for_tests()
-    for i in range(3):
-        tid = f"task-ctrl-cache-{i}"
-        t = ctl.issue_ctrl_ticket(tid)
-        assert ctl.verify_ctrl_ticket(t, tid) == (True, "")
-    assert calls["parse"] == 1
-    ctl.reset_used_for_tests()
-
-
 
 def _b64u(text: str) -> str:
     return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
@@ -583,89 +554,15 @@ def test_external_llm_proxy_missing_secret_returns_503(monkeypatch):
 
     monkeypatch.setenv("GRAPE_LLM_BROKER_MODE", "external")
     monkeypatch.setenv("GRAPE_LLM_BROKER_DATAPLANE", "1")
+    monkeypatch.delenv("GRAPE_LLM_BROKER_CONTROL_URL", raising=False)
     _prod_dsn(monkeypatch)
-    token = f"tkh1.{_b64u('task-ext')}.{_b64u('hermes')}.{int(time.time()) + 60}.deadbeef"
+    token = "rt-" + "f" * 43
     req = _auth_request("POST", "/api/llm-proxy/t1/task-ext/chat", f"Bearer {token}")
 
     resp = asyncio.run(llm_proxy.llm_proxy_forward("task-ext", "chat", req))
 
     assert resp.status_code == 503
-    assert "GRAPE_LLM_TOKEN_SECRET" in json.loads(resp.body)["detail"]
-
-
-def test_external_control_plane_issue_failure_maps_to_503(monkeypatch):
-    from src.domains.runtime.routes import llm_proxy
-
-    monkeypatch.setenv("GRAPE_LLM_BROKER_CONTROL_URL", "http://ctrl.invalid")
-    _prod_dsn(monkeypatch)
-    llm_proxy._CTRL_CACHE.pop("task-ctrl-issue-fail", None)
-
-    out = asyncio.run(llm_proxy._resolve_task_llm_via_control_plane("task-ctrl-issue-fail"))
-
-    assert out.get("status") == 503
-    assert "GRAPE_LLM_TOKEN_SECRET" in out.get("error", "")
-
-
-def test_ctrl_resolve_missing_secret_returns_503(monkeypatch):
-    from src.domains.runtime.routes import llm_broker_control as ctl
-
-    _prod_dsn(monkeypatch)
-    monkeypatch.setattr(ctl, "_audit", lambda *_a, **_k: None)
-    token = f"ctr1.t_secret.{int(time.time()) + 60}.deadbeef.sig"
-    req = _auth_request("GET", "/api/runtime/llm-broker/resolve", f"Bearer {token}")
-
-    resp = ctl.ctrl_resolve("t_secret", req)
-
-    assert resp.status_code == 503
-    assert "GRAPE_LLM_TOKEN_SECRET" in json.loads(resp.body)["detail"]
-
-
-def test_ctrl_ticket_rotation_verifies_all_pool_keys(monkeypatch):
-    from src.domains.runtime.routes import llm_broker_control as ctl
-
-    old, new = "o" * 40, "n" * 40
-    _llm_pool(monkeypatch, f"k1:{old},k2:{new}", "k1")
-    ctl.reset_used_for_tests()
-    t_old = ctl.issue_ctrl_ticket("task-ctrl-rot")
-    _llm_pool(monkeypatch, f"k1:{old},k2:{new}", "k2")
-    t_new = ctl.issue_ctrl_ticket("task-ctrl-rot")
-    assert t_old != t_new
-    assert ctl.verify_ctrl_ticket(t_old, "task-ctrl-rot") == (True, "")
-    ctl.reset_used_for_tests()
-    assert ctl.verify_ctrl_ticket(t_new, "task-ctrl-rot") == (True, "")
-
-    ctl.reset_used_for_tests()
-    _llm_pool(monkeypatch, f"k2:{new}", "k2")
-    assert ctl.verify_ctrl_ticket(t_new, "task-ctrl-rot") == (True, "")
-    ctl.reset_used_for_tests()
-    assert ctl.verify_ctrl_ticket(t_old, "task-ctrl-rot") == (False, "invalid")
-    ctl.reset_used_for_tests()
-
-
-def test_ctrl_ticket_accepts_migration_env_old_secret(monkeypatch):
-    from src.domains.runtime.routes import llm_broker_control as ctl
-
-    new, env = "n" * 40, "e" * 40
-    _prod_dsn(monkeypatch)
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", env)
-    _llm_pool(monkeypatch, f"k1:{new}", "k1")
-    exp = int(time.time()) + 20
-    nonce = "deadbeefdeadbeef"
-    msg = f"ctrl|task-ctrl-mig|{exp}|{nonce}".encode()
-    ticket = (f"ctr1.task-ctrl-mig.{exp}.{nonce}."
-              f"{hmac.new(env.encode(), msg, hashlib.sha256).hexdigest()}")
-    ctl.reset_used_for_tests()
-    assert ctl.verify_ctrl_ticket(ticket, "task-ctrl-mig") == (True, "")
-    ctl.reset_used_for_tests()
-
-
-def test_ctrl_verify_config_pool_bad_kid_maps_unavailable(monkeypatch):
-    from src.domains.runtime.routes import llm_broker_control as ctl
-
-    _llm_pool(monkeypatch, "k1:" + "s" * 40, "ghost")
-    token = f"ctr1.t_secret.{int(time.time()) + 60}.deadbeef.sig"
-    assert ctl.verify_ctrl_ticket(token, "t_secret") == (False, "unavailable")
-    assert ctl._http_for("unavailable") == 503
+    assert "control-plane url not configured" in json.loads(resp.body)["detail"]
 
 
 
@@ -785,6 +682,8 @@ def test_worker_defense_uses_parsed_flag_and_keeps_direct_shape():
     (False, "sk-REAL-WORKER-DEFENSE", False),
     ("1", "tkh1.task.backend.999.sig", False),
     ("0", "tkh1.task.backend.999.sig", False),
+    ("1", "sk-grape-" + "A" * 63, False),
+    ("1", "sk-grape-", False),
 ])
 def test_worker_defense_flag_truth_table(flag, api_key, expect_fail):
     from src.domains.runtime.agents.sandbox.token import is_ticket

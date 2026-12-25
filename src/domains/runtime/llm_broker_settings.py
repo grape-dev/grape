@@ -15,9 +15,10 @@ MODES = ("off", "embedded", "external")
 DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_llm_broker_settings (
     id          TEXT PRIMARY KEY,
-    mode        TEXT NOT NULL DEFAULT 'embedded',
+    mode        TEXT NOT NULL DEFAULT 'off',
     broker_url  TEXT NOT NULL DEFAULT '',
     dataplane_path TEXT NOT NULL DEFAULT '',
+    allowed_endpoints TEXT NOT NULL DEFAULT '',
     updated_by  TEXT NOT NULL DEFAULT '',
     updated_at  TEXT NOT NULL DEFAULT '',
     version     INTEGER NOT NULL DEFAULT 1
@@ -27,7 +28,7 @@ CREATE TABLE IF NOT EXISTS grape_t_llm_broker_settings (
 SEED_SQL = (
     "INSERT OR IGNORE INTO " + TABLE +
     " (id, mode, broker_url, dataplane_path, updated_by, updated_at, version) "
-    "VALUES (?, 'embedded', '', '', 'migration-202612170005', datetime('now'), 1)"
+    "VALUES (?, 'off', '', '', 'migration-202612170005', datetime('now'), 1)"
 )
 
 DEFAULT_PATH = "/llm-gw"
@@ -64,6 +65,107 @@ def ensure_path_column(conn=None) -> bool:
     c = conn.cursor()
     return ds._ensure_column(c, TABLE, "dataplane_path",
                              "TEXT NOT NULL DEFAULT ''", strict=True)
+
+
+def ensure_endpoints_column(conn=None) -> bool:
+    from src.api import db_setup as ds
+
+    if conn is None:
+        conn, lock = _conn()
+        with lock:
+            c = conn.cursor()
+            return ds._ensure_column(c, TABLE, "allowed_endpoints",
+                                     "TEXT NOT NULL DEFAULT ''", strict=True)
+    c = conn.cursor()
+    return ds._ensure_column(c, TABLE, "allowed_endpoints",
+                             "TEXT NOT NULL DEFAULT ''", strict=True)
+
+
+def safe_path_segments(path: str) -> "list[str] | None":
+    from urllib.parse import unquote as _unquote
+    dec = path or ""
+    for _ in range(3):
+        nxt = _unquote(dec)
+        if nxt == dec:
+            break
+        dec = nxt
+    if "\\" in dec or "\x00" in dec or any(ord(ch) < 0x20 for ch in dec):
+        return None
+    trimmed = dec.strip("/")
+    if not trimmed:
+        return None
+    segs = trimmed.split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        return None
+    return segs
+
+
+_EXTRA_ALLOWED_FIRST = {
+    "GET": frozenset({"models", "responses"}),
+    "POST": frozenset({"chat", "responses", "completions", "embeddings",
+                       "messages", "complete"}),
+}
+
+
+def extra_endpoint_allowed(method: str, endpoint: str) -> bool:
+    allowed = _EXTRA_ALLOWED_FIRST.get((method or "").strip().upper())
+    if not allowed:
+        return False
+    segs = safe_path_segments(endpoint)
+    if segs is None:
+        return False
+    return segs[0] in allowed
+
+
+def validate_allowed_endpoints(raw) -> "str | None":
+    import json as _json
+    if raw is None:
+        return None
+    if raw == "" or raw == []:
+        return ""
+    try:
+        items = _json.loads(raw) if isinstance(raw, str) else list(raw)
+    except Exception:
+        raise ValueError("allowed_endpoints must be a JSON array")
+    if not isinstance(items, list):
+        raise ValueError("allowed_endpoints must be a JSON array")
+    out = []
+    for it in items:
+        if not isinstance(it, str) or " " not in it:
+            raise ValueError(f"allowed_endpoints item must be 'METHOD endpoint': {it!r}")
+        method, endpoint = (it.strip().split(" ", 1) + [""])[:2]
+        method = method.strip().upper()
+        endpoint = endpoint.strip().strip("/")
+        if method not in ("GET", "POST"):
+            raise ValueError(f"only GET/POST may be allowlisted: {method} {endpoint}")
+        if not endpoint:
+            raise ValueError("endpoint must not be empty")
+        segs = safe_path_segments(endpoint)
+        if segs is None:
+            raise ValueError(f"endpoint contains unsafe path segments: {endpoint}")
+        if not extra_endpoint_allowed(method, endpoint):
+            raise ValueError(f"endpoint is not in the allowlisted LLM inference/"
+                             f"read-only families: {method} {endpoint}")
+        out.append(f"{method} {endpoint}")
+    return _json.dumps(sorted(set(out)))
+
+
+def allowed_endpoints_list(s_: dict) -> list:
+    import json as _json
+    raw = (s_.get("allowed_endpoints") or "").strip()
+    if not raw:
+        return []
+    try:
+        items = _json.loads(raw)
+        out = []
+        for it in items if isinstance(items, list) else []:
+            if isinstance(it, str) and " " in it:
+                m, e = it.split(" ", 1)
+                out.append((m.strip().upper(), e.strip("/")))
+        return out
+    except Exception:
+        log.warning("llm-broker settings: allowed_endpoints unreadable — code floor only")
+        return []
 
 
 def drop_probe_column(conn=None) -> bool:
@@ -188,12 +290,14 @@ def get_settings(force: bool = False) -> dict:
                            "updated_by": "", "updated_at": "", "version": 0}
                     _cache = (now, out)
                     return out
-                c.execute(f"SELECT mode, broker_url, dataplane_path, updated_by, updated_at, version "
+                c.execute(f"SELECT mode, broker_url, dataplane_path, allowed_endpoints, "
+                          f"updated_by, updated_at, version "
                           f"FROM {TABLE} WHERE id=?", (ROW_ID,))
                 row = c.fetchone()
         else:
             c = conn.cursor()
-            c.execute(f"SELECT mode, broker_url, dataplane_path, updated_by, updated_at, version "
+            c.execute(f"SELECT mode, broker_url, dataplane_path, allowed_endpoints, "
+                      f"updated_by, updated_at, version "
                       f"FROM {TABLE} WHERE id=?", (ROW_ID,))
             row = c.fetchone()
     except Exception:
@@ -207,18 +311,21 @@ def get_settings(force: bool = False) -> dict:
             except Exception as _e:
                 log.error(f"llm-broker settings: seed failed: {_e}")
         c = conn.cursor()
-        c.execute(f"SELECT mode, broker_url, dataplane_path, updated_by, updated_at, version "
+        c.execute(f"SELECT mode, broker_url, dataplane_path, allowed_endpoints, "
+                  f"updated_by, updated_at, version "
                   f"FROM {TABLE} WHERE id=?", (ROW_ID,))
         row = c.fetchone()
     if not row:
         out = {"mode": "", "broker_url": "", "dataplane_path": "",
+               "allowed_endpoints": "",
                "missing_row": True,
                "updated_by": "", "updated_at": "", "version": 0}
     else:
         out = {"mode": (row[0] or "").strip().lower(), "broker_url": (row[1] or "").strip(),
                "dataplane_path": (row[2] or "").strip(),
-               "updated_by": row[3] or "", "updated_at": row[4] or "",
-               "version": int(row[5] or 1),
+               "allowed_endpoints": (row[3] or "").strip(),
+               "updated_by": row[4] or "", "updated_at": row[5] or "",
+               "version": int(row[6] or 1),
                "missing_table": False, "missing_row": False}
     _cache = (now, out)
     return out
@@ -237,7 +344,8 @@ def _strip_trailing_gateway(url: str) -> str:
 
 
 def update_settings(mode: str, broker_url: str, actor: str,
-                    dataplane_path: "str | None" = None) -> dict:
+                    dataplane_path: "str | None" = None,
+                    allowed_endpoints=None) -> dict:
     import re as _re
 
     mode = (mode or "").strip().lower()
@@ -253,13 +361,15 @@ def update_settings(mode: str, broker_url: str, actor: str,
     else:
         broker_url = _strip_trailing_gateway(broker_url) if broker_url else ""
     dataplane_path = validate_dataplane_path(dataplane_path)
+    ae = validate_allowed_endpoints(allowed_endpoints)
     ensure_table()
     conn, lock = _conn()
     sql = (f"UPDATE {TABLE} SET mode=?, broker_url=?, "
            f"dataplane_path=COALESCE(?, dataplane_path), "
+           f"allowed_endpoints=COALESCE(?, allowed_endpoints), "
            f"updated_by=?, updated_at=datetime('now'), "
            f"version=version+1 WHERE id=?")
-    args = (mode, broker_url, dataplane_path, actor or "", ROW_ID)
+    args = (mode, broker_url, dataplane_path, ae, actor or "", ROW_ID)
     if lock is not None:
         with lock:
             c = conn.cursor()
@@ -296,10 +406,23 @@ def resolve_target(server_url: str) -> "tuple[str, str, str]":
     if mode == "external":
         base = (server_url or "").strip().rstrip("/")
         if base.startswith(("http://", "https://")):
-            return mode, base + resolve_dataplane_path(s), ""
-        origin = _strip_trailing_gateway(s["broker_url"])
-        return mode, origin + resolve_dataplane_path(s), \
-            ("" if origin else "external_no_url")
+            target = base + resolve_dataplane_path(s)
+            reason = ""
+        else:
+            origin = _strip_trailing_gateway(s["broker_url"])
+            target = origin + resolve_dataplane_path(s)
+            reason = "" if origin else "external_no_url"
+        if reason:
+            return mode, target, reason
+        try:
+            from src.domains.runtime import llm_broker_nodes as _nodes
+            _ready = _nodes.has_ready_node()
+        except Exception as _e:
+            log.warning(f"llm-broker signing gate: node readiness check failed: {_e}")
+            _ready = False
+        if not _ready:
+            return mode, "", "external_node_unconfirmed"
+        return mode, target, ""
     return mode, server_url or "", ""
 
 

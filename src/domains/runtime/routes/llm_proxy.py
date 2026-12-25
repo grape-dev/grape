@@ -2,7 +2,9 @@ from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
 import asyncio
+import hashlib
 import os
+import re
 import threading
 import queue
 import time
@@ -14,12 +16,131 @@ from starlette.background import BackgroundTask
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from src.kernel.config import log
+from src.kernel.config import env_int, log
 from src.domains.runtime.agents.sandbox.llm_broker import LLM_DOMAINS
+from src.domains.runtime.llm_broker_tokens import (
+    TokenError as _TicketTokenError,
+    TokenStoreError as _TicketTokenStoreError,
+)
+from src.domains.runtime.agents.sandbox.llm_cred_selector import cred_tag
+from src.domains.runtime.agents.sandbox.redact import mask_secret_value
+from src.domains.runtime.engine.log_redaction import log_redact_engine, redact_text
 
 _EXTRA = (os.environ.get("GRAPE_LLM_PROXY_EXTRA_DOMAINS", "") or "")
 _ALLOWED_DOMAINS = frozenset(LLM_DOMAINS) | frozenset(
     d.strip() for d in _EXTRA.split(",") if d.strip())
+
+_LLM_API_ENDPOINTS = frozenset({
+    "chat/completions",
+    "responses",
+    "completions",
+    "embeddings",
+    "models",
+    "messages",
+    "complete",
+})
+_LLM_API_PREFIXES = ("models/",)
+_LLM_API_GET_PREFIXES = ("responses/",)
+_VERSION_SEG = ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8")
+
+
+def _collapse_duplicate_version_segments(segs: "list[str]") -> "list[str]":
+    out: "list[str]" = []
+    for s in segs:
+        if out and s in _VERSION_SEG and out[-1] == s:
+            continue
+        out.append(s)
+    return out
+
+
+def _safe_path_segments(path: str) -> "list[str] | None":
+    from src.domains.runtime.llm_broker_settings import safe_path_segments
+    return safe_path_segments(path)
+
+
+def _llm_api_endpoint_allowed(path: str, method: str,
+                             extra: "list | None" = None) -> bool:
+    segs = _safe_path_segments(path)
+    if segs is None:
+        return False
+    segs = _collapse_duplicate_version_segments(segs)
+    if segs and segs[0] in _VERSION_SEG:
+        segs = segs[1:]
+    if not segs:
+        return False
+    seg = "/".join(segs)
+    if seg in _LLM_API_ENDPOINTS:
+        if seg == "responses":
+            return method in ("GET", "POST")
+        return method == "GET" if seg == "models" else method == "POST"
+    for pfx in _LLM_API_PREFIXES:
+        if seg.startswith(pfx):
+            return method == "GET"
+    for pfx in _LLM_API_GET_PREFIXES:
+        if seg.startswith(pfx):
+            return method == "GET"
+    if extra:
+        from src.domains.runtime.llm_broker_settings import extra_endpoint_allowed
+        for m, e in extra:
+            e_norm = (e or "").strip("/") if isinstance(e, str) else ""
+            if (e_norm and (seg == e_norm or seg.startswith(e_norm + "/"))
+                    and method == m and extra_endpoint_allowed(m, e_norm)):
+                return True
+    return False
+
+
+_ENDPOINT_SNAPSHOT_TTL_S = env_int(
+    "GRAPE_LLM_PROXY_ENDPOINT_SNAPSHOT_TTL_S", 3900, minimum=60, maximum=86400)
+_TASK_ENDPOINTS: "dict[str, list]" = {}
+_TASK_ENDPOINTS_EXP: "dict[str, float]" = {}
+_TASK_ENDPOINTS_LOCK = threading.Lock()
+
+
+def _pin_task_endpoints(task_id: str, extra: list) -> list:
+    if not task_id:
+        return list(extra or [])
+    now = time.time()
+    with _TASK_ENDPOINTS_LOCK:
+        if task_id in _TASK_ENDPOINTS and _TASK_ENDPOINTS_EXP.get(task_id, 0) > now:
+            return _TASK_ENDPOINTS[task_id]
+        for t, exp in list(_TASK_ENDPOINTS_EXP.items()):
+            if exp <= now:
+                _TASK_ENDPOINTS.pop(t, None)
+                _TASK_ENDPOINTS_EXP.pop(t, None)
+        val = list(extra or [])
+        _TASK_ENDPOINTS[task_id] = val
+        _TASK_ENDPOINTS_EXP[task_id] = now + _ENDPOINT_SNAPSHOT_TTL_S
+        return val
+
+
+async def _task_endpoint_extra(task_id: str) -> list:
+    now = time.time()
+    with _TASK_ENDPOINTS_LOCK:
+        if task_id in _TASK_ENDPOINTS:
+            if _TASK_ENDPOINTS_EXP.get(task_id, 0) > now:
+                return _TASK_ENDPOINTS[task_id]
+            _TASK_ENDPOINTS.pop(task_id, None)
+            _TASK_ENDPOINTS_EXP.pop(task_id, None)
+    if _dataplane_is_external():
+        log.warning(f"llm-proxy: external endpoint snapshot missing task={task_id}, "
+                    f"code floor only")
+        return []
+    from src.domains.runtime import llm_broker_settings as _s
+    try:
+        extra = await asyncio.to_thread(
+            lambda: _s.allowed_endpoints_list(_s.get_settings()))
+    except Exception as e:
+        log.warning(f"llm-proxy: endpoint extra read failed, code floor only: {e}")
+        extra = []
+    return _pin_task_endpoints(task_id, extra)
+
+
+def _release_task_endpoints(task_id: str) -> None:
+    with _TASK_ENDPOINTS_LOCK:
+        _TASK_ENDPOINTS.pop(task_id, None)
+        _TASK_ENDPOINTS_EXP.pop(task_id, None)
+
+
 from src.domains.runtime.agents.sandbox.token import (
     TokenError,
     TokenExpiredError,
@@ -82,10 +203,44 @@ def _resolve_task_llm(task_id: str) -> dict:
         return {"error": f"task {task_id} not found"}
     user_id, task_repo_key = row[0] or 0, row[1] or ""
     env: dict = {}
-    payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key)
+    _meta: dict = {}
+    payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key, meta=_meta)
     if payload:
         return {"error": str(payload.get("llm_cred_hint") or payload.get("error_code") or "llm credential unavailable")}
+    if _meta:
+        env["llm_cred_meta"] = _meta
     return env
+
+
+def _key_fp(real_key: str) -> str:
+    if not real_key:
+        return ""
+    return hashlib.sha256(real_key.encode()).hexdigest()[:8]
+
+
+_ERR_BODY_MAX = 300
+_ERR_BODY_RAW_MAX = 4000
+_BARE_TOKEN_MIN_LEN = 40
+_BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-\.]{%d,}" % _BARE_TOKEN_MIN_LEN)
+
+
+def _sanitize_upstream_body(content: bytes, real_key: str = "") -> str:
+    try:
+        text = content.decode("utf-8", "replace")
+    except Exception:
+        return ""
+    text = " ".join(text.split())
+    if len(text) > _ERR_BODY_RAW_MAX:
+        text = text[:_ERR_BODY_RAW_MAX]
+    try:
+        text = redact_text(text, log_redact_engine([real_key] if real_key else None))
+    except Exception as _re:
+        log.warning(f"llm-proxy: upstream body redact failed, body dropped: {_re}")
+        return "[redact-unavailable: body dropped]"
+    text = _BARE_TOKEN_RE.sub(lambda m: mask_secret_value(m.group(0)), text)
+    if len(text) > _ERR_BODY_MAX:
+        text = text[:_ERR_BODY_MAX] + "..."
+    return text
 
 
 
@@ -98,6 +253,24 @@ def _dataplane_is_external() -> bool:
 
 _CTRL_CACHE: "OrderedDict[str, tuple[float, dict, str]]" = OrderedDict()
 _CTRL_CACHE_TTL = float(os.environ.get("GRAPE_LLM_BROKER_CACHE_TTL", "60"))
+_NODE_RETIRED = False
+_NODE_RETIRED_REASON = ""
+
+
+def _retire_dataplane_node(reason: str = "") -> None:
+    global _NODE_RETIRED, _NODE_RETIRED_REASON
+    _NODE_RETIRED = True
+    _NODE_RETIRED_REASON = str(reason or "node credential rejected")
+    _CTRL_CACHE.clear()
+    log.warning(f"llm-proxy: dataplane node retired — {_NODE_RETIRED_REASON}")
+
+
+def _reinstate_dataplane_node() -> None:
+    global _NODE_RETIRED, _NODE_RETIRED_REASON
+    if _NODE_RETIRED:
+        log.info("llm-proxy: dataplane node reinstated after control-plane acceptance")
+    _NODE_RETIRED = False
+    _NODE_RETIRED_REASON = ""
 _CTRL_CACHE_MAX = int(os.environ.get("GRAPE_LLM_BROKER_CACHE_MAX", "1024") or 1024)
 
 _PER_TASK_STREAMS = int(os.environ.get("GRAPE_LLM_PROXY_MAX_PER_TASK", "8") or 8)
@@ -117,49 +290,61 @@ def _cache_put(task_id: str, value: dict, ticket_fp: str = "") -> None:
         _CTRL_CACHE.popitem(last=False)
 
 
-async def _resolve_task_llm_via_control_plane(task_id: str) -> dict:
+async def _resolve_token_via_control_plane(token: str) -> dict:
+    if _NODE_RETIRED:
+        return {"error": f"dataplane node retired: {_NODE_RETIRED_REASON or 'credential rejected'}",
+                "error_code": "NODE_RETIRED", "status": 401}
     now = time.time()
-    hit = _CTRL_CACHE.get(task_id)
+    th = hashlib.sha256(token.encode()).hexdigest()
+    hit = _CTRL_CACHE.get(th)
     if hit and now - hit[0] < _CTRL_CACHE_TTL and "error" not in hit[1]:
+        _pin_task_endpoints(hit[1].get("task_id") or "",
+                            hit[1].get("_allowed_endpoints") or [])
         return hit[1]
-    from src.domains.runtime.routes.llm_broker_control import (
-        _ticket_fp,
-        issue_ctrl_ticket,
-    )
     ctrl_base = (os.environ.get("GRAPE_LLM_BROKER_CONTROL_URL", "") or "").strip()
     if not ctrl_base:
         log.error("llm-proxy: external mode but GRAPE_LLM_BROKER_CONTROL_URL unset")
         return {"error": "control-plane url not configured", "status": 503}
     try:
-        _ticket = issue_ctrl_ticket(task_id)
-    except RuntimeError as e:
-        log.error(f"llm-proxy: control-plane ticket issue failed task={task_id}: {e}")
-        return {"error": "control-plane ticket unavailable: configure "
-                         "security.json llm_broker.secret_keys (kid_current) or "
-                         "GRAPE_LLM_TOKEN_SECRET (>=32 chars, distinct from JWT_SECRET)",
-                "status": 503}
-    try:
         async with httpx.AsyncClient(timeout=10.0) as _client:
-            _resp = await _client.get(
-                f"{ctrl_base.rstrip('/')}/api/runtime/llm-broker/resolve",
-                params={"task_id": task_id},
-                headers={"Authorization": f"Bearer {_ticket}",
-                         **_broker_node_header()},
-            )
+            _resp = await _client.post(
+                f"{ctrl_base.rstrip('/')}/api/runtime/llm-broker/resolve-token",
+                json={"token": token},
+                headers={**_node_auth_headers()})
+        if _resp.status_code in (401, 403):
+            _CTRL_CACHE.clear()
+            return {"error": f"token rejected ({_resp.status_code})",
+                    "error_code": "NODE_AUTH_FAILED",
+                    "status": _resp.status_code}
         if _resp.status_code != 200:
-            if _resp.status_code in (401, 403):
-                _CTRL_CACHE.pop(task_id, None)
-            return {"error": f"control-plane resolve http {_resp.status_code}",
-                    "status": _resp.status_code if _resp.status_code in (401, 403) else 502}
+            return {"error": f"control-plane resolve-token http {_resp.status_code}",
+                    "status": 502}
         data = _resp.json()
     except Exception as e:
-        log.warning(f"llm-proxy control-plane resolve failed: {e}")
+        log.warning(f"llm-proxy control-plane resolve-token failed: {e}")
         return {"error": "control-plane unreachable", "status": 502}
     if not data.get("ok"):
-        return {"error": str(data.get("reason") or "resolve rejected"), "status": 502}
-    out = {"_LLM_API_KEY": data.get("_LLM_API_KEY", ""),
-           "_LLM_BASE_URL": data.get("_LLM_BASE_URL", "")}
-    _cache_put(task_id, out, _ticket_fp(_ticket))
+        _code = str(data.get("error_code") or "")
+        _revoked = bool(data.get("revoked"))
+        _reason = str(data.get("reason") or "resolve rejected")
+        _auth_codes = {"TOKEN_EXPIRED", "TOKEN_INVALID", "TOKEN_UNKNOWN",
+                       "TASK_REVOKED", "TASK_NOT_FOUND"}
+        _status = 401 if (_revoked or _code in _auth_codes
+                          or _reason == "token expired") else 502
+        return {"error": _reason, "revoked": _revoked, "error_code": _code,
+                "status": _status}
+    try:
+        _ae = data.get("allowed_endpoints") or []
+        extra = [(str(m).upper(), str(e).strip("/")) for m, e in _ae]
+    except Exception:
+        extra = []
+    out = {"task_id": data.get("task_id", ""),
+           "_LLM_API_KEY": data.get("_LLM_API_KEY", ""),
+           "_LLM_BASE_URL": data.get("_LLM_BASE_URL", ""),
+           "llm_cred_meta": data.get("llm_cred_meta") or {},
+           "_allowed_endpoints": extra}
+    _cache_put(th, out, th[:16])
+    _pin_task_endpoints(out["task_id"], extra)
     return out
 
 
@@ -255,10 +440,8 @@ def _meter_deliver(task_id: str, events) -> int:
             if not ctrl:
                 log.warning(f"llm-proxy meter: no control URL, dropped {len(events)} events")
                 return 0
-            from src.domains.runtime.routes.llm_broker_control import issue_ctrl_ticket
             r = _hx.post(f"{ctrl}/api/runtime/llm-broker/usage", timeout=10,
-                         headers={"Authorization": f"Bearer {issue_ctrl_ticket(task_id)}",
-                                  **_broker_node_header()},
+                         headers={**_node_auth_headers()},
                          json={"task_id": task_id, "events": events})
             if r.status_code != 200:
                 log.warning(f"llm-proxy meter flush rejected: {r.status_code} "
@@ -324,6 +507,22 @@ def _broker_node_header() -> dict:
     return {"X-Broker-Node": node} if node else {}
 
 
+def _node_auth_headers() -> dict:
+    h = _broker_node_header()
+    node_id = (os.environ.get("GRAPE_BROKER_NODE_ID", "") or "").strip()
+    secret = (os.environ.get("GRAPE_BROKER_NODE_SECRET", "") or "").strip()
+    if node_id and secret:
+        h["X-Broker-Node-Id"] = node_id
+        h["Authorization"] = f"Bearer {secret}"
+        fp = (os.environ.get("GRAPE_BROKER_NODE_FINGERPRINT", "") or "").strip()
+        if not fp:
+            from src.domains.runtime import llm_broker_nodes as _nodes
+            fp = _nodes.compute_fingerprint()
+        if fp:
+            h["X-Broker-Node-Fp"] = fp
+    return h
+
+
 def _upstream_base_override() -> str:
     raw = (os.environ.get("GRAPE_LLM_PROXY_UPSTREAM_BASE", "") or "").strip()
     if not raw:
@@ -336,16 +535,36 @@ def _upstream_base_override() -> str:
     return ""
 
 
+def _join_upstream_url(base: str, path: str) -> str:
+    _b = base.rstrip("/")
+    segs = _safe_path_segments(path)
+    if segs is None:
+        raise ValueError("unsafe upstream path")
+    segs = _collapse_duplicate_version_segments(segs)
+    _parts = urlparse(_b)
+    _bp = _parts.path.rstrip("/")
+    if _bp:
+        _base_segs = _collapse_duplicate_version_segments(_bp.lstrip("/").split("/"))
+        _bp = "/" + "/".join(_base_segs) if _base_segs else ""
+        _b = f"{_parts.scheme}://{_parts.netloc}{_bp}" if _parts.scheme else _b
+    if _bp and segs[0] in _VERSION_SEG and _bp.rsplit("/", 1)[-1] == segs[0]:
+        segs = segs[1:]
+    if not segs:
+        raise ValueError("empty upstream path")
+    return f"{_b}/" + "/".join(segs)
+
+
 async def _stream_upstream(request: Request, domain: str, path: str,
                            real_key: str, task_id: str = "",
-                           upstream_base: str = "") -> StreamingResponse | JSONResponse:
+                           upstream_base: str = "",
+                           cred: str = "", model: str = "") -> StreamingResponse | JSONResponse:
     _base_override = _upstream_base_override()
     if _base_override:
         _bp = urlparse(upstream_base).path if upstream_base else ""
         _base = _base_override + _bp
     else:
         _base = upstream_base
-    url = f"{_base.rstrip('/')}/{path}"
+    url = _join_upstream_url(_base, path)
     if request.url.query:
         url += f"?{request.url.query}"
     headers = {
@@ -393,6 +612,11 @@ async def _stream_upstream(request: Request, domain: str, path: str,
         content = await upstream.aread()
         await upstream.aclose()
         await client.aclose()
+        log.warning(
+            f"llm-proxy upstream error: task={task_id} cred={cred or 'unknown'} "
+            f"model={model} domain={domain} upstream={upstream.status_code} "
+            f"ms={_up_ms} bytes={len(content)} key_fp={_key_fp(real_key)} "
+            f"body={_sanitize_upstream_body(content, real_key)!r}")
         _meter_emit(task_id, {"seq": _meter_next_seq(), "domain": domain, "method": request.method,
                               "status": upstream.status_code, "upstream_ms": _up_ms,
                               "stream_bytes": len(content), "client_aborted": 0, "ts": _now_iso()})
@@ -465,44 +689,70 @@ def _wrong_door_response(token: str, request: Request) -> JSONResponse:
 async def llm_proxy_forward(task_id: str, path: str, request: Request):
     token = _bearer_token(request)
     if not token:
+        log.warning(f"llm-proxy reject: task={task_id} reason=missing_token "
+                    f"{request.method} /{path}")
         return JSONResponse(status_code=401, content={"detail": "missing bearer token"})
     if not _dataplane_process():
         try:
             from src.domains.runtime import llm_broker_settings as _lbs
-            _mode = str((_lbs.get_settings() or {}).get("mode") or "")
+            _lbs_settings = await asyncio.to_thread(_lbs.get_settings)
+            _mode = str((_lbs_settings or {}).get("mode") or "")
         except Exception as _e:
             log.warning(f"llm-proxy wrong-door check skipped: settings read failed: {_e}")
             _mode = ""
         if _mode == "external":
             return _wrong_door_response(token, request)
+    _ext_env = None
     try:
         if _dataplane_is_external():
-            from src.domains.runtime.agents.sandbox.token import _verify_local
-            ticket_task, _backend = _verify_local(token)
+            _tok = await _resolve_token_via_control_plane(token)
+            if _tok.get("error"):
+                _status = int(_tok.get("status") or 502)
+                _reason = "token_rejected" if _status in (401, 403) else "resolve_failed"
+                log.warning(f"llm-proxy reject: task={task_id} reason={_reason} "
+                            f"status={_status} code={_tok.get('error_code', '')} "
+                            f"detail={_tok['error']}")
+                _body = {"detail": _tok["error"]}
+                if _tok.get("error_code"):
+                    _body["error_code"] = _tok["error_code"]
+                return JSONResponse(status_code=_status, content=_body)
+            ticket_task, _backend = _tok.get("task_id", ""), "external"
+            _ext_env = _tok
         else:
-            ticket_task, _backend = verify_proxy_token(token)
-    except TokenExpiredError as e:
-        return JSONResponse(status_code=401, content={"detail": str(e)})
-    except TokenError as e:
-        return JSONResponse(status_code=401, content={"detail": str(e)})
-    except RuntimeError as e:
-        log.error(f"llm-proxy: token secret unavailable task={task_id}: {e}")
+            from src.domains.runtime import llm_broker_tokens
+            ticket_task, _backend = await asyncio.to_thread(
+                llm_broker_tokens.lookup_token, token)
+    except _TicketTokenStoreError as e:
+        log.error(f"llm-proxy: token lookup backend error task={task_id}: {e}")
+        _meter_inc("REQUESTS", "unresolved", "503")
         return JSONResponse(status_code=503, content={
-            "detail": "llm proxy token secret unavailable: configure "
-                      "security.json llm_broker.secret_keys (kid_current) or "
-                      "GRAPE_LLM_TOKEN_SECRET (>=32 chars, distinct from JWT_SECRET)",
-            "error_code": "LLM_TOKEN_SECRET_UNAVAILABLE"})
+            "detail": "token lookup failed (store unavailable)"})
+    except _TicketTokenError as e:
+        log.warning(f"llm-proxy reject: task={task_id} reason=token_miss detail={e}")
+        return JSONResponse(status_code=401, content={
+            "detail": "invalid or expired token"})
 
     if ticket_task != task_id:
+        log.warning(f"llm-proxy reject: task={task_id} reason=task_mismatch "
+                    f"ticket_task={ticket_task} {request.method} /{path}")
         return JSONResponse(status_code=403, content={
             "detail": "path task_id does not match ticket",
             "task_id": task_id})
+
+    if not _llm_api_endpoint_allowed(path, request.method,
+                                    extra=await _task_endpoint_extra(task_id)):
+        log.warning(f"llm-proxy reject: task={task_id} reason=endpoint_not_allowed "
+                    f"{request.method} /{path}")
+        return JSONResponse(status_code=404, content={
+            "detail": "endpoint not allowed (LLM inference & model listing only)"})
 
     _acq = asyncio.ensure_future(_SEMAPHORE.acquire())
     _done, _pending = await asyncio.wait({_acq}, timeout=0)
     if _acq not in _done:
         _acq.cancel()
         _meter_inc("REQUESTS", "unresolved", "429")
+        log.info(f"llm-proxy reject: task={task_id} reason=global_concurrency_limit "
+                 f"limit={_MAX_CONCURRENT}")
         return JSONResponse(status_code=429, content={"detail": "llm proxy concurrency limit"})
     _gauge = _metrics()
     if _gauge is not None:
@@ -518,6 +768,8 @@ async def llm_proxy_forward(task_id: str, path: str, request: Request):
             except Exception:
                 pass
         _SEMAPHORE.release()
+        log.info(f"llm-proxy reject: task={task_id} reason=task_concurrency_limit "
+                 f"limit={_PER_TASK_STREAMS}")
         return JSONResponse(status_code=429,
                             content={"detail": "too many concurrent streams for task",
                                      "task_id": task_id,
@@ -549,12 +801,15 @@ async def llm_proxy_forward(task_id: str, path: str, request: Request):
 
     try:
         if _dataplane_is_external():
-            llm_env = await _resolve_task_llm_via_control_plane(task_id)
+            llm_env = _ext_env or {"error": "credential resolve unavailable"}
         else:
             llm_env = await asyncio.to_thread(_resolve_task_llm, task_id)
         if "error" in llm_env:
+            _st = int(llm_env.get("status", 502))
+            log.warning(f"llm-proxy reject: task={task_id} reason=credential_resolve_failed "
+                        f"status={_st} detail={llm_env['error']}")
             return _with_release(JSONResponse(
-                status_code=int(llm_env.get("status", 502)),
+                status_code=_st,
                 content={"detail": llm_env["error"]}))
         real_key = llm_env.get("_LLM_API_KEY", "")
         real_base = (llm_env.get("_LLM_BASE_URL") or "").strip()
@@ -564,17 +819,24 @@ async def llm_proxy_forward(task_id: str, path: str, request: Request):
         else:
             upstream_base = real_base if "//" in real_base else "https://" + real_base
             domain = urlparse(upstream_base).hostname or ""
+        _cred = cred_tag(llm_env.get("llm_cred_meta"))
+        _model = str((llm_env.get("llm_cred_meta") or {}).get("model")
+                     or llm_env.get("_LLM_MODEL") or "")
+        _fp = _key_fp(real_key)
         if domain not in _ALLOWED_DOMAINS:
+            log.warning(f"llm-proxy reject: task={task_id} reason=domain_blocked "
+                        f"domain={domain} cred={_cred} model={_model} key_fp={_fp}")
             return _with_release(JSONResponse(
                 status_code=403,
                 content={"detail": f"domain {domain} not allowed"}))
         if not real_key:
+            log.warning(f"llm-proxy reject: task={task_id} reason=no_credential "
+                        f"domain={domain} cred={_cred} model={_model}")
             return _with_release(JSONResponse(
                 status_code=502, content={"detail": "no llm credential for task"}))
-        log.info(f"llm-proxy: task={task_id} domain={domain} {request.method} /{path}")
         return _with_release(await _stream_upstream(
             request, domain, path, real_key, task_id=task_id,
-            upstream_base=upstream_base))
+            upstream_base=upstream_base, cred=_cred, model=_model))
     except BaseException:
         _release_slot()
         raise

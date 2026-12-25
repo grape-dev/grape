@@ -23,6 +23,7 @@ from src.api.deps import (get_current_user_or_api_key,
                           require_no_session_token,
                           require_no_session_token_or_admin,
                           require_org_member)
+from src.kernel.agent_roles import ROLES, role_to_legacy
 from src.kernel.tags import (MAX_TAG_LEN, encode_tags, oversized_tags,
                              parse_tags, prepare_tags, suggest_tags)
 
@@ -1327,7 +1328,7 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
                        display_name: "str | None" = Form(None)):
     if not isinstance(clear_category, bool):
         clear_category = False
-    VALID_AGENT_TYPES = {"vod", "issue", "coding", "qa", "sre", "chat", "auto"}
+    VALID_AGENT_TYPES = set(role_to_legacy(r) for r in ROLES) | {"chat", "auto"}
     if scope not in ("user", "repo"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "scope 必须为 user 或 repo"})
     if scope == "repo" and not repo:
@@ -1560,7 +1561,7 @@ def delete_skill_by_id(skill_id: int, user: dict = Depends(require_no_session_to
 
     return {"message": f"技能 {skill_name} 已删除"}
 
-VALID_SKILL_AGENT_TYPES = {"vod", "issue", "coding", "qa", "sre", "chat", "auto"}
+VALID_SKILL_AGENT_TYPES = set(role_to_legacy(r) for r in ROLES) | {"chat", "auto"}
 
 @router.post("/by-id/{skill_id}/update", operation_id="skills_update",
              summary="Replace a skill package with a new ZIP (Issue #561)",

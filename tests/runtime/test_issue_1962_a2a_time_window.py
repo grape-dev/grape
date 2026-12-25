@@ -81,11 +81,10 @@ class TestWindowDuplicateWindows:
     def teardown_method(self):
         _clean()
 
-    def test_within_120s_intercepted(self):
+    def test_completed_within_120s_passes(self):
         from src.api.a2a_dispatch_guard import find_window_duplicate
-        seq = _seed_a2a(offset_seconds=60)
-        hit = find_window_duplicate(REPO, ISSUE, "coding", "default", 120)
-        assert hit.get("seq") == seq, hit
+        _seed_a2a(offset_seconds=60)
+        assert find_window_duplicate(REPO, ISSUE, "coding", "default", 120) == {}
 
     def test_two_hours_passes(self):
         from src.api.a2a_dispatch_guard import find_window_duplicate
@@ -97,15 +96,14 @@ class TestWindowDuplicateWindows:
         _seed_a2a(offset_seconds=32400)
         assert find_window_duplicate(REPO, ISSUE, "coding", "default", 120) == {}
 
-    def test_exclude_seq_skips_only_source_event(self):
+    def test_completed_events_skip_window_duplicate(self):
         from src.api.a2a_dispatch_guard import find_window_duplicate
         source = _seed_a2a(offset_seconds=30)
         assert find_window_duplicate(
             REPO, ISSUE, "coding", "default", 120, exclude_seq=source) == {}
-        other = _seed_a2a(offset_seconds=20)
-        hit = find_window_duplicate(
-            REPO, ISSUE, "coding", "default", 120, exclude_seq=source)
-        assert hit.get("seq") == other, hit
+        _seed_a2a(offset_seconds=20)
+        assert find_window_duplicate(
+            REPO, ISSUE, "coding", "default", 120, exclude_seq=source) == {}
 
     def test_active_exclude_seq(self):
         from src.api.a2a_dispatch_guard import find_active_duplicate
@@ -190,11 +188,11 @@ class TestAppendGuardedExclude:
         assert kind == "ok", (kind, value)
         assert isinstance(value, int) and value != source
 
-    def test_atomic_recheck_without_exclude_still_blocks(self):
+    def test_atomic_recheck_completed_releases(self):
         source = _seed_a2a(status="completed", offset_seconds=30)
         kind, value = self._append()
-        assert kind == "duplicate_key", (kind, value)
-        assert value.get("seq") == source, value
+        assert kind == "ok", (kind, value)
+        assert isinstance(value, int) and value != source
 
 
 class TestRedoEndToEnd:
@@ -244,22 +242,22 @@ class TestRedoEndToEnd:
             source = _seed_a2a(status="completed", offset_seconds=30)
             r = self._post(exclude_seq=source)
             assert r.status_code == 200, r.text
-            assert r.json().get("status") == "ok", r.text
-            assert r.json().get("seq") != source, r.text
+            body = r.json()
+            assert body.get("status") in ("ok", "queued"), r.text
+            assert body.get("skipped") != "duplicate_key", r.text
+            assert body.get("seq") != source, r.text
         finally:
             os.environ.pop("DEVOPS_EXECUTION_MODE", None)
 
-    def test_without_exclude_source_event_blocks_end_to_end(self):
+    def test_completed_source_event_dispatches_new_event(self):
         import os
         try:
             source = _seed_a2a(status="completed", offset_seconds=30)
             r = self._post(exclude_seq=0)
             assert r.status_code == 200, r.text
             body = r.json()
-            assert body.get("dedup_kind") == "duplicate_key", r.text
-            assert body.get("already_dispatched") is True, r.text
-            assert body.get("handoff_result") == "ok", r.text
-            assert (body.get("original_event") or {}).get("seq") == source, r.text
+            assert body["seq"] > 0 and body["seq"] != source, r.text
+            assert not body.get("idempotent"), r.text
         finally:
             os.environ.pop("DEVOPS_EXECUTION_MODE", None)
 

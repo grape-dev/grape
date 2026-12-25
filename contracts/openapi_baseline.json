@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 518,
-  "min_endpoint_count": 466,
+  "endpoint_count": 520,
+  "min_endpoint_count": 468,
   "groups": [
     "a2a",
     "agents",
@@ -18,6 +18,7 @@
     "feishu",
     "git-repo",
     "grape",
+    "im",
     "issues",
     "knowledge",
     "obs",
@@ -43,6 +44,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merge dev into fix/req-center-list-latency-dev: combine PR subscription summary endpoints (#7789/#7799) with dev contract",
-  "source_commit": "unknown"
+  "change_reason": "merge #4547 llm-broker admin/control/dataplane endpoints and node fingerprint fields with #7901 notify-prefs 5 operations",
+  "source_commit": "f55d3465033aee57c7955ec52fd8774b5c7f8f66"
 }

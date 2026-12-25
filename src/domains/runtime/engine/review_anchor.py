@@ -24,6 +24,74 @@ def same_commit(left: str, right: str) -> bool:
     return a.startswith(b)
 
 
+HEAD_RECONCILE_CONSISTENT = "consistent"
+HEAD_RECONCILE_TIP_ONLY = "tip_only"
+HEAD_RECONCILE_PULLS_LAG = "pulls_lag"
+HEAD_RECONCILE_DIVERGED = "diverged"
+HEAD_RECONCILE_TIP_UNRESOLVED = "tip_unresolved"
+
+HEAD_RECONCILE_PASS_STATUSES = frozenset((
+    HEAD_RECONCILE_CONSISTENT, HEAD_RECONCILE_TIP_ONLY, HEAD_RECONCILE_PULLS_LAG))
+
+
+def reconcile_head_sources(branch_tip_sha: str, pulls_head_sha: str, *,
+                           current_sha: str = "", tip_source: str = "",
+                           pulls_source: str = "pulls.get:head.sha",
+                           read_at: str = "", recheck=None) -> dict:
+    tip = (branch_tip_sha or "").strip()
+    pulls = (pulls_head_sha or "").strip()
+    current = (current_sha or "").strip()
+    stamp = str(read_at or "").strip() or datetime.now(timezone.utc).isoformat()
+    evidence = {
+        "branch_tip_sha": tip,
+        "branch_tip_source": str(tip_source or ""),
+        "pulls_head_sha": pulls,
+        "pulls_head_source": str(pulls_source or ""),
+        "current_sha": current,
+        "read_at": stamp,
+    }
+    rechecked = False
+
+    def _status(name: str, reason: str = "") -> dict:
+        return {"status": name, "pass": name in HEAD_RECONCILE_PASS_STATUSES,
+                "authoritative_sha": evidence["branch_tip_sha"] or current or pulls,
+                "evidence": evidence, "reason": reason, "rechecked": rechecked}
+
+    if not tip:
+        return _status(HEAD_RECONCILE_TIP_UNRESOLVED, "branch_tip_unresolved")
+
+    def _read_sources():
+        nonlocal tip, pulls, rechecked
+        if not callable(recheck):
+            return
+        rechecked = True
+        got = recheck() or {}
+        new_tip = str(got.get("branch_tip_sha") or "").strip()
+        new_pulls = str(got.get("pulls_head_sha") or "").strip()
+        if new_tip:
+            tip = new_tip
+            evidence["branch_tip_sha"] = tip
+        if new_pulls:
+            pulls = new_pulls
+            evidence["pulls_head_sha"] = pulls
+        evidence["rechecked_at"] = datetime.now(timezone.utc).isoformat()
+
+    if not pulls:
+        return _status(HEAD_RECONCILE_TIP_ONLY, "pulls_head_missing")
+    if same_commit(tip, pulls):
+        return _status(HEAD_RECONCILE_CONSISTENT)
+    _read_sources()
+    if same_commit(tip, pulls):
+        return _status(HEAD_RECONCILE_CONSISTENT, "recheck_reconciled")
+    if current and same_commit(tip, current):
+        return _status(HEAD_RECONCILE_PULLS_LAG, "pulls_snapshot_lag")
+    if current and same_commit(pulls, current):
+        return _status(HEAD_RECONCILE_DIVERGED, "head_sources_diverged")
+    if not current:
+        return _status(HEAD_RECONCILE_TIP_ONLY, "pulls_head_differs_authority")
+    return _status(HEAD_RECONCILE_DIVERGED, "head_sources_diverged")
+
+
 def evaluate_anchor(injected_sha: str, live_sha: str, live_reason: str = "") -> dict:
     injected = (injected_sha or "").strip().lower()
     live = (live_sha or "").strip().lower()
@@ -164,18 +232,41 @@ def record_anchor_observation(seq, key: str, obs: dict) -> None:
 
 
 def compose_fallback_comment(expected_sha: str, actual_sha: str, *,
-                             pr_number="", reason: str = "") -> str:
+                             pr_number="", reason: str = "",
+                             evidence: dict | None = None) -> str:
     exp = (expected_sha or "").strip() or "-"
     act = (actual_sha or "").strip() or "-"
     _reason = (reason or "delivery_head_unrefreshable").strip()
-    return (
-        "锚点一致性校验未通过，本轮未产出审查结论（finding），以免在旧树上产出伪结论。\n\n"
-        f"- 入队锚点 sha（派发时 pulls head）：`{exp}`\n"
-        f"- 执行时 pulls head sha：`{act}`\n"
-        f"- 失败原因：{_reason}\n\n"
-        "说明：工作区未能对齐到执行时 `pulls get` 的 head sha（可能 PR head 在派发后持续前移）。"
-        "请确认 PR head 是否仍在变化后重试。"
-    )
+    _ev = evidence if isinstance(evidence, dict) else {}
+    _diverged = (HEAD_RECONCILE_DIVERGED in _reason
+                 or "diverged" in _reason)
+    _tip = str(_ev.get("branch_tip_sha") or "").strip()
+    _pulls = str(_ev.get("pulls_head_sha") or "").strip()
+    _tip_src = str(_ev.get("branch_tip_source") or "").strip()
+    _pulls_src = str(_ev.get("pulls_head_source") or "").strip()
+    _read_at = str(_ev.get("read_at") or "").strip()
+    if _diverged:
+        lead = ("锚点真实分叉：实时分支 tip 与 `pulls get` head.sha 经受控复核后仍不一致，"
+                "且实际检出 head 不在权威 tip 上，本轮未产出审查结论（finding）。")
+        tail = ("说明：这是真实分叉（非瞬时快照滞后），请先核对 PR head 与分支 tip 的对应"
+                "关系并重新推送/发起审查后再试。")
+    elif _reason.startswith(HEAD_RECONCILE_TIP_UNRESOLVED):
+        lead = ("锚点一致性校验未完成：未能读取实时分支 tip，本轮未产出审查结论（finding），"
+                "以免在未核验的旧树上产出伪结论。")
+        tail = "说明：请稍后重试；仍无法读取实时分支 tip 时请人工核对 PR head。"
+    else:
+        lead = "锚点一致性校验未通过，本轮未产出审查结论（finding），以免在旧树上产出伪结论。"
+        tail = ("说明：工作区未能对齐到权威交付 head（可能 PR head 在派发后持续前移或"
+                "对齐失败）。请确认 PR head 是否仍在变化后重试。")
+    lines = [lead, "", f"- 权威分支 tip sha：`{_tip or exp}`"
+                        + (f"（来源：{_tip_src}）" if _tip_src else ""),
+             f"- `pulls get` head.sha：`{_pulls or act}`"
+                        + (f"（来源：{_pulls_src}）" if _pulls_src else "")]
+    if _read_at:
+        lines.append(f"- 对账时点：{_read_at}")
+    lines.append(f"- 失败原因：{_reason}")
+    lines += ["", tail]
+    return "\n".join(lines)
 
 
 def _resolve_bot_token(repo_key: str, token: str) -> str:
@@ -193,7 +284,8 @@ def _resolve_bot_token(repo_key: str, token: str) -> str:
 def post_fallback_pr_comment(repo_key: str, repository: str, pr_number,
                              expected_sha: str, actual_sha: str, *,
                              reason: str = "", token: str = "",
-                             agent_type: str = "qa") -> bool:
+                             agent_type: str = "qa",
+                             evidence: dict | None = None) -> bool:
     if not repo_key or not pr_number:
         return False
     bot_token = _resolve_bot_token(repo_key, token)
@@ -202,7 +294,8 @@ def post_fallback_pr_comment(repo_key: str, repository: str, pr_number,
                     f"repo={repo_key} pr=#{pr_number}")
         return False
     body = compose_fallback_comment(expected_sha, actual_sha,
-                                    pr_number=pr_number, reason=reason)
+                                    pr_number=pr_number, reason=reason,
+                                    evidence=evidence)
     try:
         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_pr
         _post_result_to_pr(repository or repo_key.split(":", 1)[-1], str(pr_number),
@@ -231,7 +324,8 @@ def post_fallback_for_exception(err, repo_key: str, *, repository: str = "",
             anchor.get("anchor_expected_sha", ""),
             anchor.get("anchor_actual_sha", ""),
             reason=getattr(err, "reason", ""), token=token,
-            agent_type=agent_type or "qa")
+            agent_type=agent_type or "qa",
+            evidence=anchor.get("head_evidence") or {})
     except Exception as e:
         log.warning(f"{log_prefix}review anchor fallback comment failed: {e}")
         return False

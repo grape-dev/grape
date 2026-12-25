@@ -9,7 +9,7 @@
 # 与主控同机部署是阶段 1 的形态；阶段 2 池化时 CONTROL_URL 改指控制面私网地址，
 # 并落到「独立监听 + 安全组只对 proxy 段」（2026-12-09 用户裁定）。
 [Unit]
-Description=Grape LLM Broker Dataplane (loopback :8095)
+Description=Grape LLM Broker Dataplane (loopback :8085)
 After=network.target grape-worker-server.service
 Wants=grape-worker-server.service
 
@@ -19,7 +19,7 @@ WorkingDirectory=/opt/grape
 Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_LLM_BROKER_MODE=external
 Environment=GRAPE_LLM_BROKER_DATAPLANE=1
-Environment=GRAPE_LLM_BROKER_PORT=8095
+Environment=GRAPE_LLM_BROKER_PORT=8085
 # 环回显式钉住：不依赖代码默认值（默认已在代码里，这里再钉一次防被 grape.env 覆盖）
 Environment=GRAPE_LLM_BROKER_HOST=127.0.0.1
 Environment=GRAPE_LLM_BROKER_CONTROL_URL=http://127.0.0.1:38083
@@ -30,7 +30,9 @@ Environment=GRAPE_BROKER_NODE=broker-1
 # 未设=零开销不附着）。采样配置登记进 llm_broker.env；观测栈未部署的实例留空即关。
 #Environment=GRAPE_PYROSCOPE_ENDPOINT=http://127.0.0.1:4040
 #Environment=GRAPE_OTLP_ENDPOINT=http://127.0.0.1:4317
-# 独立 env 文件：只放 secret 与控制面地址，**不要** include grape.env
+# 独立 env 文件：只放节点凭据与控制面地址，**不要** include grape.env。
+# GRAPE_BROKER_NODE_ID / GRAPE_BROKER_NODE_SECRET 必填（缺任一 ExecStart
+# 启动即 exit 2）；旧 GRAPE_LLM_TOKEN_SECRET 已退役，无需配置。
 EnvironmentFile=/etc/grape/llm_broker.env
 MemoryAccounting=yes
 # 内存限额 <undecided: 需数据面 RSS 峰值与并发流实测>——该进程持凭据缓存与

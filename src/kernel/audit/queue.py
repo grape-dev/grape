@@ -157,9 +157,9 @@ class SpoolAuditStore:
 
     def write(self, event: AuditEvent) -> None:
         row = event.to_row()
-        from .mask import mask_payload
+        from .mask import mask_detail_payload
 
-        row["detail"] = mask_payload(row.get("detail") or {})
+        row["detail"] = mask_detail_payload(row.get("detail") or {})
         if enqueue_row(self._spool_dir, self.caller, row, self._on_error):
             self._written += 1
             _inc("write", {"result": "queued"})

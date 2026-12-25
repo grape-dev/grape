@@ -3370,7 +3370,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "session_only"
       }
     },
     "/api/repos/{owner}/{repo}/workspace": {
@@ -3444,7 +3444,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "session_only"
       }
     },
     "/api/authz/api-tokens": {
@@ -38566,6 +38566,248 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/im/notify-prefs": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Get user notification preferences",
+        "operationId": "im_notify_prefs_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "put": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Update user notification preferences",
+        "operationId": "im_notify_prefs_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotifyPrefBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/notify-prefs/repos/{repo_key}": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Get repository notification override",
+        "operationId": "im_notify_pref_repo_get",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "put": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Update repository notification override",
+        "operationId": "im_notify_pref_repo_put",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotifyPrefBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "delete": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Delete repository notification override",
+        "operationId": "im_notify_pref_repo_delete",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/im/notify-test": {
       "post": {
         "tags": [
@@ -44271,6 +44513,66 @@
         "type": "object",
         "title": "NewConversationBody"
       },
+      "NodeCreateIn": {
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 2,
+            "title": "Node Id"
+          },
+          "group_label": {
+            "type": "string",
+            "title": "Group Label",
+            "default": ""
+          },
+          "fp_sha256": {
+            "type": "string",
+            "title": "Fp Sha256",
+            "default": ""
+          },
+          "fp_exempt": {
+            "type": "boolean",
+            "title": "Fp Exempt",
+            "default": false
+          },
+          "note": {
+            "type": "string",
+            "title": "Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "node_id"
+        ],
+        "title": "NodeCreateIn"
+      },
+      "NodeFpBindIn": {
+        "properties": {
+          "fp_sha256": {
+            "type": "string",
+            "minLength": 16,
+            "title": "Fp Sha256"
+          }
+        },
+        "type": "object",
+        "required": [
+          "fp_sha256"
+        ],
+        "title": "NodeFpBindIn"
+      },
+      "NodeOpIn": {
+        "properties": {
+          "actor_note": {
+            "type": "string",
+            "title": "Actor Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "NodeOpIn"
+      },
       "NotificationPrefs": {
         "properties": {
           "issues": {
@@ -44306,6 +44608,100 @@
         },
         "type": "object",
         "title": "NotificationPrefs"
+      },
+      "NotifyPrefBody": {
+        "properties": {
+          "master": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Master"
+          },
+          "kind_task": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Task"
+          },
+          "kind_awaiting": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Awaiting"
+          },
+          "kind_pending_review": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Pending Review"
+          },
+          "kind_done": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Done"
+          },
+          "kind_error": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Error"
+          },
+          "kind_handoff_alert": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Handoff Alert"
+          },
+          "kind_pipeline_failed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Pipeline Failed"
+          }
+        },
+        "type": "object",
+        "title": "NotifyPrefBody"
       },
       "NotifyTestBody": {
         "properties": {
@@ -46634,6 +47030,17 @@
               }
             ],
             "title": "Dataplane Path"
+          },
+          "allowed_endpoints": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Endpoints"
           }
         },
         "type": "object",
@@ -48963,6 +49370,8 @@
       "/api/git-repo/{owner}/{repo}/pulls/{number}/materialize",
       "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh",
       "/api/git-repo/{owner}/{repo}/review-materials",
+      "/api/im/notify-prefs",
+      "/api/im/notify-prefs/repos/{repo_key}",
       "/api/issues/{issue_id}/qa-conclusion",
       "/api/issues/{issue_id}/reactivate",
       "/api/issues/{issue_id}/workspace/rebuild",
@@ -49240,7 +49649,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 511,
+  "x-endpoint-count": 513,
   "x-groups": [
     "a2a",
     "agents",
@@ -49257,6 +49666,7 @@
     "feishu",
     "git-repo",
     "grape",
+    "im",
     "issues",
     "knowledge",
     "obs",
@@ -49282,8 +49692,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "unknown",
-  "x-generated-at": "2026-12-24T15:55:56.559958+00:00",
-  "change_reason": "merge dev into fix/req-center-list-latency-dev: combine PR subscription summary endpoints (#7789/#7799) with dev contract",
-  "updated_at": "2026-12-24T15:56:27.454595+00:00"
+  "x-source-commit": "f55d3465033aee57c7955ec52fd8774b5c7f8f66",
+  "x-generated-at": "2026-12-25T05:50:36.186894+00:00",
+  "change_reason": "merge #4547 llm-broker admin/control/dataplane endpoints and node fingerprint fields with #7901 notify-prefs 5 operations",
+  "updated_at": "2026-12-25T05:51:07.905676+00:00"
 }

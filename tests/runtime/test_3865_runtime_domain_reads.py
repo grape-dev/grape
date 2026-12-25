@@ -445,7 +445,7 @@ class TestA2AGateDegradeEndpoint:
                 "INSERT INTO events (repo_key, issue_id, event_type, agent_type, title,"
                 " status, idempotency_key) VALUES"
                 " ('gitcode:owner/repo', '#5', 'a2a_event', 'coding', 'seeded',"
-                " 'completed', 'idem-3865-hit')")
+                " 'running', 'idem-3865-hit')")
             db.commit()
 
         resp = client.post("/api/a2a", json={

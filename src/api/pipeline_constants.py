@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 
+from src.kernel.agent_roles import ROLES, role_to_legacy
+
 DEFAULT_CONFIRM_MINUTES = 10
 
 NO_CODE_CHANGE_RE = re.compile(
@@ -26,7 +28,7 @@ RESUMABLE_ISSUE_STATUSES = (
 MARKABLE_PAUSE_STATUSES = ("active", "processing", "pending_review")
 MANUAL_ISSUE_STAGE = PAUSED_ISSUE_STATUSES[0]
 
-DISPATCHABLE_AGENTS = ("vod", "issue", "coding", "qa", "sre")
+DISPATCHABLE_AGENTS = tuple(role_to_legacy(r) for r in ROLES)
 
 REPLAY_BLOCKING_EVENT_STATUSES = ("completed", "cancelled")
 TERMINAL_EVENT_REPLAY_REASON = "terminal_event_replay"

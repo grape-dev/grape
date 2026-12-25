@@ -2696,9 +2696,11 @@ def _get_issue_title(repo_key: str, issue_number: int) -> str:
     }
     def _is_placeholder(t):
         return not t or t in _EVENT_TYPE_NAMES or t.startswith("A2A:") or t.startswith("A2A (订阅):")
+    from src.domains.runtime.vcs.event_types import ALL_ISSUE_EVENTS
     with runtime_read(_rt_db) as c:
         try:
-            row = _issue_repo.select_latest_event_title(c, repo_key, f"#{issue_number}")
+            row = _issue_repo.select_latest_event_title(
+                c, repo_key, f"#{issue_number}", tuple(ALL_ISSUE_EVENTS))
             if row:
                 t = row[0] or ""
                 if not _is_placeholder(t):

@@ -12,7 +12,7 @@ def test_dataplane_has_no_internal_info_endpoint():
     src = (ROOT / "scripts/grape-broker-run.py").read_text(encoding="utf-8")
     assert "_internal" not in src, "数据面进程不得再出现 _internal 端点"
     pub = src[src.index('@app.get("/healthz")'):src.index('return app')]
-    assert 'return {"ok": True}' in pub
+    assert 'return {"ok": True, "name": "llm-proxy"}' in pub
 
 
 def test_public_healthz_leaks_no_topology():
@@ -43,7 +43,7 @@ def test_probe_url_is_origin_plus_current_prefix(monkeypatch):
         status_code = 200
 
         def json(self):
-            return {"ok": True}
+            return {"ok": True, "name": "llm-proxy"}
 
     def _get(url, timeout=None):
         hit["url"] = url
@@ -79,7 +79,7 @@ def test_probe_accepts_draft_before_save(monkeypatch):
         status_code = 200
 
         def json(self):
-            return {"ok": True}
+            return {"ok": True, "name": "llm-proxy"}
 
     monkeypatch.setattr("httpx.get", lambda url, timeout=None: (hit.__setitem__("url", url) or _Resp()))
     cur = {"broker_url": "http://saved.example.com", "dataplane_path": ""}
@@ -125,11 +125,29 @@ def test_probe_rejects_nginx_fallback_html(monkeypatch):
         text = '{"ok": true}'
 
         def json(self):
-            return {"ok": True}
+            return {"ok": True, "name": "llm-proxy"}
 
     monkeypatch.setattr("httpx.get", lambda url, timeout=None: _Resp2())
     out = adm.probe_llm_broker(body=None, user={})
     assert out["ok"] is True and out["reason"] == ""
+
+
+def test_probe_rejects_ok_true_without_llm_proxy_name(monkeypatch):
+    class _Resp:
+        status_code = 200
+        text = '{"ok": true}'
+
+        def json(self):
+            return {"ok": True}
+
+    monkeypatch.setattr("httpx.get", lambda url, timeout=None: _Resp())
+    cur = {"broker_url": "http://saved.example.com", "dataplane_path": "/llm-gw"}
+    monkeypatch.setattr(
+        "src.domains.runtime.llm_broker_settings.get_settings",
+        lambda force=False: {**cur, "mode": "external"})
+    out = adm.probe_llm_broker(body=None, user={})
+    assert out["ok"] is False, "其它服务的 ok:true 被当成 llm-proxy 探测通过"
+    assert "llm-proxy healthz contract" in out["reason"]
 
 
 def test_probe_rejects_explicitly_empty_origin_draft(monkeypatch):
@@ -137,7 +155,7 @@ def test_probe_rejects_explicitly_empty_origin_draft(monkeypatch):
         status_code = 200
 
         def json(self):
-            return {"ok": True}
+            return {"ok": True, "name": "llm-proxy"}
 
     monkeypatch.setattr("httpx.get", lambda url, timeout=None: _Resp())
     monkeypatch.setattr(

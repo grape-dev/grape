@@ -327,6 +327,8 @@ _QUICK_CMD_HELP = (
     "/task — 任务列表\n"
     "/new — 新建会话\n"
     "/where — 当前位置\n"
+    "/notify — 通知偏好（私聊）：/notify off|on [类别] · /notify repo <仓库> off|on [类别]|clear · /notify reset\n"
+    "中文别名：通知状态 / 通知关全部 / 通知开启 <类别> / 通知仓库 <仓库> 查看\n"
     "/help — 本帮助"
 )
 

@@ -3,6 +3,7 @@ from src.kernel.audit.decorators import audited
 
 import asyncio
 import base64
+import os
 import re
 from typing import AsyncIterator
 
@@ -42,6 +43,90 @@ _UPSTREAM_TRANSPORT: httpx.AsyncBaseTransport | None = None
 
 _SERVICE_RE = re.compile(r"^git-(upload|receive)-pack$")
 _MAX_TIMEOUT = 600.0
+_RECEIVE_PACK_HEAD_LIMIT = int(os.environ.get(
+    "GRAPE_RECEIVE_PACK_HEAD_LIMIT", "65536"))
+
+
+def _session_task_id(user: dict) -> str:
+    key = str(user.get("session_key") or "")
+    if ":" in key:
+        return key.split(":", 1)[1]
+    return key
+
+
+def _find_flush_pkt(buf: bytes, start: int = 0) -> int:
+    pos = start
+    while pos + 4 <= len(buf):
+        hex_len = buf[pos:pos + 4]
+        try:
+            pkt_len = int(hex_len, 16)
+        except ValueError:
+            return -1
+        if pkt_len == 0:
+            return pos
+        if pkt_len < 4:
+            return -1
+        pos += pkt_len
+    return -1
+
+
+async def _buffer_receive_pack_head(stream) -> tuple[bytes, object]:
+    prefix = bytearray()
+    iterator = stream.__aiter__()
+    while True:
+        try:
+            chunk = await iterator.__anext__()
+        except StopAsyncIteration:
+            break
+        prefix += chunk
+        if _find_flush_pkt(bytes(prefix)) >= 0 or len(prefix) >= _RECEIVE_PACK_HEAD_LIMIT:
+            break
+
+    async def _rest():
+        async for chunk in iterator:
+            yield chunk
+
+    return bytes(prefix), _rest()
+
+
+async def _body_with_prefix(prefix: bytes, rest) -> AsyncIterator[bytes]:
+    if prefix:
+        yield prefix
+    async for chunk in rest:
+        yield chunk
+
+
+async def _receive_pack_head_ref_check(user: dict, repo_key: str,
+                                       ref_names: list[str]) -> dict:
+    from src.domains.runtime.engine.branch_guard import check_receive_pack_refs
+    task_id = _session_task_id(user)
+    if not task_id:
+        return {"blocked": False}
+    try:
+        from src.domains.runtime.engine.service import get_task
+        task = await asyncio.to_thread(get_task, task_id)
+    except Exception as e:
+        log.warning(f"git_proxy receive-pack task lookup failed repo={repo_key}: {e}")
+        return {"blocked": True, "reason": "task_lookup_failed",
+                "message": "任务归因异常，已阻断本次推送（fail-closed）"}
+    if not task:
+        return {"blocked": False}
+    _tk_repo = str(task.get("repo_key") or "")
+    if _tk_repo and _tk_repo != repo_key:
+        return {"blocked": False}
+    cwd = str(task.get("cwd") or "")
+    if not cwd:
+        return {"blocked": False}
+    try:
+        verdict = await asyncio.to_thread(check_receive_pack_refs, ref_names, cwd)
+    except Exception as e:
+        log.warning(f"git_proxy receive-pack head.ref check failed repo={repo_key}: {e}")
+        return {"blocked": True, "reason": "consistency_check_failed",
+                "message": "推送分支一致性校验异常，已阻断本次推送（fail-closed）"}
+    if verdict.get("checked") and not verdict.get("ok"):
+        return {"blocked": True, "reason": verdict.get("reason"),
+                "message": verdict.get("message") or "branch head.ref mismatch"}
+    return {"blocked": False}
 
 
 def _basic_password(request: Request) -> str:
@@ -250,12 +335,26 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
     if request.url.query:
         url += "?" + request.url.query
 
+    content = request.stream()
+    if suffix == "git-receive-pack":
+        from src.domains.runtime.engine.branch_guard import parse_receive_pack_refs
+        _prefix, _rest = await _buffer_receive_pack_head(request.stream())
+        _ref_names = parse_receive_pack_refs(_prefix)
+        _verdict = await _receive_pack_head_ref_check(user, repo_key, _ref_names)
+        if _verdict.get("blocked"):
+            _audit_access(user, repo_key, request, 403)
+            return JSONResponse(status_code=403, content={
+                "code": 403, "error_code": "BRANCH_HEAD_REF_MISMATCH",
+                "message": _verdict.get("message") or "推送分支与 PR 目标分支不一致，已阻断",
+                "reason": _verdict.get("reason") or ""})
+        content = _body_with_prefix(_prefix, _rest)
+
     headers = _upstream_headers(request, repo_key, upstream_token)
     timeout = httpx.Timeout(_MAX_TIMEOUT, connect=15.0, read=_MAX_TIMEOUT)
     client = httpx.AsyncClient(transport=_UPSTREAM_TRANSPORT, timeout=timeout)
     try:
         upstream_req = client.build_request(
-            request.method, url, headers=headers, content=request.stream())
+            request.method, url, headers=headers, content=content)
         resp = await client.send(upstream_req, stream=True)
     except Exception as e:
         await client.aclose()

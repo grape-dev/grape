@@ -211,6 +211,8 @@ def install_request_middleware(app: FastAPI) -> None:
                         _log.debug(msg, extra=extra)
                 elif status in (403, 404):
                     _log.debug(msg, extra=extra)
+                elif status < 400 and path.startswith("/api/llm-proxy/"):
+                    _log.debug(msg, extra=extra)
                 elif status >= 400:
                     _log.warning(msg, extra=extra)
                 else:

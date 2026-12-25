@@ -662,7 +662,7 @@ def _ensure_content_branch(work: str, *, run, token: str, scheme: str) -> bool:
 
     migrated = 0
     for ref in legacy_refs:
-        tree = run(["-C", work, "ls-tree", "-r", "--name-only", ref],
+        tree = run(["-c", "core.quotePath=false", "-C", work, "ls-tree", "-r", "--name-only", ref],
                    token=token, timeout=120, scheme=scheme)
         if tree is None or tree.returncode != 0:
             continue

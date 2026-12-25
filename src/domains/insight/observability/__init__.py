@@ -102,6 +102,7 @@ from src.kernel.beta_apply_metrics import install as _install_beta_apply_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
 from src.kernel.im_seen_metrics import install as _install_im_seen_metrics
 from src.kernel.im_dedup_metrics import install as _install_im_dedup_metrics
+from src.kernel.im_notify_pref_metrics import install as _install_im_notify_pref_metrics
 from src.kernel.codearts_metrics import install as _install_codearts_metrics
 from src.kernel.audit.metrics import install as _install_audit_metrics
 from src.kernel.scene_skill_scope_metrics import install as _install_scene_skill_scope_metrics
@@ -121,6 +122,7 @@ _install_beta_apply_metrics(registry)
 _install_runs_dedupe_metrics(registry)
 _install_im_seen_metrics(registry)
 _install_im_dedup_metrics(registry)
+_install_im_notify_pref_metrics(registry)
 _install_startup_metrics(registry)
 _install_comment_metrics(registry)
 _install_release_guard_metrics(registry)

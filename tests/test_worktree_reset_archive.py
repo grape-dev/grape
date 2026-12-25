@@ -162,13 +162,16 @@ def test_untracked_archived_then_cleanup_allowed(repo):
     assert rec and rec["worktree_reset"] is True
     assert rec["reset_reason"] == "sweep_done_issue"
     assert rec["archived_at"]
-    assert os.path.isfile(rec["bundle_path"]), "bundle 必须落盘"
+    assert rec["bundle"]["status"] == "skipped"
+    assert rec["bundle_path"] == "" and rec["bundle_size"] == 0
     assert rec["untracked"] == ["packages/newpkg/a.py"]
     assert rec["untracked_snapshot"] == ["packages/newpkg/a.py"]
-    archive_dir = os.path.dirname(rec["bundle_path"])
+    archive_dir = rec["archive_dir"]
     snap = os.path.join(archive_dir, "untracked", "packages", "newpkg", "a.py")
     assert os.path.isfile(snap) and open(snap, encoding="utf-8").read() == "impl\n"
     assert os.path.isfile(os.path.join(archive_dir, wg.MANIFEST_NAME))
+    assert not os.path.exists(os.path.join(archive_dir, wg.BUNDLE_NAME)), \
+        "skipped 归档不得残留 bundle 文件"
 
 
 def test_unpushed_commit_recovers_from_bundle(repo):
@@ -209,19 +212,18 @@ def test_archive_bundle_failure_refuses_cleanup(repo, monkeypatch):
     with open(os.path.join(wt, "new.txt"), "w", encoding="utf-8") as f:
         f.write("x\n")
     monkeypatch.setattr(repogit, "bundle_create",
-                        lambda wt_dir, path, token="": (False, "disk full"))
+                        lambda wt_dir, path, token="": (False, "disk full", {}))
     assert repogit.cleanup_issue_worktree(repo, "coding", "7") is False
     assert os.path.isdir(wt), "归档失败必须保留 worktree"
     assert wg.load_reset_record(repo, "7", "coding") is None
 
 
 def test_bundle_verify_failure_refuses_cleanup(repo, monkeypatch):
-    wt = _wt(repo)
-    with open(os.path.join(wt, "new.txt"), "w", encoding="utf-8") as f:
-        f.write("x\n")
+    wt = _wt(repo, "9")
+    _commit(wt, "unpushed work", ("verify-fail.txt", "x\n"))
     monkeypatch.setattr(repogit, "bundle_verify",
                         lambda wt_dir, path, token="": False)
-    assert repogit.cleanup_issue_worktree(repo, "coding", "7") is False
+    assert repogit.cleanup_issue_worktree(repo, "coding", "9") is False
     assert os.path.isdir(wt)
 
 
@@ -332,7 +334,7 @@ def test_guard_issue_workdir_removal_refuses_on_archive_failure(repo, ws, monkey
     with open(os.path.join(wt, "new.txt"), "w", encoding="utf-8") as f:
         f.write("x\n")
     monkeypatch.setattr(repogit, "bundle_create",
-                        lambda wt_dir, path, token="": (False, "io error"))
+                        lambda wt_dir, path, token="": (False, "io error", {}))
     assert wg.guard_issue_workdir_removal(wt, reason="zombie_ttl") is False
     assert os.path.isdir(wt)
 
@@ -391,14 +393,9 @@ def test_untracked_oversize_file_refuses_cleanup(repo):
     rec = wg.load_reset_record(repo, "27", "coding")
     assert rec is None, "归档不完整不得产 reset 记录（避免误告知已保全）"
     archive_root = wg.reset_archive_root(repo)
-    manifests = []
-    for root, _dirs, files in os.walk(archive_root):
-        if wg.MANIFEST_NAME in files:
-            manifests.append(os.path.join(root, wg.MANIFEST_NAME))
-    assert manifests, "不完整归档仍需写 manifest 供事后取证"
-    data = json.load(open(manifests[0], encoding="utf-8"))
-    assert data["archive_complete"] is False
-    assert any(s.get("reason") == "too_large" for s in data["untracked_skipped"])
+    import glob
+    manifests = glob.glob(os.path.join(archive_root, "*", "*", wg.MANIFEST_NAME))
+    assert not manifests, "不完整归档不留残档（QA #2098 F2），manifest 不得残留"
 
 
 def test_untracked_file_count_cap_refuses_cleanup(repo, monkeypatch):
@@ -461,7 +458,7 @@ def test_mark_consumed_keeps_archive_manifest(repo):
         f.write("x\n")
     assert repogit.cleanup_issue_worktree(repo, "coding", "30") is True
     rec = wg.load_reset_record(repo, "30", "coding")
-    manifest = os.path.join(os.path.dirname(rec["bundle_path"]), wg.MANIFEST_NAME)
+    manifest = os.path.join(rec["archive_dir"], wg.MANIFEST_NAME)
     before = json.load(open(manifest, encoding="utf-8"))
     assert wg.mark_reset_record_consumed(repo, "30", "coding", task_id="t_x") is True
     after = json.load(open(manifest, encoding="utf-8"))
@@ -548,9 +545,9 @@ def test_archive_dir_and_artifacts_private(repo):
         f.write("TOKEN=placeholder\n")
     assert repogit.cleanup_issue_worktree(repo, "coding", "35") is True
     rec = wg.load_reset_record(repo, "35", "coding")
-    archive_dir = os.path.dirname(rec["bundle_path"])
+    archive_dir = rec["archive_dir"]
     assert oct(os.stat(archive_dir).st_mode & 0o777) == oct(0o700)
-    assert oct(os.stat(rec["bundle_path"]).st_mode & 0o777) == oct(0o600)
+    assert not os.path.exists(os.path.join(archive_dir, wg.BUNDLE_NAME))
     snap = os.path.join(archive_dir, "untracked", "secret.env")
     assert oct(os.stat(snap).st_mode & 0o777) == oct(0o600)
     rec_file = wg.reset_record_path(repo, "35", "coding")
@@ -586,7 +583,8 @@ def test_bundle_timeouts_are_named_constants(repo, monkeypatch):
         seen.append((tuple(args), timeout))
         return _R()
     monkeypatch.setattr(repogit, "_run_git", _fake)
-    ok, err = repogit.bundle_create("/wt", "/tmp/x.bundle")
+    monkeypatch.setattr(repogit, "bundle_base_ref", lambda wt_dir, token="": "")
+    ok, err, info = repogit.bundle_create("/wt", "/tmp/x.bundle")
     assert ok and err == ""
     assert repogit._BUNDLE_CREATE_TIMEOUT > 0
     assert seen and seen[0][1] == repogit._BUNDLE_CREATE_TIMEOUT
@@ -664,7 +662,7 @@ def test_archive_tree_dirs_private(repo):
     assert repogit.cleanup_issue_worktree(repo, "coding", "40") is True
     rec = wg.load_reset_record(repo, "40", "coding")
     assert rec
-    leaf = os.path.dirname(rec["bundle_path"])
+    leaf = rec["archive_dir"]
     issue_dir = os.path.dirname(leaf)
     archive_root = wg.reset_archive_root(repo)
     for d, name in ((leaf, "归档叶子"), (issue_dir, "issue 目录"),

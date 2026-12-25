@@ -23,10 +23,10 @@ def test_upstream_base_override_requires_explicit_switch(monkeypatch):
 
 
 
-def _fake_async_get(code, body=None):
-    async def _get(self, *a, **k):
+def _fake_async_post(code, body=None):
+    async def _post(self, *a, **k):
         return _FakeResp(code, body)
-    return _get
+    return _post
 
 
 class _FakeResp:
@@ -43,10 +43,10 @@ async def test_control_plane_401_passes_through(monkeypatch):
 
     monkeypatch.setenv("GRAPE_LLM_BROKER_MODE", "external")
     monkeypatch.setenv("GRAPE_LLM_BROKER_CONTROL_URL", "http://127.0.0.1:1")
-    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_async_get(401))
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_async_post(401))
 
     lp._CTRL_CACHE.clear()
-    out = await lp._resolve_task_llm_via_control_plane("t_401")
+    out = await lp._resolve_token_via_control_plane("tok-401")
     assert "error" in out
     assert out["status"] == 401, "鉴权失败不能包成 502"
 
@@ -55,9 +55,9 @@ async def test_control_plane_403_passes_through(monkeypatch):
     import httpx
 
     monkeypatch.setenv("GRAPE_LLM_BROKER_CONTROL_URL", "http://127.0.0.1:1")
-    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_async_get(403))
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_async_post(403))
     lp._CTRL_CACHE.clear()
-    out = await lp._resolve_task_llm_via_control_plane("t_403")
+    out = await lp._resolve_token_via_control_plane("tok-403")
     assert out["status"] == 403
 
 
@@ -68,9 +68,9 @@ async def test_control_plane_unreachable_is_502(monkeypatch):
         raise OSError("connection refused")
 
     monkeypatch.setenv("GRAPE_LLM_BROKER_CONTROL_URL", "http://127.0.0.1:1")
-    monkeypatch.setattr(httpx.AsyncClient, "get", _boom)
+    monkeypatch.setattr(httpx.AsyncClient, "post", _boom)
     lp._CTRL_CACHE.clear()
-    out = await lp._resolve_task_llm_via_control_plane("t_down")
+    out = await lp._resolve_token_via_control_plane("tok-down")
     assert out["status"] == 502, "真连不上才是 502"
 
 
@@ -82,7 +82,8 @@ def _quota_app():
 
 
 async def test_per_task_stream_quota(monkeypatch):
-    monkeypatch.setattr(lp, "verify_proxy_token", lambda token: ("t_q", "api.deepseek.com"))
+    from src.domains.runtime import llm_broker_tokens as _tokens
+    monkeypatch.setattr(_tokens, "lookup_token", lambda token: ("t_q", "api.deepseek.com"))
     monkeypatch.setattr(lp, "_PER_TASK_STREAMS", 2)
     lp._TASK_STREAMS.clear()
     lp._TASK_STREAMS["t_q"] = 2
@@ -98,9 +99,11 @@ async def test_per_task_stream_quota(monkeypatch):
 
 
 async def test_per_task_quota_released_after_stream(monkeypatch):
-    monkeypatch.setattr(lp, "verify_proxy_token", lambda token: ("t_r", "api.deepseek.com"))
+    from src.domains.runtime import llm_broker_tokens as _tokens
+    monkeypatch.setattr(_tokens, "lookup_token", lambda token: ("t_r", "api.deepseek.com"))
 
-    async def _fake_stream(request, domain, path, key, task_id="", upstream_base=""):
+    async def _fake_stream(request, domain, path, key, task_id="", upstream_base="",
+                           cred="", model=""):
         from fastapi.responses import JSONResponse
 
         return JSONResponse(content={"ok": True})
@@ -153,7 +156,8 @@ def test_broker_node_header_reflects_env(monkeypatch):
 async def test_per_task_quota_429_returns_gauge_to_baseline(monkeypatch):
     import asyncio
 
-    monkeypatch.setattr(lp, "verify_proxy_token", lambda token: ("t_g", "api.deepseek.com"))
+    from src.domains.runtime import llm_broker_tokens as _tokens
+    monkeypatch.setattr(_tokens, "lookup_token", lambda token: ("t_g", "api.deepseek.com"))
     monkeypatch.setattr(lp, "_PER_TASK_STREAMS", 1)
     lp._TASK_STREAMS.clear()
     lp._TASK_STREAMS["t_g"] = 1
@@ -180,3 +184,24 @@ async def test_per_task_quota_429_returns_gauge_to_baseline(monkeypatch):
     assert _g.v == 0, \
         f"配额 429 后 gauge 必须回基线（实际 {_g.v}）——拒绝路径漏 dec 会单调虚高"
     lp._TASK_STREAMS.clear()
+
+
+def test_join_upstream_url_dedupes_version_segment():
+    assert lp._join_upstream_url("https://llm-upstream.example.com/v1", "v1/models") \
+        == "https://llm-upstream.example.com/v1/models"
+    assert lp._join_upstream_url("https://api.example.com", "v1/models") \
+        == "https://api.example.com/v1/models"
+    assert lp._join_upstream_url("https://api.example.com/v2", "v1/models") \
+        == "https://api.example.com/v2/v1/models"
+    assert lp._join_upstream_url("https://api.deepseek.com/v1", "chat/completions") \
+        == "https://api.deepseek.com/v1/chat/completions"
+    assert lp._join_upstream_url("https://h.example/v1/", "/v1/models") \
+        == "https://h.example/v1/models"
+    assert lp._join_upstream_url("https://api.example.com/v1", "v1/v1/messages") \
+        == "https://api.example.com/v1/messages"
+    assert lp._join_upstream_url("https://api.example.com/v1", "v1/v1/v1/models") \
+        == "https://api.example.com/v1/models"
+    assert lp._join_upstream_url("https://api.example.com", "v1/v1/models") \
+        == "https://api.example.com/v1/models"
+    assert lp._join_upstream_url("https://api.example.com/v1", "v1/chat/completions") \
+        == "https://api.example.com/v1/chat/completions"

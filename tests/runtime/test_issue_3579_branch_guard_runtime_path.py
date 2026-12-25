@@ -198,7 +198,9 @@ def test_hook_prefers_grape_python_interpreter(tmp_path):
     hook = _install(repo)
     seen = tmp_path / "guard-seen.txt"
     fake_py = tmp_path / "grape-python"
-    fake_py.write_text('#!/bin/sh\ncat > "$GUARD_SEEN"\n', encoding="utf-8")
+    fake_py.write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Python 3.12.0"; exit 0; fi\n'
+        'cat > "$GUARD_SEEN"\n', encoding="utf-8")
     fake_py.chmod(0o755)
     env = _hook_env(GRAPE_PYTHON=str(fake_py), GUARD_SEEN=str(seen))
 
@@ -216,7 +218,9 @@ def test_hook_uses_push_worktree_venv_python(tmp_path):
     fake_bin = repo / ".venv" / "bin"
     fake_bin.mkdir(parents=True)
     fake_py = fake_bin / "python3"
-    fake_py.write_text('#!/bin/sh\ncat > "$GUARD_SEEN"\n', encoding="utf-8")
+    fake_py.write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Python 3.12.0"; exit 0; fi\n'
+        'cat > "$GUARD_SEEN"\n', encoding="utf-8")
     fake_py.chmod(0o755)
     env = _hook_env(GUARD_SEEN=str(seen))
 
@@ -228,16 +232,17 @@ def test_hook_uses_push_worktree_venv_python(tmp_path):
 
 
 def test_resolve_hook_interpreter_order(tmp_path, monkeypatch):
+    script = '#!/bin/sh\necho "Python 3.12.0"\n'
     root = tmp_path / "worker-install"
     root.mkdir()
     venv_py = root / ".venv" / "bin" / "python3"
     venv_py.parent.mkdir(parents=True)
-    venv_py.write_text("", encoding="utf-8")
+    venv_py.write_text(script, encoding="utf-8")
     venv_py.chmod(0o755)
     monkeypatch.setattr(bg, "_hook_root", lambda: str(root))
 
     grape_py = tmp_path / "grape-python"
-    grape_py.write_text("", encoding="utf-8")
+    grape_py.write_text(script, encoding="utf-8")
     grape_py.chmod(0o755)
     monkeypatch.setenv("GRAPE_PYTHON", str(grape_py))
     monkeypatch.delenv("VIRTUAL_ENV", raising=False)
@@ -247,7 +252,7 @@ def test_resolve_hook_interpreter_order(tmp_path, monkeypatch):
     venv_dir = tmp_path / "venv"
     (venv_dir / "bin").mkdir(parents=True)
     active_py = venv_dir / "bin" / "python3"
-    active_py.write_text("", encoding="utf-8")
+    active_py.write_text(script, encoding="utf-8")
     active_py.chmod(0o755)
     monkeypatch.setenv("VIRTUAL_ENV", str(venv_dir))
     assert bg._resolve_hook_interpreter() == str(active_py)

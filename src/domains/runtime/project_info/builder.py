@@ -36,9 +36,14 @@ def _degraded_reason_entry(code: str, stage: str, message: str) -> dict:
 
 def _set_degraded_reasons(meta: dict, reasons: list):
     if reasons:
-        meta["degraded_reasons"] = reasons
-        meta["degraded_reason_text"] = "；".join(
-            str(r.get("message") or r.get("code") or "") for r in reasons)
+        codes = []
+        for r in reasons:
+            if isinstance(r, str):
+                codes.append(r)
+            else:
+                codes.append(str(r.get("code") or r.get("message") or "unknown"))
+        meta["degraded_reasons"] = codes
+        meta["degraded_reason_text"] = "；".join(codes)
     else:
         meta["degraded_reasons"] = []
         meta["degraded_reason_text"] = ""
@@ -47,7 +52,11 @@ _SECTION_CAP = int(os.environ.get("PROJECT_INFO_SECTION_CAP", "3000"))
 _KEY_FILES_CAP = int(os.environ.get("PROJECT_INFO_KEY_FILES_CAP", "8000"))
 _KEY_FILES_MAX_DEPTH = int(os.environ.get("PROJECT_INFO_FILES_MAX_DEPTH", "5"))
 _GRAPH_VERSION = 2
-_CODEGRAPH_UNINDEXED_MARKERS = ("no files indexed", "run codegraph index", "no relevant code found")
+_CODEGRAPH_INDEX_MISSING_MARKERS = (
+    "no files indexed", "run codegraph index",
+    "codegraph isn't available", "no .codegraph/ index exists", "codegraph not initialized",
+)
+_CODEGRAPH_UNINDEXED_MARKERS = _CODEGRAPH_INDEX_MISSING_MARKERS + ("no relevant code found",)
 
 _DOC_FILE_EXTS = frozenset({".md", ".markdown", ".mdx"})
 _ASSET_FILE_EXTS = frozenset({
@@ -192,7 +201,7 @@ def _git_tree_paths(repo_key: str) -> list[str]:
         return []
     ref = ""
     for _ref in ("origin/HEAD", "origin/main", "origin/master"):
-        c, out, _e = _run(["git", "--git-dir", base, "ls-tree", "--name-only", _ref], timeout=60)
+        c, out, _e = _run(["git", "-c", "core.quotePath=false", "--git-dir", base, "ls-tree", "--name-only", _ref], timeout=60)
         if c == 0 and (out or "").strip():
             ref = _ref
             top = [l.strip().rstrip("/") for l in out.splitlines() if l.strip()]
@@ -203,7 +212,7 @@ def _git_tree_paths(repo_key: str) -> list[str]:
     max_entries = _degraded_tree_max_entries()
     for d in top:
         if d in _DEGRADED_TREE_KEY_DIRS and len(entries) < max_entries:
-            c, out, _e = _run(["git", "--git-dir", base, "ls-tree", "--name-only", ref, d], timeout=60)
+            c, out, _e = _run(["git", "-c", "core.quotePath=false", "--git-dir", base, "ls-tree", "--name-only", ref, d], timeout=60)
             if c == 0:
                 for l in (out or "").splitlines():
                     p = l.strip()
@@ -218,7 +227,7 @@ def _git_tree_paths_full(repo_key: str) -> list[str]:
         return []
     for ref in ("origin/HEAD", "origin/main", "origin/master"):
         code, out, _e = _run(
-            ["git", "--git-dir", base, "ls-tree", "-r", "--name-only", ref], timeout=120)
+            ["git", "-c", "core.quotePath=false", "--git-dir", base, "ls-tree", "-r", "--name-only", ref], timeout=120)
         if code == 0 and (out or "").strip():
             return [l.strip() for l in out.splitlines() if l.strip()]
     return []
@@ -531,6 +540,26 @@ def _codegraph_unindexed(texts: list) -> bool:
     return False
 
 
+def _codegraph_index_missing(work: str) -> bool:
+    if not work or not os.path.isdir(work):
+        return False
+    git_marker = os.path.join(work, ".git")
+    if not (os.path.isfile(git_marker) or os.path.isdir(git_marker)):
+        return False
+    return not os.path.isdir(os.path.join(work, ".codegraph"))
+
+
+def _codegraph_degraded_reasons(work: str, texts: list) -> list:
+    if _codegraph_index_missing(work):
+        return ["no_codegraph_index"]
+    lowered = [(t or "").strip().lower() for t in (texts or [])]
+    if not lowered or not lowered[0]:
+        return ["no_codegraph_index"]
+    if any(marker in text for text in lowered for marker in _CODEGRAPH_INDEX_MISSING_MARKERS):
+        return ["no_codegraph_index"]
+    return ["missing_sections"]
+
+
 def _codegraph_files_section(work: str, directory: str, max_depth: int = 3) -> str:
     if not os.path.isdir(work):
         return ""
@@ -634,6 +663,7 @@ def _mark_degraded(meta: dict, code: str, detail: str, stage: str,
     meta["degraded"] = True
     meta["note"] = detail if note is None else note
     meta["degraded_reason"] = {"code": code, "detail": detail, "stage": stage}
+    meta["degraded_reasons"] = [code]
     meta["fallback"] = _degraded_fallback()
     meta["sections_available"] = (
         _sections_available({}, {}) if sections_available is None else sections_available)
@@ -1162,35 +1192,35 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     modules = _codegraph_explore(work, "module import dependency", 15)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        _mark_degraded(meta, "lock_lost", "build aborted: distributed lock lost", "build")
+        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build")
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     chains = _codegraph_explore(work, "API routes endpoints handlers", 10)
     files = _codegraph_files(work)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        _mark_degraded(meta, "lock_lost", "build aborted: distributed lock lost", "build")
+        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build")
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     bg = _codegraph_explore(work, "background jobs scheduled tasks cron workers queue", 8)
     errh = _codegraph_explore(work, "error handling logging observability middleware", 8)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        _mark_degraded(meta, "lock_lost", "build aborted: distributed lock lost", "build")
+        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build")
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     auth = _codegraph_explore(work, "authentication authorization security guard middleware", 8)
     deploy = _codegraph_explore(work, "deployment build ci cd dockerfile container k8s", 6)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        _mark_degraded(meta, "lock_lost", "build aborted: distributed lock lost", "build")
+        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build")
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     tech = _codegraph_explore(work, "tech stack dependencies", 8)
     features = _codegraph_explore(work, "features capabilities", 8)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        _mark_degraded(meta, "lock_lost", "build aborted: distributed lock lost", "build")
+        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build")
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     api = _codegraph_explore(work, "API endpoints", 8)
@@ -1205,6 +1235,10 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
             sk_bits.append(f"### {_d}\n{_sub}")
     skagents = "\n\n".join(sk_bits)
 
+    doc_index = _scan_markdown(work, parse=True)
+    docs_only = _is_docs_only(doc_index)
+    unindexed = _codegraph_unindexed([files, arch, modules, chains]) or _codegraph_index_missing(work)
+
     meta["branches_analyzed"] = branches or ["main", "master"]
     if default_branch:
         meta["default_branch"] = default_branch
@@ -1212,6 +1246,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if docs_only:
         meta["baseline_kind"] = "docs"
         meta["degraded"] = False
+        meta["degraded_reasons"] = []
         meta["note"] = _docs_note(doc_index)
         meta["degraded_reason"] = {}
         meta["fallback"] = []
@@ -1220,16 +1255,17 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         log.info(f"project-info: docs baseline for {repo_key} "
                  f"({doc_index.get('doc_count', 0)} markdown files)")
     elif unindexed:
-        log.warning(f"project-info: codegraph index missing for {repo_key} (no files listed)")
+        reasons = _codegraph_degraded_reasons(work, [files, arch, modules, chains])
+        index_missing = "no_codegraph_index" in reasons
+        log.warning(f"project-info: codegraph baseline degraded for {repo_key} ({','.join(reasons)})")
         meta["degraded"] = True
         meta["note"] = "codegraph index missing (no files listed)"
-        _set_degraded_reasons(meta, [_degraded_reason_entry(
-            DEGRADED_REASON_CODEGRAPH_UNAVAILABLE, "codegraph_index",
-            "codegraph 索引缺失（no files listed），各节仅占位内容")])
-        meta["baseline_kind"] = "code"
+        meta["baseline_kind"] = "placeholder" if index_missing else "code"
+        meta["degraded_reasons"] = reasons
+        meta["degraded_reason_text"] = "；".join(reasons)
         meta["degraded_reason"] = {
-            "code": "codegraph_index_missing",
-            "detail": "codegraph listed no indexed files",
+            "code": reasons[0] if reasons else "codegraph_index_missing",
+            "detail": "codegraph listed no indexed files" if index_missing else "index present but sections missing",
             "stage": "index",
         }
         meta["fallback"] = _degraded_fallback()
@@ -1238,6 +1274,8 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         meta["note"] = ""
         meta["baseline_kind"] = "code"
         meta["degraded_reason"] = {}
+        meta["degraded_reasons"] = []
+        meta["degraded_reason_text"] = ""
         meta["fallback"] = []
     meta["sections_available"] = _sections_available(
         {"architecture": arch, "modules": modules, "chains": chains,

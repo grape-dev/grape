@@ -22,6 +22,7 @@ REQUEST_MODELS = (
     ("src.domains.runtime.routes.issues", "_WorkspaceRepushBody"),
     ("src.domains.runtime.routes.tasks", "TaskSelfCompleteBody"),
     ("src.domains.mgmt.routes.autopilot", "CreateTaskBody"),
+    ("src.domains.mgmt.routes.im", "NotifyPrefBody"),
     ("src.domains.mgmt.admin.routes", "ResetPasswordBody"),
 )
 

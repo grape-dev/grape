@@ -7,12 +7,13 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+
+from src.domains.runtime.engine import branch_guard_deps as _deps
 
 class _LazyLog:
 
@@ -27,6 +28,8 @@ _guard_issue_sink: contextvars.ContextVar = contextvars.ContextVar(
     "branch_guard_issue_sink", default=None)
 _guard_outcome_ctx: contextvars.ContextVar = contextvars.ContextVar(
     "branch_guard_outcome", default=None)
+_hook_refs_ctx: contextvars.ContextVar = contextvars.ContextVar(
+    "branch_guard_hook_refs", default=None)
 
 
 def _mark_guard_fail_open() -> None:
@@ -65,7 +68,7 @@ DEFAULT_TTL = 1800
 HOOK_MARKER = "# grape-branch-guard (Issue #993)"
 
 LEASE_LOCK_MODULE = "src.kernel.lock"
-HOOK_TEMPLATE_VERSION = "2028-15"
+HOOK_TEMPLATE_VERSION = "2028-16"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 
 HOOK_MODULE_REL_PATH = "src/domains/runtime/engine/branch_guard.py"
@@ -77,6 +80,7 @@ except ImportError:
 ERR_CODE_DEPENDENCY_NOT_ASSEMBLED = "dependency-not-assembled"
 ERR_CODE_VERIFICATION_FAILED = "verification-failed"
 ERR_CODE_BASELINE_PUSH_FAILED = "baseline-push-failed"
+ERR_CODE_HEAD_REF_MISMATCH = "branch-head-ref-mismatch"
 
 WORKER_INSTALL_SCRIPT_SOURCE_REL = "scripts/install-worker.sh"
 WORKER_REINSTALL_HINT = (
@@ -851,6 +855,94 @@ def _preflight_query_result(future, stage: str, repo_key: str,
             e.__class__.__name__) from e
 
 
+WORKSPACE_MARKER_FILE = ".grape-workspace.json"
+REASON_HEAD_REF_MISMATCH = "head_ref_mismatch"
+
+
+def read_workspace_head_ref(repo_dir: str) -> tuple[str, str]:
+    if not repo_dir:
+        return "absent", ""
+    path = os.path.join(repo_dir, WORKSPACE_MARKER_FILE)
+    if not os.path.isfile(path):
+        return "absent", ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            marker = json.load(f)
+    except Exception as e:
+        log.warning(f"branch guard workspace marker read failed {path}: {e}")
+        return "error", ""
+    if not isinstance(marker, dict):
+        log.warning(f"branch guard workspace marker malformed {path}")
+        return "error", ""
+    return "ok", str(marker.get("pr_head_ref") or "").strip()
+
+
+def _head_ref_mismatch_message(local_branch: str, head_ref: str) -> str:
+    return (f"[{ERR_CODE_HEAD_REF_MISMATCH}] 本地分支 {local_branch} 与 PR 目标分支 "
+            f"{head_ref} 不一致，继续推送会在远端新建游离分支；请改用 "
+            f"`git push origin HEAD:refs/heads/{head_ref}` 重定向到目标分支"
+            f"（或先 checkout 到 {head_ref} 再推送）")
+
+
+def check_pushed_head_ref(pushed: str, repo_dir: str) -> dict:
+    status, head_ref = read_workspace_head_ref(repo_dir)
+    if status == "absent":
+        return {"checked": False, "ok": True, "reason": "no_marker", "head_ref": ""}
+    if status == "error":
+        return {"checked": True, "ok": False, "reason": "marker_unreadable",
+                "head_ref": "",
+                "message": "无法读取工作区标记以确定 PR 目标分支，已阻断推送（fail-closed）"}
+    if not head_ref:
+        return {"checked": False, "ok": True, "reason": "no_pr", "head_ref": ""}
+    if (pushed or "").strip() == head_ref:
+        return {"checked": True, "ok": True, "reason": "ok", "head_ref": head_ref}
+    return {"checked": True, "ok": False, "reason": REASON_HEAD_REF_MISMATCH,
+            "head_ref": head_ref,
+            "message": _head_ref_mismatch_message(pushed, head_ref)}
+
+
+def parse_receive_pack_refs(header: bytes) -> list[str]:
+    refs: list[str] = []
+    i = 0
+    n = len(header or b"")
+    while i + 4 <= n:
+        try:
+            size = int((header[i:i + 4]).decode("ascii"), 16)
+        except (ValueError, UnicodeDecodeError):
+            break
+        if size == 0:
+            break
+        if size < 4 or i + size > n:
+            break
+        payload = header[i + 4:i + size]
+        i += size
+        text = payload.rstrip(b"\n").split(b"\x00", 1)[0]
+        parts = text.split()
+        if len(parts) >= 3:
+            refs.append(parts[2].decode("utf-8", "replace"))
+    return refs
+
+
+def check_receive_pack_refs(ref_names: list[str], repo_dir: str) -> dict:
+    status, head_ref = read_workspace_head_ref(repo_dir)
+    if status == "absent":
+        return {"checked": False, "ok": True, "head_ref": ""}
+    if status == "error":
+        return {"checked": True, "ok": False, "reason": "marker_unreadable", "head_ref": "",
+                "message": "无法读取工作区标记以确定 PR 目标分支，已阻断推送（fail-closed）"}
+    if not head_ref:
+        return {"checked": False, "ok": True, "head_ref": ""}
+    for ref in ref_names or []:
+        if not ref.startswith("refs/heads/"):
+            continue
+        pushed = ref[len("refs/heads/"):]
+        if pushed != head_ref:
+            return {"checked": True, "ok": False, "reason": REASON_HEAD_REF_MISMATCH,
+                    "head_ref": head_ref, "pushed": pushed,
+                    "message": _head_ref_mismatch_message(pushed, head_ref)}
+    return {"checked": True, "ok": True, "head_ref": head_ref}
+
+
 def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
                        expected_remote_sha: str | None = None, pr_state: str = "",
                        pr_number: int = 0, base_branch: str = "",
@@ -1522,28 +1614,24 @@ def _hook_root() -> str:
     return root
 
 
-def _hook_interpreter_candidates():
-    explicit = os.environ.get("GRAPE_PYTHON", "").strip()
-    if explicit:
-        yield explicit
-    venv = os.environ.get("VIRTUAL_ENV", "").strip()
-    for base, prefix in ((venv, ""), (_hook_root(), ".venv")):
-        if not base:
-            continue
-        for rel in (("bin", "python3"), ("Scripts", "python.exe"),
-                    ("bin", "python"), ("Scripts", "python")):
-            yield os.path.join(base, prefix, *rel)
-    for name in ("python3", "python", "py"):
-        found = shutil.which(name)
-        if found:
-            yield found
+def _is_windowsapps_shim(path: str) -> bool:
+    return _deps.windowsapps_shim(path)
+
+
+def _is_windows_runtime() -> bool:
+    return _deps.is_windows_runtime()
+
+
+def _interpreter_usable(path: str, args=()) -> bool:
+    return _deps.interpreter_usable(path, args, debug=_safe_debug)
+
+
+def _interpreter_candidates() -> list:
+    return _deps.interpreter_candidates(_hook_root())
 
 
 def _resolve_hook_interpreter() -> str:
-    for cand in _hook_interpreter_candidates():
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    return ""
+    return _deps.resolve_hook_interpreter(_hook_root(), debug=_safe_debug)
 
 
 def _stable_module_root(wt_dir: str) -> str:
@@ -1606,6 +1694,8 @@ def _hook_runtime_entry_code() -> str:
     rel = _hook_module_relpath()
     return (
         "import sys, os, importlib, importlib.util\n"
+        "if not (os.environ.get('GRAPE_LOG_STDERR_LEVEL') or '').strip():\n"
+        "    os.environ.setdefault('GRAPE_LOG_QUIET', '1')\n"
         "_argv = sys.argv[1:]\n"
         "_mode = _argv[0] if _argv and _argv[0] in (\"--probe\", \"--env-degrade\") else \"\"\n"
         "_args = _argv[1:] if _mode else _argv\n"
@@ -1717,16 +1807,72 @@ def _hook_local_exit_code(args: list) -> int | None:
 
 
 def _missing_hook_deps() -> list:
-    missing = []
-    for name in HOOK_DEP_MODULES:
-        try:
-            importlib.import_module(name)
-        except Exception as e:
-            missing.append(name)
-            _safe_debug(
-                f"branch guard dependency import failed: {name} "
-                f"({e.__class__.__name__}: {e})")
-    return missing
+    return _deps.missing_hook_deps(HOOK_DEP_MODULES, debug=_safe_debug)
+
+
+GUARD_DEP_UNAVAILABLE_REASON = _deps.GUARD_DEP_UNAVAILABLE_REASON
+
+
+def _classify_branch_strength(ref) -> str:
+    return _deps.classify_branch_strength(ref)
+
+
+def _distributed_locks_queryable() -> bool:
+    return _deps.distributed_locks_queryable(debug=_safe_debug)
+
+
+def _probe_distributed_locks_table(c) -> bool:
+    return _deps.probe_distributed_locks_table(c)
+
+
+def _distributed_locks_table_missing() -> bool:
+    return _deps.distributed_locks_table_missing(
+        _is_missing_schema, debug=_safe_debug)
+
+
+def _distributed_locks_store_readonly() -> bool:
+    return _deps.distributed_locks_store_readonly(
+        _is_lock_store_readonly, _lock_store_degraded, debug=_safe_debug)
+
+
+def _guard_port_binding_status() -> dict:
+    return _deps.guard_port_binding_status(debug=_safe_debug)
+
+
+def _precheck_guard_deps() -> dict:
+    return _deps.precheck_guard_deps(
+        _missing_hook_deps, _distributed_locks_queryable,
+        _guard_port_binding_status)
+
+
+def _ensure_local_guard_tables() -> bool:
+    return _deps.ensure_local_guard_tables(debug=_safe_debug)
+
+
+def _repair_and_recheck_guard_deps() -> dict:
+    return _deps.repair_and_recheck_guard_deps(
+        _precheck_guard_deps, _ensure_local_guard_tables,
+        _ensure_guard_ports_bound)
+
+
+def _record_guard_degraded(reason: str, level: str) -> None:
+    try:
+        log.warning(f"branch guard degraded level={level} reason={reason}")
+    except Exception:
+        return
+
+
+def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）",
+               *, reason_code: str = "guard_error") -> None:
+    sys.stderr.write(f"\n[branch-guard] WARNING guard=fail-open (skipped) "
+                     f"reason={reason_code} {user_hint}；如需跳过本钩子可加 --no-verify\n")
+    sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
+    _mark_guard_fail_open()
+    try:
+        log.warning(f"branch guard fail-open: {reason}；修复指引: {HOOK_REPAIR_HINT}")
+    except Exception:
+        return
+
 
 
 def _fail_closed(reason: str, user_hint: str,
@@ -1760,6 +1906,7 @@ def _fail_closed(reason: str, user_hint: str,
         _safe_debug("branch guard blocked log write failed")
     _audit_fail_open(alert)
     return alert
+
 
 
 def _reason_code_for_exception(exc: Exception | None) -> str:
@@ -1836,6 +1983,7 @@ def _pre_push_tmpdir_template() -> list[str]:
         'ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"',
         'STDIN_TMP=""',
         'OUT_TMP=""',
+        'ERR_TMP=""',
         'W_TMP_DIR=""',
         'TMP_FILE=""',
         'TMP_ATTEMPTED=""',
@@ -1896,6 +2044,7 @@ def _pre_push_tmpdir_template() -> list[str]:
         '_grape_cleanup() {',
         '    [ -z "$STDIN_TMP" ] || rm -f "$STDIN_TMP" 2>/dev/null || true',
         '    [ -z "$OUT_TMP" ] || rm -f "$OUT_TMP" 2>/dev/null || true',
+        '    [ -z "$ERR_TMP" ] || rm -f "$ERR_TMP" 2>/dev/null || true',
         '}',
         'if ! _grape_select_tmpdir; then',
         ('    echo "[branch-guard] ERROR guard=blocked '
@@ -1907,6 +2056,7 @@ def _pre_push_tmpdir_template() -> list[str]:
         'fi',
         'STDIN_TMP="$TMP_FILE"',
         'if _grape_make_tmp "$W_TMP_DIR" "out"; then OUT_TMP="$TMP_FILE"; fi',
+        'if _grape_make_tmp "$W_TMP_DIR" "err"; then ERR_TMP="$TMP_FILE"; fi',
         'trap _grape_cleanup EXIT INT TERM HUP',
         'if ! cat > "$STDIN_TMP" 2>/dev/null; then',
         ('    echo "[branch-guard] ERROR guard=blocked '
@@ -1961,26 +2111,39 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             f"GUARD_CODE={shlex.quote(code)}",
             *_pre_push_tmpdir_template(),
             'PY=""',
-            'if [ -n "$GRAPE_PYTHON" ] && [ -x "$GRAPE_PYTHON" ]; then PY="$GRAPE_PYTHON"; fi',
-            'if [ -z "$PY" ] && [ -n "$VIRTUAL_ENV" ] && [ -x "$VIRTUAL_ENV/bin/python3" ]; then '
-            'PY="$VIRTUAL_ENV/bin/python3"; fi',
-            'if [ -z "$PY" ] && [ -n "$ROOT" ] && [ -x "$ROOT/.venv/bin/python3" ]; then '
-            'PY="$ROOT/.venv/bin/python3"; fi',
-            'if [ -z "$PY" ]; then PY="$(command -v python3 2>/dev/null || true)"; fi',
-            'if [ -z "$PY" ]; then PY="$(command -v python 2>/dev/null || true)"; fi',
-            'if [ -z "$PY" ] && command -v py >/dev/null 2>&1; then PY="$(command -v py)"; PYARGS="-3"; fi',
-            'if [ -z "$PY" ]; then',
-            ('    echo "[branch-guard] BLOCKED 未找到可用的 python 解释器'
-             '（GRAPE_PYTHON/VIRTUAL_ENV/.venv/python3/python/py -3 均未解析到）；'
-             'reason_code=dependency-unavailable；请重装/升级 worker 包或设置 GRAPE_PYTHON；'
-             '如需跳过本钩子可加 --no-verify" >&2'),
-            "    exit 1",
-            "fi",
+            'PYARG=""',
+            'HAD_CANDIDATE=""',
+            'TRIED=""',
+            '_is_shim() {',
+            '    _lc=$(printf "%s" "$1" | tr "[:upper:]" "[:lower:]" 2>/dev/null || printf "%s" "$1")',
+            '    case "$_lc" in *windowsapps*) return 0 ;; esac',
+            '    return 1',
+            '}',
+            '_probe_py() {',
+            '    _p="$1"; _a="$2"; _name="$3"',
+            '    if [ -z "$_p" ]; then TRIED="$TRIED $_name=<unset>"; return 1; fi',
+            '    if [ ! -x "$_p" ]; then TRIED="$TRIED $_name=$_p(not-executable)"; return 1; fi',
+            '    HAD_CANDIDATE=1',
+            '    if _is_shim "$_p"; then TRIED="$TRIED $_name=$_p(WindowsApps-shim)"; return 1; fi',
+            '    _o=$("$_p" $_a --version 2>&1); _rc=$?',
+            '    if [ "$_rc" -ne 0 ]; then TRIED="$TRIED $_name=$_p(rc=$_rc)"; return 1; fi',
+            '    if [ -z "$_o" ]; then TRIED="$TRIED $_name=$_p(no-version)"; return 1; fi',
+            '    PY="$_p"; PYARG="$_a"; return 0',
+            '}',
+            'if [ -z "$PY" ]; then _probe_py "$GRAPE_PYTHON" "" GRAPE_PYTHON; fi',
+            'if [ -z "$PY" ] && [ -n "$VIRTUAL_ENV" ]; then _probe_py "$VIRTUAL_ENV/bin/python3" "" VIRTUAL_ENV; fi',
+            'if [ -z "$PY" ] && [ -n "$ROOT" ]; then _probe_py "$ROOT/.venv/bin/python3" "" .venv; fi',
+            'if [ -z "$PY" ] && [ "$OS" = "Windows_NT" ]; then',
+            '    _P=$(command -v py 2>/dev/null || true)',
+            '    if [ -n "$_P" ]; then _probe_py "$_P" "-3" "py -3"; fi',
+            'fi',
+            'if [ -z "$PY" ]; then _P=$(command -v python3 2>/dev/null || true); _probe_py "$_P" "" python3; fi',
+            'if [ -z "$PY" ]; then _P=$(command -v python 2>/dev/null || true); _probe_py "$_P" "" python; fi',
             'LOCAL="$(dirname "$0")/pre-push.grape-local"',
             'if [ -x "$LOCAL" ]; then',
             '    DEP_STATE=""',
             '    if [ -n "$PY" ]; then',
-            f'        DEP_STATE="$("$PY" $PYARGS -c "$GUARD_CODE" --probe {shlex.quote(repo_key)} '
+            f'        DEP_STATE="$("$PY" $PYARG -c "$GUARD_CODE" --probe {shlex.quote(repo_key)} '
             f'"$ROOT" {shlex.quote(module_root)} < /dev/null)"',
             "    fi",
             '    LOCAL_RC=0',
@@ -1995,7 +2158,7 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             '    if [ "$LOCAL_RC" -ne 0 ]; then',
             '        GATE_STATE=""',
             f'        if [ "$DEP_STATE" = "{PRE_PUSH_PROBE_MISSING}" ] && [ -n "$PY" ]; then',
-            f'            GATE_STATE="$("$PY" $PYARGS -c "$GUARD_CODE" --env-degrade '
+            f'            GATE_STATE="$("$PY" $PYARG -c "$GUARD_CODE" --env-degrade '
             f'{shlex.quote(repo_key)} "$ROOT" {shlex.quote(module_root)} '
             f'"$LOCAL_RC" "$OUT_TMP" < /dev/null)"',
             "        fi",
@@ -2004,8 +2167,37 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             "        fi",
             "    fi",
             "fi",
-            f'"$PY" $PYARGS -c "$GUARD_CODE" {shlex.quote(repo_key)} "$ROOT" '
-            f'{shlex.quote(module_root)} < "$STDIN_TMP"',
+            'if [ -z "$PY" ]; then',
+            '    if [ -n "$HAD_CANDIDATE" ]; then',
+            ('        echo "[branch-guard] WARNING 未找到可用的 python 解释器（已尝试:$TRIED'
+             '；需 --version 退出码 0 且有版本输出，WindowsApps 存根已排除）；'
+             '守卫已放行本次 push（fail-open）。如需跳过本钩子可加 --no-verify" >&2'),
+            "        exit 0",
+            "    fi",
+            ('    echo "[branch-guard] BLOCKED 未找到可用的 python 解释器'
+             '（GRAPE_PYTHON/VIRTUAL_ENV/.venv/python3/python/py -3 均未解析到）；'
+             'reason_code=dependency-unavailable；请重装/升级 worker 包或设置 GRAPE_PYTHON；'
+             '如需跳过本钩子可加 --no-verify" >&2'),
+            "    exit 1",
+            "fi",
+            'if [ -n "$ERR_TMP" ]; then',
+            f'    "$PY" $PYARG -c "$GUARD_CODE" {shlex.quote(repo_key)} "$ROOT" '
+            f'    {shlex.quote(module_root)} < "$STDIN_TMP" 2>"$ERR_TMP"',
+            "else",
+            f'    "$PY" $PYARG -c "$GUARD_CODE" {shlex.quote(repo_key)} "$ROOT" '
+            f'    {shlex.quote(module_root)} < "$STDIN_TMP"',
+            "fi",
+            'RC=$?',
+            'if [ -s "$ERR_TMP" ]; then cat "$ERR_TMP" >&2; fi',
+            'if [ "$RC" -ne 0 ] && [ "$RC" -ne 1 ]; then',
+            '    _err_summary=""',
+            '    if [ -s "$ERR_TMP" ]; then IFS= read -r _err_summary < "$ERR_TMP"; fi',
+            ('    echo "[branch-guard] WARNING 守卫解释器调用失败（解释器=$PY $PYARG，'
+             '退出码=$RC，stderr摘要=$_err_summary）；守卫已放行本次 push（fail-open）。'
+             '如需跳过本钩子可加 --no-verify" >&2'),
+            "    exit 0",
+            "fi",
+            'exit "$RC"',
             "",
         ]
         with open(hook_path, "w", encoding="utf-8") as f:
@@ -2170,19 +2362,66 @@ def _hook_main(argv: list | None = None) -> int:
         return 0
     _mark_guard_checked()
 
-    missing = _missing_hook_deps()
-    if missing:
-        missing_files = "、".join(m.replace(".", "/") + ".py" for m in missing)
-        _fail_closed(
-            "branch guard dependency missing: " + "; ".join(missing),
-            f"分支守卫依赖缺失（缺失文件：{missing_files}），推送已阻断；"
-            "请在 worker 安装根目录核对这些文件并重装/升级 worker 包",
-            reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
-            stage="dependency_check")
-        return 1
+    deps = _repair_and_recheck_guard_deps()
+    if not deps.get("ok"):
+        _set_current_guard_branch(refs[0][0] if refs else "")
+        problems = ", ".join(deps.get("problems") or [])
+        missing_modules = list(deps.get("missing_modules") or [])
+        baseline_refs = [p for p, _l, _r in refs
+                         if _classify_branch_strength(p) == "baseline"]
+        if baseline_refs:
+            _record_guard_degraded(GUARD_DEP_UNAVAILABLE_REASON, "baseline")
+            _fail_closed(
+                f"branch guard dependency unavailable (baseline) {repo_key}: "
+                f"branches={','.join(baseline_refs)} problems={problems}",
+                "分支守卫依赖不可用（fail-closed），本次包含基线分支 "
+                f"({', '.join(baseline_refs)})，为避免绕过基线保护保持阻断；"
+                f"缺失项：{problems or 'unknown'}；如需跳过本钩子可加 --no-verify",
+                reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
+                stage="dependency_check")
+            return 1
+        _record_guard_degraded(GUARD_DEP_UNAVAILABLE_REASON, "dev")
+        if missing_modules:
+            missing_files = "、".join(m.replace(".", "/") + ".py" for m in missing_modules)
+            _fail_closed(
+                "branch guard dependency missing: " + "; ".join(missing_modules),
+                f"分支守卫依赖缺失（缺失文件：{missing_files}），推送已阻断；"
+                "请在 worker 安装根目录核对这些文件并重装/升级 worker 包",
+                reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
+                stage="dependency_check")
+            return 1
+        if ("distributed_locks" in (deps.get("problems") or [])
+                and _distributed_locks_table_missing()):
+            _fail_closed(
+                "branch guard dependency missing: distributed_locks table absent",
+                "分支守卫依赖缺失（distributed_locks 锁表缺失，schema-missing），推送已阻断；"
+                "请重装/升级 worker 包或在 worker 安装根目录核对锁库迁移",
+                reason_code=REASON_CODE_SCHEMA_MISSING,
+                stage="dependency_check")
+            return 1
+        if ("distributed_locks" in (deps.get("problems") or [])
+                and _distributed_locks_store_readonly()):
+            _reset_lock_store_degraded()
+            pass
+        else:
+            _fail_open(
+                "branch guard dependency missing: " + (problems or "unknown"),
+                "分支守卫依赖缺失，推送已放行（fail-open）",
+                reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE)
+            return 0
 
     held: list[str] = []
     repo_dir = _hook_repo_dir()
+
+    _hook_refs_ctx.set(refs)
+    for pushed, local_sha, remote_sha in refs:
+        _mismatch = check_pushed_head_ref(pushed, repo_dir)
+        if _mismatch.get("checked") and not _mismatch.get("ok"):
+            _block(f"branch guard blocked push {repo_key}:{pushed}: "
+                   f"reason={_mismatch.get('reason')} head_ref={_mismatch.get('head_ref') or '-'}",
+                   _mismatch.get("message") or "branch head.ref mismatch",
+                   code=ERR_CODE_HEAD_REF_MISMATCH)
+            return 1
     try:
         for pushed, local_sha, remote_sha in refs:
             _set_current_guard_branch(pushed)
@@ -2309,6 +2548,7 @@ def _block(log_message: str, user_message: str, code: str = "") -> None:
         log.warning(f"{tag}{log_message}" if tag else log_message)
     user_tag = tag if tag and not user_message.startswith(tag) else ""
     sys.stderr.write(f"\n[branch-guard] {user_tag}{user_message}\n")
+    sys.stderr.write(f"[branch-guard] 逃生指引：{HOOK_REPAIR_HINT}\n")
 
 
 def _warn(log_message: str, user_message: str) -> None:

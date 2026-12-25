@@ -130,7 +130,7 @@ def _install_redispatch_harness(monkeypatch, *, binding=("vod-cli", 2753, "sc-vo
     monkeypatch.setattr(ev, "_rt_db", _DB())
     monkeypatch.setattr(ev, "_load_event", lambda s: dict(_B_EVT))
     monkeypatch.setattr(ev, "_redispatch_pool_columns",
-                        lambda old: ("", "", "sc-vod", 0, False))
+                        lambda old: ("", "", "", "sc-vod", 0, False))
     monkeypatch.setattr(ev, "_resolve_scene_skill_binding",
                         lambda *a, **k: binding)
     monkeypatch.setattr(ev, "_rebuild_refreshed_prompt",

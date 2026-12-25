@@ -38,10 +38,12 @@ from src.domains.runtime.agents.tasks_complete_check import (
 _EVENTS_COLUMNS_CACHE = None
 
 REPLAYABLE_EVENT_STATUSES = ("failed", "cancelled", "superseded")
+FORCE_REPLAYABLE_STATUSES = ("completed", "failed", "cancelled", "superseded")
 
 
-def is_replayable_status(status: str) -> bool:
-    return str(status or "").strip() in REPLAYABLE_EVENT_STATUSES
+def is_replayable_status(status: str, *, force: bool = False) -> bool:
+    statuses = FORCE_REPLAYABLE_STATUSES if force else REPLAYABLE_EVENT_STATUSES
+    return str(status or "").strip() in statuses
 
 
 _LIKE_ESCAPE = "|"
@@ -316,7 +318,7 @@ def read_event_failure(repo_key: str, seq: int) -> dict:
 
 
 def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = "",
-                          allow_active: bool = False) -> bool:
+                          allow_active: bool = False, force: bool = False) -> bool:
     if not seq:
         return False
     from datetime import datetime, timezone as _tz
@@ -328,7 +330,7 @@ def mark_event_superseded(seq: int, superseded_by_seq: int = 0, reason: str = ""
             row = c.fetchone()
             if not row:
                 return False
-            if not is_replayable_status(row[0]) and not (
+            if not is_replayable_status(row[0], force=force) and not (
                     allow_active and str(row[0] or "") in A2A_ACTIVE_EVENT_STATUSES):
                 log.info(f"Event {seq}: status={row[0]} not replayable, skip superseded")
                 return False
@@ -2925,7 +2927,7 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                 c.execute("SELECT status, result FROM events WHERE seq=?", (seq,))
                 row = c.fetchone()
                 if row and row[0] in _TERMINAL and row[0] != status \
-                        and not (status == "superseded" and is_replayable_status(row[0])):
+                        and not (status == "superseded" and is_replayable_status(row[0], force=True)):
                     if (result or "").strip():
                         _cur = (row[1] or "").strip()
                         _late = result.strip()

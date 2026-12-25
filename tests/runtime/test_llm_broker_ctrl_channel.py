@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import threading
-import time
 
 import pytest
 from fastapi import FastAPI
@@ -11,13 +10,7 @@ from httpx import ASGITransport, AsyncClient
 
 from src.domains.runtime.routes import llm_broker_control as ctl
 
-
-@pytest.fixture()
-def secret(monkeypatch):
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "ctrl-channel-secret")
-    ctl.reset_used_for_tests()
-    yield "ctrl-channel-secret"
-    ctl.reset_used_for_tests()
+_FP = "a" * 64
 
 
 def _app():
@@ -26,97 +19,33 @@ def _app():
     return app
 
 
-def _ticket_with_exp(task_id: str, exp: int, nonce: str = "deadbeefdeadbeef") -> str:
-    return f"ctr1.{task_id}.{exp}.{nonce}.{ctl._sign(task_id, exp, nonce)}"
+@pytest.fixture()
+def nodes_db(monkeypatch):
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    lock = threading.Lock()
+    monkeypatch.setattr(
+        "src.kernel.owner_db.db_pair", lambda domain: (conn, lock),
+        raising=False)
+    from src.domains.runtime import llm_broker_nodes as nodes
+    nodes.ensure_table()
+    return nodes
 
 
-
-def test_ticket_binds_task_object(secret):
-    t = ctl.issue_ctrl_ticket("t_A")
-    ok, reason = ctl.verify_ctrl_ticket(t, "t_A")
-    assert ok and reason == ""
-    ok, reason = ctl.verify_ctrl_ticket(t, "t_B")
-    assert not ok and reason == "object_mismatch"
+@pytest.fixture()
+def node_cred(nodes_db):
+    node_id, secret = nodes_db.create_node("n_ok", fp_sha256=_FP)
+    return node_id, secret
 
 
-def test_ticket_single_use(secret):
-    t = ctl.issue_ctrl_ticket("t_A")
-    assert ctl.verify_ctrl_ticket(t, "t_A")[0] is True
-    ok, reason = ctl.verify_ctrl_ticket(t, "t_A")
-    assert not ok and reason == "used"
-
-
-def test_ticket_expired(secret):
-    t = _ticket_with_exp("t_A", int(time.time()) - 60)
-    ok, reason = ctl.verify_ctrl_ticket(t, "t_A")
-    assert not ok and reason == "expired"
-
-
-def test_ticket_bad_signature_and_format(secret):
-    assert ctl.verify_ctrl_ticket("ctr1.t_A.1.n.sig", "t_A")[1] == "invalid"
-    assert ctl.verify_ctrl_ticket("garbage", "t_A")[1] == "invalid"
-    assert ctl.verify_ctrl_ticket("ctr1.1796818010.abc", "t_A")[1] == "invalid"
-
-
-def test_ticket_tampered_task(secret):
-    t = ctl.issue_ctrl_ticket("t_A")
-    parts = t.split(".")
-    parts[1] = "t_B"
-    ok, reason = ctl.verify_ctrl_ticket(".".join(parts), "t_B")
-    assert not ok and reason == "invalid", "改票面 task 必须验签失败，不能落到 object 比对"
-
-
-def test_nonce_makes_tickets_unique(secret):
-    a = ctl.issue_ctrl_ticket("t_A")
-    b = ctl.issue_ctrl_ticket("t_A")
-    assert a != b
-    assert ctl.verify_ctrl_ticket(a, "t_A")[0]
-    assert ctl.verify_ctrl_ticket(b, "t_A")[0], "两张合法票都应可用（不是重放）"
-
-
-def test_issue_requires_task(secret):
-    with pytest.raises(ValueError):
-        ctl.issue_ctrl_ticket("")
-
-
-
-async def test_resolve_rejects_without_touching_db(secret, monkeypatch):
-    import src.kernel.session_manager as sm
-
-    class _Boom:
-        def cursor(self):
-            raise AssertionError("denied path must not touch DB")
-
-    monkeypatch.setattr(sm, "db", _Boom(), raising=False)
-
-    app = _app()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
-        r = await c.get("/api/runtime/llm-broker/resolve", params={"task_id": "t_A"})
-        assert r.status_code == 401 and "invalid" in r.json()["detail"]
-
-        expired = _ticket_with_exp("t_A", int(time.time()) - 60)
-        r = await c.get("/api/runtime/llm-broker/resolve", params={"task_id": "t_A"},
-                        headers={"Authorization": f"Bearer {expired}"})
-        assert r.status_code == 401 and "expired" in r.json()["detail"]
-
-
-async def test_resolve_object_mismatch_is_403(secret, monkeypatch):
-    app = _app()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
-        t = ctl.issue_ctrl_ticket("t_A")
-        r = await c.get("/api/runtime/llm-broker/resolve", params={"task_id": "t_B"},
-                        headers={"Authorization": f"Bearer {t}"})
-        assert r.status_code == 403, "对象不符必须是 403，不能与 401 混淆"
-        assert "object_mismatch" in r.json()["detail"]
+def _nh(node_id, secret, fp=_FP):
+    return {"X-Broker-Node-Id": node_id, "Authorization": f"Bearer {secret}",
+            "X-Broker-Node-Fp": fp, "X-Broker-Node": node_id}
 
 
 @pytest.fixture()
 def mem_db(monkeypatch):
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.execute("CREATE TABLE agent_tasks (id TEXT PRIMARY KEY, user_id INTEGER, repo_key TEXT)")
-    conn.execute(
-        "CREATE TABLE grape_t_task_proxy_tokens ("
-        "row_id TEXT, task_id TEXT, token_hash TEXT, backend_name TEXT, expires_at TEXT)")
     conn.commit()
     import src.kernel.session_manager as sm
 
@@ -125,18 +54,51 @@ def mem_db(monkeypatch):
     return conn
 
 
-async def test_resolve_ok_writes_audit_with_fingerprint(secret, mem_db, monkeypatch):
+
+async def test_legacy_resolve_route_removed(node_cred):
+    app = _app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.get("/api/runtime/llm-broker/resolve", params={"task_id": "t_A"})
+        assert r.status_code == 404
+
+
+
+async def test_resolve_token_requires_node_credentials(node_cred):
+    app = _app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/api/runtime/llm-broker/resolve-token", json={"token": "x"})
+        assert r.status_code == 401
+        r = await c.post("/api/runtime/llm-broker/resolve-token", json={"token": "x"},
+                        headers=_nh("n_ok", "wrong-secret"))
+        assert r.status_code == 401
+
+
+async def test_resolve_token_fingerprint_mismatch_is_403(node_cred):
+    node_id, secret = node_cred
+    app = _app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/api/runtime/llm-broker/resolve-token", json={"token": "x"},
+                        headers=_nh(node_id, secret, fp="b" * 64))
+        assert r.status_code == 403
+        assert r.json().get("error_code") == "NODE_FINGERPRINT_MISMATCH"
+
+
+async def test_resolve_token_ok_writes_audit_with_fingerprint(
+        node_cred, mem_db, monkeypatch):
+    node_id, secret = node_cred
     import src.domains.runtime.routes.runtime as rt
     import src.domains.insight.public as insight_pub
+    from src.domains.runtime import llm_broker_tokens as tokens
+    import src.domains.runtime.llm_broker_revocations as rev
 
     mem_db.execute("INSERT INTO agent_tasks VALUES ('t_ok', 7, 'repo-x')")
-    import src.domains.runtime.llm_broker_revocations as rev
-    revoked: set = set()
-    monkeypatch.setattr(rev, "is_revoked", lambda t: t in revoked)
-    monkeypatch.setattr(rev, "ensure_table", lambda conn=None: True)
+    monkeypatch.setattr(tokens, "lookup_token", lambda t: ("t_ok", "backend"))
+    monkeypatch.setattr(rev, "is_revoked", lambda t: False)
 
-    def _fake_assemble(env, task_id, user_id, repo_key):
-        env["_LLM_API_KEY"] = "sk-real-secret-value"
+    raw_key = "sk-" + "test-key-abcdef0123456789"
+
+    def _fake_assemble(env, task_id, user_id, repo_key, meta=None):
+        env["_LLM_API_KEY"] = raw_key
         env["_LLM_BASE_URL"] = "https://api.deepseek.com/v1"
         return None
 
@@ -147,55 +109,130 @@ async def test_resolve_ok_writes_audit_with_fingerprint(secret, mem_db, monkeypa
 
     app = _app()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
-        t = ctl.issue_ctrl_ticket("t_ok")
-        r = await c.get("/api/runtime/llm-broker/resolve", params={"task_id": "t_ok"},
-                        headers={"Authorization": f"Bearer {t}", "X-Broker-Node": "broker-7"})
+        r = await c.post("/api/runtime/llm-broker/resolve-token",
+                        json={"token": "rtok-abc"},
+                        headers=_nh(node_id, secret))
         assert r.status_code == 200
         body = r.json()
-        assert body["ok"] is True and body["_LLM_API_KEY"] == "sk-real-secret-value"
+        assert body["ok"] is True and body["_LLM_API_KEY"] == raw_key
+        assert body.get("task_id") == "t_ok", "resolve-token 响应必须回带 task_id"
 
         assert len(audited) == 1
         a = audited[0]
-        assert a["result"] == "ok" and a["node_id"] == "broker-7"
-        assert a["key_fp"] == hashlib.sha256(b"sk-real-secret-value").hexdigest()[:8]
-        assert "sk-real-secret-value" not in str(a), "审计不得落明文 key"
-        assert a["ticket_fp"], "审计必须带整票指纹（一次性覆盖率指标依赖它）"
-
-        r = await c.get("/api/runtime/llm-broker/resolve", params={"task_id": "t_ok"},
-                        headers={"Authorization": f"Bearer {t}"})
-        assert r.status_code == 401 and "used" in r.json()["detail"]
+        assert a["result"] == "ok" and a["node_id"] == node_id
+        assert a["key_fp"] == hashlib.sha256(raw_key.encode()).hexdigest()[:8]
+        assert raw_key not in str(a), "审计不得落明文 key"
+        assert a["ticket_fp"], "审计必须带整票指纹"
 
 
-async def test_resolve_revoked_kept_in_stage1(secret, mem_db, monkeypatch):
-    import src.domains.insight.public as insight_pub
 
-    mem_db.execute("INSERT INTO agent_tasks VALUES ('t_v', 1, '')")
-    mem_db.commit()
-    import src.domains.runtime.llm_broker_revocations as rev
-    monkeypatch.setattr(rev, "is_revoked", lambda t: True)
-    monkeypatch.setattr(rev, "ensure_table", lambda conn=None: True)
-    audited = []
-    monkeypatch.setattr(insight_pub, "record_broker_ctrl",
-                        lambda **kw: audited.append(kw) or True)
-
+async def test_usage_requires_node_credentials(node_cred):
     app = _app()
+    payload = {"task_id": "t_u", "events": [{"seq": 1}]}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
-        t = ctl.issue_ctrl_ticket("t_v")
-        r = await c.get("/api/runtime/llm-broker/resolve", params={"task_id": "t_v"},
-                        headers={"Authorization": f"Bearer {t}"})
-        assert r.status_code == 200
-        assert r.json()["revoked"] is True
-        assert audited and audited[0]["result"] == "revoked"
-
-
-async def test_denied_is_audited(secret, monkeypatch):
-    import src.domains.insight.public as insight_pub
-
-    audited = []
-    monkeypatch.setattr(insight_pub, "record_broker_ctrl",
-                        lambda **kw: audited.append(kw) or True)
-    app = _app()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
-        r = await c.get("/api/runtime/llm-broker/resolve", params={"task_id": "t_x"})
+        r = await c.post("/api/runtime/llm-broker/usage", json=payload)
         assert r.status_code == 401
-    assert audited and audited[0]["result"] == "denied"
+        node_id, secret = node_cred
+        r = await c.post("/api/runtime/llm-broker/usage", json=payload,
+                         headers=_nh(node_id, secret, fp="b" * 64))
+        assert r.status_code == 403
+        assert r.json().get("error_code") == "NODE_FINGERPRINT_MISMATCH"
+
+
+async def test_usage_ok_and_revoked_task_rejected(node_cred, monkeypatch):
+    node_id, secret = node_cred
+    import src.domains.insight.public as insight_pub
+    import src.domains.runtime.llm_broker_revocations as rev
+
+    revoked = {"t_rev"}
+    monkeypatch.setattr(rev, "is_revoked", lambda t: t in revoked)
+    written = []
+    monkeypatch.setattr(insight_pub, "record_broker_usage",
+                        lambda task_id, events: written.append((task_id, events)) or len(events))
+
+    app = _app()
+    payload = {"task_id": "t_ok", "events": [{"seq": 1, "node": "n@b1"}]}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/api/runtime/llm-broker/usage", json=payload,
+                         headers=_nh(node_id, secret))
+        assert r.status_code == 200 and r.json() == {"ok": True, "written": 1}
+        assert written and written[0][0] == "t_ok"
+
+        r = await c.post("/api/runtime/llm-broker/usage",
+                         json={"task_id": "t_rev", "events": [{"seq": 1}]},
+                         headers=_nh(node_id, secret))
+        assert r.status_code == 200 and r.json()["ok"] is False
+
+
+async def test_usage_bad_body_is_422(node_cred):
+    node_id, secret = node_cred
+    app = _app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/api/runtime/llm-broker/usage",
+                         json={"events": [{"seq": 1}]},
+                         headers=_nh(node_id, secret))
+        assert r.status_code == 422
+
+
+async def test_node_presence_reports_candidate_and_status(nodes_db):
+    node_id, secret = nodes_db.create_node("n_pending")
+    app = _app()
+    fp = "c" * 64
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/api/runtime/llm-broker/node/presence", json={},
+                         headers=_nh(node_id, secret, fp=fp))
+        assert r.status_code == 200
+        assert r.json().get("status") == "pending_fingerprint"
+        conn, lock = nodes_db._pair()
+        with lock:
+            c2 = conn.cursor()
+            c2.execute(f"SELECT fp_sha256, pending_fp_sha256 FROM {nodes_db.TABLE} "
+                       f"WHERE node_id=?", (node_id,))
+            assert c2.fetchone() == ("", fp)
+        nodes_db.bind_fingerprint(node_id, fp)
+        r = await c.post("/api/runtime/llm-broker/node/presence", json={},
+                         headers=_nh(node_id, secret, fp=fp))
+        assert r.status_code == 200 and r.json().get("status") == "bound"
+        r = await c.post("/api/runtime/llm-broker/node/presence", json={},
+                         headers=_nh(node_id, secret, fp="d" * 64))
+        assert r.status_code == 403
+        assert r.json().get("error_code") == "NODE_FINGERPRINT_MISMATCH"
+        r = await c.post("/api/runtime/llm-broker/node/presence", json={},
+                         headers=_nh(node_id, "wrong", fp=fp))
+        assert r.status_code == 401
+
+
+
+async def test_resolve_token_distinguishes_expired_from_unknown(
+        node_cred, mem_db, monkeypatch):
+    node_id, secret = node_cred
+    from src.domains.runtime import llm_broker_tokens as tokens
+    from src.domains.runtime import llm_broker_revocations as rev
+
+    monkeypatch.setattr(rev, "is_revoked", lambda t: False)
+
+    def _expired(t):
+        raise tokens.TokenExpiredError("token expired")
+
+    def _unknown(t):
+        raise tokens.TokenInvalidError("unknown token")
+
+    app = _app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        monkeypatch.setattr(tokens, "lookup_token", _expired)
+        r = await c.post("/api/runtime/llm-broker/resolve-token",
+                         json={"token": "tok-exp"}, headers=_nh(node_id, secret))
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is False and body["revoked"] is False
+        assert "expired" in body["reason"]
+        assert body["error_code"] == "TOKEN_EXPIRED"
+
+        monkeypatch.setattr(tokens, "lookup_token", _unknown)
+        r = await c.post("/api/runtime/llm-broker/resolve-token",
+                         json={"token": "tok-unknown"}, headers=_nh(node_id, secret))
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is False and body["revoked"] is True
+        assert "unknown" in body["reason"]
+        assert body["error_code"] == "TOKEN_INVALID"

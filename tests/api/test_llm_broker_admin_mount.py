@@ -96,6 +96,14 @@ def test_legacy_single_process_mounts_dataplane_routes():
     paths = _lazy_paths()
     assert "/api/llm-proxy/t1/{task_id}/{path:path}" in paths, \
         "main.app 缺 llm_proxy 数据面路由——单进程 embedded 形态会 404"
-    assert "/api/runtime/llm-broker/resolve" in paths and \
+    assert "/api/runtime/llm-broker/resolve-token" in paths and \
         "/api/runtime/llm-broker/usage" in paths, \
-        "main.app 缺 broker 控制面路由（external 数据面 /resolve 拉取面）"
+        "main.app 缺 broker 控制面路由（external 数据面 /resolve-token 换票面）"
+
+def test_broker_gate_reads_node_readiness_ready():
+    root = Path(__file__).resolve().parents[2]
+    vue = (root / "src/api/frontend/app/src/views/AdminView.vue").read_text(encoding="utf-8")
+    import re
+    assert "node_readiness" in vue
+    assert not re.search(r"broker\.nodes_ready\b(?!_)", vue)
+    assert "nodesReady" in vue

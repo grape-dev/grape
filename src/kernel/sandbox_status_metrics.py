@@ -10,6 +10,7 @@ SETUP_FAILED_TOTAL_METRIC = "grape_sandbox_setup_failed_total"
 SETUP_RETRY_EXHAUSTED_TOTAL_METRIC = "grape_sandbox_setup_retry_exhausted_total"
 SETUP_QUEUED_LONG_TOTAL_METRIC = "grape_sandbox_setup_queued_long_total"
 QUEUE_WAKEUP_TOTAL_METRIC = "grape_sandbox_queue_wakeup_total"
+CAPACITY_INCONSISTENT_TOTAL_METRIC = "grape_sandbox_capacity_inconsistent_total"
 
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
@@ -52,6 +53,13 @@ def install(registry: Any) -> bool:
                 "queue_wakeup": Counter(
                     QUEUE_WAKEUP_TOTAL_METRIC,
                     "Earliest-queued task woken when a sandbox slot was released.",
+                    ["provider"],
+                    registry=registry,
+                ),
+                "capacity_inconsistent": Counter(
+                    CAPACITY_INCONSISTENT_TOTAL_METRIC,
+                    "Provider declared max_sandboxes exceeds real pool capacity "
+                    "(declared room but no_more_resource).",
                     ["provider"],
                     registry=registry,
                 ),
@@ -110,3 +118,13 @@ def record_queue_wakeup(provider: Any = "") -> None:
                 inst["queue_wakeup"].labels(provider=_provider).inc()
             except Exception as _e:
                 log.debug(f"sandbox_status_metrics.record_queue_wakeup skipped: {_e}")
+
+
+def record_capacity_inconsistent(provider: Any = "") -> None:
+    _provider = str(provider or "")
+    with _LOCK:
+        for inst in _INSTALLS:
+            try:
+                inst["capacity_inconsistent"].labels(provider=_provider).inc()
+            except Exception as _e:
+                log.debug(f"sandbox_status_metrics.record_capacity_inconsistent skipped: {_e}")

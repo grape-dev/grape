@@ -375,6 +375,8 @@ def _attach_request_log(app: FastAPI) -> None:
                         _log.debug(msg, extra=extra)
                 elif status in (403, 404):
                     _log.debug(msg, extra=extra)
+                elif status < 400 and path.startswith("/api/llm-proxy/"):
+                    _log.debug(msg, extra=extra)
                 elif status >= 400:
                     _log.warning(msg, extra=extra)
                 else:
@@ -557,6 +559,19 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
                 checks["tables"] = "error: agent_tasks missing"
                 status = "not_ready"
                 http_status = 503
+        try:
+            from src.domains.runtime.schema_probe import distributed_locks_present
+            _dl = await _asyncio.to_thread(distributed_locks_present)
+            if _dl is None:
+                checks["distributed_locks"] = "unknown"
+            elif _dl:
+                checks["distributed_locks"] = "ok"
+            else:
+                checks["distributed_locks"] = "missing: distributed_locks"
+                if status == "ok":
+                    status = "degraded"
+        except Exception as _dle:
+            checks["distributed_locks"] = f"unknown: {_dle}"
         import os as _os_mod2
         _json_path = _os_mod2.path.join(
             _os_mod2.path.dirname(_os_mod2.path.dirname(_os_mod2.path.dirname(_os_mod2.path.abspath(__file__)))),
