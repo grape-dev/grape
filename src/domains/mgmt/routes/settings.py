@@ -2077,7 +2077,8 @@ def _runtime_desired_plugins(rt: dict) -> list[str]:
 
 @router.get("/agent-runtimes/{rid}", operation_id="settings_agent_runtime_detail", summary="Get agent runtime detail", description="Returns a single agent runtime by id with full engine-modal fields (health/health_score/tags/local_skills/alias/worker_name/worker_ip/scope/owner/desired_plugins). Visibility check reuses the agent-runtimes list logic (credential scope + org isolation + repo filter); invisible or missing ids return 404. Issue #364: frontend fallback for engines visible in the Workers device view but not in the Engines list page.")
 def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_or_platform_admin), repo: str = ""):
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     for rt in result.get("runtimes", []):
         if rt.get("id") == rid:
             rt["desired_plugins_seed"] = _runtime_seed_desired_plugins(rt)
@@ -2124,7 +2125,8 @@ def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPlugins
                                      user: dict = Depends(require_org_member_or_platform_admin),
                                      repo: str = ""):
     names = _normalize_desired_plugin_names(body.plugins)
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     if not any(rt.get("id") == rid for rt in result.get("runtimes", [])):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
     try:
@@ -2140,7 +2142,8 @@ def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPlugins
 @router.post("/agent-runtimes/{rid}/health-reset", operation_id="settings_agent_runtime_health_reset", summary="Reset runtime health score", description="Resets a single runtime engine's health score (Issue #394). Writes agent_runtimes.health_reset_at as the pardon point so the health-score window restarts from the reset moment; previously accumulated failures are pardoned. Only repo-scope (repo members) and personal-scope (owner) worker engines are resettable; global engines return 403. Invisible or missing ids return 404.")
 @audited
 def reset_agent_runtime_health(rid: int, user: dict = Depends(require_org_member), repo: str = ""):
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     rt = None
     for item in result.get("runtimes", []):
         if item.get("id") == rid:
@@ -2164,7 +2167,8 @@ def reset_agent_runtime_health(rid: int, user: dict = Depends(require_org_member
 @router.post("/agent-runtimes/{rid}/readd", operation_id="settings_agent_runtime_readd", summary="Re-add runtime engine to its scenes", description="Issue #2133 front-end one-click fallback for engine auto-recovery: rebuilds scene node bindings from the detach audit log, reconciles task bindings (terminalizes cancelled tasks, releases dangling dispatched bindings, converges busy slots) and clears spawn_failed degraded/alarm state. Idempotent; visibility reuses the engine list filter (invisible ids return 404).")
 @audited
 def readd_agent_runtime(rid: int, user: dict = Depends(require_org_member), repo: str = ""):
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     rt = None
     for item in result.get("runtimes", []):
         if item.get("id") == rid:
