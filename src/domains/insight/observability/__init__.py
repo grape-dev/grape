@@ -1807,5 +1807,7 @@ def on_metrics_scrape():
 # A13：安全密钥轮换/密钥环写入指标（runs/errors/duration/last_success/pending/keyring_writes）——
 # 轮换此前只有日志；deploy/alerts.yml 的 GrapeSecurityRotationFailed / Stale / PendingStale 以此为源。
 from src.kernel.security_rotation_metrics import install as _install_security_rotation_metrics
+from src.kernel.endpoint_guard_metrics import install as _install_endpoint_guard_metrics
 
 _install_security_rotation_metrics(registry)
+_install_endpoint_guard_metrics(registry)

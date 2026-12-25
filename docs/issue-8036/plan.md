@@ -6,13 +6,15 @@
 - `resolve_pinned_target` 对公网模式使用 `validate_endpoint_url` + `assert_public_host` 返回钉扎 IP；显式内网模式仍解析并钉扎，但跳过公网拦截。
 - `PinnedHTTPSConnection` 连接已解析 IP，TLS `server_hostname` 与 `Host` 头保留原主机名。
 - `plugin_market/validator.py` 公开的 `PinnedHTTPSConnection` / `probe_ssl_context` 改为复用 kernel 实现，删除本地重复连接类。
-- `attachment_materialize._download_url(url, max_bytes=...)` 使用 `validate_endpoint_url` + `assert_public_host` + `open_no_redirect`，按块读取并在超限时立即中断；外层降级原因保留 size limit 语义。
-- `deploy_evidence._is_blocked_target` 返回布尔拦截结果，内部复用 `endpoint_guard`；`_check_health` 使用 `open_no_redirect`，保留 `_is_blocked_target` 作为显式放行注入点。
+- `attachment_materialize._download_url(url, max_bytes=...)` 使用 `resolve_pinned_target` + `open_pinned_connection` 直连钉扎 IP，3xx 显式拦截，按 `io.DEFAULT_BUFFER_SIZE`（Python 标准库默认缓冲 8 KiB）分块读取并在超限时立即中断；外层降级原因保留 size limit 语义。
+- `deploy_evidence._is_blocked_target` 复用 `resolve_pinned_target` 返回布尔拦截结果；`_check_health` 直接复用同一钉扎目标与 `open_pinned_connection`，3xx 不跟随。
 - `plugin_runner/adapters.py` 的 `call_http` / `call_mcp_remote` 改用钉扎连接发送请求，不跟随重定向；端点拒绝与网络错误统一归一 `TransportError` / `CallTimeout`。
+- 三处出网防护统一接入 `feature_span` / `feature_profile` 低基数标签（仅 `feature` / `operation`）与 `grape_outbound_guard_events_total`，拦截/降级路径输出结构化 warning 日志（不记录凭据与完整 URL）。
 
 ## 改动文件
 
 - `src/kernel/endpoint_guard.py`
+- `src/kernel/endpoint_guard_metrics.py`
 - `src/domains/runtime/engine/attachment_materialize.py`
 - `src/domains/runtime/engine/deploy_evidence.py`
 - `src/domains/mgmt/plugin_runner/adapters.py`
@@ -24,6 +26,7 @@
 - `docs/issue-8036/spec.md`
 - `docs/issue-8036/plan.md`
 - `docs/issue-8036/task.md`
+- `.github/workflows/lint.yml`
 
 ## 验证
 

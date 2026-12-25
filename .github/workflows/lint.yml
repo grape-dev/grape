@@ -1992,6 +1992,13 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_5512_binding_health.py
 
+      - name: "Outbound SSRF / file:// / redirect guard regression (issue #8036)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4555_attachment_materialize.py \
+                            tests/runtime/test_issue_8036_outbound_guard.py \
+                            tests/runtime/test_issue_8036_deploy_evidence_guard.py \
+                            tests/mgmt/test_issue_8036_plugin_runner_guard.py
+
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 120

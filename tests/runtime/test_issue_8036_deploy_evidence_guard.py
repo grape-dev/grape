@@ -22,7 +22,7 @@ def _start_server(handler_cls):
 ])
 def test_health_rejects_non_public_targets(monkeypatch, url):
     called = []
-    monkeypatch.setattr(de, "open_no_redirect", lambda *a, **k: called.append(1))
+    monkeypatch.setattr(de, "open_pinned_connection", lambda *a, **k: called.append(1))
     assert de._is_blocked_target(url) is True
     assert de._check_health(url) is None
     assert called == []
@@ -34,7 +34,7 @@ def test_health_rejects_dns_answer_to_private(monkeypatch):
         lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
                           "", ("192.0.2.30", 80))])
     called = []
-    monkeypatch.setattr(de, "open_no_redirect", lambda *a, **k: called.append(1))
+    monkeypatch.setattr(de, "open_pinned_connection", lambda *a, **k: called.append(1))
     url = "http://health.example/check"
     assert de._is_blocked_target(url) is True
     assert de._check_health(url) is None
@@ -47,7 +47,7 @@ def test_health_rejects_dns_answer_to_cloud_metadata(monkeypatch):
         lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
                           "", ("169.254.169.254", 80))])
     called = []
-    monkeypatch.setattr(de, "open_no_redirect", lambda *a, **k: called.append(1))
+    monkeypatch.setattr(de, "open_pinned_connection", lambda *a, **k: called.append(1))
     assert de._is_blocked_target("http://metadata.example/latest") is True
     assert called == []
 
@@ -105,5 +105,37 @@ def test_health_private_switch_allows_internal_probe(monkeypatch):
     try:
         port = srv.server_address[1]
         assert de._check_health(f"http://127.0.0.1:{port}/health") is True
+    finally:
+        srv.shutdown()
+
+
+def test_health_pins_resolved_ip_against_rebinding(monkeypatch):
+    monkeypatch.setenv("EVIDENCE_ALLOW_PRIVATE_ENDPOINT", "1")
+    real_getaddrinfo = socket.getaddrinfo
+    calls = []
+
+    def _resolve(host, port_arg, *args, **kwargs):
+        if host != "rebind.example":
+            return real_getaddrinfo(host, port_arg, *args, **kwargs)
+        calls.append(host)
+        ip = "127.0.0.1" if len(calls) == 1 else "169.254.169.254"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                 "", (ip, port_arg))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _resolve)
+
+    class _Ok(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            return
+
+    srv = _start_server(_Ok)
+    try:
+        port = srv.server_address[1]
+        assert de._check_health(f"http://rebind.example:{port}/health") is True
+        assert calls == ["rebind.example"]
     finally:
         srv.shutdown()

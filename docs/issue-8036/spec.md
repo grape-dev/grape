@@ -8,11 +8,12 @@
 
 ### In Scope
 
-- `src/domains/runtime/engine/attachment_materialize.py::_download_url`：仅允许 `http`/`https`，拒绝私网/环回/云元数据 IP 与解析到非公网地址的域名，禁止跟随重定向，改为分块流式读取并在超过 `max_bytes` 时立即中止。
-- `src/domains/runtime/engine/deploy_evidence.py::_is_blocked_target` / `_check_health`：DNS 解析后对全部地址做公网 IP 校验，禁止 302 跳转至内网，保留显式可配置的内网探活开关。
+- `src/domains/runtime/engine/attachment_materialize.py::_download_url`：复用 `resolve_pinned_target` / `open_pinned_connection` 校验并钉扎已解析 IP，仅允许 `http`/`https`，拒绝私网/环回/云元数据 IP 与解析到非公网地址的域名，禁止跟随重定向，改为分块流式读取并在超过 `max_bytes` 时立即中止；分块大小取 Python 标准库 `io.DEFAULT_BUFFER_SIZE`（8 KiB 默认缓冲，来源为标准库文档默认值，不引入自定义魔鬼数字）。
+- `src/domains/runtime/engine/deploy_evidence.py::_is_blocked_target` / `_check_health`：复用 `resolve_pinned_target` / `open_pinned_connection`，DNS 解析后对全部地址做公网 IP 校验并直连钉扎 IP，禁止 302 跳转至内网，保留显式可配置的内网探活开关。
 - `src/domains/mgmt/plugin_runner/adapters.py::call_http` / `call_mcp_remote`：请求前复用端点校验并钉扎已解析 IP，禁止跟随重定向，阻断 DNS 重绑定与 302 重定向 SSRF。
 - `src/kernel/endpoint_guard.py`：补充可复用的钉扎目标解析与钉扎连接原语；`plugin_market/validator.py` 复用同一连接实现，不保留第二份。
-- 为上述 3 个模块补充 SSRF / `file://` / 重定向回归单测。
+- 三处出网防护统一接入可观测性（A13）：低基数 `feature_span` / `feature_profile` 标签（`feature` / `operation`）、Prometheus 计数 `grape_outbound_guard_events_total{feature,operation,outcome,reason}`（由 observability registry 安装，未安装时 no-op），拦截与降级路径输出可检索的结构化日志且不记录凭据与完整 URL。
+- 为上述 3 个模块补充 SSRF / `file://` / 重定向 / DNS 重绑定回归单测。
 
 ### Out of Scope
 
@@ -26,10 +27,11 @@
 
 ### 实现路径
 
-1. `attachment_materialize`：`validate_endpoint_url` + `assert_public_host` 校验 URL 与 DNS 全部地址，`open_no_redirect` 禁止重定向，按块累计字节数，超限立即中断并降级。
-2. `deploy_evidence`：`_is_blocked_target` 复用 `endpoint_guard`，DNS 解析全部地址均须公网；`_check_health` 改用 `open_no_redirect`；通过环境变量显式放行内网探活。
+1. `attachment_materialize`：`resolve_pinned_target` 校验 URL 与 DNS 全部地址并返回钉扎 IP，`open_pinned_connection` 直连已解析 IP，3xx 显式判拦截，按 `io.DEFAULT_BUFFER_SIZE` 分块累计字节数，超限立即中断并降级。
+2. `deploy_evidence`：`_is_blocked_target` / `_check_health` 复用 `resolve_pinned_target` / `open_pinned_connection`，DNS 解析全部地址均须公网并直连钉扎 IP，3xx 不跟随；通过环境变量显式放行内网探活。
 3. `plugin_runner`：`resolve_pinned_target` 校验并返回钉扎 IP，`open_pinned_connection` 直连已解析 IP（Host/TLS SNI 保留原主机名），禁用重定向并对 3xx 显式报错，防范 DNS 重绑定与 302 SSRF。
-4. 单测覆盖 `file://`、私网/环回/云元数据 IP、DNS 解析到私网、302 跳转内网、超限流式读取与 DNS 重绑定场景。
+4. 三处出网防护接入低基数 span/profile 标签与 `grape_outbound_guard_events_total` 指标，拦截/降级路径使用结构化日志（不含凭据与完整 URL）。
+5. 单测覆盖 `file://`、私网/环回/云元数据 IP、DNS 解析到私网、302 跳转内网、超限流式读取、DNS 重绑定与可观测接线场景。
 
 ### 关键设计决策
 
@@ -51,6 +53,7 @@
 | 模块 | 改动类型 | 说明 |
 |------|---------|------|
 | `src/kernel/endpoint_guard.py` | 修改 | 钉扎目标解析与钉扎连接原语 |
+| `src/kernel/endpoint_guard_metrics.py` | 新增 | 出网防护指标收集器（install 前 no-op） |
 | `src/domains/runtime/engine/attachment_materialize.py` | 修改 | URL 校验、禁重定向、流式限额 |
 | `src/domains/runtime/engine/deploy_evidence.py` | 修改 | DNS/IP 校验与禁重定向 |
 | `src/domains/mgmt/plugin_runner/adapters.py` | 修改 | 运行时校验、连接钉扎、禁重定向 |
@@ -59,8 +62,9 @@
 
 ## Acceptance Criteria
 
-- [ ] `attachment_materialize._download_url` 拒绝 `file://`、私网/环回/云元数据 IP 及 302 跳转至内网，超限流式读取即时中断
-- [ ] `deploy_evidence._check_health` 拦截解析为内网/环回/云元数据 IP 的域名与 302 内网重定向
+- [ ] `attachment_materialize._download_url` 拒绝 `file://`、私网/环回/云元数据 IP 及 302 跳转至内网，超限流式读取即时中断，并钉扎已解析 IP
+- [ ] `deploy_evidence._check_health` 拦截解析为内网/环回/云元数据 IP 的域名与 302 内网重定向，并钉扎已解析 IP
 - [ ] `plugin_runner` 的 `call_http` 与 `call_mcp_remote` 拦截运行时内网目标、DNS 重绑定与 302 重定向到内网
-- [ ] 新增覆盖上述 3 个模块的 SSRF / `file://` / 重定向回归单测并通过
+- [ ] 三处出网防护接入 span / feature_profile / Prometheus 指标与结构化拦截日志
+- [ ] 新增覆盖上述 3 个模块的 SSRF / `file://` / 重定向 / DNS 重绑定回归单测，并在 `.github/workflows/lint.yml` 登记执行
 - [ ] 所有现有测试通过

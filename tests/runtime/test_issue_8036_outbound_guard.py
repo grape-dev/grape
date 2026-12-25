@@ -1,10 +1,15 @@
+import contextlib
 import http.server
 import socket
 import threading
 
 import pytest
 
+from src.domains.mgmt.plugin_runner import adapters as ad
+from src.domains.mgmt.plugin_runner.errors import TransportError
 from src.domains.runtime.engine import attachment_materialize as am
+from src.domains.runtime.engine import deploy_evidence as de
+from src.kernel.endpoint_guard import PinnedTarget
 
 
 def _att(filename="spec.md", **kw):
@@ -16,6 +21,8 @@ def _att(filename="spec.md", **kw):
 
 
 class _ChunkResp:
+    status = 200
+
     def __init__(self, chunks):
         self._chunks = list(chunks)
         self.reads = 0
@@ -31,6 +38,12 @@ class _ChunkResp:
         return self._chunks.pop(0) if self._chunks else b""
 
 
+def _fake_target(url="https://signed.example/spec.md"):
+    return PinnedTarget(
+        url=url, scheme="https", host="signed.example", port=443,
+        netloc="signed.example", pinned_ip="93.184.216.34", request_path="/spec.md")
+
+
 def _start_server(handler_cls):
     server = http.server.HTTPServer(("127.0.0.1", 0), handler_cls)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -40,7 +53,7 @@ def _start_server(handler_cls):
 def test_download_url_rejects_file_scheme(monkeypatch, tmp_path):
     monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: None)
     called = []
-    monkeypatch.setattr(am, "open_no_redirect", lambda *a, **k: called.append(1))
+    monkeypatch.setattr(am, "open_pinned_connection", lambda *a, **k: called.append(1))
     dest = str(tmp_path / "attachments")
     res = am.materialize_attachments(
         [_att(url="file:///etc/passwd")], dest, max_bytes=100)
@@ -57,7 +70,7 @@ def test_download_url_rejects_file_scheme(monkeypatch, tmp_path):
 ])
 def test_download_url_rejects_non_public_literals(monkeypatch, url):
     called = []
-    monkeypatch.setattr(am, "open_no_redirect", lambda *a, **k: called.append(1))
+    monkeypatch.setattr(am, "open_pinned_connection", lambda *a, **k: called.append(1))
     assert am._download_url(url, max_bytes=100) is None
     assert called == []
 
@@ -68,16 +81,27 @@ def test_download_url_rejects_dns_answer_to_non_public(monkeypatch):
         lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
                           "", ("192.0.2.20", 443))])
     called = []
-    monkeypatch.setattr(am, "open_no_redirect", lambda *a, **k: called.append(1))
+    monkeypatch.setattr(am, "open_pinned_connection", lambda *a, **k: called.append(1))
     assert am._download_url("https://cdn.example/spec.md", max_bytes=100) is None
     assert called == []
 
 
 def test_download_streaming_stops_immediately_over_limit(monkeypatch, tmp_path):
     monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: None)
-    monkeypatch.setattr(am, "assert_public_host", lambda host, port=None: ["93.184.216.34"])
+    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, allow_private=False: _fake_target())
     resp = _ChunkResp([b"1234", b"5", b"6", b"7"])
-    monkeypatch.setattr(am, "open_no_redirect", lambda req, timeout=None: resp)
+
+    class _Conn:
+        def request(self, method, path, headers=None):
+            return None
+
+        def getresponse(self):
+            return resp
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(am, "open_pinned_connection", lambda target, timeout=None: _Conn())
     dest = str(tmp_path / "attachments")
     res = am.materialize_attachments(
         [_att(url="https://signed.example/spec.md")], dest, max_bytes=4)
@@ -148,3 +172,99 @@ def test_download_allows_explicit_private_switch(monkeypatch):
         assert data == b"local-ok"
     finally:
         srv.shutdown()
+
+
+def test_download_pins_resolved_ip_against_rebinding(monkeypatch):
+    monkeypatch.setenv("ATTACHMENT_ALLOW_PRIVATE_ENDPOINT", "1")
+    real_getaddrinfo = socket.getaddrinfo
+    calls = []
+
+    def _resolve(host, port_arg, *args, **kwargs):
+        if host != "rebind.example":
+            return real_getaddrinfo(host, port_arg, *args, **kwargs)
+        calls.append(host)
+        ip = "127.0.0.1" if len(calls) == 1 else "169.254.169.254"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                 "", (ip, port_arg))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _resolve)
+
+    class _Ok(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"pinned")
+
+        def log_message(self, *args):
+            return
+
+    srv = _start_server(_Ok)
+    try:
+        port = srv.server_address[1]
+        assert am._download_url(
+            f"http://rebind.example:{port}/spec", max_bytes=100) == b"pinned"
+        assert calls == ["rebind.example"]
+    finally:
+        srv.shutdown()
+
+
+def test_outbound_guard_wires_traces_metrics_and_profile(monkeypatch):
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+    from prometheus_client import CollectorRegistry
+
+    from src.kernel import endpoint_guard_metrics as metrics
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "_TRACER_PROVIDER", provider, raising=False)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+    captured = {}
+
+    def _profile_for(feature):
+        def _profile(labels=None):
+            captured.setdefault(feature, []).append(dict(labels or {}))
+            return contextlib.nullcontext()
+        return _profile
+
+    monkeypatch.setattr(am, "feature_profile", _profile_for("attachment_materialize"))
+    monkeypatch.setattr(de, "feature_profile", _profile_for("deploy_evidence"))
+    monkeypatch.setattr(ad, "feature_profile", _profile_for("plugin_runner"))
+    reg = CollectorRegistry()
+    metrics.reset_for_tests()
+    assert metrics.install(reg) is True
+    try:
+        assert am._download_url("file:///etc/passwd", max_bytes=10) is None
+        assert de._check_health("file:///etc/passwd") is None
+        with pytest.raises(TransportError):
+            ad.call_http({"url": "file:///etc/passwd"}, {})
+        spans = {s.name: s for s in exporter.get_finished_spans()}
+        expected = {
+            "outbound_guard.attachment_materialize.download": "attachment_materialize",
+            "outbound_guard.deploy_evidence.health_check": "deploy_evidence",
+            "outbound_guard.plugin_runner.call_http": "plugin_runner",
+        }
+        for name, feature in expected.items():
+            assert name in spans
+            span = spans[name]
+            assert span.attributes.get("feature") == feature
+            assert span.attributes.get("guard.outcome") == "blocked"
+            assert span.attributes.get("guard.reason") == "endpoint_scheme_not_allowed"
+            assert "file://" not in str(dict(span.attributes))
+            assert reg.get_sample_value(metrics.METRIC_EVENTS, {
+                "feature": feature, "operation": span.attributes.get("operation"),
+                "outcome": "blocked", "reason": "endpoint_scheme_not_allowed"}) == 1.0
+        assert captured["attachment_materialize"] == [
+            {"feature": "attachment_materialize", "operation": "download"}]
+        assert captured["deploy_evidence"] == [
+            {"feature": "deploy_evidence", "operation": "health_check"}]
+        assert captured["plugin_runner"] == [
+            {"feature": "plugin_runner", "operation": "call_http"}]
+    finally:
+        metrics.reset_for_tests()
+        exporter.clear()

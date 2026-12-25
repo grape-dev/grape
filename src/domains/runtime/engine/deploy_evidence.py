@@ -1,18 +1,18 @@
 import os
 import re
-import urllib.error
-import urllib.request
 from typing import Optional
-from urllib.parse import urlparse
 
+from src.kernel import endpoint_guard_metrics as guard_metrics
 from src.kernel.config import log
 from src.kernel.endpoint_guard import (
+    CODE_REDIRECT,
     EndpointGuardError,
-    assert_public_host,
-    open_no_redirect,
-    validate_endpoint_url,
+    open_pinned_connection,
+    resolve_pinned_target,
 )
 from src.kernel.env_values import env_flag_on
+from src.kernel.otel import feature_span
+from src.kernel.profiling import feature_profile
 
 _ALLOW_PRIVATE_ENV = "EVIDENCE_ALLOW_PRIVATE_ENDPOINT"
 
@@ -84,33 +84,93 @@ def _allow_private_target() -> bool:
     return env_flag_on(os.environ.get(_ALLOW_PRIVATE_ENV))
 
 
+def _health_target(url: str):
+    return resolve_pinned_target(url, allow_private=_allow_private_target())
+
+
 def _is_blocked_target(url: str) -> bool:
     try:
-        safe_url = validate_endpoint_url(url)
-        if _allow_private_target():
-            return False
-        parts = urlparse(safe_url)
-        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
-        assert_public_host(parts.hostname or "", port)
+        _health_target(url)
         return False
-    except EndpointGuardError:
-        return True
     except Exception:
         return True
 
 
 def _check_health(url: str) -> Optional[bool]:
-    if not url or _is_blocked_target(url):
+    if not url:
         return None
-    try:
-        req = urllib.request.Request(url, method="GET",
-                                     headers={"User-Agent": "grape-evidence/1.0"})
-        with open_no_redirect(req, timeout=_HTTP_TIMEOUT) as resp:
-            return 200 <= resp.status < 300
-    except urllib.error.HTTPError as e:
-        return 200 <= e.code < 300
-    except Exception:
-        return None
+    with feature_span("outbound_guard.deploy_evidence.health_check", {
+            "feature": "deploy_evidence", "operation": "health_check"}) as span, \
+            feature_profile({"feature": "deploy_evidence", "operation": "health_check"}):
+        try:
+            target = _health_target(url)
+        except EndpointGuardError as e:
+            guard_metrics.record(
+                "deploy_evidence", "health_check", "blocked", e.code)
+            if span is not None:
+                span.set_attribute("guard.outcome", "blocked")
+                span.set_attribute("guard.reason", e.code)
+            log.warning(
+                "deploy_evidence: outbound blocked "
+                f"feature=deploy_evidence operation=health_check code={e.code}")
+            return None
+        except Exception as e:  # noqa: BLE001
+            guard_metrics.record(
+                "deploy_evidence", "health_check", "failed", "network_error")
+            if span is not None:
+                span.set_attribute("guard.outcome", "failed")
+            log.warning(
+                "deploy_evidence: target resolution failed "
+                f"feature=deploy_evidence operation=health_check "
+                f"error_type={type(e).__name__}")
+            return None
+        try:
+            conn = open_pinned_connection(target, timeout=_HTTP_TIMEOUT)
+            try:
+                headers = {
+                    "Host": target.netloc,
+                    "User-Agent": "grape-evidence/1.0",
+                    "Connection": "close",
+                }
+                conn.request("GET", target.request_path, headers=headers)
+                resp = conn.getresponse()
+                status = resp.status
+            finally:
+                conn.close()
+        except Exception as e:  # noqa: BLE001
+            guard_metrics.record(
+                "deploy_evidence", "health_check", "failed", "network_error")
+            if span is not None:
+                span.set_attribute("guard.outcome", "failed")
+            log.warning(
+                "deploy_evidence: health check failed "
+                f"feature=deploy_evidence operation=health_check "
+                f"error_type={type(e).__name__}")
+            return None
+        if 300 <= status < 400:
+            guard_metrics.record(
+                "deploy_evidence", "health_check", "blocked", "redirect_blocked")
+            if span is not None:
+                span.set_attribute("guard.outcome", "blocked")
+                span.set_attribute("guard.reason", CODE_REDIRECT)
+            log.warning(
+                "deploy_evidence: redirect blocked "
+                f"feature=deploy_evidence operation=health_check status={status}")
+            return None
+        if 200 <= status < 300:
+            guard_metrics.record(
+                "deploy_evidence", "health_check", "allowed", "ok")
+            if span is not None:
+                span.set_attribute("guard.outcome", "allowed")
+            return True
+        guard_metrics.record(
+            "deploy_evidence", "health_check", "failed", "http_status")
+        if span is not None:
+            span.set_attribute("guard.outcome", "failed")
+        log.warning(
+            "deploy_evidence: health check non-2xx "
+            f"feature=deploy_evidence operation=health_check status={status}")
+        return False
 
 
 def check_deploy_evidence(task: dict, by_source: bool = False) -> dict:

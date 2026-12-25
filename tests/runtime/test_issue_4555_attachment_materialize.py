@@ -13,6 +13,7 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
 from src.domains.runtime.engine import attachment_materialize as am
+from src.kernel.endpoint_guard import PinnedTarget
 
 
 class _FakeStorage:
@@ -26,6 +27,8 @@ class _FakeStorage:
 
 
 class _FakeResp:
+    status = 200
+
     def __init__(self, data):
         self._data = data
         self._pos = 0
@@ -79,12 +82,24 @@ def test_materialize_local_path_copies_file(monkeypatch, tmp_path):
 
 def test_materialize_url_fallback_downloads(monkeypatch, tmp_path):
     monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: None)
-    monkeypatch.setattr(am, "assert_public_host", lambda host, port=None: ["93.184.216.34"])
+    target = PinnedTarget(
+        url="https://signed.example/spec.md", scheme="https", host="signed.example",
+        port=443, netloc="signed.example", pinned_ip="93.184.216.34",
+        request_path="/spec.md")
+    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, allow_private=False: target)
+    resp = _FakeResp(b"from-url")
 
-    def _open(req, timeout=None):
-        return _FakeResp(b"from-url")
+    class _Conn:
+        def request(self, method, path, headers=None):
+            return None
 
-    monkeypatch.setattr(am, "open_no_redirect", _open)
+        def getresponse(self):
+            return resp
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(am, "open_pinned_connection", lambda target, timeout=None: _Conn())
     dest = str(tmp_path / "attachments")
     res = am.materialize_attachments([_att()], dest)
     assert res["materialized"] == ["spec.md"]
@@ -94,12 +109,16 @@ def test_materialize_url_fallback_downloads(monkeypatch, tmp_path):
 
 def test_materialize_download_failure_degrades_without_dead_file(monkeypatch, tmp_path):
     monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: None)
-    monkeypatch.setattr(am, "assert_public_host", lambda host, port=None: ["93.184.216.34"])
+    target = PinnedTarget(
+        url="https://signed.example/spec.md", scheme="https", host="signed.example",
+        port=443, netloc="signed.example", pinned_ip="93.184.216.34",
+        request_path="/spec.md")
+    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, allow_private=False: target)
 
-    def _open(req, timeout=None):
+    def _open(target, timeout=None):
         raise OSError("network down")
 
-    monkeypatch.setattr(am, "open_no_redirect", _open)
+    monkeypatch.setattr(am, "open_pinned_connection", _open)
     dest = str(tmp_path / "attachments")
     res = am.materialize_attachments([_att()], dest)
     assert res["materialized"] == []

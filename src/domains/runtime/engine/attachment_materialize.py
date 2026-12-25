@@ -1,25 +1,27 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import tempfile
-import urllib.request
-from urllib.parse import urlsplit
 
+from src.kernel import endpoint_guard_metrics as guard_metrics
 from src.kernel.attachment_refs import safe_filename as _safe_filename
 from src.kernel.attachment_refs import url_fallback_text as _url_fallback_text
 from src.kernel.config import log
 from src.kernel.endpoint_guard import (
+    CODE_REDIRECT,
     EndpointGuardError,
-    assert_public_host,
-    open_no_redirect,
-    validate_endpoint_url,
+    open_pinned_connection,
+    resolve_pinned_target,
 )
 from src.kernel.env_values import env_flag_on
+from src.kernel.otel import feature_span
+from src.kernel.profiling import feature_profile
 
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
-_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_DOWNLOAD_CHUNK_BYTES = io.DEFAULT_BUFFER_SIZE
 _ALLOW_PRIVATE_ENV = "ATTACHMENT_ALLOW_PRIVATE_ENDPOINT"
 
 
@@ -77,36 +79,77 @@ def _allow_private_endpoints() -> bool:
 
 def _download_url(url: str, *, max_bytes: int | None = None):
     limit = _max_bytes() if max_bytes is None else int(max_bytes)
-    try:
-        safe_url = validate_endpoint_url(url)
-        if not _allow_private_endpoints():
-            parts = urlsplit(safe_url)
-            port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
-            assert_public_host(parts.hostname or "", port)
-        request = urllib.request.Request(
-            safe_url, method="GET",
-            headers={"User-Agent": "grape-attachment-materialize/1.0"})
-        with open_no_redirect(request, timeout=_download_timeout()) as resp:
-            chunks = []
-            total = 0
-            while True:
-                chunk = resp.read(_DOWNLOAD_CHUNK_BYTES)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > limit:
-                    raise _AttachmentTooLarge(
-                        f"exceeds size limit ({total}>{limit} bytes)")
-                chunks.append(chunk)
-            return b"".join(chunks)
-    except _AttachmentTooLarge:
-        raise
-    except EndpointGuardError as e:
-        log.debug(f"attachment materialize: url rejected code={e.code}")
-        return None
-    except Exception as e:  # noqa: BLE001 - 下载失败降级记录
-        log.debug(f"attachment materialize: url download failed: {type(e).__name__}")
-        return None
+    with feature_span("outbound_guard.attachment_materialize.download", {
+            "feature": "attachment_materialize", "operation": "download"}) as span, \
+            feature_profile({"feature": "attachment_materialize", "operation": "download"}):
+        try:
+            target = resolve_pinned_target(
+                url, allow_private=_allow_private_endpoints())
+            conn = open_pinned_connection(target, timeout=_download_timeout())
+            try:
+                headers = {
+                    "Host": target.netloc,
+                    "User-Agent": "grape-attachment-materialize/1.0",
+                    "Connection": "close",
+                }
+                conn.request("GET", target.request_path, headers=headers)
+                resp = conn.getresponse()
+                if 300 <= resp.status < 400:
+                    raise EndpointGuardError(
+                        CODE_REDIRECT, f"endpoint redirect rejected (status {resp.status})")
+                if not 200 <= resp.status < 300:
+                    guard_metrics.record(
+                        "attachment_materialize", "download", "failed", "http_status")
+                    if span is not None:
+                        span.set_attribute("guard.outcome", "failed")
+                    log.warning(
+                        "attachment materialize: download rejected "
+                        f"feature=attachment_materialize operation=download status={resp.status}")
+                    return None
+                chunks = []
+                total = 0
+                while True:
+                    chunk = resp.read(_DOWNLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > limit:
+                        raise _AttachmentTooLarge(
+                            f"exceeds size limit ({total}>{limit} bytes)")
+                    chunks.append(chunk)
+                guard_metrics.record(
+                    "attachment_materialize", "download", "allowed", "ok")
+                if span is not None:
+                    span.set_attribute("guard.outcome", "allowed")
+                return b"".join(chunks)
+            finally:
+                conn.close()
+        except _AttachmentTooLarge:
+            guard_metrics.record(
+                "attachment_materialize", "download", "degraded", "too_large")
+            if span is not None:
+                span.set_attribute("guard.outcome", "degraded")
+            raise
+        except EndpointGuardError as e:
+            guard_metrics.record(
+                "attachment_materialize", "download", "blocked", e.code)
+            if span is not None:
+                span.set_attribute("guard.outcome", "blocked")
+                span.set_attribute("guard.reason", e.code)
+            log.warning(
+                "attachment materialize: outbound blocked "
+                f"feature=attachment_materialize operation=download code={e.code}")
+            return None
+        except Exception as e:  # noqa: BLE001
+            guard_metrics.record(
+                "attachment_materialize", "download", "failed", "network_error")
+            if span is not None:
+                span.set_attribute("guard.outcome", "failed")
+            log.warning(
+                "attachment materialize: download failed "
+                f"feature=attachment_materialize operation=download "
+                f"error_type={type(e).__name__}")
+            return None
 
 
 def materialize_attachments(attachments, dest_dir: str, *,

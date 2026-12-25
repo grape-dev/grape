@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlencode
 
+from src.kernel import endpoint_guard_metrics as guard_metrics
+from src.kernel.config import log
 from src.kernel.endpoint_guard import (
     EndpointGuardError,
     PinnedTarget,
@@ -24,6 +26,8 @@ from src.kernel.endpoint_guard import (
     resolve_pinned_target,
 )
 from src.kernel.env_values import env_flag_on
+from src.kernel.otel import feature_span
+from src.kernel.profiling import feature_profile
 
 from .credentials import redact
 from .errors import CallTimeout, TransportError
@@ -119,10 +123,17 @@ def _allow_private_endpoint() -> bool:
     return env_flag_on(os.environ.get(_ALLOW_PRIVATE_ENV))
 
 
-def _plugin_target(url: str) -> PinnedTarget:
+def _plugin_target(url: str, *, operation: str = "call_http", span=None) -> PinnedTarget:
     try:
         return resolve_pinned_target(url, allow_private=_allow_private_endpoint())
     except EndpointGuardError as e:
+        guard_metrics.record("plugin_runner", operation, "blocked", e.code)
+        if span is not None:
+            span.set_attribute("guard.outcome", "blocked")
+            span.set_attribute("guard.reason", e.code)
+        log.warning(
+            "plugin_runner: outbound blocked "
+            f"feature=plugin_runner operation={operation} code={e.code}")
         raise TransportError(f"插件端点被拒绝: {e.code}") from e
 
 
@@ -221,28 +232,57 @@ def call_http(adapter, params, *, inject_headers=None, inject_query=None,
     不允许裸传输异常绕过 Runner 的审计与掩码出口。
     """
     method = str((adapter.get("method") or "GET")).upper()
-    target = _plugin_target(adapter["url"])
-    headers = dict(inject_headers or {})
-    query = {**(inject_query or {})}
-    body = None
-    try:
-        if method == "GET":
-            query.update(params or {})
-            path = _with_query(target.request_path, query)
+    with feature_span("outbound_guard.plugin_runner.call_http", {
+            "feature": "plugin_runner", "operation": "call_http"}) as span, \
+            feature_profile({"feature": "plugin_runner", "operation": "call_http"}):
+        target = _plugin_target(adapter["url"], operation="call_http", span=span)
+        headers = dict(inject_headers or {})
+        query = {**(inject_query or {})}
+        body = None
+        try:
+            if method == "GET":
+                query.update(params or {})
+                path = _with_query(target.request_path, query)
+            else:
+                body = json.dumps(params or {}).encode("utf-8")
+                if not any(str(k).lower() == "content-type" for k in headers):
+                    headers["Content-Type"] = "application/json"
+                path = _with_query(target.request_path, query)
+            status, resp_headers, raw = _pinned_request(
+                target, method, path=path, headers=headers, body=body,
+                timeout=timeout_seconds)
+        except TimeoutError as e:
+            guard_metrics.record(
+                "plugin_runner", "call_http", "failed", "timeout")
+            if span is not None:
+                span.set_attribute("guard.outcome", "failed")
+            raise CallTimeout(str(e)) from e
+        except (OSError, http.client.HTTPException, ValueError, TypeError) as e:
+            guard_metrics.record(
+                "plugin_runner", "call_http", "failed", "network_error")
+            if span is not None:
+                span.set_attribute("guard.outcome", "failed")
+            raise TransportError(f"HTTP 请求失败: {e}") from e
+        if 300 <= status < 400:
+            guard_metrics.record(
+                "plugin_runner", "call_http", "blocked", "redirect_blocked")
+            if span is not None:
+                span.set_attribute("guard.outcome", "blocked")
+            log.warning(
+                "plugin_runner: redirect blocked "
+                f"feature=plugin_runner operation=call_http status={status}")
+        elif 200 <= status < 300:
+            guard_metrics.record(
+                "plugin_runner", "call_http", "allowed", "ok")
+            if span is not None:
+                span.set_attribute("guard.outcome", "allowed")
         else:
-            body = json.dumps(params or {}).encode("utf-8")
-            if not any(str(k).lower() == "content-type" for k in headers):
-                headers["Content-Type"] = "application/json"
-            path = _with_query(target.request_path, query)
-        status, resp_headers, raw = _pinned_request(
-            target, method, path=path, headers=headers, body=body,
-            timeout=timeout_seconds)
-    except TimeoutError as e:
-        raise CallTimeout(str(e)) from e
-    except (OSError, http.client.HTTPException, ValueError, TypeError) as e:
-        raise TransportError(f"HTTP 请求失败: {e}") from e
-    err = None if 200 <= status < 300 else f"HTTP {status}"
-    return status, _decode_response_text(resp_headers, raw), err
+            guard_metrics.record(
+                "plugin_runner", "call_http", "failed", "http_status")
+            if span is not None:
+                span.set_attribute("guard.outcome", "failed")
+        err = None if 200 <= status < 300 else f"HTTP {status}"
+        return status, _decode_response_text(resp_headers, raw), err
 
 
 def call_mcp_stdio(adapter, params, *, command_name, inject_env=None, timeout_seconds=None,
@@ -356,51 +396,96 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
       之后的剩余预算，总耗时不超 timeout_seconds；initialize 非 2xx 不继续。
     - 不跟随 3xx 重定向；仅 Timeout 归一为 CallTimeout；其余网络/协议失败归一 TransportError。
     """
-    target = _plugin_target(adapter["url"])
-    headers = {"Accept": "application/json", "Content-Type": "application/json",
-               **(inject_headers or {})}
-    deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
+    with feature_span("outbound_guard.plugin_runner.call_mcp_remote", {
+            "feature": "plugin_runner", "operation": "call_mcp_remote"}) as span, \
+            feature_profile({"feature": "plugin_runner", "operation": "call_mcp_remote"}):
+        target = _plugin_target(adapter["url"], operation="call_mcp_remote", span=span)
+        headers = {"Accept": "application/json", "Content-Type": "application/json",
+                   **(inject_headers or {})}
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
 
-    def remaining():
-        if deadline is None:
-            return None
-        left = deadline - time.monotonic()
-        return left if left > 0 else 0.001
+        def remaining():
+            if deadline is None:
+                return None
+            left = deadline - time.monotonic()
+            return left if left > 0 else 0.001
 
-    try:
-        status, resp_headers, raw = _pinned_request(
-            target, "POST", path=target.request_path, headers=headers,
-            body=json.dumps(_initialize_request()).encode("utf-8"),
-            timeout=remaining())
-        if not 200 <= status < 300:
-            raise TransportError(
-                f"mcp-remote initialize 失败: HTTP {status}"
-            )
-        sid = resp_headers.get("Mcp-Session-Id")
-        if sid:
-            headers["Mcp-Session-Id"] = sid
-        payload = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": command_name,
-            "arguments": params or {},
-        }}
-        status2, _resp_headers2, raw2 = _pinned_request(
-            target, "POST", path=target.request_path, headers=headers,
-            body=json.dumps(payload).encode("utf-8"), timeout=remaining())
-        if 300 <= status2 < 400:
-            raise TransportError(f"mcp-remote 重定向被拦截: HTTP {status2}")
         try:
-            body = json.loads(raw2.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as e:
-            raise TransportError(
-                f"mcp-remote 响应非法 JSON: HTTP {status2}: {e}"
-            ) from e
-    except TimeoutError as e:
-        raise CallTimeout(f"mcp-remote 调用超时终止（>{timeout_seconds}s 墙钟）") from e
-    except (OSError, http.client.HTTPException, ValueError, TypeError) as e:
-        raise TransportError(f"mcp-remote 请求失败: {e}") from e
-    if "error" in body:
-        return status2, None, f"MCP error: {body['error'].get('message')}"
-    return status2, _extract_text(body.get("result") or {}), None
+            status, resp_headers, raw = _pinned_request(
+                target, "POST", path=target.request_path, headers=headers,
+                body=json.dumps(_initialize_request()).encode("utf-8"),
+                timeout=remaining())
+            if 300 <= status < 400:
+                guard_metrics.record(
+                    "plugin_runner", "call_mcp_remote", "blocked", "redirect_blocked")
+                if span is not None:
+                    span.set_attribute("guard.outcome", "blocked")
+                log.warning(
+                    "plugin_runner: redirect blocked "
+                    f"feature=plugin_runner operation=call_mcp_remote status={status}")
+                raise TransportError(f"mcp-remote 重定向被拦截: HTTP {status}")
+            if not 200 <= status < 300:
+                guard_metrics.record(
+                    "plugin_runner", "call_mcp_remote", "failed", "http_status")
+                if span is not None:
+                    span.set_attribute("guard.outcome", "failed")
+                raise TransportError(
+                    f"mcp-remote initialize 失败: HTTP {status}"
+                )
+            sid = resp_headers.get("Mcp-Session-Id")
+            if sid:
+                headers["Mcp-Session-Id"] = sid
+            payload = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": command_name,
+                "arguments": params or {},
+            }}
+            status2, _resp_headers2, raw2 = _pinned_request(
+                target, "POST", path=target.request_path, headers=headers,
+                body=json.dumps(payload).encode("utf-8"), timeout=remaining())
+            if 300 <= status2 < 400:
+                guard_metrics.record(
+                    "plugin_runner", "call_mcp_remote", "blocked", "redirect_blocked")
+                if span is not None:
+                    span.set_attribute("guard.outcome", "blocked")
+                log.warning(
+                    "plugin_runner: redirect blocked "
+                    f"feature=plugin_runner operation=call_mcp_remote status={status2}")
+                raise TransportError(f"mcp-remote 重定向被拦截: HTTP {status2}")
+            try:
+                body = json.loads(raw2.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as e:
+                guard_metrics.record(
+                    "plugin_runner", "call_mcp_remote", "failed", "network_error")
+                if span is not None:
+                    span.set_attribute("guard.outcome", "failed")
+                raise TransportError(
+                    f"mcp-remote 响应非法 JSON: HTTP {status2}: {e}"
+                ) from e
+        except TimeoutError as e:
+            guard_metrics.record(
+                "plugin_runner", "call_mcp_remote", "failed", "timeout")
+            if span is not None:
+                span.set_attribute("guard.outcome", "failed")
+            raise CallTimeout(f"mcp-remote 调用超时终止（>{timeout_seconds}s 墙钟）") from e
+        except (OSError, http.client.HTTPException, ValueError, TypeError) as e:
+            guard_metrics.record(
+                "plugin_runner", "call_mcp_remote", "failed", "network_error")
+            if span is not None:
+                span.set_attribute("guard.outcome", "failed")
+            raise TransportError(f"mcp-remote 请求失败: {e}") from e
+        if 200 <= status2 < 300:
+            guard_metrics.record(
+                "plugin_runner", "call_mcp_remote", "allowed", "ok")
+            if span is not None:
+                span.set_attribute("guard.outcome", "allowed")
+        else:
+            guard_metrics.record(
+                "plugin_runner", "call_mcp_remote", "failed", "http_status")
+            if span is not None:
+                span.set_attribute("guard.outcome", "failed")
+        if "error" in body:
+            return status2, None, f"MCP error: {body['error'].get('message')}"
+        return status2, _extract_text(body.get("result") or {}), None
 
 
 # ============================== 第五型：script（签名脚本通道） ==============================
