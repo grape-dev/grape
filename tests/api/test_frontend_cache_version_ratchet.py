@@ -40,7 +40,7 @@ FROZEN = {
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'tokens.css': '3',
+        'tokens.css': '4',
         'vue.global.prod.min.js': '1',
         'workbench-navigation.js': '19',
         'workbench-views.css': '175',
@@ -51,7 +51,7 @@ FROZEN = {
         'admin-view.css': '13',
         'ag-ui.css': '1',
         'pwd-blocklist.js': '3',
-        'tokens.css': '3',
+        'tokens.css': '4',
     },
     'register.html': {
         'api.js': '46',

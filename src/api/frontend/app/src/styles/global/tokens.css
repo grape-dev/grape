@@ -47,6 +47,31 @@
   --scope-repo-2: #53688a;
   --scope-user-1: #a49ac0;
   --scope-user-2: #72638f;
+  --illus-aura: #c9c2dc;
+  --illus-aura-soft: #dfdaea;
+  --illus-aura-fade: #efedf5;
+  --illus-shadow: #b7afcd;
+  --illus-base: #c6bfd9;
+  --illus-highlight: #ffffff;
+  --illus-empty-sheet-1: #faf9fd;
+  --illus-empty-sheet-2: #d9d3e7;
+  --illus-empty-row-1: #d5cfe4;
+  --illus-empty-row-2: #e6e2f0;
+  --illus-empty-dot-1: #cfc8df;
+  --illus-empty-dot-2: #d6d0e5;
+  --illus-empty-dot-3: #ddd8ea;
+  --illus-empty-tail: #e2ddec;
+  --illus-search-card-1: #fefdff;
+  --illus-search-card-2: #efedf6;
+  --illus-search-lens-1: #fcfbfe;
+  --illus-search-lens-2: #e6e2f1;
+  --illus-search-card-border: #dcd6e9;
+  --illus-search-line-1: #d5cfe4;
+  --illus-search-line-2: #e2ddec;
+  --illus-search-line-3: #e9e5f1;
+  --illus-search-handle: #b3abc8;
+  --illus-search-ring: #c2bad6;
+  --illus-search-sparkle: #cec6e2;
 }
 
 [data-theme="apple"]{
@@ -90,6 +115,31 @@
   --scope-repo-2: #53688a;
   --scope-user-1: #a49ac0;
   --scope-user-2: #72638f;
+  --illus-aura: #c9c2dc;
+  --illus-aura-soft: #dfdaea;
+  --illus-aura-fade: #efedf5;
+  --illus-shadow: #b7afcd;
+  --illus-base: #c6bfd9;
+  --illus-highlight: #ffffff;
+  --illus-empty-sheet-1: #faf9fd;
+  --illus-empty-sheet-2: #d9d3e7;
+  --illus-empty-row-1: #d5cfe4;
+  --illus-empty-row-2: #e6e2f0;
+  --illus-empty-dot-1: #cfc8df;
+  --illus-empty-dot-2: #d6d0e5;
+  --illus-empty-dot-3: #ddd8ea;
+  --illus-empty-tail: #e2ddec;
+  --illus-search-card-1: #fefdff;
+  --illus-search-card-2: #efedf6;
+  --illus-search-lens-1: #fcfbfe;
+  --illus-search-lens-2: #e6e2f1;
+  --illus-search-card-border: #dcd6e9;
+  --illus-search-line-1: #d5cfe4;
+  --illus-search-line-2: #e2ddec;
+  --illus-search-line-3: #e9e5f1;
+  --illus-search-handle: #b3abc8;
+  --illus-search-ring: #c2bad6;
+  --illus-search-sparkle: #cec6e2;
 }
 
 /* ── 暗色档（2026-11-12 mac-dark 试点落地）─────────────────────────────
@@ -147,6 +197,31 @@
   --scope-repo-2: #6880a5;
   --scope-user-1: #b3abd4;
   --scope-user-2: #8a7fa8;
+  --illus-aura: #595174;
+  --illus-aura-soft: #463f5a;
+  --illus-aura-fade: #2b2736;
+  --illus-shadow: #131118;
+  --illus-base: #383346;
+  --illus-highlight: #e8e3f3;
+  --illus-empty-sheet-1: #4a4559;
+  --illus-empty-sheet-2: #332f3f;
+  --illus-empty-row-1: #514b63;
+  --illus-empty-row-2: #3e394d;
+  --illus-empty-dot-1: #5c5570;
+  --illus-empty-dot-2: #655e7a;
+  --illus-empty-dot-3: #6f6886;
+  --illus-empty-tail: #58516c;
+  --illus-search-card-1: #484355;
+  --illus-search-card-2: #34303f;
+  --illus-search-lens-1: #4c465b;
+  --illus-search-lens-2: #3a3547;
+  --illus-search-card-border: #6b6482;
+  --illus-search-line-1: #514a63;
+  --illus-search-line-2: #423d52;
+  --illus-search-line-3: #383445;
+  --illus-search-handle: #343041;
+  --illus-search-ring: #71698a;
+  --illus-search-sparkle: #7d7497;
 }
 @media (prefers-color-scheme: dark) {
   :root[data-theme-mode="auto"] {
@@ -198,5 +273,30 @@
     --scope-repo-2: #6880a5;
     --scope-user-1: #b3abd4;
     --scope-user-2: #8a7fa8;
+    --illus-aura: #595174;
+    --illus-aura-soft: #463f5a;
+    --illus-aura-fade: #2b2736;
+    --illus-shadow: #131118;
+    --illus-base: #383346;
+    --illus-highlight: #e8e3f3;
+    --illus-empty-sheet-1: #4a4559;
+    --illus-empty-sheet-2: #332f3f;
+    --illus-empty-row-1: #514b63;
+    --illus-empty-row-2: #3e394d;
+    --illus-empty-dot-1: #5c5570;
+    --illus-empty-dot-2: #655e7a;
+    --illus-empty-dot-3: #6f6886;
+    --illus-empty-tail: #58516c;
+    --illus-search-card-1: #484355;
+    --illus-search-card-2: #34303f;
+    --illus-search-lens-1: #4c465b;
+    --illus-search-lens-2: #3a3547;
+    --illus-search-card-border: #6b6482;
+    --illus-search-line-1: #514a63;
+    --illus-search-line-2: #423d52;
+    --illus-search-line-3: #383445;
+    --illus-search-handle: #343041;
+    --illus-search-ring: #71698a;
+    --illus-search-sparkle: #7d7497;
 }
 }
