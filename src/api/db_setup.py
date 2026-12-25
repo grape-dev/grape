@@ -12694,6 +12694,11 @@ from src.domains.runtime.migrations.event_skipped_lookup_indexes import (
 )
 register_migration(**_M_EVENT_SKIPPED_LOOKUP_INDEXES)
 
+from src.domains.runtime.migrations.skill_agent_stats_index import (
+    MIGRATION as _M_SKILL_AGENT_STATS_INDEX,
+)
+register_migration(**_M_SKILL_AGENT_STATS_INDEX)
+
 
 from src.domains.insight.observability.runtime_credential_tombstones import (
     ensure_table as _fn_grape_t_obs_runtime_credential_tombstones_table,

@@ -13,8 +13,9 @@ from pydantic import BaseModel
 
 from src.api.deps import (get_current_user_or_api_key, require_admin,
                           require_no_session_token, require_org_member)
-from src.kernel.config import log
+from src.kernel.config import log, env_int
 from src.kernel.id_gen import uuid7_str
+from src.kernel.ttl_cache import TTLCache
 from src.kernel.plugin_scope import MARKET_SCOPE_BY_INSTALL
 from src.domains.mgmt.plugin_market.l0_adapter import validate_plugin_l0, l0_degraded_hint
 from src.domains.mgmt.plugin_market.security import certification_projection as _certification_projection
@@ -22,6 +23,26 @@ from src.domains.mgmt.plugin_market.source_consistency import is_commit_sha40 as
 from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/plugins", tags=["plugins"])
+
+PLUGIN_CATEGORY_CACHE = TTLCache(
+    "plugin-categories", ttl_provider=lambda: env_int("PLUGIN_CATEGORY_CACHE_TTL", 60, maximum=600))
+PLUGIN_USAGE_CACHE = TTLCache(
+    "plugin-usage", ttl_provider=lambda: env_int("PLUGIN_USAGE_CACHE_TTL", 60, maximum=600))
+
+
+def invalidate_plugin_usage_cache() -> None:
+    PLUGIN_USAGE_CACHE.invalidate()
+
+
+def _load_plugin_categories() -> list[dict]:
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = db.cursor()
+        rows = c.execute(
+            "SELECT id, name, slug, icon, order_num FROM grape_t_plugin_category "
+            "WHERE is_active=1 ORDER BY order_num, id").fetchall()
+    return [{"id": r[0], "name": r[1], "slug": r[2] or "", "icon": r[3] or "",
+             "order_num": r[4] or 0} for r in rows]
 
 MAX_EXTRACT_BYTES = int(os.environ.get("PLUGIN_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))
 MAX_UPLOAD_BYTES = int(os.environ.get("PLUGIN_MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
@@ -175,14 +196,34 @@ def _demote_other_active(c, name: str, scope: str, owner_id: str, keep_id: int) 
 
 
 def _list_plugin_categories() -> list[dict]:
+    return PLUGIN_CATEGORY_CACHE.get_or_compute("all", _load_plugin_categories)
+
+
+def _build_plugin_usage_map() -> dict:
     from src.kernel.session_manager import db, db_lock
-    with db_lock:
-        c = db.cursor()
-        rows = c.execute(
-            "SELECT id, name, slug, icon, order_num FROM grape_t_plugin_category "
-            "WHERE is_active=1 ORDER BY order_num, id").fetchall()
-    return [{"id": r[0], "name": r[1], "slug": r[2] or "", "icon": r[3] or "",
-             "order_num": r[4] or 0} for r in rows]
+    usage_map = {}
+    try:
+        with db_lock:
+            _uc = db.cursor()
+            _usage_rows = _uc.execute(
+                "SELECT nodes_json FROM devops_pipeline_scene").fetchall()
+        for _r in _usage_rows:
+            try:
+                _nodes = json.loads(_r[0]) if _r[0] else []
+            except Exception:
+                continue
+            for _n in (_nodes or []):
+                for _pn in ((_n.get("plugins") if isinstance(_n, dict) else None) or []):
+                    _pn = str(_pn).strip()
+                    if _pn:
+                        usage_map[_pn] = usage_map.get(_pn, 0) + 1
+    except Exception as _ue:
+        log.warning(f"plugins usage_map build failed: {_ue}")
+    return usage_map
+
+
+def _plugin_usage_map() -> dict:
+    return PLUGIN_USAGE_CACHE.get_or_compute("all", _build_plugin_usage_map)
 
 
 def _get_plugin_category(category_id: "int | str") -> dict | None:
@@ -423,25 +464,7 @@ def list_plugins(user: dict = Depends(require_org_member), repo: str = "", scope
         except Exception:
             pass
 
-    usage_map = {}
-    try:
-        with db_lock:
-            _uc = db.cursor()
-            _usage_rows = _uc.execute(
-                "SELECT nodes_json FROM devops_pipeline_scene").fetchall()
-        for _r in _usage_rows:
-            try:
-                _nodes = json.loads(_r[0]) if _r[0] else []
-            except Exception:
-                continue
-            for _n in (_nodes or []):
-                for _pn in ((_n.get("plugins") if isinstance(_n, dict) else None) or []):
-                    _pn = str(_pn).strip()
-                    if _pn:
-                        usage_map[_pn] = usage_map.get(_pn, 0) + 1
-    except Exception as _ue:
-        from src.kernel.config import log as _ulog
-        _ulog.warning(f"plugins usage_map build failed: {_ue}")
+    usage_map = _plugin_usage_map()
 
     liked_map = {}
     if plugin_ids and user.get("id"):
@@ -1327,7 +1350,7 @@ def list_grape_t_plugin_install_requests_api(repo_key: str = "", runtime_id: int
                                      plugin_name: str = "",
                                      user: dict = Depends(require_org_member)):
     from src.api.deps import check_repo_access
-    from src.domains.mgmt.user.db import get_managed_repos
+    from src.domains.mgmt.user.db import get_managed_repo_keys
     from src.domains.runtime.engine.plugin_negotiation import list_install_requests
     rk = str(repo_key or "").strip()
     allowed: set | None = None
@@ -1335,8 +1358,7 @@ def list_grape_t_plugin_install_requests_api(repo_key: str = "", runtime_id: int
         check_repo_access(user, rk)
     else:
         uid = str((user or {}).get("id") or "")
-        allowed = ({r.get("repo_key") for r in (get_managed_repos(uid) or [])}
-                   if uid else set())
+        allowed = get_managed_repo_keys(uid) if uid else set()
     rows = list_install_requests(repo_key=rk, runtime_id=runtime_id,
                                  plugin_name=plugin_name, repo_keys=allowed)
     return {"requests": rows, "total": len(rows)}

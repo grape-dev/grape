@@ -21,9 +21,21 @@ from src.domains.runtime import public as _rt
 # grape_t_repo_credentials 归 insight（不是 runtime）：仓库凭据唯一权威读写口在该域 public
 from src.domains.insight import public as _insight_public
 
-from src.kernel.config import log
+from src.kernel.config import log, env_int
 from src.kernel.db_lock_metrics import LockAcquireTimeout
 from src.kernel.tags import MAX_TAGS, encode_tags, parse_tags
+from src.kernel.ttl_cache import TTLCache
+
+SKILL_CATEGORY_CACHE = TTLCache(
+    "skill-categories", ttl_provider=lambda: env_int("SKILL_CATEGORY_CACHE_TTL", 60, maximum=600))
+CATEGORY_DICT_CACHE = TTLCache(
+    "category-dict", ttl_provider=lambda: env_int("CATEGORY_DICT_CACHE_TTL", 60, maximum=600))
+SKILL_SCENE_STATS_CACHE = TTLCache(
+    "skill-scene-stats", ttl_provider=lambda: env_int("SKILL_SCENE_STATS_CACHE_TTL", 30, maximum=300))
+
+
+def invalidate_skill_scene_caches() -> None:
+    SKILL_SCENE_STATS_CACHE.invalidate()
 
 
 class _OwnedCursor:
@@ -2327,6 +2339,16 @@ def get_global_bot_credential() -> tuple[str, str]:
     us = get_global_bot_usernames()
     user = us[0] if us else ""
     return tok, user
+
+def get_managed_repo_keys(user_id) -> set:
+    with db_lock:
+        c = _mg_db.cursor()
+        rows = c.execute(
+            "SELECT u.repo_key FROM user_repos u "
+            "JOIN managed_repos m ON m.repo_key=u.repo_key "
+            "WHERE u.user_id=?", (user_id,)).fetchall()
+    return {r[0] for r in rows if r and r[0]}
+
 
 def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False,
                       include_secrets: bool = True) -> list[dict]:
@@ -6617,8 +6639,7 @@ def get_scene_category(category_id: int) -> dict | None:
         return None
     return {"id": row[0], "name": row[1], "slug": row[2] or "", "icon": row[3] or ""}
 
-def list_skill_categories() -> list[dict]:
-    """返回启用的技能分类列表，按 order_num 排序"""
+def _load_skill_categories() -> list[dict]:
     with db_lock:
         c = _mg_db.cursor()
         c.execute(
@@ -6627,6 +6648,10 @@ def list_skill_categories() -> list[dict]:
         )
         return [{"id": r[0], "name": r[1], "slug": r[2] or "", "icon": r[3] or "", "order_num": r[4]}
                 for r in c.fetchall()]
+
+
+def list_skill_categories() -> list[dict]:
+    return SKILL_CATEGORY_CACHE.get_or_compute("all", _load_skill_categories)
 
 def get_skill_category(category_id: int) -> dict | None:
     """按 id 查技能分类"""
@@ -6638,11 +6663,7 @@ def get_skill_category(category_id: int) -> dict | None:
         return None
     return {"id": row[0], "name": row[1], "slug": row[2] or "", "icon": row[3] or ""}
 
-def list_category_dict(scope: str = "") -> list[dict]:
-    """返回启用的统一分类字典（Issue #2761）。
-
-    scope: scene / skill / 空（全部）。applies_to='both' 的行对两种 scope 都可见。
-    """
+def _load_category_dict(scope: str = "") -> list[dict]:
     scope = (scope or "").strip().lower()
     with db_lock:
         c = _mg_db.cursor()
@@ -6658,6 +6679,11 @@ def list_category_dict(scope: str = "") -> list[dict]:
     return [{"id": r[0], "parent_id": r[1] or 0, "level": r[2] or 1,
              "name": r[3], "slug": r[4] or "", "icon": r[5] or "",
              "order_num": r[6] or 0, "applies_to": r[7] or "both"} for r in rows]
+
+
+def list_category_dict(scope: str = "") -> list[dict]:
+    key = (scope or "").strip().lower()
+    return CATEGORY_DICT_CACHE.get_or_compute(key, lambda: _load_category_dict(key))
 
 
 def list_category_tree(scope: str = "") -> list[dict]:
@@ -7327,31 +7353,9 @@ def batch_skill_liked(user_id: int, skill_ids: list[int]) -> dict[int, bool]:
         liked_ids = {r[0] for r in c.fetchall()}
     return {sid: (sid in liked_ids) for sid in skill_ids}
 
-def get_skill_usage_stats(skill_ids: list[int] | None = None) -> dict[int, dict]:
-    """返回技能的使用统计 {skill_id: {scene_count, repo_count}}。
-
-    skill_ids 不传时查全表（兼容）；传时只查指定技能（分页场景只聚合本页）。
-
-    scene_count: 被多少场景使用（scene_skill_ref 聚合）
-    repo_count:  被多少仓库间接使用（scene_skill_ref JOIN devops_pipeline_scene）
-    """
+def _load_skill_usage_stats_all() -> dict[int, dict]:
     with db_lock:
         c = _mg_db.cursor()
-        if skill_ids:
-            placeholders = ",".join(["?"] * len(skill_ids))
-            # 一条 SQL 同时拿 scene_count + repo_count
-            c.execute(
-                f"SELECT sr.skill_id, "
-                f"COUNT(DISTINCT sr.scene_id) AS scene_count, "
-                f"COUNT(DISTINCT d.id) AS repo_count "
-                f"FROM scene_skill_ref sr "
-                f"LEFT JOIN devops_pipeline_scene d ON sr.scene_id = d.market_scene_id "
-                f"WHERE sr.skill_id IN ({placeholders}) "
-                f"GROUP BY sr.skill_id",
-                skill_ids,
-            )
-            return {r[0]: {"scene_count": r[1], "repo_count": r[2]} for r in c.fetchall()}
-        # 全表聚合（兼容旧调用）
         c.execute(
             "SELECT sr.skill_id, "
             "COUNT(DISTINCT sr.scene_id) AS scene_count, "
@@ -7362,39 +7366,39 @@ def get_skill_usage_stats(skill_ids: list[int] | None = None) -> dict[int, dict]
         )
         return {r[0]: {"scene_count": r[1], "repo_count": r[2]} for r in c.fetchall()}
 
-def get_skill_scenes(skill_id: int) -> list[dict]:
-    """返回某技能所属的场景列表 [{id, name, display_name}]"""
-    with db_lock:
-        c = _mg_db.cursor()
-        c.execute(
-            "SELECT sm.id, sm.name, sm.display_name FROM scene_skill_ref sr "
-            "JOIN scene_market sm ON sr.scene_id = sm.id "
-            "WHERE sr.skill_id=? AND sm.is_active=1",
-            (skill_id,),
-        )
-        return [{"id": r[0], "name": r[1], "display_name": r[2] or r[1]} for r in c.fetchall()]
 
-def batch_skill_scenes(skill_ids: list[int]) -> dict[int, list[dict]]:
-    """批量查询多个技能所属的场景列表，返回 {skill_id: [{id, name, display_name}]}"""
+def get_skill_usage_stats(skill_ids: list[int] | None = None) -> dict[int, dict]:
+    all_stats = SKILL_SCENE_STATS_CACHE.get_or_compute("usage", _load_skill_usage_stats_all)
     if not skill_ids:
-        return {}
-    placeholders = ",".join(["?"] * len(skill_ids))
+        return all_stats
+    return {sid: all_stats[sid] for sid in skill_ids if sid in all_stats}
+
+
+def get_skill_scenes(skill_id: int) -> list[dict]:
+    return batch_skill_scenes([skill_id]).get(skill_id, [])
+
+
+def _load_skill_scenes_all() -> dict[int, list[dict]]:
     with db_lock:
         c = _mg_db.cursor()
         c.execute(
-            f"SELECT sr.skill_id, sm.id, sm.name, sm.display_name FROM scene_skill_ref sr "
-            f"JOIN scene_market sm ON sr.scene_id = sm.id "
-            f"WHERE sr.skill_id IN ({placeholders}) AND sm.is_active=1",
-            skill_ids,
+            "SELECT sr.skill_id, sm.id, sm.name, sm.display_name FROM scene_skill_ref sr "
+            "JOIN scene_market sm ON sr.scene_id = sm.id "
+            "WHERE sm.is_active=1"
         )
         rows = c.fetchall()
-    result: dict[int, list[dict]] = {sid: [] for sid in skill_ids}
+    result: dict[int, list[dict]] = {}
     for r in rows:
-        sid = r[0]
-        if sid not in result:
-            result[sid] = []
-        result[sid].append({"id": r[1], "name": r[2], "display_name": r[3] or r[2]})
+        result.setdefault(r[0], []).append(
+            {"id": r[1], "name": r[2], "display_name": r[3] or r[2]})
     return result
+
+
+def batch_skill_scenes(skill_ids: list[int]) -> dict[int, list[dict]]:
+    if not skill_ids:
+        return {}
+    all_map = SKILL_SCENE_STATS_CACHE.get_or_compute("scenes", _load_skill_scenes_all)
+    return {sid: all_map.get(sid, []) for sid in skill_ids}
 
 def get_scene_repo_count(market_scene_id: int) -> int:
     """统计某场景的在用仓库数（Issue #6577：按 DISTINCT repo_key 口径）"""

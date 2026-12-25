@@ -2,8 +2,9 @@ from datetime import datetime, timezone
 import json
 import re
 
-from src.kernel.config import log
+from src.kernel.config import log, env_int
 from src.kernel.id_gen import uuid7_str
+from src.kernel.ttl_cache import TTLCache
 from src.kernel.plugin_scope import (INSTALL_SCOPE_BY_MARKET, normalize_scope_owner,
                                      visibility_sql as _visibility_sql)
 
@@ -117,6 +118,7 @@ def parse_plugin_manifest(manifest: dict) -> tuple[dict, list[str]]:
 
 
 def _invalidate_capability_cache() -> None:
+    _PLUGIN_SOURCE_CACHE.invalidate()
     try:
         from src.domains.runtime.engine.plugin_state import invalidate_plugin_cache
         invalidate_plugin_cache()
@@ -354,7 +356,15 @@ def _row_to_plugin(row) -> dict:
     }
 
 
+_PLUGIN_SOURCE_CACHE = TTLCache(
+    "plugin-skill-source", ttl_provider=lambda: env_int("SKILL_PLUGIN_SOURCE_CACHE_TTL", 30, maximum=600))
+
+
 def plugin_skill_source_map() -> dict[str, str]:
+    return _PLUGIN_SOURCE_CACHE.get_or_compute("all", _load_plugin_skill_source_map)
+
+
+def _load_plugin_skill_source_map() -> dict[str, str]:
     with db_lock:
         c = db.cursor()
         rows = c.execute(

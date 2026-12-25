@@ -179,13 +179,15 @@ def test_skills_categories_cached():
 
     udb.SKILL_CATEGORY_CACHE.invalidate()
     udb.CATEGORY_DICT_CACHE.invalidate()
+    cat0 = udb.SKILL_CATEGORY_CACHE.stats()["misses"]
+    dict0 = udb.CATEGORY_DICT_CACHE.stats()["misses"]
     user = {"id": "7861001", "auth_type": "jwt"}
     a = S.list_categories(user=user)
     b = S.list_categories(user=user)
     assert a == b
-    assert udb.SKILL_CATEGORY_CACHE.stats()["misses"] == 1
+    assert udb.SKILL_CATEGORY_CACHE.stats()["misses"] - cat0 == 1
     assert udb.SKILL_CATEGORY_CACHE.stats()["hits"] >= 1
-    assert udb.CATEGORY_DICT_CACHE.stats()["misses"] <= 2
+    assert udb.CATEGORY_DICT_CACHE.stats()["misses"] - dict0 <= 2
     assert udb.CATEGORY_DICT_CACHE.stats()["hits"] >= 1
 
 
@@ -216,7 +218,6 @@ def test_skills_featured_cached(monkeypatch):
     monkeypatch.setattr(udb, "get_skill_usage_stats", _us2)
     monkeypatch.setattr(udb, "batch_skill_scenes", _sc2)
     S.SKILL_FEATURED_CACHE.invalidate()
-    S._PLUGIN_SOURCE_CACHE.invalidate()
 
     with db_lock:
         c = db.cursor()
@@ -261,7 +262,7 @@ def test_skill_agent_stats_cached(monkeypatch):
 
 
 def test_skill_agent_stats_index_migration():
-    from src.domains.mgmt.migrations.skill_agent_stats_index import MIGRATION
+    from src.domains.runtime.migrations.skill_agent_stats_index import MIGRATION
 
     MIGRATION["fn"]()
     MIGRATION["post_check"]()
@@ -276,35 +277,40 @@ def test_skill_scenes_and_category_payload_cached():
 
     udb.SKILL_SCENE_STATS_CACHE.invalidate()
     udb.CATEGORY_DICT_CACHE.invalidate()
+    misses_before = udb.SKILL_SCENE_STATS_CACHE.stats()["misses"]
     a = udb.batch_skill_scenes([786101, 786102])
     b = udb.batch_skill_scenes([786101, 786102])
     assert a == b
-    assert udb.SKILL_SCENE_STATS_CACHE.stats()["misses"] == 1
+    assert udb.SKILL_SCENE_STATS_CACHE.stats()["misses"] - misses_before == 1
     assert udb.SKILL_SCENE_STATS_CACHE.stats()["hits"] >= 1
 
+    cat_misses_before = udb.CATEGORY_DICT_CACHE.stats()["misses"]
     p1 = S._skill_category_payload(0, 0)
     p2 = S._skill_category_payload(0, 0)
     assert p1 == p2
-    assert udb.CATEGORY_DICT_CACHE.stats()["misses"] == 1
+    assert udb.CATEGORY_DICT_CACHE.stats()["misses"] - cat_misses_before == 1
+    assert udb.CATEGORY_DICT_CACHE.stats()["hits"] >= 1
 
 
 def test_plugin_source_map_cached(monkeypatch):
     import src.domains.mgmt.routes.skills as S
     import src.domains.mgmt.plugins.registry as reg
 
-    S._PLUGIN_SOURCE_CACHE.invalidate()
+    reg._PLUGIN_SOURCE_CACHE.invalidate()
+    misses_before = reg._PLUGIN_SOURCE_CACHE.stats()["misses"]
     calls = {"n": 0}
 
     def _map():
         calls["n"] += 1
         return {"sk7861-feat": "Plug X"}
 
-    monkeypatch.setattr(reg, "plugin_skill_source_map", _map)
+    monkeypatch.setattr(reg, "_load_plugin_skill_source_map", _map)
     a = S._plugin_source_map()
     b = S._plugin_source_map()
     assert a == b == {"sk7861-feat": "Plug X"}
     assert calls["n"] == 1
-    assert S._PLUGIN_SOURCE_CACHE.stats()["hits"] >= 1
+    assert reg._PLUGIN_SOURCE_CACHE.stats()["misses"] - misses_before == 1
+    assert reg._PLUGIN_SOURCE_CACHE.stats()["hits"] >= 1
 
 
 def test_ai_fill_cached_by_content_and_instruction(monkeypatch):

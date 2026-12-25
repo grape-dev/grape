@@ -99,6 +99,8 @@ class _DbProbe:
 
 @pytest.fixture(autouse=True)
 def _reset_7514_scenes():
+    from src.domains.mgmt.routes.plugins import PLUGIN_USAGE_CACHE
+    PLUGIN_USAGE_CACHE.invalidate()
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id LIKE 'scene-7514-%'")
@@ -191,6 +193,8 @@ def test_usage_count_tolerates_bad_json_and_follows_scene_changes():
             (json.dumps([{"id": "coding", "plugins": ["p7514-idle"]}]),))
         db.commit()
 
+    from src.domains.mgmt.pipeline_config import invalidate_scene_cache
+    invalidate_scene_cache()
     by_name = _list_by_name()
     assert by_name["p7514-inuse"]["usage_count"] == 0
-    assert by_name["p7514-idle"]["usage_count"] == 1, "节点 plugins 变更后下次请求必须是最新值"
+    assert by_name["p7514-idle"]["usage_count"] == 1, "节点 plugins 变更后写路径失效，下次请求必须是最新值"
