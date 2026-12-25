@@ -1,8 +1,14 @@
+import json
+import logging
+
 import pytest
 
 from src.kernel.agent_roles import (
     NON_ROLE_AGENTS,
     ROLES,
+    alias_hit_snapshot,
+    alias_hit_total,
+    reset_alias_hits,
     to_role,
     role_to_legacy,
 )
@@ -14,6 +20,13 @@ LEGACY_TO_ROLE = {
     "qa": "validator",
     "sre": "releaser",
 }
+
+
+@pytest.fixture(autouse=True)
+def _isolate_alias_hits():
+    reset_alias_hits()
+    yield
+    reset_alias_hits()
 
 
 def test_legacy_roles_map_one_to_one():
@@ -59,3 +72,57 @@ def test_node_matches_normalizes_aliases_at_comparison():
 
     assert node_matches_agent_role({"id": "vod"}, "aligner") is True
     assert node_matches_agent_role({"tag": "coding"}, "generator") is True
+
+
+def test_alias_hit_snapshot_returns_copy():
+    to_role("vod")
+    snapshot = alias_hit_snapshot()
+    assert snapshot == {"vod": 1}
+    snapshot["vod"] = 99
+    assert alias_hit_snapshot() == {"vod": 1}
+
+
+def test_alias_hit_total_sums_all_counts():
+    to_role("vod")
+    to_role("sre")
+    to_role("vod")
+    assert alias_hit_snapshot() == {"vod": 2, "sre": 1}
+    assert alias_hit_total() == 3
+
+
+def test_reset_alias_hits_recounts_from_one():
+    to_role("vod")
+    to_role("vod")
+    reset_alias_hits()
+    assert alias_hit_snapshot() == {}
+    assert alias_hit_total() == 0
+    to_role("vod")
+    assert alias_hit_snapshot() == {"vod": 1}
+
+
+def test_alias_hit_logs_structured_json_info_then_debug(caplog):
+    caplog.set_level(logging.DEBUG)
+    to_role("vod")
+    to_role("vod")
+    records = [r for r in caplog.records if r.name == "src.kernel.agent_roles"]
+    assert [r.levelname for r in records] == ["INFO", "DEBUG"]
+    first = json.loads(records[0].getMessage())
+    assert first["level"] == "INFO"
+    assert first["component"] == "agent_roles"
+    assert first["alias"] == "vod"
+    assert first["role"] == "aligner"
+    assert first["hit_count"] == 1
+    assert first["ts"].endswith("Z")
+    assert first["message"]
+    second = json.loads(records[1].getMessage())
+    assert second["level"] == "DEBUG"
+    assert second["alias"] == "vod"
+    assert second["role"] == "aligner"
+    assert second["hit_count"] == 2
+
+
+@pytest.mark.parametrize("value", [*NON_ROLE_AGENTS, "iac-sre", "unknown", "", None, 123, "aligner"])
+def test_non_alias_values_do_not_count(value):
+    to_role(value)
+    assert alias_hit_snapshot() == {}
+    assert alias_hit_total() == 0
