@@ -5512,17 +5512,35 @@ def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bo
         log.warning(f"_persist_cascade_failure_phase: no failure_info column for "
                     f"seq={event_seq}; attribution not persisted")
     return _ok
-def _event_failure_phase(cursor, event_seq) -> str:
+def _event_failure_attribution(cursor, event_seq) -> tuple[str, str]:
+    """读事件既有 failure_info 的 (phase, error_code)；不可得返回空串（不阻断收敛）。
+
+    Issue #8070：只捕获具体异常并记 warning（DB 错误 / 解析错误分开归类，不再静默吞）。
+    """
     try:
         from src.domains.runtime.event_store import _events_column_exists
         if not _events_column_exists(cursor, "failure_info"):
-            return ""
+            return "", ""
+    except DB_ERRORS as _e:
+        log.warning(f"_event_failure_attribution: column probe failed "
+                    f"seq={event_seq}: {_e}")
+        return "", ""
+    try:
         from src.domains.runtime.agents.failure_info import parse_failure_info
         row = cursor.execute("SELECT failure_info FROM events WHERE seq=?",
                              (event_seq,)).fetchone()
-        return str(parse_failure_info(row[0] if row else None).get("phase") or "")
-    except Exception:
-        return ""
+        info = parse_failure_info(row[0] if row else None) or {}
+    except DB_ERRORS as _e:
+        log.warning(f"_event_failure_attribution: read failed seq={event_seq}: {_e}")
+        return "", ""
+    except (ImportError, TypeError, ValueError, AttributeError) as _e:
+        log.warning(f"_event_failure_attribution: parse failed seq={event_seq}: {_e}")
+        return "", ""
+    return (str(info.get("phase") or ""), str(info.get("error_code") or ""))
+
+
+def _event_failure_phase(cursor, event_seq) -> str:
+    return _event_failure_attribution(cursor, event_seq)[0]
 def _persist_cascade_failure_phase_with_retry(event_seq, *, reason: str = "") -> bool:
     _attempts = _cascade.atomic_retry_attempts()
     _last_error = None
@@ -5738,9 +5756,15 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
             return CASCADE_SKIPPED
         _orig_missing = (not _orig_terminal_errors
                          and not str(_orig.get("result_text") or "").strip())
-        _prev_phase = _event_failure_phase(cursor, event_seq)
-        _cascade_attr = (failure_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE
-                         or _prev_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE)
+        _prev_phase = ""
+        _prev_error_code = ""
+        if not _real:
+            _prev_phase, _prev_error_code = _event_failure_attribution(cursor, event_seq)
+        _prev_unconverged = (
+            _prev_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE
+            or _prev_error_code == _cascade.ERROR_CODE_CASCADE_CONVERGE)
+        _cascade_attr = bool(_prev_unconverged
+                             or failure_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE)
         if _cascade_attr:
             _comp_reason = _cascade.FAILURE_PHASE_CASCADE_CONVERGE
         elif failure_phase:
@@ -6136,11 +6160,6 @@ def converge_event_to_task(task_id: str) -> dict:
     if _phase_pending_reason:
         _persist_cascade_failure_phase_deferred(_seq, reason=_phase_pending_reason)
     _after = (_after_row[0] if _after_row else before)
-    if _failure_phase_reason:
-        if not _persist_cascade_failure_phase_with_retry(
-                _seq, reason=_failure_phase_reason):
-            log.warning(f"converge_event_to_task: failure_phase attribution "
-                        f"not persisted for seq={_seq}")
     if converged:
         try:
             from src.domains.runtime.event_store import _drain_a2a_queue_after_terminal
@@ -6581,11 +6600,9 @@ def _update_task_status_once(task_id, status, **kw):
                 f"(attempt {_attempt}/{_cascade_attempts}), rolled back, retry in "
                 f"{_delay:.2f}s")
             time.sleep(_delay)
-    if _cascade_failure_seq and _cascade_failure_phase_reason:
-        if not _persist_cascade_failure_phase_with_retry(
-                _cascade_failure_seq, reason=_cascade_failure_phase_reason):
-            log.warning(f"update_task_status: failure_phase attribution not persisted "
-                        f"for event {_cascade_failure_seq} (task {task_id})")
+    if _cascade_phase_pending_reason:
+        _persist_cascade_failure_phase_deferred(
+            _event_seq, reason=_cascade_phase_pending_reason)
     if _cascade_retry_exhausted:
         log.error(f"update_task_status: terminal convergence retries exhausted for task "
                   f"{task_id} (event still active); committed task {status} with "

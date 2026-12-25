@@ -5,6 +5,7 @@ import time
 
 from src.api.pipeline_constants import (
     DISPATCHABLE_AGENTS, FAILED_ISSUE_STATUS, RESUMABLE_ISSUE_STATUSES)
+from src.kernel.agent_roles import REMEDIATION_ROLE, role_to_legacy
 from src.kernel.config import log
 
 TERMINAL_ACTIONS = ("new_carrier", "reassign", "close")
@@ -104,7 +105,7 @@ def validate_disposition(action: str, carrier_pr: int = 0, target_agent: str = "
 
 
 def resume_issue(repo_key: str, issue_number, stage: str = "coding",
-                 owner_agent: str = "coding") -> bool:
+                 owner_agent: str = role_to_legacy(REMEDIATION_ROLE)) -> bool:
     try:
         from src.domains.runtime.issues_center import resume_issue_from_manual
         return resume_issue_from_manual(repo_key, issue_number, stage, owner_agent)

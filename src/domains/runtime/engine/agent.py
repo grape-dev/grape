@@ -2910,6 +2910,16 @@ def _kill_stale_engine(task: dict, backend: str = "opencode",
         log.info(f"_kill_stale_engine({backend}): no matching process found for cwd={cwd}")
 
 
+def _select_obs_ref_key(skill_files, skill: str) -> str:
+    """引用单写格式按绑定技能名取 ``__obs_key__``（与 local_claimer 同源判定）。
+
+    多技能载荷下不能取首个键：那会拉到非绑定技能的包，随后校验失败并被归为
+    可重派（Issue #7463）。
+    """
+    from src.domains.runtime.engine.local_claimer import _obs_key_from_skill_files
+    return _obs_key_from_skill_files(skill_files, skill)
+
+
 def _fetch_skill_zip_by_key(obs_key: str, task_id: str = "") -> bytes | None:
     timeout = float(os.environ.get("RUNTIME_OBS_FETCH_TIMEOUT", "10"))
     server = os.environ.get("RUNTIME_SERVER_URL", "http://localhost:3000")
@@ -3488,11 +3498,11 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         else:
             from src.domains.runtime.engine.skill_materialize import materialize_skill_files_atomic
             skill_files = json.loads(task.get("skill_files") or "{}")
-            _ref_key = ""
-            for _sn, files in skill_files.items():
-                if isinstance(files, dict) and "__obs_key__" in files:
-                    _ref_key = str(files["__obs_key__"])
-                    break
+            # Issue #463 P2 扩展（2026-10-27）：引用单写格式 {"<skill>": {"__obs_key__": ...}}
+            # —— 内容不内联 DB，按对象键现拉原始 zip（含二进制，优于文本物化）。
+            # 老 worker 不识别此标记时（物化出一个 __obs_key__ 文件，无害），实际任务
+            # 仍走 skill_obs_url 直连 / 服务端代拉，本分支只在 ①② 都失败时到达。
+            _ref_key = _select_obs_ref_key(skill_files, task.get("skill") or "")
             if _ref_key:
                 raw = _fetch_skill_zip_by_key(_ref_key, task_id=task.get("id", ""))
                 if raw:
@@ -3699,18 +3709,11 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
 def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
                         engine_name: str = "") -> dict:
     from src.domains.runtime.engine.skill_materialize import (
-        build_repull_fetch, repull_registered_skill, split_obs_reference)
+        build_repull_fetch, repull_registered_skill)
     _name = (task.get("skill") or "").strip()
     _obs_url = str(task.get("skill_obs_url") or "")
-    _obs_key = ""
-    try:
-        for _sn, _f in (json.loads(task.get("skill_files") or "{}") or {}).items():
-            _body, _key = split_obs_reference(_f)
-            if _key:
-                _obs_key = _key
-                break
-    except Exception as _fe:
-        log.warning(f"[skill] task {tid}: skill_files parse failed: {_fe}")
+    # 与物化路径同一取键判据：多技能载荷只认绑定技能名，不取首个键（Issue #7463）。
+    _obs_key = _select_obs_ref_key(task.get("skill_files"), _name)
     _task_id = str(task.get("id") or tid or "")
     _path = str(task.get("skill_path") or "")
     if _path and os.path.isfile(_path):
@@ -3731,7 +3734,7 @@ def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
         from src.domains.runtime.engine.transient_retry import _append_task_error
         _append_task_error(_task_id, {
             "error_code": "SKILL_REPULL",
-            "ts": _datetime.datetime.utcnow().isoformat(),
+            "ts": _datetime.datetime.now(_datetime.timezone.utc).isoformat(),
             "skill": _name,
             "skill_id": int(_out.get("skill_id") or 0),
             "scope": _out.get("scope") or "",

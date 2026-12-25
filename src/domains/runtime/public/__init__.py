@@ -1940,11 +1940,15 @@ def clear_repo_credential(repo_key: str, cred_type: str, updated_at: str) -> int
 
 def ensure_device_credential(hostname: str, token_hash: str, last_ip: str) -> dict[str, Any]:
     with db_registry.cursor("runtime") as c:
-        c.execute("SELECT id FROM runtime_credentials WHERE device_name=%s AND scope='global' LIMIT 1",
-                  (hostname,))
+        c.execute("SELECT id, status FROM runtime_credentials WHERE device_name=%s "
+                  "AND scope='global' ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, "
+                  "id LIMIT 1", (hostname,))
         row = c.fetchone()
         if row:
-            return {"action": "exists", "id": int(row[0])}
+            status = row[1] or ""
+            if status == "active":
+                return {"action": "exists", "id": int(row[0])}
+            return {"action": "inactive", "id": int(row[0]), "status": status}
         try:
             c.execute("INSERT INTO runtime_credentials (token_hash, name, device_name, scope, status, last_ip) "
                       "VALUES (%s,%s,%s,'global','active',%s)",
@@ -1979,10 +1983,13 @@ def device_credential_id_any(hostname: str) -> int | None:
 
 def register_device_credential_any(hostname: str, token_hash: str, last_ip: str) -> dict[str, Any]:
     with _any_tx() as c:
-        c.execute(_any_sql("runtime_credential_device_id"), (hostname,))
+        c.execute(_any_sql("runtime_credential_device_any_row"), (hostname,))
         row = c.fetchone()
         if row:
-            return {"action": "exists", "id": int(row[0])}
+            status = row[1] or ""
+            if status == "active":
+                return {"action": "exists", "id": int(row[0])}
+            return {"action": "inactive", "id": int(row[0]), "status": status}
         try:
             c.execute(_any_sql("runtime_credential_register_device"),
                       (token_hash, hostname, hostname, last_ip))
@@ -2006,6 +2013,12 @@ def touch_device_credential_any(hostname: str, last_seen_at: str, last_ip: str =
                    tmp_percent, bandwidth_percent, bandwidth_mbps, load_avg, hostname))
         return int(getattr(c, "rowcount", 0) or 0)
 
+
+def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
+    from src.domains.runtime.credential_merge import (
+        merge_duplicate_worker_credentials as _impl,
+    )
+    return _impl(dry_run=dry_run)
 
 
 def _sync_local_derived_tags(c, rid: int, name: str, scope: str,
@@ -2497,8 +2510,8 @@ _READ_QUERIES: dict[str, str] = {
     "runtime_exists": "SELECT 1 FROM agent_runtimes WHERE id=%s LIMIT 1",
     "runtimes_by_credential": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version, scene_tags, alias "
-        "FROM agent_runtimes WHERE credential_id=%s"),
+        "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at, "
+        "runtime_info FROM agent_runtimes WHERE credential_id=%s"),
     "runtime_ids_by_credential": "SELECT id FROM agent_runtimes WHERE credential_id=%s",
     "runtime_ages": "SELECT id, last_seen_at, updated_at FROM agent_runtimes",
     "capability_tag_hit": (
@@ -2761,6 +2774,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "upsert_repo_credential", "clear_repo_credential",
            "ensure_device_credential", "touch_credential_metrics",
            "device_credential_id_any", "register_device_credential_any",
+           "merge_duplicate_worker_credentials", "engine_archive_policy",
            "touch_device_credential_any",
            "upsert_local_runtimes", "ensure_default_runtime", "set_agent_tags", "set_desired_plugins",
            "purge_runtime_credential", "change_credential_scope", "reassign_repo_org_id",
@@ -3627,7 +3641,10 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_exists": "SELECT id FROM runtime_credentials WHERE id=?",
     "runtime_credential_name_status": "SELECT name, status FROM runtime_credentials WHERE id=?",
     "runtime_credential_device_id": (
-        "SELECT id FROM runtime_credentials WHERE device_name=? AND scope='global'"),
+        "SELECT id FROM runtime_credentials WHERE device_name=? AND scope='global' AND status='active' ORDER BY id LIMIT 1"),
+    "runtime_credential_device_any_row": (
+        "SELECT id, status FROM runtime_credentials WHERE device_name=? AND scope='global' "
+        "ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, id LIMIT 1"),
     "runtime_credential_register_device": (
         "INSERT INTO runtime_credentials (token_hash, name, device_name, scope, status, last_ip) "
         "VALUES (?, ?, ?, 'global', 'active', ?)"),
@@ -3642,10 +3659,42 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_scope_owner_status": (
         "SELECT scope, owner_name, status FROM runtime_credentials WHERE id=?"),
     "runtime_credential_owner_name": "SELECT owner_name FROM runtime_credentials WHERE id=?",
+    "runtime_credentials_worker_active": (
+        "SELECT id, name, device_name, scope, owner_name, status, cred_type, platform, "
+        "last_seen_at, COALESCE(credential_uid,''), COALESCE(owner_id,'') "
+        "FROM runtime_credentials WHERE status='active' ORDER BY id"),
+    "runtime_counts_by_credential": (
+        "SELECT credential_id, COUNT(*) FROM agent_runtimes "
+        "WHERE credential_id IS NOT NULL AND credential_id > 0 GROUP BY credential_id"),
+    "runtime_credential_merge_reassign": (
+        "UPDATE agent_runtimes SET credential_id=?, scope=?, owner_id=?, "
+        "credential_uid=? WHERE credential_id=?"),
+    "runtime_credential_merge_drop_links": (
+        "DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?"),
+    "runtime_credential_merge_drop_worker": (
+        "DELETE FROM runtime_credentials WHERE id=? AND COALESCE(cred_type,'worker')='worker'"),
+    "sandbox_mark_expired_kill_failed_lost": (
+        "UPDATE grape_t_cloud_sandboxes SET state='lost' "
+        "WHERE state='kill_failed' AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?"),
+    "sandbox_purge_terminal": (
+        "DELETE FROM grape_t_cloud_sandboxes WHERE state IN "
+        "('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?"),
+    "sandbox_expired_terminal_by_provider": (
+        "SELECT COALESCE(provider,''), COUNT(*) FROM grape_t_cloud_sandboxes "
+        "WHERE state IN ('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ? "
+        "GROUP BY COALESCE(provider,'')"),
+    "sandbox_expired_terminal_samples": (
+        "SELECT id, COALESCE(provider,'') FROM grape_t_cloud_sandboxes "
+        "WHERE state IN ('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ? "
+        "ORDER BY id LIMIT 5"),
     "runtimes_by_credential_full": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version, scene_tags, alias "
-        "FROM agent_runtimes WHERE credential_id=?"),
+        "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at, "
+        "runtime_info FROM agent_runtimes WHERE credential_id=?"),
     "runtime_exists_any": "SELECT 1 FROM agent_runtimes WHERE id=?",
     "runtime_credential_ref_any": "SELECT credential_id FROM agent_runtimes WHERE id=?",
     "runtime_credential_owner_org_any": (
@@ -4280,6 +4329,67 @@ def read_all_any(name: str, params: tuple = ()) -> list[Any]:
 
 def named_query_sql(name: str) -> str:
     return _any_sql(name)
+
+
+def template_engine_credentials_by_ids(credential_ids: list) -> list[tuple]:
+    ids = sorted({int(x) for x in (credential_ids or []) if x})
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT id, name, device_name, status, cred_type, COALESCE(scope,''), "
+            "COALESCE(owner_name,''), COALESCE(owner_id,''), COALESCE(repo_key,'') "
+            f"FROM runtime_credentials WHERE id IN ({ph})",
+            tuple(ids))
+        return list(c.fetchall() or [])
+
+
+def template_engine_runtimes_by_credentials(credential_ids: list,
+                                            engine_names: list | None = None) -> list[tuple]:
+    ids = sorted({int(x) for x in (credential_ids or []) if x})
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    where = [f"credential_id IN ({ph})"]
+    params: list = list(ids)
+    if engine_names is not None:
+        from src.domains.runtime.engine.descriptor import get_registry
+        from src.domains.runtime.engine.instances import normalize_engine_name
+        _reg = get_registry()
+        _tokens: set = set()
+        _prefixes: set = set()
+        for _name in engine_names:
+            _raw = str(_name or "").strip().lower()
+            if not _raw:
+                continue
+            _tokens.add(_raw)
+            _norm = str(normalize_engine_name(_raw) or _raw).strip().lower()
+            _tokens.add(_norm)
+            _canon = _reg.resolve(_norm.split(":", 1)[0]) or _norm.split(":", 1)[0]
+            if _canon:
+                _tokens.add(_canon)
+                _prefixes.add(_canon)
+                for _alias in (_reg.get(_canon) or {}).get("aliases") or []:
+                    _ak = str(_alias or "").strip().lower()
+                    if _ak:
+                        _tokens.add(_ak)
+                        _prefixes.add(_ak)
+        if not _tokens:
+            return []
+        _toks = sorted(_tokens)
+        _pfxs = sorted(_prefixes)
+        _clauses = ["LOWER(name) IN (" + ",".join("?" * len(_toks)) + ")"]
+        _clauses.extend(["LOWER(name) LIKE ?"] * len(_pfxs))
+        where.append("(" + " OR ".join(_clauses) + ")")
+        params.extend(_toks)
+        params.extend(f"{p}:%" for p in _pfxs)
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT id, name, credential_id, status, healthy, installed, last_seen_at, "
+            "detached_from_scenes_at FROM agent_runtimes WHERE " + " AND ".join(where),
+            tuple(params))
+        return list(c.fetchall() or [])
 
 
 def explain_named_query(name: str, params: tuple = ()) -> list[tuple]:
@@ -8864,7 +8974,13 @@ def aggregate_skill_consistency(days: int = 7) -> dict:
 def recover_engine(runtime_id: int, trigger: str = "manual", force: bool = False) -> dict:
     from src.domains.runtime.engine.recovery import recover_engine as _impl
 
-    return _impl(runtime_id, trigger, force)
+    return _impl(runtime_id, trigger=trigger, force=force)
+
+
+def engine_archive_policy() -> dict:
+    from src.domains.runtime.engine.engine_select import engine_archive_policy as _impl
+
+    return _impl()
 
 
 def probe_local_engines(engines: list | None = None) -> list[dict]:
@@ -9706,12 +9822,26 @@ def admin_purge_probe_jobs(retention_days: int = 90, dry_run: bool = True) -> di
 def admin_purge_terminal_sandboxes(retention_days: int = 30) -> int:
     from datetime import datetime, timedelta, timezone
     _cut = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retention_days)))).isoformat()
+    lost = 0
     with _any_cursor(write=True) as c:
-        c.execute("DELETE FROM grape_t_cloud_sandboxes WHERE state IN "
-                  "('killed','lost','stale','orphaned','setup_failed') AND "
-                  "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?",
-                  (_cut,))
-        return int(c.rowcount or 0)
+        rows = c.execute(_any_sql("sandbox_expired_terminal_by_provider"), (_cut,)).fetchall() or []
+        providers = {str(r[0] or ""): int(r[1] or 0) for r in rows}
+        sample_rows = c.execute(_any_sql("sandbox_expired_terminal_samples"), (_cut,)).fetchall() or []
+        samples = [{"id": str(r[0]), "provider": str(r[1] or "")} for r in sample_rows]
+        cur = c.execute(_any_sql("sandbox_mark_expired_kill_failed_lost"), (_cut,))
+        lost = int(getattr(cur, "rowcount", 0) or 0)
+        cur = c.execute(_any_sql("sandbox_purge_terminal"), (_cut,))
+        deleted = int(getattr(cur, "rowcount", 0) or 0)
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("sandbox_ledger_purged", user_id="system", operator_id="0",
+                  detail={"source": "admin_purge_terminal_sandboxes",
+                          "retention_days": int(retention_days),
+                          "marked_lost": lost, "deleted": deleted,
+                          "providers": providers, "samples": samples})
+    except Exception as exc:
+        log.warning(f"admin_purge_terminal_sandboxes audit failed: {exc}")
+    return deleted
 
 
 def admin_offline_provider_runtimes(provider_id: str, template_id: str, now_iso: str) -> int:

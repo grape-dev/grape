@@ -136,6 +136,14 @@ jobs:
           node tests/js/test_runtimes_device_effective_liveness.js
           # Sandbox template probe/effective status labels must stay localized (zh/en).
           node tests/js/test_sandbox_status_i18n.js
+          node tests/js/test_issue_8062_status_i18n.js
+      - name: "Issue #8062 runtime governance and device credential primitive (pytest)"
+        # 逐文件白名单、无目录级兜底：去重仅展示层、归档过滤与恢复、凭据合并
+        # owner 语义与审计 uid、模板绑定摘要、沙箱清理任一回归都会静默，因此
+        # 本 PR 新增/改写的 Python 套件必须在 CI 有入口。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8062_runtime_governance.py \
+                            tests/api/test_device_credential_primitive.py
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -1342,6 +1350,13 @@ jobs:
         # 与 PR 描述「测试」段同一命令。
         run: |
           python -m pytest -q tests/runtime/test_issue_6695_skill_repull.py
+
+      - name: "OBS ref key bound-skill selection across materialize/takeover/re-pull/requeue (issue #7463)"
+        # 本 workflow 逐文件列举 pytest step、无目录兜底，未登记即 CI 零命中：
+        # 多技能载荷须按绑定技能名取 ``__obs_key__``——物化、接管资产、重拉与 requeue 预检
+        # 任一退回「取首个键」都会拉到异名技能包并重复无效重派。与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7463_tech_debt_batch.py
 
       - name: "Transient retry record attempt count write/read parity (issue #6695)"
         # #6695 改写本文件新增写读一致性守卫（写侧 attempts 与失败摘要读侧同键），

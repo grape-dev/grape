@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
 
+from src.kernel.agent_roles import DEPLOY_TARGET, ENTRY_ROLE, role_to_legacy, to_role
 from src.kernel.config import log
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.kernel.db_registry import db_lock_held
@@ -15,6 +16,7 @@ from src.domains.runtime.slotted_state import build_annotations, init_slotted
 
 
 _DEFAULT_DISPATCH_TIMEOUT_SECONDS = 30.0
+_DEFAULT_TARGET_NODE = role_to_legacy(ENTRY_ROLE)
 
 
 class A2ADispatchTimeout(RuntimeError):
@@ -2838,7 +2840,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
     _fingerprint = _hashlib.sha256(
         f"{repo_key}|{issue_number_early}|{agent_name}".encode()).hexdigest()[:16]
     from src.api.a2a_dispatch_idempotency import (
-        compute_dispatch_fingerprint, A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
+        compute_dispatch_fingerprint, find_fingerprint_duplicate, A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
     _dispatch_fp = compute_dispatch_fingerprint(
         repository, issue_number_early, agent_name, payload)
     from src.api.a2a_handoff_anchor import resolve_issue_sync_anchor
@@ -2856,7 +2858,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
         engine_config = payload.get("engine_config")
 
         if str(target_scene_id or "").strip() and not str(target_node or "").strip():
-            target_node = "vod"
+            target_node = _DEFAULT_TARGET_NODE
             _a2a_degraded["cross_pipeline_default_node"] = (
                 "target_node omitted; defaulting to 'vod' (deprecated since #4922). "
                 "Pass an explicit target_node in payload; the default will be "
@@ -3253,11 +3255,11 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                 from src.api.a2a_terminal_guard import guard_terminal_dispatch
                 _cross_guard = await _aio_cross.to_thread(
                     guard_terminal_dispatch, repo_key, issue_number,
-                    target_node or "vod",
+                    target_node or _DEFAULT_TARGET_NODE,
                     (payload if isinstance(payload, dict) else {}))
             _redirect = await _aio_cross.to_thread(
                 _cross_pipeline_handoff,
-                repo_key, issue_number, target_scene_id, target_node or "vod",
+                repo_key, issue_number, target_scene_id, target_node or _DEFAULT_TARGET_NODE,
                 carried_context, target_assignee, engine_config, context, repository, account,
                 source_seq=_source_seq, guard_state=_cross_guard,
                 degraded=_a2a_degraded,
@@ -3268,20 +3270,20 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                 force=bool(_force),
             )
             if _redirect.get("ok"):
-                log.info(f"A2A #329: cross-pipeline handoff redirected to scene={target_scene_id} node={target_node or 'vod'}")
+                log.info(f"A2A #329: cross-pipeline handoff redirected to scene={target_scene_id} node={target_node or _DEFAULT_TARGET_NODE}")
                 return _a2a_stamp_degraded(_redirect["response"], _a2a_degraded)
             if _redirect.get("error"):
                 _skip_code = _redirect["error"]
                 log.info(
                     f"A2A #329: cross-pipeline handoff skipped: code={_skip_code} "
                     f"issue=#{issue_number} repository={repository} "
-                    f"target_node={target_node or 'vod'} "
+                    f"target_node={target_node or _DEFAULT_TARGET_NODE} "
                     f"reason={_a2a_skip_reason(_skip_code)}")
                 _skip_detail = {}
                 _skip_error_code, _skip_missing = _CROSS_PIPELINE_SKIP_CONTRACT.get(
                     _skip_code, ("", []))
                 if _skip_code in ("target_scene_not_found", "target_scene_missing_node"):
-                    _skip_detail = {"target_node": target_node or "vod"}
+                    _skip_detail = {"target_node": target_node or _DEFAULT_TARGET_NODE}
                 _avail_scenes: list = []
                 if _skip_code == "target_scene_not_in_repo":
                     _avail_scenes = _redirect.get("available_scenes") or []
@@ -3289,7 +3291,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                         "requested_scene_id": (_redirect.get("requested_scene_id")
                                                or target_scene_id),
                         "available_scenes": _avail_scenes,
-                        "target_node": target_node or "vod",
+                        "target_node": target_node or _DEFAULT_TARGET_NODE,
                     }
                 if _skip_code == "issue_sync_already_handed_off":
                     _skip_detail = {
@@ -3298,12 +3300,12 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                         "pr_number": (_issue_sync_anchor or {}).get("pr_number", ""),
                         "issue_number": (_issue_sync_anchor or {}).get(
                             "issue_number", ""),
-                        "target_node": target_node or "vod",
+                        "target_node": target_node or _DEFAULT_TARGET_NODE,
                     }
                 _avail_txt = "、".join(
                     f"{_s.get('name') or _s.get('id')}({_s.get('id')})"
                     for _s in _avail_scenes) or "本仓库当前无可用场景"
-                _err_msg = _a2a_skip_reason(_skip_code, agent=target_node or "vod")
+                _err_msg = _a2a_skip_reason(_skip_code, agent=target_node or _DEFAULT_TARGET_NODE)
                 _hint = ("请核对 payload.target_scene_id / payload.target_node 后重试；"
                          "可同时提供两个字段一次性完成跨流水线交办")
                 if _skip_code == "target_scene_not_in_repo":
@@ -3316,7 +3318,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     _hint = ("同一 PR→Issue 的生命周期交棒已完成，默认不重派；"
                              "确需重派请带 force=true，绑定时会刷新为最新事件")
                 return _a2a_stamp_degraded(_a2a_skip_response(
-                    _skip_code, agent=target_node or "vod", source_seq=_source_seq,
+                    _skip_code, agent=target_node or _DEFAULT_TARGET_NODE, source_seq=_source_seq,
                     status="error" if _skip_code == "target_scene_not_in_repo" else "ok",
                     detail=_skip_detail,
                     status_code=409 if _skip_code == "target_scene_not_in_repo" else 200,
@@ -3464,6 +3466,16 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     message=(f"issue_number '{issue_number}' not found in repository "
                              f"'{repository}' (repo_key={repo_key}): "
                              f"跨仓转交请先在目标仓完成建单，再用真实落地单号发起 A2A"))
+
+        _fp_dup = None
+        if issue_number and not _force and not _idem_key:
+            _fp_dup = find_fingerprint_duplicate(
+                repo_key, issue_number, agent_name, _dispatch_fp,
+                exclude_seq=_a2a_ref_seq, statuses=("completed",))
+            if _fp_dup and not _queue and not _issue_sync_anchor:
+                return _a2a_stamp_degraded(_a2a_guard_skip_response(
+                    repo_key, issue_number, agent_name, "",
+                    "duplicate_key", _fp_dup), _a2a_degraded)
 
         _qa_review_delay_blockers = []
         if agent_name == "coding" or (pr_number and agent_name == "qa"):
@@ -3672,7 +3684,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
         if _skipped_nodes:
             _skip_labels: list = []
             _skip_target_is_deploy = (
-                str(agent_name or "").strip() in _DEPLOY_TARGET_AGENTS)
+                to_role(str(agent_name or "").strip().lower()) in DEPLOY_TARGET)
             if _skip_target_is_deploy:
                 try:
                     from src.api.watchdog_redispatch_guard import load_issue_labels

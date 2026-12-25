@@ -37,6 +37,16 @@ from src.kernel.repo_key import from_repo_key
 from src.domains.mgmt import provider_credential_ref as _provider_repo
 from src.domains.runtime import public as _rt
 
+from src.domains.mgmt.runtime_dedupe import (
+    archive_policy as _archive_policy,
+    dedupe_runtime_rows as _dedupe_runtime_rows,
+    engine_dedupe_key as _engine_dedupe_key,
+    merge_device_rows as _merge_device_rows,
+    runtime_device_key as _runtime_device_key,
+    runtime_effective_online as _runtime_effective_online,
+    runtime_source_view as _runtime_source_view,
+)
+
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
@@ -1221,7 +1231,8 @@ RTRange = Literal["", "all", "repo", "user"]
 @router.get("/agent-runtimes", operation_id="settings_agent_runtimes", summary="List agent runtimes", description="Lists agent executors from DB with derived health and unique instance_name. Visibility: global + personal (owner=current user) + repo-level of repos the user belongs to. Supports pagination via page/page_size query params. Issue #277: repo param filters repo-scoped engines to only the current repo. Issue #472: q/type/scene/tag params apply search/filters server-side over the full visible set (not just the current page) and the response carries health_stats (total + health distribution over the whole filtered result) so the stats bar reflects the overall search result, decoupled from pagination. Issue #473: range param narrows the viewing scope - empty/all (default, full visibility), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.")
 def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin), page: int = 1, page_size: int = 0,
                        scope: str = "", repo: str = "", range: RTRange = "",
-                       q: str = "", type: str = "", scene: str = "", tag: str = ""):
+                       q: str = "", type: str = "", scene: str = "", tag: str = "",
+                       include_archived: int = 0):
     from src.domains.mgmt.user import db as user_db
     from src.domains.runtime.public import instance_name
     from src.kernel.session_manager import db, db_lock
@@ -1273,6 +1284,7 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
     _org_filter_key = _org_key(_filter_org_id)
     now = __import__("time").time()
     visible_runtimes = []
+    archived_total = 0
     for rt in cached:
         rt_org_id = _org_key(rt)
         if _filter_org_id:
@@ -1313,6 +1325,16 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                 continue
         if cred.get("status") == "revoked":
             continue
+        if cid > 0 and (not cred_map.get(cid) or cred.get("status") != "active"):
+            continue
+        if not include_archived and rt.get("detached_from_scenes_at"):
+            archived_total += 1
+            continue
+        rt["credential_name"] = cred.get("name") or ""
+        rt["device_name"] = cred.get("device_name") or (
+            (rt.get("host_name") or "") if cid == 0 else "")
+        if cid == 0 and not rt["credential_name"]:
+            rt["credential_name"] = rt.get("host_name") or ""
         rt["instance_name"] = instance_name(rt["name"], cred["device_name"], cid)
         rt["worker_name"] = cred["name"]
         from src.domains.runtime.public import to_display
@@ -1419,7 +1441,8 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
         _devices_cached = [rt for rt in cached if _org_key(rt) in ("", _org_self_key)
                            or (rt.get("credential_id") and (cred_map.get(rt.get("credential_id")) or {}).get("scope") == "repo")]
     devices = _build_runtime_devices(db, db_lock, _devices_cred_map, _visible_credential,
-                                     valid_users, _devices_cached, now)
+                                     valid_users, _devices_cached, now,
+                                     include_archived=bool(include_archived))
 
     if range:
         visible_runtimes = [rt for rt in visible_runtimes
@@ -1489,10 +1512,12 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                                     or "all" in [str(x).lower() for x in (rt.get("agent_tags") or [])])
                                    for t in _tags)]
 
+    visible_runtimes = _dedupe_runtime_rows(visible_runtimes, now)
     health_stats = _health_stats(visible_runtimes)
 
     for rt in visible_runtimes:
         rt["page_type"] = _engine_type_of(rt)
+    archive_policy = _archive_policy()
     total_runtimes = len(visible_runtimes)
     if page_size and page_size > 0:
         _page = max(page, 1)
@@ -1503,12 +1528,16 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                 "total": total_runtimes, "page": _page, "page_size": page_size,
                 "avail_scopes": _avail_scopes, "avail_types": _avail_types,
                 "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
-                "facets": facets, "health_stats": health_stats}
+                "facets": facets, "health_stats": health_stats,
+                "dedupe_scope": "display_only", "display_only": True,
+                "archive_policy": archive_policy, "archived_total": archived_total}
     _attach_engine_models(visible_runtimes)
     return {"runtimes": visible_runtimes, "devices": devices, "total": total_runtimes,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
             "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
-            "facets": facets, "health_stats": health_stats}
+            "facets": facets, "health_stats": health_stats,
+            "dedupe_scope": "display_only", "display_only": True,
+            "archive_policy": archive_policy, "archived_total": archived_total}
 
 def _engine_type_of(rt: dict) -> str:
     from src.domains.runtime.engine.instances import page_type_of_instance
@@ -1533,15 +1562,6 @@ def _runtime_health(rt: dict, now: float) -> str:
     if rt.get("installed") and rt.get("healthy"):
         return "online"
     return "offline"
-
-def _runtime_effective_online(rt: dict, now: float) -> bool:
-    _health = rt.get("health")
-    if not _health:
-        _health = _runtime_health(rt, now)
-    return (_health == "online"
-            and bool(rt.get("installed", True))
-            and bool(rt.get("healthy", True)))
-
 
 _DEVICE_ONLINE_WINDOW = 60
 
@@ -1713,7 +1733,8 @@ def _rt_in_range(scope: str, owner: str, is_local: bool, rt_range: str, uname: s
     return True
 
 def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_users: set,
-                           local_runtimes: list, now: float) -> list:
+                           local_runtimes: list, now: float,
+                           include_archived: bool = False) -> list:
     from src.domains.runtime.public import derive_runtime_health
     from src.domains.runtime.public import instance_name
     import json as _json
@@ -1750,9 +1771,16 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
              "skill_scan_result": _json.loads(x[8] or "[]") if x[8] else [],
              "worker_version": x[9] or "" if len(x) > 9 else "",
              "scene_tags": _json.loads(x[10]) if len(x) > 10 and x[10] else ["default"],
-             "alias": x[11] or "" if len(x) > 11 else ""}
+             "alias": x[11] or "" if len(x) > 11 else "",
+             "detached_from_scenes_at": (x[12] or "") if len(x) > 12 else "",
+             "runtime_info": (x[13] or "") if len(x) > 13 else "",
+             "credential_id": int(cid),
+             "credential_name": cred.get("name", ""),
+             "device_name": cred.get("device_name", "")}
             for x in _lr_rows
         ]
+        if not include_archived:
+            runtimes = [rt for rt in runtimes if not rt.get("detached_from_scenes_at")]
         from src.kernel.domain_read import runtime_lib as _runtime_lib_tags
         _rtl = _runtime_lib_tags()
         for rt in runtimes:
@@ -1802,6 +1830,8 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
         if (rt.get("credential_id") or 0) != 0:
             continue
         if not rt.get("installed"):
+            continue
+        if not include_archived and rt.get("detached_from_scenes_at"):
             continue
         rt_owner = (rt.get("owner_id") or "").strip()
         if rt_owner and rt_owner not in valid_users:
@@ -1868,12 +1898,12 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
                if not (_mounts_to(0, None, d.get("device_name", ""))
                        and not any(bool(rt.get("installed")) for rt in d.get("runtimes", [])))]
 
-    return devices
+    return _merge_device_rows(devices, now)
 
 @router.get("/runtime-devices", operation_id="settings_runtime_devices", summary="List runtime devices (paginated)", description="Lists devices grouped by credential_id with hosted engines. Supports pagination via page/page_size and filtering via scope/type/q. total reflects the filtered count so the footer pager stays consistent with the displayed list (Issue #245). Issue #277: repo param filters repo-scoped devices to only the current repo. Issue #473: range param narrows the viewing scope - empty/all (default), repo (repo scope only), user (current user's user-scope + own local engines); invalid range values are rejected with 422.")
 def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1, page_size: int = 20,
                         scope: str = "", type: str = "", q: str = "", repo: str = "",
-                        range: RTRange = "", sandbox_type: str = ""):
+                        range: RTRange = "", sandbox_type: str = "", include_archived: int = 0):
     from src.domains.mgmt.user import db as user_db
     from src.kernel.session_manager import db as _db, db_lock as _dl
     import time as _time
@@ -1920,7 +1950,8 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
                     or (v.get("scope") == "user" and (v.get("owner_name") or "") == uname)}
 
     devices = _build_runtime_devices(_db, _dl, cred_map, _visible_credential,
-                                     valid_users, _local_runtimes, now)
+                                     valid_users, _local_runtimes, now,
+                                     include_archived=bool(include_archived))
 
     _avail_scopes = list(set(
         ("local" if d.get("credential_id") == 0 else (d.get("scope") or "global"))
@@ -1975,6 +2006,7 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
 
     total = len(devices)
     health_stats = _health_stats(devices)
+    archive_policy = _archive_policy()
     if page_size and page_size > 0:
         _page = max(page, 1)
         _offset = (_page - 1) * page_size
@@ -1982,10 +2014,14 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
         return {"devices": paged_devices, "total": total, "page": _page, "page_size": page_size,
                 "avail_scopes": _avail_scopes, "avail_types": _avail_types,
                 "facets": facets, "health_stats": health_stats,
+                "dedupe_scope": "display_only", "display_only": True,
+                "archive_policy": archive_policy,
                 "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
     return {"devices": devices, "total": total,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
             "facets": facets, "health_stats": health_stats,
+            "dedupe_scope": "display_only", "display_only": True,
+            "archive_policy": archive_policy,
             "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
 
 def _device_engine_types(d: dict) -> list:
@@ -3951,6 +3987,226 @@ def _sb_cred_report_owner(cred_id: int, user) -> bool:
         return False
 
 
+def _tpl_binding_rows_sql(n: int) -> str:
+    return ("SELECT provider_id, engine_type, template_id, status "
+            "FROM grape_t_engine_template_binding WHERE template_id IN ("
+            + ",".join("?" * max(0, int(n))) + ")")
+
+
+def _tpl_provider_creds_sql(n: int) -> str:
+    return ("SELECT provider_id, credential_id FROM grape_t_sandbox_provider_workers "
+            "WHERE credential_id>0 AND provider_id IN ("
+            + ",".join("?" * max(0, int(n))) + ")")
+
+
+def _tpl_provider_cfg_creds_sql(n: int) -> str:
+    return ("SELECT id, COALESCE(runtime_credential_id,0) "
+            "FROM grape_t_sandbox_provider_config WHERE id IN ("
+            + ",".join("?" * max(0, int(n))) + ")")
+
+
+def _template_engine_visibility(user: dict, is_admin: bool, is_cloud_worker: bool):
+    if is_admin or is_cloud_worker:
+        return lambda _cid: True
+    uname = str((user or {}).get("username") or "")
+    uid = (user or {}).get("id")
+    user_repos = set()
+    try:
+        from src.domains.mgmt.user import db as _user_db
+        if uid:
+            user_repos = {r["full_name"] for r in (_user_db.get_user_repos(uid) or [])}
+    except Exception as exc:
+        log.warning(f"template binding visibility repo lookup failed: {exc}")
+    visible = _make_visible_credential_fn(uname, user_repos)
+    return lambda cid, cinfo: bool(visible(
+        cid, cinfo.get("scope", ""), cinfo.get("owner_name", ""),
+        cinfo.get("owner_id", ""), cinfo.get("repo_key", ""), ()))
+
+
+def _load_template_binding_rows(rows: list):
+    from src.kernel.bulk_read import reader
+    _tpl_provider_pids = sorted({
+        str(r.get("provider_id")) for r in rows if r.get("provider_id")
+    })
+    if not _tpl_provider_pids:
+        return None
+    _tpl_prov_cred = _sb_provider_credential_ids(_tpl_provider_pids)
+    _tpl_pid_cred = {
+        str(pid): _sb_cred_id_int(_tpl_prov_cred.get(str(pid), 0))
+        for pid in _tpl_provider_pids
+    }
+    _tpl_pid_creds: dict = {}
+    for pid, cid in _tpl_pid_cred.items():
+        if cid:
+            _tpl_pid_creds.setdefault(pid, set()).add(cid)
+    _tpl_ids = sorted({r.get("id") for r in rows if r.get("id") is not None})
+    _bind_rows = []
+    with reader() as c:
+        c.execute(_tpl_provider_creds_sql(len(_tpl_provider_pids)),
+                  tuple(_tpl_provider_pids))
+        for _pid0, _cid0 in (c.fetchall() or []):
+            _cid_i = _sb_cred_id_int(_cid0)
+            if _cid_i:
+                _tpl_pid_creds.setdefault(str(_pid0), set()).add(_cid_i)
+        c.execute(_tpl_provider_cfg_creds_sql(len(_tpl_provider_pids)),
+                  tuple(_tpl_provider_pids))
+        for _pid0, _cid0 in (c.fetchall() or []):
+            _cid_i = _sb_cred_id_int(_cid0)
+            if _cid_i:
+                _tpl_pid_creds.setdefault(str(_pid0), set()).add(_cid_i)
+        if _tpl_ids:
+            c.execute(_tpl_binding_rows_sql(len(_tpl_ids)), tuple(_tpl_ids))
+            _bind_rows = c.fetchall() or []
+    return {
+        "provider_ids": _tpl_provider_pids,
+        "pid_cred": _tpl_pid_cred,
+        "pid_creds": _tpl_pid_creds,
+        "template_ids": _tpl_ids,
+        "binding_rows": _bind_rows,
+    }
+
+
+def _aggregate_template_runtime_candidates(allowed_cred_ids: list,
+                                            binding_engine_names: list) -> dict:
+    from src.domains.runtime.engine.instances import canonical_engine_of_runtime
+    from src.domains.runtime.public import derive_runtime_health, parse_dt
+    _cred_rows = _rt.template_engine_credentials_by_ids(allowed_cred_ids)
+    _rt_rows = (_rt.template_engine_runtimes_by_credentials(
+        allowed_cred_ids, binding_engine_names)
+        if binding_engine_names else [])
+    _cred_info = {}
+    for r in _cred_rows:
+        _cred_info[int(r[0])] = {
+            "name": r[1] or "", "device_name": r[2] or "",
+            "status": r[3] or "", "cred_type": r[4] or "worker",
+            "scope": (r[5] if len(r) > 5 else "") or "",
+            "owner_name": (r[6] if len(r) > 6 else "") or "",
+            "owner_id": (r[7] if len(r) > 7 else "") or "",
+            "repo_key": (r[8] if len(r) > 8 else "") or "",
+        }
+    _engine_rts: dict = {}
+    for _rid, _rname, _rcid, _rstatus, _rhealthy, _rinst, _rlast, _rdet in _rt_rows:
+        if _rdet:
+            continue
+        _rkey = (canonical_engine_of_runtime(_rname, None) or str(_rname or "")).lower()
+        _rhealth = derive_runtime_health(_rstatus, _rlast, None)
+        _eff = (_rhealth == "online" and bool(_rhealthy) and bool(_rinst)
+                and (_cred_info.get(int(_rcid or 0), {}).get("status") == "active"))
+        _engine_rts.setdefault(_rkey, []).append({
+            "id": _rid, "credential_id": int(_rcid or 0),
+            "effective": bool(_eff),
+            "last_seen_at": _rlast or "",
+            "_ts": parse_dt(_rlast) or 0.0,
+        })
+    return {"cred_info": _cred_info, "engine_rts": _engine_rts}
+
+
+def _collect_template_binding_context(rows: list, user: dict, is_admin: bool,
+                                      is_cloud_worker: bool):
+    _bind_data = _load_template_binding_rows(rows)
+    if _bind_data is None:
+        return None
+    _tpl_pid_cred = _bind_data["pid_cred"]
+    _tpl_pid_creds = _bind_data["pid_creds"]
+    _bind_rows = _bind_data["binding_rows"]
+    _allowed_cred_ids = sorted({
+        int(cid) for creds in _tpl_pid_creds.values() for cid in creds
+    })
+    _binding_engine_names = sorted({
+        str(_et).strip() for _pid, _et, _tid, _bst in _bind_rows
+        if str(_et or "").strip()
+    })
+    _runtime_data = _aggregate_template_runtime_candidates(
+        _allowed_cred_ids, _binding_engine_names)
+    _tpl_cred_info = _runtime_data["cred_info"]
+    _tpl_engine_rts = _runtime_data["engine_rts"]
+    _visible_cred = _template_engine_visibility(user, is_admin, is_cloud_worker)
+
+    def _cred_visible(cid) -> bool:
+        cinfo = _tpl_cred_info.get(int(cid or 0))
+        if not cinfo:
+            return False
+        if is_admin or is_cloud_worker:
+            return True
+        return _visible_cred(int(cid or 0), cinfo)
+
+    _tpl_id_set = set(_bind_data["template_ids"])
+    _bind_map = {}
+    for _pid, _et, _tid, _bst in _bind_rows:
+        if _tid in _tpl_id_set:
+            _bind_map.setdefault(_tid, []).append(
+                {"provider_id": str(_pid or ""), "engine_type": _et or "",
+                 "status": _bst or ""})
+    return {
+        "pid_cred": _tpl_pid_cred,
+        "pid_creds": _tpl_pid_creds,
+        "cred_info": _tpl_cred_info,
+        "engine_rts": _tpl_engine_rts,
+        "bind_map": _bind_map,
+        "cred_visible": _cred_visible,
+    }
+
+
+def _build_bound_engine_summaries(rows: list, ctx: dict) -> None:
+    from src.domains.runtime.engine.instances import (
+        canonical_engine_of_runtime, engine_display_name)
+    _tpl_pid_cred = ctx["pid_cred"]
+    _tpl_pid_creds = ctx["pid_creds"]
+    _tpl_cred_info = ctx["cred_info"]
+    _tpl_engine_rts = ctx["engine_rts"]
+    _bind_map = ctx["bind_map"]
+    _cred_visible = ctx["cred_visible"]
+    for r in rows:
+        _tpl_pid = str(r.get("provider_id") or "")
+        _allowed_creds = _tpl_pid_creds.get(_tpl_pid, set())
+        _bindings = _bind_map.get(r.get("id", 0), [])
+        _engines = [b["engine_type"] for b in _bindings]
+        r["engines"] = json.dumps(_engines) if _engines else "[]"
+        _summaries = []
+        for b in _bindings:
+            _et = b["engine_type"]
+            _key = (canonical_engine_of_runtime(_et, None) or _et).lower()
+            _candidates = [
+                x for x in _tpl_engine_rts.get(_key, [])
+                if x["credential_id"] in _allowed_creds and _cred_visible(x["credential_id"])
+            ]
+            _rts = sorted(_candidates,
+                          key=lambda x: (1 if x["effective"] else 0,
+                                         x["_ts"], x["id"]), reverse=True)
+            _pick = _rts[0] if _rts else None
+            _cid_fallback = _tpl_pid_cred.get(_tpl_pid, 0)
+            _cid_source = int((_pick or {}).get("credential_id") or 0)
+            if not _cid_source and _cid_fallback and _cid_fallback in _allowed_creds \
+                    and _cred_visible(_cid_fallback):
+                _cid_source = _cid_fallback
+            _cinfo = _tpl_cred_info.get(_cid_source, {})
+            _eff = bool((_pick or {}).get("effective"))
+            _summaries.append({
+                "engine": _et,
+                "engine_name": engine_display_name(_et),
+                "source_device": _cinfo.get("device_name", ""),
+                "source_credential": _cinfo.get("name", ""),
+                "effective": _eff,
+                "template_probe_status": str(r.get("probe_status") or ""),
+                "binding_status": b["status"],
+                "state": ("effective" if _eff else
+                          ("offline" if _pick else "unbound")),
+            })
+        r["bound_engines"] = _summaries
+
+
+def _build_template_bound_engines(rows: list, user: dict, is_admin: bool,
+                                  is_cloud_worker: bool) -> None:
+    if not rows:
+        return
+    _ctx = _collect_template_binding_context(rows, user, is_admin, is_cloud_worker)
+    if _ctx is None:
+        for r in rows:
+            r["bound_engines"] = []
+        return
+    _build_bound_engine_summaries(rows, _ctx)
+
+
 @router.get("/sandbox-templates", operation_id="settings_sandbox_templates_list", summary="List sandbox templates")
 def list_sandbox_templates(request: Request, provider: str = "", provider_id: str = "",
                            q: str = "", page: int = 1, page_size: int = 20,
@@ -4123,18 +4379,7 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
                 r["provider_name"] = _pc.get("provider_name", "")
                 r["scope"] = _pc.get("scope", "system")
                 r["provider_uid"] = _pc.get("provider_uid", "")
-        if rows:
-            with reader() as c:
-                c.execute("SELECT provider_id, engine_type, template_id FROM grape_t_engine_template_binding")
-                _bind_rows = c.fetchall()
-            _tpl_ids = set(r.get("id", 0) for r in rows)
-            _bind_map = {}
-            for _pid, _et, _tid in _bind_rows:
-                if _tid in _tpl_ids:
-                    _bind_map.setdefault(_tid, []).append(_et)
-            for r in rows:
-                _engines = _bind_map.get(r.get("id", 0), [])
-                r["engines"] = json.dumps(_engines) if _engines else "[]"
+        _build_template_bound_engines(rows, _user, _is_admin, _is_cloud_worker)
     from src.domains.mgmt.sandbox_template_model import apply_template_model as _apply_tpl_model
     rows = [_apply_tpl_model(r) for r in rows]
     for r in rows:

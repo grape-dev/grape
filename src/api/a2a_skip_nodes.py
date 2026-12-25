@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 
+from src.kernel.agent_roles import DEPLOY_TARGET, role_to_legacy, to_role
+
 __all__ = [
     "REJECT_FORWARD_SKIP",
     "compute_skipped_nodes",
@@ -30,7 +32,7 @@ _DEPLOY_CLASS_PATTERNS = (
     re.compile(r"上线"),
 )
 
-DEPLOY_TARGET_AGENTS = ("sre",)
+DEPLOY_TARGET_AGENTS = tuple(role_to_legacy(r) for r in sorted(DEPLOY_TARGET))
 
 REJECT_FORWARD_SKIP = False
 
@@ -152,7 +154,7 @@ def is_legal_forward_skip(nodes, current_stage: str, target_agent: str,
                    if nid not in declared]
     if not intervening:
         return True
-    if target in DEPLOY_TARGET_AGENTS and is_deploy_class(labels, issue_title):
+    if to_role(target) in DEPLOY_TARGET and is_deploy_class(labels, issue_title):
         return True
     return False
 

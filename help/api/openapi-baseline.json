@@ -12238,6 +12238,16 @@
               "default": "",
               "title": "Tag"
             }
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Include Archived"
+            }
           }
         ],
         "responses": {
@@ -12367,6 +12377,16 @@
               "type": "string",
               "default": "",
               "title": "Sandbox Type"
+            }
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Include Archived"
             }
           }
         ],
@@ -49764,8 +49784,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "035c1ddbe6cc1c3f4d729ae396c7404718554b04",
-  "x-generated-at": "2026-12-25T08:39:30.792834+00:00",
-  "change_reason": "sync latest dev into #7991 branch",
-  "updated_at": "2026-12-25T08:39:52.943482+00:00"
+  "x-source-commit": "fd43cf675e",
+  "x-generated-at": "2026-12-25T14:40:45.345078+00:00",
+  "change_reason": "settings agent-runtimes and runtime-devices add optional include_archived query parameter",
+  "updated_at": "2026-12-25T14:41:16.102116+00:00"
 }
