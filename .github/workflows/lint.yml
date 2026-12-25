@@ -132,6 +132,8 @@ jobs:
           node tests/js/test_issue_6916_skills_tab_restore.js
           # Runtimes engine list: row click opens detail; inline buttons keep @click.stop.
           node tests/js/test_runtimes_row_click_detail.js
+          # Runtimes device card: effective/status-derived ✓ and collapsed offline engines.
+          node tests/js/test_runtimes_device_effective_liveness.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -172,7 +174,8 @@ jobs:
           python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
       - name: "Issue #7991 sandbox template probe chain regression (pytest)"
         run: |
-          python -m pytest -q tests/mgmt/test_issue7991_template_chain.py
+          python -m pytest -q tests/mgmt/test_runtime_display_truth_convergence.py \
+                            tests/mgmt/test_issue7991_template_chain.py
       - name: "Issue #7374 chat conversation soft-delete regression (pytest)"
         # 守卫不变式：软删留痕/列表隐藏/消息保留、ensure-issue 不复活、IM 指针与
         # issue 引用断开、已删会话读写统一 404；任一退化即变红。

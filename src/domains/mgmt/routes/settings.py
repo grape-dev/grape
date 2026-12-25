@@ -1964,6 +1964,21 @@ def _runtime_health(rt: dict, now: float) -> str:
         return "online"
     return "offline"
 
+def _runtime_effective_online(rt: dict, now: float) -> bool:
+    """设备视图展示口径：在线且安装健康才算生效（与 engine_health_ok 同向）。
+
+    在线真源是 status + last_seen 派生的 health；healthy 仅是安装/探测健康标记，
+    不能单独当在线（离线超过心跳阈值后 healthy 仍可能为 1）。本机 credential_id=0
+    由 _runtime_health 直接按 installed+healthy 派生。
+    """
+    _health = rt.get("health")
+    if not _health:
+        _health = _runtime_health(rt, now)
+    return (_health == "online"
+            and bool(rt.get("installed", True))
+            and bool(rt.get("healthy", True)))
+
+
 _DEVICE_ONLINE_WINDOW = 60  # 心跳间隔 15s，容差 60s 内视为在线
 
 def _device_health(cstatus: str, last_seen_at: str | None, now: float) -> str:
@@ -2242,6 +2257,8 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
         runtimes = [
             {"id": x[0], "name": _td2(x[1]), "version": x[2], "healthy": bool(x[3]),
              "installed": bool(x[4]),
+             "status": x[5] or "offline",
+             "last_seen_at": x[6] or "",
              "instance_name": instance_name(x[1], cred.get("device_name", ""), cid),
              "health": derive_runtime_health(x[5], x[6], now),
              "local_skills": _json.loads(x[7] or "[]") if x[7] else [],
@@ -2254,6 +2271,7 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
         from src.kernel.domain_read import runtime_lib as _runtime_lib_tags
         _rtl = _runtime_lib_tags()
         for rt in runtimes:
+            rt["effective"] = _runtime_effective_online(rt, now)
             if _rtl is not None:
                 try:
                     from src.kernel.gsb.provider import get_service as _gs_et
@@ -2317,6 +2335,7 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
         # 改写 rt 的 name/instance_name，会把已收敛的 canonical name 又还原成展示名。
         _dev_rt = dict(rt)
         _dev_rt["health"] = _runtime_health(_dev_rt, now)
+        _dev_rt["effective"] = _runtime_effective_online(_dev_rt, now)
         _hn = _dev_rt.get("host_name") or _local_hostname or ""
         _dev_rt["instance_name"] = instance_name(_dev_rt["name"], _hn, 0)
         from src.domains.runtime.public import to_display as _td
@@ -2330,6 +2349,9 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
             target_device["runtimes"].append({
                 "id": _dev_rt["id"], "name": _dev_rt["name"], "version": _dev_rt.get("version", ""),
                 "healthy": _dev_rt.get("healthy", False), "installed": _dev_rt.get("installed", False),
+                "status": _dev_rt.get("status") or "offline",
+                "last_seen_at": _dev_rt.get("last_seen_at") or "",
+                "effective": bool(_dev_rt.get("effective")),
                 "instance_name": _dev_rt.get("instance_name", _dev_rt.get("name", "")),
                 "health": _dev_rt.get("health", "offline"),
                 "local_skills": _dev_rt.get("local_skills", []),
@@ -2354,6 +2376,9 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
             _device_by_name[_local_dev_key]["runtimes"].append({
                 "id": _dev_rt["id"], "name": _dev_rt["name"], "version": _dev_rt.get("version", ""),
                 "healthy": _dev_rt.get("healthy", False), "installed": _dev_rt.get("installed", False),
+                "status": _dev_rt.get("status") or "offline",
+                "last_seen_at": _dev_rt.get("last_seen_at") or "",
+                "effective": bool(_dev_rt.get("effective")),
                 "instance_name": _dev_rt.get("instance_name", _dev_rt.get("name", "")),
                 "health": _dev_rt.get("health", "offline"),
                 "local_skills": _dev_rt.get("local_skills", []),

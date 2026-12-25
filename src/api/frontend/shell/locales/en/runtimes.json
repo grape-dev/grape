@@ -78,6 +78,7 @@
     "tags": "Tags",
     "credential": "Credential",
     "hosted_engines": "Hosted Engines",
+    "offline_engines": "Offline",
     "more_engines": "more",
     "all_engines": "All engines",
     "cred_name": "Credential Name",

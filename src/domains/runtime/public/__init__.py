@@ -4005,7 +4005,16 @@ def count_online_engines_by_credential() -> dict[int, int]:
     只读连接 `read_cursor_for`（单库拓扑下不占进程级 db_lock，避免管理台
     刷新列表与写路径串行）。聚合失败返回空 dict；空 dict 与「确证 0 台」不可
     区分，调用方需自行决定口径。
+
+    在线口径与设备卡片/派发同源：远端 = status 在线 + 心跳新鲜 + installed/healthy；
+    本机（credential_id=0）= installed && healthy。仅看 status='online' 会把心跳已过期
+    但 reaper 尚未翻牌的僵尸行算进在线数，造成概览与详情不一致。
     """
+    from src.domains.runtime.engine.health import (
+        derive_local_runtime_health,
+        derive_runtime_health,
+    )
+
     counts: dict[int, int] = {}
     try:
         if db_registry.db_lock_held():
@@ -4014,9 +4023,18 @@ def count_online_engines_by_credential() -> dict[int, int]:
             _ctx = db_registry.read_cursor_for("runtime")
         with _ctx as c:
             c.execute(
-                "SELECT credential_id, COUNT(*) FROM agent_runtimes "
-                "WHERE credential_id IS NOT NULL AND status='online' GROUP BY credential_id")
-            counts = {int(k or 0): int(v) for k, v in c.fetchall()}
+                "SELECT credential_id, status, healthy, installed, last_seen_at "
+                "FROM agent_runtimes WHERE credential_id IS NOT NULL")
+            rows = c.fetchall()
+        for cid, status, healthy, installed, last_seen in rows:
+            _cid = int(cid or 0)
+            if _cid:
+                _online = (derive_runtime_health(status or "offline", last_seen) == "online"
+                           and bool(healthy) and bool(installed))
+            else:
+                _online = derive_local_runtime_health(bool(installed), bool(healthy)) == "online"
+            if _online:
+                counts[_cid] = counts.get(_cid, 0) + 1
     except Exception as e:  # noqa: BLE001 - 聚合失败不阻断列表展示
         log.warning("count_online_engines_by_credential failed: %s", e)
     return counts
