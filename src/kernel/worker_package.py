@@ -543,6 +543,16 @@ JQ_VERSION = os.environ.get("GRAPE_JQ_VERSION", "1.7.1")
 _JQ_RELEASE_URL = "https://github.com/jqlang/jq/releases/download/jq-{ver}/jq-linux-{suffix}"
 _JQ_ARCH_SUFFIX = {"x86_64": "amd64", "aarch64": "arm64"}
 _JQ_ELF_MACHINE = {"x86_64": 0x3E, "aarch64": 0xB7}
+# ELF 规范常量（source: ELF specification：e_ident EI_MAG 位于偏移 0 长 4 字节；
+# e_machine 位于偏移 18 起 2 字节小端；ELF32/ELF64 头布局一致）。
+_ELF_MAGIC = b"\x7fELF"     # 魔数（EI_MAG，偏移 0 起 4 字节）
+_ELF_HEADER_BYTES = 20      # 覆盖至 e_machine 末端（18 + 2）
+_ELF_MAGIC_OFFSET = 0       # 魔数起始偏移
+_ELF_MACHINE_OFFSET = 18    # e_machine 起始偏移
+_ELF_MACHINE_BYTES = 2      # e_machine 字段长度
+# 来源=五源登记：<undecided: 需要 jq 1.7.1 各架构发布二进制实际体积分布的测量>。
+# INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（挡 HTML 错误页/半截下载），
+# 无 env 覆盖；登记见 docs/issue-6422/pending-values.md。
 _JQ_MIN_BYTES = 500_000
 #: 进程内短路：首轮补下载失败后，同进程其余打包不再重复等待网络（构建机常无 GitHub 出口）。
 _JQ_FETCH_DISABLED = False
@@ -670,10 +680,12 @@ def _jq_binary_ok(path: str, arch: str) -> bool:
         if not os.path.isfile(path) or os.path.getsize(path) < _JQ_MIN_BYTES:
             return False
         with open(path, "rb") as fh:
-            head = fh.read(20)
-        if len(head) < 20 or head[:4] != b"\x7fELF":
+            head = fh.read(_ELF_HEADER_BYTES)
+        magic_end = _ELF_MAGIC_OFFSET + len(_ELF_MAGIC)
+        if len(head) < _ELF_HEADER_BYTES or head[_ELF_MAGIC_OFFSET:magic_end] != _ELF_MAGIC:
             return False
-        machine = int.from_bytes(head[18:20], "little")
+        machine = int.from_bytes(
+            head[_ELF_MACHINE_OFFSET:_ELF_MACHINE_OFFSET + _ELF_MACHINE_BYTES], "little")
         return machine == _JQ_ELF_MACHINE.get(arch)
     except Exception:
         return False
@@ -694,9 +706,18 @@ def _scan_jq_binaries() -> dict[str, str]:
 
 
 def _fetch_jq(url: str, dest: str, timeout: int = 60) -> None:
-    """下载静态 jq 到 dest：优先 curl（--max-time 硬上界），无 curl 退回 urllib。"""
+    """下载静态 jq 到 dest：优先 curl（--max-time 硬上界），无 curl 退回 urllib。
+
+    来源=五源登记：timeout=60 / curl --connect-timeout 5 / 子进程 timeout+10 均
+    <undecided: 需要 GitHub release 下载在受限网络下的时延分布测量>，
+    INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（单次下载封顶），
+    无 env 覆盖（内部默认参数）；登记见 docs/issue-6422/pending-values.md。
+    """
     curl = shutil.which("curl")
     if curl:
+        # --connect-timeout 5（undecided，无 env 覆盖）；子进程 timeout+10 为
+        # 给 curl 在 --max-time 后留出报错退出余量的下限（undecided，无 env 覆盖），
+        # 两者登记见函数 docstring 与本文件 _JQ_MIN_BYTES 同款 docs/issue-6422/pending-values.md。
         r = subprocess.run(
             [curl, "-fsSL", "--connect-timeout", "5", "--max-time", str(timeout), "-o", dest, url],
             check=False, capture_output=True, text=True, timeout=timeout + 10)

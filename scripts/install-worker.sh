@@ -1359,6 +1359,10 @@ log "Runtime config written to $ENV_FILE (token + controller address)"
 # 非超时失败（dpkg 锁竞争、镜像 5xx 属瞬态）最多重试一次。
 # stderr 只留尾部三行进日志：运维可区分 DNS 失败 / 连接超时 / 包不存在 / 锁竞争，
 # 而不是一句 install failed。退出码 124 单独记为超时，与安装失败区分。
+# 来源=五源登记：<undecided: 需要受限网络（镜像慢/不可达）下各包管理器单包安装耗时分布与
+# 升级总时延预算的测量>。INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（网络黑洞/
+# SYN 无响应时给单包安装封顶），可被 GRAPE_PKG_INSTALL_TIMEOUT 覆盖；
+# 登记见 docs/issue-6422/pending-values.md。
 PKG_INSTALL_TIMEOUT="${GRAPE_PKG_INSTALL_TIMEOUT:-90}"
 
 _pkg_manager() {
@@ -1397,11 +1401,20 @@ pkg_install() {
     case "$_pi_mgr" in
       apt)
         # apt/dpkg 只有单请求超时与重试次数、没有总上界，总预算由 timeout 给。
+        # 来源=五源登记：DPkg::Lock::Timeout=30 / Acquire::Retries=1 /
+        # Acquire::http::Timeout=15 / Acquire::https::Timeout=15 均
+        # <undecided: 需要安装机并发 apt/dpkg 锁等待时长与镜像单请求 P95 时延的测量>，
+        # INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（无 env 覆盖，总预算由
+        # PKG_INSTALL_TIMEOUT 兜底）；登记见 docs/issue-6422/pending-values.md。
         _pkg_run "$_pi_err" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
           -o DPkg::Lock::Timeout=30 -o Acquire::Retries=1 \
           -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 "$_pi_pkg" || _pi_rc=$?
         ;;
       yum)
+        # 来源=五源登记：--setopt=timeout=15 / --setopt=retries=1 均
+        # <undecided: 需要安装机 yum 镜像单请求 P95 时延与瞬态失败率测量>，
+        # INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（无 env 覆盖，总预算由
+        # PKG_INSTALL_TIMEOUT 兜底）；登记见 docs/issue-6422/pending-values.md。
         _pkg_run "$_pi_err" yum install -y -q \
           --setopt=timeout=15 --setopt=retries=1 "$_pi_pkg" || _pi_rc=$?
         ;;
@@ -1427,6 +1440,8 @@ pkg_install() {
         && grep -q "Unable to locate package" "$_pi_err" 2>/dev/null; then
       log "Warning: apt index missing for $_pi_pkg, refreshing index once"
       _pi_rc=0
+      # Acquire::Retries=1 / http(s)::Timeout=15 同上：五源登记 undecided，INSUFFICIENT DATA TO VERIFY
+      # （无 env 覆盖）；登记见 docs/issue-6422/pending-values.md。
       _pkg_run "$_pi_err" env DEBIAN_FRONTEND=noninteractive apt-get update -qq \
         -o Acquire::Retries=1 -o Acquire::http::Timeout=15 \
         -o Acquire::https::Timeout=15 || _pi_rc=$?

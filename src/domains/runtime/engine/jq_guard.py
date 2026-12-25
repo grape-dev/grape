@@ -34,7 +34,13 @@ STATUS_UNAVAILABLE = "unavailable"
 PROBE_INPUT = '{"a":1}'
 PROBE_EXPECTED = "1"
 
+# 来源=五源登记：<undecided: 需要 jq --version 与 jq -r .a 在目标 worker 镜像上的 P99 耗时测量>。
+# INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（防探针挂住启动），可被
+# GRAPE_JQ_PROBE_TIMEOUT_S 覆盖；登记见 docs/issue-6422/pending-values.md。
 DEFAULT_PROBE_TIMEOUT = 5.0
+# 来源=五源登记：<undecided: 需要 worker 运行期 jq 可用性变化/探测频率的测量>。
+# INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（避免每次取值重复起子进程），可被
+# GRAPE_JQ_PROBE_TTL 覆盖；登记见 docs/issue-6422/pending-values.md。
 DEFAULT_PROBE_TTL = 300.0
 
 _CACHE: dict[str, tuple[float, dict]] = {}
@@ -148,7 +154,7 @@ def warning_text(result: dict) -> str:
 
 
 def _cached_probe(force: bool = False, probe_fn=None) -> dict:
-    """进程内 TTL 缓存：同一可执行文件的探测结果在 TTL 内复用。"""
+    """进程级全局缓存（key 固定为 jq，TTL 内复用）。"""
     now = time.monotonic()
     ttl = _probe_ttl()
     if not force:
