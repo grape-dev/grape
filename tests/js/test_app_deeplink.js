@@ -335,7 +335,7 @@ function flush() { return new Promise(r => setImmediate(r)); }
     });
     env.api.boot();
     await flush();
-    ok(env.win.__nav === 'tasks/', '7i 无 hash 时进入默认需求中心 tasks（#6765）');
+    ok(env.win.__nav === 'chat/', '7i 无 hash 时进入默认对话页 chat');
     ok(env.win.__routed === undefined, '7i 不再走仓库大堂/引导页分支');
   }
 

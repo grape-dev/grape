@@ -26,11 +26,11 @@ function check(name, fn) {
 }
 
 function rowBlock() {
-  const start = VIEW.indexOf('<tr v-for="rt in filteredEngines"');
+  const start = VIEW.indexOf('<div\n            v-for="rt in filteredEngines"');
   assert.ok(start >= 0, 'missing filteredEngines table row');
-  const end = VIEW.indexOf('</tr>', start);
+  const end = VIEW.indexOf('class="tiny-pager', start);
   assert.ok(end > start, 'unterminated filteredEngines table row');
-  return VIEW.slice(start, end + '</tr>'.length);
+  return VIEW.slice(start, end);
 }
 
 function fnBody(name) {
@@ -62,12 +62,13 @@ check('engine list row opens detail modal on click', function () {
 
 check('no inline button inside the row lacks .stop', function () {
   const row = rowBlock();
-  const buttons = row.match(/<button\b[^>]*>/g) || [];
-  assert.ok(buttons.length >= 3, 'expected title, copy and re-add buttons in row');
-  for (const tag of buttons) {
+  const controls = row.match(/<[a-z]+\b[^>]*@click[^>]*>/gi) || [];
+  assert.ok(controls.length >= 3, 'expected card, copy and re-add click handlers in row');
+  for (const tag of controls) {
     const m = tag.match(/@click(\.stop)?="([^"]*)"/);
-    assert.ok(m, 'button must have an explicit @click handler: ' + tag);
-    assert.ok(m[1] === '.stop', 'button handler must stop propagation: ' + tag);
+    assert.ok(m, 'control must have an explicit @click handler: ' + tag);
+    if (m[2] === 'openEngineDetail(rt.id)') continue;
+    assert.ok(m[1] === '.stop', 'inline control handler must stop propagation: ' + tag);
   }
 });
 

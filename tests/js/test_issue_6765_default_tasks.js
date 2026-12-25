@@ -17,13 +17,15 @@ function check(name, fn) {
   console.log('  ✓ ' + name);
 }
 
-check('首帧导航高亮在 nav-tasks 而非 nav-dash', function () {
+check('首帧默认落对话页，导航高亮由 nav 动态设置', function () {
+  assert.ok(/function _defaultView\(\) \{ return 'chat'; \}/.test(APP), '无 hash 默认落 chat');
   const tasks = HTML.match(/<a id="nav-tasks"([^>]*)>/);
   const dash = HTML.match(/<a id="nav-dash"([^>]*)>/);
   assert.ok(tasks, 'nav-tasks 存在');
   assert.ok(dash, 'nav-dash 存在');
-  assert.ok(/class="act"/.test(tasks[1]), 'nav-tasks 应带 act');
-  assert.ok(!/class="act"/.test(dash[1]), 'nav-dash 不应带 act');
+  assert.ok(!/class="act"/.test(tasks[1]), '静态导航不应写死高亮');
+  assert.ok(!/class="act"/.test(dash[1]), '静态导航不应写死高亮');
+  assert.ok(/navEl\.classList\.add\('act'\)/.test(APP), '高亮由 nav 按当前视图动态设置');
 });
 
 check('tasks 与深链视图仍在路由表，tasks 不依赖仓库', function () {
