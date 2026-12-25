@@ -1576,7 +1576,6 @@
         ></textarea>
         <div class="obv-fb-meta">
           <span class="ts t3">{{ t('fb.count', { n: fbText.length, max: FB_MAX_LEN }) }}</span>
-          <span class="ts t3 obv-fb-url" :title="fbPageUrl">{{ fbPageUrl }}</span>
         </div>
         <div class="obv-fb-actions">
           <button type="button" class="bt bt-o bt-s" @click="closeFeedback()">
@@ -2630,7 +2629,6 @@ function feedbackPageUrl() {
     user: user,
   })
 }
-const fbPageUrl = computed(feedbackPageUrl)
 function trackFbExposeOnce() {
   if (!G.__obsFbExposed) {
     G.__obsFbExposed = true
@@ -5775,12 +5773,7 @@ onBeforeUnmount(function () {
   margin: 6px 0 12px;
   gap: 8px;
 }
-.obv-fb-url {
-  max-width: 70%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+
 .obv-fb-actions {
   display: flex;
   gap: 10px;
