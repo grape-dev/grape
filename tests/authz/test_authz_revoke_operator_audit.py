@@ -123,6 +123,7 @@ def test_revoke_without_operator_records_unknown(audit_env, caplog):
     event = next(e for e in writer.events if e.event_type == "authz_revoke")
     assert event.actor.id == "unknown"
     assert event.actor.id != "system"
+    assert event.actor.type == "user"
     assert event.detail["operator_id"] == "unknown"
     assert "revoke missing operator_id" in caplog.text
 
@@ -134,8 +135,15 @@ def test_grant_and_subject_upsert_audit_unchanged(audit_env):
     service.grant("grape:5", "org-member", f"org:{ORG}", granted_by="7")
 
     created = next(e for e in writer.events if e.event_type == "authz_subject_created")
-    assert created.detail["subject"] == "grape:5"
-    assert created.detail["kind"] == "human"
+    created_row = created.to_row()
+    assert created.detail == {"subject": "grape:5", "kind": "human", "origin": "system"}
+    assert "operator_id" not in created.detail
+    assert created.actor.id == "system"
+    assert created.actor.type == "user"
+    assert created_row["actor_id"] == "system"
+    assert created_row["actor_type"] == "user"
+    assert created_row["operator_id"] == "system"
+    assert created_row["user_id"] == "0"
 
     grant = next(e for e in writer.events if e.event_type == "authz_grant")
     assert grant.detail["subject"] == "grape:5"
@@ -145,6 +153,33 @@ def test_grant_and_subject_upsert_audit_unchanged(audit_env):
     assert grant.detail["operator_id"] == "7"
     assert grant.actor.id == "7"
     assert grant.actor.type == "user"
+
+
+def test_default_grant_and_empty_granted_by_audit_match_baseline(audit_env):
+    service, writer = audit_env
+    service.upsert_subject("grape:6")
+    service.grant("grape:6", "org-member", f"org:{ORG}")  # default granted_by="system"
+    service.upsert_subject("grape:8")
+    service.grant("grape:8", "org-member", f"org:{ORG}", granted_by="")
+
+    grants = [e for e in writer.events if e.event_type == "authz_grant"]
+    assert len(grants) == 2
+
+    default_grant, empty_grant = grants
+    assert default_grant.detail == {
+        "subject": "grape:6", "bundle": "org-member", "scope": f"org:{ORG}",
+        "org_id": ORG, "granted_by": "system", "operator_id": "system",
+    }
+    assert default_grant.actor.id == "system"
+    assert default_grant.actor.type == "user"
+
+    assert empty_grant.detail == {
+        "subject": "grape:8", "bundle": "org-member", "scope": f"org:{ORG}",
+        "org_id": ORG, "granted_by": "", "operator_id": "",
+    }
+    assert empty_grant.actor.id == "system"
+    assert empty_grant.actor.type == "user"
+    assert empty_grant.to_row()["operator_id"] == "system"
 
 
 def test_api_key_grants_revoke_records_real_operator(api_client, monkeypatch):

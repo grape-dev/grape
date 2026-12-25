@@ -311,9 +311,14 @@ def _audit_change(event_type: str, detail: dict) -> None:
     try:
         from src.domains.mgmt.auth.audit import log_audit
         payload = dict(detail)
-        operator_id = str(payload.get("operator_id") or "").strip() or "unknown"
-        payload["operator_id"] = operator_id
+        raw_operator_id = str(payload.get("operator_id") or "").strip()
         operator_type = str(payload.get("operator_type") or "").strip()
+        if not raw_operator_id and not operator_type:
+            # 未显式提供操作者字段：保持基线语义（operator 记 system，detail 不追加字段）。
+            log_audit(event_type, operator_id="system", detail=payload)
+            return
+        operator_id = raw_operator_id or "unknown"
+        payload["operator_id"] = operator_id
         if operator_type:
             payload["operator_type"] = operator_type
             operator_source = str(payload.get("operator_source") or "").strip()

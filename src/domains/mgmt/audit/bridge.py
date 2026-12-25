@@ -288,7 +288,7 @@ def legacy_log_audit(event_type: str, user_id: Any = 0, operator_id: Any = 0,
     actor_id = str(operator_id or user_id or "")
     actor_type = str(operator_type or "").strip()
     if not actor_type:
-        actor_type = "system" if (not actor_id or actor_id == "system") else "user"
+        actor_type = "system" if not actor_id else "user"
     scope = contexts.scope_var.get()
     if isinstance(detail, dict):
         detail_obj = dict(detail)
