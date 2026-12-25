@@ -1,8 +1,8 @@
 {
-  "total": 282,
+  "total": 280,
   "by_kind": {
-    "A6 db_lock in async": 44,
-    "A7 db_lock around bulk scan": 238
+    "A6 db_lock in async": 43,
+    "A7 db_lock around bulk scan": 237
   },
   "items": [
     "src/api/authz_config.py:106:A7 db_lock around bulk scan",
@@ -42,8 +42,6 @@
     "src/domains/insight/observability/slo_backfill.py:168:A7 db_lock around bulk scan",
     "src/domains/insight/observability/trace.py:182:A7 db_lock around bulk scan",
     "src/domains/insight/observability/trace.py:314:A7 db_lock around bulk scan",
-    "src/domains/insight/routes/dashboard.py:312:A7 db_lock around bulk scan",
-    "src/domains/insight/routes/latency.py:77:A6 db_lock in async",
     "src/domains/mgmt/admin/config_store.py:756:A7 db_lock around bulk scan",
     "src/domains/mgmt/admin/cooldown.py:33:A7 db_lock around bulk scan",
     "src/domains/mgmt/admin/db.py:194:A7 db_lock around bulk scan",
