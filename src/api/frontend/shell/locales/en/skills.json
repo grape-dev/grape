@@ -65,7 +65,14 @@
     "update_failed": "Update failed",
     "copy_to_user_ok": "Skill \"{{name}}\" copied to the personal skill repo; the repo skill is kept",
     "copy_to_user_exists": "A personal skill named \"{{name}}\" already exists; nothing to copy",
-    "copy_to_user_failed": "Copy to the personal skill repo failed: {{msg}}"
+    "copy_to_user_failed": "Copy to the personal skill repo failed: {{msg}}",
+    "copy_to_user_failed_missing_skill": "Copy to the personal skill repo failed: the source skill does not exist",
+    "copy_to_user_failed_no_owner": "Copy to the personal skill repo failed: the source skill has no owner record",
+    "copy_to_user_failed_storage_disabled": "Copy to the personal skill repo failed: object storage is disabled",
+    "copy_to_user_failed_source_object_missing": "Copy to the personal skill repo failed: the source package is missing (upload it again, then retry)",
+    "copy_to_user_failed_upsert_failed": "Copy to the personal skill repo failed: could not register the skill, please retry later",
+    "copy_to_user_failed_conflict": "Copy to the personal skill repo failed: a skill with the same name but different content already exists",
+    "copy_to_user_failed_unknown": "Copy to the personal skill repo failed, please retry later"
   },
   "empty": {
     "no_repo_selected": "No repo selected. Please select a current repo on the Repos page.",

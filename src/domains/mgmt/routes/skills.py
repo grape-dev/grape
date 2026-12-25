@@ -2888,6 +2888,18 @@ def convert_skill_scope(skill_id: int, body: ConvertScopeRequest,
             "scope": target, "repo": repo}
 
 
+# 复制到个人技能失败的原因 → 界面文案键（QA D1：后端只回语言无关的 key，
+# 中文/英文文案由前端按当前语言从 skills.toast.* 渲染；未登记的原因走 unknown）。
+_COPY_TO_USER_FAIL_KEYS = {
+    "missing_skill": "skills.toast.copy_to_user_failed_missing_skill",
+    "no_owner": "skills.toast.copy_to_user_failed_no_owner",
+    "storage_disabled": "skills.toast.copy_to_user_failed_storage_disabled",
+    "source_object_missing": "skills.toast.copy_to_user_failed_source_object_missing",
+    "upsert_failed": "skills.toast.copy_to_user_failed_upsert_failed",
+    "conflict": "skills.toast.copy_to_user_failed_conflict",
+}
+
+
 @router.post("/by-id/{skill_id}/copy-to-user", operation_id="skills_copy_to_user",
              summary="Copy a repo skill to the personal skill repo",
              description=("Internal UI channel: called by the web app only; no grape CLI command "
@@ -2919,8 +2931,10 @@ def copy_skill_to_user(skill_id: int, user: dict = Depends(require_no_session_to
         _code = 502 if reason != "conflict" else 409
         raise HTTPException(status_code=_code, detail={
             "code": _code, "reason": reason,
-            "message_key": "skills.toast.copy_to_user_failed",
-            "message_params": {"msg": reason},
+            # message_params 为空：界面文案不再拼内部 reason token（D1 / CS1-17）
+            "message_key": _COPY_TO_USER_FAIL_KEYS.get(
+                reason, "skills.toast.copy_to_user_failed_unknown"),
+            "message_params": {},
             "message": f"copy to the personal skill repo failed ({reason})"})
     from src.domains.mgmt.auth import audit as _skill_audit
     _skill_audit.log_audit("skill_copied_to_user", user_id=user_id, operator_id=user_id,

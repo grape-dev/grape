@@ -65,7 +65,14 @@
     "update_failed": "更新失败",
     "copy_to_user_ok": "技能「{{name}}」已复制到个人技能，仓库技能保留",
     "copy_to_user_exists": "个人技能里已有同名技能「{{name}}」，无需复制",
-    "copy_to_user_failed": "复制到个人技能失败: {{msg}}"
+    "copy_to_user_failed": "复制到个人技能失败: {{msg}}",
+    "copy_to_user_failed_missing_skill": "复制到个人技能失败，源技能不存在",
+    "copy_to_user_failed_no_owner": "复制到个人技能失败，源技能缺少归属信息",
+    "copy_to_user_failed_storage_disabled": "复制到个人技能失败，对象存储未启用",
+    "copy_to_user_failed_source_object_missing": "复制到个人技能失败，源技能包缺失（重新上传技能包后再试）",
+    "copy_to_user_failed_upsert_failed": "复制到个人技能失败，技能登记写入失败，请稍后重试",
+    "copy_to_user_failed_conflict": "复制到个人技能失败，个人技能里已有同名但内容不同的技能",
+    "copy_to_user_failed_unknown": "复制到个人技能失败，请稍后重试"
   },
   "empty": {
     "no_repo_selected": "未选择仓库，请先在仓库页面选择当前仓库。",

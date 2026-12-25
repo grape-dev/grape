@@ -1187,6 +1187,7 @@ const KEY_DEFAULTS = {
   from_plugin: '来自插件 {{name}}',
 }
 const KEY2_DEFAULTS = {
+  'toast.copy_to_user_failed_unknown': '复制到个人技能失败，请稍后重试',
   'action.add_skill': '上传技能',
   'action.view': '详情',
   'action.delete': '删除',
@@ -3310,9 +3311,15 @@ function confirmConvert() {
     })
     .catch(function (e) {
       convertCtx.busy = false
-      // 只弹一次：后端有 message_key 就按语言渲染，否则回落到通用失败文案
-      if (target !== 'repo' && e && e.message_key) {
-        G.app.showToast(G.I18N.t(e.message_key, e.message_params || {}) || e.message || '')
+      // 只弹一次：后端把 {message_key, message_params} 放在 HTTP detail 里，
+      // api.js 的错误包装只把它挂到 e.detail（顶层 e.message 是英文原文）——
+      // 读 e.message_key 会恒不命中（CS1-17 死代码），口径同 SettingsView._errText。
+      const _det = (e && (e.detail || {})) || {}
+      if (target !== 'repo' && _det.message_key) {
+        const _text = G.I18N.t(_det.message_key, _det.message_params || {}, '')
+        G.app.showToast(_text || tt2('toast.copy_to_user_failed_unknown'))
+      } else if (target !== 'repo') {
+        G.app.showToast(tt2('toast.copy_to_user_failed_unknown'))
       } else {
         G.app.showToast(tt2('toast.convert_failed').replace('{{msg}}', (e && e.message) || ''))
       }

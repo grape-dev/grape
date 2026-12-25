@@ -26,7 +26,7 @@ LOCALES = SHELL / "locales"
 # 2026-12-23（复审）：locales/{zh,en}/admin.json 新增 system_llm.*（64 键
 # ×2 语言）与 error.FORBIDDEN，语言包指纹变化，四页 cacheVer 同步抬档。
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧 runtimes 词条与 PR 侧 events 词条并集，四页 cacheVer 再抬一档（index 277→278 / admin 20261224-3→-4 / register,forgot 230→231），重算指纹。
-LOCALE_FINGERPRINT = '5b7cc02a573febc5'
+LOCALE_FINGERPRINT = '03940168567aa06d'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -71,11 +71,14 @@ LOCALE_FINGERPRINT = '5b7cc02a573febc5'
 # （index 273→274 / admin -9→-10 / register,forgot 226→227），重算指纹。
 # 2026-12-24：管理台 system_llm/global_workers 面板残留硬编码文案迁入语言包，四页再抬一档
 # （index 274→275 / admin -10→-11 / register,forgot 227→228），重算指纹。
+# 2026-12-25：#4659 复制到个人技能的失败文案按 reason 分键入库（skills.toast.copy_to_user_failed_*，
+# zh/en 各 7 条；顺带把内部 reason token 从界面文案里摘掉）——四页同步抬档：
+# index 284→285 / admin 20261224-10→-11 / register,forgot 237→238，并重算指纹。
 CACHE_VER = {
-    'index.html': ('284', '53'),
-    'admin.html': ('20261224-10', '20261114-23'),
-    'register.html': ('237', '45'),
-    'forgot.html': ('237', '45'),
+    'index.html': ('285', '53'),
+    'admin.html': ('20261224-11', '20261114-23'),
+    'register.html': ('238', '45'),
+    'forgot.html': ('238', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {
