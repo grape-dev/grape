@@ -10830,7 +10830,7 @@ from src.domains.runtime.migrations.credential_circuit_columns import (
     verify_credential_circuit_columns as _post_credential_circuit_columns,
 )
 register_migration(
-    version="202612240001",
+    version="202612240012",
     name="credential-circuit-window-columns",
     kind="safe",
     fn=_fn_credential_circuit_columns,
@@ -12043,7 +12043,7 @@ from src.domains.runtime.migrations.comment_dispatch_ledger import (
     verify_comment_dispatch_ledger_table as _post_comment_dispatch_ledger,
 )
 register_migration(
-    version="202612240002",
+    version="202612240013",
     name="issue4133-comment-dispatch-ledger-table",
     kind="safe",
     domains=("runtime",),
@@ -12129,14 +12129,14 @@ def _fn_fill_org_scene_template_nodes() -> None:
     if _changes:
         log.info(f"Filled template nodes in {len(_changes)} org scene(s)")
         _audit_ops_event("fill_org_scene_template_nodes", {
-            "migration": "202612210003",
+            "migration": "202612240010",
             "changed": len(_changes),
             "scenes": _changes,
         })
 
 
 register_migration(
-    version="202612210003",
+    version="202612240010",
     name="issue7401-fill-org-scene-template-nodes",
     kind="safe",
     domains=("mgmt",),
@@ -12164,7 +12164,7 @@ from src.domains.runtime.migrations.runtime_credential_max_concurrent import (
     verify_runtime_credential_max_concurrent as _post_rt_cred_max_concurrent,
 )
 register_migration(
-    version="202612210004",
+    version="202612240011",
     name="issue6734-runtime-credential-max-concurrent",
     kind="safe",
     domains=("runtime",),

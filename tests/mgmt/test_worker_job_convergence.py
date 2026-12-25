@@ -249,16 +249,7 @@ def test_parity_mismatch_refuses_drop(legacy_db, tmp_path):
 ADMIN = {"id": 9, "username": "perf-admin", "token_type": "admin"}
 
 
-KNOWN_BASELINE_COLLISIONS = {
-    "202612210003": (
-        "dev 基线存量：issue7401-fill-org-scene-template-nodes 与 "
-        "issue7074-review-pass-record-column 各注册一次（2026-12-21 合并遗留）"
-    ),
-    "202612210004": (
-        "dev 基线存量：issue7146-session-tmpdir-metrics-columns 与 "
-        "issue6734-runtime-credential-max-concurrent 各注册一次（2026-12-21 合并遗留）"
-    ),
-}
+KNOWN_BASELINE_COLLISIONS = {}
 
 
 BRANCH_MIGRATION_VERSIONS = [f"20261223000{i}" for i in range(4, 9)]

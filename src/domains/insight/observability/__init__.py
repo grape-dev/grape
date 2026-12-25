@@ -146,6 +146,9 @@ _install_policy_metrics(registry)
 from src.kernel.a2a_round_metrics import install as _install_a2a_round_metrics
 
 _install_a2a_round_metrics(registry)
+from src.kernel.agent_role_metrics import install as _install_agent_role_metrics
+
+_install_agent_role_metrics(registry)
 from src.kernel.provider_empty_metrics import install as _install_provider_empty_metrics
 
 _install_provider_empty_metrics(registry)

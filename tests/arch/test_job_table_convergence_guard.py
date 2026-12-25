@@ -29,10 +29,7 @@ OLD_MIGRATION_MODULES = (
     "admin_worker_job_perf_indexes", "probe_claim_legacy",
     "admin_worker_job_convergence",
 )
-KNOWN_BASELINE_COLLISIONS = {
-    "202612210003": 2,
-    "202612210004": 2,
-}
+KNOWN_BASELINE_COLLISIONS = {}
 
 NEW_MIGRATIONS = {
     "202612230004": "worker-core-unified-queue",

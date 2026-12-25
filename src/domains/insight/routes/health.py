@@ -41,6 +41,10 @@ def _skill_consistency_aggregate_cached(days: int = 7):
 
 @router.get("/api/health")
 def health():
+    from src.kernel.agent_roles import alias_hit_snapshot
+
+    alias_hits = alias_hit_snapshot()
+
     base = ""
     base_configured = True
     base_warning = ""
@@ -141,6 +145,8 @@ def health():
         "version": CONTRACT_VERSION,
         "code_version": current_code_version(),
         "capabilities": resolve_capabilities(),
+        "agent_roles_alias_hits": alias_hits,
+        "agent_roles_alias_total": sum(alias_hits.values()),
 
         **engine,
     }

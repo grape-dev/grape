@@ -8,7 +8,7 @@ def ensure_comment_dispatch_ledger_table() -> None:
     from src.kernel.config import log
 
     ensure_table(DDL)
-    log.info(f"202612230003: ensured {TABLE} (CREATE TABLE IF NOT EXISTS)")
+    log.info(f"202612240013: ensured {TABLE} (CREATE TABLE IF NOT EXISTS)")
 
 
 def verify_comment_dispatch_ledger_table() -> None:
@@ -25,6 +25,6 @@ def verify_comment_dispatch_ledger_table() -> None:
     missing = needed - cols
     if missing:
         raise RuntimeError(
-            f"202612230003 post_check 未收敛：{TABLE} 缺列 {sorted(missing)}"
+            f"202612240013 post_check 未收敛：{TABLE} 缺列 {sorted(missing)}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202612230003 post_check 通过：{TABLE} 在位")
+    log.info(f"202612240013 post_check 通过：{TABLE} 在位")

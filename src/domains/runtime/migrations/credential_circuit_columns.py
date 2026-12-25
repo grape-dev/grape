@@ -32,12 +32,12 @@ def verify_credential_circuit_columns(conn=None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in cols]
     if missing:
         raise RuntimeError(
-            f"202612240001 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
-    log.info(f"202612240001 post_check 通过：{TABLE} credential 熔断窗口列在位")
+            f"202612240012 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
+    log.info(f"202612240012 post_check 通过：{TABLE} credential 熔断窗口列在位")
 
 
 MIGRATION = {
-    "version": "202612240001",
+    "version": "202612240012",
     "name": "credential-circuit-window-columns",
     "kind": "safe",
     "fn": add_credential_circuit_columns,

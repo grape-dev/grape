@@ -1,5 +1,8 @@
 
 import logging
+import threading
+
+from src.kernel.agent_role_metrics import alias_hit_inc
 
 log = logging.getLogger(__name__)
 
@@ -34,11 +37,37 @@ RELEASE_EVIDENCE = ROLE_RELEASER
 NON_ROLE_AGENTS = ("chat", "auto", "org")
 
 _alias_hit_counts: dict[str, int] = {}
+_alias_hits_lock = threading.Lock()
+
+
+def alias_hit_snapshot() -> dict[str, int]:
+    with _alias_hits_lock:
+        return dict(_alias_hit_counts)
+
+
+def alias_hit_total() -> int:
+    with _alias_hits_lock:
+        return sum(_alias_hit_counts.values())
+
+
+def reset_alias_hits_for_tests() -> None:
+    with _alias_hits_lock:
+        _alias_hit_counts.clear()
 
 
 def _record_alias_hit(value: str, role: str) -> None:
-    _alias_hit_counts[value] = _alias_hit_counts.get(value, 0) + 1
-    log.debug("agent_roles alias hit: %s -> %s", value, role)
+    with _alias_hits_lock:
+        count = _alias_hit_counts.get(value, 0) + 1
+        _alias_hit_counts[value] = count
+    alias_hit_inc(value, role)
+    first = count == 1
+    if not first and not log.isEnabledFor(logging.DEBUG):
+        return
+    extra = {"alias": value, "role": role, "hit_count": count}
+    if first:
+        log.info("agent_roles alias hit: %s -> %s", value, role, extra=extra)
+    else:
+        log.debug("agent_roles alias hit: %s -> %s", value, role, extra=extra)
 
 
 def to_role(value):
