@@ -401,3 +401,147 @@ def test_migration_adds_columns_and_tables_to_legacy_schema():
     assert {"source", "review_status", "visibility"} <= cols, cols
     verify_sandbox_template_columns(conn)
     conn.close()
+
+
+def test_runtime_report_with_template_engines_on_sqlite():
+    """P1-2: non-empty template_engines must not 500 on the single-db SQLite path."""
+    from src.domains.runtime.routes import runtime as rr
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+
+    class _Req:
+        class _C:
+            host = "127.0.0.1"
+        client = _C()
+        headers = {}  # noqa: RUF012 - minimal request stub
+
+    try:
+        body = rr.SandboxProviderReportBody(
+            platform="cubesandbox",
+            templates=[{"template_id": "tpl-eng", "name": "Eng", "status": "ready"}],
+            template_engines=[{"template_id": "tpl-eng",
+                               "engines": [{"engine": "hermes", "version": "1.0"}]}])
+        out = rr.sandbox_provider_report(body, request=_Req(), credential_id=cid)
+        assert out["status"] == "ok", out
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT id FROM grape_t_sandbox_templates "
+                      "WHERE provider_id=? AND template_id='tpl-eng'", (pid,))
+            row = c.fetchone()
+            assert row, "template not created"
+            c.execute("SELECT status FROM grape_t_engine_template_binding "
+                      "WHERE provider_id=? AND template_id=? AND engine_type='hermes'",
+                      (pid, row[0]))
+            assert c.fetchone() == ("detected",)
+    finally:
+        _cleanup(pid, cid)
+
+
+def test_worker_template_list_excludes_missing_and_failed():
+    """P1-3: runtime=1 template query must not hand missing/failed templates to workers."""
+    import hashlib
+    from src.domains.mgmt.routes import settings as st
+    from src.kernel.sandbox_uid import new_row_uid
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+    token = f"rta_test_{uuid.uuid4().hex}"
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE runtime_credentials SET token_hash=? WHERE id=?",
+                      (hashlib.sha256(token.encode()).hexdigest(), cid))
+            for tid, status in (("ready-1", "ready"), ("missing-1", "missing"),
+                                ("failed-1", "failed")):
+                c.execute(
+                    "INSERT INTO grape_t_sandbox_templates "
+                    "(id, name, provider_id, template_id, enabled, source, review_status, "
+                    "visibility, probe_status, source_status, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (new_row_uid(), tid, pid, tid, 1, "worker-scan", "published", "user",
+                     "pending", status, NOW, NOW))
+            db.commit()
+
+        class _Req:
+            headers = {"authorization": f"Bearer {token}"}
+            query_params = {}
+
+        out = st.list_sandbox_templates(_Req(), provider_id=pid, runtime=1, page_size=0)
+        tids = {r["template_id"] for r in out["templates"]}
+        assert tids == {"ready-1"}, tids
+    finally:
+        _cleanup(pid, cid)
+
+
+def test_expand_templates_skips_missing_and_unavailable():
+    """P1-3 defense in depth: cloud_worker does not expand missing/failed/unavailable templates."""
+    from src.domains.runtime.engine.cloud_worker import _expand_templates
+    base = {
+        "platform": "cubesandbox", "scope": "global", "provider_id": "p1",
+        "provider_name": "prov", "template_id": "t-ready", "id": "id-ready",
+        "name": "Ready", "engines": '["hermes"]', "source_status": "ready",
+    }
+    rows = [
+        base,
+        dict(base, template_id="t-missing", id="id-missing", name="Missing",
+             source_status="missing"),
+        dict(base, template_id="t-failed", id="id-failed", name="Failed",
+             source_status="failed"),
+        dict(base, template_id="t-unavailable", id="id-unavailable", name="Unavailable",
+             available_for_task=False),
+        dict(base, template_id="t-disabled", id="id-disabled", name="Disabled",
+             effective_status="disabled"),
+    ]
+    out = _expand_templates(rows)
+    import json
+    assert [json.loads(r["runtime_info"])["template_id"] for r in out] == ["t-ready"], out
+
+
+def test_manual_create_template_visibility_follows_provider_scope(monkeypatch):
+    """P2-4: manual template creation writes visibility/source/review_status explicitly."""
+    from src.domains.mgmt.routes import settings as st
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+    try:
+        monkeypatch.setattr(st, "_sb_cred_report_owner", lambda cid_, user: True)
+        monkeypatch.setattr(st, "_enqueue_template_check", lambda *a, **k: None)
+        body = st.SandboxTemplateBody(
+            name="t-manual", provider_id=pid, template_id="ref-manual")
+        user = {"id": 1, "username": "owner-7991", "is_admin": 0}
+        out = st.create_sandbox_template(body, user=user)
+        assert out["status"] == "created", out
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT source, review_status, visibility, source_status "
+                      "FROM grape_t_sandbox_templates WHERE id=?", (out["id"],))
+            row = c.fetchone()
+        assert row == ("manual", "published", "user", "unknown"), row
+    finally:
+        _cleanup(pid, cid)
+
+
+def test_probe_sweep_schedules_pending_ready_template():
+    """P2-5: periodic sweep can recover a pending template without a fresh worker report."""
+    from src.domains.mgmt import public
+    from src.kernel.sandbox_uid import new_row_uid
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO grape_t_sandbox_templates "
+                "(id, name, provider_id, template_id, enabled, source, review_status, "
+                "visibility, probe_status, source_status, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (new_row_uid(), "tpl-sweep", pid, "ref-sweep", 1, "worker-report",
+                 "published", "user", "pending", "ready", NOW, NOW))
+            db.commit()
+        res = public.schedule_sandbox_template_probe_jobs(pid)
+        assert res["scheduled"] == 1, res
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT COUNT(*) FROM grape_t_sandbox_worker_jobs "
+                      "WHERE provider_id=? AND job_type='probe'", (pid,))
+            assert int(c.fetchone()[0] or 0) == 1
+    finally:
+        _cleanup(pid, cid)
