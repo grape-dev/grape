@@ -25519,6 +25519,19 @@
               "title": "Include Synthetic"
             },
             "description": "Issue #6550：默认过滤合成订阅卡（is_synthetic=true，如 issue_number 为 0/空的 assignee 订阅卡）；1=审计模式返回并标记 is_synthetic/synthetic_kind。默认 0 只返回真实 Issue。"
+          },
+          {
+            "name": "fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(full|basic)$",
+              "description": "Issue #7789：响应字段投影；basic=查重轻量模式，仅返回 number/title/state/status，跳过事件/阶段/附件富化与 PR 卡重字段回填；full=默认完整列表。大仓库超时可用 q/statuses 收窄或缩小 per_page。",
+              "default": "full",
+              "title": "Fields"
+            },
+            "description": "Issue #7789：响应字段投影；basic=查重轻量模式，仅返回 number/title/state/status，跳过事件/阶段/附件富化与 PR 卡重字段回填；full=默认完整列表。大仓库超时可用 q/statuses 收窄或缩小 per_page。"
           }
         ],
         "responses": {
@@ -38748,6 +38761,248 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/im/notify-prefs": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Get user notification preferences",
+        "operationId": "im_notify_prefs_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "put": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Update user notification preferences",
+        "operationId": "im_notify_prefs_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotifyPrefBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/notify-prefs/repos/{repo_key}": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Get repository notification override",
+        "operationId": "im_notify_pref_repo_get",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "put": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Update repository notification override",
+        "operationId": "im_notify_pref_repo_put",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotifyPrefBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "delete": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Delete repository notification override",
+        "operationId": "im_notify_pref_repo_delete",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/im/notify-test": {
       "post": {
         "tags": [
@@ -44489,6 +44744,100 @@
         "type": "object",
         "title": "NotificationPrefs"
       },
+      "NotifyPrefBody": {
+        "properties": {
+          "master": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Master"
+          },
+          "kind_task": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Task"
+          },
+          "kind_awaiting": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Awaiting"
+          },
+          "kind_pending_review": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Pending Review"
+          },
+          "kind_done": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Done"
+          },
+          "kind_error": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Error"
+          },
+          "kind_handoff_alert": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Handoff Alert"
+          },
+          "kind_pipeline_failed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind Pipeline Failed"
+          }
+        },
+        "type": "object",
+        "title": "NotifyPrefBody"
+      },
       "NotifyTestBody": {
         "properties": {
           "kind": {
@@ -49156,6 +49505,8 @@
       "/api/git-repo/{owner}/{repo}/pulls/{number}/materialize",
       "/api/git-repo/{owner}/{repo}/pulls/{number}/refresh",
       "/api/git-repo/{owner}/{repo}/review-materials",
+      "/api/im/notify-prefs",
+      "/api/im/notify-prefs/repos/{repo_key}",
       "/api/issues/{issue_id}/qa-conclusion",
       "/api/issues/{issue_id}/reactivate",
       "/api/issues/{issue_id}/workspace/rebuild",
@@ -49453,6 +49804,7 @@
     "feishu",
     "git-repo",
     "grape",
+    "im",
     "issues",
     "knowledge",
     "obs",

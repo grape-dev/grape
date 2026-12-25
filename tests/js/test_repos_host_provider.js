@@ -101,7 +101,7 @@ check('平台目录未给 scheme 时不凭空回落 https；Observability 不再
     path.resolve(__dirname, '../../src/api/frontend/app/src/views/ObservabilityView.vue'), 'utf8');
   assert.ok(!obs.includes("https://gitcode.com/'"), 'Observability 不应硬编码 gitcode 域名');
   assert.ok(/platformVcsUrl/.test(obs), 'Observability Issue 链接应走平台目录');
-  assert.ok(/platformVcsUrl/.test(obs), 'Observability 应只消费 platformVcsUrl');
+  assert.ok(!obs.includes("'/-/issues/'"), 'Observability 不再本地拼接 GitLab issue 路径');
 });
 
 check('_vcsUrl 走平台目录与方言路径，Dashboard 的 Issue 链接走 platformVcsUrl', function () {

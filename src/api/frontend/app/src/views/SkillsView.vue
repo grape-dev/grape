@@ -426,7 +426,7 @@
             <div v-if="!skdComments.comments.length" class="skd-empty">{{ tt('comment_empty') }}</div>
             <div v-for="c in skdComments.comments" :key="'cm-' + c.id" class="skd-comment">
               <div class="skd-comment-head">
-                <b>{{ c.user_name || '用户' }}</b><span>{{ formatDate(c.created_at) }}</span>
+                <b>{{ c.user_name || tt('default_user') }}</b><span>{{ formatDate(c.created_at) }}</span>
               </div>
               <div class="skd-comment-body">{{ c.content }}</div>
             </div>
@@ -1239,16 +1239,7 @@ const HUAWEI_DEFAULTS = {
   no_detail: '无详情',
   view_skill_md: '查看 SKILL.md',
 }
-// 详情/卡片硬编码文案（老代码同款中文）
-const D = {
-  to_repo: '转仓库',
-  to_user: '转个人',
-  scope_repo: '仓库技能',
-  scope_user: '个人技能',
-}
-function td(key) {
-  return D[key]
-}
+
 
 // ── Agent meta / 渐变（与老 _AGENT_META / _FEAT_GRADIENT 一致）──
 const AGENT_META = {
@@ -1333,9 +1324,9 @@ function tagClass(s) {
 }
 function scopeName(scope) {
   const map = {
-    official: tt('scope_official') === 'scope_official' ? '技能市场' : tt('scope_official'),
-    repo: td('scope_repo'),
-    user: td('scope_user'),
+    official: tt('scope_official'),
+    repo: tt('scope_repo'),
+    user: tt('scope_user'),
   }
   return map[scope] || scope
 }
@@ -1532,7 +1523,7 @@ const l2Options = computed(function () {
   return (hit && hit.children) || []
 })
 const l1Opts = computed(function () {
-  var opts = [{ value: '0', label: '未分类' }]
+  var opts = [{ value: '0', label: tt2('upload.uncategorized') }]
   catTree.value.forEach(function (c) {
     opts.push({ value: String(c.id), label: (c.icon || '') + ' ' + c.name })
   })
@@ -2312,7 +2303,7 @@ function submitComment() {
     })
     .catch(function (e) {
       commentBusy.value = false
-      G.app.showToast((e && e.message) || '评论发表失败')
+      G.app.showToast((e && e.message) || tt('toast.comment_failed'))
     })
 }
 function resetDetailPanels() {
@@ -2674,7 +2665,7 @@ function doUpload() {
   var displayName = validateDisplayName(uploadForm.displayName)
   if (!displayName) return
   if (!uploadForm.agentType) {
-    G.app.showToast('请选择 Agent 类型')
+    G.app.showToast(tt('toast.select_agent_type'))
     return
   }
   var fd = new FormData()
@@ -2707,7 +2698,7 @@ function doUpload() {
       uploadFailed.value = true
       uploadPct.value = 0
       var list = (e && e.errors && Array.isArray(e.errors)) ? e.errors.slice() : []
-      var msg = (e && e.message) || '上传失败'
+      var msg = (e && e.message) || tt('toast.upload_failed_plain')
       if (!list.length) list = [msg]
       // 后端错误行可能自带「；支持的文件格式：…」——格式清单由界面统一给，这里截掉避免重复
       uploadErrors.value = list.map(function (line) {
@@ -2994,7 +2985,7 @@ const metaCtx = reactive({
 })
 // 抽屉头部的归属上下文：scope · 仓库 · 元信息编辑不覆盖 SKILL.md 正文
 const editMetaSubtitle = computed(function () {
-  var scopeLabel = metaCtx.scope === 'repo' ? td('scope_repo') : td('scope_user')
+  var scopeLabel = metaCtx.scope === 'repo' ? tt('scope_repo') : tt('scope_user')
   var repoPart = metaCtx.scope === 'repo' && currentRepo.value ? ' · ' + currentRepo.value : ''
   return scopeLabel + repoPart
 })
@@ -3002,7 +2993,7 @@ const metaL2Opts = computed(function () {
   var hit = catTree.value.filter(function (c) {
     return String(c.id) === String(metaCtx.catL1)
   })[0]
-  var opts = [{ value: '0', label: '未分类' }]
+  var opts = [{ value: '0', label: tt2('upload.uncategorized') }]
   ;((hit && hit.children) || []).forEach(function (c) {
     opts.push({ value: String(c.id), label: (c.icon || '') + ' ' + c.name })
   })
@@ -3153,7 +3144,7 @@ function doEditMeta() {
       })
       .catch(function (e) {
         metaCtx.busy = false
-        G.app.showToast((e && e.message) || '保存失败')
+        G.app.showToast((e && e.message) || G.I18N.t('common.save_failed'))
       })
     return
   }
@@ -3198,7 +3189,7 @@ function doEditMeta() {
     })
     .catch(function (e) {
       metaCtx.busy = false
-      G.app.showToast((e && e.message) || '保存失败')
+      G.app.showToast((e && e.message) || G.I18N.t('common.save_failed'))
     })
 }
 
@@ -3249,12 +3240,12 @@ function confirmDelete() {
   G.API.del('/skills/by-id/' + encodeURIComponent(deleteCtx.skill.id))
     .then(function (r) {
       deleteCtx.open = false
-      G.app.showToast(r.message || '已删除')
+      G.app.showToast(r.message || tt('toast.deleted'))
       loadAll()
     })
     .catch(function (e) {
       deleteCtx.busy = false
-      G.app.showToast('删除失败' + (e && e.message ? '：' + e.message : ''))
+      G.app.showToast(tt2('toast.delete_failed').replace('{{msg}}', (e && e.message) || ''))
     })
 }
 
@@ -3329,7 +3320,7 @@ function downloadZip(id) {
     })
     .catch(function (e) {
       if (e && e.name === 'AbortError' && e.silent) return
-      G.app.showToast('下载失败')
+      G.app.showToast(tt('toast.download_failed'))
     })
 }
 

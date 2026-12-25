@@ -91,6 +91,19 @@ def _write_in_place(target: str, data: bytes) -> None:
         f.truncate()
 
 
+def _write_denied_by_target_mode(target: str, owner: tuple[int, int]) -> bool:
+    """Whether the effective user cannot write an existing target in place.
+
+    Replacing the directory entry only needs a writable directory, so a
+    read-only file owned by the writer would be swapped without the
+    ``PermissionError`` that an in-place open raises. Root keeps its kernel
+    write permission, which ``access`` reports.
+    """
+    if not hasattr(os, "geteuid") or os.geteuid() != owner[0]:
+        return False
+    return not os.access(target, os.W_OK, effective_ids=True)
+
+
 def _atomic_write_bytes(path: str, data: bytes) -> None:
     """Write ``data`` to the file ``path`` names, keeping that file's identity.
 
@@ -120,6 +133,14 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
         # The inode is shared, so it must be edited rather than replaced; a
         # crash mid-write leaves the file partially updated and there is no
         # way to swap in new bytes without detaching the other names.
+        _write_in_place(target, data)
+        return
+    if mode is not None and _write_denied_by_target_mode(target, owner):
+        _log.warning(
+            "%s: effective user cannot write target (mode=%o); "
+            "falling back to in-place write",
+            target, mode,
+        )
         _write_in_place(target, data)
         return
     try:

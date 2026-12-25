@@ -72,13 +72,13 @@
 .project-new-btn:active{transform:scale(.97)}
 .project-section + .project-section{margin-top:40px}
 
-.project-list{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.project-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .project-card{display:flex;align-items:center;gap:12px;width:100%;height:80px;padding:0 16px;border-radius:10px;border:1px solid var(--hairline);background:var(--c);cursor:pointer;transition:all .2s}
 .project-card:hover{background:var(--hover-card);border-color:var(--b)}
 .project-card-ic{width:40px;height:40px;border-radius:50%;background:var(--chip-bg);display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:600;color:#666;flex-shrink:0}
 .project-card-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;overflow:hidden}
 .project-card-name{font-size:15px;font-weight:700;color:var(--t);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.project-card-meta{font-size:13px;color:var(--t3);white-space:nowrap}
+.project-card-meta{font-size:13px;color:var(--t3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* Issue #4962：项目关注（收藏）入口——关注后置顶 */
 .project-card-fav{background:none;border:0;padding:0 2px;font-size:18px;line-height:1;color:var(--t3);cursor:pointer;flex-shrink:0;transition:color .15s,transform .15s}
 .project-card-fav:hover{color:var(--c-warning);transform:scale(1.12)}
@@ -117,11 +117,11 @@
 
 /* ===== Project Templates (unified with project page) ===== */
 .tmpl-tabs{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px;margin-bottom:24px}
-.tmpl-tab{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 10px;border-radius:12px;font-size:13px;font-weight:500;cursor:pointer;border:1px solid var(--hairline);background:var(--c);color:var(--t2);transition:all .2s;white-space:nowrap}
+.tmpl-tab{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 10px;min-width:0;max-width:100%;border-radius:12px;font-size:13px;font-weight:500;cursor:pointer;border:1px solid var(--hairline);background:var(--c);color:var(--t2);transition:all .2s;white-space:nowrap}
 .tmpl-tab:hover{border-color:#d1d5db;color:var(--a)}
-.tmpl-tab-ic{font-size:16px;display:inline-flex;align-items:center;justify-content:center}
-.tmpl-tab-name{font-weight:600}
-.tmpl-tab-cnt{font-size:10px;background:var(--bg);color:var(--t3);padding:2px 7px;border-radius:8px;font-weight:600;line-height:1.4}
+.tmpl-tab-ic{font-size:16px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+.tmpl-tab-name{font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.tmpl-tab-cnt{font-size:10px;background:var(--bg);color:var(--t3);padding:2px 7px;border-radius:8px;font-weight:600;line-height:1.4;flex-shrink:0}
 .tmpl-tab-act{background:var(--a);color:#fff;border-color:transparent;font-weight:600}
 .tmpl-tab-act:hover{color:#fff;border-color:transparent}
 .tmpl-tab-act .tmpl-tab-cnt{background:rgba(255,255,255,.2);color:#fff}

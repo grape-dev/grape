@@ -731,12 +731,10 @@ jobs:
         # 202611260008/202611260009 无关。为不让新门禁长期红着合入，这里暂时只
         # deselect 该三条唯一性断言（其余断言仍全量执行）；基线把上述历史撞号改号后
         # 请删掉下面三个 --deselect，恢复 R1 全量覆盖。
+        # Issue #7929：撞号清零，唯一性三条断言恢复全量执行（不再 deselect）。
         run: |
           python -m pytest -q tests/api/test_migration_track_guard.py \
-                            tests/arch/test_migration_version_integrity.py \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique_at_runtime \
-                            --deselect tests/arch/test_migration_version_integrity.py::test_migration_versions_unique_and_well_formed
+                            tests/arch/test_migration_version_integrity.py
       - name: Bounded db_lock wait / hold watchdog / external-io gate regression (issue #4295)
         # PR #2205 第 2 轮复审 Required：本单 46 例新增回归此前只在本地跑过——`make lint`
         # 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，于是「等锁封顶 →
@@ -746,6 +744,13 @@ jobs:
         run: |
           python -m pytest -q tests/kernel/test_issue_4295_*.py \
                             tests/api/test_issue_4295_*.py
+      - name: "Distributed locks table migration and startup self-check regression (issue #6380)"
+        # QA 复审 F1（REQ-D15）：本单新增回归套件此前只在本地跑过——本 job 逐文件
+        # 列举 pytest step、无目录级兜底，合入后「迁移幂等补建 distributed_locks 表 +
+        # post_check 盖章」「启动自检缺表 ERROR 并回传缺失表名」两条断言被改坏都不会
+        # 变红。缺表时分支守卫 fail-closed 由 tests/runtime/test_issue_7595_*.py 守护。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6380_branch_guard_lock_table.py
       - name: "Profile idempotent save / avatar keep regression (issue #4342)"
         # PR #2209 复审 Required：本单 8 例新增回归此前只在本地跑过，未接入任何 CI
         # 白名单——`make lint` 只跑 AST 门禁、不跑用例，于是「同值 UPDATE rowcount==0
@@ -998,10 +1003,7 @@ jobs:
                             tests/api/test_issue4374_node_disk_columns_migration.py \
                             tests/runtime/test_issue_4366_agent_logs_append.py \
                             tests/runtime/test_issue_4446_release_guard_cross_issue.py \
-                            tests/runtime/test_issue_3819_tool_finish_attribution.py \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique_at_runtime \
-                            --deselect tests/arch/test_migration_version_integrity.py::test_migration_versions_unique_and_well_formed
+                            tests/runtime/test_issue_3819_tool_finish_attribution.py
 
       - name: Cross-line merge result health regression (issue #4459)
         # PR #2332 QA 复审 Required：合并结果里 #4356 issue.stage 回填与 #4326 契约完整性
@@ -1345,16 +1347,19 @@ jobs:
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_auth_401_still_fails \
             --deselect tests/runtime/test_transient_retry.py::test_fail_task_401_append_keeps_current_failure
 
-      - name: "Issue #7181 file service byte semantics / fs capability regression"
+      - name: "Issue #7181/#7642 file service byte semantics / fs capability regression"
         # PR #4054 复审 REQ-D15：本单新增套件与被改写的 test_hwcloud_acp 此前只在本地跑过
         # ——本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中：字节三态、仅
         # 追加换行生效、新建文件权限（0666 & ~umask）、经符号链接写入落在目标上、硬链接
         # 不断链、以及「声明了 fs 能力必须有 handler」被改坏都不会变红。与 PR 描述「测试」
         # 段同一命令，PR 上可直接复算用例数。
+        # Issue #7642 同属主 0444 目标在可写目录下回退就地写、inode 与内容不变、root 仍可写，
+        # 否则原子替换会再次绕过只读位；同一逐文件列举 step，未登记即 CI 零命中。
         # deselect：test_resolve_accepts_old_and_new_names 在目标基线 tip 4888d78260 即失败
         # （aishell-worker 双名解析，instances 侧基线缺陷），与本单改动无交集；基线修复后删掉。
         run: |
           python -m pytest -q tests/runtime/test_issue_7181_file_byte_semantics.py \
+                            tests/runtime/test_issue_7642_file_bytes_readonly_atomic.py \
                             tests/runtime/test_hwcloud_acp.py \
                             --deselect tests/runtime/test_hwcloud_acp.py::TestAIShellDisplayRename::test_resolve_accepts_old_and_new_names
 
@@ -1372,6 +1377,17 @@ jobs:
         # 可写探针失败仍静默放行，都会被改回且不变红。Windows 侧另有 windows-smoke 入口。
         run: |
           python -m pytest -q tests/runtime/test_issue_7691_windows_tmpdir.py
+
+      - name: "Admin global workers compatibility regression (issue #7887)"
+        # 本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中：存量 Provider
+        # 回填绑定（202612250001）、审计动作码改为真实 event_type、claim_gate 五处
+        # fail-closed、pull worker 自升级信任链（含非法 URL/端口不得抛异常）都会静默回归。
+        # 前端 401/403 与 scan 软入队用例依赖 node_modules，登记在 frontend-browser-baseline。
+        run: |
+          python -m pytest -q tests/mgmt/test_provider_workers_backfill_7887.py \
+                            tests/mgmt/test_admin_audit_actions_7887.py \
+                            tests/runtime/test_claim_gate_7887_fail_closed.py \
+                            tests/runtime/test_pull_worker_trust.py
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest
@@ -1398,6 +1414,12 @@ jobs:
       - name: Build (vue chunks + legacy shell translation)
         working-directory: src/api/frontend/app
         run: npm run build
+      - name: "Admin global workers auth/scan frontend regression (issue #7887)"
+        # 依赖 npm ci 安装的 vue/node_modules：401/403 认证失效停止轮询并展示重新登录，
+        # 以及 scan 无 Worker 时软入队（不再 409 置灰按钮）的真实 composable 行为。
+        run: |
+          node tests/api/js/test_admin_global_workers_auth_7887.mjs
+          python -m pytest -q tests/api/test_admin_global_workers_auth_error_7887.py
       - name: Permissions view no-read branch behavior regression (tests/js)
         run: node tests/js/test_authz_permissions_no_access_view.js
       - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)

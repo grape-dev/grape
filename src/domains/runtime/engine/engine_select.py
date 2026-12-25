@@ -24,6 +24,7 @@ import threading
 from datetime import datetime, timezone
 
 from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
+from src.kernel.agent_roles import to_role
 from src.kernel.config import CONFIG_DIR, log
 from src.kernel.session_manager import db
 from src.kernel.repo_key import repo_key_in_params, repo_key_claim_fold
@@ -77,7 +78,8 @@ def node_matches_agent_role(node, role) -> bool:
     """Issue #955：节点是否匹配指定角色——id 优先、tag 兜底（存量兼容）。"""
     if not isinstance(node, dict) or not role:
         return False
-    return node.get("id") == role or node.get("tag") == role
+    target = to_role(role)
+    return to_role(node.get("id")) == target or to_role(node.get("tag")) == target
 
 # Issue #1208：engine: 维度值域（引擎类型名）。v2 审查整改：不再硬编码固定集合，
 # 动态查 agent_runtimes DISTINCT name（已注册引擎类型即为合法值域，扩容免改代码）；
@@ -1160,6 +1162,26 @@ def _engines_by_uids(engine_uids: list, repo: str, cfg: dict | None = None) -> l
             "broadcast_enabled": r[13] if len(r) > 13 else 1,
         })
     return members
+
+
+def resolve_engine_uids_to_ids(engine_uids: list, repo_key: str = "",
+                               healthy_only: bool = True) -> str:
+    """Issue #6903：将 engine_uid 列表解析为 runtime_id JSON 数组字符串。
+
+    归因读侧调用——与派发/认领不同，``healthy_only=False`` 时保留离线绑定
+    （归因只读不调度，离线引擎仍需标出陈旧 id）。
+
+    返回 ``"[id1,id2,...]"`` 或空串（无可解析 uid）。
+    """
+    if not engine_uids:
+        return ""
+    members = _engines_by_uids(engine_uids, repo_key)
+    if healthy_only:
+        members = [m for m in members if _health_ok(m)]
+    if not members:
+        return ""
+    import json as _json
+    return _json.dumps([m["runtime_id"] for m in members])
 
 
 def _filter_by_tags(members: list[dict], agent_type: str) -> list[dict]:

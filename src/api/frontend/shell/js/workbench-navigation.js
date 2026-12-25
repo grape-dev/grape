@@ -12,9 +12,18 @@
   const defaults = [primary, discovery].map(group => Array.from(group.children, link => link.id));
   const links = new Map(defaults.flat().map(id => [id, document.getElementById(id)]));
   const storageKey = 'grape.workbench.menu.v1';
+  // B2 待定数值：唯一来源 = 服务端注入的 window.__FEATURES__.ui（src/api/frontend_flags.py）；
+  // 未配置时为 <undecided: ...> 占位，指针离开即关闭，不写入默认延迟，
+  // 登记见 docs/10-design/grape-context/pending-values.md。
+  const UI_HOVER_CLOSE_DELAY_MS = (function () {
+    const ui = window.__FEATURES__ && window.__FEATURES__.ui;
+    const v = ui ? ui.hover_close_delay_ms : null;
+    return typeof v === 'number' && isFinite(v) ? v : null;
+  })();
   let dialog;
   let menuOverlay;
   let discoveryPinned = false;
+  let discoveryCloseTimer = null;
 
   function menuText(key) {
     const full = 'app.workbench_menu.' + key;
@@ -29,7 +38,14 @@
     return element;
   }
 
+  function cancelDiscoveryClose() {
+    if (discoveryCloseTimer === null) return;
+    clearTimeout(discoveryCloseTimer);
+    discoveryCloseTimer = null;
+  }
+
   function setDiscovery(open) {
+    cancelDiscoveryClose();
     panel.hidden = !open;
     trigger.setAttribute('aria-expanded', String(open));
     if (!open) discoveryPinned = false;
@@ -205,10 +221,24 @@
     discoveryPinned = open;
   });
   discover.addEventListener('pointerenter', event => {
+    cancelDiscoveryClose();
     if (event.pointerType === 'mouse' && window.matchMedia('(min-width: 769px)').matches) setDiscovery(true);
   });
   discover.addEventListener('pointerleave', () => {
-    if (!discoveryPinned && !discover.contains(document.activeElement)) setDiscovery(false);
+    if (discoveryPinned || discover.contains(document.activeElement)) return;
+    cancelDiscoveryClose();
+    if (UI_HOVER_CLOSE_DELAY_MS === null) {
+      if (!discoveryPinned && !discover.matches(':hover') && !discover.contains(document.activeElement)) {
+        setDiscovery(false);
+      }
+      return;
+    }
+    discoveryCloseTimer = setTimeout(() => {
+      discoveryCloseTimer = null;
+      if (!discoveryPinned && !discover.matches(':hover') && !discover.contains(document.activeElement)) {
+        setDiscovery(false);
+      }
+    }, UI_HOVER_CLOSE_DELAY_MS);
   });
   document.addEventListener('click', event => {
     if (!discover.contains(event.target) || event.target.closest('.wb-discover-panel a')) setDiscovery(false);

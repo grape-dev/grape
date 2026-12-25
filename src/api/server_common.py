@@ -697,6 +697,21 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
                 checks["tables"] = "error: agent_tasks missing"
                 status = "not_ready"
                 http_status = 503
+        # Issue #6380：runtime 域分布式锁表缺失 → 分支守卫租约 fail-closed。readiness
+        # 暴露该漂移并降级（不 503），便于 SRE 在 push 前发现；探测不可用按未知处理。
+        try:
+            from src.domains.runtime.schema_probe import distributed_locks_present
+            _dl = await _asyncio.to_thread(distributed_locks_present)
+            if _dl is None:
+                checks["distributed_locks"] = "unknown"
+            elif _dl:
+                checks["distributed_locks"] = "ok"
+            else:
+                checks["distributed_locks"] = "missing: distributed_locks"
+                if status == "ok":
+                    status = "degraded"
+        except Exception as _dle:  # noqa: BLE001
+            checks["distributed_locks"] = f"unknown: {_dle}"
         import os as _os_mod2
         _json_path = _os_mod2.path.join(
             _os_mod2.path.dirname(_os_mod2.path.dirname(_os_mod2.path.dirname(_os_mod2.path.abspath(__file__)))),

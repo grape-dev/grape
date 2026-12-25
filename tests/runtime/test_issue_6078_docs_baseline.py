@@ -154,7 +154,9 @@ class TestMixedAndCodeReposUnchanged:
         assert r == {"ok": True, "degraded": True, "reason": "codegraph index missing"}
         meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
         assert meta["degraded"] is True
-        assert meta["baseline_kind"] == "code"
+        # 无索引占位 → baseline_kind=placeholder（degraded 与内容语义一致，Issue #7014）
+        assert meta["baseline_kind"] == "placeholder"
+        assert meta["degraded_reasons"] == ["no_codegraph_index"]
 
 
 class TestMarkdownIndexer:

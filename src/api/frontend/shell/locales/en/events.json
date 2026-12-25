@@ -160,6 +160,7 @@
   "fail_type": "Error type",
   "fail_engine": "Runtime",
   "fail_legacy_hint": "This is a legacy event without structured failure attribution; check the processing record and logs below.",
+  "fail_detail_load_failed": "Failed to load failure details, so the failure reason cannot be parsed; check the processing record and logs below.",
   "fail_actions": "Suggested actions",
   "btn_contact_human": "One-click feedback",
   "back_to_requirement": "Back to Requirement",
@@ -169,5 +170,16 @@
   "pipeline_entry": "→ Pipeline",
   "non_pipeline_event": "Non-pipeline event",
   "cross_repo_unresolved": "Cannot resolve the event's repository; navigation aborted",
-  "stage_progress_title": "Stage progress"
+  "stage_progress_title": "Stage progress",
+  "a2a_redo_title": "A2A redispatch",
+  "a2a_redo_desc": "This task is complete but was not handed off to a downstream Agent. Choose a target Agent to resend one A2A handoff (the original task result is unaffected):",
+  "a2a_not_in_loop": "Not in loop",
+  "a2a_already_ran_warn": "⚠ Already ran; redispatch will rerun it",
+  "a2a_selected_count": "Selected",
+  "a2a_redo_submit": "Redo",
+  "engine_health_lost": " · offline",
+  "engine_health_score": "Health score ",
+  "engine_health_failures": "Consecutive failures ",
+  "chars_suffix": "chars)",
+  "clear_failed": "Failed to clear"
 }

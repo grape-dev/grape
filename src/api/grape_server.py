@@ -392,6 +392,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning(f"Security key rotation scheduler start failed: {e}")
 
+    # PR 订阅汇总后台维护线程：只做有界分批回填/刷脏，不在用户请求里拿写锁
+    try:
+        from src.domains.runtime.pr_subscription_summary import start_pr_summary_maintenance
+        start_pr_summary_maintenance()
+    except Exception as e:
+        log.warning(f"PR summary maintenance start failed: {e}")
+
     # Issue #5374：对齐/对账调度由 server_tasks.start_mgmt_tasks 统一启动（A8/CS7-08），
     # 这里不再重复 start（非幂等，双份循环争抢同一分布式锁）。
 
@@ -595,6 +602,11 @@ async def lifespan(app: FastAPI):
         stop_rotation_scheduler()
     except Exception as _sr:
         log.warning(f"Security key rotation scheduler stop failed: {_sr}")
+    try:
+        from src.domains.runtime.pr_subscription_summary import stop_pr_summary_maintenance
+        stop_pr_summary_maintenance()
+    except Exception as _pr_maint:
+        log.warning(f"PR summary maintenance stop failed: {_pr_maint}")
     # GSB 注销 + 定时任务收口（原先被误放在第一次 yield 之后，现归还 shutdown 段）
     if _gsb is not None:
         await _shield(_gsb.shutdown(), what="gsb")

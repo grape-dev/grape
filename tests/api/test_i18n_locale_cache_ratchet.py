@@ -71,6 +71,14 @@ LOCALE_FINGERPRINT = 'f46f64899cb36fd1'
 # （index 273→274 / admin -9→-10 / register,forgot 226→227），重算指纹。
 # 2026-12-24：管理台 system_llm/global_workers 面板残留硬编码文案迁入语言包，四页再抬一档
 # （index 274→275 / admin -10→-11 / register,forgot 227→228），重算指纹。
+# 2026-12-24：英文项目卡片无托管权限文案缩短，四页再抬一档
+# （index 280→281 / admin -6→-7 / register,forgot 233→234），重算指纹。
+# 2026-12-24：英文模板分类改为简洁筛选名并补「云原生开发 / IaC 开发」词条，
+# 四页再抬一档（index 281→282 / admin -7→-8 / register,forgot 234→235），重算指纹。
+# 2026-12-24（rebase dev-cdd-protal 到 dev 并集）：语言包内容与父提交合并后变化，四页 cacheVer 再抬一档
+# （index 282→283 / admin 20261224-8→-9 / register,forgot 235→236），指纹不变。
+# 2026-12-25：管理台 401/403 语义分离，admin.json 修正 auth_expired_hint 文案，四页再抬一档
+# （index 285→286 / admin 20261224-11→-12 / register,forgot 238→239），重算指纹。
 CACHE_VER = {
     'index.html': ('283', '53'),
     'admin.html': ('20261224-9', '20261114-23'),

@@ -16,7 +16,46 @@ from src.kernel.owner_db import db_pair
 db, db_lock = db_pair("mgmt")
 
 
-# 事件类型
+# 兼容改造：管理台写操作按真实动作落 event_type，不再统一塞 admin_config_saved；
+# detail 保留旧字段/动作名。此集合是唯一来源，EVENT_TYPES 注册与查询层
+# admin_config_saved 历史别名映射都从它派生（避免三处硬编码漂移）。
+ADMIN_ACTION_EVENT_TYPES = frozenset({
+    "admin_config_updated",
+    "admin_job_redriven",
+    "admin_job_redrive_failed",
+    "admin_template_published",
+    "admin_template_publish_failed",
+    "admin_template_disabled",
+    "admin_template_deleted",
+    "admin_template_cleanup_missing",
+    "admin_templates_scanned",
+    "admin_scan_job_enqueued",
+    "admin_scan_job_wait_failed",
+    "admin_probe_job_enqueued",
+    "admin_worker_renamed",
+    "admin_worker_disabled",
+    "admin_worker_enabled",
+    "admin_worker_device_reset",
+    "admin_worker_reissue_failed",
+    "admin_worker_disable_failed",
+    "admin_worker_enable_failed",
+    "admin_worker_revoke_credential_delete_failed",
+    "admin_worker_revoke_relay_reclaim_failed",
+    "admin_provider_created",
+    "admin_provider_updated",
+    "admin_provider_deleted",
+    "admin_provider_disabled_on_revoke",
+    "admin_provider_observe_enqueued",
+    "admin_sandbox_kill_enqueued",
+    "admin_sandbox_kill_failed",
+    "admin_system_llm_created",
+    "admin_system_llm_updated",
+    "admin_system_llm_enabled",
+    "admin_system_llm_disabled",
+    "admin_system_llm_deleted",
+})
+ADMIN_CONFIG_LEGACY_EVENT_TYPES = frozenset({"admin_config_saved"}) | ADMIN_ACTION_EVENT_TYPES
+
 EVENT_TYPES = frozenset({
     "authz_grant",
     "authz_revoke",
@@ -64,7 +103,7 @@ EVENT_TYPES = frozenset({
     "admin_allow_signup_toggled",     # admin 切换开放注册开关
     "admin_password_changed",        # admin 修改自己的密码
     "webhook_secret_rotation_auto",  # 自动定时轮换周期留痕（provider/cursor/scanned/rotated/breaker/remaining）
-    "admin_config_saved",            # admin 保存平台凭据配置
+    "admin_config_saved",            # 历史沿用：admin 保存平台凭据配置（保留旧查询兼容）
     "admin_provider_visibility_read_failed",  # Provider 归属读失败但按 fail-open 放行（detail 含 provider_id/异常类型，不落凭据）
     "admin_provider_bound_worker_read_failed",  # Provider→Worker 绑定读失败但按 fail-open 放行清理（detail 只记 provider_id/异常类型）
     "background_task_failed",        # 统一后台任务包装捕获到未处理异常（detail 只记 task/job/provider 与脱敏异常摘要，不新建表）
@@ -135,6 +174,9 @@ EVENT_TYPES = frozenset({
     "webhook.rebuild",              # 托管/修复路径删旧重建 hook 或重建失败（Issue #5374 C3：detail 记 repo_key/provider/hook_id/action/reason，不落密钥值）
     "webhook.stale_clear",          # 路径 A 残留验签密钥清理（同 detail 形状，action=secret_cleared/secret_clear_failed）
     "im_installation_change",       # IM 渠道安装变更（凭证保存/解绑/引擎启停/卡片配置；detail 只记动作与标识，不含 secret）
+    "notify_pref_update",           # 用户级通知偏好全局变更（bot 私聊 /notify 写操作；detail 只记字段名，不含内容）
+    "notify_pref_repo_update",      # 用户级通知偏好仓库覆盖变更（bot 私聊 /notify repo 写操作）
+    "notify_pref_repo_delete",      # 用户级通知偏好仓库覆盖删除（bot 私聊 /notify repo clear）
     "org_repo_bind",                # 组织关联托管仓库
     "org_repo_bind_reclaim",        # 组织升级回收归属残留（清归属/失效 hook；detail 含前归属方）
     "knowledge_entry_create",        # 任务会话登记知识条目（Issue #5974 C3：tk_ 凭据新增非查询写通道必须可审计）
@@ -247,7 +289,7 @@ EVENT_TYPES = frozenset({
     "repos_scene_recommend_config_set",  # 智能推荐配置写入（Issue #7659：PUT scene-recommend-config；detail 含 repo_key/fallback_scene/use_fallback_as_default）
     "authz_vcs_role_refresh",
     "chat_task_cancelled",             # 停止本人会话当前一轮生成（Issue #7346 C3 / MR !4448：POST /api/chat/tasks/{task_id}/cancel 写接口留痕；detail 只放 task_id/conv_id/terminated，不落消息内容）
-})
+}) | ADMIN_ACTION_EVENT_TYPES
 
 
 def _now_str() -> str:

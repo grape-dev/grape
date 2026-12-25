@@ -4,7 +4,8 @@
 1. 关联 PR 的 base.sha 命中：卡片带 target_base_sha / ref / 来源 PR 号；
 2. 分支 tip / 既有快照命中：不写来源 PR 号（其 sha 可能不同于 PR base.sha）；
 3. 失败三态：无关联 PR → no_associated_pr；PR 缺 base → pr_base_missing；
-   VCS 异常 → vcs_error（含分支 tip 不可得时同 Issue open PR 预检失败）；
+   VCS 异常 → vcs_error（含分支 tip 不可得时同 Issue open PR 预检失败）；卡片未
+   声明目标分支 → target_branch_unresolved 原样保留（Issue #7290 闸门放行）；
 4. 快照复用与失配重派仍走既有语义（不因原因码改造回落实时 tip）；
 5. 只读解析出口与事件回显同步来源 PR 号。
 """
@@ -101,8 +102,9 @@ def test_no_associated_pr_reason():
     from src.domains.runtime.engine.a2a_sha_authority import resolve_target_base_sha
 
     out = resolve_target_base_sha(
-        RK, issue_number="7191",
+        RK, issue_number="7191", target_branch=BRANCH,
         open_pr_resolver=lambda repo_key, issue_number: {},
+        branch_resolver=_tip(sha="", ref="", error="target_branch_not_found"),
         default_branch_resolver=lambda repo_key: "main")
     assert out["target_base_sha"] == ""
     assert out["target_base_sha_unresolved"] is True

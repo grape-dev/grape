@@ -177,6 +177,7 @@ from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metri
 # 落库失败与待写队列超界丢弃经计数暴露，DB 不可写时可巡检。
 from src.kernel.im_seen_metrics import install as _install_im_seen_metrics
 from src.kernel.im_dedup_metrics import install as _install_im_dedup_metrics
+from src.kernel.im_notify_pref_metrics import install as _install_im_notify_pref_metrics
 # Issue #6090：codearts per-task 数据目录覆盖计数（grape_codearts_data_dir_overridden_total）。
 # #5370 的计数此前由 codearts 业务模块顶层自建并直接向本域取 registry——worker 包不带
 # prometheus_client 时每次启动刷一条 "counter unavailable" WARNING。收集器下沉 kernel
@@ -204,6 +205,7 @@ _install_runs_dedupe_metrics(registry)
 # Issue #7100 R3：IM 去重批量落库结果。
 _install_im_seen_metrics(registry)
 _install_im_dedup_metrics(registry)
+_install_im_notify_pref_metrics(registry)
 # Issue #3848：启动期降级（component/reason 两维度）——把「本来只能 grep 日志」的
 # 启动降级变成可巡检指标；未安装前 record 是 no-op。
 _install_startup_metrics(registry)
@@ -239,6 +241,11 @@ _install_policy_metrics(registry)
 from src.kernel.a2a_round_metrics import install as _install_a2a_round_metrics
 
 _install_a2a_round_metrics(registry)
+# Issue #7965：to_role 别名命中计数（grape_agent_roles_alias_hits_total{alias,role}）。
+# 收集器定义在 kernel（kernel 不依赖 domains），这里注册进本模块 registry。
+from src.kernel.agent_role_metrics import install as _install_agent_role_metrics
+
+_install_agent_role_metrics(registry)
 # Issue #6445：provider 空响应观测指标（grape_provider_empty_response_total{engine,outcome}）。
 # 此前只有进程内计数器 + ERROR 日志，/metrics 上看不到该失败类别；收集器定义在 kernel，
 # 这里注册进本模块 registry，/metrics 才能带出。

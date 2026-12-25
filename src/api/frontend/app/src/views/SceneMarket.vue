@@ -663,9 +663,9 @@ const showPlugins = pluginsEnabled()
 
 // ── I18N helpers（老壳 skills.* 命名空间为主）──
 // 陷阱：t(key) 找不到返回 key 本身（truthy），|| 兜底不生效——必须与完整 key 比对
-function tt(key) {
+function tt(key, vars) {
   const full = 'skills.' + key
-  const v = G.I18N.t(full)
+  const v = G.I18N.t(full, vars)
   return v && v !== full ? v : keyDefaults[key] || key
 }
 const keyDefaults = {
@@ -747,6 +747,18 @@ const D = {
   value_ph: 'value',
 }
 function td(key) {
+  const full = {
+    deleted: 'skills.toast.deleted',
+    label_skill: 'dashboard.label_skill',
+    label_engine: 'dashboard.label_engine',
+    broadcast: 'dashboard.broadcast',
+    hw_hint: 'skills.scene_hw_hint',
+    hw_goto_settings: 'skills.hw_creds_go_settings',
+  }[key]
+  if (full) {
+    const v = G.I18N.t(full)
+    if (v && v !== full) return v
+  }
   return D[key]
 }
 // toast 类文案（skills.toast.*）——同样规避 I18N 返回 key 本身的陷阱
@@ -1456,7 +1468,7 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
       applyCtx.sceneName = picked
     } else {
       // 阶梯用尽（QA I-3）：保持原名并亮出冲突文案，交给用户手改，不得把输入框清空
-      applyCtx.sceneNameError = tt('apply_scene_name_conflict')
+      applyCtx.sceneNameError = tt('apply_scene_name_conflict_inline')
     }
   })
   // 加载分支列表
@@ -1550,7 +1562,7 @@ function createBranch() {
       applyCtx.showNewBranch = false
     })
     .catch(function (e) {
-      G.app.showToast((e && e.detail && e.detail.message) || (e && e.message) || '创建失败')
+      G.app.showToast((e && e.detail && e.detail.message) || (e && e.message) || G.I18N.t('common.create_failed'))
     })
 }
 function confirmApply() {
@@ -1565,7 +1577,7 @@ function confirmApply() {
     if (!f.preset && G._cfNameError) {
       var err = G._cfNameError(f.name)
       if (err) {
-        G.app.showToast(err + '（第 ' + (i + 1) + ' 行）')
+        G.app.showToast(tt('scene_line_error', { msg: err, line: i + 1 }))
         return
       }
     }
@@ -1677,7 +1689,7 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
         .catch(function (e) {
           console.warn('Advanced options save failed:', e)
           consumeApplyGuide(r, function () {
-            navAfter('（高级选项保存失败）')
+            navAfter(tt('scene_adv_save_failed'))
           })
         })
     })
@@ -1698,7 +1710,7 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
             applyCtx.autoRenamed = true
             confirmApply()
           } else {
-            applyCtx.sceneNameError = msg || tt('apply_scene_name_conflict')
+            applyCtx.sceneNameError = msg || tt('apply_scene_name_conflict_inline')
           }
         })
         return

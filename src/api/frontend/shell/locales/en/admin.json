@@ -1369,6 +1369,13 @@
     "disable_failed_prefix": "Disable failed: {err}",
     "reset_failed_prefix": "Reset failed: {err}",
     "revoke_failed_prefix": "Revoke failed: {err}",
-    "enable_failed_prefix": "Enable failed: {err}"
+    "enable_failed_prefix": "Enable failed: {err}",
+    "auth_expired_title": "Admin session is no longer valid",
+    "auth_expired_hint": "Refresh/polling was rejected (401); stale data is no longer shown. Please sign in again.",
+    "relogin": "Sign in again",
+    "overview_loading": "Loading global workers…",
+    "overview_error_title": "Failed to load data",
+    "scan_queued_for_worker": "Queued; waiting for an available worker to claim it.",
+    "scan_queue_tip": "Queues even without an online worker; runs when a worker comes online."
   }
 }

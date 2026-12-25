@@ -884,7 +884,7 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
                             preset_gitdir_relocation_error: str = "",
                             pr_head_ref: str = "", pr_head_sha: str = "",
                             pr_head_available=None, pr_head_head_check: str = "",
-                            pr_head_hint: str = "",
+                            pr_head_hint: str = "", branch: str = "",
                             workspace_identity: dict | None = None,
                             baseline_source: str = "",
                             pr_number: str = "") -> None:
@@ -919,6 +919,11 @@ def _write_workspace_marker(issue_dir: str, issue_num, agent_type: str,
             "task_id": task_id or marker.get("task_id", ""),
             "created_at": marker.get("created_at") or datetime.now(timezone.utc).isoformat(),
         })
+        # Issue #7475：落本次实际检出分支名，供推送闸位与排障对账本地分支 vs PR head.ref。
+        if branch:
+            marker["branch"] = branch
+        else:
+            marker.pop("branch", None)
         # 归属标记带 PR 维度（与目录键 pr-<n> 同口径）：巡检归属核对按
         # issue+agent+pr 三元判归属；老标记缺该字段时巡检侧保守保留不误删。
         if pr_number or "pr_number" not in marker:
@@ -2738,14 +2743,21 @@ def _pr_dir_key(pr_number) -> str:
     return pr_dir_key(pr_number)
 
 
-def _issue_branch(issue_num, pr_number="") -> str:
-    """Issue/PR 维度开发分支：同 Issue 多 PR 派生 `feat/issue-<n>-pr-<p>`（Issue #3375）。
+def _issue_branch(issue_num, pr_number="", pr_head_ref="") -> str:
+    """Issue/PR 维度开发分支名（唯一来源，建树/复用/对齐/推送提示共用）。
 
-    无 PR 时保持 `feat/issue-<n>`（既有行为不变）；有 PR 时按 PR 派生，
-    避免同 Issue 第二个 worktree add 复用同一分支导致「分支已被 checkout」冲突。
+    PR 维度优先取 PR ``head.ref``，使本地分支与远端 PR head 同名，推送、分支守卫
+    lease、PR 关联共用同一判重口径。取不到 ``head.ref`` 时回退 `feat/issue-<n>-pr-<p>`
+    （Issue #3375 为同 Issue 多 PR 避免 checkout 冲突引入）；无 PR 时保持 `feat/issue-<n>`。
+    同 Issue 多 PR 的并存隔离由 worktree 目录（issues/<n>/pr-<p>/）承担，不再依赖分支后缀。
     """
     _pr_key = _pr_dir_key(pr_number)
-    return f"feat/issue-{issue_num}-{_pr_key}" if _pr_key else f"feat/issue-{issue_num}"
+    if not _pr_key:
+        return f"feat/issue-{issue_num}"
+    _ref = (pr_head_ref or "").strip()
+    if _ref:
+        return _ref
+    return f"feat/issue-{issue_num}-{_pr_key}"
 
 
 def issue_dir_for(repo_key: str, agent_type: str, issue_num, pr_number="") -> str:
@@ -4841,8 +4853,8 @@ def _inspector_delivery_probe(repo_key: str, agent_type: str, issue_num,
 
     交付口径固定为 coding 的交付分支 ``delivery_branch``（缺省
     ``qa_delivery_ref(issue_num)`` = ``feat/issue-N``），**不是** PR 维度本地工位
-    分支 ``_issue_branch(issue_num, pr_number)``（``feat/issue-N-pr-P``）——后者由
-    PR 维度隔离产生，远端通常不存在，用它探测会把每个 PR 维度 qa 工位误标未交付。
+    分支 ``_issue_branch(issue_num, pr_number, pr_head_ref)``（PR 场景即 PR head.ref）——
+    后者是本地检出分支、远端通常不存在，用它探测会把每个 PR 维度 qa 工位误标未交付。
 
     Returns:
         (delivery_branch, branch_delivered, baseline_checkout)
@@ -8560,6 +8572,9 @@ DELIVERY_REASON_READONLY_UNREFRESHABLE = "readonly_unrefreshable"
 DELIVERY_REASON_PR_QUERY_FAILED = "pr_query_failed"
 DELIVERY_REASON_NO_WORKTREE = "no_worktree"
 DELIVERY_REASON_UNREFRESHABLE = "delivery_head_unrefreshable"
+# Issue #7496：实时分支 tip 与 pulls get head.sha 受控复核后仍分叉且实际检出 head
+# 不在权威 tip 上——这是真实分叉，拦截并输出证据链，区别于快照滞后。
+DELIVERY_REASON_HEAD_DIVERGED = "delivery_head_diverged"
 
 DELIVERY_ALTERNATIVE_KIND_ENV = "GRAPE_DELIVERY_ALTERNATIVE_KIND"
 DELIVERY_HEAD_CHECK_ENV = "GRAPE_DELIVERY_HEAD_CHECK"
@@ -8962,19 +8977,77 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
               "anchor_expected_sha": injected, "anchor_actual_sha": "",
               "anchor_drift": False,
               "anchor_redispatch_count": int(anchor_attempt or 0)}
+    _head_diverged = False
     if pr_number and strict_delivery:
+        # 执行前重取 pulls head（辅助证据）与实时分支 tip（权威基准，Issue #7496）。
         _pr_head = resolve_pr_head_from_api(repo_key, pr_number, token=token)
         _live_sha = (_pr_head.get("sha") or "").strip()
         _live_ref = (_pr_head.get("ref") or "").strip()
         api_reason = _pr_head.get("reason") or ""
         pr_query_failed = str(api_reason).startswith(DELIVERY_REASON_PR_QUERY_FAILED)
-        _eval = _ra.evaluate_anchor(injected, _live_sha, api_reason)
+        _authority_sha = _live_sha
+        _reconcile = {}
+        if _live_sha and not pr_query_failed:
+            def _read_live_tip():
+                try:
+                    from src.api.git_repo_api import resolve_live_pr_head_tip
+                    return resolve_live_pr_head_tip(
+                        repo_key, pr_number, token=token) or {}
+                except Exception as _te:  # noqa: BLE001 - tip 取数失败显式留痕
+                    log.warning(
+                        f"repogit delivery branch tip unresolved issue={issue_num} "
+                        f"pr=#{pr_number}: {_te}")
+                    return {}
+
+            def _recheck_sources():
+                _tip2 = _read_live_tip()
+                try:
+                    _pulls2 = resolve_pr_head_from_api(
+                        repo_key, pr_number, token=token, attempts=1) or {}
+                except Exception as _pe:  # noqa: BLE001 - 复核失败保留原辅助证据
+                    log.warning(
+                        f"repogit delivery recheck pulls head failed issue={issue_num} "
+                        f"pr=#{pr_number}: {_pe}")
+                    _pulls2 = {}
+                return {"branch_tip_sha": _tip2.get("sha") or "",
+                        "pulls_head_sha": _pulls2.get("sha") or ""}
+
+            _tip = _read_live_tip()
+            _reconcile = _ra.reconcile_head_sources(
+                str(_tip.get("sha") or ""), _live_sha,
+                current_sha=injected,
+                tip_source=str(_tip.get("source") or ""),
+                recheck=_recheck_sources)
+            anchor["head_reconcile"] = _reconcile["status"]
+            anchor["head_evidence"] = _reconcile["evidence"]
+            if _reconcile["status"] == _ra.HEAD_RECONCILE_TIP_UNRESOLVED:
+                # 权威 tip 取不到：显式留痕并退回辅助证据，不把未核验锚点当作 via tip。
+                log.warning(
+                    f"repogit delivery head reconcile tip unresolved issue={issue_num} "
+                    f"pr=#{pr_number} pulls_head={_live_sha[:12] or '-'} "
+                    f"(fallback to pulls head, not cross-checked)")
+            elif _reconcile["pass"]:
+                _authority_sha = (_reconcile["authoritative_sha"] or _live_sha).strip()
+                if _reconcile["status"] == _ra.HEAD_RECONCILE_PULLS_LAG:
+                    # 实际 head 已在权威 tip 上，pulls 只是滞后快照：不能伪标 API 权威。
+                    live_verified = False
+                    sha_source = "remote_branch_tip"
+                log.info(
+                    f"repogit delivery head reconcile issue={issue_num} "
+                    f"pr=#{pr_number} status={_reconcile['status']} "
+                    f"tip={_reconcile['evidence'].get('branch_tip_sha', '')[:12] or '-'} "
+                    f"pulls={_live_sha[:12] or '-'} "
+                    f"current={injected[:12] or '-'} rechecked={_reconcile['rechecked']}")
+            else:
+                _head_diverged = True
+        _eval = _ra.evaluate_anchor(injected, _authority_sha, api_reason)
         anchor.update({"live_sha": _eval["live_sha"], "drift": _eval["drift"],
                        "anchor_actual_sha": _eval["live_sha"],
                        "anchor_drift": _eval["drift"]})
         if _live_sha:
-            expected = _live_sha
-            live_verified = True
+            expected = _live_sha if _head_diverged else _authority_sha
+            if not _head_diverged:
+                live_verified = True
             _ref = _live_ref or _ref
             if _eval["drift"]:
                 _obs = _ra.drift_observation(
@@ -8984,7 +9057,7 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
                 _ra.record_anchor_observation(event_seq, _ra.OBS_KEY_ANCHOR_DRIFT, _obs)
                 log.warning(
                     f"repogit review anchor drift issue={issue_num} pr=#{pr_number} "
-                    f"enqueued_sha={injected[:12] or '-'} live_head={_live_sha[:12] or '-'} "
+                    f"enqueued_sha={injected[:12] or '-'} live_head={_authority_sha[:12] or '-'} "
                     f"-> refresh worktree/env anchor to live head")
         elif pr_query_failed:
             log.warning(
@@ -9013,6 +9086,9 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
         return WorkspaceBaselineError(
             issue_num, issue_dir, expected, _wt_head,
             None, None, reason=reason, anchor=_a)
+
+    if _head_diverged:
+        raise _anchor_failure(DELIVERY_REASON_HEAD_DIVERGED)
 
     # Issue #6807：无工作树（云沙箱/未物化仓）不静默停在基线——按被审 head sha
     # 整树物化并把路径/诊断交给交付 env。`worktree_head_sha` 同时作为判定口，
@@ -9208,6 +9284,13 @@ def _align_inspector_delivery(issue_dir: str, base: str, issue_num, delivery_bra
     _info["anchor_actual_sha"] = sha
     _info["anchor_drift"] = bool(anchor.get("anchor_drift"))
     _info["anchor_redispatch_count"] = int(anchor_attempt or 0)
+    # Issue #7496：把 head 对账结论与证据链（两 sha/来源/时间）写回交付信息，供审计。
+    if anchor.get("head_reconcile"):
+        _info["head_reconcile"] = anchor.get("head_reconcile")
+    if anchor.get("head_evidence"):
+        _info["head_evidence"] = dict(anchor.get("head_evidence") or {})
+    # Issue #6513：把 head 的真实来源交给下游 env 同步，避免未核验锚点/分支 tip
+    # 被标注成执行时 pulls.get 权威值。
     _info["live_verified"] = live_verified
     if sha_source:
         _info["sha_source"] = sha_source
@@ -10778,6 +10861,11 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 _pr_head_mode = False
                 _pr_head_available = False
                 _pr_head_reason = _pr_head_reason or "pr_head_unreachable_after_lock"
+            # Issue #7475：PR 维度工位本地分支名直接取 PR head.ref（与远端 PR 分支同名），
+            # 不再派生 `-pr-{N}` 后缀；取不到 head.ref 时保留建树入口解析出的旧命名回退。
+            # 放在锁内复核之后，确保「head 对象仍可用」的最终结论与分支名同源。
+            if _pr_head_mode and _pr_head_ref:
+                branch = _issue_branch(issue_num, pr_number, _pr_head_ref)
             if _pr_head_available is not None and not _pr_head_mode:
                 _pr_head_unresolved_hint = (
                     f"PR #{pr_number} head 未能解析/拉取（{_pr_head_reason or 'unknown'}）；"
@@ -11088,10 +11176,26 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                     if _pdirty == 0 and _pbranch == branch:
                         _preserve_diverged_branch(base, branch, issue_num, token=token)
                         _reset_pr_head_lock_released(base, issue_dir, branch, _pr_head_sha, token=token)
+
+                        # Issue #2041/#6038：对齐 PR head 的 reset --hard 可能丢弃本地未推送
+                        # 提交，统一走带归档守卫的对齐入口（归档失败 fail-closed，不 reset）。
+                        _pr_align = _align_author_worktree_to_sha(
+                            issue_dir, _pr_head_sha, base=base, token=token,
+                            repo_key=repo_key, issue_num=issue_num,
+                            agent_type=agent_type, base_branch=base_branch,
+                            task_id=task_id)
+                        if not _pr_align.get("ok") and _pr_align.get("reason") not in (
+                                "already_aligned", "dirty_skip"):
+                            raise WorkspaceBaselineError(
+                                issue_num, issue_dir, _pr_head_sha,
+                                worktree_head_sha(issue_dir, token=token) or "",
+                                None, None,
+                                reason=f"delivery_align_{_pr_align.get('reason') or 'failed'}")
                         _cur_pr_head = worktree_head_sha(issue_dir, token=token)
                         log.warning(f"issue5241: worktree reset to pr head issue={issue_num} "
                                     f"pr=#{pr_number} path={issue_dir} "
-                                    f"head={_cur_pr_head[:12] or '-'}")
+                                    f"head={_cur_pr_head[:12] or '-'} "
+                                    f"reason={_pr_align.get('reason') or 'aligned'}")
                     else:
                         log.warning(f"issue5241: worktree head != pr head, dirty/unreadable, "
                                     f"skip reset issue={issue_num} pr=#{pr_number} "
@@ -11388,6 +11492,7 @@ preset_gitdir_relocation_failed=_preset_reloc_failed,
                                         pr_head_available=_pr_head_available,
                                         pr_head_head_check=_pr_head_head_check,
                                         pr_head_hint=_pr_head_hint,
+                                        branch=branch,
                                         workspace_identity=_ws_identity,
                                         pr_number=pr_number)
                 _exclude_marker_in_git(issue_dir, token=token)
@@ -12581,15 +12686,23 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
                 repo_key, agent_type, issue_num, task_id=task_id,
                 pr_number=pr_number, reason="task_terminal"):
             return False
+
         archive_label = _archive_workspace_label(issue_num, agent_type, task_id)
         dirty, _cur_branch, _cur_head = _worktree_state(issue_dir, token=token)
         branch = (_cur_branch or "").strip()
         if not branch or branch == "HEAD":
-            _marker_head_ref = str(
-                _read_workspace_marker(issue_dir).get("pr_head_ref") or "").strip()
-            if _marker_head_ref.startswith("refs/heads/"):
-                _marker_head_ref = _marker_head_ref[len("refs/heads/"):].strip()
-            branch = _marker_head_ref or _issue_branch(issue_num, pr_number)
+            # Issue #7475：PR 维度工位分支名取自 PR head.ref，清理时以 marker 实际落盘分支
+            # 为准（远端核对 refs/heads/<branch>），避免按旧派生名核对一个从未存在的分支。
+            _marker_branch = str(
+                _read_workspace_marker(issue_dir).get("branch") or "").strip()
+            if _marker_branch:
+                branch = _marker_branch
+            else:
+                _marker_head_ref = str(
+                    _read_workspace_marker(issue_dir).get("pr_head_ref") or "").strip()
+                if _marker_head_ref.startswith("refs/heads/"):
+                    _marker_head_ref = _marker_head_ref[len("refs/heads/"):].strip()
+                branch = _marker_head_ref or _issue_branch(issue_num, pr_number)
         if dirty > 0:
             if not _archive_workspace_patch(issue_dir, repo_key, task_id=archive_label,
                                             token=token, issue_num=issue_num,

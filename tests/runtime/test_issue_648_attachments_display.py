@@ -287,7 +287,7 @@ class TestListEndpoint:
         monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
         monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {})
         monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {})
-        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks: [])
+        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks, *a, **k: [])
         monkeypatch.setattr(ic, "_query_tasks", lambda where, params, order_by,
                             include_user_id=False, limit=None, offset=None: list(items))
         monkeypatch.setattr(ic, "_build_assignee_filter", lambda a, clauses, params: None)
@@ -346,7 +346,7 @@ class TestListEndpoint:
                    "is_pr_event": True, "pr_seq": 5, "qa_history": [], "events_count": 1,
                    "latest_event": None, "assignee": "u"}
         self._patch(monkeypatch, items, [])
-        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks: [dict(pr_card)])
+        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks, *a, **k: [dict(pr_card)])
         out = ri.list_repo_issues("own", "repo648", status="", sort_order="desc", mode="time",
                                   assignees="", page=1, per_page=0, recent_terminal=0,
                                   user={"id": 1, "org_id": 0})

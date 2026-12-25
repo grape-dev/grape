@@ -99,6 +99,7 @@ class _JsonFormatter(logging.Formatter):
         "method", "path", "status", "duration_ms",
         "user_id", "repo_key", "issue_id", "seq",
         "trace_id", "span_id",
+        "alias", "role", "hit_count",
     )
 
     def format(self, record):

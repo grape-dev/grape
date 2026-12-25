@@ -115,7 +115,7 @@ def test_terminal_rebuild_uses_refreshed_binding(monkeypatch):
     monkeypatch.setattr(ev, "_rt_db", _DB())
     monkeypatch.setattr(ev, "_load_event", lambda s: dict(EVT))
     monkeypatch.setattr(ev, "_redispatch_pool_columns",
-                        lambda old: ("", "", "sc-qa", 0, False))
+                        lambda old: ("", "", "", "sc-qa", 0, False))
     monkeypatch.setattr(ev, "_resolve_scene_skill_binding",
                         lambda *a, **k: ("gallery-fulltest", 42, "sc-qa", 0))
     monkeypatch.setattr(ev, "_rebuild_refreshed_prompt",

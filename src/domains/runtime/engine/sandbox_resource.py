@@ -247,7 +247,8 @@ def _requeue_for_infra(task_id: str, *, reason: str, provider: str, error: str =
                         c.execute(
                             "UPDATE events SET status='pending', result=? "
                             "WHERE seq=? AND status IN ('running','pending')",
-                            ("沙箱平台限流/资源不足，任务已自动回队重试（非引擎失败）", event_seq))
+                            ("沙箱平台限流/资源不足，任务已自动回队重试（非引擎失败）"
+                             f" [queue_reason={reason}]", event_seq))
                     except Exception as e:  # noqa: BLE001
                         log.warning(f"sandbox_resource: sync event pending failed for {task_id}: {e}")
             _append_stats(task_id, reason=reason, provider=provider, error=error,

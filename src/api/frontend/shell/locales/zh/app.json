@@ -523,7 +523,17 @@
     "field_channel": "渠道",
     "field_os": "系统",
     "field_plugin_version": "插件版本",
-    "value_unknown": "未知"
+    "value_unknown": "未知",
+    "field_task": "任务",
+    "field_engine": "引擎",
+    "context_fail_summary_colon": "失败摘要：",
+    "not_dispatched": "未派发",
+    "context_health_score": " · 健康分 ",
+    "file_too_large": "附件不能超过 {max}MB（当前 {size}KB）",
+    "uploading_suffix": "（上传中...）",
+    "upload_failed": "上传失败",
+    "upload_failed_detail": "上传失败({msg})",
+    "upload_failed_colon": "上传失败: "
   },
   "back_home": "← 返回仓库大厅",
   "pipeline": {
