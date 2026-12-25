@@ -71,6 +71,15 @@ def _meta_set(key: str, value) -> None:
         log.warning(f"[VCS_ROLE_SYNC] meta write failed key={key}: {exc}")
 
 
+def _meta_delete(key: str) -> None:
+    try:
+        c = db.conn()
+        c.execute("DELETE FROM grape_t_auth_meta WHERE k=?", (key,))
+        c.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[VCS_ROLE_SYNC] meta delete failed key={key}: {exc}")
+
+
 def _mgmt_rows(name: str, params: tuple = (), *, strict: bool = False) -> list:
     try:
         from src.domains.mgmt.public import read_all_any

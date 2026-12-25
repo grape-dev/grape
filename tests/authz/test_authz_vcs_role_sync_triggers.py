@@ -90,13 +90,14 @@ def test_mgmt_webhook_consumer_handles_member_event(env, monkeypatch):
         lambda provider, login: "uid-1" if (provider, login) == ("github", "alice") else 0,
     )
     monkeypatch.setattr(
-        runtime_public, "list_webhook_inbox_events",
-        lambda **kwargs: [{
+        runtime_public, "scan_webhook_inbox_events",
+        lambda **kwargs: {"events": [{
             "id": "evt-1", "repo_key": "github:acme/R", "provider": "github",
             "event_header": "membership",
             "payload": json.dumps({"action": "added", "member": {"login": "alice"}}),
             "created_at": "2026-12-25T08:00:00+00:00",
-        }])
+        }], "cursor": ["2026-12-25T08:00:00+00:00", "evt-1"],
+            "scanned": 1, "has_more": False})
     res = sync.consume_webhook_events(limit=10)
     assert res["processed"] == 1 and res["handled"] == 1
     assert calls == [("uid-1", "github:acme/R", "webhook-member:added")]
@@ -778,12 +779,13 @@ def test_rename_webhook_runtime_persists_and_mgmt_consumer_migrates_scope(env, m
     assert sync.get_snapshot("u1", old_rk)["vcs_role"] == "developer"
 
     monkeypatch.setattr(
-        runtime_public, "list_webhook_inbox_events",
-        lambda **kwargs: [{
+        runtime_public, "scan_webhook_inbox_events",
+        lambda **kwargs: {"events": [{
             "id": "evt-rename-1", "repo_key": old_rk, "provider": "gitcode",
             "event_header": "repository", "payload": json.dumps(payload),
             "created_at": "2026-12-25T08:00:00+00:00",
-        }])
+        }], "cursor": ["2026-12-25T08:00:00+00:00", "evt-rename-1"],
+            "scanned": 1, "has_more": False})
     consumed = sync.consume_webhook_events(limit=10)
     assert consumed["handled"] == 1
     assert calls == [(new_rk, "org-rename", [])]
@@ -1160,3 +1162,56 @@ def test_runtime_webhook_paths_do_not_call_mgmt_vcs_role_contract():
                 "src/domains/runtime/webhook_inbox.py"):
         text = (root / rel).read_text(encoding="utf-8")
         assert "vcs_role_" not in text, rel
+
+
+def test_consume_webhook_events_dead_letters_poison_event_and_advances(env):
+    _, sync, monkeypatch = env
+    from src.domains.authz import vcs_role_sync_webhook as wh
+    from src.domains.runtime import public as runtime_public
+
+    monkeypatch.setenv("GRAPE_AUTHZ_WEBHOOK_EVENT_MAX_ATTEMPTS", "2")
+    bad_row = {
+        "id": "evt-bad", "repo_key": "github:acme/R", "provider": "github",
+        "event_header": "membership",
+        "payload": json.dumps({"action": "added", "member": {"login": "poison"}}),
+        "created_at": "2026-12-25T08:00:01+00:00",
+    }
+    good_row = {
+        "id": "evt-good", "repo_key": "github:acme/R", "provider": "github",
+        "event_header": "membership",
+        "payload": json.dumps({"action": "added", "member": {"login": "alice"}}),
+        "created_at": "2026-12-25T08:00:02+00:00",
+    }
+    rows = [bad_row, good_row]
+    scan_cursor = ["2026-12-25T08:00:02+00:00", "evt-good"]
+    monkeypatch.setattr(
+        runtime_public, "scan_webhook_inbox_events",
+        lambda **kwargs: {"events": rows, "cursor": scan_cursor,
+                          "scanned": len(rows), "has_more": False})
+    handled_ids = []
+
+    def _handle(row):
+        if row["id"] == "evt-bad":
+            raise RuntimeError("poison payload")
+        handled_ids.append(row["id"])
+        return {"handled": True}
+
+    monkeypatch.setattr(wh, "_handle_webhook_event_row", _handle)
+
+    first = sync.consume_webhook_events(limit=10)
+    assert first["failed"] == 1 and first["dead_lettered"] == 0
+    assert first["processed"] == 0
+    assert sync._meta_get("vcs_role_webhook_cursor_id") == ""
+
+    second = sync.consume_webhook_events(limit=10)
+    assert second["dead_lettered"] == 1
+    assert second["processed"] == 2 and second["handled"] == 1
+    assert handled_ids == ["evt-good"]
+    assert sync._meta_get("vcs_role_webhook_cursor_id") == "evt-good"
+    dead_entry = sync._meta_get("vcs_role_webhook_dead:evt-bad")
+    assert "poison payload" in dead_entry
+    assert sync._meta_get("vcs_role_webhook_dead_total") == "1"
+
+    status = sync.sync_status()
+    assert status["webhook_dead_letters"] == 1
+    assert "webhook_events_dead_lettered" in status["alerts"]

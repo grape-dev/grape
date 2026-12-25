@@ -282,7 +282,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
     ),
     "runtime": (
         "list_runtimes", "list_runtimes_rows", "get_runtime", "task_stats",
-        "list_webhook_inbox_events",
+        "scan_webhook_inbox_events",
         "append_task_message", "list_credential_rows", "latest_task_for_event",
         "task_brief", "get_skill_by_id", "get_skill_content_hash", "count_skills",
         "aggregate_counts", "list_repo_credentials", "has_engine_capability",
