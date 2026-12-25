@@ -1206,7 +1206,7 @@
             />
             <span v-if="skillPanel.q" class="skm-qclear" @click="skillPanel.q = ''">✕</span>
           </div>
-          <div class="skm-tabs" role="tablist" aria-label="技能来源筛选">
+          <div class="skm-tabs" role="tablist" :aria-label="t('dv2.skill_scope_filter_aria')">
             <button
               v-for="tab in skillScopeTabs"
               :key="tab.key"
@@ -1282,7 +1282,7 @@
                       >
                       <span
                         class="skm-scope-pill"
-                        :class="'skm-scope-pill--' + (s.scope || 'official')"
+                        :class="'skm-scope-pill--' + normalizedSkillScope(s)"
                         >{{ skillScopeLabel(s.scope) }}</span
                       >
                       <span v-if="s.scope === 'user' && s.owner_id" class="skm-badge">{{
@@ -1298,7 +1298,7 @@
             <div v-else class="skm-empty">{{ t('skill_no_match') }}</div>
           </div>
 
-          <aside class="skm-preview" aria-label="技能详情预览">
+          <aside class="skm-preview" :aria-label="t('dv2.skill_preview_aria')">
             <template v-if="activePreviewSkill">
               <div class="skm-pv-head">
                 <div class="skm-pv-title-row">
@@ -1307,7 +1307,7 @@
                   }}</span>
                   <span
                     class="skm-scope-pill"
-                    :class="'skm-scope-pill--' + (activePreviewSkill.scope || 'official')"
+                    :class="'skm-scope-pill--' + normalizedSkillScope(activePreviewSkill)"
                     >{{ skillScopeLabel(activePreviewSkill.scope) }}</span
                   >
                 </div>
@@ -1328,12 +1328,18 @@
                       skillPanel.previewDetail.scenes.length
                     "
                     class="skm-pv-chip"
-                    >{{ skillPanel.previewDetail.scenes.length }} 场景引用</span
+                    >{{
+                      t('dv2.skill_preview_scene_refs', {
+                        count: skillPanel.previewDetail.scenes.length,
+                      })
+                    }}</span
                   >
                   <span
-                    v-if="activePreviewSkill.scope === 'user' && activePreviewSkill.owner_id"
+                    v-if="normalizedSkillScope(activePreviewSkill) === 'user' && activePreviewSkill.owner_id"
                     class="skm-pv-chip"
-                    >所有者: {{ activePreviewSkill.owner_id }}</span
+                    >{{
+                      t('dv2.skill_preview_owner', { owner: activePreviewSkill.owner_id })
+                    }}</span
                   >
                 </div>
                 <p v-if="activePreviewSkill.description" class="skm-pv-desc">
@@ -1341,20 +1347,24 @@
                 </p>
               </div>
               <div class="skm-pv-body">
-                <div class="skm-pv-section-label">SKILL.md 预览</div>
-                <div v-if="skillPanel.previewLoading" class="skm-pv-state">加载中…</div>
+                <div class="skm-pv-section-label">{{ t('dv2.skill_preview_title') }}</div>
+                <div v-if="skillPanel.previewLoading" class="skm-pv-state">
+                  {{ t('dv2.skill_preview_loading') }}
+                </div>
                 <div v-else-if="skillPanel.previewDetail && skillPanel.previewDetail.content" class="skm-pv-md-wrap">
                   <pre class="skm-pv-md">{{ skillPanel.previewDetail.content }}</pre>
                 </div>
                 <div v-else-if="skillPanel.previewError" class="skm-pv-state skm-pv-state--muted">
                   {{ skillPanel.previewError }}
                 </div>
-                <div v-else class="skm-pv-state skm-pv-state--muted">暂无 SKILL.md 正文</div>
+                <div v-else class="skm-pv-state skm-pv-state--muted">
+                  {{ t('dv2.skill_preview_empty_md') }}
+                </div>
               </div>
             </template>
             <div v-else class="skm-pv-empty">
               <div class="skm-pv-empty-icon">✦</div>
-              <div class="skm-pv-empty-text">点击左侧任意技能，在这里预览 SKILL.md 与归属信息</div>
+              <div class="skm-pv-empty-text">{{ t('dv2.skill_preview_placeholder') }}</div>
             </div>
           </aside>
         </div>
@@ -1907,6 +1917,13 @@
 
 <script setup>
 import { providerFromRepoKey } from '../lib/repo-provider.js'
+import {
+  buildSkillPickerView,
+  createSkillPreviewCache,
+  normalizedSkillScope,
+  resolvePreviewErrorKey,
+  skillPreviewCacheKey,
+} from '../lib/skillPicker.js'
 import { RING_ARCS, taperedArcPath } from '../lib/ringArc.js'
 import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
 import { reconcileBranchSelection } from '../lib/branchFilter.js'
@@ -2420,13 +2437,13 @@ const skillPanel = reactive({
   previewDetail: null,
 })
 const skillPickCache = {}
-const skillDetailCache = {}
+const skillDetailCache = createSkillPreviewCache(30)
 let skillPreviewSeq = 0
 function skillScopeLabel(scope) {
-  const s = scope || 'official'
-  if (s === 'repo') return '仓库共享'
-  if (s === 'user') return '仅我可用'
-  return '官方'
+  const s = normalizedSkillScope({ scope })
+  if (s === 'repo') return t('dv2.skill_scope_repo_short')
+  if (s === 'user') return t('dv2.skill_scope_user_short')
+  return t('dv2.skill_scope_official_short')
 }
 // Issue #978：下拉选择以唯一键（skill_id 优先，回退 scope:skill_name）为标识，
 // 官方/仓库/个人三档可同名，裸 skill_name 会互相覆盖显示名与勾选态
@@ -4749,6 +4766,7 @@ function openSkillModal(agentType, initialMode) {
   skillPanel.previewLoading = false
   skillPanel.previewError = ''
   skillPanel.previewDetail = null
+  skillDetailCache.clear()
   skillPanel.skills = []
   skillPanel.open = true
   // 加载技能
@@ -4810,26 +4828,28 @@ const activePreviewSkill = computed(() => {
 function loadSkillPreview(skill) {
   const seq = ++skillPreviewSeq
   skillPanel.previewError = ''
-  if (!skill || !skill.skill_id) {
+  const repo = currentRepo()
+  const repoName = repo && repo.fullName ? repo.fullName : ''
+  const cacheKey = skillPreviewCacheKey(skill, repoName)
+  if (!cacheKey) {
     skillPanel.previewLoading = false
     skillPanel.previewDetail = null
     return
   }
-  const cacheKey = String(skill.skill_id)
-  if (skillDetailCache[cacheKey]) {
+  const cached = skillDetailCache.get(cacheKey)
+  if (cached !== undefined) {
     skillPanel.previewLoading = false
-    skillPanel.previewDetail = skillDetailCache[cacheKey]
+    skillPanel.previewDetail = cached
     return
   }
   skillPanel.previewLoading = true
   skillPanel.previewDetail = null
-  const repo = currentRepo()
-  const qs = repo && repo.fullName ? '?repo=' + encodeURIComponent(repo.fullName) : ''
+  const qs = repoName ? '?repo=' + encodeURIComponent(repoName) : ''
   API()
-    .get('/skills/by-id/' + encodeURIComponent(cacheKey) + qs)
+    .get('/skills/by-id/' + encodeURIComponent(String(skill.skill_id)) + qs)
     .then(function (d) {
       if (seq !== skillPreviewSeq) return
-      skillDetailCache[cacheKey] = d || null
+      skillDetailCache.set(cacheKey, d || null)
       skillPanel.previewDetail = d || null
       skillPanel.previewLoading = false
     })
@@ -4837,60 +4857,33 @@ function loadSkillPreview(skill) {
       if (seq !== skillPreviewSeq) return
       skillPanel.previewLoading = false
       skillPanel.previewDetail = null
-      const status = err && (err.status || (err.response && err.response.status))
-      skillPanel.previewError =
-        status === 503
-          ? '暂无法加载 SKILL.md 正文（本地未启用 OBS 存储）'
-          : '暂无法加载 SKILL.md 正文，请稍后重试'
+      skillPanel.previewError = t(resolvePreviewErrorKey(err))
     })
 }
-const skillMatchedList = computed(() => {
-  const q = skillPanel.q.toLowerCase().trim()
-  return q
-    ? skillPanel.skills.filter((s) =>
-        [s.skill_name, s.display_name, s.description].join(' ').toLowerCase().includes(q)
-      )
-    : skillPanel.skills.slice()
-})
+const skillPickerView = computed(() =>
+  buildSkillPickerView(skillPanel.skills, skillPanel.q, skillPanel.scopeFilter)
+)
 const skillScopeTabs = computed(() => {
-  const list = skillMatchedList.value
-  const counts = { all: list.length, official: 0, repo: 0, user: 0 }
-  list.forEach((s) => {
-    const k = s.scope || 'official'
-    if (counts[k] !== undefined) counts[k] += 1
-  })
+  const counts = skillPickerView.value.counts
   return [
-    { key: 'all', label: '全部', count: counts.all },
-    { key: 'official', label: '官方', count: counts.official },
-    { key: 'repo', label: '仓库共享', count: counts.repo },
-    { key: 'user', label: '仅我可用', count: counts.user },
+    { key: 'all', label: t('dv2.skill_scope_all'), count: counts.all },
+    { key: 'official', label: t('dv2.skill_scope_official_short'), count: counts.official },
+    { key: 'repo', label: t('dv2.skill_scope_repo_short'), count: counts.repo },
+    { key: 'user', label: t('dv2.skill_scope_user_short'), count: counts.user },
   ]
 })
-const skillFilteredCount = computed(() => {
-  const sf = skillPanel.scopeFilter || 'all'
-  if (sf === 'all') return skillMatchedList.value.length
-  return skillMatchedList.value.filter((s) => (s.scope || 'official') === sf).length
-})
+const skillFilteredCount = computed(() => skillPickerView.value.filteredCount)
 const skillGroups = computed(() => {
-  const sf = skillPanel.scopeFilter || 'all'
-  const list =
-    sf === 'all'
-      ? skillMatchedList.value
-      : skillMatchedList.value.filter((s) => (s.scope || 'official') === sf)
-  const groups = [
-    { key: 'official', label: t('dv2.skill_official') },
-    { key: 'repo', label: t('dv2.skill_repo') },
-    { key: 'user', label: t('dv2.skill_user') },
-  ]
-  return groups
-    .map(function (g) {
-      return {
-        key: g.key,
-        label: g.label,
-        items: list.filter((s) => (s.scope || 'official') === g.key),
-      }
-    })
-    .filter((g) => g.items.length)
+  const labels = {
+    official: t('dv2.skill_official'),
+    repo: t('dv2.skill_repo'),
+    user: t('dv2.skill_user'),
+  }
+  return skillPickerView.value.groups.map((g) => ({
+    key: g.key,
+    label: labels[g.key] || g.key,
+    items: g.items,
+  }))
 })
 // Issue #406：VOD 选「开发者声音分析（CLI 版）」这类技能时，SRE 能力已内置 →
 // 自动关闭 SRE 节点，避免 VOD 场景误配 SRE 引擎。
@@ -4980,6 +4973,11 @@ function cancelPersonalSkill() {
 }
 function closeSkillModal() {
   skillPanel.open = false
+  skillPreviewSeq += 1
+  skillPanel.previewLoading = false
+  skillPanel.previewDetail = null
+  skillPanel.previewError = ''
+  skillDetailCache.clear()
 }
 
 function closePluginModal() {
