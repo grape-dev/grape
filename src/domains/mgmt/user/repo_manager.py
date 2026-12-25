@@ -1002,7 +1002,7 @@ def fetch_repos_with_role(api_token: str, *, with_status: bool = False):
                 continue
             # 所有者或 permission.admin=true → 管理员（列表响应已含权限，无需额外 API）
             perm = r.get("permission") or {}
-            # Issue #7871 权限反例：组织仓若显式声明无 pull 权限（如
+            # 组织仓若显式声明无 pull 权限（如
             # permission={pull:false,push:false,admin:false}）必须过滤，否则
             # 无权限用户会多出可见仓；permission 缺失/非 dict 时保持兼容不误杀。
             if (filter_no_pull and isinstance(perm, dict)

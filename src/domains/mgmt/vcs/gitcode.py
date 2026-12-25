@@ -78,7 +78,7 @@ class GitCodeProvider(GenericVcsProvider):
         return _repos.fetch_repos_with_role(api_token)
 
     def fetch_repos_with_role_with_status(self, api_token):
-        # Issue #7871：委托带状态变体（组织补拉降级标记）；兼容已有桩返回 list
+        # 委托带状态变体（组织补拉降级标记）；兼容已有桩返回 list
         result = _repos.fetch_repos_with_role(api_token, with_status=True)
         if (isinstance(result, tuple) and len(result) == 2
                 and isinstance(result[1], dict)):
