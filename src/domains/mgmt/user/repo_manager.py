@@ -1289,6 +1289,7 @@ def _close_response(resp) -> None:
 
 def _download_tarball(url, tarball_path: str, headers: dict | None) -> None:
     current_url = str(url or "")
+    endpoint_guard.validate_endpoint_url(current_url, require_public=True)
     current_headers = dict(headers or {})
     origin = _url_origin(current_url)
     redirects = 0
@@ -1395,6 +1396,7 @@ def _safe_extract_tarball(tarball_path: str, workdir: str) -> None:
             try:
                 tar.extract(m, workdir, filter="data")
             except TypeError:
+                m.mode = int(m.mode or 0) & 0o777
                 tar.extract(m, workdir)
 
 

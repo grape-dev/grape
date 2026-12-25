@@ -5,21 +5,17 @@
 """
 from src.kernel.config import env_int
 
-# 五源 c) 沿用既有 skills/plugins 100MB 同口径常量；初始保守值，待实测。
-# <undecided: 模板归档与插件包正常解压总量分布（p95/p99）实测>
+# 沿用既有插件包 ZIP 解压 100MB 默认值（PLUGIN_MAX_EXTRACT_BYTES）。
 DEFAULT_MAX_EXTRACT_BYTES = 100 * 1024 * 1024
 
-# 五源 c) 沿用既有插件包 10000 条同口径常量；初始保守值，待实测。
-# <undecided: 模板归档与插件包条目数分布实测>
+# 条目数默认值缺实测依据，见 docs/issue-8037/pending-values.md。
 DEFAULT_MAX_ARCHIVE_ENTRIES = 10000
 
-# 五源 c) 常见 HTTP 客户端 5 跳惯例；待实测。
-# <undecided: 模板源下载重定向链长度分布实测>
+# 重定向跳数默认值缺实测依据，见 docs/issue-8037/pending-values.md。
 DEFAULT_MAX_REDIRECTS = 5
 
 # 模板源 tarball 上限：下载默认与解压上限同值（压缩包通常不大于解压总量），
-# 不沿用插件包上传 50MB（不同口径）。
-# <undecided: 模板源归档压缩包体积分布（p95/p99）实测>
+# 不沿用插件包上传 50MB（不同口径）；压缩包体积分布见 docs/issue-8037/pending-values.md。
 TARBALL_MAX_DOWNLOAD_BYTES = env_int(
     "TARBALL_MAX_DOWNLOAD_BYTES", DEFAULT_MAX_EXTRACT_BYTES,
     why="tarball 下载累计字节上限（> 拒绝）")
