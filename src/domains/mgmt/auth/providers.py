@@ -388,12 +388,16 @@ def _catalog_from_object() -> "list[dict]":
                     pat_url = (getattr(card, "pat_create_url", "") or "") if card else ""
             except Exception:
                 pat_url = ""
+            from src.domains.mgmt.auth.credential_source import configured_from_row
             out.append({
                 "provider": provider,
                 "name": str(row.name or cfg.get("name") or provider),
                 # configured 走与取用同一解析链（credential_source）：表内加密列优先，
                 # 两列皆空才整对回落 meta（迁移窗口）。两边都没有才是真未配置。
-                "configured": channel_configured(provider),
+                "configured": configured_from_row(
+                    provider,
+                    str(getattr(row, "client_id_enc", "") or ""),
+                    str(getattr(row, "client_secret_enc", "") or "")),
                 "brand_color": str(row.brand_color or cfg.get("brand_color") or ""),
                 "pat_create_url": pat_url,
             })

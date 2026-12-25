@@ -15,9 +15,9 @@ from src.kernel.config import log
 
 
 def _mgmt_cursor():
-    from src.kernel.db_registry import cursor_for
+    from src.kernel.bulk_read import reader
 
-    return cursor_for("mgmt")
+    return reader("mgmt")
 
 
 def member_org_ids(user_id) -> set[str]:

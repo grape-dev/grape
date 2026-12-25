@@ -228,3 +228,22 @@ class ProviderCredentialSource(CredentialSource):
 
 #: 进程级单例（无状态；测试可注入替身）
 provider_credentials = ProviderCredentialSource()
+
+
+def configured_from_row(provider: str, cid_enc: str, sec_enc: str) -> bool:
+    """渠道行已取回时直接按行内密文判 configured，避免目录接口逐渠道再查表。"""
+    if not cid_enc and not sec_enc:
+        return provider_credentials.configured(provider)
+    from src.domains.mgmt.auth.credential_crypto import decrypt
+    try:
+        cid = decrypt(cid_enc) if cid_enc else ""
+    except Exception as e:
+        alert_decrypt_failed(provider, "client_id", _kid_of(cid_enc), e)
+        return False
+    if sec_enc:
+        try:
+            decrypt(sec_enc)
+        except Exception as e:
+            alert_decrypt_failed(provider, "client_secret", _kid_of(sec_enc), e)
+            return False
+    return bool(cid)

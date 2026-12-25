@@ -554,8 +554,8 @@ def _target_payload(t: dict, dispatch_payload: dict | None = None) -> dict:
 
 
 def get_dispatch_detail(org_id: str, dispatch_id: str) -> dict:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         d = _get_dispatch_row(c, dispatch_id)
         if not d or str(d["org_id"] or "") != str(org_id):
             raise _error(404, "ORG_REPO_NOT_FOUND", "Dispatch not found")
@@ -581,8 +581,8 @@ def get_dispatch_creator(org_id: str, dispatch_id: str) -> str:
 
 def get_dispatch_snapshot(dispatch_id: str) -> dict:
     """只读快照（dispatch + targets），供聚合收口/引擎终态钩子复用。"""
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         d = _get_dispatch_row(c, str(dispatch_id))
         if not d:
             return {}
@@ -608,8 +608,8 @@ def list_dispatches(org_id: str, limit: int = 50, offset: int = 0,
     if str(org_repo_key or "").strip():
         where += " AND LOWER(org_repo_key)=?"
         params.append(repo_key_casefold(str(org_repo_key).strip()))
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(f"SELECT COUNT(*) FROM grape_t_org_dispatch WHERE {where}", tuple(params))
         total = int((c.fetchone() or [0])[0] or 0)
         c.execute(
@@ -623,8 +623,7 @@ def list_dispatches(org_id: str, limit: int = 50, offset: int = 0,
     if rows:
         ids = [str(d["id"] or "") for d in rows]
         placeholders = ",".join("?" * len(ids))
-        with db_lock:
-            c = db.cursor()
+        with reader("mgmt") as c:
             c.execute(
                 "SELECT dispatch_id, COUNT(*) FROM grape_t_org_dispatch_target "
                 f"WHERE dispatch_id IN ({placeholders}) GROUP BY dispatch_id",

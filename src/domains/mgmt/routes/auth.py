@@ -87,12 +87,15 @@ def _pat_platforms(user_id) -> "list[str] | None":
     "读失败"当成"来源全无"，把关系行成批撤销（实测 3 行同秒 revoked）。
     """
     try:
-        from src.domains.mgmt.user.db import get_credential
+        from src.domains.mgmt.user import db as _user_db
         from src.domains.platform.public import supported_platforms
 
         out = []
         for p in supported_platforms():
-            cfg = get_credential(str(user_id), str(p), kind="pat")
+            try:
+                cfg = _user_db.get_credential(str(user_id), str(p), kind="pat", read_only=True)
+            except TypeError:
+                cfg = _user_db.get_credential(str(user_id), str(p), kind="pat")
             if cfg and (cfg.get("token") or cfg.get("api_token")):
                 out.append(str(p))
         return out
@@ -165,7 +168,7 @@ def _prune_dangling_links(user_id: str, active: "list[str]", pats: "list[str] | 
 
         # strict=True（2026-11-18）：这条扫描内部同样吞异常，缺了 PAT 来源的并集
         # 会让「PAT-only 平台」被误判为来源全无 → 本函数是破坏性写，必须抛错后跳过。
-        sources |= {str(i.get("provider") or "") for i in list_platform_links(str(user_id), strict=True)
+        sources |= {str(i.get("provider") or "") for i in list_platform_links(str(user_id), strict=True, read_only=True)
                     if str(i.get("source") or "") == "pat"}
     except Exception as e:
         log.warning(f"_prune_dangling_links: source scan skipped (no prune this round): {e}")
@@ -217,7 +220,7 @@ def _repo_platform_links(user_id: str) -> "dict | None":
         try:
             from src.domains.mgmt.auth.grape_account_db import list_platform_links
 
-            for _i in list_platform_links(str(user_id)):
+            for _i in list_platform_links(str(user_id), read_only=True):
                 _p = str(_i.get("provider") or "")
                 if not _p:
                     continue
@@ -298,8 +301,9 @@ def get_profile(user: dict = Depends(require_no_session_token)):
 
     D9 修复：返回 bindings 列表（已绑定的 provider 数组），兼容旧 gitcode_bound/github_bound 字段。
     """
+    from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username_read as get_grape_account_by_username
     acc = get_grape_account_by_username(user["username"]) or {}
-    managed_repos_raw = user_db.get_managed_repos(user["id"])
+    managed_repos_raw = user_db.get_managed_repos(user["id"], include_secrets=False)
     managed = [{"key": r["full_name"], "full_name": r["full_name"], "is_admin": r["is_admin"]}
                for r in managed_repos_raw[:10]]
 
@@ -347,8 +351,9 @@ def get_beta_eligibility(user: dict = Depends(require_no_session_token)):
     "确实不存在/确实无绑定"可分辨：读失败直接返回 whitelisted=true。
     """
     from src.domains.mgmt.auth.signup_policy import BETA_APPLY_URL, check_beta_eligibility
+    from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username_read
     try:
-        acc = get_grape_account_by_username(user["username"], strict=True)
+        acc = get_grape_account_by_username_read(user["username"], strict=True)
     except Exception as e:
         log.warning(f"get_beta_eligibility account read failed: {type(e).__name__}")
         return {"is_self_registered": False, "whitelisted": True, "apply_url": BETA_APPLY_URL}

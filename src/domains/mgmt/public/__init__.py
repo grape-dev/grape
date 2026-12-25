@@ -3788,7 +3788,7 @@ def get_credential_health_any(user_id: Any, provider: str, kind: str = "pat") ->
     空 health 串与无行同义：未知，调用方不得据此判 ``valid``。
     """
     uid = "" if user_id is None else str(user_id)
-    return read_one_any("user_credential_health_get", (uid, provider or "", kind or "pat"))
+    return read_one_any_read("user_credential_health_get", (uid, provider or "", kind or "pat"))
 
 
 def set_credential_health_any(user_id: Any, provider: str, kind: str,
@@ -3803,7 +3803,7 @@ def set_credential_health_any(user_id: Any, provider: str, kind: str,
 
 def repo_credential_target_any(repo_key: str) -> Any | None:
     """读仓库推送凭据归属 ``(host_user_id, bot_token_status)``；未托管返回 None。"""
-    return read_one_any("managed_repo_credential_target", (repo_key or "",))
+    return read_one_any_read("managed_repo_credential_target", (repo_key or "",))
 
 
 def repo_credential_targets_map(repo_keys) -> dict:
