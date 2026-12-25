@@ -36,6 +36,8 @@
 | `RETENTION_DAYS` | 90 天 | ③ 季度趋势看板；长周期由 `grape_t_obs_track_rollup` 聚合承担（rollup 不删） | 看板窗口 > 90 天 |
 | `CLEANUP_INTERVAL_SEC` | 86400s | ③ 保留期以天为单位，清理频率无需高于 1 次/天 | — |
 | 清理 `batch` | 5000 行/次 | ④ 分批 DELETE 避免长持锁；取小批是「持锁时长 × 清理轮次」折中（保留期 90 天，日清理量远小于此） | 表行数 > 1 亿 |
+| `voice_writer` 队列 `maxsize` | 1000 条 | ③ 声音正文单条上限 2KB，1000 条 ≈ 2MB 内存上界；独立队列与主埋点收数隔离 | 声音上报 QPS 上调 |
+| `voice_writer` `batch_size` | 100 行/批 | ③ 单条上限 2KB，100 行 ≈ 200KB 单次写入，远低于 `max_allowed_packet`；声音量低于埋点事件量 | 行宽或上报量上调 |
 
 ## 三、校验与安全（`track/validate.py`、`track/token.py`）
 
@@ -53,6 +55,11 @@
 | `PBKDF2_ITERATIONS` | 120000 次 | ④ 本机实测：21.9ms/次、单批 4 次 87.6ms（冷启）、命中 LRU 后近 0；⑤ A4 要求新增接口 <200ms。OWASP 600k 面向低熵口令离线爆破，不适用于收数热路径 | 收数 P95 > 100ms 或安全评审要求 600k |
 | PBKDF2 `dklen` | 16 字节（32 hex） | ③ 覆盖 `VARCHAR(32)` 列宽；IP 列取前 16 hex | 列宽调整 |
 | PBKDF2 摘要缓存 `maxsize` | 2048 键 | ④ 单键 ~50B（32 hex 值 + 输入串），2048 ≈ 100KB；只需覆盖活跃用户/设备热点 | 活跃用户 > 2048 |
+| `MAX_TEXT_CODEPOINTS` | 2000 码点 | ③ 单条反馈正文上限，覆盖一段完整叙述；2000 码点 UTF-8 ≤ 8KB，在 `MAX_BODY` 内 | 反馈长度需求增加 |
+| `MAX_INSTALL_ID` | 128 字符 | ③ 设备标识长度上限，覆盖各客户端生成形态并留余量；落库列宽 `VARCHAR(40)` 只存 32hex 伪名 | 设备标识格式变长 |
+| `MAX_REPO_REF` | 256 字符 | ③ `owner/repo` 唯一键常见 <100 字符，256 为 2 倍余量；与列宽 `VARCHAR(256)` 对齐 | 仓库键格式变长 |
+| `DAILY_LIMIT` | 10 条/UTC 日 | ③ 同源同 UTC 日超过 10 条标 `folded=1` 仍 202，防单设备刷屏；正常反馈频次远低于此 | 反馈频次策略调整 |
+| voice `_MAX_KEYS` | 50000 键 | ③ 与限流键表 `_MAX_KEYS` 同口径，单键 ~100B ≈ 5MB 上界；到顶先清跨日旧键，仍满则按 LRU 淘汰最久未用键，配额表不越界也不静默失效 | 部署内存 < 512MB |
 
 ## 四、实测记录（A3/A4）
 
@@ -109,6 +116,15 @@ window_s 60  qps_over_window 50.4  drain_s 8.5
 2. 事件目录新增多 props 事件 → 重算 `MAX_EVENT_BYTES` / `MAX_BODY`
 3. 部署形态从单进程变多副本 → `_GLOBAL_QPS` 换共享计数并重新压测
 4. 看板窗口超过 90 天 → 调整 `RETENTION_DAYS` 或把长周期查询切到 rollup
+
+## 六、客户端 app 行预算口径（kit / cli / dsh 埋点窗）
+
+| app | 形态 | 预算口径（每个数值附一句 rationale） | 复评条件 |
+|---|---|---|---|
+| `grape-kit` | 长驻 MCP | 每工具调用 1 事件（rationale：一次工具调用对应一条遥测，便于按调用次数对账）<br>60s 批量冲刷（rationale：与 SDK 上报间隔 30s 的 2 倍对齐，攒批减少请求数）<br>每设备每分钟 ≤1 请求多事件（rationale：整批事件压进单请求，远低于 device_min 60 事件/分钟的限流阈值）<br>单宿主小时级 10-100 次调用（rationale：按平均调用间隔 36s-6min 估算的常态上界，对应事件量远低于设备限）<br>突发折叠计数 0..200（rationale：`kit.tool.burst` 折叠上限，超出部分并入下一批，防止突发流量反噬） | 上报间隔改短 / 单宿主调用频次超 100 次/小时 |
+| `grape-dsh` | 长驻进程 | 每工具调用 1 事件（rationale：一次宿主工具调用对应一条遥测，便于按调用次数对账）<br>60s 批量冲刷（rationale：与 SDK 上报间隔 30s 的 2 倍对齐，攒批减少请求数）<br>每设备每分钟 ≤1 请求多事件（rationale：整批事件压进单请求，远低于 device_min 60 事件/分钟的限流阈值）<br>客户端队列 200 条（rationale：沿用 dsh core.js 既有队列基线，队满即丢并计入 local_tool_dropped）<br>突发折叠护栏在客户端侧（rationale：突发工具调用由客户端折叠计数，服务端只收汇总计数，不放大事件量） | 上报间隔改短 / 单宿主小时级调用超 100 次 / 队列基线上调 |
+| `grape-cli` | 短进程 | 每命令 1 事件单发（rationale：短进程无常驻批量，命令执行频次即事件量级）<br>失败不重试即丢（rationale：下界口径，丢弃一条即少一条，不引入重试放大） | 命令执行量级变化 / 引入离线重试队列 |
+
 ## 隐私字段口径（C1）
 
 统一出口 `src/domains/insight/track/privacy.py`：**PBKDF2-HMAC-SHA256**（迭代 120000，见 §三；

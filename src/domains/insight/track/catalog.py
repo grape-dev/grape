@@ -1,4 +1,4 @@
-"""事件目录：24 个业务事件 + 1 个系统心跳。
+"""事件目录：30 个业务事件 + 2 个系统事件。
 
 与 SDK 的 catalog/events.json 同源；服务端在这里注册并做落库校验。
 新增事件只改本文件 + 重启进程（会重新播种），不改表结构。
@@ -117,11 +117,72 @@ EVENT_CATALOG = [
      "repo_ref": True,
      "description": "需求交办到其他场景（成败 + 目标场景名）"},
 
-    # 系统（1，不计入业务事件）
+    # dsh 宿主工具（1）—— 工具名只落限长桶，不收工具入参正文
+    {"name": "tool.invoke", "type": "action",
+     "props": {"tool": {"type": "string", "max": 64},
+               "duration_ms": {"type": "integer", "min": 0, "max": 600000},
+               "outcome": {"enum": ["ok", "error", "timeout"]},
+               "channel": {"enum": ["native", "cli", "run"]}},
+     "description": "宿主工具调用（工具/耗时/结果/通道）"},
+
+    # kit 遥测（3）
+    {"name": "kit.tool.invoke", "type": "action",
+     "props": {"tool": {"type": "string", "max": 64},
+               "duration_ms": {"type": "integer", "min": 0, "max": 600000},
+               "outcome": {"enum": ["ok", "failed", "timeout"]},
+               "channel": {"enum": ["native", "cli", "run"]},
+               "err_class": {"enum": ["api_4xx", "api_5xx", "api_timeout",
+                                      "cli_error", "local_error"]},
+               "harness": {"enum": ["opencode", "workbuddy", "codearts", "officeace",
+                                    "dsh", "codex", "openclaw", "hermes",
+                                    "atomcode", "unknown"]},
+               "app_version": {"type": "string", "max": 16}},
+     "repo_ref": True,
+     "description": "kit 工具调用（工具/耗时/结果/通道）"},
+    {"name": "kit.tool.burst", "type": "action",
+     "props": {"folded": {"type": "integer", "min": 0, "max": 200}},
+     "description": "kit 突发工具调用折叠计数"},
+    {"name": "kit.voice.submit", "type": "action",
+     "props": {"kind": {"enum": ["complaint", "wish", "error_report"]},
+               "ok": {"type": "boolean"}},
+     "repo_ref": True,
+     "description": "kit 语音反馈提交（类型/是否成功）"},
+
+    # cli 遥测（2）
+    {"name": "cli.cmd.exec", "type": "action",
+     "props": {"command": {"type": "string", "max": 32},
+               "ok": {"type": "boolean"},
+               "exit_code": {"enum": ["ok", "nonzero"]},
+               "duration_ms": {"type": "integer", "min": 0, "max": 600000},
+               "harness": {"enum": ["claude", "cursor", "codex", "windsurf",
+                                    "vscode", "terminal"]},
+               "env": {"enum": ["claude", "cursor", "codex", "windsurf",
+                                "vscode", "terminal"]},
+               "error": {"enum": ["auth", "permission", "validation", "not_found",
+                                  "conflict", "rate_limit", "server", "network",
+                                  "timeout", "cancelled", "other"]}},
+     "repo_ref": True,
+     "description": "CLI 命令执行（命令/成败/退出码/耗时/宿主）"},
+    {"name": "cli.voice.submit", "type": "action",
+     "props": {"kind": {"enum": ["complaint", "wish", "error_report"]},
+               "ok": {"type": "boolean"}},
+     "repo_ref": True,
+     "description": "CLI 语音反馈提交（类型/是否成功）"},
+
+    # 系统（2，不计入业务事件）
+    {"name": "kit.session.start", "type": "sys",
+     "props": {"harness": {"enum": ["opencode", "workbuddy", "codearts", "officeace",
+                                    "dsh", "codex", "openclaw", "hermes",
+                                    "atomcode", "unknown"]},
+               "app_version": {"type": "string", "max": 16},
+               "os": {"enum": ["darwin", "linux", "windows"]}},
+     "description": "kit 会话启动（harness/版本/系统）"},
     {"name": "sys.heartbeat", "type": "sys",
      "props": {"local_pv": {"type": "integer", "min": 0},
                "local_events": {"type": "integer", "min": 0},
-               "dropped": {"type": "integer", "min": 0}},
+               "dropped": {"type": "integer", "min": 0},
+               "local_tool_invokes": {"type": "integer", "min": 0},
+               "local_tool_dropped": {"type": "integer", "min": 0}},
      "description": "客户端心跳（本地 PV/事件数/丢弃数）"},
 ]
 
