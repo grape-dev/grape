@@ -2136,23 +2136,30 @@ def get_detached_engine_hints(scene_row_id: int = 0, runtime_ids: list | None = 
 
 def soft_archive_zombie_runtime(c, runtime_id: int, runtime_name: str = "",
                                 now_iso: str = "") -> bool:
+    from src.kernel.db_errors import DB_ERRORS
+    from src.domains.runtime.engine.archive_guard import runtime_archive_block_reason
     try:
         row = c.execute(
             "SELECT detached_from_scenes_at FROM agent_runtimes WHERE id=?",
             (runtime_id,)).fetchone()
-    except Exception as e:
+    except DB_ERRORS as e:
         log.warning(f"soft_archive_zombie_runtime: read runtime={runtime_id} failed: {e}")
         return False
     if not row:
         return False
     if row[0]:
         return False
+    block = runtime_archive_block_reason(c, runtime_id)
+    if block:
+        log.warning(
+            f"soft_archive_zombie_runtime: skip referenced runtime={runtime_id} reason={block}")
+        return False
     stamp = now_iso or datetime.now(timezone.utc).isoformat()
     try:
         c.execute(
             "UPDATE agent_runtimes SET status='offline', detached_from_scenes_at=? "
             "WHERE id=?", (stamp, runtime_id))
-    except Exception as e:
+    except DB_ERRORS as e:
         log.warning(f"soft_archive_zombie_runtime: mark runtime={runtime_id} failed: {e}")
         return False
     try:

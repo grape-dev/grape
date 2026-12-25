@@ -219,7 +219,7 @@ function sourceStatusLabel(st) {
 function boundEngines(tpl) {
   if (Array.isArray(tpl && tpl.bound_engines)) return tpl.bound_engines
   return ((tpl && tpl.engines) || []).map((e) => ({
-    engine: e, engine_name: e, state: '', source_device: '', source_credential: '',
+    engine: e, engine_name: '', state: '', source_device: '', source_credential: '',
   }))
 }
 function engineSourceTitle(b) {

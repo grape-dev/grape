@@ -2015,126 +2015,10 @@ def touch_device_credential_any(hostname: str, last_seen_at: str, last_ip: str =
 
 
 def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
-    from collections import defaultdict
-
-    def _ts(value) -> float:
-        from src.domains.runtime.public import parse_dt
-        return parse_dt(value) or 0.0
-
-    def _credential_owner_id(scope: str, owner_id: str, owner_name: str) -> str:
-        if scope != "user":
-            return ""
-        _oid = str(owner_id or "").strip()
-        _uname = str(owner_name or "").strip()
-        if _uname:
-            try:
-                from src.domains.mgmt.public import account_id_by_username_first_any
-                _aid = account_id_by_username_first_any(_uname)
-                if _aid:
-                    return str(_aid)
-            except Exception as exc:
-                log.debug(f"merge_duplicate_worker_credentials owner_id resolve skipped: {exc}")
-        return _oid
-
-    rows = read_all_any("runtime_credentials_worker_active")
-    counts = {int(r[0]): int(r[1] or 0)
-              for r in read_all_any("runtime_counts_by_credential")}
-    provider_refs: set = set()
-    from src.domains.mgmt import public as _mgmt_pub
-    _pids = _mgmt_pub.sandbox_provider_ids_all()
-    _idmap = _mgmt_pub.sandbox_provider_credential_ids(_pids) or {}
-    provider_refs = {int(v) for v in _idmap.values()
-                     if str(v or "").isdigit()}
-
-    groups: dict = defaultdict(list)
-    for r in rows:
-        cid = int(r[0])
-        ctype = str(r[6] or "worker").strip().lower()
-        platform = str(r[7] or "").strip()
-        scope = str(r[3] or "").strip().lower()
-        device = str(r[2] or "").strip().lower()
-        if not device or ctype not in ("worker", "") or platform or scope == "repo":
-            continue
-        groups[(device, scope, str(r[4] or "").strip())].append({
-            "id": cid, "name": r[1] or "", "device_name": r[2] or "",
-            "scope": scope, "owner_name": r[4] or "",
-            "owner_id": (r[10] if len(r) > 10 else "") or "",
-            "last_seen_at": r[8] or "", "credential_uid": r[9] or "",
-            "runtime_count": counts.get(cid, 0),
-        })
-
-    plan = []
-    for key, items in groups.items():
-        if len(items) < 2:
-            continue
-        if any(it["id"] in provider_refs for it in items):
-            plan.append({"device_name": key[0], "scope": key[1], "owner": key[2],
-                         "keeper": items[0]["id"], "dropped": [],
-                         "skipped": "sandbox_provider_ref"})
-            continue
-        ordered = sorted(items, key=lambda it: (-it["runtime_count"],
-                                                -_ts(it["last_seen_at"]), it["id"]))
-        keeper = ordered[0]
-        dropped = [it for it in ordered[1:]]
-        plan.append({"device_name": key[0], "scope": key[1], "owner": key[2],
-                     "keeper": keeper["id"], "dropped": [it["id"] for it in dropped],
-                     "keeper_name": keeper["name"],
-                     "keeper_owner_id": _credential_owner_id(
-                         keeper["scope"], keeper.get("owner_id", ""),
-                         keeper.get("owner_name", "")),
-                     "runtimes": sum(
-                         it["runtime_count"] for it in items)})
-
-    out = {"dry_run": bool(dry_run), "groups": plan,
-           "duplicate_groups": len([p for p in plan if p.get("dropped")]),
-           "reassigned_runtimes": 0, "deleted_credentials": 0,
-           "deleted_repo_links": 0}
-    if dry_run:
-        return out
-    uid_by_id = {int(it[0]): str(it[9] or "") for it in rows}
-    merged_groups = []
-    with _any_tx() as c:
-        for p in plan:
-            dropped_ids = p.get("dropped") or []
-            if not dropped_ids:
-                continue
-            keeper_id = int(p["keeper"])
-            keeper_row = next((it for it in rows if int(it[0]) == keeper_id), None)
-            keeper_uid = str(keeper_row[9] or "") if keeper_row else ""
-            keeper_scope = str(keeper_row[3] or "").strip().lower() if keeper_row else ""
-            keeper_owner_id = str(p.get("keeper_owner_id") or "")
-            group_deleted_credentials = 0
-            group_deleted_repo_links = 0
-            for did in dropped_ids:
-                cur = c.execute(
-                    _any_sql("runtime_credential_merge_reassign"),
-                    (keeper_id, keeper_scope, keeper_owner_id, keeper_uid, int(did)))
-                out["reassigned_runtimes"] += int(getattr(cur, "rowcount", 0) or 0)
-                cur = c.execute(_any_sql("runtime_credential_merge_drop_links"), (str(did),))
-                deleted_links = int(getattr(cur, "rowcount", 0) or 0)
-                out["deleted_repo_links"] += deleted_links
-                group_deleted_repo_links += deleted_links
-                cur = c.execute(_any_sql("runtime_credential_merge_drop_worker"), (str(did),))
-                deleted_creds = int(getattr(cur, "rowcount", 0) or 0)
-                out["deleted_credentials"] += deleted_creds
-                group_deleted_credentials += deleted_creds
-            merged_groups.append({
-                "device_name": p.get("device_name", ""),
-                "keeper_uid": uid_by_id.get(keeper_id, ""),
-                "dropped_uids": [uid_by_id.get(int(did), "") for did in dropped_ids],
-                "reassigned_runtimes": int(p.get("runtimes") or 0),
-                "deleted_credentials": group_deleted_credentials,
-                "deleted_repo_links": group_deleted_repo_links,
-            })
-    for grp in merged_groups:
-        try:
-            from src.domains.mgmt.auth.audit import log_audit
-            log_audit("runtime_credentials_merged", user_id="system", operator_id="0",
-                      detail={"source": "merge_duplicate_worker_credentials", **grp})
-        except Exception as exc:
-            log.warning(f"merge_duplicate_worker_credentials audit failed: {exc}")
-    return out
-
+    from src.domains.runtime.credential_merge import (
+        merge_duplicate_worker_credentials as _impl,
+    )
+    return _impl(dry_run=dry_run)
 
 
 def _sync_local_derived_tags(c, rid: int, name: str, scope: str,
@@ -2626,8 +2510,8 @@ _READ_QUERIES: dict[str, str] = {
     "runtime_exists": "SELECT 1 FROM agent_runtimes WHERE id=%s LIMIT 1",
     "runtimes_by_credential": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at "
-        "FROM agent_runtimes WHERE credential_id=%s"),
+        "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at, "
+        "runtime_info FROM agent_runtimes WHERE credential_id=%s"),
     "runtime_ids_by_credential": "SELECT id FROM agent_runtimes WHERE credential_id=%s",
     "runtime_ages": "SELECT id, last_seen_at, updated_at FROM agent_runtimes",
     "capability_tag_hit": (
@@ -3797,10 +3681,20 @@ _ANY_QUERIES: dict[str, str] = {
         "DELETE FROM grape_t_cloud_sandboxes WHERE state IN "
         "('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
         "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?"),
+    "sandbox_expired_terminal_by_provider": (
+        "SELECT COALESCE(provider,''), COUNT(*) FROM grape_t_cloud_sandboxes "
+        "WHERE state IN ('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ? "
+        "GROUP BY COALESCE(provider,'')"),
+    "sandbox_expired_terminal_samples": (
+        "SELECT id, COALESCE(provider,'') FROM grape_t_cloud_sandboxes "
+        "WHERE state IN ('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ? "
+        "ORDER BY id LIMIT 5"),
     "runtimes_by_credential_full": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at "
-        "FROM agent_runtimes WHERE credential_id=?"),
+        "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at, "
+        "runtime_info FROM agent_runtimes WHERE credential_id=?"),
     "runtime_exists_any": "SELECT 1 FROM agent_runtimes WHERE id=?",
     "runtime_credential_ref_any": "SELECT credential_id FROM agent_runtimes WHERE id=?",
     "runtime_credential_owner_org_any": (
@@ -9930,6 +9824,10 @@ def admin_purge_terminal_sandboxes(retention_days: int = 30) -> int:
     _cut = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retention_days)))).isoformat()
     lost = 0
     with _any_cursor(write=True) as c:
+        rows = c.execute(_any_sql("sandbox_expired_terminal_by_provider"), (_cut,)).fetchall() or []
+        providers = {str(r[0] or ""): int(r[1] or 0) for r in rows}
+        sample_rows = c.execute(_any_sql("sandbox_expired_terminal_samples"), (_cut,)).fetchall() or []
+        samples = [{"id": str(r[0]), "provider": str(r[1] or "")} for r in sample_rows]
         cur = c.execute(_any_sql("sandbox_mark_expired_kill_failed_lost"), (_cut,))
         lost = int(getattr(cur, "rowcount", 0) or 0)
         cur = c.execute(_any_sql("sandbox_purge_terminal"), (_cut,))
@@ -9939,7 +9837,8 @@ def admin_purge_terminal_sandboxes(retention_days: int = 30) -> int:
         log_audit("sandbox_ledger_purged", user_id="system", operator_id="0",
                   detail={"source": "admin_purge_terminal_sandboxes",
                           "retention_days": int(retention_days),
-                          "marked_lost": lost, "deleted": deleted})
+                          "marked_lost": lost, "deleted": deleted,
+                          "providers": providers, "samples": samples})
     except Exception as exc:
         log.warning(f"admin_purge_terminal_sandboxes audit failed: {exc}")
     return deleted

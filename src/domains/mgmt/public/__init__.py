@@ -1329,6 +1329,7 @@ __all__ = ['get_node_by_tag', 'installation_active_row', 'installation_config_by
            "baseline_knowledge_files_any",
            "account_id_by_username_valid_any", "account_id_by_username_ci_any",
            "account_id_by_username_first_any",
+           "sandbox_provider_worker_credential_ids", "runtime_credential_external_references",
            "oauth_token_status_any", "token_expires_at_any", "stored_access_token_any",
            "mark_external_identity_expired_any",
            "get_credential_health_any", "set_credential_health_any",
@@ -3295,6 +3296,32 @@ def sandbox_provider_credential_ids(provider_ids) -> dict:
         c.execute(f"SELECT id, runtime_credential_id FROM grape_t_sandbox_provider_config "
                   f"WHERE id IN ({ph})", tuple(keys))
         return {r[0]: (r[1] or 0) for r in c.fetchall()}
+
+
+def sandbox_provider_worker_credential_ids(provider_ids) -> list[int]:
+    keys = [str(x) for x in (provider_ids or []) if x]
+    if not keys:
+        return []
+    ph = ",".join(["?"] * len(keys))
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute(f"SELECT DISTINCT credential_id FROM grape_t_sandbox_provider_workers "
+                  f"WHERE provider_id IN ({ph}) AND credential_id>0", tuple(keys))
+        return [int(r[0]) for r in (c.fetchall() or []) if r and r[0]]
+
+
+def runtime_credential_external_references(credential_ids) -> dict:
+    ids = sorted({int(x) for x in (credential_ids or []) if str(x or "").strip().isdigit()})
+    if not ids:
+        return {"install_hosts": [], "install_records": []}
+    ph = ",".join(["?"] * len(ids))
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute(f"SELECT DISTINCT credential_id FROM grape_t_install_hosts "
+                  f"WHERE credential_id IN ({ph})", tuple(ids))
+        hosts = [int(r[0]) for r in (c.fetchall() or []) if r and r[0]]
+        c.execute(f"SELECT DISTINCT credential_id FROM grape_t_install_records "
+                  f"WHERE credential_id IN ({ph})", tuple(ids))
+        records = [int(r[0]) for r in (c.fetchall() or []) if r and r[0]]
+    return {"install_hosts": hosts, "install_records": records}
 
 
 def sandbox_providers_all() -> list[tuple]:

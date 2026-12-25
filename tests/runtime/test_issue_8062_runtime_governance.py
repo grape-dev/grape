@@ -77,6 +77,7 @@ def test_same_device_same_engine_merges_and_cross_device_stays(tmp_path):
         r3 = _runtime(c3, "t8062-hermes")
 
         d = get_runtime_devices(user=_user(), q="t8062", page=1, page_size=100)
+        assert d["dedupe_scope"] == "display_only" and d["display_only"] is True
         devs = [x for x in d["devices"] if "t8062-dev-" in (x.get("device_name") or "")]
         by_dev = {x["device_name"]: x for x in devs}
         assert len(by_dev) == 2, by_dev
@@ -92,12 +93,14 @@ def test_same_device_same_engine_merges_and_cross_device_stays(tmp_path):
         assert by_dev["t8062-dev-b"]["runtimes"][0]["id"] == r3
 
         out = get_agent_runtimes(user=_user(), q="t8062")
+        assert out["dedupe_scope"] == "display_only" and out["display_only"] is True
         rows = [x for x in out["runtimes"] if "t8062-hermes" in (x.get("name") or "")]
         assert out["total"] == 2
         assert len(rows) == 2
         merged = next(x for x in rows if x["id"] == r1)
         assert len(merged["sources"]) == 2
         assert merged["duplicate_count"] == 2
+        assert merged["dedupe_scope"] == "display_only" and merged["display_only"] is True
     finally:
         _clean()
 
@@ -338,6 +341,9 @@ def test_duplicate_worker_credential_reuse_and_merge():
             kept_row = c.fetchone()
             assert kept_row[0] == keeper
             assert kept_row[1] == "global" and kept_row[2] == ""
+            c.execute("SELECT repo_key FROM grape_t_runtime_credential_repos "
+                      "WHERE credential_id=?", (keeper,))
+            assert c.fetchone() == ("gitcode:grape-dev/grape",)
             c.execute("SELECT status FROM runtime_credentials WHERE id=?", (dup,))
             assert c.fetchone() is None
             c.execute("SELECT status FROM runtime_credentials WHERE id=?", (sandbox,))
@@ -425,10 +431,17 @@ def test_purge_terminal_sandboxes_covers_expired_kill_failed():
             c = db.cursor()
             c.execute("SELECT id FROM grape_t_cloud_sandboxes WHERE id LIKE 't8062-%' ORDER BY id")
             left = {r[0] for r in c.fetchall()}
+            c.execute("SELECT detail FROM audit_logs WHERE event_type='sandbox_ledger_purged' "
+                      "AND detail LIKE ? ORDER BY seq DESC LIMIT 1", ("%t8062-killed-old%",))
+            audit_row = c.fetchone()
         assert "t8062-kf-old" not in left
         assert "t8062-killed-old" not in left
         assert "t8062-kf-fresh" in left
         assert "t8062-running-old" in left
+        assert audit_row
+        detail = json.loads(audit_row[0])
+        assert detail["providers"].get("cubesandbox", 0) >= 2
+        assert any(x["id"] == "t8062-killed-old" for x in detail["samples"])
     finally:
         _clean()
 
@@ -512,6 +525,8 @@ def test_new_raw_sql_translates_for_sqlite_and_mysql():
         "runtime_credential_merge_drop_worker",
         "sandbox_mark_expired_kill_failed_lost",
         "sandbox_purge_terminal",
+        "sandbox_expired_terminal_by_provider",
+        "sandbox_expired_terminal_samples",
     )
     sqls = [named_query_sql(n) for n in named]
     sqls.extend([
@@ -529,3 +544,198 @@ def test_new_raw_sql_translates_for_sqlite_and_mysql():
     assert "CASE WHEN" in named_query_sql("runtime_credential_device_any_row").upper()
     assert "COALESCE" in named_query_sql("sandbox_purge_terminal").upper()
     assert "NULLIF" in named_query_sql("sandbox_purge_terminal").upper()
+
+
+def test_device_and_engine_dedupe_agree_on_runtime_info():
+    from src.domains.mgmt.routes.settings import get_agent_runtimes, get_runtime_devices
+    _clean()
+    try:
+        c1 = _cred("t8062-info-c1", "t8062-info-dev", last_seen=_ts(timedelta(seconds=3)))
+        c2 = _cred("t8062-info-c2", "t8062-info-dev", last_seen=_ts(timedelta(seconds=2)))
+        r1 = _runtime(c1, "t8062-info-engine")
+        r2 = _runtime(c2, "t8062-info-engine")
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE agent_runtimes SET runtime_info=? WHERE id=?",
+                      (json.dumps({"engine_type": "codex"}), r1))
+            c.execute("UPDATE agent_runtimes SET runtime_info=? WHERE id=?",
+                      (json.dumps({"engine_type": "codex"}), r2))
+            db.commit()
+        d = get_runtime_devices(user=_user(), q="t8062-info", page=1, page_size=100)
+        dev = next(x for x in d["devices"]
+                   if x.get("device_name") == "t8062-info-dev")
+        assert len(dev["runtimes"]) == 1
+        assert dev["runtimes"][0]["runtime_info"] == json.dumps({"engine_type": "codex"})
+        out = get_agent_runtimes(user=_user(), q="t8062-info")
+        rows = [x for x in out["runtimes"] if x.get("name") == "t8062-info-engine"]
+        assert len(rows) == 1 and rows[0]["duplicate_count"] == 2
+    finally:
+        _clean()
+
+
+def test_merge_owner_resolution_fails_closed_and_does_not_swallow_programming_errors(monkeypatch):
+    from src.domains.runtime import public as rt_pub
+    from src.domains.mgmt import public as mgmt_pub
+    _clean()
+    try:
+        dup = _cred("t8062-own-dup", "t8062-own-dev", scope="user", owner="")
+        keeper = _cred("t8062-own-keep", "t8062-own-dev", scope="user", owner="",
+                       owner_id="")
+        rid = _runtime(dup, "t8062-own-engine")
+        res = rt_pub.merge_duplicate_worker_credentials(dry_run=False)
+        grp = next(g for g in res["groups"] if g["device_name"] == "t8062-own-dev")
+        assert grp.get("skipped") == "owner_unresolved"
+        assert res["deleted_credentials"] == 0
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?", (rid,))
+            assert int(c.fetchone()[0]) == dup
+            c.execute("SELECT COUNT(*) FROM runtime_credentials WHERE id IN (?,?)",
+                      (dup, keeper))
+            assert int(c.fetchone()[0]) == 2
+
+        def _programming_error(*_args, **_kwargs):
+            raise ValueError("bad owner resolver input")
+
+        monkeypatch.setattr(mgmt_pub, "account_id_by_username_first_any",
+                            _programming_error)
+        dup2 = _cred("t8062-own2-dup", "t8062-own2-dev", scope="user",
+                     owner="t8062-own2-missing")
+        _cred("t8062-own2-keep", "t8062-own2-dev", scope="user",
+              owner="t8062-own2-missing")
+        with pytest.raises(ValueError):
+            rt_pub.merge_duplicate_worker_credentials(dry_run=False)
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT status FROM runtime_credentials WHERE id=?", (dup2,))
+            assert c.fetchone() == ("active",)
+    finally:
+        _clean()
+
+
+def test_merge_aborts_on_unrepointable_runtime_conflict_or_external_ref(monkeypatch):
+    from src.domains.runtime import public as rt_pub
+    from src.domains.mgmt import public as mgmt_pub
+    _clean()
+    try:
+        dup = _cred("t8062-conf-dup", "t8062-conf-dev")
+        keeper = _cred("t8062-conf-keep", "t8062-conf-dev")
+        rid = _runtime(dup, "t8062-conf-engine")
+        _runtime(keeper, "t8062-conf-engine")
+        with pytest.raises(RuntimeError):
+            rt_pub.merge_duplicate_worker_credentials(dry_run=False)
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?", (rid,))
+            assert int(c.fetchone()[0]) == dup
+            c.execute("SELECT COUNT(*) FROM runtime_credentials WHERE id IN (?,?)",
+                      (dup, keeper))
+            assert int(c.fetchone()[0]) == 2
+
+        _clean()
+        dup2 = _cred("t8062-ext-dup", "t8062-ext-dev")
+        keeper2 = _cred("t8062-ext-keep", "t8062-ext-dev")
+        _runtime(dup2, "t8062-ext-engine")
+        _runtime(keeper2, "t8062-ext-other")
+        monkeypatch.setattr(mgmt_pub, "runtime_credential_external_references",
+                            lambda ids: {"install_hosts": [int(ids[0])],
+                                         "install_records": []})
+        with pytest.raises(RuntimeError):
+            rt_pub.merge_duplicate_worker_credentials(dry_run=False)
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT status FROM runtime_credentials WHERE id=?", (dup2,))
+            assert c.fetchone() == ("active",)
+    finally:
+        _clean()
+
+
+def test_merge_skips_group_referenced_by_provider_worker(monkeypatch):
+    from src.domains.runtime import public as rt_pub
+    from src.domains.mgmt import public as mgmt_pub
+    _clean()
+    try:
+        dup = _cred("t8062-pw-dup", "t8062-pw-dev")
+        keeper = _cred("t8062-pw-keep", "t8062-pw-dev")
+        _runtime(dup, "t8062-pw-engine")
+        _runtime(keeper, "t8062-pw-other")
+        monkeypatch.setattr(mgmt_pub, "sandbox_provider_worker_credential_ids",
+                            lambda _pids: [dup])
+        res = rt_pub.merge_duplicate_worker_credentials(dry_run=False)
+        grp = next(g for g in res["groups"] if g["device_name"] == "t8062-pw-dev")
+        assert grp.get("skipped") == "sandbox_provider_ref"
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT status FROM runtime_credentials WHERE id=?", (dup,))
+            assert c.fetchone() == ("active",)
+    finally:
+        _clean()
+
+
+def test_archive_skips_referenced_runtime_and_reference_query_failure(monkeypatch):
+    from src.domains.runtime.engine.engine_select import soft_archive_zombie_runtime
+    from src.domains.mgmt import public as mgmt_pub
+    _clean()
+    try:
+        cid = _cred("t8062-arc-ref", "t8062-arc-dev")
+        rid = _runtime(cid, "t8062-arc-engine")
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, repo_key, "
+                "agent_type, status) VALUES (?,?,?,?,?,?,?)",
+                ("t8062-arc-task", f"t8062-arc-sess-{rid}", rid, "work",
+                 "gitcode:grape-dev/grape", "coding", "running"))
+            db.commit()
+            assert soft_archive_zombie_runtime(c, rid, "t8062-arc-engine") is False
+            c.execute("SELECT detached_from_scenes_at FROM agent_runtimes WHERE id=?", (rid,))
+            assert not c.fetchone()[0]
+            c.execute("UPDATE agent_tasks SET status='completed' WHERE id=?", ("t8062-arc-task",))
+            db.commit()
+
+            def _boom():
+                raise RuntimeError("scene query failed")
+
+            monkeypatch.setattr(mgmt_pub, "list_active_scene_bindings", _boom)
+            assert soft_archive_zombie_runtime(c, rid, "t8062-arc-engine") is False
+            c.execute("SELECT detached_from_scenes_at FROM agent_runtimes WHERE id=?", (rid,))
+            assert not c.fetchone()[0]
+    finally:
+        _clean()
+
+
+def test_merge_owner_lookup_db_error_falls_back_to_valid_owner_id(monkeypatch):
+    import sqlite3
+    from src.domains.runtime import public as rt_pub
+    from src.domains.mgmt import public as mgmt_pub
+    _clean()
+    acct_id = "t8062-fb-acc"
+    uname = "t8062-fb-user"
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute("INSERT OR REPLACE INTO grape_accounts (id, username) VALUES (?,?)",
+                      (acct_id, uname))
+            db.commit()
+        dup = _cred("t8062-fb-dup", "t8062-fb-dev", scope="user", owner=uname,
+                    owner_id=acct_id)
+        keeper = _cred("t8062-fb-keep", "t8062-fb-dev", scope="user", owner=uname,
+                       owner_id=acct_id)
+        rid = _runtime(dup, "t8062-fb-engine")
+        _runtime(keeper, "t8062-fb-other-1")
+        _runtime(keeper, "t8062-fb-other-2")
+
+        def _db_error(*_args, **_kwargs):
+            raise sqlite3.OperationalError("lookup unavailable")
+
+        monkeypatch.setattr(mgmt_pub, "account_id_by_username_first_any", _db_error)
+        res = rt_pub.merge_duplicate_worker_credentials(dry_run=False)
+        assert res["deleted_credentials"] >= 1
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT credential_id, owner_id FROM agent_runtimes WHERE id=?", (rid,))
+            row = c.fetchone()
+            assert int(row[0]) == keeper
+            assert str(row[1]) == acct_id
+    finally:
+        _clean()

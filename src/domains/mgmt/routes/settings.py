@@ -37,6 +37,16 @@ from src.kernel.repo_key import from_repo_key
 from src.domains.mgmt import provider_credential_ref as _provider_repo
 from src.domains.runtime import public as _rt
 
+from src.domains.mgmt.runtime_dedupe import (
+    archive_policy as _archive_policy,
+    dedupe_runtime_rows as _dedupe_runtime_rows,
+    engine_dedupe_key as _engine_dedupe_key,
+    merge_device_rows as _merge_device_rows,
+    runtime_device_key as _runtime_device_key,
+    runtime_effective_online as _runtime_effective_online,
+    runtime_source_view as _runtime_source_view,
+)
+
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
@@ -1519,12 +1529,14 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                 "avail_scopes": _avail_scopes, "avail_types": _avail_types,
                 "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
                 "facets": facets, "health_stats": health_stats,
+                "dedupe_scope": "display_only", "display_only": True,
                 "archive_policy": archive_policy, "archived_total": archived_total}
     _attach_engine_models(visible_runtimes)
     return {"runtimes": visible_runtimes, "devices": devices, "total": total_runtimes,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
             "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
             "facets": facets, "health_stats": health_stats,
+            "dedupe_scope": "display_only", "display_only": True,
             "archive_policy": archive_policy, "archived_total": archived_total}
 
 def _engine_type_of(rt: dict) -> str:
@@ -1550,15 +1562,6 @@ def _runtime_health(rt: dict, now: float) -> str:
     if rt.get("installed") and rt.get("healthy"):
         return "online"
     return "offline"
-
-def _runtime_effective_online(rt: dict, now: float) -> bool:
-    _health = rt.get("health")
-    if not _health:
-        _health = _runtime_health(rt, now)
-    return (_health == "online"
-            and bool(rt.get("installed", True))
-            and bool(rt.get("healthy", True)))
-
 
 _DEVICE_ONLINE_WINDOW = 60
 
@@ -1729,147 +1732,6 @@ def _rt_in_range(scope: str, owner: str, is_local: bool, rt_range: str, uname: s
         return (owner or "") == uname and (scope or "global") == "user"
     return True
 
-def _runtime_device_key(rt: dict) -> str:
-    dn = str(rt.get("device_name") or "").strip().lower()
-    if not dn:
-        dn = str(rt.get("host_name") or rt.get("source_device_name") or "").strip().lower()
-    if dn:
-        return "dev:" + dn
-    return f"cred:{int(rt.get('credential_id') or rt.get('source_credential_id') or 0)}"
-
-
-def _engine_dedupe_key(rt: dict) -> str:
-    from src.domains.runtime.engine.instances import (
-        canonical_engine_of_runtime,
-        normalize_engine_name,
-    )
-    raw = str(rt.get("engine") or rt.get("name") or "")
-    canon = canonical_engine_of_runtime(raw, rt.get("runtime_info"))
-    if canon:
-        return canon.lower()
-    return (normalize_engine_name(raw) or raw).strip().lower()
-
-
-def _runtime_source_view(rt: dict) -> dict:
-    return {
-        "id": rt.get("id"),
-        "name": rt.get("name") or "",
-        "version": rt.get("version") or "",
-        "status": rt.get("status") or "offline",
-        "health": rt.get("health") or rt.get("status") or "offline",
-        "effective": bool(rt.get("effective")),
-        "last_seen_at": rt.get("last_seen_at") or "",
-        "credential_id": int(rt.get("credential_id") or rt.get("source_credential_id") or 0),
-        "credential_name": rt.get("credential_name") or rt.get("source_credential_name") or rt.get("worker_name") or "",
-        "device_name": rt.get("device_name") or rt.get("source_device_name") or "",
-    }
-
-
-def _runtime_primary_rank(rt: dict, now: float) -> tuple:
-    from src.domains.runtime.public import parse_dt
-    return (
-        1 if _runtime_effective_online(rt, now) else 0,
-        parse_dt(rt.get("last_seen_at")) or 0.0,
-        int(rt.get("id") or 0),
-    )
-
-
-def _dedupe_runtime_rows(items: list, now: float) -> list:
-    groups: dict = {}
-    for rt in items:
-        key = (_runtime_device_key(rt), _engine_dedupe_key(rt))
-        groups.setdefault(key, []).append(rt)
-    out = []
-    for group in groups.values():
-        primary = max(group, key=lambda rt: _runtime_primary_rank(rt, now))
-        sources = [_runtime_source_view(rt) for rt in group]
-        row = dict(primary)
-        row["sources"] = sources
-        row["duplicate_count"] = len(group)
-        row["merged_from_ids"] = [
-            src["id"] for src in sources if src["id"] != primary.get("id")
-        ]
-        out.append(row)
-    return out
-
-
-def _device_primary_rank(d: dict, now: float) -> tuple:
-    from src.domains.runtime.public import parse_dt
-    runs = d.get("runtimes") or []
-    ts = parse_dt(d.get("last_seen_at")) or 0.0
-    for rt in runs:
-        _ts = parse_dt(rt.get("last_seen_at")) or 0.0
-        if _ts > ts:
-            ts = _ts
-    cid = int(d.get("credential_id") or 0)
-    return (
-        1 if any(rt.get("effective") for rt in runs) else 0,
-        ts,
-        1 if cid > 0 else 0,
-        -cid,
-    )
-
-
-def _merge_device_rows(devices: list, now: float) -> list:
-    groups: dict = {}
-    for d in devices:
-        key = _runtime_device_key({
-            "device_name": d.get("device_name"),
-            "credential_id": d.get("credential_id"),
-            "host_name": d.get("host_name"),
-        })
-        groups.setdefault(key, []).append(d)
-    merged = []
-    for group in groups.values():
-        primary = dict(max(group, key=lambda d: _device_primary_rank(d, now)))
-        cred_sources = []
-        all_runtimes = []
-        for d in group:
-            cred_sources.append({
-                "credential_id": int(d.get("credential_id") or 0),
-                "name": d.get("name") or "",
-                "device_name": d.get("device_name") or "",
-                "scope": d.get("scope") or "",
-                "owner": d.get("owner") or "",
-                "cred_type": d.get("cred_type") or "worker",
-                "credential_status": d.get("credential_status") or "active",
-                "health": d.get("health") or "offline",
-                "last_seen_at": d.get("last_seen_at") or "",
-                "runtime_count": len(d.get("runtimes") or []),
-            })
-            for rt in d.get("runtimes") or []:
-                item = dict(rt)
-                item["credential_id"] = int(
-                    rt.get("credential_id") or rt.get("source_credential_id")
-                    or d.get("credential_id") or 0)
-                item["credential_name"] = (
-                    rt.get("credential_name") or rt.get("source_credential_name")
-                    or d.get("name") or "")
-                item["device_name"] = (
-                    rt.get("device_name") or rt.get("source_device_name")
-                    or d.get("device_name") or "")
-                item["worker_name"] = item["credential_name"]
-                item["worker_ip"] = rt.get("worker_ip") or d.get("worker_ip") or ""
-                if d is not group[0] or d.get("credential_id") != primary.get("credential_id"):
-                    item.setdefault("source_credential_id", d.get("credential_id") or 0)
-                    item.setdefault("source_credential_name", d.get("name") or "")
-                    item.setdefault("source_device_name", d.get("device_name") or "")
-                all_runtimes.append(item)
-        primary["runtimes"] = _dedupe_runtime_rows(all_runtimes, now)
-        primary["sources"] = cred_sources
-        primary["source_count"] = len(cred_sources)
-        primary["credential_ids"] = sorted({
-            s["credential_id"] for s in cred_sources if s.get("credential_id") is not None
-        })
-        merged.append(primary)
-    return merged
-
-
-def _archive_policy() -> dict:
-    from src.domains.runtime.engine.engine_select import engine_archive_policy
-    return engine_archive_policy()
-
-
 def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_users: set,
                            local_runtimes: list, now: float,
                            include_archived: bool = False) -> list:
@@ -1911,6 +1773,7 @@ def _build_runtime_devices(db, db_lock, cred_map, visible_credential, valid_user
              "scene_tags": _json.loads(x[10]) if len(x) > 10 and x[10] else ["default"],
              "alias": x[11] or "" if len(x) > 11 else "",
              "detached_from_scenes_at": (x[12] or "") if len(x) > 12 else "",
+             "runtime_info": (x[13] or "") if len(x) > 13 else "",
              "credential_id": int(cid),
              "credential_name": cred.get("name", ""),
              "device_name": cred.get("device_name", "")}
@@ -2151,11 +2014,13 @@ def get_runtime_devices(user: dict = Depends(require_org_member), page: int = 1,
         return {"devices": paged_devices, "total": total, "page": _page, "page_size": page_size,
                 "avail_scopes": _avail_scopes, "avail_types": _avail_types,
                 "facets": facets, "health_stats": health_stats,
+                "dedupe_scope": "display_only", "display_only": True,
                 "archive_policy": archive_policy,
                 "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
     return {"devices": devices, "total": total,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
             "facets": facets, "health_stats": health_stats,
+            "dedupe_scope": "display_only", "display_only": True,
             "archive_policy": archive_policy,
             "avail_sandbox_types": _avail_sandbox_types, "has_non_sandbox": _has_non_sandbox}
 
@@ -4158,11 +4023,8 @@ def _template_engine_visibility(user: dict, is_admin: bool, is_cloud_worker: boo
         cinfo.get("owner_id", ""), cinfo.get("repo_key", ""), ()))
 
 
-def _collect_template_binding_context(rows: list, user: dict, is_admin: bool,
-                                      is_cloud_worker: bool):
+def _load_template_binding_rows(rows: list):
     from src.kernel.bulk_read import reader
-    from src.domains.runtime.engine.instances import canonical_engine_of_runtime
-    from src.domains.runtime.public import derive_runtime_health, parse_dt
     _tpl_provider_pids = sorted({
         str(r.get("provider_id")) for r in rows if r.get("provider_id")
     })
@@ -4195,20 +4057,26 @@ def _collect_template_binding_context(rows: list, user: dict, is_admin: bool,
         if _tpl_ids:
             c.execute(_tpl_binding_rows_sql(len(_tpl_ids)), tuple(_tpl_ids))
             _bind_rows = c.fetchall() or []
-    _allowed_cred_ids = sorted({
-        int(cid) for creds in _tpl_pid_creds.values() for cid in creds
-    })
-    _binding_engine_names = sorted({
-        str(_et).strip() for _pid, _et, _tid, _bst in _bind_rows
-        if str(_et or "").strip()
-    })
-    _cred_rows = _rt.template_engine_credentials_by_ids(_allowed_cred_ids)
+    return {
+        "provider_ids": _tpl_provider_pids,
+        "pid_cred": _tpl_pid_cred,
+        "pid_creds": _tpl_pid_creds,
+        "template_ids": _tpl_ids,
+        "binding_rows": _bind_rows,
+    }
+
+
+def _aggregate_template_runtime_candidates(allowed_cred_ids: list,
+                                            binding_engine_names: list) -> dict:
+    from src.domains.runtime.engine.instances import canonical_engine_of_runtime
+    from src.domains.runtime.public import derive_runtime_health, parse_dt
+    _cred_rows = _rt.template_engine_credentials_by_ids(allowed_cred_ids)
     _rt_rows = (_rt.template_engine_runtimes_by_credentials(
-        _allowed_cred_ids, _binding_engine_names)
-        if _binding_engine_names else [])
-    _tpl_cred_info = {}
+        allowed_cred_ids, binding_engine_names)
+        if binding_engine_names else [])
+    _cred_info = {}
     for r in _cred_rows:
-        _tpl_cred_info[int(r[0])] = {
+        _cred_info[int(r[0])] = {
             "name": r[1] or "", "device_name": r[2] or "",
             "status": r[3] or "", "cred_type": r[4] or "worker",
             "scope": (r[5] if len(r) > 5 else "") or "",
@@ -4216,6 +4084,42 @@ def _collect_template_binding_context(rows: list, user: dict, is_admin: bool,
             "owner_id": (r[7] if len(r) > 7 else "") or "",
             "repo_key": (r[8] if len(r) > 8 else "") or "",
         }
+    _engine_rts: dict = {}
+    for _rid, _rname, _rcid, _rstatus, _rhealthy, _rinst, _rlast, _rdet in _rt_rows:
+        if _rdet:
+            continue
+        _rkey = (canonical_engine_of_runtime(_rname, None) or str(_rname or "")).lower()
+        _rhealth = derive_runtime_health(_rstatus, _rlast, None)
+        _eff = (_rhealth == "online" and bool(_rhealthy) and bool(_rinst)
+                and (_cred_info.get(int(_rcid or 0), {}).get("status") == "active"))
+        _engine_rts.setdefault(_rkey, []).append({
+            "id": _rid, "credential_id": int(_rcid or 0),
+            "effective": bool(_eff),
+            "last_seen_at": _rlast or "",
+            "_ts": parse_dt(_rlast) or 0.0,
+        })
+    return {"cred_info": _cred_info, "engine_rts": _engine_rts}
+
+
+def _collect_template_binding_context(rows: list, user: dict, is_admin: bool,
+                                      is_cloud_worker: bool):
+    _bind_data = _load_template_binding_rows(rows)
+    if _bind_data is None:
+        return None
+    _tpl_pid_cred = _bind_data["pid_cred"]
+    _tpl_pid_creds = _bind_data["pid_creds"]
+    _bind_rows = _bind_data["binding_rows"]
+    _allowed_cred_ids = sorted({
+        int(cid) for creds in _tpl_pid_creds.values() for cid in creds
+    })
+    _binding_engine_names = sorted({
+        str(_et).strip() for _pid, _et, _tid, _bst in _bind_rows
+        if str(_et or "").strip()
+    })
+    _runtime_data = _aggregate_template_runtime_candidates(
+        _allowed_cred_ids, _binding_engine_names)
+    _tpl_cred_info = _runtime_data["cred_info"]
+    _tpl_engine_rts = _runtime_data["engine_rts"]
     _visible_cred = _template_engine_visibility(user, is_admin, is_cloud_worker)
 
     def _cred_visible(cid) -> bool:
@@ -4226,21 +4130,7 @@ def _collect_template_binding_context(rows: list, user: dict, is_admin: bool,
             return True
         return _visible_cred(int(cid or 0), cinfo)
 
-    _tpl_engine_rts: dict = {}
-    for _rid, _rname, _rcid, _rstatus, _rhealthy, _rinst, _rlast, _rdet in _rt_rows:
-        if _rdet:
-            continue
-        _rkey = (canonical_engine_of_runtime(_rname, None) or str(_rname or "")).lower()
-        _rhealth = derive_runtime_health(_rstatus, _rlast, None)
-        _eff = (_rhealth == "online" and bool(_rhealthy) and bool(_rinst)
-                and (_tpl_cred_info.get(int(_rcid or 0), {}).get("status") == "active"))
-        _tpl_engine_rts.setdefault(_rkey, []).append({
-            "id": _rid, "credential_id": int(_rcid or 0),
-            "effective": bool(_eff),
-            "last_seen_at": _rlast or "",
-            "_ts": parse_dt(_rlast) or 0.0,
-        })
-    _tpl_id_set = set(_tpl_ids)
+    _tpl_id_set = set(_bind_data["template_ids"])
     _bind_map = {}
     for _pid, _et, _tid, _bst in _bind_rows:
         if _tid in _tpl_id_set:

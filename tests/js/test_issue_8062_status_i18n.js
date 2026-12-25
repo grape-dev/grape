@@ -17,6 +17,8 @@ assert.ok(!/tr\('source_status',\s*\{\s*status:\s*t\.source_status\s*\}\s*\)/.te
 assert.ok(TPL.includes('boundEngines(t)'), 'template engine list must use bound engine summary');
 assert.ok(TPL.includes("tr('no_engines')"), 'template must show no-engines label');
 assert.ok(TPL.includes("tr('engine_count'"), 'template must show bound engine count');
+assert.ok(!TPL.includes('engine_name: e,'), 'template fallback must not use raw engine key as display name');
+assert.ok(TPL.includes("b.engine_name || engineName(b.engine)"), 'template must fall back to engineName helper');
 
 assert.ok(OBS.includes('sbxStateLabel(s.state)'), 'observability sandbox state must use label helper');
 assert.ok(!/\{\{\s*s\.state\s*\n?\s*\}\}/.test(OBS), 'observability must not render raw sandbox state');
