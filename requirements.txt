@@ -55,3 +55,5 @@ opentelemetry-instrumentation-httpx>=0.48b0,<1
 SQLAlchemy>=2.0
 # Issue #5214: chat file attachments (.xlsx/.xlsm parsing)
 openpyxl>=3.1
+# AG-UI 1.0 protocol for task event stream
+ag-ui-protocol>=1.0,<2

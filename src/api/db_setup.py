@@ -20,6 +20,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_SLO_SNAPSHOTS_DDL,
     _OBS_LOG_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
+    _OBS_DASHBOARD_LAYOUTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
     _OBS_INCIDENT_WINDOWS_DDL,
     _OBS_INCIDENT_ISSUES_DDL,
@@ -601,6 +602,7 @@ _NEW_TABLES.extend([
 
 _NEW_TABLES.extend([
     ("obs_log", _OBS_LOG_DDL),
+    ("grape_t_obs_dashboard_layouts", _OBS_DASHBOARD_LAYOUTS_DDL),
 ])
 
 _NEW_TABLES.extend([
@@ -12465,4 +12467,31 @@ register_migration(
     kind="safe",
     domains=("mgmt",),
     fn=migrate_audit_operator_width,
+)
+
+
+
+def _fn_create_obs_dashboard_layouts() -> None:
+    with db_lock:
+        db.execute(_OBS_DASHBOARD_LAYOUTS_DDL)
+
+
+def _postcheck_create_obs_dashboard_layouts() -> None:
+    from src.kernel.session_manager import db as _db
+    conn = _migration_conn("insight", default=_db)
+    c = conn.cursor()
+    if not _table_present(c, "grape_t_obs_dashboard_layouts"):
+        raise RuntimeError(
+            "202612090005 post_check 未收敛：grape_t_obs_dashboard_layouts 缺表"
+            "（不盖章，下次启动重试）")
+    log.info("202612090005 post_check 通过：grape_t_obs_dashboard_layouts 在位")
+
+
+register_migration(
+    version="202612090005",
+    name="create-obs-dashboard-layouts",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_create_obs_dashboard_layouts,
+    post_check=_postcheck_create_obs_dashboard_layouts,
 )
