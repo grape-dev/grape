@@ -51,8 +51,6 @@ def test_filter_repos_only_assembles_repos_in_the_list(monkeypatch):
             return {}
 
         monkeypatch.setattr(user_db, "get_user_repo_favorites", lambda uid: {})
-        monkeypatch.setattr(user_db, "get_user_repo_group_assignments", lambda uid: {})
-        monkeypatch.setattr(user_db, "get_user_repo_groups_map", lambda uid: {})
         monkeypatch.setattr(user_db, "managed_repo_credential_states", _cred)
         monkeypatch.setattr(user_db, "get_webhook_url", lambda: "")
         monkeypatch.setattr(credential_health, "push_credential_health_bulk", _health)
@@ -129,8 +127,10 @@ def test_push_credential_health_bulk_prefetches_targets_once(monkeypatch):
                              bot_gitcode_token=_encrypt_repo_secret("tok-bulk"))
             db.commit()
 
+        from src.domains.mgmt import public as mgmt_public
+
         calls = []
-        real_targets = user_db.managed_repo_push_targets_bulk
+        real_targets = mgmt_public.repo_credential_targets_map
 
         def _targets(ks):
             calls.append(list(ks))
@@ -142,7 +142,7 @@ def test_push_credential_health_bulk_prefetches_targets_once(monkeypatch):
         def _forbidden_single(repo_key):
             raise AssertionError(f"bulk projection must not read bot credential per repo: {repo_key}")
 
-        monkeypatch.setattr(user_db, "managed_repo_push_targets_bulk", _targets)
+        monkeypatch.setattr(mgmt_public, "repo_credential_targets_map", _targets)
         monkeypatch.setattr(credential_health, "_target", _forbidden_target)
         monkeypatch.setattr(user_db, "repo_has_bot_credential", _forbidden_single)
         monkeypatch.setattr(repos_route, "_member_org_ids", lambda uid: set())

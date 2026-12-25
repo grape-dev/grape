@@ -2679,29 +2679,6 @@ def repo_has_bot_credential(repo_key: str) -> bool:
     return bool(_repo_bot_token_value(repo_key))
 
 
-def managed_repo_push_targets_bulk(repo_keys) -> dict[str, tuple[str, str]]:
-    """批量读取托管仓推送凭据归属 ``{repo_key: (host_user_id, bot_token_status)}``。"""
-    from src.kernel.bulk_read import reader
-    from src.kernel.bulk_read import SQL_IN_TERMS
-    from src.kernel.repo_key import to_repo_key
-    keys = sorted({to_repo_key(k) for k in (repo_keys or []) if k})
-    out: dict[str, tuple[str, str]] = {}
-    if not keys:
-        return out
-    with reader("mgmt") as c:
-        for start in range(0, len(keys), SQL_IN_TERMS):
-            chunk = keys[start:start + SQL_IN_TERMS]
-            ph = ",".join("?" * len(chunk))
-            c.execute(
-                "SELECT repo_key, COALESCE(host_user_id,''), COALESCE(bot_token_status,'') "
-                f"FROM managed_repos WHERE repo_key IN ({ph})",
-                tuple(chunk),
-            )
-            for r in c.fetchall():
-                out[str(r[0])] = (str(r[1] or ""), str(r[2] or ""))
-    return out
-
-
 def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
     """批量判定仓库级 bot 凭据存在性（与 repo_has_bot_credential 同口径，消除逐仓 N+1）。"""
     from src.kernel import ddl_safety as _ddl
@@ -2761,19 +2738,6 @@ def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
         except Exception as e:  # noqa: BLE001 - 读失败按无凭据，不阻断列表
             log.warning(f"repo_has_bot_credential_bulk: rc lookup failed: {e}")
     return out
-
-
-def get_repo_bot_token_by_key(repo_key: str) -> str:
-    """按带前缀 repo_key 直接读仓库级 bot token（同名仓跨平台时不猜平台）。
-
-    与 ``repo_has_bot_credential`` 共用同一单仓读序；不走 owner/repo 候选探测，
-    避免 github:o/r 与 gitcode:o/r 并存时读到另一平台的令牌。
-    """
-    from src.kernel.repo_key import to_repo_key
-    _rk = to_repo_key(repo_key) if repo_key else ""
-    if not _rk:
-        return ""
-    return _repo_bot_token_value(_rk)
 
 
 def _repo_bot_token_value(repo_key: str) -> str:
