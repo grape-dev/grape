@@ -41,6 +41,30 @@ class MgmtServiceRemote(MgmtService):
     def authz_check(self, payload: dict) -> dict:
         return self.client.post("/internal/authz/check", json_data=payload)
 
+    def _vcs_role_remote_unavailable(self, method: str) -> NoReturn:
+        raise RuntimeError(
+            f"vcs role sync {method} requires the mgmt Local provider; "
+            "remote mgmt contract is not enabled for authz writes")
+
+    def vcs_role_parse_member_event(self, provider: str, repo_key: str,
+                                    event_header: str, payload: dict) -> dict | None:
+        self._vcs_role_remote_unavailable("parse_member_event")
+
+    def vcs_role_handle_member_event(self, provider: str, repo_key: str,
+                                     event_header: str, payload: dict) -> dict:
+        self._vcs_role_remote_unavailable("handle_member_event")
+
+    def vcs_role_repo_scope_for(self, repo_key: str) -> str:
+        self._vcs_role_remote_unavailable("repo_scope_for")
+
+    def vcs_role_migrate_repo(self, old_repo_key: str, new_repo_key: str, *,
+                              old_scope: str = "", new_scope: str = "") -> dict:
+        self._vcs_role_remote_unavailable("migrate_repo_authz")
+
+    def vcs_role_enqueue_repo_users(self, repo_key: str, *, trigger: str = "",
+                                    extra_users=None) -> int:
+        self._vcs_role_remote_unavailable("enqueue_repo_users")
+
     def get_agent_session(self, repo_key: str, agent_type: str) -> dict:
         return self.client.get(f"/internal/sessions/{repo_key}/{agent_type}")
 

@@ -483,10 +483,11 @@ def _handle_repo_renamed(payload: dict, provider: str) -> dict:
               "old_repo_key": old_repo_key, "new_full_name": new_full}
     old_scope = ""
     try:
-        from src.domains.authz.vcs_role_sync import repo_scope_for
+        from src.kernel.gsb.provider import get_service
         from src.kernel.repo_key import to_repo_key
 
-        old_scope = repo_scope_for(to_repo_key(old_repo_key))
+        old_scope = get_service("mgmt").vcs_role_repo_scope_for(
+            to_repo_key(old_repo_key))
     except Exception as e:  # noqa: BLE001
         log.warning(f"Webhook repo-renamed: resolve old scope failed {old_repo_key}: {e}")
     try:
@@ -503,16 +504,15 @@ def _handle_repo_renamed(payload: dict, provider: str) -> dict:
 
     new_repo_key = f"{prov}:{new_full}"
     try:
-        from src.domains.authz.vcs_role_sync import (
-            enqueue_repo_users, migrate_repo_authz, repo_scope_for,
-        )
+        from src.kernel.gsb.provider import get_service
         from src.kernel.repo_key import to_repo_key
 
-        new_scope = repo_scope_for(to_repo_key(new_repo_key))
+        _mgmt = get_service("mgmt")
+        new_scope = _mgmt.vcs_role_repo_scope_for(to_repo_key(new_repo_key))
         if old_scope and new_scope and old_scope != new_scope:
-            result["authz_migrated"] = migrate_repo_authz(
+            result["authz_migrated"] = _mgmt.vcs_role_migrate_repo(
                 old_repo_key, new_repo_key, old_scope=old_scope, new_scope=new_scope)
-        enqueue_repo_users(new_repo_key, trigger="org-rename")
+        _mgmt.vcs_role_enqueue_repo_users(new_repo_key, trigger="org-rename")
     except Exception as e:  # noqa: BLE001 - 权限同步不得阻断改名业务
         log.warning(f"Webhook repo-renamed: authz sync failed {old_repo_key} -> "
                     f"{new_repo_key}: {e}")
@@ -3141,8 +3141,9 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
 
     _repo_key = f"gitcode:{repo}"
     try:
-        from src.domains.authz.vcs_role_sync import parse_member_event
-        _member = parse_member_event("gitcode", _repo_key, event_header, payload)
+        from src.kernel.gsb.provider import get_service
+        _member = get_service("mgmt").vcs_role_parse_member_event(
+            "gitcode", _repo_key, event_header, payload)
     except Exception as _me:
         log.warning(f"Webhook member parse failed repo={repo}: {_me}")
         _member = None
@@ -3298,8 +3299,9 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
 
     _gh_repo_key = f"github:{repo}"
     try:
-        from src.domains.authz.vcs_role_sync import parse_member_event
-        _member = parse_member_event("github", _gh_repo_key, event_header, payload)
+        from src.kernel.gsb.provider import get_service
+        _member = get_service("mgmt").vcs_role_parse_member_event(
+            "github", _gh_repo_key, event_header, payload)
     except Exception as _me:
         log.warning(f"GitHub Webhook member parse failed repo={repo}: {_me}")
         _member = None

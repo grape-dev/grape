@@ -46,12 +46,21 @@ AUTHZ_DB_CONNECT_TIMEOUT_SECONDS = _connect_timeout_seconds()
 
 
 def target() -> str:
-    """连接目标：优先 DSN，其次 sqlite 路径，最后本地默认文件。"""
-    return (
-        os.environ.get("GRAPE_AUTHZ_DSN", "").strip()
-        or os.environ.get("GRAPE_AUTHZ_DB", "").strip()
-        or "grape_authz.sqlite"
-    )
+    """连接目标：优先 DSN，其次 sqlite 路径，最后 mgmt 自有 DSN / 本地默认文件。"""
+    explicit = (os.environ.get("GRAPE_AUTHZ_DSN", "").strip()
+                or os.environ.get("GRAPE_AUTHZ_DB", "").strip())
+    if explicit:
+        return explicit
+    try:
+        from src.kernel import db_registry
+
+        if db_registry.lib_enabled():
+            mgmt_dsn = db_registry.dsn_of("mgmt")
+            if mgmt_dsn:
+                return mgmt_dsn
+    except Exception:  # noqa: BLE001
+        pass
+    return "grape_authz.sqlite"
 
 
 def _split_sql(script: str) -> list[str]:

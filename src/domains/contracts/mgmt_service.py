@@ -17,6 +17,30 @@ class MgmtService(ABC):
         """授权 PDP 判定（只读语义；mgmt 本地执行，远端经 GSB authz/check）。"""
 
     @abstractmethod
+    def vcs_role_parse_member_event(self, provider: str, repo_key: str,
+                                    event_header: str, payload: dict) -> dict | None:
+        """VCS 成员事件解析（纯解析；mgmt 本地执行）。"""
+
+    @abstractmethod
+    def vcs_role_handle_member_event(self, provider: str, repo_key: str,
+                                     event_header: str, payload: dict) -> dict:
+        """VCS 成员事件入队/待映射登记（mgmt 本地执行，写 authz 库）。"""
+
+    @abstractmethod
+    def vcs_role_repo_scope_for(self, repo_key: str) -> str:
+        """repo_key → authz 作用域（mgmt 本地解析）。"""
+
+    @abstractmethod
+    def vcs_role_migrate_repo(self, old_repo_key: str, new_repo_key: str, *,
+                              old_scope: str = "", new_scope: str = "") -> dict:
+        """仓库改名后迁移 authz 快照与绑定（mgmt 本地执行，写 authz 库）。"""
+
+    @abstractmethod
+    def vcs_role_enqueue_repo_users(self, repo_key: str, *, trigger: str = "",
+                                    extra_users=None) -> int:
+        """仓库改名/组织变更后为用户入队 VCS 角色同步（mgmt 本地执行）。"""
+
+    @abstractmethod
     def get_repo_webhook_config(self, repo_key: str) -> dict:
         """B 校验 webhook token——返回 repo_key, webhook_token, bot_username, org_id, webhook_id。
 

@@ -27,6 +27,92 @@ def env(tmp_path, monkeypatch):
     db.reset()
 
 
+def test_authz_db_target_uses_mgmt_dsn_in_lib_topology(monkeypatch):
+    from src.domains.authz import db as azdb
+
+    monkeypatch.delenv("GRAPE_AUTHZ_DSN", raising=False)
+    monkeypatch.delenv("GRAPE_AUTHZ_DB", raising=False)
+    monkeypatch.setenv("GRAPE_DOMAIN_LIB", "1")
+    monkeypatch.setenv("GRAPE_DSN_MGMT", "mysql://u:p@db/grape_mgmt")
+    assert azdb.target() == "mysql://u:p@db/grape_mgmt"
+
+
+def test_webhook_inbox_member_event_delegates_to_mgmt_service(monkeypatch):
+    from src.domains.runtime import webhook_inbox as wi
+    from src.kernel.gsb import provider
+
+    calls = []
+
+    class _FakeMgmt:
+        def vcs_role_parse_member_event(self, prov, repo_key, eh, payload):
+            calls.append(("parse", prov, repo_key, eh))
+            return {"action": payload.get("action", "")}
+
+        def vcs_role_handle_member_event(self, prov, repo_key, eh, payload):
+            calls.append(("handle", prov, repo_key, eh, payload.get("action")))
+            return {"handled": True, "enqueued": True}
+
+    monkeypatch.setattr(provider, "get_service", lambda name: _FakeMgmt())
+    monkeypatch.setattr(wi, "is_still_hosted", lambda rk: True)
+    monkeypatch.setattr(wi, "finish_claim",
+                        lambda item_id, owner, *, ok, error="": {
+                            "id": item_id, "status": "consumed" if ok else "failed"})
+    item = {
+        "id": "in1", "repo_key": "github:acme/R", "provider": "github",
+        "event_header": "membership",
+        "payload": json.dumps({"action": "added", "member": {"login": "alice"}}),
+        "headers": "{}",
+    }
+
+    def no_pipeline(*a, **k):
+        raise AssertionError("pipeline must not run for member event")
+
+    res = wi._consume_one(item, "owner", pipeline=no_pipeline)
+    assert calls == [
+        ("parse", "github", "github:acme/R", "membership"),
+        ("handle", "github", "github:acme/R", "membership", "added"),
+    ]
+    assert res["status"] == "consumed"
+
+
+def test_rename_webhook_delegates_authz_to_mgmt_service(monkeypatch):
+    from src.domains.runtime.routes import webhook as wh
+    from src.kernel import repo_migrate, repo_rename
+    from src.kernel.gsb import provider
+
+    calls = []
+
+    class _FakeMgmt:
+        def vcs_role_repo_scope_for(self, rk):
+            scope = "org:acme/repo:New" if str(rk).endswith("/New") else "org:acme/repo:Old"
+            calls.append(("scope", rk, scope))
+            return scope
+
+        def vcs_role_migrate_repo(self, old_rk, new_rk, *, old_scope="", new_scope=""):
+            calls.append(("migrate", old_rk, new_rk, old_scope, new_scope))
+            return {"snapshots": 1, "bindings": 1, "conflicts": 0}
+
+        def vcs_role_enqueue_repo_users(self, rk, *, trigger="", extra_users=None):
+            calls.append(("enqueue", rk, trigger))
+            return 1
+
+    monkeypatch.setattr(provider, "get_service", lambda name: _FakeMgmt())
+    monkeypatch.setattr(repo_migrate, "migrate_repo_key", lambda *a, **k: {"tables": 1})
+    monkeypatch.setattr(repo_rename, "remember_rename", lambda *a, **k: None)
+    payload = {
+        "action": "renamed",
+        "repository": {"id": 1, "full_name": "acme/New", "name": "New",
+                       "owner": {"login": "acme"}},
+        "changes": {"repository": {"name": {"from": "Old"}}},
+    }
+    res = wh._handle_repo_renamed(payload, "gitcode")
+    assert res["status"] == "repo_renamed"
+    assert res["authz_migrated"] == {"snapshots": 1, "bindings": 1, "conflicts": 0}
+    assert ("migrate", "gitcode:acme/Old", "gitcode:acme/New",
+            "org:acme/repo:Old", "org:acme/repo:New") in calls
+    assert ("enqueue", "gitcode:acme/New", "org-rename") in calls
+
+
 def _sync_codes(service, uid, scope="org:acme/repo:R"):
     from src.domains.authz import db
     rows = db.conn().execute(

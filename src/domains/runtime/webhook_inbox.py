@@ -691,14 +691,16 @@ def _consume_one(item: dict, owner: str, *, pipeline=None) -> dict:
     except Exception:
         _payload = {}
     try:
-        from src.domains.authz.vcs_role_sync import (
-            handle_member_event, parse_member_event,
-        )
+        from src.kernel.gsb.provider import get_service
+
+        _mgmt = get_service("mgmt")
         _provider = str(item.get("provider") or repo_key.split(":", 1)[0] or "")
         _event_header = str(item.get("event_header") or "")
-        _member = parse_member_event(_provider, repo_key, _event_header, _payload)
+        _member = _mgmt.vcs_role_parse_member_event(
+            _provider, repo_key, _event_header, _payload)
         if _member is not None:
-            result = handle_member_event(_provider, repo_key, _event_header, _payload)
+            result = _mgmt.vcs_role_handle_member_event(
+                _provider, repo_key, _event_header, _payload)
             log.info(f"webhook inbox member event handled id={item['id']} "
                      f"repo={repo_key} action={_member.get('action')} "
                      f"enqueued={result.get('enqueued')} reason={result.get('reason', '')}")
