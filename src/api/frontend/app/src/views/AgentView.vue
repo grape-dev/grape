@@ -239,15 +239,31 @@ const meta = computed(function () {
     }
   )
 })
+const ROLE_ALIAS = {
+  vod: 'aligner',
+  issue: 'planner',
+  coding: 'generator',
+  qa: 'validator',
+  sre: 'releaser',
+}
+function roleOf(n) {
+  return ROLE_ALIAS[n] || n
+}
+function lookupAgentText(field) {
+  const role = roleOf(props.name)
+  for (const key of ['agents.role.' + role + '.' + field, 'agents.type.' + props.name + '.' + field]) {
+    const val = t(key)
+    if (val !== key) return val
+  }
+  return ''
+}
 const typeDisplay = computed(function () {
-  const key = 'agents.type.' + props.name + '.name'
-  const val = t(key)
-  return val !== key ? val : meta.value.display_name || props.name
+  const val = lookupAgentText('name')
+  return val || meta.value.display_name || props.name
 })
 const typeDesc = computed(function () {
-  const key = 'agents.type.' + props.name + '.desc'
-  const val = t(key)
-  return val !== key ? val : meta.value.description || ''
+  const val = lookupAgentText('desc')
+  return val || meta.value.description || ''
 })
 const im = computed(function () {
   return (props.data && props.data.im) || {}

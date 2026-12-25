@@ -1309,8 +1309,9 @@ def install_runtime_plugin_api(body: PluginInstallBody, user: dict = Depends(req
             description="Issue #1089 hook ③ frontend selector data: agent-description.json agent.plugins per agent type (seed defaults pushed to runtimes via register desired_plugins).")
 def runtime_plugins_agent_defaults_api(user: dict = Depends(require_org_member)):
     from src.domains.mgmt.plugins.resolver import _load_agent_description, get_agent_plugins
+    from src.kernel.agent_roles import role_to_legacy
     try:
-        types = sorted((_load_agent_description() or {}).keys())
+        types = sorted({role_to_legacy(t) for t in (_load_agent_description() or {}).keys()})
     except Exception:
         types = []
     return {"defaults": [{"agent_type": t, "plugins": get_agent_plugins(t)} for t in types]}

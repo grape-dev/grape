@@ -641,24 +641,27 @@ def build_agent_directory_section(agent_type: str, repo_key: str = "",
         return ""
     rule = str(reg.get("routing_rule_en") or reg.get("routing_rule") or "").strip()
     tags = _scene_nodes_for_issue(repo_key, issue_id)
+    role_tags = ({to_role(t) for t in tags} if tags is not None else None)
+    self_role = to_role(agent_type)
     lines = ["\n## Agent Directory (who to route to)", "",
              "| Agent | Duty | When to route to it | This scene |", "|---|---|---|---|"]
     for name, info in agents.items():
         meta = info if isinstance(info, dict) else {}
         duty = str(meta.get("duty_en") or meta.get("duty") or "").strip()
         seek = str(meta.get("seek_en") or meta.get("seek") or "").strip()
-        me = "(this node)" if name == agent_type else ""
+        name_role = to_role(name)
+        me = "(this node)" if name_role == self_role else ""
         if tags is None:
             reach = ("scene config not captured at assembly: verify with"
                      " `grape scenes detail` before any A2A")
-        elif name == agent_type:
+        elif name_role == self_role:
             reach = "this node"
-        elif name in tags:
+        elif name_role in role_tags:
             reach = "dispatchable"
         else:
             reach = ("not configured in this scene: honestly tell the user this scene"
                      " cannot handle such requests; do NOT initiate A2A")
-        lines.append(f"| {name}{me} | {duty} | {seek} | {reach} |")
+        lines.append(f"| {name_role}{me} | {duty} | {seek} | {reach} |")
     lines.append("")
     lines.append(f"Routing rule: {rule}")
     lines.append("Handoff command and validation script: see the matching runbook"

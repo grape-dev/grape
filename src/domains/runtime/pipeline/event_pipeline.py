@@ -2080,7 +2080,12 @@ def get_agent_display_name(agent_type: str) -> str:
         if os.path.exists(_path):
             with open(_path, "r", encoding="utf-8") as _f:
                 _data = json.load(_f)
-            return (_data.get(agent_type) or {}).get("name", "") or agent_type
+            from src.kernel.agent_roles import role_to_legacy, to_role
+            _role = to_role(agent_type)
+            for _key in (agent_type, _role, role_to_legacy(_role)):
+                _meta = _data.get(_key)
+                if isinstance(_meta, dict):
+                    return _meta.get("name", "") or agent_type
     except Exception as e:
         log.warning(f"get_agent_display_name failed for {agent_type}: {e}")
     return agent_type

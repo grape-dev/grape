@@ -6,31 +6,31 @@
 # The chain field is display-only; reachability is computed live from scene nodes.
 version: 2
 agents:
-  vod:
-    duty: 需求入口与收敛
-    seek: 新需求 / 需求不清需要澄清引导
-    duty_en: requirement intake and convergence
+  aligner:
+    duty: 需求收集、澄清与收敛
+    seek: 新需求 / 需求描述不清需要澄清引导
+    duty_en: requirement intake, clarification and convergence
     seek_en: new requirements / unclear requirements needing clarification
-  issue:
-    duty: Spec 设计与任务拆解
-    seek: 需求已清晰,要出方案、拆任务
-    duty_en: spec design and task breakdown
-    seek_en: requirements already clear, need a plan or task breakdown
-  coding:
-    duty: "开发动手:写代码、改文件、跑构建与测试"
-    seek: "一切需要'动手实现'的事——写代码、修 bug、改配置、做脚本"
-    duty_en: "hands-on implementation: writing code, editing files, running builds and tests"
-    seek_en: "anything that needs hands-on implementation — coding, bug fixes, config changes, scripts"
-  qa:
-    duty: 质量审查与准入
-    seek: 交付物要审查、验收要核对
-    duty_en: quality review and acceptance gating
-    seek_en: deliverables to review, acceptance criteria to verify
-  sre:
-    duty: 部署与运维收尾
-    seek: 构建、部署、发布、回滚
-    duty_en: deployment and operations wrap-up
-    seek_en: builds, deployments, releases, rollbacks
+  planner:
+    duty: 方案设计与任务拆解
+    seek: 需求已明确，需要制定方案并拆解任务
+    duty_en: solution design and task breakdown
+    seek_en: requirements are clear and need a plan and task breakdown
+  generator:
+    duty: 编写代码、修改配置、运行构建与测试
+    seek: 需要动手实现的工作——写代码、修问题、改配置、写脚本
+    duty_en: write code, modify configs, run builds and tests
+    seek_en: hands-on work — coding, fixing issues, changing configs, writing scripts
+  validator:
+    duty: 审查交付物与核对验收标准
+    seek: 代码或交付物需要审查、验收标准需要核对
+    duty_en: review deliverables and verify acceptance criteria
+    seek_en: code or deliverables to review, acceptance criteria to verify
+  releaser:
+    duty: 构建部署、发布与运维收尾
+    seek: 构建、部署、发布、回滚与故障排查
+    duty_en: build, deployment, release and operations wrap-up
+    seek_en: builds, deployments, releases, rollbacks and troubleshooting
 routing_rule: >-
   交办统一走平台 A2A 路由(命令与校验脚本见对应 runbook),必带 issue_number;
   仅可交办标「可交办」的角色;标「本节点」的是你自己;标「本场景未配置」的角色本场景无法处理该类需求——
