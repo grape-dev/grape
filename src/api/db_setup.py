@@ -612,6 +612,8 @@ CREATE TABLE IF NOT EXISTS runtime_health_scores (
     failed_tasks        INTEGER NOT NULL DEFAULT 0,    -- 近 N 天失败数
     completed_tasks     INTEGER NOT NULL DEFAULT 0,    -- 近 N 天完成数
     consecutive_failures INTEGER NOT NULL DEFAULT 0,   -- 连续失败次数
+    failed_tasks_effective INTEGER NOT NULL DEFAULT 0,  -- Issue #498：失败衰减窗口有效失败数
+    last_failure_at      VARCHAR(64) NOT NULL DEFAULT '', -- Issue #498：最近失败时间（存量库由迁移 202612150001 补列）
     zero_delivery_tasks INTEGER NOT NULL DEFAULT 0,    -- Issue #6405：零有效交付计数（独立维度，不参与健康分）
     failure_rate        REAL NOT NULL DEFAULT 0.0,     -- 失败率 (0-1)
     last_status         TEXT DEFAULT '',               -- 最近一条任务状态
@@ -16347,3 +16349,21 @@ register_migration(
     domains=("runtime",),
     fn=_fn_session_conflict_retry_count,
     post_check=_post_session_conflict_retry_count,)
+
+# ===== Issue #6808：runtime_health_scores 补 failed_tasks_effective /
+# last_failure_at / zero_delivery_tasks（202612150004）=====
+# 由注册式迁移 src/domains/runtime/migrations/runtime_health_scores_columns.py 补齐；
+# 新装库由 CREATE TABLE 直接带列。取号：202612150001 已被
+# issue6864-zero-delivery-column 占用（0002/0003 亦占用），同号异名会被台账判
+# 已执行而永久跳过，顺延取 202612150004。
+from src.domains.runtime.migrations.runtime_health_scores_columns import (  # noqa: E402
+    add_runtime_health_scores_columns as _fn_runtime_health_scores_columns,
+    verify_runtime_health_scores_columns as _post_runtime_health_scores_columns,
+)
+register_migration(
+    version="202612150004",
+    name="issue6808-runtime-health-scores-columns",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_runtime_health_scores_columns,
+    post_check=_post_runtime_health_scores_columns,)
