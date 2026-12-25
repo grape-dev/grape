@@ -19,9 +19,9 @@ _CURSOR_ID_KEY = "vcs_role_webhook_cursor_id"
 _FAIL_KEY_PREFIX = "vcs_role_webhook_fail:"
 _DEAD_KEY_PREFIX = "vcs_role_webhook_dead:"
 _DEAD_TOTAL_KEY = "vcs_role_webhook_dead_total"
-# <undecided: pending-values> 单轮消费事件数缺五源来源，登记见 docs/issue-8031/pending-values.md
+# 待定（pending-values）：单轮消费事件数缺权威来源，登记见 docs/issue-8031/pending-values.md
 _WEBHOOK_EVENT_BATCH_DEFAULT = 200
-# <undecided: pending-values> 毒事件重试上限缺五源来源，登记见 docs/issue-8031/pending-values.md
+# 待定（pending-values）：毒事件重试上限缺权威来源，登记见 docs/issue-8031/pending-values.md
 _WEBHOOK_EVENT_MAX_ATTEMPTS_DEFAULT = 3
 
 
