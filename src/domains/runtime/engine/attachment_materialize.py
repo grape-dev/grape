@@ -14,6 +14,7 @@ from src.kernel.endpoint_guard import (
     CODE_REDIRECT,
     EndpointGuardError,
     open_pinned_connection,
+    parse_allowed_hosts,
     resolve_pinned_target,
 )
 from src.kernel.env_values import env_flag_on
@@ -23,6 +24,7 @@ from src.kernel.profiling import feature_profile
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
 _DOWNLOAD_CHUNK_BYTES = io.DEFAULT_BUFFER_SIZE
 _ALLOW_PRIVATE_ENV = "ATTACHMENT_ALLOW_PRIVATE_ENDPOINT"
+_ALLOWED_HOSTS_ENV = "ATTACHMENT_ALLOWED_HOSTS"
 
 
 class _AttachmentTooLarge(ValueError):
@@ -77,6 +79,10 @@ def _allow_private_endpoints() -> bool:
     return env_flag_on(os.environ.get(_ALLOW_PRIVATE_ENV))
 
 
+def _allowed_hosts() -> tuple[str, ...]:
+    return parse_allowed_hosts(os.environ.get(_ALLOWED_HOSTS_ENV, ""))
+
+
 def _download_url(url: str, *, max_bytes: int | None = None):
     limit = _max_bytes() if max_bytes is None else int(max_bytes)
     with feature_span("outbound_guard.attachment_materialize.download", {
@@ -84,7 +90,8 @@ def _download_url(url: str, *, max_bytes: int | None = None):
             feature_profile({"feature": "attachment_materialize", "operation": "download"}):
         try:
             target = resolve_pinned_target(
-                url, allow_private=_allow_private_endpoints())
+                url, allow_private=_allow_private_endpoints(),
+                allowed_hosts=_allowed_hosts())
             conn = open_pinned_connection(target, timeout=_download_timeout())
             try:
                 headers = {

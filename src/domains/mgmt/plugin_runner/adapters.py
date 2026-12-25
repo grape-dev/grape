@@ -18,6 +18,7 @@ from src.kernel.endpoint_guard import (
     EndpointGuardError,
     PinnedTarget,
     open_pinned_connection,
+    parse_allowed_hosts,
     resolve_pinned_target,
 )
 from src.kernel.env_values import env_flag_on
@@ -28,6 +29,7 @@ from .credentials import redact
 from .errors import CallTimeout, TransportError
 
 _ALLOW_PRIVATE_ENV = "PLUGIN_RUNNER_ALLOW_PRIVATE_ENDPOINT"
+_ALLOWED_HOSTS_ENV = "PLUGIN_RUNNER_ALLOWED_HOSTS"
 
 
 class _BodyTooLarge(TransportError):
@@ -109,9 +111,15 @@ def _allow_private_endpoint() -> bool:
     return env_flag_on(os.environ.get(_ALLOW_PRIVATE_ENV))
 
 
+def _allowed_hosts() -> tuple[str, ...]:
+    return parse_allowed_hosts(os.environ.get(_ALLOWED_HOSTS_ENV, ""))
+
+
 def _plugin_target(url: str, *, operation: str = "call_http", span=None) -> PinnedTarget:
     try:
-        return resolve_pinned_target(url, allow_private=_allow_private_endpoint())
+        return resolve_pinned_target(
+            url, allow_private=_allow_private_endpoint(),
+            allowed_hosts=_allowed_hosts())
     except EndpointGuardError as e:
         guard_metrics.record("plugin_runner", operation, "blocked", e.code)
         if span is not None:
@@ -479,7 +487,7 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
                 body = json.loads(raw2.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as e:
                 guard_metrics.record(
-                    "plugin_runner", "call_mcp_remote", "failed", "network_error")
+                    "plugin_runner", "call_mcp_remote", "failed", "invalid_json")
                 if span is not None:
                     span.set_attribute("guard.outcome", "failed")
                     span.set_attribute("guard.reason", "invalid_json")

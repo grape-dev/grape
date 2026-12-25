@@ -88,6 +88,22 @@ def _parse_ip(host: str):
         return None
 
 
+def parse_allowed_hosts(hosts) -> tuple[str, ...]:
+    if isinstance(hosts, str):
+        hosts = hosts.split(",")
+    out: list[str] = []
+    for item in hosts or ():
+        name = str(item or "").strip().strip("[]").rstrip(".").lower()
+        if name and name not in out:
+            out.append(name)
+    return tuple(out)
+
+
+def _host_is_allowed(host: str, allowed_hosts: tuple[str, ...]) -> bool:
+    name = str(host or "").strip().strip("[]").rstrip(".").lower()
+    return bool(name) and name in allowed_hosts
+
+
 def _check_host_static(host: str) -> None:
     name = str(host or "").strip().strip("[]").rstrip(".").lower()
     if not name:
@@ -223,14 +239,22 @@ def _resolve_host_answers(host: str, port: int) -> list[str]:
 
 
 def resolve_pinned_target(url: str, *, allow_http: bool = True,
-                          allow_private: bool = False) -> PinnedTarget:
+                          allow_private: bool = False,
+                          allowed_hosts=()) -> PinnedTarget:
+    allowed = parse_allowed_hosts(allowed_hosts)
+    host_hint = ""
+    try:
+        host_hint = urlsplit(str(url or "").strip()).hostname or ""
+    except ValueError:
+        host_hint = ""
+    allow_private_answers = allow_private or _host_is_allowed(host_hint, allowed)
     raw = validate_endpoint_url(
-        url, allow_http=allow_http, require_public=not allow_private)
+        url, allow_http=allow_http, require_public=not allow_private_answers)
     parts = urlsplit(raw)
     scheme = str(parts.scheme or "").lower()
     host = parts.hostname or ""
     port = parts.port or (443 if scheme == "https" else 80)
-    if allow_private:
+    if allow_private_answers:
         answers = _resolve_host_answers(host, port)
     else:
         answers = assert_public_host(host, port)

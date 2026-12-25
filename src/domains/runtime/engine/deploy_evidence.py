@@ -8,6 +8,7 @@ from src.kernel.endpoint_guard import (
     CODE_REDIRECT,
     EndpointGuardError,
     open_pinned_connection,
+    parse_allowed_hosts,
     resolve_pinned_target,
 )
 from src.kernel.env_values import env_flag_on
@@ -15,6 +16,7 @@ from src.kernel.otel import feature_span
 from src.kernel.profiling import feature_profile
 
 _ALLOW_PRIVATE_ENV = "EVIDENCE_ALLOW_PRIVATE_ENDPOINT"
+_ALLOWED_HOSTS_ENV = "EVIDENCE_ALLOWED_HOSTS"
 
 _DEPLOY_KEYWORDS = (
     "deploy", "upgrade", "升级", "部署", "发布", "停双主", "双主", "重启 master",
@@ -84,8 +86,14 @@ def _allow_private_target() -> bool:
     return env_flag_on(os.environ.get(_ALLOW_PRIVATE_ENV))
 
 
+def _allowed_hosts() -> tuple[str, ...]:
+    return parse_allowed_hosts(os.environ.get(_ALLOWED_HOSTS_ENV, ""))
+
+
 def _health_target(url: str):
-    return resolve_pinned_target(url, allow_private=_allow_private_target())
+    return resolve_pinned_target(
+        url, allow_private=_allow_private_target(),
+        allowed_hosts=_allowed_hosts())
 
 
 def _is_blocked_target(url: str) -> bool:

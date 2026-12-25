@@ -78,7 +78,7 @@ def test_materialize_url_fallback_downloads(monkeypatch, tmp_path):
         url="https://signed.example/spec.md", scheme="https", host="signed.example",
         port=443, netloc="signed.example", pinned_ip="93.184.216.34",
         request_path="/spec.md")
-    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, allow_private=False: target)
+    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, allow_private=False, **kw: target)
     resp = _FakeResp(b"from-url")
 
     class _Conn:
@@ -105,7 +105,7 @@ def test_materialize_download_failure_degrades_without_dead_file(monkeypatch, tm
         url="https://signed.example/spec.md", scheme="https", host="signed.example",
         port=443, netloc="signed.example", pinned_ip="93.184.216.34",
         request_path="/spec.md")
-    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, allow_private=False: target)
+    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, allow_private=False, **kw: target)
 
     def _open(target, timeout=None):
         raise OSError("network down")

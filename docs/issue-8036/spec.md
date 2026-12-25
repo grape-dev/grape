@@ -48,6 +48,16 @@
 - `EVIDENCE_ALLOW_PRIVATE_ENDPOINT=1`：允许部署证据健康检查访问显式配置的内网探活地址。
 - `PLUGIN_RUNNER_ALLOW_PRIVATE_ENDPOINT=1`：允许插件运行时请求显式配置的内网插件端点。
 
+### 主机白名单（保留默认拒绝）
+
+整功能私网开关粒度粗，生产应用主机级白名单替代：
+
+- `ATTACHMENT_ALLOWED_HOSTS=<host1>,<host2>`：仅这些主机允许解析到非公网地址（例如华为云 OBS 域名在 VPC 内解析到 100.125.x）。
+- `EVIDENCE_ALLOWED_HOSTS=<host1>,<host2>`：部署证据健康检查的主机级白名单。
+- `PLUGIN_RUNNER_ALLOWED_HOSTS=<host1>,<host2>`：插件运行时出网的主机级白名单。
+
+白名单按主机名精确匹配，未列出的主机仍按默认拒绝处理。
+
 ## Affected Modules
 
 | 模块 | 改动类型 | 说明 |

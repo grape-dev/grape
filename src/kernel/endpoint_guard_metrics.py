@@ -28,6 +28,7 @@ _REASONS = (
     "ok",
     "redirect_blocked",
     "http_status",
+    "invalid_json",
     "network_error",
     "timeout",
     "too_large",

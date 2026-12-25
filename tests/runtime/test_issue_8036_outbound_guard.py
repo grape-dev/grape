@@ -80,6 +80,38 @@ def test_download_url_rejects_non_public_literals(monkeypatch, url):
     assert called == []
 
 
+def test_download_allows_private_dns_only_for_allowlisted_host(monkeypatch):
+    monkeypatch.setenv("ATTACHMENT_ALLOWED_HOSTS",
+                       "OBS-Grape-File.OBS.CN-North-4.myhuaweicloud.com")
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                          "", ("100.125.224.5", 443))])
+
+    class _OkConn:
+        def request(self, method, path, headers=None):
+            return None
+
+        def getresponse(self):
+            return _ChunkResp([b"obs"])
+
+        def close(self):
+            return None
+
+    targets = []
+    monkeypatch.setattr(
+        am, "open_pinned_connection",
+        lambda target, timeout=None: targets.append(target) or _OkConn())
+    url = ("https://obs-grape-file.obs.cn-north-4.myhuaweicloud.com/"
+           "grape/spec.md?Expires=1")
+    assert am._download_url(url, max_bytes=100) == b"obs"
+    assert targets[0].pinned_ip == "100.125.224.5"
+
+    targets.clear()
+    assert am._download_url("https://other.example/spec.md", max_bytes=100) is None
+    assert targets == []
+
+
 def test_download_url_rejects_dns_answer_to_non_public(monkeypatch):
     monkeypatch.setattr(
         socket, "getaddrinfo",
@@ -93,7 +125,7 @@ def test_download_url_rejects_dns_answer_to_non_public(monkeypatch):
 
 def test_download_streaming_stops_immediately_over_limit(monkeypatch, tmp_path):
     monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: None)
-    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, allow_private=False: _fake_target())
+    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, **kw: _fake_target())
     resp = _ChunkResp([b"1234", b"5", b"6", b"7"])
 
     class _Conn:
@@ -343,6 +375,23 @@ def test_outbound_guard_records_metrics_and_profile(monkeypatch):
         metrics.reset_for_tests()
 
 
+def test_outbound_guard_records_invalid_json_metric(monkeypatch):
+    from prometheus_client import CollectorRegistry
+
+    from src.kernel import endpoint_guard_metrics as metrics
+
+    reg = CollectorRegistry()
+    metrics.reset_for_tests()
+    assert metrics.install(reg) is True
+    try:
+        metrics.record("plugin_runner", "call_mcp_remote", "failed", "invalid_json")
+        assert reg.get_sample_value(metrics.METRIC_EVENTS, {
+            "feature": "plugin_runner", "operation": "call_mcp_remote",
+            "outcome": "failed", "reason": "invalid_json"}) == 1.0
+    finally:
+        metrics.reset_for_tests()
+
+
 def test_allowed_paths_emit_interface_log(monkeypatch, caplog):
     import logging
 
@@ -387,7 +436,7 @@ def test_degraded_and_failed_paths_emit_interface_log(monkeypatch, tmp_path, cap
     import logging
 
     monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: None)
-    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, allow_private=False: _fake_target())
+    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, **kw: _fake_target())
     resp = _ChunkResp([b"1234", b"5"])
 
     class _Conn:
@@ -409,7 +458,7 @@ def test_degraded_and_failed_paths_emit_interface_log(monkeypatch, tmp_path, cap
     assert any("feature=attachment_materialize operation=download status=too_large"
                in r.getMessage() for r in caplog.records)
 
-    monkeypatch.setattr(de, "resolve_pinned_target", lambda url, allow_private=False: _fake_target())
+    monkeypatch.setattr(de, "resolve_pinned_target", lambda url, **kw: _fake_target())
 
     def _fail(*args, **kwargs):
         raise OSError("down")
