@@ -477,10 +477,19 @@ def _fetch_member_repos_parallel(user: dict, providers: list[str]):
     pool = concurrent.futures.ThreadPoolExecutor(
         max_workers=max_workers, thread_name_prefix="repos-refresh")
     try:
-        futures = {pool.submit(_call, p): p for p in providers}
-        done, pending = concurrent.futures.wait(futures, timeout=MEMBER_REFRESH_DEADLINE)
-        for future in done:
-            provider = futures[future]
+        future_map = {p: pool.submit(_call, p) for p in providers}
+        _, pending = concurrent.futures.wait(
+            future_map.values(), timeout=MEMBER_REFRESH_DEADLINE)
+        for provider in providers:
+            future = future_map[provider]
+            if future in pending:
+                future.cancel()
+                _deadline_txt = ("no deadline" if MEMBER_REFRESH_DEADLINE is None
+                                 else f"{MEMBER_REFRESH_DEADLINE:.1f}s")
+                log.warning(f"Fetch repos for {provider} timed out after "
+                            f"{_deadline_txt} (user={user['username']})")
+                failed_providers.append(provider)
+                continue
             try:
                 repos = future.result()
                 if repos:
@@ -496,14 +505,6 @@ def _fetch_member_repos_parallel(user: dict, providers: list[str]):
             except Exception as exc:
                 log.warning(f"Fetch repos for {provider} failed (user={user['username']}): {exc}")
                 failed_providers.append(provider)
-        for future in pending:
-            provider = futures[future]
-            future.cancel()
-            _deadline_txt = ("no deadline" if MEMBER_REFRESH_DEADLINE is None
-                             else f"{MEMBER_REFRESH_DEADLINE:.1f}s")
-            log.warning(f"Fetch repos for {provider} timed out after "
-                        f"{_deadline_txt} (user={user['username']})")
-            failed_providers.append(provider)
     finally:
         # shutdown(wait=False, cancel_futures=True) 只取消未开始的任务并立即返回，
         # 不等待也不中断已在执行的线程（Python 无法强杀线程）；挂起线程只能等其

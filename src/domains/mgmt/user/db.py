@@ -2743,13 +2743,10 @@ def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
                 p = parse_repo_key(rk)[0] or "gitcode"
                 idx = provider_col.get(p)
                 if idx is not None and r[idx]:
-                    try:
-                        from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
-                        if decrypt_field_or_empty(str(r[idx] or ""), field="bot_token", repo_key=rk):
-                            out[rk] = True
-                            continue
-                    except Exception:
-                        pass
+                    from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                    if decrypt_field_or_empty(str(r[idx] or ""), field="bot_token", repo_key=rk):
+                        out[rk] = True
+                        continue
                 non_host.append(rk)
     if non_host:
         try:
@@ -2759,11 +2756,8 @@ def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
             for rk, raw in (vals or {}).items():
                 if not raw:
                     continue
-                try:
-                    if decrypt_field_or_empty(str(raw), field="bot_token", repo_key=rk):
-                        out[rk] = True
-                except Exception:
-                    pass
+                if decrypt_field_or_empty(str(raw), field="bot_token", repo_key=rk):
+                    out[rk] = True
         except Exception as e:  # noqa: BLE001 - 读失败按无凭据，不阻断列表
             log.warning(f"repo_has_bot_credential_bulk: rc lookup failed: {e}")
     return out
