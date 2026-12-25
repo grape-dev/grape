@@ -104,6 +104,7 @@ def test_manual_binding_preserved_and_unbind_suppressed(monkeypatch):
             pid, "ref1", name="tpl1", now=NOW, probe_done=True, probe_ok=True,
             engines=[], source="worker-report", visibility="user")
         assert out == tpl_db
+        assert public.sandbox_template_ready(pid, "hermes", "ref1") == (True, "ready")
         with db_registry.cursor_for("mgmt") as c:
             c.execute("SELECT probe_status, engines FROM grape_t_sandbox_templates WHERE id=?", (tpl_db,))
             assert c.fetchone() == ("ok", "[]")

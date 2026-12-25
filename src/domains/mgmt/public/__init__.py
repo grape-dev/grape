@@ -4993,17 +4993,17 @@ def sandbox_template_ready(provider_id: str, engine_type: str = "",
     if not _pid or not _tid:
         return (True, "no_template_scope")
     try:
-        with db_registry.cursor("mgmt") as c:
+        with db_registry.cursor_for("mgmt") as c:
             try:
                 c.execute("SELECT id, enabled, COALESCE(last_check_status,''), "
                           "COALESCE(missing_since,'') FROM grape_t_sandbox_templates "
-                          "WHERE provider_id=%s AND template_id=%s", (_pid, _tid))
+                          "WHERE provider_id=? AND template_id=?", (_pid, _tid))
                 row = c.fetchone()
             except Exception:
                 # 旧库缺 missing_since：降级两列判定，不让缺列把模板全判死
                 c.execute("SELECT id, enabled, COALESCE(last_check_status,'') "
                           "FROM grape_t_sandbox_templates "
-                          "WHERE provider_id=%s AND template_id=%s", (_pid, _tid))
+                          "WHERE provider_id=? AND template_id=?", (_pid, _tid))
                 _r = c.fetchone()
                 row = (_r[0], _r[1], _r[2], "") if _r else None
             if not row:
@@ -5018,7 +5018,7 @@ def sandbox_template_ready(provider_id: str, engine_type: str = "",
                 return (False, "template_missing")
             try:
                 c.execute("SELECT template_id, status FROM grape_t_engine_template_binding "
-                          "WHERE provider_id=%s AND engine_type=%s", (_pid, _engine))
+                          "WHERE provider_id=? AND engine_type=?", (_pid, _engine))
                 _bindings = c.fetchall() or []
             except Exception as _be:  # noqa: BLE001 - 绑定表缺失按无绑定放行
                 _bindings = []
@@ -5026,7 +5026,8 @@ def sandbox_template_ready(provider_id: str, engine_type: str = "",
                             f"(provider={_pid} engine={_engine or '-'}): {_be}")
             if _bindings:
                 _active = [b for b in _bindings
-                           if str(b[1] or "").strip().lower() in ("active", "enabled", "1")]
+                           if str(b[1] or "").strip().lower() in (
+                               "active", "enabled", "1", "detected", "manual")]
                 if not any(str(b[0] or "") == _row_id for b in _active):
                     return (False, "binding_disabled")
             return (True, "ready")
