@@ -907,7 +907,8 @@ class _RateLimitedError(RuntimeError):
 
 # 组织仓补拉阶段数值口径（架构闸 B2 五源）：
 # - 组织数默认 20、每组织页数默认 10：无上游或业务数值来源，待实测登记
-#   （用户组织成员数与组织仓库规模分布）；可用 env 覆盖，部署侧按实测调整。
+#   （用户组织成员数与组织仓库规模分布，登记见 docs/issue-7871/pending-values.md）；
+#   可用 env 覆盖，部署侧按实测调整。
 # - 阶段 deadline 默认 20s：取自 routes/repos.py::MEMBER_REFRESH_DEADLINE 默认值
 #   （同为单轮 member 回源量级估算，见该处 L2 登记），让 /repos/sync 同步路径也有上界；
 #   <=0 显式关闭时该阶段不受时间预算约束。
