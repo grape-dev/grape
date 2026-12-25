@@ -118,7 +118,7 @@
                 <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">Disk MB</th>
                 <th class="sbx-td">{{ t('sbx.status_enabled') }}</th>
                 <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">Last Check</th>
-                <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">Probe / Status</th>
+                <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">{{ t('sbx.probe_status') }}</th>
                 <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">{{ t('sbx.actions') }}</th>
               </tr>
             </thead>
@@ -158,7 +158,7 @@
                     <button class="bt bt-o bt-xs" :title="tpl.enabled ? (t('sbx.tpl_disable_tip')) : (t('sbx.tpl_enable_tip'))" @click="toggleTemplate(tpl)">{{ tpl.enabled ? '⏸ ' + (t('sbx.disable')) : '▶ ' + (t('sbx.enable')) }}</button>
                   </template>
                   <button class="bt bt-o bt-xs" :title="t('sbx.tpl_check_tip')" :disabled="checkingTemplateId === tpl.id" @click="checkTemplate(tpl)">{{ checkingTemplateId === tpl.id ? (t('sbx.checking')) : '🏥 ' + (t('sbx.check')) }}</button>
-                  <button v-if="selectedProvider.scope !== 'global'" class="bt bt-o bt-xs" :title="t('sbx.tpl_check_tip')" :disabled="probingTemplateId === tpl.id" @click="probeTemplate(tpl)">{{ probingTemplateId === tpl.id ? '…' : '🔬 Probe' }}</button>
+                  <button v-if="selectedProvider.scope !== 'global'" class="bt bt-o bt-xs" :title="t('sbx.probe_tip')" :disabled="probingTemplateId === tpl.id" @click="probeTemplate(tpl)">{{ probingTemplateId === tpl.id ? (t('sbx.probing')) : '🔬 ' + t('sbx.probe') }}</button>
                   <button v-if="selectedProvider.scope !== 'global'" class="bt bt-o bt-xs" style="color: var(--r) !important" :title="t('sbx.tpl_delete_tip')" @click="deleteTemplate(tpl)">🗑 {{ t('sbx.delete') }}</button>
                 </td>
               </tr>
