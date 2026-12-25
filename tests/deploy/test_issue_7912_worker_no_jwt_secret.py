@@ -20,11 +20,15 @@ def _read(rel):
         return f.read()
 
 
-def test_static_units_unset_jwt_secret():
+def test_static_units_jwt_secret_follows_role():
     for rel in _STATIC_UNITS:
-        unit = _read(rel)
-        assert "UnsetEnvironment=JWT_SECRET" in unit.splitlines(), rel
-        assert not any(l.strip().startswith("Environment=JWT_SECRET=") for l in unit.splitlines()), rel
+        lines = _read(rel).splitlines()
+        assert not any(l.strip().startswith("Environment=JWT_SECRET=") for l in lines), rel
+        if rel == "deploy/systemd/grape-worker-server.service":
+            assert "UnsetEnvironment=JWT_SECRET" in [l.strip() for l in lines], rel
+        else:
+            assert "UnsetEnvironment=JWT_SECRET" not in [l.strip() for l in lines], rel
+            assert "EnvironmentFile=/etc/grape/grape.env" in [l.strip() for l in lines], rel
 
 
 def test_compose_does_not_inject_jwt_secret():

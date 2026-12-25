@@ -14,7 +14,6 @@ Environment=GRAPE_PROCESS_ROLE=insight
 Environment=GRAPE_PORT=38084
 Environment=OBS_LOG_DB=1
 EnvironmentFile=/etc/grape/grape.env
-UnsetEnvironment=JWT_SECRET
 ExecStart=/opt/grape/.venv/bin/uvicorn src.api.grape_insight_server:app \
     --host 0.0.0.0 --port 38084 --workers 1
 Restart=always

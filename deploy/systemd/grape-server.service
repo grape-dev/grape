@@ -13,7 +13,6 @@ Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_PROCESS_ROLE=server
 Environment=GRAPE_PORT=38081
 EnvironmentFile=/etc/grape/grape.env
-UnsetEnvironment=JWT_SECRET
 # 跨库视图体检（只检查）：迁移发生在进程 import 期，启动前无法修复本次发布的漂移。
 # 修复请用 scripts/deploy-after-migrate.sh（迁移 → 修复 → 复核 → 重启）；
 # 该脚本非 0 时不得重启进程。前缀 - 表示体检失败不阻断启动。
