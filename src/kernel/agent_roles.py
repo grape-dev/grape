@@ -1,6 +1,8 @@
 """流水线角色注册表：全系统角色唯一权威。"""
 
+import json
 import logging
+from datetime import datetime, timezone
 
 log = logging.getLogger(__name__)
 
@@ -37,9 +39,35 @@ NON_ROLE_AGENTS = ("chat", "auto", "org")
 _alias_hit_counts: dict[str, int] = {}
 
 
+def alias_hit_snapshot() -> dict[str, int]:
+    return dict(_alias_hit_counts)
+
+
+def alias_hit_total() -> int:
+    return sum(_alias_hit_counts.values())
+
+
+def reset_alias_hits() -> None:
+    _alias_hit_counts.clear()
+
+
 def _record_alias_hit(value: str, role: str) -> None:
-    _alias_hit_counts[value] = _alias_hit_counts.get(value, 0) + 1
-    log.debug("agent_roles alias hit: %s -> %s", value, role)
+    count = _alias_hit_counts.get(value, 0) + 1
+    _alias_hit_counts[value] = count
+    level = "INFO" if count == 1 else "DEBUG"
+    entry = json.dumps({
+        "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "level": level,
+        "component": "agent_roles",
+        "alias": value,
+        "role": role,
+        "hit_count": count,
+        "message": f"agent_roles alias hit: {value} -> {role}",
+    }, ensure_ascii=False)
+    if count == 1:
+        log.info(entry)
+    else:
+        log.debug(entry)
 
 
 def to_role(value):
