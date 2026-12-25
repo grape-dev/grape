@@ -441,6 +441,7 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
                     zero_delivery = 0
     except Exception as e:
         log.warning(f"health_scorer: snapshot_task_rows failed for runtime={runtime_id}: {e}")
+        return [], "", 0
     return rows, last_status, zero_delivery
 
 

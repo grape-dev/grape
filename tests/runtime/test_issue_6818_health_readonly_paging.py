@@ -176,3 +176,43 @@ def test_snapshot_task_rows_keyset_ties_across_pages(monkeypatch):
     finally:
         _clean()
 
+
+
+def test_snapshot_task_rows_page_failure_returns_empty_snapshot(monkeypatch):
+    _clean()
+    rid = _seed_runtime()
+    _seed_terminal_rows(rid, 5)
+    seen = {"pages": 0}
+
+    class _FailingCursor:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, params=()):
+            if "FROM agent_tasks" in sql and "LIMIT ?" in sql:
+                seen["pages"] += 1
+                if seen["pages"] >= 2:
+                    raise RuntimeError("injected page failure")
+            return self._inner.execute(sql, params)
+
+        def fetchall(self):
+            return self._inner.fetchall()
+
+        def fetchone(self):
+            return self._inner.fetchone()
+
+    class _FailingDb:
+        def cursor(self):
+            return _FailingCursor(db.cursor())
+
+    try:
+        monkeypatch.setattr(health_scorer, "_SNAPSHOT_PAGE_SIZE", 2, raising=False)
+        monkeypatch.setattr(health_scorer, "_db", lambda: _FailingDb())
+        window = health_scorer._to_sql_utc(health_scorer._window_start())
+        rows, last_status, zero_delivery = health_scorer._snapshot_task_rows(rid, window)
+        assert seen["pages"] >= 2
+        assert rows == []
+        assert last_status == ""
+        assert zero_delivery == 0
+    finally:
+        _clean()
