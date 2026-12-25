@@ -199,6 +199,7 @@
     "actions": "Actions",
     "tpl_dbid_tip": "Template DB ID (immutable; anchors engine name segment)",
     "tpl_edit_tip": "Edit template config (incl. engines)",
+    "no_engine_bound": "No engine",
     "tpl_disable_tip": "Disable template (bound engines go offline, no new sandboxes)",
     "tpl_enable_tip": "Enable template (bound engines re-register)",
     "tpl_check_tip": "Manual check: real create+kill to verify template",

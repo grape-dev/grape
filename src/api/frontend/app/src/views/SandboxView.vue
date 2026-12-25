@@ -142,6 +142,11 @@
                   >{{ parseEngines(tpl) }}</span
                 >
                   <span v-else style="color: var(--t3); font-size: 10px">—</span>
+                  <span
+                    v-if="tpl.effective_status === 'published' && tpl.engine_count === 0"
+                    style="margin-left: 4px; color: var(--sbx-bad-fg); font-size: 10px"
+                    >{{ t('sbx.no_engine_bound') }}</span
+                  >
                 </td>
                 <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; font-size: 10px; max-width: 100px; overflow: hidden; text-overflow: ellipsis" :title="tpl.preinstalled">{{ truncate(tpl.preinstalled, 15) }}</td>
                 <td v-if="selectedProvider.scope !== 'global'" class="sbx-td">{{ tpl.disk_size_mb || 0 }}</td>
