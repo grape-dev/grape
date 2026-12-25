@@ -44708,6 +44708,66 @@
         "type": "object",
         "title": "NewConversationBody"
       },
+      "NodeCreateIn": {
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 2,
+            "title": "Node Id"
+          },
+          "group_label": {
+            "type": "string",
+            "title": "Group Label",
+            "default": ""
+          },
+          "fp_sha256": {
+            "type": "string",
+            "title": "Fp Sha256",
+            "default": ""
+          },
+          "fp_exempt": {
+            "type": "boolean",
+            "title": "Fp Exempt",
+            "default": false
+          },
+          "note": {
+            "type": "string",
+            "title": "Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "node_id"
+        ],
+        "title": "NodeCreateIn"
+      },
+      "NodeFpBindIn": {
+        "properties": {
+          "fp_sha256": {
+            "type": "string",
+            "minLength": 16,
+            "title": "Fp Sha256"
+          }
+        },
+        "type": "object",
+        "required": [
+          "fp_sha256"
+        ],
+        "title": "NodeFpBindIn"
+      },
+      "NodeOpIn": {
+        "properties": {
+          "actor_note": {
+            "type": "string",
+            "title": "Actor Note",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "NodeOpIn"
+      },
       "NotificationPrefs": {
         "properties": {
           "issues": {
@@ -47165,6 +47225,17 @@
               }
             ],
             "title": "Dataplane Path"
+          },
+          "allowed_endpoints": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Endpoints"
           }
         },
         "type": "object",
@@ -49830,8 +49901,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "eb747de85f",
-  "x-generated-at": "2026-12-25T06:06:02.578127+00:00",
-  "change_reason": "merge origin/dev 744c9973e6 into dev-ch with #7863/#7910",
-  "updated_at": "2026-12-25T06:06:38.047097+00:00"
+  "x-source-commit": "bbc6272e6c",
+  "x-generated-at": "2026-12-25T07:08:26.004058+00:00",
+  "change_reason": "merge origin/dev 4e849fa833 into dev-ch",
+  "updated_at": "2026-12-25T07:09:01.371657+00:00"
 }

@@ -311,7 +311,31 @@
           </div>
         </div>
         <div v-if="view === 'broker'" class="ct admv-broker">
-          <p class="admv-broker-tip">{{ t('broker.tip') }}</p>
+          <div class="admv-tabs">
+            <button
+              class="admv-tab"
+              :class="{ act: brokerTab === 'mode' }"
+              @click="switchBrokerTab('mode')"
+            >
+              {{ t('broker.tab_mode') }}
+            </button>
+            <button
+              class="admv-tab"
+              :class="{ act: brokerTab === 'nodes' }"
+              @click="switchBrokerTab('nodes')"
+            >
+              {{ t('broker.tab_nodes') }}
+            </button>
+            <button
+              class="admv-tab"
+              :class="{ act: brokerTab === 'ep' }"
+              @click="switchBrokerTab('ep')"
+            >
+              {{ t('broker.tab_endpoints') }}
+            </button>
+          </div>
+          <template v-if="brokerTab === 'mode'">
+            <p class="admv-broker-tip">{{ t('broker.tip') }}</p>
 
           <div class="card">
             <div class="card-h">
@@ -328,6 +352,18 @@
                 <b>{{ t('broker.mode_' + m) }}</b>
                 <span>{{ t('broker.mode_' + m + '_hint') }}</span>
               </label>
+            </div>
+            <div
+              v-if="brokerForm.mode === 'external'"
+              class="admv-broker-gate"
+              :class="{ ok: nodesReady }"
+            >
+              <span :class="{ 'admv-gate-strong': !nodesReady }">
+                {{ nodesReady ? t('broker.nodes_ready_ok') : t('broker.warn_no_ready_node') }}
+              </span>
+              <button class="btn btn-o btn-sm" @click="switchBrokerTab('nodes')">
+                {{ t('broker.go_nodes') }}
+              </button>
             </div>
             <div v-if="brokerForm.mode === 'external'" class="admv-broker-url">
               <label>{{ t('broker.entry_lbl') }}</label>
@@ -403,7 +439,225 @@
             <p v-else-if="broker.missing_row" class="admv-broker-err">{{ t('broker.warn_missing_row') }}</p>
 
           </div>
+          </template>
 
+          <template v-else-if="brokerTab === 'nodes'">
+            <p class="admv-broker-tip">{{ t('broker.nodes_tip') }}</p>
+
+            <div class="card">
+              <div class="card-h">
+                <h2>
+                  {{ t('broker.node_new_title') }}
+                  <span class="tag">{{ t('broker.node_new_tag') }}</span>
+                </h2>
+              </div>
+              <div class="admv-node-form">
+                <label class="admv-node-f">
+                  <span>{{ t('broker.node_id_lbl') }}</span>
+                  <input
+                    v-model="nodeForm.node_id"
+                    class="ipt"
+                    maxlength="64"
+                    :placeholder="t('broker.node_id_ph')"
+                  />
+                </label>
+                <label class="admv-node-f">
+                  <span>{{ t('broker.node_group_lbl') }}</span>
+                  <input
+                    v-model="nodeForm.group_label"
+                    class="ipt"
+                    maxlength="64"
+                    :placeholder="t('broker.node_group_ph')"
+                  />
+                </label>
+                <label class="admv-node-f">
+                  <span>{{ t('broker.node_note_lbl') }}</span>
+                  <input
+                    v-model="nodeForm.note"
+                    class="ipt"
+                    :placeholder="t('broker.node_note_ph')"
+                  />
+                </label>
+                <label class="admv-node-f admv-node-f-wide">
+                  <span>{{ t('broker.node_fp_lbl') }}</span>
+                  <input
+                    v-model="nodeForm.fp_sha256"
+                    class="ipt"
+                    :placeholder="t('broker.node_fp_ph')"
+                  />
+                </label>
+                <label class="admv-node-exempt">
+                  <input v-model="nodeForm.fp_exempt" type="checkbox" />
+                  <span>{{ t('broker.node_exempt_lbl') }}</span>
+                </label>
+              </div>
+              <p class="admv-broker-hint">{{ t('broker.node_fp_hint') }}</p>
+              <div class="admv-broker-actions">
+                <button class="btn btn-p" :disabled="nodesBusy" @click="createNode">
+                  {{ t('broker.node_create') }}
+                </button>
+                <button class="btn btn-o" :disabled="nodesBusy" @click="loadNodes">
+                  {{ t('broker.reload') }}
+                </button>
+                <span v-if="nodesErr" class="admv-broker-err">{{ nodesErr }}</span>
+              </div>
+            </div>
+
+            <div v-if="nodeSecret" class="card">
+              <div class="card-h">
+                <h2>
+                  {{ t('broker.node_secret_title') }}
+                  <span class="tag">{{ nodeSecretNodeId }}</span>
+                </h2>
+              </div>
+              <div class="admv-gcred-token-row">
+                <code class="admv-gcred-token">{{ nodeSecret }}</code>
+                <button class="btn btn-o btn-sm" @click="copyNodeSecret">
+                  {{ t('broker.node_copy') }}
+                </button>
+              </div>
+              <p class="admv-gcred-once">{{ t('broker.node_secret_once') }}</p>
+            </div>
+
+            <div class="card">
+              <div class="card-h">
+                <h2>
+                  {{ t('broker.node_list_title') }}
+                  <span class="tag">{{ nodes.length }}</span>
+                </h2>
+              </div>
+              <table v-if="nodes.length" class="tbl admv-node-tbl">
+                <thead>
+                  <tr>
+                    <th>{{ t('broker.node_col_id') }}</th>
+                    <th>{{ t('broker.node_col_group') }}</th>
+                    <th>{{ t('broker.node_col_state') }}</th>
+                    <th>{{ t('broker.node_col_fp') }}</th>
+                    <th>{{ t('broker.node_col_last_seen') }}</th>
+                    <th>{{ t('broker.node_col_note') }}</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="n in nodes" :key="n.node_id">
+                    <td><b>{{ n.node_id }}</b></td>
+                    <td>{{ n.group_label || '—' }}</td>
+                    <td>
+                      <span :class="n.enabled ? 'admv-ih-on' : 'admv-ih-off'">
+                        {{ n.enabled ? t('broker.node_enabled') : t('broker.node_revoked') }}
+                      </span>
+                      <span
+                        v-if="n.enabled"
+                        :class="n.online ? 'admv-ih-on' : 'admv-ih-off'"
+                      >
+                        {{ n.online ? t('broker.node_online') : t('broker.node_offline') }}
+                      </span>
+                    </td>
+                    <td>
+                      <template v-if="n.fp_exempt">{{ t('broker.node_fp_exempt') }}</template>
+                      <template v-else-if="n.fp_sha256">
+                        <code :title="n.fp_sha256">{{ n.fp_sha256.slice(0, 12) }}…</code>
+                      </template>
+                      <template v-else-if="n.pending_fp_sha256">
+                        <span class="admv-node-pending">{{ t('broker.node_fp_pending_confirm') }}</span>
+                        <code :title="n.pending_fp_sha256">{{ n.pending_fp_sha256.slice(0, 12) }}…</code>
+                      </template>
+                      <template v-else>
+                        <span class="admv-node-pending">{{ t('broker.node_fp_pending_first') }}</span>
+                      </template>
+                    </td>
+                    <td class="td-sub">{{ n.last_seen_at || '—' }}</td>
+                    <td class="td-sub">{{ n.note || '—' }}</td>
+                    <td class="admv-node-acts">
+                      <template v-if="fpEditId === n.node_id">
+                        <input
+                          v-model="fpEditValue"
+                          class="ipt admv-node-fp-ipt"
+                          :placeholder="t('broker.node_fp_ph')"
+                        />
+                        <button class="btn btn-p btn-sm" :disabled="nodesBusy" @click="bindFingerprint(n)">
+                          {{ t('broker.node_bind_ok') }}
+                        </button>
+                        <button class="btn btn-o btn-sm" :disabled="nodesBusy" @click="cancelFpEdit">
+                          {{ t('broker.node_cancel') }}
+                        </button>
+                      </template>
+                      <template v-else>
+                        <button
+                          v-if="!n.fp_exempt && !n.fp_sha256 && n.pending_fp_sha256"
+                          class="btn btn-p btn-sm"
+                          :disabled="nodesBusy"
+                          @click="adoptFingerprint(n)"
+                        >
+                          {{ t('broker.node_adopt_fp') }}
+                        </button>
+                        <button class="btn btn-o btn-sm" :disabled="nodesBusy" @click="startFpEdit(n)">
+                          {{ t('broker.node_bind_fp') }}
+                        </button>
+                        <button class="btn btn-o btn-sm" :disabled="nodesBusy" @click="rotateNode(n)">
+                          {{ t('broker.node_rotate') }}
+                        </button>
+                        <button
+                          class="btn btn-o btn-sm"
+                          :disabled="nodesBusy || n.fp_exempt"
+                          @click="markFpExempt(n)"
+                        >
+                          {{ t('broker.node_fp_exempt_btn') }}
+                        </button>
+                        <button
+                          v-if="n.enabled"
+                          class="btn btn-o btn-sm admv-gcred-revoke"
+                          :disabled="nodesBusy"
+                          @click="revokeNode(n)"
+                        >
+                          {{ t('broker.node_revoke') }}
+                        </button>
+                        <button
+                          v-else
+                          class="btn btn-o btn-sm"
+                          :disabled="nodesBusy"
+                          @click="enableNode(n)"
+                        >
+                          {{ t('broker.node_enable') }}
+                        </button>
+                      </template>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+              <p v-else class="admv-gcred-empty">{{ t('broker.node_empty') }}</p>
+            </div>
+          </template>
+
+          <template v-else>
+            <p class="admv-broker-tip">{{ t('broker.endpoints_scope_hint') }}</p>
+            <div class="card">
+              <div class="card-h">
+                <h2>
+                  {{ t('broker.endpoints_lbl') }}
+                  <span class="tag">{{ t('broker.endpoints_tag') }}</span>
+                </h2>
+              </div>
+              <div class="admv-broker-ep">
+                <textarea
+                  v-model="brokerForm.allowed_endpoints_text"
+                  class="ipt admv-broker-ep-txt"
+                  rows="6"
+                  :placeholder="t('broker.endpoints_ph')"
+                ></textarea>
+                <p class="admv-broker-hint">{{ t('broker.endpoints_hint') }}</p>
+              </div>
+              <div class="admv-broker-actions">
+                <button class="btn btn-p" :disabled="brokerBusy || !epDirty" @click="saveEndpoints">
+                  {{ t('broker.save') }}
+                </button>
+                <button class="btn btn-o" :disabled="brokerBusy" @click="loadBroker">
+                  {{ t('broker.reload') }}
+                </button>
+                <span v-if="brokerErr" class="admv-broker-err">{{ brokerErr }}</span>
+              </div>
+            </div>
+          </template>
         </div>
         <AdminChannels v-if="view === 'channels'" :api="api" class="ct" />
         <AdminPlatforms v-if="view === 'platforms'" :api="api" class="ct" />
@@ -1272,11 +1526,31 @@ function revokeGcred(r) {
 // 这里只负责展示与提交，不在前端缓存任何"当前形态"判断。
 const brokerModeOptions = ['off', 'embedded', 'external']
 const broker = ref({})
-const brokerForm = reactive({ mode: 'embedded', broker_url: '', dataplane_path: '' })
+const brokerForm = reactive({ mode: 'embedded', broker_url: '', dataplane_path: '', allowed_endpoints_text: '' })
+
+// 白名单 DB 追加面（spec §C4.5）：一行一条 "METHOD endpoint"；空=只用代码底座。
+// 前端只做形态提示，管理面/写方法由后端写入口校验（400 即显错）。
+function _endpointsTextToList(txt) {
+  return (txt || '').split('\n').map((l) => l.trim()).filter(Boolean)
+}
+function _endpointsListToText(list) {
+  return (list || []).map((it) => (typeof it === 'string' ? it : it.join(' '))).join('\n')
+}
 const brokerBusy = ref(false)
 const brokerErr = ref('')
 const brokerProbe = ref(null)
 const brokerLoaded = ref(false)
+
+// ---------- 独立中转节点（spec §C2.1：节点凭据管理，2026-12-22） ----------
+const brokerTab = ref('mode')
+const nodes = ref([])
+const nodesBusy = ref(false)
+const nodesErr = ref('')
+const nodeSecret = ref('')
+const nodeSecretNodeId = ref('')
+const nodeForm = reactive({ node_id: '', group_label: '', note: '', fp_sha256: '', fp_exempt: false })
+const fpEditId = ref('')
+const fpEditValue = ref('')
 // 生效状态卡的完整入口 = 已保存 origin + 已保存前缀（与签票链同源；不吃表单草稿——
 // 配置页保存后生效，状态卡只反映已落库的事实）
 // 生效状态卡的入口行（三态按已保存 mode）：
@@ -1306,12 +1580,36 @@ const brokerDirty = computed(() => {
     brokerForm.dataplane_path.trim() !== (cur.dataplane_path || '')
   return modeChanged || urlChanged || pathChanged
 })
+
+const nodesReady = computed(() =>
+  Number((broker.value || {}).node_readiness?.ready || 0) > 0
+)
+
+// 白名单独立页签（生效于 embedded/external 两种中转形态；off 直连不经过中转）
+const epDirty = computed(() => {
+  if (!brokerLoaded.value) return false
+  const cur = broker.value || {}
+  let curEpText = ''
+  try {
+    curEpText = _endpointsListToText(JSON.parse(cur.allowed_endpoints || '[]'))
+  } catch { curEpText = '' }
+  return (
+    _endpointsTextToList(brokerForm.allowed_endpoints_text).join('\n') !==
+    _endpointsTextToList(curEpText).join('\n')
+  )
+})
 // 本块讲的是"这台机器上那个进程"，与形态无关；用状态标签回答"现在有没有在用"
 
 function showBroker() {
   view.value = 'broker'
   brokerProbe.value = null
   brokerErr.value = ''
+  brokerTab.value = 'mode'
+  nodeSecret.value = ''
+  nodeSecretNodeId.value = ''
+  fpEditId.value = ''
+  fpEditValue.value = ''
+  nodesErr.value = ''
   loadBroker()
 }
 
@@ -1328,6 +1626,10 @@ function loadBroker() {
       brokerForm.mode = d.mode || 'embedded'
       brokerForm.broker_url = d.broker_url || ''
       brokerForm.dataplane_path = d.dataplane_path || ''
+      try {
+        const ae = JSON.parse(d.allowed_endpoints || '[]')
+        brokerForm.allowed_endpoints_text = _endpointsListToText(ae)
+      } catch { brokerForm.allowed_endpoints_text = '' }
       brokerLoaded.value = true
     })
     .catch((e) => {
@@ -1363,6 +1665,8 @@ function saveBroker() {
       // 非 external 的 broker_url 只规整存储不校验必填，空值才清空）
       broker_url: mode === 'external' ? url : (brokerForm.broker_url.trim() || ''),
       dataplane_path: mode === 'external' ? path : '',
+      // 白名单追加面（spec §C4.5）：一行一条 "METHOD endpoint"；空串=清空回代码底座
+      allowed_endpoints: JSON.stringify(_endpointsTextToList(brokerForm.allowed_endpoints_text)),
     },
   })
     .then((d) => {
@@ -1371,6 +1675,43 @@ function saveBroker() {
       brokerForm.mode = s.mode || mode
       brokerForm.broker_url = s.broker_url || ''
       brokerForm.dataplane_path = s.dataplane_path || ''
+      try {
+        const ae = JSON.parse(s.allowed_endpoints || '[]')
+        brokerForm.allowed_endpoints_text = _endpointsListToText(ae)
+      } catch { brokerForm.allowed_endpoints_text = '' }
+      toast(t('broker.save_ok'), true)
+      loadBroker()
+    })
+    .catch((e) => {
+      brokerErr.value = errMsg(e)
+    })
+    .finally(() => {
+      brokerBusy.value = false
+    })
+}
+
+function saveEndpoints() {
+  if (brokerBusy.value || !epDirty.value) return
+  brokerBusy.value = true
+  brokerErr.value = ''
+  // 只保存白名单：形态/URL/前缀取已保存值，避免把形态页未保存的草稿顺带落库
+  const cur = broker.value || {}
+  api('/llm-broker', {
+    method: 'PUT',
+    body: {
+      mode: cur.mode || brokerForm.mode,
+      broker_url: cur.broker_url || '',
+      dataplane_path: cur.dataplane_path || '',
+      allowed_endpoints: JSON.stringify(_endpointsTextToList(brokerForm.allowed_endpoints_text)),
+    },
+  })
+    .then((d) => {
+      const s = (d && d.settings) || {}
+      broker.value = Object.assign({}, broker.value, s)
+      try {
+        const ae = JSON.parse(s.allowed_endpoints || '[]')
+        brokerForm.allowed_endpoints_text = _endpointsListToText(ae)
+      } catch { brokerForm.allowed_endpoints_text = '' }
       toast(t('broker.save_ok'), true)
       loadBroker()
     })
@@ -1401,6 +1742,186 @@ function probeBroker() {
     .finally(() => {
       brokerBusy.value = false
     })
+}
+
+function switchBrokerTab(tab) {
+  brokerTab.value = tab
+  brokerErr.value = ''
+  brokerProbe.value = null
+  if (tab === 'nodes') loadNodes()
+}
+
+function loadNodes() {
+  nodesErr.value = ''
+  api('/llm-broker/nodes')
+    .then((d) => {
+      nodes.value = (d && d.nodes) || []
+    })
+    .catch((e) => {
+      nodesErr.value = errMsg(e)
+    })
+}
+
+function createNode() {
+  if (nodesBusy.value) return
+  const node_id = nodeForm.node_id.trim()
+  const fp = nodeForm.fp_sha256.trim()
+  if (node_id.length < 2) {
+    nodesErr.value = t('broker.node_err_id')
+    return
+  }
+  nodesBusy.value = true
+  nodesErr.value = ''
+  api('/llm-broker/nodes', {
+    method: 'POST',
+    body: {
+      node_id,
+      group_label: nodeForm.group_label.trim(),
+      fp_sha256: fp,
+      fp_exempt: !!nodeForm.fp_exempt,
+      note: nodeForm.note.trim(),
+    },
+  })
+    .then((d) => {
+      nodeSecret.value = (d && d.secret) || ''
+      nodeSecretNodeId.value = (d && d.node_id) || node_id
+      nodeForm.node_id = ''
+      nodeForm.group_label = ''
+      nodeForm.note = ''
+      nodeForm.fp_sha256 = ''
+      nodeForm.fp_exempt = false
+      toast(t('broker.node_create_ok'), true)
+      loadNodes()
+    })
+    .catch((e) => {
+      nodesErr.value = errMsg(e)
+    })
+    .finally(() => {
+      nodesBusy.value = false
+    })
+}
+
+function nodeAction(n, action, okKey) {
+  if (nodesBusy.value) return
+  nodesBusy.value = true
+  nodesErr.value = ''
+  api(`/llm-broker/nodes/${encodeURIComponent(n.node_id)}/${action}`, {
+    method: 'POST',
+    body: {},
+  })
+    .then(() => {
+      toast(t(okKey), true)
+      loadNodes()
+    })
+    .catch((e) => {
+      nodesErr.value = errMsg(e)
+    })
+    .finally(() => {
+      nodesBusy.value = false
+    })
+}
+
+function rotateNode(n) {
+  if (nodesBusy.value) return
+  if (!window.confirm(t('broker.node_rotate_confirm').replace('{id}', n.node_id))) return
+  nodesBusy.value = true
+  nodesErr.value = ''
+  api(`/llm-broker/nodes/${encodeURIComponent(n.node_id)}/rotate`, {
+    method: 'POST',
+    body: {},
+  })
+    .then((d) => {
+      nodeSecret.value = (d && d.secret) || ''
+      nodeSecretNodeId.value = n.node_id
+      toast(t('broker.node_rotate_ok'), true)
+      loadNodes()
+    })
+    .catch((e) => {
+      nodesErr.value = errMsg(e)
+    })
+    .finally(() => {
+      nodesBusy.value = false
+    })
+}
+
+function revokeNode(n) {
+  if (nodesBusy.value) return
+  if (!window.confirm(t('broker.node_revoke_confirm').replace('{id}', n.node_id))) return
+  nodeAction(n, 'revoke', 'broker.node_revoke_ok')
+}
+
+function enableNode(n) {
+  nodeAction(n, 'enable', 'broker.node_enable_ok')
+}
+
+function markFpExempt(n) {
+  if (nodesBusy.value || n.fp_exempt) return
+  if (!window.confirm(t('broker.node_fp_exempt_confirm').replace('{id}', n.node_id))) return
+  nodeAction(n, 'fp-exempt', 'broker.node_fp_exempt_ok')
+}
+
+function startFpEdit(n) {
+  fpEditId.value = n.node_id
+  fpEditValue.value = ''
+  nodesErr.value = ''
+}
+
+function cancelFpEdit() {
+  fpEditId.value = ''
+  fpEditValue.value = ''
+}
+
+function bindFingerprint(n) {
+  if (nodesBusy.value) return
+  const fp = fpEditValue.value.trim()
+  if (fp.length < 16) {
+    nodesErr.value = t('broker.node_err_fp')
+    return
+  }
+  nodesBusy.value = true
+  nodesErr.value = ''
+  api(`/llm-broker/nodes/${encodeURIComponent(n.node_id)}/bind-fingerprint`, {
+    method: 'POST',
+    body: { fp_sha256: fp },
+  })
+    .then(() => {
+      toast(t('broker.node_bind_ok_toast'), true)
+      cancelFpEdit()
+      loadNodes()
+    })
+    .catch((e) => {
+      nodesErr.value = errMsg(e)
+    })
+    .finally(() => {
+      nodesBusy.value = false
+    })
+}
+
+function adoptFingerprint(n) {
+  if (nodesBusy.value) return
+  const fp = (n.pending_fp_sha256 || '').trim()
+  if (!fp) return
+  nodesBusy.value = true
+  nodesErr.value = ''
+  api(`/llm-broker/nodes/${encodeURIComponent(n.node_id)}/bind-fingerprint`, {
+    method: 'POST',
+    body: { fp_sha256: fp },
+  })
+    .then(() => {
+      toast(t('broker.node_adopt_ok'), true)
+      loadNodes()
+    })
+    .catch((e) => {
+      nodesErr.value = errMsg(e)
+    })
+    .finally(() => {
+      nodesBusy.value = false
+    })
+}
+
+function copyNodeSecret() {
+  if (!nodeSecret.value) return
+  copyWithFallback(nodeSecret.value, t('broker.node_copied'), t('broker.node_copy_fail'))
 }
 
 function issueGcred() {
@@ -2758,6 +3279,9 @@ if (getToken()) {
 .admv-broker-entry .ipt:first-child { flex: 1 1 auto; }
 .admv-broker-entry-path { flex: 0 0 120px; width: 120px; }
 .admv-broker-hint { font-size: 12px; color: var(--t2, #86868b); margin: 8px 0 0; line-height: 1.6; }
+.admv-broker-ep { margin-top: 14px; }
+.admv-broker-ep label { display: block; font-size: 12px; color: var(--t2, #86868b); margin-bottom: 6px; }
+.admv-broker-ep-txt { width: 100%; min-height: 84px; font-family: inherit; line-height: 1.6; resize: vertical; }
 .admv-broker-actions { display: flex; gap: 10px; align-items: center; margin-top: 18px; flex-wrap: wrap; }
 .admv-broker-err { font-size: 13px; color: var(--r, #dc2828); }
 .admv-broker-probe {
@@ -2938,4 +3462,30 @@ if (getToken()) {
 body.admv-sb-lock {
   overflow: hidden;
 }
+/* [独立中转节点 2026-12-22] 二级页签 + 节点表单/列表 */
+.admv-tabs { display: flex; gap: 6px; margin: 0 0 16px; border-bottom: 1px solid var(--t-line, #e5e7eb); }
+.admv-tab {
+  background: none; border: none; cursor: pointer; padding: 9px 14px;
+  font-size: 13px; color: var(--t2, #86868b); border-bottom: 2px solid transparent;
+  margin-bottom: -1px; font-family: inherit;
+}
+.admv-tab:hover { color: var(--t, #1f2937); }
+.admv-tab.act { color: var(--a, #2563eb); border-bottom-color: var(--a, #2563eb); font-weight: 600; }
+.admv-node-form { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: flex-end; margin-bottom: 4px; }
+.admv-node-f { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--t2, #86868b); flex: 1 1 180px; min-width: 160px; }
+.admv-node-f .ipt { width: 100%; flex: 0 0 auto; }
+.admv-node-f-wide { flex: 2 1 360px; }
+.admv-node-exempt { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--t2, #86868b); padding-bottom: 10px; white-space: nowrap; }
+.admv-node-tbl { width: 100%; border-collapse: collapse; }
+.admv-node-tbl th, .admv-node-tbl td { padding: 8px 6px; font-size: 12.5px; text-align: left; vertical-align: middle; }
+.admv-node-tbl code { font-size: 12px; }
+.admv-node-acts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.admv-node-fp-ipt { width: 190px; }
+.admv-node-pending { font-size: 12px; color: var(--t2, #86868b); margin-right: 4px; }
+.admv-broker-gate { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 10px 12px; margin: 12px 0 4px; border-radius: 10px; background: var(--c, #fff); border: 1px solid var(--b, #e3e6ee); color: var(--t2, #5b667b); font-size: 12.5px; line-height: 1.5; }
+.admv-broker-gate strong { color: var(--r, #dc2828); }
+.admv-gate-strong { color: var(--r, #dc2828); font-weight: 600; }
+.admv-broker-gate.ok { border-color: var(--a, #3168e0); color: var(--t, #1d1d1f); }
+.admv-broker-gate.ok strong { color: var(--a, #3168e0); }
+.admv-broker-gate.ok .admv-gate-strong { color: var(--t, #1d1d1f); }
 </style>

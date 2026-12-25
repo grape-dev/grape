@@ -14,6 +14,7 @@ from functools import partial
 from datetime import datetime, timezone
 
 from src.kernel import config
+from src.kernel.agent_roles import ROLE_GENERATOR, ROLE_RELEASER, ROLE_VALIDATOR, role_to_legacy
 from src.kernel.git_limits import (
     DEFAULT_GIT_CLONE_TIMEOUT,
     GRAPE_GIT_CLONE_TIMEOUT_ENV,
@@ -30,7 +31,7 @@ from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swall
 
 _HOSTS = {"gitcode": "gitcode.com", "github": "github.com"}
 
-_GIT_AGENTS = ("coding", "qa", "sre")
+_GIT_AGENTS = tuple(role_to_legacy(r) for r in (ROLE_GENERATOR, ROLE_VALIDATOR, ROLE_RELEASER))
 
 _REUSE_CLEAN_AGENTS = ("qa", "sre")
 

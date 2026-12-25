@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 
+from src.kernel.agent_roles import ROLES, role_to_legacy
+
 # 断链确认窗默认值（meta patrol:confirm_minutes 的代码默认；单位：分钟）
 DEFAULT_CONFIRM_MINUTES = 10
 
@@ -50,7 +52,7 @@ MARKABLE_PAUSE_STATUSES = ("active", "processing", "pending_review")
 MANUAL_ISSUE_STAGE = PAUSED_ISSUE_STATUSES[0]
 
 # A2A/人工处置可派发的 agent 白名单（单源：入口校验、改派校验共用）
-DISPATCHABLE_AGENTS = ("vod", "issue", "coding", "qa", "sre")
+DISPATCHABLE_AGENTS = tuple(role_to_legacy(r) for r in ROLES)
 
 # Issue #2508：终态重放拦截词表（事件口径）——仅 completed/cancelled 不可重放，
 # failed/timeout 保持既有失败重试语义。任务口径以 service.TASK_TERMINAL_STATUSES

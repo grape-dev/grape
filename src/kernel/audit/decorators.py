@@ -15,8 +15,9 @@
 
     @audited(event_type="scene_pin", target_type="scene", target_id="from_path")
 
-不改变函数签名/依赖注入（functools.wraps + inspect.signature 跟随 __wrapped__），
-同步函数仍走线程池；未装 writer 时是零成本透传。
+不改变函数调用方式；wrapper 带 `__signature__`（已求值的真实签名），使 FastAPI
+依赖注入在 `from __future__ import annotations` 模块里仍把 `Request` 识别为注入参数
+（不依赖 FastAPI 版本对 `__wrapped__.__globals__` 的跟随方式）；同步函数仍走线程池；未装 writer 时是零成本透传。
 """
 from __future__ import annotations
 
@@ -167,6 +168,14 @@ def audited(func: Callable | None = None, *, event_type: str = "",
                     pass
 
     def decorate(fn: Callable) -> Callable:
+        # 显式落已求值的真实签名：路由模块常带 `from __future__ import annotations`，
+        # 注解为字符串；FastAPI 旧版按 wrapper.__globals__（本模块，无 Request 等路由类型）
+        # 求值失败，会把 request 当必填 query 参数（422）。__signature__ 让
+        # inspect.signature 直接给出解析后的注解对象，不依赖调用方版本。
+        try:
+            sig = inspect.signature(fn, eval_str=True)
+        except (NameError, TypeError, ValueError):
+            sig = inspect.signature(fn)
         if inspect.iscoroutinefunction(fn):
             @functools.wraps(fn)
             async def async_wrapper(*args, **kwargs):
@@ -184,6 +193,7 @@ def audited(func: Callable | None = None, *, event_type: str = "",
                     raise
                 finally:
                     finalize(scope, started, rv, exc)
+            setattr(async_wrapper, "__signature__", sig)
             return async_wrapper
 
         @functools.wraps(fn)
@@ -202,6 +212,7 @@ def audited(func: Callable | None = None, *, event_type: str = "",
                 raise
             finally:
                 finalize(scope, started, rv, exc)
+        setattr(sync_wrapper, "__signature__", sig)
         return sync_wrapper
 
     if func is not None:
