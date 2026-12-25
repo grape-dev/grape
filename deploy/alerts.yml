@@ -177,7 +177,7 @@ groups:
       # Issue #7799 C-tier guard: overview list route p95 and materialized summary scan rows.
       # The list route used to scan all PR subscription events (with payload) per cold miss;
       # these alerts surface latency or full-scan regression before the P1 repeats.
-      # Threshold rationale: B2.
+      # Threshold rationale: docs/issue-7789/numeric-basis.md (B2).
       - alert: GrapeIssueListP95High
         expr: |
           histogram_quantile(0.95,
