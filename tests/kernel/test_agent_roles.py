@@ -8,7 +8,7 @@ from src.kernel.agent_roles import (
     ROLES,
     alias_hit_snapshot,
     alias_hit_total,
-    reset_alias_hits,
+    reset_alias_hits_for_tests,
     to_role,
     role_to_legacy,
 )
@@ -24,9 +24,9 @@ LEGACY_TO_ROLE = {
 
 @pytest.fixture(autouse=True)
 def _isolate_alias_hits():
-    reset_alias_hits()
+    reset_alias_hits_for_tests()
     yield
-    reset_alias_hits()
+    reset_alias_hits_for_tests()
 
 
 def test_legacy_roles_map_one_to_one():
@@ -93,11 +93,29 @@ def test_alias_hit_total_sums_all_counts():
 def test_reset_alias_hits_recounts_from_one():
     to_role("vod")
     to_role("vod")
-    reset_alias_hits()
+    reset_alias_hits_for_tests()
     assert alias_hit_snapshot() == {}
     assert alias_hit_total() == 0
     to_role("vod")
     assert alias_hit_snapshot() == {"vod": 1}
+
+
+def test_alias_hit_metrics_supports_multiple_registries():
+    from prometheus_client import CollectorRegistry, generate_latest
+
+    from src.kernel.agent_role_metrics import alias_hit_inc, install
+
+    first, second = CollectorRegistry(), CollectorRegistry()
+    install(first)
+    install(second)
+    install(first)
+    alias_hit_inc("vod", "aligner")
+    for registry in (first, second):
+        body = generate_latest(registry).decode("utf-8", "replace")
+        assert (
+            'grape_agent_roles_alias_hits_total{alias="vod",role="aligner"} 1.0'
+            in body
+        )
 
 
 def test_alias_hit_logs_structured_json_info_then_debug(caplog):

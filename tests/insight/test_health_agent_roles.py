@@ -2,7 +2,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api.main import app
-from src.kernel.agent_roles import reset_alias_hits, to_role
+from src.kernel.agent_roles import reset_alias_hits_for_tests, to_role
 
 
 @pytest.fixture(scope="module")
@@ -12,9 +12,9 @@ def client():
 
 @pytest.fixture(autouse=True)
 def _isolate_alias_hits():
-    reset_alias_hits()
+    reset_alias_hits_for_tests()
     yield
-    reset_alias_hits()
+    reset_alias_hits_for_tests()
 
 
 def test_health_exposes_agent_role_alias_hits(client):

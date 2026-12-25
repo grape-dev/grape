@@ -51,7 +51,8 @@ def alias_hit_total() -> int:
         return sum(_alias_hit_counts.values())
 
 
-def reset_alias_hits() -> None:
+def reset_alias_hits_for_tests() -> None:
+    """测试用（生产不调用）；仅清内存快照，不回退 Prometheus Counter 累计值。"""
     with _alias_hits_lock:
         _alias_hit_counts.clear()
 
