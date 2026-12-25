@@ -18,13 +18,10 @@ function readLocale(lang) {
   );
 }
 
-function loadUseKeyAdmin() {
-  const src = fs
-    .readFileSync(USE_KEY_ADMIN, 'utf8')
-    .replace(/^import\s+\{[^}]*\}\s+from\s+'vue'\s*$/m, '')
-    .replace(/\bexport\s+function\s+useKeyAdmin/, 'function useKeyAdmin');
-  const ref = (v) => ({ value: v });
-  return new Function('ref', `${src}\nreturn useKeyAdmin`)(ref);
+async function loadUseKeyAdmin() {
+  const { pathToFileURL } = require('url');
+  const mod = await import(pathToFileURL(USE_KEY_ADMIN).href);
+  return mod.useKeyAdmin;
 }
 
 (async () => {
@@ -40,7 +37,7 @@ function loadUseKeyAdmin() {
   assert.strictEqual(zh.ungranted, '尚未授权');
   console.log('  ✓ zh/en feedback copy');
 
-  const useKeyAdmin = loadUseKeyAdmin();
+  const useKeyAdmin = await loadUseKeyAdmin();
   const bindings = [
     {
       subject_ref: 'key:1',
