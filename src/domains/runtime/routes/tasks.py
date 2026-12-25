@@ -524,10 +524,10 @@ def _dispatch_next_hop(task: dict, next_hop: str, *, source: str = "tasks_comple
         }
     dispatch_task = dict(task)
     try:
-        from src.kernel.repo_key import from_repo_key
+        from src.kernel.repo_key import account_from_repo_key, from_repo_key
         _repo = from_repo_key(repo_key) or ""
         if _repo and not dispatch_task.get("account"):
-            dispatch_task["account"] = _repo.split("/", 1)[0]
+            dispatch_task["account"] = account_from_repo_key(repo_key)
     except Exception:
         pass
     try:

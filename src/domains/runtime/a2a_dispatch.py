@@ -7,6 +7,10 @@ from src.kernel.config import log
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.kernel.db_registry import db_lock_held
 from src.kernel.issue_ident import native_issue_number
+from src.domains.runtime.a2a_repo_scope import (
+    InvalidRepositoryError,
+    normalize_a2a_repository,
+)
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
 
 
@@ -2615,10 +2619,6 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                                                             "context": "..."}},
             })
 
-    if not isinstance(payload.get("repository"), str):
-        raise _a2a_http_error(400, reason_code="invalid_repository", retryable=True,
-                                 message="invalid repository: must be a string in 'owner/repo' format")
-    repository_early = payload.get("repository") or ""
     issue_number_early = str(payload.get("issue_number") or "")
     if agent_name not in DISPATCHABLE_AGENTS:
         raise _a2a_http_error(400, reason_code="invalid_agent", retryable=True,
@@ -2638,9 +2638,11 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                 message=(f"invalid pr_number '{_pr_anchor_raw[:50]}': when issue_number is "
                          f"absent, pr_number must be a positive PR number (e.g. '123')"))
         payload["pr_number"] = _pr_anchor_raw
-    if repository_early.count("/") != 1 or not all(p.strip() for p in repository_early.split("/")):
+    try:
+        repository_early = normalize_a2a_repository(payload.get("repository"))
+    except InvalidRepositoryError as _repo_invalid:
         raise _a2a_http_error(400, reason_code="invalid_repository", retryable=True,
-                                 message=f"invalid repository '{repository_early[:100]}': must be full 'owner/repo' format, bare repo name is not accepted")
+                              message=str(_repo_invalid))
 
     repository = repository_early
     _a2a_account_declared = "account" in payload
