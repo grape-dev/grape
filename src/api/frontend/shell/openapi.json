@@ -49787,7 +49787,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 514,
+  "x-endpoint-count": 516,
   "x-groups": [
     "a2a",
     "agents",
@@ -49830,6 +49830,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "83bc333097",
-  "x-generated-at": "2026-12-25T03:31:43.951815+00:00"
+  "x-source-commit": "eb747de85f",
+  "x-generated-at": "2026-12-25T06:06:58.065968+00:00"
 }
