@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from src.kernel.session_manager import db, db_lock
 
 
@@ -18,6 +20,7 @@ def _clean():
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_runtimes WHERE name LIKE 't8062-%' OR name LIKE '%t8062%'")
+        c.execute("DELETE FROM agent_tasks WHERE id LIKE 't8062-%'")
         c.execute("DELETE FROM runtime_credentials WHERE name LIKE 't8062-%'")
         c.execute("DELETE FROM grape_t_cloud_sandboxes WHERE id LIKE 't8062-%'")
         c.execute("DELETE FROM grape_t_runtime_credential_repos WHERE credential_id IN "
@@ -119,7 +122,8 @@ def test_archive_filter_and_disabled_scope_reconcile_across_endpoints(monkeypatc
         assert d["health_stats"]["online"] == r["health_stats"]["online"] == 1
         assert d["health_stats"]["total"] == r["health_stats"]["total"] == 1
         assert r["archived_total"] == 1
-        assert r["archive_policy"]["suggested_after_seconds"] == 28800
+        assert d["archive_policy"]["suggested_after_seconds"] == 28800
+        assert "retention_days" not in r["archive_policy"]
         assert d["archive_policy"] == r["archive_policy"]
 
         r_all = get_agent_runtimes(user=_user(), q="t8062", include_archived=1)
@@ -208,6 +212,13 @@ def test_template_list_route_returns_bound_engine_summary():
             (hashlib.sha256(token.encode()).hexdigest(), "t8062-tpl-cred", "sandbox",
              "cubesandbox", "active", "user", "t8062", "t8062-dev", str(uuid.uuid4()), _ts()))
         cid = int(c.lastrowid)
+        c.execute(
+            "INSERT INTO runtime_credentials (token_hash, name, cred_type, platform, status, "
+            "scope, owner_name, device_name, credential_uid, last_seen_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (hashlib.sha256(f"{token}-other".encode()).hexdigest(), "t8062-other-cred", "worker",
+             "", "active", "user", "other-user", "t8062-other-dev", str(uuid.uuid4()), _ts()))
+        other_cid = int(c.lastrowid)
         pid = f"t8062-p-{uuid.uuid4().hex[:8]}"
         c.execute(
             "INSERT INTO grape_t_sandbox_provider_config (id, name, platform, endpoint, "
@@ -234,6 +245,7 @@ def test_template_list_route_returns_bound_engine_summary():
             (new_row_uid(), pid, "hermes", tpl_db, "detected", _ts(), _ts()))
         db.commit()
         _runtime(cid, "hermes", last_seen=_ts(timedelta(seconds=2)))
+        _runtime(other_cid, "hermes", last_seen=_ts(timedelta(seconds=1)))
 
     class _Req:
         headers = {"authorization": f"Bearer {token}"}
@@ -248,8 +260,10 @@ def test_template_list_route_returns_bound_engine_summary():
         assert be["source_device"] == "t8062-dev"
         assert be["source_credential"] == "t8062-tpl-cred"
         assert be["effective"] is True
-        assert be["probe_status"] == "ok"
+        assert be["template_probe_status"] == "ok"
         assert be["state"] == "effective"
+        assert be["source_credential"] != "t8062-other-cred"
+        assert be["source_device"] != "t8062-other-dev"
     finally:
         with db_lock:
             c = db.cursor()
@@ -261,8 +275,8 @@ def test_template_list_route_returns_bound_engine_summary():
                       "grape_t_sandbox_provider_workers"):
                 c.execute(f"DELETE FROM {t} WHERE provider_id=?", (pid,))
             c.execute("DELETE FROM grape_t_sandbox_provider_config WHERE id=?", (pid,))
-            c.execute("DELETE FROM agent_runtimes WHERE credential_id=?", (cid,))
-            c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid,))
+            c.execute("DELETE FROM agent_runtimes WHERE credential_id IN (?,?)", (cid, other_cid))
+            c.execute("DELETE FROM runtime_credentials WHERE id IN (?,?)", (cid, other_cid))
             db.commit()
 
 
@@ -283,12 +297,27 @@ def test_duplicate_worker_credential_reuse_and_merge():
             c.execute("UPDATE runtime_credentials SET status='disabled' WHERE id=?", (out1["id"],))
             db.commit()
         out3 = rt_pub.register_device_credential_any(hostname, "sha-3", "192.0.2.13")
-        assert out3["action"] == "reactivated" and out3["id"] == out1["id"]
+        assert out3["action"] == "inactive" and out3["id"] == out1["id"]
+        assert out3["status"] == "disabled"
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT status, token_hash FROM runtime_credentials WHERE id=?",
+                      (out1["id"],))
+            status_after, hash_after = c.fetchone()
+            assert status_after == "disabled"
+            assert hash_after == "sha-1"
 
         dup = _cred("t8062-dup", "t8062-shared-dev")
         keeper = _cred("t8062-keep", "t8062-shared-dev")
         rid = _runtime(dup, "t8062-hermes")
         _runtime(keeper, "t8062-codex")
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO grape_t_runtime_credential_repos (id, credential_id, repo_key, seq, "
+                "created_at) VALUES (?,?,?,?,?)",
+                (f"t8062-link-{dup}", dup, "gitcode:grape-dev/grape", 0, _ts()))
+            db.commit()
         sandbox = _cred("t8062-sb", "t8062-shared-dev", cred_type="sandbox")
         _runtime(sandbox, "t8062-sbox")
 
@@ -298,6 +327,8 @@ def test_duplicate_worker_credential_reuse_and_merge():
         assert grp["dropped"] == [dup]
         res = rt_pub.merge_duplicate_worker_credentials(dry_run=False)
         assert res["duplicate_groups"] >= 1
+        assert res["deleted_credentials"] == 1
+        assert res["deleted_repo_links"] == 1
         with db_lock:
             c = db.cursor()
             c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?", (rid,))
@@ -348,3 +379,103 @@ def test_purge_terminal_sandboxes_covers_expired_kill_failed():
         assert "t8062-running-old" in left
     finally:
         _clean()
+
+
+def test_dedupe_is_display_only_and_preserves_references():
+    from src.domains.mgmt.routes.settings import get_agent_runtimes, get_runtime_devices
+    _clean()
+    try:
+        c1 = _cred("t8062-ref-c1", "t8062-ref-dev", last_seen=_ts(timedelta(seconds=2)))
+        c2 = _cred("t8062-ref-c2", "t8062-ref-dev", last_seen=_ts(timedelta(hours=2)))
+        r1 = _runtime(c1, "t8062-ref-engine", status="online",
+                      last_seen=_ts(timedelta(seconds=2)))
+        r2 = _runtime(c2, "t8062-ref-engine", status="offline",
+                      last_seen=_ts(timedelta(hours=2)))
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, repo_key, "
+                "agent_type) VALUES (?,?,?,?,?,?)",
+                ("t8062-task-ref", f"t8062-sess-{r2}", r2, "do work",
+                 "gitcode:grape-dev/grape", "coding"))
+            db.commit()
+
+        get_runtime_devices(user=_user(), q="t8062-ref", page=1, page_size=100)
+        out = get_agent_runtimes(user=_user(), q="t8062-ref")
+        rows = [x for x in out["runtimes"] if x.get("name") == "t8062-ref-engine"]
+        assert len(rows) == 1
+        merged = rows[0]
+        assert merged["id"] == r1
+        assert r2 in merged["merged_from_ids"]
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT id, credential_id, detached_from_scenes_at "
+                      "FROM agent_runtimes WHERE id IN (?,?) ORDER BY id", (r1, r2))
+            live = {int(row[0]): (int(row[1]), row[2]) for row in c.fetchall()}
+            assert live[r1][0] == c1 and not live[r1][1]
+            assert live[r2][0] == c2 and not live[r2][1]
+            c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", ("t8062-task-ref",))
+            assert int(c.fetchone()[0]) == r2
+    finally:
+        _clean()
+
+
+def test_merge_aborts_when_provider_refs_unavailable(monkeypatch):
+    from src.domains.runtime import public as rt_pub
+    from src.domains.mgmt import public as mgmt_pub
+    _clean()
+    try:
+        dup = _cred("t8062-fail-dup", "t8062-fail-dev")
+        keeper = _cred("t8062-fail-keep", "t8062-fail-dev")
+        rid = _runtime(dup, "t8062-fail-engine")
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("provider refs unavailable")
+
+        monkeypatch.setattr(mgmt_pub, "sandbox_provider_ids_all", _boom)
+        with pytest.raises(RuntimeError):
+            rt_pub.merge_duplicate_worker_credentials(dry_run=False)
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?", (rid,))
+            assert int(c.fetchone()[0]) == dup
+            c.execute("SELECT COUNT(*) FROM runtime_credentials WHERE id IN (?,?)",
+                      (dup, keeper))
+            assert int(c.fetchone()[0]) == 2
+    finally:
+        _clean()
+
+
+def test_new_raw_sql_translates_for_sqlite_and_mysql():
+    from src.kernel.mysql_compat import translate_sql
+    from src.domains.runtime.public import named_query_sql
+    from src.domains.mgmt.routes import settings as st
+    named = (
+        "runtime_credential_device_any_row",
+        "runtime_credential_register_device",
+        "runtime_credentials_worker_active",
+        "runtime_counts_by_credential",
+        "template_engine_credential_rows",
+        "template_engine_runtime_rows",
+        "runtime_credential_merge_reassign",
+        "runtime_credential_merge_drop_links",
+        "runtime_credential_merge_drop_worker",
+        "sandbox_mark_expired_kill_failed_lost",
+        "sandbox_purge_terminal",
+    )
+    sqls = [named_query_sql(n) for n in named]
+    sqls.extend([
+        st._tpl_provider_creds_sql(2),
+        st._tpl_provider_cfg_creds_sql(2),
+        st._TPL_BINDING_ROWS_SQL,
+    ])
+    for sql in sqls:
+        translated = translate_sql(sql)
+        assert "?" not in translated
+        assert translated.count("%s") == sql.count("?")
+        upper = translated.upper()
+        assert "INSERT OR " not in upper
+        assert "DATETIME('NOW')" not in upper
+    assert "CASE WHEN" in named_query_sql("runtime_credential_device_any_row").upper()
+    assert "COALESCE" in named_query_sql("sandbox_purge_terminal").upper()
+    assert "NULLIF" in named_query_sql("sandbox_purge_terminal").upper()

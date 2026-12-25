@@ -1939,18 +1939,16 @@ def engine_detach_after_seconds() -> int:
     from src.kernel.config import env_int
     return env_int("ENGINE_DETACH_AFTER_SECONDS", 0, minimum=0,
                    maximum=_ENGINE_DETACH_MAX_SECONDS,
-                   why="失联引擎软归档阈值（秒）；0 表示禁用，建议 28800（8h）")
+                   why="失联引擎软归档阈值（秒）；0 表示禁用，建议 28800（8h）；"
+                       "8h 建议值来源 docs/weekly-06/engine-binding-truth-sync-design.md")
 
 
 def engine_archive_policy() -> dict:
-    from src.kernel.config import env_int
     _after = engine_detach_after_seconds()
     return {
         "enabled": _after > 0,
         "after_seconds": _after,
         "suggested_after_seconds": _ENGINE_DETACH_SUGGESTED_SECONDS,
-        "retention_days": env_int("ENGINE_ARCHIVE_RETENTION_DAYS", 30, minimum=1,
-                                  why="软归档引擎审计保留期（天）"),
     }
 
 def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:

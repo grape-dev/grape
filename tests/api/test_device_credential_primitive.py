@@ -37,10 +37,18 @@ def install(monkeypatch, cur):
 
 
 def test_ensure_device_credential_existing_row(monkeypatch):
-    cur = install(monkeypatch, FakeCursor(rows=[(7,)]))
+    cur = install(monkeypatch, FakeCursor(rows=[(7, "active")]))
     out = rt.ensure_device_credential("host-a", "hash", "10.0.0.1")
     assert out == {"action": "exists", "id": 7}
     assert len(cur.executed) == 1
+
+
+def test_ensure_device_credential_disabled_stays_disabled(monkeypatch):
+    cur = install(monkeypatch, FakeCursor(rows=[(7, "disabled")]))
+    out = rt.ensure_device_credential("host-a", "hash", "10.0.0.1")
+    assert out == {"action": "inactive", "id": 7, "status": "disabled"}
+    assert len(cur.executed) == 1
+    assert cur.executed[0][0].startswith("SELECT")
 
 
 def test_ensure_device_credential_inserts_when_missing(monkeypatch):

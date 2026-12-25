@@ -136,6 +136,7 @@ jobs:
           node tests/js/test_runtimes_device_effective_liveness.js
           # Sandbox template probe/effective status labels must stay localized (zh/en).
           node tests/js/test_sandbox_status_i18n.js
+          node tests/js/test_issue_8062_status_i18n.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红

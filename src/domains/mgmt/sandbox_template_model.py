@@ -56,12 +56,12 @@ def _bound_engine_summaries(row: Mapping[str, Any]) -> list[dict]:
             elif str(item or "").strip():
                 out.append({"engine": str(item), "engine_name": str(item),
                             "source_device": "", "source_credential": "",
-                            "effective": None, "probe_status": "", "state": ""})
+                            "effective": None, "template_probe_status": "", "state": ""})
         return out
     probe = str(row.get("probe_status") or "")
     return [{"engine": name, "engine_name": name, "source_device": "",
-             "source_credential": "", "effective": None, "probe_status": probe,
-             "state": ""} for name in _engine_names(row)]
+             "source_credential": "", "effective": None,
+             "template_probe_status": probe, "state": ""} for name in _engine_names(row)]
 
 
 def apply_template_model(row: Mapping[str, Any]) -> dict:

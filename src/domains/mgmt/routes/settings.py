@@ -4122,6 +4122,160 @@ def _sb_cred_report_owner(cred_id: int, user) -> bool:
         return False
 
 
+_TPL_BINDING_ROWS_SQL = (
+    "SELECT provider_id, engine_type, template_id, status "
+    "FROM grape_t_engine_template_binding")
+
+
+def _tpl_provider_creds_sql(n: int) -> str:
+    return ("SELECT provider_id, credential_id FROM grape_t_sandbox_provider_workers "
+            "WHERE credential_id>0 AND provider_id IN ("
+            + ",".join("?" * max(0, int(n))) + ")")
+
+
+def _tpl_provider_cfg_creds_sql(n: int) -> str:
+    return ("SELECT id, COALESCE(runtime_credential_id,0) "
+            "FROM grape_t_sandbox_provider_config WHERE id IN ("
+            + ",".join("?" * max(0, int(n))) + ")")
+
+
+def _template_engine_visibility(user: dict, is_admin: bool, is_cloud_worker: bool):
+    if is_admin or is_cloud_worker:
+        return lambda _cid: True
+    uname = str((user or {}).get("username") or "")
+    uid = (user or {}).get("id")
+    user_repos = set()
+    try:
+        from src.domains.mgmt.user import db as _user_db
+        if uid:
+            user_repos = {r["full_name"] for r in (_user_db.get_user_repos(uid) or [])}
+    except Exception as exc:
+        log.warning(f"template binding visibility repo lookup failed: {exc}")
+    visible = _make_visible_credential_fn(uname, user_repos)
+    return lambda cid, cinfo: bool(visible(
+        cid, cinfo.get("scope", ""), cinfo.get("owner_name", ""),
+        cinfo.get("owner_id", ""), cinfo.get("repo_key", ""), ()))
+
+
+def _build_template_bound_engines(rows: list, user: dict, is_admin: bool,
+                                  is_cloud_worker: bool, rt_cred_id) -> None:
+    from src.kernel.bulk_read import reader
+    from src.domains.runtime.engine.instances import (
+        canonical_engine_of_runtime, engine_display_name)
+    from src.domains.runtime.public import derive_runtime_health, parse_dt
+    _tpl_provider_pids = sorted({
+        str(r.get("provider_id")) for r in rows if r.get("provider_id")
+    })
+    if not _tpl_provider_pids:
+        for r in rows:
+            r["bound_engines"] = []
+        return
+    _tpl_prov_cred = _sb_provider_credential_ids(_tpl_provider_pids)
+    _tpl_pid_cred = {
+        str(pid): _sb_cred_id_int(_tpl_prov_cred.get(str(pid), 0))
+        for pid in _tpl_provider_pids
+    }
+    _tpl_pid_creds: dict = {}
+    for pid, cid in _tpl_pid_cred.items():
+        if cid:
+            _tpl_pid_creds.setdefault(pid, set()).add(cid)
+    with reader() as c:
+        c.execute(_tpl_provider_creds_sql(len(_tpl_provider_pids)),
+                  tuple(_tpl_provider_pids))
+        for _pid0, _cid0 in (c.fetchall() or []):
+            _cid_i = _sb_cred_id_int(_cid0)
+            if _cid_i:
+                _tpl_pid_creds.setdefault(str(_pid0), set()).add(_cid_i)
+        c.execute(_tpl_provider_cfg_creds_sql(len(_tpl_provider_pids)),
+                  tuple(_tpl_provider_pids))
+        for _pid0, _cid0 in (c.fetchall() or []):
+            _cid_i = _sb_cred_id_int(_cid0)
+            if _cid_i:
+                _tpl_pid_creds.setdefault(str(_pid0), set()).add(_cid_i)
+        c.execute(_TPL_BINDING_ROWS_SQL)
+        _bind_rows = c.fetchall()
+    _cred_rows = _rt.read_all_any("template_engine_credential_rows")
+    _rt_rows = _rt.read_all_any("template_engine_runtime_rows")
+    _tpl_cred_info = {}
+    for r in _cred_rows:
+        _tpl_cred_info[int(r[0])] = {
+            "name": r[1] or "", "device_name": r[2] or "",
+            "status": r[3] or "", "cred_type": r[4] or "worker",
+            "scope": (r[5] if len(r) > 5 else "") or "",
+            "owner_name": (r[6] if len(r) > 6 else "") or "",
+            "owner_id": (r[7] if len(r) > 7 else "") or "",
+            "repo_key": (r[8] if len(r) > 8 else "") or "",
+        }
+    _visible_cred = _template_engine_visibility(user, is_admin, is_cloud_worker)
+
+    def _cred_visible(cid) -> bool:
+        cinfo = _tpl_cred_info.get(int(cid or 0))
+        if not cinfo:
+            return False
+        if is_admin or is_cloud_worker:
+            return True
+        return _visible_cred(int(cid or 0), cinfo)
+
+    _tpl_engine_rts: dict = {}
+    for _rid, _rname, _rcid, _rstatus, _rhealthy, _rinst, _rlast, _rdet in _rt_rows:
+        if _rdet:
+            continue
+        _rkey = (canonical_engine_of_runtime(_rname, None) or str(_rname or "")).lower()
+        _rhealth = derive_runtime_health(_rstatus, _rlast, None)
+        _eff = (_rhealth == "online" and bool(_rhealthy) and bool(_rinst)
+                and (_tpl_cred_info.get(int(_rcid or 0), {}).get("status") == "active"))
+        _tpl_engine_rts.setdefault(_rkey, []).append({
+            "id": _rid, "credential_id": int(_rcid or 0),
+            "effective": bool(_eff),
+            "last_seen_at": _rlast or "",
+            "_ts": parse_dt(_rlast) or 0.0,
+        })
+    _tpl_ids = set(r.get("id", 0) for r in rows)
+    _bind_map = {}
+    for _pid, _et, _tid, _bst in _bind_rows:
+        if _tid in _tpl_ids:
+            _bind_map.setdefault(_tid, []).append(
+                {"provider_id": str(_pid or ""), "engine_type": _et or "",
+                 "status": _bst or ""})
+    for r in rows:
+        _tpl_pid = str(r.get("provider_id") or "")
+        _allowed_creds = _tpl_pid_creds.get(_tpl_pid, set())
+        _bindings = _bind_map.get(r.get("id", 0), [])
+        _engines = [b["engine_type"] for b in _bindings]
+        r["engines"] = json.dumps(_engines) if _engines else "[]"
+        _summaries = []
+        for b in _bindings:
+            _et = b["engine_type"]
+            _key = (canonical_engine_of_runtime(_et, None) or _et).lower()
+            _candidates = [
+                x for x in _tpl_engine_rts.get(_key, [])
+                if x["credential_id"] in _allowed_creds and _cred_visible(x["credential_id"])
+            ]
+            _rts = sorted(_candidates,
+                          key=lambda x: (1 if x["effective"] else 0,
+                                         x["_ts"], x["id"]), reverse=True)
+            _pick = _rts[0] if _rts else None
+            _cid_fallback = _tpl_pid_cred.get(_tpl_pid, 0)
+            _cid_source = int((_pick or {}).get("credential_id") or 0)
+            if not _cid_source and _cid_fallback and _cid_fallback in _allowed_creds \
+                    and _cred_visible(_cid_fallback):
+                _cid_source = _cid_fallback
+            _cinfo = _tpl_cred_info.get(_cid_source, {})
+            _eff = bool((_pick or {}).get("effective"))
+            _summaries.append({
+                "engine": _et,
+                "engine_name": engine_display_name(_et),
+                "source_device": _cinfo.get("device_name", ""),
+                "source_credential": _cinfo.get("name", ""),
+                "effective": _eff,
+                "template_probe_status": str(r.get("probe_status") or ""),
+                "binding_status": b["status"],
+                "state": ("effective" if _eff else
+                          ("offline" if _pick else "unbound")),
+            })
+        r["bound_engines"] = _summaries
+
+
 @router.get("/sandbox-templates", operation_id="settings_sandbox_templates_list", summary="List sandbox templates")
 def list_sandbox_templates(request: Request, provider: str = "", provider_id: str = "",
                            q: str = "", page: int = 1, page_size: int = 20,
@@ -4294,80 +4448,8 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
                 r["provider_name"] = _pc.get("provider_name", "")
                 r["scope"] = _pc.get("scope", "system")
                 r["provider_uid"] = _pc.get("provider_uid", "")
-        if rows:
-            _tpl_provider_pids = sorted({
-                str(r.get("provider_id")) for r in rows if r.get("provider_id")
-            })
-            _tpl_prov_cred = _sb_provider_credential_ids(_tpl_provider_pids) if _tpl_provider_pids else {}
-            _tpl_pid_cred = {
-                str(pid): _sb_cred_id_int(_tpl_prov_cred.get(str(pid), 0))
-                for pid in _tpl_provider_pids
-            }
-            with reader() as c:
-                c.execute("SELECT provider_id, engine_type, template_id, status "
-                          "FROM grape_t_engine_template_binding")
-                _bind_rows = c.fetchall()
-            _cred_rows = _rt.read_all_any("template_engine_credential_rows")
-            _rt_rows = _rt.read_all_any("template_engine_runtime_rows")
-            from src.domains.runtime.engine.instances import canonical_engine_of_runtime
-            from src.domains.runtime.public import derive_runtime_health, parse_dt
-            _tpl_cred_info = {
-                int(r[0]): {"name": r[1] or "", "device_name": r[2] or "",
-                            "status": r[3] or "", "cred_type": r[4] or "worker"}
-                for r in _cred_rows
-            }
-            _tpl_engine_rts: dict = {}
-            for _rid, _rname, _rcid, _rstatus, _rhealthy, _rinst, _rlast, _rdet in _rt_rows:
-                if _rdet:
-                    continue
-                _rkey = (canonical_engine_of_runtime(_rname, None) or str(_rname or "")).lower()
-                _rhealth = derive_runtime_health(_rstatus, _rlast, None)
-                _eff = (_rhealth == "online" and bool(_rhealthy) and bool(_rinst)
-                        and (_tpl_cred_info.get(int(_rcid or 0), {}).get("status") == "active"))
-                _tpl_engine_rts.setdefault(_rkey, []).append({
-                    "id": _rid, "credential_id": int(_rcid or 0),
-                    "effective": bool(_eff),
-                    "last_seen_at": _rlast or "",
-                    "_ts": parse_dt(_rlast) or 0.0,
-                })
-            _tpl_ids = set(r.get("id", 0) for r in rows)
-            _bind_map = {}
-            for _pid, _et, _tid, _bst in _bind_rows:
-                if _tid in _tpl_ids:
-                    _bind_map.setdefault(_tid, []).append(
-                        {"provider_id": str(_pid or ""),
-                         "engine_type": _et or "",
-                         "status": _bst or ""})
-            from src.domains.runtime.engine.instances import engine_display_name
-            for r in rows:
-                _tpl_pid = str(r.get("provider_id") or "")
-                _bindings = _bind_map.get(r.get("id", 0), [])
-                _engines = [b["engine_type"] for b in _bindings]
-                r["engines"] = json.dumps(_engines) if _engines else "[]"
-                _summaries = []
-                for b in _bindings:
-                    _et = b["engine_type"]
-                    _key = (canonical_engine_of_runtime(_et, None) or _et).lower()
-                    _rts = sorted(_tpl_engine_rts.get(_key, []),
-                                  key=lambda x: (1 if x["effective"] else 0,
-                                                 x["_ts"], x["id"]), reverse=True)
-                    _pick = _rts[0] if _rts else None
-                    _cid_source = int((_pick or {}).get("credential_id") or 0) \
-                        or _tpl_pid_cred.get(_tpl_pid, 0)
-                    _cinfo = _tpl_cred_info.get(_cid_source, {})
-                    _eff = bool((_pick or {}).get("effective"))
-                    _summaries.append({
-                        "engine": _et,
-                        "engine_name": engine_display_name(_et),
-                        "source_device": _cinfo.get("device_name", ""),
-                        "source_credential": _cinfo.get("name", ""),
-                        "effective": _eff,
-                        "probe_status": str(r.get("probe_status") or ""),
-                        "binding_status": b["status"],
-                        "state": ("effective" if _eff else
-                                  ("offline" if _pick else "unbound")),
-                    })
-                r["bound_engines"] = _summaries
+        _build_template_bound_engines(rows, _user, _is_admin, _is_cloud_worker,
+                                       _rt_cred_id)
     from src.domains.mgmt.sandbox_template_model import apply_template_model as _apply_tpl_model
     rows = [_apply_tpl_model(r) for r in rows]
     for r in rows:

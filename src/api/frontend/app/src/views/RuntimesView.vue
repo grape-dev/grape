@@ -2755,7 +2755,7 @@ function archivePolicyText(p) {
   const policy = p || archivePolicy.value
   if (!policy) return ''
   const secs = policy.enabled ? policy.after_seconds : policy.suggested_after_seconds
-  const hours = Math.max(1, Math.round((Number(secs) || 28800) / 3600))
+  const hours = Math.max(1, Math.round((Number(secs) || 0) / 3600))
   return policy.enabled
     ? t('archive_policy.on', { hours: hours })
     : t('archive_policy.off', { hours: hours })

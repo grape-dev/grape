@@ -1,10 +1,10 @@
 # Issue #8062 — 方案设计与任务拆解
 
 ## 方案
-1. `src/domains/runtime/engine/engine_select.py`：`engine_detach_after_seconds()` 用 `env_int` 动态读取 `ENGINE_DETACH_AFTER_SECONDS`（0 禁用），新增 `engine_archive_policy()` 输出启用状态/阈值/建议阈值/保留期；`_detach_dead_engine_bindings` 按动态阈值执行软归档。
+1. `src/domains/runtime/engine/engine_select.py`：`engine_detach_after_seconds()` 用 `env_int` 动态读取 `ENGINE_DETACH_AFTER_SECONDS`（0 禁用），新增 `engine_archive_policy()` 输出启用状态/阈值/建议阈值（移除无消费者的保留期字段）；`_detach_dead_engine_bindings` 按动态阈值执行软归档。
 2. `src/domains/runtime/routes/runtime.py`：注册与心跳写 online 时清空 `detached_from_scenes_at`，恢复归档引擎。
-3. `src/domains/runtime/public/__init__.py`：runtime 查询补 `detached_from_scenes_at`；`ensure_device_credential`/`register_device_credential_any` 复用或重新激活同设备 global 凭据；新增 `merge_duplicate_worker_credentials(dry_run)` 合并重复 active worker 凭据（跳过 sandbox/repo 与 provider 引用）；`admin_purge_terminal_sandboxes` 将超期 kill_failed 收敛为 lost 并纳入清理；新增 `engine_archive_policy` 导出。
-4. `src/domains/mgmt/routes/settings.py`：设备/引擎出口统一去重键（归一化设备名 + 归一化引擎名），保留主行并附 `sources`；默认过滤归档行与 disabled 凭据 runtime，`include_archived` 可选查看；两条读接口响应补 `archive_policy`；模板列表补充 `bound_engines` 摘要（来源设备/凭据、effective、probe/state）。
+3. `src/domains/runtime/public/__init__.py`：runtime 查询补 `detached_from_scenes_at`；`ensure_device_credential`/`register_device_credential_any` 复用同设备 active global 凭据，非 active 状态保持 disabled/revoked 不变；新增 `merge_duplicate_worker_credentials(dry_run)` 合并重复 active worker 凭据（跳过 sandbox/repo 与 provider 引用，provider 引用查询失败即中止，写审计）；`admin_purge_terminal_sandboxes` 将超期 kill_failed 收敛为 lost 并纳入清理，写审计；新增 `engine_archive_policy` 导出。
+4. `src/domains/mgmt/routes/settings.py`：设备/引擎出口统一去重键（归一化设备名 + 归一化引擎名），保留主行并附 `sources`（展示层合并，不迁移 scene.nodes/任务/凭据引用）；默认过滤归档行与 disabled 凭据 runtime，`include_archived` 可选查看；两条读接口响应补 `archive_policy`；模板列表补充 `bound_engines` 摘要（仅匹配模板所属 provider 关联凭据且调用方可见的引擎，来源设备/凭据、effective、template_probe_status/state）。
 5. `src/domains/mgmt/sandbox_template_model.py`：`apply_template_model` 输出 `bound_engines`，`engine_count` 与清单一致。
 6. 前端：`TemplatePanel.vue` 展示绑定引擎清单/计数/无引擎与 source_status 中文映射；`ObservabilityView.vue` 沙箱状态列与筛选选项走中文 label；`RuntimesView.vue` 展示归档策略与可展开 `sources` 来源。
 7. `src/domains/runtime/engine/sandbox_orphan_sweep.py`：旧 kill_failed 也纳入重扫路径。

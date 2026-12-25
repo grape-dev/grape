@@ -1945,12 +1945,10 @@ def ensure_device_credential(hostname: str, token_hash: str, last_ip: str) -> di
                   "id LIMIT 1", (hostname,))
         row = c.fetchone()
         if row:
-            if (row[1] or "") == "active":
+            status = row[1] or ""
+            if status == "active":
                 return {"action": "exists", "id": int(row[0])}
-            c.execute("UPDATE runtime_credentials SET status='active', token_hash=%s, "
-                      "last_ip=%s, name=%s WHERE id=%s",
-                      (token_hash, last_ip, hostname, row[0]))
-            return {"action": "reactivated", "id": int(row[0])}
+            return {"action": "inactive", "id": int(row[0]), "status": status}
         try:
             c.execute("INSERT INTO runtime_credentials (token_hash, name, device_name, scope, status, last_ip) "
                       "VALUES (%s,%s,%s,'global','active',%s)",
@@ -1988,11 +1986,10 @@ def register_device_credential_any(hostname: str, token_hash: str, last_ip: str)
         c.execute(_any_sql("runtime_credential_device_any_row"), (hostname,))
         row = c.fetchone()
         if row:
-            if (row[1] or "") == "active":
+            status = row[1] or ""
+            if status == "active":
                 return {"action": "exists", "id": int(row[0])}
-            c.execute(_any_sql("runtime_credential_reactivate_device"),
-                      (token_hash, last_ip, hostname, row[0]))
-            return {"action": "reactivated", "id": int(row[0])}
+            return {"action": "inactive", "id": int(row[0]), "status": status}
         try:
             c.execute(_any_sql("runtime_credential_register_device"),
                       (token_hash, hostname, hostname, last_ip))
@@ -2028,14 +2025,11 @@ def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
     counts = {int(r[0]): int(r[1] or 0)
               for r in read_all_any("runtime_counts_by_credential")}
     provider_refs: set = set()
-    try:
-        from src.domains.mgmt import public as _mgmt_pub
-        _pids = _mgmt_pub.sandbox_provider_ids_all()
-        _idmap = _mgmt_pub.sandbox_provider_credential_ids(_pids) or {}
-        provider_refs = {int(v) for v in _idmap.values()
-                         if str(v or "").isdigit()}
-    except Exception as exc:
-        log.debug(f"merge_duplicate_worker_credentials: provider refs skipped: {exc}")
+    from src.domains.mgmt import public as _mgmt_pub
+    _pids = _mgmt_pub.sandbox_provider_ids_all()
+    _idmap = _mgmt_pub.sandbox_provider_credential_ids(_pids) or {}
+    provider_refs = {int(v) for v in _idmap.values()
+                     if str(v or "").isdigit()}
 
     groups: dict = defaultdict(list)
     for r in rows:
@@ -2073,9 +2067,11 @@ def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
 
     out = {"dry_run": bool(dry_run), "groups": plan,
            "duplicate_groups": len([p for p in plan if p.get("dropped")]),
-           "reassigned_runtimes": 0, "deleted_credentials": 0}
+           "reassigned_runtimes": 0, "deleted_credentials": 0,
+           "deleted_repo_links": 0}
     if dry_run:
         return out
+    merged_groups = []
     with _any_tx() as c:
         for p in plan:
             dropped_ids = p.get("dropped") or []
@@ -2086,17 +2082,36 @@ def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
             keeper_uid = str(keeper_row[9] or "") if keeper_row else ""
             keeper_scope = str(keeper_row[3] or "") if keeper_row else ""
             keeper_owner = str(keeper_row[4] or "") if keeper_row else ""
+            group_deleted_credentials = 0
+            group_deleted_repo_links = 0
             for did in dropped_ids:
                 cur = c.execute(
-                    "UPDATE agent_runtimes SET credential_id=?, scope=?, owner_id=?, "
-                    "credential_uid=? WHERE credential_id=?",
+                    _any_sql("runtime_credential_merge_reassign"),
                     (keeper_id, keeper_scope, keeper_owner, keeper_uid, int(did)))
                 out["reassigned_runtimes"] += int(getattr(cur, "rowcount", 0) or 0)
-                for tbl_sql in (
-                        "DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?",
-                        "DELETE FROM runtime_credentials WHERE id=? AND COALESCE(cred_type,'worker')='worker'"):
-                    cur = c.execute(tbl_sql, (str(did),))
-                    out["deleted_credentials"] += int(getattr(cur, "rowcount", 0) or 0)
+                cur = c.execute(_any_sql("runtime_credential_merge_drop_links"), (str(did),))
+                deleted_links = int(getattr(cur, "rowcount", 0) or 0)
+                out["deleted_repo_links"] += deleted_links
+                group_deleted_repo_links += deleted_links
+                cur = c.execute(_any_sql("runtime_credential_merge_drop_worker"), (str(did),))
+                deleted_creds = int(getattr(cur, "rowcount", 0) or 0)
+                out["deleted_credentials"] += deleted_creds
+                group_deleted_credentials += deleted_creds
+            merged_groups.append({
+                "device_name": p.get("device_name", ""),
+                "keeper": keeper_id,
+                "dropped": dropped_ids,
+                "reassigned_runtimes": int(p.get("runtimes") or 0),
+                "deleted_credentials": group_deleted_credentials,
+                "deleted_repo_links": group_deleted_repo_links,
+            })
+    for grp in merged_groups:
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+            log_audit("runtime_credentials_merged", user_id="system", operator_id="0",
+                      detail={"source": "merge_duplicate_worker_credentials", **grp})
+        except Exception as exc:
+            log.warning(f"merge_duplicate_worker_credentials audit failed: {exc}")
     return out
 
 
@@ -3728,8 +3743,6 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_register_device": (
         "INSERT INTO runtime_credentials (token_hash, name, device_name, scope, status, last_ip) "
         "VALUES (?, ?, ?, 'global', 'active', ?)"),
-    "runtime_credential_reactivate_device": (
-        "UPDATE runtime_credentials SET status='active', token_hash=?, last_ip=?, name=? WHERE id=?"),
     "runtime_credential_touch_device": (
         "UPDATE runtime_credentials SET last_seen_at=?, last_ip=?, cpu_percent=?, "
         "memory_percent=?, disk_percent=?, tmp_percent=?, bandwidth_percent=?, "
@@ -3749,10 +3762,27 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT credential_id, COUNT(*) FROM agent_runtimes "
         "WHERE credential_id IS NOT NULL AND credential_id > 0 GROUP BY credential_id"),
     "template_engine_credential_rows": (
-        "SELECT id, name, device_name, status, cred_type FROM runtime_credentials"),
+        "SELECT id, name, device_name, status, cred_type, COALESCE(scope,''), "
+        "COALESCE(owner_name,''), COALESCE(owner_id,''), COALESCE(repo_key,'') "
+        "FROM runtime_credentials"),
     "template_engine_runtime_rows": (
         "SELECT id, name, credential_id, status, healthy, installed, last_seen_at, "
         "detached_from_scenes_at FROM agent_runtimes"),
+    "runtime_credential_merge_reassign": (
+        "UPDATE agent_runtimes SET credential_id=?, scope=?, owner_id=?, "
+        "credential_uid=? WHERE credential_id=?"),
+    "runtime_credential_merge_drop_links": (
+        "DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?"),
+    "runtime_credential_merge_drop_worker": (
+        "DELETE FROM runtime_credentials WHERE id=? AND COALESCE(cred_type,'worker')='worker'"),
+    "sandbox_mark_expired_kill_failed_lost": (
+        "UPDATE grape_t_cloud_sandboxes SET state='lost' "
+        "WHERE state='kill_failed' AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?"),
+    "sandbox_purge_terminal": (
+        "DELETE FROM grape_t_cloud_sandboxes WHERE state IN "
+        "('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?"),
     "runtimes_by_credential_full": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
         "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at "
@@ -9823,16 +9853,21 @@ def admin_purge_probe_jobs(retention_days: int = 90, dry_run: bool = True) -> di
 def admin_purge_terminal_sandboxes(retention_days: int = 30) -> int:
     from datetime import datetime, timedelta, timezone
     _cut = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retention_days)))).isoformat()
+    lost = 0
     with _any_cursor(write=True) as c:
-        c.execute("UPDATE grape_t_cloud_sandboxes SET state='lost' "
-                  "WHERE state='kill_failed' AND "
-                  "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?",
-                  (_cut,))
-        c.execute("DELETE FROM grape_t_cloud_sandboxes WHERE state IN "
-                  "('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
-                  "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?",
-                  (_cut,))
-        return int(c.rowcount or 0)
+        cur = c.execute(_any_sql("sandbox_mark_expired_kill_failed_lost"), (_cut,))
+        lost = int(getattr(cur, "rowcount", 0) or 0)
+        cur = c.execute(_any_sql("sandbox_purge_terminal"), (_cut,))
+        deleted = int(getattr(cur, "rowcount", 0) or 0)
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("sandbox_ledger_purged", user_id="system", operator_id="0",
+                  detail={"source": "admin_purge_terminal_sandboxes",
+                          "retention_days": int(retention_days),
+                          "marked_lost": lost, "deleted": deleted})
+    except Exception as exc:
+        log.warning(f"admin_purge_terminal_sandboxes audit failed: {exc}")
+    return deleted
 
 
 def admin_offline_provider_runtimes(provider_id: str, template_id: str, now_iso: str) -> int:
