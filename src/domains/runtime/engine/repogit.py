@@ -4784,9 +4784,7 @@ def _probe_remote_delivery_pr_head(repo_key: str, issue_num, token: str = "") ->
         log.warning(f"issue6211: pr head probe imports failed repo={repo_key}: {e}")
         return None
     try:
-        # 批量巡检按 Issue 串行探测：失败即按「不可核实」回退口径一，不做重试——
-        # 交付核实的重试是为单次收尾争取恢复机会，在这里只会成倍放大巡检耗时。
-        prs, error = find_delivery_prs(repo_key, n, max_attempts=1)
+        prs, error = find_delivery_prs(repo_key, n)
     except Exception as e:  # noqa: BLE001 - 查询失败不据此判未交付
         log.warning(f"issue6211: pr list for head probe failed repo={repo_key}: {e}")
         return None
