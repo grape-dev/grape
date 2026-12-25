@@ -1352,7 +1352,8 @@
                   {{ t('dv2.skill_preview_loading') }}
                 </div>
                 <div v-else-if="skillPanel.previewDetail && skillPanel.previewDetail.content" class="skm-pv-md-wrap">
-                  <pre class="skm-pv-md">{{ skillPanel.previewDetail.content }}</pre>
+                  <!-- eslint-disable-next-line vue/no-v-html — renderSkillPreviewHtml escapes frontmatter and delegates body to window.renderMarkdown (XSS-escaped before marked.parse) -->
+                  <div class="skm-pv-md skm-pv-md--rendered" v-html="renderedSkillPreviewHtml"></div>
                 </div>
                 <div v-else-if="skillPanel.previewError" class="skm-pv-state skm-pv-state--muted">
                   {{ skillPanel.previewError }}
@@ -1923,6 +1924,7 @@ import {
   createSkillPreviewCache,
   createSkillPreviewLoader,
   normalizedSkillScope,
+  renderSkillPreviewHtml,
 } from '../lib/skillPicker.js'
 import { RING_ARCS, taperedArcPath } from '../lib/ringArc.js'
 import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
@@ -2437,6 +2439,12 @@ const skillPanel = reactive({
   previewDetail: null,
 })
 const skillPickCache = {}
+const renderedSkillPreviewHtml = computed(() =>
+  renderSkillPreviewHtml(
+    skillPanel.previewDetail && skillPanel.previewDetail.content,
+    G.window && G.window.renderMarkdown
+  )
+)
 const skillPreviewLoader = createSkillPreviewLoader({
   cache: createSkillPreviewCache(SKILL_PREVIEW_CACHE_MAX_ENTRIES),
   fetchDetail(skill, repoName) {
@@ -7935,9 +7943,95 @@ onBeforeUnmount(function () {
 }
 .skm-pv-md {
   margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--t);
+  word-break: break-word;
+}
+.skm-pv-md--rendered :deep(h1),
+.skm-pv-md--rendered :deep(h2),
+.skm-pv-md--rendered :deep(h3),
+.skm-pv-md--rendered :deep(h4) {
+  margin: 12px 0 6px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--t);
+}
+.skm-pv-md--rendered :deep(h1) {
+  font-size: 14px;
+}
+.skm-pv-md--rendered :deep(h2) {
+  font-size: 13px;
+}
+.skm-pv-md--rendered :deep(h3),
+.skm-pv-md--rendered :deep(h4) {
+  font-size: 12px;
+}
+.skm-pv-md--rendered :deep(p) {
+  margin: 6px 0;
+}
+.skm-pv-md--rendered :deep(ul),
+.skm-pv-md--rendered :deep(ol) {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+.skm-pv-md--rendered :deep(li) {
+  margin: 3px 0;
+}
+.skm-pv-md--rendered :deep(code) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--t) 7%, transparent);
+}
+.skm-pv-md--rendered :deep(pre) {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--t) 4%, var(--c));
+  overflow-x: auto;
+}
+.skm-pv-md--rendered :deep(pre code) {
+  padding: 0;
+  background: transparent;
+}
+.skm-pv-md--rendered :deep(blockquote) {
+  margin: 8px 0;
+  padding: 4px 10px;
+  border-left: 2px solid var(--hairline);
+  color: var(--t2, var(--t));
+}
+.skm-pv-md--rendered :deep(a) {
+  color: var(--a-text);
+}
+.skm-pv-md--rendered :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 11.5px;
+}
+.skm-pv-md--rendered :deep(th),
+.skm-pv-md--rendered :deep(td) {
+  border: 1px solid var(--hairline);
+  padding: 5px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+.skm-pv-md--rendered :deep(th) {
+  background: color-mix(in srgb, var(--t) 5%, transparent);
+  color: var(--t2, var(--t));
+  font-weight: 600;
+}
+.skm-pv-md--rendered :deep(.skm-pv-fm th) {
+  width: 110px;
+  white-space: nowrap;
+}
+.skm-pv-md-raw {
+  margin: 0;
   font-size: 11.5px;
   line-height: 1.55;
-  color: var(--t);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   white-space: pre-wrap;
   word-break: break-word;

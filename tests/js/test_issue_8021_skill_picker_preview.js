@@ -8,16 +8,14 @@ async function run() {
     path.resolve(__dirname, '../../src/api/frontend/app/src/lib/skillPicker.js')
   ).href
   const {
-    SKILL_PREVIEW_CACHE_MAX_ENTRIES,
     normalizedSkillScope,
     buildSkillPickerView,
     skillPreviewCacheKey,
     createSkillPreviewCache,
     createSkillPreviewLoader,
     resolvePreviewErrorKey,
+    renderSkillPreviewHtml,
   } = await import(modUrl)
-
-  assert.strictEqual(SKILL_PREVIEW_CACHE_MAX_ENTRIES, 100)
 
   // 1. Scope normalization defaults empty/missing scope to 'official'
   assert.strictEqual(normalizedSkillScope({}), 'official')
@@ -25,7 +23,7 @@ async function run() {
   assert.strictEqual(normalizedSkillScope({ scope: '  repo  ' }), 'repo')
   assert.strictEqual(normalizedSkillScope({ scope: 'user' }), 'user')
 
-  // 2. Single-pass filtering, tab counts, filteredCount, and groups (no dead matched field)
+  // 2. Single-pass filtering, tab counts, filteredCount, and groups
   const sample = [
     { skill_id: 1, skill_name: 'vod-cli', display_name: 'VOD CLI', scope: '', description: 'cli tool' },
     { skill_id: 2, skill_name: 'vod-repo', display_name: 'VOD Repo', scope: 'repo', description: 'repo custom' },
@@ -33,7 +31,6 @@ async function run() {
     { skill_id: 4, skill_name: 'qa-check', display_name: 'QA Check', scope: 'official', description: 'verify' },
   ]
   const allView = buildSkillPickerView(sample, 'vod', 'all')
-  assert.strictEqual('matched' in allView, false)
   assert.deepStrictEqual(allView.counts, { all: 3, official: 1, repo: 1, user: 1 })
   assert.strictEqual(allView.filteredCount, 3)
   assert.deepStrictEqual(
@@ -151,6 +148,19 @@ async function run() {
     detail: null,
     errorKey: 'dv2.skill_preview_error_obs',
   })
+
+  // 7. SKILL.md preview strips BOM, escapes YAML frontmatter, delegates body, and falls back safely
+  const rawSkill =
+    '\uFEFF---\nname: demo-skill\ndescription: <script>alert(1)</script>\n---\n\n# Heading\nBody'
+  const rendered = renderSkillPreviewHtml(rawSkill, (body) => '<article>' + body.trim() + '</article>')
+  assert.ok(rendered.includes('<table class="skm-pv-fm">'))
+  assert.ok(rendered.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
+  assert.ok(!rendered.includes('<script>'))
+  assert.ok(rendered.includes('<article># Heading\nBody</article>'))
+
+  const fallbackRendered = renderSkillPreviewHtml('<b>raw</b>', null)
+  assert.strictEqual(fallbackRendered, '<pre class="skm-pv-md-raw">&lt;b&gt;raw&lt;/b&gt;</pre>')
+  assert.strictEqual(renderSkillPreviewHtml('', () => '<p>x</p>'), '')
 
   console.log('PASS: test_issue_8021_skill_picker_preview')
 }

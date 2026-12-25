@@ -132,3 +132,104 @@ export function createSkillPreviewLoader({ cache, fetchDetail }) {
     },
   }
 }
+
+function stripLeadingBom(text) {
+  return String(text || '').replace(/^\uFEFF+/, '')
+}
+
+function escapeHtml(text) {
+  return String(text == null ? '' : text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function parseYAMLFrontMatter(text) {
+  const lines = String(text || '').split(/\r?\n/)
+  const entries = []
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    if (!line.trim() || line.trim().startsWith('#')) {
+      i += 1
+      continue
+    }
+    const kvMatch = line.match(/^(\w[\w.-]*)\s*:\s*(.*)$/)
+    if (!kvMatch) {
+      i += 1
+      continue
+    }
+    const key = kvMatch[1]
+    const valPart = kvMatch[2].trim()
+    let value
+    if (valPart === '|' || valPart === '>' || valPart === '|-' || valPart === '>-') {
+      i += 1
+      const multiline = []
+      while (i < lines.length) {
+        const ml = lines[i]
+        if (ml.trim() === '') {
+          multiline.push('')
+          i += 1
+          continue
+        }
+        if (/^\s/.test(ml)) {
+          multiline.push(ml.replace(/^\s{2}/, ''))
+          i += 1
+        } else break
+      }
+      value = multiline.join('\n').trim()
+    } else if (valPart === '') {
+      i += 1
+      const listItems = []
+      while (i < lines.length) {
+        const li = lines[i]
+        if (/^\s+-\s+/.test(li)) {
+          listItems.push(li.replace(/^\s+-\s+/, '').trim())
+          i += 1
+        } else if (/^\s{2,}\w/.test(li) && !/^\s+-\s/.test(li)) {
+          listItems.push(li.trim())
+          i += 1
+        } else break
+      }
+      value = listItems.length > 0 ? listItems.join(', ') : ''
+    } else {
+      value = valPart
+      i += 1
+    }
+    entries.push({ key, value })
+  }
+  return entries
+}
+
+/**
+ * Render SKILL.md into HTML: escapes YAML frontmatter into a key-value table
+ * and delegates the Markdown body to the provided renderer (window.renderMarkdown
+ * escapes raw HTML before marked.parse). Falls back to escaped plain text.
+ */
+export function renderSkillPreviewHtml(rawContent, renderMarkdownFn) {
+  if (!rawContent) return ''
+  const render =
+    typeof renderMarkdownFn === 'function'
+      ? renderMarkdownFn
+      : (txt) => '<pre class="skm-pv-md-raw">' + escapeHtml(txt) + '</pre>'
+  const cleaned = stripLeadingBom(rawContent)
+  const fmMatch = cleaned.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/)
+  if (!fmMatch) return render(cleaned)
+  const entries = parseYAMLFrontMatter(fmMatch[1])
+  if (entries.length === 0) return render(cleaned)
+  let fmHtml = '<table class="skm-pv-fm"><tbody>'
+  for (let i = 0; i < entries.length; i += 1) {
+    fmHtml +=
+      '<tr><th>' +
+      escapeHtml(entries[i].key) +
+      '</th><td>' +
+      escapeHtml(entries[i].value) +
+      '</td></tr>'
+  }
+  fmHtml += '</tbody></table>'
+  const bodyText = cleaned.slice(fmMatch[0].length)
+  const bodyHtml = bodyText.trim() ? render(bodyText) : ''
+  return fmHtml + bodyHtml
+}
