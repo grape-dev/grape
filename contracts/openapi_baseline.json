@@ -43,6 +43,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merge dev-ch into fix/issue-7889-devch: align openapi artifacts to dev-ch source 83b5bba348 (#7889)",
+  "change_reason": "merge dev-ch into fix/issue-7889-devch: align openapi artifacts to dev-ch source 83b5bba348; deterministic x-token-scope collapse (#7889)",
   "source_commit": "83b5bba348"
 }

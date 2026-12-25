@@ -3535,7 +3535,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "session_only"
       }
     },
     "/api/authz/api-tokens": {
@@ -49479,7 +49479,7 @@
     "version"
   ],
   "x-source-commit": "83b5bba348",
-  "x-generated-at": "2026-12-25T02:04:34.311197+00:00",
-  "change_reason": "merge dev-ch into fix/issue-7889-devch: align openapi artifacts to dev-ch source 83b5bba348 (#7889)",
-  "updated_at": "2026-12-25T02:05:09.582813+00:00"
+  "x-generated-at": "2026-12-25T03:25:35.885972+00:00",
+  "change_reason": "merge dev-ch into fix/issue-7889-devch: align openapi artifacts to dev-ch source 83b5bba348; deterministic x-token-scope collapse (#7889)",
+  "updated_at": "2026-12-25T03:26:10.183625+00:00"
 }

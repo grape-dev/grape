@@ -886,6 +886,30 @@ CONTRACT_MERGE_GROUPS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+_TOKEN_SCOPE_RANK = {"session_only": 0, "user_only": 1, "user_or_admin": 2, "dual": 3}
+
+
+def _collapse_token_scopes(ops) -> dict:
+    """把 `(path, method, scope)` 收敛成 `(path, method) -> scope` 映射（确定性）。
+
+    同一 OpenAPI path+method 可能对应多条路由（如 `/api/repos/{owner}/{repo}/...`
+    与 `/api/repos/{owner:path}/{repo}/...` 经 `_openapi_path` 归一后同路径）。
+    调用方以集合遍历时 `scopes` 会被随机后写覆盖，x-token-scope 随 PYTHONHASHSEED
+    在 session_only 与 dual 间抖动（Issue #7889 契约制品重生成把 workspace 写成
+    dual）。这里统一按「最严档」收敛，与遍历顺序无关；scope 为 None/未知的条目
+    不参与、不覆盖已有值。
+    """
+    scopes: dict = {}
+    for path, method, scope in ops:
+        rank = _TOKEN_SCOPE_RANK.get(scope or "")
+        if rank is None:
+            continue
+        prev = scopes.get((path, method))
+        if prev is None or rank < _TOKEN_SCOPE_RANK.get(prev, len(_TOKEN_SCOPE_RANK)):
+            scopes[(path, method)] = scope
+    return scopes
+
+
 def custom_openapi(app, check_baseline: bool = True):
     """定制 /openapi.json 渲染：注入 securitySchemes + 只保留对外安全路由 + 逐操作 security。"""
     if app.openapi_schema:
@@ -909,7 +933,7 @@ def custom_openapi(app, check_baseline: bool = True):
         if m.lower() in _METHODS
     }
     public_paths = {(path, m) for path, m, _ in public_ops}
-    scopes = {(path, m): scope for path, m, scope in public_ops}
+    scopes = _collapse_token_scopes(public_ops)
     paths = {}
     for path, methods in (schema.get("paths") or {}).items():
         ops = {
