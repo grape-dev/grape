@@ -675,40 +675,71 @@ def _launch_pipeline(pipeline, body: bytes, headers: dict, account: str,
     pipeline(body, headers, **kwargs)
 
 
-def list_inbox_events_after(*, after_created_at: str = "", after_id: str = "",
-                            tokens=(), limit: int = 0) -> list[dict]:
-    """按游标列出收件箱里命中 token 的事件行（mgmt 侧消费对账用只读口）。
+def _row_matches_tokens(row: dict, tokens) -> bool:
+    header = str(row.get("event_header") or "").lower()
+    payload = str(row.get("payload") or "").lower()
+    return any(tok in header or tok in payload for tok in tokens)
+
+
+def scan_inbox_events_after(*, after_created_at: str = "", after_id: str = "",
+                            tokens=(), limit: int = 0) -> dict:
+    """按 (created_at, id) 游标扫描收件箱并在内存中筛选 token 命中行。
 
     runtime 仍是 `grape_t_webhook_inbox` 唯一 owner；mgmt 进程只读，不领取/不改状态。
+    游标条件命中 idx_webhook_inbox_created_id，避免对 event_header/payload 做
+    前导通配 LOWER(...) LIKE 导致的全表扫描；返回的 cursor 覆盖已扫描的非命中行，
+    保证消费方游标始终前进。
     """
     toks = [str(t or "").strip().lower() for t in (tokens or ()) if str(t or "").strip()]
-    if not toks or int(limit or 0) <= 0:
-        return []
-    clauses: list[str] = []
-    params: list = []
-    for tok in toks:
-        like = f"%{tok}%"
-        clauses.append("(LOWER(event_header) LIKE ? OR LOWER(payload) LIKE ?)")
-        params.extend([like, like])
-    where = "(" + " OR ".join(clauses) + ")"
-    if after_created_at:
-        where += " AND (created_at > ? OR (created_at = ? AND id > ?))"
-        params.extend([after_created_at, after_created_at, str(after_id or "")])
-    params.append(int(limit))
+    batch = int(limit or 0)
+    if not toks or batch <= 0:
+        return {"events": [], "cursor": [after_created_at, after_id],
+                "scanned": 0, "has_more": False}
     from src.kernel import db_registry
 
+    events: list[dict] = []
+    last_at = after_created_at
+    last_id = after_id
+    scanned = 0
+    has_more = False
     with db_registry.cursor_for("runtime") as c:
-        c.execute(
-            "SELECT id, repo_key, provider, event_header, payload, created_at "
-            f"FROM grape_t_webhook_inbox WHERE {where} "
-            "ORDER BY created_at, id LIMIT ?",
-            tuple(params),
-        )
-        rows = c.fetchall()
-        cols = [d[0] for d in (c.description or [])] if c.description else []
-    if cols:
-        return [dict(zip(cols, row)) for row in rows]
-    return [dict(row) for row in rows]
+        while len(events) < batch:
+            where = ""
+            params: list = []
+            if last_at or last_id:
+                where = "WHERE (created_at > ? OR (created_at = ? AND id > ?)) "
+                params.extend([last_at, last_at, str(last_id or "")])
+            c.execute(
+                "SELECT id, repo_key, provider, event_header, payload, created_at "
+                f"FROM grape_t_webhook_inbox {where}"
+                "ORDER BY created_at, id LIMIT ?",
+                tuple(params + [batch]),
+            )
+            rows = c.fetchall()
+            cols = [d[0] for d in (c.description or [])] if c.description else []
+            page = [dict(zip(cols, row)) for row in rows] if cols else [dict(row) for row in rows]
+            if not page:
+                has_more = False
+                break
+            scanned += len(page)
+            stopped_early = False
+            for idx, row in enumerate(page):
+                last_at = str(row.get("created_at") or "")
+                last_id = str(row.get("id") or "")
+                if _row_matches_tokens(row, toks):
+                    events.append(row)
+                    if len(events) >= batch:
+                        stopped_early = idx < len(page) - 1
+                        break
+            if stopped_early:
+                has_more = True
+                break
+            if len(page) < batch:
+                has_more = False
+                break
+            has_more = True
+    return {"events": events, "cursor": [last_at, last_id],
+            "scanned": scanned, "has_more": has_more}
 
 
 def _consume_one(item: dict, owner: str, *, pipeline=None) -> dict:

@@ -19,6 +19,7 @@ INDEXES = {
     "grape_t_webhook_inbox": "idx_webhook_inbox_status_created",
     "grape_t_webhook_inbox_archive": "idx_webhook_inbox_archived",
 }
+INBOX_SCAN_INDEX = "idx_webhook_inbox_created_id"
 
 
 @pytest.fixture()
@@ -44,6 +45,7 @@ def test_sqlite_backend_creates_indexes(sqlite_db):
     assert wi.ensure_webhook_inbox_table() is True
     for table, index in INDEXES.items():
         assert index in _sqlite_indexes(sqlite_db, table), f"{table} 缺索引 {index}"
+    assert INBOX_SCAN_INDEX in _sqlite_indexes(sqlite_db, "grape_t_webhook_inbox")
 
 
 def test_sqlite_index_creation_is_idempotent(sqlite_db):
@@ -66,3 +68,5 @@ def test_mysql_declaration_keeps_prefix_index():
     by_name = {row[1]: row for row in _WEBHOOK_INBOX_INDEXES}
     assert by_name["idx_webhook_inbox_status_created"][2] == "(status, created_at(20))"
     assert by_name["idx_webhook_inbox_status_created"][3] == "(status, created_at)"
+    assert by_name["idx_webhook_inbox_created_id"][2] == "(created_at(20), id)"
+    assert by_name["idx_webhook_inbox_created_id"][3] == "(created_at, id)"

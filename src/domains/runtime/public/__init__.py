@@ -3440,18 +3440,18 @@ def health() -> dict[str, Any]:
         return {"ok": False, "error": str(exc)[:160], "dsn_configured": bool(db_registry.dsn_of("runtime"))}
 
 
-def list_webhook_inbox_events(*, after_created_at: str = "", after_id: str = "",
-                              tokens=(), limit: int = 0) -> list[dict]:
-    """Read runtime webhook inbox rows after a cursor (mgmt-side consumer read口)."""
-    from src.domains.runtime.webhook_inbox import list_inbox_events_after
+def scan_webhook_inbox_events(*, after_created_at: str = "", after_id: str = "",
+                              tokens=(), limit: int = 0) -> dict:
+    """Scan runtime webhook inbox rows after a cursor (mgmt-side consumer read口)."""
+    from src.domains.runtime.webhook_inbox import scan_inbox_events_after
 
-    return list_inbox_events_after(
+    return scan_inbox_events_after(
         after_created_at=after_created_at, after_id=after_id,
         tokens=tokens, limit=limit)
 
 
 __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_issue',
-           'list_webhook_inbox_events',
+           'scan_webhook_inbox_events',
            'finalize_org_issue_aggregation', 'get_issue_task_digests',
            'get_latest_task_digest', 'update_event_status', 'trigger_org_aggregate',
            'ensure_issue_card', 'update_issue_card_fields', 'ensure_agent_session', 'update_agent_session_fields', 'delete_agent_sessions', 'update_issue_agent_session_fields', "available", "list_runtimes", "list_runtimes_rows", "get_runtime",

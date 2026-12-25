@@ -90,13 +90,14 @@ def test_mgmt_webhook_consumer_handles_member_event(env, monkeypatch):
         lambda provider, login: "uid-1" if (provider, login) == ("github", "alice") else 0,
     )
     monkeypatch.setattr(
-        runtime_public, "list_webhook_inbox_events",
-        lambda **kwargs: [{
+        runtime_public, "scan_webhook_inbox_events",
+        lambda **kwargs: {"events": [{
             "id": "evt-1", "repo_key": "github:acme/R", "provider": "github",
             "event_header": "membership",
             "payload": json.dumps({"action": "added", "member": {"login": "alice"}}),
             "created_at": "2026-12-25T08:00:00+00:00",
-        }])
+        }], "cursor": ["2026-12-25T08:00:00+00:00", "evt-1"],
+            "scanned": 1, "has_more": False})
     res = sync.consume_webhook_events(limit=10)
     assert res["processed"] == 1 and res["handled"] == 1
     assert calls == [("uid-1", "github:acme/R", "webhook-member:added")]
@@ -778,12 +779,13 @@ def test_rename_webhook_runtime_persists_and_mgmt_consumer_migrates_scope(env, m
     assert sync.get_snapshot("u1", old_rk)["vcs_role"] == "developer"
 
     monkeypatch.setattr(
-        runtime_public, "list_webhook_inbox_events",
-        lambda **kwargs: [{
+        runtime_public, "scan_webhook_inbox_events",
+        lambda **kwargs: {"events": [{
             "id": "evt-rename-1", "repo_key": old_rk, "provider": "gitcode",
             "event_header": "repository", "payload": json.dumps(payload),
             "created_at": "2026-12-25T08:00:00+00:00",
-        }])
+        }], "cursor": ["2026-12-25T08:00:00+00:00", "evt-rename-1"],
+            "scanned": 1, "has_more": False})
     consumed = sync.consume_webhook_events(limit=10)
     assert consumed["handled"] == 1
     assert calls == [(new_rk, "org-rename", [])]
