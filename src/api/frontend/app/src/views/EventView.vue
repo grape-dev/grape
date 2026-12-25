@@ -959,10 +959,18 @@ function parseFailureInfo(raw) {
   }
   return typeof raw === 'object' ? raw : null
 }
+// 区分「未记录」与「记录但读不出」：解析失败时仍需给用户显式错误提示，而不是装作历史事件。
+function hasRawFailureInfo(raw) {
+  if (raw == null) return false
+  if (typeof raw === 'string') return raw.trim() !== ''
+  if (typeof raw === 'object') return Object.keys(raw).length > 0
+  return false
+}
 const failReasonText = computed(() => {
   const d = data.value
   if (d.status !== 'failed') return ''
-  const fi = parseFailureInfo(d.failure_info)
+  const rawFailure = d.failure_info
+  const fi = parseFailureInfo(rawFailure)
   // Issue #494：result 为空/不足时补 task.errors 归因（超时等失败此前零归因）
   const txt = (d.result || '').toString().trim()
   const errs = ((d.task && d.task.task_errors) || [])
@@ -978,12 +986,16 @@ const failReasonText = computed(() => {
     'margin-top:6px;background:color-mix(in srgb, var(--r) 8%, transparent);border:1px solid color-mix(in srgb, var(--r) 18%, transparent);border-radius:10px;padding:8px 12px;font-size:12px;color:var(--r);line-height:1.6'
   const row = (label, value) =>
     '<div><b>' + esc(label) + '：</b><span style="white-space:pre-wrap">' + esc(value) + '</span></div>'
+  const emptyState = (text, colorStyle) =>
+    '<div style="margin-top:4px;color:' + colorStyle + ';font-size:11px">' + esc(text) + '</div>'
   let html = '<div class="ev-fail-box" style="' + boxStyle + '">'
   const LIMIT = 200
+  let hasDetail = false
   if (message) {
     const expandable = message.length > LIMIT
     const shown = expandable && failExpanded.value ? message : message.slice(0, LIMIT) + (expandable ? '…' : '')
     html += row(t('fail_reason'), shown)
+    hasDetail = true
     if (expandable) {
       html +=
         ' <a href="javascript:void(0)" data-ev-act="failtoggle" style="color:var(--a);white-space:nowrap">' +
@@ -993,10 +1005,19 @@ const failReasonText = computed(() => {
   }
   if (fi) {
     const phase = fi.phase_label || fi.phase
-    if (phase) html += row(t('fail_phase'), phase)
-    if (fi.error_type) html += row(t('fail_type'), fi.error_type)
+    if (phase) {
+      html += row(t('fail_phase'), phase)
+      hasDetail = true
+    }
+    if (fi.error_type) {
+      html += row(t('fail_type'), fi.error_type)
+      hasDetail = true
+    }
     const engine = [fi.runtime, fi.agent].filter(Boolean).join(' / ')
-    if (engine) html += row(t('fail_engine'), engine)
+    if (engine) {
+      html += row(t('fail_engine'), engine)
+      hasDetail = true
+    }
     // Issue #5068：可重试类展示「重新派发」引导；永久错误提示需人工介入。
     // 旧事件缺 retryable 字段 → 不追加提示，保持原文案降级。
     if (fi.retryable === true) {
@@ -1004,17 +1025,27 @@ const failReasonText = computed(() => {
         '<div style="margin-top:4px">' +
         esc(t('fail_retryable_hint')) +
         '</div>'
+      hasDetail = true
     } else if (fi.retryable === false) {
       html +=
         '<div style="margin-top:4px">' +
         esc(t('fail_manual_hint')) +
         '</div>'
+      hasDetail = true
     }
-  } else {
-    html +=
-      '<div style="margin-top:4px;color:var(--t3,#86868b);font-size:11px">' +
-      esc(t('fail_legacy_hint')) +
-      '</div>'
+  }
+  // AC2：无内容与加载失败必须可区分——结构化详情存在却解析失败时提示「加载失败」，
+  // 完全没有失败详情时给出显式空态，历史事件（有结果文本但缺结构化字段）沿用降级提示。
+  if (!fi) {
+    if (hasRawFailureInfo(rawFailure)) {
+      html += emptyState(t('fail_detail_load_failed'), 'var(--r)')
+    } else if (!message) {
+      html += emptyState(t('no_fail_reason'), 'var(--t3,#86868b)')
+    } else {
+      html += emptyState(t('fail_legacy_hint'), 'var(--t3,#86868b)')
+    }
+  } else if (!hasDetail) {
+    html += emptyState(t('no_fail_reason'), 'var(--t3,#86868b)')
   }
   html +=
     '<div style="margin-top:8px"><b>' +

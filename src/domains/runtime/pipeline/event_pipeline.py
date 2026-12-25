@@ -9599,6 +9599,56 @@ def _reconcile_scene_plugin_declarations(seq, scene_id, agent_type, repo_key,
         log.warning(f"Pipeline: scene plugin reconcile failed (allow) seq={seq}: {_rec_e}")
     return out
 
+def _qa_review_pipeline_dedupe(repo_key: str, seq: int, evt: dict,
+                               env_extra: dict) -> dict:
+    """Issue #6933：pull_request_updated 直接入队的 QA 审查按「实际已审 head」去重。
+
+    ``run_a2a_dispatch`` 的 #6675 折叠只在 A2A 端点与队列 drain 生效；pipeline 的
+    阶段派发和 PR 订阅不经过那条路，同 head 的 PR 更新会再入队一个 QA 会话空转。
+    复用同一「已审 head 覆盖」判据与轮次语义：更高轮次、仅评论/登记类整改声明
+    保持放行。返回折叠结果（``fold=True``）或空 dict（不命中/非本事件类型）。
+    """
+    if str(evt.get("type") or evt.get("event_type") or "") != "pull_request_updated":
+        return {}
+    payload = evt.get("payload")
+    if not isinstance(payload, dict):
+        return {}
+    from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        event_round, pr_review_meta_from_payload,
+    )
+    _pr, _payload_head = pr_review_meta_from_payload(payload)
+    if not _pr:
+        _pr, _ = _extract_pr_number(evt, payload, "pull_request_updated")
+    if not _pr:
+        return {}
+    # 锚点优先取派发契约已解析的权威 head（live pulls.get），payload head 仅作兜底。
+    _anchor = str((env_extra or {}).get("GRAPE_REVIEW_HEAD_SHA") or "").strip()
+    if not _anchor:
+        _anchor = str(_payload_head or "").strip()
+    if not _anchor:
+        return {}
+    from src.api.a2a_dispatch_idempotency import detect_comment_only_rectification
+    if detect_comment_only_rectification(payload):
+        return {}
+    from src.domains.runtime.engine.qa_review_dispatch_guard import (
+        evaluate_reviewed_head_dedupe,
+    )
+    _round = event_round(payload, str(evt.get("idempotency_key") or ""))
+    try:
+        from src.domains.runtime.engine.repogit import repo_base_dir
+        _repo_dir = repo_base_dir(repo_key) or ""
+    except Exception:  # noqa: BLE001 - 工作区不可用时只做等值去重
+        _repo_dir = ""
+    try:
+        _out = evaluate_reviewed_head_dedupe(
+            repo_key, _pr, _anchor, exclude_seq=int(seq or 0),
+            repo_dir=_repo_dir, round_number=_round)
+    except Exception as e:  # noqa: BLE001 - 读状态失败 fail-open，不阻断派发
+        log.warning(f"Pipeline enqueue: qa review dedupe failed (fail-open) "
+                    f"seq={seq} pr=#{_pr}: {e}")
+        return {}
+    return _out if isinstance(_out, dict) and _out.get("fold") else {}
+
 
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                            skill_id, skill_path, runtime_id, issue_id="", pool_engine_ids="", user_id=0,
@@ -9976,6 +10026,30 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                                     agent_type=agent_type)
     _inject_baseline_resolution_env(env_extra, evt, repo_key, issue_id, agent_type,
                                     where="enqueue")
+
+    # Issue #6933：pull_request_updated 的 QA 派发与 A2A 端点共用同一「已审 head」
+    # 去重判据，避免同 head 的 PR 更新在 pipeline 路径再起一个空转会话。
+    if (seq > 0 and str(agent_type or "").strip().lower() == "qa"):
+        _qa_fold = _qa_review_pipeline_dedupe(repo_key, seq, evt, env_extra)
+        if _qa_fold:
+            _fold_head = str(_qa_fold.get("reviewed_head_sha") or "")
+            _fold_anchor = str(_qa_fold.get("anchor_sha") or "")
+            _fold_covered = int(_qa_fold.get("covered_by_seq") or 0)
+            _fold_reason = str(_qa_fold.get("reason") or "qa_review_same_head_duplicate")
+            try:
+                from src.domains.runtime.event_store import update_event_complete
+                update_event_complete(
+                    int(seq), "cancelled", exit_code=0,
+                    result=(f"{_fold_reason}: anchor={_fold_anchor[:12]} "
+                            f"covered_by_seq={_fold_covered} "
+                            f"reviewed_head={_fold_head[:12]}"))
+            except Exception as _fold_e:  # noqa: BLE001 - 标记失败不影响跳过派发
+                log.warning(f"Pipeline enqueue: mark qa dedupe skipped failed "
+                            f"seq={seq}: {_fold_e}")
+            log.info(f"Pipeline enqueue: qa review dedupe folded seq={seq} "
+                     f"anchor={_fold_anchor[:12]} covered_by_seq={_fold_covered} "
+                     f"reviewed_head={_fold_head[:12] or '-'}")
+            return ""
     _inject_task_python_env(env_extra, agent_type)
     if _soul_text and not skill_name:
         env_extra["GRAPE_SOUL_NODE"] = "1"

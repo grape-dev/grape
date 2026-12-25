@@ -728,12 +728,10 @@ jobs:
         # 202611260008/202611260009 无关。为不让新门禁长期红着合入，这里暂时只
         # deselect 该三条唯一性断言（其余断言仍全量执行）；基线把上述历史撞号改号后
         # 请删掉下面三个 --deselect，恢复 R1 全量覆盖。
+        # Issue #7929：撞号清零，唯一性三条断言恢复全量执行（不再 deselect）。
         run: |
           python -m pytest -q tests/api/test_migration_track_guard.py \
-                            tests/arch/test_migration_version_integrity.py \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique_at_runtime \
-                            --deselect tests/arch/test_migration_version_integrity.py::test_migration_versions_unique_and_well_formed
+                            tests/arch/test_migration_version_integrity.py
       - name: Bounded db_lock wait / hold watchdog / external-io gate regression (issue #4295)
         # PR #2205 第 2 轮复审 Required：本单 46 例新增回归此前只在本地跑过——`make lint`
         # 只执行 AST 门禁、不跑用例，CI 里没有任何 pytest step 登记，于是「等锁封顶 →
@@ -743,6 +741,13 @@ jobs:
         run: |
           python -m pytest -q tests/kernel/test_issue_4295_*.py \
                             tests/api/test_issue_4295_*.py
+      - name: "Distributed locks table migration and startup self-check regression (issue #6380)"
+        # QA 复审 F1（REQ-D15）：本单新增回归套件此前只在本地跑过——本 job 逐文件
+        # 列举 pytest step、无目录级兜底，合入后「迁移幂等补建 distributed_locks 表 +
+        # post_check 盖章」「启动自检缺表 ERROR 并回传缺失表名」两条断言被改坏都不会
+        # 变红。缺表时分支守卫 fail-closed 由 tests/runtime/test_issue_7595_*.py 守护。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6380_branch_guard_lock_table.py
       - name: "Profile idempotent save / avatar keep regression (issue #4342)"
         # PR #2209 复审 Required：本单 8 例新增回归此前只在本地跑过，未接入任何 CI
         # 白名单——`make lint` 只跑 AST 门禁、不跑用例，于是「同值 UPDATE rowcount==0
@@ -995,10 +1000,7 @@ jobs:
                             tests/api/test_issue4374_node_disk_columns_migration.py \
                             tests/runtime/test_issue_4366_agent_logs_append.py \
                             tests/runtime/test_issue_4446_release_guard_cross_issue.py \
-                            tests/runtime/test_issue_3819_tool_finish_attribution.py \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique \
-                            --deselect tests/api/test_migration_track_guard.py::test_registered_versions_unique_at_runtime \
-                            --deselect tests/arch/test_migration_version_integrity.py::test_migration_versions_unique_and_well_formed
+                            tests/runtime/test_issue_3819_tool_finish_attribution.py
 
       - name: Cross-line merge result health regression (issue #4459)
         # PR #2332 QA 复审 Required：合并结果里 #4356 issue.stage 回填与 #4326 契约完整性

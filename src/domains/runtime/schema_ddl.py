@@ -444,7 +444,7 @@ CREATE TABLE IF NOT EXISTS runtime_credentials (
     platform     VARCHAR(32) NOT NULL DEFAULT '',        -- cred_type=sandbox 时的沙箱平台(cubesandbox/devbox)
     -- Issue #6734：worker（凭据）维度总并发上限。同 credential_id 下全部引擎的
     -- running/dispatched 合计达到本值即拒绝新认领（worker_saturated）。0=不限额，
-    -- 存量未配置行为不变。老库由迁移 202612210004 补列，新库建表即带。
+    -- 存量未配置行为不变。老库由迁移 202612240011 补列，新库建表即带。
     max_concurrent INTEGER DEFAULT 0,
     status       TEXT DEFAULT 'active',     -- active / revoked
     last_seen_at TEXT DEFAULT NULL,

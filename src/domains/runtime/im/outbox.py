@@ -462,6 +462,25 @@ def mark_failed_no_attempt(out_track_id: str, reason: str) -> bool:
         conn.close()
 
 
+def mark_dropped_many(out_track_ids, reason: str = "pref_off") -> int:
+    """Batch terminal marking: one statement, one connection for the whole batch."""
+    tracks = [str(t) for t in out_track_ids if t]
+    if not tracks:
+        return 0
+    conn = _conn()
+    try:
+        marks = ",".join("?" for _ in tracks)
+        cur = conn.execute(
+            f"UPDATE {_TABLE} SET status='failed', last_error=?, updated_at=? "
+            f"WHERE out_track_id IN ({marks}) AND status IN ('pending','sending')",
+            (str(reason or "pref_off")[:_ERROR_LEN], _now_str(), *tracks))
+        conn.commit()
+        return (getattr(cur, "rowcount", 0) or 0)
+    finally:
+        conn.close()
+
+
+
 def _get(out_track_id: str) -> Optional[dict]:
     conn = _conn()
     try:
@@ -808,18 +827,41 @@ class OutboxConsumer:
             dedup_metrics.outbox_poll_inc("idle")
             return 0
         dedup_metrics.outbox_poll_inc("claimed")
-        from src.domains.runtime.im.notify import _deliver, build_cards_from_payload
+        from src.domains.runtime.im.notify import (_deliver, build_cards_from_payload,
+                                                 pref_denied_many)
         sent: list[str] = []
         failed: list[tuple[str, str]] = []
         paused_skips: list[dict] = []
         degraded_marks: list[dict] = []
+        pref_dropped: list[str] = []
         # 多渠并发投递（2026-11-18）：逐行顺序 await 会让先排到的渠道先到、另一个晚 1~2s，
         # 用户侧体感「不是同时收到」。这里按行并发，但同一 (installation, chat) 内用锁串行保序。
         _locks: dict[tuple, "asyncio.Lock"] = {}
+        _pref_entries: list[tuple] = []
+        _pref_row_ids: list[int] = []
+        for _row in rows:
+            _payload = _row.get("payload") or {}
+            _uid = norm_uid(_payload.get("user_id") or 0)
+            if _uid:
+                _pref_entries.append((
+                    _uid,
+                    str(_payload.get("repo_key") or ""),
+                    str(_payload.get("kind") or "task"),
+                ))
+                _pref_row_ids.append(id(_row))
+        _pref_denied_by_row: dict[int, bool] = {}
+        if _pref_entries:
+            try:
+                _flags = await asyncio.to_thread(pref_denied_many, _pref_entries)
+                _pref_denied_by_row = dict(zip(_pref_row_ids, _flags))
+            except Exception as _e:
+                log.debug("[outbox] pref batch check skipped: %s", _e)
 
         async def _deliver_one(_row):
             _payload = _row.get("payload") or {}
             _chat = _row.get("channel_chat_id") or ""
+            if _pref_denied_by_row.get(id(_row)):
+                return _row, _payload, _chat, False, False, "pref_off"
             _target = {"installation_id": _row["installation_id"],
                        "channel_type": _row["channel_type"]}
             _lock = _locks.setdefault((_row["installation_id"], _chat), asyncio.Lock())
@@ -833,7 +875,9 @@ class OutboxConsumer:
 
         results = await asyncio.gather(*[_deliver_one(r) for r in rows])
         for row, payload, chat_id, ok, degraded, reason in results:
-            if ok:
+            if reason == "pref_off":
+                pref_dropped.append(row["out_track_id"])
+            elif ok:
                 sent.append(row["out_track_id"])
                 if degraded:
                     degraded_marks.append({"chat_id": chat_id,
@@ -849,6 +893,12 @@ class OutboxConsumer:
 
         if sent:
             await asyncio.to_thread(mark_sent_many, sent)
+        if pref_dropped:
+            try:
+                await asyncio.to_thread(mark_dropped_many, pref_dropped, "pref_off")
+            except Exception as e:
+                log.warning("[outbox] mark dropped rows failed (%s tracks): %s",
+                            len(pref_dropped), e)
         if paused_skips:
             # 回 pending 的同时前移 next_retry_at（PR #1983 R2 复审 Required）：
             # 否则 1s 轮询每秒认领+释放同一行，暂停 1h 即数千次无效写与日志。
@@ -954,7 +1004,7 @@ __all__ = [
     "attach_outbox_consumer", "stop_outbox_consumer",
     "new_expiry", "release_sending",
     "enqueue", "claim_batch", "claim_for_sending", "mark_sent", "mark_failed",
-    "mark_failed_no_attempt", "requeue_for_retry",
+    "mark_failed_no_attempt", "mark_dropped_many", "requeue_for_retry",
     "expire_overdue", "counts", "recent_undelivered", "list_rows", "get_row",
     "out_track_id", "lease_owner_of",
     "POLL_INTERVAL", "BATCH_LIMIT", "MAX_ATTEMPTS", "TTL_SECONDS",

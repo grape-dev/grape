@@ -124,23 +124,33 @@ def _spread_imports(tree) -> dict:
     return out
 
 
-def _dict_version(module: str, dict_name: str):
-    """读 `<module>.py` 里 `MIGRATION[_X] = {...}` 字典的 version（字面量/常量）。"""
-    path = REPO_ROOT.joinpath(*module.split(".")).with_suffix(".py")
-    if not path.exists():
-        return None
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+def _dict_assign_versions(tree, dict_name: str) -> list:
+    """提取 `tree` 中 `<dict_name> = {...}` 字典的 version 值（字面量/常量）。"""
     consts = _module_str_consts(tree)
+    out = []
     for node in tree.body:
         if not (isinstance(node, ast.Assign) and len(node.targets) == 1
                 and isinstance(node.targets[0], ast.Name)
                 and node.targets[0].id == dict_name
                 and isinstance(node.value, ast.Dict)):
             continue
+        version = None
         for key, value in zip(node.value.keys, node.value.values):
             if isinstance(key, ast.Constant) and key.value == "version":
-                return _resolve_static_str(value, consts)
-    return None
+                version = _resolve_static_str(value, consts)
+                break
+        out.append(version)
+    return out
+
+
+def _dict_version(module: str, dict_name: str):
+    """读 `<module>.py` 里 `MIGRATION[_X] = {...}` 字典的 version（字面量/常量）。"""
+    path = REPO_ROOT.joinpath(*module.split(".")).with_suffix(".py")
+    if not path.exists():
+        return None
+    versions = _dict_assign_versions(ast.parse(path.read_text(encoding="utf-8")),
+                                     dict_name)
+    return versions[0] if versions else None
 
 
 def _resolve_spread_version(node, spreads: dict):
@@ -152,6 +162,21 @@ def _resolve_spread_version(node, spreads: dict):
         return None
     module, dict_name = target
     return _dict_version(module, dict_name)
+
+
+DOMAIN_MIGRATION_DIRS = ("runtime", "mgmt", "insight")
+
+
+def _domain_migration_dicts() -> dict:
+    """扫描 runtime/mgmt/insight 域迁移包内全部模块级 `MIGRATION = {...}` 字典。"""
+    out = {}
+    for domain in DOMAIN_MIGRATION_DIRS:
+        mig_dir = REPO_ROOT / "src" / "domains" / domain / "migrations"
+        for path in sorted(mig_dir.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for version in _dict_assign_versions(tree, "MIGRATION"):
+                out[f"{domain}/{path.name}"] = version
+    return out
 
 
 def test_legacy_track_is_frozen():
@@ -305,6 +330,52 @@ def test_registered_versions_unique_at_runtime():
         "会被判「已执行」永久跳过（payload-guard 这类无 post_check 的更是静默跳过），"
         "请 renumber 到未占用号（日期+序号顺延）。"
     )
+
+
+def test_domain_migration_dicts_unique_and_registered():
+    """runtime/mgmt/insight 域迁移包的字典式注册点同样受唯一性守卫覆盖。"""
+    from src.api import db_setup as ds
+
+    dicts = _domain_migration_dicts()
+    assert dicts, "未解析到任何域迁移 MIGRATION 字典"
+    unresolved = [k for k, v in dicts.items() if not v]
+    assert not unresolved, f"域迁移 MIGRATION 字典 version 解析失败: {unresolved}"
+    dup = {
+        v: sorted(k for k, vv in dicts.items() if vv == v)
+        for v, c in collections.Counter(dicts.values()).items() if c > 1
+    }
+    assert not dup, f"域迁移 MIGRATION 字典版本号撞号: {dup}"
+    registered = {m.version for m in ds._MIGRATIONS}
+    missing = sorted(set(dicts.values()) - registered)
+    assert not missing, f"域迁移 MIGRATION 字典版本未进入注册表: {missing}"
+
+
+def test_collision_renumber_20261224_pinned():
+    """2026-12-24 撞号重排回归：已占用侧保留，后加入冲突侧重排到未执行新号。"""
+    from src.api import db_setup as ds
+    from src.domains.runtime.migrations.runtime_credential_max_concurrent import (
+        MIGRATION as _RT_MAX_CONCURRENT,
+    )
+
+    by_version = {}
+    for m in ds._MIGRATIONS:
+        by_version.setdefault(m.version, []).append(m.name)
+    expected = {
+        "202612210003": ["issue7074-review-pass-record-column"],
+        "202612210004": ["issue7146-session-tmpdir-metrics-columns"],
+        "202612240001": ["issue7716-grape-context-target-base-branch"],
+        "202612240002": ["issue6708-opencode-probe-metrics-columns"],
+        "202612240010": ["issue7401-fill-org-scene-template-nodes"],
+        "202612240011": ["issue6734-runtime-credential-max-concurrent"],
+        "202612240012": ["credential-circuit-window-columns"],
+        "202612240013": ["issue4133-comment-dispatch-ledger-table"],
+    }
+    for version, names in expected.items():
+        assert by_version.get(version) == names, (version, by_version.get(version))
+    assert _RT_MAX_CONCURRENT["version"] == "202612240011"
+    assert _RT_MAX_CONCURRENT["name"] == "issue6734-runtime-credential-max-concurrent"
+    dup = {v: n for v, n in by_version.items() if len(n) > 1}
+    assert not dup, f"注册表内仍存在撞号: {dup}"
 
 
 def test_registered_versions_format():
