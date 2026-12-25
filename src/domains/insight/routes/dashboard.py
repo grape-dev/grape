@@ -323,31 +323,24 @@ def get_efficiency_board(repo: str = "", limit: int = 50,
                 r[0]: (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0), int(r[4] or 0))
                 for r in c.fetchall()
             }
-        # 回链分块查询：SQLite 变量上限 999/32766 视版本，大仓库任务数可能超限
         _task_items = list(task_tokens.items())
-        # 回链（agent_tasks ⋈ issue，两表都在运行域）：分块与 JOIN 都下沉到 owner 域
         _task_rows = _rt_dash.dashboard_task_issue_rows([tid for tid, _ in _task_items])
         _uid_names = load_uid_names(r[3] for r in _task_rows)
         for task_id, created_by, assignee, uid, is_sub, issue_id in _task_rows:
             name = ((created_by or "").strip() or (assignee or "").strip()
                     or _uid_names.get(uid or 0, ""))
             if is_sub:
-                continue  # 子任务行归属父需求
+                continue
             if not name:
-                # 孤儿任务（LEFT JOIN 未命中、无 issue 行）→ 用量丢弃；
-                # 命中行但归属全空（user_id NULL/0 无映射）→ 「未归属」档，
-                # 口径同 issue 链 COALESCE(user_id,0)（Issue #1337 B）。
                 if issue_id is None:
                     continue
                 name = _UNASSIGNED_LABEL
             elif not _is_contributor(name):
-                continue  # bot 的 issue：命中 issue 行但被 bot 规则排除 → 用量丢弃
+                continue
             slot = contrib.setdefault(
                 name, {"issues": 0, "completed": 0, "input": 0, "output": 0, "cache": 0})
             it, ot, cr, cw = task_tokens.get(task_id, (0, 0, 0, 0))
             slot["input"] += it
-            # cache 读写计入 total（同 tokens.py 口径），保留独立缓存桶：
-            # 并入 output 桶会导致 output 列失真，故 total=input+output+cache。
             slot["output"] += ot
             slot["cache"] += cr + cw
     except Exception as e:
