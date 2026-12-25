@@ -1,11 +1,3 @@
-"""Issue #1310: 后端引擎下拉数据源补「凭据名」字段测试
-
-验证点：
-1. dashboard /agent_engines 条目含 engine_name（引擎类型名）与 worker_name（凭据名）
-2. dashboard /agent_engines 本机直连（credential_id=0）worker_name=host_name（兜底口径）
-3. agents 详情 pool 含 worker_name（凭据名）与 instance_name（标识不变）
-4. runtime-devices 设备子列表 runtimes 含 worker_name（凭据名；本机直连=host_name）
-"""
 import os
 import datetime
 import json
@@ -126,7 +118,6 @@ def _clean_rows():
 
 class TestDashboardEnginesWorkerName:
     def test_agent_engines_carry_engine_name_and_worker_name(self):
-        """dashboard agent_engines 条目含 engine_name（类型名）+ worker_name（凭据名），name 仍为 instance_name。"""
         cid = _mk_cred("c1310-dash", scope="global", owner_name="tester1310")
         rid = _mk_engine("e1310-opencode", credential_id=cid, status="online", tags=["coding"])
         r = client.get("/api/dashboard/org/test1310", headers=_headers)
@@ -136,12 +127,10 @@ class TestDashboardEnginesWorkerName:
         assert it is not None, f"engine {rid} missing from agent_engines: {[e['id'] for e in coding]}"
         assert it["engine_name"] == "e1310-opencode", it
         assert it["worker_name"] == "c1310-dash", it
-        # name 仍为 instance_name（标识/类型推断兼容不变）
         assert it["name"].startswith("e1310-opencode-"), it
         assert it["name"] != "e1310-opencode"
 
     def test_agent_engines_engine_name_uses_display_mapping(self):
-        """engine_name 经 to_display：内部名 hwcloud → AISHELL（与其余界面一致）。"""
         cid = _mk_cred("c1310-hwcl", scope="global", owner_name="tester1310")
         rid = _mk_engine("hwcloud", credential_id=cid, status="online", tags=["coding"])
         r = client.get("/api/dashboard/org/test1310", headers=_headers)
@@ -152,7 +141,6 @@ class TestDashboardEnginesWorkerName:
         assert it["engine_name"] == "AISHELL", it
 
     def test_local_direct_engine_worker_name_is_host_name(self):
-        """本机直连（credential_id=0）引擎 worker_name=host_name（兜底口径）。"""
         rid = _mk_engine("e1310-local", credential_id=0, status="online", tags=["coding"],
                          host_name="host-1310-a")
         r = client.get("/api/dashboard/org/test1310", headers=_headers)
@@ -165,7 +153,6 @@ class TestDashboardEnginesWorkerName:
 
 class TestAgentsDetailPoolWorkerName:
     def test_pool_contains_worker_name_and_instance_name(self):
-        """agents 详情 pool 条目含 worker_name（凭据名）与 instance_name（标识不变）。"""
         cid = _mk_cred("c1310-pool", scope="global", owner_name="tester1310")
         rid = _mk_engine("e1310-hermes", credential_id=cid, status="online", tags=["coding"])
         with db_lock:
@@ -190,7 +177,6 @@ class TestAgentsDetailPoolWorkerName:
 
 class TestRuntimeDevicesWorkerName:
     def test_device_runtimes_carry_worker_name(self):
-        """runtime-devices 设备子列表 runtimes 含 worker_name（凭据名）。"""
         cid = _mk_cred("c1310-dev", scope="global", owner_name="tester1310")
         rid = _mk_engine("e1310-codex", credential_id=cid, status="online", tags=["coding"])
         r = client.get("/api/settings/runtime-devices", headers=_headers)
@@ -203,13 +189,11 @@ class TestRuntimeDevicesWorkerName:
         assert rt["worker_name"] == "c1310-dev", rt
 
     def test_local_device_runtimes_worker_name_is_host_name(self):
-        """本机直连（credential_id=0）设备子列表 worker_name=host_name。"""
         rid = _mk_engine("e1310-localdev", credential_id=0, status="online", tags=["coding"],
                          host_name="host-1310-b")
         r = client.get("/api/settings/runtime-devices", headers=_headers)
         assert r.status_code == 200
         devices = r.json().get("devices", [])
-        # 本机引擎挂在 host_name 命名的设备下，或 __local__ 设备
         found = False
         for d in devices:
             for rt in d.get("runtimes", []):

@@ -1,13 +1,3 @@
-"""Issue #3397：仓库路径大小写口径回归。
-
-覆盖：
-- 小写 webhook payload：repository.full_name（VCS 实际路径）优先于
-  project.path_with_namespace（可能全小写）；
-- repo_key canonical / 大小写不敏感反查（含歧义不合并）；
-- events 会话 token 仓库作用域大小写不敏感（403 修复）；
-- check_repo_access 大小写不敏感；
-- git-repo 路径按仓登记回填实际大小写（全小写路径不再 404）与 404 诊断文案。
-"""
 import json
 import uuid
 
@@ -27,7 +17,6 @@ RK_LOWER = f"gitcode:{FULL_LOWER}"
 
 @pytest.fixture
 def managed_repo():
-    """登记一个大小写混合仓库；用例结束清理。"""
     from src.domains.mgmt.user import db as user_db
     user_db.add_managed_repo(RK_ACTUAL, OWNER_ACTUAL, REPO_ACTUAL)
     try:
@@ -48,10 +37,8 @@ def _issue_payload(project_path: str, repository_full_name: str) -> bytes:
     }).encode()
 
 
-# ---------------------------------------------------------------- webhook 归一
 
 def test_webhook_lowercase_project_uses_repository_full_name():
-    """小写 project.path_with_namespace 不得覆盖 repository.full_name 的实际大小写。"""
     evt = GitCodeBackend().normalize(
         _issue_payload(FULL_LOWER, FULL_ACTUAL), "Issue Hook")
     assert evt["repository"] == FULL_ACTUAL
@@ -64,7 +51,6 @@ def test_webhook_falls_back_to_project_path_when_repository_missing():
     assert evt["repository"] == FULL_ACTUAL
 
 
-# ---------------------------------------------------------------- repo_key 归一
 
 def test_canonical_repo_key_lowercases_provider_only():
     from src.kernel.repo_key import canonical_repo_key
@@ -83,7 +69,6 @@ def test_resolve_repo_key_ci_returns_registered_casing(managed_repo):
 
 
 def test_repo_key_candidates_ci_includes_registered_casing(managed_repo):
-    """读取侧候选集必须补入登记实际大小写，否则全小写路径漏查存量行。"""
     from src.kernel.repo_key import repo_key_candidates_ci
     cands = repo_key_candidates_ci(FULL_LOWER)
     assert RK_ACTUAL in cands
@@ -91,7 +76,6 @@ def test_repo_key_candidates_ci_includes_registered_casing(managed_repo):
 
 
 def test_resolve_repo_key_ci_ambiguous_returns_empty(managed_repo):
-    """同一 owner 下仅大小写不同的两个仓库不得被合并。"""
     from src.domains.mgmt.user import db as user_db
     from src.kernel.repo_key import resolve_repo_key_ci
 
@@ -105,16 +89,13 @@ def test_resolve_repo_key_ci_ambiguous_returns_empty(managed_repo):
             db.commit()
 
 
-# ---------------------------------------------------------------- events 鉴权
 
 def test_events_session_scope_case_insensitive():
     from fastapi import HTTPException
     from src.domains.runtime.routes.issues import _enforce_session_repo_scope
 
     user = {"auth_type": "session_token", "repo_key": RK_LOWER}
-    # 实际大小写路径（历史 403 场景）→ 放行
     _enforce_session_repo_scope(user, [RK_ACTUAL])
-    # 真正跨仓库仍拒绝
     with pytest.raises(HTTPException) as exc:
         _enforce_session_repo_scope(user, ["gitcode:other/repo"])
     assert exc.value.status_code == 403
@@ -144,7 +125,6 @@ def test_check_repo_access_case_insensitive(managed_repo):
             db.commit()
 
 
-# ---------------------------------------------------------------- git-repo
 
 @pytest.fixture
 def git_repo_client(managed_repo, monkeypatch):
@@ -172,7 +152,6 @@ def git_repo_client(managed_repo, monkeypatch):
 
 
 def test_git_repo_lowercase_path_resolved_to_actual(git_repo_client):
-    """全小写路径调用 git-repo issues get → 使用仓登记的实际大小写，不再 404。"""
     client, calls = git_repo_client
     r = client.get(f"/api/git-repo/{OWNER_ACTUAL.lower()}/{REPO_ACTUAL.lower()}/issues/1")
     assert r.status_code == 200, r.text
@@ -181,7 +160,6 @@ def test_git_repo_lowercase_path_resolved_to_actual(git_repo_client):
 
 
 def test_repo_case_mismatch_hint_is_diagnostic(managed_repo):
-    """404 兜底诊断文案：命中仓登记但写法不同 → 返回实际路径。"""
     from src.api import git_repo_api
 
     token = git_repo_api._REPO_PATH_CTX.set(
@@ -195,7 +173,6 @@ def test_repo_case_mismatch_hint_is_diagnostic(managed_repo):
 
 
 def test_repo_case_mismatch_hint_reports_ambiguity(managed_repo):
-    """歧义（仅大小写不同的多仓）不得静默裸 404，需给出歧义诊断。"""
     from src.api import git_repo_api
     from src.domains.mgmt.user import db as user_db
 
@@ -224,9 +201,6 @@ def test_repo_case_mismatch_hint_empty_when_same_casing(managed_repo):
         git_repo_api._REPO_PATH_CTX.reset(token)
 
 
-# ---------------------------------------------------------------- REPO_* 注入恒等式
-# Issue #3397（QA 复审补充）：注入 env 的 REPO_FULL_NAME 必须与
-# REPO_OWNER/REPO_NAME 逐字符一致（且为仓登记的实际大小写）。
 
 def _assert_repo_env_identity(env):
     assert env["REPO_FULL_NAME"] == f"{env['REPO_OWNER']}/{env['REPO_NAME']}"
@@ -251,7 +225,6 @@ def test_create_failed_task_env_repo_identity(managed_repo):
 
     evt = {"type": "issue", "issue_id": "1", "repository": FULL_LOWER,
            "payload": {"issue_number": 1}, "account": "actor"}
-    # 函数不返回 task_id（基线语义），按 event_seq 反查快照
     event_pipeline._create_failed_task(
         RK_LOWER, 990001, "vod", "", "vod", "", 0, evt, issue_id="1")
     try:
@@ -269,12 +242,6 @@ def test_create_failed_task_env_repo_identity(managed_repo):
 
 
 def test_enqueue_pipeline_task_env_repo_identity(managed_repo):
-    """入队 env 恒等式：直接调用 `_enqueue_pipeline_task` 的 env 组装段。
-
-    `_enqueue_pipeline_task` 全链路（引擎选择/DB 入队）不便于单测，故其 env 组装
-    已抽为 `_repo_identity_env`（入队函数真实调用的同一段），此处断言该段的
-    三元组恒等式，而不是手工拼 env 的空转断言。
-    """
     from src.domains.runtime.pipeline import event_pipeline
 
     rk, env = event_pipeline._repo_identity_env(RK_LOWER, FULL_LOWER)
@@ -282,14 +249,8 @@ def test_enqueue_pipeline_task_env_repo_identity(managed_repo):
     _assert_repo_env_identity(env)
 
 
-# ---------------------------------------------------------------- events 读路由
 
 def test_list_events_lowercase_path_and_legacy_lower_token(managed_repo):
-    """真实 `list_events` 路由：全小写路径 + 历史小写 tk_ token 也能读到实际大小写行。
-
-    回归 QA 复审阻塞项：此前仅测 `issues._enforce_session_repo_scope`，events 路由
-    仍精确比对候选 → 全小写路径 403 / 查不到实际大小写 `events.repo_key` 行。
-    """
     from src.api.main import app
     from src.api.deps import get_current_user_or_api_key
 
@@ -323,7 +284,6 @@ def test_list_events_lowercase_path_and_legacy_lower_token(managed_repo):
 
 
 def test_list_events_still_rejects_cross_repo_lowercase_token(managed_repo):
-    """全小写路径放行不等于跨仓库放行：其它仓库仍 403。"""
     from src.api.main import app
     from src.api.deps import get_current_user_or_api_key
 

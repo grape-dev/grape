@@ -1,4 +1,3 @@
-"""Shared runtime dispatch-ledger storage helpers."""
 from __future__ import annotations
 
 
@@ -23,5 +22,5 @@ def event_status(db, seq: int) -> str:
         c.execute("SELECT status FROM events WHERE seq=?", (int(seq),))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
-    except Exception:  # noqa: BLE001
+    except Exception:
         return ""

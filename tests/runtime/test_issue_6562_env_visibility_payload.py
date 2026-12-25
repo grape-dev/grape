@@ -1,9 +1,3 @@
-"""Issue #6562：env_visibility 上报载荷的裁剪（路由层）。
-
-worker 上报的 dict 键序不可控；裁剪必须保判据字段，不能因为前面塞满垃圾键就把
-``verdict``/``at`` 截掉——那会让落库 JSON 看起来“没有结论”，人工排查和消费者脚本
-都会误读。
-"""
 from __future__ import annotations
 
 import json
@@ -26,8 +20,6 @@ def test_verdict_survives_key_flood():
     for k in ("verdict", "backend", "channel", "channel_ok", "ready", "at"):
         assert out.get(k) == ev[k], k
     assert json.loads(json.dumps(out, ensure_ascii=False))["verdict"] == "fail"
-    # 尺寸断言必须卡在真实上限：垃圾值 250 字符，若只写 MAX+60 的宽口径，
-    # 删掉字符串截断也照样通过（守卫失效）。
     assert len(out["junk_0"]) == _ENV_VIS_MAX_STR
     for v in out.values():
         if isinstance(v, str):

@@ -1,12 +1,3 @@
-"""Issue #6563：a2a_event 的「移交来源 → 交办目标」契约与口径一致性。
-
-验收：
-- 写入侧为 a2a_event 补写 source_agent / target_agent，来源可由 source_seq
-  指向的源事件 agent_type 推导；
-- ``/api/a2a/status`` 与 events list/detail 对同一 seq 输出同一组
-  source_agent / target_agent，status 补齐 summary；
-- a2a_event 标题不再承载「Cross-pipeline handoff → …」链路文案。
-"""
 from __future__ import annotations
 
 import json
@@ -19,13 +10,13 @@ for _k in ("DEVOPS_DB_HOST", "DEVOPS_DB_USER", "DEVOPS_DB_PASSWORD",
            "DEVOPS_DB_NAME", "DEVOPS_DB_PORT"):
     os.environ.pop(_k, None)
 
-import pytest  # noqa: E402
+import pytest
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.domains.mgmt.auth.grape_account_db import create_grape_account  # noqa: E402
-from src.domains.runtime.event_store import append_event, find_event_by_seq  # noqa: E402
-from src.domains.runtime.pipeline.title_backfill import _is_placeholder_title  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.db_setup import init_database
+from src.domains.mgmt.auth.grape_account_db import create_grape_account
+from src.domains.runtime.event_store import append_event, find_event_by_seq
+from src.domains.runtime.pipeline.title_backfill import _is_placeholder_title
+from src.kernel.session_manager import db, db_lock
 
 init_database()
 

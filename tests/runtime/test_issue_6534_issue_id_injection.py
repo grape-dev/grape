@@ -1,12 +1,3 @@
-"""Issue #6534：任务注入 GRAPE_ISSUE_ID 必须是内部 issue_id（≠ Issue number）。
-
-覆盖：
-1. issue_number 与内部主键不同时，注入内部主键而非编号；
-2. 事件 issue_id 本身是内部主键时按主键沿用，不补建错误编号卡行；
-3. 映射不一致时告警 + 溯源，不静默覆盖；
-4. 解析失败不写空串、不把编号当兜底值；
-5. build_task_env（重派/对话入队）与派发主路径取同一内部主键。
-"""
 import os
 import sys
 
@@ -16,8 +7,8 @@ ROOT = os.path.join(os.path.dirname(__file__), "../..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.pipeline import event_pipeline as ep  # noqa: E402
-from src.domains.runtime.agents import executor as ex  # noqa: E402
+from src.domains.runtime.pipeline import event_pipeline as ep
+from src.domains.runtime.agents import executor as ex
 
 REPO = "gitcode:owner/test-6534"
 
@@ -39,7 +30,6 @@ def test_inject_uses_internal_card_id_not_issue_number():
 
 
 def test_inject_never_uses_internal_id_column_as_issue_id():
-    """issue_id 解析失败时不得回退读取主键列（会命中同号异行）。"""
     env = {}
     with patch.object(ep, "resolve_issue_card_id", return_value=""), \
             patch.object(ep, "read_issue_number_by_card_id", return_value="11"), \
@@ -104,7 +94,6 @@ def test_build_task_env_trusts_internal_issue_id_when_both_given():
 
 
 def test_build_task_env_redispatch_passes_event_issue_id_only():
-    """重派/失败快照的调用形态：只传事件 issue_id（#N），仍解析内部主键。"""
     with patch.object(ep, "resolve_issue_card_id", return_value="45064"):
         env = ep.build_task_env(REPO, "coding", "#11")
     assert env["GRAPE_ISSUE_ID"] == "45064"
@@ -150,7 +139,6 @@ def test_build_task_env_marks_resolve_failure_and_warns(caplog):
 
 
 def test_build_task_env_internal_pk_only_not_resolved_as_number():
-    """只传内部主键时按主键注入，不能按编号列猜出另一个主键（错号注入）。"""
     with patch.object(ep, "resolve_issue_card_id", return_value="99999"), \
             patch.object(ep, "read_issue_number_by_card_id", return_value="11"):
         env = ep.build_task_env(REPO, "coding", "45064")

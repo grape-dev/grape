@@ -1,10 +1,3 @@
-"""Issue #7514：list_plugins 的 usage_map 解析/累加必须在全局 db_lock 之外。
-
-seam：直接驱动 GET /api/plugins 的处理体 ``list_plugins``，用计数锁代理记录
-「json.loads 被调用时所持 db_lock 深度」与「SELECT nodes_json 取数时所持 db_lock
-深度」，并回归 usage_count 口径（节点引用次数、坏 JSON/空行容错、场景变更后下次
-请求即为最新值）。每个用例前自建所需场景，用例间不共享可变场景状态。
-"""
 import json
 import os
 import sys
@@ -28,7 +21,6 @@ _SCENE_NODES = json.dumps([
 
 
 class _LockProbe:
-    """db_lock 代理：记录当前线程的持锁深度（RLock 可重入，按 acquire 计）。"""
 
     def __init__(self, inner):
         self._inner = inner
@@ -56,7 +48,6 @@ class _LockProbe:
 
 
 class _FetchProbe:
-    """游标代理：记录 nodes_json 查询 fetchall 时的持锁深度。"""
 
     def __init__(self, inner, probe, fetch_depths):
         self._inner = inner
@@ -72,7 +63,6 @@ class _FetchProbe:
 
 
 class _CursorProbe:
-    """游标代理：记录 nodes_json SELECT 发出时的持锁深度。"""
 
     def __init__(self, inner, probe, select_depths, fetch_depths):
         self._inner = inner
@@ -92,7 +82,6 @@ class _CursorProbe:
 
 
 class _DbProbe:
-    """连接代理：仅拦截 cursor()，其余属性透传。"""
 
     def __init__(self, inner, probe, select_depths, fetch_depths):
         self._inner = inner
@@ -110,7 +99,6 @@ class _DbProbe:
 
 @pytest.fixture(autouse=True)
 def _reset_7514_scenes():
-    """每个用例独占 7514 场景集合：起始只有 scene-7514-a（_SCENE_NODES）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id LIKE 'scene-7514-%'")

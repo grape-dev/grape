@@ -1,12 +1,3 @@
-"""Issue #5361：Issue 级 stalled/stall_state 终态前置门 + 口径统一回归。
-
-覆盖三类验收：
-1. 终态短路：Issue closed（内含 VCS state=closed）时顶层 stalled/stall_state/
-   mismatch_reasons 与 observability.stall 均不再报停滞；
-2. 运行中真卡死不漏报：非终态 + 末段 completed 超阈值仍 stalled=True；
-3. 读侧字段契约：stall_state/stalled_minutes/mismatch/mismatch_reasons 结构与
-   类型不变（stalled_minutes 保留原算值）。
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -30,7 +21,6 @@ def _seg(seq=1, status="completed", minutes=30, agent="coding",
     }
 
 
-# ---------- 1. 终态短路 ----------
 
 def test_closed_issue_top_level_stall_short_circuited():
     out = ps.compute_stall_state(
@@ -38,7 +28,6 @@ def test_closed_issue_top_level_stall_short_circuited():
         confirm_minutes=10, issue_state="closed")
     assert out["stalled"] is False
     assert out["stall_state"] != ps.STALL_STATE_STALLED
-    # stalled_minutes 保留原算值（读侧契约不变，不归零要求）
     assert out["stalled_minutes"] >= 29
 
 
@@ -52,9 +41,7 @@ def test_closed_issue_mismatch_reasons_without_stage_not_advanced():
 
 
 def test_stage_not_advanced_is_diagnostic_not_stalled_semantics():
-    """Issue #5361：stage_not_advanced 不得再借 stalled 语义置位 stalled。"""
     pipeline = {"status": "completed", "segments": [_seg(minutes=0)]}
-    # 末段 completed_at 为空 → compute_stall_state 不判停滞（unknown）
     pipeline["segments"][0]["completed_at"] = ""
     ps.enrich_pipeline_business_status(
         pipeline, "coding", "processing", issue_state="")
@@ -98,7 +85,6 @@ def test_observability_stall_short_circuited_for_closed_issue(monkeypatch):
     assert open_["observability"]["stall"]["stalled"] is True
 
 
-# ---------- 2. 运行中真卡死不漏报 ----------
 
 def test_running_stall_not_missed_when_not_terminal():
     out = ps.compute_stall_state(
@@ -121,7 +107,6 @@ def test_running_segment_still_not_stalled():
     assert out["stall_state"] == ps.STALL_STATE_RUNNING
 
 
-# ---------- 3. 读侧字段契约 ----------
 
 def test_stall_field_contract_types_unchanged():
     pipeline = {"status": "completed", "segments": [_seg(minutes=30)]}
@@ -144,7 +129,6 @@ def test_terminal_gate_helper_matches_stage_and_state():
                                 issue_state="open") is False
 
 
-# ---------- 4. 同一响应内顶层停滞与 observability 同口径（QA P2 回归） ----------
 
 def _patch_dashboard_observability(monkeypatch):
     import src.domains.runtime.public as pub
@@ -169,7 +153,6 @@ def _patch_dashboard_observability(monkeypatch):
 @pytest.mark.parametrize("issue_status", ["closed", "completed"])
 def test_dashboard_top_level_and_observability_not_stalled_for_terminal(
         monkeypatch, issue_status):
-    """终态 Issue（stage 非终态）下，同一 pipeline 响应两处均不得报 stalled。"""
     from src.domains.runtime.routes.pipeline import _get_issue_pipeline
 
     _patch_dashboard_observability(monkeypatch)

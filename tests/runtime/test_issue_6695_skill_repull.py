@@ -1,20 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6695：绑定技能未物化 → 按注册源重拉自愈 + 失败归类。
-
-根因：绑定的技能只在注册源里（repo/user scope），工位本地没有它的快照；执行前
-一致性门禁于是判「绑定未物化」并 fail-closed，而失败归类把它当任务内容错误落
-终态——重派到另一个引擎/worker 就好的问题被反复判死。
-
-覆盖：
-  1. 门禁按注册源重拉后放行（不再拒执行）；
-  2. 重拉未落地 → 拒执行文案带可重试原因码，失败归类为可重派；
-  3. 注册源没有该技能（绑定非法）→ 不带原因码，保持 #887 拒执行终态；
-  4. 重拉限速：窗口内超限即跳过，不再读注册源；
-  5. direct 侧存量行（skill_id=0，仅带 OBS 键）取包失败同样落可重派，且一次重拉
-     只取一次包；
-  6. 重拉落地后不留可重派原因码；
-  7. 重派轨迹（次数/预算耗尽）进入收敛评论。
-"""
 import asyncio
 import os
 import sys
@@ -76,10 +59,9 @@ def _run_gate(task, skill_dir):
 
 
 def test_gate_repulls_bound_skill_from_registry(tmp_path):
-    # 工位为空 + 绑定技能只在注册目录里 → 重拉落地，门禁放行（不再判 mismatch）
     skill_dir = str(tmp_path / ".skills")
     os.makedirs(skill_dir, exist_ok=True)
-    _mk_skill(skill_dir, "casegen-prep")  # 本地残留的异名缓存不得冒充绑定
+    _mk_skill(skill_dir, "casegen-prep")
     registry = _mk_skill(str(tmp_path / "registry"), "registry-only-skill")
     task = {"id": "t-6695-heal", "skill": "registry-only-skill",
             "skill_id": 42, "skill_scope": "repo", "skill_path": registry}
@@ -90,11 +72,9 @@ def test_gate_repulls_bound_skill_from_registry(tmp_path):
 
 
 def test_repull_failure_is_retryable_dispatch_error(tmp_path):
-    # 本地缓存持有异名技能 → 门禁判 ok=False（缓存不得覆盖绑定），此时才进拒执行分支
     skill_dir = str(tmp_path / ".skills")
     os.makedirs(skill_dir, exist_ok=True)
     _mk_skill(skill_dir, "casegen-prep")
-    # 注册源有它（skill_id）+ 本轮没有取包通道 → 重拉未落地，但归类为可重派
     task = {"id": "t-6695-retry", "skill": "registry-only-skill",
             "skill_id": 42, "skill_scope": "repo"}
     err, _client, res = _run_gate(task, skill_dir)
@@ -111,7 +91,6 @@ def test_repull_failure_is_retryable_dispatch_error(tmp_path):
 
 
 def test_binding_without_registry_record_stays_fail_closed(tmp_path):
-    # 注册源里根本没有这个名字 → 不带码，#887 拒执行终态语义不变（不重试）
     skill_dir = str(tmp_path / ".skills")
     os.makedirs(skill_dir, exist_ok=True)
     _mk_skill(skill_dir, "casegen-prep")
@@ -128,7 +107,6 @@ def test_binding_without_registry_record_stays_fail_closed(tmp_path):
 
 
 def test_repull_is_rate_limited(tmp_path):
-    # 注册源是共享读资源：窗口内超限即跳过，不再发起取包
     skill_dir = str(tmp_path / ".skills")
     os.makedirs(skill_dir, exist_ok=True)
     os.environ[sm.REPULL_MAX_ENV] = "1"
@@ -150,8 +128,6 @@ def test_repull_is_rate_limited(tmp_path):
 
 
 def test_repull_env_out_of_range_falls_back_to_default(monkeypatch):
-    # 登记口径是「缺省/非法/<1 回落默认值」：0 与负数不得夹到 1，否则运维按
-    # 文档设 0 会拿到 1s 窗口/1 次额度，限速静默退化且看不出是配置错。
     monkeypatch.setenv(sm.REPULL_MAX_ENV, "0")
     monkeypatch.setenv(sm.REPULL_WINDOW_ENV, "-5")
     assert sm._repull_int_env(sm.REPULL_MAX_ENV, sm._REPULL_MAX_DEFAULT) == sm._REPULL_MAX_DEFAULT
@@ -165,7 +141,6 @@ def test_repull_env_out_of_range_falls_back_to_default(monkeypatch):
 
 
 def test_successful_repull_carries_no_dispatch_cause(tmp_path):
-    # 落了地就不该留可重派原因码：否则复检若仍不通过，会被当瞬时错误反复重派
     skill_dir = str(tmp_path / ".skills")
     os.makedirs(skill_dir, exist_ok=True)
     registry = _mk_skill(str(tmp_path / "registry"), "registry-only-skill")
@@ -176,9 +151,6 @@ def test_successful_repull_carries_no_dispatch_cause(tmp_path):
 
 
 def test_direct_repull_uses_obs_key_as_registry_evidence(tmp_path, monkeypatch):
-    # direct 侧存量行（skill_id=0，只带 _skill_obs_key）：OBS 键即注册源证据。
-    # 本次代拉失败属瞬时取包失败，必须落可重派，而不是 binding_invalid 判死；
-    # 一次重拉只取一次包（重拉本身就是这次取包的唯一重试）。
     from src.domains.runtime.pipeline import event_pipeline as ep
     skill_dir = str(tmp_path / ".skills")
     os.makedirs(skill_dir, exist_ok=True)
@@ -198,8 +170,6 @@ def test_direct_repull_uses_obs_key_as_registry_evidence(tmp_path, monkeypatch):
 
 
 def test_repull_trail_reaches_convergence_comment(tmp_path):
-    # 重派轨迹必须出现在收敛文案里：只写「一次失败」时，下游会把同一个注册源/
-    # 取包问题重复派发，看不到预算已耗尽。
     from src.domains.runtime.engine.skill_mismatch_converge import build_comment
     status = {"status": "failed", "degrade": False, "degrade_reason": ""}
     body = build_comment("grape-dev/grape", 6695, 12, "skill not materialized",
@@ -213,7 +183,6 @@ def test_repull_trail_reaches_convergence_comment(tmp_path):
 
 
 def test_retry_trail_exhausted_derives_from_shared_code_set():
-    # 预算耗尽码集只有一个定义源：新增/改名耗尽码时，摘要判定与收敛文案必须同变。
     from src.domains.runtime.engine.transient_retry import (
         EXHAUSTED_ERROR_CODES, resolve_failure_retry_record)
     for code in EXHAUSTED_ERROR_CODES:
@@ -228,7 +197,6 @@ def test_retry_trail_exhausted_derives_from_shared_code_set():
 
 
 def test_autopilot_gate_requeues_retryable_cause(monkeypatch):
-    # autopilot 直发终态面同样消费 cause：可重派故障回队，不落 failed。
     from src.domains.runtime.engine import scheduler, transient_retry
     requeued, finalized = [], []
     monkeypatch.setattr(transient_retry, "retry_transient_task",
@@ -244,7 +212,6 @@ def test_autopilot_gate_requeues_retryable_cause(monkeypatch):
 
 
 def test_autopilot_gate_binding_invalid_stays_failed(monkeypatch):
-    # 绑定非法（无原因码）→ 保持 #887 拒执行终态，不重派。
     from src.domains.runtime.engine import scheduler, transient_retry
     requeued, finalized = [], []
     monkeypatch.setattr(transient_retry, "retry_transient_task",

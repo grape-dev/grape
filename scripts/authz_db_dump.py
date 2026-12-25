@@ -1,17 +1,3 @@
-"""authz 库只读备份（SQLite / MySQL 双形态；默认 dry-run）。
-
-用法：
-  python scripts/authz_db_dump.py --db <path.sqlite> --apply --out /var/backups/authz.json
-  python scripts/authz_db_dump.py --dsn mysql://... --apply --out /var/backups/authz.json
-
-语义：
-- **只读**：仅 SHOW TABLES / SHOW CREATE TABLE / SELECT；
-- 默认 dry-run（只打印表与行数），--apply 才写文件；
-- 单表默认最多 1000 行（decision_log 可能很大）；--limit 0 表示全量；
-- 输出 JSON：{target, dialect, tables:{name:{schema, rows}}}
-
-注意：MySQL 分支在 ECS 上未实测（本机无 mysql 客户端/实例）；SQLite 分支有单测。
-"""
 
 from __future__ import annotations
 

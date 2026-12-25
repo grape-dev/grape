@@ -1,14 +1,3 @@
-"""Issue #6892：跨流水线移交收口原场景 issue 节点 + 同单在途 issue 节点互斥。
-
-端到端覆盖（真实 ``POST /api/a2a`` 路由 + 真实 ``run_a2a_dispatch``，仅替换引擎选择/
-入队这类外设）：
-- 移交由源在途 issue 节点自身发起时，该节点在目标事件落库的同一事务内被收口，
-  派发前不再有双节点窗口；收口后同单在途 issue 节点数为 1；
-- 旧的 failed issue 节点同样被收口（异常路径不遗留悬挂终态节点）；
-- queued（目标引擎不可达）同样收口源节点；
-- 派发失败时还原源节点（移交失败不收口）；
-- 并发发起同单 issue 节点派发，只有一路落库，其余结构化留痕，在途节点恒为 1。
-"""
 import json
 import threading
 
@@ -84,7 +73,6 @@ def _skip_reasons(issue_number: str):
 
 
 def _patch_engine_ok(monkeypatch):
-    """真实 run_a2a_dispatch，仅替换引擎选择/入队这类外设，返回 ok。"""
     import src.domains.runtime.a2a_dispatch as ad
     monkeypatch.setattr(ad, "apply_a2a_sha_authority", lambda *a, **k: None)
     monkeypatch.setattr(ad, "_maybe_pre_dispatch_hold", lambda *a, **k: None)
@@ -109,7 +97,6 @@ def _patch_engine_ok(monkeypatch):
 
 
 def _patch_engine_fail(monkeypatch):
-    """真实 run_a2a_dispatch，引擎在但创建直派任务抛异常 → failed。"""
     import src.domains.runtime.a2a_dispatch as ad
     monkeypatch.setattr(ad, "apply_a2a_sha_authority", lambda *a, **k: None)
     monkeypatch.setattr(ad, "_maybe_pre_dispatch_hold", lambda *a, **k: None)
@@ -230,8 +217,6 @@ class TestHandoffCloseEndToEnd(A2AGuardTestBase):
         assert not payload.get("handed_off"), payload
 
     def test_dispatch_exception_reopens_source_node(self, monkeypatch):
-        # 源收口随目标事件提交后，派发段若抛异常（非状态 failed），同样必须回退收口，
-        # 否则源已收口、目标未接续。
         client = self._setup()
         src_seq = self._prepare("204")
         monkeypatch.setattr(
@@ -244,15 +229,12 @@ class TestHandoffCloseEndToEnd(A2AGuardTestBase):
         row = _event_row(src_seq)
         assert row[0] == "running", "派发段异常必须回退收口，保持源场景可重试"
         assert not json.loads(row[1] or "{}").get("handed_off")
-        # Issue #6892：目标事件在派发段异常时未接续执行，必须置终态；否则它和
-        # 还原后的源节点构成两个在途 issue 节点，违反「在途数恒为 1」。
         inflight = _inflight_issue_nodes("204")
         assert len(inflight) == 1, inflight
         assert inflight[0][0] == src_seq, inflight
 
 
 class TestIssueNodeInflightMutex(A2AGuardTestBase):
-    """同单在途 issue 节点互斥（真实 append_guarded_a2a_event，并发路径）。"""
 
     def setup_method(self, method):
         _clean_6892()
@@ -273,7 +255,6 @@ class TestIssueNodeInflightMutex(A2AGuardTestBase):
     def test_terminal_issue_node_allows_redispatch(self):
         self._setup()
         _seed_issue_node("301", SOURCE_SCENE, status="completed")
-        # 换场景派发：绕开同场景时间窗去重，只验证 Issue 级在途互斥放行终态。
         from src.api.a2a_dispatch_guard import append_guarded_a2a_event
         kind, seq = append_guarded_a2a_event(
             REPO_KEY, "301", "issue", "another-scene",
@@ -287,7 +268,6 @@ class TestIssueNodeInflightMutex(A2AGuardTestBase):
     def test_inflight_issue_node_blocks_cross_scene_dispatch(self):
         self._setup()
         _seed_issue_node("302", SOURCE_SCENE, status="running")
-        # 同单另一场景派发 issue 节点 → Issue 级互斥（非时间窗去重）拦截并留痕。
         from src.api.a2a_dispatch_guard import append_guarded_a2a_event
         kind, info = append_guarded_a2a_event(
             REPO_KEY, "302", "issue", "another-scene",
@@ -301,11 +281,7 @@ class TestIssueNodeInflightMutex(A2AGuardTestBase):
         assert len(_inflight_issue_nodes("302")) == 1
 
     def test_queue_true_rejected_does_not_enqueue_second_inflight_node(self):
-        # Issue #6892：Issue 级互斥命中时 queue=true 不得入队——入队会再落一个
-        # queued issue 节点，原来消除的双节点缺陷在排队下重现。
         client = self._setup()
-        # 在途 issue 节点放在 SOURCE_SCENE，Issue 当前绑定/派发到 TARGET_SCENE：
-        # 让同场景时间窗/活跃去重不命中，只触发跨场景的 Issue 级在途互斥。
         _seed_issue("303", TARGET_SCENE)
         _seed_scene(TARGET_SCENE, [{"id": "issue", "skill": "implementation"}])
         holder_seq = _seed_issue_node("303", SOURCE_SCENE, status="running")
@@ -334,7 +310,7 @@ class TestIssueNodeInflightMutex(A2AGuardTestBase):
             barrier.wait()
             try:
                 kind, info = self._dispatch("310", f"ctx-{idx}")
-            except Exception as exc:  # pragma: no cover - 失败即断言暴露
+            except Exception as exc:
                 kind, info = "error", {"error": str(exc)}
             with lock:
                 results.append((kind, info))
@@ -355,7 +331,6 @@ class TestIssueNodeInflightMutex(A2AGuardTestBase):
 
 
 class TestGuardedOkDispatch(A2AGuardTestBase):
-    """门禁放行（kind=ok）时 value 是事件 seq（int），须按 seq 而非 dict 消费。"""
 
     def setup_method(self, method):
         _clean_6892()

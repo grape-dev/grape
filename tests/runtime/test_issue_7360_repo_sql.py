@@ -1,4 +1,3 @@
-"""Issue #7360 R2：裸 SQL 收编后仓储函数保持 SQL 原文与显式参数。"""
 
 from src.domains.runtime import issues_center_repo as ic_repo
 from src.domains.runtime.im import feishu_async_repo as fs_repo

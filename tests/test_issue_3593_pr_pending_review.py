@@ -1,16 +1,3 @@
-"""Issue #3593：PR 订阅场景（PR 无关联 Issue，伪票据 pr_N_*）pending-review 审核点载体。
-
-本单是 #3593 相对 #5246 的 reland，只补 delta：
-- PR 号纯数字路径（`resolved_as=pr_number`，CLI 用 `$PR_NUMBER`）；
-- body 显式 `pr_number`（API-only，与路径数字不一致 → 400）；
-- 同 PR 订阅任务归属鉴权（跨 PR / 真实 Issue 任务使用 PR 维度 → 403）；
-- 无法承载 → 404 降级体（`reason` / `pr_ticket_ids` / `fallback`）+ 官方降级指引；
-- 派发侧注入 `GRAPE_PR_TICKET_ID` 并进 hermes ACP env 白名单。
-
-存储口径沿用 #5246：审核点落在 issue 表最小载体卡片行（`pr_<PR号>_<场景id>`），
-detail/status/pipeline 同源读回 `pending_review`。既有 #5246 用例见
-tests/runtime/test_issue_5246_pr_pseudo_pending_review.py（本文件不重复）。
-"""
 import asyncio
 import sqlite3
 import sys
@@ -50,8 +37,6 @@ def _mock_db(monkeypatch):
     _mg_db.init_db()
     _dbs.init_database()
 
-    # 请求路径只读走 bulk_read.reader（短连接）；生产短连接直连库文件，
-    # 本用例把 db 换成内存连接，故让 reader 复用同一内存连接，读到的才是种子数据。
     @contextlib.contextmanager
     def _fake_reader(domain=""):
         _c = _conn.cursor()
@@ -65,8 +50,8 @@ def _mock_db(monkeypatch):
     _conn.close()
 
 
-from src.domains.runtime.routes import issues as issues_mod  # noqa: E402
-from src.domains.runtime import issues_center as ic  # noqa: E402
+from src.domains.runtime.routes import issues as issues_mod
+from src.domains.runtime import issues_center as ic
 
 
 class _DbProxy:
@@ -149,7 +134,6 @@ def _expect(status_code, fn):
     return ei.value.detail
 
 
-# ===== 切片 1：PR 票据 id 受理（#5246 载体上补回执字段）=====
 
 def test_pr_ticket_id_accepted_with_ticket_fields():
     _clean()
@@ -172,7 +156,6 @@ def test_scene_omitted_resolves_latest_ticket():
     assert out["ticket_id"] == REF and out["scene_id"] == SCENE
 
 
-# ===== 切片 2：纯数字 PR 号 / 显式 pr_number（CLI 纯数字形态）=====
 
 def test_numeric_pr_number_resolves_as_pr_number():
     _clean()
@@ -215,7 +198,6 @@ def test_scene_id_disambiguates_and_missing_scene_404():
     assert f"pr_{PR}_scene-3593b" in bad["pr_ticket_ids"]
 
 
-# ===== 切片 3：归属鉴权（跨 PR / 真实 Issue 任务 → 403）=====
 
 def test_cross_pr_ticket_rejected():
     _clean()
@@ -254,7 +236,6 @@ def test_numeric_pr_number_equal_real_card_id_stays_pr_for_pr_task():
     assert row and row[0] == "processing", "真实 Issue 不应被 PR 维度写入改动"
 
 
-# ===== 切片 4：404 降级体（无法承载）=====
 
 def test_unknown_pr_ticket_404_carries_degrade_body():
     _clean()
@@ -278,7 +259,6 @@ def test_numeric_pr_number_without_ticket_404_points_to_degrade():
     assert "references" in d["message"]
 
 
-# ===== 切片 5：派发注入 GRAPE_PR_TICKET_ID + 文档口径 =====
 
 def test_pr_subscription_dispatch_injects_pr_ticket_id():
     from src.domains.runtime.pipeline import event_pipeline as ep_mod
@@ -286,7 +266,6 @@ def test_pr_subscription_dispatch_injects_pr_ticket_id():
     ep_mod._inject_issue_pr_env(
         env, {"issue_id": REF, "event_type": "a2a_event", "payload": {}}, RK)
     assert env.get("GRAPE_PR_TICKET_ID") == f"pr_{PR}_{SCENE}"
-    # Issue #6944：票据载体与无关联置空语义并行保留
     assert env.get("ISSUE_NUMBER") == ""
     assert env.get("ISSUE_NUMBER_MISSING") == "1"
     assert env.get("ISSUE_LINKED") == "0"

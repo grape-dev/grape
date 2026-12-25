@@ -1,9 +1,3 @@
-"""Issue #6708：探活失败按 host+engine+reason 归因与限流。
-
-覆盖 Spec 验收：
-- 盘满/磁盘 I/O 失败文案归一为可归因 reason（enospc / disk_io_error）；
-- 同 host+engine+reason 在观察窗口内只完整告警一次，后续只累计计数（不重复刷同一条 WARNING）。
-"""
 from src.domains.runtime.engine import backend_health as bh
 
 

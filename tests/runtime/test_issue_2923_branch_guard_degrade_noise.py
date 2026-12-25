@@ -1,10 +1,3 @@
-"""Issue #2923：branch guard 用户侧 stderr 不得泄漏原始 ImportError 文案。
-
-背景：部署缺 ``src.vcs`` / ``src.domains.runtime.vcs`` 时，旧实现把
-``No module named src.vcs`` 原样写进 stderr，污染任务日志、易被误判为推送失败。
-修复后：PR 状态查询失败按 fail-closed 阻断（Issue #7595），明细只进 debug 日志，
-用户侧仅一条可读中文结论 + 原因码。
-"""
 import io
 import logging
 import sys
@@ -21,7 +14,6 @@ def _ref_line(branch=BRANCH, local="local-sha", remote="old-sha"):
 
 
 class _BlockVcsFinder:
-    """模拟部署缺 vcs 模块：任何 vcs 子模块 import 都抛 ImportError。"""
 
     def find_spec(self, fullname, path=None, target=None):
         if fullname == _VCS_PREFIX or fullname.startswith(_VCS_PREFIX + "."):
@@ -36,7 +28,6 @@ def _evict_vcs_modules(monkeypatch):
 
 def test_missing_vcs_module_blocks_push_without_raw_importerror(
         monkeypatch, capsys):
-    """缺 vcs 模块时 PR 状态查询失败 → 阻断（rc=1），stderr 只有中文结论 + 原因码。"""
     _evict_vcs_modules(monkeypatch)
     finder = _BlockVcsFinder()
     sys.meta_path.insert(0, finder)
@@ -61,7 +52,6 @@ def test_missing_vcs_module_blocks_push_without_raw_importerror(
 
 
 def test_emit_alert_never_leaks_stored_exception_text(capsys):
-    """聚合输出只输出中文结论，收集到的原始 error 文案不得回流到 stderr。"""
     bg._emit_stage_degrade_alert(
         REPO_KEY,
         [{"stage": "workflow_scope", "error": "No module named 'src.vcs'"}])
@@ -74,7 +64,6 @@ def test_emit_alert_never_leaks_stored_exception_text(capsys):
 
 
 def test_server_side_stage_failure_keeps_warning(caplog):
-    """无钩子收集器（服务端 preflight）时维持原有 WARNING 语义，异常保持可见。"""
     caplog.set_level(logging.DEBUG)
     bg._guard_stage_failed(
         "pr_query", "branch guard PR query failed: No module named src.vcs")
@@ -85,7 +74,6 @@ def test_server_side_stage_failure_keeps_warning(caplog):
 
 
 def test_fail_closed_stderr_hides_raw_reason(capsys):
-    """依赖缺失/运行异常的原始文案只进日志，stderr 只给可读中文结论 + 原因码。"""
     bg._fail_closed(
         "branch guard dependency missing: src.lock (ModuleNotFoundError: "
         "No module named 'src.lock')",
@@ -101,7 +89,6 @@ def test_fail_closed_stderr_hides_raw_reason(capsys):
 
 
 def test_missing_hook_deps_returns_names_only(monkeypatch):
-    """依赖自检返回值只含模块名，异常文案不得回传给用户侧。"""
     real_import = bg.importlib.import_module
 
     def fake_import(name, *args, **kwargs):
@@ -116,7 +103,6 @@ def test_missing_hook_deps_returns_names_only(monkeypatch):
 
 
 def test_hook_entry_code_hides_raw_exception(tmp_path):
-    """钩子顶层兜底只输出中文结论，模块加载失败的原始异常不得进 stderr。"""
     import subprocess
 
     code = bg._hook_entry_code(

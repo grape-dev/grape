@@ -13,73 +13,35 @@ from src.kernel.repo_key import to_repo_key
 VCS_STATUS_OK = "ok"
 VCS_STATUS_MISSING = "vcs_missing"
 
-#: 退避档位（秒）：5min → 15min → 60min 封顶。封顶 1h 即验收项「≤1 次/小时」。
 PERMANENT_BACKOFF_SECONDS = (300, 900, 3600)
 
-#: 只有「资源在给定 URL 上不存在」的 404/410 才可能构成**仓库级**事实。400/401/403/422
-#: 是「这一次请求/这一方凭据」的问题（非法编号、token 过期、无权限、参数不合法），
-#: 既不能证明仓库已删，也不能代表其它调用方——QA 复审 Required 1 的口径。
 REPO_ABSENCE_STATUSES = frozenset({404, 410})
 
-#: 台账写入的凭据主体：
-#: - ``CREDENTIAL_REPO``：平台仓储读 token（巡检/订阅读路径），探测与读用同一凭据，
-#:   「读不到 issue」与「看不到仓库」同源，结论对这条链路可信；
-#: - ``CREDENTIAL_CALLER``：调用方自带凭据（用户态 API）。它对仓库的可见性与平台凭据
-#:   无关（私有仓/机器人失可见性时上游 /repos 同样返 404），**不得写仓库级台账**。
 CREDENTIAL_REPO = "repo"
 CREDENTIAL_CALLER = "caller"
 
-#: 探测上游仓库的单请求超时（探测失败按 unknown fail-open，不误熔断）。
-#: 五源 = 项目实测：批量复核 8 并发下上游 /repos 正常响应 < 1s，5s 覆盖 3 倍抖动余量；
-#: 与同文件 STATE_CACHE_TTL(30s)、NOTE_MIN_INTERVAL(30s) 一起构成「30s 一轮最多 1 次探测」
-#: 的预算。网关侧超时若长于 5s，探测本身仍按 fail-open 处理，不会误熔断。
 PROBE_TIMEOUT_SECONDS = 5
 
-#: 进程内台账缓存 TTL：多副本一致性以 DB 为准，缓存只防「同一轮每个 issue 各查一次库」。
 STATE_CACHE_TTL_SECONDS = 30.0
 
-#: 同一仓库「永久失败记账」的最小间隔（秒）。批量复核是 8 并发 × N 条 issue，
-#: 若每条 404 都读一次库再写一次台账，孤儿仓库卡会把 DB 打成热点。间隔内的重复
-#: 失败只返回当前状态（不写），首次失败/到点探测不受影响。
-#: 用注入的 now（逻辑时间）判定，测试可精确构造。
 NOTE_MIN_INTERVAL_SECONDS = 30.0
 
-#: 放行一次探测后的**租约**：占位期间同一仓库的其它并发读一律继续短路（0 上游）。
-#: 8 并发批量复核在同一个 due 时点只允许 1 个线程走出熔断；租约短于最小退避档位
-#: （300s），到期仍未落新状态时允许下一个线程再放行一次。
 PROBE_LEASE_SECONDS = 60.0
 
 _STATE_CACHE: dict[str, tuple[float, dict]] = {}
 _LAST_NOTE_AT: dict[str, datetime] = {}
-#: repo_key -> 探测租约到期时刻（time.monotonic）
 _PROBE_LEASES: dict[str, float] = {}
 _CACHE_LOCK = threading.Lock()
 
-#: 调用方错误日志的窗口去重器（惰性单例）。窗口与上游日志同源：
-#: ``GRAPE_UPSTREAM_LOG_WINDOW_SECONDS``（默认 60s，与巡检/回填周期同量级）。
 _CALLER_LOG_DEDUPER = None
 _CALLER_LOG_LOCK = threading.Lock()
 
-#: 调用方永久失败的键级退避（Issue #6814）：同一 (repo_key, operation) 失败后 1h 内
-#: 不再打上游。状态只留进程内存——403 是「这一方凭据」的现象，不能写仓库级台账
-#: （#3759 铁律）。退避 ≥1 次/小时对应验收口径；恢复 200 时整键清除。
 CALLER_BACKOFF_SECONDS = 3600.0
 
-#: 只有凭据/权限域的永久失败才升级为键级退避（Issue #6814 QA 复审）：
-#: - 401/403：这一方凭据看不到仓库/无权操作，换 provider、补协作者或换 token 才恢复，
-#:   对整条 ``(repo_key, operation)`` 链路同源；
-#: - 422：上游拒绝这组凭据/参数组合，同源不可自愈。
-#: 404/410 是**资源级**事实（某条 issue 不存在），与仓库和调用方凭据无关；若并入同一
-#: 归一键，一条不存在的 issue 就会把该仓其它 issue 读短路成 404/unknown，覆盖既有
-#: 每 issue 语义（HTTP 路由与平台读路径都要保持原状）。它们只计指标、打日志，不退避。
 CALLER_BACKOFF_STATUSES = frozenset({401, 403, 422})
 
-#: key -> 到期时刻（UTC datetime）。key = f"{repo_key}:{normalize_operation(operation)}"，
-#: operation 的数字段（issue 号）归一为 ``_``——仅凭据域状态复用该键，404/410 不入键。
 _CALLER_BACKOFF: dict[str, datetime] = {}
-#: key -> 退避期内上次的凭据域失败状态码；HTTP 路由据此在退避期原样回放 401/403/422。
 _CALLER_LAST_STATUS: dict[str, int] = {}
-#: 已输出过归属人提示的键：同一键只在首次告警时给一次处置指引，退避到期重试不重复。
 _CALLER_HINTED: set[str] = set()
 
 
@@ -128,7 +90,6 @@ def is_repo_absence_status(status: Any) -> bool:
 
 
 def is_caller_backoff_status(status: Any) -> bool:
-    """凭据/权限域永久失败才建 caller 级键退避；404/410 等资源级状态不建。"""
     try:
         code = int(status)
     except (TypeError, ValueError):
@@ -173,13 +134,13 @@ def _mgmt_lib():
         lib = mgmt_lib(foreign_only=False)
         if lib is not None:
             return lib
-    except Exception:  # noqa: BLE001 - lib 只是加速通道，不可用即回落
+    except Exception:
         pass
     try:
-        from src.domains import mgmt as _mgmt_pkg  # noqa: F401
+        from src.domains import mgmt as _mgmt_pkg
         from src.domains.mgmt import public as _mgmt_public
         return _mgmt_public
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -190,7 +151,7 @@ def _read_state_db(repo_key: str) -> Optional[dict]:
     try:
         row = lib.get_repo_vcs_health(repo_key)
         return dict(row or {})
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.debug(f"issue_poll_breaker: read state failed {repo_key}: {exc}")
         return None
 
@@ -212,12 +173,12 @@ def _write_state_db(repo_key: str, fields: dict) -> bool:
                                      {"repo_key": repo_key, "fields": dict(fields)},
                                      _apply, log=log):
             return True
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning(f"issue_poll_breaker: cross write failed, fallback to lib ({repo_key}): {exc}")
     try:
         _apply()
         return True
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning(f"issue_poll_breaker: persist state failed {repo_key}: {exc}")
         return False
 
@@ -267,7 +228,7 @@ def probe_repo(repo_key: str, *, client=None) -> str:
                 return "unknown"
             client = _build_issue_read_client(rk, token)
         info = client.get_repo_info(timeout=PROBE_TIMEOUT_SECONDS)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.debug(f"issue_poll_breaker: probe failed {rk}: {exc}")
         return "unknown"
     if not isinstance(info, dict):
@@ -277,7 +238,6 @@ def probe_repo(repo_key: str, *, client=None) -> str:
     if str(status) == "404":
         return "missing"
     if err:
-        # 401/403 可能是 token 局部失效或权限错配——探测不确定就不熔断（fail-open）。
         return "unknown"
     return "exists"
 
@@ -318,15 +278,13 @@ def allow_read(repo_key: str, *, now: Optional[datetime] = None) -> tuple[bool, 
     rk = to_repo_key(repo_key)
     lease_until = _now_dt + timedelta(seconds=PROBE_LEASE_SECONDS)
     with _CACHE_LOCK:
-        # 单次持锁完成「判断 + 置位」：并发线程里只有一个能看到未占位状态。
         existing = _PROBE_LEASES.get(rk)
         if existing is not None and time.monotonic() < existing:
             return False, st
         _PROBE_LEASES[rk] = time.monotonic() + PROBE_LEASE_SECONDS
-    # 占位同时前移台账时间：其它进程/其它副本从 DB 也看到「已放行一次」。
     try:
         _update_state(rk, {"vcs_next_probe_at": _iso(lease_until)})
-    except Exception as exc:  # noqa: BLE001 - 占位写失败只退回进程内单飞
+    except Exception as exc:
         log.debug(f"issue_poll_breaker: probe lease not persisted {rk}: {exc}")
     log.info(f"issue_poll_breaker: repo {rk} released for one probe attempt "
              f"(previous next_probe_at={_iso(due_at)})")
@@ -349,7 +307,6 @@ def _caller_key(repo_key: str, operation: str) -> str:
 
 
 def _caller_failure_hint(status_code: Any) -> str:
-    """首次告警的归属人提示：按状态码分型「资源不存在 / 凭据或权限 / 请求不合法」。"""
     try:
         code = int(status_code)
     except (TypeError, ValueError):
@@ -368,10 +325,6 @@ def _caller_failure_hint(status_code: Any) -> str:
 
 def allow_caller_read(repo_key: str, *, operation: str = "",
                       now: Optional[datetime] = None) -> bool:
-    """调用方读是否放行（Issue #6814）。退避期内返回 False（0 上游请求）。
-
-    到点后清键放行一次；读到 200 时由 ``note_caller_recovery`` 提前清除。
-    """
     rk = to_repo_key(repo_key)
     if not rk:
         return True
@@ -385,17 +338,11 @@ def allow_caller_read(repo_key: str, *, operation: str = "",
             return False
         _CALLER_BACKOFF.pop(key, None)
         _CALLER_LAST_STATUS.pop(key, None)
-        # 到期只放行一次探测：保留 _CALLER_HINTED，使「首次告警仅一次」在重试仍失败时成立。
         return True
 
 
 def caller_backoff_status(repo_key: str, *, operation: str = "",
                           now: Optional[datetime] = None) -> Optional[int]:
-    """退避期内返回上次的永久失败状态码；不在退避期（或已到期放行）返回 None。
-
-    HTTP 读路由在调用上游前用它短路：按原状态码回放 401/403/422（不改对外契约），
-    退避期内 0 上游请求。到期边界与 ``allow_caller_read`` 一致。
-    """
     rk = to_repo_key(repo_key)
     if not rk:
         return None
@@ -408,7 +355,6 @@ def caller_backoff_status(repo_key: str, *, operation: str = "",
 
 
 def note_caller_recovery(repo_key: str, *, operation: str = "") -> bool:
-    """读到 200 时清除该 (repo_key, operation) 的调用方退避与提示状态。"""
     rk = to_repo_key(repo_key)
     if not rk:
         return False
@@ -426,12 +372,10 @@ def note_caller_error(repo_key: str, status_code: Any, *,
     rk = to_repo_key(repo_key)
     if not rk or not is_permanent_status(status_code):
         return state(rk)
-    # 每次失败都计入指标（维度 repo_key/status_code/operation，install 前 no-op），
-    # 让个人仓/跨组织仓 403 可按仓聚合查询，而不是只存在于日志。
     try:
         from src.kernel import issue_read_caller_metrics as _caller_metrics
         _caller_metrics.observe(rk, status_code, operation)
-    except Exception:  # noqa: BLE001 - 指标失败不得改变读路径语义
+    except Exception:
         pass
     key = _caller_key(rk, operation)
     _backs_off = is_caller_backoff_status(status_code)
@@ -443,12 +387,7 @@ def note_caller_error(repo_key: str, status_code: Any, *,
             if _first_hint:
                 _CALLER_HINTED.add(key)
     else:
-        # 资源级状态（404/410 等）不进退避键，也不占用「首告警仅一次」标记——
-        # 否则一条不存在的 issue 会把后续真正的凭据告警降噪掉。
         _first_hint = True
-    # QA 复审 Optional：调用方轮询不存在的 issue 时本函数逐请求打一条 info，会抵掉
-    # 本 Issue 的降噪收益 → 复用 kernel 的窗口去重（同 key 窗口内首条 info，其余
-    # 降 debug 并计入折叠数），窗口长度与上游日志同源（GRAPE_UPSTREAM_LOG_WINDOW_SECONDS）。
     _msg = (f"issue_poll_breaker: caller-scoped permanent failure {rk} "
             f"(status={status_code} on {operation or 'read'}); "
             f"repo ledger untouched (credential/request error, not repo absence)")
@@ -475,7 +414,6 @@ def note_permanent_failure(repo_key: str, status_code: Any, *,
         return note_caller_error(rk, status_code, operation=operation, now=now)
     _now_dt = _now(now)
     if _throttle_note(rk, _now_dt):
-        # 同仓库短时间内的重复失败：不重复读库/写台账（告警量也不放大）。
         return state(rk)
     st = state(rk, fresh=True)
     fail_count = int(st.get("vcs_fail_count") or 0) + 1
@@ -500,14 +438,10 @@ def note_permanent_failure(repo_key: str, status_code: Any, *,
                 f"next_probe={fields['vcs_next_probe_at']}); per-issue VCS reads "
                 f"are short-circuited until then")
         elif result == "exists":
-            # 仓库确实存在 → 只是这条 issue 不在上游：不熔断仓库，并清除既有熔断。
             fields["vcs_status"] = VCS_STATUS_OK
             fields["vcs_missing_since"] = ""
             fields["vcs_next_probe_at"] = ""
         else:
-            # 探测不确定（无 token/超时/401/403）：**不得**据此解除已确认的熔断
-            # （QA 复审 Required 2-②：一次 5s 超时就把已确认的 vcs_missing 洗白）。
-            # 未熔断时保持 ok；已熔断时保持 vcs_missing 并把探测时间再推迟一档。
             if st.get("vcs_status") == VCS_STATUS_MISSING:
                 fields["vcs_status"] = VCS_STATUS_MISSING
                 fields["vcs_missing_since"] = st.get("vcs_missing_since") or _iso(_now_dt)

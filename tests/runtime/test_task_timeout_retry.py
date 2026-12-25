@@ -1,11 +1,3 @@
-"""Issue #516 M2：worker 侧超时自动重试（_wrap attempts 循环）集成测试。
-
-通过 _run_loop（_test_execute=None + monkeypatch _execute_task）驱动真实 _wrap 路径：
-- 超时 → kill 引擎 → 退避 → 重试（task 带 _grape_resume_attempt 标记）→ 续跑成功不 fail
-- 重试耗尽仍超时 → fail 消息保留 "timed out after" 签名（M3 观测依赖）+ attempts 数
-- 重试次数可配置禁用（RUNTIME_TASK_TIMEOUT_RETRIES=0 → 仅 1 次尝试）
-- 超时上限从 task env_extra 解析（M1 配置化在执行层的接入验证）
-"""
 import asyncio
 import json
 import os
@@ -24,8 +16,6 @@ from src.domains.runtime.engine import agent as agent_mod
 @pytest.fixture(autouse=True)
 def _fast_knobs(monkeypatch):
     monkeypatch.setenv("RUNTIME_TASK_TIMEOUT_RETRY_BACKOFF", "0.01")
-    # Issue #5471（QA Judgment）：清空看门狗总预算/进度轮询/静默相关进程 env，
-    # 避免 QA 任务注入值改变本文件的超时策略（任务级 env 仍由用例自行设置）。
     for _env_key in (
         "RUNTIME_TASK_TIMEOUT", "RUNTIME_TASK_TIMEOUT_RETRIES",
         "GRAPE_TASK_TIMEOUT_CONFIG", "RUNTIME_TIMEOUT_TIER",
@@ -110,13 +100,12 @@ def _drive(client):
 
 
 def test_timeout_retry_succeeds_no_fail(monkeypatch):
-    """第 1 次尝试超时 → 第 2 次带续跑标记重试 → 成功 complete，不 fail。"""
     calls = []
 
     async def _fake_execute(client, task, engine_name=""):
         calls.append(task.get("_grape_resume_attempt") or 0)
         if len(calls) == 1:
-            await asyncio.sleep(2)  # > 0.05s 超时
+            await asyncio.sleep(2)
         return {"exit_code": 0, "text": "done after retry"}
 
     monkeypatch.setattr(agent_mod, "_execute_task", _fake_execute)
@@ -128,7 +117,6 @@ def test_timeout_retry_succeeds_no_fail(monkeypatch):
 
 
 def test_timeout_exhausted_fails_with_signature(monkeypatch):
-    """重试耗尽仍超时 → fail，消息保留 timed out after 签名并带尝试数。"""
     attempts = []
 
     async def _fake_execute(client, task, engine_name=""):
@@ -147,7 +135,6 @@ def test_timeout_exhausted_fails_with_signature(monkeypatch):
 
 
 def test_budget_exhausted_skips_retry(monkeypatch):
-    """Issue #5471：首轮耗尽总预算后不再发起新一轮 attempt（不白等退避）。"""
     attempts = []
 
     async def _fake_execute(client, task, engine_name=""):
@@ -183,7 +170,6 @@ def test_retry_disabled_single_attempt(monkeypatch):
 
 
 def test_no_timeout_single_attempt(monkeypatch):
-    """未超时（正常完成/正常 _error）→ 不重试。"""
     attempts = []
 
     async def _fake_execute(client, task, engine_name=""):
@@ -198,12 +184,6 @@ def test_no_timeout_single_attempt(monkeypatch):
 
 
 def test_coding_default_timeout_resolved_in_wrap(monkeypatch):
-    """Issue #5165 + Task-Timeout 文档口径：无显式 env 的 coding 任务超时按 max 档派生（7200）。
-
-    文档规定 coding=7200、其余 agent=3600；档位统一由 timeout_policy 派生，
-    避免归因（tier=max）与真实执行值分叉。Issue #5471：看门狗改为分段等待
-    _await_exec_with_progress，这里断言传入它的基础预算（task_timeout）仍为档位解析值。
-    """
     resolved = []
     orig_await = agent_mod._await_exec_with_progress
 
@@ -218,11 +198,7 @@ def test_coding_default_timeout_resolved_in_wrap(monkeypatch):
     monkeypatch.setattr(agent_mod, "_execute_task", _fake_execute)
     monkeypatch.setattr(agent_mod, "_await_exec_with_progress", _spy_await)
     t = _task()
-    t["env_extra"] = "{}"  # coding → 档位 max → 7200
-    # 清除可能污染档位/超时/总预算/进度轮询的进程 env，验证纯档位派生
-    # （QA 注入 RUNTIME_TIMEOUT_TIER/RUNTIME_TASK_TIMEOUT/RUNTIME_TASK_TOTAL_BUDGET/
-    #  RUNTIME_TOTAL_BUDGET/RUNTIME_PROGRESS_POLL_INTERVAL/AGENT_SILENT_WINDOW 时
-    #  不得改变看门狗策略）。
+    t["env_extra"] = "{}"
     for _env_key in (
         "RUNTIME_TIMEOUT_TIER", "RUNTIME_TASK_TIMEOUT",
         "RUNTIME_TASK_TOTAL_BUDGET", "RUNTIME_TOTAL_BUDGET",
@@ -236,8 +212,6 @@ def test_coding_default_timeout_resolved_in_wrap(monkeypatch):
 
 
 def test_cloud_execute_fn_uses_progress_watchdog(monkeypatch):
-    """Issue #5471：cloud_worker 注入的 _execute_fn 也经进度感知看门狗，
-    超时终态带 phase/timeout_reason（此前直接 await，绕过了新看门狗）。"""
     async def _fake_cloud_execute(client, task, engine_name=""):
         await asyncio.sleep(2)
         return {"exit_code": 0, "text": "ok"}
@@ -271,12 +245,6 @@ def test_cloud_execute_fn_uses_progress_watchdog(monkeypatch):
 
 
 def test_cloud_execute_fn_progress_continue_completes(monkeypatch):
-    """Issue #5471：云路径有持续进度时越过基础预算续跑，正常返回 → completed。
-
-    对应 QA Judgment：此前云路径只覆盖 silent_timeout，未覆盖「持续进度续跑 +
-    正常返回 completed」。fake 内按轮询间隔登记 checkpoint 活动（同 cloud_worker
-    record_activity 口径），验证外层不会在 task_timeout 处误杀。
-    """
     from src.domains.runtime.engine import checkpoint as ckpt_mod
 
     async def _fake_cloud_execute(client, task, engine_name=""):

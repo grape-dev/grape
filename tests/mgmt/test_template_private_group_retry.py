@@ -1,9 +1,3 @@
-"""一键创建：私有组不许建公开项目 → 私有仓库重试（2026-11-22）
-
-真机缺陷：选到私有组织/组时，GitCode 直接拒绝
-`Cannot create public project under private group`（一键创建整体 502）。
-外包一层：仅在命中该语义时以 private=True 重试一次；其它错误照旧抛出。
-"""
 import pytest
 
 from src.domains.mgmt.routes import templates as t
@@ -64,7 +58,6 @@ class _VisAdapter:
 
 
 def test_private_flag_passes_through():
-    """公开/私有可见性必须原样透传到平台建仓。"""
     a = _VisAdapter()
     t._create_repo_with_visibility_retry(a, "tok", "proj", {}, "grp", private=True)
     assert a.calls == [True]

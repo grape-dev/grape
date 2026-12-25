@@ -1,4 +1,3 @@
-"""Issue #996 删除链路（端点 + contents DELETE）：dry_run / 守卫命中跳过 / 逐条删除 / 失败上报。"""
 import base64
 import os
 import sys

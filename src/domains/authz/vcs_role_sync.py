@@ -1,9 +1,3 @@
-"""VCS 角色快照 → 仓库级 authz 绑定分层同步。
-
-写权限不再由 personal-owner/org-owner 自带，而由每仓上游 VCS 角色快照生成
-`granted_by=vcs-role-sync` 的仓库级绑定。手工绑定（非 sync/link-org）优先，
-legacy `link-org` 绑定保留不自动撤；`unknown` 只标记 stale、不动绑定。
-"""
 
 from __future__ import annotations
 
@@ -63,7 +57,7 @@ def repo_scope_for(repo_key: str) -> str:
 def _safe_sync(uid: str, repo_key: str, trigger: str) -> None:
     try:
         sync_user_repo(uid, repo_key, trigger=trigger)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  
         log.warning(f"[VCS_ROLE_SYNC] async sync failed uid={uid} repo={repo_key}: {exc}")
 
 
@@ -125,7 +119,7 @@ def _consume_member_pending_for_user(uid: str, trigger: str = "") -> int:
         entry_trigger = trigger or f"member-pending:{data['action']}"
         try:
             result = sync_user_repo(str(uid), data["repo_key"], trigger=entry_trigger)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  
             log.warning(f"[VCS_ROLE_SYNC] member pending sync failed: {exc}")
             continue
         if result.get("state") in ("ok", "denied"):
@@ -141,7 +135,7 @@ def _consume_member_pending() -> int:
             from src.domains.mgmt.public import resolve_user_id_by_platform_login
             uid = str(resolve_user_id_by_platform_login(
                 data["provider"], data["login"]) or "").strip()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  
             log.warning(f"[VCS_ROLE_SYNC] member pending resolve failed: {exc}")
             continue
         if not uid:
@@ -149,7 +143,7 @@ def _consume_member_pending() -> int:
         try:
             result = sync_user_repo(uid, data["repo_key"],
                                     trigger=f"member-pending:{data['action']}")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  
             log.warning(f"[VCS_ROLE_SYNC] member pending sync failed uid={uid}: {exc}")
             continue
         if result.get("state") in ("ok", "denied"):
@@ -173,7 +167,7 @@ def handle_member_event(provider: str, repo_key: str, event_header: str,
     try:
         from src.domains.mgmt.public import resolve_user_id_by_platform_login
         uid = resolve_user_id_by_platform_login(parsed["provider"], login) or 0
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  
         log.warning(f"[VCS_ROLE_SYNC] member user lookup failed provider={provider}: {exc}")
     if not uid:
         _record_member_pending(parsed["provider"], parsed["repo_key"], login, action)
@@ -228,7 +222,7 @@ def start_vcs_role_sync_scheduler(interval: float | None = None):
                         f"[VCS_ROLE_SYNC] gate alerts={','.join(status['alerts'])} "
                         f"coverage={status['coverage']} pending={status['pending']}"
                     )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  
                 log.warning(f"[VCS_ROLE_SYNC] reconcile cycle failed: {exc}")
 
     def _factory():

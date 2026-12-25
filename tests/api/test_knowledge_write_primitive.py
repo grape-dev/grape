@@ -1,4 +1,3 @@
-"""mgmt.public 知识库写原语单测（P3-5b）：upsert / ref / delete / replace 的 SQL 与计数语义。"""
 import contextlib
 
 from src.domains.mgmt import public as mg
@@ -6,7 +5,6 @@ from src.kernel import db_registry
 
 
 class SeqCursor:
-    """按顺序返回预设 rowcount；SELECT id 用 ids 供给 fetchall/fetchone。"""
 
     def __init__(self, ids=None, rowcounts=None, lastrowid=1234):
         self.executed = []
@@ -71,7 +69,6 @@ def test_ensure_ref_is_insert_ignore(monkeypatch):
     sql, args = cur.executed[0]
     assert sql.startswith("INSERT IGNORE INTO scene_knowledge_ref")
     assert args == (9, "", "", 0, "system")
-    # 已存在 → 0
     install(monkeypatch, SeqCursor(rowcounts=[0]))
     assert mg.ensure_scene_knowledge_ref(9) == 0
 
@@ -91,7 +88,7 @@ def test_delete_event_knowledge_without_rows_skips_ref_delete(monkeypatch):
     cur = install(monkeypatch, SeqCursor(ids=[], rowcounts=[0]))
     out = mg.delete_event_knowledge("gitcode:o/r", "project", "", 0)
     assert out == {"knowledge": 0, "refs_deleted": 0, "rows_deleted": 0}
-    assert len(cur.executed) == 2          # 只有 SELECT + 主表 DELETE
+    assert len(cur.executed) == 2
 
 
 def test_replace_scene_skill_ref_deletes_then_inserts(monkeypatch):

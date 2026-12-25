@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-"""确定性流水线推进兜底：不以技能/收尾钩子为真源。"""
 from __future__ import annotations
 
 import os
@@ -45,7 +43,6 @@ def _patch(monkeypatch, *, task, state, inflight=False, result=None):
 
 
 def _wire_real_db(monkeypatch, issue_number_ddl="INTEGER"):
-    """内存真表：issue/agent_tasks 按真实 schema 形态建表，reader 指向同一连接。"""
     import sqlite3
     import threading
     from contextlib import contextmanager
@@ -65,7 +62,6 @@ def _wire_real_db(monkeypatch, issue_number_ddl="INTEGER"):
     monkeypatch.setattr(sm, "db", conn, raising=False)
     monkeypatch.setattr(sm, "db_lock", threading.RLock(), raising=False)
 
-    # 读侧走免锁 bulk_read 通道；测试内存库需把 reader 指向同一连接。
     import src.kernel.bulk_read as bulk_read
 
     @contextmanager
@@ -160,7 +156,6 @@ def test_skips_non_issue_and_unparseable_timestamp(monkeypatch):
 
 
 def test_reconcile_reads_real_db_rows(monkeypatch):
-    """真表谓词：只看 completed 任务 + issue.stage 仍等于该 agent 的行。"""
     conn = _wire_real_db(monkeypatch, issue_number_ddl="INTEGER")
     now = datetime.now(timezone.utc).isoformat()
     conn.execute("INSERT INTO issue (repo_key, issue_number, status, stage) "
@@ -184,13 +179,6 @@ def test_reconcile_reads_real_db_rows(monkeypatch):
 
 
 def test_string_ident_real_db_row_advances(monkeypatch):
-    """真表字符串 ident 真正推进（PR #2149 复审 Required R2）。
-
-    既有字符串用例 mock 了 ``_issue_state``，只证明「不再 int() 崩溃」；本用例走
-    真表查询：``issue.issue_number`` 为 TEXT 列存 ``IKXR3C``、``agent_tasks.issue_id``
-    为 ``#IKXR3C``，断言谓词命中并 ``advanced=1``。恢复 ``int(issue_number)`` 时
-    ``_issue_state`` 抛 ValueError → 计 errored、不推进，本用例变红。
-    """
     conn = _wire_real_db(monkeypatch, issue_number_ddl="TEXT")
     now = datetime.now(timezone.utc).isoformat()
     conn.execute("INSERT INTO issue (repo_key, issue_number, status, stage) "
@@ -225,14 +213,11 @@ def test_retry_gate_limits_attempt_frequency(monkeypatch):
     pr.reconcile_pipeline_progress()
     pr.reconcile_pipeline_progress()
 
-    # 首轮尝试一次；第二轮被 10 分钟重试闸挡住，避免每 5 分钟刷日志
     assert len(calls) == 1
 
 
-# ------------------------------------------------ Issue #4328：字符串 ident
 
 def test_string_ident_candidate_skips_without_int_crash(monkeypatch):
-    """gitee 字符串 ident 候选不得再触发 int() ValueError（#4328 复现点）。"""
     seen = []
     monkeypatch.setattr(pr, "_candidate_tasks",
                         lambda limit: [_task("coding", issue_id="#IKXR3C")])
@@ -242,7 +227,6 @@ def test_string_ident_candidate_skips_without_int_crash(monkeypatch):
 
     stats = pr.reconcile_pipeline_progress()
 
-    # 原样透传平台原生 str（无 # 前缀），不再 int()
     assert seen == ["IKXR3C"]
     assert stats["scanned"] == 1
     assert stats["skipped"] == 1
@@ -251,7 +235,6 @@ def test_string_ident_candidate_skips_without_int_crash(monkeypatch):
 
 
 def test_dirty_task_error_isolated_normal_task_still_advances(monkeypatch):
-    """脏单抛错只隔离本任务：同轮正常数字单仍被推进，errored=1。"""
     dirty = _task("coding", issue_id="#IKXR3C")
     dirty["id"] = "t_dirty"
     normal = _task("coding", issue_id="#43")
@@ -280,7 +263,6 @@ def test_dirty_task_error_isolated_normal_task_still_advances(monkeypatch):
 
 
 def test_hook_exception_counted_as_errored_and_round_continues(monkeypatch):
-    """推进 hook 抛错计入 errored（非 skipped），且不阻断后续候选。"""
     first = _task("coding", issue_id="#41")
     first["id"] = "t_hookfail"
     second = _task("coding", issue_id="#42")
@@ -306,7 +288,6 @@ def test_hook_exception_counted_as_errored_and_round_continues(monkeypatch):
 
 
 def test_consecutive_all_error_rounds_escalate(monkeypatch, caplog):
-    """连续 3 轮有异常且零推进 → ERROR 升级，区分脏数据与整体故障。"""
     monkeypatch.setattr(pr, "_candidate_tasks",
                         lambda limit: [_task("coding", issue_id="#IKXR3C")])
 
@@ -325,7 +306,6 @@ def test_consecutive_all_error_rounds_escalate(monkeypatch, caplog):
 
 
 def test_consecutive_all_error_rounds_escalate_once_per_window(monkeypatch, caplog):
-    """首次升级后仅在窗口边界重复，不再逐轮 ERROR 刷屏（PR #2149 复审 Optional）。"""
     monkeypatch.setattr(pr, "_candidate_tasks",
                         lambda limit: [_task("coding", issue_id="#IKXR3C")])
 
@@ -341,20 +321,17 @@ def test_consecutive_all_error_rounds_escalate_once_per_window(monkeypatch, capl
     with caplog.at_level("ERROR"):
         for _ in range(pr._ALL_ERROR_ROUNDS_ALERT + 2):
             pr.reconcile_pipeline_progress()
-    # 第 3 轮首次升级；第 4、5 轮不再打印
     assert len(_escalations()) == 1
 
     caplog.clear()
     with caplog.at_level("ERROR"):
         for _ in range(pr._ALL_ERROR_ROUNDS_REPEAT - (pr._ALL_ERROR_ROUNDS_ALERT + 2)):
             pr.reconcile_pipeline_progress()
-    # 走到第 12 轮窗口边界再提示一次
     assert pr._all_error_rounds == pr._ALL_ERROR_ROUNDS_REPEAT
     assert len(_escalations()) == 1
 
 
 def test_observe_pipeline_advance_counts_errored(monkeypatch):
-    """errored 进 items 指标，零推进有异常时轮次结果记为 errored（复审 Optional）。"""
     import src.kernel.org_metrics as org_metrics
 
     class _FakeCounter:
@@ -380,7 +357,6 @@ def test_observe_pipeline_advance_counts_errored(monkeypatch):
 
 
 def test_no_bare_int_issue_number_cast_in_reconcile_sites():
-    """守卫（#4328）：禁止新增 int(issue_number) —— gitee 字符串 ident 崩溃点。"""
     import re
 
     offenders = []

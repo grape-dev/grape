@@ -1,9 +1,3 @@
-"""安装行变更 → 立即唤醒扫描（凭证保存后不再等 30s 窗口）。
-
-背景（2026-11-18 实障）：保存企微凭据后 WS 要等 supervisor 下一轮扫描（默认 30s）
-才建连，期间第一条通知直接失败 "wecom long connection is not established"。
-修法两条腿：①sync/revoke 成功后 kick 扫描；②transport 发送侧短暂等建连。
-"""
 import asyncio
 
 from src.domains.runtime.im import engine_wiring
@@ -61,7 +55,7 @@ def test_im_engine_kick_scan_delegates_to_supervisor():
         await asyncio.sleep(0.02)
         eng = engine_wiring.ImEngine.__new__(engine_wiring.ImEngine)
         eng.supervisor = sup
-        sup.kick = lambda: kicked.append(1) or True   # 只看委托，不重复验证 set
+        sup.kick = lambda: kicked.append(1) or True
         assert eng.kick_scan() is True
         assert kicked == [1]
         await sup.stop()

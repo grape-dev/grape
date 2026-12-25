@@ -1,4 +1,3 @@
-"""Issue #5993 A 档：VCS 能力位探针 + 来源归档适配器测试。"""
 from __future__ import annotations
 
 import pytest
@@ -24,7 +23,6 @@ def test_permission_probe_capability_follows_adapter_port():
 
 
 def test_assignee_member_check_capability_follows_adapter_port():
-    """#3486 CS8-02：指派成员预检能力位必须由适配器声明，不得靠 provider 白名单。"""
     assert caps.can_check_assignee_member("gitcode") is True
     assert caps.can_check_assignee_member("github") is False
     assert caps.can_check_assignee_member("gitee") is False
@@ -80,7 +78,6 @@ def test_github_fetch_archive_uses_immutable_head(monkeypatch):
 
 
 def test_unknown_provider_capabilities_fail_closed():
-    """Issue #5993 QA Critical：未知平台不得落 GitCode 兜底拿到能力位。"""
     for name in ("gitea", "gitlab-corp", "", "unknown-vcs"):
         assert caps.can_fetch_archive(name) is False
         assert caps.can_probe_permission(name) is False
@@ -93,7 +90,6 @@ def test_unknown_provider_snapshot_is_explicit_unsupported():
 
 
 def test_capability_probe_exception_degrades_not_raises(monkeypatch):
-    """能力位抛异常（卡损坏/装载失败）也必须 unverified 降级，不得 500。"""
     def _boom(provider):
         raise RuntimeError("platform card broken")
 
@@ -111,7 +107,6 @@ def test_source_snapshot_gitee_returns_unsupported_not_generic_error():
 
 
 def test_set_default_branch_unknown_provider_does_not_reach_gitcode(monkeypatch):
-    """Issue #5993 QA Required：未装卡平台不得经 create_provider 兜底打 GitCode。"""
     from src.domains.mgmt.user import repo_manager
 
     calls = []
@@ -129,7 +124,6 @@ def test_set_default_branch_unknown_provider_does_not_reach_gitcode(monkeypatch)
 
 
 def test_vcs_token_login_status_unknown_provider_does_not_reach_gitcode(monkeypatch):
-    """Issue #5993 QA Required：未知平台 token 状态不得打 GitCode /user 被判 invalid。"""
     from src.domains.mgmt.user import repo_manager
 
     calls = []

@@ -1,9 +1,3 @@
-# ruff: noqa: F401
-"""安全密钥轮换（包入口）。
-
-原 ``security_rotation.py`` 按职责拆为 policy/plan/shared/storage/results/status/engine/scheduler 子模块；
-本文件仅做公共 API 与历史私有符号导出，不放置业务逻辑。
-"""
 from __future__ import annotations
 
 import os
@@ -12,8 +6,8 @@ import secrets
 from . import hooks as _hooks
 
 try:
-    import fcntl  # type: ignore
-except ImportError:  # pragma: no cover
+    import fcntl
+except ImportError:
     fcntl = None
 
 from .contract import RotationError
@@ -155,7 +149,6 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    """动态转发调度器可变全局，避免门面按值缓存初始 None。"""
     if name in {"_scheduler_thread", "_scheduler_stop_event"}:
         from . import scheduler as _scheduler_module
         return getattr(_scheduler_module, name)

@@ -1,12 +1,3 @@
-"""Issue #3796 kernel 用例：legacy category slug 别名过渡 + 校验函数。
-
-锁住的契约（Spec：Issue #3796「[issue agent] 评级 ready」评论）：
-- LEGACY_CATEGORY_ALIASES 六条映射（skill-dev/iac/general/content/ai/swarm-dev → 收敛后 slug）；
-- lookup_slug / resolve_category_slugs 先直查后别名，未命中仍 (0,0)（保留库内旧值语义）；
-- 别名生效每进程每 slug 仅记 1 条 INFO（非 WARNING，防同步每轮刷屏）；
-- validate_category_slugs 拦截「直查与别名均未命中」的 slug，供启动/CI 校验；
-- scenes/*/scene.json 扫描 + 缺目录降级跳过（部署根 scenes/ 由 grape-skills 下发）。
-"""
 from __future__ import annotations
 
 import json
@@ -35,7 +26,6 @@ LOGGER_NAME = "src.kernel.category"
 
 @pytest.fixture(autouse=True)
 def _reset_alias_state():
-    """每个用例前清空每进程去重集合（跨模块用例已触发别名时也不串味），结束后恢复。"""
     saved = set(category_mod._alias_warned)
     category_mod._alias_warned.clear()
     yield
@@ -52,7 +42,6 @@ def _seed_ids() -> dict:
             for i, row in enumerate(CATEGORY_DICT_SEED)}
 
 
-# ===== 别名表（纯数据，独立可调） =====
 
 def test_alias_table_covers_all_legacy_slugs():
     assert LEGACY_CATEGORY_ALIASES == {
@@ -66,14 +55,12 @@ def test_alias_table_covers_all_legacy_slugs():
 
 
 def test_alias_targets_all_exist_in_seed():
-    """别名目标必须全部在收敛后的种子字典里（防别名表自身漂移）。"""
     slugs = {row[3] for row in CATEGORY_DICT_SEED}
     for _old, new in LEGACY_CATEGORY_ALIASES.items():
         assert new in slugs, f"alias target '{new}' missing in CATEGORY_DICT_SEED"
         assert _old not in slugs, f"legacy slug '{_old}' should have been collapsed out"
 
 
-# ===== lookup_slug：先直查后别名 =====
 
 def test_lookup_slug_direct_hit_unchanged():
     m = _seed_map()
@@ -84,7 +71,6 @@ def test_lookup_slug_direct_hit_unchanged():
 def test_lookup_slug_alias_hit_lands_on_1xxx():
     m = _seed_map()
     ids = _seed_ids()
-    # 旧 slug 直查未命中 → 别名命中收敛后二级（cat_l1=1xxx、cat_l2=父级*100+order）
     for old, new in LEGACY_CATEGORY_ALIASES.items():
         l1, l2 = lookup_slug(m, old)
         assert (l1, l2) == (lookup_slug(m, new)), f"alias '{old}' should resolve like '{new}'"
@@ -100,13 +86,11 @@ def test_lookup_slug_unknown_returns_zero_pair():
 
 
 def test_lookup_slug_direct_hit_wins_over_alias():
-    """管理台自定义同名 slug 时以直查为准（别名只兜底，不抢占）。"""
     m = dict(_seed_map())
     m["general"] = {"id": 9001, "level": 1, "parent_id": 0}
     assert lookup_slug(m, "general") == (9001, 0)
 
 
-# ===== resolve_category_slugs：别名生效 + on_miss 聚合回调 =====
 
 def test_resolve_legacy_single_category_slugs():
     m = _seed_map()
@@ -120,13 +104,11 @@ def test_resolve_legacy_single_category_slugs():
 
 
 def test_resolve_keeps_miss_semantics_zero_pair():
-    """未命中语义不变：返回 (0, 0)，由调用方保留库内旧值（不写 0 覆盖）。"""
     m = _seed_map()
     assert resolve_category_slugs({"category": "no-such-slug"}, m) == (0, 0)
 
 
 def test_resolve_on_miss_suppresses_warning_and_calls_back(caplog):
-    """on_miss 提供时未命中降为 debug + 回调，不再刷 WARNING（Issue #3796 轮聚合入口）。"""
     m = _seed_map()
     seen: list[str] = []
     with caplog.at_level(logging.DEBUG, logger=LOGGER_NAME):
@@ -137,7 +119,6 @@ def test_resolve_on_miss_suppresses_warning_and_calls_back(caplog):
 
 
 def test_resolve_default_path_still_warns_once_per_slug(caplog):
-    """缺省（on_miss=None）保持原 WARNING 行为——skill_sync 等调用方零改动。"""
     m = _seed_map()
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
         resolve_category_slugs({"category": "no-such-slug"}, m)
@@ -157,7 +138,6 @@ def test_resolve_on_miss_reports_l1_l2_and_category_paths(caplog):
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-# ===== canonical_category_slug + 一次性 INFO =====
 
 def test_canonical_slug_maps_legacy_and_passes_unknown_through():
     assert canonical_category_slug("skill-dev") == "it-rd-grape-platform"
@@ -174,14 +154,12 @@ def test_alias_info_logged_once_per_slug_per_process(caplog):
         lookup_slug(_seed_map(), "iac")
     infos = [r for r in caplog.records
              if r.levelno == logging.INFO and "legacy slug" in r.getMessage()]
-    assert len(infos) == 2  # skill-dev 1 条 + iac 1 条（重复调用不重复记）
+    assert len(infos) == 2
     assert all("skill-dev" not in r.getMessage() or "it-rd-grape-platform" in r.getMessage()
                for r in infos)
-    # 别名生效是 INFO，不是 WARNING（防 LogQL 告警计数回升）
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-# ===== validate_category_slugs（启动/CI 校验） =====
 
 def test_validate_returns_only_unknown_slugs_deduped():
     m = _seed_map()
@@ -196,7 +174,6 @@ def test_validate_empty_inputs():
     assert validate_category_slugs(None, _seed_map()) == []
 
 
-# ===== scene_category_slug_values（slug 提取口径） =====
 
 def test_scene_slug_values_extracts_all_fields_and_paths():
     assert scene_category_slug_values(
@@ -206,7 +183,6 @@ def test_scene_slug_values_extracts_all_fields_and_paths():
     assert scene_category_slug_values({"category": "general"}) == ["general"]
 
 
-# ===== 种子映射（CI/启动无 DB 口径） =====
 
 def test_seed_dict_map_matches_seed_ids():
     m = _seed_map()
@@ -217,7 +193,6 @@ def test_seed_dict_map_matches_seed_ids():
     assert m["other-misc"]["parent_id"] == 1010
 
 
-# ===== scenes/*/scene.json 扫描（缺目录降级） =====
 
 def _write_scene(scenes_dir: str, name: str, category: str | None,
                  l1: str = "", l2: str = "") -> None:
@@ -264,10 +239,8 @@ def test_validate_local_scenes_missing_dir_returns_empty(tmp_path):
     assert validate_local_scenes_categories(str(tmp_path / "nope")) == {}
 
 
-# ===== 别名链单一真源（PR #1982 审查 Nit）：校验与解析共用同一解析函数 =====
 
 def test_alias_target_follows_multi_hop_chain(monkeypatch):
-    """多级别名链由同一纯函数解析：校验不会因为「二级别名」误报未知 slug。"""
     from src.kernel.category import alias_target
 
     monkeypatch.setitem(LEGACY_CATEGORY_ALIASES, "ai-legacy", "ai")
@@ -275,25 +248,20 @@ def test_alias_target_follows_multi_hop_chain(monkeypatch):
     assert alias_target("ai") == "it-rd-ai-app"
     assert alias_target("it-rd") == "it-rd"
     assert alias_target("") == ""
-    # lookup 走同一链
     assert lookup_slug(category_seed_dict_map(), "ai-legacy") == (1001, 100102)
 
 
 def test_validate_category_slugs_uses_alias_chain(monkeypatch):
-    """校验与 lookup_slug 同口径：二级别名解析到的 slug 不得被判为未知。"""
     monkeypatch.setitem(LEGACY_CATEGORY_ALIASES, "ai-legacy", "ai")
     assert validate_category_slugs(["ai-legacy", "skill-dev"], category_seed_dict_map()) == []
     assert validate_category_slugs(["ai-legacy", "no-such"], category_seed_dict_map()) == ["no-such"]
 
 
 def test_validate_local_scenes_accepts_explicit_dict_snapshot(tmp_path):
-    """启动/CI 可传入导出的字典快照（DB active 口径），缺省回落种子口径。"""
     scenes = str(tmp_path / "scenes")
     os.makedirs(scenes)
     _write_scene(scenes, "scene-a", "it-rd")
     _write_scene(scenes, "scene-b", "general")
-    # 快照里没有 other-misc（模拟线上 DB 停用该行）→ general 的别名目标未命中
     snapshot = {k: v for k, v in category_seed_dict_map().items() if k != "other-misc"}
     assert validate_local_scenes_categories(scenes, dict_map=snapshot) == {"scene-b": ["general"]}
-    # 缺省仍按种子口径（含 other-misc）→ 通过
     assert validate_local_scenes_categories(scenes) == {}

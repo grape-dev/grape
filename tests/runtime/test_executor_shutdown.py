@@ -1,4 +1,3 @@
-"""terminate_active_agents 测试：服务停机时终止运行中 agent 子进程（grape-main timeout 重启修复 A）。"""
 import os
 import sys
 import subprocess
@@ -13,9 +12,6 @@ from src.domains.runtime.engine.executor import (
 
 
 def _spawn():
-    # start_new_session=True：与生产 executor 一致（agent 子进程独立进程组）。
-    # 否则测试子进程与 pytest 同进程组，terminate_active_agents 的 killpg(SIGTERM)
-    # 会把 pytest 自己一起杀掉 → 全量测试 EXIT=143（2026-08-19 实测）。
     return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                             start_new_session=True)
 
@@ -38,7 +34,6 @@ def _reset_registry():
 
 
 def test_terminate_kills_tracked_proc():
-    """被跟踪的子进程在停机时被终止，且注册表清空"""
     _reset_registry()
     p = _spawn()
     _track_proc(p)
@@ -50,7 +45,6 @@ def test_terminate_kills_tracked_proc():
 
 
 def test_untracked_proc_not_terminated():
-    """untrack 后停机不应终止该进程"""
     _reset_registry()
     p = _spawn()
     _track_proc(p)
@@ -63,5 +57,5 @@ def test_untracked_proc_not_terminated():
 
 def test_terminate_empty_registry_ok():
     _reset_registry()
-    terminate_active_agents(grace_seconds=2)   # 不应抛异常
+    terminate_active_agents(grace_seconds=2)
     assert not _active_procs

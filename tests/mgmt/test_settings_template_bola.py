@@ -1,16 +1,3 @@
-"""fix 2：rta_ 沙箱凭据模板列表 BOLA（settings.py GET /sandbox-templates）。
-
-审查结论（P0）：cloud_worker 分支把 `?provider_id=` 当作普通过滤条件，未与
-`provider_ids_by_credential(凭据)` 求交——任一 rta_ 凭据都能列举同平台其他
-Provider 的模板；同时查询用 `SELECT t.*`，把内部列整行下发。
-
-本文件看护：
-1. 自己的 Provider → 200，且只返回自己的模板；
-2. 别人的 Provider → 403 PROVIDER_NOT_VISIBLE（不泄露模板内容）；
-3. 不存在的 Provider → 404 PROVIDER_NOT_FOUND；
-4. 不带 provider_id → 只返回自己 Provider 的模板（不越界）；
-5. 显式列：响应行不含模板内部列（last_check_error / visibility / missing_since 等）。
-"""
 import hashlib
 import os
 import secrets
@@ -33,7 +20,6 @@ NOW = datetime.now(timezone.utc).isoformat()
 
 
 def _mk_transport_cred(token: str, name: str) -> int:
-    """runtime_credentials 行（rta_ 凭据的 scope 查询按 token_hash 命中）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM runtime_credentials WHERE name=?", (name,))
@@ -57,7 +43,6 @@ def _mk_provider(cred_id: int, platform: str) -> str:
             "(id, platform, endpoint, api_key_enc, extra_config, enabled, max_sandboxes, "
             " runtime_credential_id, updated_by) VALUES (?,?,?,?,?,?,?,?,?)",
             (pid, platform, "http://sandbox.invalid", "", "{}", 1, 10, cred_id, MARK))
-        # 新模型权威绑定：provider_workers primary（BOLA 求交用的就是这张表）。
         c.execute(
             "INSERT INTO grape_t_sandbox_provider_workers "
             "(provider_id, credential_id, role, created_by, created_at) "
@@ -122,7 +107,6 @@ def test_own_provider_is_allowed_and_scoped(sandbox):
 
 
 def test_cross_credential_provider_is_denied(sandbox):
-    """别人的 Provider → 403，且响应里不得出现对方模板。"""
     r = sandbox["client"].get(
         "/api/settings/sandbox-templates", params={"provider_id": sandbox["pid_b"]},
         headers=_h(sandbox["token_a"]))
@@ -142,7 +126,6 @@ def test_unknown_provider_is_404(sandbox):
 
 
 def test_unfiltered_list_does_not_leak_other_credential(sandbox):
-    """不带 provider_id：只返回自己名下 Provider 的模板（旧实现按 platform JOIN 会串）。"""
     r = sandbox["client"].get("/api/settings/sandbox-templates",
                               headers=_h(sandbox["token_a"]))
     assert r.status_code == 200, r.text
@@ -151,7 +134,6 @@ def test_unfiltered_list_does_not_leak_other_credential(sandbox):
 
 
 def test_explicit_columns_no_internal_fields(sandbox):
-    """显式列：不整行下发内部列（SELECT t.* 的回归锚点）。"""
     r = sandbox["client"].get(
         "/api/settings/sandbox-templates", params={"provider_id": sandbox["pid_a"]},
         headers=_h(sandbox["token_a"]))
@@ -161,7 +143,6 @@ def test_explicit_columns_no_internal_fields(sandbox):
     row = rows[0]
     for leaked in ("visibility", "last_check_error", "missing_since", "source_checked_at"):
         assert leaked not in row, f"内部列 {leaked} 不得下发: {row}"
-    # Worker 注册消费的必要字段仍在
     for need in ("id", "template_id", "provider_id", "name", "engines", "preinstalled",
                  "disk_size_mb", "template_uid"):
         assert need in row, f"缺少 Worker 注册所需字段 {need}: {row}"

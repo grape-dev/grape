@@ -1,15 +1,3 @@
-"""Issue #4917：角色标签修改权限能力位（can_edit_tags）权限矩阵与读写同源回归。
-
-矩阵（与 PUT /runtime/runtimes/{id}/tags 写鉴权一致）：
-- 本机直连（credential_id=0）→ 任意登录用户 true
-- 平台管理员 → true
-- 凭据 owner_name 与当前 username 等值（忽略大小写）→ true
-- 凭据所属 org 的成员角色 owner/admin → true
-- 其余（其他登录用户、org member）→ false
-
-读写同源：GET /api/settings/agent-runtimes 列表/详情逐条下发 can_edit_tags，
-写依赖 `_check_runtime_owner_or_admin` 复用同一纯判定，不得出现第二套口径。
-"""
 import hashlib
 import secrets
 from pathlib import Path
@@ -93,13 +81,11 @@ def test_pure_matrix_credential_org_roles(monkeypatch):
     user = {"id": 7, "username": "member-user"}
     assert user_can_edit_runtime_tags(user, 42, owner_name="other", org_id="org-admin") is True
     assert user_can_edit_runtime_tags(user, 42, owner_name="other", org_id="org-member") is False
-    # 预解析的 org_role 优先，不再重复查询
     assert user_can_edit_runtime_tags(
         user, 42, owner_name="other", org_id="org-x", org_role="owner") is True
 
 
 def test_write_dependency_uses_same_pure_judgment(monkeypatch):
-    """写依赖与读能力位必须同源（源码级 + 行为级）。"""
     import inspect
     from src.domains.runtime import public as rt_public
 
@@ -127,7 +113,6 @@ def _client_as(user):
 
 
 def test_list_and_detail_emit_can_edit_tags():
-    """列表/详情逐条下发 can_edit_tags；本机、owner、组织管理员 true，其他人 false。"""
     from src.domains.mgmt.user.org_db import add_org_member, create_org
 
     user = {"id": 4917, "username": "me", "auth_type": "jwt"}
@@ -167,7 +152,6 @@ def test_list_and_detail_emit_can_edit_tags():
     assert d.status_code == 200, d.text
     assert d.json()["can_edit_tags"] is False
 
-# ── 前端置灰/提示回归（源级 + i18n 双包）─────────────────────────────────
 
 FE = Path(__file__).resolve().parent.parent / "src" / "api" / "frontend"
 VUE = FE / "app" / "src" / "views" / "RuntimesView.vue"
@@ -176,7 +160,6 @@ EN_RUNTIMES = FE / "shell" / "locales" / "en" / "runtimes.json"
 
 
 def _fn_body(src, name):
-    """按大括号配对抽取函数体（避免正则被嵌套块截断）。"""
     i = src.index("function " + name + "(")
     start = src.index("{", i)
     depth = 0
@@ -220,21 +203,18 @@ def _css_rule(src, selector):
 
 
 def test_engine_detail_head_stays_visible_on_scroll():
-    """Issue #4917 追加：引擎详情弹窗滚动到底部时，头部关闭按钮必须固定可见。"""
     src = VUE.read_text(encoding="utf-8")
     head = _css_rule(src, ".rtv-ed-head")
     assert "position: sticky" in head, "引擎详情头部需 sticky 固定在弹窗顶部"
     assert "top: 0" in head
     assert "background: var(--c)" in head, "sticky 头需不透明背景，避免正文穿透"
     assert ".rtv-ed-body" in src, "正文需独立滚动容器，头部不随内容滚出"
-    # 关闭按钮仍在头部（不因重构移到滚动内容里）
     head_start = src.index('class="rtv-ed-head"')
     head_end = src.index("</div>", src.index('@click="closeEngineDetail()"', head_start))
     assert head_start < src.index('@click="closeEngineDetail()"') < head_end
 
 
 def test_skill_detail_head_stays_visible_on_scroll():
-    """同类问题一并修复：技能详情弹窗头部同样固定。"""
     src = VUE.read_text(encoding="utf-8")
     head = _css_rule(src, ".rtv-sd-head")
     assert "position: sticky" in head and "top: 0" in head
@@ -253,10 +233,6 @@ def test_i18n_permission_hint_both_packs():
 
 
 def test_list_can_edit_tags_serializes_platform_admin_flag():
-    """已解析身份位（is_platform_admin）经列表/详情正确序列化为 can_edit_tags。
-
-    真实 admin_accounts JWT → 读端点身份解析见下方 end-to-end 用例。
-    """
     admin = {"id": 9917, "username": "ops-admin", "auth_type": "jwt", "is_platform_admin": True}
     other_cid = _mk_cred("someone")
     rid = _mk_runtime("admin-view", cid=other_cid)
@@ -268,7 +244,6 @@ def test_list_can_edit_tags_serializes_platform_admin_flag():
 
 
 def test_admin_jwt_can_edit_tags_end_to_end():
-    """真实 admin_accounts JWT 链路（不 override 身份）：读端点不 401 且下发 true。"""
     import uuid
 
     from src.domains.mgmt.admin.db import get_admin_token_version

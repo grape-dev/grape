@@ -14,48 +14,29 @@ PARTIAL = "partial"
 UNBOUND = "unbound"
 RECOVERED = "recovered"
 
-# 派发前绑定全失效 → 快速失败窗口（Spec：60–120s，默认 120s）。仅对「声明了绑定
-# 但全部解析不到实例」生效；不影响 #5360 的 unclaimed 宽限与 900s 安全网。
 _FAST_FAIL_DEFAULT = 120
 _FAST_FAIL_MIN = 60
 _FAST_FAIL_MAX = 900
 _FAST_FAIL_ENV = "BINDING_FAST_FAIL_SECONDS"
 
-# 连续 N 次 unclaimed 的「留证」阈值（Spec 默认 3）。仅用于告警/WARNING 留痕，
-# 提示人工改绑或扩池；env 名保留兼容。
 _DEGRADE_DEFAULT = 3
 _DEGRADE_ENV = "BINDING_UNCLAIMED_DEGRADE_THRESHOLD"
 
-# 周期巡检告警（Issue #6683）：emit 语义为「状态边沿触发 + 24h 同键静默」，
-# 稳态只输出每轮一行汇总；跨副本经 cleanup._ReplicaLock（MySQL GET_LOCK）单发。
-# 窗口/容量为临时工程占位（非 measured），env 可覆盖；定案证据缺口见
-# docs/issue-5469/pending-values.md。TTL 由静默期派生（见 sweep_alert_ttl），不再 env 化。
 _SWEEP_ALERT_WINDOW_ENV = "BINDING_SWEEP_ALERT_WINDOW"
 _SWEEP_MAX_KEYS_ENV = "BINDING_SWEEP_MAX_KEYS"
 _SWEEP_INTERVAL_ENV = "BINDING_HEALTH_SWEEP_INTERVAL"
 
-# 同键静默期：一次 emit 后 24h 内同键不再重发明细（Issue #6683 验收：
-# 无变化时同一 (repo, scene, agent) 24h 内 emit ≤ 1 条）。
 _SWEEP_SILENCE_SECONDS = 86400
 
-# 抑制状态落 meta 共享存储：持锁副本轮换或进程重启后，新持有者读回同一
-# last_emit/phase，不再按「首见」重发。键编码用不可见分隔符，避免三元组拼接歧义。
 _SHARED_STATE_META_KEY = "binding_health_sweep_state"
 _STATE_KEY_SEP = "\x1f"
 
-# key -> {"phase": "unbound"|"recovered", "first_seen": float,
-#         "last_emit": float, "count": int, "suppressed": int}
-# 生产路径以 meta 为准；这两个进程内 dict 只在 meta 不可用时兜底。
 _sweep_state: dict = {}
-# 容量/TTL 淘汰后的影子记录：重建键仍落在静默期内则继续静默，
-# 不得因淘汰按「首见」重发。影子保留 phase 与 first_seen，
-# 使淘汰期间的恢复边沿与 unbound_duration 仍然可用。
 _sweep_evicted: dict = {}
 _sweep_lock = threading.Lock()
 _sweep_last_at = 0.0
 _sweep_tls = threading.local()
 
-# 绑定健康 unbound/fast_fail 两计数；注册失败降级 None 不阻断判定路径。
 _BINDING_HEALTH_ANCHOR = "_grape_runtime_binding_health_total"
 
 
@@ -69,13 +50,13 @@ def _obs_counter(anchor: str, name: str, doc: str, labels=None):
     _counter = Counter(name, doc, labels or [], registry=_reg)
     try:
         setattr(_reg, anchor, _counter)
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return _counter
 
 
 _binding_health_total = None
-try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+try:
     _binding_health_total = _obs_counter(
         _BINDING_HEALTH_ANCHOR,
         "grape_runtime_binding_health_total",
@@ -83,7 +64,7 @@ try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支�
         "unbound/fast_fail/unbound_new/unbound_reemit/unbound_stable/"
         "unbound_reappear/unbound_recovered/unbound_not_holder",
         ["outcome"])
-except Exception as _e:  # noqa: BLE001
+except Exception as _e:
     _binding_health_total = None
     log.warning(f"binding health counter unavailable: {type(_e).__name__}: {_e}")
 
@@ -92,7 +73,7 @@ def metrics_binding_inc(outcome: str) -> None:
     if _binding_health_total is not None:
         try:
             _binding_health_total.labels(outcome=outcome).inc()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -117,22 +98,15 @@ def fast_fail_seconds() -> int:
 
 
 def unclaimed_evidence_threshold() -> int:
-    """连续 unclaimed 留证阈值（仅用于 WARNING 归因留痕）。"""
     return _int_env(_DEGRADE_ENV, _DEGRADE_DEFAULT, 1, 100)
 
 
-# 同键最短重述间隔下限：配置值与巡检间隔取大者，作为 24h 静默之外的额外下限。
-# 数值定案仍缺测量证据，见 docs/issue-5469/pending-values.md。
 def sweep_alert_window() -> int:
     cfg = _int_env(_SWEEP_ALERT_WINDOW_ENV, 300, 60, 3600)
     interval = _int_env(_SWEEP_INTERVAL_ENV, 600, 30, 86400)
     return max(cfg, interval)
 
 
-# TTL = 淘汰前同键静默驻留时长。它只承担静默状态驻留：静默未满即淘汰会让键
-# 按「首见」重发，超过静默期则无额外抑制收益（活跃/影子条目数已由
-# sweep_max_keys() 另行封顶）。故取值锚定静默期本身，来源为 Issue #6683 验收
-# 口径「同键 24h emit ≤ 1」（docs/issue-6683/spec.md），不再保留无出处的 604800 上界。
 def sweep_alert_ttl() -> int:
     return _silence_seconds()
 
@@ -169,7 +143,7 @@ def scene_binding_state(scene_id: str, agent_type: str, repo_key: str = "",
         from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         binding = get_scene_engine_binding(scene_id, agent_type, repo_key=repo_key,
                                            user_id=user_id) or {}
-    except Exception as e:  # noqa: BLE001 - 读取失败交回调用方走原路径
+    except Exception as e:
         out["error"] = str(e)
         log.warning(f"binding_health: scene binding read failed scene={scene_id} "
                     f"agent={agent_type}: {e}")
@@ -187,7 +161,6 @@ def scene_binding_state(scene_id: str, agent_type: str, repo_key: str = "",
             continue
         if xi > 0:
             ids.append(xi)
-    # uid 优先（读侧权威），存量 id 节点回落 id
     try:
         from src.domains.runtime.engine.engine_select import (
             _engines_by_ids, _engines_by_uids, _norm_repo, load_engine_selection,
@@ -207,7 +180,7 @@ def scene_binding_state(scene_id: str, agent_type: str, repo_key: str = "",
             found_ids = {int(m["runtime_id"]) for m in members if m.get("runtime_id")}
             out["resolved_ids"] = sorted(found_ids)
             out["unresolved_ids"] = [i for i in ids if i not in found_ids]
-    except Exception as e:  # noqa: BLE001 - 解析失败不判死（交回原链路）
+    except Exception as e:
         out["error"] = str(e)
         log.warning(f"binding_health: resolve scene instances failed scene={scene_id} "
                     f"agent={agent_type}: {e}")
@@ -257,7 +230,7 @@ def _decode_state(payload: dict) -> tuple[dict, dict]:
             continue
         if isinstance(val, dict):
             evicted[key] = val
-        else:  # 兼容旧影子形态（仅 last_emit 浮点）
+        else:
             try:
                 evicted[key] = {"phase": UNBOUND, "first_seen": 0.0,
                                 "last_emit": float(val)}
@@ -283,12 +256,10 @@ def _prune_sweep_state(state: dict, evicted: dict, now: float) -> None:
              if now - float(v.get("last_emit") or 0) > ttl]
     for k in stale:
         evicted[k] = _shadow(state.pop(k))
-    # 影子记录只在静默期内有意义；超期即可彻底遗忘。
     expired = [k for k, v in evicted.items()
                if now - float(v.get("last_emit") or 0) > _SWEEP_SILENCE_SECONDS]
     for k in expired:
         evicted.pop(k, None)
-    # 容量超限：淘汰最旧的一半，活性态降级为影子记录（静默期判定不失效）。
     if len(state) > sweep_max_keys():
         overflow = sorted(state.items(),
                           key=lambda kv: float(kv[1].get("last_emit") or 0))
@@ -303,11 +274,6 @@ def _prune_sweep_state(state: dict, evicted: dict, now: float) -> None:
 
 @contextlib.contextmanager
 def _replica_guard():
-    """跨副本命名锁：同一线程嵌套调用复用外层持有，未持锁时调用方应跳过 emit。
-
-    SWEEPER_LOCK_MODE=own 且 runtime 有独立 DSN 时才真正互斥；legacy 下
-    `_ReplicaLock.acquire()` 恒 True，跨副本单发退化为「每副本各发」。
-    """
     if getattr(_sweep_tls, "depth", 0):
         _sweep_tls.depth += 1
         try:
@@ -319,7 +285,7 @@ def _replica_guard():
     _lock = _cleanup.replica_lock("grape:sweeper:binding-health")
     try:
         held = bool(_lock.acquire())
-    except Exception as _le:  # noqa: BLE001 - 锁不可用按既有 fail-open
+    except Exception as _le:
         log.debug(f"binding_health replica lock unavailable: {_le}")
         held = True
     _sweep_tls.depth = 1 if held else 0
@@ -329,7 +295,7 @@ def _replica_guard():
         _sweep_tls.depth = 0
         try:
             _lock.release()
-        except Exception as _re:  # noqa: BLE001
+        except Exception as _re:
             log.debug(f"binding_health replica lock release failed: {_re}")
 
 
@@ -339,14 +305,13 @@ def _load_state() -> tuple[dict, dict]:
         raw = _rt.get_meta_value_any(_SHARED_STATE_META_KEY)
         payload = json.loads(raw) if raw else {}
         return _decode_state(payload)
-    except Exception as e:  # noqa: BLE001 - 共享存储不可用回落进程内快照
+    except Exception as e:
         log.debug(f"binding_health shared state load failed: {e}")
         with _sweep_lock:
             return dict(_sweep_state), dict(_sweep_evicted)
 
 
 def _mutate_state(mutator):
-    """在共享状态上执行 mutator(state, evicted)，原子落库；返回 mutator 结果。"""
     out: dict = {}
 
     def _apply(state: dict, evicted: dict):
@@ -361,7 +326,7 @@ def _mutate_state(mutator):
         from src.domains.runtime import public as _rt
         _rt.mutate_meta_json_any(_SHARED_STATE_META_KEY, _run)
         return out.get("result")
-    except Exception as e:  # noqa: BLE001 - 共享存储不可用回落进程内状态
+    except Exception as e:
         log.debug(f"binding_health shared state mutate failed: {e}")
         with _sweep_lock:
             state, evicted = dict(_sweep_state), dict(_sweep_evicted)
@@ -412,8 +377,6 @@ def _apply_unbound(state: dict, evicted: dict, key: tuple, now: float,
         kind = "suppressed"
         st["suppressed"] = int(st.get("suppressed") or 0) + 1
         suppressed = int(st["suppressed"])
-        # 继承先前的 emit 时间：否则下一轮 _prune_sweep_state 会把刚重建的状态判 stale，
-        # 影子被清零后回落「首见」重发（Issue #6683 淘汰路径 24h 静默失效）。
         st["last_emit"] = prior_emit or now
         metrics_binding_inc("unbound_stable")
     return {"emitted": emitted, "suppressed": suppressed, "total_count": total,
@@ -422,14 +385,10 @@ def _apply_unbound(state: dict, evicted: dict, key: tuple, now: float,
 
 def alert_binding_unbound(repo_key: str, scene_id: str, agent_type: str,
                           state: dict) -> dict:
-    """边沿触发：首见 / 恢复后再现 / 静默期满才 emit 明细，其余仅累计 suppressed。"""
     now = time.time()
     key = (repo_key or "", scene_id or "", agent_type or "")
     with _replica_guard() as held:
         if not held:
-            # 其它副本持有巡检锁：由该副本的巡检轮负责本轮 emit，避免跨副本重复。
-            # 快速失败调用点不消费返回值，非持锁分支必须自行留痕并计数，
-            # 否则该键不在巡检 rows 时告警静默消失（Issue #6683 QA CS3-01）。
             metrics_binding_inc("unbound_not_holder")
             log.warning(
                 f"[binding_health] unbound alert deferred to lock holder (Issue #6683): "
@@ -455,7 +414,6 @@ def alert_binding_unbound(repo_key: str, scene_id: str, agent_type: str,
 
 
 def alert_binding_recovered(repo_key: str, scene_id: str, agent_type: str) -> dict:
-    """unbound → bound 边沿：输出一行 `-` diff，之后同键再现按恢复后再现 emit。"""
     now = time.time()
     key = (repo_key or "", scene_id or "", agent_type or "")
 
@@ -463,7 +421,6 @@ def alert_binding_recovered(repo_key: str, scene_id: str, agent_type: str) -> di
         _prune_sweep_state(state, evicted, now)
         st = state.get(key)
         if st is None and key in evicted:
-            # 淘汰期间发生的恢复也要补出 `-` 行：影子保留 phase/first_seen。
             shadow = evicted.pop(key)
             st = {"phase": UNBOUND,
                   "first_seen": float(shadow.get("first_seen") or 0) or now,
@@ -500,18 +457,15 @@ def sweep_scene_binding_health(force: bool = False) -> dict:
     _sweep_last_at = now
     stats = {"skipped": False, "scenes": 0, "unbound": 0, "new": 0, "recovered": 0,
              "stable": 0, "alerts": 0, "suppressed": 0, "held": True, "error": ""}
-    # 跨副本单发（Issue #6683）：仅持锁副本产出明细与汇总行；未持锁副本静默且
-    # 不递增计数。锁基础设施异常按 _ReplicaLock 既有语义 fail-open 放行。
     with _replica_guard() as held:
         stats["held"] = bool(held)
         if not held:
             stats["skipped"] = True
             return stats
-        # 先抢锁再读库：未持锁副本不再每轮做一次 DB 读（Issue #6683 F7）。
         try:
             from src.domains.mgmt import public as _mgmt_public
             rows = _mgmt_public.list_active_scene_bindings()
-        except Exception as e:  # noqa: BLE001 - 巡检失败不阻断 reap 主链路
+        except Exception as e:
             stats["error"] = str(e)
             log.warning(f"binding_health sweep: load scenes failed: {e}")
             return stats
@@ -547,7 +501,6 @@ def _sweep_round(rows, stats: dict) -> dict:
             ids = n.get("engine_runtime_ids") or []
             if not uids and not ids:
                 continue
-            # 键序与 alert_binding_unbound 一致（repo, scene, agent），恢复边沿按同一键比对
             key = (repo_key or "", scene_id or "", str(tag))
             if key in seen:
                 continue
@@ -568,9 +521,6 @@ def _sweep_round(rows, stats: dict) -> dict:
                 else:
                     stats["stable"] += 1
                     stats["suppressed"] += 1
-    # 恢复边沿：上一轮 unbound、本轮不再 unbound（绑定恢复或键消失）的键输出 `-` diff。
-    # 关键：判据是「本轮是否仍 unbound」而非「键是否还在 rows」——节点恢复绑定后
-    # 仍留在 rows，用 seen 判会永远漏掉最常见的恢复形态。
     prev_state, prev_evicted = _load_state()
     gone = [k for k, v in prev_state.items()
             if str(v.get("phase")) == UNBOUND and k not in unbound_now

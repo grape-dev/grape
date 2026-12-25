@@ -1,9 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6020：源 Issue 关闭后需求卡片自动收口。
-
-覆盖：开关默认关闭/仓库级优先场景级、资格判定（在跑节点/代码产物/状态）、
-收口动作与留痕、事件唯一键幂等、事件接入点守卫顺序。
-"""
 import contextlib
 import inspect
 import os
@@ -83,7 +77,6 @@ def test_enabled_eligible_cancels_and_traces(monkeypatch):
     out = ac.handle_issue_closed_event("gitcode:o/r", 7, {"payload": {"object_attributes": {"updated_at": "t1"}}})
     assert out["applied"] is True and out["skip_existing_close"] is True
     assert cancelled["rk"] == "gitcode:o/r" and cancelled["num"] == 7
-    # 幂等：同一事件键重复到达 → 短路，不再收口
     out2 = ac.handle_issue_closed_event("gitcode:o/r", 7, {"payload": {"object_attributes": {"updated_at": "t1"}}})
     assert out2["applied"] is False and out2["skip_existing_close"] is True
     assert out2["reason"] == "duplicate"
@@ -170,7 +163,6 @@ def test_event_key_varies_with_close_time():
 
 
 def test_pipeline_autoclose_entry_is_single_reachable_hook():
-    """真实入口必须唯一，且在「无路由早退」之前，且不受历史事件重放误触发。"""
     from src.domains.runtime.pipeline import event_pipeline
     src = inspect.getsource(event_pipeline)
     call_marker = "_ac = _maybe_autoclose_issue_closed("
@@ -178,12 +170,10 @@ def test_pipeline_autoclose_entry_is_single_reachable_hook():
     hook_at = src.index(call_marker)
     early_return_at = src.index("if not agent_type:\n        _reason")
     assert hook_at < early_return_at, "自动收口入口必须在无路由早退之前"
-    # replay=True 是历史事件重放，不得取消当前活跃卡片。
     assert "if event_type == ISSUE_CLOSED and not replay:" in src
 
 
 def _run_issue_closed(monkeypatch, store, eligible=True):
-    """走真实 run_pipeline：GitCode Issue Hook close 归一为 issue_closed。"""
     import json
     import src.domains.runtime.pipeline.event_pipeline as ep
 
@@ -224,7 +214,6 @@ def test_run_pipeline_active_node_does_not_cancel(monkeypatch):
     assert cancelled == []
 
 def test_meta_set_verifies_persistence(monkeypatch):
-    """底层 set_meta_value 吞异常时，写入方必须回读自检并显式失败（#487 口径）。"""
     from src.domains.runtime import meta_switch
     monkeypatch.setattr(meta_switch, "set_meta_value_any", lambda k, v: None)
     monkeypatch.setattr(meta_switch, "_read", lambda k: "")
@@ -232,13 +221,11 @@ def test_meta_set_verifies_persistence(monkeypatch):
 
     with pytest.raises(RuntimeError, match="not persisted"):
         meta_switch.set_repo(ac._SWITCH_PREFIX, "gitcode:o/r", True)
-    # 域内入口必须把同一次失败透出去，不能吞掉后回「保存成功」
     with pytest.raises(RuntimeError, match="not persisted"):
         ac.set_repo_switch("gitcode:o/r", True)
 
 
 def test_eligibility_only_active_or_processing(monkeypatch):
-    """只有处理中僵尸卡片可自动取消；待审核/失败/暂停态不越权收口。"""
     monkeypatch.setattr(ac, "has_active_pipeline_nodes", lambda *a: False)
     monkeypatch.setattr(ac, "has_code_artifacts", lambda *a: False)
     for st in ("pending_review", "failed", "awaiting_input", "completed", "cancelled"):
@@ -276,7 +263,6 @@ def _patch_vcs(monkeypatch, client):
 
 
 def _patch_push_ledger(monkeypatch, rows):
-    """真实 SQLite 台账：只放 push 事件，验证 ``_has_local_artifact`` 的 SQL 与边界。"""
     import sqlite3
     conn = sqlite3.connect(":memory:")
     conn.execute(
@@ -292,7 +278,6 @@ def _patch_push_ledger(monkeypatch, rows):
 
 
 def test_has_local_artifact_fix_branch_push(monkeypatch):
-    """CONTRIBUTING 允许任意前缀；fix/issue-{N}-<desc> 必须识别为代码产物。"""
     _patch_push_ledger(monkeypatch, [(
         "gitcode:o/r", "", "push",
         '{"ref": "refs/heads/fix/issue-42-resolve", "commits": []}', "")])
@@ -300,7 +285,6 @@ def test_has_local_artifact_fix_branch_push(monkeypatch):
 
 
 def test_has_local_artifact_prefix_number_does_not_match(monkeypatch):
-    """issue 6 不得被 issue-6020 / issue-61 的 push 台账误判为已有产物。"""
     _patch_push_ledger(monkeypatch, [
         ("gitcode:o/r", "", "push", '{"ref": "refs/heads/feat/issue-6020-x"}', ""),
         ("gitcode:o/r", "", "push", '{"ref": "refs/heads/feat/issue-61-fix"}', ""),
@@ -311,21 +295,18 @@ def test_has_local_artifact_prefix_number_does_not_match(monkeypatch):
 
 
 def test_has_local_artifact_quoted_ref_boundary(monkeypatch):
-    """payload 中 ref 以引号结束（issue-{N}"）也必须命中，不能被数字边界误杀。"""
     _patch_push_ledger(monkeypatch, [(
         "gitcode:o/r", "", "push", '{"ref": "refs/heads/feat/issue-42"}', "")])
     assert ac._has_local_artifact("gitcode:o/r", 42) is True
 
 
 def test_has_code_artifacts_fix_branch_with_suffix(monkeypatch):
-    """分支探针不硬编码 feat/；fix/issue-{N}-<desc> 也要识别。"""
     _patch_vcs(monkeypatch, _FakeVcsClient(
         branches=[{"name": "fix/issue-42-crash"}]))
     assert ac.has_code_artifacts("gitcode:o/r", 42) is True
 
 
 def test_has_code_artifacts_branch_with_suffix(monkeypatch):
-    """CONTRIBUTING §2.2 分支 feat/issue-{N}-<desc> 必须被识别为代码产物。"""
     _patch_vcs(monkeypatch, _FakeVcsClient(
         branches=[{"name": "feat/issue-42-auto-close"}]))
     assert ac.has_code_artifacts("gitcode:o/r", 42) is True
@@ -338,7 +319,6 @@ def test_has_code_artifacts_exact_branch(monkeypatch):
 
 
 def test_has_code_artifacts_pr_by_source_branch(monkeypatch):
-    """分支已删（merge 后常态）但 PR head.ref 仍带 issue 前缀 → 有产物。"""
     _patch_vcs(monkeypatch, _FakeVcsClient(
         branches=[],
         prs=[{"number": 1, "head": {"ref": "feat/issue-42-some-fix"}}]))
@@ -346,7 +326,6 @@ def test_has_code_artifacts_pr_by_source_branch(monkeypatch):
 
 
 def test_has_code_artifacts_gitlab_merge_request(monkeypatch):
-    """GitLab 方言查 merge_requests，按 source_branch 前缀关联 Issue。"""
     _patch_vcs(monkeypatch, _FakeVcsClient(
         branches=[],
         prs=[{"iid": 7, "source_branch": "feat/issue-42-gitlab"}]))
@@ -366,7 +345,6 @@ def test_has_code_artifacts_no_artifact(monkeypatch):
 
 
 def test_has_code_artifacts_prefix_boundary_not_confused(monkeypatch):
-    """issue 1 不得误命中 issue 10 的产物。"""
     _patch_vcs(monkeypatch, _FakeVcsClient(
         branches=[{"name": "feat/issue-10-fix"}],
         prs=[{"head": {"ref": "feat/issue-10-fix"}}]))
@@ -374,7 +352,6 @@ def test_has_code_artifacts_prefix_boundary_not_confused(monkeypatch):
 
 
 def test_has_code_artifacts_truncated_and_miss_is_inconclusive(monkeypatch):
-    """分支列表被截断且未命中 → 无法判定，按「有产物」保守跳过。"""
     _patch_vcs(monkeypatch, _FakeVcsClient(
         branches=[{"name": "feat/issue-99-x"}], branches_truncated=True, prs=[]))
     assert ac.has_code_artifacts("gitcode:o/r", 42) is True
@@ -386,8 +363,6 @@ def test_has_code_artifacts_pr_query_error_is_inconclusive(monkeypatch):
 
 
 def test_autoclose_put_success_writes_audit(monkeypatch):
-    """R2 CS-03（QA C3 回归）：PUT 开关保存成功后必须落
-    repos_issue_closed_autoclose_set 审计（成功才记，失败不记）。"""
     import src.api.deps as deps
     import src.domains.mgmt.routes.repos as repos
     from src.domains.runtime import meta_switch
@@ -401,7 +376,6 @@ def test_autoclose_put_success_writes_audit(monkeypatch):
         lambda prefix, repo: store.get((prefix, repo)))
     monkeypatch.setattr(repos, "_resolve_scene_recommend_repo_key",
                         lambda owner, repo, provider="": f"gitcode:{owner}/{repo}")
-    # A9：仓库级写端点先过仓库访问鉴权，测试用户须是托管仓成员。
     monkeypatch.setattr(deps.user_db, "get_managed_repos",
                         lambda uid: [{"repo_key": "gitcode:owner/repo"}])
 

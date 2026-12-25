@@ -1,36 +1,4 @@
 #!/usr/bin/env python3
-"""把 `src/api/db_setup.py` 里的**迁移 SQL** 按表的归属域搬到 `src/domains/<域>/migrations_ddl.py`。
-
-为什么：`db_setup.py` 是 schema 引导器（api 层），却同时放着 mgmt/runtime/insight 三域的
-迁移 SQL。静态扫描（scripts/foreign_table_refs.py）按文件路径判消费域，于是这一个文件
-一人贡献 346 处「跨域引用」，把三库独立化的真实依赖水位淹掉了。SQL 属表的归属域
-（方案 D9「每域自己的 schema」），下沉到 owner 域模块后：扫描归属 = owner 域本身，
-跨域引用归零；db_setup 只留编排与真正跨域的那几条语句。
-
-本脚本与 `scripts/split_schema_ddl.py` 同族：那支搬 `CREATE TABLE` 常量（模块级 DDL），
-这支搬**迁移 SQL**（ALTER/UPDATE/INSERT/SELECT 等，含执行列表里的条目）。
-
-做法（AST + 精确文本替换，非正则猜测）：
-  1. 遍历 db_setup 全部字符串字面量（跳过 docstring），用与 foreign_table_refs.py 同口径的
-     正则取表名，映射到归属域；
-  2. **只搬「命中的表全属同一域」的字面量**。一条语句同时牵涉多域 → 留在 db_setup
-     （这是真正需要接口化的部分，脚本会打印清单）；
-  3. `_migrate_tables()` 里的 `migrations = [...]` 执行列表：把**连续的同一域条目**合成
-     一个 tuple 常量（`*runtime_mig.ALTERS_SESSION_EVENT_COLUMNS` 原位展开），行间注释
-     一并搬走；列表里跨域/未知归属的条目原样留在原位，**执行顺序完全不变**；
-  4. 目标模块按「来源函数」分节，常量名由 SQL 动词 + 主表推导（`UPDATE_AGENT_RUNTIMES`）；
-     重名时加 `__<来源函数>` 后缀，避免 `UPDATE_X_2` 之类无语义编号；
-  5. 行为零变化：db_setup 仍执行同一批字符串、同一顺序，只是字符串从 owner 域模块 import。
-
-用法：
-  python3 scripts/split_migration_sql.py --dry-run   # 只打印计划（默认）
-  python3 scripts/split_migration_sql.py --apply     # 落地改写
-校验（搬完必做）：
-  1. `python3 scripts/foreign_table_refs.py --owner-json configs/table_ownership.json --check`
-     （必须是 --owner-json：--owner 是 TSV 解析器，喂 JSON 归属恒空 → 假绿灯）
-  2. 空库 init_database() 重建后逐表比对列名与搬前快照一致
-  3. `pytest tests/arch tests/contracts tests/scripts -q`
-"""
 from __future__ import annotations
 
 import argparse
@@ -47,17 +15,14 @@ OWNER_JSON = REPO / "configs/table_ownership.json"
 SCHEMA_DOMAIN = {"grape_mgmt_db": "mgmt", "grape_runtime_db": "runtime",
                  "grape_insight_db": "insight"}
 DOMAINS = ("mgmt", "runtime", "insight")
-# db_setup 里的模块别名（短、可读，且让调用点一眼看出归属域）
 ALIAS = {"mgmt": "mgmt_mig", "runtime": "runtime_mig", "insight": "insight_mig"}
 IMPORT_ANCHOR = "from src.kernel.session_manager import db, db_lock"
 
-# 与 scripts/foreign_table_refs.py 完全同口径：FROM/JOIN/INTO/UPDATE/DELETE FROM/TABLE <t>
 REF_RE = re.compile(
     r"\b(?:FROM|JOIN|INTO|UPDATE|DELETE\s+FROM|TABLE)\s+"
     r"(?:`?[A-Za-z_][\w$]*`?\s*\.\s*)?`?([A-Za-z_][\w$]*)`?",
     re.I,
 )
-# 主语动词 → 常量名前缀（长动词在前，避免 CREATE 抢先命中 CREATE INDEX）
 VERBS = (
     ("CREATE UNIQUE INDEX", "CREATE_INDEX"),
     ("CREATE INDEX", "CREATE_INDEX"),
@@ -72,7 +37,6 @@ VERBS = (
     ("SELECT", "SELECT"),
     ("PRAGMA", "PRAGMA"),
 )
-# 主表取词用的正则（与 VERBS 对齐）
 SUBJECT_RE = re.compile(
     r"^(?:ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)|DROP\s+TABLE|"
     r"INSERT\s+(?:OR\s+\w+\s+)?INTO|DELETE\s+FROM|UPDATE|SELECT|PRAGMA\s+\w+\()\s*"
@@ -80,14 +44,12 @@ SUBJECT_RE = re.compile(
     re.I,
 )
 
-# `_migrate_tables()` 执行列表里连续同域段落的名字（按出现顺序，人工命名以便阅读）。
-# 段落范围由脚本按 AST 实况推导，这里只给名字——对不上就报错，绝不静默错配。
 ALTER_RUN_NAMES = [
-    ("runtime", "ALTERS_SESSION_EVENT_COLUMNS"),      # devops/chat session、events、agent_type
-    ("runtime", "ALTERS_ENGINE_CREDENTIAL_COLUMNS"),  # runtime_credentials / agent_runtimes 指标
-    ("mgmt", "ALTERS_USER_AND_KNOWLEDGE_COLUMNS"),    # user_accounts / agent_shared_knowledge
-    ("runtime", "ALTERS_SKILL_ENGINE_COLUMNS"),       # agent_tasks / agent_runtimes / skill
-    ("mgmt", "ALTERS_SCENE_COLUMNS"),                 # pipeline_scene / scene_skill_ref / scene_market
+    ("runtime", "ALTERS_SESSION_EVENT_COLUMNS"),
+    ("runtime", "ALTERS_ENGINE_CREDENTIAL_COLUMNS"),
+    ("mgmt", "ALTERS_USER_AND_KNOWLEDGE_COLUMNS"),
+    ("runtime", "ALTERS_SKILL_ENGINE_COLUMNS"),
+    ("mgmt", "ALTERS_SCENE_COLUMNS"),
     ("runtime", "ALTERS_SCENE_CATEGORY_EVENT_SKIPPED"),
     ("mgmt", "ALTERS_USER_FEEDBACK_COLUMNS"),
 ]
@@ -107,11 +69,6 @@ MODULE_DOC = '''"""迁移 SQL：{domain} 域归属表的 DDL/DML（由 db_setup 
 
 
 def load_owner() -> dict[str, str]:
-    """table → 归属域（唯一权威 configs/table_ownership.json）。
-
-    原实现按 TSV 逐行 partition("\t") 解析，而清单已改为 JSON —— JSON 无制表符，
-    owner 恒为空，工具于是报「合计下沉 0 处」。改为直接读 JSON，同 load_owner_json 口径。
-    """
     data = json.loads(OWNER_JSON.read_text(encoding="utf-8"))
     per_domain = set(((data.get("_per_domain_tables") or {}).get("tables") or []))
     return {k: v for k, v in (data.get("tables") or {}).items()
@@ -119,21 +76,17 @@ def load_owner() -> dict[str, str]:
 
 
 def domains_of(text: str, owner: dict[str, str]) -> tuple[set[str], list[str]]:
-    """返回 (命中表的归属域集合, 命中表名列表)。"""
     tables = [t for t in REF_RE.findall(text) if t in owner]
     return {owner[t] for t in tables}, tables
 
 
 def const_name(text: str, tables: list[str]) -> str:
-    """由 SQL 动词 + 首个被引用表推导常量名：UPDATE_AGENT_RUNTIMES / SELECT_META ..."""
     head = text.lstrip()
     prefix = "SQL"
     for verb, candidate in VERBS:
         if head.upper().startswith(verb):
             prefix = candidate
             break
-    # 主表 = 语句里第一个出现的表（FROM/JOIN/INTO/UPDATE/TABLE <t>），比 "SELECT id" 可靠；
-    # 没有命中表时退回动词后的第一个标识符。
     if tables:
         table = tables[0]
     else:
@@ -143,7 +96,6 @@ def const_name(text: str, tables: list[str]) -> str:
 
 
 class Rewriter:
-    """按 AST 位置做精确文本替换（col_offset 是 UTF-8 字节，需换算成字符）。"""
 
     def __init__(self, src: str):
         self.src = src
@@ -186,13 +138,8 @@ def _dedup(items) -> list[str]:
 
 
 def _lead_comment_lines(src: str, first_lineno: int, stop_lineno: int) -> tuple[int, int, str]:
-    """取紧贴某元素上方的连续注释行（遇到空行/代码即停，绝不跨过前一个元素）。
-
-    这些注释原本在描述该段第一条 SQL；段落被折叠成 `*tuple` 后它们会变成"描述整个 tuple"
-    的误导性注释，所以随段落一起搬进域模块。
-    """
     lines = src.splitlines(keepends=True)
-    start = first_lineno - 1          # 0-based，指向元素所在行
+    start = first_lineno - 1
     while start - 1 >= max(stop_lineno, 0) and lines[start - 1].strip().startswith("#"):
         start -= 1
     if start == first_lineno - 1:
@@ -228,10 +175,6 @@ def collect(owner: dict[str, str]) -> dict:
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             tops.append((n.lineno, n.end_lineno, n.name))
 
-    # PEP 701（3.12）起 f-string 内部的字面量片段也是独立 Constant 节点，
-    # 其源码片段**不含引号**（是 f-string 原文的一部分），绝不可当独立常量搬走——
-    # 否则会搬出 `NAME = DELETE FROM ...` 这种残句。整条 f-string 属于「运行期拼表名」，
-    # 一并留在 db_setup 里走接口化。
     fstring_parts: set[int] = set()
     for n in ast.walk(tree):
         if isinstance(n, ast.JoinedStr):
@@ -244,10 +187,9 @@ def collect(owner: dict[str, str]) -> dict:
                 return name
         return "<module>"
 
-    # 1) `_migrate_tables()` 里 migrations = [...] 的连续同域段落
     run_spans: list[tuple[ast.Constant, ast.Constant, str, list]] = []
     skip_nodes: set[int] = set()
-    lead_of: dict[int, tuple[int, int, str]] = {}   # id(first elt) -> (起行, 止行, 注释原文)
+    lead_of: dict[int, tuple[int, int, str]] = {}
     tables_of: dict[int, list[str]] = {}
     for n in tree.body:
         if not isinstance(n, ast.FunctionDef) or n.name != "_migrate_tables":
@@ -289,7 +231,6 @@ def collect(owner: dict[str, str]) -> dict:
                 tables_of[id(run[0][0])] = _dedup(
                     t for e in elts for t in domains_of(e.value, owner)[1])
 
-    # 2) 其余单域字面量
     singles: list[tuple[ast.Constant, str]] = []
     for n in ast.walk(tree):
         if not isinstance(n, ast.Constant) or not isinstance(n.value, str):
@@ -300,7 +241,6 @@ def collect(owner: dict[str, str]) -> dict:
         if len(doms) == 1:
             singles.append((n, next(iter(doms))))
 
-    # 3) 未搬的（多域 / 含外域表）SQL 清单，供回报
     leftover: list[tuple[int, str, list[str], list[str]]] = []
     seen: set[int] = set()
     for n in ast.walk(tree):
@@ -327,7 +267,6 @@ def plan(owner: dict[str, str]) -> dict:
 
     def alloc(domain: str, base: str, section: str) -> str:
         if base in used[domain]:
-            # 重名 → 用来源函数做语义后缀（比 UPDATE_X_2 好读），过长则截断
             slug = re.sub(r"[^A-Za-z0-9]+", "_", section).upper().strip("_")[:28].rstrip("_")
             base = f"{base}__{slug}"
         name, n = base, 2
@@ -337,7 +276,6 @@ def plan(owner: dict[str, str]) -> dict:
         used[domain].add(name)
         return name
 
-    # 段落名直接用配置表里的名字（名字本身唯一，与段落出现顺序一一对应）
     info["run_names"] = {}
     names_by_domain = defaultdict(list)
     for domain, nm in ALTER_RUN_NAMES:
@@ -362,7 +300,7 @@ def plan(owner: dict[str, str]) -> dict:
 
 def render_module(domain: str, info: dict) -> str:
     src, rw = info["src"], info["rw"]
-    items: list[tuple[int, str, str]] = []   # (行号, 节名, 常量源码)
+    items: list[tuple[int, str, str]] = []
 
     for first, last, dom, _ in info["run_spans"]:
         if dom != domain:
@@ -413,7 +351,6 @@ def apply(owner: dict[str, str], info: dict) -> None:
         rw.add(start, end, f"*{ALIAS[domain]}.{name},{hint}")
         lead_start, lead_end, _ = info["lead_of"].get(id(first), (0, 0, ""))
         if lead_start:
-            # 注释随段落进域模块（否则会变成"描述整段"的误导注释）
             rw.add(line_start[lead_start], line_start[lead_end], "")
 
     for node, domain in info["singles"]:

@@ -1,12 +1,3 @@
-"""Issue #3202 技能卡片展示优化：后端数据链路测试。
-
-覆盖：
-- 标签写侧规则：技能侧 ≤5 个、每个 ≤12 字符、禁与系统标签（agent 类型名/分类名）重名；
-- 上传/更新摘要必填（空 400），≤50 字清洗；
-- PATCH /api/skills/{id} 免传包更新 tags/summary/description/agent_type，
-  official 403 / 非属主 403 / 非仓库成员 403，刷新 updated_at、版本号不变；
-- 列表 API 透出 summary（详情已有）。
-"""
 import asyncio
 import io
 import os
@@ -77,8 +68,6 @@ def sdb(monkeypatch):
             conn.commit()
 
     db_obj = _DB()
-    # RLock（对齐生产 session_manager.db_lock）：log_audit 持锁内会再进
-    # _next_seq/_get_last_hash 重取同一把锁，非重入 Lock 会自死锁。
     lock = threading.RLock()
     import src.kernel.session_manager as sm
     import src.domains.mgmt.user.db as user_db
@@ -123,7 +112,6 @@ def _patch(sid, body, user_id="7"):
                                          user={"id": user_id, "auth_type": "jwt"})
 
 
-# ===== 标签写侧规则 =====
 
 def test_validate_skill_tags_allows_five_and_rejects_six():
     kept = skills_route._validate_skill_tags("a,b,c,d,e")
@@ -153,7 +141,6 @@ def test_validate_skill_tags_dedupes_case_insensitive():
     assert [t["name"] for t in kept] == ["AI", "测试"]
 
 
-# ===== 上传/更新摘要必填 =====
 
 def _upload(zip_bytes, summary=""):
     from fastapi import UploadFile
@@ -184,7 +171,6 @@ def test_update_requires_summary(sdb):
     assert "摘要" in ei.value.detail["message"]
 
 
-# ===== PATCH 免传包元信息 =====
 
 def test_patch_updates_fields_refreshes_updated_at_keeps_version(sdb):
     sid = _seed(sdb, tags="旧标签")
@@ -214,7 +200,6 @@ def test_patch_updates_fields_refreshes_updated_at_keeps_version(sdb):
 
 
 def test_patch_summary_truncates_to_120(sdb):
-    # polish round 把 _SUMMARY_MAX 从 50 提到 120（卡片摘要双行），截断上限同步。
     sid = _seed(sdb)
     r = _patch(sid, {"summary": "摘" * 200})
     assert len(r["summary"]) <= 120

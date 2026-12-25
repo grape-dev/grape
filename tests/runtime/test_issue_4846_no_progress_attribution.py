@@ -1,17 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4846 回归：no-progress 重派归零 runtime_id 后，sweeper 收口失败任务
-不得从凭据/设备两聚合视图中消失。
-
-覆盖（对齐 Spec）：
-1. 写口：`_requeue_no_progress` 归零 runtime_id 前把原值保留到 errors 诊断槽
-   （last_runtime_id 键）；原值为 0（重派后未被认领）时沿用前一轮旧值，多轮不丢。
-2. 收口：`_finalize_no_progress` 收口 failed 后回填 last_runtime_id 到任务行，
-   且 `record_task_failed` 上报的 runtime_id 非 0。
-3. 端到端：重派 → 不再被认领 → sweeper 收口 failed，任务行 runtime_id 回填。
-4. 读口：`/runtimes/{rid}/tasks` 与 `/credentials/{cid}/tasks` 对 runtime_id=0
-   终态任务按事件侧引擎归属（events.runtime 实例名）兜底计入，
-   `--status failed` 计数与事件口径一致；非终态/其它引擎不误入。
-"""
 import json
 import os
 import sys
@@ -157,7 +143,6 @@ def _set_event_runtime(seq, runtime_name):
         db.commit()
 
 
-# ── 写口：重派保留 last_runtime_id ────────────────────────────
 
 class TestRequeuePreservesLastRuntimeId:
     def test_requeue_writes_last_runtime_id(self, monkeypatch):
@@ -181,7 +166,6 @@ class TestRequeuePreservesLastRuntimeId:
         assert entry["last_runtime_id"] == RT, "归零前原值应保留进 errors 诊断槽"
 
     def test_requeue_keeps_prior_last_runtime_id_when_unclaimed(self, monkeypatch):
-        """第二轮重派时任务未被认领（runtime_id=0）→ 沿用前一轮保留值，不丢归属。"""
         monkeypatch.setenv("RUNTIME_NO_PROGRESS_TIMEOUT", "60")
         tid, seq = "t_i4846_rq2", SEQ_BASE + 2
         _seed_runtime()
@@ -192,7 +176,6 @@ class TestRequeuePreservesLastRuntimeId:
             tid, _task_row(tid)[1],
             {"error_code": "NO_PROGRESS_REQUEUE", "task_id": tid,
              "reason": "repeated_step", "silent_sec": 900, "threshold": 60})
-        # 重派后未被认领：置回 running 但 runtime_id 仍为 0（ghost 形态）
         with db_lock:
             db.cursor().execute(
                 "UPDATE agent_tasks SET status='running', started_at=? WHERE id=?",
@@ -207,7 +190,6 @@ class TestRequeuePreservesLastRuntimeId:
         assert entry["last_runtime_id"] == RT, "未认领轮次不得清掉 last_runtime_id"
 
 
-# ── 收口：回填 + 失败指标归因 ─────────────────────────────────
 
 class TestFinalizeBackfillsLastRuntimeId:
     def test_finalize_backfills_and_reports_nonzero_runtime(self, monkeypatch):
@@ -224,12 +206,10 @@ class TestFinalizeBackfillsLastRuntimeId:
         _seed_task(tid, seq)
         _seed_messages(tid)
 
-        # 第一轮：重派归零 runtime_id（保留 last_runtime_id）
         assert scheduler._requeue_no_progress(
             tid, _task_row(tid)[1],
             {"error_code": "NO_PROGRESS_REQUEUE", "task_id": tid,
              "reason": "repeated_step", "silent_sec": 900, "threshold": 60})
-        # 重派后未被认领 → ghost-running（started_at=NULL），sweeper 收口
         with db_lock:
             db.cursor().execute(
                 "UPDATE agent_tasks SET status='running', started_at=NULL, "
@@ -249,7 +229,6 @@ class TestFinalizeBackfillsLastRuntimeId:
         assert seen and seen[0][2] == RT, "失败指标上报的 runtime_id 必须非 0"
 
     def test_full_sweep_requeue_then_unclaimed_finalize(self, monkeypatch):
-        """端到端：重派 → 不再被认领 → sweeper 收口 failed，runtime_id 回填可见。"""
         monkeypatch.setenv("RUNTIME_NO_PROGRESS_TIMEOUT", "60")
         monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "1")
         tid, seq = "t_i4846_sweep", SEQ_BASE + 12
@@ -262,7 +241,6 @@ class TestFinalizeBackfillsLastRuntimeId:
         assert row[0] == "queued"
         assert _diag(row[2], "NO_PROGRESS_REQUEUE")["last_runtime_id"] == RT
 
-        # 模拟重派后再次进入视野但仍未被任何引擎认领（runtime_id 保持 0）
         with db_lock:
             db.cursor().execute(
                 "UPDATE agent_tasks SET status='running', started_at=? WHERE id=?",
@@ -279,12 +257,10 @@ class TestFinalizeBackfillsLastRuntimeId:
         assert (row[3] or 0) == RT, "sweeper 收口后任务行必须带回引擎归属"
 
 
-# ── 读口：设备/凭据两视图按事件归属兜底 ───────────────────────
 
 class TestAggregationViewsIncludeSweptTask:
     def _seed_swept_task(self, tid, seq, status="failed", runtime_name=None,
                          runtime_id=0, ev_status="failed"):
-        """构造 sweeper 收口形态的任务：runtime_id=0 + 事件侧引擎归属。"""
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
@@ -305,7 +281,6 @@ class TestAggregationViewsIncludeSweptTask:
         from src.domains.runtime.routes.runtime import list_runtime_tasks
         _seed_runtime()
         tid, seq = "t_i4846_view1", SEQ_BASE + 21
-        # 事件侧保留真实执行引擎（claim 时回填的实例名）
         self._seed_swept_task(tid, seq, runtime_name=_instance_name(RT))
 
         res = list_runtime_tasks(RT, user={"username": "t"}, limit=50)
@@ -327,10 +302,8 @@ class TestAggregationViewsIncludeSweptTask:
         from src.domains.runtime.routes.runtime import list_runtime_tasks
         _seed_runtime()
         _seed_runtime(rid=RT_OTHER, cid=CID_OTHER, device="other-host")
-        # 事件归属指向另一台引擎
         self._seed_swept_task("t_i4846_other", SEQ_BASE + 23,
                               runtime_name=_instance_name(RT_OTHER))
-        # 非终态（queued）的 runtime_id=0 任务不应兜底计入
         self._seed_swept_task("t_i4846_q", SEQ_BASE + 24,
                               status="queued", runtime_name=_instance_name(RT),
                               ev_status="pending")
@@ -367,7 +340,6 @@ class TestAggregationViewsIncludeSweptTask:
 
 
     def test_device_view_includes_swept_timeout_failed_task(self):
-        """终态谓词复用 canonical 集合：timeout_failed 的 runtime_id=0 任务不得漏计。"""
         from src.domains.runtime.routes.runtime import list_runtime_tasks
         _seed_runtime()
         tid, seq = "t_i4846_view_tf", SEQ_BASE + 28
@@ -384,7 +356,6 @@ class TestAggregationViewsIncludeSweptTask:
         assert tid not in [t["id"] for t in failed["tasks"]]
 
     def test_credential_view_includes_swept_blocked_task(self):
-        """终态谓词复用 canonical 集合：blocked 的 runtime_id=0 任务不得漏计。"""
         from src.domains.runtime.routes.runtime import list_credential_tasks
         _seed_runtime()
         tid, seq = "t_i4846_cred_blocked", SEQ_BASE + 29
@@ -399,7 +370,6 @@ class TestAggregationViewsIncludeSweptTask:
         assert tid in [t["id"] for t in blocked["tasks"]], "--status blocked 兜底不得恒为空"
 
     def test_normal_runtime_id_task_still_listed(self):
-        """正常 claim 路径语义不变：runtime_id>0 的任务照常可见。"""
         from src.domains.runtime.routes.runtime import list_runtime_tasks
         _seed_runtime()
         tid, seq = "t_i4846_norm", SEQ_BASE + 27

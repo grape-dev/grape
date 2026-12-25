@@ -1,8 +1,3 @@
-"""模板开通策略（不是第二套模型）。
-
-模型只有一个：SandboxTemplate。
-Scope 只决定“开通策略”和“可见性”，不决定另一套状态机。
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -56,5 +51,4 @@ def policy_for_scope(scope: str | None) -> TemplateProvisioningPolicy:
         return _USER
     if s == "repo":
         return _REPO
-    # 历史空 scope / system 视为 global（管理台治理）
     return _GLOBAL

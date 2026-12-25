@@ -1,4 +1,3 @@
-"""runtime.public device 凭据原语单测（P3-5f-3）：幂等登记 + 15s 指标刷新。"""
 import contextlib
 
 from src.domains.runtime import public as rt
@@ -41,7 +40,7 @@ def test_ensure_device_credential_existing_row(monkeypatch):
     cur = install(monkeypatch, FakeCursor(rows=[(7,)]))
     out = rt.ensure_device_credential("host-a", "hash", "10.0.0.1")
     assert out == {"action": "exists", "id": 7}
-    assert len(cur.executed) == 1          # 只 SELECT，不 INSERT
+    assert len(cur.executed) == 1
 
 
 def test_ensure_device_credential_inserts_when_missing(monkeypatch):

@@ -1,8 +1,3 @@
-"""LLM 未配置：任务级 blocked 标记（runtime 域 owner 写，幂等、不改 status/attempts）。
-
-对应修复：缺凭据不再直接 fail + 烧 attempts，而是写结构化 blocked_reason 后回队；
-配置恢复后下一轮认领自动覆盖，无需人工重置。
-"""
 import json
 
 import pytest
@@ -10,7 +5,6 @@ import pytest
 
 @pytest.fixture()
 def task_row(tmp_path, monkeypatch):
-    """在真实 schema 上插一行 queued 任务（NOT NULL 列用空串/0 兜底）。"""
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()

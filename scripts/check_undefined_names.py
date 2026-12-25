@@ -1,19 +1,3 @@
-"""未定义名棘轮（QA G6）：门禁此前对 undefined name 零可见性。
-
-背景：一次机械重构把 `db.cursor()` 批量替换成 `_rt_db.cursor()`，拼出 `__rt_db`、`_sm__mg_db`
-这类从未赋值的名字共 44 处；每处都在 except 里被吞成静默失败（事件派发失能、OAuth 回退到旧路径）。
-静态检查当时不在门禁里，所以问题一路带到 PR 复审。
-
-本脚本把 undefined name 计数钉成基线：基线是当前实测的快照，基准与实测相等才通过，不等（上升或下降）
-都失败并报「需刷新基线」；实测低于基线同样是基线陈旧，不是通过。
-棘轮只往下走：`--update` 不得抬升基线，抬升须显式 `--allow-increase`；基线文件不可解析时
-`--update` 以空基线（0）重建——校验路径对损坏基线 fail-closed，恢复入口必须可达。
-优先用 ruff（快），其次 pyflakes；两者都不可用时**跳过并明确打印**（不让工具缺失伪装成全绿）。
-
-用法：
-    python3 scripts/check_undefined_names.py             # 校验（CI/门禁）
-    python3 scripts/check_undefined_names.py --update    # 收紧基线到当前值
-"""
 from __future__ import annotations
 
 import json
@@ -42,11 +26,9 @@ def _run(cmd: list[str]) -> str | None:
 
 
 def _count() -> tuple[int, str, list[str]]:
-    """返回 (未定义名处数, 使用的工具名, 命中明细)。"""
     if shutil.which("ruff"):
         raw = _run(["ruff", "check", "--select", "F821", "--no-cache", *TARGETS])
         if raw is not None:
-            # ruff 现代输出：`F821 Undefined name `x``；旧输出：`F821 undefined name 'x'`
             hits = [ln for ln in raw.splitlines() if "F821" in ln]
             return len(hits), "ruff", hits
     py = shutil.which("pyflakes") or (str(Path(sys.executable).parent / "pyflakes")
@@ -60,7 +42,6 @@ def _count() -> tuple[int, str, list[str]]:
 
 
 def load_baseline() -> int | None:
-    """读基线计数；文件缺失按 0（显式提示），不可解析返回 None（基线不可信，判失败）。"""
     if not BASELINE.exists():
         print(f"⚠️ 基线文件不存在（{BASELINE.relative_to(ROOT)}）：按 0 判定，"
               f"请用 --update 落盘基线", file=sys.stderr)
@@ -83,7 +64,6 @@ def main() -> int:
     if baseline is None:
         if "--update" not in sys.argv:
             return 1
-        # 基线不可信任只能废弃重建：--update 按空基线（0）落盘，当前计数非 0 仍须 --allow-increase。
         print(f"⚠️ {NAME}: 基线不可解析 → --update 以空基线（0）重建", file=sys.stderr)
         baseline = 0
 

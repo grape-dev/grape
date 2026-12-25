@@ -1,21 +1,3 @@
-"""Issue #3897 C 组（A）：IM 通道传输层断连不得打成 `channel crashed (unexpected)`。
-
-现场（生产 Loki，grape-mgmt，1 小时 11 条）：
-
-    [im-engine] channel crashed (unexpected): inst=<uuid> type=feishu
-    BrokenPipeError ... (asyncio selector_events 写 socket 时断连)
-
-Supervisor 的通用 `except Exception` 把传输层断连记成「意外崩溃」全栈 ERROR，
-既污染 error 计数（验收要求 1 小时 channel crashed = 0），也不利于按 cause 归因。
-适配器内部多数路径已归一为 ChannelError，但仍有 BrokenPipe/ConnectionReset 从
-connect() 逃逸（不同适配器/退出路径），必须在 Supervisor 层兜底分类。
-
-契约：
-  1. BrokenPipe/ConnectionReset/ConnectionAborted/ConnectionRefused/时序超时 →
-     WARNING 单行（inst/type/cause/errno）+ `ws_transport` 归因 + 既有指数退避；
-  2. 绝不出现 `channel crashed (unexpected)` 全栈 ERROR；
-  3. 真 bug（如 AttributeError）仍按 unexpected ERROR 保留（不能把缺陷吞成抖动）。
-"""
 import asyncio
 import logging
 
@@ -48,9 +30,6 @@ class _LeaseStore:
 
 
 class BrokenPipeChannel(Channel):
-    """先以真实传输层错误失败 ``fail_times`` 次（复现现场），随后恢复正常连接并阻塞
-    到 ctx 取消——避免「退避重连与测试取消互相竞争」导致的计数抖动（#3795 合入基线后
-    调度顺序变化，取消前可多跑数次重连）：失败次数由通道自身封顶，断言得以确定性成立。"""
 
     attempts = 0
     fail_times = 3
@@ -75,7 +54,6 @@ class BrokenPipeChannel(Channel):
 
 
 class BugChannel(Channel):
-    """非传输层异常（真 bug）：必须仍按 unexpected 全栈 ERROR 暴露。"""
 
     attempts = 0
 
@@ -188,7 +166,6 @@ def test_broken_pipe_is_transport_flap_not_crash(captured, delays):
     assert "BrokenPipe" in text
     assert metrics.flap_by_cause["ws_transport"] == 3
     assert metrics.reconnects == 3
-    # 既有指数退避仍在（2s → 4s → 8s，封顶 15s）
     assert delays[:3] == sorted(delays[:3])
     assert max(delays) <= BACKOFF_MAX
 

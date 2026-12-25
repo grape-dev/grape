@@ -1,9 +1,3 @@
-"""Issue #6125：`deploy/alerts.yml` 的两条归属告警（比率 + 单仓升级）。
-
-同时钉死指标接线：告警表达式消费的 `grape_user_attribution_total` 必须真实注册在
-`src.domains.insight.observability.registry`，label 只含固定枚举 outcome + provider + repo
-（用户名永不进 label）。
-"""
 import os
 import sys
 
@@ -75,5 +69,4 @@ def test_counter_installed_with_bounded_labels():
     assert "username" not in series
     assert m.OUTCOMES == ("identity_hit", "um_hit", "bot_hit", "miss",
                           "pending_claim", "other")
-    # 枚举外一律折到 other（防 label 基数膨胀）
     assert m._norm_outcome("some-random-login") == m.OUTCOME_OTHER

@@ -1,12 +1,3 @@
-"""Issue #369 测试：任务判死路径完整回写关联事件诊断字段。
-
-覆盖（对应 Spec 验收标准）：
-- UT-A 认领判死（_fail_task_pool_unreachable）→ 事件 result/exit_code/completed_at 非空
-- UT-B 健康分不足超时判死（_fail_task_pool_unhealthy）→ 同上
-- UT-C 回收超限判死（attempts>=50 dispatched 回收）→ 事件完整回写
-- UT-D 幂等/终态保护：事件已 completed 时不被 failed 覆盖（双主 scp 同步两侧重复回写安全）
-- UT-E 事件已 failed 时重复回写不报错、字段保持（幂等重放）
-"""
 import os, sys, json, threading
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -101,11 +92,8 @@ def _mk_event(c, seq, status="running"):
               "VALUES (?, 'gitcode:x/r', ?, '', NULL, '')", (seq, status))
 
 
-# ===== UT-A：认领判死 → 事件诊断字段完整 =====
 
 def test_ut_a_claim_pool_unreachable_writes_event_diagnostics(setup_db, monkeypatch):
-    """认领期池引擎全不可达 → 判死并完整回写事件诊断字段。"""
-    # Issue #5098：离线属瞬时不可达，默认会先退避重试；本用例验证判死回写 → 关闭重试。
     monkeypatch.setenv("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "0")
     from src.domains.runtime.engine import service as svc
     c = setup_db
@@ -125,7 +113,6 @@ def test_ut_a_claim_pool_unreachable_writes_event_diagnostics(setup_db, monkeypa
     assert ev[3], "completed_at 非空"
 
 
-# ===== UT-B：健康分不足超时判死 → 事件诊断字段完整 =====
 
 def test_ut_b_pool_unhealthy_writes_event_diagnostics(setup_db):
     from src.domains.runtime.engine import service as svc
@@ -146,7 +133,6 @@ def test_ut_b_pool_unhealthy_writes_event_diagnostics(setup_db):
     assert ev[3], "completed_at 非空"
 
 
-# ===== UT-C：_sync_event_failed 直接覆盖回收超限等其余判死路径 =====
 
 def test_ut_c_sync_event_failed_full_fields(setup_db):
     from src.domains.runtime.engine import service as svc
@@ -163,7 +149,6 @@ def test_ut_c_sync_event_failed_full_fields(setup_db):
     assert ev[3]
 
 
-# ===== UT-D：终态保护——已 completed 的事件不被 failed 覆盖（幂等/双主安全）=====
 
 def test_ut_d_terminal_completed_not_overwritten(setup_db):
     from src.domains.runtime.engine import service as svc
@@ -181,7 +166,6 @@ def test_ut_d_terminal_completed_not_overwritten(setup_db):
     assert ev[2] == 0
 
 
-# ===== UT-E：已 failed 的事件重复回写幂等、不报错 =====
 
 def test_ut_e_repeated_failed_writeback_idempotent(setup_db):
     from src.domains.runtime.engine import service as svc
@@ -193,28 +177,25 @@ def test_ut_e_repeated_failed_writeback_idempotent(setup_db):
     first = c.execute("SELECT status, result, exit_code, completed_at FROM events WHERE seq=9405").fetchone()
     assert first[0] == "failed" and first[1] == "第一次判死原因"
 
-    # 双主 scp 同步场景：对侧再次回写同终态 → 不异常、不破坏字段
     svc._sync_event_failed(9405, "对侧重放判死原因")
     second = c.execute("SELECT status, result, exit_code, completed_at FROM events WHERE seq=9405").fetchone()
     assert second[0] == "failed"
     assert second[1] == "第一次判死原因", "终态保护下不重复覆盖"
 
 
-# ===== UT-F：空 seq / 异常安全 =====
 
 def test_ut_f_zero_seq_noop(setup_db):
     from src.domains.runtime.engine import service as svc
-    svc._sync_event_failed(0, "no event")  # 不抛异常即可
+    svc._sync_event_failed(0, "no event")
     svc._sync_event_failed(None, "no event")
 
 
-# ===== UT-G：停机清理判死（executor.terminate_active_agents DIRECT 任务）→ 事件字段完整 =====
 
 def test_ut_g_terminate_active_agents_writes_event_diagnostics(setup_db):
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.agents import executor
     c = setup_db
-    _mk_engine(c, 10907, "codex", cred=0)  # credential_id=0 → DIRECT，停机判死
+    _mk_engine(c, 10907, "codex", cred=0)
     c.execute(
         "INSERT INTO agent_tasks (id, status, runtime_id, pool_tag, agent_session_id, "
         "issue_session_id, created_at, agent_type, event_seq, attempts) "
@@ -226,14 +207,11 @@ def test_ut_g_terminate_active_agents_writes_event_diagnostics(setup_db):
 
     ev = c.execute("SELECT status, result, exit_code, completed_at FROM events WHERE seq=9406").fetchone()
     assert ev[0] == "failed"
-    # 融合注（weekly-08 merge）：reason 统一取 _SHUTDOWN_EVENT_REASON（#2337 同源文案，
-    # 中文「停机中断」；断言随文案放宽为检查非空 + 非默认 summary 透传）
     assert ev[1] and "停机" in ev[1], f"result 含停机原因: {ev[1]}"
     assert ev[2] is not None and ev[2] != 0
     assert ev[3], "completed_at 非空"
 
 
-# ===== UT-H：recover-orphans attempts 封顶判死 → 事件字段完整 =====
 
 def test_ut_h_recover_orphans_cap_writes_event_diagnostics(setup_db, monkeypatch):
     from src.domains.runtime.routes import runtime as rr
@@ -241,8 +219,6 @@ def test_ut_h_recover_orphans_cap_writes_event_diagnostics(setup_db, monkeypatch
     monkeypatch.setattr(rr, "db", setup_db)
     monkeypatch.setattr(rr, "db_lock", __import__("threading").Lock())
     _mk_engine(c, 10907, "codex", cred=63)
-    # Issue #370 年龄闸门适配：任务时间戳须早于宽限期（默认 300s），
-    # 否则刚创建的任务被 skipped_young 挡住，走不到封顶判死路径。
     c.execute(
         "INSERT INTO agent_tasks (id, status, runtime_id, pool_tag, agent_session_id, "
         "issue_session_id, created_at, agent_type, event_seq, attempts) "

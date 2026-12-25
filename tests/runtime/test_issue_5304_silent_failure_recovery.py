@@ -1,10 +1,3 @@
-"""Issue #5304：worker 派发链两类静默失败 + resume 追补消息补投 回归测试。
-
-覆盖 Spec 三类验收场景：
-1. coding 完成但 QA 自动派发失败 → 需求显式 failed + 重试 + 告警（不再静默 processing）；
-2. PR merged → 关联需求单状态自动回写 pending_review（幂等、在途/终态不误伤）；
-3. 终态单 cancel+resume → 追补用户消息按 seq 去重补投。
-"""
 import os
 
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
@@ -59,7 +52,6 @@ def _task(status="completed"):
             "agent_type": "coding", "event_seq": seq}
 
 
-# ===== 场景 1：QA 派发失败显式化 + 重试 + 告警 =====
 
 class TestQaDispatchRecovery:
     def setup_method(self):
@@ -99,7 +91,6 @@ class TestQaDispatchRecovery:
         monkeypatch.setenv("GRAPE_QA_DISPATCH_RETRY_ATTEMPTS", "2")
         task = _task()
 
-        # 重试链内的失败由 _run_attempt 自行收口（handle 只管首次失败）
         m._run_attempt(task, "", 2, 2)
 
         assert schedules == []
@@ -127,7 +118,6 @@ class TestQaDispatchRecovery:
         src = inspect.getsource(svc._auto_advance_after_complete)
         assert "qa_dispatch_recovery" in src
         assert "handle_qa_dispatch_failure" in src
-        # 两条收尾通道（worker complete_task / direct run_auto_advance_hook）共用同一实现
         assert "retry_attempt" in inspect.getsource(svc.run_auto_advance_hook)
 
     def test_notify_uses_direct_ledgered_delivery(self, monkeypatch):
@@ -187,17 +177,10 @@ class TestQaDispatchRecovery:
         assert calls and calls[0][1].get("next_role") == "qa"
 
     def test_already_failed_by_fail_event_still_schedules_and_alerts(self, monkeypatch):
-        """AC1 主失败路径：_fail_event 已先置 failed，恢复入口仍须挂链+告警。
-
-        复现 QA 复审锚点 edd1c3cef8：_create_auto_advance_a2a 失败时 _fail_event
-        先把 issue.status 置 failed，随后 handle_qa_dispatch_failure 的条件 UPDATE
-        （仅 active/processing）rowcount=0 → 早退，不告警不挂链。
-        """
         _seed_issue()
         import src.domains.runtime.engine.qa_dispatch_recovery as m
         from src.domains.runtime.event_store import mark_issue_failed_after_event
         task = _task()
-        # 模拟 _fail_event：派发事件失败后先把 issue.status 置 failed
         mark_issue_failed_after_event(RK, ISSUE_ID, int(task["event_seq"]))
         assert _issue_status()[0] == "failed"
 
@@ -216,7 +199,6 @@ class TestQaDispatchRecovery:
         assert _issue_status()[0] == "failed"
 
     def test_active_task_blocks_recovery_from_already_failed(self, monkeypatch):
-        """已 failed 但仍有在跑节点时不得挂链/告警（避免误把在途单提前收口）。"""
         _seed_issue(status="failed")
         import src.domains.runtime.engine.qa_dispatch_recovery as m
         from src.domains.runtime.event_store import append_event
@@ -275,7 +257,6 @@ class TestExceptionBranchNextRole:
             result_text="done")
 
         assert out["reason"].startswith("error:")
-        # coding→sre 的异常不得被误升级为「QA 派发失败」
         assert calls == []
 
     def test_exception_on_coding_to_qa_edge_still_recovers(self, monkeypatch):
@@ -294,7 +275,6 @@ class TestExceptionBranchNextRole:
         assert calls == ["qa"]
 
 
-# ===== 场景 2：PR merged 自动回写需求单状态 =====
 
 class TestPrMergedWriteback:
     def setup_method(self):
@@ -308,12 +288,9 @@ class TestPrMergedWriteback:
         assert res == "pending_review"
         status, stage = _issue_status()
         assert status == "pending_review"
-        # 不改 stage，保留 QA→SRE 部署派发链路
         assert stage == "qa"
 
     def test_awaiting_input_not_written_back(self):
-        """awaiting_input 不回写：维持 #1573 契约（不恢复、stage 仍推进），
-        合并事件不得替用户消化澄清点。"""
         _seed_issue(status="awaiting_input", stage="qa")
         res = self.f(RK, ISSUE_ID, 456, source="pull_request_merged")
         assert res == "noop:status:awaiting_input", res
@@ -346,7 +323,6 @@ class TestPrMergedWriteback:
                 "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,datetime('now'))",
                 ("t-inflight", "", 0, "", 1, RK, ISSUE_ID, "qa", "running", seq))
             db.commit()
-        # 在途任务时 noop，但必须安排延迟复查（否则 PR merged 一次性事件永久丢失）
         assert self.f(RK, ISSUE_ID, 2) == "noop:active_task"
         assert scheduled == [(RK, NUM, 2)]
         assert _issue_status()[0] == "processing"
@@ -365,13 +341,12 @@ class TestPrMergedWriteback:
         assert 'event_type == "pull_request_merged"' in src
 
     def test_recheck_give_up_sends_visible_alert(self, monkeypatch):
-        """AC2：300s 复查窗口 give up 必须发可见告警，而非只记 warning。"""
         import src.domains.runtime.issues_center as ic
         monkeypatch.setattr(ic, "_pr_merged_recheck_attempts", {})
         monkeypatch.setattr(ic, "_pr_merged_recheck_scheduled", set())
         monkeypatch.setenv("GRAPE_PR_MERGED_RECHECK_MAX_ATTEMPTS", "2")
         key = (RK, NUM, 0)
-        ic._pr_merged_recheck_attempts[key] = 2  # 已达上限，下次调用即 give up
+        ic._pr_merged_recheck_attempts[key] = 2
         alerted = []
         monkeypatch.setattr(
             ic, "_notify_pr_merged_recheck_gave_up",
@@ -384,7 +359,6 @@ class TestPrMergedWriteback:
         assert key not in ic._pr_merged_recheck_scheduled
 
 
-# ===== 场景 3：终态 resume 追补消息按 seq 去重补投 =====
 
 def _pending_comment(seq_note, cid):
     from src.domains.runtime.event_store import append_terminal_suppressed_event
@@ -425,7 +399,6 @@ class TestTerminalReplay:
         assert "第二条追补" in calls[0]["context"]
         assert m.list_pending_terminal_comments(RK, ISSUE_ID) == []
 
-        # 再次 resume 不重复投递（按 seq 去重）
         out2 = m.replay_terminal_comments(RK, ISSUE_ID, "coding")
         assert out2["replayed"] == 0
         assert out2["reason"] == "no_pending"
@@ -447,7 +420,6 @@ class TestTerminalReplay:
 
         out = m.replay_terminal_comments(RK, ISSUE_ID, "coding")
 
-        # 每条消息整条纳入分批、不做正文截断；三条合计 >1800，分批派发
         assert out["replayed"] == 3
         assert len(calls) == 3
         for note in notes:
@@ -474,7 +446,6 @@ class TestTerminalReplay:
 
         out = m.replay_terminal_comments(RK, ISSUE_ID, "coding")
 
-        # 仅第一批成功标记；后续批次保持待补投，未成功绝不误标已补投
         assert out["replayed"] == 1
         pending = m.list_pending_terminal_comments(RK, ISSUE_ID)
         assert len(pending) == 2
@@ -530,15 +501,12 @@ class TestTerminalReplay:
         import inspect
         from src.domains.runtime.routes import issues as iss
         from src.domains.runtime import issue_resume
-        # 恢复主体在共用 core（评论 /resume 与卡片按钮同实现），端点只做归属校验与 to_thread。
         assert "issue_resume_core" in inspect.getsource(iss.resume_issue)
         assert "replay_terminal_comments" in inspect.getsource(issue_resume.issue_resume_core)
-        # 派发入口对终态单评论落待补投事件
         from src.domains.runtime.pipeline import event_pipeline
         assert "issue_terminal_pending" in (inspect.getsource(event_pipeline.run_pipeline) + "".join(inspect.getsource(f) for f in event_pipeline.PIPELINE_STAGE_FUNCS))
 
 
-# ===== 场景 4：终态待补投守卫优先于 #4170 交付终态守卫 =====
 
 class _FakeVcsClient:
     def __init__(self, state):
@@ -583,11 +551,6 @@ class TestTerminalPendingOrdering:
                             lambda repo_key: _FakeVcsClient("closed"))
 
     def test_failed_terminal_comment_queued_not_delivery_suppressed(self, monkeypatch):
-        """已合 PR + 仓库 closed 的 failed 单：追补评论必须进待补投队列。
-
-        旧实现 #4170 交付终态守卫在前，先短路成 terminal_delivery_suppressed，
-        永不进入 #5304 待补投队列 → resume 后静默丢消息。
-        """
         _clean()
         _seed_issue(status="failed", stage="coding", owner="coding")
         _seed_merged_event()

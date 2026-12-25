@@ -1,17 +1,3 @@
-"""Issue #4842：QA 会话 worktree 必须落到被审 PR head sha。
-
-背景：QA 注入的 worktree 只挂 PR 分支名，内容停在旧 tip；`scripts/run-checks.sh`
-在滞后树上复跑，new finding 全是未触碰文件的伪命中。修复后：
-
-1. 派发侧把 `pull_request.head.sha` / `head.ref` 注入任务 env
-   （`GRAPE_REVIEW_HEAD_SHA` / `GRAPE_REVIEW_HEAD_REF`）；
-2. inspector（qa）物化 worktree 时以 PR head sha 为检出锚点：本地没有该提交时先
-   fetch（sha → head ref → `refs/pull/<n>/head`），再 checkout --detach；
-3. 注入后校验 `HEAD == pulls head.sha`，不一致（非只读）显式失败；
-4. 只读 gitdir 无法刷新时显式降级，并给出 `git show <sha>:<path>` 替代读取。
-
-跑法：``python3 -m pytest -q tests/runtime/test_issue_4842_pr_head_worktree.py``
-"""
 from __future__ import annotations
 
 import subprocess
@@ -60,7 +46,6 @@ def _head(wt):
     return repogit.worktree_head_sha(wt)
 
 
-# ---------------------------------------------------------------- env 注入
 
 
 def test_dispatch_env_injects_reviewed_head_sha_and_ref():
@@ -91,11 +76,9 @@ def test_dispatch_env_omits_review_head_sha_when_payload_missing_sha():
     assert env.get("GRAPE_REVIEW_HEAD_REF") == "hotfix"
 
 
-# ---------------------------------------------------------------- 三分支
 
 
 def test_inspector_worktree_fetches_and_lands_on_pr_head(src_repo):
-    """分支一：复用 worktree 时按新 PR head sha fetch + checkout，HEAD 落在 head.sha。"""
     first = _head(repo_head := repogit.ensure_issue_worktree(
         RK, "qa", ISSUE, delivery_sha=_git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip(),
         delivery_ref="main"))
@@ -110,7 +93,6 @@ def test_inspector_worktree_fetches_and_lands_on_pr_head(src_repo):
 
 
 def test_inspector_resolves_head_from_pulls_get(src_repo, monkeypatch):
-    """派发 payload 只有 pr_number 时，物化层从 pulls get 补取 head sha。"""
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, pr_number="11769",
                                        delivery_sha=init_sha)
@@ -131,7 +113,6 @@ def test_inspector_resolves_head_from_pulls_get(src_repo, monkeypatch):
 
 
 def test_unrefreshable_head_fails_closed(src_repo):
-    """分支二：目标 head sha 无法 fetch（非只读）→ 显式失败，不静默复用旧树。"""
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
     bad_sha = "0" * 40
@@ -143,7 +124,6 @@ def test_unrefreshable_head_fails_closed(src_repo):
 
 
 def test_readonly_gitdir_degrades_with_alternative(src_repo, monkeypatch):
-    """分支三：只读 gitdir 无法刷新 → 显式降级 + 按 head sha 取文件替代。"""
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
     base = repogit.repo_base_dir(RK)
@@ -157,13 +137,11 @@ def test_readonly_gitdir_degrades_with_alternative(src_repo, monkeypatch):
     assert res["aligned"] is False
     assert res["reason"] == "readonly_unrefreshable"
     assert res["head_check"] == "degraded_readonly"
-    # R2：对象不在本地（fetch 被只读阻断），git show 必然失败 → 必须给 VCS API 替代
     assert res["alternative_kind"] == "object_missing_api_ref"
     assert "VCS API" in res["alternative"] and "ref=" in res["alternative"]
     assert _head(wt) == init_sha
 
 
-# ---------------------------------------------------------------- head 校验与替代读取
 
 
 def test_verify_inspector_head_match_and_mismatch(src_repo):
@@ -208,7 +186,6 @@ def test_ensure_worktree_readonly_head_refresh_degrades_not_fails(src_repo, monk
 
 
 def test_materialized_platform_files_do_not_block_head_alignment(src_repo):
-    """平台物化产物（.skills 等）是未跟踪文件，不得让 head sha 对齐退化为 dirty_skip。"""
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
     Path(wt, ".skills").mkdir(parents=True, exist_ok=True)
@@ -218,11 +195,9 @@ def test_materialized_platform_files_do_not_block_head_alignment(src_repo):
     assert _head(wt) == new_sha
 
 
-# ---------------------------------------------------------------- 复审 R1/R2/R3
 
 
 def test_ensure_delivery_commit_forwards_repo_key_to_fetch(monkeypatch, tmp_path):
-    """R1：head sha fetch 必须透传 repo_key（gitlab/gitee/自建 CA 的 scheme/CA 同源）。"""
     calls = []
 
     def _fake_retry(args, **kwargs):
@@ -244,7 +219,6 @@ def test_ensure_delivery_commit_forwards_repo_key_to_fetch(monkeypatch, tmp_path
 
 
 def test_readonly_degrade_picks_alternative_by_object_presence(src_repo):
-    """R2：对象已在本地 → git show；对象缺失 → VCS API ref=sha。"""
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     base = str(src_repo)
     present = repogit._readonly_degrade(base, init_sha)
@@ -256,7 +230,6 @@ def test_readonly_degrade_picks_alternative_by_object_presence(src_repo):
 
 
 def test_read_file_at_ref_via_api_uses_get_file_ref(monkeypatch):
-    """R2：对象缺失时的替代读取走 contents API（get_file ref=<sha>）。"""
     from src.domains.runtime.vcs import api_client
 
     seen = {}
@@ -273,7 +246,6 @@ def test_read_file_at_ref_via_api_uses_get_file_ref(monkeypatch):
 
 
 def test_linked_repo_strict_delivery_disabled_skips_pr_api(src_repo, monkeypatch):
-    """R3：关联仓（strict_delivery=False）不得继承主仓 pr_number 去 pulls get。"""
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
     base = repogit.repo_base_dir(RK)
@@ -289,7 +261,6 @@ def test_linked_repo_strict_delivery_disabled_skips_pr_api(src_repo, monkeypatch
 
 
 def test_pr_head_query_jitter_degrades_unverified_not_fails(src_repo, monkeypatch):
-    """J7：get_pr 抖动（pr_query_failed）不硬失败，但必须显式标记未核验。"""
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
     base = repogit.repo_base_dir(RK)
@@ -305,7 +276,6 @@ def test_pr_head_query_jitter_degrades_unverified_not_fails(src_repo, monkeypatc
 
 
 def test_linked_repo_worktrees_disable_strict_delivery(monkeypatch):
-    """R3：关联仓 worktree 不得继承主仓 pr_number 做 strict 锚定。"""
     seen = {}
 
     def _fake_ensure(rk, ag, num, **kwargs):
@@ -322,11 +292,9 @@ def test_linked_repo_worktrees_disable_strict_delivery(monkeypatch):
     assert seen.get("pr_number") == "2459"
 
 
-# ---------------------------------------------------------------- 复审 R2/J7/J2
 
 
 def test_resolve_pr_head_from_api_classifies_error_dict_by_kind(monkeypatch):
-    """J7：get_pr 不抛异常而是返回 error dict，按 error_code/status_code 判抖动。"""
     from src.domains.runtime.vcs import api_client
 
     class _Client:
@@ -346,7 +314,6 @@ def test_resolve_pr_head_from_api_classifies_error_dict_by_kind(monkeypatch):
         assert r["sha"] == ""
         assert r["reason"].startswith("pr_query_failed"), r
 
-    # 404 / 鉴权失败是真实语义结果，不作抖动降级
     monkeypatch.setattr(api_client, "create_client", lambda repo_key, token="": _Client(
         {"error": "HTTP 404", "status_code": 404, "error_code": "not_found"}))
     r = repogit.resolve_pr_head_from_api(RK, "11769", token="t")
@@ -354,7 +321,6 @@ def test_resolve_pr_head_from_api_classifies_error_dict_by_kind(monkeypatch):
 
 
 def test_real_error_dict_jitter_degrades_unverified_not_hard_fails(src_repo, monkeypatch):
-    """J7：真实 error dict（HTTP 503）不得把 QA 任务硬失败，且不得报 verified。"""
     from src.domains.runtime.vcs import api_client
 
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
@@ -378,14 +344,8 @@ def test_real_error_dict_jitter_degrades_unverified_not_hard_fails(src_repo, mon
 
 def test_pr_head_query_jitter_with_origin_branch_never_reports_verified(
         src_repo, monkeypatch):
-    """J7 危险路径：origin 分支存在（且可能落后 PR head）+ API 抖动 → 不得分支自洽 verified。
-
-    QA 生产路径 delivery_branch=feat/issue-<N> 非空；旧实现会回落分支 tip 并
-    verify_inspector_head 通过后置 verified，API 抖动 + 分支落后时静默检旧树。
-    """
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
-    # origin 分支继续前进（PR head 本应在新提交上），worktree 仍停在旧 tip
     new_sha = _commit(src_repo, "j7-branch.txt", "new head\n")
     base = repogit.repo_base_dir(RK)
     repogit._run_git(["-C", base, "fetch", "origin", "main"], token="")
@@ -398,9 +358,7 @@ def test_pr_head_query_jitter_with_origin_branch_never_reports_verified(
     assert res["head_check"] != repogit.DELIVERY_HEAD_CHECK_VERIFIED
     assert res["aligned"] is False
     assert res["reason"].startswith("pr_query_failed")
-    # 分支 tip 必须确实被解析到 new_sha（否则 resolve_delivery_sha 返回空串时用例仍绿）
     assert res["sha"] == new_sha
-    # 不静默检出到未核验的分支 tip：worktree 保持原状，由 env/prompt 显式告警
     assert _head(wt) == init_sha
     assert _head(wt) != new_sha
 
@@ -411,7 +369,6 @@ def test_pr_head_query_jitter_with_origin_branch_never_reports_verified(
 
 
 def test_resolve_pr_head_from_api_retries_transient_then_succeeds(monkeypatch):
-    """J7：抖动先做有界重试，第二次成功即返回 head sha（不直接降级）。"""
     from src.domains.runtime.vcs import api_client
 
     calls = {"n": 0}
@@ -431,7 +388,6 @@ def test_resolve_pr_head_from_api_retries_transient_then_succeeds(monkeypatch):
 
 
 def test_resolve_pr_head_from_api_bounded_retry_on_persistent_jitter(monkeypatch):
-    """J7：持续抖动按 attempts 有界重试，最终归 pr_query_failed（不无限重试）。"""
     from src.domains.runtime.vcs import api_client
 
     calls = {"n": 0}
@@ -449,7 +405,6 @@ def test_resolve_pr_head_from_api_bounded_retry_on_persistent_jitter(monkeypatch
 
 
 def test_breakdown_error_dict_still_fails_closed(src_repo, monkeypatch):
-    """J7：404（非抖动）仍按 delivery_head_unresolved 显式失败。"""
     from src.domains.runtime.vcs import api_client
 
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
@@ -469,7 +424,6 @@ def test_breakdown_error_dict_still_fails_closed(src_repo, monkeypatch):
 
 
 def test_degraded_alternative_kind_reaches_delivery_env(monkeypatch):
-    """R2：只读降级形态必须进任务 env（否则 prompt 只能永给 git show）。"""
     monkeypatch.setattr(repogit, "_persist_delivery_degraded_diag",
                         lambda *a, **k: None, raising=True)
     info = {
@@ -484,7 +438,6 @@ def test_degraded_alternative_kind_reaches_delivery_env(monkeypatch):
     assert out["GRAPE_DELIVERY_HEAD_CHECK"] == "degraded_readonly"
     assert set(repogit.QA_DELIVERY_ENV_KEYS).issubset(out)
 
-    # 正常对齐仍是严格四键，不因携带可选键破坏既有契约
     aligned = repogit._build_qa_delivery_env(
         {}, RK, ISSUE, "/tmp/grape-ws/qa",
         delivery_info={"sha": "b" * 40, "aligned": True, "reason": "aligned",
@@ -493,7 +446,6 @@ def test_degraded_alternative_kind_reaches_delivery_env(monkeypatch):
 
 
 def test_prompt_readonly_guidance_branches_on_alternative_kind():
-    """R2：prompt 只读指引按形态分支，对象缺失时指向 contents --ref 而非 git show。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     evt = {
@@ -514,7 +466,6 @@ def test_prompt_readonly_guidance_branches_on_alternative_kind():
 
 
 def test_prompt_review_head_falls_back_to_gitlab_last_commit():
-    """J2：prompt 解析对齐 event_pipeline——GitLab last_commit / commits[-1] 兜底。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     sha = "c" * 40
@@ -537,7 +488,6 @@ def test_prompt_review_head_falls_back_to_gitlab_last_commit():
 
 
 def test_prompt_marks_degraded_unverified_requires_pulls_get_retry():
-    """J7：degraded_unverified 必须进 prompt，要求先重取 pulls get 而非在旧树产出 finding。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     evt = {
@@ -556,8 +506,6 @@ def test_prompt_marks_degraded_unverified_requires_pulls_get_retry():
 
 
 def test_prompt_a2a_pr_number_only_carries_degraded_guidance():
-    """J7（A2A 生产路径）：事件仅带 payload.pr_number（无 pull_request 对象）时，
-    被审 PR head 锚点与 degraded_unverified 指引仍必须输出。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     evt = {
@@ -577,7 +525,6 @@ def test_prompt_a2a_pr_number_only_carries_degraded_guidance():
 
 
 def test_prompt_review_head_anchor_only_for_qa():
-    """判断项：prompt 锚点与 repogit._INSPECTOR_AGENTS=("qa",) 对齐，sre 不再误看未注入 env。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     evt = {

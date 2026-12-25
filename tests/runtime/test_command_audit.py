@@ -1,18 +1,6 @@
-"""Issue #757 消费方接线：#757 写目标审计（默认关闭开关）测试。
-
-覆盖：
-- 开关默认关闭 → 零解析、零日志、返回 enabled=False
-- 开启后：heredoc / python -c 内容不误判，重定向目标正常提取
-- 受保护路径命中（.git / .env / 凭据 / 系统目录）
-- 超长命令跳过（256KB 上限）
-- tool_use 桥接与异常安全（非 dict、无 command、解析异常）
-"""
 import pytest
 
-# M0 兼容层存在环形导入：src.domains.runtime.agents/__init__ → base → src.domains.runtime.engine.__init__ → registry →
-# src.domains.runtime.agents.executor → base（未初始化）。先导入 src.domains.runtime.engine 定序即可（应用侧同样先加载
-# src.domains.runtime.engine，此处与运行顺序保持一致）。
-import src.domains.runtime.engine  # noqa: F401
+import src.domains.runtime.engine
 
 from src.domains.runtime.agents import command_audit as ca
 
@@ -27,7 +15,6 @@ def _off(monkeypatch):
     monkeypatch.delenv("GRAPE_COMMAND_PATH_AUDIT", raising=False)
 
 
-# ── 开关 ─────────────────────────────────────────────────────────────
 
 def test_default_disabled(monkeypatch):
     _off(monkeypatch)
@@ -48,7 +35,6 @@ def test_disabled_values(monkeypatch, val):
     assert ca.audit_enabled() is False
 
 
-# ── 目标提取（复用 #757 语义） ────────────────────────────────────────
 
 def test_simple_redirect_no_protected(monkeypatch):
     _on(monkeypatch)
@@ -65,7 +51,7 @@ def test_heredoc_body_paths_not_targets(monkeypatch):
            "EOF\n")
     info = ca.audit_command(cmd)
     assert info["targets"] == ["/tmp/report.md"]
-    assert info["protected"] == []  # 正文里的 .env 写入不参与
+    assert info["protected"] == []
 
 
 def test_python_c_literal_paths_not_targets(monkeypatch):
@@ -75,7 +61,6 @@ def test_python_c_literal_paths_not_targets(monkeypatch):
     assert info["protected"] == []
 
 
-# ── 受保护路径 ───────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("cmd,path,kind", [
     ("echo x > .git/config", ".git/config", "vcs-internal"),
@@ -101,13 +86,11 @@ def test_multi_target_flags_only_protected(monkeypatch):
 
 
 def test_non_redirect_write_commands_not_covered(monkeypatch):
-    """已知边界（#757 Spec 只认重定向）：cp/mv/tee 的写入目标不在提取范围。"""
     _on(monkeypatch)
     info = ca.audit_command("cp k /etc/passwd && mv a .env")
     assert info["targets"] == [] and info["protected"] == []
 
 
-# ── 大小上限 ────────────────────────────────────────────────────────
 
 def test_size_guard_skips_huge_command(monkeypatch):
     _on(monkeypatch)
@@ -125,7 +108,6 @@ def test_size_guard_boundary_parses(monkeypatch):
     assert info["skipped"] is False and info["targets"] == ["/tmp/a.log"]
 
 
-# ── tool_use 桥接 ──────────────────────────────────────────────────
 
 def test_tool_use_disabled_is_noop(monkeypatch):
     _off(monkeypatch)

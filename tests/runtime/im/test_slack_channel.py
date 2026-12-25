@@ -1,15 +1,3 @@
-"""Slack Channel 生命周期测试（Issue #1309 §8.2）。
-
-替身：假 WS（帧队列 + 发送即记录）+ 假 opener，不触网、不打真 Slack。
-覆盖：
-  - **ack 必须先于处理**（3s 窗口；用发送顺序 + handler 启动顺序断言）；
-  - `hello` 握手、`disconnect` envelope → ChannelError（Supervisor 退避重连）；
-  - 坏帧不穿透接收循环（钉钉 #1008 教训）+ `event_id` 重投只处理一次；
-  - 凭证缺失 / invalid_auth → PermanentChannelError；网络类 → ChannelError；
-  - lease 失配 → 优雅让渡（不建连）；
-  - interactive envelope（block_actions）→ 命令消息；
-  - 装配：`_slack_factory` 产出 SlackChannel 且能力位齐全。
-"""
 import asyncio
 import json
 
@@ -36,7 +24,6 @@ APP = "xapp-test-token"
 
 
 class FakeWS:
-    """假长连接：send 记录帧；recv 走队列（空则抛错模拟断链）。"""
 
     def __init__(self, frames=(), on_send=None):
         self.queue: asyncio.Queue = asyncio.Queue()
@@ -54,7 +41,7 @@ class FakeWS:
 
     async def recv(self):
         if self.queue.empty():
-            raise RuntimeError("ws closed")     # 模拟服务端断链
+            raise RuntimeError("ws closed")
         return await self.queue.get()
 
     async def send(self, data):
@@ -110,7 +97,6 @@ def _recorder(calls):
     return handler
 
 
-# ── ack 先行 ────────────────────────────────────────────────
 
 async def test_ack_precedes_handler():
     calls: list = []
@@ -136,11 +122,10 @@ async def test_duplicate_event_id_dispatched_once_but_acked_twice():
     ws = FakeWS()
     seen: dict = {}
     await ch._on_frame(CancelContext(), ws, json.dumps(_envelope(envelope_id="e-a")), seen)
-    # Slack 重投：新 envelope_id，同 event_id
     await ch._on_frame(CancelContext(), ws, json.dumps(_envelope(envelope_id="e-b")), seen)
     await asyncio.sleep(0.02)
-    assert [f["envelope_id"] for f in ws.sent] == ["e-a", "e-b"]   # 两次都 ack
-    assert len(calls) == 1                                        # 只处理一次
+    assert [f["envelope_id"] for f in ws.sent] == ["e-a", "e-b"]
+    assert len(calls) == 1
     assert len(seen) == 1
 
 
@@ -196,7 +181,6 @@ async def test_unknown_envelope_type_is_acked_and_ignored():
     assert ch.messages_handled == []
 
 
-# ── connect 生命周期 ────────────────────────────────────────
 
 async def test_connect_hello_then_closed_raises_channel_error():
     opener = FakeOpener()
@@ -245,7 +229,6 @@ def test_permanent_error_classification():
 
 
 async def test_disconnect_closes_socket():
-    """优雅让渡/停机上必须主动关连接（防 recv 阻塞留僵尸 socket）。"""
     ch = _channel()
     ws = FakeWS()
     ch._ws = ws
@@ -254,7 +237,6 @@ async def test_disconnect_closes_socket():
     assert ch._ws is None
 
 
-# ── 装配 ────────────────────────────────────────────────────
 
 def test_slack_factory_builds_channel_with_full_capabilities(tmp_path):
     from src.domains.runtime.im.engine_wiring import ImEngine
@@ -271,12 +253,10 @@ def test_slack_factory_builds_channel_with_full_capabilities(tmp_path):
                 Capability.THREAD_REPLY, Capability.MESSAGE_EDIT,
                 Capability.ATTACHMENT, Capability.REACTION):
         assert caps & bit, bit
-    # 归一后的 config 键（双令牌语义 + app_id 兼容键）
     assert cfg.raw["bot_token"] == BOT and cfg.raw["app_token"] == APP
     assert cfg.raw["app_id"] == BOT and cfg.raw["app_secret"] == APP
     assert SLACK_CAPABILITIES == caps
 
 
 def test_default_connection_opener_shape():
-    """默认 opener 是 async 可调用（真实网络路径由集成环境验证，这里只校验签名）。"""
     assert asyncio.iscoroutinefunction(default_connection_opener)

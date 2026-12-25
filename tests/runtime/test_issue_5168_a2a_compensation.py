@@ -1,13 +1,3 @@
-"""Issue #5168：手工补发 A2A 事件上下文继承回填测试。
-
-覆盖验收标准：
-- 复现 #5124：补发事件 payload.pr_number 继承源事件 2659，不为空串；
-- payload.source_seq/ref_seq 指向被补发源事件 seq（非 0），支持一跳追溯；
-- payload 含结构化 compensated_by（manual + 补发者）；
-- 源事件缺 pr_number → source_pr_number_missing=true 且响应显式提示；
-- 源事件不存在 → 显式报错（不降级）；
-- 常规（非补发）派发字段语义不变。
-"""
 import asyncio
 import os
 import sys
@@ -19,12 +9,12 @@ for _k in ("DEVOPS_DB_HOST", "DEVOPS_DB_USER", "DEVOPS_DB_PASSWORD",
            "DEVOPS_DB_NAME", "DEVOPS_DB_PORT"):
     os.environ.pop(_k, None)
 
-import pytest  # noqa: E402
-from fastapi import HTTPException  # noqa: E402
+import pytest
+from fastapi import HTTPException
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.routes.webhook import (  # noqa: E402
+from src.api.db_setup import init_database
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.routes.webhook import (
     A2AHandoffBody,
     _a2a_attach_compensation_notice,
     _a2a_manual_compensation,
@@ -131,7 +121,6 @@ def test_source_event_repo_mismatch_raises():
 
 
 def test_normal_dispatch_not_compensated():
-    """Out of Scope：常规派发（无 manual 标记）不触发继承。"""
     source = _seed_source({"issue_number": ISSUE, "pr_number": "2659"})
     payload = {"pr_number": ""}
     info = _a2a_manual_compensation(
@@ -143,7 +132,6 @@ def test_normal_dispatch_not_compensated():
 
 
 def test_redo_passes_structured_source_marker(monkeypatch):
-    """a2a-redo 入口显式传 source_event_seq + 结构化 compensated_by。"""
     from src.domains.runtime.routes.events import a2a_redo_event, A2ARedoBody
     source = _seed_source({"issue_number": ISSUE, "pr_number": "2659"})
     captured = {}
@@ -179,7 +167,6 @@ def _seed_repo_and_issue():
 
 
 def test_endpoint_persists_inherited_payload(monkeypatch):
-    """端到端：#5124 补发后新事件 payload.pr_number=2659 / source_seq 指向源事件。"""
     source = _seed_source({"issue_number": ISSUE, "pr_number": "2659",
                            "source_seq": 147691, "ref_seq": 147691})
     _seed_repo_and_issue()
@@ -250,7 +237,6 @@ def test_endpoint_missing_pr_returns_prompt(monkeypatch):
     assert payload.get("source_pr_number_missing") is True
 
 def test_patrol_marker_with_source_seq_not_compensated():
-    """QA 二轮 Standards#1：patrol/watchdog 标记 + source_seq 不得进入 manual 分支。"""
     from src.domains.runtime.routes.webhook import _a2a_compensation_intent
     source = _seed_source({"issue_number": ISSUE, "pr_number": "2659"})
     payload = {"compensated_by": "patrol:auto", "source_event_seq": source}
@@ -264,7 +250,6 @@ def test_patrol_marker_with_source_seq_not_compensated():
 
 
 def test_source_event_issue_mismatch_raises():
-    """QA 二轮 Spec#1：同仓跨 Issue 补发必须 400，禁止继承错误 pr_number。"""
     source = _seed_source({"issue_number": "9999", "pr_number": "8888"},
                           issue_id="#9999")
     with pytest.raises(HTTPException) as ei:
@@ -278,7 +263,6 @@ def test_source_event_issue_mismatch_raises():
 
 
 def test_issue_number_inherited_when_missing():
-    """QA 二轮 Spec#3：manual 补发缺 issue_number 时由源事件继承。"""
     source = _seed_source({"issue_number": ISSUE, "pr_number": "2659"})
     payload = {"compensated_by": "manual:tester"}
     info = _a2a_manual_compensation(
@@ -290,7 +274,6 @@ def test_issue_number_inherited_when_missing():
 
 
 def test_queue_payload_carries_compensation_fields():
-    """QA 二轮 Spec#2：排队事件 payload 必须透传补发结构化字段。"""
     from src.domains.runtime.routes.webhook import _enqueue_a2a_queued
     source = _seed_source({"issue_number": ISSUE, "pr_number": ""})
     comp = {"compensated_by": "manual:tester", "source_event_seq": source,
@@ -312,7 +295,6 @@ def test_queue_payload_carries_compensation_fields():
 
 
 def test_attach_notice_on_json_response():
-    """QA 二轮 Spec#2：终态/队列 JSONResponse 同样承载补发标记与缺 PR 提示。"""
     from fastapi.responses import JSONResponse
     info = {"compensated_by": "manual:tester", "source_event_seq": 42,
             "source_pr_number_missing": True}

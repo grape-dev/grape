@@ -1,15 +1,3 @@
-"""可观测性 · 日志热数据（`obs_log`）——落库、检索、留存、脱敏。
-
-设计：docs/weekly-07/observability-redesign-design.md §6.3（日志）+ §5.3（三层边界）
-
-四条铁律：
-1. **只落 WARNING/ERROR**（INFO 走文件）—— 控量，且 ERROR/WARNING 才是排障入口（risk R2）
-2. **用户面只返回"自己可见仓库"的日志**：`repo_key` 在可见集合内才可见；
-   没有 repo 维度的主控日志（进程/DB/平台类）**不进用户面**（§5.3，避免泄露平台内部信息）
-3. **脱敏**：token / 密码 / 连接串在**入库前**打码（存了就晚了），用户面接口再兜一层
-4. **写入不阻塞主链路**：主控侧走有界队列 + 后台批量落库（队满丢弃并计数，可 env 关闭）；
-   worker 侧复用既有心跳 log_lines 通道，不新增 worker 侧链路
-"""
 
 from __future__ import annotations
 
@@ -39,7 +27,7 @@ from src.domains.insight.observability.redact_refs import (
 
 RETENTION_DAYS = 14
 
-CLEANUP_INTERVAL_SEC = 3600      # 最多每小时清一次（由采样循环调用 maybe_cleanup）
+CLEANUP_INTERVAL_SEC = 3600
 
 MAX_LIMIT = 500
 
@@ -49,15 +37,11 @@ _DB_LOG_ENABLED = os.environ.get("OBS_LOG_DB", "1").strip() not in ("0", "false"
 
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
 
-# 只打码"凭据类"，不动 IP/主机名：设备 IP 在设备页本来就对用户可见，打掉反而没法排障
-# Issue #6379：`$TOKEN` / `${TOKEN}` / `$(...)` 等 shell 变量引用与占位符不是真实密钥，
-# 展示时原样保留，否则会把 `Authorization: Bearer $TOKEN` 篡改成 `Bearer ***`；真实
-# 密钥字面量仍打码；字面量与变量混合、无法判定的值保留原文并在行尾加 `<redacted?>`。
 _TOKEN_RES = [
     re.compile(r"\b(grape_|gcw_|rta_|tk_|ghp_|glpat-)[A-Za-z0-9_\-]{6,}"),
     re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[=:]\s*[\"']?"
                r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|[^\s\"',;]+)"),
-    re.compile(r"://([^:/\s]+):(?P<value>[^@/\s]+)@"),             # scheme://user:pass@host
+    re.compile(r"://([^:/\s]+):(?P<value>[^@/\s]+)@"),
     re.compile(r"(?i)(authorization:\s*(?:bearer|token)\s+)"
                r"(?P<value>\$\([^()\n]*\)|`[^`\n]*`|\S+)"),
 ]
@@ -66,7 +50,6 @@ _UNCERTAIN_MARKER = " <redacted?>"
 
 
 def _mask_keep_reference(pattern, masker, text, uncertain_lines):
-    """命中值若是变量引用/占位符则原样保留；若是混合不确定值则保留并登记行号待标记。"""
 
     def _repl(m):
         value = m.groupdict().get("value")
@@ -82,7 +65,6 @@ def _mask_keep_reference(pattern, masker, text, uncertain_lines):
 
 
 def _mark_uncertain(text, uncertain_lines):
-    """在含混合不确定值的行尾追加轻量标记（一次，保持幂等）。"""
     if not uncertain_lines:
         return text
     lines = text.split("\n")
@@ -93,11 +75,6 @@ def _mark_uncertain(text, uncertain_lines):
 
 
 def redact(text: str) -> str:
-    """把凭据类信息打码（幂等）。入库前调用，用户面查询时再兜一层。
-
-    变量引用 / 占位符不是真实密钥，原样保留；真实密钥字面量替换为 `***`；
-    字面量与变量混合、无法判定的值保留原文并在行尾加 `<redacted?>`。
-    """
     if not text:
         return ""
     s = str(text)
@@ -116,12 +93,6 @@ def _dedup_key(source: str, ts: str, level: str, component: str, task_id: str, m
 _TASK_RE = re.compile(r"\[task\s+(t_[0-9a-fA-F]{6,})\]")
 
 def extract_context(msg: str) -> Tuple[str, str]:
-    """从日志正文里抽 (task_id, repo_key)。
-
-    worker 的日志行自带上下文，形如：
-      `[task t_<task>] [seq=588|issue:#1|agent:coding|repo:gitcode:requiredsa/hello-html] ...`
-    抽出来才能把这条日志挂到仓库上（否则用户在用户面看不到它）。
-    """
     if not msg:
         return "", ""
     task_id = ""
@@ -135,10 +106,6 @@ def extract_context(msg: str) -> Tuple[str, str]:
     return task_id, repo_key
 
 def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int:
-    """批量入库（幂等：同 dedup_key 跳过）。返回**新写入**行数。
-
-    每条记录字段（缺省即空）：ts/level/component/source/trace_id/task_id/repo_key/runtime_id/msg/extra
-    """
     if not records:
         return 0
     from src.kernel.session_manager import _is_mysql_backend
@@ -149,14 +116,12 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
     for r in records:
         lvl = str(r.get("level") or "").strip().upper()
         if lvl not in _LEVELS:
-            continue                                    # 只落 W/E
+            continue
         msg = redact(r.get("msg") or r.get("message") or "")
         if not msg.strip():
             continue
         ts = str(r.get("ts") or "").strip()
         if ts:
-            # 统一成 ISO(UTC)：worker 上报的是本地时间字符串、主控是 ISO，混存会让
-            # ORDER BY ts / since-until 范围过滤失真（实测踩到）。解析不了就用当前时间。
             try:
                 from src.kernel.time_utils import normalize_event_time
                 _n = normalize_event_time(ts)
@@ -169,7 +134,7 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
         comp = str(r.get("component") or "")[:64]
         task_id = str(r.get("task_id") or "")
         repo_key = str(r.get("repo_key") or "")
-        if not task_id or not repo_key:                 # 正文里能抽就抽（worker 日志靠这个挂仓库）
+        if not task_id or not repo_key:
             _t, _rk = extract_context(msg)
             task_id = task_id or _t
             repo_key = repo_key or _rk
@@ -205,10 +170,9 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
             for row in rows:
                 try:
                     c.execute(ins, row)
-                    # INSERT IGNORE / OR IGNORE 命中唯一键时不报错也不插行 → 用 rowcount 计真实写入
                     n += int(c.rowcount if c.rowcount is not None else 1)
                 except Exception:
-                    pass                                # 单行冲突/超长不影响整批
+                    pass
             db.commit()
     except Exception as e:
         log.warning(f"obs_log ingest failed ({len(rows)} rows): {e}")
@@ -216,12 +180,6 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
     return n
 
 class ObsLogHandler:
-    """把主控进程的 WARNING/ERROR 日志异步落到 obs_log（不阻塞请求路径）。
-
-    - 有界队列，**队满即丢弃并计数**（宁可丢日志也不能拖慢主链路）
-    - 后台 daemon 线程攒批写入（≤100 条/次，1s 或队满触发）
-    - `OBS_LOG_DB=0` 整体关闭
-    """
 
     def __init__(self, maxsize: int = 2000) -> None:
         self.q: "queue.Queue" = queue.Queue(maxsize=maxsize)
@@ -282,13 +240,12 @@ def get_handler() -> ObsLogHandler:
     return _handler
 
 class _LoggingBridge:
-    """标准 logging.Handler：主控日志 → obs_log（只 W/E，只走队列，绝不在 emit 里抛）。"""
 
     def __init__(self) -> None:
         import logging as _logging
 
         class _H(_logging.Handler):
-            def emit(_self, record):                      # noqa: N805
+            def emit(_self, record):
                 try:
                     if record.levelno < _logging.WARNING:
                         return
@@ -309,15 +266,13 @@ class _LoggingBridge:
     def attach(self) -> None:
         import logging as _logging
         root = _logging.getLogger()
-        # 避免重复挂载（uvicorn reload / 多次启动）
         for h in root.handlers:
             if getattr(h, "_obs_log_bridge", False):
                 return
-        self.handler._obs_log_bridge = True                  # type: ignore[attr-defined]
+        self.handler._obs_log_bridge = True
         root.addHandler(self.handler)
 
 def install_master_logging() -> Dict[str, Any]:
-    """启动主控日志落库（env 可关）。返回状态，供启动日志打印。"""
     if not _DB_LOG_ENABLED:
         return {"enabled": False, "reason": "OBS_LOG_DB=0"}
     h = get_handler()
@@ -332,12 +287,6 @@ def _visible_repo_keys(user: Dict[str, Any]) -> List[str]:
 def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "",
           task_id: str = "", trace_id: str = "", q: str = "", since: str = "",
           until: str = "", limit: int = DEFAULT_LIMIT, offset: int = 0) -> Dict[str, Any]:
-    """用户面日志检索：**只返回可见仓库的日志**（无 repo 维度的主控日志不返回）。
-
-    越权 `repo` → 抛 RepoNotVisible（路由转 404）。
-    since/until 先归一到 UTC（带偏移/相对时长），非法输入抛 InvalidTimeRange
-    （路由转 400）；响应携带生效 since/until，空结果可自证过滤正确。
-    """
     from src.domains.insight.observability.overview import RepoNotVisible
     from src.domains.insight.observability.time_window import resolve_window
     from src.kernel.repo_key import to_repo_key
@@ -346,7 +295,7 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     since, until = resolve_window(since, until)
     visible = set(_visible_repo_keys(user))
     if repo:
-        want = set(repo_key_candidates(to_repo_key(repo)))  # S94/D69：候选集统一（S25 helper）
+        want = set(repo_key_candidates(to_repo_key(repo)))
         hit = sorted(want & visible)
         if not hit:
             raise RepoNotVisible(repo)
@@ -399,7 +348,7 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
             cols = [d[0] for d in c.description]
             for r in c.fetchall():
                 d = dict(zip(cols, r))
-                d["msg"] = redact(d.get("msg") or "")       # 兜底脱敏（老数据）
+                d["msg"] = redact(d.get("msg") or "")
                 items.append(d)
     except Exception as e:
         log.warning(f"obs_log query failed: {e}")
@@ -421,7 +370,6 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
 _last_cleanup = 0.0
 
 def cleanup(days: int = RETENTION_DAYS) -> int:
-    """清理超过留存期的日志。返回删除行数。"""
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
@@ -437,7 +385,6 @@ def cleanup(days: int = RETENTION_DAYS) -> int:
         return 0
 
 def maybe_cleanup(interval: int = CLEANUP_INTERVAL_SEC) -> int:
-    """按间隔限流清理（由采样循环每次调用）。"""
     global _last_cleanup
     now = time.time()
     if now - _last_cleanup < interval:
@@ -445,4 +392,4 @@ def maybe_cleanup(interval: int = CLEANUP_INTERVAL_SEC) -> int:
     _last_cleanup = now
     return cleanup()
 
-from src.kernel.repo_key import repo_key_candidates  # S94/D69：候选集统一
+from src.kernel.repo_key import repo_key_candidates

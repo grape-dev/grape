@@ -1,4 +1,3 @@
-"""托管细节加固：重名判定 / GitLab 建仓能力位 / hook 查询失败不重复建。"""
 from __future__ import annotations
 
 import pytest
@@ -9,7 +8,7 @@ from src.domains.mgmt.routes.templates import _is_duplicate_repo_error
 @pytest.mark.parametrize(
     "msg",
     [
-        "HTTP 400: {\"message\":{\"name\":[\"has already been taken\"]}}",  # GitLab 真实文案
+        "HTTP 400: {\"message\":{\"name\":[\"has already been taken\"]}}",
         "400 already been taken",
         "HTTP 409 conflict",
         "422 Unprocessable",
@@ -36,7 +35,6 @@ def test_other_errors_are_not_treated_as_duplicates(msg):
 
 
 def test_gitlab_card_declares_create_repo_options():
-    """能力位缺失时 auto_init=False 会被静默丢掉，模板推送就撞上平台生成的 README。"""
     from src.domains.runtime.vcs.platform_card import build_platform_card
     import json
     import pathlib
@@ -47,7 +45,6 @@ def test_gitlab_card_declares_create_repo_options():
 
 
 def test_gitlab_find_existing_webhook_does_not_swallow_failures(monkeypatch):
-    """查询失败若吞成 None，托管流程会再建一条同 URL 的重复 hook。"""
     from src.domains.mgmt.vcs.gitlab import GitLabProvider
     import src.kernel.vcs_gitlab_hooks as hooks
 
@@ -63,7 +60,6 @@ def test_gitlab_find_existing_webhook_does_not_swallow_failures(monkeypatch):
 
 
 def test_repair_host_reports_query_failure_instead_of_creating(monkeypatch):
-    """托管修复入口不得在查询失败后继续建 hook。"""
     import inspect
 
     from src.domains.mgmt.routes import repos as repos_mod
@@ -74,5 +70,4 @@ def test_repair_host_reports_query_failure_instead_of_creating(monkeypatch):
 
 @pytest.mark.parametrize("msg", ["port 1409 refused", "commit 44229f", "id=4220"])
 def test_status_code_substrings_are_not_duplicates(msg):
-    """上游错误体里的数字不能被当成 409/422 重名信号。"""
     assert _is_duplicate_repo_error(msg) is False

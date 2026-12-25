@@ -1,7 +1,3 @@
-"""唯一队列全链路：probe/scan/cleanup/validate_cred 同表入队 → claim → 完成。
-
-并入 worker_job_retry_dlq（退避 / DLQ / redrive）、worker_job_admin_api（运维面端点）、
-worker_job_trace_id（A13 enqueue/claim/report 真实 span 与 traceparent 贯穿）。"""
 from __future__ import annotations
 
 import inspect
@@ -9,7 +5,6 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-# 合并导入（来自并入的同族测试文件）
 import pytest
 
 import src.domains.mgmt.public as mg
@@ -187,9 +182,6 @@ def test_four_job_types_share_one_queue(monkeypatch):
         _cleanup(pid, names=(_NAME,))
 
 
-# ---------------------------------------------------------------------------
-# probe_claim_rate 纯派生：同 key / 同窗口 / 同 limit；claim 必写 claimed_at
-# ---------------------------------------------------------------------------
 
 def _mk_claim_job(provider_id: str, credential_id: int, claimed_at: str) -> str:
     from src.kernel.session_manager import db, db_lock
@@ -225,15 +217,12 @@ def test_claim_rate_limit_derived_from_worker_jobs(monkeypatch):
     stale = (now - timedelta(seconds=600)).isoformat()
     _purge_jobs(pid)
     try:
-        # 1) 窗口内已有一次 claim → 拒绝（limit=1）
         jid = _mk_claim_job(pid, cid, fresh)
         denied = acquire_probe_claim_slot(cid, 2.0)
         assert denied["allowed"] is False and denied["retry_after"] >= 1
 
-        # 2) 不同 credential 互不影响
         assert acquire_probe_claim_slot(other_cid, 2.0)["allowed"] is True
 
-        # 3) 窗口过期 → 放行
         with db_lock:
             c = db.cursor()
             c.execute("UPDATE grape_t_sandbox_worker_jobs SET claimed_at=? WHERE id=?",
@@ -241,7 +230,6 @@ def test_claim_rate_limit_derived_from_worker_jobs(monkeypatch):
             db.commit()
         assert acquire_probe_claim_slot(cid, 2.0)["allowed"] is True
 
-        # 4) 同窗口内第二条 + limit=2：放行；第三条拒绝
         monkeypatch.setenv("PROBE_CLAIM_MAX_PER_WINDOW", "2")
         j2 = _mk_claim_job(pid, cid, fresh)
         assert acquire_probe_claim_slot(cid, 2.0)["allowed"] is True
@@ -249,10 +237,8 @@ def test_claim_rate_limit_derived_from_worker_jobs(monkeypatch):
         assert acquire_probe_claim_slot(cid, 2.0)["allowed"] is False
         monkeypatch.delenv("PROBE_CLAIM_MAX_PER_WINDOW", raising=False)
 
-        # 5) interval=0 关闭限速
         assert acquire_probe_claim_slot(cid, 0)["allowed"] is True
 
-        # 6) 旧表零引用：实现不得读 probe_claim_rate / provider_workers 限速列
         src = inspect.getsource(acquire_probe_claim_slot)
         assert "probe_claim_rate" not in src
         assert "last_claim_at" not in src and "claim_count" not in src
@@ -263,15 +249,11 @@ def test_claim_rate_limit_derived_from_worker_jobs(monkeypatch):
 
 
 def test_claim_writes_claimed_at_in_same_update():
-    """claim 必须同时写 claim_credential_id 与 claimed_at（限速派生的事实来源）。"""
     from src.domains.mgmt.public import claim_sandbox_probe_job
     src = inspect.getsource(claim_sandbox_probe_job)
     assert "claim_credential_id=?, claimed_at=?" in src
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_worker_job_retry_dlq.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 PID = "dlq-prov"
 
@@ -310,7 +292,6 @@ def _report(job_id: str, status: str = "failed", **kw):
 
 
 def _ready(job_id: str) -> None:
-    """把退避到期时间拨到过去（模拟时间前进），让 job 可再次 claim。"""
     with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("UPDATE grape_t_sandbox_worker_jobs SET next_attempt_at=? WHERE id=?",
                   (_now(-1), job_id))
@@ -328,9 +309,7 @@ def test_failed_report_schedules_backoff_retry(_setup):
     assert row["status"] == "queued"
     assert row["next_attempt_at"], "失败必须写退避到期时间"
     assert row["error"].startswith("transient boom")
-    # 退避未到期：不投递（不是丢单）
     assert _claim() == []
-    # 到期后可再次 claim，attempt 递增
     _ready(job_id)
     jobs2 = _claim()
     assert jobs2 and jobs2[0]["job_id"] == job_id and jobs2[0]["attempt"] == 2
@@ -351,7 +330,6 @@ def test_retry_exhaustion_moves_to_dead_letter(_setup):
     row = _job(job_id)
     assert row["status"] == "dead_letter"
     assert row["dead_letter"] is True and row["dead_letter_at"]
-    # 超限后不再被 claim（不会空转）
     assert _claim() == []
 
 
@@ -396,9 +374,6 @@ def test_redrive_rejects_running_job(_setup):
     assert out["redriven"] is False
     assert "not redrivable" in (out.get("error") or "")
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_worker_job_admin_api.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 PID_ADMINAPI = "jobapi-prov"
 
@@ -500,7 +475,6 @@ def test_worker_job_metrics_are_registered(_seed):
     assert _worker_job_extra_metric(_JOB_DURATION_HIST, "histogram") is not None
     assert _worker_job_extra_metric(_JOB_RETRY_COUNTER, "counter") is not None
     assert _worker_job_extra_metric(_JOB_DLQ_COUNTER, "counter") is not None
-    # 埋点调用不得抛（任务主流程不依赖指标）
     refresh_worker_job_queue_gauge()
     _record_worker_job_claim(0.01)
     _record_worker_job_duration("missing-job", "health", "succeeded")
@@ -509,7 +483,6 @@ def test_worker_job_metrics_are_registered(_seed):
 
 
 def test_scan_job_counts_are_exposed_by_scan_job_api(_seed):
-    """scan job 与 API 同口径（added/disabled/updated），executor 标注 worker。"""
     from src.domains.mgmt.admin.global_workers_routes import admin_get_scan_job
     with db_registry.cursor_for("mgmt", write=True) as c:
         c.execute("DELETE FROM grape_t_sandbox_worker_jobs "
@@ -524,9 +497,6 @@ def test_scan_job_counts_are_exposed_by_scan_job_api(_seed):
     assert out["added"] == 1 and out["disabled"] == 1 and out["updated"] == 1
     assert out["executor"] == "worker"
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_worker_job_trace_id.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 PID_TRACE = "a13-trace-prov"
 
@@ -571,7 +541,6 @@ def _setup_trace():
 
 @pytest.fixture
 def exported_spans(monkeypatch):
-    """装一个只导到内存的 TracerProvider，并显式打开 OTel 开关（不连网）。"""
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -604,7 +573,6 @@ def _only(spans, name: str):
 
 
 def test_enqueue_claim_report_spans_are_real_and_linked(exported_spans, _setup_trace):
-    """三段 span 真实创建，属性正确，且 parent 链 enqueue → claim → report。"""
     job_id = mg.enqueue_sandbox_worker_job(
         PID_TRACE, "health", "tester", payload={"note": "keep-me"})
     payload = _payload_of(job_id)
@@ -633,7 +601,6 @@ def test_enqueue_claim_report_spans_are_real_and_linked(exported_spans, _setup_t
     assert claim.attributes.get("job_type") == "health"
     assert claim.attributes.get("job_id") == job_id
     assert claim.attributes.get("trace_id") == trace_id
-    # claim 返回给 Worker 的 payload：trace id 不变，traceparent 指向 claim span。
     claim_tp = _parse_traceparent(jobs[0]["payload"]["_traceparent"])
     assert claim_tp["trace"] == trace_id
     assert claim_tp["span"] == _hex(claim.context.span_id, 16)
@@ -656,7 +623,6 @@ def test_enqueue_claim_report_spans_are_real_and_linked(exported_spans, _setup_t
 
 
 def test_traceparent_payload_roundtrip_keeps_same_trace_id(exported_spans, _setup_trace):
-    """traceparent 在 payload 往返中只有 span_id 变化，trace_id 必须恒定。"""
     job_id = mg.enqueue_sandbox_worker_job(PID_TRACE, "health", "tester")
     enq_payload = _payload_of(job_id)
     enq_tp = _parse_traceparent(enq_payload["_traceparent"])
@@ -677,11 +643,9 @@ def test_traceparent_payload_roundtrip_keeps_same_trace_id(exported_spans, _setu
 
 
 def test_unconfigured_endpoint_is_noop_and_flow_still_works(monkeypatch, exported_spans, _setup_trace):
-    """未配置端点：不创建 span、不写 traceparent，任务链路照常成功（fail-open）。"""
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
     monkeypatch.delenv("RUNTIME_TOKEN", raising=False)
     monkeypatch.delenv("RUNTIME_SERVER_URL", raising=False)
-    # no-op 路径不得为了埋点再读一次 payload（零额外 SQL）。
     monkeypatch.setattr(
         "src.domains.mgmt.public._worker_job_trace_context",
         lambda *_a, **_k: (_ for _ in ()).throw(
@@ -709,7 +673,6 @@ def test_unconfigured_endpoint_is_noop_and_flow_still_works(monkeypatch, exporte
 
 
 def test_probe_enqueue_helper_embeds_real_trace_context(exported_spans, _setup_trace):
-    """管理端 probe 入队走 _insert_probe_job_if_absent，也必须带 span/traceparent。"""
     from src.domains.mgmt.admin.global_workers_probe import _insert_probe_job_if_absent
 
     job_id = "a13-trace-probe-job"
@@ -728,7 +691,6 @@ def test_probe_enqueue_helper_embeds_real_trace_context(exported_spans, _setup_t
 
 
 def test_worker_job_profile_labels_are_captured(monkeypatch, _setup_trace):
-    """Pyroscope 标签：feature_profile 收到 provider_id/job_type（不含高基数 job_id）。"""
     import src.kernel.profiling as profiling
 
     captured = {}
@@ -746,7 +708,6 @@ def test_worker_job_profile_labels_are_captured(monkeypatch, _setup_trace):
 
 
 def test_profiling_unconfigured_is_noop(monkeypatch, _setup_trace):
-    """未配置 Pyroscope 地址时 feature_profile 返回 nullcontext（零副作用）。"""
     import src.kernel.profiling as profiling
 
     monkeypatch.setattr(profiling, "_configured", False)

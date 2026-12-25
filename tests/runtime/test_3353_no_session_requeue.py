@@ -1,12 +1,3 @@
-"""Issue #6507：认领后引擎会话未启动 → 超阈值一次性收敛为引擎启动失败终态。
-
-背景：worker 认领任务后引擎进程从未拉起（runtime_session_id 为空、无 task_messages），
-旧逻辑先原地回队重派，超限才判死，重派期间同一引擎反复认领同一任务直至
-AttemptsExhausted。修复后：
-- started_at 超 CLAIM_NO_SESSION_FAIL_SECONDS 且会话为空 → 直接 failed 终态；
-- busy_slot 归还、事件 failed，failure_info.error_type 为引擎启动失败专用值；
-- 未超阈值不判死；已终态任务幂等跳过。
-"""
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -115,7 +106,6 @@ def test_within_threshold_not_touched():
 
 
 def test_ghost_running_without_started_at_reports_waited_from_created_at():
-    """started_at 为空的 ghost running 行按 created_at 判超阈值，判死文案须带 waited 证据。"""
     _seed(attempts=0, seconds_ago=300)
     with db_lock:
         c = db.cursor()

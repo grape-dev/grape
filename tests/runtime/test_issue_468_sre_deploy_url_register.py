@@ -1,13 +1,3 @@
-"""Issue #468: SRE 完成后 deploy_url 自动登记（双路径统一）测试。
-
-覆盖：
-- register_sre_deploy_url 共享函数：结构化 artifacts/issue_summary 命中、
-  完整 URL 正则回落（资源路径不截断）、非法/超长 URL 拒绝、
-  未知 repo_key / 空 result_text 不写库、幂等。
-- complete_task() 远程收尾路径钩子：sre 成功登记、非 sre / 失败不触发。
-
-模式：仿 test_task_complete.py（独立测试库 + agent_tasks 种子）。
-"""
 import os
 import sys
 
@@ -60,7 +50,6 @@ def _register(result_text):
     return register_sre_deploy_url(REPO, result_text)
 
 
-# ===== 结构化优先 =====
 
 def test_structured_artifacts_hit():
     import json
@@ -89,11 +78,8 @@ def test_structured_artifacts_string_hit():
     assert _register(text) == "https://a.example.com/x"
 
 
-# ===== 正则回落：完整路径不截断 =====
 
 def test_regex_fallback_full_path_not_truncated():
-    """旧正则会把 https://proxy.example.com:443/tunnel/abc/index.html 截成
-    https://proxy.example.com:443/ —— 修复后必须保留完整资源路径。"""
     text = "部署完成，访问地址：https://proxy.example.com:443/tunnel/abc/index.html 请验收。"
     assert _register(text) == "https://proxy.example.com:443/tunnel/abc/index.html"
     assert _deploy_url() == "https://proxy.example.com:443/tunnel/abc/index.html"
@@ -104,7 +90,6 @@ def test_regex_fallback_plain_host():
     assert _deploy_url() == "http://1.2.3.4:8080"
 
 
-# ===== 校验拒绝 =====
 
 def test_reject_non_http_scheme():
     assert _register("javascript:alert(1)") == ""
@@ -132,7 +117,6 @@ def test_unknown_repo_key_returns_empty():
     assert register_sre_deploy_url("gitcode:nobody/none", "http://x.example.com") == ""
 
 
-# ===== 幂等 =====
 
 def test_idempotent_reregister():
     url = "https://stable.example.com/app"
@@ -141,7 +125,6 @@ def test_idempotent_reregister():
     assert _deploy_url() == url
 
 
-# ===== complete_task() 远程收尾路径钩子 =====
 
 def _seed_task(agent_type="sre"):
     with db_lock:
@@ -155,7 +138,6 @@ def _seed_task(agent_type="sre"):
 
 @pytest.fixture()
 def _quiet_remote_hooks(monkeypatch):
-    """屏蔽 complete_task 远程钩子中的外呼副作用（回帖/评论同步），只保留登记钩子。"""
     monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._post_result_to_issue", lambda *a, **k: None)
     monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._sync_issue_comments_to_conversation", lambda *a, **k: None)
     monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._post_subtask_completion_to_parent", lambda *a, **k: None)

@@ -1,11 +1,3 @@
-"""Issue #6864 收口路径行为回归：行锁等待有界化 + 健康分缺列降级读。
-
-覆盖：
-1. set_task_signal 在 db-busy（locked/1205）时必须上抛（#5439/#6292 口径），
-   不得吞成 False → 路由回 already 假成功（BASE 上吞 → 红）；
-2. 存量库缺 zero_delivery_tasks 列时 get_health_score 降级旧列集读档、
-   不落入 _compute_and_persist 现算风暴（BASE 上 1054 → 现算 → 红）。
-"""
 import contextlib
 import sqlite3
 
@@ -16,7 +8,6 @@ from src.domains.runtime.engine import service
 
 
 class _RaisingConn:
-    """所有 execute 都抛 db-busy 的假 _rt_db（模拟 InnoDB 行锁等待超时）。"""
 
     def cursor(self):
         return _RaisingCursor()
@@ -69,7 +60,6 @@ def legacy_scores_db(monkeypatch):
 
 
 class _RestoreFailCursor:
-    """SET 生效、还原恒失败的假游标；UPDATE 返回真实命中一行。"""
 
     def __init__(self):
         self.rowcount = 0
@@ -97,7 +87,6 @@ class _RestoreFailCursor:
 
 
 def test_write_point_keeps_pending_write_when_restore_fails(monkeypatch):
-    """QA R1：还原 SET 失败不得回滚调用方尚未提交的写入，否则 commit 空转、结果静默丢。"""
     import src.kernel.session_manager as sm
     from src.domains.runtime import event_store as es
 
@@ -143,10 +132,8 @@ def test_get_health_score_legacy_schema_no_compute_storm(legacy_scores_db, monke
     assert not computed, "缺列触发 _compute_and_persist 现算风暴（Issue #6864 现场 69 次/40min）"
 
 
-# ===== QA 第 5 轮审查整改（CS1-14 / CS3-01 / CS3-02）回归 =====
 
 class _SchemaCursor:
-    """真实 sqlite 游标外面套一层：主列集查询按需抛缺列/DB busy，并记账查询次数。"""
 
     def __init__(self, conn, fail_mode="missing_column"):
         self._conn = conn
@@ -188,7 +175,6 @@ class _SchemaConn:
         self.fail_mode = fail_mode
 
     def cursor(self):
-        # 保持同一个游标对象，便于跨调用累计查询次数（模拟长连接的降级窗口）
         if self.cursor_obj is None:
             self.cursor_obj = _SchemaCursor(self._conn, self.fail_mode)
         return self.cursor_obj
@@ -199,7 +185,6 @@ def _reset_legacy_window():
 
 
 def test_missing_column_degrade_only_once_per_window(legacy_scores_db, monkeypatch):
-    """CS3-01：缺列只探测一次，窗口内直读旧列集，不再每次都先打一条注定 1054 的 SELECT。"""
     _reset_legacy_window()
     conn = _SchemaConn(legacy_scores_db, "missing_column")
     monkeypatch.setattr(hs, "_db", lambda: conn)
@@ -216,7 +201,6 @@ def test_missing_column_degrade_only_once_per_window(legacy_scores_db, monkeypat
 
 
 def test_non_missing_column_error_does_not_degrade(legacy_scores_db, monkeypatch):
-    """CS3-02：DB busy / 连接异常不得被降级读掩盖成「读到旧档」，须回落现算路径。"""
     _reset_legacy_window()
     conn = _SchemaConn(legacy_scores_db, "db_busy")
     computed = []
@@ -233,7 +217,6 @@ def test_non_missing_column_error_does_not_degrade(legacy_scores_db, monkeypatch
 
 
 def test_score_row_mapping_is_single_source(legacy_scores_db, monkeypatch):
-    """CS1-14：主列集与旧列集共用同一份映射，缺的新列取默认值而非 KeyError。"""
     full_row = (88, 10, 1, 9, 1, 0.1, "failed", 7, "2026-12-15", 1, "2026-12-15", 2)
     legacy_row = full_row[:9]
     full = hs._score_row_to_dict(7, full_row, hs._SCORE_READ_COLS)
@@ -244,10 +227,8 @@ def test_score_row_mapping_is_single_source(legacy_scores_db, monkeypatch):
     assert legacy["health_score"] == 88 and legacy["last_status"] == "failed"
 
 
-# ===== QA 第 6 轮审查整改（F1 终态写 rowcount 语义 / F2 db-busy 回滚）回归 =====
 
 class _MySQLRowSemCursor:
-    """真 MySQL 语义假游标：每条 execute 都重置 rowcount（含 bounded_lock_wait 的还原 SET）。"""
 
     def __init__(self, started_at):
         self.started_at = started_at
@@ -303,7 +284,6 @@ def _patch_mysql_service(monkeypatch, conn):
 
 
 def test_update_task_status_reads_rowcount_inside_bounded_wait(monkeypatch):
-    """F1：带 expect_started_at 的终态写，UPDATE 命中 1 行时不得被还原 SET 的 rowcount=0 早退。"""
     started = "2026-12-15T00:00:00+00:00"
     cur = _MySQLRowSemCursor(started)
     conn = _RecordingConn(cur)
@@ -329,7 +309,6 @@ class _RollbackRecordingConn:
 
 
 def test_set_task_signal_rolls_back_on_db_busy(monkeypatch):
-    """F2：db-busy 上抛前必须回滚，事务与行锁不得随连接带出 db_lock。"""
     conn = _RollbackRecordingConn()
     monkeypatch.setattr(service, "_rt_db", conn)
     with pytest.raises(sqlite3.OperationalError):

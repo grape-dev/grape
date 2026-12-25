@@ -1,19 +1,3 @@
-"""Static guards for sandbox list semantics (terminal / residual / task / status).
-
-Rules:
-- header is "最后更新"; terminal freshness is "已结束", never `unknown`;
-- running with no task/template gets a compact "疑似残留" warning with popover;
-- task column humanizes probe ledgers: `探测任务 #8位` / legacy variant, raw id in title;
-- template column has no "Probe（历史）" label; missing template is `—`;
-- terminal rows show status labels (已关闭/已丢失/关闭失败) and NO separate 已对账 pill;
-  platform confirmation stays in the status tooltip; every state-machine value has a
-  Chinese label (never the raw English value);
-- live/creation failures (running / kill_failed / failed / setup_failed) expose a small
-  exclamation button whose popover shows the full last_error; an empty error renders
-  nothing and no full-width red strip is used anymore;
-- sandboxStats is derived from the real state machine (no fake `failed` bucket);
-- probe polling consumes only `job_type=probe` payloads and never keys `probeJobs` by "".
-"""
 import json
 import re
 from pathlib import Path
@@ -22,9 +6,6 @@ REPO = Path(__file__).resolve().parents[2]
 VUE = REPO / "src/api/frontend/app/src/views/AdminGlobalWorkersTabs.vue"
 LOCALES = REPO / "src" / "api" / "frontend" / "shell" / "locales"
 
-# 沙箱列表语义分布在 SandboxPanel.vue（模板）、TemplatePanel.vue（探测列/弹层）、
-# RiskPopover.vue（紧凑弹层）、display.js（状态/任务/终态推导）、useGlobalWorkersData.js
-# （状态机计数）与 useGlobalWorkersActions.js（轮询/动作）：守卫按整页源集合断言。
 APP = VUE.parent.parent
 VIEW_COMPONENTS = VUE.parent / "components"
 GW_SPLIT = VIEW_COMPONENTS / "AdminGlobalWorkers"
@@ -42,23 +23,14 @@ SPLIT_SOURCES = (
 
 
 def _gw(lang: str) -> dict:
-    """Global Workers 文案的载体：shell/locales/{zh,en}/admin.json 的
-    admin.global_workers.*（PR #4478 复审要求的「迁进语言包」，后续单已迁完）。
-    守卫直接读真实语言包，不再读已删除的 lib/adminGlobalWorkersText.js。"""
     return json.loads((LOCALES / lang / "admin.json").read_text(encoding="utf-8"))["global_workers"]
 
 
 def _gw_text(lang: str) -> str:
-    """该语言 global_workers 的全部文案（给「某串不得出现」这类断言用）。"""
     return "\n".join(_gw(lang).values())
 
 
 def _locale_text() -> str:
-    """zh+en 的 admin.global_workers 词条原文（JSON 形态）。
-
-    只取本页命名空间：整包原文会把其它模块既有的符号（如 admin.page 里的 ⚠）
-    带进 emoji 守卫的扫描面，造成与本页无关的假红。
-    """
     return "\n".join(json.dumps(_gw(lang), ensure_ascii=False) for lang in ("zh", "en"))
 
 EMOJI = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F]")
@@ -103,14 +75,12 @@ def test_probe_task_is_humanized_and_template_has_no_probe_label():
     body = src.split("function sandboxTaskDisplay(s)", 1)[1].split("\n}", 1)[0]
     assert "startsWith('probe:')" in body and "startsWith('probe-')" in body
     assert "raw.slice(6, 14)" in body
-    # 新 Probe 行 task_id 为空：标签由服务端 origin_kind/origin_job_id 驱动。
     assert "s.origin_kind" in body and "originJob.slice(0, 8)" in body
     assert _gw("zh")["sandbox_task_probe"] == "探测任务 #{id}"
     assert _gw("zh")["sandbox_task_probe_legacy"] == "探测任务（历史） #{id}"
     assert _gw("zh")["sandbox_task_label"] == "任务"
     assert '{{ sandboxTaskDisplay(s).label }}' in src
     assert ':title="s.task_id || s.origin_job_id || \'\'"' in src, "task_id/origin_job_id 必须在 title"
-    # 模板列不再显示 Probe（历史），无模板就是 —
     assert "Probe（历史）" not in src
     assert "isProbeWithoutTemplate" not in src
     assert "sandbox_template_probe_history" not in src
@@ -129,7 +99,6 @@ def test_terminal_status_labels_and_no_reconciled_pill():
     assert ':title="sandboxStatusTitle(s)"' in src
     assert _gw("zh")["sandbox_terminal_tooltip"] == "终态已对账；平台确认信息：{err}"
     assert "function sandboxStatusTitle(s)" in src
-    # 不再有独立的“已对账 / 404 确认”可见 pill 或文案
     assert "gw-reconciled" not in src
     assert "sandbox_reconciled" not in _gw("zh")
     assert "sandbox_notfound_confirmed" not in src
@@ -168,7 +137,6 @@ def test_sandbox_stats_match_real_state_machine():
     stats = src.split("const sandboxStats = computed(", 1)[1].split("const loading = ref(false)", 1)[0]
     assert "sandboxStateText(k)" in stats
     assert "sandbox_failed" not in stats
-    # 统计按钮计数仍来自 API counts，不硬编码数字。
     assert "sandboxCounts.value" in stats
     assert "sandboxGrandTotal.value" in stats
 
@@ -181,7 +149,6 @@ def test_sandbox_error_is_compact_popover():
     assert "'setup_failed'" in body, "setup_failed 也必须能看到原因"
     sandbox_rows = src.split('v-for="s in sandboxRows"', 1)[1].split("</tr>", 1)[0]
     assert 'v-if="showSandboxError(s) && s.last_error"' in sandbox_rows, "错误为空不得渲染按钮"
-    # 复用现有感叹号按钮 + 风险弹层：点击看完整 last_error，不是只 hover title。
     assert "gw-risk-btn is-danger gw-risk-btn-sm gw-sandbox-error-btn" in sandbox_rows
     assert "toggleRiskPop('sandbox-error-' + s.sandbox_id" in sandbox_rows
     assert "tr('sandbox_error_title'), s.last_error" in sandbox_rows
@@ -189,7 +156,6 @@ def test_sandbox_error_is_compact_popover():
     assert ':aria-expanded="riskPop.open && riskPop.key === \'sandbox-error-\' + s.sandbox_id"' in sandbox_rows
     assert "<use href=\"#gw-i-warn\"/>" in sandbox_rows
     assert ":title=\"s.last_error\"" not in sandbox_rows, "完整错误不能只靠 title"
-    # 不再铺大块红条
     assert "gw-probe-error" not in sandbox_rows
     assert _gw("zh")["sandbox_error_title"] == "沙箱错误"
     assert _gw("zh")["sandbox_error_tip"] == "查看完整错误原因"
@@ -212,7 +178,6 @@ def test_probe_polling_only_consumes_probe_jobs():
     assert "if (!tid) continue" in poll, "无模板键的维护 job 不得落到空串 key"
     assert "ensureProbePolling()" in poll and "clearProbePolling()" in poll
     assert "probeJobs['']" not in src and 'probeJobs[""]' not in src
-    # 维护 job 的 template_db_id 为空，不得让轮询永不停止。
     assert "probeJobTemplateKey" in src
 
 

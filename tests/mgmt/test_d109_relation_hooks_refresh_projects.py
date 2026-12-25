@@ -1,16 +1,3 @@
-"""关系变更后的"项目列表刷新"行为守卫（P1-3，2026-11-14 补证后修复）。
-
-缺陷：`hooks._kick_user_projects_refresh` 内部写死 `invalidate_user_repos(int(user_id))`，
-而 grape_accounts 主键自 D105 起是 UUIDv7 字符串 → `int("01a1d…")` 必抛 ValueError，
-被 `_do()` 的 except 吞成一条 warning。结果：OAuth 登录/绑定/PAT 变更后
-`user_repos.synced_at` 从不置空，仓库列表要等 30 分钟 TTL 才更新。
-
-守卫要求（用户明确）：**不 mock `_kick_user_projects_refresh`**、用真实 uuid7 id
-走完整 hooks 入口，断言 `user_repos.synced_at` 被置 NULL。
-
-原用例 `test_login_kicks_projects_refresh` monkeypatch 了该函数本身，只断言"被调用"，
-函数体从未执行——本文件补上这一层。
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -26,13 +13,12 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.api.platform_object_ddl import PLATFORM_OBJECT_DDL  # noqa: E402
+from src.api.platform_object_ddl import PLATFORM_OBJECT_DDL
 
 REPO_SQL = "gitee:yang-aiwu-new/livefire-tpl-verify-1010"
 
 
 class _SqliteDB:
-    """把 sqlite 连接包成 user/db.py 需要的 db 接口（cursor/commit）。"""
 
     def __init__(self, conn: sqlite3.Connection):
         self._conn = conn
@@ -57,7 +43,6 @@ class _Passthrough:
 
 @pytest.fixture()
 def env(monkeypatch, tmp_path):
-    """平台对象表（关系行）+ user_repos 缓存表，同一进程内可写。"""
     engine = create_engine("sqlite://")
     raw = engine.raw_connection()
     raw.executescript(PLATFORM_OBJECT_DDL)
@@ -73,8 +58,6 @@ def env(monkeypatch, tmp_path):
     ))
     s.commit()
 
-    # 刷新在 daemon 线程里执行 → 连接必须允许跨线程（SQLite 默认禁止，
-    # 否则异常会被 _do() 的 except 吞成 warning，测试假绿）
     conn = sqlite3.connect(tmp_path / "user_repos.db", check_same_thread=False)
     conn.execute(
         "CREATE TABLE user_repos (user_id TEXT NOT NULL, repo_key TEXT NOT NULL,"
@@ -85,7 +68,6 @@ def env(monkeypatch, tmp_path):
 
     import src.domains.mgmt.user.db as udb
 
-    # 2026-11-16 rebase 后该域一律走 _mg_db 域代理（基线归位），只 patch db 拦不住写入
     _fake = _SqliteDB(conn)
     monkeypatch.setattr(udb, "db", _fake, raising=False)
     monkeypatch.setattr(udb, "_mg_db", _fake, raising=False)
@@ -122,8 +104,7 @@ def _drain_refresh_threads(timeout: float = 5.0) -> None:
 
 
 def test_uuid_user_pat_saved_invalidates_projects_cache(env):
-    """真实 uuid7 id（不 mock 刷新函数）：on_pat_saved 后 synced_at 必须被置 NULL。"""
-    from src.kernel.id_gen import uuid7_str  # 与 grape_account_db 同源
+    from src.kernel.id_gen import uuid7_str
 
     conn, _s, hooks = env
     uid = str(uuid7_str())
@@ -154,7 +135,6 @@ def test_uuid_user_oauth_login_invalidates_projects_cache(env):
 
 
 def test_legacy_numeric_string_id_still_works(env):
-    """存量整型 id 字符串化（如 '33'）不能被这次修复破坏。"""
     conn, _s, hooks = env
     uid = "33"
     _seed_cached_repos(conn, uid)

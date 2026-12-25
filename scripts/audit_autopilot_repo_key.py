@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""盘点 repo_key 为空的 autopilot 任务（只读，Issue #7395）。
-
-空 repo_key 的任务无法做仓库归属校验，本脚本只统计与列出清单，供用户决定后续
-处置；不迁移、不停用、不写库。
-
-用法（在部署树上跑，需带运行时环境变量以连到目标库）：
-
-    set -a && . /etc/grape/grape.env && set +a
-    /root/grape/.venv/bin/python3 scripts/audit_autopilot_repo_key.py
-    # 机器可读：--json
-"""
 from __future__ import annotations
 
 import argparse
@@ -29,7 +18,6 @@ _SQL = (
 
 
 def fetch_empty_repo_key_tasks(conn) -> list[dict]:
-    """查询 repo_key 为空的任务；只读，不提交任何写入。"""
     c = conn.cursor()
     rows = c.execute(_SQL).fetchall()
     return [dict(zip(_COLUMNS, row)) for row in rows]

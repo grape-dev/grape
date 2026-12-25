@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #1312: backfill admin_action audit events with real business ownership.
-
-Default is dry-run. Use --apply to write, --normalize-unrelated to rewrite
-issue_id='#0' rows to '', and --rollback <backup> to restore a normalize run.
-
-Usage:
-    python3 scripts/backfill_admin_action_issue_id.py
-    python3 scripts/backfill_admin_action_issue_id.py --apply
-    python3 scripts/backfill_admin_action_issue_id.py --normalize-unrelated --apply
-    python3 scripts/backfill_admin_action_issue_id.py --rollback <backup.json>
-"""
 import argparse
 import json
 import os

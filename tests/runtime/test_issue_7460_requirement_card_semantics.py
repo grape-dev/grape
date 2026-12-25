@@ -1,22 +1,3 @@
-"""Issue #7460：纯 VCS Issue（存在但无需求卡片）的 detail/events 结构化语义。
-
-生产现象：`grape issues detail` 对无需求卡片的 Issue 返回 rc=0 且卡片字段全空，
-`grape issues events` 无结构化错误/空事件语义，调用方无法区分「无卡片」「不存在」
-「查询失败」三态。
-
-Seam：HTTP 路由层（TestClient），VCS 外呼在既有 seam（`_vcs_issue_lookup` /
-`event_pipeline.fetch_issue_via_vcs`）处 patch，不外呼真实平台。
-
-覆盖：
-- VCS 侧存在但无卡片：detail 200 + `code=not_requirement_card`（卡片字段仍可读）；
-  events 200 空事件流 + `code=not_requirement_card` + `source=vcs`，stdout 恒合法 JSON
-- 仅内部事件命中、无 `issue` 卡片行：detail/events 同样标注 `not_requirement_card`（ledger 来源，空/非空事件流）
-- 仅 issue_state 兜底行、无 `issue` 卡片行：events 空事件流同样标注 `source=ledger`
-- VCS 明确不存在：detail/events 均 404 `error_code=issue_not_found`
-- 存在性无法核实（查询失败）：detail/events 均 404 `error_code=internal_sync_missing`
-- #6168 不回退：已登记卡片无事件仍返回 200 空事件流（source=ledger，无卡片缺失 code）
-- 正常路径：已登记卡片 + 事件，detail/events 结构不变
-"""
 import json
 import os
 import sys
@@ -145,7 +126,7 @@ def _events(number):
 
 
 def _assert_valid_json(resp):
-    body = json.loads(resp.text)  # stdout 契约：响应体恒为合法 JSON
+    body = json.loads(resp.text)
     assert isinstance(body, dict)
     return body
 
@@ -163,7 +144,6 @@ class TestVcsOnlyIssueWithoutCard:
         assert d["requirement_card"]["source"] == "vcs"
         assert d["source"] == "vcs"
         assert d["issue_id"] is None
-        # 不再「字段全 null」：VCS 原文仍可读。
         assert d["title"] == "外部托管仓存量需求"
 
     def test_events_empty_stream_is_structured_json(self, monkeypatch):
@@ -206,7 +186,6 @@ class TestLedgerEventsWithoutCard:
         assert d["requirement_card"]["exists"] is False
         assert d["requirement_card"]["source"] == "ledger"
         assert d["issue_id"] is None
-        # 事件仍可读，字段不全空。
         assert d["events_count"] == 1
         assert d["title"] == "事件标题"
 

@@ -1,12 +1,3 @@
-"""IM 引擎装配层测试（Issue #825 P1 接线收尾）。
-
-覆盖验收项：
-  - 开关两态（env / 覆盖文件 → 秒级切回的开关读取）；
-  - Router 六注入点集成（真实 sqlite 落库：绑定/持久化+dedup 同事务/命令/agent 双轨/表情回执）；
-  - 回滚路径（mode 翻转 → stop 新引擎）；
-  - 租约键契约（A2 M3：键即 installation 键，无翻译层）；
-  - 001 迁移幂等重跑。
-"""
 import asyncio
 import importlib.util
 import json
@@ -27,7 +18,6 @@ from src.domains.runtime.im.engine_wiring import (
 )
 
 
-# ---------------------------------------------------------------- fixtures
 
 def _legacy_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(
@@ -58,13 +48,12 @@ def db_path(tmp_path):
         "INSERT INTO chat_agent_session (user_id, repo_key, im_app_id, im_app_secret) "
         "VALUES (101, '', 'app_chat_1', 'sec1')")
     conn.commit()
-    _backfill(conn)                      # A2 Phase B：启动不再回填，夹具显式跑一次性回填
+    _backfill(conn)
     conn.close()
     return path
 
 
 def _backfill(conn) -> None:
-    """跑 001 的回填（A2 Phase B 后启动迁移不再回填，测试里显式调用一次）。"""
     _mig = os.path.join(os.path.dirname(__file__), "..", "..", "..", "scripts",
                         "migrations", "001_channel_tables.py")
     spec = importlib.util.spec_from_file_location("migrations_001_wiring", _mig)
@@ -94,7 +83,6 @@ class FakeApi:
 
 
 class FakeChannel:
-    """connect 挂起（不触网）；暴露 cfg.inbound_handler 供测试驱动 Router。"""
 
     def __init__(self, cfg, sender):
         self.cfg = cfg
@@ -133,7 +121,6 @@ class Recorder:
 
 
 class NoopLease:
-    """测试替身：总是抢到锁（不走 global_im_bot_config）。"""
 
     def try_acquire(self, key, steal_after=60, instance_timeout=45.0):
         return f"tok-{key}"
@@ -178,11 +165,10 @@ def _fake_process_command(rec):
 
 
 async def _drive(db_path, rec, api=None, msg=None):
-    """起引擎 → 取 Supervisor 已建 channel 的 inbound_handler → 处理一条消息。"""
     api = api or FakeApi()
     engine = _build_engine(db_path, api, rec)
     await engine.start()
-    await asyncio.sleep(0.1)            # 让 Supervisor 首轮 scan 完成（asyncio 调度）
+    await asyncio.sleep(0.1)
     try:
         channels = engine.supervisor._channels
         assert channels, "supervisor should build channel for backfilled installation"
@@ -196,7 +182,6 @@ async def _drive(db_path, rec, api=None, msg=None):
         raise
 
 
-# ---------------------------------------------------------------- 开关
 
 def test_engine_mode_default_on(monkeypatch):
     monkeypatch.delenv("GRAPE_IM_ENGINE", raising=False)
@@ -215,21 +200,19 @@ def test_engine_mode_file_overrides_env(monkeypatch, tmp_path):
     monkeypatch.setenv("GRAPE_IM_ENGINE", "on")
     monkeypatch.setenv("GRAPE_IM_ENGINE_MODE_FILE", str(mode_file))
     mode_file.write_text("off")
-    assert engine_mode() == "off"          # 文件覆盖 env（运行期可改 → 秒级切回）
+    assert engine_mode() == "off"
     mode_file.write_text("on")
     assert engine_mode() == "on"
     mode_file.write_text("garbage")
-    assert engine_mode() == "on"           # 非法值回落 env
+    assert engine_mode() == "on"
 
 
-# ---------------------------------------------------------------- 迁移幂等
 
 def test_startup_migration_idempotent(db_path):
     stats1 = run_startup_migration(db_path)
-    # A2 Phase B：启动只建表，回填挪到 002 一次性迁移
     assert stats1["backfill"] == "moved-to-002_drop_legacy_im"
     stats2 = run_startup_migration(db_path)
-    assert stats2["backfill"] == "moved-to-002_drop_legacy_im"   # 幂等：可重复执行
+    assert stats2["backfill"] == "moved-to-002_drop_legacy_im"
     conn = sqlite3.connect(db_path)
     rows = conn.execute(
         "SELECT COUNT(*) FROM grape_t_channel_installation WHERE legacy_app_id='app_chat_1'"
@@ -244,10 +227,8 @@ def test_startup_migration_idempotent(db_path):
         assert t in tables
 
 
-# ---------------------------------------------------------------- 注入点集成
 
 async def test_router_injection_points_bound_chat_media(db_path):
-    """绑定路径：身份/绑定落库/持久化+dedup 同事务/agent 双轨/reaction 全链路。"""
     conn = sqlite3.connect(db_path)
     conn.execute("INSERT INTO unified_user_mapping (user_id, feishu_open_id) VALUES (101, 'ou_9')")
     conn.commit()
@@ -256,19 +237,15 @@ async def test_router_injection_points_bound_chat_media(db_path):
     rec = Recorder()
     engine, api = await _drive(db_path, rec, msg=_msg("om_1", "hello"))
     try:
-        await asyncio.sleep(0.7)           # debounce 0.5s 窗口
-        # agent 双轨：chat 轨 → process_chat_async 桥接
+        await asyncio.sleep(0.7)
         assert any(c[0] == "chat" and c[2] == "hello" for c in rec.calls)
-        # OK reaction（agent 执行前受理回执）
         assert api.reactions and api.reactions[0][2] == "OK"
-        # 会话绑定落库（grape_t_channel_chat_session_binding）
         store = SqliteBindingStore(db_path)
         inst_row = sqlite3.connect(db_path).execute(
             "SELECT id FROM grape_t_channel_installation WHERE legacy_app_id='app_chat_1'"
         ).fetchone()
         binding = store.get(inst_row[0], "oc-1")
         assert binding is not None and binding.agent_type in ("chat", "vod")
-        # 消息持久化 + dedup marked 同事务
         c2 = sqlite3.connect(db_path)
         msg_row = c2.execute(
             "SELECT text FROM grape_t_channel_inbound_message WHERE message_id='om_1'").fetchone()
@@ -282,7 +259,6 @@ async def test_router_injection_points_bound_chat_media(db_path):
 
 
 async def test_router_unbound_sender_gets_binding_card(db_path):
-    """未绑定发送者 → 绑定引导卡，不触发 agent。"""
     rec = Recorder()
     engine, api = await _drive(db_path, rec, msg=_msg("om_2", "hi", sender="ou_unknown"))
     try:
@@ -294,7 +270,6 @@ async def test_router_unbound_sender_gets_binding_card(db_path):
 
 
 async def test_router_command_and_dedup(db_path):
-    """命令走 process_command；重复 message_id 被去重丢弃。"""
     conn = sqlite3.connect(db_path)
     conn.execute("INSERT INTO unified_user_mapping (user_id, feishu_open_id) VALUES (101, 'ou_9')")
     conn.commit()
@@ -304,13 +279,12 @@ async def test_router_command_and_dedup(db_path):
     api = FakeApi()
     engine = _build_engine(db_path, api, rec)
     await engine.start()
-    await asyncio.sleep(0.1)            # 让 Supervisor 首轮 scan 完成（asyncio 调度）
+    await asyncio.sleep(0.1)
     try:
         handler = next(iter(engine.supervisor._channels.values()))[0].cfg.inbound_handler
         assert await handler(CancelContext(), _msg("om_3", "/repo")) is None
         assert any(c[0] == "command" and c[1] == "/repo" for c in rec.calls)
         assert api.replies and api.replies[0][1] == "cmd-ok"
-        # 重投同一条消息：dedup DROP，不再执行命令
         rec.calls.clear()
         assert await handler(CancelContext(), _msg("om_3", "/repo")) is None
         assert not rec.calls
@@ -319,7 +293,6 @@ async def test_router_command_and_dedup(db_path):
 
 
 async def test_router_pending_selection(db_path):
-    """纯数字 + pending selection → _handle_selection。"""
     conn = sqlite3.connect(db_path)
     conn.execute("INSERT INTO unified_user_mapping (user_id, feishu_open_id) VALUES (101, 'ou_9')")
     conn.commit()
@@ -336,12 +309,11 @@ async def test_router_pending_selection(db_path):
 
 
 async def test_router_agent_vod_track(db_path):
-    """repo 轨安装 → ctx.bot_type=vod_bot → process_vod_async 桥接。"""
     conn = sqlite3.connect(db_path)
     conn.execute(
         "INSERT INTO devops_agent_session (repo_key, agent_type, im_app_id, im_app_secret) "
         "VALUES ('gitcode:acme/web', 'vod', 'app_vod_1', 'secv')")
-    _backfill(conn)                      # A2 Phase B：repo 轨安装行由一次性回填生成
+    _backfill(conn)
     conn.commit()
     conn.close()
 
@@ -355,14 +327,12 @@ async def test_router_agent_vod_track(db_path):
         channel_builder=FakeChannel, scan_interval=3600,
     )
     await engine.start()
-    await asyncio.sleep(0.1)            # 让 Supervisor 首轮 scan 完成（asyncio 调度）
+    await asyncio.sleep(0.1)
     try:
-        # 额外插入 vod 轨身份绑定（grape_t_channel_sender_identity）
         assert engine.supervisor._channels
         ch = next(c for c, _ in engine.supervisor._channels.values()
                   if c.cfg.raw.get("app_id") == "app_vod_1")
         handler = ch.cfg.inbound_handler
-        # 绑定发送者：写 grape_t_channel_sender_identity（installations 闭包的 installation_id）
         c = sqlite3.connect(db_path)
         app_cfg = c.execute(
             "SELECT id FROM grape_t_channel_installation WHERE legacy_app_id='app_vod_1'").fetchone()
@@ -377,10 +347,8 @@ async def test_router_agent_vod_track(db_path):
         await engine.stop()
 
 
-# ---------------------------------------------------------------- 回滚路径
 
 async def test_engine_stop_health_and_rollback(db_path):
-    """开关切回：stop 后 health 收口、Supervisor 连接释放（legacy 可接管）。"""
     rec = Recorder()
     engine = _build_engine(db_path, FakeApi(), rec)
     await engine.start()
@@ -390,11 +358,9 @@ async def test_engine_stop_health_and_rollback(db_path):
     await engine.stop()
     assert engine.health()["running"] is False
     assert ch.disconnected is True
-    # 幂等 stop
     await engine.stop()
 
 
-# ---------------------------------------------------------------- 仓储细节
 
 def test_dedup_store_two_phase(db_path):
     run_startup_migration(db_path)
@@ -427,8 +393,6 @@ def test_binding_store_upsert_roundtrip(db_path):
 
 
 def test_start_im_engine_supports_mysql_backend(monkeypatch, db_path):
-    """MySQL 后端同样启动新引擎（2026-11 适配：仓储走 session_manager 池化连接，
-    方言由 src.kernel.mysql_compat 翻译）——不再像 P0/P1 那样直接跳过。"""
     class _FakeEngine:
         async def start(self):
             self.started = True
@@ -461,13 +425,6 @@ def test_inbound_to_parsed_contract():
 
 
 def test_app_dedup_releases_when_channel_is_gone(db_path):
-    """回归：同一 app 只建一条 WS 连接，但去重必须跟着"活渠道"走。
-
-    旧实现建渠道即把 app_id 记账、永不移除；一旦工厂建完渠道后抢租约失败
-    （如 global_im_bot_config 还没这行），该 app_id 就被永久拉黑，之后每轮扫描
-    registry 静默拒绝 —— 表现为安装删了再加回来不重连，必须重启进程。现以
-    Supervisor._channels 为准，失败/让渡后自动释放。
-    """
     class _Sup:
         def __init__(self):
             self._channels = {}
@@ -479,20 +436,17 @@ def test_app_dedup_releases_when_channel_is_gone(db_path):
                         installation_id="inst-a", scope=Scope.USER)
 
     assert engine._feishu_factory(cfg) is not None
-    # 渠道还没进 Supervisor（模拟抢租约失败 / 已让渡）→ 不能记成已建
     assert engine._feishu_factory(cfg) is not None
 
     live = engine._feishu_factory(cfg)
     engine.supervisor._channels["inst-a"] = (live, CancelContext())
-    assert engine._feishu_factory(cfg) is None      # 活渠道在 → 去重生效
+    assert engine._feishu_factory(cfg) is None
 
-    engine.supervisor._channels.pop("inst-a")       # 渠道让渡 / 断开
-    assert engine._feishu_factory(cfg) is not None   # 同 app 可重新建连
+    engine.supervisor._channels.pop("inst-a")
+    assert engine._feishu_factory(cfg) is not None
 
 
 def test_ui_write_through_sync_and_revoke(db_path, monkeypatch):
-    """写穿桥：UI 走 legacy 表，新引擎只认 grape_t_channel_installation —— 保存/解绑必须同步。"""
-    # 写穿桥走 default_db_path()（= DEVOPS_DB_PATH），测试里把它指到本用例的库
     monkeypatch.setenv("DEVOPS_DB_PATH", db_path)
     run_startup_migration(db_path)
     assert engine_wiring.sync_installation(
@@ -504,20 +458,17 @@ def test_ui_write_through_sync_and_revoke(db_path, monkeypatch):
     assert len(rows) == 1 and rows[0][0] == "active"
     assert json.loads(rows[0][1])["app_secret"] == "sec1"
 
-    # 幂等 + 前端回填 '********'（不带 secret）时沿用库里旧 secret
     assert engine_wiring.sync_installation(
         "repo", repo_key="gitcode:acme/api", app_id="cli_ui_1") is True
     rows = conn.execute("SELECT status, config FROM grape_t_channel_installation "
                         "WHERE legacy_app_id='cli_ui_1' AND scope='repo'").fetchall()
     assert len(rows) == 1 and json.loads(rows[0][1])["app_secret"] == "sec1"
 
-    # 解绑 → revoked（不硬删，留审计）；引擎只枚举 active → 下一轮扫描自动让渡
     assert engine_wiring.revoke_installation(
         "repo", repo_key="gitcode:acme/api", app_id="cli_ui_1") is True
     assert conn.execute("SELECT status FROM grape_t_channel_installation WHERE legacy_app_id='cli_ui_1'"
                         ).fetchone()[0] == "revoked"
 
-    # 重新绑定 → 回到 active
     assert engine_wiring.sync_installation(
         "repo", repo_key="gitcode:acme/api", app_id="cli_ui_1", app_secret="sec1") is True
     assert conn.execute("SELECT status FROM grape_t_channel_installation WHERE legacy_app_id='cli_ui_1'"
@@ -525,11 +476,6 @@ def test_ui_write_through_sync_and_revoke(db_path, monkeypatch):
     conn.close()
 
 def test_card_action_translation_keeps_open_message_id_and_context():
-    """回归：卡片按钮回调必须带上真实 open_message_id（回复目标）、action_value、token。
-
-    旧实现把 event_id 当 message_id 用 → 回复报 99992354（invalid open_message_id），
-    用户观感就是"点按钮没反应"。
-    """
     from src.domains.runtime.im.adapters.feishu.inbound import parse_card_action, parsed_to_inbound
 
     raw = {
@@ -548,8 +494,8 @@ def test_card_action_translation_keeps_open_message_id_and_context():
     assert msg.reply_to is not None and msg.reply_to.message_id == "om_card_1"
 
     back = engine_wiring._inbound_to_parsed(msg)
-    assert back["_reply_id"] == "om_card_1"                    # 回复目标
-    assert back["message_id"] == "evt_hash_32"                 # 去重键保持 event_id
+    assert back["_reply_id"] == "om_card_1"
+    assert back["message_id"] == "evt_hash_32"
     assert back["_card_value"] == {"cmd": "/bind 1", "scene": "s1"}
     assert back["_action_token"] == "tok_abc"
     assert engine_wiring._reply_msg_id(msg) == "om_card_1"
@@ -564,10 +510,8 @@ def test_plain_message_reply_id_is_message_id():
     assert engine_wiring._inbound_to_parsed(msg).get("_reply_id") in (None, "om_normal_1")
 
 
-# ---------------------------------------------------------------- 身份绑定（钉钉急救）
 
 def test_lookup_user_sync_dingtalk_column(tmp_path):
-    """统一映射按渠道取列：钉钉读 dingtalk_user_id，默认仍读 feishu_open_id。"""
     path = str(tmp_path / "identity.db")
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE unified_user_mapping "
@@ -583,11 +527,6 @@ def test_lookup_user_sync_dingtalk_column(tmp_path):
 
 
 async def test_router_unbound_bind_command_writes_identity(db_path, monkeypatch):
-    """未绑定发送者发 /绑定 → 先确认卡；确认后才落库，之后正常进 agent。
-
-    两段式：/绑定 只发确认卡（避免绑错账号），点「确认绑定」/回复 /确认绑定 才真正落库。
-    测试环境里安装查找走 _mgmt_public（查不到行 → owner 为空），故把 owner 与落库原语钉死。
-    """
     inst_id = sqlite3.connect(db_path).execute(
         "SELECT id FROM grape_t_channel_installation LIMIT 1").fetchone()[0]
     monkeypatch.setattr(engine_wiring, "_lookup_installation_by_app_sync",
@@ -629,7 +568,6 @@ async def test_router_unbound_bind_command_writes_identity(db_path, monkeypatch)
 
 
 def test_bind_identity_rejected_for_repo_scope(db_path):
-    """repo 轨群装不做个人身份绑定：不落行。"""
     run_startup_migration(db_path)
     assert engine_wiring._bind_identity_sync(db_path, "inst-repo", "repo", "101",
                                              "staff-9") == ""
@@ -640,7 +578,6 @@ def test_bind_identity_rejected_for_repo_scope(db_path):
 
 
 def test_channel_health_tracker_wires_alert_sink(db_path):
-    """引擎构造的渠道健康 tracker 必须带 alert_sink，否则 firing 只落日志不通知归属人。"""
     from src.domains.runtime.im.channel_health import ChannelHealthTracker
 
     engine = _build_engine(db_path, FakeApi(), Recorder())

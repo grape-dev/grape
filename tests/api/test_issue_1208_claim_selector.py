@@ -1,15 +1,3 @@
-"""Issue #1208 原子契约测试：claim 六层守卫（selector 三级）+ uid 轨空值不误杀。
-
-覆盖（Issue 正文 §2.4 / §3 验收 3/4/5 / §4 实施顺序 6-7）：
-- 六层守卫顺序：①能力（tag 精确 OR 'all'）→ ②角色（#658）→ ③selector（本方案）→
-  ④pool 名单 → ⑤uid 池 → ⑥scope 隔离；层级日志前缀 `claim guard [selector]`；
-- claim_by_tag FIFO：selector 不匹配任务跳过不阻塞队列（继续下一个）；
-- bound claim（expected）：selector 不匹配 fail-closed（不尝试其他任务）；
-- 验收 4：selector 任务 pool_engine_ids/pool_engine_uids 均空 → 守卫放行（不误杀）；
-- _check_pool_selector_reachable：selector 可达性 = 有引擎满足 selector 且物理可达；
-- _check_stale_queued_tasks：selector 任务超时降级（配置死即败 / 瞬时死文案）；
-- #658 正交回归：selector 命中但角色不符仍拒（验收 3）。
-"""
 import json
 import threading
 
@@ -18,7 +6,6 @@ import pytest
 
 @pytest.fixture()
 def claim_db(monkeypatch):
-    """独立测试库（同 tests/test_issue_253_engine_binding.py setup_db 口径 + pool_selector 列）。"""
     import sqlite3
     from src.domains.runtime.engine import service as svc
     test_db = sqlite3.connect(":memory:", check_same_thread=False)
@@ -83,14 +70,12 @@ def claim_db(monkeypatch):
     monkeypatch.setattr(_sm, "db_lock", threading.RLock())
     monkeypatch.setattr(_es, "db", test_db)
     monkeypatch.setattr(_es, "db_lock", threading.RLock())
-    # 列缓存按 db 身份失效（_table_cols_cache 机制）
     yield test_db
     test_db.close()
 
 
 def _mk_engine(c, rid, name="opencode", status="online", healthy=1, cred=63, seen="now",
                tag="coding", probe="ok", role="", uid=None, derived=None):
-    """derived：派生标签列表（engine:/scope:/scene: 冒号行）——能力表平铺 + 派生同表。"""
     import datetime as _dt
     if seen == "now":
         seen = _dt.datetime.now(_dt.timezone.utc).isoformat()
@@ -119,7 +104,6 @@ def _mk_task(c, tid="t_sel1", tag="coding", pool_selector=None, pool_engine_ids=
 
 class TestClaimSelectorGuard:
     def test_selector_matched_claim_ok(self, claim_db):
-        # selector 命中 → 正常认领（验收 4 后半：守卫放行不误杀）
         from src.domains.runtime.engine import service as svc
         _mk_engine(claim_db, 9, tag="coding", derived=["scope:repo", "engine:opencode"])
         _mk_task(claim_db, pool_selector={"tags": ["scope:repo"]})
@@ -128,7 +112,6 @@ class TestClaimSelectorGuard:
         assert r and r["id"] == "t_sel1"
 
     def test_selector_mismatch_skips_to_next(self, claim_db):
-        # FIFO：队首 selector 不匹配 → 跳过不阻塞，认领后续匹配任务
         from src.domains.runtime.engine import service as svc
         _mk_engine(claim_db, 9, tag="coding", derived=["scope:global", "engine:opencode"])
         _mk_task(claim_db, "t_bad", pool_selector={"tags": ["scope:repo"]})
@@ -138,7 +121,6 @@ class TestClaimSelectorGuard:
         assert r and r["id"] == "t_ok"
 
     def test_bound_claim_selector_mismatch_fail_closed(self, claim_db):
-        # bound claim（expected）：selector 不匹配 → None（fail-closed，不尝试其他任务）
         from src.domains.runtime.engine import service as svc
         _mk_engine(claim_db, 9, tag="coding", derived=["scope:global"])
         _mk_task(claim_db, "t_bad", pool_selector={"tags": ["scope:repo"]})
@@ -147,10 +129,9 @@ class TestClaimSelectorGuard:
         r = svc.claim_by_tag("coding", 9, expected_task_id="t_bad", expected_event_seq=777)
         assert r is None
         st = claim_db.execute("SELECT status FROM agent_tasks WHERE id='t_bad'").fetchone()[0]
-        assert st == "queued"  # 未被抢走
+        assert st == "queued"
 
     def test_uid_track_empty_pools_not_killed(self, claim_db):
-        # 验收 4：selector 任务 pool_engine_ids/uids 均空 → claim 守卫空值放行（不误杀）
         from src.domains.runtime.engine import service as svc
         _mk_engine(claim_db, 9, tag="coding", derived=["scope:repo"])
         _mk_task(claim_db, "t_sel", pool_selector={"tags": ["scope:repo"]})
@@ -162,7 +143,6 @@ class TestClaimSelectorGuard:
         assert r and r["id"] == "t_sel"
 
     def test_role_guard_before_selector(self, claim_db):
-        # #658 正交回归（验收 3）：selector 命中但角色不符仍拒（角色在 selector 之前）
         from src.domains.runtime.engine import service as svc
         _mk_engine(claim_db, 9, tag="coding", role='["coding"]', derived=["scope:repo"])
         _mk_task(claim_db, "t_sre", tag="sre", pool_selector={"tags": ["scope:repo"]})
@@ -173,7 +153,6 @@ class TestClaimSelectorGuard:
         assert st == "queued"
 
     def test_capability_first(self, claim_db):
-        # 第 1 级能力守卫仍最前：无 tag 能力 → 认领不到（不进 selector 层）
         from src.domains.runtime.engine import service as svc
         _mk_engine(claim_db, 9, tag="coding", derived=["scope:repo"])
         _mk_task(claim_db, "t_qa", tag="qa", pool_selector={"tags": ["scope:repo"]})
@@ -194,7 +173,6 @@ class TestSelectorReachability:
 
 class TestStaleQueuedSelector:
     def test_config_dead_fails_immediately(self, claim_db, monkeypatch):
-        # 配置死（全库无引擎带该标签）：stale 超时收敛 → failed + 配置死文案
         from src.domains.runtime.engine import service as svc
         import datetime as _dt
         _old = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=9999)).isoformat()
@@ -207,7 +185,6 @@ class TestStaleQueuedSelector:
         assert "无引擎满足标签" in (row[1] or "")
 
     def test_transient_dead_message(self, claim_db, monkeypatch):
-        # 瞬时死（标签有引擎带但全离线）：stale 超时收敛 → failed + 瞬时死文案
         from src.domains.runtime.engine import service as svc
         import datetime as _dt
         _old = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=9999)).isoformat()

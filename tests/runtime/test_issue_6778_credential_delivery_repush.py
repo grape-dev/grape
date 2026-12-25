@@ -1,4 +1,3 @@
-"""Issue #6778：凭据通道 fail-fast、delivery 归因与 bundle 幂等重推回归。"""
 from __future__ import annotations
 
 import os
@@ -12,8 +11,8 @@ SRC = os.path.join(ROOT, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-from src.domains.runtime.agents import failure_info as fi  # noqa: E402
-from src.domains.runtime.engine import repogit  # noqa: E402
+from src.domains.runtime.agents import failure_info as fi
+from src.domains.runtime.engine import repogit
 
 
 def _git(cwd, *args):
@@ -37,8 +36,6 @@ def _commit(cwd, name, content, message="c"):
 
 class TestCredentialAttribution:
     def test_judged_on_consumed_core_askpass_not_bystander_script(self, tmp_path):
-        # Issue #6778 故障形态：工作区里有 .git-askpass.sh 旁证，但 git push 实际
-        # 消费的 core.askpass 未指向它——自检必须按通道判定，不能放行。
         wt = tmp_path / "wt"
         wt.mkdir()
         _git(str(wt), "init")
@@ -64,7 +61,6 @@ class TestCredentialAttribution:
         os.chmod(script, 0o700)
         _git(str(wt), "config", "core.askpass", str(script))
 
-        # _configure_worktree_askpass 返回空串 = 写/回读失败 → 通道不可用
         r = repogit.workspace_credential_channel(str(wt), askpass_script="")
         assert r["ok"] is False, r
         assert r["reason"] == "askpass_unset"
@@ -107,8 +103,6 @@ class TestDeliveryAttribution:
         assert info["error_type"] == fi.DELIVERY_FAILED_ERROR_TYPE
 
     def test_credential_text_is_not_delivery(self):
-        # 凭据/权限标记在别处归凭据/权限，不能在这里判成交付失败——否则与本 Issue
-        # 「与 permission 区分」的目标相反。
         for text in (
             "fatal: could not read Username for 'https://gitcode.com'",
             "fatal: Authentication failed",
@@ -197,7 +191,6 @@ class TestRepushArchivedBundle:
     def test_repush_refuses_non_fast_forward(self, tmp_path, monkeypatch):
         origin, work, _base, _bundle, _head, vals = self._repos(tmp_path)
         self._patch(monkeypatch, vals)
-        # 远端 feat 分支与 bundle head 分叉：从共同基线另起一条提交链，强制改写远端。
         _git(work, "checkout", "main")
         _commit(work, "other.txt", "other", "diverged remote commit")
         _git(work, "push", "--force", "origin", "main:feat/issue-6778")
@@ -235,7 +228,6 @@ def test_archive_notice_event_exposes_dirty_counts(monkeypatch):
     assert captured == {}
 
 class TestRepushGuards:
-    """repush 不得成为绕过统一推送入口的直推通道。"""
 
     def _repos(self, tmp_path):
         return TestRepushArchivedBundle()._repos(tmp_path)
@@ -296,8 +288,6 @@ class TestRepushGuards:
         assert r["pushed"] is False
 
     def test_remote_descendant_is_already_with_stale_lease(self, tmp_path, monkeypatch):
-        # 租约 expected 非空且远端已前进到 bundle head 的后代：幂等判定必须先于 push
-        # 守卫返回 already；若先跑 check_push_allowed 会以 remote_drift 阻断。
         origin, work, _base, _bundle, _head, vals = self._repos(tmp_path)
         self._patch(monkeypatch, vals)
         _git(work, "checkout", "feat/issue-6778")

@@ -1,23 +1,4 @@
 #!/usr/bin/env python3
-"""测试证据单一来源 CLI（Issue #4419）。
-
-Coding 与 QA 共用同一份证据 JSON：先 collect 生成记录，再分别 render PR / QA 统计段，
-用 check 对比两处记录并在不一致时给出提示。
-
-用法：
-    # 1) 从 discovery 输出与基线清单生成证据（无基线时省略 --baseline）
-    python3 scripts/test_evidence.py collect \
-        --discovery /tmp/discovery.txt --baseline /tmp/baseline.txt \
-        --commit "$(git rev-parse HEAD)" --log "https://.../run.log" \
-        --category "checkout 回归=checkout" --category "订单 / CLI=order|cli" \
-        --out /tmp/test-evidence.json
-
-    # 2) 渲染（PR 描述 / QA 报告共用同一记录）
-    python3 scripts/test_evidence.py render --evidence /tmp/test-evidence.json --audience pr
-
-    # 3) 对比两处证据（不一致时退出码 1 并打印差异）
-    python3 scripts/test_evidence.py check --pr /tmp/pr.json --qa /tmp/qa.json
-"""
 from __future__ import annotations
 
 import argparse
@@ -29,7 +10,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from src.domains.runtime.engine.test_evidence import (  # noqa: E402
+from src.domains.runtime.engine.test_evidence import (
     build_evidence,
     diff_evidence,
     record_from_dict,

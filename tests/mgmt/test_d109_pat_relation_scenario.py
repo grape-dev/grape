@@ -1,11 +1,3 @@
-"""场景用例：PAT 保存 → 用户↔平台关系 → 用户面关系载荷（D109 全链）。
-
-对应 UC-D109-45~47 / 需求 FR-33。实弹背景（2026-11-16）：平台对象四表未落地时，
-PAT 保存钩子写关系表报 `no such table`，用户侧 `/api/auth/platform-links` 恒为空、
-仓库页回落「无仓库平台绑定」引导页 —— 但接口层全是 200，看不出错。
-本用例用真实 sqlite 库（非 mock ORM）跑「写入关系 → 读回载荷 → 撤销」三步，
-保证这条用户可见链路有独立回归锁。
-"""
 from __future__ import annotations
 
 import os
@@ -125,11 +117,6 @@ print("REVOKE_OK")
     assert "REVOKE_OK" in r.stdout
 
 def test_dangling_relation_is_pruned_when_no_source_left(tmp_path):
-    """场景 UC-D109-50：关系行还在、来源全无（清 PAT 未触发撤销）→ 读口自愈撤销。
-
-    2026-11-16 实锤：用户清完 PAT 后关系行仍 active → 前端按「已接入」进工作区，
-    服务端无凭据 → 页面自相矛盾（一处说已绑定、一处报授权过期）。
-    """
     db = tmp_path / "dangling.db"
     code = (_BOOTSTRAP + """
 import sqlite3

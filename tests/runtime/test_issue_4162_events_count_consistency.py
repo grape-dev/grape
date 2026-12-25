@@ -1,15 +1,3 @@
-"""Issue #4162 切片④：issues detail.events_count 一致性。
-
-Seam（公开接口）：
-- `GET /api/issues/{owner}/{repo}/{number}`（issues_detail）：events_count 与
-  本地真实事件数一致；VCS 兜底分支回填真实 events/events_count；DB 聚合读失败
-  可区分（events_read_error），不伪装成 0 条假阴性。
-- `GET /api/issues/{owner}/{repo}/{number}/events`（issues_events）：total 与
-  detail events_count 同口径；读失败收窄重查；仍失败 → read_error 可区分。
-
-单元 seam：_group_events_by_issue 读失败返回 IssueEventGroups(read_failed=True)
-（QA P2-2 起不用 magic key；普通 dict 一律视为读成功）。
-"""
 import os
 import sys
 
@@ -139,7 +127,6 @@ DETAIL_URL = f"/api/issues/{OWNER}/{REPO}/{NUM}"
 EVENTS_URL = f"{DETAIL_URL}/events"
 
 def _read_failed_groups():
-    """读失败返回值（显式属性契约，QA P2-2）。"""
     import src.domains.runtime.routes.issues as _issues_mod
     return _issues_mod.IssueEventGroups({}, read_failed=True)
 
@@ -170,13 +157,11 @@ class TestGroupReadErrorSentinel:
         fake_db = types.SimpleNamespace(cursor=lambda: _BoomCursor())
         monkeypatch.setattr(issues_mod, "_rt_db", fake_db)
         g = issues_mod._group_events_by_issue([REPO_KEY])
-        # 读失败可区分：不再是静默空 dict（0 条假阴性）
         assert issues_mod._group_read_failed(g) is True
 
 
 class TestIssuesEventsViewReadError:
     def test_read_error_retry_recovers_real_events(self, _seed, monkeypatch):
-        """读失败一次：issues events 收窄重查后返回真实事件（而非 0 条假阴性）。"""
         import src.domains.runtime.routes.issues as issues_mod
         real = issues_mod._group_events_by_issue
         calls = {"n": 0}
@@ -195,7 +180,6 @@ class TestIssuesEventsViewReadError:
         assert d["events"][0]["seq"] in (_seed["first"], _seed["second"])
 
     def test_read_error_persistent_is_distinguishable(self, _seed, monkeypatch):
-        """读失败两次：issues events 返回 read_error 标识（不伪装成真 0 条）。"""
         import src.domains.runtime.routes.issues as issues_mod
 
         def always_fail(repo_keys, numbers=None):
@@ -212,7 +196,6 @@ class TestIssuesEventsViewReadError:
 
 class TestIssueDetailVcsFallback:
     def test_vcs_fallback_backfills_local_events(self, _seed, monkeypatch):
-        """三表 miss（聚合读失败被空化）+ VCS 命中：兜底回填真实 events/events_count。"""
         import src.domains.runtime.routes.issues as issues_mod
         real = issues_mod._group_events_by_issue
         calls = {"n": 0}
@@ -235,13 +218,11 @@ class TestIssueDetailVcsFallback:
         assert r.status_code == 200
         d = r.json()
         assert d["source"] == "vcs"
-        # 兜底不再硬编码 0/[]：本地真实有 2 条事件 → 回填
         assert d["events_count"] == 2
         assert len(d["events"]) == 2
         assert sorted(e["seq"] for e in d["events"]) == sorted(_seed.values())
 
     def test_vcs_fallback_without_local_events_stays_zero(self, _seed, monkeypatch):
-        """VCS 命中且本地确实无事件：兜底保持 events_count=0/events=[]（兼容不回归）。"""
         import src.domains.runtime.routes.issues as issues_mod
         monkeypatch.setattr(
             issues_mod, "_vcs_issue_lookup",
@@ -250,7 +231,6 @@ class TestIssueDetailVcsFallback:
                 "issue": {"id": 777002, "number": int(NUM), "title": f"vcs issue {NUM}",
                           "state": "open", "assignee": "", "user": {"login": "someone"}},
             })
-        # num=77 有本地事件与聚合——换一个本地完全不存在的编号走兜底
         url = f"/api/issues/{OWNER}/{REPO}/88"
         r = client.get(url, headers=_headers)
         assert r.status_code == 200
@@ -260,7 +240,6 @@ class TestIssueDetailVcsFallback:
         assert d["events"] == []
 
     def test_detail_read_error_persistent_is_distinguishable(self, _seed, monkeypatch):
-        """卡片存在 + 聚合读失败未恢复：detail 返回 events_read_error 标识（可区分假阴性）。"""
         import src.domains.runtime.routes.issues as issues_mod
 
         def always_fail(repo_keys, numbers=None):
@@ -276,8 +255,6 @@ class TestIssueDetailVcsFallback:
         assert d["events_read_error"] is True
 
     def test_vcs_fallback_pipeline_matches_backfilled_events(self, _seed, monkeypatch):
-        """QA（低）兜底回填 events 后 pipeline 不得仍为空 segments/status=unknown：
-        events_count=2 却给空 pipeline 是同一响应内自相矛盾。"""
         import src.domains.runtime.routes.issues as issues_mod
         real = issues_mod._group_events_by_issue
         calls = {"n": 0}
@@ -301,14 +278,12 @@ class TestIssueDetailVcsFallback:
         d = r.json()
         assert d["source"] == "vcs"
         assert d["events_count"] == 2
-        # 回填的 events 与 pipeline 必须同源一致（live 域 seq_source）
         assert len(d["pipeline"]["segments"]) == 2
         assert d["pipeline"]["status"] != "unknown"
         assert all(seg.get("seq_source") == "live" for seg in d["pipeline"]["segments"])
         assert [seg["seq"] for seg in d["pipeline"]["segments"]] == [e["seq"] for e in d["events"]]
 
     def test_vcs_fallback_read_error_recovers_without_flag(self, _seed, monkeypatch):
-        """兜底重查成功回填后：不误报 events_read_error（错误已恢复）。"""
         import src.domains.runtime.routes.issues as issues_mod
         real = issues_mod._group_events_by_issue
         calls = {"n": 0}
@@ -337,13 +312,9 @@ class TestIssueDetailVcsFallback:
 
 class TestGroupNarrowedNumbersBareForm:
     def test_narrowed_numbers_matches_bare_storage_form(self, _seed, monkeypatch):
-        """收窄查询（numbers=[n]）兼容历史裸 N 行——与全量路径 _num_from_issue_id
-        归一口径一致，重查/兜底回填不得漏计裸形态行（Issue #4162）。"""
         import src.domains.runtime.routes.issues as issues_mod
-        _insert_event("66", "completed")  # 裸形态存储行
+        _insert_event("66", "completed")
         g = issues_mod._group_events_by_issue([REPO_KEY], numbers=["66"])
-        # #4341 分组键为 <provider>:<ident> 前缀形态——经单一取值助手断言
-        # （不依赖原始键格式；与 detail/events/pipeline 消费同一路径）。
         evs = issues_mod._issue_group_events(g, [REPO_KEY], "66") or []
         assert len(evs) == 1
 

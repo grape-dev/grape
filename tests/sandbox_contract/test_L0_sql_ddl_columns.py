@@ -1,13 +1,3 @@
-"""L0：沙箱控制面表 SQL 引用列 ↔ canonical DDL 一致性守卫（Issue #6783）。
-
-``grape_t_sandbox_templates`` 切换到 ``provider_id`` 后，mgmt/public 两条常量
-SELECT 与 schema_ddl 的 CREATE TABLE 曾各自残留已删的 ``provider`` 列：SQL 在执行期
-抛 ``no such column``，DDL 则让空库建出与运行时预期不一致的表。同形态残留在
-``grape_t_engine_sandbox_config.sandbox_provider`` 上也存在过，故守卫按
-``_SANDBOX_CONTROL_TABLES`` 全表覆盖，而非只看模板表。
-
-纯文件/纯内存，不 import 业务模块、不碰数据库文件，CI 恒跑。
-"""
 from __future__ import annotations
 
 import ast
@@ -35,7 +25,6 @@ def _const_str(node) -> str | None:
 
 
 def _table_ddls(path: str, var_name: str) -> dict[str, str]:
-    """取 (table_name, ddl) 二元组常量列表 → {table_name: ddl}。"""
     for node in _parse(path).body:
         if not isinstance(node, (ast.Assign, ast.AnnAssign)):
             continue
@@ -91,7 +80,6 @@ def _schema_ddl_tables() -> dict[str, str]:
 
 
 def _sql_literal(node) -> str | None:
-    """取 SQL 字面量：纯常量原样返回；f-string 拼接常量片段，动态段折成 ``?``。"""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.JoinedStr):
@@ -106,7 +94,6 @@ def _sql_literal(node) -> str | None:
 
 
 def _control_sqls(tables) -> list[str]:
-    """mgmt/public 里所有命中控制面表的 execute/executemany SQL（含 f-string 形态）。"""
     sqls: list[str] = []
     for node in ast.walk(_parse(MGMT_PUBLIC)):
         if not isinstance(node, ast.Call):
@@ -123,7 +110,6 @@ def _control_sqls(tables) -> list[str]:
 
 
 def _compile_against_canonical(sql: str, tables: dict[str, str]) -> None:
-    """在 canonical 建出的内存库上编译 SQL；引用已删列时 SQLite 抛 OperationalError。"""
     conn = sqlite3.connect(":memory:")
     try:
         for ddl in tables.values():
@@ -135,13 +121,11 @@ def _compile_against_canonical(sql: str, tables: dict[str, str]) -> None:
 
 
 def test_schema_ddl_sandbox_tables_match_canonical_columns():
-    """schema_ddl 与 db_setup 共享的沙箱表列集必须逐项一致（含列序）。"""
     problems = _drift(_canonical_tables(), _schema_ddl_tables())
     assert problems == [], "schema_ddl 与 canonical 列集漂移:\n" + "\n".join(problems)
 
 
 def test_template_table_has_provider_id_not_provider():
-    """空库按 schema_ddl 建表后 PRAGMA 列集含 provider_id、不含 provider。"""
     conn = sqlite3.connect(":memory:")
     try:
         conn.execute(_schema_ddl_tables()[TEMPLATES_TABLE])
@@ -154,7 +138,6 @@ def test_template_table_has_provider_id_not_provider():
 
 
 def test_public_control_table_sql_compiles_against_canonical():
-    """mgmt/public 所有引用控制面表的 SQL 都能在 canonical 表上编译通过。"""
     tables = _canonical_tables()
     sqls = _control_sqls(tables)
     assert sqls, "未在 mgmt/public 找到引用控制面表的 SQL——发现链异常"
@@ -168,14 +151,12 @@ def test_public_control_table_sql_compiles_against_canonical():
 
 
 def test_guard_detects_artificial_column_drift():
-    """人为把 provider 列放回 schema_ddl 必须被 _drift 检出（守卫可失败的证据）。"""
     canon = {TEMPLATES_TABLE: "CREATE TABLE t (\n id TEXT PRIMARY KEY,\n provider_id TEXT NOT NULL\n)"}
     schema = {TEMPLATES_TABLE: "CREATE TABLE t (\n id TEXT PRIMARY KEY,\n provider TEXT NOT NULL\n)"}
     assert _drift(canon, schema)
 
 
 def test_guard_reads_fstring_sql_and_flags_missing_column():
-    """f-string 拼接的动态 SQL 也要被收集并可在 canonical 上证伪（守卫盲区回归）。"""
     node = ast.parse(
         'c.execute(f"SELECT gone FROM grape_t_engine_sandbox_config WHERE id IN ({ph})", (1,))'
     ).body[0].value

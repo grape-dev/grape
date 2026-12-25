@@ -1,10 +1,3 @@
-"""worker 包构建的跨进程互斥回归。
-
-2026-11-19 事故：/opt/grape/data/cache/worker-package/grape-worker.tar.gz 变成 79MB 的坏包
-（`gzip: invalid compressed data--length error`，tar 解不开）。四个进程（mgmt/event/
-worker/insight）都会调 build_package()，进程内 threading.Lock 挡不住跨进程：
-多个进程同时往同一个 `PKG_PATH + ".tmp"` 写 gzip 流 → 包被交叉覆盖成截断文件。
-"""
 import io
 import os
 import subprocess
@@ -19,7 +12,6 @@ SRC = REPO / "src/kernel/worker_package.py"
 
 
 def test_cross_process_lock_serializes(tmp_path):
-    """两个独立进程同时进 _crossproc_lock，进入时刻必须串行（不重叠）。"""
     code = (
         "import sys, time\n"
         f"sys.path.insert(0, {str(REPO)!r})\n"
@@ -43,17 +35,10 @@ def test_cross_process_lock_serializes(tmp_path):
     enters = sorted(float(line.split()[1]) for out in outs for line in out.splitlines()
                     if line.startswith("enter "))
     assert len(enters) == 2, outs
-    # 串行时第二个进程要等第一个释放（0.6s）——间隔必然 > 0.5s
     assert enters[1] - enters[0] > 0.5, f"两次进入未串行: {enters}"
 
 
 def test_same_process_threads_use_distinct_tmp(monkeypatch, tmp_path):
-    """同进程双线程并发构建各写各自的临时包，不得共用同一 tmp 互相截断。
-
-    routes/runtime.py 允许并发（最多 5）调用 build_package；只按 pid 命名临时包会让
-    两个线程写同一文件、互相 os.replace 半包。这里用两个线程真实构建，记录每次
-    `tarfile.open(..., "w:gz")` 用到的临时包路径，断言二者不同且最终产物可解。
-    """
     import src.kernel.worker_package as wp
 
     cache = tmp_path
@@ -68,7 +53,6 @@ def test_same_process_threads_use_distinct_tmp(monkeypatch, tmp_path):
     monkeypatch.setattr(wp, "_ensure_grape_cli_wheel", lambda d: d)
     monkeypatch.setattr(wp, "package_version", lambda force=False: "h-fixed")
     monkeypatch.setattr(wp, "_compute_worker_code_version", lambda: "h-fixed")
-    # 强制两个线程都走真实整包写 + 提交替换（绕过缓存命中短路）
     monkeypatch.setattr(wp, "_cache_is_current", lambda: False)
     monkeypatch.setattr(wp, "_cache_usable_cheap", lambda *a, **k: False)
 
@@ -90,7 +74,7 @@ def test_same_process_threads_use_distinct_tmp(monkeypatch, tmp_path):
     def _build():
         try:
             results.append(wp.build_package())
-        except BaseException as e:  # noqa: BLE001
+        except BaseException as e:
             errors.append(e)
 
     threads = [threading.Thread(target=_build) for _ in range(2)]
@@ -125,7 +109,6 @@ def _isolated_wp(monkeypatch, cache):
 
 
 def test_second_build_reuses_cached_package(monkeypatch, tmp_path):
-    """同版本二次构建命中缓存：不重写 PKG（mtime 不变）。"""
     wp = _isolated_wp(monkeypatch, tmp_path)
     p1 = wp.build_package()
     mtime1 = os.path.getmtime(p1)
@@ -135,11 +118,6 @@ def test_second_build_reuses_cached_package(monkeypatch, tmp_path):
 
 
 def test_cache_usable_cheap_rejects_empty_stamp(monkeypatch, tmp_path):
-    """包内 VERSION 戳读不到（空串）不得判定可复用：无法验证代码/依赖指纹。
-
-    提交阶段若把空戳当可用，会丢弃本进程刚构建、自校验一致的包，转而复用缓存目录里
-    一个无法验证的旧包（升级窗口期旧进程产出旧戳包的同一失效面）。
-    """
     wp = _isolated_wp(monkeypatch, tmp_path)
     pkg = tmp_path / "grape-worker.tar.gz"
     pkg.write_bytes(b"pkg")
@@ -151,18 +129,10 @@ def test_cache_usable_cheap_rejects_empty_stamp(monkeypatch, tmp_path):
 
 
 def test_cache_usable_cheap_rejects_replaced_pkg_file(monkeypatch, tmp_path):
-    """取戳后 PKG 被并发替换：锁内复核文件身份不一致，不得把对方包判为命中。
-
-    取戳（``_cached_pkg_code_version``）在锁外、复核在锁内；另一进程在两步之间把
-    ``PKG_PATH`` 换成包内戳不同的包并写入相同 VERSION 时，只用锁外读到的戳判定会让
-    本线程返回对方的坏包、删掉自己刚构建的 tmp。这里在提交锁内注入替换，断言
-    ``build_package`` 最终落盘的是本进程构建的包（内含 ``code_ver``）。
-    """
     import tarfile
 
     wp = _isolated_wp(monkeypatch, tmp_path)
     monkeypatch.setattr(wp, "_cache_is_current", lambda: False)
-    # 先构建出一个 stamp == code_ver 的可用缓存包
     wp.build_package()
 
     def _bad_pkg(path):
@@ -176,7 +146,6 @@ def test_cache_usable_cheap_rejects_replaced_pkg_file(monkeypatch, tmp_path):
 
     def _cleanup_and_swap():
         real_cleanup()
-        # 模拟另一进程在「取戳 → 锁内复核」之间替换 PKG_PATH（同为 ver 的新包）
         tmp_bad = str(tmp_path / "other.tar.gz")
         _bad_pkg(tmp_bad)
         os.replace(tmp_bad, wp.PKG_PATH)
@@ -191,7 +160,6 @@ def test_cache_usable_cheap_rejects_replaced_pkg_file(monkeypatch, tmp_path):
 
 
 def test_failed_build_removes_its_tmp(monkeypatch, tmp_path):
-    """整包写途中断失败后，本次临时包必须被清理，不在缓存目录留半截文件。"""
     wp = _isolated_wp(monkeypatch, tmp_path)
 
     def _boom(*a, **k):
@@ -202,19 +170,13 @@ def test_failed_build_removes_its_tmp(monkeypatch, tmp_path):
         wp.build_package()
     except RuntimeError:
         pass
-    else:  # pragma: no cover - 期望抛错
+    else:
         raise AssertionError("构建失败未抛出")
     leftovers = [n for n in os.listdir(tmp_path) if ".tmp." in n]
     assert leftovers == [], f"失败后残留临时包: {leftovers}"
 
 
 def test_parallel_build_package_produces_readable_archive(tmp_path):
-    """Spec AC#4：真实并发 build_package() 不得产出截断包（gzip/tar 可解且清单齐全）。
-
-    两个子进程在同一 CACHE_DIR/PKG_PATH 上真实构建（禁用网络类依赖：
-    `_find_pythons`/`_ensure_wheels`/grape-cli wheel 全部打桩），构建完各自
-    用 tarfile 打开产物；过程经历跨进程 flock，最终文件必须含 VERSION/SHA256SUMS。
-    """
     code = f'''
 import os, sys, tarfile
 sys.path.insert(0, {str(REPO)!r})

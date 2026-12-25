@@ -1,14 +1,3 @@
-"""Issue #5217：fill-empty 重判期间 stage meta 的同轮一致状态迁移回归。
-
-生产缺陷（run 574）：重判启动后 ``POST step/classify/run`` 已返回 running，但
-``GET /api/vod/runs/{id}`` 的 ``A_classify.meta`` 全程保持上一轮 ``status=success`` +
-旧 ``output_hash``，按 status 轮询的调用方第一拍即误判终态、读到旧产物。
-
-本文件锁「触发 → running → 终态」与多次重判单调递增，以及既有只读
-``status`` / ``output_hash`` 调用方的向后兼容。共享组件实现见
-``src/domains/runtime/engine/run_stage_meta.py``；vod 侧接入清单见
-``docs/issue-5217/integration.md``。
-"""
 from __future__ import annotations
 
 import json
@@ -20,7 +9,6 @@ import pytest
 from src.domains.runtime.engine import run_stage_meta as rsm
 
 
-# ── 触发：重判首拍即可见 running，且不暴露上一轮产物 ────────────────────────
 
 def test_begin_marks_running_and_increments_fill_round():
     prev = {"status": "success", "output_hash": "old-hash",
@@ -33,7 +21,6 @@ def test_begin_marks_running_and_increments_fill_round():
     assert meta["fill_round"] == 1
     assert meta["output_hash"] == ""
     assert meta["updated_at"] == "2026-12-01T00:01:00+00:00"
-    # 上一轮产物只留在内部字段，供审计，不当本轮结果。
     assert meta["prev_output_hash"] == "old-hash"
     assert meta["prev_updated_at"] == "2026-12-01T00:00:00+00:00"
 
@@ -56,12 +43,10 @@ def test_first_poll_after_rerun_sees_running_and_no_old_hash():
     assert first_poll["status"] not in rsm.TERMINAL_STATUSES
     assert first_poll["output_hash"] == ""
     assert first_poll["fill_round"] == 1
-    # 内部上一轮字段不下发。
     assert "prev_output_hash" not in first_poll
     assert "prev_updated_at" not in first_poll
 
 
-# ── 落盘：终态 + 新 hash + updated_at 同轮一致 ─────────────────────────────
 
 def test_finish_success_exposes_new_hash_with_matching_round():
     meta = rsm.begin_stage_round(
@@ -93,7 +78,6 @@ def test_finish_rejects_non_terminal_status():
 
 
 def test_no_terminal_with_previous_hash_at_any_point_before_finish():
-    """begin 后、finish 前的任意快照都不得是「success/failed + 旧 hash」。"""
     snapshot = rsm.begin_stage_round(
         {"status": "success", "output_hash": "old-hash", "updated_at": "t0"}, now="t1")
 
@@ -109,7 +93,6 @@ def test_no_terminal_with_previous_hash_at_any_point_before_finish():
     assert view["output_hash"] != "old-hash"
 
 
-# ── 多次重判：fill_round 单调递增 ─────────────────────────────────────────
 
 def test_fill_round_monotonic_across_multiple_reruns():
     meta = {}
@@ -130,14 +113,13 @@ def test_fill_round_ignores_legacy_invalid_value():
     assert meta["fill_round"] == 1
 
 
-# ── 向后兼容：既有只读 status/output_hash 的调用方 ─────────────────────────
 
 def test_legacy_terminal_meta_still_readable():
     legacy = {"status": "success", "output_hash": "legacy-hash", "updated_at": "t0"}
     view = rsm.expose_stage_meta(legacy)
     assert view["status"] == "success"
     assert view["output_hash"] == "legacy-hash"
-    assert view["fill_round"] == 0  # 增量字段缺省，不影响旧字段
+    assert view["fill_round"] == 0
 
 
 def test_expose_does_not_mutate_input():
@@ -148,13 +130,11 @@ def test_expose_does_not_mutate_input():
 
 
 def test_unknown_status_without_round_keeps_hash():
-    """无 status 的历史 meta 不被误清空（只对显式非终态轮隔离旧 hash）。"""
     view = rsm.expose_stage_meta({"output_hash": "h"})
     assert view["output_hash"] == "h"
     assert view["fill_round"] == 0
 
 
-# ── 原子读写 ──────────────────────────────────────────────────────────────
 
 def test_atomic_write_json_round_trip(tmp_path):
     path = str(tmp_path / "nested" / "meta.json")
@@ -181,7 +161,6 @@ def test_atomic_write_json_requires_dict(tmp_path):
         rsm.atomic_write_json(str(tmp_path / "m.json"), ["x"])
 
 
-# ── 文件级状态机：重判启动 → running → 终态 ───────────────────────────────
 
 def test_stage_meta_file_state_transition(tmp_path):
     path = str(tmp_path / "A_classify" / "meta.json")
@@ -209,7 +188,6 @@ def test_stage_meta_file_requires_path():
 
 
 def test_stage_meta_file_concurrent_begin_is_serialized(tmp_path):
-    """并发重判触发下 fill_round 不丢增量（读-改-写加锁）。"""
     path = str(tmp_path / "meta.json")
     store = rsm.StageMetaFile(path)
     rsm.atomic_write_json(path, {"status": "success", "output_hash": "old"})
@@ -227,7 +205,6 @@ def test_stage_meta_file_concurrent_begin_is_serialized(tmp_path):
     assert store.view()["output_hash"] == ""
 
 
-# ── 纯函数契约（__all__ 接入面） ──────────────────────────────────────────
 
 def test_public_contract_symbols_present():
     for name in ("begin_stage_round", "finish_stage_round", "expose_stage_meta",

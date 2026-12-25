@@ -1,13 +1,3 @@
-"""Issue #3794：purge_stale_event_guards 分批清理 + §33 复核 + 1205 重试。
-
-生产事故：4 台主控 100% 因 InnoDB 1205 锁等待超时失败（54 条/小时），
-event_active_guard 30min TTL 自愈失效，残留守卫行永久阻塞重跑/续办/转交派发。
-
-契约（见 docs/issue-3794/spec.md）：
-- 两段短事务按 seq 分批（BATCH=200，最多 50 轮），DELETE 内重新 NOT EXISTS 复核。
-- 有运行中 task（status IN ('dispatched','running')）的 guard 不删（#372 §33 不回归）。
-- 1205/1213 短退避重试一次；重试仍失败 WARNING 带 seq 集合、返回累计已删数。
-"""
 from datetime import datetime, timezone
 
 from src.domains.runtime import event_store as es
@@ -30,7 +20,6 @@ def _clean():
 
 
 def _seed_guard(issue: str, agent: str, seq: int, age_seconds: int):
-    """插入一条守卫行；seq=0 表示抢占后未回填，age 控制其是否过期。"""
     created = (datetime.now(timezone.utc).timestamp() - age_seconds)
     created = datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with es.db_lock:
@@ -75,7 +64,6 @@ def test_fresh_guard_is_not_purged():
 
 
 def test_guard_with_running_task_is_not_purged():
-    """#372 §33：有运行中 task 的 guard 不清理，防长任务被误清后重复派发。"""
     _clean()
     _seed_guard("#3794", "coding", 2001, age_seconds=3600)
     _seed_running_task(2001, status="running")
@@ -102,7 +90,6 @@ def test_guard_with_dispatched_task_is_not_purged():
 
 
 def test_guard_with_terminal_task_is_purged():
-    """终态 task（非 dispatched/running）不算运行中，guard 可清理。"""
     _clean()
     _seed_guard("#3794", "coding", 2003, age_seconds=3600)
     _seed_running_task(2003, status="completed")
@@ -116,9 +103,8 @@ def test_guard_with_terminal_task_is_purged():
 
 
 def test_more_than_batch_size_rows_are_all_purged():
-    """>200 行过期 guard 分批删完（BATCH=200，多轮），返回总删除数。"""
     _clean()
-    n = 450  # > 2 × 200，需 3 轮
+    n = 450
     with es.db_lock:
         c = es.db.cursor()
         cutoff = datetime.fromtimestamp(
@@ -137,17 +123,10 @@ def test_more_than_batch_size_rows_are_all_purged():
 
 
 def test_protected_batch_does_not_block_remaining_purgeable_guards():
-    """候选批全为受保护 guard 时必须继续向后推进（QA #1981 Required）。
-
-    200 条受保护（running）+ 5 条可删过期守卫：候选窗口被受保护行占满时，
-    旧实现 `deleted == 0 → break` 整轮结束，两次调用都返回 0、205 行全残留，
-    与「守卫自愈失效」同一症状。keyset 按 seq 推进后必须在同一次调用内删掉 5 条。
-    """
     _clean()
     hold_seqs = [100000 + i for i in range(es._PURGE_BATCH)]
     drop_seqs = [200000 + i for i in range(5)]
     for i, seq in enumerate(hold_seqs):
-        # 受保护行 seq 更小：首轮候选窗口被它们占满
         _seed_guard(f"#hold{i}", "coding", seq, age_seconds=3600)
         _seed_running_task(seq, status="running", task_id=f"t_hold{i}")
     for i, seq in enumerate(drop_seqs):
@@ -164,7 +143,6 @@ def test_protected_batch_does_not_block_remaining_purgeable_guards():
 
 
 def test_lock_wait_timeout_1205_retried_once():
-    """DELETE 首次抛 1205 → 短退避重试一次成功，照常删除。"""
     _clean()
     _seed_guard("#3794", "coding", 5001, age_seconds=3600)
     real_delete = es._delete_guard_batch
@@ -173,7 +151,6 @@ def test_lock_wait_timeout_1205_retried_once():
     def flaky_delete(cutoff, seqs):
         calls.append(list(seqs))
         if len(calls) == 1:
-            # InnoDB 1205：args[0]=1205（pymysql OperationalError 形态）
             raise RuntimeError(1205, "Lock wait timeout exceeded; try restarting transaction")
         return real_delete(cutoff, seqs)
 
@@ -188,7 +165,6 @@ def test_lock_wait_timeout_1205_retried_once():
 
 
 def test_lock_wait_timeout_1205_retry_exhausted_returns_zero():
-    """重试仍 1205：WARNING 口径返回 0（不抛出），失败日志带 seq 集合。"""
     _clean()
     _seed_guard("#3794", "coding", 5002, age_seconds=3600)
 
@@ -205,7 +181,6 @@ def test_lock_wait_timeout_1205_retry_exhausted_returns_zero():
 
 
 def test_deadlock_1213_also_retried_once():
-    """InnoDB 1213（deadlock）与 1205 同属可重试锁冲突，同样短退避重试一次。"""
     _clean()
     _seed_guard("#3794", "coding", 5003, age_seconds=3600)
     real_delete = es._delete_guard_batch
@@ -228,14 +203,11 @@ def test_deadlock_1213_also_retried_once():
 
 
 def test_batch_constant_within_contract():
-    """分批契约：BATCH=200、最多 50 轮（防无界循环）。"""
     assert es._PURGE_BATCH == 200
     assert es._PURGE_MAX_ROUNDS == 50
 
 
-# ── 附加守卫（本轮上收新增）：db_lock 内的行锁等待必须有上限且被还原 ────────────
 class _RecordingCursor:
-    """只记录语句的假游标：验证 SET SESSION innodb_lock_wait_timeout 的设置与还原。"""
 
     def __init__(self, log, prev="50", fail_delete=False):
         self.log = log
@@ -287,7 +259,6 @@ def test_lock_wait_bounded_then_restored(monkeypatch):
     set_stmt = [s for s in log if s.startswith("SET SESSION innodb_lock_wait_timeout")]
     assert set_stmt == ["SET SESSION innodb_lock_wait_timeout=3",
                         "SET SESSION innodb_lock_wait_timeout=50"], set_stmt
-    # 设置必须包住 DELETE，且还原在其后
     assert log.index("SET SESSION innodb_lock_wait_timeout=3") < [
         i for i, s in enumerate(log) if s.startswith("DELETE")][0]
     assert log.index("SET SESSION innodb_lock_wait_timeout=3") < log.index(
@@ -301,7 +272,6 @@ def test_lock_wait_restored_even_when_delete_fails(monkeypatch):
 
 
 def test_failed_batch_log_is_not_flooded_with_seqs(monkeypatch, caplog):
-    """撞锁告警只打数量与区间，不把 200 个 seq 原样写进日志（线上日志膨胀）。"""
     calls = {"n": 0}
 
     def boom(*a, **kw):
@@ -340,11 +310,9 @@ def test_failed_batch_log_is_not_flooded_with_seqs(monkeypatch, caplog):
     assert len(msg) < 400, f"warning log too long ({len(msg)} chars)"
 
 
-# ── 审查 O2/O3：SET SESSION 的降级与还原失败不能中断清理 ──
 
 
 class _SetCursor:
-    """记录 SET/SELECT 的假游标；fail_set / fail_restore 控制哪一步失败。"""
 
     def __init__(self, fail_set=0, fail_restore=0):
         self.statements = []
@@ -372,7 +340,6 @@ class _SetCursor:
 
 
 def test_bounded_lock_wait_degrades_when_set_is_rejected(monkeypatch, caplog):
-    """SET 被拒（权限/方言）→ 只告警、仍执行清理主体，不抛异常（O3）。"""
     import src.kernel.session_manager as sm
 
     monkeypatch.setattr(sm, "_is_mysql_backend", lambda: True)
@@ -387,7 +354,6 @@ def test_bounded_lock_wait_degrades_when_set_is_rejected(monkeypatch, caplog):
 
 
 def test_bounded_lock_wait_retries_restore_then_warns(monkeypatch, caplog):
-    """还原失败 → 重试一次后仍失败只告警，绝不把异常抛给清理循环（O2）。"""
     import src.kernel.session_manager as sm
 
     monkeypatch.setattr(sm, "_is_mysql_backend", lambda: True)
@@ -400,12 +366,6 @@ def test_bounded_lock_wait_retries_restore_then_warns(monkeypatch, caplog):
     assert any("keeps the bounded wait until reconnect" in r.message for r in caplog.records)
 
 
-# ── QA 原子回归 D1：MySQL 上批次删除返回值恒为 0 ──
-#
-# MySQLCompatCursor 每条语句都重置 rowcount；`bounded_lock_wait` 退出时会再执行一条
-# `SET SESSION innodb_lock_wait_timeout=…` 还原语句，于是「在 with 之外读 c.rowcount」
-# 恒为 0（真库实测：删 3 行→立即读 3→跑一条 SET→读 0）。旧用例的假游标只在 DELETE 时
-# 置 rowcount、SET 不碰它，属测试盲区。下面这个游标按真 MySQL 语义重置 rowcount。
 
 
 class _MySQLRowcountCursor:
@@ -418,7 +378,7 @@ class _MySQLRowcountCursor:
     def execute(self, sql, params=None):
         s = " ".join(str(sql).split())
         self.statements.append(s)
-        self.rowcount = 0  # 每条语句都重置——真 MySQLCompatCursor 的行为
+        self.rowcount = 0
         if s.startswith("SELECT @@SESSION"):
             self._row = (50,)
         elif s.startswith("DELETE"):
@@ -454,7 +414,6 @@ def _patch_mysql_backend(monkeypatch, cur, metric_calls=None):
 
 
 def test_delete_batch_returns_rows_under_mysql_rowcount_semantics(monkeypatch):
-    """D1 回归：SET 还原语句吃掉 rowcount 后，批次仍要返回真实删除行数。"""
     cur = _MySQLRowcountCursor(deleted=3)
     _patch_mysql_backend(monkeypatch, cur)
     assert es._delete_guard_batch("2026-01-01 00:00:00", [1, 2, 3]) == 3, \
@@ -464,7 +423,6 @@ def test_delete_batch_returns_rows_under_mysql_rowcount_semantics(monkeypatch):
 
 
 def test_purge_metrics_and_log_work_under_mysql_rowcount_semantics(monkeypatch, caplog):
-    """后果链回归：deleted>0 → ok 指标计数 + purged 日志打印（MySQL 后端）。"""
     cur = _MySQLRowcountCursor(deleted=3, candidates=[(1,), (2,), (3,)])
     calls = []
     _patch_mysql_backend(monkeypatch, cur, calls)

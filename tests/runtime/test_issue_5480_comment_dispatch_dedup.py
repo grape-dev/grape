@@ -1,13 +1,3 @@
-"""Issue #5480：issue_comment 评论对象 id 语义去重 / sha256 回退 / 失败态重派。
-
-覆盖：
-- 指纹：`cmtdisp:` 独立命名空间；评论 id 优先、缺失回退正文 sha256；不同评论/agent/issue 隔离；
-- 台账：并发同键仅一路 claimed；命中 completed 判重复；绑定事件 failed/cancelled/timeout
-  或窗口过期后允许立即重派；
-- pipeline：同正文（评论 id 缺失）重复投递只派发一次并写
-  event_skipped(reason=duplicate_comment_dispatch)；不同评论/不同正文互不影响；
-- #4088 派发守卫：绑定事件失败态后可立即重新抢占（不再被窗口内旧守卫拦截）。
-"""
 import json
 import threading
 
@@ -115,7 +105,7 @@ class TestCommentFingerprint:
     def test_comment_id_preferred_and_stable(self):
         fp1 = aid.compute_comment_dispatch_fingerprint(RK, "#9", "90001", "qa", "v1")
         fp2 = aid.compute_comment_dispatch_fingerprint(RK, "#9", "90001", "qa", "v2")
-        assert fp1 == fp2  # 评论 id 优先，正文变化不影响
+        assert fp1 == fp2
 
     def test_scope_isolated_by_comment_agent_issue(self):
         base = aid.compute_comment_dispatch_fingerprint(RK, "#9", "90001", "qa", "b")
@@ -203,7 +193,6 @@ class TestPipelineSemanticDedup:
 
 
 class TestCommentGuardTerminalRedispatch:
-    """#4088 派发守卫：绑定事件失败态后允许立即重派。"""
 
     @pytest.mark.parametrize("terminal", ["failed", "cancelled", "timeout"])
     def test_failed_guard_allows_reclaim(self, monkeypatch, terminal):
@@ -220,7 +209,6 @@ class TestCommentGuardTerminalRedispatch:
         assert es.claim_comment_dispatch_guard(RK, "qa", cid, event_seq=seq + 1)
 
     def test_deleted_bound_event_allows_reclaim(self, monkeypatch):
-        """绑定事件行被删除（清理/reset）后守卫应回收，允许合法重派。"""
         monkeypatch.setenv("GRAPE_COMMENT_DISPATCH_GUARD_WINDOW_SECONDS", "3600")
         cid = "9202"
         assert es.claim_comment_dispatch_guard(RK, "qa", cid, event_seq=0)
@@ -231,7 +219,6 @@ class TestCommentGuardTerminalRedispatch:
                       "WHERE repo_key=? AND agent_type=? AND comment_id=?",
                       (seq, RK, "qa", cid))
             db.commit()
-        # 旧事件被删除（历史清理/测试重置）——守卫不得在窗口内吞掉合法重派
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM events WHERE seq=?", (seq,))

@@ -1,19 +1,3 @@
-"""Issue #4359：任务级接管 token（tko_）承接 review_decide 能力。
-
-覆盖验收面（Spec: 方案 A，最小权限）：
-1. tko_ 对本 issue 调 review-pass → 平台 review 状态真实变化（pending_review → processing）；
-2. tko_ 对本 issue 调 review-reject → 真实变化（pending_review → awaiting_input）；
-3. 越权：跨 issue / 跨仓库 → 403，状态不变；
-4. 越权：target=done（终态）→ 403（人工专属闸保持；tk_ 仍是既有 400 口径）；
-5. 越权：接管会话已结束（finished）→ 403；
-6. 重复调用幂等（changed=false，无状态跳变、不报错）；
-7. 每次决策写审计：谁 / 何时 / 哪个 issue / pass|reject / 真实变更；
-8. tk_ 原路径不变（review-pass/reject 语义、done 400）；
-9. tko_ 不能扩用到 pending-review（能力只落在 review 决策两端点）；
-10. tko_ 调 confirm-done / awaiting-input → 403（人工闸与 agent_self 能力位不扩权）；
-11. tko_ review-reject target=processing 打回；
-12. 审计写失败不回滚已落状态，只告警（状态与响应仍按真实变更返回）。
-"""
 import json
 import os
 
@@ -23,10 +7,10 @@ from fastapi.testclient import TestClient
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.api.db_setup import init_database                     # noqa: E402
-from src.api.deps import get_current_user_or_api_key           # noqa: E402
-from src.api.main import app                                   # noqa: E402
-from src.kernel.session_manager import db, db_lock             # noqa: E402
+from src.api.db_setup import init_database
+from src.api.deps import get_current_user_or_api_key
+from src.api.main import app
+from src.kernel.session_manager import db, db_lock
 
 _REPO = "gitcode:org/tko4359"
 _OTHER_REPO = "gitcode:org/tko4359-other"
@@ -58,7 +42,6 @@ def _session_user(repo_key=_REPO, agent_type="qa"):
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
-    """鉴权注入 + 通知旁路（本用例只关心状态机/鉴权/审计）。"""
     init_database()
     monkeypatch.setattr("src.domains.runtime.issues_center.maybe_notify_review_point_status",
                         lambda *a, **k: None, raising=False)
@@ -115,7 +98,6 @@ def _status(card_id):
 
 
 def _audit_mark():
-    """本次决策前的审计水位（audit_logs 是跨用例累积的哈希链，只断言新增行）。"""
     with db_lock:
         row = db.cursor().execute("SELECT COALESCE(MAX(seq), 0) FROM audit_logs").fetchone()
     return int(row[0] or 0)
@@ -137,7 +119,6 @@ def _audit_rows(since=0, number=_NUM, repo=_REPO):
     return out
 
 
-# ───────── 1/2. 正向：本 issue 真实落状态 + 审计 ─────────
 
 def test_takeover_review_pass_changes_status_and_audits():
     cid = _seed_issue()
@@ -166,11 +147,10 @@ def test_takeover_review_pass_changes_status_and_audits():
     assert detail["changed"] is True
     assert detail["task_id"] == "t_4359_a"
     assert detail["username"] == "taker"
-    assert created_at  # 何时
+    assert created_at
 
 
 def test_coding_takeover_review_pass_is_not_gated_by_agent_name():
-    """场景可无 QA：coding 接管是当前节点 owner 时，review-pass 按原语义执行。"""
     cid = _seed_issue(owner="coding")
     _seed_takeover(agent="coding")
     _set_user(_takeover_user(agent_type="coding"))
@@ -183,7 +163,6 @@ def test_coding_takeover_review_pass_is_not_gated_by_agent_name():
 
 
 def test_review_pass_rejects_after_finish_requested():
-    """S-4：finish 申请后 tko_ 只读，review 决策也冻结。"""
     cid = _seed_issue(owner="qa")
     _seed_takeover(agent="qa")
     _set_user(_takeover_user(agent_type="qa"))
@@ -200,7 +179,6 @@ def test_review_pass_rejects_after_finish_requested():
 
 
 def test_review_pass_rejects_wrong_scene_owner():
-    """有 QA 节点的场景：coding 接管不能代替 QA 做 review 决策。"""
     cid = _seed_issue(owner="qa")
     _seed_takeover(agent="coding")
     _set_user(_takeover_user(agent_type="coding"))
@@ -211,7 +189,6 @@ def test_review_pass_rejects_wrong_scene_owner():
 
 
 def test_session_token_review_pass_rejects_wrong_scene_owner():
-    """tk_ 同样受场景 owner 约束，避免 coding 会话绕过 QA。"""
     cid = _seed_issue(owner="qa")
     _set_user(_session_user(agent_type="coding"))
     r = client.post(f"/api/issues/{cid}/review-pass", json={"target": "processing"})
@@ -241,11 +218,10 @@ def test_takeover_review_reject_changes_status_and_audits():
     assert rows[0][0]["decision"] == "reject"
 
 
-# ───────── 3. 越权：跨 issue / 跨仓库 ─────────
 
 def test_takeover_cross_issue_forbidden():
-    cid = _seed_issue()                      # 本 issue = #4359
-    _seed_takeover(number=_OTHER_NUM)        # 接管会话绑定 #4399
+    cid = _seed_issue()
+    _seed_takeover(number=_OTHER_NUM)
     _set_user(_takeover_user())
     mark = _audit_mark()
 
@@ -269,7 +245,6 @@ def test_takeover_cross_repo_forbidden():
     assert _status(cid) == "pending_review"
 
 
-# ───────── 4. 越权：done（人工专属） ─────────
 
 def test_takeover_done_forbidden_403():
     cid = _seed_issue()
@@ -284,7 +259,6 @@ def test_takeover_done_forbidden_403():
 
 
 def test_session_token_done_still_400():
-    """tk_ 原口径不变：agent 终态通道仍是 400 + agent_finalize_forbidden。"""
     cid = _seed_issue()
     _set_user(_session_user())
 
@@ -295,7 +269,6 @@ def test_session_token_done_still_400():
     assert _status(cid) == "pending_review"
 
 
-# ───────── 5. 越权：接管会话已结束 ─────────
 
 def test_takeover_finished_session_forbidden():
     cid = _seed_issue()
@@ -320,7 +293,6 @@ def test_takeover_user_without_session_key_forbidden():
     assert _status(cid) == "pending_review"
 
 
-# ───────── 6. 幂等 ─────────
 
 def test_takeover_repeat_pass_idempotent():
     cid = _seed_issue()
@@ -338,11 +310,9 @@ def test_takeover_repeat_pass_idempotent():
     assert body["result"] == "noop" and body["reason"] == "already_target"
     assert body["status"] == "processing"
     assert _status(cid) == "processing"
-    # 两次决策都留痕，幂等那次标记 changed=false
     assert [r[0]["changed"] for r in _audit_rows(mark)] == [True, False]
 
 
-# ───────── 7. tk_ 原路径不变 ─────────
 
 def test_session_token_review_pass_still_works():
     cid = _seed_issue()
@@ -356,7 +326,6 @@ def test_session_token_review_pass_still_works():
     assert _status(cid) == "processing"
 
 
-# ───────── 8. 能力只放开 review 两端点 ─────────
 
 def test_takeover_cannot_call_pending_review():
     cid = _seed_issue(status="processing")
@@ -391,10 +360,8 @@ def test_takeover_agent_outside_devops_forbidden():
     assert _status(cid) == "pending_review"
 
 
-# ───────── 9. 补测（QA 复审）：人工闸 / agent_self 端点对 tko_ 的边界 ─────────
 
 def test_takeover_confirm_done_forbidden_403():
-    """confirm-done 是人专属（user_scope），接管 token 无该能力位 → 403 且状态不变。"""
     cid = _seed_issue()
     _seed_takeover()
     _set_user(_takeover_user())
@@ -407,7 +374,6 @@ def test_takeover_confirm_done_forbidden_403():
 
 
 def test_takeover_awaiting_input_forbidden():
-    """awaiting-input 属 agent_self（仅 tk_），接管 token → 403 且状态不变。"""
     cid = _seed_issue(status="processing")
     _seed_takeover()
     _set_user(_takeover_user())
@@ -419,7 +385,6 @@ def test_takeover_awaiting_input_forbidden():
 
 
 def test_takeover_reject_target_processing_pushes_back():
-    """打回默认路径：pending_review → processing，审计记录 target=processing。"""
     cid = _seed_issue()
     _seed_takeover()
     _set_user(_takeover_user())
@@ -439,7 +404,6 @@ def test_takeover_reject_target_processing_pushes_back():
 
 
 def test_takeover_audit_failure_keeps_status_and_only_warns(monkeypatch):
-    """审计写抛异常：状态照常落地、响应仍 200，只落一条告警（不回滚、不 500）。"""
     cid = _seed_issue()
     _seed_takeover()
     _set_user(_takeover_user())

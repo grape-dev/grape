@@ -1,13 +1,3 @@
-"""回归：`from __future__ import annotations` 模块里的 @audited 路由仍能注入 Request。
-
-历史缺陷：@audited 的 wrapper 经 functools.wraps 后，FastAPI（旧版本按
-wrapper.__globals__ 求值字符串注解，本模块全局没有 Request）把 request: Request
-当成必填 query 参数 → 路由全量 422 missing query "request"（数据面 /route/resolve-token、
-/usage、/node/presence 与管理台写接口都挂 @audited）。
-
-修复：wrapper 显式带 __signature__（inspect.signature(fn, eval_str=True)），
-注解在装饰时已是真实类型对象，任何版本 FastAPI 都不会再按字符串求值。
-"""
 from __future__ import annotations
 
 import inspect

@@ -1,15 +1,3 @@
-"""Issue #6936 — obs logs / plugin-calls 读侧 since/until 时区归一回归。
-
-钉死的事（Spec 验收）：
-1. 同刻 +08:00 写法与 Z 写法 total/items 完全一致（本地窗口不再 false-zero）；
-2. -05:00 / 无偏移 / Z 三种写法归一结果与 astimezone(UTC) 等价；
-3. 相对时间（1h/30m/7d）解析为 now−时长窗口（#5039：不再当字面串）；
-4. 非法输入 → InvalidTimeRange（路由 400），禁止静默字面串比较；
-5. total:0 响应携带生效 since/until（UTC）与 scoped_repos，空结果可自证过滤。
-
-Seam：`lg.query` / `pa.query` 组合筛选行为 + `GET /api/obs/logs` / `GET /api/obs/plugin-calls`
-（TestClient + require_org_member override）。
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone

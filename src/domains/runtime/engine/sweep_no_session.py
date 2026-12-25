@@ -14,12 +14,6 @@ from src.domains.runtime.engine.transient_retry import (
 
 log = logging.getLogger(__name__)
 
-# Issue #6507：认领后从未建会话是「引擎没起来」，不是任务失败——回队只会被同一引擎
-# 再次认领再次卡住，直到 AttemptsExhausted。超阈值即一次性收敛为引擎启动失败终态，
-# 与 recover-orphans 的无会话分支同阈值、同文案、同归因。
-# 2026-12-24（devbox 全链）：判据由「最近 180s 无消息」改为「从未有过消息」——
-# 静默窗口不等于没启动，长 pytest/长推理会把正在跑的任务误杀（见 failure_info
-# .engine_never_started 的实锤说明）。
 
 
 def _waited_seconds(started_snap) -> float | None:
@@ -41,7 +35,6 @@ def sweep_claim_without_session_once() -> int:
     cutoff = (now - timedelta(seconds=no_session_fail_seconds)).isoformat()
     fixed = 0
     try:
-        # 用 sweeper 专用游标（三库拓扑走独立连接），避免与请求路径抢进程级 db_lock
         with _sweep_cursor() as c:
             c.execute(
                 "SELECT t.id, t.runtime_id, t.event_seq, COALESCE(t.attempts,0), "
@@ -55,25 +48,15 @@ def sweep_claim_without_session_once() -> int:
                 (cutoff,))
             rows = c.fetchall()
             for tid, rid, ev_seq, _attempts, started_snap, waited_base, raw_errors in rows:
-                # 慢启动 worker 在判死后仍可能拉起引擎跑已失败任务：吊销其 tko_/tk_
-                # 并终止本机引擎。代次闸门（started_snap）保证快照后被重新 claim 的
-                # 新执行不被误终止。
                 from src.domains.runtime.engine.takeover import (
                     EXPECT_NO_GENERATION, terminate_for_requeue_safe)
-                # 该路径随后把任务判死、不再起跑，无需换发新 token。
                 terminate_for_requeue_safe(
                     str(tid), reason="no_session_engine_start_failure",
                     actor="sweeper/no_session",
                     expected_started_at=(started_snap or EXPECT_NO_GENERATION),
                     reissue_token=False)
-                # Issue #6507：无会话超阈值即引擎启动失败终态，不再回队重派。
-                # 等待时长以 COALESCE(started_at, created_at) 为准，与查询判超阈值同源，
-                # 保证 started_at 为空的 ghost running 行也带 waited 证据。
-                # 保留代次条件（started_at 快照）保证幂等：快照后被新 worker 重新
-                # claim 的行 rowcount=0，不误伤新执行。
                 _waited = _waited_seconds(waited_base)
                 _fail_txt = engine_start_failure_text(_waited, no_session_fail_seconds)
-                # Issue #6745：终态写结构化诊断，补偿路径可读取失败阶段与可重试性。
                 _errs = parse_task_errors(raw_errors)
                 _errs.append({
                     "error_code": "NO_SESSION",

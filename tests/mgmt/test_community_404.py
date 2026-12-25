@@ -1,14 +1,5 @@
-"""Issue #384 — 社区点赞/评论/获取对不存在帖子返回 404 测试。
-
-覆盖：
-- GET /api/community/posts/{pid} 不存在 → 404
-- POST /api/community/posts/{pid}/like 不存在 → 404
-- POST /api/community/posts/{pid}/comments 不存在 → 404
-- 合法帖子点赞/评论 → 200 不回归
-"""
 import sys, os
 
-# 强制使用独立测试库
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
@@ -86,7 +77,6 @@ class TestCommunityNotFound404:
         r = self.client.post(f"/api/community/posts/{pid}/like", headers=self.hdr)
         assert r.status_code == 200
         assert r.json()["liked"] is True
-        # 再点赞一次 → 取消
         r2 = self.client.post(f"/api/community/posts/{pid}/like", headers=self.hdr)
         assert r2.status_code == 200
         assert r2.json()["liked"] is False

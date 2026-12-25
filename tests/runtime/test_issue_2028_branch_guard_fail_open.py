@@ -1,9 +1,3 @@
-"""Issue #2028：worker 包漏发 src/lock.py + pre-push 守卫 fail-closed/版本升级回归。
-
-背景：worker 包只下发 src/kernel/ 未下发顶层 src/lock.py，branch_guard 的
-``from src import lock`` 在 worker 侧 ImportError；且钩子模板把 ``hook_main()``
-置于 try/except 之外，守卫自身异常逃逸。修复后钩子模板兜底捕获，一律 fail-closed。
-"""
 import importlib
 import io
 import os
@@ -40,12 +34,8 @@ def _ref_line(branch=BRANCH, local="local-sha", remote="old-sha"):
     return f"refs/heads/{branch} {local} refs/heads/{branch} {remote}\n"
 
 
-# ===================== 发布闭包 =====================
 
 def test_worker_package_manifest_includes_lock():
-    # #2010 kernel 布局后无顶层 src/lock.py；`from src import lock` 由
-    # src/__init__.py 别名解析到 src.kernel.lock。保障改为：lock 的 canonical
-    # 实现与别名入口都进 worker 包。
     from src.kernel.worker_package import MANIFEST, ROOT
     assert "src/__init__.py" in MANIFEST
     assert "src/kernel/" in MANIFEST
@@ -60,13 +50,10 @@ def test_release_pack_manifest_includes_lock(tmp_path, monkeypatch):
     assert pkg and os.path.isfile(pkg)
     with tarfile.open(pkg) as tf:
         names = tf.getnames()
-    # #2010 kernel 布局：lock 的 canonical 实现与 src/__init__.py 别名入口
-    # 必须都在工具包里（`from src import lock` 在 worker 侧才可用）。
     assert "src/kernel/lock.py" in names, names
     assert "src/__init__.py" in names, names
 
 
-# ===================== 钩子模板 fail-closed =====================
 
 def test_hook_template_module_path_points_to_existing_canonical_file():
     module_path = bg._hook_module_path()
@@ -86,7 +73,6 @@ def test_hook_entry_code_fail_closed_when_hook_main_raises(tmp_path):
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
     assert r.returncode == 1, r.stderr
-    # Issue #7595：守卫自身异常一律 fail-closed；stderr 不给原始异常文案。
     assert "[branch-guard] BLOCKED" in r.stderr
     assert "守卫自身异常" in r.stderr
     assert "reason_code=dependency-unavailable" in r.stderr
@@ -100,14 +86,11 @@ def test_hook_entry_code_fail_closed_when_module_missing(tmp_path):
                        input="", text=True, capture_output=True)
     assert r.returncode == 1, r.stderr
     assert "[branch-guard] BLOCKED" in r.stderr
-    # Issue #2923：不再向 stderr 打印模块路径/原始异常。
     assert "does_not_exist.py" not in r.stderr
 
 
 def test_hook_entry_code_fail_closed_when_spec_is_none(tmp_path):
-    """Issue #2028 I-3：`spec_from_file_location` 返回 None（无法识别的扩展名等）
-    时 `module_from_spec` 抛 AttributeError，钩子兜底必须 fail-closed（exit 1 + 阻断告警）。"""
-    bogus = str(tmp_path / "branch_guard")  # 无 .py 扩展名 -> spec is None
+    bogus = str(tmp_path / "branch_guard")
     code = bg._hook_entry_code(str(tmp_path), bogus)
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
@@ -131,7 +114,6 @@ def test_hook_main_missing_dependency_reports_locatable_error(monkeypatch, capsy
     real_import = importlib.import_module
 
     def _fake_import(name, *a, **k):
-        # Issue #2292（同 #2147）/ #3414：自检依赖已迁 canonical ``src.kernel.lock``。
         if name == "src.kernel.lock":
             raise ImportError("cannot import name lock from src.kernel")
         return real_import(name, *a, **k)
@@ -140,8 +122,6 @@ def test_hook_main_missing_dependency_reports_locatable_error(monkeypatch, capsy
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
     assert bg.hook_main([REPO_KEY]) == 1
     err = capsys.readouterr().err
-    # Issue #2923：依赖缺失只给可读中文结论，不回传模块名/ImportError 原文；
-    # Issue #2292：仍需保留可执行修复指引（重装/升级 worker 包）。
     assert "分支守卫依赖缺失" in err and "推送已阻断" in err
     assert "reason_code=dependency-unavailable" in err
     assert "修复指引" in err
@@ -162,7 +142,6 @@ def test_hook_main_still_fail_closed_on_real_block(monkeypatch, capsys):
 
 
 def test_hook_main_release_failure_keeps_block_verdict(monkeypatch, capsys):
-    """租约释放 DB 异常不得把已判定的阻断（return 1）翻转为放行。"""
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
 
     def _boom_release(*a, **k):
@@ -179,7 +158,6 @@ def test_hook_main_release_failure_keeps_block_verdict(monkeypatch, capsys):
     assert "database is locked" in err
 
 
-# ===================== 存量钩子版本升级 =====================
 
 class _R:
     def __init__(self, returncode=0, stdout="", stderr=""):
@@ -240,7 +218,6 @@ def test_install_is_idempotent_for_current_template(tmp_path):
 
 
 def _current_version_hook_with(content_replacements, base, seq={"n": 0}):
-    """构造「版本指纹命中但固化路径失效」的存量钩子内容。"""
     seq["n"] += 1
     repo = _init_repo(base / f"gen-{seq['n']}")
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
@@ -252,7 +229,6 @@ def _current_version_hook_with(content_replacements, base, seq={"n": 0}):
 
 
 def _write_stale_hook(tmp_path, stale):
-    """初始化临时 git 仓库并写入失效的当前版本钩子，返回 hooks 目录。"""
     repo = _init_repo(tmp_path / "repo")
     hooks = repo / ".git" / "hooks"
     hooks.mkdir(parents=True, exist_ok=True)
@@ -261,7 +237,6 @@ def _write_stale_hook(tmp_path, stale):
 
 
 def test_install_template_does_not_pin_interpreter_absolute_path(tmp_path):
-    """Issue #3579：模板不再固化 sys.executable（worktree 回收后会 exit 127）。"""
     repo = _init_repo(tmp_path / "repo")
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
     content = (repo / ".git" / "hooks" / "pre-push").read_text(encoding="utf-8")
@@ -271,7 +246,6 @@ def test_install_template_does_not_pin_interpreter_absolute_path(tmp_path):
 
 
 def test_install_rewrites_hook_when_module_relpath_mismatch(tmp_path):
-    """Issue #3579：相对模块路径失配 → 视为不可用并重写升级。"""
     stale = _current_version_hook_with([
         (f"# hook-module-rel: {bg._hook_module_relpath()}",
          "# hook-module-rel: src/runtime/branch_guard.py"),
@@ -298,26 +272,17 @@ def test_install_rewrites_hook_when_repo_key_changed(tmp_path):
 
 
 def test_existing_hook_usable_accepts_freshly_installed_hook(tmp_path):
-    """Issue #2028（QA 第2轮 M-2）：全新安装的钩子必须通过可用性校验。
-
-    2028-02 版解析多行内联代码恒 False，该函数是死代码、幂等跳过分支永不生效；
-    本用例直接断言校验路径可达，防止再次退化。
-    """
     repo = _init_repo(tmp_path / "repo")
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
     hook = (repo / ".git" / "hooks" / "pre-push").read_text(encoding="utf-8")
 
     assert bg._existing_hook_usable(hook, REPO_KEY) is True
-    # repo_key 不一致 → False（触发重写自愈）
     assert bg._existing_hook_usable(hook, "gitcode:other/repo") is False
-    # marker 缺失（旧模板无相对模块 marker）→ False → 重写升级
     assert bg._existing_hook_usable(
         hook.replace("# hook-module-rel: ", "# removed: "), REPO_KEY) is False
 
-# ===================== Issue #4218：cannot-verify（kernel port 未绑定） =====================
 
 class _UnboundPortLock:
-    """租约 lock 桩：抢锁抛 PortNotBound（模拟钩子进程未装配 kernel port）。"""
 
     def __init__(self, fail_times=10 ** 6, holder="fake-lock-holder"):
         self._holder = holder
@@ -348,7 +313,6 @@ def _arm_unbound_port(monkeypatch, *, fail_times=10 ** 6):
 
 
 def test_acquire_fails_closed_when_cannot_verify_port(monkeypatch, capsys):
-    """Issue #7595：PortNotBound 自动装配仍失败时归入依赖未装配，返回阻断体（fail-closed）。"""
     _arm_unbound_port(monkeypatch)
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
     lease = bg.acquire_branch_lease(REPO_KEY, BRANCH)
@@ -364,7 +328,6 @@ def test_acquire_fails_closed_when_cannot_verify_port(monkeypatch, capsys):
 
 
 def test_hook_main_blocks_cannot_verify_port(monkeypatch, capsys):
-    """Issue #6075 / #7595：钩子层 PortNotBound → 阻断（rc=1）并带原因码。"""
     _arm_unbound_port(monkeypatch)
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: False)
     monkeypatch.setattr(bg.sys, "stdin", io.StringIO(_ref_line()))
@@ -379,7 +342,6 @@ def test_hook_main_blocks_cannot_verify_port(monkeypatch, capsys):
 
 
 def test_acquire_unverified_never_passes(monkeypatch, capsys):
-    """Issue #7595：分支锚点一致也不再放行，依赖未装配一律非成功态。"""
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: {
         "repo_key": REPO_KEY, "head_branch": BRANCH,
         "expected_remote_sha": "anchor-sha"})
@@ -394,7 +356,6 @@ def test_acquire_unverified_never_passes(monkeypatch, capsys):
 
 
 def test_hook_main_unverified_never_passes(monkeypatch, capsys):
-    """Issue #7595：钩子层无放行开关，依赖未装配阻断且给可操作告警。"""
     monkeypatch.setattr(bg, "load_lease_state", lambda *a, **k: {
         "repo_key": REPO_KEY, "head_branch": BRANCH,
         "expected_remote_sha": "old-sha"})
@@ -409,7 +370,6 @@ def test_hook_main_unverified_never_passes(monkeypatch, capsys):
 
 
 def test_acquire_self_heals_ports_and_retries(monkeypatch):
-    """Issue #4218 根因修复：进程内补齐装配后重试成功，不阻断正常 push。"""
     fake = _arm_unbound_port(monkeypatch, fail_times=1)
     calls = []
     monkeypatch.setattr(bg, "_ensure_guard_ports_bound",
@@ -424,7 +384,6 @@ def test_acquire_self_heals_ports_and_retries(monkeypatch):
 
 
 def test_hook_main_blocks_port_not_bound_from_other_stage(monkeypatch, capsys):
-    """Issue #6075 / #7595：顶层兜底 PortNotBound 先自动装配，仍不可用则阻断（rc=1）。"""
     monkeypatch.setattr(bg, "acquire_branch_lease", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(bg, "release_branch_lease", lambda *a, **k: None)
     calls = []
@@ -447,7 +406,6 @@ def test_hook_main_blocks_port_not_bound_from_other_stage(monkeypatch, capsys):
 
 
 def test_unverified_helpers_from_wrapped_runtime_error():
-    """Issue #4218：被包装成 RuntimeError 的 port 未绑定文案也能识别 port 名。"""
     exc = RuntimeError("kernel port 'pipeline' is not bound. assembly ...")
     assert bg._unverified_port_name(exc) == "pipeline"
     assert bg._unverified_port_name(RuntimeError("network down")) == ""

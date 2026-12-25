@@ -1,4 +1,3 @@
-"""组织上下文快照：L0-L3 选取、预算/凭证过滤、DB 只存引用。"""
 from __future__ import annotations
 
 import os
@@ -73,7 +72,6 @@ def test_snapshot_selects_l0_l1_l2_l3_and_filters_credentials(monkeypatch):
     assert "org-context/repos/gitcode/a/c/context.md" not in manifest
     assert "org-context/knowledge/2-secret-token.md" not in manifest
     assert "org-context/demands/1/brief.md" in manifest
-    # DB manifest 不能内嵌正文
     assert all("content" not in meta for meta in manifest.values())
 
     loaded, missing = snap_mod.load_snapshot_files(snap_id)
@@ -207,7 +205,6 @@ def _drop_snapshots(*org_ids: str) -> None:
 
 
 def test_dispatch_context_read_visible_to_child_issue_org(monkeypatch):
-    """#4352：子 Issue 所属组织（目标仓当前托管组织）可读取批次快照。"""
     child_org = "child-org-4352"
     monkeypatch.setattr("src.domains.mgmt.org_context_repo._render_files",
                         lambda org_id: _files())
@@ -229,7 +226,6 @@ def test_dispatch_context_read_visible_to_child_issue_org(monkeypatch):
 
 
 def test_dispatch_context_read_distinguishes_403_and_404(monkeypatch):
-    """#4352：组织存在但不可见 → 403；dispatch 不存在 → 404，不再混报。"""
     child_org = "child-org-4352-b"
     monkeypatch.setattr("src.domains.mgmt.org_context_repo._render_files",
                         lambda org_id: _files())
@@ -253,7 +249,6 @@ def test_dispatch_context_read_distinguishes_403_and_404(monkeypatch):
 
 
 def test_dispatch_context_read_falls_back_when_dispatch_org_unrenderable(monkeypatch):
-    """#4352：批次归属组织不可渲染时，回退子 Issue 组织重建快照，仍返回非空内容。"""
     child_org = "child-org-4352-c"
 
     def _render(org_id):
@@ -275,14 +270,12 @@ def test_dispatch_context_read_falls_back_when_dispatch_org_unrenderable(monkeyp
     finally:
         _drop_snapshots(ORG, child_org)
 
-# ── Issue #6570：正文落库 + DB 优先 + 显式 missing ──────────────────────────
 
 def _snapshot_files_dir(snap: dict) -> str:
     return os.path.join(WORKSPACE_DIR, snap["storage_path"], "files")
 
 
 def test_reads_from_db_when_local_files_cleaned(monkeypatch):
-    """跨实例读取：本地快照目录不存在时，正文仍从 DB 取回。"""
     monkeypatch.setattr("src.domains.mgmt.org_context_repo._render_files",
                         lambda org_id: _files())
     dispatch = {"id": 910, "org_issue_number": 1, "targets_requested": ["gitcode:a/b"]}
@@ -296,7 +289,6 @@ def test_reads_from_db_when_local_files_cleaned(monkeypatch):
 
 
 def test_local_missing_and_no_db_row_reports_storage_missing(monkeypatch):
-    """已声明条目在 DB 与本地都缺失 → missing，不静默丢弃。"""
     monkeypatch.setattr("src.domains.mgmt.org_context_repo._render_files",
                         lambda org_id: _files())
     dispatch = {"id": 911, "org_issue_number": 1, "targets_requested": ["gitcode:a/b"]}
@@ -316,7 +308,6 @@ def test_local_missing_and_no_db_row_reports_storage_missing(monkeypatch):
 
 
 def test_hash_mismatch_marks_missing(monkeypatch):
-    """DB 正文与 manifest hash 不一致 → hash_mismatch，不返回被篡改内容。"""
     monkeypatch.setattr("src.domains.mgmt.org_context_repo._render_files",
                         lambda org_id: _files())
     dispatch = {"id": 912, "org_issue_number": 1, "targets_requested": ["gitcode:a/b"]}
@@ -335,7 +326,6 @@ def test_hash_mismatch_marks_missing(monkeypatch):
 
 
 def test_legacy_snapshot_without_db_rows_and_local_reports_legacy(monkeypatch):
-    """历史快照无正文行且本地已清理 → reason=legacy_snapshot。"""
     monkeypatch.setattr("src.domains.mgmt.org_context_repo._render_files",
                         lambda org_id: _files())
     dispatch = {"id": 913, "org_issue_number": 1, "targets_requested": ["gitcode:a/b"]}
@@ -354,7 +344,6 @@ def test_legacy_snapshot_without_db_rows_and_local_reports_legacy(monkeypatch):
 
 
 def test_bundle_files_meta_covers_manifest_and_degrades_on_rules_missing(monkeypatch):
-    """返回体 files_meta 覆盖 manifest，rules.md missing 时 degraded=true + warnings。"""
     monkeypatch.setattr("src.domains.mgmt.org_context_repo._render_files",
                         lambda org_id: _files())
     dispatch = {"id": 914, "org_id": ORG, "org_issue_number": 1, "status": "running",
@@ -388,7 +377,6 @@ def test_bundle_files_meta_covers_manifest_and_degrades_on_rules_missing(monkeyp
 
 
 def test_empty_manifest_returns_snapshot_missing(monkeypatch):
-    """组织无上下文/空 manifest → SNAPSHOT_MISSING，不以空 files 掩盖失败。"""
     monkeypatch.setattr("src.domains.mgmt.org_context_repo._render_files",
                         lambda org_id: {})
     dispatch = {"id": 915, "org_id": ORG, "org_issue_number": 1, "status": "running",
@@ -404,7 +392,6 @@ def test_empty_manifest_returns_snapshot_missing(monkeypatch):
 
 
 def test_file_read_by_path(monkeypatch):
-    """按 dispatch_id + path 读取单文件；未声明 path → NOT_FOUND；越权 → FORBIDDEN。"""
     monkeypatch.setattr("src.domains.mgmt.org_context_repo._render_files",
                         lambda org_id: _files())
     monkeypatch.setattr("src.domains.mgmt.user.org_db.get_org_id_by_repo_key",
@@ -435,7 +422,6 @@ def test_file_read_by_path(monkeypatch):
 
 
 def test_file_read_reports_missing_declared_entry(monkeypatch):
-    """已声明但 DB/本地都读不到的条目 → missing=true + reason，不以空正文假装成功。"""
     monkeypatch.setattr("src.domains.mgmt.org_context_repo._render_files",
                         lambda org_id: _files())
     monkeypatch.setattr("src.domains.mgmt.user.org_db.get_org_id_by_repo_key",
@@ -464,7 +450,6 @@ def test_file_read_reports_missing_declared_entry(monkeypatch):
 
 
 def test_snapshot_rel_length_is_bounded():
-    """manifest 路径超过 MySQL 键列上限时必须显式失败，不得落库截断。"""
     snap_mod._ensure_rel_keys(["a" * snap_mod.REL_MAX_CHARS])
     with pytest.raises(ValueError):
         snap_mod._ensure_rel_keys(["a" * (snap_mod.REL_MAX_CHARS + 1)])

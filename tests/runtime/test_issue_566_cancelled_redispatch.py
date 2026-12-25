@@ -1,12 +1,3 @@
-"""Issue #566 — cancelled（用户取消）终态支持重新派发（与 failed 同权）。
-
-覆盖后端口径：
-- redispatch 链路复用：reset_event_terminal 对 cancelled 事件同样重置为 running
-  并清空 exit_code/completed_at/result/structured_output（允许重跑成功后覆盖）。
-- 终态口径对齐 #269/#320：cancelled 不被延迟的 failed 信号误判为失败
-  （update_event_status / update_event_complete 双层终态保护）。
-- failed 既有行为零回归：reset_event_terminal 对 failed 事件语义不变。
-"""
 import pytest
 import tempfile, os, sqlite3
 
@@ -15,7 +6,6 @@ from src.kernel.session_manager import db_lock
 
 @pytest.fixture
 def test_db(monkeypatch):
-    """创建临时 SQLite DB 并替换全局 db/db_lock（含 structured_output 列）。"""
     _tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
     _tmp.close()
     _conn = sqlite3.connect(_tmp.name, check_same_thread=False)
@@ -64,10 +54,8 @@ def _row(conn, seq):
 
 
 class TestCancelledRedispatch:
-    """cancelled → 重新派发（reset_event_terminal 复用 failed 同一链路）。"""
 
     def test_reset_cancelled_event_to_running(self, test_db):
-        """cancelled 事件 redispatch 后重置 running 并清产出（允许重跑覆盖）。"""
         from src.domains.runtime.event_store import reset_event_terminal
         _insert_event(test_db, 5661, status="cancelled", result="用户手动终止",
                       structured_output='{"conclusion": "cancelled"}',
@@ -81,7 +69,6 @@ class TestCancelledRedispatch:
         assert r["completed_at"] == ""
 
     def test_reset_cancelled_then_complete_overwrites(self, test_db):
-        """cancelled→redispatch→重跑成功：complete 可写入新终态（执行完成用例）。"""
         from src.domains.runtime.event_store import reset_event_terminal, update_event_complete
         _insert_event(test_db, 5662, status="cancelled", result="用户手动终止")
         reset_event_terminal(5662)
@@ -92,7 +79,6 @@ class TestCancelledRedispatch:
         assert r["result"] == "重跑成功"
 
     def test_failed_reset_unchanged_semantics(self, test_db):
-        """零回归：failed 事件 reset 语义与 cancelled 完全一致。"""
         from src.domains.runtime.event_store import reset_event_terminal
         _insert_event(test_db, 5663, status="failed", result="boom",
                       structured_output='{"conclusion": "failed"}', exit_code=1)
@@ -104,7 +90,6 @@ class TestCancelledRedispatch:
 
 
 class TestCancelledStatusAlignment:
-    """cancelled 口径对齐 #269/#320：取消不误判为失败。"""
 
     def test_cancelled_not_overwritten_by_failed_status(self, test_db):
         from src.domains.runtime.event_store import update_event_status
@@ -113,7 +98,6 @@ class TestCancelledStatusAlignment:
         assert _row(test_db, 5671)["status"] == "cancelled"
 
     def test_cancelled_not_overwritten_by_delayed_failed_complete(self, test_db):
-        """延迟失败上报（残留进程 fail_task 补报）不得把 cancelled 写成 failed。"""
         from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 5672, status="cancelled")
         update_event_complete(5672, "failed", exit_code=1, result="延迟失败信号")

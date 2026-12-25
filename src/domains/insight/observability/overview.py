@@ -1,18 +1,3 @@
-"""可观测性 · 总览聚合（`/api/obs/overview` 的服务层）。
-
-设计：docs/weekly-07/observability-overview-page-design.md
-边界：docs/weekly-07/observability-redesign-design.md §5.3 —— 只返回**调用者可见范围**内的数据，
-越权仓库直接 404；不下发任何平台基础设施（DB/连接池/主机拓扑）信息。
-
-两个实现要点（踩过的坑，改动前先读）：
-
-1. **分桶在 Python 做，不用 SQL 日期函数。** 库里时间有裸 CST 串、也有 UTC ISO 两种形态
-   （见 src/api/time_utils.normalize_event_time），SQLite 与 MySQL 的日期函数又不通用，
-   统一 normalize 后在 Python 分桶，才能跨方言得到一致结果。
-2. **可见范围复用既有口径**，不另立一套：
-   - 仓库：`user_repos` 缓存 + 组织过滤（与 `/repos/member`、`routes/repos._filter_repos` 同源）
-   - 设备：`runtime_credentials` 的 scope/owner/repo 规则（与 `dashboard.ops_overview` 同源）
-"""
 
 from __future__ import annotations
 
@@ -25,7 +10,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.kernel.time_utils import normalize_event_time
 from src.domains.insight.observability.llm_usage import effective_model
 
-# range → (窗口秒数, 分桶秒数)。桶数上限约 60，避免柱条细如发丝（见总览设计 §5「点数上限」）
 RANGE_SPECS: Dict[str, Tuple[int, int]] = {
     "1h":  (3600,        60),
     "6h":  (6 * 3600,    300),
@@ -35,18 +19,15 @@ RANGE_SPECS: Dict[str, Tuple[int, int]] = {
 
 DEFAULT_RANGE = "24h"
 
-#: SQL 粗筛窗口比精确窗口多留的秒数：MySQL `created_at` 为 CST(+8h) 墙钟、SQLite 为
-#: UTC，方言差来源见 src/kernel/time_utils.py 模块头；SQL 只取超集，精确窗口在 Python 侧判定。
 _COARSE_WINDOW_MARGIN_SECONDS = 8 * 3600
 
 class RepoNotVisible(Exception):
-    """请求的仓库不在调用者可见范围内 —— 路由层转 404（不是 403，避免探测存在性）。"""
+    pass
 
 def _repo_dim(repo_key: str) -> str:
     return f"repo:{repo_key}"
 
 def _dt(raw: Any) -> Optional[datetime]:
-    """任意存储形态 → 带时区的 UTC datetime；解析不了返回 None（不抛）。"""
     s = normalize_event_time(raw)
     if not s or not isinstance(s, str):
         return None
@@ -68,39 +49,27 @@ def _p95(values: List[float]) -> Optional[float]:
     return round(vs[idx], 1)
 
 def is_personal_scope(org_id: str) -> bool:
-    """组织上下文是否按「个人空间」口径 —— 本页仓库/设备两条可见性共用这一个判据。
-
-    三种输入都算个人口径：空串、`'0'`（会话没落在任何真实组织行上）、`organization.is_personal=1`。
-    其余（真实团队组织）按团队隔离。判定本身抛错时**收紧为团队**（fail-closed），
-    绝不因为一次读失败把别组织的仓库/设备放进来。
-    """
     _org = str(org_id or "")
     if not _org or _org == "0":
         return True
     try:
         from src.domains.mgmt.public import is_org_personal
         return bool(is_org_personal(_org))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"obs is_personal_scope({_org!r}) failed, fall back to team scope: {e}")
         return False
 
 
 def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
-    """调用者可见的仓库 key 列表（gitcode:/github: 前缀）。只读缓存，不触发 VCS 同步。
-
-    与 `/repos/member` 同源：user_repos 缓存 + 组织隔离（非个人组织只显示本组织已托管的）。
-    缓存为空 → 返回空列表（不降级为"全部可见"，否则等于没有边界）。
-    """
     uid = str(user.get("id") or "")
     if not uid:
         return []
     try:
         from src.domains.mgmt.public import get_user_repos
-        from src.domains.mgmt.public import _filter_repos     # 口径同源，勿另写一套
+        from src.domains.mgmt.public import _filter_repos
     except Exception:
         return []
     org_id = str(user.get("org_id") or "")
-    # 个人/团队口径集中一处（仓库维度与设备维度共用，防止两条可见性分叉）
     _is_personal = is_personal_scope(org_id)
     _filt_org = 0 if _is_personal else org_id
     try:
@@ -112,33 +81,27 @@ def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
     except Exception:
         rows = []
     keys = {(r or {}).get("repo_key") or "" for r in rows}
-    # user_repos 是同步缓存：本人名下已托管但没进缓存的仓库，用托管关系兜底，
-    # 否则这些仓库上的告警/可观测数据对本人永远不可见（repo 视图直接 404）。
     if _is_personal:
         try:
             from src.domains.mgmt.public import list_owned_managed_repos
             _names = [user.get("username") or "", user.get("gitcode_id") or ""]
             keys |= set(list_owned_managed_repos([n for n in _names if n]))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             _ = e
     return sorted({k for k in keys if k})
 
 def _scope_keys(user: Dict[str, Any], repo: str) -> List[str]:
-    """解析本次查询的仓库范围；越权抛 RepoNotVisible。"""
     visible = visible_repo_keys(user)
     if not repo:
         return visible
     from src.kernel.repo_key import to_repo_key
-    want = set(repo_key_candidates(to_repo_key(repo)))  # S94/D69：候选集统一（S25 helper）
+    want = set(repo_key_candidates(to_repo_key(repo)))
     hit = sorted(want & set(visible))
     if not hit:
         raise RepoNotVisible(repo)
     return hit
 
 def _cred_visibility(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[str, List[Any]]:
-    """设备/引擎可见性 WHERE 片段 —— 与 dashboard.ops_overview 的 runtime_credentials 口径一致：
-    非个人组织按 org_id 隔离；指定仓库时 global + 自己的 user + 该仓的 worker；否则 global + 自己的。
-    """
     _uname = user.get("username") or ""
     org_id = str(user.get("org_id") or "")
     _is_personal = is_personal_scope(org_id)
@@ -154,13 +117,6 @@ _TASK_COLUMNS = ("id", "status", "repo_key", "agent_type", "created_at", "starte
 
 
 def _fetch_tasks(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
-    """范围内任务（窗口外行在 SQL 粗筛掉，精确窗口在 Python 侧过滤）。
-
-    `agent_tasks` 归 runtime：走 runtime public 基集原语（自有 DSN 打 runtime、单库回落
-    进程库）。原实现用 insight 进程主库游标直查，三库独立后该库没有这张表（视图 0）→
-    1146 被本函数的 `except` 吞成空列表：任务图、成功率、p95 耗时整块静默为空。
-    列名映射是展示口径，留本域；`_TASK_COLUMNS` 与 owner 原语的列序逐字一致。
-    """
     if not repo_keys:
         return []
     from src.domains.runtime.public import obs_overview_task_rows_any
@@ -172,16 +128,6 @@ def _fetch_tasks(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
     return [dict(zip(_TASK_COLUMNS, r)) for r in rows]
 
 def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
-    """范围内、**窗口内**的 LLM 用量台账行（table: obs_llm_usage）。
-
-    `since` 必须是「存储层时间口径」的字符串（`time_utils.db_now_str` 生成）：
-    `obs_llm_usage.created_at` 走 DDL 默认值，MySQL 下是 CST 本地墙钟、SQLite 下是 UTC，
-    用 UTC ISO 串比较会错位 8 小时（同 metric_rollup.fetch_usage_rows 的口径）。
-
-    为什么要在 SQL 里筛：本表按天增长（dev 实测 20.5 万行），原先只按 repo 捞全表再在
-    Python 侧过滤时间窗，Token 卡片既永远显示「建库以来累计」（累加写在窗口判断之外），
-    刷新一次又把整表拉进内存 —— 页面越用越慢。
-    """
     if not repo_keys:
         return []
     from src.kernel.owner_db import db_pair
@@ -208,15 +154,7 @@ def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
     return out
 
 def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int]:
-    """(在线设备数, 总数) —— 按可见性口径过滤 runtime_credentials。
-
-    `runtime_credentials` 归 runtime：可见性三口径（非个人组织按 org_id / 指定仓库
-    global+本人+该仓 / 其余 global+本人）在归属域解析（`_cred_visibility_where` 同源，
-    与 dashboard.ops_overview 一套语义），本域只保留在线判定。原实现把 WHERE 片段拼进
-    SQL 直查 insight 进程库 → 三库下 1146 → 本函数 except 吞成 (0, 0)：设备 KPI 恒 0/0。
-    """
     org_id = str(user.get("org_id") or "")
-    # 与 visible_repo_keys / _cred_visibility 同一判据（防止 KPI 与列表口径分叉）
     _is_personal = is_personal_scope(org_id)
     from src.domains.runtime.public import obs_overview_credential_status_rows_any
     try:
@@ -246,30 +184,22 @@ def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int
     return online, total
 
 
-# stale 归因只看最近一段：rollup 是否新鲜取决于近期事件写，与展示 range 长度无关。
 _STALE_ATTRIBUTION_WINDOW_SECONDS = 600.0
 
 
 def _stale_reason() -> str:
-    """Issue #6742：rollup 回退 live 时的滞后归因。
-
-    近期（600s）有非幂等写读超时未落定 → ``event_write_failure``，否则归 rollup
-    作业自身（``rollup_lag``）。写歧义按窗口读取，滑出窗口即恢复，不会在历史任意
-    一次歧义后永久停在 event_write_failure。读数失败一律回退 rollup_lag，不虚构归因。
-    """
     try:
         from src.kernel.gsb import metrics as _gsb_metrics
         snapshot = _gsb_metrics.write_ambiguous_snapshot(
             window_seconds=_STALE_ATTRIBUTION_WINDOW_SECONDS)
         if int(snapshot.get("total") or 0) > 0:
             return "event_write_failure"
-    except Exception as e:  # noqa: BLE001 - 归因失败不影响总览返回
+    except Exception as e:
         log.debug(f"obs overview: stale reason probe failed: {e}")
     return "rollup_lag"
 
 
 def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAULT_RANGE) -> Dict[str, Any]:
-    """总览聚合。越权仓库抛 RepoNotVisible（路由层转 404）。"""
     if range_str not in RANGE_SPECS:
         range_str = DEFAULT_RANGE
     span, bucket = RANGE_SPECS[range_str]
@@ -280,11 +210,9 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     from src.kernel.time_utils import db_now_str
     _since = db_now_str(-(span + _COARSE_WINDOW_MARGIN_SECONDS))
     tasks = _fetch_tasks(repo_keys, _since)
-    # 2026-12-03: 之前不带时间条件，Token 卡片与模型占比永远是全量累计，而且每次刷新拉整表。
     usage = _fetch_usage(repo_keys, since=_since)
     engines_online, engines_total = _fetch_engines(user, repo_keys)
 
-    # ---- 任务：窗口内 + 分桶 ----
     nbuckets = max(1, span // bucket)
     buckets = [start + timedelta(seconds=i * bucket) for i in range(nbuckets)]
     bx = {b.isoformat(): i for i, b in enumerate(buckets)}
@@ -309,7 +237,6 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
                     failed[i] += 1
                 elif st == "cancelled":
                     cancelled[i] += 1
-        # 完成情况看 completed_at（决定成功率与耗时）
         fdt = _dt(t.get("completed_at"))
         if fdt and start <= fdt <= now:
             finished_in_window.append(t)
@@ -327,7 +254,6 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
         tot = completed[i] + failed[i] + cancelled[i]
         rate.append(round(completed[i] * 100.0 / tot, 1) if tot else None)
 
-    # ---- Token：窗口内 + 分桶 ----
     t_in = [0] * nbuckets
     t_out = [0] * nbuckets
     t_cache = [0] * nbuckets
@@ -343,16 +269,13 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
         i_c = int(u.get("cache_read_tokens") or 0) + int(u.get("cache_write_tokens") or 0)
         i_r = int(u.get("reasoning_tokens") or 0)
         if _i is None:
-            # 窗口外的行不计入任何口径（Token 卡片 / 模型占比 / 趋势同源），
-            # 否则 1h/6h/24h 切换对卡片纹丝不动（2026-12-03 实测：全量 2310 亿 vs 24h 79 亿）。
             continue
         tot = i_in + i_out + i_c + i_r
         tokens_total += tot
         mk = effective_model(u.get("model_key"), u.get("model_raw"))
-        # 无有效模型的 token 折算到哨兵行（Issue #6456）——占比可见即可观测缺模型名的量级。
         model_agg[mk] = model_agg.get(mk, 0) + tot
         t_in[_i] += i_in
-        t_out[_i] += i_out + i_r          # reasoning 并入 output（多数厂商按 output 计价）
+        t_out[_i] += i_out + i_r
         t_cache[_i] += i_c
 
     model_share = []
@@ -372,9 +295,8 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
             "input": t_in, "output": t_out, "cache": t_cache,
         },
         "model_share": model_share,
-        "source": "live",           # live=直查原始表；rollup=读聚合表（P1-2）
+        "source": "live",
     }
-    # P1-2：趋势优先读 rollup（跨机可见、重启不丢、表大了也不慢）；无数据则回退直查
     _rollup_used = False
     _rollup_considered = len(repo_keys) <= 200
     try:
@@ -389,10 +311,6 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     except Exception as e:
         log.warning(f"obs overview: rollup trends failed, fallback to live: {e}")
 
-    # Issue #6742：回退 live 时显式标注滞后原因，避免把「事件写失败导致 rollup 停摆」
-    # 误判成 rollup 作业自身问题。写歧义计数是事件写未落定的直接证据。
-    # 仅「本可读 rollup 却回退」才算 stale；仓库过多主动跳过 rollup、或可见仓库为空
-    # 都属正常 live 口径（空结果不是 lag）。
     if _rollup_considered and repo_keys and not _rollup_used:
         charts["stale_reason"] = _stale_reason()
 
@@ -418,4 +336,4 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
 
 from src.kernel.config import log
 
-from src.kernel.repo_key import repo_key_candidates  # S94/D69：候选集统一
+from src.kernel.repo_key import repo_key_candidates

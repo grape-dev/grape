@@ -1,33 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #431：从 bak_chat_cfg_migrate_* 备份表恢复被静默清空的飞书 IM 凭证。
-
-背景：PUT /api/chat/config 普通保存（不带 im 字段）曾把 chat_agent_session 的
-im_app_id / im_app_secret / im_provider 清空（缺陷已修复）。scripts/diag/chat_config_rows_migrate.py
-在执行迁移前会建 `bak_chat_cfg_migrate_<date>` 整表快照，本脚本从最新（或 --bak 指定）备份表
-把「当前行为空、备份中非空」的 IM 三字段恢复回去。
-
-安全设计
---------
-* 默认 dry-run：只读，打印恢复清单，不写任何数据
-* `--apply --yes` 才写；写前先把当前行整行快照进 `bak_chat_cfg_im_restore_<date>`
-* 恢复条件（全部满足才恢复）：
-  1. 当前 canonical 行（sess-cfg-{uid}，repo_key=''）三字段任一为空/与备份不一致
-  2. 备份表中该用户存在 repo_key='' 行且 im_app_id 非空
-  3. 该 im_app_id 未被其他用户当前占用（避免破坏 app_id 全局唯一约束）
-* `--user` 可只处理指定 user_id（如先恢复 user_id=1）
-
-用法
-----
-    # 只读预演
-    .venv/bin/python scripts/diag/chat_config_im_restore.py \
-        --host <dbhost> --port 3306 --user <u> --password <p> --db <db>
-
-    # 只预演 user_id=1
-    ... --user 1
-
-    # 真跑（会先备份）
-    ... --apply --yes
-"""
 from __future__ import annotations
 
 import argparse
@@ -43,7 +14,6 @@ IM_COLS = ("im_app_id", "im_app_secret", "im_provider")
 
 
 class CompatCursor:
-    """把 `?` 占位符翻成 `%s` 的游标包装（与 chat_config_rows_migrate.py 同款）。"""
 
     def __init__(self, cur):
         self._c = cur
@@ -66,7 +36,6 @@ class CompatCursor:
 
 
 def find_backup(c, bak=None):
-    """选备份表：--bak 指定 > 按表名时间戳取最新 bak_chat_cfg_migrate_*。"""
     if bak:
         c.execute("SHOW TABLES LIKE %s", (bak,))
         if not c.fetchone():
@@ -82,14 +51,12 @@ def find_backup(c, bak=None):
 
 
 def plan_restore(c, bak, only_uid=None):
-    """生成恢复清单：[(uid, canon_id, {col: backup_value})]。"""
     c.execute(f"SELECT user_id, id, im_app_id, im_app_secret, im_provider FROM {bak} "
               "WHERE (repo_key='' OR repo_key IS NULL) AND im_app_id!=''")
     bak_rows = {}
     for uid, rid, aid, sec, prov in c.fetchall():
         if only_uid and uid != only_uid:
             continue
-        # 同用户多行时优先 canonical 行，其次 app_id 非空的最后一行
         if uid not in bak_rows or rid.startswith("sess-cfg-"):
             bak_rows[uid] = (rid, aid, sec, prov)
     actions = []
@@ -104,11 +71,10 @@ def plan_restore(c, bak, only_uid=None):
             continue
         cur_id, cur_aid, cur_sec, cur_prov = cur
         if cur_aid == aid and cur_sec == sec and cur_prov == prov:
-            continue  # 完全一致，无需恢复
+            continue
         if cur_aid and cur_aid != aid:
             print(f"  ? user {uid}: 当前已绑 {cur_aid[:20]}（≠备份 {aid[:20]}），跳过（可能是有意换绑）")
             continue
-        # app_id 全局唯一：恢复前确认无其他用户占用
         c.execute("SELECT COUNT(*) FROM chat_agent_session WHERE im_app_id=? AND user_id!=? AND im_app_id!=''",
                   (aid, uid))
         if c.fetchone()[0] > 0:

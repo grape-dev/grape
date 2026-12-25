@@ -1,13 +1,3 @@
-"""Issue #6776：技能市场概览批量重新生成。
-
-覆盖：
-- 批量生成内核与详情页 ai-fill 同源（同一 SKILL.md 下提示词逐字一致、哈希一致）；
-- 未变化技能不写库且 updated=0，重复 apply 幂等；
-- 生成失败保留旧值、不写库；
-- official scope 由维护态脚本直写并留审计（source=batch_regenerate）；
-- 分类建议按分类树校验，非法值归 0；
-- 空 SKILL.md 跳过、scope/only/limit 过滤、dry-run 只报告不落库。
-"""
 import asyncio
 import hashlib
 import io
@@ -161,7 +151,6 @@ def _meta(**overrides):
     return base
 
 
-# ===== 同源：详情页 ai-fill 与批量脚本使用同一提示词 =====
 
 def test_batch_and_detail_ai_fill_share_prompt_and_hash(sdb, monkeypatch):
     sid = _seed(sdb, name="same-source", file_path="obs/same.zip")
@@ -193,7 +182,6 @@ def test_batch_and_detail_ai_fill_share_prompt_and_hash(sdb, monkeypatch):
     assert detail_meta["intro"] == batch_meta["intro"]
 
 
-# ===== 幂等 / 跳过未变化 =====
 
 def test_unchanged_skill_is_not_written_and_apply_is_idempotent():
     candidate = _candidate(
@@ -270,7 +258,6 @@ def test_dry_run_reports_changes_without_writing():
     assert report["changes"][0]["id"] == candidate["id"]
 
 
-# ===== 失败保留旧值 / 空内容跳过 =====
 
 def test_generation_failure_keeps_old_values():
     candidate = _candidate()
@@ -303,7 +290,6 @@ def test_empty_skill_md_is_skipped_without_generating():
     assert report["failed"] == 0 and report["updated"] == 0
 
 
-# ===== official 直写 + 审计来源 =====
 
 def test_official_skill_is_written_and_audited_by_maintenance_script():
     candidate = _candidate(scope="official", owner_id="")
@@ -321,7 +307,6 @@ def test_official_skill_is_written_and_audited_by_maintenance_script():
     assert "summary" in fields
 
 
-# ===== 分类校验（共享 generate_skill_meta 口径） =====
 
 def test_category_suggestion_is_validated_against_tree():
     tree = [{"id": 5, "name": "领域", "children": [{"id": 9, "name": "子领域"}]}]
@@ -329,28 +314,23 @@ def test_category_suggestion_is_validated_against_tree():
     def _llm(payload):
         return lambda prompt, max_tokens=1200: json.dumps(payload, ensure_ascii=False)
 
-    # 合法子领域，父领域乱填 → 按子领域反查父领域
     meta, _ = skills_route.generate_skill_meta("# body", tree, llm_chat=_llm({
         "summary": "摘要", "description": "描述", "cat_l1_id": 999, "cat_l2_id": 9}))
     assert meta["cat_l1_id"] == 5 and meta["cat_l2_id"] == 9
 
-    # 子领域不存在 → 归 0，父领域保留合法值
     meta2, _ = skills_route.generate_skill_meta("# body", tree, llm_chat=_llm({
         "summary": "摘要", "description": "描述", "cat_l1_id": 5, "cat_l2_id": 999}))
     assert meta2["cat_l1_id"] == 5 and meta2["cat_l2_id"] == 0
 
-    # 父子都不存在 → 均归 0
     meta3, _ = skills_route.generate_skill_meta("# body", tree, llm_chat=_llm({
         "summary": "摘要", "description": "描述", "cat_l1_id": 999, "cat_l2_id": 999}))
     assert meta3["cat_l1_id"] == 0 and meta3["cat_l2_id"] == 0
 
-    # 空分类树 → 归 0
     meta4, _ = skills_route.generate_skill_meta("# body", [], llm_chat=_llm({
         "summary": "摘要", "description": "描述", "cat_l1_id": 5, "cat_l2_id": 9}))
     assert meta4["cat_l1_id"] == 0 and meta4["cat_l2_id"] == 0
 
 
-# ===== scope / only / limit =====
 
 def test_scope_only_limit_filters_candidates():
     rows = [
@@ -382,7 +362,6 @@ def test_read_failure_does_not_abort_batch():
     assert writes == [1]
 
 
-# ===== 真实写库 + 审计（仅桩 LLM/OBS，不桩 exec/audit/取数） =====
 
 def _llm_json(monkeypatch, payload=None):
     body = payload or {
@@ -431,7 +410,6 @@ def test_apply_executes_real_write_and_audit(sdb, monkeypatch):
     assert {"description", "summary"} <= set(detail["fields"])
 
 
-# ===== OBS 对象缺失：记失败并继续；official 回退磁盘 =====
 
 def test_obs_missing_non_official_raises(sdb, monkeypatch):
     sid = _seed(sdb, name="obs-missing", scope="user", owner="7",
@@ -487,7 +465,6 @@ def test_official_obs_missing_falls_back_to_disk(sdb, monkeypatch, tmp_path):
     assert content == "# disk body"
 
 
-# ===== 分类树不可判定时中止（不降级空树清零分类） =====
 
 def _abort_runner(regen_module, monkeypatch, cat_tree):
     monkeypatch.setattr(regen_module, "load_category_tree", lambda: cat_tree)
@@ -527,7 +504,6 @@ def test_empty_category_tree_allows_dry_run(monkeypatch):
     assert report["aborted"] == "" and report["candidates"] == 1
 
 
-# ===== skill_sync 空值回填守卫（official description 不被周期同步回滚） =====
 
 def test_official_sync_preserves_generated_description(sdb, monkeypatch):
     import threading

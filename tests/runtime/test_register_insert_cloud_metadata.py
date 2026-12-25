@@ -1,14 +1,3 @@
-"""[M1 E2E 引擎 30 空壳根因守卫] 注册 INSERT 分支必须首插即写云元数据。
-
-根因（2026-11-15 M1 E2E 实证，引擎 30）：register 的 INSERT 分支（新引擎行）
-原来不含 runtime_info/provider/runtime_type 三列 → 行落列默认 local/'{}'/''；
-worker 侧 _refresh_templates 的 hash-diff 下一轮可能判定「未变化」跳过注册，
-空壳永不回填 → 认领时 build_context 读 provider='' 误判本地引擎 →
-"dispatch_execution only for cloud sandbox, got BwrapSandbox"。
-
-守卫：模拟 cloud_worker 首次注册（全新凭据+全新引擎名），
-断言首插后行内 runtime_type=cloud / provider=凭据名 / runtime_info 非空。
-"""
 import hashlib
 import json
 import os
@@ -17,7 +6,7 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
 
 def _client():
@@ -40,14 +29,6 @@ def _insert_credential(cursor, lock, uid, token):
 
 
 def test_register_insert_branch_writes_cloud_metadata(monkeypatch):
-    """注册首插必须写全云元数据（含 engine_type/provider_id/template_id 锚）。
-
-    [P1 2026-12-19 锚落库修复] 云锚在 worker 上报里位于 ``runtime_info`` JSON 内，
-    注册链路先按凭据绑定净化 provider_id 再取锚；单库测试拓扑没有 mgmt DSN，
-    净化会 fail-closed 剔除 provider_id（provider_not_bound）。真实 worker 的凭据
-    在平台侧已绑定 provider，这里用契约桩还原本绑定态，避免用例验证的是「未绑定」
-    分支而不是「锚应落库」。
-    """
     import src.domains.contracts.sandbox_control as _sc
     monkeypatch.setattr(_sc, "sandbox_provider_ids_by_credential", lambda cid: [2])
     c = _client()

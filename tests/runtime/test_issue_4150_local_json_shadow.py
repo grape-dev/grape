@@ -1,22 +1,3 @@
-"""Issue #4150 回归：`_execute_agent_inner` 内局部 `import json` 遮蔽模块级 json。
-
-Python 编译期把「函数体内出现 `import json`」判定为函数局部名，于是该 import
-**之前**的所有 `json.xxx` 必抛 `UnboundLocalError`。direct_executor.py 因此在
-两处静默失效：
-
-1. `GRAPE_LINKED_REPOS` 注入（被外层 `except Exception: pass` 吞掉）→ direct 路径
-   永不注入关联仓列表，#466 的关联仓 token 分发一并被跳过，且无任何日志；
-2. `_fail_errors_json = json.dumps(_merged)`（仅留 WARNING）→ failed 任务的
-   `agent_tasks.errors` 不落库，#494 失败归因双写失效。
-
-验收对应关系：
-- 断言 A：含 linked_repos 的 direct 任务，传给 executor 的 env 必须含
-  `GRAPE_LINKED_REPOS`（且内容为关联仓列表 JSON）→ `TestLinkedReposEnvInjection`。
-- 断言 B：`new_status=failed` 且 done 事件带 errors 时，`update_task_status`
-  必须以非 None 的 `errors` 落库（并保留既有诊断记录）→ `TestFailedErrorsPersist`。
-- AST 扫描：`src/` 下不再存在「函数内无别名局部 `import json` 且此前已使用 json」
-  的反模式 → `TestNoLocalJsonShadow`。
-"""
 import ast
 import importlib
 import json
@@ -34,12 +15,8 @@ DE_PATH = os.path.join(SRC_DIR, "domains", "runtime", "engine", "direct_executor
 _LINKED_REPOS = [{"repo_key": "gitcode:linked/backend", "branch": "main"}]
 
 
-# ===========================================================================
-# AST 反模式扫描（AC1）
-# ===========================================================================
 
 def _own_scope_nodes(node):
-    """遍历 node 自身作用域内的语句，不进入嵌套函数/类（局部 import 只遮蔽本作用域）。"""
     stack = list(node.body)
     while stack:
         cur = stack.pop()
@@ -50,7 +27,6 @@ def _own_scope_nodes(node):
 
 
 def _json_shadow_hits(tree):
-    """返回 [(函数名, 局部 import 行号, 此前 json. 使用行号)]：无别名局部 import json 且此前已用 json。"""
     hits = []
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -70,10 +46,8 @@ def _json_shadow_hits(tree):
 
 
 class TestNoLocalJsonShadow:
-    """AC1：局部无别名 import json 遮蔽全局 json 的反模式必须清零。"""
 
     def test_execute_agent_inner_has_no_local_json_import(self):
-        """修复目标函数不再声明无别名局部 import json（模块级 L14 已提供）。"""
         tree = ast.parse(open(DE_PATH, encoding="utf-8").read())
         func = next(n for n in ast.walk(tree)
                     if isinstance(n, ast.FunctionDef) and n.name == "_execute_agent_inner")
@@ -86,12 +60,10 @@ class TestNoLocalJsonShadow:
         )
 
     def test_module_level_json_import_present(self):
-        """模块级 import json 仍在（删除局部 import 后函数内 json.xxx 依赖它）。"""
         mod = importlib.import_module("src.domains.runtime.engine.direct_executor")
         assert mod.json is json
 
     def test_src_has_no_json_shadow_pattern(self):
-        """src/ 全量 AST 扫描：无「局部 import json 且此前用 json」的反模式。"""
         offenders = []
         for base, _dirs, files in os.walk(SRC_DIR):
             for name in files:
@@ -108,25 +80,20 @@ class TestNoLocalJsonShadow:
         assert offenders == [], "存在局部 import json 遮蔽反模式：\n" + "\n".join(offenders)
 
 
-# ===========================================================================
-# 依赖替身：驱动真实 _execute_agent_inner（生产同一路径）
-# ===========================================================================
 
 def _install_module(monkeypatch, name, fake):
-    """替换模块替身：sys.modules + 父包属性（`from pkg import sub` 读父包属性）。"""
     monkeypatch.setitem(sys.modules, name, fake)
     parent, _, leaf = name.rpartition(".")
     if not parent:
         return
     try:
         pkg = importlib.import_module(parent)
-    except Exception:  # pragma: no cover - 父包不可导入时仅走 sys.modules
+    except Exception:
         return
     monkeypatch.setattr(pkg, leaf, fake, raising=False)
 
 
 class _FakeDB:
-    """只回答「无行」的假库：本用例不校验 DB 读写，只校验写库调用参数。"""
 
     def __init__(self):
         self.cursor_obj = mock.MagicMock()
@@ -142,7 +109,6 @@ class _FakeDB:
 
 
 def _fake_modules(tmp_path, captured, *, linked_repos, task_errors, done_event):
-    """构造 _execute_agent_inner 全部函数级依赖的替身。"""
     pipeline = mock.MagicMock(name="event_pipeline")
     pipeline.get_agent_workdir.return_value = str(tmp_path)
     pipeline.get_agent_display_name.return_value = "test-agent"
@@ -255,7 +221,6 @@ def _fake_modules(tmp_path, captured, *, linked_repos, task_errors, done_event):
 
 @pytest.fixture()
 def run_inner(monkeypatch, tmp_path):
-    """返回 runner：以替身依赖跑真实 _execute_agent_inner，并回传捕获的 env/写库调用。"""
 
     def _run(*, linked_repos=(), task_errors=(), done_event=None, task_id="", agent_type="coding"):
         captured = {}
@@ -280,12 +245,8 @@ def run_inner(monkeypatch, tmp_path):
     return _run
 
 
-# ===========================================================================
-# 断言 A：linked_repos 场景 → direct 任务 env 必含 GRAPE_LINKED_REPOS
-# ===========================================================================
 
 class TestLinkedReposEnvInjection:
-    """AC-A：含 linked_repos 的场景，direct 任务 env 必须含 GRAPE_LINKED_REPOS。"""
 
     def test_env_carries_linked_repos_json(self, run_inner):
         captured = run_inner(linked_repos=_LINKED_REPOS)
@@ -296,7 +257,6 @@ class TestLinkedReposEnvInjection:
         assert json.loads(env["GRAPE_LINKED_REPOS"]) == _LINKED_REPOS
 
     def test_linked_repo_tokens_injected_with_env(self, run_inner, monkeypatch):
-        """#466 关联仓 token 分发随 GRAPE_LINKED_REPOS 一起恢复（同段链路，此前被一并跳过）。"""
         captured = run_inner(linked_repos=_LINKED_REPOS)
         pipeline = sys.modules["src.domains.runtime.pipeline.event_pipeline"]
         assert pipeline._inject_linked_repo_tokens.called, (
@@ -306,17 +266,12 @@ class TestLinkedReposEnvInjection:
         assert args[1] == captured["env_extra"]["GRAPE_LINKED_REPOS"]
 
     def test_no_linked_repos_keeps_env_clean(self, run_inner):
-        """无关联仓场景不注入该变量（不误注入空串）。"""
         env = run_inner(linked_repos=())["env_extra"]
         assert "GRAPE_LINKED_REPOS" not in env
 
 
-# ===========================================================================
-# 断言 B：failed + done.errors 非空 → agent_tasks.errors 落库（非 None）
-# ===========================================================================
 
 class TestFailedErrorsPersist:
-    """AC-B：failed 任务 errors 必须落库，且合并不覆盖既有诊断记录。"""
 
     _DONE_FAILED = ("done", {
         "exit_code": 1,
@@ -339,7 +294,6 @@ class TestFailedErrorsPersist:
         assert any("boom" in str(e) for e in decoded), decoded
 
     def test_errors_merge_keeps_existing_records(self, run_inner):
-        """合并而非覆盖：既有 #403 诊断记录必须与 done.errors 一并落库。"""
         captured = run_inner(
             task_id="t_4150_merge", done_event=self._DONE_FAILED, agent_type="coding",
             task_errors=[{"error_code": "TRANSIENT_RETRY", "reason": "upstream 502"}])

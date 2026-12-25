@@ -1,4 +1,3 @@
-"""全量 enforce 覆盖清单：路由展开、白名单摘要、拒绝路径与 shadow 落库。"""
 
 from __future__ import annotations
 
@@ -67,7 +66,6 @@ def test_allowlist_corrupt_degrades(monkeypatch, tmp_path, caplog):
 
 
 def test_allowlist_flat_string_value_degrades(monkeypatch, tmp_path, caplog):
-    """扁平映射的值不是映射时按理由兜底并降级，装配不得因 TypeError 中断。"""
     flat = tmp_path / "flat.json"
     flat.write_text(json.dumps({"org.member": "先 shadow 观察"}), encoding="utf-8")
     monkeypatch.setenv("GRAPE_AUTHZ_SHADOW_ALLOWLIST", str(flat))
@@ -145,11 +143,9 @@ def test_enforce_modules_deny_org_member_write(tmp_path, monkeypatch):
 
 
 def test_coverage_script_separates_guard_layer(monkeypatch):
-    """仅设模块列表时，守卫面模块不得计入路由 enforce，也不得提示删白名单。"""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GRAPE_AUTHZ_")}
     env.update({"GRAPE_AUTHZ_GLOBAL": "shadow",
                 "GRAPE_AUTHZ_ENFORCE_MODULES": "org.member,org.role"})
-    # rationale: 子进程全量扫描 authz 覆盖率上限 180s。
     res = subprocess.run(
         [sys.executable, str(SCRIPT)], check=False, cwd=str(ROOT),
         capture_output=True, text=True, timeout=180, env=env,
@@ -163,7 +159,6 @@ def test_coverage_script_separates_guard_layer(monkeypatch):
 
 def test_coverage_script_passes():
     env = {k: v for k, v in os.environ.items() if not k.startswith("GRAPE_AUTHZ_")}
-    # rationale: 子进程全量扫描 authz 覆盖率上限 180s。
     res = subprocess.run(
         [sys.executable, str(SCRIPT)], check=False, cwd=str(ROOT),
         capture_output=True, text=True, timeout=180, env=env,

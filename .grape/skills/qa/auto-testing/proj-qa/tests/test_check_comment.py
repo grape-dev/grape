@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""Contract tests for scripts/check_comment.py (comment hygiene gate)."""
 import os
 import sys
 import tempfile
@@ -8,7 +6,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
-import check_comment as cc  # noqa: E402
+import check_comment as cc
 
 GOOD = """[VOD Agent] 需求已收敛：新增 2 站场景
 ### a 目标
@@ -81,7 +79,6 @@ class CheckCommentTest(unittest.TestCase):
 
 
     def test_versioned_machine_block_is_recognised(self):
-        """requirement blocks are versioned: v2 must not trip C2."""
         text = ("[VOD Agent] 需求评审单 · v2\n"
                 "<!-- requirement:v2\n"
                 '{"schema":"proj-requirement/v1"}\n'

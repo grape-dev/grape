@@ -1,9 +1,3 @@
-"""Issue #7037 回归（复审 CS2-04）：对账短路回填具体终态，不统一写成需授权。
-
-四种终态（需管理员授权 / 已转移 / 已删除 / 凭据被拒）都会让对账跳过重建，但原因
-不同、下一步动作也不同。此前 items 一律 `action=admin_required`，看板与运维会把
-「仓库已删除」当成「等管理员授权」。
-"""
 
 import src.domains.mgmt.user.db as user_db
 from src.domains.mgmt.user import webhook_alignment as wa

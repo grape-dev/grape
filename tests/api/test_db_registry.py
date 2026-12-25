@@ -1,4 +1,3 @@
-"""db_registry 与 runtime public lib 的单测（不连库，全部 monkeypatch）。"""
 import threading
 
 import pytest
@@ -92,7 +91,7 @@ def test_domain_lock_is_reentrant_and_cached(monkeypatch):
     assert a is b
     assert isinstance(a, type(threading.RLock()))
     assert a.acquire(timeout=0.1)
-    assert a.acquire(timeout=0.1)  # 可重入
+    assert a.acquire(timeout=0.1)
     a.release()
     a.release()
 

@@ -49,9 +49,6 @@ def test_grant_is_task_and_repo_bound(repo_key):
 
 def test_grant_ttl_is_capped_at_fifteen_minutes(repo_key, monkeypatch):
     task_id = f"t-ttl-{uuid.uuid4().hex[:8]}"
-    # Pin the clock: _now() is whole-second, so a real clock crossing a second between
-    # `before` and issuance makes expires_at == before + 1 + MAX_TTL and flakes the cap
-    # assertion.
     monkeypatch.setattr(grant, "_now", lambda: 1_800_000_000)
     before = grant._now()
     token = grant.issue_git_credential(session_key=task_id, repo_key=repo_key,

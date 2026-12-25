@@ -1,12 +1,3 @@
-"""Issue #1770：a2a_event 派发去重/幂等门禁测试。
-
-覆盖验收标准：
-- 下游（qa）running 时派发上游（coding）→ 跳过，event_skipped 留痕且原因可读；
-- qa 结束后再次派发可正常执行；
-- 同一幂等键（issue + scene + target agent + 时间窗）重复派发被丢弃并留痕；
-- 短时间窗内同 Issue 同目标 agent 多次派发产生告警观测；
-- force=true 可越过门禁（保持人工强制派发语义）。
-"""
 from src.kernel.session_manager import db, db_lock
 
 from tests.runtime._a2a_guard_support import A2AGuardTestBase
@@ -33,7 +24,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert qa_seq > 0
 
         resp = client.post("/api/a2a", json=self._body(agent="coding"))
-        # oracle: platform A14 (MR !2638) - legacy gate skips keep HTTP 200.
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["skipped"] == "downstream_running", data
@@ -85,7 +75,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         nxt = client.post("/api/a2a", json=self._body(agent="coding"))
         assert nxt.status_code == 200, nxt.text
         data = nxt.json()
-        # Issue #4553：completed 终态后新派发默认放行。
         assert data["seq"] > 0 and data["seq"] != first_seq, data
         assert not data.get("idempotent"), data
         assert len(self._events_for("coding")) == 2
@@ -142,7 +131,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert base != window_key("6", "default", "coding")
 
     def test_failed_dispatch_can_retry_immediately(self):
-        """P2：失败事件不应计入时间窗去重，必须允许立即重试。"""
         client = self._setup()
         first = client.post("/api/a2a", json=self._body(agent="coding")).json()
         first_seq = first["seq"]
@@ -158,7 +146,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert len(self._events_for("coding")) == 2
 
     def test_active_different_context_is_intercepted(self):
-        """P3：同 issue+scene+agent 活跃时，不同 context 也不得另建第二个事件。"""
         client = self._setup()
         first_seq = self._seed_event(agent="coding", status="running")
         assert first_seq > 0
@@ -167,7 +154,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
             "/api/a2a", json=self._body(agent="coding", context="不同上下文的再次派发"))
         assert second.status_code == 200, second.text
         data = second.json()
-        # Issue #6531：活跃期同上下文按幂等成功返回，回带原事件 seq。
         assert data["dedup_kind"] == "active_dispatch", data
         assert data["already_dispatched"] is True, data
         assert data["existing_seq"] == first_seq
@@ -176,7 +162,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert any(r[0] == f"active_dispatch:{first_seq}" for r in self._skips_for())
 
     def test_repeated_skips_trigger_storm_alert(self):
-        """P5：跳过路径不落 events，告警统计必须纳入 event_skipped 次数。"""
         client = self._setup()
         self._seed_event(agent="qa", status="running")
         for _ in range(2):
@@ -190,7 +175,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert result["count"] >= 2, result
 
     def test_guarded_insert_is_atomic_under_concurrency(self):
-        """P4：并发同键派发在同一 db_lock 内「复查+落库」，只允许一行。"""
         self._clean()
         self._seed()
         from concurrent.futures import ThreadPoolExecutor
@@ -217,7 +201,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert len(self._events_for("coding")) == 1
 
     def test_dispatch_persists_issue_scene_id(self):
-        """P6：普通 a2a 落库应持久化 Issue 场景维度，而非空 scene。"""
         client = self._setup()
         resp = client.post("/api/a2a", json=self._body(agent="coding")).json()
         assert resp["seq"] > 0
@@ -226,7 +209,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
                 "SELECT scene_id FROM events WHERE seq=?", (resp["seq"],)).fetchone()
         assert row and row[0] == "default", row
     def test_exclude_seq_skips_caller_own_running_event(self):
-        """Issue #1973：exclude_seq 精确排除调用方自身 running 事件，其余下游仍拦截。"""
         from src.api.a2a_dispatch_guard import find_running_downstream
         self._clean()
         self._seed()
@@ -243,12 +225,10 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert other and other["seq"] == qa_seq, "异源下游 running 仍应拦截"
 
     def test_downstream_skip_without_queue_is_explicit_not_queued(self):
-        """Issue #1973：未声明 queue 时必须显式 not_queued，不得返回 ok+skipped。"""
         client = self._setup()
         qa_seq = self._seed_event(agent="qa", status="running")
 
         resp = client.post("/api/a2a", json=self._body(agent="coding"))
-        # oracle: platform A14 (MR !2638) - legacy gate skips keep HTTP 200.
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["skipped"] == "downstream_running", data
@@ -262,7 +242,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         update_event_complete(seq, "completed", result="空跑完成")
 
     def test_top_level_force_resends_duplicate_key(self):
-        """Issue #1942 / #4553：completed 后无 force 默认重派，force=true 仍可再发一轮。"""
         client = self._setup()
         first_seq = client.post("/api/a2a", json=self._body(agent="coding")).json()["seq"]
         assert first_seq > 0
@@ -278,7 +257,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert data["seq"] > 0 and data["seq"] != first_seq
 
     def test_payload_force_resends_duplicate_key(self):
-        """Issue #1942 / #4553：payload.force=true 与顶层 force 等价。"""
         client = self._setup()
         first_seq = client.post("/api/a2a", json=self._body(agent="coding")).json()["seq"]
         assert first_seq > 0
@@ -297,7 +275,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert data["seq"] > 0 and data["seq"] != first_seq
 
     def test_changing_idempotency_key_after_completed_dispatches_new_event(self):
-        """Issue #4553：completed 终态后更换 idempotency_key 应正常派发新事件。"""
         client = self._setup()
         first = self._body(agent="coding")
         first["idempotency_key"] = "task-42:coding"
@@ -314,7 +291,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
         assert len(self._events_for("coding")) == 2
 
     def test_guard_message_documents_force_position(self):
-        """Issue #1942：三类门禁 message 均说明 force 位置与「换 key 无效」。"""
         import json as _json
         from src.domains.runtime.routes.webhook import _a2a_guard_skip_response
         info = {"seq": 7, "agent": "qa", "status": "running", "created_at": ""}
@@ -328,7 +304,6 @@ class TestA2ADispatchGuard1770(A2AGuardTestBase):
             assert "idempotency_key" in msg and "issue+scene+agent" in msg, (kind, msg)
 
     def test_duplicate_key_message_contains_recovery_hint(self):
-        """Issue #1942：duplicate_key 响应的 message 可直接指导一次成功重发。"""
         import json as _json
         from unittest.mock import patch
         from src.domains.runtime.routes.webhook import _a2a_guard_skip_response

@@ -1,7 +1,3 @@
-"""Provider endpoint guard: write boundary, worker fetch boundary and use gate.
-默认放宽内网 Provider（私网主机与私网 IP 的 http 放行）；公网 http/坏 URL 仍拒绝。
-"""
-# 夹具使用 RFC1918/回环地址仅用于验证默认放行/公网 http 拒绝，不对应任何真实资产
 import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock
@@ -40,7 +36,6 @@ def test_admin_create_rejects_unsafe_endpoint(endpoint, code):
     "http://devbox.example.com",
 ])
 def test_admin_create_accepts_internal_endpoint_by_default(endpoint):
-    """存量内网 Provider 无需 env：私网主机与私网 IP 的 http 默认放行。"""
     assert sp._validated_provider_endpoint(endpoint) == endpoint
 
 
@@ -80,7 +75,6 @@ def test_worker_config_fetch_drops_unsafe_providers(caplog):
 
     configs = asyncio.run(client.get_provider_configs())
 
-    # 默认放宽内网：私网 https(provider 2) 也保留；只丢公网 http(provider 3)
     assert set(configs) == {1, 2}
     assert configs[1]["api_url"] == "https://cube.example.com"
     assert configs[2]["api_url"] == "https://10.0.0.2"
@@ -108,14 +102,12 @@ def test_sandbox_manager_gate_rejects_unsafe_config(caplog):
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("src.domains.runtime.agents.sandbox.detect.detect_capabilities",
                    lambda *a, **k: {"bwrap_available": True})
-        # 公网 http endpoint 被拒 = 独立 fail-closed：不构造 provider，也不回落本地 bwrap
         with pytest.raises(SandboxProviderUnavailable) as exc:
             manager._select_provider_from_context(ctx, "devbox")
 
     assert exc.value.code == "provider_unavailable"
     assert exc.value.reason == "endpoint_rejected:endpoint_scheme_not_allowed"
     assert exc.value.endpoint_code == "endpoint_scheme_not_allowed"
-    # 消息不回显 endpoint（可能带 userinfo/凭据）
     assert "devbox.example.com" not in str(exc.value)
     assert called == []
     assert any("stage=sandbox-manager" in r.getMessage()

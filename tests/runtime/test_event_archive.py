@@ -1,4 +1,3 @@
-"""event.json 事件档案模块测试（见 acceptance-plan M1-A1~A8）"""
 import os, json, threading, tempfile
 import pytest
 
@@ -13,13 +12,11 @@ def _evt(issue_id="#5", title="登录超时"):
 
 @pytest.fixture(autouse=True)
 def _clean_archive():
-    # 每个用例前清理测试档案目录（含 provider 隔离路径）
     from src.kernel.repo_key import workspace_repo_dir
     import shutil
     for rk in ("test/repo", "gitcode:test/repo"):
         base = workspace_repo_dir(rk)
         shutil.rmtree(base, ignore_errors=True)
-    # 兼容旧无 provider 路径
     shutil.rmtree(os.path.join(WORKSPACE_DIR, "test", "repo"), ignore_errors=True)
     yield
     for rk in ("test/repo", "gitcode:test/repo"):
@@ -133,10 +130,6 @@ class TestBuildContext:
 
 
 class TestLegacyPrefixedCompat:
-    """历史带前缀归档目录兼容（2026-08-15 前 event_archive 拼原始 repo_key）。
-
-    Windows 路径不含 ':'，无法创建带前缀目录，完整目录级兼容在 Linux 生产侧验证。
-    """
 
     def test_get_event_json_path_strips_prefix(self):
         p = ea.get_event_json_path("gitcode:test/repo", 5)
@@ -164,10 +157,9 @@ class TestLegacyPrefixedCompat:
         shutil.rmtree(workspace_repo_dir("gitcode:test/repo"), ignore_errors=True)
         shutil.rmtree(os.path.dirname(legacy), ignore_errors=True)
         ea.init_event_json("gitcode:test/repo", 77, _evt(), "issue")
-        # 把新路径档案移回旧带前缀目录，模拟历史数据
         new_path = ea.get_event_json_path("gitcode:test/repo", 5)
         os.makedirs(os.path.join(legacy, "5"), exist_ok=True)
         os.replace(new_path, os.path.join(legacy, "5", "event.json"))
         num, path = ea._locate_by_seq("gitcode:test/repo", 77, issue_num_hint="#5")
         assert num == "5"
-        assert "gitcode:" in path  # 命中旧目录
+        assert "gitcode:" in path

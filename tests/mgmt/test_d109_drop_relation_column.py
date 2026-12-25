@@ -1,12 +1,3 @@
-"""迁移 202611170011：删 grape_t_channel_repo_link.relation（档位退役）。
-
-两个断言：
-  1. 有列 → 迁移后列消失（幂等：再跑一遍不抛），行不丢；
-  2. DROP 未实际生效（_destructive_ddl 吞异常的老行为）→ 迁移必须 raise，不得盖章。
-
-隔离方式：把 session_manager 的 db/db_lock 换成临时 sqlite 连接（迁移函数在调用时
-才 import 这两个符号，monkeypatch 生效），不依赖共享测试库的用例顺序。
-"""
 import os
 import sqlite3
 
@@ -62,7 +53,7 @@ def test_drop_relation_column_is_effective_and_idempotent(tmp_path, monkeypatch)
     assert "relation" not in _cols(conn), "迁移应删除 relation 列"
     assert conn.execute("SELECT count(*) FROM grape_t_channel_repo_link").fetchone()[0] == 2, "行不能丢"
 
-    db_setup._fn_drop_channel_link_relation_column()  # 幂等：无列直接返回
+    db_setup._fn_drop_channel_link_relation_column()
 
 
 def test_drop_relation_column_refuses_to_stamp_when_noop(tmp_path, monkeypatch):
@@ -73,7 +64,6 @@ def test_drop_relation_column_refuses_to_stamp_when_noop(tmp_path, monkeypatch):
     conn = _make_conn(tmp_path)
     _bind(monkeypatch, conn)
 
-    # 模拟 _destructive_ddl 吞异常（MySQL 上曾出现"盖章但列仍在"）
     monkeypatch.setattr(db_setup, "_destructive_ddl", lambda *a, **k: True)
 
     with pytest.raises(RuntimeError):

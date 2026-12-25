@@ -1,7 +1,3 @@
-"""写入端：同步哈希链 v2 + 序号分配 + 重试 + 本地 spool 兜底。
-
-不依赖 grape：连接/锁由调用方注入（DB-API 双后端，`?` 占位符与 grape 现有代码一致）。
-"""
 from __future__ import annotations
 
 import json
@@ -69,11 +65,6 @@ def _columns(conn, dialect: str = "sqlite") -> set[str]:
 
 
 def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
-    """幂等建表 + v2 加列 + 索引。返回本次新增的列名。
-
-    grape 双后端：sqlite（DDL 走 IF NOT EXISTS）与 mysql（列/索引需先查
-    information_schema，MySQL 不支持 ADD COLUMN IF NOT EXISTS）。
-    """
     cur = conn.cursor()
     try:
         if dialect == "mysql":
@@ -151,7 +142,6 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
 
 
 def _is_duplicate(exc: Exception) -> bool:
-    """并发建表竞态：MySQL 1060/1061、SQLite duplicate column/index。"""
     code = getattr(exc, "args", (None,))[0]
     if code in (1060, 1061):
         return True
@@ -174,7 +164,6 @@ class _BaseStore:
 
 
 class MemoryStore(_BaseStore):
-    """测试/影子模式：保留链式语义但不落库。"""
 
     def __init__(self) -> None:
         self.rows: list[dict[str, Any]] = []
@@ -198,7 +187,6 @@ class MemoryStore(_BaseStore):
 
 
 class AuditStore(_BaseStore):
-    """真写入：序号 + 链头缓存 + 冲突重试 + 失败 spool。"""
 
     def __init__(self, conn, *, lock=None, dialect: str = "sqlite",
                  hmac_secret: bytes | None = None, spool_dir: str = "",
@@ -294,7 +282,6 @@ class AuditStore(_BaseStore):
                 return True
 
     def _prepare_event(self, event: AuditEvent) -> dict[str, Any]:
-        """锁外的 CPU 准备（脱敏/摘要/序列化）；不分配 seq/链头。"""
         detail = self._mask(dict(event.detail or {}))
         if event.target.type == "user" and event.subject_id:
             ref = subject_ref(event.subject_id, self._hmac_secret)
@@ -307,16 +294,11 @@ class AuditStore(_BaseStore):
         return protect_row(row)
 
     def write_once(self, event: AuditEvent) -> bool:
-        """同一 event_uid 只入链一次（mgmt 单写 owner 内原子查重 + 写入）。"""
         prepared = self._prepare_event(event)
         return self._write_prepared(prepared, event.event_type, event.domain or "",
                                     dedupe_uid=event.event_uid or "")
 
     def write_batch(self, events: list[AuditEvent]) -> tuple[int, int]:
-        """批量查重 + 单事务入链，减少逐行 SELECT/commit 往返。
-
-        返回 (applied, duplicate)。插入失败时回滚并回退逐条写入（保留失败 spool 语义）。
-        """
         if not events:
             return 0, 0
         from src.kernel.otel import feature_span
@@ -416,7 +398,6 @@ class AuditStore(_BaseStore):
                     pass
 
     def replay_spool(self) -> int:
-        """回放 spool（install 时调用）；按非空 event_uid 去重，原子重写剩余行。"""
         if not self._spool_dir:
             return 0
         path = os.path.join(self._spool_dir, "audit_spool.jsonl")

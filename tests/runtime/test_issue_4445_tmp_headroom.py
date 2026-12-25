@@ -1,4 +1,3 @@
-"""Issue #4445：派发前 /tmp 水位门单元测试。"""
 import pytest
 
 from src.domains.runtime.engine import engine_select
@@ -14,8 +13,8 @@ def _members():
     return [
         {"runtime_id": 1, "credential_id": 11},
         {"runtime_id": 2, "credential_id": 12},
-        {"runtime_id": 3, "credential_id": 0},   # 本机直连
-        {"runtime_id": 4, "credential_id": 99},  # 无水位行
+        {"runtime_id": 3, "credential_id": 0},
+        {"runtime_id": 4, "credential_id": 99},
     ]
 
 
@@ -50,7 +49,6 @@ def test_query_failure_fail_open(monkeypatch):
     assert engine_select._filter_by_tmp_headroom(members) == members
 
 def test_blocked_out_param_reports_ratio_and_threshold():
-    """第二轮 Optional：被挡成员带出水位数与阈值，供派发侧区分「容量不足/节点离线」。"""
     blocked = []
     kept = engine_select._filter_by_tmp_headroom(
         _members(), ratios={11: 0.95, 12: 0.5}, blocked=blocked)
@@ -60,7 +58,6 @@ def test_blocked_out_param_reports_ratio_and_threshold():
 
 
 def test_binding_failure_code_distinguishes_tmp_exhausted(monkeypatch):
-    """第二轮 Optional：/tmp 见底 → TMP_HEADROOM_EXHAUSTED（不再报 ENGINE_OFFLINE）。"""
     from src.domains.runtime.engine import scheduler as S
 
     probe = {"mode": "ids", "ids": [7], "uids": [],
@@ -73,7 +70,6 @@ def test_binding_failure_code_distinguishes_tmp_exhausted(monkeypatch):
 
 
 def test_binding_failure_code_offline_when_no_headroom_block():
-    """无 /tmp 拦截信号时沿用 ENGINE_OFFLINE，原语义不变。"""
     from src.domains.runtime.engine import scheduler as S
 
     probe = {"mode": "ids", "ids": [7], "uids": [], "members": [{"runtime_id": 7}],
@@ -84,11 +80,6 @@ def test_binding_failure_code_offline_when_no_headroom_block():
 
 
 def test_binding_failure_code_mixed_offline_and_tmp_stays_offline():
-    """QA 第三轮 Optional：部分真离线 + 部分 /tmp 见底 = 混合失败，不得整体归为容量不足。
-
-    真离线节点被记成 TMP_HEADROOM_EXHAUSTED 会误诊（「/tmp 满了」）并丢掉
-    ENGINE_OFFLINE 指纹（存量库按指纹回推分类随之失真）。
-    """
     from src.domains.runtime.engine import scheduler as S
 
     probe = {"mode": "ids", "ids": [7, 8], "uids": [],
@@ -97,14 +88,11 @@ def test_binding_failure_code_mixed_offline_and_tmp_stays_offline():
     code, msg = S._binding_failure_code(probe)
     assert code == S.ERROR_ENGINE_OFFLINE, (code, msg)
     assert S._OFFLINE_LOG_FINGERPRINT in msg, msg
-    # 并列报出容量原因，供值守区分「谁挂了 / 谁满了」
     assert "1/2" in msg and "95.0%" in msg and "90%" in msg, msg
-    # 不写 TMP 指纹：分类锚定 ENGINE_OFFLINE，避免缺 error_code 列时回推成容量不足
     assert S._TMP_HEADROOM_LOG_FINGERPRINT not in msg, msg
 
 
 def test_binding_failure_code_all_members_tmp_blocked_is_headroom():
-    """全体成员都被 /tmp 拦下（含多成员）才是纯容量不足。"""
     from src.domains.runtime.engine import scheduler as S
 
     probe = {"mode": "ids", "ids": [7, 8], "uids": [],
@@ -117,7 +105,6 @@ def test_binding_failure_code_all_members_tmp_blocked_is_headroom():
 
 
 def test_classify_env_error_recovers_tmp_headroom_from_fingerprint():
-    """存量库缺 error_code 列时，按文案指纹回推 TMP_HEADROOM_EXHAUSTED（同 #3827）。"""
     from src.domains.runtime.engine import scheduler as S
 
     err = ("task engines [7] /tmp usage 92.0% >= 90% (available <10%), dispatch refused; "

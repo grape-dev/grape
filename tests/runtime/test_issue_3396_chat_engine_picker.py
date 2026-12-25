@@ -1,17 +1,3 @@
-"""Issue #3396: Chat 引擎可选面 = 角色过滤 + 四档 scope；PUT 保存必须过 chat 角色校验
-
-2026-11-20 用户裁定：
-1. Chat 的可用引擎与其它角色**同口径**——复用 query_engines 四档（本机/个人/仓库/全局）
-   并按 chat 角色过滤，不再走"仅本机直连+个人档"的旧口径；
-2. 健康过低仍要能看到（标记 status）但不可选（disabled）；
-3. PUT /chat/config 指定引擎时必须校验 chat 角色，堵住绕过口。
-
-本用例守四条：
-- 有 chat 角色的本机引擎出现在列表（scope=local, disabled=False）；
-- 只有 coding 标签的本机引擎**不**出现；
-- 有 chat 角色的 global 引擎出现（scope=global）——旧口径拿不到；
-- PUT 指定无 chat 角色的引擎 → 400 ENGINE_ROLE_MISMATCH。
-"""
 import os
 
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
@@ -26,7 +12,7 @@ from src.domains.mgmt.auth import grape_account_db
 client = TestClient(app)
 _uid = None
 _headers = {}
-_CREATED = []   # 本模块创建的 rid（本机档必须用已登记引擎名，无法按名字前缀清）
+_CREATED = []
 REPO = "org/test3396c"
 
 
@@ -42,8 +28,6 @@ def _now():
 
 
 def _mk_cred(name, scope="global"):
-    # 凭据名带模块前缀：runtime_credentials.name 有唯一约束，两个 3396 用例模块
-    # 曾共用 "remote_sre" 之类同名凭据 → 跨模块 UNIQUE 冲突（实测）。
     name = "test3396c_" + name
     with db_lock:
         c = db.cursor()
@@ -75,7 +59,7 @@ def _mk_engine(name, *, cid=0, tags=("all",), healthy=1):
 
 def setup_module():
     global _uid, _headers
-    _uid = grape_account_db.create_grape_account("test3396c", email=None, password="test123")  # secrets-check: allow (test fixture password)
+    _uid = grape_account_db.create_grape_account("test3396c", email=None, password="test123")
     if not _uid:
         _uid = grape_account_db.get_grape_account_by_username("test3396c")
     _headers = {"Authorization": f"Bearer {_jwt(_uid['id'], _uid['username'])}"}
@@ -122,7 +106,6 @@ def _backends():
 
 
 def _find(rid, name=None):
-    """只按 runtime_id 匹配（本机档名是已知引擎名，按名字会撞到别的同类型引擎）。"""
     for b in _backends():
         if int(b.get("runtime_id") or 0) == int(rid or 0):
             return b

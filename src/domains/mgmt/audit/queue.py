@@ -1,12 +1,3 @@
-"""mgmt 侧审计队列消费者：锁内轮转 caller 活跃文件后，批量入链。
-
-生产者按 caller 共用活跃 `.jsonl` 文件并在跨进程锁内追加；消费者在同一把锁内
-rename 为独占 processing 文件，生产者随后写新活跃文件，避免并发追加丢行。
-- 流式读取 processing 文件，每批至多 QUEUE_BATCH_SIZE 行；
-- 批量预取 event_uid + 单事务写入（AuditStore.write_batch），减少逐行 DB 往返；
-- 解析/字段非法行进 dead-letter，DB 失败行追加到 retry 队列下一轮重试；
-- 失败原因写入日志与审计 metrics，不再静默吞掉。
-"""
 from __future__ import annotations
 
 import glob
@@ -115,7 +106,6 @@ def _drain_file(processing: str, store: Any, spool_dir: str,
 
 
 def drain_once(store: Any, spool_dir: str) -> dict[str, int]:
-    """轮转当前活跃队列文件并批量入链；返回本轮计数。"""
     result = {"files": 0, "applied": 0, "duplicate": 0, "failed": 0, "dead": 0}
     if not spool_dir:
         return result

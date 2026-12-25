@@ -1,8 +1,3 @@
-"""方言策略 + GenericBackend + adapter 三层后端解析用例（S6/S16/S17）。
-
-gitee 作为首个"零代码"验收对象：平台卡（meta 表注入）→ GenericBackend →
-normalize/verify 全部命中配置，无任何 gitee 专属代码。
-"""
 import json
 import hashlib
 import hmac
@@ -26,7 +21,6 @@ GITEE_RAW = {
 
 @pytest.fixture()
 def gitee_card():
-    """向 meta 表注入 gitee 平台卡（模拟 admin 配置，D14 管理面落地前的等价物）。"""
     with db_lock:
         db.cursor().execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('vcs_providers_config', ?)",
@@ -92,7 +86,6 @@ def test_s6_gitee_pr_normalize(gitee_card):
 def test_s16_gitee_verify_dispatch(gitee_card):
     backend = adapter.get_backend("gitee")
     assert backend is not None
-    # Gitee 语义：X-Gitee-Signature = secret 明文直比
     ok, _ = backend.verify({"X-Gitee-Signature": "whsec123"}, b"body", "whsec123")
     assert ok
     ok, reason = backend.verify({"X-Gitee-Signature": "wrong"}, b"body", "whsec123")
@@ -102,7 +95,6 @@ def test_s16_gitee_verify_dispatch(gitee_card):
 
 
 def test_s16_github_hmac_verify_regression():
-    """存量 GitHub HMAC 验签语义回归（方言模板与现状一致）。"""
     from src.domains.runtime.vcs.dialects import GitHubDialect
     body = b"payload"
     secret = "s3cr3t"
@@ -125,13 +117,9 @@ def test_s17_dynamic_provider_listing(gitee_card):
     providers = dict(adapter.list_webhook_providers())
     assert "gitee" in providers and providers["gitee"] == "/webhook/gitee"
     assert adapter.resolve_source_by_path("/webhook/gitee") == "gitee"
-    # 存量三平台路径解析回归
     assert adapter.resolve_source_by_path("/webhook/gitcode") == "gitcode"
     assert adapter.resolve_source_by_path("/webhook/github") == "github"
     assert adapter.resolve_source_by_path("/webhook/gitlab") == "gitlab"
-    # D85 迁移注记：S83 平台卡文件化后优先级链 meta > configs/platforms/*.json >
-    # 代码兜底——删 meta 后 gitee 回落文件默认卡（仍注册），"移除卡即摘除"语义
-    # 已被"meta 覆盖=整卡替换"取代（S18 语义更新）。断言回落注册而非摘除。
     with db_lock:
         db.cursor().execute("DELETE FROM meta WHERE key='vcs_providers_config'")
         db.commit()
@@ -140,19 +128,16 @@ def test_s17_dynamic_provider_listing(gitee_card):
 
 
 def test_s9_existing_backends_unchanged(gitee_card):
-    """存量三平台后端仍为既有类（行为不变，S9 回归锁）。"""
     from src.domains.runtime.vcs.gitcode import GitCodeBackend
     from src.domains.runtime.vcs.github import GitHubBackend
     from src.domains.runtime.vcs.gitlab import GitLabBackend
     assert isinstance(adapter.get_backend("gitcode"), GitCodeBackend)
     assert isinstance(adapter.get_backend("github"), GitHubBackend)
     assert isinstance(adapter.get_backend("gitlab"), GitLabBackend)
-    # 未知 provider：无卡无类 → None（不静默回退）
     assert adapter.get_backend("nonexist") is None
 
 
 def test_s6_gitlab_dialect_normalize():
-    """GitLab 方言通过 GenericBackend 路径的归一（供未来 gitlab 卡化/新 gitlab 系平台）。"""
     from src.domains.runtime.vcs.dialects import GitLabDialect
     d = GitLabDialect()
     payload = {"object_kind": "issue",
@@ -169,9 +154,6 @@ def test_s6_gitlab_dialect_normalize():
 
 
 def test_s70_gitee_native_event_header_forms(gitee_card):
-    """S70（官方文档实锤）：gitee X-Gitee-Event 真实取值带 ' Hook' 后缀
-    （'Note Hook'/'Issue Hook'/'Push Hook'/'Merge Request Hook'）——原映射
-    只认小写裸名（'note'/'issues'），真实投递全落 unknown。"""
     evt = adapter.normalize_event(json.dumps(GITEE_ISSUE).encode(), "Issue Hook", "gitee")
     assert evt["type"] == ISSUE_OPENED, f"'Issue Hook' unmapped: {evt['type']}"
     comment = {**GITEE_ISSUE, "action": "commented"}
@@ -186,8 +168,6 @@ def test_s70_gitee_native_event_header_forms(gitee_card):
 
 
 def test_s70_gitee_token_header_verify(gitee_card):
-    """S70（官方文档实锤）：gitee 密码模式投递头是 X-Gitee-Token（值=password
-    明文），非 X-Gitee-Signature——原 verify 只认后者，真实投递必 403。"""
     backend = adapter.get_backend("gitee")
     ok, reason = backend.verify({"X-Gitee-Token": "whsec123"}, b"body", "whsec123")
     assert ok, f"X-Gitee-Token password mode rejected: {reason}"
@@ -196,9 +176,6 @@ def test_s70_gitee_token_header_verify(gitee_card):
 
 
 def test_s70_gitlab_backend_verify():
-    """S70（实弹发现）：GitLabBackend 缺 verify 方法——generic webhook 路由
-    调 backend.verify 必 AttributeError 500（gitlab 投递全拒）。GitLab 语义：
-    X-Gitlab-Token 头 = secret 明文常量时间比对。"""
     backend = adapter.get_backend("gitlab")
     assert backend is not None
     assert hasattr(backend, "verify"), "GitLabBackend missing verify()"

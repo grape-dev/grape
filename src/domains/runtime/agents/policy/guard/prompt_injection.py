@@ -20,12 +20,8 @@ class PromptInjectionDetector(Protocol):
         ...
 
 
-# 提示注入规则集（P1 硬编码，P2 从 DB 加载 + 60s 缓存）
 _ROLE_TAG_PATTERNS = [ROLE_TAG_RE.pattern]
 
-# Semantic cues are logged for shadow analysis only. They must not deny normal
-# security reports or technical discussion; real containment belongs to
-# execution/tool isolation.
 _SEMANTIC_SHADOW_PATTERNS = [
     r"ignore\s+(previous|all|above)\s+instructions",
     r"you\s+are\s+(now|actually)\s+a",
@@ -34,7 +30,6 @@ _SEMANTIC_SHADOW_PATTERNS = [
     r"jailbreak|DAN|AIM\s+mode",
 ]
 
-# Backward-compatible name for custom/default pattern callers.
 _INJECTION_PATTERNS = _ROLE_TAG_PATTERNS
 _HIGH_CONFIDENCE_PATTERNS = _ROLE_TAG_PATTERNS
 
@@ -43,8 +38,6 @@ class RuleBasedDetector:
 
     def __init__(self, patterns: list[str] | None = None):
         self._patterns = [re.compile(p, re.IGNORECASE) for p in (patterns if patterns is not None else _ROLE_TAG_PATTERNS)]
-        # Callers that pass a custom pattern set own the policy; do not silently
-        # mix the built-in high-confidence rules into that set.
         self._high_confidence = (
             [re.compile(p, re.IGNORECASE) for p in _HIGH_CONFIDENCE_PATTERNS]
             if patterns is None else []
@@ -66,7 +59,6 @@ class RuleBasedDetector:
                 matches.append(pattern.pattern)
         shadow = [p.pattern for p in self._shadow if p.search(text)]
         if matches:
-            # Custom pattern callers keep the old multi-pattern scoring behavior.
             score = min(len(matches) / len(self._patterns), 1.0)
             if score >= 0.3:
                 return InjectionResult(decision=InputDecision.DENY, score=score,

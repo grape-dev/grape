@@ -1,10 +1,3 @@
-"""Regression tests: non-issue prompt paths must sanitize role tags.
-
-The local executor now enforces the real prompt-injection policy.  Any prompt
-section appended after prompt_builder (media analysis, VOD messages, takeover
-logs, chat file text) still has to be sanitized, otherwise an image/file/user
-message containing a role tag would block the whole task.
-"""
 
 import base64
 import json

@@ -1,15 +1,3 @@
-"""grape_t_autopilot_payload_guard 键设计迁移（A6 表名前缀 + A12 字符串 UUID 主键）。
-
-背景（PR #2157 架构守护）：A6 新增表一律 `grape_t_` 前缀；A12 新增表禁止自增主键
-（多实例/分库汇总按 id 关联会撞号）。
-
-旧表 `autopilot_payload_guard`（自增 id）若已落过熔断台账，本迁移把行搬进新表并给每行
-按旧行 id 确定性派生 uuid5(_ID_NAMESPACE, "autopilot_payload_guard:<旧行 id>") 主键（重试幂等），然后 DROP 旧表（危险 DDL 只走 `_destructive_ddl` 唯一入口，
-过 min_code_version 门槛；被拦截 raise 不盖章）。
-
-幂等：新表由 runtime `schema_ddl` 启动期 CREATE IF NOT EXISTS；旧表不存在即跳过；
-搬运用 INSERT OR IGNORE / INSERT IGNORE（UNIQUE(payload_hash) 冲突行不重复写入）。
-"""
 from __future__ import annotations
 
 import logging
@@ -20,7 +8,6 @@ log = logging.getLogger(__name__)
 
 OLD_TABLE = "autopilot_payload_guard"
 
-#: 搬运主键的固定命名空间（uuid5）：与旧行 id 一起决定新主键，使迁移可重试而幂等。
 _ID_NAMESPACE = uuid.UUID("6f9619ff-8b86-d011-b42d-00c04fc964ff")
 NEW_TABLE = "grape_t_autopilot_payload_guard"
 COLUMNS = ("payload_hash", "task_id", "repo_key", "dispatch_count", "failure_count",
@@ -42,7 +29,6 @@ def _table_exists(cursor: Any, name: str) -> bool:
 
 
 def migrate(conn: Any = None) -> int:
-    """搬运旧表行 → 新表（生成 UUID 主键）并删除旧表；返回搬运行数。"""
     from src.api import db_setup as _ds
     from src.kernel.session_manager import _is_mysql_backend
 
@@ -51,16 +37,12 @@ def migrate(conn: Any = None) -> int:
     with _ds.db_lock:
         cursor = target.cursor()
         try:
-            # 存量库不跑老轨 _create_tables()，新表由本迁移建（见 insight 侧同款说明）。
             from src.domains.runtime.schema_ddl import _AUTOPILOT_PAYLOAD_GUARD_DDL
             cursor.execute(_AUTOPILOT_PAYLOAD_GUARD_DDL)
             if not _table_exists(cursor, OLD_TABLE):
                 target.commit()
                 return 0
             cols = ", ".join(COLUMNS)
-            # 与 insight 侧同口径（PR #2245 复审 SUP-1）：主键由旧行确定性派生，使
-            # 「DROP 被清理门槛拦截 → 下次启动重试」不会重复搬行。本表另有
-            # UNIQUE(payload_hash) 兜底，两条幂等来源同时成立。
             is_mysql = _is_mysql_backend()
             ignore = "INSERT IGNORE" if is_mysql else "INSERT OR IGNORE"
             ph = "%s" if is_mysql else "?"
@@ -85,11 +67,6 @@ def migrate(conn: Any = None) -> int:
 
 
 def _id_primary_key_ok(cursor: Any) -> bool:
-    """新表 `id` 必须是 VARCHAR(32) 字符串主键（A12）。
-
-    `CREATE TABLE IF NOT EXISTS` 不会纠正「已存在但主键形态错误」的表，
-    因此 post_check 必须自己复核主键类型，否则会盖章一个不合规的表。
-    """
     from src.kernel.session_manager import _is_mysql_backend
 
     if _is_mysql_backend():
@@ -111,7 +88,6 @@ def _id_primary_key_ok(cursor: Any) -> bool:
 
 
 def converged(conn: Any = None) -> None:
-    """post_check：旧表已不存在，新表存在（不收敛 raise，不盖章）。"""
     from src.api import db_setup as _ds
 
     target = _ds.db if conn is None else conn

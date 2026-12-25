@@ -1,14 +1,3 @@
-"""W2 渠道写原语（mgmt 归属表）与 runtime→mgmt lib 切换测试。
-
-背景（方案 §3.5）：`grape_t_channel_lease / installation / inbound_dedup /
-chat_session_binding / sender_identity` 归 mgmt 域，写方是 runtime IM 进程。
-W2 口径 = 调目标域 public 写函数（lib），本地 SQL 仅在 lib 不可用时兜底。
-
-本测试两个方向：
-  1. lib 可用：runtime 的 lease 原语必须委托 mgmt lib（不得碰本地连接）；
-  2. lib 不可用：仍走原 SQL（沙箱/单库拓扑零回归）。
-另测 mgmt 写原语的幂等分支（UPDATE 命中 → 不 INSERT；唯一键占位第二次返回 False）。
-"""
 from __future__ import annotations
 
 import os
@@ -18,15 +7,14 @@ from contextlib import contextmanager
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
-import pytest  # noqa: E402
+import pytest
 
-from src.domains.mgmt import public as mgmt_public  # noqa: E402
-from src.domains.runtime import public as rt_public  # noqa: E402
-from src.kernel import db_registry, domain_read  # noqa: E402
+from src.domains.mgmt import public as mgmt_public
+from src.domains.runtime import public as rt_public
+from src.kernel import db_registry, domain_read
 
 
 class FakeCursor:
-    """记录 SQL 并按脚本返回 rowcount 的假游标。"""
 
     def __init__(self, rowcounts: list[int], fail_insert: bool = False):
         self.rowcounts = list(rowcounts)
@@ -195,7 +183,6 @@ def test_runtime_w2_upserts_use_fake_cursor(monkeypatch):
 
 
 def test_meta_reads_and_writes_go_through_runtime_lib(monkeypatch):
-    """meta 基表在运行域：mgmt 侧 get/set 必须走 owner 域，避免独立拓扑下 1146。"""
     from src.domains.mgmt.user import db as mgmt_db
     from src.kernel import domain_read
 

@@ -1,14 +1,3 @@
-"""Issue #5290 — 建单同标题查重对已终态任务放行。
-
-覆盖：
-1. 台账 `_OPEN_ISSUE_LEDGER_SQL` 分支：同标题命中 failed/cancelled/completed
-   终态（issue.status）不再返回命中单号（调用方新建本轮单据，不 409）；
-2. 台账分支叠加驱动任务终态：issue.status 仍 processing，但 latest agent_tasks
-   状态为 failed/timeout_failed 时同样放行；
-3. 非终态在途（active/processing/awaiting_input/pending_review）仍返回单号（409）；
-4. VCS 降级探针 `_find_open_issue_by_title_vcs` 分支使用同一终态判定，三类终态放行；
-5. 终态词表单源引自 `src.api.pipeline_constants`。
-"""
 import os
 import sys
 
@@ -34,7 +23,6 @@ OWNER = "org5290"
 REPO = "dedup"
 REPO_KEY = f"gitcode:{OWNER}/{REPO}"
 
-# internal + 非 grape_ token → _preauth_token 直连（跳过建单凭据解析器）。
 USER = {"id": 1, "username": "u5290", "auth_type": "internal", "token": "tok5290"}
 
 
@@ -44,7 +32,6 @@ def _body(title, description="d"):
 
 
 def _patch_create_path(monkeypatch, post):
-    """建单主链路打桩（同 test_issue_3349_dedup_offload 手法）。"""
     monkeypatch.setattr(ics, "_attach_list", lambda *a, **k: [])
     monkeypatch.setattr(ics, "ensure_issue_task", lambda *a, **k: 1)
     monkeypatch.setattr(ics, "_create_issue_unified", post)
@@ -107,16 +94,13 @@ def _patch_vcs_client(monkeypatch, number):
 
 
 def test_vocabulary_is_single_source():
-    """终态词表来自 pipeline_constants，且覆盖需求指定的三类终态。"""
     assert set(DEDUP_TERMINAL_ISSUE_STATUSES) == {"completed", "cancelled", "failed"}
     assert "timeout_failed" in DEDUP_TERMINAL_TASK_STATUSES
     assert "failed" in DEDUP_TERMINAL_TASK_STATUSES
-    # pending_review 属在途，不得进入放行词表
     assert "pending_review" not in DEDUP_TERMINAL_ISSUE_STATUSES
     assert "pending_review" not in DEDUP_TERMINAL_TASK_STATUSES
 
 
-# ===== 台账 SQL 分支 =====
 
 def test_ledger_failed_issue_released(monkeypatch):
     _seed_issue(30, "回归复跑需求", status="failed")
@@ -152,7 +136,6 @@ def test_ledger_issue_closed_completed_released(monkeypatch):
 
 
 def test_ledger_failed_driver_task_released(monkeypatch):
-    """issue.status 仍 processing，但驱动任务 latest failed → 放行。"""
     _seed_issue(34, "流水线失败需求", status="processing")
     _seed_task("t_5290_failed", 34, "failed")
     monkeypatch.setattr(ics, "_find_open_issue_by_title_vcs",
@@ -187,7 +170,6 @@ def test_ledger_processing_issue_kept(monkeypatch):
 
 
 def test_ledger_pending_review_issue_kept(monkeypatch):
-    """pending_review 属在途（待审核），必须保留 409。"""
     _seed_issue(38, "待审核需求", status="pending_review")
     monkeypatch.setattr(ics, "_find_open_issue_by_title_vcs",
                         lambda *a, **k: (_ for _ in ()).throw(
@@ -195,7 +177,6 @@ def test_ledger_pending_review_issue_kept(monkeypatch):
     assert ics._find_open_issue_by_title("tok", OWNER, REPO, "待审核需求") == 38
 
 
-# ===== VCS 降级探针分支 =====
 
 def test_vcs_failed_issue_released(monkeypatch):
     _seed_issue(40, "VCS 失败需求", status="failed")
@@ -234,16 +215,13 @@ def test_vcs_active_issue_kept(monkeypatch):
 
 
 def test_vcs_hit_without_ledger_kept(monkeypatch):
-    """无台账行时无法判终态，保守保留命中（不放行）。"""
     _patch_vcs_client(monkeypatch, 45)
     assert ics._find_open_issue_by_title_vcs(
         "tok", OWNER, REPO, "无台账需求") == 45
 
 
-# ===== 建单响应级（Spec 验收 1/2：issue_number + idempotency_key 回显）=====
 
 def test_create_response_carries_issue_number_and_idempotency_key(monkeypatch):
-    """终态放行后新建本轮单据：成功响应携带可判读 issue_number + idempotency_key。"""
     _patch_create_path(monkeypatch, lambda *a, **k: {"number": 501})
     monkeypatch.setattr(ics, "_find_open_issue_by_title", lambda *a, **k: None)
 
@@ -255,7 +233,6 @@ def test_create_response_carries_issue_number_and_idempotency_key(monkeypatch):
 
 
 def test_create_duplicate_response_carries_issue_number_and_idempotency_key(monkeypatch):
-    """在途同名单据仍 409：错误响应同样携带 issue_number + idempotency_key 便于对账。"""
     _patch_create_path(monkeypatch, lambda *a, **k: {"number": 607})
     monkeypatch.setattr(ics, "_find_open_issue_by_title", lambda *a, **k: 88)
 

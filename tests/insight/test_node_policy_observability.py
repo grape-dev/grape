@@ -1,4 +1,3 @@
-"""Insight node-policy collector export tests (host series/cardinality)."""
 from __future__ import annotations
 
 
@@ -40,7 +39,6 @@ def test_node_policy_collector_exports_all_worker_series(monkeypatch):
 
 
 def test_node_policy_named_query_executes_against_sqlite(monkeypatch):
-    """The collector's named query must exist and return rows on a real sqlite DB."""
     import contextlib
     import datetime
     import sqlite3

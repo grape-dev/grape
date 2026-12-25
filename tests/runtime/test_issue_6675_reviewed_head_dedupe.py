@@ -1,8 +1,3 @@
-"""Issue #6675：A2A 队列 drain 按「实际已审 head」去重。
-
-复现「E1 运行中 head 推进、E2 入队、E1 按新 head 完成」：E1 完成时把实审 head
-回写为一等字段，E2 的 drain 锚点已被该 head 覆盖 → 折叠为 no-op，不再派发。
-"""
 import json
 import os
 import subprocess
@@ -192,7 +187,6 @@ class TestReviewedHeadDedupe(A2AGuardTestBase):
             row = c.execute(
                 "SELECT idempotency_key FROM events WHERE seq=?", (qseq,)).fetchone()
         assert row[0] == fp
-        # 同 fingerprint、不同显式键 → 仍是同一幂等键，唯一约束命中复用。
         assert _enqueue("explicit-r6", "ctx-b") == -qseq
         with db_lock:
             c = db.cursor()

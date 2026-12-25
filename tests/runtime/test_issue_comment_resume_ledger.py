@@ -1,18 +1,3 @@
-"""issue-comment-resume-outbound-ledger-fix-design.md 验收测试（TDD 先红后绿）。
-
-两层根因回归护栏：
-- RC-A：等待态（awaiting_input/pending_review）用户真实回复经 grape VCS 代理通道发出 → 台账误记账 →
-  回流被 outbound_ledger_hit 误拦 → 永不恢复。修复：恢复动作（_resume_applied）优先于台账跳过。
-- RC-B：GitCode Note Hook 的 issue 号位于 `object_attributes.noteable_iid`（iid 是评论自身的 id），
-  2.0b 恢复块漏解析 → `_resume_issue_waiting` 不执行。修复：补齐 noteable_iid。
-
-覆盖《§六》QA-01~QA-04 / QA-07：
-- QA-01：noteable_iid 仅含、Issue awaiting_input、无台账 → resume 生效（status→processing，无 outbound_ledger_hit）
-- QA-02：同上但评论 ID 已在台账（模拟经 grape VCS API 代发）→ 不产生 outbound_ledger_hit skip、仍 resume
-- QA-03：pending_review 用户回复 → 恢复 processing，不被台账拦
-- QA-04：bot/系统作者评论（台账命中、Issue 非等待态）→ 仍 outbound_ledger_hit skip（S11-1 回归护栏）
-- QA-07：/done 指令经 noteable_iid 解析 → confirm_issue_done 生效（RC-B 旁证）
-"""
 
 import json
 
@@ -29,7 +14,6 @@ import sys as _sys
 import sqlite3
 
 class _DbProxy:
-    """动态转发到当前 session_manager.db（被 fixture patch 后即 mock 库）。"""
 
     def __getattr__(self, attr):
         import src.kernel.session_manager as _sm
@@ -56,7 +40,6 @@ _PATCH_DB_MODULES = (
 
 @pytest.fixture(autouse=True)
 def _mock_db(monkeypatch):
-    """每测试独立内存库：建表走真实 init_database（内部函数级 import 取到 mock）。"""
     import src.kernel.session_manager as _sm
     import src.api.db_setup as _dbs
     _conn = sqlite3.connect(":memory:", check_same_thread=False)
@@ -69,8 +52,6 @@ def _mock_db(monkeypatch):
         monkeypatch.setattr(_mod, "db_lock", _lock, raising=False)
     _dbs.init_database()
     yield
-    # D45/S67：关闭连接前排空后台 pi-refresh 线程（在飞 DB 语句 × close
-    # 并发 = sqlite UAF 段错误实测现场，同族 fixture 统一接线）
     try:
         from src.domains.runtime.pipeline.event_pipeline import wait_pi_refresh_drain
         wait_pi_refresh_drain(timeout=35.0)
@@ -113,7 +94,6 @@ def _run(payload: dict, header="Note Hook"):
     return ep.run_pipeline(raw, headers, account="test/rsum", repo_key_override="test/rsum")
 
 def _seed_issue(status="awaiting_input", num=8):
-    """构造 issue 卡片（status 可指定 awaiting_input / pending_review / processing ...）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", (RK, num))
@@ -154,7 +134,6 @@ def _skipped_reasons():
         return [r[0] for r in c.fetchall()]
 
 def _comment_payload_noteable(username="realuser", note="回答问题", num=8, cid=90001):
-    """GitCode Note Hook 真实形态：issue 号在 noteable_iid，iid 缺省/id 是评论自身 id。"""
     return {
         "object_kind": "note",
         "project": {"path_with_namespace": "test/rsum"},
@@ -178,7 +157,6 @@ def test_qa02_ledger_hit_resume_supersedes():
     assert "outbound_ledger_hit" not in _skipped_reasons(), _skipped_reasons()
 
 def test_qa03_pending_review_comment_preserves_review():
-    """Issue #4063：在位审核点不被 issue_comment（含回声）消费，稳定驻留 pending_review。"""
     _clean()
     _seed_issue(status="pending_review")
     ol.record_outbound("gitcode", RK, "issue_comment", "90003", issue_number="8")
@@ -193,11 +171,6 @@ def test_qa04_bot_self_post_still_ledger_blocked():
     assert "outbound_ledger_hit" in _skipped_reasons(), _skipped_reasons()
 
 def test_qa07_done_command_via_noteable_iid():
-    """/done 经 noteable_iid 解析 → confirm_issue_done 生效（RC-B 旁证）。
-
-    confirm_issue_done 只翻转 active/processing → completed（awaiting_input 不适用），
-    故 seed 用 processing；同时断言记 user_confirm_done skip（证明指令路径被命中而非被 swallow）。
-    """
     _clean()
     _seed_issue(status="processing")
     _run(_comment_payload_noteable(note="/done"))
@@ -229,7 +202,6 @@ def test_ledger_still_blocks_when_not_waiting():
 
 def _post_comment_via_git_repo(agent_type: str, body: str = "测试评论", num: int = 8,
                                monkeypatch=None, gitcode_calls=None) -> int:
-    """直接调用 git_repo_api.create_issue_comment（token 依赖覆盖），返回落台账的记录数。"""
     from fastapi.testclient import TestClient
     from src.api.main import app
     from src.api.deps import get_current_user_or_api_key
@@ -263,13 +235,11 @@ def _post_comment_via_git_repo(agent_type: str, body: str = "测试评论", num:
             (RK,)).fetchone()[0]
 
 def test_qa05_chat_relay_not_ledgered(monkeypatch):
-    """chat 会话（用户 token 代发 = 用户真实回复）→ 不记台账（回声必须触发恢复）。"""
     _clean()
     n = _post_comment_via_git_repo("chat", body="用户澄清回复", monkeypatch=monkeypatch)
     assert n == 0, n
 
 def test_qa06_devops_agent_still_ledgered(monkeypatch):
-    """devops 事件 agent（bot 身份系统回帖）→ 仍记台账（防自循环不回退）。"""
     _clean()
     n = _post_comment_via_git_repo("vod", body="系统回帖", monkeypatch=monkeypatch)
     assert n == 1, n

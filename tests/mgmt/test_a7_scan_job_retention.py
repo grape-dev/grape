@@ -1,14 +1,3 @@
-"""A7：scan job 台账（worker_jobs 中 job_type='scan' 的行）保留期清理。
-
-钉死五条：
-1. 只删终态（succeeded/failed）且早于保留期的行；近期待删终态与 queued/running
-   **永不**按时间删（活跃行先由 ``_expire_stale_scan_jobs`` 判 failed 再进入清理）；
-2. 保留期解析：SCAN_JOB_RETENTION_DAYS → PROBE_EVENT_RETENTION_DAYS → 默认 30 天；
-   非法值逐级回落，0/负值收敛到 1 天（与事件清理 max(1, ...) 同口径）；
-3. 清理挂在既有 1h 节流维护循环上：``_maybe_purge_probe_events`` 会带起 scan 台账清理；
-4. scan 状态轮询路径（``_expire_stale_scan_jobs``）同样会触发；
-5. 同一节流窗口内只清理一次（入口多不加频）。
-"""
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -122,7 +111,6 @@ def test_purge_throttled_to_maintenance_interval(monkeypatch):
 
 
 def test_wired_into_existing_maintenance_loop(monkeypatch):
-    """A7 要求接在既有节流维护循环上，而不是新开一个后台线程。"""
     from src.domains.mgmt import public
     from src.domains.mgmt.admin import global_workers_probe as probe
     from src.domains.mgmt.admin import global_workers_templates as tpl

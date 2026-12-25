@@ -1,10 +1,3 @@
-"""Issue #2264: 个人空间可见已关联团队组织的仓库（带组织标识）。
-
-背景：仓库关联到团队组织后，个人空间列表（仓库大厅 / 侧边栏下拉）此前会把它隐藏，
-用户会以为仓库“消失”。现按产品口径：
-- 个人空间显示该用户全部托管仓库，并返回 org_id/org_name 供前端打组织徽标；
-- 团队组织仍严格按 m.org_id=? 隔离。
-"""
 from __future__ import annotations
 
 import os
@@ -124,5 +117,4 @@ def test_lobby_filter_personal_shows_org_repos_and_team_isolates():
     team_keys = {r["repo_key"] for r in team_items}
     assert TEAM_REPO in team_keys, "团队组织大厅必须显示本组织仓库"
     assert PERSONAL_REPO not in team_keys, "团队组织大厅不得显示其它组织（个人组织）的仓库"
-    # 未归属仓库仍展示（大厅允许就地在当前组织托管），与既有大厅口径一致
     assert UNBOUND_REPO in team_keys

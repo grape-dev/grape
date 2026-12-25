@@ -1,17 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #1844：场景复制取值矩阵（创建者全量 / 非创建者只复制声明）。
-
-覆盖 Spec 验收 A1–A9：
-  A1 创建者复制：custom_fields 值与源相等（含 secret 明文）、work_branch 相等；
-  A2 非创建者复制：字段声明全等、value 一律清空、has_value=False；
-  A3 user-scope 技能无法通过判官 → 复制不中断，skill="" / skill_id=0 / skill_pending=原名；
-  A4 他人私有引擎被剔除（明细可见），SRE 节点无引擎后停用；
-  A5 PR 订阅开启但 QA 技能被清空 → 副本关闭 PR 订阅且创建不 400；
-  A6 linked_repos 非创建者过滤无权仓库（明细可见），有权仓库原样保留；
-  A7 名称缺省/冲突/长度 ≤40；
-  A8 回归：POST /scenes 不带 advanced_options 行为不变；
-  A9 created_by=当前用户；老场景 created_by 为空按非创建者处理。
-"""
 import json
 import os
 import sys
@@ -19,14 +5,14 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
 
-from src.api.main import app  # noqa: E402
-from src.api.deps import require_no_session_token, require_org_member  # noqa: E402
-from src.domains.mgmt.pipeline_config import (  # noqa: E402
+from src.api.main import app
+from src.api.deps import require_no_session_token, require_org_member
+from src.domains.mgmt.pipeline_config import (
     create_custom_scene, invalidate_scene_cache)
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
 
@@ -70,7 +56,6 @@ def _seed_base():
             c.execute(
                 "INSERT INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
                 "VALUES (?,?,?,?,1,1)", (uid, RK, "i1844", "repo"))
-        # 仅 OTHER 可见的关联仓库
         c.execute(
             "INSERT INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
             "VALUES (?,?,?,?,1,1)", (OTHER_ID, LINKED_OK, "i1844", "linked-ok"))
@@ -201,7 +186,6 @@ FIELD_DECL = [
 
 
 class TestCreatorCopy:
-    """A1 / A9 创建者全量复制。"""
 
     def test_creator_copies_values_including_secret(self):
         _mk_scene("src-a1", [{"id": "coding", "tag": "coding", "skill": "",
@@ -214,8 +198,6 @@ class TestCreatorCopy:
         assert data["redacted_fields"] == []
         row = _scene_row(data["scene_id"])
         assert row is not None
-        # P4/#2114 安全定案：高级选项（work_branch/custom_fields 含 is_secret）不随复制
-        # ——防止明文覆盖密钥字段；副本以 advanced_options_copied=False + not_copied 清单显式报告
         opts = json.loads(row[4])
         assert "work_branch" not in opts and "custom_fields" not in opts
         assert data.get("advanced_options_copied") is False
@@ -258,7 +240,6 @@ class TestCreatorCopy:
 
 
 class TestNonCreatorCopy:
-    """A2 非创建者只复制字段声明。"""
 
     def test_values_cleared_declarations_kept(self):
         _mk_scene("src-a2", [], custom_fields=FIELD_DECL)
@@ -267,12 +248,10 @@ class TestNonCreatorCopy:
         data = r.json()
         assert data["is_creator"] is False
         assert set(data["redacted_fields"]) == {"PLAIN_ENV", "DEPLOY_KEY"}
-        # P4/#2114：高级选项不随复制（is_secret 安全）——副本不带 work_branch/custom_fields
         opts = json.loads(_scene_row(data["scene_id"])[4])
         assert "work_branch" not in opts and "custom_fields" not in opts
         assert data.get("advanced_options_copied") is False
 
-        # 读接口口径：非创建者副本 has_value 全为 False
         g = client.get(f"/api/scenes/{data['scene_id']}/advanced-options",
                        params={"repo": REPO_PARAM})
         assert g.status_code == 200, g.text
@@ -281,7 +260,6 @@ class TestNonCreatorCopy:
 
 
 class TestSkillClearing:
-    """A3 / A5 技能清洗与 PR 订阅降级。"""
 
     def test_user_scope_skill_cleared_not_abort(self):
         sid, sname = _mk_skill("user", "42", "coding")
@@ -313,7 +291,6 @@ class TestSkillClearing:
 
 
 class TestEngineCleaning:
-    """A4 引擎过滤 + SRE 停用。"""
 
     def test_foreign_engine_dropped_sre_disabled(self):
         creator_eng = _mk_user_engine(CREATOR, "coding")
@@ -339,7 +316,6 @@ class TestEngineCleaning:
 
 
 class TestLinkedRepos:
-    """A6 关联仓库按访问权限过滤。"""
 
     def test_linked_repos_filtered_for_non_creator(self):
         _mk_scene("src-a6", [], linked_repos=[
@@ -350,13 +326,11 @@ class TestLinkedRepos:
         assert r.status_code == 200, r.text
         data = r.json()
         assert data["dropped_linked_repos"] == [LINKED_NO]
-        # P4/#2114：linked_repos 属高级选项域，不随复制——保留在响应报告，不写副本 opts
         row = _scene_row(data["scene_id"])
         assert json.loads(row[7]) == [{"repo_key": LINKED_OK, "branch": "dev"}]
 
 
 class TestName:
-    """A7 副本命名。"""
 
     def test_default_and_conflict_suffix(self):
         _mk_scene("src-a7", [], display_name="Scene Seven")
@@ -381,15 +355,12 @@ class TestName:
 
 
 class TestRegression:
-    """A8 既有创建/高级选项路径不变。"""
 
     def test_create_scene_without_advanced_options(self):
         r = client.post("/api/scenes", params={"repo": REPO_PARAM}, json={
             "name": "plain-scene",
             "description": "regression",
             "scope": "repo",
-            # Issue #5999 契约：启用节点需 skill 或 soul 至少其一；本组用例只验证
-            # advanced_options 行为，用 Soul 满足契约（不影响原断言）。
             "nodes": [{"id": "coding", "tag": "coding", "skill": "",
                        "soul": "issue-5999 fixture soul",
                        "enabled": True, "engine_runtime_ids": []}],
@@ -403,13 +374,10 @@ class TestRegression:
         assert g.json()["custom_fields"] == []
 
     def test_create_scene_ignores_advanced_options(self):
-        """POST /scenes 不开放 advanced_options，防止绕过 PUT 校验落库（存储型 XSS）。"""
         r = client.post("/api/scenes", params={"repo": REPO_PARAM}, json={
             "name": "xss-scene",
             "description": "xss",
             "scope": "repo",
-            # Issue #5999 契约：启用节点需 skill 或 soul 至少其一；本组用例只验证
-            # advanced_options 行为，用 Soul 满足契约（不影响原断言）。
             "nodes": [{"id": "coding", "tag": "coding", "skill": "",
                        "soul": "issue-5999 fixture soul",
                        "enabled": True, "engine_runtime_ids": []}],
@@ -429,7 +397,6 @@ class TestRegression:
         assert g.json()["custom_fields"] == []
 
     def test_copy_requires_repo_access(self):
-        """复制目标仓库必须属于当前用户（check_repo_access）。"""
         _mk_scene("src-access", [])
         _as(999999, "i1844_nobody")
         r = client.post("/api/scenes/src-access/copy",
@@ -437,7 +404,6 @@ class TestRegression:
         assert r.status_code == 403, r.text
 
     def test_source_invalid_json_reports_parse_error(self):
-        """老场景 advanced_options 非法 JSON → 按空配置处理并计入响应明细。"""
         _mk_scene("src-bad-json", [])
         with db_lock:
             c = db.cursor()

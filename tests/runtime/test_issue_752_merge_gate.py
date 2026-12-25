@@ -1,12 +1,3 @@
-"""Issue #752（M1/M3）：合入流程冲突标记扫描门禁测试。
-
-覆盖（Spec 验收标准）：
-- 扫描函数：硬命中（<<<<<<< / >>>>>>>）、软命中（孤立 =======）、误报豁免
-  （markdown 标题下划线不阻断；正文中提及标记不命中；diff 只看新增行）
-- merge 路由：硬命中 → 409 阻断 + 合入日志 blocked；软命中 → 放行 + warned/alarmed 日志；
-  干净 PR → 放行 + passed 日志；门禁扫描异常 → fail-open 放行（存量合入不受影响）
-- 合入日志表：grape_t_merge_gate_log 每次决策落库（AC3）
-"""
 import pytest
 from fastapi.testclient import TestClient
 
@@ -24,7 +15,6 @@ BOT = "bot_tok_752"
 
 @pytest.fixture(autouse=True)
 def _client(monkeypatch):
-    # 清残留合入日志（sqlite db 跨 pytest 会话持久化，防跨会话串扰断言）
     from src.kernel.session_manager import db
     try:
         db.execute("DELETE FROM grape_t_merge_gate_log")
@@ -35,7 +25,6 @@ def _client(monkeypatch):
         "id": UID, "username": "merge_gate_tester", "auth_type": "session_token",
         "agent_type": "vod", "user_id": 0, "session_key": "s752",
         "repo_key": f"gitcode:{OWNER}/{REPO}"}
-    # 本文件测 merge 门禁逻辑；治理策略由 test_tko_governance_deny 单独锁定。
     app.dependency_overrides[_deny_takeover_mutations] = lambda: None
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda *a, **k: BOT)
     monkeypatch.setattr("src.domains.runtime.vcs.providers.gitcode.user_token",
@@ -48,24 +37,21 @@ def _merge(client, number=9, **payload):
     return client.put(f"/api/git-repo/{OWNER}/{REPO}/pulls/{number}/merge", json=payload or None)
 
 
-# ===================== 扫描函数 =====================
 
 def test_scan_text_hard_hits():
     text = "line1\n<<<<<<< HEAD\nold\n=======\nnew\n>>>>>>> dev\nline2\n"
     r = scan_text(text)
-    assert r["hard"] == 2   # <<<<<<< + >>>>>>>
-    assert r["soft"] == 1   # =======
+    assert r["hard"] == 2
+    assert r["soft"] == 1
 
 
 def test_scan_text_soft_only_not_hard():
-    """孤立 ======= 是软命中（markdown 下划线同形，不参与阻断）。"""
     r = scan_text("Title\n=======\nbody")
     assert r["hard"] == 0
     assert r["soft"] == 1
 
 
 def test_scan_text_inline_mentions_not_hits():
-    """正文行内提及标记（非行首）不命中，防误报。"""
     text = "scan for >>>>>>> markers, see docs\nrun `=======` check\nsee <<<<<<< inline >>>>>>> mention"
     r = scan_text(text)
     assert r["hard"] == 0
@@ -73,13 +59,11 @@ def test_scan_text_inline_mentions_not_hits():
 
 
 def test_scan_text_start_marker_no_label():
-    """无标签的七字符标记也命中（git 冲突形态允许 <<<<<<< 行尾无内容）。"""
     r = scan_text("a\n<<<<<<<\nb\n>>>>>>>\n")
     assert r["hard"] == 2
 
 
 def test_scan_patch_only_added_lines():
-    """diff 只统计新增行；被删除的旧冲突标记不计。"""
     patch = ("@@ -1,3 +1,4 @@\n"
              "-<<<<<<< HEAD\n"
              "+<<<<<<< HEAD\n"
@@ -95,27 +79,17 @@ def test_scan_pull_files_aggregates():
     files = [
         {"filename": "a.md", "patch": "+<<<<<<< HEAD\n+x\n"},
         {"filename": "b.md", "patch": "+=======\n"},
-        {"filename": "bin.dat", "patch": None},          # 无 patch 跳过
-        {"filename": "c.md", "patch": "+++ c.md\n@@\n+ok\n"},  # 文件头行不算新增内容
+        {"filename": "bin.dat", "patch": None},
+        {"filename": "c.md", "patch": "+++ c.md\n@@\n+ok\n"},
     ]
     r = scan_pull_files(files)
     assert r["hard_hits"] == {"a.md": 1}
     assert r["soft_hits"] == {"b.md": 1}
 
 
-# ===================== merge 路由门禁 =====================
 
 def _fake_req_dispatch(files_payload, merge_payload=None, get_error=None,
                        post_files=None, pull_detail=None, pages=None):
-    """模拟 _req 分发。
-
-    - /pulls/{n}/files：pages 传入时按 URL page 参数分页返回（翻页测试），否则整体返回
-    - PUT /pulls/{n}/merge：merge_payload（含 sha）
-    - GET /pulls/{n}：PR 详情（base ref/sha，post-merge compare 起点）
-    - GET /commits?sha=：base 分支 tip 列表
-    - GET /compare/{a}...{b}：base 分支合入结果 diff（post_files，默认复用 files_payload）
-    - GET /commits/{sha}：merge commit 详情（compare 缺失时降级路径）
-    """
     def _req(method, url, token="", body=None):
         if "/files" in url:
             if get_error:
@@ -134,7 +108,6 @@ def _fake_req_dispatch(files_payload, merge_payload=None, get_error=None,
             return {"files": post_files if post_files is not None else (files_payload or [])}
         if "/commits" in url:
             return [{"sha": "tip752"}]
-        # PR 详情（GET /pulls/{n}）
         return pull_detail or {
             "base": {"ref": "main", "sha": "base0"},
             "head": {"ref": "feat/issue-752", "sha": "head0"},
@@ -158,8 +131,6 @@ def _gate_rows(number=9):
 
 
 def test_merge_blocked_on_hard_hit(monkeypatch, _client):
-    """硬命中 → 409 阻断（AC1），上游 merge 未被调用，合入日志 blocked（AC3）。"""
-    # 每用例独立 PR 号（合入日志按 pr_number 断言，防跨用例串扰）
     files = [{"filename": "runbook.md",
               "patch": "@@\n+<<<<<<< HEAD\n+step\n+=======\n+step2\n+>>>>>>> dev\n"}]
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req_dispatch(files))
@@ -171,26 +142,21 @@ def test_merge_blocked_on_hard_hit(monkeypatch, _client):
     rows = _gate_rows(91)
     assert rows and rows[0][0] == "pre_merge" and rows[0][1] == "blocked"
     assert "runbook.md" in rows[0][2]
-    assert len(rows) == 1  # 阻断后无 post_merge 记录
+    assert len(rows) == 1
 
 
 def test_merge_soft_hit_warns_and_passes(monkeypatch, _client):
-    """仅软命中（孤立 =======）→ 放行 + pre warned / post alarmed 日志。"""
-    # 每用例独立 PR 号
     files = [{"filename": "doc.md", "patch": "@@\n+Title\n+=======\n"}]
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req_dispatch(files))
     r = _merge(_client, number=92)
     assert r.status_code == 200
     rows = _gate_rows(92)
-    # Issue #7171：另落一条 post_merge_landed_sha；门禁相位断言只看 pre/post_merge。
     assert [(x[0], x[1]) for x in rows
             if x[0] in ("pre_merge", "post_merge")] == [("pre_merge", "warned"),
                                                         ("post_merge", "alarmed")]
 
 
 def test_merge_clean_pr_passes(monkeypatch, _client):
-    """干净 PR → 200 + pre passed / post passed 日志，返回体不变。"""
-    # 每用例独立 PR 号
     files = [{"filename": "code.py", "patch": "@@\n+print('ok')\n"}]
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req_dispatch(files))
     r = _merge(_client, number=93)
@@ -205,8 +171,6 @@ def test_merge_clean_pr_passes(monkeypatch, _client):
 
 
 def test_merge_gate_fail_open_on_scan_error(monkeypatch, _client):
-    """门禁扫描异常 → fail-open 放行（error 决策落日志），存量合入不受影响。"""
-    # 每用例独立 PR 号
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
                         _fake_req_dispatch(None, get_error=RuntimeError("scan net down")))
     r = _merge(_client, number=94)
@@ -217,7 +181,6 @@ def test_merge_gate_fail_open_on_scan_error(monkeypatch, _client):
 
 
 def test_run_merge_gate_unit(monkeypatch):
-    """run_merge_gate 单元：blocked/warned 决策与命中明细。"""
     monkeypatch.setattr("src.api.git_repo_api._vcs_req",
                         lambda p, m, u, t: [{"filename": "f.py", "patch": "+>>>>>>> x\n"}])
     monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda p, m, u, t: [{"filename": "f.py", "patch": "+>>>>>>> x\n"}])
@@ -236,7 +199,6 @@ def test_run_merge_gate_unit(monkeypatch):
 
 
 def test_run_merge_gate_paginates_over_100_files(monkeypatch):
-    """PR #874 Required：>100 文件翻页取全量——第 2 页的硬命中不被首页截断漏扫。"""
     page1 = [{"filename": f"f{i}.md", "patch": "@@\n+ok\n"} for i in range(100)]
     page2 = [{"filename": "runbook.md", "patch": "@@\n+>>>>>>> dev\n"}]
     calls = []
@@ -244,7 +206,7 @@ def test_run_merge_gate_paginates_over_100_files(monkeypatch):
     def _fake(p, m, u, t):
         import re as _re
         calls.append(u)
-        m_ = _re.search(r"[?&]page=(\d+)", u)  # 注意 per_page=100 也含 "page=1" 子串
+        m_ = _re.search(r"[?&]page=(\d+)", u)
         page = int(m_.group(1)) if m_ else 1
         if page == 1:
             return page1
@@ -256,16 +218,15 @@ def test_run_merge_gate_paginates_over_100_files(monkeypatch):
     monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", _fake)
     g = run_merge_gate(OWNER, REPO, 7, "gitcode", BOT)
     assert g["decision"] == "blocked" and g["hard_hits"] == {"runbook.md": 1}
-    assert len(calls) == 2  # 首页满 100 → 继续翻页；次页 1 条 <100 → 停止
+    assert len(calls) == 2
 
 
 def test_run_post_merge_gate_scans_base_compare(monkeypatch):
-    """PR #874 Required：post-merge 扫 base 分支合入结果（base0...tip compare）。"""
     def _fake(p, m, u, t):
         if "/commits" in u and "sha=" in u:
             return [{"sha": "tip9"}]
         if "/compare/" in u:
-            assert "base0...tip9" in u  # 起点=合入前 base sha，终点=合入后 tip
+            assert "base0...tip9" in u
             return {"files": [{"filename": "b.md", "patch": "+=======\n"}]}
         return {}
 
@@ -276,7 +237,6 @@ def test_run_post_merge_gate_scans_base_compare(monkeypatch):
 
 
 def test_run_post_merge_gate_fallback_merge_commit(monkeypatch):
-    """base 信息缺失时降级扫 merge commit 详情文件。"""
     def _fake(p, m, u, t):
         if "/commits/" in u:
             assert u.endswith("/commits/sha752")
@@ -290,7 +250,6 @@ def test_run_post_merge_gate_fallback_merge_commit(monkeypatch):
 
 
 def test_merge_post_merge_bypass_residue_alarm(monkeypatch, _client):
-    """PR #874 Required：PR diff 干净放行，但旁路写入 base 的残留 → post_merge alarmed。"""
     files = [{"filename": "code.py", "patch": "@@\n+print('ok')\n"}]
     bypass = [{"filename": "base_file.md",
                "patch": "@@\n+<<<<<<< HEAD\n+x\n+>>>>>>> dev\n"}]
@@ -303,13 +262,11 @@ def test_merge_post_merge_bypass_residue_alarm(monkeypatch, _client):
             if x[0] in ("pre_merge", "post_merge")] == [("pre_merge", "passed"),
                                                         ("post_merge", "alarmed")]
     _post_row = [x for x in rows if x[0] == "post_merge"][0]
-    assert "base_file.md" in _post_row[2]  # 命中来自 base 分支 compare，非 PR files
+    assert "base_file.md" in _post_row[2]
 
 
 def test_record_gate_log_best_effort():
-    """record_gate_log 异常不抛出（best-effort，不影响合入主流程）。"""
     from src.api import merge_gate
-    # 正常写入一条
     merge_gate.record_gate_log("o/hello", 95, "pre_merge", "passed", {})
     rows = _gate_rows(95)
     assert rows and rows[-1][1] == "passed"

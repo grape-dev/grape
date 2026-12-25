@@ -1,11 +1,3 @@
-"""Issue #7434：交付核实失败的归因落 completion_gate，不按 result_text 关键词猜阶段。
-
-覆盖：
-① 统一入口产出的错误项自带 phase/error_type；
-② 显式归因条目优先于「超时」关键词，message 取核实 reason；
-③ 无显式条目时保持既有超时推断（回归）；
-④ 收尾重建（finalize_failure_info）不把显式归因洗回关键词推断。
-"""
 import os
 import sys
 
@@ -13,8 +5,8 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.domains.runtime.agents import failure_info as fi  # noqa: E402
-from src.domains.runtime.engine import delivery_verify as dv  # noqa: E402
+from src.domains.runtime.agents import failure_info as fi
+from src.domains.runtime.engine import delivery_verify as dv
 
 REASON = "A2A 进入的 coding 任务在 Issue #7434 无关联 PR（零交付）"
 

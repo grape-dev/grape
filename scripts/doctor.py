@@ -1,27 +1,4 @@
 #!/usr/bin/env python3
-"""Grape 安装环境自检脚本（preflight checker）。
-
-检查项：
-  1. Python 版本（主服务 >= 3.9，devbox sandbox >= 3.10）
-  2. 核心依赖完整性（fastapi/uvicorn/aiohttp 等）
-  3. 可选依赖状态（OBS/MySQL/飞书）
-  4. Agent CLI 是否安装（opencode/codearts）
-  5. 端口占用检查（3000/8080）
-  6. 配置文件完整性（.env / configs/*.json）
-  7. 数据库连通性（SQLite/MySQL）
-  8. .env 编码安全性（是否含非 ASCII 字符、是否有 encoding 风险）
-  9. 目录权限（data/ 可写）
- 10. 公网 IP 探测开关状态
- 11. 前端构建产物与关键静态资源 Content-Type
-
-用法：
-  python scripts/doctor.py          # 全量检查（检查结果含修复建议）
-
-退出码：
-  0 = 全部通过
-  1 = 有警告（可运行但建议修复）
-  2 = 有错误（阻断启动）
-"""
 import os
 import sys
 import json
@@ -29,20 +6,17 @@ import socket
 import platform
 import shutil
 
-# 确保项目根目录在 sys.path
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _PROJECT_ROOT)
 
-# 产物相对路径与构建命令的唯一来源（Issue #6752），避免与启动侧各自漂移。
-from src.api.frontend_assets import BUILD_COMMAND, VUE_DIST_RELPATH  # noqa: E402
+from src.api.frontend_assets import BUILD_COMMAND, VUE_DIST_RELPATH
 
 
 class CheckResult:
-    """单项检查结果。"""
 
     def __init__(self, name, status, detail="", fix=""):
         self.name = name
-        self.status = status  # "ok" / "warn" / "error" / "skip"
+        self.status = status
         self.detail = detail
         self.fix = fix
 
@@ -57,7 +31,6 @@ class CheckResult:
 
 
 def _try_import(module_name):
-    """尝试导入模块，返回 (成功?, 错误信息)。"""
     try:
         __import__(module_name)
         return True, ""
@@ -68,7 +41,6 @@ def _try_import(module_name):
 
 
 def check_python_version():
-    """1. Python 版本检查（Issue #455：OSS 主线主服务要求 >= 3.10）"""
     ver = sys.version_info
     ver_str = f"{ver.major}.{ver.minor}.{ver.micro}"
 
@@ -82,7 +54,6 @@ def check_python_version():
 
 
 def check_core_deps():
-    """2. 核心依赖检查"""
     core_modules = [
         ("fastapi", "fastapi"),
         ("uvicorn", "uvicorn"),
@@ -107,7 +78,6 @@ def check_core_deps():
 
 
 def check_optional_deps():
-    """3. 可选依赖检查"""
     optional = [
         ("esdk-obs-python", "obs", "OBS 对象存储"),
         ("pymysql", "pymysql", "MySQL 数据库"),
@@ -128,7 +98,6 @@ def check_optional_deps():
 
 
 def check_agent_cli():
-    """4. Agent CLI 检查"""
     clis = ["opencode", "codearts", "atomcode"]
     found = []
     missing = []
@@ -149,18 +118,16 @@ def check_agent_cli():
 
 
 def check_port(host, port):
-    """检查端口是否被占用"""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(1)
             result = s.connect_ex((host, port))
-            return result == 0  # True = 占用
+            return result == 0
     except Exception:
         return False
 
 
 def check_ports():
-    """5. 端口占用检查"""
     ports_to_check = [
         (3000, "主 API"),
         (8080, "Webhook (生产模式)"),
@@ -180,13 +147,11 @@ def check_ports():
 
 
 def check_config_files():
-    """6. 配置文件检查"""
     config_dir = os.path.join(_PROJECT_ROOT, "configs")
     env_path = os.path.join(_PROJECT_ROOT, ".env")
 
     issues = []
 
-    # .env 文件
     if not os.path.exists(env_path):
         env_example = os.path.join(_PROJECT_ROOT, ".env.example")
         if os.path.exists(env_example):
@@ -194,14 +159,12 @@ def check_config_files():
         else:
             issues.append(".env 和 .env.example 均不存在")
     else:
-        # 检查 .env 是否可被 UTF-8 解码（Issue #452 核心）
         try:
             with open(env_path, "r", encoding="utf-8") as f:
                 f.read()
         except UnicodeDecodeError:
             issues.append(".env 文件包含非 UTF-8 字符（可能导致 GBK 环境崩溃）")
 
-    # 关键配置文件
     required_configs = ["global-bot-token.json"]
     for cfg in required_configs:
         cfg_path = os.path.join(config_dir, cfg)
@@ -212,7 +175,6 @@ def check_config_files():
             else:
                 issues.append(f"configs/{cfg} 不存在")
 
-    # db-backend.json
     db_backend = os.path.join(config_dir, "db-backend.json")
     if not os.path.exists(db_backend):
         db_example = os.path.join(config_dir, "db-backend.example.json")
@@ -229,8 +191,6 @@ def check_config_files():
 
 
 def check_database():
-    """7. 数据库连通性检查"""
-    # 读取 .env 中的数据库配置
     backend = "sqlite"
     env_path = os.path.join(_PROJECT_ROOT, ".env")
     if os.path.exists(env_path):
@@ -244,7 +204,6 @@ def check_database():
         except Exception:
             pass
 
-    # 读取 configs/db-backend.json
     db_cfg_path = os.path.join(_PROJECT_ROOT, "configs", "db-backend.json")
     if os.path.exists(db_cfg_path):
         try:
@@ -274,7 +233,6 @@ def check_database():
 
 
 def check_env_encoding():
-    """8. .env 编码安全检查（Issue #452 核心问题）"""
     env_path = os.path.join(_PROJECT_ROOT, ".env")
     if not os.path.exists(env_path):
         return CheckResult(".env 编码安全", "skip", ".env 不存在")
@@ -282,7 +240,6 @@ def check_env_encoding():
     try:
         with open(env_path, "r", encoding="utf-8") as f:
             content = f.read()
-        # 检查是否有 BOM
         if content.startswith("\ufeff"):
             return CheckResult(
                 ".env 编码安全", "warn",
@@ -299,7 +256,6 @@ def check_env_encoding():
 
 
 def check_data_dir():
-    """9. data 目录权限检查"""
     data_dir = os.path.join(_PROJECT_ROOT, "data")
     try:
         os.makedirs(data_dir, exist_ok=True)
@@ -319,9 +275,8 @@ def check_data_dir():
 
 
 def check_auto_detect_url():
-    """10. 公网 IP 探测开关检查"""
     env_path = os.path.join(_PROJECT_ROOT, ".env")
-    auto_detect = "true"  # 默认
+    auto_detect = "true"
 
     if os.path.exists(env_path):
         try:
@@ -334,7 +289,6 @@ def check_auto_detect_url():
         except Exception:
             pass
 
-    # 也检查环境变量
     auto_detect = os.environ.get("GRAPE_AUTO_DETECT_URL", auto_detect).lower()
 
     if auto_detect in ("0", "false", "no", "off"):
@@ -347,9 +301,6 @@ def check_auto_detect_url():
 
 
 FRONTEND_DIST_RELPATH = ("src", "api", *VUE_DIST_RELPATH)
-# 关键静态资源及其可接受的 Content-Type。CSS 固定为 text/css；JS 的标准类型随
-# Python mimetypes / 系统 mime 库在 application/javascript 与 text/javascript
-# 之间变化，两者都接收；text/html 才是不挂载时 SPA 兜底的真实故障（Issue #6752）。
 FRONTEND_CONTENT_TYPES = (
     ("assets/css/app.css", ("text/css",)),
     ("viewjs/login-view.js", ("application/javascript", "text/javascript")),
@@ -358,7 +309,6 @@ FRONTEND_BUILD_FIX = f"{BUILD_COMMAND}（Node.js >= 18），然后重启服务"
 
 
 def _probe_static_content_type(base_url, relpath, timeout=2.0):
-    """请求一次静态资源，返回 (服务是否可达, Content-Type)。"""
     import urllib.error
     import urllib.request
 
@@ -373,7 +323,6 @@ def _probe_static_content_type(base_url, relpath, timeout=2.0):
 
 
 def check_frontend_assets(project_root=None, base_url=None):
-    """11. 前端构建产物与关键静态资源 Content-Type 校验（Issue #6752）。"""
     root = project_root or _PROJECT_ROOT
     dist_dir = os.path.join(root, *FRONTEND_DIST_RELPATH)
 
@@ -421,7 +370,6 @@ def check_frontend_assets(project_root=None, base_url=None):
 
 
 def run_all_checks():
-    """运行全部检查，返回 (results, exit_code)。"""
     checks = [
         check_python_version(),
         check_core_deps(),
@@ -458,7 +406,6 @@ def main():
         print(c)
     print()
 
-    # 汇总
     ok_count = sum(1 for c in checks if c.status == "ok")
     warn_count = sum(1 for c in checks if c.status == "warn")
     error_count = sum(1 for c in checks if c.status == "error")

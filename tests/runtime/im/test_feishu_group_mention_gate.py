@@ -1,15 +1,3 @@
-"""Feishu group @-gate, late-event guard and connection observability.
-
-Background: the group "addressed to me" decision used to be inferred from
-"nothing left after stripping every @", which is true for plain small talk,
-for @someone-else and for @all alike. All of them were treated as addressed,
-so a group broadcast could trigger a reply (or an account-binding card).
-The decision is now derived from the *mentions* array against the bot's own
-open_id, group broadcasts older than the late-drop window are discarded, and
-each accepted inbound logs its Feishu-to-process lag.
-
-No production identifiers appear here: all ids are placeholders.
-"""
 import asyncio
 import json
 import time
@@ -57,7 +45,6 @@ def _mention_all():
 
 
 class _Bare(FeishuChannel):
-    """Channel instance without the real connect machinery (unit-level gate tests)."""
 
     def __init__(self, bot_open_id=BOT_OPEN_ID):
         self._bot_open_id = bot_open_id
@@ -65,7 +52,6 @@ class _Bare(FeishuChannel):
         self._bot_identity_resolved = bool(bot_open_id)
 
 
-# --- wire: mentions must survive parsing -----------------------------------
 
 def test_parse_keeps_mention_ids_and_create_time():
     parsed = _parse_event(_event("@_user_1 帮我看下", _mention_bot()))
@@ -80,7 +66,6 @@ def test_parse_marks_mention_all():
     assert parsed["mentions"][0]["is_all"] is True
 
 
-# --- inbound: group addressing relies on mentioned_bot ---------------------
 
 def test_group_broadcast_not_addressed():
     parsed = _parse_event(_event("@_all 今天看版本质量", _mention_all()))
@@ -107,7 +92,6 @@ def test_direct_message_always_addressed():
     assert parsed_to_inbound(parsed).addressed_to_bot is True
 
 
-# --- channel gate ----------------------------------------------------------
 
 def test_mention_all_is_not_a_mention_by_default():
     ch = _Bare()
@@ -126,7 +110,6 @@ def test_bot_mention_hits():
 
 
 def test_unresolved_identity_falls_back_to_legacy_behaviour():
-    """If bot/v3/info failed, don't swallow an entire group's messages."""
     ch = _Bare(bot_open_id="")
     assert ch._mention_hit(_parse_event(_event("plain text"))) is True
 
@@ -150,7 +133,6 @@ def test_late_command_and_late_direct_message_survive():
     assert ch._should_drop_late(fresh, False, 10_000) is False
 
 
-# --- channel end to end (real frame -> connect -> handler) ----------------
 
 def _frame(text, mentions=None, chat_type="group", create_time=None):
     frame = Frame()
@@ -201,7 +183,7 @@ def _drive(frames):
         ch = FeishuChannel(
             cfg, sender=object(),
             ws_connect=lambda url, **kw: _FakeWs(frames),
-            seen_check=lambda app_id, mid: True,   # don't touch the real dedup store
+            seen_check=lambda app_id, mid: True,
             seen_flush=lambda *a, **k: 0,
             seen_cleanup=lambda *a, **k: None,
             bot_info_fetcher=lambda a, s: asyncio.sleep(0, result=(BOT_OPEN_ID, "")),
@@ -210,7 +192,7 @@ def _drive(frames):
         ch._lease_checker = None
         try:
             await ch.connect(CancelContext())
-        except Exception:  # noqa: BLE001 - fake ws ends the loop with an error/close
+        except Exception:
             pass
         await asyncio.sleep(0.05)
 

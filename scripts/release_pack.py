@@ -1,32 +1,14 @@
 #!/usr/bin/env python3
-"""Grape 系统发布包打包脚本（单包全功能模式）。
-
-产物: grape-system-<YYYYMMDDHHMM>.tar
-  ├── INSTALL.md          (agent 可读安装指南)
-  ├── SHA256SUMS          (相对路径校验)
-  ├── backend/            (grape 后端 src + 静态资源 + configs example)
-  ├── database/           (MySQL DDL + 种子数据)
-  ├── skills/             (grape-skills 全量，从独立仓库读取；部署时解压到 .grape/skills/)
-  ├── templates/          (grape-template 项目模板，从独立仓库读取)
-  └── tools/              (worker 运行时 + install-worker.sh)
-
-注:
-  - admin 运营管理台已独立项目 (grape-dev/grape-admin)，单独打包为 grape-admin-<ts>.tar
-  - skills 已独立项目 (grape-dev/grape-skills)，打包时从独立仓库读取
-  - examples/templates 已独立项目 (grape-dev/grape-template)，打包时从独立仓库读取
-"""
 import hashlib, os, re, subprocess, sys, tarfile, io, shutil, datetime, gzip, json
 
 ROOT = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-# Issue #3756：必需契约文件清单的单一事实源（与 deploy_preflight.py 共用）。
-from src.domains.contracts.registry_files import (  # noqa: E402
+from src.domains.contracts.registry_files import (
     CONTRACTS_REQUIRED_FILES,
     REQUIRED_RELEASED_GLOB,
 )
-# 输出目录可用环境变量覆盖；默认放在仓库同级目录（不在脚本里写死部署机绝对路径）
 OUT_DIR = os.environ.get(
     "GRAPE_RELEASE_OUT_DIR",
     os.path.abspath(os.path.join(ROOT, os.pardir, "grape-release-out")),
@@ -34,18 +16,11 @@ OUT_DIR = os.environ.get(
 BUCKET = "obs-grape-release"
 PREFIX = "release"
 
-# 独立项目路径（可通过环境变量覆盖）
 SKILLS_REPO = os.environ.get("GRAPE_SKILLS_ROOT", "/opt/grape-skills")
 TEMPLATE_REPO = os.environ.get("GRAPE_TEMPLATE_ROOT", "/opt/grape-template")
 
-# ---- 工具函数 ----
 
 def _sql_escape_str(v):
-    """SQL 字符串字面量转义（导出种子 INSERT 用）：反斜杠与单引号。
-
-    库内 value 含单引号/反斜杠时，未转义的 f-string 拼接会破坏导出 SQL
-    语法（QA 审查 Required 发现）；所有 INSERT 值生成统一复用本函数。
-    """
     return str(v).replace("\\", "\\\\").replace("'", "\\'")
 
 def sha256_file(path):
@@ -65,16 +40,13 @@ def _tar_filter(ti):
         return None
     if ".venv" in ti.name:
         return None
-    # Vue 前端依赖目录：npm ci 产物，体积大且与平台无关——打包跳过（static-dist 构建产物保留，运行时要 /static-vue）
     if "/node_modules/" in ti.name or ti.name.endswith("/node_modules"):
         return None
-    # help/api/openapi.json 是生成物（服务启动时落盘，gitignore）——打包跳过
     if ti.name.endswith("help/api/openapi.json"):
         return None
     return ti
 
 def make_subtar_gz(src_dir_or_files, out_path, base_dir=""):
-    """将目录或文件列表打包成 .tar.gz"""
     with tarfile.open(out_path, "w:gz") as tar:
         if isinstance(src_dir_or_files, str):
             for item in os.listdir(src_dir_or_files):
@@ -85,18 +57,10 @@ def make_subtar_gz(src_dir_or_files, out_path, base_dir=""):
             for s, a in src_dir_or_files:
                 tar.add(s, arcname=a, filter=_tar_filter)
 
-# ---- 子包构建 ----
 
-# Issue #3756：/openapi.json 渲染依赖的契约登记表——缺任一即不得出包。
-# 清单唯一定义在 src/domains/contracts/registry_files.py（打包/预检共用）。
 
 
 def assert_contracts_ready(root=ROOT):
-    """打包期断言：契约登记表必须随后端产物落盘（Issue #3756）。
-
-    缺失时会打出「运行期 /openapi.json 恒 500」的半套产物，故与 static-dist
-    缺件同口径 fail-loud（[FATAL] + exit 1）。
-    """
     missing = [rel for rel in CONTRACTS_REQUIRED_FILES
                if not os.path.isfile(os.path.join(root, rel))]
     released_dir = os.path.join(root, "contracts", "released")
@@ -114,61 +78,32 @@ def assert_contracts_ready(root=ROOT):
 
 
 def _backend_file_items():
-    """后端包收集清单（不含 static-dist 构建校验，便于单测断言）。"""
     items = []
-    # packaging/ 目录：worker 安装包不是预先打好的静态文件——src/kernel/worker_package.py
-    # 在【部署根】读 packaging/legacy-entry-src/ 现拼 grape-worker.tar.gz。纯解包部署
-    # （没有 git 检出、只解本包）时若包内无此目录，worker 安装接口直接 500
-    # 「legacy 入口 shim 源缺失」，Windows/Linux worker 全部装不上，且只在
-    # data/cache/worker-package 被重建后暴露（升级首日必现、平时被旧缓存掩盖）。
-    # 存在性由 pack_backend 的 fail-loud 断言保证，这里只负责入包。
     packaging_dir = os.path.join(ROOT, "packaging")
     if os.path.isdir(packaging_dir):
         items.append((packaging_dir, "packaging"))
-    # requirements*.txt：Issue #699 Phase 0 起依赖已并入 pyproject.toml，文件通常不存在；
-    # 存在时顺手带上（老部署脚本仍有按 requirements 装依赖的路径）。
     for rf in ("requirements.txt", "requirements-worker.txt"):
         p = os.path.join(ROOT, rf)
         if os.path.isfile(p):
             items.append((p, rf))
-    # src/ 目录（含 api/frontend shell 前端）
     items.append((os.path.join(ROOT, "src"), "src"))
-    # scripts/ 目录 (install-worker.sh, sync_templates.sh, sync_skills.sh 等)
     scripts_dir = os.path.join(ROOT, "scripts")
     if os.path.isdir(scripts_dir):
         items.append((scripts_dir, "scripts"))
-    # help/ 帮助文档源目录（usage + api + reference + developer markdown）
-    # ⚠️ 必须打入：服务重启时 src/kernel/help_page_gen.py 依据 help/ 渲染
-    #    src/api/frontend/shell/help.html；缺失则升级后文档无法再生成（一直用渲染旧内容的
-    #    help.html，升级总缺新文档的根因，2026-10-12 修复）。
-    #    仅 help/api/openapi.json（启动时落盘的生成物、gitignore）被 _tar_filter 跳过；
-    #    shell/openapi.json 是入仓的部署即用副本，正常打入。
     help_dir = os.path.join(ROOT, "help")
     if os.path.isdir(help_dir):
         items.append((help_dir, "help"))
-    # Issue #3756：契约登记表整目录（/openapi.json 渲染依赖
-    # contracts/deprecated_endpoints.json，缺则读接口恒 500）。
     contracts_dir = os.path.join(ROOT, "contracts")
     if os.path.isdir(contracts_dir):
         items.append((contracts_dir, "contracts"))
-    # 仓库根文件 (pyproject.toml, README 等)
-    # ⚠️ start-worker.sh 不打入服务端包：install-worker.sh 会按实际安装目录动态生成，
-    #    打入反而可能把模板/脏文件覆盖到 worker 本地脚本（历史事故：硬编码本机绝对路径版）。
-    # Issue #699 Phase 0: requirements*.txt merged into pyproject.toml;
-    #   Dockerfile/docker-compose.yml/nginx moved to deploy/
     for rf in ["pyproject.toml", "Makefile",
                "README.md", "README.zh.md", ".gitignore"]:
         p = os.path.join(ROOT, rf)
         if os.path.isfile(p):
             items.append((p, rf))
-    # deploy/ (Dockerfile, docker-compose.yml, nginx-grape.conf, alerts.yml)
     deploy_dir = os.path.join(ROOT, "deploy")
     if os.path.isdir(deploy_dir):
         items.append((deploy_dir, "deploy"))
-    # configs (只保留 *.example.json + 种子 json)
-    # 2026-10-14 账号体系重构补充：security / oauth-providers / email 三个 example 模板——
-    # 账号系统（登录/OAuth/凭据加密/邮件验证）依赖 security.json + oauth-providers.json，
-    # 缺模板则新装环境无从配置（服务端读不到即全部走默认开发模式，生产不可用）。
     config_keep = [
         "agent-description.json", "agent-skill-mapping.json",
         "skill-description.json", "project-templates.json", "pipelines.json",
@@ -181,11 +116,9 @@ def _backend_file_items():
         p = os.path.join(ROOT, "configs", cf)
         if os.path.isfile(p):
             items.append((p, f"configs/{cf}"))
-    # pyproject.toml (顶层也放一份; Issue #699 Phase 0: replaces requirements*.txt)
     pt = os.path.join(ROOT, "pyproject.toml")
     if os.path.isfile(pt):
         items.append((pt, "pyproject.toml"))
-    # Dockerfile (Issue #699 Phase 0: moved to deploy/)
     df = os.path.join(ROOT, "deploy", "Dockerfile")
     if os.path.isfile(df):
         items.append((df, "Dockerfile"))
@@ -193,16 +126,8 @@ def _backend_file_items():
 
 
 def pack_backend(ts):
-    """后端: src/ (含 api/frontend shell 前端) + scripts/ + contracts/ + packaging/ + 仓库根文件
-    + configs example + requirements"""
     out = os.path.join(OUT_DIR, f"staging/backend/grape-backend-{ts}.tar.gz")
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    # packaging/ 目录：worker 安装包不是预先打好的静态文件——src/kernel/worker_package.py
-    # 在【部署根】读 packaging/legacy-entry-src/ 现拼 grape-worker.tar.gz。纯解包部署
-    # （没有 git 检出、只解本包）时若包内无此目录，worker 安装接口直接 500
-    # 「legacy 入口 shim 源缺失」，Windows/Linux worker 全部装不上，且只在
-    # data/cache/worker-package 被重建后暴露（升级首日必现、平时被旧缓存掩盖）。
-    # 故这里 fail-loud，并整目录打进去（含 legacy-entry-src 全部 shim）。
     packaging_dir = os.path.join(ROOT, "packaging")
     _legacy_required = [
         "legacy-entry-src/runtime/__init__.py",
@@ -219,17 +144,11 @@ def pack_backend(ts):
         for f in _missing:
             print(f"        packaging/{f}")
         sys.exit(1)
-    # R-2：Vue 前端产物（src/api/frontend/static-dist/）是本目录的一部分，但它由
-    # `npm run build` 生成且被 .gitignore 忽略——干净 checkout/构建机必须先构建。
-    # 缺它出包不会报错，只会让 shell/index.html 引用的 /static-vue/** 全部 404
-    # （页面退回空壳），属静默缺件，故这里 fail-loud。
     dist_index = os.path.join(ROOT, "src", "api", "frontend", "static-dist", "index.html")
     if not os.path.isfile(dist_index):
         print("[FATAL] 缺少 Vue 前端构建产物: src/api/frontend/static-dist/index.html")
         print("        打包前请先构建：cd src/api/frontend/app && npm ci && npm run build")
         sys.exit(1)
-    # N-3：不止断言 index.html —— shell/index.html 引用的每个 /static-vue/** 都必须
-    # 在 static-dist 里存在，否则陈旧构建（缺新 chunk）会静默打出「半套 UI」的包。
     dist_root = os.path.join(ROOT, "src", "api", "frontend", "static-dist")
     shell_index = os.path.join(ROOT, "src", "api", "frontend", "shell", "index.html")
     if os.path.isfile(shell_index):
@@ -243,18 +162,11 @@ def pack_backend(ts):
                 print(f"        {r}")
             print("        请重新构建：cd src/api/frontend/app && npm ci && npm run build")
             sys.exit(1)
-    # Issue #4338：legacy shell js 的转译产物（/static/js 的挂载源）。缺它不会白屏，
-    # 但会把带 ?. / ??= 的源码原样下发——正是本单要消除的整页 SyntaxError，故与
-    # static-dist 缺件同口径 fail-loud。
     shell_dist_api = os.path.join(ROOT, "src", "api", "frontend", "shell-dist", "js", "api.js")
     if not os.path.isfile(shell_dist_api):
         print("[FATAL] 缺少 legacy shell js 转译产物: src/api/frontend/shell-dist/js/api.js")
         print("        打包前请先构建：cd src/api/frontend/app && npm ci && npm run build")
         sys.exit(1)
-    # Issue #7036：出包前跑前端发布门禁——键与产物摘要绑定 / 产物 build_commit 不旧于
-    # 源码 / 无 .bak-* 残留。半旧产物混包会让同号键下发两份不同 bundle，任一断言未过
-    # 即中止出包（旧 bundle 输入非 0 退出的验收见
-    # tests/api/test_verify_frontend_release.py）。
     gate = subprocess.run(
         [sys.executable, os.path.join(ROOT, "scripts", "verify_frontend_release.py")],
         cwd=ROOT, capture_output=True, text=True,
@@ -265,16 +177,10 @@ def pack_backend(ts):
         if gate.stderr.strip():
             print(gate.stderr.strip())
         sys.exit(1)
-    # Issue #3756：登记表缺件即 FATAL（与 static-dist 缺产物同口径）。
     assert_contracts_ready(ROOT)
     make_subtar_gz(_backend_file_items(), out)
     return out
 
-# 种子表 — 导出 DDL + 数据
-# 2026-10-14 账号体系/场景/模板补充：scene_category + skill_category（场景/技能市场分类，
-# 缺失则市场页空）、agent_type_runtime_pool（引擎池映射）、featured_templates（精选模板）、
-# meta 仅 execution_mode/pipeline_mode 两个系统键（运行模式，其余为环境私有数据不入包）。
-# 只对 mgmt 域生效：runtime/insight 域只导 DDL，避免把某个环境的运行数据带进发布包。
 SEED_TABLES = [
     "admin_users", "admin_roles", "admin_permission_menus", "admin_role_menu_rel",
     "agent_type", "skill", "event_route_config", "global_im_bot_config",
@@ -284,7 +190,6 @@ SEED_TABLES = [
 ]
 
 def _parse_dsn(dsn):
-    """解析 mysql+pymysql://user:pass@host:port/db（也认 mysql://）为连接参数。"""
     from urllib.parse import unquote
     m = re.match(r"^mysql(?:\+pymysql)?://([^:/@]+)(?::([^@]*))?@([^:/]+)(?::(\d+))?/([^?/]+)", dsn or "")
     if not m:
@@ -298,19 +203,12 @@ def _parse_dsn(dsn):
         "database": database,
     }
 
-# 连接超时：复用项目既有约定 src/kernel/mysql_compat.py 的 connect_timeout=10（该文件 4 处一致），
-# 只用于打包时把「域实例不可达」快速暴露；dev build-007 实测三域连接 7.8~10ms（同 VPC，3 次采样），
-# 10s 约为实测 p100 的 1000 倍，纯粹是失败上限而非正常路径预算。可用环境变量覆盖。
 DB_CONNECT_TIMEOUT = int(os.environ.get("GRAPE_PACK_DB_CONNECT_TIMEOUT", "10"))
 
-# 前端发布门禁子进程上限：门禁自身只做本地文件/摘要比对（grading 4 项），实测 <2s；
-# 300s 不是预算而是「别无限挂着」的安全上限，可用环境变量覆盖。真正的耗时测量
-# （CI 与发版机 p50/p99）登记在 Issue #7037 的待决策 3，测量到位后再改这个值。
 RELEASE_GATE_SUBPROCESS_TIMEOUT = int(
     os.environ.get("GRAPE_PACK_RELEASE_GATE_TIMEOUT", "300"))
 
 def _ownership_map():
-    """读 configs/table_ownership.json（唯一权威）：表名 -> 归属域。"""
     p = os.path.join(ROOT, "configs", "table_ownership.json")
     if not os.path.isfile(p):
         return {}
@@ -321,20 +219,13 @@ def _ownership_map():
         return {}
 
 def _seed_tables_for(dom, ownership):
-    """种子表按 owner 域分发（A11 口径）；归属缺失的表按 mgmt。"""
     return [t for t in SEED_TABLES if ownership.get(t, "mgmt") == dom]
 
 def _mask_host(h):
-    """日志/文件头里不打完整内网地址（合规审查 §1.1-1-5）。"""
     parts = str(h).split(".")
     return parts[0] + ".x.x.x" if len(parts) == 4 else "***"
 
 def _three_db_cfgs():
-    """三库模式：从运行期同一套 DSN 环境变量取（/etc/grape/grape-3db.env 的 GRAPE_DSN_*）。
-
-    三库是 2.3.x 的部署事实（mgmt/runtime/insight 可分三台实例），发布包必须能分别导出；
-    未设置时返回空 dict，走老的 configs/db-backend.json 单库路径。
-    """
     cfgs = {}
     for dom in ("mgmt", "runtime", "insight"):
         dsn = os.environ.get(f"GRAPE_DSN_{dom.upper()}", "").strip()
@@ -346,7 +237,6 @@ def _three_db_cfgs():
     return cfgs
 
 def _export_domain(cfg, out, ts, seed_tables, meta_seed=False, views_out=None):
-    """导出单个域库：全表 DDL + 指定种子表数据（其余只导结构）。"""
     os.makedirs(os.path.dirname(out), exist_ok=True)
     host, port = cfg.get("host", "127.0.0.1"), int(cfg.get("port", 3306))
     user, password = cfg.get("user", "root"), cfg.get("password", "")
@@ -364,11 +254,6 @@ def _export_domain(cfg, out, ts, seed_tables, meta_seed=False, views_out=None):
 
     if seed_tables is None:
         seed_tables = []
-    # 机密表 — 只导 DDL, 不导数据
-    # 2026-10-14 账号体系重构补充：grape_accounts / external_identities（D32 账号核心表）、
-    # api_tokens / session_api_tokens / grape_t_task_proxy_tokens（会话与 API 凭据）、
-    # verification_codes / login_failures / exchange_codes（注册验证与登录安全）、
-    # grape_t_user_llm_credentials（用户模型凭据）。全部含用户数据/密钥，只导结构。
     schema_only_tables = [
         "user_accounts", "user_credentials", "runtime_credentials", "managed_repos",
         "oauth_states", "repo_platform_tokens", "user_vms", "user_vm_repos",
@@ -378,7 +263,6 @@ def _export_domain(cfg, out, ts, seed_tables, meta_seed=False, views_out=None):
         "verification_codes", "login_failures", "exchange_codes",
         "grape_t_user_llm_credentials", "user_repos",
     ]
-    # 运行时大表 — 只导 DDL
     runtime_tables = [
         "events", "event_thread", "event_skipped", "agent_tasks", "agent_runtimes",
         "task_messages", "issue_state", "devops_agent_runtime_binding",
@@ -393,13 +277,9 @@ def _export_domain(cfg, out, ts, seed_tables, meta_seed=False, views_out=None):
         "admin_agent_alert", "admin_ai_chat_message", "admin_ai_chat_session",
         "admin_ai_history", "admin_ai_template", "admin_audit_log",
     ]
-    # engine_capabilities 也只导 DDL
     schema_only_tables.append("engine_capabilities")
     schema_only_tables.append("agent_type_runtime_pool")
 
-    # 2026-10-14：meta 表系统键种子（execution_mode/pipeline_mode）——运行模式决定
-    # plugin/legacy 广播行为，新装环境缺这两个键会回落默认值（与发布验证环境不一致）。
-    # meta 其余键为环境私有（会话指针等），不随包分发。
 
     lines = []
     lines.append(f"-- Grape Database Export {ts} (domain: {domain}, schema: {database})")
@@ -408,15 +288,11 @@ def _export_domain(cfg, out, ts, seed_tables, meta_seed=False, views_out=None):
     lines.append("SET NAMES utf8mb4;")
     lines.append("")
 
-    # 只枚举【基表】：SHOW TABLES 会把跨域视图一起列出来（mysql 8 实测），对视图发
-    # DROP TABLE 会 1347「is not BASE TABLE」，在 CREATE VIEW 前写 DROP TABLE 还会让
-    # 空库导入撞 1146（视图引用的他域基表尚未导入）。视图另存一份 *-views.sql.gz。
     cur.execute("SHOW FULL TABLES WHERE Table_type='BASE TABLE'")
     db_tables = [r[0] for r in cur.fetchall()]
     cur.execute("SHOW FULL TABLES WHERE Table_type='VIEW'")
     db_views = [r[0] for r in cur.fetchall()]
     _known = list(seed_tables) + schema_only_tables + runtime_tables
-    # 去重（agent_type_runtime_pool 同时出现在种子表与 schema_only 清单里）
     seen = set()
     all_tables = []
     for t in [t for t in _known if t in db_tables] + db_tables:
@@ -425,7 +301,6 @@ def _export_domain(cfg, out, ts, seed_tables, meta_seed=False, views_out=None):
             all_tables.append(t)
 
     for t in all_tables:
-        # DDL
         cur.execute(f"SHOW CREATE TABLE `{t}`")
         row = cur.fetchone()
         if row and row[1]:
@@ -433,7 +308,6 @@ def _export_domain(cfg, out, ts, seed_tables, meta_seed=False, views_out=None):
             lines.append(f"DROP TABLE IF EXISTS `{t}`;")
             lines.append(row[1] + ";")
             lines.append("")
-        # 数据（仅种子表）
         if t in seed_tables:
             cur.execute(f"SELECT * FROM `{t}`")
             rows = cur.fetchall()
@@ -455,9 +329,6 @@ def _export_domain(cfg, out, ts, seed_tables, meta_seed=False, views_out=None):
                     lines.append(f"INSERT INTO `{t}` ({col_str}) VALUES ({', '.join(vals)});")
                 lines.append("")
 
-    # 2026-10-14：meta 系统键种子（execution_mode / pipeline_mode）——从当前库读取，
-    # 缺失时用代码默认（plugin + auto）。保证新装环境与发布验证环境的运行模式一致。
-    # 仅 mgmt 域写入：runtime/insight 的 meta（若存在）不是运行模式的真源。
     if meta_seed:
         try:
             _mode_defaults = {"execution_mode": "auto", "pipeline_mode": "plugin"}
@@ -469,13 +340,10 @@ def _export_domain(cfg, out, ts, seed_tables, meta_seed=False, views_out=None):
                 lines.append(f"INSERT INTO `meta` (`key`, `value`) VALUES ('{_mk}', '{_mv_escaped}');")
             lines.append("")
         except Exception as _me:
-            # meta 表缺失等场景：跳过（db_setup 启动时会建表，运行模式回落代码默认）
             pass
 
     lines.append("SET FOREIGN_KEY_CHECKS=1;")
 
-    # 视图单独导出（不混在基表 SQL 里）：跨域视图引用他域基表，三份基表库都导完之后才能建，
-    # 所以单列 *-views.sql.gz；用 DROP VIEW（不是 DROP TABLE），且绝不对视图生成 INSERT。
     v_sql = None
     if views_out and db_views:
         vlines = [f"-- Grape View Export {ts} (domain: {domain}, schema: {database})",
@@ -486,8 +354,6 @@ def _export_domain(cfg, out, ts, seed_tables, meta_seed=False, views_out=None):
             cur.execute(f"SHOW CREATE VIEW `{v}`")
             row = cur.fetchone()
             if row and row[1]:
-                # 去掉 DEFINER=`user`@`host`：口令无关，但会把打包机的内部账号/IP 带进发布包，
-                # 且换环境后该账号多半不存在（导入时 DEFINER 需要 SUPER/SET_USER_ID 权限）。
                 stmt = re.sub(r"DEFINER=`[^`]*`@`[^`]*`", "", row[1]).lstrip()
                 vlines.append(f"DROP VIEW IF EXISTS `{v}`;")
                 vlines.append(stmt + ";")
@@ -505,13 +371,6 @@ def _export_domain(cfg, out, ts, seed_tables, meta_seed=False, views_out=None):
     return out, (views_out if v_sql is not None else None)
 
 def pack_database(ts):
-    """数据库子包：单库（老布局）或三库（2.3.x，mgmt/runtime/insight 各一份）。
-
-    三库模式下沿用运行期的 DSN 环境变量（source /etc/grape/grape-3db.env 即可），
-    文件名带域名后缀：grape-db-<ts>-{mgmt,runtime,insight}.sql.gz；同时复制一份
-    grape-db-<ts>.sql.gz（= mgmt），让老 INSTALL/解包习惯与新三库部署都能用。
-    种子数据只进 mgmt，runtime/insight 只导 DDL。
-    """
     os.makedirs(os.path.join(OUT_DIR, "staging/database"), exist_ok=True)
     three = _three_db_cfgs()
     if three:
@@ -560,14 +419,10 @@ def pack_database(ts):
     _, vfile = _export_domain(cfg, out, ts, SEED_TABLES, meta_seed=True, views_out=views_out)
     return [out] + ([vfile] if vfile else [])
 
-# Issue #5486：随本仓库提交、由 sync_skills.sh 保留而不由 grape-skills 下发的技能目录。
-# release_pack 此前只打包 grape-skills 的 skills/，org 三包（组织场景引用）未进入发布产物，
-# 部署实例技能目录停在旧快照 → 组织场景建单被预检拦截。必须随 skills 子包一起下发。
 LOCAL_SKILL_DIRS = ("org",)
 
 
 def _local_skill_items():
-    """仓库内保留的技能目录（如 .grape/skills/org）→ skills 子包内路径。"""
     items = []
     skills_root = os.path.join(ROOT, ".grape", "skills")
     for group in LOCAL_SKILL_DIRS:
@@ -583,10 +438,8 @@ def _local_skill_items():
 
 
 def _skill_pack_items():
-    """skills 子包收集清单：grape-skills 全量 + 仓库本地保留技能（org）。"""
     skills_dir = os.path.join(SKILLS_REPO, "skills")
     scenes_dir = os.path.join(SKILLS_REPO, "scenes")
-    # Issue #699 Phase 0: skills → .grape/skills/, scenes → configs/scenes/
     items = []
     if os.path.isdir(skills_dir):
         for item in os.listdir(skills_dir):
@@ -607,7 +460,6 @@ def _skill_pack_items():
 
 
 def pack_skills(ts):
-    """skills: 从独立仓库 grape-dev/grape-skills 读取全量（skills + scenes）+ 本地保留技能。"""
     out = os.path.join(OUT_DIR, f"staging/skills/grape-skills-{ts}.tar.gz")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     items = _skill_pack_items()
@@ -618,7 +470,6 @@ def pack_skills(ts):
     return out
 
 def pack_templates(ts):
-    """templates: 从独立仓库 grape-dev/grape-template 读取项目模板"""
     out = os.path.join(OUT_DIR, f"staging/templates/grape-templates-{ts}.tar.gz")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     if not os.path.isdir(TEMPLATE_REPO):
@@ -628,31 +479,22 @@ def pack_templates(ts):
     return out
 
 def pack_tools(ts):
-    """worker 运行时: src/domains/runtime/engine + src/domains/runtime/agents + install-worker.sh + pyproject.toml"""
     out = os.path.join(OUT_DIR, f"staging/tools/grape-toolkit-{ts}.tar.gz")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     items = []
-    # worker 运行闭包：S112 根治——由 tools_manifest_files() 从
-    # src.kernel.worker_package.MANIFEST 派生（字面量块与 MANIFEST 漂移会漏目录，
-    # 曾导致 release 包缺 src/domains/runtime/vcs/，worker 启动即 ModuleNotFoundError）
     for f in tools_manifest_files():
         p = os.path.join(ROOT, f)
         if os.path.isfile(p):
             items.append((p, f))
         elif os.path.isdir(p):
-            items.append((p, f))  # 目录项整目录打包（只 isfile 会静默跳过）
-    # 整目录
-    # Issue #2010: 原顶层模块的 canonical 实现都在 src/kernel/，旧路径（src.config 等）
-    # 由 src/__init__.py 的别名一跳解析到这里；与 worker MANIFEST 目录粒度一致。
+            items.append((p, f))
     for d in ["src/kernel", "src/domains/runtime/agents", "src/domains/runtime/engine"]:
         p = os.path.join(ROOT, d)
         if os.path.isdir(p):
             items.append((p, d))
-    # pyproject.toml (Issue #699 Phase 0: replaces requirements-worker.txt)
     pt = os.path.join(ROOT, "pyproject.toml")
     if os.path.isfile(pt):
         items.append((pt, "pyproject.toml"))
-    # install-worker.sh
     iw = os.path.join(ROOT, "scripts/install-worker.sh")
     if os.path.isfile(iw):
         items.append((iw, "install-worker.sh"))
@@ -660,7 +502,6 @@ def pack_tools(ts):
     return out
 
 def gen_install_md(ts, sub_pkgs):
-    """生成 agent 可读 INSTALL.md"""
     git_ver = ""
     try:
         r = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"],
@@ -890,7 +731,6 @@ bash install-worker.sh --token <rta_...> --server https://<grape主控域名>
 """
     return md
 
-# ---- 主流程 ----
 
 def main():
     ts = datetime.datetime.now().strftime("%Y%m%d%H%M")
@@ -906,7 +746,6 @@ def main():
     print(f"[pack] 前缀: {prefix}")
     os.makedirs(os.path.join(OUT_DIR, "staging"), exist_ok=True)
 
-    # 1. 构建子包
     print("[pack] 1/5 构建后端子包...")
     backend_pkg = pack_backend(ts)
     print(f"  -> {backend_pkg} ({os.path.getsize(backend_pkg) // 1024}KB)")
@@ -930,7 +769,6 @@ def main():
     tools_pkg = pack_tools(ts)
     print(f"  -> {tools_pkg} ({os.path.getsize(tools_pkg) // 1024}KB)")
 
-    # 2. 收集子包（admin/skills/templates 已独立项目）
     sub_pkgs = {
         "backend": backend_pkg,
         "database": db_pkg,
@@ -939,14 +777,12 @@ def main():
         "tools": tools_pkg,
     }
 
-    # 3. 生成 INSTALL.md
     install_md = gen_install_md(ts, sub_pkgs)
     install_md_path = os.path.join(OUT_DIR, "staging", "INSTALL.md")
     with open(install_md_path, "w") as f:
         f.write(install_md)
     print(f"[pack] INSTALL.md -> {install_md_path}")
 
-    # 4. 生成 SHA256SUMS + 打外层 tar
     pkg_name = f"grape-system-{ts}.tar"
     pkg_path = os.path.join(OUT_DIR, pkg_name)
     pkg_dir = f"grape-system-{ts}"
@@ -954,10 +790,8 @@ def main():
     print(f"[pack] 打包 {pkg_name}...")
     sha_lines = []
     with tarfile.open(pkg_path, "w") as tar:
-        # INSTALL.md
         tar.add(install_md_path, arcname=f"{pkg_dir}/INSTALL.md")
         sha_lines.append(f"{sha256_file(install_md_path)}  {pkg_dir}/INSTALL.md")
-        # 子包
         for subdir, pkg_file in sub_pkgs.items():
             pkg_files = pkg_file if isinstance(pkg_file, (list, tuple)) else [pkg_file]
             for _pf in pkg_files:
@@ -967,7 +801,6 @@ def main():
                 tar.add(_pf, arcname=arcname)
                 rel = f"{pkg_dir}/{subdir}/{os.path.basename(_pf)}"
                 sha_lines.append(f"{sha256_file(_pf)}  {rel}")
-        # SHA256SUMS
         sha_content = "\n".join(sorted(sha_lines)) + "\n"
         sha_path = os.path.join(OUT_DIR, "staging", "SHA256SUMS")
         with open(sha_path, "w") as f:
@@ -977,13 +810,11 @@ def main():
     pkg_size = os.path.getsize(pkg_path) // 1024 // 1024
     print(f"[pack] 产物: {pkg_path} ({pkg_size}MB)")
 
-    # 5. 自检
     print("[pack] 自检...")
     with tarfile.open(pkg_path) as tar:
         names = tar.getnames()
     _db_files = [p for p in (db_pkg if isinstance(db_pkg, (list, tuple)) else [db_pkg]) if p]
     _db_in_tar = [n for n in names if "/database/grape-db-" in n]
-    # 基表 dump 里混进 CREATE VIEW = 视图被当基表导出（会对视图写 DROP TABLE → 导入 1347/1146）
     _views_leak = []
     for _f in _db_files:
         if _f.endswith("-views.sql.gz"):
@@ -1013,14 +844,11 @@ def main():
         sys.exit(1)
     print("[pack] 自检通过 ✓")
 
-    # 6. 上传
     if skip_upload:
         print("[pack] --skip-upload, 跳过上传")
         return
 
     print(f"[pack] 上传到 obs://obs-grape-release/{prefix}/{pkg_name}...")
-    # 凭据不在代码里（2026-10-21 起）：读环境变量或非入库配置，见 scripts/obs_credentials.py
-    # 与守卫 scripts/check-secrets.py（禁止把 AK/SK 明文写回本文件）。
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
         from obs_credentials import release_obs_credentials
@@ -1043,11 +871,6 @@ def main():
         sys.exit(1)
 
 def tools_manifest_files():
-    """worker 运行闭包清单：从 src.kernel.worker_package.MANIFEST 派生（S112）。
-
-    脚本方式运行时 sys.path[0]=scripts/，直接 import 会 ModuleNotFoundError，
-    因此先把仓库根放进 sys.path（发布链路没有统一 PYTHONPATH 约定）。
-    """
     _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _ROOT not in sys.path:
         sys.path.insert(0, _ROOT)

@@ -1,12 +1,3 @@
-"""页签图标契约：/favicon.ico 必须返回真图标字节，不能落到 SPA 兜底。
-
-回归背景：浏览器的「申请内测」页（Vue SPA，挂在 /static-vue/）没有声明 icon，
-于是请求 /favicon.ico；而 SPA 兜底 `GET /{path:path}` 把它当页面路由返回
-200 + index.html，浏览器拿到非图片内容只能显示默认空白图标。
-
-图标素材统一用官网那张矢量 logo（shell/img/grape-logo.jpg）栅格化出的
-favicon-32/48.png 与多尺寸 favicon.ico，不再用像素风 logo-64.png。
-"""
 
 import os
 
@@ -42,7 +33,6 @@ def test_favicon_returns_icon_bytes_not_html():
 
 
 def test_shell_and_spa_declare_the_same_favicon():
-    """五个 shell 页面与 Vue SPA 都必须声明同一批图标，避免页签图标不一致。"""
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     pages = [
         os.path.join(root, "src/api/frontend/shell", f)

@@ -1,11 +1,3 @@
-"""Issue #1084 插件市场 B1：上传切片测试（seam：POST /api/plugins/upload 公开接口）。
-
-覆盖：
-- 合法插件 zip 上传成功：DB 落行（name/version/scope/owner）+ 对象存储落包 + 读路径键一致
-- 非法 manifest（缺 manifest.json / 缺必填字段）→ 400 + 明确错误码，不入库
-- L0 校验适配层：A1 未合入时降级提示（degraded 标记），A1 模块可用时委托
-- scope 校验（user/repo）、repo scope 需指定 repo
-"""
 import io
 from src.kernel.id_gen import uuid7_str
 import os
@@ -18,11 +10,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
 
-from src.api.main import app  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.main import app
+from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
 
@@ -52,7 +44,6 @@ def teardown_module():
 
 @pytest.fixture(autouse=True)
 def _fake_storage(monkeypatch):
-    """内存 OBS 模拟：monkeypatch get_storage 返回 FakeStorage（复用 test_skills_obs 模式）。"""
     import src.domains.runtime.storage as storage_mod
     fake = storage_mod._plugin_test_fake = _make_fake_storage(storage_mod)
     monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: fake)
@@ -61,7 +52,6 @@ def _fake_storage(monkeypatch):
 
 
 def _make_fake_storage(storage_mod):
-    """构建 FakeStorage（内联定义，避免依赖既有测试模块的导入副作用）。"""
     from src.domains.runtime.storage import StorageBackend
 
     class FakeStorage(StorageBackend):
@@ -123,11 +113,6 @@ def _make_fake_storage(storage_mod):
 def _make_plugin_zip(name: str = "hello-plugin", version: str = "1.0.0",
                      manifest: dict | None = None, extra_files: dict | None = None,
                      with_manifest: bool = True) -> bytes:
-    """构造插件 zip：根目录 {name}/manifest.json + 可选附加文件。
-
-    Issue #1502 项2：L0 完整校验生效后，合法 manifest 需满足 B1 schema
-    （schema_version/category 必填，见 src/plugin_market/manifest.py）。
-    """
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         if manifest is None:
@@ -157,7 +142,6 @@ class TestPluginUpload:
         assert r.status_code == 200, r.text
         body = r.json()
         assert "hello-plugin" in body.get("message", "")
-        # DB 落行（version 字段就位）
         with db_lock:
             c = db.cursor()
             row = c.execute(
@@ -167,7 +151,6 @@ class TestPluginUpload:
         assert row is not None
         assert row[1] == "1.2.0"
         assert row[5] == "active"
-        # 对象存储落包 + DB object_key 与存储键一致（三态读路径基础）
         import src.domains.runtime.storage as storage_mod
         fake = storage_mod._plugin_test_fake
         assert row[4] in fake.objects
@@ -180,7 +163,6 @@ class TestPluginUpload:
         assert r.status_code == 400
         detail = r.json().get("detail", {})
         assert detail.get("code") == 400
-        # 非法插件不入库
         with db_lock:
             c = db.cursor()
             n = c.execute("SELECT COUNT(*) FROM grape_t_plugin WHERE name='no-manifest'").fetchone()[0]
@@ -197,7 +179,6 @@ class TestPluginUpload:
         assert any("version" in e for e in (detail.get("errors") or []))
 
     def test_upload_invalid_manifest_field_errors_via_a1(self):
-        """Issue #1502 项2：非法 manifest → 400 字段级错误，且 validator=a1（L0 生效）。"""
         zip_bytes = _make_plugin_zip("l0-invalid", manifest={
             "schema_version": "1.0", "name": "l0-invalid", "version": "1.0.0"})
         r = client.post("/api/plugins/upload", files={"file": ("l0-invalid.zip", zip_bytes,
@@ -214,7 +195,6 @@ class TestPluginUpload:
         assert n == 0
 
     def test_upload_valid_plugin_no_l0_degraded_hint(self):
-        """Issue #1502 项2：合法包 → l0_validator 非 builtin、无 l0_degraded_hint。"""
         zip_bytes = _make_plugin_zip("l0-valid")
         r = client.post("/api/plugins/upload", files={"file": ("l0-valid.zip", zip_bytes,
                                                                "application/zip")},
@@ -247,11 +227,6 @@ class TestPluginUpload:
 
 
 class TestPluginUploadRootDetection:
-    """Issue #1502 项3：插件根判定改为「manifest.json 所在目录」。
-
-    兼容两种布局：根平铺（manifest.json 在 zip 根，含 scripts/ 等子目录）与
-    <插件名>/ 单子目录前缀（回归不破坏）。
-    """
 
     def _upload(self, name, zip_bytes):
         return client.post("/api/plugins/upload",
@@ -259,7 +234,6 @@ class TestPluginUploadRootDetection:
                            data={"scope": "user"}, headers=_headers)
 
     def test_flat_layout_with_subdirs_uploads_ok(self):
-        """根平铺包：manifest.json 在 zip 根 + scripts/ 子目录 → 不再误判缺 manifest。"""
         manifest = {
             "schema_version": "1.0",
             "name": "flat-plugin",
@@ -278,7 +252,6 @@ class TestPluginUploadRootDetection:
         assert "flat-plugin" in r.json().get("message", "")
 
     def test_single_subdir_prefix_layout_still_ok(self):
-        """回归：`<插件名>/` 前缀单子目录包继续可用。"""
         zip_bytes = _make_plugin_zip("prefixed-plugin", "2.0.0")
         r = self._upload("prefixed-plugin", zip_bytes)
         assert r.status_code == 200, r.text
@@ -289,7 +262,6 @@ class TestPluginUploadRootDetection:
         assert row is not None and row[0] == "2.0.0"
 
     def test_no_manifest_anywhere_rejected(self):
-        """两种布局均无 manifest.json → 仍然 400 PLUGIN_MANIFEST_MISSING。"""
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("README.md", "# no manifest")
@@ -302,7 +274,6 @@ class TestPluginUploadRootDetection:
 
 class TestPluginL0Adapter:
     def test_l0_adapter_default_uses_a1_not_degraded(self, monkeypatch):
-        """Issue #1502 项2：默认（未设 env）即接入 A1 组合入口，不再恒 builtin 降级。"""
         from src.domains.mgmt.plugin_market import l0_adapter as plugin_l0
         monkeypatch.delenv("PLUGIN_L0_VALIDATOR_MODULE", raising=False)
         monkeypatch.setattr(plugin_l0, "_cache_a1", None)
@@ -314,7 +285,6 @@ class TestPluginL0Adapter:
         assert result["degraded"] is False
 
     def test_l0_adapter_degrades_when_module_missing(self, monkeypatch):
-        """降级语义保留：env 指向不存在的模块才走内置最小校验并显式标记 degraded。"""
         from src.domains.mgmt.plugin_market import l0_adapter as plugin_l0
         monkeypatch.setenv("PLUGIN_L0_VALIDATOR_MODULE", "src.definitely_not_a_module_xyz")
         monkeypatch.setattr(plugin_l0, "_cache_a1", None)
@@ -330,7 +300,6 @@ class TestPluginL0Adapter:
         assert result["errors"]
 
     def test_l0_adapter_delegates_to_a1_module(self, monkeypatch):
-        """A1 合入后（模块可导入且暴露 validate_plugin_manifest）自动委托。"""
         import types
         from src.domains.mgmt.plugin_market import l0_adapter as plugin_l0
         fake_mod = types.ModuleType("fake_a1_l0")

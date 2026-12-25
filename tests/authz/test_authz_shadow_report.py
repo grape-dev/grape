@@ -1,4 +1,3 @@
-"""影子差异报表解析 · 只读聚合。"""
 
 import json
 import subprocess

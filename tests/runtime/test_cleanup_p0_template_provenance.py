@@ -1,6 +1,3 @@
-"""P1 2026-12-19：模板为空写入根因（observe 收养 / probe 回填）。
-
-并入 cleanup_p0_worker_jobs：maintenance job（cleanup/health）过期回收、无 Worker 不投递。"""
 import contextlib
 import sqlite3
 
@@ -12,7 +9,6 @@ from src.domains.runtime.routes import runtime as rt
 from src.domains.mgmt.admin import global_workers_routes as gw
 import src.kernel.session_manager as sm
 
-# 合并导入（来自并入的同族测试文件）
 from datetime import datetime, timedelta, timezone
 
 import src.domains.mgmt.public as mgmt_public
@@ -40,23 +36,14 @@ def _wire(monkeypatch, conn):
         def commit(self):
             conn.commit()
 
-    # 端点内直接引用 runtime 模块级 db/db_lock；函数内 import 的路径引用 session_manager。
     monkeypatch.setattr(rt, "db", _FakeDb())
     monkeypatch.setattr(rt, "db_lock", contextlib.nullcontext())
     monkeypatch.setattr(sm, "db", _FakeDb())
     monkeypatch.setattr(sm, "db_lock", contextlib.nullcontext())
-    # [P0-1 2026-12-19 fail-closed] 任务归属改为回源 runtime 属主库（db_registry），
-    # 本文件的内存库只有沙箱台账、没有 agent_tasks → _get_task_row 会 503。这里打
-    # 最小归属桩：任务存在且归当前凭据可见（与 test_issue_4447 同口径）。
     monkeypatch.setattr(rt, "_get_task_row", lambda tid: ("1", ""))
 
 
 def _patch_probe_job(monkeypatch, provider_id="p1", template_ref=""):
-    """[D/P2-5 fail-closed] probe 写路径每次回源 mgmt 契约取 job 身份与 claim 归属。
-
-    单库测试拓扑没有 mgmt DSN，直接读 grape_t_sandbox_worker_jobs 会 404；用契约桩
-    模拟「running 且已被本凭据认领的 job」，保留被测的落库/守卫语义。
-    """
     import src.domains.contracts.sandbox_control as sc
     monkeypatch.setattr(sc, "sandbox_probe_job_context", lambda jid: {
         "provider_id": provider_id, "template_ref": template_ref,
@@ -157,8 +144,6 @@ def test_probe_status_without_template_id_records_setup_failed(monkeypatch):
     _wire(monkeypatch, conn)
     monkeypatch.setattr(rt, "_schedule_probe_origin_fill", lambda *a, **k: None)
     monkeypatch.setattr(rt, "_record_lifecycle_event_safely", lambda *a, **k: None)
-    # 路由内 `from ... import sandbox_probe_job_context` 发生在调用时：桩契约层，
-    # 旧的模块级 _probe_job_context 已不被写路径使用（P2-5 回源 mgmt）。
     _patch_probe_job(monkeypatch, provider_id="p1", template_ref="")
     monkeypatch.setattr(rt, "_credential_provider_ids", lambda cred: {"p1"})
 
@@ -182,7 +167,6 @@ def test_backfill_unique_prefix_only():
 
     tpls = [("tpl-18ad123", "hermes-a"), ("tpl-9ab1", "hermes-b")]
     assert bf.match_unique_template(tpls, "18ad") == ("tpl-18ad123", "hermes-a")
-    # 多义与无命中均跳过
     assert bf.match_unique_template([("tpl-18ad1", "a"), ("tpl-18ad2", "b")], "18ad") is None
     assert bf.match_unique_template(tpls, "zzzz") is None
 
@@ -200,9 +184,6 @@ def test_backfill_plan_skips_ambiguous_and_tokenless():
     assert {s[0] for s in skipped} == {"s2", "s3", "s4"}
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/runtime/test_cleanup_p0_worker_jobs.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 def _job_db():
     conn = sqlite3.connect(":memory:")
@@ -283,7 +264,6 @@ def test_cleanup_enqueue_allowed_for_bound_provider(monkeypatch):
 
 
 def test_cleanup_enqueue_respects_serial_guard(monkeypatch):
-    """同 Provider 已有活跃 cleanup 时不再重复入队。"""
     monkeypatch.setenv("WORKER_CLEANUP_JOB_ENABLED", "1")
     monkeypatch.setattr(gw, "_provider_has_bound_worker", lambda pid: True)
     calls = []

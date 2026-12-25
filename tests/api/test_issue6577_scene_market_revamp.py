@@ -1,7 +1,3 @@
-"""Issue #6577 场景市场改版：迁移 / 赞踩 / 实践可见性 / 留言 / 仓库口径。
-
-覆盖验收 A7、A9、A10、A12 的服务端行为；前端渲染由棘轮与构建守卫覆盖。
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -188,10 +184,8 @@ def test_wish_requires_scene_name_and_problem():
     assert ei2.value.status_code == 400
 
 
-# ── QA C3（Issue #6577）：三个新写路由补审计断言 ──
 
 def test_wish_create_writes_audit(monkeypatch):
-    """create_scene_wish 必须落 scene_wish_create 审计行，contact 不落明文。"""
     audits = []
     from src.domains.mgmt.auth import audit as auth_audit
     monkeypatch.setattr(auth_audit, "log_audit",
@@ -207,12 +201,11 @@ def test_wish_create_writes_audit(monkeypatch):
     assert audits and audits[0][0] == "scene_wish_create"
     detail = audits[0][1]["detail"]
     assert detail["scene_name"] == "巡检场景"
-    assert "contact" not in detail  # contact 不落明文
+    assert "contact" not in detail
     assert detail["has_contact"] is True
 
 
 def test_practice_create_writes_audit(monkeypatch):
-    """create_scene_practice 必须落 scene_practice_create 审计行。"""
     audits = []
     from src.domains.mgmt.auth import audit as auth_audit
     monkeypatch.setattr(auth_audit, "log_audit",
@@ -230,7 +223,6 @@ def test_practice_create_writes_audit(monkeypatch):
 
 
 def test_reaction_writes_audit(monkeypatch):
-    """set_scene_reaction 必须落 scene_reaction 审计行。"""
     audits = []
     from src.domains.mgmt.auth import audit as auth_audit
     monkeypatch.setattr(auth_audit, "log_audit",

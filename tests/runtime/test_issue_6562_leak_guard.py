@@ -1,15 +1,9 @@
-"""Issue #6562：会话 token 泄漏检测与即时吊销。
-
-判据必须在「命中但要谨慎」之间：只吊销真实存在、且属于本会话的那一枚；
-伪造串/短串/别人的 token 一律不动。
-"""
 from __future__ import annotations
 
 from src.kernel.auth_sdk import leak_guard as lg
 
 
 def _patch_port(monkeypatch, rows: dict, deleted: list):
-    """rows: sha -> session_key；deleted 记录删除调用。"""
     monkeypatch.setattr(lg._tokens, "session_token_by_sha",
                         lambda sha, kind=None: (1, rows[sha], "grape-dev/grape",
                                                 "qa", "3", 0) if sha in rows else None)
@@ -42,7 +36,6 @@ def test_ignores_unknown_or_short_strings(monkeypatch):
     _patch_port(monkeypatch, {}, deleted)
     text = "tk_short  tk_" + "c" * 43 + "  grape_" + "d" * 30
     res = lg.scan_and_revoke(text)
-    # 长 tk_ 会命中正则但查不到行 → 不吊销；短串/其它前缀根本不匹配
     assert res["hits"] == 1 and res["revoked"] == 0
     assert deleted == []
 
@@ -58,7 +51,6 @@ def test_duplicate_occurrence_revoked_once(monkeypatch):
 
 
 def test_terminal_result_paths_are_scanned(monkeypatch):
-    """QA O-3：late self-report 与冲正覆盖两条终态落库路径也必须过泄漏扫描。"""
     import uuid
     import src.domains.runtime.engine.service as svc
     from src.kernel.session_manager import db, db_lock

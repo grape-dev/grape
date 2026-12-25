@@ -1,15 +1,3 @@
-"""Issue #412 回归测试：scenes/skills 与 runtime/runtimes/{id}/tasks 分页参数校验。
-
-缺陷（与 #411 同源）：
-  AT-VAL-09（QA 清单）: GET /api/scenes/skills/{agent_type}?page_size=-1 / ?page=0
-                        与 GET /api/runtime/runtimes/{id}/tasks?limit=-1
-                        → 500 + 回显数据库错误原文（SQL/表结构泄露）
-  期望：非法分页参数 → 422（FastAPI Query(ge=1) 参数层拦截），响应体无 SQL 泄露；
-        合法分页行为不变；数据库错误原文仅入服务端日志（全局 handler 脱敏）。
-
-运行：python -m pytest tests/test_issue_412_pagination.py -v
-（沿用 test_issue_395_bugfixes.py 的 TestClient + 独立测试库模式，不发真实网络请求）
-"""
 import os
 import sys
 import unittest
@@ -23,7 +11,6 @@ from src.api.main import app
 from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
-# 异常脱敏测试用：不让 TestClient 把服务端异常重新抛出，走真实 500 响应路径
 client_no_raise = TestClient(app, raise_server_exceptions=False)
 
 _uid = None
@@ -61,7 +48,6 @@ def teardown_module():
 
 
 def _ensure_skill(agent_type="vod", count=2):
-    """预置 official skill 数据，验证合法分页回归。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM skill WHERE skill_name LIKE 'test_412_%'")
@@ -73,10 +59,8 @@ def _ensure_skill(agent_type="vod", count=2):
         db.commit()
 
 
-# ===================== scenes/skills 分页校验（AT-VAL-09 前半） =====================
 
 class TestScenesSkillsPagination422:
-    """GET /api/scenes/skills/{agent_type} 越界分页参数 → 422（不再 500 回显 SQL）"""
 
     def _call(self, params: dict):
         return client.get("/api/scenes/skills/vod", params=params, headers=_headers)
@@ -100,7 +84,6 @@ class TestScenesSkillsPagination422:
         assert r.status_code == 422, f"Got {r.status_code}: {r.text[:300]}"
 
     def test_valid_pagination_regression(self):
-        """合法分页行为不变：默认 / page=1&page_size=1 均返回 200 且结构完整。"""
         _ensure_skill("vod", 2)
         r = self._call({})
         assert r.status_code == 200, f"Got {r.status_code}: {r.text[:300]}"
@@ -117,10 +100,8 @@ class TestScenesSkillsPagination422:
         assert len(r.json()["skills"]) <= 1
 
 
-# ===================== runtime/runtimes/{id}/tasks 分页校验（AT-VAL-09 后半） =====================
 
 class TestRuntimeTasksLimit422:
-    """GET /api/runtime/runtimes/{id}/tasks 越界 limit → 422（不再 500 回显 SQL）"""
 
     def _call(self, params: dict):
         return client.get("/api/runtime/runtimes/1/tasks", params=params, headers=_headers)
@@ -131,7 +112,6 @@ class TestRuntimeTasksLimit422:
         assert "SQL" not in r.text and "1064" not in r.text and "sqlite" not in r.text.lower()
 
     def test_limit_zero_rejected_422(self):
-        """limit 无「0=全部」语义（SQL LIMIT 0 即空集），与其他列表端点统一 ge=1。"""
         r = self._call({"limit": 0})
         assert r.status_code == 422, f"Got {r.status_code}: {r.text[:300]}"
 
@@ -149,13 +129,10 @@ class TestRuntimeTasksLimit422:
         assert "tasks" in r.json()
 
 
-# ===================== 全局异常脱敏（数据库错误原文不回显） =====================
 
 class TestGlobalExceptionSanitization:
-    """数据库异常 → 500 通用文案，原文仅入服务端日志（#380/#395 落地，本 Issue 锁定行为）。"""
 
     def test_db_exception_sanitized(self):
-        """路由层抛出数据库异常（含 SQL 片段/表名）→ 500 通用文案，不回显原文。"""
         from unittest.mock import patch, MagicMock
         import sqlite3
         import src.kernel.session_manager as sm

@@ -1,4 +1,3 @@
-"""结构化产出解析测试（见 acceptance-plan M1-S1~S4 / test_event_store.py）"""
 import pytest
 
 from src.domains.runtime.event_store import parse_agent_output_json, evaluate_agent_output
@@ -28,14 +27,12 @@ class TestEvaluatePrefersJson:
         assert has and result == "确定是内存泄漏"
 
     def test_fallback_to_regex(self):
-        # 无 JSON 块 → 走现有正则（issue 关键词）
         has, result = evaluate_agent_output("issue", [], "已回复该 Issue 并标记完成")
         assert has and "已回复" in result
 
 
 class TestBuildPromptContract:
     def test_prompt_includes_output_requirement(self):
-        # issue-219 方向 D+E：输出契约首段为 Task Completion（英文）
         from src.kernel.prompt_builder import build_devops_agent_prompt
         evt = {"type": "issue_opened", "repository": "owner/repo", "payload": {"issue": {"number": 5, "title": "t", "body": "b"}}, "source": "gitcode", "issue_id": "#5"}
         prompt = build_devops_agent_prompt(evt, [], "", ["issue"])

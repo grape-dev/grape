@@ -1,9 +1,3 @@
-"""admin_accounts 数据访问——与 user_accounts 完全独立。
-
-- 面向 /api/admin/* 与 /admin 前端
-- 复用餐桌 session_manager.db / db_lock
-- 默认账号种子在 db_setup._seed_admin_accounts() 完成
-"""
 import threading
 
 from src.kernel.session_manager import db, db_lock
@@ -11,7 +5,6 @@ from src.kernel.config import log
 
 
 def _hash_password_bcrypt(password: str) -> str:
-    """bcrypt 哈希（与 grape_accounts 对齐，rounds=12）。"""
     from src.domains.mgmt.auth.password import hash_password
     return hash_password(password)
 
@@ -31,30 +24,15 @@ def get_admin_by_username(username: str) -> dict | None:
     }
 
 
-#: 文档化默认管理员口令——种子、登录受限判定、启动门禁三处共用这一个值。
-#: 任何一处另写字面量都会让「门禁把库判为默认口令、登录却发全权 token」分叉。
 DEFAULT_ADMIN_PASSWORD = "admin123"
 
 
 def is_default_password_hash(password_hash: str) -> bool:
-    """口令哈希是否仍等于 sha256(默认口令)（兼容 meta 缺失的存量库）。"""
     import hashlib
     return (password_hash or "") == hashlib.sha256(DEFAULT_ADMIN_PASSWORD.encode()).hexdigest()
 
 
 def admin_default_password_active(username: str = "admin") -> bool:
-    """当前库的 admin 是否仍在使用初始/默认口令（meta 为主、哈希只为存量兜底）。
-
-    判据（与启动门禁、登录、刷新共用同一份）：
-    - meta `admin_pwd_initial == "1"` → 在用；
-    - meta 显式为 `"0"` → 已改密（不入哈希兜底：改了密却留着默认哈希是脏态，
-      按仓库既有约定以 meta 为准）；
-    - meta 缺失/空（#452 种子以前的老库）→ 用口令哈希兜底，命中即视为在用。
-
-    兜底只对「meta 缺失」生效：`verify_admin()` 登录成功会把 sha256 透明升级成
-    bcrypt，哈希兜底本身不可持久，所以登录侧命中兜底时必须把 meta 落成 "1"
-    （`mark_default_password_initial`），否则第二次登录会签出全权 token。
-    """
     from src.domains.mgmt.user.db import get_meta_value
     meta = (get_meta_value("admin_pwd_initial") or "").strip()
     if meta:
@@ -64,11 +42,6 @@ def admin_default_password_active(username: str = "admin") -> bool:
 
 
 def pwd_initial_from_snapshot(meta: str, password_hash: str) -> bool:
-    """默认口令判据的**单一实现**（登录侧传 verify_admin 的升级前快照）。
-
-    meta=1 在用；meta 显式 0 已改密；meta 缺失才用口令哈希兜底。
-    登录与 `admin_default_password_active` 共用本函数，避免同一套三分支两份拷贝。
-    """
     m = (meta or "").strip()
     if m == "1":
         return True
@@ -78,25 +51,18 @@ def pwd_initial_from_snapshot(meta: str, password_hash: str) -> bool:
 
 
 def mark_default_password_initial(username: str = "admin") -> None:
-    """把「默认口令在用」落成持久 meta——首登哈希升级后判据仍成立（复审 R5-1）。"""
     from src.domains.mgmt.user.db import set_meta_value
     set_meta_value("admin_pwd_initial", "1")
     log.info(f"admin default password detected for {username}; meta admin_pwd_initial=1 persisted")
 
 
 def verify_admin(username: str, password: str) -> dict | None:
-    """校验 admin 用户名密码，成功返回含 token_version 的信息。
-
-    P1-1: 渐进迁移——支持 bcrypt 和旧 SHA-256 两种格式。
-    旧 SHA-256 验证成功后透明升级为 bcrypt。
-    """
     from src.domains.mgmt.auth.password import verify_password, needs_upgrade
     admin = get_admin_by_username(username)
     if not admin:
         return None
     if not verify_password(password, admin["password_hash"]):
         return None
-    # 透明升级：旧 SHA-256 → bcrypt
     if needs_upgrade(admin["password_hash"]):
         try:
             new_hash = _hash_password_bcrypt(password)
@@ -120,11 +86,6 @@ def get_admin_token_version(admin_id: int) -> int:
 
 
 def get_admin_auth_state(admin_id: int) -> dict | None:
-    """require_admin 的查库锚点：账号存在性 + token_version（权威值）。
-
-    账号不存在返回 None（调用方 fail-closed 401）；不再只凭 token_version 数字比对
-    （-1 与缺失都视为不存在）。
-    """
     with db_lock:
         c = db.cursor()
         c.execute("SELECT token_version, username, is_super FROM admin_accounts WHERE id=?",
@@ -138,7 +99,6 @@ def get_admin_auth_state(admin_id: int) -> dict | None:
 
 
 def verify_admin_password_by_id(admin_id: int, password: str) -> bool:
-    """管理员当前密码校验（敏感操作 step-up 用，按 admin_accounts.id）。"""
     if not password:
         return False
     from src.domains.mgmt.auth.password import verify_password
@@ -148,13 +108,10 @@ def verify_admin_password_by_id(admin_id: int, password: str) -> bool:
         row = c.fetchone()
     if not row or not row[0]:
         return False
-    # 只把 verify_password 明确判定的「口令不匹配/坏哈希」当 False；后端异常
-    # 向上抛给路由按 503 处理，不能伪装成管理员密码错误。
     return bool(verify_password(password, row[0]))
 
 
 def increment_admin_token_version(admin_id: int) -> int:
-    """改密/logout 时 +1——旧 admin JWT 全部失效，返回新版本号"""
     with db_lock:
         c = db.cursor()
         c.execute("UPDATE admin_accounts SET token_version=token_version+1 WHERE id=?", (admin_id,))
@@ -165,7 +122,6 @@ def increment_admin_token_version(admin_id: int) -> int:
 
 
 def update_admin_password(admin_id: int, new_password: str) -> bool:
-    """P1-1: 改用 bcrypt 哈希（与 grape_accounts 对齐）。"""
     new_hash = _hash_password_bcrypt(new_password)
     with db_lock:
         c = db.cursor()
@@ -181,12 +137,8 @@ def touch_admin_login(admin_id: int):
         c.execute("UPDATE admin_accounts SET last_login_at=datetime('now') WHERE id=?", (admin_id,))
         db.commit()
 
-# ===========================================================================
-# D6: grape_accounts 用户管理查询 + 白名单 CRUD（需求 21）
-# ===========================================================================
 
 def list_grape_users(page: int = 1, per_page: int = 20, q: str = "") -> dict:
-    """分页查询 grape_accounts（排除 status=2 已注销）。"""
     from src.kernel.session_manager import db, db_lock
     import time
     offset = (page - 1) * per_page
@@ -224,7 +176,6 @@ def list_grape_users(page: int = 1, per_page: int = 20, q: str = "") -> dict:
 
 
 def get_grape_user_detail(user_id: str) -> dict | None:
-    """获取用户详情（含绑定信息和是否有密码）。"""
     from src.kernel.session_manager import db, db_lock
     from src.domains.mgmt.auth.grape_account_db import get_user_identities, has_password
     try:
@@ -255,7 +206,6 @@ def get_grape_user_detail(user_id: str) -> dict | None:
 
 
 def disable_grape_user(user_id: str, reason: str = "") -> bool:
-    """禁用用户（status=0）。"""
     from src.kernel.session_manager import db, db_lock
     try:
         with db_lock:
@@ -274,7 +224,6 @@ def disable_grape_user(user_id: str, reason: str = "") -> bool:
 
 
 def restore_grape_user(user_id: str) -> bool:
-    """恢复用户（status=0 禁用 或 status=3 冷静期 → status=1）。"""
     from src.kernel.session_manager import db, db_lock
     try:
         with db_lock:
@@ -294,7 +243,6 @@ def restore_grape_user(user_id: str) -> bool:
 
 
 def list_signup_whitelist() -> list[dict]:
-    """获取注册白名单列表。"""
     from src.kernel.session_manager import db, db_lock
     try:
         with db_lock:
@@ -315,7 +263,6 @@ def list_signup_whitelist() -> list[dict]:
 
 
 def add_signup_whitelist(wtype: str, value: str, remark: str = "") -> bool:
-    """添加注册白名单。"""
     from src.kernel.session_manager import db, db_lock
     try:
         with db_lock:
@@ -333,7 +280,6 @@ def add_signup_whitelist(wtype: str, value: str, remark: str = "") -> bool:
 
 
 def delete_signup_whitelist(item_id: int) -> bool:
-    """删除注册白名单。"""
     from src.kernel.session_manager import db, db_lock
     try:
         with db_lock:
@@ -347,16 +293,8 @@ def delete_signup_whitelist(item_id: int) -> bool:
         return False
 
 
-# ===== OAuth Login Whitelist CRUD (Issue #332) =====
 
 def list_login_whitelist() -> list[dict]:
-    """List OAuth login whitelist entries.
-
-    2026-11-12 行式化（weekly-11）：统一行形态条目——新模式行直接返回
-    (provider, username)；老列式行按 f"{provider}_username" 规律展开成条目
-    （legacy=true 标记，供前端展示与删除路由按 provider 清列）。
-    新增渠道零 DDL 零卡字段，条目自动出现。
-    """
     try:
         with db_lock:
             c = db.cursor()
@@ -381,12 +319,10 @@ def list_login_whitelist() -> list[dict]:
         if has_row_cols:
             prov, uname = r[1], r[2]
             legacy_start = 3
-            # 新模式行
             if prov:
                 out.append({"id": item_id, "provider": prov, "username": uname or "",
                             "remark": remark, "created_at": created_at,
                             "legacy": False})
-        # 老列式行展开（每列非空值一条）
         for i, col in enumerate(whitelist_cols, start=legacy_start):
             val = r[i] or ""
             if val:
@@ -396,16 +332,7 @@ def list_login_whitelist() -> list[dict]:
     return out
 
 
-# 2026-11-12 行式化（weekly-11）：_whitelist_column_for 退役——列名派生已内联到
-# 各调用点（is_user_allowed 老列兜底 / delete 清列），渠道卡 whitelist_column 字段删除。
 def add_login_whitelist(provider: str, username: str, remark: str = "") -> bool:
-    """Add OAuth login whitelist entry.
-
-    2026-11-12 行式化（weekly-11）：只写新模式行 (provider, username)，
-    永不写老列（老列=存量只读兜底）。provider 合法性（渠道目录在册）由
-    路由层校验；幂等性由部分唯一索引 uq_login_whitelist_row 保证
-    （INSERT OR IGNORE + rowcount）。
-    """
     try:
         with db_lock:
             c = db.cursor()
@@ -421,12 +348,6 @@ def add_login_whitelist(provider: str, username: str, remark: str = "") -> bool:
 
 
 def delete_login_whitelist(item_id: int, provider: str = "") -> bool:
-    """Delete OAuth login whitelist entry.
-
-    2026-11-12 行式化（weekly-11）：provider 缺省删整行；带 provider 时保
-    删除粒度——老列式行只清对应派生列 f"{provider}_username"（一人多平台
-    老行互不误伤），新模式行按 (id AND provider) 删。
-    """
     import re as _re
     if provider and not _re.match(r'^[a-z0-9_]+$', provider):
         log.warning(f"delete_login_whitelist: invalid provider='{provider}'")
@@ -438,13 +359,11 @@ def delete_login_whitelist(item_id: int, provider: str = "") -> bool:
                 c.execute("DELETE FROM login_whitelist WHERE id=?", (item_id,))
                 db.commit()
                 return c.rowcount > 0
-            # 新模式行：按 (id, provider) 删
             c.execute(
                 "DELETE FROM login_whitelist WHERE id=? AND provider=?",
                 (item_id, provider),
             )
             deleted = c.rowcount
-            # 老列式行：清对应派生列（列不存在捕获跳过）
             col = f"{provider}_username"
             cleared = 0
             try:
@@ -457,8 +376,6 @@ def delete_login_whitelist(item_id: int, provider: str = "") -> bool:
                 cleared = 0
             db.commit()
             if deleted or cleared:
-                # 行全空（无 provider、无任何老列值）则整行删——remark 残留不算
-                # 白名单语义数据，留着只会成不可见的僵尸行
                 cols = [r[1] for r in c.execute("PRAGMA table_info(login_whitelist)").fetchall()]
                 wl_cols = [col for col in cols if col.endswith("_username")]
                 sel = ", ".join(["provider"] + wl_cols)
@@ -479,11 +396,6 @@ def delete_login_whitelist(item_id: int, provider: str = "") -> bool:
 
 
 def get_login_whitelist_enabled() -> bool:
-    """Check if login whitelist is enabled.
-
-    Delegates to config._is_login_whitelist_enabled() to ensure the admin
-    panel displays the same state that is_user_allowed() actually enforces.
-    """
     try:
         from src.kernel.config import _is_login_whitelist_enabled
         return _is_login_whitelist_enabled()
@@ -492,48 +404,33 @@ def get_login_whitelist_enabled() -> bool:
 
 
 def set_login_whitelist_enabled(enabled: bool) -> bool:
-    """Set login whitelist on/off and invalidate config cache."""
     try:
         from src.domains.mgmt.user.db import set_meta_value
         set_meta_value("login_whitelist_enabled", "true" if enabled else "false")
-        # Invalidate config.py 60s cache so toggle takes effect immediately
         try:
             from src.kernel.config import invalidate_login_whitelist_cache
             invalidate_login_whitelist_cache()
         except Exception:
-            pass  # cache invalidation is best-effort
+            pass
         return True
     except Exception as e:
         log.warning(f"Set login whitelist enabled failed: {e}")
         return False
 
 
-# ===== User CRUD (Issue #332) =====
 
 def create_grape_user(username: str, email: str, password: str, nickname: str = "") -> dict | str | None:
-    """Manually create a user in grape_accounts.
-
-    Uses bcrypt hashing (auth.password.hash_password) for security parity
-    with the registration flow.  email is normalised (lower+strip, empty→NULL)
-    and email_source='user' to match grape_account_db convention.
-
-    Returns:
-      dict on success;
-      "username_conflict" if username already exists;
-      "email_conflict" if email already exists;
-      None on other errors.
-    """
     from src.domains.mgmt.auth.password import hash_password
     pw_hash = hash_password(password)
     email = (email or "").lower().strip() or None
     from src.kernel.id_gen import uuid7_str
-    uid = uuid7_str()                   # D105 第二批：主键应用层 UUIDv7
+    uid = uuid7_str()
     try:
         with db_lock:
             c = db.cursor()
             c.execute(
                 "INSERT INTO grape_accounts (id, username, email, email_source, password_hash, nickname, status, token_version, email_verified) "
-                "VALUES (?,?,?, 'user',?,?,1,0,1)",  # P2-3: email_verified=1 (admin-created users are pre-verified)
+                "VALUES (?,?,?, 'user',?,?,1,0,1)",
                 (uid, username, email, pw_hash, nickname),
             )
             db.commit()
@@ -541,9 +438,6 @@ def create_grape_user(username: str, email: str, password: str, nickname: str = 
     except Exception as e:
         err = str(e).lower()
         if "unique" in err or "duplicate" in err or "1062" in err:
-            # Distinguish username vs email conflict by error message content.
-            # SQLite: "UNIQUE constraint failed: grape_accounts.email"
-            # MySQL: "Duplicate entry 'xxx' for key 'email'"
             if "email" in err:
                 return "email_conflict"
             return "username_conflict"
@@ -552,22 +446,9 @@ def create_grape_user(username: str, email: str, password: str, nickname: str = 
 
 
 def update_grape_user(user_id: str, email: str = None, nickname: str = None) -> bool | str:
-    """Edit user info (email, nickname).
-
-    email semantics:
-      None  → don't update (field omitted from request)
-      ""    → clear email (set to NULL)
-      "x@y" → update email (normalised: lower+strip, empty→NULL)
-    nickname semantics:
-      None  → don't update
-      str   → update (including "" to clear nickname)
-
-    Returns True on success, "conflict" on email UNIQUE violation, False on other errors.
-    """
     fields = []
     params = []
     if email is not None:
-        # Normalise: lower+strip, empty string → NULL (clear email)
         norm = (email or "").lower().strip() or None
         fields.append("email=?")
         params.append(norm)
@@ -594,11 +475,6 @@ def update_grape_user(user_id: str, email: str = None, nickname: str = None) -> 
 
 
 def reset_grape_user_password(user_id: str, new_password: str) -> bool:
-    """Reset user password and invalidate old tokens.
-
-    Uses bcrypt hashing (auth.password.hash_password) for security parity
-    with the registration flow.
-    """
     from src.domains.mgmt.auth.password import hash_password
     pw_hash = hash_password(new_password)
     try:

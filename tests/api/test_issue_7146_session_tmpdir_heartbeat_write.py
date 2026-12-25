@@ -1,14 +1,3 @@
-"""Issue #7146：会话临时根空间预检计数的心跳写侧行为回归。
-
-远端 worker 没有 /metrics 端点，回退/高占用/阻断计数只能随心跳落
-``runtime_credentials``，再由控制面按 host 转节点序列。这里直调
-``runtime_heartbeat`` 钉住两态：
-
-- 心跳携带 ``session_tmpdir_*`` → 落列（迁移 202612210004 补的列）；
-- 字段为 ``None``（最小在线态心跳不上报）→ **不覆盖**旧值（口径同 #4445）。
-
-harness 同 ``tests/api/test_issue_6887_proc_orphan_heartbeat.py``。
-"""
 import asyncio
 import sqlite3
 import threading

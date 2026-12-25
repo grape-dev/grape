@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5357：A2A 失败响应细分 task_cancelled / task_failed / issue_closed。
-
-验收覆盖：
-- 任务被终止（issue.status=cancelled）→ ``task_cancelled``，不再误报 ``issue_closed``；
-- Issue 关闭（status=completed / completed_reason=issue_closed）→ ``issue_closed``；
-- 任务失败（status=failed）→ 同族 ``task_failed``（预留码）；
-- 失败响应回填 ``task_status`` / ``issue_state`` 并带可执行恢复指引；
-- 各码结构化 ``error_code`` 明确区分。
-"""
 from src.kernel.session_manager import db, db_lock
 from src.kernel.repo_key import (
     A2A_ISSUE_CLOSED, A2A_TASK_CANCELLED, A2A_TASK_FAILED,
@@ -87,7 +77,6 @@ class TestA2ALifecycleErrorCodes5357(A2AGuardTestBase):
         assert any(r[0] == "issue_closed" for r in self._skips_for())
 
     def test_task_failed_family_code_is_reserved_not_blocking(self):
-        """task_failed 为同族预留码；failed 属可重试失败态，不得被终态门禁误拦。"""
         from src.api.a2a_dispatch_idempotency import (
             A2A_TASK_FAILED_REASON, ISSUE_TASK_BLOCK_CODES,
         )

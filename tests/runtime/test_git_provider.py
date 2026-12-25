@@ -1,7 +1,3 @@
-"""Git provider 中性翻译层测试（git-repo-provider-neutral-interface-design.md §6.1 D1-D7）。
-
-覆盖：pulls/issues 的 inbound 双 provider 翻译、旧字段别名归一、query state、未知 provider。
-"""
 import pytest
 
 from src.domains.runtime.vcs import providers
@@ -62,25 +58,22 @@ def test_t7_assignees_converted():
 
 
 def test_t10_unknown_provider_raises():
-    # S107 后 gitlab/gitee 已入 _MODULES；未知 provider 用真实不存在的 "nosuch"。
     with pytest.raises(ValueError):
         translate_inbound("nosuch", "issues", "create", {}, {})
 
 
 def test_module_import_and_registry():
-    # S107/G2：方言层补齐 gitee/gitlab，注册表四平台。
     assert set(providers._MODULES) == {"gitcode", "github", "gitee", "gitlab"}
 
 
 def test_provider_required_fail_fast_no_gitcode_default():
-    """看护：git_repo_api 不得再硬编码 provider 默认 gitcode；漏传 provider 的调用必须 fail-fast。"""
     import inspect
     from src.api import git_repo_api as g
 
     src = inspect.getsource(g)
     assert 'provider="gitcode"' not in src
     assert 'provider: str = ""' in src
-    assert '(owner, repo, "", None)' not in src  # 旧漏传形式已消除
+    assert '(owner, repo, "", None)' not in src
 
     with pytest.raises(ValueError):
         g._vcs_url("o", "r", "", None, "nosuch")
@@ -91,7 +84,6 @@ def test_provider_required_fail_fast_no_gitcode_default():
 
 
 def test_all_route_calls_pass_provider():
-    """看护：文件中每次 _vcs_url/_repo_token 调用都显式传 provider（p 或 'gitcode'/'github'）。"""
     import re
     from pathlib import Path
 

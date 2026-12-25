@@ -1,20 +1,3 @@
-"""worker 节点 prompt policy 门禁指标（心跳落库通路）。
-
-策略门禁在 worker 进程内执行，worker 包不含 prometheus_client、也没有 /metrics；
-kernel.policy_metrics 把累计量随心跳上报，落独立指标表 grape_t_node_metrics（迁移 202612210001），
-insight 在 on_metrics_scrape 拉取时按 host 转成节点序列：
-
-    grape_node_policy_untrusted_blocked{host}
-    grape_node_policy_deny{host,check}
-    grape_node_policy_shadow_match{host}
-    grape_node_policy_tool_denied{host}
-    grape_node_policy_error{host,check}
-
-这些值是 worker 自上次进程启动以来的累计快照（worker 重启归零），因此以
-Gauge 暴露且不使用 counter 的 ``_total`` 后缀；同一 host 上多个凭据（例如
-hermes + opencode 共用机器）按 host 求和，不丢弃任一凭据的计数。采样异常吞掉，
-埋点绝不拖垮 /metrics。
-"""
 from __future__ import annotations
 
 import logging
@@ -22,7 +5,7 @@ import threading
 
 try:
     from prometheus_client import Gauge
-except Exception:  # noqa: BLE001 - pragma: no cover - worker 包路径
+except Exception:
     from src.domains.insight.observability import Gauge
 
 from src.domains.insight.observability.node_series import (
@@ -51,7 +34,6 @@ _ROW_FIELDS = (
 
 
 def install(registry) -> None:
-    """把节点 gauge 注册进指定 registry（observability.__init__ 调用，幂等）。"""
     global _gauges
     with _STATE_LOCK:
         if _gauges is not None:
@@ -89,7 +71,7 @@ def _drop_host(host: str) -> None:
             continue
         try:
             _remove(host)
-        except Exception as e:  # noqa: BLE001 - series may already be gone
+        except Exception as e:
             log.debug(f"node policy series drop skipped host={host} key={key}: {e}")
     for key in ("deny", "error"):
         _remove = getattr(_gauges[key], "remove", None)
@@ -98,7 +80,7 @@ def _drop_host(host: str) -> None:
         for check in CHECK_LABELS:
             try:
                 _remove(host, check)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 log.debug(f"node policy series drop skipped host={host} key={key} check={check}: {e}")
 
 
@@ -110,25 +92,16 @@ def _to_int(value) -> int:
 
 
 def collect_node_policy_metrics() -> None:
-    """拉取时采样入口：按 host 刷新 prompt policy 累计量。异常一律吞掉。
-
-    DB read + aggregation happen outside ``_STATE_LOCK`` so slow queries never
-    block ``install`` or other scrape cleanup; only gauge/exported-host state
-    update is serialized.
-    """
     if not _gauges:
         return
     try:
         from src.domains.runtime import public as _rt_public
         rows = _rt_public.read_all_any("runtime_node_policy_metrics_rows")
-    except Exception as e:  # noqa: BLE001 - sampling must never fail the scrape
+    except Exception as e:
         log.debug(f"node policy sample skipped: {e}")
         return
     key_to_idx = {key: i for i, key in enumerate(POLICY_METRIC_KEYS)}
     metric_count = len(POLICY_METRIC_KEYS)
-    # One row per (credential_id, metric_key) in grape_t_node_metrics. Sum all
-    # active credentials sharing a host (e.g. hermes + opencode on one machine)
-    # so no credential's counts are silently dropped.
     per_host: dict[str, list[int]] = {}
     for row in rows or []:
         values = list(row) + [None] * len(_ROW_FIELDS)
@@ -166,6 +139,6 @@ def _apply_node_policy_metrics(per_host: dict[str, list[int]]) -> None:
                 by_key.get(METRIC_ERROR_PROMPT_INJECTION, 0))
             _gauges["error"].labels(host=host, check="command_guard").set(
                 by_key.get(METRIC_ERROR_COMMAND_GUARD, 0))
-        except Exception as e:  # noqa: BLE001 - sample must never fail the scrape
+        except Exception as e:
             log.debug(f"node policy gauge set skipped host={host}: {e}")
     _exported_hosts = set(per_host)

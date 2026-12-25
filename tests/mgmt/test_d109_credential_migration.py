@@ -1,4 +1,3 @@
-"""D109 凭据迁移与回填（UC-D109-23/24）：meta→表、bot 账号、关系回填、对账、derived_from。"""
 from __future__ import annotations
 
 import json
@@ -68,7 +67,6 @@ def meta_store(monkeypatch):
 
 @pytest.fixture()
 def seeded(session, tmp_path):
-    """两个平台 + 一个纯登录渠道 + oauth 凭据在 meta。"""
     d = tmp_path / "configs"
     (d / "platforms").mkdir(parents=True)
     (d / "oauth-providers.json").write_text(json.dumps({
@@ -91,9 +89,7 @@ def test_oauth_client_credentials_move_to_encrypted_columns(session, meta_store,
     assert row.client_id_enc and row.client_secret_enc
     assert decrypt(row.client_secret_enc) == "csecret-abc"
     assert decrypt(row.client_id_enc) == "cid-123"
-    # 幂等：再跑不覆盖
     assert migrate_oauth_client_credentials(session) == 0
-    # meta 值保留（停读不删，回滚可用）
     assert meta_store["oauth_gitee_client_secret"] == "csecret-abc"
 
 
@@ -115,7 +111,6 @@ def test_platform_bot_migration_writes_empty_slots_only(session, meta_store, see
     assert decrypt(gc.bot_token_enc) == "gc-token"
     gh = RepoPlatformRepo.get(session, "github")
     assert gh.bot_username == "gh_bot" and decrypt(gh.bot_token_enc) == "gh-token"
-    # 幂等：已有值不重写
     assert migrate_platform_bots(session) == 0
 
 
@@ -129,11 +124,11 @@ def test_backfill_pat_and_oauth_and_no_ghost_for_pure_login(session, meta_store,
         "VALUES ('e1','u1','gitee',1,NULL), ('e2','u3','huawei',1,NULL), ('e3','u4','github',1,'2026-01-01')"
     ))
     stats = backfill_user_platform_links(session)
-    assert stats.pat_links == 2      # 归位行 + 旧复合键行
-    assert stats.oauth_links == 1    # 只有 u1 的 gitee（huawei 纯登录无 link → 跳过；u4 已解绑）
+    assert stats.pat_links == 2
+    assert stats.oauth_links == 1
     r = UserRepoPlatformLinkRepo.get(session, "u1", "gitee")
-    assert r is not None and r.revoked_at == ""  # 纯关系：有 PAT/身份即建行
-    assert UserRepoPlatformLinkRepo.get(session, "u3", "huawei") is None  # 无幽灵关系
+    assert r is not None and r.revoked_at == ""
+    assert UserRepoPlatformLinkRepo.get(session, "u3", "huawei") is None
 
 
 def test_reconcile_reports_missing(session, meta_store, seeded):

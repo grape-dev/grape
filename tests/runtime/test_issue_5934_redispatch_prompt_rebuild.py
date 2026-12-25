@@ -1,12 +1,3 @@
-"""Issue #5934: 历史 a2a 事件重派 prompt 空快照的 payload 重建 / 兜底诊断回归。
-
-覆盖：
-- snapshot 空 + 事件 payload context 可重建 → prompt_source=event_payload，prompt 非空
-- snapshot 空 + payload/summary 均空 + 同 event_seq 历史兜底 miss → prompt_source=none，
-  fallback_missed_reason 显式记录（不静默）
-- 历史兜底查询异常 → 来源 none 且 fallback_missed_reason 带异常类型
-- dependency_check 空 prompt 诊断字段上浮到 DependencyError / blocked_reason
-"""
 import json
 import os
 import sys

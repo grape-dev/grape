@@ -1,12 +1,3 @@
-"""沙箱模板接口 500 回归（Issue #6666）。
-
-模板表只有 provider_id 一个 Provider 关联键（没有 provider 列），两处 SQL 都与它脱节：
-- POST /api/settings/sandbox-templates 的 INSERT 必须列 / 占位符 / 实参同序对齐，
-  任一错位即 500，并把凭据名写进 provider_id；
-- GET ?provider=<x> 必须归一成 provider_id 过滤，引用不存在的列即 500。
-
-用例走公开 HTTP（TestClient），断言落库列与实参对齐、按 provider 过滤结果正确。
-"""
 import os
 from datetime import datetime, timezone
 
@@ -23,7 +14,6 @@ from src.kernel.sandbox_uid import new_row_uid as _new_row_uid
 
 MARK = "t6666"
 
-# 模板表列（provider 列已删，provider_id 是唯一 Provider 关联键）
 _NOW = datetime.now(timezone.utc).isoformat()
 
 
@@ -43,7 +33,6 @@ def _create_user(username):
 
 
 def _create_credential(name, owner_name):
-    """runtime_credentials 行——模板权限校验按凭据 owner 判定，brief map 取 name。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM runtime_credentials WHERE name=?", (name,))
@@ -105,8 +94,6 @@ def sandbox():
            "pid_a": pid_a, "pid_b": pid_b}
     with db_lock:
         c = db.cursor()
-        # 模板行的 created_by 是登录用户名（POST 落库语义），provider 表无 created_by 列
-        # （只有 updated_by 安装标记）：按各自归属形态清理，先模板后 provider（防孤儿模板行）。
         c.execute("DELETE FROM grape_t_sandbox_templates WHERE created_by IN (?, ?)",
                   (MARK, f"{MARK}_owner"))
         c.execute("DELETE FROM grape_t_sandbox_provider_config WHERE updated_by=?", (MARK,))
@@ -115,7 +102,6 @@ def sandbox():
 
 
 def test_create_template_persists_provider_id(sandbox):
-    """POST 落库列与实参一一对齐：provider_id 是请求值，不被凭据名覆盖。"""
     body = {"name": f"{MARK}-tpl", "provider_id": sandbox["pid_a"], "template_id": f"{MARK}-tid"}
     r = sandbox["client"].post("/api/settings/sandbox-templates", json=body, headers=sandbox["headers"])
     assert r.status_code == 200, r.text
@@ -129,7 +115,6 @@ def test_create_template_persists_provider_id(sandbox):
 
 
 def test_list_templates_filters_by_provider_string(sandbox):
-    """GET ?provider=<平台名/凭据名> 走 provider_id 过滤，不再引用已删列 provider。"""
     tpl_a = _insert_template(sandbox["pid_a"], f"{MARK}-tid-a")
     tpl_b = _insert_template(sandbox["pid_b"], f"{MARK}-tid-b")
     client, headers = sandbox["client"], sandbox["headers"]

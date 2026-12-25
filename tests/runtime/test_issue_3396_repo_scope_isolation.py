@@ -1,12 +1,3 @@
-"""Issue #3396: 仓库档隔离 ——「别人仓库的引擎也不能用」（用户 2026-11-20 追加裁定）
-
-覆盖：
-1. 指定 repo_key 时只返回**该仓库**的仓库级引擎（仓库 B 的引擎不得混入仓库 A 的候选）；
-2. 空 repo_key 且无 username → 空集（fail-closed，不得退化成"全部仓库级引擎"）；
-3. 空 repo_key 且给了 username → 只按该用户**已加入**的仓库收紧（别人的仓库不进候选）；
-4. Chat 兜底（repo_key 为空、用户没加入任何仓库）→ 跳过仓库档，落全局，绝不使用别人仓库的引擎；
-5. Chat 兜底（用户已加入仓库 A）→ 空 repo_key 时仍可用自己仓库的仓库级引擎。
-"""
 import os
 
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
@@ -70,7 +61,7 @@ def _mk_global_engine(label):
 
 def setup_module():
     global _uid
-    _uid = grape_account_db.create_grape_account(USERNAME, email=None, password="test123")  # secrets-check: allow (test fixture password)
+    _uid = grape_account_db.create_grape_account(USERNAME, email=None, password="test123")
     if not _uid:
         _uid = grape_account_db.get_grape_account_by_username(USERNAME)
 
@@ -132,8 +123,6 @@ class TestRepoScopeIsolation:
         rid_a = _mk_repo_engine("repo_a3", REPO_A)
         rid_b = _mk_repo_engine("repo_b3", REPO_B)
         _join_repo(REPO_A)
-        # username-only 形态：真实入口（resolve_chat_engine）已带 user_id，此处补齐同款调用，
-        # 断言语义不变（已加入/可见仓的引擎进候选，未加入的排除）
         got = _rids(query_engines("", "repo", agent_type="chat", username=USERNAME,
                                   user_id=_uid["id"]))
         assert rid_a in got, "自己已加入仓库的引擎应可作候选"

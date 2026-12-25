@@ -1,9 +1,3 @@
-"""Issue #6573：agent_tasks.event_seq 借号拦截。
-
-同一 seq 只有当新任务与既有任务同仓库/同 Issue/同角色时才允许复用（重派、占位复用）；
-跨仓库/跨角色的 seq 属于另一台引擎的独立任务，必须拒绝借号：清空 event_seq、置
-event_seq_unmapped、写结构化诊断，任务本身仍可入队执行。
-"""
 import json
 
 import pytest
@@ -68,7 +62,6 @@ def test_different_agent_type_is_not_reused():
 
 def _seed_polluter(task_id, repo, *, seq=6573, issue_id="#99", agent_type="qa",
                    created_at="9999-12-31T23:59:59"):
-    """直插一条历史借号行（后于 owner 写入，模拟污染），绕过入队守卫。"""
     with db_lock:
         c = db.cursor()
         c.execute(

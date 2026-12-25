@@ -1,4 +1,3 @@
-"""OAuthChannel（登录渠道）：GET 集合/单条；写只走子资源 credentials / enabled。"""
 from __future__ import annotations
 from src.kernel.audit.decorators import audited
 
@@ -12,7 +11,6 @@ router = APIRouter(prefix="/oauth-channels", tags=["admin"])
 
 
 def _links_of(provider: str) -> list[dict]:
-    """该渠道的授权行（读 grape_t_channel_repo_link，单源）。读失败 → 空列表。"""
     try:
         from sqlalchemy.orm import Session
 
@@ -41,8 +39,6 @@ def _item(r) -> dict:
         "accept_header": r.accept_header,
         "enabled": bool(r.enabled), "source": r.source, "config_hash": r.config_hash,
         "credential_present": {"client_id": bool(r.client_id_enc), "client_secret": bool(r.client_secret_enc)},
-        # 授权单一真源 = grape_t_channel_repo_link（channel-repo-links.json 导入 / 管理面 manual 写）；
-        # 渠道行上的 repo_links_json 是历史副本，不再作为读源。
         "repo_links": _links_of(r.provider),
         "capability": {"login": cap["login"], "login_supported": cap["login_supported"],
                         "configured": cap["configured"], "hosting": cap["hosting"]},
@@ -61,7 +57,6 @@ def list_channels(admin: dict = Depends(require_admin)):
             rows = list(OAuthChannelRepo.list_all(s))
         if rows:
             docs = load_field_docs("oauth-providers.json")
-            # 授权字段的说明来自 channel-repo-links.json（渠道卡里已无 repo_links）
             link_docs = load_field_docs("channel-repo-links.json")
             if link_docs:
                 docs["repo_links"] = {

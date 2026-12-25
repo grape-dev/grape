@@ -1,13 +1,3 @@
-"""Autopilot prompt must not impose a blanket VCS write ban.
-
-Autopilot tasks are generic: some skills (e.g. user-feedback triage) create
-issues as their deliverable. A wrapper-level directive that forbids touching
-VCS objects therefore contradicts the bound skill, so the prompt only asks for
-the structured findings block and leaves VCS operations to the skill.
-
-The org-analysis path keeps its own scoped "no Issue/PR" instruction for its
-analysis-only deliverable; that section is unrelated to this wrapper ban.
-"""
 
 from src.domains.runtime.engine import scheduler
 

@@ -1,14 +1,3 @@
-"""Issue #6516：A2A 三类 409 冲突响应的 detail 必须透出可读原因。
-
-修复前 409 只在顶层带 `message`，`detail` 缺失 `message`/`reason_code`，仅解析
-`detail` 的 CLI 退化为 `request failed`，调用方无法定位冲突类别。
-
-覆盖验收：
-- `not_in_scene` / `already_taken_over` / `target_scene_not_in_repo` 三类 409 的
-  `detail` 均含非空 `code`/`message`/`reason_code`，且与顶层一致；
-- `conflict_reason`/`valid_targets`/`available_scenes` 等既有明细保留；
-- legacy 非冲突 skip 码维持 HTTP 200，且不会因本修复被镜像进 `detail`。
-"""
 import json
 import os
 
@@ -20,7 +9,7 @@ for _k in ("DEVOPS_DB_HOST", "DEVOPS_DB_USER", "DEVOPS_DB_PASSWORD",
            "DEVOPS_DB_NAME", "DEVOPS_DB_PORT"):
     os.environ.pop(_k, None)
 
-from src.domains.runtime.routes.webhook import (  # noqa: E402
+from src.domains.runtime.routes.webhook import (
     _a2a_skip_response,
 )
 
@@ -83,7 +72,6 @@ def test_target_scene_not_in_repo_409_detail_carries_reason_and_scenes():
 
 
 def test_legacy_skip_keeps_200_and_detail_shape():
-    """A14 基线：非冲突 skip 码保持 200，且不会被 409 镜像逻辑污染 detail。"""
     resp = _a2a_skip_response(
         "target_scene_not_found", agent="vod",
         detail={"target_node": "vod"})

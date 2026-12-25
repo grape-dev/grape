@@ -1,9 +1,3 @@
-"""Tombstone as terminal timestamp, not a boolean is_deleted.
-
-tombstone_at / terminal_reason retain the row for idempotency and
-out-of-order suppression; the legacy boolean tombstone column is no
-longer written.
-"""
 from __future__ import annotations
 import logging
 
@@ -24,7 +18,7 @@ def add_sandbox_tombstone_at(conn=None) -> None:
         for col, ddl in COLUMNS:
             try:
                 c.execute(f"ALTER TABLE {TABLE} ADD COLUMN {col} {ddl}")
-            except Exception as _e:  # 幂等迁移：duplicate column = 目标形态已达成
+            except Exception as _e:
                 log.debug(f"{TABLE}.{col} add skipped (already present): {_e}")
 
 
@@ -38,7 +32,7 @@ def backfill_sandbox_tombstone_at(conn=None) -> None:
                 "terminal_reason = CASE WHEN terminal_reason='' THEN state ELSE terminal_reason END "
                 "WHERE tombstone_at='' AND (tombstone=1 OR state IN ('killed','lost'))"
             )
-        except Exception as _ue:  # 幂等回填：目标行已收敛/表形态未就绪即跳过
+        except Exception as _ue:
             log.debug(f"tombstone_at backfill skipped: {_ue}")
 
 

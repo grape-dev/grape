@@ -1,13 +1,3 @@
-"""Issue #7244：`/api/scenes/with-pipeline` 500 无应用侧日志的两条不变量。
-
-- 失败语义可判别：非托管仓库（managed_repos 无记录）返回 403 ``unhosted``，不再带着
-  未托管 repo_key 走查询（原 200/500 分叉无法解释「场景页失败」）。
-- 5xx 记录恰一条：同一次请求「access-log status=500」与全局 handler 的 ``API error``
-  各恰 1 条（request_id 一致）；request-log 中间件装配幂等，入口二次安装不得叠加第二层。
-- 启动自检：装配结果落启动日志，并在 ``/healthz`` 暴露布尔位。
-
-端到端口径：用真实入口装配链 ``build_app`` + 入口 re-install 建应用，从 HTTP 面断言。
-"""
 import logging
 
 import pytest
@@ -20,7 +10,6 @@ BOOM_PATH = "/api/scenes/with-pipeline-issue7244-boom"
 
 
 def _assembled_app(service: str = "issue-7244-test"):
-    """按真实入口链装配：build_app 已装 request-log + handlers，入口再装一次。"""
     from src.api.exception_handlers import install_exception_handlers
     from src.api.middleware import install_request_middleware
     from src.api.server_common import build_app
@@ -32,7 +21,6 @@ def _assembled_app(service: str = "issue-7244-test"):
 
 
 def _scenes_app():
-    """装配 scenes 路由，并按 JWT 通道（可被 hosted 守卫约束）注入用户。"""
     from src.api.deps import get_current_user_or_api_key
     from src.domains.mgmt.routes import scenes
 
@@ -45,7 +33,6 @@ def _scenes_app():
 
 @pytest.fixture
 def managed_repo():
-    """登记一个已托管仓库并播种其仓内场景。"""
     from src.kernel.session_manager import db, db_lock
 
     with db_lock:
@@ -78,7 +65,6 @@ def managed_repo():
 
 
 def test_install_request_middleware_is_idempotent():
-    """入口二次安装不得叠加第二个 request-log 中间件（否则 5xx 被计两次）。"""
     from src.api.middleware import install_request_middleware
 
     app = _assembled_app()
@@ -88,7 +74,6 @@ def test_install_request_middleware_is_idempotent():
 
 
 def test_5xx_records_one_access_log_and_one_api_error(caplog):
-    """注入异常：access-log status=500 与 API error 各恰 1 条，request_id 一致。"""
     app = _assembled_app()
 
     @app.get(BOOM_PATH)
@@ -138,7 +123,6 @@ def test_healthz_exposes_install_flags():
 
 
 def test_healthz_flags_missing_when_assembly_incomplete():
-    """未装 request-log 中间件时自检位必须报 missing（巡检可发现漏装）。"""
     from fastapi import FastAPI
 
     from src.api.server_common import attach_health
@@ -182,7 +166,6 @@ def test_managed_repo_returns_200_with_total(managed_repo):
 
 
 def test_session_token_channel_not_gated_by_hosting_guard():
-    """session_token 的 403 语义由作用域校验独占，hosting 守卫不掺和。"""
     from src.api.deps import get_current_user_or_api_key
     from src.domains.mgmt.routes import scenes
 

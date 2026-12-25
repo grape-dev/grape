@@ -1,4 +1,3 @@
-"""Issue #4458 B 组：bg 任务锁命名、超预算栈采样、分段持锁。"""
 from __future__ import annotations
 
 import logging
@@ -45,7 +44,6 @@ def _clean(monkeypatch):
 def test_background_owner_names_holder_with_job_and_slot():
     with dlm.background_owner("webhook_inbox_purge", 7):
         assert dlm._owner_key() == "bg:webhook_inbox_purge#7"
-    # 离开上下文后回退到线程名（不再是任务名）
     assert not dlm._owner_key().startswith("bg:webhook_inbox_purge")
 
 
@@ -94,7 +92,6 @@ def test_segmented_hold_releases_between_segments_and_is_reentrant():
     seen = []
     with dlm.segmented_hold(lock, job="batch", segment=1):
         assert dlm.snapshot(), "段内应持锁"
-        # 可重入：同一线程在段内再次进入同一把 RLock 不应死锁
         with lock:
             seen.append("inner")
     assert dlm.snapshot() == [], "段间必须释放锁"
@@ -106,7 +103,6 @@ def test_run_in_segments_batches_and_releases_lock():
     batches: list[list[int]] = []
 
     def handler(batch):
-        # handler 在锁内执行；这里验证段内持锁
         assert dlm.snapshot(), "分段处理应在持锁状态下进行"
         batches.append(list(batch))
 

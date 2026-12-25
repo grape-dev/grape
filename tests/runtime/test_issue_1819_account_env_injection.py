@@ -1,15 +1,3 @@
-"""Issue #1819: $ACCOUNT 注入值必须是个人账号，禁止仓库全名（owner/repo）。
-
-覆盖：
-- 账号形态校验：含 '/' 的仓库全名被拒绝；
-- resolve_actor_account：非法候选值回退 actor / Issue creator，仍不可得留空并告警；
-- run_pipeline 不再以仓库 owner 段兜底（静态契约）；
-- _create_failed_task 失败快照与 env_extra 的 ACCOUNT 均不含 '/'；
-- build_task_env（重派 / 对话入队）对非法 account 回退 Issue creator；
-- autopilot（scheduler）与事件对话路由不再用 repository 充当 ACCOUNT；
-- fetch_issue_via_vcs 能正常解析 repo_key（回归：函数内 split_owner_repo 导入缺失
-  会抛 NameError 并被调用方吞掉，VCS Issue 核实与 creator 兜底静默降级）。
-"""
 import json
 import os
 import sys
@@ -162,7 +150,6 @@ class TestBuildTaskEnvAccount:
 
 
 class TestInjectionSourcesNoLongerUseRepository:
-    """注入侧源码契约：禁止把 repository（owner/repo）写入 ACCOUNT。"""
 
     def test_run_pipeline_uses_resolver_not_owner_fallback(self):
         import inspect
@@ -172,12 +159,6 @@ class TestInjectionSourcesNoLongerUseRepository:
         assert "resolve_actor_account(evt, repo_key)" in src
 
     def test_scheduler_autopilot_account_uses_task_creator(self):
-        """偏离原 AC（原口径：autopilot 恒空 $ACCOUNT）。
-
-        现口径：按 autopilot_tasks.created_by 注入任务创建者账号，查不到（created_by=0 /
-        用户已删）才留空并告警。变更理由：恒空使定时巡检任务在任何消费端都没有身份，
-        署名与认领只能由下游硬编码。
-        """
         import inspect
         import src.domains.runtime.engine.scheduler as sch
         src = inspect.getsource(sch._execute_autopilot_agent)
@@ -195,11 +176,6 @@ class TestInjectionSourcesNoLongerUseRepository:
 
 
 class TestFetchIssueViaVcsImportRegression:
-    """回归：fetch_issue_via_vcs 内部必须导入 split_owner_repo（Issue #1819 QA 阻断项）。
-
-    导入缺失时会在函数体内抛 NameError，被上层调用方 try/except 吞掉后 VCS Issue
-    核实与 creator 兜底静默降级为 unknown，故此处做行为级断言。
-    """
 
     def test_fetch_issue_via_vcs_resolves_repo_key(self, monkeypatch):
         import urllib.request

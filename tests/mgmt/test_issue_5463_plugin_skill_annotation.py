@@ -1,12 +1,3 @@
-"""Issue #5463 捆绑技能展示：后端字段契约测试。
-
-Seam（公开接口/用户可见行为）：
-1. `GET /api/skills`（list_skills）返回项带 `source_plugin`（插件 display_name），
-   无来源技能为空串；整页一次批量映射，不做逐行回查。
-2. `GET /api/skills/by-id/{id}`（get_skill_detail_by_id）同样带 `source_plugin`。
-3. `GET /api/plugins/{name}/skills` 每项带 `source_plugin` + `annotated`（#5431 修复后
-   由同一 source_map 判定），未命中的 skill_name 标 annotated=false。
-"""
 import pytest
 
 from src.domains.mgmt.routes import skills as skills_route
@@ -18,14 +9,12 @@ USER = {"id": 1, "username": "tester", "auth_type": "jwt", "org_id": 0}
 
 
 def _skill_row(name: str, sid: int):
-    """skill_search 行契约：r[0]=id r[1]=name ...（长度 ≥15）。"""
     return (sid, name, name, "desc", "coding", "official", "", 0, 0,
             0, 0, 0, 0, "", "", "")
 
 
 @pytest.fixture()
 def skill_env(monkeypatch):
-    """把 list_skills 的读侧依赖压成可控内存数据。"""
     rows = [_skill_row("bundled-a", 1), _skill_row("bundled-b", 2),
             _skill_row("plain", 3)]
 

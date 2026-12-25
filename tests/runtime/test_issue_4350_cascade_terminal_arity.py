@@ -1,30 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4350 回归：级联终态收敛不得再恒定抛 TypeError「not all arguments converted」。
-
-背景
-----
-生产 grape-event 每小时 28 条 ``_cascade_event_terminal: failed for event <seq> ->
-<status>: not all arguments converted during string formatting``，只涉及 3 个固定事件
-（107358 / 108362 / 108367），4 台主控各按 15 分钟周期重试、永不收敛。
-
-根因是**两件事**叠加：
-1. 占位符与实参一旦错配（历史变体/清单改动），错配语句被直接送进数据库驱动，
-   pymysql 的 ``query % args`` 只抛一句 ``TypeError: not all arguments converted
-   during string formatting``，被同一 try 的 ``except`` 吞成 WARNING —— 事件终态、
-   归因字段、真实结论全部丢失且无从归因；
-2. ``?`` 占位符只有 ``_CompatCursor`` / ``MySQLCompatCursor`` 会翻译成 ``%s``；
-   调用方传入裸 pymysql 游标（``c.connection.cursor()`` 经 ``__getattr__`` 透传）时
-   方言层被整个绕过，``_cascade_event_terminal_impl`` 第一条含 ``?`` 的语句必抛同类
-   TypeError（Issue #4303 修掉 sweeper 的一个调用点，本单在唯一写入点封死这一类）。
-
-覆盖
-----
-1. 任意列集下终态 UPDATE 的「占位符数 == 实参数」恒成立（含全列写与逐列裁剪）；
-2. 清单错配 → 生成阶段就抛 ``CascadeSqlArityError``（带 event_seq/列名/计数）；
-3. 收敛路径把错配显式报成 ``stage=update`` ERROR + 失败指标，且守卫仍释放；
-4. 裸 pymysql 游标在写入点被包回 ``_CompatCursor``：复现 TypeError 的驱动行为不再触发；
-5. 恒定失败 seq 的退避去重：同一失败原因只告警一次，收敛成功即清空。
-"""
 from datetime import datetime, timezone
 
 import pytest
@@ -109,7 +82,6 @@ def _terminal_values(seq):
 
 
 def _broken_specs():
-    """把 ``report_missing`` 改成「带 ? 却声明不带参数」——占位符多于实参的错配变体。"""
     return tuple(
         ("report_missing", "report_missing=?", False) if col == "report_missing"
         else (col, frag, has)
@@ -117,11 +89,6 @@ def _broken_specs():
 
 
 class _FakeRawPymysqlCursor:
-    """裸 pymysql 游标替身：复刻其 ``query % args`` 行为（TypeError 的产生点）。
-
-    ``__module__`` 必须是 ``pymysql.cursors`` —— 写入点的方言护栏按模块名识别
-    「没有 ``?``→``%s`` 翻译层」的裸游标。
-    """
 
     __module__ = "pymysql.cursors"
 
@@ -132,8 +99,7 @@ class _FakeRawPymysqlCursor:
 
     def execute(self, sql, params=None):
         if params is not None:
-            # pymysql: query = query % args → 语句里格式符少于实参即抛这句 TypeError
-            sql % tuple(params)  # noqa: B018 - 复刻驱动行为，抛错即测试目标
+            sql % tuple(params)
         self.executed.append((sql, params))
         self._rows = self._rows_for(sql, params)
         return self
@@ -151,22 +117,18 @@ class _FakeRawPymysqlCursor:
         return list(self._rows)
 
 
-# ---------------------------------------------------------------- ① 数量一致性
 
 
 def test_terminal_update_placeholders_match_params_for_every_column_subset():
-    """任意 events 列集下：``?`` 个数恒等于实参个数（同源生成的机械证明）。"""
     _vals = _terminal_values(43500)
     _full = tuple(service._EVENTS_CASCADE_COLUMNS)
     _always = {"status", "exit_code", "completed_at", "result", "structured_output"}
 
-    # 全列写（探列失败/未知 → cols=空集）
     _sql, _params, _missing = service._build_cascade_terminal_update(set(), _vals)
     assert service._count_qmark_placeholders(_sql) == len(_params) == 10
     assert _missing == []
     assert _sql.endswith("WHERE seq=?")
 
-    # 逐列裁剪：归因列任意子集都不许错配
     for _mask in range(1 << len(_full)):
         _known = set(_always)
         for _i, _col in enumerate(_full):
@@ -180,17 +142,14 @@ def test_terminal_update_placeholders_match_params_for_every_column_subset():
 
 
 def test_count_qmark_placeholders_skips_literals():
-    """字面量里的 ``?`` / ``%`` 不计入占位符（避免校验本身误判）。"""
     assert service._count_qmark_placeholders("SELECT '?' , ? FROM t WHERE a=?") == 2
     assert service._count_qmark_placeholders('SELECT "?,?" AS c WHERE x=?') == 1
     assert service._count_qmark_placeholders("UPDATE `t?` SET a=? WHERE b=?") == 2
 
 
-# ---------------------------------------------------------------- ② 显式报错
 
 
 def test_builder_raises_explicit_arity_error(monkeypatch):
-    """清单错配 → 生成阶段抛带上下文的 ``CascadeSqlArityError``（不流进驱动）。"""
     monkeypatch.setattr(service, "_CASCADE_TERMINAL_UPDATE_SPECS", _broken_specs())
 
     with pytest.raises(service.CascadeSqlArityError) as _ei:
@@ -205,7 +164,6 @@ def test_builder_raises_explicit_arity_error(monkeypatch):
 
 
 def test_impl_reports_arity_error_explicitly(monkeypatch, caplog):
-    """收敛路径：错配 → ``stage=update`` ERROR + 失败指标，且守卫仍在 finally 释放。"""
     from src.domains.insight import observability as obs
 
     _insert_event(43501)
@@ -236,11 +194,9 @@ def test_impl_reports_arity_error_explicitly(monkeypatch, caplog):
     assert _after == _before + 1.0
 
 
-# ---------------------------------------------------------------- ③ 方言护栏
 
 
 def test_raw_pymysql_cursor_would_reproduce_type_error():
-    """锚点：裸 pymysql 游标 + ``?`` 语句 → 生产那句 TypeError（护栏前的行为）。"""
     _cur = _FakeRawPymysqlCursor({43502: "running"})
     with pytest.raises(TypeError) as _ei:
         _cur.execute("SELECT status FROM events WHERE seq=?", (43502,))
@@ -248,7 +204,6 @@ def test_raw_pymysql_cursor_would_reproduce_type_error():
 
 
 def test_raw_pymysql_cursor_is_wrapped_at_write_point(monkeypatch, caplog):
-    """写入点护栏：裸游标被包回 ``_CompatCursor``，``?`` 全部译成 ``%s`` 后收敛成功。"""
     monkeypatch.setattr(service, "_events_columns", lambda: set(), raising=False)
 
     _raw = _FakeRawPymysqlCursor({107358: "running"})
@@ -270,20 +225,17 @@ def test_raw_pymysql_cursor_is_wrapped_at_write_point(monkeypatch, caplog):
 
 
 def test_native_qmark_cursor_is_not_wrapped(monkeypatch):
-    """sqlite/兼容游标原样透传：不得被护栏多重包装（否则 sqlite 上 ? 被译坏）。"""
     _plain = _FakeRawPymysqlCursor({43503: "running"})
-    type(_plain).__module__ = "sqlite3"  # 模拟原生方言游标（模块名不在护栏名单内）
+    type(_plain).__module__ = "sqlite3"
     try:
         assert service._as_terminal_cursor(_plain) is _plain
     finally:
         type(_plain).__module__ = "pymysql.cursors"
 
 
-# ---------------------------------------------------------------- ④ 退避去重
 
 
 def test_repeated_failure_backs_off_and_logs_once(monkeypatch, caplog):
-    """同一 seq 同一失败原因：只告警一次，后续重试进退避窗口被跳过。"""
     _insert_event(43504)
     _claim_guard(43504)
     monkeypatch.setattr(service, "_events_columns", lambda: set(), raising=False)
@@ -311,7 +263,6 @@ def test_repeated_failure_backs_off_and_logs_once(monkeypatch, caplog):
 
 
 def test_backoff_clears_after_success(monkeypatch, caplog):
-    """收敛成功即清空退避状态：修复/恢复后第一次重试立刻生效。"""
     _insert_event(43505)
     monkeypatch.setattr(service, "_events_columns", lambda: set(), raising=False)
 
@@ -330,12 +281,10 @@ def test_backoff_clears_after_success(monkeypatch, caplog):
             task_result_text="") is False
     assert service._cascade_in_backoff(43505) is True
 
-    # 退避窗口内重试被跳过（这是「不再周期重试」的机制本身）
     assert service._cascade_event_terminal_impl(
         db.cursor(), 43505, "completed", exit_code=0, task_status="completed",
         task_result_text="") is service.CASCADE_SKIPPED
 
-    # 模拟退避窗口到期（真实环境里由 60s 计时器到期）
     with service._CASCADE_FAIL_LOCK:
         service._CASCADE_FAIL_STATE[43505]["next"] = 0.0
     _flag["fail"] = False
@@ -348,11 +297,9 @@ def test_backoff_clears_after_success(monkeypatch, caplog):
     assert ok is True
     assert service._cascade_in_backoff(43505) is False, "收敛成功后必须清空退避状态"
 
-# ------------------------------------------------- ⑤ 退避跳过可见性（复审 R1）
 
 
 def test_backoff_skip_is_distinguishable_from_write_failure(monkeypatch):
-    """退避跳过 = 第三种状态：``bool()`` 为 False，但 ``is not False``（可区分）。"""
     _insert_event(43506)
     monkeypatch.setattr(service, "_events_columns", lambda: set(), raising=False)
 
@@ -374,7 +321,6 @@ def test_backoff_skip_is_distinguishable_from_write_failure(monkeypatch):
 
 
 def test_ignore_backoff_forces_same_round_retry(monkeypatch):
-    """复审 R2：``ignore_backoff=True`` 穿透退避窗口，同轮恢复瞬时故障。"""
     _insert_event(43507)
     monkeypatch.setattr(service, "_events_columns", lambda: set(), raising=False)
     _real = service._build_cascade_terminal_update
@@ -407,7 +353,6 @@ def test_ignore_backoff_forces_same_round_retry(monkeypatch):
 
 
 def test_sweeper_backoff_skip_logs_no_failure(monkeypatch, caplog):
-    """复审 R1：sweeper 退避中只打 debug，不计数失败、不再同轮降级重试。"""
     from src.domains.runtime.engine import cleanup
 
     _insert_event(43508)
@@ -431,7 +376,6 @@ def test_sweeper_backoff_skip_logs_no_failure(monkeypatch, caplog):
 
 
 def test_sweeper_degraded_retry_passes_ignore_backoff(monkeypatch, caplog):
-    """复审 R2：同轮降级重试显式 ``ignore_backoff=True``。"""
     from src.domains.runtime.engine import cleanup
 
     _insert_event(43509)
@@ -452,11 +396,9 @@ def test_sweeper_degraded_retry_passes_ignore_backoff(monkeypatch, caplog):
     assert _calls == [None, True], "主路径默认（未传）+ 降级重试必须强制穿透退避"
 
 
-# ------------------------------------------------- ⑥ 去重键/指标/Cap（复审 Optional）
 
 
 def test_new_exception_class_realerts_with_same_reason(monkeypatch, caplog):
-    """复审 Optional#3：同一 classify_failure 枚举下的新异常类必须重新告警。"""
     _insert_event(43510)
     monkeypatch.setattr(service, "_events_columns", lambda: set(), raising=False)
     _exc = {"e": TypeError("not all arguments converted")}
@@ -484,7 +426,6 @@ def test_new_exception_class_realerts_with_same_reason(monkeypatch, caplog):
 
 
 def test_raw_cursor_metric_counts_wrap(monkeypatch):
-    """复审 Optional#4：护栏命中必须进 ``grape_event_cascade_raw_cursor_total``。"""
     from src.domains.insight import observability as obs
     from src.kernel import cascade_converge_metrics as cm
 
@@ -499,14 +440,12 @@ def test_raw_cursor_metric_counts_wrap(monkeypatch):
 
 
 def test_fail_state_is_capped():
-    """复审 Nit#1：退避状态条目有上限，长跑进程不得无界累积。"""
     for _i in range(service._CASCADE_FAIL_STATE_MAX + 10):
         service._cascade_note_failure(900000 + _i, "completed", "update:db_error:X")
     assert len(service._CASCADE_FAIL_STATE) == service._CASCADE_FAIL_STATE_MAX
 
 
 def test_invalid_backoff_env_falls_back(monkeypatch):
-    """复审 Nit#2：非法 env 值回落默认，不让 import 期 ``float()`` 抛错。"""
     monkeypatch.setenv("CASCADE_FAIL_BACKOFF_BASE_SECONDS", "60s")
     assert service._cascade_backoff_seconds(
         "CASCADE_FAIL_BACKOFF_BASE_SECONDS", "60") == 60.0

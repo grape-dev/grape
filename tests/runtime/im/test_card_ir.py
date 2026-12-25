@@ -1,14 +1,3 @@
-"""Card IR 契约测试（Issue #1095）。
-
-验收对照：
-  1. 同一 IR fixture × 3 renderer：飞书 JSON 与迁移前等价（快照零漂移）、
-     钉钉无空按钮、文本渲染保留全部可见文本；
-  2. 空内容硬护栏（egress / DingtalkSender）；
-  3. 能力位断言 + 启动自检；
-  4. /repo /chat /task /help + autopilot 链路 IR 构造完整性（mock 驱动）；
-  6. degraded_by_reason 指标；
-  静态检查：业务层禁止 lark_md / behaviors / template 平台字段。
-"""
 import asyncio
 import json
 import os
@@ -48,10 +37,8 @@ from src.domains.runtime.im.channel.renderers.feishu import FeishuCardRenderer
 from src.domains.runtime.im.engine.egress import HandlerEgress
 from src.domains.runtime.im.engine.metrics import DEGRADED_REASONS, EngineMetrics
 
-# ---------------------------------------------------------------- fixtures
 
 def _repo_card_ir() -> Card:
-    """选仓库卡 IR（对应 handler_async._send_repo_card 迁移前形态）。"""
     items = ["owner/a（owner）", "owner/b（member）"]
     blocks = [text_block("列表文本")]
     for i in range(0, len(items), 3):
@@ -63,7 +50,6 @@ def _repo_card_ir() -> Card:
 
 
 def _autopilot_list_ir() -> Card:
-    """autopilot list 态卡 IR（v2 内联按钮 + 下拉）。"""
     return Card(
         title="任务产出 · demo",
         tone=Tone.DEFAULT,
@@ -100,7 +86,6 @@ REPO_CARD_SNAPSHOT = {
 }
 
 
-# ---------------------------------------------------------------- 动作语义
 
 def test_action_payload_positional_num_folds_into_cmd():
     assert action_payload(Action(id="bind", params={"num": 3})) == {"cmd": "/bind 3"}
@@ -117,10 +102,8 @@ def test_action_payload_plain_command():
     assert action_payload(Action(id="help")) == {"cmd": "/help"}
 
 
-# ---------------------------------------------------------------- 飞书 renderer（外观零漂移）
 
 def test_feishu_repo_card_matches_pre_migration_snapshot():
-    """迁移前后 JSON 等价（字段序无关）：选仓库卡快照断言。"""
     rendered = FeishuCardRenderer().render(_repo_card_ir()).payload
     assert rendered == REPO_CARD_SNAPSHOT
 
@@ -191,7 +174,6 @@ def test_feishu_fields_block():
     assert out["elements"][0]["fields"][0]["text"]["content"] == "**k**\nv"
 
 
-# ---------------------------------------------------------------- 钉钉 renderer
 
 def test_dingtalk_action_card_basic():
     card = simple_card("标题", "正文", Tone.DEFAULT)
@@ -200,7 +182,7 @@ def test_dingtalk_action_card_basic():
     ac = out["actionCard"]
     assert ac["title"] == "标题"
     assert "正文" in ac["text"]
-    assert not ac.get("btns")   # 无动作 → 无空按钮
+    assert not ac.get("btns")
 
 
 def test_dingtalk_url_button_and_param_action_degrades():
@@ -211,7 +193,7 @@ def test_dingtalk_url_button_and_param_action_degrades():
     rendered = DingtalkCardRenderer().render(card)
     ac = rendered.payload["actionCard"]
     assert ac["btns"] == [{"title": "打开", "actionURL": "https://example.com"}]
-    assert "回复 `/bind 1`" in ac["text"]          # 降级为命令提示（内容不丢）
+    assert "回复 `/bind 1`" in ac["text"]
     assert rendered.degraded == ["card_action_unsupported"]
 
 
@@ -221,7 +203,6 @@ def test_dingtalk_select_rendered_as_numbered_list():
     assert "1. finding one" in text
 
 
-# ---------------------------------------------------------------- 共享 text renderer
 
 def test_option_label_existing_number_not_double_numbered():
     card = Card(title="t", blocks=(
@@ -263,7 +244,6 @@ def test_text_renderer_url_action():
     assert "https://x" in text
 
 
-# ---------------------------------------------------------------- 能力位 + 启动自检
 
 def test_card_action_capability_bit_and_describe():
     assert Capability.CARD_ACTION == 1 << 8
@@ -282,9 +262,6 @@ def test_self_check_builtin_channels_clean():
     from src.domains.runtime.im.adapters.feishu.outbound import FEISHU_CAPABILITIES
     assert self_check_card_capabilities(
         {"feishu": FEISHU_CAPABILITIES, "dingtalk": DINGTALK_CAPABILITIES}) == []
-    # 非内置渠道声明 RICH_CARD 但无 renderer → 告警清单非空
-    # （Issue #1309：slack 已是内置渲染渠道；#1613：telegram 也已是内置渲染渠道，
-    #   改用仍未接入的 whatsapp 作反例）
     assert self_check_card_capabilities({"whatsapp": Capability.RICH_CARD}) != []
 
 
@@ -304,7 +281,6 @@ def test_card_ir_switch_default_on_and_env_off(monkeypatch):
     assert card_ir_enabled()
 
 
-# ---------------------------------------------------------------- egress 路由 + 硬护栏
 
 class _ReplierStub:
     def __init__(self, caps):
@@ -353,7 +329,7 @@ def test_egress_routes_card_ir_to_channel_renderer():
 
 
 def test_egress_falls_back_to_text_without_renderer_and_counts_degraded():
-    replier = _ReplierStub(Capability.TEXT)   # 无 RICH_CARD
+    replier = _ReplierStub(Capability.TEXT)
     m = _MetricsStub()
     eg = HandlerEgress(None, replier, metrics=m, card_renderer=None)
     ok = asyncio.run(eg.send_card(_ctx(), "msg1", _repo_card_ir(), chat_id="oc1"))
@@ -397,7 +373,7 @@ def test_egress_records_renderer_degraded_reasons():
 
 
 def test_update_card_by_token_preserves_renderer_degraded():
-    replier = _ReplierStub(Capability.TEXT | Capability.RICH_CARD)  # 无 MESSAGE_EDIT
+    replier = _ReplierStub(Capability.TEXT | Capability.RICH_CARD)
     m = _MetricsStub()
     eg = HandlerEgress(None, replier, metrics=m, card_renderer=DingtalkCardRenderer())
     card = simple_card("t", "b", Tone.DEFAULT, Action(id="bind", params={"num": 1}))
@@ -433,7 +409,6 @@ def test_egress_legacy_mode_renders_lark_dict_passthrough():
     assert api.card["schema"] == "2.0"
 
 
-# ---------------------------------------------------------------- DingtalkSender 空消息护栏
 
 def _dt_sender(monkeypatch=None):
     from src.domains.runtime.im.adapters.dingtalk.outbound import DingtalkSender
@@ -464,7 +439,7 @@ def test_dingtalk_sender_empty_text_is_failed_not_silent():
     res = asyncio.run(sender.send(_dt_out("")))
     assert not res.ok
     assert "empty content guard" in res.error
-    assert "text" not in sent   # 未发出空消息
+    assert "text" not in sent
 
 
 def test_dingtalk_sender_sends_action_card_payload():
@@ -523,10 +498,8 @@ def test_dingtalk_action_card_falls_back_to_robot_when_webhook_missing():
     assert "正文" in text and "打开: https://example.com" in text
 
 
-# ---------------------------------------------------------------- legacy dict 降级补齐按钮/下拉
 
 def test_flatten_card_keeps_buttons_and_select():
-    """附带缺陷修复：_flatten_card 不再丢按钮/下拉（保留动作命令提示）。"""
     from src.domains.runtime.im.engine.egress import _flatten_card
     card = {
         "header": {"title": {"content": "标题"}},
@@ -544,7 +517,6 @@ def test_flatten_card_keeps_buttons_and_select():
     assert "1. 选项一" in text
 
 
-# ---------------------------------------------------------------- metrics degraded_by_reason
 
 def test_metrics_degraded_by_reason_keys_and_bump():
     m = EngineMetrics()
@@ -570,7 +542,6 @@ def test_metrics_no_arg_record_degraded_still_counts():
     assert m.snapshot()["total_messages_degraded"] == 1
 
 
-# ---------------------------------------------------------------- 链路 mock 驱动（/repo /chat /task /help + autopilot）
 
 def _run_command(text):
     from src.domains.runtime.im.feishu_async import BotContext
@@ -656,7 +627,6 @@ def test_chat_chain_without_repo_sends_no_repo_card_ir():
 
 
 def test_autopilot_state_card_ir_roundtrip_to_legacy_json():
-    """autopilot 三态 IR → 飞书渲染 → 回调载荷可被既有 cmd 路由消费。"""
     from src.domains.runtime.im.handler_async import _autopilot_state_card
     info = {"task_name": "demo", "summary": "结论", "scenes": [
         {"scene_id": "s1", "name": "场景一"}],
@@ -672,7 +642,6 @@ def test_autopilot_state_card_ir_roundtrip_to_legacy_json():
         text = json.dumps(payload, ensure_ascii=False)
         for banned in ("behaviors_value_leak",):
             assert banned not in text
-        # 语义动作可映射回命令（回收侧零改动）
         assert "/finding-" in text
 
 
@@ -685,7 +654,6 @@ def test_bind_success_card_ir_and_renderer():
     assert out["elements"][0]["text"]["content"].startswith("**✅ 已绑定 `gitcode:owner/a`**")
 
 
-# ---------------------------------------------------------------- 静态检查：业务层禁平台字段
 
 _PLATFORM_FIELD_RE = re.compile(r"lark_md|behaviors|\"tag\"\s*:|'tag'\s*:|<font|<at")
 _BUSINESS_FILES = ["src/domains/runtime/im/handler_async.py",
@@ -694,20 +662,13 @@ _BUSINESS_FILES = ["src/domains/runtime/im/handler_async.py",
 
 @pytest.mark.parametrize("rel", _BUSINESS_FILES)
 def test_business_layer_has_no_platform_card_fields(rel):
-    """验收 6：业务层禁止出现 lark_md / behaviors / tag 等平台字段。"""
     source = (Path(ROOT) / rel).read_text(encoding="utf-8")
     matches = _PLATFORM_FIELD_RE.findall(source)
     assert not matches, f"{rel} 泄漏平台卡片字段：{sorted(set(matches))}"
 
 
-# ---------------------------------------------------------------- url 动作（跳转按钮）
 
 def test_feishu_v1_url_action_renders_jump_button():
-    """跳转型动作（查看 Issue）必须渲染成顶层 url 的跳转按钮。
-
-    回归：v1 渲染器曾把 url 动作也渲染成 value 回调按钮，链接整个丢掉 →
-    飞书里点「查看 Issue」不跳转，只回一个没人处理的 cmd（待审核/待澄清通知卡实障）。
-    """
     card = Card(title="❓ 需求待澄清", tone=Tone.WARNING, blocks=(
         text_block("请补充信息"),
         row_block(Action(id="open-issue", label="🔗 查看 Issue",
@@ -727,7 +688,6 @@ def test_feishu_v2_url_action_renders_open_url_behavior():
 
 
 def test_pending_review_notify_card_keeps_issue_link():
-    """待审核/待澄清通知卡的「查看 Issue」在飞书渲染结果里必须带链接。"""
     from src.domains.runtime.im.notify import build_cards_from_payload
 
     card, _ = build_cards_from_payload({

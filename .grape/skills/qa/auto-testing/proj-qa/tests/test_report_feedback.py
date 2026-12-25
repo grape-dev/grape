@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
-import report_feedback as rf  # noqa: E402
+import report_feedback as rf
 
 
 def args(**kw):

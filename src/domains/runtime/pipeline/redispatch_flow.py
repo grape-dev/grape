@@ -1,4 +1,3 @@
-"""Runtime redispatch flow business logic (Issue #7755)."""
 from __future__ import annotations
 
 from typing import Callable
@@ -19,7 +18,6 @@ def _redispatch_load_and_authorize(state):
     state.requeue_task = requeue_task
     state.get_task = get_task
 
-    # 1) 幂等：30s 内已重派过则拒绝
     try:
         from src.domains.mgmt.public import get_meta_value, set_meta_value
         state.set_meta_value = set_meta_value
@@ -39,16 +37,12 @@ def _redispatch_load_and_authorize(state):
 
     state.evt = ev._load_event(state.seq)
 
-    # Issue #6190：事件行 event_type 是复派发快照的真值；旧任务行在历史 a2a 复派发中可能为空，
-    # 不可用空串覆盖事件行，否则 DEVOPS_EVENT_TYPE 随本机直连/快照重建丢失。
     from src.domains.runtime.pipeline.event_pipeline import event_type_from_evt as _event_type_from_evt
     state._evt_row_type = _event_type_from_evt(state.evt)
 
     from src.api.deps import check_repo_write_access
     check_repo_write_access(state.user, state.evt.get("repo_key", "") or "", "repo.task.cancel")
 
-    # Issue #2075：已折叠终结的 Issue 拒绝重派/重放（覆盖人工补发路径）。守卫放在
-    # 鉴权之后——未授权请求不得先拿到 409 与承载 PR 信息，也不得先写 skip 审计。
     try:
         from src.domains.runtime.pr_issue_auto_close import (
             check_fold_terminal, fold_terminal_skip_result)
@@ -68,22 +62,18 @@ def _redispatch_load_and_authorize(state):
                 raise ev.HTTPException(status_code=409, detail=_fold_detail)
     except ev.HTTPException:
         raise
-    except Exception as _fold_e:  # noqa: BLE001 - 守卫失败按未命中放行
+    except Exception as _fold_e:
         ev.log.warning(f"[redispatch] folded-terminal check failed: {_fold_e}")
     return False, None
 
 
 def _redispatch_self_loop_and_dedup_guards(state):
 
-    # Issue #5207：无关联任务的路径也带默认绑定信息（有任务时下面按快照刷新）。
     _ = _blk = _cid4088 = _comment_evt_types_4088 = _evt_type_4088 = _gate4088 = _hit4088 = _msg = None
     _pj4088 = _pl_4088 = _prk4088 = _prov4088 = _self_service = _takeover_issue_id = _tko_issue_id = _tko_issue_raw = None
     _tko_repo_key = _tko_sess = _xid4088 = active_takeover_for = comment_dispatch_guard_allows_redispatch = None
     _, state._binding_info = ev._refresh_task_binding(None, state.evt, state.refresh_binding)
 
-    # Issue #2547：旧版入口审计留痕已移至出口包装（成功 redispatch/失败 redispatch_failed
-    # 复用与快照重建、终态重建、无关联任务重触发等分支全部收敛到这一处，避免只在
-    # 某个分支加判定而漏掉其余出口（重派会与本地接管会话双写同一 worktree）。
 
     _tko_repo_key = state.evt.get("repo_key", "") or ""
     _tko_issue_raw = state.evt.get("issue_id", "") or ""
@@ -107,23 +97,7 @@ def _redispatch_self_loop_and_dedup_guards(state):
                 "takeover_id": _tko_sess.get("id") or "",
             })
 
-    # 1.0a）自循环回声禁止经重派复活。
-    # 判定按本条事件现算，与首派同源：操作者命中 bot 名单（路径 A）或 user-token 仓里
-    # 操作者与主机账号同源且有在跑任务（路径 B）→ 拦；此外内容命中代发台账 → 拦
-    # （该内容是我们代发的，与操作者无关）。留痕只在判据此刻不可用时兜底，不因同一
-    # Issue 的历史留痕封禁同类型的正常事件。
-    #
-    # Issue #4965：拦截命中时提供 owner/维护者的受控清除分支
-    # （clear_self_loop=True + 必填 reason + 仓库 owner/维护者强校验）。被拦事件无 agent_task，
-    # 重派只能走 no-task 的 run_pipeline(replay=True)，故向本次重放传一次性放行坐标打破
-    # 「清除等重派成功 / 重派等清除标记」死锁（详见 _self_loop_replay_bypass）；重派成功后
-    # 再由 _run_redispatch 调 _finalize_self_loop_clear 清除标记并写审计（失败路径不删标记，
-    # 无需补偿，避免「已清除未重派」半完成态）。
-    # 未携带清除意图的调用仍 409 拒绝，并在错误体携带自助入口标识。
     _blk = ev._self_loop_block_info(state.evt)
-    # 仅在「确实被拦截 + owner/维护者校验通过 + 原因非空」时才授予一次性放行；
-    # 未拦截事件即使携带 clear_self_loop 也不放行（否则普通仓库成员可借清除参数
-    # 绕过重放期间的 self-loop/marker 护栏）。
     state._clear_authorized = False
     if _blk.get("blocked"):
         _self_service = ev._self_service_detail(state.seq, state.evt, state.user, _blk)
@@ -152,10 +126,6 @@ def _redispatch_self_loop_and_dedup_guards(state):
                 "code": 409, "message": _msg, "self_service": _self_service,
             })
 
-    # 1.0b）Issue #4088：评论族事件重派的派发幂等守卫——(repo, agent, comment_id)
-    # 命中且 event_seq 不同（跨 seq 重放）→ 拒绝重派并回显命中事件 seq（该评论
-    # 已有首派事件，重复重派会再次送达同一 Agent 产生重复回执）；同 seq（本事件
-    # 自身恢复）放行。无 cid / 非评论事件不拦截。
     _redispatch_comment_dispatch_guards(state)
     return False, None
 
@@ -246,9 +216,6 @@ def _redispatch_comment_dispatch_guards(state):
 
 def _redispatch_prepare_replay_task(state):
 
-    # 1.5）onboarding 主事件重派 → 任务级自愈（Issue #46 重构后兼容）：
-    #     历史 onboarding_exp/onboarding_explore 事件仍可能被 redispatch；onboarding 后端已改为「按模板创建标准任务」，
-    #     旧事件映射到新任务 type（onboarding_exp→experience，onboarding_explore→dev）后走 retry_onboarding_task 补建。
     _onb_target = _owner = _repo = retry_onboarding_task = split_owner_repo = tr = None
     _onb_target = (
         "experience" if state.evt.get("event_type") == "onboarding_exp"
@@ -275,8 +242,6 @@ def _redispatch_prepare_replay_task(state):
         if not (state._res or {}).get("ok"):
             raise ev.HTTPException(status_code=409, detail={"code": 409,
                 "message": f"引导重派失败：{(state._res or {}).get('reason', 'unknown')}"})
-        # Issue #2547：引导重派为任务级自愈（无新 agent 任务）——回执 task_id=None
-        # + note 说明，不再用 "(new)" 占位冒充任务 id。
         return True, ev._redispatch_success(None, (state._res or {}).get("seq", 0), original_seq=state.seq,
                                    note="onboarding 重派走任务级自愈重建，不产生新 agent 任务（task_id 为空）",
                                    **ev._redispatch_binding_extra(state._binding_info))
@@ -288,14 +253,10 @@ def _redispatch_prepare_replay_task(state):
         tr = state.c.fetchone()
         if tr:
             state.task_id, state.task_status, state._orig_rid = tr[0], tr[1] or "", tr[2] or 0
-    # Issue #521：回执 task_id 一律返回收敛后实际有效任务（queued 复用=原 ID，终态重建=新 ID）
     state._effective_task_id = state.task_id
     state._effective_engine_id = state._orig_rid if tr else 0
-    # Issue #4412（QA 第二轮）：终态重建时保存被取代的旧任务快照，供 retry_preview
-    # 保留历史 attempt/幂等键（见 _redispatch_success.prior_task）。
     state._prior_task = None
 
-    # 2.5) local_only：本机重试分支 — 强制使用原 runtime_id，跳过 pick_engine，不换机器
     return False, None
 
 
@@ -309,12 +270,6 @@ def _redispatch_local_only_branch(state):
 
 
 def _redispatch_converge_completed_task(state):
-    """Issue #587：事件仍活跃但关联任务已 completed → 按任务终态收敛，不重建任务。
-
-    重派语义是「重跑」，但已完成任务没有失败工作可重跑；若事件因回报丢失仍卡在
-    pending/running/dispatched，重建新任务会复制已完成的工作并丢失既有 A2A 交棒。
-    此处复用补偿收敛入口（事件置 completed + 释放 event_active_guard），回执标注未重建。
-    """
     if not state.task_id or str(state.task_status or "") != "completed":
         return False, None
     _evt_status = str((state.evt or {}).get("status") or "")
@@ -350,17 +305,14 @@ def _redispatch_task_dispatch(state):
 
 
 def _redispatch_finalize(state):
-    # 4) 事件状态回写 running（redispatch 语义：重置终态，允许重跑成功后 complete 覆盖）
     from src.domains.runtime.event_store import reset_event_terminal
     state.reset_event_terminal = reset_event_terminal
     state.reset_event_terminal(state.seq)
 
-    # Issue #2508：人工重派后重签任务级 tk_，不复用旧任务快照 token。
     from src.domains.runtime.engine.service import reissue_task_session_token
     state.reissue_task_session_token = reissue_task_session_token
     state._tok_reissue = state.reissue_task_session_token(state._effective_task_id, clear_on_failure=False)
 
-    # 5) 记录幂等时间戳
     try:
         from src.domains.mgmt.public import set_meta_value
         state.set_meta_value = set_meta_value
@@ -377,7 +329,6 @@ def _redispatch_finalize(state):
              f"degraded={int(bool(state._binding_info.get('binding_degraded')))}")
     ev.log.info(f"[redispatch] seq={state.seq} repo={state.evt['repo_key']} agent={state.evt['agent_type']} task={state._effective_task_id} by={state.user.get('username','')}")
     ev._mark_reissue_success(state.seq)
-    # Issue #2547：回执真实——只返回真实任务 id；空则 None（附 note），不再 "(new)" 占位
     if not state._effective_task_id:
         return True, ev._redispatch_success(None, state.seq,
                                    note="重派未产生新 agent 任务（事件级/引导级重建路径）",
@@ -401,7 +352,6 @@ def _redispatch_local_only_prepare(state):
         raise ev.HTTPException(status_code=404, detail={"code": 404,
             "message": "关联任务不存在，无法本机重试"})
     state.old, state._binding_info = ev._refresh_task_binding(state.old, state.evt, state.refresh_binding)
-    # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
     state._evt_type = state._evt_row_type or state.old.get("event_type") or ""
     state._orig_rid = state.old.get("runtime_id") or 0
     if not state._orig_rid:
@@ -419,15 +369,11 @@ def _redispatch_local_only_prepare(state):
     if not _rh or (_rh[0] or "") != "online" or not _rh[1]:
         raise ev.HTTPException(status_code=409, detail={"code": 409,
             "message": "原执行机器不可用（引擎下线或不健康），无法本机重试"})
-    # 远端引擎额外心跳校验
     state._cid = state.runtime_credential_id(state._orig_rid) or 0
     if state._cid > 0 and not _remote_runtime_ready(state._orig_rid):
         raise ev.HTTPException(status_code=409, detail={"code": 409,
             "message": "原执行机器不可用（远端引擎失联），无法本机重试"})
 
-    # Issue #521：旧任务仍为 queued → 同事务原子复用原任务行（同机重派不新建副本，
-    # 避免"旧 queued 行 + 新 queued 行"双可领取副本）。UPDATE 带 status='queued' 守卫，
-    # 窗口期被领取（rowcount=0）则落到下方快照重建分支按新状态处理，不留半状态。
     if (state.old.get("status") or "") == "queued":
         with state.db_lock:
             clq = state.db.cursor()
@@ -494,7 +440,6 @@ def _redispatch_local_only_prepare(state):
 def _redispatch_local_only_finish(state):
 
 
-    # 校验通过 → 复用原 task 快照参数 + 原 runtime_id 新建任务（不调 pick_engine）
     _is_plugin_mode = _pool_ids_l = _pool_sel_l = None
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode as _is_plugin_mode
     state._sid = state.old.get("issue_session_id") or ""
@@ -506,12 +451,8 @@ def _redispatch_local_only_finish(state):
     except Exception:
         state._cwd = state.old.get("cwd") or ""
     state._is_local_direct = (state._cid == 0)
-    # 重派丢 env 修复（2026-10-10 事故）：复用正常入队的 env 组装，不再传空 env_extra
-    # Issue #427：PR 订阅事件的 scene_id 列即订阅场景，作为 override 传入防止
-    # 重派 env 被重新解析回 Issue 场景；普通事件 scene_id 与 issue_id 解析同值
     from src.domains.runtime.pipeline.event_pipeline import build_task_env as _bte
     state._bte = _bte
-    # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
     state._rebuild_env = state._bte(repo_key=state.old.get("repo_key") or "",
                         agent_type=state.old.get("agent_type") or "",
                         issue_id=state.old.get("issue_id") or "",
@@ -520,14 +461,8 @@ def _redispatch_local_only_finish(state):
                         issue_number=state.old.get("issue_id") or "",
                         scene_id_override=ev._redispatch_scene_override(state.evt),
                         event_type=state._evt_type)
-    # [Issue #1208 补漏 2026-11-18] 本分支是 local_only「本机重试」，语义就是钉住原引擎、
-    # 不换机器，因此池列仍取旧任务快照（按场景改写圈池会与钉住的 runtime_id 打架：
-    # 场景切 selector 后原引擎不在标签命中集，bound claim 会被 selector 守卫 fail-closed）。
-    # 双池互斥由 enqueue_task 单点收口兜底（见 service.enqueue_task）。
     _pool_ids_l = state.old.get("pool_engine_ids") or ""
     _pool_sel_l = state.old.get("pool_selector") or ""
-    # Issue #2547：失败不吞——同机重试入队三段式收口（异常/未入队显式 409/500，
-    # 成功回执真实 task_id；字段组装收敛 _build_enqueue_kwargs 单一来源）
     state._new_task_id = ev._enqueue_task_verified(
         state.seq, **ev._build_enqueue_kwargs(
             state.old, runtime_id=state._orig_rid, cwd=state._cwd, env_extra=state._rebuild_env,
@@ -563,7 +498,6 @@ def _redispatch_local_only_finish(state):
             ev.log.info(f"[redispatch] seq={state.seq} local_only: direct execution started on rid={state._orig_rid}")
         except Exception as e:
             ev.log.warning(f"[redispatch] seq={state.seq} local_only: direct execution failed: {e}")
-    # 事件状态回写 running（redispatch 语义：重置终态，允许重跑成功后 complete 覆盖）
     from src.domains.runtime.event_store import reset_event_terminal
     state.reset_event_terminal = reset_event_terminal
     state.reset_event_terminal(state.seq)
@@ -607,12 +541,6 @@ def _redispatch_running_plugin_mode(state):
 
 
 def _first_claimable_engine(cursor, rows):
-    """重派选引擎与认领闸门同尺：跳过 backend/session/执行器/容量被拒的候选。
-
-    原来的 ``WHERE status='online' AND healthy=1`` 只看两列，会把 backend_status
-    =unavailable（熔断未到期）、session 通道熔断或 provider 容量满的引擎钉给任务，
-    而 claim 侧必然拒领 → 任务卡死到 stale。这里按 claim 的同一 helper 过滤。
-    """
     from src.domains.runtime.engine.claim_gate import engine_claim_block, runtime_probe_states
     from src.kernel.config import log
     _rows = list(rows or [])
@@ -625,7 +553,7 @@ def _first_claimable_engine(cursor, rows):
             continue
     try:
         _states = runtime_probe_states(cursor, _ids)
-    except Exception as e:  # noqa: BLE001 - 批量预取失败回落候选内单读
+    except Exception as e:
         log.debug(f"[redispatch] batch engine state prefetch failed: {e}")
         _states = {}
     _cap_cache: dict = {}
@@ -639,7 +567,7 @@ def _first_claimable_engine(cursor, rows):
             block = engine_claim_block(
                 cursor, _rid, include_worker=False, state=_states.get(_rid),
                 capacity_cache=_cap_cache)
-        except Exception as e:  # noqa: BLE001 - 单候选判定异常跳过，不影响其它候选
+        except Exception as e:
             log.debug(f"[redispatch] engine gate check failed for {row[0]}: {e}")
             continue
         if block.allowed:
@@ -657,7 +585,6 @@ def _redispatch_running_plugin_switch(state):
     release_busy_slot = None
     if state._is_plugin:
         _new_rid = 0
-        # Issue #5294：开关开启时不识别本机直连引擎——本分支不做本机回退、不触发直跑。
         _hide_local_engine = ev._local_engine_switch_on()
         with state.db_lock:
             c2 = state.db.cursor()
@@ -680,9 +607,6 @@ def _redispatch_running_plugin_switch(state):
                 _psel = _ptag_row[2] or ""
                 _task_repo = _ptag_row[3] or ""
                 _task_uid = _ptag_row[4] or 0
-            # Requeue
-            # Issue #3635：手工重派回队同样刷新 900s 硬窗口计时基线（与回收/回炉
-            # 各路径一致，防旧 created_at 在下一轮 sweep 立即误判死）。
             from src.domains.runtime.engine.service import _queued_baseline_set_fragment
             _qbs_sql, _qbs_param = _queued_baseline_set_fragment()
             c2.execute("UPDATE agent_tasks SET status='queued', started_at=NULL"
@@ -699,13 +623,6 @@ def _redispatch_running_plugin_switch(state):
                 if _old_rid_row and _old_rid_row[0]:
                     from src.domains.runtime.engine.service import release_busy_slot
                     release_busy_slot(_old_rid_row[0], cursor=c2)
-                # Reassign to an online engine with the right tag + scope isolation
-                # Prefer remote (credential_id > 0) so workers can claim; fall back to local direct
-                # pool_engine_ids 非空 → 限定场景绑定的引擎列表（与首次派发一致）
-                # pool_engine_ids 为空 → 加 scope 过滤（与 claim_by_tag 对齐）
-                # [#1208 selector 重派修复 2026-11-11 ②贴证旁路] selector 任务跳过
-                # tag+scope 贴证（该 SQL 无 selector 圈池，会旁路 claim 侧 selector 守卫）；
-                # 置 runtime_id=0 → claim_by_tag 的 _selector_guard_blocks 圈池认领。
                 if _psel:
                     c2.execute("UPDATE agent_tasks SET runtime_id=0 WHERE id=?", (state.task_id,))
                     ev.log.info(f"[redispatch] seq={state.seq} plugin: selector task {state.task_id} "
@@ -730,8 +647,6 @@ def _redispatch_running_plugin_switch(state):
                     )
                     _new_rid_row = _first_claimable_engine(c2, c2.fetchall() or [])
                     if not _new_rid_row and not _hide_local_engine:
-                        # No remote engine with this tag, try local direct
-                        # （Issue #5294：开关开启时不回退本机直连——见下方 else）
                         c2.execute(
                             "SELECT ar.id, ar.credential_id FROM agent_runtimes ar "
                             "JOIN engine_capabilities ec ON ec.runtime_id=ar.id AND ec.enabled=1 "
@@ -750,8 +665,6 @@ def _redispatch_running_plugin_switch(state):
                     else:
                         c2.execute("UPDATE agent_tasks SET runtime_id=0 WHERE id=?", (state.task_id,))
                         if _hide_local_engine:
-                            # Issue #5294：本机引擎识别已关闭 → 无远端候选即 engine_unavailable，
-                            # 显式点明开关，不再回退本机直跑（runtime_id=0 等远端认领/前端可见）。
                             ev.log.warning(
                                 f"[redispatch] seq={state.seq} plugin: no remote engine with tag={_ptag} "
                                 f"(engine_unavailable); local engine recognition disabled by "
@@ -824,8 +737,6 @@ def _redispatch_running_after_plugin(state):
                     agent_type=state.evt.get("agent_type") or ""):
                 ev.log.info(f"[redispatch] seq={state.seq} plugin: pipeline/node/requeued emitted, task={state.task_id}, tag={state.evt['agent_type']}")
     except Exception as e:
-        # 事件构造/取总线等前置步骤异常同样不得静默（保持既有 WARNING 前缀，
-        # 便于 Loki 既有查询口径继续命中）。
         ev._plugin_emit_fail("emit_error")
         ev.log.warning(f"[redispatch] plugin event emit failed: {type(e).__name__}: {e} "
                     f"reason=emit_error seq={state.seq} task_id={state.task_id or '-'} "
@@ -843,17 +754,12 @@ def _redispatch_queued_task_reuse(state):
 
 
 def _redispatch_queued_task_reuse_rebind(state):
-    # Issue #521：queued 任务重派 → 同一事务内原子复用原任务行（更新 runtime_id 等派发目标字段）。
-    # 旧实现把 queued 落入"终态/缺失"分支：enqueue 新任务 + 保留旧 queued 行 → 同一事件两个
-    # 可领取副本，且回执仍返回旧 task_id。复用原行天然无双副本、无 ID 漂移；env/prompt/skill/
-    # pool 快照保持首次派发原值不动（queued 行尚未执行，无漂移风险）。
     _json_q = _q_bare = _q_is_plugin = _q_ph = _q_pool_eids = _q_raw = _q_repo = _q_reused = None
     _q_row = _q_scope_extra = _q_scope_params = _q_sr = _q_uid = cq = cqs = None
     state.old = state.get_task(state.task_id)
     if not state.old:
         raise ev.HTTPException(status_code=404, detail={"code": 404, "message": "关联任务不存在，无法重派"})
     state.old, state._binding_info = ev._refresh_task_binding(state.old, state.evt, state.refresh_binding)
-    # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
     state._evt_type = state._evt_row_type or state.old.get("event_type") or ""
     try:
         from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode
@@ -862,14 +768,10 @@ def _redispatch_queued_task_reuse_rebind(state):
     except Exception:
         _q_is_plugin = False
     state._q_rid = state.old.get("runtime_id") or 0
-    # Issue #5294：开关开启时不识别本机直连引擎——旧的本机绑定不再有效（置 0 重新贴证 /
-    # 显式失败），池内选台不回退本机，也不触发本地直跑。
     state._q_hide_local = ev._local_engine_switch_on()
     if state._q_hide_local and ev._runtime_is_local_direct(state._q_rid):
         state._q_rid = 0
     if _q_is_plugin and (state.old.get("pool_tag") or ""):
-        # 池任务：按 tag+scope 重新选定在线引擎（与 dispatched/running 重派分支口径一致）；
-        # 选不到 → runtime_id=0 贴证广播，等池内引擎 claim_by_tag 认领（#253 语义，绑定字段不动）
         _q_pool_eids = []
         try:
             import json as _json_q
@@ -902,7 +804,6 @@ def _redispatch_queued_task_reuse_rebind(state):
                 )
                 _q_row = _first_claimable_engine(cq, cq.fetchall() or [])
                 if not _q_row and not state._q_hide_local:
-                    # Issue #5294：开关开启时不回退本机直连（远端无候选即 engine_unavailable）
                     cq.execute(
                         "SELECT ar.id FROM agent_runtimes ar "
                         "JOIN engine_capabilities ec ON ec.runtime_id=ar.id AND ec.enabled=1 "
@@ -948,7 +849,6 @@ def _redispatch_queued_task_reuse_rebind(state):
                 state._q_rid = 0
         if not state._q_rid and not _q_is_plugin:
             raise ev.HTTPException(status_code=409, detail={"code": 409, "message": "无可用引擎，无法重派"})
-    # 原子收敛：单事务校验仍为 queued 并复用原任务行（防领取竞态；被领取 → 409，无半状态）
     with state.db_lock:
         cq = state.db.cursor()
         cq.execute(
@@ -968,8 +868,6 @@ def _redispatch_queued_task_reuse_rebind(state):
 def _redispatch_queued_task_reuse_direct_trigger(state):
     _q_be = _q_evt = _q_rk = None
     ev.log.info(f"[redispatch] seq={state.seq} queued reuse: task {state.task_id} reassigned rid={state._q_rid}")
-    # 本机 direct 引擎（cid=0 且 rid>0）→ 直接触发执行，复用行无需 worker 认领
-    # （Issue #5294：开关开启时不识别本机直连 → 不触发本地直跑）
     if state._q_rid > 0 and not state._q_hide_local:
         try:
             from src.domains.runtime.engine.service import runtime_credential_id
@@ -1057,21 +955,15 @@ def _redispatch_resolve_replay_prompt(state):
 
 
 def _redispatch_reuse_task_pool_binding(state):
-    # Issue #5207：终态重建前按 refresh_binding 刷新 skill/prompt 快照。
     _auth_253 = _env = _fail_evt_sel = _fail_scene_all_offline = _msg_541 = _pool_log_253 = _pool_only_253 = _scene_253 = None
     _scene_uid_253 = _sel_dead_253 = _sr = scene_dispatch_failure_reason = None
     state.old, state._binding_info = ev._refresh_task_binding(state.old, state.evt, state.refresh_binding)
     state._sid = state.old.get("issue_session_id") or ""
     _env = {}
-    # ===== Issue #253 改动1：重派贴证 — 绑定从 issue 场景重读（不抄旧任务快照）=====
-    # 终态重建的新任务此前不带 pool_engine_ids：绑定引擎查询瞬时落空 → _rid=0
-    # 按「场景现行配置」成对解析——只重读 id 池 + 透传旧快照 selector 会让场景改模式后的
     state._pool_253 = ""
     state._pool_253_authoritative = False
     state._pool_ids_253, state._rp_sel_253, _scene_253, _scene_uid_253, _auth_253 = \
         ev._redispatch_pool_columns(state.old)
-    # Issue #5294：开关开启时不识别本机直连引擎——旧绑定/贴证链不得再把任务
-    # 落到 credential_id=0 行并直跑（本机 local_claimer 已停止认领）。
     state._hide_local_engine_253 = ev._local_engine_switch_on()
     if state._pool_ids_253 is None:
         from src.domains.runtime.pipeline.event_pipeline import _fail_scene_all_offline
@@ -1092,13 +984,10 @@ def _redispatch_reuse_task_pool_binding(state):
     state._pool_253 = state._pool_ids_253 or ""
     state._pool_253_authoritative = _auth_253
     if state.refresh_binding and _auth_253:
-        # Issue #5207：场景权威重读成功 → engine 绑定来源标 refreshed。
         state._binding_info["engine_source"] = "refreshed"
     _pool_log_253 = ev._redispatch_pool_log_line(state.old, state._rp_sel_253, state._pool_253, _scene_253)
     if _pool_log_253:
         ev.log.info(f"[redispatch] seq={state.seq} {_pool_log_253}")
-    # selector 轨入队前零命中校验（与首次派发 _scene_pool_gate 同尺）：命中 0 台
-    # 健康引擎则不入队、事件立即 failed + 409，而不是 queued 挂到 120s 降级判死。
     if state._rp_sel_253:
         _sel_dead_253 = ev._redispatch_selector_zero_hit(
             state._rp_sel_253, state.old.get("agent_type") or "",
@@ -1110,33 +999,15 @@ def _redispatch_reuse_task_pool_binding(state):
                                 "target_stage": "redispatch"})
             raise ev.HTTPException(status_code=409, detail={
                 "code": 409, "message": _sel_dead_253})
-    # 重派时重新解析路由：旧 task 快照的 runtime_id 可能为 0（120s 超时回收产物）。
-    # fallback 链：task.runtime_id → session.runtime_id → 拒派。
     state._rid = state.old.get("runtime_id") or 0
-    # Issue #5294：开关开启时旧的本机直连绑定失效（置 0 → 重新贴证 / 显式失败，
-    # 绝不把任务交给已停止认领的本机并直跑）。
     if state._hide_local_engine_253 and ev._runtime_is_local_direct(state._rid):
         state._rid = 0
-    # [#1208 selector 重派修复 2026-11-11 ②贴证旁路] selector 任务跳过贴证链
-    # （old.runtime_id→session→pick_engine 全程无视 selector 圈池，实测 selector
-    # 任务重派被贴证到本机 global 引擎并直跑，claim 侧 selector 守卫被完全旁路）。
-    # _rid=0 = 贴证广播合法结局（#521 守卫只入队不直跑），入队后由 claim_by_tag
-    # 的 selector 守卫（service._selector_guard_blocks）圈池认领——与首次派发同尺。
-    # [Issue #1208 补漏第二轮] 贴证闸门一律按**生效池模式**判定（selector 生效 /
-    # 场景权威 id 池），不再看旧任务快照 old.get("pool_selector")：
-    #   D-1 selector 生效但快照 selector 空 → 旧键放行 session/pick_engine/tag 贴证，
-    #       任务被钉在池外引擎（selector 守卫 fail-closed）→ 卡死；
-    #   D-2 场景切 id 池且快照 selector 非空 → 旧键让三条闸门全部跳过，沿用旧
-    #       runtime_id，旧引擎不在新池内 → 名单守卫 fail-closed → 卡死。
     state._sel_mode_253 = bool((state._rp_sel_253 or "").strip())
     _pool_only_253 = ev._redispatch_claims_by_pool(
         state._rp_sel_253, state._pool_ids_253, _auth_253, state.is_plugin_mode())
     if _pool_only_253:
         state._rid = 0
-    # [selector 修复补丁] _rid=0 后不得进 fallback 链（session→pick_engine 会
-    # 重新选台无视圈池，实测又贴证到本机 2 直跑）——池任务保持 0 等认领
     if not state._rid and not _pool_only_253:
-        # task runtime_id=0 → 查 session 主引擎
         try:
             with state.db_lock:
                 state.c3 = state.db.cursor()
@@ -1147,7 +1018,6 @@ def _redispatch_reuse_task_pool_binding(state):
                     state._rid = _sr[0]
         except Exception:
             pass
-    # [selector 修复补丁] 无条件 pick_engine 也会覆盖 _rid → selector 任务跳过
     if not _pool_only_253:
         try:
             from src.domains.runtime.engine.engine_select import pick_engine
@@ -1159,17 +1029,9 @@ def _redispatch_reuse_task_pool_binding(state):
 
 
 def _redispatch_reuse_task_plugin_select(state):
-    # Plugin mode: prefer an engine that has the matching tag + scope isolation
-    # pool_engine_ids 非空 → 限定场景绑定的引擎列表（与首次派发一致）
-    # pool_engine_ids 为空 → 加 scope 过滤（与 claim_by_tag 对齐）
-    # Issue #253 改动1：重读绑定 authoritative 时以场景为准（快照里的 pool 残值可能已被
-    # 撕证/中间代任务写空，以旧快照过滤会回到"凭运气"）；无绑定时才看快照值（兼容空场景）。
-    # 场景权威 id 池轨仍走这里（#253 本机直跑路径）：下方在 _pool_253 名单内定向
-    # 贴证，不会落到池外；selector 轨才整段跳过（保持 _rid=0 由 selector 守卫认领）。
     _cid_guard2 = _json_pe2 = _old_pool_eids = _old_repo = _old_uid = _ph2 = _raw = _repo_bare2 = None
     _scope_extra2 = _scope_params2 = _tagged_rid = None
     if state.is_plugin_mode() and state.old.get("pool_tag") and not state._sel_mode_253:
-        # [selector 修复补丁] tag-SQL 贴证同样无视圈池 → selector 任务跳过（保持 _rid=0 等认领）
         try:
             _old_pool_eids = []
             import json as _json_pe2
@@ -1230,13 +1092,8 @@ def _redispatch_reuse_task_plugin_select(state):
     except Exception:
         state._cwd = state.old.get("cwd") or ""
 
-    # Always enqueue (stores full prompt + env), then trigger direct if local
-    # 重派丢 env 修复（2026-10-10 事故）：复用正常入队的 env 组装，不再传空 env_extra
-    # Issue #427：PR 订阅事件的 scene_id 列即订阅场景，作为 override 传入防止
-    # 重派 env 被重新解析回 Issue 场景；普通事件 scene_id 与 issue_id 解析同值
     from src.domains.runtime.pipeline.event_pipeline import build_task_env as _bte
     state._bte = _bte
-    # Issue #6190：旧任务行 event_type 可能为空（历史 a2a 复派发），按事件行补真值。
     state._evt_type = state._evt_row_type or state.old.get("event_type") or ""
     state._rebuild_env = state._bte(repo_key=state.old.get("repo_key") or "",
                         agent_type=state.old.get("agent_type") or "",
@@ -1246,9 +1103,6 @@ def _redispatch_reuse_task_plugin_select(state):
                         issue_number=state.old.get("issue_id") or "",
                         scene_id_override=ev._redispatch_scene_override(state.evt),
                         event_type=state._evt_type)
-    # Issue #5934：把 prompt 来源/兜底失败原因随任务下发，依赖校验在
-    # BLOCKED_CONFIG 时据此输出 prompt_source / fallback_missed_reason
-    # 诊断（env_extra 值必须是字符串，故用 JSON 文本）。
     try:
         if isinstance(state._rebuild_env, dict):
             state._rebuild_env["_GRAPE_PROMPT_DIAG"] = state._json.dumps({
@@ -1257,11 +1111,6 @@ def _redispatch_reuse_task_plugin_select(state):
             }, ensure_ascii=False)
     except Exception as _pde:
         ev.log.warning(f"[redispatch] seq={state.seq} prompt diag inject failed: {_pde}")
-    # Issue #2547：失败不吞——终态重建入队三段式收口（异常/未入队显式
-    # 409/500 + 后置校验；字段组装收敛 _build_enqueue_kwargs 单一来源）
-    # pool 三字段按 [#1208 补漏 2026-11-18] 成对解析口径透传
-    # （selector 模式=id 池空；id/uid 模式=selector 空），快照 selector
-    # 原样透传会让场景改模式后的重派任务互斥死锁或退化成广播。
     state._new_task_id = ev._enqueue_task_verified(
         state.seq, **ev._build_enqueue_kwargs(
             state.old, runtime_id=state._rid, cwd=state._cwd, env_extra=state._rebuild_env,
@@ -1270,24 +1119,16 @@ def _redispatch_reuse_task_plugin_select(state):
             pool_selector=state._rp_sel_253,
             pool_explicit=(1 if (state._pool_253_authoritative and state._pool_ids_253) else None),
             event_type=state._evt_type))
-    # Issue #2547 QA Spec-2：出口防御守卫——收口被旁路/契约破坏（返回空）
-    # 直落出口时，先于 reset_event_terminal 与幂等时间戳触发 500，事件保持
-    # 原终态语义，不再产生「悬挂 running + 500」。
     if not state._new_task_id:
         raise ev.HTTPException(status_code=500, detail={"code": 500,
             "message": f"重派出出口缺少有效任务 id（seq={state.seq}，入队收口被旁路）"})
     state._effective_task_id = state._new_task_id
     state._effective_engine_id = state._rid
-    # Issue #4412（QA 第二轮）：旧任务快照交给回执，retry_preview 基于
-    # 旧任务生成（historical_attempts / 幂等键不随新任务归零）。
     state._prior_task = state.old
     return False, None
 
 
 def _redispatch_reuse_task_enqueue_direct(state):
-    # Issue #4933：仅当被重派的旧任务**本身带 resume-from-cascade 标记**
-    # （即系统 report_missing 级联取消，而非用户主动终止）时，才给新任务
-    # 补写同一溯源标记。用户取消的旧任务无标记 → 新任务照常执行但不复活。
     _cr = None
     if (state.task_status or "") == "cancelled":
         try:
@@ -1297,12 +1138,8 @@ def _redispatch_reuse_task_enqueue_direct(state):
                     state._new_task_id,
                     reason=f"redispatch of cascade-cancelled task {state.task_id}",
                     trigger="events_redispatch", only_cancelled=False)
-        except Exception as _cme:  # noqa: BLE001 - 标记失败不阻断重派
+        except Exception as _cme:
             ev.log.warning(f"[redispatch] seq={state.seq} mark resume-from-cascade failed: {_cme}")
-    # If local direct engine, trigger direct execution (no worker will claim)
-    # Issue #253 改动1 守卫：_rid=0 时禁止触发直跑。runtime_credential_id(0) 返回 None，
-    # None or 0 → _cid=0 → _is_local_direct 误判 True → 空 engine_id=0 直跑。
-    # 现贴证广播下 _rid=0 是合法结局（等绑定引擎认领），必须只入队不直跑。
     if state._is_local_direct and state._new_task_id and state._rid > 0:
         try:
             from src.domains.runtime.engine.direct_executor import _execute_agent, start_direct_agent
@@ -1336,7 +1173,6 @@ def _redispatch_reuse_task_enqueue_direct(state):
 
 
 def _redispatch_rebuild_without_task(state):
-    # 无关联任务（引擎不可用时未创建 task 快照的历史事件）
     _a2a_res = _dispatch_pr_subscription_redispatch = _event_type = _fake_raw = _header = _header_map = _issue_id = _mark_redisp = None
     _payload = _rp = _rp_result = _scene_id = _tm = None
     _event_type = state.evt.get("event_type", "unknown")
@@ -1372,13 +1208,10 @@ def _redispatch_rebuild_without_task(state):
             raise ev.HTTPException(status_code=500, detail={"code": 500, "message": f"重派异常: {str(e)[:100]}"})
 
     if _event_type == "a2a_event":
-        # Issue #4345：候选探测 + 错误逐档映射已收敛到 _redispatch_a2a_event。
         _a2a_res = ev._redispatch_a2a_event(state.seq, state.evt)
         _a2a_res.update(ev._redispatch_binding_extra(state._binding_info))
         return True, _a2a_res
 
-    # 非 A2A 事件：从 events 表恢复参数重走 run_pipeline
-    # 构建最小 webhook evt，复用 run_pipeline 路由+引擎选择+入队/执行
     try:
         from src.domains.runtime.pipeline.event_pipeline import run_pipeline as _rp
         _payload = state.evt.get("payload_raw") or state.evt.get("payload") or "{}"

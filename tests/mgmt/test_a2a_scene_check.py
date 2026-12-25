@@ -1,8 +1,3 @@
-"""A2A 场景节点校验测试（a2a-scene-node-check-fix-design.md）。
-
-覆盖：项目场景空 nodes → 拦截；含 coding → 放行；无项目场景行 → 官方判（cloud-native-cli/含 coding）；
-跨仓库同 scene_id 隔离（按 repo_key）。直接测 `_scene_node_check`（DB 落库驱动）。
-"""
 import os
 import sys
 import json
@@ -25,8 +20,6 @@ REPO2 = "gitcode:org/b"
 
 @pytest.fixture(autouse=True)
 def _clean():
-    # Issue #568: _scene_node_check 节点来源统一走 get_pipeline_config（进程级缓存），
-    # 原直接 SQL 读取无缓存——种子数据用裸 SQL 写入，需配套失效缓存避免跨用例串扰
     from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     invalidate_scene_cache()
     with db_lock:
@@ -83,7 +76,6 @@ def test_t2b_project_scene_without_coding_blocks_even_with_other_nodes():
 
 
 def test_t3_no_project_scene_falls_back_to_official():
-    # scene_id=cloud-native-cli 官方含 coding 且无该项目场景行 → 放行（回退语义）
     _set_issue(REPO, 4, "cloud-native-cli")
     ck = _scene_node_check(REPO, 4, "coding")
     assert ck["scene_id"] == "cloud-native-cli"
@@ -92,17 +84,13 @@ def test_t3_no_project_scene_falls_back_to_official():
 
 def test_t4_cross_repo_same_scene_id_isolated():
     _set_issue(REPO, 5, "scene-x")
-    _set_scene(REPO, "scene-x", [{"id": "coding"}])          # repo A 含 coding
+    _set_scene(REPO, "scene-x", [{"id": "coding"}])
     _set_issue(REPO2, 5, "scene-x")
-    _set_scene(REPO2, "scene-x", [])                          # repo B 空
+    _set_scene(REPO2, "scene-x", [])
     assert _scene_node_check(REPO, 5, "coding")["in_scene"] is True
     assert _scene_node_check(REPO2, 5, "coding")["in_scene"] is False
 
 @pytest.fixture(autouse=True, scope="module")
 def _restore_shared_db_env():
-    """混跑污染修复（D46/S68）：模块级私有库 env 全程不恢复——本文件跑完后，
-    后续任何按 env 重开连接的导入/reload 全部错开共享测试库（实测混跑
-    no such table / locked 族）。用例结束后恢复 conftest 的共享库路径。
-    本文件自身用例在 fixture 生效前已绑定各自连接，不受影响。"""
     yield
     os.environ["DEVOPS_DB_PATH"] = os.path.join(ROOT, "data", "test_sessions.db")

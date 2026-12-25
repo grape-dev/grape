@@ -1,14 +1,3 @@
-"""Issue #4410：工作区分叉自愈对齐 + 同 Issue 连续同因失败升级。
-
-现场（Loki，24h）：`workspace baseline mismatch ... reason=diverged` 220 条（约占任务
-失败 44%），`reuse_branch_aligned` 恒 0，同一 Issue 被逐轮重派。四条契约：
-
-1. 作者类 coding 分支「既 ahead 又 behind 且未推送」不再直接 failed：先落
-   `refs/grape-preserved/issue-N-<sha12>`，再 rebase 对齐；冲突才保留旧树 + 升级；
-2. 派发前预检：`behind > 阈值` 先对齐再派，日志区分 `precheck_aligned` / `gate_blocked`；
-3. 同 Issue 连续 2 次同因失败 → needs-human + im 告警 + 暂停自动重派；同 task 去抖；
-4. 失败日志/落库含 expected 基线 tip sha 与生成时间。
-"""
 import json
 import logging
 import os
@@ -33,11 +22,9 @@ BASELINE_TEXT = (
 )
 
 
-# ===================== service：连续同因失败升级 =====================
 
 @pytest.fixture
 def escalate_env(monkeypatch):
-    """隔离升级侧的副作用：标签 / 暂停 / im 全部打桩并记录调用。"""
     calls = {"label": [], "pause": [], "im": [], "metric": 0}
 
     def _label(repo_key, issue_num, label="needs-human"):
@@ -143,7 +130,6 @@ class TestBaselineEscalation:
         assert len(escalate_env["im"]) == 1
 
     def test_same_task_failure_deduped(self, escalate_env):
-        """同一 task 重复上报同因失败（#4233 同秒双发）只计一次 → 不误升级。"""
         _insert_event(44190)
         _insert_task("t_4410_same", 44190)
         with db_lock:
@@ -164,7 +150,6 @@ class TestBaselineEscalation:
         assert rec["escalate"] is True
         service._escalate_baseline_issue({"repo_key": REPO}, {"issue": NUM}, rec)
         assert len(escalate_env["label"]) == 1
-        # reason 变化 → 链重置，升级标记随状态条目重建而清除
         rec2 = service._record_baseline_failure(NUM, "head_unreachable", task_id="t3")
         assert rec2["count"] == 1 and rec2["escalate"] is False
         assert rec2["escalated"] is False
@@ -208,14 +193,12 @@ class TestBaselineEscalation:
         assert failed, "必须产出 Task failed 日志行"
         assert "expected_baseline_tip=0a1b2c3d4e5f" in failed[-1]
         assert "expected_baseline_tip_at=2026-11-25T17:05:00+08:00" in failed[-1]
-        # 无 tip 信息时字段仍在（空串），不破坏 #4023 的六要素 round-trip 契约
         plain = WorkspaceBaselineError(NUM, PATH, "main", "feat/x@abc", 1, 1, "diverged")
         assert plain.to_dict()["expected_baseline_tip"] == ""
         assert "expected_baseline_tip=" not in plain.format_one_line()
 
 
 class TestEscalationLabelWrite:
-    """needs-human 标签写路径（不触网：桩化 get_issue/_request）。"""
 
     def test_idempotent_when_label_present(self, monkeypatch):
         client = VcsApiClient("gitcode", "tok", "owner", "repo")
@@ -270,7 +253,6 @@ class TestEscalationLabelWrite:
         assert _issue_label_names(None) == []
 
 
-# ===================== repogit：预检 + 闸门口径 =====================
 
 GR = "gitcode:owner/repo"
 
@@ -399,11 +381,6 @@ class TestPrecheck:
         assert any("reason=dirty" in m for m in msgs)
 
 class TestNeedsHumanLabelWiring:
-    """C1 复审：标签写路径的 provider 必须是平台标识字符串。
-
-    只桩化 TokenResolver / VcsApiClient（不发网络请求），**不桩**
-    ``_mark_issue_needs_human_label`` 本身——断言的正是它传给客户端的实参形态。
-    """
 
     def test_provider_passed_to_client_is_platform_string(self, monkeypatch):
         import src.domains.runtime.vcs.api_client as api_mod
@@ -446,7 +423,6 @@ class TestNeedsHumanLabelWiring:
 
 
 class TestPrecheckGuards:
-    """R1/R2 复审：预检只作用于归属/分支校验通过后的工位，且豁免 inspector。"""
 
     def test_precheck_runs_with_repo_lock_released(self, git_env, monkeypatch):
         orig = repogit.precheck_baseline_alignment
@@ -531,7 +507,6 @@ class TestPrecheckGuards:
             "feat/issue-4410-pr-7"
 
     def test_unhealable_conflict_rebased_once_per_dispatch(self, git_env, monkeypatch):
-        """O2 复审：预检失败后建树后对齐/闸门不再重复 rebase（1 次尝试、指标不放大）。"""
         monkeypatch.setenv("GRAPE_BASELINE_PRECHECK_BEHIND_THRESHOLD", "1")
         wt = _wt()
         with open(os.path.join(wt, "a.txt"), "w", encoding="utf-8") as f:

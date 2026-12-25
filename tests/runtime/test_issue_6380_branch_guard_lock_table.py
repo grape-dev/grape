@@ -1,11 +1,3 @@
-"""Issue #6380：缺 distributed_locks 表时的启动期自检、探针与幂等补建。
-
-覆盖路径（缺表时分支守卫一律 fail-closed 由 Issue #7595 的守卫重写统一承担）：
-1. 迁移幂等补建表 → 重复执行无副作用，post_check 通过；
-2. 启动自检在缺表时产生 ERROR 并回传缺失表名（供健康检查降级）；
-3. 探针 ``distributed_locks_present()`` 三态（在场 / 缺失 / 不可用）；
-4. readiness 三态（ok / missing+degraded / unknown）与探测异常降级。
-"""
 import contextlib
 import sqlite3
 
@@ -30,7 +22,6 @@ class _LogRecorder:
 
 
 def _db_pair_sqlite(path):
-    """db_pair 桩：返回 sqlite 连接 + 空锁上下文。"""
     @contextlib.contextmanager
     def _lock():
         yield
@@ -57,13 +48,11 @@ def test_migration_creates_table_idempotently(tmp_path, monkeypatch):
     mig._ensure_distributed_locks_table()
     assert schema_probe.relation_kind(conn.cursor(), "distributed_locks") == "table"
 
-    # 重跑无副作用（IF NOT EXISTS），post_check 仍通过
     mig._ensure_distributed_locks_table()
     mig._verify_distributed_locks_table()
     assert schema_probe.relation_kind(conn.cursor(), "distributed_locks") == "table"
 
 
-# ===================== 2. 启动自检 =====================
 
 def test_startup_selfcheck_logs_error_and_reports_missing(monkeypatch):
     import src.api.db_setup as ds
@@ -81,7 +70,6 @@ def test_startup_selfcheck_logs_error_and_reports_missing(monkeypatch):
         "探测不可用按未知处理，不误报缺失")
 
 
-# ===================== 3. 探针三态 =====================
 
 def test_distributed_locks_present_tri_state(tmp_path, monkeypatch):
     from src.domains.runtime import schema_probe
@@ -102,13 +90,11 @@ def test_distributed_locks_present_tri_state(tmp_path, monkeypatch):
         "探测不可用返回 None（未知），不得误报缺失")
 
 
-# ===================== 4. readiness 三态 =====================
 
 _LOOPBACK = {"X-Forwarded-For": "127.0.0.1"}
 
 
 def _readiness_client(monkeypatch, probe):
-    """搭一个最小 readiness app：db/tables 探测打桩，只观察 distributed_locks 分支。"""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -118,7 +104,6 @@ def _readiness_client(monkeypatch, probe):
     monkeypatch.setattr(schema_probe, "distributed_locks_present", probe)
     monkeypatch.setattr("src.domains.runtime.public.health_task_rows_total",
                         lambda: 0)
-    # 隔离其它 readiness 信号：只断言 distributed_locks 分支对 status 的作用
     monkeypatch.setattr(sc, "_observability_readiness_fields",
                         lambda app, checks, status: (status, {}))
     monkeypatch.setattr(sc, "_gsb_selftest_strict_ready", lambda: False)
@@ -131,7 +116,6 @@ def _readiness_client(monkeypatch, probe):
         def __exit__(self, *a):
             return False
 
-    # TestClient 在另一个事件循环线程里跑端点（to_thread 探针亦然）：放开跨线程检查
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     monkeypatch.setattr("src.kernel.session_manager.db", conn)
     monkeypatch.setattr("src.kernel.session_manager.db_lock", _Lock())

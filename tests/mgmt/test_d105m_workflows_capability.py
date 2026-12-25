@@ -1,13 +1,3 @@
-"""D105-18：凭据级 workflows 写能力（三态）行为锁。
-
-判定维度从平台移到凭据（GitHub 权限模型 requested ∩ granted；gh-aw ADR-0002
-显式声明制，不静默推断）。五态断言（评审裁定口径）：
-  true            → push 不删 .github/workflows
-  显式 false      → 删（明确受限的凭据）
-  未声明 + 任意平台 → 不删（2026-11-25 负责人拍板 A，Issue #4301：
-                    未知态保留；此前 github 卡默认 false → 删，属静默丢文件）
-  OAuth 路径（无 <p>_pat） → 不删（同未知态；真被平台拒时转成可执行报错）
-"""
 import os
 
 import pytest
@@ -33,7 +23,6 @@ def _clean():
 
 
 def _declare(user_id, provider, value):
-    """声明能力：value=True/False 显式三态；None=清除声明（未声明）。"""
     cfg = {"token": "t", "login": "lg"}
     if value is not None:
         cfg["workflows_write"] = value
@@ -45,14 +34,13 @@ def test_unit_three_state():
     assert credential_workflows_write(f"{NS}u1", "zzp") is True
     _declare(f"{NS}u1", "zzp", False)
     assert credential_workflows_write(f"{NS}u1", "zzp") is False
-    _declare(f"{NS}u1", "zzp", None)  # 未声明
+    _declare(f"{NS}u1", "zzp", None)
     assert credential_workflows_write(f"{NS}u1", "zzp") is None
-    assert credential_workflows_write(f"{NS}nobody", "zzp") is None  # 无凭据行
+    assert credential_workflows_write(f"{NS}nobody", "zzp") is None
 
 
 @pytest.fixture
 def push_env(tmp_path, monkeypatch):
-    """local 模板（含 .github/workflows）+ 捕获首次 git 调用时 workflows 是否保留。"""
     import src.domains.mgmt.user.repo_manager as rm
     tpl_id = f"{NS}tpl"
     tpl_dir = tmp_path / tpl_id
@@ -63,7 +51,6 @@ def push_env(tmp_path, monkeypatch):
     seen = {}
 
     def fake_git(args, cwd, timeout=120):
-        # 捕获点=push 调用（此前可能有 git init 等前置调用，早捕会误判保留）
         if seen.get("workflows_kept") is None and args and args[0] == "push":
             seen["workflows_kept"] = os.path.isdir(os.path.join(cwd, ".github", "workflows"))
         return ""
@@ -81,7 +68,6 @@ def _push(provider, user_id, monkeypatch):
 
 
 def test_true_declared_keeps_workflows(push_env, monkeypatch):
-    """显式声明 true → 不删（比现状更正确的修复）。"""
     import src.domains.mgmt.user.repo_manager as rm
     uid = f"{NS}w1"
     _declare(uid, "github", True)
@@ -91,7 +77,6 @@ def test_true_declared_keeps_workflows(push_env, monkeypatch):
 
 
 def test_false_declared_removes_workflows(push_env, monkeypatch):
-    """显式声明受限（false）→ 删（新能力：明确受限的凭据）。"""
     import src.domains.mgmt.user.repo_manager as rm
     uid = f"{NS}w2"
     _declare(uid, "gitcode", False)
@@ -101,7 +86,6 @@ def test_false_declared_removes_workflows(push_env, monkeypatch):
 
 
 def test_undeclared_github_keeps_workflows(push_env, monkeypatch):
-    """Undeclared + github -> keep (decision A, 2026-11-25: no longer deleted by the card default)."""
     import src.domains.mgmt.user.repo_manager as rm
     uid = f"{NS}w3"
     monkeypatch.setattr(rm, "credential_workflows_write", lambda u, p: None)
@@ -110,7 +94,6 @@ def test_undeclared_github_keeps_workflows(push_env, monkeypatch):
 
 
 def test_undeclared_gitcode_falls_back_to_keep(push_env, monkeypatch):
-    """未声明 + gitcode → 旧逻辑回退：不删（零回归的真正断言）。"""
     import src.domains.mgmt.user.repo_manager as rm
     uid = f"{NS}w4"
     monkeypatch.setattr(rm, "credential_workflows_write", lambda u, p: None)
@@ -119,7 +102,6 @@ def test_undeclared_gitcode_falls_back_to_keep(push_env, monkeypatch):
 
 
 def test_oauth_path_keeps_workflows(push_env, monkeypatch):
-    """OAuth path (no <p>_pat) -> None -> keep (decision A; same tier as undeclared)."""
     import src.domains.mgmt.user.repo_manager as rm
     uid = f"{NS}w5"
     monkeypatch.setattr(rm, "credential_workflows_write", lambda u, p: None)
@@ -128,7 +110,6 @@ def test_oauth_path_keeps_workflows(push_env, monkeypatch):
 
 
 def test_workflow_scope_rejection_maps_to_actionable_error(push_env, monkeypatch):
-    """Cost of keeping the directory: a real refusal must yield an actionable error, not the raw text."""
     import src.domains.mgmt.user.repo_manager as rm
     uid = f"{NS}w6"
     monkeypatch.setattr(rm, "credential_workflows_write", lambda u, p: None)
@@ -153,7 +134,6 @@ def test_workflow_scope_rejection_maps_to_actionable_error(push_env, monkeypatch
 
 
 def test_unrelated_push_error_not_relabelled(push_env, monkeypatch):
-    """Non-workflow push failures must surface unchanged, never relabelled as a permission hint."""
     import src.domains.mgmt.user.repo_manager as rm
     uid = f"{NS}w7"
     monkeypatch.setattr(rm, "credential_workflows_write", lambda u, p: True)

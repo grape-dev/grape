@@ -1,4 +1,3 @@
-"""Scenes 路由：场景列表获取、CRUD、应用"""
 from src.kernel.audit.decorators import audited
 
 import json, os, re, threading, time
@@ -6,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from fastapi.responses import JSONResponse
-from src.domains.mgmt.scene_env_detect import start_detect_job as _start_detect_job  # noqa: E402
+from src.domains.mgmt.scene_env_detect import start_detect_job as _start_detect_job
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Query, Request, Response
 from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 
@@ -25,25 +24,17 @@ from src.kernel.handoff_instruction import (
 from src.kernel.git_ref import validate_branch_name, validate_source_ref
 from src.kernel.tags import MAX_TAGS, encode_tags, prepare_tags, suggest_tags
 
-# 技能/引擎/任务表归运行域：查询走该域 public（三库独立后 mgmt 连接看不到这些表）
 from src.domains.runtime import public as _rt_scenes
 
-# Issue #4169：上游错误统一分流（404/401/403/502 语义对齐 repos.py，兜底 502 不回吐上游原文）
 from src.domains.mgmt.routes import _vcs_error_map
-from src.kernel.subgroup_routing import add_subgroup_routes  # noqa: E402
+from src.kernel.subgroup_routing import add_subgroup_routes
 
 router = APIRouter(prefix="/api/scenes", tags=["scenes"])
 
-# Issue #862：体验模板创建总闸（#357 P1-C 引入，原 30s）。实测 domain-swarm
-# 全流程 ≈30s 压线撞闸（shallow clone ~3s + git add ~3s + force push ~16s +
-# 建仓/托管 API），模板工作区 ≈126MB。放宽至 45s 覆盖慢尾分布，仍远低于
-# 外层 nginx 300s 与前端 300s；内层 git 操作超时（clone 120s / push 180s）不变。
-# 根治（异步化/模板瘦身）见 Issue #862 M2。
 EXPERIENCE_TEMPLATE_CREATE_TIMEOUT = 45
 
 _CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "configs", "agent-skill-mapping.json")
 
-# host 失败详情：只提取面向用户的 message，dict detail 不直接透出；原始异常仅落日志。
 _HOST_WARNING_PREFIX = "托管配置失败："
 
 def _host_error_message(exc) -> str:
@@ -54,19 +45,12 @@ def _host_error_message(exc) -> str:
         return detail
     return ""
 
-# Issue #542：branches 列表进程内 TTL 缓存（分支变更低频，可接受短暂陈旧；
-# TTL 取分析文档建议区间 60~120s 的中值 90s；refresh=1 绕过，建分支主动失效）
 _BRANCHES_CACHE_TTL = 90.0
-# CS2-01（MR !3108 架构复审 Suggestion）：关联仓库解析的魔法值提取常量——
-# 上限与默认分支此前为内联字面量（5 / "main"），多处出现，改值需逐处搜改。
 _MAX_LINKED_REPOS = 5
 _DEFAULT_WORK_BRANCH = "main"
 
-# 与 VcsApiClient.paginate_pages 的默认 max_pages=20 对齐；校验侧
-# org_repos._BRANCH_LIST_MAX_PAGES 也用同一窗口，避免 UI 与校验口径不一致。
 _BRANCHES_MAX_PAGES = 20
 
-# Issue #6780：场景评论分页/长度口径与技能评论对齐（默认 20，上限 50，纯文本 ≤1000 字）。
 _SCENE_COMMENT_PAGE_DEFAULT = 20
 _SCENE_COMMENT_PAGE_MAX = 50
 _SCENE_COMMENT_MAX = 1000
@@ -91,7 +75,6 @@ def _branches_cache_put(key: str, payload: dict):
         _branches_cache[key] = (time.time(), payload)
 
 def _branches_cache_invalidate(owner: str, repo: str):
-    """按 owner/repo 失效两平台缓存键（建分支后立即可见）。"""
     with _branches_cache_lock:
         try:
             from src.domains.runtime.public import list_vcs_platforms as _lvp
@@ -102,17 +85,12 @@ def _branches_cache_invalidate(owner: str, repo: str):
             _branches_cache.pop(_branches_cache_key(prov, owner, repo), None)
 
 def _resolve_repo_key(repo: str) -> str:
-    """查 DB 确定 repo_key 实际前缀（S104/D78 候选集卡派生，含 gitee/gitlab）。"""
     from src.kernel.repo_key import to_repo_key
     rk = to_repo_key(repo)
     if ":" in repo:
         return rk
     try:
         from src.kernel.repo_key import repo_key_candidates
-        # 2026-11-19：候选集必须在 db_lock **之前**算完。它内部要读平台卡
-        # （list_vcs_platforms → platform_card），而平台卡构建会走 DB 拿 db_lock；
-        # 「db_lock 里算候选集」与「平台卡构建里要 db_lock」反序 = 整进程 ABBA 死锁
-        # （2026-11-19 两次全站卡死）。锁内现在只剩一条纯 SELECT。
         _rks = tuple(repo_key_candidates(repo))
         from src.kernel.session_manager import db as _db, db_lock as _dl
         with _dl:
@@ -121,8 +99,6 @@ def _resolve_repo_key(repo: str) -> str:
                             _rks).fetchone()
         if row:
             return row[0]
-        # Issue #7244：非托管仓不再「静默回落」——留下一行可检索的结构化告警；
-        # repo_key 字段供 Loki 过滤，与路由侧 hosted 守卫（403 unhosted）同源判据。
         log.warning("_resolve_repo_key: repo not in managed_repos repo=%s repo_key=%s",
                     repo, rk, extra={"repo": repo, "repo_key": rk})
     except Exception as exc:
@@ -134,19 +110,10 @@ def _resolve_repo_key(repo: str) -> str:
 
 
 class _SceneUserIdentityMissing(RuntimeError):
-    """平台返回空 login（用户平台身份缺失/无效）——客户端状态问题，非上游故障。
-
-    继承 RuntimeError 以保持 with_oauth_token 的 401(token) 刷新重试语义（按消息
-    文本判定）不变；刷新后仍拿不到 login 时传播到调用方，按 4xx 处理而非 502。
-    """
+    pass
 
 
 def _scene_user_provider(user: dict) -> str:
-    """场景体验的用户平台选择：仓库平台卡目录 ∩ 用户已绑定平台。
-
-    login_provider 命中的平台优先，其余按卡目录顺序；无可用平台返回 ""。
-    禁止平台名字面量（gitee/gitlab/华为等一律由卡目录派生）。
-    """
     try:
         from src.domains.runtime.public import list_vcs_platforms
         _catalog = list(list_vcs_platforms())
@@ -154,7 +121,6 @@ def _scene_user_provider(user: dict) -> str:
         _catalog = []
     try:
         from src.domains.mgmt.auth.grape_account_db import list_platform_links
-        # A 批：场景可用平台 = 身份行 ∪ PAT 凭据域（只配 PAT 也视为该平台可用）
         _bound = {i.get("provider") for i in (list_platform_links(str(user.get("id") or "")) or [])
                   if i.get("provider")}
     except Exception:
@@ -163,16 +129,11 @@ def _scene_user_provider(user: dict) -> str:
         return ""
     _login = (user.get("login_provider") or "").strip()
     _ordered = [p for p in _catalog if p in _bound]
-    _ordered.sort(key=lambda p: 0 if p == _login else 1)  # 稳定排序：login_provider 优先
+    _ordered.sort(key=lambda p: 0 if p == _login else 1)
     return _ordered[0] if _ordered else ""
 
 
 def _scene_user_login_via_card(user: dict, provider: str) -> str:
-    """token → 平台 login（卡工厂端口 create_provider(p).get_user_login）。
-
-    经 with_oauth_token 包一层：401/403(token) 预刷新+重试语义与存量一致
-    （provider 无关包装器）。login 为空时按 401 抛错触发刷新（存量口径）。
-    """
     from src.domains.mgmt.vcs import create_provider
     from src.domains.runtime.public import get_platform_card
 
@@ -183,10 +144,6 @@ def _scene_user_login_via_card(user: dict, provider: str) -> str:
     def _get_login(token):
         login = _prov.get_user_login(token)
         if not login:
-            # P3 小项二：消息不再伪造 "(401)"——HTTP 401（token 失效）由 _http 的
-            # RuntimeError 自带 (401) 触发 with_oauth_token 刷新重试；而 API 200 但
-            # login 为空 = 身份缺失（客户端状态），不触发刷新，直接传播给调用方
-            # 按 409 MISSING_IDENTITY 处理。
             raise _SceneUserIdentityMissing(f"{_name} API GET /user returned empty login: no usable user identity")
         return login
 
@@ -194,31 +151,17 @@ def _scene_user_login_via_card(user: dict, provider: str) -> str:
 
 
 def _resolve_scene_repo_key(repo: str, user: dict) -> str:
-    """解析场景查询的 repo_key（Issue #534）。
-
-    优先级：显式 repo 参数 > 会话级 token（tk_）绑定的 repo_key > 请求中间件 repo_var 上下文。
-    替换失效的 app_current_repo() placeholder（固定返回 None）导致的缺省 repo_key="" 问题。
-    解析结果仍作为 get_scenes / get_pipeline_config 的 repo 作用域入参，走既有归属校验，权限不放松。
-
-    2026-11-30 read-scope：场景读端点改 dual 后，会话 token（tk_）**不获得跨仓能力**——
-    显式 repo 与 token 绑定仓库不一致直接 403（下载端点 skills_download 同口径）。
-    """
     _u = user or {}
-    # tk_ / tko_ 都是 repo 作用域会话；用能力位判定，不要用 auth_type 字面量。
     _is_session = is_repo_session(_u)
     _tok_repo = bound_repo_key(_u)
     if repo:
-        # 2026-11-30 read-scope N2：会话没有绑定仓库时不能放行显式 repo（fail-closed），
-        # 否则签发侧写出空 repo_key 就等于恢复跨仓读。
         if _is_session and not _tok_repo:
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "REPO_OUT_OF_SESSION_SCOPE",
                 "message": "会话 token 未绑定仓库，不能指定 repo 读取场景"})
-        # N3：无前缀 repo 按 token 的 provider 归一，避免 to_repo_key 默认 gitcode 前缀误判
         from src.kernel.repo_key import bare_matches, same_repo_key
         if bare_matches(_tok_repo, repo):
             return _tok_repo
-        # 显式 --repo 优先（向后兼容，行为不变）；对会话追加绑定仓库校验
         _repo_key = _resolve_repo_key(repo)
         if _tok_repo and _repo_key and not same_repo_key(_repo_key, _tok_repo):
             raise HTTPException(status_code=403, detail={
@@ -227,9 +170,7 @@ def _resolve_scene_repo_key(repo: str, user: dict) -> str:
                            % (_repo_key, _tok_repo)})
         return _repo_key
     if _tok_repo:
-        # 缺省回落 1：会话级 token 绑定的 repo_key（token 绑定仓库，自带前缀）
         return _tok_repo
-    # 缺省回落 2：请求中间件解析的 repo 上下文（query param / 路径推导）
     try:
         from src.kernel.config import repo_var
         _ctx_repo = repo_var.get()
@@ -264,7 +205,6 @@ def _require_scene_repo_write(user: dict, repo_key: str, capability: str = "repo
 
 
 def _scene_row_exists(scene_id: str, repo_key: str) -> bool:
-    """场景 scene_id 在 repo_key 下是否存在有效 DB 行（Issue #568 二级解析触发判据）。"""
     if not scene_id:
         return False
     try:
@@ -279,11 +219,6 @@ def _scene_row_exists(scene_id: str, repo_key: str) -> bool:
     except Exception:
         return False
 
-# ===== Issue #4502：场景解析失败语义可区分（单一来源） =====
-# scenes detail 与 a2a handoff 共用同一解析链（get_pipeline_config +
-# scene_targets.resolve_scene_targets）。此前失败一律裸 404「场景不存在」，
-# 会话 token 按 Issue 绑定场景解析失败（无绑定 / 无权 / 真不存在）无法区分，
-# 也无法从响应得知替代途径。此处把三类失败收敛到可判别错误码 + 替代途径。
 SCENE_ERR_NOT_FOUND = "scene_not_found"
 SCENE_ERR_NO_BINDING = "scene_no_binding"
 SCENE_ERR_FORBIDDEN = "scene_forbidden"
@@ -294,8 +229,6 @@ _SCENE_ERR_STATUS = {
     SCENE_ERR_FORBIDDEN: 403,
 }
 
-# 三类失败统一标注替代途径（Spec AC2）：仅需 Issue 流水线阶段时改用
-# issues detail 的 pipeline.segments，无需依赖场景解析。
 _SCENE_ERR_ALTERNATIVE = (
     "如需查看当前 Issue 的流水线阶段与执行进度，可改用 issues detail 的 "
     "pipeline.segments（grape issues detail --number <N>）；跨仓库场景请附 "
@@ -304,11 +237,6 @@ _SCENE_ERR_ALTERNATIVE = (
 
 
 def _scene_error(error_code: str, message: str, **extra) -> HTTPException:
-    """构造可区分场景解析错误（状态码 + error_code + 替代途径）。
-
-    ``code`` 保留既有整数信封（与原裸 404 消费方兼容），可判别分类放
-    ``error_code``（scene_not_found / scene_no_binding / scene_forbidden）。
-    """
     _status = _SCENE_ERR_STATUS[error_code]
     detail = {
         "code": _status,
@@ -323,7 +251,6 @@ def _scene_error(error_code: str, message: str, **extra) -> HTTPException:
 
 
 def _normalize_issue_id(issue_number) -> str:
-    """Issue 上下文入参归一：接受 4502 / '#4502'；非法返回空串。"""
     _raw = str(issue_number or "").strip().lstrip("#")
     if not _raw or not _raw.isdigit():
         return ""
@@ -331,11 +258,6 @@ def _normalize_issue_id(issue_number) -> str:
 
 
 def _scene_row_exists_in_other_repo(scene_id: str, repo_key: str) -> bool:
-    """scene_id 是否存在于同 provider 的其它仓库（「无权访问」判别依据）。
-
-    仅当当前 repo 下确无该场景行时调用；命中说明场景存在但不在调用方
-    可见范围（跨仓库），据此区分 scene_forbidden 与 scene_not_found。
-    """
     if not scene_id or not repo_key:
         return False
     try:
@@ -345,7 +267,6 @@ def _scene_row_exists_in_other_repo(scene_id: str, repo_key: str) -> bool:
         with db_lock:
             c = db.cursor()
             if _provider:
-                # 前缀相等用 substr（provider 允许下划线，LIKE 的 `_` 是通配符）
                 c.execute(
                     "SELECT 1 FROM devops_pipeline_scene "
                     "WHERE scene_id=? AND repo_key<>? AND is_active=1 "
@@ -362,11 +283,6 @@ def _scene_row_exists_in_other_repo(scene_id: str, repo_key: str) -> bool:
 
 
 def _session_task_issue_repo(user: dict) -> tuple:
-    """会话 token → agent_tasks(session_key) → (issue_id, repo_key)。
-
-    Issue #568 / #4502：会话绑定仓库为权威（跨流水线/关联仓库信任域会话的
-    user.repo_key 可能与 issue 归属不一致）；无会话/无行返回 ("", "")。
-    """
     _u = user or {}
     if not is_repo_session(_u) or not _u.get("session_key"):
         return "", ""
@@ -393,21 +309,7 @@ def _session_task_issue_repo(user: dict) -> tuple:
 
 def _resolve_issue_scene_context(repo: str, repo_key: str, user: dict,
                                  issue_number) -> dict:
-    """解析 Issue 上下文 → 绑定/生效场景（Issue #4502）。
-
-    显式 ``issue_number``（接受 ``4502`` / ``#4502``）优先；未显式传时按会话
-    token 的 agent_tasks 关联 Issue 推导，取值口径与 a2a handoff 的
-    ``get_issue_scene`` 一致（issue 真实绑定 → 无绑定时回退仓库默认场景）。
-
-    返回 ``{issue_id, repo_key, bound_scene_id, effective_scene_id,
-    scene_source, explicit}``；无 Issue 上下文时 ``issue_id`` 为空。
-
-    权限：会话 token 只在自身绑定仓库内解析 Issue；Issue 实际属于同 provider
-    的其它仓库且本仓库无绑定 → ``scene_forbidden``（与「不存在」可区分）。
-    """
     _u = user or {}
-    # 直接函数调用（非 HTTP 入口）时默认值可能是 FastAPI 的 Query 对象，
-    # 只有真正的字符串入参才视为显式 Issue 上下文（否则恒被判非法编号）。
     _raw_issue = issue_number if isinstance(issue_number, str) else ""
     _explicit = bool(_raw_issue.strip())
     _issue_id = ""
@@ -422,7 +324,6 @@ def _resolve_issue_scene_context(repo: str, repo_key: str, user: dict,
         if _u.get("auth_type") == "session_token":
             _bound_repo = _u.get("repo_key") or _session_repo or ""
             if not repo and _bound_repo:
-                # 未显式 --repo：按会话绑定仓库解析（与 a2a handoff 同源）
                 _ctx_repo = _bound_repo
             if _bound_repo and _ctx_repo == _bound_repo:
                 try:
@@ -431,8 +332,6 @@ def _resolve_issue_scene_context(repo: str, repo_key: str, user: dict,
                     _other = IssueRepoScope(_bound_repo).other_repo_with_issue(_issue_id)
                     _bound_here = bool(get_issue_bound_scene(_bound_repo, _issue_id)[0])
                 except Exception as exc:
-                    # 归属反查不可用 ≠「本仓无同号单」：访问控制不得随数据库错误放行，
-                    # 保守拒绝并落 ERROR；degraded 字段让调用方可与「真越权」区分。
                     log.error(f"scenes: cross-repo guard degraded issue={_issue_id} "
                               f"repo_key={_bound_repo}: {exc}")
                     raise _scene_error(
@@ -447,7 +346,6 @@ def _resolve_issue_scene_context(repo: str, repo_key: str, user: dict,
                         f"（同 provider 下位于 {_other}），无权访问其场景",
                         issue=_issue_id, repo_key=_bound_repo)
         if not _ctx_repo:
-            # 非会话 token 且未带 --repo：无仓库作用域可解析 Issue 绑定
             return {"issue_id": _issue_id, "repo_key": "", "bound_scene_id": "",
                     "effective_scene_id": "", "scene_source": "", "explicit": True}
     else:
@@ -478,19 +376,6 @@ def _resolve_issue_scene_context(repo: str, repo_key: str, user: dict,
 
 
 def _resolve_session_bound_scene(scene_id: str, user: dict):
-    """会话绑定场景解析（Issue #568：scenes detail 与 a2a handoff 可见性统一的第二级）。
-
-    a2a handoff 的 `_scene_node_check` 以 issue 绑定场景（get_issue_scene）为权威；
-    scenes detail 原仅按 repo 作用域（--repo / 会话 token 绑定 repo_key / repo_var）解析，
-    会话绑定仓库与场景归属仓库不一致（跨流水线/关联仓库信任域会话）时 404，与 a2a
-    409 携带 nodes 的口径分歧。此处补齐同一解析口径：session token →
-    agent_tasks(session_key) → issue_id → get_issue_scene，命中请求 scene_id 时
-    返回其 `get_pipeline_config` 结果（节点集合与 a2a 一致）。
-
-    仅会话级 token 启用；不放宽权限——issue 必须归属会话绑定仓库（agent_tasks.repo_key
-    优先，缺省回落会话绑定 repo_key），显式 --repo 路径不经过本函数。
-    未命中返回 None（调用方维持 404）。
-    """
     _issue_id, _repo_key = _session_task_issue_repo(user)
     if not _issue_id or not _repo_key:
         return None
@@ -505,7 +390,6 @@ def _resolve_session_bound_scene(scene_id: str, user: dict):
     return get_pipeline_config(scene_id, repo_key=_repo_key)
 
 def _load_scenes() -> dict:
-    """读取 agent-skill-mapping.json 的场景配置（legacy fallback for apply）"""
     if not os.path.exists(_CONFIG_PATH):
         return {}
     with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -519,19 +403,9 @@ def list_scenes(user: dict = Depends(get_current_user_or_api_key), repo: str = "
                 q: str = Query(default="", max_length=100),
                 sort: str = Query(default="id", pattern="^(id|latest)$"),
                 fields: str = Query(default="", pattern="^(|minimal)$")):
-    """返回所有可用场景列表（repo，不含 official）。
-
-    分页（场景数量增长后项目场景页不再全量拉取，Issue #501）：
-    - 不带 page 参数：全量返回（老调用方零改动，向后兼容）
-    - page>=1：SQL LIMIT/OFFSET（ORDER BY id 稳定排序），page_size 上限 100
-    - total 始终返回：COUNT 查询（不带 page 时也与数组长度一致）
-    - 检索（Issue #501 增量）：q 非空按 name/display_name/description LIKE 过滤，
-      total 为命中数；sort=id 稳定序 / latest 按创建时间倒序。q/sort 均可选，默认行为不变。
-    """
     from src.domains.mgmt.pipeline_config import get_scenes, _count_scenes_from_db
     repo_key = _resolve_scene_repo_key(repo, user)
     _require_scene_repo_read(user, repo_key)
-    # FastAPI 直调（测试）时 Query 默认值是 Query 实例而非 None/int——规范化
     if not isinstance(page, int) or page < 1:
         page = None
     if not isinstance(page_size, int) or page_size < 1:
@@ -541,16 +415,12 @@ def list_scenes(user: dict = Depends(get_current_user_or_api_key), repo: str = "
     if sort not in ("id", "latest"):
         sort = "id"
     _minimal = (fields == "minimal")
-    # Issue #501: total 走 COUNT（不拉 nodes_json），带 page 时 SQL 层分页；q 过滤两处同 WHERE
-    # fields=minimal（C 方案）：跳过 nodes_json 解析，供只要名字/图标的下拉类调用方
     total = _count_scenes_from_db(repo_key, q=q)
     if page is not None:
         _start = (page - 1) * page_size
         scenes = get_scenes(repo_key=repo_key, limit=page_size, offset=_start, q=q, sort=sort, minimal=_minimal)
     else:
         scenes = get_scenes(repo_key=repo_key, q=q, sort=sort, minimal=_minimal)
-    # Issue #5486：非 minimal 列表为组织场景补 scene 级 ready/缺失技能（与预检同源）；
-    # 普通场景 ready 恒 True，响应仅新增字段。
     if not _minimal:
         from src.domains.runtime.scene_precheck import scene_skill_readiness
         _uid_ctx = user.get("id", "")
@@ -567,12 +437,6 @@ def list_scenes(user: dict = Depends(get_current_user_or_api_key), repo: str = "
 def _require_hosted_repo_read(
         repo: str = "",
         user: dict = Depends(get_current_user_or_api_key)) -> None:
-    """仓库级读接口的非托管判定（Issue #7244：失败语义可判别）。
-
-    与 ``deps.check_repo_access`` 同口径：session_token / api_key 的 403 语义由作用域
-    校验独占，本守卫只管 JWT / takeover 通道。``is_repo_hosted`` 在探针失败时按已托管
-    放行，避免把「本进程繁忙」误报成不可重试的 403（#4246 三态口径）。
-    """
     if not repo or is_worker_or_api_key(user):
         return
     from src.domains.mgmt.repo_hosting import UnhostedRepoError, is_repo_hosted
@@ -587,19 +451,6 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
                               q: str = Query(default="", max_length=100),
                               sort: str = Query(default="id", pattern="^(id|latest)$"),
                               created_by: str = Query(default="", max_length=100)):
-    """返回场景列表 + 各场景流水线配置（含描述、工作分支、创建人）。
-
-    优化：get_scenes 已在单次 DB 查询中返回 nodes_json，直接复用，
-    不再逐场景调 get_pipeline_config 做二次 DB 查询。
-
-    分页（与 /scenes 同参数同语义，前端项目场景页的翻页依赖这里）：
-    - 不带 page：全量返回（老调用方零改动，向后兼容）
-    - page>=1：SQL LIMIT/OFFSET + ORDER BY（含置顶序），total 走 COUNT
-    - 技能显示名解析（enrich）只跑当前页，不再为看不到的页付解析成本
-    - q/sort 与 /scenes 完全同参同语义（name/display_name/description LIKE + 置顶序）
-    - created_by（「个人」作用域）：按创建人精确过滤，列表与 total 同条件，
-      前端只在切换作用域时传参，不传即全仓
-    """
     from src.domains.mgmt.pipeline_config import (get_scenes, get_pipeline_config,
                                                    count_scene_scopes)
     from src.kernel.repo_key import to_repo_key
@@ -658,21 +509,14 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
                     _sk, _sid, skill_display_map, repo_key=repo_key, user_id=_uid_ctx,
                     allow_user=False)
             n["skill_display_name"] = _skill_display_cache[_display_key]
-        # Issue #4041：场景列表卡「个人技能·所有者」徽标需要节点级投影，
-        # 判定复用 scene_targets 的单一投影（evaluate 结果），不在此重复推导。
         cfg["nodes"] = _attach_node_scope_checks(
             cfg.get("nodes") or [], repo_key, s["id"], operator_id=_uid_ctx,
             cache=_scope_cache)
-        # Issue #5486：组织场景输出 scene 级 ready + 缺失技能清单（与建单预检同源判据），
-        # 供前端置灰不可选；普通场景 ready 恒 True，行为不变。
         _ready, _missing_skills = True, []
         if str(s.get("scene_type") or "") == "org":
             from src.domains.runtime.scene_precheck import scene_skill_readiness
             _rd = scene_skill_readiness(cfg.get("nodes") or [], repo_key, _uid_ctx)
             _ready, _missing_skills = bool(_rd.get("ready")), list(_rd.get("missing") or [])
-        # Issue #501: 引擎在线探测已从本接口移出——N 场景 × M 节点的探测改为
-        # 按需接口 GET /scenes/{scene_id}/engine-status（需求中心弹窗选中场景时才探测）。
-        # 本接口不再返回 offline_nodes/sre_unbound/all_offline。
         result.append({"id": s["id"], "name": s["name"],
                        "display_name": s.get("display_name") or s["name"],
                        "description": s.get("description") or "",
@@ -702,14 +546,6 @@ class PinSceneRequest(BaseModel):
 @audited
 def pin_scene(scene_id: str, body: PinSceneRequest, request: Request,
               user: dict = Depends(require_no_session_token), repo: str = ""):
-    """设置/取消场景置顶（仓库共享，不区分用户）。
-
-    Issue #1735 复审（MR !1145 Critical-2 / Medium-1）：
-    - 必须带仓库上下文：repo_key 为空时直接 400，禁止落到 `repo_key=''` 的全局/官方行；
-    - 访问权无条件校验（不再以 repo_key 非空为前提）；
-    - 写操作落 audit_logs（scene_pin），可按 actor/target 追溯。
-    [rebase 并入 2026-11-12] 基线 #1735 端点（我方 c4 解算时误随重复块丢弃）。
-    """
     from src.domains.mgmt.pipeline_config import set_scene_pinned, _query_scene_by_id
     from src.api.deps import check_repo_write_access
 
@@ -733,7 +569,6 @@ def pin_scene(scene_id: str, body: PinSceneRequest, request: Request,
     if not existing:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "场景不存在"})
 
-    # 存在性已校验；MySQL 对「值未变」的 UPDATE 返回 changed=0，不能据此再判 404
     set_scene_pinned(scene_id, repo_key, body.pinned)
 
     from src.domains.mgmt.auth import audit as auth_audit
@@ -747,19 +582,6 @@ def pin_scene(scene_id: str, body: PinSceneRequest, request: Request,
 
 
 def _engine_health_entry(runtime_id, node_tag: str) -> dict:
-    """单引擎结构化健康条目（Issue #3508）：{id, name, health_score, reachability, reason, node}。
-
-    双指标口径（与 Spec 对齐）：
-    - reachability（物理可达性）：复用唯一判定真源 engine_health_ok（health.py）；
-    - health_score（健康分）：读 health_scorer（表即缓存，runtime_health_scores）；
-    - reason：可读异常原因——物理不可达 / 健康分不足 / 查询降级，其余为空串。
-
-    单引擎查询异常只降级该条目（reason=健康数据暂不可用），不中断整体响应。
-
-    Issue #4506：健康分读取失败另置 health_degraded/health_error，日志提到 error 级并
-    固定带 runtime id 与 "health_scorer" 前缀——2026-11-26T16:17:07Z 半部署事故里
-    24 条只有 warning、无法检索、聚合判空，本次修复让失败在响应与 obs 两侧都可见。
-    """
     try:
         rid = int(runtime_id)
     except (TypeError, ValueError):
@@ -774,23 +596,14 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     row = None
     query_failed = False
     health_reason = ""
-    # Issue #4506：健康分读取失败的结构化降级标记（与 query_failed 分开：
-    # 前者是 health_scorer 不可用，后者是健康行查询失败，两者都可能同时发生）
     health_degraded = False
     health_error = ""
-    # Issue #6501：引擎侧统一接活判定（与认领链同尺子），默认不阻断。
     dispatch_blocked = False
     dispatch_block_reason = ""
     dispatch_block_detail = {}
     try:
-        # runtime_health_row 走运行域 public 的 any-cursor（三库独立拓扑下
-        # mgmt 进程不直连 runtime 库；get_runtime 的 db_registry 通道仅限
-        # runtime 进程域内调用，不能在 mgmt 路由里用）
         row = _rt_scenes.runtime_health_row(rid)
     except Exception as _ge:
-        # Issue #3508 复审：查询抛错 ≠ 引擎不存在——库抖动不能把全部节点
-        # 误报为物理不可达（reachability=unknown，且不计入 offline_nodes）。
-        # Issue #4506：降级不再只留 warning——error 级 + runtime id。
         log.error(f"engine-status: runtime_health_row failed runtime={rid}: {_ge}")
         query_failed = True
     if row:
@@ -804,8 +617,6 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
                 reason = f"物理不可达（引擎状态：{_state}，心跳/探活失败）"
                 health_reason = "unreachable"
         except Exception as _he:
-            # Issue #4506 复审 Optional：可达性派生失败同属健康数据缺失，
-            # 必须与健康分读取失败同口径落入 degraded_nodes，不能被聚合判空。
             health_degraded = True
             health_error = f"{type(_he).__name__}: {_he}"
             log.error(f"engine-status: reachability derive failed runtime={rid}: {_he}")
@@ -820,9 +631,6 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
             reason = "引擎不存在或已删除"
             reachability = "unreachable"
             health_reason = "engine_missing"
-    # Issue #3508：仅对已存在的引擎读健康分——悬空 ID 不触发 get_health_score 的
-    # 现算落库副作用（GET 查询不写 runtime_health_scores 脏行）。复审追加：
-    # 查询路径改为只读（allow_compute=False），无健康档不现算落表。
     if row:
         try:
             from src.domains.runtime.public import get_health_score
@@ -831,8 +639,6 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
                 health_score = int(_data.get("health_score") or 0)
                 health_abnormal = bool(_data.get("health_abnormal"))
                 if reachability == "reachable":
-                    # 原因文案来自结构化 health_reason（后端单一事实源），不再仅凭
-                    # is_healthy 猜测为「健康分不足」——连败/心跳判否不再误写文案。
                     _hr = _data.get("health_reason") or ""
                     health_reason = _hr
                     if _hr == "low_score":
@@ -845,11 +651,6 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
                     elif health_abnormal:
                         reason = f"引擎健康异常（原因：{_hr or '未知'}）"
         except Exception as _se:
-            # Issue #4506：健康分读取失败必须显式降级——2026-11-26T16:17:07Z 部署包
-            # 瞬时缺 src/domains/runtime/engine/health_scorer.py 时，24 条日志只有
-            # warning、聚合判空，派发前预检「看不见」这次数据缺失。error 级 + 固定
-            # "health_scorer" 前缀，保证 obs q=health_scorer 可检索（异常文案本身
-            # 可能不含模块名，如库错误）。
             health_degraded = True
             health_error = f"{type(_se).__name__}: {_se}"
             log.error("engine-status: health_scorer health_score read failed "
@@ -866,8 +667,6 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
              "dispatch_blocked": dispatch_blocked,
              "dispatch_block_reason": dispatch_block_reason,
              "dispatch_block_detail": dispatch_block_detail}
-    # Issue #5208：场景编辑页与派发拒绝错误体共用同一判定入口——逐引擎补
-    # heartbeat/阈值/失败率/连败/命中规则/未达标差距（只读，不触发现算落表）。
     _dispatch_degraded = False
     try:
         from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
@@ -891,14 +690,12 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
-            # Issue #6734：worker（凭据）维度 active/max 与认领链同尺子暴露。
             "worker_active": _dec.get("worker_active"),
             "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,
         })
         if health_score is None and _dec.get("health_score") is not None:
             entry["health_score"] = int(_dec.get("health_score"))
             health_score = entry["health_score"]
-        # 同口径门槛差距文案（页面与错误体同一数值）
         _rc = _dec.get("reason_code")
         if _rc == "engine_failure_rate_exceeded":
             _rules = _dec.get("matched_rules") or []
@@ -920,22 +717,15 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
     except Exception as _de:
         _dispatch_degraded = True
         log.warning(f"engine-status: dispatch decision failed runtime={rid}: {_de}")
-    # Issue #4848：引擎卡片双维度——「健康分」与「是否被拒派」分开透出，避免
-    # online + 低分被误读为可派发（历史上 score<30 但 status=online 即长期零吞吐）。
-    # 派发判定可用时取反 dispatch_eligible（与派发错误体同源同口径）；判定降级、
-    # 健康档缺失或不可达时一律按「拒派/未知」透出，不伪造「可派发」。
     _eligible = entry.get("dispatch_eligible")
     if _eligible is None:
         _unknown = (bool(health_degraded) or bool(_dispatch_degraded)
                     or health_score is None or bool(query_failed))
         entry["dispatch_blocked"] = bool(
             health_abnormal or _unknown or reachability != "reachable")
-        # 原因优先保留结构化 health_reason（engine_missing 等），未知才回退兜底。
         entry["dispatch_block_reason"] = (
             entry.get("health_reason") or "health_unavailable")
     else:
-        # Issue #6501：dispatch_blocked 以 evaluate_engine_dispatch 的判定为准，
-        # 已含引擎饱和/容量等拒派原因，不能仅用 eligible 反推覆盖。
         entry["dispatch_blocked"] = not bool(_eligible) or bool(
             entry.get("dispatch_blocked"))
         entry["dispatch_block_reason"] = (
@@ -948,56 +738,12 @@ def _engine_health_entry(runtime_id, node_tag: str) -> dict:
 
 def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                          user_id: int = 0, viewer_name: str = "") -> dict:
-    """计算单个场景的引擎在线状态（Issue #501：从 with-pipeline 抽出，按需探测）。
-
-    语义与原 with-pipeline 内联版完全一致：
-    - 对每个绑定 engine_runtime_ids 的启用节点跑 get_scene_pool_engine_ids，
-      返回 None = 该节点绑定引擎全部离线 → 记入 offline_nodes
-    - Issue #3396：SRE 空绑定特例（sre_unbound）已删除——SRE 未绑定 = 广播模式
-      （池内勾了 sre/all 的引擎可认领），不再是"无引擎"告警条件；字段保留恒 False
-      以维持 API 兼容。
-    - 校验失败降级为不标记（不让提示功能本身挡住需求创建入口）
-
-    Issue #1208（L2 可见性徽标，复用入队校验查询同一把尺子）：
-    - selector 节点 0 命中（全库无引擎携带该标签，配置死）→ selector_dead_nodes（红点）
-    - selector 节点命中引擎当前全离线（瞬时死）→ selector_offline_nodes（黄点）
-    - all_offline 聚合含两类 selector 异常（既有消费方警告条不回归）
-
-    Issue #3508 双指标口径（保留旧字段兼容存量调用方）：
-    - engines：每个绑定引擎的结构化健康条目（health_score/reachability/reason）；
-    - offline_nodes：节点绑定引擎「全部物理不可达」；
-    - low_score_nodes：节点存在「可达但健康分不足/连败」的引擎（与 offline 分列，
-      覆盖「可达低分 + 物理不可达混合」「一低分多健康」等多引擎节点）；
-    - uid 轨（#1208 D11）节点的绑定值以 engine_runtime_uids 为权威，先解析为
-      runtime_id 再逐引擎取健康条目。
-
-    Issue #4506 降级口径（健康数据缺失 ≠ 引擎异常）：
-    - degraded_nodes：节点下存在健康行查询失败或健康分读取失败的引擎；
-    - health_unavailable：本场景健康数据不可用——要么 degraded_nodes 非空，
-      要么整体查询失败（全局 fallback 分支 degraded=True）。消费方应先看该布尔，
-      再看 degraded/degraded_nodes 区分「局部降级」与「全局不可用」；
-    - 降级引擎本身**不计入** offline_nodes / low_score_nodes，避免把「数据缺失」当
-      「物理不可达/低分」误报；同一多引擎节点内若有其它可达引擎真实低分，该节点仍
-      会单列进 low_score_nodes（降级与低分是两条并行口径，不是互斥分类）。
-
-    Issue #5938 org_id 语义：显式 id/uid 绑定按引擎身份判定可达性，org_id 不参与
-    /engine-status 与派发的引擎过滤（仅作为写侧可选绑定范围与场景复制清洗依据）。
-    此处 reachability 复用派发侧同一 `_health_ok` 健康判据，但未按角色能力标签、
-    后端可认领态与 /tmp 水位过滤——是派发的必要非充分条件，可作健康互证，
-    不等于派发候选全集。
-
-    Issue #5512：绑定声明非空但解析不到任何实例时显式记入 ``unbound_nodes``，
-    并计入 ``all_offline``——消除「engines=[] 却 all_offline=false」三态矛盾。
-
-    个人档（scope=user）引擎对非属主一律按不可用处理：认领侧只认属主本人任务，
-    别人看它在场景里可达会把「派不出去」误报成健康。
-    """
     offline_nodes: list[str] = []
     unbound_nodes: list[str] = []
     low_score_nodes: list[str] = []
     degraded_nodes: list[str] = []
     engines: list[dict] = []
-    sre_unbound: bool = False  # Issue #3396：保留字段恒 False（API 兼容，禁广播特例已删）
+    sre_unbound: bool = False
     selector_dead_nodes: list[str] = []
     selector_offline_nodes: list[str] = []
     try:
@@ -1009,10 +755,6 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             classify_binding, UNBOUND as _UNBOUND)
 
         def _node_runtime_ids(_ids, _uids) -> list:
-            # Issue #5938：uids 为权威（D11 升格后绑定落 uids、ids 清空）。
-            # Issue #5512：uids 非空时解析为空即 unbound，绝不回落 ids——派发侧 uid
-            # 路径（get_scene_pool_engine_ids 严格模式）不回落，读侧回落会让
-            # engine-status 显示 bound/partial 而派发按 unbound 失败，口径分叉。
             if _uids:
                 try:
                     return [int(x) for x in (runtime_ids_by_engine_uids(list(_uids)) or [])
@@ -1046,13 +788,12 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                 return (bool(_cs)
                         and str(_cs[0] or "").strip().lower() == "user"
                         and str(_cs[1] or "").strip() != str(viewer_name).strip())
-            except Exception:  # noqa: BLE001 - 归属读失败按可用处理（不放宽认领）
+            except Exception:
                 return False
 
         for n in (cfg_nodes or []):
             if not isinstance(n, dict):
                 continue
-            # Issue #955/#3508：统一 id 优先、tag 兜底的角色口径（不再 tag 优先）
             _tag = _nar(n)
             _eids = n.get("engine_runtime_ids") or []
             _uids = n.get("engine_runtime_uids") or []
@@ -1062,12 +803,11 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             if n.get("enabled") is False:
                 continue
             if (_sel.get("tags") or []) and not _eids and not _uids:
-                # selector 节点：复用入队候选集查询（同一把尺子），红/黄分层
                 try:
                     _matched, _dropped = selector_candidate_engines(
                         _sel, _tag, repo_key=repo_key, user_id=user_id)
                     if _matched:
-                        pass  # 有健康命中 → 不标记
+                        pass
                     elif any(d.get("reason") in ("offline", "stale") for d in _dropped):
                         selector_offline_nodes.append(str(_tag))
                     else:
@@ -1076,12 +816,7 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                     pass
                 continue
             if not _eids and not _uids:
-                # Issue #3396：空绑定=广播模式（SRE 禁广播特例已删），不再置 sre_unbound
                 continue
-            # Issue #5512：声明数（uid 优先）与可解析实例数对比，显式 unbound。
-            # 声明与解析喂同一套去重口径（S3），再交 classify_binding 单一尺子（S4）：
-            # 仅「声明了但一个都解析不到」记入 unbound_nodes；partial（仍有在线实例）
-            # 与派发/巡检口径一致，不再被判为全灭。
             _uids_clean = list(dict.fromkeys(
                 str(u).strip() for u in _uids if str(u or "").strip()))
             if _uids_clean:
@@ -1093,7 +828,6 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             _resolved_ids = _node_runtime_ids(_eids, _uids_clean)
             _visible_ids = [x for x in _resolved_ids if not _foreign_personal(x)]
             _resolved_count = len(set(int(x) for x in _visible_ids))
-            # Issue #3508：逐引擎结构化健康条目（单引擎异常隔离）
             _node_entries = []
             for _rid in _visible_ids:
                 try:
@@ -1104,20 +838,12 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                 engines.append(_entry)
                 _node_entries.append(_entry)
             if classify_binding(_declared_count, _resolved_count) == _UNBOUND:
-                # 绑定声明非空但一个实例都解析不到：显式暴露，不再静默 continue
-                # 导致 engines=[] 且 all_offline=false。
                 unbound_nodes.append(str(_tag))
             if not _node_entries:
                 continue
-            # Issue #4506：健康数据缺失节点单列降级，不参与 offline/low_score 口径
             if any(e.get("health_degraded") or e.get("query_failed")
                    for e in _node_entries):
                 degraded_nodes.append(str(_tag))
-            # 双指标分列（覆盖多引擎混合场景）：
-            # - 全部引擎物理不可达 → offline_nodes
-            # - 有可达引擎但其中任一健康分不足/连败 → low_score_nodes
-            # Issue #3508 复审：查询失败（reachability=unknown）不误报物理不可达——
-            # 只要节点存在未知可达性的引擎，就不计入 offline_nodes（库抖动不波及全量）。
             _reachable = [e for e in _node_entries if e["reachability"] == "reachable"]
             _unknown = [e for e in _node_entries if e["reachability"] == "unknown"]
             if not _reachable:
@@ -1125,8 +851,6 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
                     continue
                 offline_nodes.append(str(_tag))
                 continue
-            # 健康异常口径与 health_scorer._derive_health_flag 单一事实源一致
-            # （low_score / consecutive_failures / heartbeat_lost），避免二次现算落表。
             _all_healthy = not any(e.get("health_abnormal") for e in _reachable)
             if not _all_healthy:
                 low_score_nodes.append(str(_tag))
@@ -1153,15 +877,6 @@ def _scene_engine_status(scene_id: str, cfg_nodes: list, repo_key: str = "",
             "threshold_source": _thresholds.get("source", "")}
 
 
-# Issue #6092 B4：scene-market 列表逐场景健康探测是热读 N+1，进程内 TTL 缓存
-# 收敛重复探测；健康状态秒级可陈旧，30s 自愈，写路径（场景变更）靠短 TTL
-# 自然失效，不额外维护失效钩子。节点签名入 key，避免同场景不同节点误命中。
-# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
-#   _SCENE_HEALTH_CACHE_TTL_SECONDS=30.0 <undecided: 需要场景健康探测
-#     P95 耗时与列表刷新频率实测来收敛（TTL 内状态陈旧窗口=值本身）>
-#   _SCENE_HEALTH_CACHE_MAX_ENTRIES=1024 <undecided: 需要单进程活跃
-#     (repo,scene,user,节点签名) 基数峰值测量>
-# 两者保留 env override，测量数据到位后收敛最终值（见 docs/issue-*/pending-values.md）。
 def _env_float(name: str, default: float) -> float:
     try:
         v = float(os.environ.get(name, ""))
@@ -1182,9 +897,6 @@ _SCENE_HEALTH_CACHE_TTL = _env_float(
     "SCENE_HEALTH_CACHE_TTL_SECONDS", 30.0)
 _SCENE_HEALTH_CACHE_MAX_ENTRIES = _env_int(
     "SCENE_HEALTH_CACHE_MAX_ENTRIES", 1024)
-# Issue #7864 B2：分支并发度 <undecided: 需要 GitCode 分支接口限流阈值与
-# 多并发实测吞吐/错误率>；默认 1 保持原串行语义，env override 可配置，
-# 测量数据到位后收敛最终值（见 docs/issue-7864/pending-values.md）。
 _BRANCHES_FETCH_WORKERS = _env_int("BRANCHES_FETCH_WORKERS", 1)
 _scene_health_cache: dict = {}
 _scene_health_cache_lock = threading.Lock()
@@ -1199,7 +911,6 @@ def _scene_nodes_signature(cfg_nodes: list) -> tuple:
 
 def _scene_engine_status_cached(scene_id: str, cfg_nodes: list, repo_key: str = "",
                                 user_id: int = 0, viewer_name: str = "") -> dict:
-    """带 TTL 的场景引擎状态探测（列表批量场景用；按需单场景仍走实时探测）。"""
     key = (str(repo_key or ""), str(scene_id or ""), int(user_id or 0),
            str(viewer_name or ""), _scene_nodes_signature(cfg_nodes))
     now = time.time()
@@ -1216,8 +927,6 @@ def _scene_engine_status_cached(scene_id: str, cfg_nodes: list, repo_key: str = 
             for _k in [k for k, (ts, _) in _scene_health_cache.items()
                        if now - ts >= _SCENE_HEALTH_CACHE_TTL]:
                 _scene_health_cache.pop(_k, None)
-            # 硬上限：过期项清完后仍超限（全为新鲜项）时按时间戳淘汰最旧，
-            # 避免高基数场景下进程内缓存无界增长。
             if len(_scene_health_cache) > _SCENE_HEALTH_CACHE_MAX_ENTRIES:
                 for _k, _ in sorted(_scene_health_cache.items(),
                                     key=lambda kv: kv[1][0])[:len(_scene_health_cache) - _SCENE_HEALTH_CACHE_MAX_ENTRIES]:
@@ -1229,42 +938,26 @@ def _scene_engine_status_cached(scene_id: str, cfg_nodes: list, repo_key: str = 
             summary="Scene engine online status",
             description="On-demand engine probe for one scene (moved out of /scenes/with-pipeline, Issue #501). Returns offline_nodes / sre_unbound / all_offline for the given scene; probe failures degrade to no-warning. Issue #3508: adds per-engine structured health entries engines:[{id, name, health_score, reachability, reason, node}] plus low_score_nodes (engines reachable but below health threshold, distinct from physically unreachable offline_nodes); internal query errors degrade to 2xx {degraded, error} instead of a raw 500. Issue #4506: health-score read failures are marked explicitly — engines[] carry health_degraded/health_error, the payload adds degraded_nodes/health_unavailable, and degraded engines are never counted as offline/low-score. health_unavailable is the scene-wide flag: true when degraded_nodes is non-empty, and also true on the global-failure fallback where the whole status query failed (degraded=true, degraded_nodes empty). Issue #4848: each engine entry also carries dispatch_blocked (bool) and dispatch_block_reason — the inverse of dispatch_eligible when the decision is available, and blocked/unknown when the health record is missing, a dispatch decision degrades or the runtime is unreachable.")
 def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user_or_api_key), repo: str = ""):
-    """返回单个场景的引擎在线状态（需求中心弹窗选中场景时按需调用，1 场景 × M 节点）。
-
-    节点来源与 with-pipeline 一致：DB 场景（get_scenes）优先，查不到回退
-    get_pipeline_config（official 模板 / pipelines.json）。
-    场景不存在时返回 all_offline=False（不拦创建入口）。
-    """
     from src.domains.mgmt.pipeline_config import get_pipeline_config
     from src.kernel.repo_key import to_repo_key
 
-    # Issue #3508：健康提示功能自身不允许裸 500——配置读取/状态计算任一异常
-    # 都降级为 2xx + {degraded, error}，前端据此展示可读错误 + 重试入口。
     _degraded = {"scene_id": scene_id, "offline_nodes": [], "unbound_nodes": [],
                  "low_score_nodes": [],
                  "degraded_nodes": [], "health_unavailable": True,
                  "engines": [], "sre_unbound": False, "all_offline": False,
                  "degraded": True, "error": "引擎健康状态查询失败，请稍后重试"}
-    # P3（Issue #501 深审）：与 /scenes 列表同一会话级 repo 解析（#534），
-    # 不再只认显式 repo 参数——避免无 repo 上下文时退化到全局作用域探测错库。
     try:
         repo_key = _resolve_scene_repo_key(repo, user)
     except HTTPException:
-        # N4：越权/未绑定仓库是鉴权结论，不能被降级成 2xx {degraded}（会让跨仓拒绝无迹可循）
         raise
     except Exception as _re:
         log.warning(f"engine-status: resolve repo_key failed scene={scene_id}: {_re}")
         return dict(_degraded)
     try:
-        # 单场景单行查询（DB-first，走 60s 场景配置缓存），不再全量拉场景列表
         cfg = get_pipeline_config(scene_id, repo_key=repo_key) or {}
     except Exception as _ge:
         log.warning(f"engine-status: get_pipeline_config failed scene={scene_id} repo={repo_key}: {_ge}")
         return dict(_degraded)
-    # P1（Issue #501 深审）：get_pipeline_config 第 4 级兜底会静默回退
-    # pipelines.json 的 default 场景——不存在的场景 id 会拿别人的节点探测，
-    # 返回误导性 sre_unbound 警告。回退（fallback=True 或解析出的 scene_id
-    # 与请求不一致）时按「场景不存在」处理：不标记、不拦创建入口。
     if cfg.get("fallback") or (cfg.get("scene_id") and cfg.get("scene_id") != scene_id):
         return {"scene_id": scene_id, "offline_nodes": [], "unbound_nodes": [],
                 "low_score_nodes": [],
@@ -1282,7 +975,6 @@ def get_scene_engine_status(scene_id: str, user: dict = Depends(get_current_user
     return status
 
 
-# ===== Issue #1208 v3：selector 命中预览（前端与后端判定同源同尺）=====
 class EngineSelectorPreviewBody(BaseModel):
     tags: list[str] = []
     agent_type: str = ""
@@ -1295,11 +987,6 @@ class EngineSelectorPreviewBody(BaseModel):
 @audited
 def engine_selector_preview(body: EngineSelectorPreviewBody,
                             user: dict = Depends(require_no_session_token)):
-    """Selector 命中预览：直接复用 selector_candidate_engines 判定（同源同尺）。
-
-    返回 engines：{runtime_id(str): {hit, reason}}，reason ∈
-    selector/role/offline/stale/scope/capability（空 selector 时不做约束，由前端全命中处理）。
-    """
     from src.domains.runtime.public import selector_candidate_engines
     repo_key = _resolve_repo_key(body.repo) if body.repo else ""
     matched, dropped = selector_candidate_engines(
@@ -1314,15 +1001,8 @@ def engine_selector_preview(body: EngineSelectorPreviewBody,
             "dropped": dropped, "engines": engines}
 
 
-# ===== Scene Market API（场景市场）=====
 
 def _scene_cat_icon(category_id: int, cat_map: dict | None = None) -> str:
-    """分类 emoji 兜底图标（Issue #2761 性能）。
-
-    列表页先用 ``list_scene_categories()`` 建一次 map 传进来，避免每行一次
-    ``scene_category`` 单条查询（N+1）；map 未命中（例如停用分类）再回落到
-    原单条查询，保持既有语义不变。
-    """
     cat = None
     if cat_map is not None and category_id:
         try:
@@ -1337,13 +1017,6 @@ def _scene_cat_icon(category_id: int, cat_map: dict | None = None) -> str:
 
 def _resolve_scene_icon(icon: str, category_id: int, obs_icon_key: str = "",
                         cat_map: dict | None = None) -> str:
-    """解析场景图标为可访问的 URL 或 emoji。
-    obs_icon_key 非空 → OBS 模式，动态生成签名 URL。
-    icon 非空且是本地路径（/static/ 开头）→ 本地路径。
-    icon 非空且是 emoji → 直接返回。
-    都为空或 OBS 失败 → 查 scene_category 表拿分类 emoji 图标兜底
-    （``cat_map`` 为该请求的预取分类表 id→分类 dict，省掉逐行查询）。
-    """
     if obs_icon_key:
         try:
             from src.domains.runtime.public import get_storage
@@ -1352,7 +1025,6 @@ def _resolve_scene_icon(icon: str, category_id: int, obs_icon_key: str = "",
                 return storage.temporary_url(obs_icon_key)
         except Exception:
             pass
-        # OBS 失败时先尝试 icon 字段（可能是有效的本地路径/emoji），再 emoji 兜底
         if icon:
             return icon
         return _scene_cat_icon(category_id, cat_map)
@@ -1361,35 +1033,21 @@ def _resolve_scene_icon(icon: str, category_id: int, obs_icon_key: str = "",
     return _scene_cat_icon(category_id, cat_map)
 
 def _scene_category_payload(cat_l1_id: int = 0, cat_l2_id: int = 0) -> dict:
-    """分类路径 {l1, l2}（Issue #2761）。"""
     from src.domains.mgmt.user.db import category_path
     return category_path(int(cat_l1_id or 0), int(cat_l2_id or 0))
 
 
 def _scene_tag_suggestions(name: str = "", description: str = "") -> list[str]:
-    """规则型标签候选：仅返回真实命中项（最多 3 个）。"""
     return suggest_tags(name, description, candidates=(
         "开发", "运维", "测试", "部署", "自动化", "AI", "数据", "安全", "文档", "监控"))
 
 
 def _normalize_scene_category(cat_l1_id: int, cat_l2_id: int) -> tuple[int, int]:
-    """校验并归一化场景分类（Issue #2761）。
-
-    统一口径见 `_category.normalize_category_pair`（与技能写路径共用）：
-    - 一级/二级 ID 必须存在且层级正确（一级 level=1、二级 level=2）；
-    - 二级必须属于所给一级（只给二级时由 parent_id 反推一级）。
-    """
     from src.domains.mgmt.routes._category import normalize_category_pair
     return normalize_category_pair(cat_l1_id, cat_l2_id)
 
 
 def _iter_scene_plugins(nodes: list) -> list[dict]:
-    """场景节点声明的插件清单（Issue #5515）。
-
-    复用 ``merge_plugin_scopes`` 的统一继承链口径：节点级多选 + Agent 类型种子
-    默认（按节点 tag 读取 agent-description.json）合并去重，保留最高优先级来源。
-    返回 ``[{"name": 插件名, "scope": "node"|"agent"}]``；采集异常由调用方兜底。
-    """
     from src.domains.mgmt.plugins.resolver import get_agent_plugins, merge_plugin_scopes
     node_plugins: list[str] = []
     agent_plugins: list[str] = []
@@ -1406,12 +1064,6 @@ def _iter_scene_plugins(nodes: list) -> list[dict]:
 
 
 def _lookup_plugin_market(name: str) -> tuple[object, str, str]:
-    """查插件市场在架记录（Issue #5515）。
-
-    返回 ``(market_id, market_status, display_name)``：market_status 为
-    ``"listed"``（市场 ``status='active'`` 可安装）/``"unknown"``（市场未收录）。
-    market_id 缺失为 None；市场表 id 为 TEXT（uuid）时按原值返回，数字 id 统一转 int。
-    """
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         row = db.execute(
@@ -1428,14 +1080,6 @@ def _lookup_plugin_market(name: str) -> tuple[object, str, str]:
 
 
 def _collect_missing_plugins(nodes: list) -> list[dict]:
-    """收集场景声明但未安装的插件清单（Issue #5515）。
-
-    安装事实源 = ``grape_t_plugin_registry``（``get_plugin`` 含 disabled）：
-    registry 无命中即缺件；命中但 ``disabled`` 不算缺件（与 #5490 口径一致）。
-    市场表（``grape_t_plugin``，``status='active'``）在售补 ``market_id`` +
-    ``market_status='listed'``，未收录为 ``unknown``。采集异常由调用方兜底 ``[]``，
-    不阻塞 apply。
-    """
     from src.domains.mgmt.plugins.registry import get_plugin
     missing: list[dict] = []
     for entry in _iter_scene_plugins(nodes):
@@ -1458,20 +1102,6 @@ def _collect_missing_plugins(nodes: list) -> list[dict]:
 
 def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0,
                                             repo_key: str = "") -> list[dict]:
-    """收集场景插件中"凭据未配置"的协商清单（Issue #1089 挂点①，应用场景时弹凭据配置）。
-
-    继承链合并生效（Issue #1089 验收3，A4 #1082 契约 seam）：
-    - 插件集合 = merge_plugin_scopes(node=节点级多选, agent=Agent 类型种子默认
-      （按节点 tag 读取 agent-description.json agent.plugins，挂点③）)，
-      高优先级作用域标记来源；repo/personal 级插件声明源归 A4 #1082；
-    - 凭据值 = resolve_plugin_credentials(name, personal=user_credentials
-      provider=plugin:{name}) 键级覆盖合并（repo/agent/node 级凭据源暂无
-      存储入口，缺省为空 → 等价个人级直取，为后续作用域来源预留统一合并点）。
-
-    - 跨作用域/跨节点去重；未注册插件（插件市场未上架）视为软引用，不阻塞应用；
-    - 逐字段对比插件 credentials 声明与合并后配置，给出 missing_fields
-      （含可选字段，供弹窗完整展示）与 required_fields。
-    """
     from src.domains.mgmt.user.db import get_credential
     from src.domains.mgmt.plugins.registry import get_plugin
     from src.domains.mgmt.plugins.resolver import resolve_plugin_credentials
@@ -1480,7 +1110,7 @@ def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0,
         name = entry["name"]
         plugin = get_plugin(name, repo_key=repo_key, user_id=str(user_id or ""))
         if not plugin:
-            continue  # 软引用：未注册插件不阻塞
+            continue
         declared = plugin.get("credentials") or []
         if not declared:
             continue
@@ -1503,7 +1133,6 @@ def _collect_plugin_credential_requirements(nodes: list, user_id: int | str = 0,
 
 
 def _parse_scene_nodes(nodes_json) -> list[dict]:
-    """nodes_json → 节点清单（Issue #6092 场景健康标记用；容错空值）。"""
     if isinstance(nodes_json, list):
         return [n for n in nodes_json if isinstance(n, dict)]
     try:
@@ -1514,7 +1143,6 @@ def _parse_scene_nodes(nodes_json) -> list[dict]:
 
 
 def _parse_scene_skills(nodes_json: str) -> list[str]:
-    """从 nodes_json 提取技能名称列表"""
     try:
         nodes = json.loads(nodes_json) if nodes_json else []
     except Exception:
@@ -1523,7 +1151,6 @@ def _parse_scene_skills(nodes_json: str) -> list[str]:
 
 @router.get("/market/categories", operation_id="scenes_market_categories", summary="List scene market categories", description="Scene categories ordered by order_num; only is_active=1.")
 def list_scene_categories(user: dict = Depends(get_current_user_or_api_key)):
-    """场景分类列表：保持旧一级列表（旧分类 tab），并附统一分类树（Issue #2761）。"""
     from src.domains.mgmt.user.db import list_scene_categories as _list_cats
     from src.domains.mgmt.user.db import list_category_tree
     return {"categories": _list_cats(), "tree": list_category_tree("scene")}
@@ -1536,11 +1163,6 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
                        page: int = Query(default=1, ge=1),
                        page_size: int = Query(default=20, ge=1),
                        cat_l1_id: int = 0, cat_l2_id: int = 0):
-    """场景市场列表：支持搜索 + 分类过滤 + 排序 + 精选过滤 + 分页 + scope 过滤。
-    limit>0 时不分页（精选场景用），否则按 page/page_size 分页。
-    scope: official / repo / org；空=普通市场（不返回 org 系统模板）。
-    repo: scope=repo 时按 repo_key 过滤（owner/repo 格式）。
-    """
     from src.domains.mgmt.user.db import (list_scene_market, batch_scene_liked,
                              batch_scene_repo_count, list_category_dict,
                              category_path_from_map, list_scene_categories)
@@ -1548,10 +1170,7 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
 
     repo_key = ""
     if repo or scope in ("repo",):
-        # 与 scenes 其余读端点同口径：tk_ 显式跨仓 403，缺省回落 token 绑定仓库
         repo_key = _resolve_scene_repo_key(repo or "", user)
-    # Issue #6092 C：scope=repo 但无仓库上下文时 fail-closed 返回空，
-    # 避免 list_scene_market 因 repo_key 为空而返回跨仓仓库场景。
     if scope == "repo" and not repo_key:
         return {"scenes": [], "total": 0, "page": page, "page_size": page_size}
 
@@ -1564,17 +1183,14 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
     if not scenes:
         return {"scenes": [], "total": total, "page": page, "page_size": page_size}
 
-    # 批量查 liked_by_me
     scene_ids = [s["id"] for s in scenes]
     liked_map = batch_scene_liked(user.get("id", 0), scene_ids)
-    # 批量查 repo_count
     repo_count_map = batch_scene_repo_count(scene_ids)
 
     try:
         _cat_map = {c["id"]: c for c in list_category_dict("scene")}
     except Exception:
         _cat_map = {}
-    # Issue #2761 性能：分类 emoji 兜底一次取全表，替代逐行 scene_category 单条查询（N+1）。
     try:
         _icon_map = {c["id"]: c for c in list_scene_categories()}
     except Exception:
@@ -1582,9 +1198,6 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
     result = []
     for s in scenes:
         _nodes = _parse_scene_nodes(s.get("nodes_json"))
-        # Issue #6092 B4：已应用仓库场景的引擎全离线可见标记（scene-market 徽标）。
-        # 仅 scope=repo/显式 repo 的已应用场景有意义（官方模板无引擎绑定，不探测）；
-        # 探测失败降级为不标记，不影响市场列表主路径。
         _health = None
         if repo_key and s.get("scope") == "repo":
             try:
@@ -1598,7 +1211,7 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
                     "selector_dead_nodes": _st.get("selector_dead_nodes") or [],
                     "degraded": bool(_st.get("health_unavailable")),
                 }
-            except Exception as _he:  # noqa: BLE001 - 健康标记失败不阻断列表
+            except Exception as _he:
                 log.debug(f"scene-market health probe failed scene={s.get('id')}: {_he}")
         result.append({
             "id": s["id"],
@@ -1623,7 +1236,6 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
             "scope": s.get("scope", "official"),
             "health": _health,
         })
-    # 精选场景按 admin 管理台设置的顺序排列
     if featured_only and result:
         try:
             from src.kernel.featured_order import get_featured_order
@@ -1636,12 +1248,6 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
     return {"scenes": result, "total": total, "page": page, "page_size": page_size}
 
 def _pick_node_skill_id(node: dict, ref_map: dict) -> int:
-    """节点技能 id 的唯一取法（三档同名防覆盖，2026-11-13）。
-
-    节点自带 skill_id 即用户实际选中的档位（#979 权威）；没有才回退 scene_skill_ref
-    （老场景/老前端产物）。ref 表是按名字重建的，可能已被解析成别的档位，
-    所以**不能**反过来用它覆盖节点上的 id。
-    """
     node = node if isinstance(node, dict) else {}
     try:
         sid = int(node.get("skill_id") or 0)
@@ -1663,13 +1269,11 @@ def suggest_scene_tags(name: str = "", description: str = "",
 
 
 class SceneReactionRequest(BaseModel):
-    """场景赞/踩入参（Issue #6577）：1=赞 / -1=踩 / 0=取消。"""
 
     value: int
 
 
 class ScenePracticeRequest(BaseModel):
-    """分享实践入参（Issue #6577，仅四项）。"""
 
     title: str = ""
     description: str = ""
@@ -1678,7 +1282,6 @@ class ScenePracticeRequest(BaseModel):
 
 
 class SceneWishRequest(BaseModel):
-    """市场留言入参（Issue #6577）。"""
 
     scene_name: str = ""
     problem: str = ""
@@ -1687,7 +1290,6 @@ class SceneWishRequest(BaseModel):
 
 
 class SceneCommentRequest(BaseModel):
-    """场景评论入参（Issue #6780，纯文本）。"""
 
     content: str = ""
 
@@ -1706,7 +1308,6 @@ def _scene_bad_request(message: str, error_code: str) -> HTTPException:
 
 
 def _load_scene_or_404(market_id: int):
-    """Return the market scene row, raising the shared 404 when it is absent."""
     from src.domains.mgmt.user.db import get_scene_market_by_id
     scene = get_scene_market_by_id(market_id)
     if not scene:
@@ -1721,7 +1322,6 @@ def _load_scene_or_404(market_id: int):
 @audited
 def create_scene_wish(payload: SceneWishRequest,
                       user: dict = Depends(require_no_session_token)):
-    """市场留言：两条必填校验，落库 status=submitted。"""
     from src.domains.mgmt.user.db import create_scene_wish as _create
     scene_name = (payload.scene_name or "").strip()
     problem = (payload.problem or "").strip()
@@ -1731,21 +1331,11 @@ def create_scene_wish(payload: SceneWishRequest,
         raise _scene_bad_request("想要的场景不能为空", "WISH_SCENE_NAME_REQUIRED")
     if not problem:
         raise _scene_bad_request("请说明要解决什么问题", "WISH_PROBLEM_REQUIRED")
-    # QA B2（Issue #6583）：场景市场留言字段上限——当前为临时工作值，定案需实测收敛。
-    # 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
-    #   1. 取值来源：本批场景市场新增（Issue #6577），非既有配置迁移
-    #   2. 上游约束：无——本服务自管校验参数
-    #   3. 影响面：用户留言各字段长度上限（scene_name 60 / problem 2000 / expected_flow 2000 / contact 120）
-    #   4. 回退路径：无 env 覆盖——改值须发版（校验在请求入口，非运行期可调）
-    #   5. 定案证据：<undecided: 需要用户留言字段长度分布实测来收敛
-    #      （上限过大库表膨胀/前端渲染慢，过小截断有效描述）>
     if len(scene_name) > 60 or len(problem) > 2000 or len(expected_flow) > 2000 \
             or len(contact) > 120:
         raise _scene_bad_request("内容过长", "WISH_TOO_LONG")
     wish = _create(user.get("id", 0), user.get("username") or "", scene_name,
                    problem, expected_flow, contact)
-    # QA C3（Issue #6577）：场景市场留言是用户写操作——补审计（谁在何时提交了什么留言）。
-    # contact 不落明文（只记是否提供），审计失败只告警不回滚（与 scene_node_skill_set 同口径）。
     try:
         from src.domains.mgmt.auth import audit as auth_audit
         auth_audit.log_audit("scene_wish_create", operator_id=user.get("id") or 0,
@@ -1760,9 +1350,7 @@ def create_scene_wish(payload: SceneWishRequest,
             summary="List scene practices",
             description="Approved practice stories plus the caller's own pending ones.")
 def list_scene_practices(market_id: str, page: int = Query(default=1, ge=1),
-                         # QA B2（Issue #6583）：分页 page_size 上限 50——临时工作值，定案需实测。
-                         # 五源注释见 docs/issue-6583/pending-values.md。
-                         page_size: int = Query(default=10, ge=1, le=50),  # <undecided: pending-values>
+                         page_size: int = Query(default=10, ge=1, le=50),
                          user: dict = Depends(get_current_user_or_api_key)):
     from src.domains.mgmt.user.db import list_scene_practices as _list
     mid = _scene_id_or_4xx(market_id)
@@ -1797,8 +1385,6 @@ def create_scene_practice(market_id: str, payload: ScenePracticeRequest,
                        user.get("username") or user.get("display_name") or "",
                        title, description, how, result,
                        repo_key=bound_repo_key(user))
-    # QA C3（Issue #6577）：场景实践分享是用户写操作——补审计（谁在何时为哪个场景分享了实践）。
-    # 审计失败只告警不回滚（与 scene_node_skill_set 同口径）。
     try:
         from src.domains.mgmt.auth import audit as auth_audit
         auth_audit.log_audit("scene_practice_create", operator_id=user.get("id") or 0,
@@ -1816,7 +1402,6 @@ def list_scene_comments(market_id: str,
                         page: int = Query(default=1, ge=1),
                         page_size: int = Query(default=20, ge=1, le=50),
                         user: dict = Depends(get_current_user_or_api_key)):
-    """场景用户评论（Issue #6780）：默认最新在前，每页 20 条、上限 50。"""
     from src.domains.mgmt.user.db import list_scene_comments as _list
     mid = _scene_id_or_4xx(market_id)
     _load_scene_or_404(mid)
@@ -1834,7 +1419,6 @@ def list_scene_comments(market_id: str,
 @audited
 def create_scene_comment(market_id: str, payload: SceneCommentRequest,
                          user: dict = Depends(require_no_session_token)):
-    """发表场景评论（Issue #6780）：纯文本，限 1000 字，写审计。"""
     from src.domains.mgmt.user.db import create_scene_comment as _create
     mid = _scene_id_or_4xx(market_id)
     _load_scene_or_404(mid)
@@ -1847,8 +1431,6 @@ def create_scene_comment(market_id: str, payload: SceneCommentRequest,
     name = (user.get("username") or user.get("display_name") or "用户")
     comment = _create(mid, user.get("id") or "", str(name)[:_SCENE_COMMENT_NAME_MAX],
                       content)
-    # C3 非查询操作审计：评论发布留痕（detail 只记标识与字数，不落评论原文）。
-    # 审计失败向上抛（与 skills.py:1607 skill_comment_posted 同口径），不得吞异常。
     from src.domains.mgmt.auth import audit as auth_audit
     auth_audit.log_audit("scene_comment_posted", operator_id=user.get("id") or 0,
         detail={"scene_id": mid, "comment_id": comment["id"],
@@ -1868,8 +1450,6 @@ def set_scene_reaction(market_id: str, payload: SceneReactionRequest,
     if payload.value not in (1, -1, 0):
         raise _scene_bad_request("value 必须是 1 / -1 / 0", "REACTION_VALUE_INVALID")
     result = _set(mid, user.get("id", 0), payload.value)
-    # QA C3（Issue #6577）：场景赞踩是用户写操作——补审计（谁在何时对哪个场景投了什么票）。
-    # 审计失败只告警不回滚（与 scene_node_skill_set 同口径）。
     try:
         from src.domains.mgmt.auth import audit as auth_audit
         auth_audit.log_audit("scene_reaction", operator_id=user.get("id") or 0,
@@ -1881,11 +1461,6 @@ def set_scene_reaction(market_id: str, payload: SceneReactionRequest,
 
 @router.get("/market/{market_id}", operation_id="scenes_market_detail", summary="Get market scene detail", description="Scene market detail: full intro + skill chain + recommended template + used repo list.")
 def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_user_or_api_key)):
-    """场景详情：完整介绍 + 技能链路详解 + 推荐模板 + 在用仓库列表
-
-    Issue #5002：market_id 改由字符串自行解析——非法标识返回 400「场景标识无效」，
-    合法但不存在返回 404，不再向用户暴露 Pydantic 422 校验明细。
-    """
     from src.domains.mgmt.user.db import (is_scene_liked,
                              get_scene_repos, get_scene_category,
                              get_scene_reaction, get_scene_practice_count,
@@ -1901,13 +1476,11 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
 
     scene = _load_scene_or_404(market_id)
 
-    # 解析 nodes_json，批量查 scene_skill_ref + skill 表（避免 N+1）
     skills_detail = []
     try:
         nodes = json.loads(scene["nodes_json"]) if scene["nodes_json"] else []
     except Exception:
         nodes = []
-    # scene_skill_ref 归 mgmt 域（本地连接）；skill 归运行域（owner 连接）——分开取
     with db_lock:
         _c_ref = db.cursor()
         _c_ref.execute(
@@ -1922,8 +1495,6 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
         for row in _rt_scenes.skills_by_ids(ref_skill_ids):
             skill_by_id[row[0]] = row
 
-    # 名字兜底：历史数据/首次同步竞态会让 scene_skill_ref 留下 skill_id=0，
-    # 只按 id 查就整排判「已删除」，而技能其实还在。按名字（限定 official/repo 作用域）再查一次。
     skill_by_name = {}
     try:
         _need_names = [n.get("skill", "") for n in nodes
@@ -1931,10 +1502,9 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
         if _need_names:
             for _n, _row in _rt_scenes.resolve_skills_by_names(_need_names).items():
                 skill_by_name[_n] = _row
-    except Exception as _e:  # 兜底失败只降级为旧行为
+    except Exception as _e:
         log.warning(f"scenes_market_detail: skill name fallback failed: {_e}")
 
-    # 组装结果（基于 scene_skill_ref 的 skill_id 精确查询）
     for node in nodes:
         skill_name = node.get("skill", "")
         if not skill_name:
@@ -1953,7 +1523,6 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
             "skill_deleted": not bool(row),
         })
 
-    # 查 recommended_template 对应的模板信息
     template_info = None
     if scene["recommended_template"]:
         try:
@@ -1968,8 +1537,6 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
                     "language": tpl.get("language", "") or tpl.get("tags", [""])[0] if isinstance(tpl.get("tags"), list) else "",
                     "stars": tpl.get("stats", {}).get("stars", 0) if isinstance(tpl.get("stats"), dict) else 0,
                     "source": tpl.get("source", ""),
-                    # S103/UC10：下发 source_platform——前端 scene-market.js 模板跳转
-                    # 走 _repoWebHost(source_platform+':'+repo) 派生 host 的前提字段
                     "source_platform": tpl.get("source_platform", ""),
                     "source_repo": tpl.get("source_repo", ""),
                     "icon": tpl.get("icon", ""),
@@ -1977,7 +1544,6 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
         except Exception as e:
             log.warning(f"get_scene_market_detail: template lookup failed: {e}")
 
-    # 查在用仓库列表 + 标记当前用户是否有权限访问
     repos = get_scene_repos(market_id)
     if repos and user.get("id"):
         from src.domains.mgmt.user.db import get_user_repos
@@ -1987,16 +1553,12 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
     else:
         for r in repos:
             r["accessible"] = False
-    # 2026-11-30 read-scope：该端点改 dual 后，会话 token（tk_）只回自己可见的仓库条目——
-    # 「哪些仓库用了这个模板」是跨租户信息，agent 排障不需要。
     if is_repo_session(user):
         repos = [r for r in repos if r.get("accessible")]
 
-    # 分类名称
     cat = get_scene_category(scene["category_id"])
     category_name = cat["name"] if cat else ""
 
-    # Issue #6577：场景介绍坏 JSON / 空串一律回空对象，前端据此不渲染介绍卡。
     intro = {}
     try:
         _intro_raw = scene.get("intro_override")
@@ -2042,17 +1604,12 @@ def get_scene_market_detail(market_id: str, user: dict = Depends(get_current_use
 @router.get("/market/{market_id}/applied", operation_id="scenes_market_applied", summary="Check market scene applied", description="Checks whether a market scene is already applied to the current repo: {applied, scene_name}.")
 def check_market_scene_applied(market_id: int, user: dict = Depends(get_current_user_or_api_key),
                                 owner: str = "", repo: str = ""):
-    """检查市场场景是否已应用到当前仓库。
-
-    返回: {"applied": bool, "scene_name": str}
-    """
     from src.kernel.repo_key import to_repo_key
     from src.kernel.session_manager import db, db_lock
 
     if not owner or not repo:
         return {"applied": False, "scene_name": ""}
 
-    # 2026-11-30 read-scope：与 scenes 其余读端点同口径（tk_ 跨仓 403 / 缺省回落绑定仓库）
     repo_key = _resolve_scene_repo_key(f"{owner}/{repo}", user)
     with db_lock:
         c = db.cursor()
@@ -2073,13 +1630,6 @@ class MarketApplyBody(BaseModel):
 def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_token),
                        owner: str = "", repo: str = "", repo_key: str = "",
                        body: MarketApplyBody | None = None):
-    """应用场景：从市场复制配置到仓库级 devops_pipeline_scene。
-
-    - scope='repo'（方案 B：场景只与仓库关联，无 user 级）
-    - 每次应用都创建独立的 custom-{uuid} 场景，应用后归用户所有；market_scene_id 仅作来源标记，不参与查重
-    - 唯一冲突判定：同一仓库内已存在同名场景 → 409（应用弹窗可改名）
-    - display_name 为空时回退模板 display_name，再回退模板 name
-    """
     import uuid
     from src.domains.mgmt.user.db import get_scene_market_by_id
     from src.domains.mgmt.pipeline_config import create_custom_scene, update_custom_scene
@@ -2099,7 +1649,6 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
             "message": "组织流水线模板由组织 provisioning 自动创建，不能从场景市场应用",
         })
 
-    # repo_key：优先用传入的（保留 provider 前缀），否则默认 gitcode:
     if not repo_key:
         repo_key = _resolve_repo_key(f"{owner}/{repo}")
     nodes_json = scene["nodes_json"]
@@ -2108,24 +1657,16 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     except Exception:
         nodes = []
 
-    # Issue #3789：模板里的显式 skill_id 可能属模板属仓（跨仓不可移植）或已失效，
-    # 先清掉再校验，否则跨仓应用会按 id 判 owner 不一致直接 400。
     _rebase_scene_skill_ids(nodes, repo_key, f"market:{market_id}")
 
-    # Issue #4041：市场模板里的个人技能不跨仓携带——剥离为 skill_pending 并在回执列出。
     _stripped_personal = _strip_personal_skills(
         nodes, repo_key, f"market:{market_id}")
     _stripped_plugins = _strip_personal_plugins(
         nodes, repo_key, f"market:{market_id}", user.get("id") or "")
 
-    # Issue #1758：应用市场模板前复核技能 scope——repo 级场景按名引用 user
-    # 技能一律拒绝（含创建者本人），显式有效 skill_id 已在上一步剥离。
     _validate_scene_skill_scope(nodes, repo_key)
-    # Issue #5461：应用前复核插件 scope——未安装/不在市场降级 plugin_pending，
-    # user 档已在剥离阶段移除，残留冲突仍按 400 阻断。
     _validate_scene_plugin_scope(nodes, repo_key, user_id=user.get("id") or "")
 
-    # 检查场景引用的 skill 是否都存在（基于 scene_skill_ref 的 skill_id 查 skill 表）
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -2136,8 +1677,6 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
             ref_skill_ids = [sid for sid in ref_map.values() if sid]
             existing_ids = set(_rt_scenes.skill_ids_active(ref_skill_ids))
             missing = [name for name, sid in ref_map.items() if sid and sid not in existing_ids]
-            # 绑定为 0（首次同步竞态 / 历史数据）时按名字兜底，否则整个场景永远无法应用；
-            # 只认 official/repo，避免同名个人技能把「真实删除」洗白。
             _unresolved = [name for name, sid in ref_map.items() if not sid]
             if _unresolved:
                 _live_names = _rt_scenes.skill_names_active_scoped(_unresolved)
@@ -2145,13 +1684,7 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
             if missing:
                 raise HTTPException(status_code=400, detail={"code": 400, "message": f"场景引用了已删除的技能: {', '.join(sorted(missing))}，无法应用"})
 
-    # weekly-09 决策（平台主人确认）：scope=repo 的场景每次应用都是一个全新场景
-    # （custom-{uuid}），同一仓库基于同一模板创建多份自己的场景是正当需求，不能被
-    # 幂等复用挡住（应用后场景归用户所有，可自由改名/改配置）。market_scene_id 仅作
-    # 来源标记，不参与查重；唯一冲突判定是"仓库内同名场景"（见下）。
 
-    # display_name 来源：用户输入（应用弹窗可编辑）→ 模板 display_name → 模板 name。
-    # weekly-09：每次应用都弹窗让用户确认/改名；撞名 409 让用户改名重试。
     display_name = ((body.display_name if body else "") or "").strip() or (scene["display_name"] or scene["name"])
     with db_lock:
         c = db.cursor()
@@ -2164,14 +1697,8 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     if conflict:
         raise HTTPException(status_code=409, detail={"code": 409, "message": f"仓库中已存在名为'{display_name}'的场景，请更换名称后重试", "field": "display_name"})
 
-    # 新建（scope='repo'）。
-    # weekly-09：scene_id 不再用模板 name（扁平命名空间会互相覆盖/409 挡路），
-    # 每次应用生成独立 custom-{uuid}，多个用户应用同一模板互不影响。
-    # 绑定兜底：市场模板 nodes 里 skill_id 可能为 0，写入前按名字补全（作用域限定），
-    # 否则派单/运行期按 id 解析会落空。
     try:
         def _node_skill_id(_n) -> int:
-            """模板里的 skill_id 可能是非数字（脏数据），与 _pick_node_skill_id 同口径防护。"""
             try:
                 return int(_n.get("skill_id") or 0)
             except (TypeError, ValueError):
@@ -2180,8 +1707,6 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
         _need = [n.get("skill", "") for n in (nodes or [])
                  if n.get("skill") and not _node_skill_id(n)]
         if _need:
-            # Issue #4040：市场模板应用是场景名字通道，按名补全只认 repo→official
-            # （allow_user=False），同名个人档不得被静默绑进仓库级模板。
             from src.domains.mgmt.user.db import resolve_skill_id as _resolve_scene_skill
             _filled = 0
             for _n in (nodes or []):
@@ -2196,8 +1721,6 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
         log.warning(f"apply_market_scene: fill skill_id by name failed: {_e}")
 
     new_scene_id = f"custom-{uuid.uuid4().hex[:8]}"
-    # Issue #3789：按目标 repo_key 解析并固化节点 skill_id（模板可能无 id / 带模板属仓 id），
-    # 落库后派发以 id 为权威，不再回退名字降级。
     _persist_scene_skill_ids(nodes, repo_key, new_scene_id)
     db_id = create_custom_scene(
         scene_id=new_scene_id, name=display_name or new_scene_id,
@@ -2205,7 +1728,6 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
         repo_key=repo_key, nodes=nodes, onboarding=scene["onboarding"] or "repo-onboarding",
         created_by=user.get("username", ""), user_id=user.get("id") or 0)
     scene_id = new_scene_id
-    # 回写 market_scene_id 关联（仅来源标记，不再参与幂等判断）
     try:
         with db_lock:
             c = db.cursor()
@@ -2215,21 +1737,18 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     except Exception as _e:
         log.warning(f"apply_market_scene: link market_scene_id failed: {_e}")
 
-    # 合并预置自定义参数（Issue #246）：仅追加缺失项，不覆盖用户已有配置
     try:
         _merge_preset_custom_fields(scene_id, repo_key, scene.get("preset_custom_fields", "[]"))
     except Exception as _e:
         log.warning(f"apply_market_scene: merge preset custom fields failed: {_e}")
 
     log.info(f"Market scene applied: market_id={market_id}, scene_id={scene_id}, repo={repo_key}")
-    # Issue #1089 挂点①：应用市场场景时按模板 nodes.plugins 协商插件凭据
     try:
         credential_required = _collect_plugin_credential_requirements(
             nodes, user.get("id", 0), repo_key=repo_key)
     except Exception as _e:
         log.warning(f"apply_market_scene: collect plugin credential requirements failed: {_e}")
         credential_required = []
-    # Issue #5515：节点声明但未安装的插件清单（采集异常兜底 []，不阻塞 apply）
     try:
         missing_plugins = _collect_missing_plugins(nodes)
     except Exception as _e:
@@ -2243,10 +1762,6 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
 
 @router.get("/market/{market_id}/experience-check", operation_id="scenes_market_experience_check", summary="Market scene experience pre-check", description="Pre-check before experiencing: {repo_exists, scene_applied, full_name, scene_name}.")
 def check_market_scene_experience(market_id: int, user: dict = Depends(get_current_user_or_api_key)):
-    """体验前检查：项目仓库是否已存在 + 是否已应用过此场景。
-
-    返回: {"repo_exists": bool, "scene_applied": bool, "full_name": str, "scene_name": str}
-    """
     from src.domains.mgmt.user.db import get_scene_market_by_id
     from src.kernel.session_manager import db, db_lock
     from src.kernel.repo_key import to_repo_key
@@ -2266,9 +1781,6 @@ def check_market_scene_experience(market_id: int, user: dict = Depends(get_curre
     tpl = tpl_ctx["template"]
     repo_name = tpl.get("default_repo_name", tpl.get("id", ""))
 
-    # Issue #343 修复: 不吞 401 异常——token 过期时正确抛给前端，不返回假数据
-    # 卡驱动：平台 = 卡目录 ∩ 已绑定平台（login_provider 优先），
-    # login 走 create_provider(p).get_user_login（无平台名分支）。
     _provider = _scene_user_provider(user)
     if not _provider:
         return {"repo_exists": False, "scene_applied": False, "full_name": "", "scene_name": ""}
@@ -2282,8 +1794,6 @@ def check_market_scene_experience(market_id: int, user: dict = Depends(get_curre
     if not user_login:
         return {"repo_exists": False, "scene_applied": False, "full_name": "", "scene_name": ""}
 
-    # 2026-11-30 read-scope：会话（tk_/tko_）体检的是**自己绑定的仓库**，不是模板默认仓；
-    # 用模板仓名去解析会让 agent 恒被判越权（N5）。非会话维持原有推导语义。
     from src.kernel.repo_key import from_repo_key
     _bound = bound_repo_key(user)
     if _bound:
@@ -2299,12 +1809,10 @@ def check_market_scene_experience(market_id: int, user: dict = Depends(get_curre
 
     with db_lock:
         c = db.cursor()
-        # 仓库是否已托管
         c.execute("SELECT 1 FROM managed_repos WHERE repo_key=? LIMIT 1", (repo_key,))
         if c.fetchone():
             repo_exists = True
         else:
-            # user_repos 里有记录也算已存在
             c.execute(
                 "SELECT 1 FROM user_repos WHERE user_id=? AND owner=? AND name=? LIMIT 1",
                 (user_id, user_login, repo_name),
@@ -2312,7 +1820,6 @@ def check_market_scene_experience(market_id: int, user: dict = Depends(get_curre
             if c.fetchone():
                 repo_exists = True
 
-        # 该仓库是否已应用过此市场场景
         c.execute(
             "SELECT name FROM devops_pipeline_scene "
             "WHERE market_scene_id=? AND repo_key=? AND is_active=1 LIMIT 1",
@@ -2331,21 +1838,6 @@ def check_market_scene_experience(market_id: int, user: dict = Depends(get_curre
 @router.post("/market/{market_id}/experience", operation_id="scenes_market_experience", summary="Experience market scene", description="Experiences a scene: creates/reuses the recommended-template project and applies the scene.")
 @audited
 async def experience_market_scene(market_id: int, user: dict = Depends(require_no_session_token)):
-    """体验场景：基于场景关联的推荐模板创建/复用项目并应用场景。
-
-    流程：
-    1. 查 scene_market 拿 recommended_template + nodes_json + onboarding
-    2. 查模板的 default_repo_name + 用户的平台 login（卡目录 ∩ 绑定平台）
-    3. 查 user_repos 里是否已有 {平台 login}/{default_repo_name}
-       - 已有仓库 → 检查是否已托管，未托管则先托管
-       - 没有仓库 → 调 create_from_template 创建+托管
-    4. 创建/复用用户级 devops_pipeline_scene（scope='user', scene_id=custom-{uuid}）
-    5. 调 apply_scene 应用场景配置到仓库的 agent_session
-    6. 返回 {full_name, scene_id, already_exists, message}
-
-    P1-C (Issue #357): External HTTP calls run in thread pool with 10s timeout
-    to prevent 124s single-request queue blocking. 平台 login 走 with_oauth_token（预刷新语义不变）。
-    """
     import asyncio
     import uuid
     from src.domains.mgmt.user.db import get_scene_market_by_id
@@ -2360,16 +1852,12 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
     if not scene["recommended_template"]:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "该场景暂无体验模板，无法体验"})
 
-    # 拿模板的 default_repo_name
     tpl_ctx = _find_template(scene["recommended_template"])
     if not tpl_ctx:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"模板 '{scene['recommended_template']}' 不存在"})
     tpl = tpl_ctx["template"]
     repo_name = tpl.get("default_repo_name", tpl.get("id", ""))
 
-    # 拿用户的平台 login（卡驱动：平台 = 卡目录 ∩ 已绑定平台，login_provider 优先）
-    # P1-1 返工：login 为空按 (401) 抛错，让 with_oauth_token 触发刷新重试。
-    # P1-C: Run in thread pool with 10s timeout to avoid blocking event loop.
     _provider = _scene_user_provider(user)
     if not _provider:
         raise HTTPException(status_code=400, detail={
@@ -2386,8 +1874,6 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
     except asyncio.TimeoutError:
         raise HTTPException(status_code=504, detail={"code": 504, "message": "获取平台用户身份超时，请重试"})
     except _SceneUserIdentityMissing as _e:
-        # P3 小项二：身份缺失是客户端状态问题（无可用平台身份），非网关/上游故障
-        # ——语义纠正为 409 MISSING_IDENTITY 并附明确指引；上游真故障仍走 502 分支。
         log.warning(f"experience_market_scene: {_provider} identity missing: {_e}")
         raise HTTPException(status_code=409, detail={
             "code": 409,
@@ -2407,11 +1893,9 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
     full_name = f"{user_login}/{repo_name}"
     user_id = user.get("id", 0)
     already_exists = False
-    # 托管结果显式回传：host 失败不再被吞成"成功"，前端据此提示并可重新托管
     hosted = False
     host_error = ""
 
-    # 查 managed_repos 里是否已托管
     repo_key = _resolve_repo_key(full_name)
     already_hosted = False
     repo_in_user_repos = False
@@ -2427,11 +1911,9 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
             repo_in_user_repos = c.fetchone() is not None
 
     if already_hosted:
-        # 已托管 → 直接复用
         already_exists = True
         hosted = True
     elif repo_in_user_repos:
-        # 仓库已存在（user_repos 有记录）但未托管 → 直接托管
         already_exists = True
         try:
             from src.domains.mgmt.routes.repos import RepoAction, host_repo
@@ -2441,12 +1923,6 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
             host_error = _host_error_message(e)
             log.warning(f"experience_market_scene: host_repo failed (non-fatal): {e}")
     else:
-        # 仓库不存在 → 调 create_from_template（建仓库+推代码+托管）
-        # 如果仓库在 GitCode 上存在但 user_repos 未同步，push 可能失败——不视为致命错误
-        # P1-C (#357): Wrap external HTTP call with timeout (create_from_template is
-        # async but internally calls blocking GitCode API; the timeout caps total
-        # wait). #862: raised 30s -> 45s, full pipeline measures ~30s and trips
-        # the old gate; see EXPERIENCE_TEMPLATE_CREATE_TIMEOUT above.
         try:
             from src.domains.mgmt.routes.templates import create_from_template, CreateTemplateRequest
             result = await asyncio.wait_for(
@@ -2462,7 +1938,6 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
             raise HTTPException(status_code=504, detail={"code": 504, "message": "创建模板仓库超时，请重试"})
         except HTTPException as e:
             detail = e.detail if isinstance(e.detail, str) else (e.detail.get("message", "") if isinstance(e.detail, dict) else str(e.detail))
-            # 仓库已存在有内容 / 源模板不存在 / push 失败 → 仓库已创建，继续托管+应用场景
             if "已存在" in detail or "已有内容" in detail or "push" in detail.lower() or "模板代码写入失败" in detail:
                 already_exists = True
                 log.warning(f"experience_market_scene: template push failed, trying host only: {detail}")
@@ -2476,8 +1951,6 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
             else:
                 raise
 
-    # 创建/复用仓库级 devops_pipeline_scene（只与仓库关联，方案 B）
-    # 幂等：同一仓库同一市场场景不重复创建（按 market_scene_id + repo_key 查重）
     experience_repo_key = _resolve_repo_key(full_name) if full_name else ""
     existing_scene_id = ""
     existing_row_id = 0
@@ -2497,20 +1970,15 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
         nodes = json.loads(scene["nodes_json"]) if scene["nodes_json"] else []
     except Exception:
         nodes = []
-    # Issue #3789：模板带的显式 skill_id 可能属模板属仓/已失效，先清掉再由下方按目标
-    # repo_key 重新解析固化，避免跨仓体验时按 id 判 owner 不一致 400。
     _rebase_scene_skill_ids(nodes, experience_repo_key, f"market:{market_id}")
-    # Issue #4041：体验市场模板同样不携带他人个人技能，剥离回执随响应返回。
     _stripped_personal = _strip_personal_skills(
         nodes, experience_repo_key, f"market:{market_id}")
     _stripped_plugins = _strip_personal_plugins(
         nodes, experience_repo_key, f"market:{market_id}", user.get("id") or "")
-    # Issue #5461：体验路径同样按单一判官复核插件 scope（未安装降级 plugin_pending）。
     _validate_scene_plugin_scope(
         nodes, experience_repo_key, user_id=user.get("id") or "")
     nodes_json_str = json.dumps(nodes, ensure_ascii=False)
 
-    # display_name 查重：仓库内不能有同名场景（排除自己）
     display_name = scene["display_name"] or scene["name"]
     with db_lock:
         c = db.cursor()
@@ -2531,9 +1999,7 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
         raise HTTPException(status_code=409, detail={"code": 409, "message": f"仓库中已存在名为'{display_name}'的场景，请先修改已有场景名称后再应用", "full_name": full_name})
 
     if existing_scene_id:
-        # 已有 repo 场景 → 更新
         scene_id = existing_scene_id
-        # Issue #3789：按目标 repo_key 解析并固化节点 skill_id（派发以 id 为权威）
         _persist_scene_skill_ids(nodes, experience_repo_key, scene_id)
         from src.domains.mgmt.pipeline_config import update_custom_scene
         update_custom_scene(
@@ -2542,9 +2008,7 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
             user_id=user.get("id") or 0,
         )
     else:
-        # 不存在 → 新建
         scene_id = str(uuid.uuid4())
-        # Issue #3789：新建场景同样先固化 skill_id（模板无 id 时不再 name_degraded）
         _persist_scene_skill_ids(nodes, experience_repo_key, scene_id)
         nodes_json_str = json.dumps(nodes, ensure_ascii=False)
         with db_lock:
@@ -2568,9 +2032,7 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
     if already_exists:
         msg = f"已跳转到现有项目 {full_name}，场景 '{scene['display_name']}' 已创建"
     if not hosted:
-        # Host 失败不再静默：显式告知仓库已创建但未托管，可到仓库管理页重新托管
         _reason = host_error or "未知原因"
-        # create_from_template 的 host_warning 自带「托管配置失败：」前缀，避免二次包装
         if _reason.startswith(_HOST_WARNING_PREFIX):
             _reason = _reason[len(_HOST_WARNING_PREFIX):]
         msg = f"仓库 {full_name} 已创建，托管失败：{_reason}，可在仓库管理页重新托管"
@@ -2584,7 +2046,6 @@ async def experience_market_scene(market_id: int, user: dict = Depends(require_n
 @router.post("/market/{market_id}/like", operation_id="scenes_market_like_toggle", summary="Toggle scene like", description="Toggles a scene like.")
 @audited
 def toggle_scene_like(market_id: int, user: dict = Depends(require_no_session_token)):
-    """场景点赞 toggle：已赞→取消，未赞→点赞"""
     from src.domains.mgmt.user.db import toggle_scene_like as _toggle, get_scene_market_by_id
 
     scene = get_scene_market_by_id(market_id)
@@ -2595,44 +2056,15 @@ def toggle_scene_like(market_id: int, user: dict = Depends(require_no_session_to
     return {"liked": liked, "like_count": like_count}
 
 class CreateBranchRequest(BaseModel):
-    """建分支入参（Issue #3922）。
-
-    - ``branch_name``：只收**分支名**（不收 ``refs/heads/x`` 全 ref）；非法即
-      400 ``INVALID_BRANCH_NAME``（field=branch_name）。
-    - ``refs``：来源分支名**或提交 SHA**（commit-ish），默认 ``main``；非法即
-      400 ``INVALID_SOURCE_REF``（field=refs）。
-    """
 
     branch_name: str
     refs: str = "main"
 
 def _normalize_owner_repo(owner: str, repo: str) -> tuple[str, str]:
-    """清洗路径参数中的 provider 前缀污染（如 owner="github:foo"）。
-
-    to_repo_key 对已带冒号的串幂等返回，会掩盖污染并让 DB 查询
-    "碰巧"命中；必须在拼外部 API URL 前把前缀剥掉。
-    """
-    # 前缀集由平台卡目录派生（strip_provider_prefix）——gitee/gitlab 等新平台
-    # 与存量双平台同口径，禁止平台名字面量枚举
     from src.kernel.repo_key import strip_provider_prefix
     return strip_provider_prefix(owner), repo
 
 def _detect_repo_provider(owner: str, repo: str) -> str:
-    """判断 owner/repo 属于哪个平台：managed_repos 事实源 → user_repos 无歧义命中。
-
-    平台集合唯一权威 = 仓库平台卡目录（list_vcs_platforms），不再按
-    gitcode/github 双前缀硬编码（gitee/gitlab 仓同样可判定）。
-
-    两轮干净结构（2026-10-24 修复，生产 github 同名碰撞事故）：
-    - 第一轮**只查 managed_repos**（平台托管事实源），全部在册平台都查，命中即返回；
-    - 第二轮才查 user_repos，且**同名冲突（多平台都有用户绑定记录）时不返回、
-      回退卡目录首个平台**——用户绑定记录没有资格裁决平台归属的歧义。
-
-    旧实现按 provider 外层循环、managed/user 内层交错，导致"user_repos 里 github: 同名
-    记录"压过"managed_repos 里 gitcode: 记录"：GitHub 上存在别人建的同名仓（只有一个
-    main 分支）时，分支下拉只显示 main。实测（生产 grape-dev/grape，2026-10-24）：
-    GitCode 侧 133 个分支被误判成 GitHub 仓库后只剩 main。
-    """
     from src.domains.mgmt.user.db import db_lock, db
     from src.kernel.repo_key import to_repo_key
     from src.domains.runtime.public import list_vcs_platforms
@@ -2654,13 +2086,11 @@ def _detect_repo_provider(owner: str, repo: str) -> str:
     if not _provs:
         return ""
 
-    # 第一轮：managed_repos（托管事实源，查到即返回）
     for prov in _provs:
         rk = to_repo_key(f"{owner}/{repo}", provider=prov)
         if _hit("managed_repos", rk):
             return prov
 
-    # 第二轮：user_repos（仅无歧义时采用；同名冲突回退卡目录首个平台）
     _hits = [prov for prov in _provs
              if _hit("user_repos", to_repo_key(f"{owner}/{repo}", provider=prov))]
     if len(_hits) == 1:
@@ -2733,22 +2163,12 @@ def _fetch_branch_pages_rolling(client, path: str, first_page: int, append_page)
 def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str = "",
                        refresh: int = Query(0, description="1=绕过缓存强制刷新（手动刷新入口）"),
                        user: dict = Depends(require_no_session_token)):
-    """列出仓库所有分支（供高级选项工作分支选择）
-
-    provider/repo_key（可选，2026-10-24 新增）：显式指定平台，跳过猜测逻辑。
-    前端托管仓场景应直接传（/repos/managed 返回的 repo_key 自带前缀）。
-    Issue #542：TTL 缓存 90s（分支变更低频），refresh=1 强制穿透；仅缓存成功结果。
-    """
     from src.kernel.repo_key import parse_repo_key
 
     owner, repo = _normalize_owner_repo(owner, repo)
     if repo_key:
-        # repo_key 优先：自带前缀，直接解析（S85/D60③：统一走 parse_repo_key，
-        # 原内联三元把 gitee:/gitlab: 仓折叠成 gitcode）
         _prov = parse_repo_key(repo_key)[0]
         provider = provider or _prov
-    # 显式 provider：平台卡在册即采信（不再被双平台白名单打回猜测逻辑，
-    # gitee/gitlab 显式传参生效）；否则按托管事实源判定。
     from src.domains.runtime.public import get_platform_card
     if provider and get_platform_card(provider) is not None:
         _detected = provider
@@ -2762,7 +2182,6 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
     from src.kernel.repo_key import to_repo_key as _to_rk
     _require_scene_repo_read(user, _to_rk(f"{owner}/{repo}", provider=provider))
 
-    # Issue #542：缓存命中直接返回（不穿透外部 API；响应附 cached 标记）
     _cache_key = _branches_cache_key(provider, owner, repo)
     if not refresh:
         _cached = _branches_cache_get(_cache_key)
@@ -2776,13 +2195,10 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
     _card = get_platform_card(provider)
     _pname = _card.name if _card is not None else provider
     _rk = to_repo_key(f"{owner}/{repo}", provider=provider)
-    # R12.13: get_repo_token_with_refresh（路径 B 仓库返回用户 token，不会 403）
     token = get_repo_token_with_refresh(_rk) or ""
     if not token:
         raise HTTPException(status_code=503, detail={"code": 503, "message": f"{_pname} Bot Token 未配置，无法查询分支"})
 
-    # 卡驱动（VcsApiClient）：dialect 决定路径（gitlab 走 /projects/{o}%2F{r}/repository/branches），
-    # api_base/api_auth 来自平台卡；不再有"非 github ⇒ gitcode.com/api/v5"的分叉。
     _client = VcsApiClient(provider, token, owner, repo)
     _path = _client._generic_path(f"/repos/{owner}/{repo}/branches", "/repository/branches")
     branches = []
@@ -2823,19 +2239,12 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
                         provider: str = "", repo_key: str = "",
                         force: bool = False,
                         user: dict = Depends(require_no_session_token)):
-    """在仓库中创建新分支
-
-    provider/repo_key（可选，2026-10-24 新增）：显式指定平台，跳过猜测逻辑。
-    """
     from src.kernel.repo_key import parse_repo_key
 
     owner, repo = _normalize_owner_repo(owner, repo)
     if repo_key:
-        # S85/D60③：统一走 parse_repo_key（原内联三元折叠非 gitcode 平台）
         _prov = parse_repo_key(repo_key)[0]
         provider = provider or _prov
-    # 显式 provider：平台卡在册即采信（不再被双平台白名单打回猜测逻辑，
-    # gitee/gitlab 显式传参生效）；否则按托管事实源判定。
     from src.domains.runtime.public import get_platform_card
     if provider and get_platform_card(provider) is not None:
         _detected = provider
@@ -2859,8 +2268,6 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
     if not body.branch_name or not body.branch_name.strip():
         raise HTTPException(status_code=400, detail={"code": 400, "message": "分支名不能为空"})
 
-    # Issue #3922：ref 规则前置校验——非法分支名在服务端短路（不取凭据、不触达上游），
-    # 返回 400 + 可操作原因；否则上游 400（输入非法）会被误映射成 502「服务不可用」。
     _branch_name = body.branch_name.strip()
     _invalid_ref = validate_branch_name(_branch_name)
     if _invalid_ref:
@@ -2871,8 +2278,6 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
             "field": "branch_name",
         })
 
-    # Issue #3922：来源 ref（refs，默认 main）走同一套 ref 规则（提交 SHA 除外），
-    # 避免非法来源分支只靠上游 4xx 兜底
     _source_ref = (body.refs or "main").strip()
     _invalid_source = validate_source_ref(_source_ref)
     if _invalid_source:
@@ -2884,22 +2289,16 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
         })
 
     _rk = to_repo_key(f"{owner}/{repo}", provider=provider)
-    # Issue #7037 D2：建场景分支会写仓，凭据不完整先拒绝（管理员可 force）。
     from src.domains.mgmt.user.repo_credential_guard import (
         require_repo_credentials_complete as _require_repo_creds,
     )
     _require_repo_creds(_rk, "创建仓库分支", user,
                         allow_incomplete_credentials=bool(force))
-    # R12.13: get_repo_token_with_refresh（路径 B 仓库返回用户 token，不会 403）
     token = get_repo_token_with_refresh(_rk) or ""
     if not token:
         raise HTTPException(status_code=503, detail={"code": 503, "message": f"{_pname} Bot Token 未配置，无法创建分支"})
 
-    # 卡驱动（VcsApiClient.create_branch）：gitlab /projects 形态、refs_sha 形态、
-    # form 形态全部由卡能力位（dialect / branch_create_form）决定。
     _client = VcsApiClient(provider, token, owner, repo)
-    # Issue #4169/#3922：上游错误单点分流——404/401/403 不折叠成 502，409/422 仍 409，
-    # 其余 4xx 逐档透传（可读原因经脱敏），仅 5xx/传输异常映射 502
     _log_prefix = f"Create branch failed for {_pname} {owner}/{repo}"
     _map_kwargs = dict(conflict_on=(409, 422),
                        conflict_markers=("already exists", "已存在"),
@@ -2920,7 +2319,6 @@ def create_repo_branch(owner: str, repo: str, body: CreateBranchRequest,
             _vcs_error_map.upstream_status_code(result), result, **_map_kwargs)
 
     log.info(f"Branch created: {body.branch_name} in {_pname} {owner}/{repo}")
-    # Issue #542：建分支成功后失效 branches 缓存（新分支立即可见）
     _branches_cache_invalidate(owner, repo)
     return {"name": _branch_name, "message": "分支已创建"}
 
@@ -2929,26 +2327,22 @@ class CreateMarketSceneRequest(BaseModel):
     name: str
     display_name: str = ""
     description: str = ""
-    scope: str = "repo"  # repo
+    scope: str = "repo"
     nodes: list = []
     icon: str = ""
     obs_icon_key: str = ""
-    file_id: int = 0  # uploaded_files 表 id（图标临时文件）
+    file_id: int = 0
     category_id: int = 1
     cat_l1_id: int = 0
     cat_l2_id: int = 0
     tags: Optional[list] = None
     recommended_template: str = ""
-    linked_repos: list = []  # [{repo_key, branch}] 关联仓库（跨仓库协同开发）
+    linked_repos: list = []
 
 @router.post("/market", operation_id="scenes_market_create", summary="Create market scene", description="Creates a user custom scene in scene_market. scope=repo: repo scene visible to all repo users.")
 @audited
 def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(require_no_session_token),
                         repo: str = ""):
-    """创建用户自定义场景（写入 scene_market 表）。
-
-    scope=repo: 仓库场景（仓库所有用户可见）
-    """
     import uuid as _uuid
     from src.domains.mgmt.user.db import (create_scene_market, commit_uploaded_file,
                              delete_uploaded_file, get_uploaded_file)
@@ -2958,7 +2352,6 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
     if body.scope not in ("repo",):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "scope 必须为 repo"})
 
-    # 获取 repo_key
     repo_key = ""
     if repo:
         repo_key = _resolve_repo_key(repo)
@@ -2972,7 +2365,6 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "请先选择仓库"})
 
-    # 校验 name 是否重复
     from src.domains.mgmt.user.db import check_scene_name_exists
     if len(body.name) > 40:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "场景标识不能超过40个字符"})
@@ -2981,21 +2373,14 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
     if check_scene_name_exists(name=body.name, scope=body.scope, repo_key=repo_key):
         raise HTTPException(status_code=409, detail={"code": 409, "message": f"场景 '{body.name}' 已存在"})
 
-    # Issue #955：市场场景写侧同样校验节点 id 角色枚举（market apply 会拷贝
-    # 节点进 repo 场景，不能留脏数据入库通道）
     _validate_scene_node_roles(body.nodes)
-    _validate_scene_node_artifacts(body.nodes)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
+    _validate_scene_node_artifacts(body.nodes)
 
-    # Issue #1564 R1：市场模板为全仓共享配置，**按名**引用 user scope 一律拒绝（含创建者本人）；
-    # Issue #4041：显式有效 skill_id 的 user 技能放行，应用/复制时由 _strip_personal_skills 剥离。
     _validate_scene_skill_scope(body.nodes, repo_key)
-    # Issue #3789：保存时解析并固化节点 skill_id（此时市场行尚未插入，场景标识留空）
     _persist_scene_skill_ids(body.nodes, repo_key, "")
 
-    # Issue #2761：一/二级分类必须存在且层级匹配（二级归属一级）
     cat_l1_id, cat_l2_id = _normalize_scene_category(body.cat_l1_id, body.cat_l2_id)
 
-    # Issue #3914 E：存名必存 id（市场模板 scope 强制 repo → user_id=0）
     from src.domains.mgmt.pipeline_config import fill_scene_nodes_skill_id as _fill_scene_skill_ids_c
     nodes_json = json.dumps(_fill_scene_skill_ids_c(body.nodes, repo_key), ensure_ascii=False)
     tag_items, overflow = prepare_tags(body.tags)
@@ -3020,13 +2405,10 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
             raise HTTPException(status_code=409, detail={"code": 409, "message": f"场景 '{body.name}' 已存在"})
         raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
-    # 架构守护 C3（第2轮）：市场模板是全仓共享配置，显式个人技能绑定同样必须留审计痕。
     _audit_scene_user_skill_bindings(body.nodes, repo_key, f"market:{market_id}", user)
 
-    # 图标文件落定：临时 key → 正式 key
     if body.file_id:
         final_icon, final_obs_key = _finalize_scene_icon(body.file_id, market_id, body.obs_icon_key, user)
-        # 更新 scene_market 的 icon 为正式路径
         if final_icon:
             from src.kernel.session_manager import db, db_lock
             try:
@@ -3039,7 +2421,6 @@ def create_market_scene(body: CreateMarketSceneRequest, user: dict = Depends(req
 
     log.info(f"Market scene created: id={market_id} name={body.name} scope={body.scope} repo={repo_key} by user={user.get('id')}")
 
-    # 重建 scene_skill_ref（仓库场景也需要）
     try:
         from src.domains.runtime.public import _rebuild_scene_skill_ref
         _rebuild_scene_skill_ref(market_id, body.nodes, body.name, repo_key)
@@ -3055,20 +2436,19 @@ class UpdateMarketSceneRequest(BaseModel):
     nodes: list = []
     icon: str = ""
     obs_icon_key: str = ""
-    file_id: int = 0  # 新上传的图标临时文件 id（0=未更换图标）
+    file_id: int = 0
     category_id: int = 0
     cat_l1_id: int = 0
     cat_l2_id: int = 0
-    clear_category: bool = False  # Issue #2761：显式清空一/二级分类
+    clear_category: bool = False
     tags: Optional[list] = None
     recommended_template: str = ""
-    linked_repos: list = []  # [{repo_key, branch}] 关联仓库（跨仓库协同开发）
+    linked_repos: list = []
 
 @router.put("/market/{market_id}", operation_id="scenes_market_update", summary="Update market scene", description="Updates a custom market scene (scope != official).")
 @audited
 def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
                         user: dict = Depends(require_no_session_token)):
-    """更新用户自定义场景（source != 'official'）。"""
     from src.domains.mgmt.user.db import (update_scene_market, get_scene_market_by_id,
                              delete_uploaded_file, get_uploaded_files_by_ref)
 
@@ -3078,42 +2458,31 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
     if scene.get("source") == "official":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "官方/系统场景不可编辑"})
 
-    # Issue #955：市场场景更新同样校验节点 id 角色枚举（与 create 口径一致）
     if body.nodes:
         _validate_scene_node_roles(body.nodes)
-        _validate_scene_node_artifacts(body.nodes)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
+        _validate_scene_node_artifacts(body.nodes)
 
-    # Issue #1564 R1：市场模板保存**按名**引用 user scope 一律拒绝（含创建者本人）；
-    # Issue #4041：显式有效 skill_id 的 user 技能放行，应用/复制时剥离。
-    # update 无 repo 入参，repo_key 取市场行自身归属。
     if body.nodes:
         _validate_scene_skill_scope(body.nodes, scene.get("repo_key", ""))
-        # Issue #3789：保存时解析并固化节点 skill_id（场景标识用 market:{id}，便于排障定位）
         _persist_scene_skill_ids(body.nodes, scene.get("repo_key", ""),
                                  f"market:{market_id}")
-        # 架构守护 C3（第2轮）：市场模板保存写入个人技能绑定同样落审计（与仓库级两入口同口径）。
         _audit_scene_user_skill_bindings(body.nodes, scene.get("repo_key", ""),
                                          f"market:{market_id}", user)
 
-    # Issue #3914 E：存名必存 id（沿用市场行自身 repo_key / scope；update 无 repo 入参）
     from src.domains.mgmt.pipeline_config import fill_scene_nodes_skill_id as _fill_scene_skill_ids_u
     nodes_json = (json.dumps(
         _fill_scene_skill_ids_u(body.nodes, scene.get("repo_key", "") or ""),
         ensure_ascii=False) if body.nodes else "")
 
-    # 图标文件落定
     if body.file_id:
-        # 删除旧图标文件
         old_files = get_uploaded_files_by_ref("scene_market", market_id)
         for old_f in old_files:
             if old_f.get("file_type") == "scene_icon":
                 _delete_scene_icon_file(delete_uploaded_file(old_f["id"]))
-        # _finalize_scene_icon 只做文件操作，返回正式路径
         final_icon, final_obs_key = _finalize_scene_icon(body.file_id, market_id, body.obs_icon_key, user)
         body.icon = final_icon
         body.obs_icon_key = final_obs_key
 
-    # name 变更时校验重复
     if body.display_name and len(body.display_name) > 40:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "场景名称不能超过40个字符"})
     if body.name and len(body.name) > 40:
@@ -3138,7 +2507,6 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
                 "overflow": overflow})
         tags_json = encode_tags(tag_items)
 
-    # Issue #2761：分类校验（存在 + 二级归属一级）；clear_category 显式清空
     cat_l1_id, cat_l2_id = (0, 0)
     if not body.clear_category and (body.cat_l1_id or body.cat_l2_id):
         cat_l1_id, cat_l2_id = _normalize_scene_category(body.cat_l1_id, body.cat_l2_id)
@@ -3154,7 +2522,6 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
     if not success:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "场景不存在或无更新"})
 
-    # 重建 scene_skill_ref
     try:
         from src.domains.runtime.public import _rebuild_scene_skill_ref
         _rebuild_scene_skill_ref(market_id, body.nodes, body.name or scene.get("name", ""),
@@ -3168,7 +2535,6 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
 @router.delete("/market/{market_id}", operation_id="scenes_market_delete", summary="Delete market scene", description="Hard-deletes a custom market scene (scope != official).")
 @audited
 def delete_market_scene(market_id: int, user: dict = Depends(require_no_session_token)):
-    """硬删除用户自定义场景（source != 'official'）。"""
     from src.domains.mgmt.user.db import (delete_scene_market, get_scene_market_by_id,
                              delete_uploaded_file, get_uploaded_files_by_ref)
 
@@ -3178,7 +2544,6 @@ def delete_market_scene(market_id: int, user: dict = Depends(require_no_session_
     if scene.get("source") == "official":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "官方/系统场景不可删除"})
 
-    # 删除关联的图标文件
     old_files = get_uploaded_files_by_ref("scene_market", market_id)
     for old_f in old_files:
         if old_f.get("file_type") == "scene_icon":
@@ -3193,7 +2558,6 @@ def delete_market_scene(market_id: int, user: dict = Depends(require_no_session_
 @router.get("/check-name", operation_id="scenes_check_name", summary="Check scene name availability", description="Checks scene name uniqueness within the same scope/user/repo.")
 def check_scene_name(name: str, scope: str, user: dict = Depends(require_no_session_token),
                      repo: str = "", exclude_id: int = 0):
-    """检查场景名称是否重复（同 scope 同用户同仓库下名称唯一）。"""
     from src.domains.mgmt.user.db import check_scene_name_exists
     from src.kernel.repo_key import to_repo_key
 
@@ -3218,16 +2582,10 @@ def check_scene_name(name: str, scope: str, user: dict = Depends(require_no_sess
 @audited
 async def upload_scene_icon(file: UploadFile = File(...),
                             user: dict = Depends(require_no_session_token)):
-    """上传场景图标（临时文件，保存时落定）。
-
-    限制：格式 jpg/png/webp/gif/svg，大小 ≤ 2MB。
-    返回 {file_id, icon, obs_icon_key}。
-    """
     import uuid as _uuid
     from src.domains.mgmt.user.db import insert_uploaded_file
     from src.domains.runtime.public import get_storage
 
-    # 校验格式
     allowed_types = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/svg+xml"}
     allowed_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg"}
     content_type = file.content_type or ""
@@ -3237,26 +2595,22 @@ async def upload_scene_icon(file: UploadFile = File(...),
     if content_type not in allowed_types and ext not in allowed_exts:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仅支持 jpg/png/webp/gif/svg 格式"})
 
-    # 读取并校验大小
     content = await file.read()
     if len(content) > 2 * 1024 * 1024:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "图标文件不能超过 2MB"})
 
     if not ext:
-        ext = ".png"  # 兜底
+        ext = ".png"
 
-    # 生成临时 key
     tmp_uuid = _uuid.uuid4().hex[:12]
     file_key = f"scene-icons/tmp-{tmp_uuid}{ext}"
 
     storage = get_storage()
     if storage:
-        # OBS 模式
         storage.save_bytes(file_key, content)
         icon_url = storage.temporary_url(file_key)
         obs_icon_key = file_key
     else:
-        # 非 OBS 模式：写本地
         static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "api", "frontend", "shell", "uploads", "scene-icons")
         os.makedirs(static_dir, exist_ok=True)
         local_path = os.path.join(static_dir, f"tmp-{tmp_uuid}{ext}")
@@ -3265,7 +2619,6 @@ async def upload_scene_icon(file: UploadFile = File(...),
         icon_url = f"/static/uploads/scene-icons/tmp-{tmp_uuid}{ext}"
         obs_icon_key = ""
 
-    # 插入 uploaded_files 记录
     file_id = insert_uploaded_file(
         file_key=file_key, original_name=filename,
         file_size=len(content), mime_type=content_type,
@@ -3275,7 +2628,6 @@ async def upload_scene_icon(file: UploadFile = File(...),
     return {"file_id": file_id, "icon": icon_url, "obs_icon_key": obs_icon_key}
 
 def _finalize_scene_icon(file_id: int, market_id: int, obs_icon_key: str, user: dict) -> tuple:
-    """将临时图标文件落定为正式文件（重命名 key + 更新 uploaded_files + 更新 scene_market icon 字段）。"""
     from src.domains.mgmt.user.db import (get_uploaded_file, commit_uploaded_file,
                              delete_uploaded_file)
     from src.domains.runtime.public import get_storage
@@ -3291,7 +2643,6 @@ def _finalize_scene_icon(file_id: int, market_id: int, obs_icon_key: str, user: 
 
     storage = get_storage()
     if storage:
-        # OBS 模式：copy 到正式 key + 删临时 key
         try:
             content = storage.read_bytes(old_key)
             if content:
@@ -3299,11 +2650,9 @@ def _finalize_scene_icon(file_id: int, market_id: int, obs_icon_key: str, user: 
                 storage.delete_object(old_key)
         except Exception as e:
             log.warning(f"Scene icon finalize (OBS): {e}")
-        # 更新 scene_market 的 icon 和 obs_icon_key
         final_icon = storage.temporary_url(new_key) if hasattr(storage, 'temporary_url') else ""
         final_obs_key = new_key
     else:
-        # 非 OBS 模式：重命名本地文件
         static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "api", "frontend", "shell", "uploads", "scene-icons")
         old_path = os.path.join(static_dir, os.path.basename(old_key))
         new_path = os.path.join(static_dir, f"{market_id}{ext}")
@@ -3312,17 +2661,14 @@ def _finalize_scene_icon(file_id: int, market_id: int, obs_icon_key: str, user: 
                 os.rename(old_path, new_path)
         except Exception as e:
             log.warning(f"Scene icon finalize (local): {e}")
-        # 更新 scene_market 的 icon 为正式本地路径
         final_icon = f"/static/uploads/scene-icons/{market_id}{ext}"
         final_obs_key = ""
 
     commit_uploaded_file(file_id, "scene_market", market_id)
 
-    # 返回正式路径，由调用方设置到 body 让 update_scene_market 统一更新
     return final_icon, final_obs_key
 
 def _delete_scene_icon_file(file_key: str):
-    """删除图标物理文件（OBS 或本地）。"""
     if not file_key:
         return
     from src.domains.runtime.public import get_storage
@@ -3334,7 +2680,6 @@ def _delete_scene_icon_file(file_key: str):
         except Exception as e:
             log.warning(f"Scene icon delete (OBS): {e}")
     else:
-        # 非 OBS 模式
         static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "api", "frontend", "shell", "uploads", "scene-icons")
         local_path = os.path.join(static_dir, os.path.basename(file_key))
         try:
@@ -3346,17 +2691,6 @@ def _delete_scene_icon_file(file_key: str):
 @router.get("/skill-scope-audit", operation_id="scenes_skill_scope_audit", summary="Audit scene skill scope", description="Read-only audit (Issue #1564/#1721): scans active repo scenes and reports nodes whose skill scope conflicts (user-scope skills referenced by repo-shared scenes). Accepts session token (tk_) restricted to its bound repo, read-only. Returns violations[{scene_id,scene_name,node_id,node_tag,skill,actual_scope,expected_scope,suggested_skills}] plus summary counts; never writes.")
 def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1, le=1000),
                             user: dict = Depends(get_current_user_or_api_key)):
-    """存量场景技能 scope 只读体检（Issue #1564 R5 / #1721）。
-
-    遍历该仓库 is_active=1 的 devops_pipeline_scene，逐节点校验技能 scope，
-    输出冲突清单与汇总计数。只读，不改写任何数据；维护者可按清单逐个修正。
-    审计口径（#4041 后）：user 档**按名**引用计冲突（隐式漂移）；节点显式携带有效
-    user skill_id 属合法显式绑定（保存/派发放行），仅在审计中列出供人工复核。
-    他人应用/派发时必然无法解析。
-
-    Issue #1721：允许会话级 token（tk_）只读体检——限定其绑定 repo_key，
-    显式指向其它仓库一律 403；API Key / JWT 维持既有语义。
-    """
     if is_repo_session(user):
         _bound_repo_key = bound_repo_key(user)
         if not _bound_repo_key:
@@ -3392,7 +2726,6 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
                 (repo_key, limit))
             rows = c.fetchall()
         except Exception as e:
-            # 仅对旧库缺 display_name 列做定向兜底；其余 DB 异常照常上抛，避免被吞成空结果
             if "no such column" not in str(e).lower():
                 raise
             c.execute(
@@ -3413,7 +2746,6 @@ def audit_scene_skill_scope(repo: str = "", limit: int = Query(default=200, ge=1
             item["scene_id"] = scene_id
             item["scene_name"] = scene_name
             item["suggested_skills"] = list(v.get("rebind_candidates") or [])
-            # Issue #6499：告警清单透出根因与修复路径，管理页可直接触发批量修复。
             item["root_cause"] = v.get("root_cause") or ""
             item["repair_paths"] = list(v.get("repair_paths") or [])
             violations.append(item)
@@ -3444,16 +2776,6 @@ def repair_scene_skill_scope(repo: str = "",
                              limit: int = Query(default=200, ge=1, le=1000),
                              dry_run: bool = Query(default=False),
                              user: dict = Depends(require_org_member)):
-    """存量场景技能 scope 批量修复（Issue #6499）。
-
-    与只读体检同源（``_collect_scene_skill_scope_violations``）；默认 ``unbind``
-    清空不匹配引用并把原名写入 ``skill_pending``，``copy`` 先尝试把个人技能复制为
-    仓库技能再保留引用。环境类冲突（scope_lookup_error 等）不自动改写。
-
-    写端点与 create/update scene 同口径：``require_no_session_token`` 拒绝会话级
-    token（tk_/tko_），并要求调用者托管本次操作的仓库——否则任一组织成员可对任意
-    仓库场景执行批量 unbind/复制（破坏性跨仓写入）。
-    """
     repo_key = _resolve_scene_repo_key(repo, user)
     if not repo_key:
         raise HTTPException(status_code=400,
@@ -3510,7 +2832,6 @@ def repair_scene_skill_scope(repo: str = "",
         total_actions += len(actions)
         scenes.append({"scene_id": scene_id, "scene_name": scene_name,
                        "actions": actions})
-    # C3 审计（Issue #6499）：dry_run 不落审计；实际写操作须留痕。
     if not dry_run and scenes:
         try:
             from src.domains.mgmt.auth import audit as auth_audit
@@ -3550,7 +2871,6 @@ def repair_scene_skill_scope(repo: str = "",
 def detect_scene_custom_env(scene_id: str, repo: str = "",
                             lang: str = Query(default="zh", description="提示语言：zh | en"),
                             user: dict = Depends(get_current_user_or_api_key)):
-    """启动「配置项智能识别」任务，立即返回 job_id（A4：不受模型调用阻塞）。"""
     from src.api.deps import check_repo_access
 
     repo_key = _resolve_scene_repo_key(repo, user)
@@ -3572,7 +2892,6 @@ def detect_scene_custom_env(scene_id: str, repo: str = "",
                         "Jobs expire after 10 minutes; ownership is re-checked per request.")
 def poll_scene_custom_env(scene_id: str, job_id: str, repo: str = "",
                           user: dict = Depends(get_current_user_or_api_key)):
-    """轮询识别任务结果。"""
     from src.api.deps import check_repo_access
     from src.domains.mgmt.scene_env_detect import get_detect_job
 
@@ -3594,65 +2913,27 @@ def poll_scene_custom_env(scene_id: str, job_id: str, repo: str = "",
 def get_scene_detail(scene_id: str, repo: str = "",
                      issue_number: str = Query(default="", description="Issue 上下文（编号，接受 4502 / #4502）；按 Issue 绑定场景解析，需会话 token 或显式 --repo"),
                      user: dict = Depends(get_current_user_or_api_key)):
-    """返回场景详情（nodes + engine 信息）。
-
-    Issue #533/#534: 未显式传 repo 时按会话上下文解析场景归属——
-    会话级 token（tk_）优先取其绑定 repo_key，其次回落请求中间件的 repo 上下文；
-    显式 --repo 优先、行为不变。解析出的 repo_key 仍走 get_pipeline_config
-    既有 repo 作用域归属校验，权限不放松。
-    Issue #502 读侧修复（weekly-09 侧已在）：
-    - 解析不到时返回 404，不再静默回退默认场景并回显请求 id；
-    - 命中 pipelines.json default 兜底（cfg.fallback）同样视为未解析到，禁止静默回退；
-    - 响应 id 恒为解析到的真实 scene_id（cfg['scene_id']），不回显请求值。
-
-    会话级补充（fix: agent runbook 场景核验 404 断链）：
-    - ?repo= 为空且认证为会话 token（tk_）时，用 token 绑定的 repo_key（session_api_tokens
-      行自带，格式 "gitcode:owner/repo"）——agent 的 `grape scenes detail` 未传 --repo
-      也能解析到本仓库的仓库级场景副本，不再 404；
-    - JWT / grape_ Key（用户侧调用）行为不变：仍需显式 ?repo=，解析不到照旧 404。
-
-    Issue #4502（口径统一）：新增可选 ``issue_number`` 上下文，按 Issue 绑定场景
-    解析，与 a2a handoff 同一数据源（get_issue_scene → get_pipeline_config →
-    scene_targets.resolve_scene_targets），使派发前校验与 409 判定集合一致。
-    - ``scene_id`` 直查语义保留：直查命中即返回，不因 Issue 上下文改写；
-    - ``scene_id=auto|current|issue``（或与绑定值相同）时取 Issue 生效场景；
-    - 直查未命中时回落到 Issue 绑定场景；仍失败则按三类可区分错误返回：
-      scene_not_found(404) / scene_no_binding(409) / scene_forbidden(403)，
-      并统一带 ``alternative`` 替代途径（issues detail 的 pipeline.segments）；
-    - a2a handoff 的 409 行为与报文保持不变（仅 nodes/valid_targets 同源）。
-    """
     from src.domains.mgmt.pipeline_config import get_pipeline_config
     repo_key = _resolve_scene_repo_key(repo, user)
     _require_scene_repo_read(user, repo_key)
     _issue_ctx = _resolve_issue_scene_context(repo, repo_key, user, issue_number)
     if scene_id in ("auto", "current", "issue") and _issue_ctx.get("effective_scene_id"):
-        # auto/current/issue：直接取 Issue 生效场景（无需预先知道 scene_id）
         scene_id = _issue_ctx["effective_scene_id"]
         repo_key = _issue_ctx.get("repo_key") or repo_key
     cfg = get_pipeline_config(scene_id, repo_key=repo_key) if scene_id else None
     if not repo and user and is_repo_session(user):
-        # Issue #568: 未显式传 repo 的会话 token，repo 作用域未命中该 scene_id 的 DB 行
-        # （cfg None，或来自 market/pipelines 兜底而非该 scene_id 本身）→ 会话绑定
-        # （issue 绑定场景）二级解析，与 a2a handoff 的场景可见性口径对齐；
-        # 未命中回落原解析结果（含既有兜底/404 行为），权限不放松
         if cfg is None or not _scene_row_exists(scene_id, repo_key):
             cfg = _resolve_session_bound_scene(scene_id, user) or cfg
     if not cfg and _issue_ctx.get("explicit") and _issue_ctx.get("effective_scene_id"):
-        # 显式 Issue 上下文：直查未命中（或传入非绑定 scene_id）→ 以 Issue 绑定
-        # 场景为准（与 a2a handoff 同源；绑定场景是权威解析结果）
         _effective = _issue_ctx["effective_scene_id"]
         if _effective != scene_id:
             scene_id = _effective
             repo_key = _issue_ctx.get("repo_key") or repo_key
             cfg = get_pipeline_config(scene_id, repo_key=repo_key)
     if cfg and cfg.get("fallback"):
-        # 命中 pipelines.json default 兜底（与请求/绑定 scene_id 不一致）→ 视为
-        # 未解析到，进入可区分失败分类（不再静默回退默认场景）
         cfg = None
     if not cfg:
         _bound_hint = _issue_ctx.get("effective_scene_id") or ""
-        # Issue #6007：失效/不存在 scene_id 返回同 scope/同名候选映射，Agent 可据此
-        # 用 `scenes list` 同语义反查后重试，而不是被裸 404 中断。
         try:
             from src.domains.mgmt.pipeline_config import scene_candidates
             _candidates = scene_candidates(scene_id, repo_key)
@@ -3678,19 +2959,11 @@ def get_scene_detail(scene_id: str, repo: str = "",
             scene_id=scene_id, repo_key=repo_key, bound_scene_id=_bound_hint,
             issue=_issue_ctx.get("issue_id") or "", candidates=_candidates)
     resolved_id = cfg.get("scene_id") or scene_id
-    # Issue #3582: 节点清单与 a2a handoff 目标校验收敛到同一解析函数
-    # （scene_targets.resolve_scene_targets，enabled/resolvable 过滤口径一致）：
-    # - nodes：全量场景定义（含 disabled/unresolvable，展示/诊断用，不是可用清单）；
-    # - available_nodes：可用节点（enabled 且 resolvable）；
-    # - valid_targets：可用节点的可投递角色名（id 或 tag 中落在
-    #   DISPATCHABLE_AGENTS 白名单的名字，复审 #202444109 + QA 回归
-    #   #955/#2118），即 POST /api/a2a 接受集合。
     from src.api.scene_targets import resolve_scene_targets
     _res = resolve_scene_targets(resolved_id, repo_key=repo_key, cfg=cfg,
                                  operator_id=user.get("id") or 0)
     nodes = _res.get("nodes") or cfg.get("nodes") or []
     _ao = cfg.get("advanced_options") or {}
-    # 承接 agent 需要读到场景的交办尾句声明；custom_fields 可能含密钥，不回显。
     _declared_options = {
         "work_branch": _ao.get("work_branch", "") or "",
         "a2a_tail_template": _ao.get("a2a_tail_template", "") or "",
@@ -3708,28 +2981,15 @@ def list_skills_for_agent(agent_type: str, user: dict = Depends(get_current_user
                           q: str = "", scope: str = "", repo: str = "",
                           page: int = Query(1, ge=1, description="页码，从 1 开始"),
                           page_size: int = Query(20, ge=1, le=200, description="每页条数，1-200")):
-    """返回该 agent_type 可选的 skill 列表（职责过滤 + 搜索 + scope 过滤 + 分页）。
-
-    职责过滤口径：只返回 agent_type 相同的技能，以及 agent_type 为空的历史通用技能；
-    过滤在 owner 域（scene_skill_search）的 SQL 里做——原实现造了 where/params 却从未使用，
-    导致任意角色都能选到其它角色的技能（绑定后技能会跑在错误的节点里）。
-    """
     from src.kernel.session_manager import db, db_lock
     skills = []
 
-    # skill 可见范围：official + 个人 user skill + 当前仓库的 repo skill
-    # 2026-11-30 read-scope：repo 解析统一走会话感知入口（tk_ 跨仓 403 / 缺省回落绑定仓库），
-    # 不再依赖恒定返回 None 的 app_current_repo()
     repo_key = _resolve_scene_repo_key(repo or "", user)
     user_id = str(user.get("id", ""))
     total, _skill_rows = _rt_scenes.scene_skill_search(
         user_id, repo_key, q=q or "", scope=scope or "", page=page, page_size=page_size,
         agent_type=(agent_type or "").strip().lower())
     for r in _skill_rows:
-        # Issue #978 契约固化：skill 表 UNIQUE(skill_name, scope, owner_id) 允许
-        # official/repo/user 三档同名技能共存；本响应中 (skill_id, scope, skill_name)
-        # 共同构成前端选择的唯一键（skill_id 优先，缺失时回退 (scope, skill_name)）。
-        # 前端（dashboard.js 技能下拉）不得再用裸 skill_name 作选中/缓存 key。
         skills.append({"skill_id": r[0], "skill_name": r[1], "display_name": r[2] or r[1], "scope": r[3], "owner_id": r[4] or "", "description": r[5] or "", "agent_type": r[6] or ""})
     return {"skills": skills, "total": total}
 
@@ -3742,12 +3002,6 @@ def list_skills_for_agent(agent_type: str, user: dict = Depends(get_current_user
                          "plugins; official/repo/user follow the plugin market visibility rules."))
 def list_plugins_for_agent(agent_type: str, user: dict = Depends(get_current_user_or_api_key),
                            q: str = "", scope: str = "", repo: str = ""):
-    """返回场景节点可配置的插件候选（已安装 / 官方 / 仓库 / 个人四档聚合）。
-
-    选择键契约（对标技能端点 Issue #978）：``(plugin_name, scope)`` 唯一；
-    同名插件可能同时存在于 official/repo/user 三档，前端不得只用 plugin_name 作键。
-    ``installed`` 表示服务端 C1 插件注册表已登记（复用于保存时引导安装）。
-    """
     from src.kernel.session_manager import db, db_lock
     repo_key = _resolve_scene_repo_key(repo or "", user)
     user_id = str(user.get("id") or "")
@@ -3762,7 +3016,7 @@ def list_plugins_for_agent(agent_type: str, user: dict = Depends(get_current_use
                 "(scope='repo' AND owner_id=?) OR (scope='user' AND owner_id=?))",
                 (repo_key, user_id))
             rows = [tuple(r) for r in _cur]
-    except Exception as _e:  # noqa: BLE001 - 市场读失败降级到注册表清单
+    except Exception as _e:
         log.warning(f"scenes_plugins_for_agent: market query failed: {_e}")
         rows = []
     for r in rows or []:
@@ -3786,7 +3040,7 @@ def list_plugins_for_agent(agent_type: str, user: dict = Depends(get_current_use
     try:
         from src.domains.mgmt.plugins.registry import list_plugins as _list_installed
         installed = {p.get("name"): p for p in (_list_installed() or []) if p.get("name")}
-    except Exception as _e:  # noqa: BLE001
+    except Exception as _e:
         log.warning(f"scenes_plugins_for_agent: registry query failed: {_e}")
         installed = {}
     for p in plugins:
@@ -3809,7 +3063,7 @@ def list_plugins_for_agent(agent_type: str, user: dict = Depends(get_current_use
     try:
         from src.domains.mgmt.plugins.resolver import get_agent_plugins
         _defaults = set(get_agent_plugins((agent_type or "").strip().lower()))
-    except Exception:  # noqa: BLE001
+    except Exception:
         _defaults = set()
     for p in plugins:
         p["agent_default"] = p["plugin_name"] in _defaults
@@ -3827,12 +3081,10 @@ def list_plugins_for_agent(agent_type: str, user: dict = Depends(get_current_use
     return {"plugins": plugins, "total": len(plugins)}
 
 
-# Issue #5999：场景节点 Soul 注入——skill 或 soul 至少其一即可启动场景。
 SOUL_MAX_LEN = 20000
 
 
 def _node_soul(node) -> str:
-    """节点 Soul 正文（trim 后）；非 dict/非字符串/空白一律视为未配置。"""
     if not isinstance(node, dict):
         return ""
     raw = node.get("soul")
@@ -3840,7 +3092,6 @@ def _node_soul(node) -> str:
 
 
 def _node_soul_name(node) -> str:
-    """节点 Soul 展示名（trim 后）；缺省回落节点 tag/id。"""
     if not isinstance(node, dict):
         return ""
     raw = node.get("soul_name")
@@ -3852,47 +3103,36 @@ class SceneNodeInput(BaseModel):
     id: str
     tag: str = ""
     skill: str = ""
-    skill_id: int = 0  # Issue #979：权威技能标识（三档同名派发锁定）；0=仅名字（老场景，派发按名降级）
-    # Issue #7085：issue 节点的评测类型声明（A2A 交办尾句模板解析读取本字段）。
+    skill_id: int = 0
     evaluation_type: str = ""
-    # Issue #5999：自定义 Soul（人格 + 任务指令 + 输出偏好），≤20000 字符；skill 或 soul 至少其一。
     soul: str = ""
     soul_name: str = ""
-    skill_pending: str = ""  # Issue #1844：复制时技能 scope 校验不通过，保留原名待重选
+    skill_pending: str = ""
     mode: str = "emit"
     next: str = "done"
     handoff: str = "a2a"
-    # 需求下派节点：等组织下派批次所有 target 终态后，聚合节点才推进。
-    # 普通场景/普通节点默认 False；用户自建需求下派场景显式置 True。
     wait_for_dispatch: bool = False
     skip: list = []
     enabled: bool = True
     engine_runtime_ids: list = []
-    plugins: list = []  # Issue #1089 挂点①：节点级插件多选（软引用，应用场景时协商凭据）
-    plugin_pending: list = []  # Issue #5461：未安装/不在市场插件降级标记（对标 skill_pending）
-    plugin_user_confirmed: list = []  # Issue #5461：个人档插件显式确认名单（全仓共享）
-    # Issue #1208：uid 池（D12 姊妹字段，与 ids 双非空拒绝）+ selector 标签池
-    # （三模式同 node 互斥，D7；保存端为权威校验点）
+    plugins: list = []
+    plugin_pending: list = []
+    plugin_user_confirmed: list = []
     engine_runtime_uids: list = []
     engine_selector: dict = {}
-    # Issue #3564：实例绑定优先级（{str(engine_id): 1..9}，1 最高；空=未配置旧行为）
     engine_priorities: dict = {}
-    # Issue #4362：节点 artifacts 声明（分组 schema {enforce, required[], optional[]}）；
-    # 空=未声明（不校验）。保存端只做同组重复 key 严格校验，未知键忽略（向前兼容）。
     artifacts: dict = {}
 
 class CreateSceneRequest(BaseModel):
     scene_id: str = ""
     name: str
     description: str = ""
-    scope: str = "repo"  # repo
+    scope: str = "repo"
     nodes: list[SceneNodeInput] = []
     icon: str = ""
-    scene_type: str = "standard"  # deprecated, 保留向后兼容
+    scene_type: str = "standard"
     pr_subscription_enabled: bool = False
-    linked_repos: list = []  # [{repo_key, branch}] 关联仓库（跨仓库协同开发）
-    # 可选：仓库标识（owner/repo）。query 的 repo 优先；放 body 也接受，避免
-    # 「客户端把 repo 写进 body → 被忽略 → 报仓库级场景需要先选择仓库」的坑（C4）。
+    linked_repos: list = []
     repo: str = ""
 
 class UpdateSceneRequest(BaseModel):
@@ -3901,23 +3141,13 @@ class UpdateSceneRequest(BaseModel):
     nodes: list[SceneNodeInput] = []
     icon: str | None = None
     pr_subscription_enabled: bool | None = None
-    linked_repos: list | None = None  # None=不更新；[] = 清空关联仓库
+    linked_repos: list | None = None
 
 class ApplySceneRequest(BaseModel):
     scene_id: str
-    strict: bool = False  # Issue #524: true=任一节点 skipped（声明引擎不健康）时整单拒绝；默认部分应用
+    strict: bool = False
 
 def _validate_scene_node_roles(nodes: list):
-    """Issue #955：场景节点 id（角色名）枚举校验。
-
-    节点 id 必须属于已知 Agent 角色全集（engine_select.KNOWN_AGENT_ROLES，
-    含 chat），非法值 → 400（报错含非法值与合法全集），防止非标准角色名落库
-    导致派发引擎绑定静默失效（读侧按 id 优先匹配）。tag 保留为展示用阶段名
-    （可为中文等任意展示值），不参与角色匹配，存量场景不受影响。
-
-    Spec 注明（Issue #955）：空 id / 非 dict 节点静默放行——为兼容存量
-    tag-only 节点与历史数据（此类节点无角色名可校验，读侧走 tag 兜底）。
-    """
     from src.domains.runtime.public import known_agent_roles
     _roles = known_agent_roles()
     for node in nodes:
@@ -3929,20 +3159,6 @@ def _validate_scene_node_roles(nodes: list):
                            f"合法角色：{', '.join(sorted(_roles))}"})
 
 def _validate_scene_nodes(nodes: list, *, require_configured: bool = True):
-    """Issue #5999：场景节点 Soul 校验（创建/更新/复制共用同一口径）。
-
-    四个不变式：
-    1. enabled 节点必须 skill（trim 非空）或 soul（trim 非空）至少其一；
-    2. soul 长度 ≤ SOUL_MAX_LEN（20000），超限 400 并给出当前字数与上限；
-    3. soul 为空串/全空白视为未配置，不参与判定；
-    4. Issue #1844 的 ``skill_pending``（复制时个人技能被剥离、等待目标仓库重选）
-       节点豁免第 1 条——skill 为空是该流程的合法中间态，否则复制副本在用户重选
-       技能前任何一次保存都会被 400 卡死。
-
-    ``require_configured=False`` 用于复制路径：历史场景在复制清洗（个人技能剥离）
-    后可能出现「skill 与 soul 皆空」的节点，复制不应因存量脏数据整体失败；
-    长度上限仍按同一口径校验。
-    """
     for node in nodes or []:
         if not isinstance(node, dict):
             continue
@@ -3956,8 +3172,6 @@ def _validate_scene_nodes(nodes: list, *, require_configured: bool = True):
                             f"上限 {SOUL_MAX_LEN} 字符")})
         if not enabled or not require_configured:
             continue
-        # Issue #1844 × #5999：待重选技能的节点（skill_pending 非空）skill 为空是合法
-        # 中间态，不得因「未配置技能或 Soul」拒绝保存，否则复制流程被 400 锁死。
         if str(node.get("skill_pending") or "").strip():
             continue
         skill = str(node.get("skill") or "").strip()
@@ -3967,11 +3181,6 @@ def _validate_scene_nodes(nodes: list, *, require_configured: bool = True):
                 "message": f"节点 {tag} 未配置技能或 Soul"})
 
 def _validate_scene_node_artifacts(nodes: list):
-    """Issue #4362：artifacts 声明保存端校验——同 required/optional 组内重复 key → 400。
-
-    未知键/未知 source 不拦（运行侧向前兼容，运行时只记 warning）；
-    重复 key 会让闸门 missing 判定口径漂移（保留首个），必须在写入口拦下。
-    """
     from src.domains.runtime.engine.node_artifacts import strict_check_nodes
     try:
         strict_check_nodes(nodes)
@@ -3979,11 +3188,6 @@ def _validate_scene_node_artifacts(nodes: list):
         raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
 
 def _selector_scene_values() -> list:
-    """Issue #1208：scene: 维度值域（动态查 scene_market 活跃行，空回退 default）。
-
-    值域动态非白名单（D17）：场景市场新增活跃场景名即时合法；查询失败降级
-    ["default"]（引擎侧 scene_tags 空回退同口径）。
-    """
     try:
         from src.kernel.bulk_read import reader
         with reader() as c:
@@ -3996,7 +3200,6 @@ def _selector_scene_values() -> list:
 
 
 def _coerce_engine_id(value):
-    """Issue #3508：引擎 ID 归一化为 int；非法值返回 None（写侧/复制侧共用）。"""
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -4004,11 +3207,6 @@ def _coerce_engine_id(value):
 
 
 def _filter_existing_engine_ids(eids) -> list:
-    """Issue #3508：过滤引擎 ID——剔除非法值与库中不存在的 runtime_id。
-
-    供保存前清洗与复制清洗共用（单一 int 化 + 存在性查询口径）。
-    查询异常时保留原 ID（宁可保留原配置也不误删）。
-    """
     keep = []
     for eid in eids or []:
         _eid = _coerce_engine_id(eid)
@@ -4030,37 +3228,10 @@ def _filter_existing_engine_ids(eids) -> list:
 
 def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
                                org_id: str = ""):
-    """校验场景 nodes 的引擎绑定（Issue #1208 扩展：三模式互斥 + selector L1）：
-    1. 引擎 ID 必须存在（失效 ID 优雅降级——跳过而非报错，Issue #250）
-    2. scope=repo 的引擎 owner_id 必须匹配当前仓库
-    3. 引擎必须有对应节点角色的能力标签（engine_capabilities.tag 或 'all' 通配，
-       Issue #955 follow-up：恢复 'all' 通配——存量引擎仅登记 'all' 一行，严格匹配
-       会误杀其场景引擎配置（实证：用户场景保存 sre 节点全量被拒）；#955 的节点
-       id 角色枚举校验保留，仅推翻"堵通配"这一点）
-    4. Issue #1208 D7：三模式同 node 互斥——ids/uids 双非空 400；
-       selector 与 ids/uids 任一非空双非空 400（保存端双非空拒绝）
-5. Issue #1208 D13 L1：selector 标签语法/值域硬阻断 400（未知前缀文案指引 label:；
-        engine/scope 固定值域；scene 动态查 scene_market 活跃行）
-    6. Issue #5938：非个人组织场景不得绑定其它组织的引擎（org_id 语义）——
-       global 引擎（org_id 空）平台共享放行；跨组织绑定 400 明确提示。
-
-    Issue #3396：删除 SRE 禁广播写侧特例（原 sre-repo-worker-relax §1.2——
-    SRE 空列表拒绝保存 + 仅个人/仓库级引擎）——SRE 与其他角色同口径：空
-    engine_runtime_ids = 广播模式，global 引擎可绑定；越权机器由
-    engine_capabilities 角色守卫在派发/认领两侧拦截。
-
-    Issue #5938 org_id 语义：派发按显式 id/uid 的引擎身份执行，org_id 不作为派发
-    过滤条件；它只约束「谁可选/可绑」（此处写侧 + 场景复制清洗），避免跨组织静默
-    占用资源。因此校验失败必须在绑定入口明确提示，而不是留到派发时才暴露。
-
-    校验失败抛 HTTPException(400)；失效 runtime_id 跳过（优雅降级）。
-    """
     from src.kernel.session_manager import db, db_lock
     from src.kernel.repo_key import from_repo_key, repo_key_claim_fold
     from src.domains.runtime.public import node_agent_role, validate_selector_tags
     _repo_norm = repo_key_claim_fold((from_repo_key(repo_key) or "").strip())
-    # Issue #5938：非个人组织场景的引擎绑定范围按 org_id 收紧（与场景复制清洗同尺）；
-    # 个人组织 / 未提供 org 上下文不限制（宁放行不误杀）。
     _filter_org = ""
     try:
         from src.domains.mgmt.user.org_db import is_org_personal
@@ -4069,11 +3240,8 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
     except Exception as _oe:
         log.warning(f"_validate_scene_engine_ids: org scope probe failed: {_oe}")
         _filter_org = ""
-    # Issue #5237：绑定集合按凭据缓存——同一凭据可绑定多个引擎，逐个引擎再查一次
-    # 等于同一组行反复读；读失败同样落缓存，同一凭据的故障只记一条日志。
     _bound_repos: dict[int, set] = {}
     for node in nodes:
-        # Issue #955：节点 id 即角色名（id 优先、tag 兜底——兼容历史仅含 tag 的纯函数调用）
         tag = node_agent_role(node)
         eids = node.get("engine_runtime_ids") or []
         _raw_eids = list(eids)
@@ -4083,10 +3251,6 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
         _sel_tags = (selector.get("tags") or []) if isinstance(selector, dict) else []
         if not tag:
             continue
-        # Issue #1208 D7：三模式互斥（保存端双非空拒绝，先于一切逐项校验）
-        # 迁移遗留双写归一（202611050002 升格保留 ids 整改）：uids 全部可解析且解析出的
-        # runtime_id 集合与 ids 一致 → 视为 T11 升格遗留双写，uids 为权威、忽略 ids 继续
-        # 校验（不 400）；集合不一致 / uid 不可解析 → 用户显式双轨，维持 400。
         if eids and uids:
             _legacy_dual = False
             if not _sel_tags:
@@ -4124,14 +3288,10 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
                 "code": 400,
                 "message": f"节点 {tag} 的 engine_selector 与引擎清单绑定不可同时非空"
                            f"（按标签筛选 / 按引擎选择二选一，切换模式将清空另一模式）"})
-        # Issue #1208 D13 L1：selector 语法/值域硬阻断（合法值列表随 400 返回）
         if _sel_tags:
             _err = validate_selector_tags(_sel_tags, scene_values=_selector_scene_values())
             if _err:
                 raise HTTPException(status_code=400, detail={"code": 400, "message": _err})
-        # Issue #3564：engine_priorities 仅实例绑定模式有效，键必须属于绑定引擎集合，
-        # 值必须为 1..9（1 最高）；非法配置保存即拒绝，避免落库后静默失效。
-        # 校验逻辑唯一真源 = pipeline_config.normalize_engine_priorities(strict=True)。
         _prio = node.get("engine_priorities")
         if _prio not in (None, {}):
             _allowed = set()
@@ -4149,8 +3309,6 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
                     "message": f"节点 {tag} 的 {_pve}"})
         if not eids and not uids:
             continue
-        # Issue #646：绑定入口支持 uid（字符串）——先解析为 id（服务端校验），
-        # 无效 uid fail-fast 400（防手抄拼错静默丢失）；数字 id 维持原语义。
         from src.kernel.engine_uid import is_uid_str
         _resolved_eids = []
         for eid in eids:
@@ -4164,8 +3322,6 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
                 _resolved_eids.append(_rid)
             else:
                 _resolved_eids.append(eid)
-        # Issue #1208：显式 uids 逐个校验存在性（fail-fast 同 ids 口径），
-        # 解析出的 runtime_id 并入 ids 同款校验循环（scope/能力校验不因 uid 形态绕过，Issue #3396 去 SRE 特例）
         for u in uids:
             if is_uid_str(u):
                 from src.domains.mgmt.user.db import get_runtime_id_by_engine_uid
@@ -4180,9 +3336,6 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
                     "code": 400,
                     "message": f"节点 {tag} 绑定的引擎 uid 无效: {u}（请从引擎详情面板复制有效 uid）"})
         eids = _resolved_eids
-        # Issue #3508 复审：把 uid→id 解析结果回写节点。清洗阶段（_sanitize_scene_engine_ids）
-        # 只认 int，若不回写，engine_runtime_ids 内的合法 36 位 UID 会被判非法丢弃并触发
-        # 「全部无效」400（回归 Issue #646 既有 UID 绑定能力）。uids 权威形态不回写 ids。
         if _raw_eids and not uids:
             node["engine_runtime_ids"] = list(_resolved_eids)
         for eid in eids:
@@ -4190,19 +3343,12 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
             if _eid is None:
                 continue
             with db_lock:
-                # 引擎行 + 凭据 scope/owner_id 在运行域一次取回（两表同属 runtime）
                 row = _rt_scenes.runtime_with_credential(_eid)
             if not row or len(row) < 3:
-                # Issue #250/#3508：失效 runtime_id / 行形状异常（连接层降级/旧档）
-                # 优雅降级——跳过而非 400/IndexError。
                 log.warning(f"_validate_scene_engine_ids: 节点 {tag} 的引擎 ID {_eid} 不存在或行数据异常（已跳过）")
                 continue
             _cred_id, _scope, _owner_id = row[0] or 0, row[1] or "global", row[2] or ""
-            # scope=repo 时校验仓库归属
             if _scope == "repo" and _cred_id > 0:
-                # Issue #5237：归属 = 凭据绑定集合 ∪ 主仓库（owner_id）——收口在
-                # runtime.public.credential_repo_set_with_primary
-                # （union+读故障回退+轮级缓存的唯一实现，与列表/派发侧同口径）。
                 _own = _bound_repos.get(_cred_id)
                 if _own is None:
                     _own = _rt_scenes.credential_repo_set_with_primary(
@@ -4213,8 +3359,6 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
                         "code": 400,
                         "message": f"节点 {tag} 的引擎 {_eid} 不属于当前仓库 {_repo_norm}"
                                    f"（引擎凭据绑定：{', '.join(sorted(_own))}）"})
-            # Issue #5938：非个人组织场景的引擎归属校验（org_id 语义，写侧阻止 + 提示）。
-            # global 引擎（org_id 空）平台共享放行；引擎行查询失败交由存在性/能力校验兜底。
             if _filter_org:
                 _engine_org = _rt_scenes.runtime_org_id(_eid)
                 if _engine_org and _engine_org != _filter_org:
@@ -4223,9 +3367,6 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
                         "message": f"节点 {tag} 的引擎 {_eid} 属于组织 {_engine_org}，"
                                    f"不属于当前组织 {_filter_org}，不可绑定；"
                                    f"请选择本组织引擎或平台共享（global）引擎"})
-            # 校验角色能力（Issue #955 follow-up：按节点角色匹配，'all' 通配放行——
-            # 存量引擎能力表仅 'all' 行，严格匹配误杀，恢复宽匹配待角色数据面补齐后再收紧）
-            # P4：删视图后能力校验走 lib 读（白名单查询 capability_tag_hit）
             _cap_hit = _rt_scenes.runtime_capability_match(_eid, tag)
             if not _cap_hit:
                 raise HTTPException(status_code=400, detail={
@@ -4234,22 +3375,6 @@ def _validate_scene_engine_ids(nodes: list, repo_key: str, username: str = "",
 
 
 def _validate_scene_pool_capability(nodes: list, *, is_new: bool):
-    """Issue #4443：场景节点声明的角色在池内无任何具备该 tag 的引擎 → 保存期提前暴露。
-
-    背景：`claim_by_tag` 在「标签匹配 ∧ scope 覆盖」候选为空时静默 `return None`，
-    声明了 sre 节点却没有 sre 能力引擎的场景，任务入队后永久 `queued`（生产实测
-    6 个 sre 任务滞留 1h35m–2h53m、日志面零告警）。这里在**保存期**把缺口暴露：
-    - 新建场景（`is_new=True`）→ 400 硬阻断（落库即注定滞留）；
-    - 更新存量场景 → WARN 日志，不阻断既有配置的修订保存（灰度分级）。
-
-    只检查「广播模式」节点（无 `engine_runtime_ids`/`engine_runtime_uids`/`engine_selector`）——
-    显式绑定/选择器模式的节点由 `_validate_scene_engine_ids` 的存在性/scope/能力校验负责。
-    引擎注册表为空（冷启动 / 测试环境）→ 直接跳过，避免空环境阻断场景配置。
-
-    数据面经 `_rt_scenes.pool_capability_snapshot()` 走 **runtime 域**连接（agent_runtimes /
-    engine_capabilities 都归 runtime）：禁止用 mgmt 主库直查——三库拓扑下会 1146/空表并被
-    except 吞成静默失效（QA 复审 Required 3）。
-    """
     from src.domains.runtime.public import node_agent_role
     _checked = set()
     for node in nodes or []:
@@ -4264,19 +3389,17 @@ def _validate_scene_pool_capability(nodes: list, *, is_new: bool):
         _sel_tags = (_selector.get("tags") or []) if isinstance(_selector, dict) else []
         if (node.get("engine_runtime_ids") or node.get("engine_runtime_uids")
                 or _sel_tags):
-            continue  # 显式绑定 / selector 模式：由 _validate_scene_engine_ids 校验
+            continue
         _checked.add(role)
         try:
             total, caps_enabled, _cap_hit = _rt_scenes.pool_capability_snapshot(role)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.warning(f"_validate_scene_pool_capability: capability probe failed "
                         f"for role={role}: {e}")
             continue
         if total <= 0:
-            return  # 注册表冷启动：无可判定对象，不阻断保存
+            return
         if caps_enabled <= 0:
-            # 能力数据面未回填（滚动升级/首次注册）：缺行不代表结构性无能力，按瞬态跳过
-            # （与 queue_starve.probe_claim_candidates 同口径，QA 复审 Required 4）。
             log.debug(f"_validate_scene_pool_capability: capability table empty, "
                       f"treat as transient (role={role})")
             continue
@@ -4292,14 +3415,6 @@ def _validate_scene_pool_capability(nodes: list, *, is_new: bool):
 
 
 def _upgrade_scene_nodes_uid(nodes: list):
-    """Issue #1208 D11 保存端透明升格：绑定值一律写 engine_runtime_uids 并清空 ids。
-
-    - selector 节点不动（三模式互斥，selector 为权威）；
-    - 全部 id 均可解析 uid → 写 uids + 清 ids（前端回读 uid 形态，单向过渡不回退）；
-    - 任一 id 悬空（引擎行不存在/uid 缺失）→ 保留原 ids 不猜不静默（与 T11 脚本
-      悬空跳过口径一致，悬空清理由 detach 链负责）。
-    纯内存变换（就地改 nodes），调用方在校验通过后、落库前调用。
-    """
     for node in nodes or []:
         if not isinstance(node, dict):
             continue
@@ -4308,7 +3423,6 @@ def _upgrade_scene_nodes_uid(nodes: list):
         if (node.get("engine_selector") or {}).get("tags"):
             continue
         if uids:
-            # T11 升格遗留双写归一：uids 为权威，清空 ids（uids 形态节点保存后落库归一）
             if eids:
                 node["engine_runtime_ids"] = []
             continue
@@ -4318,7 +3432,6 @@ def _upgrade_scene_nodes_uid(nodes: list):
         except (TypeError, ValueError):
             continue
         if not resolved or any(not u for u in resolved):
-            # 悬空 id：保留原 ids（不猜不静默；引擎缺失属 detach/清理链职责）
             continue
         node["engine_runtime_uids"] = [str(u).strip().lower() for u in resolved if u]
         node["engine_runtime_ids"] = []
@@ -4329,27 +3442,18 @@ def _upgrade_scene_nodes_uid(nodes: list):
 @audited
 def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_member), repo: str = "",
                  request: Request = None):
-    """创建自定义场景（方案 B：场景只与仓库关联，无 user 级）。
-
-    Issue #3943 复审：user 由 require_org_member 注入（解析 X-Org-ID 组织上下文），
-    使 linked_repos 校验的组织隔离与 advanced-options 同口径；路由级
-    dependencies 保留 require_no_session_token，tk_/tko_ 仍 403（契约不变）。
-    """
     from src.domains.mgmt.pipeline_config import create_custom_scene
     from src.kernel.repo_key import to_repo_key
     import uuid
 
     if body.scope == "official":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "不可创建官方场景"})
-    # 方案 B：user scope 已废弃，强制 repo
     if body.scope != "repo":
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仅支持仓库级场景"})
 
     if repo:
         repo_key = _resolve_repo_key(repo)
     elif (getattr(body, "repo", "") or "").strip():
-        # C4（宿主实测）：repo 是 query 参数，客户端把 repo 放 body 会被忽略并报
-        # 「仓库级场景需要先选择仓库」。这里同时接受 body.repo，保持 query 优先。
         repo_key = _resolve_repo_key(body.repo.strip())
     else:
         repo_key = ""
@@ -4364,34 +3468,24 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
 
     _require_scene_repo_write(user, repo_key, "repo.scene.create")
 
-    # 校验 engine_runtime_ids：scope=repo 的引擎必须属于当前仓库，且 tag 必须包含节点标签
     _validate_scene_node_roles(nodes_json := [n.model_dump() for n in body.nodes])
-    _validate_scene_nodes(nodes_json)  # Issue #5999：skill 或 soul 至少其一 / soul ≤20000
-    _validate_scene_node_artifacts(nodes_json)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
+    _validate_scene_nodes(nodes_json)
+    _validate_scene_node_artifacts(nodes_json)
     _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "",
                                    user.get("org_id") or "")
-    # Issue #4443：新建场景若声明了池内无引擎具备的角色 → 400（落库即注定永久 queued）
     _validate_scene_pool_capability(nodes_json, is_new=True)
-    # Issue #1208 D11：保存端透明升格（绑定值一律写 uids 清 ids，前端回读 uid 形态）
     _upgrade_scene_nodes_uid(nodes_json)
 
     scene_id = body.scene_id or str(uuid.uuid4())
-    # Issue #3943：创建路径同样校验关联仓库权限/上限，避免绕过 advanced-options 的 403。
-    # 校验必须在任何审计/落库副作用之前，否则被拒请求仍会留下审计行。
     _linked_repos = _normalize_linked_repos(user, body.linked_repos or [])
     _operator_id = user.get("id") or 0
-    # Issue #1758/#5187: 保存即拦截——repo 级场景按名引用 owner 不可用的 user 技能拒绝 →
-    # 400；与详情/派发同口径（传 scene_id + 当前操作者），owner 可用的显式绑定放行。
     _validate_scene_skill_scope(nodes_json, repo_key, scene_id=scene_id,
                                 operator_id=_operator_id)
-    # Issue #5461：插件 scope 判官（user 档需显式确认；未安装降级 plugin_pending）
     _validate_scene_plugin_scope(nodes_json, repo_key, user_id=user.get("id") or "")
-    # Issue #3789：解析并固化节点 skill_id（派发以 id 为权威，消除名字降级告警）
     _persist_scene_skill_ids(nodes_json, repo_key, scene_id,
                              operator_id=_operator_id)
     _audit_scene_user_skill_bindings(nodes_json, repo_key, scene_id, user, request)
 
-    # PR 订阅开启时校验：QA 节点必须启用且 configured（skill 或 soul 至少其一）
     if body.pr_subscription_enabled:
         qa_node = next((n for n in body.nodes if n.tag == "qa"), None)
         _qa_ok = bool(qa_node) and qa_node.enabled and bool(
@@ -4414,18 +3508,10 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
         raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
     log.info(f"Scene created: id={scene_id} repo={repo_key} by user={user.get('id')}")
-    # MR !3108 架构复审 C-2：linked_repos 写入留痕（成功路径，与 scene_copy 同口径）
     _audit_scene_linked_repos_set("create", scene_id, repo_key, _linked_repos, user, request)
     return {"scene_id": scene_id, "db_id": db_id, "message": "场景创建成功"}
 
 def _scene_copy_source_meta(scene_id: str, repo_key: str):
-    """读取复制源场景的 created_by / advanced_options / icon（列缺失时降级为空）。
-
-    created_by 为空（老场景）由调用方按「非创建者」从严处理。
-    返回 ``(created_by, advanced_options, icon, parse_error)``；老场景
-    ``advanced_options`` 非法 JSON / 非对象时按空配置处理，并以 parse_error=True
-    计入复制响应明细（Spec 风险表要求）。
-    """
     from src.kernel.session_manager import db, db_lock
     try:
         with db_lock:
@@ -4454,11 +3540,6 @@ def _scene_copy_source_meta(scene_id: str, repo_key: str):
     return created_by, opts, (row[2] or ""), parse_error
 
 def _scene_copy_allowed_engines(repo_key: str, username: str, org_id: str = ""):
-    """返回「当前用户在该仓库可选引擎 id（按角色）」查询闭包。
-
-    口径对齐 dashboard agent_engines：全角色 global+user+repo+local 四档
-    （Issue #3396：SRE 禁广播特例已删，SRE 与其它角色同口径）；非个人组织按 org_id 隔离。
-    """
     from src.domains.runtime.public import query_engines
     _filter_org = 0
     try:
@@ -4476,7 +3557,6 @@ def _scene_copy_allowed_engines(repo_key: str, username: str, org_id: str = ""):
             _cache[role] = []
             return _cache[role]
         try:
-            # Issue #3396：SRE 与其他角色同走四档（global 池可绑定，越权由角色守卫拦截）
             engines = (query_engines(repo_key, "global", agent_type=role)
                        + query_engines(repo_key, "user", agent_type=role, username=username)
                        + query_engines(repo_key, "repo", agent_type=role)
@@ -4490,7 +3570,6 @@ def _scene_copy_allowed_engines(repo_key: str, username: str, org_id: str = ""):
             if _rid in _seen:
                 continue
             _seen.add(_rid)
-            # Issue #2265 / org_id 归一：公共引擎（''）平台共享，只隔离其它组织引擎
             if not engine_visible_for_org(e, _filter_org, viewer=username):
                 continue
             _ids_out.append(_rid)
@@ -4500,7 +3579,6 @@ def _scene_copy_allowed_engines(repo_key: str, username: str, org_id: str = ""):
     return _ids
 
 def _scene_copy_repo_accessible(user: dict, repo_key: str) -> bool:
-    """当前用户是否有权访问关联仓库（口径对齐 check_repo_access，仅不抛异常）。"""
     if not repo_key:
         return False
     if is_worker_or_api_key(user):
@@ -4512,9 +3590,6 @@ def _scene_copy_repo_accessible(user: dict, repo_key: str) -> bool:
         from src.kernel.repo_key import to_repo_key
         from src.domains.mgmt.user import db as user_db
         rk = to_repo_key(repo_key)
-        # D16/S25：候选集统一走 repo_key_candidates（平台卡派生，含 gitee/gitlab
-        # 等非主流平台），替代此前的 gitcode/github 双前缀字面量——非主流平台仓
-        # 原实现静默查空（视作无权访问，副本丢关联仓）。
         from src.kernel.repo_key import repo_key_candidates
         candidates = set(repo_key_candidates(rk))
         return any((r or {}).get("repo_key") in candidates
@@ -4524,7 +3599,6 @@ def _scene_copy_repo_accessible(user: dict, repo_key: str) -> bool:
         return False
 
 def _scene_copy_name(requested: str, source_name: str, existing_names) -> str:
-    """副本命名：缺省 <源名>-copy；冲突追加序号；长度 ≤40。"""
     base = (requested or "").strip() or f"{(source_name or 'scene').strip()}-copy"
     base = base[:40]
     taken = {str(n).strip() for n in (existing_names or []) if n}
@@ -4544,12 +3618,6 @@ class CopySceneRequest(BaseModel):
 @audited
 def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
                user: dict = Depends(require_no_session_token), repo: str = ""):
-    """复制场景（Issue #1844）。
-
-    创建者：全量复制（含 custom_fields 明文值与 secret 明文）。
-    非创建者：custom_fields 只复制声明（value=""），技能/引擎/关联仓库按当前用户
-    可达性清洗；不中断复制，响应回传各清洗明细。
-    """
     from src.domains.mgmt.pipeline_config import (
         create_custom_scene, _query_scene_by_id, _query_scenes_from_db)
     from src.kernel.scene_custom_env import normalize_custom_field
@@ -4559,9 +3627,6 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
 
-    # 复制目标仓库归属校验（对齐 pin / deploy-url / reveal 端点），
-    # 防止 JWT 用户在无归属仓库通过 repo 参数创建场景（session_token/api_key
-    # 作用域已限定，由 check_repo_access 内部放行）。
     from src.api.deps import check_repo_write_access
     check_repo_write_access(user, repo_key, "repo.scene.copy")
 
@@ -4571,7 +3636,6 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
 
     username = user.get("username") or ""
     source_created_by, source_opts, source_icon, source_parse_error = _scene_copy_source_meta(scene_id, repo_key)
-    # 老场景 created_by 为空 → 从严按「非创建者」处理
     is_creator = bool(source_created_by) and username == source_created_by
 
     nodes = json.loads(json.dumps(existing.get("nodes") or [], ensure_ascii=False))
@@ -4592,10 +3656,6 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             else:
                 dropped_engines.append({"node_id": role, "engine_runtime_id": _eid})
         node["engine_runtime_ids"] = _kept
-        # Issue #3396：SRE 启用但清洗后无引擎不再自动停用——空绑定 = 广播模式，
-        # 与其它角色同口径（池内勾了 sre/all 的引擎可认领）。
-        # Issue #3564：复制时清洗掉指向被剔除引擎的优先级键（避免孤儿优先级）；
-        # 清洗逻辑唯一真源 = pipeline_config.normalize_engine_priorities（非 strict，静默丢弃）。
         _prio_src = node.get("engine_priorities")
         if isinstance(_prio_src, dict):
             try:
@@ -4608,13 +3668,10 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             else:
                 node.pop("engine_priorities", None)
 
-    # Issue #4041：复制即剥离个人技能为 skill_pending（显式 id 也不带走；同仓复制同口径）。
     cleared_skills = _strip_personal_skills(nodes, repo_key, f"copy:{scene_id}")
     cleared_plugins = _strip_personal_plugins(nodes, repo_key, f"copy:{scene_id}",
                                               user.get("id") or "")
 
-    # 技能：复用 arch 侧既有 scope 判官（_collect_scene_skill_scope_violations，repo 场景口径），
-    # 冲突节点保留原名到 skill_pending，复制不中断（不再自建第二份判定）
     _skill_violations = _collect_scene_skill_scope_violations(
         nodes, repo_key, username=username, user_id=user.get("id") or "",
         expected_scope="repo", scene_id=scene_id)
@@ -4633,8 +3690,6 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
         cleared_skills.append({"node_id": _tag, "skill": _orig_skill,
                                "owner": _v.get("owner_id") or ""})
 
-    # Issue #5999：复制随 nodes 原样带走 soul/soul_name；长度口径与保存一致，
-    # 但不对存量场景强制「skill 或 soul 至少其一」（复制清洗可能剥离个人技能）。
     _validate_scene_nodes(nodes, require_configured=False)
 
     work_branch = source_opts.get("work_branch") or "main"
@@ -4679,7 +3734,6 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             continue
         linked_repos.append(_item)
 
-    # PR 订阅：QA 节点不满足「启用 + skill/soul 至少其一」→ 降级为 0（否则后续保存/派发不成立）
     pr_sub = int(existing.get("pr_subscription_enabled") or 0)
     pr_disabled = False
     if pr_sub:
@@ -4698,7 +3752,6 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
     if preset_fields:
         advanced_options["preset_custom_fields"] = preset_fields
 
-    # 副本创建时显式报告「哪些高级选项没带过来」（C5 回归：高级选项写库要走加密保存路径）
     _ao_not_copied = []
     if str(work_branch or "main") != "main":
         _ao_not_copied.append("work_branch")
@@ -4720,16 +3773,9 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
         _existing_names)
 
     new_scene_id = str(uuid.uuid4())
-    # Issue #3789：源场景可能来自其它仓库/官方模板，先清掉不可移植/失效 skill_id，
-    # 再按目标 repo_key 重新解析固化（副本派发以 id 为权威，不再 name_degraded）。
     _rebase_scene_skill_ids(nodes, repo_key, new_scene_id)
     _persist_scene_skill_ids(nodes, repo_key, new_scene_id)
     try:
-        # 只传 create_custom_scene 真实接受的参数。此前多传了 advanced_options，
-        # 该函数没有这个入参 → TypeError 被下面 except 捕获 → 400/500「场景复制失败」
-        # （宿主实测 C5：复制场景必 500）。高级选项涉及 is_secret 加密与 preset 声明，
-        # 不在复制路径里就地写库（会用明文覆盖密钥字段）；这里显式报告未复制项，
-        # 由用户在副本上重新配置。
         db_id = create_custom_scene(
             scene_id=new_scene_id, name=final_name,
             description=existing.get("description") or "",
@@ -4746,8 +3792,6 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
 
     log.info(f"Scene copied: src={scene_id} new={new_scene_id} repo={repo_key} "
              f"by={username} creator={is_creator}")
-    # Issue #1844 复审：创建者复制会带走 secret 明文，必须留痕（与同文件 pin 端点同口径）。
-    # detail 只记标识与清洗计数，不落任何变量值。
     try:
         from src.domains.mgmt.auth import audit as auth_audit
         auth_audit.log_audit(
@@ -4775,8 +3819,6 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
         "dropped_linked_repos": dropped_linked_repos,
         "pr_subscription_disabled": pr_disabled,
         "source_config_parse_error": source_parse_error,
-        # 高级选项（工作分支 / 自定义变量）不在复制路径写库（is_secret 需走加密保存），
-        # 明确报告未复制项，避免「副本看起来一样、变量其实没带过来」。
         "advanced_options_copied": False,
         "advanced_options_not_copied": _ao_not_copied,
         "advanced_options_note": ("高级选项未随副本复制：请在副本的「高级选项」里重新配置"
@@ -4784,10 +3826,6 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
     }
 
 def _scene_node_field(node, key: str, default=None):
-    """Issue #3508：场景节点字段安全访问——节点可能是 dict（DB nodes_json）、
-    pydantic 模型（请求体）或历史脏数据（字符串/None）。旧实现
-    `getattr(n, 'tag', n.get('tag'))` 对字符串/None 节点抛 AttributeError → 裸 500。
-    """
     if isinstance(node, dict):
         return node.get(key, default)
     if node is None or isinstance(node, (str, int, float, bool, list)):
@@ -4796,13 +3834,6 @@ def _scene_node_field(node, key: str, default=None):
 
 
 def _sanitize_scene_engine_ids(nodes: list) -> list:
-    """Issue #3508：绑定修改校验候选范围——落库前清洗 engine_runtime_ids。
-
-    校验阶段（_validate_scene_engine_ids）已对越权/缺能力 400；这里只做候选
-    范围清洗：非整数 ID、库里不存在的 runtime_id 一律不落库，保证保存后的
-    绑定配置全部真实生效（悬空 ID 不再静默保存 → 刷新后状态一致）。
-    DB 读失败时保持原样（宁可保留原配置也不误删）。
-    """
     cleaned = []
     try:
         for n in nodes:
@@ -4827,12 +3858,6 @@ def _sanitize_scene_engine_ids(nodes: list) -> list:
 @audited
 def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(require_org_member),
                  repo: str = "", request: Request = None):
-    """更新场景（repo/user scope 直接更新，official 不可修改）。
-
-    Issue #3943 复审：user 由 require_org_member 注入组织上下文（X-Org-ID），
-    linked_repos 校验走与 advanced-options 相同的组织隔离；路由级
-    dependencies 保留 require_no_session_token（tk_/tko_ 仍 403）。
-    """
     from src.domains.mgmt.pipeline_config import update_custom_scene, _query_scene_by_id
     from src.kernel.repo_key import to_repo_key
 
@@ -4852,22 +3877,16 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{scene_id}' 不存在"})
 
     nodes_json = [n.model_dump() for n in body.nodes]
-    # Issue #955：节点 id 角色枚举校验（非法角色 400）
     _validate_scene_node_roles(nodes_json)
-    _validate_scene_nodes(nodes_json)  # Issue #5999：skill 或 soul 至少其一 / soul ≤20000
-    _validate_scene_node_artifacts(nodes_json)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
+    _validate_scene_nodes(nodes_json)
+    _validate_scene_node_artifacts(nodes_json)
     if repo_key:
         _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "",
                                    user.get("org_id") or "")
-        # Issue #4443：存量场景只 WARN 不阻断（灰度分级，避免卡住既有配置的日常修订）
         _validate_scene_pool_capability(nodes_json, is_new=False)
-    # Issue #3508：候选范围清洗——非法/悬空引擎 ID 不落库，保存后配置真实生效
     _orig_nodes_json = nodes_json
     nodes_json = _sanitize_scene_engine_ids(nodes_json)
     if repo_key and body.nodes:
-        # 清洗后绑定为空但提交时非空（原绑定全部悬空/非法）→ 显式 400 让用户重选。
-        # 空绑定语义 = 广播（get_scene_pool_engine_ids），静默落空会把任务派发到
-        # 用户未选择的引擎，与「保存配置真实生效」相反；对非 SRE 角色同样拦截。
         from src.domains.runtime.public import node_agent_role as _nar
         for _orig, _new in zip(_orig_nodes_json, nodes_json):
             if not isinstance(_orig, dict) or not isinstance(_new, dict):
@@ -4882,15 +3901,12 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
             else:
                 _msg = f"节点 {_role} 所选引擎均已不存在或无效，请重新选择引擎（不支持静默清空为广播）"
             raise HTTPException(status_code=400, detail={"code": 400, "message": _msg})
-    # Issue #1208 D11：保存端透明升格（绑定值一律写 uids 清 ids，前端回读 uid 形态）
     _upgrade_scene_nodes_uid(nodes_json)
 
-    # PR 订阅开启时校验：QA 节点必须启用且有 skill
     _pr_sub_on = body.pr_subscription_enabled
     if _pr_sub_on is None:
         _pr_sub_on = bool(existing.get("pr_subscription_enabled", 0))
     if _pr_sub_on:
-        # body.nodes 为空时从数据库已有场景查 QA 节点
         _check_nodes = nodes_json if body.nodes else existing.get("nodes", [])
         qa_node = next((n for n in _check_nodes
                         if _scene_node_field(n, "tag", "") == "qa"
@@ -4908,20 +3924,13 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
             raise HTTPException(status_code=400, detail={
                 "code": 400, "message": "开启 PR 订阅需要先配置 QA Agent 并启用技能或 Soul"})
 
-    # body.nodes 为空时不覆盖已有 nodes（只更新 pr_subscription_enabled 等字段）
     _update_nodes = nodes_json if body.nodes else existing.get("nodes", [])
-    # Issue #3943：更新路径同样校验关联仓库权限/上限；None=不更新，[]=清空。
-    # 校验前移到审计/技能固化等副作用之前，避免 403 被拒请求仍落审计行。
     _linked_repos = None if body.linked_repos is None else _normalize_linked_repos(user, body.linked_repos)
-    # Issue #1758/#5187: 保存即拦截——repo 级场景按名引用 owner 不可用的 user 技能拒绝 →
-    # 400；与详情/派发同口径（传 scene_id + 当前操作者），owner 可用的显式绑定放行。
     if repo_key and body.nodes:
         _operator_id = user.get("id") or 0
         _validate_scene_skill_scope(_update_nodes, repo_key, scene_id=scene_id,
                                     operator_id=_operator_id)
-        # Issue #5461：插件 scope 判官（user 档需显式确认；未安装降级 plugin_pending）
         _validate_scene_plugin_scope(_update_nodes, repo_key, user_id=user.get("id") or "")
-        # Issue #3789：保存时解析并固化 skill_id（派发以 id 为权威）
         _persist_scene_skill_ids(_update_nodes, repo_key, scene_id,
                                  operator_id=_operator_id)
         _audit_scene_user_skill_bindings(_update_nodes, repo_key, scene_id, user, request)
@@ -4932,8 +3941,6 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         linked_repos=_linked_repos, user_id=user.get("id") or 0)
 
     log.info(f"Scene updated: id={scene_id} by user={user.get('id')}")
-    # MR !3108 架构复审 C-2：linked_repos 写入留痕（仅当本次请求携带该字段时记；
-    # None=不更新不落审计行，避免噪音放大）
     if _linked_repos is not None:
         _audit_scene_linked_repos_set("update", scene_id, repo_key, _linked_repos, user, request)
     return {"message": "场景更新成功"}
@@ -4941,7 +3948,6 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
 @router.delete("/{scene_id}", operation_id="scenes_delete", summary="Delete scene", description="Deletes a custom scene (soft delete; official undeletable).")
 @audited
 def delete_scene(scene_id: str, user: dict = Depends(require_no_session_token), repo: str = ""):
-    """删除自定义场景（软删除，官方场景不可删除）"""
     from src.domains.mgmt.pipeline_config import delete_custom_scene, _query_scene_by_id
     from src.kernel.repo_key import to_repo_key
 
@@ -4973,11 +3979,6 @@ def _collect_scene_skill_scope_violations(nodes: list, repo_key: str,
                                           user_id: str | int = "",
                                           cache: dict | None = None,
                                           scene_id: str = "") -> list:
-    """收集场景节点技能 scope 冲突（Issue #657 / #1564 / #1758 / #6249）。
-
-    Issue #6249：单一来源委托 ``scene_skill_scope.evaluate_scene_consistency``，
-    本函数只做 projection（返回 violations[]），不再自建第二份逐节点循环。
-    """
     from src.api.scene_skill_scope import evaluate_scene_consistency
     agg = evaluate_scene_consistency(
         nodes, repo_key, expected_scope or "repo",
@@ -4988,24 +3989,11 @@ _SCENE_SCOPE_VIOLATION_FIELDS = ("node_id", "node_tag", "skill",
                                 "actual_scope", "expected_scope")
 
 def _project_scene_scope_violation(v: dict) -> dict:
-    """对外 violations[] 的唯一裁剪点（Issue #1564）：去掉内部 owner_id 等字段。
-
-    Issue #6249 的根因与修复路径放在 400 detail 顶层（root_cause / repair_paths），
-    不扩展 violations[] 既有字段集，避免破坏前端/测试的字段契约。
-    """
     return {k: v[k] for k in _SCENE_SCOPE_VIOLATION_FIELDS}
 
 
 def _repair_scene_skill_scope_nodes(nodes: list, violations: list, mode: str,
                                     repo_display: str, user: dict):
-    """Issue #6499：按体检结果修复单场景节点，返回 (nodes, actions)。
-
-    ``copy``：调用「个人技能复制为仓库技能」接口后保留节点引用（幂等）；复制失败
-    （OBS/403/存储不可用）只登记跳过、不改写节点——请求复制的语义不能被静默替换成
-    破坏性 unbind。
-    ``unbind``：清空不匹配引用，原名写入 ``skill_pending`` 供重新选择。
-    ``scope_lookup_error`` 等环境类冲突不做自动改写，只登记跳过原因。
-    """
     by_key: dict = {}
     for v in violations or []:
         for key in (v.get("node_id"), v.get("node_tag")):
@@ -5038,7 +4026,7 @@ def _repair_scene_skill_scope_nodes(nodes: list, violations: list, mode: str,
                                 "target_skill_id": res.get("skill_id") or 0})
                 out.append(node)
                 continue
-            except Exception as e:  # noqa: BLE001 - 复制失败跳过不改写（禁止回落 unbind）
+            except Exception as e:
                 actions.append({"node": node_key, "skill": skill,
                                 "action": "copy_failed", "error": str(e)[:200]})
                 out.append(node)
@@ -5053,7 +4041,6 @@ def _repair_scene_skill_scope_nodes(nodes: list, violations: list, mode: str,
     return out, actions
 
 def _project_scene_plugin_violation(v: dict) -> dict:
-    """Issue #5461：插件 scope violations[] 对外裁剪（字段与技能侧同构）。"""
     fields = ("node_id", "node_tag", "plugin", "actual_scope", "expected_scope")
     return {k: v[k] for k in fields}
 
@@ -5061,13 +4048,6 @@ def _project_scene_plugin_violation(v: dict) -> dict:
 def _collect_scene_plugin_scope_violations(nodes: list, repo_key: str,
                                            expected_scope: str = "repo",
                                            user_id: str | int = "") -> list:
-    """Issue #5461：收集节点插件 scope 冲突，同时同步 plugin_pending 降级标记。
-
-    判定统一走单一判官 ``scene_plugin_scope.evaluate``：
-    - repo 场景按名引用 user 档插件 → 冲突（400）；
-    - 显式确认标记（node.plugin_user_confirmed / 条目 confirmed）→ 放行；
-    - 未安装/不在市场 → 降级 ``plugin_pending``，不阻塞保存。
-    """
     from src.api.scene_plugin_scope import evaluate, sync_plugin_pending
     violations = []
     for node in nodes or []:
@@ -5095,7 +4075,6 @@ def _collect_scene_plugin_scope_violations(nodes: list, repo_key: str,
 def _validate_scene_plugin_scope(nodes: list, repo_key: str,
                                  expected_scope: str = "repo",
                                  user_id: str | int = "") -> None:
-    """Issue #5461：保存/应用前插件 scope 校验；冲突抛 HTTPException(400)。"""
     violations = _collect_scene_plugin_scope_violations(
         nodes, repo_key, expected_scope=expected_scope, user_id=user_id)
     if not violations:
@@ -5118,17 +4097,6 @@ def _validate_scene_plugin_scope(nodes: list, repo_key: str,
 
 def _strip_personal_skills(nodes: list, repo_key: str,
                            scene_id: str = "") -> list:
-    """Issue #4041：复制/市场应用/体验前剥离 user 档个人技能节点。
-
-    显式同仓保存允许 user 档（个人资产由全仓共享），但复制/应用/体验会把
-    个人技能带进目标场景——这里统一清 ``skill_id``/``skill``，原名写入
-    ``skill_pending``，由目标仓库重新选择。判定仍走单一判官 ``evaluate``：
-    读取其 ``actual_scope``（对 enabled=False 的节点强制探测，仍要剥离）。
-
-    fail-closed：判定或 DB 查询异常时无法证明节点不是 user 档，按个人技能处理
-    （同样剥离并告警），确保 DB 故障期间不会把他人 ``skill_id`` 带进目标仓。
-    返回被剥离节点清单 ``[{node_id, skill, owner}]``（供回执展示）。
-    """
     if not nodes:
         return []
     from src.api.scene_skill_scope import evaluate
@@ -5144,7 +4112,7 @@ def _strip_personal_skills(nodes: list, repo_key: str,
         try:
             result = evaluate(_probe, repo_key, "repo",
                               scene_id=scene_id, cache=cache, on_error="deny")
-        except Exception as e:  # noqa: BLE001 - 判定失败按 user 档 fail-closed 剥离
+        except Exception as e:
             log.warning(f"_strip_personal_skills: evaluate failed, fail-closed as user "
                         f"(scene={scene_id or '-'} node={_label}): {e}")
         _db_error = result is None or result.get("source") == "db_error"
@@ -5167,12 +4135,6 @@ def _strip_personal_skills(nodes: list, repo_key: str,
 
 def _strip_personal_plugins(nodes: list, repo_key: str, scene_id: str = "",
                            user_id: str | int = "") -> list:
-    """Issue #5461：复制/应用/体验前剥离 user 档个人插件（对标 _strip_personal_skills）。
-
-    跨仓库搬运场景时个人插件不可移植：从节点 ``plugins`` 移除并写入
-    ``plugin_pending``（待目标仓库重新选择/安装），判定走单一判官
-    ``scene_plugin_scope.evaluate``。返回被剥离清单供回执展示。
-    """
     if not nodes:
         return []
     from src.api.scene_plugin_scope import evaluate
@@ -5213,14 +4175,6 @@ def _strip_personal_plugins(nodes: list, repo_key: str, scene_id: str = "",
 
 
 def _rebase_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "") -> int:
-    """Issue #3789：应用/复制场景模板前，清掉「当前仓库不可用」的显式 skill_id。
-
-    市场模板是跨仓共享配置：迁移/保存按模板属仓写入的 repo 档 ``skill_id`` 若直接
-    按 id 校验，跨仓应用会被判 owner 不一致而 400（scene_skill_scope.evaluate）。
-    这里只清掉不可移植（他仓 repo 档）与已失效（技能已删/停用）的 id，保留技能名，
-    随后由 ``_persist_scene_skill_ids`` 按目标 repo_key 重新解析固化。
-    返回清掉的节点数。
-    """
     if not nodes:
         return 0
     from src.domains.mgmt.user.db import get_skill_by_id
@@ -5233,13 +4187,12 @@ def _rebase_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "") -> i
         except (TypeError, ValueError):
             _sid = 0
         if not _sid:
-            # 非数字脏值同样清掉，避免派发按 id 命中失败
             if "skill_id" in node:
                 node.pop("skill_id", None)
             continue
         try:
             row = get_skill_by_id(_sid)
-        except Exception as e:  # noqa: BLE001 - 读失败不阻断应用，交由后续按名解析
+        except Exception as e:
             log.warning(f"_rebase_scene_skill_ids: read skill failed (id={_sid}): {e}")
             continue
         _scope = str((row or {}).get("scope") or "")
@@ -5255,11 +4208,6 @@ def _rebase_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "") -> i
 
 
 def _audit_scene_user_skill_bindings(nodes, repo_key, scene_id, user, request=None):
-    """QA C3 / Issue #4041：repo 场景写入 user 档显式绑定必须落审计留痕。
-
-    与 ``_persist_scene_skill_ids`` 同一判定口径（skill 行 scope==user 即显式
-    绑定）；两入口（create/update）共用本函数，detail 不落明文口令。
-    """
     from src.domains.mgmt.user.db import get_skill_by_id
     from src.domains.mgmt.auth import audit as auth_audit
     for node in nodes or []:
@@ -5273,7 +4221,7 @@ def _audit_scene_user_skill_bindings(nodes, repo_key, scene_id, user, request=No
             continue
         try:
             row = get_skill_by_id(sid)
-        except Exception as e:  # noqa: BLE001 - 审计失败不阻断保存（留运行日志）
+        except Exception as e:
             log.warning(f"scene-skill-user-binding audit: read skill failed (id={sid}): {e}")
             continue
         if not row or str(row.get("scope") or "") != "user":
@@ -5292,15 +4240,6 @@ def _audit_scene_user_skill_bindings(nodes, repo_key, scene_id, user, request=No
 
 def _persist_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "",
                              operator_id="") -> int:
-    """Issue #3789：保存/应用前把节点技能名解析为 skill_id 并就地固化。
-
-    统一走单一 scope 判官 ``scene_skill_scope.evaluate``（repo 场景口径）：
-    - 解析命中 repo/official 档 → 写回 ``skill_id`` 与规范 ``skill`` 名；
-    - 内置包形态（不在 skill 表）→ 保持原样，派发时按名字降级；
-    - scope 冲突已在保存校验阶段拦截（不会到这里）；
-    返回发生变更的节点数（供应用链路判断是否回写场景）。
-    幂等：skill_id 已一致时不再变更。
-    """
     if not repo_key or not nodes:
         return 0
     from src.api.scene_skill_scope import evaluate
@@ -5323,8 +4262,6 @@ def _persist_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "",
             continue
         _sid = int(result.get("skill_id") or 0)
         if not _sid:
-            # 悬空/失效 id（技能已删/停用、名字也不在 skill 表）→ 清掉，避免派发继续
-            # 打 skill_id invalid/inactive 降级告警（与迁移同口径，Issue #3789 Low）
             if int(node.get("skill_id") or 0):
                 node.pop("skill_id", None)
                 changed += 1
@@ -5334,18 +4271,12 @@ def _persist_scene_skill_ids(nodes: list, repo_key: str, scene_id: str = "",
             node["skill_id"] = _sid
             node["skill"] = _canonical
             changed += 1
-        # Issue #4040：已显式收敛到 repo/official，清掉历史 skill_pending 待重选标记
         if node.pop("skill_pending", None) is not None:
             changed += 1
     return changed
 
 
 def _scene_scope_save_degrade() -> bool:
-    """保存/更新期 scope 冲突是否降级为告警（Issue #6249，默认硬拒绝）。
-
-    ``GRAPE_SCENE_SCOPE_SAVE_ON_MISMATCH=warn|allow|degrade`` 时放行并留痕，
-    供存量不匹配场景在升级期平滑过渡；未配置时保持硬拒绝（deny）。
-    """
     _val = (os.environ.get("GRAPE_SCENE_SCOPE_SAVE_ON_MISMATCH") or "").strip().lower()
     return _val in ("warn", "allow", "degrade")
 
@@ -5353,16 +4284,6 @@ def _scene_scope_save_degrade() -> bool:
 def _validate_scene_skill_scope(nodes: list, repo_key: str,
                                 expected_scope: str = "repo",
                                 *, scene_id: str = "", operator_id=""):
-    """场景节点技能 scope 校验（Issue #657 / #1564 / #1758 / #6249）：冲突时抛 400。
-
-    判定与「根因 + 修复路径」产出统一走共享校验函数
-    ``scene_skill_scope.evaluate_scene_consistency``（保存/更新与派发前置同源）。
-
-    Issue #1564：收集式校验，400 detail 一次性返回全部冲突节点
-    violations[]（供前端整表单标红），同时保留顶层 skill/actual_scope/expected_scope。
-    Issue #6249：400 额外返回 ``root_cause``（scope_mismatch）与 ``repair_paths``
-    （至少一条可执行修复路径）；``GRAPE_SCENE_SCOPE_SAVE_ON_MISMATCH=warn`` 时降级告警放行。
-    """
     from src.api.scene_skill_scope import (
         evaluate_scene_consistency, format_rebind_hint)
     agg = evaluate_scene_consistency(
@@ -5414,7 +4335,6 @@ def _validate_scene_skill_scope(nodes: list, repo_key: str,
 @audited
 def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
                       user: dict = Depends(require_no_session_token)):
-    """为仓库应用指定场景"""
     from src.domains.mgmt.pipeline_config import get_pipeline_config, _query_scene_by_id
     from src.kernel.repo_key import to_repo_key
     from src.kernel.session_manager import db, db_lock
@@ -5427,12 +4347,6 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
     if not cfg:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{body.scene_id}' 不存在"})
 
-    # 场景标识静默回退防护（grape-kit 测试报告 P4）：get_pipeline_config 在 scene_id
-    # 未命中时回落到 pipelines.json 的 default，并把 fallback=True 标在结果里。
-    # 写路径（apply）绝不能接受这个回落：传 market 数字 id / 拼错的名字，会以 200
-    # 「场景 '通用开发' 已应用」把 default 的节点技能与引擎绑定写进仓库——用户以为
-    # 切了 A 场景，实际被改成 default，且响应体没有任何提示。这里直接 404，并把
-    # 本仓库可用的 scene_id 一并返回，让调用方一次拿到正确标识。
     if cfg.get("fallback"):
         from src.domains.mgmt.pipeline_config import get_scenes
         try:
@@ -5453,13 +4367,9 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
     if not nodes:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "场景无 Agent 节点配置"})
 
-    # Issue #657/#5187: 节点技能 scope 校验（repo 级场景不可按名引用 owner 不可用的
-    # user 级技能；显式有效 skill_id 放行见 Issue #4041），Pass 1 只读阶段拦截
     _validate_scene_skill_scope(nodes, repo_key, scene_id=body.scene_id,
                                 operator_id=user.get("id") or 0)
-    # Issue #5461：应用前插件 scope 判官（未安装降级 plugin_pending，不阻塞应用）
     _validate_scene_plugin_scope(nodes, repo_key, user_id=user.get("id") or "")
-    # Issue #3789：应用时同样解析并固化 skill_id；有变更则回写场景配置
     if _persist_scene_skill_ids(nodes, repo_key, body.scene_id,
                                 operator_id=user.get("id") or 0):
         try:
@@ -5468,24 +4378,17 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
         except Exception as _pe:
             log.warning(f"apply_scene: persist skill_id failed (scene={body.scene_id}): {_pe}")
 
-    # R25.9 回声治理：应用场景不触碰 token（原 get_repo_token_with_refresh 把 bot/用户级
-    # token 回填 session，第 1 级命中 bot token → 自循环检测放行 bot 评论 → 回声）。
-    # upsert 传 None = 保留既有 session token。
     updated = 0
     node_receipts = []
     skipped_receipts = []
     with db_lock:
         c = db.cursor()
-        # Issue #524: Pass 1——先逐节点解析引擎选择（只读，不落库），产出结构化回执
-        _pending = []  # (node_receipt, agent_type, skill, runtime_id, node_skill_id)
+        _pending = []
         for node in nodes:
-            # Issue #955：节点 id 即角色名（id 优先、tag 兜底）——tag 为中文阶段名
-            # 的节点在 apply 路径也按 id 角色解析引擎绑定，不再取展示 tag
             agent_type = node_agent_role(node)
             skill = node.get("skill", "")
             if not agent_type or not skill:
                 continue
-            # 跳过场景中 enabled=false 的 agent
             if node.get("enabled") is False:
                 continue
             declared_ids = list(node.get("engine_runtime_ids") or [])
@@ -5499,7 +4402,6 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
             }
             try:
                 runtime_id = 0
-                # 优先使用场景 node 配置 engine_runtime_ids：选第一个 online 且 healthy 的
                 if declared_ids:
                     _declared_state = ""
                     for eid in declared_ids:
@@ -5512,7 +4414,6 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
                                 _declared_state = f"engine {eid} {_row[0]} healthy={_row[1]}"
                         except Exception:
                             pass
-                    # Issue #524: 声明引擎存在但全部不健康/离线 → skipped（不再静默回退旧绑定）
                     if not runtime_id:
                         _cur_rid = 0
                         try:
@@ -5532,7 +4433,6 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
                         skipped_receipts.append(receipt)
                         continue
                 else:
-                    # 场景未声明引擎 → 旧回退链：session 旧绑定 → 默认引擎
                     try:
                         _rid = _rt_scenes.devops_session_runtime_id(repo_key, agent_type)
                         runtime_id = int(_rid) if _rid else 0
@@ -5554,7 +4454,6 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
                 receipt.update({"status": "failed", "reason": str(e)})
             node_receipts.append(receipt)
 
-        # Issue #524: strict 模式——任一声明引擎不健康的节点 skipped → 整单拒绝（Pass 1 未落库）
         if body.strict and skipped_receipts:
             _skip_desc = "; ".join(
                 f"{r['agent_type']}: {r['reason']}" for r in skipped_receipts)
@@ -5565,9 +4464,6 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
                 "nodes": node_receipts,
             })
 
-        # Pass 2——对 applied 节点落库（strict 已在落库前拒绝）
-        # Issue #3789：节点 skill_id 权威（repo/official 档），无 id 时按
-        # repo→official 名字降级；不再用 user 档名字解析，避免同名误绑。
         from src.domains.mgmt.user.db import resolve_skill_dispatch
         for receipt, agent_type, skill, runtime_id, node_skill_id in _pending:
             try:
@@ -5595,14 +4491,12 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
 
     log.info(f"Scene applied: scene={body.scene_id}, repo={repo_key}, updated={updated} agents")
 
-    # Issue #1089 挂点①：节点插件凭据协商（应用场景时弹凭据配置；软引用不阻塞）
     try:
         credential_required = _collect_plugin_credential_requirements(
             nodes, user.get("id", 0), repo_key=repo_key)
     except Exception as _e:
         log.warning(f"apply_scene: collect plugin credential requirements failed: {_e}")
         credential_required = []
-    # Issue #5515：节点声明但未安装的插件清单（采集异常兜底 []，不阻塞 apply）
     try:
         missing_plugins = _collect_missing_plugins(nodes)
     except Exception as _e:
@@ -5621,18 +4515,9 @@ def apply_scene(owner: str, repo: str, body: ApplySceneRequest,
     }
 
 def app_current_repo():
-    """获取当前选中仓库（从前端 header 上下文，这里用 placeholder）"""
-    # FastAPI 无 session 级仓库选择；前端通过 query param 或 header 传
-    # 这里返回 None，调用方会用 user 信息或其他方式获取 repo
     return None
 
 def _merge_preset_custom_fields(scene_id: str, repo_key: str, preset_json: str = "[]") -> None:
-    """将场景预置自定义参数声明合并到 devops_pipeline_scene.advanced_options（Issue #246）。
-
-    - preset 声明来自 scene_market.preset_custom_fields（scene.json custom_fields 数组）
-    - 仅在 custom_fields 中不存在同名项时追加（不覆盖用户已有配置）
-    - preset 项标注 preset=true，preyset 声明持久化为 advanced_options.preset_custom_fields
-    """
     import json as _j
     from src.kernel.session_manager import db, db_lock
     from src.kernel.scene_custom_env import normalize_custom_field
@@ -5666,7 +4551,6 @@ def _merge_preset_custom_fields(scene_id: str, repo_key: str, preset_json: str =
         opts.setdefault("custom_fields", []).append(_pf)
         existing.add(_pf["name"])
         appended += 1
-    # 声明持久化，供 preset 变更/重启用
     opts["preset_custom_fields"] = preset_decls
 
     from datetime import datetime, timezone
@@ -5678,7 +4562,6 @@ def _merge_preset_custom_fields(scene_id: str, repo_key: str, preset_json: str =
             "WHERE scene_id=? AND repo_key=? AND is_active=1",
             (_j.dumps(opts, ensure_ascii=False), now, scene_id, repo_key))
         db.commit()
-    # 写路径立即失效场景缓存（含该仓库的 PR 订阅批量键），避免派发在 TTL 窗口内读旧值。
     try:
         from src.domains.mgmt.pipeline_config import invalidate_scene_cache
         invalidate_scene_cache(scene_id, repo_key)
@@ -5688,10 +4571,9 @@ def _merge_preset_custom_fields(scene_id: str, repo_key: str, preset_json: str =
         log.info(f"merge_preset_custom_fields: scene={scene_id} repo={repo_key} appended={appended}")
 
 class SceneNodeSkillBody(BaseModel):
-    """节点级换技能：只改一个节点的 skill_id/skill，其余节点与字段原样保留。"""
     skill_id: int
-    skill: str = ""       # 可选：技能名（缺省按 skill_id 反查，避免客户端自己拼错）
-    strict: bool = False  # true=同步校验引擎可用性（与 scenes/apply 的 strict 同义）
+    skill: str = ""
+    strict: bool = False
 
 
 @router.patch("/{scene_id}/nodes/{node_id}/skill", operation_id="scenes_node_skill_set",
@@ -5703,14 +4585,6 @@ class SceneNodeSkillBody(BaseModel):
 @audited
 def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
                          user: dict = Depends(require_no_session_token), repo: str = ""):
-    """节点级换技能（宿主实测 D5 缺口：此前只能整场景 PUT 才能换一个节点的技能）。
-
-    语义三条：
-    1. 只动目标节点：nodes 里其它节点逐字段保留（含 engine_runtime_ids/enabled/tag）。
-    2. 校验与保存同源：节点角色枚举、引擎归属、技能 scope 三条规则一个不减
-       （复用 create/update 的 _validate_* 与 _rt_scenes.skills_by_ids）。
-    3. 写后回读：返回改后的节点与全量 nodes，调用方不必再 GET 一次。
-    """
     from src.domains.mgmt.pipeline_config import (
         update_custom_scene, _query_scene_by_id, invalidate_scene_cache, _query_scenes_from_db,
     )
@@ -5719,8 +4593,6 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
     if not repo_arg:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库（repo=owner/name）"})
     repo_key = _resolve_repo_key(repo_arg)
-    # QA round-7 F1（A9）：仓库级写端点必须做仓库访问鉴权——节点技能绑定可改变
-    # 后续执行的能力面，任意登录用户不得改他人仓库的场景副本。
     from src.api.deps import check_repo_write_access
     check_repo_write_access(user, repo_key, "repo.scene.update")
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
@@ -5761,9 +4633,8 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
     nodes[idx]["skill"] = skill_name
     nodes[idx]["skill_id"] = int(body.skill_id)
 
-    # 与保存同源的三条校验（角色枚举 / 引擎归属 / repo 场景不得引用 user 技能）
     _validate_scene_node_roles(nodes)
-    _validate_scene_nodes(nodes)  # Issue #5999：skill 或 soul 至少其一
+    _validate_scene_nodes(nodes)
     try:
         _validate_scene_engine_ids(nodes, repo_key, user.get("username") or "",
                                    user.get("org_id") or "")
@@ -5775,7 +4646,7 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
     update_custom_scene(scene_id=scene_id, repo_key=repo_key, nodes=nodes)
     try:
         invalidate_scene_cache()
-    except Exception as _e:  # 缓存失效失败不阻断写入结果
+    except Exception as _e:
         log.warning(f"set_scene_node_skill: invalidate_scene_cache failed: {_e}")
 
     after = _query_scene_by_id(scene_id, repo_key=repo_key) or {}
@@ -5784,8 +4655,6 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
                        if target in (str(n.get("id") or ""), str(n.get("tag") or ""))), None)
     log.info(f"scene node skill set: scene={scene_id} repo={repo_key} node={target} "
              f"{before.get('skill_id')}->{body.skill_id} by={user.get('username')}")
-    # QA F3（Gate 2）：节点级换技能是能力面写操作——补审计（谁在何时把某节点技能换成哪个 id）。
-    # 审计失败只告警不回滚（与 issue_review_decided 同口径）。
     try:
         from src.domains.mgmt.auth import audit as auth_audit
         auth_audit.log_audit("scene_node_skill_set", operator_id=user.get("id") or 0,
@@ -5804,9 +4673,8 @@ def set_scene_node_skill(scene_id: str, node_id: str, body: SceneNodeSkillBody,
 
 
 class SceneNodePluginsBody(BaseModel):
-    """节点级插件改绑：只改一个节点的插件清单，其余节点与字段原样保留。"""
-    plugins: list = []           # 插件名列表（可为空 = 解绑全部）
-    confirmed: list = []         # 个人档插件显式确认名单（repo 场景共享个人资产）
+    plugins: list = []
+    confirmed: list = []
 
 
 @router.patch("/{scene_id}/nodes/{node_id}/plugins", operation_id="scenes_node_plugins_set",
@@ -5819,7 +4687,6 @@ class SceneNodePluginsBody(BaseModel):
 @audited
 def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBody,
                            user: dict = Depends(require_no_session_token), repo: str = ""):
-    """节点级插件改绑（对标 skills 单点改绑：只动目标节点 + 写后回读 + 审计）。"""
     from src.domains.mgmt.pipeline_config import (
         update_custom_scene, _query_scene_by_id, invalidate_scene_cache,
         _query_scenes_from_db,
@@ -5861,8 +4728,6 @@ def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBo
               "plugins": list(nodes[idx].get("plugins") or []),
               "plugin_pending": list(nodes[idx].get("plugin_pending") or [])}
     nodes[idx]["plugins"] = plugins
-    # PATCH 是整体替换该节点插件清单：被移出新清单的旧 plugin_pending 已失去
-    # 绑定关系，必须一并剔除，否则写后回读/响应仍会带出残留 pending（QA 复审）。
     _new_plugin_names = set(plugins)
     _kept_pending = [str(x).strip() for x in (nodes[idx].get("plugin_pending") or [])
                      if str(x).strip() in _new_plugin_names]
@@ -5880,7 +4745,7 @@ def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBo
     update_custom_scene(scene_id=scene_id, repo_key=repo_key, nodes=nodes)
     try:
         invalidate_scene_cache()
-    except Exception as _e:  # noqa: BLE001
+    except Exception as _e:
         log.warning(f"set_scene_node_plugins: invalidate_scene_cache failed: {_e}")
 
     after = _query_scene_by_id(scene_id, repo_key=repo_key) or {}
@@ -5889,16 +4754,10 @@ def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBo
                        if target in (str(n.get("id") or ""),
                                      str(n.get("tag") or ""))), None)
     pending = list((node_after or {}).get("plugin_pending") or [])
-    # Issue #6913：声明不等于装载——保存后显式标出目标 runtime 不会装载的插件，
-    # 避免「保存成功、无 pending、无错误」的静默失效（派发时会 reconcile 进期望插件）。
-    # 解析失败保持 None 并附错误位：空列表是「全部已装载」，不能与「无法判定」同形。
     declared_not_loaded = None
     declared_not_loaded_error = ""
     try:
         from src.domains.runtime.engine.plugin_state import declared_not_loaded_plugins
-        # 角色 = 派发阶段的 tag（engine_capabilities 标签匹配的角色），节点 id 只是
-        # 场景内唯一键，标准场景 id≠tag（如 id=org_dispatch/tag=coding），用 id 会把
-        # 已绑定引擎误判为角色无候选，声明被无条件报为不会装载。
         _role = ((node_after or {}).get("tag") or (node_after or {}).get("id")
                  or target)
         declared_not_loaded = declared_not_loaded_plugins(
@@ -5918,7 +4777,7 @@ def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBo
                     "plugin_pending": pending,
                     "plugin_declared_not_loaded": declared_not_loaded,
                     "operator": user.get("username") or ""})
-    except Exception as _ae:  # noqa: BLE001 - 审计失败不回滚写操作
+    except Exception as _ae:
         log.warning(f"scene_node_plugins_set audit failed (write kept): {_ae}")
     return {
         "message": f"节点 {before.get('id') or target} 的插件已更新（{len(plugins)} 个）",
@@ -5936,17 +4795,14 @@ def set_scene_node_plugins(scene_id: str, node_id: str, body: SceneNodePluginsBo
 
 class AdvancedOptionsRequest(BaseModel):
     work_branch: str = "main"
-    custom_fields: list = []   # [{name: str, value: str, is_secret: bool?, scope?: list}]
-    linked_repos: list = []    # [{repo_key: str, branch: str}] — Issue #242
-    # Issue #7085：交办尾句模板声明。None=保留库内既有声明（旧客户端全量保存不会抹掉），
-    # ""=清除声明并回退默认模板。
+    custom_fields: list = []
+    linked_repos: list = []
     a2a_tail_template: str | None = None
     evaluation_type: str | None = None
 
 
 def _normalize_handoff_declaration(name: str, value, allowed: frozenset[str],
                                    keep: str = "") -> str:
-    """归一交办尾句声明；None 保留既有值，非法取值 400。"""
     if value is None:
         return keep
     normalized = str(value or "").strip().lower().replace("-", "_")
@@ -5958,14 +4814,6 @@ def _normalize_handoff_declaration(name: str, value, allowed: frozenset[str],
 
 
 def _validate_linked_repo_access(user: dict, linked_repos: list) -> None:
-    """校验关联仓库均在当前用户可操作集合内（Issue #3943）。
-
-    未托管仓库同样允许，但必须属于用户可操作的仓库；无权限直接 403，
-    防止选择面扩大后引入越权关联。internal / 直调（无 user id）跳过校验。
-
-    跨平台越权防护：带平台前缀的 repo_key 精确匹配，只有历史裸键（无前缀）
-    才退回跨平台候选集，避免 ``github:org/x`` 被 ``gitcode:org/x`` 的授权命中。
-    """
     uid = str((user or {}).get("id") or (user or {}).get("user_id") or "").strip()
     if not uid or uid == "0" or not linked_repos:
         return
@@ -5990,11 +4838,6 @@ def _validate_linked_repo_access(user: dict, linked_repos: list) -> None:
 def _audit_scene_linked_repos_set(action: str, scene_id: str, repo_key: str,
                                   linked_repos: "list | None", user: dict,
                                   request=None) -> None:
-    """MR !3108 架构复审 C-2：linked_repos 是跨仓协同的授权面写操作，三条成功
-    写入路径（create / update / advanced-options PUT）统一留痕，与同文件
-    scene_pin / scene_copy / scene_node_skill_set 同口径；审计失败只告警不回滚。
-    detail 只记 scene_id/repo_key/action、linked 数量与 repo_key 摘要，不落分支细节。
-    """
     try:
         from src.domains.mgmt.auth import audit as auth_audit
         _linked = list(linked_repos or [])
@@ -6010,14 +4853,6 @@ def _audit_scene_linked_repos_set(action: str, scene_id: str, repo_key: str,
 
 
 def _normalize_linked_repos(user: dict, linked_repos: list | None) -> list:
-    """规范化并校验关联仓库（Issue #3943 三条写入路径统一收口）。
-
-    create_scene / update_scene / advanced-options 均落库 linked_repos，
-    任何一条都能绕过权限校验或上限，因此统一在此：
-    - 结构归一为 ``[{repo_key, branch}]``，branch 缺省 ``main``；
-    - 上限 5 个；
-    - 按当前用户可操作仓库集合强校验（未托管仓库同样适用），无权限 403。
-    """
     out = []
     for lr in (linked_repos or []):
         if not isinstance(lr, dict):
@@ -6034,7 +4869,6 @@ def _normalize_linked_repos(user: dict, linked_repos: list | None) -> list:
 
 @router.get("/{scene_id}/advanced-options", operation_id="scenes_advanced_options_get", summary="Get scene advanced options", description="Reads scene advanced options (work branch + custom key:value).")
 def get_advanced_options(scene_id: str, user: dict = Depends(require_no_session_token), repo: str = ""):
-    """读取场景高级选项（工作分支 + 自定义 key:value）"""
     from src.kernel.repo_key import to_repo_key
     from src.kernel.session_manager import db, db_lock
     import json as _json
@@ -6067,9 +4901,6 @@ def get_advanced_options(scene_id: str, user: dict = Depends(require_no_session_
             _nf = normalize_custom_field(f)
             if not _nf.get("name"):
                 continue
-            # Issue #885: is_secret 字段不再明文返回——占位（value:"" + has_value 标记），
-            # 按需取回明文走 POST /{scene_id}/advanced-options/reveal（对齐 #474 模式）；
-            # 非 secret 字段保持明文返回（原行为）。
             _is_sec = bool(_nf.get("is_secret"))
             _fields.append({
                 "name": _nf["name"],
@@ -6088,7 +4919,6 @@ def get_advanced_options(scene_id: str, user: dict = Depends(require_no_session_
             "a2a_tail_template": opts.get("a2a_tail_template", "") or "",
             "evaluation_type": opts.get("evaluation_type", "") or "",
         }
-    # linked_repos 也可能存在独立列中（create_scene 直接写入）
     _linked_repos = []
     try:
         from src.domains.mgmt.pipeline_config import _query_scene_by_id
@@ -6100,27 +4930,15 @@ def get_advanced_options(scene_id: str, user: dict = Depends(require_no_session_
     return {"work_branch": "main", "custom_fields": [], "linked_repos": _linked_repos,
             "a2a_tail_template": "", "evaluation_type": ""}
 
-# ===== Issue #885: 场景自定义变量密钥字段按需取回明文（对齐 #474 reveal 模式）=====
-# GET advanced-options 已收敛为占位（is_secret → value:"" + has_value）；
-# 需要查看明文时走本接口：密码二次确认 + 审计日志（不落明文）+ 当次返回
-# （Cache-Control: no-store）+ 高频取回限流（复用 #474 的 reveal 日志表，429）。
 class SceneAdvancedOptionsRevealBody(BaseModel):
-    name: str = ""       # custom_field 变量名（大写）
-    password: str = ""   # 二次确认：当前 Grape 密码
+    name: str = ""
+    password: str = ""
 
 @router.post("/{scene_id}/advanced-options/reveal", operation_id="scenes_advanced_options_reveal", summary="Reveal a scene custom-field secret once", description="Returns the plaintext value of one is_secret custom field once, after the user re-enters their Grape password. The response carries Cache-Control: no-store and a successful reveal is written to the audit log (scene/repo/field only, never the secret). Repeated reveals within a short window are rate-limited (429).")
 @audited
 def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsRevealBody,
                                    user: dict = Depends(require_no_session_token),
                                    repo: str = "", request: Request = None, response: Response = None):
-    """按需取回场景自定义变量密钥明文（一次性，Issue #885）。
-
-    - 前置：repo 归属校验（check_repo_access）+ 场景存在 + 字段存在且 is_secret
-    - 二次确认：重新输入当前 Grape 密码（未设密码 → 400 + need_set_password）
-    - 审计：scene_secret_reveal，detail 仅含 scene_id/repo_key/name，不落明文值
-    - 明文仅当次返回：Cache-Control: no-store
-    - 高频告警：窗口内取回次数达到阈值 → 429（复用 #474 reveal 日志表计数）
-    """
     from src.kernel.session_manager import db, db_lock
     from src.kernel.scene_custom_env import normalize_custom_field
     from src.domains.mgmt.routes.settings import (
@@ -6139,8 +4957,6 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
     if not name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "变量名不能为空"})
 
-    # 二次确认：重新输入当前密码（与 #474 reveal 一致，密码校验前置于字段枚举之前，
-    # 防止无正确密码探测密钥字段存在性/配置状态）
     from src.domains.mgmt.auth.password import verify_password
     from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
     account = get_grape_account_by_id(user["id"]) or {}
@@ -6151,7 +4967,6 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
     if not verify_password(body.password or "", password_hash):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "当前密码错误"})
 
-    # 读取场景存储的 custom_fields（明文在库内，接口层不下发）
     try:
         with db_lock:
             c = db.cursor()
@@ -6183,7 +4998,6 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
     if not value:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "该配置项未配置值"})
 
-    # 高频取回告警：窗口内已达阈值 → 拒绝并提示（复用 #474 计数表）
     if _count_reveals_in_window(user["id"]) >= _REVEAL_MAX_PER_WINDOW:
         ip = request.client.host if request and request.client else ""
         log.warning(f"scene secret reveal high-frequency: user={user['id']} scene={scene_id} "
@@ -6191,7 +5005,6 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
         raise HTTPException(status_code=429, detail={
             "code": 429, "message": "明文取回过于频繁，请稍后再试"})
 
-    # 审计：谁/何时/取了哪个场景的哪个字段（detail 不含明文）
     ip = request.client.host if request and request.client else ""
     from src.domains.mgmt.auth import audit as auth_audit
     auth_audit.log_audit("scene_secret_reveal", user_id=user["id"], ip=ip,
@@ -6208,13 +5021,6 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
 @audited
 def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
                           user: dict = Depends(require_org_member), repo: str = ""):
-    """保存场景高级选项（工作分支 + 自定义 key:value）。
-
-    Issue #3943 复审：本端点契约与同资源 GET 均为 user_only——
-    require_org_member 只负责解析组织上下文（不做 USER_SCOPE 校验），
-    故用路由级 dependencies 保留 require_no_session_token：tk_/tko_ → 403，
-    API Key / JWT / internal 放行，不改变权限模型（Spec Out of Scope）。
-    """
     from src.kernel.repo_key import to_repo_key
     from src.kernel.session_manager import db, db_lock
     from src.domains.mgmt.pipeline_config import _query_scene_by_id
@@ -6227,16 +5033,11 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
 
-    # 校验 work_branch 非空（强制字段）
     if not body.work_branch or not body.work_branch.strip():
         raise HTTPException(status_code=400, detail={"code": 400, "message": "工作分支不能为空"})
 
-    # 校验场景存在
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
-        # 评审定案（C3）：这不是 bug 而是作用域语义——高级选项只挂在「仓库级场景副本」上，
-        # 内建 default / 市场数字 id 本来就不是仓库场景，写不进来是设计如此。
-        # 老文案「场景不存在」把人引向「是不是删了」，改成给出可执行路径。
         _avail = []
         try:
             from src.domains.mgmt.pipeline_config import get_scenes
@@ -6251,7 +5052,6 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
             "scene_ids": _avail,
         })
 
-    # 校验 custom_fields name 非空/大写/保留冲突且不重复
     from src.kernel.scene_custom_env import custom_env_error, normalize_custom_field, bind_repo_error
     seen_names = set()
     for f in (body.custom_fields or []):
@@ -6265,7 +5065,6 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         if _n in seen_names:
             raise HTTPException(status_code=400, detail={"code": 400, "message": f"配置项 name '{_n}' 重复"})
         seen_names.add(_n)
-        # scope 校验：数组内每项必须为合法枚举；全部非法 → 400（部分非法在 normalize 时剔除）
         _raw_scope = f.get("scope") if isinstance(f, dict) else None
         if _raw_scope:
             from src.kernel.scene_custom_env import _SCOPE_SET
@@ -6276,16 +5075,14 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
                     status_code=400,
                     detail={"code": 400, "message": f"配置项 '{_n}' 的 scope 非法，可选值: all/vod/issue/coding/qa/sre"})
 
-    # Issue #3943：格式归一 + 5 个上限 + 用户可操作集合强校验（create/update/本路径统一收口）
     _linked_repos = _normalize_linked_repos(user, getattr(body, 'linked_repos', None) or [])
 
     _custom_fields = [normalize_custom_field(f) for f in (body.custom_fields or []) if isinstance(f, dict)]
     _custom_fields = [f for f in _custom_fields if f.get("name")]
-    # 读库内现有 advanced_options（preset 声明 + 既有值），预置参数保护
     from src.kernel.scene_custom_env import normalize_scope as _normalize_scope
     _old_ao = {}
-    _old_cf_map = {}      # name -> 完整旧项
-    _preset_decl_map = {} # name -> preset 声明（preset_custom_fields 来源）
+    _old_cf_map = {}
+    _preset_decl_map = {}
     try:
         with db_lock:
             _c2 = db.cursor()
@@ -6300,7 +5097,6 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
             _nf = normalize_custom_field(_f)
             if _nf.get("name"):
                 _old_cf_map[_nf["name"]] = _nf
-        # preset 声明：优先库内 preset_custom_fields，其次 custom_fields 里的 preset:true 项
         for _pf in (_old_ao.get("preset_custom_fields", []) or []):
             _pf = normalize_custom_field(_pf) if isinstance(_pf, dict) else {}
             if _pf.get("name"):
@@ -6314,7 +5110,6 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
     except Exception:
         pass
 
-    # 前端掩码回显（value=********）→ keep_value 标记：value 视为未修改，保留旧值（不受 is_secret 限制）
     if _custom_fields:
         try:
             with db_lock:
@@ -6335,8 +5130,6 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         except Exception:
             pass
 
-    # ── preset 保护：合并声明、锁定字段、禁止丢失 ──
-    # 1) 库内 preset 声明全部保留（前端未提交也不能删）
     for _pname, _pdecl in _preset_decl_map.items():
         if _pname not in {f.get("name") for f in _custom_fields}:
             _existing = _old_cf_map.get(_pname)
@@ -6351,7 +5144,6 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
                 "bind_repo": _pdecl.get("bind_repo", ""),
                 "declaration": _pdecl.get("declaration", ""),
             })
-    # 2) preset 项字段锁定：name/scope/is_secret/preset 以声明为准，仅 value 取前端提交（或旧值）
     for _f in _custom_fields:
         _pdecl = _preset_decl_map.get(_f.get("name"))
         if not _pdecl:
@@ -6367,7 +5159,6 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         _f["declaration"] = _pdecl.get("declaration", "")
         if not _f.get("value") or _f.get("value") in ("********", "#####"):
             _f["value"] = _old_v or _pdecl.get("default_value", "")
-    # 3) 非 preset 项显式标注 preset=false
     for _f in _custom_fields:
         if _f.get("name") not in _preset_decl_map:
             _f["preset"] = False
@@ -6399,31 +5190,26 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
                 (opts_json, now, scene_id, repo_key))
             if c.rowcount == 0:
                 raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{scene_id}' 不存在或未激活"})
-            # Issue #242: 同步写入独立 linked_repos 列（便于查询时直接读取）
             try:
                 c.execute(
                     "UPDATE devops_pipeline_scene SET linked_repos=? WHERE scene_id=? AND repo_key=? AND is_active=1",
                     (_json.dumps(_linked_repos, ensure_ascii=False), scene_id, repo_key))
             except Exception:
-                pass  # 列不存在时忽略（兼容旧库）
+                pass
             db.commit()
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail={"code": 500, "message": INTERNAL_ERROR_MESSAGE}) from e
 
-    # 交办尾句模板经 advanced_options 下发，读侧 get_pipeline_config 有进程缓存；
-    # 不失效会让模板切换滞后一个 TTL。
     from src.domains.mgmt.pipeline_config import invalidate_scene_cache
     invalidate_scene_cache(scene_id, repo_key)
     log.info(f"Advanced options saved: scene={scene_id} repo={repo_key} work_branch={body.work_branch} linked_repos={len(_linked_repos)}")
-    # 写路径立即失效场景缓存（含该仓库的 PR 订阅批量键），避免派发在 TTL 窗口内按旧 work_branch 匹配。
     try:
         from src.domains.mgmt.pipeline_config import invalidate_scene_cache
         invalidate_scene_cache(scene_id, repo_key)
     except Exception as _e:
         log.warning(f"save_advanced_options: invalidate_scene_cache failed: {_e}")
-    # MR !3108 架构复审 C-2：linked_repos 写入留痕（成功路径，PUT 全量覆盖语义）
     _audit_scene_linked_repos_set("advanced_options", scene_id, repo_key, _linked_repos, user)
     return {"message": "高级选项已保存"}
 
@@ -6431,10 +5217,6 @@ class SceneDeployUrlBody(BaseModel):
     deploy_url: str = ""
 
 def _scene_deploy_url_guard(scene_id: str, repo: str, user: dict, write_capability: str = "") -> str:
-    """场景级 deploy-url 端点公共前置：repo 解析 + 归属校验，返回 repo_key。
-
-    ``write_capability`` 非空 = PUT 落库端点在读可见之外还要写权威（Issue #6981）。
-    """
     repo_key = ""
     if repo:
         repo_key = _resolve_repo_key(repo)
@@ -6448,7 +5230,6 @@ def _scene_deploy_url_guard(scene_id: str, repo: str, user: dict, write_capabili
 
 @router.get("/{scene_id}/deploy-url", operation_id="scenes_deploy_url_get", summary="Get scene deployment URL", description="Returns the scene-level access URL registered on the scene detail page.")
 def get_scene_deploy_url(scene_id: str, user: dict = Depends(require_no_session_token), repo: str = ""):
-    """获取场景级访问地址（每场景独立一条；不影响需求中心仓库级 deploy_url）"""
     from src.kernel.session_manager import db, db_lock
     repo_key = _scene_deploy_url_guard(scene_id, repo, user)
     try:
@@ -6467,9 +5248,7 @@ def get_scene_deploy_url(scene_id: str, user: dict = Depends(require_no_session_
 @audited
 def set_scene_deploy_url(scene_id: str, body: SceneDeployUrlBody,
                          user: dict = Depends(require_no_session_token), repo: str = ""):
-    """登记/编辑场景级访问地址（校验与需求中心一致：http(s) 前缀 + ≤512；空串清除）"""
     from src.kernel.session_manager import db, db_lock
-    # 复用 #446 的 XSS 防护校验（与 src/domains/mgmt/routes/repos.py set_deploy_url 同一规则）
     from src.domains.mgmt.routes.repos import _validate_deploy_url
     deploy_url = _validate_deploy_url(body.deploy_url)
     repo_key = _scene_deploy_url_guard(scene_id, repo, user, "repo.scene.update")
@@ -6485,8 +5264,6 @@ def set_scene_deploy_url(scene_id: str, body: SceneDeployUrlBody,
     log.info(f"Scene deploy url saved: scene={scene_id} repo={repo_key}")
     return {"message": "场景访问地址已更新", "deploy_url": deploy_url}
 
-# ── Issue #501：单场景引擎在线状态（按需探测，从 with-pipeline 抽出） ──────────
-# 由 weekly-10 迁入（原实现 src/api/routes/scenes.py）。
 
 
 add_subgroup_routes(router)

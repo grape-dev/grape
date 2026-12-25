@@ -1,12 +1,7 @@
-"""静态守卫：控制面源码不得再出现死链 ``upgrade_worker``。
-
-Worker 自升级由 Worker 侧 agent.py 心跳自动完成，控制面不保留升级 API。
-并入 api/test_admin_worker_upgrade_removed 的路由层缺席断言（未注册 + POST/GET 404/405）。"""
 from __future__ import annotations
 
 from pathlib import Path
 
-# 合并导入（来自并入的同族测试文件）
 from fastapi.testclient import TestClient
 
 from src.api.main import app
@@ -35,9 +30,6 @@ def test_no_dead_upgrade_worker_reference_in_src():
         "Worker 升级只由 agent.py 心跳自动完成")
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/api/test_admin_worker_upgrade_removed.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 def _upgrade_paths() -> list[str]:
     return [

@@ -1,16 +1,3 @@
-"""Issue #7653：`_ensure_issue_worktree_impl` 锁内慢操作外移的回归断言。
-
-验证四件事，缺一条都可能让慢操作悄悄回流锁内、让「放锁」名存实亡，或让锁外
-stale 结果在锁内被继续消费：
-
-1. 门禁脚本能抓到「持锁期间执行慢操作」的合成违规（非空转），并跳过
-   `with _repo_lock_released(base):` 块体；
-2. `_repo_lock_released` 在慢操作期间真正释放仓库锁、退出后重新获取；
-3. `_ensure_issue_worktree_impl` 的 `_repo_lock` 块内不含慢操作，且慢操作均位于
-   `_repo_lock_released` 块体并从锁外结果复核；
-4. 并发 cleanup 在锁外慢操作期间删除工位时，ensure 复核出 stale 并重试，不会用
-   stale 结果继续写；复核耗尽后放弃而不是交付失效工位。
-"""
 from __future__ import annotations
 
 import ast

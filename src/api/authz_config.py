@@ -1,10 +1,3 @@
-"""BFF · 权限配置面路由（浏览器 → mgmt 内 authz）。
-
-边界：
-- 浏览器不直连 auth；本层用登录态调用进程内 authz；
-- 只做「读配置 / 写配置 / 解释」，判定由 PEP 的 check 负责；
-- 失败统一：auth 不可用 503、无权限 403、参数错 400。
-"""
 
 from __future__ import annotations
 
@@ -20,7 +13,7 @@ from src.api.authz_pep import AuthzUnavailable
 from src.api.authz_pep_guard import guard_scope
 from src.api.deps import get_current_user_or_api_key, require_jwt_only
 
-# <undecided: 需要绑定规模实测>；未配置时不设上限。
+
 def _env_positive_int(name: str) -> int | None:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -34,7 +27,7 @@ def _env_positive_int(name: str) -> int | None:
 
 BINDING_SIMULATION_LIMIT = _env_positive_int("GRAPE_AUTHZ_BINDING_SIMULATION_LIMIT")
 BINDING_LIST_LIMIT = _env_positive_int("GRAPE_AUTHZ_BINDING_LIST_LIMIT")
-# <undecided: 需要角色能力批量查询规模实测>；未配置时不设上限。
+
 ROLE_CAPABILITIES_BATCH_LIMIT = _env_positive_int(
     "GRAPE_AUTHZ_ROLE_CAPABILITIES_BATCH_LIMIT"
 )
@@ -126,7 +119,7 @@ def repos(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
         from src.domains.mgmt.user.org_db import is_org_personal
 
         if is_org_personal(org_id):
-            # 个人空间：展示该用户全部可见托管仓（含已关联团队），scope 取统一解析。
+            
             from src.domains.mgmt.user import db as user_db
 
             rows = user_db.get_managed_repos(user["id"], org_id=org_id, personal_org=True)
@@ -177,15 +170,10 @@ def subject_upsert(req: SubjectUpsert, user: dict = Depends(get_current_user_or_
 @router.put("/api-keys/{token_id}/grants", operation_id="authz_api_key_grants",
             summary="Update API key capability grants")
 def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_current_user_or_api_key)):
-    """原子保存某个 API Key 在一个作用域上的能力项；空集 = 撤销。
-
-    每个 scope 使用独立内部 bundle（key-<token>-<scope hash>），否则同一 Key
-    在多仓库/多组织上的不同能力会互相覆盖。
-    """
     def run():
-        # API Key 权限是用户自助配置：只允许本人 JWT，且只能操作自己的 Key。
-        # 不能用 org.member.grant，否则没有组织权限的用户无法管理自己的 Key；
-        # 也不能用 API Key 自身调用，否则 Key 可以给自己扩权。
+        
+        
+        
         if str(user.get("auth_type") or "") != "jwt":
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "API_KEY_MANAGEMENT_REQUIRES_JWT",
@@ -204,7 +192,7 @@ def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_curren
             })
         ref = f"key:{token_id}"
         caps = [str(c) for c in (req.capabilities or []) if str(c)]
-        # 委托上限：Key 的能力不得超过所有者本人在同 scope 的能力。
+        
         for cap in caps:
             eff = authz_local.get_effective(subject=f"grape:{uid}", capability=cap, scope=req.scope)
             if not eff.get("allow"):
@@ -274,7 +262,7 @@ def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
         if custom_codes:
             try:
                 details = authz_local.role_capabilities_batch(custom_codes, org_id) or {}
-            except Exception as exc:  # noqa: BLE001 - 单角色能力明细不可用降级为 unknown
+            except Exception as exc:  
                 logger.warning(
                     "authz roles capability details unavailable org=%s codes=%d: %s",
                     org_id, len(custom_codes), exc,
@@ -343,7 +331,6 @@ def role_capabilities(role_id: str, org_id: str = "",
             summary="Batch get role capabilities")
 def role_capabilities_batch(codes: str = "", org_id: str = "",
                             user: dict = Depends(get_current_user_or_api_key)):
-    """一次返回多个角色的能力详情，避免前端逐角色请求扇出。"""
     def run():
         guard_scope(user, "org.member.read", _org(org_id), fail_closed=True)
         wanted = list(dict.fromkeys(c.strip() for c in codes.split(",") if c.strip()))
@@ -373,7 +360,6 @@ def role_capabilities_batch(codes: str = "", org_id: str = "",
 @router.get("/key-bindings", operation_id="authz_key_bindings",
             summary="List API key bindings")
 def key_bindings(user: dict = Depends(get_current_user_or_api_key)):
-    """一次返回当前用户 API Key 的全部绑定，供前端在内存分组，替代逐 Key 请求。"""
     def run():
         from src.api.db_setup import db, db_lock
 
@@ -424,7 +410,6 @@ class SimulateBody(BaseModel):
 @router.post("/simulate", operation_id="authz_simulate",
              summary="Simulate permission change impact")
 def simulate(req: SimulateBody, user: dict = Depends(get_current_user_or_api_key)):
-    """权限变更影响模拟（只读，不写绑定）。"""
     def run():
         guard_scope(user, "org.member.read", req.scope, fail_closed=True)
         from scripts.authz_simulate import simulate as _sim
@@ -449,7 +434,6 @@ class SimulateKeyBody(BaseModel):
 @router.post("/simulate-role", operation_id="authz_simulate_role",
              summary="Simulate role capability change impact")
 def simulate_role(req: SimulateRoleBody, user: dict = Depends(get_current_user_or_api_key)):
-    """角色能力变更影响：遍历该角色 active 绑定，返回受影响主体与能力增减。"""
     def run():
         guard_scope(user, "org.role.grant", _org(req.org_id), fail_closed=True)
         from src.domains.authz import service
@@ -500,7 +484,6 @@ def simulate_key(req: SimulateKeyBody, user: dict = Depends(get_current_user_or_
 @router.get("/my-roles", operation_id="authz_my_roles",
             summary="Get current user roles")
 def my_roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
-    """当前用户在某组织的主角色 + 自定义角色（侧栏展示用，只读）。"""
     def run():
         if not org_id:
             return {"primary": "", "roles": []}
@@ -521,7 +504,6 @@ def my_roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)
 @router.get("/my-bindings", operation_id="authz_my_bindings",
             summary="Get current user bindings")
 def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
-    """当前用户自己的有效绑定；登录即可读，不要求组织管理能力。"""
     def run():
         subject_ref = f"grape:{user.get('id') or ''}"
         raw = authz_local.list_bindings(subject_ref=subject_ref)
@@ -551,7 +533,7 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
                 try:
                     from src.domains.mgmt.user.org_db import get_org
                     b["scope_org"] = str((get_org(org_id) or {}).get("name") or "")
-                except Exception:  # noqa: BLE001
+                except Exception:  
                     b["scope_org"] = ""
                 if "/repo:" in scope:
                     b["scope_repo"] = scope.split("/repo:", 1)[1]
@@ -559,7 +541,7 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
             if cap_key not in cap_cache:
                 try:
                     cap_cache[cap_key] = (authz_local.role_capabilities(key[1], org_id) or {}).get("items") or []
-                except Exception:  # noqa: BLE001
+                except Exception:  
                     cap_cache[cap_key] = []
             b["capabilities"] = [
                 {"code": c.get("code"), "name_zh": c.get("name_zh") or c.get("code"),
@@ -573,7 +555,6 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
 
 
 def _self_subject_read(user: dict, subject_ref: str) -> bool:
-    """无作用域列绑定只允许本人 JWT 读本人主体（含本人 API Key）的自助路径。"""
     if str(user.get("auth_type") or "") != "jwt" or not subject_ref:
         return False
     uid = str(user.get("id") or "")
@@ -627,8 +608,8 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
                                       scope=req.scope, org_id=req.org_id,
                                       operator_id=_operator_id(user),
                                       operator_type="user", operator_source="jwt")
-        # 角色域必须与作用域一致：组织级作用域不能授仓库角色，反之亦然。
-        # 个人空间是组织作用域携带仓库读基线，允许其保留 repo 角色（仍不经 API 授 owner）。
+        
+        
         org_scope_id = req.org_id
         if not org_scope_id and str(req.scope).startswith("org:"):
             org_scope_id = str(req.scope)[4:].split("/repo:", 1)[0]
@@ -637,7 +618,7 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
             try:
                 from src.domains.mgmt.user.org_db import is_org_personal
                 personal_org = bool(org_scope_id and is_org_personal(org_scope_id))
-            except Exception:  # noqa: BLE001
+            except Exception:  
                 personal_org = False
         if "/repo:" not in req.scope and str(req.bundle).startswith("repo-") and not personal_org:
             raise HTTPException(status_code=400, detail={

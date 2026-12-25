@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5126 补充用例：坏 descriptor 的平台侧可见性。
-
-QA Required 验收 (b)：单份 descriptor 校验失败被隔离后，除了 log.error，
-平台侧要能查到「引擎名 → invalid 原因」：
-  - /api/engines/meta 返回体新增 invalid 段（mgmt 进程内同树 descriptor 自守）；
-  - _load 完成后有 WARN 汇总（坏引擎不止一行易淹没的 error）。
-范围声明：worker 侧把 invalid 随 register/心跳上报（跨进程可见）不在
-本 PR——避免一次性改动面过大，缺口记录于 docs/issue-5126/plan.md。
-"""
 import json
 
 from fastapi.testclient import TestClient
@@ -17,7 +7,6 @@ from src.domains.runtime.engine.descriptor import EngineDescriptorRegistry
 
 
 def _descriptor(impl: str) -> dict:
-    """以真实 codearts-acp descriptor 为基底（schema 必备字段齐全），仅改名与 impl。"""
     import copy
     import os
     base = json.load(open(os.path.join(
@@ -33,7 +22,6 @@ def _descriptor(impl: str) -> dict:
 
 
 def _client(monkeypatch) -> TestClient:
-    """只读路由测试：绕开会话鉴权（与仓内既有只读路由测试同法）。"""
     from src.api.deps import require_org_member
     monkeypatch.setattr("src.domains.mgmt.routes.engines.require_org_member",
                         lambda: require_org_member)
@@ -43,7 +31,6 @@ def _client(monkeypatch) -> TestClient:
 
 
 def test_invalid_section_in_engines_meta(monkeypatch, tmp_path):
-    """注入一份未注册 impl 的 descriptor → engines_meta().invalid 可查该引擎与原因。"""
     d = _descriptor("not_registered_acp")
     (tmp_path / "fake-acp.json").write_text(json.dumps(d, ensure_ascii=False),
                                             encoding="utf-8")
@@ -70,7 +57,6 @@ def test_invalid_section_in_engines_meta(monkeypatch, tmp_path):
 
 
 def test_clean_registry_invalid_section_empty(monkeypatch, tmp_path):
-    """干净目录 → invalid 段存在且为空（契约稳定，前端可无分支消费）。"""
     reg = EngineDescriptorRegistry(str(tmp_path))
 
     def fake_get_registry():
@@ -84,7 +70,6 @@ def test_clean_registry_invalid_section_empty(monkeypatch, tmp_path):
 
 
 def test_load_warn_summary_for_invalid(caplog, tmp_path):
-    """_load 完成后对 invalid 出一条 WARN 汇总（坏引擎不止一行 error 可见）。"""
     import logging
     (tmp_path / "fake-acp.json").write_text(
         json.dumps(_descriptor("not_registered_acp"), ensure_ascii=False),

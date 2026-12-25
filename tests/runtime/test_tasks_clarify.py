@@ -1,4 +1,3 @@
-"""Task Center 澄清消息测试：拉取 agent 澄清 + 开发者回复（发 GitCode Issue 评论 + 写会话）。"""
 
 import os
 
@@ -18,7 +17,6 @@ from src.domains.mgmt.user import db as user_db
 
 from src.domains.mgmt.auth import grape_account_db
 
-# JWT access token helper（替代旧的 create_session_token）
 def _jwt_access_token(user_id, username="test"):
     from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
@@ -53,7 +51,6 @@ def setup_module():
         c = db.cursor()
         c.execute("UPDATE user_accounts SET gitcode_api_token='tc_clarify_token' WHERE id=?", (_uid,))
         db.commit()
-    # 建一个 tasks 表行（手工 issue 10）
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key='gitcode:tc_clarify/demo' AND issue_number=10")
@@ -63,7 +60,6 @@ def setup_module():
             (_uid, "tc_clarify_user"))
         db.commit()
         _task_id = c.lastrowid
-    # 建一个 agent_tasks 行 + task_messages 澄清消息
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE id='t_clarify_test'")
@@ -80,22 +76,17 @@ def setup_module():
         db.commit()
 
 def test_get_clarifications():
-    """拉取 agent 澄清消息：只返回 text/reasoning/error/tool_use，不含 step_start 噪音。"""
     r = client.get(f"/api/issues/{_task_id}/clarifications", headers=_headers)
     assert r.status_code == 200, r.text
     d = r.json()
     msgs = d["messages"]
     assert len(msgs) >= 1
-    # text 类型澄清消息存在
     text_msgs = [m for m in msgs if m["type"] == "text"]
     assert any("请确认部署方式" in m["content"] for m in text_msgs), "应含 agent 澄清消息"
-    # step_start 被过滤
     assert not any(m["type"] == "step_start" for m in msgs), "不应含 step_start 噪音"
     assert d["issue_url"], "应返回 issue_url"
 
 def test_reply_clarification():
-    """开发者回复澄清：mock GitCode POST 评论 + 验证会话消息写入。"""
-    # S108：#343 写操作走仓库 bot token（rc 单表权威）——fixture 种凭据
     with db_lock:
         c = db.cursor()
         c.execute("INSERT OR REPLACE INTO grape_t_repo_credentials (id, repo_key, cred_type, value) VALUES ('tc-clarify-uuid', 'gitcode:tc_clarify/demo', 'bot', 'fake-token')  -- D99")
@@ -114,12 +105,10 @@ def test_reply_clarification():
     assert r.json()["ok"] is True
 
 def test_clarify_empty_message():
-    """空消息 → 400。"""
     r = client.post(f"/api/issues/{_task_id}/clarify", headers=_headers, json={"message": ""})
     assert r.status_code == 400
 
 def test_clarify_task_not_found():
-    """不存在的 task → 404。"""
     r = client.get("/api/issues/999999/clarifications", headers=_headers)
     assert r.status_code == 404
 

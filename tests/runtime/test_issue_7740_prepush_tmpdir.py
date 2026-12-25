@@ -1,14 +1,3 @@
-"""Issue #7740：Windows 工作区 pre-push 临时目录解析、初始化与失败阻断。
-
-覆盖真实安装出的钩子脚本（不是只测函数）：
-- 平台注入临时目录缺失/不可用时按序回退到 TMPDIR → TEMP/TMP → 工作树，目录自动
-  初始化，stdin 完整传给守卫并执行租约/漂移校验；
-- Windows 反斜杠/盘符形态路径归一化后可写入；
-- 守卫返回非零（校验拦截）时钩子原样阻断，不再静默 fail-open；
-- 所有候选目录不可写时输出结构化错误并 exit 1；
-- mktemp 不可用时 set -C 唯一文件兜底可用，名称碰撞时递增序号而不误判目录不可写；
-- 旧模板版本（2028-13）被识别并重装为当前版本。
-"""
 import os
 import shutil
 import subprocess
@@ -103,7 +92,6 @@ def test_platform_task_tmpdir_is_initialized_and_used(tmp_path, monkeypatch):
 
 
 def test_windows_fallback_to_temp_with_backslash_path(tmp_path, monkeypatch):
-    """TMPDIR 不可写时回退到 Windows TEMP（反斜杠路径形态），stdin 完整传给守卫。"""
     repo, hook, marker = _install(tmp_path, monkeypatch)
     temp_dir = tmp_path / "win-user" / "AppData" / "Local" / "Temp"
     temp_dir_win = str(tmp_path / "win-user") + "\\AppData\\Local\\Temp"
@@ -124,7 +112,6 @@ def test_windows_fallback_to_temp_with_backslash_path(tmp_path, monkeypatch):
 
 
 def test_guard_block_exit_code_propagates(tmp_path, monkeypatch):
-    """守卫执行租约/漂移校验返回 1 时，钩子必须原样阻断 push。"""
     repo, hook, marker = _install(tmp_path, monkeypatch, rc=1)
     temp_dir = tmp_path / "temp"
     r = _run(hook, repo, _env(TMPDIR=str(temp_dir)))

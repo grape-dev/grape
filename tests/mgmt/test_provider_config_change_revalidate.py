@@ -1,18 +1,3 @@
-"""[旧 valid 失效] DevBox Provider 改 api_key/endpoint 后必须重新校验。
-
-缺口：Provider 已是 ``valid`` 时改接入配置，状态机仍停在 valid，任务派发/claim
-继续放行 —— 旧 Key 的校验结论被用来背书新 Key。
-
-本文件看护三条写入口（settings PUT / admin PUT+POST / runtime worker 重报的
-mgmt public update_sandbox_provider）：
-1. DevBox 改 api_key → ``pending`` + validate_cred ``queued``，旧 valid/error/
-   validated_at 全部失效；
-2. DevBox 改 endpoint 同样；
-3. Cube（非 DevBox）改 key → 校验状态与 job 完全不变（行为不变）；
-4. 无 Worker → 保持 pending + job queued（不直连平台、不伪造 valid）；
-5. runtime worker 重报路径同样重置；
-6. admin 新建 DevBox Provider 从 pending 起步。
-"""
 from __future__ import annotations
 
 import base64
@@ -22,7 +7,6 @@ import os
 import uuid
 from datetime import datetime, timezone
 
-# 测试用合成密钥（32 bytes，非真实 secret；同 tests/mgmt/test_install_pool.py 口径）
 os.environ.setdefault("GRAPE_DB_ENCRYPTION_KEY",
                       base64.urlsafe_b64encode(bytes(range(32))).decode())
 
@@ -42,8 +26,6 @@ def _mk_provider(*, platform: str = "devbox", validation_status: str = "valid",
     with db_lock:
         c = db.cursor()
         c.execute(
-            # 被测对象是 admin 管理的 global Provider：凭据 scope 必须是 global，
-            # 否则归属闸会按 user Provider 拒绝 admin 写入口（那是另一条安全边界）。
             "INSERT INTO runtime_credentials "
             "(token_hash, name, cred_type, platform, status, owner_name, credential_uid, scope) "
             "VALUES (?,?,?,?,?,?,?,?)",
@@ -110,7 +92,6 @@ def _worker_count(pid: str) -> int:
 
 
 def _user() -> dict:
-    # is_admin 让 settings 的 owner 判定直接放行（本用例只关注校验状态机）。
     return {"id": 9971, "username": "pcr-owner", "is_admin": 1}
 
 
@@ -138,7 +119,6 @@ def cube_provider():
 
 @pytest.fixture()
 def devbox_enabled():
-    """清空显式下架环境变量并重载平台注册表（同 test_devbox_no_manual_key_guard）。"""
     from src.domains.runtime.agents.sandbox import backends as _b
     orig = os.environ.get("GRAPESANDBOX_DISABLED_PLATFORMS")
     os.environ["GRAPESANDBOX_DISABLED_PLATFORMS"] = ""
@@ -166,7 +146,6 @@ def _assert_pending_queued(pid: str, *, payload_cred: int):
     return jobs[0]
 
 
-# ── 1. settings：改 key ───────────────────────────────────────────────────
 
 def test_settings_devbox_key_change_invalidates_old_valid(devbox_provider):
     from src.domains.mgmt.routes.settings import update_sandbox_provider
@@ -182,7 +161,6 @@ def test_settings_devbox_key_change_invalidates_old_valid(devbox_provider):
     assert st["validation_display"] == "pending"
 
 
-# ── 2. settings：改 endpoint ─────────────────────────────────────────────
 
 def test_settings_devbox_endpoint_change_invalidates_old_valid(devbox_provider):
     from src.domains.mgmt.routes.settings import update_sandbox_provider
@@ -194,7 +172,6 @@ def test_settings_devbox_endpoint_change_invalidates_old_valid(devbox_provider):
     _assert_pending_queued(pid, payload_cred=cid)
 
 
-# ── 3. Cube：改 key 行为不变 ─────────────────────────────────────────────
 
 def test_cube_key_change_keeps_validation_state(cube_provider):
     from src.domains.mgmt.routes.settings import update_sandbox_provider
@@ -208,7 +185,6 @@ def test_cube_key_change_keeps_validation_state(cube_provider):
     assert _validate_jobs(pid) == [], "Cube change must not enqueue validate_cred"
 
 
-# ── 4. 无 Worker：pending + queued，不伪造 valid ──────────────────────────
 
 def test_devbox_change_without_worker_stays_pending_queued(devbox_provider):
     from src.domains.mgmt.routes.settings import update_sandbox_provider
@@ -221,7 +197,6 @@ def test_devbox_change_without_worker_stays_pending_queued(devbox_provider):
     assert not job[4], "no Worker may claim the job (stays queued)"
 
 
-# ── 5. admin PUT：同样重置并入队 ─────────────────────────────────────────
 
 def test_admin_update_devbox_key_change_invalidates_old_valid(devbox_provider, monkeypatch):
     from src.domains.mgmt.admin import sandbox_providers as sp
@@ -229,9 +204,6 @@ def test_admin_update_devbox_key_change_invalidates_old_valid(devbox_provider, m
         ProviderUpdateBody,
         admin_update_provider,
     )
-    # 本用例验证的是「admin 改 key 会把旧 valid 重置为 pending 并入队」的状态机；
-    # admin 可见性闸门（_provider_visible_in_admin）的 fail-closed 判定由 vis 子任务
-    # 单独修正，这里按单测边界隔离它，不对 404 语义做任何断言。
     monkeypatch.setattr(
         "src.domains.mgmt.admin.global_workers_support._require_global_provider",
         lambda *_a, **_k: None)
@@ -240,7 +212,6 @@ def test_admin_update_devbox_key_change_invalidates_old_valid(devbox_provider, m
     _assert_pending_queued(pid, payload_cred=cid)
 
 
-# ── 6. admin POST：新建 DevBox Provider 从 pending 起步 ──────────────────
 
 def test_admin_create_devbox_provider_starts_pending(devbox_enabled):
     from src.domains.mgmt.admin.sandbox_providers import (
@@ -259,10 +230,8 @@ def test_admin_create_devbox_provider_starts_pending(devbox_enabled):
         _cleanup(pid, 0)
 
 
-# ── 7. runtime worker 重报路径（mgmt public 原语）───────────────────────
 
 def test_worker_reported_connection_change_requeues_validation(devbox_provider, monkeypatch):
-    """worker 重报新 endpoint/key 走同一 public 原语，也必须让旧 valid 失效。"""
     from src.domains.mgmt import public as mg
     from src.kernel import db_registry
     from src.kernel.crypto import encrypt
@@ -270,7 +239,6 @@ def test_worker_reported_connection_change_requeues_validation(devbox_provider, 
     pid, cid = devbox_provider
 
     class _Cur:
-        # mgmt public 的 SQL 是 %s（MySQL 口径）；sqlite 测试库转成 ?。
         def __init__(self, cur):
             self._cur = cur
 
@@ -294,7 +262,6 @@ def test_worker_reported_connection_change_requeues_validation(devbox_provider, 
 
 
 def test_worker_report_same_config_does_not_reset(devbox_provider, monkeypatch):
-    """幂等回归：worker 只补报模板（endpoint/key 未变）不得把 valid 打回 pending。"""
     from src.domains.mgmt import public as mg
     from src.kernel import db_registry
 

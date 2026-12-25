@@ -1,22 +1,3 @@
-"""Issue #4588：user_feedback 三列（client_channel/plugin_version/client_os）走注册式迁移。
-
-背景（同 #3731 / #3773 的部署缺口）
-----------------------------------
-`user_feedback` 的增量列此前统一登记在 `src/domains/mgmt/migrations_ddl.py`
-::ALTERS_USER_FEEDBACK_COLUMNS，而该常量只被**冻结老轨** `db_setup._migrate_tables()`
-消费：存量库的版本表早已被 legacy-stamp（202610300001）盖帽 → 老轨整段不执行 → 新列
-永远不建；而读写侧已经把新列写进 INSERT/SELECT → 线上 1054 Unknown column。
-
-本单三列必须只登记注册式迁移 202611270007（kind=safe + post_check），本文件把
-「已盖章存量库也能补列」「二次启动幂等」「补列失败不盖章」三件事钉住。
-
-覆盖（全部走生产同款执行器 `_run_migrations_with_conn`，sqlite 内存库即可）：
-1. 已注册、kind=safe、domains=("mgmt",)、带 post_check、且不在冻结老轨常量里；
-2. 已盖章存量库跑一遍 → 三列建成、盖一行章、存量行为空串；
-3. 再跑一遍 → 幂等，不重复盖章；
-4. 补列未生效（静默跳过）→ post_check 拦住，不盖章；
-5. 表不在本库（非 owner 域）→ 跳过且不盖章。
-"""
 import sqlite3
 
 import pytest
@@ -31,7 +12,6 @@ COLUMNS = ("client_channel", "plugin_version", "client_os")
 
 @pytest.fixture
 def stamped_db(monkeypatch):
-    """存量库模拟：版本表只有 legacy 盖帽，user_feedback 缺三列。"""
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE user_feedback ("
@@ -70,7 +50,6 @@ def _stamped(conn):
 
 
 def test_registered_safe_and_not_on_frozen_track():
-    """① 注册式迁移在位，且不在冻结老轨常量（_migrate_tables 消费点）里。"""
     mig = _mig()
     assert mig.name == MIG_NAME
     assert mig.kind == "safe"
@@ -90,7 +69,6 @@ def test_registered_safe_and_not_on_frozen_track():
 
 
 def test_stamped_db_gets_columns_and_is_stamped(stamped_db):
-    """② 已盖章存量库：老轨不执行也能补列，并盖一行章。"""
     assert not (set(COLUMNS) & _columns(stamped_db))
     ds._run_migrations_with_conn(stamped_db, registry=[_mig()])
     cols = _columns(stamped_db)
@@ -103,7 +81,6 @@ def test_stamped_db_gets_columns_and_is_stamped(stamped_db):
 
 
 def test_second_run_is_idempotent(stamped_db):
-    """③ 再跑一遍：0 pending，不重复盖章、不报错。"""
     ds._run_migrations_with_conn(stamped_db, registry=[_mig()])
     ds._run_migrations_with_conn(stamped_db, registry=[_mig()])
     assert _stamped(stamped_db) == 1
@@ -111,7 +88,6 @@ def test_second_run_is_idempotent(stamped_db):
 
 
 def test_no_stamp_when_column_still_missing(stamped_db, monkeypatch):
-    """④ 补列没生效（静默跳过）→ post_check 拦住，不盖章（下次启动重试）。"""
     monkeypatch.setattr(ds, "_ensure_column", lambda *a, **kw: None)
     ds._run_migrations_with_conn(stamped_db, registry=[_mig()])
     assert not (set(COLUMNS) & _columns(stamped_db))
@@ -119,7 +95,6 @@ def test_no_stamp_when_column_still_missing(stamped_db, monkeypatch):
 
 
 def test_non_owner_skips_without_stamping(monkeypatch):
-    """⑤ 表不在本库（非 owner 域）→ 跳过不盖章，由 mgmt 库收敛。"""
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE grape_t_schema_migrations ("
@@ -139,7 +114,6 @@ def test_non_owner_skips_without_stamping(monkeypatch):
     conn.close()
 
 
-# ===== 复审整改 2/2：三列查询索引（202611270008）=====
 MIG2_VERSION = "202611270008"
 MIG2_NAME = "issue4588-user-feedback-client-context-indexes"
 INDEXES = ("idx_user_feedback_client_channel", "idx_user_feedback_client_os",
@@ -163,7 +137,6 @@ def test_indexes_migration_registered():
 
 
 def test_indexes_built_idempotent_and_stamped(stamped_db):
-    """存量库先补列（005）再建索引（006）：索引在位、只盖一次章、重跑幂等。"""
     ds._run_migrations_with_conn(stamped_db, registry=[_mig()])
     ds._run_migrations_with_conn(stamped_db, registry=[_mig(), _mig2()])
     missing = [i for i in INDEXES if i not in _indexes(stamped_db)]

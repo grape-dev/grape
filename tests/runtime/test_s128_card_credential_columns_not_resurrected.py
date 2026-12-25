@@ -1,17 +1,3 @@
-"""S128/D106 终态守卫：gitee/gitlab 的凭据列不得被「空串归一化」重新派生回来。
-
-回归背景（架构守护 2026-11-23 / E1）：`card_projection` 与契约通道把**所有**空串列
-当「未配置」省略，其中 `token_storage_field` / `webhook_token_field` 的空串本义是
-**声明**（该平台无 managed_repos 物理列，凭据只落 grape_t_repo_credentials）。键被丢
-掉后 Builder 回退派生列名（`bot_gitee_token` / `gitee_webhook_token`），于是：
-
-- `_ensure_platform_storage_columns` 每次冷启动把 S128 已退役的四列重新建出来；
-- `_update_repo_bot_token` 又按派生列名把凭据写回退役列，绕过「写 rc 后置空旧列」；
-- 表驱动部署（`grape_t_repo_platforms` 的凭据列列值全为 NULL）是主命中面。
-
-本文件锁三条不变量：语义空串存活、其余空串仍省略、装配后 gitee/gitlab 无列而
-gitcode/github 仍派生存量列。
-"""
 from __future__ import annotations
 
 import json
@@ -30,7 +16,6 @@ from src.domains.runtime.vcs.platform_card import (
 
 
 class _Src:
-    """最小 PlatformCardSource 替身（本文件不碰 DB / HTTP）。"""
 
     name = "fake"
 
@@ -77,8 +62,6 @@ def _contract_cards(cards: dict) -> dict:
 
 
 def _table_row(provider: str, dialect: str, **over):
-    """模拟 mgmt 表行：NULL 列被跨域读原语统一成 ""（见 card_projection docstring），
-    再经 `row_to_card_raw` 投影成卡 raw（表源的真实取数链）。"""
     row = {
         "provider": provider, "dialect": dialect,
         "name": provider.title(), "host": f"{provider}.example.com",
@@ -91,12 +74,10 @@ def _table_row(provider: str, dialect: str, **over):
 
 
 def _table_card(provider: str, dialect: str, **over) -> dict:
-    """表源的真实链：表行 → row_to_card_raw 投影 → 卡 raw。"""
     return row_to_card_raw(_table_row(provider, dialect, **over),
                            _PLATFORM_CARD_COLUMNS, _TABLE_SKIP)
 
 
-# ------------------------------------------------ 投影：语义空串必须存活
 
 def test_projection_keeps_semantic_empty_credential_columns():
     raw = _table_card("gitee", "github")
@@ -113,7 +94,6 @@ def test_projection_still_drops_other_empty_columns():
     assert raw["dialect"] == "github"
 
 
-# ------------------------------------------------ 契约通道：同一口径
 
 def test_contract_keeps_semantic_empty_credential_columns():
     got = _contract_cards({"gitee": {
@@ -148,7 +128,6 @@ def test_contract_non_empty_column_still_wins():
     assert card.webhook_token_field == "gitlab_corp_webhook_token"
 
 
-# ------------------------------------------------ 装配：终态 vs 存量列
 
 def _assembled(table_raws: dict, file_raws: dict) -> dict:
     a = PlatformCardAssembler(
@@ -161,7 +140,6 @@ def _assembled(table_raws: dict, file_raws: dict) -> dict:
 
 
 def test_table_row_does_not_resurrect_gitee_gitlab_columns():
-    """表行凭据列为空串（NULL 归一）→ 文件卡的显式终态 "" 必须赢下来。"""
     raws = _assembled(
         table_raws={"gitee": _table_card("gitee", "github"),
                     "gitlab": _table_card("gitlab", "gitlab")},
@@ -179,7 +157,6 @@ def test_table_row_does_not_resurrect_gitee_gitlab_columns():
 
 
 def test_table_row_keeps_legacy_columns_for_gitcode_github():
-    """文件卡没声明列名的平台（gitcode/github）仍派生存量列，加卡即接入链不断。"""
     raws = _assembled(
         table_raws={"gitcode": _table_card("gitcode", "github"),
                     "github": _table_card("github", "github")},
@@ -197,7 +174,6 @@ def test_table_row_keeps_legacy_columns_for_gitcode_github():
 
 
 def test_config_only_platform_without_file_card_keeps_derivation():
-    """仅在表里存在的平台（无文件卡）行为不变：键缺席 → 派生列名。"""
     raws = _assembled(
         table_raws={"gitlab-alt": _table_card("gitlab-alt", "gitlab")},
         file_raws={},

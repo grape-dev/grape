@@ -1,8 +1,3 @@
-"""Issue #5177：棘轮漂移判定与「只许收紧」的基线更新守卫。
-
-各棘轮共用 `scripts/ratchet_common.py` 的口径，这里锁住的不变量：漂移的上升与下降都要被识别、
-报错文案必须带基线/实测/刷新指引、抬升基线必须显式确认。名单式基线另按新增条目判。
-"""
 from __future__ import annotations
 
 import importlib.util
@@ -24,7 +19,6 @@ class TestEvaluateDrift:
         assert ratchet.evaluate_drift("x", 273, 276) == ratchet.DRIFT_UP
 
     def test_measured_below_baseline_is_drift_down(self):
-        """下降同样算漂移：基线陈旧时「比基线少」会把已修掉的存量伪装成正常。"""
         assert ratchet.evaluate_drift("x", 276, 273) == ratchet.DRIFT_DOWN
 
     def test_equal_is_ok(self):

@@ -1,4 +1,3 @@
-"""Tests for :mod:`src.kernel.cli_paths` — user-local CLI discovery under systemd."""
 from __future__ import annotations
 
 import os
@@ -18,7 +17,6 @@ def _fake_cli(directory: str, name: str) -> str:
 
 
 def test_ensure_user_bin_dirs_makes_cli_discoverable(tmp_path, monkeypatch):
-    """A CLI in ~/.local/bin becomes visible to shutil.which after the call."""
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
@@ -33,7 +31,6 @@ def test_ensure_user_bin_dirs_makes_cli_discoverable(tmp_path, monkeypatch):
 
 
 def test_ensure_user_bin_dirs_is_idempotent(tmp_path, monkeypatch):
-    """Calling it repeatedly must not duplicate PATH entries."""
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
@@ -49,7 +46,6 @@ def test_ensure_user_bin_dirs_is_idempotent(tmp_path, monkeypatch):
 
 
 def test_ensure_user_bin_dirs_skips_missing_dirs(tmp_path, monkeypatch):
-    """Non-existent user dirs stay out of PATH."""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -62,7 +58,6 @@ def test_ensure_user_bin_dirs_skips_missing_dirs(tmp_path, monkeypatch):
 
 
 def test_ensure_user_bin_dirs_makes_pnpm_discoverable(tmp_path, monkeypatch):
-    """pnpm 的全局 bin 不在 npm 前缀下：node/npm 在 PATH 不代表 pnpm 在（Issue #6889）。"""
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", "/usr/bin:/bin")

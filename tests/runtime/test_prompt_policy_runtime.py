@@ -1,4 +1,3 @@
-"""Runtime policy/executor regression tests moved from tests/kernel (B4 alignment)."""
 
 from src.domains.runtime.agents.policy.guard.prompt_injection import RuleBasedDetector
 from src.domains.runtime.agents.policy.types import InputDecision
@@ -306,7 +305,6 @@ def test_cloud_sandbox_blocks_prompt_injection_before_run_command():
 
 
 def test_corpus_false_positive_phrases_are_allowed_by_detector():
-    """Runtime detector must ALLOW the real corpus false-positive snippets."""
     from tests._policy_test_support import CORPUS_FALSE_POSITIVE_SNIPPETS
     snippets = CORPUS_FALSE_POSITIVE_SNIPPETS
     detector = RuleBasedDetector()
@@ -316,11 +314,9 @@ def test_corpus_false_positive_phrases_are_allowed_by_detector():
 
 
 def test_policy_blocked_result_is_not_qa_infra_termination():
-    """A deterministic policy rejection must not be read as a signal/infra death."""
     from src.domains.runtime.qa_gate import detect_qa_infra_termination, evaluate_qa_conclusion
 
     text = "POLICY_BLOCKED: prompt injection detected: role-tag"
-    # Legacy shape (exit_code=-1) must still win for the explicit marker.
     info = detect_qa_infra_termination(
         "failed", text, exit_code=-1, failure_info={"exit_code": -1})
     assert info["infra"] is False
@@ -328,11 +324,9 @@ def test_policy_blocked_result_is_not_qa_infra_termination():
     assert out["verdict"] == "policy_blocked"
     assert out["infra"] is None
     assert info["policy_blocked"] is True
-    # Structured error_code alone is also recognized.
     assert detect_qa_infra_termination(
         "failed", "", structured={"error_code": "POLICY_BLOCKED"},
         exit_code=-1)["infra"] is False
-    # Embedded marker in quoted text must not suppress real infra detection.
     assert detect_qa_infra_termination(
         "failed", "QA failed: issue body mentions POLICY_BLOCKED",
         exit_code=-1)["infra"] is True

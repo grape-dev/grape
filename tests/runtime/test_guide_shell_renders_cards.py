@@ -1,13 +1,3 @@
-"""引导页卡片渲染守卫（2026-11-14 引导页 Vue 化后改写到组件源）。
-
-历史背景：沙箱真执行 `_renderOnboardingShell` 抓「孤儿表达式」导致卡片区空白
-（2026-11-08 实弹：forEach 内拼接行丢失，语法合法、字符串断言全绿、卡片永远空）。
-引导页整页迁 Vue（views/OnboardingView.vue + view chunk onboarding-view.js）后，
-壳函数不再拼 DOM，本文件把守卫改成组件源 + 挂载入口两条：
-  1. 卡片必须在 `v-for="p in providers"` 的循环体内渲染（循环外渲染 = 卡片数恒 1 的同类事故）；
-  2. 卡面结构 = logo + 平台名 + [绑定] 单按钮；无角标残留、无置灰（口径 v4 + 双模式在弹层）；
-  3. 入口必须把整份平台目录交给组件（window.renderOnboarding 收 props.providers）。
-"""
 from pathlib import Path
 
 APP = Path(__file__).resolve().parent.parent.parent / "src" / "api" / "frontend" / "shell" / "js" / "app.js"

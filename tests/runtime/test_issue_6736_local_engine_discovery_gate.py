@@ -1,10 +1,3 @@
-"""Issue #6736 — 本机引擎发现闸门与 GUI/CLI 候选区分。
-
-- 关闭本机引擎识别时，发现入口在候选扫描/能力探测前返回空集，不产生子进程；
-- 独立 Worker 的发现路径不受该开关影响；
-- 码道桌面宿主（``codearts.exe`` 位于桌面安装根）不是 CLI 候选，能力探测不执行它，
-  而 pip 全局脚本生成的同名 ``.exe`` 仍按 CLI 处理。
-"""
 import pytest
 
 ENV = "GRAPE_DISABLE_LOCAL_ENGINE"
@@ -118,7 +111,6 @@ def test_engine_probe_now_short_circuits(monkeypatch):
     assert engine_probe.probe_now()["status"] == "skip"
 
 def test_suite_is_registered_in_ci_workflow():
-    """本套件必须登记进 CI 白名单：lint.yml 是逐文件清单、无目录兜底。"""
     from pathlib import Path
     root = Path(__file__).resolve().parents[2]
     wf = (root / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")

@@ -1,24 +1,3 @@
-"""Issue #1408：已完成需求可手动撤销回待审核。
-
-覆盖：
-- 状态机 completed → pending_review 唯一出口；
-- 属主撤销成功且回读一致、stage 回退 pending_review、completed_at/completed_reason 清空、审计留痕；
-- 撤销刷新 updated_at，审计保留撤销前完成时间/原因；
-- 非属主 403、会话 token（tk_）403、非法迁移 400、并发态变更 409、需求不存在 404、缺参 400；
-- 仓库 Owner/Admin 可撤销他人已完成需求（check_repo_access + get_repo_admin_identity fail-closed），
-  管理员放行仅限撤销迁移，本人路径不触发角色查询；
-- 重复提交幂等成功；
-- 回归 pending_review → processing/completed/cancelled 与 cancelled → active。
-
-隔离设计（只影响本用例，不改动其它用例）：
-仓库测试基线存在进程级 `src.kernel.session_manager` 单例污染（部分用例把 stub 注入
-`sys.modules`、或在收集期 `reload` 后不恢复），导致全量混跑时「写入的库」与「路由读到的库」
-分裂（`sqlite3.OperationalError: no such table: issue`），先例同样问题见
-`tests/runtime/test_issue463_table_governance.py`。本用例因此不依赖进程级单例：
-模块初始化时用独立库文件（`data/test_issue1408_revert.db`）建 Schema，并在每次调用路由
-函数期间把该连接临时挂到 `src.kernel.session_manager` 及相关模块上，调用结束立即还原，
-用例之间与用例之外互不影响。路由鉴权语义由 `require_no_session_token` 单测覆盖。
-"""
 import contextlib
 import importlib
 import json
@@ -47,7 +26,6 @@ _OWNER = {"id": OWNER_ID, "username": OWNER, "auth_type": "jwt"}
 _OTHER = {"id": OTHER_ID, "username": OTHER, "auth_type": "jwt"}
 _SESSION_TOKEN_USER = {"id": OWNER_ID, "username": OWNER, "auth_type": "session_token"}
 
-# 在模块导入期捕获 db/db_lock 的模块：调用路由前临时指向本用例的库
 _PATCHED_MODULES = (
     "src.api.db_setup",
     "src.domains.runtime.issues_center",
@@ -60,7 +38,6 @@ _S = {}
 
 
 def _make_stub(conn, lock):
-    """构造只暴露本用例连接的 session_manager 替身（其余属性沿用真实模块）。"""
     real = importlib.import_module("src.kernel.session_manager")
     stub = types.ModuleType("src.kernel.session_manager")
     for key, val in list(vars(real).items()):
@@ -74,7 +51,6 @@ def _make_stub(conn, lock):
 
 @contextlib.contextmanager
 def _scoped(conn=None, lock=None):
-    """把本用例连接临时挂到 session_manager 与相关模块，退出即还原。"""
     stub, base_conn, base_lock = _S["stub"], _S["conn"], _S["lock"]
     db_obj = base_conn if conn is None else conn
     lock_obj = base_lock if lock is None else lock
@@ -117,7 +93,6 @@ def _scoped(conn=None, lock=None):
 
 
 def _init_db():
-    """首次使用时建库建表（幂等）。"""
     if _S.get("conn") is not None:
         return
     os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
@@ -229,7 +204,6 @@ def _audit_rows(issue_id):
 
 
 def _call(issue_id, target, user=None, conn=None):
-    """调用路由处理函数，调用期间把本用例连接挂到 session_manager。"""
     _init_db()
     from src.domains.runtime.routes.issues import _IssueStatusBody, change_issue_status
     with _scoped(conn=conn):
@@ -237,7 +211,6 @@ def _call(issue_id, target, user=None, conn=None):
 
 
 class _RaceCursor:
-    """包一层 cursor：在首次 SELECT 之后触发一次外部写，模拟并发进程抢先落库。"""
 
     def __init__(self, cur, on_select):
         self._cur = cur
@@ -281,14 +254,12 @@ class TestStateMachine:
 
     def test_pending_review_flows_intact(self):
         from src.domains.runtime.issues_center import _TASK_STATUS_FLOWS
-        # Issue #6905：pending_review 可回落到 awaiting_input（澄清属用户决策）。
         assert set(_TASK_STATUS_FLOWS["pending_review"]) == {
             "processing", "awaiting_input", "completed", "cancelled"}
 
 
 class TestAuthGuard:
     def test_session_token_403(self):
-        """会话 token（tk_）不得调用账户/平台管理类端点。"""
         from src.api.deps import require_no_session_token
         with pytest.raises(HTTPException) as ei:
             require_no_session_token(_SESSION_TOKEN_USER)
@@ -319,7 +290,6 @@ class TestRevertCompleted:
         assert audits[0]["from_stage"] == "done"
 
     def test_owner_revert_preserves_owner_fields(self):
-        """撤销只回退 status/stage，不抹掉 assignee/owner_agent/a2a_seq。"""
         issue_id = _mk_issue(14086)
         _call(issue_id, "pending_review")
         assignee, owner_agent, a2a_seq = _issue_owner_row(issue_id)
@@ -328,7 +298,6 @@ class TestRevertCompleted:
         assert a2a_seq == 56916
 
     def test_owner_revert_audit_uses_actual_stage(self):
-        """审计 from_stage 取实际 stage，而非硬编码 done。"""
         issue_id = _mk_issue(14087, stage="legacy_done")
         _call(issue_id, "pending_review")
         audits = _audit_rows(issue_id)
@@ -336,7 +305,6 @@ class TestRevertCompleted:
         assert audits[0]["from_stage"] == "legacy_done"
 
     def test_owner_revert_audit_keeps_prev_completion(self):
-        """审计 detail 保留撤销前的 completed_at/completed_reason。"""
         issue_id = _mk_issue(14088, reason="review_passed",
                              completed_at="2026-01-02 03:04:05")
         _call(issue_id, "pending_review")
@@ -346,7 +314,6 @@ class TestRevertCompleted:
         assert audits[0]["prev_completed_reason"] == "review_passed"
 
     def test_owner_revert_refreshes_updated_at(self):
-        """撤销写路径刷新 updated_at，与基线写路径惯例一致。"""
         issue_id = _mk_issue(14089)
         before = _issue_updated_at(issue_id)
         _call(issue_id, "pending_review")
@@ -354,12 +321,10 @@ class TestRevertCompleted:
         assert after and after != before
 
     def test_stale_status_guard_conflict_409(self):
-        """撤销 UPDATE 带 status='completed' 守卫：读后写前被并发改成 cancelled 时返回 409 且不写审计。"""
         issue_id = _mk_issue(14095)
         conn, _ = _db()
 
         def _concurrent_update():
-            # 模拟另一进程在「SELECT 之后、UPDATE 之前」把该需求改成 cancelled 并落库
             other = conn.cursor()
             other.execute("UPDATE issue SET status='cancelled' WHERE id=?", (issue_id,))
             conn.commit()
@@ -405,11 +370,6 @@ class TestRevertCompleted:
 
 
 class TestAdminRevert:
-    """Issue #1408 复审补充：仓库 Owner/Admin 可撤销他人已完成需求（服务端真实角色校验）。
-
-    口径与 admin-confirm-done 一致：check_repo_access + get_repo_admin_identity fail-closed。
-    管理员放行**仅限** completed → pending_review 这一条撤销迁移。
-    """
 
     def test_repo_admin_can_revert_others_issue(self):
         issue_id = _mk_issue(14101, user_id=OWNER_ID)
@@ -440,7 +400,6 @@ class TestAdminRevert:
         assert _audit_rows(issue_id) == []
 
     def test_repo_access_denied_403_before_role_lookup(self):
-        """无仓库访问权 → 403，且不发起 VCS 角色查询（先访问权、后角色）。"""
         issue_id = _mk_issue(14103)
         _denied = HTTPException(
             status_code=403,
@@ -456,7 +415,6 @@ class TestAdminRevert:
         assert _audit_rows(issue_id) == []
 
     def test_admin_grant_scoped_to_revert_only(self):
-        """管理员放行只覆盖撤销完成；cancelled → active 仍仅限本人（403）。"""
         issue_id = _mk_issue(14104, status="cancelled", stage="pending_review",
                              reason="cancelled", completed_at="2026-01-01 00:00:00")
         with mock.patch("src.domains.mgmt.auth.repo_roles.get_repo_admin_identity",
@@ -467,7 +425,6 @@ class TestAdminRevert:
         assert _issue_row(issue_id)[0] == "cancelled"
 
     def test_owner_path_skips_admin_lookup(self):
-        """本人撤销不触发 VCS 角色查询（不引入额外网络调用）。"""
         issue_id = _mk_issue(14105)
         with mock.patch("src.domains.mgmt.auth.repo_roles.get_repo_admin_identity") as _ident:
             out = _call(issue_id, "pending_review")

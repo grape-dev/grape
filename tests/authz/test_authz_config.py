@@ -1,4 +1,3 @@
-"""BFF 配置面路由 · 本地 auth 读/写 + 失败语义。"""
 
 from __future__ import annotations
 

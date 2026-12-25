@@ -1,13 +1,3 @@
-"""Issue #21 第 2 步：派发身份（领域模型 + ORM + 缓存 + 开关）场景用例 S1–S18。
-
-契约：
-  · 判定顺序 task.user_id → account → actor → 空；
-  · GRAPE_DISPATCH_USER_ID 默认 shadow：解析出 id 但 applies=False（不写库/不取令牌），只记日志；
-  · on 才生效；非法值回 shadow；off 完全不查库；
-  · 账号读取走 ORM（AccountRepository），同账号短 TTL 内只查一次；
-  · 认人失败（库不可达/字段脏）不得阻断派发与取令牌；
-  · 平台边界：只有 github/gitcode 有「按 id 取个人令牌」能力，其它平台不猜、回落原链。
-"""
 from __future__ import annotations
 
 import os
@@ -46,7 +36,6 @@ class _Account:
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    """每个用例：清缓存 + 清环境变量 + 隔离日志。"""
     svc._cache.clear()
     monkeypatch.delenv("GRAPE_DISPATCH_USER_ID", raising=False)
     monkeypatch.setattr(svc, "log", _FakeLog())
@@ -56,7 +45,6 @@ def _fresh(monkeypatch):
 
 
 def _patch_accounts(monkeypatch, table: dict) -> dict:
-    """把 ORM 账号读取换成内存表，并记录查询次数。"""
     calls = {"n": 0, "names": []}
 
     def _get_by_username(self, session, username):
@@ -70,16 +58,13 @@ def _patch_accounts(monkeypatch, table: dict) -> dict:
     return calls
 
 
-# ── S0：默认值 ─────────────────────────────────────────────────────────────
 def test_s0_unset_defaults_to_on_and_applies(monkeypatch):
-    """未设置开关 = ON：按 id 认人必须默认生效，否则 #21 依旧推不了分支。"""
     _patch_accounts(monkeypatch, {"alice": UID})
     ident = dispatch_identity(account_name="alice")
     assert ident.mode is DispatchMode.ON and ident.applies and ident.user_id == UID
     assert svc.log.infos and "bound user_id=" in svc.log.infos[0]
 
 
-# ── S1–S4：开关语义 ────────────────────────────────────────────────────────
 def test_s1_off_returns_no_candidate_and_never_queries(monkeypatch):
     calls = _patch_accounts(monkeypatch, {"alice": UID})
     monkeypatch.setenv("GRAPE_DISPATCH_USER_ID", "off")
@@ -110,7 +95,6 @@ def test_s3b_invalid_mode_falls_back_to_shadow(monkeypatch):
     assert current_mode() is DispatchMode.SHADOW
 
 
-# ── S4–S7：解析顺序与哨兵 ──────────────────────────────────────────────────
 def test_s4_task_user_id_wins(monkeypatch):
     calls = _patch_accounts(monkeypatch, {"alice": UID})
     ident = resolve_identity(task_user_id="t-42", account_name="alice")
@@ -137,7 +121,6 @@ def test_s6b_sentinels_are_invalid():
     assert user_id_is_valid("abc-123")
 
 
-# ── S7–S9：派发侧接线（runtime 适配器） ────────────────────────────────────
 def test_s7_adapter_on_returns_writable_id(monkeypatch):
     _patch_accounts(monkeypatch, {"alice": UID})
     monkeypatch.setenv("GRAPE_DISPATCH_USER_ID", "on")
@@ -145,7 +128,6 @@ def test_s7_adapter_on_returns_writable_id(monkeypatch):
 
 
 def test_s7b_adapter_task_user_id_wins(monkeypatch):
-    """Issuer 的 user_id 直接生效，不再依赖 VCS 登录名查账号。"""
     calls = _patch_accounts(monkeypatch, {"alice": UID})
     monkeypatch.setenv("GRAPE_DISPATCH_USER_ID", "on")
     assert rt_adapter.identity_for_actor("test-user", "", task_user_id=UID) == (UID, "task")
@@ -160,7 +142,6 @@ def test_s8_adapter_shadow_keeps_row_zero(monkeypatch):
 
 
 def test_s8b_adapter_default_on_returns_id(monkeypatch):
-    """默认 ON：派发侧直接拿到可写 id（#21 的真实生效路径）。"""
     _patch_accounts(monkeypatch, {"alice": UID})
     assert rt_adapter.identity_for_actor("alice", "") == (UID, "account")
 
@@ -175,7 +156,6 @@ def test_s9_event_pipeline_delegates(monkeypatch):
 
 
 def test_s9c_issue_owner_identity_wins(monkeypatch):
-    """Issue 创建人的 Grape 身份优先于 VCS 登录名（组织下派 403 回归）。"""
     monkeypatch.setattr(event_pipeline, "_get_issue_owner_id", lambda rk, num: UID)
     monkeypatch.setattr(event_pipeline, "resolve_actor_account",
                         lambda evt, rk="": "test-user")
@@ -192,7 +172,6 @@ def test_s9c_issue_owner_identity_wins(monkeypatch):
 
 
 def test_s9d_scene_user_id_prefers_issue_owner(monkeypatch):
-    """组织/普通流水线入队的 scene_user_id 优先使用 Issue 创建人 UUID。"""
     monkeypatch.setattr(event_pipeline, "_get_issue_owner_id", lambda rk, num: UID)
     assert event_pipeline._scene_user_id("gitcode:o/r", "#4", "test-user") == UID
 
@@ -207,7 +186,6 @@ def test_s9e_scene_user_id_falls_back_to_legacy_lookup(monkeypatch):
 
 
 def test_s9f_scene_uid_sentinel_zero(monkeypatch):
-    """scene_user_id='0'（MySQL varchar 默认）必须视为无归属，触发创建人回退。"""
     from src.api import session_store
 
     monkeypatch.setattr(session_store, "get_issue_stage",
@@ -220,7 +198,6 @@ def test_s9f_scene_uid_sentinel_zero(monkeypatch):
 
 
 def test_s9g_issue_owner_only_for_team_org(monkeypatch):
-    """组织需求才带创建人身份；个人空间必须保持原仓库身份。"""
     import src.domains.runtime.public as rt_public
 
     monkeypatch.setattr(rt_public, "read_one_any",
@@ -256,7 +233,6 @@ def test_s9b_adapter_never_raises(monkeypatch):
     assert rt_adapter.identity_for_actor("alice", "") == ("", "")
 
 
-# ── S10–S12：取令牌侧 ──────────────────────────────────────────────────────
 @pytest.fixture()
 def token_wiring(monkeypatch):
     import src.domains.mgmt.user.db as udb
@@ -286,7 +262,6 @@ def test_s10_shadow_does_not_use_user_token(monkeypatch, token_wiring):
 
 
 def test_s10b_default_on_uses_user_token(monkeypatch, token_wiring):
-    """默认 ON：get_task_token 直接走个人令牌（不用再配环境变量）。"""
     import src.domains.mgmt.user.db as udb
     tok = udb.get_task_token({"repo_key": "github:o/r", "user_id": UID})
     assert tok == "user-token" and token_wiring["by_id"] == [UID]
@@ -314,7 +289,6 @@ def test_s12b_platform_without_by_id_getter_falls_back(monkeypatch, token_wiring
     assert tok == "repo-bot-token" and token_wiring["by_id"] == []
 
 
-# ── S13–S15：性能与契约面 ─────────────────────────────────────────────────
 def test_s13_account_lookup_is_cached(monkeypatch):
     calls = _patch_accounts(monkeypatch, {"alice": UID})
     assert resolve_identity(account_name="alice").user_id == UID

@@ -1,5 +1,3 @@
-"""tests/im 共享 fakes（QA #1314 S9：test_notify_outbox 与 test_im_notify_fanout
-原先各自重复定义 FakeChannel/FakeSup/FakeEngine，收敛到本 conftest）。"""
 from __future__ import annotations
 
 import pytest
@@ -9,7 +7,6 @@ from src.domains.runtime.im.channel.message import SendResult
 
 
 class FakeChannel:
-    """最小 Channel 替身：能力位固定、send 结果可脚本化。"""
 
     def __init__(self, caps=Capability.TEXT, results=None):
         self.caps = caps
@@ -41,5 +38,4 @@ class FakeEngine:
 
 @pytest.fixture()
 def fake_channel_factory():
-    """按需构造 FakeChannel 的工厂（复杂用例自定义 caps/results）。"""
     return FakeChannel

@@ -1,4 +1,3 @@
-"""ORG-01：邀请只允许主组织角色，自定义角色作为附加 org binding。"""
 
 import pytest
 from fastapi import HTTPException

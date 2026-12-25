@@ -1,10 +1,3 @@
-"""Issue #3713 收口：`create_action_handler` 必须认识新的 token 级别。
-
-`create_action_handler(result)` 按 `result.level` 分派，只认 `repo_bot` /
-`global_bot` / `user`。链首新增 `rc_bot` 后，若不同步映射，落 `None` →
-401/403 之后的 `mark_expired` / `clear_expired` 对新级别**静默失效**：
-过期短路在「回写面」缺一环，运维下次仍然看到过期行被当可用。
-"""
 from __future__ import annotations
 
 import pytest
@@ -26,10 +19,6 @@ def _result(provider):
 
 @pytest.fixture(autouse=True)
 def _ports_baseline():
-    """端口是进程级绑定：每个用例结束还原到进入时的快照。
-
-    不能用「全清」：装配层绑的 `vcs_cards` 会被抹掉，同进程后续用例造不出 provider。
-    """
     snapshot = snapshot_ports()
     yield
     restore_ports(snapshot)

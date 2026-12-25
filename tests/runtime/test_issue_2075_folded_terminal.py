@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #2075：折叠承载 PR 合入后终结被折叠 Issue 并抑制派发。
-
-覆盖：
-- PR 侧 ``folded-in`` 与 Issue 侧 ``folded-into`` 双向反查，单行解析不吞下一行数字；
-- 合入确认（merged）是终结硬前置，普通 PR / 未合入 PR 不改动任何 Issue；
-- 幂等：merge 重放不二次改状态、不重复评论、不重复关闭；
-- coding 终态回报兜底：否定语义不终结，未合入只留痕，合入且结构化字段命中才终结；
-- 派发抑制：终结后 ``is_fold_terminal`` / ``check_fold_terminal`` 命中。
-"""
 from __future__ import annotations
 
 import pytest
@@ -97,12 +87,10 @@ def test_merge_finalizes_folded_issue_idempotently():
     assert row[0] == "completed"
     assert row[1] == pac._REASON_FOLDED
     assert row[2] == "done"
-    # stage 推进方必须是 agent 名，不能写事件来源
     assert row[3] == "issue"
     assert fake.comments and fake.closed == [4001]
     assert pac.is_fold_terminal(RK, 4001) is True
 
-    # C3 审计：终结成功应写 folded_issue_finalize 审计行
     from src.domains.mgmt.auth.audit import EVENT_TYPES, db as audit_db, db_lock as audit_lock
     assert "folded_issue_finalize" in EVENT_TYPES
     with audit_lock:
@@ -119,7 +107,6 @@ def test_merge_finalizes_folded_issue_idempotently():
     assert detail["status"] == "done"
 
     replay = pac.finalize_folded_on_merge(RK, 999, client=fake)
-    # 已终结的 Issue 不再进入候选，重放不产生二次变更/评论/关闭。
     assert replay["finalized"] == []
     assert len(fake.comments) == 1
     assert fake.closed == [4001]
@@ -135,8 +122,6 @@ def test_issue_side_only_marker_is_resolved_locally():
 
 
 def test_folded_marker_survives_full_active_window():
-    # 非折叠行先塞满扫描窗口、折叠标记排在最后：若 SQL 先 LIMIT 再过滤，
-    # 该候选会被截断漏检 —— 正是 #2075 要消除的被折叠 Issue 静默漏关。
     for n in range(4100, 4100 + pac._FOLD_LOCAL_SCAN_LIMIT + 5):
         _insert_issue(n, description=f"ordinary issue {n}")
     _insert_issue(9999, description="folded-into: 611")
@@ -169,7 +154,6 @@ def test_pending_review_is_not_finalized():
     fake = _FakeClient(merged=True, body="folded-in: #4007")
 
     res = pac.finalize_folded_on_merge(RK, 602, client=fake)
-    # pending_review 已离开 coding，反查候选即排除，不改状态、不落标记。
     assert res["finalized"] == []
     assert _issue_row(4007)[0] == "pending_review"
     assert pac.is_fold_terminal(RK, 4007) is False
@@ -212,9 +196,7 @@ def test_coding_report_with_merged_pr_finalizes():
 def test_pending_fold_marker_survives_generic_registration_and_replays():
     _insert_issue(4010, description="folded-into: 605")
     assert pac._claim_fold(RK, 605, 4010, pac._FOLD_SOURCE_MERGE)
-    # 模拟认领后进程中断：本地未改，终结行停在 pending。
     pac._mark_fold(RK, 605, 4010, pac._PENDING, pac._FOLD_SOURCE_MERGE)
-    # 普通「合入后自动关闭」登记同一键，不得覆盖折叠终结行。
     assert pac.register_pending_close(RK, 605, [4010]) == 1
     assert pac.is_fold_terminal(RK, 4010) is True
 
@@ -261,7 +243,6 @@ def test_dispatch_guard_reports_carrier_pr():
     assert pac.get_fold_terminal(RK, 4009)["carrier_pr"] == "604"
 
 class TestFoldedDispatchGuard(A2AGuardTestBase):
-    """端到端：marker 存在时 /api/a2a 派发被短路，force 也不能绕过。"""
 
     def _body(self, force=False):
         body = {

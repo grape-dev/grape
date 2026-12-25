@@ -1,15 +1,3 @@
-"""Issue #6734：worker（凭据）维度总并发上限，与引擎维度构成两级闸门。
-
-覆盖 Spec 验收：
-- 引擎仍有空槽、但同凭据下全部引擎 active 合计达 worker 上限 → claim_by_tag 不认领，
-  任务留队列（worker_saturated）；
-- worker 上限 0（未配置）→ 行为与现状一致，可正常认领；
-- active < 上限 → 不额外阻塞；
-- engine-status（dispatch_decision）与认领链同尺子，暴露 worker_saturated 与 active/max；
-- 0 值边界：未配置上限时 dispatch_blocked=False 且 max_concurrent=0。
-
-用真实测试库（schema_ddl 建表 + 迁移补列），直接落任务行，绕开 enqueue 队列闸门。
-"""
 import datetime
 import uuid
 
@@ -25,7 +13,6 @@ def _now() -> str:
 
 @pytest.fixture
 def env():
-    """种子一个凭据 + 两台共享该凭据的引擎；清理本次用例数据。"""
     tag = uuid.uuid4().hex[:6]
     prefix = f"i6734-{tag}-"
     with db_lock:
@@ -108,9 +95,8 @@ def _task_status(tid: str) -> str:
 
 
 def test_worker_saturated_rejects_new_claim_and_keeps_queue(env):
-    """AC：worker 合计到上限时，引擎有余量也不接新任务，任务留队列。"""
     _set_worker_max(env, 1)
-    _mk_running(env, env["rid_a"])          # worker 维度已占 1
+    _mk_running(env, env["rid_a"])
     tid = _mk_queued(env)
 
     assert service.claim_by_tag("issue", env["rid_b"]) is None
@@ -118,9 +104,8 @@ def test_worker_saturated_rejects_new_claim_and_keeps_queue(env):
 
 
 def test_worker_below_limit_still_claims(env):
-    """AC：active < worker 上限时认领行为与现状一致，无额外阻塞。"""
     _set_worker_max(env, 2)
-    _mk_running(env, env["rid_a"])          # worker 维度 1 < 2
+    _mk_running(env, env["rid_a"])
     tid = _mk_queued(env)
 
     got = service.claim_by_tag("issue", env["rid_b"])
@@ -129,7 +114,6 @@ def test_worker_below_limit_still_claims(env):
 
 
 def test_worker_zero_limit_is_unlimited(env):
-    """AC：0 = 不限额，存量未配置行为不变。"""
     _set_worker_max(env, 0)
     _mk_running(env, env["rid_a"])
     tid = _mk_queued(env)
@@ -140,7 +124,6 @@ def test_worker_zero_limit_is_unlimited(env):
 
 
 def test_engine_status_reports_worker_saturated_with_active_max(env):
-    """AC：engine-status 与认领链同尺子，暴露 worker_saturated 与 active/max。"""
     from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
 
     _set_worker_max(env, 1)
@@ -156,7 +139,6 @@ def test_engine_status_reports_worker_saturated_with_active_max(env):
 
 
 def test_engine_status_worker_zero_not_blocked(env):
-    """AC：0 值边界——未配置 worker 上限不阻断，并暴露 max_concurrent=0。"""
     from src.domains.runtime.engine.dispatch_decision import evaluate_engine_dispatch
 
     _set_worker_max(env, 0)
@@ -169,8 +151,6 @@ def test_engine_status_worker_zero_not_blocked(env):
 
 
 def test_device_view_exposes_worker_max_concurrent(env):
-    """AC：设备卡片数据源带凭据当前上限——否则编辑框按缺失值回填 0，
-    用户直接确认即把已配置上限写成「不限额」。"""
     import time as _time
 
     from src.domains.mgmt.routes.settings import _build_cred_map, _build_runtime_devices
@@ -186,7 +166,6 @@ def test_device_view_exposes_worker_max_concurrent(env):
 
 
 def test_worker_max_concurrent_schema_column_present():
-    """schema/迁移后 runtime_credentials 必须带 max_concurrent 列。"""
     from src.kernel.ddl_safety import table_columns
 
     with db_lock:
@@ -207,10 +186,8 @@ def _mk_queued_bound(env, runtime_id: int, seq: int = 9002) -> str:
 
 
 def test_claim_worker_saturated_rejects_new_claim(env):
-    """AC：claim()（直接按 runtime_id 取活）也受 worker 提升闸约束——同凭据满载时
-    引擎有余量也不接新任务，任务留队列。这是 claim() 上新闸的回归覆盖。"""
     _set_worker_max(env, 1)
-    _mk_running(env, env["rid_a"])            # worker 维度已占 1
+    _mk_running(env, env["rid_a"])
     tid = _mk_queued_bound(env, env["rid_b"])
 
     assert service.claim(env["rid_b"]) is None
@@ -218,9 +195,8 @@ def test_claim_worker_saturated_rejects_new_claim(env):
 
 
 def test_claim_worker_below_limit_claims(env):
-    """AC：claim() 在 worker 未饱和时行为与现状一致，可正常认领。"""
     _set_worker_max(env, 2)
-    _mk_running(env, env["rid_a"])            # 1 < 2
+    _mk_running(env, env["rid_a"])
     tid = _mk_queued_bound(env, env["rid_b"])
 
     got = service.claim(env["rid_b"])
@@ -229,8 +205,6 @@ def test_claim_worker_below_limit_claims(env):
 
 
 def test_set_max_concurrent_primitive_via_any_cursor(env):
-    """配置写路径：public 原语在单库拓扑可写（不再走 db_registry.cursor("runtime")
-    抛 RuntimeError），且可置值与清空（0=不限额）。"""
     from src.domains.runtime import public as rt_public
 
     assert rt_public.set_runtime_credential_max_concurrent(str(env["cid"]), 5) == 1
@@ -249,15 +223,9 @@ def test_set_max_concurrent_primitive_via_any_cursor(env):
 
 
 def test_claim_credential_id_read_failure_fail_closed(env, monkeypatch):
-    """MR !4348 CS3-01：claim 的 credential_id 读取失败不得静默 fail-open。
-
-    先前读取异常被吞成 _wcid=0（=不限额），worker 总并发闸被绕过——正是 #6734
-    要防的超卖场景。整改后与 worker_verdict「计数不可读即判满载」同取向：
-    拒绝本轮认领、任务留队列、留 warning 可检索。
-    """
     import sqlite3
 
-    _set_worker_max(env, 0)                 # 即便未配置上限：读失败也拒绝认领
+    _set_worker_max(env, 0)
     tid = _mk_queued_bound(env, env["rid_b"])
     real_db = service._rt_db
 

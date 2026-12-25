@@ -1,15 +1,3 @@
-"""Issue #1503：失败终态事件 result 非空（消除静默失败路径）。
-
-背景：seq=55067 实例——exit_code=1 但事件 result 为空，排障需倒查日志。
-
-覆盖（对应 Spec 验收标准 / AT-EVS-11）：
-- update_event_complete：终态写入 result 为空 → 兜底「状态默认摘要（含 exit_code）」
-  （与 #1105 completed_at 兜底同层收口）
-- update_event_status：终态保护修正——后到写入携带非空原因 → 合并进 result（状态不变）；
-  纯状态翻转仍 skip（#130 语义不回归）
-- 裸 update_event_status(seq, "failed") → #476 守卫回填非空诊断 result
-- service.fail_task：error 为空、无 _result_show 时 → 事件 result 落含状态/exit_code 默认摘要
-"""
 import os
 import sys
 import tempfile
@@ -67,13 +55,10 @@ def _event(conn, seq):
     return tuple(row) if row else None
 
 
-# ===== AT-EVS-11：终态写入必携带非空 result =====
 
 class TestUpdateEventCompleteResultFallback:
-    """update_event_complete：result 兜底与 completed_at 兜底同层收口。"""
 
     def test_failed_events_are_not_silent(self, test_db):
-        """AT-EVS-11：failed + 空 result + exit_code=1 → result 兜底非空且含诊断信息。"""
         from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 15031, status="running")
         update_event_complete(15031, "failed", exit_code=1, result="")
@@ -85,7 +70,6 @@ class TestUpdateEventCompleteResultFallback:
         assert completed_at, "completed_at 非空（#1105 不变量）"
 
     def test_failed_none_result_also_backfilled(self, test_db):
-        """调用方未传 result（默认空串语义）→ 同样兜底。"""
         from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 15032, status="running")
         update_event_complete(15032, "failed", exit_code=-1)
@@ -94,7 +78,6 @@ class TestUpdateEventCompleteResultFallback:
         assert result, "#1503: result=None/缺省 → 兜底非空"
 
     def test_completed_empty_result_gets_default_summary(self, test_db):
-        """completed + 空 result → 兜底非空摘要（终态事件都须可读）。"""
         from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 15033, status="running")
         update_event_complete(15033, "completed", exit_code=0, result="")
@@ -104,7 +87,6 @@ class TestUpdateEventCompleteResultFallback:
         assert "completed" in result.lower()
 
     def test_explicit_result_not_overwritten(self, test_db):
-        """调用方显式传非空 result → 保持原语义，不覆盖。"""
         from src.domains.runtime.event_store import update_event_complete
         _insert_event(test_db, 15034, status="running")
         update_event_complete(15034, "failed", exit_code=1, result="引擎 OOM 崩溃")
@@ -113,10 +95,8 @@ class TestUpdateEventCompleteResultFallback:
 
 
 class TestUpdateEventStatusLateReasonMerge:
-    """终态保护修正：后到带原因写入合并进 result；纯状态翻转仍 skip。"""
 
     def test_late_reason_merged_into_failed_result(self, test_db):
-        """已 completed 事件收到后到 failed 带原因写入 → 状态保持 completed，原因合并进 result。"""
         from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 15041, status="completed", result="任务完成")
         update_event_status(15041, "failed", result="worker 上报: 进程被 SIGKILL")
@@ -126,7 +106,6 @@ class TestUpdateEventStatusLateReasonMerge:
         assert "任务完成" in result, "原 result 保留（合并非覆盖）"
 
     def test_late_reason_merged_when_result_empty(self, test_db):
-        """终态事件 result 为空 + 后到带原因写入 → result 直接补上原因。"""
         from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 15042, status="failed", result="")
         update_event_status(15042, "completed", result="迟到结构化产出: 已完成")
@@ -135,7 +114,6 @@ class TestUpdateEventStatusLateReasonMerge:
         assert "迟到结构化产出" in result, "#1503: 空 result 终态补后到原因"
 
     def test_pure_flip_still_skipped(self, test_db):
-        """回归：裸终态翻转（无原因）仍被保护 skip，result 不动。"""
         from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 15043, status="completed", result="原有结果")
         update_event_status(15043, "failed")
@@ -144,7 +122,6 @@ class TestUpdateEventStatusLateReasonMerge:
         assert result == "原有结果"
 
     def test_same_terminal_status_failed_fallback_unchanged(self, test_db):
-        """回归：failed→failed 裸调用走 #476 空诊断回填（原有语义）。"""
         from src.domains.runtime.event_store import update_event_status
         _insert_event(test_db, 15044, status="failed", result="")
         update_event_status(15044, "failed")
@@ -154,7 +131,6 @@ class TestUpdateEventStatusLateReasonMerge:
 
 
 class TestBareFailedGuard:
-    """裸 update_event_status(seq, failed) 调用点守卫（webhook 降级路径）。"""
 
     def test_bare_failed_on_running_event_backfills_result(self, test_db):
         from src.domains.runtime.event_store import update_event_status
@@ -166,11 +142,9 @@ class TestBareFailedGuard:
         assert exit_code is not None
 
 
-# ===== service.fail_task 空 result 路径 =====
 
 @pytest.fixture()
 def svc_db(monkeypatch):
-    """自包含 service 级 fixture（#369 先例模式）：不依赖共享测试库，避免跨文件污染。"""
     import threading
     from src.domains.runtime.engine import service as svc
     test_db = sqlite3.connect(":memory:", check_same_thread=False)
@@ -227,7 +201,6 @@ def svc_db(monkeypatch):
 
 
 class TestFailTaskEmptyResultFallback:
-    """fail_task：_result_show 与 error 均为空 → 事件 result 落含状态/exit_code 默认摘要。"""
 
     def test_fail_task_empty_error_writes_default_summary(self, svc_db):
         from datetime import datetime, timezone

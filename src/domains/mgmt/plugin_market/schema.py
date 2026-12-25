@@ -1,8 +1,3 @@
-"""plugin.schema.json 加载器（缓存）。
-
-schema 是插件市场清单标准的权威（Issue #1079），随 contracts/ 目录分发；
-按仓库根（src/plugin_market 的上两级）定位，兼容从任意 CWD 导入。
-"""
 import json
 import os
 from pathlib import Path
@@ -11,14 +6,12 @@ _CACHE: dict | None = None
 
 SCHEMA_REL = os.path.join("contracts", "plugin.schema.json")
 
-# D7 引擎全集（与 src/agent/executor.py _BACKENDS 保持一致）
 PLATFORM_ENGINES = ["opencode", "codearts", "hermes", "codex", "dsh", "hwcloud"]
 MCP_ENGINES = ["codex"]
 
 
 def _repo_root_candidates():
     here = Path(__file__).resolve()
-    # arch11 目录层级加深（src/domains/mgmt/plugin_market → 仓库根 4 级）
     yield here.parents[4]
     yield here.parents[2]
     cwd = Path.cwd()
@@ -27,7 +20,6 @@ def _repo_root_candidates():
 
 
 def load_plugin_schema() -> dict:
-    """返回 plugin.schema.json 内容（进程内缓存）。找不到则抛 FileNotFoundError。"""
     global _CACHE
     if _CACHE is not None:
         return _CACHE

@@ -1,33 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""盘点 / 守卫「进程库连接查本域表」——三库独立（每进程只连本域库）后的错库风险面。
-
-背景
-----
-分库后每个进程只认自己的库（`DEVOPS_DB_NAME`），跨域访问必须走 owner 域的 lib / DSN。
-但域代码里仍可能残留 `from src.kernel.session_manager import db` + `db.cursor().execute(sql)`：
-同一段 SQL、同一个文件，在「本域进程」里是对的，被其它进程加载时就会打到**别人的库**
-（命中旧副本或直接 1146）。静态跨域扫描（`foreign_table_refs.py`）看不到这类问题——
-它只看「文件域 vs 表归属」，而这里文件域与表归属相同、只有连接是进程库。
-
-判定口径
-----
-- 只统计 `<cursor>.execute / executemany`，且游标来源是 `src.kernel.session_manager.db`；
-- SQL 必须引用「本域自有表」（`configs/table_ownership.json` 中 owner == 文件所在域）；
-- 已排除安全来源：`src.kernel.domain_db.cursor()`、`db_registry.cursor()`、`*_any_cursor()`、
-  `read_one_any / read_all_any`、`owner_db / db_pair() / owner_lock()`；
-- 风险面 = 域 ≠ mgmt 的站点（mgmt 域代码只在 mgmt 进程执行，库对得上）。
-
-用法
-----
-    python3 scripts/scan_pgconn.py                 # 汇总 + top 文件
-    python3 scripts/scan_pgconn.py --json          # 机器可读
-    python3 scripts/scan_pgconn.py --csv out.csv   # 明细
-    python3 scripts/scan_pgconn.py --check         # 对比基线（棘轮：只减不增）
-    python3 scripts/scan_pgconn.py --update-baseline  # 下降后刷新基线
-
-退出码：0 = 与基线一致（或 scan 成功）/ 1 = 相对基线有新增 / 2 = fail-closed（清单/源码缺失）。
-"""
 from __future__ import annotations
 
 import argparse
@@ -62,7 +33,6 @@ def const_str(node):
 
 
 def origin_of(expr, env: dict[str, str]) -> str:
-    """游标来源：pg（进程库）/ domain / owner / unknown。"""
     if isinstance(expr, ast.Name):
         return env.get(expr.id, "unknown")
     if isinstance(expr, ast.Call):
@@ -84,9 +54,6 @@ def origin_of(expr, env: dict[str, str]) -> str:
             return "owner"
         if name in ("_any_cursor", "_owner_cursor", "read_one_any", "read_all_any"):
             return "owner"
-        # `cursor_for` / `transaction_for` 是内核唯一路由原语（route_of 判定；三库缺 DSN
-        # 即 DomainUnavailable，绝不回落进程库）——Issue #3857：此前未登记，靠
-        # “未知来源”恰好不被计数，语义上应收口为域来源。
         if name in ("cursor", "_domain_cursor", "cursor_for", "transaction_for"):
             return "domain"
     return "unknown"
@@ -98,8 +65,6 @@ def scan_file(path: str, rel: str, domain: str, owned: set[str]) -> list[dict]:
     except SyntaxError:
         return []
 
-    # 只用模块层语句构造模块环境（不进函数体，函数内赋值不得泄入）：
-    # 模块级的 if/try/with 等控制流体内仍是模块作用域，需递归
     mod_env: dict[str, str] = {}
 
     def _collect_mod(stmts):
@@ -132,7 +97,6 @@ def scan_file(path: str, rel: str, domain: str, owned: set[str]) -> list[dict]:
         env.update(seeds)
         for n in ast.walk(fn):
             if isinstance(n, ast.ImportFrom):
-                # 函数内延迟导入（含 db as _pdb 别名）同样构成 pg 来源
                 for a in n.names:
                     if n.module and n.module.endswith("session_manager") and a.name in ("db", "_db"):
                         env[a.asname or a.name] = "pg"
@@ -154,8 +118,6 @@ def scan_file(path: str, rel: str, domain: str, owned: set[str]) -> list[dict]:
                         env[item.optional_vars.id] = origin_of(item.context_expr, env)
         return env
 
-    # 参数来源传播（不动点）：调用方把 pg 游标按位传给本文件函数时，标记该形参为 pg。
-    # 取代旧实现「函数体赋值泄入模块环境」的隐式跨函数传播，消除兄弟作用域混叠。
     pg_params: dict[tuple[str, str], set[str]] = {}
     seeds: dict[str, dict[str, str]] = {}
     for _ in range(5):

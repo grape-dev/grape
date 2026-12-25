@@ -1,16 +1,3 @@
-"""Issue #979: 场景节点 skill_id 权威化（三档同名派发锁定）+ PR 订阅补 user_id。
-
-验证点：
-  1. 三档（official/repo/user）同名技能并存时，resolve_skill_dispatch 按
-     skill_id 直查命中各自档位（id 权威）；id 失效/缺失按名字降级
-     （user→repo→official）且 degraded=True + warning 日志；
-  2. PR 订阅路径补 user_id：同名个人技能在传入 user_id 时解析到 user scope
-     （不传 user_id 则落 official，证明 user_id 生效）；场景节点 skill_id
-     可经 resolve_scene_node_skill_id 读取；
-  3. 老场景（仅 skill_name）派发结果与既有 resolve_skill_id 名字解析一致
-     （行为兼容）且日志出现降级 warning；
-  4. migration backfill：仅含 skill_name 的存量场景节点写回 skill_id。
-"""
 
 import json
 
@@ -67,7 +54,6 @@ def _cleanup_user(uname):
 
 class TestTripleScopeIdLock:
     def test_id_authoritative_over_same_name(self, caplog):
-        """三档同名并存：skill_id 直查各自命中，id 权威覆盖名字规则。"""
         ua = _mk_user()
         sname = f"clash979_{uuid.uuid4().hex[:6]}"
         rk = "gitcode:org/test979"
@@ -87,7 +73,6 @@ class TestTripleScopeIdLock:
             _cleanup_user(ua["username"])
 
     def test_invalid_id_degrades_by_name_with_warning(self, caplog):
-        """skill_id 失效 → 名字降级（repo→official，Issue #3789 不含 user）+ warning。"""
         ua = _mk_user()
         sname = f"clash979_{uuid.uuid4().hex[:6]}"
         rk = "gitcode:org/test979"
@@ -97,7 +82,6 @@ class TestTripleScopeIdLock:
             with caplog.at_level("WARNING"):
                 res = udb.resolve_skill_dispatch(sname, 987654321, repo_key=rk,
                                                  user_id=ua["id"], scene_id="s979", node_tag="issue")
-            # Issue #3789：降级走 repo→official，同名 user 档不得被误绑
             assert res["skill_id"] == sid_o
             assert res["degraded"] is True
             assert res["skill_source"] == "name_degraded"
@@ -109,8 +93,6 @@ class TestTripleScopeIdLock:
 
 class TestPrSubscriptionUserId:
     def test_user_scope_not_bound_on_degrade(self):
-        """PR 订阅降级口径（Issue #3789）：同名 official+user 一律命中 official，
-        不再因 user_id 回退 user 档（repo 级场景禁止 user 档技能）。"""
         ua = _mk_user()
         sname = f"prsub979_{uuid.uuid4().hex[:6]}"
         rk = "gitcode:org/test979"
@@ -128,7 +110,6 @@ class TestPrSubscriptionUserId:
             _cleanup_user(ua["username"])
 
     def test_scene_node_skill_id_read_and_dispatch(self):
-        """场景节点持久化 skill_id → resolve_scene_node_skill_id 可读，派发 id 命中。"""
         ua = _mk_user()
         sname = f"node979_{uuid.uuid4().hex[:6]}"
         rk = "gitcode:org/test979"
@@ -145,7 +126,6 @@ class TestPrSubscriptionUserId:
             assert node and node.get("skill_id") == sid_u
             got = event_pipeline.resolve_scene_node_skill_id(rk, "qa", scene_id=scene_id)
             assert got == sid_u
-            # 派发：id 权威命中 user 档（即使不传 user_id 也不落 official）
             res = udb.resolve_skill_dispatch(sname, got, repo_key=rk)
             assert res["skill_id"] == sid_u and res["degraded"] is False
             assert res["skill_id"] != sid_o
@@ -158,11 +138,6 @@ class TestPrSubscriptionUserId:
 
 class TestLegacySceneCompat:
     def test_name_only_node_degrades_same_as_before(self, caplog):
-        """老场景（存量行只存 skill_name）：结果与 resolve_skill_id 名字解析一致 + warning。
-
-        Issue #3914 E 之后保存链路「存名必存 id」（create_custom_scene 会回填 skill_id），
-        故老场景行必须直接写库模拟——经保存链路写入的节点已带 id，不再代表存量形态。
-        """
         ua = _mk_user()
         sname = f"legacy979_{uuid.uuid4().hex[:6]}"
         rk = "gitcode:org/test979"
@@ -171,7 +146,6 @@ class TestLegacySceneCompat:
             sid_r = _insert_scope_skill(sname, "repo", rk)
             sid_o = _insert_scope_skill(sname, "official", "")
             nodes = [{"id": "n1", "tag": "issue", "skill": sname, "enabled": True}]
-            # 直接写库：模拟 Issue #3914 E 之前落库的「只存名字」存量场景
             with db_lock:
                 _cur = db.cursor()
                 _cur.execute(
@@ -181,7 +155,6 @@ class TestLegacySceneCompat:
                     (scene_id, scene_id, "", rk, json.dumps(nodes), "", "now", "now"))
                 assert _cur.rowcount == 1
                 db.commit()
-            # 节点无 skill_id → 0（老场景）
             assert event_pipeline.resolve_scene_node_skill_id(rk, "issue", scene_id=scene_id) == 0
             with caplog.at_level("WARNING"):
                 res = udb.resolve_skill_dispatch(sname, 0, repo_key=rk, user_id=ua["id"],
@@ -199,17 +172,14 @@ class TestLegacySceneCompat:
             _cleanup_user(ua["username"])
 
     def test_migration_backfills_skill_id(self):
-        """migration：仅名字的存量节点按场景口径（repo→official，Issue #4040）写回。"""
         ua = _mk_user()
         sname = f"mig979_{uuid.uuid4().hex[:6]}"
         rk = "gitcode:org/test979"
         scene_id = f"sc979_{uuid.uuid4().hex[:8]}"
-        # unified_user_mapping.user_id 为 INTEGER，账号 id 现为 UUID 字符串 → 用稳定整数模拟
         num_uid = uuid.uuid4().int % 2000000000 + 1000000
         try:
             sid_u = _insert_scope_skill(sname, "user", str(num_uid))
             sid_o = _insert_scope_skill(sname, "official", "")
-            # 造存量行：created_by 映射到 num_uid（unified_user_mapping）
             with db_lock:
                 db.cursor().execute(
                     "INSERT INTO unified_user_mapping (user_id, gitcode_user) VALUES (?,?)",
@@ -230,10 +200,8 @@ class TestLegacySceneCompat:
                     "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id=?",
                     (scene_id,)).fetchone()
             mig_nodes = json.loads(row[0])
-            # Issue #4040：场景语境按名禁个人档 → 同名 user+official 命中 official
             assert mig_nodes[0].get("skill_id") == sid_o
             assert mig_nodes[0].get("skill_id") != sid_u
-            # 幂等：再跑不变
             _fn_scene_nodes_skill_id_backfill()
             with db_lock:
                 row2 = db.cursor().execute(
@@ -248,11 +216,6 @@ class TestLegacySceneCompat:
                 db.commit()
             _cleanup_user(ua["username"])
 
-# ---------------------------------------------------------------------------
-# QA 复审补充：管线级集成测试（PR-sub 分支与 issue 场景覆盖分支，event_pipeline
-# run_pipeline 主路由端到端）+ backfill scene_market repo 档 + get_node_by_tag
-# user_id（个人场景节点查找）
-# ---------------------------------------------------------------------------
 from unittest.mock import patch
 
 _TEST_REPO = "gitcode:owner979/repo"
@@ -332,7 +295,6 @@ def _make_issue_note_raw(issue_num, note_id=1):
     }).encode()
 
 def _run_hook(raw, headers, account="owner979/repo"):
-    """走 run_pipeline 主路由，捕获 enqueue_task 全量 kwargs（skill_id 断言用）。"""
     import src.domains.runtime.pipeline.event_pipeline as ep
     from contextlib import ExitStack
     captured = []
@@ -360,8 +322,6 @@ def _run_hook(raw, headers, account="owner979/repo"):
     return captured
 
 class TestPRSubPipelineIntegration:
-    """PR 订阅派发分支（run_pipeline _is_pr_sub）端到端：节点 skill_id 权威 +
-    user_id 补传；降级（无 id）时 #657 门禁仍生效。"""
 
     @pytest.fixture(autouse=True)
     def _setup(self):
@@ -372,11 +332,6 @@ class TestPRSubPipelineIntegration:
         _integration_clean()
 
     def test_pr_sub_node_skill_id_authoritative_dispatch(self):
-        """节点带 skill_id（repo 档）→ 入队 skill_id/skill_path 命中 repo 档。
-
-        Issue #1758：显式 skill_id 仍需 scope 校验，故这里用 repo 档验证
-        “id 权威覆盖同名 official”而不是 user 档。
-        """
         sname = f"pip979_{uuid.uuid4().hex[:6]}"
         scene_id = f"sc979p_{uuid.uuid4().hex[:8]}"
         try:
@@ -408,8 +363,6 @@ class TestPRSubPipelineIntegration:
         strict=False,
     )
     def test_pr_sub_legacy_node_user_scope_only_fail_fast(self):
-        """老场景（无 skill_id）+ 技能仅 user scope（他人）→ 降级解析为空 →
-        #657 名字级门禁 fail-fast，不入队。"""
         sname = f"pip979f_{uuid.uuid4().hex[:6]}"
         scene_id = f"sc979q_{uuid.uuid4().hex[:8]}"
         try:
@@ -429,8 +382,6 @@ class TestPRSubPipelineIntegration:
             _delete_skills(sname)
 
 class TestIssueSceneOverrideIntegration:
-    """issue 场景覆盖分支（run_pipeline plugin override）端到端：节点 skill_id
-    权威（repo 档可覆盖同名 official）；Issue #4041 起显式有效 user 档 skill_id 放行。"""
 
     @pytest.fixture(autouse=True)
     def _setup(self):
@@ -459,8 +410,6 @@ class TestIssueSceneOverrideIntegration:
             db.commit()
 
     def test_issue_scene_node_skill_id_overrides_official(self):
-        """三档同名（official+repo）：节点 skill_id 指向 repo 档 → 覆盖分支
-        入队 skill_id 命中 repo 档（不落 official）。"""
         sname = f"ovr979_{uuid.uuid4().hex[:6]}"
         scene_id = f"sc979o_{uuid.uuid4().hex[:8]}"
         try:
@@ -481,7 +430,6 @@ class TestIssueSceneOverrideIntegration:
             _delete_skills(sname)
 
     def test_issue_scene_explicit_user_skill_id_dispatched(self):
-        """Issue #4041：显式有效 user 档 skill_id 放行，派发携带该 skill_id（按名仍拒绝）。"""
         sname = f"ovr979g_{uuid.uuid4().hex[:6]}"
         scene_id = f"sc979g_{uuid.uuid4().hex[:8]}"
         try:
@@ -505,8 +453,6 @@ class TestIssueSceneOverrideIntegration:
             _delete_skills(sname)
 
 class TestUserMarketSceneNodeLookup:
-    """QA④：get_node_by_tag 的 user_id 生效——个人场景（scene_market
-    scope='user'）节点可查到，不再静默走降级。"""
 
     def test_get_node_by_tag_user_market_scene(self):
         ua = _mk_user()
@@ -523,13 +469,11 @@ class TestUserMarketSceneNodeLookup:
                     "is_active, repo_key) VALUES (?, 'user', 'user', ?, ?, 1, '')",
                     (scene_id, ua["id"], json.dumps(nodes)))
                 db.commit()
-            # 传 user_id → 命中个人场景节点
             node = get_node_by_tag(scene_id, "issue", repo_key=rk, user_id=ua["id"])
             assert node and node.get("skill_id") == sid_u
             got = event_pipeline.resolve_scene_node_skill_id(
                 rk, "issue", scene_id=scene_id, user_id=ua["id"])
             assert got == sid_u
-            # 不传 user_id → 个人场景查不到（回退 pipelines.json 无此节点）
             node2 = get_node_by_tag(scene_id, "issue", repo_key=rk)
             assert node2 is None or node2.get("skill_id") != sid_u
         finally:
@@ -540,8 +484,6 @@ class TestUserMarketSceneNodeLookup:
             _cleanup_user(ua["username"])
 
 class TestMarketBackfillRepoScope:
-    """QA③：backfill 对 scene_market scope='repo' 行按行内 repo_key 解析 repo 档
-    （此前空 repo_key 漏 repo 档）。"""
 
     def test_market_repo_row_backfills_repo_scope_skill(self):
         sname = f"mkt979_{uuid.uuid4().hex[:6]}"

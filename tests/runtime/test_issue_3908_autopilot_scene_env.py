@@ -1,25 +1,15 @@
-"""Issue #3908: autopilot 合成 seq 在场景校正链路不得查 events / 产生 WARNING。
-
-覆盖 Spec 验收：
-1. `_pr_subscription_state()` 对 `event_seq >= AUTOPILOT_EVENT_SEQ_BASE` 直接判 False，
-   不执行 events 查询、不打 `events row missing` / `events lookup failed` WARNING；
-2. autopilot 合成回链键（`autopilot-<字母>`）在 `reconcile_task_scene_env()` 静默跳过，
-   仅 debug 记录，不改写 `GRAPE_SCENE_ID`、不产生 WARNING；
-3. autopilot 高位 seq + 真实 Issue 编号仍走正常场景校正（受损功能恢复）；
-4. 普通任务真实 events 行缺失仍打 WARNING 并保留快照（#1745 语义不回退）。
-"""
 import os
 import sys
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.issue_ident import (  # noqa: E402
+from src.kernel.issue_ident import (
     AUTOPILOT_EVENT_SEQ_BASE, is_autopilot_event_seq, is_autopilot_issue_ref,
 )
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:org/scene3908"
 N = 39081

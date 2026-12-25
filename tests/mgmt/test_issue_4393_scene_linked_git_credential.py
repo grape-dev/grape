@@ -1,8 +1,3 @@
-"""Issue #4393：会话任务绑定场景的 linked_repos 解析。
-
-换券作用域 = 本仓 ∪ 场景关联仓库。本组用例锁「会话 → 任务 → issue → 场景 →
-linked_repos」解析链，以及解析异常一律降级为空集合（保持原单仓作用域，不放宽）。
-"""
 from __future__ import annotations
 
 import json
@@ -33,7 +28,6 @@ def _wire(monkeypatch, *, task_row=("123", REPO_KEY), scene_id="scene-1",
     monkeypatch.setattr(session_store, "resolve_scene_id", _resolve)
     monkeypatch.setattr(mgmt.public, "scene_linked_repos_any",
                         lambda sid, rk: scene_row)
-    # 目标仓解析不应真的打网络读正文/读场景选项：本组只锁「会话→任务→场景」链路。
     monkeypatch.setattr(session_store, "get_scene_advanced_options",
                         lambda repo_key, scene_id: {})
     monkeypatch.setattr(trd, "fetch_issue_body", lambda *a, **k: "")
@@ -95,7 +89,6 @@ def test_takeover_session_key_prefix_is_stripped(monkeypatch):
 
 
 def test_numeric_task_id_is_accepted(monkeypatch):
-    """agent_tasks.id 可能是整数，session_key 由 str() 传入也必须能查。"""
     captured = {}
 
     def _task(task_id):

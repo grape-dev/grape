@@ -1,10 +1,3 @@
-"""Issue #3759：managed_repos 的 VCS 熔断台账列（迁移 + mgmt.public 读写 + 列表暴露）。
-
-验收口径：
-- 新增 8 列并用幂等迁移补齐存量库（新装库 DDL 直接带列）；
-- `mgmt.public.set_repo_vcs_health/get_repo_vcs_health` 可在跨域写白名单内往返；
-- 仓库列表把 `vcs_missing` 暴露给前端标红（孤儿仓库卡运维可见）。
-"""
 import os
 import sys
 
@@ -12,7 +5,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 TABLE = "managed_repos"
 COLS = ("vcs_status", "vcs_missing_since", "vcs_last_error_code", "vcs_last_error_at",
@@ -36,26 +29,14 @@ def test_migration_is_idempotent():
     from src.domains.mgmt.migrations.repo_vcs_health_columns import (
         MIGRATION, add_repo_vcs_health_columns, verify_repo_vcs_health_columns)
 
-    # 202611250005（基线 #4262 renumber 后分配）：原为 202611250001，与
-    # events-cascade / events-payload-mediumtext / payload-guard 三条撞号；
-    # 001 保留给 events-cascade，003/004 分别给 events payload 与 payload-guard。
     assert MIGRATION["version"] == "202611250005"
     assert MIGRATION["domains"] == ("mgmt",)
-    # 列已在位 → 再跑一次零改动且不抛错（盖章后重跑/新库双路径都安全）
     add_repo_vcs_health_columns()
     add_repo_vcs_health_columns()
     verify_repo_vcs_health_columns()
 
 
 def test_migration_registered_literally_and_uniquely():
-    """迁移以**字面量**登记在 db_setup，且号与基线已占用号不撞（复审 Required 1）。
-
-    为什么锁死：字面量登记 + 取号前核对基线尖端已占用号，两者缺一都会让
-    「同号被判已执行、DDL 永远不执行」复发（本 PR 第一版取 202611250001 时撞了
-    #3877，当时静态守卫还解析不了 `register_migration(**_MIGRATION)` 展开式；
-    基线 #4262 已补上展开式解析，但字面量仍是本仓约定——迁移号在注册处可读，
-    取号核对无需跳转模块）。
-    """
     import pathlib
     import re
 
@@ -72,7 +53,6 @@ def test_migration_registered_literally_and_uniquely():
 
 
 def _seed_repo():
-    """直接用主库连接插入仓库卡（`ensure_repo_row` 只在三库拓扑可用）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM user_repos WHERE repo_key=?", (RK,))
@@ -104,8 +84,6 @@ def test_public_accessors_roundtrip():
     assert row["vcs_last_error_code"] == "404"
     assert int(row["vcs_fail_count"]) == 3
 
-    # 幂等：重复写同值不改变结果（SQLite 的 rowcount 计匹配行，MySQL 计变更行，
-    # 故这里断言状态不变而不是 0 行）
     set_repo_vcs_health(RK, {"vcs_status": "vcs_missing"})
     assert get_repo_vcs_health(RK)["vcs_status"] == "vcs_missing"
 
@@ -147,7 +125,6 @@ def test_managed_repo_list_exposes_vcs_missing():
 
 
 def test_ops_reset_clears_ledger_through_mgmt(monkeypatch):
-    """运维 reset：台账由 mgmt 侧直接清除（不跨域回写），before/after 可读。"""
     from src.domains.mgmt.migrations.repo_vcs_health_columns import (
         add_repo_vcs_health_columns)
     from src.domains.mgmt.public import get_repo_vcs_health, set_repo_vcs_health
@@ -163,7 +140,6 @@ def test_ops_reset_clears_ledger_through_mgmt(monkeypatch):
         "src.domains.mgmt.user.db.resolve_managed_repo_key", lambda o, r: RK)
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda user, rk: True)
 
-    # C3（PR #2157 架构守护）：运维写操作必须落审计（操作者 + before/after）
     audits: list = []
     import src.domains.mgmt.auth.audit as audit_mod
     monkeypatch.setattr(audit_mod, "log_audit",

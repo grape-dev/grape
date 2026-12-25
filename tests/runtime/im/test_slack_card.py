@@ -1,13 +1,3 @@
-"""Slack 卡片测试（Issue #1309 §8.4 / §8.5）——Block Kit 映射与上限降级。
-
-覆盖：
-  - Card IR → Block Kit（标题/文本/字段/分隔线/按钮/页脚）；
-  - `section.text` 3000 字符切分（超长文本不丢内容）；
-  - **>25 按钮降级**为「回复 `/cmd`」文本并计 `card_action_unsupported`；
-  - 50 blocks 上限守卫；
-  - 动作往返：renderer 写出的 value → `block_actions` → `/bind 2`（同一份 `_handle_selection`）；
-  - egress 走 slack renderer（payload=blocks，degraded 归因透传）。
-"""
 from src.domains.runtime.im.adapters.slack.cards import (
     MAX_ACTION_ELEMENTS,
     MAX_BLOCKS,
@@ -42,7 +32,6 @@ def _button_actions(value=None):
     return out
 
 
-# ── 基础映射 ───────────────────────────────────────────────
 
 def test_render_basic_blocks():
     card = Card(
@@ -79,7 +68,6 @@ def test_render_splits_long_section():
 
 
 def test_render_splits_long_field_under_2000():
-    """section.fields 每字段硬上限 2000（超长拆字段，不发出被拒 payload）。"""
     value = "值" * (MAX_FIELD_CHARS * 2 + 10)
     rendered = RENDERER.render(Card(blocks=(fields_block(("说明", value)),)))
     fields = [f for b in rendered.payload["blocks"] if b["type"] == "section"
@@ -120,7 +108,6 @@ def test_render_footer_context():
     assert any("回复编号选择" in b["elements"][0]["text"] for b in footer)
 
 
-# ── 上限与降级 ─────────────────────────────────────────────
 
 def test_over_25_buttons_degrade_to_text_hint():
     actions = [Action(id="bind", label=f"仓库{i}", params={"num": i}) for i in range(1, 31)]
@@ -132,8 +119,8 @@ def test_over_25_buttons_degrade_to_text_hint():
              if b["type"] == "section" and "回复 `" in (b.get("text") or {}).get("text", "")]
     assert hints, rendered.payload["blocks"]
     hint_text = hints[0]["text"]["text"]
-    assert "/bind 26" in hint_text           # 第 26 个起降级为命令提示
-    assert "仓库26" in hint_text             # 动作语义不丢
+    assert "/bind 26" in hint_text
+    assert "仓库26" in hint_text
 
 
 def test_max_blocks_guard_degrades_without_losing_content():
@@ -154,7 +141,6 @@ def test_empty_card_degrades_to_fallback_reason():
     assert "card_text_fallback" in rendered.degraded
 
 
-# ── 回调往返 ───────────────────────────────────────────────
 
 def test_button_value_roundtrips_to_command():
     card = Card(blocks=(row_block(
@@ -181,7 +167,6 @@ def test_action_payload_matches_renderer_value():
     ) == action_payload(action)
 
 
-# ── egress 集成（renderer 注入 + degraded 归因）─────────────
 
 def test_egress_renders_card_to_blocks_and_keeps_degraded():
     from src.domains.runtime.im.engine.egress import HandlerEgress
@@ -205,10 +190,6 @@ def test_slack_capability_self_check_is_clean():
     assert self_check_card_capabilities({"slack": SLACK_CAPABILITIES}) == []
 
 
-# ── 回归：Slack blocks 载荷不得被空内容护栏误判 ────────────────
-# 线上故障（2026-11-09）：/repo 等所有卡片恒报「当前渠道不支持卡片消息」。
-# 根因：_card_payload_empty 不认识 {"blocks":[...]}，fallback 的 _flatten_card
-# 只抽 lark header/elements → 恒返回空串 → 有内容的卡片被判空拦截。
 
 def test_slack_blocks_payload_is_not_treated_as_empty():
     from src.domains.runtime.im.engine.egress import _card_payload_empty

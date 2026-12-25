@@ -1,16 +1,3 @@
-"""渠道族 + repo_credentials 的 DDL 归位守卫（2026-11-15）。
-
-背景：渠道 7 张表的建表语句此前只存在于 `scripts/migrations/001_channel_tables.py`，
-每个进程启动都自己建一份 → 三库模式下 mgmt/runtime/insight 各有一张同名基表
-（演练库实测 17 个重复副本）。`grape_t_repo_credentials` 的 DDL 则留在
-`src/api/db_setup.py` 的迁移函数里，而属主是 insight。
-
-本文件钉住：
-- 7 张渠道表的 DDL 在 owner 域（`src/domains/mgmt/schema_ddl.py`），并进入 `_NEW_TABLES`；
-- `scripts/migrations/001` 引用同一份常量（不再自带副本，杜绝再次分裂）；
-- `repo_credentials` 的 DDL 文本由 insight 域提供；
-- 建表收敛闸门 `db_name_domain()`：单库（None）照建，分库只由 owner 建。
-"""
 import sqlite3
 
 import pytest
@@ -43,7 +30,6 @@ def test_channel_tables_registered_in_new_tables():
 
 
 def test_migration_001_reuses_owner_ddl():
-    """001 迁移不得再内联建表语句（否则 owner 域又不是唯一来源）。"""
     import pathlib
     src = (pathlib.Path(__file__).resolve().parents[2]
            / "scripts" / "migrations" / "001_channel_tables.py").read_text(encoding="utf-8")
@@ -55,9 +41,6 @@ def test_repo_credentials_ddl_lives_in_insight_domain():
     from src.api import db_setup
     from src.domains.insight.schema_ddl import _REPO_CREDENTIALS_DDL
     assert "grape_t_repo_credentials" in _REPO_CREDENTIALS_DDL
-    fn_src = db_setup._fn_create_repo_credentials_table.__doc__ or ""
-    assert "D99" in fn_src  # 迁移函数仍保留语义说明
-    # 迁移函数体只引用常量，不再内联 CREATE TABLE
     import inspect
     body = inspect.getsource(db_setup._fn_create_repo_credentials_table)
     assert "_REPO_CREDENTIALS_DDL" in body
@@ -85,7 +68,7 @@ def test_ensure_channel_tables_creates_all_in_sqlite():
     ("grape_mgmt_db", "mgmt"),
     ("grape_stage_runtime", "runtime"),
     ("grape_stage_insight", "insight"),
-    ("grape_ljt_db", None),      # 单库/共享库 → 每个进程都是 owner
+    ("grape_ljt_db", None),
     ("", None),
 ])
 def test_db_name_domain(monkeypatch, db_name, expected):

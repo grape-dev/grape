@@ -1,4 +1,3 @@
-"""兼容修复：存量 Provider 的 provider_workers 绑定回填回归。"""
 from __future__ import annotations
 
 import sqlite3
@@ -46,19 +45,16 @@ def test_backfill_adds_primary_for_legacy_provider_and_is_idempotent():
         pid, cid, role, created_by, created_at = rows[0]
         assert (pid, cid, role, created_by) == ("p-legacy", 101, "primary", "legacy-backfill")
         assert created_at
-        # 旧语义字段保留：runtime_credential_id 不被改写，回填只新增绑定行。
         legacy = conn.execute(
             "SELECT runtime_credential_id FROM grape_t_sandbox_provider_config "
             "WHERE id='p-legacy'"
         ).fetchone()
         assert legacy == (101,)
-        # runtime_credential_id=0 的 Provider 不生成伪绑定。
         assert conn.execute(
             "SELECT COUNT(*) FROM grape_t_sandbox_provider_workers "
             "WHERE provider_id='p-zero'"
         ).fetchone()[0] == 0
 
-        # 重复迁移：不重复、不覆盖既有绑定。
         ensure_worker_core_schema(conn)
         ensure_worker_core_schema(conn)
         assert conn.execute(
@@ -167,7 +163,6 @@ def test_insert_ignore_dialect_selection(monkeypatch):
     assert worker_core._insert_ignore_prefix(object()) == "INSERT IGNORE"
     sql = worker_core.provider_workers_backfill_sql("INSERT IGNORE")
     assert sql.startswith("INSERT IGNORE INTO grape_t_sandbox_provider_workers")
-    # 回填不得碰 provider_config.created_at（生产 MySQL DATETIME 与 '' 比较会报 1525）。
     assert "NULLIF" not in sql
     assert "provider_config.created_at" not in sql
     assert "runtime_credential_id" in sql
@@ -189,7 +184,6 @@ def test_backfill_migration_failure_is_not_swallowed(monkeypatch):
 
 
 def test_new_migration_202612250001_backfills_after_004_already_stamped():
-    """202612230004 已盖章的库：只跑 pending 新迁移即可完成回填并过后置校验。"""
     from src.api import db_setup
     from src.domains.mgmt.migrations.worker_core import _PROVIDER_WORKERS_DDL
 
@@ -212,7 +206,6 @@ def test_new_migration_202612250001_backfills_after_004_already_stamped():
         conn.execute(_PROVIDER_WORKERS_DDL)
         conn.commit()
 
-        # 回填前 post_check 必须拦截（不允许空跑盖章）。
         with pytest.raises(RuntimeError, match="202612250001 post_check"):
             mig.post_check(conn)
 
@@ -228,7 +221,6 @@ def test_new_migration_202612250001_backfills_after_004_already_stamped():
             "WHERE provider_id='p-zero'"
         ).fetchone()[0] == 0
 
-        # 幂等：重跑不产生重复绑定。
         mig.fn(conn)
         mig.post_check(conn)
         assert conn.execute(
@@ -299,7 +291,6 @@ def test_migration_fails_shared_credential_group_with_no_owned_binding():
     ])
     try:
         conn.execute(_PROVIDER_WORKERS_DDL)
-        # 唯一绑定位被组外 Provider 占用：共享组内两个 Provider 都无归属绑定。
         conn.execute(
             "INSERT INTO grape_t_sandbox_provider_workers "
             "(provider_id, credential_id, role, created_by, created_at) "

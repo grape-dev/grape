@@ -1,11 +1,3 @@
-"""Issue #6626: 删除组织后同一代码仓可被新组织重新关联。
-
-覆盖：
-- 删除组织回收其名下自动仓/手工关联仓归属；
-- 新建组织可重新关联被删组织关联过的仓库；
-- managed_repos.org_id 指向已删除组织（孤儿归属）时读时自愈放行；
-- 仓库仍归属有效组织时继续拦截 REPO_ALREADY_BOUND。
-"""
 from __future__ import annotations
 
 import os
@@ -93,7 +85,6 @@ def _seed_repo(repo_key: str, *, org_id: str, is_org_repo: int = 0) -> None:
 
 
 def _drop_org_row(org_id: str) -> None:
-    """模拟历史残留：仅删组织行，不回收 managed_repos（孤儿归属）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM org_member WHERE org_id=?", (org_id,))
@@ -158,7 +149,6 @@ def test_orphan_org_id_self_heals_on_bind(client):
     assert response.status_code == 200, response.text
     assert _repo_row(REPO_KEY)[0] == target_org
 
-    # 孤儿自动仓归属同样放行，并按目标组织重绑。
     response = _bind(client, target_org, AUTO_REPO_KEY)
     assert response.status_code == 200, response.text
     assert _repo_row(AUTO_REPO_KEY)[0] == target_org

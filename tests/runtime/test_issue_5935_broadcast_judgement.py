@@ -1,17 +1,3 @@
-"""Issue #5935：判死归因与候选探测纳入引擎广播开关。
-
-覆盖 Spec 验收：
-- `_engine_facts` 输出 broadcast_ok 并只在池/非定向语境影响 usable；
-- `_classify_unclaimed_reason` 新增互斥桶 broadcast_disabled（=1 仍 unclaimed）；
-- 定向语境（require_broadcast=False）不误判 broadcast_disabled；
-- `_check_stale_queued_tasks`：「健康分达标但不可认领」按 broadcast_disabled 归因——
-  任何来源（含 auto）都诚实失败且文案指向关闭广播，不再降级改派全局池（Issue #6990）；
-  Issue #6719：scene/显式集合（pool_explicit=1）同样做广播探测，集合内全关广播时报
-  broadcast_disabled（不再误记 unclaimed）；
-- `probe_claim_candidates`：candidate_count 不含广播关闭引擎，broadcast_off_engines 准确，
-  no_broadcast_candidate 非结构性（structural=False）；
-- 旧 schema 缺 broadcast_enabled 列：两处均 fail-open、不抛错。
-"""
 import json
 import os
 import sqlite3
@@ -24,7 +10,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 SID = "is5935"
 TAG = "i5935tag"
@@ -96,7 +82,6 @@ def _row(tid: str):
             "FROM agent_tasks WHERE id=?", (tid,)).fetchone()
 
 
-# ── 1. _engine_facts / _classify_unclaimed_reason ─────────────────────────────
 
 def test_engine_facts_broadcast_only_gates_pool_usable():
     from src.domains.runtime.engine import service as svc
@@ -139,7 +124,6 @@ def test_unclaimed_reason_text_has_broadcast_disabled():
     assert "unclaimed" not in _text, "broadcast_disabled 文案不得再指向 unclaimed"
 
 
-# ── 2. 宽限到期收敛：任何来源诚实失败（Issue #6990 起不再降级） ─────────────
 
 def _patch_healthy(monkeypatch):
     import src.domains.runtime.engine.health_scorer as hs
@@ -147,8 +131,6 @@ def _patch_healthy(monkeypatch):
 
 
 def test_stale_legacy_source_broadcast_off_fails_with_broadcast_reason(monkeypatch):
-    """MR !3073 R1：source='' 历史未标记行（非 scene/directed、explicit=0）仍是纯
-    广播语义 → 广播关闭快速失败 + 文案指向开关（#5935 原口径不变）。"""
     from src.domains.runtime.engine import service as svc
     _patch_healthy(monkeypatch)
     _mk_engine(59353, broadcast=0)
@@ -166,8 +148,6 @@ def test_stale_legacy_source_broadcast_off_fails_with_broadcast_reason(monkeypat
 
 
 def test_stale_scene_broadcast_off_reports_broadcast_disabled(monkeypatch):
-    """Issue #6719：source=scene 是显式圈定集合，归因侧同样执行广播探测——集合内
-    引擎全部关闭广播时统一输出 broadcast_disabled（不再误记 unclaimed）。"""
     from src.domains.runtime.engine import service as svc
     _patch_healthy(monkeypatch)
     monkeypatch.setattr(svc, "_UNCLAIMED_GRACE_SECONDS", 0)
@@ -187,24 +167,15 @@ def test_stale_scene_broadcast_off_reports_broadcast_disabled(monkeypatch):
 
 
 def test_stale_scene_explicit_busy_engine_survives_and_gets_claimed(monkeypatch):
-    """MR !3073 R1（平台验证用例）：source=scene + pool_explicit=1 + 广播关闭 +
-    引擎满载 → 超时扫描不得把任务判死为 broadcast_disabled；槽位释放后引擎
-    （广播关闭）仍可认领该显式集合任务。
-
-    认领侧 #5978 explicit_only 分支本就放行该类任务；判死归因侧此前按
-    require_broadcast=True 误判 broadcast_disabled → 任务被杀但引擎本来能接。
-    """
     from src.domains.runtime.engine import service as svc
     _patch_healthy(monkeypatch)
     _mk_engine(59363, broadcast=0, max_concurrent=1)
-    # 占满唯一并发槽：另一条 running 任务钉在该引擎上。
     _mk_task("t_i5935_busy", pool=None, source="", runtime_id=59363,
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 120, isid=SID + "-busy")
     with db_lock:
         c = db.cursor()
         c.execute("UPDATE agent_tasks SET status='running' WHERE id='t_i5935_busy'")
         db.commit()
-    # 目标任务：scene 显式集合，等待窗口已过（120s）但未到硬判死窗口（900s）。
     _mk_task("t_i5935_claim", pool=[59363], source="scene", explicit=1,
              ago=svc._STALE_QUEUED_THRESHOLD + 60, isid=SID + "-claim")
 
@@ -215,7 +186,6 @@ def test_stale_scene_explicit_busy_engine_survives_and_gets_claimed(monkeypatch)
     assert status == "queued", f"满载等待中的显式集合任务不得被判死，实际 {status}: {msg}"
     assert "broadcast_disabled" not in msg, f"不得误判广播关闭判死，实际: {msg}"
 
-    # 槽位释放 → 广播关闭的引擎认领该显式集合任务。
     with db_lock:
         c = db.cursor()
         c.execute("UPDATE agent_tasks SET status='completed' WHERE id='t_i5935_busy'")
@@ -226,8 +196,6 @@ def test_stale_scene_explicit_busy_engine_survives_and_gets_claimed(monkeypatch)
 
 
 def test_stale_auto_broadcast_off_fails_with_binding_kept(monkeypatch):
-    """Issue #6990：auto 绑定关闭广播不再降级改派全局池——按 broadcast_disabled 诚实
-    失败，pool_engine_source 保持 auto、绑定不撕，失败含逐引擎归因。"""
     from src.domains.runtime.engine import service as svc
     _patch_healthy(monkeypatch)
     _mk_engine(59354, broadcast=0)
@@ -253,8 +221,6 @@ def test_stale_directed_broadcast_off_not_misjudged(monkeypatch):
     _mk_task("t_i5935_directed", pool=[59355], source="directed", runtime_id=59355,
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60, isid=SID + "-directed")
 
-    # 定向任务：广播关闭不影响认领 → 归因不得为 broadcast_disabled；先授予宽限/或直接
-    # 走 unclaimed 口径。
     svc._check_stale_queued_tasks()
     svc._check_stale_queued_tasks()
 
@@ -269,9 +235,6 @@ def test_stale_negative_runtime_id_not_treated_as_directed(monkeypatch):
     from src.domains.runtime.engine import service as svc
     _patch_healthy(monkeypatch)
     _mk_engine(59361, broadcast=0)
-    # runtime_id 为负是脏值，不得被当成定向（Spec 写 runtime_id>0 才是定向），
-    # 否则会把广播关闭误判为可定向认领而漏掉归因。MR !3073 R1 后 source=scene
-    # 本身已是显式（判 1），该用例改用 source='' 隔离「负 runtime_id」这一变量。
     _mk_task("t_i5935_neg", pool=[59361], source="", runtime_id=-1,
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60, isid=SID + "-neg")
 
@@ -283,7 +246,6 @@ def test_stale_negative_runtime_id_not_treated_as_directed(monkeypatch):
     assert "broadcast_disabled" in msg, f"负 runtime_id 应按非定向归因，实际: {msg}"
 
 
-# ── 3. 候选探测 ─────────────────────────────────────────────────────────────
 
 def test_probe_excludes_broadcast_off_from_candidate_count():
     from src.domains.runtime.engine import queue_starve as qs
@@ -330,7 +292,6 @@ def test_timeout_text_broadcast_off_not_self_contradictory():
 def test_empty_broadcast_value_fail_open_matches_probe():
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import queue_starve as qs
-    # 空串是脏值：Python 归因/认领与 probe SQL 必须都 fail-open 成「参与广播」。
     _mk_engine(59360, broadcast="")
     with db_lock:
         c = db.cursor()
@@ -343,10 +304,8 @@ def test_empty_broadcast_value_fail_open_matches_probe():
     assert probe.broadcast_off_engines == 0
 
 
-# ── 4. 旧 schema 缺列 fail-open ──────────────────────────────────────────────
 
 def _legacy_db():
-    """最小旧 schema：agent_runtimes / engine_capabilities 无 broadcast_enabled。"""
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE agent_runtimes (id INTEGER PRIMARY KEY, name TEXT, status TEXT, "

@@ -1,4 +1,3 @@
-"""Batch role capability / key binding APIs must query once and surface failures."""
 
 from __future__ import annotations
 
@@ -104,7 +103,6 @@ def test_batch_query_count_does_not_grow_with_role_count(tmp_path, monkeypatch):
         out = service.bundle_capability_details_batch(codes, "acme")
         assert set(out) == set(codes)
         assert all(i["code"] == "repo.code.read" for v in out.values() for i in v["items"])
-        # bundle 列表 + 能力目录 + bundle_capability 批量，共 3 次，不随角色数线性增长
         assert proxy.calls <= 3
     finally:
         db.reset()

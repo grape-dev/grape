@@ -1,18 +1,3 @@
-"""fix 1：binding_repair 迁移（202612230007）的 P0 回归。
-
-审查结论（P0）：
-1. ``grape_t_engine_template_binding`` 建唯一索引前**没有去重** → 存量重复直接
-   1062、迁移失败（且当时是「静默跳过」式吞错）；
-2. 模板去重集合带 ``template_id<>''`` 过滤，而唯一索引与 post_check 不带 → 空
-   ``template_id`` 重复行让三处永远对不上（建索引撞 1062 / post_check 永红）；
-3. 建索引吞所有「duplicate key name / already exists」，把真 1062 也吞了。
-
-本文件在独立 SQLite 库上直接跑迁移函数：
-- 两表都按 MAX(id) 去重，且空 template_id 也参与去重；
-- 去重留下的悬空 binding 被清掉；
-- post_check 通过（三处同口径）；
-- 1061 幂等放行；1062 显式报冲突键（含索引名）而不是静默跳过。
-"""
 import json
 import sqlite3
 
@@ -71,7 +56,6 @@ def _verify(conn):
 
 
 def test_template_dedupe_keeps_max_id_including_empty_template_id(conn):
-    """空 template_id 与正常 template_id 同一口径：只留 MAX(id)。"""
     _tpl(conn, "202601010000000001", "p1", "")
     _tpl(conn, "202601010000000002", "p1", "")
     _tpl(conn, "202601010000000003", "p1", "tid-1")
@@ -82,7 +66,6 @@ def test_template_dedupe_keeps_max_id_including_empty_template_id(conn):
 
 
 def test_binding_dedupe_keeps_max_id(conn):
-    """三元组同键只留 MAX(id)；不同三元组的行不受影响。"""
     _tpl(conn, "202601010000000001", "p1", "tid-1")
     _bind(conn, "bind-a", "p1", "engine-x", "202601010000000001")
     _bind(conn, "bind-b", "p1", "engine-x", "202601010000000001")
@@ -93,8 +76,7 @@ def test_binding_dedupe_keeps_max_id(conn):
 
 
 def test_dedupe_clears_dangling_bindings(conn):
-    """模板去重删掉的 id，其 binding 必须一起清（否则留下幽灵绑定）。"""
-    _tpl(conn, "202601010000000001", "p1", "tid-1")   # 被去重删掉（保留 MAX）
+    _tpl(conn, "202601010000000001", "p1", "tid-1")
     _tpl(conn, "202601010000000002", "p1", "tid-1")
     _bind(conn, "bind-ghost", "p1", "engine-x", "202601010000000001")
     _bind(conn, "bind-keep", "p1", "engine-x", "202601010000000002")
@@ -104,17 +86,15 @@ def test_dedupe_clears_dangling_bindings(conn):
 
 
 def test_post_check_passes_after_repair(conn):
-    """三处同口径：跑完迁移后 post_check 必须过（旧实现空 template_id 会永红）。"""
     _tpl(conn, "202601010000000001", "p1", "")
     _tpl(conn, "202601010000000002", "p1", "")
     _bind(conn, "bind-a", "p1", "engine-x", "202601010000000002")
     _bind(conn, "bind-b", "p1", "engine-x", "202601010000000002")
     _run(conn)
-    _verify(conn)  # 不抛即通过
+    _verify(conn)
 
 
 def test_engine_probe_isomorphism_and_status_normalization(conn):
-    """既有行为不回退：engines 归一 + 空 status → active + probe 同构。"""
     _tpl(conn, "202601010000000001", "p1", "tid-1",
          engines=json.dumps([{"engine": "hermes"}, "opencode", "hermes"]), probe="")
     _bind(conn, "bind-a", "p1", "engine-x", "202601010000000001", status="")
@@ -127,7 +107,6 @@ def test_engine_probe_isomorphism_and_status_normalization(conn):
 
 
 class _Cursor:
-    """最小游标替身：只对指定 SQL 抛异常，其余转发给真游标。"""
 
     def __init__(self, real, boom_sql, exc):
         self._real = real
@@ -147,16 +126,14 @@ class _Cursor:
 
 
 def test_1061_is_idempotent_and_swallowed(conn):
-    """索引已存在（1061 Duplicate key name）→ 幂等放行，不报错。"""
     from src.domains.mgmt.migrations.binding_repair import UNIQUE_INDEXES, create_unique_index
     boom = Exception(1061, "Duplicate key name 'uq_engine_template_binding'")
     cur = _Cursor(conn.cursor(), "CREATE UNIQUE INDEX", boom)
     for name, _table, ddl in UNIQUE_INDEXES:
-        create_unique_index(cur, name, ddl)  # 不抛
+        create_unique_index(cur, name, ddl)
 
 
 def test_1062_reports_conflicting_key(conn):
-    """真 1062（仍有重复键）必须报冲突键并中断，不静默盖章。"""
     from src.domains.mgmt.migrations.binding_repair import UNIQUE_INDEXES, create_unique_index
     boom = Exception(1062, "Duplicate entry 'p1-tid-1' for key 'uq_sandbox_template_provider_template'")
     cur = _Cursor(conn.cursor(), "CREATE UNIQUE INDEX", boom)
@@ -169,7 +146,6 @@ def test_1062_reports_conflicting_key(conn):
 
 
 def test_unknown_error_still_raises(conn):
-    """非 1061/1062 的异常原样抛出（不把别的问题当幂等）。"""
     from src.domains.mgmt.migrations.binding_repair import create_unique_index
     boom = Exception(1146, "Table 'x' doesn't exist")
     cur = _Cursor(conn.cursor(), "CREATE UNIQUE INDEX", boom)
