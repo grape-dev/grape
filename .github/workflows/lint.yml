@@ -170,6 +170,9 @@ jobs:
         # 凭据名/平台名顶替）时本 step 变红。
         run: |
           python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
+      - name: "Issue #7991 sandbox template probe chain regression (pytest)"
+        run: |
+          python -m pytest -q tests/mgmt/test_issue7991_template_chain.py
       - name: "Issue #7374 chat conversation soft-delete regression (pytest)"
         # 守卫不变式：软删留痕/列表隐藏/消息保留、ensure-issue 不复活、IM 指针与
         # issue 引用断开、已删会话读写统一 404；任一退化即变红。

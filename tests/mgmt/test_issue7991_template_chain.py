@@ -80,8 +80,8 @@ def test_scan_new_user_template_policy_and_tombstone():
 
 def test_manual_binding_preserved_and_unbind_suppressed(monkeypatch):
     from src.domains.mgmt import public
-    from src.kernel.session_manager import db, db_lock
     from src.kernel.sandbox_uid import new_row_uid
+    from src.kernel.session_manager import db, db_lock
     cid, pid = _mk_cred_provider("user")
     try:
         tpl_db = new_row_uid()
@@ -127,7 +127,7 @@ def test_runtime_report_aligns_scope_tombstone_and_schedules():
         class _C:
             host = "127.0.0.1"
         client = _C()
-        headers = {}
+        headers = {}  # noqa: RUF012 - minimal request stub for the report route
 
     try:
         from src.domains.mgmt import public
@@ -155,8 +155,8 @@ def test_runtime_report_aligns_scope_tombstone_and_schedules():
 
 def test_owner_probe_route_and_delete_tombstone(monkeypatch):
     from src.domains.mgmt.routes import settings as st
-    from src.kernel.session_manager import db, db_lock
     from src.kernel.sandbox_uid import new_row_uid
+    from src.kernel.session_manager import db, db_lock
     cid, pid = _mk_cred_provider("user")
     try:
         tpl_db = new_row_uid()
@@ -187,3 +187,109 @@ def test_owner_probe_route_and_delete_tombstone(monkeypatch):
         assert public.sandbox_template_tombstoned(pid, "ref-probe")
     finally:
         _cleanup(pid, cid)
+
+def test_binding_helpers_portable_placeholders():
+    """Public binding helpers work on the single-db SQLite path (portable placeholders)."""
+    from src.domains.mgmt import public
+    from src.kernel.sandbox_uid import new_row_uid
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+    try:
+        tpl_db = new_row_uid()
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO grape_t_sandbox_templates "
+                "(id, name, provider_id, template_id, enabled, source, review_status, "
+                "visibility, probe_status, source_status, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tpl_db, "tpl-bind", pid, "ref-bind", 0, "worker-scan", "draft", "user",
+                 "pending", "ready", NOW, NOW))
+            db.commit()
+        assert public.upsert_sandbox_template_binding(
+            pid, "hermes", tpl_db, "1.0", NOW) == "inserted"
+        assert public.upsert_sandbox_template_binding(
+            pid, "hermes", tpl_db, "1.1", NOW) == "updated"
+        assert public.bind_manual_sandbox_template_binding(
+            pid, "hermes", tpl_db, NOW) == "updated"
+        assert public.upsert_sandbox_template_binding(
+            pid, "hermes", tpl_db, "1.2", NOW) == "manual"
+        assert public.unbind_sandbox_template_binding(pid, "hermes", tpl_db, NOW) == 1
+        assert public.sandbox_binding_suppressed(pid, "hermes", tpl_db)
+        assert public.upsert_sandbox_template_binding(
+            pid, "hermes", tpl_db, "1.3", NOW) == "suppressed"
+    finally:
+        _cleanup(pid, cid)
+
+
+def test_probe_terminal_failure_keeps_governance_state():
+    from src.domains.mgmt import public
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+    try:
+        public.reconcile_sandbox_scan_result(
+            pid, [{"template_id": "t-pf", "name": "nf", "status": "ready"}], actor="t")
+        with db_lock:
+            c = db.cursor()
+            c.execute("SELECT id FROM grape_t_sandbox_templates WHERE provider_id=? AND template_id='t-pf'", (pid,))
+            tpl_db = str(c.fetchone()[0])
+            c.execute("SELECT id FROM grape_t_sandbox_worker_jobs WHERE provider_id=? AND template_db_id=? "
+                      "AND job_type='probe'", (pid, tpl_db))
+            job_id = str(c.fetchone()[0])
+            c.execute("UPDATE grape_t_sandbox_worker_jobs SET status='running', claimed_by='w-pf', "
+                      "attempt=1, max_attempts=1 WHERE id=?", (job_id,))
+            db.commit()
+        out = public.report_sandbox_probe_job(
+            job_id, worker_name="w-pf", status="failed", error="engine boom")
+        assert out["status"] in ("failed", "dead_letter") and out.get("ignored") is not True
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT review_status, enabled, probe_status, source_status "
+                      "FROM grape_t_sandbox_templates WHERE id=?", (tpl_db,))
+            row = c.fetchone()
+        assert row == ("published", 1, "failed", "ready"), row
+    finally:
+        _cleanup(pid, cid)
+
+
+def test_scan_report_does_not_change_governance_state():
+    from src.domains.mgmt import public
+    from src.kernel.sandbox_uid import new_row_uid
+    from src.kernel.session_manager import db, db_lock
+    cid, pid = _mk_cred_provider("user")
+    try:
+        tpl_db = new_row_uid()
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO grape_t_sandbox_templates "
+                "(id, name, provider_id, template_id, enabled, source, review_status, "
+                "visibility, probe_status, source_status, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tpl_db, "t-dis", pid, "ref-dis", 0, "worker-scan", "draft", "user",
+                 "failed", "ready", NOW, NOW))
+            db.commit()
+        public.update_sandbox_template_scan(
+            pid, "ref-dis", name="t-dis", now=NOW, probe_done=True, probe_ok=True,
+            engines=[], source="worker-report", visibility="user")
+        with db_registry.cursor_for("mgmt") as c:
+            c.execute("SELECT review_status, enabled, probe_status FROM grape_t_sandbox_templates WHERE id=?", (tpl_db,))
+            assert c.fetchone() == ("draft", 0, "ok")
+    finally:
+        _cleanup(pid, cid)
+
+
+def test_migration_adds_columns_and_tables_to_legacy_schema():
+    import sqlite3
+
+    from src.domains.mgmt.migrations.sandbox_template_columns import (
+        ensure_sandbox_template_columns,
+        verify_sandbox_template_columns,
+    )
+    from src.kernel.ddl_safety import table_columns
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE grape_t_sandbox_templates (id TEXT PRIMARY KEY, name TEXT)")
+    ensure_sandbox_template_columns(conn)
+    cols = set(table_columns(conn.cursor(), "grape_t_sandbox_templates"))
+    assert {"source", "review_status", "visibility"} <= cols, cols
+    verify_sandbox_template_columns(conn)
+    conn.close()
