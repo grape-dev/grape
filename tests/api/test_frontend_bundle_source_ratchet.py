@@ -32,7 +32,7 @@ from frontend_bundle_source import ENTRIES, NO_PAGE, bundles, entries  # noqa: E
 # 冻结：chunk -> (页面 ?v=, 注入 CSS 的 ?v=（未注入为 None）, 源内容指纹前 16 位, 源清单)
 # 任一键或源头（源指纹/源清单）变化，都必须同步改冻结表与对应页面的 ?v=。
 FROZEN = {
-    "account-view.js": ("8ff8066b", None, "f9e2a4b497ad8e2b", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/TinyLoadingTip.vue", "lib/onboard.js", "views/AccountView.vue", "views/ImChannel.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
+    "account-view.js": ("b5bb7177", None, "f210d775fdb88238", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/TinyLoadingTip.vue", "lib/onboard.js", "views/AccountView.vue", "views/ImChannel.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
     "admin-view.js": ("b3fa45fa", None, "4089409aa8f03983", ["components/GwIconSprite.vue", "components/ui/AGButton.vue", "components/ui/AGHelp.vue", "components/ui/AGModal.vue", "components/ui/AGPill.vue", "composables/useAdminApi.js", "composables/useGlobalWorkersActions.js", "composables/useGlobalWorkersApi.js", "composables/useGlobalWorkersData.js", "composables/useGlobalWorkersState.js", "composables/useI18n.js", "lib/bot-summary.js", "views/AdminAuthz.vue", "views/AdminChannels.vue", "views/AdminGlobalWorkersTabs.vue", "views/AdminPlatforms.vue", "views/AdminSystemLlm.vue", "views/AdminView.vue", "views/components/AdminGlobalWorkers/CommandModal.vue", "views/components/AdminGlobalWorkers/OverviewLanding.vue", "views/components/AdminGlobalWorkers/ProviderDetail.vue", "views/components/AdminGlobalWorkers/ProviderForm.vue", "views/components/AdminGlobalWorkers/ProviderList.vue", "views/components/AdminGlobalWorkers/ProviderOverview.vue", "views/components/AdminGlobalWorkers/RiskPopover.vue", "views/components/AdminGlobalWorkers/RowMenu.vue", "views/components/AdminGlobalWorkers/SandboxPanel.vue", "views/components/AdminGlobalWorkers/TemplatePanel.vue", "views/components/AdminGlobalWorkers/WorkerForm.vue", "views/components/AdminGlobalWorkers/WorkerList.vue", "views/components/AdminGlobalWorkers/display.js", "views/components/AdminGlobalWorkers/global-workers.css", "views/components/ProviderTable.vue", "views/components/ValidationBadge.vue", "views/components/WorkerTable.vue", "views/entries/admin-view.js"]),
     "agent-view.js": ("692f1aa2", None, "982e41a099378beb", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "lib/engineMeta.js", "lib/event-receipt-status.js", "lib/stage-meta.js", "views/AgentView.vue", "views/entries/agent-view.js"]),
     "autopilot-view.js": ("eb6504dd", 'd15871f7', "ffaad6a32ecbb212", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGDrawer.vue", "components/ui/AGHelp.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGNav.vue", "components/ui/AGPill.vue", "components/ui/AGSelect.vue", "components/ui/AGTable.vue", "components/ui/AGToast.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/pollGuard.js", "lib/repo-key.js", "lib/repo-provider.js", "styles/bridge.css", "views/AutopilotView.vue", "views/entries/autopilot-view.js"]),
@@ -50,7 +50,7 @@ FROZEN = {
     "observability-view.js": ("305c0070", None, "b51788dbcb04bf02", ["components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "views/ObservabilityView.vue", "views/entries/observability-view.js"]),
     "onboarding-view.js": ("b6dc49c6", 'f1928125', "283d8fea7d17641b", ["components/BindDialog.vue", "styles/bridge.css", "views/OnboardingView.vue", "views/entries/onboarding-view.js"]),
     "organizations.js": ("81f64cf3", None, "00b7c705c91c5a0a", ["components/BindDialog.vue", "components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/AGInput.vue", "components/ui/AGLazySelect.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "lib/authzProjection.js", "views/Organizations.vue", "views/entries/organizations.js"]),
-    "permissions-view.js": ("04508df2", None, "758a31ca73137fe6", ["lib/authzProjection.js", "views/PermissionsView.vue", "views/entries/permissions-view.js", "views/permissions/helpers.js", "views/permissions/useKeyAdmin.js", "views/permissions/useRoleAdmin.js"]),
+    "permissions-view.js": ("18940ab7", None, "54f697047b9a4550", ["lib/authzProjection.js", "views/PermissionsView.vue", "views/entries/permissions-view.js", "views/permissions/helpers.js", "views/permissions/useKeyAdmin.js", "views/permissions/useRoleAdmin.js"]),
     "pipeline.js": ("ca81f1ad", None, "92647ae205ec57dc", ["lib/repo-key.js", "lib/stage-meta.js", "views/Pipeline.vue", "views/entries/pipeline.js"]),
     "plugins.js": ("e8ec39e1", None, "0b7dd36f5059254a", ["components/ui/AGBreadcrumb.vue", "components/ui/AGButton.vue", "components/ui/AGModal.vue", "components/ui/AGSelect.vue", "components/ui/EmptyState.vue", "components/ui/TinyLoadingTip.vue", "lib/features.js", "views/PluginMarketView.vue", "views/entries/plugins.js"]),
     "register-view.js": ("d6c1c1ce", None, "3358ffefb36ef8d4", ["views/RegisterView.vue", "views/entries/register-view.js"]),
@@ -65,7 +65,7 @@ FROZEN = {
 # 已发布（浏览器可能已缓存）的那一版：chunk -> (页面 ?v=, 注入 CSS 的 ?v=, 源指纹, CSS 指纹)
 # 与 FROZEN 在健康树上逐字段相同；留在这里是为了让「只重冻 FROZEN」这条路径变红。
 SHIPPED = {
-    "account-view.js": ("8ff8066b", None, "f9e2a4b497ad8e2b", None),
+    "account-view.js": ("b5bb7177", None, "f210d775fdb88238", None),
     "admin-view.js": ("b3fa45fa", None, "4089409aa8f03983", None),
     "agent-view.js": ("692f1aa2", None, "982e41a099378beb", None),
     "autopilot-view.js": ("eb6504dd", 'd15871f7', "ffaad6a32ecbb212", 'baa4ea5506eeccf4'),
@@ -83,7 +83,7 @@ SHIPPED = {
     "observability-view.js": ("305c0070", None, "b51788dbcb04bf02", None),
     "onboarding-view.js": ("b6dc49c6", 'f1928125', "283d8fea7d17641b", 'a80189254212b69f'),
     "organizations.js": ("81f64cf3", None, "00b7c705c91c5a0a", None),
-    "permissions-view.js": ("04508df2", None, "758a31ca73137fe6", None),
+    "permissions-view.js": ("18940ab7", None, "54f697047b9a4550", None),
     "pipeline.js": ("ca81f1ad", None, "92647ae205ec57dc", None),
     "plugins.js": ("e8ec39e1", None, "0b7dd36f5059254a", None),
     "register-view.js": ("d6c1c1ce", None, "3358ffefb36ef8d4", None),
