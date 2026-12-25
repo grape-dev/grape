@@ -11677,10 +11677,10 @@ def fetch_from_bundle(wt_dir: str, bundle_path: str, token: str = "") -> tuple:
 def latest_archived_bundle(repo_key: str, issue_num, agent_type: str = "") -> str:
     """该 (repo, issue, agent) 最近一次归档的 bundle 路径；无归档返回 ""。
 
-    优先读机器可读重置记录（worktree_guard.reset_record_path）的 bundle_path；
-    记录缺失/已消费/路径被清理时，回退扫描 archive/{issue}/*/worktree.bundle，
-    取 mtime 最新者（归档目录命名带时间戳，扫描兜底兼容记录被删的情况）。
-    读取失败一律返回 ""（调用方继续按基线重建，不阻断建树）。
+    优先且以机器可读重置记录（worktree_guard.reset_record_path）为准：记录存在时
+    只认其 ``bundle_path``（``bundle.status=skipped`` 或路径为空直接返回 ""，不再回退
+    历史归档，防旧 bundle 回放）；仅记录缺失/损坏时才回退扫描
+    archive/{issue}/*/worktree.bundle 取 mtime 最新者。读取失败一律返回 ""。
     """
     try:
         from src.domains.runtime.engine.worktree_guard import (
