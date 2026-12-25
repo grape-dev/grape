@@ -24,6 +24,42 @@ GOVERNED_FILES = (
     "src/domains/runtime/event_store.py",
 )
 
+DEVICE_GOVERNED_FILES = (
+    "src/domains/runtime/routes/runtime.py",
+)
+
+DEVICE_GOVERNED_PREFIXES = (
+    "src/domains/runtime/agents/",
+    "src/domains/runtime/engine/",
+)
+
+
+def is_governed(path: str) -> bool:
+    norm = path.replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    return (norm in GOVERNED_FILES
+            or norm in DEVICE_GOVERNED_FILES
+            or norm.startswith(DEVICE_GOVERNED_PREFIXES))
+
+
+def governed_files(root: str | Path = ".") -> list[str]:
+    root = Path(root)
+    files: list[str] = list(GOVERNED_FILES)
+    for prefix in DEVICE_GOVERNED_PREFIXES:
+        base = root / prefix.rstrip("/")
+        if base.is_dir():
+            files.extend(str(p.relative_to(root)).replace("\\", "/")
+                         for p in sorted(base.rglob("*.py")))
+    files.extend(f for f in DEVICE_GOVERNED_FILES if (root / f).exists())
+    seen = set()
+    ordered = []
+    for f in files:
+        if f not in seen:
+            seen.add(f)
+            ordered.append(f)
+    return ordered
+
 
 def analyze_text(text: str) -> dict:
     lines = text.splitlines()
@@ -80,11 +116,10 @@ def analyze_files(root: str | Path, files: list[str]) -> dict:
     return {f: counts(_read(root / f)) for f in files}
 
 
-def evaluate(current: dict, baseline: dict | None = None,
-             governed: tuple[str, ...] = GOVERNED_FILES) -> list[dict]:
+def evaluate(current: dict, baseline: dict | None = None) -> list[dict]:
     violations = []
     for path, cur in current.items():
-        if path in governed:
+        if is_governed(path):
             for rule in ("issue_refs", "undecided", "long_blocks"):
                 if cur.get(rule, 0) > 0:
                     violations.append({"path": path, "rule": rule,
@@ -131,9 +166,9 @@ def changed_python_files(base: str, head: str = "HEAD") -> list[str]:
 
 def collect(base: str = "", head: str = "HEAD") -> dict:
     if not base:
-        current = analyze_files(".", list(GOVERNED_FILES))
+        current = analyze_files(".", governed_files("."))
         return {"mode": "governed", "current": current, "baseline": {},
-                "violations": evaluate(current, {}, GOVERNED_FILES)}
+                "violations": evaluate(current, {})}
     files = changed_python_files(base, head)
     current = {}
     baseline = {}
@@ -145,7 +180,7 @@ def collect(base: str = "", head: str = "HEAD") -> dict:
         old = _git("show", f"{base}:{f}")
         baseline[f] = counts(old) if old else {"issue_refs": 0, "undecided": 0, "long_blocks": 0}
     return {"mode": "diff", "base": base, "current": current, "baseline": baseline,
-            "violations": evaluate(current, baseline, GOVERNED_FILES)}
+            "violations": evaluate(current, baseline)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -156,9 +191,9 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     base = args.base if args.base is not None else _default_base()
     if args.root != ".":
-        current = analyze_files(args.root, list(GOVERNED_FILES))
+        current = analyze_files(args.root, governed_files(args.root))
         result = {"mode": "governed", "current": current, "baseline": {},
-                  "violations": evaluate(current, {}, GOVERNED_FILES)}
+                  "violations": evaluate(current, {})}
     else:
         result = collect(base, args.head)
     if not result["violations"]:

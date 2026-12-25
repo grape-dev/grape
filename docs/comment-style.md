@@ -1,6 +1,10 @@
 # Comment Style
 
-适用对象：`src/domains/runtime/` 的运行域 Python 代码。以下口径同时由 `scripts/check_comment_hygiene.py` 在 `make lint` 中做软门禁。
+适用对象：`src/domains/runtime/` 的运行域 Python 代码：
+- 任务编排：`engine/service.py`、`pipeline/event_pipeline.py`、`engine/repogit.py`、`a2a_dispatch.py`、`routes/webhook.py`、`routes/events.py`、`event_store.py`。
+- 设备域：`src/domains/runtime/agents/**`、`src/domains/runtime/engine/**`、`src/domains/runtime/routes/runtime.py`。
+
+以下口径同时由 `scripts/check_comment_hygiene.py` 在 `make lint` 中做软门禁。
 
 ## 删除口径
 
@@ -22,4 +26,4 @@
 2. 行注释中不得新增 `<undecided>`。
 3. 不得新增 ≥10 行连续行注释块。
 
-门禁只扫描 `tokenize.COMMENT`，不扫描 docstring。变更文件相对基线按文件棘轮比较（不得高于基线计数）；运行域 7 个受治理文件基线为 0。基线不可解析时退化为直接检查这 7 个文件为 0。
+门禁只扫描 `tokenize.COMMENT`，不扫描 docstring。变更文件相对基线按文件棘轮比较（不得高于基线计数）；任务编排 7 个文件与设备域受治理文件（`agents/**`、`engine/**`、`routes/runtime.py`）基线均为 0。基线不可解析时退化为直接检查上述全部受治理文件为 0。

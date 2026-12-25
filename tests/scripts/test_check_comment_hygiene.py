@@ -49,3 +49,23 @@ def test_governed_file_must_stay_at_zero():
     current = {gate.GOVERNED_FILES[0]: {"issue_refs": 1, "undecided": 0, "long_blocks": 0}}
     baseline = {gate.GOVERNED_FILES[0]: {"issue_refs": 1, "undecided": 0, "long_blocks": 0}}
     assert [v["rule"] for v in gate.evaluate(current, baseline)] == ["issue_refs"]
+
+
+def test_device_domain_paths_must_stay_at_zero():
+    paths = [
+        "src/domains/runtime/agents/executor.py",
+        "src/domains/runtime/engine/agent.py",
+        "src/domains/runtime/routes/runtime.py",
+    ]
+    current = {p: {"issue_refs": 1, "undecided": 0, "long_blocks": 0} for p in paths}
+    violations = gate.evaluate(current, current)
+    assert {v["path"] for v in violations} == set(paths)
+    assert {v["rule"] for v in violations} == {"issue_refs"}
+
+
+def test_governed_files_covers_device_domain():
+    repo = Path(__file__).resolve().parents[2]
+    files = set(gate.governed_files(repo))
+    assert "src/domains/runtime/agents/executor.py" in files
+    assert "src/domains/runtime/engine/agent.py" in files
+    assert "src/domains/runtime/routes/runtime.py" in files
