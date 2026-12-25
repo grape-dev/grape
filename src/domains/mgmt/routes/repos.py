@@ -854,6 +854,8 @@ def _member_org_ids(user_id) -> set:
         with cursor_for("mgmt") as _c2:
             _c2.execute("SELECT org_id FROM org_member WHERE user_id=?", (str(user_id),))
             return {str(_row[0]) for _row in _c2.fetchall()}
+    except LockAcquireTimeout:
+        raise
     except Exception as exc:  # noqa: BLE001 - 组织成员查询失败只降级（不跨租户），但必须留痕
         # 失败时下面的 org_id/org_name/is_org_repo 会被置空（前端组织徽标/置顶消失），
         # 隔离判定仍按原始 org_id 生效，所以不构成越权；此前静默吞错，排障无痕。

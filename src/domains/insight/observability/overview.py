@@ -63,6 +63,12 @@ def _p95(values: List[float]) -> Optional[float]:
     idx = max(0, min(len(vs) - 1, int(round(0.95 * (len(vs) - 1)))))
     return round(vs[idx], 1)
 
+def _raise_lock_timeout(exc: BaseException) -> None:
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
+    if isinstance(exc, LockAcquireTimeout):
+        raise exc
+
+
 def is_personal_scope(org_id: str) -> bool:
     """组织上下文是否按「个人空间」口径 —— 本页仓库/设备两条可见性共用这一个判据。
 
@@ -77,14 +83,9 @@ def is_personal_scope(org_id: str) -> bool:
         from src.domains.mgmt.public import is_org_personal
         return bool(is_org_personal(_org))
     except Exception as e:  # noqa: BLE001
+        _raise_lock_timeout(e)
         log.warning(f"obs is_personal_scope({_org!r}) failed, fall back to team scope: {e}")
         return False
-
-
-def _raise_lock_timeout(exc: BaseException) -> None:
-    from src.kernel.db_lock_metrics import LockAcquireTimeout
-    if isinstance(exc, LockAcquireTimeout):
-        raise exc
 
 
 def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
