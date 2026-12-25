@@ -865,6 +865,40 @@ def _archive_keep_limit() -> int:
     except ValueError:
         return _ARCHIVE_KEEP_DEFAULT
 
+
+from src.domains.runtime.engine import archive_gc as _archive_gc
+
+_ARCHIVE_GC_MAX_BYTES_DEFAULT = _archive_gc.ARCHIVE_GC_MAX_BYTES_DEFAULT
+_ARCHIVE_GC_MAX_AGE_DAYS_DEFAULT = _archive_gc.ARCHIVE_GC_MAX_AGE_DAYS_DEFAULT
+_ARCHIVE_GC_MIN_AGE_DAYS = _archive_gc.ARCHIVE_GC_MIN_AGE_DAYS
+_ARCHIVE_GC_ROOT_RECORD = _archive_gc.ARCHIVE_GC_ROOT_RECORD
+ARCHIVE_GC_ROOT_RECORD = _archive_gc.ARCHIVE_GC_ROOT_RECORD
+
+
+def _archive_gc_limits() -> tuple:
+    return _archive_gc.archive_gc_limits()
+
+
+def _dir_size_and_newest(path: str) -> tuple:
+    return _archive_gc._dir_size_and_newest(path)
+
+
+def archive_gc(archive_root: str, now: "float | None" = None) -> dict:
+    return _archive_gc.archive_gc(archive_root, now=now)
+
+
+def archive_gc_for_repo(repo_key: str, now: "float | None" = None) -> dict:
+    try:
+        return archive_gc(reset_archive_root(repo_key), now=now)
+    except Exception as e:
+        log.warning(f"worktree archive gc: repo sweep failed {repo_key}: {e}")
+        return {"removed": 0, "bytes_freed": 0, "total_bytes": 0, "protected": 0}
+
+
+def report_archive_bytes(repo_key: str, issue_num, status: str, size: int) -> None:
+    return _archive_gc.report_archive_bytes(repo_key, issue_num, status, size)
+
+
 _REMOTE_PROBE_TIMEOUT = 60       # `ls-remote` 远端事实探测上限（网络抖动不影响保守判定）
 
 
@@ -1502,12 +1536,23 @@ def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
                         bundle_path: str, dirty_patch: str,
                         snap_files: list, snap_skipped: list, archived_at: str,
                         reason: str, task_id: str,
-                        snap_excluded: "list | None" = None) -> dict:
-    """归档 manifest / 机器可读记录（同一份内容，落两处）。"""
+                        snap_excluded: "list | None" = None,
+                        bundle_info: "dict | None" = None,
+                        archive_dir: str = "") -> dict:
+    """归档 manifest / 机器可读记录（同一份内容，落两处）。
+
+    Issue #5517：bundle_info（{"status","mode","bytes"}）落 ``bundle`` 字段；
+    bundle_path/bundle_size 保留兼容（skipped 时 ""/0），archive_dir 供下游
+    （恢复、GC、指标）无需再从 bundle_path 反推。
+    """
     try:
         bundle_size = os.path.getsize(bundle_path) if bundle_path else 0
     except Exception:
         bundle_size = 0
+    binfo = dict(bundle_info or {})
+    binfo.setdefault("status", "created" if bundle_path else "skipped")
+    binfo.setdefault("mode", "incremental")
+    binfo["bytes"] = binfo.get("bytes") or bundle_size
     return {
         "worktree_reset": True,
         "archive_complete": not snap_skipped,
@@ -1519,8 +1564,10 @@ def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
         "untracked_skipped": snap_skipped,
         "untracked_excluded": list(snap_excluded or []),
         "untracked_overflow": risk.get("untracked_overflow", 0),
+        "bundle": binfo,
         "bundle_path": bundle_path,
         "bundle_size": bundle_size,
+        "archive_dir": archive_dir,
         "dirty_patch": dirty_patch,
         "archived_at": archived_at,
         "reset_reason": reason or "reset",
@@ -1644,16 +1691,23 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         res["error"] = f"archive mkdir failed: {e}"
         return res
 
-    ok, err = bundle_create(wt_dir, bundle_path, token=token)
+    ok, err, _bundle_info = bundle_create(wt_dir, bundle_path, token=token)
     if not ok:
         res["ok"] = False
         res["error"] = f"bundle create failed: {err}"
         return res
-    _chmod_private(bundle_path)
-    if not bundle_verify(wt_dir, bundle_path, token=token):
-        res["ok"] = False
-        res["error"] = "bundle verify failed"
-        return res
+    binfo = dict(_bundle_info or {})
+    if binfo.get("status") == "skipped":
+        # 无未推送提交 → 不落 bundle 文件（此前无条件全量打包，
+        # 大仓实测 108MB/次）。bundle_path 置空、不 chmod、不 verify（无文件可验）；
+        # 快照/补丁保全语义不变。
+        bundle_path = ""
+    else:
+        _chmod_private(bundle_path)
+        if not bundle_verify(wt_dir, bundle_path, token=token):
+            res["ok"] = False
+            res["error"] = "bundle verify failed"
+            return res
 
     # 未提交改动：bundle 只含已提交对象，`git diff HEAD --binary` 单独保全。
     # dirty 非空说明存在 tracked 未提交改动：diff 执行失败（None/非零返回码）
@@ -1693,7 +1747,8 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
     record = _build_reset_record(risk, repo_key, issue_num, agent_type,
                                  bundle_path, dirty_patch, snap_files, snap_skipped,
                                  archived_at, reason, task_id,
-                                 snap_excluded=snap_excluded)
+                                 snap_excluded=snap_excluded,
+                                 bundle_info=binfo, archive_dir=archive_dir)
     record["platform_assets"] = plat_entries
     record["platform_snapshot"] = PLATFORM_SNAPSHOT_DIR if plat_entries else ""
     # 归档时刻的基线指纹：恢复侧据此判断这份归档是否出自已被重建的基线。
@@ -1736,6 +1791,9 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
                 "bundle_path": bundle_path, "record_path": record_path,
                 "snapshot_id": record.get("snapshot_id", ""),
                 "record": record})
+    report_archive_bytes(repo_key, issue_num,
+                        binfo.get("status") or ("created" if bundle_path else "skipped"),
+                        binfo.get("bytes") or 0)
     _record_bundle_archive_notice(
         repo_key, issue_num, agent_type, task_id, bundle_path,
         risk["unpushed_count"], len(risk["dirty"]), len(risk["untracked"]))

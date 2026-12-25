@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from typing import Callable
 
 from src.kernel.sandbox_states import LIVE_SANDBOX_STATES
@@ -19,13 +20,22 @@ class SandboxRepository:
         from src.kernel.session_manager import db, db_lock
         return db, db_lock
 
+    @contextmanager
+    def _read_cursor(self):
+        if self._session_factory:
+            db, guard = self._get_session()
+            with guard:
+                yield db.cursor()
+            return
+        from src.kernel.bulk_read import reader
+        with reader("runtime") as c:
+            yield c
+
     def query_task_context(self, task_id: str) -> tuple[str, str, int]:
         if not task_id:
             return "", "", 0
         try:
-            db, db_lock = self._get_session()
-            with db_lock:
-                c = db.cursor()
+            with self._read_cursor() as c:
                 c.execute(
                     "SELECT issue_id, repo_key, user_id FROM agent_tasks WHERE id=?",
                     (task_id,),
@@ -72,9 +82,7 @@ class SandboxRepository:
     def query_runtime_info(self, runtime_id: int) -> dict:
         try:
             import json as _json
-            db, db_lock = self._get_session()
-            with db_lock:
-                c = db.cursor()
+            with self._read_cursor() as c:
                 c.execute("SELECT runtime_info FROM agent_runtimes WHERE id=?", (runtime_id,))
                 row = c.fetchone()
             if row and row[0]:
