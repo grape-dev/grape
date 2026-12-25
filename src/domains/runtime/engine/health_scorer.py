@@ -306,8 +306,7 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
     异常时返回空快照。
 
     Issue #6818：终态行按 `_SNAPSHOT_PAGE_SIZE` 以 (completed_at, id) 键集分页取全量，
-    每页独立进出快照锁（SQLite 单连接串行段按页截断，单次持锁不随窗口行数线性增长），
-    且每页只需索引定位游标、不重扫已取行；聚合口径不变——仍取全量行，
+    每页独立进出快照锁（SQLite 单连接串行段按页截断），不引入新索引；聚合口径不变，
     `_aggregate_task_rows` 逐行判断不动。
     """
     rows: list = []
@@ -333,16 +332,21 @@ def _snapshot_task_rows(runtime_id: int, window: str) -> tuple[list, str, int]:
                               "OR completed_at IS NULL) ")
                     params.extend([_comp, _comp, _id])
             params.append(_SNAPSHOT_PAGE_SIZE)
-            for _cols in (_old_cols, _new_cols):
-                try:
-                    c.execute(
-                        f"SELECT {_cols} FROM agent_tasks {where} "
-                        "ORDER BY completed_at DESC, id DESC LIMIT ?",
-                        params)
-                    return list(c.fetchall() or [])
-                except Exception:
-                    continue
-            return []
+            try:
+                c.execute(
+                    f"SELECT {_old_cols} FROM agent_tasks {where} "
+                    "ORDER BY completed_at DESC, id DESC LIMIT ?",
+                    params)
+                return list(c.fetchall() or [])
+            except Exception as e:
+                log.warning(
+                    f"health_scorer: snapshot page legacy-columns query failed "
+                    f"runtime={runtime_id}: {e}")
+            c.execute(
+                f"SELECT {_new_cols} FROM agent_tasks {where} "
+                "ORDER BY completed_at DESC, id DESC LIMIT ?",
+                params)
+            return list(c.fetchall() or [])
 
         _cursor = None
         with lock_owner(f"health:stats:{runtime_id}"):

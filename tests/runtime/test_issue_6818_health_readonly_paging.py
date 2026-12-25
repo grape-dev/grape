@@ -176,10 +176,3 @@ def test_snapshot_task_rows_keyset_ties_across_pages(monkeypatch):
     finally:
         _clean()
 
-
-def test_keyset_index_migration_idempotent_and_verified():
-    """键集索引迁移幂等且 post_check 通过。"""
-    from src.domains.runtime.migrations import health_snapshot_keyset_index as mig
-    mig.ensure_health_snapshot_keyset_index()
-    mig.ensure_health_snapshot_keyset_index()
-    mig.verify_health_snapshot_keyset_index()
