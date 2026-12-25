@@ -1676,13 +1676,17 @@ class ImEngine:
             ctx, api = engine._ctx_for(inst)
             if api is None:
                 return ""
+
+            _on_unreachable = engine._metrics.record_unreachable
+
             try:
                 if raw_card is not None:
                     if not msg_id:
                         _raw_sender = getattr(api, "send_card_raw_to_chat", None)
                         if _raw_sender is not None:
                             return await _raw_sender(ctx, chat_id, raw_card,
-                                                     fallback_open_id=target_user)
+                                                     fallback_open_id=target_user,
+                                                     on_unreachable=_on_unreachable)
                         # 通用兜底（钉钉/企微/Slack/Telegram 的 AdapterApi 没有单发卡片方法）：
                         # 直接交给本渠道 Sender —— 各渠道 Sender.send 都自己处理 metadata.raw_card
                         # （2026-11-18 实障：钉钉报 DingtalkAdapterApi has no attribute send_card_to_chat）。
@@ -1702,7 +1706,8 @@ class ImEngine:
                         _fallback = getattr(api, "send_card_to_chat", None)
                         if _fallback is not None:
                             return await _fallback(ctx, chat_id, text, fallback_open_id=target_user,
-                                                   title=title, template=template)
+                                                   title=title, template=template,
+                                                   on_unreachable=_on_unreachable)
                         return ""
                     return "ok" if await legacy_send_card_reply(ctx, api, msg_id, raw_card) else ""
                 if target_user and not chat_id:
@@ -1718,7 +1723,8 @@ class ImEngine:
                 _f = getattr(api, "send_card_to_chat", None)
                 if _f is not None:
                     return await _f(ctx, chat_id, text, fallback_open_id=target_user,
-                                    title=title, template=template)
+                                    title=title, template=template,
+                                    on_unreachable=_on_unreachable)
                 _inst_id2 = str((inst or {}).get("installation_id") or (inst or {}).get("id") or "")
                 _lookup2 = getattr(getattr(engine, "supervisor", None), "channel_for", None)
                 _channel2 = _lookup2(_inst_id2) if _lookup2 is not None else None

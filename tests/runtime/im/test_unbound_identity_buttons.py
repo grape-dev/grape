@@ -33,7 +33,7 @@ class CardApi(FakeApi):
         super().__init__()
         self.raw_cards: list[dict] = []
 
-    async def send_card_raw_to_chat(self, ctx, chat_id, card, fallback_open_id=""):
+    async def send_card_raw_to_chat(self, ctx, chat_id, card, fallback_open_id="", **kw):
         self.raw_cards.append(card)
         return "om_raw_card"
 
@@ -162,3 +162,25 @@ async def test_whoami_for_unbound_says_not_bound(db_path):
     api = await _run(db_path, "om_btn_8", "/我是谁")
     assert any("还没有绑定" in text for _, text in api.cards)
     assert _identity_rows(db_path[0]) == []
+
+
+class _UnreachableRawApi(FakeApi):
+    """raw 卡片通道始终不可达：投递终局回调应把不可达事件转记到引擎指标。"""
+
+    async def send_card_raw_to_chat(self, ctx, chat_id, card, fallback_open_id="", *,
+                                    on_unreachable=None):
+        if on_unreachable is not None:
+            on_unreachable()
+        return ""
+
+
+async def test_engine_wiring_counts_unreachable_from_sender(db_path):
+    path, _ = db_path
+    api = _UnreachableRawApi()
+    engine, api = await _drive(path, Recorder(), api,
+                               msg=_msg("om_unreach", "帮我看看这个需求"))
+    try:
+        await asyncio.sleep(0.3)
+        assert engine._metrics.messages_unreachable == 1
+    finally:
+        await engine.stop()
