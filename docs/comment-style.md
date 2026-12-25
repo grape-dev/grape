@@ -2,9 +2,9 @@
 
 适用对象：`src/domains/runtime/` 的运行域 Python 代码（路径均相对仓库根目录）：
 - 任务编排 7 个文件：`src/domains/runtime/engine/service.py`、`src/domains/runtime/pipeline/event_pipeline.py`、`src/domains/runtime/engine/repogit.py`、`src/domains/runtime/a2a_dispatch.py`、`src/domains/runtime/routes/webhook.py`、`src/domains/runtime/routes/events.py`、`src/domains/runtime/event_store.py`。
-- 设备域：`src/domains/runtime/agents/**`（92 个文件）、`src/domains/runtime/engine/**`（164 个文件）、`src/domains/runtime/routes/runtime.py`（1 个文件），合计 257 个文件。
+- 设备域：`src/domains/runtime/agents/**`、`src/domains/runtime/engine/**`（目录内全部 `.py` 文件）与 `src/domains/runtime/routes/runtime.py`。
 
-以上两条路径规则去重后共 262 个受治理文件（`governed_files()` 实测；`engine/service.py` 与 `engine/repogit.py` 同时属于任务编排与设备域前缀）。
+以上两条路径规则去重后的受治理文件集合由 `scripts/check_comment_hygiene.py` 的 `governed_files()` 枚举，文件数量以脚本实跑输出为准（不硬编码计数，避免随设备域新增文件漂移；`engine/service.py` 与 `engine/repogit.py` 同时属于任务编排与设备域前缀）。
 
 以下口径同时由 `scripts/check_comment_hygiene.py` 在 `make lint` 中做软门禁。
 
@@ -28,4 +28,4 @@
 2. 行注释中不得新增 `<undecided>`（已在 `docs/issue-*/pending-values.md` 待定表登记源文件路径的 `来源=五源登记` 形态登记注释除外，见“删除口径”）。
 3. 不得新增 ≥10 行连续行注释块。
 
-门禁只扫描 `tokenize.COMMENT`，不扫描 docstring。变更文件相对基线按文件棘轮比较（不得高于基线计数）；全量模式下上述 262 个受治理文件基线均为 0。基线不可解析时退化为直接检查上述全部受治理文件为 0。
+门禁只扫描 `tokenize.COMMENT`，不扫描 docstring。变更文件相对基线按文件棘轮比较（不得高于基线计数）；全量模式下上述 `governed_files()` 枚举的全部受治理文件基线均为 0。基线不可解析时退化为直接检查上述全部受治理文件为 0。
