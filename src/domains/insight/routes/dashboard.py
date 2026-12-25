@@ -1030,11 +1030,16 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                 })
                 # 引擎健康分（Issue #134 展示增强）
                 try:
-                    from src.domains.runtime.public import get_health_score
-                    _hd = get_health_score(rid)
-                    runtime_list[-1]["health_score"] = _hd.get("health_score")
-                    runtime_list[-1]["health_consecutive_failures"] = _hd.get("consecutive_failures", 0)
-                    runtime_list[-1]["health_heartbeat_alive"] = _hd.get("heartbeat_alive")
+                    from src.domains.runtime.public import read_health_score
+                    _hd = read_health_score(rid)
+                    if _hd:
+                        runtime_list[-1]["health_score"] = _hd.get("health_score")
+                        runtime_list[-1]["health_consecutive_failures"] = \
+                            _hd.get("consecutive_failures", 0)
+                        runtime_list[-1]["health_heartbeat_alive"] = \
+                            _hd.get("heartbeat_alive")
+                    else:
+                        runtime_list[-1]["health_score"] = None
                 except Exception:
                     runtime_list[-1]["health_score"] = None
         except Exception as _e:
