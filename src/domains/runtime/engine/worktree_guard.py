@@ -46,7 +46,6 @@ import json
 import os
 import re
 import shutil
-import time
 import uuid
 from dataclasses import dataclass
 
@@ -867,167 +866,37 @@ def _archive_keep_limit() -> int:
         return _ARCHIVE_KEEP_DEFAULT
 
 
-# 仓库级 archive GC 阈值（整 issue 目录 LRU/TTL 回收）。env 可调：
-# - GRAPE_ARCHIVE_MAX_BYTES：单仓归档总量上限（默认 2GiB；<=0 视为关闭字节上限）；
-# - GRAPE_ARCHIVE_MAX_AGE_DAYS：issue 目录最旧内容超龄即整目录回收（默认 30 天）；
-# - 3 天内目录强制保留（取证/找回窗口），任何阈值下不回收。
-_ARCHIVE_GC_MAX_BYTES_DEFAULT = 2 * 1024 ** 3
-_ARCHIVE_GC_MAX_AGE_DAYS_DEFAULT = 30
-_ARCHIVE_GC_MIN_AGE_DAYS = 3
-_ARCHIVE_GC_ROOT_RECORD = "archive-gc.json"   # archive root 下的最近一轮 GC 记录
+from src.domains.runtime.engine import archive_gc as _archive_gc
+
+_ARCHIVE_GC_MAX_BYTES_DEFAULT = _archive_gc.ARCHIVE_GC_MAX_BYTES_DEFAULT
+_ARCHIVE_GC_MAX_AGE_DAYS_DEFAULT = _archive_gc.ARCHIVE_GC_MAX_AGE_DAYS_DEFAULT
+_ARCHIVE_GC_MIN_AGE_DAYS = _archive_gc.ARCHIVE_GC_MIN_AGE_DAYS
+_ARCHIVE_GC_ROOT_RECORD = _archive_gc.ARCHIVE_GC_ROOT_RECORD
+ARCHIVE_GC_ROOT_RECORD = _archive_gc.ARCHIVE_GC_ROOT_RECORD
 
 
 def _archive_gc_limits() -> tuple:
-    """(max_bytes, max_age_days)：env 覆盖优先，非法/缺省回落默认值。"""
-    raw_bytes = (os.environ.get("GRAPE_ARCHIVE_MAX_BYTES") or "").strip()
-    try:
-        max_bytes = int(raw_bytes) if raw_bytes else _ARCHIVE_GC_MAX_BYTES_DEFAULT
-    except ValueError:
-        max_bytes = _ARCHIVE_GC_MAX_BYTES_DEFAULT
-    raw_age = (os.environ.get("GRAPE_ARCHIVE_MAX_AGE_DAYS") or "").strip()
-    try:
-        max_age = int(raw_age) if raw_age else _ARCHIVE_GC_MAX_AGE_DAYS_DEFAULT
-    except ValueError:
-        max_age = _ARCHIVE_GC_MAX_AGE_DAYS_DEFAULT
-    return max_bytes, max(max_age, 1)
+    return _archive_gc.archive_gc_limits()
 
 
 def _dir_size_and_newest(path: str) -> tuple:
-    """目录递归 (bytes, newest_mtime)（GC 的 LRU/超龄判据；异常返回 (0, 0)）。
-
-    newest 不含根目录自身 mtime（issue 目录在其下新建快照/记录都会刷新根 mtime，
-    以根为准会把「10 天前的目录 + 刚写了一份 GC 记录」误判为全新；龄期判据取
-    内容文件与子目录的最新 mtime）。
-    """
-    total, newest = 0, 0.0
-    try:
-        for dirpath, dirs, files in os.walk(path):
-            if dirpath != path:
-                for d in dirs:
-                    try:
-                        newest = max(newest, os.path.getmtime(os.path.join(dirpath, d)))
-                    except OSError as _e:
-                        log.debug(f"worktree archive gc stat skip {dirpath}/{d}: {_e}")
-                        continue
-            for name in files:
-                try:
-                    p = os.path.join(dirpath, name)
-                    total += os.path.getsize(p)
-                    newest = max(newest, os.path.getmtime(p))
-                except OSError as _e:
-                    log.debug(f"worktree archive gc stat skip {dirpath}/{name}: {_e}")
-                    continue
-    except Exception as _e:
-        log.debug(f"worktree archive gc walk failed {path}: {_e}")
-    return total, newest
+    return _archive_gc._dir_size_and_newest(path)
 
 
 def archive_gc(archive_root: str, now: "float | None" = None) -> dict:
-    """Issue #5517：仓库级归档 GC——按 LRU 整 issue 目录回收。
-
-    per-issue 已有快照份数保留（``_archive_keep_limit``，时间戳目录粒度），本函数
-    补齐仓库级总量/龄期约束（实测 117 issue / 11GB，per-issue KEEP 管不住仓库级
-    总量）。判据（对 archive root 下一层 issue 目录整体生效）：
-    - 3 天内（``_ARCHIVE_GC_MIN_AGE_DAYS``）目录强制保留（取证/找回窗口）；
-    - 目录最旧内容超龄（> ``GRAPE_ARCHIVE_MAX_AGE_DAYS``）→ 整目录回收（TTL）；
-    - 回收后总量仍 > ``GRAPE_ARCHIVE_MAX_BYTES`` → 未保护目录按最旧优先（LRU）
-      整目录回收到上限内（max_bytes<=0 时跳过字节档）。
-
-    幂等可重入：目录消失/半删视为已完成；单目录失败只告警不中断其它目录。
-    返回 {"removed", "bytes_freed", "total_bytes", "protected"}。
-    """
-    from datetime import datetime, timezone
-    stats = {"removed": 0, "bytes_freed": 0, "total_bytes": 0, "protected": 0}
-    if not archive_root or not os.path.isdir(archive_root):
-        return stats
-    max_bytes, max_age_days = _archive_gc_limits()
-    _now = time.time() if now is None else float(now)
-    min_age = _ARCHIVE_GC_MIN_AGE_DAYS * 86400
-    max_age = max_age_days * 86400
-    entries = []        # (newest_mtime, path, size) 可回收候选（LRU 用）
-    fixed_total = 0     # 3 天内强制保留目录的体积（恒计入总量）
-    try:
-        names = sorted(n for n in os.listdir(archive_root)
-                       if os.path.isdir(os.path.join(archive_root, n)))
-    except OSError as e:
-        log.warning(f"worktree archive gc: scan failed {archive_root}: {e}")
-        return stats
-    for name in names:
-        path = os.path.join(archive_root, name)
-        size, newest = _dir_size_and_newest(path)
-        if newest <= 0:
-            newest = _now
-        age = _now - newest
-        if age < min_age:
-            stats["protected"] += 1
-            fixed_total += size
-            continue          # 3 天内强制保留（超上限也不回收）
-        if age > max_age:
-            stats["removed"] += 1
-            stats["bytes_freed"] += size
-            shutil.rmtree(path, ignore_errors=True)
-            continue
-        entries.append((newest, path, size))
-    total = stats["total_bytes"] = fixed_total + sum(e[2] for e in entries)
-    if max_bytes > 0:
-        for _newest, path, size in sorted(entries):     # 最旧优先（LRU）
-            if total <= max_bytes:
-                break
-            try:
-                shutil.rmtree(path, ignore_errors=False)
-                total -= size
-                stats["removed"] += 1
-                stats["bytes_freed"] += size
-            except Exception as e:  # noqa: BLE001 - 单目录失败不中断 GC
-                log.warning(f"worktree archive gc: remove failed {path}: {e}")
-        stats["total_bytes"] = total
-    record = {"archived_gc_at": datetime.now(timezone.utc).isoformat(), **stats}
-    _atomic_json_write(os.path.join(archive_root, _ARCHIVE_GC_ROOT_RECORD), record)
-    if stats["removed"]:
-        log.info(f"worktree archive gc: removed {stats['removed']} issue dir(s), "
-                 f"freed {stats['bytes_freed']}B under {archive_root} "
-                 f"(max_bytes={max_bytes} max_age_days={max_age_days} "
-                 f"protected={stats['protected']})")
-    return stats
+    return _archive_gc.archive_gc(archive_root, now=now)
 
 
 def archive_gc_for_repo(repo_key: str, now: "float | None" = None) -> dict:
-    """单仓 GC 入口（archive root 由 repo_key 推导；无归档目录零副作用）。"""
     try:
         return archive_gc(reset_archive_root(repo_key), now=now)
-    except Exception as e:  # noqa: BLE001 - GC 失败不阻断调用方（sweeper 计 failed）
+    except Exception as e:
         log.warning(f"worktree archive gc: repo sweep failed {repo_key}: {e}")
         return {"removed": 0, "bytes_freed": 0, "total_bytes": 0, "protected": 0}
 
 
-ARCHIVE_GC_ROOT_RECORD = _ARCHIVE_GC_ROOT_RECORD  # 公开别名（sweeper/看板引用）
-
-# 归档 bundle 体积指标。控制面经 /metrics 暴露；worker 最小
-# 依赖不含 prometheus_client / insight 域时降级 None（归档/恢复路径零影响）。
-_archive_bytes_gauge = None
-try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
-    from prometheus_client import Gauge as _WGGauge
-    from src.domains.insight import public as _obs_public
-    _archive_bytes_gauge = _WGGauge(
-        "grape_worktree_archive_bytes",
-        "worktree reset archive bundle size in bytes by repo/issue/status "
-        "(skipped=0, Issue #5517)",
-        ["repo", "issue", "status"], registry=_obs_public.prometheus_registry())
-except Exception as _e:  # noqa: BLE001
-    _archive_bytes_gauge = None
-    log.debug(f"worktree archive bytes gauge unavailable: {type(_e).__name__}")
-
-
 def report_archive_bytes(repo_key: str, issue_num, status: str, size: int) -> None:
-    """上报单次归档 bundle 字节数（skipped=0）；gauge 缺席/异常零副作用。"""
-    if _archive_bytes_gauge is None:
-        return
-    try:
-        _archive_bytes_gauge.labels(repo=str(repo_key or ""),
-                                    issue=str(issue_num or ""),
-                                    status=str(status or "")).set(int(size or 0))
-    except Exception as _e:
-        log.debug(f"worktree archive bytes metric unavailable: {_e}")
+    return _archive_gc.report_archive_bytes(repo_key, issue_num, status, size)
 
 
 _REMOTE_PROBE_TIMEOUT = 60       # `ls-remote` 远端事实探测上限（网络抖动不影响保守判定）

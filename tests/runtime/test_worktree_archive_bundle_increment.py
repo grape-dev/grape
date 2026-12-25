@@ -201,6 +201,7 @@ def test_archive_gc_lru_over_bytes_cap(tmp_path, monkeypatch):
     _mk_issue_dir(str(root), "2", 3 * 1024 * 1024, 8)
     _mk_issue_dir(str(root), "3", 3 * 1024 * 1024, 6)
     monkeypatch.setenv("GRAPE_ARCHIVE_MAX_BYTES", str(4 * 1024 * 1024))
+    monkeypatch.setenv("GRAPE_ARCHIVE_MIN_AGE_DAYS", "3")
     stats = wg.archive_gc(str(root))
     assert stats["removed"] == 2, "最旧两个目录应被回收"
     assert sorted(_dirs(root)) == ["3"], "最新目录保留"
@@ -214,6 +215,8 @@ def test_archive_gc_ttl_reclaims_old_dirs(tmp_path, monkeypatch):
     _mk_issue_dir(str(root), "old", 1024, 40)
     _mk_issue_dir(str(root), "recent", 1024, 1)
     monkeypatch.setenv("GRAPE_ARCHIVE_MAX_BYTES", str(100 * 1024 ** 3))
+    monkeypatch.setenv("GRAPE_ARCHIVE_MAX_AGE_DAYS", "30")
+    monkeypatch.setenv("GRAPE_ARCHIVE_MIN_AGE_DAYS", "3")
     stats = wg.archive_gc(str(root))
     assert stats["removed"] == 1
     assert sorted(_dirs(root)) == ["recent"], "超龄回收、3 天内保留"
@@ -225,6 +228,7 @@ def test_archive_gc_protects_recent_even_over_cap(tmp_path, monkeypatch):
     root.mkdir()
     _mk_issue_dir(str(root), "fresh", 10 * 1024 * 1024, 0)
     monkeypatch.setenv("GRAPE_ARCHIVE_MAX_BYTES", "1024")
+    monkeypatch.setenv("GRAPE_ARCHIVE_MIN_AGE_DAYS", "3")
     stats = wg.archive_gc(str(root))
     assert stats["removed"] == 0
     assert _dirs(root) == ["fresh"]
@@ -237,22 +241,55 @@ def test_archive_gc_idempotent_rerun(tmp_path, monkeypatch):
     _mk_issue_dir(str(root), "1", 3 * 1024 * 1024, 10)
     _mk_issue_dir(str(root), "2", 3 * 1024 * 1024, 6)
     monkeypatch.setenv("GRAPE_ARCHIVE_MAX_BYTES", str(4 * 1024 * 1024))
+    monkeypatch.setenv("GRAPE_ARCHIVE_MIN_AGE_DAYS", "3")
     s1 = wg.archive_gc(str(root))
     s2 = wg.archive_gc(str(root))
     assert s1["removed"] == 1 and s2["removed"] == 0
     assert sorted(_dirs(root)) == ["2"]
 
 
-def test_archive_gc_defaults_when_env_invalid(tmp_path, monkeypatch):
-    """env 非法值回落默认（2GiB / 30 天），不抛异常。"""
+def test_archive_gc_unconfigured_thresholds_skip_deletion(tmp_path, monkeypatch):
+    """未配置阈值时不写死默认值：不删除且 limits 为占位空值。"""
     root = tmp_path / "archive"
     root.mkdir()
-    _mk_issue_dir(str(root), "1", 1024, 10)
+    _mk_issue_dir(str(root), "old", 1024, 40)
+    _mk_issue_dir(str(root), "fresh", 1024, 1)
+    for key in ("GRAPE_ARCHIVE_MAX_BYTES", "GRAPE_ARCHIVE_MAX_AGE_DAYS",
+                "GRAPE_ARCHIVE_MIN_AGE_DAYS"):
+        monkeypatch.delenv(key, raising=False)
+    stats = wg.archive_gc(str(root))
+    assert stats["removed"] == 0
+    assert sorted(_dirs(root)) == ["fresh", "old"]
+    assert wg._archive_gc_limits() == (None, None, None)
+
     monkeypatch.setenv("GRAPE_ARCHIVE_MAX_BYTES", "not-a-number")
     monkeypatch.setenv("GRAPE_ARCHIVE_MAX_AGE_DAYS", "also-bad")
+    assert wg._archive_gc_limits() == (None, None, None)
+    monkeypatch.setenv("GRAPE_ARCHIVE_MAX_BYTES", "1")
     stats = wg.archive_gc(str(root))
-    assert stats["removed"] == 0, "默认阈值下不回收"
-    assert wg._archive_gc_limits() == (2 * 1024 ** 3, 30)
+    assert stats["removed"] == 0, "缺少保留窗口配置时不得执行删除"
+
+
+def test_archive_gc_ttl_remove_failure_not_counted(tmp_path, monkeypatch):
+    """TTL 删除失败须告警且不得累加 removed/bytes_freed。"""
+    from src.domains.runtime.engine import archive_gc as archive_gc_mod
+    root = tmp_path / "archive"
+    root.mkdir()
+    _mk_issue_dir(str(root), "old", 1024, 40)
+    monkeypatch.setenv("GRAPE_ARCHIVE_MAX_AGE_DAYS", "30")
+    monkeypatch.setenv("GRAPE_ARCHIVE_MIN_AGE_DAYS", "3")
+    warnings = []
+
+    def _boom(path):
+        raise OSError("disk busy")
+    monkeypatch.setattr(archive_gc_mod.shutil, "rmtree", _boom)
+    monkeypatch.setattr(archive_gc_mod, "log", type(
+        "L", (), {"warning": lambda self, msg: warnings.append(msg),
+                  "info": lambda self, msg: None})())
+    stats = wg.archive_gc(str(root))
+    assert stats["removed"] == 0 and stats["bytes_freed"] == 0
+    assert _dirs(root) == ["old"]
+    assert warnings and "remove failed" in warnings[0]
 
 
 def test_cleanup_sweep_mounts_archive_gc(ws, monkeypatch):
@@ -277,6 +314,7 @@ def test_cleanup_sweep_mounts_archive_gc(ws, monkeypatch):
 
 def test_archive_bytes_metric_reported(repo, monkeypatch):
     """grape_worktree_archive_bytes 按 repo/issue/status 上报字节数（skipped=0）。"""
+    from src.domains.runtime.engine import archive_gc as archive_gc_mod
     seen = []
 
     class _G:
@@ -286,7 +324,7 @@ def test_archive_bytes_metric_reported(repo, monkeypatch):
 
         def set(self, v):
             seen[-1]["value"] = v
-    monkeypatch.setattr(wg, "_archive_bytes_gauge", _G())
+    monkeypatch.setattr(archive_gc_mod, "_archive_bytes_gauge", _G())
     wg.report_archive_bytes("gitcode:owner/repo", "107", "skipped", 0)
     wg.report_archive_bytes("gitcode:owner/repo", "108", "created", 12345)
     assert seen[0] == {"repo": "gitcode:owner/repo", "issue": "107",
