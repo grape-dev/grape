@@ -837,12 +837,19 @@ def list_api_keys(user: dict = Depends(require_no_session_token)):
         active = by_ref.get(f"key:{t['id']}", [])
         grant_count = len(active)
         granted_scopes = sorted({str(b.get("scope_ref") or "") for b in active if b.get("scope_ref")})
+        raw_last_used = t.get("last_used_at")
+        if (
+            raw_last_used is not None
+            and str(raw_last_used).strip().lstrip("-").isdigit()
+            and int(str(raw_last_used).strip()) <= 0
+        ):
+            raw_last_used = None
         items.append({
             "id": t["id"],
             "name": t["name"],
             "prefix": API_KEY_PREFIX + "••••",
             "created_at": normalize_event_time(t.get("created_at")),
-            "last_used_at": normalize_event_time(t.get("last_used_at")) if t.get("last_used_at") else None,
+            "last_used_at": normalize_event_time(raw_last_used) if raw_last_used else None,
             "valid_until": normalize_event_time(valid_until) if valid_until else None,
             "status": status,
             "grant_count": grant_count,

@@ -13,6 +13,12 @@ def _db_backend() -> str:
 
 def _parse_to_utc(raw) -> datetime:
     s = str(raw).strip()
+    if s.isdigit() or (s.startswith("-") and s[1:].isdigit()):
+        n = int(s)
+        if n <= 0:
+            raise ValueError(f"non-positive epoch: {s}")
+        ts = n / 1000.0 if n >= 10**11 else float(n)
+        return datetime.fromtimestamp(ts, timezone.utc)
     if s.endswith("Z"):
         dt = datetime.fromisoformat(s[:-1] + "+00:00")
     elif len(s) > 10 and ("+" in s[10:] or "-" in s[10:]):
