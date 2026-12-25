@@ -446,12 +446,13 @@ def admin_delete_template(provider_id: str, tpl_id: str,
         c.execute("DELETE FROM grape_t_engine_template_binding "
                   "WHERE provider_id=? AND template_id=?", (provider_id, tpl_id))
         from src.domains.mgmt.public import record_sandbox_template_tombstone
+        from src.kernel.db_errors import DB_ERRORS
         try:
             record_sandbox_template_tombstone(
                 provider_id, str(row[1] or ""),
                 created_by=str(admin.get("username") or "admin"),
                 now=now, cursor=c)
-        except Exception as _tomb_e:  # noqa: BLE001 - 旧库无墓碑表时保持删除
+        except DB_ERRORS as _tomb_e:  # 旧库无墓碑表时保持删除
             log.warning(f"admin delete template tombstone failed: {_tomb_e}")
         c.execute("DELETE FROM grape_t_sandbox_templates WHERE id=? AND provider_id=?",
                   (tpl_id, provider_id))
@@ -500,11 +501,12 @@ def _delete_templates_bulk(c, provider_id: str, tpl_ids: list) -> None:
                   "WHERE provider_id=? AND id IN (" + _ph + ")",
                   (provider_id, *_chunk))
         for _probe_row in (c.fetchall() or []):
+            from src.kernel.db_errors import DB_ERRORS as _DB_ERRORS
             try:
                 record_sandbox_template_tombstone(
                     provider_id, str(_probe_row[1] or ""),
                     created_by="admin", now=_now_tomb, cursor=c)
-            except Exception as _tomb_e:  # noqa: BLE001 - 旧库无墓碑表时保持删除
+            except _DB_ERRORS as _tomb_e:  # 旧库无墓碑表时保持删除
                 log.warning(f"bulk delete tombstone failed: {_tomb_e}")
         c.execute("DELETE FROM grape_t_engine_template_binding "
                   "WHERE provider_id=? AND template_id IN (" + _ph + ")",
