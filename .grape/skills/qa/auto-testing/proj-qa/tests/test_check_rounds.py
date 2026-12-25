@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
-import check_rounds
+import check_rounds  # noqa: E402
 
 
 def pipe(summaries):

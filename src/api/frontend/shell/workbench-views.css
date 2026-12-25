@@ -2827,7 +2827,7 @@ body {
     .ap-btn, .ap-btn-d, .ap-btn-ghost, .ap-btn-danger, .ap-nd-engbtn, .a-btn--default, .a-btn--plain, .a-btn--danger, .a-btn--primary, .a-btn--submit,
     .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action,
     .auth-btn, .auth-btn-secondary, .oauth-btn, .send-code-btn, .lbtn,
-    .project-new-btn, .project-refresh-btn, .project-card-btn, .project-card-btn-outline, .project-card-btn-warn, .project-card-btn-disabled,
+    .project-new-btn, .project-refresh-btn,
     .cv__newbtn, .cv__onboard-btn, .chat-del-cancel, .chat-del-ok,
     .tv-create-btn, .tv-export, .isk-create, .isk-filter-btn, .isk-sort-btn, .isk-handoff, .isk-admin-btn, .isk-state-retry, .isk-danger,
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,
@@ -2879,7 +2879,7 @@ body {
 }
 
 :is(#mainView #pageContent, #adminVueHost)
-  :is(.bt.bt-r, .a-btn--danger, .isk-danger, .ap-btn-d, .ap-btn-danger, .skd-btn-danger, .project-card-btn-warn, .btn-del-sm,
+  :is(.bt.bt-r, .a-btn--danger, .isk-danger, .ap-btn-d, .ap-btn-danger, .skd-btn-danger, .btn-del-sm,
     .pm__del-btn, .me-cv-del, .ev__tl-kill, .admv-gcred-revoke, .ac__revoke-btn, .ac__unbind-btn,
     .chat-del-ok, .kv-del-btn, .sv__unhost-btn):not(:is(.stabs *, .seg-bar *, .kb-tab-bar *, .apv-scopes *, .isk-viewtabs *, .isk-layout-tabs *, .dbv-sceneseg *,
     .wb-loop-viewseg *, .wb-runtime-tabs *, .apv-layout-switch *, .apv-seg *, .seg *)) {
@@ -2893,7 +2893,7 @@ body {
     .ap-btn, .ap-btn-d, .ap-btn-ghost, .ap-btn-danger, .ap-nd-engbtn, .a-btn--default, .a-btn--plain, .a-btn--danger, .a-btn--primary, .a-btn--submit,
     .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action,
     .auth-btn, .auth-btn-secondary, .oauth-btn, .send-code-btn, .lbtn,
-    .project-new-btn, .project-refresh-btn, .project-card-btn, .project-card-btn-outline, .project-card-btn-warn, .project-card-btn-disabled,
+    .project-new-btn, .project-refresh-btn,
     .cv__newbtn, .cv__onboard-btn, .chat-del-cancel, .chat-del-ok,
     .tv-create-btn, .tv-export, .isk-create, .isk-filter-btn, .isk-sort-btn, .isk-handoff, .isk-admin-btn, .isk-state-retry, .isk-danger,
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,
@@ -2929,7 +2929,7 @@ body {
 }
 
 :is(#mainView #pageContent, #adminVueHost)
-  :is(.bt.bt-r, .a-btn--danger, .isk-danger, .ap-btn-d, .ap-btn-danger, .skd-btn-danger, .project-card-btn-warn, .btn-del-sm,
+  :is(.bt.bt-r, .a-btn--danger, .isk-danger, .ap-btn-d, .ap-btn-danger, .skd-btn-danger, .btn-del-sm,
     .pm__del-btn, .me-cv-del, .ev__tl-kill, .admv-gcred-revoke, .ac__revoke-btn, .ac__unbind-btn,
     .chat-del-ok, .kv-del-btn, .sv__unhost-btn):not(:is(.stabs *, .seg-bar *, .kb-tab-bar *, .apv-scopes *, .isk-viewtabs *, .isk-layout-tabs *, .dbv-sceneseg *,
     .wb-loop-viewseg *, .wb-runtime-tabs *, .apv-layout-switch *, .apv-seg *, .seg *)):not(:disabled):hover {
@@ -2945,7 +2945,7 @@ body {
     .ap-btn, .ap-btn-d, .ap-btn-ghost, .ap-btn-danger, .ap-nd-engbtn, .a-btn--default, .a-btn--plain, .a-btn--danger, .a-btn--primary, .a-btn--submit,
     .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action,
     .auth-btn, .auth-btn-secondary, .oauth-btn, .send-code-btn, .lbtn,
-    .project-new-btn, .project-refresh-btn, .project-card-btn, .project-card-btn-outline, .project-card-btn-warn, .project-card-btn-disabled,
+    .project-new-btn, .project-refresh-btn,
     .cv__newbtn, .cv__onboard-btn, .chat-del-cancel, .chat-del-ok,
     .tv-create-btn, .tv-export, .isk-create, .isk-filter-btn, .isk-sort-btn, .isk-handoff, .isk-admin-btn, .isk-state-retry, .isk-danger,
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,
@@ -2968,7 +2968,7 @@ body {
     .ap-btn, .ap-btn-d, .ap-btn-ghost, .ap-btn-danger, .ap-nd-engbtn, .a-btn--default, .a-btn--plain, .a-btn--danger, .a-btn--primary, .a-btn--submit,
     .m-btn-o, .m-btn-p, .cr-btn, .cr-btn-primary, .cr-btn-ghost, .cr-empty-action,
     .auth-btn, .auth-btn-secondary, .oauth-btn, .send-code-btn, .lbtn,
-    .project-new-btn, .project-refresh-btn, .project-card-btn, .project-card-btn-outline, .project-card-btn-warn, .project-card-btn-disabled,
+    .project-new-btn, .project-refresh-btn,
     .cv__newbtn, .cv__onboard-btn, .chat-del-cancel, .chat-del-ok,
     .tv-create-btn, .tv-export, .isk-create, .isk-filter-btn, .isk-sort-btn, .isk-handoff, .isk-admin-btn, .isk-state-retry, .isk-danger,
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,

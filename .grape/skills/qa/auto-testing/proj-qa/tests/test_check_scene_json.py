@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Tests for scripts/check_scene_json.py (S1–S4 blocking, S5 note only)."""
 import json
 import os
 import subprocess
@@ -47,7 +49,7 @@ class S5NoteTest(unittest.TestCase):
         d["nodes"][0]["skill_id"] = 42
         rc, out = run(d)
         self.assertEqual(rc, 0, out)
-        self.assertIn("[S5-note]", out)
+        self.assertIn("[S5-note]", out)  # the second node still has no id
 
     def test_bad_skill_id_type_still_blocks(self):
         d = json.loads(json.dumps(BASE))

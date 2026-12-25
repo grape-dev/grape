@@ -183,21 +183,23 @@
                 >
                   <span class="project-card-ic">{{ initials(r) }}</span>
                   <div class="project-card-info">
-                    <span class="project-card-name" :title="r.full_name">{{ r.name }}</span>
+                    <div class="project-card-title">
+                      <span class="project-card-name" :title="r.full_name">{{ r.name }}</span>
+                      <button
+                        class="project-card-fav"
+                        :class="{ on: r.is_favorite }"
+                        :title="r.is_favorite ? t('repos.card.unfavorite') : t('repos.card.favorite')"
+                        :aria-label="r.is_favorite ? t('repos.card.unfavorite') : t('repos.card.favorite')"
+                        @click.stop="toggleFavorite(r, $event)"
+                      >
+                        {{ r.is_favorite ? '★' : '☆' }}
+                      </button>
+                    </div>
                     <span class="project-card-meta"
                       ><span v-html="platformIconHtml(r)"></span> {{ platformName(r) }} ·
                       {{ r.owner }} · {{ r.role }}</span
                     >
                   </div>
-                  <button
-                    class="project-card-fav"
-                    :class="{ on: r.is_favorite }"
-                    :title="r.is_favorite ? t('repos.card.unfavorite') : t('repos.card.favorite')"
-                    :aria-label="r.is_favorite ? t('repos.card.unfavorite') : t('repos.card.favorite')"
-                    @click.stop="toggleFavorite(r, $event)"
-                  >
-                    {{ r.is_favorite ? '★' : '☆' }}
-                  </button>
                   <span
                     class="project-card-status"
                     :class="repoStatusClass(r)"
@@ -232,14 +234,14 @@
                       class="project-card-btn project-card-btn-outline"
                       @click.stop="selectRepo(r)"
                     >
-                      {{ t('repos.card.enter_project') }}→
+                      {{ t('repos.card.enter_project') }} →
                     </button>
                     <button
                       v-else-if="r.can_host"
                       class="project-card-btn project-card-btn-outline"
                       @click.stop="hostAndSelect(r, $event)"
                     >
-                      {{ t('repos.card.join_and_host') }}→
+                      {{ t('repos.card.join_and_host') }} →
                     </button>
                     <button
                       v-else
