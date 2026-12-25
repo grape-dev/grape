@@ -39,6 +39,8 @@ class _Cursor:
 def _patch_cursor(monkeypatch, cursor):
     monkeypatch.setattr(mgmt_public.db_registry, "cursor",
                         lambda domain: contextlib.nullcontext(cursor))
+    monkeypatch.setattr(mgmt_public.db_registry, "cursor_for",
+                        lambda domain, write=False: contextlib.nullcontext(cursor))
 
 
 

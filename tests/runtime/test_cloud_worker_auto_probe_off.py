@@ -26,9 +26,10 @@ def test_auto_probe_single_switch(monkeypatch, value, expected):
     assert _auto_template_probe_enabled() is expected
 
 
-def test_report_auto_probe_branch_is_gated_by_env_switch():
+def test_report_auto_probe_branch_is_removed():
+    """服务端驱动 probe job 后，Worker 不得在 provider-report 响应里自动补探。"""
     src = CW_PATH.read_text(encoding="utf-8")
-    assert 'if _auto_probe and _rep.get("auto_probe") and not _tpl_engines:' in src
+    assert 'if _auto_probe and _rep.get("auto_probe") and not _tpl_engines:' not in src
     assert 'if _rep.get("auto_probe") and not _tpl_engines:' not in src
 
 

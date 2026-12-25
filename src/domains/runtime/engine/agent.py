@@ -6311,6 +6311,30 @@ def _ensure_policy_manager_or_exit():
         raise SystemExit(1)
 
 
+def _start_jq_check(log_sink=None):
+    """Issue #6422：运行时 jq 可用性自检，返回探活线程。
+
+    - 技能链路普遍以 `jq -r` 取字段；运行时镜像可能是仅 `exit 3` 的占位桩，
+      非零退出未上报 → 链路静默取空（PR_HEAD 为空 → fetch invalid refspec）。
+    - 实测 `jq --version` + 一次最小取值，不可用时打印显式告警（含退出码与修复建议）。
+    - 探活起子进程，走 daemon 线程不占启动关键路径；warn-only，不阻断 worker 启动。
+    """
+    say = log_sink or (lambda m: log.warning(m))
+
+    def _run():
+        try:
+            from src.domains.runtime.engine.jq_guard import check as _jq_check
+            out = _jq_check(log=say)
+            if out.get("status") == "ok":
+                log.info(f"jq runtime check ok: {out.get('version')}")
+        except Exception as e:  # 任何异常都不得影响 worker 启动
+            log.warning(f"jq runtime check failed (non-blocking): {e}")
+
+    t = _threading.Thread(target=_run, name="jq-runtime-check", daemon=True)
+    t.start()
+    return t
+
+
 def main():
     if sys.platform == "win32":
         try:
@@ -6363,6 +6387,9 @@ def main():
     except Exception:
         pass
     _start_cli_env_check(log_sink=lambda m: log.warning(m))
+    # Issue #6422：运行时 jq 可用性自检——镜像内 jq 为 exit-3 占位桩时技能链路
+    # `jq -r` 静默取空；启动期实测并在不可用时显式告警（warn-only，不阻断启动）。
+    _start_jq_check(log_sink=lambda m: log.warning(m))
     _start_cli_version_check()
 
     try:

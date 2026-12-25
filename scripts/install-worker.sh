@@ -1352,9 +1352,135 @@ unset _key_name _key_value
 chmod 600 "$ENV_FILE" 2>/dev/null || true
 log "Runtime config written to $ENV_FILE (token + controller address)"
 
+# ===== 5.4 包管理器安装助手（jq / bwrap / sshpass 共用）=====
+# 安装段就是升级通道（重跑即升级）：缺总超时上界时，出口被黑洞（SYN 无响应）或镜像
+# 逐个重试会把「某个可选依赖装不上」放大成「升级流程挂住」。每包总预算默认 90s
+# （GRAPE_PKG_INSTALL_TIMEOUT 覆盖）；超时不重试——网络黑洞下重试只延长卡住时间；
+# 非超时失败（dpkg 锁竞争、镜像 5xx 属瞬态）最多重试一次。
+# stderr 只留尾部三行进日志：运维可区分 DNS 失败 / 连接超时 / 包不存在 / 锁竞争，
+# 而不是一句 install failed。退出码 124 单独记为超时，与安装失败区分。
+# 来源=五源登记：<undecided: 需要受限网络（镜像慢/不可达）下各包管理器单包安装耗时分布与
+# 升级总时延预算的测量>。INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（网络黑洞/
+# SYN 无响应时给单包安装封顶），可被 GRAPE_PKG_INSTALL_TIMEOUT 覆盖；
+# 登记见 docs/issue-6422/pending-values.md。
+PKG_INSTALL_TIMEOUT="${GRAPE_PKG_INSTALL_TIMEOUT:-90}"
+
+_pkg_manager() {
+  if command -v apt-get >/dev/null 2>&1; then echo apt
+  elif command -v yum >/dev/null 2>&1; then echo yum
+  elif command -v apk >/dev/null 2>&1; then echo apk
+  else return 1
+  fi
+}
+
+_pkg_dump_stderr() {
+  [ -s "$1" ] || return 0
+  while IFS= read -r _line; do log "  $_line"; done < <(tail -n 3 "$1")
+}
+
+# 单次调用：总预算由 timeout 包裹，stderr 落文件供归因。返回命令退出码（124=超时）。
+# 必须以 if 承接命令替换的退出码——直接赋值会继承子命令状态，set -e 下网络失败会
+# 终止整个安装脚本，比「装不上」更糟。
+_pkg_run() {
+  _pkg_err="$1"; shift
+  if _pkg_stdout="$(timeout "$PKG_INSTALL_TIMEOUT" "$@" 2>"$_pkg_err")"; then
+    return 0
+  else
+    return $?
+  fi
+}
+
+# pkg_install <apt|yum|apk> <package>：0=已安装、1=失败、124=超时（均写归因日志）。
+pkg_install() {
+  _pi_mgr="$1"; _pi_pkg="$2"
+  _pi_err="${TMPDIR:-/tmp}/grape-pkg-$$.log"
+  : > "$_pi_err" 2>/dev/null || true
+  _pi_try=1
+  while :; do
+    _pi_rc=0
+    case "$_pi_mgr" in
+      apt)
+        # apt/dpkg 只有单请求超时与重试次数、没有总上界，总预算由 timeout 给。
+        # 来源=五源登记：DPkg::Lock::Timeout=30 / Acquire::Retries=1 /
+        # Acquire::http::Timeout=15 / Acquire::https::Timeout=15 均
+        # <undecided: 需要安装机并发 apt/dpkg 锁等待时长与镜像单请求 P95 时延的测量>，
+        # INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（无 env 覆盖，总预算由
+        # PKG_INSTALL_TIMEOUT 兜底）；登记见 docs/issue-6422/pending-values.md。
+        _pkg_run "$_pi_err" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+          -o DPkg::Lock::Timeout=30 -o Acquire::Retries=1 \
+          -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 "$_pi_pkg" || _pi_rc=$?
+        ;;
+      yum)
+        # 来源=五源登记：--setopt=timeout=15 / --setopt=retries=1 均
+        # <undecided: 需要安装机 yum 镜像单请求 P95 时延与瞬态失败率测量>，
+        # INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（无 env 覆盖，总预算由
+        # PKG_INSTALL_TIMEOUT 兜底）；登记见 docs/issue-6422/pending-values.md。
+        _pkg_run "$_pi_err" yum install -y -q \
+          --setopt=timeout=15 --setopt=retries=1 "$_pi_pkg" || _pi_rc=$?
+        ;;
+      apk)
+        _pkg_run "$_pi_err" apk add --no-cache "$_pi_pkg" || _pi_rc=$?
+        ;;
+      *)
+        log "Warning: unknown package manager '$_pi_mgr' (cannot install $_pi_pkg)"
+        rm -f "$_pi_err"; return 1
+        ;;
+    esac
+    if [ "$_pi_rc" = "0" ]; then
+      rm -f "$_pi_err"; return 0
+    fi
+    if [ "$_pi_rc" = "124" ]; then
+      log "Warning: $_pi_pkg install timed out after ${PKG_INSTALL_TIMEOUT}s (package mirror unreachable); not retrying"
+      _pkg_dump_stderr "$_pi_err"
+      rm -f "$_pi_err"; return 124
+    fi
+    # 冷镜像索引为空时 install 报 Unable to locate package：只在这种情况下付一次
+    # 有界 update，避免每次升级都经历一遍 update 的网络窗口。
+    if [ "$_pi_mgr" = "apt" ] && [ "$_pi_try" = "1" ] \
+        && grep -q "Unable to locate package" "$_pi_err" 2>/dev/null; then
+      log "Warning: apt index missing for $_pi_pkg, refreshing index once"
+      _pi_rc=0
+      # Acquire::Retries=1 / http(s)::Timeout=15 同上：五源登记 undecided，INSUFFICIENT DATA TO VERIFY
+      # （无 env 覆盖）；登记见 docs/issue-6422/pending-values.md。
+      _pkg_run "$_pi_err" env DEBIAN_FRONTEND=noninteractive apt-get update -qq \
+        -o Acquire::Retries=1 -o Acquire::http::Timeout=15 \
+        -o Acquire::https::Timeout=15 || _pi_rc=$?
+      if [ "$_pi_rc" = "0" ]; then
+        _pi_try=2
+        continue
+      fi
+      if [ "$_pi_rc" = "124" ]; then
+        log "Warning: apt-get update timed out after ${PKG_INSTALL_TIMEOUT}s (package mirror unreachable); not retrying"
+      else
+        log "Warning: apt-get update failed (rc=$_pi_rc); cannot refresh index for $_pi_pkg"
+      fi
+      _pkg_dump_stderr "$_pi_err"
+      rm -f "$_pi_err"; return "$_pi_rc"
+    fi
+    if [ "$_pi_try" -ge 2 ]; then
+      log "Warning: $_pi_pkg install failed (rc=$_pi_rc) after retry"
+      _pkg_dump_stderr "$_pi_err"
+      rm -f "$_pi_err"; return "$_pi_rc"
+    fi
+    log "Warning: $_pi_pkg install failed (rc=$_pi_rc), retrying once"
+    _pkg_dump_stderr "$_pi_err"
+    _pi_try=2
+  done
+}
+
+# install_pkg <package>：按可用包管理器装一次；无包管理器或失败返回非零（已记归因）。
+install_pkg() {
+  _ip_mgr="$(_pkg_manager || true)"
+  if [ -z "$_ip_mgr" ]; then
+    log "Warning: neither apt/yum/apk found, cannot auto-install $1"
+    return 1
+  fi
+  pkg_install "$_ip_mgr" "$1"
+}
+
 # ===== 5.5 安装 bwrap（agent 文件系统隔离锁；root 自动装，普通用户提示）=====
 # bwrap 用于给 agent 子进程套文件系统隔离（阶段二）。已装且可用 → 跳过；
-# root 模式 → 自动 apt install + setuid；普通用户 → 提示（无锁运行，不影响 worker）。
+# root 模式 → 自动装 + setuid；普通用户 → 提示（无锁运行，不影响 worker）。
 # AppArmor（Ubuntu 24.04）限制非特权 userns，用 setuid 位绕过（Debian 官方推荐）。
 _bwrap_ok() {
   command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --proc /proc --dev /dev sh -c 'exit 0' 2>/dev/null
@@ -1366,18 +1492,11 @@ install_bwrap() {
   fi
   if [ "$ROOT_MODE" = "1" ]; then
     log "Installing bwrap (bubblewrap) + relaxing AppArmor restriction (setuid)..."
-    if command -v apt-get >/dev/null 2>&1; then
-      apt-get update -qq >/dev/null 2>&1 || true
-      apt-get install -y -qq bubblewrap >/dev/null 2>&1 || log "Warning: apt bwrap install failed"
-      if command -v bwrap >/dev/null 2>&1; then
-        chmod u+s /usr/bin/bwrap || log "Warning: failed to set bwrap setuid bit"
-        dpkg-statoverride --add root root 4755 /usr/bin/bwrap >/dev/null 2>&1 || true
-      fi
-    elif command -v yum >/dev/null 2>&1; then
-      yum install -y -q bubblewrap >/dev/null 2>&1 || log "Warning: yum bwrap install failed"
-      command -v bwrap >/dev/null 2>&1 && chmod u+s /usr/bin/bwrap
-    else
-      log "Warning: neither apt nor yum found, cannot auto-install bwrap"
+    install_pkg bubblewrap || log "Warning: bwrap install failed, filesystem lock may stay off"
+    _bwrap_path="$(command -v bwrap 2>/dev/null || true)"
+    if [ -n "$_bwrap_path" ]; then
+      chmod u+s "$_bwrap_path" || log "Warning: failed to set bwrap setuid bit"
+      dpkg-statoverride --add root root 4755 "$_bwrap_path" >/dev/null 2>&1 || true
     fi
     if _bwrap_ok; then
       log "bwrap installed (agent filesystem isolation lock ready)"
@@ -1397,12 +1516,103 @@ else
 fi
 
 # ===== 5.6 安装 sshpass（SRE 远程部署密码认证；root 自动装）=====
-if [ "$ROOT_MODE" = "1" ]; then
-  if ! command -v sshpass >/dev/null 2>&1; then
-    apt-get install -y -qq sshpass 2>/dev/null || yum install -y -q sshpass 2>/dev/null || true
+install_sshpass() {
+  if command -v sshpass >/dev/null 2>&1; then
+    log "sshpass already usable (SRE remote deploy password auth)"
+    return 0
+  fi
+  install_pkg sshpass || log "Warning: sshpass install failed (SRE remote deploy password auth unavailable)"
+  # 安装结果以命令实际可见为准：失败被吞时仍打印 installed 会把失败记成成功。
+  if command -v sshpass >/dev/null 2>&1; then
     log "sshpass installed (SRE remote deploy password auth)"
   fi
+}
+if [ "$ROOT_MODE" = "1" ]; then
+  install_sshpass
 fi
+
+# ===== 5.7 安装 jq（技能链路取字段依赖；root 自动装，普通用户提示）=====
+# coding-runbook / grape-test-coding 的 CASES 判定普遍以 `jq -r` 提取 CLI 字段；
+# 镜像若带 exit-3 占位桩，链路静默取空并引发下游失败（Issue #6422）。
+# 判据唯一实现在包内 src/domains/runtime/engine/jq_guard.py（worker 启动期同一份）。
+# 安装态优先让包内探针下结论，只有旧包没有该模块 / venv 不可用时才退回内联兜底——
+# 两处各写一份判据时，探针输入或期望值一改就只剩一处生效（PR #3427 F2 / REQ-D14）。
+# 都不看 `command -v jq`：exit-3 占位桩同样命中 which，只查存在性测不出桩。
+_jq_probe_py() {
+  # 退出码：0=可用、10=不可用、其它=无法复用包内探针（调用方据此退回内联判据）
+  [ -x "$VENV/bin/python" ] || return 2
+  "$VENV/bin/python" -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+try:
+    from src.domains.runtime.engine.jq_guard import STATUS_OK, probe
+except ImportError:
+    raise SystemExit(2)
+raise SystemExit(0 if probe().get("status") == STATUS_OK else 10)
+' "$INSTALL_DIR" >/dev/null 2>&1
+}
+_jq_ok() {
+  _jq_rc=0
+  _jq_probe_py || _jq_rc=$?
+  case "$_jq_rc" in
+    0|10) return "$_jq_rc" ;;
+  esac
+  # 内联兜底与包内探针同口径：`--version` 成功 + 最小取值还原 1。
+  command -v jq >/dev/null 2>&1 \
+    && jq --version >/dev/null 2>&1 \
+    && [ "$(echo '{"a":1}' | jq -r .a 2>/dev/null)" = "1" ]
+}
+# 受限网络兜底：安装包按架构携带静态 jq（jq-<arch>/jq，沿用 python-<arch>/ 布局）。
+# 在线包管理器路径被镜像不可达阻断时，主控下发的包本身仍可完成升级。
+_bundled_jq() {
+  _bj="$INSTALL_DIR/jq-$TARGET_ARCH/jq"
+  [ -f "$_bj" ] || return 1
+  echo "$_bj"
+}
+_install_bundled_jq() {
+  _bj="$(_bundled_jq)" || return 1
+  mkdir -p "$INSTALL_DIR/bin"
+  if ! cp "$_bj" "$INSTALL_DIR/bin/jq" 2>/dev/null || ! chmod 755 "$INSTALL_DIR/bin/jq"; then
+    log "Warning: failed to install bundled jq (source: $_bj)"
+    return 1
+  fi
+  export PATH="$INSTALL_DIR/bin:$PATH"
+  # root：装进 /usr/local/bin——PATH 上先于 /usr/bin 的 exit-3 占位桩，且后续启动的
+  # worker（systemd/nohup 新环境）同样可见；非 root 只落安装目录，由提示给出 PATH。
+  if [ "$ROOT_MODE" = "1" ] && cp "$_bj" /usr/local/bin/jq 2>/dev/null \
+      && chmod 755 /usr/local/bin/jq; then
+    log "jq installed to /usr/local/bin/jq from bundled binary ($TARGET_ARCH)"
+  fi
+  log "jq installed from bundled binary ($TARGET_ARCH -> $INSTALL_DIR/bin/jq)"
+}
+install_jq() {
+  if _jq_ok; then
+    log "jq already usable ($(jq --version 2>/dev/null))"
+    return 0
+  fi
+  if [ "$ROOT_MODE" = "1" ]; then
+    log "Installing jq (runtime skill field extraction dependency)..."
+    install_pkg jq || log "Warning: jq install failed; trying bundled static jq if present"
+    if ! _jq_ok; then
+      _install_bundled_jq || true
+    fi
+    if _jq_ok; then
+      log "jq installed ($(jq --version 2>/dev/null))"
+    else
+      log "Warning: jq still unusable after install -- skill pipelines will warn at worker startup (Issue #6422)"
+    fi
+  else
+    if _install_bundled_jq && _jq_ok; then
+      log "Hint: bundled jq installed at $INSTALL_DIR/bin/jq; add it to PATH for skill pipelines:"
+      log "  export PATH=\"$INSTALL_DIR/bin:\$PATH\""
+    else
+      log "Hint: no usable jq detected (needed by skill pipelines for field extraction). To enable, re-run this script as root (add --root), or manually run:"
+      log "  sudo apt-get install -y jq   # or: sudo yum install -y jq / sudo apk add jq"
+      log "  (without jq the worker still runs, but coding-runbook step parsing will warn)"
+    fi
+  fi
+}
+install_jq
 
 
 # ===== 5.8 codearts 目录信任预配置（Issue #471 C2）=====

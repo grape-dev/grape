@@ -78,6 +78,7 @@
     "tags": "标签",
     "credential": "凭据",
     "hosted_engines": "承载引擎",
+    "offline_engines": "已下线",
     "more_engines": "个",
     "all_engines": "全部引擎",
     "cred_name": "凭据名称",

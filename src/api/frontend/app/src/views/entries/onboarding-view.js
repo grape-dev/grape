@@ -5,7 +5,7 @@
   ;['bridge.css', 'viewcss/onboarding-view.css', 'viewcss/bind-dialog.css'].forEach(function (f) {
     var link = document.createElement('link')
     link.rel = 'stylesheet'
-    link.href = '/static-vue/assets/' + f + '?v=2e2494da'
+    link.href = '/static-vue/assets/' + f + '?v=1074d2a6'
     document.head.appendChild(link)
   })
 })()

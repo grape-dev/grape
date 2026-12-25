@@ -3198,10 +3198,19 @@ def count_online_engines_by_credential() -> dict[int, int]:
             _ctx = db_registry.read_cursor_for("runtime")
         with _ctx as c:
             c.execute(
-                "SELECT credential_id, COUNT(*) FROM agent_runtimes "
-                "WHERE credential_id IS NOT NULL AND status='online' GROUP BY credential_id")
-            counts = {int(k or 0): int(v) for k, v in c.fetchall()}
-    except Exception as e:
+                "SELECT credential_id, status, healthy, installed, last_seen_at "
+                "FROM agent_runtimes WHERE credential_id IS NOT NULL")
+            rows = c.fetchall()
+        for cid, status, healthy, installed, last_seen in rows:
+            _cid = int(cid or 0)
+            if _cid:
+                _online = (derive_runtime_health(status or "offline", last_seen) == "online"
+                           and bool(healthy) and bool(installed))
+            else:
+                _online = derive_local_runtime_health(bool(installed), bool(healthy)) == "online"
+            if _online:
+                counts[_cid] = counts.get(_cid, 0) + 1
+    except Exception as e:  # noqa: BLE001 - 聚合失败不阻断列表展示
         log.warning("count_online_engines_by_credential failed: %s", e)
     return counts
 

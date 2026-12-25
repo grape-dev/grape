@@ -132,6 +132,10 @@ jobs:
           node tests/js/test_issue_6916_skills_tab_restore.js
           # Runtimes engine list: row click opens detail; inline buttons keep @click.stop.
           node tests/js/test_runtimes_row_click_detail.js
+          # Runtimes device card: effective/status-derived ✓ and collapsed offline engines.
+          node tests/js/test_runtimes_device_effective_liveness.js
+          # Sandbox template probe/effective status labels must stay localized (zh/en).
+          node tests/js/test_sandbox_status_i18n.js
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -170,6 +174,11 @@ jobs:
         # 凭据名/平台名顶替）时本 step 变红。
         run: |
           python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
+      - name: "Issue #7991 sandbox template probe chain regression (pytest)"
+        run: |
+          python -m pytest -q tests/mgmt/test_runtime_display_truth_convergence.py \
+                            tests/mgmt/test_issue7991_template_chain.py \
+                            tests/mgmt/test_sandbox_public_sql_compat.py
       - name: "Issue #7374 chat conversation soft-delete regression (pytest)"
         # 守卫不变式：软删留痕/列表隐藏/消息保留、ensure-issue 不复活、IM 指针与
         # issue 引用断开、已删会话读写统一 404；任一退化即变红。
@@ -1385,6 +1394,29 @@ jobs:
                             tests/mgmt/test_admin_audit_actions_7887.py \
                             tests/runtime/test_claim_gate_7887_fail_closed.py \
                             tests/runtime/test_pull_worker_trust.py
+
+      - name: "Runtime jq supply + unavailable-warning regression (issue #6422, PR #3427)"
+        # PR #3427 复审 Required（REQ-D15）：本单新增的 jq 探针回归此前只在本地跑，而本
+        # workflow 是逐文件白名单、无目录兜底——合入后「exit-3 占位桩被判可用 / 告警修复
+        # 命令缺 sudo / 构建期或安装期另写一份判据」任一退化在 CI 都不会变红。用例含修复
+        # 命令带 sudo 的告警断言（GC-3427-1）与判据单源断言（F2 / REQ-D14），与 PR 描述
+        # 「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6422_jq_guard.py
+
+      - name: "Package-manager install timeout/attribution regression (issue #6422, PR #3427)"
+        # PR #3427 复审 Required：安装段（升级通道）对 apt/yum/apk 无总超时上界、
+        # stderr 全丢弃，受限网络下把「jq 装不上」放大成「升级流程挂住」。本 workflow
+        # 逐文件列举、无目录兜底，pkg_install 的超时归因（124 不重试）、单次重试、
+        # 冷镜像 update 路径与 sshpass 静默成功任一退化，此处必须变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6422_pkg_install.py
+
+      - name: "Bundled per-arch static jq selection regression (issue #6422, PR #3427)"
+        # 受限网络兜底：包内 jq-<arch>/jq 的架构校验与「默认不联网补下载」。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6422_jq_bundle.py
+
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest

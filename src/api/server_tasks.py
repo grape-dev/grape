@@ -4,8 +4,11 @@ import io
 import os
 from typing import TYPE_CHECKING
 
+from fastapi import HTTPException
+
 from src.kernel.host_identity import engine_host
 from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS
 
 if TYPE_CHECKING:
     from src.api.openapi_merge import ContractDumpResult
@@ -425,6 +428,7 @@ async def start_mgmt_tasks(app) -> dict:
                             enqueue_sandbox_worker_job,
                             list_active_sandbox_worker_jobs,
                             sandbox_provider_ids_all,
+                            schedule_sandbox_template_probe_jobs,
                         )
                         from src.domains.runtime.engine.task_lock import run_with_distributed_lock
                         _pids = sandbox_provider_ids_all()
@@ -446,6 +450,20 @@ async def start_mgmt_tasks(app) -> dict:
                                     _info = (_snap or {}).get(str(_pid)) or {}
                                     if int(_info.get("executor_count") or 0) <= 0:
                                         continue
+                                    # 兜底扫描：worker 不再上报模板时，已发布且 pending/stale
+                                    # 的模板仍按同一个 probe 排程函数补建 job（容量/失败上限
+                                    # 沿用既有门禁，终态失败不重复排）。
+                                    try:
+                                        _pjob = await asyncio.to_thread(
+                                            schedule_sandbox_template_probe_jobs, _pid)
+                                        if (_pjob or {}).get("scheduled"):
+                                            log.info(
+                                                "Template probe sweep provider=%s scheduled=%s"
+                                                % (_pid, _pjob.get("scheduled")))
+                                    except (HTTPException, *DB_ERRORS) as _pje:
+                                        log.warning(
+                                            "Template probe sweep provider=%s failed: %s"
+                                            % (_pid, _pje))
                                     await asyncio.to_thread(
                                         enqueue_sandbox_worker_job, _pid, "scan",
                                         "system-template-reconcile")

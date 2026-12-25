@@ -49,18 +49,19 @@ def test_reconcile_returns_real_added_updated_disabled_counts():
     assert out["scanned"] == 3 and out["valid"] == 2
     assert out["added"] == 1, "新模板要真实计入 added（旧 worker 分支恒 0 的失真已修）"
     assert out["updated"] == 1, "已存在且命中的模板计入 updated"
-    assert out["disabled"] == 1, "平台快照缺失的模板要计入 disabled"
+    assert out["disabled"] == 0, "scan 只刷新源状态，不改治理态"
     assert [x.get("template_id") for x in out.get("added_templates") or []] == ["tpl-new"]
     assert [x.get("template_id") for x in out.get("existing_templates") or []] == ["tpl-keep"]
     assert out["added_templates"][0].get("alias") == "new"
     assert out["added_templates"][0].get("name") == "new"
     assert out["existing_templates"][0].get("name") == "tpl-keep"
     with db_registry.cursor_for("mgmt") as c:
-        c.execute("SELECT template_id, review_status, enabled FROM grape_t_sandbox_templates "
+        c.execute("SELECT template_id, review_status, enabled, source_status FROM grape_t_sandbox_templates "
                   "WHERE provider_id=? ORDER BY template_id", (PID,))
-        rows = {r[0]: (r[1], int(r[2] or 0)) for r in c.fetchall()}
+        rows = {r[0]: (r[1], int(r[2] or 0), r[3]) for r in c.fetchall()}
     assert rows["tpl-new"][0] == "draft" and rows["tpl-new"][1] == 0
-    assert rows["tpl-gone"][0] == "disabled" and rows["tpl-gone"][1] == 0
+    assert rows["tpl-gone"][0] == "published" and rows["tpl-gone"][1] == 1
+    assert rows["tpl-gone"][2] == "missing"
     assert rows["tpl-keep"][0] == "published"
 
 
@@ -83,13 +84,14 @@ def test_revision_change_marks_disabled_and_requires_reprobe():
     out = reconcile_sandbox_scan_result(
         PID, [{"template_id": "tpl-rev", "name": "rev-v2", "status": "ready",
                "description": "new"}])
-    assert out["disabled"] == 1
+    assert out["disabled"] == 0, "scan 不改治理态，描述变化也不降级"
+    # 描述变更的模板仍是「已存在」：必须出现在 existing_templates（不能提前 continue 漏记）
     assert [x.get("template_id") for x in out["existing_templates"]] == ["tpl-rev"]
     assert out["existing_templates"][0].get("name") == "tpl-rev"
     with db_registry.cursor_for("mgmt") as c:
-        c.execute("SELECT probe_status, review_status, enabled FROM grape_t_sandbox_templates "
-                  "WHERE id='sc-rev'")
-        assert c.fetchone() == ("stale", "draft", 0)
+        c.execute("SELECT probe_status, review_status, enabled, description "
+                  "FROM grape_t_sandbox_templates WHERE id='sc-rev'")
+        assert c.fetchone() == ("ok", "published", 1, "new")
 
 
 def test_settings_scan_endpoint_reads_nested_scan_templates(monkeypatch):

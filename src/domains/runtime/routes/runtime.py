@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, NoReturn, Union
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
+from src.kernel.db_errors import DB_ERRORS
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, create_model, field_validator, model_validator
 from src.kernel.policy_metrics import POLICY_METRIC_KEYS
@@ -6415,11 +6416,17 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             from src.domains.runtime.public import credential_scope_owner
             _scope_info = credential_scope_owner(int(credential_id))
             _cred_scope = str((_scope_info or ("", ""))[0] or "").lower()
-        except Exception:
+        except DB_ERRORS as _scope_e:
+            log.warning(f"sandbox report credential scope lookup failed: {_scope_e}")
             _cred_scope = ""
-        from src.domains.mgmt.public import template_policy_for_scope
+        from src.domains.mgmt.public import (
+            sandbox_template_visibility_for_scope,
+            template_policy_for_scope,
+        )
         _tpl_policy = template_policy_for_scope(_cred_scope)
         _user_provisioning = _tpl_policy.auto_probe
+        _tpl_source = "worker-report"
+        _tpl_visibility = sandbox_template_visibility_for_scope(_cred_scope)
         _tpl_upserted = 0
         _tpl_added = 0
         _tpl_updated = 0
@@ -6450,6 +6457,8 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             from src.domains.mgmt import public as _mg_pub_tpl
             _exists = _mg_pub_tpl.sandbox_template_id(pid, _tid)
             if not _exists:
+                if _mg_pub_tpl.sandbox_template_tombstoned(pid, _tid):
+                    continue
                 from src.kernel.sandbox_uid import new_row_uid as _nru_tp
                 _mg_pub_tpl.insert_sandbox_template(
                     _nru_tp(), t.get("alias") or _tid, pid, _tid,
@@ -6457,7 +6466,8 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                     _tpl_policy.initial_enabled,
                     _owner_name or "sandbox-worker", _now_tpl,
                     review_status=_tpl_policy.initial_review_status,
-                    source_status="ready")
+                    source_status="ready", source=_tpl_source,
+                    visibility=_tpl_visibility)
                 _tpl_added += 1
             else:
                 _tpl_updated += 1
@@ -6465,8 +6475,9 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             _mg_pub_tpl.update_sandbox_template_scan(
                 pid, _tid, name=t.get("alias") or "",
                 description=t.get("description") or "", now=_now_tpl,
-                probe_done=_probe_done, probe_ok=bool(_eng_map.get(_tid)),
-                engines=_eng_map.get(_tid) or [])
+                probe_done=_probe_done, probe_ok=_probe_done,
+                engines=_eng_map.get(_tid) or [],
+                source=_tpl_source, visibility=_tpl_visibility)
             _tpl_upserted += 1
         _now_iso = datetime.now(timezone.utc).isoformat()
         _probe_engines_seen: set[str] = set()
@@ -6487,7 +6498,7 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                 f"AND engine_type IN ({_ph})",
                 (_now_iso, str(pid), *sorted(_probe_engines_seen)))
         _engines_bound = 0
-        if _user_provisioning:
+        if _user_provisioning and _probe_engines_seen:
             c.execute(
                 "UPDATE agent_runtimes SET probe_status='ok', probe_last=?, "
                 "probe_ok_streak=COALESCE(probe_ok_streak,0)+1 "
@@ -6525,9 +6536,10 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                 if _manual_hits:
                     continue
                 from src.domains.mgmt import public as _mg_pub_up
-                _mg_pub_up.upsert_sandbox_template_binding(
+                _ups_res = _mg_pub_up.upsert_sandbox_template_binding(
                     pid, _et, _tpl_db_id, (eng.get("version") or "")[:64], _now_iso)
-                _engines_bound += 1
+                if _ups_res in ("inserted", "updated"):
+                    _engines_bound += 1
                 try:
                     c.execute(
                         "UPDATE agent_runtimes SET probe_status='ok', probe_last=?, "
@@ -6535,15 +6547,24 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                         "WHERE runtime_type='cloud' AND provider_id=? "
                         "AND (template_id=? OR template_id=?) AND engine_type=?",
                         (_now_iso, str(pid), str(_tpl_db_id), str(_te_tid), _et))
-                except Exception as _pe:
+                except DB_ERRORS as _pe:
                     log.debug(f"sandbox provider report probe evidence update failed: {_pe}")
         db.commit()
+    _probe_jobs_scheduled = 0
+    try:
+        from src.domains.mgmt.public import schedule_sandbox_template_probe_jobs
+        _probe_jobs_scheduled = int(
+            (schedule_sandbox_template_probe_jobs(pid, scope=_cred_scope) or {})
+            .get("scheduled") or 0)
+    except (HTTPException, *DB_ERRORS) as _sch_e:  # 自动排程失败不阻断上报响应
+        log.warning(f"sandbox provider report probe schedule failed provider={pid}: {_sch_e}")
     log.info(f"sandbox provider report: cred={credential_id} platform={platform} provider_id={pid} "
              f"templates={_tpl_upserted} engines_detected={_engines_bound} owner={_owner_name}")
     return {"provider_id": pid, "templates_upserted": _tpl_upserted,
             "added": _tpl_added, "updated": _tpl_updated, "disabled": 0,
             "engines_detected": _engines_bound, "status": "ok",
-            "auto_probe": bool(_tpl_policy.auto_probe)}
+            "auto_probe": bool(_tpl_policy.auto_probe),
+            "probe_jobs_scheduled": _probe_jobs_scheduled}
 
 
 class ContractGuardSignalBody(BaseModel):
