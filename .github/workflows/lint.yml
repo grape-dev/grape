@@ -1962,10 +1962,18 @@ jobs:
             tests/runtime/test_llm_broker_external_mode.py \
             tests/runtime/test_llm_broker_guards.py \
             tests/runtime/test_llm_broker_hmac_token.py \
+            tests/runtime/test_llm_broker_logging_observability.py \
+            tests/runtime/test_llm_broker_qa4547_remediation.py \
+            tests/runtime/test_llm_broker_nodes.py \
+            tests/runtime/test_llm_broker_path_allowlist.py \
+            tests/runtime/test_llm_broker_endpoint_allowlist_db.py \
             tests/runtime/test_llm_broker_settings.py \
             tests/runtime/test_llm_broker_stage0.py \
             tests/runtime/test_llm_broker_usage_meter.py \
             tests/runtime/test_llm_broker_wrong_door.py \
+            tests/runtime/test_sandbox_redact.py \
+            tests/runtime/test_security_llm_broker_env_fail_closed.py \
+            tests/runtime/test_llm_broker_audited_router_signature.py \
             tests/api/test_llm_broker_admin_live_probe.py \
             tests/api/test_llm_broker_admin_mount.py
 

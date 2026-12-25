@@ -416,6 +416,15 @@ def _start_obs_rollup_task():
                         await asyncio.to_thread(_revocations.purge_old_rows)
                     except Exception as _pe2:
                         log.warning(f"broker revocations purge failed: {_pe2}")
+                    # 票据映射行同轮清理（A7/架构守护）：purge_expired 按 exp+保留窗
+                    # 分批删——lookup 判 exp 不依赖行存在，删过期行不影响验票。
+                    try:
+                        from src.domains.runtime import llm_broker_tokens as _bt
+                        _n = await asyncio.to_thread(_bt.purge_expired)
+                        if _n:
+                            log.info(f"llm-broker tokens purged rows={_n}")
+                    except Exception as _pe3:
+                        log.warning(f"broker tokens purge failed: {_pe3}")
                 _obs_loops.beat("obs_rollup")
             except Exception as e:
                 _obs_loops.fail("obs_rollup", e)

@@ -35,6 +35,8 @@ NULL / 空白串（assignee/PR 订阅合成卡 + 早期建档窗口遗留）。�
 """
 from __future__ import annotations
 
+from src.kernel.agent_roles import ROLES, role_to_legacy
+
 TABLE = "issue"
 STAGE_COLUMN = "stage"
 
@@ -46,7 +48,7 @@ STAGE_COLUMN_DDL = "TEXT DEFAULT 'vod'"
 STAGE_FALLBACK = "vod"
 
 #: 允许从 events.agent_type 推断的阶段白名单（流水线阶段语义，勿扩大）。
-STAGE_WHITELIST = ("vod", "issue", "coding", "qa", "sre", "done")
+STAGE_WHITELIST = tuple(role_to_legacy(r) for r in ROLES) + ("done",)
 
 #: 单批上限（spec：≤500/批；全表 1.8 万行，脏行仅十几行）。
 BATCH_SIZE = 500

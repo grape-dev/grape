@@ -13,7 +13,7 @@ from httpx import ASGITransport, AsyncClient
 
 from src.domains.runtime.agents.sandbox import llm_broker
 from src.domains.runtime.agents.sandbox.llm_broker import (
-    LLM_DOMAINS, apply_broker_env, broker_base_url, broker_enabled)
+    LLM_DOMAINS, apply_broker_env, broker_base_url)
 from src.domains.runtime.agents.sandbox.token import TokenError
 from src.domains.runtime.routes import llm_proxy
 
@@ -23,7 +23,7 @@ from src.domains.runtime.routes import llm_proxy
 def test_broker_base_url_carries_only_task_id():
     """t1 制式钉面：URL 只含 task_id，真实上游域名/路径绝不出现。"""
     assert (broker_base_url("task-001", "https://g.example.com/")
-            == "https://g.example.com/api/llm-proxy/t1/task-001")
+            == "https://g.example.com/api/llm-proxy/t1/task-001/v1")
     # 真实上游无论是什么（带路径/无 scheme/空），URL 一律同一个形态
     for _real in ["https://api.deepseek.com/v1", "", "opengw.clouddeveloper.club/v1"]:
         assert "deepseek" not in broker_base_url("task-001", "https://g.example.com")
@@ -35,25 +35,26 @@ def test_llm_domains_cover_official_llm_set():
             "api.openai.com", "api.anthropic.com"} == set(LLM_DOMAINS)
 
 
-def test_apply_broker_env_swaps_key_and_url(monkeypatch):
-    monkeypatch.setenv("GRAPE_LLM_BROKER", "on")
+def test_apply_broker_env_swaps_key_and_url():
+    """换票与否由服务端 resolve_target 前置（DB 三态），本函数不再读开关 env。"""
     env = {"_LLM_API_KEY": "sk-REAL", "_LLM_BASE_URL": "https://api.deepseek.com/v1",
            "_LLM_MODEL": "deepseek-chat"}
     assert apply_broker_env(env, "tk_123", "https://g.example.com", "task-001") is True
     assert env["_LLM_API_KEY"] == "tk_123"  # 真实 key 被换掉
-    assert env["_LLM_BASE_URL"] == "https://g.example.com/api/llm-proxy/t1/task-001"
+    assert env["_LLM_BASE_URL"] == "https://g.example.com/api/llm-proxy/t1/task-001/v1"
     assert env["_LLM_MODEL"] == "deepseek-chat"  # 其余不动
 
 
-def test_apply_broker_env_off_is_noop(monkeypatch):
+def test_apply_broker_env_no_env_gate(monkeypatch):
+    """env 开关退役（spec §A3-1）：GRAPE_LLM_BROKER=off 不再短路换票——
+    换票与否的判定在服务端 resolve_target，函数只见票据与 URL。"""
     monkeypatch.delenv("GRAPE_LLM_BROKER", raising=False)
     env = {"_LLM_API_KEY": "sk-REAL", "_LLM_BASE_URL": "https://api.deepseek.com/v1"}
-    assert apply_broker_env(env, "tk_123", "https://g.example.com", "task-001") is False
-    assert env["_LLM_API_KEY"] == "sk-REAL"  # 直连模式零变化
+    assert apply_broker_env(env, "tok_new", "https://g.example.com", "task-001") is True
+    assert env["_LLM_API_KEY"] == "tok_new"
 
 
-def test_apply_broker_env_missing_token_or_server_is_noop(monkeypatch):
-    monkeypatch.setenv("GRAPE_LLM_BROKER", "on")
+def test_apply_broker_env_missing_token_or_server_is_noop():
     env = {"_LLM_API_KEY": "sk-REAL"}
     # 缺票据：不换（调用方 cloud_worker 此时 fail-closed，见 3b 接线）
     assert apply_broker_env(env, "", "https://g.example.com", "task-001") is False
@@ -61,13 +62,6 @@ def test_apply_broker_env_missing_token_or_server_is_noop(monkeypatch):
     # 缺 server URL：不换
     assert apply_broker_env(env, "tk_123", "", "task-001") is False
     assert env["_LLM_API_KEY"] == "sk-REAL"
-
-
-def test_broker_enabled_variants(monkeypatch):
-    monkeypatch.setenv("GRAPE_LLM_BROKER", "ON")
-    assert broker_enabled() is True
-    monkeypatch.setenv("GRAPE_LLM_BROKER", "")
-    assert broker_enabled() is False
 
 
 # ===== /api/llm-proxy 路由 =====
@@ -80,10 +74,15 @@ CRED_ENV = {"_LLM_API_KEY": REAL_KEY, "_LLM_BASE_URL": "https://api.deepseek.com
 
 @pytest.fixture()
 def app(monkeypatch):
-    """最小 app：只挂 llm_proxy 路由，DB/票据校验全部打桩。"""
+    """最小 app：只挂 llm_proxy 路由，DB/票据校验全部打桩。
+
+    随机串方案：验票缝从 `llm_proxy.verify_proxy_token` 换为
+    `llm_broker_tokens.lookup_token`（查映射表，spec §C S3）。
+    """
     test_app = FastAPI()
     test_app.include_router(llm_proxy.router)
-    monkeypatch.setattr(llm_proxy, "verify_proxy_token", lambda t: (TASK_ID, "hermes"))
+    from src.domains.runtime import llm_broker_tokens as _tokens
+    monkeypatch.setattr(_tokens, "lookup_token", lambda t: (TASK_ID, "hermes"))
     monkeypatch.setattr(llm_proxy, "_resolve_task_llm", lambda task_id: dict(CRED_ENV))
     return test_app
 
@@ -119,8 +118,10 @@ async def test_route_401_without_token(app):
 
 async def test_route_401_invalid_token(app, monkeypatch):
     def _boom(t):
-        raise TokenError("Invalid proxy token")
-    monkeypatch.setattr(llm_proxy, "verify_proxy_token", _boom)
+        from src.domains.runtime.llm_broker_tokens import TokenInvalidError
+        raise TokenInvalidError("unknown token")
+    from src.domains.runtime import llm_broker_tokens as _tokens
+    monkeypatch.setattr(_tokens, "lookup_token", _boom)
     r = await _post(app, f"/api/llm-proxy/t1/{TASK_ID}/chat/completions",
                     json={}, headers={"Authorization": "Bearer tk_bad"})
     assert r.status_code == 401
@@ -304,7 +305,7 @@ def test_swap_then_rebase_end_to_end(monkeypatch):
     assert env["_LLM_BASE_URL"].startswith("http://127.0.0.1:8090/api/llm-proxy/t1/")
     env["_LLM_BASE_URL"] = rebase_broker_url(env["_LLM_BASE_URL"], "http://127.0.0.1:8090")
     assert env["_LLM_BASE_URL"] == \
-        "http://127.0.0.1:8090/api/llm-proxy/t1/task-001"
+        "http://127.0.0.1:8090/api/llm-proxy/t1/task-001/v1"
 
 
 

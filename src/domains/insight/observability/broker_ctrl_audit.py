@@ -128,6 +128,26 @@ def record(task_id: str, result: str, node_id: str = "", ticket_fp: str = "",
         raise
 
 
+
+def node_alert_counts() -> dict:
+    """按 node_id 聚合控制面异常（401/403/fingerprint_mismatch/待确认）。"""
+    from src.kernel.owner_db import db_pair
+    conn, lock = db_pair("insight")
+    with lock:
+        c = conn.cursor()
+        c.execute(
+            f"SELECT node_id, result, COUNT(*) FROM {TABLE} "
+            f"WHERE node_id <> '' AND (result IN ('denied', 'pending') "
+            f"OR http_status IN (401, 403)) GROUP BY node_id, result")
+        rows = c.fetchall()
+    out: dict = {}
+    for node_id, result, cnt in rows:
+        entry = out.setdefault(str(node_id), {"total": 0, "by_result": {}})
+        n = int(cnt or 0)
+        entry["total"] += n
+        entry["by_result"][str(result)] = entry["by_result"].get(str(result), 0) + n
+    return out
+
 def safe_record(**kwargs) -> bool:
     """record 的告警包装：失败只记 ERROR + 计数，不影响主流程（端点可用性优先）。"""
     global AUDIT_FAILURES

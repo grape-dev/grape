@@ -1,13 +1,13 @@
-"""LLM Broker 模式（阶段 0）：真实 key 不进沙箱。
+"""LLM Broker 换票辅助（随机串方案，spec docs/design/llm-broker-random-token-spec.md §C）。
 
-cloud_worker 在建箱前把 env 里的 `_LLM_API_KEY`（服务端解密后的真实 key）
-换成任务票据（**仍写入 `_LLM_API_KEY`**，形态 tkh1.*，is_ticket 判读），
-`_LLM_BASE_URL` 换成指向主控 `/api/llm-proxy/` 的中转 URL。沙箱内引擎拿到
-的只有 65min 到期即废的票据。
+服务端在 env 下发前把 `_LLM_API_KEY`（服务端解密后的真实 key）换成
+**不透明随机串**（仍写入 `_LLM_API_KEY`，无结构前缀），`_LLM_BASE_URL`
+换成指向数据面的中转 URL——真实上游域名/base_path 不进沙箱，路由权威在
+数据面的凭据解析（token_hash→task→credential）。
 
-开关：GRAPE_LLM_BROKER=on（默认 off，直连模式零变化）。
-
-阶段 1 会把本模块的数据面抽成独立进程契约——保持纯函数、不引依赖。
+换票与否、票指向哪，唯一权威是 DB 单行表（`llm_broker_settings` 三态
+off/embedded/external）——本模块不再读任何开关 env（random-token spec §A：
+env 闸退役）。
 """
 from __future__ import annotations
 
@@ -23,10 +23,6 @@ LLM_DOMAINS = frozenset({
 })
 
 
-def broker_enabled() -> bool:
-    return os.environ.get("GRAPE_LLM_BROKER", "").lower() in ("on", "1", "true")
-
-
 def broker_mode() -> str:
     """数据面形态（阶段 1 §6.1）：embedded（grape 进程内路由）| external（独立第五进程）。
 
@@ -38,7 +34,7 @@ def broker_mode() -> str:
 
 
 def broker_external_url() -> str:
-    """external 形态下独立数据面进程的入口 URL（如 http://127.0.0.1:8095）。"""
+    """external 形态下独立数据面进程的入口 URL（如 http://127.0.0.1:8085）。"""
     return (os.environ.get("GRAPE_LLM_BROKER_URL", "") or "").strip()
 
 
@@ -56,13 +52,18 @@ def broker_target_base(server_url: str) -> str:
 def broker_base_url(task_id: str, target: str) -> str:
     """换票时中转 URL 的基址：external=独立进程 URL，embedded=本服务 server_url。
 
-    URL 只含 task_id——真实上游（域名+base_path）不进沙箱，路由权威在数据面
-    的凭据解析（token→task→credential）。t1 与票面 tkh1 同代语义：制式再演进
-    走 t2 并行，旧 URL 自然过期淘汰。
-    例：task_42 + https://g.example.com → https://g.example.com/api/llm-proxy/t1/task_42
+    URL 只含 task_id + 固定 /v1 版本段（2026-12-23 实测定版）——真实上游（域名+
+    base_path）不进沙箱，路由权威在数据面的凭据解析（token→task→credential）。
+    带 /v1 对齐 OpenAI 官方 base_url 惯例（api.openai.com/v1）：标准 SDK 拿到
+    带 /v1 的 base 不再补版本段（发 /models、/chat/completions）；会补的客户端
+    （opencode 等）多发一层 /v1——数据面白名单层剥版本段 + _join_upstream_url
+    循环折叠同名版本段，两种形态都收敛到上游正确 URL。不带 /v1 时 SDK 补不补取决于
+    客户端猜版本，行为不可控（实测 t_a97bdf0e91a2 同一客户端 v1/models 与
+    chat/completions 并存）。
+    例：task_42 + https://g.example.com → https://g.example.com/api/llm-proxy/t1/task_42/v1
     """
     server = target.rstrip("/")
-    return f"{server}/api/llm-proxy/t1/{task_id}"
+    return f"{server}/api/llm-proxy/t1/{task_id}/v1"
 
 
 def rebase_broker_url(url: str, new_base: str) -> str:
@@ -94,11 +95,13 @@ def rebase_broker_url(url: str, new_base: str) -> str:
 
 
 def apply_broker_env(env: dict, token: str, server_url: str, task_id: str) -> bool:
-    """把 env 中的真实 LLM key/base_url 原地换成任务票据 + 中转 URL。
+    """把 env 中的真实 LLM key/base_url 原地换成票据 + 中转 URL。
 
-    返回 True = 已切换（broker 模式生效）；False = 未开启或缺前置（env 不动）。
+    换票与否已由服务端 resolve_target 前置（DB 三态），本函数只做机械替换、
+    不再判任何开关（random-token spec §A3-4）。返回 True = 已切换；
+    False = 缺前置（无真 key 可换 / token/target 为空，env 不动）。
     """
-    if not broker_enabled() or not token or not server_url:
+    if not token or not server_url:
         return False
     if not env.get("_LLM_API_KEY"):
         return False

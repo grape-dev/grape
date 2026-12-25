@@ -99,6 +99,35 @@ def _domain_from_scope(scope: dict) -> str:
     return domain_of_module(module) or _own_domain()
 
 
+def _audit_token(scope: dict) -> str:
+    headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+               for k, v in (scope.get("headers") or [])}
+    auth = headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    private = headers.get("private-token", "")
+    if private:
+        return private.strip()
+    raw = (scope.get("query_string") or b"").decode("latin-1")
+    for pair in raw.split("&") if raw else []:
+        key, _, value = pair.partition("=")
+        if key == "access_token" and value:
+            from urllib.parse import unquote_plus
+            return unquote_plus(value)
+    return ""
+
+
+def _verified_actor(token: str, verifier, actor_type: str) -> Actor | None:
+    try:
+        info = verifier(token) or {}
+        uid = str(info.get("user_id") or "")
+        if uid:
+            return Actor(id=uid, type=actor_type)
+    except Exception as exc:
+        log.warning("audit actor token verification failed (%s): %s", actor_type, type(exc).__name__)
+    return None
+
+
 def _actor_from_scope(scope: dict) -> Actor:
     state = (scope.get("state") or {}).get("grape_actor")
     if isinstance(state, dict) and state.get("id"):
@@ -107,28 +136,42 @@ def _actor_from_scope(scope: dict) -> Actor:
                for k, v in (scope.get("headers") or [])}
     if headers.get("x-runtime-credential"):
         return Actor(id="", type="worker")
-    auth = headers.get("authorization", "")
-    if not auth.lower().startswith("bearer "):
-        return Actor(id="", type="")
-    token = auth[7:].strip()
+    token = _audit_token(scope)
+    if not token:
+        return Actor(id="", type="system")
     if token.startswith("rta_"):
         return Actor(id="", type="worker")
+    if token.startswith(("tk_", "tko_", "grape_")):
+        from src.kernel.auth_sdk.auth_token import (
+            verify_api_token, verify_session_token, verify_takeover_token,
+        )
+        for prefix, verifier, actor_type in (
+            ("tk_", verify_session_token, "session"),
+            ("tko_", verify_takeover_token, "session"),
+            ("grape_", verify_api_token, "api_key"),
+        ):
+            if token.startswith(prefix):
+                actor = _verified_actor(token, verifier, actor_type)
+                if actor:
+                    return actor
+                break
     try:
         from src.kernel.auth_sdk.jwt_utils import verify_access_token
         payload = verify_access_token(token) or {}
         if payload.get("sub"):
-            kind = "admin" if payload.get("role") == 1 else "user"
+            role = payload.get("role")
+            kind = "admin" if role in (1, "admin") else "user"
             return Actor(id=str(payload["sub"]), type=kind,
                          username=str(payload.get("username") or ""))
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("audit actor token verification failed (jwt): %s", type(exc).__name__)
     try:
         from src.domains.mgmt.user.db import validate_token
         uid = validate_token(token)
         if uid:
             return Actor(id=str(uid), type="session")
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("audit actor token verification failed (session): %s", type(exc).__name__)
     return Actor(id="", type="")
 
 

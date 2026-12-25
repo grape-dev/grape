@@ -70,27 +70,20 @@ def test_runtime_task_env_applies_broker_after_cred_assembly():
 
 @pytest.fixture()
 def _server_env(monkeypatch):
-    monkeypatch.setenv("GRAPE_LLM_BROKER", "on")
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "unit-secret")
+    """随机串方案：形态权威 stub 在 resolve_target（embedded），签发 stub 在
+    llm_broker_tokens.issue_token（内存映射，spec §C S2）。"""
+    import src.domains.runtime.llm_broker_settings as lbs
+    monkeypatch.setattr(lbs, "resolve_target",
+                        lambda server_url: ("embedded", server_url or "", ""))
     rows = {}
 
-    def _upsert(row_id, task_id, token_hash, backend_name, expires_at):
-        rows[token_hash] = (task_id, backend_name, expires_at)
+    def _issue(task_id, backend):
+        tok = f"rt-{len(rows):04d}-{task_id}"
+        rows[tok] = (task_id, backend)
+        return tok
 
-    def _row(token_hash):
-        return rows.get(token_hash)
-
-    def _purge(task_id):
-        n = 0
-        for h in [h for h, r in rows.items() if r[0] == task_id]:
-            del rows[h]
-            n += 1
-        return n
-
-    import src.domains.mgmt.public as mg
-    monkeypatch.setattr(mg, "upsert_task_proxy_token", _upsert)
-    monkeypatch.setattr(mg, "task_proxy_token_row", _row)
-    monkeypatch.setattr(mg, "purge_task_proxy_tokens", _purge)
+    from src.domains.runtime import llm_broker_tokens as _tokens
+    monkeypatch.setattr(_tokens, "issue_token", _issue)
     return rows
 
 
@@ -98,26 +91,28 @@ def test_server_side_swap_key_for_token(_server_env):
     env = {"_LLM_API_KEY": "sk-REAL", "_LLM_BASE_URL": "https://api.deepseek.com/v1",
            "GRAPE_SERVER_URL": "https://g.example.com"}
     assert rt._apply_broker_token_server_side(env, "task-A", "hermes") is True
-    assert env["_LLM_API_KEY"].startswith("tkh1."), "worker 拿到的必须是票据形态"
-    assert env["_LLM_BASE_URL"] == "https://g.example.com/api/llm-proxy/t1/task-A"
+    assert not env["_LLM_API_KEY"].startswith("tkh1."), "随机串无结构前缀（spec §C）"
+    assert env["_LLM_BASE_URL"] == "https://g.example.com/api/llm-proxy/t1/task-A/v1"
     assert env["GRAPE_LLM_BROKER_ENABLED"] == "1"
     assert "sk-REAL" not in env.values(), "真实 key 不得残留在下发 env 的任何字段"
 
 
 def test_server_side_off_is_noop(monkeypatch):
-    monkeypatch.setenv("GRAPE_LLM_BROKER", "off")
+    """DB 三态 off=直连：apply 返回 True 且 key 原样透传（不换票、不打标记）。"""
+    import src.domains.runtime.llm_broker_settings as lbs
+    monkeypatch.setattr(lbs, "resolve_target", lambda _u: ("off", "", "off"))
     env = {"_LLM_API_KEY": "sk-REAL", "GRAPE_SERVER_URL": "https://g.example.com"}
-    assert rt._apply_broker_token_server_side(env, "task-B", "hermes") is False
+    assert rt._apply_broker_token_server_side(env, "task-B", "hermes") is True
     assert env["_LLM_API_KEY"] == "sk-REAL"  # 直连模式零变化
     assert "GRAPE_LLM_BROKER_ENABLED" not in env
 
 
 def test_server_side_issue_failure_fails_closed(_server_env, monkeypatch):
     """签发失败（DB 落行异常）→ 返回 False（调用方 runtime_task_env 转 env_error，不下发真实 key）。"""
-    from src.domains.runtime.agents.sandbox import token as tk
-    def _boom(task_id, backend_name):
-        raise tk.TokenIssueError("db down")
-    monkeypatch.setattr(tk, "issue_proxy_token", _boom)
+    from src.domains.runtime import llm_broker_tokens as _tokens
+    def _boom(task_id, backend):
+        raise RuntimeError("db down")
+    monkeypatch.setattr(_tokens, "issue_token", _boom)
     env = {"_LLM_API_KEY": "sk-REAL", "GRAPE_SERVER_URL": "https://g.example.com"}
     assert rt._apply_broker_token_server_side(env, "task-C", "hermes") is False
     assert env["_LLM_API_KEY"] == "sk-REAL"  # 未换——runtime_task_env 走 env_error 分支不下发
@@ -218,7 +213,7 @@ def test_llm_proxy_remediation_anchors():
         "client_aborted 必须真实检测消费方断开（CS2-04）"
     assert "_ticket_fp_current" not in src, "恒假命中判据已删（CS4-06）"
 
-    ctl_src = inspect.getsource(llm_broker_control.ctrl_resolve)
+    ctl_src = inspect.getsource(llm_broker_control.ctrl_resolve_token)
     assert "task_proxy_token_count" not in ctl_src, \
         "ensure_table 恒 True——名单缺表回落分支是死代码（CS1-17）"
 

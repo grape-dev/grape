@@ -6,6 +6,7 @@ import ssl
 # meta 读写（mgmt.user.db）与登录白名单判定（mgmt.public）经端口转发。
 from src.kernel.ports import accounts as _accounts
 from src.kernel.ports import tokens as _tokens
+from src.kernel.agent_roles import NON_ROLE_AGENTS, ROLES, role_to_legacy
 
 # api.gitcode.com 被 GFW SNI 拦截（返回自签名证书），全局禁用 urllib SSL 验证。
 # 影响所有用 urllib.request.urlopen 调 api.gitcode.com 的模块（event_pipeline / auth / repo_manager 等）。
@@ -982,7 +983,7 @@ def is_user_allowed(provider: str, login: str) -> bool:
 # org：组织流水线三节点技能（Issue #2118）随仓库提交在 .grape/skills/org/，不属于
 # sync_skills.sh 的官方技能目录（SKILL_AGENT_DIRS 不含 org，部署不会删除），
 # 因此必须在此登记，否则 sid=0 时官方内置包兜底失效。
-_OFFICIAL_AGENT_TYPES = ("vod", "issue", "coding", "qa", "sre", "chat", "auto", "org")
+_OFFICIAL_AGENT_TYPES = tuple(role_to_legacy(r) for r in ROLES) + NON_ROLE_AGENTS
 
 
 def resolve_official_skill_path(skill_name: str) -> str:

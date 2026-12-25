@@ -12,6 +12,29 @@
 from src.kernel.crypto import decrypt
 
 
+def cred_tag(meta: dict | None) -> str:
+    """凭据归属的日志标签：``<source>:<owner>/<tier>``（不含 key 明文）。
+
+    source=repo/user/system，owner=repo_key 或 user_id（system 为 ``any``），
+    tier=引擎专属 ``engine:<engine_type>`` 或 ``common``。无 meta 回 unknown。
+    """
+    m = meta or {}
+    src = str(m.get("cred_source") or "unknown")
+    owner = str(m.get("cred_owner") or "")
+    tier = str(m.get("cred_tier") or "")
+    tag = f"{src}:{owner}" if owner else src
+    if tier:
+        tag = f"{tag}/{tier}"
+    return tag
+
+
+def _set_meta(meta: dict | None, source: str, owner, tier: str) -> None:
+    if meta is not None:
+        meta["cred_source"] = source
+        meta["cred_owner"] = str(owner if owner is not None else "")
+        meta["cred_tier"] = tier
+
+
 def _row_tuple(row) -> tuple | None:
     if not row:
         return None
@@ -36,14 +59,18 @@ def _cursor_llm_row(cursor, kind: str, owner, engine_type: str, any_user: bool =
     return _row_tuple(row) if row else None
 
 
-def _system_row(engine_type: str) -> tuple | None:
+def _system_row(engine_type: str, meta: dict | None = None) -> tuple | None:
     from src.domains.mgmt import public as _mg_sys
     if engine_type:
         row = _mg_sys.system_llm_credential_row(engine_type)
         if row:
+            _set_meta(meta, "system", "any", f"engine:{engine_type}")
             return _row_tuple(row)
     row = _mg_sys.system_llm_credential_row("common")
-    return _row_tuple(row) if row else None
+    if row:
+        _set_meta(meta, "system", "any", "common")
+        return _row_tuple(row)
+    return None
 
 
 # ── 存在性判断（claim 资格闸用，2026-12-22）──────────────────────────────────
@@ -78,11 +105,15 @@ def repo_credential_exists(repo_key: str, engine_type: str = "common") -> bool:
 
 
 def select_llm_cred_ex(cursor, user_id: int, engine_type: str = "",
-                       mode: str = "user", repo_key: str = "") -> tuple:
+                       mode: str = "user", repo_key: str = "",
+                       meta: dict | None = None) -> tuple:
     """返回 (row, source)。row 为 (provider, api_key, base_url, model)。"""
+    # 日志归因只留 user_id 前 16 位（足够唯一定位用户，少暴露完整 uuid）
+    _uid_tag = str(user_id if user_id is not None else "")[:16]
+
     # 全局场景：系统凭据独占，绝不查 user/repo 表。
     if mode == "global":
-        row = _system_row(engine_type)
+        row = _system_row(engine_type, meta)
         return (row, "system") if row else (None, "")
 
     # 仓库场景：严格仓库级，缺了不跨级。
@@ -91,9 +122,11 @@ def select_llm_cred_ex(cursor, user_id: int, engine_type: str = "",
             if engine_type:
                 row = _cursor_llm_row(cursor, "repo", repo_key, engine_type)
                 if row:
+                    _set_meta(meta, "repo", repo_key, f"engine:{engine_type}")
                     return row, "repo"
             row = _cursor_llm_row(cursor, "repo", repo_key, "common")
             if row:
+                _set_meta(meta, "repo", repo_key, "common")
                 return row, "repo"
         return None, ""
 
@@ -101,26 +134,34 @@ def select_llm_cred_ex(cursor, user_id: int, engine_type: str = "",
     if engine_type:
         row = _cursor_llm_row(cursor, "user", user_id, engine_type)
         if row:
+            _set_meta(meta, "user", _uid_tag, f"engine:{engine_type}")
             return row, "user"
     row = _cursor_llm_row(cursor, "user", user_id, "common")
     if row:
+        _set_meta(meta, "user", _uid_tag, "common")
         return row, "user"
 
     # 用户没有个人凭据时，优先系统凭据；再保留旧 any_user 兜底，
     # 避免用户侧“无个人 key”能力因本次 global 改造被削掉。
-    row = _system_row(engine_type)
+    row = _system_row(engine_type, meta)
     if row:
         return row, "system"
     if engine_type:
         row = _cursor_llm_row(cursor, "user", 0, engine_type, any_user=True)
         if row:
+            _set_meta(meta, "system", "any", f"engine:{engine_type}")
             return row, "user"
     row = _cursor_llm_row(cursor, "user", 0, "common", any_user=True)
-    return (row, "user") if row else (None, "")
+    if row:
+        _set_meta(meta, "system", "any", "common")
+        return row, "user"
+    return None, ""
 
 
 def select_llm_cred(cursor, user_id: int, engine_type: str = "",
-                    mode: str = "user", repo_key: str = "") -> tuple | None:
+                    mode: str = "user", repo_key: str = "",
+                    meta: dict | None = None) -> tuple | None:
     """兼容旧调用点：只返回 row。新代码用 select_llm_cred_ex 获取来源。"""
-    row, _source = select_llm_cred_ex(cursor, user_id, engine_type, mode=mode, repo_key=repo_key)
+    row, _source = select_llm_cred_ex(
+        cursor, user_id, engine_type, mode=mode, repo_key=repo_key, meta=meta)
     return row

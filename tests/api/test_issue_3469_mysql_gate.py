@@ -26,63 +26,26 @@ pytestmark = pytest.mark.skipif(
     reason="MySQL 演练用例：需 GRAPE_GATE_TEST=1（CI 默认无 MySQL）")
 
 
-def _connect(db=None):
-    import pymysql
-
-    return pymysql.connect(
-        host=os.environ.get("GRAPE_MYSQL_HOST", "127.0.0.1"),
-        port=int(os.environ.get("GRAPE_MYSQL_PORT", "3306")),
-        user=os.environ.get("GRAPE_MYSQL_USER", "root"),
-        password=os.environ.get("GRAPE_MYSQL_PASSWORD", "") or None,
-        database=db, charset="utf8mb4", autocommit=True)
-
-
-def _compat(conn):
-    """生产同款兼容层（把迁移里的 `?` 翻成 `%s`），连同一个 scratch 库。"""
-    from src.kernel.mysql_compat import MySQLCompatDB
-
-    with conn.cursor() as c:
-        c.execute("SELECT DATABASE()")
-        name = c.fetchone()[0]
-    return MySQLCompatDB(
-        host=os.environ.get("GRAPE_MYSQL_HOST", "127.0.0.1"),
-        port=int(os.environ.get("GRAPE_MYSQL_PORT", "3306")),
-        user=os.environ.get("GRAPE_MYSQL_USER", "root"),
-        password=os.environ.get("GRAPE_MYSQL_PASSWORD", ""),
-        database=name)
-
-
 @pytest.fixture()
 def scratch_db():
     """独立 scratch 库：按新装口径建 verification_codes + grape_accounts 的旧索引形态。"""
-    name = os.environ.get("GRAPE_GATE_TEST_DB", "grape_gate_test") + "_i3469"
-    root = _connect()
-    with root.cursor() as c:
-        c.execute(f"DROP DATABASE IF EXISTS {name}")
-        c.execute(f"CREATE DATABASE {name}")
-    root.close()
+    from tests.mysql_gate_utils import scratch_db_connection
 
-    from src.domains.mgmt.schema_ddl import _GRAPE_ACCOUNTS_DDL, _VERIFICATION_CODES_DDL
-    from src.kernel.mysql_compat import translate_sql
+    def setup(c):
+        from src.domains.mgmt.schema_ddl import _GRAPE_ACCOUNTS_DDL, _VERIFICATION_CODES_DDL
+        from src.kernel.mysql_compat import translate_sql
 
-    conn = _connect(name)
-    with conn.cursor() as c:
         c.execute("SET SESSION sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
         for ddl in (_VERIFICATION_CODES_DDL, _GRAPE_ACCOUNTS_DDL):
             c.execute(translate_sql(ddl))
-        # 旧形态：全列唯一索引（Issue #3469 O 要收敛掉的那份）
         c.execute("CREATE UNIQUE INDEX uq_active_email ON grape_accounts(email)")
-        # 存量：墓碑行（status=4）占着邮箱 + 一行空串
         c.execute("INSERT INTO grape_accounts (id, username, email, password_hash, status) "
                   "VALUES ('u4','gone','gone@example.com','',4)")
         c.execute("INSERT INTO grape_accounts (id, username, email, password_hash, status) "
                   "VALUES ('u5','blank','','',1)")
-    yield conn
-    conn.close()
-    root = _connect()
-    with root.cursor() as c:
-        c.execute(f"DROP DATABASE IF EXISTS {name}")
-    root.close()
+
+    with scratch_db_connection("_i3469", setup) as conn:
+        yield conn
 
 
 def test_code_hash_column_fits_kid_prefixed_hash(scratch_db):
@@ -115,7 +78,9 @@ def test_active_email_index_converged_on_mysql(scratch_db, monkeypatch):
     # 由 db_setup 的后端探针决定——这里显式声明"这台库是 MySQL"。
     monkeypatch.setattr("src.api.db_setup._mysql_backend", lambda: True, raising=False)
 
-    stats = migrate_active_email_uniqueness(conn=_compat(scratch_db))
+    from tests.mysql_gate_utils import compat_conn
+
+    stats = migrate_active_email_uniqueness(conn=compat_conn(scratch_db))
     assert stats["blank_to_null"] >= 1
 
     with scratch_db.cursor() as c:
@@ -141,7 +106,7 @@ def test_active_email_index_converged_on_mysql(scratch_db, monkeypatch):
                       "VALUES ('u7','new2','gone@example.com','',1)")
 
     # 幂等：第二次跑零改动
-    stats2 = migrate_active_email_uniqueness(conn=_compat(scratch_db))
+    stats2 = migrate_active_email_uniqueness(conn=compat_conn(scratch_db))
     assert stats2["created"] is False and stats2["dropped_old"] is False
 
 
@@ -157,8 +122,10 @@ def test_verification_hash_width_migration_on_mysql(scratch_db, monkeypatch):
         # 退回旧形态，模拟存量库
         c.execute("ALTER TABLE verification_codes MODIFY code_hash VARCHAR(64) NOT NULL")
 
-    stats = migrate_verification_hash_width(conn=_compat(scratch_db))
+    from tests.mysql_gate_utils import compat_conn
+
+    stats = migrate_verification_hash_width(conn=compat_conn(scratch_db))
     assert stats["altered"] is True and stats["after"] >= 191
 
-    stats2 = migrate_verification_hash_width(conn=_compat(scratch_db))
+    stats2 = migrate_verification_hash_width(conn=compat_conn(scratch_db))
     assert stats2["altered"] is False and stats2["after"] >= 191
