@@ -33,7 +33,7 @@ from typing import Any
 
 from src.kernel import db_registry
 
-from src.domains.mgmt.sandbox_template_probe import (  # noqa: E402
+from src.domains.mgmt.sandbox_templates import (  # noqa: E402
     _bind_manual_sandbox_template_binding_with,
     _binding_suppressed_with,
     _exec_ignore,
