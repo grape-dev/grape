@@ -1,4 +1,3 @@
-"""Regression tests for the db_lock leak guards and event org-id resolution."""
 from __future__ import annotations
 
 import gc
@@ -47,7 +46,7 @@ def test_background_acquire_is_bounded_and_raises(monkeypatch):
     def _wait():
         try:
             lock.acquire()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             errors.append(exc)
 
     t = threading.Thread(target=_wait)

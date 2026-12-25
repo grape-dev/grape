@@ -1,12 +1,3 @@
-"""PR 读路径资源级失败指标（Issue #7549）。
-
-``grape_pr_read_fail_total{repo_key, pr_number, operation, status_code}`` 按
-实际打到上游的 ``/pulls/`` 请求计数（404/410 资源级失败），供 404 速率告警
-复算；短路命中不计入，因为那没有产生上游 ``/pulls/`` 请求。
-
-收集器定义在 kernel（不依赖 domains），由 insight 域 observability 的 registry
-启动时 ``install(registry)``；未安装时 ``observe_failure`` 为 no-op。
-"""
 from __future__ import annotations
 
 import threading
@@ -26,7 +17,6 @@ def normalize_status(status_code: Any) -> str:
 
 
 def install(registry: Any) -> bool:
-    """把 PR 读失败 Counter 注册进 CollectorRegistry（按 registry 幂等）。"""
     with _LOCK:
         if any(inst["registry"] is registry for inst in _INSTALLS):
             return False
@@ -50,7 +40,6 @@ def install(registry: Any) -> bool:
 
 def observe_failure(repo_key: str, pr_number: Any, operation: str,
                     status_code: Any) -> None:
-    """记录一次实际上游 PR 读 404/410 请求（install 前为 no-op）。"""
     with _LOCK:
         insts = list(_INSTALLS)
     if not insts:

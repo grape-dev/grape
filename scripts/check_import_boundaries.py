@@ -1,8 +1,3 @@
-"""Import boundary ratchet gate: runtime -> src.api reverse imports and alias files.
-
-Fails when a runtime module gains more `src.api` imports than the baseline, or
-when a `sys.modules[__name__]` alias file reappears under `src/api`.
-"""
 from __future__ import annotations
 
 import argparse

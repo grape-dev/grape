@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #7496：交付一致性守卫 head 对账取值口径。
-
-实时 branches tip 是权威基准，pulls get head.sha 只作辅助证据：
-- 两源一致 → 通过并输出证据链（两 sha/来源/时间）；
-- 两源不一致 → 一次受控复核，复核后一致 → 通过；
-- 辅助源滞后但实际检出 head 已在权威 tip 上 → 通过（快照滞后不误报）；
-- 复核后仍无法与任一侧对齐 → 真实分叉拦截；
-- 实时 tip 取不到 → 显式 unresolved，不静默当作一致。
-"""
 from __future__ import annotations
 
 import subprocess
@@ -44,7 +34,6 @@ def src_repo(tmp_path, monkeypatch):
     repogit.clear_worktree_failure()
 
 
-# ---------------------------------------------------------------- 纯对账判定
 
 
 class TestReconcileHeadSources:
@@ -80,7 +69,6 @@ class TestReconcileHeadSources:
         assert out["evidence"]["pulls_head_sha"] == _OLD
 
     def test_pulls_snapshot_lag_passes_without_head_mismatch(self):
-        """head 实际一致（实际 head == 权威 tip）但 pulls 快照滞后 → 通过。"""
         out = review_anchor.reconcile_head_sources(
             _OLD, _NEW, current_sha=_OLD,
             recheck=lambda: {"branch_tip_sha": _OLD, "pulls_head_sha": _NEW})
@@ -109,7 +97,6 @@ class TestReconcileHeadSources:
         assert out["evidence"]["pulls_head_sha"] == ""
 
 
-# ---------------------------------------------------------------- 守卫集成
 
 
 def _install_tip(monkeypatch, sha):
@@ -128,7 +115,6 @@ def _install_pulls(monkeypatch, sha):
 
 def test_guard_passes_when_head_actual_matches_tip_but_pulls_lags(
         src_repo, monkeypatch):
-    """回归：head 实际一致、pulls get 快照滞后 → 守卫通过且不报 head_mismatch。"""
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
     base = repogit.repo_base_dir(RK)
@@ -146,7 +132,6 @@ def test_guard_passes_when_head_actual_matches_tip_but_pulls_lags(
 
 
 def test_guard_blocks_true_divergence(src_repo, monkeypatch):
-    """反例：受控复核后权威 tip 与实际 head 真实分叉 → 仍拦截。"""
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     wt = repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
     base = repogit.repo_base_dir(RK)
@@ -160,7 +145,6 @@ def test_guard_blocks_true_divergence(src_repo, monkeypatch):
     assert repogit.worktree_head_sha(wt) == init_sha
 
 
-# ---------------------------------------------------------------- 评论文案
 
 
 def test_fallback_comment_distinguishes_divergence_from_lag():

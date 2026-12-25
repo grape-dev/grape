@@ -1,11 +1,3 @@
-"""Issue #2492：rebase 合入失败 → 中文结构化提示（上游原文保留在 detail/日志）。
-
-三分支：
-- rebase 冲突命中：中文结构化提示（原因=变基冲突 / 冲突提交 sha / 处理建议），
-  原文进 ``detail.upstream_message`` 与日志，状态码保持上游语义（AC1/AC2）；
-- rebase 非冲突失败：兜底中文提示，原文同样保留（AC3）；
-- merge/squash 回归：上游原文照旧透传，不出现中文归类文案（AC4）。
-"""
 import logging
 from unittest.mock import patch
 
@@ -33,7 +25,6 @@ PLAIN_MSG = "Something went wrong during merge: not mergeable"
 
 
 def _merge(merge_method, upstream_status=400, upstream_message=PLAIN_MSG):
-    """以 mock 上游失败跑一次 merge_pull，返回抛出的 HTTPException。"""
 
     def _fake_vcs_req(provider, method, url, token, body=None):
         if method == "PUT" and str(url).endswith("/merge"):
@@ -58,30 +49,23 @@ def _merge(merge_method, upstream_status=400, upstream_message=PLAIN_MSG):
 
 
 def test_rebase_conflict_returns_chinese_structured_hint(caplog):
-    """AC1/AC2：rebase 冲突命中 → 中文结构化提示 + 原文保留 + 状态码透传。"""
     with caplog.at_level(logging.WARNING):
         exc = _merge("rebase", upstream_status=400, upstream_message=CONFLICT_MSG)
 
     assert exc.status_code == 400
     detail = exc.detail
-    # 原因归类 + 处理建议 + 冲突提交 sha 都在用户可见 message 里
     assert "变基冲突" in detail["message"]
     assert SHA in detail["message"]
     assert "建议" in detail["message"] and "merge_method=merge" in detail["message"]
-    # 不再裸透传上游英文串
     assert "Something went wrong during merge" not in detail["message"]
-    # 结构化子字段
     assert detail["reason"] == "rebase_conflict"
     assert detail["conflict_commits"] == [SHA]
     assert "merge_method=merge" in detail["suggestion"]
-    # 原文保留在 detail 子字段
     assert detail["upstream_message"] == CONFLICT_MSG
-    # 原文保留在日志
     assert CONFLICT_MSG in caplog.text
 
 
 def test_rebase_non_conflict_falls_back_with_original_message(caplog):
-    """AC3：非冲突类 rebase 失败 → 兜底中文提示，原文仍可追溯。"""
     with caplog.at_level(logging.WARNING):
         exc = _merge("rebase", upstream_status=422,
                      upstream_message=NON_CONFLICT_MSG)
@@ -98,7 +82,6 @@ def test_rebase_non_conflict_falls_back_with_original_message(caplog):
 
 
 def test_merge_method_squash_keeps_upstream_message_untouched():
-    """AC4：squash（与 merge 同路径）失败 → 原文原样透传，不出现中文归类文案。"""
     body = gra.PRMergeBody(merge_method="squash")
     exc = _merge("squash", upstream_status=405, upstream_message=PLAIN_MSG)
 
@@ -110,7 +93,6 @@ def test_merge_method_squash_keeps_upstream_message_untouched():
 
 
 def test_default_merge_method_keeps_upstream_message_untouched():
-    """AC4 回归：缺省 merge_method（body 省略）失败 → 原文原样透传。"""
     exc = _merge(None, upstream_status=405, upstream_message=PLAIN_MSG)
 
     assert exc.status_code == 405

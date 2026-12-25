@@ -1,10 +1,3 @@
-"""Issue #7358：原生二进制架构事实校验与架构维度缓存。
-
-覆盖真实的预检路径：工作区里与主机架构不符的浏览器产物流经
-``validate_workspace_execution_env`` 时 fail-closed，文案可执行；目录标签写错但
-文件本机能跑时只告警不阻断。缓存身份落到 puppeteer/playwright 读取的根变量，
-异架构子目录被清理；安装器把浏览器缓存根按目标架构落到 runtime.env。
-"""
 import asyncio
 import logging
 import json
@@ -215,7 +208,6 @@ class TestInstallerBrowserCacheRoot:
 
 
 class TestWorkerTerminalReportAnnotation:
-    """降级前缀经 worker 的 ``_do_report`` 接线，覆盖完成与失败两种终态。"""
 
     @staticmethod
     def _client(task):

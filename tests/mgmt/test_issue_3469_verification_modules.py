@@ -1,17 +1,3 @@
-"""Issue #3469 重构守卫：验证码链路的「值对象 / 仓储 / 服务门面」职责边界。
-
-三件事各一组断言：
-
-1. **值对象无 IO**：``verification_code.py`` 只 import 标准库（+ jwt_utils 取密钥），
-   源码里没有表名、没有 SQL、模块上不存在 ``db`` 门面；UTC 换算不随本地时区漂移。
-2. **仓储是唯一 SQL 落点**：``verification_store.py`` 出现且只出现
-   ``verification_codes`` 一张表；``verification.py`` 里没有该表字面量、
-   没有 INSERT/SELECT/UPDATE/DELETE，编排一律经仓储对象。
-3. **public API / patch 点可导出**：门面保留全部对外名，且 send/verify 直接调用
-   本模块全局名（``generate_code`` / ``is_dev_verification_code`` /
-   ``get_email_service`` / ``_stored_hash``），保证 ``verification.<name>``
-   上的 monkeypatch 继续生效。
-"""
 import ast
 import io
 import os
@@ -44,7 +30,6 @@ def _tree(name: str) -> ast.Module:
 
 
 def _docstring_spans(tree: ast.Module) -> set:
-    """模块/类/函数级 docstring 的起始坐标（用于把「文档里的表名/SQL」排除在外）。"""
     spans = set()
     for node in ast.walk(tree):
         if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
@@ -59,10 +44,6 @@ def _docstring_spans(tree: ast.Module) -> set:
 
 
 def _code_only(name: str) -> str:
-    """去掉注释与 docstring 后的源码（保留真正的字符串字面量，即 SQL 语句）。
-
-    守卫针对的是**可执行 SQL**：文档/注释里说明「仓储是唯一落点」不算越界。
-    """
     src = _source(name)
     spans = _docstring_spans(ast.parse(src))
     kept = []
@@ -83,7 +64,6 @@ def _func(tree: ast.Module, name: str) -> ast.FunctionDef:
 
 
 def _called_globals(func: ast.FunctionDef) -> set:
-    """函数体内以「裸名字」调用的函数名（即走本模块全局查找的调用）。"""
     return {
         node.func.id
         for node in ast.walk(func)
@@ -91,12 +71,8 @@ def _called_globals(func: ast.FunctionDef) -> set:
     }
 
 
-# ---------------------------------------------------------------------------
-# 1. 值对象：纯计算，零 IO
-# ---------------------------------------------------------------------------
 
 def test_value_object_imports_are_pure():
-    """值对象不得 import 数据库/仓储/框架；只允许标准库 + 取密钥的 jwt_utils。"""
     imported = set()
     for node in ast.walk(_tree(CODE_MODULE)):
         if isinstance(node, ast.Import):
@@ -134,14 +110,12 @@ def test_value_object_hash_is_kid_prefixed_and_target_salted():
     stored = vc.stored_hash
     assert re.fullmatch(r"([^:]+:)?[0-9a-f]{64}", stored), stored
     assert vo.VerificationCode.matches(stored, "123456", "a@example.com")
-    # Q：target 是盐，换 target 必须失败
     assert not vo.VerificationCode.matches(stored, "123456", "b@example.com")
     assert not vo.VerificationCode.matches(stored, "000000", "a@example.com")
     assert not vo.VerificationCode.matches("", "123456", "a@example.com")
 
 
 def test_value_object_matches_legacy_digest_without_kid():
-    """I 的兼容面：无 kid 前缀的旧 digest 也要能校验（回退当前签名密钥）。"""
     from src.domains.mgmt.auth import verification_code as vo
 
     legacy = vo.VerificationCode("654321").digest(vo.signing_secret()[0])
@@ -151,14 +125,13 @@ def test_value_object_matches_legacy_digest_without_kid():
 
 
 def test_value_object_utc_conversion_is_timezone_stable():
-    """A：UTC 串读写互逆，TZ=Asia/Shanghai 下不得出现 8 小时漂移。"""
     from src.domains.mgmt.auth import verification_code as vo
 
     old_tz = os.environ.get("TZ")
     os.environ["TZ"] = "Asia/Shanghai"
     time.tzset()
     try:
-        epoch = 1700000000.0  # 2023-11-14 22:13:20 UTC
+        epoch = 1700000000.0
         text = vo.utc_str(epoch)
         assert text == vo.UtcTimestamp.parse(text).format()
         assert abs(vo.parse_utc(text) - epoch) < 1.0
@@ -171,12 +144,8 @@ def test_value_object_utc_conversion_is_timezone_stable():
         time.tzset()
 
 
-# ---------------------------------------------------------------------------
-# 2. 仓储：唯一 SQL 落点
-# ---------------------------------------------------------------------------
 
 def _sql_strings(name: str) -> list:
-    """模块里的 SQL 语句字面量（按 SQL 关键字筛出的 str 常量）。"""
     tree = ast.parse(_source(name))
     docspans = _docstring_spans(tree)
     return [
@@ -204,7 +173,7 @@ def test_store_is_the_only_sql_landing_point():
 
 
 def test_store_exposes_repository_methods():
-    from src.domains.mgmt.auth.verification_store import (  # noqa: F401
+    from src.domains.mgmt.auth.verification_store import (
         VerificationCodeStore,
         VerificationStoreError,
     )
@@ -220,7 +189,6 @@ def test_store_exposes_repository_methods():
 
 
 def test_facade_orchestrates_through_repository(monkeypatch):
-    """门面只经仓储读写：把仓储换成记录器，编排照常走（证明无内联 SQL 旁路）。"""
     from src.domains.mgmt.auth import verification as v
 
     class _RecordingStore:
@@ -252,7 +220,6 @@ def test_facade_orchestrates_through_repository(monkeypatch):
 
 
 def test_facade_store_binds_connection_provider():
-    """仓储实例由门面装配，连接在调用时取（保证 ``verification.db`` 仍是 patch 点）。"""
     from src.domains.mgmt.auth import verification as v
     from src.domains.mgmt.auth.verification_store import VerificationCodeStore
 
@@ -261,16 +228,12 @@ def test_facade_store_binds_connection_provider():
     assert db is v.db and db_lock is v.db_lock
 
 
-# ---------------------------------------------------------------------------
-# 3. public API / patch 点
-# ---------------------------------------------------------------------------
 
 PUBLIC_NAMES = [
     "generate_code", "send_code", "verify_code", "check_rate_limit", "count_sends",
     "SCENES", "CODE_TTL", "CODE_LENGTH", "MAX_ATTEMPTS",
     "SEND_INTERVAL", "MAX_SEND_PER_WINDOW", "MAX_IP_PER_WINDOW", "WINDOW_SECONDS",
     "is_dev_verification_code", "get_email_service",
-    # 历史私有助手（存量测试直接用）
     "_hash_code", "_hmac_digest", "_stored_hash", "_match_stored_hash",
     "_utc_str", "_parse_utc_str", "_now_str", "_expires_str",
     "_count_recent_sends", "_count_recent_ip_requests", "_last_send_time",
@@ -297,12 +260,11 @@ def test_public_api_values_unchanged():
     assert {"register", "reset_password", "set_password", "change_email",
             "change_email_confirm", "unlock_account", "delete_account",
             "oauth_associate", "beta_apply"} == set(v.SCENES)
-    assert set(v.SCENES) == v.SCENES  # frozenset
+    assert set(v.SCENES) == v.SCENES
     assert isinstance(v.SCENES, frozenset)
 
 
 def test_patch_points_are_module_level_globals():
-    """存量测试 patch 的四个名字必须是门面模块的全局名（且 send/verify 直接调用）。"""
     from src.domains.mgmt.auth import email_service
     from src.domains.mgmt.auth import verification as v
 
@@ -321,7 +283,6 @@ def test_patch_points_are_module_level_globals():
 
 
 def test_facade_delegates_value_object_helpers():
-    """门面私有助手是值对象的薄转发（公式只有一份）。"""
     from src.domains.mgmt.auth import verification as v
     from src.domains.mgmt.auth import verification_code as vo
 

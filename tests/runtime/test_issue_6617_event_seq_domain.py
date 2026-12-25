@@ -1,12 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6617：沙箱任务 event_seq 域校验 + events detail task_id 回退。
-
-覆盖验收：
-- 沙箱运行时回写的非 live event_seq 不落库为事件序号，原值另存审计列；
-- live event_seq 原样落库；
-- autopilot 合成 seq 不在 events 表但属合法命名空间，不被误判；
-- events detail 按不存在 seq 查询时，task_id 回退可定位 live 事件；回退失败返回结构化 404。
-"""
 import json
 
 import pytest
@@ -89,7 +80,6 @@ def test_autopilot_synthetic_seq_is_exempt():
 
 
 def test_failed_snapshot_non_live_seq_is_downgraded():
-    """失败快照写入路径与 enqueue 同口径：沙箱目标 + 非 live seq 不落为 event_seq。"""
     from src.domains.runtime.pipeline.event_pipeline import (
         _create_failed_task, db as ep_db, db_lock as ep_db_lock)
 
@@ -110,7 +100,6 @@ def test_failed_snapshot_non_live_seq_is_downgraded():
 
 
 def test_direct_entry_non_live_seq_downgraded_via_pool_engine_ids():
-    """direct 写入口与入队同口径：仅由 pool_engine_ids 表达沙箱目标时同样降级。"""
     from src.domains.runtime.pipeline.event_pipeline import (
         _create_direct_task, db as ep_db, db_lock as ep_db_lock)
 
@@ -166,7 +155,6 @@ def test_event_detail_missing_task_returns_structured_404():
 
 
 def test_event_detail_fallback_checks_repo_access_before_exposing(monkeypatch):
-    """回退数据与成功分支同口径：无权访问时 403 收口，不暴露 repo_key/resolved_seq。"""
     from src.api import deps as deps_mod
     from src.domains.runtime.routes.events import get_event_detail
 

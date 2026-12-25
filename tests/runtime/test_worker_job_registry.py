@@ -1,13 +1,3 @@
-"""Command/Registry 分派（Worker 维护型 job）：路由、未知类型、注册表自检。
-
-锁定本次重构：``_run_worker_maintenance`` 的 if/elif 链改为集中注册表
-（``_WORKER_JOB_HANDLER_DECLS`` + ``_WorkerJobHandlers``），分派只查
-``job_type -> async handler(pcfg, template_ref, payload)``；未注册类型必须显式
-失败（不静默降级为 probe）。
-
-handler 内部业务语义不在本文件断言范围，由 test_cleanup_*、
-test_cubesandbox.py、test_devbox_deferred_validation.py 做回归。
-"""
 import asyncio
 import inspect
 from pathlib import Path
@@ -25,7 +15,6 @@ def _run(coro):
 
 
 def _mock_registry():
-    """job_type -> AsyncMock 式 handler；返回 (registry, 调用记录)。"""
     calls = {}
 
     def _make(job_type):
@@ -101,7 +90,6 @@ def test_real_registry_maps_each_type_to_its_async_method():
 
 
 def test_capability_declaration_and_registry_stay_in_sync():
-    """claim 协议（能力声明）不改，但声明与注册表必须同源：probe + registry keys。"""
     from src.kernel.worker_job_contract import ALL_JOB_TYPES
 
     handlers = cw._WorkerJobHandlers(client=object(), device="worker-a")
@@ -112,7 +100,6 @@ def test_capability_declaration_and_registry_stay_in_sync():
 
 
 def test_validate_cred_still_does_worker_side_list_templates():
-    """兼容：validate_cred 仍是 Worker 侧只读探活（list_templates），不走上报写。"""
     src = inspect.getsource(cw._WorkerJobHandlers.validate_cred)
 
     assert "adapter.list_templates" in src
@@ -120,7 +107,6 @@ def test_validate_cred_still_does_worker_side_list_templates():
 
 
 def test_dispatch_has_no_job_type_if_chain_left():
-    """架构闸：分派只查表，模块内不得再出现 ``if job_type ==`` 链。"""
     src = Path(cw.__file__).read_text(encoding="utf-8")
 
     assert "if job_type ==" not in src

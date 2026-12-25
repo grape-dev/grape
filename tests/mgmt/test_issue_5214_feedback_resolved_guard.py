@@ -1,8 +1,3 @@
-"""Issue #5214 — feedback resolved/closed 前置校验关联 Issue 终态。
-
-Seam：关联 Issue 未进入终态时，PUT /api/feedback/{id}/status 置 resolved 被拒绝
-（success=False, code=ISSUE_NOT_TERMINAL），DB 状态保持 open；终态后正常放行。
-"""
 import os
 import sys
 import uuid
@@ -10,12 +5,12 @@ import uuid
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-from src.api.main import app  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.kernel.auth_sdk.jwt_utils import create_access_token  # noqa: E402
-from src.domains.mgmt.admin.db import get_admin_token_version  # noqa: E402
+from src.api.main import app
+from src.kernel.session_manager import db, db_lock
+from src.kernel.auth_sdk.jwt_utils import create_access_token
+from src.domains.mgmt.admin.db import get_admin_token_version
 
 REPO = "gitcode:issue5214/guard"
 

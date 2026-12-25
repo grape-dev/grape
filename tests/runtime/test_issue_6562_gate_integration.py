@@ -1,9 +1,3 @@
-"""Issue #6562：注册上报 → 落库 → claim 闸门的整条链路（真库，不是打桩）。
-
-前面几套用例分别测生产者落盘、路由解析、闸门判定；这一套把它们串起来：
-worker 注册载荷里的 `env_visibility` 经 `runtime_register` 写进 `agent_runtimes`，
-再由 `service._env_visibility_allows` 按同一行判「能不能认领」。
-"""
 from __future__ import annotations
 
 import json
@@ -24,7 +18,6 @@ def _register(cid: int, name: str, *, verdict: str, at: float | None = None) -> 
           "channel_ok": verdict == "ok", "ready": verdict == "ok"}
     if at is not None:
         ev["at"] = at
-    # 每调用一台独立设备名：全量跑时若共用 device_name，注册会顶掉别的用例的 runtime 行
     body = RuntimeRegBody(device_name=f"dev-6562-{uuid.uuid4().hex[:6]}", runtimes=[{
         "name": name, "version": "w-test", "healthy": True, "installed": True,
         "env_visibility": ev,
@@ -40,7 +33,6 @@ def _env_cols(rid: int):
 
 
 def _rid_for(cid: int, name: str) -> int:
-    """注册会建/合并 runtime 行，行 id 不稳定：按凭据+名字取当前存活行。"""
     with db_lock:
         row = db.cursor().execute(
             "SELECT id FROM agent_runtimes WHERE credential_id=? AND lower(name)=lower(?) "
@@ -58,17 +50,10 @@ def _rid_for(cid: int, name: str) -> int:
 
 
 def _mk_cred() -> int:
-    """造凭据，**显式指定远离共享区间的高位 id**。
-
-    全量跑时 sqlite 会复用被删凭据的 id，别的用例按固定 id / 短前缀名删凭据或引擎，
-    会把本用例刚造的凭据连行一起删掉（实测 credential=None）。用 7000000+ 段避开
-    共享数据库里所有固定 id（9731/9761/900001…）与按名字前缀清理的集合。
-    """
     _attempts = []
     _retry_after = 0.0
     for _ in range(20):
         if _retry_after:
-            # 退避必须在 db_lock 之外：持锁 sleep 会阻塞同进程其它线程/用例的落库。
             time.sleep(_retry_after)
             _retry_after = 0.0
         cid = 7_000_000 + int(uuid.uuid4().int % 900_000)
@@ -82,10 +67,10 @@ def _mk_cred() -> int:
                      f"dev-6562-{cid}", now_iso()))
                 db.commit()
                 return cid
-            except sqlite3.IntegrityError as exc:  # 只可能撞主键/唯一键
+            except sqlite3.IntegrityError as exc:
                 db.rollback()
                 _attempts.append(str(exc))
-            except sqlite3.OperationalError as exc:  # 库忙/表被重命名：出锁后短暂退避
+            except sqlite3.OperationalError as exc:
                 db.rollback()
                 _attempts.append(str(exc))
                 _retry_after = 0.05
@@ -110,7 +95,6 @@ def rt(monkeypatch):
     monkeypatch.setattr(svc, "_env_vis_columns_missing", False, raising=False)
     cid = _mk_cred()
     name = f"dsh-6562-{uuid.uuid4().hex[:6]}"
-    # 不预插 runtime：注册写入的行才是被测对象；预插行会被注册的合并逻辑当作重复行清掉
     try:
         yield cid, name
     finally:
@@ -128,7 +112,6 @@ def test_register_fail_blocks_broadcast_claim_but_not_bound(rt):
     assert json.loads(ev_json)["verdict"] == "fail"
 
     assert svc._env_visibility_allows(rid) is False
-    # 定向/许可链认领不受闸门影响
     assert svc._env_visibility_allows(rid, bound=True) is True
 
 
@@ -141,7 +124,6 @@ def test_register_ok_clears_block(rt):
 
 
 def test_stale_probe_does_not_keep_blocking(rt):
-    """超过 24h 的 fail 结论必须放行——否则被隔离的机器永远等不到恢复。"""
     cid, name = rt
     _register(cid, name, verdict="fail", at=time.time() - 48 * 3600)
     assert svc._env_visibility_allows(_rid_for(cid, name)) is True
@@ -150,5 +132,4 @@ def test_stale_probe_does_not_keep_blocking(rt):
 def test_missing_at_falls_back_to_now_and_blocks(rt):
     cid, name = rt
     _register(cid, name, verdict="fail", at=None)
-    # 没有探针时间 → 服务端按当前时间记账，仍应拦（不能因为缺字段就放行）
     assert svc._env_visibility_allows(_rid_for(cid, name)) is False

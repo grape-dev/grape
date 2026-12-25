@@ -1,11 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #7052：技能包物化/分发链路健壮性。
-
-覆盖：缺引用 references 的包 fail-closed 且不留残留、补齐后重试成功、
-SKILL.md 不可读不再按「引用齐全」放行、__obs_key__ 等契约元数据键不落盘、
-失败/重试路径清理临时目录与空壳目录、派发未解析不再静默回落 skill_id=0、
-派发前 grape CLI 存在性与版本核对。
-"""
 from __future__ import annotations
 
 import builtins
@@ -45,13 +37,11 @@ def _entries(root):
     return sorted(os.listdir(root))
 
 
-# ── ① 完整性校验 fail-closed + 不留半成品 ──────────────────
 
 def test_missing_reference_fails_closed_without_residue(skills_root):
     ok, reason = sm.materialize_skill_files_atomic(skills_root, "demo-skill", _mk_files(False))
     assert not ok
     assert "references/runbook.md" in reason
-    # 失败不写半成品目录，也不留临时目录
     assert _entries(skills_root) == []
 
 
@@ -82,7 +72,6 @@ def test_unreadable_skill_md_is_not_treated_as_complete(skills_root, monkeypatch
 
 
 def test_whitespace_only_skill_md_is_incomplete_on_both_paths(skills_root):
-    # 空白正文在引擎侧与云侧必须是同一结论：都不当作可用技能。
     files = {"SKILL.md": "  \n\t\n"}
     ok, missing = sm.validate_skill_files(files)
     assert not ok and missing == ["SKILL.md"]
@@ -96,7 +85,6 @@ def test_whitespace_only_skill_md_is_incomplete_on_both_paths(skills_root):
     assert "SKILL.md:unreadable" in missing
 
 
-# ── ③ 残留清理（__obs_key__ / 空壳 / 临时目录） ────────────
 
 def test_obs_key_metadata_is_not_written_as_file(skills_root):
     files = _mk_files()
@@ -107,7 +95,6 @@ def test_obs_key_metadata_is_not_written_as_file(skills_root):
 
 
 def test_package_init_file_is_not_dropped_as_metadata(skills_root):
-    # 双下划线前缀的包内真实文件必须落盘，不被「近似元数据键」剔除（Issue #7052 F4）。
     files = _mk_files()
     files["scripts/__init__.py"] = ""
     files["__obs_key__"] = "obs/skills/demo-skill.zip"
@@ -126,8 +113,6 @@ def test_metadata_only_skill_files_is_empty_package(skills_root):
 
 
 def test_retry_replaces_empty_shell_and_keeps_concurrent_tmp(skills_root):
-    # 空壳目标目录被本次物化替换；但同技能的其它临时目录可能属于并行任务，
-    # 清理只删本次实例，不得按 skill 名前缀误删（Issue #7052 F6）。
     os.makedirs(os.path.join(skills_root, "demo-skill"))
     concurrent_tmp = os.path.join(skills_root, ".tmp-demo-skill-live")
     os.makedirs(concurrent_tmp)
@@ -138,7 +123,6 @@ def test_retry_replaces_empty_shell_and_keeps_concurrent_tmp(skills_root):
 
 
 def test_zip_failure_only_removes_own_tmp(skills_root):
-    # 另一个进行中的 zip 物化临时目录不被本次失败清理误删（Issue #7052 F6）。
     other = os.path.join(skills_root, ".tmp-zip-other-instance")
     os.makedirs(other)
     ok, installed, _reason = sm.materialize_skill_zip_atomic(skills_root, b"not-a-zip")
@@ -180,7 +164,6 @@ def test_prune_other_skill_tmp_is_left_alone(skills_root):
     assert os.path.isdir(other_tmp)
 
 
-# ── ② 派发未解析可见 ─────────────────────────────────────
 
 def test_unresolved_dispatch_reports_reason(monkeypatch, caplog):
     monkeypatch.setattr(user_db, "resolve_skill_id", lambda *a, **k: 0)
@@ -197,7 +180,6 @@ def test_unresolved_dispatch_reports_reason(monkeypatch, caplog):
     assert any("unresolved skill" in r.getMessage() for r in caplog.records)
 
 
-# ── ④ grape CLI 存在性与版本核对 ─────────────────────────
 
 def _task(**kw):
     task = {
@@ -222,7 +204,6 @@ def _quiet_token_probe(monkeypatch):
 
 
 def test_missing_grape_cli_warns_without_blocking(monkeypatch, _quiet_token_probe, caplog):
-    # 缺 CLI 不再 fail-closed：agent 可按 skill 指导自行下载/安装 grape CLI，只告警留痕。
     monkeypatch.delenv("GRAPE_CLI_BIN", raising=False)
     monkeypatch.setattr("shutil.which", lambda *a, **k: None)
 
@@ -235,7 +216,6 @@ def test_missing_grape_cli_warns_without_blocking(monkeypatch, _quiet_token_prob
 
 
 def test_grape_cli_name_form_is_resolved_via_path(monkeypatch):
-    # GRAPE_CLI_BIN=grape 是名字形态，必须走 PATH 解析，不能按路径 isfile 判缺失（F2）。
     monkeypatch.setenv("GRAPE_CLI_BIN", "grape")
     monkeypatch.setattr("shutil.which", lambda *a, **k: "/opt/grape/.venv/bin/grape")
     monkeypatch.setattr("src.domains.runtime.engine.cli_version_guard.probe_cli_version",
@@ -271,7 +251,6 @@ def test_unknown_cli_version_warns_without_blocking(monkeypatch, _quiet_token_pr
 
 
 def test_chat_role_also_warns_on_missing_grape_cli(monkeypatch, _quiet_token_probe, caplog):
-    # chat 与其它 CLI 角色同口径：缺 CLI 同样告警留痕，但不阻断（F3）。
     monkeypatch.delenv("GRAPE_CLI_BIN", raising=False)
     monkeypatch.setattr("shutil.which", lambda *a, **k: None)
 
@@ -298,7 +277,6 @@ def test_stale_grape_cli_only_warns(monkeypatch, _quiet_token_probe, caplog):
 
 
 def test_sandbox_cli_probe_reuses_endpoint_timeout_and_version_gate(monkeypatch):
-    # 沙箱探测与端侧同口径（B2/A8）：超时用具名常量，版本低于拦截线判 stale。
     from src.domains.runtime.engine import cloud_worker
 
     seen = {}
@@ -328,7 +306,6 @@ def test_sandbox_cli_probe_unparsable_version_is_unknown(monkeypatch):
 
     assert result["status"] == "unknown", result
 
-# ── ⑤ 云沙箱物化与端侧同口径（F1） ─────────────────────────
 
 class _FakeSink:
     def __init__(self):
@@ -351,7 +328,6 @@ def _cloud_materialize(files):
 
 
 def test_cloud_materialize_fails_closed_on_missing_reference():
-    # 缺 references/runbook.md → 写沙箱前失败，不落任何文件（不半成品伪成功）。
     from src.domains.runtime.agents.materializer.skill import (
         SkillMaterializer, SkillMaterializeError,
     )

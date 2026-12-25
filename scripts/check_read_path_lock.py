@@ -1,27 +1,4 @@
 #!/usr/bin/env python3
-"""运行域纯读路径 db_lock / 重复 schema 探测静态门禁（Issue #7715，棘轮）。
-
-两道门禁：
-
-1. 纯读路径禁新增进程级 ``db_lock``：
-   函数体内含读取 SQL（SELECT / PRAGMA table_info / SHOW COLUMNS /
-   information_schema）且不含写 SQL（INSERT/UPDATE/DELETE/REPLACE/ALTER/DROP/CREATE），
-   却仍用 ``with db_lock``（或别名）包围——判为纯读路径持锁。
-   存量实现登记在 ``configs/read_path_lock_baseline.json``（键 ``path::func``），
-   只拦新增/计数增加；读路径迁出后可用 ``--update-baseline`` 收紧。
-   写路径/事务（同函数含写 SQL 或写入 helper 调用）不在禁止范围。
-
-2. 同一函数内禁止重复探测同列：
-   AST 统计 ``column_exists(c, "table", "col")`` 与
-   ``_events_column_exists(c, "col")``（口径 table=events）在单个函数内对同一
-   (table, column) 的探测次数，>1 即失败（进程级 schema_probe 缓存应让一个函数
-   复用一次探测结果）。
-
-用法：
-  python3 scripts/check_read_path_lock.py
-  python3 scripts/check_read_path_lock.py --list
-  python3 scripts/check_read_path_lock.py --update-baseline
-"""
 from __future__ import annotations
 
 import argparse
@@ -82,10 +59,17 @@ def _is_lock_expr(node: ast.AST, aliases: set[str]) -> bool:
 
 
 def _own_nodes(fn: ast.AST):
-    """Yield nodes of this function body excluding nested function/class defs."""
+    doc = None
+    body = getattr(fn, "body", None)
+    if (body and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)):
+        doc = body[0]
     stack = list(ast.iter_child_nodes(fn))
     while stack:
         node = stack.pop()
+        if node is doc:
+            continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
         yield node

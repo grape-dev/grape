@@ -1,12 +1,3 @@
-"""Issue #4429：基线换血后 coding 工作区自愈 + 请求级 STRICT + 幂等 reset 端点。
-
-覆盖 Spec（评论 203914544）验收：
-1. 本流水线分支（feat/issue-*）既 ahead 又 behind → rebase 自愈，自有提交保留；
-2. rebase 冲突 → reset+重放自有提交；
-3. 重放仍冲突 → 显式失败且旧 tip 落 preservation ref（提交不丢）；
-4. 请求级 workspace_strict=0 覆盖（a2a payload / 任务 env 归一，优先级请求 > 进程 env > 默认）；
-5. POST /api/issues/{issue_id}/workspace/reset 幂等清理 + 审计事件。
-"""
 import json
 import os
 import subprocess
@@ -90,7 +81,6 @@ def _preserved_refs(repo_base):
 
 
 def test_diverged_coding_rebase_self_heal_keeps_own_commit(git_src):
-    """本地自有提交 + 基线前进（不同文件）→ rebase 自愈，提交与基线改动都在。"""
     wt = _wt()
     csha = _commit(wt, "coding-work.txt", "wip")
     _advance_base(git_src, "v2")
@@ -100,14 +90,12 @@ def test_diverged_coding_rebase_self_heal_keeps_own_commit(git_src):
         assert f.read() == "v2", "必须对齐到新基线内容"
     ahead, behind = _counts(wt2)
     assert (ahead, behind) == (1, 0)
-    # 提交对象仍在（rebase 后 sha 会变，但内容/提交信息在）
     log = _git(["log", "--format=%s", "-1"], wt2).stdout
     assert "add coding-work.txt" in log
-    assert csha  # 原 tip 已存档于 refs/grape-preserved/（提交不丢的兜底）
+    assert csha
 
 
 def test_diverged_coding_rebase_failure_falls_back_to_reset_replay(git_src, monkeypatch, caplog):
-    """rebase 不可用（如锁/钩子异常）→ reset 到基线后 am --3way 重放，提交保留。"""
     wt = _wt()
     _commit(wt, "coding-work.txt", "wip")
     _advance_base(git_src, "v2")
@@ -136,7 +124,6 @@ def test_diverged_coding_rebase_failure_falls_back_to_reset_replay(git_src, monk
 
 
 def test_diverged_coding_unrecoverable_conflict_blocks_and_preserves(git_src):
-    """rebase/reset+重放均冲突 → 显式失败；旧 tip 落 preservation ref。"""
     wt = _wt()
     csha = _commit(wt, "a.txt", "local-conflict")
     _advance_base(git_src, "v2")
@@ -152,7 +139,6 @@ def test_diverged_coding_unrecoverable_conflict_blocks_and_preserves(git_src):
 
 
 def test_preserve_failure_fails_closed_without_reset(git_src, monkeypatch, caplog):
-    """QA 必修：preservation ref 落地失败 → fail-closed，不进入 reset+重放，原 tip 不动。"""
     wt = _wt()
     csha = _commit(wt, "coding-work.txt", "wip")
     _advance_base(git_src, "v2")
@@ -179,7 +165,6 @@ def test_preserve_failure_fails_closed_without_reset(git_src, monkeypatch, caplo
 
 
 def test_request_strict_zero_downgrades_unrecoverable_conflict(git_src):
-    """请求级 strict_override=0 → 自愈失败也不抛错（降级 warn 复用）。"""
     wt = _wt()
     _commit(wt, "a.txt", "local-conflict")
     _advance_base(git_src, "v2")
@@ -189,7 +174,6 @@ def test_request_strict_zero_downgrades_unrecoverable_conflict(git_src):
 
 
 def test_workspace_strict_normalize_and_payload_extraction():
-    """请求值归一：仅显式开关生效，非法值返回 None（保持默认）。"""
     assert repogit.normalize_workspace_strict("0") == "0"
     assert repogit.normalize_workspace_strict("false") == "0"
     assert repogit.normalize_workspace_strict("OFF") == "0"
@@ -223,7 +207,6 @@ class _FakeDb:
 
 
 def test_workspace_reset_endpoint_idempotent_and_audited(tmp_path, monkeypatch):
-    """reset 端点：不存在亦成功；存在则清理并写审计（操作者/issue/workdir/结果）。"""
     from src.domains.runtime.routes import issues as issues_routes
 
     workdir = tmp_path / "issues" / "4429" / "coding"
@@ -235,7 +218,6 @@ def test_workspace_reset_endpoint_idempotent_and_audited(tmp_path, monkeypatch):
     monkeypatch.setattr("src.domains.runtime.event_store.append_event",
                         lambda **kw: events.append(kw) or 1)
 
-    # 不存在 → 幂等成功
     res = issues_routes.reset_workspace(21220, None, user={"username": "alice"})
     assert res["status"] == "ok" and res["result"] == "absent"
     assert res["existed"] is False and res["idempotent"] is True
@@ -243,7 +225,6 @@ def test_workspace_reset_endpoint_idempotent_and_audited(tmp_path, monkeypatch):
     assert events[-1]["payload"]["result"] == "absent"
     assert events[-1]["payload"]["workdir"] == str(workdir)
 
-    # 存在 → 清理成功并审计 removed
     workdir.mkdir(parents=True)
     removed_calls = []
     monkeypatch.setattr(repogit, "cleanup_issue_worktree",
@@ -259,7 +240,6 @@ def test_workspace_reset_endpoint_idempotent_and_audited(tmp_path, monkeypatch):
 
 
 def test_workspace_reset_endpoint_requires_repo_access(monkeypatch):
-    """QA 必修：破坏性 reset 必须校验仓库归属，跨租户 issue id 不可重置。"""
     from src.domains.runtime.routes import issues as issues_routes
     from fastapi import HTTPException
 
@@ -278,7 +258,6 @@ def test_workspace_reset_endpoint_requires_repo_access(monkeypatch):
 
 
 def test_workspace_reset_api_key_requires_managed_repo(monkeypatch):
-    """QA 必修：API Key 通道 check_repo_access 会跳过，需按 managed_repos 复核真实归属。"""
     from src.domains.runtime.routes import issues as issues_routes
     from fastapi import HTTPException
 
@@ -299,7 +278,6 @@ def _reset_body():
 
 
 def test_workspace_reset_endpoint_error_returns_non_2xx(tmp_path, monkeypatch):
-    """QA 必修：清理异常 → 非 2xx，不得伪装 status=ok。"""
     from src.domains.runtime.routes import issues as issues_routes
     from fastapi import HTTPException
 
@@ -321,7 +299,6 @@ def test_workspace_reset_endpoint_error_returns_non_2xx(tmp_path, monkeypatch):
 
 
 def test_workspace_reset_endpoint_archive_refused_returns_409(tmp_path, monkeypatch):
-    """QA 必修：归档守卫拒绝删除 → 409（未恢复不得报成功）。"""
     from src.domains.runtime.routes import issues as issues_routes
     from fastapi import HTTPException
 
@@ -352,7 +329,6 @@ def test_workspace_reset_endpoint_rejects_unknown_agent(monkeypatch):
 
 
 def test_a2a_reset_endpoint_payload_keeps_workspace_strict():
-    """a2a payload 的 workspace_strict 归一后落库（保留请求级覆盖供重派还原）。"""
     raw = {"workspace_strict": "0"}
     assert repogit.workspace_strict_from_payload(raw) == "0"
     raw["workspace_strict"] = repogit.normalize_workspace_strict(raw["workspace_strict"])
@@ -360,7 +336,6 @@ def test_a2a_reset_endpoint_payload_keeps_workspace_strict():
 
 
 def test_baseline_error_parse_round_trip_includes_recovery():
-    """失败文本与结构化 to_dict 同构（含 recovery 指引）。"""
     err = WorkspaceBaselineError(4429, "/tmp/wt", "weekly-mys",
                                  "feat/issue-4429@abc123", 2, 3, "diverged")
     parsed = repogit.parse_baseline_error_text(str(err))

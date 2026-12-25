@@ -1,9 +1,3 @@
-"""指标落库必须走双后端可翻译的方言（架构审查 B1）。
-
-`record_metric` 曾直接写 MySQL 专有的 `ON DUPLICATE KEY UPDATE ... VALUES(x)`：
-连接层只翻译 `ON CONFLICT` / `INSERT OR REPLACE` 一类子句，sqlite 模式下该 SQL
-语法非法 —— 双后端（sqlite 本地 / MySQL 生产）里就有一端直接炸。
-"""
 import pathlib
 
 from src.domains.insight import public as insight_public

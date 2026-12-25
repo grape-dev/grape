@@ -1,14 +1,3 @@
-"""Issue #2761：场景/技能统一分类体系 + 标签展示。
-
-覆盖：
-- category_dict 种子（10 个一级域 + 二级）与树接口 scope 过滤；
-- 标签解析/去重/manual 覆盖 auto/≤3 上限与 400 点名超限标签；
-- scene_market 分类与标签回读（列表 + 详情）；
-- skill 分类与标签回读（详情/列表）；
-- 同步层 slug 命中即写、未命中保留旧值。
-
-直接调用路由函数（绕过鉴权依赖），聚焦业务契约本身。
-"""
 import os
 import sys
 import uuid
@@ -21,8 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("DEVOPS_DB_PATH", str(ROOT / "data" / "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.kernel.tags import MAX_TAGS, encode_tags, parse_tags, prepare_tags  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.kernel.tags import MAX_TAGS, encode_tags, parse_tags, prepare_tags
 
 USER = {"id": "2761", "username": "test2761", "org_id": "", "auth_type": "jwt"}
 
@@ -36,14 +25,12 @@ def cat_ids():
     return {"l1": l1["id"], "l2": l2["id"], "l1_name": l1["name"], "l2_name": l2["name"]}
 
 
-# ===== 分类字典 =====
 
 def test_category_dict_seeded():
     from src.domains.mgmt.user.db import list_category_dict, list_category_tree
 
     rows = list_category_dict()
     l1 = [r for r in rows if r["level"] == 1]
-    # 202611180004 分类收敛（用户决策）：一级域从 10 收敛为 3（IT研发/运营域/其他）
     assert len(l1) == 3, f"一级域应为 3 个（收敛后），实得 {len(l1)}"
     assert {r["name"] for r in l1} == {"IT研发", "运营域", "其他"}
     tree = list_category_tree()
@@ -71,12 +58,10 @@ def test_legacy_category_endpoints_keep_flat_list():
     scene = list_scene_categories(user=USER)
     assert scene["categories"] and scene["tree"]
     skill = list_categories(user=USER)
-    # 202611180004 老分类（skill_category/skill.category_id）废止：平铺列表为空，树走统一分类
     assert skill["categories"] == []
     assert skill["tree"]
 
 
-# ===== 标签规则 =====
 
 def test_legacy_comma_tags_parse_as_manual():
     tags = parse_tags("iac,terraform")
@@ -121,7 +106,6 @@ def test_scene_tags_over_limit_rejected():
     assert detail["overflow"] == ["d"]
 
 
-# ===== 场景分类/标签回读 =====
 
 def test_scene_market_category_and_tags_roundtrip(cat_ids):
     from src.domains.mgmt.routes.scenes import get_scene_market_detail, list_scenes_market
@@ -211,7 +195,6 @@ def test_legacy_scene_tags_backfill_idempotent():
             db.commit()
 
 
-# ===== 技能分类/标签回读 =====
 
 def test_skill_detail_returns_category_and_tags(cat_ids):
     from src.domains.mgmt.routes.skills import get_skill_detail_by_id, list_skills
@@ -247,7 +230,6 @@ def test_skill_detail_returns_category_and_tags(cat_ids):
             db.commit()
 
 
-# ===== 同步层映射 =====
 
 def test_scene_sync_resolver_hit_and_miss():
     from src.domains.runtime.storage import scene_sync
@@ -277,7 +259,6 @@ def test_skill_sync_resolver_hit_and_miss():
     assert skill_sync._resolve_skill_category({"category": "missing"}, mapping) == (0, 0)
 
 
-# ===== QA 复审补充：写侧与同步层 =====
 
 def _upload_file(data: bytes = b"not-a-zip"):
     import io
@@ -329,7 +310,6 @@ def test_skill_update_tags_over_limit_rejected():
 
 
 def test_skill_upload_tags_only_keeps_existing_category(cat_ids):
-    """仅带 tags 上传不得以 0 覆盖既有分类（QA 硬违规 1 的读侧等价断言）。"""
     from src.domains.mgmt.routes.skills import _skill_category_payload
 
     skill_name = "issue2761-upload-keep-" + uuid.uuid4().hex[:6]
@@ -344,7 +324,6 @@ def test_skill_upload_tags_only_keeps_existing_category(cat_ids):
         db.commit()
         sid = c.lastrowid
     try:
-        # 模拟 upload 的合并口径：仅 tags 提供时回填 cur_l1/cur_l2
         from src.domains.runtime import public as rt
         cur = rt.read_one_any("skill_meta_row", (sid,))
         target_l1 = 0 or int(cur[5] or 0)
@@ -382,7 +361,6 @@ def test_skill_sync_keeps_manual_tags_and_resets_child_on_l1_change(cat_ids):
         db.commit()
         sid = c.lastrowid
     try:
-        # 一级命中、二级未命中 → 旧二级必须被重置（不得出现跨父级脏数据）
         skill_sync._sync_skills_to_db({
             skill_name: {"name": skill_name, "category_l1": other_l1["slug"]}})
         with db_lock:
@@ -393,7 +371,6 @@ def test_skill_sync_keeps_manual_tags_and_resets_child_on_l1_change(cat_ids):
         assert l2 == 0
         assert [t["name"] for t in parse_tags(tags)] == ["人工标签"]
 
-        # 同步携带 auto 标签：manual 保留，auto 追加
         skill_sync._sync_skills_to_db({
             skill_name: {"name": skill_name, "tags": ["自动标签"]}})
         with db_lock:
@@ -457,7 +434,6 @@ def test_scene_category_l2_must_belong_to_l1(cat_ids):
     assert exc.value.status_code == 400
     assert "不属于" in exc.value.detail["message"]
 
-    # 不存在的分类同样拒绝
     body = CreateMarketSceneRequest(name=name, scope="repo", nodes=[], cat_l2_id=99999999)
     with pytest.raises(HTTPException) as exc:
         create_market_scene(body=body, user=USER, repo="testowner/testrepo")
@@ -475,13 +451,11 @@ def test_scene_update_l1_only_resets_l2_and_clear_category(cat_ids):
         repo_key="gitcode:testowner/testrepo", category_id=1,
         cat_l1_id=cat_ids["l1"], cat_l2_id=cat_ids["l2"])
     try:
-        # 仅改一级：旧二级必须重置，避免跨父级不一致
         assert update_scene_market(market_id=mid, cat_l1_id=cat_ids["l1"])
         row = get_scene_market_by_id(mid)
         assert row["cat_l1_id"] == cat_ids["l1"]
         assert row["cat_l2_id"] == 0
 
-        # 显式清空：一/二级都归零
         assert update_scene_market(market_id=mid, clear_category=True)
         row = get_scene_market_by_id(mid)
         assert row["cat_l1_id"] == 0
@@ -513,7 +487,6 @@ def test_merge_tags_keeps_manual_and_replaces_auto():
 
 
 def test_scene_sync_upsert_preserves_manual_tags():
-    """同步写场景内容只补 auto 标签，不得抹掉人工标签（QA 硬违规 2）。"""
     from src.domains.mgmt import public
 
     name = "issue2761-sync-scene-" + uuid.uuid4().hex[:6]
@@ -544,7 +517,6 @@ def test_scene_sync_upsert_preserves_manual_tags():
             db.commit()
 
 
-# ===== 技能写路径（upload / update）成功落库与分类校验 =====
 
 def _valid_skill_zip(skill_name: str) -> bytes:
     import io
@@ -619,14 +591,12 @@ def test_skill_upload_rejects_invalid_category_level_and_parent(cat_ids):
     from src.domains.mgmt.routes.skills import upload_skill
 
     other_l1, other_l2 = _skill_children(cat_ids)
-    # 一级位置传二级 id：层级错误必须拒绝
     with pytest.raises(HTTPException) as exc:
         asyncio.run(upload_skill(
             file=_upload_file(b"x"), user=USER, scope="user", repo="",
             agent_type="coding", category_id=0, cat_l1_id=cat_ids["l2"],
             cat_l2_id=0, tags="", clear_category=False))
     assert exc.value.status_code == 400
-    # A 一级 + B 一级下的二级：归属错误必须拒绝
     with pytest.raises(HTTPException) as exc:
         asyncio.run(upload_skill(
             file=_upload_file(b"x"), user=USER, scope="user", repo="",
@@ -667,14 +637,12 @@ def test_skill_upload_success_resets_child_on_l1_change_and_clear(monkeypatch, c
     sid = _insert_user_skill(name, cat_ids["l1"], cat_ids["l2"])
     zip_bytes = _valid_skill_zip(name)
     try:
-        # 换一级且未给二级：旧二级归零
         asyncio.run(upload_skill(
             file=_upload_file(zip_bytes), user=USER, scope="user", repo="",
             agent_type="coding", category_id=0, cat_l1_id=other_l1["id"],
             cat_l2_id=0, tags="", summary="测试摘要", clear_category=False))
         assert _read_skill(sid)[:2] == (other_l1["id"], 0)
 
-        # 显式清空：一/二级都归零
         asyncio.run(upload_skill(
             file=_upload_file(zip_bytes), user=USER, scope="user", repo="",
             agent_type="coding", category_id=0, cat_l1_id=0, cat_l2_id=0,
@@ -695,7 +663,6 @@ def test_skill_update_success_keeps_category_and_resets_child(monkeypatch, cat_i
     sid = _insert_user_skill(name, cat_ids["l1"], cat_ids["l2"])
     zip_bytes = _valid_skill_zip(name)
     try:
-        # 仅带 tags：分类保留
         asyncio.run(update_skill_by_id(
             sid, file=_upload_file(zip_bytes), user=USER, agent_type="", category_id="",
             cat_l1_id=0, cat_l2_id=0, tags="仅标签", summary="测试摘要", clear_category=False))
@@ -703,19 +670,16 @@ def test_skill_update_success_keeps_category_and_resets_child(monkeypatch, cat_i
         assert (l1, l2) == (cat_ids["l1"], cat_ids["l2"])
         assert [t["name"] for t in parse_tags(raw_tags)] == ["仅标签"]
 
-        # 换一级且未给二级：旧二级归零
         asyncio.run(update_skill_by_id(
             sid, file=_upload_file(zip_bytes), user=USER, agent_type="", category_id="",
             cat_l1_id=other_l1["id"], cat_l2_id=0, tags="", summary="测试摘要", clear_category=False))
         assert _read_skill(sid)[:2] == (other_l1["id"], 0)
 
-        # 只给二级：由 parent_id 反推一级
         asyncio.run(update_skill_by_id(
             sid, file=_upload_file(zip_bytes), user=USER, agent_type="", category_id="",
             cat_l1_id=0, cat_l2_id=cat_ids["l2"], tags="", summary="测试摘要", clear_category=False))
         assert _read_skill(sid)[:2] == (cat_ids["l1"], cat_ids["l2"])
 
-        # 显式清空
         asyncio.run(update_skill_by_id(
             sid, file=_upload_file(zip_bytes), user=USER, agent_type="", category_id="",
             cat_l1_id=0, cat_l2_id=0, tags="", summary="测试摘要", clear_category=True))
@@ -746,7 +710,6 @@ def test_skill_update_success_rejects_cross_parent_category(monkeypatch, cat_ids
 
 
 def test_scene_sync_upsert_keeps_child_when_l1_unchanged(cat_ids):
-    """同步仅给一级且与库内相同时不得清空既有二级（未命中不覆盖旧值）。"""
     from src.domains.mgmt import public
 
     name = "issue2761-sync-cat-" + uuid.uuid4().hex[:6]
@@ -775,7 +738,6 @@ def test_scene_sync_upsert_keeps_child_when_l1_unchanged(cat_ids):
 
 
 def test_skill_sync_keeps_child_when_l1_unchanged(cat_ids):
-    """同步仅给一级且与库内相同：既有合法二级不得被清空。"""
     from src.domains.runtime.storage import skill_sync
 
     skill_name = "issue2761-sync-keep-" + uuid.uuid4().hex[:6]

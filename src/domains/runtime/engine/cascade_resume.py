@@ -5,22 +5,16 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 
-#: 任务 ``errors`` 中的审计码（可被 :func:`task_has_resume_marker` 识别）
 CASCADE_RESUME_AVAILABLE = "CASCADE_RESUME_AVAILABLE"
 CASCADE_RESUMED = "CASCADE_RESUMED"
 
-#: 对外/审计可见的标记名（a2a detail、errors.note、result 文案共用）
 RESUME_FROM_CASCADE = "resume-from-cascade"
 
-#: ``agent_tasks.errors`` 只保留最近 N 条（与 transient_retry.TASK_ERROR_SLOTS 对齐）
 _ERROR_SLOTS = 5
 
 _MARKER_CODES = (CASCADE_RESUME_AVAILABLE, CASCADE_RESUMED)
 
 
-# B2 数值五源（MR !2672 平台复审）：50 为有界扫描 policy bound，防 db_lock 内长扫，
-# 与 event_store._QA_VERDICT_SCAN_LIMIT 同款口径；env 可覆盖以便测量后调参。
-# UPSTREAM_DELIVERED_SCAN_LIMIT=<undecided: 需要单 Issue 历史事件量分布测量>
 import os as _scan_env_mod
 _UPSTREAM_DELIVERED_SCAN_LIMIT = int(
     (_scan_env_mod.environ.get("GRAPE_UPSTREAM_DELIVERED_SCAN_LIMIT") or "50").strip() or 50)
@@ -69,7 +63,7 @@ def task_has_resume_marker_by_id(task_id: str) -> bool:
             row = c.execute(
                 "SELECT errors FROM agent_tasks WHERE id=?", (task_id,)
             ).fetchone()
-    except Exception as e:  # noqa: BLE001 - 标记探测失败按「无标记」处理
+    except Exception as e:
         log.warning(f"cascade_resume: probe marker failed for {task_id}: {e}")
         return False
     return bool(row) and task_has_resume_marker(row[0])
@@ -90,7 +84,7 @@ def event_report_missing_cascade(event_seq) -> bool:
             ).fetchone()
             if row:
                 reason = str(row[0] or "").strip()
-    except Exception as e:  # noqa: BLE001 - 老库缺列/查询失败 → 不可恢复
+    except Exception as e:
         log.warning(f"cascade_resume: probe event cascade reason failed "
                     f"seq={event_seq}: {e}")
         return False
@@ -107,7 +101,7 @@ def task_report_missing_cascade(task_id: str) -> bool:
             row = c.execute(
                 "SELECT event_seq FROM agent_tasks WHERE id=?", (task_id,)
             ).fetchone()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"cascade_resume: probe task event failed for {task_id}: {e}")
         return False
     return bool(row and row[0]) and event_report_missing_cascade(row[0])
@@ -147,7 +141,7 @@ def mark_resume_from_cascade(task_id: str, *, reason: str = "", trigger: str = "
         log.info(f"cascade_resume: task {task_id} marked {RESUME_FROM_CASCADE} "
                  f"(trigger={trigger or '-'})")
         return True
-    except Exception as e:  # noqa: BLE001 - 审计标记失败不得中断补偿
+    except Exception as e:
         log.warning(f"cascade_resume: mark resume marker failed for {task_id}: {e}")
         return False
 
@@ -193,15 +187,14 @@ def revive_and_reissue(task_id: str, *, reason: str = "", trigger: str = "cascad
             if not _changed:
                 return {"ok": False, "task_id": task_id, "status": "cancelled",
                         "token_reissued": False, "reason": "race_lost"}
-            # 事件若仍停在级联 cancelled，同步回 pending，供重派/自报继续。
             if _evt_seq:
                 try:
                     c.execute(
                         "UPDATE events SET status='pending', completed_at='' "
                         "WHERE seq=? AND status='cancelled'", (_evt_seq,))
-                except Exception as _ee:  # noqa: BLE001 - 事件回写失败不阻断任务复活
+                except Exception as _ee:
                     log.warning(f"cascade_resume: reset event {_evt_seq} failed: {_ee}")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"cascade_resume: revive task {task_id} failed: {e}")
         return {"ok": False, "task_id": task_id, "status": _prev_status,
                 "token_reissued": False, "reason": f"revive_failed:{type(e).__name__}"}
@@ -211,7 +204,7 @@ def revive_and_reissue(task_id: str, *, reason: str = "", trigger: str = "cascad
         from src.domains.runtime.engine.service import sync_task_session_token
 
         _token = sync_task_session_token(task_id, force=True) or ""
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"cascade_resume: reissue token failed for {task_id}: {e}")
     if _token:
         log.info(f"cascade_resume: task {task_id} resumed {_prev_status}->{target_status}, "
@@ -248,7 +241,7 @@ def upstream_delivered(repo_key: str, issue_number) -> bool:
                     "ORDER BY seq DESC LIMIT %d" % _UPSTREAM_DELIVERED_SCAN_LIMIT,
                     (repo_key, _ids[0], _ids[1]),
                 ).fetchall()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"cascade_resume: upstream delivered probe failed "
                     f"repo={repo_key} issue=#{_num}: {e}")
         return False
@@ -283,7 +276,7 @@ def node_work_completed(event_seq) -> bool:
                 row = c.execute(
                     "SELECT status, '', '', result FROM events WHERE seq=?",
                     (_seq,)).fetchone()
-    except Exception as e:  # noqa: BLE001 - 判定失败按未完成处理
+    except Exception as e:
         log.warning(f"cascade_resume: node work probe failed seq={_seq}: {e}")
         return False
     if not row:
@@ -321,7 +314,7 @@ def issue_cancelled_recoverable(repo_key: str, issue_number) -> bool:
                 "AND status='cancelled' LIMIT 1",
                 (repo_key, _native),
             ).fetchone()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"cascade_resume: issue recoverable probe failed "
                     f"repo={repo_key} issue=#{_num}: {e}")
         return False

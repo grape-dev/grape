@@ -1,8 +1,3 @@
-"""/api/health 的 skill 一致性聚合进程内缓存（2026-11-27 上收）。
-
-锁定：同一窗口内重复轮询只打一次聚合查询；TTL=0 时每次直查（回到旧行为）；
-聚合函数本身不缓存（功能级调用仍要拿到最新计数，避免把门禁计数冻结）。
-"""
 import os
 import sys
 
@@ -55,7 +50,6 @@ def test_cache_keyed_by_window(monkeypatch):
 
 
 def test_engine_aggregate_is_not_cached():
-    """功能级函数仍然直查（测试与门禁口径不能被进程内缓存冻结）。"""
     import inspect
 
     import src.domains.runtime.engine.health as EH

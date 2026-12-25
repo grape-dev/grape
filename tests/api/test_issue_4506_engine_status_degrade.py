@@ -1,17 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4506 回归：engine-status 健康分读取失败显式降级（不静默、不误报）。
-
-事故原样：2026-11-26T16:17:07Z 部署包瞬时缺
-`src/domains/runtime/engine/health_scorer.py`，一次 engine-status 请求对 12 台 runtime
-（24 条绑定）读健康分全部抛 `No module named`；旧实现只打 warning 并把聚合判空，
-响应里没有任何降级标记 → 派发前预检「看不见」健康数据缺失。
-
-验收（对应 Issue Spec）：
-1. 健康读失败仍返回 200，条目保留 health_score=None 且带 health_degraded/health_error；
-2. 聚合新增 degraded_nodes / health_unavailable，且**不**误报 offline_nodes / low_score_nodes；
-3. 失败日志为 error 级且含 runtime id（固定 "health_scorer" 前缀，obs q 可检索）；
-4. 混合节点（一台健康 + 一台降级）仍不误入 low_score。
-"""
 from __future__ import annotations
 
 import os
@@ -32,7 +18,6 @@ _MISSING_MSG = "No module named 'src.domains.runtime.engine.health_scorer'"
 
 @pytest.fixture()
 def engines():
-    """两台在线可达引擎：#1 健康分正常，#2 用于健康读失败注入。"""
     from src.kernel.session_manager import db, db_lock
 
     now = datetime.now(timezone.utc).isoformat()
@@ -85,12 +70,6 @@ def client(engines):
 
 @pytest.fixture()
 def client_dual_scope(engines):
-    """双 scope 回归：只放行 get_current_user_or_api_key，会话令牌守卫显式拒绝。
-
-    engine-status 是只读端点，基线（含 d073a62 dual-scope 修复）要求会话令牌可读
-    （get_current_user_or_api_key）。若回退成 require_no_session_token，本 fixture 里
-    该守卫直接抛 403 —— 断言由绿变红，拦得住回退。
-    """
     from fastapi import HTTPException
     from fastapi.testclient import TestClient
     from src.api.main import app
@@ -138,7 +117,6 @@ class TestEntryDegrade:
         assert entry["health_reason"] == "health_unavailable"
         assert "暂不可用" in entry["reason"]
         assert entry["reachability"] == "reachable"
-        # 日志 error 级 + runtime id + 固定 health_scorer 前缀（obs q 可检索）
         assert any(f"runtime={rid}" in m and "health_scorer" in m for m in calls), calls
 
     def test_entry_without_degradation_stays_clean(self, engines):
@@ -164,7 +142,6 @@ class TestAggregateDegrade:
             status = self._status([rid])
         assert status["degraded_nodes"] == ["qa"]
         assert status["health_unavailable"] is True
-        # 健康数据缺失 ≠ 引擎异常：两条旧口径都不得命中
         assert status["offline_nodes"] == []
         assert status["low_score_nodes"] == []
         assert status["all_offline"] is False
@@ -172,7 +149,6 @@ class TestAggregateDegrade:
         assert entry["health_degraded"] is True
 
     def test_mixed_healthy_and_degraded_not_low_score(self, engines):
-        """一台健康 + 一台降级 → 只记 degraded_nodes，不进 low_score_nodes。"""
         ok, boom = engines["i4506-rt-ok"], engines["i4506-rt-boom"]
 
         def _side_effect(runtime_id, force_refresh=False, allow_compute=True):
@@ -188,7 +164,6 @@ class TestAggregateDegrade:
         assert status["offline_nodes"] == []
 
     def test_reachability_derive_failure_counts_degraded(self, engines):
-        """Issue #4506 复审 Optional：可达性派生失败也要进 degraded_nodes。"""
         rid = engines["i4506-rt-ok"]
 
         def _boom(*a, **k):
@@ -212,7 +187,6 @@ class TestAggregateDegrade:
         assert status["health_unavailable"] is False
 
     def test_mixed_node_degraded_and_real_low_score(self, engines):
-        """复审 Optional：同一节点内「一台降级 + 一台可达低分」→ 两条口径并行。"""
         boom, low = engines["i4506-rt-boom"], engines["i4506-rt-ok"]
 
         def _side_effect(runtime_id, force_refresh=False, allow_compute=True):
@@ -223,7 +197,6 @@ class TestAggregateDegrade:
 
         with patch("src.domains.runtime.public.get_health_score", side_effect=_side_effect):
             status = self._status([boom, low])
-        # 降级引擎本身不计低分，节点内其它可达引擎的真实低分仍单列
         assert status["degraded_nodes"] == ["qa"]
         assert status["low_score_nodes"] == ["qa"]
         assert status["health_unavailable"] is True
@@ -232,11 +205,6 @@ class TestAggregateDegrade:
 
 class TestRoute:
     def test_route_session_token_can_read(self, client_dual_scope, engines):
-        """Issue #4506 复审 Required：只读 engine-status 必须走 dual scope。
-
-        回归断言：会话令牌守卫被显式拒绝时，端点仍应 200（依赖 get_current_user_or_api_key），
-        回退为 require_no_session_token 则 403 —— 回退版本红、恢复后绿。
-        """
         rid = engines["i4506-rt-ok"]
         cfg = {"scene_id": "i4506-dual", "nodes": _nodes([rid])}
         with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=cfg), \
@@ -263,7 +231,6 @@ class TestRoute:
         assert entry["health_score"] is None
 
     def test_route_global_fallback_marks_scene_wide_unavailable(self, client, monkeypatch):
-        """复审 Optional：整体查询失败 → health_unavailable=True（场景级不可用）。"""
         from src.domains.mgmt import pipeline_config as _pc
 
         def _boom(*a, **k):
@@ -275,5 +242,4 @@ class TestRoute:
         body = r.json()
         assert body["degraded"] is True
         assert body["health_unavailable"] is True
-        # 场景级不可用 ≠ 逐节点降级：没有节点粒度证据时 degraded_nodes 保持空
         assert body["degraded_nodes"] == []

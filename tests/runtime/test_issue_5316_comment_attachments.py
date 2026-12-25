@@ -1,12 +1,3 @@
-"""Issue #5316 单测：Issue 评论中的非媒体 user-attachments 附件转存与任务注入。
-
-覆盖 Spec 验收面：
-- 链接解析：files/assets 形态、query、去重保序、非法/非本域跳过
-- 转存关联：file_key + comment_id 生成确定性文件名，落盘并关联 issue/评论
-- 幂等去重：同一评论重复拉取命中已有附件，不重复下载/不重复落盘
-- 任务装配注入：评论附件段列出读取 URL，且不与正文附件清单重复
-- 失败回执：401/410/超时/保存失败显式列出原因 + 平台代理只读临时地址
-"""
 import os
 import sys
 
@@ -27,7 +18,6 @@ QUERY = "https://gitcode.com/user-attachments/files/11461441/spec.md?download=1"
 MEDIA = "https://gitcode.com/user-attachments/files/10691287/clip.mp4"
 
 
-# ---------- 链接解析 ----------
 
 def test_parse_files_form():
     links = parse_comment_attachment_links(f"请见附件 {MD}")
@@ -58,12 +48,11 @@ def test_parse_ignores_foreign_and_malformed():
     assert parse_comment_attachment_links("") == []
 
 
-# ---------- 扩展名 / 文件名 ----------
 
 def test_comment_attachment_ext_whitelist():
     assert _comment_attachment_ext("spec.md") == ".md"
     assert _comment_attachment_ext("a.pdf") == ".pdf"
-    assert _comment_attachment_ext("page.html") == ""      # 评论者可控 HTML 不落公开目录
+    assert _comment_attachment_ext("page.html") == ""
     assert _comment_attachment_ext("weird.exe") == ""
     assert _comment_attachment_ext("noext", "text/markdown") == ".md"
 
@@ -76,7 +65,6 @@ def test_comment_attachment_filename_is_deterministic_and_associated():
     assert n1.endswith(".md")
 
 
-# ---------- 转存编排 ----------
 
 def _patch_collect(monkeypatch, token="tk-fake", downloads=None, existing=None,
                    raise_save=False):
@@ -156,7 +144,7 @@ def test_collect_unsupported_type_receipt(monkeypatch):
 def test_collect_http_errors_produce_explicit_receipt(monkeypatch):
     for code in ("HTTP 401", "HTTP 410", "timeout"):
         import src.domains.runtime.issues_center as ic
-        ic._COMMENT_ATTACHMENT_ALLOWED_EXTS  # module import sanity
+        ic._COMMENT_ATTACHMENT_ALLOWED_EXTS
         _patch_collect(monkeypatch, downloads={MD: {"error": code}})
         r = _collect_issue_comment_file_attachments(
             "grape-dev", "grape", 5316, [{"id": 9, "body": MD}])
@@ -189,7 +177,6 @@ def test_collect_no_links_noop(monkeypatch):
         "grape-dev", "grape", 5316, [{"id": 5, "body": "纯文本评论"}]) == {"ok": [], "failed": []}
 
 
-# ---------- 任务装配注入 ----------
 
 def test_injection_lists_read_urls_and_receipts(monkeypatch):
     import src.kernel.prompt_builder as pb
@@ -231,7 +218,6 @@ def test_injection_filters_auto_comment_files_from_generic_list(monkeypatch):
     assert normal in generic
     assert auto not in generic
 
-# ---------- QA 复审新增：Content-Type 判定 / 结构化元数据 / 失败回执 / 代理签名 ----------
 
 NOEXT = "https://gitcode.com/user-attachments/files/9/raw"
 
@@ -300,7 +286,7 @@ def test_failure_receipt_records_event_and_posts_once(monkeypatch):
         "src.domains.runtime.event_store.append_event", lambda **kw: -1, raising=False)
     ic._comment_attachment_failure_receipt(
         "grape-dev", "grape", 5316, "gitcode:grape-dev/grape", result)
-    assert len(comments) == 1  # 幂等命中，不重复刷屏
+    assert len(comments) == 1
 
 
 def test_proxy_signature_roundtrip_and_rejections():
@@ -316,7 +302,6 @@ def test_proxy_signature_roundtrip_and_rejections():
 
 
 def test_proxy_route_has_auth_dependency():
-    """QA Standards#1 回归：代理端点必须挂认证依赖，杜绝未认证跨仓 IDOR。"""
     from src.domains.runtime.routes.issues import router
     hit = [r for r in router.routes
            if "comment-attachments/proxy" in getattr(r, "path", "")]

@@ -1,12 +1,3 @@
-"""Issue #7086：codearts 的 argv 直传路径需要在 prompt 前插入 `--`。
-
-prompt 首字符为 `-` 时，codearts 的 yargs 解析把它当成未知选项，打印 usage
-后 exit=1。修复后 build_args() 用 `--` 终止选项解析，prompt 作为位置参数到达
-引擎；既有 --format/--auto/--model 仍在 `--` 之前，不受影响。
-
-同时钉住失败日志的 stderr 首尾保留：只取前 N 字符会把 usage 末尾的
-`Unknown argument` 切掉。
-"""
 import json
 import sys
 from pathlib import Path

@@ -1,4 +1,3 @@
-"""UM-01：API Key 有效期存储与过期校验。"""
 
 from datetime import datetime, timedelta, timezone
 

@@ -1,13 +1,3 @@
-"""Issue #1208 原子契约测试：agent_tags 三维度派生（engine:/scope:/scene:）。
-
-覆盖（Issue 正文 §2.1 agent_tags 表 / §4 实施顺序 3 / D4）：
-- derive_agent_tags：engine:=agent_runtimes.name、scope:=凭据 scope（global/user/repo）、
-  scene:=scene_tags（空回退 default）；platform:/worker: 本期派生不消费（数据先行）；
-- sync_derived_agent_tags：capabilities 行式标签（D4），幂等两跑稳定、不覆盖用户手设行、
-  agent_tags JSON 快照刷新、engine_uid 引用同步；
-- runtime_get_tags：过滤冒号行（NOT LIKE '%:%'，worker 能力面不暴露派生维度）；
-- 注册/心跳链挂点：heartbeat 到达即刷新派生（引擎换绑/凭据 scope 切换随心跳收敛）。
-"""
 import asyncio
 import sqlite3
 import threading
@@ -18,7 +8,6 @@ import pytest
 
 @pytest.fixture()
 def rt_db(monkeypatch):
-    """独立测试库：agent_runtimes / runtime_credentials / engine_capabilities。"""
     c = sqlite3.connect(":memory:", check_same_thread=False)
     c.executescript("""
     CREATE TABLE agent_runtimes (
@@ -52,8 +41,6 @@ def rt_db(monkeypatch):
     import src.kernel.session_manager as sm
     monkeypatch.setattr(sm, "db", c)
     monkeypatch.setattr(sm, "db_lock", threading.RLock())
-    # runtime.py 模块级绑定了 db/db_lock（from src.kernel.session_manager import db）——
-    # 必须连路由模块命名空间一起替换（test_issue_253 setup_db 同款口径）
     from src.domains.runtime.routes import runtime as rt_mod
     monkeypatch.setattr(rt_mod, "db", c)
     monkeypatch.setattr(rt_mod, "db_lock", threading.RLock())
@@ -72,7 +59,6 @@ def _mk_runtime(c, rid=1, name="opencode", cred=7, scope="repo",
                   (rid, t))
 
 
-# ===== 派生纯函数 =====
 
 class TestDeriveAgentTags:
     def test_three_dimensions(self):
@@ -91,7 +77,6 @@ class TestDeriveAgentTags:
 
     def test_scope_normalized(self):
         from src.domains.runtime.engine.agent_tags import derive_agent_tags
-        # 未知 scope 归一 global（值域三档）；大小写归一
         assert "scope:global" in derive_agent_tags("x", "weird", ["default"])
         assert "scope:user" in derive_agent_tags("x", "USER", ["default"])
 
@@ -101,7 +86,6 @@ class TestDeriveAgentTags:
         assert not [t for t in tags if t.startswith("engine:")]
 
 
-# ===== capabilities 行式落库（D4）=====
 
 class TestSyncDerivedAgentTags:
     def test_rows_written_and_idempotent(self, rt_db):
@@ -109,18 +93,17 @@ class TestSyncDerivedAgentTags:
         _mk_runtime(rt_db)
         t1 = sync_derived_agent_tags(rt_db.cursor(), 1, "opencode", "repo", ["default"])
         t2 = sync_derived_agent_tags(rt_db.cursor(), 1, "opencode", "repo", ["default"])
-        assert t1 == t2  # 幂等两跑稳定
+        assert t1 == t2
         rows = [r[0] for r in rt_db.execute(
             "SELECT tag FROM engine_capabilities WHERE runtime_id=1 ORDER BY tag")]
-        assert "all" in rows                      # 用户/默认平铺行保留
+        assert "all" in rows
         assert "engine:opencode" in rows
         assert "scope:repo" in rows
         assert "scene:default" in rows
         colon = [r for r in rows if ":" in r]
-        assert len(colon) == len(set(colon))      # 无重复冒号行
+        assert len(colon) == len(set(colon))
 
     def test_scope_change_refreshes(self, rt_db):
-        # 凭据 scope 切换（repo→user）后心跳再派生 → 旧冒号行被替换（不残留双 scope 行）
         from src.domains.runtime.engine.agent_tags import sync_derived_agent_tags
         _mk_runtime(rt_db, scope="repo")
         sync_derived_agent_tags(rt_db.cursor(), 1, "opencode", "repo", ["default"])
@@ -130,7 +113,6 @@ class TestSyncDerivedAgentTags:
         assert "scope:user" in rows and "scope:repo" not in rows
 
     def test_user_set_rows_untouched(self, rt_db):
-        # 用户手设能力行（非冒号）永不删除（D4：派生行只管冒号命名空间）
         from src.domains.runtime.engine.agent_tags import sync_derived_agent_tags
         _mk_runtime(rt_db, caps=("all", "coding"))
         sync_derived_agent_tags(rt_db.cursor(), 1, "opencode", "repo", ["default"])
@@ -158,14 +140,12 @@ class TestSyncDerivedAgentTags:
         assert orphan == 0
 
 
-# ===== get_tags 过滤冒号行（D4：worker 能力面不暴露派生维度）=====
 
 class TestGetTagsFiltersColon:
     def test_runtime_get_tags_excludes_derived(self, rt_db, monkeypatch):
         from src.domains.runtime.engine.agent_tags import sync_derived_agent_tags
         _mk_runtime(rt_db, caps=("all", "coding"))
         sync_derived_agent_tags(rt_db.cursor(), 1, "opencode", "repo", ["default"])
-        # 路由函数内部 from src.kernel.session_manager import db, db_lock → monkeypatch 生效
         from src.domains.runtime.routes import runtime as rt
         resp = asyncio.run(rt.runtime_get_tags(1, credential_id=7))
         tags = resp["tags"]
@@ -173,11 +153,9 @@ class TestGetTagsFiltersColon:
         assert not [t for t in tags if ":" in t]
 
 
-# ===== 心跳链挂点（注册链共用同一派生函数）=====
 
 class TestHeartbeatHook:
     def test_heartbeat_refreshes_derived_tags(self, rt_db, monkeypatch):
-        # 场景：引擎 scene_tags 被用户改过（引擎详情弹窗）→ 心跳到达即派生刷新
         from src.domains.runtime.engine.agent_tags import sync_derived_agent_tags
         _mk_runtime(rt_db, scene_tags='["iac"]')
         from src.domains.runtime.routes import runtime as rt

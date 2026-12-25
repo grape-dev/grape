@@ -1,9 +1,3 @@
-"""PEP 侧判定客户端。
-
-authz 数据只归 mgmt 进程：mgmt 本地调用 facade.check；event/worker/insight
-通过 GSB 调 mgmt `/internal/authz/check`，不得直接初始化 authz DB。
-判定不可用 → AuthzUnavailable → 503，不降级放行。
-"""
 
 from __future__ import annotations
 
@@ -16,7 +10,7 @@ _GSB_CLIENT = None
 
 
 class AuthzUnavailable(RuntimeError):
-    """PDP 不可用（DB/内部异常）；调用方必须 fail-closed。"""
+    pass
 
 
 def mode() -> str:
@@ -27,7 +21,6 @@ def mode() -> str:
 def check(*, subject: str, capability: str, scope: str,
           actor: str | None = None, credential: dict | None = None,
           task_id: str | None = None) -> dict:
-    """单次判定；返回 {allow, reason, matched}。"""
     payload = {
         "subject": subject, "capability": capability, "scope": scope,
         "actor": actor, "credential": credential or {"kind": "jwt", "tier": "write"},
@@ -44,7 +37,6 @@ def check(*, subject: str, capability: str, scope: str,
             return facade.check(payload)
         if domain not in ("runtime", "insight"):
             raise AuthzUnavailable(f"AUTHZ_PROCESS_DOMAIN_UNKNOWN: {domain!r}")
-        # 2.2 / A11：runtime/insight 只能走 GSB，不在本进程访问 authz DB。
         global _GSB_CLIENT
         if _GSB_CLIENT is None:
             from src.kernel.gsb.client import GsbClient
@@ -52,7 +44,7 @@ def check(*, subject: str, capability: str, scope: str,
         return _GSB_CLIENT.post("/internal/authz/check", json_data=payload, idempotent=True)
     except AuthzUnavailable:
         raise
-    except Exception as exc:  # noqa: BLE001 —— 判定链路异常一律按不可用处理
+    except Exception as exc:
         raise AuthzUnavailable(str(exc)) from exc
 
 
@@ -67,13 +59,11 @@ def module_of(capability: str) -> str:
 
 
 def module_enforced(capability: str) -> bool:
-    """模块是否在 `GRAPE_AUTHZ_ENFORCE_MODULES` 里（含子模块前缀匹配）。"""
     mod = module_of(capability)
     return any(mod == m or mod.startswith(m + ".") for m in enforce_modules())
 
 
 def mode_for(capability: str) -> str:
-    """全局模式 + 模块级 enforce：off/enforce 直接生效；shadow 下命中模块列表才拦。"""
     base = mode()
     if base in ("off", "enforce"):
         return base
@@ -83,7 +73,6 @@ def mode_for(capability: str) -> str:
 def authorize(*, subject: str, capability: str, scope: str,
               actor: str | None = None, credential: dict | None = None,
               task_id: str | None = None) -> tuple[bool, dict]:
-    """按模式执行：off 放行不调用；shadow 记录但放行；enforce 按结论。"""
     m = mode_for(capability)
     if m == "off":
         return True, {"mode": "off", "reason": "AUTHZ_OFF"}

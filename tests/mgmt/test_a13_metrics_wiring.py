@@ -1,14 +1,3 @@
-"""A13 行为级看护：Provider 凭据校验 / Worker job 指标必须真的进 /metrics。
-
-为什么需要这个文件：``grape_provider_credential_check_total`` 曾在重构中删掉生产端
-（``apply_result`` 全部出口不再上报），而仓库只有「调用 record_provider_check 不抛」的
-单测——指标名注册着、collector 也装着，序列永远停在预置零样本，单测全绿。同类问题还有
-「mgmt 自建 collector 与 kernel 同名注册冲突」导致 ``_bump_*`` 静默 no-op。
-
-因此这里一律**构造真实业务调用**（apply_result / 入队 / claim / 回执 / 抓取刷新），
-再从 ``/metrics`` 文本里按 platform/result/reason 精确匹配序列并断言增量；
-队列/租约 gauge 一律与 DB 现算值比对，且经真实抓取钩子刷新，不 mock 快照函数。
-"""
 from __future__ import annotations
 
 import base64
@@ -22,7 +11,7 @@ import pytest
 os.environ.setdefault("GRAPE_DB_ENCRYPTION_KEY",
                       base64.urlsafe_b64encode(bytes(range(32))).decode())
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 pytest.importorskip("prometheus_client")
 
@@ -43,7 +32,6 @@ def _metrics_text() -> str:
 
 
 def _series(text: str, name: str, **labels) -> float:
-    """按 name + label 子集取序列值（标签顺序无关，缺序列按 0）。"""
     for line in text.splitlines():
         m = _SERIES.match(line)
         if not m or m.group("name") != name:
@@ -56,7 +44,6 @@ def _series(text: str, name: str, **labels) -> float:
 
 
 def _refresh_gauges() -> None:
-    """走真实抓取钩子（on_metrics_scrape → collect_sandbox_worker_job_metrics）。"""
     from src.domains.insight.observability import worker_jobs
 
     worker_jobs.collect_sandbox_worker_job_metrics()
@@ -111,7 +98,6 @@ def env():
         _cleanup(pid, cid)
 
 
-# ── 1. Provider 凭据校验：apply_result 全部出口都要上报 ───────────────────
 
 def test_apply_result_ok_emits_ok_series(env):
     from src.domains.mgmt import provider_validation as pv
@@ -181,7 +167,7 @@ def test_apply_result_config_changed_branch(env):
 def test_apply_result_stale_invalid_branch(env):
     from src.domains.mgmt import provider_validation as pv
 
-    pv.apply_result(env["pid"], ok=True, source="worker")  # → valid
+    pv.apply_result(env["pid"], ok=True, source="worker")
     before = _series(_metrics_text(), "grape_provider_credential_check_total",
                      platform="devbox", result="fail", reason="stale_result")
     out = pv.apply_result(env["pid"], ok=False, error="late timeout", source="worker")
@@ -201,7 +187,6 @@ def test_apply_result_empty_provider_id_branch():
                    platform="unknown", result="fail", reason="other") == before + 1
 
 
-# ── 2. Worker job 指标：注册唯一 + 真实业务链路递增（不 mock 快照）──────────
 
 _METRIC_NAMES = (
     "grape_sandbox_worker_jobs_total",
@@ -216,7 +201,6 @@ _METRIC_NAMES = (
 
 
 def test_no_duplicate_metric_registration():
-    """同名序列只能有一份 collector（重复注册会让调用点静默 no-op / /metrics 500）。"""
     from src.domains.insight import observability
 
     text = _metrics_text()
@@ -228,7 +212,6 @@ def test_no_duplicate_metric_registration():
 
 
 def test_scan_job_full_flow_feeds_metrics(env):
-    """真实 enqueue → claim → report，断言 /metrics 计数 >0 且 gauge 与 DB 一致。"""
     from src.domains.mgmt import public as mg
 
     pid, cid = env["pid"], env["cid"]
@@ -254,7 +237,6 @@ def test_scan_job_full_flow_feeds_metrics(env):
     assert _series(text, "grape_sandbox_worker_jobs_total",
                    job_type="scan", status="enqueued") > enq0
 
-    # queued gauge 必须等于 DB 现算值（抓取侧刷新，不是常数）
     _refresh_gauges()
     with db_lock:
         c = db.cursor()
@@ -284,14 +266,12 @@ def test_scan_job_full_flow_feeds_metrics(env):
     assert _series(text, "grape_sandbox_worker_job_duration_seconds_count",
                    job_type="scan", status="succeeded") > 0
 
-    # 队列排空后 gauge 必须归零（不能停在旧深度）
     _refresh_gauges()
     assert _series(_metrics_text(), "grape_sandbox_worker_jobs_queued",
                    job_type="scan") == 0
 
 
 def test_lease_expired_gauge_tracks_db(env):
-    """过期租约 gauge = DB 现算（抓取时刷新），不是常数 0。"""
     from src.domains.mgmt import public as mg
 
     pid, cid = env["pid"], env["cid"]
@@ -336,7 +316,6 @@ def test_retry_and_dead_letter_counters_increment(env):
 
 
 def test_failed_report_observes_duration_and_status(env):
-    """失败终态必须计入 jobs_total{status=...} 与 duration{status=...}。"""
     from src.domains.mgmt import public as mg
 
     pid, cid = env["pid"], env["cid"]

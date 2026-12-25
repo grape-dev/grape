@@ -1,14 +1,3 @@
-"""Issue #4827：引擎退出后 run 运行态如实反映引擎失联的回归用例。
-
-覆盖 Spec 验收：
-1. 引擎异常退出/被杀/重启后 ``engine_status`` 落盘为 failed（不再停留 running）；
-2. run 记录暴露 engine_status / engine_task_id / engine_pid / engine_started_at /
-   exit_at / exit_code / artifacts_landed，并派生 can_chain / needs_rerun；
-3. 产物已落盘时判「待接链」，产物未落盘时判「需重跑」，判不出时保持 unknown；
-4. 服务重启后失联 running 记录（含仅有 run.status=running 的历史记录）可幂等补写，
-   不误伤在跑的 run，且扫描与并发退出写入不互相覆盖；
-5. 旧记录缺字段时读取缺省 unknown，不报错。
-"""
 from __future__ import annotations
 
 import json
@@ -38,7 +27,6 @@ def _record(**over):
     return rec
 
 
-# ── 旧记录兼容 / 字段投影 ───────────────────────────────────────────────
 
 def test_legacy_record_defaults_to_unknown_without_fields():
     fields = res.build_engine_fields({"run_id": "568", "status": "running"})
@@ -57,7 +45,6 @@ def test_unknown_or_invalid_status_normalizes_to_unknown():
     assert res.normalize_engine_status(None) == res.ENGINE_UNKNOWN
 
 
-# ── 派生判定：产物落盘 vs 需重跑 vs 未知 ─────────────────────────────────
 
 def test_failed_engine_with_landed_artifacts_can_chain():
     rec = _record(engine_status="failed", artifacts_landed=True, exit_code=1)
@@ -76,7 +63,6 @@ def test_failed_engine_without_artifacts_needs_rerun():
 
 
 def test_unknown_artifacts_stay_unknown_not_rerun():
-    """产物是否落盘不可判定时不得默认成需重跑（SIGKILL/重启后无退出钩子）。"""
     verdict = res.derive_engine_verdict(
         _record(engine_status="failed"), process_alive=False)
     assert verdict[res.FIELD_CAN_CHAIN] is False
@@ -102,7 +88,6 @@ def test_running_engine_dead_without_artifacts_needs_rerun():
 
 
 def test_running_engine_dead_after_landing_can_chain():
-    """Issue 核心场景：01_clean 落盘后引擎被杀，产物有效应待接链而非重跑。"""
     rec = _record(engine_status="running", engine_pid=123,
                   artifacts_landed=True)
     verdict = res.derive_engine_verdict(rec, process_alive=False)
@@ -110,7 +95,6 @@ def test_running_engine_dead_after_landing_can_chain():
     assert verdict[res.FIELD_NEEDS_RERUN] is False
 
 
-# ── 产物落盘从 stage meta 派生（无退出钩子可写标记时） ──────────────────
 
 def _write_stage_meta(run_dir, stage, status):
     _write(os.path.join(run_dir, stage, "meta.json"), {"status": status})
@@ -145,7 +129,6 @@ def test_artifacts_derived_from_full_chain(tmp_path):
         rec, run_dir=root, stages=stages)[res.FIELD_CAN_CHAIN] is True
 
 
-# ── 写状态：开始 / 退出 / 失联 ──────────────────────────────────────────
 
 def test_apply_engine_exit_writes_terminal_fields_and_preserves_rest():
     rec = _record(engine_task_id="0f103179", artifacts_landed=True,
@@ -153,7 +136,7 @@ def test_apply_engine_exit_writes_terminal_fields_and_preserves_rest():
     out = res.apply_engine_exit(
         rec, status="failed", exit_code=137,
         exit_at="2026-11-26T06:46:06Z")
-    assert out["status"] == "running"  # 本模块只改引擎字段，不动 run 状态
+    assert out["status"] == "running"
     assert out[res.FIELD_ENGINE_STATUS] == "failed"
     assert out[res.FIELD_EXIT_CODE] == 137
     assert out[res.FIELD_EXIT_AT] == "2026-11-26T06:46:06Z"
@@ -215,7 +198,6 @@ def test_reconcile_record_marks_dead_without_fabricated_exit_time():
     assert out[res.FIELD_EXIT_AT] == ""
 
 
-# ── 文件级读写与 run detail ─────────────────────────────────────────────
 
 def test_record_file_mark_exit_atomic_and_view_exposes_verdict(tmp_path):
     path = str(tmp_path / "run.json")
@@ -235,7 +217,6 @@ def test_record_file_mark_exit_atomic_and_view_exposes_verdict(tmp_path):
     assert view["engine_status"] == "failed"
 
 
-# ── 重启后扫描失联 running ──────────────────────────────────────────────
 
 def _make_run(root, run_id, rec):
     run_dir = os.path.join(root, run_id)
@@ -300,7 +281,6 @@ def test_sweep_is_idempotent(tmp_path):
 
 
 def test_sweep_does_not_clobber_concurrent_exit(tmp_path):
-    """扫描在锁内读-判-写：并发观测到的退出（exited/code）不被旧快照覆盖。"""
     root = str(tmp_path)
     _make_run(root, "r1", _record(engine_status="running", engine_pid=11))
     store = res.RunEngineRecordFile(
@@ -325,7 +305,7 @@ def test_sweep_does_not_clobber_concurrent_exit(tmp_path):
 
     exit_thread = threading.Thread(target=do_exit)
     exit_thread.start()
-    time.sleep(0.2)  # 旧实现会让退出在扫描判定期间直接落盘，新实现阻塞于同一把锁
+    time.sleep(0.2)
     release.set()
     sweep.join(5)
     exit_thread.join(5)
@@ -347,6 +327,5 @@ def test_pid_alive_self_and_unused_pid():
 
 
 def test_pid_alive_rejects_reused_pid_by_start_time(monkeypatch):
-    """重启后 pid 被新进程复用时，进程启动晚于引擎启动时刻 → 判死而非存活。"""
     monkeypatch.setattr(res, "_process_start_epoch", lambda _pid: 2_000_000_000.0)
     assert res.pid_alive(os.getpid(), started_at="2020-01-01T00:00:00Z") is False

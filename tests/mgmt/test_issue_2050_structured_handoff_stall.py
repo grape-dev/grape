@@ -1,12 +1,3 @@
-"""Issue #2050：结构化 handoff + 平台内建停滞兜底 + 看板停滞态。
-
-覆盖：
-1. 结构化 handoff：source_event_seq 字段 / 返回值 ok|failed|rejected 归一；
-2. 停滞判据：末段 completed 且无新段、文本缺失时按场景阶段序唯一推导；
-3. 历史文本 A2A: 行兼容解析（降级路径，审计日志，含行尾说明）；
-4. 看板/详情停滞态与停滞时长字段（排除 admin/assignee 事件）；
-5. 契约 schema 校验与全链路回归证据。
-"""
 from __future__ import annotations
 
 import json
@@ -27,7 +18,6 @@ def _old(minutes: int) -> str:
     return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
 
 
-# ====== 1. 结构化 handoff ======
 
 def test_handoff_body_accepts_source_event_seq():
     body = A2AHandoffBody(agent="qa", payload={"repository": "o/r", "issue_number": "1"},
@@ -49,7 +39,6 @@ def test_handoff_result_skipped_is_rejected():
     assert _handoff_result_of("ok", 0, skipped=True) == "rejected"
 
 
-# ====== 2. 停滞判据（空文本不再静默） ======
 
 def _scan_db(candidates, texts):
     frag5 = [(r[0], r[1], r[2], r[3], r[4]) for r in candidates]
@@ -130,7 +119,6 @@ def test_structured_handoff_suppresses_stall_even_without_text():
 
 
 def test_awaiting_input_is_paused_and_not_broken_chain():
-    """QA 复审：awaiting_input 是「等用户」暂停态，不得被判停滞/断链并自动重派发。"""
     from src.api.pipeline_constants import PAUSED_ISSUE_STATUSES
     assert "awaiting_input" in PAUSED_ISSUE_STATUSES
     db = FakeDb([("SELECT status FROM issue", [("awaiting_input",)])])
@@ -217,7 +205,6 @@ def test_full_chain_vod_issue_coding_qa_progresses_without_stall():
     assert state["stalled"] is False and state["stall_state"] == ps.STALL_STATE_COMPLETED
 
 
-# ====== 3. 历史文本 A2A: 行兼容 ======
 
 @pytest.mark.parametrize("line,expected", [
     ("A2A: → qa", "qa"),
@@ -238,7 +225,6 @@ def test_legacy_text_line_ignored_when_structured_present():
 
 
 def test_empty_text_derives_pipeline_target_in_recheck():
-    """A 方案：场景序推导只作告警建议，绝不进入派发（负责人 11-12 拍板）。"""
     ctx = pc.CompensateContext(finding_id="f1", task_id="t1",
                                repo_key="gitcode:o/r", issue_id="#2050", status="claiming")
     rec = []
@@ -260,7 +246,6 @@ def test_empty_text_derives_pipeline_target_in_recheck():
 
 
 def test_text_target_still_dispatchable_in_recheck():
-    """护栏只拦 pipeline 推导：agent 已声明目标的文本交棒照旧可补发。"""
     ctx = pc.CompensateContext(finding_id="f2", task_id="t2",
                                repo_key="gitcode:o/r", issue_id="#2050", status="claiming")
     with patch.object(pc, "db", FakeDb([("FROM agent_tasks WHERE id=?", [(_old(60), "coding", "A2A: → qa")])])), \
@@ -277,7 +262,6 @@ def test_text_target_still_dispatchable_in_recheck():
 
 
 def test_pipeline_advisory_never_reaches_dispatcher():
-    """链级证据：推导候选在终检短路，DispatchHandler 一次也不会被调用。"""
     import asyncio
     ctx = pc.CompensateContext(finding_id="f3", task_id="t3",
                                repo_key="gitcode:o/r", issue_id="#2050", status="claiming")
@@ -304,7 +288,6 @@ def test_pipeline_advisory_never_reaches_dispatcher():
     assert verdict == "pipeline_target_advisory" and not calls
 
 
-# ====== 4. 看板/详情停滞态 ======
 
 def _ev(seq, status, minutes=30, agent="coding", event_type="a2a_event",
         completed_at=None, created_at=None):
@@ -360,7 +343,6 @@ def test_pipeline_enrich_carries_stall_fields():
     assert pipeline["stalled_minutes"] >= 29
 
 
-# ====== 5. 契约与告警通道 ======
 
 def test_contract_schemas_validate_request_and_response():
     jsonschema = pytest.importorskip("jsonschema")
@@ -399,7 +381,6 @@ def test_run_patrol_once_delivers_stall_finding():
     assert captured and captured[0]["task_id"] == "t1"
     assert out["broken"] == 1 and out["inserted"] == 1
 
-# ====== 6. 交棒证据口径：失败事件不算交棒（审查 C4） ======
 
 def _handoff_db(source_seq, event_rows):
     return FakeDb([
@@ -438,7 +419,6 @@ def test_cross_pipeline_payload_source_seq_is_evidence():
         "跨流水线 payload 落 source_seq 后必须被认作已交棒（否则合法交棒被判断链）"
 
 
-# ====== 7. 契约口径对齐（QA 第 5 轮 M1）与详情端点数据源（R4） ======
 
 def _load_schema(name):
     import os
@@ -450,7 +430,6 @@ def _load_schema(name):
 def test_contract_accepts_custom_agent_and_int_issue_number():
     jsonschema = pytest.importorskip("jsonschema")
     request_schema = _load_schema("a2a_handoff.schema.json")
-    # 自定义场景节点（nodes=单一事实源）与 int 形态单号都必须过契约校验
     jsonschema.validate({"agent": "my-custom-node",
                          "payload": {"repository": "o/r", "issue_number": 42}},
                         request_schema)
@@ -471,7 +450,6 @@ def test_contract_rejects_invalid_body():
 
 
 def test_issue_detail_events_carry_completed_at():
-    """详情端点（_group_events_by_issue）必须取到 completed_at，否则停滞态恒 unknown。"""
     from src.domains.runtime.routes import issues as issues_mod
     from src.kernel import session_manager as sm
     row = (7, "#2050", "a2a_event", "coding", "t", "acc", "sum", "completed",
@@ -482,6 +460,5 @@ def test_issue_detail_events_carry_completed_at():
         grouped = issues_mod._group_events_by_issue(["gitcode:o/r"], numbers=["2050"])
     ev = issues_mod._issue_group_events(grouped, ["gitcode:o/r"], "2050")[0]
     assert ev["completed_at"] == "2026-11-12 10:30:00"
-    # 值必须能被停滞判定解析（不解析 = 白取一列）
     state = ps.compute_stall_state([ev], "coding", "processing", confirm_minutes=10)
     assert state["stall_state"] in ("grace", "stalled"), state

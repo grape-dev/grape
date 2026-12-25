@@ -1,14 +1,3 @@
-"""Issue #5370：codearts 拒绝写 + 零改动 → 终态不得记为纯成功。
-
-缺陷链：安装器 wrapper 覆盖 KERNEL_DATA_DIR → per-task 写权限白名单从未生效 → 无 TTY
-下 Write/Edit 一律被拒，而 bash 走 --auto 不受该闸门约束 → 「bash 一切正常、落盘全拒、
-任务仍 completed、exit=0、git status 干净」。修复：拒绝写证据 ∧ 无 git 改动/commit
-同时成立时，终态改记 ``codearts_write_denied``（复用 #4440 delivery_verify 的
-fail-closed 结构），成功路径自动推进/回帖/后端成功态全部不触发。
-
-覆盖：证据判定（标记 / 引擎门禁 / 工作区探测三态）、worker 收尾 complete_task 降级、
-非 coding 与无证据时零行为改动、结构化产出不得把零产出洗回 completed。
-"""
 import json
 import os
 import subprocess
@@ -30,11 +19,9 @@ from src.api.db_setup import init_database
 init_database()
 
 REPO = "gitcode:i5370/dev-repo"
-# 非交付核实清单内的工作流：隔离 #4440 闸门，只验证 #5370 的零产出判定
 PLAIN_SKILL = "coding-cli-1"
 
 
-# ===== 输出证据判定 =====
 
 class TestWriteDeniedEvidence:
     def test_marker_detected_case_insensitive(self):
@@ -56,7 +43,6 @@ class TestWriteDeniedEvidence:
         assert not dv.has_write_denied_evidence("permission requested:")
 
     def test_iso_to_epoch_naive_string_parsed_as_utc(self):
-        """PR #2856 QA CS3：无时区裸串按 UTC 解析，不随宿主时区漂移。"""
         from src.domains.runtime.engine import delivery_verify as dv
         naive = "2026-12-03T05:00:00"
         got = dv._iso_to_epoch(naive)
@@ -64,16 +50,13 @@ class TestWriteDeniedEvidence:
         want = datetime(2026, 12, 3, 5, 0, 0,
                         tzinfo=timezone.utc).timestamp()
         assert got == want, f"naive 串必须按 UTC：got={got} want={want}"
-        # 显式时区串不受影响
         aware = dv._iso_to_epoch("2026-12-03T05:00:00+00:00")
         assert aware == want
         assert dv._iso_to_epoch("2026-12-03T05:00:00Z") == want
-        # 非法/空值仍走退化判据
         assert dv._iso_to_epoch("") == 0.0
         assert dv._iso_to_epoch("not-a-date") == 0.0
 
 
-# ===== 工作区交付证据（真 git 仓库）=====
 
 def _git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True,
@@ -88,7 +71,6 @@ def _init_repo(path):
     (path / "README.md").write_text("hello\n", encoding="utf-8")
     _git(path, "add", "README.md")
     _git(path, "commit", "-q", "-m", "init")
-    # 模拟真实任务 worktree：HEAD 已被远端引用覆盖（grape worktree 恒有 origin/base）
     _git(path, "update-ref", "refs/remotes/origin/main", "HEAD")
     return path
 
@@ -104,14 +86,12 @@ class TestWorkdirEvidence:
     def test_commit_inside_run_window_counts_as_evidence(self, tmp_path):
         from src.domains.runtime.engine.delivery_verify import workdir_has_delivery_evidence
         repo = _init_repo(tmp_path / "ws")
-        # 任务窗口起点早于本次 commit：窗口判据命中
         has, why = workdir_has_delivery_evidence(str(repo), since="2000-01-01T00:00:00+00:00")
         assert has is True and "commit" in why
 
     def test_clean_worktree_without_new_commit_has_no_evidence(self, tmp_path):
         from src.domains.runtime.engine.delivery_verify import workdir_has_delivery_evidence
         repo = _init_repo(tmp_path / "ws")
-        # 窗口起点取未来：本次执行未产生 commit，且 HEAD 已被 origin 覆盖 → 无证据
         has, why = workdir_has_delivery_evidence(str(repo), since="2999-01-01T00:00:00+00:00")
         assert has is False, why
 
@@ -124,7 +104,6 @@ class TestWorkdirEvidence:
         assert workdir_has_delivery_evidence(str(plain))[0] is False
 
     def test_probe_failure_is_third_state_not_clean(self, tmp_path, monkeypatch):
-        """PR #2879 QA CS3-08：探测失败 ≠ 工作区干净（第三态，原因可区分）。"""
         from src.domains.runtime.engine import delivery_verify as dv
         probe_dir = tmp_path / "any"
         probe_dir.mkdir()
@@ -136,7 +115,6 @@ class TestWorkdirEvidence:
         assert "TimeoutExpired" in why, "探测失败原因要带原始异常便于排障"
 
 
-# ===== 判定入口 =====
 
 class TestDetectCodeartsWriteDenied:
     def test_denied_when_marker_and_clean_worktree(self, tmp_path):
@@ -171,13 +149,11 @@ class TestDetectCodeartsWriteDenied:
         assert r["applies"] is False and r["denied"] is False
 
     def test_acp_engine_out_of_scope(self):
-        """ACP 模式不重定向 KERNEL_DATA_DIR（本单范围外）→ 不参与零产出判定。"""
         from src.domains.runtime.engine.delivery_verify import detect_codearts_write_denied
         r = detect_codearts_write_denied("permission requested: write", "/tmp", "codearts-acp")
         assert r["applies"] is False and r["denied"] is False
 
     def test_probe_failure_not_demoted_and_attributed(self, tmp_path, monkeypatch):
-        """PR #2879 QA CS3-08：探测失败不降级、不误归因为白名单缺陷。"""
         from src.domains.runtime.engine import delivery_verify as dv
         probe_dir = tmp_path / "ws"
         probe_dir.mkdir()
@@ -191,7 +167,6 @@ class TestDetectCodeartsWriteDenied:
         assert "白名单" in r["reason"], "原因须显式说明不降级理由（避免误归因）"
 
     def test_commit_inside_clock_tolerance_counts_as_delivery(self, tmp_path):
-        """Issue #5370 架构复审 B2：started_at 前 60s 容差内的 HEAD commit 算本次产出。"""
         from src.domains.runtime.engine.delivery_verify import (
             detect_codearts_write_denied, workdir_has_delivery_evidence,
             COMMIT_CLOCK_SKEW_TOLERANCE_SECONDS)
@@ -200,7 +175,6 @@ class TestDetectCodeartsWriteDenied:
         out = subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%ct"],
                              capture_output=True, text=True).stdout.strip()
         commit_ts = int(out)
-        # started_at 落在 commit 后 tolerance 秒内 → 容差把该 commit 判为窗口内产出
         since_dt = datetime.datetime.fromtimestamp(
             commit_ts + COMMIT_CLOCK_SKEW_TOLERANCE_SECONDS - 5, datetime.timezone.utc)
         since = since_dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
@@ -211,7 +185,6 @@ class TestDetectCodeartsWriteDenied:
         assert r["applies"] is True and r["denied"] is False and "已有交付" in r["reason"]
 
     def test_commit_outside_clock_tolerance_is_zero_output(self, tmp_path):
-        """容差外（窗口前 >60s）的 HEAD commit 不算产出 → 拒绝写 ∧ 零产出成立。"""
         from src.domains.runtime.engine.delivery_verify import (
             detect_codearts_write_denied, workdir_has_delivery_evidence,
             COMMIT_CLOCK_SKEW_TOLERANCE_SECONDS)
@@ -229,7 +202,6 @@ class TestDetectCodeartsWriteDenied:
         assert r["applies"] is True and r["denied"] is True
 
     def test_clock_tolerance_env_override(self, tmp_path, monkeypatch):
-        """env 覆盖容差：GRAPE_CODEARTS_COMMIT_CLOCK_TOLERANCE_SECONDS=0 时按纯窗口判。"""
         from src.domains.runtime.engine import delivery_verify as dv
         import datetime
         repo = _init_repo(tmp_path / "ws")
@@ -248,7 +220,6 @@ class TestDetectCodeartsWriteDenied:
         assert has, "容差 60 时窗口前 30s 的 commit 算产出"
 
     def test_probe_timeout_env_override_and_floor(self, monkeypatch):
-        """env 覆盖探测超时；非法值/低于 1s 回退默认（fail-safe）。"""
         from src.domains.runtime.engine import delivery_verify as dv
         monkeypatch.setenv("GRAPE_CODEARTS_GIT_PROBE_TIMEOUT_SECONDS", "5")
         assert dv.git_probe_timeout_seconds() == 5.0
@@ -260,14 +231,12 @@ class TestDetectCodeartsWriteDenied:
         assert dv.git_probe_timeout_seconds() == dv.CODEARTS_GIT_PROBE_TIMEOUT_SECONDS
 
     def test_empty_engine_not_applicable(self):
-        """PR #2856 QA Optional-3：引擎标签缺失时不得参与判定（避免误判其它引擎任务）。"""
         from src.domains.runtime.engine.delivery_verify import detect_codearts_write_denied
         for eng in ("", "  ", "unknown"):
             r = detect_codearts_write_denied("permission requested: write", "/tmp", eng)
             assert r["applies"] is False and r["denied"] is False, eng
 
 
-# ===== 远程 Worker 收尾路径：service.complete_task =====
 
 WSEQ = 95370
 WTASK = "t_i5370_worker"
@@ -275,7 +244,6 @@ WTASK = "t_i5370_worker"
 
 def _seed_worker_task(skill=PLAIN_SKILL, agent_type="coding",
                       event_type="issue_comment"):
-    # 本文件只验证 codearts 拒绝写判定；用非 A2A 事件类型隔离 #6390 的 A2A 交付核实。
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE id=?", (WTASK,))
@@ -309,7 +277,6 @@ def _event_row():
 
 @pytest.fixture()
 def _worker_hooks(monkeypatch):
-    """屏蔽 complete_task 的外呼/推进副作用，记录自动推进与后端成功态。"""
     import src.domains.runtime.engine.service as svc
     import src.api.event_archive as event_archive
     import src.domains.runtime.issues_center as api_issues_center
@@ -343,11 +310,6 @@ def _complete(skill=PLAIN_SKILL, agent_type="coding", exit_code=0, write_denied=
 
 class TestWrapperOverriddenDiagnosticFlag:
     def test_overridden_error_entry_is_marked_diagnostic(self):
-        """PR #2879 QA CS8-03：改为行为断言——直接断言单一真源 helper 的返回值。
-
-        #2790 约定诊断条目须带 diagnostic: True；本条目仅可见性标注，不与
-        CODEARTS_WRITE_DENIED 等真实失败归因混排在「任务失败归因」视图。
-        """
         from src.domains.runtime.engine.codearts import (
             codearts_data_dir_overridden_error_entry)
         entry = codearts_data_dir_overridden_error_entry(
@@ -359,8 +321,6 @@ class TestWrapperOverriddenDiagnosticFlag:
         assert "KERNEL_DATA_DIR" in entry["message"]
 
     def test_agent_consumes_shared_helper_no_dead_store(self):
-        """F6 配套：agent 侧消费单一真源 helper，且不再写无读取方的
-        task["_codearts_data_dir_overridden"] 死赋值。"""
         import inspect
         from src.domains.runtime.engine import agent
         src = inspect.getsource(agent)
@@ -371,10 +331,8 @@ class TestWrapperOverriddenDiagnosticFlag:
 
 
 class TestWorkerPrSubscriptionExemption:
-    """PR #2879 QA 第 2 轮新观察 1：worker 侧零产出门禁与 direct 同口径豁免 PR 订阅任务。"""
 
     def test_pseudo_id_detection(self):
-        """行为断言：worker 任务行的 PR 订阅伪 issue_id 必须被判出（豁免判据本体）。"""
         from src.domains.runtime.engine.delivery_verify import is_pr_subscription_issue_id
         assert is_pr_subscription_issue_id("#pr_2025")
         assert is_pr_subscription_issue_id("#pr_2025_scene-7d5bbf8e")
@@ -385,11 +343,6 @@ class TestWorkerPrSubscriptionExemption:
         assert not is_pr_subscription_issue_id(None)
 
     def test_worker_gate_consumes_the_marker(self):
-        """守卫：agent.py worker 侧门禁条件必须消费 is_pr_subscription_issue_id。
-
-        内联门禁条件无法脱离 6000 行执行链单测，按仓内「顺序/条件约束落
-        源级守卫」惯例锚定 `_write_denied = False` 后的判定段。
-        """
         import inspect
         from src.domains.runtime.engine import agent
         src = inspect.getsource(agent)
@@ -427,7 +380,6 @@ class TestWorkerCompleteTaskDemotion:
         assert _task_row()[0] == "completed", "非 coding 任务不要求 git 交付，零行为改动"
 
     def test_structured_output_cannot_revive_zero_output(self, _worker_hooks):
-        """-15 + 完整 actions/conclusion 的复活通道同样不得把零产出洗成成功。"""
         _complete(exit_code=-15, write_denied=True)
         row = _task_row()
         assert row[0] == "failed", "结构化自述不是交付证据"
@@ -437,7 +389,6 @@ class TestWorkerCompleteTaskDemotion:
 
     def test_zero_output_and_delivery_unverified_both_recorded(self, _worker_hooks,
                                                                monkeypatch):
-        """PR #2856 QA Optional-2：两个根因同时成立时都不得被抑制。"""
         import src.domains.runtime.engine.delivery_verify as dv
 
         def _unverified(*a, **k):

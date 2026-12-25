@@ -1,14 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #2118 复审：自动推进（plugin 异步）stage 语义与聚合重排持久化。
-
-覆盖：
-- plugin/queue_remote 事件驱动路径：run_a2a_dispatch 只「已发 handoff/已入队」时
-  stage 不提前写；下游确认失败则保持当前节点并留痕（真实 append_event + _fail_event）。
-- 同步确认路径：先写 stage，后续失败则回滚到原节点。
-- 组织聚合下一轮不再依赖进程内 threading.Timer：落成持久化 queued 事件（重启可恢复）。
-- 巡检 reconcile 到点补派延迟重排事件；派发失败按退避重排、耗尽后转 pending_review。
-- listener 真实异步失败（failed/blocked/异常）走同一重排闭环；仅 dispatched 才推进 stage。
-"""
 from __future__ import annotations
 
 import json
@@ -115,7 +104,6 @@ def _event_row(seq):
 
 
 def test_plugin_async_success_defers_stage_and_failure_keeps_stage(monkeypatch):
-    """plugin 异步路径：不提前写 stage；listener 失败后 stage 仍为当前节点且留痕。"""
     session_store.set_issue_stage(REPO, ISSUE_ID, "issue", "issue")
     _patch_transition(monkeypatch, TRANSITION_INTAKE)
     captured = {}
@@ -144,7 +132,6 @@ def test_plugin_async_success_defers_stage_and_failure_keeps_stage(monkeypatch):
 
 
 def test_sync_auto_advance_advances_then_failure_rolls_back(monkeypatch):
-    """同步确认路径：先推进 stage，后续失败回滚到原节点。"""
     session_store.set_issue_stage(REPO, ISSUE_ID, "issue", "issue")
     _patch_transition(monkeypatch, TRANSITION_INTAKE)
     captured = {}
@@ -167,7 +154,6 @@ def test_sync_auto_advance_advances_then_failure_rolls_back(monkeypatch):
 
 
 def test_aggregate_recheck_persists_queued_event(monkeypatch):
-    """聚合下一轮落成持久化 queued 事件（重启可恢复），而不是仅内存定时器。"""
     timers = []
     monkeypatch.setattr(
         "src.domains.runtime.engine.service._start_timer",
@@ -192,7 +178,6 @@ def test_aggregate_recheck_persists_queued_event(monkeypatch):
 
 
 def test_reconcile_dispatches_due_delayed_recheck(monkeypatch):
-    """巡检 reconcile 到点后补派延迟重排事件（定时器丢失/重启后的恢复路径）。"""
     monkeypatch.setattr(
         "src.domains.runtime.engine.service._start_timer",
         lambda delay, fn, args: object())
@@ -224,7 +209,6 @@ def test_reconcile_dispatches_due_delayed_recheck(monkeypatch):
 
 
 def test_recheck_dispatch_failure_degrades_to_pending_review(monkeypatch):
-    """无引擎/派发失败：按退避重排，耗尽后转 pending_review，不静默停在 qa。"""
     monkeypatch.setenv("GRAPE_ORG_AGGREGATE_MAX_ATTEMPTS", "2")
     monkeypatch.setattr(
         "src.domains.runtime.engine.service._start_timer",
@@ -259,7 +243,6 @@ def test_recheck_dispatch_failure_degrades_to_pending_review(monkeypatch):
 
 
 def _force_recheck_due(seq, repo_key=REPO):
-    """把持久化重排事件的 `_not_before` 置为已到点（模拟巡检时刻到达）。"""
     with db_lock:
         c = db.cursor()
         row = c.execute("SELECT payload FROM events WHERE seq=?", (int(seq),)).fetchone()
@@ -290,7 +273,6 @@ def _handoff_event(seq, payload, target="coding", node_id="org_dispatch"):
 
 
 def _patch_plugin_async_path(monkeypatch):
-    """真实走 plugin/queue_remote 异步分支所需的环境替换（独立 bus + 节点解析）。"""
     from src.api.event_bus import EventBus
     bus = EventBus()
     monkeypatch.setattr("src.api.event_bus.get_event_bus", lambda: bus)
@@ -307,8 +289,6 @@ def _patch_plugin_async_path(monkeypatch):
 
 
 def test_async_listener_failure_requeues_aggregate_recheck_until_pending_review(monkeypatch):
-    """Critical：plugin/queue_remote 提前返回 async ok 后，listener 的真实派发失败
-    必须走聚合重排（退避→耗尽转 pending_review），而不是直接 _fail_event 断链。"""
     monkeypatch.setenv("GRAPE_ORG_AGGREGATE_MAX_ATTEMPTS", "2")
     monkeypatch.setattr(
         "src.domains.runtime.engine.service._start_timer",
@@ -362,12 +342,6 @@ def test_async_listener_failure_requeues_aggregate_recheck_until_pending_review(
 
 
 def test_async_listener_exception_requeues_aggregate_recheck_until_pending_review(monkeypatch):
-    """Critical：listener 抛异常（而非返回 failed）走同一共享收口。
-
-    异常路径不得在收口之后再补写终态——否则刚置回的 queued 会被二次
-    _fail_event 覆盖为 failed（终态保护不拦 queued→failed），退避重排与
-    耗尽转 pending_review 全部失效。
-    """
     monkeypatch.setenv("GRAPE_ORG_AGGREGATE_MAX_ATTEMPTS", "2")
     monkeypatch.setattr(
         "src.domains.runtime.engine.service._start_timer",
@@ -422,7 +396,6 @@ def test_async_listener_exception_requeues_aggregate_recheck_until_pending_revie
 
 
 def test_listener_blocked_does_not_advance_auto_advance_stage(monkeypatch):
-    """Required：dispatch_node=blocked 未实际派发，绝不能推进 stage_guard。"""
     import asyncio
 
     session_store.set_issue_stage(REPO, ISSUE_ID, "issue", "issue")
@@ -455,7 +428,6 @@ def test_listener_blocked_does_not_advance_auto_advance_stage(monkeypatch):
 
 
 def test_listener_dispatched_advances_auto_advance_stage(monkeypatch):
-    """回归：确认 dispatched 后才推进 stage_guard（异步路径正向闭环）。"""
     import asyncio
 
     session_store.set_issue_stage(REPO, ISSUE_ID, "issue", "issue")
@@ -482,7 +454,6 @@ def test_listener_dispatched_advances_auto_advance_stage(monkeypatch):
 
 
 def test_patrol_ignores_failed_handoff_event():
-    """Issue #2118 复审：failed 的 a2a_event 不构成「已交棒证据」，断链仍会被巡检发现。"""
     append_event(repo_key=REPO, event_type="a2a_event", title="failed handoff",
                  issue_id=ISSUE_ID, agent_type="coding", payload={},
                  status="failed", idempotency_key="l1-ignore-failed-2118")
@@ -491,7 +462,6 @@ def test_patrol_ignores_failed_handoff_event():
 
 
 def test_aggregate_dispatch_ref_keeps_uuid_string():
-    """D105/A12 后 dispatch.id 是 UUID：兜底收口引用不能 int() 成 0。"""
     from src.domains.runtime.engine.service import _aggregate_dispatch_ref
 
     dispatch_id = "9f1c0d2e4b5a46c7a8d90e1f2a3b4c5d"

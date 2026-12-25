@@ -1,6 +1,3 @@
-"""P1-4 / P2-2 / P2-6 回归：Provider 凭据单一事实源 + 悬空映射 + 引擎回退平台门。
-
-并入 revoke_cleanup：吊销最后一个 Worker 后的引用清理、补偿可重入、失败审计不静默。"""
 import json
 import uuid
 from datetime import datetime, timezone
@@ -121,7 +118,6 @@ class _Body:
 
 
 def _patch_worker_calls(monkeypatch):
-    """把 Worker-pull 执行面换成本地成功回执（权限/解析器仍是真实路径）。"""
     import src.domains.mgmt.public as mgmt_public
     monkeypatch.setattr(
         "src.domains.mgmt.admin.global_workers_support._require_worker_executor",
@@ -141,41 +137,32 @@ def _patch_worker_calls(monkeypatch):
 
 
 def test_mapping_only_provider_owner_can_use_scan_check_health_and_create_template(monkeypatch):
-    """P1-4：旧列 0、provider_workers primary 有值时，owner 四个入口全放行。"""
     from src.domains.runtime import public as rt_public
     cid, cname = _mk_credential(owner="p14-owner", scope="user")
     pid = _mk_provider(runtime_credential_id=0)
     _bind(pid, cid, "primary")
     user = {"id": 7, "username": "p14-owner", "token_type": "user"}
     _patch_worker_calls(monkeypatch)
-    # 健康检查需要“在线 Worker”：该凭据刚写入即新鲜。
     monkeypatch.setattr(
         rt_public, "list_runtime_credentials",
         lambda *_a, **_k: [{"id": cid, "name": cname, "last_seen_at": _now(),
                             "status": "active", "scope": "user"}])
     try:
-        # 1) 建模板
         created = st.create_sandbox_template(
             _Body(provider_id=pid, name="p14-tpl", template_id="tmpl-p14"), user=user)
         assert created["status"] == "created"
-        # 2) 扫描
         scan = st.scan_sandbox_templates(pid, user=user)
         assert scan["executor"] == "worker"
-        # 3) 模板校验
         check = st.check_sandbox_template(created["id"], user=user)
         assert check["status"] == "ok"
-        # 4) Provider 健康检查
         health = st.health_sandbox_provider(pid, user=user)
         assert health["healthy"] is True, health
-        # owner 可见性同源
         assert st._provider_visible_to_user(pid, user) is True
         assert st._provider_config_owner_visible(pid, user) is True
-        # 三个入口（settings / admin / devbox）解析结果一致，且都来自中立模块。
         from src.domains.mgmt.provider_credential_ref import resolve_provider_credential_id
         from src.domains.mgmt.routes import devbox as devbox_routes
         assert resolve_provider_credential_id(pid) == cid
         assert st._sb_provider_credential_id(pid) == cid
-        # devbox status 的 provider 反查也按同一解析器确认归属（mapping-only）。
         devbox_pid, devbox_state = devbox_routes._provider_row_for_credential(cid)
         assert devbox_pid == pid
         assert devbox_state["validation_status"] == ""
@@ -184,7 +171,6 @@ def test_mapping_only_provider_owner_can_use_scan_check_health_and_create_templa
 
 
 def test_resolver_prefers_primary_mapping_over_legacy_column(monkeypatch):
-    """P1-4：primary 映射覆盖旧列——旧列指他人凭据时，映射 owner 仍可操作。"""
     from src.domains.runtime import public as rt_public
     owner_cid, owner_name = _mk_credential(owner="p14-owner", scope="global")
     other_cid, other_name = _mk_credential(owner="someone-else", scope="global")
@@ -212,11 +198,6 @@ def test_resolver_prefers_primary_mapping_over_legacy_column(monkeypatch):
 
 
 def test_cube_engine_fallback_is_not_applied(monkeypatch):
-    """P2-2：模板引擎补数只对 devbox 生效；Cube 的在线引擎数不得被伪装。
-
-    Worker 行 worker_state 由该 Worker 自己的心跳判定（评审第 4 组），与此处的
-    online_engines 计数是两个维度：心跳新鲜 → online，引擎计数仍为 0。
-    """
     import src.domains.contracts.runtime_credentials_contract as rcc
     import src.domains.contracts.sandbox_jobs_contract as sjc
     import src.domains.contracts.sandbox_provider_contract as spc
@@ -244,12 +225,8 @@ def test_cube_engine_fallback_is_not_applied(monkeypatch):
         from src.domains.mgmt.admin.global_workers_routes import admin_list_sandbox_inventory
         data = admin_list_sandbox_inventory(admin=ADMIN)
         workers = {int(w["credential_id"]): w for w in data["workers"]}
-        # Cube：无真实 agent_runtimes → online_engines 0（模板引擎补数只对 devbox 生效）。
         assert workers[cube_cid]["online_engines"] == 0, workers[cube_cid]
-        # Worker 行在线状态由该 Worker 自己的心跳判定（评审第 4 组）：credential
-        # last_seen 新鲜 → online；引擎计数仍为 0，模板引擎没有伪装成真实引擎。
         assert workers[cube_cid]["worker_state"] == "online", workers[cube_cid]
-        # DevBox：模板引擎仍在模板里，保留既有回退（回归防误伤）。
         assert workers[dbx_cid]["online_engines"] == 2, workers[dbx_cid]
     finally:
         _cleanup(provider_ids=(cube_pid, dbx_pid),
@@ -257,7 +234,6 @@ def test_cube_engine_fallback_is_not_applied(monkeypatch):
 
 
 def test_dangling_mapping_is_not_a_normal_worker_and_user_api_hides_numeric_id(monkeypatch):
-    """P2-6：悬空映射标记待修复/不可执行；用户面不返回数字凭据 id。"""
     dangling = 987654321
     pid = _mk_provider(platform="cubesandbox", runtime_credential_id=0)
     _bind(pid, dangling, "primary")
@@ -272,13 +248,11 @@ def test_dangling_mapping_is_not_a_normal_worker_and_user_api_hides_numeric_id(m
         assert worker["worker_state"] == "missing"
         assert worker["worker_available"] is False
         assert worker["orphan"] is True
-        # 不合成 credential-<数字> 的正常 Worker 名。
         assert worker["name"] == ""
         assert str(dangling) not in json.dumps(worker.get("name") or "")
         assert worker["online_engines"] == 0
         assert worker["active_sandboxes"] == 0, "悬空映射不得计入容量"
 
-        # 普通用户面：不返回数字 id，缺失事实用状态表达。
         out = st.list_sandbox_providers(
             page=1, page_size=200,
             user={"id": 7, "username": "plain-user", "token_type": "user"})
@@ -291,11 +265,6 @@ def test_dangling_mapping_is_not_a_normal_worker_and_user_api_hides_numeric_id(m
 
 
 def test_resolver_is_defined_once_in_neutral_module():
-    """P1-4：解析器只在 mgmt/provider_credential_ref.py 定义一次。
-
-    admin / settings / devbox 只能是调用方：不得保留第二份实现（SQL+回退逻辑
-    漂移即重新长出「双事实源」），中立模块也不得反向 import admin/routes。
-    """
     neutral = (ROOT / "src/domains/mgmt/provider_credential_ref.py").read_text(encoding="utf-8")
     assert "def resolve_provider_credential_id(" in neutral
     assert "def resolve_provider_credential_ids(" in neutral
@@ -310,17 +279,13 @@ def test_resolver_is_defined_once_in_neutral_module():
         assert "def resolve_provider_credential_id" not in text, rel
         assert "def resolve_provider_credential_ids" not in text, rel
         assert "provider_credential_ref" in text, f"{rel} 未调用中立解析器"
-    # 「待修复」桶由 Provider 级 credential_ref_state 驱动，不靠 worker.name 猜。
-    # 2026-12-23 UI 拆分：Provider 行渲染下沉 components/ProviderTable.vue。
     provider_table = (
         ROOT / "src/api/frontend/app/src/views/components/ProviderTable.vue").read_text(
         encoding="utf-8")
     assert "p.credential_ref_state === 'missing'" in provider_table
 
 
-# ── DevBox 旧列直读 → mapping 口径（5 处）────────────────────────────────
 def _devbox_provider_with_relay(cid: int, name="devbox-audit") -> str:
-    """mapping-only DevBox Provider（旧列 0）+ relay 档案。"""
     from src.kernel.session_manager import db, db_lock
 
     pid = _mk_provider(platform="devbox", runtime_credential_id=0, name=name)
@@ -335,25 +300,21 @@ def _devbox_provider_with_relay(cid: int, name="devbox-audit") -> str:
 
 
 def test_devbox_mapping_only_extra_config_revoke_purge_and_quota(monkeypatch):
-    """5 处旧列直读全部走 mapping：extra/回收/上限/换发清理都能命中旧列=0 的 Provider。"""
     from src.domains.mgmt.routes import devbox as dv
 
     cid, cname = _mk_credential(owner="p14-owner", scope="user", platform="devbox")
     pid = _devbox_provider_with_relay(cid)
     try:
-        # 1) extra_config 读取（原 WHERE runtime_credential_id=?）
         extra = dv._credential_provider_extra(cid)
         assert extra["relay_key_id"] == "relay-k1"
         assert extra["relay_key_name"] == "relay-name-1"
 
-        # 2) 每用户上限判据（原 IN runtime_credential_id）
         import src.domains.runtime.public as rt_public
         monkeypatch.setattr(rt_public, "active_sandbox_credential_ids",
                             lambda *_a, **_k: [cid])
         existing_cid, existing_key = dv._existing_auto_credential_info("p14-owner")
         assert existing_cid == cid and existing_key == "relay-name-1"
 
-        # 3) revoke 回收链（原 WHERE runtime_credential_id=?），成功即清档案+回收戳
         monkeypatch.setattr(dv, "_owner_aks_for_cleanup", lambda *_a, **_k: ("ak", "sk"))
         monkeypatch.setattr(dv, "_relay_delete_key", lambda *_a, **_k: True)
         monkeypatch.setattr(dv, "_relay_base", lambda: "https://relay.test")
@@ -363,7 +324,6 @@ def test_devbox_mapping_only_extra_config_revoke_purge_and_quota(monkeypatch):
         assert not (extra2.get("relay_key_id") or "").strip()
         assert extra2.get("relay_key_reclaimed_id") == "relay-k1"
 
-        # 4) _mark_relay_key_reclaimed 的 mapping 反查（单独调用也命中）
         from src.kernel.session_manager import db, db_lock
         with db_lock:
             c = db.cursor()
@@ -374,7 +334,6 @@ def test_devbox_mapping_only_extra_config_revoke_purge_and_quota(monkeypatch):
         assert dv._mark_relay_key_reclaimed(credential_id=cid, key_id="relay-k2") is True
         assert not (dv._credential_provider_extra(cid).get("relay_key_id") or "").strip()
 
-        # 5) 换发后清理旧台账（原 WHERE runtime_credential_id=? AND >0）
         _mk_template(pid)
         dv._purge_replaced_credential(cid)
         with db_lock:
@@ -386,7 +345,6 @@ def test_devbox_mapping_only_extra_config_revoke_purge_and_quota(monkeypatch):
 
 
 def test_scan_and_check_without_worker_return_200_queued_not_409(monkeypatch):
-    """契约不变：无在线 Worker 时 scan/check 仍 200 + status=queued + job id。"""
     import src.domains.mgmt.public as mgmt_public
     from src.domains.mgmt.admin import global_workers_support as gws
     from src.domains.mgmt.routes import settings as st
@@ -427,9 +385,6 @@ def test_scan_and_check_without_worker_return_200_queued_not_409(monkeypatch):
         _cleanup(provider_ids=(pid,), credential_ids=(cid,))
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_admin_global_worker_revoke_cleanup.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 def _cleanup_revoke(provider_id: str = "", names=()):
     from src.kernel.session_manager import db, db_lock
@@ -523,13 +478,11 @@ def test_revoke_last_worker_clears_dangling_ref_and_reclaims_relay(monkeypatch):
 
         res = admin_revoke_global_worker(cid, admin=ADMIN)
 
-        # 1) 最后一个 mapping 删除前按 owner 调用回收钩子
         assert calls and calls[0][0] == cid
         assert calls[0][1].startswith("admin:"), calls
         assert res["providers_detached"] == [pid]
         assert [x["provider_id"] for x in res["relay_key_cleanup"]] == [pid]
 
-        # 2) Provider 不删、不留悬空 id；relay 档案清空并回到 pending
         row = _provider_row(pid)
         assert row is not None
         assert int(row[0] or 0) == 0, "最后一个 Worker 吊销后 runtime_credential_id 必须清零"
@@ -547,7 +500,6 @@ def test_revoke_last_worker_clears_dangling_ref_and_reclaims_relay(monkeypatch):
             c.execute("SELECT COUNT(*) FROM runtime_credentials WHERE id=?", (cid,))
             assert int(c.fetchone()[0] or 0) == 0
 
-        # 3) 管理台仍可见（无悬空 id 时按 admin Provider 口径），且可删除
         data = admin_list_sandbox_inventory(admin=ADMIN)
         listed = [p for p in data["providers"] if p["provider_id"] == pid]
         assert listed, "吊销最后一个 Worker 后 Provider 不得从管理台列表消失"
@@ -622,13 +574,11 @@ def test_dangling_provider_stays_visible_and_user_api_hides_raw_id(monkeypatch):
                       (dangling, pid))
             db.commit()
 
-        # 管理台：悬空 Provider 进「待修复」桶，不因归属判不出来而消失
         data = admin_list_sandbox_inventory(admin=ADMIN)
         listed = [p for p in data["providers"] if p["provider_id"] == pid]
         assert listed, "悬空 Provider 必须留在管理台列表里供管理员清理"
         assert listed[0]["credential_ref_state"] == "missing"
 
-        # 用户面：不返回裸 runtime_credential_id，缺失事实用状态表达
         monkeypatch.setattr(settings, "_sb_cred_brief_map", dict)
         out = settings.list_sandbox_providers(
             q=name, page=1, page_size=50,
@@ -639,9 +589,6 @@ def test_dangling_provider_stays_visible_and_user_api_hides_raw_id(monkeypatch):
         assert rows[0]["credential_ref_state"] == "missing"
         assert str(dangling) not in json.dumps(out)
 
-        # 管理员清理路径可用。当前 _provider_visible_in_admin 对「凭据悬空」仍
-        # fail-closed（404），该判定由 vis 子任务修正；本用例只验证删除逻辑本身，
-        # 隔离可见性闸门，不对 404 语义做断言（见 red 报告第 5 条）。
         monkeypatch.setattr(
             "src.domains.mgmt.admin.global_workers_support._require_global_provider",
             lambda *_a, **_k: None)
@@ -678,7 +625,6 @@ def test_relay_reclaim_failure_is_audited_not_silent(monkeypatch):
         assert res["relay_key_cleanup"] == []
         assert any(str(detail.get("action") or "") == "revoke_relay_key_reclaim_failed"
                    for _event, detail in events), "回收失败必须写审计，不得静默"
-        # 本地吊销不被回收失败阻断，悬空引用同样清零
         assert int(_provider_row(pid)[0] or 0) == 0
         pid = ""
     finally:
@@ -686,7 +632,6 @@ def test_relay_reclaim_failure_is_audited_not_silent(monkeypatch):
 
 
 def _bindings(provider_id: str) -> tuple:
-    """(mapping 行数, Provider enabled, Provider runtime_credential_id)。"""
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -717,7 +662,6 @@ def _collect_audit(monkeypatch) -> list:
 
 
 def test_revoke_deletes_credential_before_detaching_mapping(monkeypatch):
-    """删除凭据这一刻，mapping/Provider 必须还完好（顺序反转）。"""
     from src.domains.contracts import runtime_credentials_contract as rc
     from src.domains.mgmt.admin.global_workers_routes import admin_revoke_global_worker
     _patch_crypto(monkeypatch)
@@ -732,7 +676,6 @@ def test_revoke_deletes_credential_before_detaching_mapping(monkeypatch):
         real_delete = rc.delete_runtime_credential
 
         def _spy(cred_id):
-            # 此刻若已删 mapping，说明顺序还是旧的（mapping 先删、凭据后删）。
             seen["at_delete"] = _bindings(pid)
             return real_delete(cred_id)
 
@@ -747,7 +690,6 @@ def test_revoke_deletes_credential_before_detaching_mapping(monkeypatch):
 
 
 def test_revoke_credential_delete_failure_500_and_bindings_untouched(monkeypatch):
-    """凭据删除失败 → 500，且 mapping/Provider/relay Key 一律不动 + 独立失败审计。"""
     from fastapi import HTTPException
 
     from src.domains.contracts import runtime_credentials_contract as rc
@@ -775,10 +717,8 @@ def test_revoke_credential_delete_failure_500_and_bindings_untouched(monkeypatch
             admin_revoke_global_worker(cid, admin=ADMIN)
         assert ei.value.status_code == 500
         assert ei.value.detail["error_code"] == "CREDENTIAL_DELETE_FAILED"
-        # 本地凭据还在、绑定没动、Provider 仍启用 —— 没有半吊销态
         assert _credential_exists(cid)
         assert _bindings(pid) == (1, 1, cid)
-        # 删除失败时不得先回收 relay Key（平台侧不可回滚）
         assert relay_calls == []
         assert any(d.get("action") == "revoke_credential_delete_failed"
                    and d.get("outcome") == "failed" for _e, d in events), \
@@ -790,7 +730,6 @@ def test_revoke_credential_delete_failure_500_and_bindings_untouched(monkeypatch
 
 
 def test_revoke_compensation_is_reentrant_when_credential_already_gone(monkeypatch):
-    """凭据已删、补偿未跑完（进程中断）→ 再次吊销走补偿，不 404、不留脏引用。"""
     from src.domains.mgmt.admin.global_workers_routes import admin_revoke_global_worker
     _patch_crypto(monkeypatch)
     name = "gw-test-p0-revoke-reentrant"
@@ -816,7 +755,6 @@ def test_revoke_compensation_is_reentrant_when_credential_already_gone(monkeypat
 
 
 def test_revoke_unknown_credential_still_404():
-    """没有任何残留 mapping 时保持原 404 语义（不泄露存在性）。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.admin.global_workers_routes import admin_revoke_global_worker
@@ -827,7 +765,6 @@ def test_revoke_unknown_credential_still_404():
 
 
 def test_revoke_delete_rowcount_zero_continues_compensation(monkeypatch):
-    """删除原语返回 0（并发已删）按「已删」继续补偿，不 500、不留 mapping。"""
     from src.domains.contracts import runtime_credentials_contract as rc
     from src.domains.mgmt.admin.global_workers_routes import admin_revoke_global_worker
     _patch_crypto(monkeypatch)
@@ -845,7 +782,6 @@ def test_revoke_delete_rowcount_zero_continues_compensation(monkeypatch):
         assert res["credential_deleted"] is False
         assert res["providers_detached"] == [pid]
         assert _bindings(pid) == (0, 0, 0)
-        # 成功吊销审计仍要留痕，并标注本次没有真的删行（幂等分支）
         assert any(e == "runtime_credential_revoked" and d.get("credential_deleted") is False
                    for e, d in events)
     finally:

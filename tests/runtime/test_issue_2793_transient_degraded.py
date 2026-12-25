@@ -1,13 +1,3 @@
-"""Issue #2793：尾部瞬时故障降级 completed 回归 + `git push` 写证据口径。
-
-基线 arch11-weekly-1102-zrr 的 transient_retry.py（源自 7abf1f6b0）已有降级分支，
-本用例固定其条件为「瞬时 ∧ 写证据 ∧ 有实质输出」，并确保以下零回归：
-① 纯崩溃（有写证据但无实质输出）维持 fail 路径；
-② 无写证据维持自动重试路径；
-③ auth_config 不重试不降级。
-同时覆盖 has_write_evidence 新增 `git push`（含 `grape git push` / repogit 包装；
-`--dry-run` 不算）口径。
-"""
 import json
 import os
 import sys
@@ -93,7 +83,6 @@ def _tu(cmd):
     return [{"tool": "bash", "input": {"command": cmd}}]
 
 
-# ── has_write_evidence：git push 口径 ──────────────────────────
 
 class TestGitPushEvidence:
     @pytest.mark.parametrize("cmd", [
@@ -124,7 +113,6 @@ class TestGitPushEvidence:
         "git push --dry-run origin a && echo done && git push -u origin HEAD",
     ])
     def test_dry_run_excluded_per_subcommand(self, cmd):
-        """--dry-run 只豁免所在子命令，不得吞掉同一条命令里的真实 push。"""
         assert tr.has_write_evidence(_tu(cmd), "") is True
 
     @pytest.mark.parametrize("cmd", [
@@ -144,7 +132,6 @@ class TestGitPushEvidence:
         assert tr.has_write_evidence([], text) is True
 
 
-# ── 降级路径与零回归 ───────────────────────────────────────────
 
 class TestTailTransientDegrade:
     def test_push_evidence_and_output_degrades_completed(self):

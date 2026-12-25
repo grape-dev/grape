@@ -1,14 +1,3 @@
-"""Issue #4961: beta-apply application reason becomes mandatory (frontend + server).
-
-Three-state contract:
-- empty reason / whitespace-only reason / missing field -> server 400 with
-  `{"code": 400, "error_code": "REASON_REQUIRED"}` and nothing forwarded upstream;
-- a real reason -> forwarded to the admin console, trimmed (the frontend payload
-  is trimmed as well);
-- the page blocks an empty reason *before* issuing the request and shows `err_reason`;
-- zh/en locale packs drop the "optional" wording on `ph_reason` and carry the same
-  `err_reason` key (the page maps the stable error code to that key).
-"""
 import json
 from pathlib import Path
 
@@ -28,7 +17,6 @@ _VALID_BODY = {
 
 
 def _client(monkeypatch, captured):
-    """Lightweight app with only the settings router; upstream and gates are stubbed."""
     import httpx
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -38,14 +26,11 @@ def _client(monkeypatch, captured):
     from src.domains.mgmt.auth import email_service as email_service_module
     from src.domains.mgmt.routes import settings as settings_route
 
-    # Issue #5297：提交前新增账号存在性闸；本文件只测理由必填，统一按 unknown 放行。
     monkeypatch.setattr(providers_module, "check_login_exists", lambda *a, **k: {
         "status": "unknown", "verified": False, "http_status": 0, "reason": ""})
     monkeypatch.setattr(kernel_config, "ADMIN_CONSOLE_URL", "http://admin.test", raising=False)
     monkeypatch.setattr(kernel_config, "ADMIN_BETA_APPLY_API_KEY", "test-key", raising=False)
-    # Rate-limit bucket is keyed by client IP; this file only covers input hygiene.
     monkeypatch.setattr(settings_route, "_submit_guard", lambda *a, **k: None)
-    # E-mail verification chain is covered by the dedicated #4481 suite.
     monkeypatch.setattr(email_service_module, "is_email_configured", lambda: False)
 
     class _Resp:
@@ -113,7 +98,6 @@ def test_frontend_blocks_empty_reason_before_post():
     assert gate in submit_src, "submitForm lacks the required-reason gate"
     assert submit_src.index(gate) < submit_src.index(post_call), "reason gate must run before the request"
     assert "reason: form.fReason.trim()," in submit_src, "payload must carry the trimmed reason"
-    # Draft restore path is not exempt: the gate runs at submit time only.
     assert "form.fReason.trim()" in submit_src
 
 
@@ -144,16 +128,12 @@ def test_locales_reason_required_and_errors_synced():
     assert "必填" in zh["ph_reason"], f"zh ph_reason must state the field is required: {zh['ph_reason']}"
     assert "required" in en["ph_reason"].lower(), f"en ph_reason must state required: {en['ph_reason']}"
     assert zh["err_reason"].strip() and en["err_reason"].strip()
-    # Other optional fields are out of scope for this issue and must stay untouched.
     assert zh["ph_phone_optional"] == "选填"
     assert en["ph_phone_optional"] == "Optional"
 
     assert set(zh) == set(en), f"zh/en key sets diverge: {sorted(set(zh) ^ set(en))}"
 
 
-# ===========================================================================
-# 第二入口：/static 外壳里的「申请内测」弹窗（登录页 / 账户页 / PAT 弹窗都走它）
-# ===========================================================================
 SHELL = SRC_ROOT / "src/api/frontend/shell"
 APP_JS = SHELL / "js" / "app.js"
 INDEX_HTML = SHELL / "index.html"
@@ -165,7 +145,6 @@ def _modal_submit_src() -> str:
 
 
 def test_modal_blocks_empty_reason_before_post():
-    """弹窗（LoginView/AccountView/PatDialog 的入口）同样必须前置拦截。"""
     submit_src = _modal_submit_src()
     gate = "if (!reason) { showToast(I18N.t('app.login.beta_form_reason_required')); return; }"
     assert gate in submit_src, "submitBetaApply lacks the required-reason gate"
@@ -181,7 +160,6 @@ def test_modal_reason_field_is_marked_required():
     assert "beta_form_optional" not in reason_block, \
         f"modal reason header still says optional: {reason_block[-160:]}"
     assert "I18N.t('app.login.beta_form_reason')" in reason_block
-    # 星号由模板渲染（词条只留文字）：语言包混入 HTML 会在文本渲染时漏出裸标签
     assert '*</span>' in reason_block, "reason label must render the required marker in the template"
     textarea_line = src.split('id="betaReason"', 1)[1][:200]
     assert "beta_form_reason_placeholder" in textarea_line, \
@@ -211,7 +189,6 @@ def test_modal_locale_packs_carry_required_wording():
 
 
 def test_shell_app_js_cache_version_bumped():
-    """/static/js/app.js 改动必须随批 bump index.html 的 ?v=（UC11 缓存纪律）。"""
     import re
 
     html = INDEX_HTML.read_text(encoding="utf-8")

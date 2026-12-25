@@ -1,14 +1,3 @@
-"""Issue #7346: chat agent 对话进行中停止生成（与 #442 撤回解耦）。
-
-覆盖：
-- 取消端点鉴权：他人任务 / 不存在任务 → 404
-- 运行中任务取消 → 200 {cancelled:true,terminated:true}，ChatTaskManager 终态 cancelled
-  且 cancelled SSE 事件可被订阅方收到；重复取消幂等 200
-- direct 模式：已输出部分保留（agent 行 generate_status=4），用户行置 4；
-  /task/{id}/status DB 兜底返回 cancelled（刷新后不再 running）
-- remote 模式：经 _CHAT_ENQUEUE_MAP 复用 #136 service.cancel_task
-- 已自然完成的任务不被改写成已停止
-"""
 import json
 import time
 import uuid
@@ -111,7 +100,7 @@ class TestCancelEndpoint:
         add_message(other, "user", "他人任务", task_id=tid, generate_status=1)
         r = _client.post(f"/api/chat/tasks/{tid}/cancel")
         assert r.status_code == 404
-        assert _task_rows(tid)[0][2] == 1  # 未误改他人终态
+        assert _task_rows(tid)[0][2] == 1
 
     def test_unknown_task_404(self, _client):
         assert _client.post("/api/chat/tasks/chat_nope/cancel").status_code == 404
@@ -130,8 +119,6 @@ class TestCancelEndpoint:
         assert ChatTaskManager.get_status(tid)["status"] == "cancelled"
         assert any(json.loads(e).get("type") == "cancelled" for e in task.events)
 
-        # C3 审计（MR !4448）：有效取消必须落 chat_task_cancelled 审计行（含
-        # 白名单登记——未登记类型会被 log_audit 静默丢弃=审计为零）。
         from src.domains.mgmt.auth import audit as _audit
         assert "chat_task_cancelled" in _audit.EVENT_TYPES
         with _audit.db_lock:
@@ -144,12 +131,10 @@ class TestCancelEndpoint:
         assert _detail.get("task_id") == tid and _detail.get("conv_id") == cid, _detail
         assert _detail.get("terminated") is True, _detail
 
-        # 重复点击幂等：200、不再重复终止
         r2 = _client.post(f"/api/chat/tasks/{tid}/cancel")
         assert r2.status_code == 200
         assert r2.json()["cancelled"] is True and r2.json()["terminated"] is False
 
-        # 用户行终态 4；无 agent 行时状态接口也返回 cancelled
         assert _task_rows(tid)[0][2] == 4
         st = _client.get(f"/api/chat/task/{tid}/status")
         assert st.status_code == 200
@@ -177,7 +162,6 @@ class TestCancelEndpoint:
         assert rows[0][2] == 1 and rows[1][2] == 2
 
     def test_failed_task_not_overwritten(self, _client):
-        # 失败轮（generate_status=3）也是终态：内存已清理时不得被判 cancelled 覆盖
         cid = _new_conv()
         tid = "chat_" + uuid.uuid4().hex[:8]
         add_message(cid, "user", "执行失败", task_id=tid, generate_status=1)
@@ -203,7 +187,6 @@ class TestCancelEndpoint:
 
 
 class TestCancelCause:
-    """撤回与停止共用 type=cancelled，须以 cause 区分，避免撤回轮被定格为「已停止」。"""
 
     def test_stop_emits_cause_stop(self, _client):
         from src.api.chat_task_manager import ChatTaskManager
@@ -232,7 +215,6 @@ class TestCancelCause:
 
 class TestCancelRemoteMode:
     def test_same_master_remote_stop_cancelled_event_carries_partial_text(self, _client):
-        """同主控 remote 停止：cancelled 事件须携带部分正文，不能提前 flush 空文本。"""
         from src.api.chat_task_manager import ChatTaskManager
         cid = _new_conv()
         partial = {"status": "running", "result_text": "远端部分正文"}
@@ -265,7 +247,6 @@ class TestCancelRemoteMode:
             assert (ChatTaskManager.get_status(tid) or {}).get("status") == "cancelled"
 
     def test_remote_stop_persists_partial_output(self, _client):
-        """remote 停止：先取远端部分结果再终止，落 agent 行（generate_status=4），刷新可回放正文。"""
         cid = _new_conv()
         partial = {"status": "running", "result_text": "远端已输出部分"}
         with patch("src.domains.runtime.routes.chat._get_chat_config",
@@ -287,7 +268,6 @@ class TestCancelRemoteMode:
                 return bool(agents and agents[0][2] == 4 and agents[0][3] == "远端已输出部分")
             assert _wait(_saved, timeout=8), f"remote partial not persisted: {_task_rows(tid)}"
 
-            # 模拟刷新（内存任务已清理）→ 走 DB 兜底，正文必须来自落库的部分内容
             from src.api.chat_task_manager import ChatTaskManager
             with ChatTaskManager._lock:
                 ChatTaskManager._tasks.pop(tid, None)
@@ -311,7 +291,6 @@ class TestCancelDirectMode:
         mid = r.json()["message_id"]
         assert _wait(lambda: (ChatTaskManager.get_status(tid) or {}).get("status") == "running", timeout=5)
 
-        # 先等到已有输出，才能验证「停止保留已输出部分」
         def _has_text():
             with ChatTaskManager._lock:
                 t = ChatTaskManager._tasks.get(tid)
@@ -329,9 +308,7 @@ class TestCancelDirectMode:
                 return bool(t and t.finished_at > 0)
         assert _wait(_finished, timeout=10)
 
-        # 用户消息仍在（停止不删除），终态 4
         assert get_message(mid)["deleted"] == 0
-        # 已输出部分保留，且以「已停止」终态落库
         def _partial_saved():
             rows = _task_rows(tid)
             users = [x for x in rows if x[1] == "user"]

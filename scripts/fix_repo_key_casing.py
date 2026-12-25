@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""按 VCS 实际 full_name 修正 managed_repos 中大小写不符的 repo_key（Issue #3397）。
-
-- 只修正**纯大小写差异**（casefold 相等）：组织/仓库名真变更多走仓库迁移流程。
-- 默认 dry-run：输出影响行数与目标写法，不写库；`--apply` 才执行迁移（幂等）。
-- 目标写法权威来源：VCS `GET /repos/{owner}/{repo}` 返回的 `full_name`。
-- 迁移复用 `src.kernel.repo_migrate.migrate_repo_key`（跨域关联键原子改写）。
-
-用法：
-    python scripts/fix_repo_key_casing.py                      # dry-run
-    python scripts/fix_repo_key_casing.py --provider gitcode   # 只处理 gitcode
-    python scripts/fix_repo_key_casing.py --apply              # 执行修正
-    python scripts/fix_repo_key_casing.py --json               # 结构化输出
-"""
 import argparse
 import json
 import os
@@ -20,12 +7,11 @@ import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from src.kernel.repo_key import parse_repo_key  # noqa: E402
-from src.kernel.config import log  # noqa: E402
+from src.kernel.repo_key import parse_repo_key
+from src.kernel.config import log
 
 
 def _fetch_actual_full_name(provider: str, owner: str, repo: str, token: str) -> str:
-    """VCS 仓库实际 full_name（大小写权威）。失败返回空串。"""
     from src.domains.mgmt.user import repo_manager
     try:
         if provider == "gitcode":
@@ -60,7 +46,6 @@ def _repo_token(provider: str, repo_key: str) -> str:
 
 
 def plan(provider_filter: str = "") -> list[dict]:
-    """返回待修正项：[{repo_key, provider, old_full_name, new_full_name, status}]。"""
     from src.domains.mgmt.user import db as user_db
     items = []
     for row in user_db.get_all_managed_repos():
@@ -97,7 +82,6 @@ def plan(provider_filter: str = "") -> list[dict]:
 
 
 def apply(items: list[dict]) -> list[dict]:
-    """执行修正；只处理 status=fixable。返回每项结果。"""
     from src.kernel.repo_migrate import migrate_repo_key
     results = []
     for item in items:

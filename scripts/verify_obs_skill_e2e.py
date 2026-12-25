@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""B1 技能库 OBS 化端到端验证（真实测试桶 obs-grape-dev-file，OBS_E2E）。
-
-链路：规范化打包 → 上传 OBS → 详情提取（缓存）→ 快照 zip base64 →
-worker 物化（解压+恢复权限）→ 文件/二进制/权限断言。
-只操作 grape/test/skills/e2e-* 前缀对象，验证后清理，不越权。
-"""
 import base64
 import io
 import os
@@ -18,15 +12,13 @@ os.environ["OBS_ENABLED"] = "true"
 os.environ["OBS_BUCKET"] = "obs-grape-dev-file"
 os.environ["OBS_ENDPOINT"] = "https://obs.cn-north-4.myhuaweicloud.com"
 os.environ["OBS_PREFIX"] = "grape/test"
-# OBS 运行桶凭据不在代码里（2026-10-21 起）：读环境变量或 /etc/grape/grape.env。
-# 见 scripts/obs_credentials.py 与守卫 scripts/check-secrets.py。
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
-from obs_credentials import apply_runtime_obs_env  # noqa: E402
-apply_runtime_obs_env()  # 注入 OBS_ACCESS_KEY / OBS_SECRET_KEY（缺失则明确报错）
+from obs_credentials import apply_runtime_obs_env
+apply_runtime_obs_env()
 sys.path.insert(0, "/home/yangaiwu/grape")
 
-from src.domains.runtime.storage import get_storage, reset_storage, skill_key, skill_md_content, get_skill_zip_bytes  # noqa: E402
-from src.domains.mgmt.routes.skills import _normalize_skill_zip  # noqa: E402
+from src.domains.runtime.storage import get_storage, reset_storage, skill_key, skill_md_content, get_skill_zip_bytes
+from src.domains.mgmt.routes.skills import _normalize_skill_zip
 
 SKILL = "e2e-ops"
 WORK = tempfile.mkdtemp(prefix="e2e_")
@@ -48,7 +40,6 @@ def build_skill_dir():
 
 
 def worker_materialize(skill_zip_b64, cwd):
-    """复刻 agent.py 物化逻辑（解码→写 zip→extractall→恢复权限）。"""
     import base64 as _b64
     import zipfile as _zf
     skill_dir = os.path.join(cwd, ".skills")
@@ -71,26 +62,20 @@ def worker_materialize(skill_zip_b64, cwd):
 def main():
     key = None
     try:
-        # 1) 规范化打包 + 上传（模拟上传链路 v1）
         src = build_skill_dir()
         zip_bytes = _normalize_skill_zip(src, SKILL)
         key = skill_key("custom", "9999", SKILL, 1)
         storage.save_bytes(key, zip_bytes)
         print("[1] 上传 OBS OK ->", key)
 
-        # 2) 详情提取（内存缓存 + 真实 OBS 回源）
-        # B1 后固定 key 两参数签名（version 参数已移除）；脚本自 b37aa7f44 起未随 API 更新，
-        # 三参调用 TypeError——本次对齐（scripts 维护性修复，非 #444 功能范围）
         content = skill_md_content(key, SKILL)
         assert content and "## 场景" in content, "详情提取失败"
         print("[2] 详情提取 OK (content 含 SKILL.md 章节)")
 
-        # 3) 快照 zip base64（服务端 enqueue 用）
         zip_b64 = base64.b64encode(get_skill_zip_bytes(key)).decode()
         assert zip_b64, "快照 zip base64 为空"
         print(f"[3] 快照 base64 OK ({len(zip_b64)} chars)")
 
-        # 4) worker 物化（真实 OBS zip → 解码 → 解压 → 权限恢复）
         cwd = os.path.join(WORK, "worker")
         os.makedirs(cwd)
         skill_dir = worker_materialize(zip_b64, cwd)
@@ -103,7 +88,6 @@ def main():
             assert f.read() == bytes([0x89, 0x50, 0x4E, 0x47]) + b"\x00\x01\x02\x03", "二进制无损失败"
         print("[4] worker 物化 OK（多文件夹 + 二进制无损）")
 
-        # 5) 临时 URL（下载临时地址；前缀唯一不双写）
         url = storage.temporary_url(key, expires=300)
         assert url.startswith("https://") and "e2e-ops" in url
         assert url.count("grape/test/") == 1, f"前缀双写: {url}"
@@ -112,7 +96,7 @@ def main():
         print("\n=== B1 端到端验证全部通过（真实 OBS 桶 obs-grape-dev-file）===")
     finally:
         if key:
-            storage.delete_prefix(key)  # 清理，不越权不残留
+            storage.delete_prefix(key)
         shutil.rmtree(WORK, ignore_errors=True)
 
 

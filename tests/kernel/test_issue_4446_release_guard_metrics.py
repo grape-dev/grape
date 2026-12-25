@@ -1,10 +1,3 @@
-"""Issue #4446：`grape_release_guard_blocked_total{branch}` 指标与 RELEASE_GUARD_ALERT 告警。
-
-锁定三件事：
-1. 拦截计数按 branch（target/anchor/title/related）分桶，未知因由归 other（标签基数有界）；
-2. install 幂等、未安装时 observe 是 no-op（kernel 不依赖 domains，注册在 insight）；
-3. 滑动窗口（默认 15min）超阈值打 ERROR 结构化日志，阈值可经环境变量配置。
-"""
 from types import SimpleNamespace
 
 import pytest
@@ -58,7 +51,6 @@ def test_install_is_idempotent_per_registry():
 
 
 def test_observe_before_install_is_noop():
-    # 未安装（worker 进程 / 未启动 insight observability）：计数不落，窗口仍可用
     assert _sample(CollectorRegistry(), "target") is None
     result = rgm.observe_blocked("target", operation="issues comment #1")
     assert result["branch"] == "target"
@@ -100,7 +92,6 @@ def test_alert_fires_when_window_exceeds_threshold(monkeypatch):
     monkeypatch.setenv(rgm.ALERT_THRESHOLD_ENV, "2")
     assert rgm.alert_threshold() == 2
 
-    # Issue #6690：告警窗口按 (branch, operation) 分桶——同桶三次越阈。
     assert rgm.observe_blocked("target", operation="issues comment #4447")["alert"] is False
     assert rgm.observe_blocked("target", operation="issues comment #4447")["alert"] is False
     fired = rgm.observe_blocked("target", operation="issues comment #4447")
@@ -126,7 +117,6 @@ def test_window_drops_entries_older_than_window(monkeypatch):
     rgm.observe_blocked("target")
     rgm.observe_blocked("target")
     assert rgm.window_count() == 2
-    # 15min + 1s 后窗口内应为空（旧计数出窗）
     clock[0] += rgm.DEFAULT_WINDOW_SECONDS + 1
     assert rgm.window_count() == 0
     rgm.observe_blocked("anchor")
@@ -150,7 +140,6 @@ def test_reset_window_clears_counts():
 
 
 def test_insight_observability_registers_collector():
-    """注册点必须在 insight observability（否则 /metrics 看不到该指标）。"""
     import inspect
 
     from src.domains.insight import observability
@@ -160,10 +149,8 @@ def test_insight_observability_registers_collector():
     assert "_install_release_guard_metrics(registry)" in src
 
 
-# ---------- Issue #6690：告警按 (branch, operation) 窗口级去重 ----------
 
 def test_single_error_per_window_despite_repeated_blocks(monkeypatch):
-    """连续 N>threshold 次拦截，同窗口 ERROR 恒为 1 条，计数作字段。"""
     spy = _LogSpy()
     monkeypatch.setattr("src.kernel.config.log", spy)
     monkeypatch.setenv(rgm.ALERT_THRESHOLD_ENV, "2")
@@ -171,20 +158,18 @@ def test_single_error_per_window_despite_repeated_blocks(monkeypatch):
     results = [rgm.observe_blocked("target", operation="issues comment #999999",
                                    operation_kind="issues_comment", target_ident="999999")
                for _ in range(13)]
-    assert all(r["alert"] is False for r in results[3:])  # 只有首次越阈那次为 True
+    assert all(r["alert"] is False for r in results[3:])
     errors = [msg for level, msg in spy.messages
               if level == "ERROR" and rgm._ALERT_LOG_TAG in msg]
     assert len(errors) == 1
     assert "window_count=3" in errors[0] and "issues_comment" in errors[0]
     assert "target_ident=999999" in errors[0]
-    # 同窗口后续拦截仅以 INFO 采样更新计数字段，不再重复 ERROR。
     infos = [msg for level, msg in spy.messages
              if level == "INFO" and rgm._ALERT_LOG_TAG in msg]
     assert infos and "window_count=13" in infos[-1]
 
 
 def test_operation_windows_are_isolated(monkeypatch):
-    """一处 operation 刷屏不再连带其他 operation 报警（进程级单窗口缺陷）。"""
     spy = _LogSpy()
     monkeypatch.setattr("src.kernel.config.log", spy)
     monkeypatch.setenv(rgm.ALERT_THRESHOLD_ENV, "2")
@@ -200,7 +185,6 @@ def test_operation_windows_are_isolated(monkeypatch):
 
 
 def test_window_roll_reenables_alert(monkeypatch):
-    """窗口滚动（事件全部出窗）后分桶去重状态清零，可再次告警。"""
     spy = _LogSpy()
     monkeypatch.setattr("src.kernel.config.log", spy)
     monkeypatch.setenv(rgm.ALERT_THRESHOLD_ENV, "1")

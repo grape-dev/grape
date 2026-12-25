@@ -1,9 +1,3 @@
-"""Shared PR subscription event/card helpers.
-
-Kept free of route/database imports so both the materialized summary layer
-(pr_subscription_summary) and the issue routes can depend on this module
-without a circular dependency.
-"""
 from __future__ import annotations
 
 import json
@@ -15,7 +9,6 @@ _PR_PSEUDO_RE = re.compile(r"^#?pr_([0-9]+)(?:_([A-Za-z0-9._-]+))?$")
 
 
 def _parse_pr_pseudo_issue_id(raw) -> dict | None:
-    """Parse a PR subscription pseudo issue id (#pr_<n>[_<scene>])."""
     t = str(raw or "").strip()
     _m = _PR_PSEUDO_RE.fullmatch(t)
     if not _m:
@@ -30,7 +23,6 @@ def _parse_pr_pseudo_issue_id(raw) -> dict | None:
 
 
 def _pr_json_dict(raw) -> dict:
-    """Parse JSON text into a dict; non-JSON/non-object returns an empty dict."""
     if isinstance(raw, dict):
         return raw
     if not raw:
@@ -43,7 +35,6 @@ def _pr_json_dict(raw) -> dict:
 
 
 def _pr_versions_from_text(*texts) -> str:
-    """Extract a head sha from free-form summary/result text as a fallback."""
     _pat = re.compile(
         r"\b(?:commit|head(?:\s*sha)?|sha|被审\s*head)\s*[:=]?\s*([0-9a-f]{7,64})\b",
         re.IGNORECASE)
@@ -57,7 +48,6 @@ def _pr_versions_from_text(*texts) -> str:
 
 
 def _pr_versions_from_event(payload, result, summary="") -> dict:
-    """Extract target/reviewed PR head versions from one event payload/result."""
     _p = _pr_json_dict(payload)
     _r = _pr_json_dict(result)
     _pr_obj = _p.get("pull_request") or _p.get("merge_request") or {}
@@ -78,7 +68,6 @@ def _pr_versions_from_event(payload, result, summary="") -> dict:
 
 
 def _pr_event_scene(ev: dict) -> str:
-    """Return the scene owning an event (pseudo issue id first, then scene_id)."""
     _parsed = _parse_pr_pseudo_issue_id((ev or {}).get("issue_id"))
     return (_parsed or {}).get("scene_id") or str((ev or {}).get("scene_id") or "")
 

@@ -1,9 +1,3 @@
-"""Issue #7688：运行域三处状态袋的显式契约门禁。
-
-event_pipeline 十阶段、executor 五段、a2a 业务端点均以 slotted 状态/依赖容器
-传递数据；未声明字段访问必须直接报错，拼错的构造关键字不得被静默丢弃，
-``locals()`` 快照与 ``**extra`` 兜底消失。
-"""
 from __future__ import annotations
 
 import inspect
@@ -95,7 +89,6 @@ def test_a2a_deps_rejects_missing_required_field():
 
 
 def _full_a2a_deps(ad, **overrides):
-    """构造完整依赖容器：所有字段先填 stub，再由 ``overrides`` 覆盖。"""
     stub = lambda *args, **kwargs: None
     values = {name: stub for name in ad.A2ADispatchDeps.__slots__}
     values.update(overrides)

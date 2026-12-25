@@ -1,15 +1,3 @@
-"""Issue #3632：平台卡契约的**集成**层测试（路由 + 鉴权 + 阻断语义）。
-
-与单元文件（test_issue_3632_platform_card_contract.py）的分工：
-- 单元：契约客户端/服务端、装配器、来源策略——不碰 HTTP、不碰 DB；
-- 本文件：把 runtime 路由真的挂到 FastAPI 上，用真实 `rta_` 凭据行过
-  `_require_credential`，验证 200/401 与响应形状；并锁住 agent 侧"平台未注册 →
-  任务显式阻断"这条最关键的行为改动。
-
-为什么要这层：单元测试全绿只能证明"零件对"，而 #3632 的现场结论是"链路断在
-进程之间"。评审也指出缺少"路由真挂在 worker server、rta_ 鉴权真能过、
-端到端真能返回 gitee"的证据——本文件补这一层。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -30,12 +18,10 @@ GITEE_ROW = {
     "clone_auth": "basic_password", "issue_write_form": "owner_param",
     "branch_create_form": "form", "brand_color": "#C71D23",
 }
-# 假凭据：仅用于匹配路由的 `rta_` 前缀并种到测试库，不对应任何真实账号/服务。
 TOKEN = "rta_issue3632_integration"
 
 
 class _FakeMgmtService:
-    """契约数据源桩：等价于 mgmt 域 Local 返回的行（已只含白名单列）。"""
 
     def __init__(self, rows):
         self.rows = rows
@@ -47,7 +33,6 @@ class _FakeMgmtService:
 
 
 def _seed_credential() -> None:
-    """在测试库种一条 active 的 worker 凭据（token 与 sha256 同路由实现口径）。"""
     from src.kernel.session_manager import db
 
     db.execute(
@@ -58,8 +43,6 @@ def _seed_credential() -> None:
         " owner_id INTEGER DEFAULT 0, repo_key TEXT DEFAULT '',"
         " token_hash TEXT UNIQUE, status TEXT DEFAULT 'active')")
     db.commit()
-    # 表可能由 init_database 建过（列集合随迁移变化）：按真实列裁剪后插入，
-    # 避免 NOT NULL 列（如 name）缺值导致 IntegrityError。
     cols = {row[1] for row in db.execute("PRAGMA table_info(runtime_credentials)").fetchall()}
     values = {
         "name": "issue3632-test",
@@ -88,12 +71,11 @@ def app_client(monkeypatch):
     fake = _FakeMgmtService([GITEE_ROW, {"provider": "gitcode", "host": "gitcode.com"}])
     monkeypatch.setattr("src.kernel.gsb.provider.get_service", lambda name: fake)
     client = TestClient(app)
-    client._fake_mgmt = fake  # 供断言 enabled_only 透传
+    client._fake_mgmt = fake
     yield client
 
 
 def test_route_is_mounted_under_runtime_prefix():
-    """/api/runtime/platform-cards 必须真挂在 runtime router 上（worker server 同源）。"""
     from src.domains.runtime.routes.runtime import router
 
     paths = {getattr(r, "path", "") for r in router.routes}
@@ -102,7 +84,6 @@ def test_route_is_mounted_under_runtime_prefix():
 
 
 def test_endpoint_requires_runtime_credential(app_client):
-    """无 token / 非 rta_ / 未登记 token → 401（不得裸奔）。"""
     assert app_client.get("/api/runtime/platform-cards").status_code == 401
     assert app_client.get("/api/runtime/platform-cards",
                           headers={"Authorization": "Bearer not-a-runtime-token"}
@@ -113,7 +94,6 @@ def test_endpoint_requires_runtime_credential(app_client):
 
 
 def test_endpoint_returns_platform_cards_end_to_end(app_client):
-    """带真实 rta_ 凭据 → 200，响应含 gitee，且经 mgmt 契约取数（enabled_only 透传）。"""
     resp = app_client.get("/api/runtime/platform-cards",
                           headers={"Authorization": f"Bearer {TOKEN}"})
     assert resp.status_code == 200, resp.text
@@ -124,7 +104,6 @@ def test_endpoint_returns_platform_cards_end_to_end(app_client):
 
 
 def test_endpoint_degrades_instead_of_500(monkeypatch):
-    """mgmt 契约不可用 → 200 + 空 cards + error 标记（worker 侧据此 WARNING 并回落）。"""
     from src.domains.runtime.routes.runtime import router
 
     class _Boom:
@@ -144,7 +123,6 @@ def test_endpoint_degrades_instead_of_500(monkeypatch):
 
 
 def test_worker_platform_card_block_is_a_task_failure(caplog):
-    """平台未注册 → 任务以 failed 结束并带稳定 code，不再"假完成"。"""
     from src.domains.runtime.engine.agent import platform_card_block_result
     from src.domains.runtime.vcs.platform_card import PlatformCardMissingError
 
@@ -159,7 +137,6 @@ def test_worker_platform_card_block_is_a_task_failure(caplog):
 
 
 def test_contract_server_uses_kernel_provider_seam():
-    """服务端取数入口必须是 get_service("mgmt") 契约，而不是直读表/直连 DSN。"""
     fake = _FakeMgmtService([GITEE_ROW])
     server = card_contract.PlatformCardContractServer(mgmt_service=fake)
     assert server.snapshot()["cards"]["gitee"]["host"] == "gitee.com"
@@ -184,16 +161,12 @@ class _FakeHttpResp:
 def _worker_env(monkeypatch, base="http://127.0.0.1:8080"):
     monkeypatch.setenv("RUNTIME_SERVER_URL", base)
     monkeypatch.setenv("RUNTIME_TOKEN", "rta_fake_test_token")
-    # 引擎进程的真实特征：没有 mgmt DSN → 表不可读。
-    # 打 platform.public（轻量 wrapper，调用期解析），不 import importer
-    # ——后者顶层依赖 sqlalchemy，会让本文件在缺该依赖的机器上无法收集。
     monkeypatch.setattr("src.domains.platform.public.is_table_backed", lambda: False)
     from src.domains.platform.public import is_table_backed as _probe
     assert _probe() is False, "判据桩必须生效（否则表源会真的去读本进程库）"
 
 
 def test_worker_without_dsn_gets_gitee_via_contract(monkeypatch, tmp_path):
-    """端到端行为（issue 验收 3）：无 mgmt DSN 的引擎进程靠契约拿到 gitee 卡。"""
     from src.domains.runtime.vcs import platform_card as pc
 
     _worker_env(monkeypatch)
@@ -209,10 +182,9 @@ def test_worker_without_dsn_gets_gitee_via_contract(monkeypatch, tmp_path):
 
 
 def test_worker_without_dsn_and_unreachable_contract_falls_back_loudly(monkeypatch, tmp_path, caplog):
-    """端到端行为（issue 验收 4）：契约不可达 → 回落文件/代码默认，且 WARNING 响亮。"""
     from src.domains.runtime.vcs import platform_card as pc
 
-    _worker_env(monkeypatch, base="http://127.0.0.1:9")  # 不可达
+    _worker_env(monkeypatch, base="http://127.0.0.1:9")
     monkeypatch.setattr(pc, "_CONFIGS_DIR", str(tmp_path / "absent"))
 
     def _boom(req, timeout=None):

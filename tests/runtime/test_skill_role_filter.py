@@ -1,11 +1,3 @@
-"""技能选择按职责过滤（2026-11-17）。
-
-覆盖：
-1. `scene_skill_search(agent_type=...)` 只返回同角色 + 未标注角色的通用技能；
-2. `GET /api/scenes/skills/{agent_type}` 路由把角色透传到 owner 域查询（此前 where/params 造而不用）；
-3. `resolve_skill_dispatch` 对存量错绑只告警（role_mismatch=True，仍返回技能），不阻断派发；
-4. agent_type 为空 / 技能未标注角色时不误判。
-"""
 import os
 import sys
 
@@ -14,8 +6,8 @@ import pytest
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock            # noqa: E402
-from src.api.db_setup import init_database                    # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.api.db_setup import init_database
 
 _REPO = "gitcode:org/rolefilter"
 _USER = "9901"
@@ -74,7 +66,6 @@ def test_search_without_role_returns_all_visible():
 
 
 def test_route_passes_agent_type_to_owner_query(monkeypatch):
-    """路由把 agent_type 透传下去（原实现造了 where/params 却从未使用）。"""
     from src.domains.mgmt.routes import scenes as scenes_routes
     captured = {}
 

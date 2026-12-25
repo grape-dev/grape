@@ -1,8 +1,3 @@
-"""Branch guard dependency prechecks and hook interpreter probing.
-
-Kept separate from ``branch_guard`` so dependency checks and interpreter selection
-can be maintained and tested without growing the hook module.
-"""
 from __future__ import annotations
 
 import importlib

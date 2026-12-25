@@ -1,12 +1,3 @@
-"""报告发布单槽台账（迁移 202612220002，Issue #7179）。
-
-报告发布侧兜底：同一幂等键的报告按 marker 归到单槽，并发发布只落地一条评论。
-表键 ``(repo_key, slot_key)``，槽位绑定上游评论 id；未绑定的 pending 行是
-「正在发布」占位，失败路径会释放，崩溃残留由 TTL 清理。
-
-表归 runtime 域，连接走 ``db_pair("runtime")``；``CREATE TABLE IF NOT EXISTS``
-幂等，失败抛出由迁移执行器不盖章重试。
-"""
 from __future__ import annotations
 
 TABLE = "grape_t_report_slot"

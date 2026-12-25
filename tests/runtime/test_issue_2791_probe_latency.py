@@ -1,18 +1,3 @@
-"""Issue #2791（P1-13）：worker 安装/启动完成后 60s 内完成首次探活。
-
-用户症状（母单 #2747 实测）：安装 worker 后约 **10 分钟**才首次探活 ok——
-worker 起来后 `_worker_probe_loop` 首轮先 sleep `_PROBE_INTERVAL`（600s），
-而 `_reregister` 拾起「起机后新装的引擎」时**不触发探测**，于是新引擎要等
-下一轮 600s 探活才第一次被判 ok（安装了却不可用）。
-
-Spec「首探触发（时延收口）」：
-- 安装/启动完成事件后**立即**发起首次探活（不等周期）；
-- 失败按**指数退避**重试（不打爆引擎），保证整条
-  「安装完成 → 首探 ok」链路落进 60s 窗口。
-
-测试 seam：worker 侧纯调度函数（可注入探测/睡眠），不依赖真实 CLI 与线程，
-也不依赖挂钟时间——断言在「第几次尝试、每次间隔、总窗口」这些行为上。
-"""
 import os
 import sys
 
@@ -22,7 +7,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
 class TestBackoffPlan:
-    """首探窗口的退避计划：立即首探 + 指数退避 + 封顶（不产生风暴）。"""
 
     def test_first_attempt_is_immediate(self):
         import src.domains.runtime.engine.agent as ag
@@ -35,18 +19,14 @@ class TestBackoffPlan:
         plan = ag._probe_first_window_plan(window=60.0, base=4.0, cap=20.0)
         gaps = [round(plan[i] - plan[i - 1], 6) for i in range(1, len(plan))]
         assert len(gaps) >= 2, f"60s 窗口内至少要有多次尝试，实际 {plan}"
-        # 指数退避：间隔不递减
         assert all(gaps[i] >= gaps[i - 1] for i in range(1, len(gaps))), f"间隔必须单调不减: {gaps}"
-        # 封顶：单次等待不超过 cap（防风暴式高频重试的反面：也防一次等到超窗）
         assert max(gaps) <= 20.0 + 1e-9, f"间隔必须封顶在 cap 内: {gaps}"
-        # 首个重试间隔 = base
         assert gaps[0] == pytest.approx(4.0)
 
     def test_plan_stays_inside_the_window(self):
         import src.domains.runtime.engine.agent as ag
         plan = ag._probe_first_window_plan(window=60.0, base=4.0, cap=20.0)
         assert max(plan) <= 60.0, f"计划不得把尝试排到窗口之外: {plan}"
-        # 60s 窗口要留出足够尝试点，才算「首探时延收敛」而不是只补一次
         assert len(plan) >= 3, f"60s 窗口内尝试点过少: {plan}"
 
     def test_backoff_seconds_grows_then_caps(self):
@@ -59,7 +39,6 @@ class TestBackoffPlan:
 
 
 class TestFirstProbeWindow:
-    """事件驱动首探：立即探测 → 失败退避重试 → 命中即停。"""
 
     def _run(self, ag, outcomes, window=60.0):
         calls = {"t": 0.0, "probes": 0, "times": []}
@@ -116,7 +95,6 @@ class TestFirstProbeWindow:
 
 
 class TestNewEngineDetection:
-    """起机后新装引擎：重注册拾起时必须当作「安装完成事件」立即触发首探。"""
 
     def test_new_engines_detected_by_name(self):
         import src.domains.runtime.engine.agent as ag
@@ -150,7 +128,6 @@ class TestNewEngineDetection:
         assert triggered == [], "没有新引擎时不应额外触发首探（避免重复探测）"
 
     def test_startup_registration_uses_first_probe_window(self, monkeypatch):
-        """worker 启动注册完成 → 先即时探测一轮（首个心跳带观测），未 ok 的进首探窗口。"""
         import src.domains.runtime.engine.agent as ag
         probed, windows = [], []
 
@@ -171,16 +148,8 @@ class TestNewEngineDetection:
             f"未 ok 的引擎必须进首探窗口，实际 {windows}")
 
 class TestFastInstallDiscovery:
-    """评审 P2：窗口起点必须贴近「安装完成」，而不是检测之后。
-
-    原实现只在重注册（`RUNTIME_REREGISTER_INTERVAL` 默认 300s）里发现新装引擎，
-    60s 首探窗口是**检测之后**的子区间 → install→ok 最坏约 360s，不满足
-    「安装完成 60s 内探活 ok」。修法：加一档更短的廉价发现（只查 PATH，
-    不跑 CLI/握手），命中「新装引擎」立即重注册并进入首探窗口。
-    """
 
     def test_fast_discover_interval_fits_inside_first_probe_window(self):
-        """发现间隔必须落在 60s 口径内，否则窗口起点又被推远。"""
         import src.domains.runtime.engine.agent as ag
         assert ag._FAST_DISCOVER_INTERVAL > 0
         assert ag._FAST_DISCOVER_INTERVAL <= ag._PROBE_FIRST_WINDOW, (
@@ -188,7 +157,6 @@ class TestFastInstallDiscovery:
         assert ag._FAST_DISCOVER_INTERVAL <= 60.0
 
     def test_install_completion_to_probe_ok_is_within_60s(self):
-        """「安装完成 → 首探 ok」上界 = 发现间隔 + 窗口首个尝试点（t=0 立即探）。"""
         import src.domains.runtime.engine.agent as ag
         plan = ag._probe_first_window_plan()
         bound = ag._FAST_DISCOVER_INTERVAL + plan[0]
@@ -196,7 +164,6 @@ class TestFastInstallDiscovery:
         assert bound <= 60.0, f"install→首探上界 {bound}s 超出 60s 口径"
 
     def test_cheap_scan_does_not_probe_cli(self, monkeypatch):
-        """廉价发现只读 PATH：不得走 --version/ACP 握手（否则 15s 量级不可行）。"""
         import src.domains.runtime.engine.agent as ag
         called = []
         monkeypatch.setattr(ag, "_discover_local_runtimes",
@@ -224,7 +191,6 @@ class TestFastInstallDiscovery:
 
 
 class TestReregisterCycle:
-    """两档重注册决策（周期兜底 / 安装完成事件）单点实现。"""
 
     async def _cycle(self, ag, monkeypatch, *, now, last_rereg, last_scan, installed,
                      scan=None, reregister_ret=None, force=False):
@@ -259,7 +225,6 @@ class TestReregisterCycle:
         assert state["last_reregister"] == 1000.0
 
     async def test_forced_cycle_runs_without_waiting_for_clocks(self, monkeypatch):
-        """心跳连续失败档（force）：不看时钟直接重注册 —— 与周期/安装档同一实现。"""
         import src.domains.runtime.engine.agent as ag
         eng = [{"name": "opencode", "installed": True}]
         state, calls = await self._cycle(
@@ -269,7 +234,6 @@ class TestReregisterCycle:
         assert calls["reregister"] == 1
 
     async def test_install_event_triggers_reregister_before_periodic_window(self, monkeypatch):
-        """新装引擎在周期（300s）之前就被拾起 —— P2 的修法本身。"""
         import src.domains.runtime.engine.agent as ag
         opencode = {"name": "opencode", "installed": True}
         codearts = {"name": "codearts", "installed": True}

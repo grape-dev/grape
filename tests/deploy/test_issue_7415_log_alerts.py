@@ -1,15 +1,3 @@
-"""Issue #7415：日志类故障告警（405 认领断链 / 1054 schema 漂移 / release guard fail-open）。
-
-三类故障只有日志、没有指标可挂，仓内原先没有任何规则能触发它们。这里钉住四件事：
-
-1. `deploy/loki-rules.yml` 的三条规则存在，分组/severity/for/阈值与 spec 一致；
-2. 4xx-protocol 口径只认 `405|422` 且 path 限 `/api/runtime/`、`/api/tasks/`
-   —— 普通客户端 4xx（400/401/403/404）不得计入；
-3. `expected-loki-alertnames.txt` 登记的名字在 Loki 规则里都有出处，且
-   `import-dashboards.sh --check` 真的去问 Loki ruler（缺名 / 不可达 fail-closed）
-   —— Loki 规则不在 Prometheus `/api/v1/rules` 与 Grafana provisioning 的并集里；
-4. `db_lock` 背景慢持有只有一处阈值真源，不因本单多出第二条规则。
-"""
 import http.server
 import json
 import os
@@ -78,7 +66,6 @@ def test_three_log_alerts_live_in_expected_group(name):
 
 
 def test_claim_rule_matches_only_protocol_4xx_on_claim_paths():
-    """普通客户端 4xx 不得计入：status 选择子只有 405/422，path 只覆盖两个入口前缀。"""
     expr = _loki_rule("GrapeRuntimeClaim4xxHigh")["expr"]
     assert 'job="nginx-access"' in expr, "口径应是 nginx access.log（app 指标结构性看不到 4xx）"
 
@@ -101,7 +88,6 @@ def test_claim_rule_threshold_and_hold():
 
 
 def test_schema_drift_rule_aggregates_per_host():
-    """30+ 实例重复记录同一漂移：`sum(...)` 会把实例数当倍数稀释阈值。"""
     rule = _loki_rule("GrapeDbSchemaDrift1054Logs")
     expr = rule["expr"]
     assert expr.strip().startswith("sum by (host)"), expr
@@ -112,7 +98,6 @@ def test_schema_drift_rule_aggregates_per_host():
 
 
 def test_release_guard_rule_matches_real_log_line_with_short_window():
-    """窗口 10m：修复后最多 10m 自动恢复，不因窗口残留反复 firing。"""
     rule = _loki_rule("GrapeReleaseGuardFailOpenLogs")
     expr = rule["expr"]
     assert '|= "release guard: task issue lookup fail-open"' in expr
@@ -133,7 +118,6 @@ def test_loki_manifest_lists_exactly_the_new_rules():
 
 
 def test_loki_manifest_names_all_have_origin():
-    """指向规则文件里不存在的名字 = 自检永远红（告警疲劳）。"""
     declared = {r.get("alert") for rules in _loki_groups().values() for r in rules}
     dangling = [n for n in _manifest_names(MANIFEST) if n not in declared]
     assert not dangling, f"清单名字在 loki-rules.yml 找不到出处：{dangling}"
@@ -148,7 +132,6 @@ def test_script_queries_loki_ruler_separately_from_prometheus_and_grafana():
 
 
 def test_db_lock_slow_hold_has_single_threshold_source():
-    """同现象同阈值两处 = 重复告警，阈值只准改一处。"""
     db_lock_rules = [
         r["alert"]
         for rules in _loki_groups().values()
@@ -162,7 +145,6 @@ def test_db_lock_slow_hold_has_single_threshold_source():
 
 
 def test_readme_documents_silence_expiry_for_claim_rule():
-    """405 上线即长期 firing：静音必须带到期条件，否则等于永久静音。"""
     readme = README.read_text(encoding="utf-8")
     assert "GrapeRuntimeClaim4xxHigh" in readme
     assert "silence" in readme and "到期条件" in readme
@@ -175,8 +157,6 @@ def _section(text, start, end):
 
 
 def test_readme_ruler_provisioning_matches_local_storage_layout(tmp_path):
-    """local storage 的 ruler 只扫 <directory>/<tenant>/，且 Loki 没有
-    /prometheus/api/v1/rules/reload 端点——按字面执行必须能加载。"""
     yaml = pytest.importorskip("yaml")
     deploy = _section(
         README.read_text(encoding="utf-8"),
@@ -269,7 +249,6 @@ def test_loki_rules_header_comment_names_real_storage_keys():
 
 
 def test_check_docs_cover_loki_ruler_env():
-    """--check 对 Loki ruler 硬依赖（不可达即非 0），文档示例必须带 LOKI_URL。"""
     text = GRAFANA_README.read_text(encoding="utf-8")
     assert "LOKI_URL" in text and "LOKI_ORG_ID" in text
     assert "expected-loki-alertnames.txt" in text
@@ -394,7 +373,6 @@ def test_check_fails_and_names_the_missing_loki_rule():
 
 
 def test_check_fails_closed_when_loki_ruler_unreachable():
-    """不可达 = 无法证明已加载，必须非 0（与 Prometheus 不可达同一口径）。"""
     names = _manifest_names(MANIFEST)
     grafana, gport = _serve(_handler(_prom_side_names(), _grafana_side_titles(), names))
     prom, pport = _serve(_handler(_prom_side_names(), _grafana_side_titles(), names))

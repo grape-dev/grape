@@ -1,16 +1,3 @@
-"""Issue #2092 护栏：worker 随包模块的第三方依赖必须被 requirements-worker.txt 声明。
-
-背景（上游 #11 / GitCode #2092）：`src/kernel/worker_package.py` 的 MANIFEST 包含
-`src/kernel/mysql_compat.py`，它模块级 `import pymysql`；而 requirements-worker.txt 只声明了
-aiohttp/bcrypt/click/httpx → 按文档装 worker，一 import 就 ModuleNotFoundError。
-
-钉两层：
-1. worker 启动/执行链上模块的**模块级**第三方 import 必须在依赖清单里；
-2. mysql_compat 的两处具体依赖：模块级 pymysql、懒加载 DBUtils（MySQL 连接池）。
-
-注：MANIFEST 里 `src/agent/`、`src/domains/` 等还有若干模块级第三方 import（PIL / rapidocr /
-prometheus-client / fastapi 等），不在 worker 启动链上，属独立依赖面，不在本 issue 范围。
-"""
 from __future__ import annotations
 
 import ast
@@ -21,7 +8,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 REQ = ROOT / "requirements-worker.txt"
 
-# worker 启动 → 执行链（MANIFEST 里 import 期会求值的那批）
 HOT_PATH = [
     "src/__init__.py",
     "src/kernel/config.py",
@@ -41,7 +27,6 @@ DIST_MAP = {
     "httpx": "httpx",
     "yaml": "PyYAML",
     "jwt": "PyJWT",
-    # opentelemetry 的 import 根名由 opentelemetry-sdk/api 提供，清单按发行包声明
     "opentelemetry": "opentelemetry-sdk",
 }
 

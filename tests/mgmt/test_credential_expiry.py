@@ -1,4 +1,3 @@
-"""凭据有效期值对象（CredentialExpiry）：状态判定的唯一处，三处消费方共用。"""
 from datetime import date
 
 from src.domains.mgmt.user.credential_expiry import (
@@ -47,7 +46,6 @@ def test_past_is_expired():
 
 
 def test_same_day_is_soon_not_expired():
-    """到期当天仍可用（GitLab 到期日在当天结束才失效），不能提前判死。"""
     e = CredentialExpiry.parse("2026-11-20", today=TODAY)
     assert e.state == STATE_SOON and e.days_left == 0
 

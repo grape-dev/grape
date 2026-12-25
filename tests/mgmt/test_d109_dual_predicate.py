@@ -1,4 +1,3 @@
-"""D109 判据收敛对拍（UC-D109-27）：能力视图与旧判据必须一致。"""
 from __future__ import annotations
 
 from src.domains.platform import capabilities
@@ -31,4 +30,4 @@ def test_platform_capabilities_fields_and_no_token_in_bot_summary():
                 "supports_bot_token", "supports_webhook_secret", "bot_username", "bot_accounts"):
         assert key in caps
     for item in caps["bot_accounts"]:
-        assert set(item) == {"username", "is_default", "status", "last_used_at"}  # 不含 token
+        assert set(item) == {"username", "is_default", "status", "last_used_at"}

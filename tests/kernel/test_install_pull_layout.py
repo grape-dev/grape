@@ -1,11 +1,3 @@
-"""[install-pull layout 12-07] 程序目录 /opt/grape-pw + 老目录迁移必须留在脚本里。
-
-裁定（2026-12-07）：程序目录对齐 /opt 层的缩写风格（/opt/grape-cw、/opt/grape-pw）；
-state 目录保持角色全称并加 workers/ 键层；unit 名不变；cloud worker 全不动。
-
-红证：删掉 0.5 迁移段（或去掉迁移里的 `rm -rf "$VENV"`），
-test_legacy_program_dir_is_migrated / test_venv_is_dropped_after_move 即红。
-"""
 import os
 import re
 
@@ -55,7 +47,6 @@ def test_legacy_program_dir_is_migrated():
 
 
 def test_venv_is_dropped_after_move():
-    """venv 里是绝对路径（pyvenv.cfg home= 与每个 bin/* shebang），搬完必须重建。"""
     src = _src()
     i = src.index('LEGACY_INSTALL_DIR="/opt/grape-pull/$CRED_KEY"')
     j = src.index("# ===== 1. download", i)
@@ -75,7 +66,6 @@ def test_legacy_state_dir_is_migrated():
 @pytest.mark.parametrize("path", ["/opt/grape-pull/$CRED_KEY",
                                   "/var/lib/grape/pull-worker/$CRED_KEY"])
 def test_stale_unkeyed_roots_are_cleaned(path):
-    """根层残留（老 whoami.json / 空的老目录）不留在地上。"""
     src = _src()
     if path.startswith("/var/lib"):
         assert "rm -f /var/lib/grape/pull-worker/whoami.json" in src, (

@@ -1,13 +1,3 @@
-"""Issue #6139：通知统一入口 + 失败终态 error 通知回归。
-
-覆盖三件事：
-1. 会话模板写入唯一实现 ``notify._write_conv_note``，三族（task / awaiting /
-   pending_review）文案与旧版逐字对齐；
-2. 三份通知协程收敛到同一实现（``_run_notify_event``）：一次调用只扇出一次，
-   计数值口径一致；
-3. ``fail_task`` 终态失败只通知一次：归属人优先、无归属人兜底仓库群，
-   ``FAILURE_ALERTED{epoch}`` 标记幂等（重派后才允许再发）。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -24,10 +14,8 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-# ------------------------------------------------------------------ 会话模板
 
 def test_write_conv_note_templates(monkeypatch):
-    """三族模板与旧协程逐字对齐（标题/仓库/正文位置一致）。"""
     import src.kernel.session_manager as sm
 
     captured: dict = {}
@@ -63,7 +51,6 @@ def test_write_conv_note_templates(monkeypatch):
     assert im_notify._write_conv_note("conv-4", "unknown", body="x") is False
 
 
-# ------------------------------------------------------------------ 三族统一入口
 
 def _fake_notify_user(monkeypatch, result):
     calls: list[tuple] = []
@@ -117,7 +104,6 @@ def test_three_families_share_single_entry(family, monkeypatch):
     assert ic.get_im_notify_counters().get("sent_ok") == 1
 
 
-# ------------------------------------------------------------------ 失败终态通知
 
 def _wipe():
     with db_lock:
@@ -152,7 +138,6 @@ def _task_row(task_id="t_6139a", event_seq=700):
 
 def _patch_side_channels(monkeypatch, owner_uid, *, owner_queued=True,
                          group_queued=1):
-    """隔离归属解析 / 链接 / 节点名，只保留通知调用本身可断言。"""
     import src.domains.runtime.handoff_guard as hg
     import src.domains.runtime.pipeline.event_pipeline as ep
 
@@ -192,7 +177,6 @@ def test_terminal_failure_notifies_owner_once(monkeypatch):
     assert not grouped
     assert service._has_failure_alert_marker("t_6139a", "FAILURE_ALERTED700")
 
-    # 同纪元二次调用：标记幂等，不再发第二次
     out2 = service._notify_terminal_failure(
         "t_6139a", _task_row(), "engine crashed again", -1, "ENGINE_CRASH", "failed")
     assert out2["notified"] is False and out2["reason"] == "already_alerted"
@@ -221,7 +205,6 @@ def test_terminal_failure_skips_non_failed_status(monkeypatch):
 
 
 def test_terminal_failure_repo_group_not_queued_keeps_retry(monkeypatch):
-    """QA Required：兜底 queued=0 落标记会静默丢告警——未入队必须保留可重试。"""
     _insert_task("t_6139c", event_seq=703)
     sent, grouped = _patch_side_channels(monkeypatch, 0, group_queued=0)
 
@@ -232,7 +215,6 @@ def test_terminal_failure_repo_group_not_queued_keeps_retry(monkeypatch):
     assert len(grouped) == 1
     assert not service._has_failure_alert_marker("t_6139c", "FAILURE_ALERTED703")
 
-    # 入队恢复后重试：标记未被永久占用，仍可补发一次
     sent2, grouped2 = _patch_side_channels(monkeypatch, 0, group_queued=1)
     out2 = service._notify_terminal_failure(
         "t_6139c", _task_row("t_6139c", 703), "engine crashed", -1, "", "failed")
@@ -242,7 +224,6 @@ def test_terminal_failure_repo_group_not_queued_keeps_retry(monkeypatch):
 
 
 def test_terminal_failure_owner_not_queued_keeps_retry(monkeypatch):
-    """归属人路径未真正派发（schedule 返回 False）同样不落标记、可重试。"""
     _insert_task("t_6139d", event_seq=704)
     sent, grouped = _patch_side_channels(monkeypatch, "uuid-uid", owner_queued=False)
 
@@ -262,15 +243,12 @@ def test_terminal_failure_owner_not_queued_keeps_retry(monkeypatch):
 
 
 def test_failure_alert_marker_atomic_claim():
-    """QA Required：标记必须发送前原子抢占，第二抢占者不得重复发送。"""
     _insert_task("t_6139e", event_seq=705)
     marker = "FAILURE_ALERTED705"
 
     assert service._claim_failure_alert_marker("t_6139e", marker) is True
     assert service._has_failure_alert_marker("t_6139e", marker)
-    # 模拟并发第二进程：发送前抢占即被拒（不等发送完成后才发现）
     assert service._claim_failure_alert_marker("t_6139e", marker) is False
-    # 回滚后允许补发
     service._release_failure_alert_marker("t_6139e", marker)
     assert not service._has_failure_alert_marker("t_6139e", marker)
     assert service._claim_failure_alert_marker("t_6139e", marker) is True

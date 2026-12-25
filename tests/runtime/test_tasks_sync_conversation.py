@@ -1,8 +1,3 @@
-"""Agent 澄清消息同步到任务会话测试（Issue #46 重构后）：
-
-- _post_result_to_issue 职责收敛为「发 GitCode 评论」，不再写 task conversation
-  （result_text 单写，统一由 _execute_agent 收尾承担，见 issue-46-onboarding-task-notification-fix-design.md §4.4）。
-"""
 import os
 from unittest.mock import patch
 
@@ -44,7 +39,6 @@ def setup_module():
 
 
 def test_post_result_does_not_write_conversation():
-    """Issue #46：_post_result_to_issue 只发 GitCode 评论，不再写 task conversation（单写）。"""
     from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
     def _fake_urlopen(req, timeout=15):
         class _R:
@@ -61,7 +55,6 @@ def test_post_result_does_not_write_conversation():
 
 
 def test_post_result_syncs_to_conversation_via_exec_tail():
-    """result_text 写入任务会话由 _execute_agent 收尾承担（单写路径仍可用）。"""
     from src.kernel.session_manager import add_message
     add_message(_conv_id, "agent", "[VOD Agent] 需要确认：目标云服务是 ECS 还是 CCE？")
     messages = get_messages(_conv_id, limit=50)
@@ -69,7 +62,6 @@ def test_post_result_syncs_to_conversation_via_exec_tail():
 
 
 def test_post_result_no_conversation_no_error():
-    """无关联 conversation 时不报错（优雅跳过）。"""
     from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
     def _fake_urlopen(req, timeout=15):
         class _R:

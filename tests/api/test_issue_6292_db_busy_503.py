@@ -1,10 +1,3 @@
-"""Issue #6292：DB 繁忙（SQLite locked / MySQL 1205/1213）→ 503 + Retry-After。
-
-事故时段 `/api/settings/sandbox-templates`、`/api/settings/llm-credentials(/repo)`、
-`/api/plugins/install` 等端点在 DB 写锁竞争中抛出 ``OperationalError``，落进全局
-兜底成为不透明 500（141 条）。DB 繁忙是**瞬时、可重试**故障，应以 503 +
-``Retry-After`` 外泄，并带 ``reason=db_busy`` 便于 Loki 检索；真正的代码 bug 仍是 500。
-"""
 import sqlite3
 
 import pytest

@@ -1,23 +1,3 @@
-"""Issue #5124 桶1：主控端点能力前置校验（缺失能力 4xx 且未发出平台请求）。
-
-基线口径（行为冻结，与基线一致）：
-- 模板扫描端点 ``POST /settings/sandbox-providers/{id}/scan-templates`` 在入队之前先过
-  执行器闸（``_require_worker_executor`` → ``probe_executor_gate``）：无在线 Worker →
-  409 ``NO_SCAN_EXECUTOR``；绑定 Worker 不支持该平台 → 409 ``NO_MATCHING_CAPABILITY``；
-  两条都在建 job 行之前拒绝，传输层零调用。
-- 能力具备时放行到 Worker pull 作业（``run_sandbox_worker_job``）；平台列表调用只发生在
-  Worker 侧（文档 §10.23），控制面不 import adapter、不调 list_templates。
-
-同步点（worker-pull 化）：端点内不再有 ``if not hasattr(adapter, "list_templates")``，
-能力判定改由 executor precheck（MANIFEST capabilities ↔ Worker claims）承担。本文件的
-源码顺序守卫随之断言「执行器闸先于作业入队」且控制面零执行直连，与
-``tests/mgmt/test_worker_pull_only.py`` 的静态闸同口径。
-``scripts/sandbox_manifest_drift.py`` 的 ``_SCATTER_WHITELIST`` 只把该处能力判定记为
-存量上界（次数减少=收敛不算漂移），收敛后无需改白名单。
-
-不引入真实环境/网络/SDK：adapter 用内存 fake（传输层只记录调用次数），executor 快照
-用内存映射替身，作业入队用记录器替身——产品代码路径本身不改。
-"""
 from __future__ import annotations
 
 import os
@@ -29,7 +9,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import src.domains.mgmt.routes.settings as settings_routes  # noqa: E402
+import src.domains.mgmt.routes.settings as settings_routes
 
 
 class _Transport:
@@ -42,7 +22,6 @@ class _Transport:
 
 
 class _Adapter:
-    """内存 fake adapter：平台列表调用只记账，不外发。"""
 
     platform = "fakecap"
     MANIFEST = {
@@ -76,12 +55,6 @@ class _DB:
 
 
 class _RepeatableLock:
-    """可重复进入的锁替身（真实 ``RLock`` 语义）。
-
-    新 scan 路径对 ``db_lock`` 不止一次 ``with``；单个 ``@contextmanager``
-    生成器实例第二次 ``__enter__`` 会抛 AttributeError（_GeneratorContextManager
-    已被消费）。替身必须保持可重入语义——修的是替身，不是产品逻辑。
-    """
 
     def __enter__(self):
         return self
@@ -91,7 +64,6 @@ class _RepeatableLock:
 
 
 _SNAPSHOTS = {
-    # 有绑定 Worker（count=1）但没有任何一台支持该平台 → 能力不匹配。
     "capability_mismatch": {
         "executor_count": 1,
         "executor_state": "capability_mismatch",
@@ -103,7 +75,6 @@ _SNAPSHOTS = {
         "connection_checked_at": "",
         "connection_source": "worker",
     },
-    # 有在线匹配 Worker → 放行入队。
     "available": {
         "executor_count": 1,
         "executor_state": "available",
@@ -129,7 +100,6 @@ def _patch_common(monkeypatch, adapter, executor_state):
         settings_routes, "_provider_config_from_db",
         lambda *_a, **_k: {"api_url": "http://fake.invalid", "endpoint": "http://fake.invalid"})
 
-    # 执行器快照替身：只替换读库派生结果，probe_executor_gate 的判定逻辑真实执行。
     snap = dict(_SNAPSHOTS[executor_state])
     monkeypatch.setattr(
         executor_precheck, "provider_executor_snapshots",
@@ -140,7 +110,6 @@ def _patch_common(monkeypatch, adapter, executor_state):
 
 
 def test_missing_capability_endpoint_4xx_and_zero_platform_calls(monkeypatch):
-    """缺失能力 → 4xx 拒绝、不建 job 行，且未发出任何平台请求。"""
     from fastapi import HTTPException
     from src.domains.mgmt import public as mgmt_public
 
@@ -162,7 +131,6 @@ def test_missing_capability_endpoint_4xx_and_zero_platform_calls(monkeypatch):
 
 
 def test_capable_endpoint_enqueues_worker_pull_job(monkeypatch):
-    """能力具备 → 放行到 Worker pull 作业；平台列表调用只在 Worker 侧。"""
     from src.domains.mgmt import public as mgmt_public
 
     adapter = _Adapter()
@@ -186,7 +154,6 @@ def test_capable_endpoint_enqueues_worker_pull_job(monkeypatch):
 
 
 def test_capability_gate_precedes_worker_job_enqueue():
-    """源码顺序守卫：执行器/能力判定必须在作业入队之前，且控制面零执行直连。"""
     import inspect
 
     from src.domains.mgmt import job_submission

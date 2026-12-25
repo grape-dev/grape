@@ -1,9 +1,3 @@
-"""Issue #6752: 缺少前端构建产物时页面无样式。
-
-覆盖 installation 验收的关键口径：
-- static-dist 缺失时 doctor 给出可操作告警，而不是默认通过；
-- 服务返回的 /static-vue 关键资源 Content-Type 必须与文件类型一致，text/html 判为故障。
-"""
 import http.server
 import importlib.util
 import logging
@@ -35,7 +29,7 @@ def _make_dist(tmp_path):
 class _StaticHandler(http.server.BaseHTTPRequestHandler):
     content_types = {}
 
-    def do_GET(self):  # noqa: N802
+    def do_GET(self):
         body = b"body"
         content_type = self.content_types.get(self.path, "text/plain")
         self.send_response(200)
@@ -44,7 +38,7 @@ class _StaticHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *args):  # noqa: D102
+    def log_message(self, *args):
         pass
 
 
@@ -103,7 +97,6 @@ def test_correct_content_types_pass(tmp_path, static_server):
 
 
 def test_single_process_warns_missing_build_once(tmp_path, monkeypatch, caplog):
-    """单进程对同一 app 装配两次前端，缺失产物只应告警一次。"""
     from fastapi import FastAPI
 
     from src.api import frontend_assets, server_common, spa

@@ -1,16 +1,3 @@
-"""Issue #5470：all_busy 桶容量宽限。
-
-all_busy（可用引擎全部满载）判死前区分「满载但即将释放」与「容量真不足」：
-近 N 秒有终态释放 → 授予一次容量宽限继续等待；否则维持判死并输出容量告警/扩池建议。
-
-覆盖 Spec 验收：
-1. 满载但一槽在窗口内释放 → 宽限后成功认领。
-2. 真满载且无可释放迹象 → failed 且 reason=all_busy，并输出容量告警/扩池建议。
-3. 释放速率读取失败 → 保守回落原判死逻辑。
-4. 宽限只授予一次（多轮决策仅一方 claim 标记）。
-5. 宽限 marker 未落库 → 拒绝授予并立即判死（fail-closed）。
-6. selector 轨与 id 轨复用同一容量宽限决策。
-"""
 import json
 import logging
 import os
@@ -23,7 +10,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 SID = "is5470"
 EVT_BASE = 54700
@@ -92,7 +79,6 @@ def _mk_task(tid: str, status: str, *, seq=None, ago=0, pool=None, tag="coding",
 
 
 def _mark_released(tid: str, seconds_ago: float = 5):
-    """把占槽任务标记为 completed 并写近窗口 completed_at（模拟一次释放）。"""
     with db_lock:
         db.cursor().execute(
             "UPDATE agent_tasks SET status='completed', completed_at=? WHERE id=?",
@@ -120,7 +106,6 @@ def _healthy(monkeypatch):
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
 
 
-# ===== 1. 满载但近窗口有释放 → 一次宽限 → 释放后成功认领 =====
 
 def test_all_busy_with_recent_release_gets_grace_then_claim_succeeds(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -128,7 +113,6 @@ def test_all_busy_with_recent_release_gets_grace_then_claim_succeeds(monkeypatch
 
     _healthy(monkeypatch)
     _mk_engine(54701, tag="coding", max_concurrent=1)
-    # 近窗口内该引擎刚释放过一个终态任务 → 判为「满载但即将释放」。
     _mk_task("t_i5470_released", "completed", ago=200, tag="coding",
              isid=SID + "-released", runtime_id=54701)
     _mark_released("t_i5470_released", 5)
@@ -150,14 +134,12 @@ def test_all_busy_with_recent_release_gets_grace_then_claim_succeeds(monkeypatch
         f"必须持久化 all_busy 宽限标记，实际 errors={errors!r}")
     assert _wake_calls, "授予容量宽限时应主动触发 claim 拉取"
 
-    # 槽位释放后应能正常认领。
     _mark_released("t_i5470_hold", 0)
     got = svc.claim_by_tag("coding", 54701)
     assert got and got["id"] == "t_i5470_busy", f"宽限后释放应能认领，实际 {got!r}"
     assert _row("t_i5470_busy")[0] == "running"
 
 
-# ===== 2. 真满载且无释放迹象 → failed + 容量告警 =====
 
 def test_all_busy_without_release_fails_with_capacity_alert(monkeypatch, caplog):
     from src.domains.runtime.engine import service as svc
@@ -180,14 +162,12 @@ def test_all_busy_without_release_fails_with_capacity_alert(monkeypatch, caplog)
         "无释放迹象不得授予宽限标记")
     assert "capacity exhausted" in caplog.text and "扩池" in caplog.text, (
         f"真容量不足应输出容量告警/扩池建议，日志={caplog.text[-400:]!r}")
-    # 告警需含池 tag、引擎实占/max、近窗口释放计数（不只文案）。
     assert "pool_tag=coding" in caplog.text, f"告警缺池 tag，日志={caplog.text[-400:]!r}"
     assert "active=1/max=1" in caplog.text, f"告警缺实占/max，日志={caplog.text[-400:]!r}"
     assert "recent_release(30s)=0" in caplog.text, (
         f"告警缺释放计数，日志={caplog.text[-400:]!r}")
 
 
-# ===== 3. 释放速率读取失败 → 保守回落既有判死逻辑 =====
 
 def test_release_rate_read_failure_falls_back_to_fail(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -209,7 +189,6 @@ def test_release_rate_read_failure_falls_back_to_fail(monkeypatch):
     assert svc._ALL_BUSY_GRACE_MARKER not in (errors or ""), "读失败不得授予宽限"
 
 
-# ===== 4. 宽限只授予一次（多轮决策仅一次 mark） =====
 
 def test_grace_granted_only_once_across_decisions(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -234,7 +213,6 @@ def test_grace_granted_only_once_across_decisions(monkeypatch):
         f"宽限标记只应写一次，实际 errors={errors!r}")
 
 
-# ===== 5. marker 未落库 → 拒绝授予并立即判死（fail-closed） =====
 
 def test_marker_not_persisted_refuses_grant_and_fails(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -259,7 +237,6 @@ def test_marker_not_persisted_refuses_grant_and_fails(monkeypatch):
     assert svc._ALL_BUSY_GRACE_MARKER not in (errors or ""), "拒绝授予不得写标记"
 
 
-# ===== 6. selector 轨复用同一容量宽限决策 =====
 
 def test_selector_track_all_busy_gets_capacity_grace(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -286,7 +263,6 @@ def test_selector_track_all_busy_gets_capacity_grace(monkeypatch):
     assert svc._ALL_BUSY_GRACE_MARKER in (errors or ""), (
         f"selector 容量宽限必须留标记，实际 errors={errors!r}")
 
-# ===== 7. 终态集合复用单源 TASK_TERMINAL_STATUSES（timeout_failed / blocked 也算释放） =====
 
 def _mark_terminal(tid: str, status: str, seconds_ago: float = 5):
     with db_lock:
@@ -320,7 +296,6 @@ def test_terminal_statuses_timeout_failed_and_blocked_count_as_release(monkeypat
         f"{terminal_status} 释放应算入释放速率并授予宽限，errors={errors!r}")
 
 
-# ===== 8. 宽限到期仍满载 → 判死 + 容量告警（exhausted） =====
 
 def _set_errors(tid: str, errors: str):
     with db_lock:
@@ -338,7 +313,6 @@ def test_grace_exhausted_fails_with_capacity_alert(monkeypatch, caplog):
     _mk_task("t_i5470_exh", "queued",
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
              pool=[54708], tag="coding", seq=EVT_BASE + 8, isid=SID + "-exh")
-    # 已授予宽限，但授予时间已超过宽限窗口 → exhausted。
     _old = (datetime.now(timezone.utc)
             - timedelta(seconds=svc._ALL_BUSY_GRACE_SECONDS + 5)).isoformat()
     _set_errors("t_i5470_exh", f"{svc._ALL_BUSY_GRACE_MARKER}{_old} [all_busy_grace] id")
@@ -353,7 +327,6 @@ def test_grace_exhausted_fails_with_capacity_alert(monkeypatch, caplog):
     assert "capacity exhausted" in caplog.text, f"宽限用尽也应输出容量告警，{caplog.text[-400:]!r}"
 
 
-# ===== 9. selector 轨真容量不足 → 判死 + 容量告警 =====
 
 def test_selector_track_no_release_fails_with_capacity_alert(monkeypatch, caplog):
     from src.domains.runtime.engine import service as svc
@@ -380,7 +353,6 @@ def test_selector_track_no_release_fails_with_capacity_alert(monkeypatch, caplog
         f"selector 轨应输出含池 tag 的容量告警，{caplog.text[-400:]!r}")
 
 
-# ===== 10. selector 轨释放速率读失败 → 保守回落判死 =====
 
 def test_selector_track_read_failure_falls_back(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -404,7 +376,6 @@ def test_selector_track_read_failure_falls_back(monkeypatch):
     assert svc._ALL_BUSY_GRACE_MARKER not in (errors or ""), "读失败不得授予宽限"
 
 
-# ===== 11. 并发双主控：marker 缺省谓词保证只有一方写入成功 =====
 
 def test_concurrent_double_grant_only_one_wins(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -416,13 +387,11 @@ def test_concurrent_double_grant_only_one_wins(monkeypatch):
     with db_lock:
         c1 = db.cursor()
         c2 = db.cursor()
-        # 模拟两个主控在写入前都读到「无 marker」的旧 errors。
         stale = svc._read_task_errors(c1, "t_i5470_conc")
         r1 = svc._grant_all_busy_grace(c1, "t_i5470_conc", "id", stale, 3)
         r2 = svc._grant_all_busy_grace(c2, "t_i5470_conc", "id", stale, 3)
         assert r1 is True, "先写者应成功授予"
         assert r2 is False, "后写者应被 marker 缺省谓词挡住，不得重复授予"
-        # 落败主控复判应得 waiting（而非误判死）。
         d, _ = svc._all_busy_grace_decision(c2, "t_i5470_conc", [54711], "id")
         assert d == "waiting", f"并发落败方应等待，实际 {d}"
     errors = _row("t_i5470_conc")[2] or ""
@@ -430,7 +399,6 @@ def test_concurrent_double_grant_only_one_wins(monkeypatch):
         f"并发只应留下一个 marker，实际 {errors!r}")
 
 
-# ===== 12. 回炉后新排队 episode：旧 marker 过期，可再获一轮宽限 =====
 
 def test_stale_marker_from_previous_episode_allows_new_grace(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -442,7 +410,6 @@ def test_stale_marker_from_previous_episode_allows_new_grace(monkeypatch):
     _mk_task("t_i5470_ep", "queued", ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
              pool=[54712], tag="coding", seq=EVT_BASE + 12, isid=SID + "-ep")
     _set_errors("t_i5470_ep", f"{svc._ALL_BUSY_GRACE_MARKER}{_iso(600)} [all_busy_grace] id")
-    # serial_wait_since 晚于旧 marker → 视为上一轮排队遗留，本轮应可重新授予。
     with db_lock:
         db.cursor().execute(
             "UPDATE agent_tasks SET serial_wait_since=? WHERE id=?", (_iso(10), "t_i5470_ep"))

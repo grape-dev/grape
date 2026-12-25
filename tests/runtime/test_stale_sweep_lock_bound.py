@@ -1,12 +1,3 @@
-"""stale queued 扫描的锁持有有界性。
-
-现场形态：队列积压数百时，_check_stale_queued_tasks 在一次 db_lock 持有期内逐任务判定，
-每任务每引擎重跑同一批 SELECT + claim_allowed，锁被持有到分钟级 → claim 侧线程池被等锁
-请求占满 → 领取停摆 → 积压继续涨。这里钉住两条不变量：
-
-1. 单轮判定的任务数受 _STALE_SWEEP_MAX_TASKS 约束，不随队列深度增长；
-2. 同一轮内同一 (引擎, 池标签, 仓, 用户, 广播口径) 的引擎事实只算一次。
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -17,7 +8,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 TID_PREFIX = "t_swb"
 ENGINE_ID = 74300
@@ -63,7 +54,6 @@ def _mk_engine():
 
 
 def _mk_stale_tasks(n: int):
-    """入队超过硬窗口的任务：判定会走到归因分类。"""
     with db_lock:
         c = db.cursor()
         for i in range(n):
@@ -120,11 +110,6 @@ def test_engine_facts_computed_once_per_key_within_a_pass(monkeypatch):
         f"同一轮同一引擎的判定只应实算一次（8 个同仓同池任务），实际 {computed['n']}")
 
 def test_single_lock_holds_at_most_one_task(monkeypatch):
-    """单次 db_lock 持有期内只判 1 个任务（修复前是一整轮都在这把锁里）。
-
-    现场意义：一次持锁 6~9 秒会把 40 个线程池的 claim/heartbeat 全排成队（P1「db_lock
-    排队线程过多」的触发面），按任务切碎后单次持锁 ≈ 一个任务的成本（~1s）。
-    """
     from src.domains.runtime.engine import service as svc
 
     _mk_engine()

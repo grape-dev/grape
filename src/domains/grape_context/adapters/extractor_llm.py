@@ -19,9 +19,6 @@ from src.domains.grape_context.domain.models import (
 from src.kernel.config import log
 from src.kernel.otel import external_call_span
 
-# Use an explicit verifying opener: the process-wide urllib opener disables TLS
-# certificate verification for legacy GitCode compatibility, which is not acceptable
-# for the independent LLM endpoint configured here.
 _LLM_OPENER = urllib.request.build_opener(
     urllib.request.HTTPSHandler(context=ssl.create_default_context()))
 

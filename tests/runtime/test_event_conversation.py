@@ -1,14 +1,9 @@
-"""Event 对话测试（event-conversation-design.md §5）
-
-覆盖：门禁（thread/chat）、对话写线程、共享知识（文件+索引+注入）、流程回退（取消任务+阶段）、
-bot token 鉴权、会话复用。
-"""
 import asyncio, os, sys
 from unittest.mock import patch
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
-os.environ.setdefault("GRAPE_PIPELINE_MODE", "legacy")  # 测试用 legacy 模式，避免 plugin 广播导致无 worker claim
+os.environ.setdefault("GRAPE_PIPELINE_MODE", "legacy")
 
 from fastapi.testclient import TestClient
 from src.api.main import app
@@ -16,7 +11,6 @@ from src.kernel.session_manager import db, db_lock
 from src.domains.mgmt.user import db as user_db
 from src.domains.mgmt.auth import grape_account_db
 from src.domains.runtime.engine import service
-# JWT access token helper（替代旧的 create_session_token）
 def _jwt_access_token(user_id, username="test"):
     from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
@@ -43,7 +37,6 @@ def setup_module():
         c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, bot_gitcode_token) VALUES (?,?,?,?,?,?)",
                   (_REPO_KEY, "org", "test", "org/test", 1, _BOT_TOKEN))
         db.commit()
-    # 建立 user_repos 归属关系（check_repo_access 要求 JWT 用户关联仓库）
     user_db.mark_user_repo_join(_uid["id"], _REPO_KEY, is_join=True, is_admin=True)
 
 
@@ -93,7 +86,6 @@ def _bot_headers():
 
 def _fake_stream(prompt="", cwd="", session_id="", event_type="", backend_name="", account="",
                  user_id=0, env_extra=None, bot_token="", user_token="", agent_name="", agent_label=""):
-    """伪 agent 执行：yield 一个 done 事件，避免依赖真实 opencode。"""
     async def _gen():
         yield "done", {"text": "模拟 agent 回复", "exit_code": 0, "oc_session_id": "ses_conv_1"}
     return _gen()
@@ -150,7 +142,6 @@ class TestConversation:
         roles = [m["role"] for m in body["messages"]]
         assert "user" in roles and "agent" in roles
         assert any(m["content"] == "为什么这样处理？" for m in body["messages"] if m["role"] == "user")
-        # 会话复用：issue_agent_session 已建且回写了新 oc_session_id
         with db_lock:
             row = db.cursor().execute(
                 "SELECT runtime_session_id FROM issue_agent_session WHERE repo_key=? AND agent_type=? AND issue_id=?",
@@ -166,7 +157,6 @@ class TestConversation:
         assert len(r.json()["messages"]) == 2
 
     def test_direct_uses_issue_agent_workdir(self):
-        """Fix 1：直接执行 cwd = 该 issue 的 agent 目录（而非 event-conv）"""
         seq = _seed_event()
         _seed_issue_state("coding")
         captured = {}
@@ -182,7 +172,6 @@ class TestConversation:
         assert captured["cwd"] == get_agent_workdir(_REPO_KEY, "vod", "#5")
 
     def test_direct_stuck_resets_session_and_retries(self):
-        """Fix 2：复用会话挂起（无输出超时）→ 重置 issue 会话 → 全新会话重试一次"""
         seq = _seed_event()
         _seed_issue_state("coding")
         with db_lock:
@@ -196,7 +185,7 @@ class TestConversation:
             calls["n"] += 1
             if calls["n"] == 1:
                 async def _stuck():
-                    await asyncio.sleep(10)  # 超过超时(0.2s) → 挂起判定
+                    await asyncio.sleep(10)
                     yield "done", {}
                 return _stuck()
             return _fake_stream(prompt=prompt, cwd=cwd, **k)
@@ -291,7 +280,6 @@ class TestFlowReset:
 
 
 class TestOutcomeRecords:
-    """对话产出留痕：knowledge / flow 写入线程 system 消息（📌/🔄）"""
 
     def setup_method(self):
         _clean()
@@ -312,7 +300,6 @@ class TestOutcomeRecords:
 
 
 class TestSseStream:
-    """SSE 流式对话端点 /chat/stream"""
 
     def setup_method(self):
         _clean()
@@ -338,7 +325,6 @@ class TestSseStream:
                     done_found = True
                     assert evt["reply"] == "模拟 agent 回复"
         assert done_found
-        # 线程已写入 user + agent 两行
         t = client.get(f"/api/events/{seq}/thread", headers=_headers).json()
         assert len(t["messages"]) == 2
 
@@ -350,7 +336,6 @@ class TestSseStream:
 
 
 class TestKnowledgeFilesDelivery:
-    """enqueue_task 打包共享知识快照（knowledge_files）"""
 
     def setup_method(self):
         _clean()
@@ -372,7 +357,6 @@ class TestKnowledgeFilesDelivery:
 
 
 class TestPromptSkillPlaceholder:
-    """Fix B：prompt 技能路径用 {{SKILL_DIR}} 占位符，不再硬编码服务端路径"""
 
     def test_conversation_prompt_uses_placeholder(self):
         from src.kernel.prompt_builder import build_conversation_prompt
@@ -384,7 +368,6 @@ class TestPromptSkillPlaceholder:
 
 
 class TestConversationQueueMode:
-    """Fix A/C/E：对话队列任务下发技能 + 超时回显/取消 + 串行槽绑定"""
 
     def setup_method(self):
         _clean()
@@ -443,7 +426,6 @@ class TestConversationQueueMode:
 
 
 class TestRedispatchRuntimeZero:
-    """重派终态任务修复：旧 task runtime_id=0 时重新解析路由 + cwd 走新结构（workdir-issue-centric-design.md）。"""
 
     def test_redispatch_resolves_runtime_and_new_cwd(self):
         with db_lock:
@@ -454,17 +436,14 @@ class TestRedispatchRuntimeZero:
                       (_REPO_KEY, "issue_comment", "vod", "re", "#5", "{}", "failed", "x"))
             seq = c.lastrowid
             c.execute("INSERT OR IGNORE INTO issue_agent_session (id, repo_key, agent_type, issue_id, runtime_session_id, status) VALUES ('iss-redis',?, 'vod', '#5', '', 'idle')", (_REPO_KEY,))
-            # 先创建引擎
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'redis-cred%'")
             c.execute("INSERT INTO runtime_credentials (token_hash, name, device_name, scope, owner_name, status) VALUES ('hredis','redis-cred','redis-dev','global','tester','active')")
             _cid = c.lastrowid
             c.execute("INSERT INTO agent_runtimes (name, display_name, credential_id, status, last_seen_at, scope, owner_id, installed, healthy) "
                       "VALUES ('opencode','opencode',?, 'online', datetime('now'), 'global', '', 1, 1)", (_cid,))
             _rid = c.lastrowid
-            # 创建 session（含 runtime_id 供 redispatch fallback）
             c.execute("INSERT OR REPLACE INTO devops_agent_session (id, repo_key, agent_type, runtime_id, status) VALUES ('redis-sess',?,?,?,'idle')",
                       (_REPO_KEY, "vod", _rid))
-            # 创建旧 task（runtime_id=0，模拟 120s 超时回收产物）
             c.execute(
                 "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, issue_id, repo_key, agent_type, skill, prompt, cwd, runtime_session_id, event_type, account, user_id, repo_gitcode_token, env_extra, skill_files, server_url, issue_session_id, project_info_files, project_info_meta, knowledge_files, affinity_runtime_id, pool_agent_type) "
                 "VALUES ('t_redispatch0', 'vod:'||?, 0, ?, '#5', ?, 'vod', 'repo-onboarding', 'p', '/old/vod/issues/5', 'ses_old', 'issue_comment', 'acct', 0, '', '{}', '{}', '', 'iss-redis', '{}', '{}', '{}', 0, '')",
@@ -474,7 +453,6 @@ class TestRedispatchRuntimeZero:
         from src.domains.runtime.pipeline.event_pipeline import get_agent_workdir
         expected_cwd = get_agent_workdir(_REPO_KEY, "vod", "#5")
 
-        # 覆盖 30s 幂等：直接调内部逻辑不方便，改用真实端点但清掉幂等 meta
         from src.domains.mgmt.user.db import get_meta_value, set_meta_value
         set_meta_value(f"redispatch:{seq}", "")
 
@@ -489,11 +467,9 @@ class TestRedispatchRuntimeZero:
         assert row[1] == expected_cwd, f"cwd 应走新结构，实际 {row[1]} 期望 {expected_cwd}"
         assert row[2] == "ses_old", "runtime_session_id 应保留原值（续接会话），实际={row[2]}"
         assert row[3] == "iss-redis", "issue_session_id 应复用"
-        # 事件状态回写 running
         with db_lock:
             st = db.cursor().execute("SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
         assert st and st[0] == "running"
-        # 清理（幂等 meta 残留避免影响其他用例）
         with db_lock:
             db.cursor().execute("DELETE FROM events WHERE seq=?", (seq,))
             db.cursor().execute("DELETE FROM agent_tasks WHERE event_seq=?", (seq,))
@@ -504,9 +480,6 @@ class TestRedispatchRuntimeZero:
             db.commit()
 
     def test_redispatch_cancels_old_queued_task(self):
-        """重派取消旧 queued 任务：重派创建新任务后，旧任务应置 cancelled——
-        防止 _running_issue_ids 仍将旧任务计为执行态，或以旧 runtime_id 被重复 claim。
-        """
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM agent_tasks WHERE id LIKE 't_redispatch%'")
@@ -515,17 +488,14 @@ class TestRedispatchRuntimeZero:
                       (_REPO_KEY, "issue_comment", "vod", "re2", "#5", "{}", "failed", "x"))
             seq = c.lastrowid
             c.execute("INSERT OR IGNORE INTO issue_agent_session (id, repo_key, agent_type, issue_id, runtime_session_id, status) VALUES ('iss-redis',?, 'vod', '#5', '', 'idle')", (_REPO_KEY,))
-            # 先创建引擎
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'redis-cred%'")
             c.execute("INSERT INTO runtime_credentials (token_hash, name, device_name, scope, owner_name, status) VALUES ('hredis','redis-cred','redis-dev','global','tester','active')")
             _cid = c.lastrowid
             c.execute("INSERT INTO agent_runtimes (name, display_name, credential_id, status, last_seen_at, scope, owner_id, installed, healthy) "
                       "VALUES ('opencode','opencode',?, 'online', datetime('now'), 'global', '', 1, 1)", (_cid,))
             _rid = c.lastrowid
-            # 创建 session（含 runtime_id 供 redispatch fallback）
             c.execute("INSERT OR REPLACE INTO devops_agent_session (id, repo_key, agent_type, runtime_id, status) VALUES ('redis-sess2',?,?,?,'idle')",
                       (_REPO_KEY, "vod", _rid))
-            # 创建旧 task（runtime_id 设为实际引擎 id，status=queued 供 redispatch requeue）
             c.execute(
                 "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, issue_id, repo_key, agent_type, skill, prompt, cwd, runtime_session_id, event_type, account, user_id, repo_gitcode_token, env_extra, skill_files, server_url, issue_session_id, project_info_files, project_info_meta, knowledge_files, affinity_runtime_id, pool_agent_type, status) "
                 "VALUES ('t_redispatch_cancel0', 'vod:'||?, ?, ?, '#5', ?, 'vod', 'repo-onboarding', 'p', '/old/vod/issues/5', 'ses_old', 'issue_comment', 'acct', 0, '', '{}', '{}', '', 'iss-redis', '{}', '{}', '{}', 0, '', 'queued')",
@@ -538,16 +508,13 @@ class TestRedispatchRuntimeZero:
         r = client.post(f"/api/events/{seq}/redispatch", headers=_headers)
         assert r.status_code == 200, r.text
         with db_lock:
-            # 旧任务为 queued（非终态非运行中），redispatch 会新建任务，旧任务保持原状态
             old = db.cursor().execute("SELECT status FROM agent_tasks WHERE id='t_redispatch_cancel0'").fetchone()
             assert old, "旧任务应存在"
-            # 新任务应存在（queued 或 dispatched）
             tasks = db.cursor().execute(
                 "SELECT id, status FROM agent_tasks WHERE event_seq=? ORDER BY created_at DESC", (seq,)).fetchall()
             assert len(tasks) >= 2, f"应有新旧两个任务，实际={len(tasks)}"
             new = [t for t in tasks if t[0] != 't_redispatch_cancel0'][0]
             assert new[1] in ("queued", "dispatched"), f"新任务状态应为 queued/dispatched，实际={new[1]}"
-        # 清理
         with db_lock:
             db.cursor().execute("DELETE FROM events WHERE seq=?", (seq,))
             db.cursor().execute("DELETE FROM agent_tasks WHERE event_seq=?", (seq,))
@@ -558,10 +525,8 @@ class TestRedispatchRuntimeZero:
             db.commit()
 
     def test_fail_task_clears_dead_session(self):
-        """连续 3 次 fail（exit_code < 0）→ 清空 runtime_session_id（smart-session-recovery-design.md §2.3）。"""
         from src.domains.runtime.engine.service import fail_task, get_task
         from src.api.session_store import update_issue_session, get_issue_session as _get_iss
-        # 1) seed issue_agent_session + 3 个 failed task
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM issue_agent_session WHERE id='iss-dead'")
@@ -572,15 +537,11 @@ class TestRedispatchRuntimeZero:
                     "VALUES ('t_dead%d', 'vod:'||?, 1, %d, '#9', ?, 'vod', 's', 'p', '/tmp', 'iss-dead', 'failed', -15, datetime('now', '-%d minutes'))" % (i, i, 10-2*i),
                     (_REPO_KEY, _REPO_KEY))
             db.commit()
-        # 2) 验证 session 有值
         iss = _get_iss(_REPO_KEY, "vod", "#9")
         assert iss and iss.get("runtime_session_id") == "ses_dead"
-        # 3) 再 fail 一次（连续第 3+1）
         fail_task("t_dead2", "test", exit_code=-1)
-        # 4) session 应被清空
         iss2 = _get_iss(_REPO_KEY, "vod", "#9")
         assert iss2.get("runtime_session_id") == "", f"连续失败后 session 应被清空，实际={iss2.get('runtime_session_id')}"
-        # 清理
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM issue_agent_session WHERE id='iss-dead'")
@@ -589,10 +550,6 @@ class TestRedispatchRuntimeZero:
 
 
 class TestRedispatchOnboarding:
-    """引导（onboarding_*）事件重派 → target 级自愈：不再因 repository='' 被静默跳过。
-
-    见 agent-tasks-direct-create-binding-fix-design.md §5.2/§5.3/§11。
-    """
 
     def test_redispatch_onboarding_carries_repo(self):
         with db_lock:
@@ -608,7 +565,6 @@ class TestRedispatchOnboarding:
         from src.domains.mgmt.user.db import set_meta_value
         set_meta_value(f"redispatch:{seq}", "")
 
-        # 断言：重派 onboarding 事件 → 调用 onboarding.retry_onboarding_task(repo, owner, explore)
         calls = []
         with patch("src.domains.runtime.onboarding.retry_onboarding_task", side_effect=lambda *a, **k: calls.append((a, k)) or {"ok": True, "seq": 9009}):
             r = client.post(f"/api/events/{seq}/redispatch", headers=_headers)
@@ -619,7 +575,6 @@ class TestRedispatchOnboarding:
         assert target_arg == "dev"
         assert r.json().get("event_seq") == 9009
 
-        # 原事件保持 failed（历史记录），不因重派被置回 running 假象
         with db_lock:
             st = db.cursor().execute("SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
         assert st and st[0] == "failed"
@@ -630,10 +585,8 @@ class TestRedispatchOnboarding:
 
 
 class TestLocalRetry:
-    """本机重试（Issue #128）：local_only=True 强制使用原 runtime_id，跳过 pick_engine。"""
 
     def _setup_engine_and_task(self, seq, runtime_id_override=None, runtime_healthy=True, runtime_status="online"):
-        """创建测试引擎 + 关联 task，返回 (rid, task_id)。"""
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM agent_tasks WHERE id LIKE 't_lr%'")
@@ -647,7 +600,6 @@ class TestLocalRetry:
             _rid = c.lastrowid
             c.execute("INSERT OR REPLACE INTO devops_agent_session (id, repo_key, agent_type, runtime_id, status) VALUES ('lr-sess',?,?,?,'idle')",
                       (_REPO_KEY, "vod", _rid))
-            # 创建旧 task（runtime_id 设为引擎 id，status=failed）
             _task_runtime = runtime_id_override if runtime_id_override is not None else _rid
             c.execute(
                 "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, event_seq, issue_id, repo_key, agent_type, skill, prompt, cwd, runtime_session_id, event_type, account, user_id, repo_gitcode_token, env_extra, skill_files, server_url, issue_session_id, project_info_files, project_info_meta, knowledge_files, affinity_runtime_id, pool_agent_type, status) "
@@ -668,7 +620,6 @@ class TestLocalRetry:
             db.commit()
 
     def test_local_retry_uses_original_runtime_id(self):
-        """local_only=True：新任务 runtime_id 等于原任务 runtime_id，不调 pick_engine。"""
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM events WHERE repo_key=?", (_REPO_KEY,))
@@ -681,14 +632,12 @@ class TestLocalRetry:
         from src.domains.mgmt.user.db import set_meta_value
         set_meta_value(f"redispatch:{seq}", "")
 
-        # patch pick_engine 确保不被调用
         with patch("src.domains.runtime.engine.engine_select.pick_engine") as _mock_pe:
             r = client.post(f"/api/events/{seq}/redispatch?local_only=true", headers=_headers)
             assert not _mock_pe.called, "local_only=True 不应调用 pick_engine"
 
         assert r.status_code == 200, r.text
         assert r.json().get("local_only") is True
-        # 新任务 runtime_id 应等于原 runtime_id
         with db_lock:
             row = db.cursor().execute(
                 "SELECT runtime_id FROM agent_tasks WHERE event_seq=? ORDER BY created_at DESC LIMIT 1",
@@ -698,7 +647,6 @@ class TestLocalRetry:
         self._cleanup(seq)
 
     def test_local_retry_unhealthy_engine_returns_409(self):
-        """local_only=True：原引擎不健康 → 返回 409 错误，不切换机器。"""
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM events WHERE repo_key=?", (_REPO_KEY,))
@@ -717,7 +665,6 @@ class TestLocalRetry:
         self._cleanup(seq)
 
     def test_local_retry_offline_engine_returns_409(self):
-        """local_only=True：原引擎离线 → 返回 409 错误，不切换机器。"""
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM events WHERE repo_key=?", (_REPO_KEY,))
@@ -736,7 +683,6 @@ class TestLocalRetry:
         self._cleanup(seq)
 
     def test_local_retry_zero_runtime_id_returns_409(self):
-        """local_only=True：原任务 runtime_id=0 → 返回 409，无法本机重试。"""
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM events WHERE repo_key=?", (_REPO_KEY,))
@@ -755,7 +701,6 @@ class TestLocalRetry:
         self._cleanup(seq)
 
     def test_local_retry_no_task_returns_409(self):
-        """local_only=True：无关联任务 → 返回 409。"""
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM events WHERE repo_key=?", (_REPO_KEY,))

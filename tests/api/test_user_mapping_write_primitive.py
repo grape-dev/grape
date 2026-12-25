@@ -1,4 +1,3 @@
-"""mgmt.public 用户映射写原语单测（P3-5c）：飞书三元组 / 清空作用域 / 昵称 / 接入任务 / 外部身份。"""
 import contextlib
 
 import pytest

@@ -1,16 +1,3 @@
-"""Issue #482: SRE 完成后部署 URL 自动登记到需求绑定场景（双路径统一）测试。
-
-覆盖：
-- register_scene_deploy_url 共享函数：issue 绑定场景命中登记、结构化/正则提取、
-  无场景绑定不写库、非法/超长 URL 拒绝、仅更新绑定场景（其他场景不受影响）、
-  幂等覆盖、未知场景不写库。
-- complete_task() 远程收尾路径钩子：sre 成功登记场景 + 仓库级（#468 不回退）、
-  非 sre / 失败不触发。
-- 双路径调用点源码检查：_execute_agent_inner 与 complete_task 均接入
-  register_scene_deploy_url（防遗漏回归）。
-
-模式：仿 test_issue_468_sre_deploy_url_register.py（独立测试库 + 种子）。
-"""
 import inspect
 import json
 import os
@@ -78,7 +65,6 @@ def _register(result_text, issue_key=f"#{ISSUE_NUM}"):
     return register_scene_deploy_url(REPO, issue_key, result_text)
 
 
-# ===== 绑定场景登记 =====
 
 def test_structured_artifacts_hit():
     text = json.dumps({
@@ -107,11 +93,9 @@ def test_idempotent_reregister_overwrites():
     assert _scene_url() == "https://v2.example.com/"
 
 
-# ===== 无场景绑定 / 校验拒绝 =====
 
 def test_no_scene_binding_noop():
     from src.domains.runtime.pipeline.event_pipeline import register_scene_deploy_url
-    # issue 未种 scene_id（issue 表无行）→ 无绑定，不登记不报错
     assert register_scene_deploy_url(REPO, "#999999", "deploy_url: https://none.example.com/") == ""
     assert _scene_url() == ""
 
@@ -134,7 +118,6 @@ def test_empty_result_text_noop():
 
 def test_unknown_scene_id_noop():
     from src.domains.runtime.pipeline.event_pipeline import register_scene_deploy_url
-    # 场景行不存在（rowcount=0）→ 不写库返回空
     assert register_scene_deploy_url(REPO, "#482", "x") == ""
     _seed_issue_scene("scene-not-exists")
     assert register_scene_deploy_url(REPO, "#482", "deploy_url: https://ghost.example.com/") == ""
@@ -147,7 +130,6 @@ def _seed_issue_scene(sid):
         db.commit()
 
 
-# ===== complete_task() 远程收尾路径钩子 =====
 
 def _seed_task(agent_type="sre"):
     with db_lock:
@@ -161,7 +143,6 @@ def _seed_task(agent_type="sre"):
 
 @pytest.fixture()
 def _quiet_remote_hooks(monkeypatch):
-    """屏蔽 complete_task 远程钩子中的外呼副作用（回帖/评论同步），只保留登记钩子。"""
     monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._post_result_to_issue", lambda *a, **k: None)
     monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._sync_issue_comments_to_conversation", lambda *a, **k: None)
     monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._post_subtask_completion_to_parent", lambda *a, **k: None)
@@ -185,7 +166,6 @@ def test_complete_task_sre_registers_scene_and_repo(_quiet_remote_hooks):
         "artifacts": ["deploy_url: https://remote482.example.com/t/x"],
     }), exit_code=0)
     assert _scene_url() == "https://remote482.example.com/t/x"
-    # Issue #468 仓库级自动登记不回退
     assert _repo_url() == "https://remote482.example.com/t/x"
 
 
@@ -204,7 +184,6 @@ def test_complete_task_non_sre_no_register(_quiet_remote_hooks):
     assert _scene_url() == ""
 
 
-# ===== 双路径调用点源码检查（防遗漏回归）=====
 
 def test_direct_path_calls_scene_register():
     from src.domains.runtime.engine.direct_executor import _execute_agent_inner

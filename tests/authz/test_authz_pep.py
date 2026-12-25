@@ -1,4 +1,3 @@
-"""PEP 客户端：off / shadow / enforce 三档语义。"""
 
 from __future__ import annotations
 
@@ -53,7 +52,6 @@ def test_unavailable_fails_closed(monkeypatch):
 
 
 def test_non_mgmt_process_uses_gsb_authz_check(monkeypatch):
-    """A11：event/worker 进程不得本地 import facade，必须走 mgmt GSB 内部接口。"""
     from src.kernel.gsb import provider
     from src.kernel.gsb.client import GsbClient
 
@@ -89,7 +87,6 @@ def test_unknown_process_domain_fails_closed(monkeypatch):
 
 
 def test_mgmt_internal_authz_check_endpoint(tmp_path, monkeypatch):
-    """GSB 目标端点是真实 mgmt local authz_check，而不是测试替身。"""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from src.domains.mgmt.routes import internal

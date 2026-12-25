@@ -1,17 +1,3 @@
-"""Measure the windows behind the repository analysis status.
-
-Read-only. Run inside the deployment so the numbers come from the same schema
-the status endpoint reads:
-
-    python scripts/measure_analysis_windows.py
-
-Reports three numbers:
-- dispatch-to-first-message latency: how long a triggered analysis may stay
-  without a claimed execution;
-- inter-message gaps: the heartbeat cadence a dead run breaks;
-- step durations: the quiet span a long single step produces (no message in
-  between), which the heartbeat window must not mistake for a dead run.
-"""
 import json
 import statistics
 import sys
@@ -25,7 +11,6 @@ BATCH = 5000
 
 
 def _stamp(value) -> datetime:
-    """DB timestamps mix naive local values and aware UTC strings."""
     parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo)

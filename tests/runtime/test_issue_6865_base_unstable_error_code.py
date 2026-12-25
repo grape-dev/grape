@@ -1,10 +1,3 @@
-"""Issue #6865 R1.4：base 不稳定耗尽重试时的错误码不得误报为 GIT_FETCH_NETWORK。
-
-锁外 fetch 成功后 base 仍持续不稳定（并发清理/重建耗尽 `_BASE_PREPARE_MAX_ATTEMPTS`
-次重走准备）时，失败在 base 状态而非网络。旧实现直接 `_fail("fetch", ...)` 经
-`classify_repo_base_error` 归成 `GIT_FETCH_NETWORK`，把成功 fetch 报成网络失败。
-这里用打桩让每次 fetch 返回 rc=0 且 base 始终不可用，断言落到 `GIT_BASE_UNSTABLE`。
-"""
 from __future__ import annotations
 
 import contextlib
@@ -23,7 +16,6 @@ def test_base_unstable_after_successful_fetch_uses_distinct_code(monkeypatch, tm
     monkeypatch.setattr(rg, "_repo_base_event_log", lambda *a, **k: None)
     monkeypatch.setattr(rg, "detect_remote_object_format", lambda *a, **k: "sha1")
     monkeypatch.setattr(rg, "repo_object_format", lambda _b: "")
-    # base 始终不存在 → 每次循环都判不稳定；fetch 恒 rc=0（成功）
     monkeypatch.setattr(rg, "repo_base_integrity", lambda _k: {
         "exists": False, "healthy": None, "reason": "missing", "base": str(base)})
     monkeypatch.setattr(rg, "probe_path_writable", lambda _p: (True, ""))
@@ -50,13 +42,6 @@ def test_base_unstable_after_successful_fetch_uses_distinct_code(monkeypatch, tm
 
 
 def test_format_heal_syncs_remote_format_and_converges(monkeypatch, tmp_path):
-    """C-1：远端格式切换后按 mismatched algorithms 自愈，须同步 _remote_object_format。
-
-    热路径把 ``_remote_object_format`` 取成本地格式（sha1），远端已切 sha256：首轮
-    fetch 报 mismatch → 清理重建为 sha256。若不同步远端格式，下一轮顶端仍按陈旧的
-    sha1 判不符，把刚自愈好的 base 再清理回 sha1 → fetch 再 mismatch 且已自愈过 →
-    误归 GIT_FETCH_NETWORK。这里断言自愈后收敛、只清理一次且成功返回 base。
-    """
     base = tmp_path / "base.git"
     base.mkdir()
     url = "https://example.invalid/r.git"

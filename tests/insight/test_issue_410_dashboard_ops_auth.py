@@ -1,10 +1,3 @@
-"""Issue #410：/api/dashboard/ops/* 全族端点鉴权测试。
-
-QA 回归 AT-SEC-14：匿名请求 5 个 ops 端点应返回 401；
-修复前这些端点未挂鉴权依赖，匿名即返回 200 泄露业务数据，
-且 probe-now 可被匿名触发真实引擎探测（副作用）。
-修复后统一挂接 Depends(require_org_member)，与 ops/overview 一致。
-"""
 import os
 import sys
 
@@ -20,7 +13,6 @@ OPS_ENDPOINTS = [
 
 
 def test_anonymous_ops_endpoints_return_401():
-    """匿名（无 Authorization）请求 5 个 ops 端点全部返回 401。"""
     from fastapi.testclient import TestClient
     from src.api.main import app
 
@@ -32,7 +24,6 @@ def test_anonymous_ops_endpoints_return_401():
 
 
 def test_anonymous_probe_now_does_not_trigger_probe():
-    """匿名 probe-now 在鉴权闸门外直接 401，不触发探针（probe_all_now 不被调用）。"""
     from unittest.mock import patch
 
     from fastapi.testclient import TestClient
@@ -46,7 +37,6 @@ def test_anonymous_probe_now_does_not_trigger_probe():
 
 
 def test_authed_ops_endpoints_behavior_unchanged():
-    """登录（组织成员）请求 5 个端点行为不变：200 + 响应结构完整。"""
     import time as _t
     from unittest.mock import patch
 
@@ -60,29 +50,24 @@ def test_authed_ops_endpoints_behavior_unchanged():
 
     try:
         with TestClient(app) as cli:
-            # probe-now：置于防抖窗口内返回 throttled，避免测试触发真实探测线程
             with patch.object(_ep, "_last_probe_time", _t.time()):
                 r = cli.get("/api/dashboard/ops/probe-now")
                 assert r.status_code == 200, r.text
                 assert r.json()["status"] == "throttled"
 
-            # error-logs/sources
             r = cli.get("/api/dashboard/ops/error-logs/sources")
             assert r.status_code == 200, r.text
             assert "sources" in r.json()
 
-            # error-logs
             r = cli.get("/api/dashboard/ops/error-logs", params={"limit": 10})
             assert r.status_code == 200, r.text
             body = r.json()
             assert "entries" in body and "count" in body
 
-            # timeline
             r = cli.get("/api/dashboard/ops/timeline")
             assert r.status_code == 200, r.text
             assert "issues" in r.json()
 
-            # a2a-health（server_base_url 置为不可达地址，handler 内捕获异常仍返回 200）
             with patch("src.domains.mgmt.user.db.get_server_base_url", return_value="http://127.0.0.1:1"):
                 r = cli.get("/api/dashboard/ops/a2a-health")
                 assert r.status_code == 200, r.text

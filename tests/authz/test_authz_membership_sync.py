@@ -1,4 +1,3 @@
-"""组织/成员变更钩子：authz 即时同步（best-effort）。"""
 
 import pytest
 

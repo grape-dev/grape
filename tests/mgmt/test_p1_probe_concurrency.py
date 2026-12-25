@@ -1,4 +1,3 @@
-"""P1-7 2026-12-19：Probe claim 同 provider 互斥 + 入队原子去重（真实 SQL）。"""
 import json
 from datetime import datetime, timedelta, timezone
 

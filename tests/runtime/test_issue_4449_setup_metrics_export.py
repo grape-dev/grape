@@ -1,14 +1,3 @@
-"""Issue #4449：建箱失败/重试耗尽的 Prometheus 指标导出（架构守护 Informational 整改）。
-
-背景：alerts.py 声明 seed 规则与 deploy/alerts.yml 一一对应，但两条新 seed 规则
-（sandbox_setup_failed / sandbox_setup_retry_exhausted）此前在 yml 侧 0 命中，且
-Prometheus 侧无对应导出指标。本套件看护三件事：
-- kernel.sandbox_status_metrics 注册并导出两个 counter（reason/provider 维度）；
-- sandbox_setup_retry.record_setup_failure 每次失败都会同步计数（DB 故障不丢指标）；
-- deploy/alerts.yml 的 GrapeSandboxSetup* 规则与导出指标名一一对应。
-
-不触真实沙箱/provider；指标走 prometheus_client 测试 registry。
-"""
 import os
 import sys
 
@@ -48,28 +37,25 @@ def test_install_exports_setup_counters_by_reason_provider():
 
     reg = CollectorRegistry()
     assert ssm.install(reg) is True
-    assert ssm.install(reg) is False  # 幂等
+    assert ssm.install(reg) is False
     labels = {"reason": "no_more_resource", "provider": "test-platform"}
-    assert reg.get_sample_value(ssm.SETUP_FAILED_TOTAL_METRIC, labels) is None  # 初始未计数
+    assert reg.get_sample_value(ssm.SETUP_FAILED_TOTAL_METRIC, labels) is None
 
     ssm.record_setup_failure(reason="no_more_resource", provider="test-platform")
     ssm.record_setup_failure(reason="no_more_resource", provider="test-platform")
     assert reg.get_sample_value(ssm.SETUP_FAILED_TOTAL_METRIC, labels) == 2
-    # 未耗尽不计 exhausted
     assert reg.get_sample_value(ssm.SETUP_RETRY_EXHAUSTED_TOTAL_METRIC, labels) is None
 
     ssm.record_setup_failure(reason="no_more_resource", provider="test-platform", exhausted=True)
     assert reg.get_sample_value(ssm.SETUP_FAILED_TOTAL_METRIC, labels) == 3
     assert reg.get_sample_value(ssm.SETUP_RETRY_EXHAUSTED_TOTAL_METRIC, labels) == 1
 
-    # 空 reason 归一为 other，不抛
     ssm.record_setup_failure(reason="", provider="")
     assert reg.get_sample_value(
         ssm.SETUP_FAILED_TOTAL_METRIC, {"reason": "other", "provider": ""}) == 1
 
 
 def test_record_setup_failure_wires_prometheus_counter(monkeypatch):
-    """接线守卫：record_setup_failure（stats 条目写库）必须同步 Prometheus 计数。"""
     calls = []
 
     def _spy(reason="", provider="", exhausted=False):
@@ -83,7 +69,6 @@ def test_record_setup_failure_wires_prometheus_counter(monkeypatch):
 
 
 def test_record_setup_failure_metrics_survive_db_error(monkeypatch):
-    """DB 写失败（表不可用）时指标不丢：先计后写。"""
     from prometheus_client import CollectorRegistry
 
     reg = CollectorRegistry()
@@ -105,7 +90,6 @@ def test_record_setup_failure_metrics_survive_db_error(monkeypatch):
 
 
 def test_alerts_yml_rules_match_exported_metric_names():
-    """deploy/alerts.yml 与 alerts.py seed_source 一一对应（alerts.py 顶部声明）。"""
     from src.domains.insight.observability import alerts as obs_alerts
 
     yml = open(os.path.join(os.path.dirname(__file__), "..", "..",

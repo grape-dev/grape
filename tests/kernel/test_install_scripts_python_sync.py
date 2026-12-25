@@ -1,15 +1,3 @@
-"""[安装脚本 python 发现语义同步 12-07] install-worker.sh 与 install-pull.sh 各有一份
-「找 Python>=3.10」的硬拷贝——两份脚本都是单文件 HTTP 下发（/api/runtime/install 与
-/api/runtime/install-pull），机器上 curl|bash，没有仓库目录可 source，所以暂时无法单一源。
-
-代价已经发生过一次：bundled-first（#515，2026-11-20）只修了 install-worker.sh，
-12-05 新写的 install-pull.sh 只 `command -v python3`，于是「系统 python3 = 3.9.9」的
-安装机直接死在 "Python>=3.10 not found"，包内 python-aarch64/ 白带。
-
-源级守卫（与本目录 test_worker_deps_lists_sync.py 同款思路）：比对两份脚本的
-① 系统解释器候选顺序 ② >=3.10 门禁 ③ 包内解释器候选目录，任一侧改了没同步即红。
-守卫只认「语义一致」，不认变量名/函数名（两份脚本命名本就不同）。
-"""
 import os
 import re
 import subprocess
@@ -39,7 +27,6 @@ def _system_candidates(src: str, name: str) -> list:
         cands = [t for t in m.group(1).split() if re.fullmatch(r"python3(?:\.\d+)?", t)]
         if not cands:
             continue
-        # 候选顺序按版本降序（3.12 先试），系统 python3 兜底排在最后
         assert cands[-1] == "python3", (
             f"{name}: system python candidates must end with bare python3 "
             f"(got {cands}) -- the generic fallback is what old hosts rely on")
@@ -64,16 +51,13 @@ def _bundled_candidates(src: str, name: str) -> list:
 
 @pytest.mark.parametrize("name", sorted(_SCRIPTS))
 def test_script_declares_bundled_first(name):
-    """两份脚本都必须先试包内解释器，再回落系统 Python（bundled-first-#515）。"""
     src = _read(name)
     assert _bundled_candidates(src, name), f"{name}: bundled python block missing"
-    # 门禁：至少一处 >=3.10 判定（系统侧 / 包内 --version 之外的版本校验）
     assert _GATE in src, (
         f"{name}: missing the '{_GATE}' gate -- a python3 < 3.10 would be accepted")
 
 
 def test_python_discovery_semantics_match():
-    """两侧的发现语义（系统候选顺序 + 包内候选目录）必须一致。"""
     worker, pull = _read("install-worker.sh"), _read("install-pull.sh")
 
     w_sys = _system_candidates(worker, "install-worker.sh")
@@ -96,7 +80,6 @@ def test_python_discovery_semantics_match():
 
 
 def _extract_function(text: str, name: str) -> str:
-    """按大括号配对取出 shell 函数体（安装脚本整体不可 source，只跑单函数）。"""
     m = re.search(rf"^{re.escape(name)}\(\) \{{", text, re.M)
     assert m, f"missing shell function {name}"
     i, depth = m.end() - 1, 0
@@ -112,13 +95,6 @@ def _extract_function(text: str, name: str) -> str:
 
 
 def test_worker_pick_python_returns_single_executable_path(tmp_path):
-    """pick_python 的返回值必须能直接当可执行文件名用（Issue #7595）。
-
-    Windows ``py`` launcher 需要 ``-3`` 参数，把 ``"py -3"`` 整串回传给
-    ``"$PY" -m venv`` 会因文件名不存在而失败；解析成真实解释器路径才是可用值。
-    MSYS 下 ``py -3`` 输出带 CRLF，尾部 CR 让路径指向不存在的文件，版本门禁静默
-    失败并回落到「无系统 Python」——装的是 3.12 却报找不到解释器。
-    """
     src = _read("install-worker.sh")
     assert 'echo "py -3"' not in src
 
@@ -148,7 +124,6 @@ printf '%s' "$PY"
 
 
 def test_no_script_probes_only_generic_python3():
-    """回归本案：只 `command -v python3` 的写法在 HCE 2.0（3.9.9）上必死。"""
     for name in _SCRIPTS:
         src = _read(name)
         assert re.search(r"\bpython3\.12\b", src), (

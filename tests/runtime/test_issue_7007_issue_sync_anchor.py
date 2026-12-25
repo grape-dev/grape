@@ -1,14 +1,3 @@
-"""Issue #7007：issue-sync 生命周期交棒幂等锚。
-
-覆盖：
-- 锚键派生（``issue-sync:{repo}:{pr}:{issue}``）与显式标记识别；
-- 首个交办事件落库后锚绑定到该事件；
-- 已绑定锚重复交办返回 ``issue_sync_already_handed_off``，事件表不新增；
-- 绑定事件进入 failed 后允许重派（终态回收）；
-- ``force=true`` 重派并刷新绑定；
-- 未绑定占位超过 claim 超时后回收，不阻塞整段 TTL；
-- ``pulls comments create`` 不可评论语义（error_class/not_commentable/degrade_to）。
-"""
 from src.kernel.session_manager import db, db_lock
 
 from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY

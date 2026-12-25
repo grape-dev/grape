@@ -16,21 +16,11 @@ from src.kernel.sha_snapshot import MIN_SHA_LEN as _MIN_SHA_LEN
 
 REASON_VERDICT_ALIGNED = "qa_verdict_head_aligned"
 REASON_VERDICT_DUPLICATE = "qa_verdict_duplicate"
-# Issue #5270：QA pass + head 一致，但本次派发是 rebase/squash 等不改代码的工序类
-# 交办 → 放行（不进入代码修复去重阻断），并落可查询 reason 供审计。
 REASON_PROCEDURE_DISPATCH = "qa_verdict_procedure_dispatch"
-# Issue #6909：同 head 上晚于旧 pass 的 QA 新结论覆盖旧 pass —— 新结论 verdict
-# 非 pass 或结论文本仍含未解决 Required 项，放行向 coding 的整改派发。
 REASON_VERDICT_SUPERSEDED = "qa_verdict_superseded_dispatch"
-# Issue #6939：最新一轮 QA 报告仍有未闭环 Critical/must-fix 时，不再以
-# verdict=pass + head 一致为由去重拒绝；放行 coding 修复并落本 reason。
 REASON_VERDICT_MUSTFIX_UNRESOLVED = "qa_verdict_mustfix_unresolved"
-# 同轮（verdict_seq + head）含未闭环必修的派发已存在 → 幂等去重。
 REASON_VERDICT_MUSTFIX_DUPLICATE = "qa_verdict_mustfix_duplicate"
 
-# Issue #5270：工序类意图判据。显式字段优先，其次 context/description 文本
-# （必须同时出现「无代码改动」语义与 rebase/squash 等工序语义，避免把
-# 「rebase 后修复冲突」这类真实代码修复误判为纯工序）。
 _PROCEDURE_INTENT_FIELDS = (
     "task_kind", "task_type", "intent", "dispatch_intent", "change_kind",
     "_dispatch_intent",
@@ -48,20 +38,10 @@ _PROCEDURE_OP_RE = re.compile(
     r"|变基|压合|压栈|合并基线|基线同步|纯工序|工序类|流程类|门禁维护",
     re.IGNORECASE,
 )
-# Issue #6133：QA 会话被 infra 中断（SIGHUP/sandbox_evict/exit_code=-1）时归一为
-# infra_error（可重试），不得按 verdict=fail 触发 coding 整改式重派。
-# 两个常量单源定义于 src.api.pipeline_constants，本模块保留别名供既有调用方使用。
 REASON_INFRA_ERROR_RETRY = QA_INFRA_ERROR_RETRY_REASON
-# Platform policy block (prompt injection / command guard) is a deterministic
-# terminal distinct from QA fail: never dispatch coding remediation from it.
 REASON_POLICY_BLOCKED = "qa_policy_blocked"
-# 最新 QA 事件不是终态，或失败会话没有 QA 的结构化 verdict：它的 result 是
-# 运行进度/心跳而不是审查结论，不能据它派发 coding 整改，只能人工处置或重试 QA。
 REASON_VERDICT_INCONCLUSIVE = "qa_verdict_inconclusive"
 
-# A13 观测接入（架构守护 S0a 整改 2026-11-30）：门禁判定结果计数。
-# 注册失败降级 None 不阻断门禁路径；重导入经 registry 锚点复用同一实例
-# （模式对齐 stale_uid.py _obs_counter，避免 DuplicateTimeseries 置 None）。
 _QA_VERDICT_GUARD_ANCHOR = "_grape_runtime_qa_verdict_guard_total"
 
 
@@ -75,19 +55,19 @@ def _obs_counter(anchor: str, name: str, doc: str, labels=None):
     _counter = Counter(name, doc, labels or [], registry=_reg)
     try:
         setattr(_reg, anchor, _counter)
-    except Exception as _anchor_e:  # noqa: BLE001 - 只读 registry 时不设锚点，退化为原行为
+    except Exception as _anchor_e:
         log.debug(f"obs counter anchor unavailable: {type(_anchor_e).__name__}: {_anchor_e}")
     return _counter
 
 
 _qa_verdict_guard_total = None
-try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+try:
     _qa_verdict_guard_total = _obs_counter(
         _QA_VERDICT_GUARD_ANCHOR,
         "grape_runtime_qa_verdict_guard_total",
         "qa verdict dispatch guard decisions by action and reason (issue #5034)",
         ["action", "reason"])
-except Exception as _e:  # noqa: BLE001
+except Exception as _e:
     _qa_verdict_guard_total = None
     log.warning(f"qa verdict guard counter unavailable: {type(_e).__name__}: {_e}")
 
@@ -96,7 +76,7 @@ def _metrics_guard_inc(action: str, reason: str) -> None:
     if _qa_verdict_guard_total is not None:
         try:
             _qa_verdict_guard_total.labels(action=action, reason=reason or "noop").inc()
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.warning("qa verdict guard metric bump failed")
 
 
@@ -104,23 +84,15 @@ _SHA_TEXT_RE = re.compile(
     r"\b(?:commit|head(?:\s*sha)?|sha|被审\s*head)\s*[:=]?\s*([0-9a-f]{7,64})\b",
     re.IGNORECASE,
 )
-# Issue #6675：``reviewed_head_sha`` 是事件完成时回写的「实际已审 head」，恒优于
-# 派发锚点（``delivery_sha``）——锚点在运行中可能已被 head 推进覆盖。
 _REVIEWED_HEAD_FIELDS = ("reviewed_head_sha", "_reviewed_head_sha")
 _HEAD_FIELDS = ("delivery_sha", "_review_head_sha", "review_head_sha",
                 "head_sha", "_pr_sub_head_sha")
-# 执行侧锚点观测（review_anchor）：``actual_sha`` 是漂移切换后的最终被审 head。
 _REVIEWED_OBS_KEYS = ("_anchor_drift", "_anchor_redispatch")
-# 「被审 head」专用文本提取，避免把结论里的其它提交号误当被审 head。
 _REVIEWED_HEAD_TEXT_RE = re.compile(
     r"被审\s*head(?:\s*sha)?\s*[:=]?\s*([0-9a-f]{7,64})",
     re.IGNORECASE)
-# Issue #5034 R2：复用 #4842 的有界重试，避免一次抖动即 fail-open 放行重复派发。
 _LIVE_HEAD_ATTEMPTS = 3
 
-# Issue #6406：派发侧显式 head 锚点（worktree HEAD / 已确认交付 head）。它与远端
-# `pulls.get(head).sha` 同为可核验的提交锚点；adopted tip / pushed commit 是 transfer
-# 诊断字段，rebase/force-push 期间会短暂分叉，只作诊断日志，不参与对齐判定。
 _DISPATCH_HEAD_ANCHOR_FIELDS = (
     "_worktree_head_sha", "worktree_head_sha",
     "head_sha", "_head_sha",
@@ -131,19 +103,12 @@ _ADOPTED_TIP_FIELDS = ("adopted_tip_sha", "_adopted_tip_sha",
 _PUSHED_COMMIT_FIELDS = ("pushed_commit_sha", "_pushed_commit_sha",
                          "pushed_commit", "_pushed_commit")
 
-# Issue #6406：显式 head 锚点对齐/失配两条放行 reason，区别于 verdict 对齐的
-# REASON_VERDICT_ALIGNED。
 REASON_HEAD_ANCHOR_ALIGNED = "head_anchor_aligned_reanchor"
 REASON_HEAD_ANCHOR_MISMATCH = "head_anchor_mismatch_fail_open"
 REANCHOR_FIELD = "head_sha"
 
 
 def _normalize_pr(pr_number) -> str:
-    """PR 号按数值归一：""/"0"/0/None/非数字都表示「无 PR」（Issue #6749）。
-
-    issue 级交办的 payload 用字符串 "0" 占位，若不归一会让门禁误把整仓
-    issue 级 QA 事件当成同一个 PR 的历史结论。
-    """
     return normalize_pr_number(pr_number)
 
 
@@ -178,7 +143,6 @@ def _valid_sha(value) -> str:
 
 
 def _head_field_sha(payload: dict) -> str:
-    """payload 中的派发 head 锚点：按 ``_HEAD_FIELDS`` 优先序取首个合法 sha。"""
     if not isinstance(payload, dict):
         return ""
     for key in _HEAD_FIELDS:
@@ -189,12 +153,6 @@ def _head_field_sha(payload: dict) -> str:
 
 
 def recorded_reviewed_head_sha(payload: dict) -> str:
-    """已完成事件回写/观测的「实际已审 head」（Issue #6675）。
-
-    只读一等字段与执行侧锚点观测：前者是完成时回写的最终 head，后者是运行中
-    head 推进切换后的实际检出提交。派发锚点（``delivery_sha``）不在本函数内，
-    它可能早于实际审查的 head。
-    """
     if not isinstance(payload, dict):
         return ""
     for key in _REVIEWED_HEAD_FIELDS:
@@ -225,11 +183,6 @@ def _reviewed_head_from_text(*texts) -> str:
 
 def derive_reviewed_head_sha(payload: dict, result: str = "",
                              summary: str = "") -> str:
-    """推导事件实际审查的 head：回写字段/锚点观测 → 结论文本 → 派发锚点。
-
-    Issue #6675：结论文本优先于 ``delivery_sha``，覆盖「运行中漂移但未落观测」
-    的兜底；两者都不可用时才退到派发锚点，保持旧事件可读。
-    """
     recorded = recorded_reviewed_head_sha(payload)
     if recorded:
         return recorded
@@ -260,7 +213,6 @@ def _event_head_sha(payload: dict, result: str = "", summary: str = "") -> str:
     return extract_sha_from_text(result, summary)
 
 
-# Issue #5202：轮次维度与幂等键解析（QA 派发门禁 / 结论读路径共用）。
 _QA_ROUND_KEY_RE = re.compile(r"qa[-_]?r(\d+)", re.IGNORECASE)
 _ROUND_FIELDS = ("_qa_review_round", "round", "qa_round", "_qa_round",
                  "review_round", "_review_round", "round_number")
@@ -319,7 +271,6 @@ def event_round(payload: dict, idempotency_key: str = "",
 
 
 def _first_sha_field(payload: dict, fields) -> tuple[str, str]:
-    """取 payload 中首个合法 sha 字段，返回 ``(sha, source_key)``；缺失返回 ("", "")。"""
     if not isinstance(payload, dict):
         return "", ""
     for key in fields:
@@ -330,16 +281,10 @@ def _first_sha_field(payload: dict, fields) -> tuple[str, str]:
 
 
 def dispatch_head_anchor(payload: dict) -> tuple[str, str]:
-    """派发侧显式 head 锚点（worktree HEAD / 已确认交付 head）。
-
-    Issue #6406：调用方显式传入的 head 是「本次派发的真实提交」，与远端
-    ``pulls.get(head).sha`` 同源可核验；verdict=pass 时以它越过已审阻断。
-    """
     return _first_sha_field(payload, _DISPATCH_HEAD_ANCHOR_FIELDS)
 
 
 def diagnostic_transfer_shas(payload: dict) -> dict:
-    """transfer 诊断 sha（adopted tip / pushed commit）仅作诊断，不参与对齐判定。"""
     adopted, _ = _first_sha_field(payload, _ADOPTED_TIP_FIELDS)
     pushed, _ = _first_sha_field(payload, _PUSHED_COMMIT_FIELDS)
     return {"adopted_tip_sha": adopted, "pushed_commit_sha": pushed}
@@ -354,8 +299,6 @@ def pr_review_meta_from_payload(payload: dict) -> tuple[str, str]:
     obj_attrs = payload.get("object_attributes") or {}
     if not isinstance(obj_attrs, dict):
         obj_attrs = {}
-    # Issue #5468 复审：Note Hook 的 object_attributes.iid 是评论自身 id，PR 号在
-    # noteable_iid；noteable_type=MergeRequest 时只能取 noteable_iid，不能回落 iid。
     noteable = str(obj_attrs.get("noteable_type") or "").strip().lower()
     is_note_on_mr = noteable in ("mergerequest", "merge_request",
                                  "pullrequest", "pull_request")
@@ -395,7 +338,6 @@ def latest_qa_verdict(repo_key: str, pr_number, issue_number=None) -> dict:
 
 def read_latest_qa_verdict(repo_key: str, pr_number,
                            issue_number=None) -> tuple[dict, str]:
-    """最新 QA 结论与读取错误；error 为空表示读取成功（空 dict 表示无结论）。"""
     _pr = _normalize_pr(pr_number)
     if not _pr:
         _issue = normalize_issue_ident(issue_number) or "-"
@@ -420,7 +362,6 @@ def read_latest_qa_verdict(repo_key: str, pr_number,
         result = evt.get("result") or ""
         summary = evt.get("summary") or ""
         structured = evt.get("structured")
-        # 一次检测同时拿到 verdict 与 infra 明细，避免 classify 后二次探测漂移。
         _eval = evaluate_dispatch_qa_conclusion(
             evt.get("status") or "", result, structured,
             failure_info=evt.get("failure_info"),
@@ -430,7 +371,6 @@ def read_latest_qa_verdict(repo_key: str, pr_number,
         conclusion = ""
         if isinstance(structured, dict):
             conclusion = str(structured.get("conclusion") or "").strip()
-        # 非结论性证据不得当结论文本回带（失败会话的 result 是心跳/进度快照）。
         if conclusive and not conclusion:
             conclusion = result.strip()
         _idem_key = event_idempotency_key(payload, evt.get("idempotency_key") or "")
@@ -515,7 +455,6 @@ def _conclusion_text_of(event: dict) -> str:
 
 
 def _created_at_not_earlier(new_value, old_value) -> bool:
-    """双锚校验：两枚 created_at 都可解析时要求新结论不早于旧 pass；否则以 seq 为准。"""
     if not (new_value and old_value):
         return True
     try:
@@ -534,15 +473,6 @@ def _created_at_not_earlier(new_value, old_value) -> bool:
 
 def newer_conclusion_overriding_pass(repo_key: str, pr_number, anchor: dict,
                                      live_head: str) -> dict:
-    """同 PR 上晚于旧 pass 的最新 QA 结论是否覆盖该 pass（Issue #6909）。
-
-    覆盖判据全部成立才返回明细：新结论 seq 晚于旧 pass 锚点（两枚 created_at 可
-    解析时同时要求不早于旧 pass）；新结论是 pass/pass_with_mustfix/fail 结论；其
-    依据 head 与 PR live head 一致；且 verdict 非 pass 或结论文本仍含可计数的未解决
-    Required 项。只看最新一条 QA 事件：pass 复述或尚在运行的复审都不算覆盖，保持
-    旧 pass 阻断。Issue #6939 把「新 pass + 未闭环 Required」归一为 pass_with_mustfix，
-    故必须同 fail 一样视为覆盖旧 pass，否则旧 pass 仍按 head 对齐阻断修复派发。
-    """
     from src.domains.runtime.qa_gate import count_unresolved_required, evaluate_qa_conclusion
     from src.domains.runtime.event_store import find_qa_events_after_seq_by_pr
 
@@ -568,8 +498,6 @@ def newer_conclusion_overriding_pass(repo_key: str, pr_number, anchor: dict,
     if verdict not in ("pass", QA_VERDICT_PASS_WITH_MUSTFIX, "fail"):
         return {}
     conclusion = _conclusion_text_of(newest)
-    # 归一化后的 pass_with_mustfix 已由 evaluate_qa_conclusion 计数，优先复用它，
-    # 避免对同一文本二次解析；旧 pass 才回退到文本计数。
     required = int(_eval.get("mustfix_unresolved") or 0)
     if required <= 0:
         required = count_unresolved_required(conclusion)
@@ -589,7 +517,6 @@ def newer_conclusion_overriding_pass(repo_key: str, pr_number, anchor: dict,
 
 def build_superseded_coding_context(new_info: dict, anchor: dict,
                                     live_head: str = "") -> str:
-    """Issue #6909：新结论覆盖旧 pass 时交给 coding 的整改上下文。"""
     info = new_info or {}
     old = anchor or {}
     seq = int(info.get("seq") or 0)
@@ -695,13 +622,9 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                 f"coding remediation not dispatched, retry qa or handle manually")
             return out
         verdict = out["verdict"]
-        # Issue #6939：含未闭环必修（verdict 明确为 pass_with_mustfix，或 pass 且计数>0）
-        # 时不得按「已审完」去重拒绝，应放行 coding 修复；fail 仍走整改去重口径。
         _has_mustfix = (verdict == QA_VERDICT_PASS_WITH_MUSTFIX
                         or (verdict == "pass" and out["mustfix_unresolved"] > 0))
         if verdict == QA_VERDICT_INFRA_ERROR:
-            # Issue #6133：infra 中断不是审查结论，不触发 coding 整改式重派；
-            # 明确区分后交回重试 QA（可重试，非 fail）。
             log.info(f"qa verdict guard: infra_error seq={out['verdict_seq']} "
                      f"issue=#{out['verdict_issue_number'] or '-'} "
                      f"verdict_at={out['verdict_created_at'] or '-'} "
@@ -738,9 +661,6 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                         f"fail-open dispatch")
             out["reason"] = "live_head_unresolved_fail_open"
             return out
-        # Issue #6406：调用方显式传入的 head 锚点（worktree HEAD / 已确认交付 head）
-        # 仅在 verdict=pass 时越过已审阻断；verdict=fail 仍走同轮去重/fresh context。
-        # adopted tip / pushed commit 仅作诊断，不参与判定。
         _payload = dispatch_payload or {}
         anchor_sha, anchor_src = dispatch_head_anchor(_payload)
         transfer = diagnostic_transfer_shas(_payload)
@@ -751,8 +671,6 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
         if anchor_sha:
             out.update(compared_head_sha=anchor_sha,
                        compared_live_head_sha=live_sha)
-            # Issue #6939：必修未闭环时不用显式锚点短路为「已审完」，继续走
-            # 必修放行/幂等判定；干净 pass 维持 #6406 的重锚语义。
             if verdict == "pass" and not _has_mustfix:
                 if _sha_aligned(anchor_sha, live_sha):
                     out["reason"] = REASON_HEAD_ANCHOR_ALIGNED
@@ -769,8 +687,6 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                         f"pushed_commit={out['pushed_commit_sha'][:12] or '-'}; "
                         f"transfer anchors are diagnostic only, fail-open dispatch")
                 return out
-            # verdict=fail：显式锚点不越过同轮去重与 fresh context；继续按 verdict
-            # head 对齐判定，同一轮 fail verdict 仍只派发一次且携带最新 Required。
         out.update(compared_head_sha=out["verdict_head_sha"],
                    compared_live_head_sha=live_sha)
         if not _sha_aligned(out["verdict_head_sha"], live_sha):
@@ -780,8 +696,6 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
             out["reason"] = "head_mismatch"
             return out
         if _has_mustfix:
-            # Issue #6939：同 head + 未闭环必修 → 放行 coding 修复，不再以
-            # verdict=pass 去重拒绝；同轮（verdict_seq+head）已派发过则幂等去重。
             from src.domains.runtime.event_store import (
                 find_coding_dispatch_for_qa_verdict,
             )
@@ -801,8 +715,6 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                      f"head={out['verdict_head_sha'][:12]}")
             return out
         if verdict == "pass":
-            # Issue #5270：pass + head 一致时先识别工序类意图；rebase/squash 等
-            # 不改代码的交办放行（保留 head 一致前提），其余仍按「已审完」阻断。
             procedure = detect_procedure_intent(dispatch_payload or {})
             if procedure:
                 out["procedure_intent"] = procedure
@@ -810,8 +722,6 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                 log.info(f"qa verdict guard: procedure dispatch allowed pr=#{_pr} "
                          f"verdict_seq={out['verdict_seq']} intent={procedure}")
                 return out
-            # Issue #6909：同 head 上晚于旧 pass 的新结论（verdict 非 pass 或仍含
-            # 未解决 Required）覆盖旧 pass，放行 coding 整改派发并携带新 Required。
             _anchor = {"seq": out["verdict_seq"],
                        "head_sha": out["verdict_head_sha"],
                        "created_at": out["verdict_created_at"]}
@@ -859,8 +769,6 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                 return out
             out["action"] = "block"
             out["reason"] = REASON_VERDICT_ALIGNED
-            # Issue #6406：已对齐仍拒绝的断言日志——记录判定源与 transfer 诊断，
-            # 便于定位「worktree 已对齐却被拒」的误判来源。
             log.warning(
                 f"qa verdict guard assertion: aligned head still rejected pr=#{_pr} "
                 f"verdict_seq={out['verdict_seq']} "

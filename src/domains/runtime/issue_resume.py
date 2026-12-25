@@ -14,25 +14,12 @@ from src.kernel.owner_db import db_pair
 
 def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = None,
                       resume_stage: str = "") -> dict:
-    """把 cancelled/failed 需求恢复到 processing 并按最后完成节点的 next 续派。
-
-    两个入口共用：HTTP ``POST /api/issues/{id}/resume``（经 ``to_thread``）与 Issue
-    评论 ``/resume``/``恢复任务``（同步直调）。返回
-    ``{"affected", "resume_stage", "dispatch", "replayed", "error_status", "error_detail"}``。
-    ``dispatch`` 为 ``ok``/``skipped``/``failed``；失败时 ``error_status``/``error_detail``
-    供 HTTP 入口映射 HTTPException（打点由入口层完成），评论入口只看 dispatch。
-
-    ``issue_id`` 仅用于无 ``repo_key``/``issue_number`` 的历史单行（按主键恢复）。
-    ``resume_stage`` 非空且命中流水线节点时显式指定重派节点（failed 终态从失败节点恢复）。
-    """
     db, db_lock = db_pair("runtime")
     affected = 0
     _terminal_rows = []
     with db_lock:
         c = db.cursor()
         if repo_key and issue_number:
-            # Issue #1741：同一 repo_key+issue_number 多行全量幂等恢复（只改状态，不插新卡）。
-            # Issue #4238：failed 与 cancelled 同走恢复入口，恢复后回到 processing 并重派。
             c.execute(
                 "SELECT id, status, completed_reason, completed_at FROM issue "
                 "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",
@@ -94,7 +81,6 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
         return out
 
     def _rollback_terminal_rows() -> None:
-        """派发失败时把本恢复动作改过的行回滚原终态。"""
         if not _terminal_rows:
             return
         try:
@@ -108,8 +94,6 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
         except Exception as _rbe:
             log.warning(f"Issue {repo_key}/#{issue_number} rollback terminal rows failed: {_rbe}")
 
-    # Issue #6900：续办派发与 events 重派同源（resolve_a2a_dispatch_target + dispatch_a2a）；
-    # verified=False 短路不发 POST，阶段仅在派发成功后推进，失败按行回滚原终态。
     _source = ""
     _candidate_base = ""
     try:
@@ -166,7 +150,6 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
                 "upstream_body": str(_a2a_result)[:500]}
             return out
         out["dispatch"] = "ok"
-        # 派发成功后才推进阶段（杜绝「阶段前移但无下游事件」）。
         set_issue_stage(repo_key, _issue_id, _resume_stage, "resume")
         log.info(f"Issue {repo_key}/#{issue_number} resumed → re-dispatched to stage={_resume_stage}")
     except _a2ad.A2ADispatchError as _de:
@@ -188,7 +171,7 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
         out["error_status"] = _code
         out["error_detail"] = _detail
         return out
-    except Exception as _e:  # 未分类异常归本端 5xx（传输层）
+    except Exception as _e:
         _rollback_terminal_rows()
         _reason = f"续办重派派发异常（传输层）：{type(_e).__name__}: {str(_e)[:200]}"
         log.error(f"Issue {repo_key}/#{issue_number} resume re-dispatch exception "
@@ -201,7 +184,6 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
             "upstream_status": 0}
         return out
 
-    # Issue #5304：把终态期间收到的用户追补消息按 seq 去重补投给恢复目标 agent。
     try:
         _replay = replay_terminal_comments(repo_key, _issue_id, _resume_stage, _scene_id)
         out["replayed"] = int(_replay.get("replayed") or 0)

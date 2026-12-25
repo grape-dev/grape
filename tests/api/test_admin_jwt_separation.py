@@ -1,9 +1,3 @@
-"""admin token 使用独立签名密钥：JWT_SECRET 泄露不能伪造管理员 JWT。
-
-管理员签名密钥与用户面同构：security.json ``admin_jwt.secret_keys`` + ``kid_current``
-轮换池 > env ``ADMIN_JWT_SECRET``（无 kid 回退）> 开发/测试域分离哈希；池解析/校验
-按原始配置值缓存，配置或 env 变化即失效。
-"""
 import hashlib
 import time
 
@@ -18,7 +12,6 @@ _ENV_ADMIN_SECRET = "e" * 40
 
 
 def _set_admin_config(monkeypatch, pool: str, kid_current: str):
-    """把 security.json 的 admin_jwt 配置注入（_load 受控，不落盘）。"""
     from src.kernel import security_config as sc
     monkeypatch.setattr(sc, "_load", lambda: {
         "admin_jwt": {"secret_keys": pool, "kid_current": kid_current},
@@ -27,7 +20,6 @@ def _set_admin_config(monkeypatch, pool: str, kid_current: str):
 
 @pytest.fixture(autouse=True)
 def _reset_admin_key_cache():
-    """管理端密钥缓存按原始值键控；逐用例清空，避免跨用例命中影响轮换/计数断言。"""
     ju._clear_admin_key_caches()
     yield
     ju._clear_admin_key_caches()
@@ -76,7 +68,6 @@ def test_admin_refresh_token_rejected_when_signed_with_normal_jwt_secret():
 
 
 def test_admin_refresh_rejects_missing_account(monkeypatch):
-    """账号已不存在：refresh 与 require_admin 同口径 fail-closed 401 USER_NOT_FOUND。"""
     from fastapi import HTTPException
     from starlette.responses import Response
     from src.domains.mgmt.admin import db as admin_db
@@ -93,7 +84,6 @@ def test_admin_refresh_rejects_missing_account(monkeypatch):
 
 
 def test_admin_refresh_returns_503_when_auth_state_unavailable(monkeypatch):
-    """查库异常：refresh 返回 503 ADMIN_AUTH_UNAVAILABLE（不回落成 401 或放行）。"""
     from fastapi import HTTPException
     from starlette.responses import Response
     from src.domains.mgmt.admin import db as admin_db
@@ -113,7 +103,6 @@ def test_admin_refresh_returns_503_when_auth_state_unavailable(monkeypatch):
 
 
 def test_admin_refresh_rejects_revoked_token_version(monkeypatch):
-    """库内 token_version 已变：refresh 401 SESSION_EXPIRED，不续签。"""
     from fastapi import HTTPException
     from starlette.responses import Response
     from src.domains.mgmt.admin import db as admin_db
@@ -132,7 +121,6 @@ def test_admin_refresh_rejects_revoked_token_version(monkeypatch):
 
 
 def test_admin_refresh_issues_username_from_db_state(monkeypatch):
-    """库内 username 是权威值；刷新轮换后新 token 携带库内 username 与当前版本。"""
     from starlette.responses import Response
     from src.domains.mgmt.admin import db as admin_db
     from src.domains.mgmt.admin.routes import admin_refresh
@@ -151,10 +139,8 @@ def test_admin_refresh_issues_username_from_db_state(monkeypatch):
     assert "scope" not in payload
 
 
-# ── admin_jwt 轮换池（与用户 JWT 同构）────────────────────────────────────
 
 def test_admin_token_signed_with_config_pool_carries_kid(monkeypatch):
-    """config 轮换池签发：access/refresh 带当前 kid 并可验签。"""
     monkeypatch.delenv("ADMIN_JWT_SECRET", raising=False)
     _set_admin_config(monkeypatch, f"k1:{_POOL_SECRET_A}", "k1")
 
@@ -178,7 +164,6 @@ def test_config_pool_takes_priority_over_env_admin_secret(monkeypatch):
     token = ju.create_access_token("1", "admin", 1, role="admin")
     assert ju.verify_access_token(token)["kid"] == "k1"
 
-    # 带 kid 的 token 只查轮换池：用 env 密钥签同 kid 的伪造 token 被拒
     now = int(time.time())
     forged = jose_jwt.encode({
         "sub": "1", "username": "admin", "type": "access", "ver": 1,
@@ -188,7 +173,6 @@ def test_config_pool_takes_priority_over_env_admin_secret(monkeypatch):
 
 
 def test_admin_key_rotation_keeps_old_kid_then_revokes(monkeypatch):
-    """轮换：旧 kid 保留在池内时旧 token 有效，移除旧 kid 后旧 token 失效。"""
     monkeypatch.delenv("ADMIN_JWT_SECRET", raising=False)
     _set_admin_config(monkeypatch, f"k1:{_POOL_SECRET_A}", "k1")
     old_access = ju.create_access_token("1", "admin", 1, role="admin")
@@ -212,7 +196,6 @@ def test_admin_key_rotation_keeps_old_kid_then_revokes(monkeypatch):
 
 
 def test_legacy_env_token_without_kid_still_verifies_during_migration(monkeypatch):
-    """无 kid 旧 token 回退 env 密钥：迁移期即使已配轮换池也仍可验，撤 env 后失效。"""
     monkeypatch.setenv("ADMIN_JWT_SECRET", _ENV_ADMIN_SECRET)
     _set_admin_config(monkeypatch, f"k1:{_POOL_SECRET_A}", "k1")
     now = int(time.time())
@@ -228,17 +211,16 @@ def test_legacy_env_token_without_kid_still_verifies_during_migration(monkeypatc
     assert ju.verify_access_token(legacy_access)["role"] == "admin"
     assert ju.verify_refresh_token(legacy_refresh)["role"] == "admin"
 
-    # 无 kid 只认 env/开发密钥，不查轮换池：撤掉 env 后旧 token 失效
     monkeypatch.delenv("ADMIN_JWT_SECRET", raising=False)
     assert ju.verify_access_token(legacy_access) is None
     assert ju.verify_refresh_token(legacy_refresh) is None
 
 
 @pytest.mark.parametrize("kid,signing_secret", [
-    ("k-unknown", _POOL_SECRET_A),     # 未知 kid：即使签名值是池内某把 secret 也拒
-    ("k-unknown", _ENV_ADMIN_SECRET),  # 未知 kid：不回退 env
-    ("k1", _ENV_ADMIN_SECRET),         # 已知 kid 但用 env 密钥签 → 只查池，拒
-    ("k1", "z" * 40),                  # 已知 kid 但密钥错误 → 拒
+    ("k-unknown", _POOL_SECRET_A),
+    ("k-unknown", _ENV_ADMIN_SECRET),
+    ("k1", _ENV_ADMIN_SECRET),
+    ("k1", "z" * 40),
 ])
 def test_admin_token_with_invalid_kid_rejected(monkeypatch, kid, signing_secret):
     monkeypatch.setenv("ADMIN_JWT_SECRET", _ENV_ADMIN_SECRET)
@@ -266,7 +248,6 @@ def test_admin_token_with_invalid_kid_rejected(monkeypatch, kid, signing_secret)
     ("k1-" + "a" * 40, "k1"),
 ])
 def test_admin_signing_key_rejects_invalid_config_pool(monkeypatch, pool, kid_current):
-    """轮换池配置错误必须报错，不得静默回退 env。"""
     monkeypatch.setenv("ADMIN_JWT_SECRET", _ENV_ADMIN_SECRET)
     _set_admin_config(monkeypatch, pool, kid_current)
     with pytest.raises(RuntimeError):
@@ -276,7 +257,6 @@ def test_admin_signing_key_rejects_invalid_config_pool(monkeypatch, pool, kid_cu
 
 
 def test_legacy_no_kid_token_rejected_in_production_without_env(monkeypatch):
-    """生产判据下无 env：无 kid 旧 token 不得回退开发域分离哈希。"""
     monkeypatch.delenv("ADMIN_JWT_SECRET", raising=False)
     _set_admin_config(monkeypatch, f"k1:{_POOL_SECRET_A}", "k1")
     dev_secret = hashlib.sha256(
@@ -290,16 +270,13 @@ def test_legacy_no_kid_token_rejected_in_production_without_env(monkeypatch):
     monkeypatch.setenv("DEVOPS_DB_NAME", "sample_prod_db")
     assert ju.verify_access_token(legacy) is None
 
-    # 模拟开发/测试（无生产判据）：同一 token 回退开发域分离哈希仍可验
     from src.kernel import security_config as sc
     monkeypatch.setattr(sc, "dev_envelope_forbidden_reasons", lambda: [])
     assert ju.verify_access_token(legacy)["role"] == "admin", "开发/测试仍兼容开发密钥旧 token"
 
 
-# ── 管理端密钥解析/校验缓存 ────────────────────────────────────────────────
 
 def _count_admin_pool_work(monkeypatch):
-    """包装 parser/校验函数并计数：缓存命中时这些函数不会被调用。"""
     real_parse = ju.parse_secret_pool
     real_validate_pool = ju._admin_validate_signing_pool
     real_validate_env = ju._admin_validate_env_key
@@ -325,7 +302,6 @@ def _count_admin_pool_work(monkeypatch):
 
 
 def test_admin_pool_parse_and_validation_cached(monkeypatch):
-    """两次签发只解析/校验一次；验签/读池/兼容包装走缓存；配置变化自动失效。"""
     monkeypatch.delenv("ADMIN_JWT_SECRET", raising=False)
     counts = _count_admin_pool_work(monkeypatch)
     _set_admin_config(monkeypatch, f"k1:{_POOL_SECRET_A}", "k1")
@@ -335,7 +311,6 @@ def test_admin_pool_parse_and_validation_cached(monkeypatch):
     assert counts["parse"] == [f"k1:{_POOL_SECRET_A}"]
     assert counts["validate"] == ["k1"], "池校验只在缓存未命中时执行一次"
 
-    # 验签、兼容包装、读池均命中缓存：不重复解析、不重复全量校验
     assert ju.verify_access_token(t1)["kid"] == "k1"
     assert ju.verify_access_token(t2)["kid"] == "k1"
     assert ju._admin_signing_secret() == _POOL_SECRET_A
@@ -343,7 +318,6 @@ def test_admin_pool_parse_and_validation_cached(monkeypatch):
     assert err == "" and pool == {"k1": _POOL_SECRET_A}
     assert len(counts["parse"]) == 1 and len(counts["validate"]) == 1
 
-    # 未知 kid 仍拒绝，且不触发重新解析/校验
     now = int(time.time())
     unknown = jose_jwt.encode({
         "sub": "1", "username": "admin", "type": "access", "ver": 1,
@@ -352,14 +326,12 @@ def test_admin_pool_parse_and_validation_cached(monkeypatch):
     assert ju.verify_access_token(unknown) is None
     assert len(counts["parse"]) == 1 and len(counts["validate"]) == 1
 
-    # 返回的 dict 是副本：调用方修改不污染缓存
     pool.clear()
     pool["k1"] = "tampered"
     pool2, err2 = ju._admin_secret_pool()
     assert err2 == "" and pool2 == {"k1": _POOL_SECRET_A}
     assert ju.verify_access_token(t1)["kid"] == "k1"
 
-    # 配置变化（池 + kid_current）→ 重新解析与校验；旧 kid 在池内仍可验
     _set_admin_config(monkeypatch,
                       f"k1:{_POOL_SECRET_A},k2:{_POOL_SECRET_B}", "k2")
     t3 = ju.create_access_token("3", "admin", 1, role="admin")
@@ -370,7 +342,6 @@ def test_admin_pool_parse_and_validation_cached(monkeypatch):
     assert ju.verify_access_token(t1)["kid"] == "k1"
     assert len(counts["parse"]) == 2 and len(counts["validate"]) == 2
 
-    # 仅 kid_current 变化 → 复用池解析缓存（不再 parse），但签发校验按新 key 重算
     _set_admin_config(monkeypatch,
                       f"k1:{_POOL_SECRET_A},k2:{_POOL_SECRET_B}", "k1")
     t4 = ju.create_access_token("4", "admin", 1, role="admin")
@@ -380,7 +351,6 @@ def test_admin_pool_parse_and_validation_cached(monkeypatch):
 
 
 def test_admin_env_and_dev_fallback_cache_invalidation(monkeypatch):
-    """env 回退按 env 原值缓存并随 env 变化失效；开发回退不缓存。"""
     from src.kernel import security_config as sc
     counts = _count_admin_pool_work(monkeypatch)
     _set_admin_config(monkeypatch, "", "")
@@ -406,7 +376,6 @@ def test_admin_env_and_dev_fallback_cache_invalidation(monkeypatch):
         ju.create_access_token("4", "admin", 1, role="admin")
     assert counts["env"][-1] == "short", "短 env 的校验结果同样缓存"
 
-    # 开发回退不缓存：无池无 env 时每次现算域分离哈希
     monkeypatch.delenv("ADMIN_JWT_SECRET", raising=False)
     dev_calls = []
     real_dev = ju._admin_dev_secret
@@ -419,7 +388,6 @@ def test_admin_env_and_dev_fallback_cache_invalidation(monkeypatch):
 
 
 def test_invalid_admin_pool_result_is_cached(monkeypatch):
-    """非法池的解析/校验失败结果也缓存，重复调用不重复 parse/校验。"""
     monkeypatch.delenv("ADMIN_JWT_SECRET", raising=False)
     counts = _count_admin_pool_work(monkeypatch)
     _set_admin_config(monkeypatch, f"k1:{'a' * 31}", "k1")
@@ -429,7 +397,6 @@ def test_invalid_admin_pool_result_is_cached(monkeypatch):
             ju.create_access_token("1", "admin", 1, role="admin")
     assert len(counts["parse"]) == 1 and len(counts["validate"]) == 1
 
-    # 解析失败同样缓存（不再进入池校验）
     _set_admin_config(monkeypatch,
                       f"k1:{_POOL_SECRET_A},k1:{_POOL_SECRET_B}", "k1")
     for _ in range(2):
@@ -438,10 +405,8 @@ def test_invalid_admin_pool_result_is_cached(monkeypatch):
     assert len(counts["parse"]) == 2 and len(counts["validate"]) == 1
 
 
-# ── 运行时/热加载材料独立性（C-03/R-02）──────────────────────────────────
 
 def test_admin_runtime_hot_reload_rejects_pool_reusing_jwt_secret(monkeypatch):
-    """热改池为 a1:<JWT_SECRET>：签发抛错，旧/伪造 admin token 均拒绝验签。"""
     monkeypatch.delenv("JWT_SECRET", raising=False)
     monkeypatch.delenv("ADMIN_JWT_SECRET", raising=False)
     monkeypatch.setenv("DEVOPS_DB_NAME", "sample_prod_db")
@@ -449,7 +414,6 @@ def test_admin_runtime_hot_reload_rejects_pool_reusing_jwt_secret(monkeypatch):
     old = ju.create_access_token("1", "admin", 1, role="admin")
     assert ju.verify_access_token(old)["kid"] == "k1"
 
-    # 热改：JWT_SECRET 与 admin 池 secret 相同（同 kid 保留），旧 token 仍带该 kid
     monkeypatch.setenv("JWT_SECRET", _POOL_SECRET_A)
     _set_admin_config(monkeypatch, f"k1:{_POOL_SECRET_A}", "k1")
     with pytest.raises(RuntimeError) as ei:
@@ -467,7 +431,6 @@ def test_admin_runtime_hot_reload_rejects_pool_reusing_jwt_secret(monkeypatch):
 
 
 def test_admin_runtime_rejects_env_reusing_jwt_secret(monkeypatch):
-    """env ADMIN_JWT_SECRET 复用 JWT_SECRET：签发抛错，无 kid 伪造 token 拒绝。"""
     monkeypatch.delenv("ADMIN_JWT_SECRET", raising=False)
     monkeypatch.setenv("JWT_SECRET", _POOL_SECRET_A)
     monkeypatch.setenv("ADMIN_JWT_SECRET", _POOL_SECRET_A)
@@ -486,7 +449,6 @@ def test_admin_runtime_rejects_env_reusing_jwt_secret(monkeypatch):
 
 
 def test_admin_runtime_rejects_admin_pool_reusing_jwt_pool(monkeypatch):
-    """admin 池 secret 复用 security.json jwt.secret_keys：签发/验签 fail-closed。"""
     from src.kernel import security_config as sc
     monkeypatch.delenv("ADMIN_JWT_SECRET", raising=False)
     monkeypatch.setenv("JWT_SECRET", "j" * 40)
@@ -508,7 +470,6 @@ def test_admin_runtime_rejects_admin_pool_reusing_jwt_pool(monkeypatch):
 
 
 def test_admin_runtime_material_validation_cached_and_invalidated(monkeypatch):
-    """材料校验按原始值缓存：同输入只算一次；JWT_SECRET 变化使缓存失效并拒绝。"""
     from src.kernel import security_config as sc
 
     calls = []
@@ -537,7 +498,6 @@ def test_admin_runtime_material_validation_cached_and_invalidated(monkeypatch):
 
 
 def test_admin_pool_runtime_rejects_jwt_secret_reuse(monkeypatch):
-    """运行期签发路径与启动门禁同口径：admin_jwt 池复用 JWT_SECRET 必须拒绝。"""
     monkeypatch.setenv("JWT_SECRET", "j" * 64)
     _set_admin_config(monkeypatch, f"k1:{'j' * 64}", "k1")
     with pytest.raises(RuntimeError, match="JWT_SECRET"):
@@ -547,7 +507,6 @@ def test_admin_pool_runtime_rejects_jwt_secret_reuse(monkeypatch):
 
 
 def test_admin_env_runtime_rejects_jwt_secret_reuse(monkeypatch):
-    """env 回退路径：ADMIN_JWT_SECRET 与 JWT_SECRET 相同同样拒绝。"""
     monkeypatch.setenv("JWT_SECRET", "j" * 64)
     monkeypatch.setenv("ADMIN_JWT_SECRET", "j" * 64)
     _set_admin_config(monkeypatch, "", "")
@@ -558,7 +517,6 @@ def test_admin_env_runtime_rejects_jwt_secret_reuse(monkeypatch):
 
 
 def test_admin_pool_runtime_rejects_jwt_pool_reuse_after_reload(monkeypatch):
-    """jwt.secret_keys 热加载后与 admin 池撞值：admin 校验缓存失效并拒绝。"""
     from src.kernel import security_config as sc
     monkeypatch.delenv("JWT_SECRET", raising=False)
     secret = "x" * 40
@@ -578,7 +536,6 @@ def test_admin_pool_runtime_rejects_jwt_pool_reuse_after_reload(monkeypatch):
 
 
 def test_admin_verify_rejects_pool_reusing_jwt_secret(monkeypatch):
-    """验签路径：kid 命中但池密钥复用 JWT_SECRET 时不得放行。"""
     monkeypatch.setenv("JWT_SECRET", "j" * 64)
     now = int(time.time())
     forged = jose_jwt.encode({

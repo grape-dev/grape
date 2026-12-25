@@ -1,10 +1,3 @@
-"""Issue #2792 切片 4：`POST /api/tasks/complete` 用户态外部执行结论上报（集成 seam）。
-
-Spec（评论 id 201190348）实现路径 4 / 验收①④：外部执行者（用户态、无 task_id）
-带 issue + 节点 + 结论上报时，结论写成**对应节点事件**（`source=external`、
-`status=completed`），并按 `(issue, node, session)` 幂等；重复上报不产生重复事件、
-不覆盖终态；既有会话 token（`tk_`）路径零回归。
-"""
 from __future__ import annotations
 
 import json
@@ -99,7 +92,6 @@ def _external_body(**over) -> dict:
 
 
 def test_external_report_writes_node_event():
-    """外部结论落为对应节点事件：agent_type=node、source=external、completed。"""
     ctx = _user_with_repo()
     r = _post(ctx["jwt"], _external_body())
     assert r.status_code == 200, r.text
@@ -122,7 +114,6 @@ def test_external_report_writes_node_event():
 
 
 def test_repeat_report_is_idempotent_and_keeps_first_conclusion():
-    """同 (issue,node,session) 重复上报：不产生重复事件、不覆盖原结论（验收④）。"""
     ctx = _user_with_repo()
     assert _post(ctx["jwt"], _external_body()).status_code == 200
     again = _post(ctx["jwt"], _external_body(conclusion="后到的另一份结论"))
@@ -135,7 +126,6 @@ def test_repeat_report_is_idempotent_and_keeps_first_conclusion():
 
 
 def test_different_session_writes_its_own_event():
-    """换会话是另一份独立结论：按 (issue,node,session) 三元区分，不误判重复。"""
     ctx = _user_with_repo()
     assert _post(ctx["jwt"], _external_body()).status_code == 200
     other = _post(ctx["jwt"], _external_body(session_id="sess-ext-2", node="coding",
@@ -146,7 +136,6 @@ def test_different_session_writes_its_own_event():
 
 
 def test_user_without_repo_access_is_forbidden():
-    """防 IDOR：非本人托管仓库不得写入节点事件。"""
     ctx = _user_with_repo(managed=False)
     r = _post(ctx["jwt"], _external_body())
     assert r.status_code == 403, r.text
@@ -154,7 +143,6 @@ def test_user_without_repo_access_is_forbidden():
 
 
 def test_missing_targets_still_rejected():
-    """既没有 task_id 也没有 issue+node → 维持原 400（不含模糊写入）。"""
     ctx = _user_with_repo()
     r = _post(ctx["jwt"], {"result_text": "x"})
     assert r.status_code == 400, r.text
@@ -162,7 +150,6 @@ def test_missing_targets_still_rejected():
 
 
 def test_session_token_path_still_completes_task_without_external_event():
-    """会话 token 既有路径零回归：仍按 session_key 收尾，不因带 issue/node 转外部上报。"""
     with db_lock:
         db.cursor().execute(
             "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, repo_key, agent_type, "

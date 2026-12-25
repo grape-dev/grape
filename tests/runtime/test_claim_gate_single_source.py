@@ -1,7 +1,3 @@
-﻿"""鍙棰嗗垽瀹氬崟涓€鐪熸簮锛歨alf-open / COALESCE(runtime_id,0) / disk 椤哄簭銆?
-devbox 鍏ㄩ摼鏆撮湶涓ゅ琛屼负锛氫换鍔¤ redispatch 鍚?runtime_id 鍙惤 NULL/0锛宑laim-by-tag
-鐨?SQL 鍙 ``runtime_id=0``锛圢ULL 琛屾案杩滀笉鏄€欓€夛級锛涘悓涓€寮曟搸鍦?claim_by_tag 琚?``_has_verified_executor`` 鎷掋€佸湪瀹氬悜 claim/閲嶆淳閲屽張琚斁琛岋紝鍙嶄箣浜︾劧銆?``claim_gate`` 鎶婂垽瀹氭敹鏁涗负銆屽悗绔彲鐢ㄦ€?half-open) 鈫?鎵ц鍣?鈫?瀹归噺 鈫?璺敱 鈫?selector
-鈫?纾佺洏銆嶏紝涓変釜鍏ュ彛鍏辩敤锛涜繖閲岃鐩栦笁鏉￠獙鏀惰竟鐣屻€?"""
 import json
 import uuid
 from datetime import datetime, timedelta, timezone

@@ -1,17 +1,3 @@
-"""Issue #539 回归测试：pipeline 需求级业务状态（pending_review）+ SRE 任务/结果引用。
-
-背景（真实样本 #428）：SRE 完成后需求进入 pending_review，而 pipeline 顶层
-status=completed 仅表示「事件执行结束」，使用者误认为需求与生产发布已完成。
-
-覆盖场景（Spec 验收标准）：
-1. pending_review：pipeline 可识别「待人工确认」，SRE 段含验收结论引用；
-2. 验收失败：SRE 任务 failed，task_ref.task_status 显式标注；
-3. 取消：review_status=cancelled；
-4. 生产已完成：review_status=completed；
-5. 生产尚未开始：review_status=in_progress，在途任务 result_ref=pending；
-6. 旧字段兼容性：旧字段语义与结构不变，新增字段可选（无任务 → 显式 unavailable）；
-7. 脱敏：result_text 摘要不含 token/凭据。
-"""
 import os
 import sys
 import json
@@ -54,8 +40,6 @@ def setup_module():
     except Exception:
         pass
     _clean()
-    # issues_pipeline_detail（按 issue.id）走 check_repo_access：
-    # 需 managed_repos + user_repos 关联（同 test_api_routes 口径）
     with db_lock:
         c = db.cursor()
         c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id) "
@@ -70,7 +54,6 @@ def teardown_module():
 
 
 def _clean():
-    """清测试数据行（保留 managed_repos/user_repos 权限行，teardown 再收尾）。"""
     with db_lock:
         c = db.cursor()
         for t in ("events", "issue_state", "issue", "agent_tasks"):
@@ -146,14 +129,12 @@ def _get_pipeline(number):
     return client.get(f"/api/issues/{OWNER}/{REPO}/{number}/pipeline", headers=_headers)
 
 
-# ===================== 纯函数单测 =====================
 
 class TestDeriveReviewStatus:
     def test_pending_review(self):
         from src.domains.runtime.pipeline_status import derive_review_status
         assert derive_review_status("pending_review", "pending_review") == "pending_review"
         assert derive_review_status("sre", "pending_review") == "pending_review"
-        # Issue #1599：status 为唯一事实源，stage=pending_review 不再单独判待审核
         assert derive_review_status("pending_review", "") == "in_progress"
         assert derive_review_status("pending_review", "processing") == "in_progress"
         assert derive_review_status("pending_review", "awaiting_input") == "awaiting_input"
@@ -206,7 +187,6 @@ class TestResultSummary:
         assert out.endswith("...")
 
 
-# ===================== 场景 1：pending_review（真实样本 #428 复刻） =====================
 
 class TestPendingReviewScenario:
     def test_pending_review_with_sre_result(self):
@@ -224,15 +204,12 @@ class TestPendingReviewScenario:
             r = _get_pipeline(101)
             assert r.status_code == 200
             d = r.json()
-            # 旧字段语义不变：顶层 status=completed 仅表示事件执行结束
             assert d["status"] == "completed"
             assert d["issue"]["number"] == 101
             assert isinstance(d["segments"], list) and len(d["segments"]) == 5
-            # 新增需求级业务状态：可识别「待人工确认」
             assert d["review_status"] == "pending_review"
             assert d["issue_stage"] == "pending_review"
             assert d["issue_task_status"] == "pending_review"
-            # SRE 段含任务引用与验收结论引用
             sre_seg = [s for s in d["segments"] if s["agent"] == "sre"][-1]
             tr = sre_seg["output"]["task_ref"]
             assert tr["task_id"] == sre_task
@@ -241,7 +218,6 @@ class TestPendingReviewScenario:
             rr = sre_seg["output"]["result_ref"]
             assert rr["status"] == "available"
             assert "验收通过" in rr["summary"]
-            # 无任务关联的段（vod 等事件型）显式标注 unavailable
             vod_seg = [s for s in d["segments"] if s["agent"] == "vod"][-1]
             assert vod_seg["output"]["task_ref"]["task_id"] is None
             assert vod_seg["output"]["task_ref"]["task_status"] == "unavailable"
@@ -288,7 +264,6 @@ class TestPendingReviewScenario:
             _clean()
 
 
-# ===================== 场景 2：验收失败 =====================
 
 class TestAcceptanceFailedScenario:
     def test_sre_task_failed_no_result(self):
@@ -298,10 +273,8 @@ class TestAcceptanceFailedScenario:
         try:
             r = _get_pipeline(111)
             d = r.json()
-            # 需求仍在流水线（验收失败 → 打回/待处理），不是 completed
             assert d["review_status"] == "in_progress"
             sre_seg = [s for s in d["segments"] if s["agent"] == "sre"][-1]
-            # 任务状态显式标注 failed；无结果 → unavailable（不泄漏 errors/stderr）
             assert sre_seg["output"]["task_ref"]["task_status"] == "failed"
             assert sre_seg["output"]["result_ref"]["status"] == "unavailable"
             assert "summary" not in sre_seg["output"]["result_ref"]
@@ -323,7 +296,6 @@ class TestAcceptanceFailedScenario:
             _clean()
 
 
-# ===================== 场景 3：取消 =====================
 
 class TestCancelledScenario:
     def test_cancelled(self):
@@ -331,14 +303,12 @@ class TestCancelledScenario:
         _mk_event(121, "coding", status="cancelled")
         try:
             d = _get_pipeline(121).json()
-            # 旧字段：最后事件执行状态
             assert d["status"] == "cancelled"
             assert d["review_status"] == "cancelled"
         finally:
             _clean()
 
 
-# ===================== 场景 4：生产已完成 =====================
 
 class TestCompletedScenario:
     def test_production_completed(self):
@@ -354,7 +324,6 @@ class TestCompletedScenario:
             _clean()
 
 
-# ===================== 场景 5：生产尚未开始 =====================
 
 class TestNotStartedScenario:
     def test_in_progress_no_sre(self):
@@ -364,7 +333,7 @@ class TestNotStartedScenario:
             d = _get_pipeline(141).json()
             assert d["review_status"] == "in_progress"
             segs = [s for s in d["segments"] if s["agent"] == "sre"]
-            assert segs == []  # SRE 尚未开始
+            assert segs == []
         finally:
             _clean()
 
@@ -375,14 +344,12 @@ class TestNotStartedScenario:
         try:
             d = _get_pipeline(142).json()
             sre_seg = [s for s in d["segments"] if s["agent"] == "sre"][-1]
-            # 在途任务 → pending 显式枚举
             assert sre_seg["output"]["result_ref"]["status"] == "pending"
             assert sre_seg["output"]["task_ref"]["task_status"] == "running"
         finally:
             _clean()
 
 
-# ===================== 场景 6：旧字段兼容性 =====================
 
 class TestBackwardCompatibility:
     def test_old_fields_unchanged_and_new_fields_optional(self):
@@ -390,24 +357,19 @@ class TestBackwardCompatibility:
         seq = _mk_event(151, "qa", status="completed")
         try:
             d = _get_pipeline(151).json()
-            # 旧顶层字段语义与结构不变
             for k in ("issue", "summary", "status", "segments"):
                 assert k in d
-            # 旧 output 字段不变
             out = d["segments"][-1]["output"]
             for k in ("conclusion", "next_step", "actions", "artifacts", "issue_summary"):
                 assert k in out
-            # 新增字段可选存在，无任务 → 显式 unavailable 枚举（非空值/缺省）
             assert d["review_status"] == "in_progress"
             assert out["task_ref"] == {"task_id": None, "task_status": "unavailable", "query_path": ""}
             assert out["result_ref"] == {"status": "unavailable"}
-            # 事件 seq 与任务 event_seq 不匹配 → 仍 unavailable
             assert seq > 0
         finally:
             _clean()
 
     def test_issue_without_issue_row_falls_back(self):
-        # 无 issue 卡片行、仅有事件：review_status 显式 unknown，不报错
         _mk_event(152, "coding", status="completed")
         try:
             r = _get_pipeline(152)
@@ -418,7 +380,6 @@ class TestBackwardCompatibility:
             _clean()
 
 
-# ===================== 场景 7：脱敏 =====================
 
 class TestNoSensitiveLeak:
     def test_result_summary_redacted_in_pipeline(self):
@@ -436,7 +397,6 @@ class TestNoSensitiveLeak:
             assert rr["status"] == "available"
             assert "tk_abcdef1234567890" not in json.dumps(rr, ensure_ascii=False)
             assert "[REDACTED]" in rr["summary"]
-            # result_ref 仅引用+摘要，不内嵌全量 result_text
             assert "result_text" not in rr
         finally:
             _clean()

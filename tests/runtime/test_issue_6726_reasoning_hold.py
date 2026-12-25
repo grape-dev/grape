@@ -1,10 +1,3 @@
-"""Issue #6726：reasoning 持续流式不得走 REQUEUE → EXHAUSTED → FAILED。
-
-现场 seq=223417 / task=t_ceb8f9b64d49：有效进展 271.55s（阈值 90s 档、豁免上限 270s），
-reasoning 仍在流式、runtime 心跳存活，却被 NO_PROGRESS_REQUEUE → EXHAUSTED → FAILED 判死。
-本用例锁定：reasoning_active=true 时只留诊断，不计 requeues；真挂起（无心跳 + 无工具活动
-+ 无 reasoning）才按重派上限收口。
-"""
 
 import json
 import os
@@ -18,8 +11,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.engine import scheduler  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.engine import scheduler
 
 _RK = "gitcode:issue6726/reasoning-hold"
 _SEQ = 96726
@@ -129,7 +122,6 @@ def _diag(raw, code):
 
 
 def test_reasoning_streaming_beyond_exemption_held(monkeypatch):
-    """回放 seq=223417：阈值 90s、豁免 270s、有效进展 271s、reasoning 仍在流式、心跳存活。"""
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_TIMEOUT", "90")
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "1")
     _seed_runtime(last_seen_secs_ago=10)
@@ -152,11 +144,6 @@ def test_reasoning_streaming_beyond_exemption_held(monkeypatch):
 
 
 def test_reasoning_active_with_repeated_steps_not_requeued(monkeypatch):
-    """reasoning 窗内流式 + 8 步同指纹工具：reasoning_active 为唯一豁免，只写 IDLE 诊断、不重派。
-
-    指纹重复步（#3741）在 reasoning 仍流式时让位于任务总时长预算，否则长推理流会被
-    NO_PROGRESS_REQUEUE 误杀。
-    """
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_TIMEOUT", "90")
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "1")
     _seed_runtime(last_seen_secs_ago=5)
@@ -179,7 +166,6 @@ def test_reasoning_active_with_repeated_steps_not_requeued(monkeypatch):
 
 
 def test_true_hang_without_reasoning_still_finalizes(monkeypatch):
-    """真挂起三条件齐备（无心跳 + 无工具活动 + 无 reasoning）→ 上限耗尽收口 failed。"""
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_TIMEOUT", "60")
     monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "1")
     _seed_runtime(last_seen_secs_ago=0)

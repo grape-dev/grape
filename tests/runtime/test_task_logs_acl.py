@@ -1,9 +1,3 @@
-"""任务日志/差异的读权限 S1–S7（评审第四点：外部提报者能读私有仓任务日志）。
-
-口径：非本人时只放行“仓库管理方”（托管人 / user_repos.is_admin）；
-`check_repo_access` 的“可见仓库”不足以读日志与 diff（提报者也有可见行）。
-判定不出（契约异常/无 repo_key）→ 403 fail-closed。
-"""
 from __future__ import annotations
 
 import pytest
@@ -57,12 +51,11 @@ def test_s5_task_without_repo_and_not_owner_is_rejected(monkeypatch):
 
 
 def test_s6_external_issue_reporter_is_rejected(monkeypatch):
-    """关键回归：提报者能“看见”仓库（check_repo_access 会放行），但不能读日志/diff。"""
     _install(monkeypatch, {"id": "t1", "user_id": "7", "repo_key": "gitee:acme/private"},
              manage=False)
     from src.api import deps
 
-    monkeypatch.setattr(deps, "check_repo_access", lambda u, rk: None)  # 旧口径会放行
+    monkeypatch.setattr(deps, "check_repo_access", lambda u, rk: None)
     with pytest.raises(HTTPException) as ei:
         tl._require_task_access("t1", {"id": "9", "auth_type": "jwt"})
     assert ei.value.status_code == 403

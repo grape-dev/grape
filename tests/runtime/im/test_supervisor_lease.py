@@ -1,8 +1,3 @@
-"""Supervisor 租约键契约测试（Issue #742 §4.2 / PR #857 审查修复项）。
-
-租约获取/释放必须统一走 lease_key(channel_type, installation_id)，
-且 release 的 token 由 Supervisor 自持（不探测 LeaseStore 实现私有属性）。
-"""
 import asyncio
 
 from src.domains.runtime.im.channel import (
@@ -15,7 +10,6 @@ from src.domains.runtime.im.engine.supervisor import Supervisor
 
 
 class FakeLeaseStore:
-    """记录调用的租约替身（无 _held 私有属性可探测）。"""
 
     def __init__(self):
         self.acquired = []
@@ -80,16 +74,15 @@ def test_lease_acquire_uses_lease_key_contract():
 
     async def scenario():
         await sup._scan_once()
-        await asyncio.sleep(0.05)  # 允许 _run 任务走到 PermanentChannelError
+        await asyncio.sleep(0.05)
 
     asyncio.run(scenario())
     expected_key = lease_key("app-1", "feishu")
-    assert leases.acquired == [expected_key]         # 获取走 lease_key()
-    assert leases.released == [(expected_key, f"tok:{expected_key}")]  # 释放同键 + 自持 token
+    assert leases.acquired == [expected_key]
+    assert leases.released == [(expected_key, f"tok:{expected_key}")]
 
 
 def test_graceful_yield_releases_lease():
-    """环让渡（不再归属）→ 拆连接并按 lease_key 释放。"""
     leases = FakeLeaseStore()
     sup = _supervisor(leases)
     sup._running = True
@@ -97,8 +90,8 @@ def test_graceful_yield_releases_lease():
     async def scenario():
         await sup._scan_once()
         await asyncio.sleep(0.05)
-        sup.instances = ["other"]                    # 环迁移：不再归属
-        sup._fingerprints.clear()                    # 允许重扫重建判定
+        sup.instances = ["other"]
+        sup._fingerprints.clear()
         await sup._scan_once()
 
     asyncio.run(scenario())
@@ -107,7 +100,6 @@ def test_graceful_yield_releases_lease():
 
 
 class _RecordingChannel(Channel):
-    """记录 cfg.type 的替身渠道（connect 立即返回，不进入退避循环）。"""
 
     def __init__(self, cfg: ChannelConfig):
         self.cfg = cfg
@@ -126,8 +118,6 @@ class _RecordingChannel(Channel):
 
 
 def test_channel_type_change_rebuilds_with_new_adapter():
-    """安装行 channel_type 被纠正（如回填把 wechat 落成 feishu）时，
-    config 指纹不变也必须拆旧重建，否则错适配器会一直挂着跑（2026-11-10 实障）。"""
     built: list = []
     registry = Registry()
 
@@ -155,7 +145,7 @@ def test_channel_type_change_rebuilds_with_new_adapter():
         await sup._scan_once()
         await asyncio.sleep(0.02)
         assert sup._channels["inst-1"][0].cfg.type == Type.FEISHU
-        state["type"] = "wechat"          # 只改类型，config 完全不变
+        state["type"] = "wechat"
         await sup._scan_once()
         await asyncio.sleep(0.02)
 
@@ -165,8 +155,6 @@ def test_channel_type_change_rebuilds_with_new_adapter():
 
 
 def test_fingerprint_ignores_runtime_cursor():
-    """游标等运行期状态不进指纹：微信 ilink 每轮推进 cursor 都会写 config，
-    若参与指纹就会每轮热重建渠道（channels 反复归零，2026-11-10 实障）。"""
     from src.domains.runtime.im.engine.supervisor import fingerprint
 
     base = {"app_id": "a", "app_secret": "s", "cursor": "c1"}
@@ -177,7 +165,6 @@ def test_fingerprint_ignores_runtime_cursor():
 
 
 def test_kick_wakes_scan_wait_immediately():
-    """凭证保存后不等 30s 扫描窗口：kick 必须立刻触发下一轮扫描。"""
     leases = FakeLeaseStore()
     rounds = []
 
@@ -201,18 +188,17 @@ def test_kick_wakes_scan_wait_immediately():
         return before, after_kick
 
     before, after_kick = asyncio.run(scenario())
-    assert before >= 1                 # 启动即扫一轮
-    assert after_kick > before         # kick 没有等 3600s 窗口
+    assert before >= 1
+    assert after_kick > before
 
 
 def test_kick_before_start_is_noop_not_error():
     sup = Supervisor(registry=Registry(), instance_id="r1",
                      installation_provider=None or (lambda: None))
-    assert sup.kick() is False         # 未 start → 交给自然扫描，不抛
+    assert sup.kick() is False
 
 
 class _RebindChannel(Channel):
-    """占位符配置拒连（Permanent），真 token 连接成功。"""
 
     def __init__(self, cfg: ChannelConfig):
         self.cfg = cfg
@@ -232,8 +218,6 @@ class _RebindChannel(Channel):
 
 
 def test_rebind_same_installation_reconnects_after_config_change():
-    """重绑写回同一安装行：配置变化必须解除 PermanentChannelError 的永久拒绝，
-    否则占位符行即使换上真 token 也永远不重连（Issue #5100 审查确认项）。"""
     built: list = []
     registry = Registry()
 
@@ -260,11 +244,11 @@ def test_rebind_same_installation_reconnects_after_config_change():
         await sup._scan_once()
         await asyncio.sleep(0.05)
         assert "inst-1" in sup._revoked
-        await sup._scan_once()               # 同一份占位符配置：不重建
+        await sup._scan_once()
         await asyncio.sleep(0.02)
         assert len(built) == 1
         state["config"] = {"app_id": "app-1", "bot_token": "wx-real-token"}
-        await sup._scan_once()               # 重绑写入真 token：解除拒绝并重连
+        await sup._scan_once()
         await asyncio.sleep(0.05)
 
     asyncio.run(scenario())

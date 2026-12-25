@@ -1,10 +1,3 @@
-"""Issue #6986：mgmt 对 POST /api/pipeline/handoff 的反向代理。
-
-两条验收路径：
-1. 代理成功：请求体/Authorization 原样透传 event，回传上游状态码与响应体；
-2. 代理失败：返回 502 结构化信封，含 available_endpoint/retry_hint/reason，
-   调用方可据此改道到 event 侧端点。
-"""
 import asyncio
 import json
 import os
@@ -77,7 +70,6 @@ def test_proxy_failure_returns_structured_reroute_envelope(monkeypatch):
 
 
 def test_proxy_unresolved_endpoint_gives_guidance_not_relative_url(monkeypatch):
-    """event 基址解析不出时不把相对路径当可用端点，改给不可解析原因与指引。"""
     monkeypatch.setenv("GRAPE_EVENT_URL", "")
     monkeypatch.setattr(proxy, "resolve_event_endpoint", lambda: "")
     resp = asyncio.run(proxy.proxy_pipeline_handoff(_request()))

@@ -1,20 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #476：失败终态强制携带可诊断 result（listener 路径 + 防御 + 字段 + 口径）。
-
-覆盖（对应 Spec Acceptance Criteria）：
-1. agent/handoff listener（webhook._on_handoff_dispatch）dispatch_node 返回 failed →
-   事件 result 非空且含错误详情与目标 agent/node，payload._fail_diag 含 code/target_stage/phase/ref_seq
-2. listener 抛异常 → 同样收口（result 含异常信息，code=a2a_dispatch_exception）
-3. _fail_event 扩展 diag：result 内嵌 [code] 前缀，payload 写入 _fail_diag（幂等）
-4. update_event_status 终态 failed 非空 result 防御：裸调用自动回填结果/exit_code/completed_at；
-   调用方显式传 result 时优先使用
-5. /api/events/{owner}/{repo}（list_events）补 result/issue_id/task_id 字段
-6. /api/obs/events/failed-result-gap 跨仓空 result 占比口径（含 legacy 区分）
-
-背景：webhook._on_handoff_dispatch 两处裸 update_event_status(seq,"failed") 只写 status，
-不落 result/exit_code/completed_at → a2a_event 占空 result 样本 70%；#418/#368/#369
-已收口早期退/任务判死，本 listener 路径漏改。
-"""
 import asyncio
 import json
 import os
@@ -97,10 +80,8 @@ def _fail_diag_of(seq):
         return {}
 
 
-# ---------------------------------------------------------------- listener 路径
 
 class TestHandoffListenerFailEvent:
-    """webhook._on_handoff_dispatch：failed / 异常两分支 → _fail_event 完整诊断。"""
 
     @pytest.fixture(autouse=True)
     def _setup(self):
@@ -121,7 +102,6 @@ class TestHandoffListenerFailEvent:
         )
 
     def test_failed_result_writes_diag(self):
-        """dispatch_node 返回 failed → 事件 result 含错误与 target，payload 含诊断上下文。"""
         from unittest.mock import patch
         from src.domains.runtime.routes.webhook import _on_handoff_dispatch
         seq = _mk_event(status="running")
@@ -145,7 +125,6 @@ class TestHandoffListenerFailEvent:
         assert diag.get("ref_seq") == 777, diag
 
     def test_exception_writes_diag(self):
-        """dispatch_node 抛异常 → 事件 failed，result 含异常信息，code=a2a_dispatch_exception。"""
         from unittest.mock import patch
         from src.domains.runtime.routes.webhook import _on_handoff_dispatch
         seq = _mk_event(status="running")
@@ -166,7 +145,6 @@ class TestHandoffListenerFailEvent:
 
 
 class TestFailEventDiag:
-    """_fail_event 扩展 diag：result [code] 前缀 + payload._fail_diag 幂等写入。"""
 
     @pytest.fixture(autouse=True)
     def _setup(self):
@@ -200,7 +178,6 @@ class TestFailEventDiag:
 
 
 class TestUpdateEventStatusDefense:
-    """update_event_status 终态 failed 非空 result 防御。"""
 
     @pytest.fixture(autouse=True)
     def _setup(self):
@@ -235,7 +212,6 @@ class TestUpdateEventStatusDefense:
         assert row[3] in (None, ""), f"completed 不应被防御回填，实际 {row[3]!r}"
 
 
-# ---------------------------------------------------------------- 接口字段
 
 _app = None
 _client = None
@@ -262,7 +238,6 @@ def _jwt(user_id, username):
 
 
 def _grant_access(uid, repo_key=_REPO):
-    """托管 + 用户可见（list_events JWT 校验需要 managed_repos JOIN user_repos）。"""
     owner, _, name = repo_key.split(":", 1)[1].partition("/")
     with db_lock:
         c = db.cursor()
@@ -275,12 +250,11 @@ def _grant_access(uid, repo_key=_REPO):
         db.commit()
 
 
-from fastapi.testclient import TestClient  # noqa: E402
-from src.domains.mgmt.auth import grape_account_db  # noqa: E402
+from fastapi.testclient import TestClient
+from src.domains.mgmt.auth import grape_account_db
 
 
 def test_list_events_fields():
-    """list_events 返回 result/issue_id/task_id（含 agent_tasks 关联）。"""
     _clean()
     _grant_access(_uid["id"])
     seq = _mk_event(status="failed", result="[a2a_dispatch_failed] 引擎离线", issue_id="#7")
@@ -296,7 +270,6 @@ def test_list_events_fields():
 
 
 def test_failed_result_gap_route():
-    """/api/obs/events/failed-result-gap：跨仓空 result 占比（legacy 区分）。"""
     _clean()
     from src.api.deps import require_org_member
     from src.api.main import app
@@ -308,12 +281,10 @@ def test_failed_result_gap_route():
         c.execute("INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join)"
                   " VALUES (?, ?, 'issue476-owner', 'repo', 1, 1)", (UID, _REPO))
         db.commit()
-    # 4 条 failed：1 空、1 legacy、2 有诊断
     _mk_event(status="failed", result="", issue_id="#1")
     _mk_event(status="failed", result="[legacy] 历史失败事件未记录原因", issue_id="#2")
     _mk_event(status="failed", result="[a2a_dispatch_failed] 引擎离线", issue_id="#3")
     _mk_event(status="failed", result="无可用引擎（engine_unavailable）", issue_id="#4")
-    # completed 空 result 不进口径
     _mk_event(status="completed", result="", issue_id="#5")
     app.dependency_overrides[require_org_member] = lambda: USER
     try:

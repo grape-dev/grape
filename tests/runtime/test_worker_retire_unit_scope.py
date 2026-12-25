@@ -1,4 +1,3 @@
-"""Worker 自退役只能命中自己的 unit，SSH 会话里的 sshd.service 不得被退役。"""
 from src.domains.runtime.engine import worker_retire
 
 

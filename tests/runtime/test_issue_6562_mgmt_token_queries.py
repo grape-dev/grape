@@ -1,9 +1,3 @@
-"""Issue #6562：mgmt 侧 token 查询/批量改期原语的真库用例。
-
-滑动续期（`sweep_extend_running_session_tokens`）依赖 `session_token_list_expiring`
-按「token 自己的到期时间」取数；任务终态批量作废依赖 `session_token_set_expiry_by_prefix`
-的前缀转义。这两条 SQL 一旦写错，续期会饿死或误伤别的会话，所以在这里用真表验证。
-"""
 from __future__ import annotations
 
 import uuid
@@ -52,8 +46,8 @@ def test_list_expiring_orders_by_expiry_and_filters_kind(tag):
     keys = [str(r[0]) for r in rows if str(r[0]).startswith(tag)]
 
     assert keys == [f"{tag}-early", f"{tag}-mid", f"{tag}-late"]
-    assert f"{tag}-other-kind" not in keys   # 续期只针对会话 token
-    assert f"{tag}-beyond" not in keys        # 窗口外的不取
+    assert f"{tag}-other-kind" not in keys
+    assert f"{tag}-beyond" not in keys
 
 
 def test_list_expiring_respects_limit(tag):
@@ -65,12 +59,11 @@ def test_list_expiring_respects_limit(tag):
 
 
 def test_set_expiry_by_prefix_escapes_like_wildcards(tag):
-    """前缀里的 % / _ / ! 必须按字面匹配，不能当成 LIKE 通配。"""
     _insert(f"{tag}%x-hit", 10)
     _insert(f"{tag}%x-hit2", 10)
-    _insert(f"{tag}ax-miss", 10)     # `a` 不能被 `%` 通配吞掉
+    _insert(f"{tag}ax-miss", 10)
     _insert(f"{tag}_ux-hit", 10)
-    _insert(f"{tag}xux-miss", 10)    # `x` 不能被 `_` 通配吞掉
+    _insert(f"{tag}xux-miss", 10)
 
     n = mgmt.session_token_set_expiry_by_prefix(f"{tag}%x", 777)
     assert n == 2, n

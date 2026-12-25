@@ -1,15 +1,3 @@
-"""Issue #297 回归测试：Chat 多图发送与持久化。
-
-根因：多图 base64 请求体超 nginx client_max_body_size → 413 HTML → 请求从未到达后端 →
-消息不落库（F5 丢失）。后端 submit 多图链路本身已支持（_save_chat_images JSON 数组解析、
-[chat_img:] marker、agent_fn finally 落库），本测试锁定该行为不回归。
-
-覆盖：
-  1. _save_chat_images：2 张 data URL JSON 数组 → 2 个 URL + 文件落盘
-  2. _build_image_markers：多 URL → 换行拼接 marker
-  3. POST /chat/submit 多图：用户消息含 2 个 [chat_img:] marker + task_id/generate_status=1；
-     agent 回复落库（generate_status=2）；GET /chat/messages/{cid} 可恢复（模拟 F5）
-"""
 import base64
 import json
 import os
@@ -28,7 +16,6 @@ from src.domains.runtime.routes.chat import _save_chat_images, _build_image_mark
 UID = 99097
 USERNAME = "chat_multi_img_297"
 
-# 1x1 红色 PNG
 _TINY_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
@@ -100,8 +87,6 @@ class TestSaveChatImages:
 
 class TestSubmitMultiImage:
     def test_submit_persists_user_images_and_agent_reply(self, _client):
-        """多图 submit：用户消息（2 个 marker）在 submit 阶段落库，agent 回复 finally 落库，
-        /chat/messages 可恢复（模拟 F5 刷新恢复链路）。"""
         rid = _local_engine_id()
         cid = "cimg297-" + uuid.uuid4().hex[:6]
         with db_lock:
@@ -121,10 +106,8 @@ class TestSubmitMultiImage:
         task_id = data["task_id"]
         assert task_id.startswith("chat_")
 
-        # 等待后台 agent_fn finally 落库（ChatTaskManager daemon 线程）
         _wait_agent_reply(cid, timeout=10, task_id=task_id)
 
-        # 模拟 F5：重新拉取消息
         r2 = _client.get(f"/api/chat/messages/{cid}")
         assert r2.status_code == 200
         msgs = r2.json()["messages"]
@@ -138,7 +121,6 @@ class TestSubmitMultiImage:
             f"agent reply not persisted: {msgs}"
 
     def test_submit_image_with_text_and_single_image_no_regression(self, _client):
-        """图+文字 & 单图回归：marker 数量与消息文案正确。"""
         rid = _local_engine_id()
         cid = "cimg297-" + uuid.uuid4().hex[:6]
         with db_lock:
@@ -196,10 +178,6 @@ class _multi_patch:
 
 
 def _wait_agent_reply(cid, timeout=10, task_id=None):
-    """等待后台 agent_fn 线程完全收尾：agent 消息落库 + ChatTaskManager 任务终态。
-
-    双条件避免 teardown 时线程仍持有 db_lock 写库，干扰后续测试（偶发 database is locked）。
-    """
     from src.api.chat_task_manager import ChatTaskManager
     deadline = time.time() + timeout
     reply_ok = False

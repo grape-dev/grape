@@ -1,18 +1,3 @@
-"""Cross-pipeline handoff must only target scenes this repository has applied.
-
-Background: the handoff used to validate the target scene through the generic
-pipeline-config resolver, whose lookup chain falls back to global rows and the
-shared scene template catalog. An agent could therefore hand an issue over to a
-catalog-only scene name; the handoff passed, the issue was pinned to a scene the
-repository never applied, and dispatch degraded to scene_missing and broadcast
-the task to any idle engine with the wrong skill set.
-
-This module uses constructed SQLite rows (never a live database) to cover:
-    1. catalog-only scene -> 409 with a structured, actionable error body;
-    2. the rejection has no side effects (no issue scene write, no events);
-    3. repository-owned scenes still pass the gate and keep the old checks;
-    4. the optional dispatch-side strict mode fails explicit dirty bindings.
-"""
 import json
 import os
 from unittest.mock import patch
@@ -38,7 +23,7 @@ from src.kernel.repo_key import (
 
 REPO = "gitcode:example-org/gate-repo"
 ISSUE = "42"
-CATALOG_ONLY_SCENE = "template-only-scene"  # exists in the shared catalog only
+CATALOG_ONLY_SCENE = "template-only-scene"
 LOCAL_SCENE = "default"
 
 
@@ -144,14 +129,11 @@ def teardown_function(_fn):
     _clean()
 
 
-# ───────── 1. catalog-only scene -> 409 with an actionable body ─────────
 
 def test_catalog_only_scene_rejected_even_if_resolver_would_hit():
-    """Even when the generic resolver could return a catalog config, reject."""
     _add_issue("")
     _add_scene(LOCAL_SCENE, "Safety Review",
                [{"id": "vod", "tag": "vod"}, {"id": "coding", "tag": "coding"}])
-    # Simulates the old fallback: the resolver knows the catalog scene.
     catalog_cfg = {"display_name": "Skill Authoring Flow",
                    "nodes": [{"id": "coding", "tag": "coding"}]}
 
@@ -165,19 +147,16 @@ def test_catalog_only_scene_rejected_even_if_resolver_would_hit():
     detail = data["detail"]
     assert detail["requested_scene_id"] == CATALOG_ONLY_SCENE
     assert detail["available_scenes"] == [{"id": LOCAL_SCENE, "name": "Safety Review"}]
-    # Issue #6516：409 detail 必须含可读 message/reason_code，与顶层一致。
     assert detail["code"] == 409
     assert detail["message"] == data["message"] and detail["message"]
     assert detail["reason_code"] == data["reason_code"]
     assert CATALOG_ONLY_SCENE in data["error_message"]
     assert "Safety Review" in data["error_message"]
     assert data["hint"]
-    # Contract parity: a 409 handoff rejection carries the field to fix.
     assert data["missing_fields"] == ["target_scene_id"]
 
 
 def test_catalog_only_scene_reject_has_no_side_effects():
-    """Rejection happens before any write: no scene binding, no events."""
     _add_issue("")
     _add_scene(LOCAL_SCENE, "Safety Review", [{"id": "coding", "tag": "coding"}])
 
@@ -192,7 +171,6 @@ def test_catalog_only_scene_reject_has_no_side_effects():
 
 
 def test_available_scenes_are_repo_scoped():
-    """The suggestion list only contains scenes applied in this repository."""
     _add_scene(LOCAL_SCENE, "Safety Review", [{"id": "coding", "tag": "coding"}])
     _add_scene("scene-alpha", "Shared Analysis", [{"id": "vod", "tag": "vod"}])
     _add_issue("")
@@ -205,18 +183,12 @@ def test_available_scenes_are_repo_scoped():
     assert CATALOG_ONLY_SCENE not in [s["id"] for s in scenes]
 
 
-# ───────── 2. repository-owned scene -> gate passes, old checks intact ─────────
 
 def test_unresolvable_scene_keeps_legacy_200_skipped_shape():
-    """Unresolvable scenes keep the legacy 200 + skipped shape (not 409).
-
-    The repo gate runs only after a successful resolve, so "scene unknown" and
-    "scene known but not applied here" stay distinguishable for callers.
-    """
     _add_issue("")
     _add_scene(LOCAL_SCENE, "Safety Review", [{"id": "coding", "tag": "coding"}])
 
-    resp = _post(_a2a_body("unknown-scene"), config_patch=None)  # resolver returns None
+    resp = _post(_a2a_body("unknown-scene"), config_patch=None)
 
     data = resp.json()
     assert resp.status_code == 200, resp.text
@@ -226,7 +198,6 @@ def test_unresolvable_scene_keeps_legacy_200_skipped_shape():
 
 
 def test_repo_scene_handoff_succeeds_and_binds_scene():
-    """Positive path: repo scene handoff succeeds and refreshes the issue scene."""
     _add_issue("")
     _add_scene(LOCAL_SCENE, "Safety Review", [{"id": "coding", "tag": "coding"}])
     _cfg = {"display_name": "Safety Review",
@@ -243,7 +214,6 @@ def test_repo_scene_handoff_succeeds_and_binds_scene():
 
 
 def test_available_scenes_are_not_silently_truncated():
-    """Every applied scene is returned so callers never read a partial set."""
     for i in range(25):
         _add_scene(f"scene-{i:02d}", f"Scene {i:02d}", [])
     _add_issue("")
@@ -258,13 +228,11 @@ def test_available_scenes_are_not_silently_truncated():
 
 
 def test_repo_scene_options_shape():
-    """The suggestion list uses a stable id + display-name shape."""
     _add_scene(LOCAL_SCENE, "Safety Review", [])
     opts = wh._repo_scene_options(REPO)
     assert opts == [{"id": LOCAL_SCENE, "name": "Safety Review"}]
 
 
-# ───────── 3. optional dispatch-side strict mode (default off) ─────────
 
 def test_strict_dispatch_flag_default_off(monkeypatch):
     from src.domains.runtime import a2a_dispatch
@@ -275,7 +243,6 @@ def test_strict_dispatch_flag_default_off(monkeypatch):
 
 
 def test_strict_dispatch_fails_explicit_missing_scene(monkeypatch):
-    """Explicit dirty binding + strict mode -> failed event, no dispatch."""
     from src.domains.runtime import a2a_dispatch
     from src.domains.runtime.event_store import append_event
 
@@ -300,13 +267,10 @@ def test_strict_dispatch_fails_explicit_missing_scene(monkeypatch):
 
     assert res["status"] == "failed"
     assert res["error_code"] == A2A_TARGET_SCENE_NOT_IN_REPO
-    # A hard failure, not a soft skip: no `skipped` key that would imply
-    # ok/reason/detail semantics.
     assert "skipped" not in res
 
 
 def test_deterministic_rejection_is_not_retried(monkeypatch):
-    """A scene-gate rejection is terminal: the retry loop must not re-dispatch."""
     from src.domains.runtime.routes import webhook as _wh
 
     calls = []
@@ -327,12 +291,11 @@ def test_deterministic_rejection_is_not_retried(monkeypatch):
 
 
 def test_strict_dispatch_ignores_issues_without_explicit_scene(monkeypatch):
-    """Tasks with no explicit scene binding keep the legacy dispatch path."""
     from src.domains.runtime import a2a_dispatch
     from src.domains.runtime.event_store import append_event
 
     monkeypatch.setenv("GRAPE_DISPATCH_SCENE_STRICT", "1")
-    _add_issue("")  # no explicit binding
+    _add_issue("")
     seq = append_event(repo_key=REPO, event_type="a2a_event", title="t",
                        issue_id=f"#{ISSUE}", agent_type="coding", source="a2a",
                        status="dispatched")

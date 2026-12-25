@@ -1,11 +1,5 @@
-"""Mgmt 进程启动入口（:38080）。
-
-启动：python apps/mgmt/main.py [--port 38080] [--workers 2]
-等价：uvicorn src.api.grape_server:app --host 0.0.0.0 --port 38080 --workers 2
-"""
 import os, sys
 
-# 确保项目根目录在 sys.path（支持从任意 CWD 启动 python apps/mgmt/main.py）
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)

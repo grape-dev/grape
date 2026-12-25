@@ -1,20 +1,3 @@
-"""MR !3108 Issue #5166: 同事务终态写锁冲突率基准（本地 sqlite 模拟）。
-
-方法：单文件 sqlite（WAL off，模拟单写者锁语义）承载终态表；N 线程（默认
-8/16/32，CLI 可调）经 barrier 同相位并发执行同一条终态 UPDATE（不同任务 id 行 +
-同一收敛哨兵行，BEGIN IMMEDIATE 事务，busy_timeout=0 使冲突显形），统计
-SQLITE_BUSY 冲突率与冲突时刻分布；再按退避参数网格（attempts/base/max/jitter
-全部 CLI 参数化）测残余失败率。网格组与轮数 CLI 可调，默认为 evidence-v2 文档
-定案网格。
-
-环境如实标注：本地 sqlite 模拟，非生产 MySQL；sqlite 单写者锁语义是冲突
-下界偏严的近似。
-
-用法示例：
-    python cascade_retry_bench.py                 # 默认网格（见 GRID）
-    python cascade_retry_bench.py --groups 5,0.05,1.0,0.5 --threads 8,16,32 --rounds 20
-    python cascade_retry_bench.py --db /path/x.sqlite --out /path/raw.json
-"""
 from __future__ import annotations
 
 import argparse
@@ -26,12 +9,11 @@ import tempfile
 import threading
 import time
 
-# 定案网格（attempts/base/max/jitter）：当前旧值 + 定案候选 + 邻近对照组。
 GRID = [
-    (3, 0.05, 0.5, 0.25),   # 当前线上值
+    (3, 0.05, 0.5, 0.25),
     (3, 0.05, 0.5, 0.5),
     (4, 0.05, 0.5, 0.5),
-    (5, 0.05, 1.0, 0.5),    # 定案候选
+    (5, 0.05, 1.0, 0.5),
     (3, 0.1, 1.0, 0.5),
 ]
 THREAD_COUNTS = (8, 16, 32)
@@ -51,9 +33,6 @@ def setup(db: str) -> None:
 
 def one_attempt(db: str, task_id: str, retries: int, base: float, maxd: float,
                 jitter: float):
-    """模拟 cascade 同事务终态写入：改自己行+哨兵行，同事务提交。返回
-    (ok, attempts_used, total_backoff_s)。busy_timeout=0 → 锁冲突立刻报错，
-    由指数退避+抖动重试兜。"""
     delay_total = 0.0
     for attempt in range(1, retries + 1):
         try:
@@ -83,14 +62,13 @@ def one_attempt(db: str, task_id: str, retries: int, base: float, maxd: float,
 
 def run_phase(db: str, n_threads: int, retries: int, base: float, maxd: float,
               jitter: float):
-    """一组同相位并发：barrier 拉齐后同时终态写入。返回统计 dict。"""
     setup(db)
     barrier = threading.Barrier(n_threads)
     fails = [0]
     total_delay = [0.0]
 
     def worker(i: int):
-        barrier.wait()  # 同相位：终态回报同时到达
+        barrier.wait()
         ok, _att, d = one_attempt(db, f"t{i}", retries, base, maxd, jitter)
         if not ok:
             fails[0] += 1

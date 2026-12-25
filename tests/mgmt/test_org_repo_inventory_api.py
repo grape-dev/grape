@@ -1,11 +1,3 @@
-"""Issue #5231：可关联清单合并「已托管可关联」+「组织可见（未托管）」。
-
-覆盖：
-- ``GET /orgs/{id}/repos/available`` 返回组织命名空间枚举到的全部仓库（含未托管），
-  未托管项 ``bindable=False`` + ``reason_code=REPO_NOT_HOSTED``（不静默隐藏）；
-- 顶层 ``inventory`` 带组织级同步状态/原因与计数，空列表也有原因；
-- 原字段（``bound_here``/``from_personal``/``is_org_repo``/``repo_key``）向后兼容。
-"""
 from __future__ import annotations
 
 import os
@@ -72,7 +64,6 @@ def _cleanup() -> None:
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     _cleanup()
-    # 后台同步在单测里不能打真上游：入口处直接短路
     from src.domains.mgmt import org_repo_inventory as inv
 
     monkeypatch.setattr(inv, "schedule_inventory_sync", lambda *a, **kw: None)
@@ -173,7 +164,6 @@ def test_available_merges_inventory_and_marks_unhosted(monkeypatch):
 
     inv_block = body["inventory"]
     assert inv_block["status"] == inv.STATUS_OK
-    # visible = 组织命名空间枚举到的仓库数；listed = 清单总条目（含已托管可关联）
     assert inv_block["counts"]["visible"] == 3
     assert inv_block["counts"]["listed"] == 4
     assert inv_block["counts"]["bindable"] == 1
@@ -224,7 +214,6 @@ def test_available_empty_namespace_reports_reason(monkeypatch):
 
 
 def test_available_refresh_pulls_synchronously(monkeypatch):
-    """?refresh=1 穿透 TTL：同步跑一次枚举并把结果落进清单。"""
     org_id = _seed_org()
     from src.api import deps
     from src.domains.mgmt import org_repo_inventory as inv
@@ -255,7 +244,6 @@ def test_available_refresh_pulls_synchronously(monkeypatch):
 
 
 def test_inventory_hosted_other_org_is_distinguished_from_unhosted(monkeypatch):
-    """已托管到其它团队组织的仓库必须 hosted=True + REPO_HOSTED_OTHER_ORG。"""
     org_id = _seed_org()
     other_org = _seed_other_org()
     _seed_inventory(org_id, [HOSTED_OTHER_KEY])
@@ -289,7 +277,6 @@ def test_inventory_hosted_other_org_is_distinguished_from_unhosted(monkeypatch):
 
 
 def test_inventory_hosted_without_user_access_is_not_bindable(monkeypatch):
-    """已托管但调用者没有 user_repos 行：hosted=True，但仍不可勾选。"""
     org_id = _seed_org()
     _seed_inventory(org_id, [NO_ACCESS_KEY])
     _seed_hosted(NO_ACCESS_KEY, access=False)

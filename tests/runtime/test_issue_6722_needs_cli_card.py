@@ -1,12 +1,3 @@
-"""Issue #6722：CLI 命令卡物化判定扩展为 needs_cli_card 两分支。
-
-看护点：
-- 分支 A（soul-only）保持 #6523 口径；
-- 分支 B（skill 非空且技能包未自带 CLI 指导文件）在 worker 与 direct 两链都发卡 + 指针；
-- 官方技能自带任一 CLI 指导文件 → 不发卡、prompt 逐字节不变；
-- references 目录缺失按无自带处理（fail-open 发卡）；
-- 非 CLI_REFERENCE_ROLES 角色降级不阻断并留痕 cli_reference_card_missing。
-"""
 import json
 import logging
 import os
@@ -181,12 +172,9 @@ def test_direct_and_worker_external_skill_consistent(tmp_path, monkeypatch):
 
 
 def test_worker_fallback_official_checker_no_card(tmp_path, monkeypatch):
-    """CS5-16：#617 异名回退物化**自带 CLI references** 的官方检查器（qa-cli）后，
-    判定必须用实际落盘名——不因请求名 references 缺失而 fail-open 多发卡。"""
     monkeypatch.setenv("GRAPE_CLI_REFERENCE_ASSETS_DIR", _assets(tmp_path))
     skill_dir = str(tmp_path / ".skills")
     env = {}
-    # 主物化失败（请求名 missing-name 无 skill_files）→ #617 回退到异名官方检查器
     import src.domains.mgmt.public as mgmt_public
     checker_dir = tmp_path / "official" / "qa-cli"
     (checker_dir / "references").mkdir(parents=True)
@@ -202,12 +190,10 @@ def test_worker_fallback_official_checker_no_card(tmp_path, monkeypatch):
 
     assert not os.path.isdir(os.path.join(skill_dir, "_cli-reference"))
     assert POINTER_HEAD not in prompt
-    # 回退说明（fallback Notice）仍在，功能语义不变
     assert "Skill Materialization Notice" in prompt
 
 
 def test_direct_fallback_official_checker_no_card(tmp_path, monkeypatch):
-    """CS5-16 direct 链同口径：异名回退后判定用落盘名，不发卡。"""
     monkeypatch.setenv("GRAPE_CLI_REFERENCE_ASSETS_DIR", _assets(tmp_path))
     ws = str(tmp_path / "ws")
     import src.domains.mgmt.public as mgmt_public
@@ -230,7 +216,6 @@ def test_direct_fallback_official_checker_no_card(tmp_path, monkeypatch):
 
 
 def test_pointer_lines_separated_and_neutral(tmp_path, monkeypatch):
-    """CS2-07：指针追加半句独立成行；措辞不绑定「技能中」（soul-only 无技能）。"""
     monkeypatch.setenv("GRAPE_CLI_REFERENCE_ASSETS_DIR", _assets(tmp_path))
     skill_dir = str(tmp_path / ".skills")
     env = {}

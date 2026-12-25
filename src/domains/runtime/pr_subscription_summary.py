@@ -1,13 +1,3 @@
-"""PR subscription card materialized summary (Issue #7799).
-
-The issue-center list route used to scan every PR-subscription event row for a
-repo (with the full ``payload`` column) on each cache miss and aggregate in
-Python.  This module keeps one compact per-(repo scope, pr_number) summary row
-containing only the data the list/detail card needs, maintained from event
-writes via a small dirty queue.  Read requests only read materialized rows (O(page)); a background maintenance
-thread drains the dirty queue and initialization work without holding request
-threads or the runtime write lock.
-"""
 from __future__ import annotations
 
 import json
@@ -105,8 +95,6 @@ _SQLITE_TRIGGERS = (
     """,
 )
 
-# MySQL has no CREATE TRIGGER IF NOT EXISTS; each statement is recreated after
-# DROP TRIGGER IF EXISTS during the migration, which runs once per startup.
 _MYSQL_TRIGGERS = (
     ("trg_pr_sub_card_events_ins", f"""
     CREATE TRIGGER trg_pr_sub_card_events_ins
@@ -177,7 +165,6 @@ def _insert_ignore(c, table: str, columns: str, placeholders: str, params) -> No
 
 
 def repo_scope(repo_key: str) -> str:
-    """Canonical logical-repo scope shared by provider/case alias repo_keys."""
     raw = str(repo_key or "").strip()
     if not raw:
         return ""
@@ -267,12 +254,6 @@ def _install_triggers(c) -> None:
 
 
 def ensure_schema(c, install_triggers: bool = True, always_ensure: bool = False) -> bool:
-    """Create summary tables/indexes/triggers; idempotent.
-
-    Returns True when the card table was absent before this call.  Exceptions
-    propagate so the migration runner can retry instead of stamping a broken
-    schema.
-    """
     card_missing = not _table_exists(c, CARD_TABLE)
     dirty_missing = not _table_exists(c, DIRTY_TABLE)
     state_missing = not _table_exists(c, STATE_TABLE)
@@ -305,7 +286,6 @@ _CACHE_INVALIDATORS: list = []
 
 
 def register_cache_invalidator(fn) -> None:
-    """Register a callback invoked when summary data is mutated."""
     if fn not in _CACHE_INVALIDATORS:
         _CACHE_INVALIDATORS.append(fn)
 
@@ -332,14 +312,12 @@ def _mark_repo_uninitialized(c, repo_key: str) -> None:
 
 
 def mark_pr_subscription_dirty(c, repo_key: str, issue_id: str) -> None:
-    """Queue one PR event id for summary rebuild.  A failed enqueue is logged
-    and degrades the repo state to uninitialized so the next read backfills."""
     if not issue_id or not str(issue_id).startswith("#pr_"):
         return
     try:
         _insert_ignore(c, DIRTY_TABLE, "repo_key, issue_id", "?,?",
                        (repo_key, issue_id))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning(
             f"pr_subscription_summary: mark dirty failed "
             f"repo={repo_scope(repo_key)} issue={issue_id}: {exc}")
@@ -348,13 +326,12 @@ def mark_pr_subscription_dirty(c, repo_key: str, issue_id: str) -> None:
 
 
 def mark_pr_subscription_dirty_by_seq(c, seq: int) -> None:
-    """Resolve a seq's issue_id and queue it when it is a PR subscription row."""
     try:
         c.execute("SELECT repo_key, issue_id FROM events WHERE seq=?", (int(seq),))
         row = c.fetchone()
         if row and str(row[1] or "").startswith("#pr_"):
             mark_pr_subscription_dirty(c, row[0], row[1])
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning(f"pr_subscription_summary: mark dirty by seq={seq} failed: {exc}")
 
 
@@ -531,7 +508,6 @@ def _rebuild_pr_summary_impl(c, repo_key_or_scope: str, pr_number: int,
 
 def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int,
                        aliases: list[str] | None = None) -> None:
-    """Recompute one PR summary across all alias keys of its logical repo scope."""
     with feature_span("pr_summary.rebuild", {"operation": "rebuild"}), \
             feature_profile({"feature": "pr_summary", "operation": "rebuild"}):
         _rebuild_pr_summary_impl(c, repo_key_or_scope, pr_number, aliases=aliases)
@@ -540,7 +516,6 @@ def rebuild_pr_summary(c, repo_key_or_scope: str, pr_number: int,
 
 def backfill_repo_summaries(c, repo_key_or_scope: str,
                             aliases: list[str] | None = None) -> int:
-    """Build all PR summaries for one repo scope once; returns number of PRs built."""
     scope = repo_scope(repo_key_or_scope)
     if not scope:
         return 0
@@ -589,7 +564,6 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-#: docs/issue-7789/numeric-basis.md
 _MAINT_BATCH_PR_LIMIT = _env_int("GRAPE_PR_SUMMARY_MAINT_BATCH", 8)
 _MAINT_IDLE_SECONDS = _env_float("GRAPE_PR_SUMMARY_MAINT_IDLE", 1.0)
 _MAINT_PAUSE_SECONDS = _env_float("GRAPE_PR_SUMMARY_MAINT_PAUSE", 0.2)
@@ -948,11 +922,6 @@ def count_light_rows(c, repo_keys: list[str], pr_number: int = 0,
 
 
 def migration_ensure(conn=None) -> None:
-    """Registered migration entrypoint (idempotent schema/triggers + backfill).
-
-    Failures propagate: the runner leaves the version unstamped and retries on
-    the next startup.
-    """
     _lock = None
     if conn is None:
         from src.kernel.owner_db import db_pair
@@ -1043,7 +1012,6 @@ MIGRATION = {
 
 
 def fetch_full_rows(c, repo_keys: list[str], pr_number: int = 0) -> list[tuple]:
-    """All card rows (with payload) for repo scopes, newest PR first."""
     scopes = _scopes_of(repo_keys)
     if not scopes:
         return []
@@ -1073,12 +1041,6 @@ def fetch_rows_by_pr_numbers(c, repo_keys: list[str], pr_numbers: list[int]) -> 
 
 
 def cache_state(c, repo_keys: list[str]) -> dict:
-    """Return ``(dirty, generation, initialized)`` for the repo scopes in one query.
-
-    A missing summary table reports ``initialized=False`` so the caller takes the
-    write path that creates/migrates the schema; other failures propagate as
-    warnings and fail-safe values.
-    """
     scopes = _scopes_of(repo_keys)
     if not scopes:
         return {"dirty": False, "generation": 0, "initialized": True}

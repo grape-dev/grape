@@ -1,22 +1,3 @@
-"""Issue #5302 子项：状态变更型投递的创建语义补判 + 状态变更族回声守卫。
-
-背景：部分 VCS 方言把「新建 issue」表达成状态迁移（action=status_changed），归一化只
-落到默认的 issue_updated，绕过 issue_opened 的创建分支（建卡 + 场景推荐），新单因此
-拿不到场景绑定；同时 bot 关单/改状态的回投事件只被评论族的自循环守卫覆盖，会再派一轮。
-
-覆盖：
-1. 首次出现 + open + 窗口内 → 提级为 issue_opened，并改写 evt["type"]；
-2. 该 issue 已有卡片行 → 不提级（老单状态变更不误判）；
-3. 超出时间窗 → 不提级；
-4. 未来时间戳（时钟漂移）→ 不提级；
-5. 非 status_changed 动作 → 不提级；
-6. state 非 open → 不提级；
-7. created_at 缺失或不可解析 → 不提级（fail-open 到原分支）；
-8. 真实方言归一化后的扁平 status_changed 载荷仍能命中提级；
-9. 结果计数：promoted / probe_failed 两个 outcome 都可观察；
-10. 自循环守卫判定：覆盖评论族与状态变更族，issue_opened 放行；
-11. 三处守卫入口（路径 A / 路径 B / handler fallback）共用同一事件集合。
-"""
 from datetime import datetime, timedelta, timezone
 
 from src.domains.runtime.pipeline import event_pipeline as ep
@@ -112,7 +93,6 @@ def test_missing_or_bad_created_at_is_not_promoted(monkeypatch):
 
 
 def test_normalized_flat_payload_still_hits_promotion(monkeypatch):
-    """真实方言归一化 → 补判：防止归一化字段改名让补判静默失效。"""
     _patch_card_exists(monkeypatch, False)
     payload = {
         "action": "status_changed",
@@ -171,7 +151,6 @@ def test_all_self_loop_entries_share_one_event_set():
 
 
 def test_self_loop_skip_record_is_written(monkeypatch):
-    """跳过副作用的行为覆盖：日志之外必须落 event_skipped(reason=self_loop)。"""
     calls = []
     import src.domains.runtime.event_store as store
 

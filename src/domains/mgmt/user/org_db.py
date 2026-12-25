@@ -1,7 +1,3 @@
-"""组织数据访问层（Organization DAL）。
-
-提供组织 CRUD、成员管理、组织上下文解析等数据库操作。
-"""
 from __future__ import annotations
 
 from src.kernel.session_manager import db, db_lock
@@ -13,22 +9,13 @@ from src.kernel.lock import (
 )
 
 
-# rationale（数值登记 docs/org-pipeline/org-runtime-budget.md §2）：绑定/解绑是单条
-# 事务内的写操作（实测本地 P95 毫秒级，见 tests/mgmt/test_org_manual_bind.py 的并发用例），
-# 30s 仅用于覆盖慢 SQL / 瞬时锁竞争；内核默认 60s 面向分钟级任务，绑定场景取更短值
-# 让用户重试不被长时间挡住。attempts=20 × interval=0.05s = 1s 退避上限，与
-# src/kernel/lock.py:68 默认一致。
-_ORG_REPO_BIND_LEASE_TTL = 30  # rationale: docs/org-pipeline/org-runtime-budget.md §2
-_ORG_REPO_BIND_LOCK_ATTEMPTS = 20  # rationale: 同 kernel/lock.py 默认重试次数
-_ORG_REPO_BIND_LOCK_INTERVAL = 0.05  # rationale: 同 kernel/lock.py 默认退避间隔
-_REPO_DISPATCH_LEASE_TTL = 30  # rationale: 与绑定租约同口径（单事务级写操作）
+_ORG_REPO_BIND_LEASE_TTL = 30
+_ORG_REPO_BIND_LOCK_ATTEMPTS = 20
+_ORG_REPO_BIND_LOCK_INTERVAL = 0.05
+_REPO_DISPATCH_LEASE_TTL = 30
 
 
 def _seed_org_overview_basic(org: dict) -> None:
-    """组织创建时自动写一条「组织概览」上下文（Issue #2269）。
-
-    只写团队组织；幂等（brief 单 key）。provisioning 完成后再补充仓库/场景信息。
-    """
     try:
         from src.domains.mgmt import org_context_store as _ocs
         content = (
@@ -49,7 +36,6 @@ def _seed_org_overview_basic(org: dict) -> None:
 
 
 class _OwnedCursor:
-    """自带连接的游标：close 时把连接一并关掉。"""
 
     def __init__(self, conn, cursor):
         self._conn = conn
@@ -69,12 +55,6 @@ class _OwnedCursor:
 
 
 class _MgmtDbProxy:
-    """把 db.cursor()/commit()/rollback() 代理到 mgmt 域连接。
-
-    mgmt 进程里 current_domain()=='mgmt' → 直接用主库（零回归）；
-    其它进程（insight/runtime/event 做鉴权时）→ 用 GRAPE_DSN_MGMT 的新连接；
-    单库/测试拓扑 → 回落进程库并保留显式提交。
-    """
 
     def cursor(self, *a, **kw):
         from src.kernel import db_registry
@@ -121,25 +101,16 @@ db = _mg_db
 
 
 def _authz_sync():
-    """authz 是可选内嵌能力；导入/执行失败都不能影响组织业务。"""
     try:
         from src.domains.authz import membership_sync
         return membership_sync
-    except Exception as _e:  # noqa: BLE001
+    except Exception as _e:
         log.debug(f"authz membership_sync unavailable: {_e}")
         return None
 
 
 def create_org(name: str, slug: str, owner_id: str, description: str = "",
                is_personal: int = 0, extra_fields: dict | None = None) -> dict | None:
-    """创建组织并添加创建者为 owner。D105 第三批：org.id 用 uuid7_str 显式生成
-    （TEXT 主键，退役 lastrowid）；owner_id 入库前 str() 归一。
-
-    extra_fields：额外列（仅 _PROVISION_FIELDS 白名单），与组织行**同一条 INSERT**
-    原子写入。2026-11-23 事故：建组织先提交组织行，再单独 UPDATE provisioning
-    选项；目标库缺列时 UPDATE 1054 → 接口 500，留下 provision_status=NULL 的
-    半成品组织。调用方应把 provisioning 初始状态与仓库选项一起从这里写入。
-    """
     extra = dict(extra_fields or {})
     invalid = set(extra) - _PROVISION_FIELDS
     if invalid:
@@ -178,7 +149,6 @@ def create_org(name: str, slug: str, owner_id: str, description: str = "",
 
 
 def get_org(org_id: str) -> dict | None:
-    """获取组织详情。"""
     with db_lock:
         c = db.cursor()
         c.execute("SELECT * FROM organization WHERE id=?", (org_id,))
@@ -187,14 +157,12 @@ def get_org(org_id: str) -> dict | None:
             return None
         cols = [d[0] for d in c.description]
         data = dict(zip(cols, row))
-        # D105 第三批：存量行 org_id 可能仍为 0/'0'（未归属哨兵），读侧归一为 ''
         if str(data.get("org_id") or "") in ("", "0"):
             data["org_id"] = ""
         return data
 
 
 def get_org_by_slug(slug: str) -> dict | None:
-    """按 slug 查组织。"""
     with db_lock:
         c = db.cursor()
         c.execute("SELECT * FROM organization WHERE slug=?", (slug,))
@@ -206,12 +174,6 @@ def get_org_by_slug(slug: str) -> dict | None:
 
 
 def get_org_ids_by_repo_key(repo_key: str) -> list[str]:
-    """按载体仓反查组织 id（Issue #7632：孤儿行放行只认 DB 已记录的归属事实）。
-
-    ``organization.org_repo_key`` 是组织创建时写入的载体仓记录，是「该仓属于该组织」
-    的既有事实来源；``managed_repos.org_id`` 为空（托管失败/归属回收）时用它判定，
-    不引入新字段、也不采信请求体自报的 org_id。
-    """
     rk = str(repo_key or "").strip()
     if not rk:
         return []
@@ -226,7 +188,6 @@ def get_org_ids_by_repo_key(repo_key: str) -> list[str]:
 
 
 def list_user_orgs(user_id: str) -> list[dict]:
-    """列出用户加入的所有组织（含角色和成员数）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -247,15 +208,6 @@ def update_org(org_id: str, name: str | None = None,
                avatar_url: str | None = None, settings: str | None = None,
                max_members: int | None = None, max_workers: int | None = None,
                max_repos: int | None = None, clear_description: bool = False) -> bool:
-    """更新组织信息。
-
-    字段语义：
-    - ``None`` = 不修改；空字符串 = 历史“不修改”，避免旧客户端整包 PUT 时清空描述；
-      显式清空必须传 ``clear_description=True``（A14 兼容面）。
-    - 上限字段 ``None``/``0`` = 不修改；``0`` 保留历史语义，避免旧客户端把额度误改为 0。
-    - 组织存在但本次没有字段变化 → 返回 True，不能再用 ``rowcount=0`` 判成“组织不存在”
-      （MySQL 下同值 UPDATE 的 affected rows 为 0，会误报 404）。
-    """
     sets = []
     params = []
     if name:
@@ -293,22 +245,19 @@ def update_org(org_id: str, name: str | None = None,
         db.commit()
         if c.rowcount > 0:
             return True
-        # rowcount=0 只说明字段值没变化，不能据此判断组织不存在。
         c.execute("SELECT 1 FROM organization WHERE id=?", (org_id,))
         return c.fetchone() is not None
 
 
 def delete_org(org_id: str, operator_id: str = "system") -> bool:
-    """删除组织（个人组织不可删）。"""
     with db_lock:
         c = db.cursor()
-        # 检查是否个人组织
         c.execute("SELECT is_personal FROM organization WHERE id=?", (org_id,))
         row = c.fetchone()
         if not row:
             return False
         if row[0]:
-            return False  # 个人组织不可删
+            return False
         c.execute("DELETE FROM org_member WHERE org_id=?", (org_id,))
         c.execute("DELETE FROM organization WHERE id=?", (org_id,))
         db.commit()
@@ -319,7 +268,6 @@ def delete_org(org_id: str, operator_id: str = "system") -> bool:
 
 
 def get_org_members(org_id: str) -> list[dict]:
-    """列出组织成员（含用户信息）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -336,7 +284,6 @@ def get_org_members(org_id: str) -> list[dict]:
 
 def add_org_member(org_id: str, user_id: str, role: str = "member",
                    invited_by: str = "") -> bool:
-    """添加成员到组织。"""
     try:
         with db_lock:
             c = db.cursor()
@@ -358,7 +305,6 @@ def add_org_member(org_id: str, user_id: str, role: str = "member",
 
 
 def update_member_role(org_id: str, user_id: str, role: str) -> bool:
-    """修改成员角色。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -375,11 +321,6 @@ def update_member_role(org_id: str, user_id: str, role: str) -> bool:
 
 
 def transfer_owner_atomic(org_id: str, current_owner_id: str, target_user_id: str) -> str:
-    """原子转移组织 owner：目标升 owner、原 owner 降 admin、organization.owner_id 同事务提交。
-
-    返回 ``ok`` / ``not_owner`` / ``target_not_member`` / ``target_is_owner``；
-    任何一步失败回滚，避免出现多 owner 或 owner_id 与成员角色不一致。
-    """
     with db_lock:
         c = db.cursor()
         c.execute("SELECT role FROM org_member WHERE org_id=? AND user_id=?",
@@ -417,10 +358,8 @@ def transfer_owner_atomic(org_id: str, current_owner_id: str, target_user_id: st
 
 
 def remove_org_member(org_id: str, user_id: str) -> bool:
-    """移除成员（owner 不可移除）。"""
     with db_lock:
         c = db.cursor()
-        # 检查是否 owner
         c.execute(
             "SELECT role FROM org_member WHERE org_id=? AND user_id=?",
             (org_id, user_id)
@@ -429,7 +368,7 @@ def remove_org_member(org_id: str, user_id: str) -> bool:
         if not row:
             return False
         if row[0] == "owner":
-            return False  # owner 不可移除
+            return False
         c.execute(
             "DELETE FROM org_member WHERE org_id=? AND user_id=?",
             (org_id, user_id)
@@ -442,7 +381,6 @@ def remove_org_member(org_id: str, user_id: str) -> bool:
 
 
 def get_member_role(user_id: str, org_id: str) -> str:
-    """获取用户在组织中的角色。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -454,12 +392,10 @@ def get_member_role(user_id: str, org_id: str) -> str:
 
 
 def is_org_member(user_id: str, org_id: str) -> bool:
-    """检查用户是否是组织成员。"""
     return bool(get_member_role(user_id, org_id))
 
 
 def get_personal_org_id(user_id: str) -> str:
-    """获取用户的个人组织 ID（未找到返回 ''）。D105 第三批：org_id 哨兵 0 → ''。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -471,7 +407,6 @@ def get_personal_org_id(user_id: str) -> str:
 
 
 def _read_personal_flag(org_id: str) -> bool:
-    """读组织个人标记的免锁通道（``reader("mgmt")``：短连接只读，不取进程级 db_lock）。"""
     from src.kernel.bulk_read import reader
 
     with reader("mgmt") as c:
@@ -484,12 +419,6 @@ def _read_personal_flag(org_id: str) -> bool:
 
 
 def is_org_personal(org_id: str) -> bool:
-    """判断指定组织是否是个人组织。
-
-    写事务内（如 provisioning 刚写入组织行）必须走本函数：``db_lock`` 内的共享连接
-    才能看到同事务未提交的行。请求只读路径用 :func:`is_org_personal_read`，避免长事务
-    持锁时把只读请求一起排队。
-    """
     if not org_id:
         return False
     with db_lock:
@@ -503,14 +432,12 @@ def is_org_personal(org_id: str) -> bool:
 
 
 def is_org_personal_read(org_id: str) -> bool:
-    """判断指定组织是否是个人组织（只读免锁版本，供请求读路径使用）。"""
     if not org_id:
         return False
     return _read_personal_flag(org_id)
 
 
 def org_exists(org_id: str) -> bool:
-    """判断组织是否仍存在；用于识别指向已删除组织的孤儿 org_id。"""
     if not org_id:
         return False
     with db_lock:
@@ -520,7 +447,6 @@ def org_exists(org_id: str) -> bool:
 
 
 def get_org_id_by_repo_key(repo_key: str) -> str:
-    """通过 repo_key 查 managed_repos.org_id（未归属返回 ''）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -531,7 +457,6 @@ def get_org_id_by_repo_key(repo_key: str) -> str:
 
 
 def get_repo_org_id(repo_key: str) -> str:
-    """repo_key → 托管组织，统一 ``"0"`` 哨兵与未归属为空串（Issue #4352）。"""
     org_id = get_org_id_by_repo_key(repo_key)
     return "" if org_id in ("", "0") else org_id
 
@@ -560,7 +485,6 @@ _PROVISION_INTERMEDIATE_STATUSES = (
 
 
 def update_org_provision_fields(org_id: str, **fields) -> bool:
-    """更新 organization provisioning 字段（仅白名单列）。"""
     invalid = set(fields) - _PROVISION_FIELDS
     if invalid:
         raise ValueError(f"invalid organization provision fields: {sorted(invalid)}")
@@ -580,12 +504,6 @@ def update_org_provision_fields(org_id: str, **fields) -> bool:
 
 
 def fail_org_provision_attempt(org_id: str, attempt: str, error: str) -> bool:
-    """CAS this attempt's unfinished intermediate state to failed.
-
-    Only applies when the row still carries the same ``provision_attempt`` token
-    and is still in an intermediate state, so a newer lease holder's progress is
-    never overwritten.
-    """
     if not attempt:
         return False
     placeholders = ", ".join("?" for _ in _PROVISION_INTERMEDIATE_STATUSES)
@@ -611,12 +529,6 @@ def fail_org_provision_attempt(org_id: str, attempt: str, error: str) -> bool:
 
 
 def claim_org_provision_retry(org_id: str) -> bool:
-    """CAS retryable provision states to pending; ready/active states are untouched.
-
-    NULL 也认：读侧一直把 NULL 归一成 "none"（provision_status 列可空），
-    但旧 SQL 的 IN ('none','failed') 匹配不到 NULL。缺列事故（2026-11-23）留下的
-    「组织已建、状态 NULL」半成品会因此 CAS 失败。
-    """
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -630,7 +542,6 @@ def claim_org_provision_retry(org_id: str) -> bool:
 
 
 def get_managed_repo_binding(repo_key: str) -> dict | None:
-    """读取 managed_repos 的组织关联字段（含 host_status，Issue #7632 待核对判定用）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -649,14 +560,6 @@ def get_managed_repo_binding(repo_key: str) -> dict | None:
 
 
 def get_managed_repo_bindings(repo_keys) -> dict[str, dict]:
-    """批量读取 managed_repos 的托管/归属状态（列表页一次取齐，避免 N+1）。
-
-    同时满足两类调用方：
-    - 组织仓库清单（Issue #5231）：``hosted`` 以 managed_repos 是否有行为准；
-      需要 ``org_id / is_org_repo / org_name / org_slug / org_personal``。
-    - 既有列表页（QA #3007）：需要 repo_owner/full_name/webhook_id 等行字段。
-    按 500 个一批查询（避开 SQLite 变量上限），走 cursor_for("mgmt") 独立游标。
-    """
     keys = [str(k or "").strip() for k in (repo_keys or [])]
     keys = [k for k in dict.fromkeys(keys) if k]
     out: dict[str, dict] = {}
@@ -672,8 +575,6 @@ def get_managed_repo_bindings(repo_keys) -> dict[str, dict]:
                 "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
                 "m.org_id, m.is_org_repo, m.linked_by, m.linked_at, m.created_at, "
                 "COALESCE(m.analysis_branch,'') AS analysis_branch, "
-                # Issue #7632：批量投影必须带上 host_status，否则列表页按
-                # webhook_id>0 判就绪，会把 webhook_pending 误判为可用（详情页却未就绪）。
                 "COALESCE(m.host_status,'') AS host_status, "
                 "COALESCE(o.name,'') AS org_name, COALESCE(o.slug,'') AS org_slug, "
                 "COALESCE(o.is_personal,0) AS org_personal "
@@ -694,10 +595,6 @@ def get_managed_repo_bindings(repo_keys) -> dict[str, dict]:
 
 
 def bind_repo_as_org_repo(repo_key: str, org_id: str, user_id: str) -> bool:
-    """将已托管仓库指定为组织仓库（仅未归属或已属本组织时生效）。
-
-    Issue #2258：手动绑定兜底通道，保留 org_id=''（未归属）可绑定语义。
-    """
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -714,13 +611,6 @@ def bind_repo_as_org_repo(repo_key: str, org_id: str, user_id: str) -> bool:
 
 
 def clear_managed_repo_org_binding(repo_key: str, org_id: str) -> int:
-    """把托管行的归属退回未归属（只改归属字段，不删行、不删凭据与历史数据）。
-
-    Issue #7632：webhook_id 不再清零——清零不可逆，重托管一旦失败（上游 5xx /
-    超时），本地 hook 记录已永久丢失，组织仓就此不可用。改为保留 id 并落
-    ``webhook_pending``（待与上游核对）：重托管路径的 find_webhook 对账决定复用
-    或重建，只有对账确认上游无 hook 才清 id（secret 始终保留为可恢复副本）。
-    """
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -735,7 +625,6 @@ def clear_managed_repo_org_binding(repo_key: str, org_id: str) -> int:
 
 
 def clear_org_repo_flag(repo_key: str, org_id: str) -> int:
-    """清除旧组织仓库的 is_org_repo 标记（替换成功后保持单组织仓库语义）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -748,11 +637,6 @@ def clear_org_repo_flag(repo_key: str, org_id: str) -> int:
 
 
 def delete_org_repo_records(repo_key: str) -> None:
-    """删除组织自动仓库的本地托管记录（远端仓库删除由调用方负责）。
-
-    Issue #2261：删组织后残留 managed_repos/user_repos 会让仓库在个人下拉里
-    以「未归属」形态继续出现，并保留已失效 webhook，属孤儿数据。
-    """
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM user_repos WHERE repo_key=?", (repo_key,))
@@ -761,7 +645,6 @@ def delete_org_repo_records(repo_key: str) -> None:
 
 
 def unbind_org_repo_local(repo_key: str, org_id: str) -> int:
-    """把手工关联仓库退回「未归属」（不删远端、不删托管记录）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -774,7 +657,6 @@ def unbind_org_repo_local(repo_key: str, org_id: str) -> int:
 
 
 def delete_org_scenes(org_id: str) -> int:
-    """删除组织 provisioning 生成/归属该组织的场景行（Issue #2261）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM devops_pipeline_scene WHERE org_id=?", (org_id,))
@@ -784,7 +666,6 @@ def delete_org_scenes(org_id: str) -> int:
 
 def has_running_org_dispatch(org_id: str, repo_key: str,
                              statuses: tuple[str, ...]) -> bool:
-    """判断是否有运行中的下派批次仍引用指定组织仓库（Issue #2258 替换保护）。"""
     if not statuses:
         return False
     placeholders = ",".join("?" for _ in statuses)
@@ -799,7 +680,6 @@ def has_running_org_dispatch(org_id: str, repo_key: str,
 
 
 def list_org_repos(org_id: str) -> list[dict]:
-    """列出组织关联的托管仓库（附带目录渲染所需的 dev_scene/推荐配置）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -817,16 +697,6 @@ def list_org_repos(org_id: str) -> list[dict]:
 
 
 def list_bindable_repos(org_id: str, user_id: str) -> list[dict]:
-    """列出可关联到目标组织的托管仓库（该用户名下，且未被其它团队组织占用）。
-
-    Issue #2263：关联仓库 UI 需要「此人名下可关联的仓库列表」供多选，避免用户
-    手输 repo_key。候选口径与 bind_repo 的放行条件一致：
-    - 该用户 user_repos 里有记录（自己托管/加入的仓库）；
-    - org_id 为空/0（未归属）或属于个人组织（可从个人组织转入团队）；
-    - 或已属于当前组织（列表里继续展示，前端标「已关联」）；
-    - 排除组织自动仓库（is_org_repo=1 / organization.org_repo_key），它由
-      provisioning 管理，不支持手工关联。
-    """
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -852,7 +722,6 @@ def list_bindable_repos(org_id: str, user_id: str) -> list[dict]:
 
 
 def count_org_repos(org_id: str) -> int:
-    """统计组织当前占用的仓库配额。"""
     with db_lock:
         c = db.cursor()
         row = c.execute(
@@ -866,10 +735,6 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
                              is_org_repo: int = 0, *, max_repos: int = 0,
                              allowed_source_org_id: str = "",
                              analysis_branch: str = "") -> str:
-    """Bind a hosted repo and enforce quota under a DB lease.
-
-    Returns: bound / already_bound / conflict / quota / not_hosted / busy.
-    """
     with db_lock:
         c = db.cursor()
         row = c.execute(
@@ -882,7 +747,6 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
     current_org = str(row[0] or "")
     current_is_org_repo = int(row[1] or 0)
     if current_org and not org_exists(current_org):
-        # 孤儿归属（组织已删除）：视为未归属，允许当前组织重绑。
         current_org = ""
         current_is_org_repo = 0
     target_org_id = str(org_id)
@@ -918,7 +782,6 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
             latest_org = latest_org_raw
             latest_is_org_repo = int(row[1] or 0)
             if latest_org and not org_exists(latest_org):
-                # 孤儿归属（组织已删除）：视为未归属，允许重绑。
                 latest_org = ""
                 latest_is_org_repo = 0
             force_org_repo = bool(is_org_repo) and not latest_is_org_repo
@@ -955,7 +818,6 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
 
 
 def set_managed_repo_analysis_branch(repo_key: str, org_id: str, branch: str) -> bool:
-    """更新已关联仓库的分析分支（关联/编辑共用；仅本组织行生效）。"""
     branch = str(branch or "").strip()
     with db_lock:
         c = db.cursor()
@@ -969,11 +831,6 @@ def set_managed_repo_analysis_branch(repo_key: str, org_id: str, branch: str) ->
 
 
 def unbind_managed_repo_from_org(repo_key: str, org_id: str) -> str:
-    """解绑组织的普通关联仓库；组织自动仓库由调用方提前拦截。
-
-    派发任务复查与解绑写在同一事务内，避免 check-then-act 竞态。
-    Returns: unbound / dispatch_running / protected / busy / not_found.
-    """
     bind_lock_key = f"org-repo-bind:{org_id}"
     dispatch_lock_key = repo_dispatch_lease_key(repo_key)
     if not acquire_lock_with_retry(
@@ -1036,14 +893,6 @@ def transfer_managed_repo_to_org(repo_key: str, source_org_id: str,
                                  target_org_id: str, user_id: str,
                                  *, max_repos: int = 0,
                                  include_rows: bool = False) -> str | tuple[str, int]:
-    """迁移普通关联仓库及其 org_id 关联数据。
-
-    配额判定与写入共用 ``org-repo-bind:{target_org_id}`` 租约，和 bind 串行化，
-    避免并发 transfer 突破 ``max_repos``。
-    Returns: transferred / quota / busy / protected / conflict / not_found.
-    """
-    # 分域口径（P3-5f-2，与 repos/migrate 同源）：mgmt 表本地改，runtime 表由组合原语改。
-    # 脏库单 DSN 部署时 runtime_lib(foreign_only=True) 返回 None，再退回本地改。
     local_tables = (
         "devops_pipeline_scene", "events", "agent_shared_knowledge",
         "scene_market", "session_api_tokens",
@@ -1113,7 +962,6 @@ def transfer_managed_repo_to_org(repo_key: str, source_org_id: str,
                     except Exception as exc:
                         log.warning(f"transfer_managed_repo_to_org: update {table} skipped: {exc}")
                 db.commit()
-                # runtime 域表：拆分部署下必须走组合原语（同库部署原语返回 None，退回本地改）
                 _rt_foreign = None
                 try:
                     from src.kernel.domain_read import runtime_lib as _rt_lib

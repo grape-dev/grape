@@ -1,8 +1,3 @@
-"""Worker 进程启动入口（:38082）。
-
-启动：python apps/runtime/worker/main.py [--port 38082] [--workers 2]
-等价：uvicorn src.api.grape_worker_server:app --host 0.0.0.0 --port 38082 --workers 2
-"""
 import os, sys
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))

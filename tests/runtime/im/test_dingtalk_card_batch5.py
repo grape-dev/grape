@@ -1,11 +1,3 @@
-"""钉钉互动卡片（批 5.1）：回调解析 + 订阅 + 能力位 + 实例客户端载荷。
-
-这些用例守住三件事：
-  1. 卡片按钮回调 → 等价命令（/bind N、/cancel），chat 由按钮 params 带回；
-  2. CARD_ACTION 只在 interactive 模式申报（默认不虚报）；
-  3. 卡片实例 API 载荷形状（create / deliver / update）。
-真实投放/回调需真机（模板 + 权限），见 docs/weekly-09/im-dingtalk-interactive-card-batch5.md。
-"""
 import json
 import os
 import sys
@@ -26,7 +18,6 @@ from src.domains.runtime.im.adapters.dingtalk.outbound import DingtalkSender
 from src.domains.runtime.im.channel.capability import Capability
 
 def _repo_root():
-    """仓库根（测试树已按 src 镜像分目录，不能再用固定层数推算）。"""
     from pathlib import Path
     p = Path(__file__).resolve()
     for parent in p.parents:
@@ -46,13 +37,13 @@ def _frame(params: dict, *, chat_in_content: bool = False, typ: str = "actionCal
         "type": "actionCallback",
         "outTrackId": "grape-inst-abc123",
         "userId": "staff_1",
-        "content": json.dumps(content),        # content 是 JSON 字符串（同 data 坑）
+        "content": json.dumps(content),
     }
     if chat_in_content:
         content["conversationId"] = "cid_from_content"
         data["content"] = json.dumps(content)
     return {"headers": {"topic": CARD_CALLBACK_TOPIC, "messageId": "m1"},
-            "data": json.dumps(data)}          # data 也是 JSON 字符串
+            "data": json.dumps(data)}
 
 
 def test_card_callback_becomes_bind_command():
@@ -78,9 +69,7 @@ def test_card_callback_page():
 
 
 def test_card_callback_without_chat_is_ignored():
-    """回调不带 chat 参数 = 不是我们投放的卡，宁可忽略也不猜会话。"""
     assert card_callback_to_inbound(_frame({"action": "select", "cmd": "bind", "num": 1})) is None
-    # 回传体里即使有 conversationId 也不能当 chat（未文档化，容易猜错）
     assert card_callback_to_inbound(_frame(
         {"action": "select", "cmd": "bind", "num": 1}, chat_in_content=True)) is None
 
@@ -93,14 +82,12 @@ def test_card_callback_other_frames_untouched():
 
 
 def test_card_frame_not_parsed_as_chat_message():
-    """卡片回调帧不能被 event_to_inbound 当成聊天消息（否则会当无关文本丢进 agent）。"""
     assert event_to_inbound(_frame({"action": "select", "cmd": "bind", "num": 1,
                                     "chat": "cidYkV5"})) is None
 
 
 def test_subscriptions_include_card_callback_only_when_enabled(monkeypatch):
     from src.domains.runtime.im.adapters.dingtalk import channel as ch
-    # 默认 off：不动消息通道（未开权限的 app 带卡片订阅有被拒风险）
     monkeypatch.setattr(ch, "_card_switch_on", lambda: False)
     topics = [s.get("topic") for s in ch._subscriptions()]
     assert CARD_CALLBACK_TOPIC not in topics
@@ -115,13 +102,13 @@ def test_subscriptions_include_card_callback_only_when_enabled(monkeypatch):
 def test_capability_card_action_only_in_interactive_mode():
     base = DingtalkSender(lambda *a, **k: "m", lambda *a, **k: "m",
                           lambda *a, **k: "m")
-    assert not (base.capabilities() & Capability.CARD_ACTION)   # 默认不虚报
+    assert not (base.capabilities() & Capability.CARD_ACTION)
 
     inter = DingtalkSender(lambda *a, **k: "m", lambda *a, **k: "m",
                            lambda *a, **k: "m", card_mode="interactive")
     caps = inter.capabilities()
     assert caps & Capability.CARD_ACTION
-    assert caps & Capability.RICH_CARD           # 渲染能力仍在
+    assert caps & Capability.RICH_CARD
     assert caps & Capability.TEXT
 
 
@@ -165,7 +152,6 @@ def fake_http(monkeypatch):
 
 
 def test_create_and_deliver_payload_robot(fake_http):
-    """单聊：一次 createAndDeliver，场域 IM_ROBOT.<staffId>（官方 SDK 口径）。"""
     import asyncio
     client = fake_http()
     ok, _ = asyncio.run(client.create_and_deliver(
@@ -179,8 +165,7 @@ def test_create_and_deliver_payload_robot(fake_http):
     body = call["json"]
     assert body["cardTemplateId"] == "tpl_select"
     assert body["outTrackId"] == "track_1"
-    assert body["callbackType"] == "STREAM"          # 回调走长连接
-    # 非字符串值必须序列化成字符串（cardParamMap 只收 String）
+    assert body["callbackType"] == "STREAM"
     assert body["cardData"]["cardParamMap"] == {"title": "选择仓库", "body_md": "a\nb",
                                                "num": "3"}
     assert body["openSpaceId"] == "dtv1.card//IM_ROBOT.staff_1"
@@ -188,7 +173,6 @@ def test_create_and_deliver_payload_robot(fake_http):
 
 
 def test_create_and_deliver_payload_group(fake_http):
-    """群聊：场域 IM_GROUP.<conversationId> + robotCode。"""
     import asyncio
     client = fake_http()
     ok, _ = asyncio.run(client.create_and_deliver(
@@ -236,10 +220,8 @@ def test_create_and_deliver_stops_on_failure(monkeypatch):
     assert ok is False and "403" in str(data)
 
 def test_card_callback_num_only_becomes_digit_command():
-    """通用模板按钮只带 num（params 固定，无法带 cmd/chat）→ 输出纯数字，
-    走引擎既有 pending 选择分支；chat 由 outTrackId 映射反查。"""
     fr = _frame({"action": "select", "num": 3})
-    assert card_callback_to_inbound(fr) is None            # 没映射不猜
+    assert card_callback_to_inbound(fr) is None
     msg = card_callback_to_inbound(fr, chat_resolver=lambda tid: "cidRESOLVED")
     assert msg is not None
     assert msg.command_text == "3"
@@ -258,10 +240,8 @@ def test_stringify_params_serializes_non_strings():
         "a": "1", "b": "true", "c": "x", "d": '{"k": 1}'}
 
 
-# ---------------------------------------------------------------- outTrackId 台账
 
 def test_outbound_card_cache_then_db_fallback(monkeypatch):
-    """发送时写入 → 内存命中；清缓存后回落 DB（模拟进程重启后点旧卡）。"""
     from src.domains.runtime.im.engine import outbound_cards as oc
     oc._clear_cache()
     monkeypatch.setattr(oc, "_save_sync", lambda *a, **k: None)
@@ -273,16 +253,15 @@ def test_outbound_card_cache_then_db_fallback(monkeypatch):
     monkeypatch.setattr(oc, "_load_sync", _fake_load)
     oc.remember("track_1", chat_id="cidYkV5", chat_type="1", sender_id="staff_1",
                 installation_id="inst_1", template_id="tpl")
-    assert oc.lookup_chat("track_1") == "cidYkV5"       # 内存
+    assert oc.lookup_chat("track_1") == "cidYkV5"
     oc._clear_cache()
     store["track_1"] = {"chat_id": "cidYkV5"}
-    assert oc.lookup_chat("track_1") == "cidYkV5"       # DB 回落
+    assert oc.lookup_chat("track_1") == "cidYkV5"
     assert oc.lookup_chat("nope") == ""
     assert oc.lookup_chat("") == ""
 
 
 def test_outbound_card_persist_failure_does_not_raise(monkeypatch):
-    """台账写失败只告警，不允许影响发送。"""
     from src.domains.runtime.im.engine import outbound_cards as oc
     oc._clear_cache()
 
@@ -290,12 +269,11 @@ def test_outbound_card_persist_failure_does_not_raise(monkeypatch):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(oc, "_save_sync", _boom)
-    oc.remember("track_2", chat_id="cid")               # 不抛
+    oc.remember("track_2", chat_id="cid")
     assert oc.lookup_chat("track_2") == "cid"
 
 
 def test_channel_outbound_card_table_exists(tmp_path):
-    """迁移脚本必须建出 grape_t_channel_outbound_card（MySQL 依赖同一条 CREATE IF NOT EXISTS）。"""
     import importlib.util
     from pathlib import Path
     import sqlite3
@@ -321,7 +299,6 @@ def test_out_track_id_of_frame():
     assert out_track_id_of({"headers": {}}) == ""
 
 
-# ---------------------------------------------------------------- interactive 发送路径
 
 class _StubCardClient:
     def __init__(self, ok=True):
@@ -359,10 +336,8 @@ def test_interactive_mode_sends_template_and_remembers(monkeypatch):
     assert call["template_id"] == "tpl_1"
     assert call["conversation_id"] == "cid_inter_1"
     assert call["conversation_type"] == "1" and call["staff_id"] == "staff_1"
-    # 换行要带硬断行（markdown 单 \n 不换行）
     assert call["card_data"]["body_md"] == "**📁 选择仓库**  \n1. a  \n2. b"
     assert call["card_data"]["title"] == "选择仓库"
-    # 台账写入了 → 回调能反查到会话
     assert oc.lookup_chat(call["out_track_id"]) == "cid_inter_1"
 
 
@@ -382,12 +357,11 @@ def test_interactive_failure_falls_back_to_action_card(monkeypatch):
     out = OutboundMessage(chat_id="cid_inter_2", text="hi",
                           metadata={"kind": "card", "title": "T"})
     res = asyncio.run(sender.send(out))
-    assert res.ok and res.message_id == "ac_mid"       # 回落没坏
+    assert res.ok and res.message_id == "ac_mid"
     assert calls and calls[0][0] == "card"
 
 
 def test_interactive_skipped_without_staff_id(monkeypatch):
-    """单聊没有 staff_id（webhook 未登记）→ 不硬发，交给回落路径。"""
     import asyncio
     from src.domains.runtime.im.adapters.dingtalk.outbound import DingtalkSender
     from src.domains.runtime.im.channel.message import OutboundMessage
@@ -402,7 +376,7 @@ def test_interactive_skipped_without_staff_id(monkeypatch):
     out = OutboundMessage(chat_id="cid_never_registered", text="hi",
                           metadata={"kind": "card"})
     res = asyncio.run(sender.send(out))
-    assert client.calls == [] and ac            # 没发卡片实例，走了回落
+    assert client.calls == [] and ac
     assert res.ok
 
 
@@ -420,17 +394,15 @@ def test_interactive_does_not_touch_plain_text():
     assert res.ok and client.calls == [] and texts == ["普通一句话"]
 
 
-# ---------------------------------------------------------------- 模式决策 / 状态视图
 
 def test_dingtalk_card_mode_decision(monkeypatch, tmp_path):
-    """三件齐才 interactive：模板 + 安装 enabled + 全局开关；缺一律回落。"""
     from src.domains.runtime.im import engine_wiring as ew
     switch = tmp_path / "card_mode"
     monkeypatch.setenv("GRAPE_DINGTALK_CARD_MODE_FILE", str(switch))
     monkeypatch.delenv("GRAPE_DINGTALK_CARD_MODE", raising=False)
 
     cfg = {"dingtalk_cards": {"card": "tpl_1"}, "cards_enabled": True}
-    assert ew.dingtalk_card_mode(cfg) == ("action_card", "tpl_1")   # 全局开关 off
+    assert ew.dingtalk_card_mode(cfg) == ("action_card", "tpl_1")
 
     switch.write_text("interactive", encoding="utf-8")
     assert ew.dingtalk_card_mode(cfg) == ("interactive", "tpl_1")

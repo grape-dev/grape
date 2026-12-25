@@ -1,17 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #630：技能物化完整性校验门禁 + /api/skills/by-id name→sid 解析测试。
-
-验证点：
-  1. verify_skill_materializable：
-     - 技能未配置 → 恒通过（不误伤，Spec 风险表）
-     - 空壳技能行（file_path 空 + 本地目录无 SKILL.md，即 sid=3276 形态）→ 阻断
-     - 本地目录完整（SKILL.md + references）→ 通过
-     - OBS 对象键可读 → 通过（worker 按 sid 整包拉取）
-     - 名称不可解析且无官方内置包 → 阻断；有官方内置包 → 通过（兜底）
-  2. GET /api/skills/by-id/<技能名>：
-     - 用户级技能按名称查询 200（不再 422）
-     - 未知名 404；数字 id 路径行为不变
-"""
 import os
 import uuid
 
@@ -33,7 +19,6 @@ client = TestClient(app)
 
 
 def _mk_skill_row(scope="user", owner="", sname="", file_path="", skill_path=""):
-    """直接插 skill 表行（绕开 create_skill 的目录副作用）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -50,7 +35,6 @@ class TestVerifySkillMaterializable:
         assert ok and sid == 0
 
     def test_empty_shell_row_blocked(self):
-        """空壳技能行（legacy 注册、无 file_path、本地目录空）→ 门禁阻断。"""
         sname = f"shell630_{uuid.uuid4().hex[:6]}"
         _dir = os.path.join(user_db.SKILL_DIR, "8", sname)
         os.makedirs(_dir, exist_ok=True)
@@ -66,7 +50,6 @@ class TestVerifySkillMaterializable:
                 db.commit()
 
     def test_local_complete_dir_passes(self):
-        """本地目录完整（SKILL.md + references）→ 通过。"""
         sname = f"local630_{uuid.uuid4().hex[:6]}"
         _dir = os.path.join(user_db.SKILL_DIR, "9", sname)
         os.makedirs(os.path.join(_dir, "references"), exist_ok=True)
@@ -87,7 +70,6 @@ class TestVerifySkillMaterializable:
                 db.commit()
 
     def test_obs_object_key_passes(self):
-        """file_path 有 OBS 键且存储可读 → 通过（按 sid 整包拉取路径）。"""
         sname = f"obs630_{uuid.uuid4().hex[:6]}"
         sid = _mk_skill_row(scope="user", owner="8", sname=sname,
                             file_path="skills/custom/8/%s.zip" % sname)
@@ -110,18 +92,12 @@ class TestVerifySkillMaterializable:
         assert "unresolvable" in reason
 
     def test_unresolvable_with_official_bundle_passes(self):
-        """sid=0 但官方内置包存在 → 放行（worker official fallback 完整物化）。"""
         with patch("src.kernel.config.resolve_official_skill_path", return_value="/fake/SKILL.md"), \
              patch("os.path.isfile", return_value=True):
             ok, _reason, sid = verify_skill_materializable("some_official_like_630")
         assert ok and sid == 0
 
     def test_storage_unavailable_with_filepath_and_no_local_dir_blocked(self):
-        """PR #797 审查修复：storage 不可用 + file_path 有值 + 本地目录缺失 → 阻断。
-
-        原 fail-open 缺陷：get_skill_storage 返回 None 时直接放行且 reason 误标
-        "obs object ok"，worker 端拉取会静默失败。
-        """
         sname = f"stfail630_{uuid.uuid4().hex[:6]}"
         sid = _mk_skill_row(scope="user", owner="8", sname=sname,
                             file_path="skills/custom/8/%s.zip" % sname)
@@ -137,7 +113,6 @@ class TestVerifySkillMaterializable:
                 db.commit()
 
     def test_storage_unavailable_with_complete_local_dir_passes(self):
-        """storage 不可用但本地目录完整（SKILL.md + references）→ 放行（不误伤可物化技能）。"""
         sname = f"stlocal630_{uuid.uuid4().hex[:6]}"
         _dir = os.path.join(user_db.SKILL_DIR, "9", sname)
         os.makedirs(os.path.join(_dir, "references"), exist_ok=True)
@@ -161,14 +136,12 @@ class TestVerifySkillMaterializable:
 
 
 class TestSkillsByIdNameResolution:
-    """GET /api/skills/by-id/{name}：name→sid 解析（Issue #630 反馈②，422→200）。"""
 
     def _headers(self, uid, uname):
         from src.kernel.auth_sdk.jwt_utils import create_access_token
         return {"Authorization": "Bearer " + create_access_token(uid, uname, 0)}
 
     def test_by_name_user_scope_returns_200(self):
-        """用户级技能按名称查询详情（此前 422：路径参数 int 解析失败）。"""
         uname = f"u630_{uuid.uuid4().hex[:6]}"
         with db_lock:
             c = db.cursor()
@@ -194,7 +167,6 @@ class TestSkillsByIdNameResolution:
             body = r.json()
             assert body.get("id") == sid
             assert body.get("name") == sname
-            # 数字 id 路径行为不变
             with patch("src.domains.runtime.storage.get_skill_storage", return_value=_FakeStorage()), \
                  patch("src.domains.runtime.storage.skill_md_content", return_value="# skill md"):
                 r2 = client.get(f"/api/skills/by-id/{sid}", headers=self._headers(uid, uname))
@@ -225,7 +197,6 @@ class TestSkillsByIdNameResolution:
                 db.commit()
 
     def test_by_name_other_users_skill_not_visible(self):
-        """user scope 隔离：他人技能按名称解析不到（404，不越权）；数字 id 路径 403。"""
         uname = f"u630c_{uuid.uuid4().hex[:6]}"
         with db_lock:
             c = db.cursor()
@@ -238,10 +209,8 @@ class TestSkillsByIdNameResolution:
         sname = f"priv630_{uuid.uuid4().hex[:6]}"
         sid = _mk_skill_row(scope="user", owner="999999", sname=sname)
         try:
-            # 名称解析走调用者 user scope（owner 不匹配）→ 不泄露他人技能（404）
             r = client.get(f"/api/skills/by-id/{sname}", headers=self._headers(uid, uname))
             assert r.status_code == 404, f"expect 404, got {r.status_code}"
-            # 数字 id 直查 → 归属校验 403（既有行为回归）
             r2 = client.get(f"/api/skills/by-id/{sid}", headers=self._headers(uid, uname))
             assert r2.status_code == 403, f"expect 403, got {r2.status_code}"
         finally:
@@ -252,14 +221,13 @@ class TestSkillsByIdNameResolution:
 
 
 class TestPipelineEnqueueGate:
-    """Issue #630：_enqueue_pipeline_task enqueue 前门禁——空壳技能阻断派发。"""
 
     def test_gate_blocks_empty_shell_skill(self, monkeypatch, tmp_path):
         from src.domains.runtime.pipeline import event_pipeline as ep
 
         sname = f"pipeshell630_{uuid.uuid4().hex[:6]}"
         _dir = os.path.join(user_db.SKILL_DIR, "8", sname)
-        os.makedirs(_dir, exist_ok=True)  # 空目录（legacy 注册形态，sid=3276 同型）
+        os.makedirs(_dir, exist_ok=True)
         sid = _mk_skill_row(scope="user", owner="8", sname=sname)
         failed = []
         try:
@@ -285,7 +253,6 @@ class TestPipelineEnqueueGate:
                 db.commit()
 
     def test_gate_passes_configured_ok_skill(self, monkeypatch, tmp_path):
-        """技能未配置（推荐模式）不阻断，正常入队（Spec 风险表：不误伤）。"""
         from src.domains.runtime.pipeline import event_pipeline as ep
 
         failed = []

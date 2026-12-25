@@ -1,10 +1,3 @@
-"""Gitee「所属空间」用例（NamespaceCapability 方言实现）。
-
-锁三件事：
-1. list_create_spaces：GET /user/orgs → [{path, name, kind}]，上游失败降级为空；
-2. resolve_namespace：/orgs/{login} 精确命中 → {id, path}；不存在 → None（fail-closed）；
-3. 同一事实源：下拉列出的 path 直接可用于建仓（POST /orgs/{owner}/repos）。
-"""
 from __future__ import annotations
 
 from src.domains.mgmt.vcs.gitee import GiteeProvider
@@ -35,7 +28,6 @@ class _FakeHttp:
 
 
 def _make(fake: _FakeHttp) -> GiteeProvider:
-    """构造实例并注入 _http（不读真实平台卡）。"""
     class _Card:
         name = "Gitee"
         api_base = "https://gitee.com/api/v5"
@@ -44,7 +36,7 @@ def _make(fake: _FakeHttp) -> GiteeProvider:
         ca_bundle = ""
     p = GiteeProvider.__new__(GiteeProvider)
     p._card = _Card()
-    p._http = fake                     # type: ignore[assignment]
+    p._http = fake
     return p
 
 
@@ -70,7 +62,6 @@ def test_resolve_namespace_hits_and_misses():
 
 
 def test_listed_space_is_usable_for_create_repo():
-    """同一事实源：下拉能列出的组织，建仓时走的正是 /orgs/{owner}/repos。"""
     fake = _FakeHttp(orgs=[{"id": 15542423, "login": "group-a", "name": "GROUP-A"}],
                      by_login={"group-a": {"id": 15542423, "login": "group-a"}})
     p = _make(fake)

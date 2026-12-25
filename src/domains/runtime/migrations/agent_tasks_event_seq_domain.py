@@ -1,18 +1,3 @@
-"""agent_tasks.event_seq 域混用审计列（迁移 202612110001）。
-
-背景（Issue #6617）：沙箱执行路径回写 ``agent_tasks.event_seq`` 时未校验 live
-序号域，任务行出现 9 亿量级非 live 值（如 t_41647e3af2a9 的 900044563），
-``events detail`` 按该 seq 查询恒 404，审计链只剩 task_id 可定位。
-
-本迁移为存量库补两列，配合写入侧的 live 域校验：
-- ``sandbox_local_seq``：被拒绝的非 live 原始序号，保留取证值；
-- ``seq_domain_mismatch``：拒绝原因（空=通过校验）。
-缺列时写入侧按列探测自动跳过，任务仍可入队，故 kind=safe。
-
-取号前已核对 db_setup 已注册版本，202612110001 当日空闲。
-幂等：``_ensure_column(strict=True)`` 先探列；新装库由 ``_AGENT_TASKS_DDL`` 直接建出。
-缺列必须抛（不盖章、下次启动重试），避免写入侧静默少列。
-"""
 from __future__ import annotations
 
 TABLE = "agent_tasks"

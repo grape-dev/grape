@@ -1,13 +1,3 @@
-"""Issue #5284：会话 gitdir 迁移后对象库必须与 base 保持可见性。
-
-覆盖：
-- A1：迁移/只读降级建树后显式写 `objects/info/alternates`（浅克隆 base 也写），
-  base 后续 fetch 的交付 commit 在工位 `cat-file -e` 可达。
-- A1 复用闸门：alternates 目标悬空时修复或按只读降级。
-- A2/B：对齐前探测交付对象，缺失从 base 补取后 checkout；失败分支留 WARNING
-  且 reason=checkout_failed，基线错误 reason 带 checkout_failed。
-- C：工作区准备阶段失败归 workspace，不再是 ProcessKilled。
-"""
 import errno
 import logging
 import os
@@ -77,7 +67,6 @@ def workspace(tmp_path, monkeypatch):
 def test_relocate_writes_alternates_and_sees_post_migration_commit(
         workspace, monkeypatch):
     src, wt = workspace
-    # 平台后续 fetch 进 base 的交付提交：迁移前不在 worktree 对象库。
     _git(["checkout", "-b", "feat/delivery"], str(src))
     delivery_sha = _commit(str(src), "delivery.txt", "delivery")
     base = repogit.repo_base_dir(REPO)
@@ -190,7 +179,6 @@ def test_relocate_on_shallow_base_writes_alternates_and_sees_post_commit(tmp_pat
               encoding="utf-8") as f:
         assert os.path.join(common, "objects") in f.read()
 
-    # 迁移后 base 新产生的交付 commit 必须在会话 gitdir 可见且可 checkout。
     _git(["checkout", "-b", "feat/delivery"], str(base))
     delivery_sha = _commit(str(base), "delivery.txt", "delivery")
     assert _git(["cat-file", "-e", delivery_sha + "^{commit}"],
@@ -217,7 +205,6 @@ def test_session_worktree_gitdir_writes_alternates_on_shallow_base(tmp_path):
               encoding="utf-8") as f:
         assert os.path.join(str(base), "objects") in f.read()
 
-    # 建树后 base 新产生的对象仍对会话可见且可 checkout。
     tree = _git(["rev-parse", "main^{tree}"], str(base)).stdout.strip()
     r = _git(["commit-tree", tree, "-m", "post-build"], str(base))
     assert r.returncode == 0, r.stderr
@@ -294,7 +281,6 @@ def test_workspace_preflight_failure_is_not_process_killed():
     fi2 = failure_info_for_exit(
         ["[workspace_unavailable] Issue #5284 工作区不可用"], exit_code=-1)
     assert fi2["phase"] == "workspace"
-    # 真正的信号终止仍保持 terminated/ProcessKilled。
     assert classify_phase(-9) == "terminated"
     assert classify_phase(-9, "process killed by SIGKILL") == "terminated"
 
@@ -316,12 +302,6 @@ def test_repair_session_alternates_refuses_shared_base_rewrite(tmp_path, monkeyp
 
 
 def test_reused_session_worktree_repairs_missing_baseline_ref(workspace):
-    """#5284 之前建出的 .git-session 工位没有 origin/*，复用时要能补引用后检出基线。
-
-    复现线上口径：会话 gitdir 里 `refs/remotes/origin/main` 缺失时，
-    `git checkout --detach origin/main` 报 `--detach does not take a path`。
-    补引用后同一命令应成功，HEAD 落在基线 tip。
-    """
     _src, wt = workspace
     gitdir = repogit.resolve_gitdir(wt)
     common = repogit.git_common_dir(gitdir)
@@ -344,7 +324,6 @@ def test_reused_session_worktree_repairs_missing_baseline_ref(workspace):
 
 
 def test_missing_baseline_ref_returns_reason_when_base_has_no_ref(tmp_path):
-    """base 与工位都没有可复制的基线 ref 时返回原因，不伪造 SHA。"""
     issue = tmp_path / "issue"
     base = tmp_path / "base-empty"
     for d in (issue, base):

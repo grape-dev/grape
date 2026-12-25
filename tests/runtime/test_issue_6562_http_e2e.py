@@ -1,8 +1,3 @@
-"""Issue #6562 端到端：真 HTTP 注册 → 落库 → HTTP claim 被闸门拦/放。
-
-与 test_issue_6562_gate_integration 的区别：这里走 FastAPI 路由与 Bearer 鉴权，
-断言的是 worker 实际会看到的行为（claim 返回 task=null，而不是 500）。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -117,14 +112,12 @@ def test_http_register_fail_blocks_claim_then_ok_allows(env):
     assert svc.claim(rid) is None, "前置已登记 fail，认领必须先被拦"
     assert _claim(client, token, rid) is None, "HTTP claim 也必须返回 task=null"
 
-    # 定向认领（bound）不受闸门影响，避免交棒链干等；它会把 task1 领走
     r = client.post(f"/api/runtime/runtimes/{rid}/tasks/claim-bound",
                     headers={"Authorization": f"Bearer {token}"},
                     json={"expected_task_id": tid, "expected_event_seq": 1})
     assert r.status_code == 200, r.text
     assert (r.json().get("task") or {}).get("id") == tid, "定向认领不应被闸门拦"
 
-    # 再报 ok → 立即解除，广播认领可拿到新任务
     _register(client, token, cid, name, "ok", at=time.time())
     tid2 = tid + "_b"
     _enqueue_bound(rid, tid2)

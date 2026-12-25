@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""生成/刷新迁移基线快照（tests/arch/migration_versions_baseline.json）。
-
-用法：
-    python3 scripts/gen-migration-baseline.py            # 打印当前注册表
-    python3 scripts/gen-migration-baseline.py --write    # 覆盖基线（⚠ 仅发布时由维护者执行）
-
-背景（2026-11-12 事故）：两条并行开发线各自占用了 202611120001~120005，
-合并后同一版本号出现两个不同名字。数据库里只认"号"，已盖章就跳过 →
-另一条线的 DDL 永不落地（UUID 主键 / trace_context 列 / autopilot 列全都没建），
-而且日志只有一条 ERROR，不阻断启动。
-
-基线就是"已发布迁移"的快照：已进基线的版本号不允许改名/改号，新迁移号必须更大。
-"""
 import argparse
 import json
 import pathlib
@@ -23,9 +10,8 @@ BASELINE = REPO / "tests" / "arch" / "migration_versions_baseline.json"
 
 
 def load_registry():
-    """从代码注册表取权威 (version, name) 列表（含位置参数与关键字参数两种写法）。"""
     sys.path.insert(0, str(REPO))
-    import src.api.db_setup as db_setup  # noqa: E402
+    import src.api.db_setup as db_setup
 
     return [(m.version, m.name) for m in db_setup._MIGRATIONS]
 

@@ -1,12 +1,3 @@
-"""Issue #287 / #4040: 定时任务（autopilot）入队前 skill_id 预解析测试。
-
-验证点：
-  1. Issue #4040：场景语境按名禁个人档——仅 user 档同名技能不再被预解析，
-     skill_id=0、user_id 写任务创建者（Issue #432 行为不变）
-  2. 同名 repo/official 存在时命中 repo/official（不被 user 档抢占）
-  3. 不可解析 skill → skill_id=0 + 任务照常入队（降级不阻断）
-  4. repo scope / official 解析路径回归不受影响（resolve_skill_id 既有行为）
-"""
 import os
 import uuid
 
@@ -48,7 +39,6 @@ def _mk_user_skill(uid, sname):
 
 class TestAutopilotSkillPreResolve:
     def _run_remote(self, task, skill_name):
-        """驱动 _execute_autopilot_remote，捕获 enqueue_task 收到的 kwargs。"""
         captured = {}
 
         def _fake_enqueue(**kwargs):
@@ -69,7 +59,6 @@ class TestAutopilotSkillPreResolve:
         return captured, statuses
 
     def test_user_scope_skill_not_preresolved(self):
-        """Issue #4040：仅 user 档同名技能不再被 autopilot 预解析（禁个人档）。"""
         u, uname = _mk_user()
         sname = f"usk_{uuid.uuid4().hex[:6]}"
         try:
@@ -87,11 +76,6 @@ class TestAutopilotSkillPreResolve:
             _cleanup(uname)
 
     def test_enqueue_persists_zero_for_user_only_skill(self):
-        """端到端：入队按名回退同口径 allow_user=False → agent_tasks.skill_id 落 0。
-
-        QA R2-③ 回归：仅校验 scheduler 入参不够——service.enqueue_task 在
-        skill_id=0 时默认 allow_user=True 会按名重新解析并写回个人档 id。
-        """
         u, uname = _mk_user()
         sname = f"usk_e2e_{uuid.uuid4().hex[:6]}"
         task_id = None
@@ -118,7 +102,6 @@ class TestAutopilotSkillPreResolve:
             _cleanup(uname)
 
     def test_repo_scope_wins_over_same_name_user(self):
-        """同名 repo + user → repo 档优先（allow_user=False）。"""
         u, uname = _mk_user()
         sname = f"rsk4040_{uuid.uuid4().hex[:6]}"
         rk = "gitcode:org/test287"
@@ -141,7 +124,6 @@ class TestAutopilotSkillPreResolve:
             _cleanup(uname)
 
     def test_unresolvable_skill_degrades_without_blocking(self):
-        """解析不中 → skill_id=0 + warning，任务仍入队不阻断。"""
         u, uname = _mk_user()
         try:
             task = {"created_by": u["id"], "engine_runtime_ids": ""}
@@ -153,14 +135,12 @@ class TestAutopilotSkillPreResolve:
             _cleanup(uname)
 
     def test_missing_created_by_still_enqueues(self):
-        """历史任务 created_by 为空 → 与旧行为一致（skill_id=0）照常入队。"""
         captured, statuses = self._run_remote(
             {"created_by": 0, "engine_runtime_ids": ""}, "some_skill_287")
         assert captured.get("skill_id") == 0
         assert "dispatched" in [s[1] for s in statuses]
 
     def test_repo_and_official_scope_regression(self):
-        """回归：repo scope 命中路径不受 created_by 传参影响。"""
         u, uname = _mk_user()
         sname = f"rsk_{uuid.uuid4().hex[:6]}"
         rk = "gitcode:org/test287"
@@ -183,7 +163,6 @@ class TestAutopilotSkillPreResolve:
             _cleanup(uname)
 
 class TestClaimSkillMaterializationScope:
-    """Issue #4040: claim 物化/zip 必须沿用任务持久化的 allow_user 口径。"""
 
     @staticmethod
     def _ensure_skill_allow_user_column():
@@ -196,7 +175,6 @@ class TestClaimSkillMaterializationScope:
         _svc._TABLE_COLS_CACHE.clear()
 
     def test_claim_and_zip_do_not_hit_user_scope(self):
-        """端到端：agent_tasks.skill_id==0 且 claim skill_key/zip 不命中 user 档。"""
         self._ensure_skill_allow_user_column()
         u, uname = _mk_user()
         sname = f"claim4040_{uuid.uuid4().hex[:6]}"
@@ -256,7 +234,6 @@ class TestClaimSkillMaterializationScope:
             assert captured.get("key") != user_key, (
                 f"skill-zip 不得命中 user 档，got {captured.get('key')!r}")
 
-            # 对照：显式 allow_user=True（历史 chat 口径）仍命中个人档，证明用例有效。
             task_allow = dict(task)
             task_allow["skill_allow_user"] = 1
             with patch("src.domains.runtime.storage.get_storage",

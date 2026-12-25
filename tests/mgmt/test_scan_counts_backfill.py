@@ -1,7 +1,3 @@
-"""scan 计数回填（文档 §10.22.6）：Worker 快照 → added/disabled/updated → scan job/API。
-
-mgmt 只做 DB reconcile（不触平台 API）；空扫描不得批量 disable（平台抖动防护）。
-"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -88,7 +84,6 @@ def test_revision_change_marks_disabled_and_requires_reprobe():
         PID, [{"template_id": "tpl-rev", "name": "rev-v2", "status": "ready",
                "description": "new"}])
     assert out["disabled"] == 1
-    # 描述变更的模板仍是「已存在」：必须出现在 existing_templates（不能提前 continue 漏记）
     assert [x.get("template_id") for x in out["existing_templates"]] == ["tpl-rev"]
     assert out["existing_templates"][0].get("name") == "tpl-rev"
     with db_registry.cursor_for("mgmt") as c:
@@ -98,7 +93,6 @@ def test_revision_change_marks_disabled_and_requires_reprobe():
 
 
 def test_settings_scan_endpoint_reads_nested_scan_templates(monkeypatch):
-    """settings 扫描端点消费 Worker 回执：真实清单位于 result['scan'] 嵌套字典。"""
     from types import SimpleNamespace
     from src.domains.mgmt.routes import settings as st
 
@@ -145,7 +139,6 @@ def test_scan_job_api_returns_added_disabled_updated():
     assert out["executor"] == "worker"
 
 def test_non_ready_template_is_not_misjudged_missing():
-    """平台仍返回但状态非 ready/ok（如 pending）的模板不得被误判 missing 下线。"""
     from src.domains.mgmt.public import reconcile_sandbox_scan_result
 
     _tpl_row("sc-pending", "tpl-pending", enabled=1, review="published", probe="ok")

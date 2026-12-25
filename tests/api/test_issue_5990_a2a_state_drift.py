@@ -1,12 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5990：a2a handoff 平台 status 与 VCS state 不一致的判定/报错/恢复。
-
-覆盖 Spec 验收：
-- 预校验组合平台 status/stage 与 VCS state，错误回显双态；
-- 「平台 cancelled + VCS open」可恢复（force=true 重发）；
-- 真实关闭（平台 + VCS 双 closed）与漂移可区分，且 force 不能越过真实关闭；
-- 只读一致性校验接口无写副作用。
-"""
 import uuid
 
 from src.api import a2a_dispatch_idempotency as idem
@@ -105,8 +96,6 @@ class TestLifecycleCombination:
         assert row[0] == "cancelled", "一致性校验不得写平台状态"
 
     def test_consistency_reader_backfills_platform_closed(self):
-        # Issue #5990 QA 复审：注入 state_reader 的提前返回分支也必须回填
-        # platform_closed，否则终态平台会被一致性校验误判成 open。
         _seed_issue("cancelled")
         out = idem.check_issue_state_consistency(
             REPO_KEY, ISSUE_NUMBER, state_reader=lambda *a: "open")
@@ -116,7 +105,6 @@ class TestLifecycleCombination:
         assert out["verdict"] == "drift_recoverable", out
 
     def test_consistency_missing_platform_row_is_open(self):
-        # 平台无该 Issue 行 → platform_closed 明确为 False（VCS 权威兜底）。
         _clean_issue()
         out = idem.check_issue_state_consistency(
             REPO_KEY, ISSUE_NUMBER, state_reader=lambda *a: "closed")
@@ -194,8 +182,6 @@ class TestHandoffErrorAndRecovery(A2AGuardTestBase):
         assert data["drift"] is True, data
 
     def test_force_recovers_completed_open_drift(self, monkeypatch):
-        # Issue #5990 QA 复审：需求明确覆盖 cancelled/completed 两种终态漂移，
-        # force 恢复用例此前仅覆盖 cancelled+open，此处补 completed+open。
         monkeypatch.setattr(idem, "_vcs_issue_state", lambda *a: "open")
         _seed_issue("completed", completed_reason="issue_closed")
         client = self._setup()

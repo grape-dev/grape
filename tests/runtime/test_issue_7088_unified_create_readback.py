@@ -1,10 +1,3 @@
-"""Issue #7088: the unified create path verifies priority/issue_type by readback.
-
-A created issue whose requested fields did not persist must still be recorded
-before the 422 is raised (at minimum the issue card row, plus the no-dispatch
-flag when the pipeline is suppressed), so a retry can reconcile by number
-instead of creating a duplicate.
-"""
 import os
 import sys
 

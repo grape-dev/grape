@@ -1,4 +1,3 @@
-"""组织下派/快照 TTL 清理（A7）：终态批次超期清理、非终态保留、磁盘目录同步删除。"""
 from __future__ import annotations
 
 import os

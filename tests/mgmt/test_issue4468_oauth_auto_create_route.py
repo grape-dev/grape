@@ -1,15 +1,3 @@
-"""Route-level guard for #4468: an approved (login-whitelisted) user's first OAuth
-login must reach account creation instead of ending at ``oauth_error=signup_closed``.
-
-``test_issue4468_oauth_auto_create_whitelist.py`` pins the decision helper itself.
-These cases pin the WIRING: they call ``_handle_oauth_login`` and would stay green
-while approved users are broken again if the handler stopped consulting the helper
-(e.g. a later "simplification" back to the signup policy alone).
-
-Both gates read the same truth source (``src.kernel.config``), so the fixtures patch
-that source once instead of patching ``grape_auth._check_whitelist``: the helper
-re-reads the source and would ignore a route-local patch.
-"""
 import uuid
 
 import pytest
@@ -21,7 +9,6 @@ _TAG = "wl4468"
 
 
 class _FakeRequest:
-    """Minimal request stand-in: the login handler only reads headers/cookies/client."""
 
     def __init__(self):
         self.cookies = {}
@@ -68,7 +55,6 @@ def _accounts():
 
 
 def test_whitelisted_first_login_auto_creates_account(monkeypatch):
-    """Approved user, no verified email, signup policy denies -> the account is created."""
     _patch_gates(monkeypatch, whitelisted=True, policy=False)
     before = _accounts()
     resp = _login(f"{_TAG}-{uuid.uuid4().hex[:8]}@example.com")
@@ -78,7 +64,6 @@ def test_whitelisted_first_login_auto_creates_account(monkeypatch):
 
 
 def test_non_whitelisted_first_login_is_not_auto_created(monkeypatch):
-    """Negative control: without approval neither gate lets the account through."""
     _patch_gates(monkeypatch, whitelisted=False, policy=False)
     before = _accounts()
     resp = _login(f"{_TAG}-{uuid.uuid4().hex[:8]}@example.com")
@@ -88,7 +73,6 @@ def test_non_whitelisted_first_login_is_not_auto_created(monkeypatch):
 
 
 def test_whitelist_switch_off_keeps_the_signup_policy(monkeypatch):
-    """A whitelist hit must not count as approval when the switch itself is off."""
     _patch_gates(monkeypatch, enabled=False, whitelisted=True, policy=False)
     before = _accounts()
     resp = _login(f"{_TAG}-{uuid.uuid4().hex[:8]}@example.com")

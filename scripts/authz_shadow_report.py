@@ -1,10 +1,3 @@
-"""影子差异报表：聚合 mgmt 日志里的 shadow deny。只读，不写任何状态。
-
-用法：
-  journalctl -u grape@mgmt --since "24 hours ago" --no-pager | \
-    python scripts/authz_shadow_report.py
-  python scripts/authz_shadow_report.py --file /tmp/shadow.log
-"""
 
 from __future__ import annotations
 

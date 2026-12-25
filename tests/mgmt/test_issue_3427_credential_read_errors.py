@@ -1,14 +1,3 @@
-"""Issue #3427：凭据读侧失败原因可分辨——回归测试。
-
-覆盖：
-1. 单点解析器 resolve_credential_detailed：固定顺序 rc(bot)→global→user、
-   命中来源写日志、解密失败/未配置/上游 401 三种失败各自返回不同 error_code；
-2. host 入口：无凭据 400 TOKEN_MISSING + host_error 落库；
-   同一有效 PAT 在 rc 表时 host 不再误报「未配置或已过期」；
-3. PUT /api/repos/{owner}/{repo}/bot-token：写入即校验（GET /user）、
-   401 → TOKEN_REJECTED_UPSTREAM、密文落库可解回；
-4. a2a 403 与 token 错误解耦（REPO_NOT_BOUND_TO_USER）。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -21,11 +10,11 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-from src.api.main import app  # noqa: E402
-from src.api.deps import require_no_session_token  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.main import app
+from src.api.deps import require_no_session_token
+from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
 
@@ -36,7 +25,6 @@ RK_GC = "gitcode:i3427/bot401"
 
 
 class _StubProvider:
-    """探活桩：provider_name / global_bot_status_meta_key / verify_token 可控。"""
 
     provider_name = "github"
 
@@ -80,8 +68,6 @@ def _add_managed(repo_key: str, full_name: str, host_user_id: str = "0"):
             "INSERT OR REPLACE INTO managed_repos "
             "(repo_key, repo_owner, repo_name, full_name, host_user_id) VALUES (?,?,?,?,?)",
             (repo_key, o, r, full_name, host_user_id))
-        # [P1-4 2026-12-19] API Key 现在必须走 managed_repos 归属校验：fixture 补
-        # user_repos 关联（测试身份 id=2），对齐真实租户事实。
         c.execute(
             "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
             "VALUES (?,?,?,?,0,1)", (2, repo_key, o, r))
@@ -140,10 +126,8 @@ def _set_global_bot(value: str):
     _invalidate_global_bot_cache()
 
 
-# ─────────────────────────── 解析器：固定顺序与来源 ───────────────────────────
 
 def test_resolve_order_rc_wins_over_global_and_user(monkeypatch):
-    """顺序固定：rc（仓库级 bot）命中即用，global/user 不再参与。"""
     _add_managed(RK, "i3427/sample")
     _upsert_rc(RK, _encrypt("rc-token"))
     _set_global_bot("global-token")
@@ -162,7 +146,6 @@ def test_resolve_order_global_when_rc_missing(monkeypatch):
 
 
 def test_resolve_order_user_identity_fallback(monkeypatch):
-    """全 bot 缺席 → 用户身份（external_identities）命中，source=user。"""
     _add_managed(RK, "i3427/sample", host_user_id="u-123")
     monkeypatch.setattr(
         "src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
@@ -176,7 +159,6 @@ def test_resolve_order_user_identity_fallback(monkeypatch):
 
 
 def test_resolve_path_b_skips_rc_and_global(monkeypatch):
-    """路径 B（host_user_id 非空）跳过 rc/global，直接用户身份——与执行链一致。"""
     _add_managed(RK_PATH_B, "i3427/pathb", host_user_id="u-123")
     _upsert_rc(RK_PATH_B, _encrypt("rc-token"))
     _set_global_bot("global-token")
@@ -191,10 +173,8 @@ def test_resolve_path_b_skips_rc_and_global(monkeypatch):
     assert res.ok and res.source == "user" and res.token == "user-token"
 
 
-# ─────────────────────────── 解析器：失败原因分层 ───────────────────────────
 
 def test_resolve_all_missing_token_missing():
-    """未配置：全链空 → TOKEN_MISSING（区别于解密失败/上游 401）。"""
     _add_managed(RK, "i3427/sample")
     from src.domains.mgmt.auth.credential_resolver import resolve_credential_detailed
     res = resolve_credential_detailed(RK)
@@ -202,9 +182,7 @@ def test_resolve_all_missing_token_missing():
 
 
 def test_resolve_decrypt_failed_distinct_code(monkeypatch):
-    """解密失败：rc 密文损坏 → TOKEN_DECRYPT_FAILED，不与未配置合并。"""
     _add_managed(RK, "i3427/sample")
-    # 形如 key:nonce:ct 但解不开的密文（密钥变更/损坏的存量行）
     _upsert_rc(RK, "k1:Zm9v:YmFkY2lwaGVydGV4dA==")
     from src.domains.mgmt.auth.credential_resolver import resolve_credential_detailed
     res = resolve_credential_detailed(RK)
@@ -212,7 +190,6 @@ def test_resolve_decrypt_failed_distinct_code(monkeypatch):
 
 
 def test_resolve_user_identity_decrypt_failed(monkeypatch):
-    """用户身份密文解不开（Issue 现象：external_identities 失效密文）→ TOKEN_DECRYPT_FAILED。"""
     _add_managed(RK, "i3427/sample", host_user_id="u-123")
     monkeypatch.setattr(
         "src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
@@ -226,7 +203,6 @@ def test_resolve_user_identity_decrypt_failed(monkeypatch):
 
 
 def test_resolve_probe_upstream_401_rejected(monkeypatch):
-    """探活一次：解析成功 + 上游 GET /user 401 → TOKEN_REJECTED_UPSTREAM。"""
     _add_managed(RK, "i3427/sample")
     _upsert_rc(RK, _encrypt("stale-token"))
 
@@ -245,7 +221,6 @@ def test_resolve_probe_upstream_401_rejected(monkeypatch):
 
 
 def test_resolve_probe_non_401_keeps_token(monkeypatch):
-    """探活非 401（超时/5xx）不阻断，仍返回 token（R21.3.5 口径）。"""
     _add_managed(RK, "i3427/sample")
     _upsert_rc(RK, _encrypt("good-token"))
 
@@ -264,7 +239,6 @@ def test_resolve_probe_non_401_keeps_token(monkeypatch):
 
 
 def test_resolve_probe_401_rc_falls_through_to_global(monkeypatch):
-    """rc 探活 401 → 记录降级并回落 global（失效上层不遮蔽有效下层）。"""
     _add_managed(RK, "i3427/sample")
     _upsert_rc(RK, _encrypt("stale-rc"))
     _set_global_bot("global-token")
@@ -290,7 +264,6 @@ def test_resolve_probe_401_rc_falls_through_to_global(monkeypatch):
 
 
 def test_resolve_decrypt_failed_rc_then_lower_layer_hit(monkeypatch):
-    """rc 密文损坏但 global 有效：命中 global（不静默吞并，降级可观测）。"""
     _add_managed(RK, "i3427/sample")
     _upsert_rc(RK, "k1:Zm9v:YmFkY2lwaGVydGV4dA==")
     _set_global_bot("global-token")
@@ -301,7 +274,6 @@ def test_resolve_decrypt_failed_rc_then_lower_layer_hit(monkeypatch):
 
 
 def test_three_failure_codes_and_messages_distinct():
-    """验收：三种失败情形 error_code 各异且文案可行动（互不相同且含指引）。"""
     from src.kernel.credential_errors import (CREDENTIAL_ERROR_MESSAGES,
                                               CREDENTIAL_ERROR_HTTP_STATUS,
                                               credential_error_detail)
@@ -319,7 +291,6 @@ def test_three_failure_codes_and_messages_distinct():
     assert "bot-token" in d["message"]
 
 
-# ─────────────────────────── host 入口 ───────────────────────────
 
 def setup_module():
     app.dependency_overrides[require_no_session_token] = lambda: {
@@ -332,7 +303,6 @@ def teardown_module():
 
 
 def _patch_host_network(monkeypatch, rec):
-    """打桩 host GitHub 网络缝（计数 + 恒定返回）。"""
     monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                         lambda: "http://test.local/webhook/github")
     monkeypatch.setattr("src.domains.mgmt.routes.repos.with_oauth_token",
@@ -343,8 +313,6 @@ def _patch_host_network(monkeypatch, rec):
                         lambda *a, **k: None)
 
     def _fake_gh_req(method, url, token=None, *a, **k):
-        # Issue #7632：GET /hooks 在仓库没有 hook 时返回 []（合法响应）；旧 fake 对
-        # 所有 URL 返回 dict 属非真实形态，会让「空列表＝没有 hook」被判成查询失败。
         if method == "GET" and str(url).endswith("/hooks"):
             return []
         return {"id": 999, "permissions": {"admin": True},
@@ -354,7 +322,6 @@ def _patch_host_network(monkeypatch, rec):
 
 
 def test_host_no_credentials_400_token_missing_and_host_error(monkeypatch):
-    """无凭据：400 TOKEN_MISSING；managed_repos.host_error 有值（#3427 验收）。"""
     _add_managed(RK2, "i3427/sample2")
     rec = {}
     _patch_host_network(monkeypatch, rec)
@@ -363,7 +330,6 @@ def test_host_no_credentials_400_token_missing_and_host_error(monkeypatch):
     assert r.status_code == 400, r.text
     assert r.json()["detail"].get("error_code") == "TOKEN_MISSING"
     assert "未检测到任何可用凭据" in r.json()["detail"]["message"]
-    # host_error 落库可查
     from src.domains.mgmt.user.db import get_host_detail
     d = get_host_detail(RK2)
     assert d.get("error"), "host 失败必须写 managed_repos.host_error"
@@ -371,10 +337,8 @@ def test_host_no_credentials_400_token_missing_and_host_error(monkeypatch):
 
 
 def test_host_uses_rc_bot_token_no_false_missing(monkeypatch):
-    """同一有效 PAT 复现：rc 表有 token 时 host 不再误报「未配置或已过期」。"""
     _add_managed(RK2, "i3427/sample2")
     _upsert_rc(RK2, _encrypt("pat-valid"))
-    # 用户 token 缺席（旧实现在此必报「未配置或已过期」）
     monkeypatch.setattr("src.domains.mgmt.routes.repos.get_user_token_for",
                         lambda *a, **k: "")
     rec = {"tokens": []}
@@ -387,25 +351,17 @@ def test_host_uses_rc_bot_token_no_false_missing(monkeypatch):
     assert r.status_code == 200, r.text
     assert stub.verify_calls and set(stub.verify_calls) == {"pat-valid"}, \
         "解析命中后必须探活（rc 命中另取绑定 login，可能再 verify 一次）"
-    # Issue #3427（复审 Spec-2）：rc 命中时 bot_username 取绑定/verify login 并持久化
     from src.domains.mgmt.user.db import get_managed_repo_bot_username
     assert get_managed_repo_bot_username(RK2) == "stub-login"
-    # Issue #3427（复审 Spec-1）：GitHub 显式绑定 rc 必须走路径 A，不得写回
-    # host_user_id 转路径 B（否则后续解析器跳过 rc，绑定失效）。
     from src.domains.mgmt.user.db import get_host_user_id
     assert str(get_host_user_id(RK2) or "") in ("", "0")
 
 
 def test_host_rc_uses_bound_bot_username_skips_global_invite(monkeypatch):
-    """Issue #3427（复审 Spec-2）：source=rc 用绑定持久化的 bot_username，
-    不回退全局 bot username，且跳过全局 bot 邀请（_try_github_bot_collaborator
-    不得被调用）；落库不覆盖绑定 username 为空。"""
     from src.domains.mgmt.user.db import update_managed_repo_bot_username
     _add_managed(RK2, "i3427/sample2")
     _upsert_rc(RK2, _encrypt("rc-pat"))
     update_managed_repo_bot_username(RK2, "bound-bot")
-    # 全局 bot 也配置（旧实现会邀请/落库全局 bot，且 username 为空时提前
-    # not_configured）——rc 必须无视全局配置
     _set_global_bot("global-token")
     monkeypatch.setattr("src.domains.mgmt.routes.repos.get_user_token_for",
                         lambda *a, **k: "")
@@ -422,20 +378,13 @@ def test_host_rc_uses_bound_bot_username_skips_global_invite(monkeypatch):
                     json={"full_name": "i3427/sample2"})
     assert r.status_code == 200, r.text
     from src.domains.mgmt.user.db import get_managed_repo_bot_username, get_host_user_id
-    # 落库保留绑定 username（不被覆盖为空），仍是路径 A
     assert get_managed_repo_bot_username(RK2) == "bound-bot"
     assert str(get_host_user_id(RK2) or "") in ("", "0")
-    # rc 命中已探活，绑定 username 命中 DB，不再额外 verify
     assert stub.verify_calls == ["rc-pat"]
 
 
 def test_host_source_user_borrows_no_global_bot_token(monkeypatch):
-    """Issue #3427（复审 Spec-3）：source=user（用户身份）不得借全局 bot token
-    判路径 A——与解析器首选一致，用户身份直接走路径 B。"""
-    # host_user_id=2 与测试用户同 id（幂等重入不 403）
     _add_managed(RK2, "i3427/sample2", host_user_id="2")
-    # 路径 B 下解析器跳过 rc/global，但全局 bot 配置仍存在——旧实现会
-    # 用全局 bot 判路径 A 并邀请全局 bot
     _set_global_bot("global-token")
     monkeypatch.setattr(
         "src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
@@ -455,15 +404,12 @@ def test_host_source_user_borrows_no_global_bot_token(monkeypatch):
     r = client.post("/api/repos/host?provider=github",
                     json={"full_name": "i3427/sample2"})
     assert r.status_code == 200, r.text
-    # 解析器首选用户身份（探活 user-token），并保持路径 B
     assert "user-token" in stub.verify_calls
     from src.domains.mgmt.user.db import get_host_user_id
     assert str(get_host_user_id(RK2) or "") not in ("", "0")
 
 
 def test_credential_errors_token_verify_unavailable_layered():
-    """Issue #3427（复审 Spec-5）：TOKEN_VERIFY_UNAVAILABLE 纳入 credential_errors
-    分层（502 + 可行动文案），bind 端点不再内联裸 dict。"""
     from src.kernel.credential_errors import (CREDENTIAL_ERROR_HTTP_STATUS,
                                                credential_error_detail)
     assert CREDENTIAL_ERROR_HTTP_STATUS["TOKEN_VERIFY_UNAVAILABLE"] == 502
@@ -472,10 +418,8 @@ def test_credential_errors_token_verify_unavailable_layered():
     assert "校验通道" in d["message"]
 
 
-# ─────────────────────────── PUT bot-token 显式绑定 ───────────────────────────
 
 def test_bind_bot_token_write_then_verify(monkeypatch):
-    """写入即校验：校验通过 → 加密写 rc + 清过期标记 + 返回 login。"""
     _add_managed(RK, "i3427/sample")
     stub = _StubProvider(verify_result={"login": "grapedev-bot"})
     monkeypatch.setattr(
@@ -486,20 +430,17 @@ def test_bind_bot_token_write_then_verify(monkeypatch):
     body = r.json()
     assert body["bot_username"] == "grapedev-bot" and body["verified"] is True
     assert stub.verify_calls == ["ghp_new_pat"]
-    # 落库为密文且可解回
     from src.domains.insight import public as insight_public
     raw = insight_public.repo_credential_value(RK, "bot")
     assert raw and raw != "ghp_new_pat"
     from src.domains.mgmt.auth.credential_crypto import decrypt
     assert decrypt(raw) == "ghp_new_pat"
-    # 立即可被解析器命中（source=rc）
     from src.domains.mgmt.auth.credential_resolver import resolve_credential_detailed
     res = resolve_credential_detailed(RK)
     assert res.ok and res.source == "rc" and res.token == "ghp_new_pat"
 
 
 def test_bind_bot_token_clears_path_b_host_user_id(monkeypatch):
-    """路径 B 仓库显式绑定后清 host_user_id → 解析器可命中 rc（Issue 主场景修复）。"""
     _add_managed(RK_PATH_B, "i3427/pathb", host_user_id="u-123")
     stub = _StubProvider()
     monkeypatch.setattr(
@@ -515,7 +456,6 @@ def test_bind_bot_token_clears_path_b_host_user_id(monkeypatch):
 
 
 def test_bind_bot_token_rejected_401(monkeypatch):
-    """校验 401 → HTTP 401 TOKEN_REJECTED_UPSTREAM（status 取 detail["code"]），且不落库。"""
     _add_managed(RK, "i3427/sample")
 
     class _Err(Exception):
@@ -548,7 +488,6 @@ def test_bind_bot_token_empty_body(monkeypatch):
     assert r.json()["detail"].get("error_code") == "TOKEN_MISSING"
 
 
-# ─────────────────────────── 建单入口：分层错误码 ───────────────────────────
 
 def _run_create_task(repo_key: str):
     from fastapi import HTTPException
@@ -563,7 +502,6 @@ def _run_create_task(repo_key: str):
 
 
 def test_create_task_missing_layered_code(monkeypatch):
-    """建单入口无凭据 → TOKEN_MISSING + HTTP 400（分层码）。"""
     _add_managed(RK2, "i3427/sample2")
     monkeypatch.setattr("src.api.deps.get_user_token_for_repo", lambda *a, **k: "")
     e = _run_create_task(RK2)
@@ -572,7 +510,6 @@ def test_create_task_missing_layered_code(monkeypatch):
 
 
 def test_create_task_decrypt_failed_layered_code(monkeypatch):
-    """建单入口唯一凭据密文损坏 → TOKEN_DECRYPT_FAILED（不与未配置合并）。"""
     _add_managed(RK2, "i3427/sample2")
     _upsert_rc(RK2, "k1:Zm9v:YmFkY2lwaGVydGV4dA==")
     monkeypatch.setattr("src.api.deps.get_user_token_for_repo", lambda *a, **k: "")
@@ -582,7 +519,6 @@ def test_create_task_decrypt_failed_layered_code(monkeypatch):
 
 
 def test_create_task_rejected_upstream_status_401(monkeypatch):
-    """建单入口上游 401 → HTTP 401（status 取 detail["code"]）+ 分层码。"""
     _add_managed(RK2, "i3427/sample2")
     _upsert_rc(RK2, _encrypt("stale-pat"))
 
@@ -600,10 +536,8 @@ def test_create_task_rejected_upstream_status_401(monkeypatch):
     assert e.detail.get("error_code") == "TOKEN_REJECTED_UPSTREAM"
 
 
-# ─────────────────────────── a2a 403 解耦 ───────────────────────────
 
 def test_a2a_403_decoupled_from_token_errors():
-    """a2a 403 行为断言：未关联仓库 → REPO_NOT_BOUND_TO_USER，文案指向 user_repos。"""
     from src.api.deps import get_user_or_none
     app.dependency_overrides[get_user_or_none] = lambda: {
         "id": 999999, "username": "i3427-unbound", "auth_type": "jwt", "role": "user"}
@@ -621,10 +555,8 @@ def test_a2a_403_decoupled_from_token_errors():
     assert "TOKEN" not in d.get("error_code", "")
 
 
-# ─────────────── 复审回归（re-review @ 4c1995a22 意见修复） ───────────────
 
 def test_upsert_host_status_never_registers_repo():
-    """未注册仓失败诊断不得落 managed_repos 主表（不污染 managed_repo_exists）。"""
     from src.domains.mgmt.user.db import upsert_host_status, managed_repo_exists
     _rk = "github:i3427/phantom"
     with db_lock:
@@ -633,7 +565,6 @@ def test_upsert_host_status_never_registers_repo():
     try:
         assert managed_repo_exists(_rk) is False
         upsert_host_status(_rk, "failed", "resolve_token", "TOKEN_MISSING")
-        # 存在性判定不被诊断污染：repair_host 自证放行 / bind 404 守卫仍生效
         assert managed_repo_exists(_rk) is False
         with db_lock:
             row = db.cursor().execute(
@@ -646,7 +577,6 @@ def test_upsert_host_status_never_registers_repo():
 
 
 def test_upsert_host_status_updates_registered_repo():
-    """注册仓失败诊断仍正常落 host_status（UPDATE 路径不受影响）。"""
     from src.domains.mgmt.user.db import upsert_host_status, get_host_status
     _add_managed(RK, "i3427/sample")
     upsert_host_status(RK, "failed", "resolve_token", "TOKEN_MISSING")
@@ -656,7 +586,6 @@ def test_upsert_host_status_updates_registered_repo():
 
 
 def test_credential_error_code_for_converges_switch():
-    """`(cred.error_code if cred else "") or "TOKEN_MISSING"` 的单一出口。"""
     from src.kernel.credential_errors import credential_error_code_for
     from src.domains.mgmt.auth.credential_resolver import CredentialResolution
     assert credential_error_code_for(None) == "TOKEN_MISSING"
@@ -667,7 +596,6 @@ def test_credential_error_code_for_converges_switch():
 
 
 def test_create_task_rejected_upstream_beats_legacy_user_token(monkeypatch):
-    """建单入口：解析器已判 401 时，非空 legacy 用户 token 不再兜底（401 分层不被吞）。"""
     _add_managed(RK2, "i3427/sample2")
     _upsert_rc(RK2, _encrypt("stale-pat"))
 
@@ -679,7 +607,6 @@ def test_create_task_rejected_upstream_beats_legacy_user_token(monkeypatch):
         "src.kernel.token_resolver.create_provider_from_repo_key", lambda rk: stub)
     monkeypatch.setattr("src.domains.runtime.vcs.token_error.extract_http_status_from_exc",
                         lambda e: 401)
-    # legacy 用户 token 非空——旧实现会拿它继续；新实现必须直接 401
     monkeypatch.setattr("src.api.deps.get_user_token_for_repo",
                         lambda *a, **k: "legacy-user-token")
     e = _run_create_task(RK2)
@@ -688,7 +615,6 @@ def test_create_task_rejected_upstream_beats_legacy_user_token(monkeypatch):
 
 
 def test_create_task_missing_falls_back_to_legacy_user_token(monkeypatch):
-    """建单入口：解析器 TOKEN_MISSING 时 legacy 用户 token 仍可兜底（不回归）。"""
     _add_managed(RK2, "i3427/sample2")
     monkeypatch.setattr("src.api.deps.get_user_token_for_repo",
                         lambda *a, **k: "legacy-user-token")
@@ -719,17 +645,14 @@ def test_create_task_missing_falls_back_to_legacy_user_token(monkeypatch):
     assert captured.get("token") == "legacy-user-token"
 
 
-# ─────────────── 复审回归（re-review @ 4dabb630e 意见修复） ───────────────
 
 def _patch_gitcode_resolver_ok(monkeypatch):
-    """让解析器在 gitcode 仓上探活通过（bot token 本身可过 GET /user）。"""
     monkeypatch.setattr(
         "src.kernel.token_resolver.create_provider_from_repo_key",
         lambda rk: _StubProvider(verify_result={"login": "bot-login"}))
 
 
 def _patch_no_user_refresh(monkeypatch):
-    """用户 token 刷新缝打桩记录调用（本组用例中必须 0 调用）。"""
     calls = []
     monkeypatch.setattr("src.api.deps.try_refresh_gitcode_token",
                         lambda uid: calls.append(uid) or "")
@@ -737,7 +660,6 @@ def _patch_no_user_refresh(monkeypatch):
 
 
 def test_create_task_rc_bot_dedup_401_no_user_reauth(monkeypatch):
-    """rc bot 命中后查重 401：走 bot-token 文案 + 分层码，不触发用户刷新/OAuth。"""
     _add_managed(RK_GC, "i3427/bot401")
     _upsert_rc(RK_GC, _encrypt("rc-bot-token"))
     _patch_gitcode_resolver_ok(monkeypatch)
@@ -749,7 +671,6 @@ def test_create_task_rc_bot_dedup_401_no_user_reauth(monkeypatch):
     monkeypatch.setattr("src.domains.runtime.issues_center._find_open_issue_by_title",
                         _fake_find)
     e = _run_create_task(RK_GC)
-    # QA 复审（低）：状态码与 credential_errors 映射对齐 → TOKEN_REJECTED_UPSTREAM=401
     assert e.status_code == 401, e.detail
     assert e.detail.get("error_code") == "TOKEN_REJECTED_UPSTREAM"
     assert "Bot Token" in e.detail.get("message", "")
@@ -758,9 +679,7 @@ def test_create_task_rc_bot_dedup_401_no_user_reauth(monkeypatch):
 
 
 def test_create_task_global_bot_dedup_401_no_user_reauth(monkeypatch):
-    """global bot 命中后查重 401：同 rc 口径（bot-token 文案，无 reauth）。"""
     _add_managed(RK_GC, "i3427/bot401")
-    # 探活桩 provider_name=github → global 层查 global_bot_github_token
     _set_global_bot("global-bot-token")
     _patch_gitcode_resolver_ok(monkeypatch)
     calls = _patch_no_user_refresh(monkeypatch)
@@ -772,7 +691,6 @@ def test_create_task_global_bot_dedup_401_no_user_reauth(monkeypatch):
     monkeypatch.setattr("src.domains.runtime.issues_center._find_open_issue_by_title",
                         _fake_find)
     e = _run_create_task(RK_GC)
-    # QA 复审（低）：状态码与 credential_errors 映射对齐 → TOKEN_REJECTED_UPSTREAM=401
     assert e.status_code == 401, e.detail
     assert e.detail.get("error_code") == "TOKEN_REJECTED_UPSTREAM"
     assert "Bot Token" in e.detail.get("message", "")
@@ -781,7 +699,6 @@ def test_create_task_global_bot_dedup_401_no_user_reauth(monkeypatch):
 
 
 def test_create_task_rc_bot_create_401_no_user_reauth(monkeypatch):
-    """rc bot 命中后建单 401：bot-token 文案 + 分层码，不触发用户刷新/OAuth。"""
     _add_managed(RK_GC, "i3427/bot401")
     _upsert_rc(RK_GC, _encrypt("rc-bot-token"))
     _patch_gitcode_resolver_ok(monkeypatch)
@@ -795,7 +712,6 @@ def test_create_task_rc_bot_create_401_no_user_reauth(monkeypatch):
     monkeypatch.setattr("src.domains.runtime.issues_center._create_issue_unified",
                         _fake_create)
     e = _run_create_task(RK_GC)
-    # QA 复审（低）：状态码与 credential_errors 映射对齐 → TOKEN_REJECTED_UPSTREAM=401
     assert e.status_code == 401, e.detail
     assert e.detail.get("error_code") == "TOKEN_REJECTED_UPSTREAM"
     assert "Bot Token" in e.detail.get("message", "")
@@ -804,7 +720,6 @@ def test_create_task_rc_bot_create_401_no_user_reauth(monkeypatch):
 
 
 def test_create_task_user_source_dedup_401_keeps_reauth(monkeypatch):
-    """对照：解析器 source=user 命中后查重 401，仍走用户登录失效引导（不回归）。"""
     _add_managed(RK_GC, "i3427/bot401", host_user_id="u-9")
     monkeypatch.setattr(
         "src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
@@ -828,10 +743,8 @@ def test_create_task_user_source_dedup_401_keeps_reauth(monkeypatch):
     assert calls, "用户来源 401 必须尝试刷新一次"
 
 
-# ─────────────── 复审回归（re-review @ 70d0b7491 意见修复） ───────────────
 
 def _set_legacy_bot(repo_key: str, token: str):
-    """写 managed_repos 历史 bot 列（仅 gitcode/github 有物理列）。"""
     with db_lock:
         db.cursor().execute(
             "UPDATE managed_repos SET bot_github_token=? WHERE repo_key=?",
@@ -840,7 +753,6 @@ def _set_legacy_bot(repo_key: str, token: str):
 
 
 def test_resolve_reads_legacy_bot_column_when_rc_missing(monkeypatch):
-    """Spec-5：rc 为空时与执行链同口径回落历史 bot 列，不再误判 TOKEN_MISSING。"""
     _add_managed(RK, "i3427/sample")
     _set_legacy_bot(RK, "legacy-bot-token")
     stub = _StubProvider()
@@ -850,7 +762,6 @@ def test_resolve_reads_legacy_bot_column_when_rc_missing(monkeypatch):
 
 
 def test_host_error_text_token_missing_matches_layered_message(monkeypatch):
-    """Standards-3：host_error 的 token_missing 文案与分层错误码文案一致。"""
     from src.domains.mgmt.routes.repos import _host_error_text
     from src.kernel.credential_errors import CREDENTIAL_ERROR_MESSAGES
     assert _host_error_text("token_missing") == \
@@ -874,7 +785,6 @@ def _with_non_admin_user(fn):
 
 
 def test_bind_bot_token_not_repo_owner_403(monkeypatch):
-    """Standards-1：非托管人/非 admin 绑定 → 403 NOT_REPO_OWNER（bind 入口）。"""
     _add_managed(RK, "i3427/sample", host_user_id="u-owner")
     monkeypatch.setattr("src.api.deps.check_repo_access", _NoopAccess())
 
@@ -887,7 +797,6 @@ def test_bind_bot_token_not_repo_owner_403(monkeypatch):
 
 
 def test_set_bot_token_not_repo_owner_403(monkeypatch):
-    """Standards-1：非托管人/非 admin 配置 → 403 NOT_REPO_OWNER（set 入口）。"""
     _add_managed(RK, "i3427/sample", host_user_id="u-owner")
     monkeypatch.setattr("src.api.deps.check_repo_access", _NoopAccess())
 
@@ -900,7 +809,6 @@ def test_set_bot_token_not_repo_owner_403(monkeypatch):
 
 
 def test_v5_host_precheck_records_fail_record_exits(monkeypatch):
-    """Standards-1：_v5_host_precheck 各失败出口按分流码落 host_error。"""
     from fastapi import HTTPException
     from src.domains.mgmt.routes import repos as R
 
@@ -930,7 +838,6 @@ def test_v5_host_precheck_records_fail_record_exits(monkeypatch):
 
 
 def test_bind_bot_token_provider_construction_structured_502(monkeypatch):
-    """Standards-4：provider 构造异常返回结构化 502，不裸 500。"""
     _add_managed(RK, "i3427/sample")
     monkeypatch.setattr(
         "src.kernel.token_resolver.create_provider_from_repo_key",
@@ -942,7 +849,6 @@ def test_bind_bot_token_provider_construction_structured_502(monkeypatch):
 
 
 def test_set_repo_bot_credential_rolls_back_rc_on_identity_clear_failure(monkeypatch):
-    """Spec-5：清 host_user_id 失败时回滚 rc 写入，避免「报失败但已写入」。"""
     _add_managed(RK, "i3427/sample")
     from src.domains.mgmt.user import db as user_db
     from src.domains.insight import public as insight_public
@@ -956,7 +862,6 @@ def test_set_repo_bot_credential_rolls_back_rc_on_identity_clear_failure(monkeyp
 
 
 def test_create_task_github_user_source_401_not_bot_502(monkeypatch):
-    """Spec-2：GitHub source=user 的 401 必须是 401（非 bot 502），且不跳 GitCode OAuth。"""
     _add_managed(RK2, "i3427/sample2", host_user_id="u-9")
     monkeypatch.setattr(
         "src.domains.mgmt.auth.grape_account_db.get_grape_account_by_id",
@@ -979,11 +884,8 @@ def test_create_task_github_user_source_401_not_bot_502(monkeypatch):
     assert "action" not in e.detail, "GitHub 401 不得返回 GitCode OAuth reauth_required"
 
 
-# ─────────────── 复审回归（QA 复审 dd11face7：Spec-1 / Spec-3 / R1） ───────────────
 
 def test_resolve_rc_marked_expired_rejected_upstream(monkeypatch):
-    """QA 复审 Spec-1：rc 本地已标记过期（bot_token_status='expired'）全链未命中
-    → TOKEN_REJECTED_UPSTREAM（过期不得与未配置同码 TOKEN_MISSING）。"""
     _add_managed(RK, "i3427/sample")
     _upsert_rc(RK, _encrypt("expired-rc-token"))
     from src.domains.mgmt.public import set_repo_bot_token_status_any
@@ -995,7 +897,6 @@ def test_resolve_rc_marked_expired_rejected_upstream(monkeypatch):
 
 
 def test_resolve_global_marked_expired_rejected_upstream():
-    """QA 复审 Spec-1：全局 bot 本地标记过期同口径 → TOKEN_REJECTED_UPSTREAM。"""
     _add_managed(RK, "i3427/sample")
     _set_global_bot("expired-global-token")
     with db_lock:
@@ -1012,8 +913,6 @@ def test_resolve_global_marked_expired_rejected_upstream():
 
 
 def test_resolve_global_platform_row_decrypt_failed(monkeypatch):
-    """QA 复审 Spec-3：全局 bot 平台行密文损坏（_platform_bot_token 吞成空串）
-    → 解析器区分 TOKEN_DECRYPT_FAILED，不再误报 TOKEN_MISSING。"""
     _add_managed(RK, "i3427/sample")
     monkeypatch.setattr(
         "src.domains.mgmt.user.db._platform_bot_row",
@@ -1027,6 +926,5 @@ def test_resolve_global_platform_row_decrypt_failed(monkeypatch):
 
 
 def test_resolver_not_in_kernel_token_resolver():
-    """R1 硬约束：解析器已迁出 kernel——kernel.token_resolver 不再暴露该符号。"""
     import src.kernel.token_resolver as _tr
     assert not hasattr(_tr, "resolve_credential_detailed")

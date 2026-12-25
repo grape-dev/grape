@@ -1,9 +1,3 @@
-"""Issue #7018：同 head 判重的 200 跳过信封主文案补齐 force 解除指引。
-
-事件命中（``last_qa_seq>0``）与平台锚点命中（``last_qa_seq=0``）两条 dedupe
-路径的 ``message`` / ``detail.message`` 都给出顶层 ``force`` 与
-``payload.force`` 两份可复制命令及合规边界；force 仍经实际请求路径放行。
-"""
 from src.domains.runtime.pr_review_anchor import SOURCE_PLATFORM, upsert_anchor
 from src.kernel.session_manager import db, db_lock
 from tests.runtime._a2a_guard_support import (

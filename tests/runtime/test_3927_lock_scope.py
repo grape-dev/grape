@@ -1,19 +1,3 @@
-"""Issue #3927：全局 db_lock 长持有治理的回归用例（含审查修订回归）。
-
-覆盖验收标准的关键切片：
-- 任务级锁跨任务并行、同任务串行、用后回收（t_<id>）；
-- 终态保护锁按事件维度统一（t_ev:<seq>）：传/不传 task_id 的终态写者互斥（审查 R1）；
-- complete 终态写 + 大字段写都在事件锁内、MySQL 拓扑全程不持全局锁；
-- payload 写失败登记 pending，重复 complete 短路时自愈补写（审查 R2）；
-- SQLite/单库拓扑保留进程级短临界区（审查 R4）；
-- update_task_status 大字段拆出 db_lock：3 并发 complete + 1 claim 不线性排队
-  （spec 验收第 1 条，审查 R5 口径）；
-- health refresh 的聚合计算在全局锁外执行（快照读 + 锁外聚合）；
-- 慢锁观测：持锁栈 + waiter/holder 栈区分 + owner 维度指标有界（审查 R3）。
-
-修复前（缺 lock_instrument / 事件锁 / 拆写 seam / pending 自愈 / 短临界区 guard）
-这些用例应为红。
-"""
 import json
 import os
 import sqlite3
@@ -33,7 +17,6 @@ def _wait(pred, timeout=2.0, interval=0.01):
     return pred()
 
 
-# ---------------------------------------------------------------- task lock
 
 class TestTaskLock:
     def test_distinct_tasks_do_not_block(self):
@@ -104,11 +87,9 @@ class TestTaskLock:
         assert task_lock_count() == before, "任务级锁用后未回收（引用计数泄漏）"
 
 
-# ------------------------------------------------------------- event store
 
 @pytest.fixture
 def es_db(monkeypatch):
-    """临时事件库：隔离全局连接、屏蔽终态钩子的副作用。"""
     import src.domains.runtime.event_store as es
 
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
@@ -195,7 +176,6 @@ class TestCompleteSplitWrite:
         assert elapsed < 1.0, f"重复 complete 未快速返回（{elapsed:.3f}s）"
 
     def test_big_field_write_does_not_hold_global_lock(self, es_db, monkeypatch):
-        """大字段写阻塞时，全局 db_lock 仍可立即获取（MySQL 拓扑口径，锁内只剩终态 UPDATE+payload 短写）。"""
         import src.domains.runtime.event_store as es
 
         monkeypatch.setattr(es, "_mysql_backend", lambda: True, raising=False)
@@ -234,7 +214,6 @@ class TestCompleteSplitWrite:
 
 
 class TestMixedLockScope:
-    """审查 R1：混合锁口径——传/不传 task_id 的终态写者必须共用一把事件锁。"""
 
     def test_mixed_terminal_writers_serialize_on_same_event(self, es_db, monkeypatch):
         import src.domains.runtime.event_store as es
@@ -246,8 +225,6 @@ class TestMixedLockScope:
         orig_cols = es._events_columns
 
         def _slow_cols(c):
-            # 只阻塞首个进入者（首写者 A）：在终态保护 SELECT 之后、终态 UPDATE
-            # 之前持锁暂停。后到写者不再走此 seam，其行为直接反映锁口径。
             if not state["paused"]:
                 state["paused"] = True
                 in_lock.set()
@@ -267,7 +244,6 @@ class TestMixedLockScope:
         t_a.start()
         assert in_lock.wait(1.0), "写者 A 未进入终态保护临界区"
 
-        # 写者 B：不传 task_id（判死/回收/接管同款调用面）
         t_b = threading.Thread(
             target=lambda: es.update_event_complete(
                 3927004, "failed", exit_code=1,
@@ -289,8 +265,6 @@ class TestMixedLockScope:
 
 
 class TestCrossWriterEventLock:
-    """审查 R1 复审：cascade/takeover/late-result/update_event_status 与 complete 共用
-    event_lock(seq)，同一 seq 的终态写者必须互斥。"""
 
     def test_update_event_status_blocks_on_event_lock(self, es_db):
         import src.domains.runtime.event_store as es
@@ -401,7 +375,6 @@ class TestCrossWriterEventLock:
 
 
 class TestTaskBigFieldsOrdering:
-    """审查 R5 复审：先写大字段、后写终态，消除「终态已提交、大字段丢失」窗口。"""
 
     def _conn(self):
         conn = sqlite3.connect(":memory:", check_same_thread=False)
@@ -480,7 +453,6 @@ class TestTaskBigFieldsOrdering:
 
 
 class TestSqliteTopologyGuard:
-    """审查 R4：SQLite/单库共享连接下，终态+payload 写必须保留进程级短临界区。"""
 
     def test_sqlite_payload_write_holds_short_critical_section(self, es_db, monkeypatch):
         import src.domains.runtime.event_store as es
@@ -507,8 +479,6 @@ class TestSqliteTopologyGuard:
         t.start()
         assert entered.wait(1.0), "payload 写 seam 未被调用"
 
-        # SQLite/单库：commit 是连接级语义，终态+payload 短写必须在 db_lock 临界区内，
-        # 否则与其他线程未提交语句发生跨线程事务交错
         assert not es.db_lock.acquire(timeout=0.4), \
             "SQLite 拓扑 payload 写脱离了进程级短临界区（跨线程事务交错风险）"
 
@@ -519,7 +489,6 @@ class TestSqliteTopologyGuard:
 
 
 class TestPayloadSelfHeal:
-    """审查 R2：payload 写失败登记 pending，重复 complete 短路时自愈补写。"""
 
     def test_payload_failure_backfilled_on_duplicate_complete(self, es_db, monkeypatch):
         import src.domains.runtime.event_store as es
@@ -530,7 +499,7 @@ class TestPayloadSelfHeal:
         def _maybe_fail(seq, agent_logs, structured_output):
             if state["fail_first"]:
                 state["fail_first"] = False
-                return False  # 首写 payload 失败
+                return False
             return orig(seq, agent_logs, structured_output)
 
         monkeypatch.setattr(es, "_write_event_payload_fields", _maybe_fail)
@@ -549,7 +518,6 @@ class TestPayloadSelfHeal:
         assert row[1] is None, "首写 payload 失败却落库了"
         assert es.pending_payload_count() == 1, "payload 失败未登记 pending 标记"
 
-        # 重复 complete（worker 重试 / 双主重复回写）→ 终态短路但补写大字段
         es.update_event_complete(
             3927006, "completed", exit_code=0,
             completed_at="2026-11-23T00:00:01+00:00", result="retry",
@@ -567,8 +535,6 @@ class TestPayloadSelfHeal:
 
 
 class TestClaimNotBlockedByComplete:
-    """spec 验收第 1 条（审查 R5）：并发 3 complete + 1 claim——claim 的 db_lock
-    短临界区不随 complete 的大字段写线性排队。"""
 
     def test_claims_do_not_queue_behind_complete_big_writes(self, monkeypatch):
         from src.domains.runtime.engine import service as svc
@@ -611,7 +577,6 @@ class TestClaimNotBlockedByComplete:
         assert _wait(lambda: len(entered) == 3, timeout=2.0), \
             "三个 complete 的大字段写未并行进入锁外短写段"
 
-        # claim 模拟：claim 的临界区就是 session db_lock；大字段写期间必须可立即获取
         start = time.perf_counter()
         assert session_db_lock.acquire(timeout=1.0), \
             "complete 大字段写期间 db_lock 被持有——claim 排队随 complete 线性增长"
@@ -624,11 +589,9 @@ class TestClaimNotBlockedByComplete:
         row = conn.execute(
             "SELECT status, result_text FROM agent_tasks WHERE id=?", (task_ids[0],)).fetchone()
         assert row[0] == "completed", "终态短写未落库"
-        # 大字段被 monkeypatch 短路，此处只验证终态先行
         conn.close()
 
 
-# -------------------------------------------------------------- health calc
 
 class TestHealthAggregateOffLock:
     def test_aggregation_runs_outside_global_lock(self, monkeypatch):
@@ -662,7 +625,6 @@ class TestHealthAggregateOffLock:
         t.join(2.0)
 
 
-# ------------------------------------------------------ auto-advance async
 
 class TestAutoAdvanceAsync:
     def test_flag_default_off_and_opt_in(self, monkeypatch):
@@ -685,7 +647,6 @@ class TestAutoAdvanceAsync:
         assert done.wait(1.0), "后台 A2A 推进线程未启动"
 
 
-# -------------------------------------------------------- slow lock metrics
 
 class TestSlowLockObservability:
     def test_slow_hold_logs_stack_and_metrics(self, caplog):
@@ -725,7 +686,6 @@ class TestSlowLockObservability:
         assert entry["hold_count"] == 1, "可重入锁嵌套 acquire 被重复计为多次持有"
 
     def test_slow_wait_logs_waiter_and_holder_stacks(self, caplog):
-        """慢等待日志必须区分 waiter_stack（等待方）与 holder_stack(previous)（上一持锁方）。"""
         from src.kernel.lock_instrument import InstrumentedLock, reset_lock_metrics
 
         reset_lock_metrics()
@@ -752,7 +712,6 @@ class TestSlowLockObservability:
 
 
 class TestBoundedMetrics:
-    """审查 R3：指标 (lock, owner) 键基数有界——粗粒度锁名 + owner 折叠 + 容量上限。"""
 
     def test_task_lock_metrics_coarse_grained(self):
         from src.kernel import lock_instrument as li

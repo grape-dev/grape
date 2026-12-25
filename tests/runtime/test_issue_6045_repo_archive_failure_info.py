@@ -1,4 +1,3 @@
-"""Issue #6045：失败归因区分仓库状态故障与代码交付失败。"""
 from __future__ import annotations
 
 import src.domains.runtime.agents.failure_info as fi
@@ -67,7 +66,6 @@ def test_normal_code_failure_not_marked_repo_state():
     assert not info.get("repo_state_fault")
     assert info.get("error_code") != "repo_archived"
 
-# ── fail_task 端到端：任务记录/事件归因均区分仓库状态故障 ──────────────────
 import json
 import os
 import sys
@@ -77,8 +75,8 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.domains.runtime.engine import service  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.runtime.engine import service
+from src.kernel.session_manager import db, db_lock
 
 _E2E_REPO = "gitcode:issue6045/e2e"
 
@@ -153,7 +151,6 @@ def test_structured_reason_disabled_not_collapsed_to_project_not_found():
 
 
 def test_failure_info_for_exit_reads_structured_archive_evidence():
-    """文本无 marker 时，worker 上报的结构化 error_code/reason/request-id 仍生效。"""
     evidence = [{
         "error_code": "repo_archived", "message": "push rejected",
         "reason": "archived_marker", "request_id": "rid-structured",
@@ -170,7 +167,6 @@ def test_failure_info_for_exit_reads_structured_archive_evidence():
 
 
 def test_fail_task_uses_worker_error_code_without_text_marker():
-    """worker 显式 error_code=repo_archived 而文本无 marker 时仍需落仓库状态故障。"""
     seq = 604502
     task_id = "t_6045_e2e_ec"
     _wipe()

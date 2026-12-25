@@ -1,13 +1,3 @@
-"""Issue #4374：claim 磁盘容量派发预检（阈值 / fail-open / 摘流 / 计数）。
-
-钉死语义（spec 验收）：
-- 可用字节低于阈值 → 拒绝（FIFO 跳过 / bound fail-closed），任务仍 queued；
-- inode 低于阈值（总量已知且>0 时）→ 拒绝；
-- 缺数据（旧 worker 未上报）→ fail-open，不计拒绝；
-- 上报陈旧 → fail-open + 计数 reason=stale（滚动升级期间不得全站停派）；
-- disk_pressure_state=cleanup_failed → 拒绝（清理失败摘流）；
-- 阈值 env 可覆盖，等于阈值（边界）放行。
-"""
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -63,7 +53,7 @@ def test_healthy_node_passes(dguard_db):
 
 def test_low_avail_rejects_with_reason(dguard_db):
     from src.domains.runtime.engine import service as svc
-    _node(dguard_db, avail=1024 ** 3)  # 1 GiB < 2 GiB
+    _node(dguard_db, avail=1024 ** 3)
     decision = svc._disk_guard_decision(dguard_db, "t1", 9)
     assert decision == ("low_avail", "worker-a", True)
     assert svc._disk_guard_blocks(dguard_db, "t1", 9) is True
@@ -95,7 +85,7 @@ def test_no_credential_row_fails_open(dguard_db):
 
 def test_stale_report_fails_open_but_is_counted(dguard_db):
     from src.domains.runtime.engine import service as svc
-    _node(dguard_db, avail=10, reported="old")  # 容量很低但上报陈旧 1h
+    _node(dguard_db, avail=10, reported="old")
     assert svc._disk_guard_blocks(dguard_db, "t1", 9) is False
     assert svc._disk_guard_decision(dguard_db, "t1", 9) == ("stale", "worker-a", False)
 

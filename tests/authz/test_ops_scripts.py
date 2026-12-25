@@ -1,4 +1,3 @@
-"""REQ-04/05：authz_doctor 与 owner 恢复 CLI 的退出码/写入语义。"""
 
 import json
 import os

@@ -1,9 +1,3 @@
-"""A2A 重新派发（a2a-redo）端点测试。
-
-见 docs/weekly-06/a2a-redo-button-design.md §7 验收标准。
-只测新端点；不跑全量。直接调用端点函数（绕过 HTTP 认证层），
-用与 test_a2a_scene_check.py 相同的 sqlite 落数方式。
-"""
 import os
 import sys
 import json
@@ -59,9 +53,6 @@ def _user(auth="jwt"):
 
 
 def _run(seq, agent, user=None):
-    # Python 3.12：asyncio.get_event_loop() 已废弃，前面的用例起停事件循环后
-    # 主线程 current loop 为 None，会抛 RuntimeError（同进程混跑必炸）。
-    # 每次调用自建循环，结果与执行顺序无关。
     return asyncio.run(
         a2a_redo_event(seq, A2ARedoBody(agent=agent), user or _user()))
 
@@ -87,7 +78,6 @@ def test_pr_pseudo_issue_rejected():
 
 
 def test_repo_access_rejected():
-    """非归属人（jwt 用户 get_managed_repos 无该仓库）→ 403。"""
     from unittest.mock import patch
     seq = _mk_event()
     with patch("src.domains.mgmt.user.db.get_managed_repos", return_value=[]):

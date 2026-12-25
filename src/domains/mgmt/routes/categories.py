@@ -1,8 +1,3 @@
-"""统一分类字典路由（Issue #2761）。
-
-`/api/categories/tree?scope=scene|skill` 返回两级分类树，供场景/技能表单与筛选使用。
-旧 `/api/scenes/market/categories`、`/api/skills/categories` 保留原一级列表（旧分类 tab）。
-"""
 from fastapi import APIRouter, Depends, HTTPException
 
 from src.api.deps import require_no_session_token

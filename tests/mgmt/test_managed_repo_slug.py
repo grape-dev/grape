@@ -1,11 +1,3 @@
-"""The managed repo slug follows repo_key, not the VCS display name.
-
-A repository answers on a URL path. GitCode also reports a display name that a
-project may carry after a rename, and that name is not an address: building
-`/repos/{owner}/{repo_name}` from it misses the repository, and the stale-repo
-probe reads the miss as a deleted repository. These tests hold the slug to
-repo_key on the three paths that store or resolve it.
-"""
 import os
 import sys
 
@@ -14,16 +6,15 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
 os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from unittest.mock import patch  # noqa: E402
+from unittest.mock import patch
 
-import pytest  # noqa: E402
+import pytest
 
 RK = "gitcode:testorg/path-slug"
 DISPLAY_NAME = "display-name"
 
 
 class _Recorder:
-    """Record the bare URL of every request; answer 200 with an empty body."""
 
     def __init__(self):
         self.urls = []

@@ -1,9 +1,3 @@
-"""D109 凭据代理（credential_resolver）：解析序与原因码（2026-11-14 简化口径）。
-
-OAuth 与 PAT 两个模式并存：① PAT（显式配置优先）② 渠道令牌（PAT 缺席时的正常回落）。
-channel-repo-links.json 的配对**不参与**取 token 判定——它只决定登录后是否写用户平台关系。
-判据全部打桩（不发网络、不连真库），只验证"选谁 + 为什么"。
-"""
 from __future__ import annotations
 
 import pytest
@@ -30,21 +24,18 @@ def test_pat_wins_over_channel(stubs):
 
 
 def test_channel_token_when_pat_missing(stubs):
-    """N2/UC-32 反证：把 OAuth 能力砍成 PAT-only 时本用例必红。"""
     stubs.update(pat="", identities=[("gitee", "1")], token="oauth-token")
     c = cr.resolve_user_credential("u1", "gitee", need_scope="projects")
     assert c.ok and c.source == "oauth:gitee" and c.token == "oauth-token"
 
 
 def test_any_active_channel_is_used(stubs):
-    """不按渠道名/关系过滤：有活跃渠道就用它的令牌（能力够不够由上游 403 回答）。"""
     stubs.update(pat="", identities=[("huawei", "1")], token="hw-token")
     c = cr.resolve_user_credential("u1", "codearts")
     assert c.ok and c.source == "oauth:huawei" and c.token == "hw-token"
 
 
 def test_scope_does_not_gate(stubs):
-    """scope 不参与判定（2026-11-14 用户裁定）。"""
     stubs.update(pat="", identities=[("gitee", "1")], token="oauth-token")
     c = cr.resolve_user_credential("u1", "gitee", need_scope="projects issues pull_requests")
     assert c.ok and c.source == "oauth:gitee"

@@ -1,22 +1,3 @@
-"""Dispatch-time env declaration, injection, validation and audit (Issue #6890).
-
-A scene declares the variables a task needs through ``advanced_options.custom_fields``.
-The dispatch assembly resolves those declarations in one place instead of letting every
-skill guess from the prompt:
-
-- deployment business variables are derived from the repository identity, and anything
-  that cannot be derived is reported as missing instead of being written as an empty
-  string (the value that config-validate used to hang on);
-- organization context (``ORG_ID``/``GRAPE_ORG_ID``/``ORG_ISSUE_NUMBER``) is injected as
-  one pair and a missing half is flagged;
-- ``ai_models.image`` (url/model/key) is composed from its declared components;
-- the interpreter is validated for existence and executability on the execution host,
-  where the task actually runs, not on the dispatch host.
-
-The audit keeps variable names and statuses only — never values — and is stored on the
-task snapshot as :data:`AUDIT_ENV_KEY` so the task detail surface can show what a task
-was missing without re-querying the scene.
-"""
 from __future__ import annotations
 
 import json
@@ -38,9 +19,6 @@ GROUP_ORG = "org"
 GROUP_MODEL = "model"
 GROUP_RUNTIME = "runtime"
 
-# 复用 Issue #5456 的字段级注入审计状态，避免派发期审计再起第二套词汇：
-# - 注入完成（含按仓库身份派生出的值）→ ``injected``；
-# - 已声明/已要求但无可用值（无法派生、组件缺失、解释器不可用）→ ``not_configured``。
 STATUS_INJECTED = FIELD_STATUS_INJECTED
 STATUS_DERIVED = FIELD_STATUS_INJECTED
 STATUS_MISSING = FIELD_STATUS_NOT_CONFIGURED
@@ -60,8 +38,6 @@ ORG_ISSUE_MISSING_KEY = "ORG_ISSUE_NUMBER_MISSING"
 MODEL_MISSING_KEY = "AI_MODELS_IMAGE_MISSING"
 PYTHON_UNAVAILABLE_KEY = "GRAPE_PYTHON_UNAVAILABLE"
 
-# The variables a deployment task reads from its environment. Only these are derived;
-# the scene still owns the values it declares for them.
 DEPLOY_VARIABLES = (
     "DEPLOY_APP_NAME",
     "ARTIFACT_SOURCE",
@@ -73,7 +49,6 @@ DEPLOY_VARIABLES = (
 
 ORG_PAIR_VARIABLES = ("ORG_ID", "GRAPE_ORG_ID", "ORG_ISSUE_NUMBER")
 
-# Model image declaration is three components of one ``ai_models.image`` object.
 MODEL_IMAGE_COMPONENTS = (
     ("url", "AI_MODELS_IMAGE_URL"),
     ("model", "AI_MODELS_IMAGE_MODEL"),
@@ -94,7 +69,6 @@ def _record(name: str, group: str, status: str, reason: str = "",
 
 
 def infer_declaration_kind(name: str) -> str:
-    """Infer a declaration group from a variable name when it carries no explicit kind."""
     up = str(name or "").strip().upper()
     if not up:
         return ""
@@ -108,11 +82,6 @@ def infer_declaration_kind(name: str) -> str:
 
 
 def declaration_kind(name: str, declaration: str = "") -> str:
-    """Resolve a custom field's declaration group.
-
-    An explicit ``declaration`` attribute wins; otherwise the name prefix decides so that
-    scenes saved before declarations existed keep working unchanged.
-    """
     kind = normalize_declaration(declaration)
     if kind:
         return kind
@@ -139,7 +108,6 @@ def declared_by_group(custom_fields, agent_type: str = "") -> dict:
 
 
 def validate_interpreter(path: str) -> bool:
-    """An interpreter is usable only when it exists and is executable."""
     candidate = str(path or "").strip()
     if not candidate:
         return False
@@ -153,7 +121,7 @@ def _repo_name(repo_key: str) -> str:
     try:
         from src.kernel.repo_key import from_repo_key
         full_name = from_repo_key(repo_key or "")
-    except Exception:  # noqa: BLE001 - fall back to raw repo_key on resolver failure
+    except Exception:
         full_name = (repo_key or "").split(":", 1)[-1]
     return full_name.rsplit("/", 1)[-1] if "/" in full_name else full_name
 
@@ -162,12 +130,11 @@ def _repo_git_url(repo_key: str) -> str:
     try:
         from src.domains.runtime.vcs.clone_endpoint import clone_url
         return clone_url(repo_key or "")
-    except Exception:  # noqa: BLE001 - no git url when identity cannot be resolved
+    except Exception:
         return ""
 
 
 def _derive_deploy_value(name: str, repo_key: str) -> str:
-    """Derive only values the repository identity grounds; never guess a layout."""
     if name == "DEPLOY_APP_NAME":
         return _repo_name(repo_key)
     if name == "ARTIFACT_SOURCE":
@@ -178,13 +145,6 @@ def _derive_deploy_value(name: str, repo_key: str) -> str:
 
 
 def deploy_group_active(declared_names, env=None) -> bool:
-    """Only scenes that carry a deployment target get the deploy group derived.
-
-    A deployment target is the scene declaring a ``DEPLOY_*`` variable (endpoint
-    included) or one already being in env. Agent type and event type do not activate
-    the group: doing so made every ordinary SRE merge task report the six business
-    variables as missing.
-    """
     if declared_names:
         return True
     if isinstance(env, dict):
@@ -220,7 +180,7 @@ def _model_image(env: dict) -> dict:
     if isinstance(raw, str) and raw.strip():
         try:
             parsed = json.loads(raw)
-        except Exception:  # noqa: BLE001 - malformed declaration degrades to no components
+        except Exception:
             parsed = None
         if isinstance(parsed, dict):
             for key in ("url", "model", "key"):
@@ -236,12 +196,6 @@ def _model_image(env: dict) -> dict:
 
 
 def _declared_model_components(declared_names) -> set:
-    """Which ``ai_models.image`` components the scene actually declared.
-
-    ``AI_MODELS_IMAGE`` is the aggregate component object, so declaring it declares
-    every component. A component that was never declared is not reported as missing:
-    a scene with an unauthenticated endpoint legitimately omits ``key``.
-    """
     declared = {str(name).strip() for name in (declared_names or [])}
     if MODEL_IMAGE_JSON_VAR in declared:
         return {var for _key, var in MODEL_IMAGE_COMPONENTS}
@@ -264,16 +218,13 @@ def _apply_model(env: dict, declared_names) -> list:
             records.append(_record(var, GROUP_MODEL, STATUS_MISSING,
                                    REASON_MODEL_COMPONENT_MISSING,
                                    is_secret=(key == "key")))
-    # 组装模型类技能读取的 ai_models.image 配置；密钥只随声明项进入（未声明则不带上），
-    # 值随 env 加密快照下发，审计记录只保留变量名/状态。
     if image:
-        # 保留场景/上游已声明的其它 ai_models 条目，只覆盖本次解析出的 image 组件。
         existing: dict = {}
         raw = env.get(MODEL_JSON_VAR)
         if isinstance(raw, str) and raw.strip():
             try:
                 parsed = json.loads(raw)
-            except Exception:  # noqa: BLE001 - malformed entry degrades to fresh object
+            except Exception:
                 parsed = None
             if isinstance(parsed, dict):
                 existing = parsed
@@ -291,14 +242,6 @@ def _apply_model(env: dict, declared_names) -> list:
 
 def apply_dispatch_env_declarations(env: dict, *, repo_key: str, agent_type: str = "",
                                     custom_fields=None) -> list:
-    """Inject declared deploy/model variables into ``env`` and return audit records.
-
-    The deploy group is derived only when the scene declares a deploy variable or
-    ``env`` already carries one; the model group is composed from the declared
-    ``ai_models.image`` components. Undeclared scenes keep ``env`` untouched.
-    Runtime declarations (``GRAPE_PYTHON``) are host-specific and validated where the
-    task runs, so they are grouped but not resolved here.
-    """
     groups = declared_by_group(custom_fields, agent_type)
     records: list = []
     if deploy_group_active(groups[GROUP_DEPLOY], env):
@@ -309,12 +252,6 @@ def apply_dispatch_env_declarations(env: dict, *, repo_key: str, agent_type: str
 
 def apply_org_env(env: dict, *, org_scoped: bool, org_id: str,
                   issue_number: str) -> list:
-    """Inject the organization context as a pair and flag a missing half.
-
-    Each missing variable gets its own marker: ``ORG_ID_MISSING`` means the org id is
-    absent, while a missing issue number sets ``ORG_ISSUE_NUMBER_MISSING`` alone. An
-    org task without an issue number must not read as if its org id were missing.
-    """
     if not org_scoped:
         return []
     records: list = []
@@ -353,20 +290,11 @@ def runtime_interpreter_record(interpreter: str = "", unavailable: bool = False)
 
 
 def validate_task_interpreter(env: dict, *, agent_type: str = "") -> None:
-    """Validate ``GRAPE_PYTHON`` on the host that runs the task, not where it is enqueued.
-
-    GRAPE_PYTHON is consumed by the worker/sandbox executing the task; a path may be
-    valid on the dispatch host yet absent where the task actually runs. Validating here
-    (the execution-side env contract) rejects only paths this host cannot execute, then
-    falls back to a usable ``python3`` before marking ``GRAPE_PYTHON_UNAVAILABLE``.
-    """
     if str(agent_type or "").strip().lower() != "qa":
         return
     configured = str(env.get("GRAPE_PYTHON") or "").strip()
     if configured and validate_interpreter(configured):
         return
-    # A ``python3`` on PATH that exists but cannot be executed must not stop the search:
-    # ``sys.executable`` is still a valid interpreter on this host.
     fallback = ""
     for candidate in (str(shutil.which("python3") or "").strip(), sys.executable):
         if candidate and validate_interpreter(candidate):
@@ -386,13 +314,12 @@ def validate_task_interpreter(env: dict, *, agent_type: str = "") -> None:
 
 
 def parse_dispatch_env_audit(env) -> dict:
-    """Read the audit stored on the snapshot; always returns ``items``/``missing``."""
     raw = (env or {}).get(AUDIT_ENV_KEY) if isinstance(env, dict) else None
     if not isinstance(raw, str) or not raw.strip():
         return {"items": [], "missing": []}
     try:
         parsed = json.loads(raw)
-    except Exception:  # noqa: BLE001 - unreadable audit degrades to empty
+    except Exception:
         return {"items": [], "missing": []}
     if not isinstance(parsed, dict):
         return {"items": [], "missing": []}
@@ -402,7 +329,6 @@ def parse_dispatch_env_audit(env) -> dict:
 
 
 def append_dispatch_env_audit(env: dict, records) -> None:
-    """Merge records by name into the snapshot audit (names/status only, no values)."""
     if not records:
         return
     merged: dict = {}

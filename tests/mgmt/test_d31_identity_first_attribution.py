@@ -1,9 +1,3 @@
-"""D31（S51）用例：身份优先归属 + PR 探测卡驱动。
-
-全部单元测试：测试库真实 SQL 种子（identity/um/accounts）+ mock 委托点。
-覆盖：resolve_user_id_by_platform_login、_get_user_id_by_gitcode /
-_repo_user_id 身份优先与 um 兜底顺序、resolve_pr_issue_id 卡驱动。
-"""
 import json
 from unittest.mock import patch
 
@@ -55,23 +49,19 @@ def _clean():
     _cleanup()
 
 
-# ------------------------------------------------------- S51 身份优先归属
 
 def test_s51_resolve_by_platform_login_hit():
-    """平台登录名在身份域命中 → 返回 uid（协议无关，含第 5 平台）。"""
     from src.domains.mgmt.auth.grape_account_db import resolve_user_id_by_platform_login
     _seed_account(101, "alice_reg")
     _seed_identity(101, "gitcode", "g-1", "alice_platform")
     assert str(resolve_user_id_by_platform_login("gitcode", "alice_platform")) == "101"
-    # gitee（第 5 平台）同样走身份域
     _seed_identity(101, "gitee", "e-1", "alice_gitee")
     assert str(resolve_user_id_by_platform_login("gitee", "alice_gitee")) == "101"
 
 
 def test_s51_resolve_by_platform_login_miss_shapes():
-    """登录名不匹配 / 账号禁用 / 绑定解绑（status!=1）/ 空参 → 0。"""
     from src.domains.mgmt.auth.grape_account_db import resolve_user_id_by_platform_login
-    _seed_account(102, "bob_reg", status=0)          # 账号禁用
+    _seed_account(102, "bob_reg", status=0)
     _seed_identity(102, "gitcode", "g-2", "bob_platform")
     assert resolve_user_id_by_platform_login("gitcode", "bob_platform") == 0
     assert resolve_user_id_by_platform_login("gitcode", "nobody") == 0
@@ -80,14 +70,11 @@ def test_s51_resolve_by_platform_login_miss_shapes():
 
 
 def test_s51_issues_center_identity_first_um_fallback():
-    """身份命中优先于 um；身份未命中回退 um（存量行为保持）。"""
     from src.domains.runtime.issues_center import _get_user_id_by_gitcode
-    # 场景 1：注册名(alice_reg) ≠ 平台登录名(alice_platform)，um 无行 → 身份域命中
     _seed_account(101, "alice_reg")
     _seed_identity(101, "gitcode", "g-1", "alice_platform")
     got = _get_user_id_by_gitcode("alice_platform", repo_key="gitcode:acme/web")
     assert str(got) == "101"
-    # 场景 2：身份未命中（无 identity 行），um 有行 → 回退 um（行为不变）
     _seed_account(103, "carol_reg")
     _seed_um(103, "gitcode_user", "carol_platform")
     got = _get_user_id_by_gitcode("carol_platform", repo_key="gitcode:acme/web")
@@ -95,22 +82,17 @@ def test_s51_issues_center_identity_first_um_fallback():
 
 
 def test_s51_repo_user_id_identity_first():
-    """engine_select._repo_user_id：身份优先（原二级回退置前），um 兜底保持。"""
     from src.domains.runtime.engine.engine_select import _repo_user_id
-    # 身份命中：um 无行也能解析（原实现会算 0/走二级回退）
     _seed_account(101, "alice_reg")
     _seed_identity(101, "gitcode", "g-1", "alice_platform")
     assert str(_repo_user_id("gitcode:acme/web", issue_creator="alice_platform")) == "101"
-    # 身份未命中 + um 命中 → um 兜底（行为保持）
     _seed_account(103, "carol_reg")
     _seed_um(103, "gitcode_user", "carol_platform")
     assert str(_repo_user_id("gitcode:acme/web", issue_creator="carol_platform")) == "103"
 
 
-# ------------------------------------------------------- S51 PR 探测卡驱动
 
 def test_s51_resolve_pr_issue_id_card_driven():
-    """PR 详情 API 兜底走 create_client.get_pr（卡驱动），按响应解析 issue。"""
     from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
 
     class _C:
@@ -127,12 +109,11 @@ def test_s51_resolve_pr_issue_id_card_driven():
                    "repository": {"full_name": "acme/web"}}
         out = resolve_pr_issue_id(payload, api_token="tok-x", repo_key="gitee:acme/web")
     assert out == "#282"
-    assert cc.call_args[0][0] == "gitee:acme/web"      # 前缀 provider 进卡解析
+    assert cc.call_args[0][0] == "gitee:acme/web"
     assert cc.call_args[0][1] == "tok-x"
 
 
 def test_s51_resolve_pr_issue_id_error_response_short_circuits():
-    """get_pr 返回 error dict → 兜底链安全终止（返回 ''）。"""
     from src.domains.runtime.pipeline.event_pipeline import resolve_pr_issue_id
 
     class _C:

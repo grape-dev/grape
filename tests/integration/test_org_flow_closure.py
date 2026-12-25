@@ -1,13 +1,3 @@
-"""Issue #2251: 组织下派完成判定与组织流水线闭环集成测试。
-
-覆盖：completed / pending_review→needs_review / awaiting_input / failed-timeout /
-done_when=pr_merged / done_when=task_terminal / 未终态不提前 pending_review /
-重复 sweep 幂等。
-
-约束：复用 ``tests/integration/conftest.py::org_e2e``（真实 DB + 真实
-``org_dispatch`` 状态机，仅 VCS adapter mock）；子任务状态经真实状态迁移推进，
-``done_when`` 作为 target 配置列直接落库；不直改 dispatch status、不直调聚合。
-"""
 from __future__ import annotations
 
 import pytest
@@ -22,7 +12,6 @@ SCENE_TARGET_B = "scene-2251-svc-b"
 
 @pytest.fixture(autouse=True)
 def _branch_enumeration_stub(monkeypatch):
-    """收口闭环用例只需绑定，不验证 VCS 分支枚举；避免真实凭据/网络依赖。"""
     from src.domains.mgmt.routes import org_repos
 
     monkeypatch.setattr(org_repos, "_repo_branch_names", lambda repo_key: ["main"])
@@ -30,7 +19,6 @@ def _branch_enumeration_stub(monkeypatch):
 
 @pytest.fixture
 def posted_comments(monkeypatch):
-    """捕获组织 Issue 聚合评论（VCS adapter seam，不触网）。"""
     posted: list[tuple[int, str]] = []
     from src.domains.runtime.vcs.api_client import VcsApiClient
 
@@ -69,7 +57,6 @@ def _set_done_when(dispatch_id: int, repo_key: str, done_when: str) -> None:
 
 
 def _set_issue_status(repo_key: str, issue_number: int, status: str) -> None:
-    """真实运行态写入口的等价 SQL（awaiting_input 只在 runtime 路由内联写入）。"""
     from src.kernel.session_manager import db, db_lock
 
     with db_lock:
@@ -165,7 +152,6 @@ def test_all_completed_closes_dispatch_and_org_issue(org_e2e, posted_comments):
     assert len(events) == 1, events
     assert events[0][1] == "queued", events
 
-    # 重复 sweep：聚合触发/评论保持 1 次
     e2e.sweep()
     e2e.sweep()
     assert len(_aggregate_events(dispatch_id)) == 1
@@ -185,8 +171,6 @@ def test_pending_review_becomes_needs_review_not_infinite_running(org_e2e, poste
     detail = e2e.dispatch_detail(dispatch_id)
     targets = _targets_by_repo(detail)
     assert targets[TARGET_A_KEY]["status"] == "completed"
-    # 若 target scene 末尾是 SRE，组织下派策略会派生成 no-SRE 场景，QA 人工点即 completed；
-    # 没有 SRE 的场景仍应保持 needs_review。两种语义都必须在真实状态机上成立。
     if targets[TARGET_B_KEY].get("sre_skipped"):
         assert targets[TARGET_B_KEY]["status"] == "completed", targets[TARGET_B_KEY]
         assert detail["status"] == "completed", detail
@@ -262,12 +246,10 @@ def test_done_when_pr_merged_waits_for_merge_event(org_e2e, posted_comments):
         _set_pending_review(key, by_repo[key]["child_issue_number"])
     e2e.sweep()
 
-    # 只有 pending_review、无合入事件 → 不算完成，dispatch 仍在途
     detail = e2e.dispatch_detail(dispatch_id)
     assert detail["status"] == "running", detail
     assert _read_org_issue_status(e2e, 22515) == "active"
 
-    # 两仓库 PR 合入 → 终态 completed
     for key in (TARGET_A_KEY, TARGET_B_KEY):
         _append_merge_event(key, by_repo[key]["child_issue_number"])
     e2e.sweep()
@@ -302,7 +284,6 @@ def test_done_when_task_terminal(org_e2e, posted_comments):
 
 def test_done_when_pr_merged_timeout_becomes_needs_review_not_failed(
         org_e2e, posted_comments, monkeypatch):
-    """Issue #2251 复审：pr_merged 等人工合入超时不得判 failed。"""
     e2e = org_e2e
     body = _bootstrap(e2e, "issue2251-pr-timeout", 22518)
     dispatch_id = body["dispatch_id"]
@@ -326,7 +307,6 @@ def test_done_when_pr_merged_timeout_becomes_needs_review_not_failed(
 
 
 def test_unknown_target_status_does_not_silently_complete(org_e2e):
-    """未知 target 状态不得静默判 completed（复审 Optional）。"""
     e2e = org_e2e
     body = _bootstrap(e2e, "issue2251-unknown", 22519)
     dispatch_id = body["dispatch_id"]
@@ -350,7 +330,6 @@ def test_unknown_target_status_does_not_silently_complete(org_e2e):
 
 
 def test_aggregate_comment_retry_after_vcs_failure(org_e2e, monkeypatch):
-    """聚合评论发送失败后下一轮 sweep 补发，不永久缺失（复审 Optional）。"""
     e2e = org_e2e
     body = _bootstrap(e2e, "issue2251-retry", 22520)
     dispatch_id = body["dispatch_id"]
@@ -363,7 +342,6 @@ def test_aggregate_comment_retry_after_vcs_failure(org_e2e, monkeypatch):
     def _flaky_post(self, issue_number, body_text):
         attempts.append((int(issue_number), body_text or ""))
         if len(attempts) == 1:
-            # 真实 VcsApiClient 的网络/上游失败返回 error dict（不抛异常）。
             return {"error": "vcs 502"}
         return {"ok": True}
 
@@ -374,7 +352,6 @@ def test_aggregate_comment_retry_after_vcs_failure(org_e2e, monkeypatch):
 
     assert len(attempts) == 1, attempts
     assert e2e.dispatch_detail(dispatch_id)["status"] == "completed"
-    # 状态已归一，但评论首轮失败 → 下一轮 sweep 仍会补发
     assert _read_org_issue_status(e2e, 22520) == "pending_review"
     e2e.sweep()
     assert len(attempts) == 2, attempts
@@ -397,7 +374,6 @@ def test_duplicate_sweep_triggers_single_aggregate_per_terminal_status(org_e2e, 
     events = _aggregate_events(dispatch_id)
     assert len(events) == 1, events
     keys = {e[2] for e in events}
-    # revision 进入幂等键：同一 terminal_status 的晚到/重试结果可重新收口。
     assert len(keys) == 1 and next(iter(keys)).startswith(
         f"org_agg:{dispatch_id}:"), keys
     detail = e2e.dispatch_detail(dispatch_id)
@@ -407,7 +383,6 @@ def test_duplicate_sweep_triggers_single_aggregate_per_terminal_status(org_e2e, 
     assert len([1 for n, _ in posted_comments if int(n) == 22517]) == 1
 
 def test_terminal_sre_skip_short_circuits_dispatch(org_e2e):
-    """组织下派子单标记 skip_terminal_sre 时，SRE 派发入口直接完成 child，不建 SRE 任务。"""
     from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
     from src.domains.runtime.public import set_issue_skip_terminal_sre
 

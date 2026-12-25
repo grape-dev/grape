@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""生成「跨域依赖矩阵看板」（P0-4）。
-
-输入（随仓维护，可离线跑）：
-  configs/table_ownership.json                     P0 冻结归属清单
-  docs/weekly-11/cross-domain-disposition.csv        读/写处置分类（D/C1/C2/B/E）
-  docs/weekly-11/cross-domain-write-channel.csv      写通道分配（W1/W2/W3/X）
-  scripts/foreign_table_refs.py                      实际代码扫描（唯一计数口径）
-
-输出：
-  docs/weekly-11/dependency-matrix.md                可评审、可 diff 的矩阵
-  docs/weekly-11/dependency-board.html                看板（域×域热力 + 明细 + 进度）
-
-用法：
-  python3 scripts/gen_domain_dependency_board.py            # 生成并覆盖
-  python3 scripts/gen_domain_dependency_board.py --check    # 只校验（CI 用：内容过期即失败）
-"""
 from __future__ import annotations
 
 import argparse
@@ -249,7 +233,6 @@ def main(argv: list[str] | None = None) -> int:
     page = render_html(data)
 
     def _normalize(text: str) -> str:
-        # 生成时间戳不参与"过期"判定（否则每次刷新都会把自己判过期）
         text = re.sub(r"生成时间：[^　]*", "生成时间：<ts>", text)
         return re.sub(r"生成于 [^·<]*", "生成于 <ts>", text)
 

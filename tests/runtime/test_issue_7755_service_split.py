@@ -1,4 +1,3 @@
-"""Issue #7755：首批 4 函数拆分的 typed 状态契约与行为锚。"""
 from __future__ import annotations
 
 import inspect

@@ -1,9 +1,3 @@
-"""issues_center 裸 SQL 仓储函数（Issue #7360 结构债最小切口）。
-
-只承载 SQL 原文与显式参数，不含事务/锁/业务分支：调用点把已有游标传入，
-提交、重试与降级语义仍留在 issues_center。表名等运行期标识由调用点显式传入，
-与改写前的 f-string 拼接保持一致。
-"""
 
 from __future__ import annotations
 
@@ -38,12 +32,6 @@ def select_issue_status_by_tag(c, repo_key, issue_number):
 
 
 def select_latest_event_title(c, repo_key, issue_id, event_types=()):
-    """最新一条承载 Issue 标题的事件标题。
-
-    ``event_types`` 限定可作标题来源的事件类型；调用方传 Issue 内容事件集，
-    使运行时/派发事件（``runtime_blocked``、``skill_resolve_failed`` 等）的
-    文案不会被冒用为 Issue 标题。不传则退化为「任意非空标题」。
-    """
     types = tuple(str(t) for t in event_types if t)
     sql = "SELECT title FROM events WHERE repo_key=? AND issue_id=? AND title!='' "
     params = [repo_key, issue_id]

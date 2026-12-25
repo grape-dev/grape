@@ -1,4 +1,3 @@
-"""security_rotation.contract — split module (facade: src.kernel.security_rotation)."""
 from __future__ import annotations
 
 import logging
@@ -9,11 +8,10 @@ from datetime import datetime, timezone
 
 
 class RotationError(RuntimeError):
-    """密钥轮换配置/校验/写入失败（调用方不得据此假设原文件被修改）。"""
+    pass
 
 
 def _coerce_now(now=None) -> datetime:
-    """把 now（None/datetime/epoch/ISO 串）规整为秒精度 UTC datetime。"""
     if now is None:
         dt = datetime.now(timezone.utc)
     elif isinstance(now, datetime):
@@ -123,7 +121,7 @@ _DEFAULT_INTERVAL_DAYS = 30.0
 _DEFAULT_GRACE_DAYS = 30.0
 
 
-_DEFAULT_GRACE_MINUTES = 70.0  # 票 TTL 默认 65min + 5min 余量；省略时按 helper 动态推导
+_DEFAULT_GRACE_MINUTES = 70.0
 
 
 _DEFAULT_PROPAGATION_SECONDS = 5.0

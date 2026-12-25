@@ -1,21 +1,3 @@
-"""Issue #4807：本机无引擎时隐藏本机直连 Worker 设备卡片，新增引擎后同一卡片恢复。
-
-验收覆盖：
-1. 仅有未安装（installed=0）本机 runtime 行 → Worker 设备列表不出现 credential_id=0 卡片。
-2. 引擎被重新探测（installed=1）→ 同一设备卡片恢复、引擎在线，且复用原 runtime 行
-   （不新增行、不产生重复设备）。
-3. 凭据类 worker 设备（active、无引擎）行为不受影响。
-4. 手动刷新持久化完整探测快照（含未安装引擎），使已卸载引擎 installed 回落 0。
-5. 本机发现引擎但引擎离线（installed=1、healthy=0）→ 引擎卡片与 Worker 设备卡片都不隐藏。
-6. 10 分钟本机探测循环（`api/server_tasks.probe_local_runtimes_once`）与手动刷新同口径：
-   完整快照（含未安装引擎）落库，返回值只计已安装引擎。
-7. 真实部署形态：本机自注册 host 凭据（`device_name=engine_host()`、active）且本机引擎
-   全部未安装 → 该凭据设备卡整卡隐藏（凭据行保留）。
-8. 同一 host 凭据卡在引擎重装（installed=1）后恢复且在线，复用原 runtime 行。
-9. installed=1、healthy=0 → host 凭据卡保留并显示离线。
-10. 远端 worker 凭据设备（device_name 非本机 host）不受整卡剔除影响。
-11. 引擎列表 cid=0 且 installed=0 的行（含建库种子锚行）不展示，DB 行保留。
-"""
 import hashlib
 import os
 from contextlib import contextmanager
@@ -71,7 +53,6 @@ def _mk_credential_device():
 
 
 def _mk_credential(name, device_name, scope="global", owner_name="t4807"):
-    """插入自注册 worker 凭据（active），返回 credential_id。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -94,7 +75,6 @@ def _mk_remote_engine(credential_id, installed=0):
 
 
 def _local_host():
-    """真实部署里自注册 host 凭据的 device_name（单一来源 engine_host()）。"""
     from src.kernel.host_identity import engine_host
     host = (engine_host() or "").strip()
     assert host, "engine_host() 为空，无法构造自注册 host 凭据场景"
@@ -107,11 +87,6 @@ def _engine_rows(payload):
 
 @contextmanager
 def _no_other_installed_local_engines():
-    """测试库与真实探测共享：建库会把本机真实发现的引擎落成 cid=0 种子行（如 opencode）。
-
-    「本机无已安装引擎」形态的用例必须先把这些非本用例的本机行临时置 installed=0，
-    否则种子行会合法地把本机 host 设备卡显示出来；退出时原样恢复。
-    """
     with db_lock:
         c = db.cursor()
         rows = c.execute(
@@ -130,7 +105,6 @@ def _no_other_installed_local_engines():
 
 
 def _devices_with_engine(payload, engine=_ENGINE):
-    """仅取承载本用例引擎的设备（测试库与其他用例共享，避免受存量行影响）。"""
     return [d for d in payload["devices"]
             if any((r.get("name") or "") == engine for r in d.get("runtimes", []))]
 
@@ -167,7 +141,6 @@ def test_local_device_recovers_without_duplicate_after_engine_discovered():
 
 
 def test_local_device_visible_when_installed_but_offline():
-    """过滤口径是 installed 而非在线态：有引擎但探活暂时失败仍展示。"""
     _clean()
     _mk_local_engine(installed=1, healthy=0)
     from src.domains.mgmt.routes.settings import get_runtime_devices
@@ -179,8 +152,6 @@ def test_local_device_visible_when_installed_but_offline():
 
 
 def test_offline_engine_keeps_engine_card_and_device_card():
-    """用户补充口径：本机发现引擎但引擎离线（installed=1、healthy=0）时，
-    引擎卡片与 Worker 设备卡片都必须保留——隐藏判据只看 installed，不看在线态。"""
     _clean()
     _mk_local_engine(installed=1, healthy=0)
     from src.domains.mgmt.routes.settings import get_agent_runtimes, get_runtime_devices
@@ -232,12 +203,6 @@ def test_refresh_persists_full_snapshot_including_uninstalled(monkeypatch):
 
 
 def test_probe_loop_shares_refresh_persist_path(monkeypatch):
-    """10 分钟周期探测循环与手动刷新共用落库口径（Issue #4807 复审 Optional）。
-
-    循环此前用另一份「探测 → 扫描 → 落库」代码，两处口径已分叉一次；本用例把循环
-    执行体 ``probe_local_runtimes_once`` 直接固化在同一组断言上：完整快照（含未安装
-    引擎）落库，返回值只计已安装引擎。
-    """
     _clean()
     import src.domains.runtime.public as runtime_public
     from src.domains.mgmt.user import db as user_db
@@ -259,7 +224,6 @@ def test_probe_loop_shares_refresh_persist_path(monkeypatch):
 
     assert probe_local_runtimes_once() == 1
     assert [a["name"] for a in captured["agents"]] == [_ENGINE, _ENGINE + "-gone"], captured
-    # 未安装引擎同样进快照（installed 才能回落 0），但不扫描技能、不新增 runtime 行
     uninstalled = captured["agents"][1]
     assert uninstalled["installed"] is False, uninstalled
     assert "local_skills_detail" not in uninstalled, uninstalled
@@ -268,12 +232,6 @@ def test_probe_loop_shares_refresh_persist_path(monkeypatch):
 
 
 def test_host_credential_card_hidden_when_no_installed_engine():
-    """真机部署形态：本机自注册了 host 凭据（device_name=engine_host()，active），
-    且本机 runtime 行全部未安装 → 该凭据设备卡片整卡隐藏（凭据行保留，不物理删除）。
-
-    无凭据时合成 cid=0 卡片的分支已由前面的用例覆盖；本用例覆盖真实部署里
-    「凭据卡走过空设备过滤的 active 豁免」这条旁路。
-    """
     _clean()
     host = _local_host()
     cid = _mk_credential("t4807-host-cred", host)
@@ -287,7 +245,6 @@ def test_host_credential_card_hidden_when_no_installed_engine():
 
 
 def test_host_credential_card_recovers_after_engine_reinstalled():
-    """同一 host 凭据卡：引擎重装（installed=1）后卡片恢复、引擎在线且复用原 runtime 行。"""
     _clean()
     host = _local_host()
     cid = _mk_credential("t4807-host-cred", host)
@@ -315,7 +272,6 @@ def test_host_credential_card_recovers_after_engine_reinstalled():
 
 
 def test_host_credential_card_kept_offline_when_installed_but_unhealthy():
-    """installed=1、healthy=0：卡片保留并显示离线（隐藏判据只认 installed）。"""
     _clean()
     host = _local_host()
     cid = _mk_credential("t4807-host-cred", host)
@@ -332,7 +288,6 @@ def test_host_credential_card_kept_offline_when_installed_but_unhealthy():
 
 
 def test_remote_worker_device_unaffected_by_local_host_rule():
-    """远端 worker 凭据设备（device_name 非本机 host）不受整卡剔除影响。"""
     _clean()
     cid = _mk_credential("t4807-remote-cred", "t4807-remote-host")
     _mk_remote_engine(cid, installed=0)
@@ -346,8 +301,6 @@ def test_remote_worker_device_unaffected_by_local_host_rule():
 
 
 def test_engine_list_hides_uninstalled_local_row():
-    """引擎列表：cid=0 且 installed=0 的本机行（含建库种子锚行）不展示；
-    installed=1 的行照常展示（对照组），DB 行不删除。"""
     _clean()
     rid = _mk_local_engine(installed=0, healthy=0)
     from src.domains.mgmt.routes.settings import get_agent_runtimes

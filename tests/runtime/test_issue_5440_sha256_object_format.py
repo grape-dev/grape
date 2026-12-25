@@ -1,13 +1,3 @@
-"""Issue #5440：worker 基线阶段支持 SHA-256 对象格式仓库。
-
-覆盖：
-- 远端 object format 检出（SHA-1=40 / SHA-256=64 位 oid）；
-- `ensure_repo_base` 按远端格式 `git init --bare --object-format`；
-- 已有 base 与远端格式不一致时幂等清理重建（复用 corrupt 自愈路径）；
-- SHA-1 仓行为无回归；
-- `a2a_sha_authority._SHA_RE` 放宽到 64 位且保留 a-f/边界约束；
-- 纳管前置校验：SHA-256 + git<2.29 拦截并给迁移指引。
-"""
 from __future__ import annotations
 
 import os
@@ -49,9 +39,6 @@ sha256_supported = pytest.mark.skipif(
     reason="本机 git<2.29，不支持 SHA-256 对象格式")
 
 
-# ---------------------------------------------------------------------------
-# 格式检出
-# ---------------------------------------------------------------------------
 
 def test_detect_remote_object_format_sha1(tmp_path, monkeypatch):
     src = _make_source(tmp_path / "src-sha1", "sha1")
@@ -80,9 +67,6 @@ def test_object_format_supported_version_gate():
     assert repogit.object_format_supported("md5", version=(2, 34, 0)) is False
 
 
-# ---------------------------------------------------------------------------
-# 建仓 / 重建
-# ---------------------------------------------------------------------------
 
 @sha256_supported
 def test_ensure_repo_base_builds_sha256_base(tmp_path, monkeypatch):
@@ -122,33 +106,23 @@ def test_ensure_repo_base_sha1_unchanged(tmp_path, monkeypatch):
     assert "init" in log.stdout
 
 
-# ---------------------------------------------------------------------------
-# SHA 识别放宽
-# ---------------------------------------------------------------------------
 
 def test_extract_reference_sha_supports_64_hex():
     from src.domains.runtime.engine.a2a_sha_authority import extract_reference_sha
 
-    sha256 = "a" * 63 + "b"  # 64 位，含 a-f
+    sha256 = "a" * 63 + "b"
     assert extract_reference_sha(f"以 {sha256} 为基准") == sha256
-    # 不截断为 40 位
     assert len(extract_reference_sha(f"以 {sha256} 为基准")) == 64
 
 
 def test_extract_reference_sha_keeps_boundaries():
     from src.domains.runtime.engine.a2a_sha_authority import extract_reference_sha
 
-    # 65 位连续十六进制不应命中（边界断言仍在）
     assert extract_reference_sha("以 " + "a" * 65 + " 为基准") == ""
-    # 纯数字 issue 号不误判（至少含一个 a-f）
     assert extract_reference_sha("以 12345678 为基准") == ""
-    # SHA-1 长度仍可用
     assert extract_reference_sha("以 477b9aa 为基准") == "477b9aa"
 
 
-# ---------------------------------------------------------------------------
-# 纳管前置校验
-# ---------------------------------------------------------------------------
 
 def test_preflight_blocks_sha256_when_git_too_old(monkeypatch):
     from src.domains.runtime import onboarding
@@ -230,9 +204,6 @@ def test_trigger_onboarding_returns_blocked_result(monkeypatch):
     assert res == blocked
 
 
-# ---------------------------------------------------------------------------
-# 40 位硬编码残留放宽（QA Required-1）
-# ---------------------------------------------------------------------------
 
 SHA256_HEX = "".join(f"{i:02x}" for i in range(32))
 SHA1_HEX = SHA256_HEX[:40]
@@ -269,9 +240,6 @@ def test_issues_center_accepts_sha1_and_sha256_candidates():
     assert _is_full_sha(SHA1_HEX + "zz") is False
 
 
-# ---------------------------------------------------------------------------
-# AC1 端到端：SHA-256 仓基线成功产出 project-graph / project-capabilities
-# ---------------------------------------------------------------------------
 
 @sha256_supported
 def test_sha256_repo_baseline_produces_project_info(tmp_path, monkeypatch):
@@ -298,9 +266,6 @@ def test_sha256_repo_baseline_produces_project_info(tmp_path, monkeypatch):
         assert f.read().startswith("# Project Graph: owner/repo")
 
 
-# ---------------------------------------------------------------------------
-# builder 无 40 位硬编码
-# ---------------------------------------------------------------------------
 
 def test_project_info_builder_has_no_40_hex_assumption():
     path = os.path.join(os.path.dirname(__file__), "..", "..", "src",

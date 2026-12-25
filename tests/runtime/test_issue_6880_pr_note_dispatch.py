@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6880：PR 评论 note hook 事件分发四项缺陷回归。
-
-覆盖：
-- PR note 自派发抑制（标记/作者/前缀/台账）在 PR 订阅预匹配之前生效；
-- 同 note 双事件（pull_request_updated 无 note id + note_hook_pr 带 note id）
-  按 (repo, pr, head_sha, note_id, agent) 折叠为一次派发；
-- pull_request_merged 只认 closing/linked 显式关联并校验 Issue 存在，正文编号不归因；
-- issue 侧 merged 处置分支注入核验项与结论落点。
-"""
 import json
 import sqlite3
 import sys
@@ -110,7 +100,6 @@ def _run_note(payload):
 
 
 class TestNoteSelfDispatchSuppression:
-    """缺陷 1：bot 自身 auto-comment 在预匹配前被抑制。"""
 
     def test_auto_comment_marker_suppressed_before_dispatch(self):
         _clean()
@@ -141,7 +130,6 @@ class TestNoteSelfDispatchSuppression:
             ("system_auto_comment", "bot_self_comment", "agent_self_comment_prefix")), result
 
     def test_issue_comment_marker_not_hit_by_early_guard(self):
-        """issue_comment 的代发恢复由下游等待态逻辑优先，early guard 只覆盖 PR note。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         payload = {"object_kind": "note",
                    "object_attributes": {"noteable_type": "Issue", "noteable_iid": NUM,
@@ -150,7 +138,6 @@ class TestNoteSelfDispatchSuppression:
 
 
 class TestNoteDispatchDedupe:
-    """缺陷 2：同一 note 的 pull_request_updated 与 note_hook_pr 只派发一次。"""
 
     def test_same_note_collapses(self):
         from src.domains.runtime.pr_note_dispatch_dedupe import claim_pr_note_dispatch
@@ -162,7 +149,6 @@ class TestNoteDispatchDedupe:
         assert info.get("seq") == 11
 
     def test_bare_update_then_note_collapses(self):
-        """伴生 MR update 不带 note id：随后到达的同 head note 视为同一次审查。"""
         from src.domains.runtime.pr_note_dispatch_dedupe import claim_pr_note_dispatch
         _clean()
         assert claim_pr_note_dispatch(RK, 3782, "sha-2", "", "qa", 21)[0] == "claimed"
@@ -181,7 +167,6 @@ class TestNoteDispatchDedupe:
         assert claim_pr_note_dispatch(RK, 3782, "sha-4", "9005", "qa", 42)[0] == "claimed"
 
     def test_retryable_event_allows_redispatch(self):
-        """已失败事件的同 note 重投允许重新派发（与既有重派口径一致）。"""
         from src.domains.runtime.pr_note_dispatch_dedupe import claim_pr_note_dispatch
         _clean()
         assert claim_pr_note_dispatch(RK, 3782, "sha-5", "9006", "qa", 51)[0] == "claimed"
@@ -195,7 +180,6 @@ class TestNoteDispatchDedupe:
 
 
 class TestMergedAttribution:
-    """缺陷 3：merged 只认显式 closing/linked 关联。"""
 
     def test_body_reference_issues_list_ignored(self, monkeypatch):
         import src.domains.runtime.pipeline.event_pipeline as ep
@@ -255,7 +239,6 @@ class TestMergedAttribution:
 
 
 class TestMergedIssueSideBranch:
-    """缺陷 4：issue 侧 merged 处置分支（核验项 + 结论落点）。"""
 
     def _evt(self):
         return {

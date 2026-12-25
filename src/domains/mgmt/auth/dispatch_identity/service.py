@@ -1,11 +1,3 @@
-"""派发身份解析服务：ORM 读账号 + 短 TTL 缓存 + 开关语义。
-
-性能约定（每次派发只做一次判定）：
-  · mode=off → 不进任何解析、不查库；
-  · 默认 ON（未设置即生效）；显式 shadow 可观察、off 可回滚；
-    同一账号在同一分钟内只查一次库；
-  · 账号读取走 ORM（AccountRepository + 域引擎），不在本层写裸 SQL。
-"""
 from __future__ import annotations
 
 import os
@@ -16,17 +8,16 @@ from src.kernel.config import log
 from src.domains.mgmt.auth.dispatch_identity.models import (
     DispatchIdentity, DispatchMode, IdentitySource)
 
-try:  # 只用于分类：缺 DSN 与“查不到账号”必须区分（否则静默降级无从发现）
+try:
     from src.kernel.persistence.engine import DomainEngineUnavailable as _DSN_UNAVAILABLE
-except Exception:  # pragma: no cover - 极端导入失败时不阻断
-    class _DSN_UNAVAILABLE(RuntimeError):  # type: ignore[no-redef]
+except Exception:
+    class _DSN_UNAVAILABLE(RuntimeError):
         domain = ""
 
 _warned_domains: "set[str]" = set()
 
 
 def _warn_unavailable_once(exc: Exception) -> None:
-    """按域只告警一次：漏配 DSN 是部署问题，不该每次派发都刷日志。"""
     key = str(getattr(exc, "domain", "") or type(exc).__name__)
     if key in _warned_domains:
         return
@@ -42,7 +33,6 @@ _CACHE_MAX = 1024
 
 
 def user_id_is_valid(value) -> bool:
-    """有效 id：空 / '0' / None 等哨兵都算没有（与 D105 的 ''/'0' 口径一致）。"""
     return str(value or "").strip().lower() not in _INVALID_IDS
 
 
@@ -58,7 +48,6 @@ def _cache_ttl() -> float:
 
 
 def _account_id_by_username(username: str) -> str:
-    """账号名 → 账号 id（ORM，读 mgmt 域引擎）；查不到返回空串。异常不打断派发。"""
     name = str(username or "").strip()
     if not name:
         return ""
@@ -74,15 +63,13 @@ def _account_id_by_username(username: str) -> str:
         from src.domains.mgmt.user.account_session import account_session
         from src.kernel.persistence.repositories import AccountRepository
 
-        # 连接选择属于 mgmt 域自己的数据访问实现（account_session 内部按域路由），
-        # 契约调用方（runtime）不感知引擎/DSN。
         with account_session() as session:
             account = AccountRepository().get_by_username(session, name)
             uid = str((account.id if account else "") or "")
-    except _DSN_UNAVAILABLE as e:  # 三库漏配：可见告警一次，仍降级为“空身份”
+    except _DSN_UNAVAILABLE as e:
         _warn_unavailable_once(e)
         return ""
-    except Exception as e:  # noqa: BLE001 - 认人失败不得打断派发
+    except Exception as e:
         log.debug(f"[dispatch-identity] account lookup failed name={name}: {e}")
         return ""
     if ttl > 0:
@@ -95,7 +82,6 @@ def _account_id_by_username(username: str) -> str:
 
 def resolve_identity(*, task_user_id="", account_name="", actor_name="",
                      mode: "DispatchMode | None" = None) -> DispatchIdentity:
-    """解析「这次派发该用谁的身份」；不看开关是否生效（mode 只进结果）。"""
     resolved_mode = mode or current_mode()
     if resolved_mode is DispatchMode.OFF:
         return DispatchIdentity(account_name=str(account_name or ""), mode=resolved_mode)
@@ -111,7 +97,6 @@ def resolve_identity(*, task_user_id="", account_name="", actor_name="",
 
 
 def dispatch_identity(*, task_user_id="", account_name="", actor_name="") -> DispatchIdentity:
-    """派发侧入口：ON（默认）返回可写 id 并记一条绑定日志；SHADOW 只记录；OFF 静默。"""
     ident = resolve_identity(task_user_id=task_user_id, account_name=account_name,
                              actor_name=actor_name)
     if ident.has_candidate:

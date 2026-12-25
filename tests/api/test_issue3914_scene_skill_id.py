@@ -1,9 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #3914 E：场景节点「存名必存 id」。
-
-验收：场景保存后节点 `skill_id ≥ 1`；解析不到保持原样（派发时按名降级）；
-存量回填脚本默认 dry-run 出对照清单（见 scripts/backfill_scene_nodes_skill_id.py，用例覆盖解析口径）。
-"""
 import json
 import os
 import sqlite3
@@ -28,7 +22,7 @@ class TestFillSceneNodesSkillId:
         out = fill_scene_nodes_skill_id(nodes, "gitcode:o/r", resolver=_resolve_fake)
         assert out[0]["skill_id"] == 2756
         assert out[1]["skill_id"] == 2754
-        assert out[0]["skill"] == "repo-qa"  # 名字保留（显示 + 降级兜底）
+        assert out[0]["skill"] == "repo-qa"
 
     def test_existing_id_preserved(self):
         from src.domains.mgmt.pipeline_config import fill_scene_nodes_skill_id
@@ -78,7 +72,6 @@ def scene_db(monkeypatch):
 
 
 def test_update_custom_scene_persists_skill_id(scene_db):
-    """仓库级场景保存：只存名的节点写库后带 skill_id（≥1）。"""
     from src.domains.mgmt.pipeline_config import create_custom_scene, update_custom_scene
     create_custom_scene("sc-3914", "s", "", "gitcode:o/r",
                         [{"tag": "qa", "skill": "repo-qa"}])
@@ -100,18 +93,16 @@ def test_create_custom_scene_persists_skill_id(scene_db):
         "SELECT nodes_json FROM devops_pipeline_scene WHERE scene_id='sc-3914b'").fetchone()
     nodes = json.loads(row[0])
     assert nodes[0]["skill_id"] == 2756
-    assert not nodes[1].get("skill_id")  # 解析不到保持原样
+    assert not nodes[1].get("skill_id")
 
 
 def test_zero_skill_id_node_rebackfilled():
-    """`skill_id=0`（存量/老前端）→ 按名回填；只有非 0 的既有 id 才视为「已选」保留。"""
     from src.domains.mgmt.pipeline_config import fill_scene_nodes_skill_id
     nodes = [{"tag": "qa", "skill": "repo-qa", "skill_id": 0}]
     out = fill_scene_nodes_skill_id(nodes, "gitcode:o/r", resolver=_resolve_fake)
     assert out[0]["skill_id"] == 2756
 
 
-# ── 存量回填脚本：apply 后重新 collect 校验（部分成功不静默）────────────
 
 def _load_backfill_module():
     import importlib.util
@@ -126,7 +117,6 @@ def _load_backfill_module():
 
 
 def test_backfill_apply_verifies_no_pending_rows_left(monkeypatch, capsys):
-    """apply 成功且复检待写行=0 → 退出码 0，并打印校验结果。"""
     import sys
     mod = _load_backfill_module()
     pending = [("devops_pipeline_scene", 1, "[]")]
@@ -145,7 +135,6 @@ def test_backfill_apply_verifies_no_pending_rows_left(monkeypatch, capsys):
 
 
 def test_backfill_apply_reports_partial_failure(monkeypatch, capsys):
-    """部分行写失败（复检仍有待写行）→ 非 0 退出 + stderr 提示复核，不静默成功。"""
     import sys
     mod = _load_backfill_module()
     pending = [("devops_pipeline_scene", 1, "[]")]

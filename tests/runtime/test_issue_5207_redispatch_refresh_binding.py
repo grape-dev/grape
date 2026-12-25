@@ -1,11 +1,3 @@
-"""Issue #5207：redispatch refresh_binding 回归。
-
-覆盖：
-- 默认 false：沿用原载荷 skill，binding_source=original_payload，不降级；
-- true 且场景有绑定：替换 skill/skill_id/prompt，binding_source=refreshed；
-- true 但场景绑定缺失：沿用原载荷并标 binding_degraded=true；
-- 终态重建集成：入队使用刷新后的 skill，回执带 effective_skill/binding_source。
-"""
 from unittest.mock import MagicMock
 
 from src.domains.runtime.routes import events as ev
@@ -27,7 +19,6 @@ EVT = {"seq": 95207, "repo_key": "gitcode:org/repo", "issue_id": "#7",
 
 
 def test_default_keeps_original_payload():
-    """refresh_binding=false → 原样重放，不改 skill/prompt。"""
     old = dict(OLD)
     updated, info = ev._refresh_task_binding(old, EVT, False)
     assert updated is old
@@ -38,7 +29,6 @@ def test_default_keeps_original_payload():
 
 
 def test_refresh_true_replaces_skill_and_prompt(monkeypatch):
-    """refresh_binding=true 且场景有绑定 → 新 skill/id + 重建 prompt。"""
     monkeypatch.setattr(ev, "_resolve_scene_skill_binding",
                         lambda *a, **k: ("gallery-fulltest", 42, "sc-qa", 0))
     monkeypatch.setattr(ev, "_rebuild_refreshed_prompt",
@@ -59,7 +49,6 @@ def test_refresh_true_replaces_skill_and_prompt(monkeypatch):
 
 
 def test_refresh_true_missing_binding_degrades(monkeypatch):
-    """refresh_binding=true 但场景无绑定 → 原载荷 + 降级标注，不阻断重派。"""
     monkeypatch.setattr(ev, "_resolve_scene_skill_binding",
                         lambda *a, **k: ("", 0, "sc-qa", 0))
     old = dict(OLD)
@@ -72,7 +61,6 @@ def test_refresh_true_missing_binding_degrades(monkeypatch):
 
 
 def test_resolve_scene_skill_binding_uses_scene_node(monkeypatch):
-    """真实解析粘合：场景节点 skill + 权威 skill_id 生效。"""
     import src.api.session_store as sst
     import src.domains.mgmt.public as mgmt_public
     import src.domains.runtime.pipeline.event_pipeline as epl
@@ -89,7 +77,6 @@ def test_resolve_scene_skill_binding_uses_scene_node(monkeypatch):
 
 
 def test_terminal_rebuild_uses_refreshed_binding(monkeypatch):
-    """终态重建集成：enqueue 用刷新 skill，回执带 refreshed/effective_skill。"""
     import src.domains.runtime.event_store as est
     import src.domains.mgmt.user.db as udb
     import src.domains.runtime.engine.engine_select as esel

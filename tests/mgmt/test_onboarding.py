@@ -1,7 +1,3 @@
-"""Onboarding 首次托管引导测试（§11 v1.5：模拟 GitCode issue_opened webhook → run_pipeline）。
-
-覆盖：场景技能解析、幂等触发、webhook 事件体构造（_onboarding 上下文）、target 自愈、_finalize 补库。
-"""
 import os
 import sys
 import json
@@ -27,7 +23,6 @@ def _clean():
         db.commit()
 
 
-# ===================== dev_scene 读写 =====================
 
 def test_set_get_repo_scene():
     _clean()
@@ -52,7 +47,6 @@ def test_add_managed_repo_dev_scene_explicit():
     _clean()
 
 
-# ===================== 场景 onboarding 技能解析 =====================
 
 def test_scene_onboarding_skill():
     assert ob_mod._scene_onboarding_skill("default") == "repo-onboarding"
@@ -61,7 +55,6 @@ def test_scene_onboarding_skill():
     assert ob_mod._scene_onboarding_skill("no-such-scene") == ""
 
 
-# ===================== 幂等标记 =====================
 
 def test_onboarded_mark_idempotent():
     _clean()
@@ -71,7 +64,6 @@ def test_onboarded_mark_idempotent():
     _clean()
 
 
-# ===================== trigger_onboarding（webhook 模拟） =====================
 
 def test_trigger_skips_when_no_skill():
     _clean()
@@ -86,7 +78,6 @@ def test_trigger_skips_when_no_skill():
 
 
 def test_trigger_skips_when_already_onboarded_and_done():
-    """§5.3 自愈语义：onboarded=1 且双 target 均已完成 → 跳过（不再重复触发）。"""
     _clean()
     with patch.object(ob_mod, "_scene_onboarding_skill", return_value="repo-onboarding"), \
          patch.object(ob_mod, "_is_onboarded", return_value=True), \
@@ -100,7 +91,6 @@ def test_trigger_skips_when_already_onboarded_and_done():
 
 
 def test_trigger_submits_two_webhooks_for_targets():
-    """核心：trigger 为每个 target 提交一次模拟 issue_opened webhook → run_pipeline。"""
     _clean()
     user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=1)
     user_db.set_repo_scene("gitcode:owner/repo", "cloud-native")
@@ -114,13 +104,12 @@ def test_trigger_submits_two_webhooks_for_targets():
         mock_skill.assert_called_with("cloud-native")
         mock_mark.assert_called_once()
         assert mock_sub.call_count == 2
-        targets = [c[0][6] for c in calls]  # target 参数位置
+        targets = [c[0][6] for c in calls]
         assert sorted(targets) == ["experience", "explore"]
     _clean()
 
 
 def test_submit_webhook_body_carries_onboarding_context():
-    """webhook 事件体：object_attributes.open → issue_opened；payload._onboarding 携带 target/skill/scene/result_path。"""
     _clean()
     captured = {}
 
@@ -142,7 +131,7 @@ def test_submit_webhook_body_carries_onboarding_context():
     assert captured["account"] == "owner/repo"
     body = json.loads(captured["raw"].decode("utf-8"))
     assert body["object_attributes"]["action"] == "open"
-    assert body["object_attributes"]["iid"] == 1  # experience→#1
+    assert body["object_attributes"]["iid"] == 1
     onb = body["_onboarding"]
     assert onb["target"] == "experience"
     assert onb["skill"] == "repo-onboarding"
@@ -152,7 +141,6 @@ def test_submit_webhook_body_carries_onboarding_context():
 
 
 def test_trigger_skips_done_target():
-    """target 级自愈：已完成 target 不重复提交，未完成 target 照常补做。"""
     _clean()
     user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=1)
     with patch.object(ob_mod, "_scene_onboarding_skill", return_value="repo-onboarding"), \
@@ -162,18 +150,16 @@ def test_trigger_skips_done_target():
          patch.object(ob_mod, "_submit_onboarding_webhook") as mock_sub:
         ob_mod.trigger_onboarding("gitcode:owner/repo", "owner")
         assert mock_sub.call_count == 1
-        assert mock_sub.call_args.args[6] == "explore"  # 只补 explore
+        assert mock_sub.call_args.args[6] == "explore"
     _clean()
 
 
-# ===================== _finalize_onboarding =====================
 
 def test_finalize_creates_stage_and_event(tmp_path):
     _clean()
     rp = os.path.join(str(tmp_path), "onboarding-result-experience.json")
     with open(rp, "w", encoding="utf-8") as f:
         json.dump({"number": 1, "title": "体验", "assignee": "owner", "target": "experience"}, f)
-    # 预置一个主事件（issue_id=#1，模拟 run_pipeline 已落 issue_opened 事件）
     with db_lock:
         db.cursor().execute(
             "INSERT INTO events (repo_key, issue_id, event_type, agent_type, title, status) VALUES (?,?,?,?,?,?)",
@@ -203,10 +189,8 @@ def test_finalize_missing_result_noop():
     _clean()
 
 
-# ===================== §5.3 自愈 =====================
 
 def test_retry_onboarding_target_submits_webhook():
-    """§5.3：onboarded=1 但某 target 失败 → retry 该 target 走 webhook（广播模式不需绑引擎）。"""
     _clean()
     user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=1)
     with patch.object(ob_mod, "_scene_onboarding_skill", return_value="repo-onboarding"), \
@@ -222,7 +206,6 @@ def test_retry_onboarding_target_submits_webhook():
 
 
 def test_retry_onboarding_target_already_done():
-    """§5.3 幂等：target 已完成 → retry 不重复触发。"""
     _clean()
     user_db.add_managed_repo("gitcode:owner/repo", "owner", "repo", webhook_id=1)
     with patch.object(ob_mod, "_target_main_event_done", return_value=True), \

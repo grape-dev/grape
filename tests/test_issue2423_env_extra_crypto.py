@@ -1,10 +1,3 @@
-"""Issue #2423 M1-b：agent_tasks.env_extra 落库加密（C3 闭环）。
-
-Seam（公开接口）：
-- enqueue_task(env_extra) → agent_tasks.env_extra 列原文（enc:v1 信封，DB 查无明文）；
-- get_task(task_id) 回读 → 解密还原 env dict（claim/worker 路径透明）；
-- 存量明文行兼容（迁移期降级）+ 启动迁移 backfill 加密盖章。
-"""
 import json
 import os
 import sys
@@ -59,7 +52,6 @@ def _raw_env_extra(task_id: str) -> str:
     return row[0] if row else ""
 
 
-# ---------- 信封单元（纯逻辑） ----------
 
 def test_encrypt_decrypt_roundtrip():
     env = {"GRAPE_SESSION_TOKEN": "tk_xxx", "MY_API_KEY": "sek", "N": "1"}
@@ -77,7 +69,6 @@ def test_decrypt_legacy_plaintext_compatible():
     assert decrypt_env_extra({"A": "1"}) == {"A": "1"}
 
 
-# ---------- enqueue 落库 / get_task 回读 ----------
 
 def test_enqueue_writes_encrypted_env_extra():
     tid = _enqueue({"MY_API_KEY": "sek-2423", "GRAPE_SESSION_TOKEN": "tk_2423"})
@@ -86,7 +77,7 @@ def test_enqueue_writes_encrypted_env_extra():
     assert "sek-2423" not in raw and "tk_2423" not in raw, "DB 原文不得含明文凭据"
     task = service.get_task(tid)
     assert task["env_extra"]
-    env = task["env_extra"] if isinstance(task["env_extra"], dict) else task["env_extra"] if isinstance(task["env_extra"], dict) else json.loads(task["env_extra"])  # arch11：get_task 出口已解密
+    env = task["env_extra"] if isinstance(task["env_extra"], dict) else task["env_extra"] if isinstance(task["env_extra"], dict) else json.loads(task["env_extra"])
     assert env.get("MY_API_KEY") == "sek-2423"
     assert env.get("GRAPE_SESSION_TOKEN", "").startswith("tk_")
 
@@ -98,7 +89,6 @@ def test_get_task_returns_decrypted_env():
     assert task["env_extra"] if isinstance(task["env_extra"], dict) else json.loads(task["env_extra"]).get("K") == "v"
 
 
-# ---------- 启动迁移（存量明文 → 信封） ----------
 
 def test_env_extra_migration_registered():
     from src.api import db_setup
@@ -110,7 +100,6 @@ def test_env_extra_migration_registered():
 
 
 def test_env_extra_migration_encrypts_existing_plaintext_rows():
-    """存量明文行执行迁移 fn → enc 信封；已加密行不重复处理（幂等）。"""
     from src.api import db_setup
     legacy_id = f"t_legacy{uuid.uuid4().hex[:6]}"
     sealed_id = f"t_sealed{uuid.uuid4().hex[:6]}"
@@ -128,7 +117,7 @@ def test_env_extra_migration_encrypts_existing_plaintext_rows():
              encrypt_env_extra({"SECRET_AK": "sealed-ak"})))
         db.commit()
     try:
-        db_setup._fn_migrate_env_extra_encryption_2423()  # arch11 注册名带 _2423 后缀
+        db_setup._fn_migrate_env_extra_encryption_2423()
         raw_legacy = _raw_env_extra(legacy_id)
         assert raw_legacy.startswith(ENVELOPE_PREFIX)
         assert "legacy-ak" not in raw_legacy

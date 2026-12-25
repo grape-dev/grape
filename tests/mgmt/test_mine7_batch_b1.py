@@ -1,11 +1,3 @@
-"""扫雷⑦ 批B1（中危四项）用例。
-
-1. credential_registry 平台实锚卡驱动（补 gitlab——configs/platforms/gitlab.json 在册）；
-2. gitee bot 身份单一真源（F-C/#5302）：未配置时不再回落跨平台 gitcode pool，
-   仅回落卡默认（防串号）；
-3. repos.py _supported_providers 兜底 except 名单与主路径对称（含 gitlab）；
-4. webhook 跨平台同名仓串仓隔离（provider 维度收窄查找链）。
-"""
 import json
 
 import pytest
@@ -34,23 +26,19 @@ def _env():
     _invalidate_global_bot_cache()
 
 
-# ──────────── ① credential_registry：实锚补 gitlab ────────────
 
 def test_b1_registry_gitlab_pat_registered():
-    """gitlab 平台实锚登记：gitlab_pat / gitlab_oauth 均在注册表（原三平台硬编码漏）。"""
     from src.domains.mgmt.user.credential_registry import lookup, validate_fields
     spec = lookup("gitlab_pat")
     assert spec is not None and spec.scope == "user"
     ok, missing = validate_fields("gitlab_pat", {"token": "tok"})
     assert ok and not missing
     assert not validate_fields("gitlab_pat", {})[0]
-    # OAuth 快照副本段同源（deprecated 语义保持）
     ospec = lookup("gitlab_oauth")
     assert ospec is not None and ospec.deprecated is True
 
 
 def test_b1_registry_known_platforms_card_driven():
-    """_known_platforms 卡驱动：卡在册四平台全部登记，兜底含 gitlab。"""
     from src.domains.mgmt.user.credential_registry import _known_platforms, _PAT_SPECS
     known = _known_platforms()
     for p in ("gitcode", "github", "gitee", "gitlab"):
@@ -60,12 +48,10 @@ def test_b1_registry_known_platforms_card_driven():
 
 
 def test_b1_registry_dynamic_pat_fallback_covers_gitlab():
-    """_is_dynamic_pat 异常兜底分支同样含 gitlab（名单不对称回潮防线）。"""
     from src.domains.mgmt.user.credential_registry import _is_dynamic_pat
     import src.domains.mgmt.user.credential_registry as cr
     orig = cr.get_platform_card if hasattr(cr, "get_platform_card") else None
     try:
-        # 强制卡体系异常路径：卡导入失败 → 兜底名单判定
         import builtins
         real_import = builtins.__import__
 
@@ -80,10 +66,8 @@ def test_b1_registry_dynamic_pat_fallback_covers_gitlab():
         builtins.__import__ = real_import
 
 
-# ──────────── ② gitee bot 身份链 ────────────
 
 def test_b1_gitee_bot_username_source_single_value(monkeypatch):
-    """F-C/#5302：gitee 的 bot 身份源 = 平台行（唯一可写事实）。"""
     from src.domains.mgmt.user import db as udb
 
     monkeypatch.setattr(udb, "_platform_bot_row", lambda p: {"username": "gt-bot-x"})
@@ -98,7 +82,6 @@ def get_usernames_for_gitee():
 
 
 def test_b1_gitee_bot_username_unset_does_not_fall_back_to_gitcode_pool(monkeypatch):
-    """F-C/#5302：未配置时**不再回落跨平台 pool**，只回落卡默认（防串号）。"""
     from src.domains.mgmt.user import db as udb
 
     monkeypatch.setattr(udb, "_platform_bot_row", lambda p: {})
@@ -110,10 +93,8 @@ def test_b1_gitee_bot_username_unset_does_not_fall_back_to_gitcode_pool(monkeypa
     assert _rm.resolve_bot_username("gitee") == ""
 
 
-# ──────────── ③ repos.py 兜底名单对称 ────────────
 
 def test_b1_supported_providers_fallback_symmetric():
-    """卡体系异常时兜底名单与主路径对称（含 gitlab，勿再漏）。"""
     from src.domains.mgmt.routes import repos as repos_mod
     from src.domains.runtime.vcs import platform_card as pc
     orig = pc.list_vcs_platforms
@@ -121,23 +102,18 @@ def test_b1_supported_providers_fallback_symmetric():
     def _boom():
         raise RuntimeError("card system down")
     try:
-        # patch 模块内 from-import 绑定的符号（_supported_providers 局部 from-import）
         import src.domains.runtime.vcs.platform_card
         prev = src.domains.runtime.vcs.platform_card.list_vcs_platforms
         src.domains.runtime.vcs.platform_card.list_vcs_platforms = _boom
-        # _supported_providers 内部 `from src.domains.runtime.vcs.platform_card import list_vcs_platforms`
-        # 取的是模块属性，赋值即生效
         fb = repos_mod._supported_providers()
         main = set(prev()) | {"gitcode", "github"}
         assert {"gitcode", "github", "gitlab", "gitee"} <= fb
-        # 对称性：兜底 ⊇ 主路径卡平台
         assert main <= fb
     finally:
         import src.domains.runtime.vcs.platform_card
         src.domains.runtime.vcs.platform_card.list_vcs_platforms = prev
 
 
-# ──────────── ④ webhook 跨平台同名串仓隔离 ────────────
 
 def _seed_webhook_row(repo_key: str, secret: str):
     with db_lock:
@@ -149,19 +125,11 @@ def _seed_webhook_row(repo_key: str, secret: str):
 
 
 def test_b1_webhook_token_provider_isolated():
-    """跨平台同名仓（github:o/r 与 gitlab:o/r）不互串预期 webhook token。
-
-    串仓风险判定为真实：get_webhook_secret_by_repo_key_any 原实现按
-    '%:full_name' 任意前缀遍历，gitlab webhook 端点会拿到 github 同名仓的
-    secret（误拒合法事件/或两仓同 secret 时误收）。provider 维度收窄后：
-    每个端点只命中本平台行。
-    """
     from src.domains.mgmt.user.db import get_webhook_token_by_repo
     _seed_webhook_row("github:b1o/b1r", "sec-gh")
     _seed_webhook_row("gitlab:b1o/b1r", "sec-gl")
     assert get_webhook_token_by_repo("b1o/b1r", provider="gitlab") == "sec-gl"
     assert get_webhook_token_by_repo("b1o/b1r", provider="github") == "sec-gh"
-    # 未托管平台同名仓：不再借其他平台的 secret（隔离语义）
     assert get_webhook_token_by_repo("b1o/b1r", provider="gitee") == ""
 
 
@@ -171,12 +139,10 @@ def test_b1_webhook_secret_lookup_provider_scoped():
     _seed_webhook_row("gitlab:b1o/b1r", "sec-gl")
     assert get_webhook_secret_by_repo_key_any("b1o/b1r", provider="gitlab") == "sec-gl"
     assert get_webhook_secret_by_repo_key_any("b1o/b1r", provider="github") == "sec-gh"
-    # provider 为空：存量任意 provider 遍历语义保持
     assert get_webhook_secret_by_repo_key_any("b1o/b1r") in ("sec-gh", "sec-gl")
 
 
 def test_b1_webhook_token_provider_scoped_rc_fallback():
-    """provider 隔离链 ②：rc 凭据表按本平台 repo_key 回落（不串平台）。"""
     from src.domains.mgmt.user.db import add_managed_repo, get_webhook_token_by_repo
     add_managed_repo("gitee:b1o/b1r", "b1o", "b1r", webhook_id=1,
                      **{"gitee_webhook_token": "wt-rc-gitee"})

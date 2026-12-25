@@ -1,4 +1,3 @@
-"""Issue #7642：同属主只读目标在可写目录下不得被原子替换绕过 0444。"""
 import os
 import shutil
 import stat
@@ -9,8 +8,8 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import src.domains.runtime.engine.registry  # noqa: E402,F401
-from src.domains.runtime.agents import file_bytes  # noqa: E402
+import src.domains.runtime.engine.registry
+from src.domains.runtime.agents import file_bytes
 
 
 def _make_target(directory, mode):

@@ -1,28 +1,3 @@
-"""Issue #3773 部署缺口回归：ACP state.db 治理指标 4 列必须走注册式迁移。
-
-背景（部署验证实测缺口）
-------------------------
-`runtime_credentials` 的 ``acp_state_db_bytes`` / ``acp_state_db_cleanup_counts`` /
-``acp_state_db_bytes_freed_total`` / ``acp_resume_skipped_total`` 原先只登记在
-`src/domains/runtime/migrations_ddl.py::ALTERS_ENGINE_CREDENTIAL_COLUMNS` 与
-`src/api/db_setup.py::_migrate_tables()` 的 ``_ensure_column`` 段，两个消费点都在
-**冻结老轨**：
-
-- 存量库已盖 legacy-stamp（202610300001），启动时老轨整段不执行 → 4 列永远不存在；
-- worker ``/api/runtime/heartbeat`` 的 UPDATE 把这 4 列写在 SET 列表里 → 每条心跳
-  1054 ``Unknown column 'acp_state_db_bytes'``，心跳与 ACP 指标全断（异常被吞）。
-
-修复：4 列改走注册式迁移 ``202611240006``（kind=safe + post_check）。本文件把
-「已盖章存量库补列」钉住。
-
-覆盖（生产同款执行器 `_run_migrations_with_conn`，sqlite 内存库即可）：
-1. 迁移已注册、kind=safe、domains=("runtime",)、有 post_check，且 4 列都不再出现在
-   冻结老轨常量里；
-2. 已盖章存量库跑一遍 → 4 列建成并盖一行章；
-3. 再跑一遍 → 幂等，不重复盖章；
-4. 只补上一半列 → post_check 拦住，不盖章（禁止「版本号盖死、列缺着」）；
-5. 表不在本库（非 owner 域）→ 跳过且不盖章。
-"""
 import sqlite3
 
 import pytest
@@ -42,7 +17,6 @@ COLUMNS = (
 
 @pytest.fixture
 def stamped_db(monkeypatch):
-    """存量库模拟：版本表只有 legacy 盖帽，runtime_credentials 没有 4 个 ACP 列。"""
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE runtime_credentials ("
@@ -79,7 +53,6 @@ def _stamped(conn):
 
 
 def test_registered_safe_and_not_on_frozen_track():
-    """① 注册式迁移在位，且 4 列都已从冻结老轨常量撤出。"""
     mig = _mig()
     assert mig.name == MIG_NAME
     assert mig.kind == "safe"
@@ -99,7 +72,6 @@ def test_registered_safe_and_not_on_frozen_track():
 
 
 def test_stamped_db_gets_columns_and_is_stamped(stamped_db):
-    """② 已盖章存量库：老轨不执行也能补出 4 列，并盖一行章。"""
     assert not (set(COLUMNS) & _columns(stamped_db))
     ds._run_migrations_with_conn(stamped_db, registry=[_mig()])
     assert set(COLUMNS) <= _columns(stamped_db), (
@@ -111,7 +83,6 @@ def test_stamped_db_gets_columns_and_is_stamped(stamped_db):
 
 
 def test_second_run_is_idempotent(stamped_db):
-    """③ 再跑一遍：0 pending，不重复盖章、不报错。"""
     ds._run_migrations_with_conn(stamped_db, registry=[_mig()])
     ds._run_migrations_with_conn(stamped_db, registry=[_mig()])
     assert _stamped(stamped_db) == 1
@@ -119,7 +90,6 @@ def test_second_run_is_idempotent(stamped_db):
 
 
 def test_no_stamp_when_columns_partially_missing(stamped_db, monkeypatch):
-    """④ 只补上一半列 → post_check 拦住，不盖章（下次启动重试）。"""
     real = ds._ensure_column
 
     def _only_first(c, tbl, col, ddl, **kw):
@@ -136,7 +106,6 @@ def test_no_stamp_when_columns_partially_missing(stamped_db, monkeypatch):
 
 
 def test_non_owner_skips_without_stamping(monkeypatch):
-    """⑤ 表不在本库（非 owner 域）→ 跳过不盖章，由 runtime 库收敛。"""
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE grape_t_schema_migrations ("

@@ -1,15 +1,3 @@
-"""POST /api/im/dingtalk/card-setup 看护（QA #1231 行为级覆盖门补齐）。
-
-背景：深度审查裁决把 `POST /dingtalk/card-setup`（src/domains/runtime/routes/im.py）
-列为高风险写端点零原子看护（BLOCK）。本文件按端点契约锁四条路径：
-
-1. GET 回显：未配置时 cards_enabled=False（前端「卡片按钮」一栏读它）。
-2. 空 template_id 保存 = 关闭互动卡片（cards_enabled=False，回落文字卡）。
-3. 带 template_id + 探活成功 = 启用（cards_enabled=True，卡模板 ID 落配置）。
-4. 探活失败（上游 401/403/无 status）= 400 带修复 hint，不落半开配置。
-
-探活（DingtalkCardClient.create_instance）一律 mock——真实钉钉平台不在测试范围。
-"""
 import json
 import uuid
 
@@ -86,7 +74,6 @@ def _config_of(installation_id: str) -> dict:
 
 
 def _mock_probe(monkeypatch, ok: bool, data: dict):
-    """mock DingtalkCardClient.create_instance（探活只建实例不投放）。"""
     async def _fake_create(self, template_id, out_track_id, data):
         return ok, data
     monkeypatch.setattr(

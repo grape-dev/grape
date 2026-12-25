@@ -1,36 +1,11 @@
-"""前端 chunk 源指纹棘轮：chunk 的构建输入变了、缓存键却没跟着变时必须红。
-
-守卫把「chunk 的真实构建输入 + 源内容指纹」与两套缓存键绑在一起：
-
-  · 真实构建输入 = `vite.config.js` 的 rollup entry（`src/views/entries/<name>.js`）
-    及其递归 import 的相对 / `@/` 别名 `.js`/`.vue` 文件；
-  · entry 运行时注入的 `assets/bridge.css`、`assets/ag-ui.css`（AG 组件样式聚合）、
-    `assets/viewcss/<name>.css` 同样是该 chunk 的输入，另算一条 CSS 指纹；
-  · 页面 `<script src=...?v=K>` 与 entry 运行时注入的 CSS `?v=K` 是两套缓存键，
-    各自绑指纹：源变要抬页面键，注入的 CSS 变要抬注入键。
-
-两张冻结表：
-  · `FROZEN`  = 当前树的（页面键, 注入键, 源指纹, 源清单）——源一变更就红；
-  · `SHIPPED` = 浏览器手上可能已有的那一版（页面键, 注入键, 源指纹, CSS 指纹）。
-    FROZEN 的源已变、页面键却仍是 SHIPPED 里的值 → 红；注入 CSS 的指纹变了、
-    注入键没抬 → 红。它堵的是「改了源、只重冻指纹、`?v=` 原地不动」。
-    健康树上两张表逐字段相同；抬档时一起更新，这是唯一被允许的更新方式。
-    「两表同抬版本再一起重冻指纹」属越权重写：浏览器实持的 tuple 是仓外事实，
-    守卫不设防（显式登记为不设防项）。
-
-解析口径与缓存键摘要口径在 `scripts/frontend_bundle_source.py`，抬档生成器
-`scripts/recompute_frontend_bundle_ratchet.py` 复用同一份实现。
-"""
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
 
-from frontend_bundle_source import ENTRIES, NO_PAGE, bundles, entries  # noqa: E402
+from frontend_bundle_source import ENTRIES, NO_PAGE, bundles, entries
 
-# 冻结：chunk -> (页面 ?v=, 注入 CSS 的 ?v=（未注入为 None）, 源内容指纹前 16 位, 源清单)
-# 任一键或源头（源指纹/源清单）变化，都必须同步改冻结表与对应页面的 ?v=。
 FROZEN = {
     "account-view.js": ("e8b429fc", None, "2f081afb923dd870", ["components/BindDialog.vue", "components/CredRepoRow.vue", "components/PatDialog.vue", "components/ui/AGButton.vue", "components/ui/AGCard.vue", "components/ui/TinyLoadingTip.vue", "lib/onboard.js", "views/AccountView.vue", "views/ImChannel.vue", "views/LlmCredManager.vue", "views/entries/account-view.js"]),
     "admin-view.js": ("682039fe", None, "5ba55d0799ad152d", ["components/GwIconSprite.vue", "components/ui/AGButton.vue", "components/ui/AGHelp.vue", "components/ui/AGModal.vue", "components/ui/AGPill.vue", "composables/useAdminApi.js", "composables/useGlobalWorkersActions.js", "composables/useGlobalWorkersApi.js", "composables/useGlobalWorkersData.js", "composables/useGlobalWorkersState.js", "composables/useI18n.js", "lib/bot-summary.js", "views/AdminAuthz.vue", "views/AdminChannels.vue", "views/AdminGlobalWorkersTabs.vue", "views/AdminPlatforms.vue", "views/AdminSystemLlm.vue", "views/AdminView.vue", "views/components/AdminGlobalWorkers/CommandModal.vue", "views/components/AdminGlobalWorkers/OverviewLanding.vue", "views/components/AdminGlobalWorkers/ProviderDetail.vue", "views/components/AdminGlobalWorkers/ProviderForm.vue", "views/components/AdminGlobalWorkers/ProviderList.vue", "views/components/AdminGlobalWorkers/ProviderOverview.vue", "views/components/AdminGlobalWorkers/RiskPopover.vue", "views/components/AdminGlobalWorkers/RowMenu.vue", "views/components/AdminGlobalWorkers/SandboxPanel.vue", "views/components/AdminGlobalWorkers/TemplatePanel.vue", "views/components/AdminGlobalWorkers/WorkerForm.vue", "views/components/AdminGlobalWorkers/WorkerList.vue", "views/components/AdminGlobalWorkers/display.js", "views/components/AdminGlobalWorkers/global-workers.css", "views/components/ProviderTable.vue", "views/components/ValidationBadge.vue", "views/components/WorkerTable.vue", "views/entries/admin-view.js"]),
@@ -62,8 +37,6 @@ FROZEN = {
 }
 
 
-# 已发布（浏览器可能已缓存）的那一版：chunk -> (页面 ?v=, 注入 CSS 的 ?v=, 源指纹, CSS 指纹)
-# 与 FROZEN 在健康树上逐字段相同；留在这里是为了让「只重冻 FROZEN」这条路径变红。
 SHIPPED = {
     "account-view.js": ("e8b429fc", None, "2f081afb923dd870", None),
     "admin-view.js": ("682039fe", None, "5ba55d0799ad152d", None),
@@ -99,7 +72,6 @@ SHIPPED = {
 
 
 def test_every_entry_is_covered():
-    """vite 的 entry 清单与守卫覆盖面必须一致：vite 产出的 chunk 全在棘轮内。"""
     declared_entries = entries()
     assert declared_entries, "vite.config.js 未解析出任何 entry"
     on_disk = {p.name for p in ENTRIES.glob("*.js")}
@@ -112,9 +84,6 @@ def test_every_entry_is_covered():
         f"仅 SHIPPED={sorted(set(SHIPPED)-set(FROZEN))}")
     unlinked = sorted(b for b, row in bundles().items() if row[0] == NO_PAGE)
     assert not unlinked, f"这些 chunk 没有任何壳页以 ?v= 引用（无从判缓存）：{unlinked}"
-    # 抬档忘更 SHIPPED：页面键/注入键/源指纹必须逐 chunk 相同。一旦分叉，
-    # 该 chunk 的 SHIPPED 锚点会因 `ver == s_ver` 恒不成立而永久短路，
-    # 静默复发难以察觉，当场拦。
     for b in sorted(FROZEN):
         assert SHIPPED[b][:3] == FROZEN[b][:3], (
             f"{b}: 抬档必须 FROZEN 与 SHIPPED 一起更新："

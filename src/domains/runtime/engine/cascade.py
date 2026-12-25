@@ -10,43 +10,25 @@ TRIGGER_SWEEPER = "sweeper"
 TRIGGER_CONVERGE_EVENT = "converge_event"
 CASCADE_TRIGGERS = (TRIGGER_UPDATE_TASK_STATUS, TRIGGER_SWEEPER, TRIGGER_CONVERGE_EVENT)
 
-# ===== 补偿结论来源（cascade_reason）=====
 REASON_SYNTHESIZED = "report_missing_synthesized"
 REASON_BACKFILLED = "report_missing_backfilled"
 CASCADE_REASONS = (REASON_SYNTHESIZED, REASON_BACKFILLED)
 
 CASCADE_NOTICE = "系统补偿，原始回报丢失"
 
-#: 有原始错误可透传时的补偿前缀。此时不再冠以「原始回报丢失」——
-#: 原始证据在 agent_tasks 里，把它据实写进 result 才能让失败计数与排障看到根因。
 CASCADE_CAUSE_NOTICE = "系统补偿"
 
-#: 补偿 result 里原始错误的可读长度上限。result 是事件列表/详情的摘要位，
-#: 堆栈正文留在 failure_info.stack_summary，这里只保留足以定位根因的首段。
 MAX_ORIGINAL_ERROR_CHARS = 320
 
-# ===== 同事务收敛失败归因（Issue #5166）=====
-#: 任务终态写与事件终态写同事务收敛，退避重试用尽后写入的 failure_phase。
-#: 它标记「任务已终态、事件终态写始终未成功」，供 sweeper 精确归因而非笼统
-#: 记成「原始回报丢失」。
 FAILURE_PHASE_CASCADE_CONVERGE = "cascade_converge"
 
-#: 同事务收敛失败归因的错误码（落 events.failure_info.error_code）。
 ERROR_CODE_CASCADE_CONVERGE = "CASCADE_CONVERGE_FAILED"
 
 UNCONVERGED_REASON_MARKER = "未收敛原因="
 
-#: 单次终态回报内部的短退避重试次数与基值（秒）；可用同名环境变量覆盖。
-#: Issue #5166 数值五源④ measured 定案（MR !3108 架构复审 F2/B2）：sqlite 同相位
-#: 锁风暴实测（8/16/32 线程）当前 3 次残余失败率 10%~54%，改 5 次后 32 线程（8×
-#: 副本上界）同相位 0 残余失败；最坏总退避 ≈1.55s 仍远小于终态回报时限。
-#: （evidence-v2/cascade_retry_measurement.md）
 CASCADE_ATOMIC_RETRY_ATTEMPTS = 5
 CASCADE_ATOMIC_RETRY_BASE_SECONDS = 0.05
-#: 退避上限/抖动：实测将 jitter 提至 ±0.5、max 提至 1.0 才能在同相位风暴下解耦
-#: 重试相位（0.25 抖动下 ±12ms 不足以错开），同上 evidence 文件。
 CASCADE_ATOMIC_RETRY_MAX_SECONDS = 1.0
-#: 退避抖动比例（±）：副本同相位遇到锁风暴时避免同一时刻齐步重试再次撞锁。
 CASCADE_ATOMIC_RETRY_JITTER_RATIO = 0.5
 
 LOCK_WAIT_ERROR_CODES = (1205, 1213)
@@ -71,11 +53,6 @@ def _env_float(name: str, default: float) -> float:
 
 
 def is_db_lock_error(exc) -> bool:
-    """是否为行锁类可重试错误（1205 行锁等待超时 / 1213 死锁）。
-
-    只按驱动错误码与给出的文案判定，不做「任何 DB 报错都重试」——恒定失败
-    （缺列、错配）必须在计次内耗尽，否则退避预算会把它们拖成每轮重试。
-    """
     if exc is None:
         return False
     try:
@@ -98,7 +75,6 @@ def lock_retry_total_seconds() -> float:
 
 
 def lock_retry_delay(attempt: int) -> float:
-    """锁类第 ``attempt`` 次重试前的退避秒数（指数增长，封顶 ``CASCADE_LOCK_RETRY_MAX_SECONDS``）。"""
     try:
         _exp = min(20, max(0, int(attempt) - 1))
         _raw = _env_float("CASCADE_LOCK_RETRY_BASE_SECONDS",
@@ -138,12 +114,8 @@ def atomic_retry_delay(attempt: int) -> float:
     except (TypeError, ValueError, OverflowError):
         return CASCADE_ATOMIC_RETRY_MAX_SECONDS
 
-#: events 终态枚举（Issue #6669 发布校验按此扫描全部终态，不只 failed）。
 EVENT_TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 
-#: 任务终态 → (事件终态, exit_code 兜底)。
-#: `timeout_failed` 不是 events.status 的枚举值（新增枚举会波及状态机/去重/展示），
-#: 故映射为 failed + -1：既不把超时失败记成完成，也不扩散状态机改动。
 _TERMINAL_STATE_MAP = {
     "completed": ("completed", 0),
     "failed": ("failed", 1),
@@ -157,9 +129,6 @@ def cascade_event_terminal_state(task_status: str, exit_code: Optional[int] = No
     _st = (task_status or "").strip()
     _ev, _ec = _TERMINAL_STATE_MAP.get(_st, ("failed", -1))
     if _ev == "completed":
-        # Issue #4902 复审（规则 6/1）：completed 也必须保留原始 exit_code——
-        # 信号终止但有产出的任务以 completed + 负 exit_code 写入，恒归零会把
-        # 「completed 但未成功」抹成 completed/0，事件级与 task 级口径分裂。
         try:
             _completed_exit = int(exit_code) if exit_code is not None else 0
         except (TypeError, ValueError):
@@ -172,7 +141,6 @@ def cascade_event_terminal_state(task_status: str, exit_code: Optional[int] = No
     return _ev, int(exit_code)
 
 
-#: 终态语义说明（保留 #587 时代各变体携带的信息，不再用「任务已完成：级联收敛」这类措辞）
 _STATUS_NOTES = {
     "cancelled": "任务已取消，cancel 不作为业务通过，保留事件独立终态",
     "failed": "任务失败，未收到详写终态回报",
@@ -181,12 +149,6 @@ _STATUS_NOTES = {
 
 
 def _error_entries(errors: Any) -> list:
-    """把 agent_tasks.errors 的多种形态归一为可读文本列表。
-
-    errors 可能是 JSON 列表 / 单个对象 / 纯文本（旧 worker），也可能是嵌套的结构化
-    条目（error_type/message/traceback）。补偿文案只取 message/error/error_code/reason
-    这类一行可读字段，堆栈与结构化字段仍由 failure_info 承载。
-    """
     if errors is None:
         return []
     data = errors
@@ -216,7 +178,6 @@ def _error_entries(errors: Any) -> list:
 
 
 def summarize_original_error(errors: Any) -> str:
-    """原始错误的单行摘要（无证据返回空串）。"""
     parts = _error_entries(errors)
     if not parts:
         return ""
@@ -229,12 +190,6 @@ def summarize_original_error(errors: Any) -> str:
 def build_cascade_result(*, task_status: str, prev_event_status: str,
                          triggered_by: str, original_error: str = "",
                          original_reason: str = "") -> str:
-    """合成补偿文案：始终保留任务终态/最后已知事件，有原始证据时同时透传。
-
-    原始错误与原始任务终态是判断「真正的失败原因」的两个必需事实；只有两者都缺失
-    才使用 ``CASCADE_NOTICE``（原始回报丢失）语义，使命中该文案的计数只统计真正
-    无源的补偿。
-    """
     _st = (task_status or "").strip()
     _err = (original_error or "").strip()
     _reason = (original_reason or "").strip()
@@ -262,12 +217,6 @@ def converge_terminal(*, task_status: str, prev_event_status: str,
                       triggered_by: str, real_result: str = "",
                       original_errors: Any = None,
                       original_reason: str = "") -> Dict[str, Any]:
-    """成功/失败/超时/取消四类终态的统一收敛结论。
-
-    所有终态路径都经同一入口决定「事件终态 + 归因 + result」：
-    - 有真实结论 → 回填真实结论（``report_missing_backfilled``），不让补偿文案覆盖；
-    - 无真实结论 → 合成补偿文案，并优先透传 agent_tasks.errors 里的原始错误。
-    """
     _event_status, _exit_code = cascade_event_terminal_state(task_status)
     _real = (real_result or "").strip()
     if _real and not is_cascade_result_text(_real):
@@ -300,14 +249,8 @@ def is_cascade_result_text(text: str) -> bool:
         return False
     if _t.startswith(CASCADE_NOTICE) or _t.startswith(CASCADE_CAUSE_NOTICE):
         return True
-    # Issue #6614 复审（R1）：无进展收口的 result_text 是 sweeper 的**诊断**
-    # （`NO_PROGRESS(reason): stall_kind=...`），不是 Agent 结论。它必须与
-    # 「级联合成结论」同等对待——否则 converge_terminal 会把诊断当「真实结论已回填」，
-    # 既污染事件 result，又让补偿归因失效（#1938：补偿不得伪装成 Agent 结论）。
     if _t.startswith(NO_PROGRESS_DIAGNOSIS_NOTICE):
         return True
-    # 历史固定文案：「任务已完成：级联收敛（回报丢失补偿）」/「级联收敛：任务{status}」/
-    # 「任务已取消：级联收敛（…）」——#1938 前只有这几类以「级联收敛」自述的补写措辞。
     if _t.startswith("级联收敛：") or "级联收敛（" in _t:
         return True
     return False
@@ -324,12 +267,6 @@ def is_compensation_state(*, event_status: str = "", result_text: str = "",
 
 def is_lock_aborted_compensation(*, result_text: str = "",
                                  failure_info: Any = None) -> bool:
-    """是否为「任务已终态、事件终态写被行锁打断」的补偿（Issue #6869）。
-
-    这类补偿有明确归因（``phase=cascade_converge`` / ``error_code=CASCADE_CONVERGE_FAILED``
-    / result 的 ``未收敛原因=cascade_converge``），与「真·无源回报」和「构建未部署」
-    是三种不同原因；发布校验必须分开计，不能合成一句「fix not deployed」。
-    """
     _info = failure_info if isinstance(failure_info, dict) else {}
     if (_info.get("phase") == FAILURE_PHASE_CASCADE_CONVERGE
             or _info.get("error_code") == ERROR_CODE_CASCADE_CONVERGE):
@@ -339,16 +276,6 @@ def is_lock_aborted_compensation(*, result_text: str = "",
 
 def is_sourceless_compensation(*, result_text: str = "", cascade_reason: str = "",
                                failure_info: Any = None) -> bool:
-    """是否为「无原始错误」的补偿终态（发布校验判据）。
-
-    只有合成补偿且原始证据缺失才算命中：已回填真实结论、已带显式未收敛归因
-    （锁类打断，见 :func:`is_lock_aborted_compensation`）、或 failure_info 带
-    ``original_report_missing=False`` 且含原始错误，都不属于修复未生效。
-
-    事件已带 ``cascade_converge`` 归因（终态写被行锁打断、任务终态已提交）时，
-    原始回报并未丢失，只是收敛未完成；它不能与「真·无源回报」同桶，否则锁等待
-    复发会被持续误报成「修复未部署」。
-    """
     if (cascade_reason or "").strip() != REASON_SYNTHESIZED:
         return False
     if is_lock_aborted_compensation(result_text=result_text, failure_info=failure_info):
@@ -364,10 +291,6 @@ def is_sourceless_compensation(*, result_text: str = "", cascade_reason: str = "
                 or _info.get("stack_summary")):
             return False
     _t = (result_text or "").strip()
-    # Only cascade_converge gets the text-based exemption: its original report
-    # wasn't lost, just convergence incomplete.  stalled / no_progress_hang
-    # carry a real reason and must fall through to the original-error / notice
-    # checks below, not be blanket-exempted (Issue CS3-08).
     if "｜未收敛原因=cascade_converge" in _t:
         return False
     if "｜原始错误=" in _t and "｜原始错误=缺失" not in _t:

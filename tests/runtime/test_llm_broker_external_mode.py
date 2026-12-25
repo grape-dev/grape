@@ -1,13 +1,3 @@
-"""embedded|external 数据面形态开关与第五进程入口（阶段 1，2026-12-05）。
-
-覆盖：
-- broker_mode/broker_external_url/broker_target_base 语义（external 需 URL、
-  未配 fail-closed 不回退 embedded）
-- 服务端换票 target 选择：external → 票面 base_url 指独立进程入口；
-  embedded → 指本服务 server_url（既有行为不变）
-- scripts/grape-broker-run.py：可导入构建 app（挂同一 router + healthz）；
-  节点凭据（GRAPE_BROKER_NODE_ID + GRAPE_BROKER_NODE_SECRET）必备，缺拒启（ctr1 票已退役）
-"""
 import os
 import subprocess
 import sys
@@ -33,7 +23,6 @@ def test_target_base_external_uses_url(monkeypatch):
 
 
 def test_target_base_external_missing_url_is_empty_not_fallback(monkeypatch):
-    """external 未配 URL → 空串（fail-closed 信号），不得回退 embedded 的 server_url。"""
     monkeypatch.setenv("GRAPE_LLM_BROKER_MODE", "external")
     monkeypatch.delenv("GRAPE_LLM_BROKER_URL", raising=False)
     assert lb.broker_target_base("https://g.example.com") == ""
@@ -45,19 +34,13 @@ def test_target_base_embedded_uses_server_url(monkeypatch):
 
 
 def test_server_side_swap_points_at_external_url(monkeypatch):
-    """服务端换票在 external 形态下把 base_url 指到独立进程入口（§6.1 阶段 1）。
-
-    阶段 1 P4 起形态的唯一权威是 DB 单行表（管理台可切），env 只在表缺失时
-    兜底——所以这里必须先写表，不能再靠 env  pretending。
-    """
     from src.domains.runtime.routes import runtime as rt
     from src.domains.runtime import llm_broker_settings as lbs
     from src.domains.runtime import llm_broker_nodes as nodes
 
-    monkeypatch.setattr(nodes, "has_ready_node", lambda: True)  # 签票闸门已通过
+    monkeypatch.setattr(nodes, "has_ready_node", lambda: True)
     monkeypatch.setenv("GRAPE_LLM_BROKER", "on")
     monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "unit-secret")
-    # 故意把 env 设成 embedded：证明「表是权威」（若代码又去看 env 会露馅）
     monkeypatch.setenv("GRAPE_LLM_BROKER_MODE", "embedded")
     lbs.ensure_table()
     lbs.update_settings("external", "http://127.0.0.1:8085", "test")
@@ -74,21 +57,16 @@ def test_server_side_swap_points_at_external_url(monkeypatch):
            "GRAPE_SERVER_URL": "https://g.example.com"}
     try:
         assert rt._apply_broker_token_server_side(env, "task-X1", "hermes") is True
-        # 入口按**任务自己的 server_url**派生（公网/私网/回环各自可达的地址），
-        # 全局 broker_url 只在任务没带 server_url 时兜底——见 settings.resolve_target
         assert env["_LLM_BASE_URL"] == "https://g.example.com/llm-gw/api/llm-proxy/t1/task-X1/v1"
 
-        # 任务没有 server_url → 回落全局入口
         env2 = {"_LLM_API_KEY": "sk-REAL", "_LLM_BASE_URL": "https://api.deepseek.com/v1"}
         assert rt._apply_broker_token_server_side(env2, "task-X2", "hermes") is True
-        # 兜底入口 = origin + 前缀（broker_url 存 origin，前缀由 settings 拼）
         assert env2["_LLM_BASE_URL"] == "http://127.0.0.1:8085/llm-gw/api/llm-proxy/t1/task-X2/v1"
     finally:
         lbs.update_settings("embedded", "", "test-cleanup")
 
 
 def test_server_side_swap_external_missing_url_fails_closed(monkeypatch):
-    """external 未配 URL：换票失败（False），不下发任何形态（无分叉状态）。"""
     from src.domains.runtime.routes import runtime as rt
     monkeypatch.setenv("GRAPE_LLM_BROKER", "on")
     monkeypatch.setenv("GRAPE_LLM_BROKER_MODE", "external")
@@ -99,7 +77,6 @@ def test_server_side_swap_external_missing_url_fails_closed(monkeypatch):
 
 
 def test_broker_run_script_builds_app():
-    """第五进程入口可构建 app（挂同一 router + healthz）。"""
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     script = os.path.join(repo_root, "scripts", "grape-broker-run.py")
     out = subprocess.run(
@@ -129,7 +106,6 @@ def test_broker_run_script_requires_node_credentials():
 
 
 def test_broker_run_script_node_credential_guard(monkeypatch):
-    """节点凭据守卫（spec §C2）：缺 id/secret 拒起，两者齐备即通过。"""
     import importlib.util
 
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -150,16 +126,10 @@ def test_broker_run_script_node_credential_guard(monkeypatch):
 
 
 def test_off_mode_keeps_real_key_direct(monkeypatch):
-    """off = 直连：沙箱拿到真实 key，不签票、不挂中转标记，且 env 判"可下发"。
-
-    真机 8090 首测（2026-12-14 16:29）暴露：off 时函数返回 False，而上游调用点
-    只要 False + 有 key + 进程 broker=on 就判 LLM_BROKER_TOKEN_ISSUE_FAILED →
-    任务直接失败（"票据签发阶段"）。关闭中转应当是直连，不是禁用。
-    """
     import src.domains.runtime.llm_broker_settings as lbs
     import src.domains.runtime.routes.runtime as rt
 
-    monkeypatch.setenv("GRAPE_LLM_BROKER", "on")  # 生产开关开着、形态选直连
+    monkeypatch.setenv("GRAPE_LLM_BROKER", "on")
     monkeypatch.setattr(lbs, "get_settings", lambda *a, **k: {"mode": "off", "broker_url": ""})
     env = {"_LLM_API_KEY": "sk-real-key", "_LLM_BASE_URL": "https://upstream.example/v1",
            "GRAPE_SERVER_URL": "http://127.0.0.1:8090"}
@@ -171,7 +141,6 @@ def test_off_mode_keeps_real_key_direct(monkeypatch):
 
 
 def test_broker_run_forces_dataplane_role_and_external_mode(monkeypatch):
-    """启动入口强制注入角色/形态：部署 env 无需写 DATAPLANE / MODE。"""
     import importlib.util
     import sys
     import types
@@ -185,7 +154,7 @@ def test_broker_run_forces_dataplane_role_and_external_mode(monkeypatch):
 
     monkeypatch.setenv("GRAPE_BROKER_NODE_ID", "node-x")
     monkeypatch.setenv("GRAPE_BROKER_NODE_SECRET", "s" * 40)
-    monkeypatch.setenv("GRAPE_LLM_BROKER_MODE", "embedded")  # 错值也要被覆盖
+    monkeypatch.setenv("GRAPE_LLM_BROKER_MODE", "embedded")
     monkeypatch.setenv("GRAPE_LLM_BROKER_DATAPLANE", "0")
     monkeypatch.setattr(mod, "build_app", lambda: object())
     ran = {}

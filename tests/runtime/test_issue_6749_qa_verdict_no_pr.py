@@ -1,12 +1,3 @@
-"""Issue #6749：issue 级（无 PR）coding 交办被 QA verdict 门禁误拦。
-
-覆盖：
-- ``_normalize_pr`` 把 ""/"0"/0/None 统一归一为无 PR（含 "#0"）；
-- QA 事件查询在 PR 缺失时返回 {}，且可按 issue 维度过滤跨单历史结论；
-- ``evaluate_coding_dispatch`` 对无 PR 三形态放行并置 ``skipped=no_pr``；
-- A2A 端到端：同仓 3 天前其它 issue 的 infra 失败不再拦新的 issue 级交办；
-- 带真实 PR 的 infra_error 仍拒绝，并保留 seq 与命中 verdict 的 issue/时间。
-"""
 from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
     _normalize_pr,
     evaluate_coding_dispatch,

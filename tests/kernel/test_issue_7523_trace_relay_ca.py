@@ -1,13 +1,3 @@
-"""Issue #7523：worker relay TLS CA 显式解析，不继承宿主机注入的本机 venv 路径。
-
-覆盖：
-- 环境 CA 指向不存在路径 → 降级运行机 certifi/系统 CA，并告警含路径与来源变量名；
-- 环境 CA 路径有效 → 采用该路径；
-- certifi 不可用时退回显式系统 CA 路径（不回落 verify=True）；
-- relay POST 显式传 verify（非 True/None），从根本屏蔽 requests 的环境变量合并；
-- 证书正常时一批 span 导出返回 SUCCESS（不回归既有导出语义）；
-- 启动自检只记录 ca_bundle 诊断字段，不改变 ok / enforce 结果、不 fail-fast。
-"""
 
 import logging
 import os
@@ -115,7 +105,6 @@ def test_relay_post_passes_explicit_verify(monkeypatch, tmp_path):
 
 
 def test_relay_post_uses_explicit_system_ca_when_certifi_missing(monkeypatch, caplog, tmp_path):
-    """certifi 不可用且环境路径无效 → 用存在的系统 CA 路径，verify 仍不是 True。"""
     import ssl
     import types
 
@@ -148,7 +137,6 @@ def test_relay_post_uses_explicit_system_ca_when_certifi_missing(monkeypatch, ca
 
 
 def test_export_success_with_normal_cert():
-    """证书正常（注入 post seam 返回 2xx）→ 一批 span 导出 SUCCESS，语义不回归。"""
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SpanExportResult
 
@@ -171,7 +159,6 @@ def test_export_success_with_normal_cert():
 
 
 def test_assembly_selfcheck_ca_bundle_is_diagnostic_only(monkeypatch, tmp_path):
-    """新增 ca_bundle 字段只记录：ok 与 enforce 结果不变、缺失证书不 fail-fast。"""
     import src.kernel.ports._base as base
     from src.kernel import assembly_selfcheck as sc
 
@@ -192,7 +179,6 @@ def test_assembly_selfcheck_ca_bundle_is_diagnostic_only(monkeypatch, tmp_path):
 
 
 def test_assembly_selfcheck_missing_ca_does_not_fail_fast(monkeypatch, tmp_path):
-    """certifi 不可用但系统 CA 存在时退回显式系统 CA 路径，自检不改 ok、不 fail-fast。"""
     import ssl
     import types
 
@@ -219,7 +205,6 @@ def test_assembly_selfcheck_missing_ca_does_not_fail_fast(monkeypatch, tmp_path)
 
 
 def test_system_ca_prefers_existing_cafile(monkeypatch, tmp_path):
-    """系统 CA 兜底优先存在的 cafile，其次存在的 capath，都不存在返回空串。"""
     import ssl
 
     from src.kernel import otel
@@ -248,7 +233,6 @@ def test_system_ca_prefers_existing_cafile(monkeypatch, tmp_path):
 
 
 def test_kernel_top_level_has_no_requests_or_certifi():
-    """kernel import 期只依赖标准库：otel 顶层不得出现 requests/certifi import。"""
     import ast
 
     from src.kernel import otel as otel_module

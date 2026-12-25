@@ -1,14 +1,3 @@
-"""可观测性（Observability）API —— 面向用户的观测接口。
-
-设计：docs/weekly-07/observability-redesign-design.md（§5.3 可见性边界）
-       docs/weekly-07/observability-overview-page-design.md
-
-边界铁律（对所有 /api/obs/* 生效）：
-1. **可见范围后端强制**：先解析调用者可见的仓库/设备范围，再拼查询条件；
-   越权对象一律 404（不是 403 —— 避免探测存在性）。
-2. **不提供平台基础设施接口**：DB 连接池、慢查询、主机拓扑、全租户数据一律不给，
-   归 admin 健康中心（L2）。L1 只看用户自己的资产。
-"""
 from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -17,7 +6,6 @@ from pydantic import BaseModel
 
 from src.api.deps import require_org_admin, require_org_member
 
-# 认证依赖走 owner 域 public（原 import runtime.routes.runtime 内部函数）
 from src.domains.runtime import public as _rt_auth
 _require_credential = _rt_auth.require_credential
 
@@ -43,12 +31,10 @@ def obs_overview(
     range: str = DEFAULT_RANGE,
     user: dict = Depends(require_org_member),
 ):
-    """总览聚合。单请求返回全部卡片数据，避免首屏 N 个并发请求（设计文档 §6）。"""
     _range = range if range in RANGE_SPECS else DEFAULT_RANGE
     try:
         return build_overview(user, repo=repo, range_str=_range)
     except RepoNotVisible:
-        # 越权 → 404：不区分"不存在"与"无权限"
         raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
     except Exception as e:
         log.warning(f"obs/overview failed user={user.get('id')} repo={repo!r} range={_range}: {e}")
@@ -75,24 +61,16 @@ def obs_queue_triage(
     limit: int | None = None,
     user: dict = Depends(require_org_member),
 ):
-    """排队体检：等待任务时间线 + 空闲引擎（runtime 空闲但任务排队）。
-
-    可见性口径与 /overview 同源（``overview._scope_keys``）：越权仓库 404，
-    可见范围为空直接返回空结果，不降级为全量。
-    """
     from src.domains.insight.observability.overview import (
         RepoNotVisible, _scope_keys, is_personal_scope,
     )
     from src.domains.runtime import public as _rt_public
-    # Issue #4471 复审 F5：未显式传阈值时取 sweeper 同源 env（显式 query 仍可覆盖），
-    # 避免面板默认 breached 写死 900/600 与已调低的 sweeper/告警口径分叉。
     if wait_threshold_seconds is None or no_session_timeout_seconds is None:
         _tw, _tn = _rt_public.waiting_claim_thresholds()
         if wait_threshold_seconds is None:
             wait_threshold_seconds = _tw
         if no_session_timeout_seconds is None:
             no_session_timeout_seconds = _tn
-    # Issue #4471 复审 F1：idle 阈值同样取同源 env（显式 query 仍可覆盖）。
     if idle_threshold_seconds is None:
         idle_threshold_seconds = _rt_public.idle_engine_threshold()
     try:
@@ -112,9 +90,6 @@ def obs_queue_triage(
         }
     _org_id = str(user.get("org_id") or "")
     _is_personal = is_personal_scope(_org_id)
-    # 复审 F1/B2: 可见仓库截断上界具名常量(waiting_claim.REPO_KEYS_CAP,
-    # <undecided: 可见仓库数量分布 p95 实测定值>), 截断对调用方显式可见——
-    # 回显 repo_keys_truncated 与 repo_keys_total, 静默漏仓正是 #4471 要治的形态。
     from src.domains.runtime.engine.waiting_claim import (
         REPO_KEYS_CAP, TRIAGE_LIMIT_DEFAULT, TRIAGE_LIMIT_MAX)
     _truncated = len(keys) > REPO_KEYS_CAP
@@ -154,13 +129,9 @@ def obs_alerts(
     repo: str = "",
     user: dict = Depends(require_org_member),
 ):
-    """告警横幅 + 面板数据（一次拿全，面板内切换子视图不再请求）。"""
     from src.domains.insight.observability import alerts as alerts_mod
     try:
         _limit = max(1, min(int(limit or 50), 200))
-        # 口径：`events` 按请求参数分页/筛选；`summary` 是**独立的 firing 计数**（固定 status='firing'，
-        # 不受 `?status=` / `?limit=` 影响），两者共用同一份可见范围（`alerts._event_scope`）。
-        # 否则 `?status=resolved` 会把横幅打成"当前无告警"，`?limit=10` 会把 12 条告警报成 10 条。
         return {
             "summary": alerts_mod.firing_summary(user, repo=repo),
             "events": alerts_mod.list_events(user, status=status, limit=_limit, repo=repo),
@@ -205,7 +176,6 @@ def obs_alert_rule_toggle(
     user: dict = Depends(require_org_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
-    # 只允许操作 level='user' 的规则（平台级规则属 L2）
     ids = {int(r["id"]) for r in alerts_mod.list_rules(level="user")}
     if int(rule_id) not in ids:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "rule not found"})
@@ -308,15 +278,11 @@ def obs_logs_ingest(body: LogIngestBody, credential_id: int = Depends(_require_c
 
     src = f"worker-{credential_id}"
     try:
-        # 凭据显示名归 runtime：原实现「legacy lib 优先 + 本域兜底 SQL」两条路径，
-        # 三库拆分后 insight 进程库没有 runtime_credentials → 兜底 225 行必 1146。
-        # 改走 owner 任意拓扑原语（自有 DSN 打 runtime / 单库回落进程库，同一份语句）。
         from src.domains.runtime import public as runtime_public
         row = runtime_public.dashboard_credential_name_device(credential_id)
         if row:
             src = row[1] or row[0] or src
     except Exception as e:
-        # 取不到显示名只降级成 worker-<id>，不阻断日志摄取；但要可观测。
         log.debug(f"obs/logs/ingest credential name lookup failed cred={credential_id}: {e}")
 
     recs = []
@@ -458,7 +424,6 @@ def obs_runtime_history(
     repo: str = "",
     user: dict = Depends(require_org_member),
 ):
-    """设备资源历史（采样表 obs_runtime_samples）。"""
     from src.domains.insight.observability import rollup
     from src.domains.insight.observability.overview import RepoNotVisible, _scope_keys
 
@@ -469,8 +434,6 @@ def obs_runtime_history(
 
     runtimes = []
     try:
-        # 可见性谓词归 runtime 本域（与原 `_cred_visibility` 三口径同源，同一 helper）：
-        # insight 侧不再拼 WHERE 片段、不再直查外域表。
         from src.domains.mgmt.public import is_org_personal
         from src.domains.runtime import public as runtime_public
 
@@ -480,7 +443,6 @@ def obs_runtime_history(
             try:
                 _personal = bool(is_org_personal(_org_id))
             except Exception as e:
-                # 与 `_cred_visibility` 原兜底一致：判定失败按「非个人组织」→ 走 org 过滤。
                 log.debug(f"obs/runtimes/history org personal lookup failed org={_org_id}: {e}")
                 _personal = False
         rows = runtime_public.runtime_credentials_visible_rows(
@@ -609,12 +571,6 @@ def obs_events(
     before: str = "",
     user: dict = Depends(require_org_member),
 ):
-    """统一事件视图（用户面）：来源/状态/仓库/关键字过滤，含首次发生与已持续时长。
-
-    关键字 `q` 由**服务端检索**（不是前端过滤已加载页）：告警来源下沉到 SQL 的
-    `rule_name/dim_key`，变更到 `title/actor/issue_id`，任务来源在服务端对这一来源的
-    当前卡住/失败列表过滤。空则不过滤。
-    """
     from src.domains.insight.observability import events_view
     from src.domains.insight.observability.overview import RepoNotVisible
 
@@ -649,7 +605,6 @@ def obs_pr_family(
     promotion_age_hours: float = 0,
     user: dict = Depends(require_org_member),
 ):
-    """错误族 PR 滞留巡检（只读）。age 阈值缺省取环境配置（默认 24h）。"""
     from src.domains.insight.observability import pr_family
     from src.domains.insight.observability.overview import RepoNotVisible
 
@@ -681,7 +636,6 @@ def obs_pr_family_recurrence(
     issue: str = "",
     user: dict = Depends(require_org_member),
 ):
-    """建单前复发判定（只读）：存量单在途 PR 未合入 → 不新建。"""
     from src.domains.insight.observability import pr_family
     from src.domains.insight.observability.overview import RepoNotVisible
 
@@ -708,7 +662,6 @@ def obs_events_failed_result_gap(
     limit: int = 20,
     user: dict = Depends(require_org_member),
 ):
-    """跨仓 failed 空 result 占比（#476）。融入可观测性统一事件视图 Tab。"""
     from src.domains.insight.observability import failed_gap
     _limit = max(1, min(int(limit or 20), 100))
     try:
@@ -735,7 +688,6 @@ def obs_metrics_series(
     resolution: str = "minute",
     user: dict = Depends(require_org_member),
 ):
-    """业务指标序列（用户面）：只覆盖调用者可见仓库；越权仓库 → 404。"""
     from datetime import datetime, timedelta, timezone
     from src.domains.insight.observability import metric_rollup
     from src.domains.insight.observability.overview import RepoNotVisible, _scope_keys
@@ -775,11 +727,6 @@ def obs_metrics_series(
     ),
 )
 def obs_slo_list(repo: str = "", user: dict = Depends(require_org_member)):
-    """SLO 列表（用户面）：范围是可见仓库；`repo` 给了就只看这个仓（越权 → 404）。
-
-    与总览页其它 KPI/趋势图同一口径：页面选了仓库，这里也只看那个仓，避免"别的数字跟着仓变、
-    只有 SLO 卡片不变"的错觉。
-    """
     from src.domains.insight.observability import slo as slo_mod
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -798,7 +745,6 @@ def obs_slo_list(repo: str = "", user: dict = Depends(require_org_member)):
     description="Same scope rules as the list; includes the burn series (ideal vs used budget %).",
 )
 def obs_slo_detail(slo_id: int, repo: str = "", user: dict = Depends(require_org_member)):
-    """单条 SLO（含燃尽序列）；不存在/不可见/越权仓库 → 404。"""
     from src.domains.insight.observability import slo as slo_mod
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -813,7 +759,6 @@ def obs_slo_detail(slo_id: int, repo: str = "", user: dict = Depends(require_org
     return data
 
 def _obs_token_engine_ids(user: dict, repo: str = "") -> list:
-    """调用者可见的引擎 id 列表（设备维度可见性），拿不到就返回空（不降级）。"""
     try:
         from src.domains.insight.observability.overview import visible_repo_keys
         from src.domains.insight.observability.alerts import visible_runtime_dim_keys
@@ -825,19 +770,17 @@ def _obs_token_engine_ids(user: dict, repo: str = "") -> list:
         return []
 
 def _obs_token_scope(repo: str, user: dict) -> None:
-    """越权仓库 → 404（口径同事件视图/指标序列）。"""
     if not repo:
         return
     from src.domains.insight.observability.overview import RepoNotVisible, visible_repo_keys
     from src.kernel.repo_key import to_repo_key
-    want = set(repo_key_candidates(to_repo_key(repo)))  # S94/D69：候选集统一（S25 helper）
+    want = set(repo_key_candidates(to_repo_key(repo)))
     if not (want & set(visible_repo_keys(user or {}))):
         raise RepoNotVisible(repo)
 
 @router.get("/tokens/engines", operation_id="obs_tokens_engines",
             summary="Token usage per engine (caller's visible engines/repos)")
 def obs_tokens_engines(range: str = "24h", repo: str = "", user: dict = Depends(require_org_member)):
-    """每个引擎的 token 消耗（用户面：可见引擎 ∪ 可见仓库）。"""
     from src.domains.insight.observability import tokens as tok
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -854,7 +797,6 @@ def obs_tokens_engines(range: str = "24h", repo: str = "", user: dict = Depends(
             summary="Token usage per task/run")
 def obs_tokens_tasks(range: str = "24h", repo: str = "", limit: int = 100, run_kind: str = "",
                      user: dict = Depends(require_org_member)):
-    """每个任务/运行的 token 消耗（按 total 降序）。"""
     from src.domains.insight.observability import tokens as tok
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -871,7 +813,6 @@ def obs_tokens_tasks(range: str = "24h", repo: str = "", limit: int = 100, run_k
             summary="Token usage per stage event of one issue (e.g. vod -> issue)")
 def obs_tokens_issue_stages(issue_id: str, range: str = "30d", repo: str = "",
                             user: dict = Depends(require_org_member)):
-    """单个 issue 的阶段事件 token（一个 issue 走 vod→issue 就是两行）。"""
     from src.domains.insight.observability import tokens as tok
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -898,10 +839,7 @@ def obs_tokens_stages(range: str = "24h", repo: str = "", user: dict = Depends(r
         raise HTTPException(status_code=500, detail={"code": 500, "message": "tokens failed"})
 
 
-# ---------------------------------------------------------------- 插件调用观测（Issue #5516）
 
-#: summary 窗口与序列桶的钳制上限（Spec 契约：range_hours 1–720；桶数上限远超
-#: 粒度自然上限——≤72h 小时桶 72 个、>72h 天桶 30 个，钳制只防异常入参）
 _PLUGIN_RANGE_MAX_HOURS = 720
 _PLUGIN_BUCKETS_MAX = 240
 
@@ -927,7 +865,6 @@ def obs_plugin_calls_summary(
     buckets: int = 24,
     user: dict = Depends(require_org_member),
 ):
-    """插件调用聚合（薄路由层：参数钳制 + 复用 plugin_audit.stats）。"""
     from src.domains.insight.observability import plugin_audit as pa
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -973,7 +910,6 @@ def obs_plugin_calls(
     offset: int = 0,
     user: dict = Depends(require_org_member),
 ):
-    """插件调用明细（plugin_audit.query 直出：组合筛选 + facets + 分页）。"""
     from src.domains.insight.observability import plugin_audit as pa
     from src.domains.insight.observability.overview import RepoNotVisible
     from src.domains.insight.observability.time_window import InvalidTimeRange
@@ -1013,7 +949,6 @@ def obs_plugin_coverage(
     repo: str = "",
     user: dict = Depends(require_org_member),
 ):
-    """插件安装覆盖矩阵（plugin_audit.coverage 直出：安装事实 × 引擎自报）。"""
     from src.domains.insight.observability import plugin_audit as pa
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -1025,19 +960,13 @@ def obs_plugin_coverage(
         raise HTTPException(status_code=500, detail={"code": 500, "message": "plugin coverage failed"})
 
 
-from src.kernel.repo_key import repo_key_candidates  # S94/D69：候选集统一
+from src.kernel.repo_key import repo_key_candidates
 
 
 @router.get("/sandbox-setup", operation_id="obs_sandbox_setup",
             summary="Cloud sandbox setup failures/retries by reason and provider (visible scope)")
 def obs_sandbox_setup(window_sec: int = 300, repo: str = "",
                       user: dict = Depends(require_org_member)):
-    """云沙箱建箱失败/重试指标（Issue #4449）：按 reason × provider 维度。
-
-    数据源是 `agent_tasks.errors` 的累计条目 `SANDBOX_SETUP_STATS`（每次建箱尝试计数，
-    容量类抖动被退避吸收的轮次也在内），因此能看到「抖动被吸收」与「持续容量不足」的区别。
-    可见范围后端强制：只返回调用者可见仓库的行。
-    """
     from datetime import datetime, timedelta, timezone
     from src.domains.insight.observability.overview import visible_repo_keys
     from src.domains.runtime import public as _rt_obs
@@ -1066,15 +995,6 @@ def obs_sandbox_setup(window_sec: int = 300, repo: str = "",
             summary="Sandbox platform throttling/resource exhaustion requeues (visible repos only)")
 def obs_sandbox_resource(window_sec: int = 300, repo: str = "",
                          user: dict = Depends(require_org_member)):
-    """沙箱平台限流/资源不足指标（Issue #4888）。
-
-    - `rows`：`agent_tasks.errors` 累计条目 `SANDBOX_RESOURCE_STATS` 按
-      仓库 × reason × provider 聚合（回队次数 / throttled / 资源码），只返回调用者可见仓库。
-    - Issue #4888 审查 F1（A9，2026-12-02）：原 `providers` 段（各 provider
-      active/max 容量水位）对任意登录用户可见且无任何前端消费者，属越权暴露
-      面——已按运维视角收窄移除；排障请走 admin 管理接口（provider-configs）。
-      仓库维度 rows 的 provider 列保留（调用者本就只看得到自己仓库的回队）。
-    """
     from datetime import datetime, timedelta, timezone
     from src.domains.insight.observability.overview import visible_repo_keys
     from src.domains.runtime import public as _rt_obs

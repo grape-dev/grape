@@ -1,8 +1,3 @@
-"""Issue #3750：`deploy/alerts.yml` 的 GrapeWebhookTokenMismatch 与代码侧种子规则一致性。
-
-两条告警通道口径必须对齐（阈值/窗口/等级同语义），否则「应用内告警静默、Prometheus 也不响」
-或反之。反向也钉死：种子规则的 `seed_source` 必须在 alerts.yml 里真实存在（可追溯）。
-"""
 import os
 import sys
 
@@ -39,11 +34,6 @@ class TestPrometheusRule:
         assert "> 10" in expr, "阈值与种子规则一致（10 次/分钟）"
 
     def test_annotation_and_comment_use_emitted_log_fields(self):
-        """告警指引的 grep 字段必须与 route 实际日志同口径（`token_fp=`/`expected_fp=`）。
-
-        告警 annotation 是运维的第一手指引：字段名漂移（旧 `expected=`/`actual=`）会让
-        触发后按指引 grep 扑空，直接削弱 Issue #3750 交付的「可定位」能力。
-        """
         raw = open(ALERTS, encoding="utf-8").read()
         start = raw.index("Issue #3750：同仓库")
         end = raw.index("GrapeWebhookTokenMismatch", start)

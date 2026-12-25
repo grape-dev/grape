@@ -1,15 +1,3 @@
-"""Issue #6865 R2/R5：wheels 准备的非破坏性原子写入回归。
-
-整改前 ``_ensure_wheels_impl`` 会先删掉 ``WHEELS_DIR`` 下全部 ``.whl``（含
-``grape-*.whl``）再重下；并发构建在「准备 grape wheel」与「快照」之间可能被另一
-进程删掉 grape-cli 轮子，于是快照/包缺失该 wheel（离线安装静默回退或失败）。
-整改后准备走私有 staging → 逐文件 ``os.replace``，只回收同标签组内被更高版本取代
-的旧 wheel，且不再新增锁对象（R5）。这里固化三条行为：
-- 同 Python/ABI/平台标签组内只保留最高版本，旧版本被回收（包体积不再只增不减）；
-- 不同 Python/ABI/平台标签的 wheel 永不互删（并发构建的目标版本各不同，删对方的
-  兼容 wheel 会让其快照静默缺 wheel）；
-- 快照硬链接固定替换前 inode，读到的是完整旧内容而非半替换内容。
-"""
 import errno
 import os
 
@@ -25,7 +13,6 @@ def _fake_pip_writer(name: str):
 
 
 def test_ensure_wheels_impl_keeps_existing_wheels(monkeypatch, tmp_path):
-    """重建（无 marker）不得删除共享目录既有 .whl：grape-cli 与依赖都在。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     (wheels / "grape_cli-1.0-py3-none-any.whl").write_bytes(b"grape")
@@ -46,7 +33,6 @@ def test_ensure_wheels_impl_keeps_existing_wheels(monkeypatch, tmp_path):
 
 
 def test_snapshot_pins_inode_across_atomic_replace(monkeypatch, tmp_path):
-    """快照硬链接固定替换前 inode：并发 os.replace 后快照仍读到完整旧内容。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     target = wheels / "pkg-1.0-py3-none-any.whl"
@@ -56,7 +42,7 @@ def test_snapshot_pins_inode_across_atomic_replace(monkeypatch, tmp_path):
     try:
         fresh = tmp_path / "fresh"
         fresh.write_bytes(b"new-complete")
-        os.replace(str(fresh), str(target))  # 模拟另一构建原子替换同名 wheel
+        os.replace(str(fresh), str(target))
         snap_file = os.path.join(snap, "pkg-1.0-py3-none-any.whl")
         with open(snap_file, "rb") as f:
             assert f.read() == b"old-complete", \
@@ -67,7 +53,6 @@ def test_snapshot_pins_inode_across_atomic_replace(monkeypatch, tmp_path):
 
 
 def test_snapshot_reports_wheel_that_cannot_be_linked_or_copied(monkeypatch, tmp_path):
-    """硬链接与复制都失败的 wheel 必须进缺失清单：缺依赖的包不得静默写进缓存。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     (wheels / "good-1.0-py3-none-any.whl").write_bytes(b"ok")
@@ -91,7 +76,6 @@ def test_snapshot_reports_wheel_that_cannot_be_linked_or_copied(monkeypatch, tmp
         shutil.rmtree(snap, ignore_errors=True)
 
 def test_snapshot_raises_when_wheels_dir_unreadable(monkeypatch, tmp_path):
-    """目录读取失败必须中止快照，而不是当作空目录产出零 wheel 的完整包。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     (wheels / "dep-1.0-py3-none-any.whl").write_bytes(b"missing")
@@ -109,7 +93,6 @@ def test_snapshot_raises_when_wheels_dir_unreadable(monkeypatch, tmp_path):
 
 
 def test_missing_dep_wheels_rejects_cross_version_wheel(tmp_path):
-    """目标 3.12 只剩 cp311 同名 wheel：基名/平台都像覆盖，仍必须报缺失。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     (wheels / "pyyaml-6.0.2-cp311-cp311-manylinux2014_x86_64.whl").write_bytes(b"old")
@@ -120,7 +103,6 @@ def test_missing_dep_wheels_rejects_cross_version_wheel(tmp_path):
 
 
 def test_missing_dep_wheels_rejects_old_version_wheel(tmp_path):
-    """依赖版本上调后只剩旧版本同名 wheel：基名/平台/python 都像覆盖，仍须报缺失。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     (wheels / "pyyaml-5.4.1-cp312-cp312-manylinux2014_x86_64.whl").write_bytes(b"old")
@@ -132,13 +114,11 @@ def test_missing_dep_wheels_rejects_old_version_wheel(tmp_path):
 
 
 def test_wheel_version_respects_upper_bound():
-    """``ruff`` 的 ``<0.18`` 上限同样参与判定（只比下限会把超上限误判为覆盖）。"""
     assert wp._wheel_satisfies_dep("ruff-0.6.9-py3-none-any.whl", "ruff>=0.6,<0.18")
     assert not wp._wheel_satisfies_dep("ruff-0.18.0-py3-none-any.whl", "ruff>=0.6,<0.18")
 
 
 def test_snapshot_skips_wheel_reclaimed_by_concurrent_promote(monkeypatch, tmp_path):
-    """列到后被并发 promote 回收的跨版本 wheel：跳过不计缺失，不阻断本次构建。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     (wheels / "keep-1.0-cp312-cp312-manylinux2014_x86_64.whl").write_bytes(b"keep")
@@ -165,7 +145,6 @@ def test_snapshot_skips_wheel_reclaimed_by_concurrent_promote(monkeypatch, tmp_p
 
 
 def test_snapshot_reports_needed_wheel_that_disappeared(monkeypatch, tmp_path):
-    """本构建目标版本需要的 wheel 在快照期间消失：仍记缺失并 fail-closed。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     (wheels / "need-1.0-cp312-cp312-win_amd64.whl").write_bytes(b"need")
@@ -185,7 +164,6 @@ def test_snapshot_reports_needed_wheel_that_disappeared(monkeypatch, tmp_path):
 
 
 def test_wheel_supports_python_abi3_and_pure(tmp_path):
-    """abi3 稳定 ABI 向后兼容，纯 py3 wheel 全版本可用，cp311-cp311 不适用于 3.12。"""
     assert wp._wheel_supports_python("pkg-1.0-cp37-abi3-manylinux2014_x86_64.whl", "3.12")
     assert wp._wheel_supports_python("pkg-1.0-py3-none-any.whl", "3.12")
     assert not wp._wheel_supports_python(
@@ -193,7 +171,6 @@ def test_wheel_supports_python_abi3_and_pure(tmp_path):
 
 
 def test_promote_wheels_recycles_older_same_series_only(tmp_path):
-    """promote 只回收同标签组内被更高版本取代的旧 wheel，不跨 Python 版本删除。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     (wheels / "pyyaml-5.4.1-cp312-cp312-win_amd64.whl").write_bytes(b"old")
@@ -211,7 +188,6 @@ def test_promote_wheels_recycles_older_same_series_only(tmp_path):
 
 
 def test_cache_hit_redownloads_when_only_cross_version_wheel(monkeypatch, tmp_path):
-    """marker 命中但目标版本只覆盖旧 wheel：不得固化缺口，应重下；跨版本旧 wheel 保留。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     (wheels / ".req-hash").write_text(wp._wheels_cache_key("3.12"), encoding="utf-8")
@@ -253,11 +229,6 @@ def _raise_enoent(monkeypatch):
 
 
 def test_snapshot_backfills_grape_cli_reclaimed_by_concurrent_promote(monkeypatch, tmp_path):
-    """列到后旧 grape-cli 被同标签更高版本取代：快照必须补链新版本，不计缺失。
-
-    缺 grape-cli wheel 的快照会被当作完整包写进缓存，离线端 ``pip --no-index``
-    才暴露；``_missing_dep_wheels`` 不覆盖 grape-cli，只有补链才能闭合该窗口（F1）。
-    """
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     old = "grape_cli-0.3.3-py3-none-any.whl"
@@ -267,7 +238,7 @@ def test_snapshot_backfills_grape_cli_reclaimed_by_concurrent_promote(monkeypatc
 
     def _gone(src, dst):
         if os.path.basename(src) == old:
-            (wheels / new).write_bytes(b"new")  # 并发 promote 先落新版本再删旧版本
+            (wheels / new).write_bytes(b"new")
             raise OSError(errno.ENOENT, "reclaimed")
         return real_link(src, dst)
 
@@ -284,7 +255,6 @@ def test_snapshot_backfills_grape_cli_reclaimed_by_concurrent_promote(monkeypatc
 
 
 def test_snapshot_backfills_dependency_reclaimed_by_concurrent_promote(monkeypatch, tmp_path):
-    """依赖 wheel 被同标签更高版本取代：同样补链新版本，避免静默缺依赖。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     old = "pyyaml-5.4.1-cp312-cp312-win_amd64.whl"
@@ -311,7 +281,6 @@ def test_snapshot_backfills_dependency_reclaimed_by_concurrent_promote(monkeypat
 
 
 def test_snapshot_fails_closed_when_reclaimed_wheel_has_no_replacement(monkeypatch, tmp_path):
-    """被回收的 wheel 找不到同组替代版本：记缺失并 fail-closed（grape-cli 也照此）。"""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     name = "grape_cli-0.3.3-py3-none-any.whl"
@@ -335,7 +304,6 @@ def test_snapshot_fails_closed_when_reclaimed_wheel_has_no_replacement(monkeypat
 
 
 def _build_isolated(monkeypatch, tmp_path, shared_wheels, drop_from_snapshot=()):
-    """在隔离缓存上跑 build_package，用最小 MANIFEST 避免整仓打包耗时。"""
     cache = tmp_path / "cache"
     cache.mkdir()
     wheels = tmp_path / "wheels"
@@ -371,14 +339,12 @@ def _build_isolated(monkeypatch, tmp_path, shared_wheels, drop_from_snapshot=())
 
 
 def test_build_package_ships_when_cache_lacks_deps(monkeypatch, tmp_path):
-    """共享缓存本来就没有依赖 wheel（PIP_INDEX 不可达）：降级出包，安装端在线兜底。"""
     pkg = _build_isolated(monkeypatch, tmp_path, ["foo-1.0-py3-none-any.whl"])
     assert os.path.isfile(pkg), "缓存缺依赖不应把构建整体判失败"
 
 
 def test_build_package_fails_closed_when_snapshot_loses_available_wheel(
         monkeypatch, tmp_path):
-    """共享目录仍有 bar、快照期间被并发回收：必须 fail-closed，不打包缺依赖的包。"""
     import pytest
 
     with pytest.raises(RuntimeError):

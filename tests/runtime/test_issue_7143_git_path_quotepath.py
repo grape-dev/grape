@@ -1,4 +1,3 @@
-"""Issue #7143：非 ASCII 路径在 git ls-tree 比对中不得被 core.quotePath 转义。"""
 import os
 import subprocess
 

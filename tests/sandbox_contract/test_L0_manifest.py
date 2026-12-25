@@ -1,12 +1,3 @@
-"""L0：MANIFEST 必填字段/值域校验 + capability ↔ 契约用例双向对照。
-
-纯文件/纯内存，CI 恒跑、零环境依赖、恒不许 skip。
-- 新 adapter 漏 MANIFEST 字段/值域非法 → 红；
-- capability 声明了却没有契约用例 → 红；
-- 契约用例存在但没有任何 adapter 声明 → 孤儿红。
-
-断言锚定不变式（字段形状/能力语义），不锚定将被删除的具体字符串。
-"""
 from __future__ import annotations
 
 import re
@@ -37,7 +28,6 @@ _MIN_WORKER_VERSION_RE = re.compile(r"^(?:[a-z][a-z0-9]*-)?[0-9a-f]{7,40}$")
 
 
 def validate_manifest(manifest, adapter) -> list[str]:
-    """纯函数：返回 MANIFEST 校验错误列表（空列表 = 合法）。"""
     errors: list[str] = []
     if not isinstance(manifest, dict):
         return ["MANIFEST 必须是 dict（代码即 manifest，不做外部文件）"]
@@ -130,12 +120,10 @@ CAPABILITY_CONTRACT_CASES: dict[str, object] = {
 
 
 def test_contract_case_registry_covers_allowed_capabilities():
-    """契约用例注册表必须与能力枚举同域（新增能力须同时补用例）。"""
     assert set(CAPABILITY_CONTRACT_CASES) == set(ALLOWED_CAPABILITIES)
 
 
 def test_every_cloud_adapter_declares_valid_manifest(cloud_adapters):
-    """每个云平台 adapter 的 MANIFEST 必填字段/值域合法；漏字段即红。"""
     assert cloud_adapters, "未发现任何云平台 adapter——发现链异常"
     errors: list[str] = []
     for adapter, _provider, _module in cloud_adapters:
@@ -146,14 +134,12 @@ def test_every_cloud_adapter_declares_valid_manifest(cloud_adapters):
 
 
 def test_platform_names_unique(cloud_adapters):
-    """platform 唯一——两个 adapter 抢同一平台名即红。"""
     names = [getattr(a, "platform", None) for a, _p, _m in cloud_adapters]
     dupes = sorted({n for n in names if names.count(n) > 1})
     assert dupes == [], f"platform 重复: {dupes}"
 
 
 def test_declared_capabilities_have_contract_cases(cloud_adapters):
-    """声明了能力却无契约用例 = 红（防「说了没落」）。"""
     missing = []
     for adapter, _p, _m in cloud_adapters:
         for cap in getattr(adapter, "MANIFEST", {}).get("capabilities", []):
@@ -163,7 +149,6 @@ def test_declared_capabilities_have_contract_cases(cloud_adapters):
 
 
 def test_contract_case_orphans_are_red(cloud_adapters):
-    """用例存在但无任何 adapter 声明 = 孤儿红（删除能力须同步删用例）。"""
     declared = set()
     for adapter, _p, _m in cloud_adapters:
         declared.update(getattr(adapter, "MANIFEST", {}).get("capabilities", []))
@@ -172,7 +157,6 @@ def test_contract_case_orphans_are_red(cloud_adapters):
 
 
 def test_declared_capability_contract_cases_pass(cloud_adapters):
-    """按 capabilities 逐项跑契约用例：声明了就必须真过对应实现面。"""
     failures = []
     for adapter, provider_cls, module in cloud_adapters:
         for cap in getattr(adapter, "MANIFEST", {}).get("capabilities", []):
@@ -185,7 +169,6 @@ def test_declared_capability_contract_cases_pass(cloud_adapters):
 
 
 def test_manifest_validator_rejects_artificial_drift():
-    """人为造漂移必红：缺字段/非法值域/类属性不一致都必须被校验函数捕获。"""
 
     class _FakeAdapter:
         platform = "fake"

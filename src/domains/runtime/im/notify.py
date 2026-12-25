@@ -12,12 +12,10 @@ from src.kernel.owner_db import db_pair
 
 db, db_lock = db_pair("runtime")
 
-# Issue #3510：user id 归一内核唯一入口（UUID 账号原样保留）
 from src.kernel.user_ids import norm_uid
 
 log = logging.getLogger(__name__)
 
-# outbox payload 的统一键集（入队与消费重建卡片共用一份口径——QA #1314 S5 data clump）
 RETRY = 2
 _RETRY_BACKOFF = 0.4
 _DEDUPE_TTL = 90.0
@@ -94,15 +92,12 @@ _KIND_META = {
     "error": ("⚠️ 任务失败", None),
     "handoff_alert": ("⚠️ 任务异常，需要人为确认", None),
     "pipeline_failed": ("⚠️ 流水线节点失败", None),
-    # Issue #5453：流水线停滞（completed 未交接 / 有提问未进待澄清 / 运行中静默）。
     "stalled": ("⏳ 流水线停滞", None),
     "runtime_stalled": ("⏳ 流水线停滞", None),
     "runtime_blocked": ("⛔ 流水线阻塞", None),
-    # Issue #6662：渠道持续不可用时通知归属人重新绑定，避免告警只落日志。
     "channel_unavailable": ("📵 渠道不可用，需重新绑定", None),
 }
 
-# Issue #5453：渠道 MRU 优选与「降级注明」只服务停滞类通知，避免扩散到全 kind。
 _STALL_KINDS = frozenset({"stalled", "runtime_stalled", "runtime_blocked"})
 
 
@@ -147,8 +142,6 @@ def task_conv_url(repo_key: str, issue_number) -> str:
 
 
 def issue_url(repo_key: str, issue_number: int) -> str:
-        # P1-12：host/路径段按平台卡方言派生（kernel.repo_key.issue_web_url 单源），
-        # 不再二分 github/gitlab/其余 gitcode —— gitee 仓此前会指向 gitcode.com。
     try:
         from src.kernel.repo_key import issue_web_url
         n = native_issue_number(issue_number or 0)
@@ -159,10 +152,8 @@ def issue_url(repo_key: str, issue_number: int) -> str:
         return ""
 
 
-# 卡片里最多列几条 PR：采集上限与展示上限共用这一个值（多存一条也无处显示）
 PR_TITLE_FIELDS_MAX = 2
 
-# 卡片字段截断长度：飞书 fields 区一行约 30 个汉字，60 字符可容两行且不至于把卡片撑高
 _CARD_FIELD_CLIP = 60
 
 
@@ -184,12 +175,11 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
 
     title = _KIND_META.get(kind, ("📢 通知", None))[0]
     if kind == "handoff_alert":
-        # 交接异常：标题直接写「哪条需求、什么状态」，别用模板口号占掉第一眼
         _full = ""
         try:
             from src.kernel.repo_key import from_repo_key
             _full = from_repo_key(repo_key) or repo_key
-        except Exception:  # noqa: BLE001 - 只影响标题展示
+        except Exception:
             _full = repo_key
         from src.domains.runtime.handoff_guard import ESCALATE_AT as _esc
         _times = int(attempt or 0) or _esc
@@ -216,8 +206,6 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
     for _pt in list(pr_titles or [])[:PR_TITLE_FIELDS_MAX]:
         if _clip(_pt):
             pairs.append(("🔀 PR", _clip(_pt)))
-    # handoff_alert 的业务字段（仓库/Issue/节点/下一棒/连续次数/建议下一步）由告警侧
-    # 组装后透传：卡片层不硬编码交接语义，outbox 重投与同步入队共用同一份字段。
     for _f in (card_fields or []):
         try:
             _k, _v = _f
@@ -239,14 +227,6 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
 
     open_action = None
     if kind in ("awaiting", "pending_review", "task") and conv_id:
-        # 按钮/编号按 kind 分流（Issue #6139 用户裁定，2026-12-07 二次修正）：
-        # · awaiting / pending_review —— 「进入会话」PRIMARY 主按钮：点击直达 Chat 视图
-        #   并选中该需求会话（澄清/审核的交流现场，不是任务详情页）；
-        # · task —— 知会场景保留同款会话入口（DEFAULT 次级）；
-        # · error / handoff_alert —— 不出会话按钮（见下方 #tasks 深链）。
-        # URL 形态 #chat/<conv_id>：conv_id 为 UUID，无 / 与 :，hash 路由
-        # encodeURIComponent/decodeURIComponent 往返安全；ChatView.openConvId
-        # 原生支持 conv_id 直连。不用 issue:N:repo 形态（含 / 会被 hash 拆断）。
         _chat_url = ""
         try:
             _chat_url = task_chat_url(repo_key, conv_id)
@@ -263,7 +243,6 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
         )
         blocks.append(row_block(open_action))
         if numbered:
-            # 仅文本降级版带编号选项：无按钮渠道会渲染成「1. 进入会话 · 回复数字选择」
             blocks.append(select_block("回复数字处理", [open_action]))
 
     url = issue_url(repo_key, issue_number)
@@ -271,9 +250,6 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
     if url and not _detail_first:
         blocks.append(row_block(Action(id="open-issue", label="🔗 查看 Issue", url=url)))
     if _detail_first:
-        # 事件详情页深链（error/handoff_alert 主按钮，用户裁定 2026-12-08）：
-        # 失败原因与重派入口都在事件详情页（失败详情卡片 + 重新派发确认框），
-        # 比需求详情页更贴近排障动作。seq 从 payload 不可得时回退需求详情页。
         _tasks_url = ""
         try:
             _tasks_url = task_conv_url(repo_key, issue_number)
@@ -286,7 +262,6 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
             blocks.append(row_block(Action(id="open-tasks", label="📋 查看需求详情",
                                            style=ButtonStyle.PRIMARY, url=_tasks_url)))
     if event_url and not _detail_first:
-        # 非 error/handoff kind 的事件链接（如有）保持次级
         blocks.append(row_block(Action(id="open-event", label="🔎 查看事件详情",
                                        style=ButtonStyle.DEFAULT,
                                        url=event_url)))
@@ -346,17 +321,6 @@ def build_cards_from_payload(payload: dict) -> tuple:
     return card, text_card
 
 
-# ---------------------------------------------------------------- 目标解析
-#
-# 两张表（渠道安装 / 会话绑定）归 mgmt：SQL 只在 mgmt public 留一份，读口走任意拓扑原语
-# （自有 DSN → mgmt 连接；单库 / 测试拓扑 → 调用方游标）。此前直接在这条 IM 句柄上发 SQL
-# ——它是**钉在 runtime 库**的连接，三库拓扑下 1146 被本模块的 except 吞成「该用户没有
-# 可通知渠道」，扇出静默停摆（不是能看见的报错）。
-#
-# 为什么仍要拿一条 IM 连接：单库 / 测试拓扑下「进程库」就是 mgmt 库，而 DEVOPS_DB_PATH
-# 是**调用期**才定的（测试按用例换库、进程启动后才改 env）；`*_any` 回落的是 import 期
-# 绑定的进程主库，只能用调用方游标把「当前这条库」交给 owner 域。自有 DSN 拓扑下
-# `_owner_cursor` 会忽略这个游标、改走 mgmt 连接 —— 三库修复正是那一跳。
 
 
 @contextmanager
@@ -410,8 +374,6 @@ def p2p_chat_id(installation_id: str) -> str:
     return plain
 
 
-# 运行中 ASGI app 引用（lifespan 里登记，进程关闭时置空；resolve_engine 兜底用）。
-# 异步函数（无 app 时返回 None），由入口模块 set_running_app 注册。
 _running_asgi_app = None
 
 
@@ -598,8 +560,6 @@ async def _backfill_existing_row(track: str, ctype: str,
         return False
     status = str(row.get("status") or "")
     if status == "sent":
-        # 终态行的回填只用于「同一事件已在途/已发」的并发去重：不冒充本轮 sent
-        # （架构守护 Critical-2：此前报 sent 会让监控显示正常、实际没发）
         skipped[ctype] = "deduped_existing"
         _bump("deduped")
     elif status in ("pending", "sending"):
@@ -640,8 +600,6 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
     inserted = False
     if OB is not None and track:
         if not cid:
-            # no_binding 一步落终态（QA #1314 m2：消除「pending → failed」两步写崩溃窗口；
-            # 已存在（replace=False）时 mark_failed_no_attempt 兜底覆盖 pending/sending 行）
             _bump("skipped_no_binding")
             skipped[ctype] = "no_binding"
             try:
@@ -664,12 +622,8 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
             log.warning("[im-notify] outbox enqueue failed inst=%s: %s", inst, e)
 
         if not inserted:
-            # Critical-2：单号已存在且旧行**已落终态** → 这是新一轮触达（事件实例不同），
-            # 必须发出去；用 90s 事件桶派生新单号（同事件并发仍同桶 → 仍只 1 行）。
             old = await asyncio.to_thread(OB.get_row, track)
             if old and str(old.get("status") or "") in ("sent", "failed", "expired"):
-                # Issue #5453：带显式 episode（event_key）时沿用同一键——同一停滞期
-                # 的重复派发应命中同一终态行并回填，不因 90s 桶被误判成新一轮而重发。
                 track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst,
                                         event_key=event_key or _event_bucket())
                 try:
@@ -694,19 +648,14 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
         _bump("queued")
         failed.append(ctype)
         skipped[ctype] = "engine_down"
-        # 行保持 pending（不置失败）：等租约持有者消费 —— 引擎不在本进程不是行的错
         return
 
-    # Issue #3799：暂停渠道不投递（先于认领判，行保持 pending，内容不丢）
     health = getattr(eng, "health_tracker", None) if eng is not None else None
     if health is not None:
         try:
             if await asyncio.to_thread(health.is_paused, inst):
                 _bump("channel_paused")
                 skipped[ctype] = "channel_paused"
-                # 在 **target** 上打标记（PR #1983 R2 复审 Optional）：`skipped` 是
-                # ctype 级汇总，同类型多安装时健康那条会被误判成暂停（并在收尾记一次
-                # 降级、覆盖 skipped 文案）。
                 target["_paused_reason"] = "channel_paused"
                 log.info("[im-notify] channel paused, delivery deferred inst=%s type=%s",
                          inst, ctype)
@@ -714,7 +663,6 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
         except Exception as e:
             log.debug("[im-notify] health check skipped inst=%s: %s", inst, e)
 
-    # 内联投递前原子认领（QA #1314 M1）：pending → sending，与 1s 消费者互斥
     if OB is not None and track:
         try:
             claimed = await asyncio.to_thread(OB.claim_for_sending, track)
@@ -728,12 +676,9 @@ async def _handle_target(target: dict, *, uid: int | str, kind: str, text: str,
     card, text_card = build_cards_from_payload(payload)
     ok, degraded, reason = await _deliver(eng, target, cid, card, text_card)
     if not ok and reason == "offline":
-        # 渠道没连上：算"跳过"而不是"失败"（失败留给真连上但发不出去的）。
-        # 行保持 pending：本进程 Supervisor 没连上 ≠ 别的主控没连上（租约路由语义）。
         _bump("skipped_offline")
         _bump("queued")
         skipped[ctype] = "offline"
-        # 认领了的 sending 行回 pending（留给租约持有实例接力）
         if OB is not None and track:
             try:
                 await asyncio.to_thread(OB.release_sending, track)
@@ -768,8 +713,6 @@ def _store_paused_types(targets: list[dict]) -> tuple[list[str], set[str]]:
     try:
         from src.domains.runtime.im.channel_health import (
             ChannelHealthTracker, default_store)
-        # 与异步路径 health.is_paused 同口径：暂停态过期（stale）不等于可用，
-        # 只有成功恢复才清除 paused，避免同步入队把 stale 渠道当可用。
         tracker = ChannelHealthTracker(store=default_store())
         for target in targets:
             inst = str(target.get("installation_id") or "")
@@ -791,7 +734,7 @@ def _record_sync_degradations(targets: list[dict], paused_insts: set[str]) -> No
         from src.domains.runtime.im.channel_health import (
             ChannelHealthTracker, default_store)
         tracker = ChannelHealthTracker(store=default_store())
-    except Exception as e:  # noqa: BLE001 - 健康态不可用不阻断通知
+    except Exception as e:
         log.debug("[im-notify] sync degradation tracker skipped: %s", e)
         return
     live = {str(t.get("installation_id") or ""): str(t.get("channel_type") or "")
@@ -805,7 +748,7 @@ def _record_sync_degradations(targets: list[dict], paused_insts: set[str]) -> No
         alt = next((c for i2, c in live.items() if i2 != inst and c), "")
         try:
             tracker.record_degraded_delivery(inst, ctype, to=alt, ok=bool(alt))
-        except Exception as e:  # noqa: BLE001 - 记录失败不得影响通知
+        except Exception as e:
             log.warning("[im-notify] sync record degradation failed inst=%s: %s", inst, e)
 
 
@@ -863,14 +806,12 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
 
     pick = list(targets) if targets is not None else await asyncio.to_thread(active_targets, uid)
 
-    # Issue #5453：停滞通知渠道 MRU 优先（只读 outbox 最近 sent；失败返回空 → 保持原顺序）。
     if kind in _STALL_KINDS:
         pick = _order_targets_by_mru(uid, pick)
 
     try:
         from src.domains.runtime.im import outbox as OB
     except Exception:
-    # Issue #5453：paused 渠道降级事实写进送达卡片的 note（发送前预判，避免"静默改投"）。
         OB = None
 
     health = getattr(eng, "health_tracker", None) if eng is not None else None
@@ -890,7 +831,6 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
                     _paused_types.append(_ct)
         if _paused_types:
             _from = "、".join(_paused_types)
-            # 「可用渠道」按 installation 判定：同类型另一条健康安装也算可用（PR #1983 口径）。
             _live = [t for t in pick
                      if str(t.get("installation_id") or "") not in _paused_insts]
             if _live:
@@ -904,8 +844,6 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
                         f"⚠️ 所有已连接渠道均暂停（{_from}），本条已排队，恢复后补投。")
 
     _bump("attempted")
-    # 多渠并发（2026-11-18）：顺序 await 会让微信先到、飞书晚 1~2s（用户体感"不是同时"）。
-    # 每个 target 内部自成闭环（独立 outbox 行/独立成败），并发互不影响。
     await asyncio.gather(*[
         _handle_target(target, uid=uid, kind=kind, text=text,
                        repo_key=repo_key, issue_number=issue_number,
@@ -919,9 +857,6 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
         for target in pick
     ])
 
-    # 已成功的 target（installation → channel_type）。降级判定按 **installation** 区分
-    # 「其它渠道」（PR #1983 审查 Optional）：同一收件人另一条**同类型**健康微信实例
-    # 送达也是成功降级，不能按 channel_type 去重记成 no_fallback。
     ok_by_inst = {str(t.get("installation_id") or ""): str(t.get("channel_type") or "")
                   for t in pick if t.get("_sent")}
     sent = [c for t in pick for c in t.pop("_sent", [])]
@@ -930,7 +865,6 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
     for t in pick:
         skipped.update(t.pop("_skipped", {}))
 
-    # Issue #6662：成功投递刷新 last_ok_at（可用性真源；节流由 tracker 内部负责）。
     if health is not None:
         for _inst, _ctype in ok_by_inst.items():
             if not _inst:
@@ -940,13 +874,9 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
             except Exception as e:
                 log.debug("[im-notify] record ok skipped inst=%s: %s", _inst, e)
 
-    # Issue #3799：暂停渠道的降级记录——本次扇出里已成功的其它安装即「改用 X 且成功」；
-    # 一个都没有 → no_fallback（内容留在 outbox pending，恢复后补投）。
     health = getattr(eng, "health_tracker", None) if eng is not None else None
     if health is not None:
         for target in pick:
-            # 按 target 标记判定（PR #1983 R2 复审 Optional）：同类型两条安装时
-            # ctype 级 `skipped` 分不清哪条被暂停，健康那条会被误记一次降级。
             paused = str(target.pop("_paused_reason", "") or "")
             ctype = str(target.get("channel_type") or "")
             inst = str(target.get("installation_id") or "")
@@ -956,7 +886,6 @@ async def notify_user(user_id: int | str, kind: str, text: str, *,
             if alt:
                 skipped[ctype] = f"channel_paused_degraded_to:{alt}"
             try:
-                # 事件循环内不做同步 sqlite 写（insert+commit）：与 outbox 侧口径一致
                 await asyncio.to_thread(health.record_degraded_delivery,
                                         inst, ctype, to=alt, ok=bool(alt))
             except Exception as e:
@@ -983,14 +912,13 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
         return False
     try:
         targets = active_targets(uid)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning("[im-notify] enqueue_user_notify targets failed user=%s: %s", uid, e)
         return False
     if not targets:
         return False
 
     queued = False
-    # Issue #5453：MRU/降级注明只用于停滞类；其余 kind 保持既有顺序与文案。
     _paused_types: list[str] = []
     _paused_insts: set[str] = set()
     if kind in _STALL_KINDS:
@@ -1019,8 +947,6 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
                                     attempt=attempt, stage=stage,
                                     stalled_minutes=stalled_minutes, reason=reason,
                                     question_text=question_text, retry_url=retry_url)
-            # 同一 issue 的同类告警会重复（同一单号 → 旧行已 sent，新告警被幂等吞掉）：
-            # 交接异常按 90s 事件桶派生单号；Issue #5453 停滞按显式 episode 键派生。
             _ev_key = event_key or (_event_bucket() if kind == "handoff_alert" else "")
             track = OB.out_track_id(uid, kind, repo_key, issue_number, ctype, inst,
                                     event_key=_ev_key)
@@ -1036,9 +962,8 @@ def enqueue_user_notify(user_id, kind: str, text: str, *, dedupe: bool = True,
                           expires_at=OB.new_expiry(), replace=not dedupe):
                 queued = True
             else:
-                # 已有同 track 行（去重）：命中即视为已入队，不再重复投递
                 queued = True
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.warning("[im-notify] enqueue failed inst=%s: %s", inst, e)
     return queued
 
@@ -1050,8 +975,6 @@ def schedule_notify(user_id: int | str, kind: str, text: str, **kw) -> bool:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        # 同步线程（如 FastAPI 的 def 端点跑在线程池里）：把上下文一并带进入队，
-        # 否则卡片会丢仓库/Issue/事件链接（Issue: 交接异常告警按钮）。
         try:
             _inum = int(kw.get("issue_number") or 0)
         except (TypeError, ValueError):
@@ -1090,11 +1013,6 @@ _CHANNEL_LABELS = {"wechat": "微信", "wecom": "企业微信", "feishu": "飞�
 
 
 def notify_channel_unavailable(state: dict, reason: str) -> bool:
-    """渠道持续不可用（firing）时通知归属人重新绑定，避免只落 ERROR 日志。
-
-    走 `schedule_notify`：事件循环内异步扇出、无循环时同步入队，渠道降级由既有
-    notify_user 口径处理——失效渠道被跳过，内容经其它健康渠道送达或排队补投。
-    """
     owner = norm_uid((state or {}).get("owner_id") or 0)
     if not owner:
         return False
@@ -1111,7 +1029,7 @@ def notify_channel_unavailable(state: dict, reason: str) -> bool:
         base = _public_base()
         if base:
             retry_url = f"{base}/#im-channel"
-    except Exception:  # noqa: BLE001 - 链接缺失不影响通知本身
+    except Exception:
         retry_url = ""
     fields = [("🔌 渠道", label)]
     if inst:
@@ -1122,9 +1040,6 @@ def notify_channel_unavailable(state: dict, reason: str) -> bool:
         reason=str(reason or ""), card_fields=fields, retry_url=retry_url)
 
 
-# Issue #6139：三族通知（task / awaiting / pending_review）的会话模板唯一实现。
-# 此前 issues_center 三份协程各拼一份 add_message 文案，降级口径与措辞容易漂移；
-# 现在模板只在这里维护，入口只负责把业务正文传进来。
 _CONV_NOTE_HEADERS = {
     "task": "📋 任务已分配 · Issue #{n}",
     "awaiting": "❓ 需要你补充信息 · Issue #{n}",
@@ -1142,7 +1057,7 @@ def _write_conv_note(conv_id: str, kind: str, *, issue_number: "int | str" = 0,
     try:
         from src.kernel.repo_key import from_repo_key
         _repo_full = from_repo_key(repo_key) or repo_key
-    except Exception:  # noqa: BLE001 - 只影响展示
+    except Exception:
         _repo_full = repo_key
     lines = [header.format(n=issue_number), "", f"仓库: {_repo_full}"]
     if kind != "task" and (issue_title or "").strip():
@@ -1152,7 +1067,7 @@ def _write_conv_note(conv_id: str, kind: str, *, issue_number: "int | str" = 0,
         from src.kernel.session_manager import add_message
         add_message(conv_id, "agent", "\n".join(lines))
         return True
-    except Exception as e:  # noqa: BLE001 - 会话写失败不阻断通知扇出
+    except Exception as e:
         log.warning("[im-notify] write conv note failed conv=%s kind=%s: %s", conv_id, kind, e)
         return False
 
@@ -1169,9 +1084,6 @@ def notify_issue_event(repo_key: str, issue_number: "int | str", kind: str, text
     if not uid:
         log.info("[im-notify] no owner for %s#%s, skip kind=%s", repo_key, issue_number, kind)
         return False
-    # #6139（2026-12-08）：dedupe 透传——调用方自带纪元级防抖（如失败告警的
-    # FAILURE_ALERTED{epoch} marker）时传 False，避免 outbox 同单号幂等把新纪元
-    # 通知吞掉（INSERT OR IGNORE 对历史 sent/failed 行静默）。
     return schedule_notify(uid, kind, text, repo_key=repo_key, issue_number=issue_number,
                     conv_id=conv_id or conv, event_url=event_url,
                     card_fields=_norm_card_fields(fields), attempt=int(attempt or 0),

@@ -1,12 +1,3 @@
-"""写入前脱敏（fail-closed）：凭据脱敏、正文摘要、邮箱/手机/IP/identifier 按场景掩码。
-
-键名先做分词（camelCase / 下划线 / 连字符），再按 token 归类：
-- sensitive → [REDACTED]（并记录 redacted_keys，保留"该字段存在"的取证信息）
-- content   → 丢弃，只留 len + sha256[:12]
-值层面的 PII（邮箱/手机/IP）按字段语义处理：
-- email/phone 默认掩码；IP 默认完整地址落库，配置前缀时按前缀掩码；identifier 不可逆掩码；
-  subject_ref 用 PBKDF2 便于跨事件聚类
-"""
 from __future__ import annotations
 
 import hashlib
@@ -104,7 +95,6 @@ def mask_identifier(value: str) -> str:
 
 
 def subject_ref(identifier: str, secret: bytes | None) -> str:
-    """PII 关联引用：PBKDF2-HMAC-SHA256；密钥缺失时 fail-closed 返回空串。"""
     raw = str(identifier).strip().lower().encode("utf-8")
     if not raw or not secret:
         return ""
@@ -144,7 +134,6 @@ def mask_value(kind: str, value: Any, *, hmac_secret: bytes | None) -> Any:
 
 def mask_payload(value: Any, *, hmac_secret: bytes | None = None, _depth: int = 0,
                  redacted: set[str] | None = None) -> Any:
-    """递归脱敏（默认 fail-closed：超深度整棵替换）。redacted 收集被处理的键名。"""
     if redacted is None:
         redacted = set()
     if _depth > MASK_MAX_DEPTH:
@@ -283,12 +272,10 @@ _PHONE_IN_TEXT = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)")
 
 
 def mask_text(value: Any, *, max_chars: int = MASK_TEXT_MAX_CHARS) -> str:
-    """非 JSON 文本兜底：凭据键值对打码、邮箱掩码、超长截断。"""
     return _mask_text_impl(value, max_chars=max_chars, request=False)
 
 
 def response_payload(rv: Any) -> Any:
-    """装饰器行：handler 返回值 → 脱敏后的响应体（大对象/流退化为摘要）。"""
     if rv is None:
         return None
     body = getattr(rv, "body", None)

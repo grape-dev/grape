@@ -1,14 +1,3 @@
-"""Issue #6874：派发卡片目标 base 的可解析来源与 unresolved 清标。
-
-覆盖：
-1. 同 Issue open PR 的 base.sha 优先于分支 tip；只有 base.ref 时用该 ref 解析 tip；
-2. pr_number=0 建 PR 卡的派发装配 / apply 走 open PR 预检；
-3. 有 PR 但 base.sha 缺失时回退目标分支 tip，不再落 unresolved；既有快照可兜底；
-4. 失败态携带候选 target_base_ref 与显式错误码；
-5. 已有快照可兜底本轮缺失的 PR base.sha；
-6. worker 进程挂载 `POST /api/a2a/base-sha/resolve`；
-7. 契约：unresolved 失败态必须带 target_base_ref / target_base_sha_error。
-"""
 from __future__ import annotations
 
 import json
@@ -40,7 +29,6 @@ def _tip(sha=SHA_TIP, ref=BRANCH):
         "sha": sha, "ref": ref, "source": "api:branch_tip", "error": ""}
 
 
-# ---------------------------------------------------------------- resolver
 
 
 def test_open_pr_base_sha_wins_over_branch_tip():
@@ -98,7 +86,6 @@ def test_failure_keeps_candidate_ref_and_explicit_error():
     assert out["target_base_sha_error"] == "pr_base_missing"
 
 
-# ---------------------------------------------------------------- dispatch
 
 
 def test_build_pr_zero_uses_open_pr_base():
@@ -167,7 +154,6 @@ def test_apply_build_card_prechecks_open_pr(monkeypatch):
     assert payload["target_base_sha"] == SHA_PR
 
 
-# ---------------------------------------------------------------- endpoint / route
 
 
 _WORKER_ROUTES_TPL = (
@@ -190,7 +176,6 @@ def test_worker_mounts_base_sha_resolve_route():
     assert ("/api/a2a/base-sha/resolve", "POST") in pairs
 
 
-# ---------------------------------------------------------------- contract
 
 
 def test_contract_requires_fields_for_unresolved_state():
@@ -199,7 +184,6 @@ def test_contract_requires_fields_for_unresolved_state():
               encoding="utf-8") as f:
         schema = json.load(f)
 
-    # resolved ref + error → valid
     jsonschema.validate({
         "agent": "coding",
         "payload": {"repository": "o/r", "issue_number": "6874",
@@ -208,7 +192,6 @@ def test_contract_requires_fields_for_unresolved_state():
                     "target_base_sha_error": "target_branch_unresolved"},
     }, schema)
 
-    # Issue #6874: omitted ref (no candidate) + error → valid
     jsonschema.validate({
         "agent": "coding",
         "payload": {"repository": "o/r", "issue_number": "6874",
@@ -216,7 +199,6 @@ def test_contract_requires_fields_for_unresolved_state():
                     "target_base_sha_error": "target_branch_unresolved"},
     }, schema)
 
-    # empty-string ref violates minLength:1 even when key is present
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({
             "agent": "coding",
@@ -226,7 +208,6 @@ def test_contract_requires_fields_for_unresolved_state():
                         "target_base_sha_error": "target_branch_unresolved"},
         }, schema)
 
-    # missing error still fails (required)
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({
             "agent": "coding",
@@ -237,9 +218,6 @@ def test_contract_requires_fields_for_unresolved_state():
 
 
 def test_producer_no_candidate_omits_ref_and_passes_contract():
-    """End-to-end: when no candidate branch exists, the producer omits
-    target_base_ref (instead of writing an empty string) and the output
-    passes contract validation."""
     jsonschema = pytest.importorskip("jsonschema")
     from src.domains.runtime.engine.a2a_sha_authority import (
         build_sha_authority_payload,

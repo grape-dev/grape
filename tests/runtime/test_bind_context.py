@@ -1,17 +1,3 @@
-"""绑定弹窗上下文分域（D102-L v6，2026-11-14 复核 + 组件化后）。
-
-用户裁定（2026-11-08，2026-11-14 多次明示）：
-- **引导页**：OAuth + PAT 两条路径都支持——已开通 OAuth → [OAuth 授权] 页签 + [手动令牌] 页签；
-  未开通 OAuth 的渠道 → 弹层里直接给 PAT 表单（新用户没有 OAuth 配置也能起步）。
-- **用户设置 → 账号安全（第三方账号行）**：只要 OAuth——未开通 OAuth 的渠道渲染灰态 +
-  指路「凭据管理」，绝不出现 PAT 表单。
-- **用户设置 → 凭据管理**：只配 PAT（见 tests/mgmt/test_credentials_dual_mode.py）。
-- OAuth 设置与 PAT 设置解耦：OAuth 流程只在 BindDialog，PAT 弹窗（PatDialog）不含 OAuth 调用。
-
-实现形态（2026-11-14）：绑定弹窗抽成共享 Vue 组件 `components/BindDialog.vue`（allowPat 开关），
-引导页 = views/OnboardingView.vue（allowPat=true，chrome=shell 保持原弹层观感），
-账号安全页 = AccountView.vue（allowPat=false）；app.js 字符串拼 DOM 的绑定弹层已删，只留兼容入口。
-"""
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -85,11 +71,6 @@ def test_shell_keeps_only_compat_entry():
 
 
 def test_pat_save_refreshes_relation_snapshot():
-    """PAT 保存后必须刷新「用户↔仓库平台关系」快照。
-
-    关系行是服务端写（hooks.on_pat_saved），前端 __repoPlatformLinks 是登录时快照；
-    不刷新就会被引导门按旧快照拦回引导页（实弹：配完 PAT 仍显示引导页 / 不进仓库）。
-    """
     app = _read(APP)
     assert "function refreshRepoLinks(" in app, "shell 缺关系刷新函数"
     assert "refreshRepoLinks," in app, "refreshRepoLinks 未导出到 app.*"

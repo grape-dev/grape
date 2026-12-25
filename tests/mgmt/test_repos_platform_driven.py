@@ -1,11 +1,3 @@
-"""仓库域三条 P0 的回归锁（2026-11-12）：探活/托管判定/git 传输 = 卡驱动。
-
-背景（实查）：
-- `_probe_stale_repos` 用 "非 github ⇒ gitcode.com" 探活，gitee 托管仓被 gitcode
-  探测（trace: 404 + 二次 401），只靠 401 分支侥幸没触发级联删除；
-- 托管入口 `_provider_from_hint` 只认两前缀，gitee 仓被兜底误判成 github/gitcode；
-- git 传输 `_SUPPORTED_PROVIDERS={"gitcode","github"}`，gitee/gitlab 会话 403。
-"""
 import os
 import os as _os
 
@@ -24,13 +16,11 @@ from src.domains.mgmt.routes import repos as repos_mod
 from src.kernel.session_manager import db, db_lock
 
 
-# ─────────── 1. 平台卡 URL/鉴权派生 ───────────
 
 def test_platform_api_root_follows_card_dialect():
     assert repos_mod._platform_api_root("gitee", "o", "r") == "https://gitee.com/api/v5/repos/o/r"
     assert repos_mod._platform_api_root("gitcode", "o", "r") == "https://gitcode.com/api/v5/repos/o/r"
     assert repos_mod._platform_api_root("github", "o", "r") == "https://api.github.com/repos/o/r"
-    # gitlab：v4 无 /repos 资源段，项目标识走 URL-encoded path
     assert repos_mod._platform_api_root("gitlab", "o", "r") == "https://gitlab.com/api/v4/projects/o%2Fr"
 
 
@@ -54,7 +44,7 @@ def test_platform_api_get_applies_card_auth():
 
     with patch("urllib.request.urlopen", side_effect=_spy):
         repos_mod._platform_api_get("gitee", "TOK", "https://gitee.com/api/v5/user")
-    assert seen["url"].endswith("?access_token=TOK")          # query_token
+    assert seen["url"].endswith("?access_token=TOK")
 
     with patch("urllib.request.urlopen", side_effect=_spy):
         repos_mod._platform_api_get("github", "TOK", "https://api.github.com/user")
@@ -69,27 +59,21 @@ def sent_headers(seen):
     return {k: v for k, v in (seen.get("headers") or {}).items()}
 
 
-# ─────────── 2. 托管判定：卡目录驱动 ───────────
 
 def test_provider_from_hint_gitee_prefix():
     assert repos_mod._provider_from_hint("gitee:o/r") == "gitee"
     assert repos_mod._provider_from_hint("gitcode:o/r") == "gitcode"
     assert repos_mod._provider_from_hint("github:o/r") == "github"
     assert repos_mod._provider_from_hint("gitlab:o/r") == "gitlab"
-    assert repos_mod._provider_from_hint("o/r") == ""          # 无来源线索
+    assert repos_mod._provider_from_hint("o/r") == ""
 
 
 def test_hosting_unsupported_platform_is_explicit():
-    """托管能力位驱动：已接入平台在列，未接入平台不被兜底（避免 webhook/前缀错配）。"""
     impl = repos_mod._hosting_implemented_providers()
-    # 2026-11-13 B 批：gitee 接入（gitee_v5 方言，api_base 卡派生，实弹 host/repair/remove 200）
     assert {"gitcode", "github", "gitee"} <= set(impl)
-    # 本轮把 GitLab 托管接进全流程（HOSTING_FULL_FLOW），因此它现在应当在集合内；
-    # 未声明该能力位的平台仍需在集合外（host 走 422 显式拒绝），由上面的子集断言兜住。
     assert "gitlab" in impl
 
 
-# ─────────── 3. git 传输：平台集合/域名卡驱动 ───────────
 
 def test_transport_providers_and_clone_host():
     provs = repos_mod._transport_providers()
@@ -100,7 +84,6 @@ def test_transport_providers_and_clone_host():
     assert get_platform_card("gitlab").host == "gitlab.com"
 
 
-# ─────────── 4. 探活：按 repo_key provider 打对应平台 ───────────
 
 @pytest.fixture()
 def probe_repo():
@@ -121,7 +104,6 @@ def probe_repo():
 
 
 def test_probe_uses_repo_provider_platform(probe_repo):
-    """gitee 托管仓必须打 gitee.com（改造前这里打的是 gitcode.com）。"""
     urls = []
 
     class _Resp:
@@ -147,11 +129,10 @@ def test_probe_uses_repo_provider_platform(probe_repo):
 
     assert urls, "探活没有发请求"
     assert all(u.startswith("https://gitee.com/api/v5/repos/probe-owner/probe-repo") for u in urls), urls
-    assert all("access_token=TOK" in u for u in urls), urls     # gitee 卡 api_auth=query_token
+    assert all("access_token=TOK" in u for u in urls), urls
 
 
 def test_probe_skips_unknown_provider_without_judgement():
-    """未在册平台/无 token → 不做判定（不误删）。"""
     urls = []
 
     def _spy(req, timeout=0):

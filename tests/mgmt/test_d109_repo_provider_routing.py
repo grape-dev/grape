@@ -1,12 +1,3 @@
-"""托管路由的平台判定守卫（2026-11-14 实锤：gitee 仓库被当成 github 托管 → 上游 404）。
-
-两条断言：
-  1. 后端在「无前缀线索」时用本账号 user_repos 缓存反查平台（唯一命中才采用），
-     不再直接落到「按 token 可用性轮询」把 gitee 仓库判成 github。
-  2. generic provider 拉仓库时，Gitee v5 的 namespace 形态要能补出 owner /
-     full_name，否则角色判定（owner == 我的 login ⇒ admin）全部落空、界面显示
-     「我明明是管理员」却被读成 Member。
-"""
 from __future__ import annotations
 
 import sys
@@ -38,7 +29,6 @@ def test_provider_resolved_from_user_repos_cache(monkeypatch):
 
 
 def test_provider_cache_hint_requires_unique_hit(monkeypatch):
-    """同名仓库出现在两个平台 → 不猜（返回空，交给显式 provider 或人工）"""
     from src.domains.mgmt.routes import repos as repos_route
 
     monkeypatch.setattr(repos_route, "_repo_listable_providers",
@@ -62,7 +52,6 @@ def test_provider_cache_hint_no_hit(monkeypatch):
 
 
 def test_generic_fetch_fills_owner_from_gitee_namespace():
-    """Gitee v5 仓库对象用 namespace 表示归属；owner 缺失时不能让角色判定落空。"""
     from src.domains.mgmt.vcs import GenericVcsProvider
 
     class _Card:
@@ -88,7 +77,7 @@ def test_generic_fetch_fills_owner_from_gitee_namespace():
 
     rows = _Prov().fetch_repos_with_role("tok")
     assert rows[0]["owner"] == "group-a"
-    assert rows[0]["is_admin"] is False          # 别人的命名空间 → 不是管理员
+    assert rows[0]["is_admin"] is False
     assert rows[1]["owner"] == "org-b"
-    assert rows[1]["is_admin"] is True            # owner == 我 → 管理员
-    assert rows[1]["full_name"] == "org-b/solo"   # 缺 full_name 时用 namespace 补
+    assert rows[1]["is_admin"] is True
+    assert rows[1]["full_name"] == "org-b/solo"

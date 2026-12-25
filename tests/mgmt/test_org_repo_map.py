@@ -1,4 +1,3 @@
-"""组织仓库地图（MD-first）MVP：数据、摘要与组织仓库镜像。"""
 from __future__ import annotations
 
 import os
@@ -190,7 +189,6 @@ def test_analysis_context_and_map_expose_selected_branch(monkeypatch):
 
 
 def test_save_ai_result_v2_renders_core_first_without_interfaces_or_paths():
-    """能力摘要按「核心功能 → 核心职责 → 其他能力」组织，不展示接口/文件路径。"""
     from src.domains.mgmt import org_repo_map as mod
 
     org = _seed()
@@ -239,7 +237,6 @@ def test_save_ai_result_v2_renders_core_first_without_interfaces_or_paths():
 
 
 def test_v3_routing_profile_drives_recall_and_matched_capability():
-    """能力卡要能区分任务：task_examples / not_for / owned_entities 参与召回。"""
     from src.domains.mgmt import org_repo_map as mod
     from src.domains.mgmt.user.db import add_managed_repo
 
@@ -315,7 +312,6 @@ def test_v3_routing_profile_drives_recall_and_matched_capability():
 
 
 def test_legacy_v1_ai_result_derives_core_fields_without_interfaces():
-    """历史 v1 结果仍可展示；capabilities 变成核心功能，接口不进入正文。"""
     from src.domains.mgmt import org_repo_map as mod
 
     org = _seed()
@@ -445,7 +441,6 @@ def test_recall_targets_matches_multiple_repos_via_chinese_ngram(monkeypatch):
 
 
 def test_repo_map_summary_covers_all_linked_repos():
-    """汇总文件必须列出所有关联仓库（未分析也要出现），供 UI 卡片与分支查看。"""
     from src.domains.mgmt import org_repo_map as mod
     from src.domains.mgmt.user.db import add_managed_repo
 
@@ -482,7 +477,6 @@ def test_repo_map_file_url_for_content_branch():
 
 
 def test_repo_map_exposes_summary_links_for_ui_buttons():
-    """关联仓库能力卡与汇总卡都需要可直接跳转的组织仓库文件 URL。"""
     from src.domains.mgmt import org_repo_map as mod
 
     org = _seed()
@@ -512,7 +506,6 @@ def test_repo_map_exposes_summary_links_for_ui_buttons():
 
 
 def test_content_branch_migrates_legacy_and_keeps_context_and_map(monkeypatch, tmp_path):
-    """旧 knowledge/analysis 只迁移一次；后续地图同步写 grape-org 并保留上下文。"""
     import subprocess
 
     import src.api.deps as deps
@@ -582,7 +575,6 @@ def test_content_branch_migrates_legacy_and_keeps_context_and_map(monkeypatch, t
     assert "org-context/repo-map/README.md" in tree
     assert "org-context/repo-map/repo-map-summary.md" in tree
 
-    # 上下文同步再次写 grape-org 时，不能删掉同分支上的仓库地图。
     assert mod.sync_org_context_to_repo(org["id"]) is True
     tree = subprocess.run(
         ["git", "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "grape-org"],
@@ -592,7 +584,6 @@ def test_content_branch_migrates_legacy_and_keeps_context_and_map(monkeypatch, t
 
 
 def test_recall_regression_baseline_positive_and_negative():
-    """B2 最小召回回归基线：正例必须命中，反例不得扩散。"""
     from src.domains.mgmt import org_repo_map as mod
     from src.domains.mgmt.user.db import add_managed_repo
 
@@ -641,7 +632,6 @@ def test_recall_regression_baseline_positive_and_negative():
         "confidence": 0.9,
     }, triggered_by="test")
 
-    # precision@1：每条正例的首选仓必须是标注目标仓。
     positives = {
         "支付回调后订单一直没有发货": REPO_KEY,
         "用户登录失败排查": user_key,
@@ -650,14 +640,12 @@ def test_recall_regression_baseline_positive_and_negative():
         result = mod.recall_targets(org["id"], query, limit=3)
         assert result["targets"][:1] == [expected], (query, result)
 
-    # 反例：not_for/负向词命中时不得扩散到无关仓。
     negative = mod.recall_targets(org["id"], "统计线上告警并做故障恢复", limit=3)
     assert negative["targets"] == []
     assert negative["needs_review"] is True
 
 
 def test_degraded_capabilities_placeholder_does_not_boost_confidence():
-    """降级基线不因占位文案从「N/A」改成「本节未生成：…」而重新计入置信度。"""
     from src.domains.mgmt import org_repo_map as mod
 
     row = {"repo_key": REPO_KEY, "repo_name": "order-service"}

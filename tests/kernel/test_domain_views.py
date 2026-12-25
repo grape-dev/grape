@@ -1,13 +1,3 @@
-"""跨库视图自检的纯逻辑用例（用假连接，不连库）。
-
-事故背景：insight 库的 `managed_repos` 是视图，基表加了 `is_org_repo` 后视图没重建，
-非 owner 侧读该列 1054 → `/api/dashboard/{owner}/{repo}` 500。这里锁死判定与修复边界：
-- 缺列/多列/类型漂移 → stale/type_drift，可修（按 owner 列集重建）；
-- 同一表在多库都是基表（归属不明）→ ambiguous，**不修**（不能瞎猜 owner）；
-- 视图引用的基表已不存在 → orphan，只告警；
-- 无 SHOW VIEW 权限（定义为空）→ unreadable，只告警；
-- DDL 只认白名单标识符。
-"""
 import pytest
 
 from src.kernel import domain_views as dv
@@ -137,7 +127,7 @@ def test_repair_uses_owner_columns_and_only_touches_own_db():
     sql = conn.executed[0][0]
     assert sql.startswith("CREATE OR REPLACE VIEW `managed_repos`")
     assert "`dev_mgmt`.`managed_repos`.`is_org_repo`" in sql
-    assert "`dev_insight`" not in sql          # 视图名不带库前缀（调用方已 USE）
+    assert "`dev_insight`" not in sql
 
 
 def test_ddl_rejects_injected_identifiers():
@@ -159,7 +149,6 @@ def test_dry_run_reports_without_executing():
 
 
 def test_scripts_shell_reexports_kernel_impl():
-    """scripts/view_ddl_builder.py 只做转发，DDL 只有一份实现。"""
     import importlib.util
     import os
     import sys

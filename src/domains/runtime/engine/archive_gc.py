@@ -1,9 +1,3 @@
-"""Repository-scoped archive GC and archive size metrics.
-
-Threshold defaults are intentionally absent: their business measurements are tracked
-in ``docs/issue-7984/pending-values.md``. Deletion only runs when the corresponding
-environment thresholds are configured.
-"""
 from __future__ import annotations
 
 import json
@@ -30,7 +24,6 @@ def _optional_int_env(name: str) -> "int | None":
 
 
 def archive_gc_limits() -> tuple:
-    """Return (max_bytes, max_age_days, min_age_days) from env-only thresholds."""
     max_bytes = _optional_int_env("GRAPE_ARCHIVE_MAX_BYTES")
     max_age = _optional_int_env("GRAPE_ARCHIVE_MAX_AGE_DAYS")
     min_age = _optional_int_env("GRAPE_ARCHIVE_MIN_AGE_DAYS")
@@ -83,7 +76,6 @@ def _write_gc_record(path: str, data: dict) -> bool:
 
 
 def archive_gc(archive_root: str, now: "float | None" = None) -> dict:
-    """Run repository-level archive GC using configured thresholds only."""
     from datetime import datetime, timezone
     stats = {"removed": 0, "bytes_freed": 0, "total_bytes": 0, "protected": 0}
     if not archive_root or not os.path.isdir(archive_root):
@@ -96,7 +88,7 @@ def archive_gc(archive_root: str, now: "float | None" = None) -> dict:
     if not deletions_allowed:
         log.warning(
             "worktree archive gc: deletion skipped; GRAPE_ARCHIVE_MIN_AGE_DAYS is "
-            "not configured (see docs/issue-7984/pending-values.md)")
+            "not configured")
     entries = []
     fixed_total = 0
     try:
@@ -151,7 +143,7 @@ def archive_gc(archive_root: str, now: "float | None" = None) -> dict:
 
 
 _archive_bytes_gauge = None
-try:  # pragma: no cover - degraded branch depends on deployment extras
+try:
     from prometheus_client import Gauge as _WGGauge
     from src.domains.insight import public as _obs_public
     _archive_bytes_gauge = _WGGauge(

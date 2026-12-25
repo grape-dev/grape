@@ -1,9 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6720：完成证据与退出码平权的端到端收尾用例。
-
-覆盖编码/QA/SRE 三类引擎在 exit!=0、无一手错误帧、自述已推进时的终态收敛，
-以及完成证据覆盖不绕过交付核实、不释放后端健康态、真失败仍判 failed。
-"""
 from __future__ import annotations
 
 import json
@@ -25,7 +19,6 @@ REPO = "gitcode:i6720/e2e"
 
 @pytest.fixture(autouse=True)
 def _clean_tables():
-    """隔离用例：清除本模块种子任务与目标 Issue，避免串行槽被上一用例的 running 行占用。"""
     def _wipe():
         with db_lock:
             c = db.cursor()
@@ -41,7 +34,6 @@ def _clean_tables():
 
 @pytest.fixture()
 def _hooks(monkeypatch):
-    """屏蔽 complete_task 的外呼/推进副作用，记录后端健康与自动推进调用。"""
     import src.domains.runtime.engine.service as svc
     import src.api.event_archive as event_archive
     import src.domains.runtime.issues_center as api_issues_center
@@ -99,7 +91,6 @@ def _complete(task_id, seq, result_text, exit_code=1, task_errors=None):
 
 
 def _seed_handoff_ready(task_id, seq, *, agent_type="coding"):
-    """可续跑任务 + 目标 Issue 已进入等待态：check_task_handoff 判定交棒已落地。"""
     _seed(task_id, seq, agent_type=agent_type)
     with db_lock:
         c = db.cursor()
@@ -212,7 +203,6 @@ def test_negative_exit_not_overridden_by_completion_evidence(_hooks):
 
 
 def test_terminal_rewrite_keeps_redispatch_marker(_hooks):
-    """Issue #6792：整列重建终态诊断时并入既有 NO_PROGRESS_REQUEUE，重派溯源不丢。"""
     task_id, seq = "t_i6720_reqmark", 967261
     _seed(task_id, seq, agent_type="coding")
     with db_lock:

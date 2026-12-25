@@ -1,11 +1,3 @@
-"""Issue #5461：场景节点插件配置（候选端点 / 单点改绑 / scope 判官 / 审计）。
-
-覆盖：
-1. `scene_plugin_scope.evaluate`：repo 场景按名引用 user 档插件拦截，显式确认放行；
-2. 未存在插件降级 `plugin_pending`，不阻塞保存；
-3. `GET /api/scenes/plugins/{agent_type}` 候选三元组 + installed 标注；
-4. `PATCH /api/scenes/{scene_id}/nodes/{node_id}/plugins` 写后回读 + `scene_node_plugins_set` 审计。
-"""
 import os
 import sys
 
@@ -14,9 +6,9 @@ import pytest
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock            # noqa: E402
-from src.api.deps import require_org_member                  # noqa: E402
-from src.api.db_setup import init_database                    # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.api.deps import require_org_member
+from src.api.db_setup import init_database
 
 _REPO = "gitcode:org/plugin-5461"
 _USER = "5461001"
@@ -156,7 +148,6 @@ def test_patch_node_plugins_writes_back_and_audits(monkeypatch):
 
 
 def test_patch_node_plugins_drops_stale_pending_on_rebind(monkeypatch):
-    """QA 复审：单点改绑替换 plugins 后，被移出新清单的旧 plugin_pending 必须清除。"""
     from src.domains.mgmt.routes import scenes
     import src.api.deps as deps
     import src.domains.mgmt.pipeline_config as pipeline_config
@@ -180,7 +171,6 @@ def test_patch_node_plugins_drops_stale_pending_on_rebind(monkeypatch):
     monkeypatch.setattr(pipeline_config, "update_custom_scene", _update)
     user = {"id": _USER, "username": "u5461", "auth_type": "api_key"}
 
-    # 改绑到已安装插件：旧清单里的 pending 不再相关
     out = scenes.set_scene_node_plugins(
         _SCENE, "coding", scenes.SceneNodePluginsBody(plugins=["p5461-official"]),
         user=user, repo="org/plugin-5461")
@@ -188,7 +178,6 @@ def test_patch_node_plugins_drops_stale_pending_on_rebind(monkeypatch):
     assert not captured["nodes"][0].get("plugin_pending")
     assert out["plugin_pending"] == []
 
-    # 清空清单：不得残留任何旧 pending
     out = scenes.set_scene_node_plugins(
         _SCENE, "coding", scenes.SceneNodePluginsBody(plugins=[]),
         user=user, repo="org/plugin-5461")
@@ -218,7 +207,6 @@ def test_patch_node_plugins_blocks_user_scope(monkeypatch):
 
 
 def _http_client(monkeypatch):
-    """TestClient + 依赖覆盖；隔离引擎校验，聚焦请求体→模型→落库边界。"""
     from fastapi.testclient import TestClient
     from src.api.main import app
     from src.api.deps import require_no_session_token, require_org_member
@@ -227,8 +215,6 @@ def _http_client(monkeypatch):
     user = {"id": int(_USER), "username": "u5461", "auth_type": "jwt",
             "org_id": ""}
     app.dependency_overrides[require_no_session_token] = lambda: dict(user)
-    # MR 3108 union: dev-side #3943 upgraded create/update_scene auth to
-    # require_org_member; override it too so the http paths stay auth-isolated.
     app.dependency_overrides[require_org_member] = lambda: dict(user)
     monkeypatch.setattr(scenes, "_resolve_repo_key", lambda repo: _REPO)
     monkeypatch.setattr(scenes, "_validate_scene_engine_ids", lambda *a, **k: None)
@@ -248,7 +234,6 @@ def _scene_nodes(scene_id, repo_key=_REPO):
 
 
 def test_create_scene_over_http_persists_plugin_confirmation(monkeypatch):
-    """QA 阻断复现：POST 请求体里的个人档确认标记必须穿过模型层落库。"""
     tc, app, dep = _http_client(monkeypatch)
     try:
         r = tc.post("/api/scenes?repo=org/plugin-5461", json={
@@ -270,7 +255,6 @@ def test_create_scene_over_http_persists_plugin_confirmation(monkeypatch):
 
 
 def test_update_scene_over_http_persists_plugin_confirmation(monkeypatch):
-    """PUT 保存同样不得丢弃个人档确认标记（SceneNodeInput.model_dump 边界）。"""
     from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache
     import uuid
 
@@ -302,7 +286,6 @@ def test_update_scene_over_http_persists_plugin_confirmation(monkeypatch):
 
 
 def test_strip_personal_plugins_merges_existing_pending():
-    """Standards：剥离个人插件时不得覆盖已有的 plugin_pending。"""
     from src.domains.mgmt.routes.scenes import _strip_personal_plugins
 
     nodes = [{"id": "coding", "tag": "coding",
@@ -316,7 +299,6 @@ def test_strip_personal_plugins_merges_existing_pending():
 
 
 def test_market_apply_returns_cleared_plugins_and_pending(monkeypatch):
-    """Spec 中 3：市场应用回执含 cleared_plugins，未安装插件落 plugin_pending。"""
     import json
     import src.domains.mgmt.pipeline_config as pipeline_config
     import src.domains.mgmt.user.db as user_db
@@ -350,5 +332,4 @@ def test_market_apply_returns_cleared_plugins_and_pending(monkeypatch):
     assert [x["plugin"] for x in out["cleared_plugins"]] == ["p5461-user"]
     node = captured["nodes"][0]
     assert node["plugins"] == ["p5461-missing"]
-    # 剥离的个人插件与未安装插件都进入 pending（各自待重选/安装）
     assert set(node["plugin_pending"]) == {"p5461-user", "p5461-missing"}

@@ -1,18 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #887：技能随 agent 绑定下发——执行前一致性校验 / 来源标注 / 缓存兜底测试。
-
-回归用例（events seq=46108）：绑定 skill=caserun-prep 落到本地缓存持有
-casegen-prep 的工位 → 拒绝执行并显式报错（[skill_mismatch]），不再静默跑错流程。
-
-覆盖：
-  1. verify_skill_execution_consistency：绑定物化 / 绑定为空 / 声明回退(#617) /
-     本地缓存残留拒绝 / FALLBACK.md 恢复路径；
-  2. health.check_skill_consistency：一致性校验项口径（mismatch/declared/unbound）；
-  3. task_log_stream.build_skill_source_message + _to_payload：技能来源标注字段；
-  4. agent._skill_consistency_gate：worker 执行前 fail-fast（拒绝 + 日志上报）；
-  5. event_pipeline._materialize_direct_workdir：direct 端 evt._skill_consistency；
-  6. service.enqueue_task：payload 携带绑定 skill（env GRAPE_BOUND_SKILL）。
-"""
 import asyncio
 import json
 import os
@@ -30,8 +15,6 @@ from src.domains.runtime.engine.task_log_stream import build_skill_source_messag
 
 @pytest.fixture(autouse=True)
 def _no_verify_wait(monkeypatch):
-    # Issue #6862：本文件用例验证的是判定口径，不验证等待时序——等待预算置 0 让判定
-    # 保持单次快照即时性（延迟注入与时序用例在 test_issue6862_skill_materialize_timing.py）。
     monkeypatch.setenv(sm.VERIFY_WAIT_ENV, "0")
 
 
@@ -47,7 +30,6 @@ def _mk_skill(skill_dir: str, name: str, with_md=True, fallback=False):
     return d
 
 
-# ── 1. verify_skill_execution_consistency ─────────────────────────
 
 def test_verify_bound_materialized_ok(tmp_path):
     skill_dir = str(tmp_path / ".skills")
@@ -59,7 +41,6 @@ def test_verify_bound_materialized_ok(tmp_path):
 
 
 def test_verify_unbound_local_cache_fallback(tmp_path):
-    # 绑定为空 → 引擎本地缓存仅此时兜底（放行 + 标注）
     skill_dir = str(tmp_path / ".skills")
     _mk_skill(skill_dir, "casegen-prep")
     v = sm.verify_skill_execution_consistency("", skill_dir)
@@ -69,7 +50,6 @@ def test_verify_unbound_local_cache_fallback(tmp_path):
 
 
 def test_verify_declared_fallback_ok(tmp_path):
-    # 服务端明示回退（#617 skill_fallback）→ 放行但 mismatch 显式标注
     skill_dir = str(tmp_path / ".skills")
     _mk_skill(skill_dir, "grape-skill-validator")
     v = sm.verify_skill_execution_consistency(
@@ -81,7 +61,6 @@ def test_verify_declared_fallback_ok(tmp_path):
 
 
 def test_verify_local_cache_leftover_refused(tmp_path):
-    # seq=46108 回归：绑定 caserun-prep 未物化 + 本地缓存持有 casegen-prep → 拒绝
     skill_dir = str(tmp_path / ".skills")
     _mk_skill(skill_dir, "casegen-prep")
     v = sm.verify_skill_execution_consistency("caserun-prep", skill_dir)
@@ -93,7 +72,6 @@ def test_verify_local_cache_leftover_refused(tmp_path):
 
 
 def test_verify_fallback_md_recovery_ok(tmp_path):
-    # 绑定未物化但仅剩 FALLBACK.md（#607 权威取回）且无其它本地技能 → 放行
     skill_dir = str(tmp_path / ".skills")
     _mk_skill(skill_dir, "caserun-prep", with_md=False, fallback=True)
     v = sm.verify_skill_execution_consistency("caserun-prep", skill_dir)
@@ -103,7 +81,6 @@ def test_verify_fallback_md_recovery_ok(tmp_path):
 
 
 def test_verify_missing_and_empty_cache_ok(tmp_path):
-    # 绑定未物化且本地缓存为空（无任何可跑偏的技能）→ 放行（按权威取回指引执行绑定值）
     skill_dir = str(tmp_path / ".skills")
     os.makedirs(skill_dir, exist_ok=True)
     v = sm.verify_skill_execution_consistency("caserun-prep", skill_dir)
@@ -112,7 +89,6 @@ def test_verify_missing_and_empty_cache_ok(tmp_path):
 
 
 def test_verify_tmp_dirs_not_counted_as_leftover(tmp_path):
-    # #564 临时目录（.tmp-*）不算本地缓存技能，不触发拒绝
     skill_dir = str(tmp_path / ".skills")
     _mk_skill(skill_dir, "caserun-prep", with_md=False, fallback=True)
     _mk_skill(os.path.join(skill_dir, ".tmp-x"), "inner")
@@ -120,10 +96,8 @@ def test_verify_tmp_dirs_not_counted_as_leftover(tmp_path):
     assert v["ok"] is True
 
 
-# ── 1b. 引擎原生技能目录扫描（QA 修复：seq=46108 原生缓存残留漏检） ──
 
 def test_verify_bound_in_engine_native_ok(tmp_path):
-    # 绑定未物化但引擎原生缓存持有同名技能 → 引擎按绑定名加载，放行 + 显式标注
     skill_dir = str(tmp_path / ".skills")
     native = str(tmp_path / "native")
     os.makedirs(skill_dir, exist_ok=True)
@@ -136,8 +110,6 @@ def test_verify_bound_in_engine_native_ok(tmp_path):
 
 
 def test_verify_engine_native_leftover_refused(tmp_path):
-    # seq=46108 原生缓存版：绑定未物化 + .skills 空 + 引擎原生缓存持有其它技能
-    # （casegen-prep 残留）且无 FALLBACK.md → 拒绝（不再漏检）
     skill_dir = str(tmp_path / ".skills")
     native = str(tmp_path / "native")
     os.makedirs(skill_dir, exist_ok=True)
@@ -152,7 +124,6 @@ def test_verify_engine_native_leftover_refused(tmp_path):
 
 
 def test_verify_engine_native_leftover_with_fallback_md_ok(tmp_path):
-    # FALLBACK.md（#607 权威取回指引）优先于原生缓存残留 → 降级放行
     skill_dir = str(tmp_path / ".skills")
     native = str(tmp_path / "native")
     _mk_skill(skill_dir, "caserun-prep", with_md=False, fallback=True)
@@ -164,18 +135,14 @@ def test_verify_engine_native_leftover_with_fallback_md_ok(tmp_path):
 
 
 def test_skill_mismatch_error_and_contract_key():
-    # 拒绝消息单一实现 + evt 契约键常量（event_pipeline/scheduler 共用）
     assert sm.SKILL_CONSISTENCY_KEY == "_skill_consistency"
     msg = sm.skill_mismatch_error({"reason": "boom"})
     assert msg == "[skill_mismatch] boom"
     assert sm.skill_mismatch_error({}) == "[skill_mismatch] skill consistency check failed"
 
 
-# ── 1c. worker 官方包回退物化名≠绑定名 → 回写 skill_fallback（QA 自相矛盾修复） ──
 
 def test_worker_official_fallback_writes_back_declared(tmp_path, monkeypatch):
-    # 物化官方目录名（checker-x）≠绑定名 → 回写 task.skill_fallback，
-    # 门 verify 识别为 declared_fallback 放行，而非 local_cache 拒绝
     import src.kernel.config as cfg
     skill_dir = str(tmp_path / ".skills")
     official = tmp_path / "official" / "checker-x"
@@ -196,7 +163,6 @@ def test_worker_official_fallback_writes_back_declared(tmp_path, monkeypatch):
 
 
 def test_worker_official_fallback_diff_name_writes_back(tmp_path, monkeypatch):
-    # 无 skill_fallback claim，官方按名解析到目录名不同的包 → 同样回写 declared
     import src.kernel.config as cfg
     skill_dir = str(tmp_path / ".skills")
     official = tmp_path / "official" / "caserun-alt"
@@ -215,7 +181,6 @@ def test_worker_official_fallback_diff_name_writes_back(tmp_path, monkeypatch):
     assert v["source"] == "declared_fallback"
 
 
-# ── 2. health.check_skill_consistency（健康检查项） ────────────────
 
 def test_health_consistency_match():
     from src.domains.runtime.engine.health import check_skill_consistency
@@ -245,7 +210,6 @@ def test_health_consistency_unbound_ok():
     assert "local cache" in r["detail"]
 
 
-# ── 3. task_log_stream：技能来源标注 ───────────────────────────────
 
 def test_build_skill_source_message():
     m = build_skill_source_message("caserun-prep", "caserun-prep", "bound", ok=True)
@@ -269,7 +233,6 @@ def test_skill_source_message_payload_passthrough():
     assert p["skill_source"]["reason"] == "cache mismatch"
 
 
-# ── 4. worker 执行前硬校验（_skill_consistency_gate） ───────────────
 
 class _FakeClient:
     def __init__(self):
@@ -298,7 +261,6 @@ def _run_gate(task, skill_dir):
 
 
 def test_gate_refuses_local_cache_mismatch(tmp_path):
-    # seq=46108 回归：绑定 caserun-prep + 本地缓存 casegen-prep → 拒绝执行并显式报错
     skill_dir = str(tmp_path / ".skills")
     _mk_skill(skill_dir, "casegen-prep")
     task = {"id": "t-46108", "skill": "caserun-prep"}
@@ -307,7 +269,6 @@ def test_gate_refuses_local_cache_mismatch(tmp_path):
     assert err["_error"].startswith("[skill_mismatch]")
     assert "casegen-prep" in err["_error"]
     assert res.disposed is True
-    # 拒绝前仍上报技能来源日志（绑定值 vs 实际值，可观测）
     assert client.reported, "skill source log must be reported before refusing"
     msg = client.reported[0][1][0]
     assert "bound=caserun-prep" in msg["data"]["text"]
@@ -328,7 +289,6 @@ def test_gate_passes_when_bound_materialized(tmp_path):
 
 
 def test_gate_passes_unbound_with_cache_fallback(tmp_path):
-    # 绑定为空 → 本地缓存兜底放行（日志标注 source=unbound）
     skill_dir = str(tmp_path / ".skills")
     _mk_skill(skill_dir, "casegen-prep")
     task = {"id": "t-887-unbound", "skill": ""}
@@ -337,10 +297,8 @@ def test_gate_passes_unbound_with_cache_fallback(tmp_path):
     assert client.reported[0][1][0]["data"]["skill_source"]["source"] == "unbound"
 
 
-# ── 4b. worker 门：env 双源互校 + 引擎原生目录扫描（QA 修复） ──
 
 def test_gate_env_bound_conflict_refused(tmp_path):
-    # task.skill 与 env GRAPE_BOUND_SKILL 不一致（绑定基准被覆盖/漂移）→ 拒绝
     from src.domains.runtime.engine.agent import _skill_consistency_gate
     skill_dir = str(tmp_path / ".skills")
     _mk_skill(skill_dir, "caserun-prep")
@@ -360,7 +318,6 @@ def test_gate_env_bound_conflict_refused(tmp_path):
 
 
 def test_gate_env_bound_used_when_task_skill_empty(tmp_path):
-    # task.skill 为空但 env 有绑定值（绑定基准兜底）→ 以 env 值校验
     from src.domains.runtime.engine.agent import _skill_consistency_gate
     skill_dir = str(tmp_path / ".skills")
     _mk_skill(skill_dir, "caserun-prep")
@@ -375,8 +332,6 @@ def test_gate_env_bound_used_when_task_skill_empty(tmp_path):
 
 
 def test_gate_scans_engine_native_dirs(tmp_path, monkeypatch):
-    # seq=46108 原生缓存版回归：绑定未物化 + .skills 空 + 引擎原生缓存残留
-    # casegen-prep → 门必须拒绝（不再漏检）
     from src.domains.runtime.engine.agent import _skill_consistency_gate
     skill_dir = str(tmp_path / ".skills")
     native = str(tmp_path / "native")
@@ -397,7 +352,6 @@ def test_gate_scans_engine_native_dirs(tmp_path, monkeypatch):
     assert msg["data"]["skill_source"]["actual"] == "casegen-prep"
 
 
-# ── 5. direct 端（event_pipeline._materialize_direct_workdir） ─────
 
 def test_direct_materialize_consistency_ok(tmp_path, monkeypatch):
     import src.kernel.config as cfg
@@ -416,12 +370,8 @@ def test_direct_materialize_consistency_ok(tmp_path, monkeypatch):
 
 
 def test_direct_materialize_local_cache_leftover_refused(tmp_path, monkeypatch):
-    # direct 端：绑定未物化 + 工位缓存残留其它流水线技能 → ok=False（调用方拒绝派发）
     import src.kernel.config as cfg
     monkeypatch.setattr(cfg, "resolve_official_skill_path", lambda name: "")
-    # Issue #3914 D：direct 门禁与 worker 同口径（明示回退 → declared_fallback 放行）。
-    # 本用例语义是「无任何回退时的缓存残留拒绝」，需屏蔽按 agent_type 的官方检查器
-    # 回退（否则环境里存在 qa 检查器时 status=fallback，走的是 declared_fallback 分支）。
     monkeypatch.setattr("src.domains.mgmt.public.resolve_official_checker_skill",
                         lambda at: None)
     skill_dir = tmp_path / ".skills"
@@ -437,12 +387,8 @@ def test_direct_materialize_local_cache_leftover_refused(tmp_path, monkeypatch):
 
 
 def test_direct_materialize_engine_native_leftover_refused(tmp_path, monkeypatch):
-    # QA 复审修复：seq=46108 原生缓存变体——绑定未物化 + 工位 .skills 空 +
-    # casegen-prep 残留引擎原生缓存 → direct 端判定必须 ok=False（不再静默放行），
-    # 与 worker 门（_skill_consistency_gate）扫描口径一致。
     import src.kernel.config as cfg
     monkeypatch.setattr(cfg, "resolve_official_skill_path", lambda name: "")
-    # Issue #3914 D：屏蔽 agent_type 官方检查器回退，保持「无明示回退」前提（见上）
     monkeypatch.setattr("src.domains.mgmt.public.resolve_official_checker_skill",
                         lambda at: None)
     skill_dir = str(tmp_path / ".skills")
@@ -451,8 +397,6 @@ def test_direct_materialize_engine_native_leftover_refused(tmp_path, monkeypatch
     _mk_skill(native, "casegen-prep")
     import src.domains.runtime.engine.os_adapter as osa
     monkeypatch.setattr(osa, "engine_skill_dirs", lambda name: [native])
-    # 物化降级会写 FALLBACK.md（#607 权威取回优先于原生缓存判定放行）——
-    # 本用例聚焦「无 FALLBACK 指引时的原生缓存残留拒绝」，屏蔽降级文件写入。
     monkeypatch.setattr(sm, "write_skill_fallback", lambda *a, **k: None)
     from src.domains.runtime.pipeline.event_pipeline import _materialize_direct_workdir
     evt = {"_skill_id": 0, "_skill_path": ""}
@@ -466,11 +410,8 @@ def test_direct_materialize_engine_native_leftover_refused(tmp_path, monkeypatch
 
 
 def test_direct_materialize_engine_native_same_skill_allowed(tmp_path, monkeypatch):
-    # 绑定技能存在于引擎原生缓存（内容一致的本地副本）→ 放行并显式标注
-    # source=engine_native、actual=bound（不因原生目录存在而误拒）。
     import src.kernel.config as cfg
     monkeypatch.setattr(cfg, "resolve_official_skill_path", lambda name: "")
-    # Issue #3914 D：屏蔽 agent_type 官方检查器回退，保持「无明示回退」前提（见上）
     monkeypatch.setattr("src.domains.mgmt.public.resolve_official_checker_skill",
                         lambda at: None)
     skill_dir = str(tmp_path / ".skills")
@@ -491,7 +432,6 @@ def test_direct_materialize_engine_native_same_skill_allowed(tmp_path, monkeypat
     assert sv.get("actual") == "caserun-prep"
 
 
-# ── 6. 派发 payload 携带绑定 skill（env GRAPE_BOUND_SKILL） ─────────
 
 def test_enqueue_task_carries_bound_skill_env():
     from src.kernel.session_manager import db, db_lock
@@ -535,7 +475,6 @@ def test_enqueue_task_bound_skill_env_empty_when_unbound():
             db.commit()
 
 
-# ── 6b. GRAPE_BOUND_SKILL 权威注入（不可被 env_extra 覆盖，QA 修复） ──
 
 def test_enqueue_task_overrides_spoofed_bound_skill_env():
     from src.kernel.session_manager import db, db_lock
@@ -559,7 +498,6 @@ def test_enqueue_task_overrides_spoofed_bound_skill_env():
             db.commit()
 
 
-# ── 7. 健康检查聚合项（QA AC4：check_skill_consistency 接入端点汇总） ──
 
 def test_aggregate_skill_consistency_counts_refusals():
     from src.kernel.session_manager import db, db_lock

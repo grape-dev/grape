@@ -1,4 +1,3 @@
-"""Issue #7864 scene/branch governance regressions (mgmt domain)."""
 
 import os
 import sys

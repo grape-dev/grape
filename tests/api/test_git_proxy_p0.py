@@ -1,11 +1,3 @@
-"""P0-1：Git smart-HTTP 代理的最小闭环测试。
-
-测的是代理边界，不依赖真实 GitCode：
-1. Basic Auth 解析/拒绝；
-2. 客户端 tko_ 不出现在上游 Authorization，上游拿到 bot PAT；
-3. info/refs、upload-pack、receive-pack 的 method/path/body 转发；
-4. `.git` 后缀、provider 前缀、服务名白名单。
-"""
 from __future__ import annotations
 
 import base64
@@ -42,7 +34,6 @@ def test_basic_password_parses_token():
 
 
 def test_four_process_mgmt_app_exposes_git_proxy():
-    """P0-1 回归：代理只挂在单体 main.py 时，四进程 3000 实测 404。"""
     from fastapi.testclient import TestClient
     from src.api.grape_server import app as role_app
 
@@ -55,7 +46,6 @@ def test_four_process_mgmt_app_exposes_git_proxy():
 
 
 def test_empty_upstream_token_does_not_send_basic_auth():
-    """公开仓匿名读：空 token 不能发 Basic x-access-token:，否则 GitCode 401。"""
     from starlette.requests import Request
 
     req = Request({"type": "http", "headers": []})

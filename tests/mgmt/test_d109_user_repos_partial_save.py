@@ -1,10 +1,3 @@
-"""user_repos 缓存的部分刷新守卫（2026-11-14 实锤：gitee 刷新把 gitcode/github 缓存抹掉）。
-
-`save_user_repos` 原是「先删全部再写」；某个平台拉取失败（401/网络）时，它自己的缓存
-会被其他平台的刷新连带删掉——用户明明有 81 个仓库，界面上只剩 7 个。
-
-守卫：给定 providers 时只替换这些平台的行，其余平台原样保留；不给则保持全量覆盖语义。
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -48,7 +41,6 @@ def _setup(tmp_path, monkeypatch):
 
     _fake = _FakeDB(conn)
     monkeypatch.setattr(udb, "db", _fake, raising=False)
-    # 2026-11-16 rebase 后写路径统一走 _mg_db 域代理（基线归位），必须一并替换
     monkeypatch.setattr(udb, "_mg_db", _fake, raising=False)
     monkeypatch.setattr(udb, "db_lock", threading.RLock(), raising=False)
     return conn, udb
@@ -56,7 +48,6 @@ def _setup(tmp_path, monkeypatch):
 
 def test_partial_save_keeps_other_platforms(tmp_path, monkeypatch):
     conn, udb = _setup(tmp_path, monkeypatch)
-    # 只刷新 gitee：旧 2 条被替换，gitcode/github 3 条必须原样保留
     udb.save_user_repos("33", [{"repo_key": "gitee:c/1", "full_name": "c/1", "owner": "c", "name": "1"}],
                         providers=["gitee"])
     keys = {r[0] for r in conn.execute("SELECT repo_key FROM user_repos WHERE user_id='33'")}
@@ -70,11 +61,6 @@ def test_full_save_still_replaces_everything(tmp_path, monkeypatch):
     assert keys == {"gitee:c/1"}, keys
 
 def test_underscore_provider_does_not_match_same_shape(tmp_path, monkeypatch):
-    """P2-6：provider 名允许下划线，而 `_` 是 LIKE 单字符通配符。
-
-    `LIKE 'a_b:%'` 会匹配 `aXb:…`（X 任意单字符）→ 误删别的平台缓存行。
-    改为 substr 前缀相等后，只替换精确前缀。
-    """
     conn, udb = _setup(tmp_path, monkeypatch)
     conn.executemany(
         "INSERT INTO user_repos (user_id, repo_key) VALUES (?,?)",

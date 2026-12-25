@@ -1,14 +1,3 @@
-"""Issue #190 单元测试：obs_key/file_path 归一化 + baseline 去重 + 迁移幂等 + 归档恢复。
-
-覆盖：
-- knowledge_obs_prefix 跨 provider 不冲突
-- knowledge_storage_key 含 provider 前缀
-- baseline 去重按 name（不依赖 file_path）
-- member obs_key 路径不重复（sync 路径）
-- 迁移函数幂等
-- 迁移步骤 0 恢复 archived=1→0
-- read_entry_content 旧格式 file_path 兜底
-"""
 import os, sys
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
@@ -19,7 +8,6 @@ from src.kernel.session_manager import db, db_lock
 
 
 class TestKnowledgeObsPrefix:
-    """knowledge_obs_prefix 和 knowledge_storage_key 格式验证"""
 
     def test_gitcode_prefix(self):
         from src.kernel.repo_key import knowledge_obs_prefix
@@ -62,15 +50,12 @@ class TestKnowledgeObsPrefix:
 
 
 class TestMemberObsKeyNoDuplication:
-    """member sync 路径 obs_key 不重复"""
 
     def test_member_obs_key_no_path_duplication(self):
-        """sync 路径提取 member/ 后拼接，不产生 owner/repo 重复"""
         from src.kernel.repo_key import knowledge_obs_prefix
         repo_key = "gitcode:mm6667/test"
         file_path = "mm6667/test/project-info/member/admin/entry.md"
         _obs_prefix = knowledge_obs_prefix(repo_key)
-        # 模拟 sync 路径逻辑
         for marker in ("member/", "agent/"):
             idx = file_path.find(marker)
             if idx >= 0:
@@ -79,19 +64,15 @@ class TestMemberObsKeyNoDuplication:
         else:
             _rel = os.path.basename(file_path)
         storage_key = f"{_obs_prefix}/{_rel}"
-        # 不含重复的 owner/repo
         assert "mm6667/test/mm6667/test" not in storage_key
         assert storage_key == "knowledge/gitcode/mm6667/test/member/admin/entry.md"
 
     def test_member_obs_key_matches_upload(self):
-        """sync 和 upload 路径生成的 obs_key 一致"""
         from src.kernel.repo_key import knowledge_obs_prefix
         repo_key = "gitcode:mm6667/test"
         username = "admin"
         filename = "entry.md"
-        # upload 路径
         upload_key = f"{knowledge_obs_prefix(repo_key)}/member/{username}/{filename}"
-        # sync 路径
         file_path = f"gitcode/mm6667/test/project-info/member/{username}/{filename}"
         _obs_prefix = knowledge_obs_prefix(repo_key)
         for marker in ("member/", "agent/"):
@@ -106,7 +87,6 @@ class TestMemberObsKeyNoDuplication:
 
 
 class TestBaselineNameMap:
-    """baseline name 映射常量"""
 
     def test_name_map_has_three_files(self):
         from src.kernel.repo_key import BASELINE_NAME_MAP
@@ -123,7 +103,6 @@ class TestBaselineNameMap:
 
 
 class TestMigrationIdempotent:
-    """迁移函数幂等性"""
 
     def setup_method(self):
         with db_lock:
@@ -140,7 +119,6 @@ class TestMigrationIdempotent:
             db.commit()
 
     def _seed_baseline_dup(self):
-        """写入两条同 repo + name 的 baseline 记录（模拟重复）"""
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -152,14 +130,12 @@ class TestMigrationIdempotent:
             db.commit()
 
     def test_dedup_keeps_max_id(self):
-        """去重保留 MAX(id)"""
         self._seed_baseline_dup()
         with db_lock:
             before = db.cursor().execute(
                 "SELECT COUNT(*) FROM agent_shared_knowledge WHERE repo_key='test-migrate-1' AND scope='baseline'"
             ).fetchone()[0]
         assert before == 2
-        # 执行迁移步骤 1 的去重逻辑
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -180,9 +156,7 @@ class TestMigrationIdempotent:
         assert after == 1
 
     def test_dedup_idempotent(self):
-        """去重执行两次，第二次 DELETE 0 行"""
         self._seed_baseline_dup()
-        # 第一次去重
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -191,7 +165,6 @@ class TestMigrationIdempotent:
                 "AND id NOT IN (SELECT MAX(id) FROM agent_shared_knowledge "
                 "WHERE scope='baseline' AND repo_key='test-migrate-1' GROUP BY repo_key, name)")
             db.commit()
-        # 第二次去重
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -207,7 +180,6 @@ class TestMigrationIdempotent:
 
 
 class TestMigrationRestoreArchived:
-    """迁移步骤 0：恢复 archived=1→0"""
 
     def setup_method(self):
         with db_lock:
@@ -228,7 +200,6 @@ class TestMigrationRestoreArchived:
                 "INSERT INTO agent_shared_knowledge (scope, repo_key, agent_type, issue_num, file_path, status, obs_key, name, archived) "
                 "VALUES ('issue', 'test-archived-1', '', 1, 'test-archived-1/issues/1/knowledge.md', 'accepted', '', 'Issue #1 知识', 1)")
             db.commit()
-        # 执行恢复
         with db_lock:
             c = db.cursor()
             c.execute("UPDATE agent_shared_knowledge SET archived=0 WHERE archived=1")
@@ -239,18 +210,15 @@ class TestMigrationRestoreArchived:
         assert archived == 0
 
     def test_restore_idempotent(self):
-        """恢复执行两次，第二次 UPDATE 0 行，不影响已恢复的记录"""
         with db_lock:
             c = db.cursor()
             c.execute(
                 "INSERT INTO agent_shared_knowledge (scope, repo_key, agent_type, issue_num, file_path, status, obs_key, name, archived) "
                 "VALUES ('issue', 'test-archived-1', '', 1, 'test-archived-1/issues/1/knowledge.md', 'accepted', '', 'Issue #1 知识', 1)")
             db.commit()
-        # 第一次恢复
         with db_lock:
             db.cursor().execute("UPDATE agent_shared_knowledge SET archived=0 WHERE archived=1")
             db.commit()
-        # 第二次恢复
         with db_lock:
             db.cursor().execute("UPDATE agent_shared_knowledge SET archived=0 WHERE archived=1")
             db.commit()
@@ -261,7 +229,6 @@ class TestMigrationRestoreArchived:
 
 
 class TestFilePathMigration:
-    """file_path 格式迁移逻辑"""
 
     def _migrate_fp(self, repo_key, file_path):
         from src.kernel.repo_key import parse_repo_key
@@ -294,7 +261,6 @@ class TestFilePathMigration:
 
 
 class TestObsKeyMigration:
-    """obs_key 格式迁移逻辑"""
 
     def _migrate_obs(self, repo_key, scope, obs_key, agent_type="", issue_num=0):
         from src.kernel.repo_key import parse_repo_key, knowledge_obs_prefix
@@ -349,7 +315,6 @@ class TestObsKeyMigration:
 
 
 class TestBackfillBeforeDedup:
-    """回填在去重之前执行的集成测试"""
 
     def setup_method(self):
         with db_lock:
@@ -366,11 +331,9 @@ class TestBackfillBeforeDedup:
             db.commit()
 
     def test_empty_name_backfill_prevents_dedup_data_loss(self):
-        """3 条 name 为空的 baseline，回填后去重不丢数据"""
         from src.kernel.repo_key import BASELINE_NAME_MAP
         with db_lock:
             c = db.cursor()
-            # 模拟老数据：3 条 baseline，name 全空，file_path 含不同文件名
             for fname, idx in [("project-graph.md", 1), ("project-capabilities.md", 2), (".metadata.json", 3)]:
                 c.execute(
                     "INSERT INTO agent_shared_knowledge (scope, repo_key, agent_type, issue_num, file_path, status, obs_key, name, description, source) "
@@ -378,7 +341,6 @@ class TestBackfillBeforeDedup:
                     (f"test-backfill-1/project-info/{fname}", f"knowledge/test/old/project-info/{fname}"))
             db.commit()
 
-            # 执行回填逻辑（模拟 step 1.5）
             from src.kernel.repo_key import BASELINE_NAME_FALLBACK, BASELINE_DESC_FALLBACK, BASELINE_DESC_MAP
             _UNIFIED_DESC = "codegraph 自动生成的项目基线知识"
             rows = c.execute(
@@ -406,7 +368,6 @@ class TestBackfillBeforeDedup:
             c.executemany("UPDATE agent_shared_knowledge SET name=?, description=? WHERE id=?", updates)
             db.commit()
 
-            # 执行去重（模拟 step 2）
             c.execute(
                 "DELETE FROM agent_shared_knowledge WHERE scope='baseline' AND repo_key='test-backfill-1' "
                 "AND id NOT IN (SELECT MAX(id) FROM agent_shared_knowledge "
@@ -419,7 +380,6 @@ class TestBackfillBeforeDedup:
         assert after == 3, f"expected 3 rows after backfill+dedup, got {after}"
 
     def test_unified_desc_backfill_replaces_with_per_file(self):
-        """统一 description 被回填为 per-file 描述"""
         from src.kernel.repo_key import BASELINE_NAME_MAP, BASELINE_DESC_MAP, BASELINE_NAME_FALLBACK, BASELINE_DESC_FALLBACK
         with db_lock:
             c = db.cursor()
@@ -427,7 +387,6 @@ class TestBackfillBeforeDedup:
                 "INSERT INTO agent_shared_knowledge (scope, repo_key, agent_type, issue_num, file_path, status, name, description, source) "
                 "VALUES ('baseline', 'test-backfill-2', '', 0, 'test-backfill-2/project-info/project-graph.md', 'accepted', '项目结构图谱', 'codegraph 自动生成的项目基线知识', 'system')")
             db.commit()
-            # 回填
             _UNIFIED_DESC = "codegraph 自动生成的项目基线知识"
             rows = c.execute(
                 "SELECT id, name, file_path, obs_key, description FROM agent_shared_knowledge "
@@ -444,7 +403,6 @@ class TestBackfillBeforeDedup:
         assert new_desc == "VOD 基线分析：项目代码结构图谱（模块/依赖/技术栈）"
 
     def test_idempotent_backfill_no_change_on_second_run(self):
-        """回填执行两次，第二次 0 行更新"""
         from src.kernel.repo_key import BASELINE_NAME_FALLBACK, BASELINE_DESC_FALLBACK, BASELINE_NAME_MAP, BASELINE_DESC_MAP
         with db_lock:
             c = db.cursor()
@@ -453,7 +411,6 @@ class TestBackfillBeforeDedup:
                 "VALUES ('baseline', 'test-backfill-3', '', 0, 'test-backfill-3/project-info/project-capabilities.md', 'accepted', '项目能力清单', 'VOD 基线分析：项目能力清单（功能特性/支持能力）', 'system')")
             db.commit()
             _UNIFIED_DESC = "codegraph 自动生成的项目基线知识"
-            # 第一次回填
             rows = c.execute(
                 "SELECT id FROM agent_shared_knowledge WHERE scope='baseline' AND repo_key='test-backfill-3' "
                 "AND (name IS NULL OR name = '' OR name = ? OR description = ? OR description IS NULL OR description = '')",
@@ -463,7 +420,6 @@ class TestBackfillBeforeDedup:
 
 
 class TestOrphanRefCleanup:
-    """孤儿 scene_knowledge_ref 清理"""
 
     def setup_method(self):
         with db_lock:
@@ -478,17 +434,14 @@ class TestOrphanRefCleanup:
             db.commit()
 
     def test_orphan_ref_deleted(self):
-        """孤儿 ref 被清理，有效 ref 保留"""
         with db_lock:
             c = db.cursor()
-            # 插入一条孤儿 ref（knowledge_id=-999 不存在）
             c.execute(
                 "INSERT INTO scene_knowledge_ref (knowledge_id, scene_id, agent_type, issue_num, enabled, created_by) "
                 "VALUES (-999, '', '', 0, 1, 'system')")
             db.commit()
             before = c.execute("SELECT COUNT(*) FROM scene_knowledge_ref WHERE knowledge_id < 0").fetchone()[0]
         assert before == 1
-        # 执行孤儿清理
         with db_lock:
             c = db.cursor()
             c.execute("DELETE FROM scene_knowledge_ref WHERE knowledge_id NOT IN (SELECT id FROM agent_shared_knowledge)")
@@ -498,7 +451,6 @@ class TestOrphanRefCleanup:
 
 
 class TestDeriveKnowledgeName:
-    """derive_knowledge_name 各 scope 推导规则"""
 
     def test_baseline_project_graph(self):
         from src.domains.mgmt.knowledge import derive_knowledge_name
@@ -564,7 +516,6 @@ class TestDeriveKnowledgeName:
 
 
 class TestLocalfs:
-    """localfs 原子写入 + 路径安全"""
 
     def test_write_text_roundtrip(self, tmp_path):
         from src.kernel.localfs import write_text, read_text
@@ -624,7 +575,6 @@ class TestLocalfs:
 
 
 class TestRejectedDedupNameCondition:
-    """rejected 查重加 name 条件——同 repo 不同 name 的 baseline 不互斥"""
 
     def setup_method(self):
         with db_lock:
@@ -641,22 +591,18 @@ class TestRejectedDedupNameCondition:
             db.commit()
 
     def test_different_name_not_blocked(self):
-        """同 repo 同 scope 不同 name 的两条记录都能 INSERT"""
         with db_lock:
             c = db.cursor()
-            # 第一条：name='项目结构图谱'
             c.execute(
                 "INSERT INTO agent_shared_knowledge (scope, repo_key, agent_type, issue_num, file_path, status, name, source) "
                 "VALUES ('baseline', 'test-rejected-1', '', 0, 'test/project-graph.md', 'rejected', '项目结构图谱', 'system')")
             db.commit()
-            # 模拟 rejected 查重：加 name 条件
             existing = c.execute(
                 "SELECT id FROM agent_shared_knowledge "
                 "WHERE repo_key=? AND scope=? AND agent_type=? AND issue_num=? AND name=?",
                 ("test-rejected-1", "baseline", "", 0, "项目能力清单")
             ).fetchone()
             assert existing is None, "不同 name 不应匹配到已有记录"
-            # 第二条：name='项目能力清单' 应该能 INSERT
             c.execute(
                 "INSERT INTO agent_shared_knowledge (scope, repo_key, agent_type, issue_num, file_path, status, name, source) "
                 "VALUES ('baseline', 'test-rejected-1', '', 0, 'test/project-capabilities.md', 'rejected', '项目能力清单', 'system')")
@@ -667,7 +613,6 @@ class TestRejectedDedupNameCondition:
         assert count == 2
 
     def test_same_name_blocked(self):
-        """同 repo 同 scope 同 name 的第二条被跳过"""
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -683,7 +628,6 @@ class TestRejectedDedupNameCondition:
 
 
 class TestDeriveKnowledgeDescription:
-    """derive_knowledge_description 各 scope 推导规则"""
 
     def test_baseline_project_graph(self):
         from src.domains.mgmt.knowledge import derive_knowledge_description

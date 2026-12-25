@@ -1,14 +1,3 @@
-"""Issue #7163: pre-run input sinking + executor idempotent replay regression.
-
-Covers the Spec acceptance at the shared contract the runtime wires in:
-
-1. engine pre-run consumes an input, sinks it, and the independent executor
-   replays the same run with exit 0 instead of exit 3;
-2. a still-missing input keeps the executor's original exit 3;
-3. large inputs go to the deterministic reference form and resolve back;
-4. a broken reference is a distinct failure, not a normal "input absent";
-5. the atomic replace never lets a reader see a half-written input.json.
-"""
 import json
 import os
 import sys
@@ -36,7 +25,6 @@ def _read_json(path):
 
 
 def _executor_exit(run_dir):
-    """Mirror clean-coding's entry: exit 3 only when the input is truly absent."""
     try:
         ris.load_run_input(run_dir)
     except ria.RunInputMissing:
@@ -227,7 +215,7 @@ class TestAtomicWrite:
             barrier.wait()
             try:
                 ris.sink_run_input(run_dir, source_path=input_file)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 failures.append(exc)
 
         def _read():

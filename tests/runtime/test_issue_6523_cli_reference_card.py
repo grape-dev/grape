@@ -1,12 +1,3 @@
-"""Issue #6523：soul-only 节点物化职责 CLI 命令卡（worker + direct 两链）。
-
-看护点：
-- soul-only（skill 空 + Soul 标记）→ 卡落到 ``<skills>/.skills/_cli-reference/``，
-  prompt 恰一行指针，DEVOPS_SKILLS_DIR 注入；
-- skill 节点 / 老场景（无 Soul）→ 零卡、零指针，prompt 逐字节不变；
-- 缺资产 → 降级不阻断，日志留痕 ``cli_reference_card_missing``；
-- direct 链同样覆盖，且复用 unbound 技能一致性结论。
-"""
 import json
 import logging
 import os

@@ -1,4 +1,3 @@
-"""security_rotation.plan — split module (facade: src.kernel.security_rotation)."""
 from __future__ import annotations
 
 import copy
@@ -47,7 +46,6 @@ def _plan_rotate_block(cfg: dict, block: dict, domain: str, now: datetime,
     _pending_kid = (state.get("pending") or {}).get("kid")
     if (isinstance(_pending_kid, str) and _pending_kid
             and _pending_kid != current and _pending_kid in pool):
-        # 单机原子轮换清理遗留 pending：staged kid 从未签发，直接移除避免孤儿
         pool.pop(_pending_kid, None)
         retire.pop(_pending_kid, None)
     new_kid = _generate_kid(domain, now, set(pool) | set(retire))
@@ -60,7 +58,7 @@ def _plan_rotate_block(cfg: dict, block: dict, domain: str, now: datetime,
     pool[new_kid] = new_secret
     _write_domain_fields(block, pool, new_kid, retire)
     block["last_rotated_at"] = _iso(now)
-    _clear_pending(block)  # 原子轮换完成，清理任何遗留 pending
+    _clear_pending(block)
     interval_seconds = policy_domain["interval_seconds"]
     return {
         "old_kid": current,
@@ -243,7 +241,6 @@ def _plan_run_due(cfg: dict, now: datetime) -> tuple[dict, dict, bool]:
 
 
 def _validate_write_config(cfg: dict, modified_domains: list[str]) -> None:
-    """写入前校验：策略结构合法 + 被修改域池/current/运行态时间全部可解析。"""
     _parse_rotation_policy(cfg)
     for domain in modified_domains:
         block = cfg.get(domain)
@@ -424,11 +421,6 @@ def _shared_plan_finalize(work: dict, domain: str, block: dict, state: dict,
 
 def _shared_plan(work: dict, domain: str, now: datetime, policy: dict,
                  op: str) -> tuple[str, dict, str | None]:
-    """shared 域计划：返回 (kind, info, pending_error)。
-
-    kind: stage（已写 pending 待 finalize）/ done / pending / pending_invalid。
-    op: auto / rotate / prune。
-    """
     dp = policy["domains"][domain]
     block = work.get(domain)
     if op == "auto":
@@ -497,11 +489,6 @@ def _shared_finalize_after_stage(work: dict, domain: str, finalize_at: datetime,
                                  policy: dict, *,
                                  expected_kid: str | None = None
                                  ) -> tuple[str, dict | None, str | None]:
-    """阶段2：重读校验 pending；返回 (kind, info, error)，kind=finalize/pending_invalid/missing。
-
-    校验失败时清理孤儿 staged key（pending_kid 与本次 expected_kid，非 current），
-    pending_invalid 由调用方写回清理结果后报错；不切换 current。
-    """
     block = work.get(domain)
     if not isinstance(block, dict):
         return "missing", None, f"{domain} 配置块已消失，无法 finalize"
@@ -565,7 +552,6 @@ def _combine_stage_finalize(stage: dict, final: dict, *, dry_run: bool) -> dict:
 
 
 def _shared_auto_has_work(cfg: dict, policy: dict, now: datetime) -> bool:
-    """shared 自动运行是否需要写配置（基线/轮换/恢复/prune）；只读预检。"""
     if not _rotation_armed(policy):
         return False
     for domain in DOMAINS:

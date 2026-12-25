@@ -1,4 +1,3 @@
-"""D109 读路径回切（§16 #1）：表就绪 → 读表；未就绪/失败 → 回落文件+meta。"""
 from __future__ import annotations
 
 import pytest
@@ -25,7 +24,6 @@ def engine_with_data():
         {"name": "GiteeTable", "auth_url": "https://tbl/auth", "scope": "user_info", "pkce_enabled": False},
         canonical_hash({"name": "GiteeTable"}),
     )
-    # 用真实平台卡的完整字段（build_platform_card 对枚举字段 fail-closed，空串会被整卡拒绝）
     import json
     import pathlib
     raw_card = json.loads(
@@ -49,9 +47,6 @@ def table_ready(engine_with_data, monkeypatch):
     monkeypatch.setattr(engine_mod, "get_engine", lambda: engine_with_data)
     monkeypatch.setattr(importer, "is_table_backed", lambda: True)
 
-    # 2026-11-16（三库四进程边界）：runtime 读平台卡改为走 mgmt public 跨域原语。
-    # 本用例验证的是「表有行 → 卡取自表行」，所以把边界原语桩成从本 fixture 的
-    # 平台对象表读（等价于 mgmt 库里已有行），不改变被测的建卡逻辑。
     def _cards(enabled_only: bool = True):
         from sqlalchemy.orm import Session
 
@@ -81,7 +76,7 @@ def test_repo_platform_read_from_table(table_ready):
     assert card is not None
     assert card.name == "GiteePlatTable"
     assert card.host == "tbl.gitee.io"
-    assert card.bot_username == "tblbot"  # 来自平台行（原 caps 字段已并入 grape_t_repo_platforms）
+    assert card.bot_username == "tblbot"
 
 
 def test_falls_back_to_files_when_table_not_ready(monkeypatch):
@@ -97,7 +92,6 @@ def test_falls_back_to_files_when_table_not_ready(monkeypatch):
 
 
 def test_table_read_failure_is_fail_open(monkeypatch):
-    """读表抛错 → 回落文件，不抛空、不让登录挂。"""
     from src.domains.mgmt.auth import providers
     from src.domains.platform import importer
 
@@ -114,10 +108,6 @@ def test_table_read_failure_is_fail_open(monkeypatch):
 
 
 def test_capabilities_include_pure_login_channel(monkeypatch):
-    """能力视图必须含纯登录渠道（huawei：login=T / configured=F / hosting=F）。
-
-    反证：known_providers() 只取「平台卡 ∪ 表内平台」时这里必红——huawei 两张表都没有。
-    """
     from src.domains.mgmt.auth import providers
     from src.domains.platform import capabilities, importer
 
@@ -131,7 +121,6 @@ def test_capabilities_include_pure_login_channel(monkeypatch):
 
 
 def test_capabilities_login_falls_back_when_tables_not_ready(monkeypatch):
-    """MySQL 后端第一批不建表 → 所有派生都走回落，login 不能因此全变 False。"""
     from src.domains.mgmt.auth import providers
     from src.domains.platform import capabilities, importer
 

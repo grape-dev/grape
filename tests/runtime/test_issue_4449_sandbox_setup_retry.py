@@ -1,18 +1,3 @@
-"""Issue #4449：云沙箱建箱容量类失败（130597）reason 归类 + 退避重试 + 容量预检。
-
-Mock 策略与 #403 用例一致：threading.Timer 以替身捕获（不启动真线程）、DB 走测试 SQLite、
-不触真实沙箱/provider。覆盖：
-- reason 分类（130597/no more resource、quota、模板/凭据、兜底）
-- 文案 `[reason=...]` / `[retry_exhausted]` 往返
-- 5s/15s/45s 梯度（≤3 次，env 可调）
-- fail_task 接入：容量类 → 不判死 + Timer 回队；非容量类 → 直接 failed
-- 耗尽 → retry_exhausted 记录 + 告警 + 结论摘要
-- `_requeue_for_retry` 字段复位 + 事件回 pending
-- `requeue_task(force=True)` 跳过 #1071 活跃度守卫（容量预检排队）
-- engine-probe 批内 3/8/15 退避不被本机制叠加（源码守卫）
-- `alerts_sandbox_setup_metrics` 按 reason/provider 聚合
-- 告警种子规则阈值（5min ≥2，可配）
-"""
 import json
 import os
 import sys
@@ -32,7 +17,6 @@ PROVIDER = "test-platform"
 
 
 class _FakeTimer:
-    """替身 threading.Timer：记录 (delay, fn, args)，不启动线程。"""
 
     fired = []
 
@@ -112,7 +96,6 @@ def _stats_entry():
     return None
 
 
-# ── 分类 ──────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("text,reason,retryable", [
     ("sandbox setup failed: CubeMaster returned error code 130597: no more resource",
@@ -121,8 +104,6 @@ def _stats_entry():
     ("resource exhausted on provider", ssr.REASON_NO_MORE_RESOURCE, True),
     ("quota exceeded for tenant", ssr.REASON_QUOTA_EXCEEDED, True),
     ("insufficient quota", ssr.REASON_QUOTA_EXCEEDED, True),
-    # 模板缺失是 provider 作用域失效，不是任务配置错误——应换引擎重试，
-    # 不再按 user_config 直接判死。
     ("template tpl-qa not found", ssr.REASON_PROVIDER_TEMPLATE, True),
     ("no such template: x", ssr.REASON_PROVIDER_TEMPLATE, True),
     ("template provider template unavailable: pid=x", ssr.REASON_PROVIDER_TEMPLATE, True),
@@ -138,13 +119,11 @@ def test_classify_setup_error(text, reason, retryable):
 
 
 def test_provider_template_wins_over_capacity_words():
-    """模板失效归因 provider 作用域：文案带 resource 字样也不得判成容量类退避。"""
     cls = ssr.classify_setup_error("template not found: resource pool unknown")
     assert cls["reason"] == ssr.REASON_PROVIDER_TEMPLATE
     assert cls["reason"] not in ssr.RETRYABLE_REASONS
 
 
-# ── 文案往返 ──────────────────────────────────────────────────
 
 def test_format_and_parse_roundtrip():
     text = ssr.format_setup_error(RuntimeError("CubeMaster 130597: no more resource"),
@@ -161,7 +140,6 @@ def test_parse_setup_reason_ignores_non_setup_errors():
     assert ssr.parse_setup_reason("") == ""
 
 
-# ── 退避梯度 ──────────────────────────────────────────────────
 
 def test_default_backoffs_5_15_45():
     assert ssr.retry_backoffs() == [5, 15, 45]
@@ -177,16 +155,14 @@ def test_backoffs_env_override(monkeypatch):
     assert ssr.retry_backoffs() == [5, 15, 45]
 
 
-# ── fail_task 接入：容量类 → 不判死 + 回队 ────────────────────
 
 def test_fail_task_capacity_error_schedules_retry():
     _seed_task()
     svc.fail_task(TID, "sandbox setup failed: CubeMaster returned error code 130597: "
                        "no more resource [reason=no_more_resource]", exit_code=-1)
     row = _task_row()
-    # 未判死（仍是 running，等 Timer 回队）
     assert row[0] == "running"
-    assert row[4] is None                       # exit_code 未被写
+    assert row[4] is None
     assert _FakeTimer.fired and _FakeTimer.fired[0][0] == 5
     st = _stats_entry()
     assert st and st["reason"] == ssr.REASON_NO_MORE_RESOURCE
@@ -210,7 +186,6 @@ def _set_stats_retry_count(n):
 
 
 def test_fail_task_backoff_ladder_5_15_45():
-    """第 1/2/3 次失败分别按 5s/15s/45s 安排（≤3 次）。"""
     for retries_done, expected in ((0, 5), (1, 15), (2, 45)):
         _FakeTimer.fired.clear()
         _clean()
@@ -234,14 +209,12 @@ def test_fail_task_non_retryable_goes_failed_with_reason():
 
 
 def test_fail_task_non_setup_error_untouched():
-    """非建箱失败不进入本机制（普通业务失败语义不变）。"""
     _seed_task()
     svc.fail_task(TID, "engine exit_code=1, errors: boom", exit_code=1)
     assert _task_row()[0] == "failed"
     assert _stats_entry() is None and not _FakeTimer.fired
 
 
-# ── 耗尽 ─────────────────────────────────────────────────────
 
 def test_retry_exhausted_writes_record_and_summary(caplog):
     _seed_task(errors=[{
@@ -253,7 +226,7 @@ def test_retry_exhausted_writes_record_and_summary(caplog):
     svc.fail_task(TID, "sandbox setup failed: no more resource [retry_exhausted] "
                        "[reason=no_more_resource]", exit_code=-1)
     row = _task_row()
-    assert row[0] == "failed"                 # 耗尽 → 判死
+    assert row[0] == "failed"
     assert not _FakeTimer.fired
     codes = [e.get("error_code") for e in _task_errors() if isinstance(e, dict)]
     assert ssr.EXHAUSTED_CODE in codes
@@ -273,7 +246,6 @@ def test_handle_task_failure_returns_states():
         "sandbox setup failed: no more resource [reason=no_more_resource]") == "scheduled"
 
 
-# ── 回队 ─────────────────────────────────────────────────────
 
 def test_requeue_for_retry_resets_and_event_pending():
     from src.domains.runtime.event_store import append_event
@@ -287,10 +259,10 @@ def test_requeue_for_retry_resets_and_event_pending():
     ssr._requeue_for_retry(TID, ssr.REASON_NO_MORE_RESOURCE, 1)
     row = _task_row()
     assert row[0] == "queued"
-    assert row[2] == 0 and row[3] == 0          # stream_ended / self_reported 复位
-    assert row[4] is None and row[5] == ""      # exit_code / result_text 清空
-    assert row[1] == 2                          # attempts 不动（#403 预算独立）
-    assert row[7] > "2020-01-01"                # created_at 推到队尾
+    assert row[2] == 0 and row[3] == 0
+    assert row[4] is None and row[5] == ""
+    assert row[1] == 2
+    assert row[7] > "2020-01-01"
     with db_lock:
         ev = db.cursor().execute("SELECT status, result FROM events WHERE seq=?", (seq,)).fetchone()
     assert ev and ev[0] == "pending" and "自动重试" in (ev[1] or "")
@@ -302,7 +274,6 @@ def test_requeue_for_retry_skips_terminal_task():
     assert _task_row()[0] == "cancelled"
 
 
-# ── 容量预检回队：force 跳过活跃度守卫 ───────────────────────
 
 def test_requeue_task_force_bypasses_activity_guard():
     _seed_task()
@@ -313,28 +284,22 @@ def test_requeue_task_force_bypasses_activity_guard():
             "VALUES (?, 1, 'log', '', 'claim', '', '', "
             "strftime('%Y-%m-%dT%H:%M:%f+00:00','now'))", (TID,))
         db.commit()
-    # 非 force：活跃度守卫拒收（#1071 既有语义不变）
     assert svc.requeue_task(TID) is False
     assert _task_row()[0] == "running"
-    # force：预检排队场景必须回队
     assert svc.requeue_task(TID, force=True) is True
     row = _task_row()
     assert row[0] == "queued" and row[7] > "2020-01-01"
 
 
 def test_requeue_task_force_run_token_guard():
-    """force 回队的代次条件：run_token 匹配才回队；代次已变（任务被重新 claim）不回队。"""
     _seed_task(event_seq=None)
-    gen = "2020-01-01T00:00:00+00:00"          # = 种子任务认领时刻 started_at
-    # 代次不匹配（旧实例的 requeue 重试）→ 不回队
+    gen = "2020-01-01T00:00:00+00:00"
     assert svc.requeue_task(TID, force=True, expect_started_at="2026-11-26T12:00:00+00:00") is False
     assert _task_row()[0] == "running"
-    # 代次匹配 → 回队
     assert svc.requeue_task(TID, force=True, expect_started_at=gen) is True
     assert _task_row()[0] == "queued"
 
 
-# ── 指标聚合 ─────────────────────────────────────────────────
 
 def test_alerts_sandbox_setup_metrics_by_reason_provider():
     from src.domains.runtime import public as rt_public
@@ -365,21 +330,17 @@ def test_seed_rule_sandbox_setup_failed_threshold_2_and_triggers():
     rule = next(r for r in obs_alerts.SEED_RULES if r["name"] == "sandbox_setup_failed")
     assert rule["metric"] == "sandbox_setup_failed"
     assert rule["threshold"] == 2 and rule["window_sec"] == 300
-    # 验收口径「5 分钟 ≥2 次」：比较语义必须真的是 >=（旧 gt 是 v>t → 2 次不触发）
     assert rule["comparator"] == "gte"
     _cmp = obs_alerts._COMPARATORS[rule["comparator"]]
-    assert _cmp(1, rule["threshold"]) is False     # 1 次不触发
-    assert _cmp(2, rule["threshold"]) is True      # 2 次触发
+    assert _cmp(1, rule["threshold"]) is False
+    assert _cmp(2, rule["threshold"]) is True
     exh = next(r for r in obs_alerts.SEED_RULES
                if r["name"] == "sandbox_setup_retry_exhausted")
     assert exh["metric"] == "sandbox_setup_retry_exhausted"
 
 
-# ── 在途幂等（重复失败上报）──────────────────────────────────
 
 def test_duplicate_setup_failure_reports_schedule_single_retry():
-    """同一 running 任务被重复上报建箱失败（legacy /fail 重试、补报重放）：
-    只排 1 个 Timer、retry_count 只加 1、failed_count 按尝试次数累加，且都不得判死。"""
     _seed_task()
     err = ("sandbox setup failed: CubeMaster returned error code 130597: "
            "no more resource [reason=no_more_resource]")
@@ -395,7 +356,6 @@ def test_duplicate_setup_failure_reports_schedule_single_retry():
 
 
 def test_requeue_for_retry_generation_guard_skips_reclaimed_attempt():
-    """旧 Timer 到点时任务已被重新 claim（started_at 变了）→ 不得回队，不误杀新一轮。"""
     _seed_task()
     svc.fail_task(TID, "sandbox setup failed: no more resource [reason=no_more_resource]")
     assert len(_FakeTimer.fired) == 1
@@ -410,7 +370,6 @@ def test_requeue_for_retry_generation_guard_skips_reclaimed_attempt():
 
 
 def test_requeue_for_retry_same_generation_requeues_and_releases_reservation():
-    """同代次到点 → 回队；占位清除后，新一轮失败可以再排一次（不被占位卡死）。"""
     _seed_task()
     err = "sandbox setup failed: no more resource [reason=no_more_resource]"
     svc.fail_task(TID, err)
@@ -419,7 +378,6 @@ def test_requeue_for_retry_same_generation_requeues_and_releases_reservation():
     assert _task_row()[0] == "queued"
     st = _stats_entry()
     assert st["retry_pending"] is False and st["retry_pending_until"] == ""
-    # 下一轮尝试再次失败（新代次）→ 允许再排一次
     with db_lock:
         c = db.cursor()
         c.execute("UPDATE agent_tasks SET status='running', started_at=? WHERE id=?",
@@ -431,22 +389,20 @@ def test_requeue_for_retry_same_generation_requeues_and_releases_reservation():
 
 
 def test_requeue_for_retry_accepts_dispatched_status():
-    """接收条件（running/dispatched）与回队条件对齐：dispatched 也须能回队。"""
     _seed_task(status="dispatched")
     ssr._requeue_for_retry(TID, ssr.REASON_NO_MORE_RESOURCE, 1,
                            "2020-01-01T00:00:00+00:00")
     assert _task_row()[0] == "queued"
 
 
-# ── 容量预检判定（worker 侧流控，行为级）────────────────────
 
 @pytest.mark.parametrize("active,max_sandboxes,expect", [
     (10, 10, True),
     (11, 10, True),
     (9, 10, False),
-    (3, 0, False),        # max 脏值 0 → 兜底 10，不把缺失当恒满
+    (3, 0, False),
     (10, 0, True),
-    (10, None, True),     # max 缺失 → 兜底 10
+    (10, None, True),
     ("garbage", 10, False),
 ])
 def test_precheck_should_queue(active, max_sandboxes, expect):
@@ -461,7 +417,6 @@ def test_precheck_effective_max_fallback():
 
 
 def test_precheck_default_max_env_overridable(monkeypatch):
-    """B2 临时默认口径：兜底默认 10、SANDBOX_PRECHECK_DEFAULT_MAX 可覆盖、脏值回落默认。"""
     import importlib
     import src.domains.runtime.engine.sandbox_setup_retry as _m
     monkeypatch.delenv("SANDBOX_PRECHECK_DEFAULT_MAX", raising=False)
@@ -472,11 +427,10 @@ def test_precheck_default_max_env_overridable(monkeypatch):
     monkeypatch.setenv("SANDBOX_PRECHECK_DEFAULT_MAX", "bad")
     _m3 = importlib.reload(_m)
     assert _m3.PRECHECK_DEFAULT_MAX == 10, "脏值应回落默认 10"
-    importlib.reload(_m)  # 复原（delenv 语义下 reload 即默认）
+    importlib.reload(_m)
 
 
 def test_cloud_worker_precheck_uses_helper_and_honest_log():
-    """预检分支必须走纯函数判定；回队被拒的日志不得再谎称「reporting failure」。"""
     import inspect
     from src.domains.runtime.engine import cloud_worker as cw
     cw_src = inspect.getsource(cw._cloud_execute_task)
@@ -486,20 +440,13 @@ def test_cloud_worker_precheck_uses_helper_and_honest_log():
     assert "continue fail-open" in cw_src
 
 
-# ── 回归守卫：engine-probe 批内退避不变、不叠加 ──────────────
 
 def test_engine_probe_backoff_unchanged_and_separate():
-    """engine-probe 批内 130597 退避（3/8/15）源码不变，且与本机制梯度独立不共用。
-
-    该退避实现在 `cloud_worker.main()` 的闭包 `_probe_templates_engines` 里（无法单独
-    getsource），故对整份模块源码做字面量守卫：任一处被改动即失败。
-    """
     import inspect
     from src.domains.runtime.engine import cloud_worker as cw
     src = inspect.getsource(cw)
     assert "_res_backoffs = [3, 8, 15]" in src, "engine-probe 批内 130597 退避被改动"
     assert '"130597" not in str(_pe)' in src
-    # 本机制梯度独立（5/15/45），两处不共用常量
     assert ssr.DEFAULT_BACKOFFS == (5, 15, 45)
 
 

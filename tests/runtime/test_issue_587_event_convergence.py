@@ -1,13 +1,3 @@
-"""Issue #587 测试：任务终态级联事件收敛 + A2A 去重活跃键 + 回报可观测 + 审计留痕。
-
-覆盖验收标准：
-- 任务 completed/failed/cancelled 后关联事件级联收敛（cancel_task / update_task_status 路径）
-- 指向已终态事件的同角色新交接不再被 duplicate_a2a 阻断（_has_active_a2a_event）
-- 补偿收敛入口 converge_event_to_task / POST /tasks/{id}/converge-event（幂等）
-- 回报失败可观测记录（_record_report_failure → agent_tasks.errors）
-- 终止/重派操作审计留痕（admin_action 事件含 actor/time/target/动作）
-- sweeper 超时探活：终态任务 → 事件映射收敛（cancelled 不再误标 failed）
-"""
 import json
 import time
 from datetime import datetime, timezone, timedelta
@@ -20,8 +10,6 @@ from src.domains.runtime.engine import service
 
 @pytest.fixture(autouse=True)
 def _past_restart_window(monkeypatch):
-    """Issue #4303：sweep_stuck_events_once 有以进程启动时刻为参照的重启恢复
-    窗口护栏；本文件测级联收敛逻辑本身，把窗口钉到已过期。"""
     from src.domains.runtime.engine import cleanup
     monkeypatch.setattr(cleanup, "_PROCESS_STARTED_AT", time.time() - 3600)
 
@@ -80,7 +68,6 @@ def _insert_task(task_id, event_seq, status="dispatched", exit_code=None, create
 
 
 class TestTerminalCascade:
-    """任务终态 → 事件终态级联收敛（Issue #587 核心修复）。"""
 
     def test_cancel_task_cascades_event_to_cancelled(self):
         _insert_event(5801, status="running")
@@ -108,10 +95,6 @@ class TestTerminalCascade:
         assert row[0] == "completed"
 
     def test_terminate_completed_task_converges_not_failed(self):
-        """任务已 completed、事件仍 running 时 terminate 必须收敛到 completed。
-
-        事件/需求不得被一次误点倒写成 failed，否则已发生的 A2A 交棒丢失。
-        """
         from src.domains.runtime.routes.events import terminate_event
         _insert_event(5860, status="running")
         _insert_task("task-term-done", 5860, status="completed", exit_code=0)
@@ -124,7 +107,6 @@ class TestTerminalCascade:
         assert service.get_task("task-term-done")["status"] == "completed"
 
     def test_terminate_terminal_task_does_not_rewrite_failed_task(self):
-        """任务已 failed 时 terminate 保留 failed，不额外制造一次终止终态。"""
         from src.domains.runtime.routes.events import terminate_event
         _insert_event(5861, status="running")
         _insert_task("task-term-failed", 5861, status="failed", exit_code=1)
@@ -134,7 +116,6 @@ class TestTerminalCascade:
         assert _get_event_status(5861)[0] == "failed"
 
     def test_redispatch_converges_active_event_with_completed_task(self):
-        """事件 running + 任务 completed：重派收敛而非复制任务/重发交棒。"""
         from src.domains.runtime.routes.events import redispatch_event
         _insert_event(5862, status="running")
         _insert_task("task-redisp-done", 5862, status="completed", exit_code=0)
@@ -156,7 +137,6 @@ class TestTerminalCascade:
         assert _get_event_status(5804)[0] == "cancelled"
 
     def test_terminal_event_not_overwritten_by_cascade(self):
-        # 事件已 completed（complete_task 详写路径先行）→ 级联 no-op，不覆盖
         _insert_event(5805, status="completed")
         _insert_task("task-late-1", 5805, status="running")
         service.update_task_status("task-late-1", "failed", exit_code=1)
@@ -169,11 +149,9 @@ class TestTerminalCascade:
         assert _get_event_status(5806)[0] == "running"
 
     def test_cascade_releases_event_active_guard(self):
-        """Issue #587 审查修复：级联收敛须同步释放 event_active_guard（不再靠 TTL 兜底）。"""
         from src.domains.runtime.event_store import claim_event_guard, update_event_guard_seq
         _insert_event(5807, status="running")
         _insert_task("task-guard-1", 5807, status="dispatched")
-        # 模拟派发时占用的活跃守卫（seq=0 占位后回填真实 seq）
         assert claim_event_guard(REPO, "#587", "coding")
         update_event_guard_seq(REPO, "#587", "coding", 5807)
         with db_lock:
@@ -189,7 +167,6 @@ class TestTerminalCascade:
 
 
 class TestConvergeCompensation:
-    """补偿收敛入口（converge_event_to_task + 管理端端点）：幂等、可重复调用。"""
 
     def test_converge_after_cancel(self):
         _insert_event(5811, status="running")
@@ -217,18 +194,14 @@ class TestConvergeCompensation:
     def test_endpoint_converge_event(self):
         from src.domains.runtime.routes.runtime import converge_event
         _insert_event(5814, status="running")
-        # [P1-5 2026-12-19] 端点先校验任务归属（fail-closed）：任务行必须带 owner，
-        # 否则跨账号 404。补偿入口是用户侧操作，用与调用者一致的 user_id。
         _insert_task("task-ep-1", 5814, status="cancelled", exit_code=None, user_id="1")
         res = converge_event("task-ep-1", user={"id": 1, "username": "ops", "auth_type": "session_token"})
         assert res["status"] == "converged"
         assert _get_event_status(5814)[0] == "cancelled"
 
     def test_endpoint_converge_event_writes_audit_trail(self):
-        """Issue #587 审查修复：补偿收敛端点与 terminate/redispatch 一致强制审计留痕。"""
         from src.domains.runtime.routes.runtime import converge_event
         _insert_event(5815, status="running")
-        # 同上：归属校验需要任务行 owner 与调用者一致。
         _insert_task("task-ep-2", 5815, status="failed", exit_code=1, user_id="1")
         converge_event("task-ep-2", user={"id": 1, "username": "ops-auditor", "auth_type": "session_token"})
         with db_lock:
@@ -252,7 +225,6 @@ class TestConvergeCompensation:
 
 
 class TestA2ADedupActiveKey:
-    """A2A 去重判定键 = 事件活跃(running/dispatched)；已终态事件不阻断新交接。"""
 
     def test_terminal_event_does_not_block(self):
         from src.domains.runtime.routes.webhook import _has_active_a2a_event
@@ -283,7 +255,6 @@ class TestA2ADedupActiveKey:
         assert _has_active_a2a_event(REPO, "#587", "", scene_id="scene-b") == 0
 
     def test_cascaded_cancel_releases_dedup_block(self):
-        """端到端语义：卡 running 事件经任务 cancel 级联收敛后不再阻断。"""
         from src.domains.runtime.routes.webhook import _has_active_a2a_event
         _insert_event(5825, status="running")
         _insert_task("task-e2e-1", 5825, status="dispatched")
@@ -294,7 +265,6 @@ class TestA2ADedupActiveKey:
 
 
 class TestReportFailureObservability:
-    """回报失败可观测记录（task_id/原因/重试次数）。"""
 
     def test_record_report_failure_writes_errors(self):
         _insert_task("task-rf-1", 5830, status="running")
@@ -326,7 +296,6 @@ class TestReportFailureObservability:
 
 
 class TestAdminActionAudit:
-    """管理端终止/重派操作强制审计留痕（actor/time/target_event/动作）。"""
 
     def _audit_events(self, seq):
         with db_lock:
@@ -360,7 +329,7 @@ class TestAdminActionAudit:
         try:
             redispatch_event(5841, user={"id": 1, "username": "ops-auditor", "auth_type": "session_token"})
         except Exception:
-            pass  # 重派主流程可因环境缺依赖失败，但审计留痕必须发生
+            pass
         rows = self._audit_events(5841)
         assert len(rows) > rows_before, "重派操作须写审计留痕"
         p = json.loads(rows[-1][2])
@@ -368,11 +337,9 @@ class TestAdminActionAudit:
 
 
 class TestSweeperTerminalMapping:
-    """sweeper 超时探活：最近任务已终态 → 事件按任务终态映射收敛。"""
 
     def test_sweeper_maps_cancelled_task_to_cancelled_event(self):
         from src.domains.runtime.engine.cleanup import sweep_stuck_events_once
-        # 事件 running 超时 + 最近任务已 cancelled → 事件收敛 cancelled（非 failed）
         _old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
         with db_lock:
             c = db.cursor()

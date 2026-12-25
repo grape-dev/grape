@@ -1,14 +1,3 @@
-"""Issue #6831: task enumeration caliber closes end-to-end.
-
-Proves three defects through the API seam:
-1. `runtime_tasks_list` returns `total`/`has_more` and honours `offset`, so paging
-   by `offset += limit` enumerates exactly `total` rows (no silent truncation).
-2. `runtime_machine_health_detail` states its counting window/status set/excluded
-   category and returns `last_failure_task_id` for `last_failure_at`, so the health
-   count can be traced to an enumerable task row.
-3. The same seq yields identical `runtime_id`/`engine_type` in `events_list` and
-   `events_detail` when attribution only comes from the event-side engine name.
-"""
 import os
 import sys
 
@@ -211,7 +200,6 @@ class TestMachineHealthCaliber:
               completed_at=(now - timedelta(minutes=1)).isoformat())
 
         d = admin_client.get(f"/api/runtime/admin/machine-health/{rid}").json()
-        # 平台拒绝行透明跳过连败链，last_failure 指向真实自因失败任务。
         assert d["last_failure_task_id"] == "i6831-health-self"
         assert d["failed_platform_tasks"] >= 1
 
@@ -220,7 +208,6 @@ class TestEventsAttributionConsistency:
     def test_sequenced_event_matches_between_list_and_detail(self):
         rid = _runtime("issue6831eng")
         seq = _event(6831001, "issue6831eng-cred0")
-        # runtime_id=0：归属只能由 events.runtime 实例名解析，list 旧实现会漏成 null。
         _task("i6831-seq-task", 0, status="completed", event_seq=seq)
 
         detail = client.get(f"/api/events/detail/{seq}", headers=_headers).json()

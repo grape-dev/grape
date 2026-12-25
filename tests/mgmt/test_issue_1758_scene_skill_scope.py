@@ -1,14 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #1758：场景节点技能 scope 判定收敛为单一判官。
-
-覆盖：
-  R1 判官 ``scene_skill_scope.evaluate`` 的口径（user 一律拒绝、显式 skill_id 仍需
-     校验、repo/official 放行、失效 id 回退名字、查询异常 fail-closed、显式降级）；
-  R2 四入口交叉断言：#1722 报障配置（repo 级场景 issue 节点按名引用 user 技能）
-     在保存预检 / audit / 派发门禁 / scene_precheck / detail 得到同一结论；
-  R3 400 结构化字段 skill_scope / scene_scope / rebind_candidates 可直接消费；
-  R4 保存阶段一次性返回全部冲突节点并给出可执行改绑候选。
-"""
 import json
 import os
 import sys
@@ -16,11 +5,11 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
-from fastapi import HTTPException  # noqa: E402
+import pytest
+from fastapi import HTTPException
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.mgmt.pipeline_config import (  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.mgmt.pipeline_config import (
     create_custom_scene, invalidate_scene_cache)
 
 
@@ -69,7 +58,6 @@ def _cleanup(repo_key, scene_id):
 
 
 class TestEvaluate:
-    """R1：单一判官口径。"""
 
     def test_user_scope_rejected_even_for_owner(self):
         from src.api.scene_skill_scope import evaluate
@@ -89,7 +77,6 @@ class TestEvaluate:
             _rm_skill(s)
 
     def test_explicit_user_skill_id_is_allowed(self):
-        """Issue #4041：显式有效 skill_id 的 user 档技能放行（按名仍拒绝）。"""
         from src.api.scene_skill_scope import evaluate
         repo = _repo_key()
         s = f"usk1758_{_unique()}"
@@ -204,7 +191,6 @@ class TestEvaluate:
 
 
 class TestFourEntryConsistency:
-    """R2：四入口（保存/audit/派发/precheck + detail）交叉断言。"""
 
     def _setup(self):
         repo = _repo_key()
@@ -227,7 +213,6 @@ class TestFourEntryConsistency:
 
         repo, scene_id, s_user, s_repo, nodes = self._setup()
         try:
-            # 1) 保存/apply 预检 → 400，含结构化字段与改绑候选
             with pytest.raises(HTTPException) as ei:
                 _validate_scene_skill_scope(nodes, repo)
             detail = ei.value.detail
@@ -239,7 +224,6 @@ class TestFourEntryConsistency:
             assert any(c["skill_name"] == s_repo
                        for c in detail["rebind_candidates"])
 
-            # 2) audit 只读体检 → 同一冲突
             audit = audit_scene_skill_scope(repo=repo, limit=200, user={})
             assert audit["total_conflicts"] == 1
             av = audit["violations"][0]
@@ -248,20 +232,17 @@ class TestFourEntryConsistency:
             assert av["expected_scope"] == "repo"
             assert any(c["skill_name"] == s_repo for c in av["suggested_skills"])
 
-            # 3) 派发门禁 → ok=False，reason 与判官一致
             info = _evaluate_skill_scope(s_user, repo)
             assert info["ok"] is False
             assert info["actual_scope"] == "user"
             assert "scope 不匹配" in info["reason"]
 
-            # 4) scene_precheck → skill_unresolvable
             pc = scene_precheck.precheck_scene(
                 scene_id, repo, {"username": "alice", "id": "1"})
             assert pc["ok"] is False
             assert any(p["reason_code"] == "skill_unresolvable"
                        for p in pc["problems"])
 
-            # 5) detail → resolvable=false，reason 同一口径
             scene_detail = get_scene_detail(
                 scene_id, repo=repo.split(":", 1)[-1],
                 user={"username": "alice", "id": 1})
@@ -296,7 +277,6 @@ class TestFourEntryConsistency:
             _rm_skill(s2)
 
     def test_rebind_candidates_follow_node_role_not_display_tag(self):
-        """回归 QA 审查 AC2：tag 为展示名（非 agent_type）时仍能给出改绑候选。"""
         from src.domains.mgmt.routes.scenes import (
             _validate_scene_skill_scope, audit_scene_skill_scope)
         from src.api.scene_skill_scope import evaluate
@@ -330,7 +310,6 @@ class TestFourEntryConsistency:
 
 
 class TestA2A400StructuredFields:
-    """R3：a2a 派发失败 400 结构化字段。"""
 
     def test_fail_event_result_carries_scope_fields(self):
         from src.domains.runtime.pipeline.event_pipeline import _fail_skill_resolve_event
@@ -362,7 +341,6 @@ class TestA2A400StructuredFields:
             _rm_skill(s)
 
     def test_a2a_endpoint_returns_structured_scope_fields(self, monkeypatch):
-        """真实 /api/a2a 端点：issue 场景覆盖被 scope 判官拒绝 → 400 结构化字段。"""
         from fastapi.testclient import TestClient
         from src.api.main import app
         from src.api.deps import get_user_or_none

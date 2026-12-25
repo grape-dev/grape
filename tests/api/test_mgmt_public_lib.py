@@ -1,4 +1,3 @@
-"""mgmt.public 单测：允许列表、SQL 组装、封装函数、health。"""
 import contextlib
 
 import pytest
@@ -36,8 +35,6 @@ def install(monkeypatch, cur):
         yield cur
 
     monkeypatch.setattr(db_registry, "cursor", _ctx)
-    # 实现里「无自有 DSN → 回退进程主库」的分支会绕过 db_registry.cursor，
-    # 这里显式声明自有 DSN，测试对象仍是 SQL 组装与封装逻辑本身。
     monkeypatch.setattr(db_registry, "uses_own_dsn", lambda domain: True)
     return cur
 
@@ -49,7 +46,7 @@ def test_unknown_table_rejected():
 
 def test_unknown_column_rejected():
     with pytest.raises(ValueError):
-        mg.fetch_rows("managed_repos", ["id"])       # 该表没有 id 列
+        mg.fetch_rows("managed_repos", ["id"])
 
 
 def test_fetch_rows_sql_and_params(monkeypatch):
@@ -85,7 +82,7 @@ def test_mapping_helpers(monkeypatch):
     assert mg.get_feishu_open_id("u1") == "oid"
 
     install(monkeypatch, FakeCursor(rows=[("u2",), ("u1",), ("u1",)]))
-    assert mg.list_all_user_ids() == ["u1", "u2"]     # 去重 + 排序
+    assert mg.list_all_user_ids() == ["u1", "u2"]
 
 
 def test_health_ok_and_fail(monkeypatch):

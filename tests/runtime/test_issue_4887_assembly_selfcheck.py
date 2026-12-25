@@ -1,20 +1,10 @@
-"""Issue #4887：A2A 装配自检 / 异常归因 / 导入 fail-fast 回归。
-
-覆盖：
-- 启动期装配自检：端口缺失 / 运行进程模块缺失的结构化报告与 fail-fast；
-- 异常归因：PortNotBound → 端口名，ModuleNotFoundError → 模块名，首帧可读；
-- failure_info 复用扩展字段（module/port/first_frame）且对外结构兼容；
-- 通用 ``Unexpected server error`` 归为 UpstreamServerError；
-- worker MANIFEST 覆盖 ``src.domains.runtime.pipeline_status``（打包期 fail-fast）；
-- A2A 入口派发前预检：无装配能力时结构化 503，不再请求期抛 PortNotBound。
-"""
 
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import pytest  # noqa: E402
+import pytest
 
 
 def _bound(monkeypatch, names):
@@ -69,7 +59,6 @@ class TestAssemblySelfcheck:
         info2 = sc.attribution_for_exception(mod_exc)
         assert info2["module"] == "src.domains.runtime.pipeline_status"
         assert info2["error_type"] == "ModuleNotFoundError"
-        # ModuleNotFoundError 自带 .name（模块名），不得被兜底成 port。
         assert "port" not in info2
 
         name_exc = NameError("name 'x' is not defined")
@@ -125,7 +114,6 @@ class TestWorkerPackageManifest:
         from src.kernel import worker_package as wp
 
         assert "src/domains/runtime/pipeline_status.py" in wp.MANIFEST
-        # 覆盖校验本身不应抛错（缺项时打包 fail-fast）。
         wp.assert_worker_import_coverage()
 
     def test_coverage_guard_rejects_missing_entry(self):
@@ -135,16 +123,10 @@ class TestWorkerPackageManifest:
             wp.assert_worker_import_coverage(manifest=["src/__init__.py"])
 
     def test_manifest_covers_contracts_wiring(self):
-        """Issue #4484（承 #4218）：守卫钩子内端口自愈的入口模块必须随包下发。
-
-        守卫进程懒加载 ``src.api.contracts_wiring`` 来绑定 pipeline 端口，漏列时
-        钩子恒 cannot-verify，默认 fail-closed 会阻断全部 ``grape git push``。
-        """
         from src.kernel import worker_package as wp
 
         assert "src/api/contracts_wiring.py" in wp.MANIFEST
         assert "src.api.contracts_wiring" in wp.WORKER_REQUIRED_IMPORTS
-        # 缺该条目时打包期 fail-fast 必须报错（不能等运行期 ModuleNotFoundError）。
         with pytest.raises(RuntimeError, match="contracts_wiring"):
             wp.assert_worker_import_coverage(
                 manifest=[m for m in wp.MANIFEST if m != "src/api/contracts_wiring.py"])
@@ -180,7 +162,6 @@ class TestRequireCardAttribution:
         monkeypatch.setattr(base._vcs_cards, "get_platform_card", _boom)
         with pytest.raises(PortNotBound) as ei:
             base._require_card("gitcode")
-        # 直接透传原异常，不再包一层并写「端口可能已绑定」。
         assert ei.value is original
         assert "端口可能已绑定" not in str(ei.value)
 
@@ -210,8 +191,6 @@ class TestA2AAssemblyPreflight:
         }
 
     def test_preflight_rejects_with_structured_failure(self, monkeypatch):
-        # 先导入 app（import 期 init_process_db 会跑真实自检），再替换 check_assembly，
-        # 否则 monkeypatch 的失败报告会让应用导入期直接 SystemExit。
         client = self._client()
         import src.kernel.assembly_selfcheck as sc
 

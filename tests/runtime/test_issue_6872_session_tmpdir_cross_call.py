@@ -1,16 +1,3 @@
-"""Issue #6872：`TASK_TMPDIR`/`SESSION_DIR` 在两次工具调用之间被清空。
-
-缺陷可分两段：注入决策没有落到跨调用可见的事实源（任务环境文件），且执行准备阶段
-只校验一次，跨 bash 块的私有 tmpfs / 每次调用新命名空间没有在调用前复校验。
-
-本用例覆盖增量验收 A1–A6：
-- A1 任务环境文件含 TASK_TMPDIR/SESSION_DIR/scope/fallback 且值与真实目录一致；
-- A2 每次 shell 调用前复校验，声明目录消失即切换并回写状态；
-- A3 切换产结构化告警（task_id + 原路径 + 新路径 + 原因）；回退目录也不可建时同口径告警；
-- A4 注入根与 worker 临时根一致（不硬编码 /tmp）；
-- A5 tmpfs 判定不依赖 GRAPE_AGENT_SANDBOX（`stat -f` 文件系统类型）；
-- A6 连续三次调用 + 一次后台任务读到同值、路径可读；切换目录按清理白名单可回收。
-"""
 import os
 import shlex
 import subprocess
@@ -33,7 +20,6 @@ def _expected_workspace_tmp(workspace, task_id):
 
 
 def _source_env_file(path, extra_script="", path_prefix=""):
-    """在独立 shell 里 source 任务环境文件，模拟一次工具调用进程。"""
     script = ". %s; %s" % (path, extra_script)
     env = dict(os.environ)
     if path_prefix:
@@ -43,7 +29,6 @@ def _source_env_file(path, extra_script="", path_prefix=""):
 
 
 def _fake_tmpfs_stat(tmp_path):
-    """PATH 前置一个只报 tmpfs 的假 `stat`——tmpfs 分支在任何文件系统上都可红。"""
     bindir = tmp_path / "fakebin"
     bindir.mkdir()
     stat = bindir / "stat"
@@ -92,12 +77,10 @@ def test_fact_items_and_env_file_carry_decision(tmp_path, monkeypatch):
     assert "GRAPE_SESSION_TMPDIR_FALLBACK" in body
     assert "re-verify session tmpdir before every shell tool call" in body
 
-    # 无敏感变量时也必须生成文件（guard 依赖它经 BASH_ENV 生效）。
     assert out.get("BASH_ENV") == path
 
 
 def test_aishell_prepare_env_wires_guard_without_sensitive_env(tmp_path, monkeypatch):
-    """aishell prepare_env 在无敏感任务变量时也要落文件——决策/复校验尾段靠它。"""
     from src.domains.runtime.agents.aishell_acp import AishellDshACPBackend
 
     monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
@@ -115,7 +98,6 @@ def test_aishell_prepare_env_wires_guard_without_sensitive_env(tmp_path, monkeyp
 
 
 class _FakeFileChannelBackend:
-    """替身：file-channel 后端，记录执行期任务环境文件原文（finally 清理前读取）。"""
 
     name = "aishell-dsh"
     task_env_file_channel = True
@@ -144,7 +126,6 @@ class _FakeFileChannelBackend:
 
 
 def test_stream_acp_merges_session_tmpdir_facts_into_env_file(tmp_path, monkeypatch):
-    """executor._stream_acp 把会话临时目录决策并入任务环境文件并经 BASH_ENV 下发。"""
     from src.domains.runtime.agents import executor as ex
 
     monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
@@ -174,7 +155,6 @@ def test_guard_switches_and_warns_after_declared_cleared(tmp_path, monkeypatch):
     declared = out[st.ENV_TASK_TMPDIR]
     path = tef.apply_task_env_channel(out, str(workspace), {})
 
-    # 下一次调用：声明目录在私有命名空间里已不存在。
     import shutil
     shutil.rmtree(declared)
 
@@ -195,7 +175,6 @@ def test_guard_switches_and_warns_after_declared_cleared(tmp_path, monkeypatch):
 
 
 def test_bash_env_sources_guard_on_each_call(tmp_path, monkeypatch):
-    """BASH_ENV 指向任务环境文件时，`bash -c` 每次调用前自动复校验，无需手写 source。"""
     import shutil
 
     monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
@@ -218,11 +197,6 @@ def test_bash_env_sources_guard_on_each_call(tmp_path, monkeypatch):
 
 
 def test_guard_warns_when_fallback_not_creatable(tmp_path, monkeypatch):
-    """A3 兜底：声明目录消失且工作区回退目录被占（/.tmp 是普通文件）时不得静默。
-
-    切换不可完成时仍须向 stderr 输出结构化告警（task_id/原路径/原因），
-    不允许下游 `cannot stat` 成为第一现场。
-    """
     import shutil
 
     monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
@@ -235,7 +209,7 @@ def test_guard_warns_when_fallback_not_creatable(tmp_path, monkeypatch):
     shutil.rmtree(declared)
     ws_tmp = os.path.join(str(workspace), st.WORKSPACE_TMP_DIR_NAME)
     shutil.rmtree(ws_tmp, ignore_errors=True)
-    with open(ws_tmp, "w", encoding="utf-8") as fh:   # 占位成普通文件 → mkdir 失败
+    with open(ws_tmp, "w", encoding="utf-8") as fh:
         fh.write("not a dir")
 
     proc = _source_env_file(path, 'printf "%s" "$TASK_TMPDIR"')
@@ -247,12 +221,10 @@ def test_guard_warns_when_fallback_not_creatable(tmp_path, monkeypatch):
 
 
 def test_guard_detects_tmpfs_without_sandbox_flag(tmp_path, monkeypatch):
-    """A5：探针仍在，唯一触发切换的是 `stat -f` 判定的 tmpfs（不依赖沙箱开关）。"""
     monkeypatch.delenv("GRAPE_AGENT_SANDBOX", raising=False)
     root, workspace = _dirs(tmp_path)
     env = st.inject_session_tmpdir_env({}, "t_6872_tmpfs", root=str(root))
     out = st.ensure_session_tmpdir(env, "t_6872_tmpfs", workspace=str(workspace))
-    # 探针仍在（ensure 刚写），唯一触发切换的是 stat -f 判定的 tmpfs。
     declared = out[st.ENV_TASK_TMPDIR]
     assert os.path.isfile(os.path.join(declared, st._PERSIST_PROBE_NAME))
     path = tef.apply_task_env_channel(out, str(workspace), {})
@@ -277,7 +249,6 @@ def test_three_calls_plus_background_share_persistent_dir(tmp_path, monkeypatch)
 
     anchor = "coding-46/anchor.txt"
     _source_env_file(path, 'mkdir -p "$TASK_TMPDIR/coding-46" && printf A > "$TASK_TMPDIR/%s"' % anchor)
-    # 后台任务以独立进程（nohup + 后台）写入：发起它的 shell 退出后仍运行，仍读到切好的持久路径。
     expected = _expected_workspace_tmp(workspace, "t_6872_multi")
     bg_script = tmp_path / "bg.sh"
     bg_script.write_text('printf B > "$TASK_TMPDIR/coding-46/bg.txt"\n', encoding="utf-8")
@@ -299,18 +270,11 @@ def test_three_calls_plus_background_share_persistent_dir(tmp_path, monkeypatch)
 
     assert _read(os.path.join(expected, "coding-46", "bg.txt")) == "B"
 
-    # 切换目录按清理白名单可回收（会话结束不留未跟踪目录）。
     assert st.cleanup_session_tmpdir(out, root=str(root)) is True
     assert not os.path.exists(expected)
 
 
 def test_suite_is_registered_in_ci_workflow():
-    """架构守护：本套件必须登记进 `.github/workflows/lint.yml` 逐文件白名单。
-
-    lint.yml 没有目录级兜底——新增套件不登记 = CI 零命中，本文件的跨调用复校验
-    退化后不会变红，PR 声明的用例数也无法在 CI 上复算。这条断言把「记得加 step」
-    变成硬检查（对照 #3424 的同类守护）。
-    """
     from pathlib import Path
     root = Path(__file__).resolve().parents[2]
     wf = (root / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")

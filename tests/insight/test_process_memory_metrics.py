@@ -1,11 +1,3 @@
-"""Issue #4203：进程级内存指标采样（v2/v1/无 cgroup 限额三分支 + 引擎子进程聚合）。
-
-seam（公开接口，src/domains/insight/observability/process_memory.py）：
-- install(registry) / collect_process_memory(proc_root)：5 个 gauge 拉取时采样；
-- read_vm_rss_bytes / read_cgroup_memory_limit(proc_root, sys_fs)：注入 fake /proc、
-  /sys/fs/cgroup 验证解析与无限额分支；
-- grape_process_memory_limit_unbounded：无 cgroup 限额时置 1（分支在指标上可辨）。
-"""
 import os
 import sys
 
@@ -13,12 +5,11 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import process_memory as pm  # noqa: E402
+from src.domains.insight.observability import process_memory as pm
 
 
 @pytest.fixture()
 def fake_fs(tmp_path):
-    """构造 /proc + /sys/fs/cgroup 假根，返回 (proc_root, sys_fs)。"""
     proc = tmp_path / "proc"
     sysfs = tmp_path / "sys" / "fs" / "cgroup"
     proc.mkdir(parents=True)
@@ -33,7 +24,6 @@ def _write(path, text):
 
 
 def _install_once():
-    """install 幂等 + 独立 registry，返回 registry.get_sample_value 辅助。"""
     from prometheus_client import CollectorRegistry
     reg = CollectorRegistry()
     saved = (pm._rss_gauge, pm._limit_gauge, pm._ratio_gauge,
@@ -120,17 +110,11 @@ class TestCgroupLimitV1:
 
 
 class TestCgroupMixedHybrid:
-    """混合层级：`0::` 存在但 v2 未给限额时，必须回退 v1 控制器再判定 unbounded。
-
-    QA 复审复现：v2 条目存在、根 memory.max 缺失、v1 memory.limit_in_bytes=4GiB
-    → 旧实现直接 return 0（期望 4294967296），启动自检误报 unbounded、ratio 告警不触发。
-    """
 
     def test_v2_file_missing_falls_back_to_v1(self, fake_fs):
         proc_root, sys_fs = fake_fs
         _write(os.path.join(proc_root, "self", "cgroup"),
                "0::/system.slice/grape-worker-server.service\n11:memory:/grape-worker\n")
-        # v2 memory.max 不写（缺失）→ 限额实际挂在 v1
         _write(os.path.join(sys_fs, "memory", "grape-worker",
                             "memory.limit_in_bytes"), "4294967296\n")
         assert pm.read_cgroup_memory_limit(proc_root=proc_root, sys_fs=sys_fs) == 4294967296
@@ -162,20 +146,18 @@ class TestCollectProcessMemory:
     def test_bounded_cgroup_branch(self, fake_fs, gauge, monkeypatch):
         proc_root, sys_fs = fake_fs
         monkeypatch.setenv("GRAPE_PROCESS_ROLE", "worker")
-        _make_self_status(proc_root, vm_rss_kb=1024)  # 1 MiB
+        _make_self_status(proc_root, vm_rss_kb=1024)
         _write(os.path.join(proc_root, "self", "cgroup"), "0::/\n")
-        _write(os.path.join(sys_fs, "memory.max"), str(4 * 1024 * 1024))  # 4 MiB
+        _write(os.path.join(sys_fs, "memory.max"), str(4 * 1024 * 1024))
         pm.collect_process_memory(proc_root=proc_root, sys_fs=sys_fs)
         assert gauge("grape_process_memory_rss_bytes", process="worker") == 1024 * 1024
         assert gauge("grape_process_memory_limit_bytes", process="worker") == 4 * 1024 * 1024
         assert gauge("grape_process_memory_ratio", process="worker") == pytest.approx(0.25)
         assert gauge("grape_process_memory_limit_unbounded", process="worker") == 0
     def test_unbounded_branch_marks_series(self, fake_fs, gauge, monkeypatch):
-        """无 cgroup 限额分支：limit/ratio=0 且 unbounded=1（不把没有限额伪装成 0B）。"""
         proc_root, _ = fake_fs
         monkeypatch.setenv("GRAPE_PROCESS_ROLE", "worker")
         _make_self_status(proc_root, vm_rss_kb=2048)
-        # 不写任何 cgroup 文件 → 无限额
         pm.collect_process_memory(proc_root=proc_root)
         assert gauge("grape_process_memory_rss_bytes", process="worker") == 2048 * 1024
         assert gauge("grape_process_memory_limit_bytes", process="worker") == 0
@@ -183,7 +165,6 @@ class TestCollectProcessMemory:
         assert gauge("grape_process_memory_limit_unbounded", process="worker") == 1
 
     def test_engine_children_aggregate_and_reset(self, fake_fs, gauge, monkeypatch):
-        """活跃引擎子进程按 backend 聚合；消失后显式归零（stale series 教训）。"""
         proc_root, _ = fake_fs
         monkeypatch.setenv("GRAPE_PROCESS_ROLE", "worker")
         _make_self_status(proc_root)
@@ -214,14 +195,12 @@ class TestCollectProcessMemory:
         assert gauge("grape_engine_child_rss_bytes", process="worker",
                     engine="codex") == 3 * 1024 * 1024
 
-        # 子进程消失 → 序列归零而非保留旧值
         monkeypatch.setattr(pm, "_sample_engine_children", lambda pid_status_dir="/proc": {})
         pm.collect_process_memory(proc_root=proc_root)
         assert gauge("grape_engine_child_rss_bytes", process="worker",
                     engine="codex") == 0
 
     def test_not_installed_is_noop(self, fake_fs):
-        # 未 install（_rss_gauge=None）时 collect 直接返回，不抛
         pm.collect_process_memory(proc_root=fake_fs[0])
 
 
@@ -242,7 +221,6 @@ class TestStartupSelfcheck:
         assert "unbounded" in report
 
     def test_registry_exported_via_scrape_hook(self, monkeypatch):
-        """on_metrics_scrape 挂了采样钩子：指标经 observability registry 可导出。"""
         from prometheus_client import generate_latest
         import src.domains.insight.observability as obs
         body = generate_latest(obs.registry).decode()

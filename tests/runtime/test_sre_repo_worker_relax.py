@@ -1,10 +1,3 @@
-"""sre-repo-worker-relax 约束回归 → Issue #3396 拆除后的新语义测试。
-
-Issue #3396 删除 SRE 禁广播特例（_sre_no_broadcast 及写侧/状态侧配套特判）：
-- SRE 与其他角色同走通用选择链：未绑定节点 = 广播模式（""），不再全灭（A1）。
-- 未勾 sre 也未勾 all 的引擎派发/认领两侧不可调度（A2，role_no_candidates 留痕）。
-- 场景写侧：SRE 空列表可保存、global 引擎可绑定（角色能力标签校验保留）。
-"""
 import os
 import sys
 import unittest
@@ -34,8 +27,6 @@ def _mk_cred(name, scope="global", owner_id="", owner_name="tester"):
 
 
 def _mk_engine(name, *, credential_id, cap_tags=None, scope="global", owner_id=""):
-    # Issue #3396（新基线）：远端凭据引擎需带可信执行器探活（probe_status=ok +
-    # worker_version）才能过 claim_by_tag 的 9491 幽灵引擎闸门。
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -53,14 +44,12 @@ def _mk_engine(name, *, credential_id, cap_tags=None, scope="global", owner_id="
 
 
 class TestSreNoBroadcastRemoved(unittest.TestCase):
-    """A1：SRE 禁广播拆除——未绑定节点 = 广播模式；global 池 sre/all 引擎可入池。"""
 
     def test_sre_no_broadcast_helper_deleted(self):
         self.assertFalse(hasattr(es, "_sre_no_broadcast"),
                          "Issue #3396：_sre_no_broadcast 应已删除")
 
     def test_unbound_sre_scene_broadcasts(self):
-        """SRE 节点未绑定引擎 → 返回 ""（全量广播），不再 None（禁广播全灭）。"""
         from src.domains.mgmt.pipeline_config import create_custom_scene
         try:
             create_custom_scene(scene_id="sre-relax-broadcast", name="sre-relax-broadcast",
@@ -78,7 +67,6 @@ class TestSreNoBroadcastRemoved(unittest.TestCase):
                 db.commit()
 
     def test_sre_task_claimed_by_sre_tagged_global_engine(self):
-        """A1 认领侧：勾了 sre 的 global 引擎可认领 SRE 池任务（旧约束 global 不放行）。"""
         from src.domains.runtime.engine import service
         rid = _mk_engine("opencode", credential_id=_mk_cred("sre-relax-g1"), cap_tags=["sre"])
         task = service.enqueue_task(
@@ -99,7 +87,6 @@ class TestSreNoBroadcastRemoved(unittest.TestCase):
                 db.commit()
 
     def test_sre_engine_without_cap_cannot_claim(self):
-        """A2：未勾 sre 也未勾 all 的引擎不可认领 SRE 任务。"""
         from src.domains.runtime.engine import service
         rid = _mk_engine("opencode", credential_id=_mk_cred("sre-relax-g2"), cap_tags=["coding"])
         task = service.enqueue_task(
@@ -121,7 +108,6 @@ class TestSreNoBroadcastRemoved(unittest.TestCase):
 
 
 class TestValidateSceneEngineIds(unittest.TestCase):
-    """写侧校验：SRE 特例删除（空列表可存、global 引擎可绑），角色能力校验保留。"""
 
     def _validate(self, nodes, username="alice", repo_key="gitcode:org/repo"):
         from fastapi import HTTPException
@@ -135,7 +121,6 @@ class TestValidateSceneEngineIds(unittest.TestCase):
             return str(e.detail)
 
     def test_sre_empty_list_allowed(self):
-        """Issue #3396：SRE 空列表 = 广播模式，允许保存（旧口径 400 拒绝）。"""
         self.assertIsNone(self._validate([{"tag": "sre", "enabled": True, "engine_runtime_ids": []}]))
 
     def test_sre_disabled_empty_ok(self):

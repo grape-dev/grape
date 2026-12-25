@@ -1,19 +1,3 @@
-"""Issue #4430：git-credential 的 one-shot / TTL 契约。
-
-背景（真机复验）：`GET /api/repos/{owner}/{repo}/git-credential` 自称
-「One-shot / short-lived」，但响应里的 `expires_in=600` 只是字段声明——
-换券后 +631.8s 复用同一张券 push 仍成功、同一会话连续换券返回同一值。
-
-修复口径（见 Issue Expected behavior 3，允许受限降级）：
-- 默认路径**如实描述**：返回的是上游平台 token，`expires_in` 只是客户端刷新
-  提示，不是被强制执行的 TTL（响应字段 `one_shot=false` / `ttl_enforced=false`）；
-- `one_shot=true`：本服务签发 `gcred_` 一次性券，每次换券都是新值；券只在
-  `/api/git-proxy` 兑换上游 token，代理在**鉴权层**校验 TTL 与仓库绑定——
-  超时券在到达上游前被 401 拒绝，不产生远端写入。
-
-本组用例覆盖：新值、过期拒绝且零上游调用、仓库绑定、TTL 内正常转发、
-以及默认/一次性两种响应契约的自述字段。
-"""
 from __future__ import annotations
 
 import base64
@@ -60,7 +44,6 @@ def repo_key():
     _cleanup(rk)
 
 
-# ---------------------------------------------------------------- 券的签发/校验
 def test_each_issue_returns_a_new_value(repo_key):
     a = grant.issue_git_credential(session_key="t-one", repo_key=repo_key,
                                    agent_type="coding", user_id="7")
@@ -94,7 +77,6 @@ def test_unknown_grant_is_rejected():
     assert grant.inspect_git_credential("")["status"] == "missing"
 
 
-# ---------------------------------------------------------------- 代理鉴权层
 def _patch_upstream(monkeypatch, seen: dict):
     def handler(request: httpx.Request) -> httpx.Response:
         seen["auth"] = request.headers.get("authorization", "")
@@ -147,12 +129,6 @@ def test_grant_for_other_repo_is_rejected(repo_key, monkeypatch):
 
 
 def test_enforce_linked_repo_push_via_one_shot_grant_is_denied(repo_key, monkeypatch):
-    """A9：一次性券 push 与 tk_ push 同口径——关联仓的代码写通道必须 403。
-
-    会话仓 A、场景关联仓 B（=repo_key）。券按 B 签发，代理必须还原原会话仓 A 再做
-    作用域判定，命中 ``capability_not_allowed_for_linked_repo``。修复前券的
-    ``user["repo_key"]`` 取券绑定仓 B，与目标相等即放行，请求会到达上游。
-    """
     from src.api import session_repo_scope as srs
     from src.kernel.auth_sdk import auth_token as at
 
@@ -186,7 +162,6 @@ def test_enforce_linked_repo_push_via_one_shot_grant_is_denied(repo_key, monkeyp
         at.revoke_session_token_immediate(session_key)
 
 
-# ---------------------------------------------------------------- 端点契约
 def _patch_credential_resolution(monkeypatch):
     import src.domains.runtime.vcs.clone_identity as ci
 
@@ -196,7 +171,6 @@ def _patch_credential_resolution(monkeypatch):
 
 
 def test_default_mode_contract_is_truthful(monkeypatch):
-    """默认路径返回上游 token：必须自述 one_shot=False / ttl_enforced=False。"""
     _patch_credential_resolution(monkeypatch)
     cred = mrepos.get_repo_git_credential("foo", "bar", user={"id": 0}, p="gitee",
                                           one_shot=False)
@@ -256,11 +230,6 @@ def test_one_shot_requires_session_identity(monkeypatch):
 
 
 def test_one_shot_not_applicable_for_criteria_repo(monkeypatch):
-    """受控判据仓（用户 API Key）不支持代理券：400，且在解析上游 token 之前判定。
-
-    Issue #4430 review 建议项：one_shot 前置判定若不早于 `_repo_platform_token`，
-    这类请求会先解析 PAT / 做 bot 探测，失效 bot 仓将返回 401 而非本错误码。
-    """
     from fastapi import HTTPException
 
     _patch_credential_resolution(monkeypatch)
@@ -277,7 +246,6 @@ def test_one_shot_not_applicable_for_criteria_repo(monkeypatch):
 
 
 def test_one_shot_issue_failure_returns_503(monkeypatch):
-    """券签发失败必须显式 503，不得退回长期上游 PAT。"""
     from fastapi import HTTPException
 
     _patch_credential_resolution(monkeypatch)
@@ -293,7 +261,6 @@ def test_one_shot_issue_failure_returns_503(monkeypatch):
 
 
 def test_grant_identity_reaches_upstream_token_resolver(repo_key, monkeypatch):
-    """代理用 grant 落库身份调 `_repo_token` 现解析上游 token（不是常量替身）。"""
     token = grant.issue_git_credential(session_key="t-ident", repo_key=repo_key,
                                        agent_type="coding", user_id="7")
     seen: dict = {}
@@ -309,18 +276,12 @@ def test_grant_identity_reaches_upstream_token_resolver(repo_key, monkeypatch):
     r = _client.get(f"/api/git-proxy/{owner}/{repo}.git/info/refs?service=git-upload-pack",
                     headers=_basic(token))
     assert r.status_code == 200, r.text
-    assert seen["user"]["session_key"] == "t-ident"   # 已从 gitcredential: 命名空间取回原会话键
+    assert seen["user"]["session_key"] == "t-ident"
     assert seen["user"]["agent_type"] == "coding"
     assert seen["user"]["repo_key"] == repo_key
 
 
 def test_grant_session_key_with_colons_preserves_original_key(repo_key, monkeypatch):
-    """CS2-01：原会话键本身含冒号（conv:<id>）时不能被截断。
-
-    券命名空间形如 ``gitcredential:<原会话键>:<随机>``；按 split(":", 2)[1]
-    解析会把 ``conv:<id>`` 截成 ``conv``，导致 scene 关联仓判定落空并静默回落到
-    券绑定仓（A9 fail-open），审计里的 session_key 也会记错。
-    """
     from src.api import git_proxy as gp
 
     token = grant.issue_git_credential(
@@ -338,11 +299,6 @@ def test_grant_session_key_with_colons_preserves_original_key(repo_key, monkeypa
 
 
 def test_terminal_revoke_invalidates_grant_before_ttl(repo_key, monkeypatch):
-    """任务终态吊销（精确 session_key）必须同时作废该会话签发的券。
-
-    Issue #4430 review Required：券行在 `gitcredential:<会话键>:<随机>` 命名空间，
-    只按精确 session_key 缩短有效期命中不了；修复前任务结束后券仍可用 ≤600s。
-    """
     from src.kernel.auth_sdk import auth_token
 
     token = grant.issue_git_credential(session_key="t-revoke", repo_key=repo_key,

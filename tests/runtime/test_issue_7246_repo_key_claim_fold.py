@@ -1,10 +1,3 @@
-"""Issue #7246：repo_key 认领比较的大小写口径归一。
-
-SQLite 的认领 SQL 用 ``LOWER(t.repo_key)``（只折 ASCII），Python 判官必须走同一个
-折叠函数 ``repo_key_claim_fold``，否则同一引擎在候选预览与实际认领之间分叉；MySQL
-按列 collation 比较，非 ASCII 大小写变体不在本用例覆盖范围。
-覆盖：折叠语义 / 认领 SQL 双向混写 / 判官与认领对账 / 非 ASCII 边界 / 索引命中。
-"""
 import pytest
 
 from src.kernel.session_manager import db, db_lock
@@ -157,7 +150,6 @@ def test_preview_and_claim_agree_on_mixed_case():
 
 
 def test_query_engines_preview_matches_claim_on_mixed_case():
-    """走真实候选预览路径：query_engines + _member_scope 必须与认领同口径折叠。"""
     from src.domains.runtime.engine.engine_select import query_engines
 
     cid = _mk_cred("preview", owner_id="Acme/Repo", repo_key="gitcode:Acme/Repo")
@@ -186,7 +178,6 @@ def test_non_ascii_case_kept_as_is_on_both_sides():
             repos=("gitcode:Äcme/Repo",))
         claimed = {r[0] for r in (c.execute(sql, tuple(params)).fetchall() or [])}
         assert claimed == {same}
-        # ASCII 部分折叠后命中；非 ASCII 大小写变体不做 Unicode 折叠，判官与 SQL 一致不命中
         assert _engine_scope_ok(c, rid, repo_key="gitcode:Äcme/Repo") is True
         assert _engine_scope_ok(c, rid, repo_key="gitcode:äcme/Repo") is False
 
@@ -212,7 +203,6 @@ def test_claim_query_hits_lower_repo_index():
         assert not any(p.startswith("SCAN") and "agent_tasks" in p for p in plan), plan
         assert any(INDEX_NAME in p for p in plan), plan
     finally:
-        # 共享测试库：只有本用例新建的索引才在退出时清除，恢复进去前的索引面。
         if not _had_index:
             with db_lock:
                 c = db.cursor()
@@ -221,11 +211,6 @@ def test_claim_query_hits_lower_repo_index():
 
 
 def test_index_present_uses_physical_table_in_schema_mode(monkeypatch):
-    """schema mode：CREATE INDEX 落在 ``rt_agent_tasks``，存在性判定必须查同一物理名。
-
-    ``qualify_sql`` 只改 SQL 语法位置，``PRAGMA index_list('agent_tasks')`` 的字面量
-    原样透传；按逻辑名查会恒判「未建」，迁移不盖章、每次启动重试。
-    """
     import sqlite3
 
     from src.domains.runtime.migrations import agent_tasks_repo_lower_index as mig
@@ -241,19 +226,16 @@ def test_index_present_uses_physical_table_in_schema_mode(monkeypatch):
                      f"ON {table}(runtime_id, LOWER(repo_key), status)")
         return conn
 
-    # schema mode：索引只在物理前缀表上，查逻辑名（当前表不存在）会判 False
     monkeypatch.setenv("GRAPE_SCHEMA_MODE", "1")
     assert mig._index_present(
         _db_with_index("rt_agent_tasks").cursor(), mig.TABLE, mig.INDEX_NAME) is True
 
-    # 灰度关闭：物理名即逻辑名
     monkeypatch.delenv("GRAPE_SCHEMA_MODE", raising=False)
     assert mig._index_present(
         _db_with_index("agent_tasks").cursor(), mig.TABLE, mig.INDEX_NAME) is True
 
 
 def test_repo_set_cache_read_once_per_credential(tmp_path, monkeypatch):
-    """CS4-13 断言：注入 repo_set_cache 时，同凭据多引擎一轮只读一次绑定表。"""
     import os, sys
     ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
     sys.path.insert(0, ROOT)
@@ -273,12 +255,10 @@ def test_repo_set_cache_read_once_per_credential(tmp_path, monkeypatch):
     cache = {}
     with db_lock:
         c = db.cursor()
-        # 两次判定共享同一 cache：第一次读一次落缓存，第二次命中不再读
         assert svc._engine_scope_ok(c, rid, repo_key="gitcode:acme/cache",
                                     repo_set_cache=cache) is True
         assert svc._engine_scope_ok(c, rid, repo_key="gitcode:acme/cache",
                                     repo_set_cache=cache) is True
-        # 无缓存路径仍走直查
         assert svc._engine_scope_ok(c, rid, repo_key="gitcode:acme/cache") is True
     assert calls["n"] == 2, f"期望缓存命中后共直查 2 次(首读+无缓存路径), 实际 {calls['n']}"
 
@@ -291,8 +271,6 @@ def test_repo_set_cache_read_once_per_credential(tmp_path, monkeypatch):
 
 
 def test_repo_set_cache_set_contract_no_fail_open(tmp_path, monkeypatch):
-    """CS5-16 回归：预解析链注入 set[str] 形态缓存时，不相关 repo_key 必须判 False，
-    不得因 list+set TypeError 被兜底吞成 fail-open。"""
     import os, sys
     ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
     sys.path.insert(0, ROOT)
@@ -302,17 +280,13 @@ def test_repo_set_cache_set_contract_no_fail_open(tmp_path, monkeypatch):
     cid = _mk_cred("set-probe", owner_id="Acme/Set", repo_key="gitcode:acme/set")
     rid = _mk_engine("set-probe", cid)
     try:
-        # 生产预解析形态：set[str] 折叠裸名（含 owner 折叠兜底）
         cache = {cid: {"acme/set", "acme/owner-fold"}}
         with db_lock:
             c = db.cursor()
-            # 相关 key：缓存命中即判 True（折叠尺子）
             assert svc._engine_scope_ok(c, rid, repo_key="gitcode:acme/set",
                                         repo_set_cache=cache) is True
-            # 不相关 key：必须 False —— 这就是 QA 实测的 fail-open 缺口
             assert svc._engine_scope_ok(c, rid, repo_key="gitcode:other/repo",
                                         repo_set_cache=cache) is False
-        # 缓存未命中但 dict 存在：回退直查并回填
         with db_lock:
             c = db.cursor()
             cache2 = {}
