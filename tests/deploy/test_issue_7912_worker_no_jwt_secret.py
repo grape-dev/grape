@@ -32,10 +32,37 @@ def test_compose_does_not_inject_jwt_secret():
     assert not any(l.strip().startswith("- JWT_SECRET=") for l in compose.splitlines())
 
 
-def test_grape_systemd_runner_unsets_jwt_secret():
-    script = _read("scripts/grape-systemd-run.sh")
-    assert script.index("unset JWT_SECRET") < script.index('if [ "$role" = "worker" ]')
-    assert script.index("unset JWT_SECRET") < script.index('exec "$PY" "$REPO_ROOT/scripts/start-worker.py"')
+def _run_systemd_runner(tmp_path, role):
+    import shutil
+
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copyfile(Path(ROOT) / "scripts" / "grape-systemd-run.sh",
+                    repo / "scripts" / "grape-systemd-run.sh")
+    _probe_py(repo / "venv" / "bin" / "python")
+    sink = tmp_path / f"probe-{role}.out"
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path / "home"),
+        "GRAPE_DOMAIN_DB_PASSWORD": "test-password",
+        "JWT_SECRET": "from-env-file",
+        "PROBE_OUT": str(sink),
+    }
+    proc = subprocess.run(
+        ["bash", str(repo / "scripts" / "grape-systemd-run.sh"), role],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert sink.exists(), f"{role} 启动器未执行到 venv python: {proc.stdout}\n{proc.stderr}"
+    return sink.read_text(encoding="utf-8").split()
+
+
+def test_grape_systemd_runner_only_worker_loses_jwt_secret(tmp_path):
+    # 行为断言：worker 必须 CLEAN；mgmt/event/insight 必须 LEAK。
+    # 反例：把 unset 放在角色分支外（#7912 事故写法）时，mgmt/event/insight 会变 CLEAN → 红。
+    assert _run_systemd_runner(tmp_path / "worker", "worker") == ["CLEAN"]
+    for role in ("mgmt", "event", "insight"):
+        assert _run_systemd_runner(tmp_path / role, role) == ["LEAK"], f"{role} 不应丢失 JWT_SECRET"
 
 
 def test_install_worker_unit_unsets_jwt_secret_and_does_not_persist_it():
