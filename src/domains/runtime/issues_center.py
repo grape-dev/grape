@@ -3969,10 +3969,10 @@ def _dispatch_release_sre(repo_key: str, issue_number: int, sub_issue_number: in
                           candidate_sha: str, target_env: str, evidence_ref: str,
                           approved_by: "str | int" = "") -> int:
     import json as _json
-    from src.kernel.repo_key import from_repo_key
+    from src.kernel.repo_key import account_from_repo_key, from_repo_key
     from src.domains.runtime.routes.webhook import a2a_endpoint, A2AHandoffBody
     _repository = from_repo_key(repo_key) or repo_key.split(":", 1)[-1]
-    _account = _repository.split("/", 1)[0] if "/" in _repository else ""
+    _account = account_from_repo_key(repo_key) if "/" in _repository else ""
     _context = (f"发布子单 #{sub_issue_number}：源需求 #{issue_number} 已完成 SRE 验收并经用户批准"
                 f"发布到指定环境。候选提交 {candidate_sha}，目标环境 {target_env}，"
                 f"验收证据 {evidence_ref or '（见源需求 SRE 验收事件）'}。"

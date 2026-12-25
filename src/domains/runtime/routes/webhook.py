@@ -32,6 +32,10 @@ from src.kernel.repo_key import (
     a2a_gate_error_code,
 )
 from src.api.deps import get_user_or_none
+from src.domains.runtime.a2a_repo_scope import (
+    InvalidRepositoryError,
+    normalize_a2a_repository,
+)
 from src.api.auth_caps import is_jwt_or_api_key
 from src.domains.runtime.pipeline.event_pipeline import run_pipeline, resolve_actor_account
 from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch, run_a2a_dispatch
@@ -2767,6 +2771,15 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
             "event_type": event_header, "message": "event persisted"}
 
 
+def _normalize_a2a_repository_or_400(repository):
+    try:
+        return normalize_a2a_repository(repository)
+    except InvalidRepositoryError as _repo_invalid:
+        raise _a2a_http_error(
+            400, reason_code="invalid_repository", retryable=True,
+            message=str(_repo_invalid))
+
+
 def _resolve_a2a_repo_scope(repository: str):
     from src.domains.runtime.a2a_repo_scope import resolve_a2a_target
     return resolve_a2a_target(repository)
@@ -3962,10 +3975,7 @@ def a2a_status_endpoint(request: Request,
             raise _a2a_http_error(
                 400, reason_code="invalid_event", retryable=True,
                 message="event must be a positive integer event seq (e.g. '2048')")
-    if not repository or repository.count("/") != 1:
-        raise _a2a_http_error(
-            400, reason_code="invalid_repository", retryable=True,
-            message="repository is required in 'owner/repo' format")
+    repository = _normalize_a2a_repository_or_400(repository)
     if not (_event_seq or idempotency_key or _issue_query):
         raise _a2a_http_error(
             400, reason_code="missing_query", retryable=True,
@@ -4408,11 +4418,8 @@ def a2a_base_sha_resolve_endpoint(request: Request,
         target_base_ref_from_payload, target_base_sha_from_payload,
     )
 
-    repository = str(body.repository or "").strip()
-    if not repository or repository.count("/") != 1:
-        raise _a2a_http_error(
-            400, reason_code="invalid_repository", retryable=True,
-            message="repository is required in 'owner/repo' format")
+    repository = _normalize_a2a_repository_or_400(
+        str(body.repository or "").strip())
     _issue_query = str(body.issue_number or "").strip().lstrip("#")
     if _issue_query and not _is_valid_issue_number(_issue_query):
         raise _a2a_http_error(
