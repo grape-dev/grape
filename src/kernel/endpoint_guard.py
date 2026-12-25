@@ -6,6 +6,7 @@ import os
 import socket
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -185,6 +186,7 @@ class PinnedTarget:
     netloc: str
     pinned_ip: str
     request_path: str
+    pinned_ips: tuple[str, ...] = ()
 
 
 _SSL_CONTEXT_CACHE: dict[str, ssl.SSLContext] = {}
@@ -229,36 +231,89 @@ def resolve_pinned_target(url: str, *, allow_http: bool = True,
     host = parts.hostname or ""
     port = parts.port or (443 if scheme == "https" else 80)
     if allow_private:
-        pinned_ip = _resolve_host_answers(host, port)[0]
+        answers = _resolve_host_answers(host, port)
     else:
-        pinned_ip = assert_public_host(host, port)[0]
+        answers = assert_public_host(host, port)
+    unique: list[str] = []
+    for addr in answers:
+        if addr not in unique:
+            unique.append(addr)
+    pinned_ip = unique[0]
     request_path = parts.path or "/"
     if parts.query:
         request_path += "?" + parts.query
     return PinnedTarget(
         url=raw, scheme=scheme, host=host, port=int(port),
-        netloc=parts.netloc, pinned_ip=pinned_ip, request_path=request_path)
+        netloc=parts.netloc, pinned_ip=pinned_ip, request_path=request_path,
+        pinned_ips=tuple(unique))
+
+
+def _pinned_addresses(pinned_ip) -> tuple[str, ...]:
+    if isinstance(pinned_ip, str):
+        return (pinned_ip,)
+    return tuple(pinned_ip)
+
+
+def _connect_pinned(addresses: tuple[str, ...], port: int, timeout):
+    deadline = None
+    if (timeout is not None
+            and timeout is not socket._GLOBAL_DEFAULT_TIMEOUT
+            and timeout > 0):
+        deadline = time.monotonic() + float(timeout)
+    last_error = None
+    for addr in addresses:
+        attempt_timeout = timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last_error = socket.timeout("endpoint connect timed out")
+                break
+            attempt_timeout = remaining
+        try:
+            return socket.create_connection((addr, port), timeout=attempt_timeout)
+        except OSError as exc:
+            last_error = exc
+    if last_error is None:
+        last_error = EndpointGuardError(
+            CODE_DNS, "endpoint host has no resolvable address")
+    raise last_error
 
 
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
     """TCP connect to the pinned IP; TLS SNI and cert checks keep the hostname."""
 
-    def __init__(self, pinned_ip: str, hostname: str, **kwargs):
-        super().__init__(pinned_ip, **kwargs)
-        self._pinned_ip = pinned_ip
+    def __init__(self, pinned_ip, hostname: str, **kwargs):
+        super().__init__(pinned_ip if isinstance(pinned_ip, str) else _pinned_addresses(pinned_ip)[0], **kwargs)
+        self._pinned_ips = _pinned_addresses(pinned_ip)
         self._pinned_hostname = hostname
 
     def connect(self):
-        sock = socket.create_connection((self._pinned_ip, self.port), timeout=self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self._pinned_hostname)
+        sock = _connect_pinned(self._pinned_ips, self.port, self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self._pinned_hostname)
+        except Exception:
+            sock.close()
+            raise
+
+
+class PinnedHTTPConnection(http.client.HTTPConnection):
+    """TCP connect to the pinned IP without following redirects."""
+
+    def __init__(self, pinned_ip, **kwargs):
+        super().__init__(pinned_ip if isinstance(pinned_ip, str) else _pinned_addresses(pinned_ip)[0], **kwargs)
+        self._pinned_ips = _pinned_addresses(pinned_ip)
+
+    def connect(self):
+        self.sock = _connect_pinned(self._pinned_ips, self.port, self.timeout)
 
 
 def open_pinned_connection(target: PinnedTarget, timeout: float | None = None):
+    addresses = getattr(target, "pinned_ips", ()) or (target.pinned_ip,)
     if target.scheme == "https":
         return PinnedHTTPSConnection(
-            target.pinned_ip, target.host, port=target.port, timeout=timeout,
+            addresses, target.host, port=target.port, timeout=timeout,
             context=default_ssl_context())
-    return http.client.HTTPConnection(target.pinned_ip, port=target.port, timeout=timeout)
+    return PinnedHTTPConnection(addresses, port=target.port, timeout=timeout)
 
 
 def clamp_timeout(timeout: float | None) -> float:

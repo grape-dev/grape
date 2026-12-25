@@ -9,7 +9,12 @@ from src.domains.mgmt.plugin_runner import adapters as ad
 from src.domains.mgmt.plugin_runner.errors import TransportError
 from src.domains.runtime.engine import attachment_materialize as am
 from src.domains.runtime.engine import deploy_evidence as de
-from src.kernel.endpoint_guard import PinnedTarget
+from src.kernel.endpoint_guard import (
+    CODE_PRIVATE,
+    EndpointGuardError,
+    PinnedTarget,
+    resolve_pinned_target,
+)
 
 
 def _att(filename="spec.md", **kw):
@@ -206,6 +211,82 @@ def test_download_pins_resolved_ip_against_rebinding(monkeypatch):
         assert calls == ["rebind.example"]
     finally:
         srv.shutdown()
+
+
+def test_resolve_pinned_target_rejects_any_non_public_answer(monkeypatch):
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *a, **k: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+             "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+             "", ("10.0.0.8", 443)),
+        ])
+    with pytest.raises(EndpointGuardError) as excinfo:
+        resolve_pinned_target("https://cdn.example/spec.md")
+    assert excinfo.value.code == CODE_PRIVATE
+
+
+def test_resolve_pinned_target_keeps_all_public_answers(monkeypatch):
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *a, **k: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+             "", ("93.184.216.34", 443)),
+            (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+             "", ("2606:2800:220:1:248:1893:25c8:1946", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+             "", ("93.184.216.34", 443)),
+        ])
+    target = resolve_pinned_target("https://cdn.example/spec.md")
+    assert target.pinned_ip == "93.184.216.34"
+    assert target.pinned_ips == ("93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946")
+
+
+def test_download_falls_back_when_first_address_unreachable(monkeypatch):
+    monkeypatch.setenv("ATTACHMENT_ALLOW_PRIVATE_ENDPOINT", "1")
+    monkeypatch.setenv("ATTACHMENT_DOWNLOAD_TIMEOUT_SECONDS", "5")
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _resolve(host, port_arg, *args, **kwargs):
+        if host != "multi.example":
+            return real_getaddrinfo(host, port_arg, *args, **kwargs)
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+             "", ("127.0.0.2", port_arg)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+             "", ("127.0.0.1", port_arg)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _resolve)
+    real_create = socket.create_connection
+    attempts = []
+
+    def _create(address, *args, **kwargs):
+        attempts.append((address[0], kwargs.get("timeout")))
+        return real_create(address, *args, **kwargs)
+
+    class _Ok(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"fallback-ok")
+
+        def log_message(self, *args):
+            return
+
+    srv = _start_server(_Ok)
+    try:
+        port = srv.server_address[1]
+        monkeypatch.setattr(socket, "create_connection", _create)
+        assert am._download_url(
+            f"http://multi.example:{port}/spec", max_bytes=100) == b"fallback-ok"
+    finally:
+        srv.shutdown()
+    assert [a[0] for a in attempts] == ["127.0.0.2", "127.0.0.1"]
+    timeouts = [a[1] for a in attempts]
+    assert all(t is not None and 0 < t <= 5 for t in timeouts)
+    assert timeouts[1] <= timeouts[0]
 
 
 def _stub_profile(monkeypatch):
