@@ -335,3 +335,89 @@ def test_call_mcp_remote_pins_dns_and_completes_session(monkeypatch, caplog):
         assert "cred-2" not in lines[-1] and "/mcp" not in lines[-1]
     finally:
         srv.shutdown()
+
+
+def test_plugin_runner_failure_paths_emit_interface_log(monkeypatch, caplog):
+    import logging
+
+    from src.domains.mgmt.plugin_runner.errors import CallTimeout
+    from src.kernel.endpoint_guard import PinnedTarget
+
+    target = PinnedTarget(
+        url="https://plugin.example/call", scheme="https", host="plugin.example",
+        port=443, netloc="plugin.example", pinned_ip="93.184.216.34",
+        request_path="/call")
+    monkeypatch.setattr(
+        ad, "_plugin_target",
+        lambda url, *, operation="call_http", span=None: target)
+
+    class _LargeResp:
+        status = 200
+        headers = {}
+
+        def __init__(self):
+            self.chunks = [b"1234", b"567890"]
+
+        def read(self, size=-1):
+            return self.chunks.pop(0) if self.chunks else b""
+
+    class _LargeConn:
+        def request(self, *args, **kwargs):
+            return None
+
+        def getresponse(self):
+            return _LargeResp()
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(ad, "open_pinned_connection", lambda *a, **k: _LargeConn())
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(TransportError):
+            ad.call_http({"url": "https://plugin.example/call"}, {}, max_bytes=6)
+        with pytest.raises(TransportError):
+            ad.call_mcp_remote(
+                {"url": "https://plugin.example/call"}, {}, command_name="echo",
+                max_bytes=6)
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("operation=call_http status=too_large" in m for m in lines)
+    assert any("operation=call_mcp_remote status=too_large" in m for m in lines)
+
+    def _timeout(*args, **kwargs):
+        raise TimeoutError("slow")
+
+    monkeypatch.setattr(ad, "open_pinned_connection", _timeout)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(CallTimeout):
+            ad.call_http({"url": "https://plugin.example/call"}, {})
+        with pytest.raises(CallTimeout):
+            ad.call_mcp_remote(
+                {"url": "https://plugin.example/call"}, {}, command_name="echo")
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("operation=call_http status=timeout" in m for m in lines)
+    assert any("operation=call_mcp_remote status=timeout" in m for m in lines)
+
+    def _network(*args, **kwargs):
+        raise OSError("down")
+
+    monkeypatch.setattr(ad, "open_pinned_connection", _network)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(TransportError):
+            ad.call_http({"url": "https://plugin.example/call"}, {})
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("operation=call_http status=network_error" in m for m in lines)
+
+    monkeypatch.setattr(ad, "_pinned_request", lambda *a, **k: (200, {}, b"not-json"))
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(TransportError):
+            ad.call_mcp_remote(
+                {"url": "https://plugin.example/call"}, {}, command_name="echo")
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("operation=call_mcp_remote status=invalid_json" in m for m in lines)
+
+    monkeypatch.setattr(ad, "_pinned_request", lambda *a, **k: (500, {}, b"err"))
+    with caplog.at_level(logging.WARNING):
+        assert ad.call_http({"url": "https://plugin.example/call"}, {}) == (
+            500, "err", "HTTP 500")
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("feature=plugin_runner operation=call_http status=500" in m for m in lines)

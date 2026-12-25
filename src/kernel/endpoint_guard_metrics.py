@@ -92,5 +92,5 @@ def record(feature: Any, operation: Any, outcome: Any, reason: Any = "ok") -> No
         try:
             inst["events"].labels(
                 feature=feat, operation=op, outcome=out, reason=why).inc()
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.debug(f"outbound_guard metric record skipped: {e}")

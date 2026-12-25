@@ -302,6 +302,44 @@ def test_allowed_paths_emit_interface_log(monkeypatch, caplog):
     assert "cred-9" not in joined and "/spec" not in joined and "/health" not in joined
 
 
+def test_degraded_and_failed_paths_emit_interface_log(monkeypatch, tmp_path, caplog):
+    import logging
+
+    monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: None)
+    monkeypatch.setattr(am, "resolve_pinned_target", lambda url, allow_private=False: _fake_target())
+    resp = _ChunkResp([b"1234", b"5"])
+
+    class _Conn:
+        def request(self, method, path, headers=None):
+            return None
+
+        def getresponse(self):
+            return resp
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(am, "open_pinned_connection", lambda target, timeout=None: _Conn())
+    dest = str(tmp_path / "attachments")
+    with caplog.at_level(logging.WARNING):
+        res = am.materialize_attachments(
+            [_att(url="https://signed.example/spec.md")], dest, max_bytes=4)
+    assert res["materialized"] == []
+    assert any("feature=attachment_materialize operation=download status=too_large"
+               in r.getMessage() for r in caplog.records)
+
+    monkeypatch.setattr(de, "resolve_pinned_target", lambda url, allow_private=False: _fake_target())
+
+    def _fail(*args, **kwargs):
+        raise OSError("down")
+
+    monkeypatch.setattr(de, "open_pinned_connection", _fail)
+    with caplog.at_level(logging.WARNING):
+        assert de._check_health("https://signed.example/health") is None
+    assert any("feature=deploy_evidence operation=health_check status=network_error"
+               in r.getMessage() for r in caplog.records)
+
+
 def test_outbound_guard_wires_traces(monkeypatch):
     pytest.importorskip("opentelemetry.sdk.trace")
     from opentelemetry import trace

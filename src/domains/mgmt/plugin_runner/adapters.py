@@ -29,6 +29,10 @@ from .errors import CallTimeout, TransportError
 
 _ALLOW_PRIVATE_ENV = "PLUGIN_RUNNER_ALLOW_PRIVATE_ENDPOINT"
 
+
+class _BodyTooLarge(TransportError):
+    pass
+
 FALLBACK_REMOVAL_THRESHOLD = 3
 HALF_OPEN_PROBE_SLOTS = 1
 SCRIPT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -115,7 +119,7 @@ def _plugin_target(url: str, *, operation: str = "call_http", span=None) -> Pinn
             span.set_attribute("guard.reason", e.code)
         log.warning(
             "plugin_runner: outbound blocked "
-            f"feature=plugin_runner operation={operation} code={e.code}")
+            f"feature=plugin_runner operation={operation} status={e.code}")
         raise TransportError(f"插件端点被拒绝: {e.code}") from e
 
 
@@ -176,7 +180,7 @@ def _pinned_request(target: PinnedTarget, method: str, *, path: str,
                 break
             total += len(chunk)
             if total > max_bytes:
-                raise TransportError(
+                raise _BodyTooLarge(
                     f"插件响应体超过上限 {max_bytes} 字节，已中断读取")
             chunks.append(chunk)
         return resp.status, resp.headers, b"".join(chunks)
@@ -255,18 +259,38 @@ def call_http(adapter, params, *, inject_headers=None, inject_query=None,
                 "plugin_runner", "call_http", "failed", "timeout")
             if span is not None:
                 span.set_attribute("guard.outcome", "failed")
+                span.set_attribute("guard.reason", "timeout")
+            log.warning(
+                "plugin_runner: call_http failed "
+                "feature=plugin_runner operation=call_http status=timeout")
             raise CallTimeout(str(e)) from e
+        except _BodyTooLarge as e:
+            guard_metrics.record(
+                "plugin_runner", "call_http", "degraded", "too_large")
+            if span is not None:
+                span.set_attribute("guard.outcome", "degraded")
+                span.set_attribute("guard.reason", "too_large")
+            log.warning(
+                "plugin_runner: call_http degraded "
+                "feature=plugin_runner operation=call_http status=too_large")
+            raise TransportError(str(e)) from e
         except (OSError, http.client.HTTPException, ValueError, TypeError) as e:
             guard_metrics.record(
                 "plugin_runner", "call_http", "failed", "network_error")
             if span is not None:
                 span.set_attribute("guard.outcome", "failed")
+                span.set_attribute("guard.reason", "network_error")
+            log.warning(
+                "plugin_runner: call_http failed "
+                f"feature=plugin_runner operation=call_http "
+                f"status=network_error error_type={type(e).__name__}")
             raise TransportError(f"HTTP 请求失败: {e}") from e
         if 300 <= status < 400:
             guard_metrics.record(
                 "plugin_runner", "call_http", "blocked", "redirect_blocked")
             if span is not None:
                 span.set_attribute("guard.outcome", "blocked")
+                span.set_attribute("guard.reason", "redirect_blocked")
             log.warning(
                 "plugin_runner: redirect blocked "
                 f"feature=plugin_runner operation=call_http status={status}")
@@ -283,6 +307,10 @@ def call_http(adapter, params, *, inject_headers=None, inject_query=None,
                 "plugin_runner", "call_http", "failed", "http_status")
             if span is not None:
                 span.set_attribute("guard.outcome", "failed")
+                span.set_attribute("guard.reason", "http_status")
+            log.warning(
+                "plugin_runner: call_http failed "
+                f"feature=plugin_runner operation=call_http status={status}")
         err = None if 200 <= status < 300 else f"HTTP {status}"
         return status, _decode_response_text(resp_headers, raw), err
 
@@ -409,6 +437,7 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
                     "plugin_runner", "call_mcp_remote", "blocked", "redirect_blocked")
                 if span is not None:
                     span.set_attribute("guard.outcome", "blocked")
+                    span.set_attribute("guard.reason", "redirect_blocked")
                 log.warning(
                     "plugin_runner: redirect blocked "
                     f"feature=plugin_runner operation=call_mcp_remote status={status}")
@@ -418,6 +447,10 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
                     "plugin_runner", "call_mcp_remote", "failed", "http_status")
                 if span is not None:
                     span.set_attribute("guard.outcome", "failed")
+                    span.set_attribute("guard.reason", "http_status")
+                log.warning(
+                    "plugin_runner: call_mcp_remote failed "
+                    f"feature=plugin_runner operation=call_mcp_remote status={status}")
                 raise TransportError(
                     f"mcp-remote initialize 失败: HTTP {status}"
                 )
@@ -437,6 +470,7 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
                     "plugin_runner", "call_mcp_remote", "blocked", "redirect_blocked")
                 if span is not None:
                     span.set_attribute("guard.outcome", "blocked")
+                    span.set_attribute("guard.reason", "redirect_blocked")
                 log.warning(
                     "plugin_runner: redirect blocked "
                     f"feature=plugin_runner operation=call_mcp_remote status={status2}")
@@ -448,6 +482,11 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
                     "plugin_runner", "call_mcp_remote", "failed", "network_error")
                 if span is not None:
                     span.set_attribute("guard.outcome", "failed")
+                    span.set_attribute("guard.reason", "invalid_json")
+                log.warning(
+                    "plugin_runner: call_mcp_remote failed "
+                    f"feature=plugin_runner operation=call_mcp_remote "
+                    f"status=invalid_json status_code={status2}")
                 raise TransportError(
                     f"mcp-remote 响应非法 JSON: HTTP {status2}: {e}"
                 ) from e
@@ -456,12 +495,31 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
                 "plugin_runner", "call_mcp_remote", "failed", "timeout")
             if span is not None:
                 span.set_attribute("guard.outcome", "failed")
+                span.set_attribute("guard.reason", "timeout")
+            log.warning(
+                "plugin_runner: call_mcp_remote failed "
+                "feature=plugin_runner operation=call_mcp_remote status=timeout")
             raise CallTimeout(f"mcp-remote 调用超时终止（>{timeout_seconds}s 墙钟）") from e
+        except _BodyTooLarge as e:
+            guard_metrics.record(
+                "plugin_runner", "call_mcp_remote", "degraded", "too_large")
+            if span is not None:
+                span.set_attribute("guard.outcome", "degraded")
+                span.set_attribute("guard.reason", "too_large")
+            log.warning(
+                "plugin_runner: call_mcp_remote degraded "
+                "feature=plugin_runner operation=call_mcp_remote status=too_large")
+            raise TransportError(str(e)) from e
         except (OSError, http.client.HTTPException, ValueError, TypeError) as e:
             guard_metrics.record(
                 "plugin_runner", "call_mcp_remote", "failed", "network_error")
             if span is not None:
                 span.set_attribute("guard.outcome", "failed")
+                span.set_attribute("guard.reason", "network_error")
+            log.warning(
+                "plugin_runner: call_mcp_remote failed "
+                f"feature=plugin_runner operation=call_mcp_remote "
+                f"status=network_error error_type={type(e).__name__}")
             raise TransportError(f"mcp-remote 请求失败: {e}") from e
         if 200 <= status2 < 300:
             guard_metrics.record(
@@ -476,6 +534,10 @@ def call_mcp_remote(adapter, params, *, command_name, inject_headers=None, timeo
                 "plugin_runner", "call_mcp_remote", "failed", "http_status")
             if span is not None:
                 span.set_attribute("guard.outcome", "failed")
+                span.set_attribute("guard.reason", "http_status")
+            log.warning(
+                "plugin_runner: call_mcp_remote failed "
+                f"feature=plugin_runner operation=call_mcp_remote status={status2}")
         if "error" in body:
             return status2, None, f"MCP error: {body['error'].get('message')}"
         return status2, _extract_text(body.get("result") or {}), None

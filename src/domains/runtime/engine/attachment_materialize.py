@@ -133,6 +133,10 @@ def _download_url(url: str, *, max_bytes: int | None = None):
                 "attachment_materialize", "download", "degraded", "too_large")
             if span is not None:
                 span.set_attribute("guard.outcome", "degraded")
+                span.set_attribute("guard.reason", "too_large")
+            log.warning(
+                "attachment materialize: download degraded "
+                "feature=attachment_materialize operation=download status=too_large")
             raise
         except EndpointGuardError as e:
             guard_metrics.record(
@@ -142,17 +146,18 @@ def _download_url(url: str, *, max_bytes: int | None = None):
                 span.set_attribute("guard.reason", e.code)
             log.warning(
                 "attachment materialize: outbound blocked "
-                f"feature=attachment_materialize operation=download code={e.code}")
+                f"feature=attachment_materialize operation=download status={e.code}")
             return None
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             guard_metrics.record(
                 "attachment_materialize", "download", "failed", "network_error")
             if span is not None:
                 span.set_attribute("guard.outcome", "failed")
+                span.set_attribute("guard.reason", "network_error")
             log.warning(
                 "attachment materialize: download failed "
                 f"feature=attachment_materialize operation=download "
-                f"error_type={type(e).__name__}")
+                f"status=network_error error_type={type(e).__name__}")
             return None
 
 

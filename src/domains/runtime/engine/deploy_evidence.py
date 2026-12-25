@@ -112,17 +112,18 @@ def _check_health(url: str) -> Optional[bool]:
                 span.set_attribute("guard.reason", e.code)
             log.warning(
                 "deploy_evidence: outbound blocked "
-                f"feature=deploy_evidence operation=health_check code={e.code}")
+                f"feature=deploy_evidence operation=health_check status={e.code}")
             return None
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             guard_metrics.record(
                 "deploy_evidence", "health_check", "failed", "network_error")
             if span is not None:
                 span.set_attribute("guard.outcome", "failed")
+                span.set_attribute("guard.reason", "network_error")
             log.warning(
                 "deploy_evidence: target resolution failed "
                 f"feature=deploy_evidence operation=health_check "
-                f"error_type={type(e).__name__}")
+                f"status=network_error error_type={type(e).__name__}")
             return None
         try:
             conn = open_pinned_connection(target, timeout=_HTTP_TIMEOUT)
@@ -137,15 +138,16 @@ def _check_health(url: str) -> Optional[bool]:
                 status = resp.status
             finally:
                 conn.close()
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             guard_metrics.record(
                 "deploy_evidence", "health_check", "failed", "network_error")
             if span is not None:
                 span.set_attribute("guard.outcome", "failed")
+                span.set_attribute("guard.reason", "network_error")
             log.warning(
                 "deploy_evidence: health check failed "
                 f"feature=deploy_evidence operation=health_check "
-                f"error_type={type(e).__name__}")
+                f"status=network_error error_type={type(e).__name__}")
             return None
         if 300 <= status < 400:
             guard_metrics.record(
