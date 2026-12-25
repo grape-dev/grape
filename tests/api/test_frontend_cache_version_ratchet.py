@@ -9,7 +9,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '478',
+        'all-views.css': '479',
         'api.js': '46',
         'app.css': '18',
         'app.js': '394',
@@ -132,7 +132,7 @@ def test_register_and_forgot_agree():
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
 # 2026-12-25：RuntimesView 设备卡片新增离线引擎折叠样式，all-views 源指纹变化 → 抬到 478。
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧与 PR 侧各自改了 view 样式（双侧同号 453）→ 并集再抬一档 453→454，重算指纹。
-ALL_VIEWS = ('478', '6235c6ab8780d0c1')
+ALL_VIEWS = ('479', '4badae358ed5885f')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

@@ -49,4 +49,12 @@ check('runtimeEffective prefers backend effective and falls back to derived heal
   assert.ok(body.includes("rt.health === 'online'"), 'must fall back to derived health');
 });
 
+check('collapsed offline engine status is localized through healthLabel', function () {
+  const block = deviceCardBlock();
+  assert.ok(block.includes("healthLabel(rt.health || rt.status || 'offline')"),
+    'offline engine status must use healthLabel with health-first derivation');
+  assert.ok(!/\{\{\s*rt\.status\s*\|\|/.test(block),
+    'must not render raw status enum in the offline engine row');
+});
+
 console.log('OK: ' + passed + ' runtimes device liveness checks passed');

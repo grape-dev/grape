@@ -545,7 +545,7 @@
                       class="rtv-cli rtv-cli-off"
                       @click.stop="openEngineDetail(rt.id)"
                       >{{ rt.alias || rt.name }} v{{ rt.version || ''
-                      }}{{ rt.status || rt.health || 'offline' }}</span
+                      }}{{ healthLabel(rt.health || rt.status || 'offline') }}</span
                     >
                   </details>
                 </template>

@@ -153,8 +153,8 @@
                 <td class="sbx-td"><span :style="{ color: tpl.enabled ? 'var(--sbx-ok-strong)' : 'var(--sbx-bad-fg)' }">{{ tpl.enabled ? '✅' : '❌' }}</span></td>
                 <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; font-size: 10px; color: var(--t3)">{{ tpl.last_check_status || '—' }}</td>
                 <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; font-size: 10px" :title="tpl.probe_error || ''">
-                  {{ tpl.probe_status || 'pending' }}
-                  <span style="color: var(--t3)">· {{ tpl.effective_status || '—' }}</span>
+                  {{ probeStateLabel(tpl.probe_status) }}
+                  <span style="color: var(--t3)">· {{ effectiveStateLabel(tpl.effective_status) }}</span>
                   <span v-if="tpl.available_for_task" style="color: var(--sbx-ok-strong)">✓</span>
                 </td>
                 <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; display: flex; gap: 3px; flex-wrap: wrap">
@@ -958,6 +958,14 @@ export default {
       const val = extra[field.name]
       if (field.type === 'bool') return val ? '✅' : '❌'
       return val || '—'
+    },
+    probeStateLabel(s) {
+      const k = String(s || 'pending').toLowerCase()
+      return this.t(['pending', 'queued', 'running', 'ok', 'failed'].includes(k) ? 'sbx.probe_state.' + k : 'sbx.probe_state.unknown')
+    },
+    effectiveStateLabel(s) {
+      const k = String(s || 'draft').toLowerCase()
+      return this.t(['published', 'draft', 'disabled'].includes(k) ? 'sbx.effective_state.' + k : 'sbx.effective_state.unknown')
     },
     parseEngines(t) {
       // 空数组不能返回空串——模板行会渲染出一颗「有底无边距无字」的空药丸（2026-11-18 实测），

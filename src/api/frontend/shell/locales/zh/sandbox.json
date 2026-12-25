@@ -200,6 +200,20 @@
     "tpl_dbid_tip": "模板 DB ID（不可变，引擎名第四段锚定用）",
     "tpl_edit_tip": "编辑模板配置（含引擎）",
     "no_engine_bound": "无引擎",
+    "probe_state": {
+      "pending": "待探测",
+      "queued": "排队中",
+      "running": "探测中",
+      "ok": "可用",
+      "failed": "失败",
+      "unknown": "未知"
+    },
+    "effective_state": {
+      "published": "已发布",
+      "draft": "草稿",
+      "disabled": "已禁用",
+      "unknown": "未知"
+    },
     "tpl_disable_tip": "禁用该模板（绑定引擎将下线，不再建箱）",
     "tpl_enable_tip": "启用该模板（绑定引擎重新注册）",
     "tpl_check_tip": "手动检查：真实建箱+销毁验证模板可用性",
