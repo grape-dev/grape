@@ -48,11 +48,9 @@ def _validate_entry_name(name: str) -> None:
         raise UnsafeZipEntryError(name, "path traversal segment")
 
 
-def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: str, *,
-                     max_bytes: int = DEFAULT_MAX_EXTRACT_BYTES,
-                     max_entries: int = PLUGIN_MAX_PACKAGE_ENTRIES,
-                     restore_mode: bool = False) -> None:
-    real_root = os.path.realpath(dest_dir)
+def validate_zip_entries(zf: zipfile.ZipFile, *,
+                         max_entries: int = PLUGIN_MAX_PACKAGE_ENTRIES
+                         ) -> list[zipfile.ZipInfo]:
     infos = zf.infolist()
     if len(infos) > max_entries:
         raise ZipEntryLimitError(max_entries)
@@ -62,6 +60,17 @@ def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: str, *,
         type_bits = (info.external_attr >> 16) & 0o170000
         if type_bits not in _ALLOWED_TYPE_BITS:
             raise UnsafeZipEntryError(name, "symlink or special file entry")
+    return infos
+
+
+def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: str, *,
+                     max_bytes: int = DEFAULT_MAX_EXTRACT_BYTES,
+                     max_entries: int = PLUGIN_MAX_PACKAGE_ENTRIES,
+                     restore_mode: bool = False) -> None:
+    real_root = os.path.realpath(dest_dir)
+    infos = validate_zip_entries(zf, max_entries=max_entries)
+    for info in infos:
+        name = info.filename
         target = os.path.realpath(os.path.join(real_root, name))
         if target != real_root and not target.startswith(real_root + os.sep):
             raise UnsafeZipEntryError(name, "escapes destination")

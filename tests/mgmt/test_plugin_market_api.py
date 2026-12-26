@@ -187,6 +187,13 @@ class TestPackageGate:
     def test_entry_count_limit_rejected(self, monkeypatch):
         from src.domains.mgmt.routes import plugin_market as pm
 
+        testzip_calls = []
+
+        def _testzip_spy(self):
+            testzip_calls.append(1)
+            return None
+
+        monkeypatch.setattr(zipfile.ZipFile, "testzip", _testzip_spy)
         monkeypatch.setattr(pm, "MAX_PACKAGE_ENTRIES", 2)
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as zf:
@@ -199,6 +206,7 @@ class TestPackageGate:
             headers={"Authorization": f"Bearer {_token()}"})
         assert r.status_code == 400
         assert "条目数" in r.json()["detail"]["message"]
+        assert testzip_calls == []
 
     def test_high_compression_text_package_accepted(self):
         buf = io.BytesIO()

@@ -20,6 +20,7 @@ from src.kernel.safe_zip import (
     ZipEntryLimitError,
     ZipExtractLimitError,
     safe_extract_zip,
+    validate_zip_entries,
 )
 from src.domains.mgmt.plugin_market.manifest import (
     DEFAULT_CATEGORY,
@@ -142,8 +143,18 @@ def validate_plugin_package(
                 "code": 400,
                 "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
         try:
+            validate_zip_entries(zf, max_entries=MAX_PACKAGE_ENTRIES)
             if zf.testzip() is not None:
                 raise zipfile.BadZipFile("zip 内存在损坏条目")
+        except UnsafeZipEntryError as e:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "error_code": "ZIP_UNSAFE_ENTRY",
+                "message": f"非法 zip 包：{e.reason}（{e.entry}）"})
+        except ZipEntryLimitError:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": f"ZIP 条目数超过 {MAX_PACKAGE_ENTRIES} 上限"})
         except zipfile.BadZipFile:
             raise HTTPException(status_code=400, detail={
                 "code": 400, "message": "非法 zip 包：无法解压，请检查打包产物"})
