@@ -7982,8 +7982,22 @@ def _pick_capacity_busy_engine(params):
                 log.debug(f"capacity retry: invalid pool runtime id {x!r}: {_xe}")
     excl = _auto_pick_excl_local_sql_5294(_local_engine_hidden_5294()).replace(
         "credential_id", "ar.credential_id")
+    runtime_id = 0
+    _runtime_raw = (params or {}).get("runtime_id")
+    try:
+        runtime_id = int(_runtime_raw or 0)
+    except (TypeError, ValueError) as _re:
+        log.debug(f"capacity retry: invalid runtime id {_runtime_raw!r}: {_re}")
+        runtime_id = 0
     with db_lock:
         c = _rt_db.cursor()
+        if runtime_id > 0:
+            rows = _capacity_runtime_rows(
+                c, f"ar.status='online' AND ar.healthy=1 AND ar.id=?{excl}",
+                (runtime_id,))
+            ok_rows = _filter_capacity_rows(rows)
+            row = ok_rows[0] if ok_rows else None
+            return row, row is None
         if pool_ids:
             ph = ",".join("?" * len(pool_ids))
             rows = _capacity_runtime_rows(
@@ -8071,7 +8085,22 @@ def _dispatch_capacity_busy_queued(qseq, repo_key, agent_type, issue_id, payload
         return False
     if not task_id:
         log.warning(f"Pipeline: capacity busy enqueue returned empty seq={qseq}")
+        defer_event_capacity_busy(
+            int(qseq), dispatch=params,
+            reason=str((qinfo or {}).get("reason") or "engine_capacity_busy"),
+            defer_seconds=30, bump_attempts=True)
         return False
+    try:
+        _cleaned = dict(payload) if isinstance(payload, dict) else {}
+        _cleaned.pop("_capacity_busy", None)
+        _cleaned.pop("_not_before", None)
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("UPDATE events SET payload=? WHERE seq=?",
+                      (json.dumps(_cleaned, ensure_ascii=False), int(qseq)))
+            _rt_db.commit()
+    except Exception as _pe:
+        log.warning(f"Pipeline: capacity busy payload cleanup failed seq={qseq}: {_pe}")
     log.info(f"Pipeline: capacity busy event dispatched seq={qseq} engine={engine_id}")
     return True
 
