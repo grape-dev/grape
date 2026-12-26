@@ -763,7 +763,7 @@ def _probe_stale_signals(stale_hits):
             except Exception as e:
                 log.warning(
                     f"probe: vcs api repo={repo_key} provider={provider} "
-                    f"status=error outcome=error error={type(e).__name__}: {e}")
+                    f"status=error outcome=error error={type(e).__name__}")
         signals.append({
             "repo_key": repo_key,
             "user_token_404": True,

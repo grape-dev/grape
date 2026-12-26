@@ -21,7 +21,7 @@ MAX_ROWS = 200
 
 PAGE_ROWS = 5000
 
-MAX_SCAN_ROWS = 20000  # rationale: preserve the prior _fetch row cap to bound window aggregation
+MAX_SCAN_ROWS = 20000
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)

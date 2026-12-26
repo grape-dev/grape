@@ -22,9 +22,9 @@ JOINT_LEDGER_TABLE = "grape_t_obs_incident_issues"
 JOINT_FAMILY_LOOKBACK_SEC = 6 * 3600
 _joint_fallback_last_hour: str = ""
 
-SERIAL_PR_AGE_WARNING_HOURS = 24.0  # rationale: escalation tiers documented in help/usage/agents.md (24h/72h/7d)
-SERIAL_PR_AGE_SEVERE_HOURS = 72.0  # rationale: escalation tier documented in help/usage/agents.md (24h/72h/7d)
-SERIAL_PR_AGE_CRITICAL_HOURS = 168.0  # rationale: escalation tier documented in help/usage/agents.md (24h/72h/7d)
+SERIAL_PR_AGE_WARNING_HOURS = 24.0
+SERIAL_PR_AGE_SEVERE_HOURS = 72.0
+SERIAL_PR_AGE_CRITICAL_HOURS = 168.0
 SERIAL_PR_AGE_TIERS = (SERIAL_PR_AGE_WARNING_HOURS,
                        SERIAL_PR_AGE_SEVERE_HOURS,
                        SERIAL_PR_AGE_CRITICAL_HOURS)

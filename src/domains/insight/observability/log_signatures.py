@@ -20,12 +20,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.kernel.config import log
 
 TABLE = "grape_t_obs_log_signatures"
-MAX_SIGNATURE_LEN = 191  # vendor limit: MySQL utf8mb4 single-column index key width 767 bytes / 4
+MAX_SIGNATURE_LEN = 191
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
 SPIKE_MULTIPLIER: Any = os.environ.get("OBS_LOG_SPIKE_MULTIPLIER") or "<undecided: 需要各窗族计数分布与误报/漏报率测量>"
 BASELINE_WINDOW: Any = os.environ.get("OBS_LOG_BASELINE_WINDOW") or "<undecided: 需要巡检窗口基线与复发周期测量>"
 MIN_BASELINE_WINDOWS: Any = os.environ.get("OBS_LOG_MIN_BASELINE_WINDOWS") or "<undecided: 需要首窗噪声分布与最小成熟窗数测量>"
-_SQL_PARAM_CHUNK = 500  # vendor limit: SQLite default SQLITE_MAX_VARIABLE_NUMBER=999
+_SQL_PARAM_CHUNK = 500
 
 _METRICS: Optional[Dict[str, Any]] = None
 
