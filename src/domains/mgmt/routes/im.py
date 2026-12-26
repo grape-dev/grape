@@ -543,7 +543,8 @@ class DingtalkCardSetupBody(BaseModel):
     template_id: str = ""
 
 
-def _load_dingtalk_install(conn, installation_id: str, user: dict) -> dict:
+def _load_dingtalk_install(conn, installation_id: str, user: dict, *,
+                           require_write: bool = False) -> dict:
     row = conn.execute(
         "SELECT channel_type, scope, owner_user_id, repo_key, config "
         "FROM grape_t_channel_installation WHERE id=?", (installation_id,),
@@ -559,7 +560,10 @@ def _load_dingtalk_install(conn, installation_id: str, user: dict) -> dict:
         raise HTTPException(status_code=403, detail={"code": 403,
                                                      "message": "无权操作其他用户的安装"})
     if scope == "repo":
-        check_repo_access(user, repo_key)
+        if require_write:
+            check_repo_write_access(user, repo_key, "repo.settings.write")
+        else:
+            check_repo_access(user, repo_key)
     try:
         cfg = json.loads(raw or "{}")
     except Exception:
@@ -602,7 +606,7 @@ async def im_dingtalk_card_setup_save(
 ):
     conn = _db_conn()
     try:
-        cfg = _load_dingtalk_install(conn, body.installation_id, user)
+        cfg = _load_dingtalk_install(conn, body.installation_id, user, require_write=True)
         tpl = (body.template_id or "").strip()
         if tpl:
             app_id = str(cfg.get("app_id") or "")
