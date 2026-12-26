@@ -184,7 +184,6 @@ def _efficiency_uid_name_loader(c):
 def get_efficiency_board(repo: str = "", limit: int = 50,
                          user: dict = Depends(require_org_member)):
     from src.kernel.repo_key import to_repo_key, repo_key_candidates
-    from src.kernel.session_manager import db, db_lock
     from src.kernel.bulk_read import reader
 
     repo_keys = []
@@ -222,20 +221,19 @@ def get_efficiency_board(repo: str = "", limit: int = 50,
     contrib: dict = {}
     load_uid_names = None
     try:
-        with db_lock:
-            load_uid_names = _efficiency_uid_name_loader()
-            _rows = _rt_dash.dashboard_issue_contrib(repo_keys)
-            _uid_names = load_uid_names(r[2] for r in _rows)
-            for creator, assignee, uid, cnt, done in _rows:
-                name = creator.strip() or assignee.strip() or _uid_names.get(uid, "")
-                if not name:
-                    name = _UNASSIGNED_LABEL
-                elif not _is_contributor(name):
-                    continue
-                slot = contrib.setdefault(
-                    name, {"issues": 0, "completed": 0, "input": 0, "output": 0, "cache": 0})
-                slot["issues"] += int(cnt or 0)
-                slot["completed"] += int(done or 0)
+        load_uid_names = _efficiency_uid_name_loader(None)
+        _rows = _rt_dash.dashboard_issue_contrib(repo_keys)
+        _uid_names = load_uid_names(r[2] for r in _rows)
+        for creator, assignee, uid, cnt, done in _rows:
+            name = creator.strip() or assignee.strip() or _uid_names.get(uid, "")
+            if not name:
+                name = _UNASSIGNED_LABEL
+            elif not _is_contributor(name):
+                continue
+            slot = contrib.setdefault(
+                name, {"issues": 0, "completed": 0, "input": 0, "output": 0, "cache": 0})
+            slot["issues"] += int(cnt or 0)
+            slot["completed"] += int(done or 0)
     except Exception as e:
         log.warning(f"Dashboard efficiency: issue aggregate failed: {e}")
 
