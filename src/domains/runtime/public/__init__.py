@@ -1981,13 +1981,22 @@ def touch_credential_metrics(hostname: str, last_seen_at: str, last_ip: str = ""
                              cpu_percent: float = 0, memory_percent: float = 0,
                              disk_percent: float = 0, tmp_percent: float = 0,
                              bandwidth_percent: float = 0, bandwidth_mbps: float = 0,
-                             load_avg: str = "") -> int:
+                             load_avg: str = "", mem_available_mb: int | None = None) -> int:
     with db_registry.cursor("runtime") as c:
-        c.execute("UPDATE runtime_credentials SET last_seen_at=%s, last_ip=%s, cpu_percent=%s, "
-                  "memory_percent=%s, disk_percent=%s, tmp_percent=%s, bandwidth_percent=%s, "
-                  "bandwidth_mbps=%s, load_avg=%s WHERE device_name=%s AND scope='global'",
-                  (last_seen_at, last_ip, cpu_percent, memory_percent, disk_percent, tmp_percent,
-                   bandwidth_percent, bandwidth_mbps, load_avg, hostname))
+        if mem_available_mb is None:
+            c.execute("UPDATE runtime_credentials SET last_seen_at=%s, last_ip=%s, cpu_percent=%s, "
+                      "memory_percent=%s, disk_percent=%s, tmp_percent=%s, bandwidth_percent=%s, "
+                      "bandwidth_mbps=%s, load_avg=%s WHERE device_name=%s AND scope='global'",
+                      (last_seen_at, last_ip, cpu_percent, memory_percent, disk_percent, tmp_percent,
+                       bandwidth_percent, bandwidth_mbps, load_avg, hostname))
+        else:
+            c.execute("UPDATE runtime_credentials SET last_seen_at=%s, last_ip=%s, cpu_percent=%s, "
+                      "memory_percent=%s, disk_percent=%s, tmp_percent=%s, bandwidth_percent=%s, "
+                      "bandwidth_mbps=%s, load_avg=%s, mem_available_mb=%s, mem_reported_at=%s "
+                      "WHERE device_name=%s AND scope='global'",
+                      (last_seen_at, last_ip, cpu_percent, memory_percent, disk_percent, tmp_percent,
+                       bandwidth_percent, bandwidth_mbps, load_avg, mem_available_mb,
+                       last_seen_at, hostname))
         n = int(c.rowcount or 0)
         restore_device_state_by_device_cursor(c, hostname, last_seen_at, "%s")
         return n
@@ -8723,14 +8732,11 @@ def runtime_capacity_ok(row) -> tuple[bool, str]:
         return (True, "fail_open_missing")
     _id, _name, load_avg, spec, mem_available_mb, mem_reported_at = row[:6]
     last_seen_at = row[6] if len(row) > 6 else None
-    reported_ts = _parse_iso_ts(mem_reported_at)
-    last_seen_ts = _parse_iso_ts(last_seen_at)
-    if reported_ts is None:
-        reported_ts = last_seen_ts
-    elif last_seen_ts is not None and last_seen_ts > reported_ts:
-        reported_ts = last_seen_ts
-    if reported_ts is None or (time.time() - reported_ts) > _capacity_stale_seconds():
-        return (True, "fail_open_stale")
+    mem_ts = _parse_iso_ts(mem_reported_at)
+    seen_ts = _parse_iso_ts(last_seen_at)
+    metric_ts = mem_ts if mem_available_mb is not None else seen_ts
+    if metric_ts is None or (time.time() - metric_ts) > _capacity_stale_seconds():
+        return (False, f"stale_capacity_metrics_age={mem_reported_at or last_seen_at or '-'}")
     cores, mem_gb = _parse_spec(spec)
     if cores is not None and load_avg not in (None, ""):
         try:

@@ -1286,14 +1286,14 @@ _derive_max_concurrent() {
   _mc_old_src="$(printf '%s' "${_OLD_MC_SOURCE:-}" | tr -d '[:space:]')"
   case "$_mc_env" in
     ''|*[!0-9]*) ;;
-    *) if [ "$_mc_env" -ge 1 ] 2>/dev/null && [ "$_mc_env" -le 100 ] 2>/dev/null; then printf '%s explicit' "$_mc_env"; return 0; fi ;;
+    *) if [ "$_mc_env" -ge 1 ] 2>/dev/null; then printf '%s explicit' "$_mc_env"; return 0; fi ;;
   esac
   case "$_mc_old" in
     ''|*[!0-9]*) ;;
     *)
       if [ "$_mc_old_src" = 'explicit' ] \
          || { [ -z "$_mc_old_src" ] && [ "$_mc_old" -ne "$_MC_LEGACY_DEFAULT" ]; }; then
-        if [ "$_mc_old" -ge 1 ] 2>/dev/null && [ "$_mc_old" -le 100 ] 2>/dev/null; then printf '%s explicit' "$_mc_old"; return 0; fi
+        if [ "$_mc_old" -ge 1 ] 2>/dev/null; then printf '%s explicit' "$_mc_old"; return 0; fi
       fi
       ;;
   esac

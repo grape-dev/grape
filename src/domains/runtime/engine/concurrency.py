@@ -1,7 +1,7 @@
 """Worker 并发上限按宿主机规格推导（Issue #4515 / #4516）。
 
 取 CPU 与内存双约束的较小值：min(cores*2, MemTotal//1.5GiB, 20)，下限 2。
-``RUNTIME_MAX_CONCURRENT_TASKS`` 显式设置在 1-100 合法域内原样采用，域外回退推导。
+``RUNTIME_MAX_CONCURRENT_TASKS`` 显式设置 >=1 时原样采用。
 """
 
 from __future__ import annotations
@@ -81,7 +81,7 @@ def resolve_max_concurrent(env_value: str | None = None) -> int:
     if raw:
         try:
             value = int(raw)
-            if 1 <= value <= 100:
+            if value >= 1:
                 return value
         except ValueError:
             log.debug("suppressed exception")

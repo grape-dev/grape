@@ -836,11 +836,11 @@ function Resolve-WorkerMaxConcurrent {
     )
     $max = $null
     $envNum = 0L
-    if ($EnvValue -and [long]::TryParse("$EnvValue".Trim(), [ref]$envNum) -and $envNum -ge 1 -and $envNum -le 100) {
+    if ($EnvValue -and [long]::TryParse("$EnvValue".Trim(), [ref]$envNum) -and $envNum -ge 1) {
         $max = $envNum
     } else {
         $oldNum = 0L
-        if ($OldValue -and [long]::TryParse("$OldValue".Trim(), [ref]$oldNum) -and $oldNum -ge 1 -and $oldNum -le 100 `
+        if ($OldValue -and [long]::TryParse("$OldValue".Trim(), [ref]$oldNum) -and $oldNum -ge 1 `
                 -and ($OldSource -eq 'explicit' -or ((-not $OldSource) -and $oldNum -ne $LegacyMaxConcurrentDefault))) {
             $max = $oldNum
         }
