@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -5,6 +6,7 @@ import selectors
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -58,15 +60,38 @@ def _resolve_command(adapter, venv_dir) -> str:
     return command
 
 
+CHILD_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL")
+
+
+def _isolated_dir(prefix: str, identity: str) -> str:
+    digest = hashlib.sha256(identity.encode("utf-8", "replace")).hexdigest()[:16]
+    path = Path(tempfile.gettempdir()) / prefix / digest
+    path.mkdir(parents=True, exist_ok=True)
+    return str(path)
+
+
 def _child_env(inject_env=None, venv_dir=None) -> dict:
-    from src.kernel.security_audit import strip_keyring_local_admin_env
-    env = strip_keyring_local_admin_env({**os.environ, **(inject_env or {})})
+    env = {key: os.environ[key] for key in CHILD_ENV_ALLOWLIST if key in os.environ}
+    if not env.get("PATH"):
+        env["PATH"] = os.defpath
+    identity = str(venv_dir or "default")
+    try:
+        env["HOME"] = _isolated_dir("grape-plugin-home", identity)
+        env["TMPDIR"] = _isolated_dir("grape-plugin-tmp", identity)
+    except OSError:
+        for key in ("HOME", "TMPDIR"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+    for key, value in (inject_env or {}).items():
+        if value is not None:
+            env[str(key)] = str(value)
     if venv_dir:
         from .venv import venv_bin_dir
         bin_dir = venv_bin_dir(venv_dir)
         if bin_dir:
             env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-    return env
+    from src.kernel.security_audit import strip_keyring_local_admin_env
+    return strip_keyring_local_admin_env(env)
 
 
 def _initialize_request() -> dict:
