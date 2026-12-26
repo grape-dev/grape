@@ -1619,8 +1619,9 @@ function loadEngineMeta() {
     // 串行加载：loadProfile 获取 bindings → 根据绑定状态和 hash 路由决定渲染哪个页面
     Promise.all([loadProfile(), _loadVcsCatalog()]).then(() => {
       _bootRestore();
-    }).catch(() => {
-      _bootRestore();  // profile 失败时也走统一路由恢复（深链仓库 → hash 路由 → 引导页/loadRepos）
+    }).catch(function(e) {
+      if (e && (e.status === 401 || e.sessionExpired)) return;
+      _bootRestore();
     });
   }
 
@@ -1805,7 +1806,13 @@ function loadEngineMeta() {
       _updateTbOrgName();
       // 需求 18: OAuth 首次登录补全提示条
       _checkOAuthCompletion(d);
-    }).catch(() => {});
+    }).catch(function(e) {
+      if (e && (e.status === 401 || e.sessionExpired)) {
+        if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
+        throw e;
+      }
+      return null;
+    });
   }
 
   // 侧栏角色文案：能力码优先（仓库设置写 = 管理员），effective 未返回/失败时回退
@@ -1872,6 +1879,7 @@ function loadEngineMeta() {
       }
       sel.innerHTML = html;
     }).catch(function(e) {
+      if (e && (e.status === 401 || e.sessionExpired || !localStorage.getItem('token'))) return;
       // 延迟重试一次（可能是 token refresh 导致的瞬时失败）
       setTimeout(function() {
         API.get('/orgs').then(function(orgs) {
@@ -1895,7 +1903,8 @@ function loadEngineMeta() {
             }
           }
           sel.innerHTML = html2;
-        }).catch(function() {
+        }).catch(function(e2) {
+          if (e2 && (e2.status === 401 || e2.sessionExpired)) return;
           sel.innerHTML = I18N.t("organizations.loading");
         });
       }, 500);
