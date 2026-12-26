@@ -21,6 +21,8 @@ MAX_ROWS = 200
 
 PAGE_ROWS = 5000
 
+MAX_SCAN_ROWS = 20000  # rationale: preserve the prior _fetch row cap to bound window aggregation
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -151,13 +153,16 @@ def _scope(user: Optional[Dict[str, Any]], repo: str = "", global_scope: bool = 
 
 def _iter_window(start: datetime, end: datetime, repo_keys: Optional[List[str]] = None,
                  engine_ids: Optional[List[int]] = None, task_id: str = "",
-                 issue_id: str = "", limit: int = PAGE_ROWS) -> Iterator[Dict[str, Any]]:
+                 issue_id: str = "", limit: int = PAGE_ROWS,
+                 max_rows: int = MAX_SCAN_ROWS) -> Iterator[Dict[str, Any]]:
     from src.domains.insight import public as insight_public
     from src.domains.runtime import public as runtime_public
     cols = insight_public.USAGE_DETAIL_COLS
     id_at = cols.index("id")
     lo, hi = _iso(start - timedelta(days=1)), _iso(end + timedelta(days=1))
     page = max(1, int(limit))
+    cap = max(0, int(max_rows or 0))
+    scanned = 0
     after = 0
     while True:
         chunk = insight_public.list_usage_detail_window(
@@ -169,13 +174,14 @@ def _iter_window(start: datetime, end: datetime, repo_keys: Optional[List[str]] 
         if ids:
             issue_of = {str(rid): iid for rid, iid in runtime_public.task_issue_id_rows(ids)}
         for r in raw:
+            scanned += 1
             r["issue_id"] = issue_of.get(str(r.get("task_id") or ""))
             d = _dt(r.get("created_at"))
-            if d is None or not (start <= d <= end):
-                continue
-            if issue_id and str(r.get("issue_id") or "") != str(issue_id):
-                continue
-            yield r
+            if d is not None and start <= d <= end and (
+                    not issue_id or str(r.get("issue_id") or "") == str(issue_id)):
+                yield r
+            if cap and scanned >= cap:
+                return
         if len(chunk) < page:
             return
         after = int(chunk[-1][id_at])

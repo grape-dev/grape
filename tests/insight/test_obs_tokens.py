@@ -95,7 +95,7 @@ def test_stage_grouping_one_issue_two_stages():
          "reasoning_tokens": 0, "cost_usd": 0},
     ]
     monkey = pytest.MonkeyPatch()
-    monkey.setattr(T, "_fetch", lambda *a, **k: rows)
+    monkey.setattr(T, "_iter_window", lambda *a, **k: iter(rows))
     try:
         d = T.stage_totals(global_scope=True, range_str="24h", now=NOW)
         got = {(s["issue_id"], s["stage"]): s["total"] for s in d["stages"]}

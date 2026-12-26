@@ -366,23 +366,16 @@ def _enforce_session_repo_scope(user: dict, repo_keys: list[str], *, detail: dic
     if any(same_repo_key(_tok_repo, k) for k in repo_keys if k):
         return
     if is_worker_session(user):
-        _tok_repo = user.get("repo_key") or ""
-        if _tok_repo:
-            from src.kernel.repo_key import same_repo_key
-            if any(same_repo_key(_tok_repo, k) for k in repo_keys):
-                return
-            try:
-                from src.api.session_repo_scope import allowed_repo_keys
-                _allowed = allowed_repo_keys(user)
-            except Exception:
-                _allowed = []
-            if _allowed and any(same_repo_key(_t, k) for k in repo_keys for _t in _allowed):
-                return
+        try:
+            from src.api.session_repo_scope import allowed_repo_keys
+            _allowed = allowed_repo_keys(user)
+        except Exception:
+            _allowed = []
+        if _allowed and any(same_repo_key(_t, k) for k in repo_keys for _t in _allowed):
+            return
     if detail is not None:
         raise HTTPException(status_code=403, detail=detail)
     raise _session_scope_denied(repo_keys)
-
-
 def _pr_card_review_map(rows: list) -> dict:
     out: dict = {}
     for r in rows or []:

@@ -1021,6 +1021,13 @@ def _group_error_log_entries(entries: list) -> list:
 
 @router.get("/ops/error-logs", operation_id="dashboard_ops_error_logs")
 async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user_id: str = "", source: str = "", user: dict = Depends(require_org_member)):
+    import asyncio
+    return await asyncio.to_thread(
+        _collect_error_logs, limit=limit, level=level, repo=repo,
+        user_id=user_id, source=source)
+
+
+def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_id: str = "", source: str = ""):
     import os, json as _json, glob as _glob, re as _re
     from src.kernel.config import LOG_DIR
 

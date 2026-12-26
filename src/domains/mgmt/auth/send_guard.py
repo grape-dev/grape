@@ -21,9 +21,9 @@ from __future__ import annotations
 import threading
 import time
 
-FAILURE_THRESHOLD = 3
-COOLDOWN_SECONDS = 30
-MAX_INFLIGHT = 8
+FAILURE_THRESHOLD = 3  # rationale: trip after consecutive upstream send failures observed by the request-path guard
+COOLDOWN_SECONDS = 30  # rationale: short circuit-open window before half-open probe, bounds downstream retry storm
+MAX_INFLIGHT = 8  # rationale: cap concurrent downstream sends so request threads are not exhausted
 
 REASON_CIRCUIT_OPEN = "circuit_open"
 REASON_INFLIGHT_SATURATED = "inflight_saturated"

@@ -11,6 +11,7 @@ URL、时间戳、数字）替换为占位符，使同族不同实例的多条�
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -19,11 +20,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.kernel.config import log
 
 TABLE = "grape_t_obs_log_signatures"
-MAX_SIGNATURE_LEN = 191
+MAX_SIGNATURE_LEN = 191  # vendor limit: MySQL utf8mb4 single-column index key width 767 bytes / 4
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
-SPIKE_MULTIPLIER = 3.0
-BASELINE_WINDOW = 12
-MIN_BASELINE_WINDOWS = 1
+SPIKE_MULTIPLIER: Any = os.environ.get("OBS_LOG_SPIKE_MULTIPLIER") or "<undecided: 需要各窗族计数分布与误报/漏报率测量>"
+BASELINE_WINDOW: Any = os.environ.get("OBS_LOG_BASELINE_WINDOW") or "<undecided: 需要巡检窗口基线与复发周期测量>"
+MIN_BASELINE_WINDOWS: Any = os.environ.get("OBS_LOG_MIN_BASELINE_WINDOWS") or "<undecided: 需要首窗噪声分布与最小成熟窗数测量>"
+_SQL_PARAM_CHUNK = 500  # vendor limit: SQLite default SQLITE_MAX_VARIABLE_NUMBER=999
 
 _METRICS: Optional[Dict[str, Any]] = None
 
@@ -223,18 +225,39 @@ def list_signatures(*, limit: int = 100, offset: int = 0,
         return [_row_dict(r) for r in c.fetchall() or []]
 
 
+def _config_float(raw: Any) -> Optional[float]:
+    try:
+        value = float(str(raw).strip())
+        return value if value > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _config_int(raw: Any) -> Optional[int]:
+    try:
+        value = int(float(str(raw).strip()))
+        return value if value > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _rolling_baseline(prev_baseline: float, prev_windows: int, count: int) -> float:
-    n = min(prev_windows + 1, BASELINE_WINDOW)
+    cap = _config_int(BASELINE_WINDOW)
+    n = min(prev_windows + 1, cap) if cap else prev_windows + 1
     if n <= 1:
         return float(count)
     return float(prev_baseline) + (float(count) - float(prev_baseline)) / n
 
 
 def _is_spike(count: int, prev: Dict[str, Any]) -> bool:
-    if prev["windows_seen"] < MIN_BASELINE_WINDOWS:
+    min_windows = _config_int(MIN_BASELINE_WINDOWS)
+    multiplier = _config_float(SPIKE_MULTIPLIER)
+    if min_windows is None or multiplier is None:
+        return False
+    if prev["windows_seen"] < min_windows:
         return False
     base = float(prev["baseline_rate"])
-    return float(count) > SPIKE_MULTIPLIER * base
+    return float(count) > multiplier * base
 
 
 def record_window(counts: Dict[str, int], *, window_key: str,
@@ -260,91 +283,85 @@ def record_window(counts: Dict[str, int], *, window_key: str,
     spikes: List[Dict[str, Any]] = []
     fetched = 0
 
+    entries: List[Tuple[str, int]] = []
+    for sig, raw_count in sorted((counts or {}).items()):
+        sig = str(sig or "").strip()
+        if not sig:
+            continue
+        entries.append((sig, max(0, int(raw_count or 0))))
+
+    insert_sql = (
+        f"INSERT INTO {TABLE} ({_SELECT_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+    update_sql = (
+        f"UPDATE {TABLE} SET issue_number=?, first_seen=?, last_seen=?,"
+        f" recur_count=?, baseline_rate=?, windows_seen=?, last_count=?,"
+        f" last_window=?, source=?, updated_by=?, updated_at=? WHERE signature=?")
+
     with cursor_for("insight", write=True) as c:
-        entries = []
-        for sig, raw_count in sorted((counts or {}).items()):
-            sig = str(sig or "").strip()
-            if not sig:
-                continue
-            count = max(0, int(raw_count or 0))
-            fetched += count
-            entries.append((sig, count))
-        existing: Dict[str, Dict[str, Any]] = {}
-        sigs = list(dict.fromkeys(sig for sig, _ in entries))
-        for i in range(0, len(sigs), 200):
-            chunk = sigs[i:i + 200]
-            marks = ",".join("?" for _ in chunk)
+        for offset in range(0, len(entries), _SQL_PARAM_CHUNK):
+            chunk = entries[offset:offset + _SQL_PARAM_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
             c.execute(
-                f"SELECT {_SELECT_COLS} FROM {TABLE} WHERE signature IN ({marks})",
-                tuple(chunk))
-            for row in c.fetchall() or []:
-                _prev = _row_dict(row)
-                existing[_prev["signature"]] = _prev
-        inserts = []
-        updates = []
-        for sig, count in entries:
-            prev = existing.get(sig)
-            if prev is None:
-                baseline = float(count)
-                windows = 1
-                inserts.append((sig, 0, stamp, stamp, 0, baseline, windows, count, key,
-                                source, updated_by, stamp))
-                existing[sig] = {
-                    "signature": sig, "issue_number": 0, "first_seen": stamp,
-                    "last_seen": stamp, "recur_count": 0, "baseline_rate": baseline,
-                    "windows_seen": windows, "last_count": count, "last_window": key,
-                    "source": source, "updated_by": updated_by, "updated_at": stamp}
-                created.append({"signature": sig, "count": count})
-                continue
+                f"SELECT {_SELECT_COLS} FROM {TABLE} WHERE signature IN ({placeholders})",
+                tuple(sig for sig, _ in chunk))
+            existing = {str(r[0] or ""): r for r in c.fetchall() or []}
+            inserts: List[Tuple[Any, ...]] = []
+            updates: List[Tuple[Any, ...]] = []
+            for sig, count in chunk:
+                fetched += count
+                row = existing.get(sig)
+                if not row:
+                    baseline = float(count)
+                    windows = 1
+                    inserts.append(
+                        (sig, 0, stamp, stamp, 0, baseline, windows, count, key,
+                         source, updated_by, stamp))
+                    created.append({"signature": sig, "count": count})
+                    continue
 
-            same_window = prev["last_window"] == key
-            new_state = dict(prev)
-            new_state["last_seen"] = stamp
-            new_state["last_count"] = count
-            new_state["source"] = source or prev["source"]
-            new_state["updated_by"] = updated_by or prev["updated_by"]
-            new_state["updated_at"] = stamp
-            if not same_window:
-                new_state["last_window"] = key
-                new_state["windows_seen"] = prev["windows_seen"] + 1
-                new_state["baseline_rate"] = _rolling_baseline(
-                    prev["baseline_rate"], prev["windows_seen"], count)
+                prev = _row_dict(row)
+                same_window = prev["last_window"] == key
+                new_state = dict(prev)
+                new_state["last_seen"] = stamp
+                new_state["last_count"] = count
+                new_state["source"] = source or prev["source"]
+                new_state["updated_by"] = updated_by or prev["updated_by"]
+                new_state["updated_at"] = stamp
+                if not same_window:
+                    new_state["last_window"] = key
+                    new_state["windows_seen"] = prev["windows_seen"] + 1
+                    new_state["baseline_rate"] = _rolling_baseline(
+                        prev["baseline_rate"], prev["windows_seen"], count)
+                    if prev["issue_number"] > 0:
+                        new_state["recur_count"] = prev["recur_count"] + 1
+                updates.append(
+                    (new_state["issue_number"], new_state["first_seen"],
+                     new_state["last_seen"], new_state["recur_count"],
+                     new_state["baseline_rate"], new_state["windows_seen"],
+                     new_state["last_count"], new_state["last_window"],
+                     new_state["source"], new_state["updated_by"],
+                     new_state["updated_at"], sig))
+
+                spike = not same_window and _is_spike(count, prev)
+                if spike:
+                    spikes.append({"signature": sig,
+                                   "count": count,
+                                   "baseline": round(float(prev["baseline_rate"]), 3),
+                                   "issue_number": prev["issue_number"]})
+                item = {"signature": sig, "count": count,
+                        "issue_number": new_state["issue_number"],
+                        "recur_count": new_state["recur_count"],
+                        "windows_seen": new_state["windows_seen"]}
                 if prev["issue_number"] > 0:
-                    new_state["recur_count"] = prev["recur_count"] + 1
-            updates.append(
-                (new_state["issue_number"], new_state["first_seen"], new_state["last_seen"],
-                 new_state["recur_count"], new_state["baseline_rate"],
-                 new_state["windows_seen"], new_state["last_count"],
-                 new_state["last_window"], new_state["source"], new_state["updated_by"],
-                 new_state["updated_at"], sig))
-            existing[sig] = new_state
-
-            spike = not same_window and _is_spike(count, prev)
-            if spike:
-                spikes.append({"signature": sig,
-                               "count": count,
-                               "baseline": round(float(prev["baseline_rate"]), 3),
-                               "issue_number": prev["issue_number"]})
-            item = {"signature": sig, "count": count,
-                    "issue_number": new_state["issue_number"],
-                    "recur_count": new_state["recur_count"],
-                    "windows_seen": new_state["windows_seen"]}
-            if prev["issue_number"] > 0:
-                skipped.append(item)
-            elif same_window and prev["windows_seen"] <= 1:
-                created.append({"signature": sig, "count": count})
-            else:
-                pending.append(item)
-        if inserts:
-            c.executemany(
-                f"INSERT INTO {TABLE} ({_SELECT_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                inserts)
-        if updates:
-            c.executemany(
-                f"UPDATE {TABLE} SET issue_number=?, first_seen=?, last_seen=?,"
-                f" recur_count=?, baseline_rate=?, windows_seen=?, last_count=?,"
-                f" last_window=?, source=?, updated_by=?, updated_at=? WHERE signature=?",
-                updates)
+                    skipped.append(item)
+                elif same_window and prev["windows_seen"] <= 1:
+                    created.append({"signature": sig, "count": count})
+                else:
+                    pending.append(item)
+            if inserts:
+                c.executemany(insert_sql, inserts)
+            if updates:
+                c.executemany(update_sql, updates)
 
     stats = {
         "families": len(skipped) + len(created) + len(pending),
@@ -379,10 +396,31 @@ def aggregate_window(start_iso: str, end_iso: str) -> Dict[str, int]:
             f"WHERE ts >= ? AND ts < ? AND level IN ({placeholders}) "
             f"GROUP BY component, msg",
             (start_iso, end_iso, *_LEVELS))
-        for comp, msg, n in c.fetchall() or []:
-            sig = signature_for(comp, msg)
-            counts[sig] = counts.get(sig, 0) + int(n or 0)
+        while True:
+            rows = c.fetchmany(_SQL_PARAM_CHUNK)
+            if not rows:
+                break
+            for comp, msg, n in rows:
+                sig = signature_for(comp, msg)
+                counts[sig] = counts.get(sig, 0) + int(n or 0)
     return counts
+
+
+def cleanup(days: Optional[int] = None) -> int:
+    """删除超过留存期未再出现的签名记录。"""
+    if days is None:
+        from src.domains.insight.observability.logs import RETENTION_DAYS
+        days = RETENTION_DAYS
+    from src.kernel.db_registry import cursor_for
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))).isoformat()
+    try:
+        with cursor_for("insight", write=True) as c:
+            c.execute(f"DELETE FROM {TABLE} WHERE last_seen < ?", (cutoff,))
+            return int(c.rowcount or 0)
+    except Exception as e:
+        log.warning(f"obs log signatures cleanup failed: {e}")
+        return 0
 
 
 def patrol_once(interval_sec: int = 3600, *, now: Optional[datetime] = None,
@@ -408,14 +446,16 @@ def patrol_once(interval_sec: int = 3600, *, now: Optional[datetime] = None,
             counts = aggregate_window(start.isoformat(), end.isoformat())
             result = record_window(counts, window_key=window_key, source=source,
                                    updated_by=updated_by, now=end.isoformat())
-        except Exception:
+            cleanup()
+        except Exception as e:
+            log.warning(f"obs log signatures patrol failed: {type(e).__name__}: {e}")
             p = _metrics()
             if p:
                 try:
                     p["runs"].labels(result="error").inc()
                     p["duration"].observe(time.monotonic() - started)
-                except Exception:
-                    log.debug("suppressed exception")
+                except Exception as me:
+                    log.warning(f"obs log signatures error metric update failed: {me}")
             raise
         p = _metrics()
         if p:
@@ -427,8 +467,8 @@ def patrol_once(interval_sec: int = 3600, *, now: Optional[datetime] = None,
                 p["families"].labels(kind="pending").inc(int(stats.get("pending") or 0))
                 p["families"].labels(kind="spikes").inc(int(stats.get("spike_alerts") or 0))
                 p["last_ok"].set(datetime.now(timezone.utc).timestamp())
-            except Exception:
-                log.debug("suppressed exception")
+            except Exception as e:
+                log.warning(f"obs log signatures success metric update failed: {e}")
         return result
 
 
@@ -436,5 +476,5 @@ __all__ = [
     "TABLE", "MAX_SIGNATURE_LEN", "SPIKE_MULTIPLIER", "BASELINE_WINDOW",
     "normalize_message", "signature_for", "ensure_table", "verify_table",
     "lookup", "bind_issue", "list_signatures", "record_window",
-    "aggregate_window", "patrol_once",
+    "aggregate_window", "patrol_once", "cleanup",
 ]

@@ -745,22 +745,25 @@ def _probe_stale_signals(stale_hits):
             try:
                 import urllib.error
                 with _platform_api_get(provider, bot_token,
-                                       _platform_api_root(provider, owner, repo_name)):
-                    pass
+                                       _platform_api_root(provider, owner, repo_name)) as resp:
+                    status = getattr(resp, "status", 200)
                 log.info(
-                    f"probe: platform api check ok provider={provider} repo={repo_key} "
-                    f"owner={owner} repo_name={repo_name} status=200 outcome=ok")
+                    f"probe: vcs api repo={repo_key} provider={provider} "
+                    f"status={status} outcome=ok")
             except urllib.error.HTTPError as e:
                 if e.code == 404:
                     bot_token_404 = True
-                log.info(
-                    f"probe: platform api check provider={provider} repo={repo_key} "
-                    f"owner={owner} repo_name={repo_name} status={e.code} "
-                    f"outcome={'not_found' if e.code == 404 else 'http_error'}")
+                    log.info(
+                        f"probe: vcs api repo={repo_key} provider={provider} "
+                        f"status=404 outcome=not_found")
+                else:
+                    log.warning(
+                        f"probe: vcs api repo={repo_key} provider={provider} "
+                        f"status={e.code} outcome=http_error")
             except Exception as e:
                 log.warning(
-                    f"probe: bot token check failed repo={repo_key} provider={provider}: "
-                    f"{type(e).__name__}: {e}")
+                    f"probe: vcs api repo={repo_key} provider={provider} "
+                    f"status=error outcome=error error={type(e).__name__}: {e}")
         signals.append({
             "repo_key": repo_key,
             "user_token_404": True,
