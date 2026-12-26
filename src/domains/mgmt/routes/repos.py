@@ -5066,6 +5066,66 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
     return {"message": "已移除仓库，并已清空全部相关数据"}
 
 
+def _split_md_sections(text: str) -> list[tuple[str, str]]:
+    sections: list[tuple[str, str]] = []
+    cur_title = ""
+    cur_lines: list[str] = []
+    for line in (text or "").splitlines():
+        if line.startswith("## "):
+            if cur_title:
+                sections.append((cur_title, "\n".join(cur_lines)))
+            cur_title = line[3:].strip()
+            cur_lines = [line]
+        elif cur_title:
+            cur_lines.append(line)
+    if cur_title:
+        sections.append((cur_title, "\n".join(cur_lines)))
+    return sections
+
+
+_SECTION_QUERY_CAP_DEFAULT = 8000
+_SECTION_TRUNC_MARKER = "\n...(已截断，完整内容用不带 section 参数的全量读取获取)"
+
+
+def _section_query_cap() -> int:
+    try:
+        return int(os.environ.get("PROJECT_INFO_SECTION_QUERY_CAP", str(_SECTION_QUERY_CAP_DEFAULT)))
+    except (TypeError, ValueError):
+        log.warning(
+            f"repos: invalid PROJECT_INFO_SECTION_QUERY_CAP "
+            f"{os.environ.get('PROJECT_INFO_SECTION_QUERY_CAP')!r}, "
+            f"falling back to default {_SECTION_QUERY_CAP_DEFAULT}")
+        return _SECTION_QUERY_CAP_DEFAULT
+
+
+def _filter_project_info_section(files: dict, section: str) -> dict:
+    key = (section or "").strip().lower()
+    if not key:
+        return dict(files or {})
+    remaining = max(0, _section_query_cap())
+    out: dict = {}
+    for name, content in (files or {}).items():
+        if not name.endswith(".md") or not isinstance(content, str):
+            continue
+        matched = [body for title, body in _split_md_sections(content)
+                   if title.strip().lower() == key or key in title.strip().lower()]
+        if not matched:
+            continue
+        joined = "\n\n".join(matched)
+        if remaining <= 0:
+            break
+        if len(joined) > remaining:
+            if remaining >= len(_SECTION_TRUNC_MARKER):
+                out[name] = joined[:remaining - len(_SECTION_TRUNC_MARKER)] + _SECTION_TRUNC_MARKER
+            else:
+                out[name] = joined[:remaining]
+            remaining = 0
+            break
+        out[name] = joined
+        remaining -= len(joined)
+    return out
+
+
 class ProjectInfoFileEntry(BaseModel):
     path: str
     bytes: int
@@ -5101,8 +5161,10 @@ class ProjectInfoResponse(BaseModel):
     meta: ProjectInfoMeta = Field(default_factory=ProjectInfoMeta)
 
 
-@router.get("/{owner}/{repo}/project-info", operation_id="repos_project_info", summary="Get project knowledge", response_model=ProjectInfoResponse, response_model_exclude_none=True, description="Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).")
-def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key)):
+@router.get("/{owner}/{repo}/project-info", operation_id="repos_project_info", summary="Get project knowledge", response_model=ProjectInfoResponse, response_model_exclude_none=True, description="Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. Optional `section` query param returns only matching `## ` sections of markdown baseline files (case-insensitive exact-or-substring title match, concatenated across matches, total section content capped by PROJECT_INFO_SECTION_QUERY_CAP with truncation marker counted in the cap; default returns everything for backward compatibility). `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).")
+def get_repo_project_info(owner: str, repo: str,
+                          section: str = Query("", description="可选章节名，仅返回匹配的 `## ` 章节；缺省返回全量（向后兼容）"),
+                          user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import split_owner_repo, to_repo_key
     from src.domains.runtime.public import (
         build_project_info_files_index,
@@ -5125,6 +5187,8 @@ def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_curren
     ensure_repo_hosted(owner, repo)
     files, meta = load_project_info(repo_key)
     files, meta = normalize_project_info_response(files, meta)
+    if (section or "").strip():
+        files = _filter_project_info_section(files, section)
     files_index = build_project_info_files_index(files, meta)
     return {"repo_key": repo_key, "files": files, "files_index": files_index, "meta": meta}
 
