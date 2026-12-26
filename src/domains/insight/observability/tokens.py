@@ -95,9 +95,11 @@ class _Agg:
     def task_count(self) -> int:
         return len(self._tasks or ())
 
-def _by(rows: List[Dict[str, Any]], key: Callable[[Dict[str, Any]], Tuple],
-        fields: Tuple[str, ...]) -> List[Dict[str, Any]]:
-    groups: Dict[Tuple, List[Dict[str, Any]]] = {}
+def _collect(rows: Iterator[Dict[str, Any]], key: Callable[[Dict[str, Any]], Tuple],
+             fields: Tuple[str, ...],
+             keep: Optional[Callable[[Dict[str, Any]], bool]] = None,
+             group_tasks: bool = False) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    groups: Dict[Tuple, _Agg] = {}
     order: List[Tuple] = []
     overall = _Agg()
     try:
@@ -147,9 +149,9 @@ def _scope(user: Optional[Dict[str, Any]], repo: str = "", global_scope: bool = 
         return [], [], False
     return keys, ids, True
 
-def _fetch(start: datetime, end: datetime, repo_keys: Optional[List[str]] = None,
-           engine_ids: Optional[List[int]] = None,
-           task_id: str = "", issue_id: str = "", limit: int = 20000) -> List[Dict[str, Any]]:
+def _iter_window(start: datetime, end: datetime, repo_keys: Optional[List[str]] = None,
+                 engine_ids: Optional[List[int]] = None, task_id: str = "",
+                 issue_id: str = "", limit: int = PAGE_ROWS) -> Iterator[Dict[str, Any]]:
     from src.domains.insight import public as insight_public
     from src.domains.runtime import public as runtime_public
     cols = insight_public.USAGE_DETAIL_COLS
@@ -178,43 +180,14 @@ def _fetch(start: datetime, end: datetime, repo_keys: Optional[List[str]] = None
             return
         after = int(chunk[-1][id_at])
 
-
 def _fetch(start: datetime, end: datetime, repo_keys: Optional[List[str]] = None,
            engine_ids: Optional[List[int]] = None,
            task_id: str = "", issue_id: str = "", limit: int = PAGE_ROWS) -> List[Dict[str, Any]]:
-    """物化窗口内明细（口径见 `_iter_window`），供需要整行集合的调用方使用。"""
     try:
         return list(_iter_window(start, end, repo_keys, engine_ids, task_id, issue_id, limit))
     except Exception as e:
         log.warning(f"obs tokens fetch failed: {e}")
         return []
-    raw = [dict(zip(_DETAIL_COLS, r)) for r in raw_rows]
-    if not raw:
-        return []
-    ids: List[str] = []
-    seen: set = set()
-    for r in raw:
-        t = str(r.get("task_id") or "")
-        if t and t not in seen:
-            seen.add(t)
-            ids.append(t)
-    try:
-        pairs = runtime_public.task_issue_id_rows(ids)
-    except Exception as e:
-        log.warning(f"obs tokens issue map failed: {e}")
-        return []
-    issue_of = {str(rid): iid for rid, iid in pairs}
-    for r in raw:
-        r["issue_id"] = issue_of.get(str(r.get("task_id") or ""))
-    out: List[Dict[str, Any]] = []
-    for r in raw:
-        d = _dt(r.get("created_at"))
-        if d is None or not (start <= d <= end):
-            continue
-        if issue_id and str(r.get("issue_id") or "") != str(issue_id):
-            continue
-        out.append(r)
-    return out
 
 def engine_totals(user=None, repo: str = "", range_str: str = DEFAULT_RANGE,
                   global_scope: bool = False, engine_ids: Optional[List[int]] = None,

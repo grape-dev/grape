@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import logging
+log = logging.getLogger(__name__)
+
 from contextlib import ExitStack, contextmanager
 from typing import Any, Dict, List, Tuple
 
@@ -41,12 +44,11 @@ def insert_call_logs(rows: List[Tuple[Any, ...]]) -> int:
             ins = ins.replace("INSERT INTO", "INSERT IGNORE INTO")
         else:
             ins = ins.replace("INSERT INTO", "INSERT OR IGNORE INTO")
-        for row in rows:
-            try:
-                c.execute(ins, row)
-                n += int(c.rowcount if c.rowcount is not None else 1)
-            except Exception:
-                pass
+        try:
+            cur = c.executemany(ins, rows)
+            n = int(getattr(cur, "rowcount", 0) or len(rows))
+        except Exception as _e:
+            log.debug(f"plugin audit bulk insert failed: {_e}")
     return n
 
 

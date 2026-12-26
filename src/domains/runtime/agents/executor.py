@@ -849,6 +849,19 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
 
     label = f"{agent_label} " if agent_label else ""
 
+    _acp_agent_cmd = ""
+    try:
+        from src.domains.runtime.engine.os_adapter import find_cli as _find_cli_acp
+        _acp_agent_cmd = _find_cli_acp(getattr(backend, "binary", "") or "") or ""
+    except Exception:
+        _acp_agent_cmd = ""
+    _acp_health_fail = _engine_startup_gate(
+        label=label, backend_name=(getattr(backend, "name", "") or ""),
+        binary=_acp_agent_cmd, repo=repo_key or "", session_id=session_id or "")
+    if _acp_health_fail is not None:
+        yield ("done", _acp_health_fail)
+        return
+
     task_started_at = time.time()
 
     env = acp.get_env(account=account, user_id=user_id)
@@ -1849,6 +1862,29 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
             f"(issue #351); prompt_via_stdin={backend.prompt_via_stdin}; "
             f"prefer installing the engine's .exe"
         )
+
+    _exit_evidence: dict = {"binary": agent_cmd, "argv": [], "stderr_full": "",
+                            "stdout_tail": [], "stderr_truncated": False}
+
+    def _record_engine_exit_for(done_payload):
+        if not isinstance(done_payload, dict):
+            return
+        exit_code = done_payload.get("exit_code", 0)
+        try:
+            from src.domains.runtime.engine import engine_exit_evidence as _eee
+            _eee.record_engine_exit(
+                exit_code, backend=backend.name,
+                binary=_exit_evidence.get("binary") or agent_cmd,
+                repo=(env.get("REPO_FULL_NAME") or repo_key or ""),
+                agent_type=_runtime_agent_type(label),
+                task_id=str(env.get("GRAPE_TASK_ID") or ""),
+                session_id=(done_payload.get("oc_session_id") or session_id or ""),
+                stderr=_exit_evidence.get("stderr_full") or done_payload.get("stderr", ""),
+                stdout_tail=_exit_evidence.get("stdout_tail") or [],
+                argv=_exit_evidence.get("argv") or [],
+                stderr_truncated=bool(_exit_evidence.get("stderr_truncated")))
+        except Exception as _eee_e:
+            log.debug(f"{label}engine exit evidence skipped: {_eee_e}")
 
     def _run_once(use_session_id: str):
         _prepare = getattr(backend, "prepare_prompt", None)

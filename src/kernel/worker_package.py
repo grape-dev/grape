@@ -265,7 +265,7 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _cleanup_stale_tmp() -> None:
+def _cleanup_stale_tmp(pkg_path: str = PKG_PATH) -> None:
     try:
         names = os.listdir(CACHE_DIR)
     except OSError:
@@ -1160,7 +1160,7 @@ _cached_package_version_ts = 0.0
 _PACKAGE_VERSION_TTL = float(os.environ.get("PACKAGE_VERSION_TTL", "60"))
 
 
-def package_version(force: bool = False) -> str:
+def package_version(force: bool = False, *, variant: str = _VARIANT_DEFAULT) -> str:
     import time
     global _cached_package_version, _cached_package_version_ts
     _now = time.monotonic()
@@ -1180,13 +1180,15 @@ def package_version(force: bool = False) -> str:
         pass
     if not base:
         base = "h-" + _manifest_version()
-    py = _pythons_fingerprint(_scan_pythons())
-    jq = _jq_fingerprint(_scan_jq_binaries())
-    ver = f"{base}-w{_wheels_fingerprint()}-p{py}-j{jq}"
-    _cached_package_version = ver
-    _cached_package_version_ts = _now
+    if _bundles_pythons(variant):
+        py = _pythons_fingerprint(_scan_pythons())
+        ver = f"{base}-w{_wheels_fingerprint()}-p{py}"
+    else:
+        ver = f"{base}-w{_wheels_fingerprint()}-{variant}"
+    if variant == _VARIANT_DEFAULT:
+        _cached_package_version = ver
+        _cached_package_version_ts = _now
     return ver
-
 
 _cached_code_version = ""
 _cached_code_version_ts = 0.0
@@ -1230,7 +1232,57 @@ def _write_sha256sums(tar: tarfile.TarFile, members: list[tuple[str, bytes]]):
     tar.addfile(info, io.BytesIO(content))
 
 
-def _build_async():
+_BUILD_SLOW_SECONDS = float(os.environ.get("WORKER_PACKAGE_BUILD_SLOW_SECONDS", "10"))
+
+
+def _rebuild_trigger_stamp() -> str:
+    h = hashlib.sha256()
+    try:
+        with open(__file__, "rb") as fh:
+            h.update(hashlib.sha256(fh.read()).hexdigest().encode("utf-8"))
+    except Exception:
+        h.update(b"unreadable")
+    h.update(_pythons_fingerprint(_scan_pythons()).encode("utf-8"))
+    h.update(_wheels_fingerprint().encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _stamp_marker_path() -> str:
+    return os.path.join(CACHE_DIR, ".rebuild-stamp")
+
+
+def _current_stamp_value() -> str:
+    return f"{_rebuild_trigger_stamp()}:{worker_code_version()}"
+
+
+def cache_stamp_stale() -> bool:
+    if not os.path.isfile(PKG_PATH):
+        return True
+    try:
+        with open(_stamp_marker_path(), encoding="utf-8") as f:
+            cur = f.read().strip()
+    except Exception:
+        return True
+    return cur != _current_stamp_value()
+
+
+_bg_build_lock = threading.Lock()
+_bg_build_state = {"state": "idle", "since": 0.0, "gen": 0, "error": ""}
+_BG_BUILD_STALE_SECONDS = float(os.environ.get("WORKER_PACKAGE_BG_BUILD_STALE_SECONDS", "900"))
+
+
+def background_build_status() -> dict:
+    with _bg_build_lock:
+        return dict(_bg_build_state)
+
+
+def _finish_bg_build(gen: int, state: str, error: str) -> None:
+    with _bg_build_lock:
+        if _bg_build_state.get("gen") == gen:
+            _bg_build_state.update(state=state, error=error)
+
+
+def _bg_build_worker(gen: int) -> None:
     try:
         build_package()
     except Exception as e:
@@ -1238,7 +1290,7 @@ def _build_async():
             f"worker_package: background build failed: {e}"
             f" (code={_compute_worker_code_version()})")
         _finish_bg_build(gen, "failed", str(e)[:200])
-    except BaseException as e:  # noqa: BLE001
+    except BaseException as e:
         log.error(f"worker_package: background build aborted: {type(e).__name__}: {e}")
         _finish_bg_build(gen, "failed", f"{type(e).__name__}: {e}"[:200])
         raise
@@ -1247,7 +1299,6 @@ def _build_async():
 
 
 def start_background_build() -> dict:
-    """登记一次后台单飞构建（幂等：在飞即合并等待同一结果，不重复起构建）。"""
     import time as _time
     with _bg_build_lock:
         if _bg_build_state["state"] == "building":
@@ -1266,21 +1317,12 @@ def start_background_build() -> dict:
 
 
 def ensure_package_ready():
-    if os.path.isfile(PKG_PATH):
-        try:
-            with open(VERSION_PATH, encoding="utf-8") as f:
-                cur = f.read().strip()
-        except Exception:
-            cur = ""
-        try:
-            if cur == package_version():
-                return
-        except Exception:
-            pass
-    threading.Thread(target=_build_async, daemon=True, name="worker-pkg-prebuild").start()
+    if os.path.isfile(PKG_PATH) and not cache_stamp_stale():
+        return
+    start_background_build()
 
 
-def _cached_pkg_code_version() -> str:
+def _cached_pkg_code_version(pkg_path: str = PKG_PATH) -> str:
     try:
         import gzip
         with tarfile.open(pkg_path, "r:gz") as tar:
@@ -1414,19 +1456,24 @@ def _snapshot_dep_gaps(whl_snap: str, whl_dir: str,
     return sorted(snap_missing - shared_missing), sorted(snap_missing & shared_missing)
 
 
-def build_package(*, validate_manifest: bool = True) -> str:
+def build_package(*, validate_manifest: bool = True, platform: str | None = None) -> str:
+    variant = normalize_variant(platform)
+    bundles_py = _bundles_pythons(variant)
+    pkg_path, version_path = _variant_artifact(variant)
     if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
         assert_worker_import_coverage()
     os.makedirs(CACHE_DIR, exist_ok=True)
     if variant == _VARIANT_DEFAULT and _cache_is_current():
         return PKG_PATH
+    import time as _time
+    _t0 = _time.monotonic()
 
-    pythons = _find_pythons()
+    pythons = _find_pythons() if bundles_py else {}
     jq_bins = _find_jq_binaries()
-    ver = package_version(force=True)
+    ver = _package_version_for(variant, force=True)
     code_ver = _compute_worker_code_version()
 
-    tmp = f"{PKG_PATH}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp = f"{pkg_path}.tmp.{os.getpid()}.{threading.get_ident()}"
     members: list = []
     py_ver = ""
     if pythons:
@@ -1534,7 +1581,7 @@ def build_package(*, validate_manifest: bool = True) -> str:
         if _pkg_file_token(PKG_PATH) != pkg_token:
             pkg_token, pkg_stamp = None, ""
         with _build_lock, _crossproc_lock():
-            _cleanup_stale_tmp()
+            _cleanup_stale_tmp(pkg_path)
             if _cache_usable_cheap(ver, code_ver, pkg_stamp, pkg_token):
                 try:
                     os.remove(tmp)
@@ -1545,7 +1592,7 @@ def build_package(*, validate_manifest: bool = True) -> str:
             with open(version_path, "w", encoding="utf-8") as f:
                 f.write(ver)
         return PKG_PATH
-    except BaseException:
+    except BaseException as e:
         try:
             os.remove(tmp)
         except OSError:

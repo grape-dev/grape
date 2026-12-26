@@ -133,6 +133,16 @@ _LAST_DECISION: tuple = ()
 _LAST_REJECT_WARN: dict = {}
 
 
+def _host_is_loopback(host: str) -> bool:
+    if host in ("localhost", "::1", "0.0.0.0", "[::1]"):
+        return True
+    import ipaddress
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _port_open(host: str, port: int, timeout: float = 0.4) -> bool:
     import socket
     try:

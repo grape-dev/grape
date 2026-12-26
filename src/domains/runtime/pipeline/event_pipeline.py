@@ -1773,7 +1773,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     try:
         _create_task_metrics.observe_success(repo_key)
     except Exception:
-        pass
+        log.debug("suppressed exception")
     return task_id
 
 

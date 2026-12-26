@@ -381,7 +381,8 @@ def window_of(slo: Dict[str, Any], now: Optional[datetime] = None) -> Tuple[date
     return end - timedelta(days=days), end
 
 def compute(slo: Dict[str, Any], dim_keys: List[str], now: Optional[datetime] = None,
-            allow_engine: bool = False, with_burn: bool = True) -> Dict[str, Any]:
+            allow_engine: bool = False, with_burn: bool = True,
+            rollup_data: Optional[Dict[str, List[Dict[str, Any]]]] = None) -> Dict[str, Any]:
     start, end = window_of(slo, now)
     sli = slo.get("sli_type") or ""
     target = float(slo.get("target") or 0)
@@ -575,6 +576,13 @@ def _visible(slo: Dict[str, Any], user: Optional[Dict[str, Any]]) -> bool:
     except Exception:
         return set()
 
+def _visible_set(user: Optional[Dict[str, Any]]) -> set:
+    try:
+        from src.domains.insight.observability.overview import visible_repo_keys
+        return set(visible_repo_keys(user or {}))
+    except Exception:
+        return set()
+
 def _visible_in(slo: Dict[str, Any], keys: set) -> bool:
     """L1 可见性：仓库范围的 SLO 只对可见该仓库的人出。"""
     if (slo.get("scope_type") or "global") != "repo" or not slo.get("scope_key"):
@@ -596,7 +604,10 @@ _SLI_METRICS = {
 
 def list_summaries(user: Optional[Dict[str, Any]] = None, global_scope: bool = False,
                    now: Optional[datetime] = None, repo: str = "") -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
+    now_val = now or _now()
+    visible_set, visible_dims, repo_dims_fixed = _scope_context(user, global_scope, repo)
+    entries: List[Tuple[Dict[str, Any], List[str], Optional[Tuple[Any, List[str]]]]] = []
+    groups: Dict[Any, set] = {}
     for slo in list_slos(enabled_only=True):
         if not global_scope:
             if slo.get("sli_type") == SLI_AVAIL:

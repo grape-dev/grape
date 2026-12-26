@@ -20,6 +20,7 @@ from src.api.startup_selfcheck import (
     mark_request_log_installed as _mark_request_log_installed,
 )
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
+from src.api.frontend_rum import app_version, apply_rum_env
 from src.api.contract_versioning import CONTRACT_VERSION
 from src.kernel.config import log
 from src.kernel.config import (issue_var, path_var, request_id_var, repo_var, seq_var,

@@ -235,7 +235,7 @@ def _cleanup_expired() -> None:
         shadow_cutoff = _utc_str(time.time() - SHADOW_MAX_AGE)
         _store.purge_expired(now, shadow_cutoff)
     except Exception:
-        pass
+        log.debug("suppressed exception")
 
 
 
@@ -362,7 +362,7 @@ def send_failure_retry_after(verdict: dict) -> int:
         try:
             return max(0, int(explicit))
         except (TypeError, ValueError):
-            pass
+            log.debug("suppressed exception")
     return 0 if send_failure_status(verdict) == 429 else DEFAULT_RETRY_AFTER_SECONDS
 
 

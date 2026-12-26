@@ -553,7 +553,6 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                 entity_type=entity_type,
                 idempotency_key=idempotency_key,
                 skill=skill,
-                org_id=_org_id,
             )
         except Exception:
             if fingerprint:

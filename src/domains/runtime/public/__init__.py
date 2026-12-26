@@ -18,6 +18,22 @@ from src.kernel.log_dedupe import WindowDeduper
 from src.kernel.task_states import TERMINAL_TASK_STATUSES
 
 
+def restore_device_state_by_id_cursor(c, credential_id: int, now: str) -> int:
+    c.execute("UPDATE runtime_credentials SET device_state='active', device_state_at=?"
+              " WHERE id=? AND status='active' AND device_state!='active'",
+              (now, int(credential_id)))
+    return int(getattr(c, "rowcount", 0) or 0)
+
+
+def restore_device_state_by_device_cursor(c, hostname: str, now: str,
+                                          placeholder: str = "?") -> int:
+    c.execute("UPDATE runtime_credentials SET device_state='active', device_state_at="
+              + placeholder + " WHERE device_name=" + placeholder
+              + " AND scope='global' AND status='active' AND device_state!='active'",
+              (now, hostname))
+    return int(getattr(c, "rowcount", 0) or 0)
+
+
 CHAT_ENGINE_UNAVAILABLE_REPLY = (
     "⚠️ 引擎查询失败或无可用引擎，请重试，或在「Workers 设备」页检查引擎接入"
 )
@@ -3176,9 +3192,8 @@ def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> lis
     _where = ""
     args: list[Any] = []
     if org_id and not personal_org:
-        sql += " WHERE org_id=?"
+        _where = " WHERE org_id=?"
         args.append(org_id)
-    sql += " ORDER BY id DESC"
     with _any_cursor() as c:
         try:
             c.execute(f"SELECT {_base_cols}, max_concurrent, cred_type, platform FROM runtime_credentials"

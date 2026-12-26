@@ -1053,10 +1053,10 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                                     if _bw_thr > 0:
                                         _bw_pct = round(min(_bw_mbps / _bw_thr * 100, 100.0), 1)
                             _server_metrics_loop._bw_prev = (_bw_now, _rx + _tx)
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
+                        except Exception as _bw_err:
+                            log.debug(f"server metrics bandwidth probe failed: {_bw_err}")
+                    except Exception as _bw_err:
+                        log.debug(f"server metrics bandwidth collection failed: {_bw_err}")
                     _now = datetime.now(timezone.utc).isoformat()
                     from src.domains.runtime import public as _rt_public_met
                     _rt_public_met.touch_device_credential_any(

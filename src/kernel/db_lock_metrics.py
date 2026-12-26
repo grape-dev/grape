@@ -633,6 +633,7 @@ def _current_holder_desc(lock: Any = None) -> str:
                                 and idx < len(owners) else st.get("owner"))
                         return f"{owner}#{st.get('rid')}"
                     except ValueError:
+                        _dbg.debug("suppressed exception")
                         continue
                 else:
                     continue
@@ -772,7 +773,7 @@ class TrackedRLock:
                 try:
                     self._lock.release()
                 except Exception:
-                    pass
+                    _dbg.debug("suppressed: %s", sys.exc_info()[1])
                 raise
             with _STATE_GUARD:
                 if self._hold_depth == 0:

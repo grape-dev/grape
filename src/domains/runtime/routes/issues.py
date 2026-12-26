@@ -343,7 +343,16 @@ def _normalize_issue_number(number) -> str:
         num = norm
     return str(int(num)) if num.isdigit() else num
 
-def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
+_SESSION_SCOPE_DENIED_DETAIL = {"code": 403, "message": "会话 token 无权访问该仓库事件"}
+
+
+def _session_scope_denied(repo_keys: list[str]) -> HTTPException:
+    from src.api.event_scope_reason import deny_fields
+    _target = next((k for k in repo_keys or [] if k), "")
+    return HTTPException(status_code=403, detail=deny_fields(_target))
+
+
+def _enforce_session_repo_scope(user: dict, repo_keys: list[str], *, detail: dict | None = None):
     if not is_repo_session(user):
         return
     _tok_repo = bound_repo_key(user)
@@ -3291,6 +3300,7 @@ def _close_vcs_issues(repo_key: str, issue_number, user: dict) -> dict:
             result[_m_p] = _try_close_issue_for_repo(_m_rk, issue_number, user)
 
     _vals = [v for v in result.values() if isinstance(v, str)]
+    _primary_out = result.get(_primary, "skipped")
     if "bot_token_failed" in _vals:
         from src.domains.runtime.vcs.token_error import BOT_TOKEN_INVALID_MSG
         result["message"] = f"Issue 关闭失败：{BOT_TOKEN_INVALID_MSG}"
@@ -6221,6 +6231,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
                 _ev.setdefault("seq_source", "live")
         _fb_pipeline = _pipeline_readout(repo_keys, num, _fb_events, seq_domain=seq_domain)
         _fb_latest = _fb_events[-1] if _fb_events else None
+        from src.kernel.data_scope import data_scope
         _fb_out = {
             "number": _fb_native_num,
             "issue_id": None,

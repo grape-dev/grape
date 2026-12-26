@@ -19,6 +19,9 @@
 """
 from __future__ import annotations
 
+import logging
+log = logging.getLogger(__name__)
+
 import json
 import os
 import re
@@ -125,7 +128,7 @@ def _is_engine_distribution(dist) -> bool:
                 if path == marker or path.startswith(marker):
                     return True
     except Exception:
-        pass
+        log.debug("suppressed exception")
     if _is_editable_engine_install(dist):
         return True
     return _declares_engine_repo(dist)

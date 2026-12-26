@@ -1,5 +1,7 @@
 
 import hashlib
+import threading
+from collections import OrderedDict
 
 from fastapi import APIRouter, Depends
 
@@ -949,7 +951,7 @@ def get_error_log_sources(user: dict = Depends(require_org_member)):
 
 
 # 来源=五源登记：<undecided: 需要错误日志窗口条数、采集上限与分组上限的内存/响应预算测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 _ERRLOG_COLLECT_FACTOR = 8
 _ERRLOG_COLLECT_MAX = 5000
 _ERRLOG_MAX_GROUPS = 200
@@ -1027,6 +1029,8 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
     allowed_levels = {"ERROR", "WARNING"}
     if level and level.upper() in allowed_levels:
         allowed_levels = {level.upper()}
+
+    _collect_cap = min(max(int(limit), 1) * _ERRLOG_COLLECT_FACTOR, _ERRLOG_COLLECT_MAX)
 
     _repo_filter = ""
     _repo_filter_list = []
@@ -1337,7 +1341,8 @@ async def get_a2a_health(user: dict = Depends(require_org_member)):
     return result
 
 def _check_host_status(owner: str, repo: str, repo_key: str,
-                       webhook_state: str = None) -> str:
+                       webhook_state: str | None = None,
+                       detail: dict | None = None) -> str:
     from src.kernel.config import log as _log
     try:
         from src.domains.mgmt.public import get_host_detail, set_host_status, _get_managed_webhook_id
@@ -1624,11 +1629,12 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
             _eng_batch = runtime_public.query_engines_batch(repo_key, username=_uname)
             _meta_cache_put(_eng_key, _eng_batch)
         for atype in all_types:
-            engines = (query_engines(repo_key, "global", agent_type=atype)
-                       + query_engines(repo_key, "user", agent_type=atype, username=_uname)
-                       + query_engines(repo_key, "repo", agent_type=atype)
-                       + query_engines(repo_key, "local", agent_type=atype, username=_uname))
-            _scope_labels = {"global": "全局", "user": "个人", "repo": "仓库", "local": "本机"}
+            engines = []
+            for _sc in ("global", "user", "repo", "local"):
+                for _e in (_eng_batch.get(_sc) or []):
+                    _tags = _e.get("tags") or []
+                    if atype in _tags or "all" in _tags:
+                        engines.append(_e)
             from src.domains.runtime.public import derive_runtime_health, derive_local_runtime_health
             import time as _time
             _now = _time.time()
@@ -1690,31 +1696,23 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
 
     metrics["active_agents"] = sum(1 for a in agent_sessions if a["status"] == "running")
 
-    _webhook_state_value = None
-    try:
-        from src.domains.mgmt.public import webhook_state as _webhook_state_read
-        _webhook_state_value = _webhook_state_read(_actual_repo_key)
-    except Exception:
-        _webhook_state_value = None
+    _hh_key = ("host_health", _actual_repo_key)
+    _hh, _hh_hit = _meta_cache_get(_hh_key)
+    if not _hh_hit:
+        _hh = _mgmt_dash.dashboard_host_health_any(_actual_repo_key)
+        if any(_hh.get(k) is not None for k in ("webhook_state", "host_detail", "push_health")):
+            _meta_cache_put(_hh_key, _hh)
+    _hh = _hh or {}
+    _webhook_state_value = _hh.get("webhook_state")
+    _host_detail = _hh.get("host_detail")
+    _push_health = _hh.get("push_health") or {}
     host_status = _check_host_status(owner, repo, _actual_repo_key,
                                      webhook_state=_webhook_state_value,
                                      detail=_host_detail)
     if _webhook_state_value is None:
         _webhook_state_value = ""
-    try:
-        from src.domains.mgmt.public import get_host_detail
-        _host_detail = get_host_detail(_actual_repo_key)
-        _host_missing = _host_missing_items(host_status, _host_detail.get("step", ""))
-    except Exception as _e:
-        log.warning(f"dashboard: host detail unavailable ({_actual_repo_key}): {_e}")
-        _host_detail = {"step": "", "error": "", "updated_at": ""}
-        _host_missing = _host_missing_items(host_status)
-    try:
-        from src.domains.mgmt.public import push_credential_health_any
-        _push_health = push_credential_health_any(_actual_repo_key)
-    except Exception as _e:
-        log.warning(f"dashboard: push credential health unavailable ({_actual_repo_key}): {_e}")
-        _push_health = {}
+    _host_detail = _host_detail or {"step": "", "error": "", "updated_at": ""}
+    _host_missing = _host_missing_items(host_status, _host_detail.get("step", "") if _host_detail else "")
 
     advanced_options = {}
     try:
@@ -1791,6 +1789,40 @@ def _host_missing_items(status: str, step: str = "") -> list[str]:
         return ["bot"]
     return []
 
+
+
+_META_CACHE_LOCK = threading.RLock()
+_META_CACHE_TTL = 45.0
+_META_CACHE_MAX = 512
+_META_CACHE: OrderedDict = OrderedDict()
+
+
+def _meta_cache_get(key):
+    import time as _t
+    with _META_CACHE_LOCK:
+        hit = _META_CACHE.get(key)
+        if hit is None:
+            return None, False
+        ts, val = hit
+        if (_t.monotonic() - ts) > _META_CACHE_TTL:
+            _META_CACHE.pop(key, None)
+            return None, False
+        _META_CACHE.move_to_end(key)
+        return val, True
+
+
+def _meta_cache_put(key, val):
+    import time as _t
+    now = _t.monotonic()
+    with _META_CACHE_LOCK:
+        _META_CACHE[key] = (now, val)
+        _META_CACHE.move_to_end(key)
+        stale = [k for k, (ts, _) in list(_META_CACHE.items()) if (now - ts) > _META_CACHE_TTL]
+        for k in stale:
+            _META_CACHE.pop(k, None)
+        while len(_META_CACHE) > _META_CACHE_MAX:
+            _META_CACHE.popitem(last=False)
+    return val
 
 
 add_subgroup_routes(router)

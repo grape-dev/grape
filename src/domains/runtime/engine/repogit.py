@@ -9790,12 +9790,10 @@ def latest_archived_bundle(repo_key: str, issue_num, agent_type: str = "") -> st
         from src.domains.runtime.engine.worktree_guard import (
             BUNDLE_NAME, load_reset_record, reset_archive_root)
         rec = load_reset_record(repo_key, issue_num, agent_type) if agent_type else None
-        if rec is not None:
-            _binfo = rec.get("bundle") or {}
-            if str(_binfo.get("status") or "") == "skipped" or not rec.get("bundle_path"):
-                return ""
-            p = rec["bundle_path"]
-            return p if os.path.isfile(p) else ""
+        if rec:
+            p = str(rec.get("bundle_path") or "")
+            return p if p and os.path.isfile(p) else ""
+        cands = []
         if agent_type:
             root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
             if os.path.isdir(root):

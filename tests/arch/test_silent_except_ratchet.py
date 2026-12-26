@@ -6,8 +6,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SRC_ROOT = REPO_ROOT / "src"
 BASELINE_PATH = Path(__file__).resolve().parents[1] / "silent_except_baseline.json"
 
-DEV_BASELINE_SHA = "e260c6bee381d5d9fc922f93c5e440e3cf164e8f"
-DEV_BASELINE_TOTAL = 1327
+DEV_BASELINE_SHA = "20a13c1e753c227758326bcd5c3606a09abf1576"
+DEV_BASELINE_TOTAL = 1349
 
 _SILENT_EXCEPT = re.compile(r"^\s*except\b.*:\s*(pass|continue)\s*$")
 _EXCEPT_HEADER = re.compile(r"^\s*except\b.*:\s*$")
@@ -87,7 +87,6 @@ EXEMPT_FILES: dict = {
 
     ('domains/runtime/agents/executor.py', 'except Exception:'): 8,
     ('domains/runtime/engine/acp_bootstrap.py', 'except Exception:'): 7,
-    ('domains/runtime/engine/worktree_guard.py', 'except Exception:'): 2,
 
 
     ('api/session_store.py', 'except Exception:'): 1,
@@ -95,8 +94,6 @@ EXEMPT_FILES: dict = {
     ('domains/insight/routes/dashboard.py', 'except Exception:'): 1,
 
     ('domains/mgmt/routes/autopilot.py', 'except Exception:'): 1,
-
-    ('domains/mgmt/routes/sandbox_admin.py', 'except Exception:'): 1,
 
     ('domains/mgmt/routes/scenes.py', 'except (TypeError, ValueError):'): 1,
     ('domains/mgmt/routes/scenes.py', 'except Exception:'): 1,

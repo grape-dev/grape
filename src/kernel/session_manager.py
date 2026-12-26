@@ -514,6 +514,11 @@ def _is_constraint_error(exc: Exception) -> bool:
 
 
 
+def _is_unique_key_violation(exc: Exception) -> bool:
+    msg = str(exc)
+    return "1062" in msg or "Duplicate" in msg or "UNIQUE" in msg
+
+
 class ConversationDuplicateUnresolved(RuntimeError):
 
     code = "conversation_create_conflict"

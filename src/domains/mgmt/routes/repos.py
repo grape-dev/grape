@@ -24,6 +24,7 @@ from src.api.oauth_token import with_oauth_token
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.domains.mgmt.git_credential_grant import GIT_CREDENTIAL_TTL as _CREDENTIAL_TTL
 from src.domains.mgmt.auth.audit import log_audit
+from src.kernel import probe_stale_observability as _probe_stale_obs
 from src.domains.mgmt.user.repo_ownership import (
     _HOST_PERMISSION_CODES,
     _VCS_DENY,

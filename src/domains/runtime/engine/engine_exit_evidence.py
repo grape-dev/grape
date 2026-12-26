@@ -53,26 +53,26 @@ EXIT_KIND_KILLED = "killed"
 EXIT_KIND_CRASH = "crash"
 
 # 来源=五源登记：<undecided: 需要引擎崩溃现场 stdout 尾部所需的行数与字节数测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 STDOUT_TAIL_LINES = 200
 STDOUT_TAIL_MAX_BYTES = 64 * 1024
 
 ENGINE_EXIT_NO_STDERR_LOG_TAG = "engine_exit_no_stderr"
 
 # 来源=五源登记：<undecided: 需要同仓连续空 stderr 崩溃升级阈值测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 _ENGINE_EXIT_STREAK_ALERT_DEFAULT = 2
 
 # 来源=五源登记：<undecided: 需要引擎 --version 启动探活的耗时分布测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 _ENGINE_STARTUP_CHECK_TIMEOUT_DEFAULT = 5.0
 
 # 来源=五源登记：<undecided: 需要启动探活失败重试在任务生命周期内的命中率测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 _ENGINE_STARTUP_RETRY_TTL_DEFAULT = 60.0
 
 # 来源=五源登记：<undecided: 需要引擎退出 artifacts 磁盘预算与保留窗口测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 _ARTIFACTS_MAX_FILES_DEFAULT = 500
 _ARTIFACTS_MAX_AGE_HOURS_DEFAULT = 72
 
@@ -213,6 +213,7 @@ def _prune_artifacts(root: str) -> None:
                 try:
                     entries.append((entry.stat().st_mtime, entry.path))
                 except OSError:
+                    log.debug("suppressed exception")
                     continue
         entries.sort()
         expired = [p for m, p in entries if m < cutoff]
@@ -222,6 +223,7 @@ def _prune_artifacts(root: str) -> None:
             try:
                 os.remove(p)
             except OSError:
+                log.debug("suppressed exception")
                 continue
     except Exception:
         return

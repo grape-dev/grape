@@ -511,6 +511,12 @@ WEBHOOK_TOKEN_MISMATCH_TOTAL = Counter(
     registry=registry,
 )
 
+API_LATENCY_INSERT_FAILED_TOTAL = Counter(
+    "grape_api_latency_insert_failed_total",
+    "Frontend API latency report entries dropped during insert.",
+    registry=registry,
+)
+
 RUNTIME_CREDENTIAL_REJECTED_TOTAL = Counter(
     "grape_runtime_credential_reject_by_reason",
     "Runtime API requests rejected because the provided rta_ credential was invalid or inactive.",

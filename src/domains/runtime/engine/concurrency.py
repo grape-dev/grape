@@ -7,13 +7,16 @@
 
 from __future__ import annotations
 
+import logging
+log = logging.getLogger(__name__)
+
 import os
 
 # 来源=五源登记：<undecided: 需要每 worker 在候选并发上限下的内存压力实测>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 MAX_CONCURRENT_CAP = 20
 # 来源=五源登记：<undecided: 需要单任务引擎内存占用与并发余量测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 BYTES_PER_SLOT = int(1.5 * 1024 ** 3)
 
 
@@ -31,11 +34,11 @@ def host_mem_total_bytes() -> int | None:
                 if line.startswith("MemTotal:"):
                     return int(line.split()[1]) * 1024
     except OSError:
-        pass
+        log.debug("suppressed exception")
     try:
         return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (ValueError, OSError, AttributeError):
-        pass
+        log.debug("suppressed exception")
     if os.name == "nt":
         try:
             import ctypes
@@ -72,5 +75,5 @@ def resolve_max_concurrent(env_value: str | None = None) -> int:
             if value > 0:
                 return value
         except ValueError:
-            pass
+            log.debug("suppressed exception")
     return derive_max_concurrent(host_mem_total_bytes())

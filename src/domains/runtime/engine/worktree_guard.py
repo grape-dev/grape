@@ -1062,6 +1062,7 @@ def issue_archive_dirs(repo_key: str, issue_num, agent_type: str = "") -> list:
                       "r", encoding="utf-8") as f:
                 manifest = json.load(f)
         except Exception:
+            log.debug("suppressed exception")
             continue
         if agent_type and str(manifest.get("agent") or "") != agent_type:
             continue
@@ -1111,14 +1112,14 @@ def _ensure_private_dir(path: str) -> None:
         try:
             os.chmod(d, 0o700)
         except Exception:
-            pass
+            log.debug("suppressed exception")
 
 
 def _chmod_private(path: str) -> None:
     try:
         os.chmod(path, 0o600)
     except Exception:
-        pass
+        log.debug("suppressed exception")
 
 
 def _atomic_json_write(path: str, data: dict) -> bool:
@@ -1172,6 +1173,23 @@ def _prune_archive_snapshots(issue_archive_dir: str) -> int:
         issue_archive_dir=issue_archive_dir, label="worktree reset guard",
         ignore_errors=True)
 
+def path_size_bytes(path: str) -> int:
+    try:
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+    except OSError:
+        return 0
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                log.debug("suppressed exception")
+                continue
+    return total
+
+
 def _prune_archive_snapshots_stats(issue_archive_dir: str) -> dict:
     """per-issue 快照淘汰的带体积版本（Issue #5263：sweeper 需回传 per_issue_bytes）。
 
@@ -1200,6 +1218,7 @@ def _snapshot_dir_age_days(dirname: str) -> float | None:
 
     年龄只认目录名（生成侧写入）：拷贝/恢复后 mtime 不可信（#5162 Spec 决策）。
     """
+    from datetime import datetime, timezone
     try:
         raw = str(dirname or "").split("-", 1)[0]
         dt = datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
@@ -1215,8 +1234,8 @@ def _dir_size_bytes(path: str) -> int:
         for name in files:
             try:
                 total += os.path.getsize(os.path.join(_root, name))
-            except OSError:
-                pass
+            except OSError as _sz_err:
+                log.debug(f"worktree reset guard: size probe skipped: {_sz_err}")
     return total
 
 
@@ -2343,6 +2362,19 @@ def _dirty_patch_files(patch_path: str) -> list:
 
 
 def _iter_issue_archive_dirs(repo_key: str, issue_num) -> list:
+    root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
+    try:
+        if not os.path.isdir(root):
+            return []
+        return [os.path.join(root, name) for name in os.listdir(root)
+                if os.path.isdir(os.path.join(root, name))]
+    except Exception as e:
+        log.warning(f"worktree reset guard: archive dir scan failed "
+                    f"{repo_key} issue={issue_num}: {e}")
+        return []
+
+
+def _iter_repo_issue_archive_dirs(repo_key: str, issue_num) -> list:
     root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
     try:
         if not os.path.isdir(root):

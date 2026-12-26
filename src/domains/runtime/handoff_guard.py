@@ -377,7 +377,7 @@ def event_detail_url(task: dict) -> str:
 
         owner, repo = split_owner_repo(str((task or {}).get("repo_key") or ""))
     except Exception:
-        pass
+        log.debug("suppressed exception")
     if not owner or not repo:
         return ""
     from urllib.parse import quote
@@ -517,7 +517,7 @@ def mark_handoff_recovered(task: dict) -> bool:
                 try:
                     last_attempt = max(last_attempt, int(e.get("attempt") or 0))
                 except (TypeError, ValueError):
-                    pass
+                    log.debug("suppressed exception")
         _store_resume_entry(task_id, {
             "error_code": HANDOFF_RECOVERED_CODE,
             "from": report.get("reason") or "",

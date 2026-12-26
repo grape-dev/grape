@@ -11,7 +11,7 @@ User=grape
 WorkingDirectory=/opt/grape
 Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_PROCESS_ROLE=worker
-Environment=PATH=/opt/grape/.venv/bin:/home/grape/.local/bin:/home/grape/.local/npm-global/bin:/home/grape/.local/share/pnpm:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=/usr/local/bin:/usr/local/go/bin:/usr/local/sbin:/usr/bin:/sbin:/bin
 Environment=GRAPE_PORT=38083
 Environment=GRAPE_LOCAL_CLAIMER=1
 # Issue #3969：停机先摘流排空、启动 readiness 门禁（见同目录 grape-worker-*.sh）
@@ -39,7 +39,7 @@ MemoryMax=8G
 #   （单一实现 scripts/codearts_cli_data_provision.sh）。`-` 前缀：第三方文件改写失败只
 #   留日志，不得阻断 worker 启动。
 ExecStartPre=-/opt/grape/scripts/codearts_cli_data_provision.sh
-ExecStartPre=-/bin/sh -c '/opt/grape/.venv/bin/python /opt/grape/scripts/go_toolchain_probe.py --dir "$${DEVOPS_WORKSPACE_DIR:-/home/grape/grape-workspaces}" 2>&1 | sed "s/^/[go-probe] /"'
+ExecStartPre=-/bin/sh -c '"$${PWD:-.}/.venv/bin/python" "./scripts/go_toolchain_probe.py" --dir "$${DEVOPS_WORKSPACE_DIR:-$${HOME}/grape-workspaces}" 2>&1 | sed "s/^/[go-probe] /"'
 ExecStart=/opt/grape/.venv/bin/python /opt/grape/scripts/start-worker.py
 # 停机：先标记 draining + 等待排空（≥5s），systemd 随后才 SIGTERM uvicorn。
 ExecStop=/opt/grape/deploy/systemd/grape-worker-drain.sh

@@ -390,6 +390,7 @@ def is_android_gradle_project(cwd: str, depth: int = ANDROID_PROJECT_SCAN_DEPTH)
                     with open(build_file, "r", encoding="utf-8", errors="replace") as fh:
                         text = fh.read(ANDROID_BUILD_FILE_READ_LIMIT)
                 except OSError:
+                    log.debug("suppressed exception")
                     continue
                 if any(plugin in text for plugin in ANDROID_GRADLE_PLUGINS):
                     return True
@@ -404,6 +405,7 @@ def is_android_gradle_project(cwd: str, depth: int = ANDROID_PROJECT_SCAN_DEPTH)
                                 and entry.name not in ANDROID_PROJECT_SKIP_DIRS):
                             next_level.append(entry)
                 except OSError:
+                    log.debug("suppressed exception")
                     continue
         level = next_level
         remaining -= 1
@@ -688,7 +690,7 @@ def pre_push_degrade_corroborated(missing: list, local_rc, output_tail: str) -> 
         if int(local_rc) in PRE_PUSH_EVIDENCE_RC:
             return True
     except (TypeError, ValueError):
-        pass
+        log.debug("suppressed: %s", sys.exc_info()[1])
     tail = (output_tail or "").lower()
     if not tail:
         return False

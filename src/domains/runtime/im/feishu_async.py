@@ -424,7 +424,8 @@ class FeishuAsync:
 
     async def send_card_to_chat(self, ctx: BotContext, chat_id: str, text: str,
                                     title: str = "DevOps Bot", template: str = "blue",
-                                    fallback_open_id: str = "", actions: list | None = None) -> str:
+                                    fallback_open_id: str = "", actions: list | None = None, *,
+                                    on_unreachable: Callable[[], None] | None = None) -> str:
             token = await self._ensure_token(ctx)
             if not token:
                 return ""
@@ -433,24 +434,32 @@ class FeishuAsync:
             total = len(parts)
             headers = {"Authorization": f"Bearer {token}"}
             first_msg_id = ""
-            for idx, part in enumerate(parts):
-                elements = to_lark_elements(part, 2000)
-                elements.append({
-                    "tag": "action",
-                    "actions": [{"tag": "button", "text": {"tag": "plain_text", "content": "❓ 帮助"}, "value": {"cmd": "/help"}}]
-                })
-                if actions and idx == 0:
-                    elements.append({"tag": "action", "actions": actions})
-                _title = title if idx == 0 else f"{title}（续 {idx+1}/{total}）"
-                card = {
-                    "elements": elements,
-                    "header": {"title": {"tag": "plain_text", "content": _title}, "template": template},
-                }
-                card_content = json.dumps(card, ensure_ascii=False)
-                msg_id, code, err = await self._post_chat_card(
-                    ctx, session, headers, chat_id, card_content)
-                if code != 0 and code == 230001 and fallback_open_id:
-                    log.info(f"[{ctx.name}] chat_id rejected (P2P), retrying with open_id={fallback_open_id[:20]}")
+            permanent_hit = False
+            new_terminals: list[tuple[str, str, int]] = []
+            tried = False
+            if fallback_open_id and self._skip_backoff(ctx, "send_card_to_chat", "open_id", fallback_open_id):
+                return first_msg_id
+            for rid, rtype in ((chat_id, "chat_id"), (fallback_open_id, "open_id")):
+                if not rid:
+                    continue
+                if self._skip_backoff(ctx, "send_card_to_chat", rtype, rid):
+                    continue
+                tried = True
+                leg_code = 0
+                err = ""
+                for idx, part in enumerate(parts):
+                    elements = to_lark_elements(part, 2000)
+                    elements.append({
+                        "tag": "action",
+                        "actions": [{"tag": "button", "text": {"tag": "plain_text", "content": "❓ 帮助"}, "value": {"cmd": "/help"}}]
+                    })
+                    if actions and idx == 0:
+                        elements.append({"tag": "action", "actions": actions})
+                    _title = title if idx == 0 else f"{title}（续 {idx+1}/{total}）"
+                    card = {
+                        "elements": elements,
+                        "header": {"title": {"tag": "plain_text", "content": _title}, "template": template},
+                    }
                     msg_id, code, err = await self._post_chat_card(
                         ctx, session, headers, rid, card_content=json.dumps(card, ensure_ascii=False),
                         by_open_id=(rtype == "open_id"))

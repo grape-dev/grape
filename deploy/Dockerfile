@@ -140,7 +140,7 @@ ENV GRAPE_AUTO_DETECT_URL=false
 # 四服务 compose 的每个 service 用 environment 覆盖为 server|event|worker|insight。
 ENV GRAPE_PROCESS_ROLE=single
 
-ENV PATH="/opt/grape/.venv/bin:/root/.local/bin:/usr/local/go/bin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+ENV PATH="/app/.venv/bin:/root/.local/bin:/usr/local/go/bin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     GOTOOLCHAIN=auto \
     GOPROXY=${GOPROXY_URL} \
     GOMODCACHE=/root/go/pkg/mod

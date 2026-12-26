@@ -709,6 +709,7 @@ def _dispatch_retry_attempt(entries: list) -> int:
             try:
                 _attempts.append(int(_e.get("attempt") or 0))
             except (TypeError, ValueError):
+                log.debug("suppressed exception")
                 continue
     return max(_attempts) if _attempts else 0
 
@@ -876,7 +877,7 @@ def _handle_dispatch_transient_unreachable(c, task_id: str, reason: str,
             if _ts is not None and _ts > datetime.now(timezone.utc).timestamp():
                 return "skipped"
         except Exception:
-            pass
+            log.debug("suppressed exception")
     _entries = parse_task_errors(_state["errors_text"])
     _prior = _dispatch_retry_attempt(_entries)
     from src.domains.runtime.pipeline.dispatch_closure import plan_dispatch_retry
@@ -1030,6 +1031,7 @@ def _engines_free_slot_map(c, engine_ids) -> dict:
         try:
             v = int(eid)
         except (TypeError, ValueError):
+            log.debug("suppressed exception")
             continue
         if v > 0 and v not in ids:
             ids.append(v)
@@ -1188,7 +1190,7 @@ def _fail_task_pool_unclaimed(c, task_id: str, engine_ids: list, pool_tag: str =
                 if _r and _r[0]:
                     _name = _r[0]
             except Exception:
-                pass
+                log.debug("suppressed exception")
         if _name:
             _names.append(_name)
         try:
@@ -6840,7 +6842,8 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
                  bump_attempts: bool = False,
                  clear_execution: bool = False,
                  errors_extra: "list | None" = None,
-                 event_result: str | None = None):
+                 event_result: str | None = None,
+                 session_conflict: bool = False):
     _queue_wait = str(queue_wait or "").strip()
     with db_lock:
         c = _rt_db.cursor()

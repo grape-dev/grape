@@ -12,6 +12,9 @@
 """
 from __future__ import annotations
 
+import logging
+log = logging.getLogger(__name__)
+
 from typing import Any
 
 _INSTALLED: dict[int, tuple] = {}
@@ -35,7 +38,7 @@ def install(registry: Any) -> None:
             registry=registry,
         )
     except ValueError:
-        pass
+        log.debug("suppressed exception")
     try:
         gauge = Gauge(
             "probe_stale_pending",
@@ -43,7 +46,7 @@ def install(registry: Any) -> None:
             registry=registry,
         )
     except ValueError:
-        pass
+        log.debug("suppressed exception")
     _INSTALLED[key] = (registry, counter, gauge)
 
 

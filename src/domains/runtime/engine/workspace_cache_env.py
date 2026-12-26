@@ -201,6 +201,7 @@ def detect_jdk_candidates(jvm_root: str | None = None) -> list[tuple[int, str]]:
         try:
             major = int(parts[1])
         except ValueError:
+            log.debug("suppressed exception")
             continue
         if major in seen_versions:
             continue

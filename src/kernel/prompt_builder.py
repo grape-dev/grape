@@ -2590,7 +2590,7 @@ def _run_business_probe_attempt(base: str, budget: float) -> tuple[bool, dict]:
             status = int(getattr(result, "status", 0) or 0)
             attribution = getattr(result, "attribution", "")
             error_type = "" if ok else _classify_probe_error(
-                time.monotonic() - started, remaining, status=status)
+                time.monotonic() - started, stage_timeout, status=status)
         except Exception as exc:
             ok = False
             status = 0
@@ -2687,7 +2687,8 @@ def _should_log_probe_failure(base: str) -> bool:
     return _guard_log_deduper.note(f"guard-failed:{base}").emit_full
 
 
-def _probe_log_level(base: str, streak: int, attribution: str) -> str:
+def _probe_log_level(base: str, streak: int, attribution: str,
+                     *, measured: bool = True) -> str:
     threshold = _business_probe_fail_threshold()
     with _business_probe_lock:
         last_attr = _business_probe_last_attribution.get(base)
@@ -3165,6 +3166,18 @@ def _collect_comment_media_for_injection(repo_key: str, owner: str, repo: str, i
         lines.append("\n### 附件采集异常（降级说明，非静默丢失）")
         lines.append(f"- ⚠️ attachment collection failed: {collect_error}")
     return "\n".join(lines) + "\n"
+
+_HEALTH_STAGE_BUDGET_CAP = 1.0
+_STAGE_MIN_BUDGET = 0.05
+_ATTRIBUTION_DENIED = _probe_metrics.ATTRIBUTION_DENIED
+_ATTRIBUTION_FRONTEND_TAKEOVER = _probe_metrics.ATTRIBUTION_FRONTEND_TAKEOVER
+_ATTRIBUTION_PROBE_BUDGET = _probe_metrics.ATTRIBUTION_PROBE_BUDGET
+_ERROR_BUDGET_EXHAUSTED = _probe_metrics.ERROR_BUDGET_EXHAUSTED
+_ATTRIBUTION_RANK = {
+    _ATTRIBUTION_DENIED: 3,
+    _ATTRIBUTION_FRONTEND_TAKEOVER: 2,
+    _ATTRIBUTION_PROBE_BUDGET: 1,
+}
 
 _BUSINESS_PROBE_DEFAULT_TIMEOUT = 3.0
 

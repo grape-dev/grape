@@ -83,7 +83,7 @@ def _repo_bot_cache_get(key: tuple):
     return entry
 
 
-_UNCACHEABLE_SOURCES = frozenset({"error", "legacy_rc_error"})
+_UNCACHEABLE_SOURCES = frozenset({"error", "legacy_rc_error", "rc_schema_missing", "legacy_rc_schema_missing"})
 
 
 def _repo_bot_cache_put(key: tuple, source: str, value: str, cred_id: str = "") -> None:
@@ -419,21 +419,26 @@ class RepoBotToken(TokenStrategy):
 
     def _resolve_bot_token(self, repo_key: str, field: str) -> "tuple[str, str, str]":
         _rc_error = False
-        try:
-            _rc = _tokens.get_repo_credential_meta(repo_key, "bot")
-            if _rc and _rc.get("value"):
-                try:
-                    from src.kernel.persistence.credential_usage_log import log_usage
-                    log_usage(_rc.get("id") or "", 0,
-                              credential_kind="repo_credentials",
-                              executor_context="token_resolve",
-                              operation="repo_bot_hit", repo_key=repo_key)
-                except Exception:
-                    pass
-                return _rc["value"], "rc", str(_rc.get("id") or "")
-        except Exception as _rc_err:
-            _rc_error = True
-            log.warning(f"RepoBotToken: grape_t_repo_credentials read failed: {_rc_err}")
+        _state = _rc_schema_state()
+        _rc_schema_missing = bool(_state is not None and not _state.get("ready", True))
+        if _rc_schema_missing:
+            _warn_rc_schema_missing(_state.get("missing"))
+        if not _rc_schema_missing:
+            try:
+                _rc = _tokens.get_repo_credential_meta(repo_key, "bot")
+                if _rc and _rc.get("value"):
+                    try:
+                        from src.kernel.persistence.credential_usage_log import log_usage
+                        log_usage(_rc.get("id") or "", 0,
+                                  credential_kind="repo_credentials",
+                                  executor_context="token_resolve",
+                                  operation="repo_bot_hit", repo_key=repo_key)
+                    except Exception:
+                        pass
+                    return _rc["value"], "rc", str(_rc.get("id") or "")
+            except Exception as _rc_err:
+                _rc_error = True
+                log.warning(f"RepoBotToken: grape_t_repo_credentials read failed: {_rc_err}")
         if not field:
             if _rc_schema_missing:
                 return "", "rc_schema_missing", ""
@@ -452,6 +457,9 @@ class RepoBotToken(TokenStrategy):
                               repo_key=repo_key)
                 except Exception:
                     pass
+                if _rc_schema_missing:
+                    return (_tokens.repo_secret_decrypt(raw),
+                            "legacy_rc_schema_missing", "")
                 return (_tokens.repo_secret_decrypt(raw),
                         ("legacy_rc_error" if _rc_error else "legacy"), "")
             if _rc_schema_missing:

@@ -20,17 +20,17 @@ from src.kernel.config import log
 
 TABLE = "grape_t_obs_log_signatures"
 # 来源=五源登记：<undecided: 需要 obs_log 长消息实际长度分布与索引列宽上限测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 MAX_SIGNATURE_LEN = 191
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
 # 来源=五源登记：<undecided: 需要错误日志族按窗计数分布与突增误报/漏报率测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 SPIKE_MULTIPLIER = 3.0
 # 来源=五源登记：<undecided: 需要巡检窗口基线与故障复发周期测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 BASELINE_WINDOW = 12
 # 来源=五源登记：<undecided: 需要首窗噪声分布与最少成熟窗口数测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 MIN_BASELINE_WINDOWS = 1
 
 _METRICS: Optional[Dict[str, Any]] = None
@@ -398,7 +398,7 @@ def patrol_once(interval_sec: int = 3600, *, now: Optional[datetime] = None,
                     p["runs"].labels(result="error").inc()
                     p["duration"].observe(time.monotonic() - started)
                 except Exception:
-                    pass
+                    log.debug("suppressed exception")
             raise
         p = _metrics()
         if p:
@@ -411,7 +411,7 @@ def patrol_once(interval_sec: int = 3600, *, now: Optional[datetime] = None,
                 p["families"].labels(kind="spikes").inc(int(stats.get("spike_alerts") or 0))
                 p["last_ok"].set(datetime.now(timezone.utc).timestamp())
             except Exception:
-                pass
+                log.debug("suppressed exception")
         return result
 
 

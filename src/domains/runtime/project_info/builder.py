@@ -649,6 +649,110 @@ def _probe_codegraph_version() -> tuple[str, str]:
     return _sanitize_engine_version(out), ""
 
 
+def _engine_error_from_probe(version: str) -> str:
+    if version:
+        return ""
+    if not _codegraph_available():
+        return ENGINE_ERROR_MISSING
+    return ENGINE_ERROR_PROBE_FAILED
+
+
+_ENGINE_EXCEPTION_MARKERS = ("errno", "no such file or directory", "filenotfounderror", "traceback")
+
+
+def _clean_engine_detail(detail: str, code: str) -> str:
+    text = str(detail or "").strip()
+    low = text.lower()
+    if code == ENGINE_ERROR_MISSING or any(m in low for m in _ENGINE_EXCEPTION_MARKERS):
+        return "codegraph executable not found on PATH (install: scripts/install-codegraph.sh)"
+    if code == ENGINE_ERROR_PROBE_FAILED and not text:
+        return "codegraph --version probe failed"
+    return text
+
+
+def _apply_engine_error(meta: dict, code: str) -> None:
+    meta["engine_error_code"] = code or ""
+    meta["engine_error_hint"] = ENGINE_ERROR_HINTS.get(code or "", "")
+
+
+def _derive_engine_error_code(meta: dict, version: str) -> str:
+    reason = meta.get("degraded_reason")
+    if isinstance(reason, dict):
+        code = str(reason.get("code") or "").strip()
+        detail = str(reason.get("detail") or "")
+    else:
+        code = str(reason or "").strip()
+        detail = ""
+    if code not in ("codegraph_unavailable", "codegraph_index_missing"):
+        derived = _derive_degraded_reason(meta) if meta.get("degraded") else {}
+        code = str(derived.get("code") or code)
+        detail = f"{detail} {derived.get('detail') or ''}".strip()
+        if code not in ("codegraph_unavailable", "codegraph_index_missing"):
+            return ""
+    if version:
+        return ENGINE_ERROR_INDEX_MISSING
+    text = f"{detail} {meta.get('note') or ''}".lower()
+    if any(m in text for m in ("timeout", "exited with code", "traceback", "probe failed")):
+        return ENGINE_ERROR_PROBE_FAILED
+    return ENGINE_ERROR_MISSING
+
+
+def _project_info_files_unindexed(files) -> bool:
+    if not isinstance(files, dict) or not files:
+        return False
+    texts = []
+    for name in (_GRAPH_FILE, _CAP_FILE):
+        if name in files:
+            texts.append(_content_text(files.get(name)))
+    if not texts:
+        return False
+    return _codegraph_unindexed(texts)
+
+
+def normalize_project_info_meta(meta: dict, files: dict | None = None) -> dict:
+    if not isinstance(meta, dict) or not meta:
+        return meta
+    meta = dict(meta)
+    version = _sanitize_engine_version(str(meta.get("engine_version") or ""))
+    meta["engine_version"] = version
+    code = str(meta.get("engine_error_code") or "").strip()
+    legacy_unindexed = (
+        not bool(meta.get("degraded"))
+        and not code
+        and _project_info_files_unindexed(files)
+    )
+    if legacy_unindexed:
+        existing_note = str(meta.get("note") or "").strip()
+        if not existing_note or any(m in existing_note.lower() for m in _ENGINE_EXCEPTION_MARKERS):
+            existing_note = "codegraph index missing (no files listed)"
+        meta["degraded"] = True
+        meta["note"] = existing_note
+        meta["degraded_reason"] = {
+            "code": "codegraph_index_missing",
+            "detail": "codegraph listed no indexed files",
+            "stage": "index",
+        }
+        meta["fallback"] = _degraded_fallback()
+    if not code and bool(meta.get("degraded")):
+        if legacy_unindexed:
+            code = ENGINE_ERROR_INDEX_MISSING if version else ENGINE_ERROR_PROBE_FAILED
+        else:
+            code = _derive_engine_error_code(meta, version)
+    meta["engine_error_code"] = code
+    meta["engine_error_hint"] = ENGINE_ERROR_HINTS.get(code, "") if code else ""
+    reason = meta.get("degraded_reason")
+    if isinstance(reason, dict) and reason.get("detail"):
+        cleaned = _clean_engine_detail(str(reason.get("detail") or ""), code)
+        if cleaned != reason.get("detail"):
+            reason = dict(reason)
+            reason["detail"] = cleaned
+            meta["degraded_reason"] = reason
+    note = str(meta.get("note") or "").strip()
+    if note and any(m in note.lower() for m in _ENGINE_EXCEPTION_MARKERS):
+        meta["note"] = _clean_engine_detail(note, code)
+    return meta
+
+
 _DEGRADED_FALLBACK_COMMANDS = [
     {"source": "git-tree",
      "command": "grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single"},

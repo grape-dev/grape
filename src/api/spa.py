@@ -24,6 +24,8 @@ log = logging.getLogger(__name__)
 
 _FARO_UPSTREAM = os.environ.get("GRAPE_FARO_UPSTREAM", "").strip()
 _FARO_MAX_BODY = int(os.environ.get("GRAPE_FARO_MAX_BODY", str(256 * 1024)))
+_FARO_RETRY_AFTER_DISABLED = "3600"
+_FARO_RETRY_AFTER_DEGRADED = "60"
 
 
 
@@ -226,7 +228,7 @@ document.documentElement.classList.remove('i18n-loading');})();
 })();
 </script>'''
 
-    def _inject_email_configured(html: str) -> str:
+    def _inject_email_configured(html: str, request_host: str = "") -> str:
         from src.domains.mgmt.auth.providers import get_provider, list_providers
         from src.domains.mgmt.user.db import get_meta_value
         configured = _is_email_configured()
@@ -367,16 +369,16 @@ document.documentElement.classList.remove('i18n-loading');})();
         return _spa_response(request.url.hostname or "")
 
     @_spa_get(app, "/register")
-    async def serve_register():
-        return _serve_auth_page("register.html")
+    async def serve_register(request: Request):
+        return _serve_auth_page("register.html", request.url.hostname or "")
 
     @_spa_get(app, "/forgot")
-    async def serve_forgot():
-        return _serve_auth_page("forgot.html")
+    async def serve_forgot(request: Request):
+        return _serve_auth_page("forgot.html", request.url.hostname or "")
 
     @_spa_get(app, "/en")
     @_spa_get(app, "/en/{path:path}")
-    async def serve_spa_en(path: str = ""):
+    async def serve_spa_en(request: Request, path: str = ""):
         from fastapi import HTTPException
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)

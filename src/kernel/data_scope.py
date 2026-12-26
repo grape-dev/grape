@@ -18,6 +18,9 @@
 """
 from __future__ import annotations
 
+import logging
+log = logging.getLogger(__name__)
+
 import os
 
 try:
@@ -39,7 +42,7 @@ def _server_base_url() -> str:
         if base:
             return base
     except Exception:
-        pass
+        log.debug("suppressed exception")
     try:
         from src.kernel.ports import tokens as _tokens
         base = (_tokens.get_meta_value("server_base_url") or "").strip().rstrip("/")
@@ -52,7 +55,7 @@ def _server_base_url() -> str:
         if wu:
             return wu
     except Exception:
-        pass
+        log.debug("suppressed exception")
     return ""
 
 

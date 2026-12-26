@@ -126,6 +126,25 @@ class BranchGuardStateError(RuntimeError):
         self.exception_type = str(exception_type or "")
 
 
+SCHEMA_TABLE_NAMES = ("distributed_locks", "branch_guard_state")
+
+
+def _missing_schema_tables(exc_or_text) -> list[str]:
+    text = str(exc_or_text or "").lower()
+    return [name for name in SCHEMA_TABLE_NAMES if name in text]
+
+
+def _schema_missing_hint(tables=None) -> str:
+    names = "、".join([t for t in (tables or []) if t]) or (
+        "distributed_locks / branch_guard_state")
+    return (
+        f"分支守卫运行库缺表（{names}，reason_code={REASON_CODE_SCHEMA_MISSING}）："
+        "请重装/升级 worker 发行包，或在 worker 安装根目录执行 "
+        "python -m src.domains.runtime.distributed_locks_schema --ensure"
+        "（等价迁移 202612190004 / 202612240004，幂等补建两表）；"
+        "修复前推送一律阻断，没有放行开关。")
+
+
 def _state_error_code(exc: Exception) -> str:
     if _is_lock_store_readonly(exc):
         return REASON_CODE_LOCK_STORE_READONLY
@@ -139,7 +158,8 @@ def _state_error_code(exc: Exception) -> str:
 def _audit_guard_blocked(reason_code: str, message: str,
                          exception_type: str = "", *, stage: str = "",
                          repo_key: str = "", head_branch: str = "",
-                         allow_result: str = ALLOW_RESULT_BLOCKED) -> None:
+                         allow_result: str = ALLOW_RESULT_BLOCKED,
+                         missing_tables: list[str] | None = None) -> None:
     detail = {
         "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
         "source": "pre_push_branch_guard",
@@ -493,7 +513,7 @@ def record_pending_push(repo_key: str, head_branch: str, local_sha: str,
 
 
 def reconcile_pending(repo_key: str, head_branch: str, remote_sha: str,
-                      repo_dir: str = "") -> str:
+                      repo_dir: str = "", token: str = "") -> str:
     state = load_lease_state(repo_key, head_branch)
     expected = state.get("expected_remote_sha", "")
     pending = state.get("pending_expected_sha", "")
@@ -597,6 +617,9 @@ def _readonly_degraded_lease(repo_key: str, head_branch: str, key: str,
 
 def _schema_missing_lease(repo_key: str, head_branch: str, key: str,
                           holder: str | None, exc: Exception) -> dict:
+    tables = _missing_schema_tables(exc)
+    msg = (f"分支守卫锁表缺失（{'、'.join(tables) or 'distributed_locks / branch_guard_state'}），"
+           f"无法获取分支租约，推送已阻断；{_schema_missing_hint(tables)}")
     res = _blocked_guard_result(
         REASON_CODE_SCHEMA_MISSING, "guard_state_unavailable", msg,
         exception_type=exc.__class__.__name__)
@@ -846,7 +869,13 @@ def _drift_log_fields(verdict: dict) -> str:
 
 def _check_state_unavailable(exc: BranchGuardStateError, repo_key: str,
                              head_branch: str) -> dict:
-    return _blocked_guard_result(
+    tables = (_missing_schema_tables(exc)
+              if exc.reason_code == REASON_CODE_SCHEMA_MISSING else [])
+    msg = (f"分支守卫状态/锁库不可用（{repo_key}:{head_branch}），"
+           "无法完成租约/漂移校验，推送已阻断")
+    if tables or exc.reason_code == REASON_CODE_SCHEMA_MISSING:
+        msg += f"；{_schema_missing_hint(tables)}"
+    verdict = _blocked_guard_result(
         exc.reason_code, "guard_state_unavailable",
         msg,
         exception_type=exc.exception_type,
@@ -962,7 +991,8 @@ def check_receive_pack_refs(ref_names: list[str], repo_dir: str) -> dict:
 def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
                        expected_remote_sha: str | None = None, pr_state: str = "",
                        pr_number: int = 0, base_branch: str = "",
-                       local_sha: str = "", repo_dir: str = "") -> dict:
+                       local_sha: str = "", repo_dir: str = "",
+                       token: str = "") -> dict:
     state = pr_state or ""
     if state == "merged":
         msg = (f"PR #{pr_number or '?'} 已合并，继续向 {head_branch} push 的修复不会进入基线；"
@@ -1052,7 +1082,8 @@ def check_target_base_snapshot(repo_key: str, head_branch: str,
                                local_sha: str = "", repo_dir: str = "",
                                snapshot_sha: str = "",
                                snapshot_ref: str = "",
-                               issue_number: str = "") -> dict:
+                               issue_number: str = "",
+                               token: str = "") -> dict:
     branch = str(head_branch or "").strip()
     snap = str(snapshot_sha or os.environ.get(SNAPSHOT_ENV) or "").strip()
     ref = str(snapshot_ref or os.environ.get(SNAPSHOT_REF_ENV) or "").strip()
@@ -1901,7 +1932,8 @@ def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送�
 
 def _fail_closed(reason: str, user_hint: str,
                  *, reason_code: str = "", exc: Exception | None = None,
-                 exception_type: str = "", stage: str = "") -> dict:
+                 exception_type: str = "", stage: str = "",
+                 missing_tables: list[str] | None = None) -> dict:
     alert = {
         "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
         "source": "pre_push_branch_guard",

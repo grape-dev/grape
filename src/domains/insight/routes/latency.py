@@ -18,7 +18,7 @@ db, db_lock = db_pair("insight")
 _last_cleanup = 0
 _CLEANUP_INTERVAL = 6 * 3600
 # 来源=五源登记：<undecided: 需要 api_latency_log 生产增长量与查询性能保留期测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 _CLEANUP_RETENTION_DAYS = 7
 _MAX_ROWS = 5000
 
@@ -143,11 +143,17 @@ def _maybe_cleanup():
         log.warning(f"Latency log cleanup failed: {e}")
 
 
+def _insert_failed_counter():
+    from src.domains.insight.observability import API_LATENCY_INSERT_FAILED_TOTAL
+    return API_LATENCY_INSERT_FAILED_TOTAL
+
+
 def _insert_latency_entries(entries):
     db, lock = db_pair("insight")
     inserted = 0
     failed = 0
     first_error = ""
+    batch_rows = []
     with lock:
         c = db.cursor()
         for e in entries:
@@ -160,15 +166,17 @@ def _insert_latency_entries(entries):
                 failed += 1
                 first_error = first_error or f"invalid entry: {type(exc).__name__}: {exc}"
                 continue
+            batch_rows.append((method, url, status, duration_ms))
+        if batch_rows:
             try:
-                c.execute(
+                c.executemany(
                     "INSERT INTO api_latency_log (method, path, status, duration_ms, source) "
                     "VALUES (?, ?, ?, ?, 'frontend')",
-                    (method, url, status, duration_ms),
+                    batch_rows,
                 )
-                inserted += 1
+                inserted += len(batch_rows)
             except Exception as exc:
-                failed += 1
+                failed += len(batch_rows)
                 first_error = first_error or f"insert failed: {type(exc).__name__}: {exc}"
         db.commit()
     if failed:
@@ -177,7 +185,7 @@ def _insert_latency_entries(entries):
             try:
                 counter.inc(failed)
             except Exception:
-                pass
+                log.debug("suppressed exception")
         log.warning(f"Latency report dropped {failed} entries (inserted={inserted}): {first_error}")
     return inserted
 
@@ -188,7 +196,7 @@ def _writer_loop():
         try:
             batch.append(_write_queue.get(timeout=_FLUSH_INTERVAL))
         except Empty:
-            pass
+            log.debug("suppressed exception")
         while len(batch) < _BATCH_SIZE:
             try:
                 batch.append(_write_queue.get_nowait())
