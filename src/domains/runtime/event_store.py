@@ -3011,7 +3011,7 @@ def _merge_completion_logs(legacy_items: list, sub_items: list) -> list:
 
 def update_event_status(seq: int, status: str, result: str = "", exit_code: int = None,
                         failure_info: dict = None, repo_key: str = "", issue_id: str = ""):
-    _TERMINAL = (*TERMINAL_EVENT_STATUSES, "superseded", "skipped")
+    _TERMINAL = (*TERMINAL_EVENT_STATUSES, "superseded")
     _FALLBACK_REASON = "[E-FAIL-NODIAG] 事件置 failed 但未携带诊断信息（update_event_status 裸调用，见 #476）"
     from datetime import datetime, timezone as _tz
     _notify_repo = _notify_issue = _notify_agent = ""

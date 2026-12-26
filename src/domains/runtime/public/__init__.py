@@ -8670,6 +8670,10 @@ def event_issue_id_by_seq(repo_key: str, seq):
 
 
 _DEFAULT_CAPACITY_STALE_SECONDS = 60
+CAPACITY_CANDIDATE_FIELDS = (
+    "runtime_id", "name", "load_avg", "spec", "mem_available_mb",
+    "mem_reported_at", "last_seen_at", "org_id",
+)
 _CAPACITY_CREDENTIAL_COLUMNS = frozenset({
     "load_avg",
     "spec",
@@ -8680,6 +8684,18 @@ _CAPACITY_CREDENTIAL_COLUMNS = frozenset({
 _DEFAULT_CAPACITY_ORDER = (
     "CASE ar.name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END, ar.id ASC"
 )
+
+
+def _new_capacity_candidate(*values):
+    from collections import namedtuple
+
+    candidate = namedtuple("CapacityCandidate", CAPACITY_CANDIDATE_FIELDS)
+    return candidate(*values)
+
+
+def _freshest_ts(*raw_values) -> float | None:
+    stamps = [ts for ts in (_parse_iso_ts(raw) for raw in raw_values) if ts is not None]
+    return max(stamps) if stamps else None
 
 
 def _capacity_stale_seconds() -> int:
@@ -8728,10 +8744,13 @@ def _parse_iso_ts(raw) -> float | None:
 
 
 def runtime_capacity_ok(row) -> tuple[bool, str]:
-    if not row or len(row) < 6:
+    if row is None:
         return (True, "fail_open_missing")
-    _id, _name, load_avg, spec, mem_available_mb, mem_reported_at = row[:6]
-    last_seen_at = row[6] if len(row) > 6 else None
+    load_avg = getattr(row, "load_avg", None)
+    spec = getattr(row, "spec", None)
+    mem_available_mb = getattr(row, "mem_available_mb", None)
+    mem_reported_at = getattr(row, "mem_reported_at", None)
+    last_seen_at = getattr(row, "last_seen_at", None)
     mem_ts = _parse_iso_ts(mem_reported_at)
     seen_ts = _parse_iso_ts(last_seen_at)
     metric_ts = mem_ts if mem_available_mb is not None else seen_ts
@@ -8763,18 +8782,28 @@ def capacity_candidate_rows(c, where_sql: str, params: tuple, order_sql: str | N
     if not err and _CAPACITY_CREDENTIAL_COLUMNS <= cols:
         c.execute(
             "SELECT ar.id, ar.name, rc.load_avg, rc.spec, rc.mem_available_mb,"
-            " rc.mem_reported_at, rc.last_seen_at, ar.org_id FROM agent_runtimes ar"
+            " rc.mem_reported_at, rc.last_seen_at, ar.org_id, ar.last_seen_at"
+            " FROM agent_runtimes ar"
             " LEFT JOIN runtime_credentials rc ON rc.id=ar.credential_id"
             f" WHERE {where_sql} ORDER BY {order}", params)
-        return list(c.fetchall() or [])
+        rows = []
+        for row in (c.fetchall() or []):
+            seen_ts = None
+            raw_seen = (row[8], row[6])
+            if _freshest_ts(*raw_seen) is not None:
+                seen_ts = max(
+                    (raw for raw in raw_seen if _parse_iso_ts(raw) is not None),
+                    key=_parse_iso_ts,
+                )
+            rows.append(_new_capacity_candidate(
+                row[0], row[1], row[2], row[3], row[4], row[5], seen_ts, row[7]))
+        return rows
     if err:
         log.debug(f"capacity_candidate_rows probe degraded: {err}")
-    plain_where = where_sql.replace("ar.", "")
-    plain_order = order.replace("ar.", "")
     c.execute(
-        f"SELECT id, name, org_id FROM agent_runtimes WHERE {plain_where}"
-        f" ORDER BY {plain_order}", params)
-    return [(row[0], row[1], None, None, None, None, None, row[2])
+        f"SELECT ar.id, ar.name, ar.org_id, ar.last_seen_at FROM agent_runtimes ar"
+        f" WHERE {where_sql} ORDER BY {order}", params)
+    return [_new_capacity_candidate(row[0], row[1], None, None, None, None, row[3], row[2])
             for row in (c.fetchall() or [])]
 
 
@@ -8784,15 +8813,13 @@ def first_online_runtime(include_capacity_busy: bool = False):
     excl = " AND ar.credential_id<>0" if disable_recognize_local_engine() else ""
     with _any_cursor() as c:
         rows = capacity_candidate_rows(c, f"ar.status='online' AND ar.healthy=1{excl}", ())
-    for row in rows:
-        if len(row) < 6:
-            return (row[0], row[1])
+    for row in rows or []:
         if include_capacity_busy:
-            return (row[0], row[1])
+            return (row.runtime_id, row.name)
         ok, reason = runtime_capacity_ok(row)
         if ok:
-            return (row[0], row[1])
-        log.info(f"first_online_runtime: engine {row[0]}({row[1]}) skipped"
+            return (row.runtime_id, row.name)
+        log.info(f"first_online_runtime: engine {row.runtime_id}({row.name}) skipped"
                  f" (capacity reason={reason})")
     return None
 

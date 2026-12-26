@@ -1601,7 +1601,7 @@ def _select_online_engine_for_org(rows, repo_org_id, is_personal_org, org_of=Non
 
 
 def _capacity_row_org_id(row):
-    return row[7] if len(row) > 7 else None
+    return getattr(row, "org_id", None)
 
 
 def _capacity_runtime_rows(c, where_sql: str, params: tuple, order_sql: str | None = None):
@@ -1615,16 +1615,28 @@ def _filter_capacity_rows(rows):
 
     ok_rows = []
     for cand in rows or []:
-        if len(cand) < 6:
-            ok_rows.append(cand)
-            continue
         ok, reason = runtime_capacity_ok(cand)
         if ok:
             ok_rows.append(cand)
         else:
-            log.info(f"Pipeline: engine {cand[0]}({cand[1]}) skipped"
+            log.info(f"Pipeline: engine {getattr(cand, 'runtime_id', None)}"
+                     f"({getattr(cand, 'name', None)}) skipped"
                      f" by capacity guard (reason={reason})")
     return ok_rows
+
+
+def _engine_capacity_ok(engine_id: int) -> bool:
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            rows = _capacity_runtime_rows(
+                c, "ar.status='online' AND ar.healthy=1 AND ar.id=?", (int(engine_id),))
+        if not rows:
+            return True
+        return bool(_filter_capacity_rows(rows))
+    except Exception as _e:
+        log.warning(f"Pipeline: capacity check failed engine={engine_id}: {_e}")
+        return True
 
 
 def _capacity_dispatch_params(state):
@@ -4374,10 +4386,11 @@ def _local_engine_hidden_5294() -> bool:
     return disable_recognize_local_engine()
 
 
-def _auto_pick_excl_local_sql_5294(hidden: bool | None = None) -> str:
+def _auto_pick_excl_local_sql_5294(hidden: bool | None = None,
+                                   column_prefix: str = "") -> str:
     if hidden is None:
         hidden = _local_engine_hidden_5294()
-    return " AND credential_id<>0" if hidden else ""
+    return f" AND {column_prefix}credential_id<>0" if hidden else ""
 
 
 def _engine_unavailable_reason_5294(hidden: bool | None = None) -> str:
@@ -6829,7 +6842,8 @@ def _stage_dispatch_4(state):
                 with _dbl:
                     state._c = _rt_db.cursor()
                     state._ph253 = ",".join("?" * len(state._pool_ids_253))
-                    _excl253 = state._excl_local_5294.replace("credential_id", "ar.credential_id")
+                    _excl253 = _auto_pick_excl_local_sql_5294(
+                        state._local_off_5294, column_prefix="ar.")
                     _rows_253 = _capacity_runtime_rows(
                         state._c,
                         f"ar.status='online' AND ar.healthy=1 AND ar.id IN ({state._ph253}){_excl253}",
@@ -6838,9 +6852,9 @@ def _stage_dispatch_4(state):
                     _cap_busy_253 = bool(_rows_253) and not _ok_253
                     state._row = _ok_253[0] if _ok_253 else None
                 if state._row:
-                    state._picked_253 = state._row[0]
-                    state.engine_id = state._row[0]
-                    state._be = state._row[1] or state._be
+                    state._picked_253 = state._row.runtime_id
+                    state.engine_id = state._row.runtime_id
+                    state._be = state._row.name or state._be
                     log.info(f"Pipeline: direct auto-select within scene binding {list(set(state._bind_names_253))} "
                              f"-> id={state.engine_id} name={state._be}, seq={state.seq} (grape#253)")
             except Exception as _e:
@@ -6875,7 +6889,8 @@ def _stage_dispatch_4(state):
                     state._mr = (state._mr_org,) if state._mr_org else None
                     state._mr_org_id = (state._mr[0] if state._mr and state._mr[0] else 0)
                     state._is_personal = is_org_personal(state._mr_org_id) if state._mr_org_id else True
-                    _excl_org = state._excl_local_5294.replace("credential_id", "ar.credential_id")
+                    _excl_org = _auto_pick_excl_local_sql_5294(
+                        state._local_off_5294, column_prefix="ar.")
                     _rows_org = _capacity_runtime_rows(
                         state._c,
                         f"ar.status='online' AND ar.healthy=1{_excl_org}", ())
@@ -6891,8 +6906,8 @@ def _stage_dispatch_4(state):
                 if _cap_busy_org:
                     return _defer_capacity_busy(state)
                 if state._row:
-                    state.engine_id = state._row[0]
-                    state._be = state._row[1] or state._be
+                    state.engine_id = state._row.runtime_id
+                    state._be = state._row.name or state._be
                     log.info(f"Pipeline: auto-selected local engine id={state.engine_id} name={state._be}, seq={state.seq}")
                 else:
                     log.info(f"Pipeline: engine_id=0 no online engine, seq={state.seq}, skip")
@@ -6912,6 +6927,8 @@ def _stage_dispatch_4(state):
                                     pool_engine_ids=state._pool_engine_ids or "")
                 _fail_event(state.seq, state._no_engine_msg_5294)
                 return _PIPELINE_STOP, state
+    if state.engine_id and not _engine_capacity_ok(int(state.engine_id)):
+        return _defer_capacity_busy(state)
     try:
         if state._be and state.seq > 0 and (state.skill_name or state._is_scene_recommend):
             _rec_6913 = _reconcile_scene_plugin_declarations(
@@ -7942,7 +7959,8 @@ def _capacity_busy_expired(qinfo) -> bool:
         return False
     try:
         dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except Exception:
+    except Exception as _e:
+        log.debug(f"capacity retry: invalid expires_at {raw!r}: {_e}")
         return False
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
@@ -7955,7 +7973,8 @@ def _capacity_busy_retry_due(qinfo) -> bool:
         return True
     try:
         dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except Exception:
+    except Exception as _e:
+        log.debug(f"capacity retry: invalid next_attempt_at {raw!r}: {_e}")
         return True
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
@@ -7980,8 +7999,8 @@ def _pick_capacity_busy_engine(params):
                 pool_ids.append(int(x))
             except Exception as _xe:
                 log.debug(f"capacity retry: invalid pool runtime id {x!r}: {_xe}")
-    excl = _auto_pick_excl_local_sql_5294(_local_engine_hidden_5294()).replace(
-        "credential_id", "ar.credential_id")
+    excl = _auto_pick_excl_local_sql_5294(
+        _local_engine_hidden_5294(), column_prefix="ar.")
     runtime_id = 0
     _runtime_raw = (params or {}).get("runtime_id")
     try:
@@ -8046,8 +8065,8 @@ def _dispatch_capacity_busy_queued(qseq, repo_key, agent_type, issue_id, payload
             log.info(f"Pipeline: capacity busy still waiting seq={qseq} "
                      f"next_delay={delay}s attempts={updated.get('attempts')}")
         return False
-    engine_id = int(row[0] or 0)
-    backend = row[1] or params.get("backend") or ""
+    engine_id = int(row.runtime_id or 0)
+    backend = row.name or params.get("backend") or ""
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
         with db_lock:
@@ -8092,7 +8111,7 @@ def _dispatch_capacity_busy_queued(qseq, repo_key, agent_type, issue_id, payload
         return False
     try:
         from src.kernel.lock_instrument import event_lock as _capacity_event_lock
-        with _capacity_event_lock(int(qseq)), db_lock:
+        with db_lock, _capacity_event_lock(int(qseq)):
             c = _rt_db.cursor()
             c.execute("SELECT payload FROM events WHERE seq=? AND status='running'",
                       (int(qseq),))
