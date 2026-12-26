@@ -1,4 +1,6 @@
 
+from src.kernel.agent_roles import resolve_agent_meta
+
 try:
     from src.kernel.session_manager import db, db_lock
 except Exception:
@@ -74,7 +76,7 @@ def _load_agent_description() -> dict:
 
 
 def get_agent_plugins(agent_type: str) -> list[str]:
-    meta = _load_agent_description().get(agent_type) or {}
+    meta = resolve_agent_meta(_load_agent_description(), agent_type)
     if not isinstance(meta, dict):
         return []
     return _norm_names(meta.get("plugins"))
