@@ -142,8 +142,8 @@ def obs_alerts(
     try:
         _limit = max(1, min(int(limit or 50), 200))
         return {
-            "summary": alerts_mod.firing_summary(user, repo=repo, scope=_scope),
-            "events": alerts_mod.list_events(user, status=status, limit=_limit, repo=repo, scope=_scope),
+            "summary": alerts_mod.firing_summary(user, repo=repo),
+            "events": alerts_mod.list_events(user, status=status, limit=_limit, repo=repo),
             "rules": alerts_mod.list_rules(level="user"),
         }
     except RepoNotVisible:

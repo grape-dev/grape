@@ -28,6 +28,8 @@ user_var: contextvars.ContextVar = contextvars.ContextVar("user_id", default="")
 path_var: contextvars.ContextVar = contextvars.ContextVar("path", default="")
 issue_var: contextvars.ContextVar = contextvars.ContextVar("issue_id", default="")
 seq_var: contextvars.ContextVar = contextvars.ContextVar("seq", default="")
+task_id_var: contextvars.ContextVar = contextvars.ContextVar("task_id", default="")
+runtime_id_var: contextvars.ContextVar = contextvars.ContextVar("runtime_id", default=0)
 trace_id_var: contextvars.ContextVar = contextvars.ContextVar("trace_id", default="")
 span_id_var: contextvars.ContextVar = contextvars.ContextVar("span_id", default="")
 
@@ -66,7 +68,7 @@ class _JsonFormatter(logging.Formatter):
     _EXTRA_FIELDS = (
         "method", "path", "status", "duration_ms",
         "user_id", "repo_key", "issue_id", "seq",
-        "trace_id", "span_id",
+        "trace_id", "span_id", "task_id", "runtime_id",
         "alias", "role", "hit_count",
     )
 
@@ -815,7 +817,7 @@ ADMIN_BETA_APPLY_API_KEY = os.environ.get("ADMIN_BETA_APPLY_API_KEY", "")
 
 
 @contextlib.contextmanager
-def log_context(repo_key=None, issue_id=None, seq=None, user_id=None):
+def log_context(repo_key=None, issue_id=None, seq=None, user_id=None, task_id=None, runtime_id=None):
     tokens = []
     if repo_key is not None:
         tokens.append((repo_var, repo_var.set(str(repo_key))))

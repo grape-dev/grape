@@ -1676,6 +1676,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     "worker_name": _wname,
                 }
                 _wf_fp.write(_json.dumps(_entry, ensure_ascii=False) + "\n")
+        _fb_rid = _log_line_rid_fallback(body.runtime_ids)
         try:
             import re as _re
             from src.domains.insight import public as _obs_public

@@ -98,6 +98,7 @@ from src.kernel.db_lock_metrics import install as _install_db_lock_metrics
 from src.kernel.obs_metrics import install as _install_obs_metrics
 from src.kernel.claim_metrics import install as _install_claim_metrics
 from src.kernel.chat_queue_metrics import install as _install_chat_queue_metrics
+from src.kernel.chat_conv_index_metrics import install as _install_chat_conv_index_metrics
 from src.kernel.beta_apply_metrics import install as _install_beta_apply_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
 from src.kernel.im_seen_metrics import install as _install_im_seen_metrics

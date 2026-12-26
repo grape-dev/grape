@@ -3489,21 +3489,25 @@ _SERVER_FAULT_ERROR_CODES = {
 
 
 def _verification_failure(verdict: dict) -> HTTPException:
-    verdict = verdict or {}
-    error_code = verdict.get("error_code") or "CODE_SEND_FAILED"
-    if error_code in _RATE_LIMIT_ERROR_CODES:
-        status = 429
-    else:
-        status = _SERVER_FAULT_ERROR_CODES.get(error_code, 502)
-    default_message = "请求过于频繁，请稍后再试" if status == 429 else "验证码服务暂不可用，请稍后重试"
-    detail = {"code": status, "error_code": error_code,
-              "message": verdict.get("message") or default_message}
-    if status == 429:
-        retry_after = verdict.get("retry_after")
-        if retry_after:
-            detail["retry_after"] = int(retry_after)
-    return HTTPException(status_code=status, detail=detail)
+    """验证码发码失败 → HTTPException（限流 429 / 服务端故障 503）。
 
+    状态码、detail 与响应头一律取自 ``auth.verification.send_failure_response``：
+    同一 error_code 在内测申请与 auth 各发码入口必须同状态码。502 属网关语义的
+    「上游无效响应」，浏览器与客户端都按不可重试处理，不能用来表达发信失败。
+    """
+    from src.domains.mgmt.auth import verification as auth_verification
+
+    status, detail, headers = auth_verification.send_failure_response(verdict)
+    return HTTPException(status_code=status, detail=detail, headers=headers or None)
+
+
+# 口径：进程内固定窗口计数（四进程拓扑下实际上限 = 进程数 × 限额），按 IP 与
+# 「平台 + 账号名」两个维度各自设限；验证码落库计数仍由 `verification` 承担。
+# 数值口径（架构守护 B2 policy bound）：窗口与容量为策略上界/既有值，非实测最终值。
+#   _SUBMIT_WINDOW_SECONDS=600 沿用 `verification.WINDOW_SECONDS` 的项目既有值。
+#   _SUBMIT_HITS_MAX_KEYS=4096 为进程内字典的防御性上界（内存封顶，非业务语义）。
+#   _SUBMIT_MAX_PER_IP=20 <undecided: 需线上申请提交量分布与恶意刷量基线的观测数据>
+#   _SUBMIT_MAX_PER_ACCOUNT=5 <undecided: 需正常申请人重复提交频次与刷量基线的观测数据>
 
 _SUBMIT_WINDOW_SECONDS = 600
 _SUBMIT_MAX_PER_IP = 20
@@ -3546,6 +3550,7 @@ def _submit_guard(ip: str, account_key: str, ip_prefix: str = "ip") -> "dict | N
 @router.post("/beta-apply/send-code")
 @audited
 def beta_apply_send_code(body: BetaApplySendCodeBody, request: Request = None):
+    """内测申请邮箱验证码（Issue #4481）。"""
     from src.domains.mgmt.auth.client_ip import get_client_ip
     from src.domains.mgmt.auth.email_service import is_email_configured
     from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy

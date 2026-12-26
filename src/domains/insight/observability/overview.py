@@ -67,15 +67,23 @@ def is_personal_scope(org_id: str) -> bool:
 
 
 def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
+    """调用者可见的仓库 key 列表（gitcode:/github: 前缀）。只读缓存，不触发 VCS 同步。
+
+    与 `/repos/member` 同源：user_repos 缓存 + 组织隔离（非个人组织只显示本组织已托管的）。
+    缓存为空 → 返回空列表（不降级为"全部可见"，否则等于没有边界）。
+    """
     uid = str(user.get("id") or "")
     if not uid:
         return []
     try:
         from src.domains.mgmt.public import get_user_repos
-        from src.domains.mgmt.public import _filter_repos
+        from src.domains.mgmt.public import _filter_repos     # 口径同源，勿另写一套
+        from src.domains.mgmt.public import org_managed_repos
+        from src.domains.mgmt.public import list_owned_managed_repos
     except Exception:
         return []
     org_id = str(user.get("org_id") or "")
+    # 个人/团队口径集中一处（仓库维度与设备维度共用，防止两条可见性分叉）
     _is_personal = is_personal_scope(org_id)
     _filt_org = 0 if _is_personal else org_id
     keys: set[str] = set()
@@ -90,16 +98,29 @@ def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
         if _is_personal:
             keys |= {str((r or {}).get("repo_key") or "") for r in cached}
         else:
-            rows = _filter_repos(uid, cached, org_id=_filt_org)
-    except Exception:
-        rows = []
-    keys = {(r or {}).get("repo_key") or "" for r in rows}
+            try:
+                rows = _filter_repos(uid, cached, org_id=_filt_org)
+                keys |= {str((r or {}).get("repo_key") or "") for r in rows}
+                _managed_fallback = False
+            except Exception as e:
+                _raise_lock_timeout(e)
+                log.warning(f"obs visible_repo_keys org filter failed user={uid}: {e}")
+    # user_repos 是同步缓存：本人名下已托管但没进缓存的仓库，用托管关系兜底，
+    # 否则这些仓库上的告警/可观测数据对本人永远不可见（repo 视图直接 404）。
+    if _managed_fallback:
+        try:
+            _scope_org = "" if _is_personal else org_id
+            keys |= {str((r or {}).get("repo_key") or "") for r in org_managed_repos(uid, _scope_org)}
+        except Exception as e:
+            _raise_lock_timeout(e)
+            log.warning(f"obs visible_repo_keys org managed fallback failed user={uid}: {e}")
     if _is_personal:
         try:
             _names = [user.get("username") or "", user.get("gitcode_id") or ""]
             keys |= set(list_owned_managed_repos([n for n in _names if n]))
         except Exception as e:
-            _ = e
+            _raise_lock_timeout(e)
+            log.warning(f"obs visible_repo_keys owned fallback failed user={uid}: {e}")
     return sorted({k for k in keys if k})
 
 def _scope_keys(user: Dict[str, Any], repo: str) -> List[str]:

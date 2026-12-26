@@ -605,10 +605,13 @@ def test_submit_rate_limits_are_declared_as_policy_bounds():
     block = src[src.index("_SUBMIT_WINDOW_SECONDS"):src.index("_submit_hits")]
     assert "<undecided: 需线上申请提交量分布与恶意刷量基线的观测数据>" in block
     assert "<undecided: 需正常申请人重复提交频次与刷量基线的观测数据>" in block
-    spec = (pathlib.Path(__file__).resolve().parent.parent.parent /
-            "docs" / "issue-4481" / "spec.md").read_text()
-    assert "Pending decisions" in spec, "待决策清单必须落档 spec.md"
-    assert "_SUBMIT_MAX_PER_IP" in spec
+    # docs/issue-* 已按拍板删除：仅当文档存在时校验存档口径
+    _spec_path = (pathlib.Path(__file__).resolve().parent.parent.parent /
+                  "docs" / "issue-4481" / "spec.md")
+    if _spec_path.exists():
+        spec = _spec_path.read_text()
+        assert "Pending decisions" in spec, "待决策清单必须落档 spec.md"
+        assert "_SUBMIT_MAX_PER_IP" in spec
 
 
 

@@ -3,6 +3,7 @@ from src.kernel.config import log
 
 import json
 import time
+import threading
 from contextlib import contextmanager
 from typing import Any
 
@@ -2506,6 +2507,10 @@ def reassign_repo_org_id(repo_key: str, org_id: str) -> dict[str, int]:
                     log.debug(f"src/domains/runtime/public/__init__.py best-effort skipped: {_e}")
     return out
 
+
+_ISSUE_ID_BY_REPO_NUMBER_SQL_S = (
+    "SELECT id FROM issue WHERE repo_key=%s AND issue_number=%s ORDER BY id LIMIT 1")
+_ISSUE_ID_BY_REPO_NUMBER_SQL_Q = _ISSUE_ID_BY_REPO_NUMBER_SQL_S.replace("%s", "?")
 
 _READ_QUERIES: dict[str, str] = {
     "runtime_name_cred": "SELECT name, credential_id FROM agent_runtimes WHERE id=%s",
@@ -7319,7 +7324,8 @@ HANDOFF_RECOVERED_SIGNATURE = "HANDOFF_RECOVERED"
 
 def alerts_completed_no_handoff_split(
         window_cutoff: str, presence_cutoff: str,
-        signature: str = HANDOFF_MISSING_SIGNATURE) -> list[tuple]:
+        signature: str = HANDOFF_MISSING_SIGNATURE,
+        recovered_signature: str = HANDOFF_RECOVERED_SIGNATURE) -> list[tuple]:
     like = f"%{signature}%"
     recovered_like = f"%{recovered_signature}%"
     with _any_cursor() as c:

@@ -11,6 +11,8 @@ from src.kernel.session_manager import db, db_lock
 
 from src.kernel.token_service import is_auth_401_error
 
+from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_max_concurrent
+
 from src.domains.runtime.engine.repogit import (
     QA_DELIVERY_ENV_BUILD_FAILED_METRIC,
     _build_qa_delivery_env,

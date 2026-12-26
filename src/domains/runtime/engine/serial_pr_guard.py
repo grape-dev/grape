@@ -14,6 +14,8 @@ REASON_PR_PENDING_REVIEW = "pr_pending_review"
 REASON_ISSUE_NO_PR = "issue_no_pr"
 
 
+DEFAULT_RELEASE_TTL_DAYS = 30.0
+
 def _env_float(name: str, default: float) -> float:
     raw = (os.environ.get(name) or "").strip()
     if not raw:

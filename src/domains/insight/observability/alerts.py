@@ -30,6 +30,41 @@ SERIAL_PR_AGE_CRITICAL_HOURS = 168.0
 SERIAL_PR_AGE_TIERS = (SERIAL_PR_AGE_WARNING_HOURS,
                        SERIAL_PR_AGE_SEVERE_HOURS, SERIAL_PR_AGE_CRITICAL_HOURS)
 
+_SHORT_CACHE_LOCK = threading.RLock()
+_SHORT_CACHE_TTL = 10.0
+_SHORT_CACHE_MAX = 512
+_SHORT_CACHE: Dict[str, Dict[Any, Tuple[float, Any]]] = {"rules": {}, "firing": {}}
+
+
+def _short_cache_get(bucket: str, key: Any) -> Tuple[Any, bool]:
+    with _SHORT_CACHE_LOCK:
+        hit = _SHORT_CACHE[bucket].get(key)
+        if hit is None:
+            return None, False
+        if (time.monotonic() - hit[0]) > _SHORT_CACHE_TTL:
+            _SHORT_CACHE[bucket].pop(key, None)
+            return None, False
+        return hit[1], True
+
+
+def _short_cache_put(bucket: str, key: Any, val: Any) -> Any:
+    now = time.monotonic()
+    with _SHORT_CACHE_LOCK:
+        table = _SHORT_CACHE[bucket]
+        table[key] = (now, val)
+        stale = [k for k, (ts, _) in list(table.items()) if (now - ts) > _SHORT_CACHE_TTL]
+        for k in stale:
+            table.pop(k, None)
+        while len(table) > _SHORT_CACHE_MAX:
+            table.pop(next(iter(table)))
+    return val
+
+
+def _short_cache_clear(bucket: str) -> None:
+    with _SHORT_CACHE_LOCK:
+        _SHORT_CACHE[bucket].clear()
+
+
 SEED_RULES: List[Dict[str, Any]] = [
     {
         "name": "task_stuck", "kind": "metric", "level": "user", "metric": "task_stuck",
@@ -2072,13 +2107,9 @@ def firing_summary(user: Dict[str, Any], repo: str = "") -> Dict[str, Any]:
     db, db_lock = db_pair("insight")
     empty_summary = {"firing": 0, "critical": 0, "latest": None, "escalated": 0,
                      "deferred": 0, "by_severity": {s: 0 for s in _policy.SEVERITIES}}
-    branches, empty = scope if scope is not None else _scope_branches(user, repo)
+    where, params, empty = _event_scope(user, repo)
     if empty:
         return empty_summary
-    cache_key = tuple((clause, tuple(params)) for clause, params in branches)
-    cached, cache_hit = _short_cache_get("firing", cache_key)
-    if cache_hit:
-        return _clone_firing_summary(cached) or empty_summary
     by_sev = {s: 0 for s in _policy.SEVERITIES}
     total = critical = esc = deferred = 0
     latest = None
@@ -2113,10 +2144,8 @@ def firing_summary(user: Dict[str, Any], repo: str = "") -> Dict[str, Any]:
     except Exception as e:
         log.warning(f"obs firing_summary failed: {e}")
         return empty_summary
-    result = {"firing": total, "critical": critical, "latest": latest,
-              "escalated": esc, "deferred": deferred, "by_severity": by_sev}
-    _short_cache_put("firing", cache_key, result)
-    return _clone_firing_summary(result) or empty_summary
+    return {"firing": total, "critical": critical, "latest": latest,
+            "escalated": esc, "deferred": deferred, "by_severity": by_sev}
 
 
 def visible_runtime_dim_keys(user: Dict[str, Any], repo_keys: List[str]) -> List[str]:
@@ -2164,7 +2193,7 @@ def list_events(user: Dict[str, Any], status: str = "", limit: int = 50,
                 repo: str = "", q: str = "") -> List[Dict[str, Any]]:
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
-    branches, empty = scope if scope is not None else _scope_branches(user, repo)
+    where, params, empty = _event_scope(user, repo)
     if empty:
         return []
     sql = ("SELECT id, rule_name, level, severity, status, source, metric, value, threshold,"
@@ -2182,26 +2211,11 @@ def list_events(user: Dict[str, Any], status: str = "", limit: int = 50,
     params.append(int(limit))
     out: List[Dict[str, Any]] = []
     try:
-        c = db.cursor()
-        for clause, params in branches:
-            sql = base + f" WHERE {clause}"
-            p: List[Any] = list(params)
-            if status:
-                sql += " AND status=?"
-                p.append(status)
-            if q:
-                sql += " AND (rule_name LIKE ? OR dim_key LIKE ?)"
-                p.extend([f"%{q}%"] * 2)
-            sql += " ORDER BY last_seen_at DESC, id DESC LIMIT ?"
-            p.append(int(limit))
-            with db_lock:
-                c.execute(sql, tuple(p))
-                cols = [d[0] for d in c.description]
-            rows = c.fetchall()
-            for r in rows:
-                d = dict(zip(cols, r))
-                if d.get("id") not in merged:
-                    merged[d.get("id")] = d
+        with db_lock:
+            c = db.cursor()
+            c.execute(sql, tuple(params))
+            cols = [d[0] for d in c.description]
+            out = [dict(zip(cols, r)) for r in c.fetchall()]
     except Exception as e:
         log.warning(f"obs list_events failed: {e}")
     for ev in out:
