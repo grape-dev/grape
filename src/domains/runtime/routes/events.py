@@ -2,9 +2,12 @@ from src.kernel.audit.decorators import audited
 import asyncio
 import json
 import os
+import re
+import threading
 from typing import Annotated
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from pydantic import BaseModel
+from src.kernel.log_dedupe import WindowDeduper
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.kernel.config import log
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
@@ -1575,6 +1578,95 @@ def _redispatch_audit_fields(detail) -> dict:
     return fields
 
 
+REDISPATCH_409_METRIC = "grape_redispatch_409_total"
+REDISPATCH_409_FALLBACK_ERROR_CODE = "UNCLASSIFIED"
+REDISPATCH_409_STORM_WINDOW_SECONDS = 60.0
+REDISPATCH_409_STORM_THRESHOLD = 3
+REDISPATCH_409_DEDUPER_MAX_KEYS = 1024
+_REDISPATCH_409_CODE_RE = re.compile(r"^[A-Z0-9_]{1,64}$")
+
+
+def _ensure_redispatch_409_counter():
+    try:
+        from src.domains.insight import public as _obs_public
+        registry = _obs_public.prometheus_registry()
+    except Exception as e:
+        log.warning(f"redispatch 409 counter unavailable: "
+                    f"{type(e).__name__}: {e}")
+        return None
+    existing = getattr(registry, "_names_to_collectors", {}).get(
+        REDISPATCH_409_METRIC)
+    if existing is not None:
+        return existing
+    try:
+        from prometheus_client import Counter as _Redispatch409Counter
+        return _Redispatch409Counter(
+            REDISPATCH_409_METRIC,
+            "Redispatch 409 failures by normalized error_code "
+            "(seq is never a label; per-seq storms are folded into a WARNING window).",
+            ["error_code"], registry=registry)
+    except Exception as _metric_e:
+        log.warning(f"redispatch 409 counter unavailable: "
+                    f"{type(_metric_e).__name__}: {_metric_e}")
+        return None
+
+
+redispatch_409_total = _ensure_redispatch_409_counter()
+_redispatch_409_deduper = WindowDeduper(
+    window_seconds=REDISPATCH_409_STORM_WINDOW_SECONDS,
+    max_keys=REDISPATCH_409_DEDUPER_MAX_KEYS)
+_redispatch_409_lock = threading.Lock()
+_redispatch_409_warned_windows: dict[str, float] = {}
+
+
+def _redispatch_409_error_code(detail) -> str:
+    if isinstance(detail, dict):
+        raw = detail.get("error_code")
+        if isinstance(raw, str):
+            code = raw.strip().upper()
+            if _REDISPATCH_409_CODE_RE.match(code):
+                return code
+    return REDISPATCH_409_FALLBACK_ERROR_CODE
+
+
+def _redispatch_409_inc(error_code: str) -> None:
+    global redispatch_409_total
+    try:
+        counter = redispatch_409_total
+        if counter is None:
+            counter = redispatch_409_total = _ensure_redispatch_409_counter()
+        if counter is None:
+            return
+        counter.labels(error_code=error_code).inc()
+    except Exception:
+        pass
+
+
+def _redispatch_409_note_storm(seq: int, error_code: str) -> None:
+    key = str(seq)
+    with _redispatch_409_lock:
+        decision = _redispatch_409_deduper.note(key)
+        count = 1 if decision.emit_full else decision.folded + 1
+        if count < REDISPATCH_409_STORM_THRESHOLD:
+            return
+        if _redispatch_409_warned_windows.get(key) == decision.window_start:
+            return
+        _redispatch_409_warned_windows[key] = decision.window_start
+        if len(_redispatch_409_warned_windows) > REDISPATCH_409_DEDUPER_MAX_KEYS:
+            active = set(_redispatch_409_deduper.active_keys())
+            for stale in [k for k in _redispatch_409_warned_windows if k not in active]:
+                _redispatch_409_warned_windows.pop(stale, None)
+    log.warning(f"[redispatch] 409-storm seq={seq} error_code={error_code} "
+                f"count={count} window={int(REDISPATCH_409_STORM_WINDOW_SECONDS)}s "
+                f"threshold={REDISPATCH_409_STORM_THRESHOLD}")
+
+
+def _record_redispatch_409(seq: int, detail) -> None:
+    error_code = _redispatch_409_error_code(detail)
+    _redispatch_409_inc(error_code)
+    _redispatch_409_note_storm(seq, error_code)
+
+
 PIPELINE_EVENT_EMIT_FAIL_METRIC = "grape_pipeline_event_emit_fail_total"
 
 PIPELINE_EVENT_EMIT_FAIL_REASONS = ("no_running_loop", "emit_error")
@@ -1802,17 +1894,27 @@ def _guard_trace_target(seq: int) -> None:
 def redispatch_event(seq: int, local_only: bool = False, refresh_binding: bool = True,
                      body: RedispatchBody | None = None,
                      user: dict = Depends(require_no_session_token)):
-    _guard_trace_target(seq)
-    return _run_redispatch(
-        seq, local_only=local_only, user=user, skip_debounce=False,
-        clear_self_loop=bool(getattr(body, "clear_self_loop", False)),
-        reason=str(getattr(body, "reason", "") or ""),
-        refresh_binding=refresh_binding)
+    try:
+        _guard_trace_target(seq)
+        return _run_redispatch(
+            seq, local_only=local_only, user=user, skip_debounce=False,
+            clear_self_loop=bool(getattr(body, "clear_self_loop", False)),
+            reason=str(getattr(body, "reason", "") or ""),
+            refresh_binding=refresh_binding)
+    except HTTPException as _he:
+        if _he.status_code == 409:
+            _record_redispatch_409(seq, _he.detail)
+        raise
 
 
 def redispatch_event_internal(seq: int, user: dict, refresh_binding: bool = True):
-    return _run_redispatch(seq, local_only=False, user=user, skip_debounce=True,
-                           refresh_binding=refresh_binding)
+    try:
+        return _run_redispatch(seq, local_only=False, user=user, skip_debounce=True,
+                               refresh_binding=refresh_binding)
+    except HTTPException as _he:
+        if _he.status_code == 409:
+            _record_redispatch_409(seq, _he.detail)
+        raise
 
 
 def _redispatch_audit_repo_key(seq: int) -> str:

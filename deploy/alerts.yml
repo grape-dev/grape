@@ -30,6 +30,15 @@ groups:
           summary: "Task failure rate > 50%"
           description: "More than half of terminal tasks are failing in the last 5 minutes."
 
+      - alert: GrapeRedispatch409Storm
+        expr: sum by (error_code) (increase(grape_redispatch_409_total[15m])) >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redispatch 409 storm (error_code={{ $labels.error_code }})"
+          description: "{{ $value }} redispatch 409 response(s) with error_code={{ $labels.error_code }} in the last 15 minutes. Correlate with [redispatch] 409-storm warnings (seq-level window 60s, threshold 3). See Issue #7407."
+
       # Issue #6849：CloudWAF 内容拦截（HTTP 418）——此前被上报降级层拆批后静默 dropped，
       # 任务「完成不充分却无人察觉」。计数落在主控落库路径（worker 侧不暴露 /metrics），
       # source=messages 表示工具结果上报被拦。处置：用环境阻断占位里的 hint
