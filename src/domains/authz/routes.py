@@ -1,9 +1,10 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -13,23 +14,44 @@ from src.domains.authz import db, service
 public = APIRouter(tags=["authz"])
 secure = APIRouter(tags=["authz"], dependencies=[Depends(lambda: None)])
 
+_LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1")
+
+
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
 
 def _strict() -> bool:
-    return os.environ.get("GRAPE_AUTHZ_STRICT", "").strip().lower() in ("1", "true", "yes", "on")
+    return _env_on("GRAPE_AUTHZ_STRICT")
 
 
-def require_service(x_authz_token: str | None = Header(default=None, alias="X-Authz-Token")) -> None:
+def _real_loopback(request: Request | None) -> bool:
+    if request is None:
+        return False
+    client = request.client
+    if not client or client.host not in _LOOPBACK_HOSTS:
+        return False
+    if request.headers.get("X-Forwarded-For") or request.headers.get("X-Real-IP"):
+        return False
+    return True
+
+
+def require_service(
+    request: Request,
+    x_authz_token: str | None = Header(default=None, alias="X-Authz-Token"),
+) -> None:
     expected = os.environ.get("GRAPE_AUTHZ_TOKEN", "").strip()
     if expected:
-        if x_authz_token != expected:
+        if not hmac.compare_digest(x_authz_token or "", expected):
             raise HTTPException(status_code=401, detail={"code": 401, "error_code": "AUTHZ_TOKEN_INVALID"})
         return
-    if _strict():
-        raise HTTPException(
-            status_code=503,
-            detail={"code": 503, "error_code": "AUTHZ_TOKEN_NOT_CONFIGURED",
-                    "message": "生产模式必须配置 GRAPE_AUTHZ_TOKEN"},
-        )
+    if _env_on("GRAPE_AUTHZ_ALLOW_LOOPBACK") and _real_loopback(request):
+        return
+    raise HTTPException(
+        status_code=503,
+        detail={"code": 503, "error_code": "AUTHZ_TOKEN_NOT_CONFIGURED",
+                "message": "GRAPE_AUTHZ_TOKEN 未配置，/v1/* 默认拒绝"},
+    )
 
 
 def version_guard(x_contract_version: str | None = Header(default=None, alias="X-Contract-Version")) -> None:

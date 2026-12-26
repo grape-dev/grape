@@ -85,7 +85,7 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_server:app", "--host", "0.0.0.0", "--port", "38080",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--proxy-headers", "--forwarded-allow-ips=${GRAPE_FORWARDED_ALLOW_IPS:-127.0.0.1}"]
     container_name: grape-server
     environment:
       - TZ=Asia/Shanghai
@@ -126,7 +126,7 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_event_server:app", "--host", "0.0.0.0", "--port", "38081",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--proxy-headers", "--forwarded-allow-ips=${GRAPE_FORWARDED_ALLOW_IPS:-127.0.0.1}"]
     container_name: grape-event-server
     environment:
       - TZ=Asia/Shanghai
@@ -160,7 +160,7 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_worker_server:app", "--host", "0.0.0.0", "--port", "38082",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--proxy-headers", "--forwarded-allow-ips=${GRAPE_FORWARDED_ALLOW_IPS:-127.0.0.1}"]
     container_name: grape-worker-server
     environment:
       - TZ=Asia/Shanghai
@@ -200,7 +200,7 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_insight_server:app", "--host", "0.0.0.0", "--port", "38083",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--proxy-headers", "--forwarded-allow-ips=${GRAPE_FORWARDED_ALLOW_IPS:-127.0.0.1}"]
     container_name: grape-insight-server
     environment:
       - TZ=Asia/Shanghai

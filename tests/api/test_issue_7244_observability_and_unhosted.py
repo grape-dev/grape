@@ -112,8 +112,8 @@ def test_healthz_exposes_install_flags():
 
     app = _assembled_app()
     attach_health(app, service_name="server", readiness=True)
-    with TestClient(app) as client:
-        resp = client.get("/healthz", headers={"X-Forwarded-For": "127.0.0.1"})
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        resp = client.get("/healthz")
 
     assert resp.status_code == 200
     body = resp.json()
@@ -129,8 +129,8 @@ def test_healthz_flags_missing_when_assembly_incomplete():
 
     app = FastAPI()
     attach_health(app, service_name="bare", readiness=True)
-    with TestClient(app) as client:
-        resp = client.get("/healthz", headers={"X-Forwarded-For": "127.0.0.1"})
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        resp = client.get("/healthz")
 
     body = resp.json()
     assert body["observability_install"] == {
