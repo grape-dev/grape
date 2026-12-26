@@ -47,7 +47,7 @@ def _limits(getrlimit_value):
 def raise_nofile_to_hard(min_expected=None, getrlimit=None, setrlimit=None) -> dict:
     """把 RLIMIT_NOFILE 的 soft 抬到 hard，返回可记录/可断言的结果字典。
 
-    结果字段：`status`（raised / already / hard_below_expected_unsupported 见实现）、
+    结果字段：`status`（raised / already / unsupported / failed）、
     `before` / `after`（soft,hard 三元组，取不到为 None）、`hard`、`min_expected`。
     """
     resource = load_resource()
@@ -78,17 +78,20 @@ def raise_nofile_to_hard(min_expected=None, getrlimit=None, setrlimit=None) -> d
     result["hard"] = hard
     result["after"] = before
 
-    target_soft = hard if hard != -1 else max(soft, target_min)
-    if target_soft > soft:
-        try:
-            setrlimit(resource.RLIMIT_NOFILE, (target_soft, hard))
-        except Exception:
-            result["status"] = "failed"
-        else:
-            result["status"] = "raised"
-            result["after"] = _limits(getrlimit(resource.RLIMIT_NOFILE)) or (target_soft, hard)
-    else:
+    if soft == -1:
         result["status"] = "already"
+    else:
+        target_soft = hard if hard != -1 else max(soft, target_min)
+        if target_soft > soft:
+            try:
+                setrlimit(resource.RLIMIT_NOFILE, (target_soft, hard))
+            except Exception:
+                result["status"] = "failed"
+            else:
+                result["status"] = "raised"
+                result["after"] = _limits(getrlimit(resource.RLIMIT_NOFILE)) or (target_soft, hard)
+        else:
+            result["status"] = "already"
 
     if hard != -1 and hard < target_min:
         result["hard_below_expected"] = True
