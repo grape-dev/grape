@@ -116,6 +116,7 @@ def _ensure_platform_tables(log) -> None:
 
 
 def d109_platform_object_startup(log) -> None:
+    startup_git_proxy_config_check(log)
     from sqlalchemy.orm import Session
     from src.kernel.persistence.engine import get_engine
     from src.domains.platform import importer, migration

@@ -519,14 +519,6 @@ async def lifespan(app: FastAPI):
     except Exception as _cat_err:
         log.warning(f"scene category slug startup check skipped (non-fatal): {_cat_err}")
 
-    try:
-        from src.api.d109_startup import startup_git_proxy_config_check
-        startup_git_proxy_config_check(log)
-    except SystemExit:
-        raise
-    except Exception as _git_proxy_err:
-        log.warning(f"git proxy startup config check skipped (non-fatal): {_git_proxy_err}")
-
     from src.api import server_tasks
 
     _mgmt_h = await server_tasks.start_mgmt_tasks(app)
