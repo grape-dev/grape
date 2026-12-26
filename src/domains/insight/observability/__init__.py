@@ -1377,5 +1377,7 @@ def on_metrics_scrape():
     _refresh_security_rotation_pending()
 
 from src.kernel.security_rotation_metrics import install as _install_security_rotation_metrics
+from src.kernel.endpoint_guard_metrics import install as _install_endpoint_guard_metrics
 
 _install_security_rotation_metrics(registry)
+_install_endpoint_guard_metrics(registry)

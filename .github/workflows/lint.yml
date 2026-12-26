@@ -138,6 +138,14 @@ jobs:
           node tests/js/test_sandbox_status_i18n.js
           # Issue #8021: Loop skill picker scope filter, bounded preview cache, stale-response guard & 503 fallback.
           node tests/js/test_issue_8021_skill_picker_preview.js
+          node tests/js/test_issue_8062_status_i18n.js
+      - name: "Issue #8062 runtime governance and device credential primitive (pytest)"
+        # 逐文件白名单、无目录级兜底：去重仅展示层、归档过滤与恢复、凭据合并
+        # owner 语义与审计 uid、模板绑定摘要、沙箱清理任一回归都会静默，因此
+        # 本 PR 新增/改写的 Python 套件必须在 CI 有入口。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8062_runtime_governance.py \
+                            tests/api/test_device_credential_primitive.py
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -171,11 +179,18 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_4848_sandbox_health_selfheal.py
       - name: "Issue #6666 sandbox template provider filter regression (pytest)"
-        # 守卫不变式：模板 INSERT 的列/占位符/实参三者同序对齐，`?provider=` 查询参数
-        # 归一为 provider_id 过滤。任一退化（列错位、实参对不上、provider 维度被
-        # 凭据名/平台名顶替）时本 step 变红。
+        # 守卫不变式：模板 INSERT 的列/占位符/实参三者同序对齐，退役的 `?provider=`
+        # 查询参数忽略、模板按 provider_id 过滤；普通用户跨凭据 403
+        # PROVIDER_NOT_VISIBLE、未知 provider_id 404 PROVIDER_NOT_FOUND，平台管理员
+        # 可见全部模板。任一退化（列错位、实参对不上、退役参数重新拦截）时本 step 变红。
         run: |
           python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
+      - name: "Issue #8073 platform admin sandbox read surfaces regression (pytest)"
+        # 守卫不变式：管理台 JWT / 平台管理员账号读 sandbox 管理面与模板列表不得 403，
+        # 统一平台管理员判定覆盖管理台 JWT、依赖标记与 admin_accounts.is_super 回退；
+        # 普通用户跨凭据拒绝面与匿名拒绝面保持成立，任一判定分叉都会变红。
+        run: |
+          python -m pytest -q tests/api/test_issue_8073_platform_admin.py
       - name: "Issue #7991 sandbox template probe chain regression (pytest)"
         run: |
           python -m pytest -q tests/mgmt/test_runtime_display_truth_convergence.py \
@@ -2032,6 +2047,13 @@ jobs:
         # 无目录兜底，未登记即 CI 零命中。与 PR 描述「测试」段同一命令，可直接复算。
         run: |
           python -m pytest -q tests/runtime/test_issue_5512_binding_health.py
+
+      - name: "Outbound SSRF / file:// / redirect guard regression (issue #8036)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_4555_attachment_materialize.py \
+                            tests/runtime/test_issue_8036_outbound_guard.py \
+                            tests/runtime/test_issue_8036_deploy_evidence_guard.py \
+                            tests/mgmt/test_issue_8036_plugin_runner_guard.py
 
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest

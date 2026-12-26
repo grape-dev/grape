@@ -390,7 +390,7 @@
           </select>
           <select v-model="sbx.stateFilter" class="obv-sbxsel" @change="sbxFilter()">
             <option value="">{{ t('sbx.sbx_all_states') }}</option>
-            <option v-for="st in ['running', 'killed', 'kill_failed', 'stale', 'creating', 'setup_failed']" :key="st" :value="st">{{ st }}</option>
+            <option v-for="st in ['running', 'killed', 'kill_failed', 'stale', 'creating', 'setup_failed']" :key="st" :value="st">{{ sbxStateLabel(st) }}</option>
           </select>
           <button class="bt bt-o bt-s" @click="sbxFilter()">{{ t('sbx.sbx_search_btn') }}</button>
           <button class="bt bt-o bt-s" @click="sbxLoad()">{{ t('sbx.sbx_refresh') }}</button>
@@ -439,7 +439,7 @@
                 </td>
                 <td class="mono" :title="s.engine || ''">{{ s.engine || '—' }}</td>
                 <td :style="{ color: sbxStateColor(s.state) }">
-                  {{ s.state
+                  {{ sbxStateLabel(s.state)
                   }}<span
                     v-if="s.state === 'setup_failed' && s.last_error"
                     style="cursor: pointer; margin-left: 4px"
@@ -2420,6 +2420,13 @@ const app = () => G.app
 function t(key, vars) {
   const v = G.I18N.t('observability.' + key, vars)
   return v && v !== 'observability.' + key ? v : key
+}
+function sbxStateLabel(state) {
+  const st = String(state || '').trim().toLowerCase()
+  if (!st) return '—'
+  const key = 'sbx.sbx_state_' + st
+  const v = t(key)
+  return v === key ? t('sbx.sbx_state_unknown') : v
 }
 const isZh = computed(function () {
   return !!(G.I18N && G.I18N.getLang && G.I18N.getLang() === 'zh')

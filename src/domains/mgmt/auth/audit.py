@@ -148,6 +148,8 @@ EVENT_TYPES = frozenset({
     "llm_credential_toggle",
     "repo_llm_credential_deleted",
     "runtime_credential_revoked",
+    "runtime_credentials_merged",
+    "sandbox_ledger_purged",
     "credential_decrypt_failed",
     "scene_secret_reveal",
     "scene_pin",

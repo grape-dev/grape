@@ -89,6 +89,17 @@ def role_to_legacy(role):
     return _LEGACY_ROLES.get(canonical, canonical)
 
 
+def resolve_agent_meta(data, agent_type):
+    if not isinstance(data, dict) or not isinstance(agent_type, str):
+        return {}
+    role = to_role(agent_type)
+    for key in (agent_type, role, role_to_legacy(role)):
+        meta = data.get(key)
+        if isinstance(meta, dict):
+            return meta
+    return {}
+
+
 def is_deploy_target_node(node) -> bool:
     if not isinstance(node, dict):
         return False

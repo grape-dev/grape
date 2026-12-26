@@ -153,7 +153,7 @@ def _refuse_skill_consistency(*, seq: int, task_id: str, agent_type: str,
         from src.domains.runtime.engine.skill_materialize import (
             SKILL_REPULL_CAUSE as _REPULL_CAUSE)
     except Exception:
-        # 原因码模块不可导入 → 不带码，落既有拒执行终态；不猜字面量（#887 fail-closed）。
+        # 原因码模块不可导入 → 不带码，落既有拒执行终态；不猜字面量（fail-closed）。
         _REPULL_CAUSE = ""
     if (task_id and _REPULL_CAUSE
             and str((verdict or {}).get("cause") or "") == _REPULL_CAUSE):
@@ -191,7 +191,7 @@ def _refuse_skill_consistency(*, seq: int, task_id: str, agent_type: str,
         "agent_type": agent_type, "repo_key": repo_key,
         "reason": ((verdict or {}).get("reason") or "")[:300],
         "source": (verdict or {}).get("source") or "",
-        # Issue #6862：失败类别与期望目录随结构化诊断落地，事件详情可直接定位现场。
+        # 失败类别与期望目录随结构化诊断落地，事件详情可直接定位现场。
         "category": (verdict or {}).get("category") or "",
         "expected_dir": (verdict or {}).get("expected_dir") or "",
         "local_cache": (verdict or {}).get("local_cache") or [],

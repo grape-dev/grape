@@ -1069,7 +1069,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 try:
                     apply_runtime_state(c, rid, "online", datetime.now(timezone.utc).isoformat())
                     _model_name = str(rt.get("model") or "").strip()[:120]
-                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, engine_uid=?, credential_uid=?, runtime_info=?, provider=?, runtime_type=?"
+                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, engine_uid=?, credential_uid=?, runtime_info=?, provider=?, runtime_type=?, detached_from_scenes_at=''"
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
@@ -1084,7 +1084,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 except Exception:
                     apply_runtime_state(c, rid, "online", datetime.now(timezone.utc).isoformat())
                     _model_name = str(rt.get("model") or "").strip()[:120]
-                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?"
+                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, detached_from_scenes_at=''"
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
@@ -1419,8 +1419,9 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             f"credential={credential_id}: {_wi_hb_e}")
         if body.runtime_ids:
             ph = ",".join("?" for _ in body.runtime_ids)
-            c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=? "
-                      f"WHERE id IN ({ph}) AND credential_id=? AND COALESCE(installed,1)!=0",
+            c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=?, "
+                      f"detached_from_scenes_at='' WHERE id IN ({ph}) AND credential_id=? "
+                      f"AND COALESCE(installed,1)!=0",
                       [now] + body.runtime_ids + [credential_id])
             if body.probe_results:
                 for _pname, _pdata in body.probe_results.items():
@@ -4535,18 +4536,15 @@ async def runtime_traces_relay(request: Request,
 def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
     with _domain_cursor("runtime") as c:
         c.execute(
-            "SELECT name, cred_type, platform, credential_uid FROM runtime_credentials WHERE id=? AND status='active'",
+            "SELECT name, cred_type, platform, credential_uid, last_seen_at FROM runtime_credentials WHERE id=? AND status='active'",
             (cred.id,))
         row = c.fetchone()
         _cred_max = _credential_max_concurrent(c, cred.id)
     if not row:
         raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
     name, cred_type, platform = row[0] or "", (row[1] or "worker").lower(), (row[2] or "").lower()
-    _cred_uid = ""
-    try:
-        _cred_uid = row[3] or ""
-    except IndexError:
-        _cred_uid = ""
+    _cred_uid = (row[3] if len(row) > 3 else "") or ""
+    _last_seen = (row[4] if len(row) > 4 else "") or ""
     return {
         "credential_id": cred.id,
         "name": name,
@@ -4555,6 +4553,7 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
         "scope": cred.scope,
         "credential_uid": _cred_uid,
         "max_concurrent": _cred_max,
+        "last_seen_at": _last_seen,
     }
 
 
@@ -5517,8 +5516,12 @@ def _write_kill_failed_runtime_only(sandbox_id: str, now_iso: str, error: str = 
 
 
 def _is_platform_admin_user(user: dict) -> bool:
-    u = user or {}
-    return str(u.get("token_type") or "") == "admin" or bool(u.get("is_admin"))
+    try:
+        from src.domains.mgmt import public as _mg_pa
+        return _mg_pa.is_platform_admin_user(user)
+    except ImportError as _e:
+        log.warning(f"platform admin check unavailable: {_e}")
+        return False
 
 
 def _cloud_sandbox_visible_repo_keys(user: dict):
@@ -6318,7 +6321,7 @@ def runtime_skill_egress(skill_name: str = "", skill_id: int = 0,
 
 @router.get("/admin/sandbox/engines", operation_id="runtime_sandbox_engines",
             summary="查询引擎维度沙箱开关")
-def get_engine_sandbox_config(user: dict = Depends(require_no_session_token)):
+def get_engine_sandbox_config(user: dict = Depends(require_no_session_token_or_admin)):
     if not _is_platform_admin_user(user):
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": "ADMIN_ONLY",

@@ -1329,6 +1329,7 @@ __all__ = ['get_node_by_tag', 'installation_active_row', 'installation_config_by
            "baseline_knowledge_files_any",
            "account_id_by_username_valid_any", "account_id_by_username_ci_any",
            "account_id_by_username_first_any",
+           "sandbox_provider_worker_credential_ids", "runtime_credential_external_references",
            "oauth_token_status_any", "token_expires_at_any", "stored_access_token_any",
            "mark_external_identity_expired_any",
            "get_credential_health_any", "set_credential_health_any",
@@ -2110,7 +2111,8 @@ _ANY_QUERIES: dict[str, str] = {
     "active_scene_bindings": (
         "SELECT id, repo_key, scene_id, nodes_json FROM devops_pipeline_scene WHERE is_active=1"),
     "enabled_autopilot_engine_ids": (
-        "SELECT id, name, engine_runtime_ids FROM autopilot_tasks WHERE enabled=1"),
+        "SELECT id, name, engine_runtime_ids, engine_runtime_uids "
+        "FROM autopilot_tasks WHERE enabled=1"),
     "autopilot_engine_ids_nonempty": (
         "SELECT id, engine_runtime_ids FROM autopilot_tasks WHERE engine_runtime_ids != ''"),
     "autopilot_engine_ids_set": "UPDATE autopilot_tasks SET engine_runtime_ids=? WHERE id=?",
@@ -3297,6 +3299,32 @@ def sandbox_provider_credential_ids(provider_ids) -> dict:
         return {r[0]: (r[1] or 0) for r in c.fetchall()}
 
 
+def sandbox_provider_worker_credential_ids(provider_ids) -> list[int]:
+    keys = [str(x) for x in (provider_ids or []) if x]
+    if not keys:
+        return []
+    ph = ",".join(["?"] * len(keys))
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute(f"SELECT DISTINCT credential_id FROM grape_t_sandbox_provider_workers "
+                  f"WHERE provider_id IN ({ph}) AND credential_id>0", tuple(keys))
+        return [int(r[0]) for r in (c.fetchall() or []) if r and r[0]]
+
+
+def runtime_credential_external_references(credential_ids) -> dict:
+    ids = sorted({int(x) for x in (credential_ids or []) if str(x or "").strip().isdigit()})
+    if not ids:
+        return {"install_hosts": [], "install_records": []}
+    ph = ",".join(["?"] * len(ids))
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute(f"SELECT DISTINCT credential_id FROM grape_t_install_hosts "
+                  f"WHERE credential_id IN ({ph})", tuple(ids))
+        hosts = [int(r[0]) for r in (c.fetchall() or []) if r and r[0]]
+        c.execute(f"SELECT DISTINCT credential_id FROM grape_t_install_records "
+                  f"WHERE credential_id IN ({ph})", tuple(ids))
+        records = [int(r[0]) for r in (c.fetchall() or []) if r and r[0]]
+    return {"install_hosts": hosts, "install_records": records}
+
+
 def sandbox_providers_all() -> list[tuple]:
     with db_registry.cursor_for("mgmt") as c:
         c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
@@ -3677,8 +3705,8 @@ def purge_task_proxy_tokens(task_id: str) -> int:
 
 
 def active_account_id_by_username(username: str) -> str:
-    with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT id FROM grape_accounts WHERE username=%s AND status=1 LIMIT 1", (username,))
+    with _any_cursor() as c:
+        c.execute("SELECT id FROM grape_accounts WHERE username=? AND status=1 LIMIT 1", (username,))
         row = c.fetchone()
         _id = (row or [None])[0]
         return str(_id) if _id not in (None, "") else ""
@@ -8533,6 +8561,11 @@ def managed_repo_keys_lookup(keys) -> frozenset[str] | None:
         _logging.getLogger(__name__).warning(
             "managed_repo_keys_lookup projection query failed", exc_info=True)
         return None
+
+
+def is_platform_admin_user(user: dict) -> bool:
+    from src.domains.mgmt.auth.platform_admin import is_platform_admin_user as _impl
+    return _impl(user)
 
 
 try:

@@ -87,6 +87,28 @@
   "toast": {
     "select_repo_first": "请先选择仓库"
   },
+  "role": {
+    "aligner": {
+      "name": "VOD Agent",
+      "desc": "收集需求、引导澄清并收敛为清晰目标"
+    },
+    "planner": {
+      "name": "Issue Agent",
+      "desc": "设计实现方案并拆解任务"
+    },
+    "generator": {
+      "name": "Coding Agent",
+      "desc": "编写代码、修改文件、运行构建与测试"
+    },
+    "validator": {
+      "name": "QA Agent",
+      "desc": "审查代码与交付物，核对验收标准"
+    },
+    "releaser": {
+      "name": "SRE Agent",
+      "desc": "构建部署、发布管理、回滚与故障排查"
+    }
+  },
   "type": {
     "vod": {
       "name": "VOD Agent",

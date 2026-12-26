@@ -137,6 +137,7 @@ from src.domains.runtime.schema_ddl import (
 from src.domains.mgmt import migrations_ddl as mgmt_mig
 from src.domains.mgmt.admin.db import DEFAULT_ADMIN_PASSWORD
 from src.domains.runtime import migrations_ddl as runtime_mig
+from src.kernel.agent_roles import role_to_legacy
 from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES as _TERMINAL_EVENT_STATUSES
 from src.domains.insight import migrations_ddl as insight_mig
 from src.kernel.session_manager import db, db_lock
@@ -1295,6 +1296,7 @@ def _fn_seed_agent_types_from_config() -> None:
         c = conn.cursor()
         for agent_type, info in data.items():
             info = info or {}
+            agent_type = role_to_legacy(agent_type)
             c.execute(
                 runtime_mig.INSERT_IGNORE_AGENT_TYPE,
                 (
@@ -1377,6 +1379,7 @@ def _insert_seed_data(table: str, data: dict):
 
         elif table == "agent_type":
             for agent_type, info in data.items():
+                agent_type = role_to_legacy(agent_type)
                 display_name = info.get("name", agent_type)
                 description = info.get("description", "")
                 icon = info.get("icon", "")

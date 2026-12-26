@@ -49,6 +49,11 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_3892_install_worker_register_window.py -v
 
+      - name: Windows worker reinstall identity regression (pytest)
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_windows_worker_reinstall_identity.py -v
+
       - name: Worker boot registration tests (issue #7690)
         # 该用例带 skipif(win32)：Linux 恒 skip，只有本 job 能真正执行
         # -RegisterAtStartup 的开机触发器、S4U 身份、旧任务迁移、单实例守卫，

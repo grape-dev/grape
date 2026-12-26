@@ -131,7 +131,7 @@ def _scope_covers(scope, owner_id, owner_name, repo_key: str, user_id,
             return False
         if uid_resolver is None:
             return False
-        # Issue #7463：两侧统一走 norm_uid（数字串转 int、UUID 原样），与认领侧同尺。
+        # 两侧统一走 norm_uid（数字串转 int、UUID 原样），与认领侧同尺。
         _uid = norm_uid(uid_resolver(owner_name))
         _task = norm_uid(user_id)
         if not has_user_id(_uid) or not has_user_id(_task):

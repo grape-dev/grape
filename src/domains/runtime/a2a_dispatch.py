@@ -2840,7 +2840,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
     _fingerprint = _hashlib.sha256(
         f"{repo_key}|{issue_number_early}|{agent_name}".encode()).hexdigest()[:16]
     from src.api.a2a_dispatch_idempotency import (
-        compute_dispatch_fingerprint, A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
+        compute_dispatch_fingerprint, find_fingerprint_duplicate, A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
     _dispatch_fp = compute_dispatch_fingerprint(
         repository, issue_number_early, agent_name, payload)
     from src.api.a2a_handoff_anchor import resolve_issue_sync_anchor
@@ -3466,6 +3466,16 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     message=(f"issue_number '{issue_number}' not found in repository "
                              f"'{repository}' (repo_key={repo_key}): "
                              f"跨仓转交请先在目标仓完成建单，再用真实落地单号发起 A2A"))
+
+        _fp_dup = None
+        if issue_number and not _force and not _idem_key:
+            _fp_dup = find_fingerprint_duplicate(
+                repo_key, issue_number, agent_name, _dispatch_fp,
+                exclude_seq=_a2a_ref_seq, statuses=("completed",))
+            if _fp_dup and not _queue and not _issue_sync_anchor:
+                return _a2a_stamp_degraded(_a2a_guard_skip_response(
+                    repo_key, issue_number, agent_name, "",
+                    "duplicate_key", _fp_dup), _a2a_degraded)
 
         _qa_review_delay_blockers = []
         if agent_name == "coding" or (pr_number and agent_name == "qa"):
