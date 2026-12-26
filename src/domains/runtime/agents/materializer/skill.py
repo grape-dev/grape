@@ -9,6 +9,7 @@ from src.domains.runtime.engine.skill_materialize import (
     _normalize_rel_path,
     parse_skill_md_references_text,
     skill_fallback_notice_text,
+    skill_recovery_hint_text,
     split_obs_reference,
     validate_skill_files,
 )
@@ -267,11 +268,13 @@ class SkillMaterializer:
         task["_skill_materialize"] = {"status": "degraded", "detail": reason,
                                       "skill_dir": _skill_dir}
         return self._replace_skill_dir(prompt) + self._degrade_notice(
-            _skill_dir, reason, _marked, _settled, set((missing_refs or {})))
+            _skill_dir, reason, _marked, _settled, set((missing_refs or {})),
+            skill_name=_bound)
 
     @staticmethod
     def _degrade_notice(skill_dir: str, reason: str, fallback_written: list,
-                        entry_landed: set, refs_missing: set) -> str:
+                        entry_landed: set, refs_missing: set,
+                        skill_name: str = "") -> str:
         _states = []
         if fallback_written:
             _states.append(
@@ -284,11 +287,11 @@ class SkillMaterializer:
                 f"it declares are missing; do not follow the references in it.")
         if not _states:
             _states.append("No skill content was written to the skill directory.")
+        _name = (skill_name or (fallback_written[0] if fallback_written else "")
+                 or "<skill>")
         return (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
                 f"(degraded): {reason}. {' '.join(_states)} "
-                f"Resolve the skill by name (`grape skills search --q <skill> --json-out`) "
-                f"and read it by id (`grape skills detail --skill_id <id> --json-out`) "
-                f"before proceeding.")
+                f"{skill_recovery_hint_text(_name, skill_dir)}")
 
     def _skill_target_dir(self) -> str:
         from .asset_paths import SKILLS_DIR

@@ -1206,10 +1206,25 @@ CREATE TABLE IF NOT EXISTS t_context_content (
 )
 """,
     """
+CREATE TABLE IF NOT EXISTS t_context_search_term (
+    content_hash VARCHAR(128) NOT NULL,
+    term VARCHAR(64) NOT NULL,
+    tf INTEGER NOT NULL,
+    PRIMARY KEY (content_hash, term)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_search_doc (
+    content_hash VARCHAR(128) PRIMARY KEY,
+    doc_len INTEGER NOT NULL
+)
+""",
+    """
 CREATE TABLE IF NOT EXISTS t_context_claim (
     scope VARCHAR(191) NOT NULL,
     version INTEGER NOT NULL,
     claim_id VARCHAR(191) NOT NULL,
+    unit_key VARCHAR(191) NOT NULL DEFAULT '',
     state VARCHAR(32) NOT NULL,
     evidence_json TEXT NOT NULL,
     PRIMARY KEY (scope, version, claim_id)
@@ -1364,6 +1379,9 @@ CREATE TABLE IF NOT EXISTS t_context_delivery (
 
 _CONTEXT_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_context_artifact_lookup ON t_context_artifact (scope, version, unit_key)",
+    "CREATE INDEX IF NOT EXISTS idx_context_artifact_content ON t_context_artifact (scope, version, content_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_context_claim_unit ON t_context_claim (scope, version, unit_key)",
+    "CREATE INDEX IF NOT EXISTS idx_context_search_term ON t_context_search_term (term, content_hash)",
     "CREATE INDEX IF NOT EXISTS idx_context_edge_src ON t_context_edge (scope, version, src)",
     "CREATE INDEX IF NOT EXISTS idx_context_audit_scope ON t_context_audit (scope, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_context_access_scope ON t_context_access (scope, created_at)",

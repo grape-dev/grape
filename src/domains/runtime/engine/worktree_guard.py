@@ -2181,6 +2181,20 @@ def workspace_reclaim_guard(path: str, token: str = "",
                              f"path={path}")
             log.warning(out["alert"])
             return out
+        try:
+            from src.domains.runtime.engine.cleanup import workdir_has_active_task
+            if workdir_has_active_task(path):
+                out.update(allow=False, reason="active_task",
+                           alert=f"workspace reclaim skipped: active task "
+                                 f"reference path={path}")
+                log.info(out["alert"])
+                return out
+        except Exception:
+            out.update(allow=False, reason="active_task_probe_error",
+                       alert=f"workspace reclaim skipped: active task probe "
+                             f"error path={path}")
+            log.warning(out["alert"])
+            return out
         entries = _porcelain_entries_all(path, token=token)
         if entries is None:
             out.update(allow=False, reason="scan_failed",
@@ -2219,6 +2233,17 @@ def reclaim_issue_workdir(path: str, reason: str = "zombie_ttl",
     out = {"allow": False, "reason": "", "bundle_path": "", "archive_dir": "",
            "archived_at": "", "error": ""}
     try:
+        try:
+            from src.domains.runtime.engine.cleanup import workdir_has_active_task
+            if workdir_has_active_task(path):
+                log.warning(f"worktree reset guard: keep {path} "
+                            f"(active task reference)")
+                out.update(allow=False, reason="active_task")
+                return out
+        except Exception:
+            log.warning(f"worktree reset guard: active task probe error, keep {path}")
+            out.update(allow=False, reason="active_task_probe_error")
+            return out
         if not (os.path.isfile(os.path.join(path, ".git"))
                 or os.path.isdir(os.path.join(path, ".git"))):
             out.update(allow=True, reason="no_git")

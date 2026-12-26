@@ -234,6 +234,8 @@
     "t_context_version": "mgmt",
     "t_context_artifact": "mgmt",
     "t_context_content": "mgmt",
+    "t_context_search_term": "mgmt",
+    "t_context_search_doc": "mgmt",
     "t_context_claim": "mgmt",
     "t_context_citation": "mgmt",
     "t_context_edge": "mgmt",

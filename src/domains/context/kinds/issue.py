@@ -113,6 +113,7 @@ class IssueKind:
                     id=self._claim_id(unit, claim.get("id")),
                     state=ClaimState.ACTIVE,
                     evidence=(citation_id,),
+                    unit_key=unit,
                 )
                 for claim in claims
             ),

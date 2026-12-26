@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
+import logging
+import math
 import time
 import uuid
 from typing import Optional
@@ -31,11 +34,31 @@ from src.domains.context.aci import (
     Visibility,
     WriteOp,
 )
+from src.domains.context.aci.models import VISIBILITY_ORDER
 from src.domains.context.aci.rules import manifest_hash
-from src.domains.context.core.ports import CommitResult
+from src.domains.context.core.ports import CommitResult, SearchStatsCache
+from src.domains.context.domain.search import document_length, term_counts
 
 
 from src.domains.mgmt.schema_ddl import _CONTEXT_DDL as DDL, _CONTEXT_INDEXES as INDEXES
+
+log = logging.getLogger("devops-bot")
+
+
+def _parse_claim_evidence(raw, *, scope: str, version: int, claim_id: str) -> tuple[str, ...]:
+    try:
+        values = json.loads(raw or "[]")
+    except (TypeError, ValueError) as exc:
+        log.warning(
+            f"context claim evidence unreadable scope={scope} version={version} "
+            f"claim={claim_id}: {exc}")
+        return ()
+    if not isinstance(values, list):
+        log.warning(
+            f"context claim evidence not a list scope={scope} version={version} "
+            f"claim={claim_id}")
+        return ()
+    return tuple(str(x) for x in values)
 
 
 def ensure_schema(db=None, lock=None) -> None:
@@ -76,11 +99,25 @@ def _row_dict(cursor, row) -> dict:
 
 
 class DbContextStore:
-    def __init__(self, db=None, lock=None) -> None:
+    def __init__(self, db=None, lock=None, *, bm25_k1: float = 1.2,
+                 bm25_b: float = 0.75, term_count_limit: int = 2000,
+                 search_candidate_multiplier: int = 4,
+                 search_candidate_floor: int = 64,
+                 expand_candidate_multiplier: int = 8,
+                 expand_candidate_floor: int = 32,
+                 sql_chunk_size: int = 200) -> None:
         if db is None or lock is None:
             db, lock = db_pair("mgmt")
         self.db = db
         self.lock = lock
+        self.bm25_k1 = max(0.0, float(bm25_k1))
+        self.bm25_b = min(1.0, max(0.0, float(bm25_b)))
+        self.term_count_limit = max(1, int(term_count_limit))
+        self.search_candidate_multiplier = max(1, int(search_candidate_multiplier))
+        self.search_candidate_floor = max(1, int(search_candidate_floor))
+        self.expand_candidate_multiplier = max(1, int(expand_candidate_multiplier))
+        self.expand_candidate_floor = max(1, int(expand_candidate_floor))
+        self.sql_chunk_size = max(1, int(sql_chunk_size))
 
     def _cursor(self):
         return self.db.cursor()
@@ -157,9 +194,19 @@ class DbContextStore:
     def version_ceiling(self, scope: str, version: int) -> Optional[Visibility]:
         c = self._cursor()
         try:
-            c.execute("SELECT ceiling FROM t_context_version WHERE scope=? AND version=?", (scope, version))
+            c.execute(
+                "SELECT v.ceiling, s.ceiling FROM t_context_version v "
+                "LEFT JOIN t_context_scope s ON s.scope=v.scope "
+                "WHERE v.scope=? AND v.version=?",
+                (scope, version),
+            )
             row = c.fetchone()
-            return Visibility(str(row[0])) if row else None
+            if not row:
+                return None
+            values = [Visibility(str(row[0]))]
+            if row[1] is not None:
+                values.append(Visibility(str(row[1])))
+            return min(values, key=lambda v: VISIBILITY_ORDER[v])
         finally:
             c.close()
 
@@ -259,6 +306,29 @@ class DbContextStore:
         )
         return [self._artifact_from_row(row) for row in (c.fetchall() or [])]
 
+    def artifacts_for_units(
+        self, scope: str, version: int, unit_keys: list[str]
+    ) -> list[Artifact]:
+        wanted = sorted({str(unit) for unit in unit_keys if unit})
+        if not wanted:
+            return []
+        out: list[Artifact] = []
+        c = self._cursor()
+        try:
+            for i in range(0, len(wanted), self.sql_chunk_size):
+                chunk = wanted[i:i + self.sql_chunk_size]
+                marks = ",".join("?" for _ in chunk)
+                c.execute(
+                    "SELECT unit_key, role, visibility, status, content_hash "
+                    "FROM t_context_artifact WHERE scope=? AND version=? "
+                    f"AND unit_key IN ({marks}) ORDER BY unit_key, role",
+                    (scope, version, *chunk),
+                )
+                out.extend(self._artifact_from_row(row) for row in (c.fetchall() or []))
+            return out
+        finally:
+            c.close()
+
     def get_artifact(self, scope: str, version: int, unit_key: str, role: str) -> Optional[Artifact]:
         c = self._cursor()
         try:
@@ -299,34 +369,216 @@ class DbContextStore:
         finally:
             c.close()
 
-    def search_candidates(self, scope: str, version: int, limit: int) -> list[Artifact]:
+    def _search_corpus_stats(self, c, scope: str, version: int,
+                             stats: SearchStatsCache | None = None) -> tuple[int, float]:
+        key = (scope, version)
+        if stats is not None and key in stats.corpus:
+            return stats.corpus[key]
+        c.execute(
+            "SELECT COUNT(*), COALESCE(AVG(doc_len), 0) FROM ("
+            "SELECT a.content_hash, MAX(d.doc_len) AS doc_len "
+            "FROM t_context_artifact a "
+            "LEFT JOIN t_context_search_doc d ON d.content_hash=a.content_hash "
+            "WHERE a.scope=? AND a.version=? AND a.status='active' "
+            "GROUP BY a.content_hash) corpus",
+            (scope, version),
+        )
+        row = c.fetchone() or (0, 0)
+        result = (int(row[0] or 0), float(row[1] or 0.0))
+        if stats is not None:
+            stats.corpus[key] = result
+        return result
+
+    def _search_term_df(self, c, scope: str, version: int, terms: list[str],
+                        stats: SearchStatsCache | None = None) -> dict[str, int]:
+        if not terms:
+            return {}
+        wanted = sorted({str(t) for t in terms})
+        cache = stats.term_df.setdefault((scope, version), {}) if stats is not None else {}
+        missing = [t for t in wanted if t not in cache]
+        if missing:
+            marks = ",".join("?" for _ in missing)
+            c.execute(
+                "SELECT t.term, COUNT(DISTINCT a.content_hash) "
+                "FROM t_context_search_term t "
+                "JOIN t_context_artifact a ON a.content_hash=t.content_hash "
+                "WHERE a.scope=? AND a.version=? AND a.status='active' "
+                f"AND t.term IN ({marks}) GROUP BY t.term",
+                (scope, version, *missing),
+            )
+            found = {str(row[0]): int(row[1] or 0) for row in (c.fetchall() or [])}
+            for term in missing:
+                cache[term] = found.get(term, 0)
+        return {t: cache[t] for t in wanted if t in cache}
+
+    def _bm25_score(self, tf: int, doc_len: int, avgdl: float, df: int,
+                    total_docs: int) -> float:
+        tf = max(0, int(tf or 0))
+        if tf <= 0 or total_docs <= 0 or df <= 0:
+            return 0.0
+        k1 = self.bm25_k1
+        b = self.bm25_b
+        idf = math.log(1.0 + (total_docs - df + 0.5) / (df + 0.5))
+        dlen = max(1, int(doc_len or 0)) if avgdl > 0 else 0
+        avg = avgdl if avgdl > 0 else 1.0
+        norm = k1 * (1.0 - b + b * (dlen / avg))
+        return idf * (tf * (k1 + 1.0)) / (tf + norm)
+
+    def _hybrid_search(self, c, scope: str, version: int, terms: list[str],
+                       *, exclude_hashes: list[str], limit: int,
+                       stats: SearchStatsCache | None = None) -> list[Artifact]:
+        wanted = [str(t) for t in terms if t]
+        excluded = sorted({str(h) for h in exclude_hashes if h})
+        if not wanted or limit <= 0:
+            return []
+        total_docs, avgdl = self._search_corpus_stats(c, scope, version, stats)
+        if total_docs <= 0:
+            return []
+        df_map = self._search_term_df(c, scope, version, wanted, stats)
+        marks = ",".join("?" for _ in wanted)
+        candidate_limit = max(
+            limit * self.search_candidate_multiplier, self.search_candidate_floor)
+        sql = (
+            "SELECT a.unit_key, a.role, a.visibility, a.status, a.content_hash, "
+            "SUM(t.tf) AS total_tf, COALESCE(MAX(d.doc_len), 0) AS doc_len "
+            "FROM t_context_search_term t "
+            "JOIN t_context_artifact a ON a.content_hash=t.content_hash "
+            "LEFT JOIN t_context_search_doc d ON d.content_hash=a.content_hash "
+            "WHERE a.scope=? AND a.version=? AND a.status='active' "
+            f"AND t.term IN ({marks}) "
+        )
+        params: list = [scope, version, *wanted]
+        if excluded:
+            emarks = ",".join("?" for _ in excluded)
+            sql += f"AND a.content_hash NOT IN ({emarks}) "
+            params.extend(excluded)
+        sql += (
+            "GROUP BY a.unit_key, a.role, a.visibility, a.status, a.content_hash "
+            "ORDER BY total_tf DESC, a.unit_key ASC, a.role ASC LIMIT ?"
+        )
+        params.append(candidate_limit)
+        c.execute(sql, tuple(params))
+        candidates = c.fetchall() or []
+        if not candidates:
+            return []
+        candidate_hashes = sorted({str(row[4]) for row in candidates})
+        term_rows: dict[str, dict[str, int]] = {}
+        for i in range(0, len(candidate_hashes), self.sql_chunk_size):
+            chunk = candidate_hashes[i:i + self.sql_chunk_size]
+            hmarks = ",".join("?" for _ in chunk)
+            c.execute(
+                "SELECT content_hash, term, tf FROM t_context_search_term "
+                f"WHERE content_hash IN ({hmarks}) AND term IN ({marks})",
+                (*chunk, *wanted),
+            )
+            for row in c.fetchall() or []:
+                term_rows.setdefault(str(row[0]), {})[str(row[1])] = int(row[2] or 0)
+        scores: dict[tuple[str, str, str], dict] = {}
+        for row in candidates:
+            artifact_key = (str(row[0]), str(row[1]), str(row[4]))
+            info = scores.setdefault(
+                artifact_key,
+                {
+                    "artifact": self._artifact_from_row((row[0], row[1], row[2], row[3], row[4])),
+                    "score": 0.0,
+                    "hits": set(),
+                },
+            )
+            doc_len = int(row[6] or 0)
+            for term, tf in term_rows.get(str(row[4]), {}).items():
+                df = df_map.get(term, 0)
+                if tf > 0 and df > 0 and avgdl > 0:
+                    info["score"] += self._bm25_score(tf, doc_len, avgdl, df, total_docs)
+                info["hits"].add(term)
+        ranked = sorted(
+            scores.values(),
+            key=lambda item: (-item["score"], -len(item["hits"]),
+                              item["artifact"].unit_key, item["artifact"].role.value),
+        )
+        return [item["artifact"] for item in ranked[:limit]]
+
+    def search_artifacts_by_terms(self, scope: str, version: int, terms: list[str],
+                                  limit: int, *,
+                                  stats: SearchStatsCache | None = None) -> list[Artifact]:
+        c = self._cursor()
+        try:
+            return self._hybrid_search(
+                c, scope, version, terms, exclude_hashes=[], limit=int(limit), stats=stats)
+        finally:
+            c.close()
+
+    def search_artifacts_by_expanded_terms(self, scope: str, version: int,
+                                            exclude_hashes: list[str],
+                                            terms: list[str], limit: int, *,
+                                            stats: SearchStatsCache | None = None) -> list[Artifact]:
+        c = self._cursor()
+        try:
+            return self._hybrid_search(
+                c, scope, version, terms, exclude_hashes=exclude_hashes,
+                limit=int(limit), stats=stats)
+        finally:
+            c.close()
+
+    def expand_terms(self, scope: str, version: int, content_hashes: list[str],
+                     exclude_terms: list[str], limit: int, *,
+                     stats: SearchStatsCache | None = None) -> list[str]:
+        hashes = sorted({str(h) for h in content_hashes if h})
+        excluded = sorted({str(t) for t in exclude_terms if t})
         limit = int(limit)
-        if limit <= 0:
+        if not hashes or limit <= 0:
             return []
         c = self._cursor()
         try:
-            c.execute(
-                "SELECT unit_key, role, visibility, status, content_hash FROM t_context_artifact "
-                "WHERE scope=? AND version=? AND status='active' ORDER BY unit_key, role LIMIT ?",
-                (scope, version, limit),
+            total_docs, _avgdl = self._search_corpus_stats(c, scope, version, stats)
+            if total_docs <= 0:
+                return []
+            marks = ",".join("?" for _ in hashes)
+            sql = (
+                "SELECT term, SUM(tf) AS seed_tf FROM t_context_search_term "
+                f"WHERE content_hash IN ({marks}) "
             )
-            return [self._artifact_from_row(row) for row in (c.fetchall() or [])]
+            params: list = list(hashes)
+            if excluded:
+                emarks = ",".join("?" for _ in excluded)
+                sql += f"AND term NOT IN ({emarks}) "
+                params.extend(excluded)
+            sql += "GROUP BY term ORDER BY seed_tf DESC, term ASC LIMIT ?"
+            params.append(max(
+                limit * self.expand_candidate_multiplier, self.expand_candidate_floor))
+            c.execute(sql, tuple(params))
+            seed = [(str(row[0]), int(row[1] or 0)) for row in (c.fetchall() or [])]
+            if not seed:
+                return []
+            terms = [term for term, _tf in seed]
+            df_map = self._search_term_df(c, scope, version, terms, stats)
+            ranked = []
+            for term, seed_tf in seed:
+                df = df_map.get(term, 0)
+                if df <= 0:
+                    continue
+                idf = math.log(1.0 + (total_docs - df + 0.5) / (df + 0.5))
+                ranked.append((-(seed_tf * idf), term))
+            ranked.sort()
+            return [term for _score, term in ranked[:limit]]
         finally:
             c.close()
 
     def _claims(self, c, scope: str, version: int) -> list[Claim]:
         c.execute(
-            "SELECT claim_id, state, evidence_json FROM t_context_claim "
+            "SELECT claim_id, state, evidence_json, unit_key FROM t_context_claim "
             "WHERE scope=? AND version=? ORDER BY claim_id",
             (scope, version),
         )
         out: list[Claim] = []
         for row in c.fetchall() or []:
-            try:
-                evidence = tuple(str(x) for x in (json.loads(row[2] or "[]") or []))
-            except Exception:
-                evidence = ()
-            out.append(Claim(id=str(row[0]), state=ClaimState(str(row[1])), evidence=evidence))
+            evidence = _parse_claim_evidence(
+                row[2], scope=scope, version=version, claim_id=str(row[0]))
+            out.append(Claim(
+                id=str(row[0]),
+                state=ClaimState(str(row[1])),
+                evidence=evidence,
+                unit_key=str(row[3] or ""),
+            ))
         return out
 
     def claims_for(self, scope: str, version: int) -> list[Claim]:
@@ -340,21 +592,23 @@ class DbContextStore:
         c = self._cursor()
         try:
             c.execute(
-                "SELECT claim_id, state, evidence_json FROM t_context_claim "
-                "WHERE scope=? AND version=? AND evidence_json LIKE ? ESCAPE '!' ORDER BY claim_id",
-                (scope, version, f"%{_escape_like(unit_key)}%"),
+                "SELECT claim_id, state, evidence_json, unit_key FROM t_context_claim "
+                "WHERE scope=? AND version=? AND unit_key=? ORDER BY claim_id",
+                (scope, version, unit_key),
             )
             out: list[Claim] = []
             for row in c.fetchall() or []:
-                try:
-                    evidence = tuple(str(x) for x in (json.loads(row[2] or "[]") or []))
-                except Exception:
-                    evidence = ()
-                out.append(Claim(id=str(row[0]), state=ClaimState(str(row[1])), evidence=evidence))
+                evidence = _parse_claim_evidence(
+                    row[2], scope=scope, version=version, claim_id=str(row[0]))
+                out.append(Claim(
+                    id=str(row[0]),
+                    state=ClaimState(str(row[1])),
+                    evidence=evidence,
+                    unit_key=str(row[3] or ""),
+                ))
+            return out
         finally:
             c.close()
-        token = f":{unit_key}"
-        return [claim for claim in out if any(token in ev or ev.endswith(f":{unit_key}") for ev in claim.evidence)]
 
     def _citations(self, c, scope: str, version: int) -> list[Citation]:
         c.execute(
@@ -421,6 +675,29 @@ class DbContextStore:
         finally:
             c.close()
 
+    def edges_from_sources(self, scope: str, version: int, srcs: list[str]) -> list[Edge]:
+        wanted = sorted({str(src) for src in srcs if src})
+        if not wanted:
+            return []
+        out: list[Edge] = []
+        c = self._cursor()
+        try:
+            for i in range(0, len(wanted), self.sql_chunk_size):
+                chunk = wanted[i:i + self.sql_chunk_size]
+                marks = ",".join("?" for _ in chunk)
+                c.execute(
+                    "SELECT src, rel, dst FROM t_context_edge "
+                    f"WHERE scope=? AND version=? AND src IN ({marks}) ORDER BY src, rel, dst",
+                    (scope, version, *chunk),
+                )
+                out.extend(
+                    Edge(src=str(row[0]), rel=str(row[1]), dst=str(row[2]))
+                    for row in (c.fetchall() or [])
+                )
+            return out
+        finally:
+            c.close()
+
     @staticmethod
     def _content_row(content_hash_value: str, data: bytes) -> tuple[str, str, str]:
         encoding = "utf8"
@@ -439,9 +716,66 @@ class DbContextStore:
                     "INSERT OR IGNORE INTO t_context_content (content_hash, encoding, content) VALUES (?,?,?)",
                     self._content_row(content_hash_value, data),
                 )
+                self._index_content_terms(c, [(content_hash_value, data)])
                 self.db.commit()
             finally:
                 c.close()
+
+    def index_content_terms(self, contents: list[tuple[str, bytes]]) -> None:
+        if not contents:
+            return
+        with self.lock:
+            c = self._cursor()
+            try:
+                self._index_content_terms(c, contents)
+                self.db.commit()
+            finally:
+                c.close()
+
+    def _index_content_terms(self, c, contents: list[tuple[str, bytes]]) -> None:
+        decoded: dict[str, str] = {}
+        for content_hash_value, data in contents:
+            if data is None:
+                continue
+            try:
+                decoded[content_hash_value] = data.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        if decoded:
+            hashes = sorted(decoded)
+            indexed: set[str] = set()
+            for i in range(0, len(hashes), self.sql_chunk_size):
+                chunk = hashes[i:i + self.sql_chunk_size]
+                marks = ",".join("?" for _ in chunk)
+                c.execute(
+                    "SELECT d.content_hash FROM t_context_search_doc d "
+                    "WHERE d.content_hash IN (" + marks + ") "
+                    "AND EXISTS (SELECT 1 FROM t_context_search_term t "
+                    "WHERE t.content_hash=d.content_hash LIMIT 1)",
+                    tuple(chunk),
+                )
+                indexed.update(str(row[0]) for row in (c.fetchall() or []))
+            pending = [h for h in hashes if h not in indexed]
+            term_rows: list[tuple[str, str, int]] = []
+            doc_rows: list[tuple[str, int]] = []
+            for content_hash_value in pending:
+                text = decoded[content_hash_value]
+                counts = term_counts(text, limit=self.term_count_limit)
+                for term, tf in counts.items():
+                    term_rows.append((content_hash_value, term, int(tf)))
+                doc_rows.append((content_hash_value, document_length(text)))
+            if term_rows:
+                for i in range(0, len(term_rows), self.sql_chunk_size):
+                    c.executemany(
+                        "INSERT OR IGNORE INTO t_context_search_term "
+                        "(content_hash, term, tf) VALUES (?,?,?)",
+                        term_rows[i:i + self.sql_chunk_size],
+                    )
+            if doc_rows:
+                c.executemany(
+                    "INSERT OR IGNORE INTO t_context_search_doc (content_hash, doc_len) VALUES (?,?)",
+                    doc_rows,
+                )
 
     def put_content_refs(self, hashes: list[str]) -> None:
         wanted = sorted({str(h) for h in hashes if h})
@@ -481,6 +815,7 @@ class DbContextStore:
                     "INSERT OR IGNORE INTO t_context_content (content_hash, encoding, content) VALUES (?,?,?)",
                     rows,
                 )
+                self._index_content_terms(c, contents)
                 self.db.commit()
             finally:
                 c.close()
@@ -492,8 +827,8 @@ class DbContextStore:
         found: set[str] = set()
         c = self._cursor()
         try:
-            for i in range(0, len(wanted), 200):
-                chunk = wanted[i:i + 200]
+            for i in range(0, len(wanted), self.sql_chunk_size):
+                chunk = wanted[i:i + self.sql_chunk_size]
                 marks = ",".join("?" for _ in chunk)
                 c.execute(
                     f"SELECT content_hash FROM t_context_content WHERE content_hash IN ({marks})",
@@ -525,7 +860,9 @@ class DbContextStore:
             if encoding == "base64":
                 try:
                     return base64.b64decode(raw)
-                except Exception:
+                except (binascii.Error, ValueError) as exc:
+                    log.warning(
+                        f"context content base64 decode failed hash={content_hash_value[:12]}: {exc}")
                     return None
             return raw
         finally:
@@ -595,8 +932,8 @@ class DbContextStore:
         found: set[str] = set()
         c = self._cursor()
         try:
-            for i in range(0, len(wanted), 200):
-                chunk = wanted[i:i + 200]
+            for i in range(0, len(wanted), self.sql_chunk_size):
+                chunk = wanted[i:i + self.sql_chunk_size]
                 marks = ",".join("?" for _ in chunk)
                 c.execute(
                     f"SELECT content_hash FROM t_context_staged WHERE scope=? AND content_hash IN ({marks})",
@@ -645,6 +982,7 @@ class DbContextStore:
         idem_key: str,
         payload_hash: str,
         audit: AuditEvent,
+        manifest_hash_value: str = "",
         approval_id: Optional[str] = None,
         redaction: Optional[RedactionRecord] = None,
     ) -> CommitResult:
@@ -679,13 +1017,14 @@ class DbContextStore:
                 c.execute(
                     "INSERT INTO t_context_version (scope, version, ceiling, manifest_hash, created_at) "
                     "VALUES (?,?,?,?,?)",
-                    (scope, manifest.version, manifest.ceiling.value, manifest_hash(manifest), now),
+                    (scope, manifest.version, manifest.ceiling.value,
+                     manifest_hash_value or manifest_hash(manifest), now),
                 )
-                for artifact in manifest.artifacts:
-                    c.execute(
-                        "INSERT INTO t_context_artifact "
-                        "(scope, version, unit_key, role, visibility, status, content_hash) "
-                        "VALUES (?,?,?,?,?,?,?)",
+                c.executemany(
+                    "INSERT INTO t_context_artifact "
+                    "(scope, version, unit_key, role, visibility, status, content_hash) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    [
                         (
                             scope,
                             manifest.version,
@@ -694,25 +1033,31 @@ class DbContextStore:
                             artifact.visibility.value,
                             artifact.status.value,
                             artifact.content_hash,
-                        ),
-                    )
-                for claim in manifest.claims:
-                    c.execute(
-                        "INSERT INTO t_context_claim (scope, version, claim_id, state, evidence_json) "
-                        "VALUES (?,?,?,?,?)",
+                        )
+                        for artifact in manifest.artifacts
+                    ],
+                )
+                c.executemany(
+                    "INSERT INTO t_context_claim "
+                    "(scope, version, claim_id, unit_key, state, evidence_json) "
+                    "VALUES (?,?,?,?,?,?)",
+                    [
                         (
                             scope,
                             manifest.version,
                             claim.id,
+                            claim.unit_key,
                             claim.state.value,
                             json.dumps(list(claim.evidence), ensure_ascii=False),
-                        ),
-                    )
-                for citation in manifest.citations:
-                    c.execute(
-                        "INSERT INTO t_context_citation "
-                        "(scope, version, citation_id, source_ref, source_hash, verified) "
-                        "VALUES (?,?,?,?,?,?)",
+                        )
+                        for claim in manifest.claims
+                    ],
+                )
+                c.executemany(
+                    "INSERT INTO t_context_citation "
+                    "(scope, version, citation_id, source_ref, source_hash, verified) "
+                    "VALUES (?,?,?,?,?,?)",
+                    [
                         (
                             scope,
                             manifest.version,
@@ -720,13 +1065,14 @@ class DbContextStore:
                             citation.source_ref,
                             citation.source_hash,
                             1 if citation.verified else 0,
-                        ),
-                    )
-                for edge in manifest.edges:
-                    c.execute(
-                        "INSERT INTO t_context_edge (scope, version, src, rel, dst) VALUES (?,?,?,?,?)",
-                        (scope, manifest.version, edge.src, edge.rel, edge.dst),
-                    )
+                        )
+                        for citation in manifest.citations
+                    ],
+                )
+                c.executemany(
+                    "INSERT INTO t_context_edge (scope, version, src, rel, dst) VALUES (?,?,?,?,?)",
+                    [(scope, manifest.version, edge.src, edge.rel, edge.dst) for edge in manifest.edges],
+                )
                 c.execute(
                     "INSERT INTO t_context_idem (scope, idem_key, payload_hash, version, created_at) "
                     "VALUES (?,?,?,?,?)",
@@ -1320,15 +1666,20 @@ class DbContextStore:
                     (cutoff_ts,),
                 )
                 removed["t_context_access"] = int(getattr(c, "rowcount", 0) or 0)
-                c.execute(
-                    "DELETE FROM t_context_content WHERE content_hash NOT IN "
-                    "(SELECT DISTINCT content_hash FROM t_context_artifact) "
-                    "AND content_hash NOT IN "
-                    "(SELECT DISTINCT content_hash FROM t_context_staged) "
-                    "AND content_hash NOT IN "
-                    "(SELECT DISTINCT source_hash FROM t_context_citation)",
+                stale_refs = (
+                    "content_hash NOT IN (SELECT DISTINCT content_hash FROM t_context_artifact) "
+                    "AND content_hash NOT IN (SELECT DISTINCT content_hash FROM t_context_staged) "
+                    "AND content_hash NOT IN (SELECT DISTINCT source_hash FROM t_context_citation)"
                 )
+                c.execute(f"SELECT content_hash FROM t_context_content WHERE {stale_refs}")
+                stale_hashes = [str(row[0]) for row in (c.fetchall() or [])]
+                c.execute(f"DELETE FROM t_context_content WHERE {stale_refs}")
                 removed["t_context_content"] = int(getattr(c, "rowcount", 0) or 0)
+                removed["content_hashes"] = stale_hashes
+                c.execute(f"DELETE FROM t_context_search_term WHERE {stale_refs}")
+                removed["t_context_search_term"] = int(getattr(c, "rowcount", 0) or 0)
+                c.execute(f"DELETE FROM t_context_search_doc WHERE {stale_refs}")
+                removed["t_context_search_doc"] = int(getattr(c, "rowcount", 0) or 0)
                 self.db.commit()
             finally:
                 c.close()

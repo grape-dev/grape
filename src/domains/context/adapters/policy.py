@@ -175,8 +175,7 @@ class RepoPolicy:
             return ""
         from src.domains.mgmt.public import session_token_repo_by_session
         try:
-            kind = "takeover" if session_key.startswith("takeover:") else "session"
-            return session_token_repo_by_session(session_key, kind=kind) or ""
+            return session_token_repo_by_session(session_key) or ""
         except Exception as exc:
             log.warning(f"context policy session repo lookup failed: {exc}")
             return ""

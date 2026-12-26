@@ -1832,7 +1832,9 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
             f"**MANDATORY**: Read this SKILL.md with the read tool and strictly follow its instructions (do not skip reading or guess from the name).\n"
             f"If the SKILL.md instructs reading reference files under references/, read them as needed before you proceed.\n"
             f"If the skill directory is empty or files are missing (degraded delivery, see [Skill Materialization Notice] if present), "
-            f"fetch the skill content via `grape skills detail` or the platform skills API instead of proceeding without the skill.\n"
+            f"note that `grape skills detail` returns the SKILL.md body in `content` and a `files` manifest (paths/sizes) without script/reference bodies (`--skill_id` accepts a skill name or id); "
+            f"restore scripts and references from the `zip_url` package in that detail response (download, extract into the skills directory preserving Unix permissions) "
+            f"instead of proceeding without the skill.\n"
             f"Execute the instructions directly - do not analyze or propose; just execute."
         )
 
@@ -1909,7 +1911,9 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
             f"Repository context scope: repo:{repo_key}\n"
             "Published context is available through the HTTP context API "
             "(POST /api/context/resolve, GET /api/context/read, GET /api/context/search, "
-            "GET /api/context/materialize). Context is read through the API, not files."
+            "GET /api/context/materialize). Call POST /api/context/resolve once at task start "
+            "and pass the returned current_version on subsequent read/search/materialize calls. "
+            "Context is read through the API, not files."
         )
     parts.append(_build_output_contract(_rk, has_soul=bool(_soul_text)))
     if _soul_text:

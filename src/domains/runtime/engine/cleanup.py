@@ -423,6 +423,57 @@ def _active_issue_sibling_tasks(repo_key: str, agent_type: str, issue_num,
     return out
 
 
+_MATERIALIZED_WORKDIR_SUBDIRS = (
+    ".skills", ".project-info", ".knowledge", ".org-context", "attachments",
+)
+
+
+def _paths_overlap(one: str, two: str) -> bool:
+    a = os.path.realpath(one).rstrip(os.sep)
+    b = os.path.realpath(two).rstrip(os.sep)
+    if not a or not b:
+        return False
+    return a == b or a.startswith(b + os.sep) or b.startswith(a + os.sep)
+
+
+def workdir_has_active_task(path: str, exclude_task_id: str = "") -> bool:
+    """该目录是否仍被未终态任务引用（任务 cwd 与目录相等或互为子目录）。
+
+    探测失败 fail-closed 返回 True：不确定是否仍有任务引用时保留目录，
+    避免任务执行中途 ``.skills`` 被清理。``exclude_task_id`` 用于任务自身终态
+    清理排除自己（调用清理时自身状态可能尚未落终态）。
+    """
+    if not path:
+        return False
+    ok, cwds = _query_active_task_cwds(exclude_task_id)
+    if not ok:
+        return True
+    return any(_paths_overlap(path, cwd) for cwd in cwds)
+
+
+def drop_task_materialized_dirs(cwd: str, exclude_task_id: str = "") -> bool:
+    """清理工位物化目录；仍被活跃任务引用或探测失败时返回 True 表示保留现场。"""
+    if not cwd or not os.path.isdir(cwd):
+        return False
+    try:
+        if workdir_has_active_task(cwd, exclude_task_id=exclude_task_id or ""):
+            log.info(f"workspace materialized dirs kept: active task reference "
+                     f"path={cwd}")
+            return True
+    except Exception as e:
+        log.warning(f"workspace materialized dirs kept: active task probe error "
+                    f"path={cwd}: {e}")
+        return True
+    for sub in _MATERIALIZED_WORKDIR_SUBDIRS:
+        p = os.path.join(cwd, sub)
+        try:
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+        except Exception as e:
+            log.warning(f"workspace materialized dir cleanup failed path={p}: {e}")
+    return False
+
+
 def _resolve_repo_git_token(repo_key: str) -> str:
     if not repo_key:
         return ""
@@ -2312,6 +2363,12 @@ def _sweep_stale_workspace_repos() -> int:
     if not os.path.isdir(workspace):
         return 0
 
+    active_ok, active_cwds = _query_active_task_cwds()
+    if not active_ok:
+        log.warning("sweeper stale workspace sweep deferred: active-task lookup failed "
+                    "(fail-closed)")
+        return 0
+
     try:
         for owner in os.listdir(workspace):
             owner_dir = os.path.join(workspace, owner)
@@ -2324,6 +2381,8 @@ def _sweep_stale_workspace_repos() -> int:
                 _base_key = f"{owner}/{repo_name}"
                 from src.kernel.repo_key import repo_key_candidates
                 if any(_rk in active_repos for _rk in repo_key_candidates(_base_key)):
+                    continue
+                if any(_paths_overlap(repo_dir, cwd) for cwd in active_cwds):
                     continue
                 issues_root = os.path.join(repo_dir, "issues")
                 has_active_issue = False
@@ -2386,13 +2445,18 @@ def proc_orphan_metrics_snapshot() -> dict:
     return dict(_PROC_ORPHAN_SNAPSHOT)
 
 
-def _query_active_task_cwds() -> tuple[bool, set]:
+def _query_active_task_cwds(exclude_task_id: str = "") -> tuple[bool, set]:
     cwds: set = set()
     try:
         from src.kernel.bulk_read import reader
         placeholders, statuses = _active_task_status_sql()
+        sql = f"SELECT cwd FROM agent_tasks WHERE status IN ({placeholders})"
+        params = list(statuses)
+        if exclude_task_id:
+            sql += " AND id != ?"
+            params.append(str(exclude_task_id))
         with reader() as c:
-            c.execute(f"SELECT cwd FROM agent_tasks WHERE status IN ({placeholders})", statuses)
+            c.execute(sql, tuple(params))
             for row in c.fetchall():
                 if row and row[0]:
                     cwds.add(os.path.realpath(str(row[0])).rstrip(os.sep))
@@ -2400,9 +2464,9 @@ def _query_active_task_cwds() -> tuple[bool, set]:
     except Exception as e:
         from src.kernel.db_errors import missing_schema
         if missing_schema(e):
-            log.warning("sweeper proc-orphan active-task lookup failed (schema lag): %s", e)
+            log.warning("sweeper active-task cwd lookup failed (schema lag): %s", e)
         else:
-            log.warning(f"sweeper proc-orphan active-task lookup failed: {e}")
+            log.warning(f"sweeper active-task cwd lookup failed: {e}")
         return False, cwds
 
 

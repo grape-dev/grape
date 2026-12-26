@@ -562,10 +562,10 @@ async def start_mgmt_tasks(app) -> dict:
                 interval = float(os.environ.get("GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS", "60") or 60)
             except ValueError:
                 interval = 60.0
+            from src.domains.context.scheduler import ContextScheduler
+            scheduler = ContextScheduler()
             while True:
                 try:
-                    from src.domains.context.scheduler import ContextScheduler
-                    scheduler = ContextScheduler()
                     await asyncio.to_thread(scheduler.run_once)
                 except Exception as exc:
                     log.warning(f"context due scan failed: {exc}")
