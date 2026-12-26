@@ -2030,7 +2030,7 @@ def _merge_state_db_and_probe_metrics(metrics: dict) -> None:
 
 def _collect_worker_metrics() -> dict:
     from src.domains.runtime.engine.os_adapter import is_windows, temp_dir as _os_temp
-    metrics = {"cpu_percent": 0.0, "memory_percent": 0.0, "disk_percent": 0.0, "tmp_percent": 0.0, "bandwidth_percent": 0.0, "bandwidth_mbps": 0.0, "load_avg": "", "spec": ""}
+    metrics = {"cpu_percent": 0.0, "memory_percent": 0.0, "disk_percent": 0.0, "tmp_percent": 0.0, "bandwidth_percent": 0.0, "bandwidth_mbps": 0.0, "load_avg": "", "spec": "", "mem_available_mb": None}
 
     if is_windows():
         if not hasattr(_collect_worker_metrics, "_spec"):
@@ -2079,6 +2079,7 @@ def _collect_worker_metrics() -> dict:
                     break
             if len(_vals) == 2 and _vals[1] > 0:
                 metrics["memory_percent"] = round((_vals[1] - _vals[0]) / _vals[1] * 100, 1)
+                metrics["mem_available_mb"] = _vals[0] // 1024
         except Exception:
             pass
 
@@ -2160,6 +2161,8 @@ def _collect_worker_metrics() -> dict:
             sreclaimable = mi.get("SReclaimable", 0)
             used = total_mem - free - buffers - cached - sreclaimable
             metrics["memory_percent"] = round(used / total_mem * 100, 1)
+            if "MemAvailable" in mi:
+                metrics["mem_available_mb"] = mi["MemAvailable"] // (1024 * 1024)
     except Exception:
         pass
 
@@ -5292,11 +5295,14 @@ async def _startup_liveness():
 
 
 async def _presence_heartbeat_loop(client, runtime_ids, interval: float,
-                                   on_heartbeat=None) -> None:
+                                   on_heartbeat=None, busy_slots_fn=None) -> None:
     while True:
         _touch_liveness_heartbeat()
         try:
-            _resp = await client.heartbeat(runtime_ids)
+            _metrics = None
+            if busy_slots_fn is not None:
+                _metrics = {"busy_slots": int(busy_slots_fn())}
+            _resp = await client.heartbeat(runtime_ids, metrics=_metrics)
             if on_heartbeat is not None:
                 on_heartbeat(_resp)
         except Exception as _e:
@@ -5380,6 +5386,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     _stale_tokens: set = set()
     hermes_active_tids = set()
     _requeue_cooldown = {}
+    _busy_log_at = -1.0e9
     _sid_watchdog_last = 0.0
     _workspace_patrol_last = asyncio.get_running_loop().time()
     last_heartbeat = 0.0
@@ -5446,9 +5453,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         asyncio.create_task(_report_replay_loop(client), name="worker-report-replay")
     except Exception as e:
         log.warning(f"start report replay loop failed: {e}")
-    asyncio.create_task(_presence_heartbeat_loop(client, runtime_ids, heartbeat_interval,
-                                                 on_heartbeat=_absorb_wake_claims),
-                        name="worker-presence-heartbeat")
+    asyncio.create_task(_presence_heartbeat_loop(
+        client, runtime_ids, heartbeat_interval,
+        on_heartbeat=_absorb_wake_claims,
+        busy_slots_fn=lambda: min(len(active_sessions), int(max_concurrent))),
+        name="worker-presence-heartbeat")
     heartbeat_fail_streak = 0
     HEARTBEAT_FAIL_THRESHOLD = 3
     RE_REGISTER_INTERVAL = _REREGISTER_INTERVAL
@@ -5505,8 +5514,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         _round_t0 = asyncio.get_running_loop().time()
         _claimed_any = False
         _capacity_skipped = False
+        _busy_this_round = False
         _round_claim_wait = claim_wait_seconds if len(runtime_ids) <= 1 else 0.0
         for rid in _shuffled_rids:
+            if _busy_this_round:
+                break
             try:
                 _claim_resp = None
                 _db_tags = []
@@ -5527,6 +5539,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     continue
                 if not _has_free_slot(engine_by_rid.get(rid, "")):
                     _capacity_skipped = True
+                    if len(active_sessions) >= max_concurrent:
+                        _busy_this_round = True
                     if now - _capacity_warn_at >= _empty_ids_warn_interval_s:
                         _capacity_warn_at = now
                         log.info(
@@ -5642,6 +5656,14 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 log.warning(
                     f"claimed task {tid} cannot execute ({_block_reason}: sessions "
                     f"{len(active_sessions)}/{max_concurrent}), requeue{_pc_hint}")
+                if _block_reason == "worker_capacity":
+                    _busy_this_round = True
+                    _busy_now = asyncio.get_running_loop().time()
+                    if _busy_now - _busy_log_at >= 60.0:
+                        _busy_log_at = _busy_now
+                        log.info(
+                            f"worker busy: slots {len(active_sessions)}/{max_concurrent}, "
+                            f"requeue {tid}")
                 await _requeue_claimed(tid, sid, _WORKER_CAPACITY_QUEUE_REASON,
                                        run_token=_run_token)
                 continue
@@ -6024,6 +6046,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         if now - last_heartbeat >= heartbeat_interval:
             _recent_logs = _collect_recent_logs()
             _metrics = _collect_worker_metrics()
+            _metrics["busy_slots"] = min(len(active_sessions), int(max_concurrent))
             _probe_results = _collect_worker_probe_results()
             ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results)
             _absorb_wake_claims(ok)
@@ -6233,7 +6256,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 else:
                     log.warning(f"sid watchdog: cleaned ghost tid={_tid} sid={_sid} (server status={_state}, no task obj for kill)")
 
-        _idle_interval = _claim_idle_interval(_claimed_any or _capacity_skipped, poll_interval)
+        if _busy_this_round:
+            _idle_interval = max(0.0, float(poll_interval or 0)) * 2
+        else:
+            _idle_interval = _claim_idle_interval(_claimed_any or _capacity_skipped, poll_interval)
         _idle_elapsed = asyncio.get_running_loop().time() - _round_t0
         _idle_sleep = max(0.0, _idle_interval - _idle_elapsed)
         if _wake_event.is_set():

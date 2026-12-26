@@ -1132,7 +1132,7 @@ def requeue_a2a_event_engine_unreachable(
             row = c.execute(
                 "SELECT repo_key, issue_id, agent_type, payload, status, idempotency_key, "
                 "skill FROM events WHERE seq=?", (seq,)).fetchone()
-            if not row or str(row[4] or "") not in ("running", "dispatched"):
+            if not row or str(row[4] or "") not in ("pending", "running", "dispatched"):
                 return {}
             _repo_key, _issue_id, _agent_type, _raw, _status, _ik, _skill = row
             try:
@@ -1185,7 +1185,7 @@ def requeue_a2a_event_engine_unreachable(
             c.execute(
                 "UPDATE events SET status='queued', payload=?, result=?, skill=?, "
                 "started_at='', completed_at='', exit_code=NULL "
-                "WHERE seq=? AND status IN ('running','dispatched')",
+                "WHERE seq=? AND status IN ('pending','running','dispatched')",
                 (json.dumps(payload, ensure_ascii=False), result,
                  _effective_skill, seq))
             ok = c.rowcount == 1
@@ -1214,6 +1214,67 @@ def requeue_a2a_event_engine_unreachable(
     return {"queued": True, "queue_seq": seq, "seq": seq,
             "reason": reason, "expires_at": expires_at,
             "dedup_key": _dedup_key, "ttl_seconds": ttl}
+
+
+def defer_event_capacity_busy(seq: int, *, dispatch: dict | None = None,
+                              reason: str = "engine_capacity_busy",
+                              defer_seconds: float = 30,
+                              bump_attempts: bool = False) -> dict:
+    seq = int(seq or 0)
+    if seq <= 0:
+        return {}
+    from datetime import datetime, timedelta, timezone as _tz
+    now = datetime.now(_tz.utc)
+    now_iso = now.isoformat()
+    _defer = max(0.0, float(defer_seconds or 0))
+    next_attempt_at = (now + timedelta(seconds=_defer)).isoformat()
+    expires_at = (now + timedelta(seconds=86400)).isoformat()
+    with db_lock:
+        c = db.cursor()
+        try:
+            row = c.execute(
+                "SELECT payload, status FROM events WHERE seq=?", (seq,)).fetchone()
+            if not row or str(row[1] or "") not in ("pending", "running", "dispatched", "queued"):
+                return {}
+            try:
+                payload = json.loads(row[0] or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_capacity_busy")
+            if not isinstance(qinfo, dict):
+                qinfo = {}
+            qinfo.update({
+                "state": "queued",
+                "reason": reason or "engine_capacity_busy",
+                "dispatch": dict(dispatch or qinfo.get("dispatch") or {}),
+                "enqueued_at": qinfo.get("enqueued_at") or now_iso,
+                "next_attempt_at": next_attempt_at,
+                "attempts": int(qinfo.get("attempts") or 0) + (1 if bump_attempts else 0),
+                "expires_at": qinfo.get("expires_at") or expires_at,
+            })
+            payload["_not_before"] = next_attempt_at
+            payload["_capacity_busy"] = qinfo
+            result = f"[capacity_busy] {reason or 'engine_capacity_busy'}"[:500]
+            c.execute(
+                "UPDATE events SET status='queued', payload=?, result=?, "
+                "started_at='', completed_at='', exit_code=NULL "
+                "WHERE seq=? AND status IN ('pending','running','dispatched','queued')",
+                (json.dumps(payload, ensure_ascii=False), result, seq))
+            if c.rowcount != 1:
+                db.rollback()
+                return {}
+            db.commit()
+            return qinfo
+        except Exception as e:
+            log.warning(f"defer_event_capacity_busy failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception as _swallow_e:
+                log.warning(f"defer_event_capacity_busy: swallowed exception: {_swallow_e}")
+                _record_swallowed("event_store.defer_event_capacity_busy")
+            return {}
 
 
 def mark_a2a_queue_delivered(seq: int) -> bool:
@@ -3043,7 +3104,13 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                     c, seq, status, result=_reason, failure_info=failure_info)
                 _notify_repo, _notify_issue, _notify_agent = _repo_key, _issue_id, _agent_type
             else:
-                if status in _TERMINAL:
+                if status == "skipped":
+                    _now = datetime.now(_tz.utc).isoformat()
+                    c.execute(
+                        "UPDATE events SET status=?, result=?, "
+                        f"exit_code=COALESCE(?, exit_code, 0), {COMPLETED_AT_FILL} WHERE seq=?",
+                        (status, result or "", exit_code, _now, seq))
+                elif status in _TERMINAL:
                     _now = datetime.now(_tz.utc).isoformat()
                     c.execute(
                         f"UPDATE events SET status=?, {COMPLETED_AT_FILL} WHERE seq=?",

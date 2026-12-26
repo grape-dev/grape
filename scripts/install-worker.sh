@@ -1299,6 +1299,7 @@ fi
 
 # ===== 5. 写入接入配置（凭据 + 主系统地址，权限 600）=====
 _MC_LEGACY_DEFAULT=20
+_MC_MIN_CONCURRENT=2
 _MC_BYTES_PER_SLOT_KB=1572864
 _MC_MEMINFO="${_MC_MEMINFO:-/proc/meminfo}"
 _MC_SOURCE_KEY=RUNTIME_MAX_CONCURRENT_SOURCE
@@ -1332,9 +1333,22 @@ _derive_max_concurrent() {
   case "$_mc_kb" in
     ''|*[!0-9]*) printf '%s derived' "$_MC_LEGACY_DEFAULT"; return 0 ;;
   esac
-  _mc=$(( _mc_kb / _MC_BYTES_PER_SLOT_KB ))
-  [ "$_mc" -lt 1 ] && _mc=1
+  _mc_cpu=""
+  if command -v nproc >/dev/null 2>&1; then
+    _mc_cpu="$(nproc 2>/dev/null | tr -d '[:space:]')"
+  fi
+  if [ -z "$_mc_cpu" ] && [ -r /proc/cpuinfo ]; then
+    _mc_cpu="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
+  fi
+  case "$_mc_cpu" in
+    ''|*[!0-9]*) printf '%s derived' "$_MC_LEGACY_DEFAULT"; return 0 ;;
+  esac
+  _mc_mem=$(( _mc_kb / _MC_BYTES_PER_SLOT_KB ))
+  _mc_cpu2=$(( _mc_cpu * 2 ))
+  _mc="$_mc_mem"
+  [ "$_mc_cpu2" -lt "$_mc" ] && _mc="$_mc_cpu2"
   [ "$_mc" -gt "$_MC_LEGACY_DEFAULT" ] && _mc="$_MC_LEGACY_DEFAULT"
+  [ "$_mc" -lt "$_MC_MIN_CONCURRENT" ] && _mc="$_MC_MIN_CONCURRENT"
   printf '%s derived' "$_mc"
 }
 _MC_RESOLVED="$(_derive_max_concurrent)"

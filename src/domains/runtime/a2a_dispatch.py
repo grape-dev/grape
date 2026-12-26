@@ -280,18 +280,44 @@ def _queued_dispatch_response(seq: int, agent_name: str, info: dict, reason: str
 def requeue_a2a_on_engine_unreachable(
         repo_key: str, seq: int, agent_name: str, evt: dict, issue_number="",
         reason: str = "engine_unreachable", runtime_id: int = 0, backend: str = "",
-        skill_name: str = "", skill_id: int = 0, skill_path: str = "") -> dict | None:
+        skill_name: str = "", skill_id: int = 0, skill_path: str = "",
+        defer_seconds: float = 0) -> dict | None:
     from src.domains.runtime.event_store import requeue_a2a_event_engine_unreachable
     info = requeue_a2a_event_engine_unreachable(
         int(seq or 0), reason=reason or "engine_unreachable",
         dispatch_evt=evt if isinstance(evt, dict) else None,
         runtime_id=runtime_id, backend=backend, skill_name=skill_name,
-        skill_id=skill_id, skill_path=skill_path)
+        skill_id=skill_id, skill_path=skill_path, defer_seconds=defer_seconds)
     if not info:
         return None
     return _queued_dispatch_response(
         seq, agent_name, info, reason or "engine_unreachable",
         "目标引擎当前不可达；事件已进入持久排队，引擎恢复后自动续投，无需人工 redispatch")
+
+
+def _a2a_capacity_busy_response(repo_key: str, seq: int, agent_name: str, evt: dict,
+                               issue_number="", reason: str = "engine_capacity_busy",
+                               runtime_id: int = 0, backend: str = "",
+                               skill_name: str = "", skill_id: int = 0,
+                               skill_path: str = "") -> dict:
+    q = requeue_a2a_on_engine_unreachable(
+        repo_key, seq, agent_name, evt, issue_number, reason,
+        runtime_id=runtime_id, backend=backend, skill_name=skill_name,
+        skill_id=skill_id, skill_path=skill_path, defer_seconds=30)
+    if q:
+        return q
+    log.warning(f"A2A #4516: capacity busy requeue failed seq={seq}, skip round")
+    if int(seq or 0) > 0:
+        try:
+            from src.domains.runtime.event_store import update_event_status
+            update_event_status(
+                int(seq), "skipped",
+                result=(f"engine_capacity_busy: {reason}")[:500])
+        except Exception as _ue:
+            log.warning(f"A2A #4516: mark capacity busy skipped failed seq={seq}: {_ue}")
+    return {"status": "skipped", "seq": int(seq or 0),
+            "agent": agent_name, "skipped": "engine_capacity_busy",
+            "reason": reason}
 
 
 def requeue_a2a_on_rate_limited(
@@ -1657,6 +1683,16 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         return {"status": "failed", "seq": int(seq or 0), "agent": agent_name, "error": f"no available engine for agent '{agent_name}' (repo={repository}): 目标引擎不可用，任务未派发，请按失败降级流程处理"}
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode as _is_plugin
     from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
+    if engine_id and engine_id != 0:
+        from src.domains.runtime.pipeline.event_pipeline import _engine_capacity_ok as _a2a_cap_ok
+        if not _a2a_cap_ok(int(engine_id)):
+            _busy_reason = (f"引擎容量超阈值（满载/低内存，engine={engine_id}, "
+                            f"agent={agent_name}），跳过本轮派发等待下一周期")
+            log.info(f"A2A #4516: {_busy_reason}, seq={seq}")
+            return _a2a_capacity_busy_response(
+                repo_key, seq, agent_name, evt, issue_number, _busy_reason,
+                runtime_id=runtime_id, backend=backend,
+                skill_name=skill_name, skill_id=skill_id, skill_path=skill_path)
     if engine_id == 0 and _is_plugin() and get_execution_mode() != EXEC_MODE_DIRECT:
         from src.domains.runtime.pipeline.event_pipeline import _enqueue_pipeline_task
         _be = backend or "opencode"
@@ -1774,6 +1810,15 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 log.info(f"A2A: auto-selected local engine id={engine_id} name={_be}, seq={seq}")
             else:
                 log.info(f"A2A: engine_id=0 no online engine for {agent_name}, seq={seq}, skip")
+                _busy_row = _rt_eng.first_online_runtime(include_capacity_busy=True)
+                if _busy_row:
+                    _busy_reason = (f"所有在线引擎容量超阈值（满载/低内存，agent={agent_name}），"
+                                    f"跳过本轮派发等待下一周期")
+                    log.info(f"A2A #4516: {_busy_reason}, seq={seq}")
+                    return _a2a_capacity_busy_response(
+                        repo_key, seq, agent_name, evt, issue_number, _busy_reason,
+                        runtime_id=runtime_id, backend=backend,
+                        skill_name=skill_name, skill_id=skill_id, skill_path=skill_path)
                 if _requeue_on_engine_unreachable(queue_requested, queue_explicit, from_queue_drain):
                     _q_resp = requeue_a2a_on_engine_unreachable(
                         repo_key, seq, agent_name, evt, issue_number,

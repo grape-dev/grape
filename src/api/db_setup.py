@@ -10762,6 +10762,19 @@ register_migration(
     post_check=_post_node_disk_capacity_columns,
 )
 
+from src.domains.runtime.migrations.node_mem_capacity_columns import (
+    add_node_mem_capacity_columns as _fn_node_mem_capacity_columns,
+    verify_node_mem_capacity_columns as _post_node_mem_capacity_columns,
+)
+register_migration(
+    version="202612260003",
+    name="issue4516-node-mem-capacity-columns",
+    kind="safe",
+    fn=_fn_node_mem_capacity_columns,
+    domains=("runtime",),
+    post_check=_post_node_mem_capacity_columns,
+)
+
 
 from src.domains.runtime.migrations.events_cascade_columns import (
     add_events_cascade_columns as _fn_events_cascade_columns,
