@@ -3644,6 +3644,7 @@ _ANY_QUERIES: dict[str, str] = {
     'issue_status_sync': "UPDATE issue SET status=? WHERE repo_key=? AND issue_number=? AND status NOT IN ('completed','cancelled','awaiting_input','pending_review','failed')",
     'issue_status_stage_write': "UPDATE issue SET status=COALESCE(?, status), stage=COALESCE(?, stage), owner_agent=COALESCE(NULLIF(?,''), owner_agent), completed_at=CASE WHEN ?=1 THEN NULL WHEN ? IN ('completed','cancelled') THEN datetime('now') ELSE completed_at END, completed_reason=CASE WHEN ?=1 THEN NULL WHEN ? IN ('completed','cancelled') AND ? IS NOT NULL THEN ? ELSE completed_reason END, updated_at=datetime('now') WHERE repo_key=? AND issue_number=?",
     'issue_status_stage_write_guarded': "UPDATE issue SET status=COALESCE(?, status), stage=COALESCE(?, stage), owner_agent=COALESCE(NULLIF(?,''), owner_agent), completed_at=CASE WHEN ?=1 THEN NULL WHEN ? IN ('completed','cancelled') THEN datetime('now') ELSE completed_at END, completed_reason=CASE WHEN ?=1 THEN NULL WHEN ? IN ('completed','cancelled') AND ? IS NOT NULL THEN ? ELSE completed_reason END, updated_at=datetime('now') WHERE repo_key=? AND issue_number=? AND status=?",
+    'issue_gate_state_row': 'SELECT status, stage, completed_at FROM issue WHERE repo_key=? AND issue_number=?',
     'issue_agent_session_row': 'SELECT id, runtime_session_id, status, last_active_at, session_engine FROM issue_agent_session WHERE repo_key=? AND agent_type=? AND issue_id=?',
     'issue_agent_session_insert': 'INSERT INTO issue_agent_session (id, repo_key, agent_type, issue_id, runtime_session_id, session_engine, status, last_active_at) VALUES (?,?,?,?,?,?,?,?)',
     'issue_agent_sessions_by_repo': 'SELECT id, repo_key, agent_type, issue_id, runtime_session_id, status, last_active_at, created_at FROM issue_agent_session WHERE repo_key=? ORDER BY last_active_at DESC',
@@ -4296,6 +4297,8 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE repo_key=? AND issue_id IN (?, ?) AND agent_type='qa' "
         "AND (scene_id=? OR scene_id='' OR scene_id IS NULL) "
         "ORDER BY seq DESC LIMIT 1"),
+    "qa_gate_event_created_at": (
+        "SELECT created_at FROM events WHERE seq=? LIMIT 1"),
     "qa_gate_latest_pr_payload": (
         "SELECT payload FROM events WHERE repo_key=? AND issue_id IN (?, ?) "
         "AND event_type IN ('note_hook_pr','pull_request_opened',"

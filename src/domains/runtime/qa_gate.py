@@ -1782,23 +1782,63 @@ def _qa_skipped_degraded(blob: str, structured: dict | None) -> bool:
     return any(_t in _low for _t in _SKIPPED_TERMS)
 
 
-def _issue_terminal_status(repo_key: str, issue_number) -> str:
+def _issue_gate_state(repo_key: str, issue_number) -> tuple[str, str, str] | None:
     _tags = _issue_tags(issue_number)
     if not _tags:
+        return None
+    try:
+        from src.api.session_store import _issue_num_or_ident
+        from src.domains.runtime import public as _runtime_public
+
+        _num = _issue_num_or_ident(_tags[1])
+        if not _num:
+            return None
+        _row = _runtime_public.read_one_any("issue_gate_state_row", (repo_key, _num))
+        if not _row:
+            return None
+        return (str(_row[0] or "").strip().lower(),
+                str(_row[1] or "").strip().lower(),
+                str(_row[2] or "").strip())
+    except Exception as _e:
+        log.warning(f"qa gate: issue state read failed "
+                    f"{repo_key}/#{issue_number}: {_e}")
+        return None
+
+
+def _issue_terminal_status(repo_key: str, issue_number) -> str:
+    _state = _issue_gate_state(repo_key, issue_number)
+    if not _state:
+        return ""
+    _st, _stage, _ = _state
+    if _st in _TERMINAL_ISSUE_STATUSES or _st == "done":
+        return _st
+    if _stage == "done":
+        return "done"
+    return ""
+
+
+def _qa_event_created_at(seq) -> str:
+    try:
+        _seq = int(seq or 0)
+    except (TypeError, ValueError):
+        return ""
+    if _seq <= 0:
         return ""
     try:
-        from src.api.session_store import get_issue_status, get_issue_stage
-        _st = str(get_issue_status(repo_key, _tags[0]) or "").strip().lower()
-        if _st in _TERMINAL_ISSUE_STATUSES:
-            return _st
-        _card = get_issue_stage(repo_key, _tags[0]) or {}
-        if str(_card.get("stage") or "").strip().lower() == "done":
-            return "done"
+        from src.domains.runtime import public as _runtime_public
+        _row = _runtime_public.read_one_any("qa_gate_event_created_at", (_seq,))
+        return str(_row[0] or "").strip() if _row else ""
     except Exception as _e:
-        log.warning(f"qa gate: terminal status read failed "
-                    f"{repo_key}/#{issue_number}: {_e}")
+        log.warning(f"qa gate: qa event time read failed seq={_seq}: {_e}")
         return ""
-    return ""
+
+
+def _time_le(left, right) -> bool:
+    try:
+        from src.kernel.time_utils import parse_event_time
+        return parse_event_time(left) <= parse_event_time(right)
+    except Exception:
+        return str(left or "").strip() <= str(right or "").strip()
 
 
 _INFRA_CAUSE_LABELS = frozenset(("sandbox_evict", "engine_crash", "daemon_shutdown"))
@@ -2065,7 +2105,15 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
         if not _issue_tags(issue_number):
             return _result
         _result["qa_present"] = pipeline_has_qa_node(repo_key, issue_number)
-        _terminal = _issue_terminal_status(repo_key, issue_number)
+        _state = _issue_gate_state(repo_key, issue_number)
+        _completed_at = _state[2] if _state else ""
+        _terminal = ""
+        if _state:
+            _row_status, _row_stage, _ = _state
+            if _row_status in _TERMINAL_ISSUE_STATUSES or _row_status == "done":
+                _terminal = _row_status
+            elif _row_stage == "done":
+                _terminal = "done"
         if _terminal:
             _result["terminal"] = True
             _result["conclusion"] = _result["verdict"] = SKIPPED_TERMINAL
@@ -2081,6 +2129,14 @@ def qa_gate_check(repo_key: str, issue_number) -> dict:
         _result.update(event_seq=_evt.get("seq") or 0, status=_evt.get("status") or "",
                        reviewed_head=_evt.get("reviewed_head") or "",
                        pr_number=_evt.get("pr_number") or 0)
+        if _completed_at:
+            _qa_created = _qa_event_created_at(_result["event_seq"])
+            if _qa_created and _time_le(_qa_created, _completed_at):
+                _result["reason"] = (f"latest qa event older than issue completion "
+                                     f"(qa={_qa_created}, completed={_completed_at})")
+                log.info(f"qa gate: stale qa event skipped {repo_key}/#{issue_number} "
+                         f"(seq={_result['event_seq']})")
+                return _result
         _eval = evaluate_qa_conclusion(
             _result["status"], _evt.get("result") or "",
             structured=_evt.get("structured"),
