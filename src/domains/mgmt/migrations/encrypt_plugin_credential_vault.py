@@ -1,0 +1,15 @@
+from __future__ import annotations
+
+
+def encrypt_plugin_credential_vault(dry_run: bool = False) -> dict:
+    from src.domains.mgmt.auth.vault import migrate_plaintext_secrets
+    return migrate_plaintext_secrets(dry_run=dry_run)
+
+
+MIGRATION = {
+    "version": "202612260001",
+    "name": "encrypt-plugin-credential-vault-secrets",
+    "kind": "backfill",
+    "fn": encrypt_plugin_credential_vault,
+    "domains": ("mgmt",),
+}
