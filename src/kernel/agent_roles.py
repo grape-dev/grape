@@ -100,6 +100,51 @@ def resolve_agent_meta(data, agent_type):
     return {}
 
 
+_NON_ROLE_AGENT_NAMES = {"chat": "Chat Agent"}
+
+
+def load_agent_description():
+    import json
+    import os
+    from src.kernel.config import CONFIG_DIR
+
+    path = os.path.join(CONFIG_DIR, "agent-description.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def agent_meta_name(value, data=None):
+    if data is None:
+        data = load_agent_description()
+    meta = resolve_agent_meta(data, to_role(value))
+    name = meta.get("name") if isinstance(meta, dict) else ""
+    return name.strip() if isinstance(name, str) else ""
+
+
+def agent_meta_description(value, data=None):
+    if data is None:
+        data = load_agent_description()
+    meta = resolve_agent_meta(data, to_role(value))
+    desc = meta.get("description") if isinstance(meta, dict) else ""
+    return desc.strip() if isinstance(desc, str) else ""
+
+
+def agent_display_name(value, data=None):
+    if data is None:
+        data = load_agent_description()
+    name = agent_meta_name(value, data)
+    if name:
+        return name
+    role = to_role(value)
+    if isinstance(role, str) and role in _NON_ROLE_AGENT_NAMES:
+        return _NON_ROLE_AGENT_NAMES[role]
+    return role
+
+
 def is_deploy_target_node(node) -> bool:
     if not isinstance(node, dict):
         return False
