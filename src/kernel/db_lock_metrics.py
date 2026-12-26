@@ -93,6 +93,34 @@ def hold_max_s() -> float:
     return _env_float(HOLD_MAX_ENV, 5.0)
 
 
+OWNER_HOLD_MAX_ENV = "DB_LOCK_OWNER_HOLD_MAX_S"
+OWNER_HOLD_MAX_DEFAULT = "/api/dashboard/ops/overview=3"
+
+
+def owner_hold_max_overrides() -> dict[str, float]:
+    raw = os.environ.get(OWNER_HOLD_MAX_ENV, OWNER_HOLD_MAX_DEFAULT)
+    out: dict[str, float] = {}
+    for item in str(raw or "").split(","):
+        owner, sep, value = item.rpartition("=")
+        if not sep:
+            continue
+        try:
+            out[owner.strip()] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def hold_max_for_owner(owner: str) -> float:
+    limit = hold_max_s()
+    if limit <= 0:
+        return limit
+    override = owner_hold_max_overrides().get(str(owner or ""))
+    if override is not None:
+        return min(limit, override)
+    return limit
+
+
 BG_ACQUIRE_TIMEOUT_ENV = "DB_LOCK_BG_ACQUIRE_TIMEOUT_S"
 _BG_ACQUIRE_TIMEOUT_DEFAULT_S = 300.0
 LEAK_AUTO_RESET_ENV = "DB_LOCK_LEAK_AUTO_RESET"
@@ -647,7 +675,7 @@ def over_hold_budget(now: float | None = None) -> bool:
 
     供「幂等追加写」在临界区内判断是否降级为无锁短事务。只读快照，不取锁、不 kill。
     """
-    limit = hold_max_s()
+    limit = hold_max_for_owner(_owner_key())
     if limit <= 0:
         return False
     now = time.perf_counter() if now is None else float(now)
@@ -1005,7 +1033,7 @@ class TrackedRLock:
                 )
             except Exception as _le:
                 _dbg.debug("db_lock slow-hold log failed: %s", _le)
-        limit = hold_max_s()
+        limit = hold_max_for_owner(st["owner"])
         if limit > 0 and held >= limit:
             if _HOLD_MAX_HITS is not None:
                 try:

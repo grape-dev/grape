@@ -9380,6 +9380,17 @@ def read_health_score(runtime_id: int) -> dict | None:
     return _impl(runtime_id, allow_compute=False)
 
 
+def get_health_scores(runtime_ids: list[int], force_refresh: bool = False,
+                      allow_compute: bool = True) -> dict[int, dict | None]:
+    """批量获取多个引擎的健康度，转发 runtime.engine.health_scorer.get_health_scores。
+
+    allow_compute=False 只读档不现算，无档返回 None；force_refresh 在只读模式下忽略。
+    """
+    from src.domains.runtime.engine.health_scorer import get_health_scores as _impl
+
+    return _impl(runtime_ids, force_refresh, allow_compute)
+
+
 def reset_health(runtime_id: int) -> dict | None:
     from src.domains.runtime.engine.health_scorer import reset_health as _impl
 

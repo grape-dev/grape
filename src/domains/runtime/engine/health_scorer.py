@@ -1368,6 +1368,7 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
     Issue-P2: 读路径改为读 runtime_health_scores 表（表即缓存）——
     双主天然一致，写路径（任务终态触发 / 5min 定时扫描）负责现算落表。
     force_refresh=True 仍强制现算（管理端详情查询用）。
+    allow_compute=False 时忽略 force_refresh，仅读档不现算。
     表中无记录（全新引擎 / 服务刚迁移）→ 现算一条落表。
     allow_compute=False：只读查询路径（如 GET engine-status）——无档时返回 None，
     不触发 _compute_and_persist 的现算落表副作用（Issue #3508 复审）。
@@ -1379,7 +1380,7 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
     """
     if not runtime_id:
         return _empty_score(0)
-    if not force_refresh:
+    if not force_refresh or not allow_compute:
         _use_legacy = _legacy_read_active()
         _cols = _SCORE_READ_COLS_LEGACY if _use_legacy else _SCORE_READ_COLS
         try:
@@ -1422,14 +1423,18 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
     return _compute_and_persist(runtime_id)
 
 
-def get_health_scores(runtime_ids: list[int], force_refresh: bool = False) -> dict[int, dict]:
+def get_health_scores(runtime_ids: list[int], force_refresh: bool = False,
+                      allow_compute: bool = True) -> dict[int, dict | None]:
     """批量获取多个引擎的健康度。返回 {runtime_id: health_data}。
 
     Issue #6864：列表/总览路径（如 get_all_health_scores、引擎列表）逐台调
     get_health_score 会把 N 次 runtime_health_scores 读 + N 次 session 态读
     全排进全局 db_lock（实测 340 台 → 340 次/请求）。这里一次 IN 取档、
     一次 session_states 批量取 session 态；无行/读失败的 id 回落单条路径，
-    返回口径与逐台调用完全一致。force_refresh 维持逐台现算。
+    返回口径与逐台调用完全一致。force_refresh 维持逐台现算（allow_compute=False
+    时忽略，仅批量读档）。
+    allow_compute=False：只读消费路径（如 ops/overview）——无档返回 None，
+    不触发现算落表。
     """
     from src.domains.runtime.engine.session_guard import (
         normalize_runtime_ids, session_states,
@@ -1438,7 +1443,7 @@ def get_health_scores(runtime_ids: list[int], force_refresh: bool = False) -> di
     ids = normalize_runtime_ids(runtime_ids)
     if not ids:
         return {}
-    if force_refresh:
+    if force_refresh and allow_compute:
         return {rid: get_health_score(rid, force_refresh=True) for rid in ids}
     session_map = {}
     try:
@@ -1479,7 +1484,10 @@ def get_health_scores(runtime_ids: list[int], force_refresh: bool = False) -> di
     for rid in ids:
         row = rows.get(rid)
         if row is None:
-            result[rid] = get_health_score(rid) or _empty_score(rid)
+            if allow_compute:
+                result[rid] = get_health_score(rid) or _empty_score(rid)
+            else:
+                result[rid] = None
             continue
         sess = session_map.get(rid) if isinstance(session_map, dict) else None
         result[rid] = _score_row_to_dict(rid, row, cols,
@@ -1565,6 +1573,7 @@ def best_fallback(runtime_ids: list[int], force_refresh: bool = False) -> int | 
     if not runtime_ids:
         return None
     scores = get_health_scores(runtime_ids, force_refresh=force_refresh)
+    scores = {rid: data for rid, data in scores.items() if isinstance(data, dict)}
     if not scores:
         return None
     best_rid = max(scores.keys(), key=lambda rid: scores[rid]["health_score"])
@@ -1693,7 +1702,12 @@ def get_all_health_scores(force_refresh: bool = False) -> list[dict]:
         log.warning(f"health_scorer: get_all_health_scores failed: {e}")
         return []
     scores = get_health_scores(rids, force_refresh=force_refresh)
-    return [scores[rid] for rid in rids if rid in scores]
+    out = []
+    for rid in rids:
+        data = scores.get(rid)
+        if isinstance(data, dict):
+            out.append(data)
+    return out
 
 
 
