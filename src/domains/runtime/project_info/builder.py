@@ -67,6 +67,10 @@ def _set_degraded_reasons(meta: dict, reasons: list):
 _SECTION_CAP = int(os.environ.get("PROJECT_INFO_SECTION_CAP", "3000"))
 _KEY_FILES_CAP = int(os.environ.get("PROJECT_INFO_KEY_FILES_CAP", "8000"))
 _KEY_FILES_MAX_DEPTH = int(os.environ.get("PROJECT_INFO_FILES_MAX_DEPTH", "5"))
+_DOCS_CAP_DEFAULT = 4000
+_DOCS_MAX_SKILL_FILES_DEFAULT = 20
+_DOCS_HEADING_BODY_LINES = 6
+_TRUNC_MARKER = "\n...(已截断，完整内容用 `grape knowledge detail` 获取)"
 _GRAPH_VERSION = 2
 _CODEGRAPH_INDEX_MISSING_MARKERS = (
     "no files indexed", "run codegraph index",
@@ -202,6 +206,9 @@ _CAP_TEMPLATE = """# Project Capabilities: {owner}/{repo}
 
 ## Configuration
 {config}
+
+## 功能与业务规则摘要
+{docs_digest}
 """
 
 
@@ -575,8 +582,30 @@ def _cap(text: str, limit: int, missing_reason: str = "") -> str:
             return f"本节未生成：{missing_reason}"
         return "N/A（无对应内容）"
     if len(text) > limit:
-        return text[:limit] + "\n...(已截断，完整内容用 `grape knowledge detail` 获取)"
+        return text[:limit] + _TRUNC_MARKER
     return text
+
+
+def _docs_cap() -> int:
+    try:
+        return int(os.environ.get("PROJECT_INFO_DOCS_CAP", str(_DOCS_CAP_DEFAULT)))
+    except (TypeError, ValueError):
+        log.warning(
+            f"project-info: invalid PROJECT_INFO_DOCS_CAP "
+            f"{os.environ.get('PROJECT_INFO_DOCS_CAP')!r}, falling back to default {_DOCS_CAP_DEFAULT}")
+        return _DOCS_CAP_DEFAULT
+
+
+def _docs_max_skill_files() -> int:
+    try:
+        return int(os.environ.get("PROJECT_INFO_DOCS_MAX_SKILL_FILES",
+                                  str(_DOCS_MAX_SKILL_FILES_DEFAULT)))
+    except (TypeError, ValueError):
+        log.warning(
+            f"project-info: invalid PROJECT_INFO_DOCS_MAX_SKILL_FILES "
+            f"{os.environ.get('PROJECT_INFO_DOCS_MAX_SKILL_FILES')!r}, "
+            f"falling back to default {_DOCS_MAX_SKILL_FILES_DEFAULT}")
+        return _DOCS_MAX_SKILL_FILES_DEFAULT
 
 
 def _codegraph_explore(work: str, query: str, max_files: int = 10) -> str:
@@ -823,6 +852,13 @@ def _content_text(content) -> str:
     if isinstance(content, dict):
         content = content.get("content", "")
     return content if isinstance(content, str) else ""
+
+
+def _clear_doc_digest_meta(meta: dict) -> None:
+    meta.pop("doc_sources", None)
+    counts = meta.get("sections_char_counts")
+    if isinstance(counts, dict):
+        counts.pop("caps_docs", None)
 
 
 def _mark_degraded(meta: dict, code: str, detail: str, stage: str,
@@ -1277,11 +1313,108 @@ def _build_graph_md(repo_key: str, meta: dict, arch: str, modules: str, chains: 
     return _degraded_banner(meta, True) + content if meta.get("degraded") else content
 
 
+def _split_docs_file(text: str) -> list:
+    lines_in = [l.rstrip() for l in (text or "").splitlines()]
+    body_n = _DOCS_HEADING_BODY_LINES
+    heads = [(i, l) for i, l in enumerate(lines_in)
+             if l.startswith("# ") or l.startswith("## ")]
+    if not heads:
+        body = [l for l in lines_in if l.strip()]
+        out = ["（无标题，取首段，inferred）"] + body[:body_n]
+        if len(body) > body_n:
+            out.append("...（该节后续内容省略）")
+        return out
+    out = []
+    for idx, (i, h) in enumerate(heads):
+        if h.startswith("# "):
+            out.append("#### " + h[2:])
+        else:
+            out.append("##### " + h[3:])
+        end = heads[idx + 1][0] if idx + 1 < len(heads) else len(lines_in)
+        body = [l for l in lines_in[i + 1:end] if l.strip()]
+        out.extend(body[:body_n])
+        if len(body) > body_n:
+            out.append("...（该节后续内容省略）")
+    return out
+
+
+def _doc_digests(work: str) -> tuple[str, dict]:
+    sources: list[str] = []
+    skipped: list[str] = []
+    bits: list[str] = []
+    truncated = False
+    cap = _docs_cap()
+    if work and os.path.isdir(work):
+        readme = os.path.join(work, "README.md")
+        if not os.path.isfile(readme):
+            try:
+                for n in sorted(os.listdir(work)):
+                    if n.upper().startswith("README"):
+                        cand = os.path.join(work, n)
+                        if os.path.isfile(cand):
+                            readme = cand
+                            break
+            except Exception:
+                pass
+        docs = [readme] if os.path.isfile(readme) else []
+        skill_files: list[str] = []
+        try:
+            import glob as _glob
+            skill_files = sorted(_glob.glob(os.path.join(work, "skills", "**", "SKILL.md"), recursive=True))
+        except Exception:
+            skill_files = []
+        max_skill = _docs_max_skill_files()
+        docs += skill_files[:max_skill]
+        if len(skill_files) > max_skill:
+            truncated = True
+        budget = cap
+        for path in docs:
+            if budget <= 0:
+                truncated = True
+                break
+            rel = os.path.relpath(path, work)
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except Exception as e:
+                skipped.append(rel)
+                log.warning(f"project-info: docs digest skip unreadable file {rel}: {e}")
+                continue
+            lines = _split_docs_file(text)
+            block = f"### {rel}\n" + "\n".join(lines)
+            if len(block) > budget:
+                keep = budget - len(_TRUNC_MARKER)
+                block = (block[:keep].rstrip() + _TRUNC_MARKER) if keep > 0 else block[:budget]
+                truncated = True
+            budget -= len(block)
+            sources.append(rel)
+            bits.append(block)
+    digest = "\n\n".join(bits)
+    if digest and len(digest) > cap:
+        keep = cap - len(_TRUNC_MARKER)
+        digest = (digest[:keep].rstrip() + _TRUNC_MARKER) if keep > 0 else digest[:cap]
+        truncated = True
+    doc_sources = {
+        "files": sources,
+        "truncated": truncated,
+        "skipped": skipped,
+        "generated_at": __import__("datetime").datetime.now().astimezone().isoformat(),
+    }
+    return digest, doc_sources
+
+
 def _build_capabilities_md(repo_key: str, meta: dict, tech: str, features: str, api: str,
                            extra: dict | None = None) -> str:
     owner, rname = split_owner_repo(repo_key)
     extra = extra or {}
     _miss = _missing_reason(meta)
+    docs_raw = extra.get("docs_digest")
+    if docs_raw is None:
+        docs_digest = "N/A"
+    elif not (docs_raw or "").strip():
+        docs_digest = "未生成文档摘要：无可读的 README.md 或 skills/**/SKILL.md 文档"
+    else:
+        docs_digest = _cap(docs_raw, _docs_cap(), _miss)
     content = _CAP_TEMPLATE.format(
         owner=owner, repo=rname,
         updated=meta.get("last_updated", ""),
@@ -1292,6 +1425,7 @@ def _build_capabilities_md(repo_key: str, meta: dict, tech: str, features: str, 
         skills_agents=_cap(extra.get("skills_agents"), _SECTION_CAP, _miss),
         data_model=_cap(extra.get("data_model"), _SECTION_CAP, _miss),
         config=_cap(extra.get("config"), _SECTION_CAP, _miss),
+        docs_digest=docs_digest,
     )
     if meta.get("degraded"):
         return _degraded_banner(meta, False) + content
@@ -1301,6 +1435,7 @@ def _build_capabilities_md(repo_key: str, meta: dict, tech: str, features: str, 
 def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew_fn=None) -> dict:
     owner, rname = split_owner_repo(repo_key)
     meta = _read_meta(repo_key)
+    _clear_doc_digest_meta(meta)
     now = __import__("datetime").datetime.now().astimezone().isoformat()
     meta["last_updated"] = now
     _build_start = time.perf_counter()
@@ -1484,6 +1619,11 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         meta["degraded_reason_text"] = ""
         meta["fallback"] = []
         _apply_engine_error(meta, "")
+    if docs_only or not unindexed:
+        docs_digest, doc_sources = _doc_digests(work)
+        meta["doc_sources"] = doc_sources
+    else:
+        docs_digest = None
     meta["sections_available"] = _sections_available(
         {"architecture": arch, "modules": modules, "chains": chains,
          "background_jobs": bg, "error_handling": errh, "auth_security": auth,
@@ -1498,9 +1638,12 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         "caps_tech": len(tech), "caps_features": len(features), "caps_api": len(api),
         "caps_integ": len(integ), "caps_dmodel": len(dmodel), "caps_cfg": len(cfg),
     }
+    if docs_digest is not None:
+        meta["sections_char_counts"]["caps_docs"] = len(docs_digest)
     _write_meta(repo_key, meta)
     graph_extra = {"background_jobs": bg, "error_handling": errh, "auth_security": auth, "deployment": deploy}
-    caps_extra = {"integrations": integ, "skills_agents": skagents, "data_model": dmodel, "config": cfg}
+    caps_extra = {"integrations": integ, "skills_agents": skagents, "data_model": dmodel,
+                  "config": cfg, "docs_digest": docs_digest}
     _write_file(repo_key, _GRAPH_FILE, _build_graph_md(repo_key, meta, arch, modules, chains, files, graph_extra))
     _write_file(repo_key, _CAP_FILE, _build_capabilities_md(repo_key, meta, tech, features, api, caps_extra))
     if docs_only:
