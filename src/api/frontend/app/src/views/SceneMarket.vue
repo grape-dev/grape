@@ -2099,7 +2099,8 @@ function doExperience(sceneId) {
       step++
     }
   }, 5000)
-  G.API.post('/scenes/market/' + sceneId + '/experience', {}, 300000)
+  // 五源注释：1.来源=场景体验 API 超时 2.约束=后端场景部署可达数分钟 3.影响=体验超时后用户重试 4.回退=无env覆盖 5.定案=<undecided: 需实测场景体验 p99>
+  G.API.post('/scenes/market/' + sceneId + '/experience', {}, Number(import.meta.env.VITE_SCENE_EXPERIENCE_TIMEOUT_MS) || null)  // null=无超时 // <undecided: pending-values>
     .then(function (r) {
       clearInterval(expTimer)
       setProgress(100, G.I18N.t('templates.progress_done') || '完成')

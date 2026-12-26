@@ -950,6 +950,11 @@ def _require_credential(request: Request) -> int:
 
 
 def _credential_max_concurrent(cursor, credential_id) -> int:
+    """凭据的 worker 总并发上限用于回显（0/缺列=不限额，Issue #6734）。
+
+    register/heartbeat/whoami 让 worker 端感知服务端下发的上限；未迁移老库缺列时回退
+    0（不限额），不阻断主链路。
+    """
     try:
         cursor.execute(
             "SELECT COALESCE(max_concurrent, 0) FROM runtime_credentials WHERE id=?",
@@ -2170,6 +2175,7 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+            # Issue #6734：worker（凭据）维度 active/max 与认领链同尺子暴露。
             "worker_active": _dec.get("worker_active"),
             "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,
         }
@@ -2685,6 +2691,9 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
                 _ee_env = {}
     except Exception as _ee_err:
         log.warning(f"runtime_task_env: env_extra merge failed task={task_id}: {_ee_err}")
+    # Issue #6913：任务环境组装是默认未绑定场景（engine_runtime_ids=[]）的实际执行点——
+    # 派发期池为空时 reconcile 无法确定目标，这里按任务的真实 runtime 把节点声明合并进
+    # desired_plugins，覆盖默认配置。失败不阻断 env 下发。
     _scene_6913 = str(env.get("GRAPE_SCENE_ID") or "").strip()
     if _scene_6913 and _task_runtime_id:
         try:
@@ -2692,7 +2701,7 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
             reconcile_declared_plugins(
                 [_task_runtime_id], _scene_6913, repo_key=task_repo_key,
                 agent_type=_task_agent_type, user_id=str(user_id or 0))
-        except Exception as _plg_e:
+        except Exception as _plg_e:  # noqa: BLE001 - 插件 reconcile 失败不得阻断任务执行
             log.warning(f"runtime_task_env plugin reconcile failed for task={task_id}: {_plg_e}")
 
     _llm_payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key)
@@ -3730,6 +3739,8 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
     from src.domains.runtime.engine.env_extra_security import redact_env_extra
     _raw_env = task.get("env_extra") or {}
     _env_extra = redact_env_extra(_raw_env)
+    # Issue #6890：派发期声明注入审计（仅变量名/状态，无值）随快照返回，
+    # 任务卡片据此展示「缺失变量」，而不是等任务执行途中报错。
     from src.domains.runtime.pipeline.dispatch_env_declaration import (
         parse_dispatch_env_audit,
     )
@@ -7022,6 +7033,8 @@ def runtime_tags_probe_signal(body: RuntimeTagsProbeSignalBody,
                 f"scene={body.scene or '-'} code={body.code or '-'}")
     return {"status": "ok"}
 
-from src.domains.runtime.routes import pr_review_anchor as _pr_review_anchor_routes
+# Issue #6859：逐 (repo, PR) 审查锚点读写（GET / PUT /api/runtime/pr-review-anchor）。
+# 并入 runtime.router，使 main/worker 进程与合并契约同时获得该端点，无需各处重复挂载。
+from src.domains.runtime.routes import pr_review_anchor as _pr_review_anchor_routes  # noqa: E402
 
 router.include_router(_pr_review_anchor_routes.router)

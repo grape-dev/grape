@@ -72,6 +72,7 @@ def test_event_pipeline_handoff_forwards_target_fields_and_carried_context(monke
 
 
 def test_mgmt_pipeline_handoff_reverse_proxies_to_event():
+    """Issue #6986：mgmt 路由不再返回 405，而是反代 event 并回传上游结果。"""
     import httpx
     from src.api import pipeline_handoff_proxy as proxy
 

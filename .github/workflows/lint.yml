@@ -1856,6 +1856,14 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_3424_task_env_file.py
 
+      - name: "dsh task-level env file channel regression (issue #7464)"
+        # Issue #7464：dsh 原生后端自报 task_env_file_channel，命中 /KEY|PASSWORD|SECRET|TOKEN/i
+        # 的场景自定义变量经任务级 env 文件下发（父 env 无明文、agent shell 可读、任务结束清理、
+        # 0600）。lint.yml 是逐文件白名单（无目录级兜底），未登记即 CI 零命中：能力位被摘除后
+        # 变量重新被 dsh 清洗的回归不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7464_dsh_task_env_channel.py
+
       - name: "Session tmpdir cross-call persistence regression (issue #6872)"
         # Issue #6872：TASK_TMPDIR/SESSION_DIR 决策并入任务环境文件、经 BASH_ENV 每次
         # shell 调用复校验、tmpfs 判定不依赖沙箱开关、切换/不可切换结构化告警。lint.yml

@@ -448,6 +448,42 @@ def alert_binding_recovered(repo_key: str, scene_id: str, agent_type: str) -> di
     return {"emitted": bool(result.get("emitted"))}
 
 
+def alert_pool_idle_no_claimer(pool_tag: str, repo_key: str, engine_count: int,
+                               idle_count: int, attempt: int, track: str = "id") -> dict:
+    """池内引擎空闲但无 claimer 认领的节流 WARNING/计数（Issue #7625 观测项）。"""
+    now = time.time()
+    key = ("pool_idle", track or "", pool_tag or "", repo_key or "")
+    with _sweep_lock:
+        _prune_sweep_state(_sweep_state, _sweep_evicted, now)
+        st = _sweep_state.get(key)
+        if st is None:
+            st = {"window_start": now, "last_emit": 0.0, "count": 0,
+                  "suppressed": 0, "last_emit_count": 0}
+            _sweep_state[key] = st
+        st["count"] = int(st.get("count") or 0) + 1
+        total = int(st["count"])
+        emitted = now - float(st.get("last_emit") or 0) >= sweep_alert_window()
+        if emitted:
+            suppressed = int(st.get("suppressed") or 0)
+            window_count = total - int(st.get("last_emit_count") or 0)
+            st["last_emit"] = now
+            st["last_emit_count"] = total
+            st["suppressed"] = 0
+        else:
+            st["suppressed"] = int(st.get("suppressed") or 0) + 1
+            suppressed = st["suppressed"]
+            window_count = total - int(st.get("last_emit_count") or 0)
+    if emitted:
+        metrics_binding_inc("pool_idle_no_claimer")
+        log.warning(
+            f"[unclaimed_grace] pool_idle_no_claimer (Issue #7625): track={track} "
+            f"pool_tag={pool_tag or '-'} repo={repo_key or '-'} "
+            f"pool_engines={engine_count} idle_engines={idle_count} attempt={attempt} "
+            f"window_count={window_count} suppressed={suppressed} total_count={total}")
+    return {"emitted": emitted, "window_count": window_count,
+            "suppressed": suppressed, "total_count": total}
+
+
 def sweep_scene_binding_health(force: bool = False) -> dict:
     global _sweep_last_at
     interval = _int_env(_SWEEP_INTERVAL_ENV, 600, 30, 86400)

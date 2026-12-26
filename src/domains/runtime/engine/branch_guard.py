@@ -2153,6 +2153,91 @@ def _record_guard_degraded(reason: str, level: str) -> None:
         return
 
 
+# Issue #7649：worker 启动期依赖预检状态。守卫依赖 distributed_locks 表与 kernel
+# 端口装配；缺失时启动不阻断，但要留下含依赖名的 WARNING 并把守卫标为不可用，
+# 由 /health、/health/realtime 等诊断面读取，避免依赖缺失只表现为一次不知情的 fail-open。
+GUARD_DEPENDENCY_PORTS = ("pipeline",)
+GUARD_DEPENDENCY_STATE: dict = {
+    "checked": False, "available": None, "missing": [],
+    "checked_at": "", "reason": "",
+}
+
+
+def _probe_distributed_locks() -> str:
+    """探测 distributed_locks 表可读；返回空串=可读，否则返回依赖名。"""
+    try:
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            cur = db.cursor()
+            cur.execute("SELECT 1 FROM distributed_locks LIMIT 1")
+            cur.fetchone()
+        return ""
+    except Exception as e:  # noqa: BLE001 - 探测失败按依赖缺失上报
+        _safe_debug(f"branch guard distributed_locks probe failed: "
+                    f"{e.__class__.__name__}: {e}")
+        return "distributed_locks"
+
+
+def _probe_guard_ports() -> list[str]:
+    """探测守卫经 kernel 端口调用的原语是否已装配；返回缺失端口名。"""
+    missing = []
+    for name in GUARD_DEPENDENCY_PORTS:
+        try:
+            mod = importlib.import_module(f"src.kernel.ports.{name}")
+            if not mod.is_bound():
+                missing.append(f"kernel-port:{name}")
+        except Exception as e:  # noqa: BLE001 - 导入失败即端口不可用
+            _safe_debug(f"branch guard kernel port probe failed: {name}: "
+                        f"{e.__class__.__name__}: {e}")
+            missing.append(f"kernel-port:{name}")
+    return missing
+
+
+def record_dependency_preflight(missing: list) -> dict:
+    """记录一次依赖预检结果，并在缺失时输出含依赖名的 WARNING。"""
+    missing = [str(m) for m in missing if str(m)]
+    stamp = datetime.now(timezone.utc).isoformat()
+    GUARD_DEPENDENCY_STATE.update({
+        "checked": True,
+        "available": not missing,
+        "missing": missing,
+        "checked_at": stamp,
+        "reason": "" if not missing else ERR_CODE_DEPENDENCY_NOT_ASSEMBLED,
+    })
+    if missing:
+        try:
+            log.warning(
+                "branch guard dependency not assembled: "
+                f"{', '.join(missing)} reason={ERR_CODE_DEPENDENCY_NOT_ASSEMBLED}; "
+                "guard marked unavailable")
+        except Exception:  # noqa: BLE001 - 告警失败不影响启动
+            pass
+    return guard_availability()
+
+
+def dependency_preflight() -> dict:
+    """启动期预检守卫依赖（模块 / distributed_locks 表 / kernel 端口）。"""
+    missing = _missing_hook_deps()
+    lock_missing = _probe_distributed_locks()
+    if lock_missing:
+        missing.append(lock_missing)
+    for port_name in _probe_guard_ports():
+        if port_name not in missing:
+            missing.append(port_name)
+    return record_dependency_preflight(missing)
+
+
+def guard_availability() -> dict:
+    """返回当前记录的守卫依赖可用性（供健康/诊断面读取）。"""
+    return {
+        "checked": bool(GUARD_DEPENDENCY_STATE["checked"]),
+        "available": GUARD_DEPENDENCY_STATE["available"],
+        "missing": list(GUARD_DEPENDENCY_STATE["missing"]),
+        "checked_at": GUARD_DEPENDENCY_STATE["checked_at"],
+        "reason": GUARD_DEPENDENCY_STATE["reason"],
+    }
+
+
 def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）",
                *, reason_code: str = "guard_error", stage: str = "",
                port_name: str = "") -> None:

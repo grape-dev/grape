@@ -82,6 +82,8 @@ ROLE_LOCATION_HINTS: tuple[tuple[str, str], ...] = (
     ("/webhook", "event"),
     ("/api/chat", "worker"),
     ("/api/pipeline/handoff", "event"),
+    # Issue #7649：a2a base sha resolve 只读入口挂 worker（比 /api/a2a 更长前缀，优先匹配）。
+    ("/api/a2a/base-sha", "worker"),
     ("/api/a2a", "event"),
     ("/api/dashboard", "insight"),
     ("/api/obs", "insight"),

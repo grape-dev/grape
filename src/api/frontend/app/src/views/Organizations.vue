@@ -1245,7 +1245,8 @@ const addMemberForm = reactive({ username: '', role: 'member', additional_roles:
 const editForm = reactive({
   name: '',
   description: '',
-  max_repos: 20,
+  // 五源注释：1.来源=组织最大仓库数默认值 2.约束=后端 org max_repos 列 3.影响=新组织初始上限 4.回退=后端可覆盖 5.定案=<undecided: 需产品确认默认>
+  max_repos: Number(import.meta.env.VITE_ORG_DEFAULT_MAX_REPOS) || null,  // null=无默认，用户须填 // <undecided: pending-values>
   isPersonal: false,
 })
 

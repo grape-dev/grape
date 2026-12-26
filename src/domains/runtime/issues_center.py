@@ -1325,6 +1325,55 @@ def _set_issue_pending_review(repo_key: str, issue_number: int,
     return _changed
 
 
+def register_issue_review_points(repo_key: str, issue_number: int,
+                                 review_points: str = "",
+                                 references: str = "") -> tuple[str, str, bool]:
+    """只登记审核点内容，不改变 issue 的 status/stage/owner（Issue #7223）。
+
+    与 ``_set_issue_pending_review_with_prior`` 的区别：那条路径是 review 决策入口，
+    会把处理中状态推进到 ``pending_review``；本函数只刷新 ``review_points`` /
+    ``review_refs`` 快照，供非当前待审核节点 owner 的审查参与方登记质疑。
+
+    返回 ``(prior_status, status, changed)``，语义与置位函数同源：非可审查状态
+    （completed/cancelled 等）与内容等价重复调用均返回 ``changed=False`` 且零写入。
+    """
+    _content = (review_points or "").strip()
+    _refs = (references or "").strip()
+    _prior = ""
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT status, review_points, review_refs FROM issue "
+                "WHERE repo_key=? AND issue_number=?",
+                (repo_key, issue_number))
+            _row = c.fetchone()
+            if not _row:
+                return "", "", False
+            _prior = ((_row[0] or "") or "").strip()
+            if _prior not in _PROGRESS_SOURCE_STATUSES:
+                return _prior, _prior, False
+            _stored = ((_row[1] if _row[1] is not None else "") or "").strip()
+            _stored_refs = ((_row[2] if _row[2] is not None else "") or "").strip()
+            if _stored == _content and _stored_refs == _refs:
+                return _prior, _prior, False
+            c.execute(
+                "UPDATE issue SET " + _PENDING_REVIEW_SNAPSHOT_SET +
+                " WHERE repo_key=? AND issue_number=? AND status=?",
+                (_content, _refs, repo_key, issue_number, _prior))
+            _wrote = c.rowcount
+            _rt_db.commit()
+            _status = _read_issue_status(repo_key, issue_number, c=c)
+        _changed = _wrote > 0
+        if _changed:
+            log.info(f"Issue review points registered: {repo_key}/#{issue_number} "
+                     f"prior={_prior} changed={_changed}")
+        return _prior, _status, _changed
+    except Exception as _e:
+        log.warning(f"register issue review points failed {repo_key}/#{issue_number}: {_e}")
+        return _prior, _prior, False
+
+
 def ensure_pr_subscription_card(repo_key: str, issue_number, scene_id: str = "",
                                 title: str = "", user_id=0, assignee: str = "") -> dict | None:
     _num = str(issue_number or "").strip()
@@ -1361,7 +1410,7 @@ def ensure_pr_subscription_card(repo_key: str, issue_number, scene_id: str = "",
 
 # Issue #7539：failed（失败待恢复）与常规运行态一样可进入 awaiting_input
 # （失败待澄清属合理业务状态），恢复/迁移写审计事件。
-_AWAITING_INPUT_SOURCE_STATUSES = ("active", "processing", FAILED_ISSUE_STATUS)
+_AWAITING_INPUT_SOURCE_STATUSES = ("active", "processing", "pending_review", FAILED_ISSUE_STATUS)
 
 
 def _record_issue_status_transition(repo_key: str, issue_number: int,
@@ -1469,6 +1518,9 @@ def _transition_issue_status(repo_key: str, issue_number: int, *,
     except Exception as e:  # noqa: BLE001 - 异常落回 reason=error，由路由按 5xx 收口
         log.warning(f"{log_label} failed {repo_key}/#{num}: {e}")
         return {**base, "reason": "error"}
+def issue_transition_targets(source_status: str) -> tuple:
+    """返回从 ``source_status`` 可合法迁入的目标态（迁移矩阵正向查询）。"""
+    return _TASK_STATUS_FLOWS.get(str(source_status or "").strip(), ())
 
 
 def declare_issue_awaiting_input(repo_key: str, issue_number,
@@ -1480,6 +1532,9 @@ def declare_issue_awaiting_input(repo_key: str, issue_number,
     「提问即进入等待确认」的服务端落点，与 ``POST /api/issues/{id}/awaiting-input``
     **共用同一实现**（Issue #5454 复审 Standards 1/5）：只做 active/processing/failed →
     awaiting_input 的幂等条件更新，不新增状态枚举；真实变更时补齐 ``conversation_id``
+    **共用同一实现**（Issue #5454 复审 Standards 1/5）：只做矩阵合法来源态
+    （active/processing/pending_review，Issue #6905）→ awaiting_input 的幂等条件
+    更新，不新增状态枚举；真实变更时补齐 ``conversation_id``
     并复用既有实现 ``maybe_notify_review_point_status`` → ``_run_awaiting_notify``
     卡片/会话通知，等待期不推进、不自行收尾。
 
@@ -1491,6 +1546,7 @@ def declare_issue_awaiting_input(repo_key: str, issue_number,
     - ``already_awaiting_input``：已处于 awaiting_input，幂等无需变更；
     - ``terminal_status``：completed/cancelled，已收敛单据不可再迁移；
     - ``not_transitionable``：其余非 active/processing/failed 态，需先按对应流程恢复；
+    - ``not_transitionable``：不在合法来源态的其它态（如 failed），需先重新激活任务；
     - ``missing_repo_or_issue`` / ``missing_questions`` / ``issue_not_found`` / ``error``：
       参数或数据缺失（不改状态，不发通知）。
     """
@@ -1584,10 +1640,20 @@ def reactivate_issue_from_failed(repo_key: str, issue_number: int,
     return {"changed": True, "status": status,
             "current_status": status,
             "prev_status": FAILED_ISSUE_STATUS, "reason": ""}
-
-
 def reactivate_issue(repo_key: str, issue_number, operator_id=0,
                      operator: str = "") -> dict:
+    """中转/失败态回迁可处理态 ``processing``（幂等，复用既有单一迁移实现）。
+
+    合法来源态取迁移矩阵 ``issue_transition_sources("processing")``：awaiting_input /
+    pending_review 复用 ``_resume_issue_waiting``（含 pending_review 的 stage 回落），
+    failed 复用 ``resume_issue_from_failed``；两者最终都落到 ``_resume_issue_rows``
+    的条件更新，不另写一份迁移 SQL。completed/cancelled 等终态拒绝且不写状态。
+
+    返回 ``{"changed", "status", "reason"}``：
+    ``""`` 真实迁移、``already_active``（active/processing 幂等）、``terminal_status``、
+    ``terminal_delivery_suppressed``（交付终态 PR merged + Issue closed 抑制回迁）、
+    ``not_transitionable``、``issue_not_found``、``missing_repo_or_issue``、``error``。
+    """
     num = native_issue_number(issue_number)
     if not repo_key or num in ("", None):
         return {"changed": False, "status": "", "reason": "missing_repo_or_issue"}
@@ -1605,7 +1671,7 @@ def reactivate_issue(repo_key: str, issue_number, operator_id=0,
             changed = resume_issue_from_failed(repo_key, num)
         else:
             changed = _resume_issue_waiting(repo_key, num)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 与其它迁移入口一致不上抛
         log.warning(f"Issue reactivate failed {repo_key}/#{num}: {e}")
         return {"changed": False, "status": cur, "reason": "error"}
     status = _read_issue_status(repo_key, num) or cur
@@ -1618,11 +1684,15 @@ def reactivate_issue(repo_key: str, issue_number, operator_id=0,
                               "from_status": cur,
                               "to_status": status,
                               "operator": operator or ""})
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - 审计失败不阻断已落地的迁移
             log.warning(f"Issue reactivate audit failed {repo_key}/#{num}: {e}")
         log.info(f"Issue reactivated: {repo_key}/#{num} {cur} -> processing "
                  f"(operator={operator or '-'})")
         return {"changed": True, "status": status, "reason": ""}
+    # 未翻转：交付终态抑制（PR merged + Issue closed）或并发改写。
+    # ``_resume_issue_waiting`` 在交付终态时直接短路（状态仍是 awaiting_input/
+    # pending_review），必须与「来源态本就不支持」区分，否则 409 会把抑制误报为
+    # not_transitionable，给出自指的回迁指引。
     if status in _ISSUE_TERMINAL_STATUSES:
         reason = "terminal_status"
     elif status in _REACTIVATE_IDEMPOTENT_STATUSES:
@@ -1633,6 +1703,9 @@ def reactivate_issue(repo_key: str, issue_number, operator_id=0,
         reason = "not_transitionable"
     return {"changed": False, "status": status, "reason": reason}
 
+# Issue #2381：末节点判据统一口径——`next=="done"` 与空串（无下游）均视为末节点。
+# 此前 _is_last_stage_node 仅认 "done"、_pipeline_last_node_check 同时认 ""，CLI 流水线
+# 末节点 next 为空串时 review-pass 的末节点放宽失效，target=done 恒 noop:not_pending_review。
 _LAST_NODE_NEXT_VALUES = ("done", "")
 
 def _next_is_last_node(next_value) -> bool:
@@ -1994,6 +2067,13 @@ def issue_is_failed_without_active_nodes(repo_key: str, issue_ref) -> bool:
 
 
 def resume_issue_from_failed(repo_key: str, issue_ref) -> bool:
+    """Issue #4238：失败事件重派成功后把需求从 failed 恢复为 processing。
+
+    幂等：仅 failed 命中，其它状态（含并发完成的 completed/cancelled）一律不动。
+    交付终态（PR merged + Issue closed）不恢复：与 ``_resume_issue_waiting`` 共用
+    ``is_issue_delivery_terminal`` 单点判定，否则 failed + 已交付会绕过终态抑制重新
+    进入 processing（Issue #4170 承诺的 delivery-terminal refused）。
+    """
     from src.kernel.issue_ident import card_ident_number
     num = card_ident_number(issue_ref)
     if not num:
@@ -3794,7 +3874,7 @@ _TASK_STATUS_FLOWS = {
     "active": ("processing", "awaiting_input", "pending_review", "cancelled", FAILED_ISSUE_STATUS),
     "processing": ("awaiting_input", "pending_review", "completed", "cancelled", "active", FAILED_ISSUE_STATUS),
     "awaiting_input": ("processing", "pending_review", "cancelled"),
-    "pending_review": ("processing", "completed", "cancelled"),
+    "pending_review": ("processing", "completed", "cancelled", "awaiting_input"),
     "completed": ("pending_review",),
     "cancelled": ("active",),
     # Issue #4238：failed 为可恢复终态，允许回到 processing（重派/恢复）、cancelled（人工取消）
@@ -3807,12 +3887,6 @@ _TASK_STATUS_FLOWS = {
 def issue_transition_sources(target_status: str) -> tuple:
     _t = str(target_status or "").strip()
     return tuple(s for s, targets in _TASK_STATUS_FLOWS.items() if _t in targets)
-
-
-def issue_transition_targets(source_status: str) -> tuple:
-    return _TASK_STATUS_FLOWS.get(str(source_status or "").strip(), ())
-
-
 _REACTIVATABLE_STATUSES = issue_transition_sources("processing")
 _REACTIVATE_IDEMPOTENT_STATUSES = ("active", "processing")
 

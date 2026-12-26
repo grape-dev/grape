@@ -440,6 +440,17 @@ def event_type_from_evt(evt: dict) -> str:
 
 
 def resolve_dispatch_event_type(evt: dict, seq=None, agent_type: str = "") -> str:
+    """派发侧真实事件类型（Issue #6851）：evt → events 行 → 内在来源兜底。
+
+    direct 与 worker（入队/重派）共用的唯一取值口径。evt 缺 ``type``/``event_type``
+    时按 ``seq`` 回查 events 行；chat 任务无事件行，按其内在来源回填 ``chat``，避免
+    DEVOPS_EVENT_TYPE 落空让运行侧反推入口、误判身份。解析不到返回空串，交由
+    executor 契约告警暴露，绝不臆造其它事件类型。
+
+    与运行侧 ``executor._resolve_event_type`` 的分叉：派发侧在**建任务之前**能确认
+    chat 任务的确无事件行，故可按其内在来源回填 ``chat``；运行侧只面对已建任务，
+    无法区分「chat 且快照丢了 chat」与「非 chat 任务丢了值」，故不做该兜底。
+    """
     _et = event_type_from_evt(evt)
     if _et:
         return _et
@@ -447,7 +458,7 @@ def resolve_dispatch_event_type(evt: dict, seq=None, agent_type: str = "") -> st
         try:
             from src.domains.runtime.event_store import event_type_for_seq
             _et = str(event_type_for_seq(seq) or "").strip()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - 查询失败只降级，不阻断派发
             log.warning(f"resolve_dispatch_event_type: events lookup failed seq={seq}: {e}")
         if _et:
             return _et
@@ -1789,6 +1800,17 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         _snap = engine_ref_snapshot(engine_id, "")
     except Exception:
         _snap = (None, "", "")
+    # Issue #3770 审查 R2：写入侧收口——direct 快照行不再落明文 "{}"（命中验收口径
+    # 「非空且非 enc:v1:」）；空对象也落 enc:v1 信封，加密失败降级空串 + 计数
+    # write_refused，绝不回落明文。
+    #
+    # Issue #3905：快照内容不再为空——direct 快照是重派 / 接管 / 超时收口等读侧的唯一
+    # env 来源（worker 侧 decrypt_env_extra(task.env_extra) 直接吃这份快照），写空对象
+    # 等于让整条 issue 任务链在消费端「degraded env」（ACCOUNT / GRAPE_ISSUE_ID /
+    # GRAPE_WORK_BRANCH 全缺）。改为与 build_task_env 同源组装，再补事件级扩展与
+    # Issue/PR 编号（含内部卡片 id），杜绝第二套实现漂移。
+    # Issue #6190 / #6851：事件类型解析（type/event_type → events 行按 seq → chat 内在
+    # 来源），同时用于 env 快照与任务行，避免 DEVOPS_EVENT_TYPE 随复派发丢失。
     _direct_event_type = resolve_dispatch_event_type(evt, seq, agent_type)
     _snapshot_env = {}
     try:
@@ -2993,6 +3015,7 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                 env_extra["GRAPE_REVIEW_HEAD_REF"] = _final_ref
         try:
             from src.kernel.sha_snapshot import (
+                TARGET_BASE_REF_ENV, inject_article_target_branch_env,
                 non_ff_basis, target_base_ref_from_payload,
             )
             _base_sha = (non_ff_basis(_payload)
@@ -3002,8 +3025,12 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
             if _base_sha:
                 env_extra.setdefault("GRAPE_TARGET_BASE_SHA", _base_sha)
             if _base_ref:
-                env_extra.setdefault("GRAPE_TARGET_BASE_REF", _base_ref)
-        except Exception as _base_e:
+                env_extra.setdefault(TARGET_BASE_REF_ENV, _base_ref)
+            inject_article_target_branch_env(
+                env_extra,
+                _base_ref or str(env_extra.get(TARGET_BASE_REF_ENV) or ""),
+            )
+        except Exception as _base_e:  # noqa: BLE001 - 快照缺失不阻断 env 组装
             log.debug(f"Pipeline env: target base sha resolve failed: {_base_e}")
     elif _pr_sub_ctx:
         # #7498(45759)：PR 订阅上下文仍取不到 PR 号（伪 id 也无法反解）→ 显式标注，
@@ -3325,6 +3352,13 @@ def _resolve_task_python() -> str:
 
 
 def _inject_task_python_env(env_extra: dict, agent_type: str = "") -> None:
+    """向 qa 任务 env 注入 GRAPE_PYTHON（Issue #5317，不覆盖显式值）。
+
+    仅 qa 任务需要解释器口径（静态取证脚本 / CI 复算用），避免影响其它 agent 的 env 契约。
+    Issue #6890：派发侧只注入候选路径，存在性/可执行性由执行侧 ``validate_task_interpreter``
+    在真正运行任务的主机上校验——派发主机与 worker/沙箱不一定是同一台，按派发主机判定会
+    误回退到沙箱里不存在的路径。
+    """
     if str(agent_type or "").strip().lower() != "qa":
         return
     from src.domains.runtime.pipeline.dispatch_env_declaration import (
@@ -7045,7 +7079,6 @@ def _stage_dispatch_3(state):
     if not state.skill_name and not state._is_scene_recommend:
         return _PIPELINE_STOP, state
     return _stage_dispatch_4(state)
-
 def _stage_dispatch_4(state):
     if not state.engine_id:
         state._local_off_5294 = _local_engine_hidden_5294()
@@ -8896,6 +8929,13 @@ def _run_card_node_backoff_retry(params: dict) -> bool:
 
 def _reconcile_scene_plugin_declarations(seq, scene_id, agent_type, repo_key,
                                          engine_id, pool_engine_ids, user_id=0):
+    """把场景节点声明的插件合并进本次派发目标 runtime 的期望插件列（Issue #6913）。
+
+    必须在引擎/池最终确定之后调用：智能推荐路径的池在推荐分支才派生，提前调用会
+    漏掉推荐派发的目标。合并幂等且走 CAS，失败不阻断派发主链。目标集为空（默认
+    未绑定场景）时由 reconcile 按角色广播候选解析。返回显式信号
+    ``{"reconciled", "declared_not_loaded"}``，供派发结果留痕。
+    """
     out = {"reconciled": 0, "declared_not_loaded": []}
     if not scene_id:
         return out
@@ -8903,6 +8943,8 @@ def _reconcile_scene_plugin_declarations(seq, scene_id, agent_type, repo_key,
     try:
         from src.domains.runtime.engine.plugin_state import (
             parse_runtime_ids, reconcile_declared_plugins)
+        # parse_runtime_ids 自身接受 JSON 串/列表且丢弃脏条目，不抛异常；
+        # 非法的 engine_id 解析为空后回落 pool_engine_ids，不静默丢掉池目标。
         if engine_id:
             ids = parse_runtime_ids([engine_id])
         if not ids and pool_engine_ids:
@@ -8963,6 +9005,7 @@ def _qa_review_pipeline_dedupe(repo_key: str, seq: int, evt: dict,
                     f"seq={seq} pr=#{_pr}: {e}")
         return {}
     return _out if isinstance(_out, dict) and _out.get("fold") else {}
+
 
 
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
@@ -9353,6 +9396,12 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
 
     try:
         _pool_tag = agent_type if is_plugin_mode() else ""
+        # Issue #5030 / #6190：取键口径统一 type / event_type——从 events 表重建的 evt
+        # 只有 event_type 键，单读 type 会让直派/重派的任务行 event_type 落空，进而使
+        # DEVOPS_EVENT_TYPE 为空（enqueue_task 内部另有按 event_seq 兜底，两者互补）。
+        # Issue #6851：改用统一解析（evt → events 行 → chat 内在来源），把真值同时写进
+        # 任务行与 env 快照，使 direct 与 worker 同源——快照带值后即使任务行/回查都落空，
+        # 运行侧仍能拿到事件类型，不再反推入口。
         _task_event_type = resolve_dispatch_event_type(evt, seq, agent_type)
         if takeover_placeholder:
             from src.domains.runtime.engine.takeover_window import (
@@ -9382,6 +9431,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         if _task_event_type and not takeover_placeholder:
             env_extra["DEVOPS_EVENT_TYPE"] = _task_event_type
         _inject_qa_action_env(env_extra, agent_type, _task_event_type, evt)
+        # Issue #6851：任务行与 env 快照同源写入真实事件类型（空值不写空串，交由
+        # executor 契约告警），worker/direct 直接从快照读取，无需再反查。接管占位
+        # 任务用的是占位事件类型而非真实来源，不写入快照。
+        if _task_event_type and not takeover_placeholder:
+            env_extra["DEVOPS_EVENT_TYPE"] = _task_event_type
         tid = enqueue_task(
             agent_session_id=session.get("id") or "",
             runtime_id=runtime_id,
@@ -9441,6 +9495,11 @@ def _resolve_scene_id(repo_key: str, issue_id: str = "") -> str:
 
 def _apply_dispatch_declaration_tail(env_extra: dict, *, repo_key: str, issue_id: str,
                                      agent_type: str, scene_id: str, fields) -> None:
+    """Issue #6890：在场景注入之后统一执行「声明→注入→校验→审计」。
+
+    部署/模型声明来自场景 custom_fields；组织成对注入按场景归属判定。
+    审计记录（仅变量名/状态）并入同一份快照，任务详情无需回查场景即可展示。
+    """
     from src.domains.runtime.pipeline.dispatch_env_declaration import (
         append_dispatch_env_audit,
         apply_dispatch_env_declarations,
@@ -9470,6 +9529,8 @@ def _apply_dispatch_declaration_tail(env_extra: dict, *, repo_key: str, issue_id
     except Exception as _oae:
         log.warning(f"dispatch env org apply failed scene={scene_id}: {_oae}")
     append_dispatch_env_audit(env_extra, records)
+    # 组装出的 AI_MODELS 携带密钥组件，名字不带敏感后缀，hermes ACP 白名单不会按
+    # GRAPE_/REPO_ 前缀放行；登记到注入侧 allow 清单才能到达执行侧。
     if env_extra.get("AI_MODELS"):
         try:
             import json as _allow_json
@@ -9498,9 +9559,29 @@ def _inject_qa_action_env(env_extra: dict, agent_type: str = "",
         env_extra["RUNTIME_QA_NODE_ACTION"] = act
 
 
+
 def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                       agent_type: str = "", scene_id_override: str = "",
                       target_scene_id: str = "", target_scene_name: str = "") -> None:
+    """注入场景相关环境变量：GRAPE_SCENE_ID + 高级选项 custom_fields（Issue #236 直接注入）。
+
+    值不暴露在 prompt 文本里，agent 通过 printenv / os.environ 直接读取。
+    - GRAPE_SCENE_ID：当前 Issue 绑定的场景标识；未选定注入空串（不回落 default，agent 判「未判定」）。
+    - TARGET_SCENE_ID / TARGET_SCENE（Issue #5984）：PR 订阅派发解析出的「本次回归要验证
+      的目标场景」，仅非空时注入；普通 Issue 派发不传这两个参数 → 不注入，语义不变。
+    - custom_fields：以自定义变量名（name）直接作为环境变量名注入（如 MY_API_KEY=xxx）。
+      注入前做二次冲突/大写校验（兜底存量或旁路数据），冲突项跳过并告警。
+      scope 过滤：字段 scope 含 "all" 或含当前 agent_type 才注入；scope 为空/未传
+      agent_type 时全量注入（保持现状行为）。
+    - scene_id_override（Issue #427）：PR 订阅派发任务的订阅场景。PR 有关联 Issue 时
+      issue_id 会解析为真实 Issue 编号，场景被误判为 Issue 场景，订阅场景 custom_fields
+      （口令/IP 等）全部丢失；显式传入订阅场景（evt._pr_sub_scene_id）短路 issue_id
+      解析。空串/未传 → 回退现有 _resolve_scene_id 逻辑，普通任务零破坏。
+    Issue #6007：订阅场景被重建/删除后，override 旧 id 同样会 404。此处先经注册表
+    统一入口复核并接续同名替代；无法接续时回退普通 Issue 场景解析，绝不注入旧 id。
+    （`reconcile_task_scene_env` 仍跳过 PR 订阅任务：订阅场景语义由订阅配置决定，
+    不按 Issue 归属改写，属本 Issue 范围外的显式豁免，见同名回归用例。）
+    """
     scene_id = ""
     fields: list = []
     try:
@@ -9523,6 +9604,9 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                 env_extra, repo_key=repo_key, issue_id=issue_id,
                 agent_type=agent_type, scene_id="", fields=[])
             return
+        # Issue #2266：组织流水线技能需要 org 上下文（org-intake/org-dispatch 读 ORG_ID）。
+        # 成对注入统一在 _apply_dispatch_declaration_tail 的 apply_org_env 单点完成，此处不再
+        # 重复解析，否则同一份 ORG_ID/GRAPE_ORG_ID 会被写两次、口径分散。
         from src.kernel.scene_custom_env import (
             audit_custom_field_injection,
             is_upper_name,
@@ -9793,6 +9877,7 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
             augment_and_inject_target,
             resolve_dispatch_context,
         )
+        # Issue #6853：Issue 级实现仓声明（carried_context）也要成为目标落点。
         _tctx = resolve_dispatch_context(
             repo_key, issue_id, "", carried=_issue_implementation_repo(repo_key, issue_id))
         _linked = _task_linked_repos(repo_key, issue_id, {}, _tctx)

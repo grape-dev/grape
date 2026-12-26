@@ -137,6 +137,7 @@ from src.domains.runtime.schema_ddl import (
     _AGENT_TASK_COMMIT_BINDINGS_DDL,
     _PR_FAILURE_DISPOSITION_DDL,
     _PR_INTERVENTION_TICKET_DDL,
+    # Issue #6859：逐 (repo, PR) 审查锚点（最近被审 head 持久化）
     _PR_REVIEW_ANCHOR_DDL,
 )
 
@@ -547,6 +548,7 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("grape_t_task_commit_bindings", _AGENT_TASK_COMMIT_BINDINGS_DDL),
     ("grape_t_pr_failure_disposition", _PR_FAILURE_DISPOSITION_DDL),
     ("grape_t_pr_intervention_ticket", _PR_INTERVENTION_TICKET_DDL),
+    # Issue #6859：逐 (repo, PR) 审查锚点表（新装库首跑建表）
     ("grape_t_pr_review_anchor", _PR_REVIEW_ANCHOR_DDL),
 ]
 
@@ -2261,8 +2263,8 @@ _LEGACY_DOMAIN_LABELS = {
     "202611060004": ("runtime",),
     "202611070001": ("runtime",),
     "202611080004": ("runtime",),
-    "202611182015": ("runtime",),
     "202611100001": ("runtime",),
+    "202611182015": ("runtime",),
     "202611110004": ("runtime",),
     "202611110006": ("runtime",),
     "202611130001": ("runtime",),
@@ -3532,6 +3534,11 @@ register_migration(
     fn=_fn_scene_detect_jobs,
     domains=("mgmt",),
 )
+
+from src.domains.mgmt.migrations.scene_detect_jobs_principal import (  # noqa: E402
+    MIGRATION as _M_SCENE_DETECT_JOBS_PRINCIPAL,
+)
+register_migration(**_M_SCENE_DETECT_JOBS_PRINCIPAL)
 
 
 register_migration(
@@ -10732,7 +10739,7 @@ from src.domains.runtime.migrations.vcs_legacy_auth_metrics_columns import (
     verify_vcs_legacy_auth_metrics_columns as _post_vcs_legacy_auth_metrics_columns,
 )
 register_migration(
-    version="202612180001",
+    version="202612180002",
     name="issue7455-vcs-legacy-auth-metrics-columns",
     kind="safe",
     fn=_fn_vcs_legacy_auth_metrics_columns,
@@ -12534,7 +12541,7 @@ register_migration(
 from src.kernel.security_keyring_store import TABLE_DDL as _SECURITY_KEYRING_DDL
 _NEW_TABLES.append(("grape_t_security_keyring", _SECURITY_KEYRING_DDL))
 
-from src.domains.runtime.migrations.runtime_credential_max_concurrent import (
+from src.domains.runtime.migrations.runtime_credential_max_concurrent import (  # noqa: E402
     add_runtime_credential_max_concurrent as _fn_rt_cred_max_concurrent,
     verify_runtime_credential_max_concurrent as _post_rt_cred_max_concurrent,
 )
@@ -12758,3 +12765,8 @@ register_migration(
     fn=_fn_resolve_ghost_firing_events_issue4890,
     post_check=_postcheck_resolve_ghost_firing_events_issue4890,
 )
+
+# ===== Issue #6859：逐 (repo, PR) 审查锚点表（202612160007）=====
+# 锚点持久化「最近被审 head」，独立于工作区、跨会话可读。新装库由 runtime/schema_ddl
+# 的 _PR_REVIEW_ANCHOR_DDL 首跑建表；存量库靠本条登记式迁移补建（IF NOT EXISTS 幂等）。
+# 注册已在上方 line 12530 完成，此处勿重复注册（F1 撞号修复）。

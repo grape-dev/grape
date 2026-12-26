@@ -204,6 +204,7 @@ def test_issue_implementation_repo_without_credential_returns_424(monkeypatch):
 
 
 def test_scope_denial_exposes_member_sources_for_audit(monkeypatch):
+    """Issue #6853：403 诊断带作用域成员及来源，签发/拒绝可审计追溯。"""
     _wire(monkeypatch)
     import src.domains.mgmt.routes.repos as repos_mod
     monkeypatch.setattr(repos_mod, "_session_scene_linked_repo_keys",
@@ -217,6 +218,7 @@ def test_scope_denial_exposes_member_sources_for_audit(monkeypatch):
 
 
 def test_issue_body_declared_target_can_take_git_credential(monkeypatch):
+    """Issue #6853 端到端：正文声明目标仓 → 换券集合纳入 → 目标仓签发成功。"""
     _wire(monkeypatch)
     import src.domains.mgmt.public as mgmt_public
     import src.domains.runtime.public as rt

@@ -41,6 +41,7 @@ grape issues detail --owner {owner} --repo {repo} --number {n} --json-out
 # Issue pipeline（防重复 A2A 检查）
 grape issues pipeline --owner {owner} --repo {repo} --number {n} --json-out
 grape issues pending-review --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"review_points":"PR #N 审查通过，请确认是否合入","references":"PR #N"}'
+grape issues review-points --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"review_points":"PR #N Critical(src/a.py:42)：...","references":"PR #N"}'
 grape issues review-pass --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"target":"done","evidence":"用户确认合入（评论 id）"}'
 grape issues review-reject --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"target":"processing","reason":"用户要求修改：{要点}"}'
 grape issues events --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out | jq -r '.events[] | [.seq,.event_type,.agent_type,.created_at,(.is_agent_conclusion|tostring)] | @tsv' | tail -20

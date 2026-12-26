@@ -871,6 +871,12 @@ def _review_head_sha_from_payload(payload) -> str:
 
 
 def _pr_head_ref_from_payload(payload) -> str:
+    """派发卡片里的 PR head 分支 ref 解析（Issue #6873）。
+
+    优先取派发侧落库的权威字段 ``pr_head_ref`` / ``delivery_ref``；缺省回落到
+    webhook payload 的 ``pull_request.head.ref`` / ``merge_request.source_branch`` /
+    ``object_attributes.source_branch``。取不到返回空串。
+    """
     if not isinstance(payload, dict):
         return ""
     for key in ("pr_head_ref", "delivery_ref"):
@@ -1561,6 +1567,9 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      " no repo worktree in this task — fall back to read-only API evidence;"
                      " the conclusion must record the reviewed head sha and why the checkout"
                      " did not happen.\n")
+    # Issue #6873：coding 承接 PR 优化时必须知道目标 PR head ref——预置 worktree 的
+    # 本地分支名应与之一致；不一致时按 `HEAD:<ref>` 推送，否则会在远端新建游离分支、
+    # PR head 不前进。ref 缺失时由 `pulls get` 的 head.ref 兜底。
     if _review_pr and agent_type == "coding":
         _payload_c = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
         _pr_head_ref_c = _pr_head_ref_from_payload(_payload_c)
@@ -1574,6 +1583,8 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "请按关联仓 worktree 当前实际分支推送（先用 `git branch --show-current` 确认），"
                      "禁止把该 ref 推到关联仓（会在关联仓新建游离分支）。\n")
         parts.append("- push 后以 `grape git-repo pulls get` 复核 head.sha 已前移。\n")
+    # Issue #5514：派发（变基）卡片的目标 base sha 快照。下游 non_ff/conflict
+    # 必须以该快照为基准；实时 tip 推进不得静默推翻已通过的结论。
     _payload_base = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
     _target_base_sha = _target_base_sha_from_payload(_payload_base)
     _target_base_ref = _target_base_ref_from_payload(_payload_base)

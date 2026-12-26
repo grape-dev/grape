@@ -940,6 +940,10 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_read_ledger (
 )
 """
 
+# Issue #6859：逐 (repo_key, pr_number) 的审查锚点表。
+# 持久化「最近一次被审 head sha」，独立于任务工作区、跨会话可读；复评据此做增量
+# diff，任务重建工作区后无需退回首审。唯一键 (repo_key, pr_number) 保证每 PR 一行，
+# 重复 upsert 覆盖同一行；anchor_source/updated_by/updated_at 供来源与写入方追溯。
 _PR_REVIEW_ANCHOR_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_pr_review_anchor (
     repo_key          VARCHAR(255) NOT NULL DEFAULT '',

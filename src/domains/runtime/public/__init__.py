@@ -892,6 +892,11 @@ _CRED_COLS = ("id", "name", "device_name", "scope", "owner_id", "owner_name",
 
 
 def credential_ids_any() -> list[tuple]:
+    """凭据 `(id, status)` 窄列读取（任意拓扑）。
+
+    告警收敛等场景只需判"这个设备还存在吗"，不必拉 `list_credential_rows()` 的整行
+    （含 `spec` 密文）。列序固定 `(id, status)`。
+    """
     with _any_cursor() as c:
         c.execute("SELECT id, status FROM runtime_credentials")
         return [tuple(r) for r in c.fetchall()]
@@ -1791,6 +1796,17 @@ def insert_runtime_credential(token_hash: str, name: str, scope: str, owner_id: 
                               cred_type: str = "worker", platform: str = "",
                               credential_uid: str = "",
                               max_concurrent: int = 0) -> dict[str, Any]:
+    """新建 runtime 凭据。名称全局唯一：撞唯一约束时返回 duplicate（**不抛异常**），
+    调用方据此回 400 —— 若这里抛异常，意图会被当成可重试失败而无限重放。
+
+    org_id 归一（D105 第三批后 TEXT 列）：org_id 列已 TEXT 化（''=未归属哨兵，
+    db_setup 幂等补列 + 迁移 2026111700xx 同形）。「个人设备/未归属组织」空串直存
+    ''；uuid/组织 id 字符串原样存。**不再 int() 强转**——旧 int 列时代空串写 int 会
+    1366 才做的 0 归一，在 TEXT 列上会产出 '0' 脏值：可见性过滤按新口径
+    （org_id in ('', <org uuid>)）比对时 '0' 永不匹配 → 个人组织下 global 凭据
+    全部不可见（s3/s4 生成后页面消失的实测根因）。历史 '0' 行由调用方可见性
+    过滤按哨兵兼容（见 settings 列表端点），本函数不再制造新脏值。
+    """
     _org_val = str(org_id).strip() if str(org_id if org_id is not None else "").strip() not in ("", "None") else ""
     with _any_cursor(write=True) as c:
         try:
@@ -1801,6 +1817,7 @@ def insert_runtime_credential(token_hash: str, name: str, scope: str, owner_id: 
                                ("credential_uid", credential_uid or "")):
                 _rc_cols.append(_col)
                 _rc_vals.append(_val)
+            # Issue #6734：worker 总并发上限；仅显式配置（>0）才写，缺列老库不受影响。
             try:
                 _mc_val = int(max_concurrent or 0)
             except (TypeError, ValueError):
@@ -1858,6 +1875,10 @@ def rename_runtime_credential(cid: str, name: str) -> int:
 
 
 def set_runtime_credential_max_concurrent(cid: str, max_concurrent: int) -> int:
+    """设置 worker（凭据）总并发上限（Issue #6734，仅 active 行），返回受影响行数。
+
+    ``0`` = 不限额；``>=1`` = 同凭据下全部引擎 active 合计上限。
+    """
     with _any_cursor(write=True) as c:
         c.execute("UPDATE runtime_credentials SET max_concurrent=? "
                   "WHERE id=? AND status='active'", (int(max_concurrent), str(cid)))
@@ -2389,11 +2410,18 @@ def set_desired_plugins(runtime_id: int, names: list[str]) -> int:
 
 
 def _desired_plugin_list(raw) -> list[str]:
+    """期望插件列 → 保序去重名称列表（解码单点在 resolver.parse_plugin_names）。"""
     from src.domains.mgmt.plugins.resolver import parse_plugin_names
     return parse_plugin_names(raw)
 
 
 def merge_desired_plugins(runtime_id: int, names: list[str]) -> dict:
+    """CAS 合并期望插件列，保留控制台并发写入的既有声明（Issue #6913）。
+
+    读 current → 追加缺失 → ``UPDATE ... WHERE id=? AND COALESCE(desired_plugins,'')=?``；
+    控制台 PUT 在读取之后改写该列时 rowcount=0，重读重试，杜绝整列覆盖造成的丢失更新。
+    返回 ``{"found", "added", "desired_plugins"}``；行不存在 ``found=False``。
+    """
     import json as _json
     from datetime import datetime, timezone
     rid = int(runtime_id or 0)
@@ -2401,6 +2429,8 @@ def merge_desired_plugins(runtime_id: int, names: list[str]) -> dict:
         return {"found": False, "added": [], "desired_plugins": []}
     wanted = [str(n).strip() for n in (names or []) if str(n or "").strip()]
     current: list[str] = []
+    # 每次 CAS 失败后重新开一条语句读取最新已提交值：MySQL 的 REPEATABLE READ 下
+    # 同一事务内重读只会看到旧快照，必须离开原事务才能真正读到控制台并发写入。
     for _ in range(5):
         row = read_one_any("agent_runtimes_plugin_state", (rid,))
         if not row:
@@ -2423,8 +2453,6 @@ def merge_desired_plugins(runtime_id: int, names: list[str]) -> dict:
             return {"found": True, "added": added, "desired_plugins": merged}
     return {"found": True, "added": [], "desired_plugins": current,
             "error": "cas_conflict"}
-
-
 def purge_runtime_credential(cid: str, detach_sessions: bool = True,
                             drop_capabilities: bool = True) -> dict[str, Any]:
     cid_s = str(cid)
@@ -3221,9 +3249,16 @@ def set_credential_repos(credential_id: int, repo_keys, scope: str = "") -> list
 
 
 def list_runtime_credentials(org_id: str = "", personal_org: bool = True) -> list[dict[str, Any]]:
+    """凭据列表（不含 token_hash/明文）。非个人组织严格按 org_id 过滤，个人组织返回全部。
+
+    返回列与 settings `list_runtime_credentials` 一致；repo_key 由调用方按需转显示值。
+    `repo_keys` 为完整绑定集合（绑定表 ∪ 主仓库，Issue #5237）。
+    """
     _base_cols = ("id, name, device_name, scope, owner_id, owner_name, status, "
                   "last_seen_at, created_at, repo_key")
     _where = ""
+    sql = ("SELECT id, name, device_name, scope, owner_id, owner_name, status, "
+           "last_seen_at, created_at, repo_key, max_concurrent FROM runtime_credentials")
     args: list[Any] = []
     if org_id and not personal_org:
         _where = " WHERE org_id=?"
@@ -3434,8 +3469,11 @@ _ANY_QUERIES: dict[str, str] = {
         "ORDER BY last_active_at DESC, id DESC"),
     'agent_runtime_name_by_uid': "SELECT name FROM agent_runtimes WHERE engine_uid=?",
     'agent_runtime_row_by_uid': "SELECT id, name FROM agent_runtimes WHERE engine_uid=?",
+    # Issue #6913：声明插件 reconcile/信号比对需要的期望插件与角色标签（任意拓扑）。
     'agent_runtimes_plugin_state': (
         "SELECT desired_plugins, agent_tags FROM agent_runtimes WHERE id=?"),
+    # Issue #4045：读路径 uid 重解析命中后回写配置行的 runtime_id。
+    # CAS：带观测到的旧 runtime_id 守卫，防覆盖用户并发 upsert 写入的新值（0 行即放弃）。
     'chat_config_runtime_id_backfill': (
         "UPDATE chat_agent_session SET runtime_id=? WHERE id=? AND runtime_id=?"),
     'chat_config_upsert_uid': (
@@ -3695,6 +3733,9 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE org_id=? ORDER BY id DESC"),
     "runtime_credential_exists": "SELECT id FROM runtime_credentials WHERE id=?",
     "runtime_credential_name_status": "SELECT name, status FROM runtime_credentials WHERE id=?",
+    # 本机指标上报（api/server_tasks.py 的 insight 进程 15s 心跳）：
+    # 原实现在 insight 进程库里直查/直写 runtime 表 → 三库拓扑 1146 被 except 吞成
+    # 「register/upload failed」，本机 device 常量从未登记也从未刷新。
     "runtime_credential_device_id": (
         "SELECT id FROM runtime_credentials WHERE device_name=? AND scope='global' AND status='active' ORDER BY id LIMIT 1"),
     "runtime_credential_device_any_row": (
@@ -7363,7 +7404,7 @@ def alerts_task_waiting_claim(wait_cutoff: str, no_session_cutoff: str = "") -> 
         parse_epoch,
         queue_baseline_epoch,
     )
-    from src.domains.runtime.engine.waiting_claim import serial_holder
+    from src.domains.runtime.engine.waiting_claim import serial_holders
 
     _wait_cut = parse_epoch(wait_cutoff)
     _ns_cut = (parse_epoch(no_session_cutoff)
@@ -7383,6 +7424,11 @@ def alerts_task_waiting_claim(wait_cutoff: str, no_session_cutoff: str = "") -> 
 
         serial_sel = "serial_wait_since" if _has_col("serial_wait_since") else "''"
         try:
+            has_serial = _table_has_column(c, "agent_tasks", "serial_wait_since")
+        except Exception:  # noqa: BLE001 - 旧库缺列按缺失处理（基线回落 created_at）
+            has_serial = False
+        serial_sel = "serial_wait_since" if has_serial else "''"
+        try:
             rows = c.execute(
                 "SELECT id, status, repo_key, created_at, " + serial_sel + ", "
                 + "runtime_session_id FROM agent_tasks"
@@ -7392,8 +7438,11 @@ def alerts_task_waiting_claim(wait_cutoff: str, no_session_cutoff: str = "") -> 
         except Exception as e:
             log.warning(f"alerts_task_waiting_claim: scan failed: {e}")
             return []
+        _rows = rows or []
+        # Issue #7231 R1：一次批量取占槽兄弟，替换逐行 serial_holder 的跨主机往返。
+        holders = serial_holders(c, [str(r[0]) for r in _rows])
         for (tid, status, repo_key, created_at, serial_wait_since,
-             runtime_session_id) in (rows or []):
+             runtime_session_id) in _rows:
             phase, _ = classify_waiting_phase(
                 status=status, runtime_session_id=runtime_session_id, waited_seconds=None)
             if phase == PHASE_CLAIMED_NO_SESSION:
@@ -7405,7 +7454,7 @@ def alerts_task_waiting_claim(wait_cutoff: str, no_session_cutoff: str = "") -> 
             baseline = queue_baseline_epoch(created_at, serial_wait_since)
             if baseline is None or baseline > cutoff:
                 continue
-            _holder = serial_holder(c, tid)
+            _holder = None if holders is None else holders.get(str(tid), "")
             if _holder is None or _holder:
                 continue
             counts[repo_key] = counts.get(repo_key, 0) + 1
@@ -7423,18 +7472,217 @@ def idle_engine_threshold() -> int:
     return int(idle_threshold_seconds())
 
 
+def _triage_fetch_waiting(c, keys: list[str], limit: int, ph: str) -> list[tuple]:
+    """queue_triage 取数层：本页等待任务行（``serial_wait_since`` 缺列时回落 ``''``）。"""
+    try:
+        has_serial = _table_has_column(c, "agent_tasks", "serial_wait_since")
+    except Exception:  # noqa: BLE001 - 旧库缺列按缺失处理
+        has_serial = False
+    serial_sel = "serial_wait_since" if has_serial else "''"
+    try:
+        return c.execute(
+            "SELECT id, status, agent_type, repo_key, runtime_id, created_at, "
+            + serial_sel + ", started_at, runtime_session_id, event_seq "
+            "FROM agent_tasks WHERE repo_key IN (" + ph + ") "
+            "AND status IN ('queued','dispatched') "
+            "AND (started_at IS NULL OR started_at='') "
+            "ORDER BY created_at ASC LIMIT " + str(limit),
+            tuple(keys)).fetchall()
+    except Exception as e:  # noqa: BLE001 - 面板读失败降级为空
+        log.warning(f"queue_triage: waiting task scan failed: {e}")
+        return []
+
+
+def _triage_first_messages_at(c, task_ids: list[str]) -> dict[str, str]:
+    """批量取每个任务的首条消息时间（一条 ``IN`` + ``GROUP BY``，替换逐行往返）。"""
+    tids = [str(t) for t in (task_ids or []) if str(t or "").strip()]
+    if not tids:
+        return {}
+    _ph = ",".join("?" * len(tids))
+    try:
+        rows = c.execute(
+            "SELECT task_id, MIN(created_at) FROM task_messages "
+            "WHERE task_id IN (" + _ph + ") GROUP BY task_id",
+            tuple(tids)).fetchall()
+        return {str(r[0]): str(r[1] or "") for r in (rows or [])}
+    except Exception as e:  # noqa: BLE001 - 与逐行版本一致：读失败按无首条消息
+        log.warning(f"queue_triage: first message scan failed: {e}")
+        return {}
+
+
+def _triage_build_waiting(c, rows, *, now: float, wait_threshold_seconds: int,
+                          no_session_timeout_seconds: int) -> list[dict]:
+    """queue_triage 判定层：批量取占槽兄弟/首条消息后逐行给出等待任务时间线。"""
+    from src.domains.runtime.engine.queue_timeline import (
+        PHASE_CLAIMED_NO_SESSION,
+        build_timeline, classify_waiting_phase, queue_baseline_epoch,
+    )
+    from src.domains.runtime.engine.waiting_claim import serial_holders
+
+    _rows = rows or []
+    tids = [str(r[0]) for r in _rows]
+    # Issue #7231 R1：占槽兄弟与首条消息各一条批量查询，往返次数不再随行数线性增长。
+    holders = serial_holders(c, tids)
+    first_msgs = _triage_first_messages_at(c, tids)
+    waiting: list[dict] = []
+    for (tid, status, agent_type, repo_key, runtime_id, created_at,
+         serial_wait_since, started_at, runtime_session_id,
+         event_seq) in _rows:
+        baseline = queue_baseline_epoch(created_at, serial_wait_since)
+        waited = (None if baseline is None
+                  else int(round(max(0.0, now - baseline))))
+        holder = None if holders is None else holders.get(str(tid), "")
+        phase, breached = classify_waiting_phase(
+            status=status, task_started_at=started_at,
+            runtime_session_id=runtime_session_id, waited_seconds=waited,
+            wait_timeout_seconds=int(wait_threshold_seconds),
+            no_session_timeout_seconds=int(no_session_timeout_seconds),
+            serialized=bool(holder))
+        if holder is None:
+            # 占槽判定不可得（瞬时 DB 错误）：面板不把它画成越界，与 sweeper/告警同口径；
+            # 同一「不可判」事实只留一种表达（与 probe_waiting_claim 一致，phase 置空）。
+            breached = False
+            phase = None
+        timeline = build_timeline(
+            created_at=created_at, serial_wait_since=serial_wait_since,
+            task_started_at=started_at,
+            first_message_at=first_msgs.get(str(tid), ""),
+            now=now)
+        waiting.append({
+            "task_id": str(tid),
+            "status": status,
+            "agent_type": agent_type or "",
+            "repo_key": repo_key or "",
+            "runtime_id": int(runtime_id or 0),
+            "event_seq": int(event_seq or 0),
+            "phase": phase,
+            "breached": bool(breached),
+            "waited_seconds": waited,
+            "threshold_seconds": (int(no_session_timeout_seconds)
+                                  if phase == PHASE_CLAIMED_NO_SESSION
+                                  else int(wait_threshold_seconds)),
+            "serial_holder": holder,
+            **timeline,
+        })
+    return waiting
+
+
+def _triage_idle_runtimes(c, keys: list[str], ph: str, now: float,
+                          idle_threshold_seconds: int, visible_creds,
+                          org_filter: str) -> list[dict]:
+    """queue_triage 聚合层：在线健康、无在飞任务且空闲 ≥ 阈值的引擎。"""
+    from src.domains.runtime.engine.health import derive_runtime_health as _derive_health
+    from src.domains.runtime.engine.queue_timeline import parse_epoch
+    from src.kernel.org_scope import normalize_org_id as _norm_org
+    from src.kernel.task_states import (
+        SLOT_OCCUPYING_TASK_STATUSES, TERMINAL_TASK_STATUSES,
+    )
+
+    # 可见性：凭据绑定的引擎限定在可见凭据内（`credential_id IN`），本机直连引擎
+    # （`credential_id=0`）按 `agent_runtimes.org_id` 归属过滤；不再让空 repo_key 引擎
+    # 跨用户/组织出现。org_id 列缺失（老库迁移未跑）时退化为仅凭据可见性约束。
+    try:
+        _has_runtime_org = _table_has_column(c, "agent_runtimes", "org_id")
+    except Exception:  # noqa: BLE001 - 探测失败按缺列处理
+        _has_runtime_org = False
+    _runtime_cols = ("id, name, display_name, repo_key, credential_id, status, "
+                     "healthy, last_seen_at" + (", org_id" if _has_runtime_org else ""))
+    _cred_ids = sorted({int(x) for x in (visible_creds or [])})
+    _rt_params: list = list(keys)
+    if _cred_ids:
+        _cph = ",".join("?" * len(_cred_ids))
+        _vis_clause = f" AND (credential_id IN ({_cph}) OR COALESCE(credential_id,0)=0)"
+        _rt_params.extend(_cred_ids)
+    else:
+        _vis_clause = " AND COALESCE(credential_id,0)=0"
+    try:
+        _runtimes = c.execute(
+            "SELECT " + _runtime_cols + " FROM agent_runtimes "
+            "WHERE status='online' AND healthy=1 "
+            "AND (repo_key IS NULL OR repo_key='' OR repo_key IN (" + ph + "))"
+            + _vis_clause,
+            tuple(_rt_params)).fetchall()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"queue_triage: runtime scan failed: {e}")
+        _runtimes = []
+    _rids = [int(r[0]) for r in (_runtimes or []) if r and r[0] is not None]
+    _inflight: dict[int, int] = {}
+    _last_done: dict[int, str] = {}
+    # 在飞 = 已占用并发槽的活动态；queued 尚未占槽。与认领侧空槽判定同源
+    # （kernel.task_states.SLOT_OCCUPYING_TASK_STATUSES）。
+    _inflight_statuses = SLOT_OCCUPYING_TASK_STATUSES
+    _terminal_statuses = TERMINAL_TASK_STATUSES
+    if _rids:
+        _rph = ",".join("?" * len(_rids))
+        _iph = ",".join("?" * len(_inflight_statuses))
+        _tph = ",".join("?" * len(_terminal_statuses))
+        try:
+            for rid, n in c.execute(
+                    "SELECT runtime_id, COUNT(*) FROM agent_tasks "
+                    "WHERE runtime_id IN (" + _rph + ") "
+                    "AND status IN (" + _iph + ") "
+                    "GROUP BY runtime_id",
+                    (*_rids, *_inflight_statuses)).fetchall():
+                _inflight[int(rid)] = int(n or 0)
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"queue_triage: inflight scan failed: {e}")
+        try:
+            for rid, last_at in c.execute(
+                    "SELECT runtime_id, MAX(completed_at) FROM agent_tasks "
+                    "WHERE runtime_id IN (" + _rph + ") "
+                    "AND status IN (" + _tph + ") "
+                    "GROUP BY runtime_id",
+                    (*_rids, *_terminal_statuses)).fetchall():
+                if last_at:
+                    _last_done[int(rid)] = str(last_at)
+        except Exception as e:  # noqa: BLE001
+            log.debug(f"queue_triage: last-done scan failed: {e}")
+    idle: list[dict] = []
+    for _row in (_runtimes or []):
+        rid, name, display_name, r_repo, _cid = (
+            _row[0], _row[1], _row[2], _row[3], _row[4])
+        _rstatus, _rlast = _row[5], _row[7]
+        _rorg = _row[8] if _has_runtime_org else ""
+        rid = int(rid)
+        _cid = int(_cid or 0)
+        if _cid:
+            # 远端引擎：在线新鲜度与 overview 同源，reaper 翻 offline 前的窗口内
+            # 不再把 stale 心跳画成 idle（F1）。
+            if _derive_health(str(_rstatus or ""), _rlast, now) != "online":
+                continue
+        elif _has_runtime_org:
+            # 本机直连引擎无凭据可判：按 org 归属。个人口径只见未归属（平台共享）行，
+            # 团队口径可见未归属行与本组织行。
+            _row_org = _norm_org(_rorg)
+            _allowed = (("", org_filter) if org_filter else ("",))
+            if _row_org not in _allowed:
+                continue
+        if _inflight.get(rid, 0) > 0:
+            continue
+        last_at = _last_done.get(rid, "")
+        last_epoch = parse_epoch(last_at)
+        if last_epoch is None:
+            continue  # 无历史终态 → 空闲时长不可判定，不伪造
+        idle_seconds = int(round(max(0.0, now - last_epoch)))
+        if idle_seconds < int(idle_threshold_seconds):
+            continue
+        idle.append({
+            "runtime_id": rid,
+            "name": name or "",
+            "display_name": display_name or "",
+            "repo_key": r_repo or "",
+            "idle_seconds": idle_seconds,
+            "last_task_at": last_at,
+        })
+    return idle
+
+
 def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = None,
                  no_session_timeout_seconds: int | None = None,
                  idle_threshold_seconds: int | None = None, limit: int = 100,
                  now: float | None = None, org_id: str = "", personal_org: bool = True,
                  uname: str = "") -> dict:
     import time as _time
-    from src.domains.runtime.engine.health import derive_runtime_health as _derive_health
-    from src.domains.runtime.engine.queue_timeline import (
-        PHASE_CLAIMED_NO_SESSION,
-        build_timeline, classify_waiting_phase, parse_epoch, queue_baseline_epoch,
-    )
-    from src.domains.runtime.engine.waiting_claim import serial_holder
     from src.kernel.org_scope import normalize_org_id as _norm_org
     from src.kernel.task_states import (
         SLOT_OCCUPYING_TASK_STATUSES, TERMINAL_TASK_STATUSES,
@@ -7484,7 +7732,11 @@ def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = N
         except Exception:
             return ""
 
-    from datetime import datetime as _dt, timezone as _tz
+    # 分页初值集中在 waiting_claim.TRIAGE_LIMIT_{DEFAULT,MAX}，显式参数可覆盖；
+    # 路由层消费同一常量，两层不再各自写死。
+    _limit = max(1, min(int(limit or TRIAGE_LIMIT_DEFAULT), TRIAGE_LIMIT_MAX))
+
+    from datetime import datetime as _dt, timezone as _tz  # noqa: F401 - 局部保持零顶层依赖
     out["generated_at"] = _dt.fromtimestamp(_now, _tz.utc).isoformat()
 
     try:
@@ -7494,6 +7746,14 @@ def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = N
         log.warning(f"queue_triage: credential visibility failed: {e}")
         _visible_creds = []
     _org_filter = "" if personal_org else _norm_org(org_id)
+
+    from src.domains.runtime.engine.queue_timeline import (
+        PHASE_CLAIMED_NO_SESSION,
+        build_timeline, classify_waiting_phase, parse_epoch,
+        queue_baseline_epoch,
+    )
+    from src.domains.runtime.engine.waiting_claim import serial_holder
+    from src.domains.runtime.engine.health import derive_runtime_health as _derive_health
 
     with _any_cursor() as c:
         serial_sel = "serial_wait_since" if _has_col(c, "serial_wait_since") else "''"
@@ -7634,6 +7894,14 @@ def queue_triage(*, repo_keys: list[str], wait_threshold_seconds: int | None = N
                 "idle_seconds": idle_seconds,
                 "last_task_at": last_at,
             })
+        rows = _triage_fetch_waiting(c, _keys, _limit, _ph)
+        out["waiting"] = _triage_build_waiting(
+            c, rows, now=_now,
+            wait_threshold_seconds=int(wait_threshold_seconds),
+            no_session_timeout_seconds=int(no_session_timeout_seconds))
+        out["idle_runtimes"] = _triage_idle_runtimes(
+            c, _keys, _ph, _now, int(idle_threshold_seconds),
+            _visible_creds, _org_filter)
 
     _idle_ids = {r["runtime_id"] for r in out["idle_runtimes"]}
     out["waiting_while_idle"] = [
@@ -8137,6 +8405,13 @@ def task_issue_repo(task_id: str):
 
 def resolve_target_repo_any(repo_key: str, issue_number="", scene_id: str = "",
                             carried: dict | None = None) -> dict:
+    """场景声明的目标实现仓 ``{"repo_key","branch","source"}``（Issue #6471）。
+
+    委托 ``target_repo_dispatch.resolve_target_repo``（唯一解析实现），让跨域调用方
+    （mgmt 换券、api 会话作用域）复用同一解析口径：显式 ``target_repo`` > 标注 role
+    的 ``linked_repos`` > ``carried`` > Issue 正文声明 > 回退宿主仓。解析异常一律
+    回退宿主仓，绝不放宽授权。
+    """
     from src.domains.runtime.engine.target_repo_dispatch import resolve_target_repo
     return resolve_target_repo(repo_key, scene_id, issue_number, carried=carried)
 

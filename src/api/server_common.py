@@ -256,7 +256,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             _pools = pool_stats_all()
         except Exception as _e:
             _pools = [{"error": str(_e)}]
-        return {
+        _resp = {
             "status": "ok",
             "service": service_name,
             "version": CONTRACT_VERSION,
@@ -266,6 +266,13 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             "db_pool": _pools,
             "gsb_selftest": _gsb_selftest_snapshot(),
         }
+        # Issue #7649：启动预检发现守卫依赖缺失时把不可用状态透到健康面，避免
+        # 「依赖缺失只表现为一次 fail-open」无从观测。未预检的进程不注入该字段。
+        _guard = getattr(getattr(request.app, "state", None),
+                         "branch_guard_dependency", None)
+        if _guard is not None:
+            _resp["branch_guard"] = _guard
+        return _resp
 
     if not readiness:
         return
@@ -419,6 +426,11 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             result["knowledge_cache"] = knowledge_cache_stats()
         except Exception as e:
             result["knowledge_cache"] = {"error": str(e)}
+        # Issue #7649：守卫依赖预检结果的诊断视图（未预检的进程不注入）。
+        _guard = getattr(getattr(request.app, "state", None),
+                         "branch_guard_dependency", None)
+        if _guard is not None:
+            result["branch_guard"] = _guard
         return result
 
     @app.get("/metrics")

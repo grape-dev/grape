@@ -593,6 +593,18 @@ def _redact(text, tokens):
     return result
 
 
+def _redact_progress_snapshot(snapshot, tokens):
+    """Issue #7639：progress_snapshot 的字符串字段可能携带原始文本中的 token，
+    需逐字段脱敏；非 dict 或无匹配字段时原样返回。"""
+    if not isinstance(snapshot, dict):
+        return snapshot
+    _snap = dict(snapshot)
+    for _k in ("last_step", "last_text", "summary"):
+        if _k in _snap:
+            _snap[_k] = _redact(_snap.get(_k, ""), tokens)
+    return _snap
+
+
 def _redact_argv(argv, prompt, tokens) -> list:
     """退出证据用 argv 脱敏：先抹掉内联 prompt，再抹敏感 token，最后限长。
 
@@ -1661,9 +1673,13 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
     if _guard_path:
         _task_env_file = _guard_path
 
+    # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
+    # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
     _log_task_env_keys(env, label=label,
                        backend_name=(getattr(backend, "name", "") or ""))
 
+    # Issue #6562：唯一发布点——只认 prepare_env 的返回值（不回读 env），
+    # 避免 prepare_env 失败时把 ambient/上一任务残留的合规文件当凭据。
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
@@ -1699,7 +1715,16 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                     data["input"] = _redact_text(json.dumps(data.get("input", {}), ensure_ascii=False, default=str))
                 yield ("tool_use", data)
             elif evt_type == "tool_result":
-                yield ("tool_result", _redact_text(data))
+                # Issue #7639：dict 契约（text/tool/tool_call_id）逐字段脱敏并保持
+                # dict 透传；直接 str() 会丢 tool_call_id 且把 output 落成字典 repr。
+                if isinstance(data, dict):
+                    for _k in ("text", "content", "tool", "stdout_tail",
+                               "stderr_tail", "summary"):
+                        if _k in data:
+                            data[_k] = _redact_text(data.get(_k, ""))
+                else:
+                    data = _redact_text(data)
+                yield ("tool_result", data)
             elif evt_type == "tool_finish":
                 if isinstance(data, dict):
                     data["text"] = _redact_text(data.get("text", ""))
@@ -1720,6 +1745,13 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                             _pr["stderr_tail"] = _redact_text(_pr.get("stderr_tail", ""))
                             if "summary" in _pr:
                                 _pr["summary"] = _redact_text(_pr.get("summary", ""))
+                    # Issue #7639：progress_snapshot.last_step 等字段可能携带
+                    # 原始文本中的 token，需逐字段脱敏。
+                    _ps = data.get("progress_snapshot")
+                    if isinstance(_ps, dict):
+                        for _k in ("last_step", "last_text", "summary"):
+                            if _k in _ps:
+                                _ps[_k] = _redact_text(_ps.get(_k, ""))
                     try:
                         from src.domains.runtime.engine import engine_exit_evidence as _eee
                         _acp_stderr, _acp_tail, _acp_basis = _acp_exit_evidence(data)
@@ -2045,6 +2077,17 @@ def _grade_contract_vars(env: dict, scope, not_applicable,
 
 
 def _resolve_event_type(event_type: str, env: dict, event_seq: int = 0) -> str:
+    """Issue #6851：任务真实事件类型的统一取值口径（入参 → env 快照 → events 行）。
+
+    派发快照（env_extra）已是同源真值来源，worker 传参为空时不得把它一并抹成空串；
+    两者皆空再按 ``event_seq`` 回查 events 行，覆盖「任务行 event_type 为空」的遗留任务。
+    仍取不到返回空串，交由契约告警暴露，绝不臆造其它事件类型。
+
+    与派发侧 ``event_pipeline.resolve_dispatch_event_type`` 的分叉：本函数运行在已建好
+    任务之后，只认入参/快照/events 行这些可核对来源，不做 chat 内在来源兜底——此刻
+    丢失的 event_type 也可能是非 chat 任务（快照未持久化），据 agent_type 臆造 chat 会把
+    「派发丢值」伪装成正常；chat 的真实来源由派发侧在建任务时按内在来源写入快照。
+    """
     _et = str(event_type or "").strip()
     if not _et:
         _et = str((env or {}).get("DEVOPS_EVENT_TYPE") or "").strip()
@@ -2052,13 +2095,18 @@ def _resolve_event_type(event_type: str, env: dict, event_seq: int = 0) -> str:
         try:
             from src.domains.runtime.event_store import event_type_for_seq
             _et = str(event_type_for_seq(event_seq) or "").strip()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 查询失败只降级，不阻断任务
             log.debug(f"event_type resolve skipped (seq={event_seq}): "
                       f"{type(exc).__name__}: {exc}")
     return _et
 
 
 def _log_task_env_keys(env: dict, label: str = "", backend_name: str = "") -> None:
+    """Issue #6851：任务启动日志记录注入的 env 键集合，供 agent/运维核对派发口径。
+
+    只列键名，敏感键也只留名字、绝不打印值；不阻断执行。缺失契约变量的诊断由
+    ``_apply_runtime_env_contract`` 的告警行负责，本函数只提供可对账的键清单。
+    """
     if not env:
         return
     try:
@@ -2068,7 +2116,7 @@ def _log_task_env_keys(env: dict, label: str = "", backend_name: str = "") -> No
         plain = [k for k in keys if k not in sensitive]
         log.info(f"{label}task env keys (backend={backend_name or '-'}): "
                  f"plain={','.join(plain) or '-'} sensitive={','.join(sensitive) or '-'}")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - 诊断日志失败不阻断执行
         log.debug(f"{label}task env keys log skipped: {type(exc).__name__}: {exc}")
 
 
@@ -2192,6 +2240,29 @@ def _work_branch_missing_block_payload(env: dict, *, label: str = "",
 def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str = "",
                                 repo_key: str = "", label: str = "",
                                 backend_name: str = "", event_seq: int = 0) -> dict:
+    """任务级 env 合并后统一补齐运行时契约变量（Issue #2395 / #4363 / #5030）。
+
+    - DEVOPS_EVENT_TYPE 以本次真实 event_type 为权威值（覆盖 env_extra 中的空串/旧值）；
+    - ACCOUNT 缺失时回退调用方 account，但拒绝把仓库标识（含 `/`/`:`）误当账号；
+    - GRAPE_ISSUE_ID 缺失时按 ISSUE_NUMBER（仓库 Issue 编号）解析内部卡片 id，
+      语义与 ISSUE_NUMBER 区分：前者是 issue 表主键，后者是仓库 Issue 编号；
+    - GRAPE_WORK_BRANCH 缺失/不一致时以场景声明为准补齐并显式告警（Issue #6419，
+      见 ``_injected_wb``/``_declared_wb`` 一致性校验；查询故障经 strict=True 上抛）；
+    - REPO_FULL_NAME/REPO_OWNER/REPO_NAME 逐变量 setdefault 补齐（derive_repo_identity
+      同源派生，不再以 REPO_OWNER 存在性为整块闸门）。
+    - GRAPE_AUTH_READY 不在本函数推导：就绪标记统一由装配入口在凭据就绪后发布
+      （``_publish_auth_ready``），避免同一判据多处实现、语义分叉（#6562）。
+    任一必需变量仍缺失 → WARNING（只列变量名 + 引擎/agent 标签，不打印值），不阻断；
+    Issue #3905 / #6299：非 Issue 域任务（autopilot / chat）只校验 DEVOPS_EVENT_TYPE +
+    ACCOUNT（见 ``_runtime_contract_scope`` 显式 agent_type/label_kind 分级），缺失同时
+    进结构化指标，连续三变量全缺升级 ERROR。
+    Issue #5030：**告警按适用性分级**——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域任务、事件
+    无 issue 行）/卡片未建时视为「不适用」，只打 debug、不计缺失，另记独立结构化计数；
+    其余变量（DEVOPS_EVENT_TYPE / ACCOUNT / 仓库三元组 / GRAPE_WORK_BRANCH）缺失仍打
+    WARNING，文案带 seq / task_id / issue / backend 便于定位。
+    """
+    # Issue #6851：本次真实 event_type 优先，其次 env 快照、最后 events 行按 seq 回查；
+    # 解析结果回写 env，保证 direct 与 worker 两条路径同源同口径。
     event_type = _resolve_event_type(event_type, env, event_seq)
     if event_type:
         env["DEVOPS_EVENT_TYPE"] = event_type
@@ -2323,13 +2394,14 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         env.pop("GRAPE_BASELINE_UNKNOWN", None)
         env.pop("GRAPE_WORK_BRANCH_BLOCKED", None)
     _agent_type = _runtime_agent_type(label)
+    # Issue #6890：解释器路径按「执行侧主机」校验，派发主机与 worker/沙箱可能不同。
     if _agent_type.strip().lower() == "qa":
         try:
             from src.domains.runtime.pipeline.dispatch_env_declaration import (
                 validate_task_interpreter,
             )
             validate_task_interpreter(env, agent_type="qa")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - interpreter check must not block execution
             log.warning(f"{label}runtime env contract: GRAPE_PYTHON validation failed: {exc}")
     _is_chat_context = ((event_type or "").strip().lower() == "chat"
                         or _agent_type == "chat"
@@ -2351,6 +2423,11 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                    f"issue_id={_alert_issue_id or '-'} repo={_alert_repo or '-'} "
                    f"backend={backend_name or '-'} agent_type={_agent_type} "
                    f"event_type={_alert_event_type or '-'}")
+    # Issue #6851：DEVOPS_EVENT_TYPE 是运行侧入口分档的唯一权威来源，缺值不再静默——
+    # 单独打一条稳定可检索的告警（marker=DEVOPS_EVENT_TYPE_MISSING + 任务/事件定位），
+    # 便于按 marker 聚合「哪条派发链路丢了事件类型」。该变量的缺失计数由下方
+    # _record_contract_missing 按 _missing 统一上报，此处不得再单独计数——否则
+    # grape_runtime_env_contract_missing_total{var="DEVOPS_EVENT_TYPE"} 每次 +2。
     _event_type_missing = not (env.get("DEVOPS_EVENT_TYPE") or "").strip()
     if _event_type_missing:
         log.warning(f"{label}DEVOPS_EVENT_TYPE_MISSING: task continues with empty event "
@@ -2360,12 +2437,20 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                   f"({_alert_dims})")
         _record_contract_not_applicable(_skipped, backend_name, label)
     if _missing:
+        # DEVOPS_EVENT_TYPE 缺失已由上面的 marker 行告警，通用缺失行不再重复列出，
+        # 避免同一缺值打两条同义 WARNING；指标与连续全缺判定仍用完整 _missing。
         _listed_missing = ([n for n in _missing if n != "DEVOPS_EVENT_TYPE"]
                            if _event_type_missing else _missing)
         if _listed_missing:
             log.warning(f"{label}runtime env contract missing: "
                         f"missing={','.join(_listed_missing)} "
                         f"({_alert_dims}); task continues with degraded env")
+        # Issue #3905：单行 WARNING 无法聚合/告警 → 结构化计数（backend/agent_type/var）
+        # + 连续三变量全缺升级 ERROR（派发侧整链丢 env 的确定性信号）。
+        # 连续计数只统计 Issue 域任务（autopilot/chat 无 ISSUE 变量，不得稀释告警）。
+        # Issue #5030（PR 审查 Optional）：全缺判定只用 missing（真缺失），条件不适用
+        # 变量已从 missing 排除——若用 absent，PR 伪卡片任务会凑出误报 ERROR，
+        # 稀释「派发整链丢 env」主信号。
         _record_contract_missing(_missing, backend_name, label,
                                  issue_scoped=(_scope == _RUNTIME_CONTRACT_ENV),
                                  dims=_alert_dims)
@@ -2721,8 +2806,27 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                   user_id=user_id, repo_key=repo_key)
     if agent_name:
         env["AGENT_NAME"] = agent_name
+    # Issue #7464：与 ACP 入口同一判据——自报 task_env_file_channel 且有 prepare_env
+    # 钩子的引擎（dsh 原生后端）才分离命中清洗正则的任务级变量；不命中正则的键原样进 env。
+    _file_channel = bool(getattr(backend, "task_env_file_channel", False)
+                         and callable(getattr(backend, "prepare_env", None)))
+    _task_env_items: dict = {}
+    if _file_channel:
+        env_extra, _task_env_items = split_task_env(env_extra)
     if env_extra:
         env.update(env_extra)
+    if _file_channel:
+        try:
+            from ..engine.session_tmpdir import session_tmpdir_fact_items
+            # split_task_env 已把敏感名（含 GRAPE_SESSION_TMP_KEY）挪进 _task_env_items，
+            # 以 items 打底 + env 覆盖才能拿到完整决策视图（同 _stream_acp）。
+            _fact_src = dict(_task_env_items)
+            _fact_src.update(env)
+            for _k, _v in session_tmpdir_fact_items(_fact_src).items():
+                _task_env_items.setdefault(_k, _v)
+        except Exception as _sfe:
+            log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
+    # Issue #7320：临时目录事件按引擎归属。
     env.setdefault("GRAPE_ENGINE_NAME", getattr(backend, "name", "") or "")
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
     sanitize_engine_env(env)
@@ -2744,15 +2848,29 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         if callable(_prepare_env):
             if _auth_state is not None:
                 _auth_state["prepare_env_attempted"] = True
-            _auth_file = _call_prepare_env(_prepare_env, env, cwd)
+            _auth_file = _call_prepare_env(_prepare_env, env, cwd, _task_env_items)
             if _auth_state is not None:
                 _auth_state["auth_file"] = _auth_file
+                # Issue #7464：记下本任务落盘的任务级 env 文件供 finally 显式删（同 _stream_acp）；
+                # 只认本次确有过分离 + 前缀一致 + mtime 不早于本任务起点。
+                if _file_channel:
+                    _candidate = env.get(ENV_FILE_VAR) or ""
+                    if _candidate and os.path.basename(_candidate).startswith(ENV_FILE_PREFIX):
+                        try:
+                            if os.path.getmtime(_candidate) >= _auth_state["started_at"] - 1:
+                                _auth_state["task_env_file"] = _candidate
+                        except OSError as _mtime_err:
+                            log.debug(f"task env file mtime probe skipped: "
+                                      f"{type(_mtime_err).__name__}: {_mtime_err}")
     except Exception as _pe:
         log.warning(f"{label}prepare_env failed: {_pe}")
 
+    # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
+    # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
     _log_task_env_keys(env, label=label,
                        backend_name=(getattr(backend, "name", "") or ""))
 
+    # Issue #6562：唯一发布点（同 _stream_acp）；只认 prepare_env 返回值。
     _publish_auth_ready(env, cwd=cwd, file_channel=_auth_file_channel,
                         auth_file=_auth_file, label=label,
                         backend_name=(getattr(backend, "name", "") or ""))
@@ -3637,7 +3755,8 @@ def _run_once_stream_2(ctx):
                     "stderr": _redact(ctx._stderr_tail.text(), ctx._tokens),
                     "backend": ctx.backend.name, "parsed_count": ctx._parsed_count,
                     "text_count": ctx._text_count, "tool_count": ctx._tool_count,
-                    "progress_snapshot": ctx._progress_snapshot,
+                    "progress_snapshot": _redact_progress_snapshot(
+                        ctx._progress_snapshot, ctx._tokens),
                     "timeout_tier": ctx._timeout_tier,
                 })
                 _reap_and_close_proc(ctx.proc, f"{ctx.label}{ctx.backend.name}")
@@ -3864,7 +3983,8 @@ def _run_once_terminal(ctx):
         "exit_code": ctx._exit_code, "text": _redact(ctx.full_text, ctx._tokens),
         "oc_session_id": ctx.new_session_id,
         "errors": ctx._final_errors, "stderr": _redact(ctx.stderr_output, ctx._tokens),
-        "progress_snapshot": ctx._progress_snapshot,
+        "progress_snapshot": _redact_progress_snapshot(
+            ctx._progress_snapshot, ctx._tokens),
         "error_frames": list(ctx.error_frames),
         "diagnostics": list(ctx.diagnostics),
         "stdout_tail": _redact("\n".join(ctx._log_tail), ctx._tokens),
@@ -4661,7 +4781,14 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
                         "tool_call_id": item.get("tool_call_id", ""),
                     })
                 elif evt_type == "tool_result":
-                    yield ("tool_result", _redact_text(item.get("content", "")))
+                    _tr_text = _redact_text(item.get("content", ""))
+                    _tr_tool = _redact_text(item.get("tool", ""))
+                    _tr_id = item.get("tool_call_id", "")
+                    if _tr_tool or _tr_id:
+                        yield ("tool_result", {"text": _tr_text, "tool": _tr_tool,
+                                               "tool_call_id": _tr_id})
+                    else:
+                        yield ("tool_result", _tr_text)
                 elif evt_type == "error":
                     _err_msg = _redact_text(item.get("content", ""))
                     log.warning(f"{label}engine error event: {_err_msg[:200]}")

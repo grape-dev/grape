@@ -597,7 +597,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   //   4. 回退路径：无 env 覆盖——改值须发版
   //   5. 定案证据：<undecided: 需要置顶数量与用户使用分布实测来收敛上限
   //      （上限过大侧栏列表拥挤/存储压力，过小限制正常使用）>
-  var _REPO_PIN_LIMIT = 10;  // <undecided: pending-values>
+  var _REPO_PIN_LIMIT = (window.__GRAPE_CONFIG__ || {}).REPO_PIN_LIMIT || null;  // null=不限 // <undecided: pending-values>
   var _sidebarReposQuery = '';
   var _sidebarProviders = [];       // Issue #5269：来源（gitcode/github/gitee...）多选筛选
   var _repoPickerOpen = false;
@@ -5003,7 +5003,13 @@ function openBetaApply() {
 
   // Issue #5297 探测契约常量：与 BetaApply.vue 的 ACCOUNT_CHECK_* 同名同值（契约测试锁死）。
   var _BA_ACCOUNT_CHECK_DEBOUNCE_MS = 600;
-  var _BA_ACCOUNT_CHECK_TIMEOUT_MS = 5000;
+  // 五源注释（pending-values 登记：docs/issue-5297/pending-values.md）：
+  //   1. 取值来源：Issue #5297 beta-apply 账户探测超时，与 BetaApply.vue ACCOUNT_CHECK_TIMEOUT_MS 同值
+  //   2. 上游约束：/settings/beta-apply/check-account 端点 p99 < 3s（观测口径）
+  //   3. 影响面：账户探测超时后按 unknown fail-open，不阻断申请
+  //   4. 回退路径：无 env 覆盖——改值须发版
+  //   5. 定案证据：<undecided: 需要各部署环境 check-account p99/p999 实测来收敛>
+  var _BA_ACCOUNT_CHECK_TIMEOUT_MS = (window.__GRAPE_CONFIG__ || {}).BA_ACCOUNT_CHECK_TIMEOUT_MS || null;  // null=无超时 // <undecided: pending-values>
   var _BA_ACCOUNT_CHECK_PATH = '/settings/beta-apply/check-account';
 
   // 探测失败/网络异常一律按 unknown 处理（fail-open），不阻断申请。
@@ -6443,7 +6449,8 @@ function submitBetaApply() {
           _pfReenter();
         }
       }, 100); } catch (e) {}
-      setTimeout(_pfReenter, 5000);
+      // 五源注释：1.来源=Issue #535 OAuth 内联兑票后重入兜底 2.约束=DOM/I18N 模块就绪<5s 3.影响=登录流卡在过渡页 4.回退=无env覆盖 5.定案=<undecided: 需实测模块就绪p99>
+      var _pfReenterDelayMs = (window.__GRAPE_CONFIG__ || {}).PF_REENTER_DELAY_MS || null; if (_pfReenterDelayMs) setTimeout(_pfReenter, _pfReenterDelayMs); else _pfReenter();  // null=立即重入 // <undecided: pending-values>
       return;
     }
     // UC15（#535）：内联兑票脚本（main.py 注入，HTML 解析期执行）已抢先兑票并

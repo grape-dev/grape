@@ -379,14 +379,6 @@ def _grape_wheel_files(whl_dir: str) -> list[str]:
         if base in ("grape", "grape_cli"):
             out.append(f)
     return out
-
-
-def _wheel_version(filename: str) -> tuple:
-    """从 `grape-0.1.5-py3-none-any.whl` / `grape_cli-0.3.4-...` 取版本元组；解析失败返回 ()。"""
-    parts = filename.split("-")
-    return parse_version(parts[1]) if len(parts) >= 2 else ()
-
-
 def _below_floor_grape_wheels(whl_dir: str) -> list[str]:
     return [f for f in _grape_wheel_files(whl_dir)
             if version_below(_wheel_version(f), GRAPE_CLI_MIN_VERSION)]

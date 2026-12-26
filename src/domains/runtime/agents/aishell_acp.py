@@ -639,7 +639,9 @@ class _AishellACPClient(_ACPSimpleClient):
                 })
                 output_text = _extract_tool_output(update)
                 if output_text:
-                    self.on_message("tool_result", output_text)
+                    self.on_message("tool_result", {
+                        "text": output_text, "tool": tool_name,
+                        "tool_call_id": tool_call_id})
 
 
 def _extract_tool_output(update: dict) -> str:

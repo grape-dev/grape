@@ -152,6 +152,8 @@ def _all_engines_snapshot() -> list:
         "COALESCE(r.role_tags,'')")
     _join = (" FROM agent_runtimes r LEFT JOIN runtime_credentials rc "
              "ON rc.id=r.credential_id ORDER BY r.id")
+    # 逐级降级：凭据联表 + 广播开关 → 缺 broadcast_enabled 列时补空（fail-open）→
+    # 缺 runtime_credentials 时退回镜像列。任一缺列都不得把候选集退化成空。
     _attempts = (
         (_cols_joined + ", COALESCE(r.broadcast_enabled,'')" + _join, ()),
         (_cols_joined + _join, ("",)),
@@ -174,6 +176,9 @@ def _all_engines_snapshot() -> list:
             "last_seen_at": r[6] or "", "scope": (r[10] or r[7] or "global"),
             "owner_id": (r[11] or r[8] or ""),
             "role_tags": r[9] or "", "broadcast_enabled": r[12]} for r in rows]
+    # Issue #5294：开关开启后本机直连行（credential_id=0）不进入任何候选底表——
+    # 场景引擎候选、命中预览、派发池都以本快照为底，此处分层过滤后下游零本机引擎。
+    # 判定在列表外取一次，避免逐成员重复读配置文件（快照是列表/派发热路径）。
     if disable_recognize_local_engine():
         out = [m for m in out if not is_local_direct_member(m)]
     return out
@@ -342,6 +347,17 @@ def engine_allows_role(runtime_id: int, agent_type: str) -> bool:
 
 def broadcast_claim_role_runtime_ids(agent_type: str, repo_key: str = "",
                                      user_id: int = 0) -> list[int]:
+    """可认领该角色的在线广播候选引擎 runtime id（未绑定节点解析目标集用）。
+
+    非已知角色 / 空角色返回 []（自定义路由 tag 不是角色，不做角色过滤）。
+    查询异常由 ``_all_engines_snapshot`` 降级为空快照。
+
+    Issue #6913：候选必须与派发/认领同尺——健康不足（``_health_ok``：离线/心跳过期/
+    不健康）或关闭广播（``_broadcast_on_member``）的引擎认领不到本任务的池分支，
+    不能被算进「该节点的目标引擎」，否则它们的缺失会让未装载信号永久为真。
+    候选再按 claim 的 scope 隔离同尺过滤（``_selector_scope_blocks``）——跨仓库/
+    跨用户的同角色引擎同样认领不到本仓任务。
+    """
     at = (agent_type or "").strip().lower()
     if not at or not is_agent_role(at):
         return []
