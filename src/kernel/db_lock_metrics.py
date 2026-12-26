@@ -1176,13 +1176,13 @@ def _sampled_acquire_stack(tid: Any = None) -> list[str]:
     except Exception:
         frame = None
     if frame is None:
-        return ["<holder-frame-unavailable>"]
+        return []
     try:
         summaries = [s for s in traceback.extract_stack(frame)
                      if os.path.abspath(s.filename) != _MODULE_FILE]
         return _truncate_stack(traceback.format_list(summaries), frames=_STACK_FRAMES)
-    except Exception as _e:
-        return [f"<stack-dump-failed: {_e}>"]
+    except Exception:
+        return []
 
 
 def last_hold_snapshot() -> dict | None:
