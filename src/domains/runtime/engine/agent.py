@@ -3112,15 +3112,12 @@ async def _stream_runtime_async(*args, **kwargs):
             _prefix = "engine stream crashed" if _yielded else "engine start failed"
             _reason = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             log.error(f"stream_runtime producer error: {_prefix}: {_reason}")
-            try:
-                q.put_nowait(("done", {
-                    "_error": f"{_prefix}: {_reason}",
-                    "exit_code": -1,
-                    "text": "",
-                    "errors": [f"{_prefix}: {_reason}"],
-                }))
-            except _queue.Full:
-                pass
+            q.put(("done", {
+                "_error": f"{_prefix}: {_reason}",
+                "exit_code": -1,
+                "text": "",
+                "errors": [f"{_prefix}: {_reason}"],
+            }))
         finally:
             q.put(sentinel)
 
