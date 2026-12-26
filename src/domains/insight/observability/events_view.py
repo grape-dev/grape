@@ -244,6 +244,39 @@ def _visible_filter(items: List[Dict[str, Any]], repo_keys: Set[str]) -> List[Di
         return []
     return [x for x in items if (x.get("repo_key") or "") in repo_keys]
 
+def _source_meta(items: List[Dict[str, Any]], as_of: datetime,
+                 extras: Optional[Dict[str, Dict[str, Any]]] = None
+                 ) -> Dict[str, Dict[str, Any]]:
+    """源级新鲜度/覆盖元数据（Issue #7548）。**只描述本次取数窗口**，不是全量口径：
+    `max_last_seen_at` 优先 `last_seen_at`、其次 `started_at`；`lag_sec` 相对 `as_of`；
+    `covered_repos` 为窗口内实际出现事件的仓库键。消费方据此区分「无新事件」与
+    「滞后/未覆盖」，不得当全量新鲜度读。`extras` 按源附加结构化缺口字段（如 task
+    源的 `dropped_unregistered`/`dropped_repos`）。"""
+    per: Dict[str, List[Dict[str, Any]]] = {}
+    for x in items:
+        per.setdefault(str(x.get("source") or ""), []).append(x)
+    meta: Dict[str, Dict[str, Any]] = {}
+    for src, rows in per.items():
+        best: Optional[datetime] = None
+        repos: Set[str] = set()
+        for x in rows:
+            d = _dt(x.get("last_seen_at") or x.get("started_at") or "")
+            if d and (best is None or d > best):
+                best = d
+            rk = str(x.get("repo_key") or "")
+            if rk:
+                repos.add(rk)
+        entry: Dict[str, Any] = {
+            "max_last_seen_at": normalize_event_time(best.isoformat()) if best else "",
+            "lag_sec": max(0, int((as_of - best).total_seconds())) if best else None,
+            "covered_repos": sorted(repos),
+            "covered_repo_count": len(repos),
+        }
+        if extras and src in extras:
+            entry.update(extras[src])
+        meta[src] = entry
+    return meta
+
 
 def _change_events(user: Dict[str, Any], state: str, repo: str, limit: int,
                    repo_keys: Set[str], all_repos: bool = False, q: str = "") -> List[Dict[str, Any]]:
@@ -352,12 +385,18 @@ def unified_events(user: Dict[str, Any], sources: Optional[List[str]] = None, st
     kw = norm_q(q)
     n_limit = max(1, min(int(limit or 100), 1000))
     fetch_n = min(1000, max(n_limit * 3, n_limit + 1))
+    as_of = _now()
     items: List[Dict[str, Any]] = []
     if any(s in want for s in ("monitor", "gap", "mutation", "slo")):
         items.extend(_alert_events(user, state, repo, fetch_n, global_scope=global_scope, q=kw))
+    task_dropped_unregistered = 0
+    task_dropped_repos: List[str] = []
     if "task" in want:
         got = _task_events(user, state, repo, fetch_n, q=kw)
         if not global_scope:
+            dropped = [x for x in got if (x.get("repo_key") or "") not in repo_keys]
+            task_dropped_unregistered = len(dropped)
+            task_dropped_repos = sorted({x["repo_key"] for x in dropped if x.get("repo_key")})
             got = _visible_filter(got, repo_keys)
         items.extend(got)
     if "change" in want:
@@ -384,9 +423,19 @@ def unified_events(user: Dict[str, Any], sources: Optional[List[str]] = None, st
     next_cursor = None
     if len(items) > n_limit and page:
         next_cursor = f"{page[-1].get('started_at') or ''}|{page[-1].get('key') or ''}"
+    source_meta = _source_meta(items, as_of, extras={
+        "task": {"dropped_unregistered": task_dropped_unregistered,
+                 "dropped_repos": task_dropped_repos,
+                 "coverage_basis": "fetch_window"},
+    })
     return {"events": page, "total": len(page), "next_cursor": next_cursor,
             "truncated_sources": truncated,
             "by_source": counts, "q": kw, "state": str(state or ""),
-            "sources": list(want), "global": bool(allow_audit)}
+            "sources": list(want), "global": bool(allow_audit),
+            "scope": {"kind": "global" if global_scope else "visible_repos",
+                      "visible_repo_count": None if global_scope else len(repo_keys),
+                      "narrowed_by_repo": bool(repo)},
+            "as_of": normalize_event_time(as_of.isoformat()),
+            "source_meta": source_meta}
 
 from src.kernel.repo_key import repo_key_candidates

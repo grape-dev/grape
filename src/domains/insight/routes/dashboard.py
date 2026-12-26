@@ -881,6 +881,9 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
 
     return {
         "timestamp": now_iso,
+        "scope": {"kind": "org" if _filter_org_id else "personal",
+                  "org_scoped": bool(_filter_org_id),
+                  "repo_filtered": bool(repo)},
         "tasks": {
             "status_counts": task_status_counts,
             "issue_stats": issue_stats,
