@@ -196,6 +196,17 @@ from src.domains.insight.observability.process_memory import (
 
 _install_process_memory(registry)
 
+from src.domains.insight.observability.process_fd import (
+    install as _install_process_fd,
+    collect_process_fd,
+)
+from src.domains.insight.observability.accept_guard import (
+    install as _install_accept_guard_metrics,
+)
+
+_install_process_fd(registry)
+_install_accept_guard_metrics(registry)
+
 from src.domains.insight.observability.obs_trace_metrics import install as _install_trace_metrics
 
 _install_trace_metrics(registry)
@@ -1385,6 +1396,7 @@ def on_metrics_scrape():
     collect_acp_state_db_metrics()
     collect_rollup_metrics()
     collect_process_memory()
+    collect_process_fd()
     collect_tmp_usage()
     collect_codearts_tasks_metrics()
     collect_proc_orphan_metrics()
