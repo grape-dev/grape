@@ -9316,6 +9316,11 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
         log.warning(f"direct attachment materialize failed for {repo_key}: {e}")
 
     skill_dir = os.path.join(ws, ".skills")
+    # Issue #7035：与 worker/云沙箱共用同一落盘裁决——工位若本身是 git 工作树且该
+    # 目录会被跟踪，则改道运行时旁路目录，后续所有写入与 {{SKILL_DIR}} 都用它。
+    # 裁决失败已在 resolve_skill_dir 内降级为原目标并记 WARNING。
+    from src.domains.runtime.agents.materializer.skill_dir_guard import resolve_skill_dir
+    skill_dir = resolve_skill_dir(skill_dir, repo_dir=ws, log_tag="direct")
     from src.domains.runtime.engine.skill_materialize import (
         SKILL_CONSISTENCY_KEY,
         emit_cli_card_pointer,

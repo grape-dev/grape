@@ -4496,6 +4496,13 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             tid, task.get("repo_key", ""), task.get("agent_type", ""), e,
             issue_number=task.get("issue_id") or "")
     skill_dir = _os.path.join(cwd, ".skills")
+    # Issue #7035：工位是 git 工作树且 `.skills` 会被跟踪时改道运行时旁路目录，
+    # 物化不再污染工作区；后续写入、DEVOPS_SKILLS_DIR 与 {{SKILL_DIR}} 同用此值。
+    # 裁决含只读 git 子进程，放线程池执行（不在事件循环内同步跑 git）；裁决失败
+    # 已在 resolve_skill_dir 内降级为原目标并记 WARNING。
+    from src.domains.runtime.agents.materializer.skill_dir_guard import resolve_skill_dir
+    skill_dir = await asyncio.to_thread(
+        resolve_skill_dir, skill_dir, repo_dir=cwd, log_tag="worker")
     prompt = (task.get("prompt") or "").replace("{{SKILL_DIR}}", skill_dir)
     from src.kernel.prompt_builder import is_task_business_base_degraded as _is_biz_degraded
     _prompt_biz_url = ("" if _is_biz_degraded(env)

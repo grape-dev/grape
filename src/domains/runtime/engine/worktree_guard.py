@@ -37,12 +37,18 @@ _SENSITIVE_PREFIXES = (
 )
 _GRAPE_ASSET_PREFIXES = (".grape/docs/", ".grape/skills/")
 _SESSION_TOKEN_GLOB = ".grape-sess-*.tok"
+#: Issue #7035：`.grape/skills` 下只有随仓分发的资产口径可见，其余（运行时物化的
+#: 技能目录）一律排除——否则物化产物会让工作区变脏、阻断 rebase/commit。
+#: 白名单与仓库根 `.gitignore` 同源，两侧需一起调整。
+_GRAPE_ASSET_SKILL_DIRS = ("dev-workflow", "org", "qa")
 WORKSPACE_EXCLUDE_PATTERNS = (
     ".git-session/",
     ".git-session-original-*/",
     ".grape/*",
     "!.grape/docs/",
     "!.grape/skills/",
+    ".grape/skills/*",
+    *tuple(f"!.grape/skills/{_d}/" for _d in _GRAPE_ASSET_SKILL_DIRS),
     _SESSION_TOKEN_GLOB,
     ".grape-workspace.json",
     ".grape-workspace-lease.json",
