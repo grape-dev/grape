@@ -85,6 +85,42 @@ _DEFAULT_RT_DB = _rt_db
 
 
 @contextlib.contextmanager
+def _stale_read_cursor():
+    from src.kernel import session_manager as _sm
+    from src.kernel.bulk_read import reader as _reader
+    if _sm._is_mysql_backend():
+        with _reader("runtime") as c:
+            yield c
+        return
+    _probe = None
+    _in_memory = False
+    try:
+        _probe = db.cursor()
+        _probe.execute("PRAGMA database_list")
+        _rows = _probe.fetchall()
+        _in_memory = any(_r[1] == "main" and not (_r[2] or "") for _r in (_rows or []))
+    except Exception:
+        _in_memory = True
+    finally:
+        if _probe is not None:
+            try:
+                _probe.close()
+            except Exception:
+                pass
+    if _in_memory:
+        _c = db.cursor()
+        try:
+            yield _c
+        finally:
+            try:
+                _c.close()
+            except Exception:
+                pass
+        return
+    with _reader("runtime") as c:
+        yield c
+
+
 def _messages_write_db():
     if _rt_db is not _DEFAULT_RT_DB:
         yield _rt_db
@@ -498,30 +534,30 @@ def _engine_facts_uncached(c, eid, pool_tag: str = "", repo_key: str = "", task_
 def _check_pool_engines_reachable(engine_ids: list, tag: str, repo_key: str = "", task_user_id=0,
                                   *, require_broadcast: bool = True,
                                   probe_errors: list | None = None) -> bool:
-    c = _rt_db.cursor()
-    for eid in engine_ids:
-        try:
-            _facts = _engine_facts(c, eid, tag, repo_key, task_user_id,
-                                   require_broadcast=require_broadcast)
-        except Exception as e:
-            log.debug(f"service: engine facts probe failed engine={eid} tag={tag}: {e}")
-            if probe_errors is not None:
-                probe_errors.append(eid)
-            continue
-        if _facts is None:
-            _row_exists = True
+    with _stale_read_cursor() as c:
+        for eid in engine_ids:
             try:
-                c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (int(eid),))
-                _row_exists = bool(c.fetchone())
-            except Exception:
-                _row_exists = True
-            if _row_exists:
-                log.debug(f"service: engine facts unreadable engine={eid} tag={tag}")
+                _facts = _engine_facts(c, eid, tag, repo_key, task_user_id,
+                                       require_broadcast=require_broadcast)
+            except Exception as e:
+                log.debug(f"service: engine facts probe failed engine={eid} tag={tag}: {e}")
                 if probe_errors is not None:
                     probe_errors.append(eid)
-            continue
-        if _facts["usable"]:
-            return True
+                continue
+            if _facts is None:
+                _row_exists = True
+                try:
+                    c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (int(eid),))
+                    _row_exists = bool(c.fetchone())
+                except Exception:
+                    _row_exists = True
+                if _row_exists:
+                    log.debug(f"service: engine facts unreadable engine={eid} tag={tag}")
+                    if probe_errors is not None:
+                        probe_errors.append(eid)
+                continue
+            if _facts["usable"]:
+                return True
     return False
 
 
@@ -1855,45 +1891,45 @@ def _check_pool_selector_reachable(selector: dict, tag: str, repo_key: str = "",
     from src.domains.runtime.engine.engine_select import _selector_match
     from src.domains.runtime.engine.agent_tags import load_engine_tags
     try:
-        c = db.cursor()
-        c.execute("SELECT id, status, healthy, probe_status, last_seen_at, credential_id "
-                  "FROM agent_runtimes")
-        if repo_set_cache is None:
-            repo_set_cache = {}
-        from src.domains.runtime.engine.health import probe_status_allows_claim as _probe_allows_claim
-        for rid, status, healthy, probe, last_seen, cred_id in c.fetchall():
-            if (status or "") != "online":
-                continue
-            _ls = last_seen or ""
-            if _ls:
-                from src.domains.runtime.engine.health import parse_dt as _parse_dt
-                _ts = _parse_dt(_ls)
-                if _ts is not None and time.time() - _ts > _RUNTIME_STALE_SECONDS:
+        with _stale_read_cursor() as c:
+            c.execute("SELECT id, status, healthy, probe_status, last_seen_at, credential_id "
+                      "FROM agent_runtimes")
+            if repo_set_cache is None:
+                repo_set_cache = {}
+            from src.domains.runtime.engine.health import probe_status_allows_claim as _probe_allows_claim
+            for rid, status, healthy, probe, last_seen, cred_id in c.fetchall():
+                if (status or "") != "online":
                     continue
-            else:
-                continue
-            if (healthy if healthy is not None else 0) != 1:
-                continue
-            if not _probe_allows_claim(probe):
-                if not ((probe or "") == "degraded" and not (cred_id or 0)):
+                _ls = last_seen or ""
+                if _ls:
+                    from src.domains.runtime.engine.health import parse_dt as _parse_dt
+                    _ts = _parse_dt(_ls)
+                    if _ts is not None and time.time() - _ts > _RUNTIME_STALE_SECONDS:
+                        continue
+                else:
                     continue
-            try:
-                from src.domains.runtime.engine import backend_health as _bh_sel
-                if not _bh_sel.claim_allowed(rid, cursor=c):
+                if (healthy if healthy is not None else 0) != 1:
                     continue
-            except Exception as _swallow_e:
-                log.warning(f"_check_pool_selector_reachable: swallowed exception: {_swallow_e}")
-                _record_swallowed("service._check_pool_selector_reachable")
-            if not _selector_match(selector, load_engine_tags(c, rid)):
-                continue
-            c.execute("SELECT 1 FROM engine_capabilities WHERE runtime_id=? AND enabled=1 "
-                      "AND (tag=? OR tag='all') LIMIT 1", (rid, tag))
-            if not c.fetchone():
-                continue
-            if not _engine_scope_ok(c, rid, repo_key=repo_key, task_user_id=task_user_id,
-                                    repo_set_cache=repo_set_cache):
-                continue
-            return True
+                if not _probe_allows_claim(probe):
+                    if not ((probe or "") == "degraded" and not (cred_id or 0)):
+                        continue
+                try:
+                    from src.domains.runtime.engine import backend_health as _bh_sel
+                    if not _bh_sel.claim_allowed(rid, cursor=c):
+                        continue
+                except Exception as _swallow_e:
+                    log.warning(f"_check_pool_selector_reachable: swallowed exception: {_swallow_e}")
+                    _record_swallowed("service._check_pool_selector_reachable")
+                if not _selector_match(selector, load_engine_tags(c, rid)):
+                    continue
+                c.execute("SELECT 1 FROM engine_capabilities WHERE runtime_id=? AND enabled=1 "
+                          "AND (tag=? OR tag='all') LIMIT 1", (rid, tag))
+                if not c.fetchone():
+                    continue
+                if not _engine_scope_ok(c, rid, repo_key=repo_key, task_user_id=task_user_id,
+                                        repo_set_cache=repo_set_cache):
+                    continue
+                return True
     except Exception as e:
         log.warning(f"_check_pool_selector_reachable failed: {e}")
     return False
@@ -11509,7 +11545,9 @@ def _unclaimed_grace_decision(c, task_id: str, track: str) -> str:
     if _errors is None:
         return "disabled"
     if _UNCLAIMED_GRACE_MARKER not in (_errors or ""):
-        return "granted" if _grant_unclaimed_grace(c, task_id, track, _errors) else "disabled"
+        _ok = _stale_queued_write(
+            task_id, lambda _wc: _grant_unclaimed_grace(_wc, task_id, track, _errors))
+        return "granted" if _ok else "disabled"
     _granted = _unclaimed_grace_granted_epoch(_errors)
     if _granted is None:
         return "exhausted"
@@ -11639,11 +11677,15 @@ def _all_busy_grace_decision(c, task_id: str, engine_ids: list, track: str) -> t
     if _granted is not None:
         _cleared = _strip_all_busy_grace_markers(_errors)
         if _ALL_BUSY_GRACE_MARKER not in _cleared:
-            try:
-                c.execute("UPDATE agent_tasks SET errors=? WHERE id=? AND status='queued'",
-                          (_cleared, task_id))
-                if c.rowcount > 0:
+            def _clear_marker(_wc):
+                _wc.execute("UPDATE agent_tasks SET errors=? WHERE id=? AND status='queued'",
+                            (_cleared, task_id))
+                if _wc.rowcount > 0:
                     _rt_db.commit()
+                    return True
+                return False
+            try:
+                if _stale_queued_write(task_id, _clear_marker):
                     _errors = _cleared
             except Exception as _ce:
                 log.warning(f"_check_stale_queued_tasks: clear stale all_busy marker "
@@ -11653,7 +11695,9 @@ def _all_busy_grace_decision(c, task_id: str, engine_ids: list, track: str) -> t
         return "disabled", None
     if _recent < _ALL_BUSY_RELEASE_MIN_COUNT:
         return "no_capacity", _recent
-    if _grant_all_busy_grace(c, task_id, track, _errors, _recent):
+    if _stale_queued_write(
+            task_id,
+            lambda _wc: _grant_all_busy_grace(_wc, task_id, track, _errors, _recent)):
         return "granted", _recent
     _now_errors = _read_task_errors(c, task_id)
     if _now_errors is not None:
@@ -11781,11 +11825,12 @@ def _resolve_stale_broadcast_disabled(c, task_id, engine_ids, task_tag, task_rep
     if _bucket == "tag_map_empty":
         log.warning(f"_check_stale_queued_tasks: engine(s) {engine_ids} have no tag "
                     f"capability for {task_tag or '-'} -> fail task {task_id} (Issue #7400)")
-        _fail_task_pool_unclaimed(
-            c, task_id, engine_ids, task_tag or "",
-            waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
-            repo_key=task_repo or "", task_user_id=task_uid or 0,
-            require_broadcast=require_broadcast, explicit=explicit)
+        _stale_queued_write(
+            task_id, lambda _wc: _fail_task_pool_unclaimed(
+                _wc, task_id, engine_ids, task_tag or "",
+                waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
+                repo_key=task_repo or "", task_user_id=task_uid or 0,
+                require_broadcast=require_broadcast, explicit=explicit))
         return True
     if _bucket == "all_busy":
         if not hard_expired:
@@ -11794,23 +11839,25 @@ def _resolve_stale_broadcast_disabled(c, task_id, engine_ids, task_tag, task_rep
             c, task_id, engine_ids, "id", task_tag or "")
         if _skip:
             return True
-        _fail_task_pool_unclaimed(
-            c, task_id, engine_ids, task_tag or "",
-            waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
-            repo_key=task_repo or "", task_user_id=task_uid or 0,
-            require_broadcast=require_broadcast, explicit=explicit,
-            note=_note)
+        _stale_queued_write(
+            task_id, lambda _wc: _fail_task_pool_unclaimed(
+                _wc, task_id, engine_ids, task_tag or "",
+                waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
+                repo_key=task_repo or "", task_user_id=task_uid or 0,
+                require_broadcast=require_broadcast, explicit=explicit,
+                note=_note))
         return True
     if _bucket != "broadcast_disabled":
         return False
     _source = task_source or _task_pool_engine_source(c, task_id)
     log.warning(f"_check_stale_queued_tasks: engine(s) {engine_ids} broadcast disabled, "
                 f"source={_source or '-'} -> fail task {task_id} (Issue #5935/#6719/#6990)")
-    _fail_task_pool_unclaimed(
-        c, task_id, engine_ids, task_tag or "",
-        waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
-        repo_key=task_repo or "", task_user_id=task_uid or 0,
-        require_broadcast=require_broadcast, explicit=explicit)
+    _stale_queued_write(
+        task_id, lambda _wc: _fail_task_pool_unclaimed(
+            _wc, task_id, engine_ids, task_tag or "",
+            waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
+            repo_key=task_repo or "", task_user_id=task_uid or 0,
+            require_broadcast=require_broadcast, explicit=explicit))
     return True
 
 
@@ -11927,9 +11974,25 @@ def _iter_locked_rows(ids, fetch_row):
     for _tid in ids:
         with db_lock:
             _row = fetch_row(_tid)
-            if _row is None:
-                continue
-            yield _row
+        if _row is None:
+            continue
+        yield _row
+
+
+def _stale_queued_write(tid, fn):
+    with db_lock:
+        wc = _rt_db.cursor()
+        try:
+            wc.execute("SELECT status FROM agent_tasks WHERE id=?", (tid,))
+            _row = wc.fetchone()
+            if not _row or (_row[0] or "") != "queued":
+                return None
+            return fn(wc)
+        finally:
+            try:
+                wc.close()
+            except Exception:
+                pass
 
 
 def _check_stale_queued_tasks():
@@ -11940,63 +12003,91 @@ def _check_stale_queued_tasks():
         with _stale_sweep_facts_cache():
             with db_lock:
                 c = _rt_db.cursor()
-                _tasks_cols = _table_columns("agent_tasks")
-                _serial_sel = ("serial_wait_since"
-                               if "serial_wait_since" in _tasks_cols else "''")
-                _exp_sel = ("pool_explicit" if "pool_explicit" in _tasks_cols else "0")
-                _source_sel = ("pool_engine_source"
-                               if "pool_engine_source" in _tasks_cols else "''")
-                _evseq_sel = ("event_seq"
-                              if "event_seq" in _tasks_cols else "0")
                 try:
-                    from src.domains.runtime.engine.binding_health import (
-                        fast_fail_seconds as _ff_seconds_fn)
-                    _ff_seconds = max(1, int(_ff_seconds_fn()))
-                except Exception:
-                    _ff_seconds = _STALE_QUEUED_THRESHOLD
-                _ff_cutoff_epoch = _now.timestamp() - _ff_seconds
-                _scan_cutoff = (_now - timedelta(
-                    seconds=min(_STALE_QUEUED_THRESHOLD, _ff_seconds))).isoformat()
-                c.execute(
-                    "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at, "
-                    f"{_serial_sel}, {_exp_sel}, runtime_id, {_source_sel}, {_evseq_sel} FROM agent_tasks "
-                    "WHERE status='queued' AND pool_engine_ids!='' AND pool_engine_ids IS NOT NULL "
-                    "AND created_at <= ? ORDER BY created_at ASC LIMIT ?",
-                    (_scan_cutoff, _STALE_SWEEP_MAX_TASKS))
-                _ids_bound = [_r[0] for _r in c.fetchall()]
-                c.execute(
-                    "SELECT id FROM agent_tasks "
-                    "WHERE status='queued' AND pool_selector IS NOT NULL AND pool_selector!='' "
-                    "AND created_at <= ? ORDER BY created_at ASC LIMIT ?",
-                    (cutoff, _STALE_SWEEP_MAX_TASKS))
-                _ids_selector = [_r[0] for _r in c.fetchall()]
-                c.execute(
-                    "SELECT id FROM agent_tasks "
-                    "WHERE status='queued' AND (pool_engine_ids='' OR pool_engine_ids IS NULL) "
-                    "AND (pool_selector IS NULL OR pool_selector='') "
-                    "AND event_type='chat' AND created_at <= ? "
-                    "ORDER BY created_at ASC LIMIT ?",
-                    (cutoff, _STALE_SWEEP_MAX_TASKS))
-                _ids_chat = [_r[0] for _r in c.fetchall()]
-                def _fetch_bound_row(_tid):
+                    _tasks_cols = _table_columns("agent_tasks")
+                    _serial_sel = ("serial_wait_since"
+                                   if "serial_wait_since" in _tasks_cols else "''")
+                    _exp_sel = ("pool_explicit" if "pool_explicit" in _tasks_cols else "0")
+                    _source_sel = ("pool_engine_source"
+                                   if "pool_engine_source" in _tasks_cols else "''")
+                    _evseq_sel = ("event_seq"
+                                  if "event_seq" in _tasks_cols else "0")
+                    try:
+                        from src.domains.runtime.engine.binding_health import (
+                            fast_fail_seconds as _ff_seconds_fn)
+                        _ff_seconds = max(1, int(_ff_seconds_fn()))
+                    except Exception:
+                        _ff_seconds = _STALE_QUEUED_THRESHOLD
+                    _ff_cutoff_epoch = _now.timestamp() - _ff_seconds
+                    _scan_cutoff = (_now - timedelta(
+                        seconds=min(_STALE_QUEUED_THRESHOLD, _ff_seconds))).isoformat()
                     c.execute(
                         "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at, "
                         f"{_serial_sel}, {_exp_sel}, runtime_id, {_source_sel}, {_evseq_sel} FROM agent_tasks "
-                        "WHERE id=? AND status='queued'", (_tid,))
-                    return c.fetchone()
-
-                def _fetch_selector_row(_tid):
+                        "WHERE status='queued' AND pool_engine_ids!='' AND pool_engine_ids IS NOT NULL "
+                        "AND created_at <= ? ORDER BY created_at ASC LIMIT ?",
+                        (_scan_cutoff, _STALE_SWEEP_MAX_TASKS))
+                    _ids_bound = [_r[0] for _r in c.fetchall()]
                     c.execute(
+                        "SELECT id FROM agent_tasks "
+                        "WHERE status='queued' AND pool_selector IS NOT NULL AND pool_selector!='' "
+                        "AND created_at <= ? ORDER BY created_at ASC LIMIT ?",
+                        (cutoff, _STALE_SWEEP_MAX_TASKS))
+                    _ids_selector = [_r[0] for _r in c.fetchall()]
+                    c.execute(
+                        "SELECT id FROM agent_tasks "
+                        "WHERE status='queued' AND (pool_engine_ids='' OR pool_engine_ids IS NULL) "
+                        "AND (pool_selector IS NULL OR pool_selector='') "
+                        "AND event_type='chat' AND created_at <= ? "
+                        "ORDER BY created_at ASC LIMIT ?",
+                        (cutoff, _STALE_SWEEP_MAX_TASKS))
+                    _ids_chat = [_r[0] for _r in c.fetchall()]
+                finally:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+
+            def _fetch_bound_row(_tid):
+                _fc = _rt_db.cursor()
+                try:
+                    _fc.execute(
+                        "SELECT id, pool_engine_ids, pool_tag, repo_key, user_id, created_at, "
+                        f"{_serial_sel}, {_exp_sel}, runtime_id, {_source_sel}, {_evseq_sel} FROM agent_tasks "
+                        "WHERE id=? AND status='queued'", (_tid,))
+                    return _fc.fetchone()
+                finally:
+                    try:
+                        _fc.close()
+                    except Exception:
+                        pass
+
+            def _fetch_selector_row(_tid):
+                _fc = _rt_db.cursor()
+                try:
+                    _fc.execute(
                         "SELECT id, pool_selector, pool_tag, repo_key, user_id, created_at, "
                         f"{_serial_sel} FROM agent_tasks "
                         "WHERE id=? AND status='queued'", (_tid,))
-                    return c.fetchone()
+                    return _fc.fetchone()
+                finally:
+                    try:
+                        _fc.close()
+                    except Exception:
+                        pass
 
-                def _fetch_chat_row(_tid):
-                    c.execute(
+            def _fetch_chat_row(_tid):
+                _fc = _rt_db.cursor()
+                try:
+                    _fc.execute(
                         "SELECT id, runtime_id, user_id FROM agent_tasks "
                         "WHERE id=? AND status='queued'", (_tid,))
-                    return c.fetchone()
+                    return _fc.fetchone()
+                finally:
+                    try:
+                        _fc.close()
+                    except Exception:
+                        pass
             import json as _json
             from src.domains.runtime.engine.health import parse_dt as _parse_dt
 
@@ -12029,268 +12120,284 @@ def _check_stale_queued_tasks():
                 except Exception as _e_rs:
                     log.warning(f"_check_stale_queued_tasks: repo set presolve failed: {_e_rs}")
                     _sel_repo_sets = {}
-            try:
-                for _row_sel in _iter_locked_rows(_ids_selector, _fetch_selector_row):
-                    (tid, psel, task_tag, task_repo, task_uid,
-                     _t_created, _t_serial) = _row_sel
-                    try:
-                        _sel = json.loads(psel)
-                    except Exception:
-                        continue
-                    if not isinstance(_sel, dict) or not (_sel.get("tags") or []):
-                        continue
+            with _stale_read_cursor() as c:
+                try:
+                    for _row_sel in _iter_locked_rows(_ids_selector, _fetch_selector_row):
+                        (tid, psel, task_tag, task_repo, task_uid,
+                         _t_created, _t_serial) = _row_sel
+                        try:
+                            _sel = json.loads(psel)
+                        except Exception:
+                            continue
+                        if not isinstance(_sel, dict) or not (_sel.get("tags") or []):
+                            continue
+                        _holder = _session_serial_holder(c, tid)
+                        if _holder is None:
+                            continue
+                        if _holder:
+                            _stale_queued_write(
+                                tid, lambda wc: _mark_waiting_serialized_session(wc, tid, _holder))
+                            continue
+                        from src.domains.runtime.engine.engine_select import selector_enqueue_failure_reason as _sefr
+                        _reason = ""
+                        try:
+                            _reason = _sefr(_sel, task_tag or "", repo_key=task_repo or "",
+                                            user_id=task_uid or 0, repo_sets=_sel_repo_sets)
+                        except Exception as _re:
+                            log.warning(f"_check_stale_queued_tasks: selector reason failed for {tid}: {_re}")
+                        try:
+                            _reachable = _check_pool_selector_reachable(
+                                _sel, task_tag or "", repo_key=task_repo or "", task_user_id=task_uid or 0,
+                                repo_set_cache=_sel_repo_sets)
+                        except Exception as _rc:
+                            log.warning(f"_check_stale_queued_tasks: selector reachable check failed for {tid}: {_rc}")
+                            _reachable = False
+                        _sel_baseline = _hard_baseline_epoch(_t_created, _t_serial)
+                        _sel_hard_expired = (_sel_baseline is not None
+                                             and _sel_baseline <= _hard_cutoff_epoch)
+                        if not _reason or _reachable:
+                            if not _sel_hard_expired:
+                                continue
+                            _gd = "disabled"
+                            _sel_note = ""
+                            if _reachable:
+                                try:
+                                    _sel_bucket = _classify_selector_unclaimed_reason(
+                                        c, _sel, task_tag or "", repo_key=task_repo or "",
+                                        task_user_id=task_uid or 0, repo_sets=_sel_repo_sets)
+                                except Exception as _bs:
+                                    log.warning(f"_check_stale_queued_tasks: selector bucket "
+                                                f"failed for {tid}: {_bs}")
+                                    _sel_bucket = ""
+                                if _sel_bucket == "unclaimed":
+                                    if _server_claim_compensation(c, tid, "selector"):
+                                        continue
+                                    _gd = _unclaimed_grace_decision(c, tid, "selector")
+                                    if _gd in ("granted", "waiting"):
+                                        continue
+                                elif _sel_bucket == "all_busy":
+                                    try:
+                                        _sel_ids = _selector_candidate_engine_ids(
+                                            _sel, task_tag or "", repo_key=task_repo or "",
+                                            task_user_id=task_uid or 0, repo_sets=_sel_repo_sets)
+                                        _skip, _sel_note = _evaluate_all_busy_grace(
+                                            c, tid, _sel_ids, "selector", task_tag or "")
+                                    except Exception as _ab:
+                                        log.warning(f"_check_stale_queued_tasks: selector all_busy "
+                                                    f"grace decision failed for {tid}: {_ab}")
+                                        _skip, _sel_note = False, ""
+                                    if _skip:
+                                        continue
+                            if _gd == "exhausted":
+                                _stale_queued_write(
+                                    tid, lambda wc: _fail_task_selector(
+                                        wc, tid, _selector_hard_reason + "；"
+                                        + _UNCLAIMED_GRACE_EXHAUSTED_NOTE))
+                                continue
+                            if _sel_note:
+                                _stale_queued_write(
+                                    tid, lambda wc: _fail_task_selector(
+                                        wc, tid, _selector_hard_reason + "；" + _sel_note))
+                                continue
+                            _stale_queued_write(
+                                tid, lambda wc: _fail_task_selector(wc, tid, _selector_hard_reason))
+                            continue
+                        if _pool_tag_capability_empty(c, task_tag or ""):
+                            _record_task_pool_tag_empty(
+                                task_tag or "", task_repo or "", "tag_map_empty")
+                            _stale_queued_write(
+                                tid, lambda wc: _fail_task_selector(
+                                    wc, tid,
+                                    f"{_reason}；原因=池内不存在任何绑定该标签的引擎（tag_map_empty），"
+                                    f"任务停止派发（Issue #7400 排队超时安全网）"))
+                            continue
+                        _stale_queued_write(
+                            tid, lambda wc: _fail_task_selector(wc, tid, _reason))
+                except Exception as _se1208:
+                    log.warning(f"_check_stale_queued_tasks: selector sweep failed: {_se1208}")
+                try:
+                    from src.kernel import chat_queue_metrics as _cq_metrics_4742
+                    for _row_chat in _iter_locked_rows(_ids_chat, _fetch_chat_row):
+                        tid, rid, tuid = _row_chat
+                        _reason_4742 = ""
+                        try:
+                            _reason_4742 = _runtime_claimable_reason_locked(c, rid)
+                        except Exception as _re4742:
+                            log.warning(f"_check_stale_queued_tasks: chat claimable check "
+                                        f"failed for {tid}: {_re4742}")
+                        if not _reason_4742:
+                            _cq_metrics_4742.record_unclaimed_once("stale_wait", tid)
+                            continue
+                        _stale_queued_write(
+                            tid, lambda wc: _fail_task_chat_unclaimed(
+                                wc, tid, rid, _reason_4742, _STALE_QUEUED_THRESHOLD))
+                        _cq_metrics_4742.record_unclaimed_once("stale_failed", tid)
+                except Exception as _se4742:
+                    log.warning(f"_check_stale_queued_tasks: chat empty-binding sweep failed: {_se4742}")
+                if not _ids_bound:
+                    return
+                for _row_bound in _iter_locked_rows(_ids_bound, _fetch_bound_row):
+                    (tid, peids, task_tag, task_repo, task_uid,
+                     task_created, task_serial, task_exp,
+                     task_runtime_id, task_source, task_evseq) = _row_bound
                     _holder = _session_serial_holder(c, tid)
                     if _holder is None:
                         continue
                     if _holder:
-                        _mark_waiting_serialized_session(c, tid, _holder)
+                        _stale_queued_write(
+                            tid, lambda wc: _mark_waiting_serialized_session(wc, tid, _holder))
                         continue
-                    from src.domains.runtime.engine.engine_select import selector_enqueue_failure_reason as _sefr
-                    _reason = ""
                     try:
-                        _reason = _sefr(_sel, task_tag or "", repo_key=task_repo or "",
-                                        user_id=task_uid or 0, repo_sets=_sel_repo_sets)
-                    except Exception as _re:
-                        log.warning(f"_check_stale_queued_tasks: selector reason failed for {tid}: {_re}")
-                    try:
-                        _reachable = _check_pool_selector_reachable(
-                            _sel, task_tag or "", repo_key=task_repo or "", task_user_id=task_uid or 0,
-                            repo_set_cache=_sel_repo_sets)
-                    except Exception as _rc:
-                        log.warning(f"_check_stale_queued_tasks: selector reachable check failed for {tid}: {_rc}")
-                        _reachable = False
-                    _sel_baseline = _hard_baseline_epoch(_t_created, _t_serial)
-                    _sel_hard_expired = (_sel_baseline is not None
-                                         and _sel_baseline <= _hard_cutoff_epoch)
-                    if not _reason or _reachable:
-                        if not _sel_hard_expired:
-                            continue
-                        _gd = "disabled"
-                        _sel_note = ""
-                        if _reachable:
-                            try:
-                                _sel_bucket = _classify_selector_unclaimed_reason(
-                                    c, _sel, task_tag or "", repo_key=task_repo or "",
-                                    task_user_id=task_uid or 0, repo_sets=_sel_repo_sets)
-                            except Exception as _bs:
-                                log.warning(f"_check_stale_queued_tasks: selector bucket "
-                                            f"failed for {tid}: {_bs}")
-                                _sel_bucket = ""
-                            if _sel_bucket == "unclaimed":
-                                if _server_claim_compensation(c, tid, "selector"):
+                        _engine_ids = _json.loads(peids) if peids else []
+                    except Exception:
+                        _engine_ids = []
+                    if not _engine_ids:
+                        continue
+                    _directed = (int(task_runtime_id or 0) > 0
+                                 or (task_source or "") == "directed")
+                    _explicit_pool = (not _directed
+                                      and (task_source or "") != "auto")
+                    _require_broadcast = not _directed
+                    _reach_require_broadcast = _require_broadcast and not _explicit_pool
+                    _baseline_epoch = _hard_baseline_epoch(task_created, task_serial)
+                    _created_epoch = _parse_dt(task_created)
+                    _stale_eligible = (_created_epoch is None
+                                       or _created_epoch <= _stale_cutoff_epoch)
+                    _scene_id = ""
+                    if task_evseq:
+                        try:
+                            c.execute("SELECT scene_id FROM events WHERE seq=?", (task_evseq,))
+                            _sr = c.fetchone()
+                            _scene_id = (_sr[0] or "") if _sr else ""
+                        except Exception as _se5512:
+                            log.warning(f"_check_stale_queued_tasks: scene lookup failed for {tid}: {_se5512}")
+                    _binding_status = ""
+                    if _scene_id:
+                        try:
+                            from src.domains.runtime.engine.binding_health import (
+                                UNBOUND as _UNBOUND, scene_binding_state as _sbs)
+                            _bstate = _sbs(_scene_id, task_tag or "", repo_key=task_repo or "",
+                                           user_id=task_uid or 0)
+                            _binding_status = _bstate.get("status") or ""
+                            if _binding_status == _UNBOUND:
+                                if (_baseline_epoch is None
+                                        or _baseline_epoch <= _ff_cutoff_epoch):
+                                    log.warning(f"_check_stale_queued_tasks: task {tid} scene binding unbound "
+                                                f"(scene={_scene_id}, agent={task_tag}) -> fast fail (Issue #5512)")
+                                    _stale_queued_write(
+                                        tid, lambda wc: _fail_task_binding_unbound(
+                                            wc, tid, _bstate, repo_key=task_repo or "",
+                                            agent_type=task_tag or ""))
                                     continue
-                                _gd = _unclaimed_grace_decision(c, tid, "selector")
-                                if _gd in ("granted", "waiting"):
-                                    continue
-                            elif _sel_bucket == "all_busy":
-                                try:
-                                    _sel_ids = _selector_candidate_engine_ids(
-                                        _sel, task_tag or "", repo_key=task_repo or "",
-                                        task_user_id=task_uid or 0, repo_sets=_sel_repo_sets)
-                                    _skip, _sel_note = _evaluate_all_busy_grace(
-                                        c, tid, _sel_ids, "selector", task_tag or "")
-                                except Exception as _ab:
-                                    log.warning(f"_check_stale_queued_tasks: selector all_busy "
-                                                f"grace decision failed for {tid}: {_ab}")
-                                    _skip, _sel_note = False, ""
-                                if _skip:
-                                    continue
-                        if _gd == "exhausted":
-                            _fail_task_selector(
-                                c, tid, _selector_hard_reason + "；"
-                                + _UNCLAIMED_GRACE_EXHAUSTED_NOTE)
-                            continue
-                        if _sel_note:
-                            _fail_task_selector(
-                                c, tid, _selector_hard_reason + "；" + _sel_note)
-                            continue
-                        _fail_task_selector(c, tid, _selector_hard_reason)
-                        continue
-                    if _pool_tag_capability_empty(c, task_tag or ""):
-                        _record_task_pool_tag_empty(
-                            task_tag or "", task_repo or "", "tag_map_empty")
-                        _fail_task_selector(
-                            c, tid,
-                            f"{_reason}；原因=池内不存在任何绑定该标签的引擎（tag_map_empty），"
-                            f"任务停止派发（Issue #7400 排队超时安全网）")
-                        continue
-                    _fail_task_selector(c, tid, _reason)
-            except Exception as _se1208:
-                log.warning(f"_check_stale_queued_tasks: selector sweep failed: {_se1208}")
-            try:
-                from src.kernel import chat_queue_metrics as _cq_metrics_4742
-                for _row_chat in _iter_locked_rows(_ids_chat, _fetch_chat_row):
-                    tid, rid, tuid = _row_chat
-                    _reason_4742 = ""
-                    try:
-                        _reason_4742 = _runtime_claimable_reason_locked(c, rid)
-                    except Exception as _re4742:
-                        log.warning(f"_check_stale_queued_tasks: chat claimable check "
-                                    f"failed for {tid}: {_re4742}")
-                    if not _reason_4742:
-                        _cq_metrics_4742.record_unclaimed_once("stale_wait", tid)
-                        continue
-                    _fail_task_chat_unclaimed(c, tid, rid, _reason_4742,
-                                             _STALE_QUEUED_THRESHOLD)
-                    _cq_metrics_4742.record_unclaimed_once("stale_failed", tid)
-            except Exception as _se4742:
-                log.warning(f"_check_stale_queued_tasks: chat empty-binding sweep failed: {_se4742}")
-            if not _ids_bound:
-                return
-            for _row_bound in _iter_locked_rows(_ids_bound, _fetch_bound_row):
-                (tid, peids, task_tag, task_repo, task_uid,
-                 task_created, task_serial, task_exp,
-                 task_runtime_id, task_source, task_evseq) = _row_bound
-                _holder = _session_serial_holder(c, tid)
-                if _holder is None:
-                    continue
-                if _holder:
-                    _mark_waiting_serialized_session(c, tid, _holder)
-                    continue
-                try:
-                    _engine_ids = _json.loads(peids) if peids else []
-                except Exception:
-                    _engine_ids = []
-                if not _engine_ids:
-                    continue
-                _directed = (int(task_runtime_id or 0) > 0
-                             or (task_source or "") == "directed")
-                _explicit_pool = (not _directed
-                                  and (task_source or "") != "auto")
-                _require_broadcast = not _directed
-                _reach_require_broadcast = _require_broadcast and not _explicit_pool
-                _baseline_epoch = _hard_baseline_epoch(task_created, task_serial)
-                _created_epoch = _parse_dt(task_created)
-                _stale_eligible = (_created_epoch is None
-                                   or _created_epoch <= _stale_cutoff_epoch)
-                _scene_id = ""
-                if task_evseq:
-                    try:
-                        c.execute("SELECT scene_id FROM events WHERE seq=?", (task_evseq,))
-                        _sr = c.fetchone()
-                        _scene_id = (_sr[0] or "") if _sr else ""
-                    except Exception as _se5512:
-                        log.warning(f"_check_stale_queued_tasks: scene lookup failed for {tid}: {_se5512}")
-                _binding_status = ""
-                if _scene_id:
-                    try:
-                        from src.domains.runtime.engine.binding_health import (
-                            UNBOUND as _UNBOUND, scene_binding_state as _sbs)
-                        _bstate = _sbs(_scene_id, task_tag or "", repo_key=task_repo or "",
-                                       user_id=task_uid or 0)
-                        _binding_status = _bstate.get("status") or ""
-                        if _binding_status == _UNBOUND:
-                            if (_baseline_epoch is None
-                                    or _baseline_epoch <= _ff_cutoff_epoch):
-                                log.warning(f"_check_stale_queued_tasks: task {tid} scene binding unbound "
-                                            f"(scene={_scene_id}, agent={task_tag}) -> fast fail (Issue #5512)")
-                                _fail_task_binding_unbound(
-                                    c, tid, _bstate, repo_key=task_repo or "",
-                                    agent_type=task_tag or "")
                                 continue
+                        except Exception as _be5512:
+                            log.warning(f"_check_stale_queued_tasks: binding state check failed for {tid}: {_be5512}")
+                    if (_baseline_epoch is not None and _baseline_epoch <= _ff_cutoff_epoch
+                            and _binding_status in ("", "bound", "partial", "no_binding")):
+                        try:
+                            from src.domains.runtime.engine.binding_health import (
+                                unclaimed_evidence_threshold as _uet6990)
+                            _bind_bucket = _classify_unclaimed_reason(
+                                c, _engine_ids, task_tag or "", repo_key=task_repo or "",
+                                task_user_id=task_uid or 0, require_broadcast=_require_broadcast)
+                            if _bind_bucket == "unclaimed":
+                                _bind_thr = _uet6990()
+                                _bind_streak = _consecutive_unclaimed_streak_by_binding(
+                                    c, _engine_ids, task_tag or "",
+                                    limit=max(_bind_thr + 1, 10))
+                                if _bind_streak >= _bind_thr:
+                                    log.warning(
+                                        f"_check_stale_queued_tasks: "
+                                        f"{_binding_key(_engine_ids)} agent={task_tag or '-'} "
+                                        f"{_bind_streak} consecutive unclaimed (>= {_bind_thr}), "
+                                        f"reason={_bind_bucket}; binding kept (Issue #6990)")
+                        except Exception as _bs5512:
+                            log.warning(f"_check_stale_queued_tasks: binding-never-claim check "
+                                        f"failed for {tid}: {_bs5512}")
+                    if not _stale_eligible:
+                        continue
+                    _reachable = _check_pool_engines_reachable(
+                        _engine_ids, task_tag or "", task_repo or "", task_user_id=task_uid or 0,
+                        require_broadcast=_reach_require_broadcast)
+                    _has_healthy = _check_pool_has_healthy(_engine_ids)
+                    _hard_expired = (_baseline_epoch is not None
+                                     and _baseline_epoch <= _hard_cutoff_epoch)
+                    if _has_healthy:
+                        if not _reachable:
+                            if _resolve_stale_broadcast_disabled(
+                                    c, tid, _engine_ids, task_tag, task_repo, task_uid,
+                                    task_source, _require_broadcast, explicit=_explicit_pool,
+                                    hard_expired=_hard_expired):
+                                continue
+                            log.warning(f"_check_stale_queued_tasks: engine(s) {_engine_ids} healthy by score "
+                                        f"but physically unreachable -> fail task {tid} (Issue #1487)")
+                            _stale_queued_write(
+                                tid, lambda wc: _fail_task_pool_unreachable(
+                                    wc, tid, _engine_ids, task_tag or "",
+                                    repo_key=task_repo or "", task_user_id=task_uid or 0,
+                                    note="健康分达标但物理不可达", explicit=_explicit_pool))
                             continue
-                    except Exception as _be5512:
-                        log.warning(f"_check_stale_queued_tasks: binding state check failed for {tid}: {_be5512}")
-                if (_baseline_epoch is not None and _baseline_epoch <= _ff_cutoff_epoch
-                        and _binding_status in ("", "bound", "partial", "no_binding")):
-                    try:
-                        from src.domains.runtime.engine.binding_health import (
-                            unclaimed_evidence_threshold as _uet6990)
-                        _bind_bucket = _classify_unclaimed_reason(
-                            c, _engine_ids, task_tag or "", repo_key=task_repo or "",
-                            task_user_id=task_uid or 0, require_broadcast=_require_broadcast)
-                        if _bind_bucket == "unclaimed":
-                            _bind_thr = _uet6990()
-                            _bind_streak = _consecutive_unclaimed_streak_by_binding(
-                                c, _engine_ids, task_tag or "",
-                                limit=max(_bind_thr + 1, 10))
-                            if _bind_streak >= _bind_thr:
-                                log.warning(
-                                    f"_check_stale_queued_tasks: "
-                                    f"{_binding_key(_engine_ids)} agent={task_tag or '-'} "
-                                    f"{_bind_streak} consecutive unclaimed (>= {_bind_thr}), "
-                                    f"reason={_bind_bucket}; binding kept (Issue #6990)")
-                    except Exception as _bs5512:
-                        log.warning(f"_check_stale_queued_tasks: binding-never-claim check "
-                                    f"failed for {tid}: {_bs5512}")
-                if not _stale_eligible:
-                    continue
-                _reachable = _check_pool_engines_reachable(
-                    _engine_ids, task_tag or "", task_repo or "", task_user_id=task_uid or 0,
-                    require_broadcast=_reach_require_broadcast)
-                _has_healthy = _check_pool_has_healthy(_engine_ids)
-                _hard_expired = (_baseline_epoch is not None
-                                 and _baseline_epoch <= _hard_cutoff_epoch)
-                if _has_healthy:
-                    if not _reachable:
-                        if _resolve_stale_broadcast_disabled(
-                                c, tid, _engine_ids, task_tag, task_repo, task_uid,
-                                task_source, _require_broadcast, explicit=_explicit_pool,
-                                hard_expired=_hard_expired):
+                        if not _hard_expired:
                             continue
-                        log.warning(f"_check_stale_queued_tasks: engine(s) {_engine_ids} healthy by score "
-                                    f"but physically unreachable -> fail task {tid} (Issue #1487)")
-                        _fail_task_pool_unreachable(
-                            c, tid, _engine_ids, task_tag or "",
+                        _bucket = _classify_unclaimed_reason(
+                            c, _engine_ids, task_tag or "",
                             repo_key=task_repo or "", task_user_id=task_uid or 0,
-                            note="健康分达标但物理不可达", explicit=_explicit_pool)
+                            require_broadcast=_require_broadcast)
+                        _note = ""
+                        if _bucket == "unclaimed":
+                            if _server_claim_compensation(c, tid, "id"):
+                                continue
+                            _gd = _unclaimed_grace_decision(c, tid, "id")
+                            if _gd in ("granted", "waiting"):
+                                continue
+                            if _gd == "exhausted":
+                                _note = _UNCLAIMED_GRACE_EXHAUSTED_NOTE
+                                if _scene_id:
+                                    try:
+                                        from src.domains.runtime.engine.binding_health import (
+                                            unclaimed_evidence_threshold as _uet6990)
+                                        _thr = _uet6990()
+                                        _streak = _consecutive_unclaimed_streak(
+                                            c, _scene_id, task_tag or "",
+                                            limit=max(_thr + 1, 10))
+                                        if _streak >= _thr:
+                                            log.warning(
+                                                f"_check_stale_queued_tasks: scene={_scene_id} "
+                                                f"agent={task_tag} {_streak} consecutive unclaimed "
+                                                f"(>= {_thr}); binding kept (Issue #6990)")
+                                    except Exception as _dg5512:
+                                        log.warning(f"_check_stale_queued_tasks: unclaimed evidence "
+                                                    f"check failed for {tid}: {_dg5512}")
+                        elif _bucket == "all_busy":
+                            _skip, _note = _evaluate_all_busy_grace(
+                                c, tid, _engine_ids, "id", task_tag or "")
+                            if _skip:
+                                continue
+                        log.warning(f"_check_stale_queued_tasks: task {tid} queued past hard window "
+                                    f"({_STALE_QUEUED_HARD_THRESHOLD}s) with reachable pool -> fail (Issue #3635)")
+                        _stale_queued_write(
+                            tid, lambda wc: _fail_task_pool_unclaimed(
+                                wc, tid, _engine_ids, task_tag or "",
+                                waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
+                                repo_key=task_repo or "",
+                                task_user_id=task_uid or 0,
+                                note=_note,
+                                explicit=_explicit_pool,
+                                require_broadcast=_require_broadcast))
                         continue
-                    if not _hard_expired:
-                        continue
-                    _bucket = _classify_unclaimed_reason(
-                        c, _engine_ids, task_tag or "",
-                        repo_key=task_repo or "", task_user_id=task_uid or 0,
-                        require_broadcast=_require_broadcast)
-                    _note = ""
-                    if _bucket == "unclaimed":
-                        if _server_claim_compensation(c, tid, "id"):
-                            continue
-                        _gd = _unclaimed_grace_decision(c, tid, "id")
-                        if _gd in ("granted", "waiting"):
-                            continue
-                        if _gd == "exhausted":
-                            _note = _UNCLAIMED_GRACE_EXHAUSTED_NOTE
-                            if _scene_id:
-                                try:
-                                    from src.domains.runtime.engine.binding_health import (
-                                        unclaimed_evidence_threshold as _uet6990)
-                                    _thr = _uet6990()
-                                    _streak = _consecutive_unclaimed_streak(
-                                        c, _scene_id, task_tag or "",
-                                        limit=max(_thr + 1, 10))
-                                    if _streak >= _thr:
-                                        log.warning(
-                                            f"_check_stale_queued_tasks: scene={_scene_id} "
-                                            f"agent={task_tag} {_streak} consecutive unclaimed "
-                                            f"(>= {_thr}); binding kept (Issue #6990)")
-                                except Exception as _dg5512:
-                                    log.warning(f"_check_stale_queued_tasks: unclaimed evidence "
-                                                f"check failed for {tid}: {_dg5512}")
-                    elif _bucket == "all_busy":
-                        _skip, _note = _evaluate_all_busy_grace(
-                            c, tid, _engine_ids, "id", task_tag or "")
-                        if _skip:
-                            continue
-                    log.warning(f"_check_stale_queued_tasks: task {tid} queued past hard window "
-                                f"({_STALE_QUEUED_HARD_THRESHOLD}s) with reachable pool -> fail (Issue #3635)")
-                    _fail_task_pool_unclaimed(c, tid, _engine_ids, task_tag or "",
-                                              waited_seconds=_STALE_QUEUED_HARD_THRESHOLD,
-                                              repo_key=task_repo or "",
-                                              task_user_id=task_uid or 0,
-                                              note=_note,
-                                              explicit=_explicit_pool,
-                                              require_broadcast=_require_broadcast)
-                    continue
-                if _reachable:
-                    log.info(f"_check_stale_queued_tasks: engine(s) {_engine_ids} unhealthy but reachable, "
-                             f"wait window elapsed -> fail task {tid} (grape#253)")
-                    _fail_task_pool_unhealthy(c, tid, _engine_ids, _STALE_QUEUED_THRESHOLD,
-                                              explicit=_explicit_pool)
-                else:
-                    _fail_task_pool_unreachable(
-                        c, tid, _engine_ids, task_tag or "",
-                        repo_key=task_repo or "", task_user_id=task_uid or 0,
-                        explicit=_explicit_pool)
+                    if _reachable:
+                        log.info(f"_check_stale_queued_tasks: engine(s) {_engine_ids} unhealthy but reachable, "
+                                 f"wait window elapsed -> fail task {tid} (grape#253)")
+                        _stale_queued_write(
+                            tid, lambda wc: _fail_task_pool_unhealthy(
+                                wc, tid, _engine_ids, _STALE_QUEUED_THRESHOLD,
+                                explicit=_explicit_pool))
+                    else:
+                        _stale_queued_write(
+                            tid, lambda wc: _fail_task_pool_unreachable(
+                                wc, tid, _engine_ids, task_tag or "",
+                                repo_key=task_repo or "", task_user_id=task_uid or 0,
+                                explicit=_explicit_pool))
     except Exception as e:
         log.warning(f"_check_stale_queued_tasks failed: {e}")
 
