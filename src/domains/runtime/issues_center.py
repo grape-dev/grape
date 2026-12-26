@@ -129,7 +129,8 @@ from src.kernel.session_manager import db, db_lock, get_chat_config, create_conv
 from src.kernel.db_lock_metrics import foreground_lock_budget
 
 
-def resolve_issue_card_ids(repo_key: str, issue_number) -> dict:
+def resolve_issue_card_ids(repo_key: str, issue_number, *,
+                           propagate_errors: bool = False) -> dict:
     """Issue #3944：`(repo_key, issue_number)` → 内部需求卡片 id 的稳定唯一选取口径。
 
     背景：历史版本（2026-10-06 幂等修复前）同一 `(repo_key, issue_number)` 可能
@@ -167,12 +168,10 @@ def resolve_issue_card_ids(repo_key: str, issue_number) -> dict:
             rows = [r[0] for r in c.fetchall()]
     except Exception as e:
         from src.kernel import issue_id_resolve_metrics as _issue_id_metrics
-        _kind = _issue_id_metrics.record(_issue_id_metrics.classify_exception(e))
         _msg = f"resolve_issue_card_ids: query failed repo={rk} issue_number={issue_number}: {e}"
-        if _kind == _issue_id_metrics.KIND_TABLE_MISSING:
-            log.error(_msg)
-        else:
-            log.warning(_msg)
+        _issue_id_metrics.report_exception(log, e, _msg)
+        if propagate_errors:
+            raise
         return {"issue_id": None, "duplicate_card_count": 0, "duplicate_card_ids": []}
     if not rows:
         return {"issue_id": None, "duplicate_card_count": 0, "duplicate_card_ids": []}

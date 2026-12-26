@@ -1360,17 +1360,11 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                         where=f"{label}runtime env contract", strict=True):
                     _not_applicable.add("GRAPE_ISSUE_ID")
             except Exception as exc:
-                if not getattr(exc, "_issue_id_resolve_reported", False):
-                    from src.kernel import issue_id_resolve_metrics as _issue_id_metrics
-                    _kind = _issue_id_metrics.record(
-                        _issue_id_metrics.classify_exception(exc))
-                    _msg = (f"{label}runtime env contract: GRAPE_ISSUE_ID resolve failed "
-                            f"(backend={backend_name or '-'} repo={repo_key or '-'} "
-                            f"issue_number={issue_number}): {exc}")
-                    if _kind == _issue_id_metrics.KIND_TABLE_MISSING:
-                        log.error(_msg)
-                    else:
-                        log.warning(_msg)
+                from src.kernel import issue_id_resolve_metrics as _issue_id_metrics
+                _msg = (f"{label}runtime env contract: GRAPE_ISSUE_ID resolve failed "
+                        f"(backend={backend_name or '-'} repo={repo_key or '-'} "
+                        f"issue_number={issue_number}): {exc}")
+                _issue_id_metrics.report_exception(log, exc, _msg)
         elif str(env.get("PR_NUMBER") or "").strip():
             _not_applicable.add("GRAPE_ISSUE_ID")
     _injected_wb = (env.get("GRAPE_WORK_BRANCH") or "").strip()

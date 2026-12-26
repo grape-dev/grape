@@ -12,11 +12,11 @@ FAIL_KINDS = (KIND_TABLE_MISSING, KIND_OTHER)
 _MYSQL_MISSING_TABLE_CODE = "1146"
 _MISSING_ISSUE_PATTERNS = (
     re.compile(
-        r"no\s+such\s+table:\s*(?:[A-Za-z_][\w$]*\.)?[\"'`]?issue[\"'`]?(?:\b|$)",
+        r"no\s+such\s+table:\s*(?:[A-Za-z_][\w$]*\.)?[\"'`]?(?:rt_)?issue[\"'`]?(?:\b|$)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"table\s+[\"'`]?(?:[^\"'`\s.]+\.)?[\"'`]?issue[\"'`]?\s+"
+        r"table\s+[\"'`]?(?:[^\"'`\s.]+\.)?[\"'`]?(?:rt_)?issue[\"'`]?\s+"
         r"(?:does\s+not\s+exist|doesn't\s+exist)",
         re.IGNORECASE,
     ),
@@ -55,12 +55,10 @@ def classify_exception(exc) -> str:
             return KIND_TABLE_MISSING
     args = getattr(exc, "args", ()) or ()
     if args and str(args[0]) == _MYSQL_MISSING_TABLE_CODE and re.search(
-            r"\bissue\b", text, re.IGNORECASE):
+            r"(?:^|[^A-Za-z0-9_])(?:rt_)?issue(?:$|[^A-Za-z0-9_])",
+            text, re.IGNORECASE):
         return KIND_TABLE_MISSING
     return KIND_OTHER
-
-
-classify = classify_exception
 
 
 def normalize_kind(kind) -> str:
@@ -76,4 +74,23 @@ def record(kind) -> str:
                 inst["failed"].labels(kind=normalized).inc()
             except Exception:
                 pass
+    return normalized
+
+
+def report_exception(logger, exc, message) -> str:
+    try:
+        already = bool(getattr(exc, "_issue_id_resolve_reported", False))
+    except Exception:
+        already = False
+    if already:
+        return normalize_kind(classify_exception(exc))
+    normalized = record(classify_exception(exc))
+    if normalized == KIND_TABLE_MISSING:
+        logger.error(message)
+    else:
+        logger.warning(message)
+    try:
+        setattr(exc, "_issue_id_resolve_reported", True)
+    except Exception:
+        pass
     return normalized
