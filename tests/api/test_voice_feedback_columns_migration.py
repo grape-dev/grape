@@ -4,7 +4,7 @@ import pytest
 
 from src.api import db_setup as ds
 
-MIG_VERSION = "202612260001"
+MIG_VERSION = "202612280001"
 MIG_NAME = "voice-unified-feedback-columns"
 TABLE = "user_feedback"
 COLUMNS = ("app_id", "origin")

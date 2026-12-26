@@ -39,7 +39,18 @@ class FeedbackBody(BaseModel):
     plugin_version: str = ''
     client_os: str = ''
     client_version: str = ''
+    app_id: str = ''
+    origin: str = ''
+    kind: str = ''
 
+
+FEEDBACK_APP_IDS = frozenset({"grape-dsh", "grape-kit", "grape-cli"})
+FEEDBACK_VOICE_ORIGINS = frozenset({"manual_form", "conversation", "client_telemetry"})
+FEEDBACK_VOICE_KINDS = {
+    "complaint": "other",
+    "wish": "suggestion",
+    "error_report": "bug",
+}
 
 CLIENT_CHANNELS = frozenset({"dsh", "aishell"})
 CLIENT_OS_VALUES = frozenset({"windows", "macos", "linux"})
@@ -136,6 +147,41 @@ def _client_ctx_columns_ready() -> bool:
     return ready
 
 
+_VOICE_COLUMNS_READY = None
+_VOICE_COLUMNS = ("app_id", "origin")
+
+
+def _feedback_voice_columns_ready() -> bool:
+    global _VOICE_COLUMNS_READY
+    if _VOICE_COLUMNS_READY is not None:
+        return _VOICE_COLUMNS_READY
+    ready = False
+    try:
+        from src.kernel.ddl_safety import table_columns
+        from src.kernel.session_manager import db as _db, db_lock
+
+        with db_lock:
+            cols = set(table_columns(_db.cursor(), "user_feedback"))
+        ready = set(_VOICE_COLUMNS) <= cols
+        if not ready:
+            try:
+                from src.domains.mgmt.migrations.feedback_voice_columns import (
+                    add_feedback_voice_columns,
+                )
+                add_feedback_voice_columns()
+                with db_lock:
+                    cols = set(table_columns(_db.cursor(), "user_feedback"))
+                ready = set(_VOICE_COLUMNS) <= cols
+            except Exception as _he:
+                log.warning(f"feedback: 声音来源两列补列失败，降级老字段读写: {_he}")
+    except Exception as _e:
+        log.warning(f"feedback: 探测声音来源两列失败，降级老字段读写: {_e}")
+    _VOICE_COLUMNS_READY = ready
+    if not ready:
+        log.warning("feedback: user_feedback 缺声音来源两列（迁移 202612280001 未生效？）")
+    return ready
+
+
 def _feedback_issue_url(repo_key, issue_number) -> str:
     if not (repo_key and issue_number):
         return ''
@@ -150,7 +196,8 @@ def _backfill_issue_urls(items: list) -> list:
         if it.get("issue_url"):
             continue
         if feedback_routes_to_official(
-                it.get("source"), it.get("skill_scope"), it.get("feedback_kind")):
+                it.get("source"), it.get("skill_scope"), it.get("feedback_kind"),
+                it.get("origin")):
             continue
         it["issue_url"] = _feedback_issue_url(
             it.get("repo_key"), it.get("issue_number"))
@@ -331,10 +378,15 @@ def _resolve_token_task_context(user: dict) -> dict:
 
 def _agent_task_feedback_count(task_id: str) -> int:
     try:
+        voice_clause = ""
+        if _feedback_voice_columns_ready():
+            voice_clause = (" AND LOWER(COALESCE(origin,'')) NOT IN "
+                            "('manual_form','conversation','client_telemetry')")
         with db_lock:
             c = db.cursor()
             c.execute(
-                "SELECT COUNT(*) FROM user_feedback WHERE source='agent' AND task_id=? AND is_deleted=0",
+                "SELECT COUNT(*) FROM user_feedback WHERE source='agent' AND task_id=? "
+                "AND is_deleted=0" + voice_clause,
                 (task_id,))
             return c.fetchone()[0]
     except Exception:
@@ -352,18 +404,44 @@ def get_feedback_context(event_seq: int, user: dict = Depends(require_no_session
 
 
 @router.post('/feedback', operation_id="feedback_submit",
-             summary="Submit feedback", description="Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves repo/task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key.",
+             summary="Submit feedback", description="Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves repo/task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key. Voice feedback (origin=manual_form/conversation/client_telemetry) requires an explicit non-empty repo_key and is converted to an issue by feedback_issue_converter.",
              tags=["feedback"])
 @audited
 def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or_api_key)):
     auth_type = user.get("auth_type", "jwt")
     source = "agent" if is_worker_session(user) else "user"
 
+    raw_app_id = str(getattr(body, "app_id", "") or "").strip().lower()
+    if raw_app_id and raw_app_id not in FEEDBACK_APP_IDS:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": f"Invalid app_id: {raw_app_id!r}; allowed: {', '.join(sorted(FEEDBACK_APP_IDS))}"})
+    app_id = raw_app_id if raw_app_id else ""
+    raw_origin = str(getattr(body, "origin", "") or "").strip().lower()
+    if raw_origin and raw_origin not in FEEDBACK_VOICE_ORIGINS:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": f"Invalid origin: {raw_origin!r}; allowed: {', '.join(sorted(FEEDBACK_VOICE_ORIGINS))}"})
+    origin = raw_origin if raw_origin else ""
+    is_voice = origin in FEEDBACK_VOICE_ORIGINS
+    raw_kind = str(getattr(body, "kind", "") or "").strip().lower()
+    if raw_kind and raw_kind not in FEEDBACK_VOICE_KINDS:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": f"Invalid kind: {raw_kind!r}; allowed: {', '.join(sorted(FEEDBACK_VOICE_KINDS))}"})
+    explicit_repo_key = str(getattr(body, "repo_key", "") or "").strip()
+    if is_voice and not explicit_repo_key:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "voice 反馈必须显式提供非空 repo_key"})
+
     if is_worker_session(user):
         token_ctx = _resolve_token_task_context(user)
         repo_key = token_ctx["repo_key"]
         task_id = token_ctx["task_id"] or ''
-        if task_id and _agent_task_feedback_count(task_id) >= FEEDBACK_MAX_PER_AGENT_TASK:
+        if is_voice and not str(repo_key or '').strip():
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "voice 反馈必须显式提供非空 repo_key"})
+        if not is_voice and task_id and _agent_task_feedback_count(task_id) >= FEEDBACK_MAX_PER_AGENT_TASK:
             raise HTTPException(status_code=429, detail={
                 "code": 429, "message": f"每个任务最多提交 {FEEDBACK_MAX_PER_AGENT_TASK} 条反馈"})
         event_seq = token_ctx.get("event_seq")
@@ -388,33 +466,43 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
         skill = (ctx or {}).get("skill") or {}
         fail_summary = (ctx or {}).get("fail_summary") or ''
     else:
-        ctx = _collect_feedback_context(body.event_seq, user) if body.event_seq else None
-        repo_key = (ctx and ctx.get("repo_key")) or (body.repo_key or '')
+        event_seq_in = getattr(body, "event_seq", 0)
+        ctx = _collect_feedback_context(event_seq_in, user) if event_seq_in else None
+        repo_key = explicit_repo_key if is_voice else ((ctx and ctx.get("repo_key")) or (explicit_repo_key or ''))
         task_id = (ctx and (ctx.get("task") or {}).get("task_id")) or ''
         issue_number = (ctx and ctx.get("issue_number")) or ''
         issue_id = (ctx and ctx.get("issue_id"))
         agent_type = (ctx and ctx.get("agent_type")) or ''
         fail_summary = (ctx and ctx.get("fail_summary")) or ''
         skill = (ctx and ctx.get("skill")) or {}
-        event_seq = body.event_seq or None
+        event_seq = event_seq_in or None
+    if is_voice:
+        issue_number = ''
+        issue_id = None
+    category = FEEDBACK_VOICE_KINDS.get(raw_kind, getattr(body, "category", "")) if (is_voice and raw_kind) else getattr(body, "category", "")
     skill_id = skill.get("skill_id")
     skill_name = skill.get("skill_name") or ''
     skill_scope = skill.get("skill_scope") or ''
+    feedback_kind = getattr(body, "feedback_kind", "") or ""
     from src.domains.mgmt.public import feedback_routes_to_official
-    issue_url = ('' if feedback_routes_to_official(source, skill_scope, body.feedback_kind)
-                 else _feedback_issue_url(repo_key, issue_number))
+    issue_url = ('' if is_voice or feedback_routes_to_official(
+        source, skill_scope, feedback_kind, origin)
+        else _feedback_issue_url(repo_key, issue_number))
 
     if source == "user":
-        client_channel = _norm_client_channel(body.client_channel)
-        client_os = _norm_client_os(body.client_os)
-        plugin_version = _norm_plugin_version(body.plugin_version, body.client_version)
+        client_channel = _norm_client_channel(getattr(body, "client_channel", ""))
+        client_os = _norm_client_os(getattr(body, "client_os", ""))
+        plugin_version = _norm_plugin_version(
+            getattr(body, "plugin_version", ""), getattr(body, "client_version", ""))
     else:
         client_channel = ''
         client_os = ''
         plugin_version = ''
 
     from src.domains.insight.public import redact_issue_text
-    fail_summary = redact_issue_text(fail_summary, 500)
+    fail_summary = '' if is_voice else redact_issue_text(fail_summary, 500)
+    safe_title = redact_issue_text(getattr(body, "title", ""), None)
+    safe_description = redact_issue_text(getattr(body, "description", ""), None)
 
     engine_info = ''
     if ctx and ctx.get("engine"):
@@ -424,37 +512,46 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
         except Exception:
             engine_info = ''
     has_ctx = _client_ctx_columns_ready()
-    _base_cols = (
-        "user_id, username, category, title, description, page_url, repo_key, "
-        "attachment_url, attachment_name, status, event_seq, task_id, issue_id, "
-        "issue_number, issue_url, agent_type, engine_info, fail_summary, source, "
-        "skill_id, skill_name, skill_scope, feedback_kind")
-    _base_vals = "VALUES (?,?,?,?,?,?,?,?,?, 'open', ?,?,?,?,?,?,?,?,?,?,?,?,?"
-    _cols = _base_cols + (", client_channel, plugin_version, client_os" if has_ctx else "")
+    has_voice = _feedback_voice_columns_ready()
+    insert_cols = [
+        "user_id", "username", "category", "title", "description", "page_url",
+        "repo_key", "attachment_url", "attachment_name", "status", "event_seq",
+        "task_id", "issue_id", "issue_number", "issue_url", "agent_type",
+        "engine_info", "fail_summary", "source", "skill_id", "skill_name",
+        "skill_scope", "feedback_kind",
+    ]
+    insert_vals = [
+        user.get('id') or 0, user.get('username') or '',
+        category, safe_title, safe_description,
+        getattr(body, "page_url", "") or '', repo_key,
+        getattr(body, "attachment_url", "") or '',
+        getattr(body, "attachment_name", "") or '',
+        'open', event_seq, task_id, issue_id, issue_number, issue_url, agent_type,
+        engine_info, fail_summary, source, skill_id, skill_name, skill_scope,
+        feedback_kind,
+    ]
     if has_ctx:
-        _vals = _base_vals + ",?,?,?)"
-    else:
-        _vals = _base_vals + ")"
-    _params = (user.get('id') or 0, user.get('username') or '',
-               body.category, body.title, body.description,
-               body.page_url or '', repo_key,
-               body.attachment_url or '', body.attachment_name or '',
-               event_seq, task_id, issue_id, issue_number, issue_url, agent_type,
-               engine_info, fail_summary, source, skill_id, skill_name, skill_scope,
-               body.feedback_kind or '')
-    if has_ctx:
-        _params = _params + (client_channel, plugin_version, client_os)
+        insert_cols += ["client_channel", "plugin_version", "client_os"]
+        insert_vals += [client_channel, plugin_version, client_os]
+    if has_voice:
+        insert_cols += ["app_id", "origin"]
+        insert_vals += [app_id, origin]
     try:
         with db_lock:
             c = db.cursor()
-            c.execute(f"INSERT INTO user_feedback ({_cols}) {_vals}", _params)
+            c.execute(
+                f"INSERT INTO user_feedback ({', '.join(insert_cols)}) "
+                f"VALUES ({', '.join(['?'] * len(insert_cols))})",
+                tuple(insert_vals))
             db.commit()
             fid = c.lastrowid
         log.info(f"feedback: submitted id={fid} by={user.get('username') or auth_type} "
-                 f"source={source} category={body.category} event_seq={event_seq or 0} "
+                 f"source={source} category={category} event_seq={event_seq or 0} "
+                 f"app_id={app_id or '-'} origin={origin or '-'} "
                  f"channel={client_channel or '-'} os={client_os or '-'} "
                  f"plugin_version={plugin_version or '-'}")
-        return {"id": fid, "status": "open", "message": "反馈已提交"}
+        return {"id": fid, "status": "open", "message": "反馈已提交",
+                "app_id": app_id, "origin": origin}
     except HTTPException:
         raise
     except Exception as e:
@@ -464,7 +561,7 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
 
 @router.get('/feedback/list', operation_id="feedback_list", summary="List feedback (admin)",
             description="Admin feedback list with status/category/search/source/"
-                        "channel/os/plugin_version filters (admin-only). "
+                        "app_id/origin/channel/os/plugin_version filters (admin-only). "
                         "Pagination is 0-based: page starts at 0, valid range "
                         "0..max(1,ceil(total/size))-1 (the last page is always addressable, "
                         "even when total=0). "
@@ -475,6 +572,8 @@ def list_feedback(
     category: str = Query('', description='筛选类型'),
     search: str = Query('', description='搜索标题/描述'),
     source: str = Query('', description='筛选来源 user/agent'),
+    app_id: str = Query('', description='筛选应用 grape-dsh/grape-kit/grape-cli'),
+    origin: str = Query('', description='筛选声音来源 manual_form/conversation/client_telemetry'),
     channel: str = Query('', description='筛选反馈渠道 dsh/aishell/unknown'),
     os_filter: str = Query('', alias='os',
                            description='筛选系统 windows/macos/linux/unknown（兼容 win32/darwin）'),
@@ -484,6 +583,7 @@ def list_feedback(
     user: dict = Depends(require_admin),
 ):
     has_ctx = _client_ctx_columns_ready()
+    has_voice = _feedback_voice_columns_ready()
     try:
         with db_lock:
             c = db.cursor()
@@ -501,6 +601,16 @@ def list_feedback(
             if source:
                 conditions.append("source=?")
                 params.append(source)
+            f_app = str(app_id or "").strip().lower()
+            f_origin = str(origin or "").strip().lower()
+            if f_app:
+                conditions.append("COALESCE(app_id,'')=?" if has_voice else "1=0")
+                if has_voice:
+                    params.append(f_app)
+            if f_origin:
+                conditions.append("COALESCE(origin,'')=?" if has_voice else "1=0")
+                if has_voice:
+                    params.append(f_origin)
             f_channel = _filter_channel(channel)
             f_os = _filter_os(os_filter)
             f_version = _filter_version(plugin_version)
@@ -518,40 +628,51 @@ def list_feedback(
             c.execute(f"SELECT COUNT(*) FROM user_feedback{where}", tuple(params))
             total = c.fetchone()[0]
 
+            select_cols = [
+                "id", "user_id", "username", "category", "title", "description",
+                "page_url", "repo_key", "attachment_url", "attachment_name", "status",
+                "priority", "handler_name", "handler_remark", "handled_at", "created_at",
+                "updated_at", "source", "skill_id", "skill_name", "skill_scope",
+                "issue_url", "issue_number", "issue_id", "feedback_kind",
+            ]
+            if has_ctx:
+                select_cols += ["client_channel", "plugin_version", "client_os"]
+            if has_voice:
+                select_cols += ["app_id", "origin"]
             c.execute(
-                f"SELECT id, user_id, username, category, title, description, "
-                f"page_url, repo_key, attachment_url, attachment_name, status, priority, "
-                f"handler_name, handler_remark, handled_at, created_at, updated_at, "
-                f"source, skill_id, skill_name, skill_scope, issue_url, issue_number, issue_id, "
-                f"feedback_kind"
-                + (", client_channel, plugin_version, client_os" if has_ctx else "") +
-                f" FROM user_feedback{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                f"SELECT {', '.join(select_cols)} FROM user_feedback{where} "
+                f"ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 tuple(params + [size, page * size]))
             rows = c.fetchall()
 
         items = []
         for r in rows:
+            d = dict(zip(select_cols, r))
             items.append({
-                "id": r[0], "user_id": r[1], "username": r[2],
-                "category": r[3], "title": r[4], "description": r[5],
-                "page_url": r[6] or '', "repo_key": r[7] or '',
-                "attachment_url": r[8] or '', "attachment_name": r[9] or '',
-                "status": r[10], "priority": r[11],
-                "handler_name": r[12] or '', "handler_remark": r[13] or '',
-                "handled_at": r[14] or '', "created_at": r[15] or '',
-                "updated_at": r[16] or '',
-                "source": r[17] or 'user', "skill_id": r[18], "skill_name": r[19] or '',
-                "skill_scope": r[20] or '', "issue_url": r[21] or '', "issue_number": r[22] or '',
-                "issue_id": r[23],
-                "feedback_kind": r[24] or '',
-                "client_channel": (r[25] if has_ctx else '') or '',
-                "plugin_version": (r[26] if has_ctx else '') or '',
-                "client_os": (r[27] if has_ctx else '') or '',
+                "id": d["id"], "user_id": d["user_id"], "username": d["username"],
+                "category": d["category"], "title": d["title"], "description": d["description"],
+                "page_url": d["page_url"] or '', "repo_key": d["repo_key"] or '',
+                "attachment_url": d["attachment_url"] or '',
+                "attachment_name": d["attachment_name"] or '',
+                "status": d["status"], "priority": d["priority"],
+                "handler_name": d["handler_name"] or '',
+                "handler_remark": d["handler_remark"] or '',
+                "handled_at": d["handled_at"] or '', "created_at": d["created_at"] or '',
+                "updated_at": d["updated_at"] or '',
+                "source": d["source"] or 'user', "skill_id": d["skill_id"],
+                "skill_name": d["skill_name"] or '', "skill_scope": d["skill_scope"] or '',
+                "issue_url": d["issue_url"] or '', "issue_number": d["issue_number"] or '',
+                "issue_id": d["issue_id"], "feedback_kind": d["feedback_kind"] or '',
+                "client_channel": (d.get("client_channel") or '') if has_ctx else '',
+                "plugin_version": (d.get("plugin_version") or '') if has_ctx else '',
+                "client_os": (d.get("client_os") or '') if has_ctx else '',
+                "app_id": (d.get("app_id") or '') if has_voice else '',
+                "origin": (d.get("origin") or '') if has_voice else '',
             })
         _annotate_issue_states(items)
         _backfill_issue_urls(items)
 
-        stats = _get_stats()
+        stats = _get_stats(app_id=f_app, origin=f_origin)
 
         return {"items": items, "total": total, "page": page, "stats": stats}
     except Exception as e:
@@ -838,26 +959,56 @@ def batch_link_feedback_issue(body: dict, user: dict = Depends(require_admin)):
 
 
 @router.delete('/feedback/{fid}', operation_id="feedback_delete",
-               summary="Delete feedback (own)", description="Soft-deletes own feedback (user-only, ownership 403).",
+               summary="Delete feedback (own)", description="Soft-deletes own feedback (user-only, ownership 403). Voice feedback withdrawal deletes platform-retained content, keeps any created issue untouched and returns its status.",
                tags=["feedback"])
 @audited
 def delete_feedback(fid: int, user: dict = Depends(require_no_session_token)):
     uid = user.get('id') or 0
+    has_voice = _feedback_voice_columns_ready()
     try:
         with db_lock:
             c = db.cursor()
-            c.execute(
-                "SELECT user_id FROM user_feedback WHERE id=? AND is_deleted=0",
-                (fid,))
+            if has_voice:
+                c.execute(
+                    "SELECT user_id, origin, issue_url, issue_number "
+                    "FROM user_feedback WHERE id=? AND is_deleted=0",
+                    (fid,))
+            else:
+                c.execute(
+                    "SELECT user_id, '', '', '' "
+                    "FROM user_feedback WHERE id=? AND is_deleted=0",
+                    (fid,))
             row = c.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail={"code": 404, "message": "反馈记录不存在"})
             if str(row[0]) != str(uid):
                 raise HTTPException(status_code=403, detail={"code": 403, "message": "无权删除他人反馈"})
-            c.execute(
-                "UPDATE user_feedback SET is_deleted=1, updated_at=? WHERE id=?",
-                (datetime.now(timezone.utc).isoformat(), fid))
+            origin = str(row[1] or '').strip().lower()
+            is_voice = has_voice and origin in FEEDBACK_VOICE_ORIGINS
+            now = datetime.now(timezone.utc).isoformat()
+            if is_voice:
+                c.execute(
+                    "UPDATE user_feedback SET is_deleted=1, title='', description='', "
+                    "attachment_url='', attachment_name='', updated_at=? "
+                    "WHERE id=? AND is_deleted=0",
+                    (now, fid))
+            else:
+                c.execute(
+                    "UPDATE user_feedback SET is_deleted=1, updated_at=? WHERE id=?",
+                    (now, fid))
             db.commit()
+        if is_voice:
+            issue_url = row[2] or ''
+            issue_number = row[3] or ''
+            converted = bool(issue_number) or bool(issue_url and not str(issue_url).startswith('pending:'))
+            log.info(f"feedback: voice withdrawn id={fid} by user={user.get('username')} "
+                     f"(uid={uid}) converted={converted}")
+            message = "反馈已撤回，已建 Issue 保留" if converted else "反馈已撤回"
+            return {"success": True, "message": message, "status": "withdrawn",
+                    "withdrawn": True, "deleted": True, "converted": converted,
+                    "issue_created": converted, "issue_kept": converted,
+                    "issue_retained": converted, "issue_closed": False,
+                    "issue_url": issue_url, "issue_number": issue_number}
         log.info(f"feedback: deleted id={fid} by user={user.get('username')} (uid={uid})")
         return {"success": True, "message": "反馈已删除"}
     except HTTPException:
@@ -868,53 +1019,87 @@ def delete_feedback(fid: int, user: dict = Depends(require_no_session_token)):
 
 
 @router.get('/feedback/stats', operation_id="feedback_stats", summary="Feedback stats (admin)",
-            description="Feedback statistics by status/category (admin-only).",
+            description="Feedback statistics by status/category/source/channel/os/plugin_version/app_id/origin (admin-only). Optional app_id/origin filters narrow every bucket.",
             tags=["feedback"])
-def feedback_stats(user: dict = Depends(require_admin)):
-    return _get_stats()
+def feedback_stats(
+    app_id: str = Query('', description='筛选应用 grape-dsh/grape-kit/grape-cli'),
+    origin: str = Query('', description='筛选声音来源 manual_form/conversation/client_telemetry'),
+    user: dict = Depends(require_admin),
+):
+    return _get_stats(app_id=app_id, origin=origin)
 
 
 @router.get('/feedback/mine', operation_id="feedback_mine", summary="My feedback list",
             description="Paged feedback submitted by the current user (user-only, tk_ -> 403). "
                         "Pagination is 1-based: page starts at 1; valid range 1..total_pages. "
-                        "Page 0 is rejected (422) and page > total_pages returns an empty list.",
+                        "Page 0 is rejected (422) and page > total_pages returns an empty list. "
+                        "Filters app_id/origin are pushed down so total matches the filtered set.",
             tags=["feedback"])
 def my_feedback(
     user: dict = Depends(require_no_session_token),
     page: int = Query(1, ge=1, description='页码，从 1 开始（1-based），合法范围 1..total_pages'),
     size: int = Query(10, ge=1, le=100),
+    app_id: str = Query('', description='按应用过滤 grape-dsh/grape-kit/grape-cli'),
+    origin: str = Query('', description='按声音来源过滤 manual_form/conversation/client_telemetry'),
 ):
     uid = user.get('id') or 0
     has_ctx = _client_ctx_columns_ready()
+    has_voice = _feedback_voice_columns_ready()
     try:
+        conditions = ["user_id=?", "is_deleted=0"]
+        params = [uid]
+        f_app = str(app_id or "").strip().lower()
+        f_origin = str(origin or "").strip().lower()
+        if f_app:
+            conditions.append("COALESCE(app_id,'')=?" if has_voice else "1=0")
+            if has_voice:
+                params.append(f_app)
+        if f_origin:
+            conditions.append("COALESCE(origin,'')=?" if has_voice else "1=0")
+            if has_voice:
+                params.append(f_origin)
+        where = " WHERE " + " AND ".join(conditions)
+
+        select_cols = [
+            "id", "category", "title", "description", "attachment_url", "attachment_name",
+            "status", "priority", "handler_name", "handler_remark", "created_at", "updated_at",
+            "source", "skill_name", "issue_url", "issue_number", "issue_id",
+            "repo_key", "skill_scope", "feedback_kind",
+        ]
+        if has_ctx:
+            select_cols += ["client_channel", "plugin_version", "client_os"]
+        if has_voice:
+            select_cols += ["app_id", "origin"]
         with db_lock:
             c = db.cursor()
             c.execute("SELECT COUNT(*) FROM user_feedback WHERE user_id=? AND is_deleted=0", (uid,))
             total = c.fetchone()[0]
             c.execute(
-                "SELECT id, category, title, description, attachment_url, attachment_name, "
-                "status, priority, handler_name, handler_remark, created_at, updated_at, "
-                "source, skill_name, issue_url, issue_number, issue_id, repo_key, skill_scope, "
-                "feedback_kind"
-                + (", client_channel, plugin_version, client_os" if has_ctx else "")
-                + " FROM user_feedback WHERE user_id=? AND is_deleted=0 ORDER BY created_at DESC LIMIT ? OFFSET ?",
-                (uid, size, (page - 1) * size))
+                f"SELECT {', '.join(select_cols)} FROM user_feedback{where} "
+                f"ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                tuple(params + [size, (page - 1) * size]))
             rows = c.fetchall()
         items = []
         for r in rows:
+            d = dict(zip(select_cols, r))
             items.append({
-                "id": r[0], "category": r[1], "title": r[2], "description": r[3],
-                "attachment_url": r[4] or '', "attachment_name": r[5] or '',
-                "status": r[6], "priority": r[7],
-                "handler_name": r[8] or '', "handler_remark": r[9] or '',
-                "created_at": r[10] or '', "updated_at": r[11] or '',
-                "source": r[12] or 'user', "skill_name": r[13] or '',
-                "issue_url": r[14] or '', "issue_number": r[15] or '',
-                "issue_id": r[16], "repo_key": r[17] or '',
-                "skill_scope": r[18] or '', "feedback_kind": r[19] or '',
-                "client_channel": (r[20] if has_ctx else '') or '',
-                "plugin_version": (r[21] if has_ctx else '') or '',
-                "client_os": (r[22] if has_ctx else '') or '',
+                "id": d["id"], "category": d["category"], "title": d["title"],
+                "description": d["description"],
+                "attachment_url": d["attachment_url"] or '',
+                "attachment_name": d["attachment_name"] or '',
+                "status": d["status"], "priority": d["priority"],
+                "handler_name": d["handler_name"] or '',
+                "handler_remark": d["handler_remark"] or '',
+                "created_at": d["created_at"] or '', "updated_at": d["updated_at"] or '',
+                "source": d["source"] or 'user', "skill_name": d["skill_name"] or '',
+                "issue_url": d["issue_url"] or '', "issue_number": d["issue_number"] or '',
+                "issue_id": d["issue_id"], "repo_key": d["repo_key"] or '',
+                "skill_scope": d["skill_scope"] or '', "feedback_kind": d["feedback_kind"] or '',
+                "client_channel": (d.get("client_channel") or '') if has_ctx else '',
+                "plugin_version": (d.get("plugin_version") or '') if has_ctx else '',
+                "client_os": (d.get("client_os") or '') if has_ctx else '',
+                "app_id": (d.get("app_id") or '') if has_voice else '',
+                "origin": (d.get("origin") or '') if has_voice else '',
             })
         _annotate_issue_states(items)
         _backfill_issue_urls(items)
@@ -925,15 +1110,15 @@ def my_feedback(
         return {"items": [], "total": 0, "page": page, "total_pages": 1, "error": str(e)}
 
 
-def _group_plugin_version(c) -> dict:
-    c.execute("SELECT plugin_version, COUNT(*) FROM user_feedback WHERE is_deleted=0 "
-              "GROUP BY plugin_version ORDER BY COUNT(*) DESC, plugin_version ASC LIMIT ?",
-              (STATS_VERSION_TOP_N,))
+def _group_plugin_version(c, where: str, params: list) -> dict:
+    c.execute("SELECT plugin_version, COUNT(*) FROM user_feedback" + where +
+              " GROUP BY plugin_version ORDER BY COUNT(*) DESC, plugin_version ASC LIMIT ?",
+              tuple(params + [STATS_VERSION_TOP_N]))
     out = {}
     for name, cnt in c.fetchall():
         key = name or UNKNOWN_BUCKET
         out[key] = out.get(key, 0) + cnt
-    c.execute("SELECT COUNT(*) FROM user_feedback WHERE is_deleted=0")
+    c.execute("SELECT COUNT(*) FROM user_feedback" + where, tuple(params))
     total = c.fetchone()[0] or 0
     rest = total - sum(out.values())
     if rest > 0:
@@ -941,43 +1126,66 @@ def _group_plugin_version(c) -> dict:
     return out
 
 
-def _get_stats():
+def _get_stats(app_id: str = '', origin: str = ''):
     try:
+        has_voice = _feedback_voice_columns_ready()
+        conditions = ["is_deleted=0"]
+        params = []
+        f_app = str(app_id or "").strip().lower()
+        f_origin = str(origin or "").strip().lower()
+        if f_app:
+            conditions.append("COALESCE(app_id,'')=?" if has_voice else "1=0")
+            if has_voice:
+                params.append(f_app)
+        if f_origin:
+            conditions.append("COALESCE(origin,'')=?" if has_voice else "1=0")
+            if has_voice:
+                params.append(f_origin)
+        where = " WHERE " + " AND ".join(conditions)
         with db_lock:
             c = db.cursor()
             result = {"byStatus": {}, "byCategory": {}}
             for st in ("open", "in_progress", "resolved", "closed"):
-                c.execute("SELECT COUNT(*) FROM user_feedback WHERE status=? AND is_deleted=0", (st,))
+                c.execute("SELECT COUNT(*) FROM user_feedback" + where +
+                          " AND status=?", tuple(params + [st]))
                 result["byStatus"][st] = c.fetchone()[0]
             result["byStatus"]["total"] = sum(result["byStatus"].values())
             for cat in ("bug", "suggestion", "question", "other"):
-                c.execute("SELECT COUNT(*) FROM user_feedback WHERE category=? AND is_deleted=0", (cat,))
+                c.execute("SELECT COUNT(*) FROM user_feedback" + where +
+                          " AND category=?", tuple(params + [cat]))
                 result["byCategory"][cat] = c.fetchone()[0]
             result["byCategory"]["total"] = sum(result["byCategory"].values())
             try:
-                c.execute("SELECT COUNT(*) FROM user_feedback WHERE source='agent' AND is_deleted=0")
+                c.execute("SELECT COUNT(*) FROM user_feedback" + where +
+                          " AND source='agent'", tuple(params))
                 result["bySource"] = {"agent": c.fetchone()[0], "user": 0}
-                c.execute("SELECT COUNT(*) FROM user_feedback WHERE source='user' AND is_deleted=0")
+                c.execute("SELECT COUNT(*) FROM user_feedback" + where +
+                          " AND source='user'", tuple(params))
                 result["bySource"]["user"] = c.fetchone()[0]
             except Exception:
                 result["bySource"] = {}
             for key, col in (("byChannel", "client_channel"),
-                             ("byOs", "client_os")):
+                             ("byOs", "client_os"),
+                             ("byAppId", "app_id"),
+                             ("byOrigin", "origin")):
+                if col in ("app_id", "origin") and not has_voice:
+                    result[key] = {}
+                    continue
                 try:
-                    c.execute(f"SELECT {col}, COUNT(*) FROM user_feedback "
-                              f"WHERE is_deleted=0 GROUP BY {col}")
+                    c.execute(f"SELECT {col}, COUNT(*) FROM user_feedback" + where +
+                              f" GROUP BY {col}", tuple(params))
                     result[key] = {(r[0] or UNKNOWN_BUCKET): r[1] for r in c.fetchall()}
                 except Exception:
                     result[key] = {}
             try:
-                result["byPluginVersion"] = _group_plugin_version(c)
+                result["byPluginVersion"] = _group_plugin_version(c, where, params)
             except Exception:
                 result["byPluginVersion"] = {}
             return result
     except Exception as e:
         log.warning(f"feedback stats failed: {e}")
         return {"byStatus": {}, "byCategory": {}, "byChannel": {},
-                "byOs": {}, "byPluginVersion": {}}
+                "byOs": {}, "byPluginVersion": {}, "byAppId": {}, "byOrigin": {}}
 
 
 @router.post('/feedback/upload', operation_id="feedback_upload",

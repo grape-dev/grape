@@ -12852,3 +12852,7 @@ _NEW_TABLES.extend([
     ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
 ])
 
+from src.domains.mgmt.migrations.feedback_voice_columns import (
+    MIGRATION as _M_FEEDBACK_VOICE_COLUMNS,
+)
+register_migration(**_M_FEEDBACK_VOICE_COLUMNS)
