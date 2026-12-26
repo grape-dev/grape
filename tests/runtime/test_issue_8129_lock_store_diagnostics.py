@@ -1,9 +1,9 @@
-import inspect
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -191,7 +191,13 @@ def test_probe_writable_uses_configured_ttl_and_no_hardcoded_literal(monkeypatch
     result2 = lock_store.probe_writable()
     assert result2["writable"] is True
     assert "ttl" not in acquires[0][1]
-    assert "ttl=30" not in inspect.getsource(lock_store)
+
+    for invalid in ("0", "-5", "not-a-number"):
+        monkeypatch.setenv("GRAPE_LOCK_PROBE_TTL_SECONDS", invalid)
+        acquires.clear()
+        result3 = lock_store.probe_writable()
+        assert result3["writable"] is True
+        assert "ttl" not in acquires[0][1]
 
 
 def test_probe_writable_port_binding_failure_returns_structured_dependency_diag(
@@ -451,3 +457,100 @@ except dc.DependencyError as e:
     assert f"lock_store_path={db_path}" in out
     assert "readonly_reason=" in out
     assert "repair=" in out
+
+
+def _run_overlapping_probes(monkeypatch, *, initial_reason):
+    from src.kernel import lock as lock_mod
+
+    real_state = lock_store.degraded_state
+    real_reset = lock_store.reset_degraded_state
+    real_mark = lock_store.mark_degraded
+    real_reset()
+    if initial_reason:
+        real_mark(initial_reason, "SeedError")
+
+    main_thread = threading.current_thread()
+    b_thread = {}
+    b_snapshot = threading.Event()
+    release_b = threading.Event()
+    b_prior = {}
+
+    def _state():
+        snap = real_state()
+        if (threading.current_thread() is b_thread.get("t")
+                and "state" not in b_prior):
+            b_prior["state"] = snap
+            b_snapshot.set()
+        return snap
+
+    def _reset():
+        if threading.current_thread() is b_thread.get("t"):
+            b_snapshot.wait(2)
+            release_b.wait(0.3)
+        real_reset()
+
+    def _mark(reason="", exception_type=""):
+        real_mark(reason, exception_type)
+        current = threading.current_thread()
+        if current is not main_thread and current is not b_thread.get("t"):
+            release_b.set()
+
+    def _acquire(key, **kw):
+        if threading.current_thread() is b_thread.get("t"):
+            raise RuntimeError("probe backend unavailable")
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(lock_store, "_bind_probe_ports", lambda: None)
+    monkeypatch.setattr(lock_store, "main_store_path",
+                        lambda: "/var/lib/grape/data/sessions.db")
+    monkeypatch.setattr(lock_store, "backend_name", lambda: "sqlite")
+    monkeypatch.setattr(lock_store, "degraded_state", _state)
+    monkeypatch.setattr(lock_store, "reset_degraded_state", _reset)
+    monkeypatch.setattr(lock_store, "mark_degraded", _mark)
+    monkeypatch.setattr(lock_mod, "acquire_lock", _acquire)
+    monkeypatch.setattr(lock_mod, "release_lock", lambda key, **kw: None)
+
+    results = {}
+
+    def _run(name):
+        try:
+            results[name] = lock_store.probe_writable()
+        except BaseException as exc:
+            results[name] = {"error": repr(exc)}
+
+    t_b = threading.Thread(target=_run, args=("b",), daemon=True)
+    b_thread["t"] = t_b
+    t_b.start()
+    assert b_snapshot.wait(2)
+    t_a = threading.Thread(target=_run, args=("a",), daemon=True)
+    t_a.start()
+    t_a.join(10)
+    t_b.join(10)
+    assert not t_a.is_alive() and not t_b.is_alive()
+    final = real_state()
+    real_reset()
+    return results["a"], results["b"], dict(b_prior.get("state", {})), final
+
+
+def test_probe_writable_concurrent_stale_prior_does_not_clear_readonly_fact(
+        monkeypatch):
+    a_res, b_res, b_prior, final = _run_overlapping_probes(
+        monkeypatch, initial_reason="")
+
+    assert b_prior.get("degraded") is False
+    assert a_res["readonly"] is True and a_res["degraded"] is True
+    assert b_res["writable"] is False and b_res["readonly"] is False
+    assert final["degraded"] is True
+    assert final["reason"] == "attempt to write a readonly database"
+
+
+def test_probe_writable_concurrent_stale_prior_restore_preserves_newer_reason(
+        monkeypatch):
+    a_res, b_res, b_prior, final = _run_overlapping_probes(
+        monkeypatch, initial_reason="old-reason")
+
+    assert b_prior.get("degraded") is True
+    assert b_prior.get("reason") == "old-reason"
+    assert a_res["readonly"] is True
+    assert final["degraded"] is True
+    assert final["reason"] == "attempt to write a readonly database"

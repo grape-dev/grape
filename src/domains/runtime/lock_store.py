@@ -24,8 +24,11 @@ READONLY_CAUSE_FILESYSTEM = "filesystem_readonly"
 READONLY_CAUSE_TRANSACTION = "readonly_transaction"
 READONLY_CAUSE_MYSQL = "mysql_read_only_instance"
 READONLY_CAUSE_DATABASE = "database_readonly"
+MYSQL_ER_OPTION_PREVENTS_STATEMENT = 1290
+MYSQL_ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION = 1792
 
-_state_lock = threading.Lock()
+_state_lock = threading.RLock()
+_probe_lock = threading.RLock()
 _degraded = False
 _degraded_path = ""
 _degraded_reason = ""
@@ -100,9 +103,9 @@ def classify_readonly_cause(exc: BaseException | None = None,
                             path: str = "") -> str:
     args = getattr(exc, "args", ()) if exc is not None else ()
     err_code = args[0] if args and isinstance(args[0], int) else None
-    if err_code == 1792:
+    if err_code == MYSQL_ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION:
         return READONLY_CAUSE_TRANSACTION
-    if err_code == 1290:
+    if err_code == MYSQL_ER_OPTION_PREVENTS_STATEMENT:
         return READONLY_CAUSE_MYSQL
     text = str(exc or "").lower()
     if "read only transaction" in text or "read-only transaction" in text:
@@ -112,13 +115,15 @@ def classify_readonly_cause(exc: BaseException | None = None,
     target = path or main_store_path()
     if target:
         if os.path.exists(target):
-            try:
-                stv = os.statvfs(target)
-                st_rdonly = getattr(os, "ST_RDONLY", None)
-                if st_rdonly and (stv.f_flag & st_rdonly):
-                    return READONLY_CAUSE_FILESYSTEM
-            except OSError:
-                pass
+            statvfs = getattr(os, "statvfs", None)
+            if statvfs is not None:
+                try:
+                    stv = statvfs(target)
+                    st_rdonly = getattr(os, "ST_RDONLY", None)
+                    if st_rdonly and (stv.f_flag & st_rdonly):
+                        return READONLY_CAUSE_FILESYSTEM
+                except (AttributeError, OSError):
+                    pass
             if not os.access(target, os.W_OK):
                 return READONLY_CAUSE_PERMISSION
         else:
@@ -165,7 +170,7 @@ def diagnostics(exc: BaseException | None = None, *, reason: str = "",
         "readonly_reason": cause,
         "exception_type": exc_type,
         "repair_action": repair_action(cause, target_path),
-        "degraded": is_degraded(),
+        "degraded": bool(state.get("degraded")),
         "fallback_path": state.get("path", ""),
     }
 
@@ -180,16 +185,27 @@ def mark_degraded(reason: str = "", exception_type: str = "") -> None:
 
 
 def is_degraded() -> bool:
-    return bool(_degraded)
+    with _state_lock:
+        return bool(_degraded)
 
 
 def degraded_state() -> dict:
-    return {
-        "degraded": _degraded,
-        "path": _degraded_path,
-        "reason": _degraded_reason,
-        "exception_type": _degraded_exception_type,
-    }
+    with _state_lock:
+        return {
+            "degraded": _degraded,
+            "path": _degraded_path,
+            "reason": _degraded_reason,
+            "exception_type": _degraded_exception_type,
+        }
+
+
+def _set_degraded_snapshot(state: dict) -> None:
+    global _degraded, _degraded_path, _degraded_reason, _degraded_exception_type
+    with _state_lock:
+        _degraded = bool(state.get("degraded"))
+        _degraded_path = str(state.get("path", "") or "")
+        _degraded_reason = str(state.get("reason", "") or "")
+        _degraded_exception_type = str(state.get("exception_type", "") or "")
 
 
 def reset_degraded_state() -> None:
@@ -258,7 +274,7 @@ def _probe_result(*, path: str, backend: str, writable: bool = False,
 
 def _restore_prior_degraded(prior: dict) -> None:
     if prior.get("degraded"):
-        mark_degraded(prior.get("reason", ""), prior.get("exception_type", ""))
+        _set_degraded_snapshot(prior)
 
 
 def _probe_failure_result(exc: BaseException, path: str, backend: str, *,
@@ -266,14 +282,20 @@ def _probe_failure_result(exc: BaseException, path: str, backend: str, *,
     code = LOCK_STORE_DEPENDENCY_CODE if dependency else LOCK_STORE_PROBE_FAILED_CODE
     repair = (LOCK_STORE_DEPENDENCY_REPAIR if dependency
               else LOCK_STORE_PROBE_FAILED_REPAIR)
+    state = degraded_state()
     return _probe_result(
         path=path, backend=backend, code=code,
         exception_type=exc.__class__.__name__, repair_action=repair,
-        error=str(exc)[:500], degraded=is_degraded(),
-        fallback_path=degraded_state().get("path", ""))
+        error=str(exc)[:500], degraded=bool(state.get("degraded")),
+        fallback_path=state.get("path", ""))
 
 
 def probe_writable(debug=None) -> dict:
+    with _probe_lock:
+        return _probe_writable_locked(debug)
+
+
+def _probe_writable_locked(debug=None) -> dict:
     prior = degraded_state()
     reset_degraded_state()
     path = main_store_path()
@@ -335,8 +357,8 @@ def probe_writable(debug=None) -> dict:
                                    exception_type=e.__class__.__name__)
             _restore_prior_degraded(prior)
             return _probe_failure_result(e, path, backend, dependency=False)
-    if is_degraded():
-        state = degraded_state()
+    state = degraded_state()
+    if state.get("degraded"):
         diag = diagnostics(
             reason=state.get("reason", ""),
             exception_type=state.get("exception_type", ""),
@@ -346,11 +368,12 @@ def probe_writable(debug=None) -> dict:
         return diag
     if not acquired:
         _restore_prior_degraded(prior)
+        state = degraded_state()
         return _probe_result(
             path=path, backend=backend, code=LOCK_STORE_PROBE_FAILED_CODE,
             repair_action=LOCK_STORE_PROBE_FAILED_REPAIR,
-            error="probe_lock_not_acquired", degraded=is_degraded(),
-            fallback_path=degraded_state().get("path", ""))
+            error="probe_lock_not_acquired", degraded=bool(state.get("degraded")),
+            fallback_path=state.get("path", ""))
     return _probe_result(path=path, backend=backend, writable=True)
 
 
