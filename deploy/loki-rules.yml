@@ -231,3 +231,15 @@ groups:
         annotations:
           summary: "worker accept failures caused by fd exhaustion (EMFILE/ENFILE)"
           description: "The worker logged `socket.accept() out of system resource` / `Too many open files` within the last 5m: the process ran out of file descriptors and rejected inbound connections, so heartbeat/claim/complete calls return 5xx. Check `grape_process_fd_ratio` and `/proc/<pid>/limits`; sample fd types with scripts/diag/fd_snapshot.py to tell a slow leak (socket/pipe growth) from a connection burst. See Issue #6868."
+
+  - name: grape-frontend-rum
+    rules:
+      - alert: GrapeFrontendAppNotDefinedLogs
+        expr: |
+          sum(count_over_time({kind="exception"} |= "app is not defined" [24h])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Frontend ReferenceError 'app is not defined' in Faro exception stream (24h)"
+          description: "The Faro exception stream saw at least one 'app is not defined' in the last 24h — an inline onclick handler ran before app.js (defer) finished loading and the head stub from Issue #5313 was missing or regressed on some node. Cross-check app_version for per-build attribution (build sha injection tracked by #5303). See Issue #5313."

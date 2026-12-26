@@ -28,6 +28,32 @@
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
 </script>
+<script>
+window.app = window.app || (function () {
+  function _hashNav(view, param) {
+    try {
+      var h = '#' + view + (param !== undefined && param !== null ? '/' + encodeURIComponent(param) : '');
+      if (window.location.hash !== h) window.location.hash = h;
+    } catch (e) {}
+  }
+  return {
+    nav: _hashNav,
+    goToRepos: function () { _hashNav('repos'); },
+    toggleSidebar: function () {},
+    toggleRepoPicker: function () {},
+    _toggleUserMenu: function () {},
+    _toggleOrgDropdown: function () {},
+    _toggleTbUserMenu: function () {},
+    clearSidebarRepoSearch: function () {},
+    switchRepo: function () {},
+    pickSidebarRepo: function () {},
+    filterSidebarRepos: function () {},
+    closeHelp: function () {},
+    openHelpNewTab: function () {},
+    toggleHelpFullscreen: function () {}
+  };
+})();
+</script>
 <style>
 /* Default: show login overlay, hide workbench (sidebar+mainView) */
 .sb,.mn{display:none}
