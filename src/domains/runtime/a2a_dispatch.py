@@ -1788,6 +1788,14 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                     if _busy_q:
                         return _busy_q
                     log.warning(f"A2A #4516: capacity busy requeue failed seq={seq}, skip round")
+                    if int(seq or 0) > 0:
+                        try:
+                            from src.domains.runtime.event_store import update_event_status
+                            update_event_status(
+                                int(seq), "skipped",
+                                result=(f"engine_capacity_busy: {_busy_reason}")[:500])
+                        except Exception as _ue:
+                            log.warning(f"A2A #4516: mark capacity busy skipped failed seq={seq}: {_ue}")
                     return {"status": "skipped", "seq": int(seq or 0),
                             "agent": agent_name, "skipped": "engine_capacity_busy",
                             "reason": _busy_reason}
