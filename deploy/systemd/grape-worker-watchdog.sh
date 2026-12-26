@@ -90,6 +90,7 @@ RST_TS_FILE="$STATE_DIR/last_restart_ts"
 RESTARTS_FILE="$STATE_DIR/restarts_total"
 GIVEUPS_FILE="$STATE_DIR/giveup_total"
 GIVEUP_LOG_FILE="$STATE_DIR/giveup_last_log"
+PENDING_RESTART_FILE="$STATE_DIR/pending_restart"
 
 log() { # log <LEVEL> <message...>：stdout（→journal）+ 可选 LOG_FILE
     local level="$1"; shift
@@ -114,7 +115,9 @@ read_unit_nrestarts() { # systemd 累计重启次数（含看门狗发起 + Rest
 }
 
 write_num() { # write_num <file> <value>：state 不可写 → fail-closed（旧版 fail-open）
-    if ! printf '%s\n' "$2" >"$1" 2>/dev/null; then
+    local tmp="$1.tmp.$$"
+    if ! printf '%s\n' "$2" >"$tmp" 2>/dev/null || ! mv "$tmp" "$1" 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null || true
         log ERROR "STATE_DIR not writable: failed to persist $1 - watchdog state would fail open, exiting"
         exit 1
     fi
@@ -122,6 +125,32 @@ write_num() { # write_num <file> <value>：state 不可写 → fail-closed（旧
 
 bump() { # bump <file>：计数 +1
     write_num "$1" "$(( $(read_num "$1") + 1 ))"
+}
+
+normalize_reason() {
+    case "$1" in
+        tcp-fail) echo "probe_tcp_fail" ;;
+        http-timeout | http-noreply) echo "probe_timeout" ;;
+        http-error:*) echo "probe_http_error" ;;
+        *) echo "probe_other" ;;
+    esac
+}
+
+wd_restart_count() {
+    read_num "$STATE_DIR/wd_restarts_$1_$2"
+}
+
+settle_pending_restart() {
+    local restored="$1" reason
+    [ -s "$PENDING_RESTART_FILE" ] || return 0
+    reason="$(cat -- "$PENDING_RESTART_FILE" 2>/dev/null || true)"
+    case "$reason" in
+        probe_tcp_fail | probe_timeout | probe_http_error | probe_other) ;;
+        *) reason="probe_other" ;;
+    esac
+    rm -f "$PENDING_RESTART_FILE" 2>/dev/null || true
+    bump "$STATE_DIR/wd_restarts_${reason}_${restored}"
+    write_prom || true
 }
 
 ensure_state_dir() { # 启动期可写探测：不可写直接失败，避免「看似在跑但保护完全失效」
@@ -147,6 +176,7 @@ ensure_state_dir() { # 启动期可写探测：不可写直接失败，避免「
         exit 1
     fi
     rm -f "$probe" 2>/dev/null || true
+    settle_pending_restart 0
     # 首启 last_restart_ts 缺失时补一个宽限基准（首次探活也能落在 grace 内）
     if [ ! -s "$RST_TS_FILE" ]; then
         write_num "$RST_TS_FILE" "$(date +%s)"
@@ -154,11 +184,21 @@ ensure_state_dir() { # 启动期可写探测：不可写直接失败，避免「
 }
 
 write_prom() { # 导出 textfile 指标（原子替换）；每轮 cycle 调用以刷新心跳/NRestarts
-    local tmp="$PROM_FILE.tmp"
+    local tmp="$PROM_FILE.tmp" r s n
     if ! {
         echo "# HELP restarts_total Worker restarts issued by grape-worker-watchdog (Issue #4438)"
         echo "# TYPE restarts_total counter"
         echo "restarts_total{unit=\"$UNIT\"} $(read_num "$RESTARTS_FILE")"
+        echo "# HELP grape_worker_watchdog_restarts_total Watchdog restarts by probe reason and restored outcome"
+        echo "# TYPE grape_worker_watchdog_restarts_total counter"
+        for r in probe_tcp_fail probe_timeout probe_http_error probe_other; do
+            for s in 0 1; do
+                n="$(wd_restart_count "$r" "$s")"
+                if [ "$n" -gt 0 ]; then
+                    echo "grape_worker_watchdog_restarts_total{unit=\"$UNIT\",reason=\"$r\",restored=\"$s\"} $n"
+                fi
+            done
+        done
         echo "# HELP grape_watchdog_giveup_total Watchdog give-ups after backoff rounds exhausted (Issue #4438)"
         echo "# TYPE grape_watchdog_giveup_total counter"
         echo "grape_watchdog_giveup_total{unit=\"$UNIT\"} $(read_num "$GIVEUPS_FILE")"
@@ -267,10 +307,13 @@ on_probe_ok() { # 探活成功：计数复位；若处于重启轮次/熔断状�
 
 restart_round() { # restart_round <probe_status> <fail_count>：单轮重启 + 就绪轮询 + 退避/熔断
     local status="$1" fail="$2"
-    local round
+    local round restarted=0
     round="$(( $(read_num "$ROUNDS_FILE") + 1 ))"
     log ERROR "worker wedged for ${fail} probes (${status}) -> restarting ${UNIT} (round ${round}/${GIVEUP_ROUNDS})"
-    if ! systemctl restart "$UNIT" >/dev/null 2>&1; then
+    write_num "$PENDING_RESTART_FILE" "$(normalize_reason "$status")"
+    if systemctl restart "$UNIT" >/dev/null 2>&1; then
+        restarted=1
+    else
         log ERROR "systemctl restart ${UNIT} failed (check unit state / journalctl -u ${UNIT})"
     fi
     # 根因②修复：发出 restart 后立即把 fail_count 归零，下一轮从 0 重新累积
@@ -279,11 +322,17 @@ restart_round() { # restart_round <probe_status> <fail_count>：单轮重启 + �
     bump "$RESTARTS_FILE"
     write_prom
     # 根因③修复：轮询就绪而非固定 sleep 5 后立即二启
-    if wait_ready; then
-        log INFO "restart restored service (${PING_PATH} ok after ~${READY_ELAPSED}s)"
-        write_num "$ROUNDS_FILE" 0
-        return 0
+    if [ "$restarted" = "1" ]; then
+        if wait_ready; then
+            log INFO "restart restored service (${PING_PATH} ok after ~${READY_ELAPSED}s)"
+            settle_pending_restart 1
+            write_num "$ROUNDS_FILE" 0
+            return 0
+        fi
+    else
+        log ERROR "systemctl restart ${UNIT} failed; marking restart as NOT restored"
     fi
+    settle_pending_restart 0
     write_num "$ROUNDS_FILE" "$round"
     log ERROR "restart did NOT restore service (no ${PING_PATH} 200 within ${READY_TIMEOUT}s, last=${status}) - round ${round}/${GIVEUP_ROUNDS}"
     if [ "$round" -ge "$GIVEUP_ROUNDS" ]; then
