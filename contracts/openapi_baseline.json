@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 545,
-  "min_endpoint_count": 490,
+  "endpoint_count": 549,
+  "min_endpoint_count": 494,
   "groups": [
     "a2a",
     "agents",
@@ -30,7 +30,9 @@
     "pipeline",
     "plugin",
     "plugins",
+    "pre",
     "project",
+    "proxy",
     "repos",
     "runs",
     "runtime",
@@ -46,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "add user-defined observability dashboard and task event endpoints",
-  "source_commit": "09e3d43b9c"
+  "change_reason": "add user-defined observability dashboards and task event stream",
+  "source_commit": "74cff5e684c97c741833cd7835819759168b4009"
 }

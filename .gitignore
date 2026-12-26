@@ -272,3 +272,5 @@ e2e-tests/**/.work/
 
 # e2e screenshots are runtime artifacts, not source
 tests/e2e/artifacts/
+grape_authz.sqlite
+*.sqlite

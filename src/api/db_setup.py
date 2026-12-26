@@ -5794,6 +5794,14 @@ def _migrate_tables():
     try:
         with db_lock:
             c = db.cursor()
+            _ensure_column(c, "devops_pipeline_scene", "naming", "TEXT DEFAULT '{}'")
+            db.commit()
+            log.info("Added devops_pipeline_scene.naming column")
+    except Exception as e:
+        log.warning(f"Add devops_pipeline_scene.naming column failed: {e}")
+    try:
+        with db_lock:
+            c = db.cursor()
             _ensure_column(c, "devops_pipeline_scene", "deploy_url", "VARCHAR(512) DEFAULT ''")
             db.commit()
             log.info("Added devops_pipeline_scene.deploy_url column")
@@ -6125,13 +6133,44 @@ def _rebuild_scene_market_unique():
             if not need_rebuild:
                 return
 
+            # 表重建：重命名旧表 → 建新表 → 按旧表实际列动态复制（缺列用新表默认值）
+            # → 校验行数后删旧表；复制失败还原旧表，绝不丢数据。
             log.info("Scene market: rebuilding table for new UNIQUE constraint (SQLite)")
+            _old_cols = [r[1] for r in c.execute("PRAGMA table_info(scene_market)").fetchall()]
             c.execute(mgmt_mig.ALTER_SCENE_MARKET)
-            c.execute(_SCENE_MARKET_DDL)
-            c.execute(
-                mgmt_mig.INSERT_SCENE_MARKET
-            )
-            c.execute("DROP TABLE scene_market_old")
+            try:
+                c.execute(_SCENE_MARKET_DDL)
+                _new_cols = [r[1] for r in c.execute("PRAGMA table_info(scene_market)").fetchall()]
+                _defaults = {
+                    "cat_l1_id": "0", "cat_l2_id": "0", "dislike_count": "0",
+                    "intro_override": "NULL", "preset_custom_fields": "'[]'",
+                    "scope": "'official'", "repo_key": "''",
+                    "created_by": "''", "updated_by": "''", "tags": "''",
+                    "author": "''", "content_hash": "''", "obs_icon_key": "''",
+                }
+                _sel = []
+                for _col in _new_cols:
+                    if _col in _old_cols:
+                        _sel.append(f'"{_col}"')
+                    else:
+                        _sel.append(_defaults.get(_col, "NULL"))
+                _cols_sql = ", ".join(f'"{_x}"' for _x in _new_cols)
+                c.execute(f"INSERT INTO scene_market ({_cols_sql}) "
+                          f"SELECT {', '.join(_sel)} FROM scene_market_old")
+                _old_n = int(c.execute("SELECT COUNT(*) FROM scene_market_old").fetchone()[0] or 0)
+                _new_n = int(c.execute("SELECT COUNT(*) FROM scene_market").fetchone()[0] or 0)
+                if _new_n != _old_n:
+                    raise RuntimeError(
+                        f"scene_market rebuild row mismatch: old={_old_n} new={_new_n}")
+                c.execute("DROP TABLE scene_market_old")
+            except Exception:
+                # 还原旧表（复制中途失败时新表为空/不完整，旧表仍完整保留）
+                try:
+                    c.execute("DROP TABLE IF EXISTS scene_market")
+                    c.execute("ALTER TABLE scene_market_old RENAME TO scene_market")
+                except Exception as _restore_e:
+                    log.warning(f"Scene market: restore old table failed: {_restore_e}")
+                raise
             db.commit()
             log.info("Scene market: table rebuilt with new UNIQUE constraint (SQLite)")
 
@@ -10574,6 +10613,28 @@ register_migration(
     post_check=_post_feedback_convert_fail_count,
 )
 
+# ===== Issue #7518：user_feedback 表字符集收敛 utf8mb4（反馈原文 CJK 落库为 '?'）=====
+# 连接 utf8mb4 + 表 latin1 → 服端把 CJK 转成 0x3F 落库。存量表继承建库默认字符集，
+# 本迁移把表转 utf8mb4（SQLite 空操作），与新建表的显式 utf8mb4 口径统一。
+from src.domains.mgmt.migrations.feedback_utf8mb4 import (
+    convert_user_feedback_utf8mb4 as _fn_feedback_utf8mb4,
+    verify_user_feedback_utf8mb4 as _post_feedback_utf8mb4,
+)
+register_migration(
+    version="202612180001",
+    name="issue7518-user-feedback-utf8mb4",
+    kind="safe",
+    fn=_fn_feedback_utf8mb4,
+    domains=("mgmt",),
+    post_check=_post_feedback_utf8mb4,
+)
+
+# ===== Issue #4588：user_feedback 客户端上下文三列（反馈渠道 / 插件版本 / 系统）=====
+# 同 #3731/#3773 口径：新列只登记注册式迁移，**不**追加到冻结老轨
+# `mgmt/migrations_ddl.py::ALTERS_USER_FEEDBACK_COLUMNS`（只被 _migrate_tables() 消费，
+# 已盖 legacy-stamp 的存量库整段不执行 → 读写侧 1054 Unknown column）。
+# 版本号取 202611270007：合入 weekly-13 时与主分支 feedback-issue-dedupe-quota（202611270005）
+# 撞号，按「现网已执行的保持原号、未上线的顺延」口径改为 007（当日已占 001/003/004/005/006）。
 from src.domains.mgmt.migrations.feedback_client_context_columns import (
     add_feedback_client_context_columns as _fn_feedback_client_context_columns,
     verify_feedback_client_context_columns as _post_feedback_client_context_columns,

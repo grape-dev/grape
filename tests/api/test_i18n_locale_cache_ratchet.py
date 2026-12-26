@@ -32,7 +32,7 @@ LOCALES = SHELL / "locales"
 # keys and PR #4547 llm-broker admin keys): both sides bumped the four page
 # cacheVers independently -> union bumps one more step
 # (index 289 / admin 20261224-15 / register,forgot 242), fingerprint recomputed.
-LOCALE_FINGERPRINT = '2ae962075450c2be'
+LOCALE_FINGERPRINT = '36d36bb14ca9bcf8'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。

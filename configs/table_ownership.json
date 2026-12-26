@@ -247,7 +247,11 @@
     "t_context_staged": "mgmt",
     "t_context_source_hash": "mgmt",
     "t_context_job": "mgmt",
-    "t_context_delivery": "mgmt"
+    "t_context_delivery": "mgmt",
+    "grape_t_grape_context_target": "mgmt",
+    "grape_t_grape_context_unit": "mgmt",
+    "grape_t_grape_context_webhook": "mgmt",
+    "grape_t_scene_custom_env_jobs": "mgmt"
   },
   "views": {
     "admin_accounts": [

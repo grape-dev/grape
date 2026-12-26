@@ -29,19 +29,10 @@ def _session_headers(repo_key="gitcode:org/test", agent_type="vod"):
     return {"Authorization": f"Bearer {tok}"}
 
 
-def _api_key_headers():
-    import uuid
-    from src.kernel.auth_sdk import auth_token
-    tok = auth_token.generate_api_token(_uid["id"], name=f"await-{uuid.uuid4().hex}")["token"]
-    return {"Authorization": f"Bearer {tok}"}
-
-
-def _takeover_headers(repo_key="gitcode:org/test", agent_type="coding"):
-    import uuid
-    from src.kernel.auth_sdk.auth_token import issue_takeover_token
-    tok = issue_takeover_token(task_id=f"tko-{uuid.uuid4().hex}", repo_key=repo_key,
-                               agent_type=agent_type,
-                               user_id=(_uid["id"] if _uid else 0))["token"]
+def _jwt_headers():
+    from src.kernel.auth_sdk.jwt_utils import create_access_token
+    from src.domains.mgmt.auth.grape_account_db import get_token_version
+    tok = create_access_token(_uid["id"], _uid["username"], get_token_version(_uid["id"]))
     return {"Authorization": f"Bearer {tok}"}
 
 
@@ -101,6 +92,23 @@ def _status(repo_key, issue_number):
             (repo_key, issue_number)).fetchone()
 
 
+def _transition_events(repo_key, issue_number):
+    import json as _json
+    with db_lock:
+        rows = db.cursor().execute(
+            "SELECT payload FROM events WHERE repo_key=? AND issue_id=? AND event_type='admin_action' "
+            "ORDER BY seq", (repo_key, f"#{issue_number}")).fetchall()
+    out = []
+    for (raw,) in rows:
+        try:
+            p = _json.loads(raw or "{}")
+        except Exception:
+            p = {}
+        if p.get("action") in ("awaiting_input", "reactivate"):
+            out.append(p)
+    return out
+
+
 def _swallow(coro, *a, **k):
     try:
         coro.close()
@@ -135,6 +143,11 @@ class TestIssuesAwaitingInput:
         row = _status("gitcode:org/test", 9)
         assert row and row[0] == "awaiting_input"
         assert row[1], "应回填 conversation_id"
+        with db_lock:
+            conv_user, conv_title = db.cursor().execute(
+                "SELECT user_id, title FROM chat_conversations WHERE id=?", (row[1],)).fetchone()
+        assert conv_user == _uid["id"], "任务会话应归属需求创建者"
+        assert conv_title == "Issue #9 · 需求标题", f"会话标题应取需求标题: {conv_title}"
 
     def test_issue_agent_allowed(self):
         card_id = _seed_issue(issue_number=10)
@@ -159,23 +172,105 @@ class TestIssuesAwaitingInput:
     def test_non_session_token_403(self):
         card_id = _seed_issue()
         r = client.post(f"/api/issues/{card_id}/awaiting-input",
-                        headers=_api_key_headers(), json={"questions": "q"})
+                        headers=_jwt_headers(), json={"questions": "q"})
         assert r.status_code == 403
 
-    def test_failed_issue_returns_409_no_side_effect(self):
-        card_id = _seed_issue(status="failed")
+    def test_internal_error_returns_500(self):
+        card_id = _seed_issue()
+        with patch("src.api.issues_center.declare_issue_awaiting_input",
+                   return_value={"changed": False, "status": "", "current_status": "",
+                                 "reason": "error"}):
+            r = client.post(f"/api/issues/{card_id}/awaiting-input",
+                            headers=_session_headers(), json={"questions": "q"})
+        assert r.status_code == 500
+        detail = r.json()["detail"]
+        assert detail["ok"] is False
+        assert detail["reason"] == "error"
+        assert _status("gitcode:org/test", 9)[0] == "processing"
+
+    def test_terminal_issue_returns_409(self):
+        card_id = _seed_issue(status="completed")
         with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
             r = client.post(f"/api/issues/{card_id}/awaiting-input",
                             headers=_session_headers(), json={"questions": "q"})
         assert r.status_code == 409
         detail = r.json()["detail"]
         assert detail["ok"] is False
-        assert detail["reason"] == "not_transitionable"
-        assert detail["current_status"] == "failed"
+        assert detail["reason"] == "terminal_status"
+        assert detail["current_status"] == "completed"
         assert "重新激活" in detail["message"]
+        assert detail["suggestion"] == f"grape issues reopen --issue_id {card_id}"
+        assert detail["required_scope"] == "user_only"
+        # 无副作用：状态不变、不写会话
         row = _status("gitcode:org/test", 9)
-        assert row[0] == "failed"
+        assert row[0] == "completed"
         assert not row[1]
+
+    def test_cancelled_issue_returns_409(self):
+        card_id = _seed_issue(status="cancelled")
+        with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
+            r = client.post(f"/api/issues/{card_id}/awaiting-input",
+                            headers=_session_headers(), json={"questions": "q"})
+        assert r.status_code == 409
+        detail = r.json()["detail"]
+        assert detail["reason"] == "terminal_status"
+        assert detail["current_status"] == "cancelled"
+        assert _status("gitcode:org/test", 9)[0] == "cancelled"
+
+    def test_failed_issue_moves_to_awaiting_input_with_event(self):
+        """Issue #7539：failed 态可直接进入 awaiting_input，并写迁移审计事件。"""
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM events WHERE repo_key=? AND issue_id=?",
+                      ("gitcode:org/test", "#9"))
+            c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", ("gitcode:org/test", 9))
+            c.execute(
+                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (_uid["id"], "await_eric", "gitcode:org/test", 9, "需求标题", "desc", "failed"))
+            card_id = c.lastrowid
+            db.commit()
+        with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
+            r = client.post(f"/api/issues/{card_id}/awaiting-input",
+                            headers=_session_headers(),
+                            json={"questions": "失败后需要确认哪个选项？", "reason": "任务失败待澄清"})
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["ok"] is True
+        assert data["changed"] is True
+        assert data["status"] == "awaiting_input"
+        row = _status("gitcode:org/test", 9)
+        assert row[0] == "awaiting_input"
+        assert row[1], "应回填 conversation_id"
+        evs = _transition_events("gitcode:org/test", 9)
+        assert len(evs) == 1
+        assert evs[0]["prev_status"] == "failed"
+        assert evs[0]["new_status"] == "awaiting_input"
+        assert evs[0]["actor"] == "vod"
+        assert evs[0]["reason"] == "任务失败待澄清"
+        # 幂等：重复调用 changed:false，不产生重复事件
+        with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
+            r2 = client.post(f"/api/issues/{card_id}/awaiting-input",
+                             headers=_session_headers(),
+                             json={"questions": "再问一次", "reason": "重复"})
+        assert r2.status_code == 200
+        assert r2.json()["changed"] is False
+        assert r2.json()["reason"] == "already_awaiting_input"
+        assert len(_transition_events("gitcode:org/test", 9)) == 1
+
+    def test_pending_review_returns_409_with_executable_suggestion(self):
+        """Issue #7539：非可迁移态 409 suggestion 给出具体命令名与参数。"""
+        card_id = _seed_issue(status="pending_review")
+        r = client.post(f"/api/issues/{card_id}/awaiting-input",
+                        headers=_session_headers(), json={"questions": "q"})
+        assert r.status_code == 409
+        detail = r.json()["detail"]
+        assert detail["reason"] == "not_transitionable"
+        assert detail["current_status"] == "pending_review"
+        assert f"grape issues review-reject --issue_id {card_id}" in detail["suggestion"]
+        assert '"target":"awaiting_input"' in detail["suggestion"]
+        assert detail["required_scope"] == "session_only"
+        assert _status("gitcode:org/test", 9)[0] == "pending_review"
 
     def test_already_awaiting_changed_false(self):
         card_id = _seed_issue(status="awaiting_input")

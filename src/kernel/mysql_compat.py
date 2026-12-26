@@ -560,7 +560,13 @@ def _translate_create_table(sql: str) -> str:
             c = f"{_m.group(1)}{_m.group(2)} {_m.group(3).split('DEFAULT')[0].rstrip()}"
         c = _COL_DATETIME_DEFAULT_RE.sub("CAST(NOW() AS CHAR)", c)
         out.append(c)
-    return head + ", ".join(out) + ")" + trailing
+    body = head + ", ".join(out) + ")"
+    # 建表显式钉住 utf8mb4：SQLite 的 TEXT 恒为 UTF-8，MySQL 却按**库默认字符集**建列。
+    # 连接是 utf8mb4、表是 latin1 时，服端把 CJK 转码为 0x3F 再落库（#7518：反馈 title/body
+    # 整段中文变 '?'，非文本列不受影响）——不能把 UTF-8 的正确性押在运维建库参数上。
+    if not re.search(r"\b(?:CHARSET|CHARACTER\s+SET)\s*=", sql, re.I):
+        body += " ENGINE=InnoDB CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    return body + trailing
 
 
 _CONFLICT_UPSERT_RE = re.compile(

@@ -2866,6 +2866,13 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                 env_extra.setdefault("GRAPE_TARGET_BASE_REF", _base_ref)
         except Exception as _base_e:
             log.debug(f"Pipeline env: target base sha resolve failed: {_base_e}")
+    elif _pr_sub_ctx:
+        # #7498(45759)：PR 订阅上下文仍取不到 PR 号（伪 id 也无法反解）→ 显式标注，
+        # 消费方据 PR_NUMBER_MISSING 判定缺号，而不是把「缺失」读成「无 PR」。
+        env_extra["PR_NUMBER_MISSING"] = "1"
+        env_extra["PR_NUMBER_MISSING_REASON"] = "pr_sub_unresolved"
+        log.warning(f"Pipeline env: PR subscription PR number unresolved "
+                    f"(issue_id='{_issue_num or '-'}', repo={repo_key})")
     elif _is_pr_entity_event(_event_type, _payload):
         log.warning(f"Pipeline env: {_event_type or 'pr'} PR number parse failed "
                     f"(issue=#{_issue_num or '-'}, title={evt.get('title', '') or '-'})")

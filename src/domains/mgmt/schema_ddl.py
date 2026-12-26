@@ -180,6 +180,7 @@ CREATE TABLE IF NOT EXISTS devops_pipeline_scene (
     scene_type  TEXT DEFAULT 'standard',  -- standard | pr_subscription | org
     is_pinned   INTEGER NOT NULL DEFAULT 0,
     pinned_at   VARCHAR(32) DEFAULT NULL,
+    naming      TEXT DEFAULT '{}',
     UNIQUE (scene_id, repo_key)
 )
 """

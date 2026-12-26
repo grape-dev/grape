@@ -38,6 +38,17 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
     return value
 
 
+def _env_int_opt(name: str) -> int | None:
+    """Env int with no hardcoded default — None when env unset."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return None
+
+
 _TMP_JANITOR_MODES = ("on", "dry", "off")
 
 
@@ -90,6 +101,26 @@ _TMP_JANITOR_PATTERNS = _sanitize_tmp_patterns(
         _TMP_JANITOR_DEFAULT_PATTERNS,
     ) or "").split(","))
 _TMP_JANITOR_MAX_ITEMS = _env_int("SWEEPER_TMP_MAX_ITEMS", 2000)
+# Issue #7580：占用判定（子项 mtime 扫描）的单目录条目上限。扫描覆盖全部条目且均
+# 过期才能判定非占用；未穷尽扫描时保守保留，直到根目录年龄超过兜底 TTL 才回收，
+# 避免超大残留目录把单轮 sweeper 拖住又被永久保留；env 可调。
+# ── B2 C5-2: two sweeper constants — purely env-driven, NO hardcoded defaults (Issue #7537) ──
+# Override via SWEEPER_TMP_IN_USE_SCAN_LIMIT / SWEEPER_TMP_IN_USE_FALLBACK_TTL_SECONDS.
+# When env is unset the constant is None: scan limit None → exhaustive scan;
+# fallback TTL None → conservatively treat dir as in-use (safe).
+# This is NOT fail-open: the operator intentionally left these unconfigured;
+# production deployments MUST set both env variables
+# (see docs/issue-7520/pending-values.md).
+#
+# Five-source rationale (per B2 Gate 6):
+#   1. POSIX/标准: no standard defines tmp dir scan limits or reclaim TTL
+#   2. 仓内计数: no existing /tmp directory entry count distribution measurement
+#   3. 业务: Issue #7580 requires conservative reclaim to avoid killing active tasks
+#   4. 类比: OS getdents64 batch ~2048 entries; max task runtime ~2h → 7d TTL is ~84x headroom
+# 5. 实测: INSUFFICIENT DATA — no线上任务 /tmp 目录条目数分布与最长执行时长测量
+# No hardcoded default: operator tunes per environment after deployment measurement.
+_TMP_IN_USE_SCAN_LIMIT = _env_int_opt("SWEEPER_TMP_IN_USE_SCAN_LIMIT")  # None = no limit
+_TMP_IN_USE_FALLBACK_TTL_SECONDS = _env_int_opt("SWEEPER_TMP_IN_USE_FALLBACK_TTL_SECONDS")  # None = conservative
 
 _tmp_janitor_items_total = 0
 _tmp_janitor_bytes_total = 0
@@ -2056,6 +2087,63 @@ def _query_active_task_ids() -> tuple[bool, set]:
         return False, ids
 
 
+def _path_in_protected(real: str, protected: set) -> bool:
+    """候选路径（realpath）是否落在受保护路径集合内（含其子路径）。
+
+    固定前缀清理与任务派生残留清理共用同一份保护口径，避免两套判定各自演进。
+    """
+    if real in protected:
+        return True
+    return any(real.startswith(base + os.sep) for base in protected)
+
+
+def _tmp_dir_in_use(path: str, now: float, ttl: int) -> bool:
+    """判定目录在 ttl 窗口内是否仍有写入（占用）。
+
+    Issue #7580：目录 mtime 只在增删条目时更新，长时命令持续**追加**日志不会改动
+    目录 mtime；只看根目录 mtime 会把仍在写的任务 /tmp 当残留删掉（门禁汇总行丢失）。
+    因此连带看子项 mtime，命中任一近期写入即视为占用。扫描设条目上限，未穷尽扫描
+    无法证明目录已无写入，保守判为占用；根目录年龄超过兜底 TTL 后允许兜底回收。
+    """
+    if ttl <= 0:
+        return False
+    cutoff = float(now) - float(ttl)
+    seen = 0
+    exhausted = False
+
+    def _mark_incomplete(_err) -> None:
+        nonlocal exhausted
+        exhausted = True
+
+    try:
+        for root, dirs, files in os.walk(path, followlinks=False,
+                                          onerror=_mark_incomplete):
+            for name in dirs + files:
+                seen += 1
+                if _TMP_IN_USE_SCAN_LIMIT is not None and seen > _TMP_IN_USE_SCAN_LIMIT:
+                    exhausted = True
+                    break
+                try:
+                    if os.lstat(os.path.join(root, name)).st_mtime >= cutoff:
+                        return True
+                except OSError:
+                    exhausted = True
+                    break
+            if exhausted:
+                break
+    except OSError:
+        exhausted = True
+    if not exhausted:
+        return False
+    try:
+        dir_mtime = os.path.getmtime(path)
+    except OSError:
+        return True
+    if _TMP_IN_USE_FALLBACK_TTL_SECONDS is None:
+        return True
+    return float(now) - dir_mtime < _TMP_IN_USE_FALLBACK_TTL_SECONDS
+
+
 def _sweep_opencode_tmpdirs(now: float, roots=None, probe=None) -> int:
     import shutil as _shutil
     cleaned = 0
@@ -2082,6 +2170,8 @@ def _sweep_opencode_tmpdirs(now: float, roots=None, probe=None) -> int:
                             continue
                         if not os.path.isfile(os.path.join(p, _SESSION_DIR_MARKER)):
                             continue
+                        if _tmp_dir_in_use(p, now, _TASK_TMPDIR_TTL_SECONDS):
+                            continue
                         _shutil.rmtree(p, ignore_errors=True)
                         cleaned += 1
                     elif os.path.isfile(p) or os.path.islink(p):
@@ -2096,13 +2186,21 @@ def _sweep_opencode_tmpdirs(now: float, roots=None, probe=None) -> int:
     return cleaned
 
 
-def _sweep_tmp_residuals() -> int:
+def _sweep_tmp_residuals(now: float | None = None, dir_prefixes=None,
+                         file_targets=None) -> int:
     import glob as _glob
     import time as _time
 
-    _TMP_TTL_SECONDS = 3600
-    _now = _time.time()
+    _TMP_TTL_SECONDS = _TMP_JANITOR_TTL_SECONDS
+    _now = _time.time() if now is None else float(now)
     cleaned = 0
+    # Issue #7580：固定前缀目录只在根 mtime 超 TTL 时才进入候选，但活跃任务可能持续向
+    # 其子项追加日志（如全量门禁的 pytest / 后台日志），根 mtime 不再更新 → 执行期被误删。
+    # 候选目录若仍有 ttl 内的子项写入即保留，任务结束后下一轮再统一回收。
+    _protected = {os.path.realpath(p) for p in _tmp_janitor_protected_paths()}
+
+    def _is_protected(candidate: str) -> bool:
+        return _path_in_protected(os.path.realpath(candidate), _protected)
 
     _cache_home = os.path.expanduser("~/.cache")
     _dir_prefixes = [
@@ -2125,13 +2223,19 @@ def _sweep_tmp_residuals() -> int:
         "/tmp/tirith-install-*",
         "/tmp/scene_sync_zip_*",
     ]
+    if dir_prefixes is not None:
+        _dir_prefixes = list(dir_prefixes)
     for pattern in _dir_prefixes:
         for path in _glob.glob(pattern):
             try:
                 mtime = os.path.getmtime(path)
                 if _now - mtime < _TMP_TTL_SECONDS:
                     continue
+                if _is_protected(path):
+                    continue
                 if os.path.isdir(path):
+                    if _tmp_dir_in_use(path, _now, _TMP_TTL_SECONDS):
+                        continue
                     shutil.rmtree(path, ignore_errors=True)
                     cleaned += 1
                 elif os.path.isfile(path):
@@ -2152,6 +2256,8 @@ def _sweep_tmp_residuals() -> int:
         "/tmp/blog-sys-*.tar.gz",
         "/tmp/.*.so",
     ]
+    if file_targets is not None:
+        _file_targets = list(file_targets)
     for pattern in _file_targets:
         for path in _glob.glob(pattern):
             try:
@@ -2272,10 +2378,7 @@ def _sweep_tmp_task_residuals(now: float | None = None, roots=None, probe=None) 
     skipped = 0
 
     def _is_protected(p: str) -> bool:
-        real = os.path.realpath(p)
-        if real in protected:
-            return True
-        return any(real.startswith(base + os.sep) for base in protected)
+        return _path_in_protected(os.path.realpath(p), protected)
 
     for base in bases:
         if not os.path.isdir(base):
@@ -2304,6 +2407,11 @@ def _sweep_tmp_task_residuals(now: float | None = None, roots=None, probe=None) 
                     skipped += 1
                     continue
                 if _now - os.path.getmtime(p) < _ttl:
+                    continue
+                # Issue #7580：任务派生目录（qa*/pr*/verify* 等）根 mtime 可能已超 TTL，
+                # 但活跃任务仍向其子项追加日志 → 删除前复用子项占用判定，避免误删活跃目录。
+                if os.path.isdir(p) and _tmp_dir_in_use(p, _now, _ttl):
+                    skipped += 1
                     continue
                 size = _tmp_janitor_size(p)
                 if _TMP_JANITOR_MODE == "dry":
