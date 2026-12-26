@@ -7385,7 +7385,12 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             compensation_attempted=_comp_attempted,
             compensation_exhausted=_comp_exhausted,
             suggested_command=_suggested_command,
-            failure_category=str((diag or {}).get("root_cause") or ""))
+            failure_category=str((diag or {}).get("root_cause") or ""),
+            work_branch_source=diag.get("work_branch_source"),
+            work_branch_declared=diag.get("work_branch_declared"),
+            work_branch_injected=diag.get("work_branch_injected"),
+            event_type=diag.get("event_type"),
+            backend=diag.get("backend"))
         if _has_diag and diag.get("retryable") is None and "retryable" in _fi:
             diag["retryable"] = _fi["retryable"]
         _now = datetime.now(timezone.utc).isoformat()

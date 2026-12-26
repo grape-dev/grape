@@ -655,17 +655,25 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             log.warning(f"Exec agent: work branch contract check failed: {_wb_check_e}")
     if _wb_early_block:
         _wb_msg = str(_wb_early_block.get("text") or "")
+        _wb_entries = [e for e in (_wb_early_block.get("errors") or []) if isinstance(e, dict)]
+        _wb_entry = _wb_entries[0] if _wb_entries else {}
         log.warning(f"Exec agent: [Agent:{agent_type}|repo:{repo_name}] {_wb_msg}")
         if task_id:
             try:
                 from src.domains.runtime.engine.service import fail_task as _fail_wb
-                _fail_wb(task_id, _wb_msg, exit_code=1)
+                _fail_wb(task_id, _wb_msg, exit_code=1,
+                         error_code=str(_wb_early_block.get("error_code") or "WORK_BRANCH_MISSING"),
+                         task_errors=_wb_entries)
             except Exception as _fwb_e:
                 log.warning(f"Exec agent: fail_task for work branch missing failed: {_fwb_e}")
         _fail_event(seq, _wb_msg, diag={
             "code": "WORK_BRANCH_MISSING", "agent_type": agent_type,
             "repo_key": repo_key, "issue_number": str(issue_id or ""),
-            "work_branch_source": "missing"})
+            "work_branch_source": _wb_entry.get("work_branch_source") or "missing",
+            "work_branch_declared": _wb_entry.get("work_branch_declared", ""),
+            "work_branch_injected": _wb_entry.get("work_branch_injected", ""),
+            "event_type": _wb_entry.get("event_type") or str(evt.get("type") or evt.get("event_type") or ""),
+            "backend": _wb_entry.get("backend") or (backend or "")})
         return
 
     _is_inspector = False

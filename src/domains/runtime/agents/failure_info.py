@@ -885,7 +885,10 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        sandbox_id=None, engines=None,
                        termination_signal: str = "", termination_source: str = "",
                        worker_context=None, recoverable=None,
-                       root_cause: str = "") -> dict:
+                       root_cause: str = "",
+                       work_branch_source=None, work_branch_declared=None,
+                       work_branch_injected=None, event_type=None,
+                       backend=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1042,6 +1045,14 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _rc = _normalize_root_cause(root_cause)
     if _rc:
         info["root_cause"] = _rc
+    for _wb_key, _wb_val in (("work_branch_source", work_branch_source),
+                             ("work_branch_declared", work_branch_declared),
+                             ("work_branch_injected", work_branch_injected),
+                             ("event_type", event_type),
+                             ("backend", backend)):
+        if _wb_val is None:
+            continue
+        info[_wb_key] = _clip(_wb_val, MAX_ACTOR)
     return info
 
 
