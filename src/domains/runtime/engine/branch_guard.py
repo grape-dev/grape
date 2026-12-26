@@ -89,7 +89,10 @@ WORKER_REINSTALL_HINT = (
     "install-worker.sh（如 /opt/grape/install-worker.sh，注意它不在 scripts/ 子目录）")
 
 HOOK_REPAIR_HINT = ("请重装/升级 worker 发行包补齐 src/kernel/lock.py 等关键模块后重试："
-                    + WORKER_REINSTALL_HINT + "；仅在确认钩子守卫故障时"
+                    + WORKER_REINSTALL_HINT + "；如为运行库缺表（distributed_locks / "
+                    "branch_guard_state），请在 worker 安装根目录执行 "
+                    "python -m src.domains.runtime.distributed_locks_schema --ensure"
+                    "（等价迁移 202612190004 / 202612240004）；仅在确认钩子守卫故障时"
                     "临时用 grape git push --no-verify 推送（分支租约/漂移校验会失效），"
                     "不可日常化使用，推送后必须尽快重装/升级 worker 包。")
 
@@ -123,6 +126,25 @@ class BranchGuardStateError(RuntimeError):
         self.exception_type = str(exception_type or "")
 
 
+SCHEMA_TABLE_NAMES = ("distributed_locks", "branch_guard_state")
+
+
+def _missing_schema_tables(exc_or_text) -> list[str]:
+    text = str(exc_or_text or "").lower()
+    return [name for name in SCHEMA_TABLE_NAMES if name in text]
+
+
+def _schema_missing_hint(tables=None) -> str:
+    names = "、".join([t for t in (tables or []) if t]) or (
+        "distributed_locks / branch_guard_state")
+    return (
+        f"分支守卫运行库缺表（{names}，reason_code={REASON_CODE_SCHEMA_MISSING}）："
+        "请重装/升级 worker 发行包，或在 worker 安装根目录执行 "
+        "python -m src.domains.runtime.distributed_locks_schema --ensure"
+        "（等价迁移 202612190004 / 202612240004，幂等补建两表）；"
+        "修复前推送一律阻断，没有放行开关。")
+
+
 def _state_error_code(exc: Exception) -> str:
     if _is_lock_store_readonly(exc):
         return REASON_CODE_LOCK_STORE_READONLY
@@ -136,7 +158,8 @@ def _state_error_code(exc: Exception) -> str:
 def _audit_guard_blocked(reason_code: str, message: str,
                          exception_type: str = "", *, stage: str = "",
                          repo_key: str = "", head_branch: str = "",
-                         allow_result: str = ALLOW_RESULT_BLOCKED) -> None:
+                         allow_result: str = ALLOW_RESULT_BLOCKED,
+                         missing_tables: list[str] | None = None) -> None:
     detail = {
         "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
         "source": "pre_push_branch_guard",
@@ -149,6 +172,8 @@ def _audit_guard_blocked(reason_code: str, message: str,
         "allow_result": allow_result,
         "stage": stage,
     }
+    if missing_tables:
+        detail["missing_tables"] = list(missing_tables)
     _audit_fail_open(detail)
     try:
         log.warning("branch guard blocked " +
@@ -488,14 +513,16 @@ def record_pending_push(repo_key: str, head_branch: str, local_sha: str,
 
 
 def reconcile_pending(repo_key: str, head_branch: str, remote_sha: str,
-                      repo_dir: str = "") -> str:
+                      repo_dir: str = "", token: str = "") -> str:
     state = load_lease_state(repo_key, head_branch)
     expected = state.get("expected_remote_sha", "")
     pending = state.get("pending_expected_sha", "")
     prev = state.get("pending_prev_sha", "")
     if not pending:
         if expected and remote_sha and expected != remote_sha \
-                and _ancestor_relation(expected, remote_sha, repo_dir) is True:
+                and _ancestor_relation(expected, remote_sha, repo_dir,
+                                       repo_key=repo_key, target=head_branch,
+                                       token=token) is True:
             save_lease_state(repo_key, head_branch, expected_remote_sha=remote_sha,
                              pending_expected_sha="", pending_prev_sha="")
             return remote_sha
@@ -590,13 +617,16 @@ def _readonly_degraded_lease(repo_key: str, head_branch: str, key: str,
 
 def _schema_missing_lease(repo_key: str, head_branch: str, key: str,
                           holder: str | None, exc: Exception) -> dict:
+    tables = _missing_schema_tables(exc)
+    msg = (f"分支守卫锁表缺失（{'、'.join(tables) or 'distributed_locks / branch_guard_state'}），"
+           f"无法获取分支租约，推送已阻断；{_schema_missing_hint(tables)}")
     res = _blocked_guard_result(
-        REASON_CODE_SCHEMA_MISSING, "guard_state_unavailable",
-        "分支守卫锁表缺失（distributed_locks），无法获取分支租约，推送已阻断",
+        REASON_CODE_SCHEMA_MISSING, "guard_state_unavailable", msg,
         exception_type=exc.__class__.__name__)
-    res.update({"lock_key": key, "holder": holder})
+    res.update({"lock_key": key, "holder": holder, "missing_tables": tables})
     _audit_guard_blocked(REASON_CODE_SCHEMA_MISSING, str(exc), exc.__class__.__name__,
-                         stage="acquire", repo_key=repo_key, head_branch=head_branch)
+                         stage="acquire", repo_key=repo_key, head_branch=head_branch,
+                         missing_tables=tables)
     return res
 
 
@@ -719,14 +749,21 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             state = record_remote_sha(repo_key, head_branch, expected_remote_sha)
     except BranchGuardStateError as e:
         _release_after_blocked_acquire(_lock, key, holder)
+        _msg = "分支守卫状态/锁库不可用，无法完成租约/漂移校验，推送已阻断"
+        _tables = []
+        if e.reason_code == REASON_CODE_SCHEMA_MISSING:
+            _tables = _missing_schema_tables(e)
+            _msg += f"；{_schema_missing_hint(_tables)}"
         res = _blocked_guard_result(
-            e.reason_code, "guard_state_unavailable",
-            "分支守卫状态/锁库不可用，无法完成租约/漂移校验，推送已阻断",
+            e.reason_code, "guard_state_unavailable", _msg,
             exception_type=e.exception_type, degraded=bool(
                 e.reason_code == REASON_CODE_LOCK_STORE_READONLY))
         res.update({"lock_key": key, "holder": holder or _lock._holder})
+        if _tables:
+            res["missing_tables"] = _tables
         _audit_guard_blocked(e.reason_code, str(e), e.exception_type, stage="acquire",
-                             repo_key=repo_key, head_branch=head_branch)
+                             repo_key=repo_key, head_branch=head_branch,
+                             missing_tables=_tables or None)
         return res
     return {"ok": True, "lock_key": key, "holder": holder or _lock._holder,
             "expected_remote_sha": state.get("expected_remote_sha", "")}
@@ -832,14 +869,22 @@ def _drift_log_fields(verdict: dict) -> str:
 
 def _check_state_unavailable(exc: BranchGuardStateError, repo_key: str,
                              head_branch: str) -> dict:
-    return _blocked_guard_result(
+    tables = (_missing_schema_tables(exc)
+              if exc.reason_code == REASON_CODE_SCHEMA_MISSING else [])
+    msg = (f"分支守卫状态/锁库不可用（{repo_key}:{head_branch}），"
+           "无法完成租约/漂移校验，推送已阻断")
+    if tables or exc.reason_code == REASON_CODE_SCHEMA_MISSING:
+        msg += f"；{_schema_missing_hint(tables)}"
+    verdict = _blocked_guard_result(
         exc.reason_code, "guard_state_unavailable",
-        f"分支守卫状态/锁库不可用（{repo_key}:{head_branch}），"
-        "无法完成租约/漂移校验，推送已阻断",
+        msg,
         exception_type=exc.exception_type,
         degraded=bool(exc.reason_code == REASON_CODE_LOCK_STORE_READONLY),
         code=ERR_CODE_VERIFICATION_FAILED,
         fault_class=FAULT_CLASS_INFRA)
+    if tables:
+        verdict["missing_tables"] = tables
+    return verdict
 
 
 def _preflight_query_result(future, stage: str, repo_key: str,
@@ -946,7 +991,8 @@ def check_receive_pack_refs(ref_names: list[str], repo_dir: str) -> dict:
 def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
                        expected_remote_sha: str | None = None, pr_state: str = "",
                        pr_number: int = 0, base_branch: str = "",
-                       local_sha: str = "", repo_dir: str = "") -> dict:
+                       local_sha: str = "", repo_dir: str = "",
+                       token: str = "") -> dict:
     state = pr_state or ""
     if state == "merged":
         msg = (f"PR #{pr_number or '?'} 已合并，继续向 {head_branch} push 的修复不会进入基线；"
@@ -976,10 +1022,14 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
         return {"allowed": True, "reason": "ok", "message": ""}
 
     if local_sha:
-        forward = _ancestor_relation(remote_sha, local_sha, repo_dir)
+        forward = _ancestor_relation(remote_sha, local_sha, repo_dir,
+                                     repo_key=repo_key, target=head_branch,
+                                     token=token)
         basis = "remote_is_ancestor_of_local"
     else:
-        forward = _ancestor_relation(expected, remote_sha, repo_dir)
+        forward = _ancestor_relation(expected, remote_sha, repo_dir,
+                                     repo_key=repo_key, target=head_branch,
+                                     token=token)
         basis = "expected_is_ancestor_of_remote"
     if forward is True:
         msg = (f"远端 {head_branch} 仅在合法 fast-forward 上前进：租约期望 "
@@ -1032,7 +1082,8 @@ def check_target_base_snapshot(repo_key: str, head_branch: str,
                                local_sha: str = "", repo_dir: str = "",
                                snapshot_sha: str = "",
                                snapshot_ref: str = "",
-                               issue_number: str = "") -> dict:
+                               issue_number: str = "",
+                               token: str = "") -> dict:
     branch = str(head_branch or "").strip()
     snap = str(snapshot_sha or os.environ.get(SNAPSHOT_ENV) or "").strip()
     ref = str(snapshot_ref or os.environ.get(SNAPSHOT_REF_ENV) or "").strip()
@@ -1048,7 +1099,8 @@ def check_target_base_snapshot(repo_key: str, head_branch: str,
     if not _snapshot_branch_for_issue(branch, _issue):
         out["reason"] = "not_current_issue_branch"
         return out
-    local = str(local_sha or "").strip() or _resolve_local_head(repo_dir)
+    local = str(local_sha or "").strip() or _resolve_local_head(repo_dir,
+                                                                 token=token)
     if not local or not repo_dir:
         out.update(reason="cannot_verify", cannot_verify="missing_local_or_repo")
         log.warning(f"branch guard base snapshot cannot verify "
@@ -1059,7 +1111,9 @@ def check_target_base_snapshot(repo_key: str, head_branch: str,
         log.warning(f"branch guard base snapshot not in local object db "
                     f"{repo_key}:{branch} snapshot={snap[:12]}")
         return out
-    forward = _ancestor_relation(snap, local, repo_dir)
+    forward = _ancestor_relation(snap, local, repo_dir,
+                                 repo_key=repo_key, target=branch,
+                                 token=token)
     if forward is None:
         out.update(reason="cannot_verify", cannot_verify="ancestor_undetermined")
         return out
@@ -1304,7 +1358,7 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
         local_sha = _resolve_local_head(worktree_dir, token=token)
     try:
         expected = reconcile_pending(repo_key, head_branch, remote_sha,
-                                     repo_dir=worktree_dir)
+                                     repo_dir=worktree_dir, token=token)
     except BranchGuardStateError as e:
         verdict = _check_state_unavailable(e, repo_key, head_branch)
         verdict["remote_sha"] = remote_sha
@@ -1319,10 +1373,11 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
         base_branch=pr.get("base", ""),
         local_sha=local_sha,
         repo_dir=worktree_dir,
+        token=token,
     )
     if verdict.get("allowed"):
         _snap = check_target_base_snapshot(
-            repo_key, head_branch, local_sha, worktree_dir)
+            repo_key, head_branch, local_sha, worktree_dir, token=token)
         if not _snap.get("allowed"):
             verdict = dict(_snap)
             verdict["remote_sha"] = remote_sha
@@ -1877,7 +1932,8 @@ def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送�
 
 def _fail_closed(reason: str, user_hint: str,
                  *, reason_code: str = "", exc: Exception | None = None,
-                 exception_type: str = "", stage: str = "") -> dict:
+                 exception_type: str = "", stage: str = "",
+                 missing_tables: list[str] | None = None) -> dict:
     alert = {
         "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
         "source": "pre_push_branch_guard",
@@ -1892,16 +1948,25 @@ def _fail_closed(reason: str, user_hint: str,
     }
     if stage:
         alert["stage"] = stage
+    repair_hint = HOOK_REPAIR_HINT
+    if alert["reason_code"] == REASON_CODE_SCHEMA_MISSING:
+        tables = list(missing_tables or _missing_schema_tables(
+            exc if exc is not None else reason))
+        if tables:
+            alert["missing_tables"] = tables
+        repair_hint = _schema_missing_hint(tables)
     exc_field = (f"，exception_type={alert['exception_type']}"
                  if alert["exception_type"] else "")
+    tables_field = (f"，tables={','.join(alert['missing_tables'])}"
+                    if alert.get("missing_tables") else "")
     sys.stderr.write(
         f"\n[branch-guard] BLOCKED {user_hint}"
-        f"；reason_code={alert['reason_code']}{exc_field}\n")
-    sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
+        f"；reason_code={alert['reason_code']}{exc_field}{tables_field}\n")
+    sys.stderr.write(f"[branch-guard] 修复指引: {repair_hint}\n")
     try:
         log.warning(f"branch guard blocked "
                     f"{json.dumps(alert, ensure_ascii=False, sort_keys=True)}"
-                    f"；修复指引: {HOOK_REPAIR_HINT}")
+                    f"；修复指引: {repair_hint}")
     except Exception:
         _safe_debug("branch guard blocked log write failed")
     _audit_fail_open(alert)
@@ -2446,7 +2511,8 @@ def _hook_main(argv: list | None = None) -> int:
                         lease.get("message") or "branch lease unavailable",
                         reason_code=reason_code,
                         exception_type=lease.get("exception_type", ""),
-                        stage="acquire")
+                        stage="acquire",
+                        missing_tables=lease.get("missing_tables"))
                     return 1
                 _block(f"branch lease rejected {repo_key}:{pushed}: "
                        f"reason={REASON_BRANCH_LEASE_REJECTED} "
@@ -2494,7 +2560,8 @@ def _hook_main(argv: list | None = None) -> int:
                                  verdict.get("message") or "push blocked",
                                  reason_code=verdict.get("reason_code", ""),
                                  exception_type=verdict.get("exception_type", ""),
-                                 stage="check_push")
+                                 stage="check_push",
+                                 missing_tables=verdict.get("missing_tables"))
                 else:
                     _block(log_msg, verdict.get("message") or "push blocked",
                            code=verdict.get("code") or ERR_CODE_VERIFICATION_FAILED)

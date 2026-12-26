@@ -856,6 +856,24 @@
       ]
     },
     {
+      "operationId": "latency_report",
+      "method": "post",
+      "path": "/api/latency/report",
+      "command": "grape latency report",
+      "sources": [
+        "issue:#8093 A2 expose CLI command for latency report"
+      ]
+    },
+    {
+      "operationId": "obs_alert_serial_pr_release",
+      "method": "post",
+      "path": "/api/obs/alerts/serial-pr/release",
+      "command": "grape obs alert serial pr release",
+      "sources": [
+        "issue:#8093 A2 expose CLI command for serial PR release"
+      ]
+    },
+    {
       "operationId": "pre_upload_attachment",
       "method": "post",
       "path": "/api/issues/attachments/pre-upload",

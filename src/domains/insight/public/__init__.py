@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from src.kernel import db_registry
+from src.kernel.ddl_safety import table_columns_probe as _table_columns_probe
 
 
 _REPO_CRED_QUERIES: dict[str, str] = {
@@ -154,6 +155,43 @@ def exec_any(name: str, params: tuple = ()) -> int:
         cur = c.execute(_any_sql(name), params)
         return int(getattr(cur, "rowcount", 0) or 0)
 
+
+
+_RC_CONTRACT_COLUMNS = ("id", "repo_key", "cred_type", "value")
+_rc_schema_state: "dict | None" = None
+
+
+def reset_rc_schema_probe() -> None:
+    """清空 rc 契约探测缓存（测试/运维复检用；无外部副作用）。"""
+    global _rc_schema_state
+    _rc_schema_state = None
+
+
+def repo_credential_schema_ready() -> dict:
+    """rc 表契约列是否在位：``{ready, missing, probe_ok}``（每进程缓存）。
+
+    - ``ready=False, probe_ok=True`` → 关系缺失（列全缺）或视图快照缺列，调用方
+      应跳过 rc 查询并一次性告警；
+    - ``probe_ok=False`` → 探测自身失败（连接/方言异常），调用方不得据此拦截读路径
+      （保持原行为），与 #3897「探测异常只 WARN 不伪装缺列」同口径。
+    """
+    global _rc_schema_state
+    if _rc_schema_state is not None:
+        return _rc_schema_state
+    state: dict = {"ready": False, "missing": list(_RC_CONTRACT_COLUMNS), "probe_ok": False}
+    try:
+        with _any_cursor() as c:
+            present, probe_error = _table_columns_probe(c, "grape_t_repo_credentials")
+        if probe_error:
+            state = {"ready": False, "missing": [], "probe_ok": False, "error": probe_error}
+        else:
+            missing = [col for col in _RC_CONTRACT_COLUMNS if col not in present]
+            state = {"ready": not missing, "missing": missing, "probe_ok": True}
+    except Exception as _e:
+        state = {"ready": False, "missing": [], "probe_ok": False, "error": str(_e)}
+        log.warning(f"insight: rc schema probe failed: {_e}")
+    _rc_schema_state = state
+    return state
 
 
 def _invalidate_token_resolve_cache(repo_key: str) -> None:
@@ -338,14 +376,15 @@ def rollup_dim_keys(exclude: str = "global") -> list[str]:
     return [r[0] for r in read_all_any("rollup_dim_keys", (exclude,))]
 
 
-__all__ += ["list_repo_credential_rows", "aggregate_llm_usage", "read_one_any", "read_all_any", "exec_any",
+__all__ += ["repo_credential_schema_ready", "reset_rc_schema_probe",
+            "list_repo_credential_rows", "aggregate_llm_usage", "read_one_any", "read_all_any", "exec_any",
             "rollup_dim_keys", "record_api_latency_any",
             "repo_credential_value", "repo_credential_meta", "upsert_repo_credential_value",
             "upsert_repo_credentials",
             "clear_repo_credential_value", "any_repo_credential", "repo_keys_sharing_value",
             "repo_keys_with_nonempty_credential",
             "list_repo_credentials_with_nonempty_value", "update_repo_credential_values",
-            "list_repo_credentials_without_id", "list_usage_detail_window"]
+            "list_repo_credentials_without_id", "list_usage_detail_window", "USAGE_DETAIL_COLS"]
 
 
 
@@ -363,14 +402,27 @@ def aggregate_llm_usage(engine_ids: list[int]) -> list[tuple]:
 
 
 
-_USAGE_DETAIL_SQL = (
-    "SELECT task_id, agent_type, engine_id, repo_key, run_kind, run_id, created_at, "
-    "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, "
-    "cost_usd FROM obs_llm_usage WHERE created_at >= ? AND created_at <= ?")
+USAGE_DETAIL_COLS: tuple[str, ...] = (
+    "id", "task_id", "agent_type", "engine_id", "repo_key", "run_kind", "run_id", "created_at",
+    "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
+    "cost_usd")
+
+_USAGE_DETAIL_SQL = ("SELECT " + ", ".join(USAGE_DETAIL_COLS) +
+                     " FROM obs_llm_usage WHERE created_at >= ? AND created_at <= ?")
 
 
 def list_usage_detail_window(start_lo: str, start_hi: str, repo_keys=None, engine_ids=None,
-                             task_id: str = "", limit: int = 20000) -> list[tuple]:
+                             task_id: str = "", limit: int = 20000, after_id: int = 0) -> list[tuple]:
+    """窗口内 LLM 用量明细（不含 issue_id，见本节头注释）。
+
+    过滤口径与 `tokens._scope` 一致：
+    - `repo_keys` / `engine_ids` 两组谓词**OR** 连接并整体加括号；两组皆空 → 不过滤（L2）；
+    - `engine_ids` 里的假值（0/空串）丢弃，`repo_keys` 保留调用方给出的全部候选（不逐项过滤）；
+    - `task_id` 非空 → 追加等值过滤；`after_id` 非零 → 键集游标 `id > ?`（AND，不并入
+      repo/engine 的 OR 组），供调用方分页取尽窗口；
+    - `limit` 恒附加（页大小）；末尾 `ORDER BY id ASC` 使截断面确定（无序截断会按存储顺序
+      丢弃任意行）。
+    """
     conds: list[str] = []
     args: list = [start_lo, start_hi]
     for col, values, drop_falsy in (("repo_key", repo_keys, False),
@@ -389,11 +441,15 @@ def list_usage_detail_window(start_lo: str, start_hi: str, repo_keys=None, engin
     if task_id:
         sql += " AND task_id = ?"
         args.append(str(task_id))
-    sql += " LIMIT ?"
+    if int(after_id) > 0:
+        sql += " AND id > ?"
+        args.append(int(after_id))
+    sql += " ORDER BY id ASC LIMIT ?"
     args.append(max(1, int(limit)))
     with _any_cursor() as c:
         c.execute(sql, tuple(args))
         return list(c.fetchall() or [])
+
 
 
 

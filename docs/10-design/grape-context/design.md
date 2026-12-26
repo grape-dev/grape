@@ -94,7 +94,9 @@ The engine persists the ACI objects as bounded rows, not as one manifest documen
 | `t_context_version` | `scope`, `version`, `ceiling`, `manifest_hash`, `created_at` | Immutable version header; unique on `(scope, version)` |
 | `t_context_artifact` | `scope`, `version`, `unit_key`, `role`, `visibility`, `status`, `content_hash` | Unique on `(scope, version, unit_key, role)` |
 | `t_context_content` | `content_hash`, `encoding`, `content` | Content-addressed text/bytes, deduplicated across versions and scopes |
-| `t_context_claim` | `scope`, `version`, `claim_id`, `state`, `evidence_json` | One row per claim per version |
+| `t_context_search_term` | `content_hash`, `term`, `tf` | Token index over content-addressed text used by `Search`; terms are lowercased words and CJK bigrams |
+| `t_context_search_doc` | `content_hash`, `doc_len` | Document token length for BM25 ranking; shared across versions through content-addressed hashes |
+| `t_context_claim` | `scope`, `version`, `claim_id`, `unit_key`, `state`, `evidence_json` | One row per claim per version; `unit_key` binds each claim to its owning unit so `Cite` queries the unit structurally |
 | `t_context_citation` | `scope`, `version`, `citation_id`, `source_ref`, `source_hash`, `verified` | One row per citation per version |
 | `t_context_edge` | `scope`, `version`, `src`, `rel`, `dst` | Indexed by source unit for bounded navigation |
 | `t_context_idem` | `scope`, `idem_key`, `payload_hash`, `version` | Unique on `(scope, idem_key)`; `payload_hash` is the idempotency digest: manifest content hash for `Publish`, canonical logical payload digest for producer facades |
@@ -115,6 +117,8 @@ Non-ACI scheduling state is stored separately and never participates in ACI deci
 Blob storage holds the bytes addressed by `content_hash`. Storage is content-addressed and deduplicated by hash. The content store is a `BlobStore` adapter over the shared storage abstraction (object storage when enabled, local storage otherwise); if a blob backend fails, the engine falls back to a `t_context_content` row. The `t_context_content` row holds bytes when blob storage is not configured and otherwise holds only a content-addressed reference used by publish-time presence checks; materialization reads the blob first. Both are addressed by the same hash.
 
 Every artifact content hash is computed from the bytes. Before publication or materialization, the implementation must verify that the bytes match the hash.
+
+Content-addressed search index rows are derived data, not authoritative context state. They are shared across versions and scopes through `content_hash`, can be rebuilt from the content store, and maintenance removes rows whose content hash has no artifact, staged, or citation reference. Partitioning or archival is a future operational decision recorded in `pending-values.md`; a move to a separate index store keeps the ACI search interface and the content-addressed rebuild path unchanged.
 
 ## 5. Write path
 
@@ -183,7 +187,7 @@ ACI-C operations (`ContextConsumer`):
 - `Read(Envelope, version, unit_key, role)` returns one artifact.
 - `Search(Envelope, version, q)` returns readable artifacts matching the query.
 - `Assemble(Envelope, version, budget)` returns at most the budget in search order; no ranking or synthesis is performed by the engine.
-- `Navigate(Envelope, version, start, max_hops)` walks explicit manifest edges through visible units for at most `min(max_hops, Capabilities.hcap)` hops; the engine applies its own hop cap.
+- `Navigate(Envelope, version, start, max_hops)` walks explicit manifest edges through visible units for at most `min(max_hops, Capabilities.hcap)` hops; the engine clamps larger values and loads only the frontier units needed for each hop.
 - `Cite(Envelope, version, unit_key, role)` returns `CitedClaim` entries (claim plus its citations) for a readable artifact.
 - `Materialize(Envelope, version, unit_key, role, content_hash)` re-checks readability and the active redaction set and returns bytes for a matching content hash.
 
@@ -281,6 +285,8 @@ A user upload is a manual producer, using the same publish path as generated con
 
 Extraction, summarization, OCR, or indexing of an uploaded source are separate producers whose derived claims cite the uploaded source and pass the same validation and publish path.
 
+The automatic Issue producer requires LLM extractor configuration (`LLM_BASE_URL` and `LLM_MODEL`, with `LLM_API_KEY` when the endpoint requires it). Missing configuration is a permanent configuration failure: the job is failed with a warning rather than retried as a transient extraction error.
+
 ## 12. Performance constraints
 
 These constraints apply to storage and access paths, not only to tuning:
@@ -289,7 +295,7 @@ These constraints apply to storage and access paths, not only to tuning:
 
 - `Resolve` reads one scope row.
 - `Read` is a point lookup on `(scope, version, unit_key, role)`.
-- `Search` is constrained to a scope and version and bounded by a result limit; it does not scan all versions or all scopes.
+- `Search` is constrained to a scope and version and bounded by a result limit; unit-key prefix matches are checked first, then a bounded SQL candidate set from content-addressed token postings ranked by BM25, and optional term expansion over the same scope and version. It does not scan all versions or all scopes or fetch unbounded postings into the application.
 - `Assemble` is bounded by its budget and a hard upper limit.
 - `Navigate` walks edges through the `(scope, version, src)` index for at most the bounded hops, loading only visible unit endpoints.
 - `Cite` loads the claims and citations needed for the requested unit.
@@ -374,7 +380,7 @@ The ACI standard proves governance and consistency invariants of the protocol mo
 - `Citation.verified` records integrity and structural linkage, not source trustworthiness or factual correctness.
 - Concurrency safety relies on storage compare-and-set and unique constraints; the model is a sequential state machine over an explicit `base`.
 - Audit persistence and append-only storage are storage obligations; the model defines append semantics.
-- Retrieval quality, embeddings, ranking, and query language are implementation freedom; current search is bounded filtering.
+- Retrieval quality, embeddings, ranking, and query language are implementation freedom; current search is bounded BM25 over a content-addressed token index with optional query-term expansion.
 - Wall-clock time, TTL, as-of reads, and push subscriptions are not part of the initial standard interface; `Changes(Envelope, since_version)` is pull introspection over version numbers.
 - Automatic cross-scope federation, mirroring, and global search indexes are out of scope; cross-scope references are explicit citations or local proxies as described in the scope model.
 - Fine-grained per-document ACLs, entity-level versioning, compaction, and rich graph inference are out of scope for this delivery.

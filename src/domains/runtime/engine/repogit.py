@@ -9704,9 +9704,24 @@ def bundle_base_ref(wt_dir: str, token: str = "") -> str:
     return ""
 
 
-def bundle_create(wt_dir: str, bundle_path: str, token: str = "") -> tuple:
+def bundle_create(wt_dir: str, bundle_path: str, token: str = "",
+                  rev_args: "list | None" = None) -> tuple:
     info = {"status": "created", "mode": "incremental", "bytes": 0,
             "unpushed": 0, "base_ref": ""}
+    if rev_args is not None:
+        info["mode"] = "explicit"
+        info["base_ref"] = ""
+        r = _run_git(["-C", wt_dir, "bundle", "create", bundle_path] + list(rev_args),
+                     token=token, timeout=_BUNDLE_CREATE_TIMEOUT)
+        if r is None:
+            return False, "git exec failed", info
+        if r.returncode != 0:
+            return False, (r.stderr or "")[:300], info
+        try:
+            info["bytes"] = os.path.getsize(bundle_path)
+        except Exception:
+            info["bytes"] = 0
+        return True, "", info
     base = bundle_base_ref(wt_dir, token=token)
     info["base_ref"] = base
     rev_args = None
@@ -9740,6 +9755,21 @@ def bundle_create(wt_dir: str, bundle_path: str, token: str = "") -> tuple:
     return True, "", info
 
 
+def unpushed_commits(wt_dir: str, token: str = "", limit: int = 0) -> "list | None":
+    """HEAD 上远端引用不可达的提交 SHA（新→旧）；命令失败返回 None。
+
+    范围与 ``bundle_create(exclude_remotes=True)`` 一致，是「哪些提交只在本地、
+    bundle 才需要保全」的唯一事实来源。``limit`` 截断返回条数（仅用于展示），
+    计数场景传 0 取全量。
+    """
+    r = _run_git(["-C", wt_dir, "rev-list", "HEAD", "--not", "--remotes"],
+                 token=token, timeout=_REV_PARSE_TIMEOUT)
+    if r is None or r.returncode != 0:
+        return None
+    shas = [s for s in (r.stdout or "").split() if s]
+    return shas[:limit] if limit else shas
+
+
 def bundle_verify(wt_dir: str, bundle_path: str, token: str = "") -> bool:
     r = _run_git(["-C", wt_dir, "bundle", "verify", bundle_path], token=token)
     return r is not None and r.returncode == 0
@@ -9759,14 +9789,11 @@ def latest_archived_bundle(repo_key: str, issue_num, agent_type: str = "") -> st
     try:
         from src.domains.runtime.engine.worktree_guard import (
             BUNDLE_NAME, load_reset_record, reset_archive_root)
-        cands = []
         rec = load_reset_record(repo_key, issue_num, agent_type) if agent_type else None
-        if rec is not None:
-            _binfo = rec.get("bundle") or {}
-            if str(_binfo.get("status") or "") == "skipped" or not rec.get("bundle_path"):
-                return ""
-            p = rec["bundle_path"]
-            return p if os.path.isfile(p) else ""
+        if rec:
+            p = str(rec.get("bundle_path") or "")
+            return p if p and os.path.isfile(p) else ""
+        cands = []
         if agent_type:
             root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
             if os.path.isdir(root):
@@ -10361,6 +10388,11 @@ def cleanup_pr_worktree(repo_key: str, agent_type: str, pr_number,
     issue_dir = pr_workdir_dir(repo_key, agent_type, pr_number)
     try:
         if not issue_dir or not os.path.isdir(issue_dir):
+            return False
+        from src.domains.runtime.engine.cleanup import workdir_has_active_task
+        if workdir_has_active_task(issue_dir, exclude_task_id=task_id):
+            log.info(f"workspace.cleanup PR dir deferred (active task reference) "
+                     f"pr={pr_number} agent={agent_type} path={issue_dir}")
             return False
         _git_marker = os.path.join(issue_dir, ".git")
         _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)

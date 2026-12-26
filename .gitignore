@@ -118,10 +118,15 @@ scripts/check_*.py
 !scripts/check_metric_collectable.py
 # Issue #4295：db_lock 锁内外部 IO 门禁（Makefile lint 引用）
 !scripts/check_db_lock_external_io.py
+!scripts/check_gate_env.py
 # Issue #4338：前端浏览器基线 + 产物语法门禁（check-all.sh / CI / 部署构建线引用）
 !scripts/check_frontend_syntax_target.py
+!scripts/check_shell_inline_handlers.py
 # Issue #4479：仓库级技能 Prerequisites 引用的 grape CLI 解释器环境自检/自修复脚本
 !scripts/check_grape_cli_env.py
+!scripts/check_declared_deps.py
+!scripts/check_gradle_android_env.py
+!scripts/check_table_ownership_residency.py
 scripts/clean_*.py
 !scripts/clean_empty_strings_to_null.py
 scripts/batch_*.py
@@ -148,6 +153,7 @@ scripts/check-*-*.py
 !scripts/check_lib_query_names.py
 # Issue #2227：grape CLI 能力漂移守卫（进入 check-all.sh，须入库）
 !scripts/check_grape_cli_drift.py
+!scripts/check_runtime_baseline.py
 # Issue #3796：场景分类 slug 门禁（linux-backend CI 引用，须入库）
 !scripts/check_category_slugs.py
 # Issue #7651：锁内重活门禁（Makefile lint 引用）

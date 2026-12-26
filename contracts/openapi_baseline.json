@@ -22,6 +22,7 @@
     "im",
     "issues",
     "knowledge",
+    "latency",
     "obs",
     "org",
     "orgs",
@@ -47,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "absorb dev round 6: merge origin/dev into feat/weekly-mys-1221d-to-dev",
+  "change_reason": "absorb dev round 11: merge origin/dev into feat/weekly-mys-1221d-to-dev",
   "source_commit": "b6c4798a6f"
 }

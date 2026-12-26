@@ -17,6 +17,7 @@
           "grape-auth"
         ],
         "summary": "Change Password",
+        "description": "修改密码（需登录态）。",
         "operationId": "change_password_api_auth_change_password_post",
         "requestBody": {
           "content": {
@@ -68,6 +69,7 @@
           "grape-auth"
         ],
         "summary": "Set Password Send Code",
+        "description": "发送设置密码验证码（无密码用户）。",
         "operationId": "set_password_send_code_api_auth_set_password_send_code_post",
         "responses": {
           "200": {
@@ -99,6 +101,7 @@
           "grape-auth"
         ],
         "summary": "Set Password",
+        "description": "设置密码（无密码用户）。",
         "operationId": "set_password_api_auth_set_password_post",
         "requestBody": {
           "content": {
@@ -150,6 +153,7 @@
           "grape-auth"
         ],
         "summary": "Change Email Send Code",
+        "description": "发送邮箱变更验证码。",
         "operationId": "change_email_send_code_api_auth_change_email_send_code_post",
         "requestBody": {
           "content": {
@@ -201,6 +205,7 @@
           "grape-auth"
         ],
         "summary": "Change Email",
+        "description": "邮箱变更（或首次设置邮箱）。",
         "operationId": "change_email_api_auth_change_email_post",
         "requestBody": {
           "content": {
@@ -252,6 +257,7 @@
           "grape-auth"
         ],
         "summary": "Delete Account Send Code",
+        "description": "发送账号注销验证码。",
         "operationId": "delete_account_send_code_api_auth_delete_account_send_code_post",
         "responses": {
           "200": {
@@ -283,6 +289,7 @@
           "grape-auth"
         ],
         "summary": "Delete Account Via Oauth",
+        "description": "需求 14 修正：无密码无邮箱用户通过 OAuth 重新授权发起注销认证。\n\n发起 OAuth 授权，state 携带 delete_account_user_id。\n回调后校验 external_id 与用户已有绑定匹配 → 认证通过 → 完成注销。\npopup=True 时 state 携带 popup 标记，回调重定向到中间页走 postMessage。\nprompt=login 时强制第三方平台重新认证（高危操作不允许复用浏览器会话）。",
         "operationId": "delete_account_via_oauth_api_auth_delete_account_oauth__provider__get",
         "parameters": [
           {
@@ -355,6 +362,7 @@
           "grape-auth"
         ],
         "summary": "Delete Account",
+        "description": "账号注销（软删除，进入 30 天冷静期）。",
         "operationId": "delete_account_api_auth_delete_account_post",
         "requestBody": {
           "content": {
@@ -406,6 +414,7 @@
           "grape-auth"
         ],
         "summary": "Bind Provider",
+        "description": "发起第三方绑定 OAuth。\n\nredirect_uri 使用分路径回调地址 /api/auth/callback/{provider}（需求 3）。\nstate 携带 binding_user_id，回调时通过 state 分流走绑定逻辑。\npopup=True 时 state 携带 popup 标记，回调重定向到中间页走 postMessage。\nprompt=login 时强制第三方平台重新认证（用于已绑定场景切换账号，避免复用浏览器会话）。",
         "operationId": "bind_provider_api_auth_bind__provider__get",
         "parameters": [
           {
@@ -476,6 +485,7 @@
           "grape-auth"
         ],
         "summary": "Unbind Provider",
+        "description": "解绑第三方平台。",
         "operationId": "unbind_provider_api_auth_bind__provider__delete",
         "parameters": [
           {
@@ -538,6 +548,7 @@
           "grape-auth"
         ],
         "summary": "Get Identities",
+        "description": "获取已绑定的第三方列表。",
         "operationId": "get_identities_api_auth_identities_get",
         "responses": {
           "200": {
@@ -601,6 +612,7 @@
           "grape-auth"
         ],
         "summary": "Get Me",
+        "description": "获取当前 Grape 账号信息（含绑定状态、是否有密码、token 是否过期）。",
         "operationId": "grape_auth_me",
         "responses": {
           "200": {
@@ -662,6 +674,7 @@
           "grape-auth"
         ],
         "summary": "Update Profile",
+        "description": "更新昵称/头像。",
         "operationId": "grape_auth_update_profile",
         "requestBody": {
           "content": {
@@ -713,6 +726,7 @@
           "grape-auth"
         ],
         "summary": "Get Transfer Context",
+        "description": "获取当前用户的待转移绑定信息（popup 模式专用）。\n\npopup 模式下 binding_ticket 不通过 URL 传递，\n父窗口收到 postMessage {need_transfer: true} 后调用此接口，\n用 JWT 从服务端获取待转移信息展示确认页。\n票据留在服务端，与用户 JWT 绑定，不暴露到 URL/Referer/浏览器历史。",
         "operationId": "grape_auth_transfer_context",
         "responses": {
           "200": {
@@ -744,6 +758,7 @@
           "grape-auth"
         ],
         "summary": "Transfer Bind",
+        "description": "转移第三方绑定到当前登录账号。\n\n前置条件：前端已通过 token 绑定 / oauth_associate 路径收到 409 + binding_ticket，\n用户确认后携带票据调用此接口完成转移。\n\n流程：\n1. 校验 binding_ticket（校验 initiating_user_id == 当前用户；票据在业务事务成功后才消费）\n2. 用户未确认 → 400\n3. 检查原账号是否还有其他登录方式（密码或其他第三方绑定）\n4. 原账号无其他登录方式 → 400（防止原账号无法访问）\n5. transfer_external_identity 原子转移\n6. 审计日志 + 清理缓存",
         "operationId": "transfer_bind_api_auth_transfer_bind_post",
         "requestBody": {
           "content": {
@@ -32034,6 +32049,37 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/latency/report": {
+      "post": {
+        "tags": [
+          "latency"
+        ],
+        "summary": "Report Latency",
+        "operationId": "latency_report",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/feedback/context/{event_seq}": {
       "get": {
         "tags": [
@@ -37971,7 +38017,7 @@
           "observability"
         ],
         "summary": "Observability overview aggregates",
-        "description": "Aggregated overview for the Observability section (KPIs, task outcome trend, token usage trend, model share). Results are always restricted to the caller's visible repositories; an out-of-scope ?repo returns 404. Platform infrastructure metrics (DB pools, host topology) are intentionally excluded.",
+        "description": "Aggregated overview for the Observability section (KPIs, task outcome trend, token usage trend, model share). Results are always restricted to the caller's visible repositories; an out-of-scope ?repo returns 404. A section whose source could not be read in this request is named in `degraded` and its aggregates are null instead of 0, so a failed read never renders as \"nothing happened\". Platform infrastructure metrics (DB pools, host topology) are intentionally excluded.",
         "operationId": "obs_overview",
         "parameters": [
           {
@@ -38504,13 +38550,65 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/alerts/serial-pr/release": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Manually release a blocked serial PR",
+        "description": "Issue #6704: manually release a PR stuck in the serial-PR blocked state. Only repositories visible to the caller can be released (404 otherwise), and only PRs currently in the blocked state are accepted (404); invalid arguments return 400 and a failed release write returns 5xx. The PR is excluded from the blocked metrics for the release TTL (GRAPE_SERIAL_PR_RELEASE_TTL_DAYS, default 30d), its firing serial-PR alert events are resolved immediately, and the release is audited (who/when/why). Returns the repository's blocked count before and after the release.",
+        "operationId": "obs_alert_serial_pr_release",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SerialPRReleaseBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/obs/logs": {
       "get": {
         "tags": [
           "observability"
         ],
         "summary": "Search observability logs",
-        "description": "Search WARNING/ERROR logs stored on the master (cross-machine). Results are restricted to repositories visible to the caller; rows without repository context (process/platform logs) are never returned here. Filters: level, source, repo, task_id, trace_id, keyword, time range; newest first.",
+        "description": "Search WARNING/ERROR logs stored on the master (cross-machine). Results are restricted to repositories visible to the caller; rows without repository context (process/platform logs) are never returned here. Filters: level, source, repo, task_id, runtime_id, trace_id, keyword, time range; newest first. Rows without a task/engine key carry task_id=null / runtime_id=null.",
         "operationId": "obs_logs",
         "parameters": [
           {
@@ -38551,6 +38649,16 @@
               "type": "string",
               "default": "",
               "title": "Task Id"
+            }
+          },
+          {
+            "name": "runtime_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Runtime Id"
             }
           },
           {
@@ -44640,7 +44748,8 @@
         "required": [
           "code"
         ],
-        "title": "ExchangeCodeBody"
+        "title": "ExchangeCodeBody",
+        "description": "P0-3: 一次性交换码换 JWT。"
       },
       "ExecBody": {
         "properties": {
@@ -46591,6 +46700,16 @@
             "type": "string",
             "title": "Message",
             "default": ""
+          },
+          "task_id": {
+            "type": "string",
+            "title": "Task Id",
+            "default": ""
+          },
+          "runtime_id": {
+            "type": "integer",
+            "title": "Runtime Id",
+            "default": 0
           }
         },
         "type": "object",
@@ -47108,7 +47227,8 @@
         "required": [
           "state"
         ],
-        "title": "OAuthAssociateBody"
+        "title": "OAuthAssociateBody",
+        "description": "OAuth 关联已有 Grape 账号。支持密码或邮箱验证码验证。"
       },
       "OAuthAssociateSendCodeBody": {
         "properties": {
@@ -47121,7 +47241,8 @@
         "required": [
           "email"
         ],
-        "title": "OAuthAssociateSendCodeBody"
+        "title": "OAuthAssociateSendCodeBody",
+        "description": "关联页发送邮箱验证码。"
       },
       "OAuthConfig": {
         "properties": {
@@ -47175,7 +47296,8 @@
           "state",
           "username"
         ],
-        "title": "OAuthRegisterBody"
+        "title": "OAuthRegisterBody",
+        "description": "OAuth 未绑定用户注册新 Grape 账号。"
       },
       "OrgDefault": {
         "properties": {
@@ -48312,6 +48434,11 @@
             "type": "string",
             "title": "Queue Wait",
             "default": ""
+          },
+          "session_conflict": {
+            "type": "boolean",
+            "title": "Session Conflict",
+            "default": false
           }
         },
         "type": "object",
@@ -49528,6 +49655,29 @@
         "type": "object",
         "title": "SceneWishRequest"
       },
+      "SerialPRReleaseBody": {
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repo"
+          },
+          "pr_number": {
+            "type": "integer",
+            "title": "Pr Number"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo",
+          "pr_number"
+        ],
+        "title": "SerialPRReleaseBody"
+      },
       "SetDefaultSceneBody": {
         "properties": {
           "scene_id": {
@@ -50181,7 +50331,8 @@
         "required": [
           "binding_ticket"
         ],
-        "title": "TransferBindBody"
+        "title": "TransferBindBody",
+        "description": "绑定转移确认请求体。\n\naccess_token/refresh_token 可选：票据按设计不携带平台令牌（凭据不出库），\n因此正常的\"确认转移\"请求里它们是空的——此时服务端把新绑定落成\nstatus=4（已绑定、待重新授权）并在响应里回 needs_reauth，前端据此直接把\n用户送去再授权一次；不再产出\"status=1 但没有 token\"的僵尸绑定。"
       },
       "TransferOwnerBody": {
         "properties": {
@@ -52051,6 +52202,8 @@
       "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis",
       "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition",
       "/api/issues/{owner}/{repo}/scene-options",
+      "/api/latency/report",
+      "/api/obs/alerts/serial-pr/release",
       "/api/obs/incident-issue",
       "/api/obs/lock-hold",
       "/api/obs/plugin-calls",
@@ -52342,6 +52495,7 @@
     "im",
     "issues",
     "knowledge",
+    "latency",
     "obs",
     "org",
     "orgs",
@@ -52369,6 +52523,6 @@
   ],
   "x-source-commit": "b6c4798a6f",
   "x-generated-at": "2026-12-26T04:13:49.541993+00:00",
-  "change_reason": "absorb dev round 6: merge origin/dev into feat/weekly-mys-1221d-to-dev",
+  "change_reason": "absorb dev round 11: merge origin/dev into feat/weekly-mys-1221d-to-dev",
   "updated_at": "2026-12-26T04:14:22.506905+00:00"
 }

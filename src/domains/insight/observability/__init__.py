@@ -98,6 +98,7 @@ from src.kernel.db_lock_metrics import install as _install_db_lock_metrics
 from src.kernel.obs_metrics import install as _install_obs_metrics
 from src.kernel.claim_metrics import install as _install_claim_metrics
 from src.kernel.chat_queue_metrics import install as _install_chat_queue_metrics
+from src.kernel.chat_conv_index_metrics import install as _install_chat_conv_index_metrics
 from src.kernel.beta_apply_metrics import install as _install_beta_apply_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
 from src.kernel.im_seen_metrics import install as _install_im_seen_metrics
@@ -127,6 +128,7 @@ _install_startup_metrics(registry)
 _install_comment_metrics(registry)
 _install_release_guard_metrics(registry)
 _install_task_conversation_metrics(registry)
+_install_chat_conv_index_metrics(registry)
 _install_cascade_converge_metrics(registry)
 _install_runtime_swallow_metrics(registry)
 _install_create_task_metrics(registry)
@@ -197,6 +199,13 @@ _install_process_memory(registry)
 from src.domains.insight.observability.obs_trace_metrics import install as _install_trace_metrics
 
 _install_trace_metrics(registry)
+
+from src.domains.insight.observability.engine_exit_metrics import (
+    install as _install_engine_exit_metrics,
+    record_engine_exit_metric,
+)
+
+_install_engine_exit_metrics(registry)
 
 from src.domains.insight.observability.tmp_usage import (
     install as _install_tmp_usage,
@@ -499,6 +508,12 @@ WEBHOOK_TOKEN_MISMATCH_TOTAL = Counter(
     "grape_webhook_token_mismatch_total",
     "Webhook requests rejected because the provided token did not match the managed repo secret.",
     ["repo"],
+    registry=registry,
+)
+
+API_LATENCY_INSERT_FAILED_TOTAL = Counter(
+    "grape_api_latency_insert_failed_total",
+    "Frontend API latency report entries dropped during insert.",
     registry=registry,
 )
 

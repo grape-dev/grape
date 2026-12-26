@@ -81,6 +81,7 @@ PORT_TARGETS: dict[str, tuple[str, ...]] = {
         "src.domains.mgmt.auth.grape_account_db",
         "src.domains.runtime.public",
         "src.domains.mgmt.public",
+        "src.domains.insight.public",
     ),
     "repos": (
         "src.domains.mgmt.user.repo_manager",

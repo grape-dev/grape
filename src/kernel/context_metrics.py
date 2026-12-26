@@ -29,7 +29,9 @@ PURGE_TOTAL = "grape_context_purge_total"
 
 PUBLISH_OUTCOMES = ("ok", "conflict", "invalid", "denied")
 SCAN_RESULTS = ("ok", "error")
-EVALUATE_OUTCOMES = ("ready", "skipped", "missing", "fetch_failed", "extract_failed", "failed")
+EVALUATE_OUTCOMES = (
+    "ready", "skipped", "missing", "fetch_failed", "extract_failed", "extract_unconfigured", "failed",
+)
 PURGE_RESULTS = ("ok", "failed")
 QUEUES = ("job", "delivery")
 

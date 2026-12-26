@@ -31,9 +31,11 @@ HANDOFF_MISSING_CODE = "HANDOFF_MISSING"
 HANDOFF_ALERTED_CODE = "HANDOFF_ALERTED"
 HANDOFF_RESUME_CODE = "HANDOFF_RESUME"
 HANDOFF_RESUME_SKIPPED_CODE = "HANDOFF_RESUME_SKIPPED"
+HANDOFF_RECOVERED_CODE = "HANDOFF_RECOVERED"
 HANDOFF_CARRY_CODES = frozenset({
     HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE,
     HANDOFF_RESUME_CODE, HANDOFF_RESUME_SKIPPED_CODE,
+    HANDOFF_RECOVERED_CODE,
 })
 ESCALATE_AT = 2
 
@@ -44,11 +46,6 @@ RESUME_SKIP_REASONS = (
     "status_not_active",
     "requeue_failed",
 )
-
-HANDOFF_CARRY_CODES = frozenset({
-    HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE,
-    HANDOFF_RESUME_CODE, HANDOFF_RESUME_SKIPPED_CODE,
-})
 
 
 def _rt():
@@ -147,6 +144,7 @@ def _handoff_event_exists(repo_key: str, ident: str, event_seq: int) -> bool:
 
 
 def _event_payload(repo_key: str, event_seq: int) -> dict:
+    """读取事件 payload（dict）；读取失败/无行返回空 dict。"""
     if event_seq <= 0:
         return {}
     try:
@@ -168,6 +166,7 @@ def _event_payload(repo_key: str, event_seq: int) -> dict:
 
 
 def _scene_recommend_event(repo_key: str, event_seq: int) -> bool:
+    """事件 payload 是否带 ``scene_recommend`` 标记（读路径复用 ``_event_payload``）。"""
     return bool(_event_payload(repo_key, event_seq).get("scene_recommend"))
 
 
@@ -219,6 +218,10 @@ def _handoff_event_since(repo_key: str, ident: str, since) -> bool:
 
 
 def _commands(repo_key: str, ident: str) -> list[str]:
+    """三条出口的可执行命令模板（环境变量为 agent 工位已注入的约定变量）。
+
+    下一棒由 agent 判断：a2a 目标只留占位符，平台不注入场景 `next` 节点名。
+    """
     try:
         from src.kernel.repo_key import from_repo_key
 
@@ -243,6 +246,7 @@ def _commands(repo_key: str, ident: str) -> list[str]:
 
 
 def _guidance(node_id: str) -> str:
+    """缺交接的续跑指引：下一棒交给谁由 agent 判断，出口之一是把决定权交给人。"""
     return (
         f"[交接校验] 本任务（节点 {node_id or '-'}）已经收尾，但没有检测到任何交接动作。"
         "下一棒不会自己启动，直接结束 = 这条链停在这里。\n"
@@ -373,7 +377,7 @@ def event_detail_url(task: dict) -> str:
 
         owner, repo = split_owner_repo(str((task or {}).get("repo_key") or ""))
     except Exception:
-        pass
+        log.debug("suppressed exception")
     if not owner or not repo:
         return ""
     from urllib.parse import quote
@@ -474,6 +478,57 @@ def mark_alerted(task: dict, attempt: int = 0) -> bool:
         return True
     except Exception as e:
         log.warning(f"[handoff-guard] mark alerted failed task={task_id}: {e}")
+        return False
+
+
+def mark_handoff_recovered(task: dict) -> bool:
+    """Issue #7026：曾缺交接的任务终态自愈标记（只在 complete_task 收口点调用）。
+
+    仅当 errors 已带 HANDOFF_MISSING/HANDOFF_ALERTED（先做零成本预过滤，正常任务
+    不进判定）且 ``check_task_handoff`` 返回 ok 时写入 HANDOFF_RECOVERED；原始
+    MISSING/ALERTED 条目保留不删。not_required（含 fail-open 的 reason=error 与
+    node_unresolved/issue_closed）不是交棒证据，一律不判自愈。写入时取代
+    HANDOFF_RESUME_SKIPPED（续跑被跳过的过程结论被终态事实取代），pinned 条目
+    不超 5 槽预算。标记失败只影响可见性，绝不阻断收尾。
+    """
+    task_id = str((task or {}).get("id") or "")
+    if not task_id:
+        return False
+    try:
+        from src.domains.runtime.engine.transient_retry import parse_task_errors
+
+        db, lock = _rt()
+        with lock:
+            row = db.cursor().execute(
+                "SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        entries = [e for e in parse_task_errors(row[0] if row else None)
+                   if isinstance(e, dict)]
+        codes = {e.get("error_code") for e in entries}
+        if HANDOFF_RECOVERED_CODE in codes:
+            return True
+        if not ({HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE} & codes):
+            return False
+        report = check_task_handoff(task)
+        if report.get("status") != STATUS_OK:
+            return False
+        last_attempt = 0
+        for e in entries:
+            if e.get("error_code") == HANDOFF_MISSING_CODE:
+                try:
+                    last_attempt = max(last_attempt, int(e.get("attempt") or 0))
+                except (TypeError, ValueError):
+                    log.debug("suppressed exception")
+        _store_resume_entry(task_id, {
+            "error_code": HANDOFF_RECOVERED_CODE,
+            "from": report.get("reason") or "",
+            "attempt": last_attempt,
+            "at": _now_iso(),
+        }, drop_codes=frozenset({HANDOFF_RESUME_SKIPPED_CODE}))
+        log.info(f"[handoff-guard] handoff recovered task={task_id} "
+                 f"from={report.get('reason')} attempt={last_attempt}")
+        return True
+    except Exception as e:
+        log.warning(f"[handoff-guard] mark recovered failed task={task_id}: {e}")
         return False
 
 
@@ -667,7 +722,7 @@ def resume_missing_handoff(task: dict, report: dict, *, source: str = "complete"
         return {"started": False, "reason": "requeue_failed"}
 
 
-def _store_resume_entry(task_id: str, entry: dict):
+def _store_resume_entry(task_id: str, entry: dict, drop_codes=frozenset()):
     code = (entry or {}).get("error_code") or ""
     if not task_id or not code:
         return
@@ -680,9 +735,11 @@ def _store_resume_entry(task_id: str, entry: dict):
         row = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
         entries = [e for e in parse_task_errors(row[0] if row else None)
                    if isinstance(e, dict)]
-        entries = [e for e in entries if e.get("error_code") != code]
+        entries = [e for e in entries
+                   if e.get("error_code") != code
+                   and e.get("error_code") not in drop_codes]
         entries.append(entry)
-        keep_codes = {HANDOFF_MISSING_CODE, HANDOFF_ALERTED_CODE}
+        keep_codes = HANDOFF_CARRY_CODES
         pinned = [e for e in entries if e.get("error_code") in keep_codes]
         rest = [e for e in entries if e.get("error_code") not in keep_codes]
         budget = max(0, TASK_ERROR_SLOTS - len(pinned))

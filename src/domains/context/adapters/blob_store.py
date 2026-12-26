@@ -41,6 +41,14 @@ class StorageBlobAdapter:
                 f"context blob read failed hash={str(content_hash or '')[:12]}: {exc}")
             return None
 
+    def delete_contents(self, hashes: list[str]) -> None:
+        for hash_value in hashes:
+            try:
+                self.backend.delete_object(_blob_key(hash_value))
+            except Exception as exc:
+                _log.warning(
+                    f"context blob delete failed hash={str(hash_value or '')[:12]}: {exc}")
+
 
 class StoreBlobAdapter:
     def __init__(self, store: ContextStore) -> None:
@@ -51,6 +59,9 @@ class StoreBlobAdapter:
 
     def get(self, content_hash: str) -> Optional[bytes]:
         return self.store.content(content_hash)
+
+    def delete_contents(self, hashes: list[str]) -> None:
+        return None
 
 
 def build_blob_store(store: ContextStore) -> BlobStore:

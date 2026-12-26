@@ -11,7 +11,6 @@
 # docs/deployment/windows-worker-autostart.md。
 #
 # 流程：
-#   1. 从主控公开端点下载运行包 grape-worker.tar.gz（无需鉴权，包内无敏感信息）
 #   2. 解压到用户目录（默认 $HOME\grape，-Dir 可改）
 #   3. 建 venv + 安装最小依赖
 #   4. 写入接入配置（凭据 token + 主系统地址）
@@ -404,7 +403,7 @@ if (-not $Py) {
 }
 
 # ===== 2. 下载运行包（公开端点，无需鉴权）=====
-$PkgUrl = "$Server/api/runtime/grape-worker.tar.gz"
+$PkgUrl = "$Server/api/runtime/grape-worker.tar.gz?os=windows"
 $TmpPkg = Join-Path $env:TEMP "grape-worker-$(Get-Random).tar.gz"
 Log "Downloading package: $PkgUrl"
 try {
@@ -749,7 +748,7 @@ if (-not (Test-Path $VenvPip) -or -not (_VenvPipOk)) {
 # Issue #2092: add pymysql — src/kernel/mysql_compat.py imports it at module level and
 # ships in the worker package; the task path also reaches the mgmt public face
 # (controller domain DB) so a missing pymysql fails the task stream on packed workers.
-$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "requests", "cryptography", "fastapi", "pyyaml", "pymysql", "dbutils", "ruff")
+$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "devbox-sdk", "requests", "cryptography", "fastapi", "pyyaml", "pymysql", "dbutils", "ruff", "pytest", "pytest-asyncio", "pytest-timeout", "sqlalchemy")
 $pyprojectFile = Join-Path $Dir "pyproject.toml"
 if (Test-Path $pyprojectFile) {
     $pipIndex = $env:PIP_INDEX_URL
@@ -825,11 +824,67 @@ if (Test-Path $EnvFile) {
     }
 }
 
+$LegacyMaxConcurrentDefault = 20
+$MaxConcurrentCap = 20
+function Resolve-WorkerMaxConcurrent {
+    param(
+        [string]$EnvValue = $null,
+        [string]$OldValue = $null,
+        [string]$OldSource = $null,
+        [long]$TotalMemoryBytes = 0
+    )
+    $max = $null
+    $envNum = 0L
+    if ($EnvValue -and [long]::TryParse("$EnvValue".Trim(), [ref]$envNum) -and $envNum -ge 1) {
+        $max = $envNum
+    } else {
+        $oldNum = 0L
+        if ($OldValue -and [long]::TryParse("$OldValue".Trim(), [ref]$oldNum) -and $oldNum -ge 1 `
+                -and ($OldSource -eq 'explicit' -or ((-not $OldSource) -and $oldNum -ne $LegacyMaxConcurrentDefault))) {
+            $max = $oldNum
+        }
+    }
+    if ($null -ne $max) {
+        return [pscustomobject]@{ Value = $max; Source = 'explicit' }
+    }
+    if ($TotalMemoryBytes -gt 0) {
+        $max = [long][math]::Floor($TotalMemoryBytes / 1.5GB)
+        if ($max -lt 1) { $max = 1 }
+        if ($max -gt $MaxConcurrentCap) { $max = $MaxConcurrentCap }
+    } else {
+        $max = $MaxConcurrentCap
+    }
+    return [pscustomobject]@{ Value = $max; Source = 'derived' }
+}
+
+$OldMaxValue = $null
+$OldMaxSource = $null
+if (Test-Path $EnvFile) {
+    foreach ($line in (Get-Content $EnvFile -ErrorAction SilentlyContinue)) {
+        if (-not $OldMaxValue -and $line -match '^RUNTIME_MAX_CONCURRENT_TASKS=(\d+)\s*$') { $OldMaxValue = $Matches[1] }
+        if (-not $OldMaxSource -and $line -match '^RUNTIME_MAX_CONCURRENT_SOURCE=(\w+)\s*$') { $OldMaxSource = $Matches[1] }
+    }
+}
+$TotalMemoryBytes = 0
+try {
+    $TotalMemoryBytes = [long](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+} catch {
+    $TotalMemoryBytes = 0
+}
+$mc = Resolve-WorkerMaxConcurrent -EnvValue $env:RUNTIME_MAX_CONCURRENT_TASKS -OldValue $OldMaxValue `
+    -OldSource $OldMaxSource -TotalMemoryBytes $TotalMemoryBytes
+$MaxConcurrent = $mc.Value
+$MaxConcurrentSource = $mc.Source
+if ($MaxConcurrentSource -eq 'derived' -and $OldMaxValue -and $OldMaxValue -ne "$MaxConcurrent") {
+    Log "Issue #4515: runtime.env max concurrent $OldMaxValue -> $MaxConcurrent (derived from host memory; set RUNTIME_MAX_CONCURRENT_TASKS before install to pin a value)"
+}
+
 $envContent = @"
 RUNTIME_TOKEN=$Token
 RUNTIME_SERVER_URL=$Server
 RUNTIME_DEVICE_NAME=$Device
-RUNTIME_MAX_CONCURRENT_TASKS=20
+RUNTIME_MAX_CONCURRENT_TASKS=$MaxConcurrent
+RUNTIME_MAX_CONCURRENT_SOURCE=$MaxConcurrentSource
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
 # Custom -Dir installs only (default dir keeps the shared path, no key in env file).

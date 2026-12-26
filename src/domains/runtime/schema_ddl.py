@@ -51,6 +51,17 @@ CREATE TABLE IF NOT EXISTS event_skipped (
 )
 """
 
+_SERIAL_PR_RELEASES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_serial_pr_releases (
+    id          VARCHAR(32) NOT NULL PRIMARY KEY,
+    repo_key    TEXT NOT NULL DEFAULT '',
+    pr_number   INTEGER NOT NULL DEFAULT 0,
+    released_by TEXT NOT NULL DEFAULT '',
+    reason      TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT ''
+)
+"""
+
 _AGENT_SESSIONS_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS devops_agent_session (
     id TEXT PRIMARY KEY,
@@ -370,6 +381,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     engine_priorities  TEXT DEFAULT '',           -- Issue #3564：实例绑定优先级映射（JSON {"<engine_id>":1..9}，1 最高；空=未配置=旧行为）
     status            TEXT DEFAULT 'queued', -- queued/dispatched/running/pending_self_report/completed/failed/timeout_failed/cancelled（Issue #537 新增 pending_self_report 中间态 + timeout_failed 终态）
     session_retry_count INTEGER DEFAULT 0,   -- Issue #4346：session/new 超时「换引擎重试」专用计数（与 #403 瞬时重试共用的 attempts 解耦，历史 attempts 不再吞掉重试）
+    session_conflict_retry_count INTEGER DEFAULT 0,
     exit_code         INTEGER DEFAULT NULL,
     result_text       MEDIUMTEXT DEFAULT '',
     errors            MEDIUMTEXT DEFAULT '',
@@ -441,6 +453,8 @@ CREATE TABLE IF NOT EXISTS runtime_credentials (
     -- running/dispatched 合计达到本值即拒绝新认领（worker_saturated）。0=不限额，
     -- 存量未配置行为不变。老库由迁移 202612240011 补列，新库建表即带。
     max_concurrent INTEGER DEFAULT 0,
+    device_state VARCHAR(24) DEFAULT 'active',
+    device_state_at VARCHAR(64) DEFAULT '',
     status       TEXT DEFAULT 'active',     -- active / revoked
     last_seen_at TEXT DEFAULT NULL,
     last_ip      TEXT DEFAULT '',           -- 最近注册/心跳来源 IP(展示用,不入唯一键)

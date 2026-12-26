@@ -92,6 +92,7 @@ jobs:
           node tests/js/test_beta_apply_inline_handlers.js
           # Issue #5415：事件页阶段徽标/迷你进度条 + 流水线阶段入口
           node tests/js/test_issue_5415_event_stage_badge.js
+          node tests/js/test_issue_8094_role_chain.js
           # Issue #6693：事件返回需求详情——PR/#0 不得解析为 Issue 号，回列表前给提示
           node tests/js/test_issue_6693_event_back_issue_detail.js
           # System trace events (runtime_retry/stalled/blocked) are not execution
@@ -213,6 +214,12 @@ jobs:
         # 大小写分叉、探针名精确匹配漏落库都会静默回归。
         run: |
           python -m pytest -q tests/runtime/test_issue_7041_runtime_name_canonical.py
+      - name: "Issue #7638 skill materialization lifecycle and recovery guidance (pytest)"
+        # 守卫不变式：活跃任务仍引用工位时不得清理 .skills 等物化目录；探测失败
+        # fail-closed；降级指引与 skills detail 实际出参对齐（content / files /
+        # --skill_id 名称解析 / zip_url 整包恢复且保留 Unix 权限位）。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7638_skill_lifecycle.py
       - name: "Issue #654 scope engine stability + engine_uid dead-query guard (pytest)"
         # 守卫不变式：注册链路不得再执行结果被覆盖的 engine_uid 查询；scope 往返后引擎行
         # id/capabilities/tags_user_set 保持；引擎行合并后被替换行的引用（场景节点、
@@ -1784,6 +1791,9 @@ jobs:
                             tests/kernel/test_mysql_compat.py \
                             tests/kernel/test_db_registry_compat_cursor.py \
                             tests/api/test_issue_3794_event_seq_status_index.py
+      - name: "event_skipped lookup index migration regression"
+        run: |
+          python -m pytest -q tests/runtime/test_event_skipped_lookup_indexes.py
       - name: "Plugin regression guards from PR #3129 (A1 manifest / credentials repo context / dangling identifiers)"
         # CS8-04（PR #3129 双轨 Required）：三组防回归守护此前只在本地跑（make test-js /
         # check-all 的 glob），CI lint 只跑 AST 门禁不跑用例——合入后守卫回潮只能靠人工

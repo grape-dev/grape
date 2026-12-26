@@ -102,7 +102,9 @@ def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
                        reviewed_head_sha=head,
                        covered_by_seq=int(evt.get("seq") or 0))
             return out
-        if repo_dir and _ancestor_relation(_anchor, head, repo_dir) is True:
+        if repo_dir and _ancestor_relation(
+                _anchor, head, repo_dir, repo_key=repo_key,
+                target=f"refs/pull/{_pr}/head") is True:
             out.update(fold=True, reason=REASON_DEDUP_BY_REVIEWED_HEAD,
                        reviewed_head_sha=head,
                        covered_by_seq=int(evt.get("seq") or 0))
@@ -126,7 +128,9 @@ def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
         if _pa and _pa.get("reviewed_head_sha"):
             _pa_head = str(_pa.get("reviewed_head_sha") or "").strip().lower()
             if _sha_aligned(_anchor, _pa_head) or (
-                    repo_dir and _ancestor_relation(_anchor, _pa_head, repo_dir) is True):
+                    repo_dir and _ancestor_relation(
+                        _anchor, _pa_head, repo_dir, repo_key=repo_key,
+                        target=f"refs/pull/{_pr}/head") is True):
                 out.update(fold=True, reason=REASON_DEDUP_BY_REVIEWED_HEAD,
                            reviewed_head_sha=_pa_head, covered_by_seq=0,
                            anchor_source=str(

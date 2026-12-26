@@ -63,6 +63,7 @@ DEVICE=""
 INSTALL_DIR=""
 ROOT_MODE=0
 SERVICE_NAME_ARG="${SERVICE_NAME:-}"
+WITH_ANDROID_TOOLCHAIN="${GRAPE_INSTALL_ANDROID_TOOLCHAIN:-0}"
 _DIR_ARG_EXPLICIT=0
 
 while [ $# -gt 0 ]; do
@@ -72,6 +73,7 @@ while [ $# -gt 0 ]; do
     --device)  DEVICE="$2"; shift 2 ;;
     --dir)     INSTALL_DIR="$2"; _DIR_ARG_EXPLICIT=1; shift 2 ;;
     --service-name) SERVICE_NAME_ARG="$2"; shift 2 ;;
+    --with-android-toolchain) WITH_ANDROID_TOOLCHAIN=1; shift ;;
     --root)    ROOT_MODE=1; shift ;;
     # [spec §4.2] --type/--platform 已删除（whoami 派生）——显式报错引导而非
     # 静默忽略，防旧文档命令装错形态。--dir 保留（原有参数，2026-11-12 裁定）。
@@ -512,23 +514,21 @@ esac
 
 log "Install dir: $INSTALL_DIR | Device: $DEVICE | Controller: $SERVER | Arch: $TARGET_ARCH | Mode: $([ "$ROOT_MODE" = 1 ] && echo root/systemd || echo user/nohup)"
 
-# ===== 1. 准备 Python >= 3.10 =====
 # 优先级（bundled-first-2026-11-20）：包内自带解释器（python-<arch>/ 分目录，standalone
-# 免编译）→ 系统 python3.12/3.11/3.10/python3 兜底。
 # 理由：包内 wheels 是按捆绑解释器版本打的（当前 cp312），优先用系统 Python 时
 # ABI 对不上（3.11 装 cp312 轮子、3.14 装 cp312 轮子都失败），离线安装必回退在线。
 # 包内解释器要等第 3 步解压后才可用，故此处只做系统探测留作兜底。
 pick_python() {
   # Issue #7595：发现链 python3.x → python3 → python → Windows/MSYS py -3。
-  for py in python3.12 python3.11 python3.10 python3 python; do
-    if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+  for py in python3.13 python3.12 python3 python; do
+    if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' 2>/dev/null; then
       echo "$py"; return 0
     fi
   done
   if command -v py >/dev/null 2>&1; then
     _py_exe="$(py -3 -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
     _py_exe="${_py_exe%$'\r'}"
-    if [ -n "$_py_exe" ] && "$_py_exe" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+    if [ -n "$_py_exe" ] && "$_py_exe" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' 2>/dev/null; then
       echo "$_py_exe"; return 0
     fi
   fi
@@ -537,7 +537,7 @@ pick_python() {
 PY=""   # 留空：第 3.5 步先试包内捆绑解释器，失败才回落到系统 Python
 _PY_SYSTEM="$(pick_python || true)"
 if [ -z "$_PY_SYSTEM" ]; then
-  log "No system Python>=3.10 found; bundled interpreter will be used (auto-detected after extraction)"
+  log "No system Python>=3.12 found; bundled interpreter will be used (auto-detected after extraction)"
 fi
 
 # ===== 2. 下载运行包（公开端点，无需鉴权）=====
@@ -721,7 +721,7 @@ PY
 # 失败则拒绝升级，旧进程仍在跑，零中断。
 _start_check() {
   [ -x "$VENV/bin/python" ] || return 0   # venv 未建（首次安装）：由第 6 步启动验证兜底
-  ( cd "$INSTALL_DIR" && "$VENV/bin/python" -m src.domains.runtime.engine.agent --self-check >/tmp/.grape-self-check.$$ 2>&1 )
+  ( cd "$INSTALL_DIR" && { if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; "$VENV/bin/python" -m src.domains.runtime.engine.agent --self-check; } >/tmp/.grape-self-check.$$ 2>&1 )
   _sc_rc=$?
   if [ "$_sc_rc" -eq 0 ]; then
     log "New code startup self-check passed: $(tail -1 /tmp/.grape-self-check.$$ 2>/dev/null)"
@@ -734,6 +734,35 @@ _start_check() {
   return 1
 }
 _start_check || fail "New worker code cannot start (startup self-check failed); upgrade aborted, old code untouched"
+
+_schema_flag_truthy() {
+  case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_db_schema_check() {
+  [ -x "$VENV/bin/python" ] || return 0
+  _db_skip="${GRAPE_SKIP_DB_INIT:-}"
+  if [ -f "$ENV_FILE" ]; then
+    _env_skip="$(sed -n -e "s/^[[:space:]]*export[[:space:]]*GRAPE_SKIP_DB_INIT=//p" -e "s/^[[:space:]]*GRAPE_SKIP_DB_INIT=//p" "$ENV_FILE" 2>/dev/null | tail -1 | sed 's/#.*$//' | tr -d "\"' \t\r" || true)"
+    [ -n "$_env_skip" ] && _db_skip="$_env_skip"
+  fi
+  if _schema_flag_truthy "$_db_skip"; then
+    log "Database schema self-check skipped: GRAPE_SKIP_DB_INIT is set (no DDL executed)"
+    return 0
+  fi
+  _db_rc=0
+  _db_out="$( ( if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; cd "$INSTALL_DIR" || exit 1; "$VENV/bin/python" -m src.domains.runtime.distributed_locks_schema --ensure ) 2>&1 )" || _db_rc=$?
+  if [ "$_db_rc" -eq 0 ]; then
+    log "Database schema self-check passed: $_db_out"
+    return 0
+  fi
+  log "!!! Database schema self-check failed (exit $_db_rc): $_db_out"
+  log "!!! Missing or drifted runtime tables distributed_locks / branch_guard_state; fix: reinstall/upgrade the worker package, or run: cd $INSTALL_DIR && $VENV/bin/python -m src.domains.runtime.distributed_locks_schema --ensure"
+  return 1
+}
 
 # restore_upgrade_backup <起服务方式>：恢复备份的旧代码并按传入方式重启 agent。
 # systemd: restore_upgrade_backup systemd；nohup: restore_upgrade_backup nohup
@@ -939,7 +968,6 @@ mkdir -p "$INSTALL_DIR/data"
 # ===== 3.5 包内解释器补探测（解压后）+ 架构校验（Issue #515）=====
 # 双保险：① 按 TARGET_ARCH 选 python-<arch>/ 目录（与包内捆绑目录对应）；
 #         ② 试运行 --version 确认可执行（免解析 ELF，交叉架构/损坏包提前暴露）。
-# 不匹配 → 跳过包内解释器并引导安装系统 Python>=3.10，确保在线安装兜底路径可达
 # （旧实现：x86_64 机选中 aarch64 解释器 → venv 创建时 Exec format error 直接退出）。
 # 注：python/ 单目录为老主控旧包格式兜底（同样过 --version 校验，防交叉架构误选）。
 _pick_bundled_python() {
@@ -958,7 +986,7 @@ if [ -z "$PY" ]; then
     log "Using bundled Python (standalone, arch=$TARGET_ARCH, no system install needed)"
   else
     log "Warning: bundled Python for arch '$TARGET_ARCH' is missing or cannot run on this machine (arch mismatch or corrupted package)"
-    log "Hint: install a system Python>=3.10 first (apt/yum install python3.12 python3.12-venv), then retry"
+    log "Hint: install a system Python>=3.12 first (apt/yum install python3.12 python3.12-venv), then retry"
   fi
 fi
 if [ -z "$PY" ] && [ -n "$_PY_SYSTEM" ]; then
@@ -967,7 +995,7 @@ if [ -z "$PY" ] && [ -n "$_PY_SYSTEM" ]; then
       "Offline wheels are built for the bundled interpreter version -- if dependency install fails, retry online or use a package matching this Python version"
 fi
 if [ -z "$PY" ]; then
-  fail "Python>=3.10 not found; install a system Python>=3.10 first (apt/yum install python3.12 python3.12-venv) and retry, or re-download the install package from an upgraded controller (should contain python-$TARGET_ARCH/)"
+  fail "Python>=3.12 not found; install a system Python>=3.12 first (apt/yum install python3.12 python3.12-venv) and retry, or re-download the install package from an upgraded controller (should contain python-$TARGET_ARCH/)"
 fi
 log "Using Python: $PY ($("$PY" --version 2>&1 | awk '{print $2}'))"
 
@@ -976,7 +1004,7 @@ log "Using Python: $PY ($("$PY" --version 2>&1 | awk '{print $2}'))"
 #   Level 1: ensurepip --upgrade
 #   Level 2: get-pip.py（curl 下载执行）
 #   Level 3: 删除 .venv 重建（site-packages 损坏，pip+aiohttp 都丢）
-_venv_python_ok() { "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; }
+_venv_python_ok() { "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' 2>/dev/null; }
 _venv_pip_ok() { "$VENV/bin/python" -m pip --version >/dev/null 2>&1; }
 
 if [ ! -x "$VENV/bin/python" ] || ! _venv_python_ok; then
@@ -1041,7 +1069,7 @@ fi
 # 缺 SDK 时模板扫描静默跳过（"platform 'devbox' SDK not installed"）→ 引擎
 # 永远注册不上（离线包装了 wheel 但这份 bash 清单漏了它，实测 venv 仍缺——
 # 两份清单须同步改）。wheel 已在离线包 wheels/（py3-none-any 全平台通用）。
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff"
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff pytest pytest-asyncio pytest-timeout sqlalchemy"
 if [ -f "$INSTALL_DIR/pyproject.toml" ]; then
   # pip 镜像：默认清华（国内网络 pypi.org 直连常超时），可用 PIP_INDEX_URL 或 --pip-index 覆盖
   PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
@@ -1085,10 +1113,55 @@ _install_grape_online() {
     && log "grape CLI installed (online): $VENV/bin/grape" \
     || log "Warning: grape-cli online install failed, no `grape` inside agent yet; worker runs fine without it"; return 0
 }
-# grape-cli-offline-fix-2026-11-20: 轮子名是 grape_cli-*.whl（下划线），发行名是 grape_cli；
-# 原写法 glob `grape-*.whl` + `pip install grape` 都匹配不上，离线分支形同虚设，永远走在线。
-if ls "$INSTALL_DIR/wheels"/grape*.whl >/dev/null 2>&1; then
-  if "$PIP_CMD" install -q --no-index --find-links "$INSTALL_DIR/wheels" grape_cli 2>/dev/null; then
+GRAPE_CLI_MIN_VERSION="0.3.4"
+_grape_wheel_pick() {
+  "$VENV/bin/python" - "$GRAPE_CLI_MIN_VERSION" "$@" <<'PY'
+import re, sys
+
+floor = tuple(int(p) for p in sys.argv[1].split("."))
+
+
+def key(ver, width):
+    return ver + (0,) * (width - len(ver))
+
+
+best = None
+best_key = ()
+for path in sys.argv[2:]:
+    name = path.rsplit("/", 1)[-1]
+    m = re.match(r"^(?:grape|grape_cli)-(\d+(?:\.\d+)*)-", name, re.I)
+    if not m:
+        print("UNPARSED\t" + name)
+        continue
+    ver = tuple(int(p) for p in m.group(1).split("."))
+    width = max(len(ver), len(floor), len(best_key))
+    if key(ver, width) < key(floor, width):
+        print("BELOW\t" + name)
+        continue
+    if best is None or key(ver, width) > key(best_key, width):
+        best, best_key = path, ver
+if best:
+    print("PICK\t" + best)
+PY
+}
+_GRAPE_WHEEL=""
+_grape_wheels=()
+for _w in "$INSTALL_DIR"/wheels/grape*.whl; do
+  [ -f "$_w" ] || continue
+  _grape_wheels+=("$_w")
+done
+if [ ${#_grape_wheels[@]} -gt 0 ]; then
+  while IFS=$'\t' read -r _kind _wpath; do
+    [ -n "$_kind" ] || continue
+    case "$_kind" in
+      PICK)  _GRAPE_WHEEL="$_wpath" ;;
+      BELOW) log "WARN toolchain: bundled grape wheel $_wpath 低于 $GRAPE_CLI_MIN_VERSION，拒绝离线装入" ;;
+      *)     log "WARN toolchain: bundled wheel $_wpath 版本不可解析，跳过离线装入" ;;
+    esac
+  done <<< "$(_grape_wheel_pick "${_grape_wheels[@]}" 2>/dev/null)"
+fi
+if [ -n "$_GRAPE_WHEEL" ]; then
+  if "$PIP_CMD" install -q --no-index --find-links "$INSTALL_DIR/wheels" "$_GRAPE_WHEEL" 2>/dev/null; then
     chmod +x "$VENV/bin/grape" 2>/dev/null || true
     log "grape CLI installed (offline wheel, bundled): $VENV/bin/grape"
   else
@@ -1196,6 +1269,52 @@ else
 fi
 
 # ===== 5. 写入接入配置（凭据 + 主系统地址，权限 600）=====
+_MC_LEGACY_DEFAULT=20
+_MC_BYTES_PER_SLOT_KB=1572864
+_MC_MEMINFO="${_MC_MEMINFO:-/proc/meminfo}"
+_MC_SOURCE_KEY=RUNTIME_MAX_CONCURRENT_SOURCE
+_OLD_MAX_CONCURRENT=""
+_OLD_MC_SOURCE=""
+if [ -f "${ENV_FILE:-/nonexistent}" ]; then
+  _OLD_MAX_CONCURRENT="$(grep -m1 '^RUNTIME_MAX_CONCURRENT_TASKS=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+  _OLD_MC_SOURCE="$(grep -m1 "^${_MC_SOURCE_KEY}=" "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+fi
+_derive_max_concurrent() {
+  _mc_env="$(printf '%s' "${RUNTIME_MAX_CONCURRENT_TASKS:-}" | tr -d '[:space:]')"
+  _mc_old="$(printf '%s' "${_OLD_MAX_CONCURRENT:-}" | tr -d '[:space:]')"
+  _mc_old_src="$(printf '%s' "${_OLD_MC_SOURCE:-}" | tr -d '[:space:]')"
+  case "$_mc_env" in
+    ''|*[!0-9]*) ;;
+    *) if [ "$_mc_env" -ge 1 ] 2>/dev/null; then printf '%s explicit' "$_mc_env"; return 0; fi ;;
+  esac
+  case "$_mc_old" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$_mc_old_src" = 'explicit' ] \
+         || { [ -z "$_mc_old_src" ] && [ "$_mc_old" -ne "$_MC_LEGACY_DEFAULT" ]; }; then
+        if [ "$_mc_old" -ge 1 ] 2>/dev/null; then printf '%s explicit' "$_mc_old"; return 0; fi
+      fi
+      ;;
+  esac
+  _mc_kb=""
+  if [ -r "$_MC_MEMINFO" ]; then
+    _mc_kb="$(awk '/^MemTotal:/ {print $2; exit}' "$_MC_MEMINFO" 2>/dev/null || true)"
+  fi
+  case "$_mc_kb" in
+    ''|*[!0-9]*) printf '%s derived' "$_MC_LEGACY_DEFAULT"; return 0 ;;
+  esac
+  _mc=$(( _mc_kb / _MC_BYTES_PER_SLOT_KB ))
+  [ "$_mc" -lt 1 ] && _mc=1
+  [ "$_mc" -gt "$_MC_LEGACY_DEFAULT" ] && _mc="$_MC_LEGACY_DEFAULT"
+  printf '%s derived' "$_mc"
+}
+_MC_RESOLVED="$(_derive_max_concurrent)"
+MAX_CONCURRENT_TASKS="${_MC_RESOLVED%% *}"
+MAX_CONCURRENT_SOURCE="${_MC_RESOLVED#* }"
+if [ "$MAX_CONCURRENT_SOURCE" = 'derived' ] && [ -n "$_OLD_MAX_CONCURRENT" ] \
+   && [ "$_OLD_MAX_CONCURRENT" != "$MAX_CONCURRENT_TASKS" ]; then
+  log "Issue #4515: runtime.env max concurrent $_OLD_MAX_CONCURRENT -> $MAX_CONCURRENT_TASKS (derived from host MemTotal; export RUNTIME_MAX_CONCURRENT_TASKS before install to pin a value)"
+fi
 # 保留旧文件中「非本脚本管理」的所有行（重装/自动升级不应覆盖本地配置）：
 # ① 读出旧文件中除 6 个 RUNTIME_* 受管键之外的键值行 ② cat 覆盖受管键 ③ 追加回保留行
 # 事故（2026-11-10）：旧逻辑只保留 ^HERMES_CUSTOM，worker 自动升级后
@@ -1204,7 +1323,7 @@ fi
 umask 077
 _PRESERVED_KEYS=""
 # 受管键清单（受管块整段重写；未带入键告警用全表）。
-_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR|GRAPE_WORKER_SERVICE_UNIT_NAME|PUPPETEER_CACHE_DIR|PLAYWRIGHT_BROWSERS_PATH)='
+_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_MAX_CONCURRENT_SOURCE|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR|GRAPE_WORKER_SERVICE_UNIT_NAME|PUPPETEER_CACHE_DIR|PLAYWRIGHT_BROWSERS_PATH)='
 # [配置目录实例化 · 用户裁定 2026-12-10] 不做共享→实例的迁移（错误配置也会被
 # 带过来）；保证的是「重写不丢键」：非受管键由下方 _PRESERVED_KEYS 从实例
 # ENV_FILE 保留（实例文件在=升级/重装场景，键在文件里），全新首装（实例文件
@@ -1270,7 +1389,8 @@ else
 RUNTIME_TOKEN=$TOKEN
 RUNTIME_SERVER_URL=$SERVER
 RUNTIME_DEVICE_NAME=$DEVICE
-RUNTIME_MAX_CONCURRENT_TASKS=20
+RUNTIME_MAX_CONCURRENT_TASKS=$MAX_CONCURRENT_TASKS
+RUNTIME_MAX_CONCURRENT_SOURCE=$MAX_CONCURRENT_SOURCE
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
 # Issue #7358：浏览器缓存根按目标机架构分目录，异架构缓存（镜像/旧任务留下的
@@ -1721,6 +1841,31 @@ else
   log "Warning: codegraph check FAILED ('codegraph --version' not available); worker runs fine, knowledge baseline will be degraded"
 fi
 
+install_android_toolchain() {
+  if [ "$WITH_ANDROID_TOOLCHAIN" != "1" ]; then
+    log "Android/Gradle toolchain not requested (pass --with-android-toolchain to preinstall)"
+    return 0
+  fi
+  if [ ! -f "$INSTALL_DIR/scripts/install-android-toolchain.sh" ]; then
+    log "Warning: scripts/install-android-toolchain.sh missing from package (skip optional Android toolchain install)"
+    return 0
+  fi
+  log "Installing Android/Gradle toolchain (Gradle ${GRADLE_VERSION:-8.13}, Android SDK ${ANDROID_COMPILE_SDK:-35})..."
+  if bash "$INSTALL_DIR/scripts/install-android-toolchain.sh" --prefix "${ANDROID_TOOLCHAIN_PREFIX:-/opt}"; then
+    log "Android/Gradle toolchain installed"
+    if ! grep -q '^ANDROID_HOME=' "$ENV_FILE" 2>/dev/null; then
+      printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nGRADLE_USER_HOME=%s\n' \
+        "${ANDROID_HOME:-${ANDROID_TOOLCHAIN_PREFIX:-/opt}/android-sdk}" \
+        "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-${ANDROID_TOOLCHAIN_PREFIX:-/opt}/android-sdk}}" \
+        "${GRADLE_USER_HOME:-${ANDROID_TOOLCHAIN_PREFIX:-/opt}/gradle-user-home}" >> "$ENV_FILE"
+    fi
+  else
+    log "Warning: Android/Gradle toolchain install failed; run scripts/install-android-toolchain.sh manually, preflight will report env_missing until then"
+  fi
+  return 0
+}
+install_android_toolchain
+
 
 # ===== 后台启动：真脱离父会话（容器 `curl | bash` 场景必修，2026-11-20）=====
 # 容器/无 systemd 时旧实现 `setsid nohup "$START_SCRIPT" ... &`(a) 依赖脚本可执行位与 shebang，
@@ -1872,6 +2017,8 @@ if [ -z "${GRAPE_MODEL_CHECK_DISABLED:-}" ] && [ -f "$ENV_FILE" ]; then
 fi
 hermes_model_gate || log "Warning: model gate internal error (ignored, install continues; see Issue #4526)"
 
+_db_schema_check || fail "Worker runtime database schema self-check failed (missing or drifted distributed_locks / branch_guard_state); install/upgrade aborted before stopping the old worker, see the recovery fix above"
+
 # ===== 6. 生成启动脚本并启动（Issue #3418：只作用于本实例）=====
 # _has_systemd 已在第 0 节定义（容器环境 PID 1 非 systemd → root 也回退 nohup）。
 # 跨实例互斥：同机其他安装目录已登记同一 unit → fail-fast，不动它的进程/unit。
@@ -1953,11 +2100,15 @@ Restart=$_RESTART_POLICY
 RestartSec=5
 LimitNOFILE=524288
 Environment=PYTHONUNBUFFERED=1
-Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStartPre=-/bin/sh -c '"$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" --dir "\$\${DEVOPS_WORKSPACE_DIR:-\$HOME/grape-workspaces}" 2>&1 | sed "s/^/[go-probe] /"'
 # Issue #4479：systemd 会继承管理器/EnvironmentFile 里的 PYTHONHOME/PYTHONPATH，
 # 异版本 PYTHONHOME 让 worker 与 agent 里的 grape 启动即 SRE module mismatch。
 # UnsetEnvironment 在 fork 出的进程里移除这两个变量（systemd >= 235）。
 UnsetEnvironment=PYTHONHOME PYTHONPATH
+MemoryAccounting=yes
+MemoryHigh=70%
+MemoryMax=75%
 EnvironmentFile=$ENV_FILE
 ${_UNIT_FACT_ENV}
 
@@ -2160,7 +2311,7 @@ cd "$INSTALL_DIR"
 unset PYTHONPATH
 # Issue #4479：异版本 PYTHONHOME 会让 venv 解释器加载错标准库（SRE module mismatch）。
 unset PYTHONHOME
-export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.local/npm-global/bin:\$HOME/.local/share/pnpm:\$PATH"
+export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.local/npm-global/bin:\$HOME/.local/share/pnpm:/usr/local/go/bin:\$PATH"
 # 容器/无 systemd 的 root 回退路径同样会撞 agent.py 的 root 引擎守卫（exit 78）：
 # 按 euid 放行；非 root 安装不受影响（守卫只在 root 下生效）。
 if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
@@ -2174,6 +2325,9 @@ set -a; . "$ENV_FILE"; set +a
 if [ -f "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh" ]; then
   . "$INSTALL_DIR/scripts/codearts_cli_data_provision.sh"
   provision_codearts_cli_data_default || echo "[start-worker] warning: codearts KERNEL_DATA_DIR provisioning failed (worker still starts)"
+fi
+if [ -f "$INSTALL_DIR/scripts/go_toolchain_probe.py" ]; then
+  "$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" --dir "\${DEVOPS_WORKSPACE_DIR:-\$HOME/grape-workspaces}" 2>&1 | sed 's/^/[start-worker] /' || true
 fi
 exec "$VENV/bin/python" -m ${WORKER_MODULE}
 EOF

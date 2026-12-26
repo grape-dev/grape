@@ -159,3 +159,22 @@ groups:
         annotations:
           summary: "release guard fail-open: task issue lookup disabled the guard"
           description: "The release guard could not look up the task's issue and disabled itself, so a PR can be delivered to the wrong Issue. Read the guard fields on the same line (task/repo/pr), confirm the issue lookup path (DB/runtime route) is healthy, then re-run the delivery. See Issue #7415."
+      - alert: GrapeDbLockDeadlockDetected
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |= "db_lock deadlock detected" [5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "db_lock deadlock detected (threads mutually blocked)"
+          description: "The db_lock watchdog found a wait-for cycle: holders waiting on each other's locks. This does NOT self-heal — schedule a controlled restart of the affected process (the log line names each participant: tid, owner, holds, waiting_on). See Issue #6711."
+
+      - alert: GrapeDbLockOrderViolationLogs
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |= "db_lock order violation" [10m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "db_lock global/domain nesting observed (lock-order hazard)"
+          description: "Some thread acquired the global session db_lock while holding a domain owner lock (or the reverse). This is the ABBA precondition behind Issue #6711; find the nesting pair in the log (from/to) and move the cross-domain read out of the lock section. See Issue #6711."

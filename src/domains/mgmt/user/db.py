@@ -6,6 +6,7 @@ from src.domains.runtime import public as _rt
 from src.domains.insight import public as _insight_public
 
 from src.kernel.config import log
+from src.kernel.db_lock_metrics import LockAcquireTimeout
 from src.kernel.tags import MAX_TAGS, encode_tags, parse_tags
 
 
@@ -1857,6 +1858,8 @@ def list_owned_managed_repos(owner_names: list[str]) -> list[str]:
             rows = c.fetchall()
             _mg_db.commit()
         return sorted({str(r[0]) for r in rows if r and r[0]})
+    except LockAcquireTimeout:
+        raise
     except Exception as e:
         log.warning(f"list_owned_managed_repos failed: {e}")
         return []

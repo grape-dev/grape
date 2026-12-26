@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from datetime import datetime, timezone
@@ -84,15 +85,18 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
         if cached and now < _readiness_cache["expires_at"]:
             return cached
 
-        from src.kernel.session_manager import db, db_lock
+        from src.kernel.bulk_read import reader
         checks = {"db": "ok", "tables": "ok"}
         status = "ok"
         http_status = 200
-        try:
-            with db_lock:
-                c = db.cursor()
+
+        def _probe_db():
+            with reader() as c:
                 c.execute("SELECT 1")
                 c.fetchone()
+
+        try:
+            await asyncio.to_thread(_probe_db)
         except Exception as e:
             checks["db"] = f"error: {e}"
             checks["tables"] = "unknown"

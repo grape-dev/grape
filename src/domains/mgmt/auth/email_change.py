@@ -221,7 +221,7 @@ class EmailChangeService:
                         sent.get("error_code") or "CODE_SEND_FAILED")
             raise EmailChangeError(_status, sent.get("error_code") or "CODE_SEND_FAILED",
                                    sent.get("message") or "验证码发送失败",
-                                   retry_after=sent.get("retry_after") or 0)
+                                   retry_after=verification_service.send_failure_retry_after(sent))
 
         if factor is EmailFactor.OLD_EMAIL_CODE:
             confirm = self._verification.send_code(old_email, self._policy.confirm_scene, req.ip,
@@ -234,7 +234,7 @@ class EmailChangeService:
                             confirm.get("error_code") or "CODE_SEND_FAILED")
                 raise EmailChangeError(_status, confirm.get("error_code") or "CODE_SEND_FAILED",
                                        "原邮箱确认码发送失败，请稍后重试",
-                                       retry_after=confirm.get("retry_after") or 0)
+                                       retry_after=verification_service.send_failure_retry_after(confirm))
         return EmailChangeResult("验证码已发送", factor)
 
     def commit(self, cmd: EmailChangeCommand) -> EmailChangeResult:

@@ -154,7 +154,8 @@
 | `GRAPE_ADMIN_PASSWORD` | admin 初始化密码（首启） | 代码默认提示 | `api/db_setup.py` |
 | `ADMIN_CONSOLE_URL` / `ADMIN_BETA_APPLY_API_KEY` | 管理台地址 / 申请 API key | 空 | `config.py` |
 | `ADMIN_DB_HOST` / `PORT` / `USER` / `PASSWORD` / `NAME` | 管理台独立库（admin-db-split） | 空 | `featured_order.py` |
-| `GIT_COMMIT` | 构建时注入的提交号（监控展示） | 空 | `observability/__init__.py` |
+| `GIT_COMMIT` | 构建时注入的提交号（监控展示 / 前端 RUM 版本） | 空 | `observability/__init__.py`、`api/frontend_rum.py` |
+| `GRAPE_VERSION` | 发布标识（tag 或构建号），渲染 shell 时写入 `<html data-version>` 与 Faro `app_version`；取值优先级最高 | 空（回落 `GIT_COMMIT` > 安装包版本） | `api/frontend_rum.py` |
 | `METRICS_ADDR` | 监控指标暴露地址 | 代码默认 | `observability/__init__.py` |
 | `GRAPE_DRAIN_FILE` | worker 停机摘流标记路径（存在即 `/readyz` 503） | `/tmp/grape-worker-draining` | `api/drain_state.py` |
 | `GRAPE_MAIN_DRAIN_FILE` | main+webhook 停机摘流标记路径（与 worker 隔离） | `/tmp/grape-main-webhook-draining` | `api/drain_state.py` |
