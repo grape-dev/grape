@@ -138,11 +138,7 @@ def test_db_lock_slow_hold_has_single_threshold_source():
         for r in rules
         if "db_lock" in (r.get("expr") or "")
     ]
-    assert sorted(db_lock_rules) == [
-        "GrapeDbLockBackgroundSlowHoldLogs",
-        "GrapeDbLockDeadlockDetected",
-        "GrapeDbLockOrderViolationLogs",
-    ]
+    assert db_lock_rules == ["GrapeDbLockBackgroundSlowHoldLogs"]
 
     readme = README.read_text(encoding="utf-8")
     assert "唯一真源" in readme and "GrapeDbLockBackgroundSlowHoldLogs" in readme
