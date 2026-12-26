@@ -8,7 +8,7 @@ except Exception:
 from src.kernel.config import log
 from src.kernel.cli_version import (
     GRAPE_CLI_MIN_VERSION, parse_version, version_below)
-from src.kernel.hook_deps import HOOK_DEP_MODULES
+from src.kernel.hook_deps import HOOK_DEP_MODULES, HOOK_RUNTIME_MODULES
 
 ROOT = os.path.abspath(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 CACHE_DIR = os.path.join(ROOT, "data", "cache", "worker-package")
@@ -1359,11 +1359,10 @@ WORKER_ENTRY_MODULE = "src.domains.runtime.engine.agent"
 
 WORKER_REQUIRED_IMPORTS = (
     "src.domains.runtime.pipeline_status",
-    "src.api.contracts_wiring",
+    *HOOK_RUNTIME_MODULES,
     "src.api.event_rule",
     "src.api.deps",
     "src.api.auth_caps",
-    *HOOK_DEP_MODULES,
 )
 
 

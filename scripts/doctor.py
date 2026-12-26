@@ -375,30 +375,45 @@ def _pre_push_hook_path(root):
         r = subprocess.run(
             ["git", "-C", root, "rev-parse", "--git-path", "hooks"],
             check=False, capture_output=True, text=True, timeout=5)
-        if r.returncode == 0 and r.stdout.strip():
-            hooks_dir = r.stdout.strip()
-            if not os.path.isabs(hooks_dir):
-                hooks_dir = os.path.join(root, hooks_dir)
-            return os.path.join(hooks_dir, "pre-push")
-    except Exception:
-        pass
-    return os.path.join(root, ".git", "hooks", "pre-push")
+    except Exception as e:
+        return (os.path.join(root, ".git", "hooks", "pre-push"),
+                f"解析 hooks 目录失败: {e.__class__.__name__}: {e}")
+    if r.returncode == 0 and r.stdout.strip():
+        hooks_dir = r.stdout.strip()
+        if not os.path.isabs(hooks_dir):
+            hooks_dir = os.path.join(root, hooks_dir)
+        return os.path.join(hooks_dir, "pre-push"), ""
+    detail = (r.stderr or r.stdout or "").strip()
+    return (os.path.join(root, ".git", "hooks", "pre-push"),
+            f"解析 hooks 目录失败（git rev-parse rc={r.returncode}）"
+            + (f": {detail}" if detail else ""))
+
+
+def _hook_template_version(hook_content):
+    prefix = "# hook-template-version:"
+    for line in hook_content.splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix):].strip()
+    return ""
 
 
 def check_pre_push_hook(root=None):
     root = root or _PROJECT_ROOT
     try:
-        from src.domains.runtime.engine.branch_guard import HOOK_DEP_MODULES, HOOK_MARKER
-        guard_dep_modules = tuple(HOOK_DEP_MODULES) + ("src.api.contracts_wiring",)
+        from src.domains.runtime.engine.branch_guard import (
+            HOOK_MARKER, HOOK_TEMPLATE_VERSION)
+        from src.kernel.hook_deps import HOOK_RUNTIME_MODULES
     except Exception as e:
         return CheckResult(
             "pre-push 钩子", "warn",
             f"守卫模块不可导入: src.domains.runtime.engine.branch_guard "
-            f"({e.__class__.__name__})",
+            f"({e.__class__.__name__}: {e})",
             "请重装/升级 worker 发行包（scripts/install-worker.sh）补齐守卫模块后重试"
         )
-    hook_path = _pre_push_hook_path(root)
+    hook_path, path_error = _pre_push_hook_path(root)
     issues = []
+    if path_error:
+        issues.append(path_error)
     if not os.path.exists(hook_path):
         issues.append("未安装 grape 分支守卫钩子（首次建 issue worktree 时自动安装）")
     else:
@@ -406,15 +421,28 @@ def check_pre_push_hook(root=None):
             if not os.access(hook_path, os.X_OK):
                 issues.append("钩子存在但不可执行（缺 +x）")
             with open(hook_path, "r", encoding="utf-8", errors="replace") as f:
-                if HOOK_MARKER not in f.read():
-                    issues.append("pre-push 非 grape 分支守卫钩子（存在其它钩子）")
+                hook_content = f.read()
+            if HOOK_MARKER not in hook_content:
+                issues.append("pre-push 非 grape 分支守卫钩子（存在其它钩子）")
+            else:
+                version = _hook_template_version(hook_content)
+                if not version:
+                    issues.append(
+                        f"钩子缺少模板版本标记（期望 {HOOK_TEMPLATE_VERSION}）")
+                elif version != HOOK_TEMPLATE_VERSION:
+                    issues.append(
+                        f"钩子模板版本落后（当前 {version}，期望 {HOOK_TEMPLATE_VERSION}）")
         except OSError as e:
-            issues.append(f"钩子读取失败 ({e.__class__.__name__})")
+            issues.append(f"钩子读取失败 ({e.__class__.__name__}: {e})")
     missing = []
-    for name in guard_dep_modules:
-        ok, _err = _try_import(name)
+    for name in HOOK_RUNTIME_MODULES:
+        ok, err = _try_import(name)
         if not ok:
-            missing.append(name)
+            missing.append(f"{name} ({err})" if err else name)
+    ok, alias_err = _try_import("src.lock")
+    if not ok:
+        missing.append("src.lock (旧钩子别名)"
+                       + (f" ({alias_err})" if alias_err else ""))
     if missing:
         return CheckResult(
             "pre-push 钩子", "warn",
@@ -424,7 +452,9 @@ def check_pre_push_hook(root=None):
     if issues:
         return CheckResult("pre-push 钩子", "warn", "; ".join(issues),
                             "在任意 issue worktree 内执行一次 grape git push 触发钩子自愈安装")
-    return CheckResult("pre-push 钩子", "ok", "钩子可执行，守卫依赖闭包完整")
+    return CheckResult(
+        "pre-push 钩子", "ok",
+        f"钩子可执行，模板版本 {HOOK_TEMPLATE_VERSION}，守卫依赖闭包完整")
 
 
 def run_all_checks():
