@@ -280,13 +280,14 @@ def _queued_dispatch_response(seq: int, agent_name: str, info: dict, reason: str
 def requeue_a2a_on_engine_unreachable(
         repo_key: str, seq: int, agent_name: str, evt: dict, issue_number="",
         reason: str = "engine_unreachable", runtime_id: int = 0, backend: str = "",
-        skill_name: str = "", skill_id: int = 0, skill_path: str = "") -> dict | None:
+        skill_name: str = "", skill_id: int = 0, skill_path: str = "",
+        defer_seconds: float = 0) -> dict | None:
     from src.domains.runtime.event_store import requeue_a2a_event_engine_unreachable
     info = requeue_a2a_event_engine_unreachable(
         int(seq or 0), reason=reason or "engine_unreachable",
         dispatch_evt=evt if isinstance(evt, dict) else None,
         runtime_id=runtime_id, backend=backend, skill_name=skill_name,
-        skill_id=skill_id, skill_path=skill_path)
+        skill_id=skill_id, skill_path=skill_path, defer_seconds=defer_seconds)
     if not info:
         return None
     return _queued_dispatch_response(
@@ -1784,7 +1785,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                         _busy_reason,
                         runtime_id=runtime_id, backend=backend,
                         skill_name=skill_name, skill_id=skill_id,
-                        skill_path=skill_path)
+                        skill_path=skill_path, defer_seconds=30)
                     if _busy_q:
                         return _busy_q
                     log.warning(f"A2A #4516: capacity busy requeue failed seq={seq}, skip round")

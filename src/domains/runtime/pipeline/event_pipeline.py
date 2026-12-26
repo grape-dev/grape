@@ -8091,14 +8091,25 @@ def _dispatch_capacity_busy_queued(qseq, repo_key, agent_type, issue_id, payload
             defer_seconds=30, bump_attempts=True)
         return False
     try:
-        _cleaned = dict(payload) if isinstance(payload, dict) else {}
-        _cleaned.pop("_capacity_busy", None)
-        _cleaned.pop("_not_before", None)
-        with db_lock:
+        from src.kernel.lock_instrument import event_lock as _capacity_event_lock
+        with _capacity_event_lock(int(qseq)), db_lock:
             c = _rt_db.cursor()
-            c.execute("UPDATE events SET payload=? WHERE seq=?",
-                      (json.dumps(_cleaned, ensure_ascii=False), int(qseq)))
-            _rt_db.commit()
+            c.execute("SELECT payload FROM events WHERE seq=? AND status='running'",
+                      (int(qseq),))
+            _cur_payload_row = c.fetchone()
+            if _cur_payload_row is not None:
+                try:
+                    _cleaned = json.loads(_cur_payload_row[0] or "{}")
+                except Exception as _ce:
+                    log.debug(f"capacity busy payload parse failed seq={qseq}: {_ce}")
+                    _cleaned = dict(payload) if isinstance(payload, dict) else {}
+                if not isinstance(_cleaned, dict):
+                    _cleaned = dict(payload) if isinstance(payload, dict) else {}
+                _cleaned.pop("_capacity_busy", None)
+                _cleaned.pop("_not_before", None)
+                c.execute("UPDATE events SET payload=? WHERE seq=? AND status='running'",
+                          (json.dumps(_cleaned, ensure_ascii=False), int(qseq)))
+                _rt_db.commit()
     except Exception as _pe:
         log.warning(f"Pipeline: capacity busy payload cleanup failed seq={qseq}: {_pe}")
     log.info(f"Pipeline: capacity busy event dispatched seq={qseq} engine={engine_id}")
