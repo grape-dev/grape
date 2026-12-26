@@ -42263,7 +42263,7 @@
             }
           },
           "202": {
-            "description": "已接收"
+            "description": "已下线，不再写入"
           },
           "400": {
             "description": "报文非法"
@@ -52711,6 +52711,21 @@
           "client_version": {
             "type": "string",
             "title": "Client Version",
+            "default": ""
+          },
+          "app_id": {
+            "type": "string",
+            "title": "App Id",
+            "default": ""
+          },
+          "origin": {
+            "type": "string",
+            "title": "Origin",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind",
             "default": ""
           }
         },
