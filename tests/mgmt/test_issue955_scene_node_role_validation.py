@@ -232,11 +232,13 @@ class TestValidateSceneEngineIdsCapability:
                   "engine_runtime_ids": [eng]}], "gitcode:955/repo")
         assert ei.value.status_code == 400
 
-    def test_tag_only_legacy_payload_sre_broadcast_allowed(self):
+    def test_tag_only_legacy_payload_sre_guard_kept(self):
         from src.domains.mgmt.routes.scenes import _validate_scene_engine_ids
-        _validate_scene_engine_ids(
-            [{"tag": "sre", "enabled": True, "engine_runtime_ids": []}],
-            "gitcode:955/repo")
+        with pytest.raises(HTTPException) as ei:
+            _validate_scene_engine_ids(
+                [{"tag": "sre", "enabled": True, "engine_runtime_ids": []}],
+                "gitcode:955/repo")
+        assert ei.value.status_code == 400
 
 
 class TestMarketSceneRoleValidation:
