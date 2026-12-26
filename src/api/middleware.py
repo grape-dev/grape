@@ -5,13 +5,16 @@
 """
 import asyncio
 import os
+import re
 import time
 import uuid as _uuid
 
 from fastapi import FastAPI, Request
 
-from src.kernel.config import request_id_var, repo_var, user_var, log as _log
-from src.api.startup_selfcheck import REQUEST_LOG_ATTR, mark_request_log_installed
+from src.kernel.config import (issue_var, path_var, request_id_var, repo_var, seq_var,
+                               span_id_var, trace_id_var, user_var, log as _log)
+from src.api.startup_selfcheck import (REQUEST_LOG_ATTR, log_install_state,
+                                       mark_request_log_installed)
 
 _META_URL_CACHE_TTL_S = float(os.environ.get("GRAPE_META_URL_CACHE_TTL_S", "60"))
 _ERROR_CODE_BODY_MAX_BYTES = int(float(os.environ.get(
@@ -144,6 +147,55 @@ def _redact_path(path: str) -> str:
 
 _GIT_REPO_PATH_PREFIX = "/api/git-repo/"
 
+_ISSUE_PATH_RE = re.compile(r"^/api/issues/([^/]+)")
+_EVENT_PATH_RE = re.compile(r"^/api/events/(\d+)")
+
+
+def _normalize_issue(value: str) -> str:
+    v = (value or "").strip()
+    if not v:
+        return ""
+    if v.startswith("#"):
+        return v
+    if v.isdigit():
+        return f"#{v}"
+    return v
+
+
+def _issue_seq_from_request(path: str, params) -> tuple:
+    issue = ""
+    seq = ""
+    m = _ISSUE_PATH_RE.match(path or "")
+    if m:
+        issue = _normalize_issue(m.group(1))
+    if not issue and params is not None:
+        for key in ("issue", "issue_number", "issue_id"):
+            value = params.get(key) if hasattr(params, "get") else ""
+            if value:
+                issue = _normalize_issue(value)
+                break
+    m = _EVENT_PATH_RE.match(path or "")
+    if m:
+        seq = m.group(1)
+    if not seq and params is not None:
+        seq = (params.get("seq") if hasattr(params, "get") else "") or ""
+    return issue, str(seq)
+
+
+def _trace_ids_from_traceparent(value: str) -> tuple[str, str]:
+    parts = (value or "").strip().split("-")
+    if len(parts) != 4 or parts[0] != "00":
+        return "", ""
+    tid, sid = parts[1].strip(), parts[2].strip()
+    if len(tid) != 32 or len(sid) != 16:
+        return "", ""
+    try:
+        int(tid, 16)
+        int(sid, 16)
+    except ValueError:
+        return "", ""
+    return tid.lower(), sid.lower()
+
 
 def _git_repo_identity_guard(path: str) -> dict | None:
     if not path.startswith(_GIT_REPO_PATH_PREFIX):
@@ -164,6 +216,7 @@ def install_request_middleware(app: FastAPI) -> None:
     if getattr(app.state, REQUEST_LOG_ATTR, False):
         return
     mark_request_log_installed(app)
+    log_install_state(app)
 
     @app.middleware("http")
     async def request_id_and_log_middleware(request: Request, call_next):
@@ -173,13 +226,19 @@ def install_request_middleware(app: FastAPI) -> None:
         _bad = _git_repo_identity_guard(request.url.path)
         if _bad is not None:
             from fastapi.responses import JSONResponse
-            _log.warning(f"{request.method} {request.url.path} status=400 [invalid repo identity]")
+            _log.warning(f"{request.method} {request.url.path} status=400 "
+                         f"[invalid repo identity] request_id={rid}")
             return JSONResponse(status_code=400, content={"detail": _bad},
                                 headers={"X-Request-ID": rid})
 
         token_rid = request_id_var.set(rid)
 
+        _tid, _sid = _trace_ids_from_traceparent(request.headers.get("traceparent", ""))
+        token_tid = trace_id_var.set(_tid)
+        token_sid = span_id_var.set(_sid)
+
         path = request.url.path
+        token_path = path_var.set(path)
         _repo = ""
         _path_parts = path.strip("/").split("/")
         if len(_path_parts) >= 4 and _path_parts[0] == "api":
@@ -220,6 +279,10 @@ def install_request_middleware(app: FastAPI) -> None:
             except Exception:
                 pass
         token_uid = user_var.set(_uid)
+
+        _issue, _seq = _issue_seq_from_request(path, request.query_params)
+        token_issue = issue_var.set(_issue)
+        token_seq = seq_var.set(_seq)
 
         if _uid:
             try:
@@ -275,6 +338,11 @@ def install_request_middleware(app: FastAPI) -> None:
         except Exception:
             raise
         finally:
+            try:
+                from src.kernel.service_lifecycle import record_request
+                record_request(request.method, _redact_path(path), status)
+            except Exception:
+                pass
             if not skip_log:
                 duration = (time.time() - start) * 1000
                 redacted_path = _redact_path(path)
@@ -319,9 +387,14 @@ def install_request_middleware(app: FastAPI) -> None:
                 except Exception as _exc:
                     _log.debug(f"api_latency_log insert skipped: {_exc}")
             request_id_var.reset(token_rid)
+            path_var.reset(token_path)
             repo_var.reset(token_repo)
             reset_request_repo_key(token_req_rk)
             user_var.reset(token_uid)
+            issue_var.reset(token_issue)
+            seq_var.reset(token_seq)
+            trace_id_var.reset(token_tid)
+            span_id_var.reset(token_sid)
 
     from src.api.audit_boot import maybe_install_audit
 
