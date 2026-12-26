@@ -44425,6 +44425,18 @@
             "title": "Linked Repos",
             "default": []
           },
+          "naming": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Naming"
+          },
           "repo": {
             "type": "string",
             "title": "Repo",
@@ -49811,6 +49823,28 @@
             "type": "object",
             "title": "Artifacts",
             "default": {}
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "duty": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duty"
           }
         },
         "type": "object",
@@ -51032,6 +51066,18 @@
               }
             ],
             "title": "Linked Repos"
+          },
+          "naming": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Naming"
           }
         },
         "type": "object",
@@ -52850,6 +52896,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "617bfc3283",
-  "x-generated-at": "2026-12-26T09:53:51.902909+00:00"
+  "x-source-commit": "fe322e5c17",
+  "x-generated-at": "2026-12-26T10:00:03.069480+00:00"
 }
