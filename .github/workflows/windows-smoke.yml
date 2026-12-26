@@ -81,6 +81,12 @@ jobs:
         run: python -m pytest tests/runtime/test_issue_7691_windows_tmpdir.py -v
 
 
+      - name: "Skill materialization line-ending fidelity (issue #8145)"
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest "tests/mgmt/test_skill_materialize.py::test_materialize_files_preserves_lf_script_and_runs_bash" "tests/mgmt/test_skill_materialize.py::test_materialize_files_preserves_crlf_bytes" "tests/mgmt/test_skill_materialize.py::test_pack_skill_dir_preserves_line_endings" -v
+
+
   linux-backend:
     runs-on: ubuntu-latest
     timeout-minutes: 20
