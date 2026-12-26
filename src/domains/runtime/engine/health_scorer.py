@@ -1422,7 +1422,8 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
     return _compute_and_persist(runtime_id)
 
 
-def get_health_scores(runtime_ids: list[int], force_refresh: bool = False) -> dict[int, dict]:
+def get_health_scores(runtime_ids: list[int], force_refresh: bool = False,
+                      allow_compute: bool = True) -> dict[int, dict | None]:
     """批量获取多个引擎的健康度。返回 {runtime_id: health_data}。
 
     Issue #6864：列表/总览路径（如 get_all_health_scores、引擎列表）逐台调
@@ -1430,6 +1431,8 @@ def get_health_scores(runtime_ids: list[int], force_refresh: bool = False) -> di
     全排进全局 db_lock（实测 340 台 → 340 次/请求）。这里一次 IN 取档、
     一次 session_states 批量取 session 态；无行/读失败的 id 回落单条路径，
     返回口径与逐台调用完全一致。force_refresh 维持逐台现算。
+    allow_compute=False：只读消费路径（如 ops/overview）——无档返回 None，
+    不触发现算落表。
     """
     from src.domains.runtime.engine.session_guard import (
         normalize_runtime_ids, session_states,
@@ -1479,7 +1482,10 @@ def get_health_scores(runtime_ids: list[int], force_refresh: bool = False) -> di
     for rid in ids:
         row = rows.get(rid)
         if row is None:
-            result[rid] = get_health_score(rid) or _empty_score(rid)
+            if allow_compute:
+                result[rid] = get_health_score(rid) or _empty_score(rid)
+            else:
+                result[rid] = None
             continue
         sess = session_map.get(rid) if isinstance(session_map, dict) else None
         result[rid] = _score_row_to_dict(rid, row, cols,
@@ -1565,6 +1571,7 @@ def best_fallback(runtime_ids: list[int], force_refresh: bool = False) -> int | 
     if not runtime_ids:
         return None
     scores = get_health_scores(runtime_ids, force_refresh=force_refresh)
+    scores = {rid: data for rid, data in scores.items() if isinstance(data, dict)}
     if not scores:
         return None
     best_rid = max(scores.keys(), key=lambda rid: scores[rid]["health_score"])
@@ -1693,7 +1700,12 @@ def get_all_health_scores(force_refresh: bool = False) -> list[dict]:
         log.warning(f"health_scorer: get_all_health_scores failed: {e}")
         return []
     scores = get_health_scores(rids, force_refresh=force_refresh)
-    return [scores[rid] for rid in rids if rid in scores]
+    out = []
+    for rid in rids:
+        data = scores.get(rid)
+        if isinstance(data, dict):
+            out.append(data)
+    return out
 
 
 
