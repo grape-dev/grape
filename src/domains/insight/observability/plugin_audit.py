@@ -13,8 +13,6 @@ from src.kernel import db_registry
 from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
 
-# 来源=五源登记：<undecided: 需要插件调用审计生产增长量与查询留存要求测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 RETENTION_DAYS = 14
 CLEANUP_INTERVAL_SEC = 3600
 MAX_LIMIT = 500

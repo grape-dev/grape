@@ -950,8 +950,6 @@ def get_error_log_sources(user: dict = Depends(require_org_member)):
     return {"sources": sources}
 
 
-# 来源=五源登记：<undecided: 需要错误日志窗口条数、采集上限与分组上限的内存/响应预算测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 _ERRLOG_COLLECT_FACTOR = 8
 _ERRLOG_COLLECT_MAX = 5000
 _ERRLOG_MAX_GROUPS = 200

@@ -12,11 +12,7 @@ log = logging.getLogger(__name__)
 
 import os
 
-# 来源=五源登记：<undecided: 需要每 worker 在候选并发上限下的内存压力实测>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 MAX_CONCURRENT_CAP = 20
-# 来源=五源登记：<undecided: 需要单任务引擎内存占用与并发余量测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 BYTES_PER_SLOT = int(1.5 * 1024 ** 3)
 
 

@@ -22,8 +22,6 @@ JOINT_LEDGER_TABLE = "grape_t_obs_incident_issues"
 JOINT_FAMILY_LOOKBACK_SEC = 6 * 3600
 _joint_fallback_last_hour: str = ""
 
-# 来源=五源登记：<undecided: 需要生产串行 PR 阻塞时长分布与业务可接受升级时效测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 SERIAL_PR_AGE_WARNING_HOURS = 24.0
 SERIAL_PR_AGE_SEVERE_HOURS = 72.0
 SERIAL_PR_AGE_CRITICAL_HOURS = 168.0
@@ -32,11 +30,7 @@ SERIAL_PR_AGE_TIERS = (SERIAL_PR_AGE_WARNING_HOURS,
                        SERIAL_PR_AGE_CRITICAL_HOURS)
 
 _SHORT_CACHE_LOCK = threading.RLock()
-# 来源=五源登记：<undecided: 需要告警求值并发时延与规则变更传播时延测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 _SHORT_CACHE_TTL = 10.0
-# 来源=五源登记：<undecided: 需要单实例可见仓库/规则数量分布与内存预算测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 _SHORT_CACHE_MAX = 512
 _SHORT_CACHE: Dict[str, Dict[Any, Tuple[float, Any]]] = {"rules": {}, "firing": {}}
 
@@ -342,8 +336,6 @@ _COMPARATORS = {
 _pending: Dict[str, float] = {}
 _baseline: Dict[str, Any] = {}
 
-# 来源=五源登记：<undecided: 需要告警事件生产增长量与合规留存要求测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 EVENT_RETENTION_DAYS = 90
 def _stale_window_default() -> int:
     raw = str(os.environ.get("GRAPE_OBS_ALERT_STALE_SECONDS") or "").strip()

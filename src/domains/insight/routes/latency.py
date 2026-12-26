@@ -17,8 +17,6 @@ db, db_lock = db_pair("insight")
 
 _last_cleanup = 0
 _CLEANUP_INTERVAL = 6 * 3600
-# 来源=五源登记：<undecided: 需要 api_latency_log 生产增长量与查询性能保留期测量>。
-# INSUFFICIENT DATA TO VERIFY。登记见 docs/issue-8093/pending-values.md。
 _CLEANUP_RETENTION_DAYS = 7
 _MAX_ROWS = 5000
 

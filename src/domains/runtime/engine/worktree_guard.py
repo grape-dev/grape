@@ -1229,14 +1229,7 @@ def _snapshot_dir_age_days(dirname: str) -> float | None:
 
 def _dir_size_bytes(path: str) -> int:
     """目录字节量（快照体积口径；只统计文件，异常条目跳过）。"""
-    total = 0
-    for _root, _dirs, files in os.walk(path):
-        for name in files:
-            try:
-                total += os.path.getsize(os.path.join(_root, name))
-            except OSError as _sz_err:
-                log.debug(f"worktree reset guard: size probe skipped: {_sz_err}")
-    return total
+    return path_size_bytes(path)
 
 
 def _issue_record_files(issue_dir: str) -> list:
@@ -2374,19 +2367,6 @@ def _iter_issue_archive_dirs(repo_key: str, issue_num) -> list:
         return []
 
 
-def _iter_repo_issue_archive_dirs(repo_key: str, issue_num) -> list:
-    root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
-    try:
-        if not os.path.isdir(root):
-            return []
-        return [os.path.join(root, name) for name in os.listdir(root)
-                if os.path.isdir(os.path.join(root, name))]
-    except Exception as e:
-        log.warning(f"worktree reset guard: archive dir scan failed "
-                    f"{repo_key} issue={issue_num}: {e}")
-        return []
-
-
 def latest_archived_dirty_patch(repo_key: str, issue_num, agent_type: str = "") -> str:
     try:
         rec = load_reset_record(repo_key, issue_num, agent_type) if agent_type else None
@@ -2395,7 +2375,7 @@ def latest_archived_dirty_patch(repo_key: str, issue_num, agent_type: str = "") 
             if os.path.isfile(p):
                 return p
         cands = []
-        for ad in _iter_repo_issue_archive_dirs(repo_key, issue_num):
+        for ad in _iter_issue_archive_dirs(repo_key, issue_num):
             p = os.path.join(ad, DIRTY_PATCH_NAME)
             if os.path.isfile(p):
                 cands.append((os.path.getmtime(p), p))
@@ -2660,7 +2640,7 @@ def _record_archive_dir(rec: dict, repo_key: str, issue_num, agent_type: str = "
                 return _d
     cands = []
     try:
-        for ad in _iter_repo_issue_archive_dirs(repo_key, issue_num):
+        for ad in _iter_issue_archive_dirs(repo_key, issue_num):
             mp = os.path.join(ad, MANIFEST_NAME)
             if not os.path.isfile(mp):
                 continue
