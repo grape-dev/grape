@@ -689,46 +689,48 @@ def _archive_keep_limit() -> int:
 
 
 _ARCHIVE_TOTAL_MAX_MB_DEFAULT = 3072
-_ARCHIVE_CAPACITY_RATIO_DEFAULT = 0.05
+_ARCHIVE_CAPACITY_RATIO = 0.05
 _ARCHIVE_ACTIVE_TASK_STATUSES = ("queued", "dispatched", "running")
 
 
 def _archive_total_max_mb() -> int:
-    raw = (os.environ.get("GRAPE_WORKTREE_ARCHIVE_TOTAL_MAX_MB") or "").strip()
-    if not raw:
-        return _ARCHIVE_TOTAL_MAX_MB_DEFAULT
-    try:
-        return int(raw)
-    except ValueError:
-        return _ARCHIVE_TOTAL_MAX_MB_DEFAULT
+    val = int(_env_finite_float("GRAPE_WORKTREE_ARCHIVE_TOTAL_MAX_MB",
+                                float(_ARCHIVE_TOTAL_MAX_MB_DEFAULT)))
+    return val if val > 0 else _ARCHIVE_TOTAL_MAX_MB_DEFAULT
 
 
-def _archive_capacity_ratio() -> float:
-    raw = (os.environ.get("GRAPE_WORKTREE_ARCHIVE_CAPACITY_RATIO") or "").strip()
-    if not raw:
-        return float(_ARCHIVE_CAPACITY_RATIO_DEFAULT)
-    try:
-        return float(raw)
-    except ValueError:
-        return float(_ARCHIVE_CAPACITY_RATIO_DEFAULT)
+def _normalize_active_issue_key(raw) -> str:
+    value = str(raw or "").strip().lstrip("#")
+    if not value:
+        return ""
+    if value.startswith("pr_"):
+        match = re.match(r"^pr_(\d+)", value)
+        return f"pr-{match.group(1)}" if match else value
+    return value
 
 
-def _active_issue_keys() -> tuple:
+def _active_issue_keys(repo_key: str = "") -> tuple:
     keys: set = set()
     try:
         from src.kernel.bulk_read import reader
         with reader() as c:
             ph = ",".join("?" * len(_ARCHIVE_ACTIVE_TASK_STATUSES))
-            c.execute(f"SELECT DISTINCT issue_id FROM agent_tasks "
-                      f"WHERE status IN ({ph})", _ARCHIVE_ACTIVE_TASK_STATUSES)
-            keys = {str(r[0]).lstrip("#") for r in c.fetchall() if r and r[0]}
+            params: list = list(_ARCHIVE_ACTIVE_TASK_STATUSES)
+            sql = (f"SELECT DISTINCT issue_id FROM agent_tasks "
+                   f"WHERE status IN ({ph})")
+            if repo_key:
+                sql += " AND repo_key=?"
+                params.append(repo_key)
+            c.execute(sql, tuple(params))
+            keys = {k for k in (_normalize_active_issue_key(r[0])
+                                for r in c.fetchall() if r and r[0]) if k}
         return True, keys
     except Exception as e:
         from src.kernel.db_errors import missing_schema
         if missing_schema(e):
-            log.debug("worktree reset guard: local agent_tasks unavailable, "
-                      f"treating as 'no active tasks': {e}")
-            return True, keys
+            log.warning("worktree reset guard: local agent_tasks unavailable, "
+                        f"refusing archive capacity prune: {e}")
+            return False, keys
         log.warning(f"worktree reset guard: active-issue lookup failed: {e}")
         return False, keys
 
@@ -737,7 +739,7 @@ def _archive_dir_in_use(path: str) -> bool:
     try:
         entries = os.listdir("/proc")
     except Exception:
-        return False
+        return True
     target = os.path.realpath(path)
     for name in entries:
         if not name.isdigit():
@@ -749,17 +751,6 @@ def _archive_dir_in_use(path: str) -> bool:
         if cwd == target or cwd.startswith(target.rstrip(os.sep) + os.sep):
             return True
     return False
-
-
-def _issue_dir_size_bytes(path: str) -> int:
-    total = 0
-    for dirpath, _dirnames, filenames in os.walk(path):
-        for name in filenames:
-            try:
-                total += os.path.getsize(os.path.join(dirpath, name))
-            except OSError:
-                continue
-    return total
 
 
 def _iter_repo_archive_issue_dirs(archive_root: str) -> list:
@@ -802,12 +793,13 @@ def _archive_dir_deletable(name: str, path: str, mtime_seen: float,
 
 def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
                               total_max_bytes: int | None = None,
-                              active: tuple | None = None) -> dict:
+                              active: tuple | None = None,
+                              repo_key: str = "") -> dict:
     stats = {"removed": 0, "bytes_freed": 0, "pruned_issues": [],
              "limit_bytes": 0, "total_bytes": 0, "skipped": {}}
     if not archive_root or not os.path.isdir(archive_root):
         return stats
-    _ratio = _archive_capacity_ratio() if ratio is None else float(ratio)
+    _ratio = _ARCHIVE_CAPACITY_RATIO if ratio is None else float(ratio)
     _total_max = (_archive_total_max_mb() * 1024 * 1024
                   if total_max_bytes is None else int(total_max_bytes))
     limits: list = []
@@ -831,13 +823,13 @@ def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
     sizes: dict = {}
     total_bytes = 0
     for name, path, _mtime in entries:
-        sizes[path] = _issue_dir_size_bytes(path)
+        sizes[path] = path_size_bytes(path)
         total_bytes += sizes[path]
     stats["total_bytes"] = total_bytes
     if total_bytes <= limit:
         return stats
     if active is None:
-        active = _active_issue_keys()
+        active = _active_issue_keys(repo_key)
     ok, active_keys = active
     if not ok:
         return stats
@@ -874,6 +866,10 @@ def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
                  + (f" pruned=[{pruned_desc}]" if pruned_desc else "")
                  + (f" skipped={stats['skipped']}" if stats["skipped"] else ""))
     return stats
+
+
+def enforce_archive_capacity(archive_root: str, repo_key: str = "") -> dict:
+    return _enforce_archive_capacity(archive_root, repo_key=repo_key)
 
 
 from src.domains.runtime.engine import archive_gc as _archive_gc
@@ -1878,21 +1874,29 @@ def _archive_bundle_tier_base(risk: dict) -> str:
 def _previous_bundle_fingerprint(issue_archive_dir: str) -> tuple:
     try:
         snapshots = archive_snapshot_dirs(issue_archive_dir)
-        for snap in reversed(snapshots):
-            manifest_path = os.path.join(snap, MANIFEST_NAME)
-            if not os.path.isfile(manifest_path):
-                continue
+    except Exception as e:
+        log.warning(f"worktree reset guard: archive snapshot scan failed "
+                    f"{issue_archive_dir}: {e}")
+        return "", "", ""
+    for snap in reversed(snapshots):
+        manifest_path = os.path.join(snap, MANIFEST_NAME)
+        if not os.path.isfile(manifest_path):
+            continue
+        try:
             with open(manifest_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if not isinstance(data, dict) or data.get("bundle_mode") == "patch_only":
-                continue
-            head = str(data.get("bundle_head_sha") or data.get("head") or "")
-            bundle = str(data.get("bundle_path") or "")
-            if head and bundle and os.path.isfile(bundle):
-                return head, bundle
-    except Exception:
-        pass
-    return "", ""
+        except (OSError, ValueError) as e:
+            log.debug(f"worktree reset guard: bundle manifest unreadable "
+                      f"{manifest_path}: {e}")
+            continue
+        if not isinstance(data, dict) or data.get("bundle_mode") == "patch_only":
+            continue
+        head = str(data.get("bundle_head_sha") or data.get("head") or "")
+        bundle = str(data.get("bundle_path") or "")
+        base = str(data.get("bundle_base_sha") or data.get("bundle_base") or "")
+        if head and bundle and os.path.isfile(bundle):
+            return head, bundle, base
+    return "", "", ""
 
 
 def _create_archive_bundle(wt_dir: str, bundle_path: str, risk: dict,
@@ -2012,21 +2016,27 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
 
     bundle_meta = None
     head_sha = str(risk.get("head") or "")
-    prev_head, prev_bundle = _previous_bundle_fingerprint(
+    prev_head, prev_bundle, prev_base = _previous_bundle_fingerprint(
         os.path.dirname(archive_dir))
     if head_sha and prev_head == head_sha and prev_bundle and os.path.isfile(
             prev_bundle):
+        from src.domains.runtime.engine.repogit import bundle_verify
         for fallback in ("link", "copy"):
             try:
                 if fallback == "link":
                     os.link(prev_bundle, bundle_path)
                 else:
                     shutil.copy2(prev_bundle, bundle_path)
-                bundle_meta = {"mode": "reused", "commits": 0, "base": "",
-                               "err": ""}
-                break
             except OSError:
                 continue
+            if bundle_verify(wt_dir, bundle_path, token=token):
+                bundle_meta = {"mode": "reused", "commits": 0,
+                               "base": prev_base, "err": ""}
+                break
+            try:
+                os.remove(bundle_path)
+            except OSError:
+                pass
     if bundle_meta is None:
         bundle_meta = _create_archive_bundle(wt_dir, bundle_path, risk,
                                              token=token)
@@ -2166,7 +2176,8 @@ def archive_worktree_before_reset(wt_dir: str, repo_key: str, issue_num,
             _root = os.path.dirname(os.path.dirname(_archive_dir))
             res["pruned"] = prune_archive_retention(_root)
             try:
-                res["capacity_pruned"] = _enforce_archive_capacity(_root)
+                res["capacity_pruned"] = _enforce_archive_capacity(
+                    _root, repo_key=repo_key)
             except Exception as e:
                 log.warning(f"worktree reset guard: archive capacity check "
                             f"failed {_archive_dir}: {e}")

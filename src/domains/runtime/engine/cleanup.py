@@ -1459,19 +1459,42 @@ def _iter_reset_archives(workspace: str | None = None):
             yield issue_dir, [os.path.join(issue_dir, d) for d in _subdirs(issue_dir)]
 
 
+def _repo_key_for_archive_root(archive_root: str,
+                               workspace: str | None = None) -> str:
+    base = os.path.abspath(workspace or config.WORKSPACE_DIR)
+    rel = os.path.relpath(os.path.abspath(archive_root), base)
+    if rel == "." or rel.startswith(os.pardir):
+        return ""
+    parts = [p for p in rel.split(os.sep) if p]
+    if len(parts) >= 2 and parts[-2:] == [".grape", "archive"]:
+        parts = parts[:-2]
+    if len(parts) < 3:
+        return ""
+    provider = parts[0]
+    bare = "/".join(parts[1:])
+    return f"{provider}:{bare}"
+
+
 def _enforce_archive_repo_total_caps(workspace: str | None = None) -> tuple[int, int]:
     from src.domains.runtime.engine import worktree_guard
     roots: dict = {}
     for issue_dir, _dirs in _iter_reset_archives(workspace):
         roots[os.path.dirname(issue_dir)] = True
     cleaned = failed = 0
+    freed = 0
     for archive_root in roots:
         try:
-            stats = worktree_guard._enforce_archive_capacity(archive_root)
+            stats = worktree_guard.enforce_archive_capacity(
+                archive_root,
+                repo_key=_repo_key_for_archive_root(archive_root, workspace))
             cleaned += int(stats.get("removed") or 0)
+            freed += int(stats.get("bytes_freed") or 0)
         except Exception as e:
             failed += 1
             log.warning(f"sweeper archive total-capacity failed {archive_root}: {e}")
+    if cleaned or failed:
+        log.info(f"sweeper archive total-capacity cleaned {cleaned} issue dir(s) "
+                 f"freed={freed}B failed={failed}")
     return cleaned, failed
 
 
