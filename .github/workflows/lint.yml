@@ -92,6 +92,7 @@ jobs:
           node tests/js/test_beta_apply_inline_handlers.js
           # Issue #5415：事件页阶段徽标/迷你进度条 + 流水线阶段入口
           node tests/js/test_issue_5415_event_stage_badge.js
+          node tests/js/test_issue_8094_role_chain.js
           # Issue #6693：事件返回需求详情——PR/#0 不得解析为 Issue 号，回列表前给提示
           node tests/js/test_issue_6693_event_back_issue_detail.js
           # System trace events (runtime_retry/stalled/blocked) are not execution

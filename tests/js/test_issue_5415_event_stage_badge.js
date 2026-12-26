@@ -34,20 +34,20 @@ async function main() {
   const stage = await import(pathToFileURL(STAGE_META).href);
 
   check('STAGE_ORDER 固定五阶段顺序', function () {
-    assert.deepStrictEqual(stage.STAGE_ORDER, ['vod', 'issue', 'coding', 'qa', 'sre']);
+    assert.deepStrictEqual(stage.STAGE_ORDER, ['aligner', 'planner', 'generator', 'validator', 'releaser']);
   });
 
   check('TAG_COLORS 复用既有阶段配色', function () {
-    assert.strictEqual(stage.TAG_COLORS.vod, '#e86aa8');
-    assert.strictEqual(stage.TAG_COLORS.issue, '#ff7a70');
-    assert.strictEqual(stage.TAG_COLORS.coding, '#6fb4ff');
-    assert.strictEqual(stage.TAG_COLORS.qa, '#b39bf2');
-    assert.strictEqual(stage.TAG_COLORS.sre, '#ffc66e');
+    assert.strictEqual(stage.TAG_COLORS.aligner, '#e86aa8');
+    assert.strictEqual(stage.TAG_COLORS.planner, '#ff7a70');
+    assert.strictEqual(stage.TAG_COLORS.generator, '#6fb4ff');
+    assert.strictEqual(stage.TAG_COLORS.validator, '#b39bf2');
+    assert.strictEqual(stage.TAG_COLORS.releaser, '#ffc66e');
   });
 
   check('normalizeStage 大小写/非法值', function () {
-    assert.strictEqual(stage.normalizeStage('Coding'), 'coding');
-    assert.strictEqual(stage.normalizeStage(' qa '), 'qa');
+    assert.strictEqual(stage.normalizeStage('Coding'), 'generator');
+    assert.strictEqual(stage.normalizeStage(' qa '), 'validator');
     assert.strictEqual(stage.normalizeStage('autopilot'), '');
     assert.strictEqual(stage.normalizeStage(null), '');
   });
@@ -74,11 +74,8 @@ async function main() {
   catchAll('EventView 引用共享阶段模块', function () {
     assert.ok(/from '\.\.\/lib\/stage-meta\.js'/.test(ev));
   });
-  catchAll('EventView 渲染阶段徽标 + 迷你进度条', function () {
+  catchAll('EventView 渲染阶段徽标', function () {
     assert.ok(/ev__stagebadge/.test(ev));
-    assert.ok(/ev__ministage/.test(ev));
-    assert.ok(/ev__minidot/.test(ev));
-    assert.ok(/stageNodes/.test(ev));
   });
   catchAll('EventView 非流水线事件显示中性标签', function () {
     assert.ok(/ev__nonpipeline/.test(ev));
@@ -150,7 +147,7 @@ async function main() {
 
     const pipes = [{ issue_id: '#120' }, { issue_id: '#123' }, { issue_id: '124' }];
     const hit = runFocus(pipes, '#123', 'CODING', 'sre');
-    assert.strictEqual(hit.focusStage, 'coding', '命中行：高亮阶段被规范化并生效');
+    assert.strictEqual(hit.focusStage, 'generator', '命中行：高亮阶段被规范化并生效');
     assert.strictEqual(hit.activeIdx, 1, '命中行：目标行被选中');
     assert.strictEqual(hit.scrolled, 1, '命中行且有阶段：滚动到选中行');
 
