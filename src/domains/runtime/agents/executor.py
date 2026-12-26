@@ -613,7 +613,6 @@ def _safe_terminate(proc, label: str = "", grace_seconds: float | None = None) -
 
 _LOG_TAIL_MAX_LINES = 50
 _LOG_TAIL_MAX_BYTES = 4096
-_OOM_KEYWORDS = ("out of memory", "oom-killer", "oom_reaper", "killed process")
 
 STDERR_TAIL_BYTES_DEFAULT = 2000
 
@@ -728,29 +727,31 @@ def _push_exit_tail(tail: list, line: str):
     cap_stdout_tail(tail)
 
 
-def _oom_kill_evidence() -> bool:
-    if not hasattr(os, "getpgid"):
-        return False
-    for cmd in (["dmesg"], ["journalctl", "-k", "--no-pager", "-n", "200"]):
-        try:
-            _out = subprocess.run(cmd, capture_output=True, timeout=5).stdout
-            _txt = _out.decode("utf-8", "replace").lower()
-            if any(k in _txt for k in _OOM_KEYWORDS):
-                return True
-        except Exception:
-            continue
-    for _path in ("/var/log/syslog", "/var/log/messages", "/var/log/kern.log"):
-        try:
-            with open(_path, "rb") as _f:
-                _f.seek(0, 2)
-                _size = _f.tell()
-                _f.seek(max(0, _size - _LOG_TAIL_MAX_BYTES))
-                _txt = _f.read().decode("utf-8", "replace").lower()
-            if any(k in _txt for k in _OOM_KEYWORDS):
-                return True
-        except Exception:
-            continue
-    return False
+def _verifiable_oom_evidence(termination_attr) -> "dict | None":
+    if not isinstance(termination_attr, dict):
+        return None
+    ctx = termination_attr.get("worker_context")
+    if not isinstance(ctx, dict):
+        return None
+    cg = ctx.get("cgroup")
+    if not isinstance(cg, dict):
+        return None
+    events = cg.get("memory_events")
+    if not isinstance(events, dict):
+        return None
+    oom_kill = events.get("oom_kill")
+    if isinstance(oom_kill, bool) or not isinstance(oom_kill, int):
+        return None
+    baseline = cg.get("oom_kill_baseline")
+    if isinstance(baseline, bool) or not isinstance(baseline, int):
+        return None
+    if oom_kill > baseline:
+        return {
+            "oom_kill": oom_kill - baseline,
+            "oom_kill_total": oom_kill,
+            "oom_kill_baseline": baseline,
+        }
+    return None
 
 
 def _attach_session_tmpdir_guard(env: dict, cwd: str, label: str) -> str:
@@ -2177,7 +2178,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 yield (evt_type, data)
         if done_ar is not None:
             _abrupt_notes = [e for e in (done.get("errors") or [])
-                             if e.startswith(("suspected OOM", "killed by SIGKILL"))]
+                             if e.startswith(("OOM kill (", "killed by SIGKILL"))]
             done = done_ar
             _retry_outcome = ("recovered" if done.get("exit_code", 0) == 0
                               else "still_failed")
@@ -2399,6 +2400,7 @@ class ExecutionContext:
         "_line_queue_lock",
         "_log_tail",
         "_now",
+        "_oom_kill_baseline",
         "_parsed",
         "_parsed_count",
         "_pgid",
@@ -2603,6 +2605,16 @@ def _run_once_stream(ctx):
     ctx.step_count = 0
     ctx._last_output = time.time()
     ctx._run_started_at = time.time()
+    try:
+        from src.domains.runtime.agents.termination_attribution import (
+            collect_cgroup_evidence)
+        _cg_start = collect_cgroup_evidence()
+        _events_start = _cg_start.get("memory_events")
+        ctx._oom_kill_baseline = (
+            _events_start.get("oom_kill")
+            if isinstance(_events_start, dict) else None)
+    except Exception:
+        ctx._oom_kill_baseline = None
     ctx._last_tool_call = None
     ctx._last_reasoning = None
     _reader_total = 0
@@ -3028,7 +3040,8 @@ def _run_once_terminal(ctx):
         ctx._termination_attr = build_termination_attribution(
             _attr_code,
             had_output=bool(ctx.full_text.strip()),
-            elapsed_seconds=time.time() - ctx._run_started_at)
+            elapsed_seconds=time.time() - ctx._run_started_at,
+            oom_kill_baseline=ctx._oom_kill_baseline)
 
     def _diag(text: str) -> None:
         ctx._final_errors.append(text)
@@ -3048,12 +3061,14 @@ def _run_once_terminal(ctx):
             _diag(f"{ctx.backend.name} exited rc={ctx._exit_code}")
         if ctx._exit_code != 0:
             if ctx._exit_code == -9:
-                if _oom_kill_evidence():
+                _oom_ev = _verifiable_oom_evidence(ctx._termination_attr)
+                if _oom_ev:
                     _diag(
-                        "suspected OOM (SIGKILL, kernel oom-killer evidence in system logs)")
+                        f"OOM kill (cgroup memory.events oom_kill={_oom_ev['oom_kill']} "
+                        f"delta, baseline={_oom_ev['oom_kill_baseline']}, "
+                        f"total={_oom_ev['oom_kill_total']})")
                 else:
-                    _diag(
-                        "killed by SIGKILL (no oom-killer evidence in system logs)")
+                    _diag("killed by SIGKILL")
             if not ctx.stderr_output.strip():
                 _tail_text = _redact("\n".join(ctx._log_tail), ctx._tokens)
                 if ctx._log_tail:
