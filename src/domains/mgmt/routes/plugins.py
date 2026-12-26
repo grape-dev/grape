@@ -13,41 +13,22 @@ from pydantic import BaseModel
 
 from src.api.deps import (get_current_user_or_api_key, require_admin,
                           require_no_session_token, require_org_member)
-from src.kernel.config import log, env_int
+from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
-from src.kernel.ttl_cache import TTLCache
 from src.kernel.plugin_scope import MARKET_SCOPE_BY_INSTALL
+from src.domains.mgmt.plugins.read_cache import (
+    PLUGIN_CATEGORY_CACHE,
+    PLUGIN_USAGE_CACHE,
+    invalidate_plugin_usage_cache,
+    plugin_categories as _cached_plugin_categories,
+    plugin_usage_map as _cached_plugin_usage_map,
+)
 from src.domains.mgmt.plugin_market.l0_adapter import validate_plugin_l0, l0_degraded_hint
 from src.domains.mgmt.plugin_market.security import certification_projection as _certification_projection
 from src.domains.mgmt.plugin_market.source_consistency import is_commit_sha40 as _is_commit_sha40
 from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/plugins", tags=["plugins"])
-
-# 数值口径（Issue #7861，架构守护 B2 五源登记；待决策清单见 docs/issue-7861/pending-values.md）：
-#   PLUGIN_CATEGORY_CACHE_TTL = 60s / 上界 600s <undecided: 分类表变更频率 + 命中率/陈旧容忍度测量>；
-#   PLUGIN_USAGE_CACHE_TTL    = 60s / 上界 600s <undecided: 节点 usage 聚合命中率/陈旧容忍度测量>。
-# 未实测前按占位值上线，env 可配且保留 10 倍上界防护；写路径失效见 invalidate_plugin_usage_cache /
-# pipeline_config.invalidate_scene_cache。
-PLUGIN_CATEGORY_CACHE = TTLCache(
-    "plugin-categories", ttl_provider=lambda: env_int("PLUGIN_CATEGORY_CACHE_TTL", 60, maximum=600))
-PLUGIN_USAGE_CACHE = TTLCache(
-    "plugin-usage", ttl_provider=lambda: env_int("PLUGIN_USAGE_CACHE_TTL", 60, maximum=600))
-
-
-def invalidate_plugin_usage_cache() -> None:
-    PLUGIN_USAGE_CACHE.invalidate()
-
-
-def _load_plugin_categories() -> list[dict]:
-    from src.kernel.session_manager import db, db_lock
-    with db_lock:
-        c = db.cursor()
-        rows = c.execute(
-            "SELECT id, name, slug, icon, order_num FROM grape_t_plugin_category "
-            "WHERE is_active=1 ORDER BY order_num, id").fetchall()
-    return [{"id": r[0], "name": r[1], "slug": r[2] or "", "icon": r[3] or "",
-             "order_num": r[4] or 0} for r in rows]
 
 MAX_EXTRACT_BYTES = int(os.environ.get("PLUGIN_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))
 MAX_UPLOAD_BYTES = int(os.environ.get("PLUGIN_MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
@@ -201,34 +182,7 @@ def _demote_other_active(c, name: str, scope: str, owner_id: str, keep_id: int) 
 
 
 def _list_plugin_categories() -> list[dict]:
-    return PLUGIN_CATEGORY_CACHE.get_or_compute("all", _load_plugin_categories)
-
-
-def _build_plugin_usage_map() -> dict:
-    from src.kernel.session_manager import db, db_lock
-    usage_map = {}
-    try:
-        with db_lock:
-            _uc = db.cursor()
-            _usage_rows = _uc.execute(
-                "SELECT nodes_json FROM devops_pipeline_scene").fetchall()
-        for _r in _usage_rows:
-            try:
-                _nodes = json.loads(_r[0]) if _r[0] else []
-            except Exception:
-                continue
-            for _n in (_nodes or []):
-                for _pn in ((_n.get("plugins") if isinstance(_n, dict) else None) or []):
-                    _pn = str(_pn).strip()
-                    if _pn:
-                        usage_map[_pn] = usage_map.get(_pn, 0) + 1
-    except Exception as _ue:
-        log.warning(f"plugins usage_map build failed: {_ue}")
-    return usage_map
-
-
-def _plugin_usage_map() -> dict:
-    return PLUGIN_USAGE_CACHE.get_or_compute("all", _build_plugin_usage_map)
+    return _cached_plugin_categories()
 
 
 def _get_plugin_category(category_id: "int | str") -> dict | None:
@@ -469,7 +423,7 @@ def list_plugins(user: dict = Depends(require_org_member), repo: str = "", scope
         except Exception:
             pass
 
-    usage_map = _plugin_usage_map()
+    usage_map = _cached_plugin_usage_map()
 
     liked_map = {}
     if plugin_ids and user.get("id"):

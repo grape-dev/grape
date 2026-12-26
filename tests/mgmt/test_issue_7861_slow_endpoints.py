@@ -12,6 +12,24 @@ os.environ["DEVOPS_DB_PATH"] = os.path.join(
 
 from src.kernel.session_manager import db, db_lock
 
+_TTL_ENVS = (
+    "PLUGIN_CATEGORY_CACHE_TTL",
+    "PLUGIN_USAGE_CACHE_TTL",
+    "SKILL_FEATURED_CACHE_TTL",
+    "SKILL_AGENT_STATS_CACHE_TTL",
+    "SKILL_AI_FILL_CACHE_TTL",
+    "SKILL_PLUGIN_SOURCE_CACHE_TTL",
+    "SKILL_CATEGORY_CACHE_TTL",
+    "CATEGORY_DICT_CACHE_TTL",
+    "SKILL_SCENE_STATS_CACHE_TTL",
+)
+
+
+@pytest.fixture(autouse=True)
+def _enable_7861_caches(monkeypatch):
+    for name in _TTL_ENVS:
+        monkeypatch.setenv(name, "60")
+
 
 class _CursorProbe:
     def __init__(self, inner, seen):
@@ -271,18 +289,24 @@ def test_skill_agent_stats_index_migration():
     assert "idx_skill_agent_stats" in names
 
 
-def test_skill_scenes_and_category_payload_cached():
+def test_skill_scenes_and_category_payload_cached(monkeypatch):
     import src.domains.mgmt.user.db as udb
     import src.domains.mgmt.routes.skills as S
 
+    seen = []
+    monkeypatch.setattr(udb, "_mg_db", _DbProbe(db, seen))
     udb.SKILL_SCENE_STATS_CACHE.invalidate()
     udb.CATEGORY_DICT_CACHE.invalidate()
-    misses_before = udb.SKILL_SCENE_STATS_CACHE.stats()["misses"]
     a = udb.batch_skill_scenes([786101, 786102])
+    scenes_sql_first = _sql_count(seen, "FROM scene_skill_ref")
+    assert scenes_sql_first == 1
+    assert any("sr.skill_id IN" in sql for sql in seen)
+    assert not any(
+        "FROM scene_skill_ref" in sql and "WHERE" not in sql for sql in seen)
     b = udb.batch_skill_scenes([786101, 786102])
     assert a == b
-    assert udb.SKILL_SCENE_STATS_CACHE.stats()["misses"] - misses_before == 1
-    assert udb.SKILL_SCENE_STATS_CACHE.stats()["hits"] >= 1
+    assert _sql_count(seen, "FROM scene_skill_ref") == scenes_sql_first
+    assert udb.SKILL_SCENE_STATS_CACHE.stats()["hits"] >= 2
 
     cat_misses_before = udb.CATEGORY_DICT_CACHE.stats()["misses"]
     p1 = S._skill_category_payload(0, 0)
@@ -290,6 +314,28 @@ def test_skill_scenes_and_category_payload_cached():
     assert p1 == p2
     assert udb.CATEGORY_DICT_CACHE.stats()["misses"] - cat_misses_before == 1
     assert udb.CATEGORY_DICT_CACHE.stats()["hits"] >= 1
+
+
+def test_skill_usage_stats_subset_filters_ids_and_caches(monkeypatch):
+    import src.domains.mgmt.user.db as udb
+
+    seen = []
+    monkeypatch.setattr(udb, "_mg_db", _DbProbe(db, seen))
+    udb.SKILL_SCENE_STATS_CACHE.invalidate()
+    a = udb.get_skill_usage_stats([786101, 786102])
+    usage_sql = [sql for sql in seen if "FROM scene_skill_ref" in sql]
+    assert len(usage_sql) == 1
+    assert "WHERE sr.skill_id IN" in usage_sql[0]
+    assert "WHERE" in usage_sql[0]
+    b = udb.get_skill_usage_stats([786101, 786102])
+    assert a == b
+    assert _sql_count(seen, "FROM scene_skill_ref") == 1
+    assert udb.SKILL_SCENE_STATS_CACHE.stats()["hits"] >= 2
+
+    udb.get_skill_usage_stats()
+    full_sql = [sql for sql in seen if "FROM scene_skill_ref" in sql][-1]
+    assert "WHERE sr.skill_id IN" not in full_sql
+    assert _sql_count(seen, "FROM scene_skill_ref") == 2
 
 
 def test_plugin_source_map_cached(monkeypatch):
@@ -349,3 +395,122 @@ def test_ai_fill_cached_by_content_and_instruction(monkeypatch):
     fourth = asyncio.run(S.ai_fill_skill_meta(786101, {"instruction": "简洁"}, user=user))
     assert calls["llm"] == 3
     assert fourth != first
+
+def test_ttl_caches_disabled_when_env_unset(monkeypatch, plugins_cache_clean, seed_7861_plugins):
+    from src.domains.mgmt.routes import plugins as P
+    from src.domains.mgmt.plugins import read_cache as RC
+
+    for name in _TTL_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    seen = []
+    monkeypatch.setattr("src.kernel.session_manager.db", _DbProbe(db, seen))
+    hits_before = RC.PLUGIN_USAGE_CACHE.stats()["hits"]
+    user = {"id": "7861001", "org_id": 0}
+    P.list_plugins(user=user)
+    P.list_plugins(user=user)
+    assert _sql_count(seen, "SELECT nodes_json FROM devops_pipeline_scene") == 2
+    assert _sql_count(seen, "FROM grape_t_plugin_category") == 2
+    stats = RC.PLUGIN_USAGE_CACHE.stats()
+    assert stats["enabled"] is False
+    assert stats["ttl_seconds"] == 0
+    assert stats["hits"] == hits_before
+    assert stats["entries"] == 0
+
+
+def test_agent_stats_failure_logged_and_not_cached(monkeypatch, caplog):
+    import src.domains.mgmt.routes.skills as S
+    import src.domains.runtime.public as rt
+
+    S.SKILL_AGENT_STATS_CACHE.invalidate()
+    calls = {"n": 0}
+
+    def _counts(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("db down")
+        return [("coding", 4)]
+
+    monkeypatch.setattr(rt, "skill_agent_counts", _counts)
+    user = {"id": "7861001", "auth_type": "jwt"}
+    with caplog.at_level("WARNING"):
+        first = S.get_agent_stats(user=user)
+    assert first == {"total": 0, "agents": []}
+    assert any("agent_stats query failed" in rec.getMessage() for rec in caplog.records)
+    assert S.SKILL_AGENT_STATS_CACHE.stats()["entries"] == 0
+    second = S.get_agent_stats(user=user)
+    assert second == {"total": 4, "agents": [{"agent_type": "coding", "count": 4}]}
+    assert calls["n"] == 2
+    third = S.get_agent_stats(user=user)
+    assert third == second
+    assert calls["n"] == 2
+
+
+def test_agent_installed_refresh_recontract_and_prompt(monkeypatch):
+    import src.domains.mgmt.routes.plugins_agent as PA
+    import src.domains.runtime.engine.plugin_state as ps
+    from src.kernel import prompt_builder as pb
+
+    ps.invalidate_plugin_cache()
+    state = {"plugins": [{"name": "demo-v1", "status": "installed"}]}
+    monkeypatch.setattr(ps, "_read_disabled_plugin_names", lambda *a, **k: set())
+    monkeypatch.setattr(ps, "get_installed_plugins",
+                        lambda *a, **k: list(state["plugins"]))
+    monkeypatch.setattr(ps, "get_declared_plugins", lambda *a, **k: [])
+    user = {"id": "7861001", "auth_type": "session_token", "repo_key": "",
+            "agent_type": "coding", "session_key": "sk-7861"}
+    first = PA.installed_plugins(user=user)
+    assert [p["name"] for p in first["plugins"]] == ["demo-v1"]
+
+    state["plugins"] = [{"name": "demo-v2", "status": "installed"}]
+    cached = PA.installed_plugins(user=user)
+    assert [p["name"] for p in cached["plugins"]] == ["demo-v1"]
+    refreshed = PA.installed_plugins(refresh=True, user=user)
+    assert [p["name"] for p in refreshed["plugins"]] == ["demo-v2"]
+    again = PA.installed_plugins(user=user)
+    assert [p["name"] for p in again["plugins"]] == ["demo-v2"]
+
+    monkeypatch.setattr(pb._plugins, "collect_plugin_capabilities", lambda *a, **k: [])
+    section = pb._build_plugin_capability_section("gitcode:o/r")
+    assert "/api/plugins/agent/installed?refresh=true" in section
+
+
+def test_ttl_cache_metrics_and_stats_export(monkeypatch, caplog):
+    from prometheus_client import CollectorRegistry
+    from src.domains.insight import observability as obs
+    from src.kernel import ttl_cache_metrics as tm
+    from src.kernel.ttl_cache import TTLCache, all_stats
+
+    reg = CollectorRegistry()
+    assert tm.install(reg) is True
+    cache = TTLCache("metric-probe-7861", lambda: 60)
+    assert cache.get_or_compute("k", lambda: {"v": 1}) == {"v": 1}
+    assert cache.get_or_compute("k", lambda: {"v": 2}) == {"v": 1}
+    assert cache.invalidate() == 1
+    assert reg.get_sample_value("grape_ttl_cache_hits_total",
+                                {"cache": "metric-probe-7861"}) == 1.0
+    assert reg.get_sample_value("grape_ttl_cache_misses_total",
+                                {"cache": "metric-probe-7861"}) == 1.0
+    assert reg.get_sample_value("grape_ttl_cache_invalidations_total",
+                                {"cache": "metric-probe-7861"}) == 1.0
+    assert reg.get_sample_value("grape_ttl_cache_entries",
+                                {"cache": "metric-probe-7861"}) == 0.0
+    assert reg.get_sample_value("grape_ttl_cache_ttl_seconds",
+                                {"cache": "metric-probe-7861"}) == 60.0
+    stats = cache.stats()
+    assert stats["invalidations"] == 1
+    assert stats["entries"] == 0
+    assert stats["ttl_seconds"] == 60
+    assert stats["enabled"] is True
+    assert any(item["name"] == "metric-probe-7861" for item in all_stats())
+
+    from src.domains.mgmt.plugins import read_cache as RC
+    RC.PLUGIN_USAGE_CACHE.invalidate()
+    assert obs.registry.get_sample_value(
+        "grape_ttl_cache_invalidations_total", {"cache": "plugin-usage"}) is not None
+
+    bad = TTLCache("bad-ttl-7861", lambda: (_ for _ in ()).throw(ValueError("bad")))
+    with caplog.at_level("WARNING"):
+        with pytest.raises(ValueError):
+            bad.invalidate()
+    assert any("ttl_cache_invalidate_failed" in rec.getMessage()
+               for rec in caplog.records)

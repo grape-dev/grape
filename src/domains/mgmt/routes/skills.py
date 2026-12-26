@@ -45,21 +45,21 @@ SESSION_SCOPE_NOT_REPO_ERROR = "REPO_SCOPE_NOT_SESSION_WRITABLE"
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
-from src.kernel.ttl_cache import TTLCache
+from src.kernel.ttl_cache import TTLCache, env_ttl_seconds
 
-# 数值口径（Issue #7861，架构守护 B2 五源登记；待决策清单见 docs/issue-7861/pending-values.md）：
-#   SKILL_FEATURED_CACHE_TTL    = 30s / 上界 300s <undecided: 精选页命中率/陈旧容忍度测量>；
-#   SKILL_AGENT_STATS_CACHE_TTL = 30s / 上界 300s <undecided: agent-stats 命中率/陈旧容忍度测量>；
-#   SKILL_AI_FILL_CACHE_TTL     = 600s / 上界 3600s <undecided: ai-fill 重复请求率/陈旧容忍度测量>。
-# 未实测前按占位值上线，env 可配且保留 10 倍上界防护（ai-fill 为 6 倍上界）。
 SKILL_FEATURED_CACHE = TTLCache(
-    "skills-featured", ttl_provider=lambda: env_int("SKILL_FEATURED_CACHE_TTL", 30, maximum=300))
+    "skills-featured",
+    ttl_provider=lambda: env_ttl_seconds("SKILL_FEATURED_CACHE_TTL"),
+)
 SKILL_AGENT_STATS_CACHE = TTLCache(
-    "skill-agent-stats", ttl_provider=lambda: env_int("SKILL_AGENT_STATS_CACHE_TTL", 30, maximum=300))
+    "skill-agent-stats",
+    ttl_provider=lambda: env_ttl_seconds("SKILL_AGENT_STATS_CACHE_TTL"),
+)
 AI_FILL_CACHE = TTLCache(
-    "skill-ai-fill", ttl_provider=lambda: env_int("SKILL_AI_FILL_CACHE_TTL", 600, maximum=3600))
+    "skill-ai-fill",
+    ttl_provider=lambda: env_ttl_seconds("SKILL_AI_FILL_CACHE_TTL"),
+)
 
-# 解压后总大小上限（zip 炸弹防护，见 obs-skill-storage-design.md §7）
 MAX_EXTRACT_BYTES = env_int("SKILL_MAX_EXTRACT_BYTES", 100 * 1024 * 1024,
                             why="zip 解压后总字节上限（zip 炸弹防护，见 obs-skill-storage-design.md §7）")
 # CS3-08 整改（PR #2871）：与接管侧 SKILL_ZIP_MAX_BYTES 共用同一解析（config.env_int），
@@ -167,7 +167,6 @@ def _resolve_repo_key(repo: str, strict: bool = False) -> str:
     return rk
 
 def _skill_category_payload(cat_l1_id: int = 0, cat_l2_id: int = 0) -> dict:
-    """分类路径 {l1, l2}（Issue #2761）。"""
     from src.domains.mgmt.user.db import list_category_dict, category_path_from_map
     cat_map = {c["id"]: c for c in list_category_dict("")}
     return category_path_from_map(cat_map, int(cat_l1_id or 0), int(cat_l2_id or 0))
@@ -1069,6 +1068,7 @@ def _load_featured_skill_items(limit: int) -> list[dict]:
     skill_ids = [s["id"] for s in skills]
     usage_stats = get_skill_usage_stats(skill_ids) if skill_ids else {}
     scenes_map = batch_skill_scenes(skill_ids) if skill_ids else {}
+    # 批量查分类名称
     cat_map = {}
     try:
         for cat in list_skill_categories():
@@ -1076,7 +1076,7 @@ def _load_featured_skill_items(limit: int) -> list[dict]:
     except Exception:
         pass
     for s in skills:
-        s["name"] = s["skill_name"]
+        s["name"] = s["skill_name"]  # 前端用 name 字段
         s["scope"] = "official"
         s["liked_by_me"] = False
         stats = usage_stats.get(s["id"], {})
@@ -1102,7 +1102,6 @@ def _load_featured_skill_items(limit: int) -> list[dict]:
 
 @router.get("/featured", operation_id="skills_featured", summary="List featured skills", description="Featured skills: is_featured=1 official skills ordered by like_count desc (default limit 5).")
 def list_featured_skills(user: dict = Depends(get_current_user_or_api_key), limit: int = 0):
-    """精选技能：is_featured=1 的 official 技能，按 like_count 降序。limit=0 时默认 5"""
     from src.domains.mgmt.user.db import batch_skill_liked
 
     limit_n = limit if limit > 0 else 5
@@ -1131,21 +1130,21 @@ def get_agent_stats(user: dict = Depends(get_current_user_or_api_key), scope: st
     if scope == "repo" and not repo:
         return {"total": 0, "agents": []}
 
-    agents = []
-    total = 0
-    # 可见范围条件与列表接口同一套（owner 域）
-    def _load_agent_counts():
-        try:
-            return [{"agent_type": r[0] or "", "count": r[1]} for r in
-                    _rt_skills.skill_agent_counts(scope=scope, user_id=user.get("id"),
-                                                  repo_key=repo_key)]
-        except Exception:
-            return []
-
     key = (scope, str(user.get("id") or ""), repo_key)
-    agents = SKILL_AGENT_STATS_CACHE.get_or_compute(key, _load_agent_counts)
-    for r in agents:
-        total += r["count"]
+    agents = SKILL_AGENT_STATS_CACHE.get(key)
+    if agents is None:
+        try:
+            agents = [{"agent_type": r[0] or "", "count": r[1]} for r in
+                      _rt_skills.skill_agent_counts(scope=scope, user_id=user.get("id"),
+                                                     repo_key=repo_key)]
+        except Exception as exc:
+            logger.warning(
+                "skills: agent_stats query failed (scope=%s user=%s repo=%s err=%s)",
+                scope, user.get("id"), repo_key, type(exc).__name__)
+            agents = []
+        else:
+            SKILL_AGENT_STATS_CACHE.set(key, agents)
+    total = sum(r["count"] for r in agents)
     return {"total": total, "agents": agents}
 
 @router.get("/stats", operation_id="skills_stats", summary="Skill usage stats (scene/repo aggregation)", description="Skill usage stats aggregated from scene_skill_ref: {skill_name: {scene_count, repo_count}}.")
@@ -3129,8 +3128,6 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
     cached_meta = AI_FILL_CACHE.get(cache_key)
     if cached_meta is not None:
         return cached_meta
-    # Issue #6776：提示词/LLM/规整/分类校验统一走 generate_skill_meta，
-    # 批量脚本与详情页「全部重新生成」共用同一内核（同源可断言）。
     meta, _fill_meta = await asyncio.to_thread(
         generate_skill_meta, content, cat_tree, instruction=instruction)
     if not meta:

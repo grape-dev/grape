@@ -121,12 +121,33 @@ def invalidate_scene_cache(scene_id: str = "", repo_key: str = ""):
     except Exception as exc:
         log.warning("invalidate runtime scene_cache failed: %s", exc)
     try:
-        from src.domains.mgmt.routes.plugins import invalidate_plugin_usage_cache
+        from src.domains.mgmt.plugins.read_cache import invalidate_plugin_usage_cache
         invalidate_plugin_usage_cache()
+    except Exception as exc:
+        log.warning(
+            "invalidate plugin usage cache failed: %s",
+            exc,
+            extra={
+                "event": "ttl_cache_invalidate_failed",
+                "cache": "plugin-usage",
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:200],
+            },
+        )
+    try:
         from src.domains.mgmt.user.db import invalidate_skill_scene_caches
         invalidate_skill_scene_caches()
-    except Exception as exc:  # noqa: BLE001 - 失效失败仅告警，TTL 兜底
-        log.warning("invalidate derived read caches failed: %s", exc)
+    except Exception as exc:
+        log.warning(
+            "invalidate skill scene stats cache failed: %s",
+            exc,
+            extra={
+                "event": "ttl_cache_invalidate_failed",
+                "cache": "skill-scene-stats",
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:200],
+            },
+        )
 
 
 def _db():

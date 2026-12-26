@@ -21,22 +21,23 @@ from src.domains.runtime import public as _rt
 # grape_t_repo_credentials 归 insight（不是 runtime）：仓库凭据唯一权威读写口在该域 public
 from src.domains.insight import public as _insight_public
 
-from src.kernel.config import log, env_int
+from src.kernel.config import log
 from src.kernel.db_lock_metrics import LockAcquireTimeout
 from src.kernel.tags import MAX_TAGS, encode_tags, parse_tags
-from src.kernel.ttl_cache import TTLCache
+from src.kernel.ttl_cache import TTLCache, env_ttl_seconds
 
-# 数值口径（Issue #7861，架构守护 B2 五源登记；待决策清单见 docs/issue-7861/pending-values.md）：
-#   SKILL_CATEGORY_CACHE_TTL   = 60s / 上界 600s <undecided: 技能分类变更频率与命中率/陈旧容忍度测量>；
-#   CATEGORY_DICT_CACHE_TTL    = 60s / 上界 600s <undecided: 分类字典命中率/陈旧容忍度测量>；
-#   SKILL_SCENE_STATS_CACHE_TTL = 30s / 上界 300s <undecided: 场景映射命中率/陈旧容忍度测量>。
-# 未实测前按占位值上线，env 可配且保留 10 倍上界防护；场景写路径经 invalidate_scene_cache 失效。
 SKILL_CATEGORY_CACHE = TTLCache(
-    "skill-categories", ttl_provider=lambda: env_int("SKILL_CATEGORY_CACHE_TTL", 60, maximum=600))
+    "skill-categories",
+    ttl_provider=lambda: env_ttl_seconds("SKILL_CATEGORY_CACHE_TTL"),
+)
 CATEGORY_DICT_CACHE = TTLCache(
-    "category-dict", ttl_provider=lambda: env_int("CATEGORY_DICT_CACHE_TTL", 60, maximum=600))
+    "category-dict",
+    ttl_provider=lambda: env_ttl_seconds("CATEGORY_DICT_CACHE_TTL"),
+)
 SKILL_SCENE_STATS_CACHE = TTLCache(
-    "skill-scene-stats", ttl_provider=lambda: env_int("SKILL_SCENE_STATS_CACHE_TTL", 30, maximum=300))
+    "skill-scene-stats",
+    ttl_provider=lambda: env_ttl_seconds("SKILL_SCENE_STATS_CACHE_TTL"),
+)
 
 
 def invalidate_skill_scene_caches() -> None:
@@ -2348,10 +2349,10 @@ def get_global_bot_credential() -> tuple[str, str]:
 def get_managed_repo_keys(user_id) -> set:
     with db_lock:
         c = _mg_db.cursor()
-        rows = c.execute(
+        rows = list(c.execute(
             "SELECT u.repo_key FROM user_repos u "
             "JOIN managed_repos m ON m.repo_key=u.repo_key "
-            "WHERE u.user_id=?", (user_id,)).fetchall()
+            "WHERE u.user_id=?", (user_id,)))
     return {r[0] for r in rows if r and r[0]}
 
 
@@ -7372,24 +7373,55 @@ def _load_skill_usage_stats_all() -> dict[int, dict]:
         return {r[0]: {"scene_count": r[1], "repo_count": r[2]} for r in c.fetchall()}
 
 
+def _load_skill_usage_stats_subset(skill_ids: list[int]) -> dict[int, dict]:
+    with db_lock:
+        c = _mg_db.cursor()
+        placeholders = ",".join(["?"] * len(skill_ids))
+        c.execute(
+            f"SELECT sr.skill_id, "
+            f"COUNT(DISTINCT sr.scene_id) AS scene_count, "
+            f"COUNT(DISTINCT d.id) AS repo_count "
+            f"FROM scene_skill_ref sr "
+            f"LEFT JOIN devops_pipeline_scene d ON sr.scene_id = d.market_scene_id "
+            f"WHERE sr.skill_id IN ({placeholders}) "
+            f"GROUP BY sr.skill_id",
+            skill_ids,
+        )
+        return {r[0]: {"scene_count": r[1], "repo_count": r[2]} for r in c.fetchall()}
+
+
 def get_skill_usage_stats(skill_ids: list[int] | None = None) -> dict[int, dict]:
-    all_stats = SKILL_SCENE_STATS_CACHE.get_or_compute("usage", _load_skill_usage_stats_all)
     if not skill_ids:
-        return all_stats
-    return {sid: all_stats[sid] for sid in skill_ids if sid in all_stats}
+        return SKILL_SCENE_STATS_CACHE.get_or_compute(
+            "usage:all", _load_skill_usage_stats_all)
+    unique_ids = list(dict.fromkeys(skill_ids))
+    result: dict[int, dict] = {}
+    missing: list[int] = []
+    for sid in unique_ids:
+        cached = SKILL_SCENE_STATS_CACHE.get(f"usage:{sid}")
+        if cached is None:
+            missing.append(sid)
+        elif cached:
+            result[sid] = cached
+    if missing:
+        rows = _load_skill_usage_stats_subset(missing)
+        for sid in missing:
+            stats = rows.get(sid, {})
+            SKILL_SCENE_STATS_CACHE.set(f"usage:{sid}", stats)
+            if stats:
+                result[sid] = stats
+    return result
 
 
-def get_skill_scenes(skill_id: int) -> list[dict]:
-    return batch_skill_scenes([skill_id]).get(skill_id, [])
-
-
-def _load_skill_scenes_all() -> dict[int, list[dict]]:
+def _load_skill_scenes_subset(skill_ids: list[int]) -> dict[int, list[dict]]:
+    placeholders = ",".join(["?"] * len(skill_ids))
     with db_lock:
         c = _mg_db.cursor()
         c.execute(
-            "SELECT sr.skill_id, sm.id, sm.name, sm.display_name FROM scene_skill_ref sr "
-            "JOIN scene_market sm ON sr.scene_id = sm.id "
-            "WHERE sm.is_active=1"
+            f"SELECT sr.skill_id, sm.id, sm.name, sm.display_name FROM scene_skill_ref sr "
+            f"JOIN scene_market sm ON sr.scene_id = sm.id "
+            f"WHERE sr.skill_id IN ({placeholders}) AND sm.is_active=1",
+            skill_ids,
         )
         rows = c.fetchall()
     result: dict[int, list[dict]] = {}
@@ -7399,11 +7431,29 @@ def _load_skill_scenes_all() -> dict[int, list[dict]]:
     return result
 
 
+def get_skill_scenes(skill_id: int) -> list[dict]:
+    return batch_skill_scenes([skill_id]).get(skill_id, [])
+
+
 def batch_skill_scenes(skill_ids: list[int]) -> dict[int, list[dict]]:
     if not skill_ids:
         return {}
-    all_map = SKILL_SCENE_STATS_CACHE.get_or_compute("scenes", _load_skill_scenes_all)
-    return {sid: all_map.get(sid, []) for sid in skill_ids}
+    unique_ids = list(dict.fromkeys(skill_ids))
+    result: dict[int, list[dict]] = {}
+    missing: list[int] = []
+    for sid in unique_ids:
+        cached = SKILL_SCENE_STATS_CACHE.get(f"scenes:{sid}")
+        if cached is None:
+            missing.append(sid)
+        else:
+            result[sid] = cached
+    if missing:
+        rows = _load_skill_scenes_subset(missing)
+        for sid in missing:
+            scenes = rows.get(sid, [])
+            SKILL_SCENE_STATS_CACHE.set(f"scenes:{sid}", scenes)
+            result[sid] = scenes
+    return {sid: result.get(sid, []) for sid in skill_ids}
 
 def get_scene_repo_count(market_scene_id: int) -> int:
     """统计某场景的在用仓库数（Issue #6577：按 DISTINCT repo_key 口径）"""
