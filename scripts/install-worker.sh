@@ -2048,6 +2048,23 @@ fi
 hermes_model_gate || log "Warning: model gate internal error (ignored, install continues; see Issue #4526)"
 
 _db_schema_check || fail "Worker runtime database schema self-check failed (missing or drifted distributed_locks / branch_guard_state); install/upgrade aborted before stopping the old worker, see the recovery fix above"
+pwsh_unit_path_suffix() {
+  local _home="${PWSH_HOME:-/opt/pwsh}"
+  [ -d "$_home" ] || return 0
+  printf ':%s' "$_home"
+}
+provision_pwsh_toolchain() {
+  local _home="${PWSH_HOME:-/opt/pwsh}"
+  local _link="${PWSH_LINK:-/usr/local/bin/pwsh}"
+  [ -x "$_home/pwsh" ] || return 0
+  if ln -sf "$_home/pwsh" "$_link" 2>/dev/null; then
+    log "Linked $_link -> $_home/pwsh (pwsh toolchain; PATH baseline injection still primary)"
+  else
+    log "Warning: cannot link $_link -> $_home/pwsh (best-effort: non-root or read-only fs; PATH baseline injection still applies)"
+  fi
+  return 0
+}
+provision_pwsh_toolchain
 
 # ===== 6. 生成启动脚本并启动（Issue #3418：只作用于本实例）=====
 # _has_systemd 已在第 0 节定义（容器环境 PID 1 非 systemd → root 也回退 nohup）。
@@ -2130,8 +2147,9 @@ Restart=$_RESTART_POLICY
 RestartSec=5
 LimitNOFILE=524288
 Environment=PYTHONUNBUFFERED=1
-Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$(pwsh_unit_path_suffix)
 ExecStartPre=-/bin/sh -c '"$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" --dir "\$\${DEVOPS_WORKSPACE_DIR:-\$HOME/grape-workspaces}" 2>&1 | sed "s/^/[go-probe] /"'
+ExecStartPre=-$INSTALL_DIR/scripts/pwsh_toolchain_probe.sh
 # Issue #4479：systemd 会继承管理器/EnvironmentFile 里的 PYTHONHOME/PYTHONPATH，
 # 异版本 PYTHONHOME 让 worker 与 agent 里的 grape 启动即 SRE module mismatch。
 # UnsetEnvironment 在 fork 出的进程里移除这两个变量（systemd >= 235）。
@@ -2342,6 +2360,9 @@ unset PYTHONPATH
 # Issue #4479：异版本 PYTHONHOME 会让 venv 解释器加载错标准库（SRE module mismatch）。
 unset PYTHONHOME
 export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.local/npm-global/bin:\$HOME/.local/share/pnpm:/usr/local/go/bin:\$PATH"
+if [ -d /opt/pwsh ]; then
+  export PATH="\$PATH:/opt/pwsh"
+fi
 # 容器/无 systemd 的 root 回退路径同样会撞 agent.py 的 root 引擎守卫（exit 78）：
 # 按 euid 放行；非 root 安装不受影响（守卫只在 root 下生效）。
 if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
@@ -2349,6 +2370,10 @@ if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
 # 目录实例——模板脚本本就位于安装目录内，读侧脚本位置派生口径同效，双保险）。
 ${_FACT_EXPORT_LINE}
 set -a; . "$ENV_FILE"; set +a
+if [ -f "$INSTALL_DIR/scripts/pwsh_toolchain_probe.sh" ]; then
+  . "$INSTALL_DIR/scripts/pwsh_toolchain_probe.sh"
+  pwsh_toolchain_probe
+fi
 # Issue #5370：每次启动自愈 codearts 安装器 wrapper 的 KERNEL_DATA_DIR 行
 # （codearts 重装/镜像重建会覆盖为无条件 export）。单一实现：
 # scripts/codearts_cli_data_provision.sh（与 systemd ExecStartPre 同源）。

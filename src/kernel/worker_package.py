@@ -95,6 +95,7 @@ MANIFEST = [
     "scripts/install-codegraph.sh",
     "scripts/codearts_cli_data_provision.sh",
     "scripts/go_toolchain_probe.py",
+    "scripts/pwsh_toolchain_probe.sh",
 ]
 
 _DEFAULT_MANIFEST = MANIFEST
