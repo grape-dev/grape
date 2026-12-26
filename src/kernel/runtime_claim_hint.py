@@ -14,8 +14,6 @@ from __future__ import annotations
 import os
 from typing import Any
 
-# 4 条 v1 数字 id 认领路径：claim 与 claim-by-tag 是旧 worker 的实际调用，
-# claim-bound / claim-by-tag-bound 是同族变体（#520 引入），漏一条就是同一类故障。
 V1_CLAIM_ROUTES: tuple[str, ...] = (
     "/api/runtime/runtimes/{runtime_id}/tasks/claim",
     "/api/runtime/runtimes/{runtime_id}/tasks/claim-bound",
@@ -25,9 +23,6 @@ V1_CLAIM_ROUTES: tuple[str, ...] = (
 
 MGMT_RUNTIME_CLAIM_ERROR_CODE = "RUNTIME_CLAIM_NOT_ROUTED"
 
-# worker 进程的默认直连地址，取路由契约探针的生产端口口径（worker=8083）。
-# 网关模板 deploy/nginx-grape*.conf 的 worker upstream 是本机测试端口（38082/38083），
-# 与实际部署端口不一致时由 GRAPE_WORKER_URL 指定，缺省值只对得上生产口径。
 DEFAULT_WORKER_URL = "http://127.0.0.1:8083"
 
 

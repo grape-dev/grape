@@ -130,3 +130,23 @@ def test_deploy_templates_route_all_v1_claim_paths_to_worker(conf_name):
     r = _run(["--conf", str(DEPLOY / conf_name)],
              {"GRAPE_PROBE_PORTS": "mgmt=39981,event=39982,worker=39983,insight=39984"})
     assert "claim-route-drift" not in r.stdout, r.stdout
+
+
+def test_probe_accepts_digit_id_claim_conf(tmp_path, four_role_stubs):
+    m, e, w, i = (four_role_stubs[r] for r in ("mgmt", "event", "worker", "insight"))
+    conf = tmp_path / "nginx.conf"
+    conf.write_text(
+        f"upstream grape_server {{\n    server 127.0.0.1:{m};\n}}\n"
+        f"upstream grape_event_server {{\n    server 127.0.0.1:{e};\n}}\n"
+        f"upstream grape_worker_server {{\n    server 127.0.0.1:{w};\n}}\n"
+        f"upstream grape_insight_server {{\n    server 127.0.0.1:{i};\n}}\n"
+        "server {\n    listen 443;\n"
+        "    location ~ ^/api/runtime/runtimes/[0-9]+/tasks/(claim|claim-bound|claim-by-tag/[^/]+|claim-by-tag-bound/[^/]+)$ {\n"
+        "        proxy_pass http://grape_worker_server;\n    }\n"
+        "    location / {\n        proxy_pass http://grape_server;\n    }\n}\n",
+        encoding="utf-8",
+    )
+    r = _run(["--conf", str(conf)],
+             {"GRAPE_PROBE_PORTS": f"mgmt={m},event={e},worker={w},insight={i}"})
+    assert r.returncode == 0, r.stdout
+    assert "claim-route-drift" not in r.stdout

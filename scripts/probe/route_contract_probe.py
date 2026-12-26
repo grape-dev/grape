@@ -243,7 +243,7 @@ def main() -> int:
     if not all_paths:
         problems.append({"kind": "liveness", "detail": "四进程路由表全为空，探针无法判定"})
     for path in CLAIM_ROUTES:
-        target, why = pick(path, rules, ports, upstreams)
+        target, why = pick(concrete(path), rules, ports, upstreams)
         if target == -1:
             problems.append({"kind": "claim-route-drift", "path": path,
                              "nginx_to": None, "role": "?", "expected_role": CLAIM_ROLE,

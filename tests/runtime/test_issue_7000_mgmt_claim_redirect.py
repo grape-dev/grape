@@ -45,7 +45,7 @@ def test_mgmt_claim_post_returns_structured_405(client, url):
     assert r.status_code == 405, r.text
     body = json.loads(r.text)
     assert body["error_code"] == runtime_claim_hint.MGMT_RUNTIME_CLAIM_ERROR_CODE
-    assert body["requested_path"] in runtime_claim_hint.V1_CLAIM_ROUTES
+    assert body["requested_path"] == url
     assert body["worker_upstream"].startswith("http")
     assert "/uid/{engine_uid}/tasks/claim" in body["alternative"]
 

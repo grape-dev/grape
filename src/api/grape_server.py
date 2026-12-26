@@ -624,16 +624,16 @@ from src.kernel.runtime_claim_hint import (
 )
 
 
-def _runtime_claim_hint(requested_path: str):
-    async def _hint():
+def _runtime_claim_hint():
+    async def _hint(request: Request):
         from fastapi.responses import JSONResponse
         return JSONResponse(status_code=405,
-                            content=_build_runtime_claim_redirect(requested_path))
+                            content=_build_runtime_claim_redirect(request.url.path))
     return _hint
 
 
 for _claim_path in _V1_CLAIM_ROUTES:
-    app.add_api_route(_claim_path, _runtime_claim_hint(_claim_path),
+    app.add_api_route(_claim_path, _runtime_claim_hint(),
                       methods=["POST"], include_in_schema=False)
 _RUNTIME_VIEW_OPS = {
     (str(m).upper(), r.path)
