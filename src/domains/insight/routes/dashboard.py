@@ -1197,7 +1197,6 @@ def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_
             warnings.append(f"日志来源缺失: {filepath}")
             return []
         meta["present"] = True
-        meta["readable"] = True
         files_read.append(filepath)
         out = []
         truncated = False
@@ -1220,6 +1219,7 @@ def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_
         except Exception:
             warnings.append(f"日志来源不可读: {filepath}")
             return []
+        meta["readable"] = True
         meta["entries_read"] = len(out)
         meta["truncated"] = truncated
         if truncated:
