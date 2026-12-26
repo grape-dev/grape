@@ -1682,7 +1682,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             _snapshot_env.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(_snapshot_env, evt, repo_key, agent_type)
-        _sync_event_a2a_baseline_payload(_snapshot_env, evt, seq, repo_key)
+        _persist_event_a2a_baseline_payload(_snapshot_env, evt, seq, repo_key)
         _inject_qa_action_env(_snapshot_env, agent_type, _direct_event_type, evt)
         if str(evt.get("_soul") or "").strip() and not str(skill_name or "").strip():
             _snapshot_env["GRAPE_SOUL_NODE"] = "1"
@@ -2965,14 +2965,19 @@ def _resolve_dispatch_scene_id(repo_key: str, issue_id: str = "",
     return "", ""
 
 
-def _event_payload_work_branch(evt: dict | None) -> str:
+def _event_a2a_payload(evt: dict | None) -> dict:
     if not isinstance(evt, dict):
-        return ""
+        return {}
     _event_type = str(evt.get("type") or evt.get("event_type") or "").strip().lower()
     if _event_type not in ("a2a_event", "cross_scene_handoff"):
-        return ""
+        return {}
     _payload = evt.get("payload")
-    if not isinstance(_payload, dict):
+    return _payload if isinstance(_payload, dict) else {}
+
+
+def _event_payload_work_branch(evt: dict | None) -> str:
+    _payload = _event_a2a_payload(evt)
+    if not _payload:
         return ""
     _wb = str(_payload.get("work_branch") or "").strip()
     if _wb:
@@ -2984,13 +2989,8 @@ def _event_payload_work_branch(evt: dict | None) -> str:
 
 
 def _event_payload_source_scene(evt: dict | None) -> str:
-    if not isinstance(evt, dict):
-        return ""
-    _event_type = str(evt.get("type") or evt.get("event_type") or "").strip().lower()
-    if _event_type not in ("a2a_event", "cross_scene_handoff"):
-        return ""
-    _payload = evt.get("payload")
-    if not isinstance(_payload, dict):
+    _payload = _event_a2a_payload(evt)
+    if not _payload:
         return ""
     _sid = str(_payload.get("source_scene_id") or "").strip()
     if _sid:
@@ -3001,15 +3001,12 @@ def _event_payload_source_scene(evt: dict | None) -> str:
     return ""
 
 
-def _sync_event_a2a_baseline_payload(env_extra: dict, evt: dict | None,
+def _persist_event_a2a_baseline_payload(env_extra: dict, evt: dict | None,
                                      seq, repo_key: str = "") -> None:
-    if not isinstance(evt, dict) or not seq:
+    if not seq:
         return
-    _event_type = str(evt.get("type") or evt.get("event_type") or "").strip().lower()
-    if _event_type not in ("a2a_event", "cross_scene_handoff"):
-        return
-    _payload = evt.get("payload")
-    if not isinstance(_payload, dict):
+    _payload = _event_a2a_payload(evt)
+    if not _payload:
         return
     _updates = {}
     _sid = str(_payload.get("source_scene_id") or "").strip() or str(
@@ -3064,6 +3061,15 @@ def _inject_work_branch_env(env_extra: dict, repo_key: str, issue_id: str = "",
             if _declared_wb:
                 _declared_source = _declared_source or "issue_scene"
     except Exception as _wb_e:
+        if _payload_wb:
+            _set_work_branch_env(env_extra, _payload_wb)
+            env_extra["GRAPE_WORK_BRANCH_SOURCE"] = "payload"
+            env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
+            env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
+            log.warning(f"Pipeline env{_where}: GRAPE_WORK_BRANCH declared resolve failed "
+                        f"(repo={repo_key or '-'}, issue={issue_id or '-'}): {_wb_e}; "
+                        f"using payload baseline '{_payload_wb}'")
+            return
         env_extra["GRAPE_WORK_BRANCH_RESOLVE_FAILED"] = "1"
         env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
         log.warning(f"Pipeline env{_where}: GRAPE_WORK_BRANCH resolve failed "
@@ -8861,7 +8867,7 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
                       scene_id_override=(_pr_sub_scene_id or scene_id),
                       target_scene_id=_pr_target_scene_id,
                       target_scene_name=_pr_target_scene_name)
-    _sync_event_a2a_baseline_payload(env_extra, evt, seq, repo_key)
+    _persist_event_a2a_baseline_payload(env_extra, evt, seq, repo_key)
     try:
         _payload_in = evt.get("payload") if isinstance(evt.get("payload"), dict) else evt
         _disp_id = (evt.get("dispatch_id") or (_payload_in.get("dispatch_id") if isinstance(_payload_in, dict) else 0))
@@ -9097,20 +9103,12 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                 scene_id = scene_id_override
         else:
             scene_id = _resolve_scene_id(repo_key, issue_id)
-        if not scene_id and repo_key:
-            try:
-                from src.domains.mgmt.user.db import get_default_fallback_scene, get_repo_scene
-                scene_id = get_repo_scene(repo_key) or get_default_fallback_scene(repo_key) or ""
-            except Exception:
-                scene_id = ""
         env_extra["GRAPE_SCENE_ID"] = scene_id
         if target_scene_id:
             env_extra["TARGET_SCENE_ID"] = str(target_scene_id)
             if target_scene_name:
                 env_extra["TARGET_SCENE"] = str(target_scene_name)
         if not scene_id:
-            if not str(env_extra.get("GRAPE_WORK_BRANCH") or "").strip():
-                env_extra["GRAPE_WORK_BRANCH_MISSING"] = "1"
             _apply_dispatch_declaration_tail(
                 env_extra, repo_key=repo_key, issue_id=issue_id,
                 agent_type=agent_type, scene_id="", fields=[])
@@ -9137,8 +9135,6 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                 env_extra["GRAPE_WORK_BRANCH_SOURCE"] = (
                     "scene_override" if scene_id_override else "scene_declared")
             env_extra.pop("GRAPE_WORK_BRANCH_PAYLOAD", None)
-        elif not str(env_extra.get("GRAPE_WORK_BRANCH") or "").strip():
-            env_extra["GRAPE_WORK_BRANCH_MISSING"] = "1"
         opts = get_scene_advanced_options(repo_key, scene_id)
         if not opts:
             _apply_dispatch_declaration_tail(

@@ -1356,11 +1356,15 @@ def _work_branch_missing_custom_field(env: dict, repo_key: str, name: str) -> st
     if _scene_id and repo_key:
         try:
             from src.api.session_store import get_scene_advanced_options
+            from src.kernel.scene_custom_env import normalize_scope
             _opts = get_scene_advanced_options(repo_key, _scene_id) or {}
             for _f in (_opts.get("custom_fields") or []):
                 if not isinstance(_f, dict):
                     continue
                 if str(_f.get("name") or "").strip() != name:
+                    continue
+                _scope = normalize_scope(_f.get("scope"))
+                if "coding" not in _scope and "all" not in _scope:
                     continue
                 return str(_f.get("value") or "").strip()
         except Exception as _ce:
@@ -1523,7 +1527,9 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
             env["GRAPE_WORK_BRANCH"] = _declared_wb
             env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
         elif not _declared_wb and not _injected_wb:
-            _exempt_reason = _work_branch_missing_exempt(env, repo_key)
+            _agent_is_coding = _agent_type.strip().lower() == "coding"
+            _exempt_reason = (_work_branch_missing_exempt(env, repo_key)
+                              if _agent_is_coding else "")
             if _declared_lookup_failed or str(
                     env.get("GRAPE_WORK_BRANCH_RESOLVE_FAILED") or "").strip() == "1":
                 env["GRAPE_WORK_BRANCH_SOURCE"] = "repo_default"
@@ -1599,6 +1605,8 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                                      label_kind=_runtime_label_kind(label))
     _missing, _skipped = _grade_contract_vars(env, _scope, _not_applicable,
                                               repo_key=repo_key)
+    if _missing and str(env.get("GRAPE_WORK_BRANCH_MISSING") or "").strip() == "1":
+        _missing = [n for n in _missing if n != "GRAPE_WORK_BRANCH"]
     _alert_task_id = str(env.get("GRAPE_TASK_ID") or "").strip()
     _alert_issue_id = str(env.get("GRAPE_ISSUE_ID") or "").strip()
     _alert_repo = str(env.get("REPO_FULL_NAME") or repo_key or "").strip()

@@ -4279,6 +4279,33 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     _num = 0
     _is_inspector = False
     _delivery_info: dict = {}
+    _wb_early_block = {}
+    if _wt_agent.strip().lower() == "coding" and \
+            not str(env.get("GRAPE_WORK_BRANCH") or "").strip():
+        try:
+            from src.domains.runtime.agents import executor as _agents_executor
+            _ag_label = f"[Agent:{_wt_agent}|repo:{_wt_repo_key or '-'}|engine:{engine_name or '-'}] "
+            _early_et = str(task.get("event_type") or "")
+            _early_backend = _backend_for_engine(engine_name) or ""
+            _agents_executor._apply_runtime_env_contract(
+                env, event_type=_early_et, account=task.get("account") or "",
+                repo_key=_wt_repo_key, label=_ag_label,
+                backend_name=_early_backend,
+                event_seq=task.get("event_seq") or 0)
+            _wb_early_block = _agents_executor._work_branch_missing_block_payload(
+                env, label=_ag_label, backend_name=_early_backend,
+                event_type=_early_et, event_seq=task.get("event_seq") or 0,
+                repo_key=_wt_repo_key) or {}
+        except Exception as _wb_check_e:
+            log.warning(f"task {tid}: work branch contract check failed: {_wb_check_e}")
+    if _wb_early_block:
+        _wb_msg = str(_wb_early_block.get("text") or "")
+        log.error(f"task {tid} {_wb_msg}")
+        _res.dispose()
+        return {"_error": _wb_msg, "_error_code": "WORK_BRANCH_MISSING",
+                "_started": False,
+                "errors": _wb_early_block.get("errors") or [],
+                "error_frames": _wb_early_block.get("error_frames") or []}
     try:
         _num = repogit.issue_num_from(task.get("issue_id") or "")
         _wt_wanted = bool(repogit.is_git_agent(task.get("agent_type") or "") and _num)
