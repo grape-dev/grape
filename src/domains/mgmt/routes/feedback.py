@@ -58,6 +58,7 @@ CLIENT_OS_ALIASES = {"win32": "windows", "darwin": "macos", "linux": "linux"}
 PLUGIN_VERSION_MAX_LEN = 64
 UNKNOWN_BUCKET = "unknown"
 FEEDBACK_PAGE_SIZE_DEFAULT = 20
+# Issue #4588: Top-N 桶数上限（与分页默认值解耦）
 STATS_VERSION_TOP_N = 20
 STATS_OTHER_BUCKET = "other"
 
@@ -807,8 +808,7 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
                 "message": "技能类反馈置已解决前必须新建或挂接真实 Issue 并回填 issue_url，"
                            "不能仅凭 handler_remark 直接 resolved",
             }
-        # Issue #5216：置 resolved 前校验关联 Issue 真实终态；非终态要求二次确认
-        # Issue #5214：无 issue_id 但带 repo_key+issue_number 的内部关联同样要守——
+        # Issue #5216 / #5214：置 resolved 前校验关联 Issue 真实终态（无 issue_id 但带 repo_key+issue_number 的内部关联同样要守），非终态要求二次确认——
         # 内部 Issue 卡状态权威，非终态直接拒绝（success=False / ISSUE_NOT_TERMINAL）。
         from src.api.feedback_status import _repo_key_from_issue_url
         target_repo = (raw_repo or _repo_key_from_issue_url(effective_url)
