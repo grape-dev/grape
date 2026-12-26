@@ -1,37 +1,61 @@
-"""skill 按 agent_type 统计的查询索引（迁移 202612260003，Issue #7861）。
-
-`GET /api/skills/agent-stats` 走 `SELECT agent_type, COUNT(*) FROM skill WHERE ... GROUP BY agent_type`，
-无覆盖索引时全表扫描并在全局 db_lock 上排队。本迁移幂等补建复合索引，post_check 校验在位。
-"""
+"""skill 按 agent_type 统计的查询索引（迁移 202612260003，Issue #7861）。"""
 from __future__ import annotations
 
 VERSION = "202612260003"
 TABLE = "skill"
 INDEX_NAME = "idx_skill_agent_stats"
 
+INDEX_SQLITE = (
+    f"CREATE INDEX IF NOT EXISTS {INDEX_NAME} "
+    "ON skill(scope, owner_id, is_active, agent_type)"
+)
+INDEX_MYSQL = (
+    f"CREATE INDEX {INDEX_NAME} "
+    "ON skill(scope(191), owner_id(191), is_active, agent_type(191))"
+)
+
+
+def _db_setup():
+    from src.api import db_setup
+    return db_setup
+
 
 def ensure_skill_agent_stats_index() -> None:
+    from contextlib import nullcontext
     from src.kernel.config import log
-    from src.kernel.owner_db import db_pair
+    from src.kernel.session_manager import db, db_lock
 
-    db, lock = db_pair("runtime")
-    with lock:
-        c = db.cursor()
-        c.execute(
-            f"CREATE INDEX IF NOT EXISTS {INDEX_NAME} "
-            "ON skill(scope, owner_id, is_active, agent_type)")
-        db.commit()
+    ds = _db_setup()
+    conn = ds._migration_conn("runtime", default=db)
+    with (db_lock if conn is db else nullcontext()):
+        c = conn.cursor()
+        if ds._mysql_backend():
+            if not ds._index_present(c, TABLE, INDEX_NAME):
+                try:
+                    c.execute(INDEX_MYSQL)
+                except Exception as exc:
+                    if "1061" in str(exc) or "already exists" in str(exc).lower():
+                        log.info(f"{INDEX_NAME} already exists; treating as created")
+                    else:
+                        conn.rollback()
+                        raise
+        else:
+            try:
+                c.execute(INDEX_SQLITE)
+            except Exception:
+                conn.rollback()
+                raise
+        conn.commit()
     log.info(f"{VERSION}: ensured index {INDEX_NAME} on {TABLE}")
 
 
 def verify_skill_agent_stats_index() -> None:
-    from src.kernel.owner_db import db_pair
+    from src.kernel.session_manager import db as _db
 
-    db, _lock = db_pair("runtime")
-    c = db.cursor()
-    rows = c.execute(f"PRAGMA index_list({TABLE})").fetchall() or []
-    names = {r[1] for r in rows}
-    if INDEX_NAME not in names:
+    ds = _db_setup()
+    conn = ds._migration_conn("runtime", default=_db)
+    c = conn.cursor()
+    if not ds._index_present(c, TABLE, INDEX_NAME):
         raise RuntimeError(
             f"{VERSION} post_check 未收敛：{TABLE} 缺索引 {INDEX_NAME}（不盖章，下次启动重试）")
 

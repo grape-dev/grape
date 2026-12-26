@@ -514,3 +514,47 @@ def test_ttl_cache_metrics_and_stats_export(monkeypatch, caplog):
             bad.invalidate()
     assert any("ttl_cache_invalidate_failed" in rec.getMessage()
                for rec in caplog.records)
+
+def test_skill_agent_stats_index_mysql_path(monkeypatch):
+    from src.domains.runtime.migrations import skill_agent_stats_index as mig
+
+    calls = []
+
+    state = {"present": False}
+
+    class FakeCursor:
+        def execute(self, sql, params=()):
+            calls.append(sql)
+            if sql.lstrip().startswith("CREATE INDEX"):
+                state["present"] = True
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def commit(self):
+            calls.append("COMMIT")
+
+        def rollback(self):
+            calls.append("ROLLBACK")
+
+    class FakeDS:
+        def _mysql_backend(self):
+            return True
+
+        def _migration_conn(self, domain, default=None):
+            assert domain == "runtime"
+            return FakeConn()
+
+        def _index_present(self, c, table, name):
+            assert table == mig.TABLE and name == mig.INDEX_NAME
+            return state["present"]
+
+    monkeypatch.setattr(mig, "_db_setup", lambda: FakeDS())
+    mig.ensure_skill_agent_stats_index()
+    mig.verify_skill_agent_stats_index()
+    assert any("CREATE INDEX idx_skill_agent_stats" in sql for sql in calls)
+    assert any("scope(191)" in sql and "owner_id(191)" in sql
+               and "agent_type(191)" in sql for sql in calls)
+    assert "COMMIT" in calls
+
