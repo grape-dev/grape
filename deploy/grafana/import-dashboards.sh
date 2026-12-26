@@ -56,8 +56,8 @@ _api() {  # _api METHOD PATH [BODY_FILE]
 echo "[grafana] $GRAFANA_URL"
 
 # 1) 可达性
-if ! curl -s -m 8 -o /dev/null -w '' "$GRAFANA_URL/api/health"; then
-  echo "[grafana] FAIL: 连不上 $GRAFANA_URL —— 先确认 LGTM 容器起来了" >&2
+if ! GRAFANA_URL="$GRAFANA_URL" GRAFANA_AUTH="$GRAFANA_AUTH" GRAFANA_HEALTH_TIMEOUT=8 \
+    bash "$REPO/deploy/grafana/probe.sh" >/dev/null; then
   exit 1
 fi
 
