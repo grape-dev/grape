@@ -210,6 +210,16 @@ groups:
         annotations:
           summary: "db_lock global/domain nesting observed (lock-order hazard)"
           description: "Some thread acquired the global session db_lock while holding a domain owner lock (or the reverse). This is the ABBA precondition behind Issue #6711; find the nesting pair in the log (from/to) and move the cross-domain read out of the lock section. See Issue #6711."
+
+      - alert: GrapeEventLoopStalledLogs
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |= "event loop stalled" [5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Event loop stalled in a long-running Grape process"
+          description: "diagnostics.install reported `[diag] event loop stalled` on a worker/event/insight/main process: the asyncio loop stopped responding for longer than the stall threshold and a full thread stack dump was written to stderr next to the same log line. Read the dump to find the blocking frame, and check host/upstream health if several processes stall together. See Issue #6949."
   - name: grape-worker-fd
     rules:
       - alert: GrapeWorkerAcceptEmfileLogs
