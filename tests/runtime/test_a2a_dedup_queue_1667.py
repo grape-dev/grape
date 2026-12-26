@@ -1,12 +1,3 @@
-"""Issue #1667：A2A 去重引入 context/idempotency_key + queue/force 语义测试。
-
-覆盖验收标准：
-- 同 issue+agent、不同 context → 不再 duplicate_a2a；
-- queue=true 命中同上下文活跃事件 → queued + queue_seq/existing_seq，前序终态后自动派发且仅一次；
-- force=true → 立即新建 A2A 事件；
-- duplicate 响应保持 #729 original_event 兼容；
-- GET /api/a2a/status 可查询排队状态。
-"""
 import json
 import os
 import uuid
@@ -59,7 +50,6 @@ class TestA2ADedupQueue1667:
                 "INSERT INTO devops_agent_session (id, repo_key, agent_type, runtime_id, status, enable) "
                 "VALUES (?, 'gitcode:owner/repo', ?, ?, 'idle', 1)",
                 ("sess-a2a-" + agent, agent, _rid))
-            # 技能门禁（Issue #630）：提供可物化的 repo 技能，避免派发被 skill gate 阻断
             try:
                 c.execute(
                     "INSERT INTO skill (skill_name, display_name, description, agent_type, "
@@ -135,7 +125,6 @@ class TestA2ADedupQueue1667:
         first_seq = first.json()["seq"]
 
         dup = client.post("/api/a2a", json=self._body(context="T3 补测"))
-        # oracle: platform A14 (MR !2638) - duplicate_a2a keeps HTTP 200.
         assert dup.status_code == 200, dup.text
         data = dup.json()
         assert data["skipped"] == "duplicate_a2a"
@@ -150,8 +139,6 @@ class TestA2ADedupQueue1667:
         client = self._setup()
         first = client.post("/api/a2a", json=self._body(context="T3 补测"))
         assert first.json()["seq"] > 0
-        # Issue #1770：短窗内同 issue+scene+agent 活跃重复被门禁拦截；窗口外的
-        # 不同 context 仍按 #1667 语义放行（将首事件时间前移出 120s 窗口）。
         with db_lock:
             c = db.cursor()
             c.execute("UPDATE events SET created_at=datetime('now','-1 hour') WHERE seq=?",
@@ -214,7 +201,6 @@ class TestA2ADedupQueue1667:
         client = self._setup()
         first = client.post("/api/a2a", json=self._body(context="ctx-a", idem="task-1:coding"))
         assert first.json()["seq"] > 0
-        # Issue #1770：短窗内活跃重复拦截优先，窗口外不同幂等键仍可区分派发。
         with db_lock:
             c = db.cursor()
             c.execute("UPDATE events SET created_at=datetime('now','-1 hour') WHERE seq=?",
@@ -259,8 +245,6 @@ class TestA2ADedupQueue1667:
         queue_seq = q["queue_seq"]
         assert queue_seq > 0
 
-        # 模拟直接 SQL 写终态的旁路（如 runtime 任务级联 / issues admin 确认）：
-        # 不经过 update_event_* 终态钩子，排队行不会收到 drain 通知。
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -274,7 +258,6 @@ class TestA2ADedupQueue1667:
         assert self._event(queue_seq)["status"] == "running"
         assert len(self._tasks_for(queue_seq)) == 1
 
-        # 幂等：再次对账不应重复派发
         reconcile_queued_a2a()
         assert len(self._tasks_for(queue_seq)) == 1
 

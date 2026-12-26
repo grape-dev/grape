@@ -35,7 +35,7 @@
             <button class="btn btn-o btn-sm" :disabled="busy || !providerActionReady(selected)" :title="providerActionTip(selected)" @click="openSandboxes(selected)"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-box"/></svg>{{ tr('view_sandboxes') }}</button>
             <button class="btn btn-o btn-sm gw-primary" :disabled="busy" @click="openEditProvider(selected)"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-edit"/></svg>{{ tr('action_edit') }}</button>
             <button class="btn btn-o btn-sm" :disabled="busy" @click="attachTo(selected)"><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-plug"/></svg>{{ tr('attach_worker') }}</button>
-            <button class="btn btn-o btn-sm" :disabled="busy || scanActive || !providerActionReady(selected)" :title="providerActionTip(selected)" :aria-busy="scanActive" @click="scan">
+            <button class="btn btn-o btn-sm" :disabled="busy || scanActive" :title="tr('scan_queue_tip')" :aria-busy="scanActive" @click="scan">
               <span v-if="scanActive" class="gw-spinner"></span><svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-scan"/></svg>{{ scanActive ? tr('scan_status_running') : tr('scan_templates') }}
             </button>
             <button class="btn btn-o btn-sm" :disabled="busy || !providerActionReady(selected)" :title="providerActionTip(selected)" @click="cleanupMissing">
@@ -81,13 +81,18 @@
                   <svg class="gw-ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#gw-i-warn"/></svg>
                 </button>
                 <div v-if="!probeJobActive(t) && probeJobError(t)" class="gw-probe-error" :title="probeJobError(t)">{{ probeJobError(t) }}</div>
-                <div v-if="t.source_status && t.source_status !== 'ready'" class="gw-muted gw-small">{{ tr('source_status', { status: t.source_status }) }}</div>
+                <div v-if="t.source_status && t.source_status !== 'ready'" class="gw-muted gw-small">{{ tr('source_status', { status: sourceStatusLabel(t.source_status) }) }}</div>
               </td>
               <td>
-                <div v-if="t.engines && t.engines.length" class="gw-engine-list">
-                  <span v-for="e in t.engines" :key="engineName(e)" class="gw-engine-pill">{{ engineName(e) }}</span>
+                <div v-if="boundEngines(t).length" class="gw-engine-list">
+                  <span v-for="b in boundEngines(t)" :key="b.engine || b.engine_name" class="gw-engine-pill"
+                        :title="engineSourceTitle(b)">
+                    {{ b.engine_name || engineName(b.engine) }}
+                    <small>{{ tr('engine_state_' + (b.state || 'unbound')) }}</small>
+                  </span>
                 </div>
-                <span v-else class="gw-none">—</span>
+                <span v-else class="gw-none">{{ tr('no_engines') }}</span>
+                <div v-if="boundEngines(t).length" class="gw-muted gw-small">{{ tr('engine_count', { n: t.engine_count || boundEngines(t).length }) }}</div>
                 <div v-if="t.last_probe_at && (t.probe_status === 'ok' || t.probe_status === 'failed')" class="gw-time">{{ t.last_probe_at }}</div>
               </td>
               <td>
@@ -204,6 +209,25 @@ const templateSearch = defineModel('templateSearch')
 import { useI18n } from '../../../composables/useI18n.js'
 const { t } = useI18n('admin.global_workers')
 const tr = (key, params) => t(key, params)
+function sourceStatusLabel(st) {
+  const s = String(st || '').trim().toLowerCase()
+  if (!s) return tr('source_status_unknown')
+  const key = 'source_status_' + s
+  const v = tr(key)
+  return v === key ? tr('source_status_unknown') : v
+}
+function boundEngines(tpl) {
+  if (Array.isArray(tpl && tpl.bound_engines)) return tpl.bound_engines
+  return ((tpl && tpl.engines) || []).map((e) => ({
+    engine: e, engine_name: '', state: '', source_device: '', source_credential: '',
+  }))
+}
+function engineSourceTitle(b) {
+  const parts = []
+  if (b.source_credential) parts.push(b.source_credential)
+  if (b.source_device) parts.push(b.source_device)
+  return parts.join(' · ')
+}
 </script>
 
 <style scoped>

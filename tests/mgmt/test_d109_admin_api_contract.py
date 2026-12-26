@@ -1,8 +1,3 @@
-"""D109 管理面接口契约（UC-35~39）：路径=领域对象名、无父容器、无整卡 PUT。
-
-对应设计分片 d109 §19、需求 FR-30。函数级直调（admin={} 绕过依赖注入），
-引擎用内存 sqlite + 平台对象 DDL。
-"""
 from __future__ import annotations
 
 import ast
@@ -16,10 +11,6 @@ from sqlalchemy.orm import Session
 from src.api.platform_object_ddl import PLATFORM_OBJECT_DDL
 
 ADMIN_DIR = Path(__file__).resolve().parents[2] / "src" / "domains" / "mgmt" / "admin"
-# 2026-11-14 用户口径：不存在「平台对象」这个领域对象，管理面按聚合平铺
-# （oauth_channels / repo_platforms / channel_repo_links / user_repo_platform_links /
-#   bot_accounts + 派生视图），不设父容器目录。credential_caps 聚合随
-# configs/repo-credentials.json 删除（2026-11-14）。
 OBJ_MODULES = (
     "oauth_channel_routes.py",
     "repo_platform_routes.py",
@@ -58,7 +49,6 @@ def engine():
 
 @pytest.fixture()
 def wired(engine, monkeypatch):
-    """把三个入口都指向内存引擎：ORM get_engine / uow / bump_epoch。"""
     from src.kernel.persistence import engine as engine_mod
     from src.kernel.persistence import uow as uow_mod
     from src.domains.platform import importer
@@ -80,7 +70,6 @@ def wired(engine, monkeypatch):
     return engine
 
 
-# ---------- UC-35：六聚合集合 GET（只回自己字段、凭据只回布尔）----------
 
 def test_oauth_channels_collection(wired):
     from src.domains.mgmt.admin import oauth_channel_routes as m
@@ -111,7 +100,6 @@ def test_links_collection(wired):
     assert lk["links"][0]["repo_provider"] == "gitee"
 
 
-# ---------- UC-36：单条 GET 与 404 ----------
 
 def test_single_get_and_404(wired):
     from src.domains.mgmt.admin import (
@@ -127,29 +115,23 @@ def test_single_get_and_404(wired):
         assert ei.value.detail["code"] == "NOT_FOUND"
 
 
-# ---------- UC-37：channel-repo-links manual 写/删 + 目标校验 ----------
 
 def test_manual_link_put_and_delete(wired):
     from src.domains.mgmt.admin import channel_repo_link_routes as m
 
-    # 目标平台存在 → manual（配对即授权：请求体已无档位）
     out = m.put_link("gitee", "github", admin={})
     assert out["source"] == "manual"
     row = m.get_link("gitee", "github", admin={})
     assert row["source"] == "manual" and "relation" not in row
-    # 删除 manual
     assert m.delete_link("gitee", "github", admin={})["ok"] is True
-    # 目标不存在 → 422
     with pytest.raises(HTTPException) as ei:
         m.put_link("gitee", "codearts", admin={})
     assert ei.value.status_code == 422 and ei.value.detail["code"] == "TARGET_NOT_FOUND"
-    # 删除 config/derived 行 → 409
     with pytest.raises(HTTPException) as ei2:
         m.delete_link("gitee", "gitee", admin={})
     assert ei2.value.status_code == 409 and ei2.value.detail["code"] == "NOT_MANUAL"
 
 
-# ---------- UC-38：派生视图（非实体，路径不带对象前缀）----------
 
 def test_views_capabilities_and_user_platforms(wired):
     from src.domains.mgmt.admin import views_routes as v
@@ -157,11 +139,10 @@ def test_views_capabilities_and_user_platforms(wired):
     caps = v.get_capabilities(admin={})
     assert caps["capabilities"] and "gitee" in caps["capabilities"]
     with pytest.raises(HTTPException) as ei:
-        v.get_user_platforms(admin={})  # 缺 user_id → 422
+        v.get_user_platforms(admin={})
     assert ei.value.status_code == 422
 
 
-# ---------- UC-39：契约守卫（AST）----------
 
 def _routes(path: Path):
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -184,7 +165,6 @@ def test_no_parent_container_and_no_whole_card_put():
                 bad_container.append(f"{f.name}:{path}")
             if method != "put":
                 continue
-            # 整卡写 = PUT 直接落在集合 item（单段路径，且不是已知子资源）
             segs = [s for s in path.split("/") if s]
             if len(segs) == 1 and path.endswith("}") and not path.endswith(allowed_put_suffix):
                 whole_card.append(f"{f.name}:{path}")

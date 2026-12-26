@@ -1,4 +1,3 @@
-"""复审修复回归测试：env 快照状态判定、跨任务状态、生产判据与 allow 开关。"""
 import asyncio
 import base64
 import hashlib
@@ -11,7 +10,6 @@ from src.domains.runtime.engine.client import RuntimeClient
 
 @pytest.fixture(autouse=True)
 def _reset_admin_jwt_key_cache():
-    """管理端 JWT 解析/校验缓存逐用例清空（按原始配置值键控，避免跨用例命中）。"""
     from src.kernel.auth_sdk import jwt_utils as ju
     ju._clear_admin_key_caches()
     yield
@@ -44,7 +42,6 @@ def test_client_env_methods_do_not_keep_stale_state():
         return None
 
     d._request = _fail
-    # 第二次请求失败不得复用第一次的明文快照
     assert asyncio.run(RuntimeClient.get_task_env_with_extra(d, "t2")) == ({}, False, {})
     assert asyncio.run(RuntimeClient.get_task_env_full_with_extra(d, "t3"))[1:] == (False, {})
 
@@ -122,7 +119,6 @@ def test_admin_jwt_startup_error_under_prod(monkeypatch):
 
 
 def test_admin_jwt_startup_error_allows_distinct_secret(monkeypatch):
-    """独立随机密钥：与 JWT_SECRET、jwt.secret_keys 都不同 → 通过。"""
     from src.kernel import security_config as sc
     monkeypatch.setattr(sc, "_load", lambda: {"jwt": {"secret_keys": "k1:" + "p" * 40}})
     monkeypatch.setenv("DEVOPS_DB_NAME", "sample_prod_db")
@@ -132,7 +128,6 @@ def test_admin_jwt_startup_error_allows_distinct_secret(monkeypatch):
 
 
 def test_admin_jwt_startup_error_rejects_jwt_secret_reuse(monkeypatch):
-    """ADMIN_JWT_SECRET 直接复用 JWT_SECRET → 持有 JWT_SECRET 即可伪造管理员 token。"""
     from src.kernel import security_config as sc
     monkeypatch.setattr(sc, "_load", lambda: {})
     monkeypatch.setenv("DEVOPS_DB_NAME", "sample_prod_db")
@@ -147,7 +142,6 @@ def test_admin_jwt_startup_error_rejects_jwt_secret_reuse(monkeypatch):
     ("r" * 40, "r" * 40),
 ])
 def test_admin_jwt_startup_error_rejects_jwt_pool_secret_reuse(monkeypatch, pool_raw, admin):
-    """ADMIN_JWT_SECRET 复用 security.json jwt.secret_keys 的 secret（含无 kid 裸 secret）→ 报错。"""
     from src.kernel import security_config as sc
     monkeypatch.setattr(sc, "_load", lambda: {"jwt": {"secret_keys": pool_raw}})
     monkeypatch.setenv("DEVOPS_DB_NAME", "sample_prod_db")
@@ -157,10 +151,8 @@ def test_admin_jwt_startup_error_rejects_jwt_pool_secret_reuse(monkeypatch, pool
     assert "jwt.secret_keys" in msg, msg
 
 
-# ── admin_jwt 轮换池启动门禁（config 优先，env 仍校验）─────────────────────
 
 def test_admin_jwt_startup_error_config_pool_valid(monkeypatch):
-    """admin_jwt 轮换池 + 合法 kid_current：生产判据下通过，无需 env ADMIN_JWT_SECRET。"""
     from src.kernel import security_config as sc
     monkeypatch.setattr(sc, "_load", lambda: {"admin_jwt": {
         "secret_keys": "k1:" + "a" * 40 + ",k2:" + "b" * 40,
@@ -174,7 +166,6 @@ def test_admin_jwt_startup_error_config_pool_valid(monkeypatch):
 
 @pytest.mark.parametrize("kid_current", ["", "k-missing"])
 def test_admin_jwt_startup_error_config_pool_requires_valid_kid_current(monkeypatch, kid_current):
-    """池非空时 kid_current 缺失或不在池内 → 门禁报错，不静默回退 env。"""
     from src.kernel import security_config as sc
     monkeypatch.setattr(sc, "_load", lambda: {"admin_jwt": {
         "secret_keys": "k1:" + "a" * 40, "kid_current": kid_current,
@@ -192,7 +183,6 @@ def test_admin_jwt_startup_error_config_pool_requires_valid_kid_current(monkeypa
 ])
 def test_admin_jwt_startup_error_config_pool_rejects_short_or_malformed(
         monkeypatch, pool_raw):
-    """池内 secret 过短 / kid 重复 / 缺 kid: 前缀 → 门禁报错。"""
     from src.kernel import security_config as sc
     monkeypatch.setattr(sc, "_load", lambda: {"admin_jwt": {
         "secret_keys": pool_raw, "kid_current": "k1",
@@ -204,7 +194,6 @@ def test_admin_jwt_startup_error_config_pool_rejects_short_or_malformed(
 
 
 def test_admin_jwt_startup_error_config_pool_rejects_jwt_secret_reuse(monkeypatch):
-    """池内 secret 复用 env JWT_SECRET → 门禁报错（持有 JWT_SECRET 可伪造管理员 token）。"""
     from src.kernel import security_config as sc
     shared = "j" * 64
     monkeypatch.setattr(sc, "_load", lambda: {"admin_jwt": {
@@ -218,7 +207,6 @@ def test_admin_jwt_startup_error_config_pool_rejects_jwt_secret_reuse(monkeypatc
 
 
 def test_admin_jwt_startup_error_config_pool_rejects_jwt_pool_secret_reuse(monkeypatch):
-    """池内 secret 复用 security.json jwt.secret_keys 的 secret → 门禁报错。"""
     from src.kernel import security_config as sc
     shared = "p" * 40
     monkeypatch.setattr(sc, "_load", lambda: {
@@ -238,7 +226,6 @@ def test_admin_jwt_startup_error_config_pool_rejects_jwt_pool_secret_reuse(monke
 ])
 def test_admin_jwt_startup_error_rejects_weak_or_reused_env_even_with_pool(
         monkeypatch, env_admin, phrase):
-    """轮换池合法也不放过 env 回退密钥：设置即校验（弱值 / 复用 JWT_SECRET 都拒绝）。"""
     from src.kernel import security_config as sc
     monkeypatch.setattr(sc, "_load", lambda: {"admin_jwt": {
         "secret_keys": "k1:" + "a" * 40, "kid_current": "k1",
@@ -251,7 +238,6 @@ def test_admin_jwt_startup_error_rejects_weak_or_reused_env_even_with_pool(
 
 
 def test_admin_jwt_startup_error_mentions_pool_guidance_without_any_config(monkeypatch):
-    """生产判据下轮换池与 env 都未配置 → 门禁报错并提示两项配置方式。"""
     from src.kernel import security_config as sc
     monkeypatch.setattr(sc, "_load", lambda: {})
     monkeypatch.setenv("DEVOPS_DB_NAME", "sample_prod_db")
@@ -261,10 +247,8 @@ def test_admin_jwt_startup_error_mentions_pool_guidance_without_any_config(monke
     assert "admin_jwt.secret_keys" in msg and "ADMIN_JWT_SECRET" in msg, msg
 
 
-# ── R-06：凭据独立密钥材料校验（dev 公钥/env base64/池材料）与 kid 规范化 ──
 
 def test_credential_key_material_error_for_dev_public_key_and_families(monkeypatch):
-    """独立 kid 复用内置 dev 公钥 b\"0\"*32 报错；dev/derived 家族返回空串交调用方。"""
     from src.kernel import security_config as sc
     monkeypatch.delenv("JWT_SECRET", raising=False)
     monkeypatch.setattr(sc, "_load", lambda: {})
@@ -285,21 +269,18 @@ def test_credential_key_material_error_for_dev_public_key_and_families(monkeypat
 ])
 def test_credential_key_material_error_for_jwt_secret_materials(
         monkeypatch, secret, material, phrase):
-    """env JWT_SECRET 的原文/base64/sha256/HKDF 候选都不得被独立凭据 kid 复用。"""
     from src.kernel import security_config as sc
     monkeypatch.setenv("JWT_SECRET", secret)
     monkeypatch.setattr(sc, "_load", lambda: {})
     msg = sc.credential_key_material_error_for("ck1", material)
     assert msg and "JWT_SECRET" in msg and phrase in msg, msg
 
-    # HKDF 派生候选（同 secret）
     hkdf = sc.credential_key_from_jwt_secret(secret)
     msg = sc.credential_key_material_error_for("ck1", hkdf)
     assert msg and "JWT_SECRET" in msg and "HKDF" in msg, msg
 
 
 def test_credential_key_material_error_for_jwt_pool_materials(monkeypatch):
-    """jwt.secret_keys 的原文/base64 材料被独立凭据 kid 复用时同样报错。"""
     from src.kernel import security_config as sc
     monkeypatch.delenv("JWT_SECRET", raising=False)
     pool_secret = "p" * 40
@@ -320,7 +301,6 @@ def test_credential_key_material_error_for_jwt_pool_materials(monkeypatch):
     ("ck1:" + base64.b64encode(b"short").decode(), "32 字节"),
 ])
 def test_credential_startup_gate_rejects_dev_key_and_malformed_kids(monkeypatch, ring, needle):
-    """R-06：启动门禁拒绝独立 kid 复用 dev 公钥，以及空/空格/非法 kid 与坏密钥项。"""
     from src.kernel import security_config as sc
     monkeypatch.delenv("JWT_SECRET", raising=False)
     monkeypatch.setenv("DEVOPS_DB_NAME", "sample_prod_db")
@@ -330,7 +310,6 @@ def test_credential_startup_gate_rejects_dev_key_and_malformed_kids(monkeypatch,
 
 
 def test_credential_startup_gate_accepts_independent_random_key(monkeypatch):
-    """随机独立 kid/32 字节密钥仍正常通过启动门禁（不误伤）。"""
     from src.kernel import security_config as sc
     monkeypatch.delenv("JWT_SECRET", raising=False)
     monkeypatch.setenv("DEVOPS_DB_NAME", "sample_prod_db")
@@ -372,7 +351,6 @@ def test_runtime_client_get_task_env_full_works_with_request_only_stub():
 
 
 def test_startup_admin_password_check_fails_closed_and_allows_clean(monkeypatch):
-    """CS8-02：迁移后默认管理员口令门禁行为级覆盖：有错误抛 SystemExit，无错误放行。"""
     from src.api import db_setup, grape_server as gs
 
     monkeypatch.setattr(db_setup, "append_default_admin_password_error", lambda errors: None)
@@ -388,7 +366,6 @@ def test_startup_admin_password_check_fails_closed_and_allows_clean(monkeypatch)
 
 
 def test_startup_gate_order_blocks_database_migration_on_config_failure(monkeypatch):
-    """CS8-03：配置门禁先于 init_database；失败时迁移不被调用；顺序行为断言不读源码。"""
     import sys
     import types
     from src.api import grape_server as gs
@@ -426,7 +403,6 @@ def test_startup_gate_order_blocks_database_migration_on_config_failure(monkeypa
 
 
 def test_legacy_main_gate_precedes_db_init_and_blocks(monkeypatch):
-    """单进程入口：配置门禁先于 init_database；失败时迁移不被调用，默认口令门禁在 lifespan 后置。"""
     from src.api import main as m
 
     events = []

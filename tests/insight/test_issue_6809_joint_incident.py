@@ -1,17 +1,3 @@
-"""Issue #6809：db_lock 长持有 × 网关 5xx 联合事故（采样/窗口桶/告警/台账/兜底）。
-
-钉死六件事：
-1. 事故回放（10min 峰值 5xx=4755 + held≥120s 采样 ≥3）：恰好 1 条告警事件 + 1 条台账，
-   告警结论不指向 #6256/#6724（detail 只含本事故窗口统计）；
-2. 同窗口二次回放：只累计 replay，不产生第二条告警、不新建台账行；
-3. AND 语义：单侧条件（仅 5xx 高 / 仅锁长持有）不触发联合告警；
-4. p95/p99 与注入样本序列回归一致（同 owner 序列）；
-5. 6h 兜底：按 10min 桶跨上游合计过千才建档（同桶只一条，首个上游仅作标签），
-   无台账的峰值窗口补建档 1 条、重复轮次跳过，规则停用时不建档；
-6. 看门狗采样 sink：结构化样本含 owner/held_s/depth/service，sink 异常不外抛；
-7. 覆盖 issue 回填：登记链接后同族窗口的台账 linked_issue 回填、告警 detail 附链接，
-   兜底建档同口径；未登记不伪造链接。
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -93,7 +79,6 @@ def _ledger_rows():
 
 def _fabricate_bucket(bucket_start, *, http_5xx=0, lock_samples=(), owner="bg:claim#0",
                       service="mgmt", upstream="mgmt"):
-    """伪造一个已闭合的 10min 窗口桶（采样 + 5xx 计数差分），并落库。"""
     for held in lock_samples:
         mr.record_lock_hold_sample({
             "owner": owner, "rid": "r-1", "held_s": held, "depth": 1,
@@ -112,7 +97,6 @@ def _ten_min(dt):
 
 
 def _fabricate_multi(bucket_start, counts, lock_samples=()):
-    """同桶多上游 5xx（每个上游各一行窗口桶）。"""
     for upstream, cnt in counts.items():
         mr.observe_http_5xx_total(0, now=bucket_start + timedelta(seconds=1), upstream=upstream)
         mr.observe_http_5xx_total(cnt, now=bucket_start + timedelta(seconds=90),
@@ -128,7 +112,6 @@ def _fabricate_multi(bucket_start, counts, lock_samples=()):
 
 
 def test_replay_incident_single_alert_and_ledger():
-    """事故窗口回放：1 告警 + 1 台账；结论不指向 #6256/#6724。"""
     _setup()
     now = _now_utc()
     bucket = _ten_min(now)
@@ -154,7 +137,6 @@ def test_replay_incident_single_alert_and_ledger():
 
 
 def test_replay_second_round_accumulates_only():
-    """同窗口二次回放：只累计，不新建事件/台账。"""
     _setup()
     now = _now_utc()
     bucket = _ten_min(now) - timedelta(seconds=600)
@@ -172,7 +154,6 @@ def test_replay_second_round_accumulates_only():
 
 
 def test_and_semantics_no_joint_without_both_sides():
-    """单侧条件不触发：5xx 高但无锁长持有；反向同样不触发。"""
     _setup()
     now = _now_utc()
     base = _ten_min(now) - timedelta(seconds=600)
@@ -188,11 +169,6 @@ def test_and_semantics_no_joint_without_both_sides():
 
 
 def test_multi_upstream_rows_distinct_and_dedup_keeps_upstream():
-    """多上游同窗口：5xx 按上游各落一行，去重键「首个上游」取命中量最大的真实上游。
-
-    回归 QA 复审：此前窗口桶唯一写入点是 insight 自身计数器，行标签恒为单一进程，
-    多上游同时命中会被折叠成同一去重键；worker（runtime）的 claim 503 不进桶。
-    """
     _setup()
     now = _now_utc()
     bucket = _ten_min(now) - timedelta(seconds=600)
@@ -218,7 +194,6 @@ def test_multi_upstream_rows_distinct_and_dedup_keeps_upstream():
 
 
 def test_lock_hold_p95_p99_consistent_with_samples():
-    """p95/p99 与注入样本序列回归一致（同 owner 序列）。"""
     _setup()
     now = _now_utc()
     bucket = _ten_min(now) - timedelta(seconds=600)
@@ -237,7 +212,6 @@ def test_lock_hold_p95_p99_consistent_with_samples():
 
 
 def test_fallback_6h_creates_once_then_skips():
-    """6h 兜底：无台账的峰值窗口补建档，重复轮次跳过。"""
     _setup()
     now = _now_utc()
     past = _ten_min(now) - timedelta(hours=3)
@@ -253,7 +227,6 @@ def test_fallback_6h_creates_once_then_skips():
 
 
 def test_fallback_6h_sums_upstreams_within_bucket():
-    """6h 兜底按桶跨上游合计判定：单上游皆不过千、合计过千仍要建档（一条）。"""
     _setup()
     now = _now_utc()
     past = _ten_min(now) - timedelta(hours=3)
@@ -270,7 +243,6 @@ def test_fallback_6h_sums_upstreams_within_bucket():
 
 
 def test_fallback_6h_multi_upstream_over_threshold_single_ledger():
-    """同桶多个上游各自过千：合计建档一条，不按上游重复建台账。"""
     _setup()
     now = _now_utc()
     past = _ten_min(now) - timedelta(hours=3)
@@ -284,7 +256,6 @@ def test_fallback_6h_multi_upstream_over_threshold_single_ledger():
 
 
 def test_fallback_6h_tie_breaks_like_joint_and_dedups():
-    """同桶两上游计数相等：兜底首上游与联合段取同一行，联合段查得到台账不重复建档。"""
     _setup()
     now = _now_utc()
     past = _ten_min(now) - timedelta(hours=3)
@@ -302,7 +273,6 @@ def test_fallback_6h_tie_breaks_like_joint_and_dedups():
 
 
 def test_fallback_6h_skips_when_rule_disabled():
-    """规则停用：兜底不建档、不建事件（与规则停用语义对齐）。"""
     _setup()
     _set_rule(enabled=0)
     try:
@@ -317,7 +287,6 @@ def test_fallback_6h_skips_when_rule_disabled():
 
 
 def test_watchdog_sample_sink_structure_and_isolation():
-    """看门狗采样 sink：结构化样本 + sink 异常不外抛。"""
     from src.kernel.config import path_var, request_id_var
     _setup()
     path_var.set("")
@@ -372,7 +341,6 @@ ISSUE_LINK = "https://gitcode.com/grape-dev/grape/issue/6809"
 
 
 def test_covering_issue_backfilled_for_family_windows():
-    """登记覆盖 issue 后：同族新窗口台账回填 linked_issue、告警 detail 附链接。"""
     _setup()
     now = _now_utc()
     base = _ten_min(now) - timedelta(seconds=600)
@@ -392,7 +360,6 @@ def test_covering_issue_backfilled_for_family_windows():
 
 
 def test_replay_backfills_linked_issue_when_registered():
-    """同窗口二次回放前登记链接：既有台账行回填 linked_issue。"""
     _setup()
     now = _now_utc()
     bucket = _ten_min(now) - timedelta(seconds=600)
@@ -409,7 +376,6 @@ def test_replay_backfills_linked_issue_when_registered():
 
 
 def test_fallback_backfills_family_issue_link():
-    """6h 兜底建档同口径：族内已有覆盖 issue 时 linked_issue 回填。"""
     _setup()
     now = _now_utc()
     past = _ten_min(now) - timedelta(hours=3)
@@ -433,7 +399,6 @@ def test_register_incident_issue_unknown_dedup():
 
 
 def test_register_incident_issue_route_writes_audit(monkeypatch):
-    """POST /api/obs/incident-issue 成功回写后必须落审计（事件名/详情/操作者）。"""
     _setup()
     now = _now_utc()
     bucket = _ten_min(now) - timedelta(seconds=600)
@@ -468,12 +433,6 @@ def test_register_incident_issue_route_writes_audit(monkeypatch):
 
 
 def test_mgmt_reporter_wires_lock_sink_and_flushes_hold_samples():
-    """mgmt 也跑同一条上报链：任务组启动即注册锁采样 sink，看门狗命中经 sink 进
-    窗口累加器，再由上报循环的 flush 落库（不直接调累加器接口）。
-
-    三库拓扑下 insight 的告警轮只在 insight 域进程里跑，mgmt 的观测与 flush 由本
-    循环承担；锁长持有采样同样只能由注册了 sink 的进程入库。
-    """
     import asyncio
     import types
 

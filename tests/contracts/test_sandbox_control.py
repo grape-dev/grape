@@ -1,4 +1,3 @@
-"""Sandbox control contract: runtime-facing wrappers delegate to mgmt public lazily."""
 import inspect
 
 import pytest

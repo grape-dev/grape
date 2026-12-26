@@ -1,13 +1,3 @@
-"""分支守卫锁库两表补齐（迁移 202612190004，Issue #7595）。
-
-`distributed_locks` 此前只在新装库建表清单里；`branch_guard_state` 由历史
-`202611110001`（缺省登记域=mgmt）建表，三库拓扑下 runtime 库可能两表皆缺。
-存量库与 worker 下发库在 runtime 域 owner 连接上幂等补建两表，`post_check`
-校验表与主键在位才盖章（失败不盖章、下次启动重试）。
-
-MySQL 列显式 VARCHAR/BIGINT、时间戳为 BIGINT 秒（无 datetime('now') 文本默认），
-`PRIMARY KEY` 由 VARCHAR 列构成，无需 TEXT 前缀索引。
-"""
 from __future__ import annotations
 
 _TABLES = {

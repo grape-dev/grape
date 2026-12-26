@@ -1,18 +1,3 @@
-"""Issue #2547 回归测试：redispatch 终态重建分支 enqueue_task 失败不吞 + 回执真实 task_id。
-
-Spec（Issue #2547 评论 200769100）三段式验收：
-- 失败不吞：enqueue_task 抛 ValueError（路由缺失/空池守卫）→ 409；其它异常 → 500；
-  事件 result 落可读失败原因 + meta redispatch:error:{seq}；
-  reset_event_terminal 不被调用（事件保持原终态，无悬挂 running）。
-- 回执真实：成功回执 = agent_tasks 真实 task_id，回执中不再出现 "(new)" 占位；
-  入队返回空 / 假 id（后置校验不通过）→ 500 + 事件失败原因。
-- local_only 同机重试分支同款失败语义。
-- 占位清理：onboarding / PR 订阅 / A2A / run_pipeline 分支回执 task_id=None + note。
-- 审计一致：成功记 redispatch（带真实 task_id），失败记 redispatch_failed。
-
-Seam：直接调用路由函数 redispatch_event(seq, local_only, user)（公开接口），
-内存 SQLite + monkeypatch 模块属性构造 enqueue 桩——与 test_issue_521 同款。
-"""
 import os
 import sys
 
@@ -26,8 +11,6 @@ RK = "gitcode:test/i2547r"
 
 @pytest.fixture()
 def setup_db(redispatch_mem_db):
-    """共享脚手架别名（DDL/接线单一来源见 tests/conftest.py redispatch_mem_db，
-    Issue #2547 QA 复审收敛——原 50 行同款 DDL 与 monkeypatch 接线提取）。"""
     yield redispatch_mem_db
 
 
@@ -65,7 +48,6 @@ def _get_event_row(c, seq):
 
 def _common_patches(monkeypatch, plugin, enqueue_mock, seq, event_type="push",
                     issue_id="5", scene_id=""):
-    """与 test_issue_521 同款 seam 桩；meta 用 dict 记录以断言 redispatch:error 写入。"""
     from unittest.mock import MagicMock
     from src.domains.runtime.routes import events as ev
     from src.domains.runtime.pipeline import event_pipeline as epl
@@ -99,10 +81,8 @@ def _common_patches(monkeypatch, plugin, enqueue_mock, seq, event_type="push",
     return ev, svc, _reset, _meta
 
 
-# ===== 切片 1：失败不吞——终态重建分支 =====
 
 def test_terminal_rebuild_enqueue_valueerror_409(setup_db, monkeypatch):
-    """enqueue_task 抛 ValueError（守卫拒绝）→ 409 + 事件留可读失败原因 + 不重置终态。"""
     from unittest.mock import MagicMock
     from fastapi import HTTPException
     c = setup_db
@@ -129,7 +109,6 @@ def test_terminal_rebuild_enqueue_valueerror_409(setup_db, monkeypatch):
 
 
 def test_terminal_rebuild_enqueue_exception_500(setup_db, monkeypatch):
-    """enqueue_task 抛非 ValueError 异常（DB 写失败等）→ 500 + 事件留可读失败原因。"""
     from unittest.mock import MagicMock
     from fastapi import HTTPException
     c = setup_db
@@ -153,10 +132,8 @@ def test_terminal_rebuild_enqueue_exception_500(setup_db, monkeypatch):
     assert _meta.get(f"redispatch:error:9402")
 
 
-# ===== 切片 2：回执真实 + 入队后置校验 =====
 
 def _enqueue_ok(setup_db, new_tid, status="queued", seq=9401):
-    """入队成功桩：真实落库 agent_tasks 行并返回 id（模拟 enqueue_task 成功语义）。"""
     def _real_enqueue(**kwargs):
         c = setup_db
         c.execute(
@@ -170,7 +147,6 @@ def _enqueue_ok(setup_db, new_tid, status="queued", seq=9401):
 
 
 def test_terminal_rebuild_success_receipt_real_task_id(setup_db, monkeypatch):
-    """成功重派：回执 = agent_tasks 真实 task_id，全回执无 "(new)" 占位。"""
     import json as _json
     c = setup_db
     _mk_engine(c, 501, "codex-t", tag="coding")
@@ -196,7 +172,6 @@ def test_terminal_rebuild_success_receipt_real_task_id(setup_db, monkeypatch):
 
 
 def test_terminal_rebuild_enqueue_empty_id_500(setup_db, monkeypatch):
-    """enqueue_task 返回空（契约破坏）→ 500，不得以 "(new)" 冒充成功。"""
     from unittest.mock import MagicMock
     from fastapi import HTTPException
     c = setup_db
@@ -219,7 +194,6 @@ def test_terminal_rebuild_enqueue_empty_id_500(setup_db, monkeypatch):
 
 
 def test_terminal_rebuild_postverify_missing_row_500(setup_db, monkeypatch):
-    """后置校验：enqueue 返回假 id 但 agent_tasks 无行 → 视为入队未生效 → 500。"""
     from unittest.mock import MagicMock
     from fastapi import HTTPException
     c = setup_db
@@ -243,7 +217,6 @@ def test_terminal_rebuild_postverify_missing_row_500(setup_db, monkeypatch):
 
 
 def test_terminal_rebuild_postverify_unclaimable_status_500(setup_db, monkeypatch):
-    """后置校验：新任务状态不可认领（非 queued/pending/running）→ 500。"""
     from unittest.mock import MagicMock
     from fastapi import HTTPException
     c = setup_db
@@ -266,10 +239,8 @@ def test_terminal_rebuild_postverify_unclaimable_status_500(setup_db, monkeypatc
     assert _meta.get(f"redispatch:error:9406")
 
 
-# ===== 切片 3：local_only 同机重试分支同款失败语义 =====
 
 def test_local_only_enqueue_valueerror_409(setup_db, monkeypatch):
-    """local_only 同机重试：enqueue 失败同样不吞——409 + 事件留因 + 不重置终态。"""
     from unittest.mock import MagicMock
     from fastapi import HTTPException
     c = setup_db
@@ -295,7 +266,6 @@ def test_local_only_enqueue_valueerror_409(setup_db, monkeypatch):
 
 
 def test_local_only_success_receipt_real_task_id(setup_db, monkeypatch):
-    """local_only 同机重试成功：回执真实新任务 id，无 "(new)" 占位。"""
     import json as _json
     from unittest.mock import MagicMock
     c = setup_db
@@ -316,7 +286,6 @@ def test_local_only_success_receipt_real_task_id(setup_db, monkeypatch):
     _reset.assert_called_once()
 
 
-# ===== 切片 4：占位清理——四个非重建分支回执 task_id=None + note =====
 
 def _assert_no_placeholder_receipt(res, extra_keys=()):
     import json as _json
@@ -329,7 +298,6 @@ def _assert_no_placeholder_receipt(res, extra_keys=()):
 
 
 def test_onboarding_branch_receipt_null_not_placeholder(setup_db, monkeypatch):
-    """onboarding 重派（任务级自愈）：task_id=None + note，不再 "(new)" 冒充。"""
     import src.domains.runtime.onboarding as onb
     c = setup_db
     _seed_event(c, 9410, event_type="onboarding_explore")
@@ -350,7 +318,6 @@ def test_onboarding_branch_receipt_null_not_placeholder(setup_db, monkeypatch):
 
 
 def test_pr_subscription_branch_receipt_null_not_placeholder(setup_db, monkeypatch):
-    """PR 订阅重派（原事件重建 task，不创建新事件）：task_id=None + note。"""
     from src.domains.runtime.pipeline import event_pipeline as epl
     c = setup_db
     _seed_event(c, 9411, event_type="a2a_event")
@@ -369,7 +336,6 @@ def test_pr_subscription_branch_receipt_null_not_placeholder(setup_db, monkeypat
 
 
 def test_a2a_redo_branch_receipt_null_not_placeholder(setup_db, monkeypatch):
-    """A2A 重新交办（新事件接管）：task_id=None + note，保留新 event_seq。"""
     import urllib.request as _urlreq
     import src.domains.mgmt.user.db as udb2
     c = setup_db
@@ -403,7 +369,6 @@ def test_a2a_redo_branch_receipt_null_not_placeholder(setup_db, monkeypatch):
 
 
 def test_run_pipeline_branch_receipt_null_not_placeholder(setup_db, monkeypatch):
-    """非 A2A 无任务事件（重走 run_pipeline）：task_id=None + note，保留新 event_seq。"""
     from src.domains.runtime.pipeline import event_pipeline as epl
     c = setup_db
     _seed_event(c, 9413, event_type="push")
@@ -422,7 +387,6 @@ def test_run_pipeline_branch_receipt_null_not_placeholder(setup_db, monkeypatch)
     assert res["event_seq"] == 888, "run_pipeline 重派由新事件接管，event_seq=新 seq"
 
 
-# ===== 切片 5：审计一致——成功记 redispatch（真实 task_id），失败记 redispatch_failed =====
 
 def _audit_rows(c, seq):
     import json as _json
@@ -433,7 +397,6 @@ def _audit_rows(c, seq):
 
 
 def test_audit_success_records_redispatch_with_real_task_id(setup_db, monkeypatch):
-    """成功重派：审计 action=redispatch 且 target_task_id=真实新任务 id（非空、非占位）。"""
     import json as _json
     from unittest.mock import MagicMock
     c = setup_db
@@ -457,7 +420,6 @@ def test_audit_success_records_redispatch_with_real_task_id(setup_db, monkeypatc
 
 
 def test_audit_failure_records_redispatch_failed(setup_db, monkeypatch):
-    """失败重派：审计 action=redispatch_failed（不得把失败重派记为成功）。"""
     from unittest.mock import MagicMock
     from fastapi import HTTPException
     c = setup_db
@@ -479,13 +441,8 @@ def test_audit_failure_records_redispatch_failed(setup_db, monkeypatch):
     assert audits[0].get("error"), "失败审计须附失败原因（error 字段）"
 
 
-# ===== QA 复审（PR #1432 note 200787016）补遗 =====
 
 def test_audit_non_http_exception_records_redispatch_failed(setup_db, monkeypatch):
-    """QA Spec-3：主流程裸抛非 HTTP 异常 → 出口审计兜底记 redispatch_failed 后原样抛出。
-
-    此前包装器仅捕 HTTPException——非 HTTP 异常直接漏出，审计零留痕（低概率漏网）。
-    """
     from unittest.mock import MagicMock
     from src.api import deps as _deps
     c = setup_db
@@ -511,12 +468,6 @@ def test_audit_non_http_exception_records_redispatch_failed(setup_db, monkeypatc
 
 
 def test_exit_guard_fires_before_terminal_reset(setup_db, monkeypatch):
-    """QA Spec-2：出口防御守卫触发 → 500 且事件未被掰回 running（先校验再重置）。
-
-    桩 _enqueue_task_verified 返回空，模拟收口被旁路/契约破坏路径直落出口：
-    守卫必须先于 reset_event_terminal 与幂等时间戳触发——否则产生「悬挂 running + 500」，
-    正是 Spec 风险表所防场景。
-    """
     from unittest.mock import MagicMock
     from fastapi import HTTPException
     c = setup_db
@@ -539,9 +490,6 @@ def test_exit_guard_fires_before_terminal_reset(setup_db, monkeypatch):
 
 
 def test_completed_event_failure_reason_retained_via_meta(setup_db, monkeypatch):
-    """QA Spec-1：completed 事件重派入队失败——result 被 event_store 终态保护拒绝
-    failed 覆盖（保护语义保持，result 保持原值），失败原因经 meta
-    redispatch:error:{seq} + HTTP detail 双通道合规留存。"""
     from unittest.mock import MagicMock
     from fastapi import HTTPException
     c = setup_db
@@ -561,7 +509,6 @@ def test_completed_event_failure_reason_retained_via_meta(setup_db, monkeypatch)
     st, result = _get_event_row(c, 9419)
     assert st == "completed", \
         "completed 事件不得被 failed 覆盖（event_store 终态保护语义保持，Issue #130）"
-    # arch11 适配：#1503 后到诊断合并语义——终态保护只挡状态翻转，不吞失败原因。
     assert "旧成功结果" in (result or ""), "终态保护下 result 保留原值"
     assert "重派入队失败" in (result or ""), "失败原因经 #1503 合并通道写入 result"
     assert "重派入队失败" in (_meta.get(f"redispatch:error:9419") or ""), \
@@ -570,8 +517,6 @@ def test_completed_event_failure_reason_retained_via_meta(setup_db, monkeypatch)
 
 
 def test_cancelled_event_failure_reason_retained_via_meta(setup_db, monkeypatch):
-    """QA Spec-1：cancelled 事件重派入队失败——同 completed 口径：终态保护保持，
-    原因经 meta + detail 双通道留存。"""
     from unittest.mock import MagicMock
     from fastapi import HTTPException
     c = setup_db
@@ -590,7 +535,6 @@ def test_cancelled_event_failure_reason_retained_via_meta(setup_db, monkeypatch)
     assert "重派入队异常" in str(ei.value.detail)
     st, result = _get_event_row(c, 9420)
     assert st == "cancelled", "cancelled 事件不得被 failed 覆盖（终态保护语义保持）"
-    # arch11 适配：#1503 后到诊断合并语义——保留原值并合并诊断信息。
     assert "已被新 seq 接管" in (result or ""), "终态保护下 result 保留原值"
     assert "重派入队异常" in (result or ""), "失败原因经 #1503 合并通道写入 result"
     assert "重派入队异常" in (_meta.get(f"redispatch:error:9420") or ""), \

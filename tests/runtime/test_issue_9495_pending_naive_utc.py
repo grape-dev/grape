@@ -1,12 +1,3 @@
-"""Issue #9495 回归：pending_since 为「无时区 ISO-8601（UTC 墙钟）」时不得被立即判死。
-
-现场：executor 写 gmtime() 的 "2026-11-06T07:11:13"（无偏移），health.parse_dt 在 MySQL
-后端按 CST(+08:00) 解释 → epoch 比真实早 8 小时 → 刚置 pending_self_report 就超过 5400s
-被判 timeout_failed（事件 #9495）。
-
-修复：写入端补 +00:00；解析端 _parse_pending_since 对含 "T" 的无偏移值按 UTC 处理
-（旧空格格式仍走 parse_dt 的历史 CST 口径）。
-"""
 import os
 import sys
 import time as _t
@@ -18,7 +9,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.engine.scheduler import (  # noqa: E402
+from src.domains.runtime.engine.scheduler import (
     _parse_pending_since,
     _sweep_pending_self_report_timeouts,
 )
@@ -59,7 +50,6 @@ def _iso():
 
 
 def test_parse_naive_iso_treated_as_utc():
-    """无偏移但含 T 的值 → 按 UTC 解析（与真实 UTC 差 < 2s）。"""
     now = datetime.now(timezone.utc).replace(microsecond=0)
     naive = now.strftime("%Y-%m-%dT%H:%M:%S")
     parsed = _parse_pending_since(naive)
@@ -68,7 +58,6 @@ def test_parse_naive_iso_treated_as_utc():
 
 
 def test_parse_offset_and_legacy_space():
-    """带偏移照常；空格旧格式与 parse_dt 完全一致（MySQL=CST / SQLite=UTC 后端口径）。"""
     from src.domains.runtime.engine.health import parse_dt
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -84,7 +73,6 @@ def test_parse_offset_and_legacy_space():
 
 
 def test_naive_pending_not_killed_immediately():
-    """核心回归：无偏移 UTC 值刚写入 → 扫描不得判死（#9495 现象）。"""
     tid = "t_i9495_naive"
     naive = _t.strftime("%Y-%m-%dT%H:%M:%S", _t.gmtime())
     _seed_task(tid, 9495, naive)
@@ -99,7 +87,6 @@ def test_naive_pending_not_killed_immediately():
 
 
 def test_true_timeout_still_reclaimed():
-    """真超时（2 小时前，带偏移）照常回收。"""
     tid = "t_i9495_old"
     old = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
     _seed_task(tid, 9496, old)

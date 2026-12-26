@@ -74,49 +74,17 @@ ENV GRADLE_VERSION=${GRADLE_VERSION} \
 # 系统依赖——gcc/g++ 编译 C 扩展（bcrypt/cffi 等）
 # git/curl/ca-certificates：模板同步（scripts/sync_templates.sh 走 git clone）、
 # 配置种子兜底下载、TLS 证书链
-# openjdk-17-jdk-headless + unzip 只随 worker 镜像装（见下方 GRAPE_PROCESS 开关）：
-# Gradle 与 sdkmanager 需要 JVM（基线 slim 无 JDK），cmdline-tools 解包需要 unzip。
-# 这些包缺失即构建失败——工具链的 best-effort 只覆盖其后的安装脚本，不覆盖这里。
-RUN apt-get update \
- && apt-get install -y --no-install-recommends gcc g++ git curl ca-certificates \
- && if [ "${GRAPE_PROCESS}" = "worker" ]; then \
-      apt-get install -y --no-install-recommends openjdk-17-jdk-headless unzip; \
-    fi \
- && rm -rf /var/lib/apt/lists/*
+# jq：技能链路（coding-runbook / grape-test-coding）以 `jq -r` 提取 CLI 字段；
+# 镜像内缺真实 jq（占位桩）时链路静默取空（Issue #6422）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc g++ git curl ca-certificates jq && \
+    rm -rf /var/lib/apt/lists/*
 
-# Issue #7697：Android/Gradle 预置层独立于后续代码 COPY，脚本单独 COPY 以复用构建缓存。
-# 失败时脚本打印 warning 并写 /opt/android-sdk/.install-failed 标记；不阻断镜像构建，
-# 运行期预检据此快速报 env_missing（不得静默回落到构建超时）。
-ENV GRADLE_USER_HOME=/opt/gradle-user-home
-ENV ANDROID_HOME=/opt/android-sdk
-ENV ANDROID_SDK_ROOT=/opt/android-sdk
-ENV PATH=/opt/bin:${PATH}
-COPY scripts/install-android-toolchain.sh /usr/local/bin/install-android-toolchain.sh
-RUN chmod +x /usr/local/bin/install-android-toolchain.sh \
-    && if [ "${GRAPE_PROCESS}" = "worker" ] && [ "${INSTALL_ANDROID_TOOLCHAIN}" = "true" ]; then \
-         GRADLE_VERSION="${GRADLE_VERSION}" \
-         GRADLE_DIST_URL="${GRADLE_DIST_URL}" \
-         ANDROID_COMPILE_SDK="${ANDROID_COMPILE_SDK}" \
-         ANDROID_BUILD_TOOLS="${ANDROID_BUILD_TOOLS}" \
-         ANDROID_CMDLINE_TOOLS_URL="${ANDROID_CMDLINE_TOOLS_URL}" \
-         HTTP_TIMEOUT="${HTTP_TIMEOUT}" \
-         HTTP_RETRY="${HTTP_RETRY}" \
-         bash /usr/local/bin/install-android-toolchain.sh --prefix /opt \
-         || echo "warning: android toolchain layer failed; runtime preflight will report env_missing"; \
-       else \
-         echo "warning: android toolchain not installed (GRAPE_PROCESS=${GRAPE_PROCESS} INSTALL_ANDROID_TOOLCHAIN=${INSTALL_ANDROID_TOOLCHAIN})"; \
-       fi
-# Issue #6568：把稳定 JDK 17 路径暴露给会话（arch 由 TARGETARCH 展开）；
-# worker 镜像内 JDK 由上方 GRAPE_PROCESS 开关安装（openjdk-17-jdk-headless）。
-ARG TARGETARCH
-ENV GRAPE_JDK_CANDIDATE=/usr/lib/jvm/java-17-openjdk-${TARGETARCH:-amd64}
-
-# Issue #7034：钉死基镜像 python3 下限（任务会话默认解释器需 >= 3.12；随包解释器与依赖轮子
-# 都构建在 3.12 上，与 src/kernel/cli_version.MIN_PYTHON 同源）。
-# 与既有 codegraph 自断言同风格：失败仅 warning，不阻断构建；CLI 下限由随包轮子/安装段承载，
-# 镜像内无 grape CLI 安装层，故不在此断言 CLI。
-RUN python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' \
-    || echo "warning: base python3 below 3.12; session toolchain baseline drift"
+# 构建期断言：jq 必须是真实可执行。判据不在此另写一份（「两处各写一份 → 探针输入/期望值
+# 一改只剩一处生效」PR #3427 F2），而是 COPY worker 启动期同一探针模块实跑：占位桩
+# （非零退出）或空输出让构建直接失败，坏镜像不进入 worker（Issue #6422）。
+COPY src/domains/runtime/engine/jq_guard.py /tmp/jq_guard.py
+RUN python3 /tmp/jq_guard.py
 
 # Python 依赖（Issue #699 Phase 0: pyproject.toml replaces requirements.txt）
 # 安装全部可选依赖（mysql + obs + im），生产部署需全部功能

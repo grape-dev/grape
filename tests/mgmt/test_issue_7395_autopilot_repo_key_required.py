@@ -1,13 +1,3 @@
-"""Issue #7395：Autopilot 授权面收口（repo_key 必填 + 存量空值拒绝）。
-
-覆盖：
-- 建单空/纯空白 repo_key → 400 REPO_KEY_REQUIRED；缺省/null → 422 且带同一错误码。
-- 其他字段的 422 不被追加错误码（仅 repo_key 缺省生效）。
-- 绑仓即可建：仓库可见的非管理员用户建单成功；同名仓多平台仍返回 409 消歧。
-- 存量空 repo_key 任务的访问路径（task/execution）→ 409 TASK_REPO_KEY_MISSING。
-- update_task 禁止清空 repo_key → 400 REPO_KEY_REQUIRED。
-- 盘点脚本只读且输出正确清单。
-"""
 import importlib.util
 import json
 import sqlite3
@@ -74,7 +64,6 @@ def _body(repo_key="__omit__"):
     return body
 
 
-# ---------- 建单校验 ----------
 
 def test_create_missing_repo_key_422_with_stable_code(api_client):
     r = api_client.post("/api/autopilot/tasks", json=_body())
@@ -104,7 +93,6 @@ def test_other_validation_error_has_no_repo_key_code(api_client):
     assert "error_code" not in r.json()
 
 
-# ---------- 绑仓即可建 / 平台消歧 ----------
 
 def test_visible_non_admin_user_can_create(api_client):
     _seed_repo(_REPO, "issue7395/demo", is_admin=0)
@@ -125,7 +113,6 @@ def test_same_name_multi_platform_still_ambiguous(api_client):
     assert set(r.json()["detail"]["candidates"]) == {_AMBIG_G, _AMBIG_H}
 
 
-# ---------- 存量空 repo_key 访问收紧 ----------
 
 @pytest.fixture()
 def temp_db(tmp_path, monkeypatch):
@@ -186,7 +173,6 @@ def test_check_task_access_allows_valid_repo_key(temp_db):
     assert got["repo_key"] == _REPO
 
 
-# ---------- update 禁止清空 ----------
 
 def test_update_blank_repo_key_rejected_and_not_persisted(temp_db):
     temp_db.execute("INSERT INTO autopilot_tasks (name, repo_key, instruction) VALUES ('i7395_ok', ?, 'x')",
@@ -200,7 +186,6 @@ def test_update_blank_repo_key_rejected_and_not_persisted(temp_db):
     assert temp_db.execute("SELECT repo_key FROM autopilot_tasks WHERE id=1").fetchone()[0] == _REPO
 
 
-# ---------- 盘点脚本 ----------
 
 def _load_audit_module():
     spec = importlib.util.spec_from_file_location(
@@ -235,5 +220,4 @@ def test_audit_script_lists_empty_repo_key_only(tmp_path, monkeypatch, capsys):
     assert out["total"] == 2
     assert {t["name"] for t in out["tasks"]} == {"empty", "blank"}
     assert all(t["repo_key"].strip() == "" for t in out["tasks"])
-    # 只读：行数未变
     assert conn.execute("SELECT COUNT(*) FROM autopilot_tasks").fetchone()[0] == 3

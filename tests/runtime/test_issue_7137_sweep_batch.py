@@ -1,12 +1,3 @@
-"""Issue #7137：no-progress sweeper 锁外批量取数。
-
-回归点：
-- ``task_activity.collect_task_timestamps`` 的批量聚合与逐任务
-  ``progress_timestamps`` / ``last_heartbeat_epoch`` 同口径（一次映射错位就会把心跳
-  当活动、把活动当心跳，停滞判定整批走偏）；
-- sweeper 对干净任务走批量结果、不再逐任务进 task_messages 单查；
-- 单任务读超护栏即本轮跳过并打点，不把整批扫描拖过 db_lock 预算。
-"""
 import json
 import os
 import sys
@@ -72,7 +63,6 @@ def _seed_task(tid, seq, started_secs_ago=900, runtime_id=0):
 
 
 def _seed_messages(tid, specs):
-    """specs: [(type, tool, input_json, secs_ago), ...]，seq 按列表顺序从 1 递增。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM task_messages WHERE task_id=?", (tid,))
@@ -112,12 +102,10 @@ def test_batch_timestamps_match_per_task_reads():
     for key in ("last_activity_at", "last_tool_call_at", "last_reasoning_at",
                 "last_effective_progress_at"):
         assert abs(row[key] - ts[key]) <= 2, key
-    # 最新工具行是 tool_result → 没有在飞工具
     assert row["tool_open_since"] is None
 
 
 def test_sweep_uses_batch_and_skips_per_task_reads(monkeypatch):
-    """干净任务必须走批量结果，逐任务单查函数不得被调用。"""
     tid = PREFIX + "clean"
     _seed_task(tid, SEQ_BASE + 2)
     _seed_messages(tid, [("text", None, None, 5)])

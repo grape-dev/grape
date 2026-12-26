@@ -1,16 +1,3 @@
-"""Issue #6508：task_terminal 重置前的活跃 successor 会话守卫。
-
-终态清理删除 `issues/<n>/pr-<m>/<agent>` 前，若同工位仍有在飞 successor 会话（或其
-子进程/租约），保留现场并把推迟事实落记录；占用者终态清理或巡检 TTL 执行重置后清除。
-
-覆盖验收：
-- 活跃 successor 会话存在 → 不删除工作树、脏文件保持可用、推迟记录可追溯；
-- 无活跃会话 → 证据存档后删除，不残留推迟记录；
-- 推迟后的重置在 successor 终态（不再活跃）时自动执行并清掉记录；
-- 仅当前任务子进程存活时，推迟记录标注实际触发口径而非虚构 successor；
-- DB 探测失败 fail-closed（宁保留，不误删）；
-- 巡检 TTL 删除工作树后清掉推迟记录，并按 PR 工位隔离。
-"""
 import json
 import os
 import subprocess
@@ -119,7 +106,6 @@ def test_deferred_reset_runs_at_successor_terminal(repo, monkeypatch):
     rec_path = wg.deferred_reset_record_path(repo, "6510", "coding")
     assert os.path.isfile(rec_path)
 
-    # successor 进入终态：其自身清理不再有其他活跃兄弟 → 推迟的重置真正执行
     monkeypatch.setattr(cleanup, "_active_issue_sibling_tasks", lambda *a, **k: set())
     assert repogit.remove_issue_worktree_if_pushed(
         repo, "coding", "6510", task_id="t-successor") is True
@@ -143,7 +129,6 @@ def test_unknown_active_sessions_fail_closed(repo, monkeypatch):
 
 
 def test_live_lease_held_by_successor_defers(repo, monkeypatch):
-    """successor 的执行态租约（持有者非当前任务）触发推迟，触发口径为租约到期。"""
     wt = _wt(repo, "6512")
     _touch_dirty(wt)
     assert repogit.begin_workspace_lease(wt, task_id="t-successor", owner="coding")
@@ -161,7 +146,6 @@ def test_live_lease_held_by_successor_defers(repo, monkeypatch):
 
 
 def test_child_process_defers_with_child_exit_trigger(repo, monkeypatch):
-    """仅当前任务子进程存活：推迟但记录不得虚构 successor 触发口径。"""
     wt = _wt(repo, "6513")
     _touch_dirty(wt)
     monkeypatch.setattr(repogit, "workspace_children_live", lambda *a, **k: True)
@@ -177,7 +161,6 @@ def test_child_process_defers_with_child_exit_trigger(repo, monkeypatch):
 
 
 def test_ttl_reclaim_clears_deferred_record_per_pr_workstation(repo, monkeypatch):
-    """巡检 TTL 删除工作树后清掉对应 PR 工位的推迟记录，且不误清其它 PR 工位。"""
     wt = _wt(repo, "6514", pr_number="71")
     wg.record_deferred_reset(
         wt, repo, "6514", "coding", reason="task_terminal",
@@ -200,7 +183,6 @@ def test_ttl_reclaim_clears_deferred_record_per_pr_workstation(repo, monkeypatch
 
 
 def test_patrol_ttl_clears_deferred_record_for_non_pr_workstation(repo, monkeypatch):
-    """巡检 TTL 删除无 PR 工位工作树后，清掉该工位的推迟记录。"""
     wt = _wt(repo, "6515")
     wg.record_deferred_reset(
         wt, repo, "6515", "coding", reason="task_terminal",

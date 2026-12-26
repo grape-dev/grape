@@ -1,10 +1,3 @@
-"""grape-context target base_branch column migration.
-
-Adds ``base_branch`` to ``grape_t_grape_context_target``. Initial databases
-and migrated databases share the same nullable TEXT shape: MySQL drops TEXT
-defaults, and readers normalize NULL to an empty string, which falls back to
-the target repository's default branch.
-"""
 from __future__ import annotations
 
 TABLE = "grape_t_grape_context_target"
@@ -13,7 +6,6 @@ COLUMN_DDL = "TEXT"
 
 
 def ensure_grape_context_target_base_branch() -> None:
-    """Idempotently add the column; failures raise so the migration is not stamped."""
     from src.kernel.ddl_safety import ensure_column
     from src.kernel.owner_db import db_pair
 
@@ -26,7 +18,6 @@ def ensure_grape_context_target_base_branch() -> None:
 
 
 def verify_grape_context_target_base_branch() -> None:
-    """post_check: table and column must exist before the version is stamped."""
     from src.kernel.ddl_safety import table_columns
     from src.kernel.owner_db import db_pair
 

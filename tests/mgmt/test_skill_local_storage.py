@@ -1,7 +1,3 @@
-"""技能本地存储兜底（OBS 未启用时单机可用）测试（docs/weekly-06/skill-local-storage-fallback-design.md）。
-
-覆盖：LocalStorage 后端往返、get_skill_storage 选择器、OBS 未启用时 upload/download/detail 本地成功。
-"""
 import io
 from src.domains.mgmt.auth import grape_account_db
 import os
@@ -127,7 +123,7 @@ class TestLocalStorage:
 
 class TestSkillStorageSelector:
     def test_auto_local_without_obs(self, monkeypatch):
-        assert get_storage() is None  # OBS 未启用
+        assert get_storage() is None
         monkeypatch.setattr("src.kernel.config.SKILL_STORAGE", "auto")
         reset_skill_storage()
         s = get_skill_storage()
@@ -158,13 +154,11 @@ class TestUploadLocalEndToEnd:
         assert key, "object_key(file_path) 应有值"
         assert os.path.isfile(os.path.join(SKILL_STORAGE_DIR, *key.split("/"))), "本地对象文件应存在"
 
-        # detail：SKILL.md 内容可读（user ONLY 通道 → 用户 JWT）
         detail = _client.get(f"/api/skills/by-id/{row[0]}", params={"repo": "org/u-local"},
                              headers=_user_headers())
         assert detail.status_code == 200
         assert "本地测试" in detail.json().get("content", "")
 
-        # download：本地字节流（user ONLY 通道 → 用户 JWT）
         dl = _client.get(f"/api/skills/by-id/{row[0]}/download", params={"repo": "org/u-local"},
                          headers=_user_headers())
         assert dl.status_code == 200

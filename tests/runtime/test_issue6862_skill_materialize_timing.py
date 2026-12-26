@@ -1,11 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6862：skill_mismatch 守卫先于绑定技能物化 → 判定前有界等待 + 拒跑诊断。
-
-复现口径（pm-loop 同日 3 单 issue/coding/sre）：绑定技能还在落盘，执行前一致性校验
-先到，读到的是物化前的目录快照 → 「绑定未物化 + 缓存持有异名技能」判成立而整单拒跑，
-随后技能又落盘成功（事后工位两者并存）。用例以「延迟落盘」注入该窗口，覆盖 worker
-门禁与 direct 物化调用点两条路径；预算内等不到仍拒跑，错误体须能区分时序事实。
-"""
 import asyncio
 import os
 import sys
@@ -28,7 +20,6 @@ def _mk_skill(skill_dir: str, name: str) -> str:
 
 
 def _delayed_write(skill_dir: str, name: str, delay: float) -> threading.Thread:
-    """模拟物化落盘晚于判定：目录先出现，SKILL.md 在 delay 后写入。"""
     def _w():
         d = os.path.join(skill_dir, name)
         os.makedirs(d, exist_ok=True)
@@ -74,10 +65,8 @@ def _direct_materialize(tmp_path, skill_name: str) -> dict:
     return evt
 
 
-# ── 1. 窗口内落盘：等到即通过（worker 门禁 / direct 物化） ─────────
 
 def test_worker_gate_passes_when_skill_lands_late(tmp_path):
-    # 绑定技能 1.2s 后才落盘（1-2s 窗口按验收标准必须通过，不得判 fail-closed）
     skill_dir = str(tmp_path / ".skills")
     _mk_skill(skill_dir, "casegen-prep")
     _delayed_write(skill_dir, "caserun-prep", 1.2)
@@ -88,14 +77,12 @@ def test_worker_gate_passes_when_skill_lands_late(tmp_path):
     last = client.reported[-1][1][0]["data"]
     assert last["skill_source"]["source"] == "materialized"
     assert last["skill_source"]["ok"] is True
-    # 日志须留痕重试次数与最终来源（AC：经重试自愈可观测）
     assert "retries" in last["skill_source"]["reason"]
 
 
 def test_direct_materialize_passes_when_skill_lands_late(tmp_path, monkeypatch):
     import src.kernel.config as cfg
     monkeypatch.setattr(cfg, "resolve_official_skill_path", lambda name: "")
-    # 屏蔽按 agent_type 的官方检查器回退：本用例前提是「无明示回退、只能等绑定落盘」
     monkeypatch.setattr("src.domains.mgmt.public.resolve_official_checker_skill",
                         lambda at: None)
     skill_dir = tmp_path / ".skills"
@@ -108,7 +95,6 @@ def test_direct_materialize_passes_when_skill_lands_late(tmp_path, monkeypatch):
     assert int(sv.get("retries") or 0) >= 1
 
 
-# ── 2. 预算内等不到：仍拒跑，且错误体可定位 ────────────────────────
 
 def test_worker_gate_refuses_past_budget_with_diagnostics(tmp_path, monkeypatch):
     monkeypatch.setenv(sm.VERIFY_WAIT_ENV, "0.4")
@@ -149,7 +135,6 @@ def test_direct_materialize_refusal_carries_timing_diagnostics(tmp_path, monkeyp
     assert "checked_at=" in body
 
 
-# ── 3. 等待开关：预算 0 保持单次快照，误配不得拖成阻塞 ──────────────
 
 def test_wait_budget_zero_keeps_single_snapshot(tmp_path, monkeypatch):
     monkeypatch.setenv(sm.VERIFY_WAIT_ENV, "0")
@@ -176,15 +161,8 @@ def test_wait_env_knobs_are_bounded(monkeypatch):
     assert sm.verify_backoff_interval() == sm._VERIFY_BACKOFF_DEFAULT
 
 
-# ── 4. worker 异步门：有界等待不得占用事件循环 ────────────────────
 
 def test_worker_gate_wait_runs_off_event_loop(tmp_path, monkeypatch):
-    """慢判定期间同 loop 的定时任务必须继续推进。
-
-    直接同步调用 verify 时，抢占式 time.sleep 会冻结整个 worker 循环（流式输出、
-    心跳、日志一起停摆）；本用例把判定替身替换为阻塞 0.3s 的同步函数，用同一 loop
-    上的 10ms 定时任务计数证明等待已在工作线程执行。
-    """
     from src.domains.runtime.engine.agent import _skill_consistency_gate
 
     skill_dir = str(tmp_path / ".skills")
@@ -222,8 +200,6 @@ def test_worker_gate_wait_runs_off_event_loop(tmp_path, monkeypatch):
 
 
 def test_mismatch_error_is_pure_and_only_wait_expiry_counts(tmp_path):
-    """CS5-16 回归：skill_mismatch_error 不再递增计数（纯格式化）；只有
-    等待预算耗尽（_wait_for_bound_skill 等满未落盘）才计 materialize timeout。"""
     import time as _time
     from prometheus_client import CollectorRegistry
     from src.kernel import batch_fault_metrics as bfm
@@ -235,12 +211,10 @@ def test_mismatch_error_is_pure_and_only_wait_expiry_counts(tmp_path):
         bfm.install(reg)
         c = bfm._FAULT.labels(kind="skill_materialize_timeout", detail="wait_budget_expired")
         b0 = c._value.get()
-        # ① 纯格式化：多种 category 的 sv 都不产生计数（差值为 0）
         for cat in ("materializing", "materialized_elsewhere", "not_materialized"):
             body = sm.skill_mismatch_error({"reason": "r", "category": cat})
             assert body.startswith("[skill_mismatch]")
         assert c._value.get() - b0 == 0
-        # ② 预算耗尽：等满 budget 仍未落盘 → 恰计一次 skill_materialize_timeout
         out = sm._wait_for_bound_skill(str(tmp_path), "no_such_skill", budget=0.05)
         assert out["found"] is False and out["attempts"] >= 1
         assert c._value.get() - b0 == 1

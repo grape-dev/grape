@@ -1,15 +1,3 @@
-"""钉钉 Channel WS 生命周期测试（Issue #936 P2，§7.6 golden 全链路——ACK 先行 3s）。
-
-替身：fake endpoint_fetcher / fake ws / seen 钩子，不触网。
-覆盖：
-  - **ACK 先行**：每消息帧先回 code=200（解析失败也 ack），handler 之后才被调
-  - SYSTEM 心跳：立即 ack，不分发 handler
-  - ACK 3s 时限证据：ack 在 handler 首次记录之前
-  - seen 去重（同 msgId 只处理一次）+ 持久化
-  - lease 复查失配 → 优雅让渡
-  - 链路断开 → ChannelError；凭证永久失败 → PermanentChannelError
-  - handler 收到翻译后的 InboundMessage（golden 全链路）
-"""
 import asyncio
 import json
 
@@ -25,7 +13,6 @@ from src.domains.runtime.im.channel.channel import (
 )
 from src.domains.runtime.im.channel.types import Scope, Type
 
-# ── golden 帧 ──────────────────────────────────────────
 
 def _msg_frame(msg_id="mid_1", text="hello grape", conv_type="1"):
     return json.dumps({
@@ -47,7 +34,6 @@ def _system_frame():
     }).encode()
 
 
-# ── 替身 ──────────────────────────────────────────
 
 class FakeWS:
     def __init__(self, frames):
@@ -132,10 +118,8 @@ async def _wait_until(cond, timeout=2.0):
     await asyncio.wait_for(_poll(), timeout=timeout)
 
 
-# ── 用例 ──────────────────────────────────────────
 
 def test_ack_sent_before_handler_invoked():
-    """ACK 先行 3s：ack 帧在 handler 分发之前发出（钉钉时限契约）。"""
     handled = []
 
     async def handler(ctx, msg):
@@ -153,7 +137,6 @@ def test_ack_sent_before_handler_invoked():
 
 
 def test_ack_sent_even_when_payload_semantically_empty():
-    """可 JSON 解析但无会话字段（解析失败形态）也 ack（防重投死循环）。"""
     bad = json.dumps({
         "headers": {"contentType": "application/json", "messageId": "m_bad",
                     "eventType": "chat.message"},
@@ -164,11 +147,10 @@ def test_ack_sent_even_when_payload_semantically_empty():
         asyncio.run(ch.connect(CancelContext()))
     acks = [_parse_ack(s) for s in ws.sent]
     assert acks and acks[0]["code"] == 200 and acks[0]["headers"]["messageId"] == "m_bad"
-    assert not ch.messages_handled     # 不进 handler，但已 ack
+    assert not ch.messages_handled
 
 
 def test_system_frame_acked_not_dispatched():
-    """SYSTEM 心跳：立即 ack，不进 handler。"""
     handled = []
 
     async def handler(ctx, msg):
@@ -179,11 +161,10 @@ def test_system_frame_acked_not_dispatched():
         asyncio.run(ch.connect(CancelContext()))
     acks = [_parse_ack(s) for s in ws.sent]
     assert acks[0]["code"] == 200 and acks[0]["headers"]["messageId"] == "sys_1"
-    assert not handled and not ch.acked_frames   # SYSTEM 不算用户消息
+    assert not handled and not ch.acked_frames
 
 
 def test_seen_dedup_persists_message_id():
-    """A3 同构：同 msgId 重投只处理一次 + 持久化。"""
     handled = []
 
     async def handler(ctx, msg):
@@ -199,7 +180,6 @@ def test_seen_dedup_persists_message_id():
 
 
 def test_handler_receives_translated_inbound_golden():
-    """golden 全链路：WS 帧 → ACK → 翻译 → InboundMessage 进 handler。"""
     handled = []
 
     async def handler(ctx, msg):
@@ -220,7 +200,7 @@ def test_handler_receives_translated_inbound_golden():
 
 def test_lease_lost_graceful_handover():
     ch, ws, conn, _ = _channel([], lease_checker=lambda: False)
-    asyncio.run(ch.connect(CancelContext()))    # 正常 return，不连 WS
+    asyncio.run(ch.connect(CancelContext()))
     assert conn.calls == []
 
 
@@ -231,7 +211,6 @@ def test_ws_close_raises_for_reconnect():
 
 
 def test_permanent_credential_failure_short_circuits():
-    """凭证永久失败 → PermanentChannelError（A5：置 revoked 不重试）。"""
     ch, ws, conn, _ = _channel([], endpoint=("", "invalid_app_secret"))
     with pytest.raises(PermanentChannelError):
         asyncio.run(ch.connect(CancelContext()))
@@ -255,13 +234,11 @@ def test_cancelled_ctx_returns_cleanly():
 def test_type_and_capabilities():
     ch, ws, _, _ = _channel([])
     assert ch.type() == Type.DINGTALK
-    assert ch.capabilities() & 1   # Capability.TEXT 位非零
+    assert ch.capabilities() & 1
 
 
-# ── 审查修正回归（PR #919 note 198166183）──────────────────
 
 def test_default_endpoint_network_error_is_retryable(monkeypatch):
-    """取址 HTTP 失败 → ChannelError（可重试，Supervisor 退避重连）。"""
     import httpx
 
     class _Boom:
@@ -284,7 +261,6 @@ def test_default_endpoint_network_error_is_retryable(monkeypatch):
 
 
 def test_default_endpoint_builds_ws_url(monkeypatch):
-    """open connection 返回 endpoint+ticket → ws 地址；凭证错误码原样透传（不抛）。"""
     import httpx
 
     class _Resp:
@@ -329,17 +305,15 @@ def test_permanent_credentials_error_classification():
 
 
 def test_trim_seen_evicts_oldest_in_insertion_order():
-    """FIFO 裁剪：按插入序淘汰最旧 msgId（替换 set 迭代序的随机裁剪）。"""
     from src.domains.runtime.im.adapters.common.seen import trim_seen
     seen = {f"m{i}": None for i in range(10)}
-    trim_seen(seen, 8)          # 保留最新 8//2=4 条
+    trim_seen(seen, 8)
     assert list(seen) == ["m6", "m7", "m8", "m9"]
-    trim_seen(seen, 8)          # 已在限内：无操作
+    trim_seen(seen, 8)
     assert list(seen) == ["m6", "m7", "m8", "m9"]
 
 
 def _real_shape_frame(msg_id="mid_real"):
-    """线上帧形态参考：type=CALLBACK、无 eventType、data 是 JSON 字符串。"""
     data = {
         "senderPlatform": "Win",
         "conversationId": "cid_real_1",
@@ -362,7 +336,6 @@ def _real_shape_frame(msg_id="mid_real"):
 
 
 def test_real_shape_string_data_dispatch_and_webhook_registered():
-    """回归：data 为 JSON 字符串时不得 AttributeError 打断 connect，且要登记 sessionWebhook。"""
     from src.domains.runtime.im.adapters.dingtalk.outbound import default_webhook_registry
     handled = []
 
@@ -375,4 +348,4 @@ def test_real_shape_string_data_dispatch_and_webhook_registered():
     asyncio.run(_wait_until(lambda: bool(handled)))
     assert handled and handled[0].message_id == "mid_real"
     assert handled[0].text == "你好"
-    assert default_webhook_registry().lookup("cid_real_1")  # webhook 已登记
+    assert default_webhook_registry().lookup("cid_real_1")

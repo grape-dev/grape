@@ -1,7 +1,3 @@
-"""飞书 VOD bot：非 direct 模式应入队由 RuntimeAgent 执行，direct 保持本地流式。
-
-见 multi-runtime-instance-design 配套 / src/domains/runtime/im/vod_handler_async.py._execute_vod_agent。
-"""
 import asyncio
 import os
 from unittest.mock import AsyncMock, patch
@@ -53,8 +49,6 @@ class TestVodHandlerQueueMode:
         m_enq.assert_not_called(), "direct 模式不应入队"
 
     def test_direct_mode_forwards_repo_key_to_consume_stream_async(self, monkeypatch):
-        """R2（PR #1460 审查）：VOD direct 路径必须把 repo_key 透传给 consume_stream_async，
-        否则 executor 的 GRAPE_ISSUE_ID / GRAPE_WORK_BRANCH 场景解析整体跳过。"""
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
 
         async def _fake_consume(*a, **k):

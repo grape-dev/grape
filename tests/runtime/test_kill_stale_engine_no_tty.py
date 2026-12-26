@@ -1,13 +1,3 @@
-"""Issue #522 回归测试：无 TTY（setsid）Worker 上 `_kill_stale_engine` 仍能执行 pgrep 并终止进程树。
-
-根因：`os.environ.get("USER", os.getlogin() ...)` 默认参数提前求值，无控制终端时
-`os.getlogin()` 抛 OSError errno 6 (ENXIO)，pgrep 终止分支被跳过。
-
-覆盖：
-- `_current_username()` 逐级降级（USER 设置 / 未设置走 pwd / pwd 失败走 UID）
-- setsid 无 TTY 子进程内调用 `_kill_stale_engine`（USER 已设置 / 未设置两场景）：
-  不抛 ENXIO、pgrep 分支执行、模拟引擎进程（独立会话 + cwd 匹配 + "opencode run" 命令行）被终止
-"""
 import os
 import pwd
 import signal
@@ -22,7 +12,6 @@ from src.domains.runtime.engine import agent as ra
 
 _is_win = sys.platform == "win32"
 
-# 在无 TTY 子进程内执行的验证脚本：spawn victim → 调 _kill_stale_engine → 报告结果
 _CHILD_CODE = textwrap.dedent(
     """
     import os, subprocess, sys, time
@@ -53,7 +42,6 @@ _CHILD_CODE = textwrap.dedent(
 
 
 def _run_no_tty_child(env_extra: dict, tmp_path):
-    """start_new_session=True 模拟 setsid：子进程脱离控制终端（tty_nr=0）。"""
     repo_root = os.path.abspath(os.path.join(os.path.dirname(ra.__file__), "..", ".."))
     victim_cwd = str(tmp_path / "task")
     os.makedirs(victim_cwd, exist_ok=True)

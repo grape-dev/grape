@@ -1,18 +1,3 @@
-"""Issue #3897 D 组（A）：RepoBotToken 历史列回退日志降噪，但回退能力不变。
-
-现场：`RepoBotToken: historical column fallback hit (rc miss)` 约 3.9 万条/小时
-（worker 1.4 万 + mgmt 1.4 万量级）——token 解析是高频率路径，每条历史数据命中都
-打 WARNING，真正的告警被淹掉。
-
-契约（验收 D-1：0 条/小时 **或** debug）：
-  1. 回退仍然生效（返回值不变，**不能**为了降噪把回退路径关掉）；
-  2. 默认降为 DEBUG；
-  3. 同一 `(repo, field)` 只保留 1 条 WARNING / 小时（观测与下线判据 grep 仍可用）；
-  4. 不同 repo 各自有 1 条 WARNING（不是全局只报一次，避免掩盖面）。
-
-全部走 port 桩（`_repos` / `_tokens`）：不依赖测试库表名（schema-mode 用例会把
-`managed_repos` 改名，造成顺序相关的假红），也不触发真实解密。
-"""
 import os
 import sys
 
@@ -30,22 +15,12 @@ _TOKEN = "tok-3897-legacy"
 
 
 class _FakeProvider:
-    """最小 provider：只声明历史列（本用例锁的是回退分支自身的行为）。"""
 
     def token_storage_field(self) -> str:
         return _COL
 
 
 class _PortStub:
-    """转发型端口桩：未被覆盖的名字继续走真实端口。
-
-    为什么不写成 `monkeypatch.setattr(TR._tokens, "<name>", ...)`：端口模块是 PEP 562
-    转发器，`monkeypatch` 的还原会在模块上留下**静态属性**（还原的是「当时的转发结果」
-    而非「无此属性」）；此后同进程任何「patch 实现模块」都不再生效——实测污染
-    `tests/runtime/test_s118_strategy_path_tiering.py::test_uc22_path_tiering_behavior`
-    与 `tests/kernel/test_issue_4351_global_bot_missing_dedupe.py`（Issue #4351 复盘）。
-    改绑 `TR._tokens` / `TR._repos` 这两个模块级引用：teardown 复原引用本身，端口模块零残留。
-    """
 
     def __init__(self, real, **overrides):
         self._real = real
@@ -59,12 +34,6 @@ class _PortStub:
 
 @pytest.fixture
 def strategy(monkeypatch):
-    """把 port 层打桩：rc 恒 miss、历史列恒命中、解密恒等。
-
-    Issue #3740 起 ``RepoBotToken._fetch`` 带 ``(repo_key, field)`` 短 TTL 缓存：
-    本用例锁的是「每次真实存储读 ⇒ 每小时 1 条 WARNING」，故关掉缓存（TTL=0），
-    否则 N 次 fetch 只会产生 1 次存储读、1 条日志，限频语义无从观察。
-    """
     from src.kernel.ports import repos as _repos_port
     from src.kernel.ports import tokens as _tokens_port
 

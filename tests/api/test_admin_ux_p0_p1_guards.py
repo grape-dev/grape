@@ -1,18 +1,3 @@
-"""Static guards for the admin-console P0/P1 UX fixes (UX-AUDIT-REPORT).
-
-Covered:
-- P0-1 AGModal is actually styled in the standalone admin document, and the
-  shared AG component CSS bundle is linked by admin.html.
-- P0-2 <=900px sidebar drawer: hamburger, off-canvas transform, overlay,
-  Esc/overlay close, and body scroll lock.
-- P1-6 light-mode health green and dark-mode blue text / active nav meet AA.
-- P1-7 list/template load errors are rendered as an independent retryable
-  error state instead of falling through to the empty state.
-- P1-8 /admin/system-llm and /admin/global-workers are routed explicitly;
-  /admin/global-workers keeps its URL and renders an overview.
-- Narrow-screen containers can shrink (`min-width: 0`) so the page itself
-  does not scroll horizontally.
-"""
 import re
 from pathlib import Path
 
@@ -34,7 +19,6 @@ def _read(path: Path) -> str:
 
 
 def _gw_bundle(*extra: str) -> str:
-    """页面 + 拆分后的组件/展示函数/共享样式 + 额外源码，按整体校验。"""
     parts = [_read(GW_PAGE)]
     for p in sorted(GW_DIR.rglob("*")):
         if p.is_file() and p.suffix in (".vue", ".js", ".css"):
@@ -62,14 +46,9 @@ def _contrast(fg, bg):
 
 def test_p0_1_admin_shell_loads_ag_component_css_and_has_modal_fallback():
     html = _read(ADMIN_HTML)
-    # Root cause: AGModal scoped CSS is split into shared AG chunks, which the
-    # admin document never linked. ag-ui.css is the stable aggregate produced by
-    # the Vite build; linking it restores AGModal/AGButton for every usage.
     assert "/static-vue/assets/ag-ui.css" in html
     vite = _read(VITE_CONFIG)
     assert "ag-ui.css" in vite
-    # Build-time guard: a bundle without these rules must fail instead of
-    # shipping an invisible confirmation modal.
     assert "AG component CSS bundle missing" in vite
     assert "admin-view.css missing .a-modal__mask fallback" in vite
     assert re.search(r"viewcss/admin-view\.css\?v=\d+", html)
@@ -89,10 +68,7 @@ def test_p0_1_admin_shell_loads_ag_component_css_and_has_modal_fallback():
     assert "border-radius: var(--r2" in panel_css
     assert "box-shadow:" in panel_css
     assert "max-width: min(92vw, 520px)" in panel_css
-    # Teleported dialog must not overflow a 390px viewport.
     assert "min-width: 0" in panel_css
-    # AGModal scoped CSS is more specific than a single class; repeat the class
-    # so the admin mask z-index actually wins over .gw-pop (z-index 1400).
     assert ".a-modal__mask.a-modal__mask" in view
     assert re.search(r"\.a-modal__mask\.a-modal__mask\s*\{[^}]*z-index:\s*2000", view, re.S)
 
@@ -109,7 +85,6 @@ def test_p0_2_admin_sidebar_is_a_narrow_screen_drawer():
     assert ".sb.is-open" in media and "transform: translateX(0)" in media
     assert ".sb-ov.is-open" in media
     assert "body.admv-sb-lock" in view and "overflow: hidden" in view
-    # Esc, overlay and nav clicks all close; the listener is installed and removed.
     assert "e.key === 'Escape'" in view
     assert "closeSidebar" in view
     assert "addEventListener('keydown', onAdminKeydown)" in view
@@ -118,11 +93,8 @@ def test_p0_2_admin_sidebar_is_a_narrow_screen_drawer():
 
 
 def test_p1_6_contrast_tokens_meet_aa():
-    # 亮色 token 在 Tabs.vue 的 :root 块，暗色覆盖在拆分后的 global-workers.css。
     page = _gw_bundle()
-    # Light health green (可用 / 能力完整 / 执行器).
     assert "--gw-green: #15803d;" in page
-    # Dark health green and blue text (on dark card colour 303033).
     assert re.search(r"\[data-theme-mode='dark'\]\)?\s*\{.*?--gw-green: #5ee08a;", page, re.S)
     assert re.search(r"\[data-theme-mode='dark'\]\)?\s*\{.*?--gw-blue-2: #4da3ff;", page, re.S)
 
@@ -150,7 +122,6 @@ def test_p1_7_errors_are_independent_from_empty_state_and_retryable():
     assert 'data-testid="templates-error"' in page
     assert "function retryList()" in page
     assert "function retryTemplates()" in page
-    # Empty states are explicitly suppressed while an error is displayed.
     assert 'v-if="!loadError && !loading && !filteredProviders.length"' in page
     assert 'v-if="!loadError && !loading && !filteredWorkers.length"' in page
     assert 'v-if="!templatesError && !filteredTemplates.length && !templatesLoading"' in page
@@ -163,8 +134,6 @@ def test_p1_8_deep_links_are_explicit_and_global_workers_gets_overview():
     assert "path === SYSLLM_PATH" in view
     assert "view.value = 'sysllm'" in view
     assert "goView('sysllm')" in view
-    # The old behavior reset every unknown /admin path to /admin. sysllm is now
-    # recognized before that fallback.
     assert "view.value = 'cfg'\n    G.history.replaceState({}, '', '/admin')" in view
 
     page = _gw_bundle()

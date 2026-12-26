@@ -1,13 +1,3 @@
-"""Issue #5132：QA 复审派发前的「同 (PR, head_sha) 去重 / 下游 coding 运行中」门禁。
-
-覆盖验收四类场景：
-- 同 PR head 未变更且已完成复审 → 幂等跳过，不重复产出审查报告/不重复 A2A；
-- 下游 coding running/queued → 合并/延迟；
-- head 变更 → 放行；
-- 显式复审（force=true）→ 放行，不被幂等逻辑误拦；
-- 状态查询异常 → fail-open 放行并告警。
-另验证命中标记在事件 payload / 跳过响应中可查询。
-"""
 import json
 
 from src.domains.runtime.event_store import append_event
@@ -70,7 +60,6 @@ class TestQAReviewDispatchGate(A2AGuardTestBase):
                 "AND agent_type=? ORDER BY seq DESC LIMIT 1", (REPO_KEY, agent))
             return c.fetchone()
 
-    # ---- endpoint integration ------------------------------------------------
 
     def test_same_head_completed_qa_skips_duplicate_review(self, monkeypatch):
         client = self._setup()
@@ -122,7 +111,6 @@ class TestQAReviewDispatchGate(A2AGuardTestBase):
         assert payload["_qa_review_gate_action"] == "allow", payload
         assert payload["_qa_review_gate_reason"] == "force_bypass", payload
 
-    # ---- guard unit scenarios ------------------------------------------------
 
     def _guard(self, monkeypatch, live=HEAD, latest=None, downstream=None):
         from src.domains.runtime.engine import qa_review_dispatch_guard as guard

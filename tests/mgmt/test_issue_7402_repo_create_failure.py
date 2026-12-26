@@ -1,18 +1,3 @@
-"""Issue #7402 回归测试：`POST /api/repos/create` 失败可归因、可分类、可安全重试。
-
-缺陷：`create_repo` 抛异常或返回 err-dict 时统一折成
-`HTTPException(502, "创建仓库失败: {e}")`——服务端没有任何 error 级日志（Loki 只剩
-access log `status=502`），4xx/409/429/5xx/超时全折叠成同一个 502，调用方只能盲重试；
-而建仓非幂等，盲重试会把「其实已建仓」变成二次提交。
-
-覆盖（seam = `create_new_repo` 的返回值 / `HTTPException` / 上游调用次数 / ERROR 日志行）：
-1. 结构化 ERROR 字段齐全（provider/owner/name/异常类型/upstream_status/attempt/duration_ms），
-   上游原文经脱敏后入日志；共享映射的 WARNING 同样不得带凭据；
-2. 4xx 同码透传、重名 409（422 只在命中「已存在」文本时归冲突）、401/403 权限、429、5xx、
-   超时各自的 `error_code` 与 `retryable`；上游返回非仓信息 → 显式 502；
-3. 429 与连接未建立至多 3 次调用（1+2），5xx、超时与响应期断连 1 次；
-4. 同名预检命中 → 409 且建仓 0 次；预检自身失败 → 降级继续建仓。
-"""
 
 import os
 import sys
@@ -39,7 +24,6 @@ UPSTREAM_URL = f"https://gitcode.com/api/v5/user/repos?access_token={TOKEN}"
 
 
 class _LogRecorder:
-    """捕获 `repos` 模块日志（只关心本单新增的结构化 ERROR 行）。"""
 
     def __init__(self):
         self.lines = []
@@ -67,7 +51,6 @@ class _LogRecorder:
 
 
 class _Provider:
-    """建仓端口替身：`create_repo` 按用例注入行为，`verify_token` 返回身份登录名。"""
 
     def __init__(self, create_fn, login="u7402"):
         self._create_fn = create_fn
@@ -81,7 +64,6 @@ class _Provider:
 
 
 class _RepoLookup:
-    """`VcsApiClient` 替身：默认「同名仓库不存在」，按用例覆盖。"""
 
     info = {"error": "HTTP 404"}
     raise_on_lookup = None
@@ -96,7 +78,6 @@ class _RepoLookup:
 
 
 def _wire(monkeypatch, create_fn, *, precheck_info=None, lookup_error=None):
-    """装配路由依赖，返回 (create 调用记录, sleep 记录, 日志记录器)。"""
     calls = []
     slept = []
     logger = _LogRecorder()
@@ -172,7 +153,6 @@ def test_upstream_message_is_redacted_before_logging(monkeypatch):
 
 
 def test_shared_map_warning_does_not_leak_token(monkeypatch):
-    """共享映射的 WARNING 把 detail 原样打印——脱敏必须在交给它之前完成。"""
 
     def _boom():
         raise UpstreamAPIError("POST", UPSTREAM_URL, 500, '{"message":"internal error"}')
@@ -225,7 +205,6 @@ def test_upstream_403_maps_to_permission_insufficient(monkeypatch):
 
 
 def test_gitlab_err_dict_conflict_maps_409(monkeypatch):
-    """GitLab 把上游异常吞成 err-dict，状态码只留在文本里——必须走同一映射出口。"""
 
     def _err_dict():
         return {"error": "上游拒绝建仓: GitLab API POST https://gitlab.com/api/v4/projects "
@@ -248,7 +227,6 @@ def test_gitlab_err_dict_conflict_maps_409(monkeypatch):
     ('{"message":"path has already been taken"}', 409),
 ])
 def test_upstream_422_conflict_requires_already_exists_text(monkeypatch, body, expected):
-    """422 也承载参数/路径校验失败，不能无条件当成同名仓库。"""
 
     def _boom():
         raise UpstreamAPIError("POST", UPSTREAM_URL, 422, body)
@@ -326,7 +304,6 @@ def test_connection_not_established_retries_with_fixed_backoff(monkeypatch):
 
 
 def test_response_phase_disconnect_does_not_retry(monkeypatch):
-    """响应期断连时请求已到达上游：可能已建仓，重试会多建一个仓库。"""
 
     def _aborted():
         raise RuntimeError(
@@ -345,7 +322,6 @@ def test_response_phase_disconnect_does_not_retry(monkeypatch):
 
 
 def test_non_dict_create_response_is_explicit_failure(monkeypatch):
-    """建仓返回非仓信息 = 上游契约破坏，必须显式失败，不得折算成空仓信息继续托管。"""
 
     calls, _, _ = _wire(monkeypatch, lambda: ["unexpected"])
 

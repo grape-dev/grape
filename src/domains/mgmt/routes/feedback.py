@@ -1,14 +1,3 @@
-"""问题反馈路由（Issue #174 + feedback-openapi-expose-design weekly-08）。
-
-数据存储在 grape_db 的 user_feedback 表中，由工作台直接读写。
-Admin 管理台通过 grapeJdbc 直接查同一张表。
-
-weekly-08 对外改造：
-- POST /api/feedback（submit）对外 = dual（`tk_` Agent 可调，自动反馈闭环）；
-- mine/context/delete/upload = user_only（`require_no_session_token`）；
-- list/stats/status 为管理端点 = require_admin（堵住原本无鉴权漏洞）；
-- tk_ 提交由服务端从 token 权威解析仓库/任务/agent/技能（不信任请求体）。
-"""
 from src.kernel.audit.decorators import audited
 from fastapi import APIRouter, Depends, Query, UploadFile, File, HTTPException
 from pydantic import BaseModel
@@ -21,7 +10,7 @@ from src.api.deps import (
 )
 from src.kernel.config import log
 from src.kernel.session_manager import db, db_lock
-from src.domains.runtime import public as _rt_public  # 跨域读一律走 owner 域 public
+from src.domains.runtime import public as _rt_public
 from src.api.auth_caps import is_worker_session
 from src.api.feedback_status import (
     FEEDBACK_STATUS_RESOLVED,
@@ -31,7 +20,6 @@ from src.api.feedback_status import (
     internal_issue_state_by_number,
 )
 
-# 每个 Agent 任务（tk_ / session_key）最大反馈条数（feedback-openapi-expose-design.md §四.9）
 FEEDBACK_MAX_PER_AGENT_TASK = 2
 
 router = APIRouter(prefix='/api', tags=['feedback'])
@@ -47,38 +35,23 @@ class FeedbackBody(BaseModel):
     attachment_name: str = ''
     event_seq: int = 0
     feedback_kind: str = ''
-    # Issue #4588：客户端上下文三字段（缺省空串，旧客户端不带仍 200）。
-    # `client_version` 是宿主既有字段，过渡期作为 `plugin_version` 的别名。
     client_channel: str = ''
     plugin_version: str = ''
     client_os: str = ''
     client_version: str = ''
 
 
-# ===== Issue #4588：客户端上下文归一（非法值置空 + warn，不返回 400）=====
-# 枚举随插件版本漂移，400 会让老包/灰度包提交失败（与「旧客户端兼容」验收冲突）；
-# 置空后管理端归入「未知」桶，仍然可观测。
 CLIENT_CHANNELS = frozenset({"dsh", "aishell"})
 CLIENT_OS_VALUES = frozenset({"windows", "macos", "linux"})
-#: 宿主原始 platform 值 → 归一值（旧插件直接上报 Node 的 process.platform）
 CLIENT_OS_ALIASES = {"win32": "windows", "darwin": "macos", "linux": "linux"}
 PLUGIN_VERSION_MAX_LEN = 64
-#: 管理端筛选「未知桶」的哨兵值（stats 里空串也归并成 unknown）
 UNKNOWN_BUCKET = "unknown"
-#: 列表接口分页默认值（API 契约已记录：help/api 反馈列表的 size 与本值一致）
 FEEDBACK_PAGE_SIZE_DEFAULT = 20
-#: stats `byPluginVersion` 的桶数上限 = 20（含聚合桶 other）。出处 = **Issue #4588 的需求补充**
-#: （决策评论 2026-11-30，comment 205388933）：插件版本号是自由文本、去重基数无界，
-#: 一次响应固定 ≤20 桶便于调用方稳定解析，超出部分归 other，各桶之和仍等于未删除反馈总数。
-#: 同一口径登记在 help/api/17-feedback.md 的 byPluginVersion 小节；用例校验常量与文档一致。
-#: 与列表分页默认值 FEEDBACK_PAGE_SIZE_DEFAULT 解耦：分页契约描述「每页条数」，
-#: 改分页默认值不得隐式改变统计口径（架构守护 B2 复审条件 B）。本 PR 不含管理台展示页。
 STATS_VERSION_TOP_N = 20
 STATS_OTHER_BUCKET = "other"
 
 
 def _norm_client_channel(raw: str) -> str:
-    """渠道归一：strip/lower → 白名单；非法值置空并记 warn。"""
     v = str(raw or "").strip().lower()
     if not v:
         return ""
@@ -89,7 +62,6 @@ def _norm_client_channel(raw: str) -> str:
 
 
 def _norm_client_os(raw: str) -> str:
-    """系统归一：strip/lower → 别名映射（win32/darwin）→ 白名单；非法值置空 + warn。"""
     v = str(raw or "").strip().lower()
     if not v:
         return ""
@@ -101,13 +73,6 @@ def _norm_client_os(raw: str) -> str:
 
 
 def _norm_plugin_version(plugin_version: str, client_version: str) -> str:
-    """插件版本：`plugin_version` 优先，空则回退 `client_version`，strip 且截断 64。
-
-    哨兵值 `unknown` 与聚合桶 `other` 一并置空：二者分别是管理端的「未知桶」与
-    Top-N 截断余量桶的保留键，客户端真把它们当版本号提交会与聚合桶撞桶（stats 里
-    后写覆盖先写、筛选永远筛不到字面量那条）；控制字符（`\\r`/`\\n`）替换为空格，
-    避免伪造服务端日志行（Issue #4588 复审建议）。
-    """
     v = str(plugin_version or "").strip() or str(client_version or "").strip()
     if v.lower() in (UNKNOWN_BUCKET, STATS_OTHER_BUCKET):
         return ""
@@ -116,13 +81,11 @@ def _norm_plugin_version(plugin_version: str, client_version: str) -> str:
 
 
 def _filter_channel(raw: str) -> str:
-    """管理端渠道筛选取值：strip/lower + `unknown` 哨兵 → 空串桶。"""
     v = str(raw or "").strip().lower()
     return "" if v == UNKNOWN_BUCKET else v
 
 
 def _filter_os(raw: str) -> str:
-    """管理端系统筛选取值：strip/lower + 别名映射 + `unknown` 哨兵 → 空串桶。"""
     v = str(raw or "").strip().lower()
     if not v or v == UNKNOWN_BUCKET:
         return ""
@@ -130,23 +93,15 @@ def _filter_os(raw: str) -> str:
 
 
 def _filter_version(raw: str) -> str:
-    """管理端插件版本筛选取值（精确匹配）+ `unknown` 哨兵 → 空串桶。"""
     v = str(raw or "").strip()
     return "" if v.lower() == UNKNOWN_BUCKET else v
 
 
-# ===== Issue #4588 复审：三列缺位时的运行期降级 =====
-# 迁移 202611270007 失败/未执行时（ALTER 权限、MDL 超时等），新代码的 INSERT/SELECT
-# 若照旧硬写三列，反馈提交与列表会直接 1054 —— 整条反馈链路不可用。
-# 这里进程内探测一次：缺列则先就地补列（迁移 fn 幂等，自愈）；仍缺则降级为
-# 不含三列的老 SQL（反馈主流程可用，渠道/版本/系统暂时为空），并打一次 WARN。
-# 修复迁移后重启进程即恢复完整字段（探针结果缓存，不逐请求查 information_schema）。
 _CLIENT_CTX_READY = None
 _CLIENT_CTX_COLUMNS = ("client_channel", "plugin_version", "client_os")
 
 
 def _client_ctx_columns_ready() -> bool:
-    """user_feedback 客户端上下文三列是否可读写（进程内缓存一次）。"""
     global _CLIENT_CTX_READY
     if _CLIENT_CTX_READY is not None:
         return _CLIENT_CTX_READY
@@ -160,7 +115,6 @@ def _client_ctx_columns_ready() -> bool:
             cols = set(table_columns(_db.cursor(), "user_feedback"))
         ready = set(_CLIENT_CTX_COLUMNS) <= cols
         if not ready:
-            # 自愈：迁移执行器对失败只报错不阻断启动，这里在首个反馈请求上再补一次
             try:
                 from src.domains.mgmt.migrations.feedback_client_context_columns import (
                     add_feedback_client_context_columns,
@@ -169,9 +123,9 @@ def _client_ctx_columns_ready() -> bool:
                 with db_lock:
                     cols = set(table_columns(_db.cursor(), "user_feedback"))
                 ready = set(_CLIENT_CTX_COLUMNS) <= cols
-            except Exception as _he:  # noqa: BLE001 - 自愈失败走降级
+            except Exception as _he:
                 log.warning(f"feedback: 客户端上下文三列补列失败，降级老字段读写: {_he}")
-    except Exception as _e:  # noqa: BLE001 - 探测失败按缺列处理，保证反馈可用
+    except Exception as _e:
         log.warning(f"feedback: 探测客户端上下文三列失败，降级老字段读写: {_e}")
 
     _CLIENT_CTX_READY = ready
@@ -183,12 +137,6 @@ def _client_ctx_columns_ready() -> bool:
 
 
 def _feedback_issue_url(repo_key, issue_number) -> str:
-    """关联 Issue 的浏览器地址：平台卡驱动现算，解析不出返回空串。
-
-    建单落库与只读回填共用同一口径 —— 平台卡缺失时 `repo_issue_url` 返回空串，
-    即保持 `issue_url=''` 的「未转换」语义（转换器 claim / release / mark_converted
-    以空串为独占哨兵），绝不写 NULL。
-    """
     if not (repo_key and issue_number):
         return ''
     from src.domains.mgmt.public import repo_issue_url
@@ -197,12 +145,6 @@ def _feedback_issue_url(repo_key, issue_number) -> str:
 
 
 def _backfill_issue_urls(items: list) -> list:
-    """只读补齐 `issue_url`：库内为空且 repo_key+issue_number 有值时现算回填。
-
-    `issue_url=''` 是转换器独占的占位哨兵，本函数只改响应对象、不写库：
-    已转换的行保持原值，历史「有单号无链接」的行因此不需要数据迁移。
-    官方支路的链接来自官方单而非当前任务 Issue，不在此回填。
-    """
     from src.domains.mgmt.public import feedback_routes_to_official
     for it in items:
         if it.get("issue_url"):
@@ -216,19 +158,13 @@ def _backfill_issue_urls(items: list) -> list:
 
 
 def _annotate_issue_states(items: list) -> list:
-    """给反馈列表/详情项补关联 Issue 实时 stage/status（Issue #5216）。
-
-    内部 issue_id → 批量查 runtime 域 issue 表（一次 IN 查询）；
-    外部 issue（无内部映射）仅在反馈已 resolved 时拉取 open/closed 判定「待验证」，
-    避免列表逐行打外部 API。查不到状态时 `issue_terminal=None`、不误判待验证。
-    """
     ids = [it.get("issue_id") for it in items if it.get("issue_id")]
     state_map = {}
     if ids:
         try:
             for r in _rt_public.issue_stage_status_rows(ids):
                 state_map[str(r[0])] = (r[1] or "", r[2] or "", True)
-        except Exception as e:  # noqa: BLE001 - 状态透出失败不阻断反馈列表
+        except Exception as e:
             log.warning(f"feedback issue state lookup failed: {e}")
     for it in items:
         iid = it.get("issue_id")
@@ -240,7 +176,7 @@ def _annotate_issue_states(items: list) -> list:
                 stage, status, known = load_issue_state(
                     None, it.get("repo_key", ""), it.get("issue_number", ""),
                     it.get("issue_url", ""))
-            except Exception as e:  # noqa: BLE001 - 外部拉取失败按未知处理
+            except Exception as e:
                 log.debug(f"feedback external issue state lookup failed: {e}")
         it["issue_stage"] = stage
         it["issue_status"] = status
@@ -252,21 +188,13 @@ def _annotate_issue_states(items: list) -> list:
 
 
 def _check_context_access(user: dict, repo_key: str) -> None:
-    """反馈上下文仓库归属校验。
-
-    session_token（tk_）→ 跳过（token 已绑定仓库，作用域天然受限）；
-    jwt / api_key → 走真实 managed_repos 校验（api_key 也按 uid 查，防跨仓库读取
-    他人事件上下文，feedback-openapi 注 7）。
-    """
     if is_worker_session(user):
         return
     from src.api.deps import check_repo_access
-    # api_key 也强制真实校验：把 auth_type 伪装成 jwt，让 check_repo_access 走 managed_repos
     check_repo_access({**user, "auth_type": "jwt"}, repo_key)
 
 
 def _resolve_skill(skill_name: str):
-    """技能名 → (skill_id, skill_name, scope)；official 优先，取活跃技能。"""
     if not skill_name:
         return None, '', ''
     try:
@@ -274,47 +202,34 @@ def _resolve_skill(skill_name: str):
         if r:
             return r[0], r[1] or '', r[2] or ''
         return None, skill_name, ''
-    except Exception as exc:  # noqa: BLE001 - 解析失败降级为空技能，不阻断反馈提交
+    except Exception as exc:
         log.debug(f"feedback skill resolve failed: {exc}")
         return None, skill_name, ''
 
 
 def _collect_feedback_context(event_seq: int, user: dict):
-    """按 event_seq 服务端现查任务上下文（feedback-task-context-design.md §4.1）。
-
-    权威信息全部取自 DB（events/agent_tasks/agent_runtimes），不信任前端拼装：
-    - 仓库/issue/agent → events 表
-    - 任务 → agent_tasks（event_seq 关联最新一条）
-    - 技能 → agent_tasks.skill → skill 表（id/scope，weekly-08 新增）
-    - 引擎 → 与 events 详情同源的多级归因（runtime_id → 场景 → session）
-    返回 dict（含 repo_key/task/issue/engine/skill/fail_summary），失败返回 None。
-    """
     import re as _re
     try:
         row = _rt_public.read_one_any("event_feedback_row", (event_seq,))
         if not row:
             return None
         repo_key = row[1] or ''
-        # 权限：与 events 详情一致（无权访问该仓库的事件不能带上下文）
         try:
             _check_context_access(user, repo_key)
         except Exception:
             return None
-        # issue_id 形如 "379" 或 "#pr_12_3"：拆内部 id 与展示号
         raw_issue = str(row[2] or '')
         issue_number = ''
         m = _re.search(r"(\d+)", raw_issue)
         if m:
             issue_number = m.group(1)
-        # 内部整型 card id（grape issue 表主键）
         issue_id_int = None
         try:
             ir = _rt_public.read_one_any("issue_id_by_repo_number", (repo_key, issue_number))
             if ir:
                 issue_id_int = ir[0]
-        except Exception as exc:  # noqa: BLE001 - 卡片 id 仅用于详情链接，缺失不影响反馈
+        except Exception as exc:
             log.debug(f"feedback issue id lookup failed: {exc}")
-        # 关联任务（最新一条）
         task = None
         engine = None
         task_result_text = ''
@@ -332,7 +247,6 @@ def _collect_feedback_context(event_seq: int, user: dict):
                 skill_id, skill_name, skill_scope = _resolve_skill(tr[7] or '')
         except Exception:
             task = None
-        # 引擎归因（与 events 详情同源：runtime_id → 场景 → session 绑定）
         runtime_id = (task or {}).get("runtime_id") or 0
         if not runtime_id:
             try:
@@ -340,7 +254,7 @@ def _collect_feedback_context(event_seq: int, user: dict):
                     "devops_session_runtime_id_by_repo_agent", (repo_key, row[3] or ''))
                 if sr:
                     runtime_id = sr[0]
-            except Exception as exc:  # noqa: BLE001 - 引擎归因尽力而为，取不到就不带引擎信息
+            except Exception as exc:
                 log.debug(f"feedback engine session lookup failed: {exc}")
         if runtime_id:
             try:
@@ -363,7 +277,6 @@ def _collect_feedback_context(event_seq: int, user: dict):
                 engine["health_score"] = hd.get("health_score")
             except Exception:
                 pass
-        # 失败摘要：result_text 优先，回退 events.result
         summary_src = task_result_text
         if not summary_src:
             summary_src = str(row[6] or '')
@@ -386,11 +299,6 @@ def _collect_feedback_context(event_seq: int, user: dict):
 
 
 def _resolve_token_task_context(user: dict) -> dict:
-    """session_token（tk_）分支：从 token 权威解析仓库/任务/agent/技能，不信任请求体。
-
-    repo_key/agent_type ← token 绑定字段；
-    task_id ← token.session_key → agent_tasks 反查 event_seq/skill/runtime_id。
-    """
     repo_key = user.get("repo_key") or ''
     task_id = user.get("session_key") or ''
     agent_type = user.get("agent_type") or ''
@@ -406,7 +314,7 @@ def _resolve_token_task_context(user: dict) -> dict:
                 skill_name = r[2] or ''
                 runtime_id = r[3] or 0
                 repo_key = repo_key or (r[4] or '')
-        except Exception as exc:  # noqa: BLE001 - token 上下文解析尽力而为，失败退回 token 字段
+        except Exception as exc:
             log.debug(f"feedback token task context failed: {exc}")
     skill_id, skill_name, skill_scope = _resolve_skill(skill_name)
     return {
@@ -422,7 +330,6 @@ def _resolve_token_task_context(user: dict) -> dict:
 
 
 def _agent_task_feedback_count(task_id: str) -> int:
-    """统计同一任务（tk_ session_key）已提交的 agent 反馈条数。"""
     try:
         with db_lock:
             c = db.cursor()
@@ -438,7 +345,6 @@ def _agent_task_feedback_count(task_id: str) -> int:
             summary="Get feedback context", description="Task-failure feedback context (server-collected, repo access checked), user-only (tk_ -> 403).",
             tags=["feedback"])
 def get_feedback_context(event_seq: int, user: dict = Depends(require_no_session_token)):
-    """任务失败反馈上下文（服务端权威搜集，前端只传 seq）。"""
     ctx = _collect_feedback_context(event_seq, user)
     if ctx is None:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "事件未找到或无权限"})
@@ -450,21 +356,13 @@ def get_feedback_context(event_seq: int, user: dict = Depends(require_no_session
              tags=["feedback"])
 @audited
 def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or_api_key)):
-    """提交问题反馈（写入 grape_db user_feedback 表）。
-
-    - session_token（tk_，Agent 自动反馈）：服务端从 token 权威解析上下文，
-      忽略请求体的 repo_key/event_seq/skill；每任务 ≤ FEEDBACK_MAX_PER_AGENT_TASK 条。
-    - JWT / API Key：带 event_seq 时服务端现查上下文落库，repo_key 仅在无 seq 时生效。
-    """
     auth_type = user.get("auth_type", "jwt")
     source = "agent" if is_worker_session(user) else "user"
 
     if is_worker_session(user):
-        # Agent 自动反馈：token 权威解析（不信任 body）
         token_ctx = _resolve_token_task_context(user)
         repo_key = token_ctx["repo_key"]
         task_id = token_ctx["task_id"] or ''
-        # 每任务限流：≤2 条
         if task_id and _agent_task_feedback_count(task_id) >= FEEDBACK_MAX_PER_AGENT_TASK:
             raise HTTPException(status_code=429, detail={
                 "code": 429, "message": f"每个任务最多提交 {FEEDBACK_MAX_PER_AGENT_TASK} 条反馈"})
@@ -473,7 +371,6 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
         if event_seq:
             ctx = _collect_feedback_context(event_seq, user)
         if ctx is None:
-            # token 已绑定仓库，直接可用；任务上下文尽力而为
             ctx = {
                 "repo_key": repo_key,
                 "event_seq": event_seq,
@@ -491,7 +388,6 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
         skill = (ctx or {}).get("skill") or {}
         fail_summary = (ctx or {}).get("fail_summary") or ''
     else:
-        # 用户反馈：带 event_seq 服务端现查上下文
         ctx = _collect_feedback_context(body.event_seq, user) if body.event_seq else None
         repo_key = (ctx and ctx.get("repo_key")) or (body.repo_key or '')
         task_id = (ctx and (ctx.get("task") or {}).get("task_id")) or ''
@@ -504,15 +400,10 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
     skill_id = skill.get("skill_id")
     skill_name = skill.get("skill_name") or ''
     skill_scope = skill.get("skill_scope") or ''
-    # 挂在既有 Issue 上的反馈（agent 反馈常态）不走转换器，落库时就把链接写好。
-    # 官方支路的 issue_url 由转换器建出官方单后回写，此处留空串（未转换哨兵），
-    # 否则会预填当前任务 Issue 的错误链接并把该行挡在待转换队列外。
     from src.domains.mgmt.public import feedback_routes_to_official
     issue_url = ('' if feedback_routes_to_official(source, skill_scope, body.feedback_kind)
                  else _feedback_issue_url(repo_key, issue_number))
 
-    # Issue #4588：客户端上下文三字段只对 source='user' 生效；agent（tk_）恒空串
-    # （agent 的渠道/版本/系统由服务端已知的运行环境描述，不信任 body）。
     if source == "user":
         client_channel = _norm_client_channel(body.client_channel)
         client_os = _norm_client_os(body.client_os)
@@ -522,8 +413,6 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
         client_os = ''
         plugin_version = ''
 
-    # M-1（feedback-issue-body-redact-m1-design.md）：fail_summary 会进入转换器生成的公开仓库 Issue 正文，
-    # 落库前先脱敏（防明文囤积库内）；出转时 _build_issue_body 再打码一次兜存量明文。两层皆幂等。
     from src.domains.insight.public import redact_issue_text
     fail_summary = redact_issue_text(fail_summary, 500)
 
@@ -535,8 +424,6 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
         except Exception:
             engine_info = ''
     has_ctx = _client_ctx_columns_ready()
-    # `_base_cols` 与 `_base_vals` 成对：增删列必须同步改占位符个数（`status` 是
-    # 位置固定的字面量 'open'，两侧都按它分段）。
     _base_cols = (
         "user_id, username, category, title, description, page_url, repo_key, "
         "attachment_url, attachment_name, status, event_seq, task_id, issue_id, "
@@ -589,7 +476,6 @@ def list_feedback(
     search: str = Query('', description='搜索标题/描述'),
     source: str = Query('', description='筛选来源 user/agent'),
     channel: str = Query('', description='筛选反馈渠道 dsh/aishell/unknown'),
-    # 对外参数名保持 `os`（alias），形参改名避免遮蔽本模块的 `import os`（upload 端点用 os.path）
     os_filter: str = Query('', alias='os',
                            description='筛选系统 windows/macos/linux/unknown（兼容 win32/darwin）'),
     plugin_version: str = Query('', description='筛选插件版本（精确匹配，unknown=空串桶）'),
@@ -597,11 +483,6 @@ def list_feedback(
     size: int = Query(FEEDBACK_PAGE_SIZE_DEFAULT, ge=1, le=100),
     user: dict = Depends(require_admin),
 ):
-    """反馈列表（仅供 admin 管理台调用，role=admin JWT）。
-
-    Issue #4588：新增 channel/os/plugin_version 三过滤（可与 status/source 组合），
-    并回传三字段，管理端据此筛选与分组。筛选取值 `unknown` 表示「未知桶」（空串）。
-    """
     has_ctx = _client_ctx_columns_ready()
     try:
         with db_lock:
@@ -670,7 +551,6 @@ def list_feedback(
         _annotate_issue_states(items)
         _backfill_issue_urls(items)
 
-        # 统计
         stats = _get_stats()
 
         return {"items": items, "total": total, "page": page, "stats": stats}
@@ -684,10 +564,6 @@ def list_feedback(
             tags=["feedback"])
 @audited
 def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_admin)):
-    """更新反馈状态（仅 admin 管理台调用）。
-
-    handler_name 以 admin JWT 的 username 为权威值（不信任请求体任意值）。
-    """
     new_status = body.get("status", "")
     priority = body.get("priority")
     handler_name = user.get("username") or body.get("handler_name", "")
@@ -695,9 +571,6 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
     if new_status not in ("open", "in_progress", "resolved", "closed"):
         return {"error": "无效状态"}
     if new_status == FEEDBACK_STATUS_RESOLVED:
-        # Issue #5216：置 resolved 前校验关联 Issue 真实终态；非终态要求二次确认
-        # Issue #5214：无 issue_id 但带 repo_key+issue_number 的内部关联同样要守——
-        # 内部 Issue 卡状态权威，非终态直接拒绝（success=False / ISSUE_NOT_TERMINAL）。
         with db_lock:
             c = db.cursor()
             c.execute("SELECT issue_id, repo_key, issue_number, issue_url "
@@ -759,10 +632,6 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
                tags=["feedback"])
 @audited
 def delete_feedback(fid: int, user: dict = Depends(require_no_session_token)):
-    """删除反馈（软删除，仅本人可操作）。
-
-    校验 user_id 归属：非本人返回 403。
-    """
     uid = user.get('id') or 0
     try:
         with db_lock:
@@ -792,7 +661,6 @@ def delete_feedback(fid: int, user: dict = Depends(require_no_session_token)):
             description="Feedback statistics by status/category (admin-only).",
             tags=["feedback"])
 def feedback_stats(user: dict = Depends(require_admin)):
-    """反馈统计（仅供 admin 管理台调用）。"""
     return _get_stats()
 
 
@@ -806,7 +674,6 @@ def my_feedback(
     page: int = Query(1, ge=1, description='页码，从 1 开始（1-based），合法范围 1..total_pages'),
     size: int = Query(10, ge=1, le=100),
 ):
-    """查看当前用户提交的反馈列表（分页，1-based：page 合法范围 1..total_pages）。"""
     uid = user.get('id') or 0
     has_ctx = _client_ctx_columns_ready()
     try:
@@ -835,7 +702,6 @@ def my_feedback(
                 "issue_url": r[14] or '', "issue_number": r[15] or '',
                 "issue_id": r[16], "repo_key": r[17] or '',
                 "skill_scope": r[18] or '', "feedback_kind": r[19] or '',
-                # Issue #4588：客户端上下文三字段（旧行为空串）
                 "client_channel": (r[20] if has_ctx else '') or '',
                 "plugin_version": (r[21] if has_ctx else '') or '',
                 "client_os": (r[22] if has_ctx else '') or '',
@@ -850,13 +716,6 @@ def my_feedback(
 
 
 def _group_plugin_version(c) -> dict:
-    """`byPluginVersion`：Top-N 聚合 + `other` 余量桶（有界资产）。
-
-    `plugin_version` 是客户端自由文本（任意登录用户可提交任意版本串），GROUP BY 去重
-    基数无界 —— 不截断会让 stats 随版本串数量线性膨胀。这里只取计数最高的
-    `STATS_VERSION_TOP_N` 个桶，其余归并到 `other`；余量 = 总行数 − Top-N 计数之和
-    （每行只属于一个桶，故差值就是被截掉的行数），保证各桶计数仍可对总账。
-    """
     c.execute("SELECT plugin_version, COUNT(*) FROM user_feedback WHERE is_deleted=0 "
               "GROUP BY plugin_version ORDER BY COUNT(*) DESC, plugin_version ASC LIMIT ?",
               (STATS_VERSION_TOP_N,))
@@ -873,13 +732,6 @@ def _group_plugin_version(c) -> dict:
 
 
 def _get_stats():
-    """查询反馈统计数据。
-
-    Issue #4588：额外按客户端上下文三分组（byChannel / byOs / byPluginVersion），
-    每项独立 try/except —— 缺列（老库未迁移）时该项降级为空对象，不炸整页
-    （与既有 bySource 同口径）。空串归并为 `unknown` 桶，便于管理端筛选；
-    `byPluginVersion` 另按 Top-N 截断，余量归 `other`（自由文本版本基数无界）。
-    """
     try:
         with db_lock:
             c = db.cursor()
@@ -892,7 +744,6 @@ def _get_stats():
                 c.execute("SELECT COUNT(*) FROM user_feedback WHERE category=? AND is_deleted=0", (cat,))
                 result["byCategory"][cat] = c.fetchone()[0]
             result["byCategory"]["total"] = sum(result["byCategory"].values())
-            # Agent 来源统计（weekly-08：devops agent 意见反馈可见性）
             try:
                 c.execute("SELECT COUNT(*) FROM user_feedback WHERE source='agent' AND is_deleted=0")
                 result["bySource"] = {"agent": c.fetchone()[0], "user": 0}
@@ -900,9 +751,6 @@ def _get_stats():
                 result["bySource"]["user"] = c.fetchone()[0]
             except Exception:
                 result["bySource"] = {}
-            # 客户端上下文三分组（Issue #4588）：列名是代码内常量，不来自请求。
-            # channel/os 有写入白名单（基数天然 ≤4），直接全量分组；
-            # 版本号是自由文本 → 走 Top-N + other（见 _group_plugin_version）。
             for key, col in (("byChannel", "client_channel"),
                              ("byOs", "client_os")):
                 try:
@@ -928,12 +776,6 @@ def _get_stats():
 @audited
 async def upload_feedback_attachment(file: UploadFile = File(...),
                                      user: dict = Depends(require_no_session_token)):
-    """上传反馈附件（图片或 zip 文件）。
-
-    OBS 模式下存到 OBS 桶（feedback/ 目录），返回签名 URL。
-    非 OBS 模式下存到本地 static/uploads/feedback/，返回本地路径。
-    """
-    # 校验文件类型：图片 + zip
     allowed_types = {
         "image/jpeg", "image/png", "image/webp", "image/gif", "image/svg+xml",
         "application/zip", "application/x-zip-compressed", "application/octet-stream",
@@ -947,23 +789,19 @@ async def upload_feedback_attachment(file: UploadFile = File(...),
     if not ext:
         ext = ".png"
 
-    # 读取并校验大小（5MB）
     content = await file.read()
     if len(content) > 5 * 1024 * 1024:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "文件不能超过 5MB"})
 
-    # 生成唯一 key
     file_key = f"feedback/{uuid.uuid4().hex[:16]}{ext}"
 
     from src.domains.runtime.public import get_storage
     storage = get_storage()
     if storage:
-        # OBS 模式：存到 OBS 桶
         storage.save_bytes(file_key, content)
-        url = storage.temporary_url(file_key, expires=3600 * 24 * 7)  # 7 天有效
+        url = storage.temporary_url(file_key, expires=3600 * 24 * 7)
         log.info(f"feedback upload: OBS key={file_key} size={len(content)} by={user.get('username')}")
     else:
-        # 非 OBS 模式：存到本地
         static_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "api", "frontend", "shell", "uploads", "feedback")
         os.makedirs(static_dir, exist_ok=True)
         local_name = file_key.replace("feedback/", "")

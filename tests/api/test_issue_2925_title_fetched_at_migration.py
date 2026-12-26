@@ -1,10 +1,3 @@
-"""Issue #2925 迁移 202611170043 行为锁：`issue.title_fetched_at` 补列。
-
-口径：
-- 创建：列不存在时补出 `title_fetched_at`（pipeline 标题兜底的「已尝试」标记）；
-- 幂等：二次执行不重复加列、不报错；
-- strict：补列失败必须抛出（迁移执行器据此**不盖章**），列不得被假绿。
-"""
 import contextlib
 import sqlite3
 
@@ -44,7 +37,6 @@ def test_migration_is_idempotent(conn):
 
 
 def test_migration_strict_failure_raises_and_does_not_stamp(conn, monkeypatch):
-    """strict 补列失败 → 异常向上抛出（执行器不盖章），列保持缺失。"""
     calls = []
 
     def _boom(c, tbl, col, ddl, **kw):

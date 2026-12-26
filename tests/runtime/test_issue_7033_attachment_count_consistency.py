@@ -1,17 +1,9 @@
-"""Issue #7033：issues detail.attachments_count 恒等于附件清单条数。
-
-`_repo_keys_of` 给出的候选集含裸键与各平台前缀别名，它们映射到同一个
-(owner, repo) 附件存储前缀；逐别名枚举会把同一批附件重复计数（1 个附件被数成
-5 个）。本用例覆盖 0 / 1 / 多条附件下的同源同口径，以及仓库级聚合、单 issue
-清单、详情计数三条读路径的一致性。
-"""
 from __future__ import annotations
 
 import os
 
 import pytest
 
-# 候选集形态与 `_repo_keys_of` 一致：裸键 + 每个平台前缀别名，指向同一 owner/repo。
 REPO_ALIASES = [
     "own/repo7033a",
     "gitcode:own/repo7033a",
@@ -24,7 +16,6 @@ ISSUE = "9"
 
 
 class _FakeObs:
-    """模拟 OBS：对象键已剥全局前缀，入参前缀可带全局前缀（与 ObsStorage 幂等）。"""
 
     def __init__(self, keys: list[str]):
         self.keys = keys
@@ -95,16 +86,13 @@ def test_detail_count_equals_list_across_aliases(monkeypatch):
     out = ri.get_issue_detail("own", "repo7033a", ISSUE, user={"id": 1, "auth_type": "jwt"})
     listed = ic._attach_list("own", "repo7033a", ISSUE)
     assert out["attachments_count"] == len(listed) == 3
-    # 同一存储前缀只枚举一次：多平台别名不再把 1 个附件数成多条
     assert sorted(a["filename"] for a in listed) == ["data.zip", "img.png", "spec.md"]
 
 
 def test_issue_dirs_single_source(monkeypatch):
     import src.domains.runtime.issues_center as ic
-    # 已建单：只看本单目录，共享 pending 不计入（建单时已迁移）
     assert ic._attach_issue_dirs(7033) == ["7033"]
     assert ic._attach_issue_dirs("7033") == ["7033"]
-    # 未建单：只有建单前临时目录
     assert ic._attach_issue_dirs(None) == ["pending"]
     assert ic._attach_issue_dirs("") == ["pending"]
 
@@ -119,7 +107,6 @@ def test_local_backend_count_equals_list(monkeypatch, tmp_path):
                         lambda: "https://grape.test")
     ic._attach_save("own", "repo7033a", ISSUE, "a.md", b"1")
     ic._attach_save("own", "repo7033a", ISSUE, "b.png", b"2")
-    # 目录项不是附件：计数与清单都必须跳过
     os.makedirs(os.path.join(ic._attach_base_dir("own", "repo7033a", ISSUE), "sub"))
 
     atts = ic._attach_list("own", "repo7033a", ISSUE)

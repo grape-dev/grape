@@ -1,13 +1,3 @@
-"""派发时刻刷新 A2A 对象的 head 与最新结论（Issue #3964）。
-
-队列里的 a2a_event 在入队时冻结了 context；真正派发时 PR head 可能已前进、
-审查结论可能已更新。此时把冻结的旧摘要直接下发，下游会按旧 head 重复实现。
-
-本模块在 ``run_a2a_dispatch`` 真正交付前按 PR 重新读取实时 head 与最近一次
-审查结论，重写 context，并显式标注这是一次重复派发（上一轮 seq / head /
-派发时点）。读取失败时保留可用快照，但写 ``stale=true`` 与快照时间，不静默
-沿用旧值。首次派发（没有同 Issue+Agent 的历史 a2a_event）原样返回，行为不变。
-"""
 from __future__ import annotations
 
 import json
@@ -26,7 +16,6 @@ from src.kernel.a2a_redispatch_fields import (
     STALE_FIELD,
 )
 
-# context 里出现的提交号（短 sha 允许 7 位）用于校验 sha 形态。
 _SHA_TOKEN_RE = re.compile(r"\b[0-9a-f]{7,64}\b", re.IGNORECASE)
 _HEAD_FIELDS = ("delivery_sha", "_review_head_sha", "review_head_sha",
                 "reviewed_head_sha", "_reviewed_head_sha",
@@ -103,10 +92,6 @@ def _previous_from_row(row) -> PreviousDispatch:
 
 def find_previous_dispatch(repo_key: str, issue_ref: str, agent_name: str,
                            exclude_seq=0, rows_reader=None) -> PreviousDispatch:
-    """同 Issue + 同 Agent 严格早于当前 seq 的最近一条 a2a_event。
-
-    返回空 ``PreviousDispatch(seq=0)`` 表示首次派发。
-    """
     if not repo_key or not issue_ref:
         return PreviousDispatch()
     try:
@@ -118,7 +103,7 @@ def find_previous_dispatch(repo_key: str, issue_ref: str, agent_name: str,
     reader = rows_reader or _default_rows_reader
     try:
         row = reader(repo_key, issue_ref, agent_name, current)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         from src.kernel.config import log
         log.warning(f"A2A #3964: previous dispatch lookup failed "
                     f"repo={repo_key} issue={issue_ref} agent={agent_name}: {exc}")
@@ -144,7 +129,6 @@ def build_refresh_fields(pr_number: str, original_context: str,
                          conclusion_error: str = "", verdict: dict | None = None,
                          now: str = "", snapshot_time: str = "",
                          previous_error: str = "") -> dict:
-    """构造刷新字段；首次派发不由本函数处理（调用方已短路）。"""
     dispatched_at = now or _now_iso()
     snapshot_at = str(snapshot_time or dispatched_at)
     redispatch = {
@@ -215,7 +199,7 @@ def _resolve_live_context(repo_key: str, pr_number: str, issue_ref: str,
         try:
             live, live_error = reader(repo_key, pr_number)
             live = _valid_sha(live)
-        except Exception as exc:  # noqa: BLE001 - 读取失败走 stale 降级
+        except Exception as exc:
             live, live_error = "", f"{type(exc).__name__}: {exc}"
         if not live and not live_error:
             live_error = "empty_head"
@@ -230,7 +214,7 @@ def _resolve_live_context(repo_key: str, pr_number: str, issue_ref: str,
         try:
             result = reader(
                 repo_key, pr_number, issue_number=issue_ref.lstrip("#"))
-        except Exception as exc:  # noqa: BLE001 - 读取失败交给 stale 降级
+        except Exception as exc:
             result = ({}, f"{type(exc).__name__}: {exc}")
         if isinstance(result, tuple) and len(result) == 2:
             raw_verdict, raw_error = result
@@ -260,7 +244,7 @@ def _write_refresh_fields(seq: int, evt: dict, payload: dict,
         try:
             from src.domains.runtime.event_store import merge_event_payload
             merge_event_payload(int(seq), fields)
-        except Exception:  # noqa: BLE001 - 回显落库失败不阻断派发
+        except Exception:
             from src.kernel.config import log
             log.warning(f"A2A dispatch refresh: merge payload failed seq={seq}")
 
@@ -269,13 +253,6 @@ def apply_a2a_dispatch_refresh(repo_key: str, seq: int, agent_name: str,
                                evt: dict, payload: dict, *,
                                live_head: str = "", rows_reader=None,
                                head_reader=None, verdict_reader=None) -> dict:
-    """在派发前刷新 payload 的 head/结论并写入 redispatch 标记。
-
-    仅对「同 Issue + 同 Agent 已有更早 a2a_event」的重复派发生效；首次派发原样
-    返回。``live_head`` 由调用方传入时复用上游已解析的交付 sha，避免重复外呼。
-    无 PR 编号的重复派发不刷新 head/结论，仍写标记并降级为 stale。返回写回的
-    字段，无改动返回 ``{}``；任何读取/写库失败都降级为 stale 标注。
-    """
     if not isinstance(payload, dict):
         return {}
     from src.kernel.pr_scope import normalize_pr_number

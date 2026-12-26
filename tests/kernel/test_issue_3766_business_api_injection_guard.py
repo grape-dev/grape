@@ -1,13 +1,3 @@
-"""Issue #3766：注入的 GRAPE_SERVER_URL 指向 admin 前端导致业务 API 404。
-
-覆盖注入链路守护：
-- `/api/issues/mine` 探测：鉴权挑战（401/403 JSON）视为业务 API 存在，301/404/HTML 视为被前端接管；
-- 业务 API 探测三级兜底：health → openapi → issues；
-- 解析器对显式配置与远程 runtime 一并校验，命中不可用候选时回退到可用候选并告警；
-- 无任何可用候选：warn 模式保留运维声明值并 error 告警，strict 模式阻断注入；
-- 远程 runtime 绝不回退到本机回环地址；
-- `GRAPE_BUSINESS_API_GUARD=off` 保留 Issue #1731 旧行为。
-"""
 import logging
 import os
 from unittest.mock import patch
@@ -56,7 +46,6 @@ class TestBusinessIssuesProbe:
             prompt_builder._clear_business_probe_cache()
 
     def test_probes_registered_mine_endpoint(self):
-        """实际探测路径必须是业务 router 注册的 `/api/issues/mine`（非裸 /api/issues）。"""
         from src import prompt_builder
         with patch.object(prompt_builder, "_http_json_status",
                           return_value=(401, {"detail": "missing token"})) as status:
@@ -64,7 +53,6 @@ class TestBusinessIssuesProbe:
         assert status.call_args.args[0] == BIZ + "/api/issues/mine"
 
     def test_probe_path_is_registered_by_business_router(self):
-        """路由级校验：`/api/issues/mine` 真实存在，裸 `/api/issues` 未注册。"""
         from src import prompt_builder
         from src.domains.runtime.routes.issues import router
         paths = {getattr(r, "path", "") for r in router.routes}
@@ -105,18 +93,12 @@ def _resolve(probe, explicit=ADMIN_FRONT, public=BIZ, local=False,
 
 class TestResolveBusinessBaseGuard:
     def test_admin_frontend_explicit_falls_back_to_reachable_business_base(self):
-        """显式配置指向 admin 前端（301→404）→ 回退到可用的 server_base_url。"""
         (url, source), probe = _resolve(lambda u: u == BIZ)
         assert url == BIZ
         assert source == "server_base_url"
         assert probe.call_count == 2
 
     def test_explicit_admin_frontend_falls_back_to_real_server_base_url_contract(self):
-        """真实 getter 契约（QA 复审 High）：显式存在时 `get_business_api_url` 返回显式值。
-
-        此时独立的 `server_base_url` 仍须进入候选链并可回退；旧实现复用
-        `get_business_api_url` 会把 server_base_url 去重丢弃，导致永不回退。
-        """
         (url, source), probe = _resolve(
             lambda u: u == BIZ, explicit=ADMIN_FRONT, public=ADMIN_FRONT,
             server=BIZ, worker=BIZ, local=False)
@@ -127,7 +109,6 @@ class TestResolveBusinessBaseGuard:
         assert BIZ in probed
 
     def test_candidate_chain_keeps_server_base_url_when_public_equals_explicit(self):
-        """候选链独立收 server_base_url，即便 get_business_api_url 与显式值相同。"""
         from src import prompt_builder
         with patch("src.domains.mgmt.user.db.get_worker_connect_url", return_value=BIZ), \
              patch.object(prompt_builder, "_runtime_is_local", return_value=False), \
@@ -139,13 +120,11 @@ class TestResolveBusinessBaseGuard:
         assert (BIZ, "server_base_url") in chain
 
     def test_all_candidates_unreachable_returns_degraded(self, caplog):
-        """Issue #6700：全候选失败不再回退被拒候选，返回空基址 + degraded。"""
         (url, source), _ = _resolve(lambda u: False, guard="warn")
         assert url == ""
         assert source == "degraded"
 
     def test_all_candidates_unreachable_logs_alert(self, caplog):
-        """Issue #6700：首次失败/升级为 ERROR，保留 #3766 告警信息。"""
         with caplog.at_level(logging.WARNING, logger="devops-bot"):
             (_url, source), _ = _resolve(lambda u: False, guard="warn")
         assert source == "degraded"
@@ -159,14 +138,12 @@ class TestResolveBusinessBaseGuard:
             _resolve(lambda u: False, guard="strict")
 
     def test_guard_off_restores_legacy_explicit_priority(self):
-        """off 模式：显式配置不探测，保持 Issue #1731 旧语义。"""
         (url, source), probe = _resolve(lambda u: False, guard="off")
         assert url == ADMIN_FRONT
         assert source == "explicit_config"
         probe.assert_not_called()
 
     def test_remote_runtime_never_falls_back_to_loopback(self):
-        """远程 runtime 只探测对外候选，绝不把本机回环注入远端任务。"""
         def only_loopback(url):
             return url.startswith("http://127.0.0.1")
 

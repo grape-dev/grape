@@ -1,20 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4353 回归：建树前置判定（复用 / 残留清理 / 真冲突）+ 拒绝降级与只读标记互斥。
-
-生产形态（1 小时 7 次 / 3 条路径）：同名残留目录 → `git worktree add` 报
-`fatal: '<path>' already exists` → `non-readonly failure, refuse degrade` →
-`read-only mode marked`，QA 会话在只读区跑完整流程、终态仍可能 completed。
-
-本用例覆盖 Spec 的验收项：
-1. 已是本仓合法 worktree → 复用，不重复 add，不破坏 `.skills`；
-2. 残留目录（无 `.git` / `.git` 指向失效 gitdir，含**已登记**的残留）→ prune + 安全移走
-   后建树成功，`.skills` 不丢失；
-3. 真冲突（目标非目录 / `.git` 属于其它仓库）→ 判 failed + `error_code=WORKSPACE_WORKTREE_CONFLICT`；
-4. `refuse degrade` 与 `read-only mode marked` **不同时出现**；
-5. 同名 PR 跨轮重派（新 task_id）不再命中同一残留目录。
-
-夹具为真实本地 git（bare mirror + 本地源仓），零网络。
-"""
 import json
 import logging
 import os
@@ -32,7 +15,6 @@ def _git(args, cwd):
 
 
 class _Result:
-    """`_run_git` 返回值的替身（只用到 returncode / stdout / stderr）。"""
 
     def __init__(self, returncode=0, stdout="", stderr=""):
         self.returncode = returncode
@@ -42,7 +24,6 @@ class _Result:
 
 @pytest.fixture
 def git_src(tmp_path):
-    """本地源仓库（main 基线 + 一个 commit），repogit 的 clone_url 指向它。"""
     src = tmp_path / "src"
     src.mkdir()
     _git(["init", "-b", "main"], str(src))
@@ -68,7 +49,6 @@ def _patch(git_src, tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _clean_state():
-    """失败现场/拒绝降级状态是模块级字典，用例间必须隔离。"""
     repogit.clear_worktree_failure()
     yield
     repogit.clear_worktree_failure()
@@ -106,11 +86,9 @@ def _stale_siblings(wt):
     return [n for n in os.listdir(parent) if n.startswith(prefix)] if os.path.isdir(parent) else []
 
 
-# ===================== 路径一：合法 worktree → 复用 =====================
 
 class TestLegalWorktreeReuse:
     def test_reuse_does_not_readd_and_keeps_assets(self, caplog):
-        """已是本仓合法 worktree（`.git` 指针有效）→ 复用，不重复 add，不动 `.skills`。"""
         caplog.set_level(logging.INFO, logger="devops-bot")
         wt = _wt(task_id="t-round1")
         skill = _write_skill(wt)
@@ -121,12 +99,10 @@ class TestLegalWorktreeReuse:
         assert not _stale_siblings(wt), "复用路径不得产生隔离目录"
         assert "workspace.worktree_target_legal" in caplog.text
         assert "workspace.reuse_ok" in caplog.text
-        # 登记表里该路径只有一条（没有重复 add）
         hits = [p for p in _registered_paths() if os.path.realpath(p) == os.path.realpath(wt)]
         assert len(hits) == 1, f"复用不得重复登记 worktree: {hits}"
 
     def test_marker_records_latest_dispatch_task_id(self):
-        """复用路径把本轮 task_id 写回归属标记（跨轮派发身份可观测）。"""
         wt = _wt(task_id="t-old")
         _wt(task_id="t-new")
         with open(os.path.join(wt, repogit.WORKSPACE_MARKER), encoding="utf-8") as f:
@@ -134,11 +110,9 @@ class TestLegalWorktreeReuse:
         assert marker.get("task_id") == "t-new"
 
 
-# ===================== 路径二：残留目录 → prune + 移走 → 建树 =====================
 
 class TestResidualTargetCleanup:
     def test_residual_without_git_pruned_and_rebuilt(self, caplog):
-        """无 `.git` 的残留（上一轮产物）→ prune + 安全移走 → 建树成功，资产留证。"""
         caplog.set_level(logging.INFO, logger="devops-bot")
         wt = repogit.issue_dir_for(REPO, "coding", "4301")
         _write_skill(wt)
@@ -157,20 +131,12 @@ class TestResidualTargetCleanup:
         assert "workspace.worktree_target_residual_cleaned" in caplog.text
 
     def test_registered_residual_without_git_rebuilt(self, caplog):
-        """**已登记**残留（目录还在、`.git` 指针被删）→ prune 后重建成功。
-
-        这正是生产事故的形态：登记仍在 → 单纯 `git worktree add` 恒报
-        `fatal: '<path>' already exists`；必须先移走再 prune 才回收登记。
-        """
         caplog.set_level(logging.INFO, logger="devops-bot")
         wt = _wt(num="4302")
         skill = _write_skill(wt)
-        # 模拟上一轮中断留下的残留：目录还在、`.git` 指针丢失，但 worktree 仍被登记
         os.remove(os.path.join(wt, ".git"))
         assert any(os.path.realpath(p) == os.path.realpath(wt)
                    for p in _registered_paths()), "前置条件：目标仍被登记"
-        # 反证：直接对该路径 `worktree add` 必然失败——这正是生产的失败形态
-        # （`fatal: '<path>' already exists`，加 `--force` 也无效）。
         _probe = _git(["-C", repogit.repo_base_dir(REPO), "worktree", "add", wt,
                        "-b", "probe/should-fail", "origin/main"],
                       repogit.repo_base_dir(REPO))
@@ -181,7 +147,6 @@ class TestResidualTargetCleanup:
         assert _has_git(wt), "已登记残留必须先 prune 再建树，否则 add 恒报 already exists"
         hits = [p for p in _registered_paths() if os.path.realpath(p) == os.path.realpath(wt)]
         assert len(hits) == 1, f"残留的失效登记必须被 prune 回收: {hits}"
-        # 新工作区可写（不是只读会话）
         with open(os.path.join(wt, "after-fix.txt"), "w", encoding="utf-8") as f:
             f.write("ok\n")
         _git(["config", "user.email", "agent@example.com"], wt)
@@ -192,7 +157,6 @@ class TestResidualTargetCleanup:
         assert "workspace.worktree_target_residual_cleaned" in caplog.text
 
     def test_residual_rebuild_keeps_readonly_flag_absent(self):
-        """残留重建成功后 git 可写：不得置 `GRAPE_GIT_READONLY`。"""
         wt = _wt(num="4303")
         os.remove(os.path.join(wt, ".git"))
         got = _wt(num="4303")
@@ -204,11 +168,9 @@ class TestResidualTargetCleanup:
         assert "GRAPE_GIT_READONLY" not in env
 
 
-# ===================== 路径三：真冲突 → failed + error_code =====================
 
 class TestTrueConflict:
     def test_target_path_non_directory_is_conflict(self, caplog):
-        """目标路径被普通文件占用 → 真冲突：返回 None + 拒绝降级 + error_code。"""
         caplog.set_level(logging.INFO, logger="devops-bot")
         wt = repogit.issue_dir_for(REPO, "coding", "4304")
         os.makedirs(os.path.dirname(wt), exist_ok=True)
@@ -222,7 +184,6 @@ class TestTrueConflict:
         assert f"error_code={repogit.WORKSPACE_WORKTREE_CONFLICT}" in caplog.text
 
     def test_foreign_gitdir_is_conflict_not_disposed(self, tmp_path):
-        """`.git` 指向**其它仓库**的 gitdir → 判冲突，不处置别人的工作树。"""
         other = tmp_path / "other-repo"
         other.mkdir()
         _git(["init", "-b", "main"], str(other))
@@ -241,11 +202,6 @@ class TestTrueConflict:
         assert os.path.isfile(os.path.join(other, ".git", "HEAD")), "别仓版本库不得被破坏"
 
     def test_conflict_error_surface_carries_error_code(self):
-        """建树失败的错误面必须带 `error_code=WORKSPACE_WORKTREE_CONFLICT`。
-
-        测试环境无凭据链，凭据归因会先命中 `credential_not_configured`（#3713 既有优先级），
-        这里显式给出「凭据可用」的归因结果，让错误面落到冲突原文 + error_code 上。
-        """
         wt = repogit.issue_dir_for(REPO, "coding", "4306")
         os.makedirs(os.path.dirname(wt), exist_ok=True)
         with open(wt, "w", encoding="utf-8") as f:
@@ -258,17 +214,14 @@ class TestTrueConflict:
         assert "worktree target conflict" in err, err
 
 
-# ============ 拒绝降级 与 read-only 标记 互斥（本 Issue 的核心矛盾） ============
 
 class TestRefuseDegradeVsReadOnly:
     def test_refuse_degrade_never_marks_read_only(self, monkeypatch, caplog):
-        """拒绝降级后：会话侧不置只读、不出 read-only 措辞，只出冲突 error_code。"""
         caplog.set_level(logging.INFO, logger="devops-bot")
         real_run = repogit._run_git
 
         def _fake_run(args, **kw):
             if "worktree" in args and "add" in args:
-                # 非只读失败（分支被其它 worktree 占用类的文本，不带只读线索）
                 return _Result(returncode=128,
                                stderr="fatal: 'refs/heads/feat/issue-4307' is already "
                                       "checked out at '/ws/other'")
@@ -288,7 +241,6 @@ class TestRefuseDegradeVsReadOnly:
         assert env.get("GRAPE_GIT_WORKSPACE_CONFLICT") == "true"
         assert env.get("GRAPE_GIT_WORKSPACE_ERROR_CODE") == repogit.WORKSPACE_WORKTREE_CONFLICT
         assert "WORKSPACE_WORKTREE_CONFLICT" in prompt
-        # 关键断言：refuse degrade 与 read-only mode marked 不同时出现
         _level, _msg = repogit.describe_git_write_mode(status)
         assert _level == "error"
         assert "read-only mode marked" not in _msg
@@ -296,7 +248,6 @@ class TestRefuseDegradeVsReadOnly:
             "拒绝降级与只读标记必须互斥（不得同轮同时出现）"
 
     def test_readonly_mode_still_marked_for_readonly_gitdir(self, monkeypatch):
-        """真正的只读 gitdir（非拒绝降级）仍标 read-only——互斥不得把只读语义也吞掉。"""
         _wt(num="4308")
         monkeypatch.setattr(repogit, "probe_git_write",
                             lambda gitdir: (False, "Read-only file system"))
@@ -311,7 +262,6 @@ class TestRefuseDegradeVsReadOnly:
         assert level == "warning" and "read-only mode marked" in msg
 
     def test_degrage_refusal_state_is_task_scoped_and_cleared_on_success(self):
-        """拒绝降级状态按 (repo, issue, agent) 隔离，建树成功即清除（不跨轮污染）。"""
         repogit.mark_degrade_refused(REPO, issue_num="4309", agent_type="coding",
                                      reason="simulated")
         assert repogit.degrade_refused(REPO, issue_num="4309", agent_type="coding")
@@ -324,25 +274,21 @@ class TestRefuseDegradeVsReadOnly:
             "建树成功必须清除拒绝降级状态"
 
 
-# ===================== ⑤ 跨轮重派：不再命中同一残留目录 =====================
 
 class TestRedispatchSamePseudIdent:
     def test_redispatch_disposes_previous_residual(self, caplog):
-        """同名 PR（伪 ident）跨轮重派：上一轮残留必被处置，新一轮照常建树。"""
         caplog.set_level(logging.INFO, logger="devops-bot")
         ident = "pr_2157_5b8e-uuid"
         wt = repogit.issue_dir_for(REPO, "qa", ident)
         wt1 = _wt(agent="qa", num=ident, task_id="t-round1")
         assert wt1 == wt
         _write_skill(wt, "qa-cli/SKILL.md")
-        # 上一轮被强杀：目录留下、`.git` 指针丢失（跨轮重派的「同一残留目录」）
         os.remove(os.path.join(wt, ".git"))
         wt2 = _wt(agent="qa", num=ident, task_id="t-round2")
         assert wt2 == wt and _has_git(wt), "重派必须能重建，不再卡在 already exists"
         with open(os.path.join(wt, repogit.WORKSPACE_MARKER), encoding="utf-8") as f:
             marker = json.load(f)
         assert marker.get("task_id") == "t-round2", "归属标记应记录本轮 task_id"
-        # 残留以「本轮 task_id」移走留证：跨轮留证不互相覆盖
         stales = _stale_siblings(wt)
         assert len(stales) == 1, f"每轮残留应各自移走留证: {stales}"
         assert "t-round2" in stales[0], f"留证目录名应带本轮 task_id: {stales[0]}"
@@ -351,7 +297,6 @@ class TestRedispatchSamePseudIdent:
             "移走的残留必须保留 .skills"
 
     def test_dispatch_logs_carry_task_id(self, caplog):
-        """三条路径的结构化日志都带 repo/issue/agent/task/path/decision 字段。"""
         caplog.set_level(logging.INFO, logger="devops-bot")
         wt = _wt(num="4311", task_id="t-log")
         assert "workspace.worktree_target_absent" in caplog.text

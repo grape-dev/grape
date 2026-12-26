@@ -1,11 +1,3 @@
-"""feedback 意见反馈对外 OpenAPI 契约测试（feedback-openapi-expose-design.md §六 A）。
-
-覆盖：
-- 5 个公开 op 进契约，scope（submit=dual，mine/context/delete/upload=user_only）
-- 管理 3 端点不进契约
-- 无 token 401 / api_key 三通道 / tk_ 提交（source=agent）与 user_only 403 / admin 鉴权
-- tk_ 提交忽略 body 伪造（A10）；每任务反馈 ≤2（A11）
-"""
 import sys, os, uuid
 
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
@@ -50,7 +42,6 @@ def _session_token(repo_key="o/r", agent_type="coding", session_key=None):
 
 
 def _admin_jwt():
-    """插入 admin_accounts + 签发 role=admin JWT。"""
     name = f"adm_{uuid.uuid4().hex[:6]}"
     with db_lock:
         c = db.cursor()
@@ -83,7 +74,6 @@ def _cleanup(*fids):
 
 class TestFeedbackOpenAPIContract:
     def test_public_ops_in_contract(self):
-        """A1：5 个公开 op 进契约；管理 3 端点不在（A3）。"""
         s = _schema()
         paths = set(s["paths"])
         for p in ("/api/feedback", "/api/feedback/mine",
@@ -100,7 +90,6 @@ class TestFeedbackOpenAPIContract:
             assert opid in ops, f"缺 op: {opid}"
 
     def test_scopes(self):
-        """A2：submit=dual；mine/context/delete/upload=user_only。"""
         s = _schema()
         scope_of = {}
         for p, ops in s["paths"].items():
@@ -113,7 +102,6 @@ class TestFeedbackOpenAPIContract:
                              ("delete" if "{fid}" in p else "post"), p)] == "user_only", p
 
     def test_no_token_401(self):
-        """A4：无 token → 401。"""
         assert client.post("/api/feedback",
                            json={"category": "bug", "title": "t", "description": "d"}).status_code == 401
         assert client.get("/api/feedback/mine").status_code == 401
@@ -132,7 +120,6 @@ class TestFeedbackOpenAPIUserScopes:
             _cleanup(*[r[0] for r in c.fetchall()])
 
     def test_api_key_three_channels_mine(self):
-        """A5：api_key 三通道调 mine → 200。"""
         h = {"Authorization": f"Bearer {self.api_key}"}
         assert client.get("/api/feedback/mine", headers=h).status_code == 200
         assert client.get("/api/feedback/mine",
@@ -140,7 +127,6 @@ class TestFeedbackOpenAPIUserScopes:
         assert client.get("/api/feedback/mine?access_token=" + self.api_key).status_code == 200
 
     def test_session_token_submit_agent(self):
-        """A6：tk_ submit → 200，落库 source='agent'。"""
         tk = _session_token(repo_key="fb:o/r", agent_type="coding")
         r = client.post("/api/feedback",
                         json={"category": "suggestion", "title": "agent反馈",
@@ -153,13 +139,12 @@ class TestFeedbackOpenAPIUserScopes:
                 "SELECT source, repo_key, agent_type, task_id FROM user_feedback WHERE id=?",
                 (fid,)).fetchone()
         assert row[0] == "agent"
-        assert row[1] == "fb:o/r"          # token 绑定仓库
+        assert row[1] == "fb:o/r"
         assert row[2] == "coding"
-        assert row[3]                       # session_key 落 task_id
+        assert row[3]
         _cleanup(fid)
 
     def test_session_token_user_only_403(self):
-        """A7：tk_ mine/delete/upload → 403。"""
         tk = _session_token()
         assert client.get("/api/feedback/mine",
                           headers={"Authorization": f"Bearer {tk}"}).status_code == 403
@@ -170,7 +155,6 @@ class TestFeedbackOpenAPIUserScopes:
         _cleanup(fid)
 
     def test_tk_forged_body_ignored(self):
-        """A10：tk_ 提交 body 伪造 repo_key → 落库以 token 为准。"""
         tk = _session_token(repo_key="fb:real/repo")
         r = client.post("/api/feedback",
                         json={"category": "bug", "title": "伪造", "description": "d",
@@ -184,7 +168,6 @@ class TestFeedbackOpenAPIUserScopes:
         _cleanup(fid)
 
     def test_tk_per_task_limit(self):
-        """A11：同一 tk_（session_key）反馈 ≤2，第 3 条 429。"""
         sk = f"task-{uuid.uuid4().hex[:6]}"
         tk = _session_token(session_key=sk)
         fids = []
@@ -218,7 +201,6 @@ class TestFeedbackAdminGuard:
             db.commit()
 
     def test_normal_user_status_403(self):
-        """A8：普通用户 JWT 调 PUT /status → 403。"""
         fid = _insert_feedback(self.user["id"], self.user["username"])
         try:
             r = client.put(f"/api/feedback/{fid}/status",
@@ -229,7 +211,6 @@ class TestFeedbackAdminGuard:
             _cleanup(fid)
 
     def test_admin_status_200(self):
-        """A9：admin JWT 调 PUT /status → 200；handler_name=admin token 的 username。"""
         fid = _insert_feedback(self.user["id"], self.user["username"])
         try:
             r = client.put(f"/api/feedback/{fid}/status",
@@ -240,12 +221,11 @@ class TestFeedbackAdminGuard:
                 row = db.execute(
                     "SELECT status, handler_name FROM user_feedback WHERE id=?", (fid,)).fetchone()
             assert row[0] == "in_progress"
-            assert row[1]                                # admin token username 落 handler_name
+            assert row[1]
         finally:
             _cleanup(fid)
 
     def test_admin_list_source_filter(self):
-        """list 支持 source 筛选。"""
         fid = _insert_feedback(0, "", source="agent", title="agent条目")
         try:
             r = client.get("/api/feedback/list?source=agent",
@@ -260,6 +240,5 @@ class TestFeedbackAdminGuard:
             _cleanup(fid)
 
     def test_list_starts_no_auth_401(self):
-        """管理端点无 token → 401。"""
         assert client.get("/api/feedback/list").status_code == 401
         assert client.get("/api/feedback/stats").status_code == 401

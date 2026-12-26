@@ -1,24 +1,3 @@
-"""Issue #3739：autopilot 合成伪 issue_number（autopilot-<letters>）不得流入真实 Issue 通道。
-
-基线演进（rebase 到 arch-weekly-11-ljt）：Issue #4065 已把「非数字 ident 可回帖口径」
-收敛到 kernel 单点（`deliverable_comment_ident` / `normalize_card_ident`）并落地了
-结果评论短路 + 卡片兜底 + 指标。本用例锁定 #3739 的验收语义，实现口径以 #4065
-为唯一判据，避免同一判据两套实现漂移。
-
-覆盖（对应 Spec 验收标准）：
-- 伪号判定：`autopilot-*` / `pr_*` 在数字平台（gitcode/github/gitlab）恒不可回帖；
-  真实号（纯数字、gitee 平台 ident IK*，#3055）不误伤；
-- 回帖入口 `_post_result_to_issue`：伪号零 `/comments` 外呼（GET 预检 + POST 评论都不发），
-  结论不丢——落 `RESULT_CARD_FALLBACK` 留痕（`agent_tasks.errors`，看板/任务中心可查），
-  并落 `RESULT_COMMENT_SKIPPED`（结构化可检索，不再静默吞异常）；
-- 回帖入口 `_post_issue_comment_ledgered`：伪号零 VCS 客户端、零外呼、零台账，
-  返回 False 且留结构化跳过记录；
-- 真实 Issue 回帖零回归（照常 GET + POST）；
-- `/internal/issues/card` 非数字 issue_number 不再 422：`autopilot-*` 是 issue 表真实
-  TEXT 主键，照常返回卡片；`pr_*`/垃圾形态 400 + 可读原因，不进查询层。
-
-传输层全部 mock（`create_client` / `_do_request`），不触碰真实平台。
-"""
 import json
 import os
 import sys
@@ -29,23 +8,19 @@ import pytest
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:acme/ap3739"
 REPO = "acme/ap3739"
-PSEUDO = "autopilot-ab"          # scheduler._autopilot_issue_ref 纯字母合成主键
-PR_SUB_PSEUDO = "pr_12_scene7"   # PR 订阅伪 id（#2804 同族）
+PSEUDO = "autopilot-ab"
+PR_SUB_PSEUDO = "pr_12_scene7"
 GITEE_RK = "gitee:GTDTeam/CodeArts"
 STRUCTURED = json.dumps({"actions": ["inspect"], "conclusion": "巡检结论：一切正常"},
                         ensure_ascii=False)
 
 
-# =====================================================================
-# 工具
-# =====================================================================
 
 def _seed_task(tid="t_3739_ap", issue=PSEUDO, seq=37390001):
-    """种一行 autopilot 任务（合成 issue_id 与线上形态一致）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
@@ -88,7 +63,6 @@ def _records(tid, code):
 
 @pytest.fixture
 def vcs_calls(monkeypatch):
-    """记录 VCS 远程调用（method, path）；空列表 = 零外呼。"""
     calls = []
 
     class _Client:
@@ -109,7 +83,6 @@ def vcs_calls(monkeypatch):
 
 @pytest.fixture
 def vcs_forbidden(monkeypatch):
-    """任何 VCS 客户端构造都视为违规（伪号零外呼硬断言）。"""
     def _boom(*args, **kwargs):
         raise AssertionError("伪号不得构造 VCS 客户端发起远程请求")
 
@@ -119,7 +92,6 @@ def vcs_forbidden(monkeypatch):
 
 @pytest.fixture
 def log_spy(monkeypatch):
-    """捕获 event_pipeline.log 的结构化行。"""
     lines = []
 
     class _Log:
@@ -136,9 +108,6 @@ def log_spy(monkeypatch):
     return lines
 
 
-# =====================================================================
-# 1. 伪号判定：可回帖口径（kernel 单点，#4065）
-# =====================================================================
 
 class TestPseudoIdentNotDeliverable:
     @pytest.mark.parametrize("raw", [PSEUDO, "autopilot-xyz", f"#{PSEUDO}", PR_SUB_PSEUDO,
@@ -149,7 +118,6 @@ class TestPseudoIdentNotDeliverable:
             "伪号/垃圾形态在数字平台恒不可回帖"
 
     def test_gitee_native_ident_deliverable(self):
-        """gitee `/issues/{ident}/notes` 接受平台原生 ident（#3055），不得误伤。"""
         from src.kernel.issue_ident import deliverable_comment_ident
         assert deliverable_comment_ident("IKW28R", "gitee") == "IKW28R"
 
@@ -160,9 +128,6 @@ class TestPseudoIdentNotDeliverable:
         assert deliverable_comment_ident(raw, "gitcode") == expected
 
 
-# =====================================================================
-# 2. _post_result_to_issue：伪号零外呼 + 结论留痕落库
-# =====================================================================
 
 class TestPostResultToIssuePseudoShortCircuit:
     def test_autopilot_pseudo_no_outbound(self, vcs_forbidden):
@@ -170,7 +135,6 @@ class TestPostResultToIssuePseudoShortCircuit:
         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
         _post_result_to_issue(REPO, PSEUDO, STRUCTURED, "fake_token", "sre", RK,
                               agent_result=True, task_id=tid)
-        # create_client 被替换为断言失败桩：走到这里即证明零外呼
 
     def test_pseudo_skip_and_card_fallback_recorded(self, vcs_forbidden):
         tid = _seed_task()
@@ -193,7 +157,6 @@ class TestPostResultToIssuePseudoShortCircuit:
         assert _records(tid, "RESULT_COMMENT_SKIPPED"), "pr_* 订阅伪 id 同样短路留痕"
 
     def test_skip_is_observable(self, vcs_forbidden, log_spy):
-        """跳过不是静默吞：生产检索行 `RESULT_COMMENT_SKIPPED reason=... ident=...`。"""
         tid = _seed_task(tid="t_3739_log", seq=37390003)
         from src.domains.runtime.pipeline.event_pipeline import _post_result_to_issue
         _post_result_to_issue(REPO, PSEUDO, STRUCTURED, "fake_token", "sre", RK,
@@ -204,7 +167,6 @@ class TestPostResultToIssuePseudoShortCircuit:
         assert PSEUDO in joined
 
     def test_pseudo_task_with_real_number_posts_to_real_issue(self, monkeypatch):
-        """双保险：事件 payload 带真实号时凭真实号回帖（不丢结论）。"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         tid, seq = "t_3739_realnum", 37390004
         _seed_task(tid, PSEUDO, seq=seq)
@@ -218,9 +180,6 @@ class TestPostResultToIssuePseudoShortCircuit:
         assert sent == ["3739"], "有真实号必须凭真实号回帖"
 
 
-# =====================================================================
-# 3. 真实 Issue 回帖零回归
-# =====================================================================
 
 class TestPostResultToIssueRealNumberRegression:
     def test_real_number_still_posts_comment(self, vcs_calls, monkeypatch):
@@ -238,9 +197,6 @@ class TestPostResultToIssueRealNumberRegression:
         assert "/issues/3739/comments" in post
 
 
-# =====================================================================
-# 4. _post_issue_comment_ledgered：伪号兜底闸（防御所有调用点）
-# =====================================================================
 
 class TestPostIssueCommentLedgeredGuard:
     def test_pseudo_number_short_circuits(self, vcs_forbidden, log_spy):
@@ -270,9 +226,6 @@ class TestPostIssueCommentLedgeredGuard:
         assert ledger.called is True
 
 
-# =====================================================================
-# 5. /internal/issues/card：非数字号不再 422
-# =====================================================================
 
 class TestIssueCardRoute:
     @pytest.fixture()
@@ -296,7 +249,6 @@ class TestIssueCardRoute:
         return TestClient(app), fake
 
     def test_pseudo_number_no_longer_422(self, client_and_fake):
-        """autopilot-* 是 issue 表真实 TEXT 主键：200 + 卡片，不再是 FastAPI 422。"""
         c, fake = client_and_fake
         r = c.get("/internal/issues/card", params={"repo_key": RK, "issue_number": PSEUDO})
         assert r.status_code == 200, "伪号不得再抛 FastAPI int 校验 422"

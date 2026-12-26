@@ -1,8 +1,3 @@
-"""Issue #7103：A2A 事件建行时即落 events.skill，与派发快照同源。
-
-events.skill 在排队/派发阶段等于 _a2a_queue.dispatch.skill_name；退避重排队与
-重投保持顶层列与快照一致。本文件经排队、派发及补充建行入口驱动，锁定该不变量。
-"""
 import json
 
 from src.kernel.session_manager import db, db_lock
@@ -48,7 +43,6 @@ class TestIssue7103EventSkillPersistence:
         _clean()
 
     def _dispatch(self, agent="coding", skill=SKILL):
-        """经门禁派发的原子落库入口建 running 事件。"""
         from src.api.a2a_dispatch_guard import append_guarded_a2a_event
         kind, seq = append_guarded_a2a_event(
             RK, "7103", agent, "",
@@ -59,7 +53,6 @@ class TestIssue7103EventSkillPersistence:
         return seq
 
     def _enqueue(self, skill=SKILL):
-        """经 a2a_endpoint 排队分支所用的统一入队入口建 queued 事件。"""
         from src.domains.runtime.routes.webhook import _enqueue_a2a_queued
         return _enqueue_a2a_queued(
             RK, "7103", "coding", repository="org/i7103", account="org/i7103",
@@ -131,11 +124,6 @@ class TestIssue7103EventSkillPersistence:
 
 
 class TestIssue7103EndpointWiring:
-    """生产接线回归：经 a2a_endpoint 真实入口驱动，锁定派发/入队接线的 skill 透传。
-
-    派发经门禁落库、排队经 _enqueue_a2a_queued、force 直派经 append_event；
-    任一接线漏传 skill，事件顶层 skill 落空串即失败。
-    """
 
     REPO = "gitcode:example-org/i7103e2e"
     REPOSITORY = "example-org/i7103e2e"
@@ -220,7 +208,6 @@ class TestIssue7103EndpointWiring:
 
 
 class TestIssue7103AdditionalCreationPaths:
-    """补充 A2A 建行入口：auto-advance、跨流水线交棒、终态追补均在建行时落 skill。"""
 
     def setup_method(self):
         _clean_paths()

@@ -4,11 +4,6 @@ from src.kernel.config import log
 
 
 def issue_dispatch_lease_key(repo_key: str, issue_number) -> str:
-    """Issue 级派发租约键：``repo_key + issue_number``（Issue #7290）。
-
-    同仓同 Issue 的派发串行化口径独立于目标节点，用于「同一 Issue 同时只有一个
-    coding 会话」。Issue 号去前缀归一，非法/空值不产出可用租约（返回空串）。
-    """
     from src.kernel.issue_ident import normalize_issue_ident
 
     num = normalize_issue_ident(issue_number)
@@ -28,6 +23,6 @@ def identity_for_actor(account_name: str, actor_name: str,
         uid = ident.user_id if getattr(ident, "applies", False) else ""
         source = ident.source.value if getattr(ident, "has_candidate", False) else ""
         return uid, source
-    except Exception as e:  # noqa: BLE001 - 契约不可用时保持旧行为
+    except Exception as e:
         log.debug(f"[dispatch-identity] contract call failed: {e}")
         return "", ""

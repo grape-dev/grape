@@ -1,4 +1,3 @@
-"""Issue #2258: 手动绑定已有托管仓库为组织仓库（provisioning 兜底）测试。"""
 from __future__ import annotations
 
 import json
@@ -296,7 +295,7 @@ def test_manual_bind_replacement_requires_confirm(client):
     assert replaced.status_code == 200, replaced.text
     body = replaced.json()
     assert body["org_repo_key"] == REPLACEMENT_REPO_KEY
-    assert body["org_scene_id"] == scene_id  # 既有场景不重建
+    assert body["org_scene_id"] == scene_id
     assert body["provision_status"] == "ready"
 
     org = _org_row(org_id)
@@ -305,7 +304,7 @@ def test_manual_bind_replacement_requires_confirm(client):
 
     old_repo = _repo_row(MANAGED_REPO_KEY)
     new_repo = _repo_row(REPLACEMENT_REPO_KEY)
-    assert old_repo[0] == org_id and old_repo[1] == 0  # 旧仓库仍归属组织但取消组织仓库标记
+    assert old_repo[0] == org_id and old_repo[1] == 0
     assert new_repo[0] == org_id and new_repo[1] == 1
 
     audits = _audit_rows(REPLACEMENT_REPO_KEY)
@@ -320,7 +319,7 @@ def test_manual_bind_replacement_requires_confirm(client):
             "SELECT COUNT(*) FROM devops_pipeline_scene WHERE scene_id=? AND repo_key=?",
             (scene_id, REPLACEMENT_REPO_KEY),
         ).fetchone()[0]
-    assert scene_count == 0  # 替换不新建/不迁移场景
+    assert scene_count == 0
 
 
 def test_manual_bind_replacement_blocked_by_running_dispatch(client):
@@ -400,7 +399,7 @@ def test_manual_bind_scene_failure_resets_placeholder_scene_id(client, monkeypat
     assert failed.json()["detail"]["error_code"] == "SCENE_CREATE_FAILED"
 
     org = _org_row(org_id)
-    assert org["org_scene_id"] == ""  # 失败不留占位 scene_id，保证可重试
+    assert org["org_scene_id"] == ""
     assert org["org_repo_key"] == ""
     assert org["provision_status"] != "ready"
     assert _repo_row(MANAGED_REPO_KEY)[0] == ""

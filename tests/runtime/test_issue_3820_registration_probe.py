@@ -1,12 +1,3 @@
-"""Issue #3820：注册阶段拒绝 misaligned opencode + 探活最小模型调用接线。
-
-锁定两处公开 seam：
-  - `registry.validate_registration_model()` 委托 engine_model 校验；
-  - worker `_discover_local_runtimes()`：opencode 模型名不在 `/v1/models` 可用列表时
-    healthy=False（服务端 engine_select 不派单 = 拒绝健康注册）；
-  - 本机直连探活 `probe_local_engines()`：opencode 最小模型调用 404 → healthy=False，
-    `probe_error` / `probe_detail` 带差异原因（运行时页展示）。
-"""
 import os
 import sys
 

@@ -1,9 +1,3 @@
-"""通用凭据来源解析层（§10.22.0）：纯选择逻辑 + 分层静态闸。
-
-这里只测通用层：**不触 DB、不触任何平台实现**（读口/换发函数全部注入 fake），
-证明 scope/source 矩阵与缺失分类与平台无关。DevBox 实现见
-tests/api/test_devbox_provider_revalidate.py；Cube 回归见同目录 cube 用例。
-"""
 import pathlib
 import re
 
@@ -34,7 +28,6 @@ def _prow(pid="p1", platform="sandbox", key=True, cred=10):
             "runtime_credential_id": cred, "validation_status": "", "enabled": 1}
 
 
-# ── scope 矩阵 / 优先级 ───────────────────────────────────────────────────
 
 def test_repo_key_wins_over_personal():
     f = _fakes(creds={11: {"scope": "repo"}, 12: {"scope": "user"}},
@@ -67,7 +60,6 @@ def test_provider_path_uses_bound_key_and_scope():
     assert ref.provider_platform == "sandbox"
 
 
-# ── 缺失分类（通用层）────────────────────────────────────────────────────
 
 def test_provider_not_found():
     ref = _resolve(_fakes(), provider_id="missing", platform="sandbox")
@@ -76,11 +68,10 @@ def test_provider_not_found():
 
 
 def test_provider_key_wins_even_when_bound_row_absent():
-    # 执行权威来源是 provider.api_key_enc；credential_id 仅审计/兼容。
     f = _fakes(providers={"p1": _prow(cred=999)}, creds={})
     ref = _resolve(f, provider_id="p1", platform="sandbox")
     assert ref.source == cs.SOURCE_EXISTING_KEY
-    assert ref.credential_id == 0  # 悬空引用不对外透出脏 id
+    assert ref.credential_id == 0
     assert ref.api_key_available is True
 
 
@@ -103,7 +94,6 @@ def test_no_candidate_no_key_is_credential_missing():
     assert ref.reason == cs.REASON_CREDENTIAL_MISSING
 
 
-# ── 换发开关 ─────────────────────────────────────────────────────────────
 
 def test_allow_exchange_false_never_calls_exchange():
     calls = []
@@ -132,7 +122,6 @@ def test_allow_exchange_true_delegates_to_platform_fn():
 
 
 def test_global_scope_never_exchanges():
-    """global 禁止换发：即使 allow_exchange=True 也不调平台换发函数。"""
     calls = []
     f = _fakes(creds={10: {"scope": "global"}}, cands=[(10, "global")],
                prov_for_cred={10: {"provider_id": "pg", "api_key_present": False}})
@@ -143,13 +132,12 @@ def test_global_scope_never_exchanges():
     assert ref.source == cs.SOURCE_MISSING and ref.reason == cs.REASON_API_KEY_MISSING
 
 
-# ── 分层静态闸 ───────────────────────────────────────────────────────────
 
 def test_generic_module_has_no_platform_implementation_imports():
     src = GENERIC_MODULE.read_text(encoding="utf-8")
     assert "src.domains.mgmt.routes.devbox" not in src
     assert "devbox_credentials" not in src
-    assert "backend" not in src.lower() or True  # 允许注释出现，下面按 import 行判定
+    assert "backend" not in src.lower() or True
     for line in src.splitlines():
         if re.match(r"\s*(from|import)\s", line):
             assert "devbox" not in line.lower(), line
@@ -158,22 +146,18 @@ def test_generic_module_has_no_platform_implementation_imports():
 
 def test_generic_module_has_no_platform_api_details():
     src = GENERIC_MODULE.read_text(encoding="utf-8").lower()
-    # 通用层不得出现平台 API/换发渠道细节（出现即平台代码泄漏进通用契约）。
     for token in ("list_templates", "relay", "/open-api-public", "create_sandbox",
                   "kill_sandbox", "harakiri", "cube"):
         assert token not in src, token
 
 
 def test_devbox_module_delegates_selection_to_generic_layer():
-    """DevBox 实现允许依赖通用层（反之不允许）。"""
     routes = (ROOT / "src/domains/mgmt/routes/devbox.py").read_text(encoding="utf-8")
     assert "credential_source" in routes
     assert "resolve_credential_source(" in routes
-    # 平台判断留在 DevBox 层，不进通用层。
     assert "platform_not_supported" in routes
 
 def test_generic_module_has_no_sql_or_db_coupling():
-    """通用层不得直接拼 SQL/持有 db_lock；Provider/凭据读取走域契约。"""
     import pathlib
     src = (pathlib.Path(__file__).resolve().parents[2]
            / "src/domains/mgmt/credential_source.py").read_text(encoding="utf-8")

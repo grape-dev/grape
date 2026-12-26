@@ -407,9 +407,12 @@
 - `templates_detected`：字段保留、OpenAPI 类型保持 `integer`、恒返回 `0`，标
   `deprecated: true`，计划 2.4.0 移除；新调用方读 `job_id` / `validation_status`。
 
-- 管理台内部异步入口（`/api/admin/global-workers/...` 的 scan/probe job）不属于上述
-  已发布契约，保留 409/202 语义，见
-  `docs/design/global-workers.md` §10.22.6。
+- 管理台内部异步入口（`/api/admin/global-workers/...`）不属于上述已发布契约：
+  `scan-templates`（200）、`scan-jobs`（保留既有 202 路由声明）在无在线 Worker 或能力
+  不匹配时按软入队返回 `status=queued` + additive `reason`
+  （`NO_SCAN_EXECUTOR` / `NO_MATCHING_CAPABILITY`），同 Provider 已有 queued/running job
+  时复用；`probe-jobs` 保留 409（`NO_PROBE_EXECUTOR` / `NO_MATCHING_CAPABILITY`）/202 语义。
+  见 `docs/design/global-workers.md` §10.22.6（#7887）。
 
 ## 错误返回（全端点通用）
 

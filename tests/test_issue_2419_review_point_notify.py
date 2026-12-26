@@ -1,21 +1,3 @@
-"""Issue #2419：飞书通知扩覆盖——pending_review / awaiting_input 状态事件统一分发。
-
-修复项 2（Spec v2，评论 200696064）：任务进入审核点状态（pending_review / awaiting_input）
-的全部入口路径均须推送飞书卡片（复用 #1211 机制与卡片模板 + 本人 chat bot instance 路由）。
-
-覆盖切片（一 seam 一测试）：
-- S1 `_review_reject`（review-reject → awaiting_input）：审核打回转澄清 → ❓ 需求待澄清（orange）
-- S2 `auto_finalize_issue_on_last_node` failed-node 回退 → pending_review：🔎 需求待审核（red）
-- S3 `close_issue_tasks`（Issue 关闭兜底 → pending_review）
-- S4 `_close_issue_tasks_bot_takeover`（bot 接管兜底 → pending_review）
-- S5 `PUT /api/issues/{id}/status`（用户状态迁移入审核点）
-
-观测 seam（与 #1211 同款）：任务会话模板消息（add_message 路径）+ im-notify 计数器
-（attempted / skipped_no_ctx——测试环境无 chat bot 时走 skip 可观测路径）。
-
-显式端点（pending-review / awaiting-input）与 #1211 stage 包装器已有通知（回归门见
-tests/test_issue_1211_*.py、test_issue_pending_review.py、test_issues_awaiting.py）。
-"""
 import os
 from unittest.mock import patch
 
@@ -43,9 +25,6 @@ def setup_module():
     _uid = grape_account_db.create_grape_account("review_point_user", email=None, password="pw123")
     if not _uid:
         _uid = grape_account_db.get_grape_account_by_username("review_point_user")
-    # arch11 适配（D105）：grape_accounts 主键为 UUIDv7 字符串，unified_user_mapping.user_id
-    # 为 INTEGER PK——不做全列 REPLACE（混型必炸），改走 ensure 回填行的 UPDATE 通道：
-    # 按 gitcode_user 定位（无行则 INSERT user_id=0 哨兵行，open_id 查询链路只依赖本行文本列）。
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM unified_user_mapping WHERE gitcode_user='rp_eric'")
@@ -57,7 +36,7 @@ def setup_module():
     try:
         user_db.mark_user_repo_join(_uid["id"], REPO, True, True)
     except Exception:
-        pass  # arch11 user 表结构差异：join 记录非通知链路断言必需
+        pass
 
 
 def teardown_module():
@@ -74,7 +53,6 @@ def teardown_module():
 
 
 def _seed_issue(issue_number, status="processing", stage=None):
-    """建档（issue 表直插，含 stage 列——不经 set_issue_stage 同步，保留构造态）。返回行 id。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", (REPO, issue_number))
@@ -96,7 +74,6 @@ def _issue_status(issue_number):
 
 
 def _conv_msg_count(issue_number, marker):
-    """任务会话中含 marker 的模板消息条数（通知链路的会话兜底观测点）。"""
     with db_lock:
         row = db.cursor().execute(
             "SELECT conversation_id FROM issue WHERE repo_key=? AND issue_number=?",
@@ -108,7 +85,6 @@ def _conv_msg_count(issue_number, marker):
 
 
 def _seed_events(issue_number, statuses: dict):
-    """按 agent_type 造事件（每 agent 一条最新事件，与 test_issue_656 同路径）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM events WHERE repo_key=? AND issue_id=?", (REPO, f"#{issue_number}"))
@@ -124,11 +100,6 @@ _ALL_COMPLETED = {"vod": "completed", "issue": "completed", "coding": "completed
 
 
 class TestCloseIssueTasksNotify:
-    """S3：Issue 关闭兜底 close_issue_tasks → pending_review → 🔎 需求待审核通知。
-
-    覆盖两分支：无 issue_state/非终态且无 running agent（active/processing → pending_review）；
-    stage 已是 pending_review（active → pending_review）。stage=done → completed 不通知。
-    """
 
     def test_issue_closed_no_running_notifies(self):
         ic._IM_NOTIFY_COUNTERS.clear()
@@ -146,7 +117,6 @@ class TestCloseIssueTasksNotify:
         assert counts.get("skipped_no_ctx") == 1
 
     def test_issue_closed_stage_pending_review_active_promotes(self):
-        """stage=pending_review 分支：active 任务推进到 pending_review 也须通知。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_issue(68, status="active", stage="pending_review")
         ic.close_issue_tasks(REPO, 68)
@@ -155,7 +125,6 @@ class TestCloseIssueTasksNotify:
         assert count == 1
 
     def test_issue_closed_stage_done_completes_no_notify(self):
-        """回归：stage=done → 直接 completed，不触发待审核通知。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_issue(69, status="processing", stage="done")
         ic.close_issue_tasks(REPO, 69)
@@ -164,7 +133,6 @@ class TestCloseIssueTasksNotify:
         assert count == 0
 
     def test_issue_closed_repeat_no_duplicate(self):
-        """重复调用（状态已 pending_review）→ UPDATE 0 行，不重复通知（幂等）。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_issue(70, status="pending_review", stage=None)
         ic.close_issue_tasks(REPO, 70)
@@ -174,7 +142,6 @@ class TestCloseIssueTasksNotify:
 
 
 class TestAutoFinalizeFallbackNotify:
-    """S2：自动结单 failed-node 回退 pending_review → 🔎 需求待审核通知（#2419 扩覆盖）。"""
 
     def test_failed_node_fallback_notifies(self):
         ic._IM_NOTIFY_COUNTERS.clear()
@@ -193,7 +160,6 @@ class TestAutoFinalizeFallbackNotify:
         assert counts.get("skipped_no_ctx") == 1
 
     def test_auto_done_no_review_point_notify(self):
-        """回归：全节点完成 auto_done（completed 终态）→ 不发待审核通知（仅审核点进入触发）。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_issue(66, status="processing", stage="sre")
         _seed_events(66, _ALL_COMPLETED)
@@ -208,7 +174,6 @@ class TestAutoFinalizeFallbackNotify:
 
 
 class TestBotTakeoverNotify:
-    """S4：bot 接管兜底 → pending_review → 🔎 需求待审核通知（#2419 扩覆盖）。"""
 
     def test_takeover_no_running_notifies(self):
         ic._IM_NOTIFY_COUNTERS.clear()
@@ -224,7 +189,6 @@ class TestBotTakeoverNotify:
         assert ic.get_im_notify_counters().get("attempted") == 1
 
     def test_takeover_stage_done_early_return_no_notify(self):
-        """回归：stage=done 早退（本已终态），不通知。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_issue(72, status="completed", stage="done")
         n = ic._close_issue_tasks_bot_takeover(REPO, 72)
@@ -234,7 +198,6 @@ class TestBotTakeoverNotify:
         assert ic.get_im_notify_counters().get("attempted", 0) == 0
 
     def test_takeover_repeat_no_duplicate(self):
-        """重复接管（已 pending_review）→ 0 行变更，不重复通知（幂等）。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_issue(73, status="pending_review", stage=None)
         ic._close_issue_tasks_bot_takeover(REPO, 73)
@@ -244,7 +207,6 @@ class TestBotTakeoverNotify:
 
 
 class TestPutStatusRouteNotify:
-    """S5：用户 PUT /api/issues/{id}/status 迁移入审核点状态 → 🔎/❓ 卡片通知（#2419 扩覆盖）。"""
 
     def _put(self, cid, status):
         from fastapi.testclient import TestClient
@@ -278,7 +240,6 @@ class TestPutStatusRouteNotify:
         assert ic.get_im_notify_counters().get("attempted") == 1
 
     def test_put_same_status_no_notify(self):
-        """同状态重写（cur==ns 非真实变更）→ 不通知（幂等守卫）。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         cid = _seed_issue(76, status="pending_review")
         r = self._put(cid, "pending_review")
@@ -288,7 +249,6 @@ class TestPutStatusRouteNotify:
         assert ic.get_im_notify_counters().get("attempted", 0) == 0
 
     def test_put_to_cancelled_no_notify(self):
-        """非审核点状态（cancelled）→ 不通知（防误报守卫）。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         cid = _seed_issue(77, status="processing")
         r = self._put(cid, "cancelled")
@@ -298,7 +258,6 @@ class TestPutStatusRouteNotify:
 
 
 class TestReviewRejectAwaitingNotify:
-    """S1：review-reject → awaiting_input 真实变更 → ❓ 需求待澄清通知（#2419 扩覆盖）。"""
 
     def test_reject_to_awaiting_notifies(self):
         ic._IM_NOTIFY_COUNTERS.clear()
@@ -313,10 +272,9 @@ class TestReviewRejectAwaitingNotify:
         assert "部署/运维二选一待用户确认" in body, "reject reason 应作为澄清问题透传"
         counts = ic.get_im_notify_counters()
         assert counts.get("attempted") == 1
-        assert counts.get("skipped_no_ctx") == 1  # 测试环境无 chat bot → skip 可观测
+        assert counts.get("skipped_no_ctx") == 1
 
     def test_reject_to_processing_no_notify(self):
-        """target=processing → 不通知（仅审核点状态触发，防误报）。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_issue(62, status="pending_review")
         out = ic._review_reject(REPO, 62, target="processing", reason="继续修改")
@@ -326,11 +284,9 @@ class TestReviewRejectAwaitingNotify:
         assert ic.get_im_notify_counters().get("attempted", 0) == 0
 
     def test_reject_repeat_no_duplicate(self):
-        """已离开 pending_review 再 reject → noop 幂等，不重复通知。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_issue(63, status="awaiting_input")
         out = ic._review_reject(REPO, 63, target="awaiting_input", reason="再打回")
-        # arch11 适配（#1599）：noop 返回细化分类（noop:already_target 等），前缀匹配。
         assert out.startswith("noop"), out
         count, _ = _conv_msg_count(63, "❓ 需要你补充信息")
         assert count == 0

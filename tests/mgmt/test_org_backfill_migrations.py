@@ -1,11 +1,3 @@
-"""个人组织 / org_id 存量回填迁移的场景 S1–S9（2026-11-22 恢复）。
-
-事故：清退废表 `user_accounts` 时把 `_migrate_create_personal_orgs()` 与
-`_migrate_data_to_personal_orgs()` 整段删除；前者读废表本就空转，但后者里
-“补个人组织 / 回填 org_id”并不依赖废表，属删过头。现在按 owner 域拆成两个迁移：
-  · mgmt：个人组织 + managed_repos.org_id（账号源=grape_accounts）
-  · runtime：runtime_credentials / agent_runtimes / skill / repo-keyed 表
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -84,7 +76,7 @@ def test_s5_backfills_managed_repos_org_id_only_when_empty():
 
 
 def test_s6_non_owner_database_is_rejected():
-    c = sqlite3.connect(":memory:")   # 没有 grape_accounts
+    c = sqlite3.connect(":memory:")
     with pytest.raises(ds._NonOwnerObject):
         mg_mig.migrate_personal_orgs_from_accounts(c)
 

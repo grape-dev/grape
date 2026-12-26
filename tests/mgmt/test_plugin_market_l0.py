@@ -1,12 +1,3 @@
-"""[插件市场-A1] plugin.json 清单标准 + L0 校验器测试（Issue #1079）。
-
-Seam 约定（只测公开接口，不测内部实现）：
-- check_schema(manifest) -> list[ValidationError]          ① schema 结构校验
-- check_binaries(plugin_dir, manifest) -> list[...]        ② 禁二进制扫描
-- check_commands(manifest, prober=...) -> list[...]        ③ 免凭据命令探测（401 分层）
-- validate(plugin_dir, prober=None) -> ValidationReport / validate_for_publish(plugin_dir)
-  发布门禁 + POST /api/plugin-market/validate
-"""
 import json
 import os
 import re
@@ -29,14 +20,12 @@ from src.domains.mgmt.plugin_market.validator import (
     ProbeResult,
 )
 
-# D7（总纲 #1078）：平台 6 引擎单一来源（与 src/agent/executor.py _BACKENDS 一致）
 from src.domains.mgmt.plugin_market.schema import PLATFORM_ENGINES as SIX_ENGINES
 
 pytestmark = pytest.mark.usefixtures("plugin_market_stubs")
 
 
 def _write_plugin_tree(tmp_path, files: dict, manifest: dict) -> str:
-    """共享落盘助手：写 plugin.json（manifest）+ 附加文件树，返回插件目录路径。"""
     for rel, content in (files or {}).items():
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -77,14 +66,12 @@ class TestSchemaCheck:
         assert errors and any("hacker_extra" in e.path for e in errors)
 
     def test_cli_adapter_requires_all_six_engines(self):
-        # D7 强声明：cli/http 适配器必须声明全部 6 引擎
         m = self._manifest_factory()
         m["adapters"][0]["compat"]["engines"] = ["opencode"]
         errors = check_schema(m)
         assert errors and any("adapters[0].compat.engines" in e.path for e in errors)
 
     def test_mcp_adapter_non_codex_engine_rejected(self):
-        # D7：mcp 适配器初期限 codex
         m = self._manifest_factory()
         m["adapters"] = [
             {
@@ -112,7 +99,6 @@ class TestSchemaCheck:
         assert errors and any("adapters[0]" in e.path for e in errors)
 
     def test_credential_reference_integrity(self):
-        # 语义检查：adapter.auth.credential 必须指向 credentials 声明的键
         m = self._manifest_factory()
         m["adapters"][0]["auth"] = {"credential": "GHOST_KEY", "inject": "env", "env": "GHOST_KEY"}
         errors = check_schema(m)
@@ -145,7 +131,6 @@ class TestSchemaCheck:
 
 
 class TestBinaryScan:
-    """② 禁二进制扫描：magic bytes / 文件后缀 / 命令路径白名单核验。"""
 
     def test_text_only_package_passes(self, tmp_path):
         d = _write_plugin_tree(tmp_path, {
@@ -197,10 +182,8 @@ class TestBinaryScan:
         assert check_binaries(d, m) == []
 
     def test_exec_whitelist_required_when_cli_command_declared(self, tmp_path):
-        # 安全门禁：permissions.exec 未声明时白名单核验不得整体跳过
-        # （否则 /validate probe=true 会以子进程真实执行未核验 command）
         m = self._manifest_factory()
-        m.pop("permissions")  # 未声明 permissions.exec
+        m.pop("permissions")
         d = _write_plugin_tree(tmp_path, {}, self._manifest_factory())
         errors = check_binaries(d, m)
         assert errors and any("exec" in (e.path + e.reason) for e in errors)
@@ -218,7 +201,6 @@ class TestBinaryScan:
 
 
 class TestBundledSkillsPathSafety:
-    """D1 路径安全：bundled_skills.path 禁止穿越/绝对路径（schema + 校验器双层）。"""
 
     def test_schema_rejects_traversal_segment(self):
         m = self._manifest_factory()
@@ -244,7 +226,6 @@ class TestBundledSkillsPathSafety:
         assert check_schema(m) == []
 
     def test_binary_scan_rejects_skill_path_traversal(self):
-        # 纵深防御：校验器对 bundled_skills 路径穿越独立拒绝（不依赖 schema）
         m = self._manifest_factory()
         m["bundled_skills"] = [{"name": "evil", "path": "../escape"}]
         errors = check_binaries("plugin-dir-unused-for-this-check", m)
@@ -258,13 +239,11 @@ class TestBundledSkillsPathSafety:
 
 
 class TestCommandProbe:
-    """③ 命令有效性免凭据探测：方法名探测 + 401 分层。"""
 
     def test_probe_ok_passes(self):
         assert check_commands(self._manifest_factory(), prober=self._probe_ok) == []
 
     def test_probe_401_passes_with_credential_hint(self):
-        # 401 分层：命令存在仅缺凭据 → 视为通过，但给出补凭据提示
         errors = check_commands(self._manifest_factory(), prober=self._probe_auth_required)
         assert not [e for e in errors if e.severity == "error"]
         assert errors and any("凭据" in e.hint for e in errors)
@@ -275,7 +254,6 @@ class TestCommandProbe:
         assert any("commands[0]" in e.path for e in errors)
 
     def test_probe_refused_without_exec_whitelist(self):
-        # 安全门禁：permissions.exec 未声明 → 拒绝探测（不得以子进程执行未核验命令）
         calls = []
 
         def prober(command, adapter):
@@ -283,7 +261,7 @@ class TestCommandProbe:
             return ProbeResult(status="ok", evidence="stub")
 
         m = self._manifest_factory()
-        m.pop("permissions")  # 未声明 permissions.exec
+        m.pop("permissions")
         errors = check_commands(m, prober=prober)
         assert calls == [], "未声明 exec 白名单时不得调用探测器（不得执行命令）"
         assert errors and all(e.severity == "error" for e in errors)
@@ -324,14 +302,14 @@ class TestCommandProbe:
     def test_classify_probe_status(self):
         assert classify_probe_status(200) == "ok"
         assert classify_probe_status(204) == "ok"
-        assert classify_probe_status(405) == "ok"     # OPTIONS 不被支持但端点存在
+        assert classify_probe_status(405) == "ok"
         assert classify_probe_status(401) == "auth_required"
         assert classify_probe_status(403) == "auth_required"
         assert classify_probe_status(404) == "invalid"
         assert classify_probe_status(400) == "invalid"
-        assert classify_probe_status(301) == "invalid"  # 3xx 重定向不跟随，不能证明命令存在
+        assert classify_probe_status(301) == "invalid"
         assert classify_probe_status(302) == "invalid"
-        assert classify_probe_status(500) == "invalid"  # 5xx 不能证明命令存在
+        assert classify_probe_status(500) == "invalid"
         assert classify_probe_status(503) == "invalid"
 
     def test_probe_cli_reports_missing_binary(self, tmp_path):
@@ -347,7 +325,6 @@ class TestCommandProbe:
         assert r.status == "ok"
 
     def test_probe_http_401_layered(self):
-        # 本地 401 端点：allow_private 供测试；分层判定 401 → auth_required
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -377,7 +354,6 @@ class TestCommandProbe:
         assert "内网" in r.reason or "private" in r.reason.lower()
 
     def test_probe_http_redirect_not_followed(self):
-        # SSRF 防护：3xx 重定向不跟随（目标不复核私网即隐式可达），重定向本身判无效
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -422,7 +398,6 @@ class TestCommandProbe:
             target.shutdown()
 
     def test_probe_http_head_fallback(self):
-        # Spec「http OPTIONS·HEAD」：OPTIONS 404 但 HEAD 可达 → 端点存在
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -447,7 +422,6 @@ class TestCommandProbe:
             srv.shutdown()
 
     def test_probe_http_5xx_rejected(self):
-        # 5xx 不能证明命令存在（偏宽误判）
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -471,7 +445,6 @@ class TestCommandProbe:
             srv.shutdown()
 
     def test_probe_mcp_stdio_exit0_without_jsonrpc_invalid(self, tmp_path):
-        # mcp-stdio 方法名探测：exit=0 但无 JSON-RPC 响应不能证明 tools/list 可用
         import stat
         script = tmp_path / "fake-mcp"
         script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -480,7 +453,6 @@ class TestCommandProbe:
         assert r.status == "invalid"
 
     def test_probe_cli_timeout_invalid(self, tmp_path):
-        # 超时不能证明命令存在：挂死进程不算有效命令（与 http 白名单式严格判定一致）
         import stat
         script = tmp_path / "hanging-cli"
         script.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
@@ -490,7 +462,6 @@ class TestCommandProbe:
         assert "超时" in r.reason
 
     def test_probe_mcp_stdio_timeout_invalid(self, tmp_path):
-        # mcp-stdio 超时无 JSON-RPC 响应 → invalid（常驻但无响应不能证明 tools/list 可用）
         import stat
         script = tmp_path / "hanging-mcp"
         script.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
@@ -501,10 +472,8 @@ class TestCommandProbe:
 
 
 class TestValidateEntry:
-    """L0 validate 入口：三子检查合流 + 发布门禁。"""
 
     def _plugin_dir(self, tmp_path, files=None, manifest=None):
-        # 与 TestBinaryScan 共用 _write_plugin_tree；默认文件树保持原样
         return _write_plugin_tree(
             tmp_path,
             files if files is not None else {"bin/demo-weather.sh": "#!/bin/sh\necho ok\n"},
@@ -543,7 +512,6 @@ class TestValidateEntry:
         assert isinstance(result["warnings"], list)
 
     def test_validate_manifest_public_entry_structured(self):
-        # 公开 manifest 级门禁入口（/api/plugin-market/validate 背后不再自行拼装报告）
         result = validate_manifest(self._manifest_factory())
         assert result["valid"] is True
         assert result["errors"] == []
@@ -558,7 +526,6 @@ class TestValidateEntry:
 
 
 class TestSchemaLoader:
-    """schema 加载器：缺失时错误信息必须可排障（不含死变量 None 污染）。"""
 
     def test_missing_schema_error_not_polluted_by_dead_none(self, monkeypatch, tmp_path):
         from src.domains.mgmt.plugin_market import schema as schema_mod
@@ -571,10 +538,8 @@ class TestSchemaLoader:
 
 
 class TestEngineListCrossCheck:
-    """D7：6 引擎清单三处重复知识互验（plugin.schema.json 枚举 / schema.py PLATFORM_ENGINES / executor._BACKENDS）。"""
 
     def test_public_entries_declared_in_package_all(self):
-        # 公开入口必须列入 __all__（/validate 背后的 validate_manifest 曾漏挂）
         import src.domains.mgmt.plugin_market as pm_pkg
 
         for name in ("check_schema", "check_binaries", "check_commands",
@@ -583,15 +548,12 @@ class TestEngineListCrossCheck:
             assert hasattr(pm_pkg, name), f"plugin_market.{name} 未导出"
 
     def test_schema_enum_matches_platform_engines(self):
-        # schema 枚举与 schema.py PLATFORM_ENGINES 必须一致（单一来源互验）
         from src.domains.mgmt.plugin_market.schema import PLATFORM_ENGINES, load_plugin_schema
 
         engines_enum = load_plugin_schema()["$defs"]["compat"]["properties"]["engines"]["items"]["enum"]
         assert sorted(engines_enum) == sorted(PLATFORM_ENGINES)
 
     def test_executor_backends_match_platform_engines(self):
-        # executor 后端注册表 ⊇ schema.py PLATFORM_ENGINES（单一来源互验）。
-        # arch11：executor 已扩展 aishell-dsh/atomcode 新后端，schema 六引擎必须是真实后端的子集。
         from src.domains.runtime.engine.executor import _BACKENDS
 
         assert set(SIX_ENGINES) <= set(_BACKENDS), (
@@ -599,11 +561,6 @@ class TestEngineListCrossCheck:
 
 
 class TestChannelsAndScriptSchema:
-    """[插件市场-A3/A5 补录]（Issue #1311）：commands[].channels 优先级声明 + 第五型 script adapter 声明。
-
-    - channels：同命令多通道按优先级降序（向后兼容：旧单 adapter 写法等价单通道，零告警）；
-    - script：签名脚本通道（script 相对路径白名单 + 产物交付端点 url 必填）。
-    """
 
     def _script_manifest(self):
         m = self._manifest_factory()
@@ -620,7 +577,6 @@ class TestChannelsAndScriptSchema:
         return m
 
     def test_script_transport_manifest_passes_schema(self):
-        # script 型合法声明零 error（url 远端端点按既有口径给 network 白名单 warning）
         errors = check_schema(self._script_manifest())
         assert [e for e in errors if e.severity == "error"] == []
 
@@ -631,14 +587,12 @@ class TestChannelsAndScriptSchema:
         assert errors and any("adapters[0].script" in e.path for e in errors)
 
     def test_script_adapter_requires_url(self):
-        # script 产物交传输通道：url（交付端点）必填
         m = self._script_manifest()
         del m["adapters"][0]["url"]
         errors = check_schema(m)
         assert errors and any("adapters[0].url" in e.path for e in errors)
 
     def test_script_requires_all_six_engines(self):
-        # script 为子进程执行型：与 cli/http 同口径（全 6 引擎强声明）
         m = self._script_manifest()
         m["adapters"][0]["compat"]["engines"] = ["codex"]
         errors = check_schema(m)
@@ -660,7 +614,6 @@ class TestChannelsAndScriptSchema:
             ), f"应拒绝非法 script 路径: {bad!r}"
 
     def test_binary_scan_rejects_script_path_traversal(self, tmp_path):
-        # 独立于 schema 的纵深复核（schema 放松后校验器不失守）
         m = self._script_manifest()
         m["adapters"][0]["script"] = "../outside/sign.py"
         d = _write_plugin_tree(tmp_path, {}, m)
@@ -668,7 +621,6 @@ class TestChannelsAndScriptSchema:
         assert errors and any("adapters[0].script" in e.path for e in errors)
 
     def test_command_channels_declaration_passes_schema(self):
-        # channels 优先级声明（降序）合法
         m = self._manifest_factory()
         m["adapters"].append({
             "id": "backup",
@@ -682,7 +634,6 @@ class TestChannelsAndScriptSchema:
         assert check_schema(m) == []
 
     def test_command_channels_unknown_reference_rejected(self):
-        # channels 引用完整性（与 adapters 引用同语义）
         m = self._manifest_factory()
         m["commands"][0]["channels"] = ["ghost"]
         errors = check_schema(m)
@@ -699,7 +650,6 @@ class TestChannelsAndScriptSchema:
         assert errors and any("commands[0].channels" in e.path for e in errors)
 
     def test_probe_covers_script_transport_via_url(self):
-        # script 交付端点参与免凭据探测（url 同 http 口径），不再报「缺少 command/url」
         captured = {}
 
         def prober(command, adapter):
@@ -713,26 +663,18 @@ class TestChannelsAndScriptSchema:
 
 
 class TestScriptPathRuleParity:
-    """script 路径白名单规则三处实现对拍（Issue #1311 QA 防漂移钉扎）。
-
-    同一份白名单知识在三处独立落地：
-    - plugin.schema.json adapter.script pattern（发布门禁，加载期）
-    - validator._check_script_paths（L0 纵深复核，经公开 seam check_binaries）
-    - plugin_runner/adapters.script_path_allowed（Runner 加载期 + 运行时）
-    本测试以同一用例矩阵对拍三处判定，任一侧单独放松/收紧即红。
-    """
 
     CASES_ACCEPT = ["sign.py", "wrapper/sign_request.py", "a1/B2.c3-d4.e5"]
     CASES_REJECT = [
-        "",                                # 空路径
-        "/abs/evil.py",                    # 绝对路径
-        "../outside/sign.py",              # .. 穿越
-        "wrapper/../sign.py",              # 中段 .. 穿越
-        "wrapper//sign.py",                # 空段
-        "./sign.py",                       # . 段
-        "a b.py",                          # 段内非法字符（空格）
-        "wrapper\\sign.py",                # 反斜杠
-        "C:tools/sign.py", "C:/abs.py",    # 盘符
+        "",
+        "/abs/evil.py",
+        "../outside/sign.py",
+        "wrapper/../sign.py",
+        "wrapper//sign.py",
+        "./sign.py",
+        "a b.py",
+        "wrapper\\sign.py",
+        "C:tools/sign.py", "C:/abs.py",
     ]
 
     def _schema_pattern_ok(self, script) -> bool:

@@ -1,11 +1,3 @@
-"""Issue #6536：业务 API 注入守护探测指标、启动期采样与判定口径。
-
-覆盖：
-- 指标的 reachable / unreachable / skipped / guard_off 与 fallback 计数；
-- 启动期采样的可达结果命中长 TTL 缓存，不可达结果保留普通 TTL；
-- guard=off 与 STARTUP_TTL=0 时不发起启动探测；
-- 三条判定口径：慢 TLS 在预算内判可达、301/404 HTML 判不可达、401 JSON 判可达。
-"""
 from unittest.mock import patch
 
 import pytest
@@ -66,7 +58,6 @@ class TestProbeMetrics:
         assert (url, source) == (ADMIN_FRONT, "explicit_config")
         assert _value(registry, "grape_business_api_probe_total",
                       outcome=bm.OUTCOME_REACHABLE, source="explicit_config") == 1.0
-        # 已命中后 server_base_url 候选不再探测，记 skipped。
         assert _value(registry, "grape_business_api_probe_total",
                       outcome=bm.OUTCOME_SKIPPED, source="server_base_url") == 1.0
 
@@ -140,7 +131,6 @@ class TestStartupSampling:
                  patch.object(pb, "_probe_business_issues", return_value=False):
                 assert pb.startup_sample_business_probe(7) == 1
                 first = calls["health"]
-                # 任务期再次求值同一基址：命中启动长缓存，不再触发网络探测。
                 url, source = pb._resolve_business_base(7)
                 assert (url, source) == (ADMIN_FRONT, "explicit_config")
                 assert calls["health"] == first

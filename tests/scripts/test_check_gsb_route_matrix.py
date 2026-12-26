@@ -1,9 +1,3 @@
-"""Issue #2479：禁止矩阵静态门禁（scripts/check_gsb_route_matrix.py）单测。
-
-覆盖 QA 复审指出的 fail-open 缺口（负例先红后绿）：
-客户端类别名导入后的直连调用、apps 三个同域进程入口纳入扫描根、
-单文件根目录扫描、扫描根缺失 fail-closed、原有短名判定不回退。
-"""
 import ast
 import importlib.util
 import sys

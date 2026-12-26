@@ -1,4 +1,3 @@
-"""Issue #4458：三类告警/查询规则可加载（bg 慢持有 / webhook 5xx / 退出配对缺失）。"""
 from pathlib import Path
 
 import yaml
@@ -39,7 +38,6 @@ def test_webhook_5xx_rule_targets_gitcode_route():
 
 
 def test_pairing_rule_is_boot_scoped_and_ignores_running_processes():
-    """复审 Required-2：不得再用 start/exit 增量差（运行中进程天然 start=1 / exit=0）。"""
     rule = _rules(ALERTS)["GrapeServiceExitPairingMissing"]
     expr = rule["expr"]
     assert "grape_service_lifecycle_unpaired_boots_total" in expr
@@ -50,10 +48,8 @@ def test_pairing_rule_is_boot_scoped_and_ignores_running_processes():
 
 
 def test_pairing_rule_counts_orphan_boots_not_start_exit_gap():
-    """语义：同一时间窗内 start=1/exit=0（进程仍在运行）不得触发；孤儿 boot 才 > 0。"""
     rule = _rules(ALERTS)["GrapeServiceExitPairingMissing"]
     expr = rule["expr"]
-    # 唯一判据是「上一次 boot 已消失且没有配对 exit」的增量，且按 service 聚合
     assert expr.strip().startswith("sum by (service)"), expr
     assert "increase(" in expr and "[1h]" in expr and "> 0" in expr
     assert "unpaired" in rule["annotations"]["description"]
@@ -66,6 +62,5 @@ def test_loki_ruleset_has_lifecycle_queries():
     assert "GrapeDbLockBackgroundSlowHoldLogs" in rules
     pairing = rules["GrapeServiceExitPairingMissingLogs"]["expr"]
     assert "unpaired_previous_boot" in pairing
-    # 旧口径（启动行数 > 退出行数）同样会因运行中进程误报，不得回退
     assert "count_over_time" in pairing
     assert "kernel ports bound" not in pairing

@@ -1,11 +1,3 @@
-"""Issue #5515：场景 apply 返回未安装插件清单（missing_plugins）回归。
-
-验收口径（承接 Issue #5515 Spec）：
-- registry 无命中即缺件；registry 命中但 disabled 不算缺件；
-- 市场在售补 market_id + market_status='listed'，未收录为 'unknown'；
-- 字段 {name, display_name, scope, market_id, market_status}；
-- 两个 apply 端点响应并列新增，采集异常兜底 [] 不阻塞 apply。
-"""
 import json
 import os
 import uuid
@@ -13,9 +5,9 @@ import uuid
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.mgmt.plugins import registry  # noqa: E402
-from src.domains.mgmt.routes.scenes import (  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.mgmt.plugins import registry
+from src.domains.mgmt.routes.scenes import (
     ApplySceneRequest, apply_scene, _collect_missing_plugins, _iter_scene_plugins,
 )
 
@@ -175,7 +167,6 @@ class TestApplySceneMissingPlugins:
 
 
 def test_both_apply_endpoints_expose_missing_plugins():
-    """两个 apply 端点响应并列新增 missing_plugins（源码级契约守卫）。"""
     import inspect
     from src.domains.mgmt.routes import scenes as scenes_mod
     market_src = inspect.getsource(scenes_mod.apply_market_scene)

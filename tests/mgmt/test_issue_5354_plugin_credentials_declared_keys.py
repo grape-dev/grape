@@ -1,10 +1,3 @@
-"""Issue #5354：市场货架插件 manifest.credentials 对象形态保存凭据不再 500。
-
-覆盖：
-- 对象形态 {"KEY": {...}} 与数组形态 [{"key": "KEY", ...}] 归一化为同一份声明键
-- 保存只落声明键，未声明键丢弃；读回只回键名不回明文
-- 读取路径复用同一归一化结果判定 required 完整性（含市场插件 registry 无行）
-"""
 import json
 import os
 import sys
@@ -15,12 +8,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
 
-from src.api.main import app  # noqa: E402
-from src.kernel.id_gen import uuid7_str  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.main import app
+from src.kernel.id_gen import uuid7_str
+from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
 
@@ -52,7 +45,6 @@ def teardown_module():
 
 
 def _market_plugin(credentials) -> str:
-    """写入市场表（registry 无行），manifest.credentials 使用给定形态。"""
     name = f"mkt-cred-{uuid.uuid4().hex[:8]}"
     manifest = {
         "schema_version": "1.0",

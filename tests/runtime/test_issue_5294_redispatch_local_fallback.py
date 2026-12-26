@@ -1,18 +1,3 @@
-"""Issue #5294 QA 第 4 轮 Required（REQ-D14）：重派入口不得在开关开启时回退本机直连引擎。
-
-背景：`src/domains/runtime/routes/events.py` 的插件模式重派（dispatched/running 与 queued
-两条分支）先查远端引擎（``credential_id > 0``），查不到时自动回退 ``credential_id = 0`` 的
-本机直连行，并随后直接 ``start_direct_agent`` 本机执行。开关 ``disable_recognize_local_engine``
-开启时本机 ``local_claimer`` 已停止认领，该回退把任务送进无人认领的黑洞并绕过「主控只做
-调度面」语义。
-
-覆盖：
-- UT-1 开关开启 + 仅本机在线 + dispatched/running 重派 → 不做本机回退（runtime_id=0，
-  不触发本地直跑，WARNING 点名开关与 engine_unavailable）；
-- UT-2 开关开启 + 远端与端机同时在线 → 仍优先远端（不回退、不直跑本机）；
-- UT-3 开关开启 + 仅本机在线 + queued 池任务重派 → runtime_id=0，不触发本地直跑；
-- UT-4 开关关闭（默认）→ 保留既有本机回退与直跑行为（回归对照）。
-"""
 import os
 import sys
 import threading
@@ -28,8 +13,6 @@ ENV = "GRAPE_DISABLE_LOCAL_ENGINE"
 
 @pytest.fixture()
 def setup_db(monkeypatch):
-    """独立内存库：agent_tasks / agent_runtimes / runtime_credentials /
-    engine_capabilities / events / devops_agent_session。"""
     import sqlite3
     from src.domains.runtime.engine import service as svc
 
@@ -82,7 +65,6 @@ def setup_db(monkeypatch):
     );
     """)
     _lock = threading.RLock()
-    # redispatch_event 内部均为函数级 import：patch 模块属性即可全部生效
     import src.kernel.session_manager as _sm
     import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", test_db, raising=False)
@@ -151,12 +133,11 @@ def _patch_common(monkeypatch, seq=9601):
     return ev, svc, start_direct
 
 
-# ===== UT-1：开关开启 + 仅本机在线 + running 重派 → 不回退本机、不直跑 =====
 
 def test_running_redispatch_no_local_fallback_when_switch_on(setup_db, monkeypatch, caplog):
     c = setup_db
     monkeypatch.setenv(ENV, "1")
-    _mk_engine(c, 77, "local-main", tag="coding", cred=0)  # 唯一在线引擎 = 本机直连
+    _mk_engine(c, 77, "local-main", tag="coding", cred=0)
     _mk_task(c, "t_run1", "running", runtime_id=77, pool_tag="coding", pool_eids="[77]")
     setup_db.commit()
     ev, svc, start_direct = _patch_common(monkeypatch)
@@ -172,7 +153,6 @@ def test_running_redispatch_no_local_fallback_when_switch_on(setup_db, monkeypat
                for r in caplog.records), "应显式记录 engine_unavailable 并点明开关"
 
 
-# ===== UT-2：开关开启 + 远端/本机同时在线 → 仍选远端 =====
 
 def test_running_redispatch_prefers_remote_when_switch_on(setup_db, monkeypatch):
     c = setup_db
@@ -191,7 +171,6 @@ def test_running_redispatch_prefers_remote_when_switch_on(setup_db, monkeypatch)
     start_direct.assert_not_called()
 
 
-# ===== UT-3：开关开启 + 仅本机在线 + queued 池任务重派 → runtime_id=0、不直跑 =====
 
 def test_queued_pool_redispatch_no_local_fallback_when_switch_on(setup_db, monkeypatch, caplog):
     c = setup_db
@@ -211,13 +190,12 @@ def test_queued_pool_redispatch_no_local_fallback_when_switch_on(setup_db, monke
     assert any("engine_unavailable" in r.message for r in caplog.records)
 
 
-# ===== UT-3b：开关开启 + queued 任务旧绑定本机 + 无池标签 → 绑定失效、不直跑 =====
 
 def test_queued_bound_local_direct_trigger_suppressed_when_switch_on(setup_db, monkeypatch):
     c = setup_db
     monkeypatch.setenv(ENV, "1")
     _mk_engine(c, 77, "local-main", tag="coding", cred=0)
-    _mk_task(c, "t_q3b", "queued", runtime_id=77)  # 旧任务钉在本机直连行，无 pool_tag
+    _mk_task(c, "t_q3b", "queued", runtime_id=77)
     setup_db.commit()
     ev, svc, start_direct = _patch_common(monkeypatch)
 
@@ -229,7 +207,6 @@ def test_queued_bound_local_direct_trigger_suppressed_when_switch_on(setup_db, m
     start_direct.assert_not_called()
 
 
-# ===== UT-4：开关关闭（默认）→ 保留既有本机回退 + 直跑（回归对照） =====
 
 def test_running_redispatch_keeps_local_fallback_when_switch_off(setup_db, monkeypatch):
     c = setup_db

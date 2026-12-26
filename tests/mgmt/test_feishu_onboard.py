@@ -1,13 +1,3 @@
-"""飞书扫码一键建应用（feishu_onboard）测试
-
-覆盖 docs/new-version2/feishu-qr-app-onboarding-plan.md §10 的用例：
-- start 参数校验 / 并发限制
-- on_qr_code 回调 → waiting_confirm + qr_url 落库
-- 扫码成功 → connected + chat_agent_session / devops_agent_session 落库
-- 异常（用户拒绝 / 过期 / 通用错误）→ failed
-- status 端点权限（不存在 / 越权）
-- cancel 幂等
-"""
 
 import asyncio
 
@@ -35,7 +25,6 @@ from src.domains.mgmt.auth import grape_account_db
 
 from src.kernel.session_manager import db, db_lock
 
-# JWT access token helper（替代旧的 create_session_token）
 def _jwt_access_token(user_id, username="test"):
     from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.domains.mgmt.auth.grape_account_db import get_token_version
@@ -54,7 +43,6 @@ _headers = {}
 QR_URL = "https://accounts.feishu.cn/authorize?device_code=abc"
 
 def _result():
-    """动态生成唯一 app_id/app_secret，避免测试库残留绑定污染（app_id 全局唯一强约束）。"""
     return {
         "client_id": "cli_onboard_" + uuid.uuid4().hex[:12],
         "client_secret": "sec_onboard_" + uuid.uuid4().hex[:12],
@@ -86,22 +74,18 @@ def _clean_tasks():
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM feishu_onboard_task WHERE user_id=?", (_uid["id"],))
-        # 清理 VOD 用例产生的 devops_agent_session 行（UNIQUE(repo_key, agent_type)）
         c.execute("DELETE FROM devops_agent_session WHERE repo_key LIKE ? OR repo_key LIKE ?", (f"gitcode:repo_{_uid['id']}%", f"gitcode:owner{_uid['id']}%"))
         db.commit()
     _clean_inst("cli_onboard_%")
 
 def _patch_register(side_effect):
-    """patch lark_oapi.aregister_app（SDK 顶层函数），side_effect 为 async 协程工厂。"""
     return patch("lark_oapi.aregister_app", side_effect=side_effect)
 
 async def _fake_success(**kwargs):
-    """正常流程：先触发 on_qr_code，再返回 RESULT"""
     kwargs.get("on_qr_code")({"url": QR_URL, "expire_in": 300})
     return _result()
 
 def _await_run(bot_type, repo_key="", patched=None):
-    """直接 await 后台协程（同步测试辅助），确保状态已落库。"""
     from src.domains.mgmt.routes import feishu_onboard as f
     task_id = uuid.uuid4().hex
     f._create_task(task_id, bot_type, repo_key, _uid["id"])
@@ -109,7 +93,6 @@ def _await_run(bot_type, repo_key="", patched=None):
         asyncio.run(f._run_registration(task_id, bot_type, repo_key, _uid["id"]))
     return task_id
 
-# ===================== A. start 端点 =====================
 class TestStart:
     def test_start_returns_task_id(self):
         _clean_tasks()
@@ -139,7 +122,6 @@ class TestStart:
     def test_start_concurrency_409(self):
         _clean_tasks()
         from src.domains.mgmt.routes import feishu_onboard as f
-        # 先插入一条进行中的任务
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -159,7 +141,6 @@ class TestStart:
                 db.commit()
 
     def test_start_409_detail_carries_old_task_id(self):
-        """UT-01：并发 409 的 detail 必须携带旧任务 task_id（供前端确认重开作废旧任务）。"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -183,7 +164,6 @@ class TestStart:
                 db.commit()
 
     def test_start_stale_waiting_confirm_auto_expires_and_allows_new(self):
-        """UT-04：旧 waiting_confirm 任务超过 STALE_TTL → 自动置 failed 并放行新任务。"""
         _clean_tasks()
         from src.domains.mgmt.routes.feishu_onboard import _STATUS_FAILED, _STATUS_PENDING
         with db_lock:
@@ -200,7 +180,6 @@ class TestStart:
                 return _result()
             with _patch_register(_stub) as m:
                 r = client.post("/api/feishu/onboard/start", json={"bot_type": "chat_bot"}, headers=_headers)
-                # stale 任务被自动作废 → 不再 409，可启动新任务
                 assert r.status_code == 200, r.text
                 assert r.json().get("status") == "pending"
                 assert r.json().get("task_id")
@@ -216,7 +195,6 @@ class TestStart:
                 db.commit()
 
     def test_start_recent_waiting_confirm_still_409(self):
-        """UT-04 反向：未过期（最近）的 waiting_confirm 仍应 409（不得误作废）。"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -237,7 +215,6 @@ class TestStart:
                 db.commit()
 
     def test_start_pending_stale_also_expires(self):
-        """UT-04：pending 状态旧任务同样受 STALE_TTL 约束（不止 waiting_confirm）。"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -263,10 +240,8 @@ class TestStart:
                 c.execute("DELETE FROM feishu_onboard_task WHERE task_id='ut04_stale_pending' OR task_id IN (SELECT task_id FROM feishu_onboard_task WHERE user_id=? AND status!='failed')", (_uid["id"],))
                 db.commit()
 
-# ===================== B. 扫码回调 / 状态流转 =====================
 class TestStatusFlow:
     def test_qr_callback_sets_waiting_confirm(self):
-        """on_qr_code 触发后任务置 waiting_confirm 且 qr_url 落库。"""
         _clean_tasks()
         task_id = _await_run("chat_bot", patched=_patch_register(_fake_success))
         from src.domains.mgmt.routes import feishu_onboard as f
@@ -276,7 +251,6 @@ class TestStatusFlow:
         _clean_tasks()
 
     def test_chat_connected_persists_chat_session(self):
-        """扫码成功 chat_bot → grape_t_channel_installation(user 轨) 落库并 active。"""
         _clean_tasks()
         task_id = _await_run("chat_bot", patched=_patch_register(_fake_success))
         row = _inst_for("user", str(_uid["id"]))
@@ -284,14 +258,12 @@ class TestStatusFlow:
         app_id, status, cfg = row
         assert app_id.startswith("cli_onboard_") and status == "active"
         assert "sec_onboard_" in (cfg or "")
-        # A2 Phase B：legacy im_* 列已 DROP，只有安装表这一条写路径
         with db_lock:
             cols = [r[1] for r in db.cursor().execute("PRAGMA table_info(chat_agent_session)").fetchall()]
         assert "im_app_id" not in cols, "legacy im_app_id 列应已 DROP"
         _clean_tasks()
 
     def test_vod_connected_persists_devops_session(self):
-        """扫码成功 vod_bot → grape_t_channel_installation(repo 轨) 落库并 active。"""
         _clean_tasks()
         from src.kernel.repo_key import to_repo_key
         repo_key = to_repo_key(f"repo_{_uid['id']}")
@@ -316,7 +288,6 @@ class TestStatusFlow:
         _clean_tasks()
 
     def test_vod_no_existing_row_creates_with_prefix(self):
-        """无既有 vod 行时：repo_key 归一化带前缀 + INSERT 占位行 + 安装行落库。"""
         _clean_tasks()
         repo_key = f"owner{_uid['id']}/sample-repo"
         from src.kernel.repo_key import to_repo_key
@@ -338,7 +309,6 @@ class TestStatusFlow:
         _clean_tasks()
 
     def test_vod_update_existing_row_preserves_session(self):
-        """已有 vod 行时保留 session id（不重建），安装行 active。"""
         _clean_tasks()
         repo_key = f"owner{_uid['id']}/sample-repo"
         from src.kernel.repo_key import to_repo_key
@@ -367,7 +337,6 @@ class TestStatusFlow:
 
 
     def test_access_denied_fails(self):
-        """用户拒绝授权 → AppAccessDeniedError → failed"""
         _clean_tasks()
         from lark_oapi.scene.registration import AppAccessDeniedError
 
@@ -381,7 +350,6 @@ class TestStatusFlow:
         _clean_tasks()
 
     def test_expired_fails(self):
-        """二维码过期 → AppExpiredError → failed"""
         _clean_tasks()
         from lark_oapi.scene.registration import AppExpiredError
 
@@ -396,7 +364,6 @@ class TestStatusFlow:
         _clean_tasks()
 
     def test_generic_error_fails(self):
-        """通用异常 → failed"""
         _clean_tasks()
 
         async def _boom(**kwargs):
@@ -409,7 +376,6 @@ class TestStatusFlow:
         assert "network down" in t["error"]
         _clean_tasks()
 
-# ===================== C. status 端点 =====================
 class TestStatusEndpoint:
     def test_status_connected(self):
         _clean_tasks()
@@ -427,11 +393,9 @@ class TestStatusEndpoint:
         assert r.status_code == 404
 
     def test_status_cross_user_403(self):
-        """他人 task_id → 403 防越权"""
         _clean_tasks()
         user_b = grape_account_db.create_grape_account("onboard_b_" + uuid.uuid4().hex[:6], email=None, password="pw123")
         task_id = _await_run("chat_bot", patched=_patch_register(_fake_success))
-        # 换用 user_b 查询
         token_b = _jwt_access_token(user_b["id"], user_b["username"])
         r = client.get(
             f"/api/feishu/onboard/status?task_id={task_id}",
@@ -441,11 +405,9 @@ class TestStatusEndpoint:
         grape_account_db.soft_delete_account(user_b["id"])
         _clean_tasks()
 
-# ===================== D. cancel 端点 =====================
 class TestCancel:
     def test_cancel_pending_task(self):
         _clean_tasks()
-        # 直接建一条 waiting_confirm 任务（无后台协程，cancel 幂等即可）
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -467,7 +429,6 @@ class TestCancel:
                 db.commit()
 
     def test_cancel_already_connected_idempotent(self):
-        """已 connected 的任务 cancel 幂等，不改状态。"""
         _clean_tasks()
         task_id = _await_run("chat_bot", patched=_patch_register(_fake_success))
         r = client.post("/api/feishu/onboard/cancel", json={"task_id": task_id}, headers=_headers)
@@ -482,28 +443,15 @@ class TestCancel:
         r = client.post("/api/feishu/onboard/cancel", json={"task_id": "no_such"}, headers=_headers)
         assert r.status_code == 404
 
-# ===================== E. addons schema 看护 =====================
 class TestAddonsSchema:
-    """看护 _ADDONS 结构，防止引入 SDK 不支持的键（如 preset）导致扫码必失败。
-
-    背景：lark-oapi 1.7.0 的 _normalize_addons 仅允许顶层 scopes/events/callbacks，
-    文档中的 addons.preset 在实测中抛 ValueError('addons.preset is not allowed')，
-    曾导致所有扫码任务直接 failed（见 feishu-qr-app-onboarding-plan.md 修复记录）。
-    """
 
     def test_addons_top_level_keys_allowed(self):
-        """_ADDONS 顶层键必须 ⊆ SDK 允许集 {scopes, events, callbacks}。"""
         from src.domains.mgmt.routes.feishu_onboard import _ADDONS
         allowed = {"scopes", "events", "callbacks"}
         unknown = set(_ADDONS) - allowed
         assert not unknown, f"addons 含 SDK 不支持的键: {unknown}"
 
     def test_addons_sdk_normalize_accepts(self):
-        """_ADDONS 必须能被 SDK 的 _normalize_addons 校验通过（不抛 ValueError）。
-
-        直接调用 SDK 校验函数，等于模拟 aregister_app 内部首个校验步骤；
-        若校验抛错则说明 schema 与 SDK 版本不兼容，扫码必失败。
-        """
         from src.domains.mgmt.routes.feishu_onboard import _ADDONS
         from lark_oapi.scene.registration import _normalize_addons
         normalized = _normalize_addons(_ADDONS)
@@ -514,14 +462,12 @@ class TestAddonsSchema:
         assert "im.message.receive_v1" in normalized["events"]["items"]["tenant"]
 
     def test_addons_encode_addons_no_error(self):
-        """_ADDONS 必须能通过 SDK 完整编码（gzip+base64），模拟真实调用路径。"""
         from src.domains.mgmt.routes.feishu_onboard import _ADDONS
         from lark_oapi.scene.registration import _encode_addons
         encoded = _encode_addons(_ADDONS)
         assert encoded, "addons 编码结果不应为空"
 
     def test_addons_has_required_scopes_and_event(self):
-        """关键依赖：发送消息 scope + im.message.receive_v1 事件不可缺失。"""
         from src.domains.mgmt.routes.feishu_onboard import _ADDONS
         tenant_scopes = _ADDONS["scopes"]["tenant"]
         assert "im:message:send_as_bot" in tenant_scopes
@@ -532,7 +478,6 @@ class TestAddonsSchema:
 from src.domains.mgmt.auth import grape_account_db
 
 def _inst_for(scope: str, owner_or_repo: str):
-    """按归属取扫码产生的最新安装行（A2 收尾：凭证真相源）。"""
     from src.domains.runtime.im.engine_wiring import _connect, default_db_path
     col = "owner_user_id" if scope == "user" else "repo_key"
     conn = _connect(default_db_path())
@@ -554,13 +499,3 @@ def _clean_inst(pattern: str):
     finally:
         conn.close()
 
-"""飞书扫码一键建应用（feishu_onboard）测试
-
-覆盖 docs/new-version2/feishu-qr-app-onboarding-plan.md §10 的用例：
-- start 参数校验 / 并发限制
-- on_qr_code 回调 → waiting_confirm + qr_url 落库
-- 扫码成功 → connected + grape_t_channel_installation 落库（A2 收尾：legacy im_* 不再写）
-- 异常（用户拒绝 / 过期 / 通用错误）→ failed
-- status 端点权限（不存在 / 越权）
-- cancel 幂等
-"""

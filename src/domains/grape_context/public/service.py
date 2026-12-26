@@ -35,7 +35,6 @@ _BRANCH_FORBIDDEN = set(" ~^:?*[\\\x7f")
 
 
 def normalize_base_branch(raw: str | None) -> str:
-    """Validate a configured base branch ref name; empty keeps the API default."""
     value = str(raw or "").strip()
     if not value:
         return ""

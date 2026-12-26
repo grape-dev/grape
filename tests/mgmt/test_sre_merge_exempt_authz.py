@@ -1,9 +1,3 @@
-# -*- coding: utf-8 -*-
-"""sre 豁免 / 自动收口两个仓库级开关端点的鉴权（A9 水平越权防护）。
-
-任意已登录用户不得读改他人托管仓的开关：非成员 JWT 必须 403，
-且 403 发生在任何读写之前。
-"""
 import os
 import sys
 
@@ -14,8 +8,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ.setdefault("DEVOPS_DB_PATH",
                       os.path.join(os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
 
-from src.api import deps  # noqa: E402
-from src.domains.mgmt.routes import repos  # noqa: E402
+from src.api import deps
+from src.domains.mgmt.routes import repos
 
 
 def _user(uid="9"):
@@ -24,7 +18,6 @@ def _user(uid="9"):
 
 @pytest.fixture()
 def writes(monkeypatch):
-    """任何写操作都不应发生：直接计数。"""
     calls = []
     from src.domains.runtime import meta_switch
 
@@ -82,7 +75,6 @@ def test_member_can_read_scene_switch(monkeypatch, writes):
 
 
 def test_sre_switch_audit_event_is_registered(monkeypatch):
-    """F1（C3）：开关 PUT 的审计事件类型必须已登记，否则审计行被静默丢弃。"""
     from src.domains.mgmt.auth import audit
 
     assert "repos_sre_merge_exempt_set" in audit.EVENT_TYPES
@@ -90,7 +82,6 @@ def test_sre_switch_audit_event_is_registered(monkeypatch):
 
 
 def test_sre_switch_put_writes_real_audit_row(monkeypatch):
-    """不 stub log_audit：走真实审计链，落库后能查到该 event_type 的行。"""
     import src.api.deps as deps
     from src.domains.mgmt.auth import audit
     from src.domains.runtime import meta_switch
@@ -115,4 +106,4 @@ def test_sre_switch_put_writes_real_audit_row(monkeypatch):
         row = c.fetchone()
     assert row is not None, "开关写入必须留审计行"
     assert str(row[1]) == "77" and str(row[2]) == "77"
-    assert audit  # 保持 import 明确用途
+    assert audit

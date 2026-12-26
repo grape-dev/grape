@@ -1,4 +1,3 @@
-"""Issue #5993 C 档：scripts/check_metric_collectable.py 正反用例。"""
 from __future__ import annotations
 
 import importlib.util

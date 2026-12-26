@@ -1,11 +1,3 @@
-"""跨平台适配：脚本资产 / prompt 变体 / host_os 落库。
-
-覆盖：
-  · _script_posix / _script_windows 三件套的文件名、扩展名、调用形式、内容要点
-  · normalize_host_os 归一（win32/darwin/未知 → windows/darwin/linux）
-  · render_takeover_prompt 两个平台给出各自的载入/上报/交材料命令
-  · start 请求带 host_os 时落库（缺省 linux，旧客户端行为不变）
-"""
 
 import json
 
@@ -86,11 +78,10 @@ def test_posix_script_assets():
     assert set(by) == {"env", "report", "request_finish"}
     assert by["env"]["filename"].endswith(".sh") and by["env"]["mode"] == "0600"
     assert "export REPO_FULL_NAME='o/r'" in by["env"]["content"]
-    assert svc.SCRIPT_CWD_MARK in by["env"]["content"]      # 插件替换为本地 cwd
+    assert svc.SCRIPT_CWD_MARK in by["env"]["content"]
     assert "GRAPE_AUTH_FILE" in by["env"]["content"]
     assert "progress %{http_code}" in by["report"]["content"]
     assert "request-finish %{http_code}" in by["request_finish"]["content"]
-    # 结构化结论字段（与 worker 的 tasks/complete 同构）
     assert "actions" in by["request_finish"]["content"]
     assert "artifacts" in by["request_finish"]["content"]
 
@@ -106,7 +97,6 @@ def test_windows_script_assets():
     assert "/progress" in by["report"]["content"]
     assert "request-finish" in by["request_finish"]["content"]
     assert "files_written" in by["request_finish"]["content"]
-    # 单引号转义（PowerShell 里 ' → ''）
     assert svc._ps_q("a'b") == "'a''b'"
 
 

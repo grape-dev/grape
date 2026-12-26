@@ -1,32 +1,18 @@
-"""Issue #5377：hermes coding 任务 edit-approval 调用日志归一 + tool_use 补齐。
-
-根因：edit-approval（写权限审批）调用只发 `tool_call_update`（带 toolCallId
-`edit-approval-*` + status），不预先发 `tool_call`，且无 name/title：
-- `tool` 恒为 unknown（缓存空、title 空）；
-- 无对应 `tool_use` 事件，无法还原审批的编辑内容。
-
-本文件验证：
-1. toolCallId 前缀归一为真实工具名 `edit-approval`；
-2. 仅 finish 的 edit-approval 调用按 tool_call_id 幂等补齐 tool_use，形成 use/finish 事件对；
-3. 已发过 tool_use 的调用不重复补发；
-4. terminal/read/patch 等其他工具行为无回归；
-5. 沙箱 acp_wrapper 同口径。
-"""
 import json
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import src.domains.runtime.engine.registry  # noqa: E402,F401 先触发（绕开 agents.__init__ 循环导入）
-from src.domains.runtime.agents.acp_tool_names import (  # noqa: E402
+import src.domains.runtime.engine.registry
+from src.domains.runtime.agents.acp_tool_names import (
     EDIT_APPROVAL_TOOL,
     resolve_tool_name,
     tool_name_from_call_id,
 )
-from src.domains.runtime.agents.hermes_acp import _HermesACPSimpleClient  # noqa: E402
-from src.domains.runtime.agents.hwcloud_acp import _HwcloudACPSimpleClient  # noqa: E402
-from src.domains.runtime.agents.aishell_acp import _AishellACPClient  # noqa: E402
+from src.domains.runtime.agents.hermes_acp import _HermesACPSimpleClient
+from src.domains.runtime.agents.hwcloud_acp import _HwcloudACPSimpleClient
+from src.domains.runtime.agents.aishell_acp import _AishellACPClient
 
 
 class _FakeStdin:
@@ -130,7 +116,6 @@ class TestHermesEditApproval:
                                              "tool_call_id": "t1"})]
 
     def test_unknown_non_edit_tool_not_synthesized(self):
-        """非 edit-approval 的未知调用不补发 tool_use（保持既有口径，无回归）。"""
         client, messages = _mk_client(_HermesACPSimpleClient)
         client.handle_line(_line({"sessionUpdate": "tool_call_update",
                                   "toolCallId": "mystery-1", "status": "completed"}))

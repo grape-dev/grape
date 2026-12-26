@@ -1,11 +1,3 @@
-"""Issue #754：merge 复测失败（unresolved-marker）硬阻断合并 + 阻断留痕.
-
-场景覆盖（验收①②）：
-- PR diff 含行首 <<<<<<< / >>>>>>> 冲突标记 → HTTP 409 阻断、不透传 merge PUT、
-  台账记 pr_merge_blocked、PR 评论留痕 best-effort 发出。
-- 无冲突标记 → merge 正常透传（回归不受影响）。
-- 预检上游失败（405 等）→ fail-open 透传合并（#549/#558 语义不变）。
-"""
 import pytest
 from fastapi.testclient import TestClient
 
@@ -33,7 +25,6 @@ def _client(monkeypatch):
 
 
 def _install(monkeypatch, files_pages):
-    """mock repo_manager._req：files 分页返回 files_pages；其余调用记录并回 echo。"""
     recorded = []
     state = {"files_page": 0}
 
@@ -66,12 +57,9 @@ def test_merge_blocked_on_conflict_markers(monkeypatch, _client):
     assert "src/a.py" in detail["message"]
     assert "conflict markers" in detail["message"]
 
-    # 未透传 merge PUT
     merge_calls = [c for c in recorded if c["method"] == "PUT" and "/pulls/5/merge" in c["url"]]
     assert merge_calls == []
-    # 阻断留痕①：台账 pr_merge_blocked
     assert any(args[2] == "pr_merge_blocked" for args, _ in ledger)
-    # 阻断留痕②：PR 评论 best-effort
     trace = [c for c in recorded if c["method"] == "POST" and "/pulls/5/comments" in c["url"]]
     assert trace and "merge blocked" in trace[0]["body"]["body"]
 
@@ -93,7 +81,6 @@ def test_merge_precheck_upstream_error_fail_open(monkeypatch, _client):
         return {"merged": True, "sha": "s1"}
 
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req", _fake_req)
-    # 预检 405 → fail-open，merge 透传成功（上游透传语义不变）
     r = _client.put(f"{base}/pulls/5/merge")
     assert r.status_code == 200
     assert r.json()["merged"] is True

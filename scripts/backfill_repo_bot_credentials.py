@@ -1,30 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #3740：bot 凭据回填 CLI（managed_repos 历史列 → grape_t_repo_credentials）。
-
-为什么需要它：rc（``cred_type='bot'``）在生产的 gitcode/github 侧从未回填——RepoBotToken
-的 rc 查询恒 miss、100% 走 legacy 列回落（实测 8,872 条 WARNING/h，占全部告警 46%）。
-本脚本把「回填 → 验证 → 盖章」做成一次可审计的操作，由 sre 在回填窗口执行；
-代码侧不再注册自动迁移（回填写生产数据属高风险动作，必须受控）。
-
-用法（顺序即推荐流程，**默认 dry-run，不写库**）::
-
-    # 1) 回填前基线（缺口有多少、覆盖多少）
-    python scripts/backfill_repo_bot_credentials.py --verify
-
-    # 2) 计划（零写入，只有 --apply 才写）
-    python scripts/backfill_repo_bot_credentials.py --dry-run
-
-    # 3) 执行（先备份数据库！）
-    python scripts/backfill_repo_bot_credentials.py --apply
-
-    # 4) 回填后验证 + 盖章（验证缺口非空则拒绝盖章）
-    python scripts/backfill_repo_bot_credentials.py --verify --stamp
-
-退出码：0=成功；1=验证发现缺口（未达下线前置）；2=环境/参数错误。
-
-数据库由 ``DEVOPS_DB_PATH``（sqlite）或 MySQL 环境变量决定，与主程序同源——
-不要在脚本里另配 DSN，避免回填打错库。
-"""
 import argparse
 import json
 import os
@@ -53,7 +27,6 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = _parser().parse_args(argv)
-    # 导入放在参数解析之后：--help/参数错误不应触发 DB 初始化
     from src.api.db_setup import (
         REPO_BOT_BACKFILL_NAME,
         REPO_BOT_BACKFILL_VERSION,
@@ -98,8 +71,6 @@ def main(argv=None) -> int:
 
     backfill = out.get("backfill") or {}
     verify = out.get("verify") or {}
-    # 探列失败 = 环境/驱动异常：回填与验证结果都不可信，必须失败退出而不是
-    # 把「零写入 + 空缺口」当成成功（Issue #3740 复审 Required）。
     for label, payload in (("backfill", backfill), ("verify", verify)):
         if payload.get("probe_ok") is False:
             print(f"[error] {label}: managed_repos 探列失败，拒绝把空结果当成功: "

@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5365：issue_comment 派发入口过滤链路（run_pipeline 级回归）。
-
-覆盖：
-- 非 bot 账号但正文以 ``[<Role> Agent]`` 开头的回执评论在 L1 被 skip，
-  并落 ``event_skipped``（reason=``agent_self_comment_prefix``）；
-- 原生 note hook 不携带 parent/loop 字段，不触发 loop 终止（来源契约）；
-- 携带线程祖先的调用方显式提供 ``loop_depth`` 达阈值时，评论链在派发前终止，
-  落 ``event_skipped``（reason=``comment_loop_exceeded``）。
-"""
 import json
 import sqlite3
 import sys
@@ -47,11 +37,10 @@ def _mock_db(monkeypatch):
     _conn.close()
 
 
-from src.domains.runtime.pipeline import event_pipeline as ep  # noqa: E402
+from src.domains.runtime.pipeline import event_pipeline as ep
 
 
 class _DbProxy:
-    """动态转发到当前 session_manager.db（被 fixture patch 后即 mock 库）。"""
 
     def __getattr__(self, attr):
         import src.kernel.session_manager as _sm
@@ -135,7 +124,6 @@ def test_agent_prefixed_comment_skipped():
     _clean()
     _seed_issue()
     _run("[Coding Agent] 已完成实现，请审查。")
-    # L1 准入过滤走既有通道留痕（event_skipped），不建派发事件。
     assert any(r.startswith("agent_self_comment_prefix") for r in _skills()), _skills()
 
 

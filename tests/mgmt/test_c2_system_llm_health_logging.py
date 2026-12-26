@@ -1,12 +1,3 @@
-"""C2：系统 LLM 凭据健康检查的外部调用结构化日志。
-
-钉死四条（架构守卫 C2：外部调用必须留可排障日志）：
-1. 成功 → ``log.info``，字段 provider/host/status_code/latency_ms/ok=true；
-2. 平台返回非 2xx → ``log.warning``，ok=false + error=http_status；
-3. 网络/超时异常 → ``log.warning``，ok=false + error=<异常类名>，status_code=0；
-4. 凭据不全 → ``log.warning``（error=incomplete_credentials）且不发起外部请求；
-   任何一条日志都不得出现 api_key（含前缀）。
-"""
 import logging
 
 import pytest
@@ -17,11 +8,6 @@ _ENGINE = "c2-health-log"
 
 @pytest.fixture(scope="module", autouse=True)
 def _system_llm_table():
-    """走生产同一条 owner 建表路径（沙箱配置面 6 表，含 system_llm_credentials）。
-
-    该表不属注册式迁移，只在 mgmt 启动时由 ``ensure_sandbox_config_tables`` 建；
-    单测直接调用它（seed=False，不写官方域名）。
-    """
     from src.domains.mgmt.sandbox_schema import ensure_sandbox_config_tables
     ensure_sandbox_config_tables(seed=False)
 
@@ -51,7 +37,6 @@ def _cleanup():
 
 def _health(monkeypatch):
     import src.domains.mgmt.admin.system_llm_routes as mod
-    # 只验证日志与返回，不做真实加解密。
     monkeypatch.setattr("src.kernel.crypto.decrypt",
                         lambda v: str(v or "").removeprefix("enc:"))
     return mod.health_check_system_llm(_CRED_ID, admin={"id": 1, "username": "tester"})
@@ -164,9 +149,35 @@ def test_incomplete_credentials_warns_without_external_call(monkeypatch, caplog)
         _cleanup()
 
 
-def test_plain_http_endpoint_rejected_before_request(monkeypatch, caplog):
-    caplog.set_level(logging.INFO)
+def test_plain_http_endpoint_accepted_and_requested(monkeypatch, caplog):
     _seed_cred(base_url="http://api.example.test/v1")
+    calls = []
+
+    class _Resp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _ok(req, timeout=None):
+        calls.append(1)
+        return _Resp()
+
+    monkeypatch.setattr("src.domains.mgmt.llm_endpoint_guard.safe_llm_request", _ok)
+    try:
+        out = _health(monkeypatch)
+        assert out["ok"] is True and out["status_code"] == 200
+        assert calls == [1]
+    finally:
+        _cleanup()
+
+
+def test_invalid_scheme_endpoint_rejected_before_request(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    _seed_cred(base_url="ftp://api.example.test/v1")
     calls = []
 
     def _no_call(*a, **k):
@@ -177,7 +188,7 @@ def test_plain_http_endpoint_rejected_before_request(monkeypatch, caplog):
         out = _health(monkeypatch)
         assert out["ok"] is False and out["status_code"] == 0
         assert out["error_code"] == "endpoint_scheme_not_allowed"
-        assert calls == [], "危险 endpoint 不得发起外部请求"
+        assert calls == [], "非法 scheme 不得发起外部请求"
         warns = [r for r in caplog.records if "health-check blocked" in r.getMessage()]
         assert len(warns) == 1
         msg = warns[0].getMessage()
@@ -188,19 +199,27 @@ def test_plain_http_endpoint_rejected_before_request(monkeypatch, caplog):
         _cleanup()
 
 
-def test_private_ip_endpoint_rejected_before_request(monkeypatch):
-    _seed_cred(base_url="https://169.254.169.254/v1")
+def test_internal_private_llm_endpoint_accepted(monkeypatch):
+    _seed_cred(base_url="http://192.168.0.17:4000/v1")
     calls = []
 
-    def _no_call(*a, **k):
-        calls.append(1)
+    class _Resp:
+        status = 200
 
-    monkeypatch.setattr("src.domains.mgmt.llm_endpoint_guard.safe_llm_request", _no_call)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _ok(req, timeout=None):
+        calls.append(1)
+        return _Resp()
+
+    monkeypatch.setattr("src.domains.mgmt.llm_endpoint_guard.safe_llm_request", _ok)
     try:
         out = _health(monkeypatch)
-        assert out["ok"] is False
-        assert out["error_code"] == "endpoint_private_network"
-        assert calls == []
+        assert out["ok"] is True and calls == [1]
     finally:
         _cleanup()
 

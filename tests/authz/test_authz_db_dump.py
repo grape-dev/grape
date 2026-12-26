@@ -1,4 +1,3 @@
-"""authz 备份脚本 · SQLite 分支冒烟（MySQL 分支在 ECS 上再验）。"""
 
 import json
 import os

@@ -1,12 +1,3 @@
-"""Issue #5432：无证据终止不再落 SandboxEvicted + 沙箱平台侧生命周期事件采集。
-
-覆盖 AC1-AC3：
-- AC1：exit<0 且无 cause 标签 → unknown_termination / UnknownTermination，
-  摘要带 signal 与 sandbox_id（无则显式 null）；显式 sandbox_evict 仍映射 SandboxEvicted。
-- AC2：provider 生命周期事件（created/evicted/oom_killed/host_shutdown）采集入库，
-  可按 sandbox_id 反查 task_id，且只有驱逐类事件构成 sandbox_evict 证据。
-- AC3：本窗口 3 例无平台事件 → 新口径下不再被判为沙箱驱逐。
-"""
 import os
 import sys
 
@@ -15,7 +6,6 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 
-# ── AC1：unknown_termination 双处登记 + 两处兜底同源 ─────────────────────
 
 class TestUnknownTerminationRegistration:
     def test_registered_in_term_causes(self):
@@ -94,7 +84,6 @@ class TestSandboxIdExplicitNull:
         assert "sandbox_id=sbx-2" in text2
 
 
-# ── AC2：平台侧生命周期事件采集/查询/证据 ──────────────────────────────
 
 class TestSandboxLifecycleEvents:
     def test_event_types_contract(self):
@@ -134,7 +123,6 @@ class TestSandboxLifecycleEvents:
         assert a["sandbox_id"] == b["sandbox_id"]
 
     def test_unique_key_backstops_cross_process_dedupe(self):
-        """库级唯一约束：进程锁失效时重复 (sandbox_id, event_type) 入不了表。"""
         import sqlite3
         from src.domains.runtime.migrations import sandbox_lifecycle_events_table as m
 
@@ -164,7 +152,6 @@ class TestSandboxLifecycleEvents:
             "SELECT COUNT(*) FROM grape_t_sandbox_lifecycle_events").fetchone()[0] == 1
 
     def test_duplicate_insert_is_reported_as_deduped_not_raised(self, monkeypatch):
-        """并发落库撞唯一约束时按已去重返回，不把异常抛给上报链路。"""
         import sqlite3
         import threading
         from src.domains.runtime.agents.sandbox import lifecycle_events as le
@@ -233,7 +220,6 @@ class TestSandboxLifecycleEvents:
             sandbox_id="", event_type="evicted") == {}
 
     def test_status_report_maps_state_to_lifecycle_event(self):
-        """sandbox-status 上报 running/evicted → created/evicted 事件，带 event_seq 对齐。"""
         from types import SimpleNamespace
         from src.domains.runtime.routes import runtime as rr
         from src.domains.runtime.agents.sandbox import lifecycle_events as le
@@ -270,12 +256,10 @@ class TestSandboxLifecycleEvents:
         assert le.sandbox_eviction_evidence(sandbox_id="sbx-5432-kill") is None
 
 
-# ── AC3：本窗口 3 例在新口径下不再被判为沙箱驱逐 ────────────────────────
 
 class TestWindowSamplesNotEvicted:
     def test_three_window_samples_unknown_termination(self):
         from src.domains.runtime.agents.failure_info import failure_info_for_exit
-        # t_274fcf7a37ec / t_648bc72cdd48 / t_3a2259670936 无平台事件 → 不得判 SandboxEvicted
         for tid in ("t_274fcf7a37ec", "t_648bc72cdd48", "t_3a2259670936"):
             fi = failure_info_for_exit(None, "", -1, cause="unknown_termination")
             assert fi["error_type"] == "UnknownTermination", tid
@@ -283,11 +267,6 @@ class TestWindowSamplesNotEvicted:
 
 
 class TestPostcheckRejectsNonUniqueIndex:
-    """迁移 post_check 必须验唯一属性，不能只看索引名在位。
-
-    唯一键是去重的库级兜底：同名非唯一索引下并发上报仍会插重复行，
-    迁移若照常盖章，后续再没人来补这个约束。
-    """
 
     def test_named_index_without_unique_attribute_fails_postcheck(self, monkeypatch):
         import sqlite3
@@ -299,7 +278,6 @@ class TestPostcheckRejectsNonUniqueIndex:
             "sandbox_id VARCHAR(255), provider_uid VARCHAR(36), event_type VARCHAR(32), "
             "task_id VARCHAR(255), event_seq VARCHAR(64), detail TEXT, created_at TEXT)")
         for name in m.INDEX_NAMES:
-            # 同名但非唯一：post_check 必须判未收敛
             conn.execute(f"CREATE INDEX {name} ON "
                          "grape_t_sandbox_lifecycle_events(sandbox_id)")
         conn.commit()
@@ -312,11 +290,6 @@ class TestPostcheckRejectsNonUniqueIndex:
 
 
 class TestLifecycleEventsEndpoint:
-    """查询端点：鉴权键收敛（M1）与默认条数走 env 旋钮（M2）。
-
-    两者都是行为面：越权读的边界是「返回了谁的事件」，默认条数的边界是
-    「省略 limit 时返回几条」——不看端点签名写了什么。
-    """
 
     @staticmethod
     def _stub_lookups(monkeypatch, ledger, tasks):
@@ -408,7 +381,6 @@ class TestLifecycleEventsEndpoint:
     def test_evidence_is_scoped_to_the_current_attempt_sandbox(self):
         from src.domains.runtime.agents.sandbox import lifecycle_events as le
 
-        # 同一 task 复用沙箱：上一轮的 evicted 事件不得冒充本轮驱逐证据。
         le.record_sandbox_lifecycle_event(
             sandbox_id="sbx-5432-old", event_type="evicted", task_id="t_5432_reuse")
         assert le.sandbox_eviction_evidence(
@@ -418,7 +390,6 @@ class TestLifecycleEventsEndpoint:
 
 
 class TestMigrationSelfHealsNonUniqueIndex:
-    """同名非唯一索引在位时，迁移必须 DROP 后重建唯一索引，而不是永远卡在 post_check。"""
 
     def test_named_non_unique_index_is_dropped_and_recreated_unique(self, monkeypatch):
         import sqlite3, threading

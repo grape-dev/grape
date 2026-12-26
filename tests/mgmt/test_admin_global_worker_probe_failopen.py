@@ -1,11 +1,3 @@
-"""probe cleanup 的 Worker 绑定读失败：保持 fail-open，但必须可观测（CS3-02 复核）。
-
-回归口径：
-- ``_provider_has_bound_worker`` 读失败仍返回 True（清理不误删/不漏投递）；
-- 读失败从静默降级为 warning（provider_id + 异常类型）；
-- 读失败写 ``admin_provider_bound_worker_read_failed`` 审计，事后可回答「哪些
-  Provider 是因为读失败才被放行清理的」。
-"""
 from __future__ import annotations
 
 import logging
@@ -17,7 +9,6 @@ from src.kernel.session_manager import db, db_lock
 
 
 class _FailingCursor:
-    """只让「provider_workers 计数」这条读失败：审计/其它读写仍走真实库。"""
 
     def __init__(self, real):
         self._real = real
@@ -32,7 +23,6 @@ class _FailingCursor:
 
 
 class _FailingDb:
-    """包装真实库游标，命中目标 SQL 才抛错（fail-open 回归专用）。"""
 
     def __init__(self, real_db):
         self._real_db = real_db
@@ -79,7 +69,6 @@ def test_bound_worker_read_failure_fails_open_with_warning_and_audit(monkeypatch
 
 
 def test_cleanup_still_enqueues_when_binding_read_fails(monkeypatch, caplog):
-    """fail-open 的业务含义：绑定读抖动不得让本应执行的 cleanup 被静默跳过。"""
     pid = f"probe-bind-{uuid.uuid4().hex[:12]}"
     import src.domains.mgmt.public as mgmt_public
     enqueued: list = []

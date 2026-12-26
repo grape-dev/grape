@@ -1,12 +1,3 @@
-"""Issue #4363：派发路径仓库三变量（REPO_FULL_NAME/REPO_OWNER/REPO_NAME）必须齐备。
-
-覆盖：
-1. 任务级契约清单纳入仓库三变量（缺失可感知、可补齐）；
-2. 「REPO_OWNER 已存在、REPO_NAME 缺失」场景逐变量补齐（旧闸门整块跳过）；
-3. chat 兜底块同源 derive_repo_identity、仅补缺失键不覆盖显式值；
-4. direct 执行分支不得再用 exec_account 二次 split 覆盖派生结果；
-5. 无仓库上下文的通用 chat 任务不刷 contract missing 噪声。
-"""
 import os
 import sys
 from unittest import mock
@@ -15,7 +6,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.agents import executor as ex  # noqa: E402
+from src.domains.runtime.agents import executor as ex
 
 REPO_KEYS = ("REPO_FULL_NAME", "REPO_OWNER", "REPO_NAME")
 

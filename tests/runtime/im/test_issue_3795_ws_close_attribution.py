@@ -1,19 +1,3 @@
-"""Issue #3795：飞书 WS 关闭码（3003 ping timeout 等）不得记为 unexpected crash。
-
-现场（生产 2026-11-23 00:19–00:50 CST，grape-mgmt，33 条/小时、25 个实例）：
-
-    [im-engine] channel crashed (unexpected): inst=<uuid> type=feishu
-    websockets.exceptions.ConnectionClosedError: received 3003 (registered) ping timeout
-
-契约：
-  1. 适配器层把带关闭码的 WS 关闭归一为 ``ChannelWsClosed``（ChannelError 子类），
-     携带 ``close_code``，``str()`` 含 ``ws closed code=<code>``；
-  2. Supervisor 对 ``ChannelWsClosed`` / 泄漏的 duck-typed ``ConnectionClosed``
-     记 WARNING 单行 + ``ws_transport`` + ``ws_close_<code>`` 归因，绝不写
-     ``channel crashed (unexpected)`` 全栈 ERROR；
-  3. 归因键有界（4000+ 应用自定义码 → ``ws_close_4xxx``，无码 → ``ws_close_unknown``）；
-  4. 真 bug（AttributeError 等）仍按 unexpected ERROR 暴露（不得被降级吞掉）。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -40,10 +24,8 @@ def _closed_error(code: int, reason: str = "registered ping timeout") -> Connect
     return ConnectionClosedError(frame, frame, rcvd_then_sent=True)
 
 
-# ── 适配器层：关闭码归一 ─────────────────────────────────
 
 class FailingWS:
-    """接收循环抛指定异常的 ws 替身（ticket 现场 3003 由服务端主动关闭）。"""
 
     def __init__(self, exc: BaseException):
         self._exc = exc
@@ -96,19 +78,17 @@ async def test_feishu_3003_normalized_to_channel_ws_closed():
     err = ei.value
     assert err.close_code == 3003
     assert isinstance(err, ChannelError)
-    assert isinstance(err.__cause__, ConnectionClosedError)   # 原始原因保留
+    assert isinstance(err.__cause__, ConnectionClosedError)
     assert "ws closed code=3003" in str(err)
 
 
 async def test_feishu_close_without_code_stays_plain_channel_error():
-    """无关闭码的传输异常（BrokenPipe）不虚构关闭码，仍是普通 ChannelError。"""
     ch = _feishu(FailingWS(BrokenPipeError(32, "Broken pipe")))
     with pytest.raises(ChannelError) as ei:
         await ch.connect(CancelContext())
     assert not isinstance(ei.value, ChannelWsClosed)
 
 
-# ── Supervisor 层：WARNING 归因 ──────────────────────────
 
 class WsClosedChannel(Channel):
     attempts = 0
@@ -131,7 +111,6 @@ class WsClosedChannel(Channel):
 
 
 class RawCloseChannel(Channel):
-    """适配器没归一 → 裸 websockets ConnectionClosedError 泄漏到 Supervisor。"""
 
     attempts = 0
 
@@ -272,16 +251,15 @@ async def test_supervisor_ws_closed_is_warning_with_close_attribution(captured, 
     assert warnings, "WS 关闭必须记 WARNING 单行"
     assert "ws closed code=3003" in warnings[0].getMessage()
     assert "inst=app-1" in warnings[0].getMessage()
-    assert warnings[0].exc_info is None   # 不带全栈（非 log.exception）
+    assert warnings[0].exc_info is None
 
     assert metrics.reconnects == 3
-    assert metrics.flap_by_cause["ws_transport"] == 3    # 看板既有口径不断档
-    assert metrics.flap_by_cause["ws_close_3003"] == 3   # 关闭码维度归因
+    assert metrics.flap_by_cause["ws_transport"] == 3
+    assert metrics.flap_by_cause["ws_close_3003"] == 3
     assert max(delays) <= supervisor_mod.BACKOFF_MAX
 
 
 async def test_supervisor_leaked_connection_closed_is_not_unexpected_crash(captured, delays):
-    """适配器未归一的裸 ConnectionClosedError（非 OSError 族）→ 同样 WARNING + 关闭码。"""
     RawCloseChannel.attempts = 0
     metrics = EngineMetrics()
 
@@ -294,7 +272,6 @@ async def test_supervisor_leaked_connection_closed_is_not_unexpected_crash(captu
 
 
 async def test_true_bug_still_reported_as_unexpected_crash(captured, delays):
-    """真 bug（AttributeError）不得被关闭码归因吞成 WARNING。"""
     BugChannel.attempts = 0
 
     await _run(BugChannel, attempts=1, metrics=EngineMetrics())
@@ -304,12 +281,11 @@ async def test_true_bug_still_reported_as_unexpected_crash(captured, delays):
     assert errs
 
 
-# ── 归因键有界 + duck-typing 取码 ────────────────────────
 
 def test_ws_close_cause_is_bounded():
     assert ws_close_cause(3003) == "ws_close_3003"
     assert ws_close_cause(1006) == "ws_close_1006"
-    assert ws_close_cause(4001) == "ws_close_4xxx"   # 应用自定义码分桶（键有界）
+    assert ws_close_cause(4001) == "ws_close_4xxx"
     assert ws_close_cause(None) == "ws_close_unknown"
     assert ws_close_cause("3003") == "ws_close_unknown"
     assert ws_close_cause(True) == "ws_close_unknown"
@@ -325,7 +301,6 @@ def test_ws_close_code_of_ducktyped_close_frame():
         sent = None
 
     assert ws_close_code_of(_Closed()) == 3003
-    # 普通业务异常的 code 属性（HTTP/业务码）不得被误认为 WS 关闭码
     err = RuntimeError("boom")
     err.code = 500
     assert ws_close_code_of(err) is None

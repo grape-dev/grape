@@ -1,15 +1,3 @@
-"""MySQLCompatDB 池化连接健活校验回归用例（2026-11 全站卡顿）。
-
-现象：跨网段链路上的池化长连接被中间设备静默丢流（对端 ACK、包没到 DB），
-MySQL 侧 processlist 只有 Sleep，客户端线程却挂在 pymysql `_read_bytes` 上几十秒
-到几分钟；因为所有请求共用全局 `db`/`db_lock`，整站一起冻住，前端表现为
-「点编辑要等很久」「请求 30s 后 499」。
-
-不变量：
-1. 池化连接借出前，空闲超过阈值必须做一次**带 socket 超时**的 ping；
-2. ping 判死时丢弃并重取，不能把死连接交给业务查询；
-3. keepalive / 读写超时参数确实下发给 pymysql（池与裸连接两条路径）。
-"""
 import pytest
 
 from src.kernel import mysql_compat
@@ -27,7 +15,6 @@ class _FakeSock:
 
 
 class _FakeConn:
-    """最小 pymysql 连接桩：ping 行为可控。"""
 
     def __init__(self, alive=True):
         self.alive = alive
@@ -62,7 +49,7 @@ class _FakePool:
 def compat_db():
     db = mysql_compat.MySQLCompatDB(host="127.0.0.1", port=3306, user="u",
                                     password="p", database="d")
-    db._pool_disabled = True  # 防止测试真去建池
+    db._pool_disabled = True
     return db
 
 
@@ -71,7 +58,7 @@ def test_stale_pooled_conn_is_dropped_and_replaced(compat_db):
     fresh = _FakeConn(alive=True)
     compat_db._pool = _FakePool([fresh])
     compat_db._local.conn = dead
-    compat_db._local.conn_alive_at = 0.0  # 空闲足够久 → 必须 ping
+    compat_db._local.conn_alive_at = 0.0
 
     compat_db._raw_cursor()
 
@@ -82,7 +69,6 @@ def test_stale_pooled_conn_is_dropped_and_replaced(compat_db):
 
 
 def test_recently_used_conn_skips_ping(compat_db):
-    """空闲未超阈值时不做 ping，避免每个查询多一次往返。"""
     import time as _t
 
     conn = _FakeConn(alive=True)
@@ -97,7 +83,6 @@ def test_recently_used_conn_skips_ping(compat_db):
 
 
 def test_ping_sets_socket_timeout_and_restores(compat_db):
-    """ping 期间必须用短超时（否则死连接上 ping 自己也挂死）。"""
     conn = _FakeConn(alive=True)
     seen = {}
 
@@ -122,7 +107,6 @@ def test_dedicated_connect_params_carry_timeouts():
 
 
 def test_keepalive_enabled_on_connect(monkeypatch):
-    """建连工厂必须打开 TCP keepalive（静默丢流靠它兜底判死）。"""
     applied = []
     fake_conn = type("C", (), {"_sock": type("S", (), {
         "setsockopt": staticmethod(lambda *a: applied.append(a))})()})
@@ -133,9 +117,7 @@ def test_keepalive_enabled_on_connect(monkeypatch):
     assert mysql_compat._pymysql_connect(host="h") is fake_conn
     assert applied, "必须设置 SO_KEEPALIVE"
 
-# ── db_registry 域连接（跨域读）同类保护 ─────────────────────────────────────
 def test_domain_conn_new_conn_sets_timeouts_and_keepalive(monkeypatch):
-    """域连接建连必须带读写超时 + keepalive（同 MySQLCompatDB 口径）。"""
     from src.kernel import db_registry
 
     captured = {}
@@ -156,7 +138,6 @@ def test_domain_conn_new_conn_sets_timeouts_and_keepalive(monkeypatch):
 
 
 def test_bounded_ping_uses_timeout_and_restores(monkeypatch):
-    """域连接探活必须限时（死连接上的裸 ping 会挂死）。"""
     from src.kernel import db_registry
 
     conn = _FakeConn(alive=True)

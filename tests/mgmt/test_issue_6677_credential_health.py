@@ -1,12 +1,3 @@
-"""Issue #6677：托管人 PAT 失效感知（401/403 回流、两态呈现、成功自愈、绑定拒绝）。
-
-覆盖验收里可确定性验证的部分：
-- 401→expired / 403→denied；429/5xx 不改状态；
-- 凭据级状态投影到仓库 host_status 与 push_credential_health；
-- 任意一次成功使用清除失效状态（同凭据/同仓）；
-- 过期/被撤销 PAT 在补绑入口被上游校验拒绝，不写 host_user_id；
-- 到期登记字段为可选（不传仍保存），只作提示。
-"""
 import os
 import sys
 
@@ -16,7 +7,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 RK_HOST = "gitcode:c6677/hostpat"
 RK_BOT = "gitcode:c6677/repobot"
@@ -102,7 +93,7 @@ class TestHostPatReflow:
         assert out and out["push_credential_health"] == "expired"
         assert get_host_status(RK_HOST) == "credential_expired"
         cfg = get_credential(_UID, "gitcode", "pat") or {}
-        assert cfg["token"] == "pat-6677"  # 状态不碰令牌本体
+        assert cfg["token"] == "pat-6677"
 
     def test_403_marks_denied(self):
         from src.domains.mgmt.user.credential_health import record_repo_use_failure
@@ -139,7 +130,6 @@ class TestHostPatReflow:
         assert get_host_status(RK_HOST) == ""
 
     def test_same_credential_other_repo_recovers(self):
-        """同凭据名下其它仓同步恢复（凭据单一状态源 + 仓投影）。"""
         from src.domains.mgmt.user.credential_health import (
             record_repo_use_failure, record_repo_use_success,
         )
@@ -153,7 +143,6 @@ class TestHostPatReflow:
             record_repo_use_failure(rk2, 401)
             assert get_host_status(RK_HOST) == "credential_expired"
             assert get_host_status(rk2) == "credential_expired"
-            # 任一仓使用成功 → 凭据恢复；另一仓的失效投影同步清除
             record_repo_use_success(RK_HOST)
             assert get_host_status(RK_HOST) == ""
             assert get_host_status(rk2) == ""
@@ -180,12 +169,6 @@ class TestRepoBotReflow:
         ("denied", "denied"), ("valid", "valid"),
     ])
     def test_legacy_and_new_vocab_agree(self, stored, expected):
-        """既有 invalid 与新写 expired/denied 在两条读路径上结论一致。
-
-        同一次失败落在 ``managed_repos.bot_token_status``：凭据健康投影与
-        repo_bot_status 对外三态必须读出同一份答案（历史 invalid 不得读成 unknown，
-        denied 不得被报成 ok）。
-        """
         from src.domains.mgmt.public import set_repo_bot_token_status_any
         from src.domains.mgmt.repo_bot_status import public_status
         _insert(RK_BOT, webhook_id=1)
@@ -205,7 +188,6 @@ class TestRepoBotReflow:
         _seed_rc_bot(RK_BOT)
         set_repo_bot_token_status_any(RK_BOT, "invalid")
         record_repo_use_success(RK_BOT)
-        # 路径 A 成功后只清失效记忆（无正向探测就不宣称 valid）：两条读路径都回到「无失效」。
         assert repo_bot_token_status_any(RK_BOT) == ""
         assert public_status(RK_BOT, True) == "ok"
         assert _health(RK_BOT)["push_credential_health"] == "unknown"
@@ -292,7 +274,6 @@ class TestBindRejectsInvalidPat:
 
 class TestBindRestoresSibling:
     def test_bind_success_clears_sibling_credential_projection(self, monkeypatch):
-        """补绑成功：同凭据名下兄弟仓的失效投影同步清除（Issue #6677 验收 #4）。"""
         from src.domains.mgmt.user.db import get_host_status, set_host_status
         import src.domains.mgmt.vcs as vcs_mod
         _client = TestBindRejectsInvalidPat()
@@ -326,7 +307,6 @@ class TestBindRestoresSibling:
 
 
 def test_host_user_repo_hides_repo_level_bot_credential():
-    """路径 B 守卫：host_user_id 非空的仓库即使有仓库级 bot 行也不被当作 bot 凭据。"""
     from src.domains.mgmt.user.db import add_managed_repo, repo_has_bot_credential
     rk = "gitcode:c6677/hostguard"
     try:

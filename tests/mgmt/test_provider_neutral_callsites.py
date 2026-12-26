@@ -1,12 +1,3 @@
-"""多平台通用写法门禁（Issue #5993 B 档）。
-
-调用方（``src/`` 下除 VCS 适配层外的所有 Python）不得再写 provider / dialect
-二元分支。存量收敛采用**单调递减基线**：命中必须与 ``provider_neutral_baseline.json``
-精确对应；新增命中 = 失败并报 ``file:line``；已修掉但未删基线条目 = 失败（防止
-基线只增不减）。基线维护：修一处 → 删一条，禁止为了绿灯补基线。
-
-VCS 适配层（``*/vcs/``）是平台差异唯一允许存在的地方，不参与扫描。
-"""
 from __future__ import annotations
 
 import json
@@ -19,14 +10,11 @@ SRC = ROOT / "src"
 BASELINE = Path(__file__).resolve().parent / "provider_neutral_baseline.json"
 
 RULES = {
-    # 能力/成员白名单：provider in ("gitcode", "github") / not in (...)
     "membership": re.compile(
         r"(?:not\s+in|\bin)\s*\(\s*[\"'](?:github|gitcode|gitee|gitlab)[\"']"),
-    # provider 字面量二元分派：== / !=
     "equality": re.compile(
         r"(?:==|!=)\s*[\"'](?:github|gitcode|gitee|gitlab)[\"']"
         r"|[\"'](?:github|gitcode|gitee|gitlab)[\"']\s*(?:==|!=)"),
-    # dialect 字面量二元分派：== / !=（webhook/API 形态应由平台卡数据驱动）
     "dialect": re.compile(
         r"(?:==|!=)\s*[\"'](?:github_web|gitee_v5|gitlab_v4)[\"']"
         r"|[\"'](?:github_web|gitee_v5|gitlab_v4)[\"']\s*(?:==|!=)"),
@@ -106,7 +94,6 @@ def test_provider_neutral_callsites_match_baseline():
 
 
 def test_new_dialect_branch_is_rejected(tmp_path: Path):
-    """AC3：调用方新写 `dialect == "github_web"` 必须红并报 file:line。"""
     source = 'def route(dialect):\n    if dialect == "github_web":\n        return 1\n'
     hits = scan_text("src/domains/mgmt/example.py", source)
     assert hits and hits[0]["line"] == 2 and hits[0]["rule"] == "dialect"

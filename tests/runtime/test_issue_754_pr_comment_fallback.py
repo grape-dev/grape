@@ -1,10 +1,3 @@
-"""Issue #754：已 merged PR 评论 405 → 等价留痕通道（/issues/{n}/comments）兜底.
-
-场景覆盖（验收③④）：
-- GitCode 网关端点：POST /pulls/{n}/comments 405（merged PR 不可 review）→ 自动降级
-  POST /issues/{n}/comments，响应回传评论对象，台账照记（双向可追溯）。
-- 内部 QA 回帖路径 `_post_result_to_pr`：urllib 405 → 同源降级。
-"""
 import io
 import json as _json
 import urllib.error
@@ -48,7 +41,6 @@ def _fake_405_req(recorded, detail):
                                    '{"message":"not allowed to be reviewed after being merged"}')
         if method == "POST" and "/issues/" in url and url.endswith("/comments"):
             return {"id": 424242, "body": body["body"]}
-        # Issue #6584：回退通道同样要按 id 单条回读
         if method == "GET" and "/comments/424242" in url:
             return {"id": 424242, "body": "post-merge trace"}
         return {"ok": True}
@@ -56,7 +48,6 @@ def _fake_405_req(recorded, detail):
 
 
 def test_pull_comment_405_falls_back_to_linked_issue(monkeypatch, _client):
-    """405 回退只按结构化关联 Issue 编号落评论（#6615：PR 与 Issue 号段独立）。"""
     recorded = []
     detail = {"number": 9, "issues": [{"number": 88}],
               "head": {"ref": "feat/x"}, "body": "trace"}
@@ -78,14 +69,11 @@ def test_pull_comment_405_falls_back_to_linked_issue(monkeypatch, _client):
     assert not any(c["url"].endswith("/issues/9/comments") for c in posts)
     fallback = [c for c in posts if c["url"].endswith("/issues/88/comments")]
     assert fallback and fallback[0]["body"]["body"].endswith("\n<!-- grape-auto-comment -->")
-    # 留痕台账（issue_comment + content_hash，双向可追溯）；落点是关联 Issue 88，
-    # 不是被回退的 PR 号 9（Issue #6615：与 event_pipeline 405 回退同口径）。
     assert ledger and ledger[0][1].get("content_hash")
     assert ledger[0][1].get("issue_number") == "88"
 
 
 def test_pull_comment_405_body_refs_never_fallback(monkeypatch, _client):
-    """正文 #N（含同号 PR/Issue）不参与关联解析 → 422 且零写入。"""
     recorded = []
     detail = {"number": 9, "issues": None, "head": {"ref": "feat/x"},
               "body": "原 PR #91 被巡检关闭，参考 #175/#143"}
@@ -96,7 +84,6 @@ def test_pull_comment_405_body_refs_never_fallback(monkeypatch, _client):
     assert r.status_code == 422
     detail = r.json()["detail"]
     assert detail["error_code"] == "pr_comment_no_linked_issue"
-    # Issue #7007：不可评论是判定明确的终态，对账侧应降级而不是重试 PR 评论。
     assert detail["error_class"] == "not_commentable"
     assert detail["not_commentable"] is True
     assert detail["retryable"] is False
@@ -105,7 +92,6 @@ def test_pull_comment_405_body_refs_never_fallback(monkeypatch, _client):
 
 
 def test_pull_comment_405_branch_resolves_unique_issue(monkeypatch, _client):
-    """无显式关联时，源分支 feat/issue-N 是结构化关联，回退到该 Issue。"""
     recorded = []
     detail = {"number": 292, "issues": None, "head": {"ref": "feat/issue-175-r2"},
               "body": "原 PR #91 被关闭；参考 #143/#237"}
@@ -120,7 +106,6 @@ def test_pull_comment_405_branch_resolves_unique_issue(monkeypatch, _client):
 
 
 def test_pull_comment_405_title_resolves_unique_issue(monkeypatch, _client):
-    """仅标题 #N 关联的 PR 也回退到该 Issue（与待合入扫描同口径）。"""
     recorded = []
     detail = {"number": 9, "issues": None, "title": "fix: #88 需求", "body": "trace"}
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
@@ -134,7 +119,6 @@ def test_pull_comment_405_title_resolves_unique_issue(monkeypatch, _client):
 
 
 def test_pull_comment_405_title_self_number_not_linked(monkeypatch, _client):
-    """标题写本 PR 号 #9 不是关联信号 → fail-closed，不写同号 Issue。"""
     recorded = []
     detail = {"number": 9, "issues": None, "title": "fix: #9 自引用", "body": "trace"}
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
@@ -147,7 +131,6 @@ def test_pull_comment_405_title_self_number_not_linked(monkeypatch, _client):
 
 
 def test_pull_comment_405_conflicting_signals_fail_closed(monkeypatch, _client):
-    """issues 与源分支指向不同 Issue → 并集歧义，fail-closed 不猜目标。"""
     recorded = []
     detail = {"number": 9, "issues": [{"number": 88}],
               "head": {"ref": "feat/issue-175"}, "body": "trace"}
@@ -161,7 +144,6 @@ def test_pull_comment_405_conflicting_signals_fail_closed(monkeypatch, _client):
 
 
 def test_pull_comment_405_multiple_links_fail_closed(monkeypatch, _client):
-    """多个结构化关联单 → 歧义，fail-closed 422，不猜目标。"""
     recorded = []
     detail = {"number": 9, "issues": [{"number": 88}, {"number": 175}], "body": "x"}
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager._req",
@@ -174,7 +156,6 @@ def test_pull_comment_405_multiple_links_fail_closed(monkeypatch, _client):
 
 
 def test_pull_comment_405_default_falls_back(monkeypatch, _client):
-    """Issue #7056 A14：默认（不传 allow_merged_fallback）时 405 自动回退到关联 Issue，保持兼容。"""
     recorded = []
     detail = {"number": 9, "issues": [{"number": 88}],
               "head": {"ref": "feat/x"}, "body": "trace"}
@@ -193,7 +174,6 @@ def test_pull_comment_405_default_falls_back(monkeypatch, _client):
 
 
 def test_pull_comment_405_explicit_false_fails_closed(monkeypatch, _client):
-    """Issue #7056 A14：显式 allow_merged_fallback=false 时 405 fail-closed，不写任何对象。"""
     recorded = []
     detail = {"number": 9, "issues": [{"number": 88}],
               "head": {"ref": "feat/x"}, "body": "trace"}
@@ -212,7 +192,6 @@ def test_pull_comment_405_explicit_false_fails_closed(monkeypatch, _client):
 
 
 def test_pull_comment_other_errors_not_fallback(monkeypatch, _client):
-    """非 405（如 403）不触发降级，保持上游透传语义。"""
     def _fake_req(method, url, token="", body=None):
         if method == "POST":
             raise UpstreamAPIError(method, url, 403, '{"message":"Forbidden"}')
@@ -252,7 +231,6 @@ def _fake_pr_client(monkeypatch, detail, calls):
 
 
 def test_post_result_to_pr_405_fallback(monkeypatch):
-    """内部 QA 回帖路径：405 → 只回写结构化关联 Issue，不按 PR 号误写同号 Issue。"""
     from src.domains.runtime.pipeline.event_pipeline import _post_result_to_pr
 
     calls = []
@@ -269,7 +247,6 @@ def test_post_result_to_pr_405_fallback(monkeypatch):
 
 
 def test_post_result_to_pr_405_body_refs_fail_closed(monkeypatch):
-    """内部回帖 405 且无结构化关联 → 不再按 PR 号回退写入同号 Issue。"""
     from src.domains.runtime.pipeline.event_pipeline import _post_result_to_pr
 
     calls = []

@@ -1,8 +1,4 @@
 #!/usr/bin/env python
-"""Rebind chat config rows stuck on local-direct runtime (credential_id=0 / dead rows)
-to a healthy remote engine, using the code's own resolver so it matches what
-set_chat_config would write now. Also cleans queued blackhole tasks on runtime 1.
-"""
 import sys, json
 sys.path.insert(0, '/opt/grape')
 import pymysql
@@ -14,7 +10,6 @@ conn = pymysql.connect(host=cfg['host'], port=cfg['port'], user=cfg['user'],
                        charset='utf8mb4', autocommit=True, cursorclass=pymysql.cursors.DictCursor)
 cur = conn.cursor()
 
-# 1. 目标引擎 = 当前代码对裸引擎名 'opencode' 的解析结果（queue_remote → 远端 worker）
 target = _resolve_chat_runtime_id('opencode')
 print(f"resolver target for 'opencode': runtime_id={target}")
 
@@ -31,7 +26,6 @@ if not rc or rc['status'] != 'active':
     print("!! target credential not active, abort")
     sys.exit(1)
 
-# 2. 找出所有坏配置行：runtime_id 指向 credential_id=0 / 不存在的 runtime
 cur.execute("""SELECT c.id, c.user_id, c.runtime, c.runtime_id,
                r.credential_id, r.status AS r_status
                FROM chat_agent_session c
@@ -56,7 +50,6 @@ for r in bad:
     n += cur.rowcount
 print(f"\nrebound {n} rows to runtime {target}")
 
-# 3. 清 runtime=1 的死队列任务
 cur.execute("SELECT COUNT(*) c FROM agent_tasks WHERE runtime_id=1 AND status='queued'")
 qrow = cur.fetchone()
 q = qrow['c'] if qrow else 0

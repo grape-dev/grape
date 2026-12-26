@@ -1,24 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #1070：skill 表 content_hash_package 污染数据一次性修复 + OBS zip 缓存索引重建。
-
-背景：skill 表 582 行 content_hash_package 被 DDL 文本（ALTER TABLE ... 片段）
-污染、content_hash 为空，导致 grape skills detail / skills API 兜底取回 404。
-本脚本幂等：仅处理「content_hash_package 匹配 DDL 文本特征（且 content_hash
-为空）」的行，不触碰正常数据。
-
-用法：
-  python scripts/fix_skill_content_hash_package.py [--dry-run] [--db-backend /path/db-backend.json]
-
-步骤：
-  1. 扫描 skill 表污染行（content_hash_package 含 ALTER TABLE/DDL 特征，
-     或 content_hash_package 非哈希格式且 content_hash 为空）；
-  2. 清洗 content_hash_package：能经 OBS 对象键取回 zip 则重算 sha256 回写，
-     否则置空串（修复 404 的关键是去掉污染文本，索引重建后哈希自然补齐）；
-  3. 重建 OBS 磁盘 zip 缓存 index.json：hash 为空的条目按本地缓存 zip 字节
-     重算补齐（保留旧 index 备份 index.json.bak-1070）。
-
-校验口径与 src/domains/runtime/storage/index.json 条目一致：{"hash": <sha256hex>, "sid": ...}。
-"""
 import argparse
 import hashlib
 import json
@@ -41,7 +21,6 @@ def _is_polluted(value: str, content_hash: str) -> bool:
         return False
     if DDL_MARKERS.search(v):
         return True
-    # 哈希位被污染成任意非哈希文本（content_hash 同时空，构成 #1070 现场）
     if not HEX64.match(v) and not (content_hash or "").strip():
         return True
     return False
@@ -58,7 +37,6 @@ def main():
 
     from src.kernel.session_manager import db, db_lock
 
-    # ── 1. 扫描污染行 ──────────────────────────────────────
     with db_lock:
         c = db.cursor()
         c.execute("SELECT id, skill_name, content_hash_package, content_hash FROM skill")
@@ -71,7 +49,6 @@ def main():
     if len(polluted) > 20:
         print(f"  ... 共 {len(polluted)} 行")
 
-    # ── 2. 清洗 + 重算哈希（能取到 OBS zip 则回写正确 sha256）──
     storage = None
     try:
         from src.domains.runtime.storage import get_storage
@@ -102,7 +79,6 @@ def main():
             db.commit()
         print(f"已清洗 {len(polluted)} 行（含哈希重算回写）")
 
-    # ── 3. 重建 OBS zip 缓存 index.json ───────────────────
     from src.domains.runtime.storage import ZIP_CACHE_DIR, ZIP_CACHE_INDEX
     if not os.path.isfile(ZIP_CACHE_INDEX):
         print("zip 缓存 index.json 不存在，跳过索引重建")
@@ -134,7 +110,6 @@ def main():
         json.dump(index, f, ensure_ascii=False)
     print(f"index.json 已重建：补齐 {fixed}/{len(empty)} 条 hash")
 
-    # ── 4. 终检：污染行应为 0 ─────────────────────────────
     with db_lock:
         c = db.cursor()
         c.execute("SELECT id, content_hash_package, content_hash FROM skill")

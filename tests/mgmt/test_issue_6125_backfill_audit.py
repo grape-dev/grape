@@ -1,10 +1,3 @@
-"""Issue #6125 / C3：归属回填批量改写 issue.user_id 必须留审计（架构 C3）。
-
-回归背景：回填原语按登录名批量 `UPDATE issue SET user_id=…`，此前只有失败时的
-`log.warning`，归属被改写后无法回溯「何时、依据哪次解析、判给谁」。本用例钉住：
-① 审计事件类型已登记（否则 log_audit 直接丢弃）；② 回填成功会写批次审计
-（provider/login/user_id/repos/updated）；③ 审计写失败是 ERROR 而非静默 warning。
-"""
 import logging
 
 

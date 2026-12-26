@@ -1,12 +1,3 @@
-"""Provider endpoint guard: explicit opt-in for cluster-internal providers.
-
-Head 5e0df0de25 hardened provider endpoints to public-HTTPS only. The documented
-deployment model still allows ``Worker -> Cube: internal ELB/NodePort`` (see
-docs/design/global-workers.md §10.22.3), so cluster-internal
-providers must be usable under an explicit operator opt-in while the default
-stays strict.
-"""
-# 夹具使用 RFC1918/回环地址仅用于验证私网拒绝，不对应任何真实资产
 import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock
@@ -29,18 +20,21 @@ INTERNAL = "http://10.0.0.10:31030"
 
 def _opt_in(monkeypatch):
     monkeypatch.setenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, "1")
-    monkeypatch.setenv("GRAPE_ALLOW_INSECURE_HTTP", "1")
+    monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
 
 
-def test_default_gate_still_rejects_internal_http(monkeypatch):
+def test_default_gate_accepts_internal_http(monkeypatch):
     monkeypatch.delenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, raising=False)
     monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
+    assert validate_provider_endpoint_url(INTERNAL) == INTERNAL
+    assert validate_provider_endpoint_url("https://10.0.0.10:31030") == \
+        "https://10.0.0.10:31030"
+    assert validate_endpoint_url(INTERNAL) == INTERNAL
+    assert validate_endpoint_url("http://192.168.0.17:3000/v1") == \
+        "http://192.168.0.17:3000/v1"
     with pytest.raises(EndpointGuardError) as exc:
-        validate_provider_endpoint_url(INTERNAL)
+        validate_endpoint_url("ftp://192.168.0.17:3000/v1")
     assert exc.value.code == eg.CODE_SCHEME
-    with pytest.raises(EndpointGuardError) as exc:
-        validate_provider_endpoint_url("https://10.0.0.10:31030")
-    assert exc.value.code == eg.CODE_PRIVATE
 
 
 def test_cluster_internal_opt_in_accepts_http_private(monkeypatch):
@@ -50,11 +44,20 @@ def test_cluster_internal_opt_in_accepts_http_private(monkeypatch):
         "https://10.0.0.10:31030"
 
 
-def test_opt_in_does_not_relax_generic_endpoint_guard(monkeypatch):
-    """Opt-in is scoped to provider configs; LLM/public endpoints stay strict."""
+def test_generic_endpoint_same_default_policy(monkeypatch):
     _opt_in(monkeypatch)
-    with pytest.raises(EndpointGuardError):
-        validate_endpoint_url(INTERNAL)
+    assert validate_endpoint_url(INTERNAL) == INTERNAL
+
+
+def test_public_http_accepted_by_default(monkeypatch):
+    monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
+    for _set in (False, True):
+        if _set:
+            monkeypatch.setenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, "1")
+        else:
+            monkeypatch.delenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, raising=False)
+        assert validate_provider_endpoint_url("http://example.com:3000") == \
+            "http://example.com:3000"
 
 
 def test_admin_write_boundary_allows_internal_under_opt_in(monkeypatch):
@@ -75,7 +78,7 @@ def test_worker_config_fetch_keeps_internal_provider_under_opt_in(monkeypatch):
     assert configs["11111111-1111-4111-8111-111111111111"]["api_url"] == INTERNAL
 
 
-def test_worker_config_fetch_drops_internal_without_opt_in(monkeypatch):
+def test_worker_config_fetch_keeps_internal_without_opt_in(monkeypatch):
     monkeypatch.delenv(eg.PRIVATE_PROVIDER_ENDPOINT_ENV, raising=False)
     monkeypatch.delenv("GRAPE_ALLOW_INSECURE_HTTP", raising=False)
     client = RuntimeClient.__new__(RuntimeClient)
@@ -84,7 +87,9 @@ def test_worker_config_fetch_drops_internal_without_opt_in(monkeypatch):
          "platform": "cubesandbox", "endpoint": INTERNAL, "api_key": "k",
          "extra_config": {}},
     ]})
-    assert asyncio.run(client.get_provider_configs()) == {}
+    configs = asyncio.run(client.get_provider_configs())
+    assert set(configs) == {"11111111-1111-4111-8111-111111111111"}
+    assert configs["11111111-1111-4111-8111-111111111111"]["api_url"] == INTERNAL
 
 
 def test_sandbox_manager_gate_accepts_internal_under_opt_in(monkeypatch, caplog):

@@ -1,9 +1,3 @@
-"""Issue #6738：opencode wrapper 的 prompt 走 stdin，规避 "-" 开头被当作选项。
-
-复现：prompt 以 Markdown 列表字符 "-" 开头，wrapper 把 prompt 追加到
-`opencode run` argv，opencode 将其解析为未知选项、打印 usage 后 exit=1。
-修复后主路径与 session-not-found retry 路径都把 prompt 写入子进程 stdin。
-"""
 import json
 import os
 import subprocess
@@ -127,7 +121,6 @@ class TestPromptViaStdin:
         assert prompt in texts
 
 def test_suite_is_registered_in_ci_workflow():
-    """本套件必须登记进 CI 白名单：lint.yml 是逐文件清单、无目录兜底。"""
     from pathlib import Path
     root = Path(__file__).resolve().parents[2]
     wf = (root / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")

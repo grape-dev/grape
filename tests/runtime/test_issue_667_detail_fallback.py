@@ -1,12 +1,3 @@
-"""Issue #667：issues detail / awaiting-input 兜底解析与 404 语义区分测试。
-
-覆盖：
-- detail 三表未命中 → VCS 核实存在 → 自动补建内部行并 200（synced_by_fallback）
-- detail 404 reason=issue_not_found（VCS 侧明确 404）
-- detail 404 reason=internal_sync_missing（VCS 无法核实）
-- awaiting-input 卡片 id 缺行 → body.issue_number 兜底补建并迁移 awaiting_input
-- _inject_issue_pr_env：GRAPE_ISSUE_ID 空值时自动补建行后重解析
-"""
 import os
 import sys
 import asyncio
@@ -83,8 +74,6 @@ def setup_module():
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=?", (REPO_KEY,))
         c.execute("DELETE FROM events WHERE repo_key=?", (REPO_KEY,))
-        # Issue #5413：detail 入口新增未托管前置校验，测试仓需先登记为已托管，
-        # 才能继续覆盖「已托管 + 台账缺失」的 404 语义。
         c.execute("INSERT OR REPLACE INTO managed_repos "
                   "(repo_key, repo_owner, repo_name, full_name) VALUES (?,?,?,?)",
                   (REPO_KEY, OWNER, REPO, f"{OWNER}/{REPO}"))
@@ -102,7 +91,6 @@ def teardown_module():
         db.commit()
 
 
-# ===================== issues detail 兜底解析 =====================
 
 class TestDetailFallback:
     def test_detail_fallback_creates_row_and_returns_200(self):
@@ -120,7 +108,6 @@ class TestDetailFallback:
         assert row and row[0] == d["issue_id"]
 
     def test_detail_second_call_hits_internal_no_vcs(self):
-        # 首次兜底补建后，第二次不再触发 VCS（synced_by_fallback 不出现）
         _clean(502)
         _jwt = {"Authorization": f"Bearer {_jwt_access_token(_uid['id'], _uid['username'])}"}
         with patch.object(ep_mod, "fetch_issue_via_vcs",
@@ -155,7 +142,6 @@ class TestDetailFallback:
         assert not _has_row(504)
 
 
-# ===================== awaiting-input 兜底解析 =====================
 
 class TestAwaitingInputFallback:
     def test_awaiting_input_issue_number_fallback(self):
@@ -193,7 +179,6 @@ class TestAwaitingInputFallback:
         assert "hint" in det
 
     def test_awaiting_input_fallback_scoped_to_session_repo(self):
-        # issue_number 兜底仅在会话仓库作用域内解析：他仓会话看不到本仓卡行 → 404（不跨仓泄漏）
         _clean(507)
         with db_lock:
             c = db.cursor()
@@ -209,11 +194,9 @@ class TestAwaitingInputFallback:
         assert r.status_code == 404
         det = r.json()["detail"]
         assert det["reason"] == "internal_card_missing"
-        # 本仓卡行未被误消费，状态保持 active
         assert _has_row(507)[1] == "active"
 
 
-# ===================== GRAPE_ISSUE_ID 注入时序修复 =====================
 
 class TestInjectEnvBackfill:
     def test_inject_env_backfills_missing_card_row(self):
@@ -235,4 +218,4 @@ class TestInjectEnvBackfill:
         with patch.object(ep_mod, "resolve_issue_card_id", wraps=ep_mod.resolve_issue_card_id) as m:
             ep_mod._inject_issue_pr_env(env, evt, REPO_KEY)
         assert env["GRAPE_ISSUE_ID"] == str(cid)
-        assert m.call_count == 1  # 命中即不再补建重解析
+        assert m.call_count == 1

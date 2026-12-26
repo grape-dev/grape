@@ -1,4 +1,3 @@
-"""Issue #7837：列表批量凭据读取的分块边界与预取命中/回退行为测试。"""
 import sqlite3
 from contextlib import contextmanager
 

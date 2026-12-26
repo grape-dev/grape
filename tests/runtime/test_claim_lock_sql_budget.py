@@ -1,9 +1,3 @@
-"""Issue #7677：claim 锁内 SQL 条数与候选数解耦。
-
-在 db_lock 持有期内统计 ``_rt_db`` 游标 execute 次数。候选批量化后，1/5/20 个
-候选的单次 claim 应执行相同数量的锁内 SQL：候选复核是一条 ``WHERE id IN (...)``
-批量读 + 一条活跃会话快照，原子 UPDATE 只作用于首个通过候选。
-"""
 import pytest
 
 from src.domains.runtime.engine import service as svc

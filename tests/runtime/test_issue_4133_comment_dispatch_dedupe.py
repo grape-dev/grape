@@ -1,14 +1,3 @@
-"""Issue #4133：issue_comment 派发按 comment id 幂等去重 + 同链旧件丢弃。
-
-覆盖：
-- 入口观察行：平台评论时间/作者/止链声明解析；
-- 幂等：同 comment id 同 Agent 二次派发判 duplicate，绑定事件失败可接管；
-- 陈旧件：更晚同作者评论、更晚止链声明（不同作者）使旧件判 stale；更晚的普通
-  第三方追问不误伤；
-- 时间戳缺失不判陈旧（放行）；
-- 重派闸门：同 seq 放行、跨 seq 拒绝、stale 拒绝；
-- pipeline：旧件 stale 短路，不建任务段且 event_skipped 留痕含 comment_id/decision。
-"""
 import json
 import time
 
@@ -38,7 +27,7 @@ def _clean():
         for sql in _clean_sql:
             try:
                 c.execute(sql)
-            except Exception:  # noqa: BLE001, S112 - 测试库可能尚未建账本表
+            except Exception:
                 continue
         db.commit()
 

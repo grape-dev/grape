@@ -1,11 +1,3 @@
-"""Issue #6101：coding A2A 派发前目标实现仓能力门禁（集成级，走 /api/a2a）。
-
-覆盖：
-- 目标实现仓缺少 Spec 语言栈 → 阻断派发（fail-closed）+ event_skipped 留痕；
-- mismatch_action=fallback_issue → 以回退原因跳过（不建 coding 事件）；
-- 目标仓能力匹配 → 正常派发 coding（成功路径）；
-- 无目标实现仓声明 → 不改变既有派发行为。
-"""
 import json
 
 from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY
@@ -102,11 +94,9 @@ class TestCodingTargetRepoGate(A2AGuardTestBase):
         assert data.get("seq", 0) > 0, data
         events = self._events_for("coding")
         assert len(events) == 1, events
-        # 成功派发时不应留下目标仓能力阻断留痕
         skips = [r[0] for r in self._skips_for()]
         assert "target_repo_capability_mismatch" not in skips
         assert "target_repo_fallback_issue" not in skips
-        # QA 复审：成功路径必须真正把目标仓注入任务 env（GRAPE_TARGET_REPO*）。
         env = self._latest_coding_task_env()
         assert env.get("GRAPE_TARGET_REPO") == TARGET, env
         assert env.get("GRAPE_TARGET_REPO_BRANCH") == "dev", env
@@ -115,7 +105,6 @@ class TestCodingTargetRepoGate(A2AGuardTestBase):
         client = self._setup()
         self._patch_scene(monkeypatch, {"target_repo": TARGET})
         self._patch_probe(monkeypatch, exists=True)
-        # 真实 Spec 形态：Affected Modules 只有无法探测的描述性模块
         self._patch_spec(monkeypatch, (
             "## Affected Modules\n"
             "| 场景配置 | 修改 | 存储与装配 |\n"))
@@ -126,13 +115,10 @@ class TestCodingTargetRepoGate(A2AGuardTestBase):
         assert data["skipped"] == "target_repo_requirements_unverified", data
         assert data["seq"] == 0
         assert self._events_for("coding") == []
-        # QA 复审：message 不得被 reserved 过滤退化成 reason 码
         assert data.get("message") != data.get("skipped"), data
         assert "coding dispatch blocked" in data.get("message", ""), data
 
     def test_literal_newline_real_spec_blocks_dispatch(self, monkeypatch):
-        # QA 复审（Issue #6101）：真实平台 Spec 评论正文为字面量 \n（0 真实换行），
-        # 须归一后仍能识别描述性模块并 fail-closed，不得静默 allow。
         client = self._setup()
         self._patch_scene(monkeypatch, {"target_repo": TARGET})
         self._patch_probe(monkeypatch, exists=True)
@@ -161,11 +147,6 @@ class TestCodingTargetRepoGate(A2AGuardTestBase):
         assert len(self._events_for("coding")) == 1
 
     def _seed_and_block_via_enqueue(self, monkeypatch, evt_extra):
-        """直接走 `_enqueue_pipeline_task`（events redispatch / 订阅的公共入队口）。
-
-        QA 复审（Issue #6101）：非 /api/a2a 入口须在 `_enqueue_pipeline_task`
-        兜底阻断并留痕，不能只测 `_coding_target_repo_gate` helper。
-        """
         from src.domains.runtime.pipeline import event_pipeline as ep
 
         self._setup()
@@ -192,12 +173,9 @@ class TestCodingTargetRepoGate(A2AGuardTestBase):
     def test_enqueue_blocks_redispatch_with_trace(self, monkeypatch):
         seq, result = self._seed_and_block_via_enqueue(
             monkeypatch, {"_redispatch": True, "source": "events_redispatch"})
-        # 阻断：不入队（返回空 task id）
         assert result == "", result
-        # 留痕：event_skipped 记录目标仓能力不匹配原因
         skips = self._skips_for()
         assert any(r[0] == "target_repo_capability_mismatch" for r in skips), skips
-        # 留痕：原事件置 failed 并写入 _fail_diag 诊断码
         status, diag = self._fail_diag(seq)
         assert status == "failed", status
         assert diag.get("code") == "target_repo_capability_mismatch", diag

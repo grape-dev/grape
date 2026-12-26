@@ -1,10 +1,3 @@
-"""Issue #6188：OAuth 首登撞「邮箱已注册」必须识别为邮箱冲突并给关联/登录指引。
-
-覆盖三层：
-- DB 层：建号 UNIQUE 冲突按 MySQL 1062 索引名 / SQLite 文本分类（不再一律 None → 500）；
-- 渠道层：/user 返回邮箱后按 /user/emails 复核 verified 位；
-- 路由层：已验证 + 已注册 → 二选一页；未验证 + 已注册 → email_conflict，不建号。
-"""
 import uuid
 from unittest.mock import patch
 
@@ -41,7 +34,6 @@ def _clean():
 
 
 class TestConflictClassification:
-    """MySQL 1062 文本不含 unique，必须按索引名分类。"""
 
     @pytest.mark.parametrize("err,expected", [
         ("(1062, \"Duplicate entry 'a@b.com' for key 'grape_accounts.uq_active_email'\")",
@@ -72,7 +64,6 @@ class TestConflictClassification:
         assert dup == "username_conflict"
 
     def test_verified_create_duplicate_email_returns_email_conflict(self):
-        """邮箱注册建号同样按索引名分类（不再一律 None → 通用 500）。"""
         email = f"{TAG}-vdup@example.com"
         first = create_grape_account(f"{TAG}_vdup_a", email, "Pw#12345678")
         assert isinstance(first, dict), first
@@ -110,7 +101,6 @@ GITHUB_CARD = {
 
 
 class TestEmailVerifiedProbe:
-    """/user 已返回邮箱时仍要按 /user/emails 复核 verified。"""
 
     def _wire(self, monkeypatch, verified):
         from src.domains.mgmt.auth import providers as P
@@ -222,7 +212,6 @@ class TestOAuthRouteEmailConflict:
 
 
 def test_username_conflict_classification_is_reachable():
-    """用户名占用返回 username_conflict 且日志可直接看出。"""
     first = create_grape_account_oauth(
         username=f"{TAG}_taken", email=f"{TAG}-take1@example.com", provider=PROVIDER)
     assert isinstance(first, dict), first
@@ -241,7 +230,6 @@ def client():
 
 
 class TestRegisterVerifyConflictMapping:
-    """注册端点按建号冲突分类落 409，不再一律 500 ACCOUNT_CREATE_FAILED。"""
 
     def _post(self, client):
         return client.post("/api/auth/register/verify", json={

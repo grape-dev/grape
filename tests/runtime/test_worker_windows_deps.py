@@ -1,13 +1,3 @@
-"""worker 在 Windows 上的依赖/平台差异回归（2026-11-19 事故）。
-
-三条真实故障，各一条守卫：
-
-1. `stream failed: No module named 'fastapi'`：worker 任务路径
-   agent → mgmt.public.skill_by_id → mgmt.user.db → runtime.public 的**顶层**
-   `from fastapi import Request` 只是类型注解，却把 API 层依赖变成 worker 运行时依赖。
-2. `OTel init failed (service=grape-task): module 'os' has no attribute 'uname'`。
-3. `platform catalog fallback failed: '<安装目录>\\configs\\platforms'`：卡目录没随包下发。
-"""
 import importlib
 import os
 import subprocess
@@ -37,7 +27,6 @@ def _run(code: str, *args: str, timeout: int = 180):
 
 
 def test_runtime_public_imports_without_fastapi():
-    """runtime.public 是 worker 任务路径的必经模块，缺 fastapi 也必须能 import。"""
     code = _BLOCKER + "\nimport importlib\nimportlib.import_module('src.domains.runtime.public')\nprint('IMPORT_OK')\n"
     p = _run(code, REPO, "fastapi")
     assert p.returncode == 0, f"runtime.public 仍强依赖 fastapi:\n{p.stderr[-1500:]}"
@@ -45,7 +34,6 @@ def test_runtime_public_imports_without_fastapi():
 
 
 def test_self_check_aborts_when_task_path_import_breaks():
-    """预检必须把「任务路径 import 面坏了」判成失败（退出码 79），而不是放行升级。"""
     code = _BLOCKER + (
         "\nimport sys, runpy\n"
         "sys.argv = ['agent', '--self-check']\n"
@@ -62,13 +50,12 @@ def test_self_check_passes_on_healthy_tree():
         "sys.argv = ['agent', '--self-check']\n"
         "runpy.run_module('src.domains.runtime.engine.agent', run_name='__main__')\n"
     )
-    p = _run(code, REPO)  # 不屏蔽任何依赖
+    p = _run(code, REPO)
     assert p.returncode == 0, p.stderr[-800:]
     assert "self-check ok" in p.stdout and "task_path_imports=" in p.stdout
 
 
 def test_otel_hostname_is_cross_platform():
-    """Windows 没有 os.uname：hostname 取值不得抛 AttributeError。"""
     code = (
         "import os, sys\n"
         "sys.path.insert(0, sys.argv[1])\n"
@@ -84,7 +71,6 @@ def test_otel_hostname_is_cross_platform():
 
 
 def test_repo_key_tolerates_missing_platform_catalog(monkeypatch, caplog):
-    """卡目录缺席（老 worker 布局）时静默返回空集，不得打 warning。"""
     from src.kernel import repo_key
     monkeypatch.setattr(repo_key, "_repo_root_dir", lambda: "")
     with caplog.at_level("DEBUG", logger="devops-bot"):
@@ -95,7 +81,6 @@ def test_repo_key_tolerates_missing_platform_catalog(monkeypatch, caplog):
 
 
 def test_repo_key_reads_shipped_catalog(tmp_path, monkeypatch):
-    """随包下发的 configs/platforms/*.json → 平台集可解析（与主控同源）。"""
     from src.kernel import repo_key
     pdir = tmp_path / "configs" / "platforms"
     pdir.mkdir(parents=True)
@@ -108,23 +93,12 @@ def test_repo_key_reads_shipped_catalog(tmp_path, monkeypatch):
 
 
 def test_worker_package_does_not_ship_configs():
-    """设计约束：包内不得带 configs/（含主控 crypto/密钥样例）。
-
-    所以 worker 端「没有平台卡」是正常布局，repo_key 必须静默降级
-    （见上一条用例），而不是每进程打一条 WARNING。
-    """
     from src.kernel import worker_package
     assert not [m for m in worker_package.MANIFEST if m.startswith("configs")], \
         "configs/ 不得进 worker 包（tests/runtime/test_worker_package.py 亦有硬约束）"
 
 
 def test_require_credential_annotation_resolves_to_fastapi_request():
-    """FastAPI 按模块全局名解析依赖注解：`Request` 必须运行期可见。
-
-    回归形态：`Request` 只在 TYPE_CHECKING 下导入 → 注解停在
-    `ForwardRef('Request')` → 端点把 request 当必填 query 参数（全量 422），
-    `/openapi.json` 渲染抛 PydanticUserError。
-    """
     import fastapi
     from fastapi.dependencies.utils import get_typed_signature
 
@@ -135,7 +109,6 @@ def test_require_credential_annotation_resolves_to_fastapi_request():
 
 
 def test_require_credential_dependency_returns_401_not_422():
-    """挂 `Depends(require_credential)` 的端点：缺凭据应 401，而非 422。"""
     from fastapi import Depends, FastAPI
     from fastapi.testclient import TestClient
 
@@ -144,10 +117,10 @@ def test_require_credential_dependency_returns_401_not_422():
     app = FastAPI()
 
     @app.get("/probe")
-    def _probe(credential_id: int = Depends(require_credential)):  # noqa: ARG001
+    def _probe(credential_id: int = Depends(require_credential)):
         return {"credential_id": credential_id}
 
-    app.openapi()  # 渲染不得抛 PydanticUserError（ForwardRef 未解析即抛）
+    app.openapi()
     with TestClient(app) as client:
         resp = client.get("/probe")
     assert resp.status_code == 401, f"期望 401（凭据校验），实际 {resp.status_code}: {resp.text[:400]}"

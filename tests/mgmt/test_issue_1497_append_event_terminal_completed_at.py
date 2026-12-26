@@ -1,14 +1,3 @@
-"""Issue #1497：终态事件写入入口缺 completed_at 补齐。
-
-#1105 只覆盖了 update_event_status / update_event_complete / 级联收敛 / 存量回填，
-但 append_event 直接以终态 status INSERT 的事件（a2a 派发、跨流水线交接、
-订阅、admin 审计、技能解析失败等）从未写 completed_at → status=completed 且
-completed_at 为空。本文件锁定：
-- append_event：终态 status INSERT 同事务写 completed_at（非空且 ≥ created_at）
-- 非终态 status 不写 completed_at
-- 调用方显式传 completed_at 时优先使用
-- #1497 存量回填迁移：COALESCE(completed_at, updated_at?, created_at) 幂等回填
-"""
 import sqlite3
 import os
 import tempfile
@@ -57,7 +46,6 @@ def _row(conn, seq):
 
 
 class TestAppendEventTerminalCompletedAt:
-    """append_event 终态 status 必须在 INSERT 同事务写 completed_at。"""
 
     def test_completed_status_writes_completed_at(self, test_db):
         from src.domains.runtime.event_store import append_event
@@ -124,7 +112,6 @@ class TestAppendEventTerminalCompletedAt:
 
 
 class TestBackfillMigration1497:
-    """#1497 存量回填：COALESCE(updated_at, created_at) 兜底，幂等，含 timeout。"""
 
     def _run_migration(self, conn, with_updated_at=False):
         from src.api.db_setup import _fn_backfill_events_terminal_completed_at_1497

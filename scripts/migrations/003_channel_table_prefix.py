@@ -1,16 +1,3 @@
-"""一次性迁移 003：IM 渠道表统一 `grape_t_` 前缀（规则 2.0 A6）。
-
-背景：渠道层 7 张表最初以 `channel_` 命名，不符合主控新表 `grape_t_xxx` 约定。
-本迁移对**已有库**做原地改名（RENAME，数据不丢、索引随表走），新库由 001 直接建新名。
-
-用法：
-
-    cd <repo-root>
-    .venv/bin/python scripts/migrations/003_channel_table_prefix.py --dry-run   # 只看计划
-    .venv/bin/python scripts/migrations/003_channel_table_prefix.py             # 真执行
-
-幂等：目标表已存在则跳过；旧表不存在也跳过（新库场景全跳过）。
-"""
 from __future__ import annotations
 
 import argparse
@@ -39,7 +26,6 @@ def _exists(conn, table: str) -> bool:
 
 
 def rename_tables(conn, dry_run: bool = False) -> list[tuple[str, str, str]]:
-    """(old, new, result) —— result ∈ renamed / skipped_missing / skipped_exists / failed。"""
     out: list[tuple[str, str, str]] = []
     for old, new in RENAMES:
         if not _exists(conn, old):

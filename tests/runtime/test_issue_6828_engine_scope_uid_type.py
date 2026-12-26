@@ -1,14 +1,3 @@
-"""Issue #6828：user 档引擎 scope 判定必须与 uid 的物理类型无关。
-
-同一台 user 档引擎、同一个任务归属人，入队路径不同导致 task_user_id 的物理类型不同
-（agent_tasks.user_id 是 TEXT → '25'；autopilot_tasks.created_by 是 INT → 25）。
-修复前 `'25' != 25` 恒成立，合法绑定被判 scope 不匹配、任务入队即 failed。
-
-本用例锁三条：
-1. int / str 两种形态都必须放行；
-2. 真正解析到另一个账号 → 判不匹配；
-3. owner_name 解析不到账号 → 维持原有 fail-closed（本次不动兜底/安全口径）。
-"""
 import os
 import sys
 
@@ -18,7 +7,7 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 _UID = 682801
 _UNAME = "t6828owner"
@@ -71,7 +60,6 @@ def test_other_account_rejected():
 
 
 def test_unresolved_owner_still_fail_closed():
-    """owner_name 解析不到账号时维持原有 fail-closed（本次只修 id 类型，不改兜底/安全口径）。"""
     with db_lock:
         db.cursor().execute(
             "UPDATE runtime_credentials SET owner_name='t6828-ghost' WHERE id=?", (_CID,))
@@ -79,9 +67,8 @@ def test_unresolved_owner_still_fail_closed():
     assert _ok(_UID) is False
 
 
-# ===== 以下为复审整改回归（QA 第 12 轮 F1/F2/F5）=====
 
-_UUID = "018f6828-0aaa-7bbb-8ccc-000000000001"  # D105 后 grape_accounts.id 的 UUIDv7 形态
+_UUID = "018f6828-0aaa-7bbb-8ccc-000000000001"
 _EID2 = 682820
 _CID2 = 682821
 _UUID_UNAME = "t6828uuidowner"
@@ -89,7 +76,6 @@ _UUID_UNAME = "t6828uuidowner"
 
 @pytest.fixture()
 def _uuid_seed():
-    """UUID 主键账号 + 其名下 user 档引擎（正反两向用例共用）。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_runtimes WHERE id=?", (_EID2,))
@@ -123,17 +109,14 @@ def _ok2(task_user_id, repo_key="gitcode:t6828uuidowner/repo"):
 
 
 def test_uuid_owner_allowed(_uuid_seed):
-    """UUID 主键账号的 user 档引擎：同一 UUID 形 task_user_id 必须放行（F5 UUID 正向）。"""
     assert _ok2(_UUID) is True
 
 
 def test_uuid_owner_rejects_int_task(_uuid_seed):
-    """UUID 主引擎属主遇 int 形任务归属人：必须判不匹配（F5 UUID 反向，防类型混淆放行）。"""
     assert _ok2(_UID) is False
 
 
 def test_bad_ttl_env_survives_import():
-    """F1 回归：TTL env 配错（3600s）不得让 import 期抛 ValueError 连带引擎域起不来。"""
     import subprocess
     env = {**os.environ,
            "GRAPE_ENGINE_SCOPE_MISMATCH_ALERT_TTL": "3600s",
@@ -145,7 +128,6 @@ def test_bad_ttl_env_survives_import():
 
 
 def test_bad_skill_ttl_env_survives_pipeline_import():
-    """F3 回归：skill scope TTL env 配错（3600s）时 pipeline 仍可导入，TTL 回落默认 0。"""
     import subprocess
     env = {**os.environ,
            "GRAPE_SKILL_SCOPE_MISMATCH_ALERT_TTL": "3600s",
@@ -160,7 +142,6 @@ def test_bad_skill_ttl_env_survives_pipeline_import():
 
 
 def test_alert_failure_keeps_deny(monkeypatch):
-    """F2 回归：告警通道异常不得把「判不匹配」翻成放行（deny 先定、告警自防）。"""
     from src.domains.runtime.engine import service as svc
 
     def _boom(*a, **kw):
@@ -171,7 +152,6 @@ def test_alert_failure_keeps_deny(monkeypatch):
 
 
 def test_dedupe_window_suppresses_repeat_alerts(monkeypatch, caplog):
-    """F5 回归：TTL>0 时同键重复判定只告警一次、异键照常；TTL=0 时每次都告警。"""
     import logging
 
     from src.domains.runtime.engine import service as svc

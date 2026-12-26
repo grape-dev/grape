@@ -1,11 +1,3 @@
-"""Issue #6190：DEVOPS_EVENT_TYPE 在 a2a 复派发路径不得为空。
-
-覆盖：
-- event_type_from_evt 同时识别 webhook 的 ``type`` 与重派/DB 重建 evt 的 ``event_type``；
-- build_task_env（正常入队 / 复派发 / 失败快照共用）把真实事件类型写入快照，
-  空事件类型不写空串；
-- 复派发入队字段组装在旧任务行 event_type 为空时按事件行补真值。
-"""
 import os
 import sys
 
@@ -15,11 +7,11 @@ ROOT = os.path.join(os.path.dirname(__file__), "../..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.pipeline.event_pipeline import (  # noqa: E402
+from src.domains.runtime.pipeline.event_pipeline import (
     build_task_env,
     event_type_from_evt,
 )
-from src.domains.runtime.routes.events import _build_enqueue_kwargs  # noqa: E402
+from src.domains.runtime.routes.events import _build_enqueue_kwargs
 
 REPO = "gitcode:owner/test-6190-envtype"
 
@@ -66,11 +58,6 @@ def test_redispatch_kwargs_keeps_task_row_type_when_present():
     assert kw["event_type"] == "issue_comment"
 
 def test_local_direct_redispatch_backfills_event_row_type(redispatch_mem_db, monkeypatch):
-    """端到端：旧任务行 event_type 为空 + 事件行 a2a_event → 直连 evt/快照带真值。
-
-    覆盖 ``_redispatch_event`` local_only 分支真正修复的接线：直连执行器收到的 evt
-    与重建任务快照的 env 都必须携带事件行的 a2a_event，而非旧任务行的空串。
-    """
     from unittest.mock import MagicMock
     from src.domains.runtime.routes import events as ev
     from src.domains.runtime.engine import service as svc

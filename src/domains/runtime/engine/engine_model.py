@@ -115,7 +115,6 @@ def _parse_scalar_or_flow(s: str, warnings: list | None = None):
             result[_unquote(k)] = _parse_scalar_or_flow(v, warnings)
         return result
     if s.startswith("[") and s.endswith("]"):
-        # Issue #3874：流式列表同样降级为非阻断 warning（返回空串占位）。
         msg = ("fallback parser cannot parse YAML flow sequences (value: %r); "
                "that value is skipped and model validation may be incomplete" % s)
         if warnings is not None:
@@ -181,7 +180,6 @@ def _fallback_parse(text: str, warnings: list | None = None) -> dict:
             else:
                 item[_unquote(k)] = {}
                 i += 1
-            # 同一项的其余键（`- provider: p1` 之后的 `  model: m1` 等）
             if i < len(lines) and lines[i][0] > indent and not _is_item(lines[i][1]):
                 more, i = parse_block(i, lines[i][0])
                 if isinstance(more, dict):
@@ -280,7 +278,6 @@ def _fallback_entries(cfg: dict, warnings: list) -> list[dict]:
     for key in ("fallback_providers", "fallback_model"):
         raw = cfg.get(key)
         if isinstance(raw, str) and raw.strip():
-            # 旧键 `fallback_model` 的历史写法是裸模型名标量；同样纳入校验（网关回落主网关）
             candidates = [{"model": raw.strip()}]
         elif isinstance(raw, dict):
             candidates = [raw]
@@ -328,12 +325,6 @@ def _resolve_fallback_gateway(entry: dict, cfg: dict, env, default_url: str,
 
 
 def _collect_key_env_names(cfg: dict) -> list[str]:
-    """收集 config 中所有 `key_env` / `api_key_env` 指名的环境变量（去重、保序）。
-
-    Issue #6021：provider_check 需要在 targets 解析不到 api_key 时兜底判断
-    「配置声明的 key 环境变量是否已由调用环境提供」。解析器只把已解析出 key 的
-    网关放进 targets，未附带 key_env 名字，故在读取视角里显式暴露。
-    """
     names: list[str] = []
     seen: set[str] = set()
 
@@ -363,20 +354,6 @@ def _collect_key_env_names(cfg: dict) -> list[str]:
 
 
 def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = None) -> dict | None:
-    """读取 hermes 模型配置，返回统一校验视角。
-
-    返回 None = config.yaml 不存在（调用方跳过校验）。返回结构：
-      {
-        "config_path": str,
-        "default_model": str,
-        "targets": [{"base_url": str, "api_key": str, "models": [str, ...]}],  # 按网关分组
-        "warnings": [str, ...],  # 无法解析的别名/自定义 provider（不阻断，仅提示）
-        "key_env_names": [str, ...],  # config 中 key_env/api_key_env 指名的环境变量
-      }
-    模型名全集 = model.default + model_aliases[*].model + custom_providers[*].model
-    （Spec 风险缓解：校验 default 与显式 model_aliases/custom_providers.model 全集，
-    防别名绕过校验）。
-    """
     env = dict(os.environ) if env is None else env
     home = hermes_home or os.path.expanduser(os.environ.get(HERMES_HOME_ENV, "~/.hermes"))
     config_path = os.path.join(home, "config.yaml")
@@ -391,13 +368,6 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
                 "warnings": [f"cannot parse config.yaml ({e}); validation skipped"],
                 "key_env_names": []}
 
-    # 对齐 hermes `_normalize_root_model_keys`：兼容 configure-model.sh 实际产出的
-    # 「顶层 provider/base_url/api_base + 标量 model」写法。hermes 加载时自动归位为
-    # model:{default, provider, base_url}；grape 侧此前没归位 → 标量 model 使
-    # isinstance(cfg["model"], dict) 为假 → default_model 空、网关解析为空
-    # → 误判 "provider not usable: no (base_url, api_key) target
-    # (model.default is not configured)" → 引擎注册被拒（healthy=0）。
-    # 归位只在 model.* 为空时兜底，不覆盖显式配置（与 hermes 语义一致）。
     model_cfg = cfg.get("model")
     if isinstance(model_cfg, str):
         model_cfg = {"default": model_cfg}
@@ -578,7 +548,6 @@ def check_models_against_gateway(config: dict, fetch=None, timeout: float = GATE
             "warnings": list(config.get("warnings", []))}
 
 
-# ===== 探活期最小模型调用（Seam B 后端，Issue #2545）=====
 
 def minimal_model_call(config: dict, timeout: float = GATEWAY_TIMEOUT, post=None) -> tuple[bool, dict]:
     targets = config.get("targets") or []
@@ -603,7 +572,6 @@ def minimal_model_call(config: dict, timeout: float = GATEWAY_TIMEOUT, post=None
     return True, {"model_call": "http_%s (not model-not-found, ignored)" % status}
 
 
-# ===== Issue #3820：opencode 模型名对齐校验（启动/注册 + 探活共用）=====
 
 MODEL_CHECK_DISABLED_ENV = "GRAPE_MODEL_CHECK_DISABLED"
 MODEL_CHECK_SKIPPED_MARKER = "模型检查已跳过（人工指定）"
@@ -669,11 +637,6 @@ def _strip_jsonc(text: str) -> str:
 
 
 def _read_opencode_key_file(ref: str, config_dir: str | None, warnings: list | None) -> str:
-    """读取 `{file:path}` 引用的密钥文件内容。
-
-    相对路径按配置文件所在目录解析（opencode 自身规则）；读不到时与 opencode
-    一致按空密钥处理，并留一条可诊断告警——单个引用失败不阻断其余网关的校验。
-    """
     path = os.path.expanduser(ref.strip())
     if not os.path.isabs(path):
         path = os.path.join(config_dir or "", path)
@@ -783,8 +746,6 @@ def read_opencode_model_config(config_path: str | None = None,
         return {"config_path": path, "default_model": "", "targets": [], "local_issues": [],
                 "warnings": ["opencode config root is not an object; validation skipped"]}
 
-    # V2 把 provider 表放在 `providers`（复数）、端点/密钥放在 provider 的 `settings`；
-    # V1 是 `provider`（单数）+ `options`。两者解析到同一份 providers/字段视图，下游一致。
     providers_cfg = cfg.get("providers")
     if not isinstance(providers_cfg, dict) or not providers_cfg:
         providers_cfg = cfg.get("provider")
@@ -794,10 +755,6 @@ def read_opencode_model_config(config_path: str | None = None,
     raw_model = str(cfg.get("model") or "").strip()
     provider_id, default_model = split_model_prefix(raw_model, provider_ids)
     if not provider_id:
-        # Issue #3822 审查 Required：顶层 `model` 恒为 opencode 的 `provider/model-id` 写法，
-        # provider 段未在 `provider` 块声明（内置 provider 形态，如 `deepseek/<id>`）时
-        # split 会原样保留整串 → 探活/比对把带前缀名发给网关 → 404 Model not found 误判
-        # unhealthy。此处仍剥前缀取裸 id，provider_id 留空（跳过「provider not found」误告警）。
         head, sep, rest = raw_model.partition("/")
         if sep and head and rest:
             default_model = rest
@@ -846,8 +803,6 @@ def read_opencode_model_config(config_path: str | None = None,
         raw_models = _opencode_models(provider)
         models: list[str] = []
         for raw_id in raw_models:
-            # Issue #3822 前缀归一：`opengw/<id>` 与 `<id>` 是同一模型（比对口径取裸 id）；
-            # 但键本身带重复 provider 前缀时 opencode 本地查表会失败 → 记录可执行诊断。
             prefix, bare = split_model_prefix(raw_id, {pid})
             if prefix and bare:
                 local_issues.append({"code": "prefixed_key", "provider": pid,
@@ -874,7 +829,6 @@ def read_opencode_model_config(config_path: str | None = None,
         warnings.append("opencode provider '%s' not found; default model is not validated"
                         % provider_id)
     else:
-        # 探活最小调用固定打 targets[0]——default 模型所在网关必须排首位
         for idx, t in enumerate(targets):
             if default_model in t["models"]:
                 if idx:
@@ -1076,10 +1030,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("usage: python -m src.domains.runtime.engine.engine_model --check [--hermes-home <dir>]")
         return 2
-    # Issue #4526（A 档）：安装期逃生门必须在 CLI 入口生效。
-    # 此前 GRAPE_MODEL_CHECK_DISABLED 只在 validate_engine_model / probe_engine_model_call
-    # 生效，`--check`（安装脚本唯一入口）不读该变量 → 逃生门对安装期实际无效。
-    # 命中时显式打印固定文案（不得静默通过），退出码 0 让安装继续。
     if _model_check_disabled():
         print("[model-check] SKIPPED: %s - %s=1 was set manually; install continues and the "
               "misalignment (if any) is reported per engine at registration/dispatch."
@@ -1102,8 +1052,6 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
-# ===== Issue #865 服务端兜底段（!1657 移植漏带，自平台线整段补齐）=====
-# 平台线单机解析器 + _PARSERS + 指纹缓存 + detect_engine_model（settings.py #865 引用）
 _MAX_MODEL_LEN = 120
 
 
@@ -1130,10 +1078,8 @@ def _hermes_model() -> str:
         return ""
     with open(path, encoding="utf-8") as f:
         raw = f.read()
-    # worker 环境可能无 pyyaml（requirements-worker.txt 未含）——正则兜底：
-    # 只在 model: 段内取 default: 值，不碰 api_key/base_url。
     try:
-        import yaml  # type: ignore
+        import yaml
         cfg = yaml.safe_load(raw) or {}
         model_cfg = cfg.get("model") or {}
         if isinstance(model_cfg, dict):
@@ -1159,7 +1105,6 @@ def _opencode_model() -> str:
 
 
 def _codearts_model() -> str:
-    # CODEARTS_MODEL 显式覆盖优先（与 runtime/codearts.py build_args 口径一致）
     env_model = _sanitize(os.environ.get("CODEARTS_MODEL"))
     if env_model:
         return env_model
@@ -1172,20 +1117,9 @@ def _codearts_model() -> str:
 
 
 def _profile_patch_model(paths) -> str:
-    """patch-list profile 的 agent-default-model 段 → config.model（公共实现）。
-
-    aishell 的 acp profile 与 dsh 的 cordis profile 是同源格式：patch 列表里
-    id=agent-default-model 段的 config.model。多 profile 并存取调用方给定的
-    字典序最新（paths 已倒序）。只取模型名，apiKeyEnv/base_url 不进返回值
-    （Issue #865 安全约束）。worker 可能无 pyyaml——正则兜底：
-    [^\\S\\n]* 只吃行内空白，贪婪 \\s* 会吞掉换行+缩进使 (?:\\n...) 起点落空、
-    块匹配恒空（真机实证：worker 无 pyyaml 走此分支必得空串）。
-    """
     for path in paths:
         if not os.path.isfile(path):
             continue
-        # GBK 兼容：Windows 手工保存的 profile 可能是 ANSI/GBK（中文注释），
-        # utf-8 硬读会 UnicodeDecodeError——先 utf-8 后 gbk。
         with open(path, "rb") as f:
             raw_bytes = f.read()
         try:
@@ -1193,7 +1127,7 @@ def _profile_patch_model(paths) -> str:
         except UnicodeDecodeError:
             raw = raw_bytes.decode("gbk", errors="replace")
         try:
-            import yaml  # type: ignore
+            import yaml
             for item in (yaml.safe_load(raw) or []):
                 if isinstance(item, dict) and item.get("id") == "agent-default-model":
                     return _sanitize((item.get("config") or {}).get("model"))
@@ -1209,11 +1143,6 @@ def _profile_patch_model(paths) -> str:
 
 
 def _aishell_dsh_model() -> str:
-    """acp profile 的 agent-default-model 段 → 模型名。
-
-    路径：~/.aishell/profiles/acp/*.patch.yml（AISHELL_HOME 可覆盖）。
-    只取模型名，不带 provider 前缀（provider 名属内部网关标识，开源合规不外泄）。
-    """
     import glob
     home = os.environ.get("AISHELL_HOME", os.path.expanduser("~/.aishell"))
     paths = sorted(glob.glob(os.path.join(home, "profiles", "acp", "*.patch.yml")),
@@ -1222,11 +1151,6 @@ def _aishell_dsh_model() -> str:
 
 
 def _dsh_model() -> str:
-    """dsh profile 的 agent-default-model 段 → 模型名。
-
-    路径：~/.dsh/profiles/*/cordis.patch.yml（DSH_HOME 可覆盖）。
-    多 profile 并存取字典序最新。
-    """
     import glob
     home = os.environ.get("DSH_HOME", os.path.expanduser("~/.dsh"))
     paths = sorted(glob.glob(os.path.join(home, "profiles", "*", "cordis.patch.yml")),
@@ -1235,12 +1159,6 @@ def _dsh_model() -> str:
 
 
 def _atomcode_model() -> str:
-    """atomcode config.toml 的默认模型：default_model 标量或 default_provider 段内 model。
-
-    worker venv 3.11+ 有 tomllib（stdlib）；无 tomllib（3.10）时正则兜底读同样两种
-    形态——兜底只认顶层标量会让 3.10 部署在该配置形态下解析恒空。
-    解析失败返回空串（注册侧不写，不编造）。
-    """
     path = os.path.expanduser("~/.atomcode/config.toml")
     if not os.path.isfile(path):
         return ""
@@ -1251,7 +1169,7 @@ def _atomcode_model() -> str:
     except UnicodeDecodeError:
         raw = raw_bytes.decode("gbk", errors="replace")
     try:
-        import tomllib  # type: ignore
+        import tomllib
         cfg = tomllib.loads(raw)
     except Exception:
         cfg = None
@@ -1268,10 +1186,9 @@ def _atomcode_model() -> str:
     m = re.search(r'^\s*default_model\s*=\s*["\']([^"\'#\s]+)["\']', raw, re.M)
     if m:
         return _sanitize(m.group(1))
-    # [default_provider] 段内 model：段头到下一个段头（或文件尾）之间取值。
     s = re.search(
-        r'^\s*\[default_provider\][^\S\n]*(?=\n)'                    # 段头
-        r'(?:\n(?!\s*\[)[^\n]*)*',                                  # 段体：非新段行
+        r'^\s*\[default_provider\][^\S\n]*(?=\n)'
+        r'(?:\n(?!\s*\[)[^\n]*)*',
         raw, re.M)
     if s:
         mm = re.search(r'^\s*model\s*=\s*["\']([^"\'#\s]+)["\']', s.group(0), re.M)
@@ -1281,10 +1198,6 @@ def _atomcode_model() -> str:
 
 
 def _codex_model() -> str:
-    """codex 本机默认模型：`~/.codex/config.toml` 顶层的 `model`，配合
-    `model_provider` 组成 `<provider>/<model>` 口径时只取 model 段（provider 名是
-    网关别名，不是模型 id）。
-    """
     home = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
     path = os.path.join(home, "config.toml")
     if not os.path.isfile(path):
@@ -1295,7 +1208,6 @@ def _codex_model() -> str:
         raw = raw_bytes.decode("utf-8")
     except UnicodeDecodeError:
         raw = raw_bytes.decode("gbk", errors="replace")
-    # 只认第一个顶层（无缩进）model = "..."；model_providers.* 段内的同名键都有缩进
     m = re.search(r"^model\s*=\s*\"([^\"]+)\"", raw, re.M)
     return _sanitize(m.group(1)) if m else ""
 
@@ -1311,9 +1223,6 @@ _PARSERS = {
 }
 
 
-# 性能（2026-11-03）：本机配置解析实测 5.9ms/次（yaml.safe_load 占 5.83ms），而引擎页
-# 每次请求都会为"未上报的本机引擎"现算一次。按**文件指纹**（路径+mtime+大小+相关环境变量）
-# 缓存：配置一改立刻失效重算，指纹不变时 60s 内直接命中（体积防护，不必每分钟重解析）。
 _MODEL_CACHE_TTL = 60.0
 _model_cache: dict[str, tuple[tuple, float, str]] = {}
 
@@ -1325,7 +1234,6 @@ _CONFIG_PATHS = {
 
 
 def _sig_file(path: str) -> tuple:
-    """单文件指纹 (路径, mtime_ns, size)；stat 不到（未创建/被删）记 0。"""
     try:
         st = os.stat(path)
         return (path, st.st_mtime_ns, st.st_size)
@@ -1334,7 +1242,6 @@ def _sig_file(path: str) -> tuple:
 
 
 def _sig_glob(home: str, *pattern: str) -> tuple:
-    """多 profile 形态（dsh / aishell-dsh）指纹：逐文件 stat + env 覆盖值。"""
     import glob
     sig = [home]
     for p in sorted(glob.glob(os.path.join(home, *pattern))):
@@ -1365,9 +1272,6 @@ def _config_signature(name: str) -> tuple:
     return tuple(sig)
 
 
-# 引擎别名 → 解析器主键。hwcloud 是 sandbox 引擎的 canonical 名，箱内 CLI 与旧登记
-# 都叫 aishell（descriptor hwcloud.json: aliases=["aishell"]），两者配置同源
-# （`~/.aishell/profiles/*`），不映射就会让注册上报恒空、面板只能显示"—"。
 _ENGINE_ALIASES = {
     "hwcloud": "aishell-dsh",
     "aishell": "aishell-dsh",

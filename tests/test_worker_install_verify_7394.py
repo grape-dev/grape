@@ -1,23 +1,3 @@
-"""Issue #7394：install-worker.sh systemd 分支「重启后注册验证」三查回归。
-
-背景：健康注册（注册完成 <2s）的 worker 被判定 `registration timed out` 并回滚。三查
-（journal 锚定 / pgrep 兜底 / worker.log 水位）各自失效一半，而回滚只留一行 timeout，
-排障时看不出是哪一查失效。
-
-覆盖（Spec Acceptance Criteria）：
-1. 模块正则对真实 ExecStart 形态（无尾随参数）命中，同前缀模块不命中；
-2. check1：`ExecMainStartTimestamp` 晚于注册行 1-2s 时，回拨 2s 后仍能命中注册行；
-3. check2：锚定窗口切掉注册行时，宽窗 + 本实例进程存活仍能独立命中；
-   进程活着但从无注册行 → 不算成功（宽窗需要叠加存活条件的原因）；
-4. check3：systemd 部署没有 worker.log 时不参与判定，文件存在时仍按水位判据生效；
-5. 回滚前三查原始证据（start_ts / journal 命中数 / pgrep 模式与 pid / worker.log 状态）
-   落到安装输出与安装目录；
-6. `WORKER_MODULE_PAT` 的复用点（stop_own_worker / own_agent_pids）在无尾随参数
-   cmdline 下命中，回滚成功后能打印 `Rollback OK`。
-
-被测代码从脚本原样抽取（行区间标记 + 函数抽取），不复制实现；journalctl / systemctl /
-pgrep 用 PATH 内的同名 stub 驱动，不启动真实 systemd。
-"""
 import os
 import shlex
 import subprocess
@@ -41,12 +21,10 @@ SAME_PREFIX_CMDLINES = (
 
 
 def _escaped_module(module=AGENT_MODULE):
-    """脚本里 WORKER_MODULE_ESC 的形态（. 被转义），用于断言模式文本。"""
     return module.replace(".", "\\.")
 
 
 def _cmdline(install_dir, module):
-    """被测实例的真实 cmdline 形态（venv 绝对路径 + 无尾随参数）。"""
     return os.path.join(install_dir, ".venv", "bin", "python") + " -m " + module
 
 JOURNAL_STUB = r"""journalctl() {
@@ -107,7 +85,6 @@ def _region():
 
 
 def _constants(module=AGENT_MODULE):
-    """脚本里 WORKER_MODULE_ESC / WORKER_MODULE_PAT 的原文（测试不另写一份模式）。"""
     lines = [ln for ln in harness.script_text().splitlines()
              if ln.startswith(("WORKER_MODULE_ESC=", "WORKER_MODULE_PAT="))]
     assert len(lines) == 2, "install-worker.sh 应定义 WORKER_MODULE_ESC 与 WORKER_MODULE_PAT"
@@ -196,7 +173,6 @@ def _calls(path):
 
 
 def test_pattern_matches_real_exec_start_and_excludes_same_prefix(tmp_path):
-    """`$VENV/bin/python -m <module>`（无尾随参数）命中；同前缀模块不命中。"""
     script = _constants() + r"""
 for _cmd in @CMDS@; do
   if printf '%s' "$_cmd" | grep -Eq -- "python.*-m ${WORKER_MODULE_PAT}"; then
@@ -215,7 +191,6 @@ done
 
 
 def test_anchored_check_hits_when_start_ts_lags_registration_by_two_seconds(tmp_path):
-    """注册行 22:30:00，ExecMainStartTimestamp 报 22:30:02（回填晚 2s）→ 回拨后命中。"""
     body, calls, _ = _verify_harness(
         tmp_path,
         journal_lines=["2026-12-17 22:30:00 runtime-agent[9001]: RuntimeAgent registered: []"],
@@ -231,7 +206,6 @@ def test_anchored_check_hits_when_start_ts_lags_registration_by_two_seconds(tmp_
 
 
 def test_anchored_check_without_rollback_would_miss_the_same_line(tmp_path):
-    """同一夹具下不回拨 2s 就切掉注册行——证明回拨是必要条件，而非夹具自身命中。"""
     journal = str(tmp_path / "journal.txt")
     line = "2026-12-17 22:30:00 runtime-agent[9001]: RuntimeAgent registered: []"
     with open(journal, "w", encoding="utf-8") as f:
@@ -249,7 +223,6 @@ fi
 
 
 def test_fallback_check_hits_when_anchored_window_misses(tmp_path):
-    """锚定窗切掉注册行（start_ts 晚 90s），宽窗 + 本实例 venv 进程存活仍命中。"""
     body, calls, _ = _verify_harness(
         tmp_path,
         journal_lines=["2026-12-17 22:30:00 runtime-agent[9001]: RuntimeAgent registered: []"],
@@ -264,7 +237,6 @@ def test_fallback_check_hits_when_anchored_window_misses(tmp_path):
 
 
 def test_live_instance_without_any_registered_line_is_not_success(tmp_path):
-    """进程活着但从无注册行 → 不算注册成功（宽窗必须叠加存活条件的原因）。"""
     body, calls, _ = _verify_harness(
         tmp_path,
         journal_lines=["2026-12-17 22:30:00 runtime-agent[9001]: starting up"],
@@ -279,7 +251,6 @@ def test_live_instance_without_any_registered_line_is_not_success(tmp_path):
 
 
 def test_fallback_check_hits_a_live_instance_with_real_pgrep(tmp_path):
-    """同上，但换成真实 pgrep 与真实进程：模式在 /proc cmdline 上的语义被实测。"""
     install_dir = str(tmp_path / "grape")
     os.makedirs(os.path.join(install_dir, "data"), exist_ok=True)
     os.makedirs(os.path.join(install_dir, ".venv", "bin"), exist_ok=True)
@@ -305,7 +276,6 @@ def test_fallback_check_hits_a_live_instance_with_real_pgrep(tmp_path):
 
 
 def test_worker_log_check_is_used_only_when_the_file_exists(tmp_path):
-    """systemd 部署无 worker.log → 不参与判定；文件存在 → 按水位独立命中。"""
     body_missing, calls_missing, install_missing = _verify_harness(
         tmp_path / "missing",
         journal_lines=[],
@@ -383,7 +353,6 @@ def test_timeout_with_failed_rollback_keeps_the_evidence(tmp_path):
 
 
 def _reuse_harness(tmp_path, *, modules=(), extra=""):
-    """stop_own_worker / own_agent_pids / restore_upgrade_backup 的独立 harness。"""
     install_dir = str(tmp_path / "grape")
     os.makedirs(os.path.join(install_dir, "data"), exist_ok=True)
     os.makedirs(os.path.join(install_dir, ".upgrade-backup", "src"), exist_ok=True)
@@ -471,7 +440,6 @@ printf 'OWN_PIDS=%s\n' "$(own_agent_pids)" >> "$CALLS"
 
 
 def test_rollback_prints_rollback_ok_with_real_cmdline(tmp_path):
-    """nohup 回滚成功后必须打印 Rollback OK（判活靠同一常量，模式坏时恒报 offline）。"""
     extra = "\n".join(harness.extract_function(fn)
                       for fn in ("stop_own_worker", "own_agent_pids", "restore_upgrade_backup"))
     prelude, calls, _ = _reuse_harness(tmp_path, modules=(AGENT_MODULE,), extra=extra)

@@ -1,8 +1,3 @@
-"""跨域 clone 派生走契约 S1–S6（评审 4：mgmt 自拼地址 / token 进 URL）。
-
-口径：clone 地址、用户名、鉴权头只有 runtime.vcs.clone_endpoint 一个真源，
-mgmt 通过 runtime.public 契约取；不允许 import runtime.vcs.* 内部模块。
-"""
 from __future__ import annotations
 
 import base64
@@ -89,7 +84,6 @@ def test_s5_mgmt_does_not_import_runtime_internals_for_clone():
 
 
 def test_s6_existing_direct_imports_are_ratcheted():
-    """基线已有的直连点登记在案，不允许新增。"""
     allowed = {
         "admin/repo_platform_routes.py", "routes/plugins.py", "routes/plugins_agent.py",
     }

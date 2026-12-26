@@ -1,10 +1,3 @@
-"""回归锁：华为渠道图标/品牌色必须按 `huawei` 键生效。
-
-实弹（2026-11-08）：花瓣 logo 注册在 `hwcloud` 键（repos.js platformIcon、
-app.js _OAUTH_ICONS），但绑定体系全链用的是 `huawei`（oauth_providers_config
-卡键、/auth/providers、external_identities.provider）——华为绑定行永远落不进
-花瓣 case，显示成通用 git 图标 + 首字母头像（"M"）。两键必须等价。
-"""
 import re
 from pathlib import Path
 

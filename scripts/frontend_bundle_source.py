@@ -1,16 +1,3 @@
-"""前端 chunk 的构建输入解析与缓存键摘要口径（Issue #7036）。
-
-守卫、生成器与门禁共用这一份实现，改口径即三处同时改：
-
-- 源指纹棘轮 `tests/api/test_frontend_bundle_source_ratchet.py`：消费 `entries()` / `bundles()`；
-- 抬档生成器 `scripts/recompute_frontend_bundle_ratchet.py`：用 `digest8()` / `inject_digest()`
-  算键，并用 `bundles()` 判断源相对冻结表是否已变；
-- 发布门禁 `scripts/verify_frontend_release.py`：用 `digest8()` / `inject_digest()` 复算产物。
-
-构建输入的定义：`vite.config.js` 的 rollup entry（`src/views/entries/<name>.js`）及其递归
-import 的 `.js`/`.vue`/`.ts`/`.json`（相对路径与 `@/` 别名），加上 entry 运行时注入的 CSS
-产物对应的源（`bridge.css`、AG 组件样式聚合 `ag-ui.css`、各 view 的 `.vue`）。
-"""
 
 import hashlib
 import re
@@ -25,23 +12,17 @@ SHELL = FRONTEND / "shell"
 ENTRIES = APP / "views" / "entries"
 UI = APP / "components" / "ui"
 
-# rollup entry: `'name': fileURLToPath(new URL('./src/views/entries/x.js', import.meta.url))`
 ENTRY_DECL = re.compile(
     r"""(?:'([\w-]+)'|([A-Za-z_$][\w$]*))\s*:\s*fileURLToPath\(\s*"""
     r"""new URL\(\s*['"]\./src/views/entries/([\w-]+)\.js['"]"""
 )
-# import 说明符：相对路径 `./a.vue` 与 vite `@/` 别名（`@` -> app/src）
 IMPORT_REL = re.compile(r"""(?:from\s*|import\s*\(\s*|import\s+)['"]((?:\.|@/)[^'"]+)['"]""")
 ALIAS = "@"
-# 页面引用：`/xxx-view.js?v=3f2a9c1d`——键是产物内容摘要（sha256 前 8 位十六进制）。
-# 非该形态的引用（旧整数键等）不被收集，`bundles()` 因此视为无页面引用而判红。
 PAGE_VER = re.compile(r"/([A-Za-z0-9_.\-]+\.js)\?v=([0-9a-f]{8})")
-# entry 运行时注入：`link.href = '/static-vue/assets/' + f + '?v=1a2b3c4d'`
 INJECT_VER = re.compile(r"link\.href\s*=\s*'/static-vue/assets/'\s*\+\s*f\s*\+\s*'\?v=([0-9a-f]{8})'")
 INJECT_FILES = re.compile(r"\[\s*((?:'[\w./-]+\.css'\s*,?\s*)+)\]")
 CSS_NAME = re.compile(r"'([\w./-]+\.css)'")
 
-# 注入产物的源：稳定名产物 -> app/src 下的真实来源；ag-ui.css 是 AG 组件样式聚合
 CSS_SOURCE = {"bridge.css": (APP / "styles" / "bridge.css",)}
 AG_AGGREGATE = "ag-ui.css"
 
@@ -49,15 +30,10 @@ NO_PAGE = "<未被任何页面引用>"
 
 
 def digest8(path: Path) -> str:
-    """产物文件内容的 sha256 前 8 位（页面键口径）。"""
     return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
 
 
 def inject_digest(dist: Path, names) -> str:
-    """注入 CSS 产物组摘要：按名排序逐文件内容以 \\0 拼接的 sha256 前 8 位（注入键口径）。
-
-    `dist` 是产物根（其下 `assets/` 存注入产物）；调用方负责确认文件存在。
-    """
     h = hashlib.sha256()
     for name in sorted(names):
         h.update((dist / "assets" / name).read_bytes())
@@ -66,7 +42,6 @@ def inject_digest(dist: Path, names) -> str:
 
 
 def entries() -> dict:
-    """vite.config.js 的 rollup entry：chunk 名 -> entry 文件（真实构建输入起点）。"""
     out = {}
     for quoted, bare, fname in ENTRY_DECL.findall(VITE_CONFIG.read_text(encoding="utf-8")):
         out[(quoted or bare) + ".js"] = ENTRIES / (fname + ".js")
@@ -74,7 +49,6 @@ def entries() -> dict:
 
 
 def page_versions() -> dict:
-    """页面里各 chunk 的 ?v=（跨 index/admin/register/forgot 等所有壳页）。"""
     found = {}
     for page in sorted(SHELL.glob("*.html")):
         for name, ver in PAGE_VER.findall(page.read_text(encoding="utf-8")):
@@ -104,7 +78,6 @@ _VIEW_BY_CSS = None
 
 
 def _view_by_css_name() -> dict:
-    """`viewcss/bind-dialog.css` -> BindDialog.vue 这类映射（Vue 侧 kebab 命名约定）。"""
     global _VIEW_BY_CSS
     if _VIEW_BY_CSS is None:
         _VIEW_BY_CSS = {}
@@ -114,7 +87,6 @@ def _view_by_css_name() -> dict:
 
 
 def injected(entry: Path):
-    """entry 运行时注入的 (CSS 版本常量, 注入文件清单)；不注入时返回 (None, [])。"""
     text = entry.read_text(encoding="utf-8")
     m = INJECT_VER.search(text)
     if not m:
@@ -125,7 +97,6 @@ def injected(entry: Path):
 
 
 def _css_sources(names: list) -> set:
-    """注入清单里每个产物的真实源（bridge.css / AG 组件样式聚合 / 各 view 的 .vue）。"""
     seen = set()
     for name in names:
         if name in CSS_SOURCE:
@@ -142,11 +113,7 @@ def _css_sources(names: list) -> set:
 
 def _sha(paths) -> str:
     h = hashlib.sha1()
-    # 排序键也用 POSIX 相对路径：WindowsPath 的排序忽略大小写且带反斜杠，
-    # 与 Linux 的排序可能不同序，同一份源会算出两个指纹。
     for s in sorted(paths, key=lambda p: p.relative_to(APP).as_posix()):
-        # 指纹必须跨平台一致：同一个检出在 Windows/Linux 上要给同一个值，
-        # 否则冻结表换台机器重算就整表判红。
         h.update(s.relative_to(APP).as_posix().encode())
         h.update(b"\0")
         h.update(s.read_bytes())
@@ -155,7 +122,6 @@ def _sha(paths) -> str:
 
 
 def _sources_of(entry: Path, seen=None) -> set:
-    """entry 文件 + 它递归 import 的 `.js`/`.vue`/`.ts`/`.json` + 运行时注入的 CSS 源。"""
     seen = set() if seen is None else seen
     if entry in seen:
         return seen
@@ -171,12 +137,6 @@ def _sources_of(entry: Path, seen=None) -> set:
 
 
 class Bundle(NamedTuple):
-    """单个 chunk 的五元组，具名以免调用方按位置取值（复审 CS1-05）。
-
-    ``page_key`` 壳页里以 ``?v=`` 引用的键；``inject_key`` 入口运行时注入的 CSS 组
-    摘要（无注入为 None）；``src_sha`` / ``srcs`` 源指纹与源清单；``css_sha`` 注入
-    CSS 内容摘要（无注入为 None）。
-    """
 
     page_key: str
     inject_key: "str | None"
@@ -186,7 +146,6 @@ class Bundle(NamedTuple):
 
 
 def bundles() -> dict[str, Bundle]:
-    """每个 entry 的页面键 / 注入键 / 源指纹 / 源清单 / 注入 CSS 指纹。"""
     versions = page_versions()
     out = {}
     for bundle, entry in sorted(entries().items()):

@@ -1,19 +1,3 @@
-"""未绑定引导卡的按钮流（绑定我 / 我是谁 / 两段式确认）。
-
-背景：未绑定发送者只被身份层挡住，群里打字回复还要 @机器人 才会被送达；所以
-「绑定」和「确认这是哪个账号」必须做成卡片按钮，否则未绑定用户永远走不到绑定完成。
-
-覆盖：
-  - 未绑定任意消息 → 回带按钮的引导卡（/绑定、/我是谁、/help），不写身份行；
-  - 群消息 → 引导卡保留「打字要先 @我」的提示；
-  - 点「绑定我」（cmd=/绑定）→ 只回确认卡（/确认绑定、/取消绑定），此时不得落库；
-  - 点「确认绑定」→ 才调用身份落库原语；
-  - 点「取消绑定」→ 不落库；
-  - 「我是谁」→ 回未绑定说明。
-
-独立文件：test_engine_wiring.py 在基线分支上已有既有失败（含 installation owner 回填不到的
-夹具漂移），新用例混进去分不清归属；这里用 monkeypatch 把 owner/落库原语钉死，只验布线契约。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -27,7 +11,6 @@ from src.domains.runtime.im.channel.types import ChatType
 
 
 class CardApi(FakeApi):
-    """FakeApi + 主动 raw 卡片通道（按钮卡走这条）。"""
 
     def __init__(self):
         super().__init__()
@@ -47,7 +30,7 @@ def db_path(tmp_path):
         "INSERT INTO chat_agent_session (user_id, repo_key, im_app_id, im_app_secret) "
         "VALUES (101, '', 'app_chat_1', 'sec1')")
     conn.commit()
-    _backfill(conn)                      # A2 Phase B：启动不再回填，夹具显式跑一次性回填
+    _backfill(conn)
     inst_id = conn.execute(
         "SELECT id FROM grape_t_channel_installation WHERE legacy_app_id='app_chat_1'"
     ).fetchone()[0]
@@ -57,7 +40,6 @@ def db_path(tmp_path):
 
 @pytest.fixture(autouse=True)
 def _pin_installation(monkeypatch, db_path):
-    """安装查找走 _mgmt_public（测试里查不到行 → owner 为空），这里钉成夹具里的那行。"""
     _, inst_id = db_path
 
     def _fake_lookup(db, app_id):
@@ -103,7 +85,7 @@ async def test_unbound_message_gets_guide_card_with_buttons(db_path):
     assert api.raw_cards, "未绑定消息必须回一张带按钮的引导卡"
     card = api.raw_cards[-1]
     assert _cmds(card) == ["/绑定", "/我是谁", "/help"]
-    assert _identity_rows(db_path[0]) == []       # 引导不改绑定状态
+    assert _identity_rows(db_path[0]) == []
 
 
 async def test_unbound_group_message_keeps_at_hint(db_path):
@@ -115,7 +97,6 @@ async def test_unbound_group_message_keeps_at_hint(db_path):
 
 @pytest.mark.parametrize("mid", ["om_btn_3", "om_btn_4"])
 async def test_bind_word_only_asks_for_confirmation(db_path, mid, monkeypatch):
-    """点「绑定我」只发确认卡，不落库。"""
     calls: list = []
 
     def _spy(*a, **kw):

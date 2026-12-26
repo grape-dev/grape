@@ -1,11 +1,3 @@
-"""Issue #3796：启动期场景分类 slug 校验接线（src/api/main.py）单测。
-
-契约（Spec）：
-- scenes/ 目录缺失（grape-skills 下发，部署根不带）→ 1 条 INFO 降级跳过，不阻断；
-- 存在「字典无此 slug 且无别名」的 scene.json → 默认 1 条聚合 WARNING（scene→slug）；
-- CATEGORY_SLUG_STRICT=1 → 同场景 fail-fast（SystemExit 2）；
-- 仅别名可解析的旧 slug（skill-dev 等）→ 通过。
-"""
 import json
 import logging
 import os
@@ -75,7 +67,6 @@ def test_alias_resolved_slugs_pass(tmp_path, caplog):
 
 
 def test_startup_uses_runtime_dict_snapshot(tmp_path, caplog, monkeypatch):
-    """启动校验优先用运行时字典口径（DB active map），与同步解析一致。"""
     from unittest.mock import patch
 
     from src.kernel.category import category_seed_dict_map
@@ -85,7 +76,6 @@ def test_startup_uses_runtime_dict_snapshot(tmp_path, caplog, monkeypatch):
     os.makedirs(scenes)
     _write_scene(scenes, "ok-scene", "it-rd")
     _write_scene(scenes, "alias-scene", "general")
-    # 快照缺 other-misc（模拟线上停用该行）→ general 的别名目标在运行时也解析不到
     snapshot = {k: v for k, v in category_seed_dict_map().items() if k != "other-misc"}
     with patch("src.domains.mgmt.public.category_dict_active_map", return_value=snapshot):
         with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
@@ -97,7 +87,6 @@ def test_startup_uses_runtime_dict_snapshot(tmp_path, caplog, monkeypatch):
 
 
 def test_startup_falls_back_to_seed_when_dict_unavailable(tmp_path, caplog, monkeypatch):
-    """字典快照取不到（DB 未就绪/异常）→ 回落种子口径，不因口径问题阻断启动。"""
     from unittest.mock import patch
 
     monkeypatch.delenv("CATEGORY_SLUG_STRICT", raising=False)

@@ -1,11 +1,3 @@
-"""Issue #5317：QA 任务模板门禁入口/解释器口径对齐。
-
-覆盖：
-- prompt 不再下发任何仓库门禁命令（门禁结论由 CI 承担）；
-- 入口缺失 / 解释器不可用必须给可区分的显式环境报错，不误判为代码回归；
-- 派发 qa 任务注入 `GRAPE_PYTHON`（默认 `/opt/grape/.venv/bin/python`，可被环境覆盖）；
-- `scripts/check-all.sh` 解释器候选补入部署 venv。
-"""
 from __future__ import annotations
 
 import inspect
@@ -34,7 +26,6 @@ def _qa_review_evt() -> dict:
 
 
 def test_prompt_has_no_gate_command():
-    """门禁段已从 QA prompt 移除：prompt 不下发任何仓库门禁命令。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     prompt = build_devops_agent_prompt(_qa_review_evt(), [], "", ["qa"], agent_type="qa")
@@ -53,8 +44,6 @@ def test_prompt_injects_no_gate_and_keeps_python_env_contract(monkeypatch):
     assert "gate_probe_missing" not in prompt
     assert "不得声称门禁通过" not in prompt
 
-    # 解释器口径：#5409 复审后 prompt 不再内联 export 段，GRAPE_PYTHON 注入收敛到
-    # 任务 env（环境段）——默认部署 venv，可被 GRAPE_TASK_PYTHON/GRAPE_PYTHON 覆盖。
     monkeypatch.delenv("GRAPE_TASK_PYTHON", raising=False)
     monkeypatch.delenv("GRAPE_PYTHON", raising=False)
     env: dict = {}

@@ -1,4 +1,3 @@
-"""Issue #2090: organization provisioning state machine tests."""
 from __future__ import annotations
 
 import json
@@ -157,15 +156,11 @@ def _patch_successful_vcs(monkeypatch):
             webhook_id=4242,
             org_id=user["org_id"],
         )
-        # Issue #7632：真实 host 成功出口会清掉托管诊断（_apply_credential_gate →
-        # _mark("")）；fake 必须同口径，否则第二次 provision 会把残留的
-        # webhook_pending 误判成「未就绪」再托管一次（幂等用例的基线上语义）。
         set_host_status(REPO_KEY, "")
         return {"message": "hosted", "webhook_id": 4242}
 
     monkeypatch.setattr(provision, "create_new_repo", _fake_create_new_repo)
     monkeypatch.setattr(provision, "host_repo", _fake_host_repo)
-    # 分支同步涉及真实 git/网络；单元用例只验证 provisioning 编排。
     monkeypatch.setattr(provision, "_ensure_org_repo_branches",
                         lambda org, repo_key, **kwargs: None)
     return calls
@@ -236,7 +231,6 @@ def test_provision_failure_is_retryable(monkeypatch):
 
 
 def test_branch_failure_goes_pending_then_retries(monkeypatch):
-    """分支/token 瞬时失败降级 branches_pending，重试成功后可收敛到 ready。"""
     import src.domains.mgmt.org_provision as provision
     from src.domains.mgmt.user.org_db import get_org
 
@@ -581,7 +575,6 @@ def test_retry_ready_does_not_reset_status(monkeypatch):
     org_id = _seed_team_org()
     update_org_provision_fields(org_id, provision_status="ready")
     scheduled = []
-    # 只有「ready 且中枢能力完整」才允许直接返回；本用例只验证不重置状态。
     monkeypatch.setattr(orgs_route, "org_hub_capabilities",
                         lambda org: {"upgrade_required": False})
     monkeypatch.setattr(orgs_route, "start_provision", lambda oid: scheduled.append(oid))
@@ -600,7 +593,6 @@ def test_retry_ready_does_not_reset_status(monkeypatch):
 
 
 def test_default_org_repo_name_has_no_prefix():
-    """新建组织仓库默认名 = slug，不再自动加 org- 前缀。"""
     from src.domains.mgmt.org_provision import _repo_name
 
     assert _repo_name({"slug": "123", "id": "uuid-1"}) == "123"
@@ -609,7 +601,6 @@ def test_default_org_repo_name_has_no_prefix():
 
 
 def test_provision_creates_branches_before_ready(monkeypatch):
-    """provisioning 必须先创建默认分支 + 分析分支，再置 ready。"""
     import src.domains.mgmt.org_provision as provision
     from src.domains.mgmt.org_provision import provision_org
     from src.domains.mgmt.org_context_repo import (
@@ -646,7 +637,6 @@ def test_legacy_org_capabilities_requires_upgrade():
 
 
 def test_retry_ready_without_hub_repairs(monkeypatch):
-    """ready 只说明当时流程跑完，不代表已有组织中枢；缺仓库必须转 pending。"""
     from fastapi.testclient import TestClient
 
     from src.api.deps import get_current_user_or_api_key
@@ -772,7 +762,6 @@ def test_full_org_capabilities_enabled(monkeypatch):
 
 
 def test_legacy_org_with_old_null_columns_is_compatible():
-    """arch-weekly-11 之前老组织行可能是 NULL 列；能力视图必须安全降级。"""
     from src.domains.mgmt.org_provision import org_hub_capabilities
     from src.domains.mgmt.user.org_db import get_org
 
@@ -804,7 +793,6 @@ def test_legacy_org_link_does_not_schedule_analysis(monkeypatch):
 
 
 def test_ready_without_hub_does_not_short_circuit_provision(monkeypatch):
-    """ready 但缺中枢时，provision 必须真正进入补缺口流程，而不是直接返回。"""
     from src.domains.mgmt import org_provision
     from src.domains.mgmt.user.org_db import get_org, update_org_provision_fields
 
@@ -824,18 +812,11 @@ def test_ready_without_hub_does_not_short_circuit_provision(monkeypatch):
 
 
 def test_ready_path_does_not_block_on_content_sync():
-    """2026-12-06：ready 只等建仓+托管+分支；组织上下文/仓库地图同步必须异步。
-
-    这两个同步各是一次 git clone+commit+push（2-4s），留在同步路径会把建组织
-    拖回 10s+；用源码断言锁住拆分（同 tests 既有 source-order 守卫口径）。
-    """
     import inspect
 
     from src.domains.mgmt import org_provision
 
     branches_src = inspect.getsource(org_provision._ensure_org_repo_branches)
-    # 快路径：API 建 grape-org（auto_init 已保证 main），不再 clone/空提交/push；
-    # 仅存量空仓才回退 git bare 引导。
     assert "create_branch" in branches_src
     assert "ensure_org_repo_branches_bare" in branches_src
     assert "sync_org_context_to_repo(org_id)" not in branches_src
@@ -853,10 +834,6 @@ def test_ready_path_does_not_block_on_content_sync():
 
 
 def test_org_host_parallel_writes_same_binding_fields(monkeypatch):
-    """组织托管快路径（v5 方言）终态与 host_repo 一致：webhook/bot/绑定字段。
-
-    只验证组织专用函数；共享 host_repo 不受影响（非 v5/无 bot/已有 hook 均回退）。
-    """
     import src.domains.mgmt.org_provision as provision
     from src.domains.mgmt.routes import repos as repos_route
 
@@ -935,7 +912,6 @@ def test_org_host_parallel_writes_same_binding_fields(monkeypatch):
 
 def _run_parallel_host(monkeypatch, *, dialect="gitee_v5", bot="bot-token", find_result=0,
                        invite=(True, ""), perm=40, find_raises=False):
-    """跑一次组织托管快路径，返回 (captured, fallback_calls)。"""
     import src.domains.mgmt.org_provision as provision
     import src.domains.runtime.onboarding as onboarding
     import src.api.session_store as session_store
@@ -1026,7 +1002,6 @@ def test_parallel_host_path_b_when_bot_not_maintainer(monkeypatch):
 
 
 def test_upgrade_reclaims_dangling_org_repo_binding(monkeypatch):
-    """存量组织升级：托管行归属的组织已不存在，属历史残留，应复用该行继续补齐。"""
     import src.domains.mgmt.org_provision as provision
     from src.domains.mgmt.user.db import add_managed_repo
 
@@ -1059,7 +1034,6 @@ def test_upgrade_reclaims_dangling_org_repo_binding(monkeypatch):
 
 
 def test_upgrade_after_repo_deleted_does_not_report_already_bound(monkeypatch):
-    """删除远端仓库后重试：残留托管行不得再把升级挡成 REPO_ALREADY_BOUND。"""
     import src.domains.mgmt.org_provision as provision
     from src.domains.mgmt.user.db import add_managed_repo
 
@@ -1091,7 +1065,6 @@ def test_upgrade_after_repo_deleted_does_not_report_already_bound(monkeypatch):
 
 
 def test_upgrade_reports_real_occupying_org(monkeypatch):
-    """仓库仍是其它活跃组织的组织仓库：给明确原因，且不动对方的绑定。"""
     import src.domains.mgmt.org_provision as provision
     from src.domains.mgmt.user.db import add_managed_repo
     from src.domains.mgmt.user.org_db import create_org, delete_org, get_org, update_org_provision_fields
@@ -1129,7 +1102,6 @@ def test_upgrade_reports_real_occupying_org(monkeypatch):
 
 
 def test_upgrade_is_idempotent_and_keeps_members_and_linked_repos(monkeypatch):
-    """重复升级幂等；成员、关联仓库与历史上下文零删除。"""
     import src.domains.mgmt.org_provision as provision
     from src.domains.mgmt.user.db import add_managed_repo
     from src.domains.mgmt.user.org_db import add_org_member, get_org

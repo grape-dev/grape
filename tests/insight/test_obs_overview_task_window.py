@@ -1,4 +1,3 @@
-"""总览任务基集的时间窗粗筛：`since` 非空时排队中任务保留、窗口外终态任务被 SQL 粗筛掉。"""
 import sqlite3
 from contextlib import contextmanager
 
@@ -50,7 +49,6 @@ def test_empty_since_keeps_legacy_full_row_behavior(monkeypatch):
 
 
 def test_since_mixed_cst_and_utc_iso_formats_keep_window_rows(monkeypatch):
-    """MySQL 写 CST 墙钟 created_at、ISO UTC completed_at 混存时粗筛仍保留窗口内行。"""
     conn = _conn()
     conn.executemany("INSERT INTO agent_tasks VALUES (?,?,?,?,?,?,?)", [
         (5, "success", "gitcode:o/r", "coding",

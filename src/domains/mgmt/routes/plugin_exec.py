@@ -1,15 +1,3 @@
-"""插件执行面（Runner 接线）：grape plugin exec 的服务端编排与安全四件套。
-
-对应形式化验证（OvGate/OvRead，grape-plugin-dev/ov-formal-verification）的四件套：
-- 过滤（MemberOnly）：读结果中非本仓的已知仓库目录按仓过滤
-- 标记（ClaimsLabeled）：未验证 URI 一律带 claim 标记，写过的 URI 进验证集
-- 门禁（VerifiedOnly）：写命令必须带证据（issue/PR 引用）
-- 快照（SnapshotCoversWrites）：写命令先向目标实例提交快照，快照失败拒绝写
-另有 base_url 白名单（防凭据钓鱼）与 grape_t_plugin_call_logs 审计。
-
-凭据红线：明文只在服务端进程内拼注入位（PluginRunner 出口 redact），
-引擎侧调用只携带 tk_ 会话 token，不接触任何插件凭据。
-"""
 from src.kernel.audit.decorators import audited
 import json
 import os
@@ -37,7 +25,6 @@ _DEFAULT_SNAPSHOT_PLUGINS = "hd-openviking"
 
 
 def _ensure_table() -> None:
-    """验证集表（幂等建表；会话库随 db_setup 约定）。"""
     with db_lock:
         db.cursor().execute(
             """
@@ -63,7 +50,6 @@ class ExecBody(BaseModel):
 
 
 def _load_manifest_any(name: str) -> dict | None:
-    """插件 manifest：市场表（B2 上架必存 manifest 原文）；registry 行仅元信息。"""
     with db_lock:
         row = db.cursor().execute(
             "SELECT manifest FROM grape_t_plugin WHERE name=? AND status='active'", (name,)
@@ -77,7 +63,6 @@ def _load_manifest_any(name: str) -> dict | None:
 
 
 def _repo_names() -> set[str]:
-    """平台已知仓库名集合（managed_repos 的 name 段）。"""
     with db_lock:
         rows = db.cursor().execute("SELECT repo_key FROM managed_repos").fetchall()
     names = set()
@@ -109,7 +94,6 @@ def _record_verified(uris, plugin: str, evidence: str, repo_key: str) -> None:
 
 
 def _collect_uris(obj, out: list) -> None:
-    """递归收集 result 里的 viking:// URI。"""
     if isinstance(obj, dict):
         for k, v in obj.items():
             if k in ("uri", "to", "path", "url") and isinstance(v, str):
@@ -123,7 +107,6 @@ def _collect_uris(obj, out: list) -> None:
 
 
 def _filter_and_label(result_text: str, plugin: str, own_repo_name: str):
-    """读后处理：成员过滤 + 声明标记（在案返回文本上做，返回结构化摘要）。"""
     filtered, claims, verified_hits = [], [], []
     known_repos = _repo_names()
     verified = _verified_uris(plugin)
@@ -156,7 +139,6 @@ def _filter_and_label(result_text: str, plugin: str, own_repo_name: str):
                 walk(v)
 
     walk(parsed)
-    # 命中过滤的条目从结果中移除（引擎不见越权内容）
     def prune(node):
         if isinstance(node, list):
             kept = []
@@ -180,12 +162,6 @@ def _filter_and_label(result_text: str, plugin: str, own_repo_name: str):
 
 def _snapshot_commit(base_url: str, headers: dict, timeout: float,
                      write_uri: str = "") -> None:
-    """写前快照：向目标实例提交快照（限定本次写入路径）；失败抛 PluginSnapshotError。
-
-    OV 契约（E2E 实测三轮收敛）：body.message 必填；须显式 paths
-    （PERMISSION_DENIED: Snapshot commit requires explicit paths）。
-    paths 语义：快照覆盖该路径所在工作区，限定到写入目标。
-    """
     import requests
 
     snap_paths = [write_uri] if write_uri else ["viking://resources/"]
@@ -223,7 +199,6 @@ _authorization = APIKeyHeader(name="Authorization", auto_error=False)
 
 
 def _session_token_user(authorization: str = Depends(_authorization)) -> dict:
-    """exec 仅接受 tk_ 会话 token（任务期、绑 repo+user）。"""
     from src.kernel.auth_sdk.auth_token import verify_session_token
     token = (authorization or "").removeprefix("Bearer ").strip()
     info = verify_session_token(token) if token else None
@@ -259,18 +234,9 @@ def exec_plugin_command(name: str, body: ExecBody,
     if not rest or not adapter_def:
         raise HTTPException(400, detail={
             "code": 400, "message": "插件缺 http adapter/rest 定义，exec 暂仅支持 http 型"})
-    _cell_base_url = ""   # #2423：凭据格子的实例地址（命中即优先于 manifest 声明）
+    _cell_base_url = ""
     base_url = str(adapter_def.get("base_url") or "").rstrip("/")
 
-    # ---- 凭据解析先行（缺凭据 400 优先于白名单报错，见对应测试语义）----
-    # ---- 凭据：服务端按 tk_ 的 user_id 取该用户的插件凭据 ----
-    # Issue #2423 M1/M2（tk_ 兑换链路）：格子托管凭据解析序——
-    # ① 凭据格子（user_id×org，管理端经 vault 入库，M2b；托管分派按 manifest
-    #    凭据标记/注册表，见 credential_cell.is_cell_managed_credential）；
-    # ② user_credentials(plugin:{name})（存量自配兼容——仅限该用户无吊销记录）；
-    # 两者皆无 → 400（缺凭据不静默降级，更不回退机器级静态 conf）。
-    # 吊销闭环（QA 200711627 (a)3）：格子已被管理员吊销 → 台账阻断 ② 回退，
-    # 吊销不复活对全部解析序成立；重新配格子（org 管理端）方可恢复。
     from src.domains.mgmt.user.db import get_credential
     cred_spec = (manifest.get("credentials") or [None])[0] or {}
     cred_key = cred_spec.get("key") or cred_spec.get("name") or ""
@@ -279,8 +245,6 @@ def exec_plugin_command(name: str, body: ExecBody,
     from src.domains.mgmt.auth import credential_cell
     if credential_cell.is_cell_managed_credential(cred_key, cred_spec):
         _uid = tk.get("user_id") or ""
-        # org 选格路由（QA 200711627）：任务 repo → managed_repos.org_id 权威口径 → 按 org 取格；
-        # repo 未映射 org（org_id 空/0）→ 不限组织取该用户最新一格（与 2423 M2b 语义一致）。
         _task_org = 0
         try:
             _mr = db.cursor().execute(
@@ -311,12 +275,9 @@ def exec_plugin_command(name: str, body: ExecBody,
             "code": 400, "error_code": "PLUGIN_CREDENTIAL_MISSING",
             "message": _reason})
 
-    # ---- 实例路由（#2423）：凭据格子的 base_url 优先于 manifest 声明（多实例路由）----
     if _cell_base_url:
         base_url = _cell_base_url
 
-    # ---- base_url 白名单（防凭据钓鱼；未配置即拒绝，不做静默放行）----
-    # 检查点在实例路由之后：格子的实例地址同样受白名单约束（防格子指向未授信实例）。
     whitelist = [u.strip().rstrip("/") for u in
                  os.environ.get(_WHITELIST_ENV, "").split(",") if u.strip()]
     if not whitelist:
@@ -329,7 +290,6 @@ def exec_plugin_command(name: str, body: ExecBody,
             "code": 403, "error_code": "PLUGIN_BASE_URL_BLOCKED",
             "message": f"{_src} base_url 不在实例白名单内: {base_url}"})
 
-    # ---- 写路径：证据门禁 + 落账前快照 ----
     snapshot_committed = False
     snapshot_plugins = [p.strip() for p in
                         os.environ.get(_SNAPSHOT_PLUGINS_ENV,
@@ -349,7 +309,6 @@ def exec_plugin_command(name: str, body: ExecBody,
             _snapshot_commit(base_url, snap_headers, 10.0, write_uri)
             snapshot_committed = True
 
-    # ---- 执行：单次调用形状归一（市场 manifest → A2 Runner 形状） ----
     auth = dict(adapter_def.get("auth") or {})
     auth.setdefault("credential", cred_key)
     inject = str(auth.get("inject") or "")
@@ -376,7 +335,7 @@ def exec_plugin_command(name: str, body: ExecBody,
     }
     t0 = time.monotonic()
     try:
-        runner = PluginRunner(runtime_manifest)  # 服务端执行：豁免引擎门禁（门禁只约束引擎侧通道）
+        runner = PluginRunner(runtime_manifest)
         result = runner.run(body.command, body.args or {},
                             credentials={cred_key: secret})
     except (PluginRunnerError, TransportError) as e:

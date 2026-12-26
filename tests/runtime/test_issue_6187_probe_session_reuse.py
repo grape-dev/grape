@@ -1,18 +1,3 @@
-"""Issue #6187：Hermes ACP 探针会话复用 / 固定 cwd / 降频回归测试。
-
-背景：`_probe_hermes_acp_once` 旧实现每轮 `session/new`，Hermes 把每轮当真实
-会话落库（`created_source='acp'`，约 164 条/天），会话列表/`messages_fts`/标题生成
-被 `Friendly greeting*` 污染。修复（A+B+D）：
-
-- A：首次 `session/new` 的 sessionId 持久化到 `<config_dir>/state/probe-session.json`
-  （实例级：默认安装 ~/.grape，自定义 --dir 安装 <install>/etc），
-  后续优先 `session/resume` 复用；失败/无 id → 回落 `session/new` 并写回；
-- B：固定探针 cwd `<config_dir>/probe-workspace`（不可写才回落临时目录并在 finally 清理）；
-- D：`_PROBE_INTERVAL` 缺省 600s → 1800s（`RUNTIME_PROBE_INTERVAL` 覆盖语义不变）。
-
-测试 seam：fake ACP CLI（可执行脚本 + stdin/stdout JSON-RPC），逐请求落 sidecar 日志；
-HOME 逐用例隔离到 tmp_path，状态文件/固定目录均落在用例沙箱内。
-"""
 import json
 import os
 import stat
@@ -33,7 +18,6 @@ os.environ.setdefault("GITCODE_API_TOKEN", "test_token")
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
-# fake ACP CLI：把收到的请求按序写入 REQUEST_LOG，并按键值脚本化响应。
 _FAKE_CLI_TEMPLATE = '''#!/usr/bin/env python3
 import sys, json
 
@@ -135,11 +119,6 @@ def _read_state(home):
 
 @pytest.fixture()
 def _isolated_home(tmp_path, monkeypatch):
-    """HOME 隔离：状态文件与固定 cwd 都落在用例沙箱（不污染运行机家目录）。
-
-    安装根/配置目录 override 一并清掉，路径推导只由 HOME 决定（实例口径的用例
-    自行设置 RUNTIME_INSTALL_DIR）。
-    """
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -151,10 +130,8 @@ def _isolated_home(tmp_path, monkeypatch):
 
 
 class TestProbeSessionReuse:
-    """A：session/resume 复用优先、失败回落 session/new、持久化降级。"""
 
     def test_resume_reuses_persisted_session(self, tmp_path, _isolated_home):
-        """持久化 id 存在且 resume 成功 → 不再发 session/new，prompt 用持久化 id。"""
         from src.domains.runtime.engine import agent as ag
 
         log = tmp_path / "requests.jsonl"
@@ -174,7 +151,6 @@ class TestProbeSessionReuse:
         assert reqs[-1]["params"]["prompt"] == [{"type": "text", "text": "hi"}]
 
     def test_resume_error_falls_back_to_new_and_persists(self, tmp_path, _isolated_home):
-        """resume 报错 → 回落 session/new，并用新 id 覆盖持久化。"""
         from src.domains.runtime.engine import agent as ag
 
         log = tmp_path / "requests.jsonl"
@@ -190,7 +166,6 @@ class TestProbeSessionReuse:
         assert _read_state(_isolated_home)["sessions"][cli]["sessionId"] == "s-new-after-error"
 
     def test_stale_resume_prompt_failure_discards_bucket_and_retries_fresh(self, tmp_path, _isolated_home):
-        """旧会话 resume 成功后 prompt 被拒（admitted_turn_failed）→ 删桶并重试 session/new。"""
         from src.domains.runtime.engine import agent as ag
 
         log = tmp_path / "requests.jsonl"
@@ -250,7 +225,6 @@ class TestProbeSessionReuse:
         assert entry["fingerprint"] == ag._probe_session_fingerprint(cli)
 
     def test_persistent_prompt_failure_with_matching_fingerprint_does_not_churn(self, tmp_path, _isolated_home):
-        """模型整体不可用时，已匹配指纹的会话失败不应每轮再新建 Hermes 会话。"""
         from src.domains.runtime.engine import agent as ag
 
         log = tmp_path / "requests.jsonl"
@@ -265,7 +239,6 @@ class TestProbeSessionReuse:
         assert _read_state(_isolated_home)["sessions"][cli]["sessionId"] == "s-same"
 
     def test_resume_without_session_id_falls_back_to_new(self, tmp_path, _isolated_home):
-        """resume 无 error 但无 id（hermes 静默新建口径）→ 回落 new，不发 prompt 用陈旧 id。"""
         from src.domains.runtime.engine import agent as ag
 
         log = tmp_path / "requests.jsonl"
@@ -283,7 +256,6 @@ class TestProbeSessionReuse:
         assert _read_state(_isolated_home)["sessions"][cli]["sessionId"] == "s-new-2"
 
     def test_no_persisted_session_creates_and_saves(self, tmp_path, _isolated_home):
-        """首次探活（无持久化）：直接 session/new 并写回 id，下一轮可复用。"""
         from src.domains.runtime.engine import agent as ag
 
         log = tmp_path / "requests.jsonl"
@@ -296,16 +268,13 @@ class TestProbeSessionReuse:
             "initialize", "session/new", "session/prompt"]
         assert _read_state(_isolated_home)["sessions"][cli]["sessionId"] == "s-first"
 
-        # 第二轮：同一 cli 走 resume 复用（不再新增会话行）
         log2 = tmp_path / "requests-2.jsonl"
         cli2 = _make_fake_cli(tmp_path, request_log=log2, persisted_id="s-first")
-        # cli2 是新路径（状态分桶不同）→ 这里直接验证 resume 复用分支不新增 new
         _seed_state(_isolated_home, cli2, "s-first")
         assert ag._probe_hermes_acp_once(cli2)["status"] == "ok"
         assert "session/new" not in [r["method"] for r in _read_requests(log2)]
 
     def test_refusal_semantics_unchanged_on_reuse(self, tmp_path, _isolated_home):
-        """复用路径下 stopReason=refusal 仍判 refused（探活判定语义不变）。"""
         from src.domains.runtime.engine import agent as ag
 
         log = tmp_path / "requests.jsonl"
@@ -319,7 +288,6 @@ class TestProbeSessionReuse:
 
 
 class TestProbeSessionStateDegradation:
-    """持久化读写失败/文件损坏 → 静默降级为每轮 session/new，探活不失败。"""
 
     def test_corrupt_state_file_degrades_to_new(self, tmp_path, _isolated_home):
         from src.domains.runtime.engine import agent as ag
@@ -333,13 +301,11 @@ class TestProbeSessionStateDegradation:
         cli = _make_fake_cli(tmp_path, request_log=log, new_id="s-healed")
         result = ag._probe_hermes_acp_once(cli)
         assert result["status"] == "ok", result
-        # 损坏 → 不发 resume，走 new 并重建状态文件
         assert [r["method"] for r in _read_requests(log)] == [
             "initialize", "session/new", "session/prompt"]
         assert _read_state(_isolated_home)["sessions"][cli]["sessionId"] == "s-healed"
 
     def test_malformed_state_shape_degrades(self, tmp_path, _isolated_home):
-        """顶层非 dict / sessions 非 dict / sessionId 非字符串 → 一律降级为空串。"""
         from src.domains.runtime.engine import agent as ag
 
         path = _state_path(_isolated_home)
@@ -353,10 +319,8 @@ class TestProbeSessionStateDegradation:
             assert ag._probe_session_id_load(cli) == "", payload
 
     def test_unwritable_state_dir_degrades(self, tmp_path, _isolated_home):
-        """家目录 .grape 被文件占位（makedirs 必失败）→ 读写静默失败，探活仍 ok。"""
         from src.domains.runtime.engine import agent as ag
 
-        # 用同名文件占位，使 ~/.grape 无法成为目录
         with open(os.path.join(str(_isolated_home), ".grape"), "w", encoding="utf-8") as f:
             f.write("occupied")
 
@@ -371,7 +335,6 @@ class TestProbeSessionStateDegradation:
             "initialize", "session/new", "session/prompt"]
 
     def test_save_merges_other_cli_buckets(self, tmp_path, _isolated_home):
-        """写回按 cli 分桶合并，不清掉其它引擎的持久化 id。"""
         from src.domains.runtime.engine import agent as ag
 
         _seed_state(_isolated_home, "/fake/hermes-a", "s-a")
@@ -384,7 +347,6 @@ class TestProbeSessionStateDegradation:
 
 
 class TestProbeFixedWorkspace:
-    """B：固定探针 cwd 替代 mkdtemp；正常路径不残留 <临时根>/hermes-probe-*。"""
 
     def test_fixed_workspace_used_and_kept(self, tmp_path, _isolated_home):
         import glob as _glob
@@ -404,12 +366,10 @@ class TestProbeFixedWorkspace:
         assert session_reqs, "探针未发出会话请求"
         for req in session_reqs:
             assert req["params"]["cwd"] == fixed
-        # finally 不得删除固定目录（复用会话的 cwd 必须稳定）
         assert os.path.isdir(fixed)
         assert set(_glob.glob(os.path.join(_tempfile.gettempdir(), "hermes-probe-*"))) - before == set()
 
     def test_temp_cwd_fallback_is_cleaned(self, tmp_path, _isolated_home):
-        """家目录不可写 → 回落 mkdtemp，且 finally 清理（不留 <临时根>/hermes-probe-*）。"""
         import glob as _glob
 
         from src.domains.runtime.engine import agent as ag
@@ -430,16 +390,9 @@ class TestProbeFixedWorkspace:
 
 
 class TestProbeStateInstanceScope:
-    """实例口径：探针状态文件与固定 cwd 按实例（安装根）限域。
-
-    同机多实例共用 HOME 时，机器级路径会让它们串用同一条会话与同一个 cwd；不同
-    HERMES_HOME 时第二实例每轮回落 session/new，降噪静默失效。路径由实例解析入口
-    （os_adapter.config_dir）派生后，两实例同 HOME 也必须互不可见。
-    """
 
     @staticmethod
     def _instance(tmp_path, name):
-        """带 VERSION 的安装根——与安装包布局一致（否则配置目录回落家目录）。"""
         root = tmp_path / name
         root.mkdir()
         (root / "VERSION").write_text("test\n", encoding="utf-8")
@@ -466,13 +419,11 @@ class TestProbeStateInstanceScope:
         assert workspace_b == os.path.join(inst_b, "etc", "probe-workspace")
         assert state_a != state_b
         assert workspace_a != workspace_b
-        # 两条路径都不再落在共用的家目录下
         assert not state_a.startswith(str(_isolated_home))
         assert not workspace_b.startswith(str(_isolated_home))
 
     def test_instances_do_not_read_each_others_session(self, tmp_path, monkeypatch,
                                                        _isolated_home):
-        """A 写回的 sessionId 在 B 侧读不到（否则 B 会 resume 到 A 的会话）。"""
         from src.domains.runtime.engine import agent as ag
 
         inst_a = self._instance(tmp_path, "inst-a")
@@ -487,14 +438,12 @@ class TestProbeStateInstanceScope:
         assert ag._probe_session_id_load(cli_a) == ""
         assert ag._probe_session_id_save(cli_b, "s-inst-b") is True
 
-        # 回到 A：A 自己的会话不受 B 的写入影响
         monkeypatch.setenv("RUNTIME_INSTALL_DIR", inst_a)
         assert ag._probe_session_id_load(cli_a) == "s-inst-a"
         assert ag._probe_session_id_load(cli_b) == ""
 
 
 class TestProbeIntervalDefault:
-    """D：`_PROBE_INTERVAL` 缺省 1800s（共享常量），env 覆盖语义不变。"""
 
     def test_shared_constant_is_1800(self):
         from src.domains.runtime.engine.probe_defaults import (
@@ -524,11 +473,6 @@ class TestProbeIntervalDefault:
 
 
 class TestProbeIntervalSingleSource:
-    """复审 F2：RUNTIME_PROBE_INTERVAL 解析收敛到 probe_defaults 单一函数，三面同源。
-
-    此前 worker 侧（agent.py）导入期 ``int()`` 对非法值直接 ValueError，server 侧
-    （routes/runtime.py）却回退打 warning，insight 循环（engine_probe.py）则不读 env。
-    """
 
     @staticmethod
     def _run_in_subprocess(expr, env_extra):
@@ -561,14 +505,12 @@ class TestProbeIntervalSingleSource:
             assert resolve_probe_interval_seconds() == 1800, bad
 
     def test_worker_import_survives_invalid_interval(self):
-        """worker 侧不再因非法值在导入期崩溃（复审 F2 原缺陷）。"""
         out = self._run_in_subprocess(
             "import src.domains.runtime.engine.agent as a; print(a._PROBE_INTERVAL)",
             {"RUNTIME_PROBE_INTERVAL": "abc"})
         assert out == "1800"
 
     def test_insight_loop_honors_env_override(self):
-        """insight 驱动此前不读 env（调频只达 2/3），现与 worker 同源。"""
         out = self._run_in_subprocess(
             "import src.domains.insight.observability.engine_probe as p; "
             "print(p._PROBE_INTERVAL)",

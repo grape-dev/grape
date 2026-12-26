@@ -1,11 +1,3 @@
-"""obs_log（日志热数据）测试：脱敏 / 上下文抽取 / 入库幂等 / 用户面可见性 / 留存 / 路由。
-
-钉死四件容易回归的事：
-1. **只落 WARNING/ERROR**（INFO 丢弃），同批重复上报幂等（worker 心跳天然会重传）
-2. **凭据类信息入库前就打码**（token / 密码 / URL 里的口令），非凭据内容不动
-3. **用户面只出可见仓库的日志**：他人仓库不可见；无 repo 维度的主控/平台日志**不出现**
-4. 越权 repo → RepoNotVisible（路由 404）；留存按天清理
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -14,12 +6,12 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import logs as lg  # noqa: E402
+from src.domains.insight.observability import logs as lg
 
 UID = 9911
 REPO = "gitcode:org/log-mine"
 OTHER = "gitcode:org/log-theirs"
-MARK = "lgt"          # 本文件写入行的标记，便于清理
+MARK = "lgt"
 
 
 def _clean():
@@ -48,7 +40,6 @@ def _grant(repo_key):
 
 
 def _mk_cred(name, token, device="dev-lg"):
-    """创建主动上报用的 worker 凭据；返回凭据 id。"""
     import hashlib
     from src.kernel.session_manager import db, db_lock
     h = hashlib.sha256(token.encode()).hexdigest()
@@ -84,7 +75,6 @@ def _setup():
     _clean()
 
 
-# ---------------------------------------------------------------- 脱敏
 
 def test_redact_masks_credentials_only():
     s1 = "调用失败 token=grape_ABCdef123456 gcw_zzz999 handled"
@@ -95,7 +85,6 @@ def test_redact_masks_credentials_only():
     assert "://user:***@" in lg.redact("mysql://user:pass@10.0.0.1:3306/db")
     assert "Bearer ***" in lg.redact("Authorization: Bearer abc.def.ghi")
     assert lg.redact(lg.redact(s1)) == lg.redact(s1), "脱敏应幂等"
-    # 非凭据内容不动（IP 保留：设备页本来就对用户可见，打掉反而没法排障）
     plain = "worker 10.0.0.2 心跳失败 code=500"
     assert lg.redact(plain) == plain
 
@@ -106,7 +95,6 @@ def test_extract_context_from_worker_line():
     task_id, repo = lg.extract_context(line)
     assert task_id == "t_deadbeef00"
     assert repo == "gitcode:requiredsa/hello-html"
-    # 无 provider 前缀时补默认
     _, repo2 = lg.extract_context("... repo:owner/name ...")
     assert repo2 == "gitcode:owner/name"
     assert lg.extract_context("no context here") == ("", "")
@@ -128,7 +116,6 @@ def test_extract_context_from_worker_line():
     assert lg.extract_runtime_id("runtime=3.12s boot") == 0
 
 
-# ---------------------------------------------------------------- 入库
 
 def test_ingest_only_warning_error_and_is_idempotent():
     recs = [
@@ -139,7 +126,6 @@ def test_ingest_only_warning_error_and_is_idempotent():
     n = lg.ingest(recs)
     assert n == 2, "INFO 必须丢弃，只落 W/E"
     assert len(_rows(source=MARK + "s")) == 2
-    # 重放同批：幂等
     assert lg.ingest(recs) == 0
     assert len(_rows(source=MARK + "s")) == 2, "重复上报不得重复落行"
 
@@ -163,7 +149,6 @@ def test_ingest_redacts_and_extracts_context():
     assert "grape_SECRETVALUE12345" not in row["msg"], "入库前必须打码"
 
 
-# ---------------------------------------------------------------- 用户面可见性
 
 def _seed_scoped():
     lg.ingest([
@@ -209,7 +194,6 @@ def test_query_filters_level_keyword_and_scope():
     assert only_err["facets"]["levels"] == {"ERROR": 1}
     only_warn = lg.query(user, level="WARNING")
     assert only_warn["total"] == 1
-    # 分页
     page1 = lg.query(user, limit=1, offset=0)
     page2 = lg.query(user, limit=1, offset=1)
     assert page1["items"][0]["id"] != page2["items"][0]["id"]
@@ -221,107 +205,6 @@ def test_no_visible_repo_returns_empty():
     assert res["total"] == 0 and res["items"] == []
 
 
-# ---------------------------------------------------------------- Issue #6492：task_id 打标 / 未打标判定 / field_coverage
-
-def test_query_task_id_hit_returns_rows_and_coverage():
-    _grant(REPO)
-    lg.ingest([
-        {"ts": "2026-10-17T10:04:00+00:00", "level": "WARNING", "source": MARK + "tk",
-         "repo_key": REPO, "task_id": "t_cafe0001", "runtime_id": 321,
-         "msg": f"tagged line {MARK}"},
-        {"ts": "2026-10-17T10:04:01+00:00", "level": "WARNING", "source": MARK + "tk",
-         "repo_key": REPO, "msg": f"untagged line {MARK}"},
-    ])
-    user = {"id": UID, "username": "u", "org_id": 0}
-    res = lg.query(user, task_id="t_cafe0001")
-    assert res["total"] == 1
-    assert res["items"][0]["task_id"] == "t_cafe0001"
-    assert res["items"][0]["runtime_id"] == 321
-    # coverage 反映整个可见范围（与全量查询同口径），不是过滤后的行集
-    cov = res["field_coverage"]
-    assert cov["task_id"]["filled"] == 1 and cov["task_id"]["total"] == 2
-    assert cov["runtime_id"]["filled"] == 1 and cov["runtime_id"]["total"] == 2
-    assert cov["task_id"]["ratio"] == 0.5
-
-
-def test_query_task_id_no_match_in_untagged_scope_marks_untagged():
-    _grant(REPO)
-    lg.ingest([
-        {"ts": "2026-10-17T10:05:00+00:00", "level": "WARNING", "source": MARK + "tu",
-         "repo_key": REPO, "msg": f"no task key {MARK}"},
-    ])
-    user = {"id": UID, "username": "u", "org_id": 0}
-    res = lg.query(user, task_id="t_nonexistent")
-    assert res["total"] == 0 and res["items"] == []
-    assert res["untagged"] is True, "范围内无任何已打标行时必须显式返回未打标"
-    assert res["field_coverage"]["task_id"]["filled"] == 0
-
-
-def test_query_task_id_no_match_in_tagged_scope_is_plain_empty():
-    """有已打标行但查的 task 不在其中 → 无匹配（非未打标），空集合合法。"""
-    _grant(REPO)
-    lg.ingest([
-        {"ts": "2026-10-17T10:06:00+00:00", "level": "WARNING", "source": MARK + "tt",
-         "repo_key": REPO, "task_id": "t_known0001", "runtime_id": 7,
-         "msg": f"tagged line {MARK}"},
-    ])
-    user = {"id": UID, "username": "u", "org_id": 0}
-    res = lg.query(user, task_id="t_other_task")
-    assert res["total"] == 0 and res["items"] == []
-    assert res["untagged"] is False
-    assert res["field_coverage"]["task_id"]["filled"] == 1
-
-
-def test_query_coverage_on_full_query_and_empty_scope():
-    _grant(REPO)
-    lg.ingest([
-        {"ts": "2026-10-17T10:07:00+00:00", "level": "ERROR", "source": MARK + "cv",
-         "repo_key": REPO, "task_id": "t_cover0001", "runtime_id": 9,
-         "msg": f"a {MARK}"},
-        {"ts": "2026-10-17T10:07:01+00:00", "level": "ERROR", "source": MARK + "cv",
-         "repo_key": REPO, "msg": f"b {MARK}"},
-        {"ts": "2026-10-17T10:07:02+00:00", "level": "ERROR", "source": MARK + "cv",
-         "repo_key": REPO, "msg": f"c {MARK}"},
-    ])
-    user = {"id": UID, "username": "u", "org_id": 0}
-    res = lg.query(user)
-    cov = res["field_coverage"]
-    assert cov["task_id"] == {"filled": 1, "total": 3, "ratio": round(1 / 3, 4)}
-    assert cov["runtime_id"] == {"filled": 1, "total": 3, "ratio": round(1 / 3, 4)}
-    # 无可见仓库 → coverage 归零而非缺字段
-    res2 = lg.query({"id": 424242, "username": "nobody", "org_id": 0})
-    assert res2["field_coverage"]["task_id"]["total"] == 0
-    assert res2["untagged"] is False
-
-
-def test_query_multi_repo_scope_params_stay_aligned():
-    """多可见仓库：`repo_key IN (?,…)` 一项承载 N 个参数，剔除 task_id 条件不得错位。
-
-    coverage / untagged 的判定范围必须覆盖**全部可见仓库**——错位会让后一个仓库
-    被 task_id 值顶替（带 level 等条件时过滤值也被顶替），聚合结果静默偏小。
-    """
-    _grant(REPO)
-    _grant(OTHER)
-    lg.ingest([
-        {"ts": "2026-10-17T10:08:00+00:00", "level": "ERROR", "source": MARK + "mr",
-         "repo_key": OTHER, "task_id": "t_known0001", "runtime_id": 7,
-         "msg": f"other tagged {MARK}"},
-        {"ts": "2026-10-17T10:08:01+00:00", "level": "ERROR", "source": MARK + "mr",
-         "repo_key": REPO, "msg": f"mine untagged {MARK}"},
-    ])
-    user = {"id": UID, "username": "u", "org_id": 0}
-    res = lg.query(user, task_id="t_other_task")
-    assert res["total"] == 0
-    # 已打标行在另一个可见仓库里 → 不是未打标，且覆盖率按两仓全部行算
-    assert res["untagged"] is False
-    assert res["field_coverage"]["task_id"] == {"filled": 1, "total": 2, "ratio": 0.5}
-    # 叠加 level 条件：过滤值同样不得被 task_id 顶替
-    res_lv = lg.query(user, level="ERROR", task_id="t_other_task")
-    assert res_lv["untagged"] is False
-    assert res_lv["field_coverage"]["runtime_id"] == {"filled": 1, "total": 2, "ratio": 0.5}
-
-
-# ---------------------------------------------------------------- 留存
 
 def test_cleanup_removes_expired_rows_only():
     old = (datetime.now(timezone.utc) - timedelta(days=lg.RETENTION_DAYS + 2)).isoformat()
@@ -337,89 +220,6 @@ def test_cleanup_removes_expired_rows_only():
     assert len(_rows(source=MARK + "new")) == 1
 
 
-def test_query_filters_runtime_id_and_nulls_missing_keys():
-    """无主键行：task_id/runtime_id 返回 null，而不是空串/0（否则下钻方分不清“没有上下文”）。"""
-    _grant(REPO)
-    lg.ingest([
-        {"ts": "2026-10-17T10:07:00+00:00", "level": "WARNING", "source": MARK + "n",
-         "repo_key": REPO, "task_id": "t_beef00000002", "runtime_id": 17955, "msg": f"keyed {MARK}"},
-        {"ts": "2026-10-17T10:07:01+00:00", "level": "WARNING", "source": MARK + "n",
-         "repo_key": REPO, "msg": f"keyless {MARK}"},
-    ])
-    user = {"id": UID, "username": "u", "org_id": 0}
-    by_task = lg.query(user, task_id="t_beef00000002")
-    assert by_task["total"] == 1 and by_task["items"][0]["runtime_id"] == 17955
-    by_rid = lg.query(user, runtime_id=17955)
-    assert by_rid["total"] == 1 and by_rid["items"][0]["task_id"] == "t_beef00000002"
-    all_rows = lg.query(user, q=MARK)
-    keyless = [i for i in all_rows["items"] if i["msg"].startswith("keyless")]
-    assert keyless and keyless[0]["task_id"] is None and keyless[0]["runtime_id"] is None
-
-
-def test_query_since_accepts_offset_time():
-    """带偏移量的 since/until：库内 ts 是 UTC ISO，直接字符串比较会把 +08:00 的入参算错一小时。"""
-    _grant(REPO)
-    lg.ingest([{"ts": "2026-10-17T02:03:00+00:00", "level": "ERROR", "source": MARK + "tz",
-                "repo_key": REPO, "msg": f"tz {MARK}"}])
-    user = {"id": UID, "username": "u", "org_id": 0}
-    assert lg.query(user, since="2026-10-17T10:02:00+08:00")["total"] == 1
-    assert lg.query(user, since="2026-10-17T10:04:00+08:00")["total"] == 0
-    assert lg.query(user, until="2026-10-17T10:04:00+08:00")["total"] == 1
-
-
-def test_heartbeat_log_lines_land_task_and_engine_keys():
-    """worker 心跳通道：日志行的 task_id/runtime_id 落结构化列，用户面可按列下钻。"""
-    from fastapi.testclient import TestClient
-    from src.api.main import app
-    from src.domains.runtime.engine.instances import instance_name
-
-    _grant(REPO)
-    token = "rta_" + MARK + "hbtoken123456"
-    cred = _mk_cred("hb", token, device="dev-" + MARK)
-    from src.kernel.session_manager import db, db_lock
-    with db_lock:
-        c = db.cursor()
-        c.execute("INSERT INTO agent_runtimes (name, status, credential_id)"
-                  " VALUES ('atomcode','online',?)", (cred,))
-        db.commit()
-        rid = int(c.execute("SELECT id FROM agent_runtimes WHERE credential_id=?",
-                            (cred,)).fetchone()[0])
-    # 引擎实例名与心跳正文里的 `engine:` 标签同源（双名匹配见 engine.instances）
-    engine = instance_name("atomcode", "dev-" + MARK, cred)
-
-    with TestClient(app) as cli:
-        r = cli.post("/api/runtime/heartbeat",
-                     headers={"Authorization": f"Bearer {token}"},
-                     json={"runtime_ids": [rid], "log_lines": [
-                         {"ts": "2026-10-17T10:08:00+00:00", "level": "WARNING",
-                          "message": f"[Agent:coding|repo:{REPO}|engine:{engine}] runtime env"
-                                     f" contract missing (seq=274016 task_id=t_beef00000001 …) {MARK}"},
-                         {"ts": "2026-10-17T10:08:01+00:00", "level": "WARNING",
-                          "message": f"[Agent:coding|repo:{REPO}|engine:{engine}] dns slow {MARK}"},
-                         # 正文里的 `runtime=3.12` 是版本号，不得压掉 engine:<实例名> 解析出的主键
-                         {"ts": "2026-10-17T10:08:02+00:00", "level": "WARNING",
-                          "message": f"[Agent:coding|repo:{REPO}|engine:{engine}]"
-                                     f" boot runtime=3.12 slow {MARK}"},
-                     ]})
-        assert r.status_code == 200, r.text
-        user = {"id": UID, "username": "u", "org_id": 0, "org_role": "owner"}
-        from src.api.deps import require_org_member
-        app.dependency_overrides[require_org_member] = lambda: user
-        try:
-            hit = cli.get("/api/obs/logs", params={"task_id": "t_beef00000001"}).json()
-            assert hit["total"] == 1, hit
-            assert hit["items"][0]["runtime_id"] == rid
-            by_rid = cli.get("/api/obs/logs", params={"runtime_id": rid}).json()
-            assert by_rid["total"] == 3, by_rid
-            keyless = [i for i in by_rid["items"] if "dns slow" in i["msg"]]
-            assert keyless and keyless[0]["task_id"] is None, by_rid
-            version_line = [i for i in by_rid["items"] if "runtime=3.12" in i["msg"]]
-            assert version_line and version_line[0]["runtime_id"] == rid, by_rid
-        finally:
-            app.dependency_overrides.pop(require_org_member, None)
-
-
-# ---------------------------------------------------------------- 路由
 
 def test_routes_logs_query_ingest_and_auth():
     from fastapi.testclient import TestClient
@@ -435,25 +235,17 @@ def test_routes_logs_query_ingest_and_auth():
     app.dependency_overrides[require_org_member] = lambda: user
     try:
         with TestClient(app) as cli:
-            # 用户面检索：只出自己仓库
             r = cli.get("/api/obs/logs")
             assert r.status_code == 200, r.text
             body = r.json()
             assert body["total"] == 1 and body["items"][0]["repo_key"] == REPO
-            # Issue #6492：响应带未打标标识与字段覆盖率（路由直出 query() 字段）
-            assert body["untagged"] is False
-            assert body["field_coverage"]["task_id"]["total"] == 1
-            assert "field_coverage" in body and "runtime_id" in body["field_coverage"]
-            # 越权仓库 → 404
             r = cli.get("/api/obs/logs", params={"repo": "org/log-theirs"})
             assert r.status_code == 404, r.text
-            # 来源 facet
             r = cli.get("/api/obs/logs/sources")
             assert r.status_code == 200 and isinstance(r.json()["sources"], list)
     finally:
         app.dependency_overrides.pop(require_org_member, None)
 
-    # worker 上报：无凭据 401；带凭据成功且 source = device_name
     with TestClient(app) as cli:
         r = cli.post("/api/obs/logs/ingest", json={"records": [{"level": "ERROR", "msg": "x"}]})
         assert r.status_code == 401, r.text

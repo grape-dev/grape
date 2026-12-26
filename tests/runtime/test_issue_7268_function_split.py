@@ -1,4 +1,3 @@
-"""Issue #7268：巨型函数拆分后的行数守卫与段函数最小接口契约。"""
 from __future__ import annotations
 
 import inspect
@@ -36,18 +35,15 @@ def test_a2a_dispatch_module_has_no_routes_import():
 
 
 def test_a2a_legacy_skill_fallback_path_stays_unresolved():
-    """搬移不得因模块深度变化复活 legacy 默认技能回退（#7268 R2 纯移动）。"""
     import os
     from src.domains.runtime import a2a_dispatch
 
-    # 该表达式解析到不存在的 src/configs，回退因此在 base 与 head 都不命中。
     path = os.path.join(os.path.dirname(a2a_dispatch.__file__),
                         "..", "..", "configs", "agent-skill-mapping.json")
     assert not os.path.exists(path), "legacy 默认技能回退不应在搬移后命中"
 
 
 def test_a2a_dispatch_only_touches_mgmt_public_boundary():
-    """跨域依赖只经 mgmt 域 owner public，不直连 mgmt 内部模块。"""
     from src.domains.runtime import a2a_dispatch
 
     for line in inspect.getsource(a2a_dispatch).splitlines():
@@ -58,7 +54,6 @@ def test_a2a_dispatch_only_touches_mgmt_public_boundary():
 
 
 def test_a2a_endpoint_uses_typed_deps_container():
-    """a2a 业务端点收敛为显式 ``A2ADispatchDeps`` 容器，不再用注入表/globals().get。"""
     from src.domains.runtime import a2a_dispatch
     from src.domains.runtime.routes import webhook
 

@@ -1,4 +1,3 @@
-"""S18：VCS 平台卡管理面 API（admin CRUD + 校验 + 热失效）。"""
 import json
 import uuid
 
@@ -10,7 +9,6 @@ from src.domains.runtime.vcs.platform_card import invalidate_platform_card_cache
 
 
 def _admin_client():
-    """登录 admin（默认账号由 db_setup 建的 admin/admin123，测试库专用）。"""
     from src.api.main import app
     c = TestClient(app)
     r = c.post("/api/admin/login", json={"username": "admin", "password": "admin123"})
@@ -31,14 +29,12 @@ GITEE = {"dialect": "github", "host": "gitee.com", "api_auth": "query_token"}
 
 
 def test_s18_put_capability_fields_roundtrip():
-    """S70（实弹发现）：能力位字段（issue_write_form 等整族）经 admin 保存必须回读不丢——
-    原白名单清洗丢字段 → gitee 卡落回 repo_path → 建单 404（静默降级）。"""
     _cleanup_meta()
     c = _admin_client()
     card = dict(GITEE)
     card.update({
-        "issue_write_form": "owner_param",       # D41/S61
-        "branch_create_form": "form",            # D44/S66
+        "issue_write_form": "owner_param",
+        "branch_create_form": "form",
         "user_images_base": "https://assets.gitee.com/user-images",
         "download_base": "https://gitee.com",
         "issue_search": False,
@@ -77,14 +73,12 @@ def test_s18_put_valid_card_and_hot_effect():
     r = c.put("/api/admin/vcs-platforms", json={"cards": {"gitee": GITEE}})
     assert r.status_code == 200, r.text
     assert r.json()["cards"] == ["gitee"]
-    # 热失效：无需重启即可取到
     assert get_platform_card("gitee") is not None
     assert get_platform_card("gitee").host == "gitee.com"
-    # S83：meta 清除后 gitee 回落文件内置默认（不再是 config-only 消失）
     _cleanup_meta()
     _g = get_platform_card("gitee")
     assert _g is not None and _g.host == "gitee.com"
-    assert _g.issue_write_form == "owner_param"  # 文件能力位完整
+    assert _g.issue_write_form == "owner_param"
 
 
 def test_s18_put_invalid_card_rejected_with_errors():
@@ -98,7 +92,6 @@ def test_s18_put_invalid_card_rejected_with_errors():
     errs = r.json()["detail"]["errors"]
     assert any("bad1" in e and "dialect" in e for e in errs)
     assert any("bad2" in e and "token_env" in e for e in errs)
-    # 非法卡未落库
     assert get_platform_card("bad1") is None
     _cleanup_meta()
 

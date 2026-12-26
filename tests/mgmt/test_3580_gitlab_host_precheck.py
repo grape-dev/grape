@@ -1,18 +1,11 @@
-"""Issue #3580 / PR #1854 对齐：GitLab 托管前置校验与归属冲突（G1/G2 方案 A）。
-
-锁两件事：
-1. `_gitlab_host_precheck` 走 provider 端口——GitLab /user 只有 username（无 login），
-   校验不能退回 v5 的 `login` 语义；非成员/非 Maintainer → 403，身份取不到 → 502。
-2. `_host_owner_conflict`：仓库已被他人/他组织托管 → 403；同用户/同组织重入放行。
-"""
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
-import src.domains.mgmt.vcs as _vcs_mod  # create_provider 现居此模块
-from fastapi import HTTPException  # noqa: E402
+import pytest
+import src.domains.mgmt.vcs as _vcs_mod
+from fastapi import HTTPException
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -45,7 +38,6 @@ def _patch_provider(monkeypatch, prov):
 
 
 def test_precheck_owner_uses_username_field(monkeypatch):
-    """GitLab /user 返回 username（无 login）→ 仓库 owner 本人直接放行，不查成员权限。"""
     from src.domains.mgmt.routes.repos import _gitlab_host_precheck
 
     prov = _Prov(info={"id": 10000001, "username": "account-a"})
@@ -76,7 +68,6 @@ def test_precheck_maintainer_passes(monkeypatch):
 
 
 def test_precheck_no_member_row_403(monkeypatch):
-    """非成员：get_collaborator_permission 返回 None（GitLab 404 语义）→ 403。"""
     from src.domains.mgmt.routes.repos import _gitlab_host_precheck
 
     prov = _Prov(info={"id": 1, "username": "someone"}, perm=None)
@@ -101,14 +92,13 @@ def test_precheck_identity_failure_502(monkeypatch):
 def test_precheck_empty_username_502(monkeypatch):
     from src.domains.mgmt.routes.repos import _gitlab_host_precheck
 
-    prov = _Prov(info={"id": 1})          # 上游无 username/login
+    prov = _Prov(info={"id": 1})
     _patch_provider(monkeypatch, prov)
     with pytest.raises(HTTPException) as ei:
         _gitlab_host_precheck("gitlab", "account-a", "hello-fastapi-2", "tok")
     assert ei.value.status_code == 502
 
 
-# ---- G2：归属冲突 ----
 
 def _seed_row(repo_key, host_user_id="", org_id=""):
     from src.kernel.session_manager import db, db_lock
@@ -150,7 +140,7 @@ def test_owner_conflict_same_user_ok():
     rk = "gitlab:account-a/conflict-b"
     _seed_row(rk, host_user_id="33")
     try:
-        _host_owner_conflict(rk, {"id": 33}, "")      # 幂等重入不拦
+        _host_owner_conflict(rk, {"id": 33}, "")
     finally:
         _drop_row(rk)
 

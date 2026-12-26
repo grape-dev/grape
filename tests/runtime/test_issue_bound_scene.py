@@ -1,23 +1,12 @@
-"""Issue #681: 推荐入口判定换用 get_issue_bound_scene（真实绑定专用）测试。
-
-三态覆盖：
-1. 无真实绑定 + 有 dev_scene → ("", 0)，应走智能推荐（不被 dev_scene 短路）
-2. 有真实绑定（issue 表 / issue_state.scene_id）→ 跳过推荐
-3. 无真实绑定 + 无 dev_scene → ("", 0)，应走智能推荐（行为不变）
-
-回归：
-- issue-415 展示回退：get_issue_scene 仍回退 dev_scene（展示/A2A 语义保留）
-- event_pipeline 推荐入口判定使用 get_issue_bound_scene（mock 验证）
-"""
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
-from unittest.mock import patch, MagicMock  # noqa: E402
+import pytest
+from unittest.mock import patch, MagicMock
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 REPO = "gitcode:o/r681"
 
@@ -73,7 +62,6 @@ def _set_repo_scene(scene_id):
 
 class TestGetIssueBoundScene:
     def test_no_binding_with_dev_scene_returns_empty(self):
-        """三态 1：无真实绑定 + 有 dev_scene → ("", 0)（应走智能推荐）。"""
         from src.api.session_store import get_issue_bound_scene
         _set_repo_scene("custom-dev-scene")
         _add_issue(801, scene_id="")
@@ -83,7 +71,6 @@ class TestGetIssueBoundScene:
         assert uid == 0
 
     def test_issue_table_binding_skips_recommend(self):
-        """三态 2a：issue 表 scene_id 真实绑定 → 返回该场景（跳过推荐）。"""
         from src.api.session_store import get_issue_bound_scene
         _set_repo_scene("custom-dev-scene")
         _add_issue(802, scene_id="real-scene")
@@ -92,7 +79,6 @@ class TestGetIssueBoundScene:
         assert scene == "real-scene"
 
     def test_issue_state_binding_skips_recommend(self):
-        """三态 2b：issue_state.scene_id 真实绑定（无 issue 行的过渡期数据）→ 跳过推荐。"""
         from src.api.session_store import get_issue_bound_scene
         _set_repo_scene("custom-dev-scene")
         _add_issue_state(803, "state-scene")
@@ -101,7 +87,6 @@ class TestGetIssueBoundScene:
         assert scene == "state-scene"
 
     def test_issue_state_layer_used_when_no_issue_row(self):
-        """issue 行存在（Phase C3 权威）→ issue_state 层不参与，issue 表 scene 生效。"""
         from src.api.session_store import get_issue_bound_scene
         _add_issue(804, scene_id="table-scene")
         _add_issue_state(804, "state-scene")
@@ -109,7 +94,6 @@ class TestGetIssueBoundScene:
         assert scene == "table-scene"
 
     def test_no_binding_no_dev_scene_returns_empty(self):
-        """三态 3：无真实绑定 + 无 dev_scene → ("", 0)（行为不变，走推荐）。"""
         from src.api.session_store import get_issue_bound_scene
         _add_issue(805, scene_id="")
         with patch("src.domains.mgmt.user.db.get_repo_scene", return_value=""):
@@ -118,7 +102,6 @@ class TestGetIssueBoundScene:
         assert uid == 0
 
     def test_unknown_issue_returns_empty(self):
-        """issue 不存在 + 有 dev_scene → ("", 0)（不回退）。"""
         from src.api.session_store import get_issue_bound_scene
         _set_repo_scene("custom-dev-scene")
         with patch("src.domains.mgmt.user.db.get_repo_scene", return_value="custom-dev-scene"):
@@ -127,14 +110,12 @@ class TestGetIssueBoundScene:
         assert uid == 0
 
     def test_pr_subscription_pseudo_id_parsed(self):
-        """PR 订阅伪 issue_id：场景 ID 编码在伪 id 内，视为真实绑定。"""
         from src.api.session_store import get_issue_bound_scene
         scene, _ = get_issue_bound_scene(REPO, "#pr_42_scene-xyz")
         assert scene == "scene-xyz"
 
 
 class TestGetIssueSceneRegression415:
-    """回归 issue-415：get_issue_scene 展示回退 dev_scene 语义保留。"""
 
     def test_get_issue_scene_still_falls_back_to_dev_scene(self):
         from src.api.session_store import get_issue_scene
@@ -155,10 +136,6 @@ class TestGetIssueSceneRegression415:
 
 
 class TestPipelineRecommendEntry:
-    """event_pipeline issue_opened 推荐入口判定使用 get_issue_bound_scene（#681 核心）。
-
-    harness 对齐 tests/test_bot_opened_recommend.py（session 级 token + 引擎广播派发 mock）。
-    """
 
     @staticmethod
     def _dispatch_patches():
@@ -207,7 +184,6 @@ class TestPipelineRecommendEntry:
                                account="o/r681", repo_key_override="o/r681")
 
     def test_entry_dev_scene_not_short_circuit_recommend(self):
-        """无真实绑定 + 有 dev_scene → 入口判定仍走推荐（#681 核心修复）。"""
         _set_repo_scene("custom-dev-scene")
         _add_issue(821, scene_id="")
         captured, patches = self._dispatch_patches()
@@ -223,7 +199,6 @@ class TestPipelineRecommendEntry:
             "有 dev_scene 但无真实绑定 → 不跳过推荐（get_issue_bound_scene 判定）"
 
     def test_task_center_created_issue_skips_recommend(self):
-        """Task Center 建单（创建时已写 issue 表 scene_id）→ 命中真实绑定 → 跳过推荐。"""
         _set_repo_scene("custom-dev-scene")
         _add_issue(831, scene_id="task-center-scene")
         captured, patches = self._dispatch_patches()
@@ -238,7 +213,6 @@ class TestPipelineRecommendEntry:
             "issue 表 scene_id 真实绑定 → 跳过推荐（Task Center 行为不变）"
 
     def test_no_dev_scene_behavior_unchanged(self):
-        """无真实绑定 + 无 dev_scene → 走推荐（未配 dev_scene 的仓行为不变）。"""
         _add_issue(841, scene_id="")
         captured, patches = self._dispatch_patches()
         from contextlib import ExitStack

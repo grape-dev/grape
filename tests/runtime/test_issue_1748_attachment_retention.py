@@ -1,10 +1,3 @@
-"""Issue #1748 补充：自动转存附件的回收判定 + #315 注入缓存按评论隔离。
-
-背景（主人验收 #1748 时提出的疑虑，实测确认两条）：
-1. 清理链条是死代码：_cleanup_issue_attachments 全仓无调用点，附件只增不减。
-2. #315 的注入缓存键是 (repo_key, issue_num)，同 issue 第二条评论会命中上一条缓存
-   → 新评论的图被静默漏采。
-"""
 import os
 import sys
 
@@ -18,13 +11,10 @@ REPO_KEY = "gitcode:acme-org/demo"
 
 
 def test_auto_transferred_name_matrix():
-    """只认平台自动转存的文件名形态；用户手工命名不误伤。"""
     assert ic._is_auto_transferred_attachment("user-image-1.png")
     assert ic._is_auto_transferred_attachment("user-attachment-3.mp4")
-    # #1748：固定前缀 + UUID（MR !1145 Informational-2：不再靠 32hex 形态启发式）
     assert ic._is_auto_transferred_attachment(
         "user-attachment-c311ec5f5d4744448b0fc6bc77a59559.mp4")
-    # 用户手工上传：没有平台前缀一律保留（含恰好 32 位十六进制 + 媒体扩展名的名字）
     assert not ic._is_auto_transferred_attachment("设计评审截图.png")
     assert not ic._is_auto_transferred_attachment("report.pdf")
     assert not ic._is_auto_transferred_attachment("c311ec5f5d4744448b0fc6bc77a59559.mp4")
@@ -34,7 +24,6 @@ def test_auto_transferred_name_matrix():
 
 
 def test_cleanup_removes_only_auto_transferred_local(tmp_path, monkeypatch):
-    """本地存储：只删自动转存副本，用户手工附件留存。"""
     issue_dir = tmp_path / "issue_attachments" / "acme-org" / "demo" / "7"
     issue_dir.mkdir(parents=True)
     for name in ("user-image-1.png", "user-image-2.jpg",
@@ -53,7 +42,6 @@ def test_cleanup_removes_only_auto_transferred_local(tmp_path, monkeypatch):
 
 
 def test_cleanup_swallows_errors(monkeypatch):
-    """清理失败不能影响关闭流程。"""
     def boom(*_a, **_k):
         raise RuntimeError("obs down")
     monkeypatch.setattr("src.domains.runtime.storage.get_storage", boom)
@@ -61,7 +49,6 @@ def test_cleanup_swallows_errors(monkeypatch):
 
 
 def test_confirm_done_invokes_cleanup(monkeypatch):
-    """issue 确认完成 → 触达回收（而不是像旧死代码那样无人调用）。"""
     calls = []
     monkeypatch.setattr(ic, "_cleanup_auto_transferred_attachments",
                         lambda repo_key, num: calls.append((repo_key, num)) or 0)
@@ -71,7 +58,6 @@ def test_confirm_done_invokes_cleanup(monkeypatch):
 
 
 def test_315_cache_isolated_per_comment(monkeypatch):
-    """同一 issue 的两条不同评论各采一次；同一条评论重复调用仍只采一次。"""
     seen = []
 
     def fake_collect(owner, repo, issue_number, texts, repo_key=""):

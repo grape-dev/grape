@@ -1,4 +1,3 @@
-"""跨域写基础设施单测：幂等、失败补偿、重试、死信。"""
 import pytest
 
 from src.kernel import cross_write as cw
@@ -34,7 +33,7 @@ def test_submit_duplicate_key_does_not_reapply():
     cw.submit("runtime", "test_action", "k2", {}, fn)
     out2 = cw.submit("runtime", "test_action", "k2", {}, fn)
     assert out2["status"] == "duplicate"
-    assert calls["n"] == 1          # 没有重复执行
+    assert calls["n"] == 1
 
 
 def test_submit_failure_recorded():
@@ -52,7 +51,6 @@ def test_drain_retries_and_applies():
         raise RuntimeError("first attempt fails")
 
     cw.submit("runtime", "retry_action", "k4", {"x": 2}, boom)
-    # 让 next_retry_at 到点
     from src.kernel.session_manager import db
     db.cursor().execute(f"UPDATE {cw.LOG_TABLE} SET next_retry_at=0 WHERE idempotency_key='k4'")
 
@@ -105,18 +103,15 @@ def test_unique_key_keeps_prefix_and_differs_per_call():
 
 
 def test_content_key_dedupes_forever_unique_key_does_not():
-    """状态往复（置 A → 清空 → 再置 A）必须能重放：内容键会被永久去重，唯一键不会。"""
     calls = {"n": 0}
 
     def fn():
         calls["n"] += 1
 
-    # 内容键：第二次同键直接 duplicate，不再执行
     cw.submit("runtime", "state_set", "state:u1:A", {}, fn)
     assert cw.submit("runtime", "state_set", "state:u1:A", {}, fn)["status"] == "duplicate"
     assert calls["n"] == 1
 
-    # 唯一键：每次都提交（幂等由目标原语负责）
     cw.submit("runtime", "state_set", cw.unique_key("state:u1:A"), {}, fn)
     cw.submit("runtime", "state_set", cw.unique_key("state:u1:A"), {}, fn)
     assert calls["n"] == 3

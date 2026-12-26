@@ -1,13 +1,3 @@
-"""Issue #6132：ENOSPC/EDQUOT/EIO 在基线/建树阶段被识别为独立磁盘/容量错误码。
-
-覆盖 Spec 验收：
-- `classify_repo_base_error` 对 ENOSPC/EDQUOT/EIO 返回 `GIT_DISK_FULL`，网络用例不回归；
-- `worktree_add` 容量失败 → `WORKSPACE_NO_SPACE`（不再冒充 WORKSPACE_WORKTREE_CONFLICT）；
-- 磁盘类 failure_info 恒归 WorkspaceSetupError + phase=workspace，保留 upstream_error_type；
-- ENOSPC 不纳入只读判据（只读降级行为不变）；
-- 一次容量失败后 runtime 冷却期内 claim_allowed=False；
-- task_failed.detail 前 200 字含 error_code / error_type / errno 原文。
-"""
 import errno
 import subprocess
 import uuid
@@ -103,8 +93,6 @@ class TestEventsDetail:
         assert "No space left on device" in detail
 
     def test_non_capacity_detail_keeps_existing_contract(self):
-        # 既有契约：非容量结构化错误不得被加 error_code 前缀
-        # （tests/insight/test_obs_events_view.py::test_failed_task_errors_dict_entries_do_not_500）。
         detail = events_view._task_failed_detail(
             [{"error_code": "E_NET", "message": "conn refused",
               "localized_message": "网络中断"}],
@@ -112,9 +100,6 @@ class TestEventsDetail:
         assert detail in ("conn refused", "网络中断"), detail
 
 
-# ---------------------------------------------------------------------------
-# runtime 容量标记（复用 backend_health 熔断 / 认领排除）
-# ---------------------------------------------------------------------------
 
 def _insert_credential():
     name = f"cred-6132-{uuid.uuid4().hex[:8]}"
@@ -182,7 +167,6 @@ def test_note_capacity_failure_from_service_marks_runtime(monkeypatch):
             error="[workspace_unavailable] fatal: No space left on device error_code=GIT_DISK_FULL")
         assert out
         assert backend_health.claim_allowed(rid) is False
-        # 非容量失败不打容量标记
         assert service._note_capacity_failure(
             {"id": "t_6132", "runtime_id": rid}, error="HTTP/2 stream error") == {}
     finally:
@@ -190,8 +174,6 @@ def test_note_capacity_failure_from_service_marks_runtime(monkeypatch):
 
 
 def test_note_capacity_failure_recognizes_worker_error_code_text(monkeypatch):
-    """worker 返回体只带 `_error` 文本（含 error_code=WORKSPACE_NO_SPACE）时，
-    顶层 error_code 形参为空，容量标记仍须落盘（Spec-2 回归）。"""
     monkeypatch.setattr(backend_health, "CAPACITY_COOLDOWN_SECONDS", 600)
     monkeypatch.setattr(backend_health, "CAPACITY_COOLDOWN_MAX_SECONDS", 600)
     cid = _insert_credential()
@@ -207,9 +189,6 @@ def test_note_capacity_failure_recognizes_worker_error_code_text(monkeypatch):
         _cleanup(cid)
 
 
-# ---------------------------------------------------------------------------
-# worktree add 阶段容量码（真实本地 git，零网络）
-# ---------------------------------------------------------------------------
 
 REPO = "gitcode:issue6132/repo"
 

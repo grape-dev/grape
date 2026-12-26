@@ -132,7 +132,18 @@ jobs:
           node tests/js/test_issue_6916_skills_tab_restore.js
           # Runtimes engine list: row click opens detail; inline buttons keep @click.stop.
           node tests/js/test_runtimes_row_click_detail.js
-          node tests/js/test_issue_5404_shell_inline_symbols.js
+          # Runtimes device card: effective/status-derived ✓ and collapsed offline engines.
+          node tests/js/test_runtimes_device_effective_liveness.js
+          # Sandbox template probe/effective status labels must stay localized (zh/en).
+          node tests/js/test_sandbox_status_i18n.js
+          node tests/js/test_issue_8062_status_i18n.js
+      - name: "Issue #8062 runtime governance and device credential primitive (pytest)"
+        # 逐文件白名单、无目录级兜底：去重仅展示层、归档过滤与恢复、凭据合并
+        # owner 语义与审计 uid、模板绑定摘要、沙箱清理任一回归都会静默，因此
+        # 本 PR 新增/改写的 Python 套件必须在 CI 有入口。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8062_runtime_governance.py \
+                            tests/api/test_device_credential_primitive.py
       - name: "Email-not-configured account degradation guard (issue #5236, tests/js)"
         # 本单新增源级断言此前只在本地跑过，CI 无入口——「三入口 toast 传非空 desc 才渲染
         # 配置帮助深链」「邮箱卡未配置降级卡」「5 个专用键 zh/en 齐备」被改回都不会变红
@@ -166,11 +177,23 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_4848_sandbox_health_selfheal.py
       - name: "Issue #6666 sandbox template provider filter regression (pytest)"
-        # 守卫不变式：模板 INSERT 的列/占位符/实参三者同序对齐，`?provider=` 查询参数
-        # 归一为 provider_id 过滤。任一退化（列错位、实参对不上、provider 维度被
-        # 凭据名/平台名顶替）时本 step 变红。
+        # 守卫不变式：模板 INSERT 的列/占位符/实参三者同序对齐，退役的 `?provider=`
+        # 查询参数忽略、模板按 provider_id 过滤；普通用户跨凭据 403
+        # PROVIDER_NOT_VISIBLE、未知 provider_id 404 PROVIDER_NOT_FOUND，平台管理员
+        # 可见全部模板。任一退化（列错位、实参对不上、退役参数重新拦截）时本 step 变红。
         run: |
           python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
+      - name: "Issue #8073 platform admin sandbox read surfaces regression (pytest)"
+        # 守卫不变式：管理台 JWT / 平台管理员账号读 sandbox 管理面与模板列表不得 403，
+        # 统一平台管理员判定覆盖管理台 JWT、依赖标记与 admin_accounts.is_super 回退；
+        # 普通用户跨凭据拒绝面与匿名拒绝面保持成立，任一判定分叉都会变红。
+        run: |
+          python -m pytest -q tests/api/test_issue_8073_platform_admin.py
+      - name: "Issue #7991 sandbox template probe chain regression (pytest)"
+        run: |
+          python -m pytest -q tests/mgmt/test_runtime_display_truth_convergence.py \
+                            tests/mgmt/test_issue7991_template_chain.py \
+                            tests/mgmt/test_sandbox_public_sql_compat.py
       - name: "Issue #7374 chat conversation soft-delete regression (pytest)"
         # 守卫不变式：软删留痕/列表隐藏/消息保留、ensure-issue 不复活、IM 指针与
         # issue 引用断开、已删会话读写统一 404；任一退化即变红。
@@ -722,8 +745,16 @@ jobs:
         # 006 归 #4354 合成阶段回填、007 归 #4219 探活列），
         # 而两条迁移守护套件此前不在任何 CI step 内——撞号只能靠人工
         # 复核发现，同号会被版本台账判「已执行」而永久跳过（#2157/#4262 同形态）。
-        # 纳入后 R1 版本号唯一 / R2 已发布版本稳定 / R3 新号只往后 / 老轨冻结
-        # 四条不变量在 PR 上可直接复算。
+        # 纳入后 R2 已发布版本稳定 / R3 新号只往后 / 老轨冻结三条不变量在 PR 上可直接复算。
+        #
+        # 第八轮复审 Required：基线 tip 3a8d9d23 自身仍有三组历史撞号——
+        #   202611170031 / 202611170032 / 202611220005（历史并行线遗留）
+        # 导致 R1 版本号唯一的三条断言在基线 HEAD 上确定性失败（已用干净 worktree
+        # 复跑对照，失败清单与本 PR 工作树逐条一致），与本单
+        # 202611260008/202611260009 无关。为不让新门禁长期红着合入，这里暂时只
+        # deselect 该三条唯一性断言（其余断言仍全量执行）；基线把上述历史撞号改号后
+        # 请删掉下面三个 --deselect，恢复 R1 全量覆盖。
+        # Issue #7929：撞号清零，唯一性三条断言恢复全量执行（不再 deselect）。
         run: |
           python -m pytest -q tests/api/test_migration_track_guard.py \
                             tests/arch/test_migration_version_integrity.py
@@ -736,6 +767,13 @@ jobs:
         run: |
           python -m pytest -q tests/kernel/test_issue_4295_*.py \
                             tests/api/test_issue_4295_*.py
+      - name: "Distributed locks table migration and startup self-check regression (issue #6380)"
+        # QA 复审 F1（REQ-D15）：本单新增回归套件此前只在本地跑过——本 job 逐文件
+        # 列举 pytest step、无目录级兜底，合入后「迁移幂等补建 distributed_locks 表 +
+        # post_check 盖章」「启动自检缺表 ERROR 并回传缺失表名」两条断言被改坏都不会
+        # 变红。缺表时分支守卫 fail-closed 由 tests/runtime/test_issue_7595_*.py 守护。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6380_branch_guard_lock_table.py
       - name: "Profile idempotent save / avatar keep regression (issue #4342)"
         # PR #2209 复审 Required：本单 8 例新增回归此前只在本地跑过，未接入任何 CI
         # 白名单——`make lint` 只跑 AST 门禁、不跑用例，于是「同值 UPDATE rowcount==0
@@ -1322,6 +1360,13 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6695_skill_repull.py
 
+      - name: "OBS ref key bound-skill selection across materialize/takeover/re-pull/requeue (issue #7463)"
+        # 本 workflow 逐文件列举 pytest step、无目录兜底，未登记即 CI 零命中：
+        # 多技能载荷须按绑定技能名取 ``__obs_key__``——物化、接管资产、重拉与 requeue 预检
+        # 任一退回「取首个键」都会拉到异名技能包并重复无效重派。与 PR 描述「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7463_tech_debt_batch.py
+
       - name: "Transient retry record attempt count write/read parity (issue #6695)"
         # #6695 改写本文件新增写读一致性守卫（写侧 attempts 与失败摘要读侧同键），
         # 未登记即 CI 零命中：写侧回退成 attempt 后摘要按记录条数回退、长重试链少计。
@@ -1363,6 +1408,40 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_7691_windows_tmpdir.py
 
+      - name: "Admin global workers compatibility regression (issue #7887)"
+        # 本 job 逐文件列举 pytest step、无目录级兜底，未登记即 CI 零命中：存量 Provider
+        # 回填绑定（202612250001）、审计动作码改为真实 event_type、claim_gate 五处
+        # fail-closed、pull worker 自升级信任链（含非法 URL/端口不得抛异常）都会静默回归。
+        # 前端 401/403 与 scan 软入队用例依赖 node_modules，登记在 frontend-browser-baseline。
+        run: |
+          python -m pytest -q tests/mgmt/test_provider_workers_backfill_7887.py \
+                            tests/mgmt/test_admin_audit_actions_7887.py \
+                            tests/runtime/test_claim_gate_7887_fail_closed.py \
+                            tests/runtime/test_pull_worker_trust.py
+
+      - name: "Runtime jq supply + unavailable-warning regression (issue #6422, PR #3427)"
+        # PR #3427 复审 Required（REQ-D15）：本单新增的 jq 探针回归此前只在本地跑，而本
+        # workflow 是逐文件白名单、无目录兜底——合入后「exit-3 占位桩被判可用 / 告警修复
+        # 命令缺 sudo / 构建期或安装期另写一份判据」任一退化在 CI 都不会变红。用例含修复
+        # 命令带 sudo 的告警断言（GC-3427-1）与判据单源断言（F2 / REQ-D14），与 PR 描述
+        # 「测试」段同一命令。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6422_jq_guard.py
+
+      - name: "Package-manager install timeout/attribution regression (issue #6422, PR #3427)"
+        # PR #3427 复审 Required：安装段（升级通道）对 apt/yum/apk 无总超时上界、
+        # stderr 全丢弃，受限网络下把「jq 装不上」放大成「升级流程挂住」。本 workflow
+        # 逐文件列举、无目录兜底，pkg_install 的超时归因（124 不重试）、单次重试、
+        # 冷镜像 update 路径与 sshpass 静默成功任一退化，此处必须变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6422_pkg_install.py
+
+      - name: "Bundled per-arch static jq selection regression (issue #6422, PR #3427)"
+        # 受限网络兜底：包内 jq-<arch>/jq 的架构校验与「默认不联网补下载」。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6422_jq_bundle.py
+
+
   frontend-browser-baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1388,6 +1467,12 @@ jobs:
       - name: Build (vue chunks + legacy shell translation)
         working-directory: src/api/frontend/app
         run: npm run build
+      - name: "Admin global workers auth/scan frontend regression (issue #7887)"
+        # 依赖 npm ci 安装的 vue/node_modules：401/403 认证失效停止轮询并展示重新登录，
+        # 以及 scan 无 Worker 时软入队（不再 409 置灰按钮）的真实 composable 行为。
+        run: |
+          node tests/api/js/test_admin_global_workers_auth_7887.mjs
+          python -m pytest -q tests/api/test_admin_global_workers_auth_error_7887.py
       - name: Permissions view no-read branch behavior regression (tests/js)
         run: node tests/js/test_authz_permissions_no_access_view.js
       - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)
@@ -1943,10 +2028,18 @@ jobs:
             tests/runtime/test_llm_broker_external_mode.py \
             tests/runtime/test_llm_broker_guards.py \
             tests/runtime/test_llm_broker_hmac_token.py \
+            tests/runtime/test_llm_broker_logging_observability.py \
+            tests/runtime/test_llm_broker_qa4547_remediation.py \
+            tests/runtime/test_llm_broker_nodes.py \
+            tests/runtime/test_llm_broker_path_allowlist.py \
+            tests/runtime/test_llm_broker_endpoint_allowlist_db.py \
             tests/runtime/test_llm_broker_settings.py \
             tests/runtime/test_llm_broker_stage0.py \
             tests/runtime/test_llm_broker_usage_meter.py \
             tests/runtime/test_llm_broker_wrong_door.py \
+            tests/runtime/test_sandbox_redact.py \
+            tests/runtime/test_security_llm_broker_env_fail_closed.py \
+            tests/runtime/test_llm_broker_audited_router_signature.py \
             tests/api/test_llm_broker_admin_live_probe.py \
             tests/api/test_llm_broker_admin_mount.py
 

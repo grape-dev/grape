@@ -1,8 +1,3 @@
-"""执行模式 auto 路由测试（execution-mode-auto-routing-design.md §五 / §3.1 / §3.6）
-
-覆盖：runtime_execution_kind 宿主推导、未绑定/离线/吊销兜底、强制模式覆盖、
-auto 下 pipeline 入队与本地执行、chat 配置 runtime_id 透出。
-"""
 import json, os, uuid
 from datetime import datetime, timezone
 
@@ -21,8 +16,6 @@ def _clean():
         c.execute("DELETE FROM events WHERE repo_key LIKE 'test_%' OR repo_key LIKE 'gitcode:test_%' OR repo_key LIKE 'gitcode:org/test%' OR repo_key LIKE 'gitcode:org/pipeline-test%' OR repo_key LIKE 'gitcode:owner/repo%' OR repo_key LIKE 'owner/repo%'")
         c.execute("DELETE FROM devops_agent_session WHERE repo_key LIKE 'gitcode:owner/repo%' OR repo_key LIKE 'owner/repo%'")
         c.execute("DELETE FROM issue_state WHERE repo_key LIKE 'gitcode:owner/repo%'")
-        # 引擎隔离：清掉全部远端/全局引擎（保留本机 credential_id=0 兜底），
-        # 避免其他测试残留的全局引擎被 pick_engine 选中导致执行模式不确定（随机顺序 flaky）
         c.execute("DELETE FROM agent_runtimes WHERE credential_id>0")
         c.execute("DELETE FROM runtime_credentials")
         db.commit()
@@ -95,7 +88,6 @@ class TestRuntimeExecutionKind:
         rid = _seed_runtime("__auto_force", cid, last_seen_at=_now_iso())
         os.environ["DEVOPS_EXECUTION_MODE"] = "queue_remote"
         assert runtime_execution_kind(rid) == EXEC_MODE_REMOTE
-        # queue_local 已废除：历史强制值按本机 direct 处理（engine-selection-design.md v2）
         os.environ["DEVOPS_EXECUTION_MODE"] = "queue_local"
         assert runtime_execution_kind(rid) == EXEC_MODE_DIRECT
 
@@ -140,8 +132,6 @@ class TestAutoPipelineRouting:
         assert tasks >= 1, "auto + 远端绑定应入队 agent_tasks"
 
     def test_auto_local_binding_enqueues_for_local_claimer(self):
-        """Phase 3（#699）：auto + 本地绑定不再就地执行，改为确定性入队（status=queued，
-        runtime_id=本机引擎），由 local_claimer 确定性认领后经 direct_executor 执行。"""
         rid = _seed_runtime("__auto_pipe_local", 0)
         self._bind_session("issue", rid)
         raw = json.dumps(_evt_body()).encode()
@@ -156,7 +146,6 @@ class TestAutoPipelineRouting:
 
 
 class TestChatConfigRuntimeId:
-    """Chat 特化（§3.6）：get_chat_config 透出 runtime_id，未绑定默认 direct。"""
 
     def setup_method(self):
         _clean()

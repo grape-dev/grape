@@ -1,31 +1,3 @@
-"""进程级锁观测与任务级锁（Issue #3927）。
-
-背景：`db_lock` / `owner_lock("runtime")` 是进程级单锁，complete 终态写与后台
-health refresh 会长时间持锁（17–50s），把 claim/heartbeat/tags 全部堵在锁外。
-本模块提供四件事，供各调用点按需组合：
-
-1. `InstrumentedLock`：兼容 `threading.RLock` 用法（`with` / `acquire` / `release`
-   / `locked` / 可重入）的观测包装。等待/持锁超过阈值时打印对应栈并记入按
-   `(lock, owner)` 维度的指标；不改变锁语义。慢等待日志同时给出**等待方栈**
-   （waiter_stack）与**上一持锁方栈**（holder_stack(previous)），避免排障
-   "谁持锁 17–50s"被指错方向（Issue #3927 审查 Optional 修正）。
-2. `lock_owner(label)`：ContextVar 标记当前临界区的 owner（如 `complete`、
-   `refresh:runtime`），日志/指标按 owner 归因。
-3. `task_lock(task_id)`：任务级锁 `t_<task_id>`（弱引用式引用计数回收），
-   同一任务串行、跨任务互不阻塞。
-4. `event_lock(seq)`：事件终态保护锁 `t_ev:<seq>`（引用计数回收）。Issue #3927
-   审查 R1：**所有终态写者**（含不带 task_id 的判死/回收/接管面）统一按事件
-   维度取锁，`SELECT status → UPDATE` 恢复原子；task_id 仅作归因与同任务附加串行。
-
-指标基数有界（Issue #3927 审查 R3）：锁名用粗粒度常量（`task_lock` / `event_lock`），
-owner 尾段实体 id（task uuid / seq / runtime id）在**指标层**折叠为 `prefix:*`
-（日志仍打印完整 owner）；`(lock, owner)` 条目数受 `LOCK_METRICS_MAX_ENTRIES`
-（默认 512）约束，超限折叠进 `(lock, "__overflow__")` 桶——长稳进程不再无界增长，
-Prometheus `grape_lock_slow_total{lock,owner,kind}` 标签基数不再随任务数爆炸。
-
-指标通过 `lock_metrics_snapshot()` 查询（进程内），并在安装 prometheus_client 时
-额外导出 `grape_lock_slow_total{lock,owner,kind}` 计数器（owner 同样粗化）。
-"""
 from __future__ import annotations
 
 import contextvars
@@ -51,8 +23,6 @@ _prom_ready = False
 _prom_counter = None
 _prom_guard = threading.Lock()
 
-# 尾段含数字（task uuid / seq / runtime id 等实体 id）→ 指标层折叠为 prefix:*。
-# 仅作用于指标/Prometheus 标签；日志仍输出完整 owner 便于归因。
 _DIGIT_RE = re.compile(r"\d")
 
 
@@ -76,7 +46,6 @@ def current_owner() -> str:
 
 @contextmanager
 def lock_owner(label: str):
-    """在临界区内标记 owner；异常/嵌套均安全恢复。"""
     token = _OWNER.set(str(label or "unlabeled"))
     try:
         yield
@@ -85,7 +54,6 @@ def lock_owner(label: str):
 
 
 def _coarse_owner(owner: str) -> str:
-    """指标用 owner 粗化：尾段含实体 id 数字 → `prefix:*`（基数有界）。"""
     if not owner:
         return "unlabeled"
     head, sep, tail = owner.rpartition(":")
@@ -104,8 +72,6 @@ def _metrics_entry(lock_name: str, owner: str) -> dict:
         entry = _metrics.get(key)
         if entry is None:
             if len(_metrics) >= _metrics_max_entries():
-                # R3：容量上限。新键折叠进该 lock 的 __overflow__ 桶，防长稳进程
-                # 指标字典无界增长（每把锁名至多多一个桶，总数仍有界）。
                 key = (key[0], _METRICS_OVERFLOW_OWNER)
                 entry = _metrics.get(key)
                 if entry is None:
@@ -133,7 +99,6 @@ def _new_metrics_entry(key: tuple[str, str]) -> dict:
 
 
 def _prom_observe(lock_name: str, owner: str, kind: str) -> None:
-    """慢锁计数器（可选，缺 prometheus_client 时静默）。owner 粗化防标签基数爆炸。"""
     global _prom_ready, _prom_counter
     if not _prom_ready:
         with _prom_guard:
@@ -146,13 +111,13 @@ def _prom_observe(lock_name: str, owner: str, kind: str) -> None:
                         "Slow lock wait/hold events by lock and owner (Issue #3927)",
                         ["lock", "owner", "kind"],
                     )
-                except Exception:  # pragma: no cover - worker 包无 prometheus_client
+                except Exception:
                     _prom_counter = None
                 _prom_ready = True
     if _prom_counter is not None:
         try:
             _prom_counter.labels(lock=lock_name, owner=_coarse_owner(owner), kind=kind).inc()
-        except Exception:  # pragma: no cover
+        except Exception:
             pass
 
 
@@ -180,7 +145,6 @@ def _record_slow(lock_name: str, owner: str, kind: str, seconds: float,
 
 
 def lock_metrics_snapshot() -> list[dict]:
-    """返回当前进程内按 (lock, owner) 聚合的慢锁指标快照。"""
     with _metrics_guard:
         return [dict(v) for v in _metrics.values()]
 
@@ -191,7 +155,6 @@ def reset_lock_metrics() -> None:
 
 
 class InstrumentedLock:
-    """`threading.RLock` 的观测包装（可重入，语义等价）。"""
 
     def __init__(self, name: str,
                  slow_hold: float | None = None,
@@ -203,10 +166,8 @@ class InstrumentedLock:
                            if slow_hold is None else float(slow_hold))
         self._slow_wait = (_float_env("DB_LOCK_SLOW_WAIT_SECONDS", _SLOW_WAIT_SECONDS_DEFAULT)
                            if slow_wait is None else float(slow_wait))
-        # 上一持锁方的 acquire 栈快照（慢等待归因用；release 后保留至下一次 acquire）
         self._last_holder_stack = ""
 
-    # ---- 统计 ----
     def _record(self, kind: str, seconds: float, stack: str = "",
                 holder_stack: str = "") -> None:
         owner = current_owner()
@@ -230,7 +191,6 @@ class InstrumentedLock:
                              stack or "".join(traceback.format_stack(limit=12)),
                              holder_stack=holder_stack)
 
-    # ---- RLock 协议 ----
     def acquire(self, blocking: bool = True, timeout: float = -1):
         start = time.perf_counter()
         if timeout is None or timeout < 0:
@@ -249,8 +209,6 @@ class InstrumentedLock:
             self._local.acquire_stack = acquire_stack
             self._local.wait = waited
             self._last_holder_stack = acquire_stack
-            # 等待观测在 acquire 处收口：此刻才拿得到「上一持锁方」的栈快照，
-            # 且 waiter 栈就是真实阻塞现场（等待方调用点）。
             self._record("wait", waited, stack=acquire_stack,
                          holder_stack=prev_holder_stack)
         else:
@@ -281,11 +239,10 @@ class InstrumentedLock:
         self.release()
         return False
 
-    def __repr__(self) -> str:  # pragma: no cover - 调试可读性
+    def __repr__(self) -> str:
         return f"<InstrumentedLock {self.name!r}>"
 
 
-# ===== 实体级锁（引用计数回收） =====
 
 _entity_guard = threading.RLock()
 _entity_locks: dict[str, dict] = {}
@@ -293,8 +250,6 @@ _entity_locks: dict[str, dict] = {}
 
 @contextmanager
 def _entity_lock(key: str, metric_name: str, owner_label: str):
-    """引用计数式实体锁：获取前递增、释放后递减，归零回收——避免「A 已从表删除、
-    B 又拿到新锁」的双锁竞态。指标锁名用粗粒度常量（R3 基数控制）。"""
     with _entity_guard:
         entry = _entity_locks.get(key)
         if entry is None:
@@ -316,11 +271,6 @@ def _entity_lock(key: str, metric_name: str, owner_label: str):
 
 @contextmanager
 def task_lock(task_id):
-    """任务级可重入锁 `t_<task_id>`；跨任务并行、同任务串行。
-
-    引用计数在 **获取锁之前** 递增，释放后再递减并回收——避免「A 已从表删除、
-    B 又拿到新锁」的双锁竞态。
-    """
     key = str(task_id or "").strip() or "__unkeyed__"
     with _entity_lock(f"task:{key}", "task_lock", f"task:{key}"):
         yield
@@ -328,11 +278,6 @@ def task_lock(task_id):
 
 @contextmanager
 def event_lock(seq):
-    """事件终态保护锁 `t_ev:<seq>`；同一事件全部终态写者共用（Issue #3927 审查 R1）。
-
-    传/不传 task_id 的 `update_event_complete`、`reset_event_terminal` 等都按事件
-    维度串行，`SELECT status → UPDATE` 恢复原子；跨事件互不阻塞。
-    """
     try:
         key = f"event:{int(seq)}"
     except (TypeError, ValueError):
@@ -342,7 +287,6 @@ def event_lock(seq):
 
 
 def task_lock_count() -> int:
-    """当前登记在册的实体锁数量（观测/测试用）。"""
     with _entity_guard:
         return len(_entity_locks)
 

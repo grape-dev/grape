@@ -1,13 +1,3 @@
-"""Issue #6741：网关私有键清单与 session_id 掩码常量的跨文件静态一致性门禁。
-
-沙箱 PTY wrapper 是零 src 依赖的独立脚本，只能手抄 ``transient_retry`` 的私有键
-清单与 ``failure_info`` 的掩码常量；两份副本的等价性此前只由行为用例间接覆盖（两
-侧都跑各自的等价断言），单独改一侧的数值、占位符或清单元素同样不会变红。本用例
-直接解析三处模块级赋值后求值比对，任一侧改动未同步即失败。
-
-常量只允许由字面量、同文件常量名与算术组合而成（当前实现即如此）；引用到文件外
-符号或出现循环引用时按未解析失败，不静默跳过。
-"""
 import ast
 import os
 
@@ -28,7 +18,6 @@ SESSION_MASK_CONSTANTS = (
 
 
 def _module_assignments(path):
-    """返回 {常量名: 赋值右侧 AST 节点}，只收模块级 ``NAME = <expr>``。"""
     with open(path, encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=path)
     nodes = {}
@@ -42,7 +31,6 @@ def _module_assignments(path):
 
 
 def _evaluate(node, nodes, stack, path):
-    """对模块级常量表达式求值：字面量 / 同文件常量名 / 一元负号 / 加与乘 / 元组与列表。"""
     if isinstance(node, ast.Constant):
         return node.value
     if isinstance(node, (ast.Tuple, ast.List)):

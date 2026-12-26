@@ -1,11 +1,3 @@
-"""L0 强制层：纯 ASGI 中间件，不依赖 starlette/fastapi 具体版本。
-
-- 只对写方法生成兜底行（GET 天然不落，除非端点用 @audited 显式标注过）；
-- 显式审计（@audited / grape log_audit 转发）已写则跳过 → 一个动作一行；
-- 路由模板/operation_id 在 app 执行后从 scope["route"] 取（Starlette 1.x）
-  或 scope["endpoint"] 取（旧版本），启动时按对象 identity 建表；
-- 自身异常只计数/回调，不影响响应。
-"""
 from __future__ import annotations
 
 import time
@@ -16,7 +8,7 @@ from typing import Any, Callable
 from . import contexts
 from .eventing import (WRITE_METHODS, build_event, client_ip, header, route_info)
 from .kinds import classify
-from .mask import mask_body
+from .mask import mask_request_body
 from .config import REQUEST_CAPTURE_BYTES, RESPONSE_CAPTURE_BYTES
 from .metrics import inc as _metric_inc
 from .model import Actor
@@ -33,7 +25,6 @@ class RouteInfo:
 
 
 def _otel_trace_ids() -> tuple[str, str]:
-    """取当前 OTel span 坐标；未启用/无活动 span 时返回空串。"""
     try:
         from opentelemetry import trace as _otel_trace
 
@@ -47,11 +38,6 @@ def _otel_trace_ids() -> tuple[str, str]:
 
 
 def build_route_map(app: Any) -> dict[int, RouteInfo]:
-    """按路由/端点对象 identity 建表；不 import starlette。
-
-    Starlette 1.x 在 Router 里写 `scope["route"]`，旧版本写 `scope["endpoint"]`；
-    两个都登记，读取时按 route → endpoint 顺序尝试。
-    """
     out: dict[int, RouteInfo] = {}
     for route in getattr(app, "routes", []) or []:
         endpoint = getattr(route, "endpoint", None)
@@ -73,7 +59,6 @@ def build_route_map(app: Any) -> dict[int, RouteInfo]:
 
 
 class AuditMiddleware:
-    """writer 需有 write(AuditEvent)；actor_resolver(scope) -> Actor。"""
 
     def __init__(self, app: Any, writer: Any, *, route_map: dict[int, RouteInfo] | None = None,
                  actor_resolver: Callable[[dict], Actor] | None = None,
@@ -186,12 +171,12 @@ class AuditMiddleware:
         for event in pending:
             try:
                 if capture:
-                    req = mask_body(capture.get("req"))
+                    req = mask_request_body(capture.get("req"))
                     if req is not None and "req" not in event.detail:
                         event.detail["req"] = req
                     if capture.get("req_truncated"):
                         event.detail["req_truncated"] = True
-                    resp = mask_body(capture.get("resp"))
+                    resp = mask_request_body(capture.get("resp"))
                     if resp is not None:
                         event.detail["resp"] = resp
                     if capture.get("resp_truncated"):

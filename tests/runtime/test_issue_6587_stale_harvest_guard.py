@@ -1,10 +1,3 @@
-"""Issue #6587：停滞收割守卫——未消费产物挂起、基础设施失败有限重派、failed 回执。
-
-覆盖三项验收：
-① 收割置 failed 前校验未消费产物（未复审新 head / 待处理审核 → 挂起不 failed）；
-② sandbox_evict / OOM 类基础设施失败按有限预算回队，不直接计入 failed；
-③ failed 终态化前落事件侧可见回执（IM 之外的兜底）。
-"""
 import json
 
 import pytest
@@ -21,7 +14,6 @@ class TestClassifyInfraFailure:
         (None, -9, True),
         ({"error_type": "ProcessExitError", "message": "业务逻辑失败"}, 1, False),
         ({"error_type": "TimeoutError", "message": "task timeout"}, 124, False),
-        # 执行器自身超时杀（cause=task_timeout）即便 -9 也不是沙箱驱逐
         ({"error_type": "ProcessKilled", "message": "cause=task_timeout killed by SIGKILL"},
          -9, False),
     ])
@@ -41,7 +33,6 @@ class TestClassifyInfraFailure:
         "release in the room failed", "boom during build", "zoom in asset failed",
     ])
     def test_oom_substring_not_misclassified(self, message):
-        # 「oom」必须独立成词：room/boom/zoom 等业务文本不得触发 OOM 基础设施重派
         out = guard.classify_infra_failure({"error_type": "ProcessExitError", "message": message},
                                            exit_code=1)
         assert out["infra"] is False
@@ -53,7 +44,6 @@ class TestDetectUnconsumedArtifacts:
         monkeypatch.setattr(guard, "_query_segment_rows", lambda *a, **k: segments)
 
     def test_unreviewed_new_head_holds(self, monkeypatch):
-        # coding 完成后 QA 打回/未通过（尚无 pass）→ head 未被消费
         self._patch(monkeypatch, [
             (10, "coding", "completed", "delivered", None, ""),
             (11, "qa", "completed", "审查不通过，需返工", None, ""),
@@ -63,13 +53,11 @@ class TestDetectUnconsumedArtifacts:
         assert out["reason"] == guard.UNREVIEWED_HEAD_REASON
 
     def test_scene_without_qa_not_held(self, monkeypatch):
-        # 线路无 QA 段：不因缺少复审而永久挂起
         self._patch(monkeypatch, [(10, "coding", "completed", "delivered", None, "")])
         out = guard.detect_unconsumed_artifacts("gitcode:o/r", "5")
         assert out["hit"] is False
 
     def test_qa_failed_after_coding_does_not_consume_head(self, monkeypatch):
-        # #1090：QA 被 infra 杀掉（failed）不算把 coding 的 head 消费掉
         self._patch(monkeypatch, [
             (10, "coding", "completed", "delivered", None, ""),
             (11, "qa", "failed", "sandbox_evict", None, ""),
@@ -115,7 +103,6 @@ class TestSuspendHelper:
 
 
 class TestTerminalReceipt:
-    """③ failed 前事件侧可见回执（不依赖 IM 绑定）。"""
 
     RK = "gitcode:test/issue6587"
 
@@ -146,7 +133,6 @@ class TestTerminalReceipt:
             self._clean()
 
     def test_hold_receipts_for_distinct_issues_all_persist(self):
-        # 挂起回执 seq 固定为 0：幂等键必须含 issue，否则同仓第二单撞唯一约束无回执
         from src.kernel.session_manager import db, db_lock
         from src.domains.runtime.pipeline_failure_notify import record_terminal_receipt
         self._clean()
@@ -166,7 +152,6 @@ class TestTerminalReceipt:
 
 
 class TestEvictBoundedRequeue:
-    """② sandbox_evict / OOM 有限次回队。"""
 
     def test_classify_eviction_as_infra(self):
         from src.domains.runtime.engine import sandbox_resource as sr
@@ -206,7 +191,6 @@ class TestEvictBoundedRequeue:
         assert out == "requeued"
 
 class TestHarvestHoldIntegration:
-    """① 收割回填 failed 前遇到未消费产物 → 挂起而非 failed。"""
 
     RK = "gitcode:test/issue6587hold"
     NUM = 65871
@@ -253,7 +237,6 @@ class TestHarvestHoldIntegration:
 
 
 class TestReceiptDoesNotMaskFailed:
-    """S1：失败回执是系统留痕，不得顶替 failed 成为最新流水线信号。"""
 
     RK = "gitcode:test/issue6587mask"
     NUM = 65873
@@ -299,7 +282,6 @@ class TestReceiptDoesNotMaskFailed:
 
 
 class TestImmediateFailGuard:
-    """P1：即时失败路径同样要过未消费产物守卫，不得直接把卡片置 failed。"""
 
     RK = "gitcode:test/issue6587immediate"
     NUM = 65874

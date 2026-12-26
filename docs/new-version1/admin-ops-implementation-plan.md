@@ -112,9 +112,8 @@
 - [ ] `GET/PUT /api/admin/settings`：`meta.webhook_url` / `meta.execution_mode` / `meta.whitelist_enabled` / OAuth（仅 super_admin）。
 - [ ] 写操作审计留痕。
 
-**审计检索与导出（`admin/audit.py` 扩展）**
-- [ ] `GET /api/admin/audit`（分页/筛选）。
-- [ ] `GET /api/admin/audit/export`（CSV）。
+**平台审计检索（直读 mgmt 管理视图）**
+- [ ] `grape-admin` 平台审计页直读 mgmt `audit_logs_admin_v`（分页/筛选）。
 
 > 门禁：`test_admin_skills.py` / `test_admin_notices.py` / `test_admin_settings.py` / `test_admin_audit.py` 全绿。
 

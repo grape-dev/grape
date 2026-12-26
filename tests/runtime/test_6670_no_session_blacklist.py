@@ -1,9 +1,3 @@
-"""Issue #6670/#6507：认领后无会话的任务直接判死（引擎启动失败终态）。
-
-#6670 原方案（回队+拉黑+恢复预算）被 #6507 替代：回队只会被同一坏引擎再认领
-再卡住，超阈值即一次性收敛为引擎启动失败终态。no-progress 和 pending_self_report
-路径仍保留回队+恢复预算机制。
-"""
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -88,7 +82,6 @@ def _runtime_row():
 
 
 def test_no_session_fails_directly_as_engine_start_failure():
-    """#6507: 超阈值无会话直接判死，不回队不拉黑。"""
     _seed_runtime()
     _seed_task()
 
@@ -108,7 +101,6 @@ def test_no_session_fails_directly_as_engine_start_failure():
 
 
 def test_within_threshold_not_touched():
-    """#6507: 阈值内不判死，保留引擎启动窗口。"""
     _seed_runtime()
     _seed_task()
     with db_lock:
@@ -125,7 +117,6 @@ def test_within_threshold_not_touched():
 
 
 def test_no_session_does_not_consume_recovery_budget():
-    """#6507: 无会话直接判死，不消耗恢复预算（预算只给 no-progress 重派用）。"""
     _seed_runtime()
     _seed_task(recovery_attempts=max_recovery_attempts() - 1)
 
@@ -137,7 +128,6 @@ def test_no_session_does_not_consume_recovery_budget():
 
 
 def test_recover_orphans_fails_no_session_directly():
-    """#6507: recover-orphans 的无会话路径也直接判死。"""
     from src.domains.runtime.routes.runtime import runtime_recover_orphans
 
     _seed_runtime()
@@ -172,7 +162,6 @@ def test_no_progress_requeue_increments_shared_budget():
 
 
 def test_pending_self_report_no_session_blacklists_and_uses_recovery():
-    """pending_self_report 的无会话重派并入统一黑名单与恢复预算。"""
     from src.domains.runtime.engine.scheduler import (
         _sweep_pending_self_report_timeouts)
 

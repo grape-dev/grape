@@ -1,9 +1,3 @@
-"""入站近窗去重按 (repo_key, issue_id, agent_type) + 60s 收敛。
-
-同一 Issue 的建单同步补发与平台 webhook 回流事件类型可能不同
-（issue_opened / 空串），去重键不按 event_type 判等。a2a_event 与评论族
-有各自更精确的去重窗口，不参与通用近窗，也不作为命中源。
-"""
 import json
 import sys
 import threading
@@ -158,7 +152,6 @@ def _release_guard():
 
 
 def test_second_entry_same_event_deduped():
-    """两条同 (issue,agent) 入口：第二条在 60s 窗口内判重并复用首条 seq。"""
     _clean()
     first = _run_with_patches(_issue_payload(901))
     assert first.get("seq"), f"首条入口应建事件，实际 {first}"
@@ -171,7 +164,6 @@ def test_second_entry_same_event_deduped():
 
 
 def test_different_event_type_same_key_deduped():
-    """窗口内不同类型入口（issue_updated → issue_opened）同键判重。"""
     _clean()
     _seed_stage(901, "vod")
     first = _run_with_patches(_issue_updated_payload(901))
@@ -186,7 +178,6 @@ def test_different_event_type_same_key_deduped():
 
 
 def test_window_expired_allows_replay():
-    """窗口外的事件不构成重复，合法重派放行。"""
     _clean()
     from src.kernel.time_utils import db_now_str
     _insert_event("issue_opened", db_now_str(-120))
@@ -197,7 +188,6 @@ def test_window_expired_allows_replay():
 
 
 def test_persisted_exempt_rows_do_not_block_generic_entry():
-    """已落库的豁免行（a2a/评论/审计留痕）不作为命中源拦截普通入站。"""
     _clean()
     exempt_types = (
         "a2a_event", "issue_comment", "note_hook_pr",

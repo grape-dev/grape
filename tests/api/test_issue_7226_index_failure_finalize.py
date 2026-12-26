@@ -1,8 +1,3 @@
-"""Issue #7226：索引失败台账 finalize 必须按物理表名探针。
-
-SQLite 前缀模式下物理表是 mgmt_/rt_/ins_ 前缀名，用裸逻辑表名探「表/索引不存在」会把
-真实失败项 pop 掉，导致启动自检不报 ERROR、/readyz 不 degraded。本用例锁住物理名探针。
-"""
 from __future__ import annotations
 
 import contextlib

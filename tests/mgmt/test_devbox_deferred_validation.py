@@ -1,7 +1,3 @@
-"""DevBox 凭据延迟校验：状态机 / Worker 回报 / 闸门 / 幂等（文档 §10.22.0）。
-
-并入 credential_reissue（换发限额与幂等）、p1_hardening（并发幂等 / 可重试回收 / 按 scope 文案）、
-pattern_refactor（cleanup 注册表 / 复用最近 mint / valid 配额 guard）。"""
 from __future__ import annotations
 
 import pathlib
@@ -14,7 +10,6 @@ from datetime import datetime, timezone
 
 import pytest
 
-# 合并导入（来自并入的同族测试文件）
 import re
 
 import threading
@@ -23,7 +18,7 @@ import time
 
 from fastapi import HTTPException
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 from contextlib import nullcontext
 
@@ -32,7 +27,6 @@ from src.domains.mgmt import credential_source as cs
 from src.domains.mgmt import provider_validation as pv
 
 
-# 测试用合成密钥（32 bytes，非真实 secret；同 tests/mgmt/test_install_pool.py 口径）
 os.environ.setdefault("GRAPE_DB_ENCRYPTION_KEY",
                       base64.urlsafe_b64encode(bytes(range(32))).decode())
 
@@ -42,7 +36,6 @@ LOCALES = os.path.join(ROOT, "src/api/frontend/shell/locales")
 
 
 def _gw(lang):
-    """Global Workers 文案载体：shell/locales/<lang>/admin.json 的 admin.global_workers.*。"""
     with open(os.path.join(LOCALES, lang, "admin.json"), encoding="utf-8") as f:
         return json.load(f)["global_workers"]
 
@@ -141,16 +134,10 @@ def test_worker_ok_marks_valid_and_enables(env):
 
 
 def test_worker_invalid_marks_invalid_disabled_and_retains_key(env, monkeypatch):
-    """[P1-2/P0] Worker 回报 invalid：只落 invalid（**不动 enabled**），**默认不永久删** relay Key。
-
-    删 Key 会让「revoke 成功 + mint 失败」后的重试无路可走（旧 Key 已不存在、
-    档案还在 → 409 reissue_requires_revoke）；回收留给显式吊销/换发。
-    """
     from src.domains.mgmt import provider_validation as pv
     from src.domains.mgmt.public import enqueue_sandbox_worker_job, report_sandbox_probe_job
     pid, cid = env["pid"], env["cid"]
     calls = []
-    # 平台清理处理器是可替换的：invalid 默认只探测（reclaim=False），不得执行回收。
     monkeypatch.setitem(
         pv._CLEANUP_HANDLERS, "devbox",
         lambda credential_id, *, reclaim: calls.append(reclaim) or {"status": "retained"})
@@ -166,8 +153,6 @@ def test_worker_invalid_marks_invalid_disabled_and_retains_key(env, monkeypatch)
     assert _val.get("relay_key_retained") is True
     row = _provider(pid)
     assert row[0] == "invalid"
-    # [P0] enabled 与 validation_status 解耦：派发闸门看 validation_status /
-    # claim_eligibility，校验结论不得改写管理员显式设定的 enabled 开关。
     assert int(row[2]) == 1, "validation result must not touch enabled"
     assert "401" in row[1]
     assert True not in calls, "invalid 默认不得执行回收（只做 reclaim=False 探测）"
@@ -182,9 +167,7 @@ def test_no_worker_keeps_pending_and_business_job_unclaimed(env):
                                       payload={"provider_id": pid, "credential_id": cid})
     row = _provider(pid)
     assert row[0] == "pending" and int(row[2]) == 1
-    # 老 Worker（不声明 capability）不得领取 validate_cred；业务 job 也被校验闸挡住。
     assert _claim(pid, cid, None, worker_version="") == []
-    # 新 Worker 只拿到 validate_cred；scan 仍 queued（pending Provider 不允许业务 job）。
     jobs = _claim(pid, cid, {"job_types": ["scan", "validate_cred"]})
     assert [j["job_type"] for j in jobs] == ["validate_cred"]
     from src.kernel.session_manager import db, db_lock
@@ -262,12 +245,6 @@ def test_queue_validating_is_derived_only_while_running(env):
 
 
 def test_provider_config_delivery_includes_pending():
-    """pending（即使 enabled=0，如 invalid 后重新校验）仍下发配置给 Worker。
-
-    单库测试拓扑没有 mgmt 域 DSN，`sandbox_providers_by_credential` 走
-    ``cursor("mgmt")`` 无法直连；这里守 SQL 谓词（真实连接由三库拓扑覆盖），
-    行为侧由 read_states/claim 用例覆盖。
-    """
     src = open(os.path.join(ROOT, "src/domains/mgmt/public/__init__.py"),
                encoding="utf-8").read()
     seg = src.split("def sandbox_providers_by_credential(", 1)[1].split("def usernames_by_ids", 1)[0]
@@ -275,11 +252,6 @@ def test_provider_config_delivery_includes_pending():
 
 
 def test_ui_badges_and_i18n_guard():
-    """守卫：Provider/Worker 行展示待校验/校验失败徽标 + 原因，zh/en 齐全，主题令牌。
-
-    文案已迁到 shell/locales/{zh,en}/admin.json 的 admin.global_workers.*，组件只留 t(key)
-    与主题令牌：断言要按当前实现分别检查两处，不能再去组件里找中文字面量。
-    """
     gw_dir = os.path.join(
         ROOT, "src/api/frontend/app/src/views/components/AdminGlobalWorkers")
     src = (open(VUE, encoding="utf-8").read() + "\n"
@@ -292,7 +264,6 @@ def test_ui_badges_and_i18n_guard():
     assert "function validationLabel(" in src and "function validationTitle(" in src
     assert "gw-val-chip" in src and "is-blocked_pending_validation" in src
     assert "is-blocked_invalid_credential" in src
-    # 徽标锚点在 ProviderTable.vue（components/ 根），AdminGlobalWorkers 子目录为拆分产物
     _comp = pathlib.Path(os.path.join(
         ROOT, "src/api/frontend/app/src/views/components"))
     _all = src + "".join(
@@ -302,19 +273,15 @@ def test_ui_badges_and_i18n_guard():
     assert "校验失败" in ui_zh
     assert "Validation pending" in ui_en
     assert "Validation failed" in ui_en
-    # 提示说明「原因」与「任务不派发」
     assert "validation_invalid_tip" in ui_zh and "validation_pending_tip" in ui_zh
     assert "validation_invalid_tip" in ui_en and "validation_pending_tip" in ui_en
-    # 颜色只用主题令牌
     for token in ("--gw-warn-bg-3", "--gw-bad-bg-2", "--gw-warn-line", "--gw-bad-line"):
         assert token in src, f"校验徽标必须使用主题令牌 {token}"
-    # 平台只读动作对未校验 Provider 关闭
     gate = src.split("function providerActionReady(p) {", 1)[1].split("function providerActionTip", 1)[0]
     assert "validationState(p)" in gate and "pending" in gate and "invalid" in gate
 
 
 def test_admin_list_exposes_validation_fields():
-    """管理台列表/执行器预检必须带 validation_status/error，UI 才有「原因」可显示。"""
     base = os.path.join(ROOT, "src/domains/mgmt")
     prov = open(os.path.join(base, "admin/sandbox_providers.py"), encoding="utf-8").read()
     assert "validation_status" in prov and "validation_error" in prov
@@ -324,9 +291,6 @@ def test_admin_list_exposes_validation_fields():
     assert "REASON_CREDENTIAL_PENDING" in pre and "REASON_CREDENTIAL_INVALID" in pre
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_devbox_credential_reissue.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 os.environ.setdefault("GRAPE_DB_ENCRYPTION_KEY",
                       base64.urlsafe_b64encode(bytes(range(32))).decode())
@@ -340,7 +304,6 @@ def _make_user():
 
 @pytest.fixture()
 def env_reissue(monkeypatch):
-    """独立 Provider + credential（devbox，provider key 已绑定，scope=user）。"""
     from src.domains.mgmt.routes import devbox as dv
     state = {"cids": [], "pids": [], "owners": []}
 
@@ -348,8 +311,6 @@ def env_reissue(monkeypatch):
                 owner_name=""):
         owner = owner_name or f"dbxrei-owner-{uuid.uuid4().hex[:8]}"
         pid = f"rei-{uuid.uuid4().hex[:12]}"
-        # 唯一 relay Key 档案：用例之间/重复运行不共享同一个 key id（可回收事实
-        # 必须归本用例）。显式传 "" 表示「无档案」（手工/外部 Key 语义）。
         key_id = (f"rk-old-{uuid.uuid4().hex[:8]}" if relay_key_id == "auto"
                   else relay_key_id)
         now = datetime.now(timezone.utc).isoformat()
@@ -392,8 +353,6 @@ def env_reissue(monkeypatch):
         owners = list(dict.fromkeys(state["owners"]))
         with db_lock:
             c = db.cursor()
-            # 按 owner 反查本用例的全部凭据（含换发新建的那枚）：断言失败中途退出
-            # 也不留残行——批量/重复运行不会因上一次的残留而红。
             cids = {int(x) for x in state["cids"]}
             for owner in owners:
                 c.execute("SELECT id FROM runtime_credentials WHERE owner_name=?",
@@ -412,14 +371,13 @@ def env_reissue(monkeypatch):
                 c.execute("DELETE FROM grape_t_sandbox_provider_workers WHERE credential_id=?", (cid,))
                 c.execute("DELETE FROM runtime_credentials WHERE id=?", (cid,))
             db.commit()
-        # 换发冷却/小时计数落在 meta（按 owner+scope）：清掉，避免冷却状态位残留。
         try:
             from src.domains.mgmt.user import db as user_db
             for owner in owners:
                 for scope in ("user", "global"):
                     user_db.set_meta_value(
                         f"devbox_reissue_state:{owner}:{scope}", "")
-        except Exception:  # noqa: BLE001 - 清理失败不改变用例结论
+        except Exception:
             pass
 
 
@@ -431,7 +389,6 @@ def _resolve(dv, cid, user, scope="user"):
 
 def test_invalid_reissue_revokes_old_key_before_mint(env_reissue, monkeypatch):
     from src.domains.mgmt.routes import devbox as dv
-    # 唯一 owner + relay Key：不与上一轮残留的换发状态/可回收档案相撞。
     owner = f"dbxrei-rev-{uuid.uuid4().hex[:8]}"
     rk_old = f"rk-old-{uuid.uuid4().hex[:8]}"
     pid, cid, owner = env_reissue(validation_status="invalid", relay_key_id=rk_old,
@@ -454,8 +411,6 @@ def test_invalid_reissue_revokes_old_key_before_mint(env_reissue, monkeypatch):
     assert ref.credential_id and int(ref.credential_id) != int(cid)
     assert [o[0] for o in order] == ["revoke", "mint"], "必须先回收旧 Key 再 mint"
     assert order[0][1] == rk_old
-    # 旧台账被清理；新 Provider 已置 pending（P1-3：签发点即入队 validate_cred，
-    # Worker 校验前不得当 valid）。
     with db_lock:
         c = db.cursor()
         c.execute("SELECT COUNT(*) FROM runtime_credentials WHERE id=?", (cid,))
@@ -464,7 +419,6 @@ def test_invalid_reissue_revokes_old_key_before_mint(env_reissue, monkeypatch):
                   (str(ref.provider_id),))
         row = c.fetchone()
     assert row and row[0] == "pending"
-    # 新凭据/Provider 由换发创建，夹具不感知：显式清理，避免污染其他用例。
     with db_lock:
         c = db.cursor()
         c.execute("SELECT id FROM grape_t_sandbox_provider_config WHERE runtime_credential_id=?",
@@ -493,7 +447,7 @@ def test_revoke_failure_returns_409_without_mint(env_reissue, monkeypatch):
     with db_lock:
         c = db.cursor()
         c.execute("SELECT validation_status FROM grape_t_sandbox_provider_config WHERE id=?", (pid,))
-        assert c.fetchone()[0] == "invalid"  # 旧凭据保留，状态不变
+        assert c.fetchone()[0] == "invalid"
 
 
 def test_mint_failure_keeps_old_credential_invalid_and_audits(env_reissue, monkeypatch):
@@ -541,7 +495,6 @@ def test_reissue_guard_blocks_concurrent_reissue(env_reissue):
         t.start()
         t.join(timeout=10)
     assert results == ["reissue_in_progress"]
-    # 冷却窗口内再次换发同样被挡（只允许一条在飞/刚完成）
     with pytest.raises(HTTPException) as ei:
         with dv._reissue_guard(owner, "user"):
             pass
@@ -566,7 +519,6 @@ def test_reissue_hourly_cap_blocks(env_reissue):
 
 
 def test_global_invalid_is_probed_not_reissued(env_reissue, monkeypatch):
-    """global：invalid 只探测（202 + admin_action_required），不读 AK/SK、不换发。"""
     from src.domains.mgmt.routes import devbox as dv
     pid, cid, _owner = env_reissue(validation_status="invalid", scope="global")
     user = {"id": 9, "username": "console-admin", "token_type": "admin"}
@@ -582,7 +534,6 @@ def test_global_invalid_is_probed_not_reissued(env_reissue, monkeypatch):
 
 
 class _FakeCredStore:
-    """内存版 settings.create_runtime_credential：复刻「凭据名全局唯一」语义。"""
 
     def __init__(self):
         self.names = {}
@@ -590,7 +541,6 @@ class _FakeCredStore:
     def create(self, body, user):
         name = (body.name or "").strip()
         if name in self.names:
-            # 与生产同语义：同名二次创建被全局唯一校验拒绝（400 名称已存在）。
             raise HTTPException(status_code=400, detail={
                 "code": 400, "message": f"凭据名称已存在（全局唯一）: {name}"})
         self.names[name] = True
@@ -600,7 +550,6 @@ class _FakeCredStore:
 
 
 def _same_second_mint_names(monkeypatch, users, frozen="20261223010446"):
-    """把时间冻结在同一秒，用真实 mint() 连发多次，返回 relay Key 名列表。"""
     from src.domains.mgmt.routes import devbox as dv
     from src.domains.mgmt.routes import settings as st
     store = _FakeCredStore()
@@ -616,8 +565,6 @@ def _same_second_mint_names(monkeypatch, users, frozen="20261223010446"):
     monkeypatch.setattr(dv, "_queue_credential_validation",
                         lambda **kwargs: {"status": "pending",
                                           "job_id": "job-x", "queued": True})
-    # 冻结秒级时间戳：devbox 调 time.strftime(fmt)（单参）→ 固定同一秒；
-    # datetime.strftime 内部复用 time.strftime(fmt, timetuple)（双参）→ 透传真实实现。
     _real_strftime = time.strftime
     monkeypatch.setattr(
         dv.time, "strftime",
@@ -628,22 +575,16 @@ def _same_second_mint_names(monkeypatch, users, frozen="20261223010446"):
 
 
 def test_same_second_reissues_get_distinct_key_names(monkeypatch):
-    """同名秒级时间戳：两个用户在同一秒换发时不得撞名（回归 400「名称已存在」）。
-
-    命名口径保留「不含用户名」，唯一性由 6 位随机 hex 后缀承担。
-    """
     names = _same_second_mint_names(
         monkeypatch,
         [{"id": 1, "username": "dbxrei-alice"},
          {"id": 2, "username": "dbxrei-bob"}])
     assert len(names) == 2 and names[0] != names[1], names
-    # 同一秒：时间戳段相同，差异只能来自随机后缀。
     assert (names[0].rsplit("-", 1)[0] == names[1].rsplit("-", 1)[0]
             == "grape-devbox-20261223010446"), names
 
 
 def test_key_name_format_has_no_username_and_hex_suffix(monkeypatch):
-    """命名格式：grape-devbox-<14 位时间戳>-<6 位小写 hex>，且不含账号名。"""
     names = _same_second_mint_names(
         monkeypatch, [{"id": 7, "username": "dbxrei-secret-name"}])
     name = names[0]
@@ -652,9 +593,6 @@ def test_key_name_format_has_no_username_and_hex_suffix(monkeypatch):
     assert name.startswith("grape-devbox-20261223010446-"), name
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_devbox_p1_hardening.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 os.environ.setdefault("GRAPE_DB_ENCRYPTION_KEY",
                       base64.urlsafe_b64encode(bytes(range(32))).decode())
@@ -668,7 +606,6 @@ def _make_user_hardening():
 
 def _insert_provider(owner, validation_status="invalid", scope="user",
                      relay_key_id="rk-old", platform="devbox"):
-    """独立 Provider + credential（一凭据一 Provider），返回 (pid, cid)。"""
     pid = f"p1-{uuid.uuid4().hex[:12]}"
     now = datetime.now(timezone.utc).isoformat()
     with db_lock:
@@ -715,11 +652,10 @@ def _delete_credential(cid: int) -> None:
 
 
 def _cleanup_owner(owner: str) -> None:
-    """按 owner 清理本用例产生的凭据/Provider/job（避免污染共用测试库）。"""
     from src.domains.runtime.public import active_sandbox_credential_ids
     try:
         ids = [int(x) for x in (active_sandbox_credential_ids(owner, "devbox") or [])]
-    except Exception:  # noqa: BLE001 - 读失败时退回直查（单库测试拓扑）
+    except Exception:
         ids = []
     with db_lock:
         c = db.cursor()
@@ -742,7 +678,6 @@ def _cleanup_owner(owner: str) -> None:
 
 @pytest.fixture()
 def relay_env(monkeypatch):
-    """relay/账号读取全部本地桩；安装池不可用（凭据保留语义）。"""
     from src.domains.mgmt.routes import devbox as dv
     from src.domains.mgmt.routes import install as _ir
     monkeypatch.setattr(dv, "_relay_base", lambda: "https://relay.test")
@@ -760,7 +695,7 @@ def _mint_recorder(dv, monkeypatch, delay=0.12):
             with lock:
                 n = len(state["mints"]) + 1
                 state["mints"].append((path, body))
-            time.sleep(delay)  # 放大「签发在飞」窗口：无锁实现必然双签
+            time.sleep(delay)
             return {"api_key": f"dbx-key-{n}", "id": f"rk-{n}"}
         if method == "DELETE":
             with lock:
@@ -774,7 +709,6 @@ def _mint_recorder(dv, monkeypatch, delay=0.12):
 
 
 def test_concurrent_first_create_mints_exactly_once(relay_env, monkeypatch):
-    """并发首次 create：跨进程闸 + 锁内复核 → 1 Key / 1 credential / 1 Provider。"""
     from src.domains.mgmt.routes import devbox as dv
     user = _make_user_hardening()
     owner = user["username"]
@@ -786,7 +720,7 @@ def test_concurrent_first_create_mints_exactly_once(relay_env, monkeypatch):
             out = dv.create_devbox_credential(
                 dv.DevBoxAutoCredBody(name="p1-conc"), user=user)
             results.append(out)
-        except Exception as e:  # noqa: BLE001 - 收集后统一断言
+        except Exception as e:
             errors.append(e)
 
     t1 = threading.Thread(target=_worker)
@@ -805,7 +739,6 @@ def test_concurrent_first_create_mints_exactly_once(relay_env, monkeypatch):
             c.execute("SELECT COUNT(*) FROM runtime_credentials "
                       "WHERE owner_name=? AND platform='devbox'", (owner,))
             n_cred = int(c.fetchone()[0])
-            # Provider 数按凭据反查（同一 owner 仅 1 条 credential → 1 个 Provider）
             c.execute("SELECT p.id FROM runtime_credentials r "
                       "JOIN grape_t_sandbox_provider_config p "
                       "ON p.runtime_credential_id=r.id WHERE r.owner_name=?", (owner,))
@@ -823,7 +756,6 @@ def test_concurrent_first_create_mints_exactly_once(relay_env, monkeypatch):
 
 
 def test_response_lost_retry_reuses_recent_mint(relay_env, monkeypatch):
-    """响应丢失后的重试：复用最近 mint，不重复签发。"""
     from src.domains.mgmt.routes import devbox as dv
     user = _make_user_hardening()
     owner = user["username"]
@@ -845,7 +777,6 @@ def test_response_lost_retry_reuses_recent_mint(relay_env, monkeypatch):
 
 
 def test_delete_404_is_idempotent_success(monkeypatch):
-    """DELETE 对端 404 = Key 已不存在 → 按成功返回；其它失败仍失败。"""
     from src.domains.mgmt.routes import devbox as dv
 
     def _raise_404(*a, **k):
@@ -864,9 +795,8 @@ def test_delete_404_is_idempotent_success(monkeypatch):
 
 
 def test_invalid_keeps_relay_key_archive(monkeypatch):
-    """Worker 回报 invalid：只落 invalid/disabled，不永久删 Key。"""
     from src.domains.mgmt import provider_validation as pv
-    from src.domains.mgmt.routes import devbox  # noqa: F401 - 注册 devbox cleanup handler
+    from src.domains.mgmt.routes import devbox
     owner = f"p1-keep-{uuid.uuid4().hex[:8]}"
     pid, cid = _insert_provider(owner, validation_status="pending")
     try:
@@ -887,7 +817,6 @@ def test_invalid_keeps_relay_key_archive(monkeypatch):
 
 
 def test_revoke_success_mint_failure_then_retry_succeeds(relay_env, monkeypatch):
-    """revoke 成功 + mint 失败 → 档案即清（回收戳）→ 下一次 reissue 直接 mint，不 409。"""
     from src.domains.mgmt.routes import devbox as dv
     user = _make_user_hardening()
     owner = user["username"]
@@ -923,7 +852,6 @@ def test_revoke_success_mint_failure_then_retry_succeeds(relay_env, monkeypatch)
         assert extra.get("relay_key_reclaimed_at"), "必须留回收戳作为幂等判据"
         assert status == "invalid" and verr, "mint 失败保留旧凭据 invalid + 真因"
 
-        # 第二次（立刻）：冷却不得生效，且不再要求先吊销 → 直接 mint 成功。
         second = dv._revalidate_current_user(user)
         assert second["reissued"] is True
         assert second["validation_status"] == "pending"
@@ -941,7 +869,6 @@ def test_revoke_success_mint_failure_then_retry_succeeds(relay_env, monkeypatch)
 
 
 def test_reissue_guard_failure_does_not_start_cooldown():
-    """失败路径不写冷却：失败后立刻可重试；成功后冷却仍生效。"""
     from src.domains.mgmt.routes import devbox as dv
     owner = f"p1-guard-{uuid.uuid4().hex[:8]}"
     try:
@@ -949,10 +876,8 @@ def test_reissue_guard_failure_does_not_start_cooldown():
             with dv._reissue_guard(owner, "user") as g:
                 g.ok = False
                 raise RuntimeError("mint boom")
-        # 失败后无冷却 → 立刻可进入
         with dv._reissue_guard(owner, "user"):
             pass
-        # 成功后冷却 → 立刻再进被 409 挡住
         with pytest.raises(HTTPException) as ei:
             with dv._reissue_guard(owner, "user"):
                 pass
@@ -969,7 +894,6 @@ def _claim_hardening(pid, cid, capabilities, worker_version="pkg-1"):
 
 
 def test_new_create_without_worker_blocks_business_job(relay_env, monkeypatch):
-    """新建（无 Worker）→ pending + queued；业务 job 不可 claim，校验 job 可 claim。"""
     from src.domains.mgmt.routes import devbox as dv
     from src.domains.mgmt.public import enqueue_sandbox_worker_job
     user = _make_user_hardening()
@@ -989,7 +913,6 @@ def test_new_create_without_worker_blocks_business_job(relay_env, monkeypatch):
 
         scan_jid = enqueue_sandbox_worker_job(pid, "scan", created_by="tester",
                                               payload={"provider_id": pid})
-        # 新 Worker 同时声明 scan/validate_cred：只能拿到 validate_cred。
         jobs = _claim_hardening(pid, cid, {"job_types": ["scan", "validate_cred"]})
         assert [j["job_type"] for j in jobs] == ["validate_cred"]
         with db_lock:
@@ -1001,7 +924,6 @@ def test_new_create_without_worker_blocks_business_job(relay_env, monkeypatch):
 
 
 def test_legacy_devbox_blank_is_not_valid_but_cube_stays_usable():
-    """claim SQL：DevBox legacy '' 不得当 valid；Cube '' 保持历史可用口径。"""
     from src.domains.mgmt.public import enqueue_sandbox_worker_job
     owner = f"p1-gate-{uuid.uuid4().hex[:8]}"
     dbx_pid, dbx_cid = _insert_provider(owner, validation_status="", relay_key_id="",
@@ -1011,13 +933,11 @@ def test_legacy_devbox_blank_is_not_valid_but_cube_stays_usable():
     try:
         dbx_job = enqueue_sandbox_worker_job(dbx_pid, "scan", created_by="tester")
         cube_job = enqueue_sandbox_worker_job(cube_pid, "scan", created_by="tester")
-        # DevBox ''：业务 job 不可 claim。
         assert _claim_hardening(dbx_pid, dbx_cid, {"job_types": ["scan"]}) == []
         with db_lock:
             c = db.cursor()
             c.execute("SELECT status FROM grape_t_sandbox_worker_jobs WHERE id=?", (dbx_job,))
             assert c.fetchone()[0] == "queued"
-        # Cube ''：保持可用（不回归历史口径）。
         jobs = _claim_hardening(cube_pid, cube_cid, {"job_types": ["scan"]})
         assert [j["job_id"] for j in jobs] == [cube_job]
     finally:
@@ -1026,14 +946,12 @@ def test_legacy_devbox_blank_is_not_valid_but_cube_stays_usable():
 
 
 def test_legacy_devbox_blank_claim_self_heals():
-    """legacy DevBox ''：claim 入口补种 pending + validate_cred，随后可被 Worker 领取。"""
     from src.domains.mgmt.public import enqueue_sandbox_worker_job
     owner = f"p1-heal-{uuid.uuid4().hex[:8]}"
     pid, cid = _insert_provider(owner, validation_status="", relay_key_id="",
                                 platform="devbox")
     try:
         enqueue_sandbox_worker_job(pid, "scan", created_by="tester")
-        # 本轮：'' 不是 valid，业务 job 不领；但 claim 入口把 Provider 补种为 pending。
         assert _claim_hardening(pid, cid, {"job_types": ["scan"]}) == []
         with db_lock:
             c = db.cursor()
@@ -1043,7 +961,6 @@ def test_legacy_devbox_blank_claim_self_heals():
             c.execute("SELECT COUNT(*) FROM grape_t_sandbox_worker_jobs "
                       "WHERE provider_id=? AND job_type='validate_cred'", (pid,))
             assert int(c.fetchone()[0]) == 1, "必须补种一条 validate_cred job"
-        # 下一轮 Worker 声明 validate_cred 即可领取校验 job（业务 job 仍排队）。
         jobs = _claim_hardening(pid, cid, {"job_types": ["validate_cred"]})
         assert [j["job_type"] for j in jobs] == ["validate_cred"]
     finally:
@@ -1051,7 +968,6 @@ def test_legacy_devbox_blank_claim_self_heals():
 
 
 def test_attach_existing_pending_key_resets_pending_and_enqueues(relay_env, monkeypatch):
-    """attach 既有 key（pending）：复用不签发，仍置 pending 并入队 validate_cred。"""
     from src.domains.mgmt.routes import devbox as dv
     user = _make_user_hardening()
     owner = user["username"]
@@ -1068,7 +984,6 @@ def test_attach_existing_pending_key_resets_pending_and_enqueues(relay_env, monk
 
 
 def test_attach_invalid_rotates_and_retires_old_provider(relay_env, monkeypatch):
-    """attach invalid：换发新 Key → 新 Provider pending；旧 Provider/凭据/valid 结论消失。"""
     from src.domains.mgmt.routes import devbox as dv
     user = _make_user_hardening()
     owner = user["username"]
@@ -1101,7 +1016,6 @@ def _missing(reason, scope):
 
 
 def test_personal_missing_copy_points_to_regenerate_not_api_key_setup():
-    """personal/repo：api_key_missing / credential_missing 指向重新生成/管理员。"""
     from src.domains.mgmt.routes import devbox as dv
     for scope in ("personal", "repo", ""):
         for reason in (dv.REASON_API_KEY_MISSING, dv.REASON_CREDENTIAL_MISSING):
@@ -1123,7 +1037,6 @@ def test_aksk_and_relay_copy_point_to_right_owner():
 
 
 def test_global_missing_copy_points_to_admin_provider_rebind():
-    """global：只由管理员在 Provider 重新绑定，不混入 General Settings/AK-SK 指引。"""
     from src.domains.mgmt.routes import devbox as dv
     for reason in (dv.REASON_API_KEY_MISSING, dv.REASON_CREDENTIAL_MISSING):
         status, body = _missing(reason, "global")
@@ -1133,9 +1046,6 @@ def test_global_missing_copy_points_to_admin_provider_rebind():
         assert "General Settings" not in msg
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/mgmt/test_devbox_pattern_refactor.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 os.environ.setdefault("GRAPE_DB_ENCRYPTION_KEY",
                       base64.urlsafe_b64encode(bytes(range(32))).decode())
@@ -1151,7 +1061,6 @@ def test_cleanup_handler_is_registered_per_platform():
     pv.register_cleanup_handler("plat-a", _handler)
     try:
         assert pv.cleanup_handler("plat-a") is _handler
-        # 未注册平台 no-op：不调用任何处理器（Cube 等平台走这里）。
         assert pv.cleanup_handler("plat-unknown") is None
         assert pv._run_cleanup("plat-a", 7, reclaim=True) == {"status": "ok"}
         assert pv._run_cleanup("plat-unknown", 7, reclaim=True) is None

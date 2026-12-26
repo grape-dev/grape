@@ -1,9 +1,3 @@
-"""agent_runtimes credential 熔断窗口列（迁移 202612240001）。
-
-补齐 credential 维度 503/熔断的 open/close 可观测窗口，与 session 通道熔断列
-相互独立：open/opened_at/closed_at 由收尾写操作错误观测与后续成功收口更新。
-新装库由 runtime schema_ddl 直接带列，本迁移只服务存量库。
-"""
 from __future__ import annotations
 
 TABLE = "agent_runtimes"
@@ -38,12 +32,12 @@ def verify_credential_circuit_columns(conn=None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in cols]
     if missing:
         raise RuntimeError(
-            f"202612240001 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
-    log.info(f"202612240001 post_check 通过：{TABLE} credential 熔断窗口列在位")
+            f"202612240012 post_check 未收敛：{TABLE} 缺列 {missing}（不盖章，下次启动重试）")
+    log.info(f"202612240012 post_check 通过：{TABLE} credential 熔断窗口列在位")
 
 
 MIGRATION = {
-    "version": "202612240001",
+    "version": "202612240012",
     "name": "credential-circuit-window-columns",
     "kind": "safe",
     "fn": add_credential_circuit_columns,

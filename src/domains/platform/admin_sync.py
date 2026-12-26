@@ -1,16 +1,7 @@
-"""管理面保存 → 平台对象表同步（D109：表是运行时真源，旧扁平 API 保持兼容）。
-
-接线点：`admin/config_store.save_config()` 末尾（旧 flow 写 meta/文件之后）。
-原则：
-- **fail-safe**：同步失败只告警，不影响管理面保存返回（旧路径仍可用）；
-- 每次真实写入后 `epoch += 1` + 失效内存缓存（跨实例靠 epoch 比对）；
-- 凭据值只用 `credential_crypto.encrypt` 落库，绝不回显。
-"""
 from __future__ import annotations
 
 from src.kernel.config import log
 
-# 扁平字段 → (provider, 凭据字段)（与 config_store._OAUTH_FIELD_MAP 保持一致）
 OAUTH_FLAT_MAP = {
     "gitcode_oauth_client_id": ("gitcode", "client_id"),
     "gitcode_oauth_client_secret": ("gitcode", "client_secret"),
@@ -30,7 +21,6 @@ def _enc(value: str) -> str:
 
 
 def sync_from_admin_payload(payload: dict) -> None:
-    """把管理面扁平 payload 同步进对象表（幂等；失败不阻断）。"""
     try:
         from sqlalchemy import update
         from src.kernel.persistence.models_platform_object import OAuthChannelModel
@@ -42,7 +32,6 @@ def sync_from_admin_payload(payload: dict) -> None:
 
         wrote = 0
         with uow() as s:
-            # bot（D110）：一平台一个 bot，直接写平台行；不凭空建行，也不编造账号名
             gc_token = str(payload.get("gitcode_api_token") or "")
             if gc_token and RepoPlatformRepo.set_bot(s, "gitcode", token_enc=_enc(gc_token)):
                 wrote += 1
@@ -56,7 +45,6 @@ def sync_from_admin_payload(payload: dict) -> None:
                 ):
                     wrote += 1
 
-            # oauth 客户端凭据：逐字段写上（不覆盖另一列）
             for flat, (provider, field) in OAUTH_FLAT_MAP.items():
                 val = str(payload.get(flat) or "")
                 if not val:
@@ -82,5 +70,5 @@ def sync_from_admin_payload(payload: dict) -> None:
             invalidate_provider_cache()
             invalidate_platform_card_cache()
             log.info("platform-object admin sync: %d field(s) written, epoch bumped", wrote)
-    except Exception as e:  # fail-safe：旧路径（meta/文件）已写成功
+    except Exception as e:
         log.warning("platform-object admin sync skipped (non-fatal): %s: %s", type(e).__name__, e)

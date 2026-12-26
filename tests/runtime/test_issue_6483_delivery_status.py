@@ -1,12 +1,3 @@
-"""Issue #6483：收口/停滞判定的「已交付」认定。
-
-覆盖五条验收：
-1. merged 且 merge commit 在基线祖先链 → 已交付；
-2. merged 但基线不含该 commit → 待落地；
-3. 仅 closed 未合入 → 不判已交付（照常补派）；
-4. 同一 Issue 多 PR，命中已合入者即已交付；
-5. 判定按 Issue 单次查询，多 finding 不产生 N+1。
-"""
 import subprocess
 
 from src.api import patrol
@@ -162,9 +153,6 @@ class TestPatrolFilterBounded:
         assert client.calls == 1
 
     def test_cross_issue_distinct_baseline_without_explicit(self, monkeypatch):
-        """Same repo, two issues with different resolved baselines (no explicit
-        baseline_branch) — each finding must use its own baseline, not the first
-        issue's cached value (MR 3624 r3)."""
         _install_client(monkeypatch, [])
 
         def _fake_resolve(repo_key, issue_number, explicit="", payload=None):

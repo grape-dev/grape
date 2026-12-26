@@ -1,4 +1,3 @@
-"""Issue #6045：调度侧归档观测（告警 + 运行中任务留证）单测。"""
 from __future__ import annotations
 
 import src.domains.runtime.engine.repo_archive_watch as watch
@@ -27,7 +26,6 @@ def test_observe_collects_running_tasks_and_dedupes(monkeypatch):
     assert audits[0][1]["detail"]["request_id"] == "rid-watch-1"
     assert audits[0][1]["detail"]["affected_task_ids"] == ["t_1", "t_2"]
 
-    # 同 repo + source + request-id 窗口内去重，不重复告警/审计。
     r2 = watch.observe_repo_archived(
         "gitcode:gcw_wUSHRzOs/tomatoo", source="git_proxy", payload=payload)
     assert r2["emitted"] is False
@@ -35,7 +33,6 @@ def test_observe_collects_running_tasks_and_dedupes(monkeypatch):
 
 
 def test_invalid_repo_ident_ignored_no_audit_or_warning(monkeypatch):
-    """Issue #7596：幽灵 ident 结构非法 → 只记一次 debug，不审计/不告警。"""
     watch._ALERT_STATE.clear()
     audits, warnings, debugs = [], [], []
     monkeypatch.setattr("src.domains.mgmt.auth.audit.log_audit",
@@ -87,7 +84,6 @@ def test_observe_survives_task_probe_failure(monkeypatch):
     assert r["emitted"] is True
 
 
-# ── 真实 DB 路径：_active_tasks_for_repo 必须覆盖 pending 且在途全集 ──────────
 import os
 import sys
 from datetime import datetime, timezone
@@ -96,7 +92,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 _DB_REPO = "gitcode:issue6045/watch"
 
@@ -153,7 +149,6 @@ def test_classify_write_failure_observes_archived_push(monkeypatch):
 
 
 def test_alert_state_cap_force_evicts_oldest_when_all_fresh(monkeypatch):
-    """R2 CS-03：超限按最旧时间戳强制淘汰至 cap（窗口内全新鲜也淘汰最旧）。"""
     monkeypatch.setenv(watch._ALERT_STATE_CAP_ENV, "16")
     watch._ALERT_STATE.clear()
     monkeypatch.setattr(watch, "_active_tasks_for_repo", lambda repo_key: [])

@@ -1,11 +1,3 @@
-"""追踪 / 任务时间线测试（§6.4）。
-
-钉死四件事：
-1. trace id **确定性**：同一 task / 同一 (repo,issue) 恒等；无 issue 的任务退回任务级 id
-2. 时间线装配：enqueue → dispatch → 步骤（task_messages）→ terminal，队列等待/耗时/失败原因/用量
-3. **可见范围**：他人仓库的 trace 返回空（路由 404）；同 issue 的多个任务共享 pipeline trace
-4. 与日志互跳：时间线内联命中该任务的日志（按 task_id）
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -14,7 +6,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import trace as tr  # noqa: E402
+from src.domains.insight.observability import trace as tr
 
 UID = 7331
 REPO = "gitcode:org/trace-mine"
@@ -111,26 +103,23 @@ def _setup():
     _clean()
 
 
-# ---------------------------------------------------------------- id 确定性
 
 def test_trace_ids_are_deterministic():
     assert tr.task_trace_id(T1) == tr.task_trace_id(T1)
     assert tr.task_trace_id(T1) != tr.task_trace_id(T2)
     assert tr.task_trace_id(T1).startswith("tr_")
-    # 同 (repo, issue) 共享流水线 id；不同 issue / 不同仓库不同
     a = tr.pipeline_trace_id(REPO, "#7", T1)
     b = tr.pipeline_trace_id(REPO, "#7", T2)
     assert a == b, "同一 issue 的任务必须共享 pipeline trace"
     assert tr.pipeline_trace_id(REPO, "#8", T1) != a
     assert tr.pipeline_trace_id(OTHER, "#7", T1) != a
-    # 无 issue → 退回任务级
     assert tr.pipeline_trace_id(REPO, "", T1) == tr.task_trace_id(T1)
 
 
 def test_stamp_missing_backfills_legacy_rows():
     from src.kernel.session_manager import db, db_lock
     _task(T1, REPO)
-    with db_lock:                                   # 模拟历史任务：trace 为空
+    with db_lock:
         c = db.cursor()
         c.execute("UPDATE agent_tasks SET trace_id='', pipeline_trace_id='' WHERE id=?", (T1,))
         db.commit()
@@ -144,7 +133,6 @@ def test_stamp_missing_backfills_legacy_rows():
     assert row[1] == tr.pipeline_trace_id(REPO, "#7", T1)
 
 
-# ---------------------------------------------------------------- 时间线装配
 
 def test_timeline_assembles_steps_tokens_and_timing():
     _grant(REPO)
@@ -158,8 +146,8 @@ def test_timeline_assembles_steps_tokens_and_timing():
     assert d["counts"]["tasks"] == 1
     t = d["tasks"][0]
     assert t["id"] == T1 and t["agent_type"] == "coding"
-    assert t["queue_wait_s"] == 2, t          # enqueue → dispatch
-    assert t["duration_s"] == 127, t           # dispatch → terminal
+    assert t["queue_wait_s"] == 2, t
+    assert t["duration_s"] == 127, t
     assert len(t["steps"]) == 2 and t["steps"][0]["tool"] == "shell"
     assert t["tokens"]["total"] == 1600, t["tokens"]
     assert len(t["log_hits"]) == 1 and "crashed" in t["log_hits"][0]["msg"]
@@ -186,7 +174,6 @@ def test_pipeline_trace_groups_all_tasks_of_issue():
     assert d["counts"]["tasks"] == 2, d["tasks"]
     assert {t["agent_type"] for t in d["tasks"]} == {"vod", "coding"}
     assert d["kind"] == "pipeline"
-    # 按 issue 直接查（前端入口）
     d2 = tr.pipeline_by_issue(user, "org/trace-mine", "#7")
     assert d2["counts"]["tasks"] == 2
     assert d2["issue_id"] == "#7"
@@ -201,7 +188,6 @@ def test_timeline_without_steps():
     assert "steps" not in d["tasks"][0]
 
 
-# ---------------------------------------------------------------- 可见范围
 
 def test_other_users_trace_is_invisible():
     _grant(REPO)
@@ -219,7 +205,6 @@ def test_unknown_trace_returns_empty():
     assert d["tasks"] == [] and d["kind"] == "unknown"
 
 
-# ---------------------------------------------------------------- 路由
 
 def test_routes_trace_and_404_for_out_of_scope():
     from fastapi.testclient import TestClient
@@ -236,18 +221,14 @@ def test_routes_trace_and_404_for_out_of_scope():
             r = cli.get(f"/api/obs/trace/{tr.task_trace_id(T1)}")
             assert r.status_code == 200, r.text
             assert r.json()["tasks"][0]["id"] == T1
-            # 他人仓库 → 404
             r = cli.get(f"/api/obs/trace/{tr.task_trace_id(T2)}")
             assert r.status_code == 404, r.text
-            # 不存在的 trace → 404
             r = cli.get("/api/obs/trace/tr_0000000000000000")
             assert r.status_code == 404, r.text
-            # 按 issue 查流水线
             r = cli.get("/api/obs/trace", params={"repo": "org/trace-mine", "issue_id": "#7"})
             assert r.status_code == 200 and r.json()["counts"]["tasks"] == 1, r.text
             r = cli.get("/api/obs/trace", params={"repo": "org/trace-theirs", "issue_id": "#9"})
             assert r.status_code == 404, r.text
-            # 回填端点
             r = cli.post("/api/obs/trace/stamp")
             assert r.status_code == 200 and "stamped" in r.json(), r.text
     finally:

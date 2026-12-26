@@ -87,15 +87,12 @@ class WechatChannel(Channel):
         self.session_paused = 0
         self.cursor_updates = 0
         self.paused_for = 0.0
-        # Issue #3799：健康状态机（注入自引擎级 tracker，缺省不启用 → 行为与旧版一致）
         self._health = health
         self._log_agg = log_agg if log_agg is not None else HourlyLogAggregator()
         self._retry_wake = asyncio.Event()
         self.retry_requests = 0
         self._loop_running = False
         self._loop: asyncio.AbstractEventLoop | None = None
-        # 是否正处于暂停等待（Issue #3799 审查 Optional）：健康渠道上的 retry_now
-        # 不置唤醒闸，避免闸滞留到下一次 ret=-14 跳过 1h 等待立即重试。
         self._pause_wait_active = False
 
     def type(self) -> Type:
@@ -155,9 +152,6 @@ class WechatChannel(Channel):
         if not self._loop_running:
             return False
         if not self._pause_wait_active:
-            # 渠道健康时无事可唤醒（PR #1983 审查 Optional）：不置闸——置了会滞留，
-            # 下一次 ret=-14 将跳过 1h 等待立即重试（账号级风控下有加重风险）。
-            # 返回 True：连接循环在跑，不向管理台报 channel_not_running。
             return True
         self.retry_requests += 1
         loop = self._loop
@@ -180,9 +174,6 @@ class WechatChannel(Channel):
 
     async def connect(self, ctx: CancelContext) -> None:
         if credentials_incomplete(self._cfg.raw or {}):
-            # 占位符凭据（bot_token 缺失或等于 app_id）连一次也只会拿回会话超时，
-            # 不能按 ret=-14 暂停并告警：绑定从未完成，状态应显示「未完成绑定」，
-            # 由归属人重新扫码写入真 token。PermanentChannelError 阻止本轮重连。
             log.warning("[wechat:%s] binding incomplete: no scanned bot_token, "
                         "wait for a QR re-bind", self._install_tag())
             raise PermanentChannelError(
@@ -226,7 +217,6 @@ class WechatChannel(Channel):
                 except Exception as e:
                     raise ChannelError(f"wechat getupdates error: {e!r}") from e
 
-                # 轮询成功 = getupdates 已恢复：清 paused / 告警 resolved（未暂停时零开销）
                 self._record_resume()
                 await self._consume(response, ctx)
                 self._advance_cursor(as_str(response.get("get_updates_buf")))
@@ -382,8 +372,6 @@ class WechatChannel(Channel):
             log_summary("[wechat] notifystart/notifystop", summary)
 
     async def _notify_start(self) -> None:
-        # notify 属于协议客户端能力，sender 在引擎里被 CountingSender 包了一层，
-        # 不带 notify_*；优先走 client，兜底再试 sender（缺失即跳过，不算故障）。
         notifier = getattr(self._client, "notify_start", None) or getattr(self._sender, "notify_start", None)
         if notifier is None:
             return
@@ -409,8 +397,6 @@ class WechatChannel(Channel):
         self._handler_tasks.clear()
         await self._notify_stop()
         self._flush_log_agg()
-        # sender（可能被 CountingSender 透明包装）自己的聚合窗口也要收尾
-        # （PR #1983 审查 Required：sender 侧无 flush 调用点会丢最后一个窗口）。
         inner = getattr(self._sender, "_inner", self._sender)
         sender_flush = getattr(inner, "flush_log_agg", None)
         if callable(sender_flush):

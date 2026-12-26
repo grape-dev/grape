@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from typing import Callable
 
 from src.kernel.sandbox_states import LIVE_SANDBOX_STATES
@@ -19,13 +20,22 @@ class SandboxRepository:
         from src.kernel.session_manager import db, db_lock
         return db, db_lock
 
+    @contextmanager
+    def _read_cursor(self):
+        if self._session_factory:
+            db, guard = self._get_session()
+            with guard:
+                yield db.cursor()
+            return
+        from src.kernel.bulk_read import reader
+        with reader("runtime") as c:
+            yield c
+
     def query_task_context(self, task_id: str) -> tuple[str, str, int]:
         if not task_id:
             return "", "", 0
         try:
-            db, db_lock = self._get_session()
-            with db_lock:
-                c = db.cursor()
+            with self._read_cursor() as c:
                 c.execute(
                     "SELECT issue_id, repo_key, user_id FROM agent_tasks WHERE id=?",
                     (task_id,),
@@ -72,9 +82,7 @@ class SandboxRepository:
     def query_runtime_info(self, runtime_id: int) -> dict:
         try:
             import json as _json
-            db, db_lock = self._get_session()
-            with db_lock:
-                c = db.cursor()
+            with self._read_cursor() as c:
                 c.execute("SELECT runtime_info FROM agent_runtimes WHERE id=?", (runtime_id,))
                 row = c.fetchone()
             if row and row[0]:
@@ -85,12 +93,6 @@ class SandboxRepository:
 
     def query_sandbox_template(self, engine_name: str, runtime_id: int | None = None,
                                provider_id: str = "") -> tuple[str, str]:
-        """解析 (template_id, platform)。
-
-        ``provider_id`` 非空 = 按任务 provider 作用域解析：候选只认同 provider 的
-        模板行，且不再回退到「任意启用 provider」——跨 provider 取模板会让任务
-        拿到别的平台模板 id（Issue #24：DevBox 任务被次 provider 的失效模板拖失败）。
-        """
         try:
             db, db_lock = self._get_session()
             with db_lock:
@@ -127,14 +129,11 @@ class SandboxRepository:
                             _top = max(_tied, key=lambda x: str(x[3] or ""))
                             return _top[0] or "", _platform(_top) or ""
                 if _scope_pid:
-                    # 作用域内无可用模板：返回空，由调用方判 provider 不可用，
-                    # 绝不跨 provider 兜底（否则就是本次事故的「次 provider」）。
                     return "", ""
                 from src.domains.runtime.agents.sandbox.backends import get_cloud_platforms as _get_cp
                 _cloud_list = _get_cp()
                 if not _cloud_list:
                     return "", ""
-                # 表归 mgmt：两个分支都有现成 public 原语（单点 + 任意行兜底）
                 from src.domains.mgmt import public as _mg_esc
                 if runtime_id is not None and engine_name:
                     _sp = _mg_esc.engine_sandbox_provider_of(runtime_id, engine_name, _cloud_list)
@@ -170,11 +169,6 @@ class SandboxRepository:
                                 (provider, state, _ts, sandbox_id),
                             )
                     else:
-                        # 活着声明只能推进 live 行：非 live 的 killed / kill_failed / lost /
-                        # stale / orphaned 是已终结或杀箱待重试，续租把它们写回 running 会让
-                        # sweeper 的重试杀箱失去对象（CS7-10）。killed 是终态声明、单调收敛，
-                        # 不受此限。先读一次台账拿出结论，再在 UPDATE 上重述同一条守卫——
-                        # 读与写是两条语句，跨进程的 sweeper 可能恰好落在两者之间。
                         if state in LIVE_SANDBOX_STATES and sandbox_id:
                             c.execute("SELECT state FROM grape_t_cloud_sandboxes "
                                       "WHERE sandbox_id=?", (sandbox_id,))

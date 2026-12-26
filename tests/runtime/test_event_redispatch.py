@@ -1,10 +1,3 @@
-"""redispatch 事件终态重置测试（weekly-05 event-redispatch-terminal-reset-design）。
-
-覆盖：
-- UT-01 reset_event_terminal：failed 事件 → running + structured_output/result 清空
-- UT-02 redispatch 重置后 complete 能写 structured_output（failed→reset running→completed）
-- UT-03 普通（非 reset）complete 仍受终态保护（failed 不被 completed 覆盖）
-"""
 import os, sys, json
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -40,7 +33,6 @@ def _get_event(seq):
         return c.fetchone()
 
 
-# UT-01：reset_event_terminal 重置 failed 事件并清结构化产出
 
 def test_reset_terminal_clears_failed_event():
     from src.domains.runtime.event_store import reset_event_terminal
@@ -52,7 +44,6 @@ def test_reset_terminal_clears_failed_event():
     assert result == ""
 
 
-# UT-02：reset 后 complete 能写 structured_output 并转 completed
 
 def test_after_reset_complete_writes_structured():
     from src.domains.runtime.event_store import reset_event_terminal, update_event_complete
@@ -69,7 +60,6 @@ def test_after_reset_complete_writes_structured():
     assert json.loads(so)["conclusion"] == "重跑成功"
 
 
-# UT-03：普通（非 reset）终态保护仍生效——failed 不被 completed 覆盖
 
 def test_terminal_protection_preserved():
     from src.domains.runtime.event_store import update_event_complete
@@ -77,6 +67,6 @@ def test_terminal_protection_preserved():
     update_event_complete(9103, "completed", exit_code=0, result="不应生效",
                           structured_output={"actions": [], "conclusion": "x", "artifacts": []})
     st, so, result = _get_event(9103)
-    assert st == "failed"          # 保持
-    assert result == "已失败"      # 未被覆盖
-    assert so is None              # 不写 structured_output
+    assert st == "failed"
+    assert result == "已失败"
+    assert so is None

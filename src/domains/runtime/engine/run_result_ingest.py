@@ -115,7 +115,7 @@ def scan_ingest_candidates(runs_root: str, stages, result_exists) -> list[str]:
             continue
         try:
             exists = bool(result_exists(run_id))
-        except Exception as exc:  # noqa: BLE001 - 判重失败按未入库处理，跳过该 run 不阻断整轮
+        except Exception as exc:
             log.warning(f"run_result_ingest: result_exists failed run={run_id}: {exc}")
             continue
         if not exists:
@@ -134,7 +134,7 @@ def ingest_run_once(run_id, result_exists, ingest) -> dict:
         if result_exists(rid):
             return {"run_id": rid, "status": STATUS_SKIPPED,
                     "reason": "already_ingested"}
-    except Exception as exc:  # noqa: BLE001 - 判重失败按未入库处理，由主过程兜底
+    except Exception as exc:
         return {"run_id": rid, "status": STATUS_FAILED,
                 "error": f"result_exists_failed: {exc}"}
 
@@ -144,7 +144,7 @@ def ingest_run_once(run_id, result_exists, ingest) -> dict:
                 return {"run_id": rid, "status": STATUS_SKIPPED,
                         "reason": "already_ingested"}
             ingest(rid)
-        except Exception as exc:  # noqa: BLE001 - 单 run 入库失败不阻断扫描
+        except Exception as exc:
             return {"run_id": rid, "status": STATUS_FAILED, "error": str(exc)}
     return {"run_id": rid, "status": STATUS_INGESTED}
 

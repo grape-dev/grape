@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""存量技能目录迁移到 OBS 固定 key（N17，见 obs-skill-storage-design.md §3 N17，v2.4）。
-
-枚举本地 skills/custom/、skills/repo/ 目录，逐技能规范化打包（与上传链路同款：
-根={skill_name}/、保留权限位、弃系统文件）→ 上传 OBS 固定 key（覆盖模型）→ DB 回写
-（skill_path=固定对象键）。
-
-用法：
-  python scripts/migrate_skills_to_obs.py [--dry-run] [--delete-after]
-  --dry-run      只列出将迁移的技能与对象键，不上传
-  --delete-after sha256 校验通过后删除本地技能目录（默认保留为缓存）
-"""
 import argparse
 import hashlib
 import io
@@ -20,12 +9,11 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.kernel.config import log, SKILLS_DIR  # noqa: E402
-from src.domains.runtime.storage import get_storage, skill_key  # noqa: E402
+from src.kernel.config import log, SKILLS_DIR
+from src.domains.runtime.storage import get_storage, skill_key
 
 
 def _norm_zip(skill_dir: str, skill_name: str) -> bytes:
-    """与 src.domains.mgmt.routes.skills._normalize_skill_zip 同款规范化重打包。"""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for root, dirs, files in os.walk(skill_dir):
@@ -47,7 +35,6 @@ def _sha256(data: bytes) -> str:
 
 
 def _scan() -> list[tuple[str, str, str]]:
-    """扫描本地技能目录，返回 [(scope, owner, skill_name)]。"""
     items: list[tuple[str, str, str]] = []
     custom_base = os.path.join(SKILLS_DIR, "custom")
     repo_base = os.path.join(SKILLS_DIR, "repo")
@@ -109,7 +96,6 @@ def main():
 
         zip_bytes = _norm_zip(skill_dir, skill_name)
         storage.save_bytes(object_key, zip_bytes)
-        # DB 回写（存在则更新 key，不存在插入；v2.4 无 current_version）
         with db_lock:
             c = db.cursor()
             c.execute("SELECT id FROM skill WHERE skill_name=? AND scope=? AND owner_id=? AND is_active=1",
@@ -124,7 +110,6 @@ def main():
         print(f"  [ok] {db_scope}/{db_owner}/{skill_name} -> {object_key} ({len(zip_bytes)} bytes)")
 
         if args.delete_after:
-            # sha256 校验（对象已上传，本地目录删除前校验 zip 一致性）
             remote = storage.read_bytes(object_key)
             if remote is not None and _sha256(remote) == _sha256(zip_bytes):
                 import shutil

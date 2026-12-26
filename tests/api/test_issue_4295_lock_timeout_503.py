@@ -1,12 +1,3 @@
-"""Issue #4295：db_lock 有界等锁超时 → **503 + Retry-After**（语义与 502 分离）。
-
-现网 19:55:05 ``POST /api/repos/host`` 在 99.9s 持有窗口内被卡 47.9s/56.2s 后返回
-**502**，前端只看到"服务异常"、无从重试。修复后的口径：
-
-- 进程内锁等待超预算 = 本机繁忙 → **503** + ``Retry-After``（可重试）；
-- 上游 VCS 故障仍是 502（保持不变，本用例不复述）；
-- 全局兜底仍返回 500，不被 503 处理器吃掉。
-"""
 from __future__ import annotations
 
 import threading
@@ -31,9 +22,8 @@ def _build_app() -> FastAPI:
 
     @app.get("/hold")
     def hold():
-        """模拟"前台读端点持 db_lock"：等锁超预算 → 503。"""
         from src.kernel.session_manager import db_lock
-        path_var.set("/api/issues/acme/demo")  # 前台请求上下文（生产由中间件写入）
+        path_var.set("/api/issues/acme/demo")
         with db_lock:
             return {"ok": True}
 
@@ -91,7 +81,6 @@ def test_uncontended_lock_request_is_unaffected(env_timeout):
 
 
 def test_generic_error_still_maps_to_500(env_timeout):
-    # raise_server_exceptions=False：断言的是"服务端返回什么"，不是 TestClient 重抛
     with TestClient(_build_app(), raise_server_exceptions=False) as client:
         resp = client.get("/boom")
     assert resp.status_code == 500
@@ -101,9 +90,8 @@ def test_generic_error_still_maps_to_500(env_timeout):
 def test_retry_after_default_is_used_when_env_unset(monkeypatch):
     monkeypatch.delenv(RETRY_AFTER_ENV, raising=False)
     from src.api.exception_handlers import _retry_after_s
-    # Issue #5439：默认回退间隔提升到 30s，落在建议的 30–60s 窗口
     assert 30 <= _retry_after_s() <= 60
-    monkeypatch.setenv(RETRY_AFTER_ENV, "0")  # 下限夹到 1（显式 env 覆盖仍生效）
+    monkeypatch.setenv(RETRY_AFTER_ENV, "0")
     assert _retry_after_s() == 1
     monkeypatch.setenv(RETRY_AFTER_ENV, "not-a-number")
     assert 30 <= _retry_after_s() <= 60
@@ -119,7 +107,6 @@ def test_install_is_idempotent_and_keeps_single_handler_set():
 
 
 def test_timeout_handler_logs_owner_and_holder(env_timeout, caplog):
-    """ERROR 日志必须带 waiter/holder/budget —— 现场只有 99.9s 持有者 owner 才可定位。"""
     from src.kernel.session_manager import db_lock
 
     ready = threading.Event()

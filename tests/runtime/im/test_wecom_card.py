@@ -1,13 +1,3 @@
-"""企微 Card IR 渲染测试（Issue #1254 批 3）。
-
-覆盖：
-  - Card IR → template_card 载荷（text_notice / button_interaction）；
-  - select 选项 → 可点按钮，key 解回 `/bind 2`（与「回复数字」同一处理路径）；
-  - 无模板 → markdown 降级 + `card_action_unsupported`（内容不丢、不静默）；
-  - payload 通过 egress 空载荷护栏（否则卡片永远发不出去）；
-  - 业务层零平台字段（`tests/im/test_card_ir.py` 静态检查的配套断言）；
-  - 台账 register/lookup/TTL。
-"""
 import json
 
 import pytest
@@ -55,10 +45,10 @@ def test_select_options_become_clickable_buttons_with_decodable_keys():
     payload = build_template_card(card)
     template = payload["template_card"]
     assert template["card_type"] == "button_interaction"
-    assert template["task_id"]                     # 真回调需要 task_id
+    assert template["task_id"]
     keys = [b["key"] for b in template["button_list"]]
     assert len(keys) == 3
-    assert event_key_to_command(keys[1]) == "/bind 2"   # FR-6：点「2」= 回复 2
+    assert event_key_to_command(keys[1]) == "/bind 2"
     assert decode_action_key(keys[0])["cmd"] == "/bind 1"
 
 
@@ -69,18 +59,17 @@ def test_fields_and_link_actions_render_to_platform_structures():
     template = build_template_card(card)["template_card"]
     assert {"keyname": "状态", "value": "运行中"} in template["horizontal_content_list"]
     assert template["jump_list"][0]["url"] == "https://example.com/t/1"
-    assert "button_list" not in template            # 只有跳转动作 → 不出回调按钮
+    assert "button_list" not in template
 
 
 def test_button_overflow_degrades_to_command_hint():
     card = Card(title="很多选项", blocks=(select_block("仓库", _bind_options(10)),))
     template = build_template_card(card)["template_card"]
-    assert len(template["button_list"]) == 6       # 上限内给按钮
-    assert "/bind 10" in template["sub_title_text"]  # 超出的用文字提示，动作不丢
+    assert len(template["button_list"]) == 6
+    assert "/bind 10" in template["sub_title_text"]
 
 
 def test_renderer_payload_passes_egress_empty_guard():
-    """egress 护栏按 msgtype=markdown 判空：载荷必须自带 markdown 兜底文本。"""
     renderer = WecomCardRenderer(template_enabled=True)
     rendered = renderer.render(simple_card("标题", "正文"))
     payload = rendered.payload

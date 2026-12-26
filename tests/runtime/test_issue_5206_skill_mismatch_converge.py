@@ -1,15 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #5206：skill_mismatch fail-closed 失败收敛回归。
-
-覆盖：
-1. 默认关闭的显式降级开关；开启时按可恢复处理并记录降级原因。
-2. 缺失文件清单 / mismatch 项提取。
-3. 可恢复 → awaiting_input，不可恢复 → failed；降级开关覆盖不可恢复判定。
-4. 收敛出口：失败评论（含缺失文件清单/event seq/修复指引）+ 状态收敛 + payload 留痕。
-5. 同一 seq 幂等（重复失败上报不重复收敛）。
-6. 失败通知携带原因 + 修复指引。
-7. 三个守卫收口点（_fail_event / fail_task / 物料校验门禁）均已接入收敛出口。
-"""
 import inspect
 import json
 import os
@@ -64,7 +52,6 @@ def _payload(seq=_SEQ):
     return json.loads(row[0] or "{}") if row and row[0] else {}
 
 
-# ---------------------------------------------------------------- 开关 / 判定
 
 def test_degrade_switch_defaults_off(monkeypatch):
     monkeypatch.delenv(cv.DEGRADE_ENV, raising=False)
@@ -107,7 +94,6 @@ def test_is_skill_mismatch_reason_markers():
     assert not cv.is_skill_mismatch_reason("plain failure")
 
 
-# ---------------------------------------------------------------- 评论 / 通知
 
 def test_build_comment_contains_missing_files_seq_and_guidance():
     st = cv.build_convergence_status({"skill": "vod-cli", "actual": "casegen-prep",
@@ -142,7 +128,6 @@ def test_pipeline_failure_notify_enriched_for_skill_mismatch():
     assert "修复指引" not in generic
 
 
-# ---------------------------------------------------------------- 收敛出口
 
 def test_converge_posts_comment_sets_status_and_records_payload(monkeypatch):
     monkeypatch.delenv(cv.DEGRADE_ENV, raising=False)
@@ -199,7 +184,7 @@ def test_converge_is_idempotent_per_seq(monkeypatch):
     assert first["converged"] is True
     assert second["converged"] is False
     assert second["reason"] == "already_converged"
-    assert calls["n"] == 2  # 仅首次：一次评论 + 一次状态
+    assert calls["n"] == 2
 
 
 def test_converge_ignores_non_skill_mismatch(monkeypatch):
@@ -209,7 +194,6 @@ def test_converge_ignores_non_skill_mismatch(monkeypatch):
     assert out["reason"] == "not_skill_mismatch"
 
 
-# ---------------------------------------------------------------- 收口点接入
 
 def test_guard_exit_points_wired_to_converge():
     from src.domains.runtime.pipeline import event_pipeline

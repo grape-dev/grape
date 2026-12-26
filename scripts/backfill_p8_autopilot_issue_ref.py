@@ -1,23 +1,4 @@
 #!/usr/bin/env python3
-"""P8-consistency 存量回填：issue 型 autopilot 失败任务补 issue_id 回链键。
-
-背景：agent_tasks 中 event_type='autopilot_event' 且 agent_type='issue' 的行
-（旧代码创建入队时 issue_id 恒空——成功/失败行都空）整体丢出 dashboard issue 统计
-（dashboard.py:565 按 issue_id IS NOT NULL 分组）。修复后新任务创建即落
-无数字合成键 autopilot-<letters>；本脚本把存量空回链行回填为同一确定性键
-（同一 autopilot 任务历史行与未来行分组一致）。
-
-关联规则（关联不上不硬造）：
-- agent_tasks.id -> autopilot_executions.agent_task_id -> autopilot_executions.task_id
-  -> autopilot_tasks.id -> _autopilot_issue_ref(task_id)；
-- agent_task_id 为空的历史行走兜底 event_seq=autopilot_executions.id；
-- 两条都关联不上（无 autopilot 任务行）→ 跳过并报告，不写值；
-- vod 型空回链是设计口径（不属 issue 统计），本脚本不触碰。
-
-用法：
-  python3 scripts/backfill_p8_autopilot_issue_ref.py            # dry-run（默认）
-  python3 scripts/backfill_p8_autopilot_issue_ref.py --apply    # 实际回填
-"""
 import argparse
 import os
 import sqlite3
@@ -28,8 +9,6 @@ sys.path.insert(0, ROOT)
 
 
 def _issue_ref(task_id) -> str:
-    # 与 src/domains/runtime/engine/scheduler.py::_autopilot_issue_ref 同口径
-    # （此处独立实现，避免拉起整个 app 依赖；两处同步由回归用例锁定）
     try:
         n = int(task_id or 0)
     except (TypeError, ValueError):
@@ -56,7 +35,6 @@ def main():
         "AND event_type='autopilot_event' AND agent_type='issue'").fetchall()
     print(f"候选空回链 issue 型任务: {len(rows)}")
 
-    # exec 映射：agent_task_id -> task_id；event_seq(=exec id) -> task_id
     at_map, seq_map = {}, {}
     for exec_id, task_id, agent_task_id in c.execute(
             "SELECT id, task_id, agent_task_id FROM autopilot_executions"):

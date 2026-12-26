@@ -1,36 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #536 · 危险 DDL CI/pre-commit 卡点。
-
-规则：db_setup.py diff 中**新出现的** DROP/RENAME/MODIFY COLUMN 语句必须出现在
-_cleanup 声明块内——即满足以下任一：
-  a) 出现在 `_destructive_ddl(...)` 调用的参数行内（唯一入口）；
-  b) 出现在 kind="cleanup" 的注册表声明行附近（register_migration(..., "cleanup", ...)）。
-
-检查范围：`git diff <base>...HEAD` 中 src/api/db_setup.py 与 scripts/migrations/*.py 的**新增行**
-（`<base>` 可为分支名、远端引用或 SHA；禁止全历史扫描——历史内联语句是 legacy-stamp
-打包内容，不在本次整改范围）。
-
-base 解析（#6575）：
-  1. 显式入参 `--base <ref/sha>`（或唯一位置参数）；`--base-source` 标注来源标签；
-     选项缺值/空值属用法错误，argparse 直接退出码 2，不回退默认分支；
-  2. `GRAPE_PR_DIFF`——被审 PR 的 base sha；
-  3. CI 目标分支环境变量 CI_MERGE_REQUEST_TARGET_BRANCH_NAME / GITHUB_BASE_REF；
-  4. 仓库默认分支（origin/HEAD 指向，缺失时探测 origin/dev|main|master）。
-  `GRAPE_WORK_BRANCH` 是工位工作分支，不是被审 PR 的 base，不作 diff 基线。
-  base 不可解析（无显式入参、无上述环境变量、默认分支探测失败，或所有候选引用
-  均不存在）→ **FAIL（退出码 2）**，不允许 fail-open 放行（否则非法 DDL 静默通过 CI）。
-
-用法（选项缺值直接以退出码 2 结束，不当作「未给 base」回退默认分支）：
-  python3 scripts/check-destructive-ddl.py                 # 自动探测 base
-  python3 scripts/check-destructive-ddl.py --base origin/dev
-                                                           # 显式指定 base
-  python3 scripts/check-destructive-ddl.py weekly-09       # 位置参数写法（兼容旧用法）
-
-退出码：0 = 通过；1 = 发现未收口的新增危险 DDL；2 = 环境/用法错误（含 base 不可解析）。
-pre-commit 接入（仓库暂无 .pre-commit-config.yaml，本地 hook 手动安装）：
-  ln -sf ../../scripts/check-destructive-ddl.py .git/hooks/pre-commit
-"""
-import argparse
 import glob
 import io
 import os
@@ -45,20 +13,14 @@ TARGET_FILES = ["src/api/db_setup.py"] + sorted(
     for p in glob.glob(os.path.join(REPO_ROOT, "scripts", "migrations", "*.py"))
 )
 
-# 危险 DDL 形态（大小写不敏感；行内匹配）
-# 列级 + 表级都要覆盖：表级形态（DROP/RENAME TABLE、ALTER ... RENAME TO）一旦漏掉，
-# 把重建迁移回退成裸 DDL 时 CI 仍全绿（评审 G-1）。
 _DESTRUCTIVE_RE = re.compile(
     r"\b(DROP\s+COLUMN|RENAME\s+COLUMN|MODIFY\s+COLUMN|"
     r"DROP\s+TABLE|RENAME\s+TABLE|TRUNCATE\s+TABLE)\b"
     r"|\bALTER\s+TABLE\s+\S+\s+RENAME\s+TO\b", re.IGNORECASE)
-# 收口形态 a：_destructive_ddl( 调用行
 _COLLECTED_RE = re.compile(r"_destructive_ddl\s*\(", re.IGNORECASE)
-# 收口形态 b：cleanup 声明（注册表登记行）
 _CLEANUP_DECL_RE = re.compile(
     r"register_migration\s*\(|kind\s*=\s*[\"']cleanup[\"']|[\"']cleanup[\"']\s*,",
     re.IGNORECASE)
-# 探测逻辑行（'DROP COLUMN' in sql 之类的成员判断，非 DDL 语句本身）
 _MEMBERSHIP_RE = re.compile(
     r"[\"'](DROP|RENAME|MODIFY|TRUNCATE)\s+(COLUMN|TABLE)[\"']\s+in\b",
     re.IGNORECASE)
@@ -69,12 +31,6 @@ def _paren_balance(line: str) -> int:
 
 
 def _hidden_lines(path: str) -> set:
-    """文件里属于 STRING / COMMENT 令牌的行号（1 基）。
-
-    按令牌判断而不是「三引号出现次数奇偶」——后者在 diff hunk 从 docstring 中间开始
-    时状态是错的（hunk 里看不到开头的 `\"\"\"`），把 docstring 正文当代码扫，
-    实测误报 db_setup.py 里一句 `ALTER TABLE ... RENAME TO` 说明文字（2026-11-13）。
-    """
     rc, src = _git("show", f"HEAD:{path}")
     if rc != 0:
         return set()
@@ -84,18 +40,11 @@ def _hidden_lines(path: str) -> set:
             if tok.type in (tokenize.STRING, tokenize.COMMENT):
                 hidden.update(range(tok.start[0], tok.end[0] + 1))
     except (tokenize.TokenError, IndentationError):
-        pass  # 语法不完整时退化为只跳过显式注释行，不误判为通过
+        pass
     return hidden
 
 
 def _classify_added_lines(added):
-    """按序状态机解析新增行，返回未收口的危险 DDL 行。
-
-    added 项可为 (file, lineno, text) / (file, text) / text：
-    - 带 lineno 时用 tokenize 精确屏蔽字符串与注释行（真实 diff 路径）；
-    - 不带 lineno（单元测试/旧调用点）时退回「三引号奇偶」启发式。
-    lineno < 0 表示 hunk 边界（括号深度不可跨 hunk 推断，遇到就归零）。
-    """
     violations = []
     collected_depth = 0
     hidden_cache = {}
@@ -133,7 +82,6 @@ def _classify_added_lines(added):
                 continue
         if _MEMBERSHIP_RE.search(ln):
             continue
-        # 收口形态行先登记括号深度（开括号行本身可不含 DDL 关键词）
         if _COLLECTED_RE.search(ln) or _CLEANUP_DECL_RE.search(ln):
             collected_depth = max(_paren_balance(ln), 0)
             continue
@@ -149,34 +97,8 @@ def _git(*args):
     return out.returncode, out.stdout
 
 
-def _ref_exists(ref: str) -> bool:
-    rc, _ = _git("rev-parse", "--verify", "--quiet", ref)
-    return rc == 0
-
-
-def _repo_default_branch() -> str:
-    """仓库默认分支；全部候选缺失返回空串（交由调用方 FAIL）。"""
-    rc, out = _git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
-    ref = out.strip()
-    if rc == 0 and ref:
-        return ref[len("origin/"):] if ref.startswith("origin/") else ref
-    # origin/HEAD 在 worktree / 浅克隆里常缺失，按常见默认分支名探测现存引用
-    for cand in ("dev", "main", "master"):
-        if _ref_exists(f"origin/{cand}") or _ref_exists(cand):
-            return cand
-    return ""
-
-
-def _detect_base():
-    """解析 diff 基线及来源：PR base > CI 目标分支 > 仓库默认分支。
-
-    返回 (base, source)，source ∈ {pr_metadata, default_branch}。
-    不读 GRAPE_WORK_BRANCH：它是工位工作分支，不是被审 PR 的 base。
-    """
-    pr_base = os.environ.get("GRAPE_PR_DIFF", "").strip()
-    if pr_base:
-        return pr_base, "pr_metadata"
-    for env_name in ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GITHUB_BASE_REF"):
+def _detect_base() -> str:
+    for env_name in ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "GRAPE_WORK_BRANCH"):
         val = os.environ.get(env_name, "").strip()
         if val and val != "HEAD":
             return val, "pr_metadata"
@@ -235,17 +157,14 @@ def _diff_ref(base: str):
 
 
 def _added_lines(base: str):
-    """diff 中目标文件的新增行（带 + 前缀去除）。
-
-    返回 (lines, error)。base 无法解析（候选引用均不存在）时 error 非空——
-    调用方必须 FAIL（QA-Impt：不允许 fail-open 放行）。
-    """
-    ref, err = _diff_ref(base)
-    if err:
-        return [], err
-    rc, out = _git("diff", f"{ref}...HEAD", "--", *TARGET_FILES, "--unified=0")
+    rc, out = _git("diff", f"origin/{base}...HEAD", "--", *TARGET_FILES,
+                   "--unified=0")
     if rc != 0:
-        return [], f"无法 diff {ref}...HEAD（git diff 退出码 {rc}）"
+        rc, out = _git("diff", f"{base}...HEAD", "--", *TARGET_FILES, "--unified=0")
+        if rc != 0:
+            return [], (f"无法 diff base={base}（origin/{base} 与本地 {base} 均不存在）。"
+                        f"CI 必须传入目标分支（参数 / CI_MERGE_REQUEST_TARGET_BRANCH_NAME / "
+                        f"GRAPE_WORK_BRANCH），base 不可解析按 FAIL 处理，不做 fail-open。")
     lines = []
     cur_file = ""
     new_lineno = 0
@@ -255,7 +174,6 @@ def _added_lines(base: str):
         elif ln.startswith("@@"):
             m = re.search(r"\+(\d+)(?:,\d+)?", ln)
             new_lineno = int(m.group(1)) if m else 0
-            # hunk 边界：括号深度/文档状态不能跨 hunk 继承（-1 为哨兵行号）
             lines.append((cur_file, -1, ln))
         elif ln.startswith("+") and not ln.startswith("+++"):
             lines.append((cur_file, new_lineno, ln[1:]))
@@ -301,10 +219,6 @@ def main(argv):
         print(f"[check-destructive-ddl] PASS（base={base}，来源 {source}，无新增行）")
         return 0
 
-    # QA 复审 M-2：scripts/migrations/ 是一次性迁移脚本——受控通道（常量驱动的
-    # 表/列名、逐文件人工评审），其中的危险 DDL 不适用 db_setup 的
-    # _destructive_ddl/cleanup 收口形态；单独计数报告，不判违规。
-    # 归一成 (file, lineno, text)：兼容测试/旧调用点给出的 (file, text) 与裸文本。
     norm = []
     for t in added:
         if isinstance(t, str):

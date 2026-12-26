@@ -1,27 +1,3 @@
-"""Pre-run input sinking and executor-side input loading for a run directory.
-
-The engine consumes the input during its pre-run (``step/start`` -> ``clean``)
-but the run root only keeps ``01_clean/`` and ``run.json``. The independent
-executor (``clean-coding``) takes ``<run_root>/<run_id>/input.json`` as its
-idempotent-rerun entry and exits 3 when the file is absent, so a pre-run run
-cannot be replayed.
-
-This module is the single implementation the runtime wires into both sides:
-
-- :func:`sink_run_input` writes the consumed input to ``<run_dir>/input.json``
-  atomically after the engine consumed it (full copy, or a deterministic
-  reference document when the input exceeds the inline cap) and registers it
-  through :mod:`run_input_artifact` so ``meta.input_hash`` is populated;
-- :func:`load_run_input` resolves the payload from either form and recomputes
-  ``input_hash``; only a genuinely missing ``input.json`` raises
-  :class:`RunInputMissing` (the executor keeps its exit-3 behaviour for that
-  case), while an unresolvable reference or a hash mismatch raises a distinct
-  error so the executor cannot fail as if the input were simply absent.
-
-The run directory writer and the executor are produced by the task runtime
-(vod service), not by this repository; this module is the shared implementation
-the runtime wires in. See ``docs/issue-7163/integration.md``.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -108,7 +84,6 @@ class RunInputHashMismatch(RunInputSinkError):
 
 
 def default_max_inline_bytes() -> int:
-    """Inline-copy cap; inputs at or below it are copied, larger ones referenced."""
     return env_int(MAX_INLINE_ENV, DEFAULT_MAX_INLINE_BYTES)
 
 
@@ -130,7 +105,6 @@ def is_reference_doc(payload) -> bool:
 
 
 def _atomic_copy_and_hash(src_path: str, dest_path: str) -> tuple[int, str]:
-    """Copy ``src_path`` to ``dest_path`` atomically, hashing the copied bytes."""
     directory = os.path.dirname(os.path.abspath(dest_path)) or "."
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(dest_path) + ".",
@@ -157,8 +131,6 @@ def _atomic_copy_and_hash(src_path: str, dest_path: str) -> tuple[int, str]:
 
 
 def _reference_doc(source: str, size: int, digest: str) -> dict:
-    # Deterministic: same source/size/hash produces byte-identical input.json,
-    # so a repeated sink over the same run does not change input_hash.
     return {
         REFERENCE_MARKER: REFERENCE_VERSION,
         "algorithm": _HASH_ALGORITHM,
@@ -169,7 +141,6 @@ def _reference_doc(source: str, size: int, digest: str) -> dict:
 
 
 def _write_payload(run_dir: str, *, source_path, content, cap: int):
-    """Write input.json and return ``(form, payload_size, payload_sha256, source)``."""
     dest = _input_path(run_dir)
     if content is not None:
         data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
@@ -184,11 +155,6 @@ def _write_payload(run_dir: str, *, source_path, content, cap: int):
     if not os.path.isfile(src):
         raise RunInputMissing(f"input 源文件缺失: {src}（run_dir={run_dir}）")
     if os.path.realpath(src) == os.path.realpath(dest):
-        # Re-sinking the run's own input.json must keep the form already on
-        # disk: a reference document stays a reference (registered with its
-        # declared size/hash), a plain copy stays a copy regardless of size.
-        # Reading a reference document's bytes as the payload, or overwriting
-        # the input with a reference to itself, hands the executor wrong input.
         return _describe_existing_input(src, run_dir)
     size = os.path.getsize(src)
     if size <= cap:
@@ -201,7 +167,6 @@ def _write_payload(run_dir: str, *, source_path, content, cap: int):
 
 
 def _describe_existing_input(path: str, run_dir: str):
-    """Describe an in-place input.json as ``(form, size, payload_sha256, source)``."""
     size = os.path.getsize(path)
     digest = sha256_file(path)
     try:
@@ -218,19 +183,6 @@ def _describe_existing_input(path: str, run_dir: str):
 def sink_run_input(run_dir, *, source_path=None, content=None,
                    max_inline_bytes=None, stage: str = INPUT_STAGE,
                    now=None) -> dict:
-    """Persist the consumed input to ``<run_dir>/input.json`` and register it.
-
-    Call once the engine has consumed the input for the stage. Pick exactly one
-    of ``source_path`` (the consumed input file) or ``content`` (the bytes the
-    engine already read). Over the inline cap a ``source_path`` is required:
-    the run root then stores a deterministic ``{source, sha256, size,
-    algorithm}`` reference instead of a copy.
-
-    ``meta.input_hash`` always hashes the bytes of ``input.json`` (the full copy
-    or the reference document), which keeps it identical to the artifact
-    record; ``meta.input_content_sha256`` carries the payload hash for both
-    forms. Returns the same shape for either form.
-    """
     run_dir = _run_dir(run_dir)
     if not os.path.isdir(run_dir):
         raise RunInputMissing(f"run 目录不存在: {run_dir}")
@@ -304,13 +256,6 @@ def _parse_reference(doc: dict, run_dir: str) -> tuple[str, int, str]:
 
 
 def load_run_input(run_dir) -> dict:
-    """Resolve a run's input payload from the full copy or the reference form.
-
-    ``RunInputMissing`` means no ``input.json`` at all: the executor keeps its
-    original exit-3 behaviour. Any other failure (unreadable reference, missing
-    referenced source, hash mismatch) is a distinct error code, so the caller
-    must not report it as a normal "input absent" exit.
-    """
     run_dir = _run_dir(run_dir)
     path = _input_path(run_dir)
     if not os.path.isfile(path):
@@ -323,10 +268,6 @@ def load_run_input(run_dir) -> dict:
     expected_hash = str(meta.get("input_hash") or "")
 
     form_hint = str(meta.get(FIELD_INPUT_FORM) or "").strip().lower()
-    # Always inspect the bytes for the reference marker, even when meta says
-    # copy: a run re-sunk before this contract kept a reference document on disk
-    # while meta.input_form read copy, and treating those bytes as the payload
-    # would silently hand the executor the reference document instead of input.
     try:
         doc = json.loads(artifact_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):

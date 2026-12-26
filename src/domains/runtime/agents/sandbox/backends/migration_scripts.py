@@ -1,16 +1,3 @@
-"""沙箱内平台资产迁移脚本模板（Issue #5452）。
-
-Python 侧只负责传入路径参数与判定退出码；迁移的原子性/回滚逻辑集中在模板里，
-避免在 ``cubesandbox.py`` 中用字符串拼接 bury bash 程序。
-
-用法（``sh -c <template> -- <repo_dir> <asset_root> <old:new>...``）：
-- ``$1`` = repo 检出目录（遗留资产所在）
-- ``$2`` = 资产根目录（repo 外）
-- 其余参数 = ``<old>:<new>`` 迁移对，来源于 ``asset_paths.LEGACY_REPO_ASSET_DIRS``
-
-脚本把每个遗留目录先搬到 ``<dst>.migrating.<pid>``，目标目录为空则移除后就位；
-任一步失败回滚原位并以非 0 退出。skills 目录迁移后校验每个 ``SKILL.md`` 落点。
-"""
 
 MIGRATE_LEGACY_ASSETS_SH = r'''
 exec 2>&1

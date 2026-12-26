@@ -1,22 +1,3 @@
-"""安全回归：broker 换票失败不泄真实 key、claim 快照失败显式失败、LLM 票据密钥生产校验。
-
-覆盖：
-1. 生产判据 + broker=on + 缺 GRAPE_LLM_TOKEN_SECRET：/env 换票失败时响应里没有真实
-   `_LLM_API_KEY`，且保留 llm_cred_missing/env_error（broker=off 直连路径不受影响）；
-2. GRAPE_LLM_TOKEN_SECRET 生产判据下拒绝短值/复用 JWT_SECRET，开发/测试短值仍可用；
-2b. LLM broker 票据密钥 config 轮换池（tkh1 五段格式不变）：config 优先于 env、env
-   回退、零停机轮换（旧票仍验/移除旧 key 失效）、缺/错 kid_current 报错、生产弱/复用
-   config 拒绝、开发短值兼容、ctrl 票 try-all 轮换验签；
-2c. 密钥解析热路径缓存：同配置多次签发/验签/ctrl 往返只解析校验一次；池/kid/env
-   JWT_SECRET/jwt.secret_keys 变化自动失效；弱值/复用结果不缓存；返回值副本隔离；
-3. llm_proxy external 的 _token_secret RuntimeError 与 ctrl 票验签映射为 503（非 500）；
-4. claim 出口 env_extra_error：agent 显式返回 `_error` 而不把空快照当成功；
-5. broker 开关的布尔口径：env 标记 "0"/"false" 不得触发剥离，真值与进程
-   GRAPE_LLM_BROKER=on/1/true 仍 fail-closed；
-6. cloud_worker env 合并 fresh 优先：快照旧 token 不覆盖 /env 新值；
-7. worker 侧 broker 标记的布尔口径：转发仅真值并归一 "1"，防御层按解析结果走
-   fail-closed / direct。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -37,12 +18,11 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.agents.sandbox import token as tk  # noqa: E402
+from src.domains.runtime.agents.sandbox import token as tk
 
 
 @pytest.fixture(autouse=True)
 def _clean_security_env(monkeypatch):
-    """判据输入显式控制：宿主环境的 prod 标记/密钥不得改变用例口径。"""
     for name in ("GRAPE_DSN_RUNTIME", "GRAPE_DSN_MGMT", "GRAPE_DSN_INSIGHT",
                  "DEVOPS_DB_URL", "DEVOPS_DB_NAME", "GRAPE_RUNTIME_DB_NAME",
                  "DEVOPS_DB_HOST", "DEVOPS_DB_PATH", "GRAPE_HOST_ENV",
@@ -53,7 +33,6 @@ def _clean_security_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     from src.kernel import security_config as sc
     monkeypatch.setattr(sc, "_config", None)
-    # 主机名带 prod 的测试机不得把所有用例误判成生产判据命中。
     import src.kernel.host_identity as hi
     monkeypatch.setattr(hi, "engine_host", lambda: "unit-host")
     tk.reset_material_cache()
@@ -65,7 +44,6 @@ def _prod_dsn(monkeypatch):
     monkeypatch.setenv("DEVOPS_DB_NAME", "sample_prod_db")
 
 
-# ─────────────────────────── 1. broker 失败不泄真实 key ───────────────────────────
 
 class _RowCursor:
     def __init__(self, row):
@@ -79,7 +57,6 @@ class _RowCursor:
 
 
 class _StubDB:
-    """runtime_task_env 只读几行任务字段；返回固定行即可走完组装链。"""
 
     def __init__(self, row=(0, "", 7)):
         self._row = row
@@ -96,7 +73,7 @@ def _stub_runtime_env(monkeypatch, real_key: str, extra_env: dict | None = None)
 
     monkeypatch.setattr(rt, "ensure_task_access", lambda *_a, **_k: None)
 
-    def _inject(env, task_id, user_id, repo_key):
+    def _inject(env, task_id, user_id, repo_key, meta=None):
         env["_LLM_PROVIDER"] = "deepseek"
         env["_LLM_API_KEY"] = real_key
         env["_LLM_BASE_URL"] = "https://api.deepseek.com/v1"
@@ -121,15 +98,16 @@ def _call_runtime_task_env(task_id: str):
 
 
 def test_prod_broker_token_issue_failure_strips_real_llm_key(monkeypatch):
-    """生产缺 GRAPE_LLM_TOKEN_SECRET：换票失败后真实 key 不得随 /env 下发。"""
     import src.domains.runtime.llm_broker_settings as lbs
 
-    real_key = "sk-REAL-BROKER-ISSUE-FAIL"
-    monkeypatch.setenv("GRAPE_LLM_BROKER", "on")
+    real_key = "sk-REA...FAIL"
     _prod_dsn(monkeypatch)
     monkeypatch.setattr(lbs, "resolve_target",
                         lambda _server_url: ("embedded", "https://g.example.com", ""))
     _stub_runtime_env(monkeypatch, real_key)
+    from src.domains.runtime.routes import runtime as rt
+    monkeypatch.setattr(rt, "_apply_broker_token_server_side",
+                        lambda *_a, **_k: False)
 
     got = _call_runtime_task_env("task-broker-issue-fail")
 
@@ -140,15 +118,16 @@ def test_prod_broker_token_issue_failure_strips_real_llm_key(monkeypatch):
     assert got.get("llm_cred_source") == "env_error"
     assert got.get("env_error") is True
     assert got.get("error_code") == "LLM_BROKER_TOKEN_ISSUE_FAILED"
-    # 非敏感元数据保留，便于定位
     assert env.get("_LLM_PROVIDER") == "deepseek"
     assert env.get("_LLM_BASE_URL") == "https://api.deepseek.com/v1"
 
 
 def test_broker_off_passes_direct_key_unchanged(monkeypatch):
-    """broker=off 直连：真实 key 原样下发，不得被失败分支误剥离。"""
-    real_key = "sk-REAL-DIRECT-MODE"
-    monkeypatch.setenv("GRAPE_LLM_BROKER", "off")
+    import src.domains.runtime.llm_broker_settings as lbs
+
+    real_key = "sk-REA...MODE"
+    monkeypatch.setattr(lbs, "resolve_target",
+                        lambda _server_url: ("off", "", "off"))
     _stub_runtime_env(monkeypatch, real_key)
 
     got = _call_runtime_task_env("task-broker-off")
@@ -157,60 +136,36 @@ def test_broker_off_passes_direct_key_unchanged(monkeypatch):
     assert "llm_cred_missing" not in got
 
 
-@pytest.mark.parametrize("flag", ["0", "false", "False", "off", "no"])
-def test_broker_env_flag_false_keeps_direct_key(monkeypatch, flag):
-    """env 标记为 "0"/"false" 等假值：broker 未启用，不得按失败分支剥离真实 key。"""
+@pytest.mark.parametrize("flag", ["0", "false", "False", "off", "no", "1", "true", True])
+def test_broker_env_flag_irrelevant_to_strip(monkeypatch, flag):
     from src.domains.runtime.routes import runtime as rt
 
-    real_key = "sk-REAL-FLAG-OFF"
+    real_key = "***"
     _stub_runtime_env(monkeypatch, real_key, {"GRAPE_LLM_BROKER_ENABLED": flag})
     monkeypatch.setattr(rt, "_apply_broker_token_server_side", lambda *_a, **_k: False)
 
-    got = _call_runtime_task_env("task-broker-flag-off")
-
-    assert got["env"].get("_LLM_API_KEY") == real_key
-    assert "llm_cred_missing" not in got
-
-
-@pytest.mark.parametrize("flag", ["1", "true", "True", "on", "yes", True])
-def test_broker_env_flag_true_strips_real_key_on_failure(monkeypatch, flag):
-    """env 标记为真值（含布尔 True）且换票未生效：仍 fail-closed 剥离真实 key。"""
-    from src.domains.runtime.routes import runtime as rt
-
-    real_key = "sk-REAL-FLAG-ON"
-    _stub_runtime_env(monkeypatch, real_key, {"GRAPE_LLM_BROKER_ENABLED": flag})
-    monkeypatch.setattr(rt, "_apply_broker_token_server_side", lambda *_a, **_k: False)
-
-    got = _call_runtime_task_env("task-broker-flag-on")
+    got = _call_runtime_task_env("task-broker-flag")
 
     assert "_LLM_API_KEY" not in got["env"]
     assert got.get("llm_cred_missing") is True
     assert got.get("error_code") == "LLM_BROKER_TOKEN_ISSUE_FAILED"
 
 
-@pytest.mark.parametrize("switch,triggers", [
-    ("on", True), ("1", True), ("true", True), ("yes", False), ("off", False),
-])
-def test_process_broker_switch_keeps_on_1_true_semantics(monkeypatch, switch, triggers):
-    """进程开关仍只认 on/1/true；env 标记缺省时按该开关决定是否剥离。"""
+@pytest.mark.parametrize("switch", ["on", "1", "true", "yes", "off", ""])
+def test_process_broker_switch_no_longer_decides(monkeypatch, switch):
     from src.domains.runtime.routes import runtime as rt
 
     monkeypatch.setenv("GRAPE_LLM_BROKER", switch)
-    real_key = "sk-REAL-SWITCH"
+    real_key = "***"
     _stub_runtime_env(monkeypatch, real_key)
     monkeypatch.setattr(rt, "_apply_broker_token_server_side", lambda *_a, **_k: False)
 
     got = _call_runtime_task_env("task-broker-switch")
 
-    if triggers:
-        assert "_LLM_API_KEY" not in got["env"]
-        assert got.get("llm_cred_missing") is True
-    else:
-        assert got["env"].get("_LLM_API_KEY") == real_key
-        assert "llm_cred_missing" not in got
+    assert "_LLM_API_KEY" not in got["env"]
+    assert got.get("llm_cred_missing") is True
 
 
-# ─────────────────────────── 2. LLM 票据密钥生产校验 ───────────────────────────
 
 def test_production_rejects_short_llm_token_secret(monkeypatch):
     from src.domains.runtime.agents.sandbox import token as tk
@@ -235,7 +190,6 @@ def test_production_rejects_llm_token_secret_equal_to_jwt_secret(monkeypatch):
 
 
 def test_dev_envelope_override_does_not_allow_weak_llm_token_secret(monkeypatch):
-    """GRAPE_ALLOW_DEV_ENVELOPE 只放行 dev 信封，不能放过 LLM 票据密钥强度校验。"""
     from src.domains.runtime.agents.sandbox import token as tk
 
     _prod_dsn(monkeypatch)
@@ -265,11 +219,9 @@ def test_dev_short_llm_token_secret_stays_usable(monkeypatch):
     assert tk._token_secret() == b"short"
 
 
-# ─────────────────────────── 2b. config 轮换池（tkh1 格式不变） ───────────────────────────
 
 def _llm_pool(monkeypatch, secret_keys: str, kid_current: str, *,
               jwt_secret_keys: str | None = None):
-    """经 security.json 真实读取链配置 llm_broker 轮换池。"""
     from src.kernel import security_config as sc
     cfg = {"llm_broker": {"secret_keys": secret_keys, "kid_current": kid_current}}
     if jwt_secret_keys is not None:
@@ -301,7 +253,7 @@ def test_config_pool_rotation_keeps_old_ticket_until_key_removed(monkeypatch):
     assert t_old != t_new
     assert tk._verify_local(t_old) == ("task-rot", "hermes"), "切 kid_current 后旧票仍验"
     assert tk._verify_local(t_new) == ("task-rot", "hermes")
-    _llm_pool(monkeypatch, f"k2:{new}", "k2")  # 旧 key 移出池
+    _llm_pool(monkeypatch, f"k2:{new}", "k2")
     assert tk._verify_local(t_new) == ("task-rot", "hermes")
     with pytest.raises(tk.TokenError):
         tk._verify_local(t_old)
@@ -345,7 +297,6 @@ def test_config_pool_requires_valid_kid_current(monkeypatch, kid_current):
         tk._token_secret()
     with pytest.raises(tk.TokenIssueError):
         tk.issue_proxy_token("task-bad-kid", "hermes")
-    # 配置了池却缺/错 kid_current：验签同样报配置错误，不得静默回退 env
     monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "e" * 40)
     token = (f"tkh1.{tk._b64u('task-bad-kid')}.{tk._b64u('hermes')}."
              f"{int(time.time()) + 60}.sig")
@@ -405,7 +356,6 @@ def test_production_rejects_env_secret_equal_to_jwt_pool_secret(monkeypatch):
 
 
 def test_production_rejects_weak_env_old_secret_with_config_pool(monkeypatch):
-    """config 池优先签发，但生产判据下仍拒绝弱/复用的迁移期 env 旧密钥。"""
     _prod_dsn(monkeypatch)
     monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "short")
     _llm_pool(monkeypatch, "k1:" + "s" * 40, "k1")
@@ -414,32 +364,30 @@ def test_production_rejects_weak_env_old_secret_with_config_pool(monkeypatch):
 
 
 def test_dev_short_config_pool_secret_stays_usable(monkeypatch):
-    """开发/测试（无生产判据）短值保持可用：config 池与 env 同一口径。"""
     _llm_pool(monkeypatch, "k1:short", "k1")
     assert tk._token_secret() == b"short"
     t = tk.issue_proxy_token("task-dev-pool", "hermes")
     assert tk._verify_local(t) == ("task-dev-pool", "hermes")
 
 
-def test_admin_secret_configured_reflects_config_pool(monkeypatch):
+def test_admin_secret_configured_reflects_node_credentials(monkeypatch):
     from src.domains.mgmt.routes import llm_broker_admin as adm
+    import src.domains.runtime.llm_broker_settings as lbs
+    import src.domains.runtime.llm_broker_nodes as nodes
 
+    monkeypatch.delenv("GRAPE_LLM_TOKEN_SECRET", raising=False)
+    monkeypatch.setattr(lbs, "get_settings", lambda *a, **k: {"mode": "embedded", "broker_url": ""})
+    assert adm._secret_configured() is True
+
+    monkeypatch.setattr(lbs, "get_settings", lambda *a, **k: {"mode": "external", "broker_url": ""})
+    monkeypatch.setattr(nodes, "has_ready_node", lambda: False)
     assert adm._secret_configured() is False
-    _llm_pool(monkeypatch, "k1:" + "s" * 40, "k1")
+    monkeypatch.setattr(nodes, "has_ready_node", lambda: True)
     assert adm._secret_configured() is True
 
 
-def test_admin_secret_configured_reflects_env(monkeypatch):
-    from src.domains.mgmt.routes import llm_broker_admin as adm
-
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", "short")
-    assert adm._secret_configured() is True
-
-
-# ─────────────────────────── 2c. 密钥解析热路径缓存 ───────────────────────────
 
 def _count_parse(monkeypatch):
-    """计数 security_config.parse_secret_pool 调用（票据热路径解析次数）。"""
     from src.kernel import security_config as sc
     calls = {"parse": 0}
     orig = sc.parse_secret_pool
@@ -485,22 +433,18 @@ def test_material_cache_invalidates_on_config_or_env_change(monkeypatch):
     assert tk._token_secret() == old.encode()
     assert calls["parse"] == 1, "第二次同输入命中缓存"
 
-    # 1) 池/kid_current 变更
     _llm_pool(monkeypatch, f"k1:{old},k2:{new}", "k2")
     assert tk._token_secret() == new.encode()
     assert calls["parse"] == 2
 
-    # 2) env 旧密钥变更（config 仍优先签发，但缓存 key 变化 → 重新解析校验）
     monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", env)
     assert tk._token_secret() == new.encode()
     assert calls["parse"] == 3
 
-    # 3) env JWT_SECRET 变更（复用校验输入）
     monkeypatch.setenv("JWT_SECRET", "j" * 40)
     assert tk._token_secret() == new.encode()
     assert calls["parse"] == 4
 
-    # 4) jwt.secret_keys 变更（复用校验输入）
     _llm_pool(monkeypatch, f"k1:{old},k2:{new}", "k2",
               jwt_secret_keys="jwt1:" + "p" * 40)
     assert tk._token_secret() == new.encode()
@@ -508,7 +452,6 @@ def test_material_cache_invalidates_on_config_or_env_change(monkeypatch):
 
 
 def test_material_cache_strong_result_reused_across_prod_criteria(monkeypatch):
-    """强且独立的安全结果与生产判据无关，判据切换后仍可命中缓存。"""
     secret = "s" * 40
     _llm_pool(monkeypatch, f"k1:{secret}", "k1")
     calls = _count_parse(monkeypatch)
@@ -520,7 +463,6 @@ def test_material_cache_strong_result_reused_across_prod_criteria(monkeypatch):
 
 
 def test_material_cache_env_fallback_hits_and_invalidates_on_jwt_change(monkeypatch):
-    """env 回退路径同样缓存；JWT_SECRET 变化使缓存失效并重新校验。"""
     env = "e" * 40
     monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", env)
     validate_calls = {"n": 0}
@@ -542,7 +484,6 @@ def test_material_cache_env_fallback_hits_and_invalidates_on_jwt_change(monkeypa
 
 
 def test_material_cache_weak_result_not_cached_and_prod_rejects(monkeypatch):
-    """dev 短值放行结果不缓存：同一输入随后命中生产判据必须拒绝。"""
     _llm_pool(monkeypatch, "k1:short", "k1")
     assert tk._token_secret() == b"short"
     assert tk._token_secret() == b"short", "dev 短值可用"
@@ -554,7 +495,6 @@ def test_material_cache_weak_result_not_cached_and_prod_rejects(monkeypatch):
 
 
 def test_material_cache_reuse_result_not_cached_and_prod_rejects(monkeypatch):
-    """dev 复用 JWT_SECRET 的放行结果不缓存：生产判据下必须拒绝。"""
     shared = "j" * 40
     monkeypatch.setenv("JWT_SECRET", shared)
     _llm_pool(monkeypatch, f"k1:{shared}", "k1")
@@ -565,7 +505,6 @@ def test_material_cache_reuse_result_not_cached_and_prod_rejects(monkeypatch):
 
 
 def test_material_cache_returns_copies(monkeypatch):
-    """缓存结果不暴露内部可变状态：改返回值不影响后续命中。"""
     old, new = "o" * 40, "n" * 40
     _llm_pool(monkeypatch, f"k1:{old},k2:{new}", "k2")
 
@@ -594,23 +533,6 @@ def test_reset_material_cache_forces_reparse(monkeypatch):
     assert calls["parse"] == 2
 
 
-def test_ctrl_ticket_hot_path_uses_material_cache(monkeypatch):
-    """ctrl 票签发/验签复用同一缓存：同配置多次往返只解析一次池。"""
-    from src.domains.runtime.routes import llm_broker_control as ctl
-
-    secret = "c" * 40
-    _llm_pool(monkeypatch, f"k1:{secret}", "k1")
-    calls = _count_parse(monkeypatch)
-    ctl.reset_used_for_tests()
-    for i in range(3):
-        tid = f"task-ctrl-cache-{i}"
-        t = ctl.issue_ctrl_ticket(tid)
-        assert ctl.verify_ctrl_ticket(t, tid) == (True, "")
-    assert calls["parse"] == 1
-    ctl.reset_used_for_tests()
-
-
-# ─────────────────────────── 3. external/ctrl 密钥异常映射 503 ───────────────────────────
 
 def _b64u(text: str) -> str:
     return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
@@ -628,105 +550,23 @@ def _auth_request(method: str, path: str, authorization: str):
 
 
 def test_external_llm_proxy_missing_secret_returns_503(monkeypatch):
-    """external 数据面直接 _verify_local：生产缺 secret 应是 503 配置错误而非 500。"""
     from src.domains.runtime.routes import llm_proxy
 
     monkeypatch.setenv("GRAPE_LLM_BROKER_MODE", "external")
     monkeypatch.setenv("GRAPE_LLM_BROKER_DATAPLANE", "1")
+    monkeypatch.delenv("GRAPE_LLM_BROKER_CONTROL_URL", raising=False)
     _prod_dsn(monkeypatch)
-    token = f"tkh1.{_b64u('task-ext')}.{_b64u('hermes')}.{int(time.time()) + 60}.deadbeef"
+    token = "rt-" + "f" * 43
     req = _auth_request("POST", "/api/llm-proxy/t1/task-ext/chat", f"Bearer {token}")
 
     resp = asyncio.run(llm_proxy.llm_proxy_forward("task-ext", "chat", req))
 
     assert resp.status_code == 503
-    assert "GRAPE_LLM_TOKEN_SECRET" in json.loads(resp.body)["detail"]
+    assert "control-plane url not configured" in json.loads(resp.body)["detail"]
 
 
-def test_external_control_plane_issue_failure_maps_to_503(monkeypatch):
-    """数据面签发 ctrl 票时缺 secret：返回 503 可操作错误，不穿成 500。"""
-    from src.domains.runtime.routes import llm_proxy
-
-    monkeypatch.setenv("GRAPE_LLM_BROKER_CONTROL_URL", "http://ctrl.invalid")
-    _prod_dsn(monkeypatch)
-    llm_proxy._CTRL_CACHE.pop("task-ctrl-issue-fail", None)
-
-    out = asyncio.run(llm_proxy._resolve_task_llm_via_control_plane("task-ctrl-issue-fail"))
-
-    assert out.get("status") == 503
-    assert "GRAPE_LLM_TOKEN_SECRET" in out.get("error", "")
-
-
-def test_ctrl_resolve_missing_secret_returns_503(monkeypatch):
-    """控制面验票时缺 secret：503 配置错误（不落 500，也不与票无效 401 混淆）。"""
-    from src.domains.runtime.routes import llm_broker_control as ctl
-
-    _prod_dsn(monkeypatch)
-    monkeypatch.setattr(ctl, "_audit", lambda *_a, **_k: None)
-    token = f"ctr1.t_secret.{int(time.time()) + 60}.deadbeef.sig"
-    req = _auth_request("GET", "/api/runtime/llm-broker/resolve", f"Bearer {token}")
-
-    resp = ctl.ctrl_resolve("t_secret", req)
-
-    assert resp.status_code == 503
-    assert "GRAPE_LLM_TOKEN_SECRET" in json.loads(resp.body)["detail"]
-
-
-def test_ctrl_ticket_rotation_verifies_all_pool_keys(monkeypatch):
-    """ctrl 票同样 try-all：切换 kid_current 后旧 ctrl 票仍验，旧 key 移出池后失效。"""
-    from src.domains.runtime.routes import llm_broker_control as ctl
-
-    old, new = "o" * 40, "n" * 40
-    _llm_pool(monkeypatch, f"k1:{old},k2:{new}", "k1")
-    ctl.reset_used_for_tests()
-    t_old = ctl.issue_ctrl_ticket("task-ctrl-rot")
-    _llm_pool(monkeypatch, f"k1:{old},k2:{new}", "k2")
-    t_new = ctl.issue_ctrl_ticket("task-ctrl-rot")
-    assert t_old != t_new
-    assert ctl.verify_ctrl_ticket(t_old, "task-ctrl-rot") == (True, "")
-    ctl.reset_used_for_tests()
-    assert ctl.verify_ctrl_ticket(t_new, "task-ctrl-rot") == (True, "")
-
-    ctl.reset_used_for_tests()
-    _llm_pool(monkeypatch, f"k2:{new}", "k2")  # 旧 key 移出池
-    assert ctl.verify_ctrl_ticket(t_new, "task-ctrl-rot") == (True, "")
-    ctl.reset_used_for_tests()
-    assert ctl.verify_ctrl_ticket(t_old, "task-ctrl-rot") == (False, "invalid")
-    ctl.reset_used_for_tests()
-
-
-def test_ctrl_ticket_accepts_migration_env_old_secret(monkeypatch):
-    """迁移期仍设置的 env 旧密钥签出的在途 ctrl 票，在 config 池下仍可验。"""
-    from src.domains.runtime.routes import llm_broker_control as ctl
-
-    new, env = "n" * 40, "e" * 40
-    _prod_dsn(monkeypatch)
-    monkeypatch.setenv("GRAPE_LLM_TOKEN_SECRET", env)
-    _llm_pool(monkeypatch, f"k1:{new}", "k1")
-    exp = int(time.time()) + 20
-    nonce = "deadbeefdeadbeef"
-    msg = f"ctrl|task-ctrl-mig|{exp}|{nonce}".encode()
-    ticket = (f"ctr1.task-ctrl-mig.{exp}.{nonce}."
-              f"{hmac.new(env.encode(), msg, hashlib.sha256).hexdigest()}")
-    ctl.reset_used_for_tests()
-    assert ctl.verify_ctrl_ticket(ticket, "task-ctrl-mig") == (True, "")
-    ctl.reset_used_for_tests()
-
-
-def test_ctrl_verify_config_pool_bad_kid_maps_unavailable(monkeypatch):
-    """config 池缺/错 kid_current 是配置故障：verify_ctrl_ticket 报 unavailable（503）。"""
-    from src.domains.runtime.routes import llm_broker_control as ctl
-
-    _llm_pool(monkeypatch, "k1:" + "s" * 40, "ghost")
-    token = f"ctr1.t_secret.{int(time.time()) + 60}.deadbeef.sig"
-    assert ctl.verify_ctrl_ticket(token, "t_secret") == (False, "unavailable")
-    assert ctl._http_for("unavailable") == 503
-
-
-# ─────────────────────────── 4. claim env_extra_error 显式失败 ───────────────────────────
 
 def test_agent_claim_env_extra_error_fails_explicitly(monkeypatch, tmp_path):
-    """claim 出口 env_extra={} + env_extra_error：不得拿空值本地解密当成功。"""
     from src.domains.runtime.engine import agent
     from src.domains.runtime.engine import dependency_check, usage_collect
     from src.domains.runtime.engine.env_extra_security import ENV_EXTRA_KEY_UNKNOWN
@@ -757,7 +597,6 @@ def test_agent_claim_env_extra_error_fails_explicitly(monkeypatch, tmp_path):
 
 
 def test_cloud_worker_guard_reads_claim_env_extra_error():
-    """cloud_worker 同为 claim 出口 env_extra_error 的消费方（整函数依赖过重，源级断言）。"""
     import inspect
     from src.domains.runtime.engine import cloud_worker as cw
 
@@ -768,7 +607,6 @@ def test_cloud_worker_guard_reads_claim_env_extra_error():
 
 
 def test_cloud_worker_snapshot_merge_prefers_fresh_env():
-    """env_extra 快照旧 token 不得覆盖 /env 刚下发的新值（与 agent.py 同一合并口径）。"""
     import inspect
     from src.domains.runtime.engine import cloud_worker as cw
 
@@ -792,7 +630,6 @@ def test_cloud_worker_snapshot_merge_prefers_fresh_env():
     assert 'task["env_extra"] = dict(_api_snap)' in src, "task['env_extra'] 仍保存快照 dict"
 
 
-# ─────────────────────────── 5. worker 侧 broker 标记布尔语义 ───────────────────────────
 
 @pytest.mark.parametrize("value,expected", [
     ("1", True), ("true", True), ("True", True), ("on", True), ("yes", True),
@@ -801,7 +638,6 @@ def test_cloud_worker_snapshot_merge_prefers_fresh_env():
     ("", False), ("  ", False), (None, False), (False, False), (0, False),
 ])
 def test_worker_broker_flag_helper_matches_server_semantics(value, expected):
-    """worker 侧 broker 标记解析与 runtime.py 同口径（布尔 True / 1 / true / on / yes）。"""
     from src.domains.runtime.engine import cloud_worker as cw
     from src.domains.runtime.routes import runtime as rt
 
@@ -810,7 +646,6 @@ def test_worker_broker_flag_helper_matches_server_semantics(value, expected):
 
 
 def test_worker_forwards_only_truthy_broker_marker():
-    """task_env 标记仅真值转发且归一为 "1"；保留 task_env.get(...) 字面锚（wiring 测试依赖）。"""
     import inspect
     from src.domains.runtime.engine import cloud_worker as cw
 
@@ -823,7 +658,6 @@ def test_worker_forwards_only_truthy_broker_marker():
 
 
 def test_worker_defense_uses_parsed_flag_and_keeps_direct_shape():
-    """防御层用解析后的布尔标记；direct/proxy 日志形态与 fail-closed 结构保持。"""
     import inspect
     from src.domains.runtime.engine import cloud_worker as cw
 
@@ -848,11 +682,10 @@ def test_worker_defense_uses_parsed_flag_and_keeps_direct_shape():
     (False, "sk-REAL-WORKER-DEFENSE", False),
     ("1", "tkh1.task.backend.999.sig", False),
     ("0", "tkh1.task.backend.999.sig", False),
+    ("1", "sk-grape-" + "A" * 63, False),
+    ("1", "sk-grape-", False),
 ])
 def test_worker_defense_flag_truth_table(flag, api_key, expect_fail):
-    """防御层真值表（与 _cloud_execute_task 防御分支同构）：
-    "0"/"false" + 真实 key 按 direct 放行，真值 + 真实 key 才 fail-closed，票据形态不误伤。
-    """
     from src.domains.runtime.agents.sandbox.token import is_ticket
     from src.domains.runtime.engine import cloud_worker as cw
 

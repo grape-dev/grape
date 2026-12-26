@@ -1,11 +1,3 @@
-"""Issue #2816：看门狗重复唤醒已终态载体 folded 单——终态短路测试。
-
-覆盖：
-- 纯判定：needs-human 标签 / needs-human-terminal 标记行 / intersect / 放行；
-- 派发短路：coding 派发被跳过，event_skipped 留痕，issue 置人工态；
-- 正常单据：无终态信号时派发行为不变（不短路）；
-- 人工处置动作校验。
-"""
 from src.kernel.session_manager import db, db_lock
 
 from tests.runtime._a2a_guard_support import A2AGuardTestBase, REPO_KEY
@@ -37,7 +29,7 @@ class TestTerminalStateEvaluation:
             [], issue_texts=["#3425 净改动已于 2026-11-14 追加进载体 PR #917"])
         assert state["folded"] is True
         assert state["carrier_prs"] == [917]
-        assert state["terminal"] is False  # 仅 folded 不足以短路
+        assert state["terminal"] is False
 
     def test_clean_issue_passes(self):
         from src.api.a2a_terminal_guard import evaluate_terminal_state
@@ -147,7 +139,7 @@ class TestTerminalDispatchGuard2816(A2AGuardTestBase):
         data = resp.json()
         assert data.get("skipped") != "needs_human_terminal", data
         row = self._issue_status()
-        assert row and row[0] in ("processing", "failed"), row  # Issue #4238：派发失败单节点可落 failed，此处只验证未被置人工态
+        assert row and row[0] in ("processing", "failed"), row
         self._seed_skip_cleanup()
 
     def _terminal_fetch(self, *a, **k):
@@ -174,7 +166,7 @@ class TestTerminalDispatchGuard2816(A2AGuardTestBase):
         data = resp.json()
         assert data.get("skipped") != "needs_human_terminal", data
         row = self._issue_status()
-        assert row and row[0] in ("processing", "failed"), row  # 未被置人工态（Issue #4238：派发失败单节点可落 failed）
+        assert row and row[0] in ("processing", "failed"), row
         self._seed_skip_cleanup()
 
     def test_non_coding_agent_not_short_circuited(self, monkeypatch):
@@ -188,7 +180,7 @@ class TestTerminalDispatchGuard2816(A2AGuardTestBase):
         assert resp.status_code == 200, resp.text
         assert resp.json().get("skipped") != "needs_human_terminal", resp.text
         row = self._issue_status()
-        assert row and row[0] in ("processing", "failed"), row  # Issue #4238：派发失败单节点可落 failed，此处只验证未被置人工态
+        assert row and row[0] in ("processing", "failed"), row
         self._seed_skip_cleanup()
 
     def test_env_switch_disables_guard(self, monkeypatch):
@@ -203,11 +195,10 @@ class TestTerminalDispatchGuard2816(A2AGuardTestBase):
         assert resp.status_code == 200, resp.text
         assert resp.json().get("skipped") != "needs_human_terminal", resp.text
         row = self._issue_status()
-        assert row and row[0] in ("processing", "failed"), row  # Issue #4238：派发失败单节点可落 failed，此处只验证未被置人工态
+        assert row and row[0] in ("processing", "failed"), row
         self._seed_skip_cleanup()
 
     def test_pending_review_issue_marked_manual(self, monkeypatch):
-        """复审 Spec：pending_review 终态单也要落人工态（status+stage）。"""
         client = self._setup()
         self._seed_issue_row("pending_review")
         with db_lock:
@@ -240,7 +231,6 @@ class TestTerminalDispatchGuard2816(A2AGuardTestBase):
         self._seed_skip_cleanup()
 
 class TestCarrierPriority2816:
-    """载体优先级：显式/meta 载体存在时彻底忽略文本派生旧载体。"""
 
     def _comments(self):
         return {
@@ -254,11 +244,10 @@ class TestCarrierPriority2816:
             ["bug"], issue_texts=["净改动已追加进载体 PR #917"],
             carrier_comments=self._comments(), explicit_pr=500)
         assert state["carrier_prs"] == [500]
-        assert state["terminal"] is False  # 新载体 500 无标记，旧载体 917 不参与
+        assert state["terminal"] is False
         assert state["intersect"] is False
 
     def test_explicit_carrier_exempts_stale_label_without_override(self):
-        """复审 Spec：payload 显式载体存在时，旧 needs-human 标签不再拦截。"""
         from src.api.a2a_terminal_guard import evaluate_terminal_state
         state = evaluate_terminal_state(
             ["needs-human", "bug"], carrier_comments={500: []},
@@ -268,7 +257,6 @@ class TestCarrierPriority2816:
         assert state["carrier_prs"] == [500], state
 
     def test_old_text_carrier_replay_does_not_exempt_label(self):
-        """复审 Spec: payload 显式号正是文本旧载体时，仅 needs-human 标签仍短路。"""
         from src.api.a2a_terminal_guard import evaluate_terminal_state
         state = evaluate_terminal_state(
             ["needs-human"], issue_texts=["载体 PR #917"],
@@ -278,7 +266,6 @@ class TestCarrierPriority2816:
         assert state["triggers"] == ["issue_label_needs_human"], state
 
     def test_new_explicit_carrier_exempts_label_over_old_text_carrier(self):
-        """显式载体不同于文本旧载体时按新载体处理，标签豁免。"""
         from src.api.a2a_terminal_guard import evaluate_terminal_state
         state = evaluate_terminal_state(
             ["needs-human"], issue_texts=["载体 PR #917"],
@@ -288,7 +275,6 @@ class TestCarrierPriority2816:
         assert state["carrier_prs"] == [500], state
 
     def test_override_carrier_matching_explicit_exempts_label(self):
-        """显式载体与人工越过载体一致时豁免标签，即使它出现在旧文本载体里。"""
         from src.api.a2a_terminal_guard import evaluate_terminal_state
         state = evaluate_terminal_state(
             ["needs-human"], issue_texts=["载体 PR #917"],
@@ -307,7 +293,6 @@ class TestCarrierPriority2816:
         assert state["intersect"] is True
 
     def test_resolve_payload_old_carrier_with_label_only_still_terminal(self, monkeypatch):
-        """派发入口回归: payload 带回旧载体号 + 纯 needs-human 标签仍被短路。"""
         import src.api.a2a_terminal_guard as guard
         monkeypatch.setattr(guard, "_fetch_vcs_state", lambda *a, **k: {
             "available": True,
@@ -324,7 +309,6 @@ class TestCarrierPriority2816:
         assert state["label_exempted"] is False, state
 
     def test_resolve_uses_effective_meta_carrier(self, monkeypatch):
-        """复审硬违规回归：meta 载体评论被读取后必须在判定层生效（假阴性修复）。"""
         import src.api.a2a_terminal_guard as guard
         monkeypatch.setattr(guard, "_fetch_vcs_state", lambda *a, **k: {
             "available": True,
@@ -344,7 +328,6 @@ class TestCarrierPriority2816:
         assert state["intersect"] is True, state
 
     def test_resolve_override_ignores_stale_label_and_old_carrier(self, monkeypatch):
-        """resolve+evaluate 联合：new_carrier 后旧载体终态 + 残留标签都不再短路。"""
         import src.api.a2a_terminal_guard as guard
         monkeypatch.setattr(guard, "_fetch_vcs_state", lambda *a, **k: {
             "available": True,
@@ -388,12 +371,11 @@ class TestCarrierPriority2816:
                             lambda rk, num: 500)
         raw = guard._fetch_vcs_state(REPO_KEY, 6, explicit_pr=0)
         assert raw["available"] is True
-        assert raw["effective_pr"] == 500  # 生效载体回传给判定层
+        assert raw["effective_pr"] == 500
         assert list(raw["carrier_comments"]) == [500]
-        assert fake.pr_calls == [500]  # 旧载体 917 未被读取
+        assert fake.pr_calls == [500]
 
     def test_fetch_vcs_state_keeps_label_when_comments_fail(self, monkeypatch):
-        """Spec 复审：评论读取异常不得丢弃已命中的权威 needs-human 标签。"""
         import src.api.a2a_terminal_guard as guard
 
         class _FakeClient:
@@ -428,7 +410,7 @@ class TestCarrierPriority2816:
         guard.clear_cache()
         assert guard.resolve_terminal_state(REPO_KEY, 6, 0) == {}
         assert guard.resolve_terminal_state(REPO_KEY, 6, 0) == {}
-        assert len(calls) == 1  # 负结果同样命中短 TTL 缓存
+        assert len(calls) == 1
         guard.clear_cache()
 
     def test_list_pr_comments_paginates(self, monkeypatch):
@@ -503,13 +485,11 @@ class TestMarkIssueManual2816(A2AGuardTestBase):
             _row = c.execute("SELECT status, stage FROM issue "
                              "WHERE repo_key=? AND issue_number=6", (REPO_KEY,)).fetchone()
         assert _row[0] == "awaiting_input" and _row[1] == "awaiting_input", _row
-        # 已处于暂停态：无状态变更，但返回实际状态，供响应如实呈现。
         assert mark_issue_manual(REPO_KEY, 6) == "awaiting_input"
         self._cleanup()
 
 
 class TestManualOverride2816:
-    """人工越过持久化：处置后旧 needs-human 标签不再反噬下一轮派发。"""
 
     def _cleanup(self):
         from src.api.terminal_disposition import clear_manual_override
@@ -530,12 +510,10 @@ class TestManualOverride2816:
     def test_override_exempts_stale_label_only_for_same_carrier(self):
         from src.api.a2a_terminal_guard import evaluate_terminal_state
         override = {"action": "new_carrier", "carrier_pr": 500}
-        # 同一新载体：旧 needs-human 标签被豁免。
         same = evaluate_terminal_state(
             ["needs-human"], carrier_comments={500: []},
             explicit_pr=500, manual_override=override)
         assert same["terminal"] is False and same["label_exempted"] is True, same
-        # 显式指向其它载体：豁免不成立，标签仍按权威信号短路。
         other = evaluate_terminal_state(
             ["needs-human"], carrier_comments={901: []},
             explicit_pr=901, manual_override=override)
@@ -553,7 +531,6 @@ class TestManualOverride2816:
 
 
 class _DispositionRouteFixture(A2AGuardTestBase):
-    """处置路由用例的公共夹具（非 Test 前缀，避免被 pytest 直接收集）。"""
 
     def teardown_method(self):
         from src.api.deps import require_no_session_token
@@ -603,7 +580,6 @@ class _DispositionRouteFixture(A2AGuardTestBase):
 
 
 class TestTerminalDispositionRoute2816(_DispositionRouteFixture):
-    """POST /api/issues/{id}/terminal-disposition 三个动作。"""
 
     def test_close_on_awaiting_input_converges(self, monkeypatch):
         client = self._client_with_override()
@@ -687,7 +663,6 @@ class TestTerminalDispositionRoute2816(_DispositionRouteFixture):
 
 
 class TestResumeFromManual2816(A2AGuardTestBase):
-    """复审硬违规回归：已收敛单据不得被恢复/改写 stage。"""
 
     def _seed(self, status, stage="done"):
         with db_lock:
@@ -737,7 +712,6 @@ class TestResumeFromManual2816(A2AGuardTestBase):
         self._cleanup()
 
     def test_processing_status_is_idempotent_resumable(self):
-        """processing 属于 RESUMABLE：重复 new_carrier/reassign 不应被拒。"""
         self._seed("processing", "coding")
         from src.domains.runtime.issues_center import resume_issue_from_manual
         assert resume_issue_from_manual(REPO_KEY, 9, "coding", "coding") is True
@@ -746,7 +720,6 @@ class TestResumeFromManual2816(A2AGuardTestBase):
         self._cleanup()
 
     def test_mysql_zero_rowcount_processing_still_resumed(self, monkeypatch):
-        """复审硬违规：MySQL 未启用 CLIENT_FOUND_ROWS，同值 UPDATE rowcount=0。"""
         self._seed("processing", "coding")
 
         class _ZeroUpdateCursor:
@@ -785,7 +758,6 @@ class TestResumeFromManual2816(A2AGuardTestBase):
 
 
 class TestTerminalDispositionStatusFloor2816(_DispositionRouteFixture):
-    """复审硬违规回归：处置入口对已收敛单据返回 409 且不派发、不写 stage。"""
 
     def _no_dispatch(self, monkeypatch):
         dispatched = []
@@ -849,7 +821,6 @@ class TestTerminalDispositionStatusFloor2816(_DispositionRouteFixture):
         self._cleanup()
 
     def test_close_on_completed_returns_blocked_and_keeps_state(self, monkeypatch):
-        """复审 Spec：close 作用于已收敛单：无变更、不改 stage、不复活。"""
         client = self._client_with_override()
         self._patch_common(monkeypatch)
         monkeypatch.setattr("src.domains.runtime.issues_center._notify_done",
@@ -886,7 +857,6 @@ class TestTerminalDispositionStatusFloor2816(_DispositionRouteFixture):
 
 
 class TestDispatchEntryTerminalGuard2816(A2AGuardTestBase):
-    """复审 Spec 回归：排队 drain 直投的 coding 事件在派发入口复查终态。"""
 
     def _seed_issue(self, status="processing", stage="coding"):
         with db_lock:
@@ -949,7 +919,7 @@ class TestDispatchEntryTerminalGuard2816(A2AGuardTestBase):
         assert res["status"] == "skipped", res
         assert res["skipped"].startswith("needs_human_terminal"), res
         assert res["carrier_pr"] == 917
-        assert self._event_status(seq) == "cancelled"  # 不留下 running 僵尸
+        assert self._event_status(seq) == "cancelled"
         assert self._issue_status() == "awaiting_input"
         assert any(r.startswith("needs_human_terminal")
                    for r, _ in self._skips_for()), self._skips_for()
@@ -972,7 +942,6 @@ class TestDispatchEntryTerminalGuard2816(A2AGuardTestBase):
         self._cleanup()
 
     def test_precomputed_guard_state_avoids_vcs_reread(self, monkeypatch):
-        """复审判断项：async 入口已判定的状态透传后不得再同步读 VCS。"""
         self._setup()
         self._seed_issue(status="awaiting_input", stage="awaiting_input")
         import src.api.a2a_terminal_guard as guard
@@ -996,7 +965,6 @@ class TestDispatchEntryTerminalGuard2816(A2AGuardTestBase):
         self._cleanup()
 
     def test_queue_drain_marks_skipped_event_cancelled(self, monkeypatch):
-        """复审 Spec：排队 drain 直投路径命中终态 → cancelled + 不算已派发。"""
         self._setup()
         self._seed_issue()
         import src.api.a2a_terminal_guard as guard
@@ -1020,7 +988,6 @@ class TestDispatchEntryTerminalGuard2816(A2AGuardTestBase):
         self._cleanup()
 
     def test_queue_payload_carrier_hint_passed_to_dispatch(self, monkeypatch):
-        """复审 Spec：队列行缺 dispatch evt.payload 时透传 pr_number 载体提示。"""
         self._setup()
         from src.domains.runtime.pipeline.event_pipeline import _claim_and_dispatch_queued
         from src.domains.runtime.event_store import append_event
@@ -1047,7 +1014,6 @@ class TestDispatchEntryTerminalGuard2816(A2AGuardTestBase):
 
 class TestCrossPipelineHandoffRejected2816:
     def test_skipped_dispatch_returns_rejected(self, monkeypatch):
-        """复审判断项：handoff 派发 skipped 不能被当作 ok。"""
         from src.domains.runtime.routes import webhook
 
         def _fake_dispatch(*a, **k):

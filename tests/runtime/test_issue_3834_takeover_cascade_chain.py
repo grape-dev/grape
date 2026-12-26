@@ -1,17 +1,3 @@
-"""Issue #3834 回归：接管让渡后 cascade 补偿事件不得断掉 A2A 链。
-
-复现形态（#60/#61）：
-  start_takeover → cancel_task 把 coding 事件级联收敛为 REASON_SYNTHESIZED
-  （is_agent_conclusion=false、task_status=cancelled）→ finish 交回真实结论后，
-  旧实现只写 stage / structured_output，事件仍是「系统合成补偿」或（mark 失败时）
-  停在 cancelled，下一节点（qa）永不派发，只能外部 trigger_pipeline 重跑整链。
-
-验收覆盖：
-  - finish 把补偿归因改判 REASON_BACKFILLED（is_agent_conclusion=true），携带 structured_output；
-  - mark_task_takeover 未生效（事件停在 cancelled）时，接管 finish 仍能授权改写为 completed；
-  - finish 后按场景链派发下一节点（qa），无需 trigger_pipeline；
-  - 未接管的普通事件不产生补偿归因（不回归）。
-"""
 
 import json
 
@@ -27,14 +13,13 @@ REPO = "gitcode:o/r3834"
 
 @pytest.fixture(autouse=True)
 def _bind_db():
-    """绑定被测 takeover 模块实际使用的连接（与 test_takeover_flow 同口径）。"""
     global db, db_lock
     from src.domains.runtime.engine import takeover as _svc
     db, db_lock = _svc.db, _svc.db_lock
 
 
-from src.domains.runtime.engine import takeover as svc  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.runtime.engine import takeover as svc
+from src.kernel.session_manager import db, db_lock
 
 
 def _cleanup():
@@ -114,7 +99,6 @@ def _start(client, issue=3834):
 
 
 def _mark_cascade_synthesized(seq: int):
-    """模拟 0.3.8 实例让渡时的结构化补偿归因（合成、非 Agent 结论）。"""
     text = cascade.build_cascade_result(
         task_status="cancelled", prev_event_status="running",
         triggered_by=cascade.TRIGGER_UPDATE_TASK_STATUS)
@@ -141,7 +125,6 @@ def _fake_dispatch(monkeypatch):
 
 
 def _patch_scene(monkeypatch, nodes):
-    """替换场景配置，走真实的 _advance_stage / _next_agent_from_scene 解析。"""
     import src.domains.mgmt.pipeline_config as pc
     monkeypatch.setattr(pc, "get_pipeline_config", lambda *a, **k: {"nodes": nodes})
     monkeypatch.setattr(pc, "get_next_node", lambda *a, **k: None)
@@ -159,7 +142,6 @@ def _fake_dispatch_only(monkeypatch):
 
 
 def test_finish_backfills_cascade_event_and_dispatches_qa(client, monkeypatch):
-    """让渡补偿 → finish 后事件改判 backfilled、携带 structured_output、QA 自动派发。"""
     _seed()
     sid = _start(client)
     seq = 93834
@@ -188,7 +170,6 @@ def test_finish_backfills_cascade_event_and_dispatches_qa(client, monkeypatch):
     assert row[2] == cascade.REASON_BACKFILLED, "接管 finish 交回真实结论须改判为已回填"
     assert int(row[3]) == 1
     assert row[4] == svc.TRIGGER_TAKEOVER_FINISH
-    # 复审④：原始现场字段保留 cancel 收敛时记录的值，不被改判覆盖
     assert row[5] == "running"
     so = json.loads(row[6])
     assert so["next_step"] == "qa"
@@ -199,7 +180,6 @@ def test_finish_backfills_cascade_event_and_dispatches_qa(client, monkeypatch):
         task_status="cancelled", prev_event_status=row[5], result_text=row[1])
     assert meta["is_agent_conclusion"] is True, "回填真实结论的事件须具备触发下一节点资格"
 
-    # QA 派发：目标节点 / issue / 交接内容完整
     assert called.get("next_agent") == "qa"
     assert called.get("issue_number") == "3834"
     assert "coding 节点已交付" in called.get("context", "")
@@ -207,11 +187,9 @@ def test_finish_backfills_cascade_event_and_dispatches_qa(client, monkeypatch):
 
 
 def test_finish_revives_cancelled_event_when_mark_not_applied(client, monkeypatch):
-    """mark_task_takeover 未生效（事件停在 cancelled）时，finish 仍能授权完成并派发。"""
     _seed()
     sid = _start(client)
     seq = 93834
-    # 模拟旧实例/竞态：事件被 cancel 级联成 cancelled，且没有回到 takeover。
     _mark_cascade_synthesized(seq)
     with db_lock:
         c = db.cursor()
@@ -232,7 +210,6 @@ def test_finish_revives_cancelled_event_when_mark_not_applied(client, monkeypatc
 
 
 def test_plain_takeover_event_not_marked_as_compensation():
-    """非补偿事件（普通接管）不写补偿归因，保持普通 Agent 结论口径。"""
     changed = svc.mark_backfilled_conclusion(
         93834, prev={"status": "takeover", "result": "正常进行中，无补偿", "cascade_reason": ""})
     assert changed is False, "非补偿事件不得被改判为回填补偿"
@@ -242,7 +219,6 @@ def test_plain_takeover_event_not_marked_as_compensation():
 
 
 def test_finish_falls_back_to_scene_chain_when_node_id_mismatch(client, monkeypatch):
-    """id 对不上但 tag 命中：_advance_stage 解析不到时，真实兜底节点链应解析出下一节点。"""
     _seed()
     sid = _start(client)
     _patch_scene(monkeypatch, [
@@ -263,7 +239,6 @@ def test_finish_falls_back_to_scene_chain_when_node_id_mismatch(client, monkeypa
 
 
 def test_finish_marks_issue_done_when_fallback_hits_terminal_node(client, monkeypatch):
-    """仅靠 tag 命中且 next=done 的末节点：兜底须落 stage=done、Issue 完成、不再派发。"""
     _seed()
     sid = _start(client)
     _patch_scene(monkeypatch, [{"id": "coding-node", "tag": "coding", "next": "done"}])
@@ -282,7 +257,6 @@ def test_finish_marks_issue_done_when_fallback_hits_terminal_node(client, monkey
 
 
 def test_finish_reports_unresolved_when_no_next_agent(client, monkeypatch):
-    """场景链与请求都无目标时，finish 须显式返回 next_agent_unresolved 而非静默成功。"""
     _seed()
     sid = _start(client)
     _patch_scene(monkeypatch, [{"id": "coding", "tag": "coding", "next": ""}])
@@ -296,13 +270,9 @@ def test_finish_reports_unresolved_when_no_next_agent(client, monkeypatch):
     assert body["handoff"].get("reason") == "next_agent_unresolved"
     assert not called, "无目标时不得派发"
 
-# ───────────────────────── #3834 复审补充：真实链路与边界对称 ─────────────────────────
 
 
 def test_finish_dispatches_via_real_http_chain(client, monkeypatch):
-    """复审②：不 mock _dispatch_next——本地起真实 HTTP 端点承接 /api/a2a，
-    验证 finish → _advance_stage → _dispatch_next 全链真实走到 HTTP 层，
-    且载荷（agent=qa、issue_number、context 含接管交回摘要）正确。"""
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -331,14 +301,9 @@ def test_finish_dispatches_via_real_http_chain(client, monkeypatch):
         seq = 93834
         _mark_cascade_synthesized(seq)
 
-        # 场景走真实解析（coding→qa），仅隔离派发基址指向本地端点。
-        # #3910 修复后派发优先走 resolve_a2a_base（服务映射），_internal_base_url 仅是回退——
-        # 两个入口都指向本地端点，保证无论走哪条路都由真实 HTTP 承接。
         _patch_scene(monkeypatch, [{"id": "coding", "tag": "coding", "next": "qa"}])
         monkeypatch.setattr(svc, "_internal_base_url", lambda *a, **k: f"http://127.0.0.1:{port}")
         import src.kernel.prompt_builder as pb
-        # #3910 v2 派发取址走 resolve_a2a_base_with_source（返回 (base, source) 元组），
-        # stub 为可信任显式来源，直连本地端点。
         monkeypatch.setattr(pb, "resolve_a2a_base_with_source",
                             lambda *a, **k: (f"http://127.0.0.1:{port}", "explicit_a2a_api_url"))
 
@@ -354,7 +319,6 @@ def test_finish_dispatches_via_real_http_chain(client, monkeypatch):
         assert body["handoff"]["seq"] == 93998
         assert body["issue_stage"] == "qa"
 
-        # 真实 HTTP 载荷断言
         assert received["path"] == "/api/a2a"
         assert received["body"]["agent"] == "qa"
         assert received["body"]["payload"]["issue_number"] == "3834"
@@ -365,8 +329,6 @@ def test_finish_dispatches_via_real_http_chain(client, monkeypatch):
 
 
 def test_finish_failed_outcome_revives_cancelled_event(client, monkeypatch):
-    """复审③：outcome=failed 对称——事件停在 cancelled（让渡补偿）时，
-    failed 终态写入放行，库里口径与接口一致，不再留「cancelled+合成文案」。"""
     _seed()
     sid = _start(client)
     seq = 93834
@@ -386,12 +348,10 @@ def test_finish_failed_outcome_revives_cancelled_event(client, monkeypatch):
 
 
 def test_backfill_preserves_original_cascade_fields(client, monkeypatch):
-    """复审④：改判只动 cascade_reason/triggered_by/report_missing；
-    cascade_task_status / cascade_prev_event_status 保留 cancel 收敛时的原始现场。"""
     _seed()
     sid = _start(client)
     seq = 93834
-    _mark_cascade_synthesized(seq)  # 原始现场：task_status=cancelled, prev=running
+    _mark_cascade_synthesized(seq)
 
     called = _fake_dispatch(monkeypatch)
     r = client.post(f"/api/takeover/sessions/{sid}/finish", json={
@@ -408,12 +368,10 @@ def test_backfill_preserves_original_cascade_fields(client, monkeypatch):
 
 
 def test_scene_fallback_rejects_unknown_next_agent(client, monkeypatch):
-    """复审⑤：场景 next 指向不可派发的字符串时按未解析处理，不派发、不静默。"""
     _seed()
     sid = _start(client)
     seq = 93834
 
-    # id 非标准但 tag 命中兜底；next 写了个不存在的角色
     _patch_scene(monkeypatch, [{"id": "coding-node", "tag": "coding",
                                 "next": "nonexistent-role"}])
     called = _fake_dispatch_only(monkeypatch)
@@ -423,18 +381,12 @@ def test_scene_fallback_rejects_unknown_next_agent(client, monkeypatch):
     })
     assert r.status_code == 200, r.text
     body = r.json()
-    # 未解析 → 显式落账，不派发
     assert body["next_agent"] in ("", None)
     assert body["handoff"].get("reason") == "next_agent_unresolved"
     assert body["handoff"].get("ok") is False
 
 
 def test_finish_reports_backfilled_false_for_plain_event(client, monkeypatch):
-    """复审⑥：普通接管（非补偿事件）finish 返回 backfilled=False，可观测区分。
-
-    注：start_takeover 的 cancel 链路本身会把事件收敛成合成补偿（这正是 #3834 场景），
-    所以"普通事件"须手工清除补偿标记，模拟老实例 mark_task_takeover 已生效、无补偿归因的接管。
-    """
     _seed()
     sid = _start(client)
     seq = 93834

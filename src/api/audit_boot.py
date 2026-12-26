@@ -1,8 +1,3 @@
-"""审计层启动开关（薄桥）：经 mgmt 适配层装载 kernel 审计内核。
-
-`GRAPE_AUDIT_ENABLED` 默认开启；显式关闭时输出告警并校验保留期，
-避免开关遗漏导致审计静默缺失。
-"""
 from __future__ import annotations
 
 import os
@@ -24,10 +19,10 @@ def _validate_config() -> None:
     try:
         days = int(raw)
     except ValueError:
-        log.warning(f"invalid GRAPE_AUDIT_RETENTION_DAYS={raw!r}; fallback to default 180")
+        log.warning(f"invalid GRAPE_AUDIT_RETENTION_DAYS={raw!r}; fallback to default 90")
         return
     if days < 1:
-        log.warning(f"out-of-range GRAPE_AUDIT_RETENTION_DAYS={days}; fallback to default 180")
+        log.warning(f"out-of-range GRAPE_AUDIT_RETENTION_DAYS={days}; fallback to default 90")
 
 
 def _warn_if_disabled() -> None:

@@ -1,18 +1,3 @@
-"""Issue #6926：QA 合入门禁对描述性「失败」字面误判 verdict=fail。
-
-复现：结论文本「契约写命令内联 --json 解析失败文案」+「审查通过」被判 fail，
-干净 PR 被合入门禁 409 拦截；409 回执只写 fail、不含命中词。
-
-覆盖（回归锁，判定单元只补既有用例未覆盖的路径）：
-- 描述性失败字面（失败文案/失败原因/失败日志/error message）在叙述句与项数汇总行
-  均不参与质量失败判定；
-- 真实失败项（不通过/驳回/需整改/禁止合入/失败率/测试失败）不被豁免吞掉；
-- hit_terms 覆盖规则 1/4/6 等各失败路径，409 detail 带命中词；
-- 结构化 verdict 仍优先于文本分类（回执写入通道见 test_task_complete.py）。
-
-跑法（仓库根目录）：
-PYTHONPATH=. python -m pytest -q tests/runtime/test_issue_6926_qa_gate_descriptive_fail.py
-"""
 import json
 import os
 from unittest.mock import patch
@@ -80,7 +65,6 @@ def _clear_annotation_cache():
 
 
 def test_descriptive_fail_literal_not_blocking():
-    """叙述句里的缺陷名「解析失败文案」不得把「审查通过」拦成 fail。"""
     _seed_issue()
     _seed_qa(result=_DESCRIPTIVE_TEXT)
     from src.domains.runtime.qa_gate import qa_gate_check
@@ -90,12 +74,10 @@ def test_descriptive_fail_literal_not_blocking():
 
 
 def test_descriptive_fail_in_summary_line_not_blocking():
-    """项数汇总行内的描述性失败字面同口径豁免（覆盖规则 1 早于规则 5 的旁路）。"""
     from src.domains.runtime.qa_gate import _classify_qa_text
 
     for _text in (
         "Standards: 1 项（解析失败文案）。审查通过。",
-        # 通过结论落在汇总行之后（跨段）时同样豁免描述性字面。
         "汇总：Standards 1 项（最差：解析失败文案） | Spec 0 项（最差：无）\n审查通过。",
         "失败原因：命令解析异常；审查通过。",
         "failure log truncated; review passed.",
@@ -105,7 +87,6 @@ def test_descriptive_fail_in_summary_line_not_blocking():
 
 
 def test_descriptive_exemption_keeps_real_failures():
-    """豁免只针对缺陷描述，真实失败语义仍判 fail（防过度剔除）。"""
     from src.domains.runtime.qa_gate import _classify_qa_text
 
     for _text in ("不通过", "驳回", "需整改 2 项", "禁止合入",
@@ -120,28 +101,20 @@ def test_descriptive_exemption_keeps_real_failures():
 
 
 def test_suggestion_only_unmet_standard_is_fail():
-    """Issue #6926 回归（CS8-02）：建议项 + 通过率不足/部分通过/未达标 → fail。
-
-    收尾放行条件过宽会把「通过率不足 100%」「部分用例通过」中的「通过」
-    子串读成 pass，实际含未达成事实，须判 fail。
-    """
     from src.domains.runtime.qa_gate import classify_qa_conclusion
 
     for _text in (
         "Standards 1 项（建议项）：通过率不足 100%。",
         "Standards 1 项（建议项）：部分用例通过。",
         "Standards 1 项（建议项）：未达到通过标准。",
-        # 建议项只认显式通过结论：同段「审查通过」不得把未达标/部分通过读成 pass。
         "Standards 1 项（建议项）：通过率不足 100%。审查通过。",
         "Standards 1 项（建议项）：部分用例通过，审查通过。",
-        # 描述性段不得放行另一段建议项的未达标（豁免按段生效）。
         "Standards 1 项（解析失败文案）。Spec 1 项（建议项）：通过率不足 100%。审查通过。",
     ):
         assert classify_qa_conclusion("completed", _text) == "fail", _text
 
 
 def test_suggestion_only_explicit_pass_still_passes():
-    """建议项 + 显式「结论：通过」→ pass（CS8-02 收紧不误杀正常放行）。"""
     from src.domains.runtime.qa_gate import classify_qa_conclusion
 
     for _text in (
@@ -152,7 +125,6 @@ def test_suggestion_only_explicit_pass_still_passes():
 
 
 def test_hit_terms_cover_every_fail_path():
-    """规则 1/4/6/7 任一失败路径都要给出命中明细，供 409 回执定位。"""
     from src.domains.runtime.qa_gate import _classify_qa_text_detail
 
     for _text, _expect in (
@@ -167,7 +139,6 @@ def test_hit_terms_cover_every_fail_path():
 
 
 def test_failed_status_path_has_hit_terms():
-    """终态失败（status=failed）由状态判 fail，hit_terms 仍须非空（spec:35）。"""
     from src.domains.runtime.qa_gate import evaluate_qa_conclusion
 
     _verdict = evaluate_qa_conclusion("failed", "测试失败 3 项")
@@ -216,7 +187,6 @@ def test_pre_merge_409_detail_contains_hit_terms():
 
 
 def test_structured_verdict_overrides_text():
-    """结构化 verdict 为权威值，优先于会把「不通过」字面读成 fail 的文本分类。"""
     _seed_issue()
     _seed_qa(result="不通过（文本误判）", structured={"verdict": "pass",
                                                 "conclusion": "审查通过"})
@@ -227,7 +197,6 @@ def test_structured_verdict_overrides_text():
     assert info["verdict_source"] == "structured", info
 
 def test_structured_and_next_step_fail_paths_have_hit_terms():
-    """结构化 verdict=fail 与 next_step=a2a_coding 两条失败路径也要给出命中明细。"""
     from src.domains.runtime.qa_gate import evaluate_qa_conclusion
 
     _structured = evaluate_qa_conclusion(
@@ -241,7 +210,6 @@ def test_structured_and_next_step_fail_paths_have_hit_terms():
 
 
 def test_explicit_text_verdict_fail_has_hit_terms():
-    """显式 verdict=FAIL 的失败路径同样给出 hit_terms（spec:35 任一失败路径非空）。"""
     from src.domains.runtime.qa_gate import evaluate_qa_conclusion
 
     _r = evaluate_qa_conclusion("completed", "审查完成，verdict=FAIL，需返工")

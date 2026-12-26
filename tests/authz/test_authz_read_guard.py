@@ -1,8 +1,3 @@
-"""A9 回归：authz 读接口在 off 档位下也必须 fail-closed（无权主体 403）。
-
-背景：写接口一直是 fail_closed=True，读接口曾用 authorize（off/shadow 放行），
-任意登录用户可跨租户读取成员 / 仓库 / 绑定 / 判定流水。
-"""
 
 from __future__ import annotations
 
@@ -68,10 +63,8 @@ def test_read_endpoints_allow_org_owner_under_off(env, monkeypatch):
 
 def test_unscoped_bindings_only_for_self(env):
     client = env["client"]
-    # 本人主体可无作用域读
     res = client.get("/api/authz/bindings", params={"subject_ref": f"grape:{OUTSIDER_ID}"})
     assert res.status_code == 200
-    # 读别人 / 不带 subject / 无作用域 -> 403
     assert client.get("/api/authz/bindings",
                       params={"subject_ref": "grape:999"}).status_code == 403
     assert client.get("/api/authz/bindings").status_code == 403

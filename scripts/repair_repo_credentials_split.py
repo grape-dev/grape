@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""盘点/清理仓库级凭据（grape_t_repo_credentials）在两库之间的分裂。
-
-背景：rc 表归 insight，但历史上有非 owner 域直写（并用另一套密钥派生），
-导致同一仓库在 mgmt 库也有一条解不开的行；读侧以 rc 行为权威时被判不可用。
-
-本脚本默认只读：盘点两库的行，按 repo_key/cred_type 比对，打印「owner 有 / 非 owner 有」。
---apply 时先导出 SQL 备份，再删除非 owner 库里的行（insight 是唯一权威，绝不改它）。
-
-用法：
-  python scripts/repair_repo_credentials_split.py \
-      --mgmt-dsn 'mysql://u:p@h:3306/<db_mgmt>' \
-      --insight-dsn 'mysql://u:p@h:3306/<db_insight>' [--apply] [--backup-dir DIR]
-"""
 from __future__ import annotations
 
 import argparse
@@ -64,7 +51,7 @@ def main() -> int:
         return 2
 
     owner = _connect(a.insight_dsn)
-    other = _connect(a.mgmt_dsn)          # 非 owner：mgmt 库里不该有这张表的数据
+    other = _connect(a.mgmt_dsn)
     try:
         own_rows = _rows(owner)
         stray = _rows(other)

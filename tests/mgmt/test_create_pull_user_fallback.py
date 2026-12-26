@@ -1,16 +1,3 @@
-"""建 PR 被 403 时回退到任务发起人身份的看护。
-
-背景（0fccafb57）：bot 能推代码但不是仓库成员，POST /pulls 返回 403，代码已在分支上，
-只差 PR 壳，因此改用任务发起人 token 重试。回退链路依赖 ``user["id"]`` 解析用户身份。
-
-D105 之后 ``grape_accounts.id`` 是 UUIDv7 字符串，旧实现 ``int(user.get("id") or 0)``
-对 UUID 直接抛 ValueError，被外层 except 吞成 debug —— _ut 恒为空，回退路径在任何
-现网数据上都不可达。以下三条用例锁定修复后的语义：
-
-1. UUID 主键：回退成功，第二次 POST 用发起人 token；
-2. id=0（未归属）：拿不到发起人 token，原样抛 403；
-3. 发起人 token 与 bot token 相同（未真正换身份）：不重试，原样抛 403。
-"""
 from __future__ import annotations
 
 import pytest
@@ -60,7 +47,6 @@ def test_uuid_id_retries_with_initiator_token(monkeypatch):
     assert len(calls) == 2, calls
     assert calls[0]["token"] == BOT_TOKEN
     assert calls[1]["token"] == USER_TOKEN
-    # UUID 原值透传给 user_token，不被截断/强转
     assert seen == [("alice", UUID_ID)]
 
 

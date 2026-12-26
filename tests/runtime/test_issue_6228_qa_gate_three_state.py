@@ -1,19 +1,3 @@
-"""Issue #6228：QA 门禁三态 + 终态 Issue 旧结论过滤，解除自动合入死锁。
-
-复现原场景：
-1. pr-auto-merge G4 在 checks total_count=0 / statuses unavailable 时无法判定而
-   跳过（降级），旧门禁把「跳过」读成 QA 质量 fail → 409 死锁；
-2. 门禁按 PR 引用 Issue 校验时复用已 closed/completed 历史 Issue 的旧 fail 结论
-   （且 review-pass 对终态 Issue 无补正入口）→ 永久拦截。
-
-验收：
-- 三态判定 pass / skipped_degraded / fail，仅 fail 阻断；
-- 已 closed/completed Issue 的旧 fail 结论不再拦截（skipped_terminal）；
-- 端到端：checks total_count=0 + 跨引已关闭 Issue 合入不再 409。
-
-跑法（仓库根目录）：
-PYTHONPATH=. python -m pytest -q tests/runtime/test_issue_6228_qa_gate_three_state.py
-"""
 import json
 import os
 from unittest.mock import patch
@@ -23,8 +7,8 @@ import pytest
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.db_setup import init_database
+from src.kernel.session_manager import db, db_lock
 
 REPO = "gitcode:org/issue6228"
 NUM = 6228
@@ -85,7 +69,6 @@ def _clear_annotation_cache():
     qa_gate._annotated.clear()
 
 
-# ===================== 三态判定 =====================
 
 def test_classify_pass_stays_pass():
     from src.domains.runtime.qa_gate import classify_qa_conclusion
@@ -113,7 +96,6 @@ def test_classify_skipped_degraded_from_text():
 
 
 def test_classify_quality_fail_wins_over_skip():
-    """显式质量失败词优先于降级语汇，真实质量不合规仍须拦截。"""
     from src.domains.runtime.qa_gate import classify_qa_conclusion
     _text = "G4 跳过但审查结论不通过（1 项阻塞）"
     assert classify_qa_conclusion("completed", _text) == "fail"
@@ -124,10 +106,8 @@ def test_classify_skipped_status():
     assert classify_qa_conclusion("skipped", "") == "skipped_degraded"
 
 
-# ===================== 门禁行为 =====================
 
 def test_gate_does_not_block_skipped_degraded():
-    """checks total_count=0 触发降级跳过 → 放行（不再被判 fail 阻塞）。"""
     _clear_annotation_cache()
     _seed(status="processing")
     _seed_events(qa_result="G4 保守跳过：checks total_count=0，降级依据 ci_state_passed")
@@ -149,7 +129,6 @@ def test_gate_still_blocks_real_quality_fail():
 
 
 def test_gate_skips_terminal_issue_old_fail():
-    """已 completed Issue 的历史 fail 结论不再拦截（skipped_terminal）。"""
     _clear_annotation_cache()
     _seed(status="completed")
     _seed_events(qa_result="审查完成：不通过（1 项阻塞）")
@@ -161,7 +140,6 @@ def test_gate_skips_terminal_issue_old_fail():
     assert collect_qa_failures(REPO, [NUM]) == []
 
 
-# ===================== 端到端合入 =====================
 
 def _merge_detail():
     return {
@@ -204,14 +182,13 @@ def _run_merge():
 
 
 def test_merge_not_blocked_for_terminal_issue():
-    """复现原场景：跨引已关闭 Issue 的旧 fail 不再造成 409。"""
     from fastapi import HTTPException
     _clear_annotation_cache()
     _seed(status="completed")
     _seed_events(qa_result="审查完成：不通过（1 项阻塞）")
     try:
         out = _run_merge()
-    except HTTPException as _exc:  # pragma: no cover - 失败即复现死锁
+    except HTTPException as _exc:
         pytest.fail(f"merge still blocked: {_exc.status_code} {_exc.detail}")
     assert out.get("merged") is True
 

@@ -1,4 +1,3 @@
-"""BFF 的进程内适配：auth 内嵌 mgmt，路由直接调用 facade。"""
 
 from __future__ import annotations
 

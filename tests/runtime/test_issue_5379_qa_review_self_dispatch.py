@@ -1,15 +1,3 @@
-"""Issue #5379：QA 复审守卫排除发起方自身事件 + 结构化重试/入队信号。
-
-背景：coding 在自身事件 running 期间向空闲 qa 发起重审 handoff，被
-``qa_review_downstream_coding_active`` 误判为「下游 coding active」而拒绝，形成
-qa↔coding 互相 downstream_running 的交办死锁。
-
-覆盖验收：
-- source=self 事件被精确排除（会话 token 通道 + 显式 source_event_seq 通道）；
-- 真实异源 coding active 仍拦截（并发保护不退化）；
-- 拒绝响应返回 retryable/retry_after/blocking_seqs 等可解析重试信号；
-- queue=true 时落 queued 事件，阻塞前序终态后自动补派。
-"""
 import os
 
 from src.domains.runtime.event_store import append_event, update_event_complete
@@ -71,7 +59,6 @@ class TestQAReviewSelfDispatch5379(A2AGuardTestBase):
         return super()._events_for(agent=agent, issue_id=issue_id)
 
     def _seed_qa_skill(self):
-        """补齐 qa 节点 skill（默认场景 qa=pr），让排队补派能真正 running。"""
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -79,7 +66,6 @@ class TestQAReviewSelfDispatch5379(A2AGuardTestBase):
                 "skill_path, scope, owner_id, is_active) "
                 "VALUES ('pr','pr','test skill','qa','pr','repo',?,1)",
                 (REPO_KEY,))
-            # seed 的 opencode 引擎补 qa 能力标签，避免 pool_tag qa 无候选。
             try:
                 c.execute(
                     "INSERT INTO engine_capabilities (runtime_id, tag, enabled) "
@@ -112,7 +98,6 @@ class TestQAReviewSelfDispatch5379(A2AGuardTestBase):
 
     def test_explicit_source_event_seq_excludes_self_without_session(
             self, monkeypatch):
-        """会话 token 不可反查（bot/跨仓通道）时，显式 source_event_seq 兜底。"""
         client = self._setup()
         self._patch_live_head(monkeypatch)
         self._seed_qa()
@@ -174,7 +159,6 @@ class TestQAReviewSelfDispatch5379(A2AGuardTestBase):
 
     def test_queue_true_multi_active_response_uses_same_primary_event(
             self, monkeypatch):
-        """多活跃阻塞时 downstream_event 的 seq/status 必须指向同一条 primary。"""
         client = self._setup()
         self._patch_live_head(monkeypatch)
         coding_seq_early = self._seed_coding(status="running")

@@ -1,11 +1,3 @@
-"""Issue #6562：会话 token 滑动续期（不轮换值）与调度接线。
-
-验证点：
-  · extend_session_token 只改写 expires_at（经 tokens 端口），不生成新值；
-  · sweep_extend_running_session_tokens 只扫 running/dispatched，按 task_id（=session_key）续期；
-  · 单条失败不影响其它任务，返回计数；
-  · 调度节流：10 分钟窗口内不重复触发。
-"""
 from __future__ import annotations
 
 import time
@@ -22,7 +14,6 @@ def test_extend_session_token_sets_expiry_without_rotating(monkeypatch):
         seen["key"], seen["exp"] = session_key, expires_at
         return 1
 
-    # 续期只走「未撤销行」的端口（QA O-1）；用 set_expiry 会把 revoke 过的行复活
     monkeypatch.setattr(at._tokens, "session_token_extend_active", _fake_extend_active)
     monkeypatch.setattr(at._tokens, "session_token_set_expiry",
                         lambda *a: pytest.fail("续期不得调用 set_expiry（会复活已撤销令牌）"))
@@ -79,7 +70,6 @@ def test_sweep_extends_only_running_tasks(monkeypatch):
     monkeypatch.setattr(ees, "runtime_agent_tasks_write",
                         lambda **kw: _FakeDB(["t_a", "t_b"]))
     from src.kernel.ports import tokens as _ports
-    # 端口只按「运行集合里的 key」返回即将到期行；t_c 已结束，根本不会出现在候选里
     monkeypatch.setattr(_ports, "session_token_list_expiring_for_keys",
                         lambda keys, threshold, now=None: [(k, 1) for k in keys],
                         raising=False)
@@ -98,12 +88,11 @@ def test_sweep_extends_only_running_tasks(monkeypatch):
 
 
 def test_sweep_judges_candidates_beyond_running_limit(monkeypatch):
-    """并发 > limit 时候选不能被丢掉：按候选 session_key 逐个判定，而不是只取前 N 个运行任务。"""
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import env_extra_security as ees
 
-    running = {f"t_{i}" for i in range(0, 700, 50)}          # 14 个，最后一个是 t_650
-    running.add("t_699")                                     # 并发再大也必须轮到
+    running = {f"t_{i}" for i in range(0, 700, 50)}
+    running.add("t_699")
 
     class _Cur:
         def execute(self, sql, params=()):
@@ -132,7 +121,6 @@ def test_sweep_judges_candidates_beyond_running_limit(monkeypatch):
 
 
 def test_sweep_membership_against_real_sqlite(tmp_path, monkeypatch):
-    """真 SQL 验证：先取运行集合，再按 key 集合取到期候选（结束的会不占窗口）。"""
     import sqlite3
     from contextlib import contextmanager
     from src.domains.runtime.engine import service as svc
@@ -170,7 +158,6 @@ def test_scheduler_throttles_token_extend():
     from src.domains.runtime.engine import scheduler as sch
 
     sch._last_token_extend_at = 0.0
-    # 判断本身不占窗口：没拿到锁（未 mark）时下轮仍应到点
     assert sch._token_extend_due(now=1000.0) is True
     assert sch._token_extend_due(now=1000.0) is True
     sch._mark_token_extend(now=1000.0)

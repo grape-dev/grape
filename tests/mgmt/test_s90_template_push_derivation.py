@@ -1,11 +1,3 @@
-"""S90 用例（D66，先测后改）：模板 push 目标 host 卡派生 + tarball 源平台分派表。
-
-1. push 目标 host 派生：github 走存量分支（行为不变）；**非 github 目标
-   不再硬编码 gitcode.com**（gitee 建模板仓此前会推错 host——真二分缺陷）；
-2. tarball 源平台分派表（_TEMPLATE_SOURCE_DOWNLOADERS）：github 源走 gh
-   tarball、gitcode/未知源走 gitcode shallow-clone 兜底（含 github 源无
-   clone_url 的误配置修正：不再误用 gitcode 下载器）。
-"""
 import pytest
 
 
@@ -25,7 +17,6 @@ def _push(template, provider="gitcode", monkeypatch=None, calls=None):
 
 
 def test_s90_push_target_host_from_card_gitee(monkeypatch):
-    """gitee 目标：remote add URL host 来自平台卡（不再 gitcode.com）。"""
     calls = []
     assert _push({"id": "t"}, provider="gitee",
                  monkeypatch=monkeypatch, calls=calls).get("ok") is True
@@ -35,7 +26,6 @@ def test_s90_push_target_host_from_card_gitee(monkeypatch):
 
 
 def test_s90_push_target_host_gitcode_parity(monkeypatch):
-    """gitcode 目标：URL 逐字节语义不变（oauth2:user_tok@gitcode.com）。"""
     calls = []
     assert _push({"id": "t"}, provider="gitcode",
                  monkeypatch=monkeypatch, calls=calls).get("ok") is True
@@ -44,7 +34,6 @@ def test_s90_push_target_host_gitcode_parity(monkeypatch):
 
 
 def test_s90_push_target_github_legacy_branch(monkeypatch):
-    """github 目标：存量分支行为不变（***@github.com）。"""
     calls = []
     assert _push({"id": "t"}, provider="github",
                  monkeypatch=monkeypatch, calls=calls).get("ok") is True
@@ -53,7 +42,6 @@ def test_s90_push_target_github_legacy_branch(monkeypatch):
 
 
 def test_s90_tarball_dispatch_table():
-    """源平台分派表：github 源走 gh tarball（含 GITHUB_TOKEN 头）；未知源回落 gitcode。"""
     from src.domains.mgmt.user import repo_manager as rm
     assert "github" in rm._TEMPLATE_SOURCE_DOWNLOADERS
     assert "gitcode" in rm._TEMPLATE_SOURCE_DOWNLOADERS
@@ -61,7 +49,6 @@ def test_s90_tarball_dispatch_table():
 
 
 def test_s90_tarball_dispatch_github_source(monkeypatch):
-    """github 源模板（clone_url 存在）：走 gh tarball 下载器（不再落入 gitcode 兜底）。"""
     from src.domains.mgmt.user import repo_manager as rm
     dl = []
     monkeypatch.setattr(rm, "_download_and_extract_tarball",
@@ -91,7 +78,6 @@ def _push_with_git(monkeypatch, run_git, provider="gitlab"):
 
 
 def test_empty_repo_uses_plain_push_to_main(monkeypatch):
-    """B 方案：空仓库（无初始 commit）普通 push 即可落在 main，不出现 --force。"""
     calls = []
 
     def _run_git(args, *a, **k):
@@ -106,7 +92,6 @@ def test_empty_repo_uses_plain_push_to_main(monkeypatch):
 
 
 def test_existing_commit_escalates_to_force_then_protected_fallback(monkeypatch):
-    """远端已有提交：普通 push 失败 → 试 --force → 被保护分支拒绝 → 退到特性分支。"""
     calls = []
 
     def _run_git(args, *a, **k):
@@ -126,7 +111,6 @@ def test_existing_commit_escalates_to_force_then_protected_fallback(monkeypatch)
 
 
 def test_other_push_errors_still_raise(monkeypatch):
-    """非保护分支类错误（鉴权失败）保持原样抛出，不被兜底吞掉。"""
     def _run_git(args, *a, **k):
         if args and args[0] == "push":
             raise RuntimeError("fatal: Authentication failed for 'https://gitlab.com/me/tgt.git/'")

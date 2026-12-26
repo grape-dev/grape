@@ -1,9 +1,3 @@
-"""Issue #6849：`deploy/alerts.yml` 的 CloudWAF 418 告警 + 指标接线。
-
-告警表达式消费的 `grape_waf_blocked_total` 必须真实注册在
-`src.domains.insight.observability.registry`，label 只含固定低基数的
-status + source；worker 侧 record 是 no-op（未安装收集器时不炸）。
-"""
 import os
 import sys
 

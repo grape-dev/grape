@@ -150,7 +150,7 @@
       </div>
 
       <!-- 右栏：对话面板 -->
-      <div id="convPanel" class="cd ev__convpanel" :class="{ 'ev__convpanel--fs': convFs }">
+      <div id="convPanel" v-show="convPanelVisible" class="cd ev__convpanel" :class="{ 'ev__convpanel--fs': convFs }">
         <div class="ev__convhdr">
           <h3 class="ev__convtitle">{{ t('section_conversation', { name: agentName }) }}</h3>
           <div class="ev__convbtns">
@@ -208,7 +208,12 @@
             @input="autoResize($event)"
             @keydown.enter.exact.prevent="sendConversation"
           ></textarea>
-          <button class="bt bt-p bt-s" @click="sendConversation">{{ t('btn_send') }}</button>
+          <button
+            type="button"
+            class="ev__convsend"
+            :disabled="!convDraft.trim()"
+            @click="sendConversation"
+          >{{ t('btn_send') }}</button>
         </div>
       </div>
     </div>
@@ -954,10 +959,18 @@ function parseFailureInfo(raw) {
   }
   return typeof raw === 'object' ? raw : null
 }
+// 区分「未记录」与「记录但读不出」：解析失败时仍需给用户显式错误提示，而不是装作历史事件。
+function hasRawFailureInfo(raw) {
+  if (raw == null) return false
+  if (typeof raw === 'string') return raw.trim() !== ''
+  if (typeof raw === 'object') return Object.keys(raw).length > 0
+  return false
+}
 const failReasonText = computed(() => {
   const d = data.value
   if (d.status !== 'failed') return ''
-  const fi = parseFailureInfo(d.failure_info)
+  const rawFailure = d.failure_info
+  const fi = parseFailureInfo(rawFailure)
   // Issue #494：result 为空/不足时补 task.errors 归因（超时等失败此前零归因）
   const txt = (d.result || '').toString().trim()
   const errs = ((d.task && d.task.task_errors) || [])
@@ -973,12 +986,16 @@ const failReasonText = computed(() => {
     'margin-top:6px;background:color-mix(in srgb, var(--r) 8%, transparent);border:1px solid color-mix(in srgb, var(--r) 18%, transparent);border-radius:10px;padding:8px 12px;font-size:12px;color:var(--r);line-height:1.6'
   const row = (label, value) =>
     '<div><b>' + esc(label) + '：</b><span style="white-space:pre-wrap">' + esc(value) + '</span></div>'
+  const emptyState = (text, colorStyle) =>
+    '<div style="margin-top:4px;color:' + colorStyle + ';font-size:11px">' + esc(text) + '</div>'
   let html = '<div class="ev-fail-box" style="' + boxStyle + '">'
   const LIMIT = 200
+  let hasDetail = false
   if (message) {
     const expandable = message.length > LIMIT
     const shown = expandable && failExpanded.value ? message : message.slice(0, LIMIT) + (expandable ? '…' : '')
     html += row(t('fail_reason'), shown)
+    hasDetail = true
     if (expandable) {
       html +=
         ' <a href="javascript:void(0)" data-ev-act="failtoggle" style="color:var(--a);white-space:nowrap">' +
@@ -988,10 +1005,19 @@ const failReasonText = computed(() => {
   }
   if (fi) {
     const phase = fi.phase_label || fi.phase
-    if (phase) html += row(t('fail_phase'), phase)
-    if (fi.error_type) html += row(t('fail_type'), fi.error_type)
+    if (phase) {
+      html += row(t('fail_phase'), phase)
+      hasDetail = true
+    }
+    if (fi.error_type) {
+      html += row(t('fail_type'), fi.error_type)
+      hasDetail = true
+    }
     const engine = [fi.runtime, fi.agent].filter(Boolean).join(' / ')
-    if (engine) html += row(t('fail_engine'), engine)
+    if (engine) {
+      html += row(t('fail_engine'), engine)
+      hasDetail = true
+    }
     // Issue #5068：可重试类展示「重新派发」引导；永久错误提示需人工介入。
     // 旧事件缺 retryable 字段 → 不追加提示，保持原文案降级。
     if (fi.retryable === true) {
@@ -999,17 +1025,27 @@ const failReasonText = computed(() => {
         '<div style="margin-top:4px">' +
         esc(t('fail_retryable_hint')) +
         '</div>'
+      hasDetail = true
     } else if (fi.retryable === false) {
       html +=
         '<div style="margin-top:4px">' +
         esc(t('fail_manual_hint')) +
         '</div>'
+      hasDetail = true
     }
-  } else {
-    html +=
-      '<div style="margin-top:4px;color:var(--t3,#86868b);font-size:11px">' +
-      esc(t('fail_legacy_hint')) +
-      '</div>'
+  }
+  // AC2：无内容与加载失败必须可区分——结构化详情存在却解析失败时提示「加载失败」，
+  // 完全没有失败详情时给出显式空态，历史事件（有结果文本但缺结构化字段）沿用降级提示。
+  if (!fi) {
+    if (hasRawFailureInfo(rawFailure)) {
+      html += emptyState(t('fail_detail_load_failed'), 'var(--r)')
+    } else if (!message) {
+      html += emptyState(t('no_fail_reason'), 'var(--t3,#86868b)')
+    } else {
+      html += emptyState(t('fail_legacy_hint'), 'var(--t3,#86868b)')
+    }
+  } else if (!hasDetail) {
+    html += emptyState(t('no_fail_reason'), 'var(--t3,#86868b)')
   }
   html +=
     '<div style="margin-top:8px"><b>' +
@@ -3345,18 +3381,26 @@ onMounted(function () {
 .ev__bubble--progress { color: var(--wb-muted, #6e6e73); }
 .ev__convinput {
   align-items: flex-end;
-  gap: 6px;
-  padding-top: 12px;
-  border-top: 1px solid var(--wb-line, #ececee);
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--wb-field-line, #e3e3e7);
+  border-radius: 12px;
+  background: var(--c);
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+.ev__convinput:focus-within {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12);
 }
 .ev__convinput textarea {
   box-sizing: border-box;
   flex: 1;
-  min-height: 38px;
-  padding: 8px 10px;
-  border: 1px solid var(--wb-field-line, #e3e3e7);
-  border-radius: 8px;
-  background: var(--c);
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--wb-ink, #1d1d1f);
   font-family: inherit;
   font-size: 13px;
@@ -3369,8 +3413,34 @@ onMounted(function () {
 }
 .ev__convinput textarea::placeholder { color: var(--wb-subtle, #86868b); }
 .ev__convinput textarea:focus {
-  border-color: var(--wb-blue, #0071e3);
-  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12);
+  border-color: transparent;
+  box-shadow: none;
+}
+.ev__convsend {
+  flex-shrink: 0;
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--wb-ink, #1d1d1f);
+  border-radius: 9px;
+  background: var(--wb-ink, #1d1d1f);
+  color: var(--c, #fff);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .14s ease, border-color .14s ease, opacity .14s ease;
+}
+.ev__convsend:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--wb-ink, #1d1d1f) 82%, var(--c, #fff));
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 82%, var(--c, #fff));
+}
+.ev__convsend:disabled {
+  opacity: .35;
+  cursor: not-allowed;
 }
 
 /* 任务日志 / 重派发等弹框对齐工作台弹窗规范 */
@@ -3492,11 +3562,11 @@ onMounted(function () {
 .ev__convinput #convInput,
 #convInputRow textarea {
   box-sizing: border-box;
-  min-height: 38px !important;
-  padding: 8px 10px !important;
-  border: 1px solid var(--wb-field-line, #e3e3e7) !important;
-  border-radius: 8px !important;
-  background: var(--c) !important;
+  min-height: 32px !important;
+  padding: 6px 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
   color: var(--wb-ink, #1d1d1f) !important;
   font-family: inherit !important;
   font-size: 13px !important;
@@ -3507,9 +3577,25 @@ onMounted(function () {
 }
 .ev__convinput #convInput:focus,
 #convInputRow textarea:focus {
-  border-color: var(--wb-blue, #0071e3) !important;
-  box-shadow: 0 0 0 3px rgba(0, 113, 227, .12) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
 }
+.ev__convinput .ev__convsend {
+  height: 32px !important;
+  min-height: 32px !important;
+  padding: 0 14px !important;
+  border: 1px solid var(--wb-ink, #1d1d1f) !important;
+  border-radius: 9px !important;
+  background: var(--wb-ink, #1d1d1f) !important;
+  color: var(--c, #fff) !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+}
+.ev__convinput .ev__convsend:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--wb-ink, #1d1d1f) 82%, var(--c, #fff)) !important;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 82%, var(--c, #fff)) !important;
+}
+.ev__convinput .ev__convsend:disabled { opacity: .35 !important; cursor: not-allowed; }
 
 /* ── 事件详情主卡内容：对齐工作台视觉规范 ── */
 .ev .ev__main { border-color: var(--wb-card-line, #e7e7e7) !important; }

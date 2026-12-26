@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4041：repo 级场景允许显式绑定 user 档技能（仅显式 skill_id 放行）。
-
-覆盖：
-  - ``scene_skill_scope.evaluate``：显式有效 skill_id + scope=user 放行；
-    按名解析仍拒绝 user（不隐式落到个人档），返回 rebind_candidates；
-  - detail 投影：resolvable=True + skill_scope/skill_owner/is_user_skill 可见；
-  - 派发门禁 ``_evaluate_skill_scope`` 对显式 user skill_id 放行；
-  - 跨仓复制/市场应用：``_strip_personal_skills`` 剥离为 skill_pending。
-"""
 import json
 import os
 import sys
@@ -15,10 +5,10 @@ import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.mgmt.pipeline_config import (  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.mgmt.pipeline_config import (
     create_custom_scene, invalidate_scene_cache)
 
 
@@ -170,7 +160,6 @@ class TestStripPersonalSkills:
             _rm_skill(s_off)
 
     def test_db_error_strips_fail_closed(self, monkeypatch):
-        """DB 查询异常无法证明不是 user 档 → fail-closed 仍剥离，避免跨仓泄漏。"""
         from src.domains.mgmt.routes import scenes as scenes_mod
         s = f"usk4041_{_unique()}"
         nodes = [{"id": "issue", "tag": "issue", "skill": s,
@@ -235,7 +224,6 @@ class TestExperienceReceipt:
 
 
 class TestSceneSkillUserBindingAudit:
-    """QA C3（#4040/#4041 复审）：保存写入 user 档显式绑定必须落审计留痕。"""
 
     def _count_audit(self, scene_id):
         with db_lock:
@@ -298,14 +286,13 @@ class TestSceneSkillUserBindingAudit:
             db.commit()
 
     def test_audit_ip_populated_when_request_given(self):
-        """架构守护 C3（第2轮）：带 request 的仓库级写入审计 ip 非空。"""
         from src.domains.mgmt.routes.scenes import _audit_scene_user_skill_bindings
         repo = _repo_key()
         s = f"uskaip_{_unique()}"
         scene_id = f"scaip_{_unique()}"
 
         class _Client:
-            host = "203.0.113.7"  # TEST-NET-3 文档保留段（合规 §1.1-1-5：不可用私网段示例 IP）
+            host = "203.0.113.7"
 
         class _Req:
             client = _Client()
@@ -325,7 +312,6 @@ class TestSceneSkillUserBindingAudit:
             _rm_skill(s)
 
     def test_market_create_user_binding_writes_audit(self):
-        """架构守护 C3（第2轮）：市场模板保存显式 user 绑定必须留审计痕。"""
         from src.domains.mgmt.routes.scenes import (create_market_scene,
                                                     CreateMarketSceneRequest)
         owner, repo = f"o4041a{_unique()}", f"r4041a{_unique()}"
@@ -357,7 +343,6 @@ class TestSceneSkillUserBindingAudit:
             _rm_skill(s)
 
     def test_market_update_user_binding_writes_audit(self):
-        """架构守护 C3（第2轮）：市场模板更新显式 user 绑定同样必须留审计痕。"""
         from src.domains.mgmt.routes.scenes import (update_market_scene,
                                                      UpdateMarketSceneRequest)
         from src.domains.mgmt.user.db import create_scene_market
@@ -393,7 +378,6 @@ class TestSceneSkillUserBindingAudit:
 
 
 class TestExplicitBindingSurvivesMigrationReplay:
-    """C4 复核：#4041 显式绑定 + 迁移 202611260018 重放共存（未盖章库/恢复库场景）。"""
 
     def test_valid_explicit_binding_kept_through_repair_and_postcheck(self):
         from src.domains.mgmt.migrations.scene_skill_pending_repair import (
@@ -421,7 +405,6 @@ class TestExplicitBindingSurvivesMigrationReplay:
             assert node.get("skill_id") == sid, (
                 "修复迁移重放必须保留有效 user 档显式绑定（#4041 主人拍板口径）")
             assert not node.get("skill_pending")
-            # post_check 已降为告警：显式绑定在场不再 raise
             verify_scene_skill_pending()
         finally:
             with db_lock:

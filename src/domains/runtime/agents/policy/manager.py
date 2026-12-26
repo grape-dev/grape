@@ -29,7 +29,6 @@ class PolicyManager:
         self._audit = audit
 
     def check_input(self, user_input: str, task_id: str = "") -> InjectionResult:
-        # A13 observability: no-op spans/profile tags unless OTel/Pyroscope is configured.
         from src.kernel.otel import feature_span
         from src.kernel.profiling import feature_profile
         with feature_span("policy.check_input", {"check": "prompt_injection"}), feature_profile({
@@ -62,9 +61,6 @@ class PolicyManager:
                 detail=anonymize_detail({"check": "prompt_injection", "score": result.score,
                         "detail": result.detail})))
         elif result.detail.startswith("shadow:"):
-            # Shadow semantic rules are observational only; record an anonymized
-            # outcome so operators can measure false positives before any rule
-            # is promoted to a hard deny.
             record_shadow_match()
             log.debug("policy_decision check=prompt_injection outcome=shadow score=%s task_id=%s",
                       result.score, anonymize_task_id(task_id))
@@ -76,7 +72,6 @@ class PolicyManager:
         return result
 
     def check_command(self, cmd: list[str], task_id: str = "") -> GuardResult:
-        # A13 observability: no-op spans/profile tags unless OTel/Pyroscope is configured.
         from src.kernel.otel import feature_span
         from src.kernel.profiling import feature_profile
         with feature_span("policy.check_command", {"check": "command_guard"}), feature_profile({

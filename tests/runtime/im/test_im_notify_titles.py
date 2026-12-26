@@ -1,8 +1,3 @@
-"""待澄清 / 待审核通知卡片带上 Issue 标题与 PR 标题。
-
-旧行为：卡片只有「🔎 需求待审核 · #1234」+ 仓库 + #号，用户得回平台才知道要审什么；
-PR 只有在正文里出现编号，没有标题。
-"""
 import asyncio
 import os
 
@@ -57,7 +52,6 @@ def test_payload_drops_blank_titles():
     assert payload["issue_title"] == "" and payload["pr_titles"] == []
 
 
-# ---- PR 号解析与标题解析（不联网）----
 
 @pytest.mark.parametrize("text,expect", [
     ("请看 PR #2432 的改动", [2432]),
@@ -79,7 +73,7 @@ def test_pr_titles_skip_network_when_no_pr_number(monkeypatch):
 
     monkeypatch.setattr(IC, "_pr_vcs_client", _client)
     assert IC._resolve_pr_titles("gitcode:o/r", "纯文字，无 PR 号") == []
-    assert called == []          # 没号就连客户端都不建
+    assert called == []
 
 
 def test_pr_titles_best_effort(monkeypatch):
@@ -91,10 +85,9 @@ def test_pr_titles_best_effort(monkeypatch):
 
     monkeypatch.setattr(IC, "_pr_vcs_client", lambda _r: _Client())
     titles = IC._resolve_pr_titles("gitcode:o/r", "PR #11 和 PR #12")
-    assert titles == ["#11 PR-11 标题"]      # 12 取不到就跳过，不影响 11
+    assert titles == ["#11 PR-11 标题"]
 
 
-# ---- 两条通知链真正把标题传下去（notify_user 打桩，不落 outbox）----
 
 def _capture(monkeypatch):
     seen = []

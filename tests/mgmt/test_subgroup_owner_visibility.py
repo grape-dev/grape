@@ -1,8 +1,3 @@
-"""子组空间（grp/sub）必须能通过建仓前的可见性校验。
-
-回归背景：校验只比对 namespace_paths（GitLab /groups 只返回顶层组），子组永远不在清单里
-→ 用户手填 grp/sub 时 400「所属空间不在可用清单内」，而建仓 API 本身支持按完整路径寻址。
-"""
 from __future__ import annotations
 
 import pytest
@@ -28,7 +23,7 @@ def _patch_resolve(monkeypatch, result):
 
 def test_subgroup_passes_when_resolve_namespace_finds_it(no_orgs):
     _patch_resolve(no_orgs, {"id": 42, "path": "group-a/sub-a"})
-    ns.assert_owner_visible("gitlab", "tok", "group-a/sub-a")  # 不抛即通过
+    ns.assert_owner_visible("gitlab", "tok", "group-a/sub-a")
 
 
 def test_subgroup_rejected_when_resolve_namespace_is_empty(no_orgs):
@@ -38,8 +33,7 @@ def test_subgroup_rejected_when_resolve_namespace_is_empty(no_orgs):
 
 
 def test_top_level_group_still_uses_the_list(no_orgs):
-    """无斜杠的 owner 不走精确解析（清单已覆盖），保持原有拒绝语义。"""
-    _patch_resolve(no_orgs, {"id": 1})  # 即便解析能出结果也不该被用到
+    _patch_resolve(no_orgs, {"id": 1})
     with pytest.raises(ns.NamespaceNotVisible):
         ns.assert_owner_visible("gitlab", "tok", "other-group")
 
@@ -54,7 +48,6 @@ def test_empty_owner_is_personal_space(no_orgs):
     ns.assert_owner_visible("gitlab", "tok", "")
 
 def test_self_hosted_provider_key_with_gitlab_dialect_is_allowed(no_orgs):
-    """自建实例的 provider key 是 gitlab-corp，判定必须按平台卡 dialect。"""
     from src.domains.mgmt import vcs as vcs_mod
     import src.domains.runtime.public as rt_public
 

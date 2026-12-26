@@ -1,14 +1,3 @@
-"""S72 用例：GitLab 托管链收口（D47，先测后改，实弹+官方文档形态驱动）。
-
-现场（2026-11-05 实测/文档核对）：
-- GenericVcsProvider._http 对 api_auth=private_token 发 Bearer 头——
-  GitLab 要求 PRIVATE-TOKEN 头，verify_token 必 401；
-- 协作者/webhook/建仓路径是 github 形态（/repos/{o}/{r}/...），GitLab 实际
-  是 /projects/{o}%2F{r} 家族——托管链全断；
-- GitLabBackend 缺 verify（已另修，S71）。
-
-先测后改：RED = 形态断言（URL/头/事件位逐字段）+ gitcode/github parity 锁。
-"""
 import json
 from unittest.mock import patch
 
@@ -47,14 +36,12 @@ def _capture(calls):
 
 
 def test_s72_private_token_header():
-    """api_auth=private_token → PRIVATE-TOKEN 头（非 Bearer）——verify_token 通。"""
     p = _prov()
     calls = []
     with patch.object(GenericVcsProvider, "_http", side_effect=_capture(calls)):
         info = p.verify_token("glpat-1")
     assert info.get("username") == "glu"
     assert calls[0]["path"] == "/user"
-    # 基座 _http 形态：单独直测（不 mock 本体）
     req = {}
     import urllib.request as _ur
     orig = _ur.Request
@@ -63,8 +50,6 @@ def test_s72_private_token_header():
         req.update({"url": url, "headers": headers or {}})
         return orig(url, data=data, method=method, headers=headers or {}, **kw)
 
-    # Issue #3580 复审：上游 HTTP 收口到 src.kernel.upstream_http.open_with_policy（私有 CA /
-    # 不跟随重定向），patch 点随之迁移；断言仍锁 PRIVATE-TOKEN 头与"不发 Bearer"。
     import src.kernel.upstream_http as _uh
     with patch.object(_ur, "Request", side_effect=_spy), \
          patch.object(_uh, "open_with_policy",
@@ -91,7 +76,6 @@ class FakeResp:
 
 
 def test_s72_get_user_login_gitlab_field():
-    """gitlab /user 的登录名字段是 username（非 login）。"""
     p = _prov()
     with patch.object(GenericVcsProvider, "_http",
                       return_value={"id": 9, "username": "gluser", "name": "GL User"}):
@@ -99,12 +83,6 @@ def test_s72_get_user_login_gitlab_field():
 
 
 def test_s72_webhook_projects_path_and_flags():
-    """建钩：/projects/{o}%2F{r}/hooks + token + 布尔位事件集（GitLab 形态）。
-
-    口径更新（Issue #3580 复审）：GitLab hooks 实现已收口到
-    `src/kernel/vcs_gitlab_hooks.py`，provider 侧只做委托，故拦截点由
-    `GenericVcsProvider._http` 改为 `vcs_gitlab_hooks._request`（断言改为完整 URL）。
-    """
     from src.kernel import vcs_gitlab_hooks as _hooks
 
     p = _prov()
@@ -128,7 +106,6 @@ def test_s72_webhook_projects_path_and_flags():
 
 
 def test_s72_find_and_remove_webhook_projects_path():
-    """查/删钩（实现已收口到 kernel.vcs_gitlab_hooks）：路径同上，删除按 id 定位。"""
     from src.kernel import vcs_gitlab_hooks as _hooks
 
     p = _prov()
@@ -162,10 +139,9 @@ def test_s72_create_repo_projects():
 
 
 def test_s72_add_collaborator_member():
-    """加协作者：项目 members（按 username 查 user_id 再 POST）。"""
     p = _prov()
-    seq = [[{"id": 77, "username": "bot"}],  # GET /users?username= → 用户列表
-           {"id": 9, "access_level": 40}]     # POST members 返回
+    seq = [[{"id": 77, "username": "bot"}],
+           {"id": 9, "access_level": 40}]
     calls = []
 
     def _fake(method, path, token, data=None, form=False):
@@ -193,7 +169,6 @@ def test_s72_fetch_repos_membership():
 
 
 def test_s72_gitcode_github_parity_unchanged():
-    """特征锁：gitcode/github 不落 GitLabProvider（既有分派不变）。"""
     from src.domains.mgmt.vcs import GitCodeProvider, GitHubProvider
     assert isinstance(create_provider("gitcode"), GitCodeProvider)
     assert isinstance(create_provider("github"), GitHubProvider)

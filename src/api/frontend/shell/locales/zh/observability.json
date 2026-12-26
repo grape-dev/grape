@@ -545,7 +545,16 @@
     "sbx_no_error": "（无失败原因记录）",
     "sbx_copy": "复制",
     "sbx_close": "关闭",
-    "sbx_error_copied": "失败原因已复制"
+    "sbx_error_copied": "失败原因已复制",
+    "sbx_state_running": "运行中",
+    "sbx_state_killed": "已关闭",
+    "sbx_state_kill_failed": "关闭失败",
+    "sbx_state_stale": "已替换",
+    "sbx_state_creating": "创建中",
+    "sbx_state_setup_failed": "创建失败",
+    "sbx_state_lost": "已丢失",
+    "sbx_state_orphaned": "已失联",
+    "sbx_state_unknown": "未知"
   },
   "pg": {
     "title": "插件观测",

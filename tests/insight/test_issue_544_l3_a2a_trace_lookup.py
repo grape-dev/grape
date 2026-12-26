@@ -1,21 +1,11 @@
-"""Issue #544 L3：A2A 失败留痕 + 交接核对接口。
-
-覆盖（见 docs/issue-544/plan.md L3）：
-- 请求处理异常（建事件之前）→ events 表写入失败留痕记录（含请求指纹，status=failed），
-  响应 500 带指纹；
-- 正常 A2A 事件 payload 带指纹；
-- `GET /api/a2a/status` 核对接口：按幂等键 / 按指纹（仓库+issue+agent）查询交接是否已建事件。
-
-测试 seam：events 行 + `/api/a2a/status` HTTP 响应。
-"""
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 
 class TestA2ATraceAndLookup:
@@ -62,13 +52,11 @@ class TestA2ATraceAndLookup:
         return body
 
     def test_exception_before_event_writes_trace(self, monkeypatch):
-        """建事件前异常 → 失败留痕事件（含指纹）+ 500 响应带指纹。"""
         from fastapi.testclient import TestClient
         from src.api.main import app
         import src.domains.runtime.routes.webhook as wh
         self._clean()
         self._seed()
-        # 在 append_event 之前制造异常：锁 _authorize_a2a 之后必然经过的内部函数
         monkeypatch.setattr(wh, "_scene_node_check",
                             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom-544")))
         client = TestClient(app)
@@ -148,11 +136,6 @@ class TestA2ATraceAndLookup:
         assert s.json().get("found") is False, s.text
 
     def test_status_resolves_github_repo_key(self):
-        """审查修正②：GET status 的 repo_key 解析须与 POST /api/a2a 一致。
-
-        github 托管仓以无前缀 owner/repo 传入时，应经 managed_repos 反查得到
-        github: 前缀，指纹按 github: repo_key 计算，核对不得假阴性。
-        """
         import hashlib
         from fastapi.testclient import TestClient
         from src.api.main import app

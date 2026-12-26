@@ -1,13 +1,3 @@
-"""S98 用例（D73，先测后改）：澄清评论发送统一——关单链同族收口（仓库能力抽象）。
-
-原状：clarify_issue 内 is_github 二元分叉——github 走 _github_req 裸调
-+ 手工台账，其余平台走 VcsApiClient（S75 已统一）。本批收口为全平台
-统一卡客户端路径。行为约束：token 入口统一走 get_repo_token_for（provider
-resolve_repo_token 策略链 + 卡能力位 owner_identity_token_fallback，覆盖原
-github=get_github_token / 其余=get_repo_bot_token 两条旧分叉语义，#343 rc 权威
-与 D32 兜底不变）；#453 台账、#345 401 提示、TOKEN_NOT_BOUND error_code、
-会话写入/awaiting_input 恢复不动。
-"""
 import os
 import sys
 
@@ -20,7 +10,6 @@ def _src():
 
 
 def test_s98_guard_clarify_no_dual_branch():
-    """结构守卫：clarify 链零 is_github 分叉、零 _github_req 裸调、零硬编码 URL。"""
     src = _src()
     start = src.index("async def clarify_issue")
     end = src.index("\n@router", start)
@@ -29,18 +18,15 @@ def test_s98_guard_clarify_no_dual_branch():
     assert "_github_req" not in fn
     assert "api.github.com" not in fn
     assert "api.github.com" not in fn
-    # TOKEN_NOT_BOUND（#372 T2-16 审计锚）保持存在
     assert "TOKEN_NOT_BOUND" in fn
 
 
 def test_s98_guard_repo_routes_github_req_gone():
-    """issues.py 全文件零 _github_req 依赖（裸调族清零）。"""
     src = _src()
     assert "_github_req" not in src
 
 
 def test_s98_clarify_posts_via_card_client():
-    """行为：gitee/gitcode/github 全部经 VcsApiClient.post_issue_comment 发送。"""
     from unittest.mock import patch, MagicMock
     from src.domains.runtime.routes.issues import clarify_issue
     import asyncio
@@ -69,7 +55,6 @@ def test_s98_clarify_posts_via_card_client():
 
 
 def test_s98_clarify_no_token_bound_error():
-    """无 token：400 + error_code=TOKEN_NOT_BOUND（#372 T2-16 语义全平台保持）。"""
     from unittest.mock import patch
     from src.domains.runtime.routes.issues import clarify_issue
     from fastapi import HTTPException

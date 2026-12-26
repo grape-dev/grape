@@ -1,8 +1,3 @@
-"""审计哈希链 v2：v1 行按旧字段集校验，新行用带版本的全字段集。
-
-字段集必须稳定：同一条记录反复计算结果一致；新增字段只能靠 hash_version 升级，
-不能改变已有版本的内容，否则历史行验证会整体失败。
-"""
 from __future__ import annotations
 
 import hashlib
@@ -52,12 +47,6 @@ def compute_hash(version: int, row: dict[str, Any], prev_hash: str) -> str:
 
 
 def verify_chain(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """按输入顺序校验链。rows 需含 seq/curr_hash/prev_hash/hash_version 及字段。
-
-    返回 {"ok": bool, "checked": int, "broken_at": seq|None, "reason": str}。
-    历史行（hash_version 缺省）按 v1 校验；跨删除容忍：prev_hash 指向被清理的
-    最后一条仍能通过当前行自校验，但不校验"缺失段"。
-    """
     checked = 0
     prev_expected: str | None = None
     for row in rows:

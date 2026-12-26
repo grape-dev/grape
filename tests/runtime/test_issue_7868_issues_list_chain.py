@@ -1,14 +1,3 @@
-"""Issue #7868：/api/issues 列表链四类根因治理回归。
-
-覆盖：
-- 读路径去进程级 db_lock（repo key 探测 / 状态回读 / 标题读取 / 附件查询），
-  并经 list_repo_issues 端到端用真实 db_lock 持有状态观测；
-- 状态快照读前/读后写代一致性校验（写后即读）；
-- 列表事件聚合仅取轻量列（不读 result/payload/failure_info），空编号集合零 SQL；
-- issue 表已覆盖编号时跳过 issue_state 兜底查询（减少串行 SQL）；
-- 缓存失效触发点：PR 处置清 _PR_SUB_CACHE、附件上传/删除清 _ATTACH_CACHE；
-- schema_probe 同键并发冷 miss 单飞、失败后等待者重探、失效唤醒等待者。
-"""
 from __future__ import annotations
 
 import contextlib
@@ -235,7 +224,6 @@ def test_stage_map_skips_redundant_fallback_when_issue_table_covers_all(env):
 
 
 def _observe_real_db_lock(monkeypatch, modules):
-    """记录进入 runtime_read 时真实进程级 db_lock 是否被当前线程持有。"""
     import src.kernel.session_manager as sm
     held: list[bool] = []
     for mod in modules:
@@ -474,7 +462,7 @@ def test_schema_probe_concurrent_cold_miss_single_flight():
         try:
             results.append(schema_probe.column_exists(
                 _SlowCursor(state, barrier), "t7868", "target_col"))
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             errors.append(exc)
 
     threads = [threading.Thread(target=_worker) for _ in range(2)]
@@ -537,7 +525,7 @@ def test_schema_probe_waiter_retries_and_registers_after_failure():
         try:
             results.append(schema_probe.column_exists(
                 _FailOnceCursor(state, barrier), "t7868", "target_col"))
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             errors.append(exc)
 
     threads = [threading.Thread(target=_worker) for _ in range(2)]

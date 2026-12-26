@@ -5,11 +5,8 @@ import logging
 
 log = logging.getLogger(__name__)
 
-# 结构化告警事件名（日志检索/告警规则按此聚合）
 WARN_EVENT = "engine_refs_reconcile_step_failed"
 
-# 表是否已具备指定列（未迁移旧库降级判定）的进程内缓存：按连接身份隔离，
-# 避免不同库（单库/域库、测试临时库）之间互相污染。
 _COLS_CACHE: dict = {}
 _COLS_CACHE_CONN = None
 
@@ -25,13 +22,11 @@ def columns_exist(cursor, table: str, cols: tuple) -> bool:
     if key in _COLS_CACHE:
         return _COLS_CACHE[key]
     try:
-        # 探列单一入口（kernel.ddl_safety）：PRAGMA（compat 翻译）+ 裸 MySQL
-        # information_schema 回退；PR #2009 I2 收敛。
         from src.kernel.ddl_safety import table_columns
 
         present = set(table_columns(cursor, table))
         ok = all(col in present for col in cols)
-    except Exception:  # noqa: BLE001  # 探列失败=降级单轨，调用方记结构化 warn
+    except Exception:
         ok = False
     _COLS_CACHE[key] = ok
     return ok
@@ -75,7 +70,6 @@ class RuntimeRefReconciler:
         self._emit_warn = emit_warn or self._default_warn
         self.report: dict = {}
 
-    # ── 告警 ──────────────────────────────────────────────────────────────
     @staticmethod
     def _default_warn(payload: dict) -> None:
         log.warning(json.dumps(payload, ensure_ascii=False, sort_keys=True))
@@ -92,7 +86,7 @@ class RuntimeRefReconciler:
         self.report.setdefault("errors", []).append(item)
         try:
             self._emit_warn(item)
-        except Exception as exc:  # noqa: BLE001  # 告警通道故障不得拖垮对账主流程
+        except Exception as exc:
             log.warning(f"{WARN_EVENT}: warn sink failed: {exc} (payload={item})")
 
     def reconcile(self, runtime_ids: list, keep_id: int) -> dict:
@@ -125,11 +119,10 @@ class RuntimeRefReconciler:
                     if _kr and _kr[0]:
                         keep_uid = _kr[0]
                         keep_name = _kr[1] or _kr[2] or ""
-            except Exception as _e:  # noqa: BLE001  # 降级单轨 + 结构化 warn
+            except Exception as _e:
                 drop_uids = []
                 self._warn("agent_runtimes", _e, action="uid-track-skipped")
         else:
-            # 旧库未迁移（缺 engine_uid 列）→ runtime_id 单轨；记录以便分辨「降级」与「失败」
             self._warn("agent_runtimes", "engine_uid column unavailable", action="uid-track-skipped")
 
         self._reconcile_tasks(ids, keep_id, ph, keep_uid, keep_name)
@@ -153,9 +146,6 @@ class RuntimeRefReconciler:
             if keep_id:
                 c.execute(f"UPDATE agent_tasks SET runtime_id=? WHERE runtime_id IN ({ph})", (keep_id, *ids))
                 self.report["tasks_rebound"] = _n
-                # QA 复审 R2：改绑后 uid 轨道补齐（「先回填去重（重复行 uid 置 NULL）
-                # 再改绑」顺序下引用行 engine_uid 为 NULL，镜像 UPDATE IN(drop_uids)
-                # 匹配不到；按保留行 uid/名称补齐，不留 NULL 尾巴）。
                 if keep_uid:
                     c.execute(
                         "UPDATE agent_tasks SET engine_uid=?, "
@@ -165,7 +155,7 @@ class RuntimeRefReconciler:
                         (keep_uid, keep_name, keep_id))
             else:
                 self.report["tasks_snapshot_kept"] = _n
-        except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
+        except Exception as _e:
             self._warn("agent_tasks", _e, action="step-failed")
 
     def _reconcile_pool_and_capabilities(self, ids, keep_id, ph, drop_uids, keep_uid) -> None:
@@ -185,7 +175,6 @@ class RuntimeRefReconciler:
                             self.report[cnt_key] += 1
                         else:
                             c.execute(f"UPDATE {tbl} SET runtime_id=? WHERE id=?", (keep_id, pid))
-                    # uid 镜像统一指向保留行（旧行/双轨残留行补齐，防 RESTRICT 兜底误伤）
                     if drop_uids:
                         _phu = ",".join("?" for _ in drop_uids)
                         if keep_uid:
@@ -194,7 +183,6 @@ class RuntimeRefReconciler:
                         else:
                             c.execute(f"UPDATE {tbl} SET engine_uid=NULL WHERE engine_uid IN ({_phu})",
                                       drop_uids)
-                    # QA 复审 R2：改绑到保留行的行 uid 为 NULL 时按保留行 uid 补齐
                     if keep_uid:
                         c.execute(
                             f"UPDATE {tbl} SET engine_uid=? WHERE runtime_id=? "
@@ -211,7 +199,7 @@ class RuntimeRefReconciler:
                     self.report[cnt_key] = c.execute(
                         f"SELECT COUNT(*) FROM {tbl} WHERE {cond}", params).fetchone()[0]
                     c.execute(f"DELETE FROM {tbl} WHERE {cond}", params)
-            except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
+            except Exception as _e:
                 self._warn(tbl, _e, action="step-failed")
 
     def _reconcile_sessions(self, ids, keep_id, ph) -> None:
@@ -230,9 +218,6 @@ class RuntimeRefReconciler:
                 if columns_exist(c, _tbl, ("engine_uid",)):
                     _mirror = c.execute(session_uid_mirror_sql(_tbl)).rowcount
                     self.report[_prefix + "sessions_uid_rebound"] = _mirror
-                    # Issue #4045：只清扫仍有 runtime_id 的孤儿 uid；`runtime_id=0` 表示
-                    # 已摘绑，其 engine_uid 是删除侧刻意保留的可审计/可重绑定线索，
-                    # 不能被任何一次引用对账抹成 NULL（否则迁移 009 的保留决策失效）。
                     _nulled = c.execute(
                         f"SELECT COUNT(*) FROM {_tbl} WHERE engine_uid IS NOT NULL "
                         f"AND runtime_id>0 "
@@ -245,39 +230,28 @@ class RuntimeRefReconciler:
                     self.report[_prefix + "sessions_uid_nulled"] = _nulled
                 else:
                     self._warn(_tbl, "engine_uid column unavailable", action="uid-track-skipped")
-            except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
+            except Exception as _e:
                 self._warn(_tbl, _e, action="step-failed")
 
     def _reconcile_binding_table(self, ids, keep_id, ph) -> None:
-        # 该表归 mgmt：SQL 只在 mgmt public 一份，这里只调原语（跨域写收口）。
-        # ph 参数保留在签名里是为了兼容既有调用方，原语内部自己按列表长度拼占位符。
         try:
             from src.domains.mgmt.public import purge_runtime_binding, reassign_runtime_binding
             if keep_id:
                 reassign_runtime_binding(ids, keep_id)
             else:
                 self.report["runtime_bindings_deleted"] = purge_runtime_binding(ids)
-        except Exception as _e:  # noqa: BLE001  # 历史库未建表=预期降级，但仍登记
+        except Exception as _e:
             self._warn("devops_agent_runtime_binding", _e, action="table-unavailable")
 
     def _remap_scene_bindings(self, ids, keep_id) -> None:
-        """保留存活行时把场景节点的旧 id 改指向存活行，绑定不悬空。"""
         try:
             from src.domains.runtime.engine.engine_select import remap_scene_engine_bindings
             self.report["scene_bindings_remapped"] = remap_scene_engine_bindings(
                 {rid: keep_id for rid in ids}, commit=self._commit)
-        except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
+        except Exception as _e:
             self._warn("devops_pipeline_scene", _e, action="step-failed")
 
     def _remap_autopilot_bindings(self, ids, keep_id) -> None:
-        """自动化任务的引擎列表同样改指向存活行（任务级意图声明不悬空）。
-
-        复用 engine_select 的共用实现（QA CS1-20 公开名 remap_autopilot_engine_ids；
-        mgmt lib + cross_write 意图登记/补偿，QA CS1-14 收敛重复逐行写）；
-        脏 JSON 行计数并经回调记入 self._warn(action="parse-skipped")，
-        不静默（QA CS3-01）。事务内调用（QA CS5-16）时写不自行提交，
-        提交时机归调用方（self._commit）。
-        """
         try:
             from src.domains.runtime.engine.engine_select import remap_autopilot_engine_ids
             self.report["autopilot_bindings_remapped"] = remap_autopilot_engine_ids(
@@ -286,7 +260,7 @@ class RuntimeRefReconciler:
                     "autopilot_tasks", f"dirty engine_runtime_ids JSON rows skipped: {n}",
                     action="parse-skipped"),
                 commit=self._commit)
-        except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
+        except Exception as _e:
             self._warn("autopilot_tasks", _e, action="step-failed")
 
     def _cleanup_scene_bindings(self, ids) -> None:
@@ -294,19 +268,13 @@ class RuntimeRefReconciler:
             from src.domains.runtime.engine.engine_select import cleanup_scene_engine_bindings
             self.report["scene_bindings_cleaned"] = cleanup_scene_engine_bindings(
                 ids, commit=self._commit)
-        except Exception as _e:  # noqa: BLE001  # 记结构化 warn，不静默
+        except Exception as _e:
             self._warn("devops_pipeline_scene", _e, action="step-failed")
 
 
 def reconcile_runtime_references(cursor, runtime_ids: list, keep_id: int,
                                 reason: str = "", emit_warn=None,
                                 commit: bool = True) -> dict:
-    """游标口径的引用对账入口。
-
-    commit=False（QA CS5-16）：调用方已在事务内（如 change_credential_scope 的
-    `_any_tx()`）时传入——改绑写不自行提交，与后续 DELETE/UPDATE 同属一个事务；
-    默认 True 与既有独立调用点（reconcile_engine_references / drain 补偿）语义不变。
-    """
     return RuntimeRefReconciler(cursor, reason=reason, emit_warn=emit_warn,
                                 commit=commit).reconcile(
         list(runtime_ids or []), keep_id)
@@ -322,7 +290,7 @@ def reconcile_from_owner_domain(runtime_ids: list, keep_id: int, reason: str = "
     try:
         from src.kernel.provider import get_runtime_service
         return get_runtime_service().reconcile_engine_references(ids, keep_id, reason=reason)
-    except Exception as exc:  # noqa: BLE001  # 目标域不可用：登记意图补偿，不静默
+    except Exception as exc:
         log.warning(json.dumps({
             "event": WARN_EVENT, "table": "agent_references", "action": "cross-domain-call-failed",
             "runtime_ids": ids, "keep_id": keep_id, "error": str(exc)[:300],
@@ -343,7 +311,7 @@ def _queue_for_drain(runtime_ids: list, keep_id: int, reason: str) -> None:
                              "runtime_ids": runtime_ids, "keep_id": keep_id,
                              "result": res.get("status") if isinstance(res, dict) else res},
                             ensure_ascii=False))
-    except Exception as exc:  # noqa: BLE001  # 意图登记失败只能记日志（事务可能已回滚）
+    except Exception as exc:
         log.warning(json.dumps({"event": "engine_refs_reconcile_queue_failed",
                                 "error": str(exc)[:300]}, ensure_ascii=False))
 

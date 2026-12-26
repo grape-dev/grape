@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #7255：PR 审查任务 claim/启动前的 head 锚点二次校验。
-
-覆盖验收标准：
-- 排队期间 head 前移：启动前二次取号识别锚点过期，把锚点刷新到实时 head 并按新
-  键登记，避免以旧 head 产出报告；
-- 锚点过期且已有其它活跃/完成事件在审同一实时 head → 判 superseded 终止，不再
-  重复审查（复用 #4385 的 _pr_review_dedupe_key 作第二道闸）；
-- 锚点一致 / 无法取号时 fail-open 放行，不阻断正常派发。
-"""
 from unittest.mock import patch
 
 import pytest
@@ -72,7 +62,6 @@ def _dispatch_evt(anchor=_OLD, tb="weekly-mys"):
 
 
 def _queued(anchor=_OLD, claim_token="tok-7255", tb="weekly-mys"):
-    """落一条带派发上下文的 queued a2a_event，供 `_claim_and_dispatch_queued` 全路径。"""
     payload = {
         "_a2a_queue": {
             "blocking_seqs": [],
@@ -108,7 +97,6 @@ class TestPRReviewAnchorRevalidate:
         assert out["status"] == "skipped"
 
     def test_head_advanced_refreshes_anchor_and_registers_live_key(self):
-        """排队期 head 前移：锚点刷新到 live head 并登记新键。"""
         evt = _evt(anchor=_OLD)
         seq = append_event(_REPO, "a2a_event", issue_id=f"#pr_{_PR}", agent_type="qa",
                            title="A2A: qa", source="a2a", summary="→ qa",
@@ -121,12 +109,10 @@ class TestPRReviewAnchorRevalidate:
         assert out["status"] == "refreshed"
         assert out["from"] == _OLD and out["to"] == _NEW
         assert evt["_pr_sub_head_sha"] == _NEW
-        # 新键已登记到本事件 → 后续同 live head 的订阅事件会被判重
         rows = ep._query_pr_review_dedupe_rows(_REPO, out["key"], 600)
         assert any(int(r["seq"]) == seq for r in rows), rows
 
     def test_stale_anchor_superseded_when_live_head_already_reviewed(self):
-        """锚点过期且 live head 已有活跃审查 → superseded 终止，不重复出报告。"""
         existing, key = _seed_review(_NEW, status="running")
         evt = _evt(anchor=_OLD)
         with _live(_NEW):
@@ -137,8 +123,6 @@ class TestPRReviewAnchorRevalidate:
         assert int((out["hit"] or {}).get("seq")) == existing
 
     def test_queue_head_advance_does_not_duplicate_review(self):
-        """revalidate 语义层：A 任务刷新锚点并登记新键后，同 PR 的另一旧锚点任务
-        （排队期同样只看到旧 head）被判 superseded → 同一 live head 只审一次。"""
         a_seq = append_event(_REPO, "a2a_event", issue_id=f"#pr_{_PR}", agent_type="qa",
                              title="A2A: qa", source="a2a", summary="→ qa",
                              payload={"object_attributes": {"iid": _PR,
@@ -156,7 +140,6 @@ class TestPRReviewAnchorRevalidate:
         assert int((second["hit"] or {}).get("seq")) == a_seq
 
     def test_review_already_done_for_live_head_is_superseded(self):
-        """live head 已产出报告（completed）→ 旧锚点任务同样判 superseded。"""
         existing, key = _seed_review(_NEW, status="completed")
         with _live(_NEW):
             out = ep.revalidate_pr_review_anchor(_REPO, _evt(anchor=_OLD),
@@ -165,8 +148,6 @@ class TestPRReviewAnchorRevalidate:
         assert out["status"] == "superseded"
         assert out["key"] == key
     def test_claim_path_superseded_cancels_without_dispatch(self):
-        """全路径：claim 后锚点过期且 live head 已有活跃审查 → 置 superseded、留痕，
-        返回 False（不计入 dispatched），不投递旧 head。"""
         _seed_review(_NEW, status="running")
         qseq, payload, qinfo = _queued(anchor=_OLD)
         calls = []
@@ -191,7 +172,6 @@ class TestPRReviewAnchorRevalidate:
         assert ep.PR_REVIEW_ANCHOR_SUPERSEDED_REASON in reasons, reasons
 
     def test_claim_path_refreshed_dispatches_with_live_head_env(self):
-        """全路径：锚点前移 → claim 后刷新锚点、登记 live 键，并按新 head 派发。"""
         qseq, payload, qinfo = _queued(anchor=_OLD)
         seen = {}
 
@@ -211,7 +191,6 @@ class TestPRReviewAnchorRevalidate:
         assert any(int(r["seq"]) == qseq for r in rows), rows
 
     def test_live_head_uses_branch_tip_not_lagging_provider_detail(self):
-        """provider PR 详情滞后返回旧 head 时，二次取号按分支真实 tip 判定（Spec 2）。"""
         seq = append_event(_REPO, "a2a_event", issue_id=f"#pr_{_PR}", agent_type="qa",
                            title="A2A: qa", source="a2a", summary="→ qa",
                            payload={"object_attributes": {"iid": _PR,
@@ -235,12 +214,10 @@ class TestPRReviewAnchorRevalidate:
                                                  qa_skill="qa-cli", seq=seq)
         assert out["status"] == "refreshed"
         assert out["to"] == _NEW
-        # 刷新后的锚点另记权威字段，供派发期交付 head 覆盖滞后的 provider 详情
         assert evt[ep.PR_REVIEW_ANCHOR_SHA_FIELD] == _NEW
 
 
 class TestRefreshedAnchorAuthorizesDeliveryHead:
-    """刷新后的锚点必须成为交付 head 权威来源，覆盖滞后的 provider 详情。"""
 
     def _evt(self, anchor=_OLD, marker=_NEW):
         return {
@@ -256,7 +233,6 @@ class TestRefreshedAnchorAuthorizesDeliveryHead:
         }
 
     def test_apply_uses_refreshed_anchor_over_lagging_provider(self):
-        """provider 详情仍返回旧 head 时，交付 head 取刷新锚点，env 同步为新 head。"""
         import src.domains.runtime.engine.repogit as repogit
         from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
         from src.domains.runtime.engine.a2a_sha_authority import (
@@ -272,7 +248,6 @@ class TestRefreshedAnchorAuthorizesDeliveryHead:
         assert evt["_env_extra"]["GRAPE_REVIEW_HEAD_SHA_SOURCE"] == DELIVERY_SHA_SOURCE_ANCHOR
 
     def test_run_a2a_dispatch_full_path_uses_refreshed_anchor_env(self, monkeypatch):
-        """经 run_a2a_dispatch 全路径：provider 详情滞后，任务 env 仍为新 head。"""
         import src.domains.runtime.engine.repogit as repogit
         import src.domains.runtime.a2a_dispatch as ad
 
@@ -292,7 +267,6 @@ class TestRefreshedAnchorAuthorizesDeliveryHead:
 
 
 def _patch_dispatch_except_sha_authority(monkeypatch):
-    """替换 run_a2a_dispatch 的引擎/入队重活，保留真实 sha 权威对齐（Issue #7255）。"""
     import src.domains.runtime.a2a_dispatch as ad
     monkeypatch.setattr(ad, "_maybe_pre_dispatch_hold", lambda *a, **k: None)
     monkeypatch.setattr("src.domains.runtime.event_store.find_terminal_event_replay",
@@ -325,14 +299,10 @@ def _patch_dispatch_except_sha_authority(monkeypatch):
 
 
 class TestAnchorEnvSurvivesEnqueueAndConcurrency:
-    """AC3 端到端：刷新锚点经 `_enqueue_pipeline_task` 真实 env 注入后不得被滞后的
-    provider 详情覆盖；并发 claim 落败分支判 superseded。"""
 
     def test_enqueue_keeps_revalidated_anchor_env_over_lagging_provider(
             self, monkeypatch, tmp_path):
-        """不 mock `_enqueue_pipeline_task`：anchor 来源的 head 经 `_inject_issue_pr_env`
-        仍保持新 head，滞后 provider 详情不把它拉回旧 head（QA 必修的回归闸）。"""
-        import src.domains.runtime.a2a_dispatch as ad  # noqa: F401 - 确认真实模块可导入
+        import src.domains.runtime.a2a_dispatch as ad
         import src.api.session_store as ss
         import src.kernel.prompt_builder as pb
         from src.domains.runtime.engine import engine_select, instances as inst
@@ -382,7 +352,6 @@ class TestAnchorEnvSurvivesEnqueueAndConcurrency:
         monkeypatch.setattr(engine_select, "resolve_directive_engine",
                             lambda *a, **k: {"hit": False})
         monkeypatch.setattr(engine_select, "resolve_pool_explicit", lambda *a, **k: 0)
-        # provider 详情滞后：pulls get 仍返回旧 head —— 修复前会把 env 拉回旧 head。
         monkeypatch.setattr(repogit, "resolve_pr_head_from_api",
                             lambda *a, **k: {"sha": _OLD, "ref": "feat/issue-7255"})
 
@@ -402,7 +371,6 @@ class TestAnchorEnvSurvivesEnqueueAndConcurrency:
         assert env["GRAPE_REVIEW_HEAD_SHA_SOURCE"] == "pr_review.anchor:revalidated"
 
     def test_concurrent_claim_loser_is_superseded(self):
-        """守卫已被并发任务抢占（claimed=False）→ 判 superseded 终止，不重复派发。"""
         evt = _evt(anchor=_OLD)
         seq = append_event(_REPO, "a2a_event", issue_id=f"#pr_{_PR}", agent_type="qa",
                            title="A2A: qa", source="a2a", summary="→ qa",

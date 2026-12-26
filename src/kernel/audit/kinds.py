@@ -1,8 +1,3 @@
-"""接口类型判定：区分写操作与只读查询，并给出动作语义。
-
-列表/审计展示用 op_type（create/update/delete/action/upload/login/query）。
-query 是只读查询（GET 及 POST 检索/预览/统计等），不落审计。
-"""
 from __future__ import annotations
 
 import re
@@ -39,7 +34,6 @@ def _tokens(method: str, route: str, handler: str) -> set[str]:
 
 
 def classify(method: str, route: str = "", handler: str = "") -> str:
-    """返回 create/update/delete/action/upload/login/query/write。"""
     method = (method or "").upper()
     toks = _tokens(method, route, handler)
     if toks & QUERY_TOKENS:

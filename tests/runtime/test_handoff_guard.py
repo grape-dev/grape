@@ -1,9 +1,3 @@
-"""交接校验（handoff guard）判定单测：模拟数据覆盖三出口 + 全部 fail-open 分支。
-
-这些用例不经过 HTTP——直接拿库里的模拟 issue/events/场景配置喂给
-`check_task_handoff`，保证「判定逻辑本身」被验过（端点用例见
-tests/runtime/test_handoff_complete_endpoint.py）。
-"""
 
 from __future__ import annotations
 
@@ -32,11 +26,6 @@ NODES_CODING_QA = [
 
 
 def _fresh(scene_id: str, nodes=NODES_CODING_QA):
-    """独立场景 + 独立 issue 号，避免 get_pipeline_config 的 (scene,repo) 缓存串用例。
-
-    同时清掉本仓库遗留事件：判定会按 ``(repo_key, seq)`` 读 payload，用例复用固定
-    ``event_seq`` 时不能读到上一个用例追加的事件。
-    """
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM events WHERE repo_key=?", (REPO,))
@@ -82,11 +71,9 @@ def _handoff_event(number: int, event_type: str = "a2a_event", status: str = "qu
     )
 
 
-# ---------------------------------------------------------------- 义务判定
 
 
 def test_terminal_node_is_not_required():
-    """handoff=complete 的末节点不要求交接（否则 auto_finalize 会 noop:pending_review）。"""
     scene = "scene-terminal"
     _fresh(scene)
     n = _issue(scene, 1001)
@@ -97,7 +84,6 @@ def test_terminal_node_is_not_required():
 
 
 def test_node_next_done_with_a2a_is_not_required():
-    """历史场景里 handoff=a2a 但 next=done：无法确定目标 → 不要求（fail-open）。"""
     scene = "scene-a2a-done"
     _fresh(scene, [{"id": "coding", "tag": "coding", "next": "done", "handoff": "a2a"}])
     n = _issue(scene, 1002)
@@ -145,7 +131,6 @@ def test_missing_issue_row_is_exempt():
     assert rep["reason"] == "issue_missing"
 
 
-# ---------------------------------------------------------------- 三出口
 
 
 def test_a2a_event_after_source_seq_is_ok():
@@ -153,14 +138,13 @@ def test_a2a_event_after_source_seq_is_ok():
     _fresh(scene)
     n = _issue(scene, 1010)
     base = _handoff_event(n, event_type="issue_opened", status="completed")
-    _handoff_event(n, event_type="a2a_event", status="queued")   # 排队态也算已交
+    _handoff_event(n, event_type="a2a_event", status="queued")
     rep = hg.check_task_handoff(_task(n, event_seq=base))
     assert rep["status"] == hg.STATUS_OK
     assert rep["reason"] == "a2a_event"
 
 
 def test_only_historical_a2a_event_is_missing():
-    """任务源事件之后的 a2a 才算本次交接；历史 a2a（seq 更小且时间更早）不得冒充。"""
     scene = "scene-a2a-history"
     _fresh(scene)
     n = _issue(scene, 1011)
@@ -204,7 +188,6 @@ def test_completed_issue_is_exempt():
 
 
 def test_closed_issue_is_not_required(monkeypatch):
-    """平台侧 state=closed（含 duplicate 归并关闭）视为终态，即使内部 status 仍 processing。"""
     scene = "scene-closed-issue"
     _fresh(scene)
     n = _issue(scene, 1016, status="processing")
@@ -216,7 +199,6 @@ def test_closed_issue_is_not_required(monkeypatch):
 
 
 def test_closed_issue_short_circuits_before_handoff_event_check(monkeypatch):
-    """终态短路优先：closed Issue 即使没有交棒事件也不得进入 missing/告警。"""
     scene = "scene-closed-no-a2a"
     _fresh(scene)
     n = _issue(scene, 1017, status="processing")
@@ -227,7 +209,6 @@ def test_closed_issue_short_circuits_before_handoff_event_check(monkeypatch):
 
 
 def test_open_issue_without_handoff_still_alerts(monkeypatch):
-    """open 且未交接仍照常判缺失（不因新增加 closed 分支而放宽真实停滞告警）。"""
     scene = "scene-open-missing"
     _fresh(scene)
     n = _issue(scene, 1018, status="processing")
@@ -240,7 +221,6 @@ def test_open_issue_without_handoff_still_alerts(monkeypatch):
 
 
 def test_platform_state_read_failure_keeps_obligation(monkeypatch):
-    """平台态读失败（空串）不得误判为 closed；open 未交接的告警语义保持不变。"""
     scene = "scene-state-unknown"
     _fresh(scene)
     n = _issue(scene, 1019, status="processing")
@@ -250,7 +230,6 @@ def test_platform_state_read_failure_keeps_obligation(monkeypatch):
     assert rep["reason"] == "no_handoff"
 
 
-# ---------------------------------------------------------------- 缺交接报告
 
 
 def test_missing_reports_three_exits_with_commands_and_guidance():
@@ -283,7 +262,6 @@ def test_missing_without_event_seq_uses_started_at_fallback():
 
 
 def test_check_never_raises_on_db_failure(monkeypatch):
-    """任何判定异常都必须 fail-open（不能把正常自报完成变成失败）。"""
     monkeypatch.setattr(hg, "_read_issue", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     rep = hg.check_task_handoff({"id": "t", "repo_key": REPO,
                                  "agent_type": "coding", "issue_id": "#1",
@@ -293,7 +271,6 @@ def test_check_never_raises_on_db_failure(monkeypatch):
 
 
 def test_repo_key_isolation():
-    """同名 issue 号在别的 repo_key 下不构成证据/义务。"""
     scene = "scene-repo-iso"
     _fresh(scene)
     n = _issue(scene, 1022)

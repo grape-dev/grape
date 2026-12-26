@@ -1,14 +1,3 @@
-"""信号终止归因（Issue #6696）。
-
-worker 被 SIGTERM/SIGHUP 终止时，``returncode < 0`` 只知道信号名，无法区分
-升级重启、外部 kill 与静默超时。本模块把「信号 + worker 侧上下文」结构化为
-可查询的 attribution，并在收口链路（failure_info / fail_task / complete_task）
-透传，作为可恢复判定与幂等重派的唯一输入。
-
-只做进程侧采集与判定：读 ``/proc``、读升级标记文件，并负责升级标记的写入与清除
-（``begin_upgrade_window`` / ``end_upgrade_window``）以界定批量升级窗口；不读任务库、
-不发网络请求。供 executor（采集）与 runtime（消费）共用。
-"""
 from __future__ import annotations
 
 import os
@@ -16,17 +5,8 @@ import time
 
 ATTRIBUTION_ERROR_CODE = "TERMINATION_ATTRIBUTION"
 
-#: 父进程链采集深度（parent_chain / failure_info.worker_context 共用同一口径）。
-#: <undecided: 需要 worker 父进程链长度分布与归因诊断需要实测来收敛
-#: （过深采集开销增大且高层进程名无归因价值，过浅漏掉升级/调度层信号）>
-#: 当前 8 为临时工作值。定案所需证据：生产环境 worker 父进程链长度分布统计 +
-#: 归因诊断需要实测；定案后本注释移除 <undecided> 占位，
-#: 见 docs/issue-6583/pending-values.md。
 PARENT_CHAIN_DEPTH = 8
 
-#: 可自动恢复并允许重派一次的来源。``upgrade_restart`` 只在升级窗口内产出，而收口链路
-#: 在升级窗口内一律抑制重派（由升级流程自身恢复窗口内任务），故不列入此处；
-#: ``external_kill`` 是外部/人工介入，同样不自动重派。
 RECOVERABLE_SOURCES = frozenset({"silent_timeout_sigterm"})
 
 _UPGRADE_ENV_FLAGS = ("GRAPE_UPGRADE_WINDOW", "GRAPE_UPGRADE_IN_PROGRESS",
@@ -61,7 +41,6 @@ def _proc_comm(pid: int) -> str:
     comm = _read_proc_text(pid, "comm").strip()
     if comm:
         return comm
-    # comm 不可读时退回 /proc/<pid>/stat 的第一个括号字段
     stat = _read_proc_text(pid, "stat")
     if "(" in stat and ")" in stat:
         return stat[stat.index("(") + 1:stat.index(")")].strip()
@@ -80,7 +59,6 @@ def _parent_pid(pid: int) -> int:
 
 
 def parent_chain(pid: "int | None" = None, limit: int = PARENT_CHAIN_DEPTH) -> list[str]:
-    """从当前进程向上收集最多 ``limit`` 个父进程名（采集失败返回已收集部分）。"""
     cur = int(pid or os.getpid())
     chain: list[str] = []
     for _ in range(max(0, limit)):
@@ -101,10 +79,6 @@ def upgrade_marker_path() -> str:
 
 
 def upgrade_marker_ttl_seconds() -> float:
-    # 升级标记有效期是暂定值：过短则升级尚未完成标记已失效，进程重启会被误判成
-    # 非升级重启并触发重派；过长则升级结束后残留标记继续抑制重派。
-    # 可用 GRAPE_UPGRADE_MARKER_TTL_SECONDS 覆盖，下限 60s。
-    # <undecided: 需升级窗口持续时间分布实测来收敛默认值>
     try:
         return max(60.0, float(os.environ.get("GRAPE_UPGRADE_MARKER_TTL_SECONDS", "3600")))
     except (TypeError, ValueError):
@@ -112,7 +86,6 @@ def upgrade_marker_ttl_seconds() -> float:
 
 
 def begin_upgrade_window() -> str:
-    """升级开始前落标记；进程被重启也不会残留成永久抑制（读取侧按 TTL 失效）。"""
     path = upgrade_marker_path()
     try:
         parent = os.path.dirname(path)
@@ -132,7 +105,6 @@ def end_upgrade_window() -> None:
     except FileNotFoundError:
         return
     except OSError as exc:
-        # 删除失败时标记按 TTL 继续生效并抑制重派，必须留痕，与写入侧口径一致。
         _log_marker_failure(exc, action="delete")
 
 
@@ -146,7 +118,7 @@ def _log_marker_failure(exc, action: str = "write") -> None:
         import logging
         logging.getLogger("devops-bot").warning(
             "upgrade marker %s failed: %s", action, exc)
-    except Exception:  # noqa: BLE001 - 日志不可用不影响归因
+    except Exception:
         pass
 
 
@@ -159,10 +131,6 @@ def _marker_fresh(path: str) -> bool:
 
 
 def upgrade_window_active(chain: "list[str] | None" = None) -> bool:
-    """升级窗口判定：显式环境标记 > 新鲜升级标记文件 > 父进程链含升级器。
-
-    任一命中即视为批量升级窗口；收口链路据此暂停可恢复判定，避免重派风暴。
-    """
     if any(_truthy(os.environ.get(flag)) for flag in _UPGRADE_ENV_FLAGS):
         return True
     if _marker_fresh(upgrade_marker_path()):
@@ -175,13 +143,12 @@ def worker_code_version() -> str:
     try:
         from src.kernel.worker_package import worker_code_version as _wcv
         return str(_wcv() or "")
-    except Exception:  # noqa: BLE001 - 版本采集降级为空，不影响归因
+    except Exception:
         return str(os.environ.get("GRAPE_WORKER_VERSION", "") or "")
 
 
 def collect_worker_context(pid: "int | None" = None,
                            chain: "list[str] | None" = None) -> dict:
-    """采集可查询的 worker 上下文（取不到的字段显式 None，不伪造）。"""
     _pid = int(pid or os.getpid())
     _chain = list(chain) if chain is not None else parent_chain(_pid)
     return {
@@ -204,13 +171,6 @@ def classify_termination_source(returncode, *, context: "dict | None" = None,
                                 had_output: bool = False,
                                 elapsed_seconds: "float | None" = None,
                                 silent_timeout_seconds: "float | None" = None) -> str:
-    """把负数退出码归类为可查询的终止来源。
-
-    优先级：SIGKILL（外部/OOM）> 升级窗口 > 静默超时特征 > unknown。
-    SIGKILL 先判，避免升级窗口把进程被强杀误标成 ``upgrade_restart`` 污染来源统计；
-    升级窗口内其余信号归 ``upgrade_restart``，由收口链路按窗口抑制重派。
-    输入只有 executor 可采集事实（返回码、产出、耗时、worker 上下文）。
-    """
     try:
         code = int(returncode)
     except (TypeError, ValueError):
@@ -224,10 +184,6 @@ def classify_termination_source(returncode, *, context: "dict | None" = None,
         return "upgrade_restart"
     threshold = silent_timeout_seconds
     if threshold is None:
-        # worker 无输出被判 silent_timeout_sigterm 的耗时阈值是暂定值：过短则正常
-        # 慢启动被误判静默超时，过长则真正卡死的任务拖延收敛。
-        # 可用 GRAPE_SILENT_TERM_SECONDS 覆盖。
-        # <undecided: 需 worker 无输出静默终止的耗时分布实测来收敛默认值>
         try:
             threshold = float(os.environ.get("GRAPE_SILENT_TERM_SECONDS", "600"))
         except (TypeError, ValueError):
@@ -241,7 +197,6 @@ def classify_termination_source(returncode, *, context: "dict | None" = None,
 def build_termination_attribution(returncode, *, context: "dict | None" = None,
                                   had_output: bool = False,
                                   elapsed_seconds: "float | None" = None) -> dict:
-    """构造 attribution（可恢复性随来源确定，下游据此决定是否重派）。"""
     ctx = context if context is not None else collect_worker_context()
     source = classify_termination_source(
         returncode, context=ctx,
@@ -256,7 +211,6 @@ def build_termination_attribution(returncode, *, context: "dict | None" = None,
 
 
 def attribution_entry(attribution: "dict | None") -> "dict | None":
-    """把 attribution 转成 agent_tasks.errors / error_frames 的结构化条目。"""
     if not isinstance(attribution, dict):
         return None
     entry = {"error_code": ATTRIBUTION_ERROR_CODE}
@@ -265,7 +219,6 @@ def attribution_entry(attribution: "dict | None") -> "dict | None":
 
 
 def extract_attribution(*sources) -> "dict | None":
-    """从 error_frames / errors 中取出 attribution 条目（结构化优先）。"""
     for source in sources:
         for entry in (source or []):
             if not isinstance(entry, dict):
@@ -280,7 +233,6 @@ def extract_attribution(*sources) -> "dict | None":
 
 
 def attribution_summary(attribution: "dict | None") -> str:
-    """失败摘要里的一行归因（不暴露内部路径，只给可查询字段与取值）。"""
     if not isinstance(attribution, dict):
         return ""
     ctx = attribution.get("worker_context") or {}

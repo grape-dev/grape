@@ -1,4 +1,3 @@
-"""S25（跨平台候选集）/ S26（issue/PR web 链接卡派生）+ D16 守卫用例。"""
 import json
 import uuid
 
@@ -32,24 +31,20 @@ def gitee_card():
     invalidate_platform_card_cache()
 
 
-# ---------------------------------------------------------------- S25
 
 def test_s25_repo_key_candidates(gitee_card):
     from src.kernel.repo_key import repo_key_candidates
-    # 裸 key：全部已配平台前缀 + 裸 key 本身
     cands = repo_key_candidates("o/r")
     assert "o/r" in cands
     assert "gitcode:o/r" in cands and "github:o/r" in cands
-    assert "gitee:o/r" in cands           # 新平台自动加入（功能 bug 修复）
+    assert "gitee:o/r" in cands
     assert "gitlab:o/r" in cands
-    # 已带前缀：保留原值 + 其他平台候选
     cands2 = repo_key_candidates("gitee:o/r")
     assert cands2[0] == "gitee:o/r" and "gitcode:o/r" in cands2
     assert repo_key_candidates("") == []
 
 
 def test_s25_check_repo_access_accepts_gitee(gitee_card):
-    """功能 bug 修复验证：gitee: 前缀仓库能过权限校验（原双前缀候选集会 403）。"""
     from src.domains.mgmt.auth.grape_account_db import create_grape_account, create_external_identity
     from src.kernel.auth_sdk.jwt_utils import create_access_token
     from src.api.deps import check_repo_access
@@ -68,7 +63,6 @@ def test_s25_check_repo_access_accepts_gitee(gitee_card):
         db.commit()
     try:
         user = {"id": acc["id"], "username": acc["username"], "auth_type": "jwt"}
-        # gitee: 前缀仓库 → 不抛 403（修复点）；未托管仓库仍 403
         check_repo_access(user, rk)
         with pytest.raises(Exception):
             check_repo_access(user, "gitee:nobody/unbound")
@@ -80,14 +74,11 @@ def test_s25_check_repo_access_accepts_gitee(gitee_card):
             db.commit()
 
 
-# ---------------------------------------------------------------- S26
 
 def test_s26_issue_web_url_from_card(gitee_card):
     from src.kernel.repo_key import issue_web_url, pr_web_url
-    # 新平台：host 来自卡
     assert issue_web_url("gitee:o/r", 5) == "https://gitee.com/o/r/issues/5"
     assert pr_web_url("gitee:o/r", 7) == "https://gitee.com/o/r/pulls/7"
-    # 存量回归：三平台路径/host 不变
     assert issue_web_url("gitcode:o/r", 5) == "https://gitcode.com/o/r/issues/5"
     assert issue_web_url("github:o/r", 5) == "https://github.com/o/r/issues/5"
     assert issue_web_url("gitlab:o/r", 5) == "https://gitlab.com/o/r/-/issues/5"
@@ -110,11 +101,8 @@ def test_s26_feedback_converter_delegates(gitee_card):
     assert _issue_url("gitcode", "o", "r", 3) == "https://gitcode.com/o/r/issues/3"
 
 
-# ---------------------------------------------------------------- D16 守卫
 
 def test_d16_guard_no_dual_prefix_candidate_literals():
-    """守卫：禁止新增 [gitcode:{x}, github:{x}] 双前缀候选集字面量——必须走
-    repo_key_candidates（由平台卡派生）。存量三处已替换，此守卫防回潮。"""
     import os
     import re
     root = os.path.join(os.path.dirname(__file__), "..", "..", "src")

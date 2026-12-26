@@ -1,15 +1,3 @@
-"""One-time legacy API Key grant backfill.
-
-Existing API keys were created before explicit Key grants. A Key without
-bindings would start returning 403 after the authz rollout even though its
-owner previously had access through the user identity. This script copies the
-owner's current active authz bindings (same bundle + scope) to those unbound
-keys. It does not run automatically; run before rollout:
-
-    python scripts/authz_backfill_api_keys.py --apply
-
-Default mode is dry-run. New keys remain ungranted by default.
-"""
 
 from __future__ import annotations
 
@@ -29,7 +17,6 @@ def _dsn() -> str:
 
 
 def _rows(conn, sql, params=()):
-    # 经 db 翻译层执行，qmark 在 MySQL 侧自动转 %s。
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 

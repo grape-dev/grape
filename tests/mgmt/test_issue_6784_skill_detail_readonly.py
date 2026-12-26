@@ -1,9 +1,3 @@
-"""Issue #6784: skill detail GET is read-only for skill_file rows.
-
-A missing official manifest is resolved from the built-in directory and returned
-directly; GET performs no write, so SQLite write-lock contention cannot turn the
-read into a 503 (`reason=db_busy`).
-"""
 import os
 import sqlite3
 

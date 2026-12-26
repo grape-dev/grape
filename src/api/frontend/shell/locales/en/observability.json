@@ -545,7 +545,16 @@
     "sbx_no_error": "(no error recorded)",
     "sbx_copy": "Copy",
     "sbx_close": "Close",
-    "sbx_error_copied": "Error copied"
+    "sbx_error_copied": "Error copied",
+    "sbx_state_running": "Running",
+    "sbx_state_killed": "Closed",
+    "sbx_state_kill_failed": "Close failed",
+    "sbx_state_stale": "Replaced",
+    "sbx_state_creating": "Creating",
+    "sbx_state_setup_failed": "Setup failed",
+    "sbx_state_lost": "Lost",
+    "sbx_state_orphaned": "Orphaned",
+    "sbx_state_unknown": "Unknown"
   },
   "pg": {
     "title": "Plugin Observability",

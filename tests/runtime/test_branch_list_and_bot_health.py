@@ -1,4 +1,3 @@
-"""S29/D19 用例：分支列表命令卡驱动 + 全局 bot 巡检平台清单自动扩展。"""
 import json
 from unittest.mock import patch
 
@@ -61,7 +60,6 @@ def test_s29_list_branches_card_driven(gitee_card, monkeypatch):
     c = VcsApiClient("gitee", "TK", "o", "r")
     branches = c.list_branches()
     assert branches == [{"name": "main", "protected": True}]
-    # URL 断言：卡 api_base + query_token（通过捕获 lambda 侧记录）
     captured = []
     monkeypatch.setattr(urllib.request, "urlopen",
                         lambda req, timeout=30: (captured.append(req), _FakeResp(
@@ -72,14 +70,12 @@ def test_s29_list_branches_card_driven(gitee_card, monkeypatch):
 
 
 def test_s29_bot_health_platforms_auto_extended(gitee_card):
-    """config-only 平台配了全局 bot token 自动纳入巡检；未配不纳入。"""
     from src.domains.runtime.engine.bot_token_health import _verify_bot_token, _verify_global_bot_token
     with db_lock:
         db.cursor().execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('global_bot_gitee_token', 'gbt_gitee')")
         db.commit()
     try:
-        # 单平台验证走统一 token 来源链（mock verify_token 避免真实网络）
         with patch("src.domains.mgmt.vcs.create_provider") as mp:
             class _FakeVCS:
                 def verify_token(self, token):
@@ -88,7 +84,6 @@ def test_s29_bot_health_platforms_auto_extended(gitee_card):
             mp.return_value = _FakeVCS()
             res = _verify_bot_token("gitee")
             assert res["healthy"] is True and res["error_type"] == ""
-        # 巡检清单自动含 gitee（mock 内置两平台避免网络）
         with patch("src.domains.runtime.engine.bot_token_health._verify_bot_token",
                    side_effect=lambda p: {"healthy": True, "error": "", "error_type": ""}):
             out = _verify_global_bot_token()
@@ -97,9 +92,6 @@ def test_s29_bot_health_platforms_auto_extended(gitee_card):
         with db_lock:
             db.cursor().execute("DELETE FROM meta WHERE key='global_bot_gitee_token'")
             db.commit()
-    # 未配 token 的 config-only 平台不进巡检。
-    # 注意：基集 = 提供商模块注册表（gitcode/github/gitee/gitlab 均已注册），
-    # 所以「只靠 meta token 才纳入」这条只能用未注册的假平台验证。
     from src.domains.runtime.engine import bot_token_health as _bth
     with patch("src.domains.runtime.vcs.platform_card.list_vcs_platforms",
                return_value=["fakecardonly"]), \
@@ -111,7 +103,6 @@ def test_s29_bot_health_platforms_auto_extended(gitee_card):
 
 
 def test_s29_scenes_branch_list_uses_client_for_gitee(gitee_card, monkeypatch):
-    """scenes 分支查询：gitee 仓库走统一命令层（卡 endpoint），不再错配 gitcode API。"""
     captured = []
 
     class _Req:
@@ -131,7 +122,6 @@ def test_s29_scenes_branch_list_uses_client_for_gitee(gitee_card, monkeypatch):
 
 
 def test_s29_list_branches_truncation_signal(gitee_card, monkeypatch):
-    """#3758 R1：分页达到上限仍满页时返回截断信号，调用方不得当作「不存在」。"""
     from src.domains.runtime.vcs.api_client import VcsApiClient
 
     class _Req:
@@ -151,7 +141,6 @@ def test_s29_list_branches_truncation_signal(gitee_card, monkeypatch):
 
 
 def test_s29_get_default_branch_github_dialect(gitee_card, monkeypatch):
-    """#3758 R3：默认分支读取走方言正确的公开方法（github 方言 /repos/...）。"""
     from src.domains.runtime.vcs.api_client import VcsApiClient
     captured = []
 

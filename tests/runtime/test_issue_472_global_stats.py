@@ -1,14 +1,3 @@
-"""Issue #472: Runtimes 页面 Engines / Workers 统计栏全局口径（整体搜索结果）测试。
-
-覆盖两个端点的新增能力：
-- GET /api/settings/agent-runtimes：q/type/scene/tag 筛选参数（后端过滤）+ health_stats
-  （筛选后全量搜索结果的健康分布，total 与四态之和一致，跨页稳定）
-- GET /api/settings/runtime-devices：health_stats（scope/type/q 筛选后全量分布）
-
-口径定义（Issue #472 验收标准）：
-- 统计栏「共 N 台」= 整体搜索结果总数（非当前页条数）
-- 分页切换不影响统计数字（统计与分页解耦）
-"""
 import datetime as _dt
 import os
 import sys
@@ -32,9 +21,7 @@ def _ts(seconds_ago: float) -> str:
 
 
 def _setup_engines():
-    """插入 5 台 rt472-* 引擎（一台 global 凭据下）：3 online / 1 recently_lost / 1 offline。"""
     rows = [
-        # (name, status, last_seen_seconds_ago, scene_tags, agent_tags, alias)
         ("rt472-hermes-a", "online", 10, '["dev","prod"]', '["coding"]', "alias-a"),
         ("rt472-codex-b", "online", 10, '["dev"]', '["all"]', ""),
         ("rt472-hermes-c", "online", 10, '["prod"]', '["qa"]', ""),
@@ -68,8 +55,7 @@ def _teardown_engines(cid):
 
 
 def _headers():
-    # 复用 test_api_routes 的建号逻辑（独立测试库由 conftest/环境变量保证）
-    from tests.api.test_api_routes import _jwt_access_token, setup_module  # noqa: F401
+    from tests.api.test_api_routes import _jwt_access_token, setup_module
     from src.kernel.session_manager import db as _db, db_lock as _dl
     with _dl:
         c = _db.cursor()
@@ -85,7 +71,6 @@ def _headers():
 
 
 class TestAgentRuntimesGlobalStats:
-    """Issue #472: Engines 统计栏全局口径 —— health_stats 为整体搜索结果分布。"""
 
     def test_health_stats_total_is_global_not_page(self):
         cid = _setup_engines()
@@ -95,7 +80,6 @@ class TestAgentRuntimesGlobalStats:
                            headers=h)
             assert r.status_code == 200
             d = r.json()
-            # 当前页只有 2 条，但统计口径是整体搜索结果
             assert len(d["runtimes"]) == 2
             assert d["total"] == 5
             stats = d["health_stats"]
@@ -109,7 +93,6 @@ class TestAgentRuntimesGlobalStats:
             _teardown_engines(cid)
 
     def test_health_stats_stable_across_pages(self):
-        """分页切换不影响统计栏数字（统计与分页解耦）。"""
         cid = _setup_engines()
         try:
             h = _headers()
@@ -124,7 +107,6 @@ class TestAgentRuntimesGlobalStats:
             _teardown_engines(cid)
 
     def test_q_filter_scopes_health_stats(self):
-        """搜索条件作用于整体搜索结果（非当前页）。"""
         cid = _setup_engines()
         try:
             h = _headers()
@@ -154,7 +136,6 @@ class TestAgentRuntimesGlobalStats:
             h = _headers()
             d = client.get(f"/api/settings/agent-runtimes?page=1&page_size=1&scene=dev&q={_ENG_PREFIX}",
                            headers=h).json()
-            # dev: hermes-a / codex-b / opencode-d
             assert d["total"] == 3
             assert d["health_stats"]["total"] == 3
             assert d["health_stats"]["online"] == 2
@@ -168,10 +149,8 @@ class TestAgentRuntimesGlobalStats:
             h = _headers()
             d = client.get(f"/api/settings/agent-runtimes?page=1&page_size=1&tag=coding&q={_ENG_PREFIX}",
                            headers=h).json()
-            # coding: hermes-a(coding) + codex-b(all 豁免，任意标签命中)
             assert d["total"] == 2
             assert d["health_stats"]["total"] == 2
-            # 'all' 标签豁免：tag=qa 命中 codex-b(all) + hermes-c(qa)
             d2 = client.get(f"/api/settings/agent-runtimes?page=1&page_size=1&tag=qa&q={_ENG_PREFIX}",
                             headers=h).json()
             assert d2["total"] == 2
@@ -179,7 +158,6 @@ class TestAgentRuntimesGlobalStats:
             _teardown_engines(cid)
 
     def test_clear_filters_restores_full_total(self):
-        """清除筛选后统计恢复全量口径（q 为空 → 全局可见引擎总数）。"""
         cid = _setup_engines()
         try:
             h = _headers()
@@ -191,7 +169,6 @@ class TestAgentRuntimesGlobalStats:
             _teardown_engines(cid)
 
     def test_avail_tags_from_full_visible_set(self):
-        """筛选标签来自全量可见集（不随筛选/分页消失）。"""
         cid = _setup_engines()
         try:
             h = _headers()
@@ -208,7 +185,6 @@ class TestAgentRuntimesGlobalStats:
 
 
 class TestRuntimeDevicesGlobalStats:
-    """Issue #472: Workers 统计栏全局口径 —— runtime-devices health_stats。"""
 
     def _setup(self):
         with db_lock:
@@ -216,9 +192,9 @@ class TestRuntimeDevicesGlobalStats:
             c.execute("DELETE FROM agent_runtimes WHERE name LIKE ?", (_DEV_PREFIX + "-eng-%",))
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE ?", (_DEV_PREFIX + "-cred-%",))
             creds = [
-                ("rt472dev-cred-1", "rt472dev-1", 10),      # online
-                ("rt472dev-cred-2", "rt472dev-2", 180),     # recently_lost
-                ("rt472dev-cred-3", "rt472dev-3", 3600),    # offline
+                ("rt472dev-cred-1", "rt472dev-1", 10),
+                ("rt472dev-cred-2", "rt472dev-2", 180),
+                ("rt472dev-cred-3", "rt472dev-3", 3600),
             ]
             cids = []
             for cname, dev, ago in creds:

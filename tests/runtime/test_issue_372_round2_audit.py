@@ -1,22 +1,3 @@
-"""Issue #372 第二轮深度审计：遗漏问题修复测试。
-
-对应需求文档第九章 T2-01 ~ T2-21 共 21 个测试用例。
-
-覆盖：
-- P0-1: R10 task errors 格式破坏（T2-01, T2-02）
-- P0-2: R7 无邮箱注册 email_verified 语义错误（T2-03, T2-04）
-- P1-1: 路径 B 删旧 webhook 失败密钥不匹配（T2-05, T2-06）
-- P1-2/3/4: service.py 空 token 传导（T2-07, T2-08）
-- P1-5: repair_host GitHub bot_ok=False 不阻断（T2-09, T2-10）
-- P2-1: _has_refresh_token 只查 status=1（T2-11, T2-12）
-- P2-2: 前端 i18n 缺 3 个 key（T2-13, T2-14）
-- P2-3: 无 token 错误缺 error_code（T2-15, T2-16）
-- P2-4: _build_retry_env 漏 BOT_USERNAME fallback（T2-17, T2-18）
-- P2-5: 过期 token 发评论必然 401（T2-19）
-- P2-7: create_new_repo GitHub 硬编码路径 B（T2-20, T2-21）
-
-所有 DB 操作用 mock，不连真实数据库。
-"""
 
 import json
 
@@ -28,7 +9,6 @@ from unittest.mock import patch, MagicMock, AsyncMock
 
 import pytest
 
-# 强制 SQLite
 os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
 
 os.environ["DEVOPS_DB_PATH"] = "/tmp/test_issue_372_round2.db"
@@ -37,11 +17,8 @@ if os.path.exists("/tmp/test_issue_372_round2.db"):
     os.remove("/tmp/test_issue_372_round2.db")
 
 class TestR10ErrorsFormat:
-    """T2-01, T2-02: R10 errors 必须是 JSON 列表格式，dashboard 切片不崩溃。"""
 
     def test_t2_01_r10_errors_is_json_list(self):
-        """T2-01: fail_task 触发 R10 后 errors 字段为 JSON 列表，json.loads 结果是 list，[:3] 不抛异常。"""
-        # 模拟 R10 写入的 errors 字段
         _err_obj = json.dumps([{
             "error_code": "TOKEN_EXPIRED",
             "message": "user token expired or revoked",
@@ -50,14 +27,11 @@ class TestR10ErrorsFormat:
         }])
         parsed = json.loads(_err_obj)
         assert isinstance(parsed, list), f"expected list, got {type(parsed)}"
-        # dashboard.py 会做 _errors[:3] 切片
         sliced = parsed[:3]
         assert len(sliced) == 1
         assert sliced[0]["error_code"] == "TOKEN_EXPIRED"
 
     def test_t2_02_dashboard_parse_r10_errors_no_crash(self):
-        """T2-02: dashboard failed_tasks 解析 R10 格式 errors 不崩溃，能展示 error_code。"""
-        # 模拟 dashboard.py:173-183 的解析逻辑
         r10_errors = json.dumps([{
             "error_code": "TOKEN_EXPIRED",
             "message": "user token expired or revoked",
@@ -69,17 +43,14 @@ class TestR10ErrorsFormat:
             _errors = json.loads(r10_errors) if r10_errors else []
         except Exception:
             _errors = [r10_errors] if r10_errors else []
-        # 关键：_errors[:3] 不能抛 TypeError
         result = _errors[:3]
         assert len(result) == 1
         assert isinstance(result[0], dict)
         assert result[0]["error_code"] == "TOKEN_EXPIRED"
 
 class TestR7EmailVerified:
-    """T2-03, T2-04: 无邮箱配置时 email_verified=0。"""
 
     def test_t2_03_no_email_config_email_verified_false(self):
-        """T2-03: create_grape_account(email_verified=False) 写入 email_verified=0。"""
         from src.domains.mgmt.auth.grape_account_db import create_grape_account
         with patch("src.domains.mgmt.auth.grape_account_db.db") as mock_db, \
              patch("src.domains.mgmt.auth.grape_account_db.db_lock"), \
@@ -88,13 +59,10 @@ class TestR7EmailVerified:
             cursor.lastrowid = 1
             mock_db.cursor.return_value = cursor
             create_grape_account("testuser", "", "password123", email_verified=False)
-            # cursor.execute(sql, params_tuple) — params_tuple 是第二个位置参数
             params = cursor.execute.call_args[0][1]
-            # SQL: "VALUES (?,?, 'user',?,?,?,1,0,?)" 最后一个 ? 是 email_verified
             assert params[-1] == 0, f"email_verified should be 0, got {params[-1]}"
 
     def test_t2_04_with_email_config_email_verified_true(self):
-        """T2-04: create_grape_account(email_verified=True) 写入 email_verified=1（回归保护）。"""
         from src.domains.mgmt.auth.grape_account_db import create_grape_account
         with patch("src.domains.mgmt.auth.grape_account_db.db") as mock_db, \
              patch("src.domains.mgmt.auth.grape_account_db.db_lock"), \
@@ -107,43 +75,32 @@ class TestR7EmailVerified:
             assert params[-1] == 1, f"email_verified should be 1, got {params[-1]}"
 
 class TestWebhookSecretFallback:
-    """T2-05, T2-06: 删旧 webhook 失败时不写新密钥。"""
 
     def test_t2_05_remove_fail_writes_empty_webhook_secret(self):
-        """T2-05: 路径 B remove_webhook 失败时，add_managed_repo 写入 webhook_secret 为空字符串。"""
-        # 模拟 host_repo 路径 B 删旧 webhook 失败的场景
         _webhook_secret = "new_random_secret"
         _use_path_b = True
-        existing_id = 123  # 删失败，existing_id 保留
+        existing_id = 123
 
-        # 模拟 except 分支：_webhook_secret = ""
-        # （这是修复后的行为）
         try:
-            # 模拟 remove_webhook 失败
             raise Exception("API error")
         except Exception:
-            _webhook_secret = ""  # P1-1 修复
+            _webhook_secret = ""
 
-        # add_managed_repo 被调用时 webhook_secret 应为空
         assert _webhook_secret == "", f"webhook_secret should be empty on remove failure, got '{_webhook_secret}'"
 
     def test_t2_06_get_webhook_token_fallback_to_old_token(self):
-        """T2-06: get_webhook_token_by_repo 在 webhook_secret 为空时 fallback 到 gitcode_webhook_token。"""
         from src.domains.mgmt.user.db import get_webhook_token_by_repo
         with patch("src.domains.mgmt.user.db.db") as mock_db, \
              patch("src.domains.mgmt.user.db.db_lock"):
             cursor = MagicMock()
-            # webhook_secret='', gitcode_webhook_token='old_bot_token', github_webhook_token=''
             cursor.fetchone.return_value = ("", "old_bot_token", "")
             mock_db.cursor.return_value = cursor
             result = get_webhook_token_by_repo("owner/repo")
             assert result == "old_bot_token", f"should fallback to old token, got '{result}'"
 
 class TestServiceGetTaskToken:
-    """T2-07, T2-08: service._get_task_token 路径 B 场景能实时获取 token。"""
 
     def test_t2_07_get_task_token_path_b_realtime_fetch(self):
-        """T2-07: _get_task_token 路径 B（task 行 repo_gitcode_token 为空）能实时获取用户 token。"""
         from src.domains.runtime.engine.service import _get_task_token
         task = {"repo_gitcode_token": "", "repo_key": "gitcode:owner/repo"}
         with patch("src.domains.mgmt.user.db.get_repo_token_with_refresh", return_value="USER_TOKEN_ABC") as m:
@@ -152,7 +109,6 @@ class TestServiceGetTaskToken:
             m.assert_called_once_with("gitcode:owner/repo")
 
     def test_t2_08_get_task_token_github_dispatch(self):
-        """T2-08: _get_task_token GitHub 分流 + 路径 D 实时获取（与 agent._get_task_token 行为等价）。"""
         from src.domains.runtime.engine.service import _get_task_token
         task = {"repo_gitcode_token": "", "repo_key": "github:owner/repo"}
         with patch("src.domains.mgmt.user.db.get_github_token", return_value="GH_TOKEN_XYZ") as m_gh, \
@@ -163,21 +119,13 @@ class TestServiceGetTaskToken:
             m_gc.assert_not_called()
 
 class TestRepairHostGithubBotInvite:
-    """T2-09, T2-10: GitHub 路径 A bot 权限不足时 repair_host 邀请 bot。"""
 
     def test_t2_09_github_bot_no_permission_calls_add_collaborator(self):
-        """T2-09: GitHub 路径 A get_github_repo_permissions 返回无 push 时调 add_github_collaborator。"""
-        # 验证修复后的代码结构：if not bot_ok 在 if/else 同级，GitHub 有邀请逻辑
-        # 用源码检查方式验证（因为 repair_host 是 FastAPI 路由，mock 太多）
         import inspect
         from src.domains.mgmt.routes.repos import repair_host
         source = inspect.getsource(repair_host)
-        # 验证 bot 邀请入口在 repair_host 中被引用
-        # D90-N5 修正：bot 邀请已卡驱动化；B 批（2026-11-13）进一步收敛为
-        # invite_bot_collaborator（方言分派 add+accept），故结构锁跟随新入口。
         assert "invite_bot_collaborator" in source, \
             "repair_host should call invite_bot_collaborator (card-driven)"
-        # 验证 if not bot_ok 不在 else 块内部（缩进检查）
         lines = source.split("\n")
         found_if_not_bot_ok = False
         found_add_github = False
@@ -192,25 +140,17 @@ class TestRepairHostGithubBotInvite:
         assert found_add_github, "invite_bot_collaborator (card-driven) should be called after if not bot_ok"
 
     def test_t2_10_github_bot_still_missing_fallback_to_path_b(self):
-        """T2-10: GitHub 路径 A bot 邀请后权限仍不足时降级到路径 B（不返回 bot_missing error）。
-
-        Issue #372 §16.2: repair_host bot_ok=False 时降级到路径 B，不再 return error。
-        """
         import inspect
         from src.domains.mgmt.routes.repos import repair_host
         source = inspect.getsource(repair_host)
-        # 不应再返回 bot_missing error（改为降级）
         assert 'return {"status": "error", "host_status": "bot_missing"' not in source, \
             "repair_host should not return error bot_missing (should fallback to path B)"
-        # 应有降级逻辑
         assert "falling back to path B" in source, \
             "repair_host should fallback to path B when bot fails"
 
 class TestHasRefreshTokenStatus4:
-    """T2-11, T2-12: _has_refresh_token 查 status IN (1, 4)。"""
 
     def test_t2_11_has_refresh_token_true_for_status_4(self):
-        """T2-11: status=4（token 过期）且 refresh_token 非空时返回 True。"""
         from src.domains.mgmt.auth.grape_account_db import _has_refresh_token
         with patch("src.domains.mgmt.auth.grape_account_db.db") as mock_db, \
              patch("src.domains.mgmt.auth.grape_account_db.db_lock"), \
@@ -221,30 +161,25 @@ class TestHasRefreshTokenStatus4:
             result = _has_refresh_token(1, "gitcode")
             assert result is True, "should return True for status=4 with refresh_token"
 
-            # 验证 SQL 查询包含 status IN (1, 4)
             sql_arg = cursor.execute.call_args[0][0]
             assert "status IN (1, 4)" in sql_arg or "status in (1, 4)" in sql_arg.lower(), \
                 f"SQL should query status IN (1, 4), got: {sql_arg}"
 
     def test_t2_12_has_refresh_token_false_for_status_0(self):
-        """T2-12: status=0（解绑）时返回 False（不在 IN (1,4) 范围内）。"""
         from src.domains.mgmt.auth.grape_account_db import _has_refresh_token
         with patch("src.domains.mgmt.auth.grape_account_db.db") as mock_db, \
              patch("src.domains.mgmt.auth.grape_account_db.db_lock"):
             cursor = MagicMock()
-            # status=0 不在 IN (1,4) 范围内 → fetchone 返回 None
             cursor.fetchone.return_value = None
             mock_db.cursor.return_value = cursor
             result = _has_refresh_token(1, "gitcode")
             assert result is False, "should return False when no matching record (status=0)"
 
 class TestLocaleI18nKeys:
-    """T2-13, T2-14: account namespace 包含 token_expired / token_expired_hint / re_bind。"""
 
     _LOCALE_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "src", "api", "frontend", "shell", "locales")
 
     def test_t2_13_zh_locale_has_token_expired_keys(self):
-        """T2-13: zh/app.json account 对象包含三个 key。"""
         path = os.path.join(self._LOCALE_DIR, "zh", "app.json")
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -254,7 +189,6 @@ class TestLocaleI18nKeys:
         assert "re_bind" in acc, "zh account.re_bind missing"
 
     def test_t2_14_en_locale_has_token_expired_keys(self):
-        """T2-14: en/app.json account 对象包含三个 key。"""
         path = os.path.join(self._LOCALE_DIR, "en", "app.json")
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -264,15 +198,8 @@ class TestLocaleI18nKeys:
         assert "re_bind" in acc, "en account.re_bind missing"
 
 class TestTokenNotBoundErrorCode:
-    """T2-15, T2-16: 无 token 时返回稳定 error_code。
-
-    Issue #3427 后 host_repo 的无凭据路径升级为分层错误码
-    （TOKEN_MISSING / TOKEN_DECRYPT_FAILED / TOKEN_REJECTED_UPSTREAM），
-    T2-15 断言同步迁移到新值域；T2-16（issues.py clarify）保持 TOKEN_NOT_BOUND。
-    """
 
     def test_t2_15_host_repo_no_token_has_error_code(self):
-        """T2-15: 无凭据解析 → TOKEN_MISSING，detail 携带 HTTP 400（#3427 分层码行为）。"""
         from src.kernel.credential_errors import credential_error_detail
         from src.domains.mgmt.auth.credential_resolver import resolve_credential_detailed
         res = resolve_credential_detailed("github:t372/nonexistent")
@@ -282,22 +209,14 @@ class TestTokenNotBoundErrorCode:
         assert detail["code"] == 400 and detail["error_code"] == "TOKEN_MISSING"
 
     def test_t2_16_issues_clarify_no_token_has_error_code(self):
-        """T2-16: issues.py clarify 无 token 时返回 400 + error_code=TOKEN_NOT_BOUND。"""
-        # 读取 issues.py 源码检查
         issues_path = os.path.join(os.path.dirname(__file__), "..", "..", "src", "domains", "runtime", "routes", "issues.py")
         with open(issues_path, encoding="utf-8") as f:
             source = f.read()
         assert "TOKEN_NOT_BOUND" in source, "issues.py should have TOKEN_NOT_BOUND error_code"
 
 class TestBuildRetryEnvBotUsername:
-    """T2-17, T2-18: _build_retry_env 注入 bot username（Issue #3348 收敛为两级来源）。"""
 
     def test_t2_17_retry_env_path_b_no_host_user_fallback(self):
-        """T2-17: build_task_env 经 _inject_bot_agent_env → _resolve_bot_username_info。
-
-        Issue #3348：host_user external_login 不再是 BOT_USERNAME 来源（旧断言会因
-        子串误命中而"假通过"），此处改为正向断言收敛入口且链内不含 external_login。
-        """
         import inspect
         from src.domains.runtime.pipeline.event_pipeline import (
             build_task_env, _inject_bot_agent_env, _resolve_bot_username_info)
@@ -313,7 +232,6 @@ class TestBuildRetryEnvBotUsername:
             "host_user external_login must not be a BOT_USERNAME source"
 
     def test_t2_18_retry_env_path_a_uses_global_bot_username(self):
-        """T2-18: build_task_env 路径 A 时 BOT_USERNAME 注入全局 bot username（回归保护）。"""
         import inspect
         from src.domains.runtime.pipeline.event_pipeline import (
             build_task_env, _inject_bot_agent_env)
@@ -324,11 +242,8 @@ class TestBuildRetryEnvBotUsername:
             "bot username injection should use _resolve_bot_username_info for path A"
 
 class TestR10IssueCommentBestEffort:
-    """T2-19: R10 触发后 task errors 包含 error_code=TOKEN_EXPIRED，issue 回帖失败不影响主流程。"""
 
     def test_t2_19_r10_errors_contain_token_expired_in_list_format(self):
-        """T2-19: R10 errors 是列表格式且包含 error_code=TOKEN_EXPIRED，回帖失败不抛异常。"""
-        # 模拟 R10 写入的 errors
         _err_obj = json.dumps([{
             "error_code": "TOKEN_EXPIRED",
             "message": "user token expired or revoked",
@@ -339,54 +254,42 @@ class TestR10IssueCommentBestEffort:
         assert isinstance(parsed, list)
         assert parsed[0]["error_code"] == "TOKEN_EXPIRED"
 
-        # 模拟 _post_result_to_issue 失败（过期 token 401）
-        # 验证失败被 except 吞掉，不抛异常
         def _simulate_r10_comment_post():
             try:
                 raise Exception("401 Unauthorized")
             except Exception:
-                pass  # best-effort，不抛异常
-            return True  # 主流程继续
+                pass
+            return True
 
         assert _simulate_r10_comment_post() is True, "R10 issue comment failure should not crash main flow"
 
 class TestCreateNewRepoGithubPathB:
-    """T2-20, T2-21: create_new_repo GitHub 分支与 host_repo 一致。"""
 
     def test_t2_20_create_new_repo_github_with_global_bot_uses_path_a(self):
-        """T2-20: create_new_repo GitHub 有全局 GitHub bot token 时 _use_path_b=False。"""
         import inspect
         from src.domains.mgmt.routes.repos import create_new_repo
         source = inspect.getsource(create_new_repo)
-        # 验证不再硬编码 _use_path_b = True
         assert "_use_path_b = True" not in source or "_use_path_b = not" in source, \
             "create_new_repo GitHub should not hardcode _use_path_b = True"
-        # D90-N5 修正：全局 bot token 走 get_global_bot_token_for(provider)（卡派生统一入口）
         assert "get_global_bot_token_for" in source, \
             "create_new_repo should call get_global_bot_token_for (card-driven unified entry)"
 
     def test_t2_21_create_new_repo_github_without_global_bot_uses_path_b(self):
-        """T2-21: create_new_repo GitHub 无全局 GitHub bot token 时 _use_path_b=True。"""
         import inspect
         from src.domains.mgmt.routes.repos import create_new_repo
         source = inspect.getsource(create_new_repo)
-        # 验证 _use_path_b = not _create_global_bot_token 的逻辑
         assert "_use_path_b = not" in source, \
             "create_new_repo GitHub should set _use_path_b = not <bot_token>"
-        # 验证 _webhook_secret 条件生成
         assert "if _use_path_b else" in source, \
             "create_new_repo GitHub should conditionally generate webhook_secret"
 
 class TestGithubUserTokenWorktreePr:
-    """审查报告 P1-1 盲区：GitHub 用户 token 仓库的 worktree/PR 操作用正确 token。"""
 
     def test_github_user_token_get_task_token_dispatches_to_get_github_token(self):
-        """GitHub 路径 B task 行 token 为空时，_get_task_token 调 get_github_token（非 get_repo_token_with_refresh）。"""
         from src.domains.runtime.engine.agent import _get_task_token as _agent_get
         from src.domains.runtime.engine.service import _get_task_token as _svc_get
 
         task = {"repo_gitcode_token": "", "repo_key": "github:owner/repo"}
-        # agent._get_task_token
         with patch("src.domains.mgmt.user.db.get_github_token", return_value="GH_USER_TOKEN") as m_gh, \
              patch("src.domains.mgmt.user.db.get_repo_token_with_refresh") as m_gc:
             result = _agent_get(task)
@@ -394,7 +297,6 @@ class TestGithubUserTokenWorktreePr:
             m_gh.assert_called_once_with(repo_key="github:owner/repo")
             m_gc.assert_not_called()
 
-        # service._get_task_token — 行为等价
         with patch("src.domains.mgmt.user.db.get_github_token", return_value="GH_USER_TOKEN") as m_gh, \
              patch("src.domains.mgmt.user.db.get_repo_token_with_refresh") as m_gc:
             result = _svc_get(task)
@@ -403,7 +305,6 @@ class TestGithubUserTokenWorktreePr:
             m_gc.assert_not_called()
 
     def test_github_user_token_not_mixed_with_gitcode_token(self):
-        """GitHub 仓库路径 B 不会拿到 GitCode token（审查 P1-1 核心场景）。"""
         from src.domains.runtime.engine.agent import _get_task_token
         task = {"repo_gitcode_token": "", "repo_key": "github:myorg/myrepo"}
         with patch("src.domains.mgmt.user.db.get_github_token", return_value="GH_TOKEN_123") as m_gh, \
@@ -413,7 +314,6 @@ class TestGithubUserTokenWorktreePr:
             m_gc.assert_not_called()
 
     def test_gitcode_repo_does_not_call_get_github_token(self):
-        """GitCode 仓库路径 B 不会调 get_github_token（反向回归保护）。"""
         from src.domains.runtime.engine.agent import _get_task_token
         task = {"repo_gitcode_token": "", "repo_key": "gitcode:owner/repo"}
         with patch("src.domains.mgmt.user.db.get_repo_token_with_refresh", return_value="GC_TOKEN") as m_gc, \
@@ -423,16 +323,8 @@ class TestGithubUserTokenWorktreePr:
             m_gh.assert_not_called()
 
 class TestExistingWebhookRemoveFailSecret:
-    """审查报告 P1-2 盲区：复用已有 webhook 时删失败 → 密钥不匹配 → 事件 403。
-
-    Issue #5374（S1/B 档）整改：判定的**唯一实现**下沉到
-    `repo_manager.resolve_webhook_reuse`，四个托管入口不再各自 try/remove + 静默复用。
-    本组守卫随实现迁移（AGENTS.md §5「源级守卫引用须随实现迁移」）：断言的生效面
-    从「每个入口的字符串位置」改为「唯一实现 + 各入口只调用它」。
-    """
 
     def test_remove_failure_is_loud_and_writes_no_secret(self):
-        """删旧失败 → action=error，且不产出任何密钥（loud fail）。"""
         from src.domains.mgmt.user.repo_manager import resolve_webhook_reuse
 
         def _boom(*a):
@@ -454,12 +346,6 @@ class TestExistingWebhookRemoveFailSecret:
         assert 'cfg.get("remove_webhook")' in source, "删旧必须走平台卡派生的 remove_webhook"
 
     def test_all_hosting_entries_call_the_unique_decision(self):
-        """四个入口（host / create 内联 / GitHub 专线 / repair）只调用唯一判定。
-
-        第 6 轮复审 CS1-14/CS1-01 把「调用唯一实现 + error→502」收口成路由 seam
-        `repos._apply_webhook_reuse`，本守卫随实现迁移（AGENTS.md §5）：入口可以直调
-        唯一实现或经由 seam，但 seam 自身必须委托它——换一层壳不得绕开决策表。
-        """
         import inspect
 
         from src.domains.mgmt.routes import repos as repos_mod
@@ -474,12 +360,10 @@ class TestExistingWebhookRemoveFailSecret:
             "收口 seam 必须委托 resolve_webhook_reuse")
 
     def test_webhook_token_by_repo_empty_secret_fallback_to_old_token(self):
-        """get_webhook_token_by_repo webhook_secret 为空时 fallback 到 gitcode_webhook_token。"""
         from src.domains.mgmt.user.db import get_webhook_token_by_repo
         with patch("src.domains.mgmt.user.db.db") as mock_db, \
              patch("src.domains.mgmt.user.db.db_lock"):
             cursor = MagicMock()
-            # webhook_secret='', gitcode_webhook_token='OLD_BOT_TOKEN'
             cursor.fetchone.return_value = ("", "OLD_BOT_TOKEN", "")
             mock_db.cursor.return_value = cursor
             result = get_webhook_token_by_repo("owner/repo")
@@ -487,10 +371,8 @@ class TestExistingWebhookRemoveFailSecret:
                 f"empty webhook_secret should fallback to old token, got '{result}'"
 
 class Test401MatchPrecision:
-    """401 关键词匹配精度——去掉 "unauthorized" 单独关键词后的误报面收窄。"""
 
     def test_401_unauthorized_still_matched(self):
-        """完整的 "401 unauthorized" 仍然匹配。"""
         _err_str = "git push failed: 401 Unauthorized"
         _is_401 = any(
             kw in _err_str.lower() for kw in
@@ -499,7 +381,6 @@ class Test401MatchPrecision:
         assert _is_401 is True
 
     def test_standalone_unauthorized_not_matched(self):
-        """单独 "unauthorized" 不再匹配（权限不足 403 误报场景）。"""
         _err_str = "permission denied: unauthorized access to resource"
         _is_401 = any(
             kw in _err_str.lower() for kw in
@@ -508,7 +389,6 @@ class Test401MatchPrecision:
         assert _is_401 is False, "standalone 'unauthorized' should not trigger R10"
 
     def test_github_push_401_matched(self):
-        """GitHub push 401 的错误格式 "Invalid username or token" 匹配。"""
         _err_str = "remote: Invalid username or token. fatal: Authentication failed"
         _is_401 = any(
             kw in _err_str.lower() for kw in
@@ -517,7 +397,6 @@ class Test401MatchPrecision:
         assert _is_401 is True
 
     def test_issue_number_401_not_matched(self):
-        """issue 号 401 不匹配（P2-2 原始场景）。"""
         _err_str = "processing issue #401 failed"
         _is_401 = any(
             kw in _err_str.lower() for kw in
@@ -526,26 +405,20 @@ class Test401MatchPrecision:
         assert _is_401 is False
 
 class TestR10IssueCommentDedup:
-    """T2-22: R10 回帖前去重——同一 issue 已含"Token 已过期"则跳过。"""
 
     def test_t2_22_r10_dedup_checks_existing_comments(self):
-        """T2-22: fail_task R10 发帖前查 issue 已有评论是否含"Token 已过期"关键词。"""
         import inspect
         from src.domains.runtime.engine import service as _svc
         source = inspect.getsource(_svc.fail_task) + "".join(
             inspect.getsource(f) for f in (_svc.FAIL_TASK_STAGE_FUNCS + _svc.FAIL_TASK_STAGE_HELPERS))
-        # 验证去重逻辑存在
         assert "Token 已过期" in source, \
             "fail_task R10 should check for 'Token 已过期' in existing comments"
         assert "_already_notified" in source, \
             "fail_task R10 should have _already_notified dedup flag"
-        # 验证有查询已有评论的逻辑
         assert "comments" in source.lower(), \
             "fail_task R10 should query existing issue comments before posting"
 
     def test_r10_dedup_skips_when_already_notified(self):
-        """模拟已有评论含"Token 已过期"时跳过发帖。"""
-        # 模拟 _comments 列表中有一条含"Token 已过期"的评论
         _comments = [
             {"body": "<!-- grape-auto-comment -->\n⚠️ GitCode Token 已过期或被撤销..."},
         ]
@@ -557,7 +430,6 @@ class TestR10IssueCommentDedup:
         assert _already_notified is True, "should detect existing Token expired notification"
 
     def test_r10_dedup_posts_when_not_notified(self):
-        """模拟已有评论不含"Token 已过期"时正常发帖。"""
         _comments = [
             {"body": "[VOD Agent] 分析完成，建议..."},
             {"body": "开发者回复：已确认问题"},
@@ -570,67 +442,46 @@ class TestR10IssueCommentDedup:
         assert _already_notified is False, "should not detect existing Token expired notification"
 
     def test_t4_04_fetch_issue_comments_provider_dispatch(self):
-        """T4-04: _fetch_issue_comments 按 provider 分流（GitHub → _github_req，GitCode → urllib）。"""
         import inspect
         from src.domains.runtime.engine.service import _fetch_issue_comments
         source = inspect.getsource(_fetch_issue_comments)
-        # GitHub 分支用 _github_req
         assert "_github_req" in source, "_fetch_issue_comments should use _github_req for GitHub"
         assert "api.github.com" in source, "GitHub branch should hit api.github.com"
-        # D90-N5 修正：GitHub 外平台走 VcsApiClient 统一客户端（S75 卡驱动，
-        # gitee 仓 fail_task 去重读评论失败修复）
         assert "VcsApiClient" in source, "_fetch_issue_comments should use VcsApiClient for non-GitHub"
 
     def test_t4_05_fetch_issue_comments_failure_returns_empty_list(self):
-        """T4-05: _fetch_issue_comments 查询失败返回空列表（不抛异常）。"""
         from src.domains.runtime.engine.service import _fetch_issue_comments
         with patch("urllib.request.urlopen", side_effect=Exception("network error")):
             result = _fetch_issue_comments("gitcode:owner/repo", "owner/repo", "42", "token")
             assert result == [], f"should return [] on failure, got {result}"
-        # GitHub 路径也测一下
         with patch("src.domains.mgmt.user.repo_manager._github_req", side_effect=Exception("API error")):
             result = _fetch_issue_comments("github:owner/repo", "owner/repo", "42", "token")
             assert result == [], f"should return [] on GitHub failure, got {result}"
 
 class TestClaimTokenInjection:
-    """T5-01~03: claim 响应中服务端注入 token（路径 D 远程 worker 场景）。"""
 
     def test_t5_01_claim_injects_token_for_path_d(self):
-        """T5-01: claim 返回的 task dict 被注入新鲜 token。
-
-        D101 方案二语义更新（原断言"仅空行才注入"已随快照退役失效）：
-        claim 为唯一现取注入点——无条件现取 _get_task_token 覆盖 task dict
-        （旧行值被忽略，现取天然跳过过期值）；失败打
-        claim_token_resolve_failed 结构化日志不阻断派发。
-        """
         import inspect
         from src.domains.runtime.engine.service import claim
         source = inspect.getsource(claim)
-        # 验证 claim 中有 token 注入逻辑（无条件现取——不再有行值前置判断）
         assert "_get_task_token" in source, "claim should call _get_task_token to inject token"
         assert 'repo_gitcode_token' in source, "claim should inject into repo_gitcode_token field"
         assert 'if task:' in source, "claim 应无条件注入（D101 现取制：不再判行值空才注入）"
-        # 防复活守卫：旧行值条件判断不得回归
         assert 'not (task.get("repo_gitcode_token")' not in source, \
             "旧行值空判断回归（D101 已退役行值快照语义）"
 
     def test_t5_02_claim_injection_does_not_persist_to_db(self):
-        """T5-02: claim 注入 token 不落库（注入只发生在内存 task dict，不 UPDATE agent_tasks）。"""
         import inspect
         from src.domains.runtime.engine.service import claim
         source = inspect.getsource(claim)
-        # 找到注入逻辑的位置
         inject_idx = source.find("_get_task_token")
         assert inject_idx > 0
-        # 注入逻辑之后的 200 字符内不应有 UPDATE agent_tasks SET ... repo_gitcode_token
         snippet = source[inject_idx:inject_idx + 300]
         assert "UPDATE agent_tasks SET" not in snippet or "repo_gitcode_token" not in snippet, \
             "claim should NOT persist injected token to DB (only in-memory task dict)"
 
     def test_t5_03_claim_injection_uses_get_task_token_dispatch(self):
-        """T5-03: claim 注入 token 调 _get_task_token（内含 GitHub/GitCode 分流）。"""
         from src.domains.runtime.engine.service import _get_task_token
-        # 验证 _get_task_token 有 github: 前缀分流（claim 依赖此函数）
         task_gitcode = {"repo_gitcode_token": "", "repo_key": "gitcode:owner/repo"}
         task_github = {"repo_gitcode_token": "", "repo_key": "github:owner/repo"}
         with patch("src.domains.mgmt.user.db.get_repo_token_with_refresh", return_value="GC_TOKEN") as m_gc, \
@@ -641,46 +492,26 @@ class TestClaimTokenInjection:
             m_gh.assert_called_once_with(repo_key="github:owner/repo")
 
 class TestR10CommentTokenGithubDispatch:
-    """T5-04, T5-05: R10/R16 _comment_token 按 provider 分流。
-
-    R16.1/R18: fail_task 改为委托 TokenResolver.detect_and_mark_expired，
-    按 error_code 分流 comment_token 获取逻辑（不再用 _is_path_b）。
-    """
 
     def test_t5_04_r10_comment_token_github_dispatch(self):
-        """T5-04: fail_task R10/R16 _comment_token 对 GitHub 仓库路径 A 优先全局 bot token，路径 B 用用户 token。
-        R18.6.9: 评论 token 通过 handler.get_comment_token() 获取，不再内联 if-else 分流。
-        """
         import inspect
         from src.domains.runtime.engine import service as _svc
         source = inspect.getsource(_svc.fail_task) + "".join(
             inspect.getsource(f) for f in (_svc.FAIL_TASK_STAGE_FUNCS + _svc.FAIL_TASK_STAGE_HELPERS))
-        # R18: 验证 detect_and_mark_expired 调用
         assert "detect_and_mark_expired" in source, "R18: fail_task should call detect_and_mark_expired"
-        # R18.6.9: 验证通过 handler.get_comment_token() 获取评论 token
         assert "get_comment_token" in source, "R18.6.9: fail_task should call handler.get_comment_token()"
         assert "create_action_handler" in source, "R18.6.9: fail_task should create action handler"
-        # D90-N5 修正：_comment_token 分流已收口进 handler.get_comment_token
-        #（R18.6.9，内联 if-else 删除——'github:' 前缀字面量与解耦目标冲突，断言移除）
 
     def test_t5_05_r10_comment_token_gitcode_dispatch(self):
-        """T5-05: fail_task R10/R16 _comment_token 对 GitCode 仓库路径 A 优先全局 bot token，路径 B 用用户 token。
-        R18.6.9: 评论 token 通过 handler.get_comment_token() 获取，不再内联 if-else 分流。
-        """
         import inspect
         from src.domains.runtime.engine import service as _svc
         source = inspect.getsource(_svc.fail_task) + "".join(
             inspect.getsource(f) for f in (_svc.FAIL_TASK_STAGE_FUNCS + _svc.FAIL_TASK_STAGE_HELPERS))
-        # R18.6.9: 验证通过 handler.get_comment_token() 获取评论 token
         assert "get_comment_token" in source, "R18.6.9: fail_task should call handler.get_comment_token()"
         assert "create_action_handler" in source, "R18.6.9: fail_task should create action handler"
 
 @pytest.fixture(autouse=True, scope="module")
 def _restore_shared_db_env():
-    """混跑污染修复（D46/S68）：模块级私有库 env 全程不恢复——本文件跑完后，
-    后续任何按 env 重开连接的导入/reload 全部错开共享测试库（实测混跑
-    no such table / locked 族）。用例结束后恢复 conftest 的共享库路径。
-    本文件自身用例在 fixture 生效前已绑定各自连接，不受影响。"""
     yield
     os.environ["DEVOPS_DB_PATH"] = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "test_sessions.db")

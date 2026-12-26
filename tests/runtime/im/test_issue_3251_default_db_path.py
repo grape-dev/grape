@@ -1,13 +1,3 @@
-"""Issue #3251 回归：裸启动默认 DB 路径口径一致 + DB 打开失败日志一次性化。
-
-Seams（公开接口测试，不测内部拼接细节）：
-- A: src.kernel.session_manager.default_db_path()（新导出）与
-     src.domains.runtime.im.engine_wiring.default_db_path()（既有 __all__ 导出）
-     在裸启动（不设 DEVOPS_DB_PATH）下解析到同一可打开的 DB。
-- B: DEVOPS_DB_PATH 已设置时两处口径都返回 env 值（既有行为不变）。
-- C: engine_wiring._connect() 对不可打开路径仅报一次 ERROR（含解析路径与 env 状态）。
-- D: OutboxConsumer.run() 对已一次性报告的 DB 打开错误不再逐轮 WARNING。
-"""
 import asyncio
 import logging
 import os
@@ -25,7 +15,6 @@ OUTBOX_LOGGER = "src.domains.runtime.im.outbox"
 
 
 def test_bare_start_im_path_equals_session_manager(monkeypatch):
-    """Seam A：裸启动时 IM 装配层与主库解析到同一可打开的 DB。"""
     monkeypatch.delenv("DEVOPS_DB_PATH", raising=False)
     from src.domains.runtime.im import engine_wiring
     from src.kernel import session_manager
@@ -40,7 +29,6 @@ def test_bare_start_im_path_equals_session_manager(monkeypatch):
 
 
 def test_env_devops_db_path_takes_precedence(monkeypatch, tmp_path):
-    """Seam B：DEVOPS_DB_PATH 已设置时两处口径都取 env 值。"""
     env_db = str(tmp_path / "env_sessions.db")
     monkeypatch.setenv("DEVOPS_DB_PATH", env_db)
     from src.domains.runtime.im import engine_wiring
@@ -51,7 +39,6 @@ def test_env_devops_db_path_takes_precedence(monkeypatch, tmp_path):
 
 
 def test_connect_open_failure_logs_single_error(monkeypatch, tmp_path, caplog):
-    """Seam C：回退路径不可打开——连续多次连接失败仅 1 条 ERROR（含路径与 env 状态）。"""
     monkeypatch.delenv("DEVOPS_DB_PATH", raising=False)
     blocker = tmp_path / "blocker"
     blocker.write_text("parent is a file, not a dir")
@@ -74,7 +61,6 @@ def test_connect_open_failure_logs_single_error(monkeypatch, tmp_path, caplog):
 
 
 def test_outbox_round_db_open_failure_not_spammed(monkeypatch, caplog):
-    """Seam D：outbox 消费轮遇已一次性报告的 DB 打开错误 → 不再逐轮 WARNING 刷屏。"""
     from src.domains.runtime.im import outbox as ob
 
     err = sqlite3.OperationalError("unable to open database file")

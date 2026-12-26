@@ -1,11 +1,3 @@
-"""Issue #1211 缺口 2：set_issue_stage 流转 pending_review 不通知的修复测试。
-
-- wrapper 单元：set_issue_stage_with_pending_review_notify —— 仅 stage 真实变更为
-  pending_review（且 issue.status 同步为 pending_review）才调度待审核通知；
-- webhook 集成：POST /api/a2a 末节点完成 → stage=pending_review → 通知（复刻 #1085/#1087 场景）；
-- flow/reset 非回归见 tests/test_event_conversation.py（to_stage 白名单不含 pending_review，
-  该处为防御性接线，正常路径不触发通知）。
-"""
 import os
 import json
 import asyncio
@@ -42,7 +34,6 @@ def setup_module():
         _uid = grape_account_db.get_grape_account_by_username("pr_merge_user")
     with db_lock:
         c = db.cursor()
-        # arch11 D105 适配：UUID 串主键 × INTEGER PK 混型必炸——插哨兵行。
         c.execute("INSERT INTO unified_user_mapping (user_id, gitcode_user, feishu_open_id, feishu_name, updated_at) "
                   "VALUES (0,?,?,?,datetime('now'))", ("pr_merge_eric", "ou_pr_merge", "Eric"))
         c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, bot_gitcode_token) "
@@ -51,7 +42,7 @@ def setup_module():
     try:
         user_db.mark_user_repo_join(_uid["id"], REPO, True, True)
     except Exception:
-        pass  # arch11 user 表结构差异：非本断言必需
+        pass
 
 
 def teardown_module():
@@ -102,7 +93,6 @@ def _review_msg_count(issue_number):
 class TestStagePendingReviewNotifyWrapper:
 
     def test_real_change_to_pending_review_notifies(self):
-        """stage qa→pending_review + status processing→pending_review（真实变更）→ 待审核通知。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_stage_issue(51, status="processing", stage="qa")
         ic.set_issue_stage_with_pending_review_notify(
@@ -116,10 +106,9 @@ class TestStagePendingReviewNotifyWrapper:
         assert "末节点已完成，请审核交付结果" in body
         counts = ic.get_im_notify_counters()
         assert counts.get("attempted") == 1
-        assert counts.get("skipped_no_ctx") == 1  # 测试环境无 chat bot → skip 可观测
+        assert counts.get("skipped_no_ctx") == 1
 
     def test_repeat_entry_no_duplicate(self):
-        """已是 pending_review 再置 pending_review（stage 未变）→ 不重复通知。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_stage_issue(52, status="processing", stage="pending_review")
         ic.set_issue_stage_with_pending_review_notify(
@@ -129,7 +118,6 @@ class TestStagePendingReviewNotifyWrapper:
         assert ic.get_im_notify_counters().get("attempted", 0) == 0
 
     def test_awaiting_input_status_not_notified(self):
-        """status=awaiting_input（等澄清）时 stage 置 pending_review → status 保持、不通知。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_stage_issue(53, status="awaiting_input", stage="qa")
         ic.set_issue_stage_with_pending_review_notify(
@@ -140,7 +128,6 @@ class TestStagePendingReviewNotifyWrapper:
         assert count == 0
 
     def test_non_pending_stage_passthrough_no_notify(self):
-        """非 pending_review stage → 纯透传（行为与 set_issue_stage 一致），不通知。"""
         ic._IM_NOTIFY_COUNTERS.clear()
         _seed_stage_issue(54, status="processing", stage="issue")
         ic.set_issue_stage_with_pending_review_notify(REPO, "#54", "coding", "issue")
@@ -152,12 +139,9 @@ class TestStagePendingReviewNotifyWrapper:
 
 
 class TestA2AWebhookPendingReviewNotify:
-    """webhook.py a2a 末节点 → pending_review → 通知（缺口 2 真实可达路径，复刻 #1085 场景）。"""
 
     def test_last_node_a2a_triggers_pending_review_notify(self, tmp_path, monkeypatch):
         ic._IM_NOTIFY_COUNTERS.clear()
-        # 假场景（自定义节点 id，末节点 next=done）+ webhook 模块 __file__ 重定向
-        # arch11 适配：webhook 落位 domains 深 1 级（dirname×4）——pipelines.json 建到 tmp/src/configs
         _cfg_dir = tmp_path / "src" / "configs"
         _cfg_dir.mkdir(parents=True)
         (_cfg_dir / "pipelines.json").write_text(json.dumps(
@@ -166,7 +150,6 @@ class TestA2AWebhookPendingReviewNotify:
         from src.domains.runtime.routes import webhook as webhook_mod
         from src.api import session_store
         _orig_gis = session_store.get_issue_scene
-        # arch11 适配：webhook 落位 src/domains/runtime/routes/（读 pipelines.json 用 dirname×4）
         monkeypatch.setattr(webhook_mod, "__file__", str(tmp_path / "src/domains/runtime/routes/webhook.py"))
 
         def _fake_scene(rk, iid, *a, **k):

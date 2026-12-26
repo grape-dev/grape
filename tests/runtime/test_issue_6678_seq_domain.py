@@ -1,14 +1,3 @@
-"""Issue #6678：任务视图 event_seq 域标注 + events detail 404 分域。
-
-Seam（公开接口）：
-- `GET /api/runtime/tasks/{task_id}/detail`（runtime_task_detail）
-- `GET /api/tasks/current`（tasks_current）
-- `GET /api/events/detail/{seq}`（events_detail）
-
-autopilot 任务的 event_seq 落在 9e8 合成域，与 events 表 live seq 属两套命名空间。
-任务视图须回传 seq_domain，events detail 的「无行」分支须可区分「真缺失」与「另一域」，
-且 live seq 行为不回退。
-"""
 import os
 import sys
 import uuid
@@ -98,7 +87,6 @@ def _insert_live_event():
 
 
 class TestTaskViewsSeqDomain:
-    """三个任务视图共用同一 seq 域投影：detail / current / runtime tasks list。"""
 
     def _by_view(self, view, task_id):
         if view == "detail":

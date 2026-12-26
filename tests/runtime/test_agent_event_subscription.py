@@ -1,8 +1,3 @@
-"""仓库级事件订阅（agent-event-subscription-design.md）测试
-
-覆盖：_match_repo_subscription 匹配逻辑 + run_pipeline 兜底路由 +
-agents API 订阅字段读写往返。
-"""
 import json
 import pytest
 
@@ -38,7 +33,6 @@ RK = "gitcode:test/repo"
 
 
 def _set_subscription(agent_type="sre", subs=None):
-    """插入仓库级会话 + 订阅配置（enable=1，跳过 enable 拦截）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -94,7 +88,6 @@ class TestResolvePrTargetBranch:
 
 
 class TestRunPipelineSubscription:
-    """run_pipeline：无关联 Issue 的 PR 合入，命中仓库订阅 → 路由 sre 并建 event。"""
 
     def _run_pr_merged(self, payload):
         raw = json.dumps(payload).encode()
@@ -140,7 +133,6 @@ class TestRunPipelineSubscription:
             assert row[0] == 0
 
     def test_subscription_disabled_agent_skipped(self):
-        # enable=0 的订阅 agent：命中订阅但被 enable 拦截（agent_disabled）
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -161,11 +153,8 @@ class TestRunPipelineSubscription:
             assert skip[0] == 1
 
     def test_double_path_subscription_extra_event(self, monkeypatch):
-        """双路径并行（event-routing-subscription-design.md §2.2）：PR Merged 阶段矩阵→qa，
-        SRE 订阅命中→额外建 a2a_event，不改 stage。"""
         monkeypatch.setattr(ep, "_execute_agent", lambda *a, **k: None)
         import time as _t
-        # setup: issue_state stage=qa (#1)，qa 会话 + SRE 订阅
         with db_lock:
             c = db.cursor()
             c.execute("INSERT OR REPLACE INTO issue_state (repo_key, issue_id, stage, owner_agent) VALUES (?,?,?,?)",
@@ -184,28 +173,22 @@ class TestRunPipelineSubscription:
                                     "target_branch": "main", "action": "merge"}}
         r = self._run_pr_merged(pr)
         assert r.get("ok")
-        # 主路由 = qa（阶段矩阵）
         assert r.get("skill") == "qa"
         with db_lock:
             rows = db.cursor().execute(
                 "SELECT seq, agent_type, event_type FROM events WHERE repo_key=? ORDER BY seq", (RK,)).fetchall()
-        # 双路径：qa 主事件 + sre 订阅事件
         assert len(rows) == 2, f"应生成 2 个事件：qa(主) + sre(订阅)，实际 {[r[1] for r in rows]}"
         agents = [r[1] for r in rows]
         assert "qa" in agents
         assert "sre" in agents
-        # sre 事件为 a2a_event 类型
         sre_evt = [r for r in rows if r[1] == "sre"][0]
         assert sre_evt[2] == "a2a_event"
-        # stage 不推进（仍为 qa，订阅路径不改 stage）
         with db_lock:
             st = db.cursor().execute("SELECT stage FROM issue_state WHERE repo_key=? AND issue_id='#1'", (RK,)).fetchone()
         assert st and st[0] == "qa", f"订阅路径不应推进 stage，实际={st}"
 
 
 class TestA2ASreSubscriptionDedup:
-    """A2A→SRE 订阅去重（event-routing-subscription-design.md §2.6）：
-    SRE 已配置订阅时，A2A 交办只推进 stage、不创建任务。"""
 
     def _seed(self):
         from src.api.db_setup import init_database
@@ -219,7 +202,6 @@ class TestA2ASreSubscriptionDedup:
             db.commit()
 
     def test_sre_subscribed_query_returns_nonempty(self):
-        """SRE 订阅非空 → a2a_endpoint 去重应生效（不建任务）。"""
         self._seed()
         _set_subscription(subs=[{"event_type": "pull_request_merged", "branch": ""}])
         with db_lock:
@@ -230,7 +212,6 @@ class TestA2ASreSubscriptionDedup:
         assert _raw and _raw != "[]" and _raw != "null", "订阅非空时应触发去重"
 
     def test_sre_no_subscription_query_returns_empty_or_null(self):
-        """SRE 无订阅 → a2a_endpoint 去重不生效（正常创建任务）。"""
         self._seed()
         with db_lock:
             c = db.cursor()

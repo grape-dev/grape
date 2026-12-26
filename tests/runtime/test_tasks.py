@@ -1,4 +1,3 @@
-"""Tasks 路由测试：notify / close / mine"""
 import os
 import sys
 import asyncio
@@ -28,10 +27,6 @@ _BOT_TOKEN = "bot_test_token"
 
 
 def _bot_headers():
-    """签发真实 tk_ 会话 token（作用域 gitcode:org/test），通过 get_current_user_or_api_key + 仓库作用域校验。
-
-    notify 进契约后先走契约依赖鉴权：无效 token → 401；旧 `bot_test_token`（非 tk_）会被拦。
-    """
     import uuid
     from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
@@ -45,8 +40,6 @@ def setup_module():
     global _uid, _token, _headers
     from src.api.db_setup import init_database
     init_database()
-    # 用户卫生：先清掉历史残留（grape_accounts + 映射），保证本模块用到的测试用户 id 确定、不被跨运行回收复用
-    # （unified_user_mapping.user_id 为主键，id 被回收重用会导致 INSERT OR REPLACE 互相覆盖 → 顺序依赖失败）
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM grape_accounts WHERE username IN ('test_tasks_user','bob_task_user')")
@@ -57,19 +50,16 @@ def setup_module():
         _uid = grape_account_db.get_grape_account_by_username("test_tasks_user")
     _token = _jwt_access_token(_uid["id"], _uid["username"])
     _headers = {"Authorization": f"Bearer {_token}"}
-    # 清理旧映射并重建 gitcode_user -> user_id 映射
     with db_lock:
         c = db.cursor()
         c.execute("INSERT OR REPLACE INTO unified_user_mapping (user_id, gitcode_user, feishu_open_id, feishu_name, updated_at) VALUES (?,?,?,?,datetime('now'))",
                   (_uid["id"], "younger_eric", "ou_test_123", "吴扬"))
         db.commit()
-    # 建一个托管仓库（供 notify 校验）+ bot token（鉴权）
     with db_lock:
         c = db.cursor()
         c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, webhook_id, bot_gitcode_token) VALUES (?,?,?,?,?,?)",
                   ("gitcode:org/test", "org", "test", "org/test", 1, _BOT_TOKEN))
         db.commit()
-    # 建 user_repos 成员关系（repo_all 走 get_managed_repos 成员校验，防 IDOR 加固后依赖此关系）
     user_db.mark_user_repo_join(_uid["id"], "gitcode:org/test", True, True)
 
 
@@ -133,7 +123,6 @@ class TestNotify:
         assert data["ok"] is True
         assert data["task_id"] > 0
         assert data["conversation_id"]
-        # 任务落库 active
         with db_lock:
             c = db.cursor()
             row = c.execute("SELECT user_id, assignee, repo_key, issue_number, status FROM issue WHERE id=?", (data["task_id"],)).fetchone()
@@ -143,14 +132,12 @@ class TestNotify:
 
     def test_reassign_closes_other_assignee(self):
         _clean_tasks()
-        # 先建 alice 任务（未注册则直接插库模拟）
         with db_lock:
             c = db.cursor()
             c.execute("INSERT INTO issue (user_id, assignee, repo_key, issue_number, status) VALUES (?,?,?,?, 'active')",
                       (_uid["id"], "alice", "gitcode:org/test", 7))
             db.commit()
             alice_task = c.lastrowid
-        # bob 用独立 user_id 注册（unified_user_mapping.user_id 为主键，避免覆盖 younger_eric）
         bob_uid = grape_account_db.create_grape_account("bob_task_user", email=None, password="test123")
         if not bob_uid:
             bob_uid = grape_account_db.get_grape_account_by_username("bob_task_user")
@@ -173,7 +160,6 @@ class TestNotify:
                 "issue_number": 7, "task_description": "换人处理"})
         assert r.status_code == 200
         assert r.json()["ok"] is True
-        # alice 任务应被关闭（reassigned）
         with db_lock:
             c = db.cursor()
             row = c.execute("SELECT status, completed_reason FROM issue WHERE id=?", (alice_task,)).fetchone()
@@ -197,7 +183,6 @@ class TestNotify:
             client.post("/api/tasks/notify", headers=_bot_headers(), json={
                 "assignee": "younger_eric", "repo_key": "org/test",
                 "issue_number": 9, "task_description": "任务B"})
-        # 同 assignee 同 issue 只应有 1 条 active 任务
         with db_lock:
             c = db.cursor()
             rows = c.execute(
@@ -206,10 +191,6 @@ class TestNotify:
         assert len(rows) == 1, rows
 
     def test_notify_no_background_chat_agent(self):
-        """§十：任务分配 notify 不得触发后台 ChatAgent / 不注入用户 token 执行 opencode。
-
-        回归看护：agent-tasks-direct-create-binding-fix-design.md §10.4。
-        """
         _clean_tasks()
 
         import asyncio as _aio
@@ -220,7 +201,6 @@ class TestNotify:
                 open_id="", task_description="处理登录超时", repo_key="gitcode:org/test",
                 issue_number=5, cfg={"backend": "opencode"})
 
-        # 断言：不调用 consume_stream_async、不产生 agent LLM 回复（静态模板消息落会话）
         with patch("src.domains.runtime.engine.executor.consume_stream_async") as m_evict, \
              patch("src.domains.runtime.issues_center.add_message") as m_add:
             _aio.run(_run())
@@ -232,10 +212,6 @@ class TestNotify:
         assert "处理登录超时" not in _args[2], "模板不应重复完整任务描述（已在会话上下文）"
 
     def test_notify_prewrite_role_is_agent(self):
-        """任务分配预写入消息应为 agent（bot 下发），而非 user；任务描述只出现一次。
-
-        回归看护：task-conversation-role-fix.md §7.1
-        """
         _clean_tasks()
 
         def _swallow(coro, *a, **k):
@@ -262,12 +238,10 @@ class TestNotify:
         first_role, first_content = rows[0]
         assert first_role == "agent", f"预写入消息 role 应为 agent，实际 {first_role}"
         assert "任务分配" in first_content
-        # 任务描述在整个会话中只出现一次（无 _run_notify 重复写入）
         desc_count = sum(1 for _, content in rows if "处理登录超时" in content)
         assert desc_count == 1, f"任务描述应只出现一次，实际 {desc_count}"
 
     def test_notify_message_roles_order(self):
-        """会话消息顺序：agent(任务分配) 开头，后续出现用户答复。"""
         _clean_tasks()
 
         def _swallow(coro, *a, **k):
@@ -297,7 +271,6 @@ class TestNotify:
         assert "user" in roles, "后续应有用户答复"
 
     def test_build_task_context_message_content(self):
-        """任务上下文消息内容：含 Issue 号/仓库/标题/任务描述，结尾为下发询问语气。"""
         msg = tasks_mod._build_task_context_message(
             title="登录超时", task_description="处理登录超时",
             repo_key="org/test", issue_number=5)
@@ -306,13 +279,11 @@ class TestNotify:
         assert "org/test" in msg
         assert "登录超时" in msg
         assert "处理登录超时" in msg
-        # 结尾为 bot 下发询问（等待用户确认），而非用户自述
         assert "沟通" in msg or "确认" in msg or "疑问" in msg
 
 
 class TestClose:
     def test_close_marks_completed(self):
-        """Issue #85: Issue closed → 任务进入 pending_review（不再自动 completed）"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -370,7 +341,6 @@ class TestMine:
         assert all(t["status"] == "completed" for t in r_done.json()["tasks"])
 
     def test_mine_repo_filter(self):
-        """按 repo_key 过滤：传 repo 只返回该 repo 任务；不传返回全部"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -380,19 +350,16 @@ class TestMine:
             c.execute("INSERT INTO issue (user_id, assignee, repo_key, issue_number, status) VALUES (?,?,?,?, 'active')",
                       (_uid["id"], "younger_eric", "gitcode:org/repoB", 21))
             db.commit()
-        # 按 repoA 过滤
         r = client.get("/api/tasks/mine?repo_key=" + "org/repoA", headers=_headers)
         assert r.status_code == 200
         tasks = r.json()["tasks"]
         assert all(t["repo_key"].endswith("org/repoA") for t in tasks)
         assert len(tasks) == 1
-        # 不传 repo → 全部
         r_all = client.get("/api/tasks/mine", headers=_headers)
         assert all(t["repo_key"].endswith(("org/repoA", "org/repoB")) for t in r_all.json()["tasks"])
         assert len(r_all.json()["tasks"]) == 2
 
     def test_mine_sort_order(self):
-        """Issue #42：sort_order desc/asc 控制创建时间排序方向；mode=time 走纯时间序。"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -406,35 +373,29 @@ class TestMine:
         r = client.get("/api/tasks/mine?mode=time&sort_order=desc", headers=_headers)
         assert r.status_code == 200
         got = [t["issue_number"] for t in r.json()["tasks"]]
-        # 4 个任务 issue=30,31,32,33，created_at 依次-0,-1,-2,-3 分钟 → desc 最新(30)在前
         assert got == [30, 31, 32, 33], f"纯时间序 desc 应为 30,31,32,33，实际 {got}"
         r2 = client.get("/api/tasks/mine?mode=time&sort_order=asc", headers=_headers)
         got2 = [t["issue_number"] for t in r2.json()["tasks"]]
         assert got2 == [33, 32, 31, 30], f"纯时间序 asc 应为 33,32,31,30，实际 {got2}"
 
     def test_mine_sort_order_whitelist(self):
-        """sort_order 白名单校验：非法值 → 400（FastAPI pattern）。"""
         r = client.get("/api/tasks/mine?sort_order=evil", headers=_headers)
-        assert r.status_code == 422  # Query pattern 校验失败
+        assert r.status_code == 422
 
     def test_mine_mode_default_priority_group(self):
-        """mode=default：状态优先（active→processing→completed），组内按 created_at desc。"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
-            # 故意乱序插入：completed 最晚建，active 最早建
             c.execute("INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, created_at) VALUES (?,?,?,?,'completed', datetime('now','-1 minutes'))", (_uid["id"], "younger_eric", "gitcode:org/md", 101))
             c.execute("INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, created_at) VALUES (?,?,?,?,'active', datetime('now','-3 minutes'))", (_uid["id"], "younger_eric", "gitcode:org/md", 102))
             c.execute("INSERT INTO issue (user_id, assignee, repo_key, issue_number, status, created_at) VALUES (?,?,?,?,'processing', datetime('now','-2 minutes'))", (_uid["id"], "younger_eric", "gitcode:org/md", 103))
             db.commit()
         r = client.get("/api/tasks/mine?mode=default&sort_order=desc", headers=_headers)
         got = [t["issue_number"] for t in r.json()["tasks"]]
-        # 状态优先：active(102) → processing(103) → completed(101)
         assert got == [102, 103, 101], f"default 模式应按状态分组，实际 {got}"
 
 
 class TestUserMappingBackfill:
-    """方案 B：GitCode OAuth 登录写映射 + 存量回填（notify 的 assignee→user_id 解析依赖 unified_user_mapping）"""
 
     def _clean(self):
         with db_lock:
@@ -445,7 +406,6 @@ class TestUserMappingBackfill:
             db.commit()
 
     def _run_backfill(self):
-        """与 session_manager 启动回填同 SQL（幂等；D32 后源为 grape_accounts + external_identities）"""
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -462,7 +422,6 @@ class TestUserMappingBackfill:
             db.commit()
 
     def test_backfill_populates_mapping_for_existing_account(self):
-        """存量用户（仅 grape_accounts、无映射）经回填后 notify 可解析 user_id"""
         self._clean()
         created = grape_account_db.create_grape_account("backfill_user_1", email=None, password="pwd")
         uid = created["id"]
@@ -481,7 +440,6 @@ class TestUserMappingBackfill:
             self._clean()
 
     def test_notify_creates_task_after_backfill(self):
-        """回填后 /api/tasks/notify 能成功建任务（此前因无映射返回 ok:false）"""
         self._clean()
         created = grape_account_db.create_grape_account("backfill_user_1", email=None, password="pwd")
         try:
@@ -514,13 +472,11 @@ class TestUserMappingBackfill:
 
 
 class TestTaskLifecycle:
-    """任务生命周期：processing 状态 + bot 接管（task-lifecycle-design.md）"""
 
     def _clean(self):
         _clean_tasks()
 
     def test_notify_bot_takeover_does_not_complete(self):
-        """assignee=grape_bot 时只做接管，不把需求置 completed（reassign-takeover-no-complete-design.md）"""
         self._clean()
         with db_lock:
             c = db.cursor()
@@ -541,7 +497,6 @@ class TestTaskLifecycle:
             assert status != "completed", f"bot 接管不应完成需求，实际 {status}"
 
     def test_notify_bot_takeover_no_tasks(self):
-        """同 issue 无 active/processing 任务时 bot 接管返回 ok 且不抛错"""
         self._clean()
         r = client.post("/api/tasks/notify", headers=_bot_headers(), json={
             "assignee": "grape_bot", "repo_key": "org/test", "issue_number": 51,
@@ -550,7 +505,6 @@ class TestTaskLifecycle:
         assert r.json()["ok"] is True
 
     def test_start_task_no_longer_flips_status(self):
-        """点「去对话」不再翻转状态：active 保持；真实对话消息才置 processing（task-status-processing-trigger-fix.md）"""
         self._clean()
         with db_lock:
             c = db.cursor()
@@ -567,7 +521,6 @@ class TestTaskLifecycle:
         assert row and row[0] == "active"
 
     def test_start_task_not_owner_rejected(self):
-        """非本人任务调 start 返回 403"""
         self._clean()
         with db_lock:
             c = db.cursor()
@@ -579,7 +532,6 @@ class TestTaskLifecycle:
         assert r.status_code == 403
 
     def test_start_task_idempotent(self):
-        """processing 任务重复 start 返回当前状态，不改回 active"""
         self._clean()
         with db_lock:
             c = db.cursor()
@@ -596,7 +548,6 @@ class TestTaskLifecycle:
         assert row and row[0] == "processing"
 
     def test_close_marks_processing_completed(self):
-        """Issue #85: Issue closed → processing 任务进入 pending_review（不再自动 completed）"""
         self._clean()
         with db_lock:
             c = db.cursor()
@@ -612,9 +563,7 @@ class TestTaskLifecycle:
         assert row and row[0] == "pending_review"
 
     def test_reassign_does_not_complete_old_assignee(self):
-        """换人不再把需求置 completed（reassign-takeover-no-complete-design.md）"""
         self._clean()
-        # bob 用独立 user_id（unified_user_mapping.user_id 为主键，直接复用 _uid["id"] 会覆盖 younger_eric 映射）
         bob = grape_account_db.create_grape_account("bob_processing_user", email=None, password="test123")
         if not bob:
             bob = grape_account_db.get_grape_account_by_username("bob_processing_user")
@@ -645,7 +594,6 @@ class TestTaskLifecycle:
             with db_lock:
                 c = db.cursor()
                 row = c.execute("SELECT status, completed_reason FROM issue WHERE id=?", (old_tid,)).fetchone()
-            # 换人只转移责任，不完成需求
             assert row and row[0] != "completed", f"换人不应完成需求，实际 {row}"
             assert row and row[1] is None
         finally:
@@ -656,7 +604,6 @@ class TestTaskLifecycle:
                 db.commit()
 
     def test_mine_returns_processing(self):
-        """/tasks/mine 返回 processing 状态任务"""
         self._clean()
         with db_lock:
             c = db.cursor()
@@ -670,14 +617,12 @@ class TestTaskLifecycle:
 
 
 class TestRepoAllTasks:
-    """Issue #72: GET /api/tasks/repo/{owner}/{repo} — 仓库全部任务（不限 user_id）"""
 
     def test_repo_all_requires_auth(self):
         r = client.get("/api/tasks/repo/org/test")
         assert r.status_code == 401
 
     def test_repo_all_returns_all_users_tasks(self):
-        """返回该仓库所有任务，不限 user_id"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -697,11 +642,9 @@ class TestRepoAllTasks:
         assert 70 in issue_nums, "应包含当前用户任务"
         assert 71 in issue_nums, "应包含其他用户任务"
         assert 72 in issue_nums, "应包含 user_id=0 的任务"
-        # 所有任务都是 org/test 仓库的
         assert all(t["repo_key"] == "org/test" for t in tasks)
 
     def test_repo_all_status_filter(self):
-        """status 筛选正常"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -719,7 +662,6 @@ class TestRepoAllTasks:
         assert 81 in [t["issue_number"] for t in r_done.json()["tasks"]]
 
     def test_repo_all_includes_assignee(self):
-        """返回的任务包含 assignee 字段"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -734,7 +676,6 @@ class TestRepoAllTasks:
         assert tasks[0]["assignee"] == "younger_eric"
 
     def test_repo_all_only_returns_target_repo(self):
-        """只返回指定仓库的任务，不包含其他仓库"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -751,7 +692,6 @@ class TestRepoAllTasks:
         assert 91 not in [t["issue_number"] for t in tasks]
 
     def test_repo_all_sort_order(self):
-        """sort_order desc/asc 排序正常"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -770,14 +710,12 @@ class TestRepoAllTasks:
         assert got_asc == [102, 101, 100], f"asc 应最早在前，实际 {got_asc}"
 
     def test_repo_all_empty_repo(self):
-        """有权限但无任务的仓库返回空列表"""
         _clean_tasks()
         r = client.get("/api/tasks/repo/org/test", headers=_headers)
         assert r.status_code == 200
         assert r.json()["tasks"] == []
 
     def test_repo_all_non_member_forbidden(self):
-        """未托管/未加入该仓库的用户访问「仓库全部」应 403（防 IDOR）"""
         _clean_tasks()
         outsider = grape_account_db.create_grape_account("outsider_task_user", email=None, password="test123")
         if not outsider:
@@ -798,7 +736,6 @@ class TestRepoAllTasks:
                 db.commit()
 
     def test_repo_all_assignees_filter(self):
-        """assignees 筛选（单值 / 多值逗号分隔）"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()
@@ -813,7 +750,6 @@ class TestRepoAllTasks:
         assert got == [120, 121], f"多值筛选应返回 alice+bob 任务，实际 {got}"
 
     def test_mine_assignees_filter(self):
-        """mine 视图 assignees 筛选（共享 _build_assignee_filter）"""
         _clean_tasks()
         with db_lock:
             c = db.cursor()

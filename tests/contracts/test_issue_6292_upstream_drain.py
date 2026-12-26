@@ -1,21 +1,3 @@
-"""Issue #6292：master-005 业务上游整小时 502/503 风暴——网关被动健康检查摘流契约。
-
-现象：`ecs-grape-master-005-0001/0002` 上业务 API 上游 `127.0.0.1:38081`
-（以及 event 38082）整小时间歇不可达，1h 内网关错误 669 条（502×328、503×225、
-500×141）。四份 nginx 模板里只有 `grape_worker`（38083）声明了
-`max_fails=2 fail_timeout=10s`，`grape_mgmt`(38081)/`grape_event`(38082) 及 insight
-上游均无被动健康检查参数：上游整段不可用时 nginx 永不放逐 peer，重试始终打在同一个
-故障进程上，502 整小时外泄。
-
-本契约锁三件事：
-1. **参数补齐**：四份模板里所有非 worker 上游的每个 peer 都带
-   `max_fails=2 fail_timeout=10s`（对齐 worker 基线），且仍保留 #3847 的
-   ≥2 peer + keepalive/重试片段；
-2. **同址双 peer 计数摊派说明**：失败计数按 peer 计，同址双 peer 会摊派——
-   片段必须写明这一点，避免把 2/10s 误解成「2 次失败必摘流」而实测没生效；
-3. **真实 nginx 摘流行为**：两个同址 peer + max_fails=2 时，连续失败请求后 nginx
-   必须把 peer 置 down（后续请求不再打到上游），证明参数不是死配置。
-"""
 import os
 import re
 import shutil
@@ -38,7 +20,6 @@ TEMPLATES = [
     "deploy/nginx-grape-compose.conf",
 ]
 
-# 非 worker 上游：mgmt/server、event、insight。worker 已有参数（#3969），不在此重复断言。
 _WORKER_HINTS = ("worker",)
 
 
@@ -48,7 +29,6 @@ def _read(rel):
 
 
 def _brace_blocks(text, pattern):
-    """按花括号配平切块，返回 [(header, body)]。"""
     out = []
     for m in re.finditer(pattern, text, re.M):
         i = m.end() - 1
@@ -75,11 +55,6 @@ def _is_worker(header):
 
 @pytest.mark.parametrize("tpl", TEMPLATES)
 def test_every_non_worker_peer_has_drain_params(tpl):
-    """四份模板中所有非 worker 上游 peer 必须带 max_fails/fail_timeout。
-
-    覆盖 #6292 的三类上游：mgmt(38081)/server(38080/38081)、event(38081/38082)、
-    insight(38083/38084)。worker 由 #3969 覆盖，保持原样。
-    """
     conf = _read(tpl)
     ups = _upstreams(conf)
     assert ups, f"{tpl}: 未见 upstream 块"
@@ -98,7 +73,6 @@ def test_every_non_worker_peer_has_drain_params(tpl):
 
 @pytest.mark.parametrize("tpl", TEMPLATES)
 def test_non_worker_upstreams_keep_retry_and_keepalive(tpl):
-    """摘流参数不得破坏 #3847 的重试/keepalive 约束。"""
     conf = _read(tpl)
     for header, body in _upstreams(conf):
         if _is_worker(header):
@@ -112,7 +86,6 @@ def test_non_worker_upstreams_keep_retry_and_keepalive(tpl):
 
 @pytest.mark.parametrize("tpl", TEMPLATES)
 def test_same_address_dual_peer_counting_is_documented(tpl):
-    """同址双 peer 会把失败计数摊派到两个 peer；2/10s 下需 2 次失败请求才全摘。"""
     conf = _read(tpl)
     assert "摊派" in conf or "每 peer" in conf, (
         f"{tpl}: 未说明同址双 peer 的失败计数摊派行为（易误判摘流未生效）"
@@ -130,7 +103,6 @@ def test_template_passes_nginx_syntax(tpl):
     os.makedirs(confd)
     os.makedirs(os.path.join(tmp, "logs"))
     conf = _read(tpl)
-    # 仅替换监听端口与日志路径，让语法校验可在沙箱通过
     conf = re.sub(r"^(\s*)listen\s+\d+(\s+ssl)?;", r"\1listen 18099;", conf, flags=re.M)
     conf = re.sub(r"^([ \t]*server[ \t]+)\S+([ \t]+[^;\n]*)?;",
                   r"\g<1>127.0.0.1:9\g<2>;", conf, flags=re.M)
@@ -154,15 +126,12 @@ def test_template_passes_nginx_syntax(tpl):
     assert proc.returncode == 0, proc.stderr
 
 
-# ---------------------------------------------------------------------------
-# 真实 nginx：同址双 peer + max_fails=2 下，连续 502 后上游被摘流
-# ---------------------------------------------------------------------------
 
 class _Always502(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     hits = 0
 
-    def do_GET(self):  # noqa: N802
+    def do_GET(self):
         type(self).hits += 1
         body = b'{"error":"upstream down"}'
         self.send_response(502)
@@ -170,7 +139,7 @@ class _Always502(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *a):  # 静默
+    def log_message(self, *a):
         pass
 
 
@@ -203,7 +172,6 @@ def _http_get(url):
 
 
 def test_real_nginx_drains_peer_after_max_fails(tmp_path):
-    """max_fails=2/fail_timeout=10s 必须真实摘流：故障上游收到有限次数后不再被连接。"""
     nginx = shutil.which("nginx")
     if not nginx:
         pytest.skip("系统未安装 nginx，跳过真实摘流用例")
@@ -262,8 +230,6 @@ def test_real_nginx_drains_peer_after_max_fails(tmp_path):
                            capture_output=True)
 
     assert codes and all(c == 502 for c in codes), f"上游全 502 时响应码异常: {codes}"
-    # 两个同址 peer、max_fails=2：前两次请求各打两次上游（共 4 次）后两个 peer 被摘除，
-    # 后续请求不再连接上游。断言上游命中次数显著小于 10 次（每次若未摘流会成功重试到上游）。
     assert hits < 10, f"max_fails 未摘流：10 次请求仍打了 {hits} 次上游"
     assert "upstream server temporarily disabled" in err or hits <= 4, (
         f"未在 nginx error.log 看到摘流标记，且上游命中 {hits} 次: {err[-800:]}"

@@ -1,11 +1,3 @@
-"""Issue #1084 插件市场 B1：列表/详情/分类切片测试（seam：GET /api/plugins、/by-id/{id}、/categories）。
-
-覆盖：
-- 列表分页/排序/scope 过滤/分类过滤
-- 三态可见性：user scope 仅本人可见；official 全员可见
-- 详情：zip_url（OBS 签名 URL）+ liked_by_me + 非 owner 访问 user 插件 403
-- 分类端点：返回 grape_t_plugin_category 列表
-"""
 import os
 from src.kernel.id_gen import uuid7_str
 import sys
@@ -16,11 +8,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
 
-from src.api.main import app  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.main import app
+from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
 
@@ -57,7 +49,6 @@ def teardown_module():
 
 def _insert_plugin(name, version="1.0.0", scope="user", owner_id=None, category_id=0,
                    like_count=0, description=""):
-    """直接插入插件行（列表/详情切片不需要走上传链）。"""
     owner_id = str(owner_id if owner_id is not None else _uid["id"])
     with db_lock:
         c = db.cursor()
@@ -124,7 +115,6 @@ def _fake_storage(monkeypatch):
             return f"https://obs.test/{key}?expires={expires}"
 
     fake = FakeStorage()
-    # 预置对象：详情 zip_url 只对存在的对象签发
     with db_lock:
         pass
     monkeypatch.setattr("src.domains.runtime.storage.get_storage", lambda: fake)
@@ -179,7 +169,6 @@ class TestPluginList:
         assert r.status_code == 200
         names = [p["name"] for p in r.json()["plugins"]]
         assert "plist-catmatch" in names and "plist-catmiss" not in names
-        # category_name 回填
         matched = [p for p in r.json()["plugins"] if p["name"] == "plist-catmatch"][0]
         assert matched["category_name"] == "plist-cat-x"
 
@@ -191,7 +180,6 @@ class TestPluginList:
 class TestPluginDetail:
     def test_detail_with_zip_url_and_like_fields(self, _fake_storage):
         pid = _insert_plugin("plist-detail")
-        # 预置存储对象使 zip_url 可签发（三态读路径一致）
         with db_lock:
             c = db.cursor()
             key = c.execute("SELECT object_key FROM grape_t_plugin WHERE id=?", (pid,)).fetchone()[0]

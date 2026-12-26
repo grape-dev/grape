@@ -483,7 +483,6 @@ def _prune_old_backups(backup_dir: str, retention_hours: Optional[float] = None)
 
 def _backup_db(db_path: str, backup_dir: str) -> str:
     os.makedirs(backup_dir, mode=0o700, exist_ok=True)
-    # makedirs 不会收紧已存在目录的权限（备份含全量会话内容，可能含凭据/对话全文）。
     try:
         os.chmod(backup_dir, 0o700)
     except OSError:
@@ -561,14 +560,11 @@ def worker_metrics_snapshot() -> dict[str, Any]:
         "acp_state_db_bytes_freed_total": float(freed),
         "acp_resume_skipped_total": int(skipped),
     }
-    # Issue #4445：/tmp 任务派生残留 janitor 的累计清理量，随心跳落库并出指标。
     try:
         from src.domains.runtime.engine.cleanup import tmp_janitor_metrics_snapshot
         snapshot.update(tmp_janitor_metrics_snapshot())
     except Exception:
         pass
-    # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 数据目录残留
-    # （最近一轮 sweeper 扫描值），与 tmp janitor 同型随心跳落库并出指标。
     try:
         from src.domains.runtime.engine.cleanup import codearts_tasks_metrics_snapshot
         snapshot.update(codearts_tasks_metrics_snapshot())
@@ -579,16 +575,11 @@ def worker_metrics_snapshot() -> dict[str, Any]:
         snapshot.update(metrics_snapshot())
     except Exception as e:
         log.warning(f"opencode state.db metrics snapshot failed: {e}")
-    # Issue #6887：进程 orphan 巡检最近一轮计数（removed/kept/escalated/failed）。
-    # 回收是 per-host 行为，只能靠 per-host 序列定位；同 #5370 走心跳落库。
     try:
         from src.domains.runtime.engine.cleanup import proc_orphan_metrics_snapshot
         snapshot.update(proc_orphan_metrics_snapshot())
     except Exception as e:
         log.debug(f"proc_orphan metrics snapshot skipped: {e}")
-    # Issue #7455：legacy_env 通道 401/403 累计量。该通道由 worker 直连上游 git 时
-    # 记录，worker 无 /metrics 也无法 install prometheus，故只能随心跳落库供
-    # insight 转序列（同 #4445/#5370）。
     try:
         from src.kernel.vcs_token_metrics import legacy_snapshot
         snapshot.update(legacy_snapshot())
@@ -750,8 +741,6 @@ def prune_and_vacuum(db_path: str, retention_days: Optional[float] = None,
                             "idle_days=%s",
                             db_path, len(ids), force_idle_days)
                     _vacuum(conn)
-                    # _vacuum 已在 VACUUM 后 checkpoint(TRUNCATE)，这里的测量是磁盘
-                    # 真实占用（主库 + 残余 WAL），低水位达标即停轮，不会误跑 forced。
                     if db_size_bytes(db_path) <= target:
                         break
                 result.integrity_after = _integrity_check(conn)
@@ -870,8 +859,6 @@ def check_state_db_size(hermes_home: str, threshold_mb: Optional[float] = None,
         protect_session_ids=protect_session_ids,
         force_min_idle_days=force_min_idle_days,
     )
-    # 节流 stamp 只在真正执行过清理（ok/archived/dry-run）后写入；失败/锁跳过时清除，
-    # 避免失败后 1 小时内全部 throttle → 新任务直接 skip_resume，扩大上下文丢失窗口。
     if cleanup.result in (_RESULT_FAILED, _RESULT_SKIPPED):
         _clear_stamp(target)
     else:

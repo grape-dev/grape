@@ -1,11 +1,3 @@
-"""Issue #6754：全新 SQLite 库无 user_accounts 旧表时，D32 迁移应按「无历史账号」正常结束。
-
-三类分支（隔离 SQLite 库）：
-1. 无旧表 + grape_accounts 可读 → run_migration 正常返回，不上抛；
-2. 旧表存在 → 原迁移逻辑执行，重复执行幂等（不产生重复账号）；
-3. 无旧表 + 目标表缺失 → 异常上抛（不得降级为成功）。
-另覆盖 _ensure_migrated_column 异常收敛：仅忽略「列已存在」类错误。
-"""
 import sqlite3
 import threading
 
@@ -49,7 +41,6 @@ _RELATED_EXTRA = {"issue": "scene_user_id", "binding_tickets": "original_user_id
 
 @pytest.fixture
 def d32(monkeypatch, tmp_path):
-    """隔离库：替换迁移脚本的 db / db_lock 模块全局。"""
     conn = sqlite3.connect(str(tmp_path / "d32.db"), check_same_thread=False)
     monkeypatch.setattr(mig, "db", conn)
     monkeypatch.setattr(mig, "db_lock", threading.RLock())
@@ -70,7 +61,6 @@ def _create_related_tables(conn):
 
 
 def test_fresh_install_no_legacy_table_skips(d32):
-    """分支 1：无 user_accounts 且 grape_accounts 可读 → 正常结束。"""
     _create_grape_accounts(d32)
     d32.execute("INSERT INTO grape_accounts (username) VALUES ('admin')")
     d32.commit()
@@ -83,7 +73,6 @@ def test_fresh_install_no_legacy_table_skips(d32):
 
 
 def test_legacy_table_migrates_and_idempotent(d32):
-    """分支 2：旧表存在 → 迁移正常执行；重复执行不产生重复账号。"""
     _create_grape_accounts(d32)
     _create_related_tables(d32)
     cols = ", ".join(x.split()[0] for x in _UA_COLUMNS)
@@ -108,7 +97,6 @@ def test_legacy_table_migrates_and_idempotent(d32):
 
 
 def test_fresh_install_without_target_table_raises(d32):
-    """分支 3：无旧表且目标表缺失 → 异常上抛（/readyz 依赖该失败标记）。"""
     d32.execute("CREATE TABLE unrelated (x INTEGER)")
     d32.commit()
     with pytest.raises(sqlite3.OperationalError):
@@ -116,7 +104,6 @@ def test_fresh_install_without_target_table_raises(d32):
 
 
 def test_ensure_migrated_column_ignores_only_duplicate(d32, monkeypatch):
-    """异常收敛：duplicate column 忽略；其余异常上抛。"""
     d32.execute(f"CREATE TABLE user_accounts ({', '.join(_UA_COLUMNS)})")
     d32.commit()
 

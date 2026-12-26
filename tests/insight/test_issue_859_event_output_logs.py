@@ -1,15 +1,3 @@
-"""Issue #859: _group_events_by_issue 的 output/logs 永不返回缺陷回归测试。
-
-覆盖：
-1. 事件含 structured_output/agent_logs → 分组结果 output/logs 非空且内容正确
-2. output 解析失败（非法 JSON）→ 不崩溃，回退 None
-3. logs 解析失败（非法 JSON）→ 不崩溃，回退 []
-4. 无 structured_output 的事件 → 不含 output 字段（向后兼容）
-5. entity_type='pull_request' 事件仍被过滤（回归 Issue #252）
-6. runtime/skill 字段取值正确（回归顺带缺陷：旧 SQL 缺列导致 runtime 取到
-   entity_type、skill 恒空）
-7. numbers 收窄参数仍生效
-"""
 import json
 import os
 import sys
@@ -38,7 +26,6 @@ def _clean():
 
 
 def _events_for(groups, ident):
-    """Issue #4341：桶键为 `<provider>:<ident>`，取值走单一助手（不再按裸编号取）。"""
     from src.domains.runtime.routes.issues import _issue_group_events
     return _issue_group_events(groups, [REPO], ident)
 
@@ -50,7 +37,6 @@ def _has_structured_col():
 
 def _seed_event(seq, issue_id="#859", entity_type="issue", status="completed",
                 structured_output=None, agent_logs=None, runtime="", skill=""):
-    """直接 INSERT 构造事件行（含 optional structured_output/agent_logs 原始文本）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -71,7 +57,6 @@ def _seed_event(seq, issue_id="#859", entity_type="issue", status="completed",
         db.commit()
 
 
-# ===== 1. output/logs 非空 =====
 
 class TestOutputLogsReturned:
     def test_output_and_logs_non_empty(self):
@@ -98,7 +83,6 @@ class TestOutputLogsReturned:
         assert ev["logs"][1]["data"]["tool"] == "read"
 
     def test_runtime_and_skill_correct(self):
-        """回归顺带缺陷：runtime/skill 取值正确（旧实现 runtime 取到 entity_type、skill 恒空）。"""
         from src.domains.runtime.routes.issues import _group_events_by_issue
         _seed_event(85902, runtime="hermes", skill="issue-skill")
         groups = _group_events_by_issue([REPO])
@@ -107,7 +91,6 @@ class TestOutputLogsReturned:
         assert ev["skill"] == "issue-skill"
 
 
-# ===== 2/3. 解析失败回退 =====
 
 class TestParseFallback:
     def test_invalid_output_json_falls_back_none(self):
@@ -140,7 +123,6 @@ class TestParseFallback:
         assert ev["logs"] == [{"type": "x"}]
 
 
-# ===== 4. 向后兼容：无 structured_output 的事件 =====
 
 class TestBackwardCompat:
     def test_event_without_structured_output_still_grouped(self):
@@ -152,7 +134,6 @@ class TestBackwardCompat:
         assert evs[0]["event_type"] == "issue_comment"
 
 
-# ===== 5. entity_type 过滤保留（Issue #252 回归） =====
 
 class TestEntityTypeFilter:
     def test_pr_events_excluded(self):
@@ -177,7 +158,6 @@ class TestEntityTypeFilter:
         assert evs[0]["output"]["conclusion"] == "issue-done"
 
 
-# ===== 6. numbers 收窄 =====
 
 class TestNumbersFilter:
     def test_numbers_clause(self):

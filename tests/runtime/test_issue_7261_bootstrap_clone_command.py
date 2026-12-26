@@ -1,8 +1,3 @@
-"""自举 clone 指令统一走平台卡派生的完整 URL。
-
-裸 `owner/repo.git` 会被 git 按本地相对路径解析并报 `repository does not exist`；
-两条指令形态都必须带完整 URL。
-"""
 from __future__ import annotations
 
 from src.domains.runtime.vcs import clone_endpoint as ce

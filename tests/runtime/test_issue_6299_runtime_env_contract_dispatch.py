@@ -1,15 +1,3 @@
-"""Issue #6299：派发侧 runtime env contract 补齐与分级校验。
-
-覆盖：
-1. `_create_direct_task` / `_create_failed_task` 的 agent_tasks 行落真实 event_type，
-   快照带 `GRAPE_TASK_ID`（告警可回溯）；
-2. `_runtime_contract_scope` 按显式 agent_type / 标签前缀分级：chat / autopilot 不再
-   产生 ISSUE 变量告警（不再用 ISSUE_NUMBER 推断 tier）；
-3. 契约缺失告警行带 task_id / issue_id / repo / backend / agent_type / event_type；
-4. `_inject_issue_pr_env` 卡片 id 解析失败时不再写空 `GRAPE_ISSUE_ID`，改快照标记；
-5. `build_task_env` 基线解析失败时 WARNING + 快照标记（不再静默吞异常）；
-6. 五后端（opencode/hermes/codearts/atomcode/aishell-dsh）issue 任务契约三变量齐备。
-"""
 import os
 import sys
 import uuid
@@ -21,10 +9,10 @@ ROOT = os.path.join(os.path.dirname(__file__), "../..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.pipeline import event_pipeline as ep  # noqa: E402
-from src.domains.runtime.engine.env_extra_security import decrypt_env_extra  # noqa: E402
-from src.domains.runtime.agents import executor as ex  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.pipeline import event_pipeline as ep
+from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+from src.domains.runtime.agents import executor as ex
 
 REPO = "gitcode:owner/test-6299-envcontract"
 REPO_LIKE = REPO + "%"
@@ -37,8 +25,6 @@ def _clean():
         c.execute("DELETE FROM agent_tasks WHERE repo_key LIKE ?", (REPO_LIKE,))
         c.execute("DELETE FROM devops_agent_session WHERE repo_key LIKE ?", (REPO_LIKE,))
         c.execute("DELETE FROM issue WHERE repo_key LIKE ?", (REPO_LIKE,))
-        # 集成用例（run_pipeline）会写事件/阶段/去重守卫：逐用例清空，避免
-        # active_vod 去重吞掉后续用例的派发（快照断言恒空）。
         for _tbl in ("events", "event_skipped", "event_active_guard", "issue_state"):
             c.execute(f"DELETE FROM {_tbl} WHERE repo_key LIKE ?", (REPO_LIKE,))
         db.commit()
@@ -73,7 +59,6 @@ def _env_extra_by_seq(seq):
     return decrypt_env_extra(row[0]) if row and row[0] else {}
 
 
-# ---------- 1) direct / failed 行落真实 event_type + 快照带 task_id ----------
 
 def test_direct_task_row_carries_real_event_type_and_task_id():
     _seed_session()
@@ -108,7 +93,6 @@ def test_failed_task_row_carries_real_event_type_and_task_id():
     assert env.get("GRAPE_TASK_ID") == row[0]
 
 
-# ---------- 2) 显式 agent_type 分级：chat / autopilot 不报 ISSUE_ID ----------
 
 def _warnings_for(env, event_type, label, backend="opencode"):
     warnings = []
@@ -141,12 +125,10 @@ def test_issue_agent_type_still_warns_all_issue_vars():
 
 
 def test_scope_does_not_downgrade_issue_task_without_issue_number():
-    """回归：派发侧丢号时不得把 issue 任务误当 chat 域（旧实现按 ISSUE_NUMBER 推断）。"""
     scope = ex._runtime_contract_scope({}, "issue_opened", agent_type="coding")
     assert "GRAPE_ISSUE_ID" in scope and "GRAPE_WORK_BRANCH" in scope
 
 
-# ---------- 3) 告警行结构化字段 ----------
 
 def test_contract_missing_warning_carries_structured_fields():
     text = _warnings_for(
@@ -159,7 +141,6 @@ def test_contract_missing_warning_carries_structured_fields():
         assert token in text, f"告警行缺少结构化字段 {token}"
 
 
-# ---------- 4) _inject_issue_pr_env 不写空 GRAPE_ISSUE_ID ----------
 
 def test_inject_issue_pr_env_skips_empty_card_id():
     env = {}
@@ -180,7 +161,6 @@ def test_inject_issue_pr_env_writes_resolved_card_id():
     assert env.get("GRAPE_ISSUE_ID") == "43601"
 
 
-# ---------- 5) build_task_env 基线解析失败：WARNING + 快照标记 ----------
 
 def test_build_task_env_marks_work_branch_resolve_failure(caplog):
     with patch("src.domains.runtime.engine.repogit._read_scene_work_branch",
@@ -194,7 +174,6 @@ def test_build_task_env_marks_work_branch_resolve_failure(caplog):
 
 
 def test_build_task_env_empty_work_branch_is_missing_not_failed():
-    """空返回 = 无基线配置（正常缺失），不得冒充 RESOLVE_FAILED（QA 复审判断项）。"""
     with patch("src.domains.runtime.engine.repogit._read_scene_work_branch", return_value=""):
         env = ep.build_task_env(REPO, "issue", "6299", account="alice")
     assert env.get("GRAPE_WORK_BRANCH_MISSING") == "1"
@@ -202,7 +181,6 @@ def test_build_task_env_empty_work_branch_is_missing_not_failed():
     assert "GRAPE_WORK_BRANCH" not in env
 
 
-# ---------- 6) 五后端 issue 任务契约三变量齐备 ----------
 
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_five_backends_issue_task_contract_complete(backend):
@@ -223,14 +201,8 @@ def test_five_backends_issue_task_contract_complete(backend):
     assert "GRAPE_ISSUE_ID" not in " ".join(warnings), f"{backend} 不应报 ISSUE_ID 缺失"
 
 
-# ---------- 7) enqueue 主路径快照 + 五后端子进程 env（QA 复审缺口） ----------
 
 def _run_issue_hook(work_branch="weekly-mys", work_branch_error=None):
-    """走 run_pipeline（Issue Hook）→ _enqueue_pipeline_task，捕获 enqueue_task 实参。
-
-    与 Spec Approach #1 对齐：断言的是派发主路径真正落 enqueue 的 env 快照
-    （而非手工构造 env），并用于模拟 worker 子进程 env 的契约补齐。
-    """
     import json as _json
     from contextlib import ExitStack
 
@@ -309,11 +281,6 @@ def test_enqueue_snapshot_empty_work_branch_is_missing_not_failed():
 
 
 def test_five_backends_snapshot_feeds_subprocess_contract_three_vars():
-    """验收：五后端 issue 任务 —— enqueue 快照 + worker 子进程 env 均含三变量。
-
-    快照取自 `_enqueue_pipeline_task` 真实入队实参；子进程 env 由 worker 同源的
-    `_apply_runtime_env_contract`（event_type 取任务行）补齐后断言。
-    """
     captured = _run_issue_hook()
     assert captured, "issue 事件应经 _enqueue_pipeline_task 入队"
     task = captured[-1]

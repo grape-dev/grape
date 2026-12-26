@@ -1,13 +1,3 @@
-"""Issue #5454：工具失败话术统一三段式 + 提问即进入等待确认。
-
-覆盖：
-- 三类原因（只读/受保护、权限不足、安全策略）归类 + 未归类兜底；
-- 用户侧三段式（对象/原因/≥2 动作）且不含工具名/原始错误码/内部路径；
-- 跨技能话术一致（同 payload 不同 tool 用户话术相等）；
-- 日志侧保留技术细节（工具名/原始错误码/原始路径/原始报错）；
-- 范围开关：chat/autopilot 保持原风格；
-- 等待确认载荷 + `declare_issue_awaiting_input` 落既有 awaiting_input 且幂等。
-"""
 import os
 import sys
 
@@ -179,7 +169,6 @@ class TestFailureSummaryIntegration:
 
 
 class TestFailureSummaryStructuredGate:
-    """Issue #5454 复审 Standards 1：普通未归类技术失败不得被误渲染成三段式（#494 兼容）。"""
 
     def test_built_payload_from_timeout_keeps_legacy(self):
         from src.domains.runtime.agents.failure_attribution import build_failure_payload
@@ -201,7 +190,6 @@ class TestFailureSummaryStructuredGate:
 
 
 class TestDualChannelNoFieldLoss:
-    """Issue #5454 复审 Standards 2：日志保留原始摘要，用户侧省略派生摘要、保留显式摘要。"""
 
     def test_log_keeps_derived_summary_user_omits_it(self):
         from src.domains.runtime.agents.failure_attribution import build_failure_payload
@@ -211,7 +199,6 @@ class TestDualChannelNoFieldLoss:
         assert "read-only file system" in log
         user = fp.render_user(payload)
         assert "src/app.py:7" in user
-        # 派生自原始报错的摘要不应作为「拟改内容」出现在用户侧括注
         assert "read-only file system" not in user
 
     def test_user_keeps_explicit_content_summary(self):
@@ -225,7 +212,6 @@ class TestDualChannelNoFieldLoss:
 
 
 class TestPermissionTextNo403:
-    """Issue #5454 复审 Standards 3：文本侧 403 不误判权限，仅机器码精确匹配。"""
 
     def test_path_with_403_not_permission(self):
         assert fp.classify_reason(message="edit src/issue403_handler.py:403: failed") == fp.REASON_UNCLASSIFIED
@@ -289,7 +275,6 @@ class TestDeclareAwaitingInput:
 
 
 class TestAwaitingInputResume:
-    """端到端：失败 → 落 awaiting_input → 用户回复 → 既有恢复分支回 processing。"""
 
     _REPO = "gitcode:org/test"
     _NUM = 5454
@@ -323,7 +308,6 @@ class TestAwaitingInputResume:
         res = declare_issue_awaiting_input(self._REPO, self._NUM, question, notify=False)
         assert res["changed"] is True
         assert self._status() == "awaiting_input"
-        # 用户回复评论 → event_pipeline 复用的既有恢复分支
         assert _resume_issue_waiting(self._REPO, self._NUM, preserve_review=True) is True
         assert self._status() == "processing"
 
@@ -332,13 +316,10 @@ class TestAwaitingInputResume:
         self._seed()
         payload = {"message": "unexpected syntax error"}
         assert fp.needs_user_decision(payload) is False
-        # 不满足判断条件时调用方不落等待态（保持 processing 原状）。
         assert self._status() == "processing"
-        # 显式缺省不调用；辅助断言 declare 仍只处理显式问题。
         assert declare_issue_awaiting_input(self._REPO, self._NUM, "", notify=False)["changed"] is False
 
 class TestWaitingReplySelection:
-    """Issue #5454 复审 Spec 2：用户回复所选分支由 event_pipeline 恢复分支消费。"""
 
     _REPO = "gitcode:org/test"
     _NUM = 5454
@@ -380,7 +361,6 @@ class TestWaitingReplySelection:
 
 
 class TestWorkerFailurePhrasing:
-    """Issue #5454 复审 Spec 1：worker/complete_task 失败收口也接入统一话术与等待确认。"""
 
     def test_worker_path_renders_and_declares_waiting(self, monkeypatch):
         from src.domains.runtime.engine import service as svc

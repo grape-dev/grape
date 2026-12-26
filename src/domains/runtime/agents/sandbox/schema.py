@@ -12,7 +12,6 @@ class TransientError(Exception):
     pass
 
 
-# 归 runtime 的沙箱表（唯一一张）。其余 6 张在 mgmt。
 _CLOUD_SANDBOXES_DDL = """CREATE TABLE IF NOT EXISTS grape_t_cloud_sandboxes (
     id TEXT PRIMARY KEY,
     issue_id VARCHAR(255) NOT NULL,
@@ -52,14 +51,13 @@ def ensure_sandbox_tables() -> None:
 
 
 def verify_sandbox_tables() -> list[str]:
-    from src.kernel.session_manager import db, db_lock
+    from src.kernel.bulk_read import reader
 
     missing: list[str] = []
-    with db_lock:
-        try:
-            cur = db.cursor()
+    try:
+        with reader("runtime") as cur:
             cur.execute("SELECT 1 FROM grape_t_cloud_sandboxes LIMIT 1")
             cur.fetchall()
-        except Exception:
-            missing.append("grape_t_cloud_sandboxes")
+    except Exception:
+        missing.append("grape_t_cloud_sandboxes")
     return missing

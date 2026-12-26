@@ -1,14 +1,3 @@
-"""IM 通知扇出（A4）回归测试：任务分配 / 待澄清 / 待审核 / 完成 → 全部已连接渠道。
-
-覆盖：
-  1. 多渠道都收到（RICH_CARD 渠道发卡片，无卡片渠道降级文本）
-  2. 离线渠道跳过，其余照发（一渠失败不影响其他渠）
-  3. 单渠失败重试后成功
-  4. 无 p2p 绑定 → 跳过并计数（不误发空 chat_id）
-  5. 同一事件去重（防 agent 重试风暴）
-  6. 文本降级登记 pending → 回数字接入任务会话
-  7. 找不到归属用户的 issue 事件 → 不发
-"""
 import asyncio
 import os
 import sys
@@ -72,7 +61,7 @@ def _run(coro):
 def _engine_all():
     return FakeEngine({
         "inst-feishu": FakeChannel(Capability.TEXT | Capability.RICH_CARD),
-        "inst-wechat": FakeChannel(Capability.TEXT),          # 微信：纯文本 + 编号
+        "inst-wechat": FakeChannel(Capability.TEXT),
         "inst-slack": FakeChannel(Capability.TEXT | Capability.RICH_CARD),
     })
 
@@ -92,10 +81,8 @@ def test_fanout_all_channels(monkeypatch):
         ch = eng.supervisor._channels[k][0]
         assert len(ch.sent) == 1, k
         assert ch.sent[0].chat_id in ("oc_fs", "o9_wx", "D0sl")
-    # 卡片渠道：raw_card 载荷
     fe = eng.supervisor._channels["inst-feishu"][0].sent[0]
     assert isinstance(fe.metadata.get("raw_card"), dict)
-    # 微信：文本降级 + 编号选项 + 登记 pending
     wx = eng.supervisor._channels["inst-wechat"][0].sent[0]
     assert not wx.metadata.get("raw_card")
     assert "1." in wx.text and ("回复数字" in wx.text or "进入任务会话" in wx.text)
@@ -106,7 +93,7 @@ def test_fanout_all_channels(monkeypatch):
 
 
 def test_offline_channel_skipped_others_delivered():
-    eng = FakeEngine({  # 企微没连上
+    eng = FakeEngine({
         "inst-wechat": FakeChannel(Capability.TEXT),
     })
     targets = [
@@ -185,5 +172,5 @@ def test_card_contains_issue_and_repo():
     from src.domains.runtime.im.channel.card import render_text
     txt = render_text(card)
     assert "#12" in txt and "owner/repo" in txt and "审核点" in txt
-    assert "task-open" in txt            # 动作命令提示保留
+    assert "task-open" in txt
     assert "gitcode.com/owner/repo/issues/12" in txt

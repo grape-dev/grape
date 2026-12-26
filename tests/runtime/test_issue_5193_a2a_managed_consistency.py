@@ -1,16 +1,3 @@
-"""Issue #5193：a2a status 与 a2a handoff 对同一仓库的托管判定/候选键归一必须一致。
-
-事故：对同一 repository 先 ``grape a2a handoff``（成功返回 seq），再以同值执行
-``grape a2a status`` 却被 ``HTTP 400 A2A_TARGET_NOT_MANAGED`` 拒绝——handoff 走了
-「可达性回退 + 事件落库」，而 status 只认 ``managed_repos`` 行，两侧判定分叉。
-
-覆盖验收：
-1. handoff 已受理过（候选键下有被受理 a2a 事件）的仓库，status 不再报
-   ``A2A_TARGET_NOT_MANAGED``，且能查到交办事件；
-2. status 与 handoff 复用同一 ``resolve_a2a_target`` 判定/候选键归一；
-3. 确实未托管的仓库，两侧返回一致的 ``A2A_TARGET_NOT_MANAGED``（候选键可解释）；
-4. 失败/跳过类事件不算「受理证据」。
-"""
 from __future__ import annotations
 
 import json
@@ -20,15 +7,15 @@ import pytest
 
 os.environ.setdefault("GRAPE_CREDENTIAL_KEYS", "dev:test")
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.domains.runtime.a2a_repo_scope import (  # noqa: E402
+from src.api.db_setup import init_database
+from src.domains.runtime.a2a_repo_scope import (
     RESOLUTION_SOURCE_EVENT_EVIDENCE,
     RepoKeyResolution,
     resolve_a2a_target,
 )
-from src.domains.runtime.event_store import append_event  # noqa: E402
-from src.kernel.repo_key import A2A_TARGET_NOT_MANAGED  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.runtime.event_store import append_event
+from src.kernel.repo_key import A2A_TARGET_NOT_MANAGED
+from src.kernel.session_manager import db, db_lock
 
 REPO = "owner/repo5193"
 REPO_KEY = "gitcode:owner/repo5193"
@@ -70,10 +57,8 @@ def _status(client, repository: str = REPO):
                       params={"repository": repository, "issue_number": ISSUE})
 
 
-# ── 1. 共用判定：受理事件 = 已知目标 ─────────────────────────────────────
 
 def test_event_evidence_resolves_previously_handed_off_repo():
-    """managed_repos 无行，但候选键下有被受理事件 → 视为已知，不再判未托管。"""
     seq = _seed_accepted_event()
     assert seq > 0
     res = resolve_a2a_target(REPO)
@@ -85,7 +70,6 @@ def test_event_evidence_resolves_previously_handed_off_repo():
 
 
 def test_failed_or_skipped_event_is_not_acceptance_evidence():
-    """失败/跳过/取消/超时/阻塞事件不代表交办成功 → 不构成托管证据，仍按未托管报错。"""
     for st in ("failed", "skipped", "cancelled", "timeout", "timeout_failed", "blocked"):
         _seed_accepted_event(status=st)
     res = resolve_a2a_target(REPO)
@@ -95,7 +79,6 @@ def test_failed_or_skipped_event_is_not_acceptance_evidence():
     assert err.attempted_keys and all(k.endswith(REPO) for k in err.attempted_keys)
 
 
-# ── 2. status 能查到 handoff 已受理的仓库事件 ──────────────────────────────
 
 def test_status_finds_event_for_handed_off_repo_without_managed_row(monkeypatch):
     _seed_accepted_event()
@@ -117,12 +100,6 @@ def test_status_finds_event_for_handed_off_repo_without_managed_row(monkeypatch)
 
 
 def test_status_real_jwt_channel_still_requires_managed_repo(monkeypatch):
-    """真实 JWT/API-Key 鉴权分支：未进 managed_repos 的仓库（即便有事件证据）→ 403。
-
-    受理事件证据只对携带该仓库 repo 作用域会话/bot token 的执行侧通道放行；
-    JWT/API-Key 用户级身份仍按 `get_managed_repos` 归属校验，防止任意登录用户
-    凭 owner/repo 猜键读取未注册仓库的历史交接（跨租户信息泄露）。
-    """
     _seed_accepted_event()
     from src.domains.runtime.routes import webhook
     from src.domains.mgmt import public as mgmt_public
@@ -138,7 +115,6 @@ def test_status_real_jwt_channel_still_requires_managed_repo(monkeypatch):
 
 
 def test_handoff_event_evidence_still_requires_reachability_probe(monkeypatch):
-    """写侧 handoff：即便有受理事件证据，仍需实时可达性探测，不放行已下线仓库。"""
     _seed_accepted_event()
     from src.domains.runtime.routes import webhook
     from src.domains.mgmt import public as mgmt_public
@@ -164,12 +140,10 @@ def test_handoff_event_evidence_still_requires_reachability_probe(monkeypatch):
     assert ei.value.detail["error_code"] == A2A_TARGET_NOT_MANAGED
 
 
-# ── 3. 真未托管：两侧一致报错 + 候选键可解释 ───────────────────────────────
 
 def test_unmanaged_repo_status_and_handoff_share_error_and_candidates(monkeypatch):
     from src.domains.runtime.routes import webhook
 
-    # status：未托管 + 无事件证据 → A2A_TARGET_NOT_MANAGED，带候选键
     monkeypatch.setattr(webhook, "_authorize_a2a",
                         lambda request, repo_key: {"user_id": 1, "username": "u"})
     from fastapi.testclient import TestClient
@@ -183,7 +157,6 @@ def test_unmanaged_repo_status_and_handoff_share_error_and_candidates(monkeypatc
     assert s_detail["error_code"] == A2A_TARGET_NOT_MANAGED
     assert s_detail["attempted_keys"]
 
-    # handoff：未认证 + 未托管 + 无事件证据 → 同一错误码
     import asyncio
 
     body = webhook.A2AHandoffBody(agent="coding", payload={
@@ -199,11 +172,9 @@ def test_unmanaged_repo_status_and_handoff_share_error_and_candidates(monkeypatc
     assert h_detail["error_code"] == A2A_TARGET_NOT_MANAGED
     assert h_detail["attempted_keys"]
 
-    # 两侧候选键归一一致（同一 owner/repo 的 provider 变体）
     assert set(s_detail["attempted_keys"]) == set(h_detail["attempted_keys"])
 
 
-# ── 4. 归一/回读：候选键即 RepoKeyResolution 的候选集（单一来源）──────────
 
 def test_status_attempted_keys_come_from_shared_resolution(monkeypatch):
     from src.domains.runtime.routes import webhook

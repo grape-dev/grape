@@ -1,10 +1,3 @@
-"""Issue #600：重派成功后流水线卡片状态不残留失败。
-
-覆盖：
-- UT-1 _mark_event_redispatched：原 failed 事件 → cancelled + 接管说明（不再残留失败态）
-- UT-2 重派接管后同 agent 新事件 completed → 节点状态随最新事件翻绿
-- UT-3 旧失败事件改标 cancelled 后不再参与失败聚合（statuses 无 3）
-"""
 import os, sys, json
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -38,7 +31,6 @@ def _get_event(seq):
         return c.fetchone()
 
 
-# UT-1：原 failed 事件经 _mark_event_redispatched → cancelled + 接管说明
 
 def test_mark_redispatched_converts_failed_to_cancelled():
     from src.domains.runtime.routes.events import _mark_event_redispatched
@@ -50,7 +42,6 @@ def test_mark_redispatched_converts_failed_to_cancelled():
     assert "接管" in (result or "")
 
 
-# UT-2：重派接管后（旧事件 cancelled + 新事件 completed），节点状态取最新事件 → completed
 
 def test_node_status_follows_latest_event_after_redispatch():
     from src.domains.runtime.pipeline_status import compute_node_statuses
@@ -64,10 +55,9 @@ def test_node_status_follows_latest_event_after_redispatch():
         {"seq": 9204, "agent_type": "qa", "status": "completed"},
     ]
     _, statuses = compute_node_statuses(nodes, events, current_stage="qa")
-    assert statuses == [2]  # completed，失败态不残留
+    assert statuses == [2]
 
 
-# UT-3：旧失败事件改标 cancelled 后不参与 any_failed 聚合
 
 def test_cancelled_superseded_event_not_counted_as_failed():
     from src.domains.runtime.pipeline_status import compute_node_statuses
@@ -76,7 +66,6 @@ def test_cancelled_superseded_event_not_counted_as_failed():
     ]
     _, statuses = compute_node_statuses([{"id": "qa"}], events, current_stage="qa")
     assert statuses == [3]
-    # 重派接管后：同 agent 仅剩 cancelled（无更新成功事件）→ 非失败
     events2 = [{"seq": 9205, "agent_type": "qa", "status": "cancelled"}]
     _, statuses2 = compute_node_statuses([{"id": "qa"}], events2, current_stage="qa")
     assert statuses2 == [4]

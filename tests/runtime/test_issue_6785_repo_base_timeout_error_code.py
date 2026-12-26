@@ -1,11 +1,3 @@
-"""Issue #6785：基线 fetch/clone 超时不得被随后的拒绝降级改写成工作区冲突码。
-
-生产形态：`ensure_repo_base` 的 fetch 超时先记 `GIT_FETCH_TIMEOUT`，随后回落到既有
-裸仓继续建树，`worktree add` 失败触发「拒绝降级」。
-
-不变式：阶段码（超时根因）必须存活，`worktree_failure_error` 与
-`worktree_failure_code` 同口径，且错误面全文不出现 `WORKSPACE_WORKTREE_CONFLICT`。
-"""
 import subprocess
 
 import pytest
@@ -57,7 +49,6 @@ def _tokens():
 
 
 def _prime_base(git_src):
-    """先建一次健康裸仓，使超时路径能回落到既有基线继续建树。"""
     assert repogit.ensure_repo_base(REPO)
 
 
@@ -94,8 +85,6 @@ def test_fetch_timeout_survives_worktree_refusal(monkeypatch, git_src):
     code = repogit.worktree_failure_code(REPO, issue_num="6785", agent_type="coding")
     assert code == repogit.GIT_FETCH_TIMEOUT, code
 
-    # 任务阻断结果同样只呈现超时码，failure_info 与 result_text 口径一致。
-    # 测试环境无凭据；模拟「凭据可用」以免阻断先落凭据归因（与 #3923 同法）。
     monkeypatch.setattr(repogit, "worktree_credential_error", lambda *a, **k: "")
     block = agent_mod.worktree_block_result("t_6785", REPO, issue_num="6785",
                                             agent_type="coding")

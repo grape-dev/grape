@@ -1,17 +1,3 @@
-"""Issue #6027：issues detail.pipeline.segments 状态滞后 + events list issue 参数别名。
-
-Seam（公开接口）：
-- `GET /api/issues/{owner}/{repo}/{number}`（issues_detail）与其 pipeline 段
-- `GET /api/issues/{owner}/{repo}/{number}/pipeline`（issues_pipeline）
-- `GET /api/events/{owner}/{repo}`（events_list）
-
-行为约定：
-- 跨域合并（archive event.json + live events 表）时，同一 seq **以 live 为权威**：
-  archive 快照的 `running` 不得覆盖 live 已落库的 `completed`/`failed`，同一 seq 只出一段。
-- 因此同一终态事件在 `issues detail.pipeline.segments[].status` 与 `events list` 中同值。
-- `events list` 的 `issue_number` 为 `issue` 的兼容别名（归一化/过滤口径等价）；
-  两者同传且归一后不一致 → 400。
-"""
 import os
 import sys
 
@@ -116,7 +102,6 @@ def _insert_event(issue_id, status="completed", agent="issue", event_type="a2a_e
 
 
 def _archive_with(seq, status):
-    """构造同 seq 的 archive 快照段（模拟写入时点仍 running 的档案）。"""
     return {
         "issue": {"number": int(NUM)},
         "summary": "stale archive snapshot",
@@ -156,11 +141,9 @@ class TestSegmentStatusAuthority:
                             lambda rk, num: _archive_with(seq, "running"))
         d = client.get(DETAIL_URL, headers=_headers).json()
         segs = [s for s in d["pipeline"]["segments"] if s["seq"] == seq]
-        # 同一 seq 只出一段（archive running 被 live completed 整体替换）
         assert len(segs) == 1
         assert segs[0]["status"] == "completed"
         assert segs[0]["seq_source"] == "live"
-        # 与 events list 同 seq 终态一致（修掉「detail running / events completed」滞后）
         assert segs[0]["status"] == _events_list_status(seq)
 
     def test_same_seq_failed_consistent_across_interfaces(self, monkeypatch):
@@ -197,7 +180,6 @@ class TestSegmentStatusAuthority:
 
 
 class TestSegmentSeqNormalization:
-    """Issue #6027 复审：archive 字符串 seq 与 live int seq 须归一去重。"""
 
     def test_string_archive_seq_merges_with_int_live_seq(self):
         from src.domains.runtime.routes.issues import _merge_live_authoritative_segments
@@ -232,7 +214,6 @@ class TestEventsIssueNumberAlias:
         a = _insert_event("#101", "completed")
         b = _insert_event("#101", "failed")
         _insert_event("#101", "completed", event_type="a2a_event")
-        # PR 关联事件（entity_type='pull_request'）应被 issue 过滤排除
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -250,7 +231,6 @@ class TestEventsIssueNumberAlias:
         d1, d2 = r1.json(), r2.json()
         assert d1["total"] == d2["total"]
         assert [e["seq"] for e in d1["events"]] == [e["seq"] for e in d2["events"]]
-        # 同口径：排除 entity_type='pull_request'（#101 共 4 行，PR 关联 1 行被剔除）
         assert d2["total"] == 3
 
     def test_alias_accepts_hash_forms(self):

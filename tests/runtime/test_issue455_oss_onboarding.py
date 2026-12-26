@@ -1,11 +1,3 @@
-"""Issue #455：0→1 安装引导（OSS 主线）改进 —— 测试。
-
-覆盖：
-- M1-① 启动版本检查（ensure_python_version < 3.10 显式退出）
-- M1-② 对外基址配置判定与告警（is_server_base_url_configured / get_server_base_url_warning / health 字段）
-- M1-④ SQLite 建表补齐 pipeline_instances + 清理存在性探测
-- M1-⑤ GitHub OAuth 落库读回校验（读不到账号/绑定 → 失败响应而非静默 302）
-"""
 
 import os
 
@@ -38,31 +30,27 @@ class TestPythonVersionCheck:
 
     def test_3_10_ok(self):
         from src.api.version_check import ensure_python_version
-        ensure_python_version(version_info=(3, 10, 0))  # 不抛异常
+        ensure_python_version(version_info=(3, 10, 0))
 
     def test_3_12_ok(self):
         from src.api.version_check import ensure_python_version
-        ensure_python_version(version_info=(3, 12, 1))  # 不抛异常
+        ensure_python_version(version_info=(3, 12, 1))
 
     def test_declared_min_is_310(self):
-        """requirements/README 声明下限与代码一致：>= 3.10"""
         from src.api.version_check import _MIN_PYTHON
         assert _MIN_PYTHON == (3, 10)
 
     def test_pyproject_declares_310(self):
-        """pyproject.toml requires-python 声明 >= 3.10（Issue #699 Phase 0: replaces requirements.txt）"""
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         with open(os.path.join(root, "pyproject.toml"), encoding="utf-8") as f:
             content = f.read()
         assert ">=3.10" in content or ">= 3.10" in content
 
     def test_doctor_rejects_39(self):
-        """scripts/doctor.py 对 3.9 判 error（阻断）"""
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         import importlib.util
         spec = importlib.util.spec_from_file_location(
             "doctor_preflight", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts", "doctor.py"))
-        # 仅静态断言函数文本包含 3.10 下限（避免高耦合 import doctor 全链路）
         with open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts", "doctor.py"), encoding="utf-8") as f:
             src = f.read()
         assert ">= 3.10" in src
@@ -97,7 +85,6 @@ class TestServerBaseUrl:
             assert is_server_base_url_configured() is True
 
     def test_health_reports_configuration(self):
-        """/api/health 返回 server_base_url_configured 字段"""
         with patch("src.kernel.config.read_server_config",
                    return_value={"server_base_url": "https://grape.example.com"}):
             r = client.get("/api/health")
@@ -118,10 +105,9 @@ class TestDbTables:
         from src.api import db_setup
         names = [n for n, _ in db_setup._NEW_TABLES]
         assert "pipeline_instances" in names
-        assert "issue_state" in names  # 被清理逻辑引用，确认在清单
+        assert "issue_state" in names
 
     def test_pipeline_instances_created(self):
-        """init_database 后表真实存在（新实例不再 'no such table'）"""
         with db_lock:
             rows = db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='pipeline_instances'").fetchall()
@@ -133,19 +119,17 @@ class TestDbTables:
         assert "repo_key" in cols
 
     def test_probe_existing_tables_skips_missing(self):
-        """清理探测：缺表不进入待删集合（降级不报错）"""
         from src.domains.runtime.onboarding import _probe_existing_tables
         conn = sqlite3.connect(":memory:")
         conn.execute("CREATE TABLE events (repo_key TEXT)")
         existing = _probe_existing_tables(conn.cursor())
         assert "events" in existing
-        assert "pipeline_instances" not in existing  # 内存库未建该表 → 探测应排除
+        assert "pipeline_instances" not in existing
 
     def test_cleanup_stale_repo_data_no_crash(self):
-        """真实测试库上清理流程完整执行不抛错（含 pipeline_instances/issue_state）"""
         from src.domains.runtime.onboarding import cleanup_stale_repo_data
         rk = f"gitcode:issue455-{uuid.uuid4().hex[:6]}"
-        cleanup_stale_repo_data(rk)  # 不应抛异常（缺表已降级/建表已补齐）
+        cleanup_stale_repo_data(rk)
 
 class _FakeReqResp:
     def __init__(self, payload: dict):
@@ -178,11 +162,9 @@ def _cleanup_gh(username: str, gid: str):
 
 class TestGithubOAuthReadback:
     def test_account_readback_failure_redirects_error(self):
-        """创建账号后读回不到 → 失败响应（302 oauth_error），不再静默登录"""
         uname = "gh_rb_" + uuid.uuid4().hex[:6]
         gid = _gid()
         state = _save_state("github")
-        # create_grape_account_oauth 返回 dict，但紧随其后的读回返回 None → 模拟落库无痕
         with patch("src.domains.mgmt.user.db.get_meta_value", return_value="x"), \
              patch("requests.post", return_value=_FakeReqResp({"access_token": "at", "refresh_token": "rt"})), \
              patch("requests.get", return_value=_FakeReqResp({"id": gid, "login": uname, "name": "新用户"})), \
@@ -195,7 +177,6 @@ class TestGithubOAuthReadback:
         assert "oauth_error" in r.headers.get("location", "")
 
     def test_binding_readback_failure_rolls_back_and_redirects_error(self):
-        """绑定写库后读回不到 → 回滚账号 + 失败响应"""
         uname = "gh_rb_bind_" + uuid.uuid4().hex[:6]
         gid = _gid()
         state = _save_state("github")
@@ -207,9 +188,7 @@ class TestGithubOAuthReadback:
              patch("src.domains.mgmt.routes.grape_auth.create_grape_account_oauth") as m_create, \
              patch("src.domains.mgmt.auth.grape_account_db.get_external_identity", return_value=None), \
              patch("src.domains.mgmt.routes.grape_auth.soft_delete_account") as m_rollback:
-            # 模拟账号真实创建成功（返回带 id），但绑定读回始终 None
             m_create.return_value = None
-            # 用真实 create_grape_account_oauth 写入（确保后续软删有对象），再让绑定读回失败
             from src.domains.mgmt.auth.grape_account_db import create_grape_account_oauth as _real_create
             _acc = _real_create(username=uname, email="", provider="github")
             assert _acc, "预置账号创建失败"
@@ -217,10 +196,9 @@ class TestGithubOAuthReadback:
             r = client.get("/api/auth/callback/github", params={"state": state, "code": "c"}, follow_redirects=False)
         assert r.status_code == 302
         assert "oauth_error" in r.headers.get("location", "")
-        m_rollback.assert_called_once()  # 绑定落库失败 → 回滚账号
+        m_rollback.assert_called_once()
 
     def test_success_github_auto_create_readback_ok(self):
-        """正常 GitHub 自动创建：读回通过 → 302 登录成功（exchange_code）"""
         uname = "gh_rb_ok_" + uuid.uuid4().hex[:6]
         gid = _gid()
         state = _save_state("github")
@@ -234,7 +212,6 @@ class TestGithubOAuthReadback:
         _cleanup_gh(uname, gid)
 
     def test_readback_only_for_github(self):
-        """GitCode 路径不受读回校验影响（保持原语义）"""
         uname = "gc_rb_" + uuid.uuid4().hex[:6]
         gid = _gid()
         state = _save_state("gitcode")
@@ -248,7 +225,6 @@ class TestGithubOAuthReadback:
         _cleanup_gh(uname, gid)
 
 class TestHost502Detail:
-    """_host_502_detail：上游上下文与可重试性标记"""
 
     def test_500_retryable(self):
         from src.domains.mgmt.routes.repos import _host_502_detail
@@ -288,35 +264,24 @@ class _FakeHostResp:
         pass
 
 class TestGithubHostPermissionPrecheck:
-    """GitHub 托管前归属/权限前置校验：403/404 明确返回，网络错误不阻断"""
 
     def _base_mocks(self, monkeypatch, invoke_precheck=True):
         import src.domains.mgmt.routes.repos as repos_mod
         monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url", lambda: "https://grape.topxtopx.com/webhook/gitcode")
         monkeypatch.setattr("src.api.session_store.ensure_default_agent_sessions", lambda *a, **k: None)
         if invoke_precheck:
-            # 模拟 with_oauth_token 真正调用 fn(token)（预检查使用同一刷新机制）
             monkeypatch.setattr("src.domains.mgmt.routes.repos.with_oauth_token",
                                 lambda user, provider, fn, *a, **k: fn("real_tok"))
         else:
             monkeypatch.setattr("src.domains.mgmt.routes.repos.with_oauth_token", lambda *a, **k: None)
         monkeypatch.setattr("src.domains.mgmt.user.db.get_global_github_bot_token", lambda: "")
         monkeypatch.setattr("src.domains.mgmt.user.db.get_global_github_bot_username", lambda: "")
-        # D85 迁移：旧符号 get_user_github_token_with_refresh 已统一为
-        # deps.get_user_token_for（S57/D30 provider 无关入口）；身份探测/网络缝
-        # 迁移点同步 mock（S62/D42 适配器端口 → repo_manager 网络函数）
         def _f(username, user_id=0, provider="gitcode"):
             return "gh_tok" if provider == "github" else "gc_tok"
         monkeypatch.setattr("src.domains.mgmt.routes.repos.get_user_token_for", _f)
         monkeypatch.setattr("src.api.deps.get_user_token_for", _f)
-        # 注意: 这组用例的语义就是"上游 403/404/网络错误"——异常必须从端口层
-        # （VCSProvider.get_user_login）穿透到 host_repo 的 RuntimeError 状态码
-        # 匹配（L1196-1207 → 403/404 明示）。repo_manager.get_user_*_login 会吞
-        # RuntimeError 返回空（→502），所以不能在那一层 mock 成功返回。
-        # 每个用例用 _upstream_error 覆写端口层异常。
         monkeypatch.setattr("src.domains.mgmt.user.repo_manager.setup_github_webhook", lambda *a, **k: 101)
         monkeypatch.setattr("src.domains.mgmt.user.repo_manager.find_existing_github_webhook", lambda *a, **k: None)
-        # host_repo 内局部 import repo_manager._github_req —— patch 模块属性生效
         return repos_mod
 
     def _host(self):
@@ -332,7 +297,6 @@ class TestGithubHostPermissionPrecheck:
 
     def test_upstream_403_returns_403_permission_denied(self, monkeypatch):
         self._base_mocks(monkeypatch)
-        # D85: 403/404 语义用例——异常从端口层抛（host_repo 状态码匹配依赖它）
         monkeypatch.setattr("src.domains.mgmt.vcs.GitHubProvider.get_user_login",
             lambda self, token: (_ for _ in ()).throw(RuntimeError("GitHub API GET https://api.github.com/user failed (403): Forbidden")))
         def _gh_req(method, url, token=""):
@@ -340,14 +304,10 @@ class TestGithubHostPermissionPrecheck:
         monkeypatch.setattr("src.domains.mgmt.user.repo_manager._github_req", _gh_req)
         r = self._host()
         assert r.status_code == 403, r.text
-        # D85 迁移注记: S62/D42 端口统一后 github 流并入通用 401/403 分支,
-        # error_code 从 PERMISSION_DENIED 演进为 TOKEN_PERMISSION_INSUFFICIENT
-        # (前端 repos.js L531 两个 code 均兼容, 契约兼容)
         assert r.json()["detail"]["error_code"] == "TOKEN_PERMISSION_INSUFFICIENT"
 
     def test_upstream_404_returns_404(self, monkeypatch):
         self._base_mocks(monkeypatch)
-        # D85: 404 语义——异常从端口层抛（host_repo 状态码匹配 → REPO_NOT_FOUND）
         monkeypatch.setattr("src.domains.mgmt.vcs.GitHubProvider.get_user_login",
             lambda self, token: (_ for _ in ()).throw(RuntimeError("GitHub API GET https://api.github.com/user failed (404): Not Found")))
 
@@ -363,11 +323,6 @@ class TestGithubHostPermissionPrecheck:
 
         def _gh_req(method, url, token=""):
             if url.endswith("/user"):
-                # D85 迁移注记: S62/D42 统一后归属判定 = current_user != owner 时走
-                # collaborators/permission 探测（旧实现另有 GET repos/{login}/{name}
-                # 归属跳, 已并入权限探测短路逻辑）。用例语义"登录者非 owner/非 admin":
-                # /user 返回登录者 OtherUser（≠ 仓库 owner Jason7602），权限探测
-                # 返回非 admin → 403 PERMISSION_DENIED
                 return {"login": "OtherUser"}
             return {"permission": "read", "role_name": ""}
         monkeypatch.setattr("src.domains.mgmt.user.repo_manager._github_req", _gh_req)
@@ -388,16 +343,12 @@ class TestGithubHostPermissionPrecheck:
 
     def test_network_error_does_not_block(self, monkeypatch):
         self._base_mocks(monkeypatch)
-        # D85 迁移注记: 网络类异常必须从端口层抛——repo_manager.get_user_github_login
-        # 会吞 RuntimeError 返回空（身份空 → 502），host 的"网络错 skip 放行"分支
-        # 收不到异常。端口层抛无状态码 RuntimeError → host 网络分支放行（issue455 语义）
         monkeypatch.setattr("src.domains.mgmt.vcs.GitHubProvider.get_user_login",
             lambda self, token: (_ for _ in ()).throw(RuntimeError("Cannot reach GitHub API: timed out")))
         r = self._host()
-        assert r.status_code == 200, r.text  # 网络类：无法确认权限，交由下游既有流程
+        assert r.status_code == 200, r.text
 
     def test_unknown_permission_does_not_block(self, monkeypatch):
-        """with_oauth_token 未产出权限信息（None）→ 不阻断既有流程（兼容老测试/降级）"""
         self._base_mocks(monkeypatch, invoke_precheck=False)
         r = self._host()
         assert r.status_code == 200, r.text
@@ -466,7 +417,6 @@ class TestRepogitRetry:
         assert m.call_count == 1
 
     def test_ensure_repo_base_uses_retry(self):
-        """拉取主路径（fetch）已切换到重试版本"""
         import inspect
         from src.domains.runtime.engine import repogit
         src = inspect.getsource(repogit.ensure_repo_base)
@@ -480,7 +430,7 @@ class TestWorkerPackageRetry:
             m.side_effect = [
                 _sp.CalledProcessError(128, ["git"], stderr="fatal: unable to access 'https://x': Failed to connect"),
                 _sp.CalledProcessError(128, ["git"], stderr="fatal: early EOF"),
-                None,  # 第三次成功
+                None,
             ]
             _git_retry(["clone", "https://x", "/tmp/x"], retries=3, base_delay=0)
         assert m.call_count == 3

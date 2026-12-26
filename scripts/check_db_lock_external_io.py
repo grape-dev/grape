@@ -1,42 +1,4 @@
 #!/usr/bin/env python3
-"""锁内外部分 IO 静态检查（Issue #4295，棘轮）。
-
-背景（Issue #4295 生产实证 2026-11-24 19:00–20:00）：``src/kernel/session_manager.py``
-的 ``db_lock`` 是**进程级单把 RLock**，全仓 ``with db_lock:`` 覆盖几乎所有 DB 路径。
-一旦某个临界区里做了外部 IO（VCS/GitCode 翻页、IM 通知投递、webhook 回帖），
-单请求就能把整个进程的 DB 访问串行化——现网实测：前台请求
-``owner=/api/issues/shawn1235/hello-skill`` 持有 99.90s，同期
-``POST /api/repos/host`` 两条 502（47.9s / 56.2s）。
-
-本脚本把「锁内不许做外部 IO」变成提交前就能失败的**门禁**，而不是等下一次 100s
-卡顿再抓 py-spy。两种临界区形态都要扫（含 ``db_lock`` 别名）：
-
-  1. ``with db_lock:`` 块体；
-  2. ``acquired = db_lock.acquire(timeout=...)`` 之后紧跟
-     ``try/except/finally: db_lock.release()`` 的显式形态
-     （如 ``src/domains/mgmt/pipeline_config.py:_get_scene_columns``）。
-
-块体内**不跨嵌套函数**地收集调用名，命中外部 IO 名单即报违规。
-
-判定名单是高精度的（只报确定的远程/进程外调用）：函数名或属性名包含
-``notify`` / ``vcs`` / ``gitcode`` / ``github`` / ``gitlab`` / ``feishu`` /
-``dingtalk`` / ``wecom`` / ``slack`` / ``telegram`` / ``webhook`` /
-``urlopen`` / ``requests`` / ``httpx`` / ``aiohttp`` / ``subprocess`` / ``_client``。
-
-已知局限（有意为之，宁漏不误报）：只做语句级结构分析，**不跨函数调用边界**追踪——
-「持锁后调用一个内部会做远程 IO 的普通 helper」不会被判违规（该 helper 若不自己
-持锁也不会被单独扫描到）。这类遗漏靠代码评审兜底，不靠放宽 token 名单。
-
-棘轮：存量违规记在 ``configs/db_lock_external_io_baseline.json``。新增即失败；
-清理后用 ``--update-baseline`` 收紧（与 ``scripts/check_async_blocking.py`` 同款做法）。
-本 PR 落地时整棵 ``src/`` 上是 **0 命中**，因此该基线文件**不存在、也不需要存在**；
-``--update-baseline`` 只在存量需要登记时生成它（0 命中不必提交一个空基线）。
-
-用法：
-  python3 scripts/check_db_lock_external_io.py                  # 检查（棘轮）
-  python3 scripts/check_db_lock_external_io.py --list           # 打印全部命中
-  python3 scripts/check_db_lock_external_io.py --update-baseline
-"""
 from __future__ import annotations
 
 import argparse
@@ -49,32 +11,24 @@ REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
 BASELINE = REPO / "configs" / "db_lock_external_io_baseline.json"
 
-# 锁实体名（无条件认定为全局 db_lock 或其同源互斥锁）
-# Issue #6865：把「锁内不得做外部 IO」从 db_lock 扩到仓库级/构建级/A2A drain 锁——
-# `_repo_lock(base)` 是带参上下文管理器（with 的 context_expr 是 Call），
-# `_build_lock` / `_crossproc_lock` 是构建互斥，`_A2A_DRAIN_LOCK` 是 A2A 排空互斥。
 LOCK_NAMES = {
     "db_lock", "_db_lock",
     "_repo_lock", "_build_lock", "_crossproc_lock", "_A2A_DRAIN_LOCK",
 }
-# 惯用的远程客户端变量名（`def f(client)` 这类入参没有"工厂赋值"可供绑定识别）
 IO_VAR_NAMES = frozenset({"client", "_client", "vcs", "_vcs", "vcs_client"})
 
-# 逐文件额外别名（`db, lock = _db()` 之类静态无法自证的形态，按文件登记）
 EXTRA_LOCK_ALIASES = {
-    "src/domains/mgmt/pipeline_config.py": {"lock"},  # _db() 返回 (db, db_lock)
+    "src/domains/mgmt/pipeline_config.py": {"lock"},
 }
 
-# 名字带外部 IO 关键词、但实现只碰本进程/本地文件（DDL 建表、DB 映射查询、纯函数）
-# 的符号白名单——按**完整点分名**登记，避免"名字像 IO"掩盖真正新引入的远程调用。
 LOCAL_ONLY_ALLOWLIST = frozenset({
-    "ensure_notify_outbox_schema",          # im/engine_wiring：notify outbox 表 DDL
-    "list_vcs_platforms",                   # vcs/platform_card：平台卡缓存（本地 configs）
-    "_get_gitcode_user_by_user_id",         # issues_center：um 身份列查询
-    "_mgmt_alerts.mapped_feishu_user_ids",  # mgmt public：unified_user_mapping 查询
-    "_policy.in_notify_window",             # alert_policy：纯函数
-    "_policy.parse_notify_window",          # alert_policy：纯函数
-    "_accounts.bind_feishu_mapping_row",    # mgmt public：映射表写入
+    "ensure_notify_outbox_schema",
+    "list_vcs_platforms",
+    "_get_gitcode_user_by_user_id",
+    "_mgmt_alerts.mapped_feishu_user_ids",
+    "_policy.in_notify_window",
+    "_policy.parse_notify_window",
+    "_accounts.bind_feishu_mapping_row",
 })
 
 EXTERNAL_IO_TOKENS = (
@@ -85,12 +39,6 @@ EXTERNAL_IO_TOKENS = (
 
 
 def _file_lock_aliases(tree: ast.AST, rel: str) -> set[str]:
-    """本文件里指向全局 db_lock 的绑定名（含 import 别名与 `X = db_lock`）。
-
-    不做"任何叫 lock 的变量都是 db_lock"的宽松判定——`with lock:` 在
-    ``src/api/deps.py`` 等处是**用户级 threading.Lock**，宽松判定会把正常代码
-    误报成"锁内外部 IO"，门禁随后会被放宽到失去意义。
-    """
     aliases = set(LOCK_NAMES) | set(EXTRA_LOCK_ALIASES.get(rel, set()))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -109,7 +57,6 @@ def _file_lock_aliases(tree: ast.AST, rel: str) -> set[str]:
 
 
 def _call_name(node: ast.Call) -> str:
-    """(dotted name)。``a.b.c()`` → "a.b.c"，``f()`` → "f"。"""
     f = node.func
     if isinstance(f, ast.Name):
         return f.id
@@ -125,7 +72,6 @@ def _call_name(node: ast.Call) -> str:
     return ".".join(reversed(parts))
 
 
-# DB 游标/连接本地方法：即使变量名像远程客户端，这些方法也不出进程
 DB_LOCAL_METHODS = frozenset({
     "fetchone", "fetchall", "fetchmany", "fetch", "execute", "executemany",
     "cursor", "close", "commit", "rollback", "description", "rowcount",
@@ -139,27 +85,17 @@ def _is_external_io(name: str, io_vars: frozenset[str] = frozenset()) -> bool:
     if parts[-1] in DB_LOCAL_METHODS:
         return False
     if io_vars and parts[0] in io_vars:
-        return True  # `client = _pr_vcs_client(...)` 后的 client.<any>() 都是远程调用
+        return True
     low = name.lower()
     return any(tok in low for tok in EXTERNAL_IO_TOKENS)
 
 
 def _is_client_factory(name: str) -> bool:
-    """``_pr_vcs_client(...)`` / ``get_vcs_client(...)`` 这类"造远程客户端"的调用。
-
-    只认工厂名（以 client/vcs 收尾），不认 ``client.list_issues()`` 这类方法调用——
-    否则 ``c = client.list_issues()`` 会把游标类变量也当远程客户端，误报 c.fetchone()。
-    """
     last = name.rsplit(".", 1)[-1].lower()
     return last.endswith("client") or last in ("get_vcs", "vcs")
 
 
 def _file_io_aliases(tree: ast.AST) -> frozenset[str]:
-    """本文件里"装着远程客户端"的变量名（`client = _pr_vcs_client(repo_key)`）。
-
-    名字本身不带关键词（``client.list_issues``），只靠 token 匹配会漏；绑定侧识别
-    才能把这类远程调用抓进"锁内外部 IO"。
-    """
     names: set[str] = set(IO_VAR_NAMES)
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
@@ -171,7 +107,6 @@ def _file_io_aliases(tree: ast.AST) -> frozenset[str]:
 
 
 class _Scanner(ast.NodeVisitor):
-    """收集 ``with db_lock:``（及 ``acquire()``+``try/finally`` 形态）块体内的外部 IO 调用。"""
 
     def __init__(self, path: str, lock_aliases: set[str],
                  io_vars: frozenset[str] = IO_VAR_NAMES,
@@ -188,20 +123,18 @@ class _Scanner(ast.NodeVisitor):
             return node.id in self.lock_aliases
         if isinstance(node, ast.Attribute):
             return node.attr in self.lock_aliases
-        # 带参上下文管理器形态：`with _repo_lock(base):` / `with _crossproc_lock():`
-        # 的 context_expr 是 Call，锁名在被调用函数上。
         if isinstance(node, ast.Call):
             return self._is_lock_expr(node.func)
         return False
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self.scope.append(node.name)
         self.generic_visit(node)
         self.scope.pop()
 
-    visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
+    visit_AsyncFunctionDef = visit_FunctionDef
 
-    def visit_With(self, node: ast.With) -> None:  # noqa: N802
+    def visit_With(self, node: ast.With) -> None:
         locked = any(self._is_lock_expr(item.context_expr) for item in node.items)
         if locked:
             body_calls: list[tuple[str, int]] = []
@@ -210,14 +143,7 @@ class _Scanner(ast.NodeVisitor):
             self._report(body_calls)
         self.generic_visit(node)
 
-    def visit_Try(self, node: ast.Try) -> None:  # noqa: N802
-        """``acquired = lock.acquire(...)`` + ``try/except/finally: lock.release()`` 形态。
-
-        ``src/domains/mgmt/pipeline_config.py:_get_scene_columns`` 就是这种写法（显式
-        timeout=30 的 acquire + try/finally release），只认 ``with`` 会把这类临界区漏掉。
-        判定：同一语句块里**先**出现 ``<lock>.acquire(...)``，随后紧跟 ``try`` 且其
-        ``finally`` 里 ``<lock>.release()`` → 该 try 的 body/orelse/handlers 都在锁内。
-        """
+    def visit_Try(self, node: ast.Try) -> None:
         released = _released_aliases(node.finalbody, self.lock_aliases)
         if released:
             armed: set[str] = set()
@@ -226,7 +152,7 @@ class _Scanner(ast.NodeVisitor):
                 block, idx = pos
                 for prev in block[:idx]:
                     armed |= _acquire_aliases(prev, released)
-            for stmt in node.body:  # 也接受 acquire 写在 try body 开头的形态
+            for stmt in node.body:
                 armed |= _acquire_aliases(stmt, released)
             if armed:
                 body_calls: list[tuple[str, int]] = []
@@ -249,7 +175,6 @@ class _Scanner(ast.NodeVisitor):
                 })
 
     def _collect(self, node: ast.AST, out: list[tuple[str, int]]) -> None:
-        """块体内收集调用名；不跨嵌套 def/async def（它们是独立函数，各自判定）。"""
         stack: list[ast.AST] = [node]
         while stack:
             cur = stack.pop()
@@ -263,7 +188,6 @@ class _Scanner(ast.NodeVisitor):
 
 
 def _statement_blocks(tree: ast.AST) -> dict[int, tuple[list, int]]:
-    """每条语句 → (所在语句列表, 下标)，用于判定「acquire 出现在 try 之前」。"""
     pos: dict[int, tuple[list, int]] = {}
     for node in ast.walk(tree):
         for field in ("body", "orelse", "finalbody"):
@@ -275,7 +199,6 @@ def _statement_blocks(tree: ast.AST) -> dict[int, tuple[list, int]]:
 
 
 def _lock_receiver(func: ast.expr, aliases: set[str]) -> str:
-    """``X.acquire()``/``X.release()`` 里 X 的别名（不在 aliases 里则空串）。"""
     if not isinstance(func, ast.Attribute):
         return ""
     base = func.value
@@ -308,7 +231,6 @@ def _released_aliases(stmts: list[ast.stmt], aliases: set[str]) -> set[str]:
 
 
 def _dedupe(violations: list[dict]) -> list[dict]:
-    """同一行同一调用可能同时被 ``with`` 与 ``try/finally`` 两条判定命中，去重后上报。"""
     seen: set[tuple[int, str]] = set()
     out: list[dict] = []
     for v in violations:
@@ -321,7 +243,6 @@ def _dedupe(violations: list[dict]) -> list[dict]:
 
 
 def scan_source(rel: str, source: str) -> list[dict]:
-    """扫描一段源码（测试用同一入口，保证 `_Scanner` 的两种判定形态都被覆盖）。"""
     tree = ast.parse(source)
     scanner = _Scanner(rel, _file_lock_aliases(tree, rel), _file_io_aliases(tree),
                        _statement_blocks(tree))
@@ -334,7 +255,7 @@ def scan_file(path: Path) -> list[dict]:
     try:
         source = path.read_text(encoding="utf-8")
         return scan_source(rel, source)
-    except (SyntaxError, UnicodeDecodeError) as e:  # pragma: no cover - 语法错误另有门禁
+    except (SyntaxError, UnicodeDecodeError) as e:
         print(f"[skip] {rel}: {e}", file=sys.stderr)
         return []
 
@@ -357,7 +278,7 @@ def load_baseline() -> dict[str, int]:
         return {}
     try:
         raw = json.loads(BASELINE.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):  # pragma: no cover
+    except (json.JSONDecodeError, OSError):
         return {}
     counts = raw.get("counts") or {}
     return {str(k): int(v) for k, v in counts.items()} if isinstance(counts, dict) else {}

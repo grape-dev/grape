@@ -1,0 +1,100 @@
+
+import logging
+import threading
+
+from src.kernel.agent_role_metrics import alias_hit_inc
+
+log = logging.getLogger(__name__)
+
+ROLE_ALIGNER, ROLE_PLANNER, ROLE_GENERATOR, ROLE_VALIDATOR, ROLE_RELEASER = (
+    "aligner", "planner", "generator", "validator", "releaser",
+)
+
+ROLES = (ROLE_ALIGNER, ROLE_PLANNER, ROLE_GENERATOR, ROLE_VALIDATOR, ROLE_RELEASER)
+
+_ROLE_ALIASES = {
+    "aligner": "aligner", "vod": "aligner", "sync": "aligner",
+    "planner": "planner", "issue": "planner", "plan": "planner",
+    "generator": "generator", "coding": "generator", "code": "generator",
+    "validator": "validator", "qa": "validator", "test": "validator", "qa_gate": "validator",
+    "releaser": "releaser", "sre": "releaser", "deploy": "releaser", "release": "releaser",
+}
+
+_LEGACY_ROLES = {
+    ROLE_ALIGNER: "vod",
+    ROLE_PLANNER: "issue",
+    ROLE_GENERATOR: "coding",
+    ROLE_VALIDATOR: "qa",
+    ROLE_RELEASER: "sre",
+}
+
+DEPLOY_TARGET = frozenset({ROLE_RELEASER})
+REPO_WRITERS = frozenset({ROLE_GENERATOR, ROLE_RELEASER})
+CONTEXT_CONSUMERS = frozenset({ROLE_ALIGNER, ROLE_PLANNER, ROLE_GENERATOR})
+REVIEW_OWNERS = frozenset(ROLES)
+ENTRY_ROLE = ROLE_ALIGNER
+RELEASE_EVIDENCE = ROLE_RELEASER
+REMEDIATION_ROLE = ROLE_GENERATOR
+NON_ROLE_AGENTS = ("chat", "auto", "org")
+
+_alias_hit_counts: dict[str, int] = {}
+_alias_hits_lock = threading.Lock()
+
+
+def alias_hit_snapshot() -> dict[str, int]:
+    with _alias_hits_lock:
+        return dict(_alias_hit_counts)
+
+
+def alias_hit_total() -> int:
+    with _alias_hits_lock:
+        return sum(_alias_hit_counts.values())
+
+
+def reset_alias_hits_for_tests() -> None:
+    with _alias_hits_lock:
+        _alias_hit_counts.clear()
+
+
+def _record_alias_hit(value: str, role: str) -> None:
+    with _alias_hits_lock:
+        count = _alias_hit_counts.get(value, 0) + 1
+        _alias_hit_counts[value] = count
+    alias_hit_inc(value, role)
+    first = count == 1
+    if not first and not log.isEnabledFor(logging.DEBUG):
+        return
+    extra = {"alias": value, "role": role, "hit_count": count}
+    if first:
+        log.info("agent_roles alias hit: %s -> %s", value, role, extra=extra)
+    else:
+        log.debug("agent_roles alias hit: %s -> %s", value, role, extra=extra)
+
+
+def to_role(value):
+    if not isinstance(value, str):
+        return value
+    role = _ROLE_ALIASES.get(value)
+    if role is None:
+        return value
+    if role != value:
+        _record_alias_hit(value, role)
+    return role
+
+
+def role_to_legacy(role):
+    if not isinstance(role, str):
+        return role
+    canonical = _ROLE_ALIASES.get(role, role)
+    return _LEGACY_ROLES.get(canonical, canonical)
+
+
+def is_deploy_target_node(node) -> bool:
+    if not isinstance(node, dict):
+        return False
+    tokens = " ".join(str(node.get(k) or "").lower()
+                      for k in ("id", "tag", "skill", "name"))
+    if "sre" in tokens or "deploy" in tokens:
+        return True
+    return any(to_role(str(node.get(k) or "").strip().lower()) in DEPLOY_TARGET
+               for k in ("id", "tag", "skill", "name"))

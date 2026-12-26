@@ -1,12 +1,3 @@
-"""Issue #4257：PR 评论一致性守卫不得把链路顺序 issue#<seq> 误判为其它 Issue。
-
-复现场景：评论正文描述 A2A 链路顺序
-`vod#25105 → issue#25107 → coding#25108`，旧守卫用 `issue#<数字>` 字面匹配，
-把 `issue#25107` 当正文主语，与当前任务 Issue 不同即 409 误拦截。
-
-收紧后：仅 `Issue #N` / `Issue N`（显式主语形态）参与断言，且先剔除
-`段名#序号` 链路引用；真正引用其它 Issue 的拦截语义不放宽。
-"""
 from fastapi.testclient import TestClient
 
 from src.api.main import app
@@ -26,7 +17,6 @@ def _user(**kw):
 
 
 def _wire(monkeypatch, task_issue=25107):
-    """记录上游调用，任务 Issue 固定可解析。"""
     calls = []
     monkeypatch.setattr(git_repo_api, "_vcs_req",
                         lambda *a, **k: calls.append((a, k)) or {"id": 999, "body": "ok"})
@@ -36,18 +26,14 @@ def _wire(monkeypatch, task_issue=25107):
     return calls
 
 
-# ---------- 单元：锚点解析 ----------
 
 def test_anchor_ignores_link_chain_only_body():
     assert release_guard.first_issue_anchor(CHAIN) is None
-    # 更长的连续链同样不产生锚点
     long_chain = "vod#1 → issue#2 → coding#3 → qa#4 → issue#5"
     assert release_guard.first_issue_anchor(long_chain) is None
 
 
 def test_anchor_accepts_explicit_subject_after_chain():
-    # Issue #4335：主语收窄为「开头行/标题行」——链路行是开头行但无锚点，
-    # 其后正文段落里的锚点是样例引用；显式主语须落在标题行才命中。
     body = CHAIN + "\n\n实现 Issue #25107：链路梳理"
     assert release_guard.first_issue_anchor(body) is None
     body = CHAIN + "\n\n# 实现 Issue #25107：链路梳理"
@@ -60,12 +46,10 @@ def test_anchor_accepts_issue_without_hash():
 
 
 def test_anchor_rejects_tight_segment_name_form():
-    # `issue#N` / `Issue#N` 属「段名#序号」紧邻形态，不是显式主语。
     assert release_guard.first_issue_anchor("issue#2085 链路引用") is None
     assert release_guard.first_issue_anchor("Issue#2085 链路引用") is None
 
 
-# ---------- 单元：条件断言三态 ----------
 
 def test_check_allows_link_chain_comment():
     ok, msg = release_guard.check_issue_consistency(
@@ -91,10 +75,8 @@ def test_check_allows_matching_subject_after_chain():
     assert ok, msg
 
 
-# ---------- 端点：PR 评论写回链路 ----------
 
 def test_pull_comment_with_link_chain_is_written(monkeypatch):
-    """验收①：含链路顺序引用的评论正常写入，不 409。"""
     calls = _wire(monkeypatch)
     app.dependency_overrides[get_current_user_or_api_key] = lambda: _user()
     try:
@@ -109,7 +91,6 @@ def test_pull_comment_with_link_chain_is_written(monkeypatch):
 
 
 def test_pull_comment_with_foreign_subject_still_blocked(monkeypatch):
-    """验收②：主语确为其它 Issue 时仍 409，拦截语义不放宽。"""
     calls = _wire(monkeypatch)
     app.dependency_overrides[get_current_user_or_api_key] = lambda: _user()
     try:
@@ -126,7 +107,6 @@ def test_pull_comment_with_foreign_subject_still_blocked(monkeypatch):
 
 
 def test_pull_comment_with_matching_subject_regression(monkeypatch):
-    """验收③：主语与当前任务 Issue 一致，既有行为回归不变。"""
     calls = _wire(monkeypatch)
     app.dependency_overrides[get_current_user_or_api_key] = lambda: _user()
     try:

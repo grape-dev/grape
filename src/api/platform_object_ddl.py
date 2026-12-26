@@ -1,13 +1,3 @@
-"""D109 平台对象模型建表 DDL（SQLite）。
-
-唯一来源：docs/weekly-09/multi-platform-decouple/d109-schema.sql（设计与迁移共用同一文本，
-避免两处漂移）。由 `src/api/db_setup.py` 的 register_migration("202611150007") 执行；
-ORM（models_platform_object.py）只做映射，不 create_all。
-
-MySQL 适配待办（D105d gate 机制）：本批按 SQLite 语法交付（当前部署 backend=sqlite）；
-切 MySQL 前需转换 —— `DEFAULT (datetime('now'))` → `DATETIME DEFAULT CURRENT_TIMESTAMP`，
-部分唯一索引（`WHERE is_default = 1`）→ 应用层守卫 + 触发器（MySQL 不支持带 WHERE 的部分索引）。
-"""
 from __future__ import annotations
 
 PLATFORM_OBJECT_DDL = """
@@ -117,16 +107,6 @@ CREATE TABLE IF NOT EXISTS grape_t_user_repo_platform_link (
 
 
 def iter_statements(ddl: str | None = None) -> list[str]:
-    """把 DDL 文本切成单条语句，供 `cursor.execute()` 逐条执行。
-
-    **不要用 `executescript`**：它是 sqlite3 专有 API，不经过 `mysql_compat`
-    的方言翻译层，MySQL 后端下会直接 1064。项目既有建表迁移一律逐条 execute
-    （db_setup.py:4788/5021），这里对齐同一写法。
-
-    P2-1：原实现按 `;` + 空白 + 换行的正则切分，**注释里出现"分号+换行"**就会把
-    注释尾巴拼进下一条语句（实测注入后切出 22 条碎片）。改为逐字符扫描：识别
-    `--` / `#` / `/* */` 注释与 ' " ` 引号，只有"语句态"下的分号才断句。
-    """
     text = PLATFORM_OBJECT_DDL if ddl is None else ddl
     out: list[str] = []
     buf: list[str] = []

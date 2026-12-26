@@ -1,13 +1,3 @@
-"""Issue #6618（PR #3620 第 2 轮复审 F6）：审计 JSONL 与路径事实必须同卷。
-
-四进程容器形态下写入方（worker）把沙箱审计写到 `/var/log/grape/`，读取方（mgmt）按
-发布在 `grape-data` 卷（`<data>/state/sandbox-audit-paths.json`）里的路径事实去读同一
-路径。容器之间不共享可写层：审计目录漏挂时写侧在容器本地盘 makedirs 成功、读侧父目录
-不存在，`/admin/sandbox/audit/{task_id}` 与 `/alerts` 恒 503 log_unreadable——错误形态
-可诊断，但本 Issue 在容器形态下仍拿不到记录。
-
-用例把编排当契约：卷清单与代码里的审计默认路径任一侧漂移即判红——这正是 F6 的成因。
-"""
 import os
 from pathlib import Path
 
@@ -25,7 +15,6 @@ def _compose() -> dict:
 
 
 def _mounts(spec: dict) -> dict:
-    """{容器内路径: 卷源}——bind mount 的源是宿主路径，命名卷的源是卷名。"""
     out = {}
     for entry in spec.get("volumes") or []:
         parts = str(entry).split(":")
@@ -34,7 +23,6 @@ def _mounts(spec: dict) -> dict:
 
 
 def _app_services() -> dict:
-    """应用容器 = 声明了 GRAPE_PROCESS_ROLE 的服务；nginx 只做反代，不读审计。"""
     out = {}
     for name, spec in (_compose().get("services") or {}).items():
         env = [str(e) for e in (spec.get("environment") or [])]
@@ -49,7 +37,6 @@ def _audit_dirs() -> set:
 
 @pytest.mark.parametrize("audit_dir", sorted(_audit_dirs()))
 def test_audit_default_dir_mounted_in_every_app_service(audit_dir):
-    """审计默认路径所在目录必须出现在每个应用容器的卷清单里。"""
     services = _app_services()
     assert services, "未识别到应用容器——GRAPE_PROCESS_ROLE 口径变化时本断言失去意义"
     for name, mounts in services.items():
@@ -60,7 +47,6 @@ def test_audit_default_dir_mounted_in_every_app_service(audit_dir):
 
 @pytest.mark.parametrize("audit_dir", sorted(_audit_dirs()))
 def test_audit_dir_on_its_own_named_volume(audit_dir):
-    """同卷共享，且不复用数据卷——审计文件不混进 `grape-data` 卷根。"""
     services = _app_services()
     doc = _compose()
     declared = doc.get("volumes") or {}

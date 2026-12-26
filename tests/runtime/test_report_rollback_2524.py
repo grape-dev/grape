@@ -1,15 +1,6 @@
-# -*- coding: utf-8 -*-
-"""Issue #2524 现场回归：上报落库失败时必须回滚，不能把事务/行锁挂在线程级连接上。
-
-三库独立后 worker/event 进程的 `_rt_db` 是 autocommit=False 的线程级连接；
-`report_messages` 一批最多 50 行、只在末尾 commit。半批失败若不回滚，
-已插入行的锁会一直被同线程复用，其它写要等满 innodb_lock_wait_timeout(50s)
-才 1205，完成回报随之丢失，事件被兜底收敛成 completed 且不再派发下一阶段。
-"""
 
 
 class _BoomCursor:
-    """命中 task_messages INSERT 即抛 1205；其它语句返回占位行。"""
 
     def __init__(self, boom: bool):
         self._boom = boom
@@ -43,7 +34,6 @@ class _FakeDb:
 
 
 def _fake_task():
-    # event_seq=0 → 跳过 events.agent_logs 落档，聚焦 task_messages 落库路径
     return {"repo_key": "gitcode:o/r", "event_seq": 0, "agent_type": "vod", "issue_id": ""}
 
 

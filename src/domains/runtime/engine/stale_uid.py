@@ -9,7 +9,6 @@ from src.kernel.config import log
 
 _LOCK = threading.Lock()
 _REPORTS: dict[tuple[str, int], dict[str, Any]] = {}
-# credential_id -> 心跳丢失分支最近一次 ERROR 时间戳（限频用）
 _LOST_LOG_AT: dict[int, float] = {}
 _LOST_TOTAL = 0
 _MAX_REPORTS = 10000
@@ -31,15 +30,6 @@ def retention_s() -> float:
         return 86400.0
 
 
-# prometheus 计数器（注册失败降级 None，不阻断请求路径；同名 Counter 重复
-# 注册抛 ValueError 的历史教训见 runtime.py `_relay_total` 注释——本模块是唯一
-# 定义点，tests 直接 import 本模块，不经第二处注册）。
-#
-# Issue #4000（合入 arch-weekly-11-ljt 后重新收敛）：本模块会在同一进程内被重新导入
-# （tests/conftest.py 的 sys.modules 逐用例隔离），而 insight registry 由会话级夹具
-# 提前载入、跨用例存活——第二次构造同名 collector 抛 DuplicateTimeseries，两个计数器
-# 都被置 None 且逐条 WARNING 溢到相邻用例的 caplog 断言里。构造成功后把对象挂在
-# registry 上做锚点，重导入直接复用同一个 collector：指标连续、告警不再复现。
 _STALE_UID_ANCHOR = "_grape_runtime_v2_stale_uid_total"
 _HEARTBEAT_LOST_ANCHOR = "_grape_runtime_v2_heartbeat_uid_lost_total"
 
@@ -56,28 +46,28 @@ def _obs_counter(anchor: str, name: str, doc: str, labels=None):
     _counter = Counter(name, doc, labels or [], registry=_reg)
     try:
         setattr(_reg, anchor, _counter)
-    except Exception as _anchor_e:  # noqa: BLE001 - 只读 registry 时不设锚点，退化为原行为
+    except Exception as _anchor_e:
         log.debug(f"obs counter anchor unavailable: {type(_anchor_e).__name__}: {_anchor_e}")
     return _counter
 
 
 _stale_uid_total = None
 _heartbeat_lost_total = None
-try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+try:
     _stale_uid_total = _obs_counter(
         _STALE_UID_ANCHOR,
         "grape_runtime_v2_stale_uid_total",
         "v2 stale engine_uid occurrences by source (claim resolve / heartbeat)",
         ["source"])
-except Exception as _e:  # noqa: BLE001
+except Exception as _e:
     _stale_uid_total = None
     log.warning(f"stale uid counter unavailable: {type(_e).__name__}: {_e}")
-try:  # pragma: no cover
+try:
     _heartbeat_lost_total = _obs_counter(
         _HEARTBEAT_LOST_ANCHOR,
         "grape_runtime_v2_heartbeat_uid_lost_total",
         "v2 heartbeats whose engine_uids were all stale with no runtime_ids fallback (dropped)")
-except Exception as _e2:  # noqa: BLE001
+except Exception as _e2:
     _heartbeat_lost_total = None
     log.warning(f"heartbeat lost counter unavailable: {type(_e2).__name__}: {_e2}")
 
@@ -123,7 +113,7 @@ def record_stale(uid: str, credential_id: int, source: str,
     if _stale_uid_total is not None:
         try:
             _stale_uid_total.labels(source=str(source)).inc()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
     return first_in_window
 
@@ -147,7 +137,7 @@ def record_heartbeat_lost(credential_id: int, message: str) -> None:
     if _heartbeat_lost_total is not None:
         try:
             _heartbeat_lost_total.inc()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
     if first_in_window:
         log.error(message)

@@ -1,10 +1,3 @@
-"""域拓扑自检的纯逻辑用例（不连库）。
-
-锁定三件事：
-1. 单库/共库拓扑（域库名相同或未声明）绝不告警、绝不拒绝启动；
-2. 三库拓扑缺 `GRAPE_DSN_<DOMAIN>` 必须 fail-closed（exit 6），且报错点名缺哪个；
-3. 显式 `GRAPE_CROSS_DOMAIN_STRICT=0` 可以放行（离线脚本/迁移期）。
-"""
 import pytest
 
 from src.kernel import domain_topology as topo
@@ -38,7 +31,7 @@ def test_single_db_topology_is_quiet(monkeypatch):
     assert topo.multi_db_mode() is False
     assert topo.missing_dsns() == []
     assert topo.wiring_problems() == []
-    topo.assert_cross_domain_wiring()          # 不抛
+    topo.assert_cross_domain_wiring()
 
 
 def test_three_db_missing_dsns_are_named(monkeypatch):
@@ -53,7 +46,7 @@ def test_three_db_missing_dsns_are_named(monkeypatch):
 def test_three_db_complete_wiring_passes(monkeypatch):
     _three_db(monkeypatch, with_dsn=("mgmt", "runtime", "insight"))
     assert topo.missing_dsns() == []
-    topo.assert_cross_domain_wiring()          # 不抛
+    topo.assert_cross_domain_wiring()
 
 
 def test_missing_dsn_refuses_to_start(monkeypatch):
@@ -66,12 +59,11 @@ def test_missing_dsn_refuses_to_start(monkeypatch):
 def test_strict_opt_out_allows_start(monkeypatch):
     _three_db(monkeypatch, with_dsn=("insight",))
     monkeypatch.setenv("GRAPE_CROSS_DOMAIN_STRICT", "0")
-    topo.assert_cross_domain_wiring()          # 放行（显式降级）
+    topo.assert_cross_domain_wiring()
 
 
 def test_own_domain_from_explicit_env(monkeypatch):
     _three_db(monkeypatch, with_dsn=("mgmt", "runtime", "insight"))
-    # 进程角色名（event/worker）不是域，显式值非法时回落到库名反查
     monkeypatch.setenv("GRAPE_PROCESS_DOMAIN", "event")
     assert topo.own_domain() == "insight"
     monkeypatch.setenv("GRAPE_PROCESS_DOMAIN", "runtime")

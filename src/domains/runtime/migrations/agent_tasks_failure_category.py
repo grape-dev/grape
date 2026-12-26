@@ -1,11 +1,3 @@
-"""agent_tasks.failure_category 补列（登记式迁移 202612040004，Issue #4888）。
-
-价值：健康分聚合需要区分「沙箱平台限流/资源耗尽」与「引擎自身失败」。历史污染行
-（17953/17954）没有失败类别列，只能靠 events.failure_info 结构化证据一次性订正并
-标记类别；运行期也用它防止业务失败被错误排除。
-
-幂等：`_ensure_column` 先探列；post_check 断言列存在才盖章。
-"""
 from __future__ import annotations
 
 TABLE = "agent_tasks"

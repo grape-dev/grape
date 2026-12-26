@@ -1,18 +1,3 @@
-"""Issue #7400：900s unclaimed 判死前的服务端定向挑单补偿与 tag 映射空集归因。
-
-覆盖 Spec 验收：
-1. 显式池 unclaimed → 服务端投递 bound-claim 身份（task_id + event_seq），任务仍
-   queued；目标引擎据此原子认领后进入 running（补偿不代替引擎认领，避免悬空）；
-2. selector 显式池同语义；
-3. 多主控只一方认领成功（任务已离开 queued 时补偿不覆盖归属）；
-4. tag→引擎映射空集归因为 tag_map_empty（capability_mismatch 家族），不落 unclaimed、
-   不授予 unclaimed 宽限，并计入 grape_task_pool_tag_empty_total；
-4b. selector 轨在物理可达性检查返回 False（池内无该 tag 引擎）时同样按 tag_map_empty
-   归因并计数——归因不得停留在仅可达分支；
-5. 宽限失败文案两态可辨（授予含 [unclaimed_grace]，用尽含 [unclaimed_grace] exhausted）；
-6. auto 绑定不在服务端补偿范围（仍走 claimer 兜底/宽限）；
-7. tag_map_empty 在健康分不达标路径（_fail_task_pool_unreachable）同样计数并归因。
-"""
 import asyncio
 import json
 import os
@@ -25,7 +10,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 SID = "is7400"
 EVT_BASE = 74000
@@ -116,7 +101,6 @@ def _take_wake(rid: int) -> list[dict]:
     return lc.take_directed_wake([rid])
 
 
-# ===== 1. 显式池 unclaimed → 投递 bound-claim 身份，引擎认领后进入 running =====
 
 def test_explicit_pool_unclaimed_delivers_bound_claim(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -133,14 +117,12 @@ def test_explicit_pool_unclaimed_delivers_bound_claim(monkeypatch):
         f"服务端补偿不得代替引擎认领（认领后无执行器会悬空），实际 {status}")
     assert int(rid or 0) == 0
 
-    # 补偿把 expected 身份投递给目标引擎（本机 claimer / 远端心跳消费）。
     wakes = _take_wake(74001)
     assert wakes, "显式池空闲时应向目标引擎投递 bound claim 请求"
     assert wakes[0]["task_id"] == "t_i7400_claim"
     assert wakes[0]["event_seq"] == EVT_BASE + 1
     assert wakes[0]["tag"] == "coding"
 
-    # 引擎按投递的身份自行 bound claim → 原子认领成功、进入 running。
     claimed = svc.claim_by_tag("coding", 74001,
                                expected_task_id=wakes[0]["task_id"],
                                expected_event_seq=wakes[0]["event_seq"])
@@ -150,7 +132,6 @@ def test_explicit_pool_unclaimed_delivers_bound_claim(monkeypatch):
     assert int(rid or 0) == 74001
 
 
-# ===== 2. selector 显式池同语义 =====
 
 def test_selector_pool_unclaimed_delivers_bound_claim(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -171,7 +152,6 @@ def test_selector_pool_unclaimed_delivers_bound_claim(monkeypatch):
     assert wakes[0]["event_seq"] == EVT_BASE + 2
 
 
-# ===== 3. 多主控单赢：已被他方认领后补偿不再改写归属 =====
 
 def test_server_claim_compensation_does_not_override_existing_claim(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -182,7 +162,6 @@ def test_server_claim_compensation_does_not_override_existing_claim(monkeypatch)
     _mk_task("t_i7400_race", ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
              pool=[74003, 74004], tag="coding", seq=EVT_BASE + 3)
 
-    # 另一主控先以绑定认领赢下任务。
     got = svc.claim_by_tag("coding", 74003, expected_task_id="t_i7400_race",
                            expected_event_seq=EVT_BASE + 3)
     assert got and got["id"] == "t_i7400_race"
@@ -196,14 +175,12 @@ def test_server_claim_compensation_does_not_override_existing_claim(monkeypatch)
     assert int(rid or 0) == 74003, f"补偿不得覆盖已赢的归属，实际 {rid!r}"
 
 
-# ===== 4. tag→引擎映射空集：tag_map_empty + 指标，不落 unclaimed =====
 
 def test_tag_map_empty_attribution_and_metric(monkeypatch):
     from src.domains.runtime.engine import service as svc
     from src.domains.insight import observability as obs
 
     _healthy(monkeypatch)
-    # 池内引擎只有 qa 能力，任务要 coding → 数学空集。
     _mk_engine(74005, tag="qa")
     _mk_task("t_i7400_tag_empty", ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
              pool=[74005], tag="coding", seq=EVT_BASE + 4)
@@ -228,15 +205,12 @@ def test_tag_map_empty_attribution_and_metric(monkeypatch):
         f"tag_empty 指标应自增一次，before={before} after={after}")
 
 
-# ===== 4b. selector 轨 tag 能力空集：不可达路径同样计数并归因 tag_map_empty =====
 
 def test_selector_tag_map_empty_attribution_and_metric(monkeypatch):
     from src.domains.runtime.engine import service as svc
     from src.domains.insight import observability as obs
 
     _healthy(monkeypatch)
-    # selector 池内引擎只有 qa 能力，任务标签 coding → 映射空集。此时
-    # _check_pool_selector_reachable 返回 False，归因必须走不可达路径而非可达分支。
     _mk_engine(74011, tag="qa")
     _mk_task("t_i7400_sel_tag_empty", ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
              selector={"tags": ["qa"]}, tag="coding", seq=EVT_BASE + 10)
@@ -256,13 +230,11 @@ def test_selector_tag_map_empty_attribution_and_metric(monkeypatch):
         f"selector tag_empty 指标应自增一次，before={before} after={after}")
 
 
-# ===== 5. 宽限授予/用尽两态可辨，900s/120s 常量不下调 =====
 
 def test_grace_states_distinguishable_and_window_unchanged(monkeypatch):
     from src.domains.runtime.engine import service as svc
 
     _healthy(monkeypatch)
-    # 隔离服务端补偿，覆盖宽限两态文案（补偿关闭时仍可回到既有宽限/判死链）。
     monkeypatch.setattr(svc, "_SERVER_CLAIM_COMPENSATION_ENABLED", False)
     _mk_engine(74006, tag="coding")
     _mk_task("t_i7400_grace", ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
@@ -283,7 +255,6 @@ def test_grace_states_distinguishable_and_window_unchanged(monkeypatch):
     assert int(os.environ.get("HEALTH_STALE_QUEUED_GRACE_SECONDS", "120")) == 120
 
 
-# ===== 6. auto 绑定不在服务端补偿范围 =====
 
 def test_auto_pool_not_server_compensated(monkeypatch):
     from src.domains.runtime.engine import service as svc
@@ -301,7 +272,6 @@ def test_auto_pool_not_server_compensated(monkeypatch):
     assert _take_wake(74007) == [], "auto 绑定不发生定向 bound claim"
 
 
-# ===== 7. 定向 bound-claim 登记一次性消费 =====
 
 def test_directed_wake_registry_roundtrip():
     from src.domains.runtime.engine import local_claimer as lc
@@ -316,13 +286,11 @@ def test_directed_wake_registry_roundtrip():
     assert lc.take_directed_wake([74008]) == [], "同一唤醒只应下发一次"
 
 
-# ===== 8. 显式池补偿不受广播开关限制（bound claim 对号入座） =====
 
 def test_explicit_compensation_ignores_broadcast_switch(monkeypatch):
     from src.domains.runtime.engine import service as svc
 
     _healthy(monkeypatch)
-    # 广播关闭但仍在显式集合内、有空槽：定向 bound claim 不受开关影响。
     _mk_engine(74009, tag="coding", broadcast=0)
     _mk_task("t_i7400_off", ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
              pool=[74009], tag="coding", seq=EVT_BASE + 7)
@@ -344,15 +312,12 @@ def test_explicit_compensation_ignores_broadcast_switch(monkeypatch):
     assert int(rid or 0) == 74009
 
 
-# ===== 9. 健康分不达标路径同样计数并归因 tag_map_empty =====
 
 def test_tag_map_empty_on_unreachable_path_counts_metric(monkeypatch):
     from src.domains.runtime.engine import service as svc
     from src.domains.insight import observability as obs
     import src.domains.runtime.engine.health_scorer as hs
 
-    # 健康分不达标 → 走 _fail_task_pool_unreachable / _fail_task_pool_unhealthy 路径，
-    # 而非 unclaimed 宽限链；tag 仍为空集，必须同样计数并归因。
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: False, raising=False)
     _mk_engine(74010, tag="qa", healthy=1)
     _mk_task("t_i7400_unreach_empty", ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
@@ -369,7 +334,6 @@ def test_tag_map_empty_on_unreachable_path_counts_metric(monkeypatch):
     after = obs.registry.get_sample_value("grape_task_pool_tag_empty_total", labels) or 0
     assert after == before + 1, f"tag_empty 指标应自增一次，before={before} after={after}"
 
-# ===== 10. worker 消费心跳下发的 wake_claims：自行 bound claim 并进入执行链 =====
 
 class TestWorkerDirectedBoundClaim:
     def test_heartbeat_wake_claims_trigger_bound_claim_and_execution(self):

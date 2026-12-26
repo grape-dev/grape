@@ -1,13 +1,3 @@
-"""Issue #4767：env 组装（LLM 凭据注入）异常处理拆分。
-
-覆盖（对应 AC1–AC4）：
-- AC1：组装异常时结构化记录含 task_id + 异常类名 + 子阶段（log.error +
-  report_messages 落 task_messages，可按 task_id 检索）；
-- AC2：返回 error_code 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*；
-  error_code 随 fail 上报回填 worker 终态 task_errors / failure_info；
-- AC3：真缺凭据路径用户文案与行为不变（仅新增 error_code 字段）；
-- AC4：断言不依赖具体异常文案（不匹配整段 message，只断言关键结构字段）。
-"""
 import hashlib
 import json
 import os
@@ -34,11 +24,6 @@ def _seed_session_and_runtime(repo_key="gitcode:issue4767/r", agent_type="coding
             "INSERT OR REPLACE INTO devops_agent_session (id, repo_key, agent_type, status, skill) "
             "VALUES (?,?,?,?,'i4767skill')",
             (sid, repo_key, agent_type, "idle"))
-        # #4422 在同 PR 后期给 runtime_task_env 挂了 ensure_task_access 凭据归属闸
-        # （runtime 锚：agent_runtimes.credential_id == 调用 credential_id）。
-        # 本套用例写得更早、调用侧固定 credential_id=1，必须同步播种 id=1 的
-        # runtime_credentials 行并把 runtime 行锚到它，否则 fail-closed 404
-        # （credential_not_found），组装分支根本走不到。
         c.execute(
             "INSERT OR IGNORE INTO runtime_credentials (id, token_hash, name, scope, owner_name, owner_id) "
             "VALUES (1, ?, 'i4767cred', 'global', '', '')",
@@ -54,11 +39,6 @@ def _seed_session_and_runtime(repo_key="gitcode:issue4767/r", agent_type="coding
 
 def _new_task(repo_key="gitcode:issue4767/r", agent_type="coding", user_id=0,
               status="queued"):
-    """建任务；status="running" 模拟 worker 已 claim（fail 上报的真实前置状态）。
-
-    fail_task 对 queued 任务有 #4888 迟到上报幂等保护（queued 非终态，不得被
-    迟到的 worker failed 上报覆写），因此验证失败回填必须先把任务推进到 running。
-    """
     sid, rid = _seed_session_and_runtime(repo_key, agent_type)
     tid = enqueue_task(
         agent_session_id=sid, runtime_id=rid, prompt="p", cwd=".",
@@ -78,17 +58,14 @@ def _cleanup(task_ids):
         for tid in task_ids:
             c.execute("DELETE FROM agent_tasks WHERE id=?", (tid,))
             c.execute("DELETE FROM task_messages WHERE task_id=?", (tid,))
-        # 同步清掉播种凭据（name 兜底防误删他用例同 id 行）
         c.execute("DELETE FROM runtime_credentials WHERE id=1 AND name='i4767cred'")
         db.commit()
 
 
-# runtime_task_env 现走 select_llm_cred_ex（返回 (row, source)），patch 目标必须同步。
 SELECTOR = "src.domains.runtime.agents.sandbox.llm_cred_selector.select_llm_cred_ex"
 
 
 class TestEnvAssemblyInternalError:
-    """AC1/AC2：非 db-lock 组装异常 → env_error + ENV_ASSEMBLY_INTERNAL。"""
 
     def test_internal_error_returns_env_error_code_and_structured_record(self, monkeypatch):
         from src.domains.runtime.routes.runtime import runtime_task_env, ENV_ASSEMBLY_INTERNAL
@@ -97,15 +74,12 @@ class TestEnvAssemblyInternalError:
             with patch(SELECTOR, side_effect=ValueError("boom-i4767")) as _sel, \
                  patch("src.domains.runtime.engine.service.report_messages") as _rep:
                 got = runtime_task_env(tid, credential_id=1)
-            # AC2：error_code 语义拆分
             assert got.get("llm_cred_missing") is True
             assert got.get("llm_cred_source") == "env_error"
             assert got.get("env_error") is True
             assert got.get("error_code") == ENV_ASSEMBLY_INTERNAL
-            # AC3（反证）：用户文案不再伪装成「凭据不可读/缺失指引」
             assert "缺少 LLM 凭据" not in got.get("llm_cred_hint", "")
-            assert _sel.call_count == 1  # INTERNAL 不重试，快速失败
-            # AC1：结构化记录含 task_id + 异常类名 + 子阶段
+            assert _sel.call_count == 1
             assert _rep.call_count >= 1
             _data = str(_rep.call_args)
             assert tid in _data
@@ -117,7 +91,6 @@ class TestEnvAssemblyInternalError:
 
 
 class TestEnvAssemblyDbLock:
-    """AC2：db_lock 超时 → ENV_ASSEMBLY_DB_LOCK + 一次短退避重试。"""
 
     def test_db_lock_retry_then_fail(self, monkeypatch):
         from src.domains.runtime.routes.runtime import runtime_task_env, ENV_ASSEMBLY_DB_LOCK
@@ -129,12 +102,11 @@ class TestEnvAssemblyDbLock:
                 got = runtime_task_env(tid, credential_id=1)
             assert got.get("env_error") is True
             assert got.get("error_code") == ENV_ASSEMBLY_DB_LOCK
-            assert _sel.call_count == 2  # 一次短退避重试后再判失败
+            assert _sel.call_count == 2
         finally:
             _cleanup([tid])
 
     def test_db_lock_retry_recovers(self, monkeypatch):
-        """瞬态 db lock 重试成功 → 就地消化，env 正常返回（不判 failed）。"""
         from src.domains.runtime.routes.runtime import runtime_task_env
         monkeypatch.setenv("GRAPE_ENV_ASSEMBLY_RETRY_BACKOFF_SECONDS", "0")
         tid = _new_task()
@@ -159,7 +131,6 @@ class TestEnvAssemblyDbLock:
 
 
 class TestTrueMissingCredPathUnchanged:
-    """AC3：真缺凭据路径（source=user/repo）用户文案与行为不变。"""
 
     def test_missing_cred_payload_keeps_hint_and_adds_error_code(self):
         from src.domains.runtime.routes.runtime import runtime_task_env, LLM_CRED_MISSING
@@ -171,7 +142,6 @@ class TestTrueMissingCredPathUnchanged:
             assert got.get("llm_cred_source") == "user"
             assert got.get("error_code") == LLM_CRED_MISSING
             assert "env_error" not in got
-            # 文案与行为不变：仍是指引 hint（AC3）
             assert got.get("llm_cred_hint", "").startswith("缺少 LLM 凭据：该任务使用")
             assert "请在【" in got.get("llm_cred_hint", "")
         finally:
@@ -179,7 +149,6 @@ class TestTrueMissingCredPathUnchanged:
 
 
 class TestErrorCodeBackfillOnFail:
-    """AC2：error_code 回填 worker 终态 task_errors / failure_info。"""
 
     def test_fail_task_writes_error_code_into_task_errors(self):
         tid = _new_task(status="running")
@@ -210,7 +179,6 @@ class TestErrorCodeBackfillOnFail:
 
 
 class TestFailureInfoErrorCodeRoundtrip:
-    """AC2：failure_info 构造/解析/收尾链路保留 error_code（events detail 可区分）。"""
 
     def test_build_parse_finalize_preserve_error_code(self):
         from src.domains.runtime.agents.failure_info import (
@@ -231,7 +199,6 @@ class TestFailureInfoErrorCodeRoundtrip:
 
 
 class TestEnvAssemblyDiagnosticsWiring:
-    """合并 #4783 后的回归守卫：子阶段透传 + 列探测空结果不落缓存。"""
 
     def test_get_task_env_full_passes_env_assembly_stage(self):
         from src.domains.runtime.engine.client import RuntimeClient

@@ -8,10 +8,6 @@ _KNOWN_SCOPES = ("global", "user", "repo")
 
 def derive_agent_tags(engine_name: str, cred_scope: str, scene_tags,
                         engine_type: str = "") -> list:
-    # ``all`` is the explicit wildcard role: a freshly registered engine has no
-    # role rows beyond derived tags, and claim layer ① requires either its
-    # agent_type or ``all``. Without this row a user-level worker is online but
-    # can never claim its first pipeline task.
     tags = ["all"]
     name = ((engine_type or "") or engine_name or "").strip().lower()
     if name:
@@ -40,12 +36,6 @@ def derive_agent_tags(engine_name: str, cred_scope: str, scene_tags,
 
 
 def _upsert_capability(c, rid: int, tag: str, now: str, engine_uid: str) -> None:
-    """写一条派生 capability；重复键用 upsert，不产生 Duplicate entry WARNING。
-
-    ``engine_capabilities`` 的唯一键是 (runtime_id, tag)。旧实现对 ``all``（无冒号）
-    只 DELETE 冒号行、再无条件 INSERT——第二次心跳就撞 ``<rid>-all`` 唯一键，
-    每轮一条 WARNING。这里按方言 upsert；SQLite 用 INSERT OR REPLACE（幂等）。
-    """
     from src.kernel.mysql_compat import get_db_backend
 
     if get_db_backend() == "mysql":
@@ -65,17 +55,13 @@ def _upsert_capability(c, rid: int, tag: str, now: str, engine_uid: str) -> None
 def sync_derived_agent_tags(c, rid: int, engine_name: str, cred_scope: str,
                             scene_tags, engine_uid: str = "",
                             engine_type: str = "") -> list:
-    # 场景列表可能带重复项；去重后再写，避免同一 (runtime_id, tag) 重复 INSERT。
     derived = list(dict.fromkeys(
         derive_agent_tags(engine_name, cred_scope, scene_tags, engine_type=engine_type)))
     try:
-        # 心跳高频路径写放大防护：派生集与现有派生行一致且快照已同步 → 跳过写
-        # （注册/心跳幂等语义不变；变更时才落 DELETE+upsert；快照列缺失降级继续写）
         try:
             _all = [r[0] for r in c.execute(
                 "SELECT tag FROM engine_capabilities WHERE runtime_id=? AND enabled=1",
                 (rid,)).fetchall()]
-            # 只比较本函数拥有的派生行（all + 冒号维度），手工角色标签不参与。
             existing = [t for t in _all if str(t or "") == "all" or ":" in str(t or "")]
             _snap_row = c.execute("SELECT agent_tags FROM agent_runtimes WHERE id=?",
                                   (rid,)).fetchone()
@@ -88,7 +74,6 @@ def sync_derived_agent_tags(c, rid: int, engine_name: str, cred_scope: str,
                 return derived
         except Exception:
             pass
-        # 只删本函数拥有的派生行（all 与冒号维度），不碰手工角色标签。
         c.execute("DELETE FROM engine_capabilities WHERE runtime_id=? "
                   "AND (tag LIKE '%:%' OR tag='all')", (rid,))
         now = datetime.now(timezone.utc).isoformat()
@@ -100,7 +85,6 @@ def sync_derived_agent_tags(c, rid: int, engine_name: str, cred_scope: str,
         c.execute("UPDATE agent_runtimes SET agent_tags=? WHERE id=?",
                   (json.dumps(snapshot, ensure_ascii=False), rid))
     except Exception as e:
-        # 未迁移旧库（缺列/缺表）降级：派生失败不阻断注册/心跳主流程
         log.warning(f"sync_derived_agent_tags failed for runtime {rid}: {e}")
         return derived
     return derived

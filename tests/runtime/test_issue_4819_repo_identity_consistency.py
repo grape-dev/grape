@@ -1,9 +1,3 @@
-"""Issue #4819：仓库身份三元组一致性收敛与派发阶段契约告警。
-
-仓库身份三键各自有值但指向不同仓库时，收敛入口以 `REPO_FULL_NAME` 为事实源改写
-不一致的键；技能按 `--owner "$REPO_OWNER" --repo "$REPO_NAME"` 拼出的命令才
-不会命中错误仓库（403/404）。
-"""
 import os
 import sys
 from unittest.mock import patch
@@ -12,9 +6,9 @@ ROOT = os.path.join(os.path.dirname(__file__), "../..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.repo_key import enforce_repo_identity_env  # noqa: E402
-from src.domains.runtime.agents import executor as ex  # noqa: E402
-from src.domains.runtime.pipeline import event_pipeline as ep  # noqa: E402
+from src.kernel.repo_key import enforce_repo_identity_env
+from src.domains.runtime.agents import executor as ex
+from src.domains.runtime.pipeline import event_pipeline as ep
 
 REPO = "gitcode:owner/test-4819-identity"
 
@@ -72,7 +66,6 @@ class TestExecutorRepoIdentity:
         assert "REPO_IDENTITY_CORRECTED" not in env
 
     def test_missing_repo_name_still_filled(self):
-        """#4363 行为保持：OWNER 有值、NAME 缺失时仍逐变量补齐。"""
         env = {"REPO_FULL_NAME": "owner/repo", "REPO_OWNER": "owner"}
         ex._fill_repo_identity_env(env, repo_key=REPO, label="[Agent:issue] ")
         assert env["REPO_NAME"] == "repo"

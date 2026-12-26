@@ -1,11 +1,3 @@
-"""Issue #6887：进程组 + cwd 反查两级清理。
-
-覆盖三条路径：
-1. 孙进程自行 setsid 脱离任务进程组后，killpg 收不到，收尾仍按 cwd 归属把它回收；
-2. 忽略 SIGTERM 的进程在宽限到点后被 SIGKILL 收敛，事实里 escalated 置位；
-3. orphan 巡检回收工作区内被遗弃的执行器/测试进程，父进程仍在或命令行不匹配的保留，
-   单轮输出 removed/kept。
-"""
 import os
 import subprocess
 import sys
@@ -17,7 +9,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.engine import cleanup, os_adapter  # noqa: E402
+from src.domains.runtime.engine import cleanup, os_adapter
 
 pytestmark = pytest.mark.skipif(
     not os.path.isdir("/proc/self") or os_adapter.is_windows(),
@@ -53,7 +45,6 @@ def _read_pid(path, timeout: float = 10.0) -> int:
 
 
 def test_setsid_grandchild_reclaimed_on_terminate(tmp_path):
-    """孙进程 setsid 脱离进程组：killpg 的盲区，只能靠 cwd 归属反查回收。"""
     pidfile = tmp_path / "grandchild.pid"
     code = (
         "import os, subprocess, sys, time\n"
@@ -84,7 +75,6 @@ def test_setsid_grandchild_reclaimed_on_terminate(tmp_path):
 
 
 def test_sigterm_timeout_escalates_to_sigkill(tmp_path):
-    """SIGTERM 被忽略：宽限用满后 SIGKILL 收敛，事实 escalated=true。"""
     ready = tmp_path / "sigterm_ignored.ready"
     code = ("import signal, time\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -112,7 +102,6 @@ def test_sigterm_timeout_escalates_to_sigkill(tmp_path):
 
 
 def test_orphan_sweep_reports_removed_and_kept(tmp_path, monkeypatch):
-    """巡检回收 ppid 已失联的执行器进程，保留父进程仍在的进程，并输出计数。"""
     monkeypatch.setattr(cleanup, "_PROC_ORPHAN_MODE", "on")
     monkeypatch.setattr(cleanup, "_PROC_ORPHAN_MIN_AGE_SECONDS", 0)
     monkeypatch.setattr(cleanup, "_query_active_task_cwds", lambda: (True, set()))
@@ -138,7 +127,6 @@ def test_orphan_sweep_reports_removed_and_kept(tmp_path, monkeypatch):
         assert result["kept_by_reason"].get("parent_alive") == 1
         assert _wait_gone(orphan), "abandoned executor process was not reclaimed"
         assert kept_proc.poll() is None, "process with a live parent must be kept"
-        # 巡检计数随心跳上报（架构守护 A13）：最近一轮值可读，且只算真正送达信号的进程。
         snap = cleanup.proc_orphan_metrics_snapshot()
         assert snap["proc_orphan_removed_total"] == result["removed"]
         assert snap["proc_orphan_kept_total"] == result["kept"]
@@ -148,15 +136,12 @@ def test_orphan_sweep_reports_removed_and_kept(tmp_path, monkeypatch):
 
 
 def test_orphan_sweep_scope_is_candidate_workspace(tmp_path, monkeypatch):
-    """回收逃逸反查只限候选自身工作区：不得波及同节点其它任务工作区的进程。"""
     monkeypatch.setattr(cleanup, "_PROC_ORPHAN_MODE", "on")
     monkeypatch.setattr(cleanup, "_PROC_ORPHAN_MIN_AGE_SECONDS", 0)
     ws_a = tmp_path / "task-a"
     ws_b = tmp_path / "task-b"
     ws_a.mkdir()
     ws_b.mkdir()
-    # ws_b 里有活跃任务：它的进程会被候选闸门保留，但旧口径把逃逸反查
-    # 的 root 取成整个工作区根，会在回收 ws_a 候选时把它一并打掉。
     monkeypatch.setattr(
         cleanup, "_query_active_task_cwds",
         lambda: (True, {os.path.realpath(str(ws_b)).rstrip(os.sep)}))
@@ -189,7 +174,6 @@ def test_orphan_sweep_scope_is_candidate_workspace(tmp_path, monkeypatch):
 
 
 def test_deleted_workspace_dir_still_owns_process(tmp_path):
-    """目录已清、进程仍在：cwd 读回带 ``(deleted)`` 后缀，归属判据仍要认这个进程。"""
     ws = tmp_path / "ws"
     ws.mkdir()
     proc = subprocess.Popen([sys.executable, "-c", _SLEEPER], cwd=str(ws),
@@ -212,7 +196,6 @@ def test_deleted_workspace_dir_still_owns_process(tmp_path):
 
 
 def test_exited_pid_is_not_counted_as_reclaimed():
-    """回收计数以信号送达为准：已退出的 pid 只进 failed，不进 killed。"""
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()
 
@@ -223,7 +206,6 @@ def test_exited_pid_is_not_counted_as_reclaimed():
 
 
 def test_task_marker_matches_token_boundaries():
-    """命令行标记按 token 边界匹配：短词不再命中同前缀的无关进程。"""
     assert os_adapter.cmdline_has_task_marker("/usr/bin/node server.js")
     assert os_adapter.cmdline_has_task_marker("/usr/bin/python3 -m pytest -q")
     assert os_adapter.cmdline_has_task_marker("npm run build")
@@ -234,7 +216,6 @@ def test_task_marker_matches_token_boundaries():
 
 
 def test_invalid_numeric_env_falls_back_instead_of_breaking_import(monkeypatch):
-    """非法数值 env 回落默认值：模块导入期解析不得抛异常（os_adapter 被引擎广泛导入）。"""
     import importlib
 
     monkeypatch.setenv("PROCESS_TERM_GRACE_SECONDS", "5s")
@@ -250,7 +231,6 @@ def test_invalid_numeric_env_falls_back_instead_of_breaking_import(monkeypatch):
 
 
 def test_terminate_proc_uses_shared_grace(tmp_path, monkeypatch):
-    """收尾宽限期取自 PROCESS_TERM_GRACE_SECONDS：配置项对收尾生效，不只影响巡检。"""
     from src.domains.runtime.agents import executor
 
     monkeypatch.setattr(os_adapter, "TERM_GRACE_SECONDS", 0.5)
@@ -280,7 +260,6 @@ def test_terminate_proc_uses_shared_grace(tmp_path, monkeypatch):
 
 
 def test_active_task_status_set_is_derived_from_kernel_vocabulary():
-    """活跃态集合派生自 kernel 词表：手抄字面量会漏掉 pending_self_report。"""
     from src.kernel.task_states import ACTIVE_TASK_STATUSES
 
     placeholders, statuses = cleanup._active_task_status_sql()
@@ -290,8 +269,6 @@ def test_active_task_status_set_is_derived_from_kernel_vocabulary():
     assert "pending_self_report" in statuses
 
 def test_dry_mode_counts_tree_and_writes_nothing(monkeypatch, tmp_path):
-    """dry 巡检: 只计数不杀——removed 按递归树成员数量纲累加(含后代),
-    且不发生任何真实信号发送/进程回收。"""
     import importlib
     from src.domains.runtime.engine import cleanup as _cleanup_mod
     from src.domains.runtime.engine import os_adapter
@@ -328,8 +305,6 @@ def test_dry_mode_counts_tree_and_writes_nothing(monkeypatch, tmp_path):
 
 
 def test_on_mode_shares_one_proc_snapshot_across_candidates(monkeypatch, tmp_path):
-    """CS4-13（2026-12-16）：on 巡检单轮多候选只取一次 /proc 快照，
-    terminate_process_tree 逐候选收到共享 snapshot（不再逐候选全机扫描）。"""
     import importlib
     from src.domains.runtime.engine import cleanup as _cleanup_mod
     from src.domains.runtime.engine import os_adapter

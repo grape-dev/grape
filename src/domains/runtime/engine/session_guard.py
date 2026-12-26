@@ -13,16 +13,6 @@ ENGINE_MISCONFIGURED = "ENGINE_MISCONFIGURED"
 
 SESSION_STAGE = "session/new"
 
-# ===== 默认阈值（调用期读 env，运行期可调）=====
-# 五源说明（B2）：本组阈值是 2026-11 会话熔断事故复盘的取值，域内可 env 覆盖；
-# 实测已覆盖「连续超时 → 熔断」链路（tests/runtime 的 session_guard 用例逐阈值构造），
-# 生产分布（各引擎超时率 / 恢复时长）尚未取到 → 标注为待决策，不做静默定值：
-# · STREAK=3：单次超时多为引擎冷启动抖动，两次仍可能同源；三次即稳定不可用。
-# · CIRCUIT=600s：覆盖一次引擎重启 + 探活的最坏耗时（心跳周期 15s × 多轮探测）。
-# · COOLDOWN=60s：保证重试能换到另一个引擎（本地引擎池轮转周期 < 60s）。
-# · MAX_RETRY=1：只换一次引擎；再失败按熔断处理，避免整轮任务串行拖长。
-# · MISCONFIG=3600s：配置类错误需人工重新注册，1h 内不反复撞击。
-# <undecided: 各引擎超时率与熔断后恢复时长 P50/P95 实测>
 _DEFAULT_STREAK = 3
 _DEFAULT_CIRCUIT_SECONDS = 600
 _DEFAULT_RETRY_COOLDOWN = 60
@@ -63,7 +53,6 @@ _SESSION_SIGNAL_RE = re.compile(
     r"(session/new|session/resume|session\s+failed|initialize\s+failed|"
     r"acp\s+initialize|acp\s+probe|llm\s+provider)",
     re.I)
-# 握手期（initialize）失败：引擎根本没能建立 ACP 会话 → 不可达（#416/#1487 口径）。
 _INIT_RE = re.compile(r"initialize", re.I)
 _TIMEOUT_RE = re.compile(
     r"(session/new|session/resume)[\s\S]{0,40}timeout"
@@ -155,7 +144,6 @@ def failure_payload(runtime_id, engine_name: str = "", cls: dict | None = None) 
     }
 
 
-# ===== 熔断状态（agent_runtimes.session_* / llm_provider_*）=====
 
 _SESSION_COLUMNS = (
     "session_fail_streak", "session_fail_total", "session_circuit_until",
@@ -329,7 +317,6 @@ _SESSION_DEFAULT = {
 
 
 def _session_payload(row) -> dict:
-    """Issue #6864：单行与批量共用同一转换口径，禁止两处各写一份（口径会漂）。"""
     (streak, total, until, half, code, fat, sat, llm_ok, lpreason,
      cred_open, cred_opened, cred_closed) = row
     return {
@@ -364,11 +351,6 @@ def session_state(runtime_id: int) -> dict:
 
 
 def normalize_runtime_ids(runtime_ids) -> list[int]:
-    """把调用方给的 id 列表归一成去重后的正整数序列（单条/批量/读档路径同口径）。
-
-    字符串 id 不归一会让 dict 键（int）与查询入参失配，批量入口静默全未命中并逐台回落，
-    刚消除的读放大原样回归（架构审查 CS1-14）。
-    """
     ids = []
     seen = set()
     for rid in runtime_ids or []:
@@ -383,12 +365,6 @@ def normalize_runtime_ids(runtime_ids) -> list[int]:
 
 
 def session_states(runtime_ids) -> dict:
-    """Issue #6864：批量 session 态（一次 IN 查询），供列表页一次性取。
-
-    引擎列表逐台调 session_state 会把 N 次读 agent_runtimes 全排进全局
-    db_lock（实测 340 台 → 340 次/请求）。批量失败或某 id 无行时不给该 id，
-    调用方回落 session_state —— 返回口径与单条完全一致（共用 _session_payload）。
-    """
     ids = normalize_runtime_ids(runtime_ids)
     out = {}
     if not ids:
@@ -399,13 +375,12 @@ def session_states(runtime_ids) -> dict:
             rows = _db().cursor().execute(
                 "SELECT id, " + _SESSION_COLS +
                 " FROM agent_runtimes WHERE id IN (" + marks + ")", tuple(ids)).fetchall()
-    except Exception as e:  # noqa: BLE001 - 观测字段缺失不得阻断列表主链路
+    except Exception as e:
         log.warning(f"session_guard: session rows bulk read failed for {len(ids)} ids: {e}")
         return out
     _bad = 0
     for row in rows or []:
         try:
-            # 整段 row[1:] 交给 _session_payload：列集增删随之自动对齐，不写死列数下标
             out[int(row[0])] = _session_payload(row[1:])
         except Exception:
             _bad += 1
@@ -659,7 +634,6 @@ def mark_provider_state(c, runtime_id: int, ok: bool, reason: str = "",
         log.debug(f"session_guard: mark_provider_state failed (runtime={rid}): {e}")
 
 
-# ===== 换引擎重试（fail_task 收口）=====
 
 def _append_error(task_id: str, entry: dict) -> None:
     try:
@@ -796,7 +770,6 @@ def handle_task_failure(task_id: str, task: dict | None, error, exit_code=-1) ->
         return "observed"
 
     max_retry = session_max_retry()
-    # 专用计数优先（与 #403 的 attempts 解耦）；缺列才退回历史 attempts 口径。
     used = retry_count if retry_column else attempts
     counter = "session_retry_count" if retry_column else "attempts(legacy)"
     if used >= max_retry:

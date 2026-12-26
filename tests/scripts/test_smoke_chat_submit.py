@@ -1,13 +1,3 @@
-"""发布冒烟 `smoke_chat_submit.py` 的闸门语义（2026-11-15）。
-
-背景：断连 500（`InterfaceError(0, '')`）不经过 health/只读端点，发布闸门全绿也拦不住。
-本文件钉住「什么算红、什么算 SKIP」，避免冒烟脚本本身把发布流程搞脆：
-
-1. 200 + task_id(chat_*) → OK（退出码 0）；
-2. 非 200 或缺 task_id → FAIL（退出码 1，闸门判红）；
-3. 缺 JWT_SECRET / 账号查不到 / 网络不可达 → SKIP（退出码 2，不阻断发布）；
-4. 默认撤回这轮消息（避免每次发布真跑一轮 agent），撤回失败不影响「提交可用」结论。
-"""
 import importlib.util
 import pathlib
 import sys
@@ -35,7 +25,7 @@ def env_ready(monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "test-secret")
     monkeypatch.setenv("DEVOPS_DB_HOST", "127.0.0.1")
     monkeypatch.setattr(_delete_target := _load(), "_delete", lambda url, t, to: 200, raising=False)
-    monkeypatch.setattr(_delete_target.time, "sleep", lambda s: None)   # 清理等待不真等
+    monkeypatch.setattr(_delete_target.time, "sleep", lambda s: None)
     return monkeypatch
 
 
@@ -87,7 +77,7 @@ def test_fail_when_task_id_missing(mod, env_ready):
 
 def test_skip_without_jwt_secret(mod, monkeypatch):
     monkeypatch.delenv("JWT_SECRET", raising=False)
-    monkeypatch.setattr(mod, "_load_env_file", lambda path: None)   # 不读仓库 .env
+    monkeypatch.setattr(mod, "_load_env_file", lambda path: None)
     code, out = mod.check("http://127.0.0.1:38081", "songspace", "smoke", True, 5)
     assert code == mod.EXIT_SKIP and out["result"] == "skip"
 
@@ -118,9 +108,8 @@ def test_no_recall_flag_skips_recall(mod, env_ready):
     assert code == mod.EXIT_OK and len(seen) == 2, "关掉 recall 时只应有建会话 + 提交两次请求"
 
 def test_retries_warmup_401_then_ok(mod, env_ready):
-    """刚重启的进程还没就绪（401）属于预热，重试后成功不应判红。"""
     env_ready.setattr(mod, "_mint_token", lambda account, timeout: "tok")
-    env_ready.setattr(mod.time, "sleep", lambda s: None)     # 不真等
+    env_ready.setattr(mod.time, "sleep", lambda s: None)
     seq = [(401, {"detail": "expired"}), (401, {"detail": "expired"}),
            (200, {"task_id": "chat_ok", "conversation_id": "c1", "message_id": 11})]
 
@@ -138,7 +127,6 @@ def test_retries_warmup_401_then_ok(mod, env_ready):
 
 
 def test_persistent_401_still_fails(mod, env_ready):
-    """一直 401 = 鉴权真的坏了，重试到底后仍要判红（不静默放行）。"""
     env_ready.setattr(mod, "_mint_token", lambda account, timeout: "tok")
     env_ready.setattr(mod.time, "sleep", lambda s: None)
     def fake_post(url, payload, token, timeout):

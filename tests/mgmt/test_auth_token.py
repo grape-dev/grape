@@ -1,16 +1,3 @@
-"""Issue-45 方式 A/B Token 认证内核测试（M0）.
-
-覆盖：
-- T1  会话签发临时 token：行存在、sha256 落库、明文不落盘
-- T2  agent 用会话 token 调业务 API：auth_type=session_token + 作用域上下文
-- T3/T5 会话结束 revoke 后 token 失效
-- T4 超 TTL token 失效
-- T6  用户级 API Key 三通道（Bearer / PRIVATE-TOKEN / access_token）
-- T7  JWT 会话经统一入口仍可用（auth_type=jwt）
-- T8  session token 作用域互不通用
-- T9  明文不落盘（库内只有 sha256）
-- 统一入口无效 token / 无 token → 401
-"""
 import time
 import pytest
 from fastapi import FastAPI, Depends, Request
@@ -24,12 +11,9 @@ from src.domains.mgmt.user import db as user_db
 
 @pytest.fixture(autouse=True)
 def _clean_token_tables():
-    """每用例前清空 token 表：Windows 下旧库残留跨运行，防键值冲突。"""
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         db.cursor().execute("DELETE FROM session_api_tokens WHERE id LIKE 'test_%' OR id LIKE 'sess_%' OR session_key LIKE 'test_%' OR session_key LIKE 'task-%' OR session_key LIKE 'sess-%' OR session_key LIKE 'task_%' OR session_key LIKE 'sess_%'")
-        # OMIT-4 修复：api_tokens 表 schema 已改为 token_sha256（无 token 列），
-        # 按 name + user_id 清理测试数据（user_id 来自 grape_accounts）
         db.cursor().execute(
             "DELETE FROM api_tokens WHERE name LIKE 'ci%' OR name LIKE 'mask-%' OR "
             "user_id IN (SELECT id FROM grape_accounts WHERE username LIKE 'tester_%' OR username LIKE 't1_%' OR "
@@ -53,14 +37,11 @@ def client():
 
 
 def _make_user(username: str = "tester") -> dict:
-    # 唯一用户名：避免 Windows 下测试库文件被占用未能删除导致的跨运行 UNIQUE 冲突
     import uuid
-    # OMIT-4 修复：D32 后业务代码只查 grape_accounts，需用 create_grape_account 创建
     from src.domains.mgmt.auth.grape_account_db import create_grape_account
     return create_grape_account(f"{username}_{uuid.uuid4().hex[:8]}", "", "pw")
 
 
-# ==================== 方式 A：会话级临时 token ====================
 
 def test_t1_issue_session_token_sha256_on_repo():
     uid = _make_user("t1")["id"]
@@ -73,9 +54,9 @@ def test_t1_issue_session_token_sha256_on_repo():
             "SELECT token_sha256, repo_key, agent_type, user_id, expires_at FROM session_api_tokens WHERE session_key='task-1'"
         ).fetchone()
     assert row is not None
-    assert row[0] != plain                       # 落库是 sha256
-    assert auth_token._sha256(plain) == row[0]   # 且等于明文哈希
-    assert row[1] == "o/r" and row[2] == "vod" and str(row[3] or "") in ("0", "")  # T8: devops 无 user_id
+    assert row[0] != plain
+    assert auth_token._sha256(plain) == row[0]
+    assert row[1] == "o/r" and row[2] == "vod" and str(row[3] or "") in ("0", "")
 
 
 def test_t9_plaintext_never_in_db():
@@ -85,7 +66,6 @@ def test_t9_plaintext_never_in_db():
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
-        # 全表扫描确认明文不出现在任何列
         rows = c.execute("SELECT * FROM session_api_tokens WHERE session_key='task-9'").fetchall()
     dumped = str(rows)
     assert plain not in dumped
@@ -111,8 +91,6 @@ def test_t3_t5_revoke_session_token_invalid(client):
         session_key="task-3", repo_key="o/r", agent_type="vod")
     assert client.get("/probe", headers={"Authorization": f"Bearer {plain}"}).status_code == 200
     assert auth_token.revoke_session_token("task-3") is True
-    # revoke 改为延迟过期（180s 宽限期），宽限期内 token 仍有效
-    # 模拟过期：手动将 expires_at 设为过去时间
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         db.cursor().execute("UPDATE session_api_tokens SET expires_at=? WHERE session_key=?", ("0", "task-3"))
@@ -125,15 +103,13 @@ def test_t8_session_token_scope_not_shared():
     _make_user("t8a")
     p1 = auth_token.issue_session_token(session_key="sess-a", repo_key="o/r", agent_type="vod")
     p2 = auth_token.issue_session_token(session_key="sess-b", repo_key="other/r", agent_type="vod")
-    # 会话 a 的 token 作用域绑定在 o/r；会话 b 独立
     assert auth_token.revoke_session_token("sess-a") is True
-    # revoke 改为延迟过期（180s 宽限期），手动模拟过期
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         db.cursor().execute("UPDATE session_api_tokens SET expires_at=? WHERE session_key=?", ("0", "sess-a"))
         db.commit()
     assert auth_token.verify_session_token(p1) is None
-    assert auth_token.verify_session_token(p2) is not None   # b 不受 a 失效影响
+    assert auth_token.verify_session_token(p2) is not None
 
 
 def test_t4_expired_session_token_invalid():
@@ -155,7 +131,6 @@ def test_purge_expired_session_tokens():
     assert left == []
 
 
-# ==================== 方式 B：用户级 API Key ====================
 
 def test_generate_and_verify_api_key_three_channels(client):
     uid = _make_user("t6")["id"]
@@ -168,7 +143,7 @@ def test_generate_and_verify_api_key_three_channels(client):
     heads = [
         {"Authorization": f"Bearer {got['token']}"},
         {"PRIVATE-TOKEN": got["token"]},
-        {},  # access_token 走 query
+        {},
     ]
     for i, h in enumerate(heads):
         url = "/probe"
@@ -191,10 +166,6 @@ def test_api_key_secret_hash_not_plain(client):
 
 
 def test_api_key_created_at_persisted_and_listed():
-    """Issue #1477 补充：创建 API Key 时必须写入 created_at（此前漏写，页面「创建」恒为 —）。
-
-    断言两点：库内 created_at 非空且接近当前时间；list_api_tokens 原样带出供前端格式化。
-    """
     uid = _make_user("t6c")["id"]
     before = int(time.time())
     got = auth_token.generate_api_token(uid, name="ci-created")
@@ -223,7 +194,6 @@ def test_revoke_api_key(client):
     assert auth_token.revoke_api_token(uid, got["id"]) is True
     assert client.get("/probe", headers={"Authorization": f"Bearer {got['token']}"}).status_code == 401
     assert auth_token.verify_api_token(got["token"]) is None
-    # 已吊销 token 不出现在列表
     assert all(t["id"] != got["id"] for t in auth_token.list_api_tokens(uid))
 
 
@@ -237,7 +207,6 @@ def test_list_api_tokens_masks_secret(client):
     assert "token_sha256" not in dumped
 
 
-# ==================== JWT 会话与统一入口 ====================
 
 def test_t7_jwt_via_unified_entry(client):
     user = _make_user("t7")

@@ -1,17 +1,3 @@
-"""Shell HTML <script> tag balance guard.
-
-PR #3405 root cause: the repo-side shell/index.html lost two <script>
-open tags during a batch merge (open 44 / close 46). The JS body was
-serialized as page text, window.__I18N_CACHE_VER__ never executed and
-i18n fell back to bare keys. All existing frontend ratchets (bundle /
-cache / i18n) lock version numbers and fingerprints only — none of them
-parse HTML, so tag imbalance sailed through every static gate.
-
-This suite asserts, for every checked-in HTML under src/api/frontend,
-that the count of '<script' equals the count of '</script' so a lost
-open tag fails fast instead of surfacing as "source text renders as
-page body + i18n broken" in a real browser.
-"""
 
 from pathlib import Path
 
@@ -19,8 +5,6 @@ import pytest
 
 FRONTEND_ROOT = Path(__file__).resolve().parents[2] / "src" / "api" / "frontend"
 
-# Entrypoints that must exist; a renamed/moved page without an updated
-# list here should fail loudly rather than pass by silence.
 REQUIRED_ENTRIES = (
     "shell/index.html",
     "shell/register.html",
@@ -35,7 +19,6 @@ def _frontend_html_files():
 
 
 def test_frontend_html_files_discovered_and_entries_present():
-    """Guard the guard: zero files collected would be a silent pass."""
     files = _frontend_html_files()
     assert files, f"no HTML found under {FRONTEND_ROOT}"
     rel = {str(p.relative_to(FRONTEND_ROOT)) for p in files}

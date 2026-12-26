@@ -1,11 +1,3 @@
-"""Issue #3796：scripts/check_category_slugs.py 门禁单测（CI/本地校验 seam）。
-
-覆盖：
-- scenes/ 目录缺失 → 打印降级说明、退出 0（部署根 scenes/ 由 grape-skills 下发）；
-- 含「字典无此 slug 且无别名」的 scene.json → 退出 1 且明细含 slug 与场景名；
-- 仅携带可别名解析的旧 slug（skill-dev 等）→ 退出 0（过渡期合法）；
-- --dir 指定非默认 scenes 目录。
-"""
 import importlib.util
 import json
 import os
@@ -32,7 +24,6 @@ def _write_scene(scenes_dir: str, name: str, category: str) -> None:
 
 
 def test_missing_scenes_dir_warns_on_stderr(tmp_path, capsys):
-    """缺 scenes/ → 输出 WARNING（不静默通过），仍以 0 退出（本仓基线无该目录）。"""
     rc = gate.main(["--dir", str(tmp_path / "nope")])
     cap = capsys.readouterr()
     assert rc == 0
@@ -41,7 +32,6 @@ def test_missing_scenes_dir_warns_on_stderr(tmp_path, capsys):
 
 
 def test_missing_scenes_dir_allow_missing_is_explicit(tmp_path, capsys):
-    """显式 --allow-missing：缺目录时降级为 INFO（CI/本地已在别处校验时使用）。"""
     rc = gate.main(["--dir", str(tmp_path / "nope"), "--allow-missing"])
     cap = capsys.readouterr()
     assert rc == 0
@@ -73,13 +63,11 @@ def test_alias_only_legacy_slugs_pass(tmp_path, capsys):
 
 
 def test_default_dir_is_repo_root_scenes(monkeypatch, tmp_path, capsys):
-    """--dir 缺省用仓库根 scenes/（本仓基线无该目录 → 降级退出 0）。"""
     rc = gate.main([])
-    assert rc == 0  # 本仓基线无 scenes/，降级跳过
+    assert rc == 0
 
 
 def test_cli_exit_code_via_subprocess(tmp_path):
-    """门禁实际以子进程运行：退出码必须可被 CI 感知（未知 slug 非 0）。"""
     import subprocess
     scenes = str(tmp_path / "scenes")
     os.makedirs(scenes)

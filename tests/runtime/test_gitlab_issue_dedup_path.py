@@ -1,24 +1,16 @@
-"""GitLab 查重路径回归（2026-11-22）：分页遍历必须走 project 编码路径。
-
-实锤 bug：`_find_open_issue_impl` 的分页遍历硬编码 `/repos/{owner}/{repo}/issues`，
-对 GitLab 是不存在的路由 → 恒 404 → 建单前查重被误报成「幂等查重失败（token 可能失效）。
-本用例锁两件事：gitlab 方言用 `/projects/{owner}%2F{repo}/issues` + `state=opened`；
-github 系方言（gitcode/gitee/github）仍走 `/repos/…` + `state=open`，零回归。
-"""
 import os
 import sys
 import types
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.domains.runtime.vcs import api_client as api_mod  # noqa: E402
-from src.domains.runtime.vcs.api_client import VcsApiClient  # noqa: E402
+from src.domains.runtime.vcs import api_client as api_mod
+from src.domains.runtime.vcs.api_client import VcsApiClient
 
 
 def _no_title_cache(monkeypatch):
-    """标题索引是模块级函数（带 DB 缓存），用例里旁路掉。"""
     monkeypatch.setattr(api_mod, "_open_title_get", lambda *a, **k: None)
     monkeypatch.setattr(api_mod, "_open_title_put", lambda *a, **k: None)
 

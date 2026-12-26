@@ -1,11 +1,3 @@
-"""direct 单信号收敛测试（weekly-05 stream-end-finalize-single-signal-design.md）。
-
-覆盖：
-- UT-01 流结束(finalize_by_stream_end) 优先采用已显式 self_report 的结构化结论收敛 completed
-- UT-02 流结束晚到 self_report 宽限窗内幂等补挂（attached）
-- UT-03 failed 占位（exit_code in (0,NULL)）宽限窗内受控提升 completed + 补挂（promoted）
-- UT-04 真实 crash（exit_code!=0）的 failed 不提升
-"""
 import os, sys, json
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -64,13 +56,13 @@ def test_stream_end_uses_self_report_structured():
         "next_step": "issue", "issue_summary": "s7",
     }, ensure_ascii=False)
     _seed_event(status="running")
-    _seed_task(self_reported=1, result_text=structured)  # agent 已显式自报
+    _seed_task(self_reported=1, result_text=structured)
 
     ok = finalize_by_stream_end("t_direct1", "stream plain text", 0)
     st, sr, se, rt, _ = _get_task()
     assert ok is True
     assert st == "completed"
-    assert json.loads(rt)["conclusion"] == "结构化自报结论"  # 以自报为权威
+    assert json.loads(rt)["conclusion"] == "结构化自报结论"
 
 
 def test_stream_end_fallback_stream_text():
@@ -86,7 +78,6 @@ def test_stream_end_fallback_stream_text():
 def test_late_self_report_attaches_to_completed():
     from src.domains.runtime.engine.service import set_task_signal, enrich_task_on_late_report
     structured = json.dumps({"actions": [{"cmd": "y"}], "conclusion": "晚到自报", "artifacts": []}, ensure_ascii=False)
-    # 流结束已定案：completed 但无结构化产出
     _seed_event(status="completed")
     _seed_task(status="completed", self_reported=0, result_text="")
 
@@ -124,4 +115,4 @@ def test_no_promote_on_real_crash():
     r = enrich_task_on_late_report("t_direct1", structured)
     assert r == "already"
     st, *_ = _get_task()
-    assert st == "failed"  # 真实 crash 不提升
+    assert st == "failed"

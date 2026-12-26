@@ -1,11 +1,3 @@
-"""Issue #6024：clarify 续跑必须真正派发新任务（#846 实证回归）。
-
-覆盖：
-- `dispatch_issue_continuation` 落 a2a_event 并复用 `run_a2a_dispatch`；
-- 派发失败显式返回 failed（不再 ok:true 静默卡住）；
-- clarify 端点把派发结果（status/event_seq/task_id）回传，失败返回 502；
-- #846 链路：awaiting_input → clarify → 新事件、events_count 递增、指向新任务。
-"""
 
 import asyncio
 import json
@@ -45,8 +37,6 @@ def _mock_db(monkeypatch):
 
     monkeypatch.setattr(_db_read, "runtime_read", _mock_runtime_read)
     _dbs.init_database()
-    # 本用例只关心事件/任务落库，org 归属读取走仓库表；测试库未建 managed_repos
-    # 时注入 0，避免 append_event 的 org_id 补充查询把主链路挡掉。
     monkeypatch.setattr("src.domains.mgmt.public.get_org_id_by_repo_key",
                         lambda *_a, **_k: 0, raising=False)
     _cols = [r[1] for r in _conn.execute("PRAGMA table_info(events)").fetchall()]
@@ -141,7 +131,6 @@ def test_continuation_failure_is_explicit(_mock_db):
 
 
 def test_continuation_ok_status_without_seq_is_failed(_mock_db):
-    """run_a2a_dispatch 的 ok/seq=0 = 已 _fail_event 且无任务，不得当 dispatched。"""
     from src.domains.runtime import a2a_dispatch as ad
 
     _seed_issue(_mock_db)
@@ -162,7 +151,6 @@ def test_continuation_ok_status_without_seq_is_failed(_mock_db):
 
 
 def test_clarify_task_lookup_reads_runtime_domain(_mock_db):
-    """task_id 反查走 runtime 域 owner 读口（三库下 mgmt 主库无 agent_tasks）。"""
     from src.domains.runtime import a2a_dispatch as ad
 
     seq = 424242
@@ -242,7 +230,6 @@ def test_clarify_endpoint_dispatch_failure_non_success(_mock_db):
 
 
 def test_846_regression_awaiting_clarify_creates_new_dispatch(_mock_db):
-    """#846：round2 completed → awaiting_input → clarify → 秒级新事件与新任务。"""
     from src.domains.runtime import a2a_dispatch as ad
 
     _seed_issue(_mock_db)
@@ -267,7 +254,6 @@ def test_846_regression_awaiting_clarify_creates_new_dispatch(_mock_db):
 
 
 def test_continuation_quick_reply_after_completed_is_not_window_deduped(_mock_db):
-    """#846 快答：上一轮 completed 仍在 120s 窗口内也必须建新事件（window_seconds=0）。"""
     from src.domains.runtime import a2a_dispatch as ad
     from src.domains.runtime.event_store import append_event
 
@@ -293,7 +279,6 @@ def test_continuation_quick_reply_after_completed_is_not_window_deduped(_mock_db
 
 
 def test_continuation_busy_when_stage_guard_held(_mock_db):
-    """同阶段 active 持有阶段守卫 → 未入队显式 busy（不伪报 queued/resumed）。"""
     from src.domains.runtime import a2a_dispatch as ad
     from src.domains.runtime.event_store import append_event
     from src.domains.runtime.event_store import (
@@ -326,7 +311,6 @@ def test_continuation_busy_when_stage_guard_held(_mock_db):
 
 
 def test_continuation_dispatch_exception_finalizes_event_and_releases_guard(_mock_db):
-    """派发抛异常：已落 running 事件必须 failed 且释放阶段守卫（QA Standards）。"""
     from src.domains.runtime import a2a_dispatch as ad
     from src.domains.runtime.event_store import (
         claim_stage_guard, release_event_guard, get_event_guard_holder)

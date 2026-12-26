@@ -1,12 +1,3 @@
-"""2026-12-19 安全缺陷修复（#5 明文落库 / #6 hooks 回显 password）回归锁。
-
-覆盖：
-- S1 `_setup_kwargs_fn("gitee_v5")`：secret 非空即用它；空串抛错，不回落方言 token。
-- S2 `resolve_hosting_webhook_secret`：恒返回随机密钥，无模式/开关。
-- S3 `setup_webhook`：password 为空 → fail-closed（不允许访问凭据当密钥）。
-- S4 迁移 `encrypt_managed_repo_secrets`：明文就地加密、幂等、dry-run 不写、
-  密文行跳过、解密回环一致。
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -15,7 +6,6 @@ import types
 import pytest
 
 
-# ===== S1/S2：hook password 决策点 =====
 
 def test_gitee_kwargs_prefers_secret():
     from src.domains.mgmt.user.repo_manager import _setup_kwargs_fn
@@ -29,7 +19,6 @@ def test_gitee_kwargs_rejects_empty_secret():
     from src.domains.mgmt.user.repo_manager import _setup_kwargs_fn
 
     kw = _setup_kwargs_fn("gitee_v5")
-    # 2026-12-19（无灰度）：空 secret 一律 fail-closed，绝不回落 token
     with pytest.raises(RuntimeError, match="secret 为空"):
         kw("", "bot-token", False)
 
@@ -37,7 +26,6 @@ def test_gitee_kwargs_rejects_empty_secret():
 def test_resolve_hosting_secret_always_random(monkeypatch):
     from src.domains.mgmt.user import repo_manager as rm
 
-    # 2026-12-19（无灰度）：两种入口都拿随机密钥，且不受任何 env 影响
     a = rm.resolve_hosting_webhook_secret()
     b = rm.resolve_hosting_webhook_secret()
     assert len(a) > 20 and len(b) > 20 and a != b
@@ -45,7 +33,6 @@ def test_resolve_hosting_secret_always_random(monkeypatch):
     assert len(rm.resolve_hosting_webhook_secret()) > 20
 
 
-# ===== S3：setup_webhook 的 fail-closed =====
 
 def test_setup_webhook_rejects_empty_password(monkeypatch):
     from src.domains.mgmt.user import repo_manager as rm
@@ -69,7 +56,6 @@ def test_setup_webhook_uses_given_password(monkeypatch):
     assert seen["body"]["password"] == "rand"
 
 
-# ===== S5：存量 hook 轮换（delete+create）=====
 
 def _rot_mod():
     from src.domains.mgmt.user import webhook_secret_rotation as m
@@ -118,7 +104,6 @@ def test_rotate_dry_run_plans_without_side_effects(monkeypatch):
     assert r["action"] == "plan" and r["hook_id"] == 9 and called == {}
 
 
-# ===== S4：明文存量就地加密迁移 =====
 
 @pytest.fixture()
 def mg_db(monkeypatch):
@@ -155,7 +140,6 @@ def test_migration_encrypts_plaintext_and_is_idempotent(monkeypatch, mg_db):
         " VALUES ('gitcode:a/b', 'plain-secret', ?, 'plain-hook-token')", ("plain-bot-token",))
     mg_db.commit()
 
-    # dry-run：只统计不写
     rep = encrypt_managed_repo_secrets(dry_run=True)
     assert rep["probe_ok"] is True
     assert rep["would_encrypt"] == 3 and rep["encrypted"] == 0
@@ -170,7 +154,6 @@ def test_migration_encrypts_plaintext_and_is_idempotent(monkeypatch, mg_db):
         assert is_ciphertext(raw) is True, col
         assert decrypt(raw) == original, col
 
-    # 幂等：再跑一次零写入，且不二次加密
     before = _col(mg_db, "gitcode:a/b", "webhook_secret")
     rep = encrypt_managed_repo_secrets()
     assert rep["encrypted"] == 0 and rep["skipped"] == 3
@@ -189,7 +172,6 @@ def test_migration_skips_empty_and_tolerates_missing_columns(monkeypatch, mg_db)
     assert rep["scanned"] == 0
     assert "bot_github_token" in rep["missing_columns"]
 
-# ===== S6：内部重建端口（setup_repo_webhook）不得再用 token 当 password =====
 
 def test_setup_repo_webhook_fail_closed_without_secret(monkeypatch):
     from src.domains.mgmt.vcs.base import GenericVcsProvider
@@ -202,7 +184,7 @@ def test_setup_repo_webhook_uses_given_secret(monkeypatch):
     from src.domains.mgmt.vcs.base import GenericVcsProvider
 
     class _P(GenericVcsProvider):
-        def __init__(self):  # 不走卡校验
+        def __init__(self):
             pass
 
         def setup_webhook(self, api_token, owner, repo, webhook_url, webhook_secret=""):
@@ -214,10 +196,8 @@ def test_setup_repo_webhook_uses_given_secret(monkeypatch):
     assert _P.seen == "rand"
 
 
-# ===== S7：评审修复回归（repair_host 泄露 / 轮换 URL / 上游比对）=====
 
 def test_entry_password_helper_is_fail_closed_and_token_free():
-    """行为级：入口唯一取 password 的 helper 必须 fail-closed，且任何输入都不返回 token 形态之外的值。"""
     import pytest as _pytest
     from src.domains.mgmt.routes.repos import _webhook_password_for_entry
 
@@ -228,7 +208,6 @@ def test_entry_password_helper_is_fail_closed_and_token_free():
 
 
 def test_rotation_passes_random_secret_not_token(monkeypatch):
-    """轮换实际调用 setup_webhook 时，password 必须是新随机密钥，绝不是候选 token。"""
     m = _rot_mod()
     seen: dict = {}
     _stub_rotation_env(monkeypatch, m, seen)
@@ -274,11 +253,10 @@ def test_rotation_passes_random_secret_not_token(monkeypatch):
     assert r["action"] == "rotated"
     assert captured["secret"] and captured["secret"] != bot
     assert captured["secret"] == r.get("secret", captured["secret"])
-    assert captured["token"] == bot  # token 只用作鉴权，不进 hook password
+    assert captured["token"] == bot
 
 
 def test_rotation_unverifiable_triggers_rebuild(monkeypatch):
-    """上游读不到 ≠ 已收敛：必须重建，并在结果里标记 unverifiable。"""
     m = _rot_mod()
     seen: dict = {}
     enc = _stub_rotation_env(monkeypatch, m, seen)
@@ -324,37 +302,30 @@ def test_rotation_skips_only_when_upstream_matches(monkeypatch):
     row = {"repo_key": "gitcode:a/b", "webhook_id": 9,
            "webhook_secret": enc("MATCH-SECRET"), "webhook_url": "https://h/webhook/gitcode"}
     monkeypatch.setattr(m, "_row", lambda k: row)
-    # 上游仍是旧值 → 不得跳过
     monkeypatch.setattr(m, "_upstream_hook_password", lambda *a: "OLD-TOKEN")
     r = m.rotate_repo_webhook_secret("gitcode:a/b", dry_run=True)
     assert r["action"] == "plan", "上游与库内不一致必须重建"
-    # 上游一致 → skip
     monkeypatch.setattr(m, "_upstream_hook_password", lambda *a: "MATCH-SECRET")
     r = m.rotate_repo_webhook_secret("gitcode:a/b", dry_run=True)
     assert r["action"] == "skip_ok" and r["verified"] is True
 
 
 def test_rotation_is_limited_to_platforms_that_echo_the_password():
-    """GitHub/GitLab 不回显 secret 且无此泄露面 → 不做盲重建。"""
     r = _rot_mod().rotate_repo_webhook_secret("github:a/b", dry_run=True)
     assert r["action"] == "unsupported_platform"
 
 
 def test_path_b_hook_403_points_at_the_repo_permission_not_the_bot():
-    """路径 B 定案（2026-12-19）：用本人凭据建 hook 时的 403 必须引导到"给账号开 hooks 权限"。"""
     from src.domains.mgmt.routes.repos import _classify_host_failure, _host_error_text
 
     err = RuntimeError("POST /repos/o/r/hooks failed (403)")
     assert _classify_host_failure(err, "gitee_v5", use_path_b=True) == "webhook_permission_denied_owner"
     text = _host_error_text("webhook_permission_denied_owner")
     assert "hooks 权限" in text and "本人" in text
-    # GitHub 方言口径不变，不被新码覆盖
     assert _classify_host_failure(err, "github_web", use_path_b=True) == "webhook_permission_denied"
-    # 路径 A（gitee 现状）也不被新码劫持
     assert _classify_host_failure(err, "gitee_v5", use_path_b=False) != "webhook_permission_denied_owner"
 
 
-# ===== 2026-12-19 第三轮复核：轮换失败路径与幂等 =====
 
 def test_remove_hook_treats_structured_404_as_gone(monkeypatch):
     from src.domains.mgmt.user import repo_manager as rm
@@ -480,7 +451,6 @@ def test_rotation_does_not_skip_old_token_stored_in_platform_column(monkeypatch)
 
 
 def test_rotation_end_to_end_fake_hooks_api(monkeypatch):
-    """真实轮换代码 + 真实 provider/DB + 假 GitCode hooks API 的端到端验证。"""
     import src.domains.mgmt.user.db as db
     from src.domains.mgmt.user import repo_manager as rm
     from src.domains.mgmt.user import webhook_secret_rotation as rot
@@ -604,7 +574,6 @@ def test_owner_token_matches_repo_provider(monkeypatch):
     assert m._owner_token("gitcode:owner/repo") == "GITCODE-TOKEN"
 
 def test_rotation_deletes_old_hook_even_when_upstream_password_empty(monkeypatch):
-    """上游 hook 存在但 password 为空串时不能跳过删旧；否则同 URL 建新会 422。"""
     m = _rot_mod()
     seen: dict = {}
     _stub_rotation_env(monkeypatch, m, seen)
@@ -653,7 +622,6 @@ def test_rotation_deletes_old_hook_even_when_upstream_password_empty(monkeypatch
     assert r["hook_id"] == 77
 
 def test_rotation_delete_uses_all_candidate_tokens_helper(monkeypatch):
-    """行为级：删旧 hook 按候选 token 依次尝试，首个失败仍尝试下一候选。"""
     m = _rot_mod()
     calls = []
 
@@ -677,7 +645,6 @@ def test_rotation_delete_uses_all_candidate_tokens_helper(monkeypatch):
     assert calls == [("tok-1", 9), ("tok-2", 9)]
 
 def test_migration_probe_propagates_non_missing_db_error(monkeypatch):
-    """探测遇到锁超时/连接错误不得伪装成「表不存在」后盖章。"""
     import sqlite3
     from contextlib import nullcontext
     from src.domains.mgmt.migrations.encrypt_managed_repo_secrets import (
@@ -705,7 +672,6 @@ def test_migration_probe_propagates_non_missing_db_error(monkeypatch):
         encrypt_managed_repo_secrets()
 
 def test_rotation_snapshots_upstream_password_before_delete(monkeypatch):
-    """force/无库内密钥时也必须在删旧前预读上游 password，补偿恢复消费该快照。"""
     m = _rot_mod()
     seen = {}
     _stub_rotation_env(monkeypatch, m, seen)
@@ -761,7 +727,6 @@ def test_rotation_snapshots_upstream_password_before_delete(monkeypatch):
 
 
 def test_rotation_upstream_calls_are_logged_without_secrets(monkeypatch):
-    """GET /hooks、DELETE、POST 每次上游调用都留接口日志，且不输出 token/password 值。"""
     m = _rot_mod()
     seen = {}
     orig_remove_hook = m._remove_hook
@@ -773,7 +738,6 @@ def test_rotation_upstream_calls_are_logged_without_secrets(monkeypatch):
     monkeypatch.setattr(m, "_repo_token", lambda k: "BOT-TOKEN-VERY-SECRET")
     monkeypatch.setattr(m, "_owner_token", lambda k: "")
     monkeypatch.setattr(m, "_stored_token_values", lambda k: [])
-    # 删旧走真实 _remove_hook 逻辑（打 rm.remove_webhook），GET 走真实 _upstream_hook_password
     from src.domains.mgmt.user import repo_manager as rm
 
     def fake_req(method, url, token="", body=None):
@@ -895,7 +859,6 @@ def test_provider_token_columns_logs_warning_and_propagates_unexpected(monkeypat
 
 
 def test_rotate_batch_aborts_on_progress_lock_lost(monkeypatch):
-    """CS7-10: 续期失败/锁丢失必须中止剩余批次，不得继续操作后续上游 hook。"""
     m = _rot_mod()
     calls = []
 
@@ -936,7 +899,6 @@ def test_rotate_batch_aborts_on_progress_lock_lost(monkeypatch):
 
 
 def test_prefetch_excludes_rc_webhook_secret_from_access_tokens(monkeypatch):
-    """Critical1: rc webhook 行是随机密钥本身，不得混入访问凭据候选导致幂等失效。"""
     m = _rot_mod()
     import src.domains.insight.public as insight_public
     import src.domains.mgmt.user.db as udb
@@ -952,12 +914,10 @@ def test_prefetch_excludes_rc_webhook_secret_from_access_tokens(monkeypatch):
     toks = ctx["tokens"]["gitcode:o/r"]
     assert "BOT-CANDIDATE" in toks
     assert "MATCH-SECRET" not in toks
-    # 幂等判据：existing == rc webhook 值时应仍能判断为随机密钥（不在访问候选集）
     assert "MATCH-SECRET" not in toks
 
 
 def test_prefetch_bad_rc_decrypt_does_not_drop_other_keys(monkeypatch):
-    """Informational: 单行坏密文只跳过该行，其余仓候选仍补齐。"""
     m = _rot_mod()
     import src.domains.insight.public as insight_public
     import src.domains.mgmt.user.db as udb
@@ -980,7 +940,6 @@ def test_prefetch_bad_rc_decrypt_does_not_drop_other_keys(monkeypatch):
 
 
 def test_rotate_all_uses_keyset_cursor_and_advances(monkeypatch):
-    """CS 高：游标翻页后不再反复读取前 N 个 skip_ok 仓。"""
     m = _rot_mod()
     allrows = [(f"gitcode:acme/r{i:02d}", 1, "", "") for i in range(5)]
     seen_sql = []
@@ -999,7 +958,6 @@ def test_rotate_all_uses_keyset_cursor_and_advances(monkeypatch):
         def _filtered(self):
             cur = ""
             if "repo_key > ?" in self._last_sql:
-                # params: provider, cursor, limit / provider, cursor for count
                 cur = self._last_params[1]
             rows = [r for r in allrows if r[0] > cur]
             limit = self._last_params[-1] if self._last_sql.strip().upper().startswith("SELECT") and "COUNT" not in self._last_sql.upper() else None
@@ -1060,7 +1018,6 @@ def test_rotation_cursor_persisted_per_provider_and_mode(monkeypatch):
 
 
 def test_get_bot_config_decrypts_platform_column_fallback(monkeypatch):
-    """CS：平台列回填加密后，get_bot_config 回落读取必须解密。"""
     monkeypatch.setenv("JWT_SECRET", "k" * 40)
     from src.domains.contracts.local import mgmt_local as ml
     from src.domains.mgmt.public import repo_secret_encrypt
@@ -1083,7 +1040,6 @@ def test_get_bot_config_decrypts_platform_column_fallback(monkeypatch):
 
 
 def test_auto_rotation_cycle_runs_without_manual_submit(monkeypatch):
-    """自动定时任务：无需 POST 提交，按平台游标自跑并持久化 next_cursor。"""
     m = _rot_mod()
     calls = {}
     persisted = []
@@ -1110,7 +1066,6 @@ def test_auto_rotation_cycle_runs_without_manual_submit(monkeypatch):
     assert out["enabled"] is True
     assert "webhook_secret_rotation_auto" in audit_calls
     assert calls["gitcode"]["last_key"] == "gitcode:acme/r00"
-    # 缺省 dry-run：不显式配置 DRY_RUN=0 时自动轮换只做对账，不写上游
     assert calls["gitcode"]["dry_run"] is True
     assert calls["gitcode"]["max_consecutive_errors"] == 3
     assert persisted == [("gitcode", True, "gitcode:acme/r19")]
@@ -1181,13 +1136,11 @@ def test_rotate_all_circuit_breaker_stops_and_keeps_position(monkeypatch):
     out = m.rotate_all_repo_webhook_secrets(dry_run=False, provider="gitcode", limit=5,
                                            max_consecutive_errors=2)
     assert out["scanned"] == 2 and out["breaker"] is True
-    # 失败段从第一个仓开始：游标停在失败段之前（原始游标空），下一轮重试失败仓
     assert out["next_cursor"] == ""
     assert out["remaining"] == 3
 
 
 def test_rotation_scheduler_worker_runs_auto_cycle(monkeypatch):
-    """独立定时任务启动后自动执行 auto cycle（无人工调用）。"""
     import asyncio
     m = _rot_mod()
     calls = []
@@ -1222,7 +1175,6 @@ def test_decrypt_field_or_empty_counts_failure_without_leaking(monkeypatch, capl
 
 
 def test_periodic_worker_stop_waits_for_inflight_batch():
-    """CS7-08：停止调度时必须等在飞同步批次收尾，不能留下后台线程改上游。"""
     import asyncio
     import threading
     import time
@@ -1288,7 +1240,6 @@ def test_rotation_auto_marks_complete_and_stops_polling(monkeypatch):
 
 
 def test_rotation_auto_no_token_blocks_completion_then_retries(monkeypatch):
-    """no_token 仓未处理成功时不得写完成标记；token 恢复后下一轮继续补做。"""
     m = _rot_mod()
     meta = {}
     import src.domains.mgmt.user.db as db

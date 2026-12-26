@@ -1,8 +1,3 @@
-"""mgmt 审计适配层：mgmt 进程本地落库，其他进程写本地队列由 mgmt 定时拉取。
-
-链头与 seq 只由 mgmt 进程的 AuditStore 分配；非 mgmt 进程只写本地队列文件，
-不打开 mgmt 的连接、不调用 mgmt 服务、不直接写 audit_logs。身份/仓库/域解析在 mgmt 适配层注入。
-"""
 from __future__ import annotations
 
 import logging
@@ -99,6 +94,35 @@ def _domain_from_scope(scope: dict) -> str:
     return domain_of_module(module) or _own_domain()
 
 
+def _audit_token(scope: dict) -> str:
+    headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+               for k, v in (scope.get("headers") or [])}
+    auth = headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    private = headers.get("private-token", "")
+    if private:
+        return private.strip()
+    raw = (scope.get("query_string") or b"").decode("latin-1")
+    for pair in raw.split("&") if raw else []:
+        key, _, value = pair.partition("=")
+        if key == "access_token" and value:
+            from urllib.parse import unquote_plus
+            return unquote_plus(value)
+    return ""
+
+
+def _verified_actor(token: str, verifier, actor_type: str) -> Actor | None:
+    try:
+        info = verifier(token) or {}
+        uid = str(info.get("user_id") or "")
+        if uid:
+            return Actor(id=uid, type=actor_type)
+    except Exception as exc:
+        log.warning("audit actor token verification failed (%s): %s", actor_type, type(exc).__name__)
+    return None
+
+
 def _actor_from_scope(scope: dict) -> Actor:
     state = (scope.get("state") or {}).get("grape_actor")
     if isinstance(state, dict) and state.get("id"):
@@ -107,28 +131,42 @@ def _actor_from_scope(scope: dict) -> Actor:
                for k, v in (scope.get("headers") or [])}
     if headers.get("x-runtime-credential"):
         return Actor(id="", type="worker")
-    auth = headers.get("authorization", "")
-    if not auth.lower().startswith("bearer "):
-        return Actor(id="", type="")
-    token = auth[7:].strip()
+    token = _audit_token(scope)
+    if not token:
+        return Actor(id="", type="system")
     if token.startswith("rta_"):
         return Actor(id="", type="worker")
+    if token.startswith(("tk_", "tko_", "grape_")):
+        from src.kernel.auth_sdk.auth_token import (
+            verify_api_token, verify_session_token, verify_takeover_token,
+        )
+        for prefix, verifier, actor_type in (
+            ("tk_", verify_session_token, "session"),
+            ("tko_", verify_takeover_token, "session"),
+            ("grape_", verify_api_token, "api_key"),
+        ):
+            if token.startswith(prefix):
+                actor = _verified_actor(token, verifier, actor_type)
+                if actor:
+                    return actor
+                break
     try:
         from src.kernel.auth_sdk.jwt_utils import verify_access_token
         payload = verify_access_token(token) or {}
         if payload.get("sub"):
-            kind = "admin" if payload.get("role") == 1 else "user"
+            role = payload.get("role")
+            kind = "admin" if role in (1, "admin") else "user"
             return Actor(id=str(payload["sub"]), type=kind,
                          username=str(payload.get("username") or ""))
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("audit actor token verification failed (jwt): %s", type(exc).__name__)
     try:
         from src.domains.mgmt.user.db import validate_token
         uid = validate_token(token)
         if uid:
             return Actor(id=str(uid), type="session")
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("audit actor token verification failed (session): %s", type(exc).__name__)
     return Actor(id="", type="")
 
 
@@ -184,7 +222,6 @@ def _build_store(*, store: Any | None = None, hmac_secret: bytes | None = None,
 def install(app: Any, *, store: Any | None = None,
             hmac_secret: bytes | None = None, spool_dir: str = "",
             ensure: bool = True, role: str | None = None) -> Any:
-    """装 L0 中间件与显式注解写入器；返回当前进程的 store/writer。"""
     global _STORE, _SPOOL_DIR
     if getattr(app, "_grape_audit_installed", False):
         return _STORE
@@ -215,7 +252,6 @@ def install(app: Any, *, store: Any | None = None,
 
 
 def local_store() -> AuditStore:
-    """返回 mgmt 本地 store（队列消费与本地落库共用）。"""
     global _STORE
     if not isinstance(_STORE, AuditStore):
         _STORE = _build_store(force_mgmt=True)
@@ -223,7 +259,6 @@ def local_store() -> AuditStore:
 
 
 def drain_pending_queue() -> dict:
-    """mgmt 定时消费各域落盘队列；失败行由消费者保留重试。"""
     from src.domains.mgmt.audit.queue import drain_once
 
     return drain_once(local_store(), _default_spool_dir())
@@ -231,7 +266,6 @@ def drain_pending_queue() -> dict:
 
 def legacy_log_audit(event_type: str, user_id: Any = 0, operator_id: Any = 0,
                      ip: str = "", detail: dict | None = None) -> None:
-    """grape log_audit 的 v2 转发实现（保留白名单语义）。"""
     from src.domains.mgmt.auth import audit as mgmt_audit
 
     if event_type not in mgmt_audit.EVENT_TYPES:

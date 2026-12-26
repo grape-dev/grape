@@ -1,20 +1,3 @@
-"""Issue #5461: single authoritative judge for scene-node plugin scope.
-
-Mirrors ``scene_skill_scope`` for the plugin resource introduced by the scene
-card plugin configuration work.
-
-Fixed rule:
-    A repo-scoped scene MUST NOT reference a ``user``-scope plugin by name
-    (no implicit drift).  An explicit per-node confirmation marker (the
-    frontend's "personal asset shared with the whole repo" dialog) is the only
-    channel that lets a user-scope plugin run in a repo scene.
-
-Existence policy:
-    A plugin that cannot be found in the market/registry is NOT a save blocker;
-    it degrades to ``plugin_pending`` on the node (same spirit as the
-    ``skill_pending`` degradation from Issue #1844) so dispatch can negotiate
-    install later.
-"""
 from src.kernel.config import log
 
 SCENE_SCOPE_REPO = "repo"
@@ -23,7 +6,6 @@ DEFAULT_ERROR_POLICY = "deny"
 
 
 def plugin_name(entry) -> str:
-    """Normalize a node plugin entry (str or legacy dict) to its name."""
     if isinstance(entry, dict):
         return str(entry.get("name") or entry.get("plugin_name") or "").strip()
     return str(entry or "").strip()
@@ -40,7 +22,6 @@ def _entry_confirmed(node: dict, entry) -> bool:
 
 
 def get_plugin_scope_info(name: str, repo_key: str = "", user_id: str = "") -> dict:
-    """Resolve a plugin's scope/owner. Returns ``{found, name, scope, owner_id, ...}``."""
     name = (name or "").strip()
     if not name:
         return {"found": False, "name": "", "scope": "", "owner_id": "", "source": "empty"}
@@ -59,7 +40,7 @@ def get_plugin_scope_info(name: str, repo_key: str = "", user_id: str = "") -> d
                 row = db.execute(
                     "SELECT name, display_name, scope, owner_id FROM grape_t_plugin "
                     "WHERE name=? AND status='active' LIMIT 1", (name,)).fetchone()
-    except Exception as e:  # noqa: BLE001 - caller decides fail-closed/allow
+    except Exception as e:
         log.warning(f"scene_plugin_scope: market lookup failed (plugin={name}): {e}")
         return {"found": False, "name": name, "scope": "", "owner_id": "",
                 "source": "db_error", "error": str(e)}
@@ -68,19 +49,15 @@ def get_plugin_scope_info(name: str, repo_key: str = "", user_id: str = "") -> d
                 "display_name": row[1] or row[0] or name,
                 "scope": row[2] or "", "owner_id": row[3] or "",
                 "source": "market"}
-    # Registry (C1 installed) rows are three-tier now (Issue #5509): resolve with
-    # the caller's repo/user context so repo-scoped rows stay repo-compatible and
-    # user-scoped rows are only found by their owner.
     try:
         from src.domains.mgmt.plugins.registry import get_plugin
         installed = get_plugin(name, repo_key=repo_key, user_id=str(user_id or ""))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"scene_plugin_scope: registry lookup failed (plugin={name}): {e}")
         installed = None
     if installed:
         _reg_scope = installed.get("scope") or "org"
         if _reg_scope == "org":
-            # 存量/全局安装语义 = 平台内置（repo 级场景可引用），沿用旧 "installed" 档位
             _scope, _owner = "installed", ""
         else:
             _scope, _owner = _reg_scope, installed.get("owner_id") or ""
@@ -113,7 +90,6 @@ def _result(name: str, expected_scope: str, *, ok: bool, scope: str = "",
 
 def evaluate(name, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
              *, node: dict | None = None, user_id: str | int = "") -> dict:
-    """Judge whether a scene node may reference ``name`` under scene scope."""
     _name = plugin_name(name)
     expected_scope = SCENE_SCOPE_REPO if scene_scope is None else (
         scene_scope or SCENE_SCOPE_REPO)
@@ -166,7 +142,6 @@ def evaluate(name, repo_key: str, scene_scope: str | None = SCENE_SCOPE_REPO,
 
 
 def sync_plugin_pending(node: dict, result: dict) -> None:
-    """Persist the degradation marker on the node (``plugin_pending`` list)."""
     if not isinstance(node, dict):
         return
     name = (result or {}).get("plugin") or ""
@@ -186,7 +161,6 @@ def sync_plugin_pending(node: dict, result: dict) -> None:
 
 
 def collect_pending(node: dict, repo_key: str, user_id: str | int = "") -> list:
-    """Evaluate all node plugins, sync pending markers, return pending names."""
     out: list = []
     for entry in (node.get("plugins") or []) if isinstance(node, dict) else []:
         result = evaluate(entry, repo_key, SCENE_SCOPE_REPO, node=node, user_id=user_id)
