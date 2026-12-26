@@ -161,7 +161,7 @@ EVENT_CATALOG = [
                "dropped": {"type": "integer", "min": 0},
                "local_tool_invokes": {"type": "integer", "min": 0},
                "local_tool_dropped": {"type": "integer", "min": 0}},
-     "description": "客户端心跳（本地 PV/事件数/丢弃数）"},
+     "description": "客户端心跳（本地 PV/事件数/丢弃数与工具调用/工具丢弃计数）"},
 ]
 
 OWNER = "grape-dsh"
