@@ -7,7 +7,7 @@ SRC_ROOT = REPO_ROOT / "src"
 BASELINE_PATH = Path(__file__).resolve().parents[1] / "silent_except_baseline.json"
 
 DEV_BASELINE_SHA = "e260c6bee381d5d9fc922f93c5e440e3cf164e8f"
-DEV_BASELINE_TOTAL = 1341
+DEV_BASELINE_TOTAL = 1327
 
 _SILENT_EXCEPT = re.compile(r"^\s*except\b.*:\s*(pass|continue)\s*$")
 _EXCEPT_HEADER = re.compile(r"^\s*except\b.*:\s*$")

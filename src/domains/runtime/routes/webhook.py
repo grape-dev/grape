@@ -121,10 +121,53 @@ def persist_webhook_event(repo_key: str, provider: str, event_header: str,
 
     result = enqueue_webhook(repo_key=repo_key, provider=provider,
                              event_header=event_header, body=body, headers=headers)
-    from src.domains.runtime.grape_context_handoff import deliver_webhook
-
-    deliver_webhook(repo_key, provider, event_header, body, headers)
+    _context_on_webhook(repo_key, provider, event_header, body, result)
     return result
+
+
+def _context_on_webhook(repo_key: str, provider: str, event_header: str, body: bytes, result: dict) -> None:
+    import hashlib
+    import json
+
+    if not repo_key or not event_header:
+        return
+    try:
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        return
+    delivery_id = str((result or {}).get("id") or "")
+    if not delivery_id:
+        delivery_id = str(payload.get("delivery_id") or payload.get("id") or "")
+    if not delivery_id:
+        return
+    try:
+        from src.kernel import cross_write
+        from src.kernel import db_registry
+        from src.domains.mgmt import public as _mgmt_public
+
+        digest = hashlib.sha256(f"{repo_key}:{delivery_id}".encode("utf-8")).hexdigest()
+        item = {"repo_key": repo_key, "provider": provider, "event_header": event_header,
+                "payload": payload, "delivery_id": delivery_id}
+
+        def _apply() -> None:
+            if db_registry.domain_route("mgmt") == "unavailable":
+                raise RuntimeError("mgmt domain unavailable for context webhook ingest")
+            _mgmt_public.context_ingest_webhook(
+                repo_key, provider, event_header, payload, delivery_id)
+
+        result = cross_write.submit(
+            "mgmt", "context_webhook_ingest", f"context-webhook:{digest}", item, _apply)
+        if result.get("status") == "failed":
+            import logging
+            logging.getLogger(__name__).warning(
+                f"context webhook ingress queued for retry repo={repo_key} delivery={delivery_id}: "
+                f"{result.get('error')}")
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning(
+            f"context webhook ingress failed repo={repo_key} delivery={delivery_id}: {exc}")
 
 
 def _issue_opened_number(payload: dict) -> str:

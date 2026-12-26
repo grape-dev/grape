@@ -557,23 +557,23 @@ async def start_mgmt_tasks(app) -> dict:
         log.warning(f"Authz decision log retention start failed: {e}")
 
     try:
-        async def _grape_context_loop():
+        async def _context_loop():
             try:
                 interval = float(os.environ.get("GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS", "60") or 60)
             except ValueError:
                 interval = 60.0
             while True:
                 try:
-                    from src.api.grape_context_wiring import get_service
-                    service = get_service()
-                    await asyncio.to_thread(service.due_scan)
+                    from src.domains.context.scheduler import ContextScheduler
+                    scheduler = ContextScheduler()
+                    await asyncio.to_thread(scheduler.run_once)
                 except Exception as exc:
-                    log.warning(f"grape-context due scan failed: {exc}")
+                    log.warning(f"context due scan failed: {exc}")
                 await asyncio.sleep(max(1.0, interval))
 
-        h["grape_context_task"] = asyncio.create_task(_grape_context_loop())
+        h["context_task"] = asyncio.create_task(_context_loop())
     except Exception as e:
-        log.warning(f"grape-context scheduler start failed: {e}")
+        log.warning(f"context scheduler start failed: {e}")
 
     return h
 
@@ -586,11 +586,11 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
             await _gsb_selftest
         except (asyncio.CancelledError, Exception):
             pass
-    _grape_context_task = h.get("grape_context_task")
-    if _grape_context_task:
-        _grape_context_task.cancel()
+    _context_task = h.get("context_task")
+    if _context_task:
+        _context_task.cancel()
         try:
-            await asyncio.wait_for(_grape_context_task, timeout=5)
+            await asyncio.wait_for(_context_task, timeout=5)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
     _lease_sweep_task = h.get("lease_sweep_task")

@@ -1,0 +1,136 @@
+name: context-e2e
+
+services:
+  mysql:
+    image: mysql:8.4
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+08:00
+      - --max-connections=100
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-context_e2e}
+      MYSQL_USER: ${MYSQL_USER:-grape}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+    ports:
+      - 127.0.0.1:${CONTEXT_E2E_MYSQL_PORT:-13306}:3306
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\""]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  mocks:
+    image: ${CONTEXT_E2E_PYTHON_IMAGE:-python:3.12-slim-bookworm}
+    command: ["python3", "/app/mock_server.py", "19011", "19012"]
+    volumes:
+      - ./mock_server.py:/app/mock_server.py:ro
+    ports:
+      - 127.0.0.1:${CONTEXT_E2E_MOCK_LLM_PORT:-19011}:19011
+      - 127.0.0.1:${CONTEXT_E2E_MOCK_GIT_PORT:-19012}:19012
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:19012/__stats', timeout=3)"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+      start_period: 3s
+    restart: unless-stopped
+
+  mgmt:
+    image: ${CONTEXT_E2E_IMAGE:-grape-mgmt:latest}
+    command: ["mgmt"]
+    environment:
+      PYTHONPATH: /app
+      GRAPE_PROCESS_ROLE: mgmt
+      GRAPE_PROCESS: mgmt
+      DEVOPS_DB_BACKEND: mysql
+      DEVOPS_DB_HOST: mysql
+      DEVOPS_DB_PORT: "3306"
+      DEVOPS_DB_USER: ${MYSQL_USER:-grape}
+      DEVOPS_DB_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      DEVOPS_DB_NAME: ${MYSQL_DATABASE:-context_e2e}
+      GRAPE_DDL_OWNER_GUARD: "0"
+      DEVOPS_WORKSPACE_DIR: /tmp/ws
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      GRAPE_DB_ENCRYPTION_KEY: ${GRAPE_DB_ENCRYPTION_KEY:?GRAPE_DB_ENCRYPTION_KEY is required}
+      GRAPE_AUTHZ_MODE: "off"
+      GRAPE_AUTHZ_DB: /tmp/grape_authz.sqlite
+      GRAPE_AUTO_DETECT_URL: "false"
+      COOKIE_SECURE: "false"
+      PUBLIC_BASE_URL: http://127.0.0.1:18082
+      GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS: "2"
+      GRAPE_CONTEXT_DEFAULT_CEILING: org
+      GRAPE_CONTEXT_MAX_CONTENT_BYTES: "1048576"
+      LLM_BASE_URL: http://mocks:19011/v1
+      LLM_MODEL: context-e2e-model
+      LLM_API_KEY: context-e2e-key
+    volumes:
+      - ../../src:/app/src:ro
+      - ${CONTEXT_E2E_CONFIGS_DIR:?CONTEXT_E2E_CONFIGS_DIR is required}:/app/configs
+      - ../../help:/app/help:ro
+      - ../../contracts:/app/contracts:ro
+      - ../../assets:/app/assets:ro
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    ports:
+      - ${CONTEXT_E2E_MGMT_BIND:-127.0.0.1:18081}:38081
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:38081/health"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+    depends_on:
+      mysql:
+        condition: service_healthy
+      mocks:
+        condition: service_healthy
+    restart: unless-stopped
+
+  event:
+    image: ${CONTEXT_E2E_IMAGE:-grape-mgmt:latest}
+    command: ["event"]
+    environment:
+      PYTHONPATH: /app
+      GRAPE_PROCESS_ROLE: event
+      GRAPE_PROCESS: event
+      DEVOPS_DB_BACKEND: mysql
+      DEVOPS_DB_HOST: mysql
+      DEVOPS_DB_PORT: "3306"
+      DEVOPS_DB_USER: ${MYSQL_USER:-grape}
+      DEVOPS_DB_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      DEVOPS_DB_NAME: ${MYSQL_DATABASE:-context_e2e}
+      GRAPE_DDL_OWNER_GUARD: "0"
+      DEVOPS_WORKSPACE_DIR: /tmp/ws
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      GRAPE_DB_ENCRYPTION_KEY: ${GRAPE_DB_ENCRYPTION_KEY:?GRAPE_DB_ENCRYPTION_KEY is required}
+      GRAPE_AUTHZ_MODE: "off"
+      GRAPE_AUTO_DETECT_URL: "false"
+      PUBLIC_BASE_URL: http://127.0.0.1:18082
+      LLM_BASE_URL: http://mocks:19011/v1
+      LLM_MODEL: context-e2e-model
+      LLM_API_KEY: context-e2e-key
+    volumes:
+      - ../../src:/app/src:ro
+      - ${CONTEXT_E2E_CONFIGS_DIR:?CONTEXT_E2E_CONFIGS_DIR is required}:/app/configs
+      - ../../help:/app/help:ro
+      - ../../contracts:/app/contracts:ro
+      - ../../assets:/app/assets:ro
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    ports:
+      - ${CONTEXT_E2E_EVENT_BIND:-127.0.0.1:18082}:38082
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:38082/health"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+    depends_on:
+      mysql:
+        condition: service_healthy
+      mocks:
+        condition: service_healthy
+    restart: unless-stopped

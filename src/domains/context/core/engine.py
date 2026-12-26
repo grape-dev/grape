@@ -1,0 +1,1198 @@
+from __future__ import annotations
+
+import logging
+from dataclasses import replace
+
+_ledger_log = logging.getLogger("devops-bot")
+
+from ..aci import (
+    ACI_SUPPORTED_VERSIONS,
+    ACI_VERSION,
+    AccessEvent,
+    AccessOutcome,
+    Approval,
+    ApprovalState,
+    Artifact,
+    AuditEvent,
+    AuditOutcome,
+    Capabilities,
+    Claim,
+    Citation,
+    ClaimState,
+    CitedClaim,
+    Envelope,
+    Lifecycle,
+    Manifest,
+    NavigatedUnit,
+    ProductionContribution,
+    WriteOutcome,
+    WriteResult,
+    ReadOp,
+    RedactionAction,
+    RedactionRecord,
+    ScopeInfo,
+    ScopeState,
+    StagedContent,
+    VerifyReport,
+    Visibility,
+    ViewRole,
+    VersionChanges,
+    WriteOp,
+    approval_valid,
+    authorized,
+    content_hash,
+    manifest_hash,
+    merge_production,
+    next_manifest,
+    operation_payload_hash,
+    redact_manifest,
+    restore_manifest,
+    retire_manifest,
+    update_claim_state,
+    valid_for,
+    visible_at,
+    well_formed,
+)
+from .ports import BlobStore, ContextStore, Policy
+
+
+class ContextError(RuntimeError):
+    pass
+
+
+class Denied(ContextError):
+    pass
+
+
+class Invalid(ContextError):
+    pass
+
+
+class ContextEngine:
+    def __init__(
+        self,
+        store: ContextStore,
+        blobs: BlobStore | None,
+        policy: Policy,
+        *,
+        hcap: int = 2,
+        max_budget: int = 32,
+        max_search_limit: int = 64,
+    ) -> None:
+        self.store = store
+        self.blobs = blobs
+        self.policy = policy
+        self.hcap = hcap
+        self.max_budget = max_budget
+        self.max_search_limit = max_search_limit
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(
+            api_version=ACI_VERSION,
+            supported_versions=ACI_SUPPORTED_VERSIONS,
+            hcap=self.hcap,
+            max_budget=self.max_budget,
+            max_search_limit=self.max_search_limit,
+        )
+
+    def _audit(
+        self,
+        env: Envelope,
+        action: WriteOp,
+        outcome: AuditOutcome,
+        *,
+        base: int | None = None,
+        new_version: int | None = None,
+        idem_key: str | None = None,
+        approval_id: str | None = None,
+        reason: str = "",
+    ) -> None:
+        self.store.audit_append(
+            AuditEvent(
+                actor=env.principal,
+                action=action,
+                scope=env.scope,
+                purpose=env.purpose,
+                base_version=base,
+                new_version=new_version,
+                idem_key=idem_key,
+                outcome=outcome,
+                approval_id=approval_id,
+                reason=reason,
+            )
+        )
+
+    def _access(
+        self,
+        env: Envelope,
+        operation: ReadOp,
+        outcome: AccessOutcome,
+        *,
+        version: int | None = None,
+        unit_key: str = "",
+        role: str = "",
+        query: str = "",
+        result_count: int = 0,
+        content_hash: str = "",
+    ) -> None:
+        try:
+            self.store.access_append(
+                AccessEvent(
+                    actor=env.principal,
+                    operation=operation,
+                    scope=env.scope,
+                    purpose=env.purpose,
+                    version=version,
+                    outcome=outcome,
+                    unit_key=unit_key or "",
+                    role=role or "",
+                    query=query or "",
+                    result_count=int(result_count or 0),
+                    content_hash=content_hash or "",
+                )
+            )
+        except Exception as exc:
+            _ledger_log.debug(f"context access ledger append skipped: {exc}")
+
+    def _can_read_scope(self, env: Envelope, scope: str) -> bool:
+        if env.scope != scope:
+            return False
+        checker = getattr(self.policy, "allows_read_scope", None)
+        if callable(checker):
+            return bool(checker(env, scope))
+        return True
+
+    def _can_write(self, env: Envelope, op: WriteOp, scope: str) -> bool:
+        if env.scope != scope:
+            return False
+        return bool(self.policy.allows_write(env, op, scope))
+
+    def _can_review(self, env: Envelope, scope: str) -> bool:
+        if env.scope != scope:
+            return False
+        checker = getattr(self.policy, "allows_review", None)
+        if callable(checker):
+            return bool(checker(env, scope))
+        return bool(self.policy.allows_write(env, WriteOp.PUBLISH, scope))
+
+    def resolve(self, env: Envelope) -> ScopeInfo | None:
+        if not self._can_read_scope(env, env.scope):
+            self._access(env, ReadOp.RESOLVE, AccessOutcome.NOT_FOUND)
+            return None
+        meta = self.store.get_scope_meta(env.scope)
+        if meta is None:
+            self._access(env, ReadOp.RESOLVE, AccessOutcome.NOT_FOUND)
+            return None
+        ceiling, current, _nxt = meta
+        self._access(env, ReadOp.RESOLVE, AccessOutcome.FOUND, version=current)
+        return ScopeInfo(
+            scope=env.scope,
+            ceiling=ceiling,
+            current_version=current,
+        )
+
+    def _readable(self, env: Envelope, ceiling: Visibility, artifact: Artifact, redactions: set[str]) -> bool:
+        return (
+            artifact.status == Lifecycle.ACTIVE
+            and artifact.content_hash not in redactions
+            and authorized(env, env.scope, ceiling, artifact.visibility)
+            and bool(self.policy.allows_read(env, artifact))
+        )
+
+    def _readable_from_artifacts(self, env: Envelope, ceiling: Visibility, artifacts: list[Artifact], redactions: set[str]) -> set[str]:
+        return {
+            artifact.unit_key
+            for artifact in artifacts
+            if self._readable(env, ceiling, artifact, redactions)
+        }
+
+    def _read_artifact(self, env: Envelope, version: int, unit_key: str, role: str) -> Artifact | None:
+        if not self._can_read_scope(env, env.scope):
+            return None
+        ceiling = self.store.version_ceiling(env.scope, version)
+        if ceiling is None:
+            return None
+        try:
+            view_role = ViewRole(role)
+        except ValueError:
+            return None
+        artifact = self.store.get_artifact(env.scope, version, unit_key, view_role.value)
+        if artifact is None:
+            return None
+        redactions = self.store.redactions_active(env.scope)
+        if not self._readable(env, ceiling, artifact, redactions):
+            return None
+        return artifact
+
+    def read(self, env: Envelope, version: int, unit_key: str, role: str) -> Artifact | None:
+        artifact = self._read_artifact(env, version, unit_key, role)
+        if artifact is None:
+            self._access(env, ReadOp.READ, AccessOutcome.NOT_FOUND, version=version,
+                         unit_key=unit_key, role=role)
+            return None
+        self._access(env, ReadOp.READ, AccessOutcome.FOUND, version=version,
+                     unit_key=unit_key, role=role, result_count=1,
+                     content_hash=artifact.content_hash)
+        return artifact
+
+    def _search_artifacts(
+        self,
+        env: Envelope,
+        version: int,
+        query: str,
+        limit: int,
+        ceiling: Visibility,
+    ) -> list[Artifact]:
+        bounded = max(1, min(int(limit or 32), self.max_search_limit))
+        redactions = self.store.redactions_active(env.scope)
+        result: list[Artifact] = []
+        seen: set[tuple[str, str]] = set()
+        matched = self.store.search_artifacts(env.scope, version, query or "", bounded * 2)
+        for artifact in matched:
+            key = (artifact.unit_key, artifact.role.value)
+            if key in seen:
+                continue
+            if self._readable(env, ceiling, artifact, redactions):
+                result.append(artifact)
+                seen.add(key)
+                if len(result) >= bounded:
+                    return result
+        q = str(query or "").strip()
+        if not q:
+            return result
+        needle = q.encode("utf-8")
+        scan_fn = getattr(self.store, "search_candidates", None)
+        scan = scan_fn(env.scope, version, bounded * 4) if callable(scan_fn) else []
+        for artifact in scan:
+            key = (artifact.unit_key, artifact.role.value)
+            if key in seen:
+                continue
+            if not self._readable(env, ceiling, artifact, redactions):
+                continue
+            body = self._content(artifact.content_hash)
+            if body is None or needle not in body:
+                continue
+            result.append(artifact)
+            seen.add(key)
+            if len(result) >= bounded:
+                break
+        return result
+
+    def search(self, env: Envelope, version: int, query: str, limit: int = 32) -> list[Artifact]:
+        if not self._can_read_scope(env, env.scope):
+            self._access(env, ReadOp.SEARCH, AccessOutcome.NOT_FOUND, version=version, query=query)
+            return []
+        ceiling = self.store.version_ceiling(env.scope, version)
+        if ceiling is None:
+            self._access(env, ReadOp.SEARCH, AccessOutcome.NOT_FOUND, version=version, query=query)
+            return []
+        result = self._search_artifacts(env, version, query, limit, ceiling)
+        self._access(env, ReadOp.SEARCH,
+                     AccessOutcome.FOUND if result else AccessOutcome.EMPTY,
+                     version=version, query=query, result_count=len(result))
+        return result
+
+    def assemble(self, env: Envelope, version: int, budget: int) -> list[Artifact]:
+        if not self._can_read_scope(env, env.scope):
+            self._access(env, ReadOp.ASSEMBLE, AccessOutcome.NOT_FOUND, version=version)
+            return []
+        ceiling = self.store.version_ceiling(env.scope, version)
+        if ceiling is None:
+            self._access(env, ReadOp.ASSEMBLE, AccessOutcome.NOT_FOUND, version=version)
+            return []
+        bounded = max(1, min(int(budget or 1), self.max_budget))
+        items = self._search_artifacts(env, version, "", bounded, ceiling)[:bounded]
+        self._access(env, ReadOp.ASSEMBLE,
+                     AccessOutcome.FOUND if items else AccessOutcome.EMPTY,
+                     version=version, result_count=len(items))
+        return items
+
+    def navigate(
+        self,
+        env: Envelope,
+        version: int,
+        start: str,
+        max_hops: int,
+    ) -> list[NavigatedUnit]:
+        if max_hops < 0 or max_hops > self.hcap:
+            self._access(env, ReadOp.NAVIGATE, AccessOutcome.NOT_FOUND, version=version,
+                         unit_key=start, result_count=0)
+            return []
+        if not self._can_read_scope(env, env.scope):
+            self._access(env, ReadOp.NAVIGATE, AccessOutcome.NOT_FOUND, version=version,
+                         unit_key=start, result_count=0)
+            return []
+        ceiling = self.store.version_ceiling(env.scope, version)
+        if ceiling is None:
+            self._access(env, ReadOp.NAVIGATE, AccessOutcome.NOT_FOUND, version=version,
+                         unit_key=start, result_count=0)
+            return []
+        redactions = self.store.redactions_active(env.scope)
+        visible = self._readable_from_artifacts(env, ceiling, self.store.artifacts_for(env.scope, version), redactions)
+        if start not in visible:
+            self._access(env, ReadOp.NAVIGATE, AccessOutcome.NOT_FOUND, version=version,
+                         unit_key=start, result_count=0)
+            return []
+        current = {start}
+        visited = {start}
+        out: list[NavigatedUnit] = []
+        hop_budget = 0
+        for hop in range(max_hops + 1):
+            for unit in sorted(current):
+                if unit in visible:
+                    out.append(NavigatedUnit(unit_key=unit, hops=hop))
+                    hop_budget += 1
+                    if hop_budget >= self.max_budget:
+                        self._access(env, ReadOp.NAVIGATE, AccessOutcome.FOUND, version=version,
+                                     unit_key=start, result_count=len(out))
+                        return out
+            if hop == max_hops:
+                break
+            nxt: set[str] = set()
+            for unit in sorted(current):
+                if unit not in visible:
+                    continue
+                for edge in self.store.edges_from(env.scope, version, unit):
+                    if edge.dst in visible and edge.dst not in visited:
+                        nxt.add(edge.dst)
+            visited.update(nxt)
+            current = nxt
+            if not current:
+                break
+        self._access(env, ReadOp.NAVIGATE,
+                     AccessOutcome.FOUND if out else AccessOutcome.EMPTY,
+                     version=version, unit_key=start, result_count=len(out))
+        return out
+
+    def cite(self, env: Envelope, version: int, unit_key: str, role: str) -> list[CitedClaim]:
+        artifact = self._read_artifact(env, version, unit_key, role)
+        if artifact is None:
+            self._access(env, ReadOp.CITE, AccessOutcome.NOT_FOUND, version=version,
+                         unit_key=unit_key, role=role)
+            return []
+        claims = self.store.claims_for_unit(env.scope, version, unit_key)
+        evidence_ids = {ev for claim in claims for ev in claim.evidence}
+        citations = {c.id: c for c in self.store.citations_by_ids(env.scope, version, evidence_ids)}
+        result = [
+            CitedClaim(
+                claim=claim,
+                citations=tuple(citations[eid] for eid in claim.evidence if eid in citations),
+            )
+            for claim in claims
+        ]
+        self._access(env, ReadOp.CITE,
+                     AccessOutcome.FOUND if result else AccessOutcome.EMPTY,
+                     version=version, unit_key=unit_key, role=role,
+                     result_count=len(result), content_hash=artifact.content_hash)
+        return result
+
+    def materialize(
+        self,
+        env: Envelope,
+        version: int,
+        unit_key: str,
+        role: str,
+        content_hash_value: str,
+    ) -> bytes | None:
+        artifact = self._read_artifact(env, version, unit_key, role)
+        if artifact is None:
+            self._access(env, ReadOp.MATERIALIZE, AccessOutcome.NOT_FOUND, version=version,
+                         unit_key=unit_key, role=role, content_hash=content_hash_value)
+            return None
+        if artifact.content_hash != content_hash_value:
+            self._access(env, ReadOp.MATERIALIZE, AccessOutcome.NOT_FOUND, version=version,
+                         unit_key=unit_key, role=role, content_hash=content_hash_value)
+            return None
+        if content_hash_value in self.store.redactions_active(env.scope):
+            self._access(env, ReadOp.MATERIALIZE, AccessOutcome.NOT_FOUND, version=version,
+                         unit_key=unit_key, role=role, content_hash=content_hash_value)
+            return None
+        data = self._content(content_hash_value)
+        if data is None:
+            self._access(env, ReadOp.MATERIALIZE, AccessOutcome.NOT_FOUND, version=version,
+                         unit_key=unit_key, role=role, content_hash=content_hash_value)
+            return None
+        if content_hash(data) != content_hash_value:
+            self._access(env, ReadOp.MATERIALIZE, AccessOutcome.NOT_FOUND, version=version,
+                         unit_key=unit_key, role=role, content_hash=content_hash_value)
+            return None
+        self._access(env, ReadOp.MATERIALIZE, AccessOutcome.FOUND, version=version,
+                     unit_key=unit_key, role=role, content_hash=content_hash_value,
+                     result_count=1)
+        return data
+
+    def _content(self, content_hash_value: str) -> bytes | None:
+        if self.blobs is not None:
+            data = self.blobs.get(content_hash_value)
+            if data is not None:
+                return data
+        return self.store.content(content_hash_value)
+
+    def _put_content(self, content_hash_value: str, data: bytes) -> None:
+        if self.blobs is None:
+            self.store.put_content(content_hash_value, data)
+            return
+        try:
+            self.blobs.put(content_hash_value, data)
+        except Exception as exc:
+            _ledger_log.warning(
+                f"context blob put failed hash={content_hash_value[:12]}, falling back to db: {exc}")
+            self.store.put_content(content_hash_value, data)
+            return
+        put_ref = getattr(self.store, "put_content_ref", None)
+        if callable(put_ref):
+            put_ref(content_hash_value)
+        else:
+            self.store.put_content(content_hash_value, data)
+
+    def changes(self, env: Envelope, since_version: int) -> VersionChanges:
+        if not self._can_read_scope(env, env.scope):
+            self._access(env, ReadOp.CHANGES, AccessOutcome.NOT_FOUND)
+            return VersionChanges(scope=env.scope, since_version=since_version, versions=())
+        versions = tuple(self.store.versions(env.scope, since_version))
+        self._access(env, ReadOp.CHANGES,
+                     AccessOutcome.FOUND if versions else AccessOutcome.EMPTY,
+                     version=versions[-1] if versions else None,
+                     result_count=len(versions))
+        return VersionChanges(
+            scope=env.scope,
+            since_version=since_version,
+            versions=versions,
+        )
+
+    def stage_content(self, env: Envelope, data: bytes) -> StagedContent:
+        return self.stage_contents(env, [data])[0]
+
+    def stage_contents(self, env: Envelope, items: list[bytes]) -> list[StagedContent]:
+        if not items:
+            return []
+        max_bytes = self._max_content_bytes()
+        encoded: list[tuple[str, bytes]] = []
+        for data in items:
+            if not isinstance(data, (bytes, bytearray)):
+                raise Invalid("content must be bytes")
+            raw = bytes(data)
+            if max_bytes and len(raw) > max_bytes:
+                raise Invalid("content too large")
+            encoded.append((content_hash(raw), raw))
+        if not self._can_write(env, WriteOp.STAGE, env.scope):
+            self._audit(env, WriteOp.STAGE, AuditOutcome.REFUSED)
+            raise Denied("stage denied")
+        unique: dict[str, bytes] = {}
+        for hash_value, raw in encoded:
+            unique.setdefault(hash_value, raw)
+        present_fn = getattr(self.store, "contents_present", None)
+        if callable(present_fn):
+            present = set(present_fn(list(unique)))
+        else:
+            present = {h for h in unique if self.store.content(h) is not None}
+        to_put: dict[str, bytes] = {h: raw for h, raw in unique.items() if h not in present}
+        staged: dict[str, bool] = {}
+        for hash_value, raw in to_put.items():
+            self._put_content(hash_value, raw)
+        for hash_value in unique:
+            inserted = self.store.stage(env.scope, hash_value, env.principal)
+            staged[hash_value] = not inserted
+        self._audit(env, WriteOp.STAGE, AuditOutcome.STAGED)
+        return [
+            StagedContent(
+                content_hash=hash_value,
+                scope=env.scope,
+                principal=env.principal,
+                duplicate=staged.get(hash_value, False),
+            )
+            for hash_value, _raw in encoded
+        ]
+
+    def _max_content_bytes(self) -> int:
+        try:
+            import os
+            return max(0, int(os.environ.get("GRAPE_CONTEXT_MAX_CONTENT_BYTES", "4194304")))
+        except ValueError:
+            return 4194304
+
+    def set_ceiling(self, env: Envelope, ceiling: Visibility) -> bool:
+        if not self._can_review(env, env.scope):
+            self._audit(env, WriteOp.SET_CEILING, AuditOutcome.REFUSED)
+            return False
+        state = self._scope_or_none(env.scope)
+        if state is None:
+            return False
+        if not self.store.set_ceiling(env.scope, ceiling):
+            return False
+        self._audit(env, WriteOp.SET_CEILING, AuditOutcome.SUCCEEDED, reason=f"ceiling={ceiling.value}")
+        return True
+
+    def _scope_or_none(self, scope: str) -> ScopeState | None:
+        meta = self.store.get_scope_meta(scope)
+        if meta is None:
+            return None
+        ceiling, current, nxt = meta
+        return ScopeState(
+            scope=scope,
+            ceiling=ceiling,
+            current_version=current,
+            next_version=nxt,
+            redacted_hashes=tuple(sorted(self.store.redactions_active(scope))),
+        )
+
+    def _ensure_scope_for_publish(self, scope: str, ceiling: Visibility) -> ScopeState:
+        return self.store.ensure_scope(scope, ceiling)
+
+    def _publish_commit(
+        self,
+        env: Envelope,
+        op: WriteOp,
+        *,
+        base: int | None,
+        idem_key: str,
+        payload_hash: str,
+        candidate: Manifest,
+        approval_id: str | None = None,
+        redaction: RedactionRecord | None = None,
+        reason: str = "",
+    ) -> WriteResult:
+        if not self._can_write(env, op, env.scope):
+            self._audit(env, op, AuditOutcome.REFUSED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+            return WriteResult(WriteOutcome.DENIED, detail="denied")
+        existing = self.store.idem_lookup(env.scope, idem_key)
+        if existing is not None:
+            if existing[0] == payload_hash:
+                self._audit(env, op, AuditOutcome.SUCCEEDED, base=base, new_version=existing[1], idem_key=idem_key, approval_id=approval_id, reason=reason)
+                return WriteResult(WriteOutcome.OK, version=existing[1])
+            self._audit(env, op, AuditOutcome.INVALIDATED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+            return WriteResult(WriteOutcome.INVALID, detail="idempotency key reused")
+        state = self._scope_or_none(env.scope)
+        if state is None:
+            if candidate.scope != env.scope or base is not None:
+                self._audit(env, op, AuditOutcome.CONFLICTED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+                return WriteResult(WriteOutcome.CONFLICT, detail="scope missing")
+            state = self._ensure_scope_for_publish(env.scope, candidate.ceiling)
+        if candidate.scope != env.scope:
+            self._audit(env, op, AuditOutcome.CONFLICTED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+            return WriteResult(WriteOutcome.CONFLICT, detail="scope mismatch")
+        if candidate.version != state.next_version:
+            self._audit(env, op, AuditOutcome.CONFLICTED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+            return WriteResult(WriteOutcome.CONFLICT, detail="version mismatch")
+        if base != state.current_version:
+            self._audit(env, op, AuditOutcome.CONFLICTED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+            return WriteResult(WriteOutcome.CONFLICT, detail="base mismatch")
+        if candidate.ceiling != state.ceiling:
+            self._audit(env, op, AuditOutcome.INVALIDATED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+            return WriteResult(WriteOutcome.INVALID, detail="ceiling mismatch")
+        if not env.principal.startswith("service:"):
+            current = self._current_manifest(env.scope)
+            current_artifacts = {
+                (a.unit_key, a.role.value): (a.visibility, a.content_hash)
+                for a in (current.artifacts if current is not None else ())
+            }
+            for artifact in candidate.artifacts:
+                if visible_at(artifact.visibility, env.clearance):
+                    continue
+                existing = current_artifacts.get((artifact.unit_key, artifact.role.value))
+                if existing == (artifact.visibility, artifact.content_hash):
+                    continue
+                self._audit(env, op, AuditOutcome.INVALIDATED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+                return WriteResult(WriteOutcome.INVALID, detail="visibility exceeds clearance")
+        if not well_formed(candidate):
+            self._audit(env, op, AuditOutcome.CONFLICTED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+            return WriteResult(WriteOutcome.CONFLICT, detail="ill formed")
+        active = self.store.redactions_active(env.scope)
+        if redaction is not None and redaction.action == RedactionAction.RESTORE:
+            active = active - {redaction.hash}
+        final_manifest = candidate
+        for hash_value in sorted(active):
+            final_manifest = redact_manifest(final_manifest, hash_value, candidate.version)
+        if not well_formed(final_manifest):
+            self._audit(env, op, AuditOutcome.CONFLICTED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+            return WriteResult(WriteOutcome.CONFLICT, detail="ill formed")
+        required_hashes = sorted({artifact.content_hash for artifact in final_manifest.artifacts})
+        present_fn = getattr(self.store, "contents_present", None)
+        present = set(present_fn(required_hashes)) if callable(present_fn) else {
+            h for h in required_hashes if self.store.content(h) is not None
+        }
+        if any(h not in present for h in required_hashes):
+            self._audit(env, op, AuditOutcome.INVALIDATED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+            return WriteResult(WriteOutcome.INVALID, detail="content hash missing")
+        scope_fn = getattr(self.store, "content_in_scope_many", None)
+        in_scope = set(scope_fn(env.scope, required_hashes)) if callable(scope_fn) else {
+            h for h in required_hashes if self.store.content_in_scope(env.scope, h)
+        }
+        if any(h not in in_scope for h in required_hashes):
+            self._audit(env, op, AuditOutcome.INVALIDATED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+            return WriteResult(WriteOutcome.INVALID, detail="content hash not staged in scope")
+        audit_event = AuditEvent(
+            actor=env.principal,
+            action=op,
+            scope=env.scope,
+            purpose=env.purpose,
+            base_version=base,
+            new_version=None,
+            idem_key=idem_key,
+            outcome=AuditOutcome.SUCCEEDED,
+            approval_id=approval_id,
+            reason=reason,
+        )
+        record = redaction
+        if record is not None:
+            record = RedactionRecord(
+                hash=record.hash,
+                action=record.action,
+                reason=record.reason,
+                approval_id=record.approval_id,
+                actor=record.actor,
+                version=candidate.version,
+            )
+        result = self.store.commit_publish(
+            scope=env.scope,
+            expected_current=state.current_version,
+            manifest=final_manifest,
+            idem_key=idem_key,
+            payload_hash=payload_hash,
+            audit=audit_event,
+            approval_id=approval_id,
+            redaction=record,
+        )
+        if result.outcome == WriteOutcome.OK:
+            return WriteResult(WriteOutcome.OK, version=result.version)
+        audit_outcome = {
+            WriteOutcome.CONFLICT: AuditOutcome.CONFLICTED,
+            WriteOutcome.INVALID: AuditOutcome.INVALIDATED,
+            WriteOutcome.DENIED: AuditOutcome.REFUSED,
+        }.get(result.outcome, AuditOutcome.CONFLICTED)
+        self._audit(env, op, audit_outcome, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
+        return WriteResult(result.outcome, detail=result.outcome.value)
+
+    def publish(
+        self,
+        env: Envelope,
+        base: int | None,
+        idem_key: str,
+        content_hash: str,
+        manifest: Manifest,
+    ) -> WriteResult:
+        if not idem_key or not isinstance(idem_key, str):
+            return WriteResult(WriteOutcome.INVALID, detail="idempotency key required")
+        if content_hash != manifest_hash(manifest):
+            return WriteResult(WriteOutcome.INVALID, detail="manifest content hash mismatch")
+        return self._publish_commit(
+            env,
+            WriteOp.PUBLISH,
+            base=base,
+            idem_key=idem_key,
+            payload_hash=content_hash,
+            candidate=manifest,
+        )
+
+    def _current_manifest(self, scope: str) -> Manifest | None:
+        meta = self.store.get_scope_meta(scope)
+        if meta is None or meta[1] is None:
+            return None
+        manifest = self.store.get_manifest(scope, meta[1])
+        if manifest is None:
+            return None
+        return replace(manifest, ceiling=meta[0])
+
+    def request_approval(self, env: Envelope, approval_id: str, action: WriteOp, target_hash: str) -> Approval:
+        if not isinstance(action, WriteOp):
+            try:
+                action = WriteOp(action)
+            except ValueError as exc:
+                raise Invalid("unknown approval action") from exc
+        write_op = action
+        if write_op not in (WriteOp.REDACT, WriteOp.CLAIM_STATE, WriteOp.RESTORE_REDACTION):
+            raise Invalid("action does not require approval")
+        if not self._can_write(env, write_op, env.scope):
+            self._audit(env, write_op, AuditOutcome.REFUSED, approval_id=approval_id, reason="approval request denied")
+            raise Denied("request approval denied")
+        existing = self.store.approval_get(approval_id)
+        if existing is not None:
+            if existing.scope != env.scope or existing.requester != env.principal:
+                raise Invalid("approval id already exists")
+            return existing
+        approval = Approval(
+            id=approval_id,
+            action=write_op,
+            scope=env.scope,
+            target_hash=target_hash,
+            requester=env.principal,
+            approver=None,
+            state=ApprovalState.PENDING,
+        )
+        if not self.store.approval_insert(approval):
+            return self.store.approval_get(approval_id) or approval
+        self._audit(env, write_op, AuditOutcome.SUCCEEDED, approval_id=approval_id, reason="approval requested")
+        return approval
+
+    def approve_approval(self, env: Envelope, approval_id: str) -> Approval | None:
+        if not self._can_review(env, env.scope):
+            self._audit(env, WriteOp.PUBLISH, AuditOutcome.REFUSED, approval_id=approval_id, reason="review denied")
+            raise Denied("review denied")
+        approval = self.store.approval_get(approval_id)
+        if approval is None or approval.scope != env.scope:
+            return None
+        if approval.state != ApprovalState.PENDING:
+            return approval
+        if approval.requester == env.principal:
+            self._audit(env, approval.action, AuditOutcome.REFUSED, approval_id=approval_id, reason="self approval denied")
+            raise Denied("self approval denied")
+        updated = Approval(
+            id=approval.id,
+            action=approval.action,
+            scope=approval.scope,
+            target_hash=approval.target_hash,
+            requester=approval.requester,
+            approver=env.principal,
+            state=ApprovalState.APPROVED,
+        )
+        if not self.store.approval_update(updated, expected_state=ApprovalState.PENDING.value):
+            return self.store.approval_get(approval_id)
+        self._audit(env, approval.action, AuditOutcome.SUCCEEDED, approval_id=approval_id, reason="approval approved")
+        return self.store.approval_get(approval_id) or updated
+
+    def reject_approval(self, env: Envelope, approval_id: str) -> Approval | None:
+        if not self._can_review(env, env.scope):
+            self._audit(env, WriteOp.PUBLISH, AuditOutcome.REFUSED, approval_id=approval_id, reason="review denied")
+            raise Denied("review denied")
+        approval = self.store.approval_get(approval_id)
+        if approval is None or approval.scope != env.scope:
+            return None
+        if approval.state != ApprovalState.PENDING:
+            return approval
+        updated = Approval(
+            id=approval.id,
+            action=approval.action,
+            scope=approval.scope,
+            target_hash=approval.target_hash,
+            requester=approval.requester,
+            approver=approval.approver,
+            state=ApprovalState.REJECTED,
+        )
+        if not self.store.approval_update(updated, expected_state=ApprovalState.PENDING.value):
+            return self.store.approval_get(approval_id)
+        self._audit(env, approval.action, AuditOutcome.SUCCEEDED, approval_id=approval_id, reason="approval rejected")
+        return self.store.approval_get(approval_id) or updated
+
+    def expire_approval(self, env: Envelope, approval_id: str) -> Approval | None:
+        if not self._can_review(env, env.scope):
+            self._audit(env, WriteOp.PUBLISH, AuditOutcome.REFUSED, approval_id=approval_id, reason="review denied")
+            raise Denied("review denied")
+        approval = self.store.approval_get(approval_id)
+        if approval is None or approval.scope != env.scope:
+            return None
+        if approval.state not in (ApprovalState.PENDING, ApprovalState.APPROVED):
+            return approval
+        updated = Approval(
+            id=approval.id,
+            action=approval.action,
+            scope=approval.scope,
+            target_hash=approval.target_hash,
+            requester=approval.requester,
+            approver=approval.approver,
+            state=ApprovalState.EXPIRED,
+        )
+        if not self.store.approval_update(updated, expected_state=approval.state.value):
+            return self.store.approval_get(approval_id)
+        self._audit(env, approval.action, AuditOutcome.SUCCEEDED, approval_id=approval_id, reason="approval expired")
+        return self.store.approval_get(approval_id) or updated
+
+    def _require_approval(
+        self,
+        env: Envelope,
+        op: WriteOp,
+        hash_value: str,
+        approval_id: str | None,
+        *,
+        base: int | None,
+        idem_key: str,
+        reason: str,
+    ) -> Approval | None:
+        approval = self.store.approval_get(approval_id) if approval_id else None
+        if approval_valid(approval, op, env.scope, hash_value):
+            return approval
+        self._audit(
+            env,
+            op,
+            AuditOutcome.REFUSED,
+            base=base,
+            idem_key=idem_key,
+            approval_id=approval_id,
+            reason=reason,
+        )
+        return None
+
+    def retire(self, env: Envelope, base: int | None, idem_key: str, unit_key: str) -> WriteResult:
+        if not self._can_write(env, WriteOp.RETIRE, env.scope):
+            self._audit(env, WriteOp.RETIRE, AuditOutcome.REFUSED, base=base, idem_key=idem_key)
+            return WriteResult(WriteOutcome.DENIED, detail="denied")
+        state = self._scope_or_none(env.scope)
+        if state is None:
+            self._audit(env, WriteOp.RETIRE, AuditOutcome.CONFLICTED, base=base, idem_key=idem_key)
+            return WriteResult(WriteOutcome.CONFLICT, detail="scope missing")
+        current = self._current_manifest(env.scope)
+        if current is None:
+            self._audit(env, WriteOp.RETIRE, AuditOutcome.CONFLICTED, base=base, idem_key=idem_key)
+            return WriteResult(WriteOutcome.CONFLICT, detail="empty scope")
+        candidate = retire_manifest(current, unit_key, state.next_version)
+        return self._publish_commit(
+            env,
+            WriteOp.RETIRE,
+            base=base,
+            idem_key=idem_key,
+            payload_hash=operation_payload_hash({"op": "retire", "scope": env.scope, "unit_key": unit_key}),
+            candidate=candidate,
+        )
+
+    def redact(
+        self,
+        env: Envelope,
+        base: int | None,
+        idem_key: str,
+        content_hash_value: str,
+        approval_id: str,
+        reason: str,
+    ) -> WriteResult:
+        if not self._can_write(env, WriteOp.REDACT, env.scope):
+            self._audit(
+                env,
+                WriteOp.REDACT,
+                AuditOutcome.REFUSED,
+                base=base,
+                idem_key=idem_key,
+                approval_id=approval_id,
+                reason=reason,
+            )
+            return WriteResult(WriteOutcome.DENIED, detail="denied")
+        approval = self._require_approval(
+            env,
+            WriteOp.REDACT,
+            content_hash_value,
+            approval_id,
+            base=base,
+            idem_key=idem_key,
+            reason=reason,
+        )
+        if approval is None:
+            return WriteResult(WriteOutcome.DENIED, detail="approval required")
+        state = self._scope_or_none(env.scope)
+        current = self._current_manifest(env.scope) if state is not None else None
+        if state is None or current is None:
+            self._audit(
+                env,
+                WriteOp.REDACT,
+                AuditOutcome.CONFLICTED,
+                base=base,
+                idem_key=idem_key,
+                approval_id=approval_id,
+                reason=reason,
+            )
+            return WriteResult(WriteOutcome.CONFLICT, detail="empty scope")
+        candidate = redact_manifest(current, content_hash_value, state.next_version)
+        record = RedactionRecord(
+            hash=content_hash_value,
+            action=RedactionAction.REDACT,
+            reason=reason,
+            approval_id=approval_id,
+            actor=env.principal,
+            version=state.next_version,
+        )
+        return self._publish_commit(
+            env,
+            WriteOp.REDACT,
+            base=base,
+            idem_key=idem_key,
+            payload_hash=operation_payload_hash({"op": "redact", "scope": env.scope, "content_hash": content_hash_value, "approval_id": approval_id}),
+            candidate=candidate,
+            approval_id=approval_id,
+            redaction=record,
+            reason=reason,
+        )
+
+    def restore_redaction(
+        self,
+        env: Envelope,
+        base: int | None,
+        idem_key: str,
+        content_hash_value: str,
+        approval_id: str,
+        reason: str,
+    ) -> WriteResult:
+        if not self._can_write(env, WriteOp.RESTORE_REDACTION, env.scope):
+            self._audit(
+                env,
+                WriteOp.RESTORE_REDACTION,
+                AuditOutcome.REFUSED,
+                base=base,
+                idem_key=idem_key,
+                approval_id=approval_id,
+                reason=reason,
+            )
+            return WriteResult(WriteOutcome.DENIED, detail="denied")
+        approval = self._require_approval(
+            env,
+            WriteOp.RESTORE_REDACTION,
+            content_hash_value,
+            approval_id,
+            base=base,
+            idem_key=idem_key,
+            reason=reason,
+        )
+        if approval is None:
+            return WriteResult(WriteOutcome.DENIED, detail="approval required")
+        state = self._scope_or_none(env.scope)
+        current = self._current_manifest(env.scope) if state is not None else None
+        if state is None or current is None or content_hash_value not in state.redacted_hashes:
+            self._audit(
+                env,
+                WriteOp.RESTORE_REDACTION,
+                AuditOutcome.CONFLICTED,
+                base=base,
+                idem_key=idem_key,
+                approval_id=approval_id,
+                reason=reason,
+            )
+            return WriteResult(WriteOutcome.CONFLICT, detail="not redacted")
+        candidate = restore_manifest(current, content_hash_value, state.next_version)
+        record = RedactionRecord(
+            hash=content_hash_value,
+            action=RedactionAction.RESTORE,
+            reason=reason,
+            approval_id=approval_id,
+            actor=env.principal,
+            version=state.next_version,
+        )
+        return self._publish_commit(
+            env,
+            WriteOp.RESTORE_REDACTION,
+            base=base,
+            idem_key=idem_key,
+            payload_hash=operation_payload_hash({"op": "restore", "scope": env.scope, "content_hash": content_hash_value, "approval_id": approval_id}),
+            candidate=candidate,
+            approval_id=approval_id,
+            redaction=record,
+            reason=reason,
+        )
+
+    def publish_claim_state(
+        self,
+        env: Envelope,
+        base: int | None,
+        idem_key: str,
+        target_hash: str,
+        claim_id: str,
+        state: ClaimState,
+        approval_id: str,
+        reason: str,
+    ) -> WriteResult:
+        if not self._can_write(env, WriteOp.CLAIM_STATE, env.scope):
+            self._audit(
+                env,
+                WriteOp.CLAIM_STATE,
+                AuditOutcome.REFUSED,
+                base=base,
+                idem_key=idem_key,
+                approval_id=approval_id,
+                reason=reason,
+            )
+            return WriteResult(WriteOutcome.DENIED, detail="denied")
+        if state == ClaimState.ACTIVE:
+            approval = self._require_approval(
+                env,
+                WriteOp.CLAIM_STATE,
+                target_hash,
+                approval_id,
+                base=base,
+                idem_key=idem_key,
+                reason=reason,
+            )
+            if approval is None:
+                return WriteResult(WriteOutcome.DENIED, detail="approval required")
+        scope_state = self._scope_or_none(env.scope)
+        current = self._current_manifest(env.scope) if scope_state is not None else None
+        if scope_state is None or current is None:
+            self._audit(
+                env,
+                WriteOp.CLAIM_STATE,
+                AuditOutcome.CONFLICTED,
+                base=base,
+                idem_key=idem_key,
+                approval_id=approval_id,
+                reason=reason,
+            )
+            return WriteResult(WriteOutcome.CONFLICT, detail="empty scope")
+        updated = update_claim_state(current, claim_id, state)
+        claim = next((c for c in updated.claims if c.id == claim_id), None)
+        if claim is None or claim.state != state:
+            self._audit(
+                env,
+                WriteOp.CLAIM_STATE,
+                AuditOutcome.INVALIDATED,
+                base=base,
+                idem_key=idem_key,
+                approval_id=approval_id,
+                reason=reason,
+            )
+            return WriteResult(WriteOutcome.INVALID, detail="illegal claim transition")
+        candidate = next_manifest(updated, scope_state.next_version)
+        return self._publish_commit(
+            env,
+            WriteOp.CLAIM_STATE,
+            base=base,
+            idem_key=idem_key,
+            payload_hash=operation_payload_hash({"op": "claim_state", "scope": env.scope, "claim_id": claim_id, "state": state.value, "approval_id": approval_id, "target_hash": target_hash}),
+            candidate=candidate,
+            approval_id=approval_id if state == ClaimState.ACTIVE else None,
+            reason=reason,
+        )
+
+    def audit_list(self, env: Envelope, limit: int = 100) -> list[AuditEvent]:
+        if not self._can_review(env, env.scope):
+            return []
+        return self.store.audit_list(env.scope, max(1, min(int(limit or 100), 500)))
+
+    def access_list(self, env: Envelope, limit: int = 100) -> list[AccessEvent]:
+        if not self._can_review(env, env.scope):
+            return []
+        return self.store.access_list(env.scope, max(1, min(int(limit or 100), 500)))
+
+    def verify(self, env: Envelope, version: int) -> VerifyReport:
+        state = self.store.get_scope(env.scope)
+        redactions = tuple(sorted(self.store.redactions_active(env.scope)))
+        if not self._can_review(env, env.scope):
+            return VerifyReport(scope=env.scope, version=version, exists=False,
+                                well_formed=False, manifest_hash_matches=False,
+                                redacted_hashes=())
+        manifest = self.store.get_manifest(env.scope, version)
+        if manifest is None:
+            return VerifyReport(
+                scope=env.scope,
+                version=version,
+                exists=False,
+                well_formed=False,
+                manifest_hash_matches=False,
+                redacted_hashes=redactions,
+            )
+        stored = self.store.version_hash(env.scope, version)
+        return VerifyReport(
+            scope=env.scope,
+            version=version,
+            exists=True,
+            well_formed=well_formed(manifest),
+            manifest_hash_matches=bool(stored) and stored == manifest_hash(manifest),
+            redacted_hashes=redactions,
+        )
+
+    def upload(
+        self,
+        env: Envelope,
+        data: bytes,
+        unit_key: str,
+        title: str,
+        visibility: Visibility,
+        *,
+        idem_key: str | None = None,
+    ) -> WriteResult:
+        if visibility not in (Visibility.PRIV, Visibility.TEAM, Visibility.ORG):
+            raise Invalid("invalid visibility")
+        meta = self.store.get_scope_meta(env.scope)
+        if meta is not None and visibility not in self._allowed_visibilities(meta[0]):
+            raise Invalid("visibility exceeds scope ceiling")
+        if not env.principal.startswith("service:") and not visible_at(visibility, env.clearance):
+            raise Invalid("visibility exceeds clearance")
+        staged = self.stage_content(env, data)
+        unit = str(unit_key or "").strip()
+        if not unit:
+            raise Invalid("unit_key required")
+        content_hash_value = staged.content_hash
+        citation_id = f"cite:upload:{unit}:{content_hash_value[:12]}"
+        artifact = Artifact(
+            unit_key=unit,
+            role=ViewRole.SOURCE,
+            visibility=visibility,
+            status=Lifecycle.ACTIVE,
+            content_hash=content_hash_value,
+        )
+        citation = Citation(
+            id=citation_id,
+            source_ref=f"upload:{title or unit}",
+            source_hash=content_hash_value,
+            verified=True,
+        )
+        result = ProductionContribution(
+            artifacts=(artifact,),
+            claims=(Claim(id=f"claim:upload:{unit}", state=ClaimState.ACTIVE, evidence=(citation_id,)),),
+            citations=(citation,),
+            edges=(),
+        )
+        token = idem_key or operation_payload_hash({
+            "op": "upload",
+            "scope": env.scope,
+            "unit_key": unit,
+            "title": title or "",
+            "visibility": visibility.value,
+            "content_hash": content_hash_value,
+        })
+        return self.produce(env, result, idem_key=token)
+
+    @staticmethod
+    def _allowed_visibilities(ceiling: Visibility) -> tuple[Visibility, ...]:
+        out = [Visibility.PRIV]
+        if ceiling in (Visibility.TEAM, Visibility.ORG):
+            out.append(Visibility.TEAM)
+        if ceiling == Visibility.ORG:
+            out.append(Visibility.ORG)
+        return tuple(out)
+
+    def produce(
+        self,
+        env: Envelope,
+        contribution: ProductionContribution,
+        *,
+        idem_key: str,
+        base_manifest: Manifest | None = None,
+    ) -> WriteResult:
+        state = self._scope_or_none(env.scope)
+        if state is None:
+            resolver = getattr(self.policy, "default_ceiling", None)
+            default_ceiling = resolver(env, env.scope) if callable(resolver) else Visibility.TEAM
+            state = self._ensure_scope_for_publish(env.scope, default_ceiling)
+            base = None
+            current = None
+        else:
+            base = state.current_version
+            current = self._current_manifest(env.scope) if base is not None else None
+        if not valid_for(contribution, state.ceiling):
+            self._audit(env, WriteOp.PUBLISH, AuditOutcome.INVALIDATED, base=base, idem_key=idem_key)
+            return WriteResult(WriteOutcome.INVALID, detail="invalid production contribution")
+        if base_manifest is not None:
+            merged = base_manifest
+        elif current is not None:
+            merged = merge_production(current, contribution)
+        else:
+            merged = Manifest(
+                version=state.next_version,
+                scope=env.scope,
+                ceiling=state.ceiling,
+                artifacts=contribution.artifacts,
+                claims=contribution.claims,
+                citations=contribution.citations,
+                edges=contribution.edges,
+            )
+        candidate = next_manifest(merged, state.next_version)
+        return self._publish_commit(
+            env,
+            WriteOp.PUBLISH,
+            base=base,
+            idem_key=idem_key,
+            payload_hash=operation_payload_hash({
+                "op": "produce",
+                "scope": env.scope,
+                "artifacts": [(a.unit_key, a.role.value, a.content_hash) for a in contribution.artifacts],
+                "claims": [c.id for c in contribution.claims],
+                "citations": [c.id for c in contribution.citations],
+                "edges": [(e.src, e.rel, e.dst) for e in contribution.edges],
+                "retire": list(contribution.retire),
+                "drop_edges": [list(pair) for pair in contribution.drop_edges],
+            }),
+            candidate=candidate,
+        )

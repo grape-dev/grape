@@ -117,6 +117,10 @@ def _xwrite_apply(action: str, payload: dict, idempotency_key: str) -> dict:
             str(p.get("channel_type", "")), str(p.get("channel_chat_id", "")),
             str(p.get("chat_type", "")), str(p.get("payload", "")),
             str(p.get("status", "pending")), str(p.get("last_error", "")))},
+        "context_webhook_ingest": lambda p: {"delivery_id": _mgmt_local().context_ingest_webhook(
+            str(p.get("repo_key", "")), str(p.get("provider", "")),
+            str(p.get("event_header", "")), dict(p.get("payload") or {}),
+            str(p.get("delivery_id", "")))},
         "scene_deploy_url_set": lambda p: {"updated": _mgmt_public.set_scene_deploy_url(
             str(p["deploy_url"]), scene_id=p.get("scene_id"), row_id=p.get("row_id"),
             repo_key=p.get("repo_key"))},
@@ -132,6 +136,20 @@ def _xwrite_apply(action: str, payload: dict, idempotency_key: str) -> dict:
 @xwrite_router.post("/xwrite/apply", operation_id="mgmt_xwrite_apply")
 @audited
 async def xwrite_apply_http(request: Request, body: dict) -> dict:
+    action = str((body or {}).get("action") or "")
+    if action == "context_webhook_ingest":
+        from src.kernel.auth_sdk import service_token as _service_token
+        caller = str(getattr(request.state, "service_caller", "") or "")
+        token = request.headers.get("X-Service-Token", "")
+        if not caller and not (token and _service_token.verify_service_token(token)):
+            from fastapi.responses import JSONResponse
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "code": "SERVICE_TOKEN_REQUIRED",
+                    "detail": "context_webhook_ingest requires a verified X-Service-Token",
+                },
+            )
     result = await xwrite_apply(body)
     _audit_xwrite(request, str((body or {}).get("action") or ""),
                   str((body or {}).get("idempotency_key") or ""),

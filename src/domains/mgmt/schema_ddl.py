@@ -1036,64 +1036,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_context_snapshot_file (
 """
 
 
-_GRAPE_CONTEXT_TARGET_DDL = """
-CREATE TABLE IF NOT EXISTS grape_t_grape_context_target (
-    id TEXT PRIMARY KEY,
-    target_key TEXT NOT NULL UNIQUE,
-    enabled INTEGER NOT NULL DEFAULT 0,
-    sources_json TEXT NOT NULL DEFAULT '[]',
-    base_branch TEXT,
-    publish_state TEXT NOT NULL DEFAULT '',
-    publish_attempts INTEGER NOT NULL DEFAULT 0,
-    publish_next_retry_at REAL NOT NULL DEFAULT 0,
-    last_error TEXT NOT NULL DEFAULT '',
-    aggregate_state_json TEXT NOT NULL DEFAULT '{}',
-    evolution_fingerprint TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL DEFAULT ''
-)
-"""
-
-_GRAPE_CONTEXT_UNIT_DDL = """
-CREATE TABLE IF NOT EXISTS grape_t_grape_context_unit (
-    id TEXT PRIMARY KEY,
-    target_key TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    unit_key TEXT NOT NULL,
-    state TEXT NOT NULL DEFAULT 'pending',
-    force_flag INTEGER NOT NULL DEFAULT 0,
-    source_ref_json TEXT NOT NULL DEFAULT '{}',
-    source_hash TEXT NOT NULL DEFAULT '',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_retry_at REAL NOT NULL DEFAULT 0,
-    generated_json TEXT NOT NULL DEFAULT '',
-    files_json TEXT NOT NULL DEFAULT '',
-    aggregate_delta_json TEXT NOT NULL DEFAULT '',
-    last_error TEXT NOT NULL DEFAULT '',
-    created_at REAL NOT NULL DEFAULT 0,
-    updated_at REAL NOT NULL DEFAULT 0,
-    UNIQUE (target_key, kind, unit_key)
-)
-"""
-
-_GRAPE_CONTEXT_WEBHOOK_DDL = """
-CREATE TABLE IF NOT EXISTS grape_t_grape_context_webhook (
-    id TEXT PRIMARY KEY,
-    repo_key TEXT NOT NULL,
-    provider TEXT NOT NULL DEFAULT '',
-    event_header TEXT NOT NULL DEFAULT '',
-    delivery_id TEXT NOT NULL,
-    payload_json MEDIUMTEXT NOT NULL,
-    state TEXT NOT NULL DEFAULT 'pending',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_retry_at REAL NOT NULL DEFAULT 0,
-    last_error TEXT NOT NULL DEFAULT '',
-    created_at REAL NOT NULL DEFAULT 0,
-    updated_at REAL NOT NULL DEFAULT 0,
-    UNIQUE (repo_key, delivery_id)
-)
-"""
-
 _ORG_CONTEXT_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_org_context (
     id               TEXT PRIMARY KEY,           -- uuid（32 hex，Python 侧生成，禁自增）
@@ -1219,3 +1161,218 @@ _INSTALL_RECORDS_STATUS_IDX_DDL = """
 CREATE INDEX IF NOT EXISTS grape_t_install_records_status_idx
     ON grape_t_install_records (status)
 """
+
+
+# ===== context tables (mgmt owner) =====
+_CONTEXT_DDL = (
+    """
+CREATE TABLE IF NOT EXISTS t_context_scope (
+    scope VARCHAR(191) PRIMARY KEY,
+    ceiling VARCHAR(16) NOT NULL,
+    current_version INTEGER NULL,
+    next_version INTEGER NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    updated_at VARCHAR(64) NOT NULL
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_version (
+    scope VARCHAR(191) NOT NULL,
+    version INTEGER NOT NULL,
+    ceiling VARCHAR(16) NOT NULL,
+    manifest_hash VARCHAR(128) NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    PRIMARY KEY (scope, version)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_artifact (
+    scope VARCHAR(191) NOT NULL,
+    version INTEGER NOT NULL,
+    unit_key VARCHAR(191) NOT NULL,
+    role VARCHAR(32) NOT NULL,
+    visibility VARCHAR(16) NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    content_hash VARCHAR(128) NOT NULL,
+    PRIMARY KEY (scope, version, unit_key, role)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_content (
+    content_hash VARCHAR(128) PRIMARY KEY,
+    encoding VARCHAR(16) NOT NULL,
+    content MEDIUMTEXT NOT NULL
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_claim (
+    scope VARCHAR(191) NOT NULL,
+    version INTEGER NOT NULL,
+    claim_id VARCHAR(191) NOT NULL,
+    state VARCHAR(32) NOT NULL,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY (scope, version, claim_id)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_citation (
+    scope VARCHAR(191) NOT NULL,
+    version INTEGER NOT NULL,
+    citation_id VARCHAR(191) NOT NULL,
+    source_ref VARCHAR(512) NOT NULL,
+    source_hash VARCHAR(128) NOT NULL,
+    verified INTEGER NOT NULL,
+    PRIMARY KEY (scope, version, citation_id)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_edge (
+    scope VARCHAR(191) NOT NULL,
+    version INTEGER NOT NULL,
+    src VARCHAR(191) NOT NULL,
+    rel VARCHAR(191) NOT NULL,
+    dst VARCHAR(191) NOT NULL,
+    PRIMARY KEY (scope, version, src, rel, dst)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_idem (
+    scope VARCHAR(191) NOT NULL,
+    idem_key VARCHAR(191) NOT NULL,
+    payload_hash VARCHAR(128) NOT NULL,
+    version INTEGER NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    PRIMARY KEY (scope, idem_key)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_approval (
+    approval_id VARCHAR(191) PRIMARY KEY,
+    scope VARCHAR(191) NOT NULL,
+    action VARCHAR(32) NOT NULL,
+    target_hash VARCHAR(191) NOT NULL,
+    requester VARCHAR(191) NOT NULL,
+    approver VARCHAR(191) NULL,
+    state VARCHAR(32) NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    updated_at VARCHAR(64) NOT NULL
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_redaction (
+    id VARCHAR(64) PRIMARY KEY,
+    scope VARCHAR(191) NOT NULL,
+    content_hash VARCHAR(128) NOT NULL,
+    action VARCHAR(32) NOT NULL,
+    reason TEXT NOT NULL,
+    approval_id VARCHAR(191) NOT NULL,
+    actor VARCHAR(191) NOT NULL,
+    version INTEGER NOT NULL,
+    created_at VARCHAR(64) NOT NULL
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_audit (
+    id VARCHAR(64) PRIMARY KEY,
+    scope VARCHAR(191) NOT NULL,
+    actor VARCHAR(191) NOT NULL,
+    action VARCHAR(32) NOT NULL,
+    purpose TEXT NOT NULL,
+    base_version INTEGER NULL,
+    new_version INTEGER NULL,
+    idem_key VARCHAR(191) NULL,
+    outcome VARCHAR(32) NOT NULL,
+    approval_id VARCHAR(191) NULL,
+    reason TEXT NOT NULL,
+    created_at VARCHAR(64) NOT NULL
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_access (
+    id VARCHAR(64) PRIMARY KEY,
+    scope VARCHAR(191) NOT NULL,
+    actor VARCHAR(191) NOT NULL,
+    operation VARCHAR(32) NOT NULL,
+    purpose TEXT NOT NULL,
+    version INTEGER NULL,
+    outcome VARCHAR(32) NOT NULL,
+    unit_key VARCHAR(191) NOT NULL DEFAULT '',
+    role VARCHAR(32) NOT NULL DEFAULT '',
+    query TEXT NOT NULL,
+    result_count INTEGER NOT NULL DEFAULT 0,
+    content_hash VARCHAR(128) NOT NULL DEFAULT '',
+    created_at VARCHAR(64) NOT NULL
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_staged (
+    scope VARCHAR(191) NOT NULL,
+    content_hash VARCHAR(128) NOT NULL,
+    principal VARCHAR(191) NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    PRIMARY KEY (scope, content_hash)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_source_hash (
+    scope VARCHAR(191) NOT NULL,
+    unit_key VARCHAR(191) NOT NULL,
+    source_hash VARCHAR(128) NOT NULL,
+    updated_at VARCHAR(64) NOT NULL,
+    PRIMARY KEY (scope, unit_key)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_job (
+    id VARCHAR(64) PRIMARY KEY,
+    scope VARCHAR(191) NOT NULL,
+    kind VARCHAR(32) NOT NULL,
+    unit_key VARCHAR(191) NOT NULL,
+    source_ref VARCHAR(191) NOT NULL,
+    force_flag INTEGER NOT NULL,
+    state VARCHAR(32) NOT NULL,
+    attempts INTEGER NOT NULL,
+    next_retry_at DOUBLE NOT NULL,
+    lease_until DOUBLE NULL,
+    source_hash VARCHAR(128) NOT NULL,
+    result_json MEDIUMTEXT NOT NULL,
+    last_error TEXT NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    updated_at VARCHAR(64) NOT NULL,
+    UNIQUE (scope, kind, unit_key)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_delivery (
+    id VARCHAR(64) PRIMARY KEY,
+    scope VARCHAR(191) NOT NULL,
+    provider VARCHAR(64) NOT NULL,
+    delivery_id VARCHAR(191) NOT NULL,
+    event_header VARCHAR(128) NOT NULL,
+    payload_json MEDIUMTEXT NOT NULL,
+    state VARCHAR(32) NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at DOUBLE NOT NULL DEFAULT 0,
+    lease_until DOUBLE NULL,
+    created_at VARCHAR(64) NOT NULL,
+    updated_at VARCHAR(64) NOT NULL DEFAULT '',
+    UNIQUE (scope, provider, delivery_id)
+)
+""",
+)
+
+_CONTEXT_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_context_artifact_lookup ON t_context_artifact (scope, version, unit_key)",
+    "CREATE INDEX IF NOT EXISTS idx_context_edge_src ON t_context_edge (scope, version, src)",
+    "CREATE INDEX IF NOT EXISTS idx_context_audit_scope ON t_context_audit (scope, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_context_access_scope ON t_context_access (scope, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_context_access_operation ON t_context_access (operation, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_context_redaction_scope ON t_context_redaction (scope, content_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_context_approval_scope ON t_context_approval (scope, state)",
+    "CREATE INDEX IF NOT EXISTS idx_context_job_due ON t_context_job (state, next_retry_at)",
+    "CREATE INDEX IF NOT EXISTS idx_context_job_scope ON t_context_job (scope, unit_key)",
+    "CREATE INDEX IF NOT EXISTS idx_context_delivery_scope ON t_context_delivery (scope, state)",
+    "CREATE INDEX IF NOT EXISTS idx_context_delivery_due ON t_context_delivery (state, next_retry_at)",
+)
+
+

@@ -16,6 +16,18 @@ class MgmtServiceRemote(MgmtService):
     def __init__(self):
         self.client = ServiceHttpClient("mgmt", base_url="${GRAPE_MGMT_URL}")
 
+    def context_ingest_webhook(self, repo_key: str, provider: str, event_header: str,
+                               payload: dict, delivery_id: str = "") -> str:
+        res = self.client.post("/internal/xwrite/apply", json_data={
+            "action": "context_webhook_ingest",
+            "idempotency_key": f"context-webhook:{delivery_id}",
+            "payload": {
+                "repo_key": repo_key, "provider": provider, "event_header": event_header,
+                "payload": payload, "delivery_id": delivery_id,
+            },
+        })
+        return str(((res or {}).get("result") or {}).get("delivery_id") or "")
+
     def get_repo_webhook_config(self, repo_key: str) -> dict:
         return self.client.get(f"/internal/repos/{repo_key}/webhook-config")
 

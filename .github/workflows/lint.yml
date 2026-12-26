@@ -2052,6 +2052,11 @@ jobs:
                             tests/runtime/test_issue_8036_outbound_guard.py \
                             tests/runtime/test_issue_8036_deploy_evidence_guard.py \
                             tests/mgmt/test_issue_8036_plugin_runner_guard.py
+      - name: "Agent context engine behaviours (pytest)"
+        # Context engine publish / idempotency / approval-redaction / materialize / search
+        # path has no tests/domains fallback in this workflow; register explicitly.
+        run: |
+          python -m pytest -q tests/domains/context/test_context_engine.py
 
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest

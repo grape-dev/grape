@@ -15,8 +15,6 @@ class SkipRule:
 
 
 SKIP_OPERATIONS: dict[str, SkipRule] = {
-    "grape_context_governance_inspect":
-        SkipRule("治理巡检只读预览", "无状态变更（结果由调用方处理）"),
     "plugin_market_validate":
         SkipRule("插件包校验（只读）", "无状态变更"),
     "plugin_market_validate_package":

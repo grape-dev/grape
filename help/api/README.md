@@ -63,6 +63,7 @@
 | | `mine` / `context` / `delete` / `upload` | user_only |
 | | `list` / `stats` / `{fid}/status`（管理） | admin-only（不进契约） |
 | [18 Patrol](18-patrol.md) | 全部（findings 清单/dismiss） | user_only |
+| [20 Context](20-context.md) | 全部（/api/context 读/写/治理） | dual |
 
 ## 目录
 
@@ -85,6 +86,7 @@
 17. [Auth/Misc 账号与全局（/api/auth · dashboard · pipeline · search · project-templates · feishu · orgs/{id}/audit）](16-auth-and-misc.md)
 18. [Feedback 意见反馈（/api/feedback）](17-feedback.md)
 19. [Patrol 巡检异常清单（/api/patrol）](18-patrol.md)
+20. [Context Interface（/api/context）](20-context.md)
 
 ## 状态码约定
 

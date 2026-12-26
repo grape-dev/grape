@@ -129,9 +129,10 @@ def _handlers() -> dict:
                 int(p["task_id"]), p.get("last_run_at", ""), p.get("next_run_at", ""))
             out["autopilot_engine_ids_set"] = lambda p: mg.set_autopilot_engine_ids(
                 int(p["task_id"]), p.get("engine_runtime_ids", ""))
-            out["grape_context_webhook_enqueue"] = lambda p: mg.grape_context_webhook_enqueue(
-                p["repo_key"], p.get("provider", ""), p.get("event_header", ""),
-                p["delivery_id"], p.get("payload_json", "{}"))
+            out["context_webhook_ingest"] = lambda p: mg.context_ingest_webhook(
+                str(p.get("repo_key", "")), str(p.get("provider", "")),
+                str(p.get("event_header", "")), dict(p.get("payload") or {}),
+                str(p.get("delivery_id", "")))
     except Exception:
         pass
     try:

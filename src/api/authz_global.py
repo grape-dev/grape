@@ -22,7 +22,7 @@ MODES = ("off", "shadow", "enforce")
 EXEMPT_PREFIXES = (
     "/health", "/api/auth/", "/api/authz/", "/api/admin/", "/internal/",
     "/static/", "/assets/", "/docs", "/redoc", "/openapi", "/api/frontend/",
-    "/org-permissions", "/favicon",
+    "/org-permissions", "/favicon", "/api/context/capabilities",
 )
 
 RESOURCE_MAP = {
@@ -158,6 +158,31 @@ def _action(method: str, segs: list[str]) -> str:
             "PATCH": "update", "DELETE": "delete"}.get(method.upper(), "read")
 
 
+_CONTEXT_READ_OPS = {
+    "resolve", "read", "search", "assemble", "navigate", "cite",
+    "materialize", "changes",
+}
+_CONTEXT_WRITE_OPS = {
+    "stage", "upload", "publish", "retire", "redact", "restore-redaction",
+    "claim-state",
+}
+_CONTEXT_REVIEW_OPS = {"audit", "access", "verify", "ceiling"}
+
+
+def _context_capability(segs: list[str], method: str) -> str:
+    op = segs[1] if len(segs) >= 2 else ""
+    if op == "approvals":
+        sub = segs[2] if len(segs) >= 3 else ""
+        return "repo.context.write" if sub == "request" else "repo.context.review"
+    if op in _CONTEXT_REVIEW_OPS:
+        return "repo.context.review"
+    if op in _CONTEXT_WRITE_OPS:
+        return "repo.context.write"
+    if op in _CONTEXT_READ_OPS:
+        return "repo.context.read"
+    return "repo.context.write" if method.upper() != "GET" else "repo.context.read"
+
+
 def derive(path: str, method: str) -> tuple[str, str] | None:
     segs = [s for s in path.split("/") if s]
     if not segs or segs[0] != "api":
@@ -165,6 +190,8 @@ def derive(path: str, method: str) -> tuple[str, str] | None:
     segs = segs[1:]
     if not segs:
         return None
+    if segs[0] == "context":
+        return _context_capability(segs, method), "context"
     if segs[0] == "git-repo" and len(segs) >= 3:
         domain, rest, scope, fixed = "repo", segs[3:], "repo", ""
     elif segs[0] == "repos" and len(segs) >= 3:
@@ -311,6 +338,17 @@ def _scope(entry: Entry, params: dict, user: dict,
         return resolve_scope(owner, repo)
     if entry.scope_kind == "self":
         return f"self:{user.get('id') or ''}"
+    if entry.scope_kind == "context":
+        raw = ""
+        if request is not None:
+            raw = str(request.query_params.get("scope") or "").strip()
+            if not raw:
+                raw = str(getattr(request.state, "context_scope", "") or "").strip()
+        if not raw.startswith("repo:"):
+            return ""
+        from src.api.authz_pep_guard import resolve_repo_scope
+
+        return resolve_repo_scope(raw[len("repo:"):])
     return "platform"
 
 
@@ -490,6 +528,24 @@ def _pdp_gate_response(entry, params, user: dict, entry_mode: str,
     return None
 
 
+async def _bind_context_scope(request: Request) -> None:
+    if request.query_params.get("scope"):
+        return
+    if str(getattr(request.state, "context_scope", "") or ""):
+        return
+    if request.method.upper() not in ("POST", "PUT", "PATCH"):
+        return
+    try:
+        raw = await request.body()
+        payload = json.loads(raw or b"{}")
+    except (ValueError, TypeError):
+        return
+    if isinstance(payload, dict):
+        scope = str(payload.get("scope") or "").strip()
+        if scope:
+            request.state.context_scope = scope
+
+
 async def _handle_authz_global(entries: list, logged: set[str], request: Request, call_next):
     path = request.url.path
     if _exempt(path):
@@ -527,6 +583,9 @@ async def _handle_authz_global(entries: list, logged: set[str], request: Request
             logged.add(path)
             log.warning(f"[AUTHZ_GLOBAL] unmapped capability={entry.capability} path={path}")
         return await _next_with_capability(request, call_next, entry.capability)
+
+    if entry.scope_kind == "context":
+        await _bind_context_scope(request)
 
     response = _pdp_gate_response(entry, params, user, entry_mode, path, request)
     if response is not None:

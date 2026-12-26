@@ -1,0 +1,672 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="Electron" pages="6">
+  <diagram id="L1" name="L1 系统上下文 · System Context">
+    <mxGraphModel dx="2100" dy="1080" grid="0" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="2100" pageHeight="1080" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="L1-title" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=15;fontColor=#333333;" value="&lt;b&gt;L1 · 系统上下文 — ACI 契约、来源与消费方，及 mgmt 内的实现&lt;/b&gt;" vertex="1">
+          <mxGeometry x="40" y="16" width="2000" height="34" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-aci" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="70" width="640" height="370" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-aci-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;ACI 契约包 · src/domains/context/aci（无 I/O · 接口版本 v1，X-ACI-Version 协商）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="80" y="78" width="600" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-aci-objs" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;models.py · ACI 对象&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;Envelope · ScopeInfo · Artifact · ArtifactRecord · CitedClaim · Claim · Citation · Edge · Manifest&lt;br&gt;ProductionContribution · Approval · RedactionRecord · StagedContent · AuditEvent · AccessEvent · VersionChanges · WriteResult · VerifyReport&lt;/font&gt;" vertex="1">
+          <mxGeometry x="80" y="112" width="600" height="86" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-aci-proto" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;protocols.py · 角色协议&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;ACI-C ContextConsumer：Capabilities / Resolve / Read / Search / Assemble / Navigate / Cite / Materialize / Changes&lt;br&gt;ACI-P ContextProducer：StageContent / Publish / Produce / Upload / Retire&lt;br&gt;ACI-G ContextGovernance：SetCeiling / Approval / Redact / RestoreRedaction / PublishClaimState / Audit / Access / Verify&lt;br&gt;ACI-K ContextKind：owns / unit_keys_from_event / snapshot_hash / plan / resolve_plan&lt;br&gt;AgentContextInterface = ContextConsumer + ContextProducer + ContextGovernance&lt;/font&gt;" vertex="1">
+          <mxGeometry x="80" y="212" width="600" height="114" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-aci-rules" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;rules.py · 纯规则&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;well_formed · valid_for · authorized · manifest_hash&lt;br&gt;merge_production · redact_manifest · restore_manifest · retire_manifest · update_claim_state&lt;/font&gt;" vertex="1">
+          <mxGeometry x="80" y="340" width="600" height="78" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-sources" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="740" y="70" width="600" height="370" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-sources-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;外部来源与外部边界&lt;/b&gt;" vertex="1">
+          <mxGeometry x="760" y="78" width="560" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-src-git" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;Git 平台 · 文档平台（SourceAdapter port）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;GitCode / GitHub / GitLab / 文档源&lt;br&gt;issue · 评论 · PR · 提交 · 文档 · 图片&lt;br&gt;webhook 事件（验签在 event 进程）&lt;br&gt;按需读取 issue 快照 / comments&lt;/font&gt;" vertex="1">
+          <mxGeometry x="760" y="112" width="560" height="160" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-src-note" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;边界&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;webhook 入队只写 t_context_delivery；不拉快照、不调模型&lt;br&gt;快照与 LLM 调用只在 mgmt 的调度循环中发生&lt;/font&gt;" vertex="1">
+          <mxGeometry x="760" y="286" width="560" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-consume" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="1380" y="70" width="660" height="370" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-consume-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;消费方与生产者（统一用 Envelope）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="1400" y="78" width="620" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-task" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;任务运行时（direct / worker / 沙箱）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;构造 Envelope(principal, scope, purpose, clearance)&lt;br&gt;grape context CLI → HTTP ACI-C：Resolve 钉住 v → Read / Search / Assemble / Navigate / Cite / Materialize / Changes&lt;br&gt;不写 worktree/.git；未发布、未生成或无权限统一 not-found，任务继续&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1400" y="112" width="620" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-other" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;其他消费方&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;Web BFF · CI Bot · 外部 Agent：同一 ACI-C，失败统一 NotFound&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1400" y="260" width="620" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-producer" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;生产者门面（ACI-P）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;Upload：bytes → StageContent → source artifact + verified citation → Produce → Publish&lt;br&gt;自动生产：ContextKind + Extractor → ProductionContribution → Publish&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1400" y="336" width="620" height="82" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-host" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="500" width="1980" height="550" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-host-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;Grape 宿主 — mgmt 进程承载 context 引擎，event 进程承载 webhook 接收与验签&lt;/b&gt;" vertex="1">
+          <mxGeometry x="80" y="508" width="1500" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-host-svc" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;宿主设施&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;event 进程&lt;br&gt;　/webhook/* 验签&lt;br&gt;　webhook inbox&lt;br&gt;　→ t_context_delivery&lt;br&gt;&lt;br&gt;mgmt 进程&lt;br&gt;　HTTP API (/api/context/*)&lt;br&gt;　GSB 契约&lt;br&gt;　_context_loop 每 60s&lt;br&gt;&lt;br&gt;authz：allows_read / allows_write / allows_review&lt;br&gt;表归属：t_context_* → mgmt&lt;br&gt;可选 BlobStore&lt;/font&gt;" vertex="1">
+          <mxGeometry x="80" y="544" width="280" height="480" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-engine" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="390" y="544" width="1100" height="480" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-engine-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;grape-context 引擎 — ACI 的唯一实现（src/domains/context）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="410" y="552" width="1060" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-write" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;写路径（ACI-P，唯一写出口）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;StageContent 暂存字节 → Publish 单事务&lt;br&gt;授权 → 幂等 idem 摘要（Publish 为 manifest 内容哈希）→ base == current → ceiling → well_formed&lt;br&gt;→ 应用 active redaction → 版本行 + CAS → idem → 审批消费 → audit&lt;br&gt;失败 rollback；Retire / Redact / RestoreRedaction / PublishClaimState 同事务&lt;/font&gt;" vertex="1">
+          <mxGeometry x="410" y="588" width="520" height="192" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-gov" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#ffe6cc;strokeColor=#d79b00;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;治理 ACI-G&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;SetCeiling（review，审计 set_ceiling）&lt;br&gt;Approval 状态机：pending → approved / rejected / expired / consumed；requester ≠ approver；一次性消耗&lt;br&gt;Redaction ledger（跨版本隐藏）· PublishClaimState / Retire&lt;br&gt;Verify（只读报告 + manifest_hash_matches）· Audit（写尝试）· Access（读访问账本）&lt;/font&gt;" vertex="1">
+          <mxGeometry x="950" y="588" width="520" height="192" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-read" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#e8f4fd;strokeColor=#1f6aa5;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;读路径（ACI-C，version 钉住）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Resolve → ScopeInfo(current_version)&lt;br&gt;Read / Search / Assemble（预算上限）&lt;br&gt;Navigate（有界 max_hops）· Cite（CitedClaim）· Materialize（校验 hash）&lt;br&gt;门禁：scope → visibility≤ceiling → visibility≤clearance → policy → active 且不在 redaction&lt;br&gt;任一失败统一 NotFound&lt;/font&gt;" vertex="1">
+          <mxGeometry x="410" y="800" width="520" height="200" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-prod" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;自动生产生命周期&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;webhook → t_context_delivery → consume_deliveries → 入队 t_context_job&lt;br&gt;due_scan：fetch_result → snapshot_hash 对比 → LLM extract&lt;br&gt;→ stage 内容 → ready job → publish_ready_jobs → produce → Publish&lt;/font&gt;" vertex="1">
+          <mxGeometry x="950" y="800" width="520" height="200" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-store" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;权威存储&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;mgmt DB：t_context_scope · t_context_version（不可变）· t_context_artifact · claim · citation · edge&lt;br&gt;t_context_idem · approval · redaction · audit · access · staged · source_hash&lt;br&gt;t_context_content（content_hash 去重）· 可选 BlobStore&lt;br&gt;&lt;br&gt;非 ACI 调度状态：&lt;br&gt;t_context_job · t_context_delivery&lt;br&gt;&lt;br&gt;搜索：无外部索引，先按 scope+version 过滤再匹配内容&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1510" y="544" width="510" height="480" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-e1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.25;entryY=0.0;entryDx=0;entryDy=0;strokeColor=#b7950b;fontColor=#b7950b;dashed=1;dashPattern=5 4;" value="实现契约" edge="1" source="L1-aci" target="L1-engine">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-e2" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;strokeColor=#6c8ebf;fontColor=#6c8ebf;" value="webhook / 快照" edge="1" source="L1-sources" target="L1-host">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L1-e3" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.75;entryY=0.0;entryDx=0;entryDy=0;strokeColor=#9673a6;fontColor=#9673a6;" value="ACI-C / ACI-P / ACI-G（Envelope + version）" edge="1" source="L1-consume" target="L1-engine">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="L2" name="L2 容器视图 · Container">
+    <mxGraphModel dx="2100" dy="1330" grid="0" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="2100" pageHeight="1330" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="L2-title" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=15;fontColor=#333333;" value="&lt;b&gt;L2 · 容器视图 — 契约层、实现层（生产 / 发布治理 / 读取）、存储与接入&lt;/b&gt;" vertex="1">
+          <mxGeometry x="40" y="16" width="2000" height="32" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-contract" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="70" width="1980" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-contract-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;契约层 · src/domains/context/aci（无 I/O · ACI v1；实现与消费方共同依赖）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="80" y="78" width="1400" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-objs" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;models.py · 对象 / 枚举&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Envelope · ScopeInfo · Artifact · CitedClaim · Claim · Citation · Edge · Manifest&lt;br&gt;ArtifactRecord · Approval · RedactionRecord · StagedContent · AuditEvent · AccessEvent · ProductionContribution · WriteResult&lt;br&gt;VersionChanges · VerifyReport · Capabilities · Visibility · Lifecycle · ClaimState · WriteOp · ReadOp&lt;/font&gt;" vertex="1">
+          <mxGeometry x="80" y="110" width="600" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-proto" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=7;strokeWidth=1.1;" value="&lt;b&gt;protocols.py · 角色协议&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;ACI-C ContextConsumer：Capabilities / Resolve / Read / Search / Assemble / Navigate / Cite / Materialize / Changes&lt;br&gt;ACI-P ContextProducer：StageContent / Publish / Produce / Upload / Retire&lt;br&gt;ACI-G ContextGovernance：SetCeiling / Approval / Redact / RestoreRedaction / PublishClaimState / Audit / Access / Verify&lt;br&gt;ACI-K ContextKind：owns / unit_keys_from_event / snapshot_hash / plan / resolve_plan&lt;br&gt;AgentContextInterface（C + P + G 组合）&lt;/font&gt;" vertex="1">
+          <mxGeometry x="700" y="110" width="760" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-rules" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;rules.py · 纯规则&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;well_formed · valid_for · authorized · manifest_hash&lt;br&gt;merge_production · redact_manifest · restore_manifest · retire_manifest&lt;br&gt;update_claim_state · approval_valid · readable_artifact&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1480" y="110" width="540" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-engine" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="270" width="1980" height="590" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-engine-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;实现层 · src/domains/context（mgmt 进程内）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="80" y="278" width="1500" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-c1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="80" y="310" width="440" height="530" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-c1-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=10;fontColor=#333333;" value="&lt;b&gt;① 自动生产（ACI-K + ACI-P）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="96" y="316" width="400" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-ingress" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;webhook → 入队&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;event 进程验签 → context_ingest_webhook&lt;br&gt;t_context_delivery（scope+provider+delivery_id 去重）&lt;/font&gt;" vertex="1">
+          <mxGeometry x="96" y="346" width="408" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-consume" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;consume_deliveries&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;领取 delivery（lease/attempts）→ resolve_event(kind, unit_key)&lt;br&gt;t_context_job（scope+kind+unit_key 唯一）&lt;/font&gt;" vertex="1">
+          <mxGeometry x="96" y="430" width="408" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-eval" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;due_scan（领取 job）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;SourceAdapter.fetch_result → snapshot_hash&lt;br&gt;对比 t_context_source_hash：未变跳过；缺失/无效完成；变化继续&lt;br&gt;失败按 lease / max attempts / backoff 重试&lt;/font&gt;" vertex="1">
+          <mxGeometry x="96" y="514" width="408" height="86" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-kind" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;ContextKind + Extractor&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;IssueKind.plan → ProductionPlan → contents&lt;br&gt;LLMExtractor.extract(kind, snapshot)&lt;br&gt;stage 内容 → resolve_plan → ProductionContribution&lt;/font&gt;" vertex="1">
+          <mxGeometry x="96" y="614" width="408" height="86" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-ready" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;ready job → produce → Publish&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;job_ready 仅 lease 有效时成功&lt;br&gt;publish_ready_jobs → produce(env, result, idem_key)&lt;br&gt;发布结果写回 ready job&lt;/font&gt;" vertex="1">
+          <mxGeometry x="96" y="714" width="408" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-c2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="540" y="310" width="480" height="530" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-c2-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=10;fontColor=#333333;" value="&lt;b&gt;② 发布与治理（ACI-P / ACI-G）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="556" y="316" width="440" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-stage" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;StageContent&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;bytes → content_hash → t_context_content / BlobStore&lt;br&gt;t_context_staged（scope, hash, principal）；不产生版本&lt;/font&gt;" vertex="1">
+          <mxGeometry x="556" y="346" width="448" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-publish" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;Publish 事务（commit_publish）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;1 授权（repo.context.write）&lt;br&gt;2 幂等 t_context_idem(scope, idem_key) payload_hash：Publish 校验 manifest 内容哈希；同 → 原 version；异 → invalid&lt;br&gt;3 base == current · manifest.version == next · scope 一致&lt;br&gt;4 ceiling 一致；5 well_formed（唯一 / visibility / verified citation / closed edges）&lt;br&gt;6 应用 active redaction；7 内容已在本 scope stage&lt;br&gt;8 写版本行 + CAS 指针 + idem + approval 消费 + audit；失败 rollback&lt;br&gt;并发唯一冲突 → 回读 idem：同 hash replay，异 hash invalid&lt;/font&gt;" vertex="1">
+          <mxGeometry x="556" y="430" width="448" height="206" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-gov" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#ffe6cc;strokeColor=#d79b00;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;治理 ACI-G（写操作同走 Publish 事务）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;SetCeiling（review，独立审计 set_ceiling）&lt;br&gt;Approval：request(WriteOp) → approve/reject/expire → consume；approver≠requester&lt;br&gt;Redact / RestoreRedaction / PublishClaimState / Retire 构造 candidate manifest&lt;br&gt;Verify 只读（含 manifest_hash_matches）；Audit 写尝试；Access 读访问账本&lt;/font&gt;" vertex="1">
+          <mxGeometry x="556" y="650" width="448" height="164" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-c3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#e8f4fd;strokeColor=#1f6aa5;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="1040" y="310" width="440" height="530" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-c3-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=10;fontColor=#333333;" value="&lt;b&gt;③ 读取（ACI-C）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="1056" y="316" width="400" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-resolve" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#e8f4fd;strokeColor=#1f6aa5;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;ContextConsumer · Resolve&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Resolve(Envelope) → ScopeInfo&lt;br&gt;current_version · ceiling（不暴露 redaction 状态）&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1056" y="346" width="408" height="86" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-ops" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#e8f4fd;strokeColor=#1f6aa5;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;Read / Search / Assemble / Navigate / Cite / Materialize / Changes&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Read / Search / Assemble 限定 scope+version；Assemble 有 budget 上限&lt;br&gt;Navigate 沿 (scope, version, src) 有界跳数 ≤ Capabilities.hcap&lt;br&gt;Cite → CitedClaim；Materialize 校验 content_hash + active redaction；Changes 列版本号&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1056" y="446" width="408" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-gate" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#e8f4fd;strokeColor=#1f6aa5;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;读取门禁（纯规则）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;① Envelope scope == manifest scope&lt;br&gt;② visibility ≤ manifest ceiling&lt;br&gt;③ visibility ≤ viewer clearance&lt;br&gt;④ policy.allows_read&lt;br&gt;⑤ lifecycle active 且 hash 不在 active redaction&lt;br&gt;任一失败统一 NotFound&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1056" y="600" width="408" height="130" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-out" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#e8f4fd;strokeColor=#1f6aa5;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;Read 输出&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;artifact 元数据或 materialize 字节；无排名、无模型调用&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1056" y="744" width="408" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-c4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="1500" y="310" width="520" height="530" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-c4-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=10;fontColor=#333333;" value="&lt;b&gt;消费方与生产者&lt;/b&gt;" vertex="1">
+          <mxGeometry x="1516" y="316" width="480" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-task" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;任务运行时&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;任务启动读取 prompt 的 scope 与 grape context 命令&lt;br&gt;首次 Resolve 记录 task.context_version（版本固定）&lt;br&gt;执行中 CLI → HTTP /api/context（Envelope + version）&lt;br&gt;不写 worktree/.git；缺内容返回 not-found 并继续&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1516" y="346" width="488" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-otherc" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;其他消费方&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Web BFF · CI Bot · 外部 Agent&lt;br&gt;同一 ACI-C；失败统一 NotFound&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1516" y="550" width="488" height="96" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-manual" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;生产者（人工 / 服务）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Upload：bytes → StageContent → source artifact + verified citation → Produce → Publish&lt;br&gt;CI / 生成任务：构造 ProductionContribution → Produce / Publish&lt;br&gt;同样需要 repo.context.write；均通过 HTTP /api/context 调用 ACI-P&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1516" y="660" width="488" height="154" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-store" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="900" width="1980" height="360" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-store-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;存储层 — mgmt DB（权威）+ 内容寻址 + 非 ACI 调度状态&lt;/b&gt;" vertex="1">
+          <mxGeometry x="80" y="908" width="1500" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-db" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;mgmt DB · ACI 权威行&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;t_context_scope(scope, ceiling, current_version, next_version)&lt;br&gt;t_context_version(scope, version, ceiling, manifest_hash)&lt;br&gt;t_context_artifact(scope, version, unit_key, role, visibility, status, content_hash)&lt;br&gt;t_context_claim / t_context_citation / t_context_edge&lt;br&gt;t_context_idem / approval / redaction / audit / access / staged / source_hash&lt;/font&gt;" vertex="1">
+          <mxGeometry x="80" y="944" width="660" height="290" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-content" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;内容寻址&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;t_context_content(content_hash, encoding, content)&lt;br&gt;可选 BlobStore（key = content_hash）&lt;br&gt;StageContent 写入；Materialize 前校验 hash&lt;br&gt;同字节去重；publish 要求内容已在本 scope stage&lt;/font&gt;" vertex="1">
+          <mxGeometry x="760" y="944" width="360" height="290" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-queue" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=9;strokeWidth=1.1;" value="&lt;b&gt;调度状态（不参与 ACI 决策）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:8px&quot;&gt;t_context_job：state · attempts · next_retry_at · lease_until · result_json&lt;br&gt;t_context_delivery：state · attempts · next_retry_at · lease_until&lt;br&gt;t_context_source_hash：变更检测&lt;br&gt;只影响自动生产；不影响可见性 / 版本 / 授权判定&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1140" y="944" width="400" height="290" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-e1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;strokeColor=#b7950b;fontColor=#b7950b;dashed=1;dashPattern=5 4;" value="实现 / 调用契约" edge="1" source="L2-contract" target="L2-engine">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L2-e2" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;strokeColor=#666666;fontColor=#666666;" value="行级事务 + CAS · 内容寻址 · 调度状态" edge="1" source="L2-engine" target="L2-store">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="L3" name="L3 组件视图 · Component">
+    <mxGraphModel dx="2100" dy="1330" grid="0" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="2100" pageHeight="1330" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="L3-title" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=15;fontColor=#333333;" value="&lt;b&gt;L3 · 组件视图 — 契约包、core/domain、kinds/adapters、facade/routes/wiring、宿主接入&lt;/b&gt;" vertex="1">
+          <mxGeometry x="40" y="16" width="2000" height="34" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-row1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="70" width="1980" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-row1-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;契约包 · src/domains/context/aci（无 I/O，所有层共同依赖）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="80" y="78" width="1400" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-models" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;models.py&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Envelope · ScopeInfo · Artifact · CitedClaim · Claim · Citation · Edge · Manifest&lt;br&gt;ProductionContribution · Approval · RedactionRecord · StagedContent · AuditEvent&lt;br&gt;WriteResult · VerifyReport · Capabilities · ArtifactRecord · AccessEvent · VersionChanges&lt;br&gt;Visibility / Lifecycle / ClaimState / WriteOp / ReadOp&lt;/font&gt;" vertex="1">
+          <mxGeometry x="80" y="110" width="620" height="122" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-protocols" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;protocols.py&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;ContextConsumer（ACI-C）&lt;br&gt;ContextProducer（ACI-P）&lt;br&gt;ContextGovernance（ACI-G）&lt;br&gt;ContextKind（ACI-K）&lt;br&gt;AgentContextInterface = ContextConsumer + ContextProducer + ContextGovernance&lt;/font&gt;" vertex="1">
+          <mxGeometry x="720" y="110" width="650" height="122" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-rules" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;rules.py（纯函数，零 I/O）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;well_formed · valid_for · authorized · manifest_hash&lt;br&gt;merge_production · redact_manifest · restore_manifest · retire_manifest&lt;br&gt;update_claim_state · approval_valid · readable_artifact&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1390" y="110" width="630" height="122" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-row2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="290" width="1980" height="210" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-row2-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;core/ · domain/（engine over ports；不 import mgmt/runtime/authz/DB/HTTP）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="80" y="298" width="1400" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-engine" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;core/engine.py · ContextEngine&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;依赖端口：ContextStore / BlobStore / Policy / WorkQueue&lt;br&gt;ACI-C：resolve / read / search / assemble / navigate / cite / materialize / changes&lt;br&gt;ACI-P：stage / publish / produce / upload / retire&lt;br&gt;ACI-G：set_ceiling / redact / restore_redaction / publish_claim_state / approval / audit / access / verify&lt;br&gt;唯一写出口 _publish_commit；门禁纯规则；produce 合并 current manifest&lt;/font&gt;" vertex="1">
+          <mxGeometry x="80" y="330" width="650" height="150" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-ports" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;core/ports.py · 外部端口&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;ContextStore：scope / version / artifact / content / idem / approval / audit / access / redaction&lt;br&gt;WorkQueue：source_hash / job / delivery / purge&lt;br&gt;Policy：allows_read / allows_write / allows_read_scope / allows_review&lt;br&gt;BlobStore · SourceAdapter · Extractor&lt;/font&gt;" vertex="1">
+          <mxGeometry x="750" y="330" width="680" height="150" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-scope" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;domain/scope.py&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;scope_for_repo(repo_key) → repo:&amp;lt;normalized repo key&amp;gt;&lt;br&gt;repo_key_from_scope(scope) → repo key&lt;br&gt;仅仓库 key 规范化，不依赖 adapter / DB&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1450" y="330" width="570" height="150" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-row3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="530" width="1980" height="240" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-row3-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;kinds/（ACI-K）· adapters/（端口实现）· mgmt/context_store.py（ContextStore + WorkQueue）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="80" y="538" width="1500" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-kinds" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;kinds/issue.py · IssueKind&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;kind='issue'&lt;br&gt;unit_keys_from_event(header, payload)&lt;br&gt;snapshot_hash(snapshot)&lt;br&gt;plan(snapshot, extracted, hash, existing_units) → ProductionPlan&lt;br&gt;resolve_plan(staged, plan) → ProductionContribution&lt;br&gt;纯函数：不 import adapters；返回 ProductionContribution&lt;/font&gt;" vertex="1">
+          <mxGeometry x="80" y="570" width="430" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-policy" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;adapters/policy.py · RepoPolicy&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;allows_read_scope&lt;br&gt;allows_write / allows_review&lt;br&gt;适配 authz：repo.context.read/write/review&lt;br&gt;读权限短 TTL 缓存；写/审不缓存&lt;br&gt;resolve_clearance 钳制&lt;/font&gt;" vertex="1">
+          <mxGeometry x="530" y="570" width="330" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-source" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;adapters/source.py · IssueSourceAdapter&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;fetch_result(scope, unit_key) → (status, snapshot)&lt;br&gt;VcsApiClient；issue + comments&lt;br&gt;限制快照 / 评论长度&lt;/font&gt;" vertex="1">
+          <mxGeometry x="880" y="570" width="330" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-extractor" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;adapters/extractor.py · LLMExtractor&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;extract(kind, snapshot) → summary / overview / claims&lt;br&gt;HTTP OpenAI 兼容端点&lt;br&gt;超时 · max tokens · JSON 解析&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1230" y="570" width="310" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-blob" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;adapters/blob_store.py · StoreBlobAdapter&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;put / get 按 content_hash&lt;br&gt;可选；未配置时回落 t_context_content&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1560" y="570" width="200" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-store" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=7;strokeWidth=1.1;" value="&lt;b&gt;mgmt/context_store.py · DbContextStore&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;实现 ContextStore + WorkQueue：t_context_* 16 表&lt;br&gt;commit_publish：CAS + 版本行 + idem + approval + audit&lt;br&gt;search_artifacts：scope+version 过滤&lt;br&gt;DDL 在 mgmt/schema_ddl._CONTEXT_DDL，_NEW_TABLES 建表&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1780" y="570" width="240" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-row4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="800" width="1980" height="240" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-row4-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;facade · routes · scheduler · wiring（组合与接入）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="80" y="808" width="1500" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-routes" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;routes.py · /api/context/*&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;读：capabilities / resolve / read / search / assemble / navigate / cite / materialize / changes&lt;br&gt;写与治理：stage / upload / publish / retire / redact / restore-redaction / claim-state&lt;br&gt;审批：approvals/request|approve|reject|expire；audit / verify&lt;br&gt;_envelope 构造 Envelope；resolve 时 pin_task_context_version&lt;/font&gt;" vertex="1">
+          <mxGeometry x="80" y="840" width="430" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-service" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;service.py · ContextService&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;实现 AgentContextInterface，ACI-C / ACI-P / ACI-G 方法委托 engine&lt;br&gt;生产者门面：produce / upload（engine 实现，service 委托）&lt;br&gt;后台生命周期：consume_deliveries / due_scan / publish_ready_jobs / maintenance&lt;br&gt;ingest_delivery / enqueue_unit / resolve_event&lt;/font&gt;" vertex="1">
+          <mxGeometry x="530" y="840" width="480" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-scheduler" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;scheduler.py · ContextScheduler&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;run_once：consume_deliveries → due_scan → publish_ready_jobs → maintenance（每小时）&lt;br&gt;loop 每 GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS 启动&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1030" y="840" width="360" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-wiring" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;wiring.py · 组合根&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;build_service(store?, policy?, source?, extractor?)&lt;br&gt;默认注入 DbContextStore · RepoPolicy · IssueSourceAdapter · LLMExtractor · IssueKind&lt;br&gt;get_service / reset_service / scope_for_repo_key&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1410" y="840" width="360" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-hostfix" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=7;strokeWidth=1.1;" value="&lt;b&gt;外部接入&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;VcsApiClient → GitCode / GitHub / GitLab&lt;br&gt;LLM_BASE_URL / MODEL / API_KEY&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1790" y="840" width="230" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-row5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="1070" width="1980" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-row5-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;宿主接入与配置（mgmt 进程）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="80" y="1078" width="1500" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-api" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;宿主接入点&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;src/api/grape_server.py + src/api/main.py：include_router(context_routes.router)&lt;br&gt;src/api/server_tasks.py：_context_loop → ContextScheduler().run_once&lt;br&gt;src/domains/runtime/routes/webhook.py → get_service('mgmt').context_ingest_webhook → ingest_delivery&lt;br&gt;src/domains/runtime/public.py：pin_task_context_version / task_context_version&lt;br&gt;src/kernel/prompt_builder.py：注入 scope 与 grape context 命令 pointer&lt;/font&gt;" vertex="1">
+          <mxGeometry x="80" y="1110" width="930" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-config" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=7;strokeWidth=1.1;" value="&lt;b&gt;外部与配置&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;VCS API：IssueSourceAdapter → VcsApiClient&lt;br&gt;LLM：LLMExtractor → LLM_BASE_URL / LLM_MODEL / LLM_API_KEY&lt;br&gt;环境：GRAPE_CONTEXT_MAX_HOPS / MAX_BUDGET / MAX_SEARCH / MAX_CONTENT_BYTES / MAX_SNAPSHOT_CHARS / MAX_ATTEMPTS / DEFAULT_CEILING&lt;br&gt;表归属：configs/table_ownership.json t_context_* → mgmt&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1030" y="1110" width="420" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-meta" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;约束&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;无外部搜索索引；内容查询由 ContextStore 有界过滤&lt;br&gt;t_context_* 表归 mgmt 域；context 未上线，无 context 迁移&lt;br&gt;e2e-tests/context 使用真实 compose 栈验证&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1470" y="1110" width="550" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-e1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.2;exitY=1.0;exitDx=0;exitDy=0;entryX=0.2;entryY=0.0;entryDx=0;entryDy=0;strokeColor=#b7950b;fontColor=#b7950b;dashed=1;dashPattern=5 4;" value="契约依赖" edge="1" source="L3-row1" target="L3-engine">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-e3" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;strokeColor=#6c8ebf;fontColor=#6c8ebf;" value="端口由 adapters 实现" edge="1" source="L3-row2" target="L3-row3">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L3-e4" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;strokeColor=#666666;fontColor=#666666;" value="宿主挂载 / 装配" edge="1" source="L3-row4" target="L3-row5">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="L4" name="L4 用例视图 · Use Case View">
+    <mxGraphModel dx="2200" dy="1480" grid="0" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="2200" pageHeight="1480" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="L4-title" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=15;fontColor=#333333;" value="&lt;b&gt;L4 · Issue 场景闭环 — 入队 / 评估生成 / 发布 / 读取 / 治理&lt;/b&gt;" vertex="1">
+          <mxGeometry x="40" y="16" width="2100" height="32" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-legend" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=9;fontColor=#333333;" value="图例：实线 = 主链路　虚线 = 治理 / 重试　■ 蓝 = 生产　■ 绿 = 发布 / 读取　■ 橙 = 治理" vertex="1">
+          <mxGeometry x="40" y="52" width="2100" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-l1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fafafa;strokeColor=#999999;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="40" y="80" width="2140" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-l1-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=10;fontColor=#333333;" value="&lt;b&gt;① 入队（event → mgmt）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="56" y="88" width="300" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-wh" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;webhook 接收&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;/webhook/gitcode | /webhook/github&lt;br&gt;验签 + webhook inbox&lt;br&gt;_context_on_webhook → context_ingest_webhook&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="118" width="380" height="116" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-deliv" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;t_context_delivery&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;scope+provider+delivery_id 去重&lt;br&gt;state / attempts / lease_until&lt;br&gt;只记录调度状态，不取快照 / 不调模型&lt;/font&gt;" vertex="1">
+          <mxGeometry x="480" y="118" width="380" height="116" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-consume" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;consume_deliveries&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;领取到期 delivery（lease/attempts）&lt;br&gt;resolve_event(header, payload)&lt;br&gt;enqueue_unit(scope, kind, unit_key)&lt;/font&gt;" vertex="1">
+          <mxGeometry x="900" y="118" width="380" height="116" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-job" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;t_context_job&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;唯一 (scope, kind, unit_key)&lt;br&gt;state=pending；force / attempts&lt;br&gt;重复入队复活同一 job&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1320" y="118" width="380" height="116" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e1-0" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#6c8ebf;fontColor=#6c8ebf;" value="" edge="1" source="L4-wh" target="L4-deliv">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e1-1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#6c8ebf;fontColor=#6c8ebf;" value="" edge="1" source="L4-deliv" target="L4-consume">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e1-2" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#6c8ebf;fontColor=#6c8ebf;" value="" edge="1" source="L4-consume" target="L4-job">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-l2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fafafa;strokeColor=#999999;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="40" y="290" width="2140" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-l2-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=10;fontColor=#333333;" value="&lt;b&gt;② 评估与生成（ACI-K + ACI-P）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="56" y="298" width="400" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-claim" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;due_scan · 领取 job&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;job_reclaim_expired（最大 attempts）&lt;br&gt;job_claim_due → leased + lease_until&lt;br&gt;attempts+1&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1320" y="330" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-fetch" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;SourceAdapter.fetch_result&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;status = ok / missing / invalid / transient&lt;br&gt;生成 issue snapshot + markdown&lt;br&gt;失败按 backoff 重试；达上限 permanent&lt;/font&gt;" vertex="1">
+          <mxGeometry x="900" y="330" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-hash" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;snapshot_hash 对比&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;对比 t_context_source_hash&lt;br&gt;相同且非 force → 完成跳过&lt;br&gt;变化 / 无记录 / force → 继续&lt;/font&gt;" vertex="1">
+          <mxGeometry x="480" y="330" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-extract" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;ContextKind + LLMExtractor&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;plan → source / summary / overview units&lt;br&gt;LLMExtractor.extract → claims&lt;br&gt;stage 内容 → resolve_plan → ProductionContribution&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="330" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e2-0" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;strokeColor=#6c8ebf;fontColor=#6c8ebf;" value="领取 pending job" edge="1" source="L4-job" target="L4-claim">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e2-1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.0;exitY=0.5;exitDx=0;exitDy=0;entryX=1.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#6c8ebf;fontColor=#6c8ebf;" value="fetch" edge="1" source="L4-claim" target="L4-fetch">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e2-2" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.0;exitY=0.5;exitDx=0;exitDy=0;entryX=1.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#6c8ebf;fontColor=#6c8ebf;" value="snapshot" edge="1" source="L4-fetch" target="L4-hash">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e2-3" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.0;exitY=0.5;exitDx=0;exitDy=0;entryX=1.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#6c8ebf;fontColor=#6c8ebf;" value="变化 / force" edge="1" source="L4-hash" target="L4-extract">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-l3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fafafa;strokeColor=#999999;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="40" y="520" width="2140" height="200" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-l3-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=10;fontColor=#333333;" value="&lt;b&gt;③ 发布（ACI-P，唯一写出口）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="56" y="528" width="500" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-ready" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;job_ready&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;仅 lease 仍有效时成功 · 写 result_json · 保留重试 token&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="560" width="380" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-publish" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;Publish 事务&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;授权 → 幂等 → base CAS → well_formed → 版本行&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="624" width="380" height="78" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-publish-detail" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;Publish 单事务（engine._publish_commit → commit_publish）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;1 授权 repo.context.write → 拒绝 DENIED + audit refused&lt;br&gt;2 Publish 校验 contentHash == manifest_hash(manifest)，异 → INVALID 且不改状态；幂等 t_context_idem(scope, idem_key)：同 payload_hash → 原 version，异 → INVALID&lt;br&gt;3 base == current · manifest.version == next · scope 一致，否则 CONFLICT&lt;br&gt;4 ceiling 一致；5 well_formed（唯一 / visibility / verified citation / closed edges）&lt;br&gt;6 应用 active redaction；7 内容已在本 scope stage；8 写版本行 + CAS + idem + approval 消费 + audit&lt;br&gt;失败 rollback；并发唯一冲突回读 idem：同 hash replay，异 hash INVALID&lt;/font&gt;" vertex="1">
+          <mxGeometry x="480" y="560" width="800" height="152" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-publish-fail" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fdecea;strokeColor=#b85450;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;失败与重试&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;DENIED / INVALID / CONFLICT 均不改状态&lt;br&gt;audit refused / invalidated / conflicted&lt;br&gt;ready job 保留 result，以同 token 重试 produce → Publish&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1320" y="560" width="380" height="152" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e3-0" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;strokeColor=#6c8ebf;fontColor=#6c8ebf;" value="ProductionContribution" edge="1" source="L4-extract" target="L4-ready">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e3-1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;strokeColor=#6c8ebf;fontColor=#6c8ebf;" value="" edge="1" source="L4-ready" target="L4-publish">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e3-2" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#82b366;fontColor=#82b366;" value="" edge="1" source="L4-publish" target="L4-publish-detail">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e3-3" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#b85450;fontColor=#b85450;dashed=1;dashPattern=5 4;" value="失败" edge="1" source="L4-publish-detail" target="L4-publish-fail">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-l4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fafafa;strokeColor=#999999;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="40" y="740" width="2140" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-l4-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=10;fontColor=#333333;" value="&lt;b&gt;④ 读取（ACI-C，version 钉住）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="56" y="748" width="500" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-env" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;消费方构造 Envelope&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;principal · scope · purpose · clearance&lt;br&gt;Resolve → ScopeInfo(current_version)&lt;br&gt;首次 Resolve 可写 task.context_version&lt;br&gt;无版本 / 无权限 → uniform not-found&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="776" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-resolve" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#e8f4fd;strokeColor=#1f6aa5;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;Resolve / Read / Search&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Resolve 读 scope 行&lt;br&gt;Read 点查 (scope, version, unit_key, role)&lt;br&gt;Search / Assemble：scope+version 内有界&lt;br&gt;发布后的新版本据此读取&lt;/font&gt;" vertex="1">
+          <mxGeometry x="480" y="776" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-gates" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#e8f4fd;strokeColor=#1f6aa5;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;读取门禁（纯规则）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;① scope ② visibility ≤ ceiling&lt;br&gt;③ visibility ≤ clearance ④ policy.allows_read&lt;br&gt;⑤ active 且 hash 不在 active redaction&lt;br&gt;任一失败 → 同一个 NotFound&lt;/font&gt;" vertex="1">
+          <mxGeometry x="900" y="776" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-materialize" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#e8f4fd;strokeColor=#1f6aa5;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;Cite / Navigate / Materialize&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Cite：CitedClaim（claim + citations）&lt;br&gt;Navigate：沿 (scope, version, src) 有界跳数&lt;br&gt;Materialize：重查可读性 + redaction + hash 校验；不写 worktree/.git&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1320" y="776" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e4-1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#9673a6;fontColor=#9673a6;" value="" edge="1" source="L4-env" target="L4-resolve">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e4-2" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#1f6aa5;fontColor=#1f6aa5;" value="" edge="1" source="L4-resolve" target="L4-gates">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e4-3" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#1f6aa5;fontColor=#1f6aa5;" value="通过" edge="1" source="L4-gates" target="L4-materialize">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-l5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fafafa;strokeColor=#999999;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="&lt;b&gt;&lt;/b&gt;" vertex="1">
+          <mxGeometry x="40" y="960" width="2140" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-l5-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=10;fontColor=#333333;" value="&lt;b&gt;⑤ 治理与审计（治理写操作同走 Publish 事务）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="56" y="968" width="600" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-approval" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#ffe6cc;strokeColor=#d79b00;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;Approval 状态机&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;action ∈ {redact, claim_state, restore_redaction}&lt;br&gt;requester 申请 → pending&lt;br&gt;approve / reject：review 权限且 requester≠approver&lt;br&gt;pending / approved 可 expire&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="996" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-redact" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#ffe6cc;strokeColor=#d79b00;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;Redact / RestoreRedaction&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;redact：有效 approval → ledger → 新版本匹配 artifact=redacted；active hash 对所有版本隐藏&lt;br&gt;restore：新 approval → restore 记录 → 新版本恢复 active&lt;/font&gt;" vertex="1">
+          <mxGeometry x="480" y="996" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-claimstate" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#ffe6cc;strokeColor=#d79b00;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;PublishClaimState / Retire&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;claim 迁移只允许纯规则允许的迁移&lt;br&gt;恢复 active 需有效 approval&lt;br&gt;retire：unit 产物置 retired，新版本发布&lt;br&gt;全部构造 candidate manifest → 同一 Publish 事务&lt;/font&gt;" vertex="1">
+          <mxGeometry x="900" y="996" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-audit" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#ffe6cc;strokeColor=#d79b00;align=center;verticalAlign=middle;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;Verify / Audit&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Verify(scope, version)：只读报告 well_formed + manifest_hash_matches + active redacted_hashes&lt;br&gt;Audit.List(scope, limit)：追加写尝试（refused / conflicted / invalidated）&lt;br&gt;Access.List(scope, limit)：读访问账本（需 review）&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1320" y="996" width="380" height="132" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e5-0" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#d79b00;fontColor=#d79b00;" value="批准" edge="1" source="L4-approval" target="L4-redact">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e5-1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#d79b00;fontColor=#d79b00;" value="治理" edge="1" source="L4-redact" target="L4-claimstate">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-e5-2" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#555555;fontColor=#555555;fontSize=9;labelBackgroundColor=#ffffff;exitX=1.0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.0;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#d79b00;fontColor=#d79b00;" value="留痕" edge="1" source="L4-claimstate" target="L4-audit">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L4-info" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fafafa;strokeColor=#999999;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;" value="&lt;b&gt;关键不变量与约束&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:9px&quot;&gt;• 每个仓库一个 scope（repo:&amp;lt;repo_key&amp;gt;），独立版本流；Publish 拒绝跨 scope 候选；旧版本不可变并保留（除非被 active redaction 全局隐藏）&lt;br&gt;• 读按 version 钉住：active + 不在 active redaction + scope / ceiling / clearance / policy 五道门禁；失败统一 NotFound&lt;br&gt;• 写：授权 / 审批 / 审计先于事务；拒绝和冲突不改状态；无进程全局锁 / 分布式锁参与发布；无 Git 分支、PR、worktree 参与权威或版本&lt;br&gt;• 生产失败：source / extractor 失败按 lease + attempts + backoff 重试，达到上限 permanent；不改变已发布版本&lt;br&gt;• 运维快照：Redact 后各版本的 Materialize 均隐藏该 hash&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="1170" width="2100" height="220" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="L5" name="L5 扩展视图 · Extension Points">
+    <mxGraphModel dx="2200" dy="820" grid="0" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="2200" pageHeight="820" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="L5-title" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=15;fontColor=#333333;" value="&lt;b&gt;L5 · 扩展视图 — 新增 ContextKind、替换适配器、拆分进程、接入消费方&lt;/b&gt;" vertex="1">
+          <mxGeometry x="40" y="16" width="2000" height="34" as="geometry"/>
+        </mxCell>
+        <mxCell id="L5-sub" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=9;fontColor=#333333;" value="原则：ACI 契约不变；变化落在 kinds / adapters / wiring；core 不出现平台分支、DB、HTTP 或 git 细节" vertex="1">
+          <mxGeometry x="40" y="54" width="2000" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L5-c1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;① 新增一种 ContextKind（ACI-K）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;1. 在 src/domains/context/kinds/ 新建 &amp;lt;kind&amp;gt;.py，实现 ContextKind 纯协议：&lt;br&gt;　 kind · owns · unit_keys_from_event · snapshot_hash&lt;br&gt;　 plan → ProductionPlan → ArtifactRecord · resolve_plan → ProductionContribution&lt;br&gt;2. 只返回 ACI 对象（ProductionPlan / ProductionContribution）；不 import adapters，不调 DB / HTTP / LLM&lt;br&gt;3. 来源不同：在 adapters/source.py 增加或泛化 source adapter&lt;br&gt;4. 需要模型提取：在 adapters/extractor.py 增加 extract(kind, snapshot) 分支&lt;br&gt;5. 在 wiring.build_service 的 kinds 注册新 kind；enqueue_unit 校验 kind 已注册&lt;br&gt;   resolve_event 遍历各 kind 的 unit_keys_from_event（无需改 webhook 或 scheduler）&lt;br&gt;6. 无需新增表：复用 t_context_* 版本 / 内容 / 任务模型&lt;br&gt;7. 在 e2e-tests/context 增加该 kind 的 HTTP / 调度场景&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="100" width="500" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="L5-c2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;② 替换端口实现（adapter / 存储）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;端口定义在 core/ports.py：&lt;br&gt;• ContextStore：scope / version / artifact / content / idem / approval / audit / access / redaction&lt;br&gt;• WorkQueue：source_hash / job / delivery / purge&lt;br&gt;• Policy：allows_read / allows_write（另 allows_read_scope / allows_review）&lt;br&gt;• BlobStore：put / get（可选；否则回落 t_context_content）&lt;br&gt;• SourceAdapter：fetch_result&lt;br&gt;• Extractor：extract(kind, snapshot)&lt;br&gt;替换步骤：&lt;br&gt;1. 新 adapter 实现对应 Protocol，保持返回 / 异常语义&lt;br&gt;2. 在 wiring.build_service 注入新实例&lt;br&gt;3. core / service 不改：engine 只依赖 ports&lt;br&gt;4. 存储分离：ContextStore + WorkQueue 可分别注入（queue 默认 = store）&lt;br&gt;5. 搜索扩展：在 ContextStore.search_artifacts 后端实现，必须按 scope+version 过滤并有 limit&lt;br&gt;6. Policy 变更只实现 allows_*；审批 / 脱敏 / ceiling 仍在 engine 强制&lt;/font&gt;" vertex="1">
+          <mxGeometry x="580" y="100" width="500" height="220" as="geometry"/>
+        </mxCell>
+        <mxCell id="L5-c3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;③ 把 context 拆为独立进程&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;当前：context 引擎寄宿 mgmt 进程（grape_server / main）&lt;br&gt;拆分时保持 contract / core / kinds / service / routes / scheduler 不变&lt;br&gt;改动 1 — adapters：&lt;br&gt;　 DbContextStore 使用 context 自有 DSN / schema&lt;br&gt;　 Policy 改经服务总线或远程契约调用 authz&lt;br&gt;　 Auth 改为新进程入口的 Envelope 构造&lt;br&gt;改动 2 — wiring 与入口：&lt;br&gt;　 新增 context server 入口 + lifespan；health / readiness&lt;br&gt;　 调度任务在 context 进程运行；gateway 路由 /api/context/*&lt;br&gt;改动 3 — 表归属：&lt;br&gt;　 configs/table_ownership.json 将 t_context_* owner mgmt → context&lt;br&gt;　 部署 / 迁移脚本迁移表与 DSN&lt;br&gt;不改：ACI 契约、rules、engine、kinds、routes、e2e HTTP 语义&lt;br&gt;无 migration 依赖：context 未上线前 DDL 走 _NEW_TABLES / schema_ddl&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1100" y="100" width="500" height="220" as="geometry"/>
+        </mxCell>
+        <mxCell id="L5-c4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;④ 消费方接入与治理扩展&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;1. 构造 Envelope：principal（用户 / agent / service）+ scope（repo:&amp;lt;key&amp;gt;）+ clearance&lt;br&gt;2. 读：POST /api/context/resolve → 钉 version&lt;br&gt;　 GET /api/context/read | search | assemble | navigate | cite | materialize | changes&lt;br&gt;3. 写：POST /api/context/stage | upload | publish | retire | redact | restore-redaction | claim-state&lt;br&gt;　 治理：POST /api/context/ceiling；GET /api/context/audit | access | verify&lt;br&gt;　 审批：POST /api/context/approvals/request | approve | reject | expire&lt;br&gt;4. 固定版本：Resolve 后将 version 存到任务（runtime.pin_task_context_version）&lt;br&gt;5. 失败统一 NotFound；不可读不泄漏存在性&lt;br&gt;6. 治理扩展：新增需审批的 action 时，在 WriteOp / approval 校验 / Publish 路径补齐&lt;br&gt;7. CLI 侧命令面在 grape-cli 仓库按 OpenAPI context 组实现&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1620" y="100" width="500" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="L5-inv" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fafafa;strokeColor=#999999;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;" value="&lt;b&gt;扩展时必须保持的不变量&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:9px&quot;&gt;契约：ACI 包无 I/O；models / protocols / rules 不依赖任何业务域或框架&lt;br&gt;边界：domain / core / kinds 不 import src.domains.mgmt / runtime / authz / DB 驱动 / HTTP 客户端；所有外部访问经 ports&lt;br&gt;写：所有状态变更只经 Publish 事务（授权 → 幂等 → manifest contentHash 校验 → base CAS → well_formed → active redaction → 版本行 / idem / 审批 / audit）；SetCeiling 走治理独立审计&lt;br&gt;读：读必须带 Envelope + version，经五道门禁；失败统一 NotFound；读追加 AccessEvent 但不影响结果；不扫描全历史 / 全 scope；不调 LLM / 上游 API&lt;br&gt;内容：artifact 只存 content_hash；bytes 校验 hash 一致；同字节去重；publish 要求内容在本 scope stage 过&lt;br&gt;生产：kind 纯函数；source / extractor 只经 ports；调度状态（job / delivery / source_hash）不参与 ACI 决策&lt;br&gt;禁止：core / kinds 出现平台分支、SQL、HTTP、git 分支 / worktree；新增绕过 Publish 的写接口；provider 内部状态暴露给 ACI-C；redaction 跨版本隐藏（active redaction 对所有版本生效）&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="330" width="2000" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="L5-check" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fafafa;strokeColor=#999999;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;" value="&lt;b&gt;扩展检查清单&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:9px&quot;&gt;□ 契约包无 I/O、无业务 import；新增类型 / 规则只在 aci/ 定义&lt;br&gt;□ core / kinds 无 mgmt / runtime / authz / DB / HTTP import；外部能力全走 ports&lt;br&gt;□ 新写操作构造 candidate manifest 并调用同一 Publish 事务；处理幂等 / base / 冲突&lt;br&gt;□ 新读操作带 Envelope + version、先过门禁，失败统一 NotFound&lt;br&gt;□ publish 的 contentHash 即 manifest 内容哈希，引擎重算校验；artifact 内容已在本 scope stage 并通过 hash 校验&lt;br&gt;□ 新 kind 注册到 wiring.kinds，并通过 resolve_event / enqueue_unit 的 kind 校验&lt;br&gt;□ 新增表登记 configs/table_ownership.json 与 mgmt/schema_ddl（或迁移）&lt;br&gt;□ e2e-tests/context（真实 compose 栈）覆盖新路径&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="530" width="2000" height="200" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="L6" name="L6 逻辑架构总览 · Logical Architecture">
+    <mxGraphModel dx="2300" dy="2400" grid="0" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="2200" pageHeight="2340" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="L6-title" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=15;fontColor=#333333;" value="&lt;b&gt;L6 · 逻辑架构总览 — 调用方 / 契约 / HTTP / 引擎 / 端口 / 适配器 / 存储 / 跨切面约束&lt;/b&gt;" vertex="1">
+          <mxGeometry x="40" y="14" width="2120" height="34" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-sub" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=9;fontColor=#333333;" value="主链路自上而下（调用 / 依赖方向）；右侧为贯穿所有层的跨切面约束。所有业务状态以 mgmt DB 权威行 + 内容寻址为准，不依赖 Git 分支 / worktree / PR。" vertex="1">
+          <mxGeometry x="40" y="52" width="2120" height="22" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-actors" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=4;fillColor=#f3eefc;strokeColor=#9673a6;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry x="40" y="90" width="1500" height="185" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-actors-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;调用方 / 外部主体（统一使用 Envelope）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="97" width="1460" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-act-agent" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;任务运行时 / Agent 消费方（ACI-C）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;direct / worker / 沙箱；grape context CLI、Web BFF、CI Bot、外部 Agent&lt;br&gt;Envelope(principal, scope, purpose, clearance)&lt;br&gt;先 Resolve 钉住 version，再 Read / Search / Assemble / Navigate / Cite / Materialize / Changes&lt;br&gt;失败统一 NotFound；不写 worktree / .git，不依赖 Git 分支状态&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="126" width="440" height="136" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-act-producer" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;生产者（ACI-P）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;自动生产：webhook → ContextKind + LLM Extractor → ProductionContribution&lt;br&gt;人工 / CI：Upload 文档 或 Produce 已有 ProductionContribution&lt;br&gt;协议原语：StageContent → Publish（仅引擎 / 持协议凭据 producer）&lt;br&gt;Retire 退役单元；visibility ≤ scope ceiling 与 principal clearance&lt;/font&gt;" vertex="1">
+          <mxGeometry x="530" y="126" width="440" height="136" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-act-platform" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;外部平台与事件源（不是上下文权威）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Event 进程 /webhook/gitcode | github：验签 + webhook inbox&lt;br&gt;仅记录投递 t_context_delivery → 调 mgmt context_ingest_webhook&lt;br&gt;VCS API：GitCode / GitHub / GitLab（issue + comments 快照）&lt;br&gt;LLM：OpenAI 兼容端点（摘要 / overview / claims）&lt;br&gt;权威状态始终在 mgmt DB，不在 Git 分支或外部平台&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1000" y="126" width="440" height="136" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-contract" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=4;fillColor=#fff8e1;strokeColor=#d6b656;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry x="40" y="330" width="1500" height="205" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-contract-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;ACI 契约层 · src/domains/context/aci（无 I/O；实现与调用方共同依赖）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="337" width="1460" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-contract-models" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;models.py · ACI 对象 / 枚举；rules.py · 纯规则&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Envelope · ScopeInfo · Artifact · ArtifactRecord · ContentDraft · CitedClaim · Claim · Citation · Edge · Manifest&lt;br&gt;ProductionContribution · Approval · RedactionRecord · StagedBlob / StagedContent · AuditEvent · AccessEvent · VersionChanges&lt;br&gt;WriteResult · VerifyReport · Capabilities · ViewRole · Visibility · Lifecycle · ClaimState · WriteOp · ReadOp&lt;br&gt;WriteOutcome · AuditOutcome · AccessOutcome · RedactionAction · ApprovalState&lt;br&gt;rules：well_formed · valid_for · authorized · manifest_hash · visible_at · approval_valid · merge_production&lt;br&gt;redact_manifest / restore_manifest / retire_manifest / update_claim_state / apply_ops（纯函数，零 I/O）&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="362" width="680" height="160" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-contract-proto" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fff8e1;strokeColor=#d6b656;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;protocols.py · 角色协议（四类接口，一类权限轴）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;ACI-C ContextConsumer（读 · repo.context.read）：Capabilities · Resolve · Read · Search · Assemble · Navigate · Cite · Materialize · Changes&lt;br&gt;ACI-P ContextProducer（写 · repo.context.write）：StageContent · Publish（原语）· Produce · Upload · Retire（facade）&lt;br&gt;ACI-G ContextGovernance（审阅 · repo.context.review）：SetCeiling · RequestApproval · Approve / Reject / Expire · PublishClaimState · Redact · RestoreRedaction · Audit.List · Access.List · Verify&lt;br&gt;ACI-K ContextKind（SPI，producer 实现、引擎调用）：owns · unit_keys_from_event · snapshot_hash · plan(→ProductionPlan) · resolve_plan(→ProductionContribution)&lt;br&gt;AgentContextInterface = ContextConsumer + ContextProducer + ContextGovernance&lt;br&gt;契约不绑定 I/O、DB、HTTP、框架或具体业务域&lt;/font&gt;" vertex="1">
+          <mxGeometry x="780" y="362" width="680" height="160" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-http" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=4;fillColor=#f2f9ee;strokeColor=#82b366;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry x="40" y="590" width="1500" height="215" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-http-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;HTTP 接入与宿主装配（mgmt 进程）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="597" width="1460" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-http-routes" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;routes.py · /api/context/*（HTTP 边界）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;版本协商：X-ACI-Version / X-Context-API-Version / api_version；缺省 v1；非法 400 UNSUPPORTED_ACI_VERSION；响应头 X-ACI-Version&lt;br&gt;_envelope：principal = u:&lt;uid&gt; / agent:&lt;session&gt;:u:&lt;uid&gt; / takeover:&lt;session&gt;:u:&lt;uid&gt; / service:&lt;name&gt;；clearance 经 policy.resolve_clearance 钳制&lt;br&gt;读：GET capabilities / read / search / assemble / navigate / cite / materialize / changes；POST resolve&lt;br&gt;写与治理：POST stage / upload / publish / retire / redact / restore-redaction / claim-state / ceiling；POST approvals/request|approve|reject|expire；GET audit / access / verify&lt;br&gt;错误映射：Denied→403 CONTEXT_DENIED，Invalid→400 CONTEXT_INVALID，Conflict→409 CONTEXT_CONFLICT；读取失败统一 404 CONTEXT_NOT_FOUND&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="622" width="680" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-http-host" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;宿主接入与后台循环&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;src/api/grape_server.py + src/api/main.py：include_router(context_routes.router)&lt;br&gt;src/api/server_tasks.py：_context_loop 每 GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS 调 ContextScheduler.run_once&lt;br&gt;src/domains/runtime/routes/webhook.py：验签 → get_service(&quot;mgmt&quot;).context_ingest_webhook → ingest_delivery；context_webhook_ingest xwrite 需 X-Service-Token&lt;br&gt;src/kernel/prompt_builder.py：注入 scope 与 grape context CLI pointer；routes.resolve 时 pin_task_context_version（write-once）&lt;br&gt;auth：get_current_user_or_api_key + RepoPolicy（repo.context.read / write / review）&lt;/font&gt;" vertex="1">
+          <mxGeometry x="780" y="622" width="680" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-engine" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=4;fillColor=#eff5fb;strokeColor=#6c8ebf;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry x="40" y="860" width="1500" height="405" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-engine-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;ContextService + ContextEngine 核心（src/domains/context/core + service）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="867" width="1460" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-engine-read" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;读路径与门禁（ACI-C）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Resolve → ScopeInfo{scope, current_version, ceiling}；Search / Assemble 限定 scope+version 且有 limit / budget 上限&lt;br&gt;Read 点查 (scope, version, unit_key, role)；Navigate 沿显式边 ≤ Capabilities.hcap；Cite 取 claims + citations；Materialize 重验 hash + active redaction&lt;br&gt;Changes 列 since_version 后的版本号（拉取，非订阅）；Capabilities 声明 api_version / supported_versions / hcap / roles / max_budget / max_search_limit&lt;br&gt;五道门禁：① scope 匹配 ② visibility ≤ manifest ceiling ③ visibility ≤ viewer clearance ④ policy.allows_read ⑤ active 且 hash 不在 active redaction；任一失败 → 同一个 NotFound&lt;br&gt;每次读追加 t_context_access：actor / operation / scope / purpose / version / outcome(found|empty|not_found) / unit_key / role / query / result_count / content_hash；append 失败只记日志不影响结果&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="897" width="680" height="175" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-engine-write" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;单一写出口 · Publish（ACI-P）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;StageContent：bytes → sha256 content_hash → t_context_content / BlobStore + t_context_staged；不产生版本，未发布内容不可读&lt;br&gt;Publish(env, base, idem_key, content_hash, manifest)：content_hash 必须是 manifest 的规范内容哈希，引擎重算校验，异 → invalid 且不改状态&lt;br&gt;事务：授权 allows_write → 幂等 t_context_idem(scope, idem_key)（Publish 用 manifest 内容哈希：同 → 原 version，异 → invalid）→ base == current → version == next → scope / ceiling → well_formed（唯一 (unit_key, role) / visibility / verified citation / closed edges）→ 应用 active redaction → 内容已在本 scope staged&lt;br&gt;commit_publish 单事务：版本行 + scope CAS 指针 + artifact / claim / citation / edge + idem + 审批消费 + audit；失败 rollback&lt;br&gt;Outcome：ok / conflict / invalid / denied；冲突 / 拒绝不改状态并写 audit；并发唯一冲突回读 idem（同 hash replay，异 hash invalid）&lt;br&gt;Produce 合并 ProductionContribution 到 current manifest（或 base_manifest）后走同一 Publish；Upload 先 StageContent 再 Produce；Retire / Redact / RestoreRedaction / PublishClaimState 同事务&lt;/font&gt;" vertex="1">
+          <mxGeometry x="780" y="897" width="680" height="175" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-engine-prod" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;自动生产生命周期（ACI-K + ACI-P）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;webhook → ingest_delivery → t_context_delivery（scope+provider+delivery_id 唯一）&lt;br&gt;consume_deliveries：领取 delivery（lease / attempts）→ resolve_event 遍历各 kind.unit_keys_from_event → t_context_job（scope+kind+unit_key 唯一）&lt;br&gt;due_scan：job_reclaim_expired → job_claim_due → SourceAdapter.fetch_result；status = ok / missing / invalid / transient&lt;br&gt;ContextKind.snapshot_hash 对比 t_context_source_hash：未变且非 force 跳过；缺失 / 无效完成；变化继续&lt;br&gt;LLMExtractor.extract → plan → ProductionPlan → stage 内容 → resolve_plan → ProductionContribution；失败按 lease / attempts / backoff 重试，达上限 permanent&lt;br&gt;job_ready 仅 lease 有效；publish_ready_jobs → produce → Publish；成功写 source_hash 并 job done；失败保留 ready result 同 token 重试&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="1090" width="680" height="160" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-engine-gov" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#eff5fb;strokeColor=#6c8ebf;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;治理与只读账本（ACI-G）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;SetCeiling：需 review；仅改 scope ceiling 并写独立 set_ceiling audit；不重写已发布版本的 manifest ceiling&lt;br&gt;Approvals：Request(action ∈ {redact, restore_redaction, claim_state}, target_hash) → pending → approved / rejected / expired → consumed；approver ≠ requester（自批 403）；有效条件匹配 action / scope / target_hash 且未消费；成功操作在同一事务消费审批&lt;br&gt;Redact / RestoreRedaction：取 artifact content_hash；只追加 RedactionRecord；active redaction 对所有版本隐藏；发布新版本置 redacted / 恢复 active&lt;br&gt;PublishClaimState：仅允许纯规则迁移（active → weakened|superseded|contradicted；weakened → contradicted；any → needs_review；needs_review → active 需审批）；证据不可变&lt;br&gt;Audit.List（写尝试：succeeded|refused|conflicted|invalidated|staged）与 Access.List（读访问）需 review，append-only；Verify 只读报告 exists / well_formed / manifest_hash_matches / redacted_hashes&lt;br&gt;Retire：unit artifacts 置 retired 发布新版本；maintenance 按 retention 清理 terminal job/delivery、staged、无引用 content、过期 access&lt;/font&gt;" vertex="1">
+          <mxGeometry x="780" y="1090" width="680" height="160" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-ports" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=4;fillColor=#f5f5f5;strokeColor=#666666;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry x="40" y="1320" width="1500" height="215" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-ports-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;端口层 · core/ports.py（Protocol；core/kinds/domain 不 import 外部框架）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="1327" width="1460" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-ports-store" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;ContextStore / WorkQueue（端口）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;ContextStore：ensure_scope · get_scope / get_scope_meta · set_ceiling · version_ceiling / version_hash · get_manifest / artifacts_for / get_artifact / search_artifacts / edges_from · claims / citations · content / put_content / stage / staged / content_in_scope · versions · idem_lookup · audit_append / audit_list · access_append / access_list · approval_get / insert / update / next_id · redactions_active / redaction_records&lt;br&gt;WorkQueue：source_hash_get / set · job_enqueue · job_claim_due · job_ready · job_complete · job_fail · job_reclaim_expired · job_ready_list · delivery_claim_due · delivery_reclaim_expired · delivery_complete · delivery_fail · delivery_enqueue · purge_terminal&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="1352" width="680" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-ports-other" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f5f5f5;strokeColor=#666666;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;Policy / BlobStore / SourceAdapter / Extractor（端口）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Policy：allows_read(env, artifact) · allows_write(env, op, scope) · allows_read_scope · allows_review · resolve_clearance · default_ceiling&lt;br&gt;BlobStore：put(content_hash, bytes) · get(content_hash)（可选；缺失回落 t_context_content）&lt;br&gt;SourceAdapter：fetch_result(scope, unit_key) → (status, snapshot)&lt;br&gt;Extractor：extract(kind, snapshot) → summary / overview / claims 或 None&lt;br&gt;约束：core / kinds / domain 不 import mgmt / runtime / authz / DB / HTTP；所有外部访问只经 ports&lt;/font&gt;" vertex="1">
+          <mxGeometry x="780" y="1352" width="680" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-adapters" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=4;fillColor=#ffe6cc;strokeColor=#d79b00;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry x="40" y="1590" width="1500" height="235" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-adapters-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;适配器与 ContextKind（adapters/ + kinds/）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="1597" width="1460" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-adapters-db" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#ffe6cc;strokeColor=#d79b00;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;DbContextStore · RepoPolicy&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;src/domains/mgmt/context_store.py · DbContextStore：实现 ContextStore + WorkQueue；mgmt 域 16 张 t_context_* 表&lt;br&gt;DDL 在 mgmt/schema_ddl._CONTEXT_DDL / _CONTEXT_INDEXES；注册 _NEW_TABLES 建表（context 未上线，不写迁移）&lt;br&gt;commit_publish：单事务 + CAS + 唯一约束冲突回读 idem；search_artifacts：scope+version 过滤 + content LIKE（无外部索引）&lt;br&gt;purge_terminal：清理 terminal job/delivery、staged、无引用 content、过期 access，返回 removed 计数&lt;br&gt;src/domains/context/adapters/policy.py · RepoPolicy：仓库成员 / 管理 / authz 能力校验（repo.context.read/write/review）；agent / takeover 会话绑定仓库；read/review 短 TTL 缓存，write 不缓存&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="1622" width="680" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-adapters-ext" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#ffe6cc;strokeColor=#d79b00;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;IssueSourceAdapter · LLMExtractor · StoreBlobAdapter · IssueKind（ACI-K）&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;adapters/source.py · IssueSourceAdapter：VcsApiClient.get_issue + list_issue_comments；_normalize_issue 限制快照 / 评论长度；404 → missing&lt;br&gt;adapters/extractor.py · LLMExtractor：HTTP OpenAI 兼容（LLM_BASE_URL / MODEL / API_KEY 或 GRAPE_CONTEXT_LLM_*）；timeout / max_tokens / JSON 解析&lt;br&gt;adapters/blob_store.py · StoreBlobAdapter：put / get 按 content_hash；未配置回落数据库&lt;br&gt;kinds/issue.py · IssueKind：kind=&quot;issue&quot;；unit_key = issue:&lt;number&gt;；snapshot_hash(issue+comments，不含 markdown)；plan → ProductionPlan（ArtifactRecord source/summary/overview + citation + claims）；resolve_plan → ProductionContribution&lt;br&gt;纯函数：不 import adapters，不调 DB / HTTP / LLM；新增 kind 只需实现 ACI-K 并注册 wiring.kinds&lt;/font&gt;" vertex="1">
+          <mxGeometry x="780" y="1622" width="680" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-storage" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=4;fillColor=#fafafa;strokeColor=#999999;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry x="40" y="1880" width="1500" height="235" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-storage-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;数据与外部系统（mgmt DB + 内容寻址 + VCS / LLM）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="1887" width="1460" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-storage-db" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fafafa;strokeColor=#999999;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;mgmt DB（MySQL）· Context 权威状态&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;版本与载体：t_context_scope · t_context_version（不可变 manifest_hash）· t_context_artifact · t_context_claim · t_context_citation · t_context_edge · t_context_content · t_context_staged · t_context_source_hash&lt;br&gt;治理与账本：t_context_idem · t_context_approval · t_context_redaction（只追加）· t_context_audit（写尝试）· t_context_access（读访问）&lt;br&gt;调度（不参与 ACI 决策）：t_context_job · t_context_delivery&lt;br&gt;归属：configs/table_ownership.json t_context_* → mgmt（16 表）；唯一键：scope+version / (scope, version, unit_key, role) / (scope, idem_key) / (scope, kind, unit_key) / (scope, provider, delivery_id)&lt;br&gt;索引：artifact lookup · edge src · audit / access scope · job due · delivery due&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="1912" width="680" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-storage-ext" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#fafafa;strokeColor=#999999;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;内容寻址与外部服务&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;t_context_content(content_hash PK, encoding, content)：同字节去重；Materialize 校验 bytes hash == content_hash 且不在 active redaction；BlobStore 可选同哈希&lt;br&gt;VCS API（GitCode / GitHub / GitLab）：IssueSourceAdapter 只读读取 issue + comments 快照&lt;br&gt;LLM endpoint（OpenAI-compatible）：LLMExtractor 抽取 summary / overview / claims&lt;br&gt;外部故障只影响自动生产：lease + attempts + backoff 重试，达上限 permanent；绝不改变已发布版本&lt;br&gt;Git 分支 / worktree / PR 不参与上下文权威或版本&lt;/font&gt;" vertex="1">
+          <mxGeometry x="780" y="1912" width="680" height="190" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-deliver" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=4;fillColor=#f2f9ee;strokeColor=#82b366;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry x="40" y="2155" width="1500" height="125" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-deliver-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;验证 · 交付 · 迁移&lt;/b&gt;" vertex="1">
+          <mxGeometry x="60" y="2162" width="1460" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-deliver-box" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f2f9ee;strokeColor=#82b366;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;验证与交付链路&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;e2e-tests/context：真实 compose 栈（mysql + mock Git/LLM + mgmt + event）驱动签名 webhook、自动发布、ACI HTTP（版本协商 / 权限 / 审批 / 脱敏 / access 账本）、verify 与 manifest_hash_matches；每次 DROP DATABASE 重建&lt;br&gt;门禁：check-openapi-endpoints.py（538 端点含 /api/context/changes）· check-api-docs.py（help/api/20-context.md）· check-arch.py（R1/R2/R3/R5/R6）· 改动文件 py_compile&lt;br&gt;迁移：context 未上线，DDL 仅走 _NEW_TABLES / schema_ddl；不写 context 迁移（含 t_context_access）&lt;br&gt;可观测：src/kernel/context_metrics.py + insight/observability/context_engine.py 在 scrape 采样队列；deploy/alerts.yml grape-context 规则组&lt;/font&gt;" vertex="1">
+          <mxGeometry x="60" y="2185" width="1460" height="85" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-cross" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=4;fillColor=#f3eefc;strokeColor=#9673a6;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=10;strokeWidth=1.1;dashed=1;dashPattern=6 4;" value="" vertex="1">
+          <mxGeometry x="1580" y="90" width="580" height="2070" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-cross-h" parent="1" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=11;fontColor=#333333;" value="&lt;b&gt;跨切面约束（贯穿所有层）&lt;/b&gt;" vertex="1">
+          <mxGeometry x="1600" y="97" width="540" height="24" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-cross-auth" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;身份 · 授权 · 可见性&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Envelope.principal 形态：u:&lt;uid&gt;（用户 API Key / JWT）、agent:&lt;session_key&gt;:u:&lt;uid&gt;（会话 token）、takeover:...（接管）、service:&lt;name&gt;（内部服务）&lt;br&gt;能力：repo.context.read / write / review 对应 ACI-C / ACI-P / ACI-G&lt;br&gt;RepoPolicy：仓库成员 / 管理者 / 显式能力校验；agent / takeover 会话绑定本仓库；clearance 钳制&lt;br&gt;读通过五道门禁；写通过 allows_write；治理 / 审批需要 allows_review；不可读 / 不存在返回同一个 NotFound / 403，不泄漏存在性&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1600" y="126" width="540" height="250" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-cross-gov" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;治理状态机&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;SetCeiling：仅 review；只改 t_context_scope.ceiling，不改历史 manifest ceiling，写审计 set_ceiling&lt;br&gt;Approval：Request(action ∈ {redact, restore_redaction, claim_state}，target_hash 绑定) → pending → approved / rejected / expired → consumed&lt;br&gt;批准：reviewer 且 approver ≠ requester；重放无效；成功操作同事务消费审批；仅 pending / approved 可 expire&lt;br&gt;Redaction：只追加 ledger（scope, content_hash, action, reason, approval_id, actor, version）；active 集合全局生效，所有版本的读 / 搜索 / 导航 / materialize 隐藏&lt;br&gt;Claim 状态：active → weakened / superseded / contradicted；weakened → contradicted；任意 → needs_review；needs_review → active 需 approval&lt;br&gt;Retire：unit artifacts → retired，发布新版本，其它 unit 不变&lt;br&gt;PublishClaimState / Redact / RestoreRedaction / Retire 都构造 candidate manifest 走同一 Publish 事务&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1600" y="396" width="540" height="410" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-cross-obs" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;观测 · 审计 · 访问账本&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;Write audit（t_context_audit）：每次写尝试（含拒绝 / 冲突 / 非法）记录 actor, action, scope, purpose, base/new version, idem_key, outcome, approval_id, reason；只追加&lt;br&gt;Read access（t_context_access）：每次读操作记录 actor, operation, scope, purpose, version, outcome(found|empty|not_found), unit_key, role, query, result_count, content_hash；只追加且不影响读结果&lt;br&gt;Metrics：grape_context_publish_total{outcome} · publish_duration_seconds · due_scan_total{result} · evaluate_total{outcome} · queue_depth{queue,state} · queue_oldest_age_seconds · purge_total{result}&lt;br&gt;Alerts：deploy/alerts.yml grape-context：扫描错误、发布失败、job / delivery 积压、purge 失败&lt;br&gt;Verify / Audit.List / Access.List：均需 review；Verify 重算 manifest_hash 并对比存储的版本头&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1600" y="826" width="540" height="350" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-cross-invariants" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;核心不变量&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;单一写出口：所有状态变化都经 Publish / Produce / Upload / Retire / Redact / RestoreRedaction / PublishClaimState / SetCeiling；无原地更新、无多写者、无直接行写&lt;br&gt;版本不可变：每个 (scope, version) 不可变；旧版本保留；current / next 由 scope CAS 推进&lt;br&gt;内容寻址：artifact 只引用 content_hash；发布要求字节已在本 scope staged 且 hash 匹配；manifest content hash 与 artifact content hash 语义分离&lt;br&gt;乐观并发：base == current；同 idem_key 同 hash 重放返回旧 version，不同 hash invalid；失败不改状态&lt;br&gt;读路径不合成：Search / Assemble 只返回已发布、active、非脱敏、可见 artifact；无排名、无 LLM；Changes 只列版本号&lt;br&gt;权限边界：core / kinds / domain 无 DB / HTTP / mgmt / runtime / authz 依赖；外部只能经 ports / adapters&lt;br&gt;模型假设：Policy 是可信 oracle；content hash 为理想哈希；审批 / 审计 append-only 为存储义务；枚举多词值统一 snake_case（needs_review 等）&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1600" y="1196" width="540" height="470" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-cross-extension" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=6;fillColor=#f3eefc;strokeColor=#9673a6;align=left;verticalAlign=top;spacing=4;spacingTop=8;fontSize=8;strokeWidth=1.1;" value="&lt;b&gt;扩展与拆分进程&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:7px&quot;&gt;新增 ContextKind：在 kinds/ 实现 ACI-K 纯协议（owns · unit_keys_from_event · snapshot_hash · plan → ProductionPlan → ArtifactRecord · resolve_plan → ProductionContribution）；wiring.kinds 注册；无需改 webhook / scheduler；e2e 增场景&lt;br&gt;替换 adapter / 存储：实现 core/ports.py 对应 Protocol；wiring.build_service 注入；core / service 不改；ContextStore + WorkQueue 可分开注入（queue 默认 store）&lt;br&gt;拆分独立进程：保持 aci / rules / engine / kinds / routes / scheduler 不变；只改 adapters（自有 DSN、远程 Policy / authz）、wiring 入口 + lifespan、gateway 路由、table_ownership（t_context_* mgmt → context）；当前无迁移依赖（_NEW_TABLES）&lt;br&gt;消费方接入：构造 Envelope + Resolve 钉 version；读 ACI-C HTTP；写 ACI-P / 治理 ACI-G HTTP；pin_task_context_version；失败 NotFound；CLI 在 grape-cli 仓按 OpenAPI context 组实现&lt;/font&gt;" vertex="1">
+          <mxGeometry x="1600" y="1686" width="540" height="440" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-e1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#9673a6;fontColor=#9673a6;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;" value="调用 ACI-C / ACI-P / ACI-G（Envelope）" edge="1" source="L6-actors" target="L6-contract">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-e2" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#d6b656;fontColor=#d6b656;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;" value="接口 / 版本协商 v1" edge="1" source="L6-contract" target="L6-http">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-e3" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#82b366;fontColor=#82b366;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;" value="ContextService / engine 调用" edge="1" source="L6-http" target="L6-engine">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-e4" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#6c8ebf;fontColor=#6c8ebf;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;" value="仅依赖端口 Protocol（无 I/O）" edge="1" source="L6-engine" target="L6-ports">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-e5" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#666666;fontColor=#666666;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;" value="adapter / kind 实现" edge="1" source="L6-ports" target="L6-adapters">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="L6-e6" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;endArrow=block;endFill=1;strokeColor=#d79b00;fontColor=#d79b00;fontSize=9;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1.0;exitDx=0;exitDy=0;entryX=0.5;entryY=0.0;entryDx=0;entryDy=0;" value="SQL / Blob / VCS / LLM" edge="1" source="L6-adapters" target="L6-storage">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
